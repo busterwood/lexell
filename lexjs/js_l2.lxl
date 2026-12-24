@@ -2606,7 +2606,35 @@ fn tryInlineMultiBlock(
     snap: i32,
     closureVal: u64
 ): MultiInlineRes {
-    return tryInlineMultiBlockD(lc, vm, targetFn, entryBlk, args, snap, closureVal, 0)
+    return tryInlineMultiBlockD(lc, vm, targetFn, entryBlk, args, snap, closureVal, 0, &[])
+}
+
+fn tryInlineMultiBlockSh(
+    lc: mut &LowerCtx,
+    vm: &js_vm.Vm,
+    targetFn: int,
+    entryBlk: int,
+    args: &[]i32,
+    snap: i32,
+    closureVal: u64,
+    knownRecvSh: u32
+): MultiInlineRes {
+    var shs: []u32 = []
+    if knownRecvSh >= js_cage.FIRST_USER_SCHEMA { append(mut &shs, knownRecvSh) }
+    return tryInlineMultiBlockD(lc, vm, targetFn, entryBlk, args, snap, closureVal, 0, &shs)
+}
+
+fn tryInlineMultiBlockShs(
+    lc: mut &LowerCtx,
+    vm: &js_vm.Vm,
+    targetFn: int,
+    entryBlk: int,
+    args: &[]i32,
+    snap: i32,
+    closureVal: u64,
+    knownRecvShs: &[]u32
+): MultiInlineRes {
+    return tryInlineMultiBlockD(lc, vm, targetFn, entryBlk, args, snap, closureVal, 0, knownRecvShs)
 }
 
 fn tryInlineMultiBlockD(
@@ -2617,7 +2645,8 @@ fn tryInlineMultiBlockD(
     args: &[]i32,
     snap: i32,
     closureVal: u64,
-    depth: int
+    depth: int,
+    knownRecvShs: &[]u32
 ): MultiInlineRes {
     let isTinyCallee = targetFn >= 0 && targetFn < len(vm.functions) && len(vm.functions[targetFn].code) <= 36
     let maxInl = if isTinyCallee || depth > 0 { 32 } else { 16 }
@@ -2650,12 +2679,48 @@ fn tryInlineMultiBlockD(
     var b0LdElemIdx: []int = []
     var needB0ArrShapeChk = array(cNb, false)
     var blkHasWrite = array(cNb, false)
-    var thisSh = u32(0)
-    var thisCheckedInB0 = false
+    let knownRecvSh = if len(knownRecvShs) == 1 && knownRecvShs[0] >= js_cage.FIRST_USER_SCHEMA { knownRecvShs[0] } else { u32(0) }
+    let hasKnownRecv = knownRecvSh >= js_cage.FIRST_USER_SCHEMA
+    let hasKnownRecvPoly = len(knownRecvShs) >= 2
+    var thisSh = if hasKnownRecv { knownRecvSh } else { u32(0) }
+    var thisPolyShs: []u32 = if hasKnownRecvPoly { knownRecvShs.clone() } else { [] }
+    var thisCheckedInB0 = hasKnownRecv
     var globalCheckedInB0 = false
     var needThisCap7 = false
     var b0CheckedReg: []int = []
     var b0CheckedSh: []u32 = []
+    // Callee-local sibling-IC map: if a cold branch (`cb > 0`, `st == 0`) accesses `.sym` on a non-`this`
+    // receiver and every warmed monomorphic own-property IC for `.sym` in `tf` agrees on `(sh, sl)`,
+    // we can emit a guarded `L2_CHECK_SHAPE(sh) + L2_LD_SLOT/L2_ST_SLOT(sl)` instead of `L2_DEOPT_UNCOND`!
+    // Eliminates cold-branch deopt loops (e.g. `ScaleConstraint.prototype.execute` BACKWARD branch in DeltaBlue).
+    var sibSyms: []u32 = []
+    var sibShs: []u32 = []
+    var sibSls: []int = []
+    var sibAmbig: []bool = []
+    for spc in 0..n {
+        let sw = tf.code[spc]; let sop = js_bc.opOf(sw)
+        if sop == js_bc.OP_LD_PROP_IC || sop == js_bc.OP_LD_THIS_PROP_IC ||
+           sop == js_bc.OP_ST_PROP_IC || sop == js_bc.OP_ST_THIS_PROP_IC {
+            let sbx = js_bc.immBx(sw)
+            if int(vm.ics.getState(icBase, sbx)) == 1 && vm.ics.getFlags(icBase, sbx) == js_bc.IC_FLAG_OWN {
+                let ssh = vm.ics.getShape(icBase, sbx, 0)
+                let ssl = int(vm.ics.getSlot(icBase, sbx, 0))
+                if ssh >= js_cage.FIRST_USER_SCHEMA && ssl >= 0 && ssl < 7 {
+                    let ssym = vm.ics.getKeySym(icBase, sbx)
+                    var foundSib = -1
+                    for si in 0..len(sibSyms) {
+                        if sibSyms[si] == ssym { foundSib = si; break }
+                    }
+                    if foundSib < 0 {
+                        append(mut &sibSyms, ssym); append(mut &sibShs, ssh)
+                        append(mut &sibSls, ssl); append(mut &sibAmbig, false)
+                    } else if sibShs[foundSib] != ssh || sibSls[foundSib] != ssl {
+                        sibAmbig[foundSib] = true
+                    }
+                }
+            }
+        }
+    }
     for cb in 0..cNb {
         let bStart0 = tmpG.blocks[cb].bcStart
         let bEnd0 = tmpG.blocks[cb].bcEnd
@@ -2837,6 +2902,19 @@ fn tryInlineMultiBlockD(
             if op == js_bc.OP_ST_PROP_IC || op == js_bc.OP_ST_THIS_PROP_IC {
                 let objReg = if op == js_bc.OP_ST_THIS_PROP_IC { 0 } else { a }
                 let st = int(vm.ics.getState(icBase, bx)); let fl = vm.ics.getFlags(icBase, bx)
+                let sym = vm.ics.getKeySym(icBase, bx)
+                if objReg == 0 && hasKnownRecv && !vm.hasAccessorForSym(sym) {
+                    let kSl = vm.h.lookupSchemaSlot(knownRecvSh, sym)
+                    if kSl >= 0 && kSl < 7 {
+                        if kSl >= 3 { needThisCap7 = true }
+                        thisSlotI32[kSl] = accIsI32
+                        nWrites += 1
+                        continue
+                    }
+                    if st == 1 && fl == js_bc.IC_FLAG_OWN && vm.ics.getShape(icBase, bx, 0) != knownRecvSh {
+                        return MultiInlineRes{ok: false, retVal: i32(-1), contBlk: entryBlk}
+                    }
+                }
                 if st == 0 && cb > 0 { continue } // cold branch -> L2_DEOPT_UNCOND
                 if fl != js_bc.IC_FLAG_OWN || st < 1 || st > 8 { return MultiInlineRes{ok: false, retVal: i32(-1), contBlk: entryBlk} }
                 if st == 1 {
@@ -2869,6 +2947,28 @@ fn tryInlineMultiBlockD(
                 let st = int(vm.ics.getState(icBase, bx))
                 let fl = vm.ics.getFlags(icBase, bx)
                 let sym = vm.ics.getKeySym(icBase, bx)
+                if objReg == 0 && hasKnownRecv && !vm.hasAccessorForSym(sym) {
+                    let kSl = vm.h.lookupSchemaSlot(knownRecvSh, sym)
+                    if kSl >= 0 && kSl < 7 {
+                        if kSl >= 3 { needThisCap7 = true }
+                        accThisSlot = kSl; accIsI32 = thisSlotI32[kSl]
+                        continue
+                    }
+                    if st == 1 && fl == js_bc.IC_FLAG_OWN && vm.ics.getShape(icBase, bx, 0) != knownRecvSh {
+                        return MultiInlineRes{ok: false, retVal: i32(-1), contBlk: entryBlk}
+                    }
+                }
+                if objReg == 0 && hasKnownRecvPoly && !vm.hasAccessorForSym(sym) {
+                    var allHaveP = true
+                    for li in 0..len(thisPolyShs) {
+                        let kSl = vm.h.lookupSchemaSlot(thisPolyShs[li], sym)
+                        if kSl < 0 || kSl >= 7 { allHaveP = false; break }
+                    }
+                    if allHaveP { continue }
+                    if st == 1 && fl == js_bc.IC_FLAG_OWN {
+                        return MultiInlineRes{ok: false, retVal: i32(-1), contBlk: entryBlk}
+                    }
+                }
                 if st == 0 && sym == vm.symLength { continue }
                 if st == 0 && cb > 0 { continue } // cold branch -> L2_DEOPT_UNCOND
                 if st == 1 && fl == js_bc.IC_FLAG_OWN {
@@ -2893,7 +2993,12 @@ fn tryInlineMultiBlockD(
                     for li in 0..st {
                         if vm.ics.getShape(icBase, bx, li) < js_cage.FIRST_USER_SCHEMA { allUser = false; break }
                     }
-                    if allUser { continue }
+                    if allUser {
+                        if cb == 0 && objReg == 0 && len(thisPolyShs) == 0 {
+                            for li in 0..st { append(mut &thisPolyShs, vm.ics.getShape(icBase, bx, li)) }
+                        }
+                        continue
+                    }
                 }
                 if st >= 1 && st <= 4 && fl == js_bc.IC_FLAG_PROTO {
                     if (vm.ics.getMonoPtr(icBase, bx) & u64(0xFFFFFFFF)) != u64(0) { continue }
@@ -3277,7 +3382,7 @@ fn tryInlineMultiBlockD(
                 let st = int(vm.ics.getState(icBase, bx))
                 let fl = vm.ics.getFlags(icBase, bx)
                 let sym = vm.ics.getKeySym(icBase, bx)
-                if st == 0 && objReg == 0 && thisCheckedInB0 && thisSh >= js_cage.FIRST_USER_SCHEMA && !vm.hasAccessorForSym(sym) {
+                if objReg == 0 && (hasKnownRecv || (st == 0 && thisCheckedInB0 && thisSh >= js_cage.FIRST_USER_SCHEMA)) && !vm.hasAccessorForSym(sym) {
                     let kSl = vm.h.lookupSchemaSlot(thisSh, sym)
                     if kSl >= 0 && kSl < 7 {
                         if thisSlotVal[kSl] >= i32(0) {
@@ -3287,11 +3392,46 @@ fn tryInlineMultiBlockD(
                             let _ck = lc.g.addNode(gBlk, L2_CHECK_SHAPE, REP_NONE, NF_DEOPT, ptrN, i32(js_val.u32BitsToI32(thisSh)), 0, snap, u64(0))
                             let flLd = if kSl >= 3 && needThisCap7 { NF_KNOWN_CAP7 } else { NF_DEOPT }
                             sAcc = lc.g.addNode(gBlk, L2_LD_SLOT, REP_VAL, flLd, ptrN, i32(kSl), i32(if kSl >= 3 { 1 } else { 0 }), snap, u64(thisSh))
+                            thisSlotVal[kSl] = sAcc
+                        }
+                        continue
+                    }
+                }
+                if objReg == 0 && len(thisPolyShs) >= 2 && (hasKnownRecvPoly || st == 0) && !vm.hasAccessorForSym(sym) {
+                    var pSls: []int = []; var allHave = true; var sameSl = true; var sl0P = -1
+                    for li in 0..len(thisPolyShs) {
+                        let kSl = vm.h.lookupSchemaSlot(thisPolyShs[li], sym)
+                        if kSl < 0 || kSl >= 7 { allHave = false; break }
+                        if li == 0 { sl0P = kSl } else if kSl != sl0P { sameSl = false }
+                        append(mut &pSls, kSl)
+                    }
+                    if allHave {
+                        let ptrN = ensureObjPtr(mut &lc.g, gBlk, sEnv[0], snap)
+                        let pIdx = i32(len(lc.g.polys))
+                        append(mut &lc.g.polys, L2PolyEntry{nLanes: len(thisPolyShs), shapes: thisPolyShs.clone(), slots: pSls, arities: [], icOwnerFn: -1, icIdx: -1})
+                        if sameSl && sl0P < 7 {
+                            let _ckp = lc.g.addNode(gBlk, L2_CHECK_SHAPE_POLY, REP_NONE, NF_DEOPT, ptrN, pIdx, 0, snap, u64(0))
+                            sAcc = lc.g.addNode(gBlk, L2_LD_SLOT, REP_VAL, NF_DEOPT, ptrN, i32(sl0P), i32(if sl0P >= 3 { 1 } else { 0 }), snap, u64(0))
+                        } else {
+                            sAcc = lc.g.addNode(gBlk, L2_LD_PROP_POLY, REP_VAL, NF_DEOPT, ptrN, pIdx, 0, snap, u64(0))
                         }
                         continue
                     }
                 }
                 if st == 0 && sym != vm.symLength {
+                    var sibHit = -1
+                    if cb > 0 && !hadWriteInBlk && !vm.hasAccessorForSym(sym) {
+                        for si in 0..len(sibSyms) {
+                            if sibSyms[si] == sym && !sibAmbig[si] { sibHit = si; break }
+                        }
+                    }
+                    if sibHit >= 0 {
+                        let ptrN = ensureObjPtr(mut &lc.g, gBlk, sEnv[objReg], snap)
+                        let ssh = sibShs[sibHit]; let ssl = sibSls[sibHit]
+                        let _ck = lc.g.addNode(gBlk, L2_CHECK_SHAPE, REP_NONE, NF_DEOPT, ptrN, i32(js_val.u32BitsToI32(ssh)), 0, snap, u64(0))
+                        sAcc = lc.g.addNode(gBlk, L2_LD_SLOT, REP_VAL, NF_DEOPT, ptrN, i32(ssl), i32(if ssl >= 3 && ssl < 7 { 1 } else { 0 }), snap, u64(ssh))
+                        continue
+                    }
                     let _d = lc.g.addNode(gBlk, L2_DEOPT_UNCOND, REP_NONE, NF_DEOPT | NF_SIDE_EFF, 0, 0, 0, snap, u64(0))
                     lc.g.blocks[gBlk].succ0 = -1; lc.g.blocks[gBlk].succ1 = -1
                     terminated = true; break
@@ -3352,7 +3492,49 @@ fn tryInlineMultiBlockD(
             } else if op == js_bc.OP_ST_PROP_IC || op == js_bc.OP_ST_THIS_PROP_IC {
                 let objReg = if op == js_bc.OP_ST_THIS_PROP_IC { 0 } else { a }
                 let st = int(vm.ics.getState(icBase, bx))
-                if st == 0 && cb > 0 && !(objReg == 0 && thisCheckedInB0 && thisSh >= js_cage.FIRST_USER_SCHEMA && !vm.hasAccessorForSym(vm.ics.getKeySym(icBase, bx)) && vm.h.lookupSchemaSlot(thisSh, vm.ics.getKeySym(icBase, bx)) >= 0) {
+                let stSym = vm.ics.getKeySym(icBase, bx)
+                if objReg == 0 && hasKnownRecv && !vm.hasAccessorForSym(stSym) {
+                    let kSl = vm.h.lookupSchemaSlot(thisSh, stSym)
+                    if kSl >= 0 && kSl < 7 {
+                        let ptrN = ensureObjPtr(mut &lc.g, gBlk, sEnv[0], snap)
+                        let _ck = lc.g.addNode(gBlk, L2_CHECK_SHAPE, REP_NONE, NF_DEOPT, ptrN, i32(js_val.u32BitsToI32(thisSh)), 0, snap, u64(0))
+                        let flSt = if kSl >= 3 && needThisCap7 { NF_KNOWN_CAP7 | NF_SIDE_EFF } else { NF_DEOPT | NF_SIDE_EFF }
+                        let _st = lc.g.addNode(gBlk, L2_ST_SLOT, REP_NONE, flSt, ptrN, i32(kSl), sAcc, snap, u64(thisSh))
+                        hadWriteInBlk = true
+                        thisSlotVal[kSl] = sAcc
+                        continue
+                    }
+                }
+                let isThisKnownColdSt = st == 0 && objReg == 0 && thisCheckedInB0 && thisSh >= js_cage.FIRST_USER_SCHEMA && !vm.hasAccessorForSym(stSym) && vm.h.lookupSchemaSlot(thisSh, stSym) >= 0
+                var sibStHit = -1
+                if st == 0 && cb > 0 && !isThisKnownColdSt && !hadWriteInBlk && !vm.hasAccessorForSym(stSym) {
+                    var tailSafe = true
+                    for tpc in (pc + 1)..bEnd {
+                        let top = js_bc.opOf(tf.code[tpc])
+                        if top == js_bc.OP_NOP || top == js_bc.OP_LDA_SPEC || top == js_bc.OP_LDAR ||
+                           top == js_bc.OP_STAR || top == js_bc.OP_MOV || top == js_bc.OP_RET {
+                            continue
+                        }
+                        if top == js_bc.OP_JMP {
+                            let jCb = cPcToBlk[jumpTargetPc(tf.code[tpc], tpc)]
+                            for jpc in tmpG.blocks[jCb].bcStart..tmpG.blocks[jCb].bcEnd {
+                                let jop = js_bc.opOf(tf.code[jpc])
+                                if jop != js_bc.OP_NOP && jop != js_bc.OP_LDA_SPEC && jop != js_bc.OP_LDAR &&
+                                   jop != js_bc.OP_STAR && jop != js_bc.OP_MOV && jop != js_bc.OP_RET {
+                                    tailSafe = false; break
+                                }
+                            }
+                            continue
+                        }
+                        tailSafe = false; break
+                    }
+                    if tailSafe {
+                        for si in 0..len(sibSyms) {
+                            if sibSyms[si] == stSym && !sibAmbig[si] { sibStHit = si; break }
+                        }
+                    }
+                }
+                if st == 0 && cb > 0 && !isThisKnownColdSt && sibStHit < 0 {
                     let _d = lc.g.addNode(gBlk, L2_DEOPT_UNCOND, REP_NONE, NF_DEOPT | NF_SIDE_EFF, 0, 0, 0, snap, u64(0))
                     lc.g.blocks[gBlk].succ0 = -1; lc.g.blocks[gBlk].succ1 = -1
                     terminated = true; break
@@ -3378,8 +3560,8 @@ fn tryInlineMultiBlockD(
                     hadWriteInBlk = true
                     for sk in 0..7 { thisSlotVal[sk] = i32(-1) }
                 } else {
-                    let sh = if st == 0 && objReg == 0 { thisSh } else { vm.ics.getShape(icBase, bx, 0) }
-                    let sl = if st == 0 && objReg == 0 { vm.h.lookupSchemaSlot(thisSh, vm.ics.getKeySym(icBase, bx)) } else { int(vm.ics.getSlot(icBase, bx, 0)) }
+                    let sh = if sibStHit >= 0 { sibShs[sibStHit] } else if st == 0 && objReg == 0 { thisSh } else { vm.ics.getShape(icBase, bx, 0) }
+                    let sl = if sibStHit >= 0 { sibSls[sibStHit] } else if st == 0 && objReg == 0 { vm.h.lookupSchemaSlot(thisSh, stSym) } else { int(vm.ics.getSlot(icBase, bx, 0)) }
                     let _ck = lc.g.addNode(gBlk, L2_CHECK_SHAPE, REP_NONE, NF_DEOPT, ptrN, i32(js_val.u32BitsToI32(sh)), 0, snap, u64(0))
                     let flSt = if objReg == 0 && sh == thisSh && sl >= 3 && sl < 7 && needThisCap7 && thisCheckedInB0 { NF_KNOWN_CAP7 | NF_SIDE_EFF } else { NF_DEOPT | NF_SIDE_EFF }
                     let _st = lc.g.addNode(gBlk, L2_ST_SLOT, REP_NONE, flSt, ptrN, i32(sl), sAcc, snap, u64(sh))
@@ -3495,7 +3677,14 @@ fn tryInlineMultiBlockD(
                 if canInlineStraightLine(vm, nfn, targetFn, 1, false) {
                     sAcc = tryInlineStraightLine(lc, vm, nfn, gBlk, &nArgs, snap, 1, u64(0))
                 } else {
-                    let nmr = tryInlineMultiBlockD(lc, vm, nfn, gBlk, &nArgs, snap, u64(0), 1)
+                    var nShs: []u32 = []
+                    if fl == js_bc.IC_FLAG_METH {
+                        let msh = vm.ics.getShape(icBase, bx, 0)
+                        if msh >= js_cage.FIRST_USER_SCHEMA { append(mut &nShs, msh) }
+                    } else if a == 0 && len(knownRecvShs) > 0 {
+                        nShs = knownRecvShs.clone()
+                    }
+                    let nmr = tryInlineMultiBlockD(lc, vm, nfn, gBlk, &nArgs, snap, u64(0), 1, &nShs)
                     if !nmr.ok { return MultiInlineRes{ok: false, retVal: i32(-1), contBlk: entryBlk} }
                     sAcc = nmr.retVal
                     gBlk = nmr.contBlk
@@ -4812,7 +5001,7 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
                 let snap = captureSnap(mut &lc, pc, &env, acc)
                 env[a] = lc.g.addNode(bIdx, L2_CALLEE_ENV, REP_VAL, NF_DEOPT, 0, 0, 0, snap, u64(0))
             } else if op == js_bc.OP_NEW_ENV {
-                if b + 1 > 7 { lc.ok = false; lc.bailReason = "large-env"; return lc }
+                if b > 64 { lc.ok = false; lc.bailReason = "large-env"; return lc }
                 let snap = captureSnap(mut &lc, pc, &env, acc)
                 let pNode = if c == 255 { i32(-1) } else { ensureBoxed(mut &lc.g, bIdx, env[c]) }
                 let en = lc.g.addNode(bIdx, L2_NEW_ENV, REP_VAL, NF_DEOPT | NF_SIDE_EFF, i32(b), pNode, 0, snap, u64(0))
@@ -5282,7 +5471,12 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
                 let st = int(vm.ics.getState(icBase, bx))
                 let fl = vm.ics.getFlags(icBase, bx)
                 let snap = captureSnap(mut &lc, pc, &env, acc)
-                if st == 1 && fl == js_bc.IC_FLAG_OWN {
+                if f.l2Deopts >= byte(2) && f.l2DeoptPc == u32(pc) && st == 1 && (fl == js_bc.IC_FLAG_OWN || fl == js_bc.IC_FLAG_TRANS) {
+                    // Break monomorphic OWN <-> TRANS ping-pong deopt storms on super-constructors (e.g. `BinaryConstraint`)!
+                    let objBox = ensureBoxed(mut &lc.g, bIdx, env[objReg])
+                    let valBox = ensureBoxed(mut &lc.g, bIdx, acc)
+                    let _st = lc.g.addNode(bIdx, L2_ST_PROP_SLOW, REP_NONE, NF_DEOPT | NF_SAFEPOINT | NF_SIDE_EFF, objBox, i32(bx), valBox, snap, u64(vm.ics.getKeySym(icBase, bx)))
+                } else if st == 1 && fl == js_bc.IC_FLAG_OWN {
                     let sh = vm.ics.getShape(icBase, bx, 0)
                     let sl = int(vm.ics.getSlot(icBase, bx, 0))
                     if sh < js_cage.FIRST_USER_SCHEMA {
@@ -5397,7 +5591,7 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
                 for k in 0..b { append(mut &lc.g.callArgs, ensureBoxed(mut &lc.g, bIdx, env[a + k])) }
                 acc = lc.g.addNode(bIdx, L2_NEW_ARR, REP_VAL, NF_DEOPT | NF_SIDE_EFF, argStart, i32(b), i32(initCap), snap, u64(0))
             } else if op == js_bc.OP_CALL {
-                if b > 8 || a < 3 { lc.ok = false; lc.bailReason = "call-arity"; return lc }
+                if b > 16 || a < 3 { lc.ok = false; lc.bailReason = "call-arity"; return lc }
                 let snap = captureSnap(mut &lc, pc, &env, acc)
                 // Detect cached `var sin = Math.sin` / global `Math.*` native function call OR known global/upval JS closure!
                 var resolvedNat = u32(0)
@@ -5562,7 +5756,7 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
                 if !handledNatMath && resolvedFn >= 0 && resolvedFn < len(vm.functions) {
                     let tf = &vm.functions[resolvedFn]
                     let dArity = int(tf.arity)
-                    if !tf.isGenerator && !tf.isAsync && !tf.isLazy && !tf.usesUpvals && dArity <= 8 && (!tf.needsCallMeta || b == dArity) {
+                    if !tf.isGenerator && !tf.isAsync && !tf.isLazy && !tf.usesUpvals && dArity <= 16 && (!tf.needsCallMeta || b == dArity) {
                         let calBox = ensureBoxed(mut &lc.g, bIdx, calNode)
                         let _ckFn = lc.g.addNode(bIdx, L2_CHECK_CLOSURE_FN, REP_NONE, NF_DEOPT, calBox, i32(resolvedFn), 0, snap, u64(0))
                         var inlRes = i32(-1)
@@ -5974,7 +6168,7 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
                             var inlArgs: []i32 = [env[a]]
                             for k in 0..passN { append(mut &inlArgs, env[a + 1 + k]) }
                             for _k in passN..dArity { append(mut &inlArgs, lc.constUndef) }
-                            let mr = tryInlineMultiBlock(mut &lc, vm, targetFn, bIdx, &inlArgs, snap, closureVal)
+                            let mr = tryInlineMultiBlockSh(mut &lc, vm, targetFn, bIdx, &inlArgs, snap, closureVal, sh)
                             if mr.ok { inlRes = mr.retVal; bIdx = mr.contBlk }
                         }
                         if inlRes >= i32(0) {
@@ -6215,7 +6409,7 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
                                 aRet = tryInlineStraightLine(mut &lc, vm, tfn, armBlk, &inlArgs, snap, 0, u64(0))
                             }
                             if aRet < i32(0) && canInlineMultiBlock(vm, tfn, fnId, false) {
-                                let mr = tryInlineMultiBlock(mut &lc, vm, tfn, armBlk, &inlArgs, snap, u64(0))
+                                let mr = tryInlineMultiBlockShs(mut &lc, vm, tfn, armBlk, &inlArgs, snap, u64(0), &uShapes[ui])
                                 if mr.ok { aRet = mr.retVal; endArmBlk = mr.contBlk }
                             }
                             if aRet < i32(0) {
@@ -7792,14 +7986,48 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
         }
         for ni in 0..len(g.blocks[b].nodes) {
             let nid = g.blocks[b].nodes[ni]
-            let nd = g.nodes[nid]
-            let op = nd.op
+            var nd = g.nodes[nid]
+            var op = nd.op
             if op == L2_NOP || (nd.flags & NF_DEAD) != u16(0) { continue }
 
             // Safepoints & calls invalidate ALL cached heap checks/loads & REP_PTRs!
             if (nd.flags & NF_SAFEPOINT) != u16(0) {
                 seenOp = []; seenA = []; seenB = []; seenId = []; seenSh = []
                 continue
+            }
+
+            // Specialize `L2_LD_PROP_POLY` / `L2_ST_PROP_POLY` -> monomorphic `L2_LD_SLOT` / `L2_ST_SLOT`
+            // whenever a dominating `L2_CHECK_SHAPE` (or poly-dispatch branch!) already proved `ptr`'s exact shape!
+            if (op == L2_LD_PROP_POLY || op == L2_ST_PROP_POLY) && nd.b >= i32(0) && int(nd.b) < len(g.polys) {
+                let raP = resolveRepl(&repl, nd.a)
+                var knownShP = u32(0)
+                for si in 0..len(seenOp) {
+                    if seenOp[si] == L2_CHECK_SHAPE && seenA[si] == raP {
+                        knownShP = js_val.i32ToU32Bits(seenB[si])
+                        break
+                    }
+                }
+                if knownShP >= js_cage.FIRST_USER_SCHEMA {
+                    let polyP = &g.polys[int(nd.b)]
+                    var hitSlP = -1
+                    for li in 0..polyP.nLanes {
+                        if polyP.shapes[li] == knownShP { hitSlP = polyP.slots[li]; break }
+                    }
+                    if hitSlP >= 0 && hitSlP < 7 {
+                        if op == L2_LD_PROP_POLY {
+                            g.nodes[nid].op = L2_LD_SLOT
+                            g.nodes[nid].b = i32(hitSlP)
+                            g.nodes[nid].c = i32(if hitSlP >= 3 { 1 } else { 0 })
+                            g.nodes[nid].imm64 = u64(knownShP)
+                            nd = g.nodes[nid]; op = L2_LD_SLOT
+                        } else {
+                            g.nodes[nid].op = L2_ST_SLOT
+                            g.nodes[nid].b = i32(hitSlP)
+                            g.nodes[nid].imm64 = u64(knownShP)
+                            nd = g.nodes[nid]; op = L2_ST_SLOT
+                        }
+                    }
+                }
             }
 
             // Fold `L2_LD_LEN_ANY(L2_NEW_ARR_LEN(_, len))` -> `len` (kills leaf.length load in Storage!)
@@ -7812,16 +8040,18 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                 }
             }
 
-            // Redundant CHECK_* / LD_* / pure i32 ALU & CONST_I32 CSE (resolving operands on the fly so CONST_I32 -> SHR_I32 -> LD_TA cascades!)
+            // Redundant CHECK_* / LD_* / pure i32 ALU & CMP / CONST_I32 CSE (resolving operands on the fly so CONST_I32 -> SHR_I32 -> LD_TA cascades!)
             if op == L2_CONST_I32 || op == L2_CHECK_I32 || op == L2_CHECK_F64 || op == L2_CHECK_OBJ ||
                op == L2_CHECK_SHAPE || op == L2_CHECK_SHAPE_POLY || op == L2_CHECK_CLOSURE_FN || op == L2_CHECK_CTOR || op == L2_CHECK_CAP7 || op == L2_CHECK_SLOT_CONTRACT || op == L2_LD_ARR_LEN || op == L2_LD_LEN_ANY ||
                op == L2_LD_SLOT || op == L2_LD_SLOT_F64 || op == L2_LD_SLOT_I32 || op == L2_LD_GLOBAL || op == L2_LD_UPVAL ||
                op == L2_I32_TO_F64 ||
                op == L2_ADD_I32 || op == L2_SUB_I32 || op == L2_ADD_I32_IMM || op == L2_MUL_I32 ||
-               op == L2_BIT_AND || op == L2_BIT_OR || op == L2_BIT_XOR || op == L2_SHL_I32 || op == L2_SHR_I32 || op == L2_USHR_I32 {
+               op == L2_BIT_AND || op == L2_BIT_OR || op == L2_BIT_XOR || op == L2_SHL_I32 || op == L2_SHR_I32 || op == L2_USHR_I32 ||
+               op == L2_CMP_VAL_EQ || op == L2_CMP_I32 || op == L2_CMP_F64 {
                 let isAluBin = op == L2_ADD_I32 || op == L2_SUB_I32 || op == L2_MUL_I32 ||
                                op == L2_BIT_AND || op == L2_BIT_OR || op == L2_BIT_XOR ||
-                               op == L2_SHL_I32 || op == L2_SHR_I32 || op == L2_USHR_I32
+                               op == L2_SHL_I32 || op == L2_SHR_I32 || op == L2_USHR_I32 ||
+                               op == L2_CMP_VAL_EQ || op == L2_CMP_I32 || op == L2_CMP_F64
                 let isSlotLd = op == L2_LD_SLOT || op == L2_LD_SLOT_F64 || op == L2_LD_SLOT_I32
                 let ra = if op == L2_LD_GLOBAL || op == L2_CHECK_SLOT_CONTRACT || op == L2_CONST_I32 { nd.a } else { resolveRepl(&repl, nd.a) }
                 let rb = if isAluBin { resolveRepl(&repl, nd.b) } else if op == L2_LD_UPVAL { i32((int(nd.b) << 16) | (int(nd.c) & 0xFFFF)) } else { nd.b }
@@ -7859,6 +8089,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                     if seenOp[si] == op && seenA[si] == ra && seenB[si] == rb {
                         if op == L2_CHECK_CTOR && (g.nodes[int(seenId[si])].c != nd.c || g.nodes[int(seenId[si])].imm64 != nd.imm64) { continue }
                         if op == L2_CHECK_CLOSURE_FN && nd.c != i32(0) && g.nodes[int(seenId[si])].c == i32(0) { continue }
+                        if (op == L2_CMP_VAL_EQ || op == L2_CMP_I32 || op == L2_CMP_F64) && g.nodes[int(seenId[si])].c != nd.c { continue }
                         hit = seenId[si]; hitOp = seenOp[si]; break
                     }
                     // Store-to-load forwarding across rep: `ST_SLOT(ptr, sl, f64/i32)` -> `LD_SLOT(ptr, sl)` becomes `BOX_F64`/`BOX_I32`!
@@ -8433,6 +8664,9 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
         var loopMutGlobal = false
         var loopMutUpval = false
         var loopMutSlotMask = u64(0)
+        var loopUnknownSlotMut = false
+        var loopMutSlotSh: []u32 = []
+        var loopMutSlotIdx: []i32 = []
         var loopWidenF64Slots = u32(0)
         var loopWidenI32Slots = u32(0)
         var loopMutArrLen = false
@@ -8447,10 +8681,23 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                 let id = g.blocks[b].nodes[ni]
                 defInLoop[id] = true
                 let nd = g.nodes[id]
-                if (nd.flags & NF_SAFEPOINT) != u16(0) { loopSafepoint = true; loopMutShape = true; loopMutGlobal = true; loopMutUpval = true; loopMutSlotMask = ~u64(0); loopWidenF64Slots = ~u32(0); loopWidenI32Slots = ~u32(0); loopMutArrLen = true; loopHasArrGrow = true; loopHasNonF64ArrSt = true; loopHasNonI32ArrSt = true }
+                if (nd.flags & NF_SAFEPOINT) != u16(0) { loopSafepoint = true; loopMutShape = true; loopMutGlobal = true; loopMutUpval = true; loopMutSlotMask = ~u64(0); loopUnknownSlotMut = true; loopWidenF64Slots = ~u32(0); loopWidenI32Slots = ~u32(0); loopMutArrLen = true; loopHasArrGrow = true; loopHasNonF64ArrSt = true; loopHasNonI32ArrSt = true }
                 if nd.op == L2_ST_SLOT {
                     if nd.b >= i32(0) && nd.b < i32(64) { loopMutSlotMask = loopMutSlotMask | (u64(1) << int(nd.b)) }
-                    else { loopMutSlotMask = ~u64(0) }
+                    else { loopMutSlotMask = ~u64(0); loopUnknownSlotMut = true }
+                    let stSh = u32(nd.imm64 & u64(0xFFFFFFFF))
+                    if stSh < js_cage.FIRST_USER_SCHEMA {
+                        loopUnknownSlotMut = true
+                    } else if !loopUnknownSlotMut {
+                        var seenPair = false
+                        for mi in 0..len(loopMutSlotSh) {
+                            if loopMutSlotSh[mi] == stSh && loopMutSlotIdx[mi] == nd.b { seenPair = true; break }
+                        }
+                        if !seenPair {
+                            if len(loopMutSlotSh) >= 16 { loopUnknownSlotMut = true }
+                            else { append(mut &loopMutSlotSh, stSh); append(mut &loopMutSlotIdx, nd.b) }
+                        }
+                    }
                     if nd.b >= i32(0) && nd.b < i32(16) {
                         let vr = g.nodes[int(nd.c)].rep
                         let bit = u32(1) << int(nd.b)
@@ -8458,9 +8705,9 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                         if vr != REP_I32 { loopWidenI32Slots = loopWidenI32Slots | bit }
                     }
                 } else if nd.op == L2_ST_SLOT_TRANS {
-                    loopMutShape = true; loopMutSlotMask = ~u64(0); loopWidenF64Slots = ~u32(0); loopWidenI32Slots = ~u32(0)
+                    loopMutShape = true; loopMutSlotMask = ~u64(0); loopUnknownSlotMut = true; loopWidenF64Slots = ~u32(0); loopWidenI32Slots = ~u32(0)
                 } else if nd.op == L2_ST_PROP_POLY {
-                    loopMutSlotMask = ~u64(0); loopWidenF64Slots = ~u32(0); loopWidenI32Slots = ~u32(0)
+                    loopMutSlotMask = ~u64(0); loopUnknownSlotMut = true; loopWidenF64Slots = ~u32(0); loopWidenI32Slots = ~u32(0)
                 } else if nd.op == L2_ST_GLOBAL {
                     loopMutGlobal = true
                 } else if nd.op == L2_ST_UPVAL {
@@ -8594,7 +8841,17 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                 } else if op == L2_LD_TA_DATA {
                     canHoist = !loopSafepoint && !defInLoop[int(nd.a)] && (nd.c < i32(0) || !defInLoop[int(nd.c)])
                 } else if op == L2_LD_SLOT || op == L2_LD_SLOT_F64 || op == L2_LD_SLOT_I32 {
-                    let sMut = nd.b < i32(0) || nd.b >= i32(64) || (loopMutSlotMask & (u64(1) << int(nd.b))) != u64(0)
+                    var sMut = nd.b < i32(0) || nd.b >= i32(64) || (loopMutSlotMask & (u64(1) << int(nd.b))) != u64(0)
+                    // Shape-Based Alias Analysis (TBAA): distinct user shapes can NEVER alias when `!loopMutShape`!
+                    if sMut && !loopUnknownSlotMut && !loopMutShape {
+                        let ldSh = u32(nd.imm64 & u64(0xFFFFFFFF))
+                        if ldSh >= js_cage.FIRST_USER_SCHEMA {
+                            sMut = false
+                            for mi in 0..len(loopMutSlotSh) {
+                                if loopMutSlotSh[mi] == ldSh && loopMutSlotIdx[mi] == nd.b { sMut = true; break }
+                            }
+                        }
+                    }
                     canHoist = !sMut && !loopSafepoint && !defInLoop[int(nd.a)]
                 }
                 var useSnap = nd.aux
@@ -8631,6 +8888,63 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                 g.blocks[hbIdx].nodes = keptIds
                 for hi in 0..len(hoistedIds) {
                     insertBeforeTerm(g, preHdr, hoistedIds[hi])
+                }
+            }
+        }
+
+        // Global-Rooted Chain Hoisting across conditional loop blocks (e.g. `Direction.FORWARD`, `Strength.REQUIRED`):
+        // When `!loopMutGlobal && !loopMutShape && !loopSafepoint`, hoist `L2_LD_GLOBAL` and its proven-live
+        // `L2_CHECK_OBJ` -> `L2_CHECK_SHAPE` -> TBAA-invariant `L2_LD_SLOT` chain to `preHdr` with `preHdrSnap`.
+        if allowArrHoist && preHdrSnap >= i32(0) && !loopMutGlobal && !loopMutShape && !loopSafepoint &&
+           vm.h.cellShape(vm.h.globalOff) != js_cage.SCHEMA_DICT {
+            var isGlobChain = array(len(g.nodes), false)
+            var globOffMap = array(len(g.nodes), u32(0))
+            for b in (hdr + 1)..(endB + 1) {
+                var hoistedG: []int = []
+                var keptG: []int = withCapacity(len(g.blocks[b].nodes))
+                for ni in 0..len(g.blocks[b].nodes) {
+                    let id = g.blocks[b].nodes[ni]
+                    let nd = g.nodes[id]
+                    let op = nd.op
+                    var hoistIt = false
+                    if op == L2_LD_GLOBAL {
+                        hoistIt = true
+                        let gVal = vm.h.readObjSlot(vm.h.globalOff, int(nd.a))
+                        isGlobChain[id] = true
+                        if js_val.isObj(gVal) { globOffMap[id] = js_val.asObjOff(gVal) }
+                    } else if op == L2_CHECK_OBJ && nd.a >= i32(0) && !defInLoop[int(nd.a)] && isGlobChain[int(nd.a)] && globOffMap[int(nd.a)] != u32(0) {
+                        hoistIt = true
+                        isGlobChain[id] = true
+                        globOffMap[id] = globOffMap[int(nd.a)]
+                    } else if op == L2_CHECK_SHAPE && nd.a >= i32(0) && !defInLoop[int(nd.a)] && isGlobChain[int(nd.a)] && globOffMap[int(nd.a)] != u32(0) {
+                        let expSh = js_val.i32ToU32Bits(nd.b)
+                        if vm.h.cellShape(globOffMap[int(nd.a)]) == expSh { hoistIt = true }
+                    } else if (op == L2_LD_SLOT || op == L2_LD_SLOT_F64 || op == L2_LD_SLOT_I32) &&
+                              nd.a >= i32(0) && !defInLoop[int(nd.a)] && isGlobChain[int(nd.a)] && globOffMap[int(nd.a)] != u32(0) &&
+                              nd.b >= i32(0) && nd.b < i32(7) {
+                        let ldSh = u32(nd.imm64 & u64(0xFFFFFFFF))
+                        if ldSh >= js_cage.FIRST_USER_SCHEMA && vm.h.cellShape(globOffMap[int(nd.a)]) == ldSh {
+                            var sMutG = (loopMutSlotMask & (u64(1) << int(nd.b))) != u64(0)
+                            if sMutG && !loopUnknownSlotMut {
+                                sMutG = false
+                                for mi in 0..len(loopMutSlotSh) {
+                                    if loopMutSlotSh[mi] == ldSh && loopMutSlotIdx[mi] == nd.b { sMutG = true; break }
+                                }
+                            }
+                            if !sMutG { hoistIt = true }
+                        }
+                    }
+                    if hoistIt {
+                        if (nd.flags & NF_DEOPT) != u16(0) && nd.aux >= i32(0) { g.nodes[id].aux = preHdrSnap }
+                        defInLoop[id] = false
+                        append(mut &hoistedG, id)
+                    } else {
+                        append(mut &keptG, id)
+                    }
+                }
+                if len(hoistedG) > 0 {
+                    g.blocks[b].nodes = keptG
+                    for hi in 0..len(hoistedG) { insertBeforeTerm(g, preHdr, hoistedG[hi]) }
                 }
             }
         }
@@ -14524,9 +14838,10 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
             ec.cb.movRR(x64_v3.R11, x64_v3.R10); ec.cb.shrImm(x64_v3.R11, 48)
             ec.cb.cmp32Imm(x64_v3.R11, int(js_val.TAG16_INT))
             let pSAInt = ec.cb.jccRel32(x64_v3.CC_E)
+            ec.cb.mov32RR(x64_v3.R11, x64_v3.R11)
             ec.cb.and32Imm(x64_v3.R11, 0x7FFF)
             ec.cb.cmp32Imm(x64_v3.R11, 0x7FF8)
-            addColdDeopt(ec, ec.cb.jccRel32(x64_v3.CC_A), snap)
+            let pSANotNum = ec.cb.jccRel32(x64_v3.CC_A)
             ec.cb.movqXmmR64(0, x64_v3.R10)
             let pSADone = ec.cb.jmpRel32()
             ec.cb.patchRel32(pSAInt, ec.cb.pos())
@@ -14549,8 +14864,27 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
             let pSCNeN = ec.cb.jccRel32(x64_v3.CC_NE)
             ec.cb.movImm32(dst, if isNe { 0 } else { 1 })
             append(mut &ec.hotLinks, L2HotLink{coldPatchAt: ec.cb.jmpRel32(), hotTarget: endPos})
+
+            // `a` is not a number (and `a != b`): unless BOTH are TAG16_HSTR with >=1 HeapStr, strictly NOT equal!
+            ec.cb.patchRel32(pSANotNum, ec.cb.pos())
+            ec.cb.movRR(x64_v3.R11, x64_v3.R10); ec.cb.shrImm(x64_v3.R11, 48)
+            ec.cb.cmp32Imm(x64_v3.R11, int(js_val.TAG16_HSTR))
+            let pSANotHstr = ec.cb.jccRel32(x64_v3.CC_NE)
+            emitColdLoadGpr(g, mut &ec.cb, ec.gcSpillBase, ec.rspDelta, int(nd.b), x64_v3.R11)
+            ec.cb.push(x64_v3.R10)
+            ec.cb.movRR(x64_v3.R10, x64_v3.R11); ec.cb.shrImm(x64_v3.R10, 48)
+            ec.cb.cmp32Imm(x64_v3.R10, int(js_val.TAG16_HSTR))
+            ec.cb.pop(x64_v3.R10)
+            let pSBNotHstr = ec.cb.jccRel32(x64_v3.CC_NE)
+            // Both TAG16_HSTR with different bits: if BOTH are interned syms (bit 31 == 0), strictly NOT equal!
+            ec.cb.or32RR(x64_v3.R10, x64_v3.R11)
+            ec.cb.test32RR(x64_v3.R10, x64_v3.R10)
+            let pBothSymNe = ec.cb.jccRel32(x64_v3.CC_NS)
+            addColdDeopt(ec, ec.cb.jmpRel32(), snap)
+
             let cSNeL = ec.cb.pos()
             ec.cb.patchRel32(pSBNotNum, cSNeL); ec.cb.patchRel32(pSCNeP, cSNeL); ec.cb.patchRel32(pSCNeN, cSNeL)
+            ec.cb.patchRel32(pSANotHstr, cSNeL); ec.cb.patchRel32(pSBNotHstr, cSNeL); ec.cb.patchRel32(pBothSymNe, cSNeL)
             ec.cb.movImm32(dst, if isNe { 1 } else { 0 })
             append(mut &ec.hotLinks, L2HotLink{coldPatchAt: ec.cb.jmpRel32(), hotTarget: endPos})
         }
@@ -14678,23 +15012,34 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
             addHotDeopt(ec, ec.hb.jccRel32(x64_v3.CC_NE), snap)
             ec.hb.mov32RR(x64_v3.R10, x64_v3.R10)
         }
-        // Save envOff in [RSP - 8]? No, never write below RSP! Use push/pop? Wait: only deopt if slotIdx >= 3 & ov == 0.
-        // Simpler: if slotIdx < 3, store directly!
         if slotIdx >= 3 {
-            // Check cap7 before clobbering anything
+            // Check cap7 (and overflow buffer when slotIdx >= 7) BEFORE clobbering anything!
             ec.hb.movLoad32Sib(x64_v3.R11, x64_v3.R14, x64_v3.R10, 1, 4)
             ec.hb.and32Imm(x64_v3.R11, 1)
-            addHotDeopt(ec, ec.hb.jccRel32(x64_v3.CC_E), snap) // overflow upval store -> deopt
-            if slotIdx >= 7 { addHotDeopt(ec, ec.hb.jmpRel32(), snap); return }
+            addHotDeopt(ec, ec.hb.jccRel32(x64_v3.CC_E), snap)
+            if slotIdx >= 7 {
+                ec.hb.movLoad32Sib(x64_v3.R11, x64_v3.R14, x64_v3.R10, 1, 4)
+                ec.hb.and32Imm(x64_v3.R11, -8)
+                ec.hb.test32RR(x64_v3.R11, x64_v3.R11)
+                addHotDeopt(ec, ec.hb.jccRel32(x64_v3.CC_E), snap)
+                ec.hb.cmpMem32ImmSib(x64_v3.R14, x64_v3.R11, 1, 4, slotIdx - 7)
+                addHotDeopt(ec, ec.hb.jccRel32(x64_v3.CC_BE), snap)
+            }
         }
-        // envOff is in R10. Box valId into R11 (if valId is REP_F64, emitBox uses XMM0 and only dstReg!).
-        // Wait: emitBoxNodeToGpr uses scratchReg for REP_BOOL/REP_PTR! Save R10 on stack temporarily (no deopt below!).
         ec.hb.push(x64_v3.R10)
         ec.rspDelta += 8
         emitBoxNodeToGpr(g, ec, valId, x64_v3.R11, x64_v3.R10)
         ec.hb.pop(x64_v3.R10)
         ec.rspDelta -= 8
-        ec.hb.movStore64Sib(x64_v3.R14, x64_v3.R10, 1, 8 + slotIdx * 8, x64_v3.R11)
+        if slotIdx < 7 {
+            ec.hb.movStore64Sib(x64_v3.R14, x64_v3.R10, 1, 8 + slotIdx * 8, x64_v3.R11)
+        } else {
+            ec.hb.push(x64_v3.R10)
+            ec.hb.movLoad32Sib(x64_v3.R10, x64_v3.R14, x64_v3.R10, 1, 4)
+            ec.hb.and32Imm(x64_v3.R10, -8)
+            ec.hb.movStore64Sib(x64_v3.R14, x64_v3.R10, 1, 8 + (slotIdx - 7) * 8, x64_v3.R11)
+            ec.hb.pop(x64_v3.R10)
+        }
         if !isNonRefRep(g.nodes[valId].rep) {
             // Inline conservative card mark for old env
             ec.hb.cmp32Imm(x64_v3.R10, int(js_cage.OLD_CELL_BASE))
@@ -16289,15 +16634,15 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
         ec.hb.movLoad32Sib(x64_v3.R10, x64_v3.R14, ptrR, 1, 0)
         ec.hb.cmp32Imm(x64_v3.R10, int(js_cage.SCHEMA_ARRAY))
         let pNotArr = ec.hb.jccRel32(x64_v3.CC_NE)
-        // Dense SCHEMA_ARRAY fast path (in-bounds, or exact append when auxOff has cap > idx!)
+        // Dense SCHEMA_ARRAY fast path (in-bounds, or exact append when auxOff has cap > idx; cold Nursery grow via stElemFastIntAddr!)
         let ptrR2 = loadGprOrReg(g, ec, ptrId, x64_v3.R10)
         let idxR2 = loadGprOrReg(g, ec, idxId, x64_v3.R11)
         ec.hb.movLoad32Sib(x64_v3.R10, x64_v3.R14, ptrR2, 1, 4) // auxOff
         ec.hb.test32RR(x64_v3.R10, x64_v3.R10)
-        addHotDeopt(ec, ec.hb.jccRel32(x64_v3.CC_E), snap)
+        let pArrNoAux = ec.hb.jccRel32(x64_v3.CC_E)
         ec.hb.movLoad32Sib(x64_v3.R10, x64_v3.R14, x64_v3.R10, 1, 4) // cap at [aux+4]
         ec.hb.cmp32RR(idxR2, x64_v3.R10)
-        addHotDeopt(ec, ec.hb.jccRel32(x64_v3.CC_AE), snap) // >= cap (or negative) -> hard deopt (avoid Tier-0 trap!)
+        let pArrGrow = ec.hb.jccRel32(x64_v3.CC_AE)
         let ptrR3 = loadGprOrReg(g, ec, ptrId, x64_v3.R10)
         ec.hb.movLoad32Sib(x64_v3.R10, x64_v3.R14, ptrR3, 1, 8) // len
         let idxR3 = loadGprOrReg(g, ec, idxId, x64_v3.R11)
@@ -16363,6 +16708,38 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
             ec.hb.patchRel32(pY, ec.hb.pos())
         }
         let afterStArr = ec.hb.pos()
+
+        // Cold Nursery SCHEMA_ARRAY auto-grow via shared L1i `stElemFastIntAddr` (ZERO hard deopts, ZERO safepoint spills!)
+        let coldArrGrow = ec.cb.pos()
+        append(mut &ec.coldLinks, L2ColdLink{hotPatchAt: pArrNoAux, coldTarget: coldArrGrow})
+        append(mut &ec.coldLinks, L2ColdLink{hotPatchAt: pArrGrow, coldTarget: coldArrGrow})
+        ec.cb.push(x64_v3.RAX); ec.cb.push(x64_v3.RCX); ec.cb.push(x64_v3.RDX)
+        ec.cb.push(x64_v3.R8); ec.cb.push(x64_v3.R9); ec.cb.push(x64_v3.R9) // 48B = 16B aligned!
+        ec.rspDelta += 48
+        emitColdBoxToGpr(g, mut &ec.cb, ec.gcSpillBase, ec.rspDelta, valId, x64_v3.R10, x64_v3.R11)
+        ec.cb.push(x64_v3.R10); ec.rspDelta += 8
+        emitColdLoadGpr(g, mut &ec.cb, ec.gcSpillBase, ec.rspDelta, ptrId, x64_v3.R10)
+        ec.cb.mov32RR(x64_v3.R10, x64_v3.R10)
+        ec.cb.movImm64(x64_v3.R11, js_val.TAG_OBJ)
+        ec.cb.orRR(x64_v3.R10, x64_v3.R11)
+        ec.cb.push(x64_v3.R10); ec.rspDelta += 8
+        emitColdLoadGpr(g, mut &ec.cb, ec.gcSpillBase, ec.rspDelta, idxId, x64_v3.R9)
+        ec.cb.mov32RR(x64_v3.R9, x64_v3.R9)
+        ec.cb.orRR(x64_v3.R9, x64_v3.R15)
+        ec.cb.pop(x64_v3.RDX); ec.rspDelta -= 8
+        ec.cb.pop(x64_v3.RAX); ec.rspDelta -= 8
+        ec.cb.movImm64(x64_v3.R11, js_val.intBitsToU64(ctx.stElemFastIntAddr))
+        ec.cb.callReg(x64_v3.R11)
+        ec.cb.test32RR(x64_v3.R10, x64_v3.R10)
+        let pGrowStBail = ec.cb.jccRel32(x64_v3.CC_NE)
+        ec.cb.pop(x64_v3.R9); ec.cb.pop(x64_v3.R9); ec.cb.pop(x64_v3.R8)
+        ec.cb.pop(x64_v3.RDX); ec.cb.pop(x64_v3.RCX); ec.cb.pop(x64_v3.RAX)
+        append(mut &ec.hotLinks, L2HotLink{coldPatchAt: ec.cb.jmpRel32(), hotTarget: afterStArr})
+        ec.cb.patchRel32(pGrowStBail, ec.cb.pos())
+        ec.cb.pop(x64_v3.R9); ec.cb.pop(x64_v3.R9); ec.cb.pop(x64_v3.R8)
+        ec.cb.pop(x64_v3.RDX); ec.cb.pop(x64_v3.RCX); ec.cb.pop(x64_v3.RAX)
+        ec.rspDelta -= 48
+        addColdSoftDeopt(ec, ec.cb.jmpRel32(), snap)
 
         // TypedArray 9-way store dispatch moved to COLD buffer (`ec.cb`) — shrinks hot code by ~400B per site!
         let coldTaSt = ec.cb.pos()
@@ -16976,7 +17353,8 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
     if op == L2_NEW_ENV {
         let slots = int(nd.a)
         let cap7 = slots + 1 > 3
-        let cellBytes = if cap7 { 64 } else { 32 }
+        let ovSlots = if slots > 6 { slots - 6 } else { 0 }
+        let cellBytes = (if cap7 { 64 } else { 32 }) + (if ovSlots > 0 { 8 + ovSlots * 8 } else { 0 })
         let alignAdd = if cap7 { 63 } else { 31 }
         let alignMask = if cap7 { -64 } else { -32 }
         let isSafeEnv = (nd.flags & NF_SAFEPOINT) != u16(0)
@@ -16991,7 +17369,16 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
         let envReadyPos = ec.hb.pos()
         ec.hb.movStore32(x64_v3.R14, int(js_cage.CAGE_NURSERY_TOP_OFF), x64_v3.R11)
         ec.hb.movStoreImm32Sib(x64_v3.R14, x64_v3.R10, 1, 0, int(js_cage.SCHEMA_ENV))
-        ec.hb.movStoreImm32Sib(x64_v3.R14, x64_v3.R10, 1, 4, if cap7 { 1 } else { 0 })
+        if ovSlots > 0 {
+            ec.hb.mov32RR(x64_v3.R11, x64_v3.R10)
+            ec.hb.add32Imm(x64_v3.R11, 64)
+            ec.hb.movStore32Sib(x64_v3.R14, x64_v3.R11, 1, 0, x64_v3.R10) // ownerOff
+            ec.hb.movStoreImm32Sib(x64_v3.R14, x64_v3.R11, 1, 4, ovSlots) // capWords
+            ec.hb.or32Imm(x64_v3.R11, 1) // ovOff | AUX_FLAG_CAP7
+            ec.hb.movStore32Sib(x64_v3.R14, x64_v3.R10, 1, 4, x64_v3.R11)
+        } else {
+            ec.hb.movStoreImm32Sib(x64_v3.R14, x64_v3.R10, 1, 4, if cap7 { 1 } else { 0 })
+        }
         if nd.b < i32(0) {
             ec.hb.movImm64(x64_v3.R11, js_val.JS_NULL)
         } else {
@@ -17001,6 +17388,7 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
         ec.hb.movImm64(x64_v3.R11, js_val.JS_UNDEF)
         let nTot = if cap7 { 7 } else { 3 }
         for sk in 1..nTot { ec.hb.movStore64Sib(x64_v3.R14, x64_v3.R10, 1, 8 + sk * 8, x64_v3.R11) }
+        for ok in 0..ovSlots { ec.hb.movStore64Sib(x64_v3.R14, x64_v3.R10, 1, 64 + 8 + ok * 8, x64_v3.R11) }
         ec.hb.movImm64(x64_v3.R11, js_val.TAG_OBJ)
         ec.hb.orRR(x64_v3.R10, x64_v3.R11)
         if dst != x64_v3.R10 { ec.hb.movRR(dst, x64_v3.R10) }
@@ -18083,7 +18471,7 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
         ec.hb.movImm64(x64_v3.R10, js_val.intBitsToU64(ctx.fnTableAddr))
         ec.hb.addRR(x64_v3.R10, x64_v3.R9)
         ec.hb.movLoad32(x64_v3.R9, x64_v3.R10, 8); ec.hb.and32Imm(x64_v3.R9, 0xFFFF) // arity in R9
-        ec.hb.cmp32Imm(x64_v3.R9, 8)
+        ec.hb.cmp32Imm(x64_v3.R9, 16)
         let pBigArity = ec.hb.jccRel32(x64_v3.CC_A)
         if isFnCall {
             // Coerce null/undefined thisArg -> globalOff (committed past all cold fallbacks!)
