@@ -1600,80 +1600,231 @@ fn nestOk(sc: &Scope): Result[Unit, DbErr] {
 // q.lp: the items left-deep in FROM's order, each Join with its ON, and
 // WHERE's Filter over them. The frame it pushes stays for the planner and
 // the select list (endScope pops it).
+fn colCountErr(alias: &str, have: int, want: int): DbErr {
+    return e("42P10", &("table \"" + alias + "\" has " + have.toStr() + " columns available but " + want.toStr() + " columns specified"))
+}
+
+fn pushSubFrame(sc: mut &Scope, sp: SubPlan, refs: []Expr, coll: str, q: mut &Query) {
+    let top = len(sc.names.frames) - 1
+    append(mut &sc.names.frames[top].subRefs, refs)
+    append(mut &sc.names.frames[top].subOids, sp.oid)
+    append(mut &sc.names.frames[top].subNames, sp.name.clone())
+    append(mut &sc.names.frames[top].subColls, coll)
+    append(mut &sc.names.frames[top].subKinds, lexdb_sql.COLL_EXACT)
+    append(mut &sc.names.frames[top].subReads, 0)
+    append(mut &q.subs, sp)
+}
+
+fn bindFromSub(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, f: &lexdb_sql.FromItem, subStmt: &lexdb_sql.Stmt,
+               params: &[]Val, sc: mut &Scope, me: int, t: mut &rc Table, lateral: mut &bool,
+               item: mut &lexdb_bind.LPlan, planned: mut &[][]SubPlan): Result[Unit, DbErr] {
+    try nestOk(sc)
+    sc.names.frames[me].hidden = !f.lateral
+    let planning = if lexdb_graph.isGraph(subStmt) { planSub(st, txn, &(try lexdb_graph.expand(st, txn, subStmt)), params, sc, false) } else { planSub(st, txn, subStmt, params, sc, false) }
+    sc.names.frames[me].hidden = false
+    var sp = try planning
+    let spLp = if subStmt.cte >= 0 { lexdb_bind.noPlan() } else { lexdb_plan.takeLp(mut &sp.sel) }
+    lateral = len(sp.sel.q.refs) > 0
+    if lateral && lexdb_plan.keepsRight(f.join) {
+        return Err(e("42P10", "a LATERAL subquery cannot be the right side of a RIGHT or FULL JOIN"))
+    }
+    let nHid = if lateral { lexdb_plan.lateralGroup(mut &sp, sc.names.base, f.join, lexdb_plan.onTrue(&f.on)) } else { 0 }
+    if nHid > 0 { lateral = false }
+    if lateral { latBatchOf(subStmt, mut &sp) }
+    let fcols = fromCols(&sp.sel)
+    if len(f.cols) > len(fcols) - nHid { return Err(colCountErr(&f.alias, len(fcols) - nHid, len(f.cols))) }
+    for i in 0..len(fcols) {
+        let name = if i < len(f.cols) { f.cols[i].clone() } else { fcols[i].name.clone() }
+        var col = lexdb_sql.colDef(&name, outType(&fcols[i]), false)
+        if col.typ.oid == lexdb_sql.OID_BPCHAR && sp.sel.setop == 0 && i < len(sp.sel.exprs) { col.typ.len = lexdb_bind.bpLen(&sp.sel.exprs[i], &sp.sel.q.cols) }
+        if i >= len(f.cols) || (f.cols[i] == "dummy" && sp.sel.srf == "#values:01") { col.spell = if i >= len(f.cols) { fcols[i].spell.clone() } else { "DUMMY" } }
+        else if i < len(subStmt.spells) { col.spell = subStmt.spells[i].clone() }
+        col.coll = fcols[i].coll.clone()
+        col.collDef = outCollDefault(&sp.sel, i, &sc.names)
+        append(mut &t.unshare().cols, col)
+    }
+    if lexdb_parse.isTreeSub(subStmt) { lexdb_bind.treeUsing(fcols, &sp.sel.q.cols, mut &t.unshare().cols) }
+    item = if subStmt.cte >= 0 { lexdb_bind.LPlan.CteRef(subStmt.cte, false, outBCols(fcols)) } else { spLp }
+    append(mut &planned[f.sub], sp)
+    return Ok(Unit{})
+}
+
+fn bindFromRel(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, f: &lexdb_sql.FromItem, params: &[]Val,
+               nSubs: int, sc: mut &Scope, me: int, t: mut &rc Table, item: mut &lexdb_bind.LPlan,
+               viewSrc: mut &int, viewName: mut &str, views: mut &[]SubPlan): Result[Unit, DbErr] {
+    var tname = f.table.clone()
+    for r in sc.rn {
+        let rp = strings.split(&r, lexdb_catalog.RN_SEP)
+        if len(rp) == 3 && rp[0] == "t" && rp[1] == f.table { tname = rp[2].toStr() }
+    }
+    var found: Option[rc Table] = None
+    match lexdb_trigger.virtualRel(txn.sql.sess, &tname) {
+        Some(vt) { found = Some(rc(vt)) }
+        None { found = try findTableRc(st, txn, &tname) }
+    }
+    if found.isNone() {
+        match try findSeq(st, txn, &f.table) {
+            Some(d) { t = rc(seqRelation(&d)) }
+            None { return Err(e("42P01", &("relation \"" + lexdb_sql.shown(&f.table) + "\" does not exist"))) }
+        }
+    } else {
+        t = found.unwrap()
+    }
+    if t.name != sc.target && !strings.startsWith(&t.view, lexdb_trigger.TRG_REL) {
+        try scCheck(st, txn, sc, &t.name, &(if len(t.view) > 0 { "view" } else { "table" }))
+        if len(t.view) == 0 && lexdb_mview.isUnpopPgMv(&t) {
+            return Err(lexdb_base.errDetail("55000", &("materialized view \"" + lexdb_sql.baseName(&t.name) + "\" has not been populated"),
+                                            "", "Use the REFRESH MATERIALIZED VIEW command."))
+        }
+        if len(t.view) == 0 && lexdb_mview.isOqcMv(&t) { t = rc(mvOqcRelation(&t)) }
+    }
+    if len(t.view) > 0 {
+        if len(sc.names.frames) > 64 { return Err(e("42P17", &("infinite recursion detected in rules for relation \"" + lexdb_sql.shown(&f.table) + "\""))) }
+        try nestOk(sc)
+        var vs = try viewQuery(&t)
+        let fg = try lexdb_routine.viewPlfGone(st, txn, &t.view)
+        if fg == "!" { return Err(viewErr(st, txn, &t, e("42703", "a function the view calls is gone"))) }
+        if len(fg) > 1 { return Err(e("ORA04067", &("not executed, package body \"" + fg + "\" does not exist"))) }
+        let vowner = (try lexdb_priv.readAcl(st, txn, &lexdb_catalog.relObj(&t.name))).owner
+        if len(vowner) > 0 { append(mut &sc.asRole, vowner.clone()) }
+        sc.names.frames[me].hidden = true
+        let outerRn = replace(mut &sc.rn, t.rn.clone())
+        var planning = planSub(st, txn, &vs, params, sc, false)
+        let wide = match &planning { Ok(x) { lexdb_viewdep.narrowed(&t, &x.sel.outs, mut &vs) } Err(_) { Ok(false) } }
+        if wide.isErr() { planning = Err(wide.unwrapErr()) } else if wide.unwrap() { planning = planSub(st, txn, &vs, params, sc, false) }
+        sc.rn = outerRn
+        sc.names.frames[me].hidden = false
+        if len(vowner) > 0 { let x = pop(mut &sc.asRole) }
+        var sp = try viewPlanned(st, txn, &t, move(planning))
+        item = lexdb_plan.takeLp(mut &sp.sel)
+        viewName = t.name.toStr()
+        if len(f.cols) > len(t.cols) { return Err(colCountErr(&f.alias, len(t.cols), len(f.cols))) }
+        var vt = Table{name: f.alias.clone(), tree: -1, cols: [], pk: [], indexes: [], slots: [], width: 0, checks: [], fks: [], refBy: [], layouts: [], lays: [],
+                       view: "", deps: [], rn: [], onCommit: 0, spell: "", pkName: "", invalid: []}
+        for i in 0..len(sp.sel.outs) {
+            let name = if i < len(f.cols) { f.cols[i].clone() } else if i < len(t.cols) { t.cols[i].name.clone() } else { sp.sel.outs[i].name.clone() }
+            var col = lexdb_sql.colDef(&name, outType(&sp.sel.outs[i]), false)
+            if col.typ.oid == lexdb_sql.OID_BPCHAR && sp.sel.setop == 0 && i < len(sp.sel.exprs) { col.typ.len = lexdb_bind.bpLen(&sp.sel.exprs[i], &sp.sel.q.cols) }
+            col.spell = if i < len(f.cols) { (if f.cols[i] == "dummy" && sp.sel.srf == "#values:01" { "DUMMY" } else { "" }) } else if i < len(t.cols) { t.cols[i].spell.clone() } else { sp.sel.outs[i].spell.clone() }
+            col.coll = sp.sel.outs[i].coll.clone()
+            append(mut &vt.cols, col)
+        }
+        viewSrc = nSubs + len(views)
+        sp.view = Some(lexdb_plan.ViewSrc{stmt: vs, owner: vowner, rn: t.rn.clone()})
+        if !strings.startsWith(&t.view, SEQ_REL) && !strings.startsWith(&t.view, MV_OQC_REL) && !strings.startsWith(&t.view, lexdb_trigger.TRG_REL) && len(sc.works) == 0 && selPure(&sp.sel) {
+            sp.viewKey = t.name.toStr()
+        }
+        append(views, sp)
+        t = rc(vt)
+    } else if len(f.cols) > 0 {
+        if len(f.cols) > len(t.cols) { return Err(colCountErr(&f.alias, len(t.cols), len(f.cols))) }
+        var was: []str = []
+        if lexdb_gen.anyVirtual(&t.cols) { for c in t.cols { append(mut &was, c.name.clone()) } }
+        for i in 0..len(f.cols) {
+            let tw = t.unshare()
+            tw.cols[i].name = f.cols[i].clone()
+            tw.cols[i].spell = ""
+        }
+        if len(was) > 0 { lexdb_gen.renamedGens(mut &t.unshare().cols, &was) }
+    } else if len(sc.rn) > 0 {
+        for r in sc.rn {
+            let rp = strings.split(&r, lexdb_catalog.RN_SEP)
+            if len(rp) != 4 || rp[0] != "c" || rp[1] != t.name { continue }
+            let ci = lexdb_bind.colIndex(&t.cols, &rp[2].toStr())
+            if ci >= 0 {
+                let tw = t.unshare()
+                tw.cols[ci].name = rp[3].toStr()
+                tw.cols[ci].spell = ""
+            }
+        }
+    }
+    return Ok(Unit{})
+}
+
+fn bindFromUsing(f: &lexdb_sql.FromItem, q: mut &Query, sc: mut &Scope, me: int, tree: int, first: int,
+                 order: &[]int, merged: mut &[]int, gone: mut &[]int): Result[Option[Expr], DbErr] {
+    var names: []str = []
+    if f.natural {
+        for i in order {
+            if i < tree || i >= first || lexdb_catalog.hiddenName(&q.cols[i].name) || q.cols[i].using == lexdb_sql.USING_HIDDEN { continue }
+            let nm = lexdb_bind.colPart(&q.cols[i].name)
+            if lexdb_base.hasStr(&names, &nm) { continue }
+            var both = false
+            for j in first..len(q.cols) { if lexdb_bind.colPart(&q.cols[j].name) == nm && !lexdb_catalog.hiddenName(&q.cols[j].name) { both = true } }
+            if both { append(mut &names, nm) }
+        }
+    } else {
+        for u in f.using {
+            if lexdb_base.hasStr(&names, &u) { return Err(e("42701", &("column name \"" + u + "\" appears more than once in USING clause"))) }
+            append(mut &names, u.clone())
+        }
+    }
+    var conds: []Expr = []
+    for nm in names {
+        let li = try lexdb_bind.usingSide(&q.cols, tree, first, &nm, &"left")
+        let ri = try lexdb_bind.usingSide(&q.cols, first, len(q.cols), &nm, &"right")
+        let lx = lexdb_bind.colExpr(&q.cols, li)
+        append(mut &conds, Expr.Bin("=", lx, Expr.Col(q.cols[ri].name.clone(), ri)))
+        if f.join == lexdb_sql.J_RIGHT {
+            q.cols[li].using = lexdb_sql.USING_HIDDEN
+            append(merged, ri)
+            append(gone, li)
+        } else if f.join == lexdb_sql.J_FULL {
+            let was = replace(mut &q.cols[li].using, "")
+            q.cols[li].using = if len(was) > 0 { was + "\x1f" + q.cols[ri].name } else { q.cols[ri].name.clone() }
+            q.cols[ri].using = lexdb_sql.USING_HIDDEN
+            append(merged, li)
+            append(gone, ri)
+        } else {
+            q.cols[ri].using = lexdb_sql.USING_HIDDEN
+            append(merged, li)
+            append(gone, ri)
+        }
+    }
+    var uon: Option[Expr] = None
+    if len(conds) > 0 {
+        var x = pop(mut &conds)
+        while len(conds) > 0 { x = Expr.Bin("and", pop(mut &conds), x) }
+        uon = Some(x)
+    }
+    for i in 0..len(sc.names.frames[me].cols) {
+        let ci = lexdb_bind.colIndex(&q.cols, &sc.names.frames[me].cols[i].name)
+        if ci >= 0 { sc.names.frames[me].cols[i].using = q.cols[ci].using.clone() }
+    }
+    return Ok(uon)
+}
+
 fn bindFrom(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, from: &[]lexdb_sql.FromItem, where: &Option[Expr],
             params: &[]Val, subs: &[]lexdb_sql.Stmt, sc: mut &Scope, q: mut &Query): Result[FromBound, DbErr] {
-    // a subquery in FROM is planned first: it sees the queries around this
-    // one, not this one's tables
     var planned: [][]SubPlan = []
     for i in 0..len(subs) { append(mut &planned, []) }
-    // its scope comes first, its columns added as its tables are read: a
-    // LATERAL subquery sees the tables before it, another none of them
     append(mut &sc.names.frames, Frame{cols: [], exact: [], refs: [], refOids: [], subRefs: [], subOids: [], subNames: [], subColls: [], subKinds: [], subReads: [], hidden: false})
     let me = len(sc.names.frames) - 1
-    var views: []SubPlan = []              // the views read, planned (9.82)
-    var usingOn: []Option[Expr] = []       // per FROM item, the ON its USING or NATURAL makes (9.93)
-    var order: []int = []                  // the columns in *'s order
+    var views: []SubPlan = []
+    var usingOn: []Option[Expr] = []
+    var order: []int = []
     var anyUsing = false
-    var tree = 0                           // the first column of the join tree being built (after the last comma)
-    var items: []lexdb_bind.LPlan = []     // per FROM item, its logical plan (Query.lp)
+    var tree = 0
+    var items: []lexdb_bind.LPlan = []
     for f in from {
         for lv in q.levels {
             if lv.alias == f.alias { return Err(e("42712", &("table name \"" + f.alias + "\" specified more than once"))) }
         }
         var viewSrc = -1
-        var item = lexdb_bind.noPlan()         // its plan, before its columns are renamed into the row (Sub)
+        var item = lexdb_bind.noPlan()
         var viewName = ""
         var t = rc(Table{name: f.alias.clone(), tree: -1, cols: [], pk: [], indexes: [], slots: [], width: 0, checks: [], fks: [], refBy: [], layouts: [], lays: [],
                          view: "", deps: [], rn: [], onCommit: 0, spell: "", pkName: "", invalid: []})
         var lateral = false
         if f.sub >= 0 {
-            try nestOk(sc)
-            sc.names.frames[me].hidden = !f.lateral
-            let planning = if lexdb_graph.isGraph(&subs[f.sub]) { planSub(st, txn, &(try lexdb_graph.expand(st, txn, &subs[f.sub])), params, sc, false) } else { planSub(st, txn, &subs[f.sub], params, sc, false) }     // (GRAPH_TABLE: its query, O22)
-            sc.names.frames[me].hidden = false
-            var sp = try planning
-            // (a CTE's use: its body's plan stays in its SubPlan, bound per use today)
-            let spLp = if subs[f.sub].cte >= 0 { lexdb_bind.noPlan() } else { lexdb_plan.takeLp(mut &sp.sel) }
-            // outer values: run per row of the tables before it (and cached by them)
-            lateral = len(sp.sel.q.refs) > 0
-            if lateral && lexdb_plan.keepsRight(f.join) {
-                return Err(e("42P10", "a LATERAL subquery cannot be the right side of a RIGHT or FULL JOIN"))
-            }
-            // with an aggregate, a join and a grouping where it may be (optimizer 51, 5e): its keys hidden columns after its own
-            let nHid = if lateral { lexdb_plan.lateralGroup(mut &sp, sc.names.base, f.join, lexdb_plan.onTrue(&f.on)) } else { 0 }
-            if nHid > 0 { lateral = false }
-            // run per row: a batch of outer rows' integer keys run once, grouped (latPrefetch), where its shape allows
-            if lateral { latBatchOf(&subs[f.sub], mut &sp) }
-            let fcols = fromCols(&sp.sel)
-            if len(f.cols) > len(fcols) - nHid {
-                return Err(e("42P10", &("table \"" + f.alias + "\" has " + (len(fcols) - nHid).toStr() + " columns available but " +
-                             len(f.cols).toStr() + " columns specified")))
-            }
-            for i in 0..len(fcols) {
-                let name = if i < len(f.cols) { f.cols[i].clone() } else { fcols[i].name.clone() }
-                var col = lexdb_sql.colDef(&name, outType(&fcols[i]), false)
-                // a char(n) column read as it is: of length n (W10's GROUP BY and DISTINCT compare it exactly)
-                if col.typ.oid == lexdb_sql.OID_BPCHAR && sp.sel.setop == 0 && i < len(sp.sel.exprs) { col.typ.len = lexdb_bind.bpLen(&sp.sel.exprs[i], &sp.sel.q.cols) }
-                if i >= len(f.cols) || (f.cols[i] == "dummy" && sp.sel.srf == "#values:01") { col.spell = if i >= len(f.cols) { fcols[i].spell.clone() } else { "DUMMY" } }
-                else if i < len(subs[f.sub].spells) { col.spell = subs[f.sub].spells[i].clone() }     // T-SQL's and Oracle's names as written
-                col.coll = fcols[i].coll.clone()
-                col.collDef = outCollDefault(&sp.sel, i, &sc.names)
-                append(mut &t.unshare().cols, col)
-            }
-            // a join tree's subquery (lexdb_parse's nestTree): its columns keep their names, and what USING made of them
-            if lexdb_parse.isTreeSub(&subs[f.sub]) { lexdb_bind.treeUsing(fcols, &sp.sel.q.cols, mut &t.unshare().cols) }
-            item = if subs[f.sub].cte >= 0 { lexdb_bind.LPlan.CteRef(subs[f.sub].cte, false, outBCols(fcols)) } else { spLp }
-            append(mut &planned[f.sub], sp)
+            try bindFromSub(st, txn, &f, &subs[f.sub], params, sc, me, mut &t, mut &lateral, mut &item, mut &planned)
         } else if f.work >= 0 {
             var w = -1
             for i in 0..len(sc.works) { if sc.works[i].id == f.work { w = i } }
             if w < 0 {
                 return Err(e("42P19", &("recursive reference to query \"" + f.table + "\" must not appear within its non-recursive term")))
             }
-            if len(f.cols) > len(sc.works[w].cols) {
-                return Err(e("42P10", &("table \"" + f.alias + "\" has " + len(sc.works[w].cols).toStr() + " columns available but " +
-                             len(f.cols).toStr() + " columns specified")))
-            }
+            if len(f.cols) > len(sc.works[w].cols) { return Err(colCountErr(&f.alias, len(sc.works[w].cols), len(f.cols))) }
             for i in 0..len(sc.works[w].cols) {
                 let name = if i < len(f.cols) { f.cols[i].clone() } else { sc.works[w].cols[i].name.clone() }
                 var col = lexdb_sql.colDef(&name, sc.works[w].cols[i].typ, false)
@@ -1686,125 +1837,22 @@ fn bindFrom(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, from: &[]lexdb_sq
             for i in 0..len(sc.works[w].cols) { append(mut &wcols, lexdb_bind.bcolOf(i, &sc.works[w].cols[i])) }
             item = lexdb_bind.LPlan.CteRef(f.work, true, wcols)
         } else {
-            var tname = f.table.clone()
-            for r in sc.rn {
-                let rp = strings.split(&r, lexdb_catalog.RN_SEP)
-                if len(rp) == 3 && rp[0] == "t" && rp[1] == f.table { tname = rp[2].toStr() }
-            }
-            var found: Option[rc Table] = None
-            match lexdb_trigger.virtualRel(txn.sql.sess, &tname) {
-                Some(vt) { found = Some(rc(vt)) }
-                None { found = try findTableRc(st, txn, &tname) }
-            }
-            if found.isNone() {
-                // a sequence: its one row (9.117), as a view of it
-                match try findSeq(st, txn, &f.table) {
-                    Some(d) { t = rc(seqRelation(&d)) }
-                    None { return Err(e("42P01", &("relation \"" + lexdb_sql.shown(&f.table) + "\" does not exist"))) }
-                }
-            } else {
-                t = found.unwrap()
-            }
-            if t.name != sc.target && !strings.startsWith(&t.view, lexdb_trigger.TRG_REL) {
-                try scCheck(st, txn, sc, &t.name, &(if len(t.view) > 0 { "view" } else { "table" }))
-                if len(t.view) == 0 && lexdb_mview.isUnpopPgMv(&t) {
-                    return Err(lexdb_base.errDetail("55000", &("materialized view \"" + lexdb_sql.baseName(&t.name) + "\" has not been populated"),
-                                                    "", "Use the REFRESH MATERIALIZED VIEW command."))
-                }
-                if len(t.view) == 0 && lexdb_mview.isOqcMv(&t) {
-                    t = rc(mvOqcRelation(&t))
-                }
-            }
-            if len(t.view) > 0 {
-                // a view: its query planned as a subquery in FROM (9.82),
-                // its plan after the statement's own subqueries; its
-                // relations read as its owner (9.83)
-                if len(sc.names.frames) > 64 { return Err(e("42P17", &("infinite recursion detected in rules for relation \"" + lexdb_sql.shown(&f.table) + "\""))) }
-                try nestOk(sc)
-                var vs = try viewQuery(&t)
-                let fg =try lexdb_routine.viewPlfGone(st, txn, &t.view)       // (a stored function it calls is gone: ORA-04063, 04067)
-                if fg == "!" { return Err(viewErr(st, txn, &t, e("42703", "a function the view calls is gone"))) }
-                if len(fg) > 1 { return Err(e("ORA04067", &("not executed, package body \"" + fg + "\" does not exist"))) }
-                let vowner = (try lexdb_priv.readAcl(st, txn, &lexdb_catalog.relObj(&t.name))).owner
-                if len(vowner) > 0 { append(mut &sc.asRole, vowner.clone()) }
-                sc.names.frames[me].hidden = true
-                let outerRn = replace(mut &sc.rn, t.rn.clone())
-                var planning = planSub(st, txn, &vs, params, sc, false)
-                let wide = match &planning { Ok(x) { lexdb_viewdep.narrowed(&t, &x.sel.outs, mut &vs) } Err(_) { Ok(false) } }
-                if wide.isErr() { planning = Err(wide.unwrapErr()) } else if wide.unwrap() { planning = planSub(st, txn, &vs, params, sc, false) }      // (its columns as at CREATE)
-                sc.rn = outerRn
-                sc.names.frames[me].hidden = false
-                if len(vowner) > 0 { let x = pop(mut &sc.asRole) }
-                // Oracle: a view whose query no longer plans (a table or a column it names was renamed or dropped) has errors
-                var sp = try viewPlanned(st, txn, &t, move(planning))
-                item = lexdb_plan.takeLp(mut &sp.sel)
-                viewName = t.name.toStr()
-                if len(f.cols) > len(t.cols) {
-                    return Err(e("42P10", &("table \"" + f.alias + "\" has " + len(t.cols).toStr() + " columns available but " +
-                                 len(f.cols).toStr() + " columns specified")))
-                }
-                var vt = Table{name: f.alias.clone(), tree: -1, cols: [], pk: [], indexes: [], slots: [], width: 0, checks: [], fks: [], refBy: [], layouts: [], lays: [],
-                               view: "", deps: [], rn: [], onCommit: 0, spell: "", pkName: "", invalid: []}
-                for i in 0..len(sp.sel.outs) {
-                    let name = if i < len(f.cols) { f.cols[i].clone() } else if i < len(t.cols) { t.cols[i].name.clone() } else { sp.sel.outs[i].name.clone() }
-                    var col = lexdb_sql.colDef(&name, outType(&sp.sel.outs[i]), false)
-                    if col.typ.oid == lexdb_sql.OID_BPCHAR && sp.sel.setop == 0 && i < len(sp.sel.exprs) { col.typ.len = lexdb_bind.bpLen(&sp.sel.exprs[i], &sp.sel.q.cols) }
-                    col.spell = if i < len(f.cols) { (if f.cols[i] == "dummy" && sp.sel.srf == "#values:01" { "DUMMY" } else { "" }) } else if i < len(t.cols) { t.cols[i].spell.clone() } else { sp.sel.outs[i].spell.clone() }
-                    col.coll = sp.sel.outs[i].coll.clone()
-                    append(mut &vt.cols, col)
-                }
-                viewSrc = len(subs) + len(views)
-                sp.view = Some(lexdb_plan.ViewSrc{stmt: vs, owner: vowner, rn: t.rn.clone()})  // for the planner's pushdown (optimizer 48.3)
-                if !strings.startsWith(&t.view, SEQ_REL) && !strings.startsWith(&t.view, MV_OQC_REL) && !strings.startsWith(&t.view, lexdb_trigger.TRG_REL) && len(sc.works) == 0 && selPure(&sp.sel) {
-                    sp.viewKey = t.name.toStr()
-                }
-                append(mut &views, sp)
-                t = rc(vt)
-            } else if len(f.cols) > 0 {
-                // t AS x(a, b): its first columns named so
-                if len(f.cols) > len(t.cols) {
-                    return Err(e("42P10", &("table \"" + f.alias + "\" has " + len(t.cols).toStr() + " columns available but " +
-                                 len(f.cols).toStr() + " columns specified")))
-                }
-                var was: []str = []
-                if lexdb_gen.anyVirtual(&t.cols) { for c in t.cols { append(mut &was, c.name.clone()) } }
-                for i in 0..len(f.cols) {
-                    let tw = t.unshare()
-                    tw.cols[i].name = f.cols[i].clone()
-                    tw.cols[i].spell = ""
-                }
-                // a virtual column's expression reads the table's own names, not the query's
-                if len(was) > 0 { lexdb_gen.renamedGens(mut &t.unshare().cols, &was) }
-            } else if len(sc.rn) > 0 && f.sub < 0 && f.work < 0 {
-                // in a view's query: a column renamed since is named as the query's text names it
-                for r in sc.rn {
-                    let rp = strings.split(&r, lexdb_catalog.RN_SEP)
-                    if len(rp) != 4 || rp[0] != "c" || rp[1] != t.name { continue }
-                    let ci = lexdb_bind.colIndex(&t.cols, &rp[2].toStr())
-                    if ci >= 0 {
-                        let tw = t.unshare()
-                        tw.cols[ci].name = rp[3].toStr()
-                        tw.cols[ci].spell = ""
-                    }
-                }
-            }
+            try bindFromRel(st, txn, &f, params, len(subs), sc, me, mut &t, mut &item, mut &viewSrc, mut &viewName, mut &views)
         }
         let first = len(q.cols)
-        var icols: []lexdb_bind.BCol = []      // its columns in the row, as the binder's (the LPlan's)
+        var icols: []lexdb_bind.BCol = []
         for k in 0..len(t.cols) {
-            // a name repeated in one FROM item ((SELECT 1 AS a, 2 AS a) x,
-            // unnest(a, b)): each its own column, the name ambiguous
             var name = t.cols[k].name.clone()
             for j in 0..k { if t.cols[j].name == name { name = name + lexdb_bind.DUPSEP + k.toStr() } }
             var qc = lexdb_sql.colDef(&(f.alias + "." + name), t.cols[k].typ, t.cols[k].notNull)
             qc.spell = t.cols[k].spell.clone()
             qc.coll = t.cols[k].coll.clone()
             qc.collDef = t.cols[k].collDef
-            qc.genKind = t.cols[k].genKind      // (what COPY TO leaves out)
+            qc.genKind = t.cols[k].genKind
             append(mut &icols, lexdb_bind.bcolOf(len(q.cols), &qc))
             lexdb_plan.addCol(q, qc)
         }
-        var gone: []int = []                   // its columns not in *'s order (USING's, below; a join tree's here)
+        var gone: []int = []
         if f.sub < 0 && f.work < 0 && viewSrc < 0 {
             append(mut &items, lexdb_bind.LPlan.Get(t.name.toStr(), f.alias.toStr(), icols))
         } else {
@@ -1817,17 +1865,14 @@ fn bindFrom(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, from: &[]lexdb_sq
         lv.lateral = lateral
         append(mut &q.levels, lv)
         if q.levels[len(q.levels) - 1].gen && f.sub < 0 && f.work < 0 && viewSrc < 0 {
-            // a virtual column is not in the row: its expression, resolved in the query's terms, is what a reference to it means
             let tcols = collections.copyOf(&q.levels[len(q.levels) - 1].t.cols)
             for k in 0..len(tcols) { try lexdb_gen.setQueryGen(&tcols, k, &f.alias, mut &q.cols, first + k, mut &sc.names) }
         }
         if len(subs) > 0 {
-            // a LATERAL subquery made a join (optimizer 51): its keys hidden, equal to their outer sides (planFrom adds them to its ON)
             if f.sub >= 0 && len(planned[f.sub]) > 0 && len(planned[f.sub][0].lat) > 0 {
                 let at = len(q.levels) - 1
                 lexdb_plan.lateralOn(mut &planned[f.sub][0], mut &q.cols, first, mut &q.levels[at], mut &sc.names.virt)
             }
-            // only its subqueries look here
             for i in first..len(q.cols) {
                 var fc = lexdb_sql.colDef(&q.cols[i].name, q.cols[i].typ, q.cols[i].notNull)
                 fc.spell = q.cols[i].spell.clone()
@@ -1840,68 +1885,15 @@ fn bindFrom(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, from: &[]lexdb_sq
                     None {}
                 }
                 append(mut &sc.names.frames[me].cols, fc)
-                // a subquery's, a view's, a working table's column is typed
-                // by its first branch (a UNION's int over a numeric): not exact
                 append(mut &sc.names.frames[me].exact, f.sub < 0 && f.work < 0 && viewSrc < 0)
             }
         }
-        // JOIN ... USING and NATURAL JOIN (9.93): an ON made of the names'
-        // equalities, and of each pair one side a bare name and * mean (the
-        // left's, a RIGHT JOIN's right's, a FULL JOIN's COALESCE of both)
         var uon: Option[Expr] = None
         var merged: []int = []
         if f.comma { tree = first }
         if len(q.levels) > 1 && (len(f.using) > 0 || f.natural) {
             anyUsing = true
-            var names: []str = []
-            if f.natural {
-                // the left's names in *'s order that the right has too
-                for i in order {
-                    if i < tree || i >= first || lexdb_catalog.hiddenName(&q.cols[i].name) || q.cols[i].using == lexdb_sql.USING_HIDDEN { continue }
-                    let nm = lexdb_bind.colPart(&q.cols[i].name)
-                    if lexdb_base.hasStr(&names, &nm) { continue }
-                    var both = false
-                    for j in first..len(q.cols) { if lexdb_bind.colPart(&q.cols[j].name) == nm && !lexdb_catalog.hiddenName(&q.cols[j].name) { both = true } }
-                    if both { append(mut &names, nm) }
-                }
-            } else {
-                for u in f.using {
-                    if lexdb_base.hasStr(&names, &u) { return Err(e("42701", &("column name \"" + u + "\" appears more than once in USING clause"))) }
-                    append(mut &names, u.clone())
-                }
-            }
-            var conds: []Expr = []
-            for nm in names {
-                let li = try lexdb_bind.usingSide(&q.cols, tree, first, &nm, &"left")
-                let ri = try lexdb_bind.usingSide(&q.cols, first, len(q.cols), &nm, &"right")
-                let lx = lexdb_bind.colExpr(&q.cols, li)
-                append(mut &conds, Expr.Bin("=", lx, Expr.Col(q.cols[ri].name.clone(), ri)))
-                if f.join == lexdb_sql.J_RIGHT {
-                    q.cols[li].using = lexdb_sql.USING_HIDDEN
-                    append(mut &merged, ri)
-                    append(mut &gone, li)
-                } else if f.join == lexdb_sql.J_FULL {
-                    let was = replace(mut &q.cols[li].using, "")
-                    q.cols[li].using = if len(was) > 0 { was + "\x1f" + q.cols[ri].name } else { q.cols[ri].name.clone() }
-                    q.cols[ri].using = lexdb_sql.USING_HIDDEN
-                    append(mut &merged, li)
-                    append(mut &gone, ri)
-                } else {
-                    q.cols[ri].using = lexdb_sql.USING_HIDDEN
-                    append(mut &merged, li)
-                    append(mut &gone, ri)
-                }
-            }
-            if len(conds) > 0 {
-                var x = pop(mut &conds)
-                while len(conds) > 0 { x = Expr.Bin("and", pop(mut &conds), x) }
-                uon = Some(x)
-            }
-            // the subqueries see the same
-            for i in 0..len(sc.names.frames[me].cols) {
-                let ci = lexdb_bind.colIndex(&q.cols, &sc.names.frames[me].cols[i].name)
-                if ci >= 0 { sc.names.frames[me].cols[i].using = q.cols[ci].using.clone() }
-            }
+            uon = try bindFromUsing(&f, q, sc, me, tree, first, &order, mut &merged, mut &gone)
         }
         append(mut &usingOn, uon)
         var next: []int = []
@@ -1911,41 +1903,34 @@ fn bindFrom(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, from: &[]lexdb_sq
         order = next
     }
     if anyUsing { for j in 0..len(order) { q.cols[order[j]].pos = j } }
+    let hasWhere = try bindFromBuildLp(st, txn, from, where, params, subs, sc, q, mut &planned, mut &views, &usingOn, mut &items)
+    return Ok(FromBound{anyUsing: anyUsing, where: hasWhere})
+}
+
+fn bindFromBuildLp(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, from: &[]lexdb_sql.FromItem, where: &Option[Expr],
+                   params: &[]Val, subs: &[]lexdb_sql.Stmt, sc: mut &Scope, q: mut &Query,
+                   planned: mut &[][]SubPlan, views: mut &[]SubPlan, usingOn: &[]Option[Expr],
+                   items: mut &[]lexdb_bind.LPlan): Result[bool, DbErr] {
     for i in 0..len(subs) {
         if len(planned[i]) == 0 { append(mut &planned[i], try planSub(st, txn, &subs[i], params, sc, false)) }
         let sp = pop(mut &planned[i])
-        let top = len(sc.names.frames) - 1
-        append(mut &sc.names.frames[top].subRefs, lexdb_sql.cloneAllExpr(&sp.sel.q.refs))
-        append(mut &sc.names.frames[top].subOids, sp.oid)
-        append(mut &sc.names.frames[top].subNames, sp.name.clone())
-        // ("" when its values are literals: the session's collation, coercible-default)
-        append(mut &sc.names.frames[top].subColls, if len(sp.sel.outs) > 0 && lexdb_bind.isTextOid(sp.sel.outs[0].oid) && !outCollDefault(&sp.sel, 0, &sc.names) { sp.sel.outs[0].coll.clone() } else { "" })
-        append(mut &sc.names.frames[top].subKinds, lexdb_sql.COLL_EXACT)
-        append(mut &sc.names.frames[top].subReads, 0)
+        let refs = lexdb_sql.cloneAllExpr(&sp.sel.q.refs)
+        let coll = if len(sp.sel.outs) > 0 && lexdb_bind.isTextOid(sp.sel.outs[0].oid) && !outCollDefault(&sp.sel, 0, &sc.names) { sp.sel.outs[0].coll.clone() } else { "" }
         if len(sp.sel.q.refs) > 0 && !(sp.use == lexdb_sql.SUB_FROM && sp.hashed) { q.corr = true }
-        append(mut &q.subs, sp)
+        pushSubFrame(sc, sp, refs, coll, q)
     }
-    // the views' plans, numbered after the statement's subqueries
     var later: []SubPlan = []
-    while len(views) > 0 { append(mut &later, pop(mut &views)) }
+    while len(views) > 0 { append(mut &later, pop(views)) }
     while len(later) > 0 {
         let vp = pop(mut &later)
-        let top = len(sc.names.frames) - 1
-        append(mut &sc.names.frames[top].subRefs, [])
-        append(mut &sc.names.frames[top].subOids, vp.oid)
-        append(mut &sc.names.frames[top].subNames, vp.name.clone())
-        append(mut &sc.names.frames[top].subColls, "")
-        append(mut &sc.names.frames[top].subKinds, lexdb_sql.COLL_EXACT)
-        append(mut &sc.names.frames[top].subReads, 0)
-        append(mut &q.subs, vp)
+        pushSubFrame(sc, vp, [], "", q)
     }
     let nl = len(q.levels)
-    var lp = if nl == 0{ lexdb_bind.LPlan.One([]) } else { replace(mut &items[0], lexdb_bind.noPlan()) }
+    var lp = if nl == 0 { lexdb_bind.LPlan.One([]) } else { replace(mut &items[0], lexdb_bind.noPlan()) }
     for k in 0..nl {
-        var jon: []Expr = []               // the logical plan's Join's ON
+        var jon: []Expr = []
         match from[k].on {
             Some(on) {
-                // ON sees this table and those before it
                 let r = try lexdb_enum.fixIn(st, txn, &typing(), (try lexdb_bind.resolve(&on, &q.cols, q.levels[k].first + len(q.levels[k].t.cols), mut &sc.names)), &q.cols)
                 append(mut &jon, r)
             }
@@ -1953,8 +1938,6 @@ fn bindFrom(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, from: &[]lexdb_sq
         }
         match usingOn[k] {
             Some(u) {
-                // its names qualified already; resolved as an ON is, for the
-                // types' casts (char(n)'s, 9.94) and enums' order
                 let r = try lexdb_enum.fixIn(st, txn, &typing(), (try lexdb_bind.resolve(&u, &q.cols, q.levels[k].first + len(q.levels[k].t.cols), mut &sc.names)), &q.cols)
                 append(mut &jon, r)
             }
@@ -1968,8 +1951,6 @@ fn bindFrom(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, from: &[]lexdb_sq
             for c in rc { append(mut &jcols, lexdb_bind.BCol{slot: c.slot, name: c.name.clone(), spell: c.spell.clone(), ty: c.ty.clone()}) }
             lp = lexdb_bind.LPlan.Join(from[k].join, q.levels[k].lateral, lp, replace(mut &items[k], lexdb_bind.noPlan()), jon, jcols)
         } else if len(jon) > 0 {
-            // (a first item's ON, which SQL's grammar does not make: a
-            // Filter over it, level 0's condition)
             lp = lexdb_bind.LPlan.Filter(lp, jon, [])
         }
     }
@@ -1984,7 +1965,7 @@ fn bindFrom(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, from: &[]lexdb_sq
         None {}
     }
     q.lp = lp
-    return Ok(FromBound{anyUsing: anyUsing, where: hasWhere})
+    return Ok(hasWhere)
 }
 
 fn materialize(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, q: &Query, m: mut &Mats, params: &[]Val,
@@ -7861,25 +7842,71 @@ fn insert(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt,
     return insertIn(st, txn, s, params, ptypes, lim, pc, mut &noW)
 }
 
+fn insertFromSelect(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt, t: &Table, targets: &[]int,
+                    q: &Query, m: &Mats, params: &[]Val, ptypes: &[]int, lim: Limits, ovr: int, parents: bool,
+                    sqe: &Option[SeqEnv], retOn: bool, kept: mut &[][]Val, up: mut &Upsert, wr: mut &[]WcteRun): Result[int, DbErr] {
+    let wOn = len(wr) > 0
+    var ssc = newScopeIn(st, txn, params, ptypes)
+    addWcteWorks(mut &ssc, wr)
+    var sel = try planSelect(st, txn, &s.inner[0], params, mut &ssc)
+    bindSel(mut &sel)
+    pipeSel(mut &sel)
+    let lp = lexdb_bind.LPlan.Insert(t.name.toStr(), collections.copyOf(targets), lexdb_plan.takeLp(mut &sel), [])
+    let defs = try defaultsOf(st, txn, t)
+    let fw = try fkTables(st, txn, t, true, parents)
+    var later: []FkLater = []
+    let noAggs: []Val = []
+    let env = Env{cols: &q.cols, row: &noAggs, aggs: &noAggs, params: params, subs: &m.subs, cur: &noAggs, seq: sqe}
+    var count = 0
+    if wOn {
+        var res = try runSelIn(st, txn, &sel, params, lim, mut &wr[0].sh)
+        txn.visCap = -1
+        for i in 0..len(res.rows) {
+            let r = replace(mut &res.rows[i], [])
+            count += try insertSelRow(st, txn, t, targets, &sel.outs, &r, &defs, ovr, &fw, mut &later, up, &env, retOn, kept)
+        }
+        addWcteFks(wr, &fw, mut &later)
+    } else if sel.topMode != 0 || try stmtReads(st, txn, &s.inner[0], &t.name) {
+        var res = try runSel(st, txn, &sel, params, lim)
+        for i in 0..len(res.rows) {
+            let r = replace(mut &res.rows[i], [])
+            count += try insertSelRow(st, txn, t, targets, &sel.outs, &r, &defs, ovr, &fw, mut &later, up, &env, retOn, kept)
+        }
+        try fkFinish(st, txn, &fw, mut &later)
+    } else {
+        let chunked = len(t.fks) > 0 && up.mode != lexdb_sql.CONFLICT_UPDATE && plainDefaults(t, targets, &defs)
+        var held: [][]Val = []
+        var heldBytes = 0
+        var want = 32
+        let ran = eachRow(st, txn, &sel, params, lim, fn(tx: mut &lexdb_store.Txn, r: &[]Val): Result[bool, DbErr] {
+            if !chunked {
+                count += try insertSelRow(st, tx, t, targets, &sel.outs, r, &defs, ovr, &fw, mut &later, up, &env, retOn, kept)
+                return Ok(true)
+            }
+            append(mut &held, collections.copyOf(r))
+            heldBytes += lexdb_pipe.rowBytes(r)
+            if len(held) >= want || heldBytes >= HELD_BYTES {
+                let chunk = replace(mut &held, [])
+                heldBytes = 0
+                want = min(want * 2, lexdb_rows.BROWS)
+                count += try insertSelRows(st, tx, t, targets, &sel.outs, &chunk, &defs, ovr, &fw, mut &later, up, &env, retOn, kept)
+            }
+            return Ok(true)
+        })
+        if len(held) > 0 { count += try insertSelRows(st, txn, t, targets, &sel.outs, &held, &defs, ovr, &fw, mut &later, up, &env, retOn, kept) }
+        try ran
+        try fkFinish(st, txn, &fw, mut &later)
+    }
+    return Ok(count)
+}
+
 fn insertIn(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt, params: &[]Val, ptypes: &[]int, lim: Limits, pc: mut &PlanCache, wr: mut &[]WcteRun): Result[Res, DbErr] {
     let wOn = len(wr) > 0
     if wOn { txn.visCap = wr[0].baseMark }
-    if lexdb_trigger.isVirtualWriteTarget(txn.sql.sess, &s.table) {
-        return Err(e("TS286", "The logical tables INSERTED and DELETED cannot be updated."))
+    match try dmlPreamble(st, txn, s, lexdb_trigger.TE_INSERT, &"insert into", &"a", params, ptypes, lim, wr) {
+        Some(r) { return Ok(r) }
+        None {}
     }
-    if lexdb_trigger.storeHasAny(st) {
-        match try findTable(st, txn, &s.table) {
-            Some(it) {
-                if !lexdb_trigger.isActiveInsteadOf(txn.sql.sess, &it.name, lexdb_trigger.TE_INSERT) &&
-                   try lexdb_trigger.hasEnabledFor(st, txn, &it, lexdb_trigger.TT_INSTEAD_OF, lexdb_trigger.TE_INSERT) {
-                    return insteadOfInsert(st, txn, s, &it, params, ptypes, lim, wr)
-                }
-            }
-            None {}
-        }
-    }
-    try notView(st, txn, &s.table, &"insert into")
-    try dmlCheck(st, txn, s, &"a")
     let sqe = seqEnv(st, txn)
     let t = try needTable(st, txn, &s.table)
     // T-SQL's SET IDENTITY_INSERT t ON (design/lexdb-tds.md S3)
@@ -7896,15 +7923,10 @@ fn insertIn(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stm
             append(mut &targets, i)
         }
     }
-    // SQL Server counts the values of a row against the columns it is to fill: 213 with no list, 110 and 109 with one
     if s.mdialect == lexdb_sql.MD_TSQL && len(s.inner) == 0 {
         for r in s.rows {
-            if len(r) == len(targets) || len(r) == 0 { continue }
-            if len(s.names) == 0 { return Err(e("TS213", "Column name or number of supplied values does not match table definition.")) }
-            if len(r) > len(targets) {
-                return Err(e("TS110", "There are fewer columns in the INSERT statement than values specified in the VALUES clause. The number of values in the VALUES clause must match the number of columns specified in the INSERT statement."))
-            }
-            return Err(e("TS109", "There are more columns in the INSERT statement than values specified in the VALUES clause. The number of values in the VALUES clause must match the number of columns specified in the INSERT statement."))
+            if len(r) == 0 { continue }
+            try checkTsqlColCount(len(r), len(targets), len(s.names) > 0)
         }
     }
     // Oracle counts them too: ORA-00947 for fewer values than columns (ORA-00913 for more is raised as the row is built)
@@ -7950,66 +7972,7 @@ fn insertIn(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stm
     }
     let parents = up.mode == lexdb_sql.CONFLICT_UPDATE        // an update may change a key other rows refer to
     if len(s.inner) > 0 {
-        // INSERT ... SELECT: the query's rows inserted as it gives them
-        // (eachRow), so they are not all held first. A query that reads the
-        // table it inserts into runs to its end first, so it never reads the
-        // rows it inserts.
-        var ssc = newScopeIn(st, txn, params, ptypes)
-        addWcteWorks(mut &ssc, wr)
-        var sel = try planSelect(st, txn, &s.inner[0], params, mut &ssc)
-        // (its rows the pipeline's where it runs them)
-        bindSel(mut &sel)
-        pipeSel(mut &sel)
-        // the logical plan (read by nothing yet): the query's plan its source
-        let lp = lexdb_bind.LPlan.Insert(t.name.toStr(), collections.copyOf(&targets), lexdb_plan.takeLp(mut &sel), retBCols(&ret))
-        let defs = try defaultsOf(st, txn, &t)
-        let fw = try fkTables(st, txn, &t, true, parents)
-        var later: []FkLater = []
-        let noAggs: []Val = []
-        let env = Env{cols: &q.cols, row: &noAggs, aggs: &noAggs, params: params, subs: &m.subs, cur: &noAggs, seq: &sqe}
-        if wOn {
-            var res = try runSelIn(st, txn, &sel, params, lim, mut &wr[0].sh)
-            txn.visCap = -1
-            for i in 0..len(res.rows) {
-                let r = replace(mut &res.rows[i], [])
-                count += try insertSelRow(st, txn, &t, &targets, &sel.outs, &r, &defs, ovr, &fw, mut &later, mut &up, &env, ret.on, mut &kept)
-            }
-            addWcteFks(wr, &fw, mut &later)
-        } else if sel.topMode != 0 || try stmtReads(st, txn, &s.inner[0], &t.name) {      // (TOP n PERCENT, WITH TIES: the rows made whole)
-            var res = try runSel(st, txn, &sel, params, lim)
-            for i in 0..len(res.rows) {
-                let r = replace(mut &res.rows[i], [])
-                count += try insertSelRow(st, txn, &t, &targets, &sel.outs, &r, &defs, ovr, &fw, mut &later, mut &up, &env, ret.on, mut &kept)
-            }
-            try fkFinish(st, txn, &fw, mut &later)
-        } else {
-            // With foreign keys, rows are held up to a chunk (32, doubling to BROWS) and their parents probed
-            // together (fkAhead), then written in order; a query's error comes after the writes of the rows
-            // before it, as when they were written as they came
-            let chunked = len(t.fks) > 0 && up.mode != lexdb_sql.CONFLICT_UPDATE && plainDefaults(&t, &targets, &defs)
-            var held: [][]Val = []
-            var heldBytes = 0
-            var want = 32
-            let ran = eachRow(st, txn, &sel, params, lim, fn(tx: mut &lexdb_store.Txn, r: &[]Val): Result[bool, DbErr] {
-                if !chunked {
-                    count += try insertSelRow(st, tx, &t, &targets, &sel.outs, r, &defs, ovr, &fw, mut &later, mut &up, &env, ret.on, mut &kept)
-                    return Ok(true)
-                }
-                append(mut &held, collections.copyOf(r))
-                heldBytes += lexdb_pipe.rowBytes(r)
-                if len(held) >= want || heldBytes >= HELD_BYTES {
-                    // (taken out of held first: a row of it that fails is not written again by the last chunk's flush below)
-                    let chunk = replace(mut &held, [])
-                    heldBytes = 0
-                    want = min(want * 2, lexdb_rows.BROWS)
-                    count += try insertSelRows(st, tx, &t, &targets, &sel.outs, &chunk, &defs, ovr, &fw, mut &later, mut &up, &env, ret.on, mut &kept)
-                }
-                return Ok(true)
-            })
-            if len(held) > 0 { count += try insertSelRows(st, txn, &t, &targets, &sel.outs, &held, &defs, ovr, &fw, mut &later, mut &up, &env, ret.on, mut &kept) }
-            try ran
-            try fkFinish(st, txn, &fw, mut &later)
-        }
+        count = try insertFromSelect(st, txn, s, &t, &targets, &q, &m, params, ptypes, lim, ovr, parents, &sqe, ret.on, mut &kept, mut &up, wr)
     } else {
         // the logical plan (read by nothing yet): VALUES its source, its rows the statement's
         let lp = lexdb_bind.LPlan.Insert(t.name.toStr(), collections.copyOf(&targets),
@@ -8031,13 +7994,7 @@ fn insertIn(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stm
             try keptRet(st, txn, s, &q, &m, params, mut &ret, &kept, len(t.cols), mut &rs)
         }
     }
-    // IDENTITY_INSERT: an identity given a value past its own goes on from there
-    for j in 0..len(up.idCols) {
-        let d = try needSeq(st, txn, &t.cols[up.idCols[j]].seq)
-        let v = up.idMax[j]
-        let next = try seqPeek(st, txn, &d)
-        if (d.inc > 0 && v >= next) || (d.inc < 0 && v <= next) { try setVal(st, &d, v, true) }
-    }
+    try bumpIdSeqs(st, txn, &t, &up)
     if pc.keep && len(pc.dml) == 0 && len(s.inner) == 0 && len(s.rows) == 1 && len(s.subs) == 0 && len(s.items) == 0 &&
        s.conflict == lexdb_sql.CONFLICT_NONE && s.mdialect == lexdb_sql.MD_PG && len(t.cols) == len(targets) &&
        len(s.rows[0]) == len(targets) && dmlTableSimple(&t) && ovr == lexdb_sql.OVR_NONE {
@@ -8862,26 +8819,185 @@ fn sortDmlFound(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, q: &Query, m:
     return Ok(Unit{})
 }
 
-fn updateB(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt, params: &[]Val, ptypes: &[]int, lim: Limits, win: mut &Win, wr: mut &[]WcteRun): Result[Res, DbErr] {
-    let wOn = len(wr) > 0
-    let baseMark = if wOn { wr[0].baseMark } else { -1 }
-    if wOn { txn.visCap = baseMark }
+fn checkTsqlColCount(nVals: int, nTargets: int, hasNames: bool): Result[Unit, DbErr] {
+    if nVals == nTargets { return Ok(Unit{}) }
+    if !hasNames { return Err(e("TS213", "Column name or number of supplied values does not match table definition.")) }
+    if nVals > nTargets {
+        return Err(e("TS110", "There are fewer columns in the INSERT statement than values specified in the VALUES clause. The number of values in the VALUES clause must match the number of columns specified in the INSERT statement."))
+    }
+    return Err(e("TS109", "There are more columns in the INSERT statement than values specified in the VALUES clause. The number of values in the VALUES clause must match the number of columns specified in the INSERT statement."))
+}
+
+fn bumpIdSeqs(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Table, up: &Upsert): Result[Unit, DbErr] {
+    for j in 0..len(up.idCols) {
+        let d = try needSeq(st, txn, &t.cols[up.idCols[j]].seq)
+        let v = up.idMax[j]
+        let next = try seqPeek(st, txn, &d)
+        if (d.inc > 0 && v >= next) || (d.inc < 0 && v <= next) { try setVal(st, &d, v, true) }
+    }
+    return Ok(Unit{})
+}
+
+fn dmlPreamble(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt, ev: int, verb: &str, priv: &str,
+               params: &[]Val, ptypes: &[]int, lim: Limits, wr: mut &[]WcteRun): Result[Option[Res], DbErr] {
     if lexdb_trigger.isVirtualWriteTarget(txn.sql.sess, &s.table) {
         return Err(e("TS286", "The logical tables INSERTED and DELETED cannot be updated."))
     }
     if lexdb_trigger.storeHasAny(st) {
         match try findTable(st, txn, &s.table) {
-            Some(ut) {
-                if !lexdb_trigger.isActiveInsteadOf(txn.sql.sess, &ut.name, lexdb_trigger.TE_UPDATE) &&
-                   try lexdb_trigger.hasEnabledFor(st, txn, &ut, lexdb_trigger.TT_INSTEAD_OF, lexdb_trigger.TE_UPDATE) {
-                    return insteadOfUpdate(st, txn, s, &ut, params, ptypes, lim, wr)
+            Some(dt) {
+                if !lexdb_trigger.isActiveInsteadOf(txn.sql.sess, &dt.name, ev) &&
+                   try lexdb_trigger.hasEnabledFor(st, txn, &dt, lexdb_trigger.TT_INSTEAD_OF, ev) {
+                    if ev == lexdb_trigger.TE_INSERT { return Ok(Some(try insteadOfInsert(st, txn, s, &dt, params, ptypes, lim, wr))) }
+                    if ev == lexdb_trigger.TE_UPDATE { return Ok(Some(try insteadOfUpdate(st, txn, s, &dt, params, ptypes, lim, wr))) }
+                    return Ok(Some(try insteadOfDelete(st, txn, s, &dt, params, ptypes, lim, wr)))
                 }
             }
             None {}
         }
     }
-    try notView(st, txn, &s.table, &"update")
-    try dmlCheck(st, txn, s, &"w")
+    try notView(st, txn, &s.table, verb)
+    try dmlCheck(st, txn, s, priv)
+    return Ok(None)
+}
+
+fn dmlFindLock(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt, q: &Query, m: mut &Mats,
+               params: &[]Val, lim: Limits, ordExprs: &[]Expr, ordDesc: &[]bool, ordNf: &[]bool,
+               lmode: int, win: &Win, wr: mut &[]WcteRun, rs: mut &Run, found: mut &[][]Val): Result[Unit, DbErr] {
+    let wOn = len(wr) > 0
+    let t = &q.levels[0].t
+    let room = rs.bud.room()
+    let max = rs.bud.maxHeld
+    var held = 0
+    let wn = win.n
+    let reads0 = txn.readCount()
+    while true {
+        try runQuery(st, txn, q, m, params, fn(tx: mut &lexdb_store.Txn, r: &[]Val): Result[bool, DbErr] {
+            held += 2 * lexdb_pipe.rowBytes(r)
+            if room >= 0 && held > room { return Err(lexdb_pipe.memErr(max)) }
+            append(found, collections.copyOf(r))
+            return Ok(wn == 0 || len(found) < wn)
+        }, rs)
+        if len(s.from) > 0 { found = onceEach(t, replace(found, []), true) }
+        if len(ordExprs) > 0 && len(found) > 1 { try sortDmlFound(st, txn, q, m, params, ordExprs, ordDesc, ordNf, found, rs) }
+        var waited = false
+        if s.lockWait != lexdb_sql.WAIT_BLOCK {
+            let cap = if s.limit.isSome() { try lexdb_plan.topOf(&s.limit, params, s.topMode, len(found)) } else { -1 }
+            waited = try lockFoundWith(st, txn, t, found, lmode, s.lockWait, cap)
+        } else {
+            if s.limit.isSome() { found = firstN(replace(found, []), try lexdb_plan.topOf(&s.limit, params, s.topMode, len(found))) }
+            waited = try lockFound(st, txn, t, found, lmode)
+        }
+        if !waited && (!txn.rc || !st.liveStale(txn)) { break }
+        if wOn { wr[0].sh.giveBack(rs) }
+        found = []
+        held = 0
+        txn.forgetReads(reads0)
+        rs = newRun(q)
+        rs.limit(&lim)
+        if win.keyed { rs.after = win.after.clone() }
+        if wOn { rs.takeShare(mut &wr[0].sh) }
+        m = try writePrep(st, txn, q, params, rs)
+    }
+    return Ok(Unit{})
+}
+
+fn checkIdAlways(col: &lexdb_sql.ColDef, expr: &Expr, md: int, tsqlErr: bool): Result[Unit, DbErr] {
+    if col.identity == lexdb_sql.ID_ALWAYS && (!lexdb_sql.isDefault(expr) || md == lexdb_sql.MD_ORA) {
+        if tsqlErr && md == lexdb_sql.MD_TSQL { return Err(e("TS8102", &("Cannot update identity column '" + col.name + "'."))) }
+        if md == lexdb_sql.MD_ORA { return Err(e("ORA32796", "cannot update a generated always identity column")) }
+        return Err(lexdb_base.errDetail("428C9", &("column \"" + col.name + "\" can only be updated to DEFAULT"),
+                                        &("Column \"" + col.name + "\" is an identity column defined as GENERATED ALWAYS."), ""))
+    }
+    return Ok(Unit{})
+}
+
+fn updBeforeRow(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Table, defs: &Defs, ucols: &[]bool,
+                joined: &[]Val, all: mut &[]Val, nt: int): Result[bool, DbErr] {
+    let oldSub = if len(joined) == nt { collections.copyOf(joined) } else { rowPrefix(joined, nt) }
+    let newSub = if len(all) == nt { collections.copyOf(all) } else { rowPrefix(all, nt) }
+    let bf = try fireBeforeRow(st, txn, t, lexdb_trigger.TE_UPDATE, true, &oldSub, true, &newSub, ucols)
+    if bf.skip { return Ok(true) }
+    if bf.modified {
+        var modRow = bf.row
+        if len(defs.fill) > 0 { try genFill(t, &defs.fill, mut &modRow, &txn.sql.zone) }
+        for ci in 0..nt { all[ci] = modRow[ci].clone() }
+    }
+    return Ok(false)
+}
+
+fn applyUpdRow(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Table, oldJ: &[]Val, newJ: &[]Val, nt: int,
+               fw: &[]Table, later: mut &[]FkLater, targets: &[]int, md: int): Result[Unit, DbErr] {
+    if len(oldJ) == nt {
+        match updRow(st, txn, t, oldJ, newJ, fw, later) {
+            Ok(_) {}
+            Err(x) { try laxRow(st, txn, t, oldJ, newJ, fw, later, x, targets, md) }
+        }
+    } else {
+        match updRow(st, txn, t, &rowPrefix(oldJ, nt), &rowPrefix(newJ, nt), fw, later) {
+            Ok(_) {}
+            Err(x) { try laxRow(st, txn, t, &rowPrefix(oldJ, nt), &rowPrefix(newJ, nt), fw, later, x, targets, md) }
+        }
+    }
+    return Ok(Unit{})
+}
+
+fn updApplyTwoPhase(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, q: &Query, m: &Mats, sets: &[]Expr, targets: &[]int,
+                    t: &Table, defs: &Defs, params: &[]Val, sqe: &Option[SeqEnv], found: &[][]Val, fw: &[]Table,
+                    later: mut &[]FkLater, hasTrg: bool, ucols: &[]bool, ret: mut &Ret, md: int,
+                    rs: mut &Run, wr: mut &[]WcteRun): Result[int, DbErr] {
+    let wOn = len(wr) > 0
+    let baseMark = if wOn { wr[0].baseMark } else { -1 }
+    let nt = len(t.cols)
+    var keptFound: [][]Val = []
+    var news: [][]Val = []
+    var failed: Option[DbErr] = None
+    for joined in found {
+        if wOn {
+            let rk = if len(joined) == nt { keyOf(t, &joined) } else { keyOf(t, &rowPrefix(&joined, nt)) }
+            if txn.wroteSinceKey(t.tree, &rk, baseMark) { continue }
+        }
+        var all: []Val = []
+        match updNew(st, txn, q, m, sets, targets, t, defs, params, sqe, &joined, rs) {
+            Ok(a) { all = a }
+            Err(x) { failed = Some(x); break }
+        }
+        if hasTrg {
+            match updBeforeRow(st, txn, t, defs, ucols, &joined, mut &all, nt) {
+                Ok(skip) { if skip { continue } }
+                Err(x) { failed = Some(x); break }
+            }
+        }
+        match retAddOld(st, txn, q, m, params, ret, &all, &joined, rs) {
+            Ok(_) {
+                append(mut &keptFound, collections.copyOf(&joined))
+                append(mut &news, all)
+            }
+            Err(x) { failed = Some(x); break }
+        }
+    }
+    if wOn {
+        wr[0].sh.giveBack(rs)
+        txn.visCap = -1
+    }
+    for k in 0..len(news) {
+        try applyUpdRow(st, txn, t, &keptFound[k], &news[k], nt, fw, later, targets, md)
+    }
+    match failed {
+        Some(x) { return Err(x) }
+        None {}
+    }
+    if wOn { addWcteFks(wr, fw, later) } else { try fkFinish(st, txn, fw, later) }
+    return Ok(len(keptFound))
+}
+
+fn updateB(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt, params: &[]Val, ptypes: &[]int, lim: Limits, win: mut &Win, wr: mut &[]WcteRun): Result[Res, DbErr] {
+    let wOn = len(wr) > 0
+    if wOn { txn.visCap = wr[0].baseMark }
+    match try dmlPreamble(st, txn, s, lexdb_trigger.TE_UPDATE, &"update", &"w", params, ptypes, lim, wr) {
+        Some(r) { return Ok(r) }
+        None {}
+    }
     let sqe = seqEnv(st, txn)
     var sc = newScopeIn(st, txn, params, ptypes)
     addWcteWorks(mut &sc, wr)
@@ -8906,19 +9022,14 @@ fn updateB(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt
         append(mut &ordDesc, o.desc)
         append(mut &ordNf, o.nullsFirst)
     }
-    // the logical plan (read by nothing yet): the FROM and WHERE part its source
     let lp = lexdb_bind.LPlan.Update(replace(mut &q.lp, lexdb_bind.noPlan()), collections.copyOf(&targets), retBCols(&ret))
     endScope(mut &sc, mut &q)
-    // (subqueries: their rows are read as the statement found them, the writes after every row's values)
     var twoPhase = wOn
     if len(q.subs) > 0 {
         pipeSubs(mut &q)
         twoPhase = true
     }
     if win.n > 0 {
-        // a batch's rows are found in primary key order, from the key after the last batch's (stage 8): an UPDATE
-        // always reads by the key, so that a row it changed is not found again (the Halloween problem across
-        // batches), and may not change the key, which would move a row past the cursor
         if q.levels[0].path.index >= 0 || q.levels[0].path.desc {
             q.levels[0].path = Path{index: -1, eqs: [], rng: [], desc: false, noNulls: false, ins: [], inSub: -1, inArr: [], stats: false, inMax: 0, sorted: false}
         }
@@ -8927,63 +9038,23 @@ fn updateB(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt
             return Err(e("0A000", "lexdb: UPDATE with batch_rows cannot assign a primary key column"))
         } } }
     }
-    writeProg(mut &q, false)                // its rows by a pipeline program (Query.jp)
+    writeProg(mut &q, false)
     let t = &q.levels[0].t
     var found: [][]Val = []
     var rs = newRun(&q)
     rs.limit(&lim)
-    rs.writes = true                // optimizer 19: a write keeps its index paths (its read set)
+    rs.writes = true
     rs.after = win.after.clone()
     if wOn { rs.takeShare(mut &wr[0].sh) }
     var m = try writePrep(st, txn, &q, params, mut &rs)
-    let room = rs.bud.room()
-    let max = rs.bud.maxHeld
-    var held = 0
-    let wn = win.n
-    // a key changed: FOR UPDATE's lock, else FOR NO KEY UPDATE's (9.86)
     var lmode = lexdb_sql.LOCK_NO_KEY_UPDATE
     for k in targets { for p in t.pk { if p == k { lmode = lexdb_sql.LOCK_UPDATE } } }
-    let reads0 = txn.readCount()
-    // census: lexdb_plan.censusDml(&q, "UPDATE", rs.batch)
-    while true {
-        try runQuery(st, txn, &q, &m, params, fn(tx: mut &lexdb_store.Txn, r: &[]Val): Result[bool, DbErr] {
-            held += 2 * lexdb_pipe.rowBytes(r)             // the row found, and its write
-            if room >= 0 && held > room { return Err(lexdb_pipe.memErr(max)) }
-            append(mut &found, collections.copyOf(r))
-            return Ok(wn == 0 || len(found) < wn)         // a batch stops at its n rows
-        }, mut &rs)
-        if len(s.from) > 0 { found = onceEach(t, found, true) }
-        if len(ordExprs) > 0 && len(found) > 1 { try sortDmlFound(st, txn, &q, &m, params, &ordExprs, &ordDesc, &ordNf, mut &found, mut &rs) }
-        var waited = false
-        if s.lockWait != lexdb_sql.WAIT_BLOCK {
-            let cap = if s.limit.isSome() { try lexdb_plan.topOf(&s.limit, params, s.topMode, len(found)) } else { -1 }
-            waited = try lockFoundWith(st, txn, t, mut &found, lmode, s.lockWait, cap)
-        } else {
-            if s.limit.isSome() { found = firstN(found, try lexdb_plan.topOf(&s.limit, params, s.topMode, len(found))) }     // T-SQL's UPDATE TOP (n), DELETE TOP (n)
-            waited = try lockFound(st, txn, t, &found, lmode)
-        }
-        if !waited && (!txn.rc || !st.liveStale(txn)) { break }
-        // a lock waited for: the rows found again, holding the locks
-        if wOn { wr[0].sh.giveBack(mut &rs) }
-        found = []
-        held = 0
-        txn.forgetReads(reads0)
-        rs = newRun(&q)
-        rs.limit(&lim)
-        rs.after = win.after.clone()
-        if wOn { rs.takeShare(mut &wr[0].sh) }
-        m = try writePrep(st, txn, &q, params, mut &rs)
-    }
+    try dmlFindLock(st, txn, s, &q, mut &m, params, lim, &ordExprs, &ordDesc, &ordNf, lmode, win, wr, mut &rs, mut &found)
     if win.n > 0 { winEnd(win, t, &found, rs.cnt[0].read) }
-    let noAggs: []Val = []
     let defs = try defaultsOf(st, txn, t)
     for k in 0..len(sets) {
         if len(defs.gens) > 0 { try lexdb_gen.checkWrite(&t.cols, targets[k], lexdb_sql.isDefault(&sets[k]), s.mdialect, false) }
-        if t.cols[targets[k]].identity == lexdb_sql.ID_ALWAYS && (!lexdb_sql.isDefault(&sets[k]) || s.mdialect == lexdb_sql.MD_ORA) {
-            if s.mdialect == lexdb_sql.MD_ORA { return Err(e("ORA32796", "cannot update a generated always identity column")) }     // (Oracle: DEFAULT too)
-            return Err(lexdb_base.errDetail("428C9", &("column \"" + t.cols[targets[k]].name + "\" can only be updated to DEFAULT"),
-                                            &("Column \"" + t.cols[targets[k]].name + "\" is an identity column defined as GENERATED ALWAYS."), ""))
-        }
+        try checkIdAlways(&t.cols[targets[k]], &sets[k], s.mdialect, false)
     }
     let fw = try fkTables(st, txn, t, true, true)
     var later: []FkLater = []
@@ -8993,117 +9064,16 @@ fn updateB(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt
         try fireBeforeStmt(st, txn, t, lexdb_trigger.TE_UPDATE)
         lexdb_trigger.ensureTarget(txn.sql.sess, t, lexdb_trigger.TE_UPDATE, false, &ucols, false, false)
     }
-    // a joined row: t's columns, then FROM's, which SET, RETURNING and
-    // WHERE may read
-    let nt = len(t.cols)
     if twoPhase {
-        // a subquery in SET or RETURNING reads the table as the statement found it, whatever the statement has written by then (as
-        // PostgreSQL, SQL Server and Oracle do): every row's new values first, the writes after; an error of a row's values ends
-        // them, and the rows before it are written first
-        var keptFound: [][]Val = []
-        var news: [][]Val = []
-        var failed: Option[DbErr] = None
-        for joined in found {
-            if wOn {
-                let rk = if len(joined) == nt { keyOf(t, &joined) } else { keyOf(t, &rowPrefix(&joined, nt)) }
-                if txn.wroteSinceKey(t.tree, &rk, baseMark) { continue }
-            }
-            match updNew(st, txn, &q, &m, &sets, &targets, t, &defs, params, &sqe, &joined, mut &rs) {
-                Ok(all0) {
-                    var all = all0
-                    if hasTrg {
-                        let oldSub = if len(joined) == nt { collections.copyOf(&joined) } else { rowPrefix(&joined, nt) }
-                        let newSub = if len(all) == nt { collections.copyOf(&all) } else { rowPrefix(&all, nt) }
-                        match fireBeforeRow(st, txn, t, lexdb_trigger.TE_UPDATE, true, &oldSub, true, &newSub, &ucols) {
-                            Ok(bf) {
-                                if bf.skip { continue }
-                                if bf.modified {
-                                    var modRow = bf.row
-                                    if len(defs.fill) > 0 {
-                                        match genFill(t, &defs.fill, mut &modRow, &txn.sql.zone) {
-                                            Ok(_) {}
-                                            Err(x) { failed = Some(x); break }
-                                        }
-                                    }
-                                    for ci in 0..nt { all[ci] = modRow[ci].clone() }
-                                }
-                            }
-                            Err(x) { failed = Some(x); break }
-                        }
-                    }
-                    match retAddOld(st, txn, &q, &m, params, mut &ret, &all, &joined, mut &rs) {
-                        Ok(_) {
-                            append(mut &keptFound, collections.copyOf(&joined))
-                            append(mut &news, all)
-                        }
-                        Err(x) {
-                            failed = Some(x)
-                            break
-                        }
-                    }
-                }
-                Err(x) {
-                    failed = Some(x)
-                    break
-                }
-            }
-        }
-        if wOn {
-            wr[0].sh.giveBack(mut &rs)
-            txn.visCap = -1
-        }
-        for k in 0..len(news) {
-            if len(keptFound[k]) == nt {
-                match updRow(st, txn, t, &keptFound[k], &news[k], &fw, mut &later) {
-                    Ok(_) {}
-                    Err(x) { try laxRow(st, txn, t, &keptFound[k], &news[k], &fw, mut &later, x, &targets, s.mdialect) }
-                }
-            } else {
-                match updRow(st, txn, t, &rowPrefix(&keptFound[k], nt), &rowPrefix(&news[k], nt), &fw, mut &later) {
-                    Ok(_) {}
-                    Err(x) { try laxRow(st, txn, t, &rowPrefix(&keptFound[k], nt), &rowPrefix(&news[k], nt), &fw, mut &later, x, &targets, s.mdialect) }
-                }
-            }
-        }
-        match failed {
-            Some(x) { return Err(x) }
-            None {}
-        }
-        if wOn { addWcteFks(wr, &fw, mut &later) } else { try fkFinish(st, txn, &fw, mut &later) }
-        return Ok(retRes(ret, &("UPDATE " + len(keptFound).toStr())))
+        let n = try updApplyTwoPhase(st, txn, &q, &m, &sets, &targets, t, &defs, params, &sqe, &found, &fw, mut &later, hasTrg, &ucols, mut &ret, s.mdialect, mut &rs, wr)
+        return Ok(retRes(ret, &("UPDATE " + n.toStr())))
     }
+    let nt = len(t.cols)
     var updCount = 0
     for joined in found {
-        let env = Env{cols: &q.cols, row: &joined, aggs: &noAggs, params: params, subs: &m.subs, cur: &noAggs, seq: &sqe}
-        var all = collections.copyOf(&joined)
-        for k in 0..len(sets) {
-            if lexdb_sql.isDefault(&sets[k]) { all[targets[k]] = try defAt(st, txn, &defs, t, targets[k]) }
-            else { all[targets[k]] = try coerceCol(st, txn, try evalX(st, txn, &q, &sets[k], &env, mut &rs), &t.cols[targets[k]].typ) }
-        }
-        if len(defs.fill) > 0 { try genFill(t, &defs.fill, mut &all, &txn.sql.zone) }
-        if hasTrg {
-            let oldSub = if len(joined) == nt { collections.copyOf(&joined) } else { rowPrefix(&joined, nt) }
-            let newSub = if len(all) == nt { collections.copyOf(&all) } else { rowPrefix(&all, nt) }
-            let bf = try fireBeforeRow(st, txn, t, lexdb_trigger.TE_UPDATE, true, &oldSub, true, &newSub, &ucols)
-            if bf.skip { continue }
-            if bf.modified {
-                var modRow = bf.row
-                if len(defs.fill) > 0 { try genFill(t, &defs.fill, mut &modRow, &txn.sql.zone) }
-                for ci in 0..nt { all[ci] = modRow[ci].clone() }
-            }
-        }
-        // (the table's alone, without FROM: the rows as they are, not copied)
-        if len(joined) == nt {
-            match updRow(st, txn, t, &joined, &all, &fw, mut &later) {
-                Ok(_) {}
-                Err(x) { try laxRow(st, txn, t, &joined, &all, &fw, mut &later, x, &targets, s.mdialect) }
-            }
-        } else {
-            match updRow(st, txn, t, &rowPrefix(&joined, nt), &rowPrefix(&all, nt), &fw, mut &later) {
-                Ok(_) {}
-                Err(x) { try laxRow(st, txn, t, &rowPrefix(&joined, nt), &rowPrefix(&all, nt), &fw, mut &later, x, &targets, s.mdialect) }
-            }
-        }
+        var all = try updNew(st, txn, &q, &m, &sets, &targets, t, &defs, params, &sqe, &joined, mut &rs)
+        if hasTrg && try updBeforeRow(st, txn, t, &defs, &ucols, &joined, mut &all, nt) { continue }
+        try applyUpdRow(st, txn, t, &joined, &all, nt, &fw, mut &later, &targets, s.mdialect)
         updCount += 1
         try retAddOld(st, txn, &q, &m, params, mut &ret, &all, &joined, mut &rs)
     }
@@ -9171,26 +9141,28 @@ fn delete(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt,
     return Ok(r)
 }
 
+fn delBeforeRow(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Table, joined: &[]Val, nt: int): Result[bool, DbErr] {
+    let oldSub = if len(joined) == nt { collections.copyOf(joined) } else { rowPrefix(joined, nt) }
+    let noNew: []Val = []
+    let noUc: []bool = []
+    let bf = try fireBeforeRow(st, txn, t, lexdb_trigger.TE_DELETE, true, &oldSub, false, &noNew, &noUc)
+    return Ok(bf.skip)
+}
+
+fn applyDelRow(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Table, joined: &[]Val, nt: int,
+               fw: &[]Table, later: mut &[]FkLater): Result[Unit, DbErr] {
+    if len(joined) == nt { return delRow(st, txn, t, joined, fw, later) }
+    return delRow(st, txn, t, &rowPrefix(joined, nt), fw, later)
+}
+
 fn deleteB(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt, params: &[]Val, ptypes: &[]int, lim: Limits, win: mut &Win, wr: mut &[]WcteRun): Result[Res, DbErr] {
     let wOn = len(wr) > 0
     let baseMark = if wOn { wr[0].baseMark } else { -1 }
     if wOn { txn.visCap = baseMark }
-    if lexdb_trigger.isVirtualWriteTarget(txn.sql.sess, &s.table) {
-        return Err(e("TS286", "The logical tables INSERTED and DELETED cannot be updated."))
+    match try dmlPreamble(st, txn, s, lexdb_trigger.TE_DELETE, &"delete from", &"d", params, ptypes, lim, wr) {
+        Some(r) { return Ok(r) }
+        None {}
     }
-    if lexdb_trigger.storeHasAny(st) {
-        match try findTable(st, txn, &s.table) {
-            Some(dt) {
-                if !lexdb_trigger.isActiveInsteadOf(txn.sql.sess, &dt.name, lexdb_trigger.TE_DELETE) &&
-                   try lexdb_trigger.hasEnabledFor(st, txn, &dt, lexdb_trigger.TT_INSTEAD_OF, lexdb_trigger.TE_DELETE) {
-                    return insteadOfDelete(st, txn, s, &dt, params, ptypes, lim, wr)
-                }
-            }
-            None {}
-        }
-    }
-    try notView(st, txn, &s.table, &"delete from")
-    try dmlCheck(st, txn, s, &"d")
     var sc = newScopeIn(st, txn, params, ptypes)
     addWcteWorks(mut &sc, wr)
     sc.target = try catKey(st, txn, &s.table, false)
@@ -9204,13 +9176,10 @@ fn deleteB(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt
         append(mut &ordDesc, o.desc)
         append(mut &ordNf, o.nullsFirst)
     }
-    // the logical plan (read by nothing yet): the FROM and WHERE part its source
     let lp = lexdb_bind.LPlan.Delete(replace(mut &q.lp, lexdb_bind.noPlan()), retBCols(&ret))
     endScope(mut &sc, mut &q)
     if len(q.subs) > 0 { pipeSubs(mut &q) }
     delNarrow(mut &q, s)
-    // a batched DELETE (stage 8) takes the range path when it can, in its first batch: one write, so already bounded, and
-    // atomic; not with entries of other indexes to delete one by one, which are writes too
     if !wOn && (win.n == 0 || win.first) {
         match try rangeDelete(st, txn, s, &q, params, &lim, win.n > 0) {
             Some(r) {
@@ -9220,52 +9189,17 @@ fn deleteB(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt
             None {}
         }
     }
-    // a batch of a DELETE read by the primary key goes on after the last key done; one read by an index runs
-    // again (the entries of the rows deleted are gone), and finds its next rows first
     win.keyed = win.n > 0 && !q.levels[0].virt() && q.levels[0].path.index < 0 && !q.levels[0].path.desc
-    writeProg(mut &q, false)                // its rows by a pipeline program (Query.jp)
+    writeProg(mut &q, false)
     let t = &q.levels[0].t
     var found: [][]Val = []
     var rs = newRun(&q)
     rs.limit(&lim)
-    rs.writes = true                // optimizer 19: a write keeps its index paths (its read set)
+    rs.writes = true
     if win.keyed { rs.after = win.after.clone() }
     if wOn { rs.takeShare(mut &wr[0].sh) }
     var m = try writePrep(st, txn, &q, params, mut &rs)
-    let room = rs.bud.room()
-    let max = rs.bud.maxHeld
-    var held = 0
-    let wn = win.n
-    let reads0 = txn.readCount()
-    // census: lexdb_plan.censusDml(&q, "DELETE", rs.batch)
-    while true {
-        try runQuery(st, txn, &q, &m, params, fn(tx: mut &lexdb_store.Txn, r: &[]Val): Result[bool, DbErr] {
-            held += 2 * lexdb_pipe.rowBytes(r)             // the row found, and its write
-            if room >= 0 && held > room { return Err(lexdb_pipe.memErr(max)) }
-            append(mut &found, collections.copyOf(r))
-            return Ok(wn == 0 || len(found) < wn)         // a batch stops at its n rows
-        }, mut &rs)
-        if len(s.from) > 0 { found = onceEach(t, found, true) }
-        if len(ordExprs) > 0 && len(found) > 1 { try sortDmlFound(st, txn, &q, &m, params, &ordExprs, &ordDesc, &ordNf, mut &found, mut &rs) }
-        var waited = false
-        if s.lockWait != lexdb_sql.WAIT_BLOCK {
-            let cap = if s.limit.isSome() { try lexdb_plan.topOf(&s.limit, params, s.topMode, len(found)) } else { -1 }
-            waited = try lockFoundWith(st, txn, t, mut &found, lexdb_sql.LOCK_UPDATE, s.lockWait, cap)
-        } else {
-            if s.limit.isSome() { found = firstN(found, try lexdb_plan.topOf(&s.limit, params, s.topMode, len(found))) }     // T-SQL's UPDATE TOP (n), DELETE TOP (n)
-            waited = try lockFound(st, txn, t, &found, lexdb_sql.LOCK_UPDATE)
-        }
-        if !waited && (!txn.rc || !st.liveStale(txn)) { break }
-        if wOn { wr[0].sh.giveBack(mut &rs) }
-        found = []
-        held = 0
-        txn.forgetReads(reads0)
-        rs = newRun(&q)
-        rs.limit(&lim)
-        if win.keyed { rs.after = win.after.clone() }
-        if wOn { rs.takeShare(mut &wr[0].sh) }
-        m = try writePrep(st, txn, &q, params, mut &rs)
-    }
+    try dmlFindLock(st, txn, s, &q, mut &m, params, lim, &ordExprs, &ordDesc, &ordNf, lexdb_sql.LOCK_UPDATE, win, wr, mut &rs, mut &found)
     if win.n > 0 { winEnd(win, t, &found, rs.cnt[0].read) }
     let fw = try fkTables(st, txn, t, false, true)
     var later: []FkLater = []
@@ -9281,39 +9215,23 @@ fn deleteB(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt
         for joined in found {
             let rk = if len(joined) == nt { keyOf(t, &joined) } else { keyOf(t, &rowPrefix(&joined, nt)) }
             if txn.wroteSinceKey(t.tree, &rk, baseMark) { continue }
-            if hasTrg {
-                let oldSub = if len(joined) == nt { collections.copyOf(&joined) } else { rowPrefix(&joined, nt) }
-                let noNew: []Val = []
-                let noUc: []bool = []
-                let bf = try fireBeforeRow(st, txn, t, lexdb_trigger.TE_DELETE, true, &oldSub, false, &noNew, &noUc)
-                if bf.skip { continue }
-            }
+            if hasTrg && try delBeforeRow(st, txn, t, &joined, nt) { continue }
             if ret.on { try retAdd(st, txn, &q, &m, params, mut &ret, &joined, mut &rs) }
             append(mut &liveFound, collections.copyOf(&joined))
         }
         wr[0].sh.giveBack(mut &rs)
         txn.visCap = -1
-        for joined in liveFound {
-            if len(joined) == nt { try delRow(st, txn, t, &joined, &fw, mut &later) }
-            else { try delRow(st, txn, t, &rowPrefix(&joined, nt), &fw, mut &later) }
-        }
+        for joined in liveFound { try applyDelRow(st, txn, t, &joined, nt, &fw, mut &later) }
         addWcteFks(wr, &fw, mut &later)
         return Ok(retRes(ret, &("DELETE " + len(liveFound).toStr())))
     }
-    // (a subquery in RETURNING reads the table as the statement found it: every row's RETURNING first)
-    if len(q.subs) > 0 && ret.on && !hasTrg { for joined in found { try retAdd(st, txn, &q, &m, params, mut &ret, &joined, mut &rs) } }
+    let preRet = len(q.subs) > 0 && ret.on && !hasTrg
+    if preRet { for joined in found { try retAdd(st, txn, &q, &m, params, mut &ret, &joined, mut &rs) } }
     var delCount = 0
     for joined in found {
-        if hasTrg {
-            let oldSub = if len(joined) == nt { collections.copyOf(&joined) } else { rowPrefix(&joined, nt) }
-            let noNew: []Val = []
-            let noUc: []bool = []
-            let bf = try fireBeforeRow(st, txn, t, lexdb_trigger.TE_DELETE, true, &oldSub, false, &noNew, &noUc)
-            if bf.skip { continue }
-        }
-        if !(len(q.subs) > 0 && ret.on && !hasTrg) { try retAdd(st, txn, &q, &m, params, mut &ret, &joined, mut &rs) }
-        if len(joined) == nt { try delRow(st, txn, t, &joined, &fw, mut &later) }
-        else { try delRow(st, txn, t, &rowPrefix(&joined, nt), &fw, mut &later) }
+        if hasTrg && try delBeforeRow(st, txn, t, &joined, nt) { continue }
+        if !preRet { try retAdd(st, txn, &q, &m, params, mut &ret, &joined, mut &rs) }
+        try applyDelRow(st, txn, t, &joined, nt, &fw, mut &later)
         delCount += 1
     }
     try fkFinish(st, txn, &fw, mut &later)
@@ -9909,6 +9827,105 @@ fn merge(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt, 
     return mergeIn(st, txn, s, params, ptypes, lim, mut &noW)
 }
 
+fn bindMergeClauses(s: &lexdb_sql.Stmt, t: &Table, alias: &str, q: &Query, sc: mut &Scope,
+                    cl: mut &[]MClause, bySource: mut &bool): Result[Unit, DbErr] {
+    let nt = len(t.cols)
+    var onCols: SecureMap[str, int] = newSecureMap()
+    match s.where {
+        Some(w) {
+            var ns2: []str = []
+            lexdb_sql.colNames(&w, mut &ns2)
+            for n in ns2 {
+                match lexdb_bind.resolveName(&q.cols, len(q.cols), &n) { Ok(r) { onCols.put(q.cols[r].name.toStr(), 1) } Err(_) {} }
+            }
+        }
+        None {}
+    }
+    for c in s.merges {
+        var m = MClause{when: c.when, cond: None, act: c.act, targets: [], exprs: [], defaults: c.defaults, delWhere: None}
+        if c.when == lexdb_sql.MC_BY_SOURCE { bySource = true }
+        let ou = s.mdialect == lexdb_sql.MD_ORA && c.act == lexdb_sql.MA_UPDATE
+        match c.cond { Some(x) { m.cond = Some(try lexdb_bind.resolve(&(if ou { oraTarget(&x, t, alias) } else { lexdb_sql.cloneExpr(&x) }), &q.cols, len(q.cols), mut &sc.names)) } None {} }
+        match c.delWhere { Some(x) { m.delWhere = Some(try lexdb_bind.resolve(&(if ou { oraTarget(&x, t, alias) } else { lexdb_sql.cloneExpr(&x) }), &q.cols, len(q.cols), mut &sc.names)) } None {} }
+        if c.act == lexdb_sql.MA_UPDATE {
+            for set in c.sets {
+                let i = lexdb_bind.colIndex(&t.cols, &set.col)
+                if i < 0 {
+                    return Err(e("42703", &("column \"" + set.col + "\" of relation \"" + lexdb_sql.baseName(&t.name) + "\" does not exist")))
+                }
+                if s.mdialect == lexdb_sql.MD_ORA && onCols.has(&(alias + "." + t.cols[i].name)) {
+                    return Err(e("ORA38104", &("Columns referenced in the ON Clause cannot be updated: \"" + strings.toUpperAscii(alias) + "\".\"" + strings.toUpperAscii(&t.cols[i].name) + "\"")))
+                }
+                append(mut &m.targets, i)
+                append(mut &m.exprs, lexdb_bind.bpAssign(try lexdb_bind.resolve(&(if ou { oraTarget(&set.expr, t, alias) } else { lexdb_sql.cloneExpr(&set.expr) }), &q.cols, len(q.cols), mut &sc.names), &t.cols[i].typ, &q.cols, &typing()))
+            }
+        }
+        if c.act == lexdb_sql.MA_INSERT {
+            if len(c.names) == 0 {
+                for i in 0..nt { if t.cols[i].name != lexdb_catalog.ROWID { append(mut &m.targets, i) } }
+            } else {
+                for n in c.names {
+                    let i = lexdb_bind.colIndex(&t.cols, &n)
+                    if i < 0 { return Err(e("42703", &("column \"" + n + "\" of relation \"" + lexdb_sql.baseName(&t.name) + "\" does not exist"))) }
+                    append(mut &m.targets, i)
+                }
+            }
+            if s.mdialect == lexdb_sql.MD_TSQL && !c.defaults { try checkTsqlColCount(len(c.vals), len(m.targets), len(c.names) > 0) }
+            if len(c.vals) > len(m.targets) { return Err(e("42601", "INSERT has more expressions than target columns")) }
+            if s.mdialect == lexdb_sql.MD_ORA && len(c.vals) < len(m.targets) && !c.defaults { return Err(e("ORA00947", "not enough values")) }
+            if len(c.names) > 0 && len(c.vals) < len(m.targets) && !c.defaults {
+                return Err(e("42601", "INSERT has more target columns than expressions"))
+            }
+            if s.mdialect == lexdb_sql.MD_ORA {
+                var used: []str = []
+                for x in c.vals { lexdb_sql.colNames(&x, mut &used) }
+                for n in move(used) {
+                    var col = ""
+                    if !strings.contains(&n, ".") { if lexdb_bind.colIndex(&t.cols, &n) >= 0 { col = n } }
+                    else if n[0..strings.indexOf(&n, ".", 0)] == alias { col = n[strings.indexOf(&n, ".", 0) + 1..len(n)].toStr() }
+                    if len(col) > 0 {
+                        return Err(e("ORA38101", &("Invalid column in the INSERT VALUES Clause: \"" + strings.toUpperAscii(alias) + "\".\"" + strings.toUpperAscii(&col) + "\"")))
+                    }
+                }
+            }
+            for x in c.vals { append(mut &m.exprs, lexdb_bind.bpAssign(try lexdb_bind.resolve(&x, &q.cols, len(q.cols), mut &sc.names), &t.cols[m.targets[len(m.exprs)]].typ, &q.cols, &typing())) }
+        }
+        append(cl, m)
+    }
+    return Ok(Unit{})
+}
+
+fn mergeFireBefore(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Table, cl: &[]MClause): Result[Unit, DbErr] {
+    var hasIns = false
+    var hasUpd = false
+    var hasDel = false
+    var updTgs: []int = []
+    for c in cl {
+        if c.act == lexdb_sql.MA_INSERT { hasIns = true }
+        if c.act == lexdb_sql.MA_UPDATE {
+            hasUpd = true
+            for tg in c.targets { append(mut &updTgs, tg) }
+        }
+        if c.act == lexdb_sql.MA_DELETE { hasDel = true }
+    }
+    if hasIns {
+        try fireBeforeStmt(st, txn, t, lexdb_trigger.TE_INSERT)
+        let ucols = lexdb_trigger.updatedBitmap(t, &[], true)
+        lexdb_trigger.ensureTarget(txn.sql.sess, t, lexdb_trigger.TE_INSERT, false, &ucols, false, false)
+    }
+    if hasUpd {
+        try fireBeforeStmt(st, txn, t, lexdb_trigger.TE_UPDATE)
+        let ucols = lexdb_trigger.updatedBitmap(t, &updTgs, false)
+        lexdb_trigger.ensureTarget(txn.sql.sess, t, lexdb_trigger.TE_UPDATE, false, &ucols, false, false)
+    }
+    if hasDel {
+        try fireBeforeStmt(st, txn, t, lexdb_trigger.TE_DELETE)
+        let noCols: []bool = []
+        lexdb_trigger.ensureTarget(txn.sql.sess, t, lexdb_trigger.TE_DELETE, false, &noCols, false, false)
+    }
+    return Ok(Unit{})
+}
+
 fn mergeIn(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt, params: &[]Val, ptypes: &[]int, lim: Limits, wr: mut &[]WcteRun): Result[Res, DbErr] {
     let wOn = len(wr) > 0
     let baseMark = if wOn { wr[0].baseMark } else { -1 }
@@ -9929,99 +9946,25 @@ fn mergeIn(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt
     let nt = len(t.cols)
     let ns = q.levels[tl].first
     let alias = if len(s.alias) > 0 { s.alias.clone() } else { lexdb_sql.baseName(&t.name) }
-    // T-SQL's SET IDENTITY_INSERT t ON
     let ovr = if s.overriding == lexdb_sql.OVR_NONE && identityInsertOf(st, txn.sql.sess) == lexdb_sql.baseName(&t.name) { lexdb_sql.OVR_TSQL } else { s.overriding }
     var cl: []MClause = []
     var bySource = false
-    // the target's columns ON names (Oracle: they cannot be updated)
-    var onCols: SecureMap[str, int] = newSecureMap()
-    match s.where {
-        Some(w) {
-            var ns2: []str = []
-            lexdb_sql.colNames(&w, mut &ns2)
-            for n in ns2 {
-                match lexdb_bind.resolveName(&q.cols, len(q.cols), &n) { Ok(r) { onCols.put(q.cols[r].name.toStr(), 1) } Err(_) {} }
-            }
-        }
-        None {}
-    }
-    for c in s.merges {
-        var m = MClause{when: c.when, cond: None, act: c.act, targets: [], exprs: [], defaults: c.defaults, delWhere: None}
-        if c.when == lexdb_sql.MC_BY_SOURCE { bySource = true }
-        // Oracle: in an UPDATE clause a name both tables have is the target's
-        let ou = s.mdialect == lexdb_sql.MD_ORA && c.act == lexdb_sql.MA_UPDATE
-        match c.cond { Some(x) { m.cond = Some(try lexdb_bind.resolve(&(if ou { oraTarget(&x, &t, &alias) } else { lexdb_sql.cloneExpr(&x) }), &q.cols, len(q.cols), mut &sc.names)) } None {} }
-        match c.delWhere { Some(x) { m.delWhere = Some(try lexdb_bind.resolve(&(if ou { oraTarget(&x, &t, &alias) } else { lexdb_sql.cloneExpr(&x) }), &q.cols, len(q.cols), mut &sc.names)) } None {} }
-        if c.act == lexdb_sql.MA_UPDATE {
-            for set in c.sets {
-                let i = lexdb_bind.colIndex(&t.cols, &set.col)
-                if i < 0 {
-                    return Err(e("42703", &("column \"" + set.col + "\" of relation \"" + lexdb_sql.baseName(&t.name) + "\" does not exist")))
-                }
-                if s.mdialect == lexdb_sql.MD_ORA && onCols.has(&(alias + "." + t.cols[i].name)) {
-                    return Err(e("ORA38104", &("Columns referenced in the ON Clause cannot be updated: \"" + strings.toUpperAscii(&alias) + "\".\"" + strings.toUpperAscii(&t.cols[i].name) + "\"")))
-                }
-                append(mut &m.targets, i)
-                append(mut &m.exprs, lexdb_bind.bpAssign(try lexdb_bind.resolve(&(if ou { oraTarget(&set.expr, &t, &alias) } else { lexdb_sql.cloneExpr(&set.expr) }), &q.cols, len(q.cols), mut &sc.names), &t.cols[i].typ, &q.cols, &typing()))
-            }
-        }
-        if c.act == lexdb_sql.MA_INSERT {
-            if len(c.names) == 0 {
-                for i in 0..nt { if t.cols[i].name != lexdb_catalog.ROWID { append(mut &m.targets, i) } }
-            } else {
-                for n in c.names {
-                    let i = lexdb_bind.colIndex(&t.cols, &n)
-                    if i < 0 { return Err(e("42703", &("column \"" + n + "\" of relation \"" + lexdb_sql.baseName(&t.name) + "\" does not exist"))) }
-                    append(mut &m.targets, i)
-                }
-            }
-            if s.mdialect == lexdb_sql.MD_TSQL && !c.defaults && len(c.vals) != len(m.targets) {
-                if len(c.names) == 0 { return Err(e("TS213", "Column name or number of supplied values does not match table definition.")) }
-                if len(c.vals) > len(m.targets) {
-                    return Err(e("TS110", "There are fewer columns in the INSERT statement than values specified in the VALUES clause. The number of values in the VALUES clause must match the number of columns specified in the INSERT statement."))
-                }
-                return Err(e("TS109", "There are more columns in the INSERT statement than values specified in the VALUES clause. The number of values in the VALUES clause must match the number of columns specified in the INSERT statement."))
-            }
-            if len(c.vals) > len(m.targets) { return Err(e("42601", "INSERT has more expressions than target columns")) }
-            if s.mdialect == lexdb_sql.MD_ORA && len(c.vals) < len(m.targets) && !c.defaults { return Err(e("ORA00947", "not enough values")) }
-            if len(c.names) > 0 && len(c.vals) < len(m.targets) && !c.defaults {
-                return Err(e("42601", "INSERT has more target columns than expressions"))
-            }
-            if s.mdialect == lexdb_sql.MD_ORA {
-                // the target's columns are not there to read (ORA-38101)
-                var used: []str = []
-                for x in c.vals { lexdb_sql.colNames(&x, mut &used) }
-                for n in move(used) {
-                    var col = ""
-                    if !strings.contains(&n, ".") { if lexdb_bind.colIndex(&t.cols, &n) >= 0 { col = n } }
-                    else if n[0..strings.indexOf(&n, ".", 0)] == alias { col = n[strings.indexOf(&n, ".", 0) + 1..len(n)].toStr() }
-                    if len(col) > 0 {
-                        return Err(e("ORA38101", &("Invalid column in the INSERT VALUES Clause: \"" + strings.toUpperAscii(&alias) + "\".\"" + strings.toUpperAscii(&col) + "\"")))
-                    }
-                }
-            }
-            for x in c.vals { append(mut &m.exprs, lexdb_bind.bpAssign(try lexdb_bind.resolve(&x, &q.cols, len(q.cols), mut &sc.names), &t.cols[m.targets[len(m.exprs)]].typ, &q.cols, &typing())) }
-        }
-        append(mut &cl, m)
-    }
+    try bindMergeClauses(s, &t, &alias, &q, mut &sc, mut &cl, mut &bySource)
     var ret = Ret{on: len(s.items) > 0, outs: [], exprs: [], rows: []}
     if ret.on {
         let items = mergeItems(s, &t, &alias)
         ret.outs = try lexdb_bind.itemCols(&items, true, &q.cols, mut &sc.names, mut &ret.exprs)
         for x in ret.exprs { if lexdb_bind.hasAgg(&x) { return Err(e("42803", "aggregate functions are not allowed in RETURNING")) } }
     }
-    // the logical plan (read by nothing yet): the source joined to the target its source
     let lp = lexdb_bind.LPlan.Merge(replace(mut &q.lp, lexdb_bind.noPlan()), retBCols(&ret))
     endScope(mut &sc, mut &q)
     if len(q.subs) > 0 { pipeSubs(mut &q) }
-    // its source join in batches (Query.jp; a BY SOURCE's RIGHT or FULL join too)
     writeProg(mut &q, true)
     var found: [][]Val = []
     var rs = newRun(&q)
     rs.limit(&lim)
-    rs.writes = true                // optimizer 19: a write keeps its index paths (its read set)
+    rs.writes = true
     if wOn { rs.takeShare(mut &wr[0].sh) }
-    // (bound for the row engine too: fewSource may give a few rows to it)
     var m = try prepare(st, txn, &q, params, mut &rs)
     try fewSource(st, txn, mut &q, mut &m, params, mut &rs)
     let room = rs.bud.room()
@@ -10030,17 +9973,15 @@ fn mergeIn(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt
     var lmode = lexdb_sql.LOCK_NO_KEY_UPDATE
     for c in cl { for k in c.targets { for p in t.pk { if p == k && c.act == lexdb_sql.MA_UPDATE { lmode = lexdb_sql.LOCK_UPDATE } } } }
     let reads0 = txn.readCount()
-    // census: lexdb_plan.censusDml(&q, "MERGE", rs.batch)
     while true {
         try runQuery(st, txn, &q, &m, params, fn(tx: mut &lexdb_store.Txn, r: &[]Val): Result[bool, DbErr] {
-            held += 2 * lexdb_pipe.rowBytes(r)             // the row found, and its write
+            held += 2 * lexdb_pipe.rowBytes(r)
             if room >= 0 && held > room { return Err(lexdb_pipe.memErr(max)) }
             append(mut &found, collections.copyOf(r))
             return Ok(true)
         }, mut &rs)
         var nolk: []Look = []
-        found = firstN(found, try lexdb_plan.evalInt(&s.limit, params, "TOP", mut &nolk))     // T-SQL's MERGE TOP (n)
-        // the target rows read are locked (as UPDATE's); one waited for: the rows found again
+        found = firstN(found, try lexdb_plan.evalInt(&s.limit, params, "TOP", mut &nolk))
         var held2: [][]Val = []
         for r in found { if tgtPresent(&t, &r, ns) { append(mut &held2, rowSlice(&r, ns, nt)) } }
         if !(try lockFound(st, txn, &t, &held2, lmode)) { break }
@@ -10053,78 +9994,52 @@ fn mergeIn(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt
         if wOn { rs.takeShare(mut &wr[0].sh) }
         m = try prepare(st, txn, &q, params, mut &rs)
     }
-    let noAggs: []Val = []
     let defs = try defaultsOf(st, txn, &t)
     for c in cl {
         if c.act != lexdb_sql.MA_UPDATE { continue }
         for k in 0..len(c.targets) {
             if len(defs.gens) > 0 { try lexdb_gen.checkWrite(&t.cols, c.targets[k], lexdb_sql.isDefault(&c.exprs[k]), s.mdialect, false) }
-            if t.cols[c.targets[k]].identity == lexdb_sql.ID_ALWAYS && (!lexdb_sql.isDefault(&c.exprs[k]) || s.mdialect == lexdb_sql.MD_ORA) {
-                if s.mdialect == lexdb_sql.MD_TSQL { return Err(e("TS8102", &("Cannot update identity column '" + t.cols[c.targets[k]].name + "'."))) }
-                if s.mdialect == lexdb_sql.MD_ORA { return Err(e("ORA32796", "cannot update a generated always identity column")) }
-                return Err(lexdb_base.errDetail("428C9", &("column \"" + t.cols[c.targets[k]].name + "\" can only be updated to DEFAULT"),
-                                                &("Column \"" + t.cols[c.targets[k]].name + "\" is an identity column defined as GENERATED ALWAYS."), ""))
-            }
+            try checkIdAlways(&t.cols[c.targets[k]], &c.exprs[k], s.mdialect, true)
         }
     }
     let fw = try fkTables(st, txn, &t, true, true)
     var later: []FkLater = []
-    if lexdb_trigger.hasMarks(&t.refBy) {
-        var hasIns = false
-        var hasUpd = false
-        var hasDel = false
-        var updTgs: []int = []
-        for c in cl {
-            if c.act == lexdb_sql.MA_INSERT { hasIns = true }
-            if c.act == lexdb_sql.MA_UPDATE {
-                hasUpd = true
-                for tg in c.targets { append(mut &updTgs, tg) }
-            }
-            if c.act == lexdb_sql.MA_DELETE { hasDel = true }
-        }
-        if hasIns {
-            try fireBeforeStmt(st, txn, &t, lexdb_trigger.TE_INSERT)
-            let ucols = lexdb_trigger.updatedBitmap(&t, &[], true)
-            lexdb_trigger.ensureTarget(txn.sql.sess, &t, lexdb_trigger.TE_INSERT, false, &ucols, false, false)
-        }
-        if hasUpd {
-            try fireBeforeStmt(st, txn, &t, lexdb_trigger.TE_UPDATE)
-            let ucols = lexdb_trigger.updatedBitmap(&t, &updTgs, false)
-            lexdb_trigger.ensureTarget(txn.sql.sess, &t, lexdb_trigger.TE_UPDATE, false, &ucols, false, false)
-        }
-        if hasDel {
-            try fireBeforeStmt(st, txn, &t, lexdb_trigger.TE_DELETE)
-            let noCols: []bool = []
-            lexdb_trigger.ensureTarget(txn.sql.sess, &t, lexdb_trigger.TE_DELETE, false, &noCols, false, false)
-        }
-    }
+    if lexdb_trigger.hasMarks(&t.refBy) { try mergeFireBefore(st, txn, &t, &cl) }
     var up = noUpsert()
     up.md = s.mdialect
     up.idBump = ovr == lexdb_sql.OVR_TSQL
-    // (insertOne builds a row, mergeApply stores it: its values and RETURNING are worked out first)
     up.mode = lexdb_sql.CONFLICT_DRY
+    let count = try mergeExecRows(st, txn, &q, &m, &cl, &t, &defs, &sqe, params, s.mdialect, ovr, bySource, ns, &found, &fw, mut &later, mut &up, mut &ret, mut &rs, wr)
+    try bumpIdSeqs(st, txn, &t, &up)
+    return Ok(retRes(ret, &("MERGE " + count.toStr())))
+}
+
+fn mergeExecRows(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, q: &Query, m: &Mats, cl: &[]MClause,
+                 t: &Table, defs: &Defs, sqe: &Option[SeqEnv], params: &[]Val, md: int, ovr: int,
+                 bySource: bool, ns: int, found: &[][]Val, fw: &[]Table, later: mut &[]FkLater,
+                 up: mut &Upsert, ret: mut &Ret, rs: mut &Run, wr: mut &[]WcteRun): Result[int, DbErr] {
+    let wOn = len(wr) > 0
+    let baseMark = if wOn { wr[0].baseMark } else { -1 }
+    let nt = len(t.cols)
     var touched: SecureMap[str, int] = newSecureMap()
     var count = 0
-    let mc = MCtx{q: &q, m: &m, cl: &cl, t: &t, defs: &defs, sqe: &sqe, params: params, md: s.mdialect, ovr: ovr, bySource: bySource, ns: ns,
-                  tsql: s.mdialect == lexdb_sql.MD_TSQL}
-    // subqueries read the table as the statement found it, whatever the statement has written by then (as PostgreSQL, SQL Server
-    // and Oracle do): every row's clause, values, conditions and RETURNING first, the writes after (an error ends the rows
-    // worked out, and those before it are written first)
+    let mc = MCtx{q: q, m: m, cl: cl, t: t, defs: defs, sqe: sqe, params: params, md: md, ovr: ovr, bySource: bySource, ns: ns,
+                  tsql: md == lexdb_sql.MD_TSQL}
     let two = len(q.subs) > 0 || wOn
     var acts: []MAct = []
     var failed: Option[DbErr] = None
     for joined in found {
-        if wOn && tgtPresent(&t, &joined, ns) {
-            let rk = keyOf(&t, &rowSlice(&joined, ns, nt))
+        if wOn && tgtPresent(t, &joined, ns) {
+            let rk = keyOf(t, &rowSlice(&joined, ns, nt))
             if txn.wroteSinceKey(t.tree, &rk, baseMark) { continue }
         }
-        match mergePlan(st, txn, &mc, &fw, mut &later, mut &up, mut &touched, mut &ret, &joined, mut &rs) {
+        match mergePlan(st, txn, &mc, fw, later, up, mut &touched, ret, &joined, rs) {
             Ok(a) {
                 match a {
                     Some(x) {
                         if two { append(mut &acts, x) } else {
                             var y = x
-                            try mergeApply(st, txn, &t, mut &y, &fw, mut &later, mut &up, mut &count)
+                            try mergeApply(st, txn, t, mut &y, fw, later, up, mut &count)
                         }
                     }
                     None {}
@@ -10138,23 +10053,16 @@ fn mergeIn(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt
         }
     }
     if wOn {
-        wr[0].sh.giveBack(mut &rs)
+        wr[0].sh.giveBack(rs)
         txn.visCap = -1
     }
-    for k in 0..len(acts) { try mergeApply(st, txn, &t, mut &acts[k], &fw, mut &later, mut &up, mut &count) }
+    for k in 0..len(acts) { try mergeApply(st, txn, t, mut &acts[k], fw, later, up, mut &count) }
     match failed {
         Some(x) { return Err(x) }
         None {}
     }
-    if wOn { addWcteFks(wr, &fw, mut &later) } else { try fkFinish(st, txn, &fw, mut &later) }
-    // IDENTITY_INSERT: an identity given a value past its own goes on from there
-    for j in 0..len(up.idCols) {
-        let d = try needSeq(st, txn, &t.cols[up.idCols[j]].seq)
-        let v = up.idMax[j]
-        let next = try seqPeek(st, txn, &d)
-        if (d.inc > 0 && v >= next) || (d.inc < 0 && v <= next) { try setVal(st, &d, v, true) }
-    }
-    return Ok(retRes(ret, &("MERGE " + count.toStr())))
+    if wOn { addWcteFks(wr, fw, later) } else { try fkFinish(st, txn, fw, later) }
+    return Ok(count)
 }
 
 // What mergePlan and mergeApply read: the statement's query, its source rows' results, the WHEN clauses, the target and
@@ -12757,6 +12665,310 @@ fn tryFlattenFromSub(s: &lexdb_sql.Stmt, sc: &Scope): Option[lexdb_sql.Stmt] {
     return Some(flat)
 }
 
+fn enumPosExpr(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, r: Expr, cols: &[]lexdb_sql.ColDef): Result[Expr, DbErr] {
+    match try lexdb_enum.enumOf(st, txn, &typing(), &r, cols) {
+        Some(en) { return Ok(lexdb_enum.enumPos(&r, &en.enc)) }
+        None { return Ok(r) }
+    }
+}
+
+fn planOrderDistinct(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt, q: &Query,
+                     outs: &[]OutCol, exprs: &[]Expr, sc: mut &Scope, order: mut &[]Expr, ordKinds: mut &[]int,
+                     lpOn: mut &[]Expr, donKey: mut &int, added: mut &int): Result[Unit, DbErr] {
+    for o in s.order {
+        try lexdb_bind.orderPos(&o.expr, len(exprs), len(sc.names.coll) > 0)
+        let r = try lexdb_bind.resolveOrder(&o.expr, &q.cols, outs, mut &sc.names)
+        var ok = outRefKind(&r, outs)
+        match r {
+            Expr.Col(n, sl) {
+                if lexdb_bind.colSlot(&q.cols, &n, sl) >= 0 { ok = lexdb_bind.groupKind(&r, &q.cols, &sc.names) }
+                else if ok == lexdb_sql.COLL_EXACT { for i in 0..len(outs) { if outs[i].name == n && i < len(exprs) { ok = lexdb_bind.groupKind(&exprs[i], &q.cols, &sc.names) } } }
+            }
+            Expr.Lit(v) { match v { Val.Int(n) { if ok == lexdb_sql.COLL_EXACT && n >= 1 && n <= len(exprs) { ok = lexdb_bind.groupKind(&exprs[n - 1], &q.cols, &sc.names) } } else {} } }
+            else { ok = lexdb_bind.groupKind(&r, &q.cols, &sc.names) }
+        }
+        append(ordKinds, ok)
+        match try lexdb_enum.enumOf(st, txn, &typing(), &r, &q.cols) {
+            Some(en) { append(order, lexdb_enum.enumPos(&r, &en.enc)) }
+            None {
+                let noPt0: []int = []
+                let ordOid = lexdb_bind.exprOid(&r, &q.cols, &noPt0, &typing())
+                if ordOid == lexdb_sql.OID_JSONB && !s.distinct {
+                    append(order, Expr.Call("#jsonb_sortkey", [r], false))
+                } else {
+                    append(order, r)
+                }
+            }
+        }
+    }
+    if len(s.distinctOn) > 0 {
+        var dt: []str = []
+        for d in s.distinctOn {
+            let r = try enumPosExpr(st, txn, try lexdb_bind.resolveOrder(&d, &q.cols, outs, mut &sc.names), &q.cols)
+            append(mut &dt, outText(&r, exprs, outs, &q.cols))
+            append(lpOn, r)
+        }
+        let bad = e("42P10", "SELECT DISTINCT ON expressions must match initial ORDER BY expressions")
+        var used: []bool = array(len(dt), false)
+        var skipped = false
+        for o in order {
+            let ot = outText(&o, exprs, outs, &q.cols)
+            var m = false
+            for j in 0..len(dt) {
+                if dt[j] == ot { used[j] = true; m = true }
+            }
+            if m {
+                if skipped { return Err(bad) }
+                donKey += 1
+            } else {
+                skipped = true
+            }
+        }
+        for j in 0..len(dt) {
+            if used[j] { continue }
+            if skipped { return Err(bad) }
+            for k in j..len(dt) { if dt[k] == dt[j] { used[k] = true } }
+            let r = try enumPosExpr(st, txn, try lexdb_bind.resolveOrder(&s.distinctOn[j], &q.cols, outs, mut &sc.names), &q.cols)
+            append(order, r)
+            donKey += 1
+            added += 1
+        }
+    }
+    return Ok(Unit{})
+}
+
+fn planWindows(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt, q: &Query,
+               groupBy: &[]Expr, sc: mut &Scope, wdefs: mut &[]lexdb_sql.WinDef, qx: mut &Option[Expr]): Result[Unit, DbErr] {
+    if hasWinOpt(&s.where) { return Err(e("42P20", "window functions are not allowed in WHERE")) }
+    if hasWinOpt(&s.having) { return Err(e("42P20", "window functions are not allowed in HAVING")) }
+    for g in groupBy { if hasWin(&g) { return Err(e("42P20", "window functions are not allowed in GROUP BY")) } }
+    for f in s.from { if hasWinOpt(&f.on) { return Err(e("42P20", "window functions are not allowed in JOIN conditions")) } }
+    for w in s.wins {
+        let d = try mergeWin(&w, &s.windows, 0)
+        var r = lexdb_sql.WinDef{call: try lexdb_bind.resolve(&d.call, &q.cols, len(q.cols), mut &sc.names), ref: "", bare: false, part: [], order: [],
+                                 frame: cloneFrame(&d.frame)}
+        match lexdb_bind.wideInner(&r.call) {
+            Some(c) { r.call = c }
+            None {}
+        }
+        for x in d.part {
+            let rx = try lexdb_enum.fixIn(st, txn, &typing(), try lexdb_bind.resolve(&x, &q.cols, len(q.cols), mut &sc.names), &q.cols)
+            append(mut &r.part, lexdb_bind.collKeyOf(lexdb_bind.exprKind(&rx, &q.cols, &sc.names), rx))
+        }
+        for o in d.order {
+            let ro = try lexdb_enum.keyIn(st, txn, &typing(), try lexdb_bind.resolve(&o.expr, &q.cols, len(q.cols), mut &sc.names), &q.cols)
+            append(mut &r.order, lexdb_sql.WinOrder{expr: lexdb_bind.collKeyOf(lexdb_bind.exprKind(&ro, &q.cols, &sc.names), ro), desc: o.desc, nullsFirst: o.nullsFirst})
+        }
+        var inDef = false
+        for x in r.part { if hasWin(&x) { inDef = true } }
+        for o in r.order { if hasWin(&o.expr) { inDef = true } }
+        if inDef { return Err(e("42P20", "window functions are not allowed in window definitions")) }
+        if hasWin(&r.call) { return Err(e("42P20", "window function calls cannot be nested")) }
+        append(wdefs, r)
+    }
+    qx = try qualifyOf(st, txn, s, q, sc)
+    return Ok(Unit{})
+}
+
+fn planIndexOrder(s: &lexdb_sql.Stmt, q: mut &Query, outs: &[]OutCol, exprs: &[]Expr, order: &[]Expr,
+                  groupBy: &[]Expr, params: &[]Val, sc: mut &Scope, aggQ: bool, limit: int,
+                  sort: mut &bool, first: mut &int) {
+    var keeps = len(q.levels) > 0 && !q.levels[0].virt()
+    for lv in q.levels { if lexdb_plan.keepsRight(lv.join) { keeps = false } }
+    if len(s.distinctOn) > 0 || s.withTies { keeps = false }
+    var setIndex = -2
+    var setDesc = false
+    var setNoNulls = false
+    if keeps {
+        let t = &q.levels[0].t
+        let path = &q.levels[0].path
+        var cols: []int = []
+        var dir = -1
+        var mm = -1
+        if !aggQ {
+            dir = lexdb_plan.orderCols(q, order, &s.order, exprs, outs, mut &cols)
+        } else if len(groupBy) == 0 && s.having.isNone() {
+            var d = 0
+            mm = lexdb_plan.minMax(q, exprs, mut &d)
+            if mm >= 0 {
+                append(mut &cols, mm)
+                dir = d
+            }
+        }
+        if dir >= 0 {
+            var ix = path.index
+            var use = lexdb_plan.servesOrder(t, path, &cols)
+            let full = len(path.eqs) == 0 && len(path.rng) == 0 && len(path.ins) == 0 && path.inSub < 0 && len(path.inArr) == 0
+            if !use && full {
+                match lexdb_plan.orderedScan(q, &cols, params, mut &sc.looks) {
+                    Some(x) {
+                        if limit >= 0 || mm >= 0 || lexdb_plan.ixCovers(&q.levels[0], x) {
+                            ix = x
+                            use = true
+                        }
+                    }
+                    None {}
+                }
+            }
+            if use {
+                setIndex = ix
+                setDesc = dir == 1
+                if mm >= 0 {
+                    first = mm + q.levels[0].first
+                    let key = lexdb_plan.keyCols(t, ix)
+                    setNoNulls = ix >= 0 && len(path.eqs) < len(key) && key[len(path.eqs)] == mm
+                } else {
+                    sort = false
+                }
+            }
+        }
+    }
+    if setIndex > -2 {
+        q.levels[0].path.index = setIndex
+        q.levels[0].path.desc = setDesc
+        q.levels[0].path.noNulls = setNoNulls
+        q.levels[0].keeps = true
+        let er = lexdb_plan.pathEst(&q.levels[0], &q.levels[0].path, params)
+        q.levels[0].estRows = er.rows
+        q.levels[0].estMax = er.bound
+    }
+    if limit >= 0 && !aggQ && !sort && len(q.levels) > 0 { q.levels[0].stops = true }
+    if setIndex == -2 { lexdb_plan.orderLookups(q) }
+}
+
+fn planAggs(s: &lexdb_sql.Stmt, q: &Query, names: &Names, groupBy: mut &[]Expr, groupKinds: mut &[]int,
+            exprs: mut &[]Expr, bx: mut &[]Expr, xRewritten: mut &bool,
+            order: mut &[]Expr, bo: mut &[]Expr, oRewritten: mut &bool,
+            having: mut &Option[Expr], bh: mut &Option[Expr], qx: mut &Option[Expr],
+            wdefs: mut &[]lexdb_sql.WinDef, bw: mut &[]lexdb_sql.WinDef,
+            specs: mut &[]AggSpec, bg: mut &[]Expr,
+            gx: mut &[][]Expr, gord: mut &[][]Expr, gh: mut &[]Option[Expr]): Result[Unit, DbErr] {
+    var rx: []Expr = []
+    for x in exprs { append(mut &rx, try collectAggs(&x, specs)) }
+    rewriteList(exprs, rx, bx, xRewritten)
+    for i in 0..len(specs) { if len(specs[i].args) > 0 { specs[i].kind = lexdb_bind.groupKind(&specs[i].args[0], &q.cols, names) } }
+    var ro: []Expr = []
+    for x in order { append(mut &ro, try collectAggs(&x, specs)) }
+    rewriteList(order, ro, bo, oRewritten)
+    var rh: Option[Expr] = None
+    match having { Some(h) { rh = Some(try collectAggs(&h, specs)) } None {} }
+    bh = replace(having, rh)
+    var qa: Option[Expr] = None
+    match qx { Some(x) { qa = Some(try collectAggs(&x, specs)) } None {} }
+    qx = qa
+    if len(wdefs) > 0 {
+        var cw: []lexdb_sql.WinDef = withCapacity(len(wdefs))
+        for d in wdefs {
+            var call: Expr = Expr.Lit(Val.Null)
+            match d.call {
+                Expr.Call(f, args, star) {
+                    var ca: []Expr = []
+                    for a in args { append(mut &ca, try collectAggs(&a, specs)) }
+                    call = Expr.Call(f.clone(), ca, star)
+                }
+                else { call = lexdb_sql.cloneExpr(&d.call) }
+            }
+            var wp: []Expr = []
+            for x in d.part { append(mut &wp, try collectAggs(&x, specs)) }
+            var wo: []lexdb_sql.WinOrder = []
+            for o in d.order { append(mut &wo, lexdb_sql.WinOrder{expr: try collectAggs(&o.expr, specs), desc: o.desc, nullsFirst: o.nullsFirst}) }
+            append(mut &cw, lexdb_sql.WinDef{call: call, ref: d.ref.clone(), bare: d.bare, part: wp, order: wo, frame: cloneFrame(&d.frame)})
+        }
+        bw = replace(wdefs, cw)
+    }
+    let noPt: []int = []
+    for si in 0..len(specs) {
+        if specs[si].op == lexdb_agg.OP_JSON_ARRAY && len(specs[si].args) >= 1 {
+            specs[si].valOid = lexdb_bind.exprOid(&specs[si].args[0], &q.cols, &noPt, &typing())
+        } else if specs[si].op == lexdb_agg.OP_JSON_OBJ && len(specs[si].args) >= 2 {
+            specs[si].valOid = lexdb_bind.exprOid(&specs[si].args[1], &q.cols, &noPt, &typing())
+        }
+    }
+    var gtexts: []str = []
+    for g in groupBy { append(mut &gtexts, lexdb_sql.exprText(&g)) }
+    var okLevels: []bool = []
+    for lv in q.levels {
+        var all = true
+        for c in lv.t.pk {
+            let name = lv.alias + "." + lv.t.cols[c].name
+            var found = false
+            for g in groupBy {
+                match g {
+                    Expr.Col(n, _) { if n == name { found = true } }
+                    else {}
+                }
+            }
+            if !found { all = false }
+        }
+        append(mut &okLevels, all && len(groupBy) > 0 && len(lv.t.pk) > 0 && len(s.gsets) == 0)
+    }
+    for x in exprs { try lexdb_bind.groupedIn(checkGrouped(&x, &gtexts, &okLevels, q), s) }
+    for x in order { try lexdb_bind.groupedIn(checkGrouped(&x, &gtexts, &okLevels, q), s) }
+    match having { Some(h) { try lexdb_bind.groupedIn(checkGrouped(&h, &gtexts, &okLevels, q), s) } None {} }
+    match qx { Some(x) { try lexdb_bind.groupedIn(checkGrouped(&x, &gtexts, &okLevels, q), s) } None {} }
+    for d in wdefs {
+        match d.call {
+            Expr.Call(_, args, _) { for a in args { try checkGrouped(&a, &gtexts, &okLevels, q) } }
+            else {}
+        }
+        for x in d.part { try checkGrouped(&x, &gtexts, &okLevels, q) }
+        for o in d.order { try checkGrouped(&o.expr, &gtexts, &okLevels, q) }
+    }
+    var sets: [][]int = []
+    for gset in s.gsets { append(mut &sets, collections.copyOf(&gset)) }
+    if len(sets) == 0 {
+        var all: []int = []
+        for i in 0..len(groupBy) { append(mut &all, i) }
+        append(mut &sets, all)
+    }
+    for gset in sets {
+        var ins: []str = []
+        for i in gset { if i < len(gtexts) { append(mut &ins, gtexts[i].clone()) } }
+        var sx: []Expr = []
+        for x in exprs { append(mut &sx, try setSubst(&x, &gtexts, &ins)) }
+        var so: []Expr = []
+        for x in order { append(mut &so, try setSubst(&x, &gtexts, &ins)) }
+        var sh: Option[Expr] = None
+        match having { Some(h) { sh = Some(try setSubst(&h, &gtexts, &ins)) } None {} }
+        append(gx, sx)
+        append(gord, so)
+        append(gh, sh)
+    }
+    if len(s.gsets) == 0 {
+        exprs = replace(mut &gx[0], [])
+        order = replace(mut &gord[0], [])
+        having = replace(mut &gh[0], None)
+        gx = []
+        gord = []
+        gh = []
+        var gb: []Expr = []
+        var gk: []int = []
+        for gi in 0..len(groupBy) {
+            var redundant = false
+            match groupBy[gi] {
+                Expr.Col(n, sl) {
+                    let ci = lexdb_bind.colSlot(&q.cols, &n, sl)
+                    for li in 0..len(q.levels) {
+                        let lv = &q.levels[li]
+                        if !okLevels[li] || ci < lv.first || ci >= lv.first + len(lv.t.cols) { continue }
+                        redundant = !lexdb_plan.hasIdx(&lv.t.pk, ci - lv.first)
+                    }
+                }
+                else {}
+            }
+            if !redundant {
+                append(mut &gb, lexdb_sql.cloneExpr(&groupBy[gi]))
+                append(mut &gk, groupKinds[gi])
+            }
+        }
+        bg = replace(groupBy, gb)
+        groupKinds = gk
+    } else {
+        bg = lexdb_sql.cloneAllExpr(groupBy)
+    }
+    return Ok(Unit{})
+}
+
 fn planSelect(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt, params: &[]Val,
               sc: mut &Scope): Result[Sel, DbErr] {
     if txn.visCap < 0 && s.kind == lexdb_sql.S_SELECT && s.setop == 0 && len(s.from) > 0 && s.lockMode == 0 {
@@ -12789,7 +13001,6 @@ fn planSelect(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.S
         if s.withTies { return Err(e("0A000", &("lexdb: " + lexdb_sql.lockName(s.lockMode) + " is not supported with WITH TIES"))) }
         if len(s.wins) > 0 { return Err(e("0A000", &(what + "window functions"))) }
     }
-    // (a set's parts and the subqueries build theirs: their callers take them)
     let noLp = sc.noLp
     sc.noLp = false
     if s.setop != 0 { return planSet(st, txn, s, params, sc) }
@@ -12810,18 +13021,11 @@ fn planSelect(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.S
     var needStar = false
     stmtNames(s, mut &needNames, mut &needStar)
     sc.locking = s.lockMode > 0
-    // E9: the outputs of its FROM subqueries nothing reads not computed (lexdb_bind.prunedSubs)
     var pruned: []lexdb_sql.Stmt = []
     if len(s.subs) > 0 && !needStar { pruned = lexdb_bind.prunedSubs(s, &needNames) }
     var q = try buildQuery(st, txn, &s.from, &s.where, params, if len(pruned) > 0 { &pruned } else { &s.subs }, &needNames, needStar, sc, true)
     if s.kind == lexdb_sql.S_SELECT { narrow(mut &q, &needNames, needStar) }
     if s.lockMode > 0 { try applyLocks(mut &q, s) }
-    // The select list as resolved: the plan's Project's. The planner reads it
-    // in place; its first rewrite (winMarks, collectAggs, winSlots: rewriteList)
-    // builds the planner's own list from it, and the resolved one goes to
-    // the plan (bx). Where none runs, Sel.exprs is the resolved list and the
-    // Project's is [] (lexdb_bind.lpLentExprs; takeLp fills it when the
-    // plan leaves the Sel).
     var exprs: []Expr = []
     let outs = try lexdb_bind.selectCols(s, &q.cols, mut &sc.names, mut &exprs)
     var bx: []Expr = []
@@ -12829,97 +13033,13 @@ fn planSelect(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.S
     var groupBy: []Expr = []
     var groupKinds: []int = []
     if len(s.group) > 0 { try groupKeys(s, &q, &outs, &exprs, sc, mut &groupBy, mut &groupKinds) }
-    // GROUP BY as resolved: the plan's Agg's keys (bg), moved there when the
-    // planner has built its own list from it (the redundant keys dropped:
-    // gb), copied where the Sel keeps it as resolved (grouping sets)
     var bg: []Expr = []
     var order: []Expr = []
     var ordKinds: []int = []
-    for o in s.order {
-        // a position not in the list: when the statement is planned
-        try lexdb_bind.orderPos(&o.expr, len(exprs), len(sc.names.coll) > 0)
-        // an enum's order is its labels' (9.90)
-        let r = try lexdb_bind.resolveOrder(&o.expr, &q.cols, &outs, mut &sc.names)
-        // its collation's (L2): an output column's, or the expression's
-        // (a char of no one length, a COALESCE of a char(3) and 'z': without its trailing blanks, lexdb_bind.groupKind)
-        var ok = outRefKind(&r, &outs)
-        match r {
-            Expr.Col(n, sl) {
-                if lexdb_bind.colSlot(&q.cols, &n, sl) >= 0 { ok = lexdb_bind.groupKind(&r, &q.cols, &sc.names) }
-                else if ok == lexdb_sql.COLL_EXACT { for i in 0..len(outs) { if outs[i].name == n && i < len(exprs) { ok = lexdb_bind.groupKind(&exprs[i], &q.cols, &sc.names) } } }
-            }
-            Expr.Lit(v) { match v { Val.Int(n) { if ok == lexdb_sql.COLL_EXACT && n >= 1 && n <= len(exprs) { ok = lexdb_bind.groupKind(&exprs[n - 1], &q.cols, &sc.names) } } else {} } }
-            else { ok = lexdb_bind.groupKind(&r, &q.cols, &sc.names) }
-        }
-        append(mut &ordKinds, ok)
-        match try lexdb_enum.enumOf(st, txn, &typing(), &r, &q.cols) {
-            Some(en) { append(mut &order, lexdb_enum.enumPos(&r, &en.enc)) }
-            None {
-                let noPt0: []int = []
-                let ordOid = lexdb_bind.exprOid(&r, &q.cols, &noPt0, &typing())
-                if ordOid == lexdb_sql.OID_JSONB && !s.distinct {
-                    append(mut &order, Expr.Call("#jsonb_sortkey", [r], false))
-                } else {
-                    append(mut &order, r)
-                }
-            }
-        }
-    }
-    // DISTINCT ON (9.94), as PostgreSQL's transformDistinctOnClause: the
-    // ORDER BY items that are DISTINCT ON's come first, the others it has
-    // not are sorted by after them, and the rows are told apart by those
-    // (donKey of them): the first of each kept
     var donKey = 0
     var added = 0
     var lpOn: []Expr = []
-    if len(s.distinctOn) > 0 {
-        var dt: []str = []
-        for d in s.distinctOn {
-            var r = try lexdb_bind.resolveOrder(&d, &q.cols, &outs, mut &sc.names)
-            match try lexdb_enum.enumOf(st, txn, &typing(), &r, &q.cols) {
-                Some(en) { r = lexdb_enum.enumPos(&r, &en.enc) }
-                None {}
-            }
-            append(mut &dt, outText(&r, &exprs, &outs, &q.cols))
-            append(mut &lpOn, r)
-        }
-        let bad = e("42P10", "SELECT DISTINCT ON expressions must match initial ORDER BY expressions")
-        var used: []bool = array(len(dt), false)
-        var skipped = false
-        for o in order {
-            let ot = outText(&o, &exprs, &outs, &q.cols)
-            var m = false
-            for j in 0..len(dt) {
-                if dt[j] == ot {
-                    used[j] = true
-                    m = true
-                }
-            }
-            if m {
-                if skipped { return Err(bad) }
-                donKey += 1
-            } else {
-                skipped = true
-            }
-        }
-        for j in 0..len(dt) {
-            if used[j] { continue }
-            if skipped { return Err(bad) }
-            for k in j..len(dt) { if dt[k] == dt[j] { used[k] = true } }
-            var r = try lexdb_bind.resolveOrder(&s.distinctOn[j], &q.cols, &outs, mut &sc.names)
-            match try lexdb_enum.enumOf(st, txn, &typing(), &r, &q.cols) {
-                Some(en) { r = lexdb_enum.enumPos(&r, &en.enc) }
-                None {}
-            }
-            append(mut &order, r)
-            donKey += 1
-            added += 1
-        }
-    }
-    // ORDER BY as resolved (DISTINCT ON's keys added): the plan's Sort's
-    // keys, read in place and set aside by the planner's first rewrite as
-    // the select list is (bo); where none runs, the Sort's are [] and
-    // Sel.order is the list (lexdb_bind.lpLentOrder)
+    try planOrderDistinct(st, txn, s, &q, &outs, &exprs, sc, mut &order, mut &ordKinds, mut &lpOn, mut &donKey, mut &added)
     var bo: []Expr = []
     var oRewritten = false
     var having: Option[Expr] = None
@@ -12927,61 +13047,19 @@ fn planSelect(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.S
         Some(h) { having = Some(try lexdb_bind.resolveHaving(&h, &q.cols, &outs, &exprs, mut &sc.names, s.mdialect)) }
         None {}
     }
-    // an expression names a FROM item's whole row (to_json(t), json_agg(t): lexdb_bind.wholeRowJson), which narrow did not
-    // see: every table's every column read (a statement with no such call reads what it names, as before)
     if sc.names.rows { wholeRows(mut &q) }
-    // enum values' comparisons, least and greatest and casts (lexdb_enum), where the process has seen an enum type
-    let enums = lexdb_catalog.enumsOn()
-    if enums {
+    if lexdb_catalog.enumsOn() {
         for i in 0..len(exprs) { exprs[i] = try lexdb_enum.fix(st, txn, &typing(), &exprs[i], &q.cols) }
         for i in 0..len(groupBy) { groupBy[i] = try lexdb_enum.fix(st, txn, &typing(), &groupBy[i], &q.cols) }
         for i in 0..len(order) { order[i] = try lexdb_enum.fix(st, txn, &typing(), &order[i], &q.cols) }
-        match having {
-            Some(h) { having = Some(try lexdb_enum.fix(st, txn, &typing(), &h, &q.cols)) }
-            None {}
-        }
+        match having { Some(h) { having = Some(try lexdb_enum.fix(st, txn, &typing(), &h, &q.cols)) } None {} }
     }
-    // HAVING as resolved: the plan's Filter's (bh), moved there by the
-    // planner's rewrite (collectAggs), which always runs where it is
     var bh: Option[Expr] = None
-    // window calls (9.46): not where rows are chosen or grouped; their
-    // definitions merged with the named windows and resolved
-    // (the plan's Window's as resolved: bw, set aside where the planner's
-    // collectAggs pass builds its own, else moved after winPlan has read them)
     var wdefs: []lexdb_sql.WinDef = []
     var bw: []lexdb_sql.WinDef = []
-    var qx: Option[Expr] = None             // Oracle's QUALIFY condition (lexdb_parse.oraQualify), over the rows and their calls' values
+    var qx: Option[Expr] = None
     if len(s.wins) > 0 {
-        if hasWinOpt(&s.where) { return Err(e("42P20", "window functions are not allowed in WHERE")) }
-        if hasWinOpt(&s.having) { return Err(e("42P20", "window functions are not allowed in HAVING")) }
-        for g in groupBy { if hasWin(&g) { return Err(e("42P20", "window functions are not allowed in GROUP BY")) } }
-        for f in s.from { if hasWinOpt(&f.on) { return Err(e("42P20", "window functions are not allowed in JOIN conditions")) } }
-        for w in s.wins {
-            let d = try mergeWin(&w, &s.windows, 0)
-            var r = lexdb_sql.WinDef{call: try lexdb_bind.resolve(&d.call, &q.cols, len(q.cols), mut &sc.names), ref: "", bare: false, part: [], order: [],
-                                     frame: cloneFrame(&d.frame)}
-            // (a sum of bigints: its call; the #win in the select list is cast to its type)
-            match lexdb_bind.wideInner(&r.call) {
-                Some(c) { r.call = c }
-                None {}
-            }
-            // partitions and the window's order under their collations (L2): by keys
-            for x in d.part {
-                let rx = try lexdb_enum.fixIn(st, txn, &typing(), try lexdb_bind.resolve(&x, &q.cols, len(q.cols), mut &sc.names), &q.cols)
-                append(mut &r.part, lexdb_bind.collKeyOf(lexdb_bind.exprKind(&rx, &q.cols, &sc.names), rx))
-            }
-            for o in d.order {
-                let ro = try lexdb_enum.keyIn(st, txn, &typing(), try lexdb_bind.resolve(&o.expr, &q.cols, len(q.cols), mut &sc.names), &q.cols)
-                append(mut &r.order, lexdb_sql.WinOrder{expr: lexdb_bind.collKeyOf(lexdb_bind.exprKind(&ro, &q.cols, &sc.names), ro), desc: o.desc, nullsFirst: o.nullsFirst})
-            }
-            var inDef = false
-            for x in r.part { if hasWin(&x) { inDef = true } }
-            for o in r.order { if hasWin(&o.expr) { inDef = true } }
-            if inDef { return Err(e("42P20", "window functions are not allowed in window definitions")) }
-            if hasWin(&r.call) { return Err(e("42P20", "window function calls cannot be nested")) }
-            append(mut &wdefs, r)
-        }
-        qx = try qualifyOf(st, txn, s, &q, sc)
+        try planWindows(st, txn, s, &q, &groupBy, sc, mut &wdefs, mut &qx)
         var mx: []Expr = []
         for x in exprs { append(mut &mx, winMarks(&x)) }
         rewriteList(mut &exprs, mx, mut &bx, mut &xRewritten)
@@ -13001,7 +13079,6 @@ fn planSelect(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.S
     match qx { Some(x) { if lexdb_bind.hasAgg(&x) { aggQ = true } } None {} }
     if aggQ && s.lockMode > 0 { return Err(e("0A000", &(lexdb_sql.lockName(s.lockMode) + " is not allowed with aggregate functions"))) }
     if s.distinct {
-        // SELECT DISTINCT: ORDER BY may use only what it outputs
         for o in order {
             var ok = false
             match o {
@@ -13014,7 +13091,6 @@ fn planSelect(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.S
             if !ok { return Err(e("42P10", "for SELECT DISTINCT, ORDER BY expressions must appear in select list")) }
         }
     }
-    // T-SQL's TOP n PERCENT and WITH TIES: no limit while running, the n kept for the end
     let n0 = try lexdb_plan.evalInt(&s.limit, params, if s.topMode != 0 { "TOP" } else { "LIMIT" }, mut &sc.looks)
     let topN = if s.topMode != 0 { n0 } else { -1 }
     let limit = if s.topMode != 0 { -1 } else { n0 }
@@ -13022,237 +13098,19 @@ fn planSelect(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.S
     if limit >= 0 { limitQuery(mut &q, s, limit + max(offset, 0), len(order) == 0 && !aggQ && len(wdefs) == 0) }
     var sort = len(order) > 0
     var first = -1
-    // The first table's order holds through the joins, unless a RIGHT or
-    // FULL JOIN adds its unmatched rows at the end.
-    var keeps = len(q.levels) > 0 && !q.levels[0].virt()
-    for lv in q.levels { if lexdb_plan.keepsRight(lv.join) { keeps = false } }
-    // DISTINCT ON and WITH TIES sort (9.94): their keys are the sort's values
-    if len(s.distinctOn) > 0 || s.withTies { keeps = false }
-    var setIndex = -2               // the first table's path, changed: its index, its direction
-    var setDesc = false
-    var setNoNulls = false
-    if keeps {
-        let t = &q.levels[0].t
-        let path = &q.levels[0].path
-        var cols: []int = []
-        var dir = -1
-        var mm = -1
-        if !aggQ {
-            dir = lexdb_plan.orderCols(&q, &order, &s.order, &exprs, &outs, mut &cols)
-        } else if len(groupBy) == 0 && s.having.isNone() {
-            // (a HAVING's aggregates are over every row: count(*), bool_and)
-            var d = 0
-            mm = lexdb_plan.minMax(&q, &exprs, mut &d)
-            if mm >= 0 {
-                append(mut &cols, mm)
-                dir = d
-            }
-        }
-        if dir >= 0 {
-            var ix = path.index
-            var use = lexdb_plan.servesOrder(t, path, &cols)
-            let full = len(path.eqs) == 0 && len(path.rng) == 0 && len(path.ins) == 0 && path.inSub < 0 && len(path.inArr) == 0
-            // A full scan changes to an index for its order only when that
-            // saves reading everything: a LIMIT, or MIN/MAX; or when the
-            // index holds every column the table's rows give (read alone,
-            // 9.107: no row read, and no sort). Else a sort is cheaper than
-            // a lookup per row.
-            if !use && full {
-                match lexdb_plan.orderedScan(&q, &cols, params, mut &sc.looks) {
-                    Some(x) {
-                        if limit >= 0 || mm >= 0 || lexdb_plan.ixCovers(&q.levels[0], x) {
-                            ix = x
-                            use = true
-                        }
-                    }
-                    None {}
-                }
-            }
-            if use {
-                setIndex = ix
-                setDesc = dir == 1
-                if mm >= 0 {
-                    first = mm + q.levels[0].first        // its place in the joined row
-                    // MIN and MAX skip NULLs: an index whose next column it is need not read them
-                    let key = lexdb_plan.keyCols(t, ix)
-                    setNoNulls = ix >= 0 && len(path.eqs) < len(key) && key[len(path.eqs)] == mm
-                } else {
-                    sort = false
-                }
-            }
-        }
-    }
-    if setIndex > -2 {
-        q.levels[0].path.index = setIndex
-        q.levels[0].path.desc = setDesc
-        q.levels[0].path.noNulls = setNoNulls
-        q.levels[0].keeps = true
-        let er = lexdb_plan.pathEst(&q.levels[0], &q.levels[0].path, params)
-        q.levels[0].estRows = er.rows
-        q.levels[0].estMax = er.bound
-    }
-    // a LIMIT may stop the first table's reading early, unless a sort or the
-    // grouping reads it all first: the switch stays off (optimizer 19)
-    if limit >= 0 && !aggQ && !sort && len(q.levels) > 0 { q.levels[0].stops = true }
-    if setIndex == -2 { lexdb_plan.orderLookups(mut &q) }
-    // A grouped query: its aggregate calls become accumulators, and its
-    // columns must be grouped.
+    planIndexOrder(s, mut &q, &outs, &exprs, &order, &groupBy, params, sc, aggQ, limit, mut &sort, mut &first)
     var specs: []AggSpec = []
-    var gx: [][]Expr = []               // grouping sets (9.94): per set, exprs, order and having
+    var gx: [][]Expr = []
     var gord: [][]Expr = []
     var gh: []Option[Expr] = []
     if aggQ {
-        var rx: []Expr = []
-        for x in exprs { append(mut &rx, try collectAggs(&x, mut &specs)) }
-        rewriteList(mut &exprs, rx, mut &bx, mut &xRewritten)
-        // min, max and DISTINCT compare under their argument's collation (L2)
-        for i in 0..len(specs) { if len(specs[i].args) > 0 { specs[i].kind = lexdb_bind.groupKind(&specs[i].args[0], &q.cols, &sc.names) } }
-        var ro: []Expr = []
-        for x in order { append(mut &ro, try collectAggs(&x, mut &specs)) }
-        rewriteList(mut &order, ro, mut &bo, mut &oRewritten)
-        var rh: Option[Expr] = None
-        match having {
-            Some(h) { rh = Some(try collectAggs(&h, mut &specs)) }
-            None {}
-        }
-        bh = replace(mut &having, rh)
-        var qa: Option[Expr] = None
-        match qx { Some(x) { qa = Some(try collectAggs(&x, mut &specs)) } None {} }
-        qx = qa
-        // a window's arguments, partitions and order: over the groups, their
-        // aggregates in slots (new definitions; the resolved ones go to bw)
-        if len(wdefs) > 0 {
-            var cw: []lexdb_sql.WinDef = withCapacity(len(wdefs))
-            for d in wdefs {
-                var call: Expr = Expr.Lit(Val.Null)
-                match d.call {
-                    Expr.Call(f, args, star) {
-                        var ca: []Expr = []
-                        for a in args { append(mut &ca, try collectAggs(&a, mut &specs)) }
-                        call = Expr.Call(f.clone(), ca, star)
-                    }
-                    else { call = lexdb_sql.cloneExpr(&d.call) }
-                }
-                var wp: []Expr = []
-                for x in d.part { append(mut &wp, try collectAggs(&x, mut &specs)) }
-                var wo: []lexdb_sql.WinOrder = []
-                for o in d.order { append(mut &wo, lexdb_sql.WinOrder{expr: try collectAggs(&o.expr, mut &specs), desc: o.desc, nullsFirst: o.nullsFirst}) }
-                append(mut &cw, lexdb_sql.WinDef{call: call, ref: d.ref.clone(), bare: d.bare, part: wp, order: wo, frame: cloneFrame(&d.frame)})
-            }
-            bw = replace(mut &wdefs, cw)
-        }
-        // Record value OIDs for JSON aggregates so nested JSON/array values are preserved without double-quoting
-        let noPt: []int = []
-        for si in 0..len(specs) {
-            if specs[si].op == lexdb_agg.OP_JSON_ARRAY && len(specs[si].args) >= 1 {
-                specs[si].valOid = lexdb_bind.exprOid(&specs[si].args[0], &q.cols, &noPt, &typing())
-            } else if specs[si].op == lexdb_agg.OP_JSON_OBJ && len(specs[si].args) >= 2 {
-                specs[si].valOid = lexdb_bind.exprOid(&specs[si].args[1], &q.cols, &noPt, &typing())
-            }
-        }
-        var gtexts: []str = []
-        for g in groupBy { append(mut &gtexts, lexdb_sql.exprText(&g)) }
-        var okLevels: []bool = []
-        for lv in q.levels {
-            var all = true
-            for c in lv.t.pk {
-                let name = lv.alias + "." + lv.t.cols[c].name
-                var found = false
-                for g in groupBy {
-                    match g {
-                        Expr.Col(n, _) { if n == name { found = true } }
-                        else {}
-                    }
-                }
-                if !found { all = false }
-            }
-            append(mut &okLevels, all && len(groupBy) > 0 && len(lv.t.pk) > 0 && len(s.gsets) == 0)
-        }
-        for x in exprs { try lexdb_bind.groupedIn(checkGrouped(&x, &gtexts, &okLevels, &q), s) }
-        for x in order { try lexdb_bind.groupedIn(checkGrouped(&x, &gtexts, &okLevels, &q), s) }
-        match having {
-            Some(h) { try lexdb_bind.groupedIn(checkGrouped(&h, &gtexts, &okLevels, &q), s) }
-            None {}
-        }
-        match qx { Some(x) { try lexdb_bind.groupedIn(checkGrouped(&x, &gtexts, &okLevels, &q), s) } None {} }
-        for d in wdefs {
-            match d.call {
-                Expr.Call(_, args, _) { for a in args { try checkGrouped(&a, &gtexts, &okLevels, &q) } }
-                else {}
-            }
-            for x in d.part { try checkGrouped(&x, &gtexts, &okLevels, &q) }
-            for o in d.order { try checkGrouped(&o.expr, &gtexts, &okLevels, &q) }
-        }
-        // GROUPING() and the grouping sets (9.94): per set, the expressions
-        // with those grouped by but not in the set NULL, and GROUPING() its
-        // bits; plain GROUP BY is one set of all
-        var sets: [][]int = []
-        for gset in s.gsets { append(mut &sets, collections.copyOf(&gset)) }
-        if len(sets) == 0 {
-            var all: []int = []
-            for i in 0..len(groupBy) { append(mut &all, i) }
-            append(mut &sets, all)
-        }
-        for gset in sets {
-            var ins: []str = []
-            for i in gset { if i < len(gtexts) { append(mut &ins, gtexts[i].clone()) } }
-            var sx: []Expr = []
-            for x in exprs { append(mut &sx, try setSubst(&x, &gtexts, &ins)) }
-            var so: []Expr = []
-            for x in order { append(mut &so, try setSubst(&x, &gtexts, &ins)) }
-            var sh: Option[Expr] = None
-            match having {
-                Some(h) { sh = Some(try setSubst(&h, &gtexts, &ins)) }
-                None {}
-            }
-            append(mut &gx, sx)
-            append(mut &gord, so)
-            append(mut &gh, sh)
-        }
-        if len(s.gsets) == 0 {
-            // one set: the expressions themselves
-            exprs = replace(mut &gx[0], [])
-            order = replace(mut &gord[0], [])
-            having = replace(mut &gh[0], None)
-            gx = []
-            gord = []
-            gh = []
-            // A table whose primary key is grouped has one row per group of
-            // it: its other columns grouped by are the same in every row of
-            // a group, and need not be in the group's key (PostgreSQL's
-            // remove_useless_groupby_columns). The group's first row still
-            // gives their values. (q10 groups by c_custkey and six other
-            // customer columns, three of them long texts.)
-            var gb: []Expr = []
-            var gk: []int = []
-            for gi in 0..len(groupBy) {
-                var redundant = false
-                match groupBy[gi] {
-                    Expr.Col(n, sl) {
-                        let ci = lexdb_bind.colSlot(&q.cols, &n, sl)
-                        for li in 0..len(q.levels) {
-                            let lv = &q.levels[li]
-                            if !okLevels[li] || ci < lv.first || ci >= lv.first + len(lv.t.cols) { continue }
-                            redundant = !lexdb_plan.hasIdx(&lv.t.pk, ci - lv.first)
-                        }
-                    }
-                    else {}
-                }
-                if !redundant {
-                    append(mut &gb, lexdb_sql.cloneExpr(&groupBy[gi]))
-                    append(mut &gk, groupKinds[gi])
-                }
-            }
-            bg = replace(mut &groupBy, gb)
-            groupKinds = gk
-        } else {
-            bg = lexdb_sql.cloneAllExpr(&groupBy)
-        }
+        try planAggs(s, &q, &sc.names, mut &groupBy, mut &groupKinds, mut &exprs, mut &bx, mut &xRewritten,
+                     mut &order, mut &bo, mut &oRewritten, mut &having, mut &bh, mut &qx, mut &wdefs, mut &bw,
+                     mut &specs, mut &bg, mut &gx, mut &gord, mut &gh)
     } else {
         for x in exprs { if hasGrouping(&x) { return Err(e("42803", "arguments to GROUPING must be grouping expressions of the associated query level")) } }
         for x in order { if hasGrouping(&x) { return Err(e("42803", "arguments to GROUPING must be grouping expressions of the associated query level")) } }
     }
-    // the window values' slots follow the aggregates'
     let nAggs = len(specs)
     var wins: []WinPlan = []
     if len(wdefs) > 0 {
@@ -13266,9 +13124,6 @@ fn planSelect(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.S
         match qx { Some(x) { wins[0].qual = Some(winSlots(&x, nAggs)) } None {} }
         if len(bw) == 0 { bw = replace(mut &wdefs, []) }
     }
-    // FOR UPDATE and the like (9.86): each locked table's key read with
-    // the output, after it (where no rewrite ran, after the resolved list:
-    // the Project's are the first nOut)
     let nOut = len(exprs)
     var locks: []SelLock = []
     for k in 0..len(q.levels) {
@@ -13287,8 +13142,6 @@ fn planSelect(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.S
         append(mut &desc, false)
         append(mut &nullsFirst, false)
     }
-    // FOR UPDATE and the like: a Lock over the FROM and WHERE part, with
-    // the levels applyLocks locks
     var base = replace(mut &q.lp, lexdb_bind.noPlan())
     if s.lockMode > 0 && !noLp {
         var lv: []int = []
@@ -20627,6 +20480,157 @@ pub type CopyPart = record { pub rows: [][]Val; pub data: str; pub end: bool; pu
 
 fn noPull(): CopyPart { return CopyPart{rows: [], data: "", end: true, fail: "", proto: false} }
 
+fn copyRowErr(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt, t: &Table,
+              targets: &[]int, names: &[]str, vs: &[]Val, buf: &str, rd: &CopyRd, where: &str,
+              x: DbErr, skipped: mut &int): Result[Unit, DbErr] {
+    var skip = false
+    for k in 0..len(vs) {
+        match lexdb_ops.coerceZ(vs[k].clone(), &t.cols[targets[k]].typ, &txn.sql.zone) {
+            Ok(_) {}
+            Err(y) {
+                if s.copy.onErr() == 0 { return Err(within(y, &(where + rd.line.toStr() + ", column " + names[k] + ": " + quoted(&lexdb_sql.text(&vs[k]))))) }
+                skip = true
+                if s.copy.verb() == 1 {
+                    notice(st, txn, &"00000", &("skipping row due to data type incompatibility at line " + rd.line.toStr() + " for column \"" + names[k] + "\": " +
+                                                quoted(&lexdb_sql.text(&vs[k]))), &"")
+                }
+                break
+            }
+        }
+    }
+    if !skip { return Err(within(x, &(where + rd.line.toStr()))) }
+    skipped += 1
+    if s.copy.reject() > 0 && skipped > s.copy.reject() {
+        return Err(within(e("22P02", &("skipped more than REJECT_LIMIT (" + s.copy.reject().toStr() + ") rows due to data type incompatibility")),
+                          &(where + rd.line.toStr() + ": " + quoted(&recordText(buf, rd)))))
+    }
+    return Ok(Unit{})
+}
+
+fn copyFromLoop(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt, t: &Table,
+                targets: &[]int, names: &[]str, fnn: []bool, fnl: []bool, defs: &Defs, fw: &[]Table,
+                lim: Limits, input: &CopyInput, pull: &fn(): CopyPart): Result[Res, DbErr] {
+    let batch = s.copy.batchRows
+    var later: []FkLater = []
+    var rd = CopyRd{at: 0, line: 0, start: 0, stops: s.copy.delim[0..1] + "\n\r\\", notNull: fnn, forceNull: fnl}
+    var vs: []Val = []
+    var count = 0
+    var skipped = 0
+    let where = "COPY " + lexdb_sql.baseName(&s.table) + ", line "
+    var noUp = noUpsert()
+    let noCols: []lexdb_sql.ColDef = []
+    let none: []Val = []
+    let noSubs: []SubRes = []
+    let noSeq: Option[SeqEnv] = None
+    let noEnv = Env{cols: &noCols, row: &none, aggs: &none, params: &none, subs: &noSubs, cur: &none, seq: &noSeq}
+    var buf = ""
+    var ended = false
+    var given = false
+    let next = fn(): CopyPart {
+        if input.pull { return pull() }
+        if given { return CopyPart{rows: [], data: "", end: true, fail: "", proto: false} }
+        given = true
+        return CopyPart{rows: [], data: input.data.clone(), end: true, fail: input.fail.clone(), proto: input.proto}
+    }
+    var header = s.copy.header
+    var pre: [][]Val = []
+    var preAt: []int = []
+    var preNext = 0
+    var want = 32
+    while true {
+        let at0 = rd.at
+        let line0 = rd.line
+        let start0 = rd.start
+        if preNext * 3 >= len(preAt) && len(t.fks) > 0 && !header {
+            pre = []
+            preAt = []
+            preNext = 0
+            while len(pre) < want {
+                var one: []Val = []
+                let more = match copyRecord(&buf, &s.copy, mut &rd, mut &one) { Ok(m) { m } Err(_) { false } }
+                if !more || len(one) != len(targets) || (!ended && rd.at >= len(buf) && buf[len(buf) - 1] != '\n') { break }
+                append(mut &pre, one)
+                append(mut &preAt, rd.at)
+                append(mut &preAt, rd.line)
+                append(mut &preAt, rd.start)
+            }
+            rd.at = at0
+            rd.line = line0
+            rd.start = start0
+            want = min(want * 2, lexdb_rows.BROWS)
+            if len(pre) > 1 { try fkAhead(st, txn, t, fw, targets, mut &noUp, &pre) }
+        }
+        var taken = false
+        if preNext * 3 < len(preAt) {
+            vs = replace(mut &pre[preNext], [])
+            rd.at = preAt[preNext * 3]
+            rd.line = preAt[preNext * 3 + 1]
+            rd.start = preAt[preNext * 3 + 2]
+            preNext += 1
+            taken = true
+        }
+        var res: Result[bool, DbErr] = Ok(true)
+        if !taken { res = copyRecord(&buf, &s.copy, mut &rd, mut &vs) }
+        if !ended && !taken {
+            var short = false
+            match res {
+                Ok(more) { short = if more { rd.at >= len(buf) && buf[len(buf) - 1] != '\n' } else { at0 >= len(buf) } }
+                Err(_) { short = true }
+            }
+            if short {
+                rd.at = at0
+                rd.line = line0
+                let part = next()
+                if part.fail != "" {
+                    if part.proto { return Err(e("08P01", &part.fail)) }
+                    return Err(e("57014", &("COPY from stdin failed: " + part.fail)))
+                }
+                buf = buf[at0..len(buf)] + part.data
+                rd.at = 0
+                rd.start = 0
+                if part.end { ended = true }
+                continue
+            }
+        }
+        match res {
+            Ok(more) { if !more { break } }
+            Err(x) { return Err(within(x, &(where + rd.line.toStr() + ": " + quoted(&recordText(&buf, &rd))))) }
+        }
+        if header { header = false; continue }
+        if len(vs) < len(targets) {
+            return Err(within(e("22P04", &("missing data for column \"" + names[len(vs)] + "\"")), &(where + rd.line.toStr() + ": " + quoted(&recordText(&buf, &rd)))))
+        }
+        if len(vs) > len(targets) {
+            return Err(within(e("22P04", "extra data after last expected column"), &(where + rd.line.toStr() + ": " + quoted(&recordText(&buf, &rd)))))
+        }
+        match insertOne(st, txn, t, targets, &vs, defs, fw, mut &later, mut &noUp, &noEnv) {
+            Ok(_) {}
+            Err(x) {
+                try copyRowErr(st, txn, s, t, targets, names, &vs, &buf, &rd, &where, x, mut &skipped)
+                continue
+            }
+        }
+        count += 1
+        if batch > 0 && count % batch == 0 {
+            try fkFinish(st, txn, fw, mut &later)
+            later = []
+            noUp.fk.forget()
+            match lexdb_assert.stmtEnd(st, txn, true, s, &assertUp(st, txn.sql.sess, lim)) { Ok(_) {} Err(x) { return Err(within(x, &(where + rd.line.toStr() + " (" + (count - batch).toStr() + " rows committed before)"))) } }
+            let done = replace(txn, freshTxn(txn))
+            lexdb_assert.note(txn, t, false)
+            match st.commit(done) {
+                Ok(_) {}
+                Err(x) { return Err(within(x, &(where + rd.line.toStr() + " (" + (count - batch).toStr() + " rows committed before)"))) }
+            }
+        }
+    }
+    try fkFinish(st, txn, fw, mut &later)
+    if skipped > 0 && s.copy.verb() != 2 {
+        notice(st, txn, &"00000", &(if skipped == 1 { "1 row was skipped due to data type incompatibility" } else { skipped.toStr() + " rows were skipped due to data type incompatibility" }), &"")
+    }
+    return Ok(Res{cols: [], rows: [], tag: "COPY " + count.toStr(), hasRows: false, copy: COPY_NONE})
+}
+
 fn copyStmt(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt, params: &[]Val, ptypes: &[]int,
             lim: Limits, pc: mut &PlanCache, input: &CopyInput, out: &fn(int, &[]byte): bool, pull: &fn(): CopyPart): Result[Res, DbErr] {
     if len(s.names) > 0 && len(s.table) > 0 && !s.copy.bulk() {
@@ -20653,7 +20657,6 @@ fn copyStmt(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stm
     var targets: []int = []
     var names: []str = []
     if len(s.names) == 0 {
-        // (a generated column is not among a COPY's default columns)
         for i in 0..len(t.cols) { if t.cols[i].name != lexdb_catalog.ROWID && t.cols[i].genKind == lexdb_sql.GEN_NONE { append(mut &targets, i) } }
     } else {
         for n in s.names {
@@ -20672,189 +20675,20 @@ fn copyStmt(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stm
     let fnn = try forced(&s.copy.forceNotNull, &names, &"FORCE_NOT_NULL")
     let fnl = try forced(&s.copy.forceNull, &names, &"FORCE_NULL")
     if !input.have { return Ok(Res{cols: cols, rows: [], tag: "", hasRows: false, copy: COPY_IN}) }
-    // WITH (batch_rows n): a commit each n rows (9.87), so a large load
-    // holds no more than n rows' writes; not inside a block, which commits
-    // once
-    let batch = s.copy.batchRows
-    if batch > 0 && txn.inBlock() {
+    if s.copy.batchRows > 0 && txn.inBlock() {
         return Err(e("25001", "lexdb: COPY with batch_rows cannot run inside a transaction block"))
     }
-    // its identity columns take the values given (as OVERRIDING SYSTEM VALUE)
     let defs = try defaultsOf(st, txn, &t)
     let fw = try fkTables(st, txn, &t, true, false)
-    var later: []FkLater = []
-    // The bulk-load fast path (design/par-db-perf.md): the common COPY of a
-    // table whose every column is a simple scalar, with one integer primary
-    // key, no indexes, checks or foreign keys, in the text format with its
-    // default NULL. It parses straight into the stored row, without Val rows.
     match fastCopyPlan(&t, &targets, s) {
         Some(plan) {
-            // putRowLoad writes no own-writes map: the table must start empty
-            // (a fresh load), and no later statement of the same transaction
-            // may read the load; otherwise the generic path checks every key
-            // and serves reads.
             if !txn.inBlock() && (try lexdb_access.rowCount(st, txn, &lexdb_catalog.relOf(&t))) == 0 {
                 return fastCopyRun(st, txn, &t, s, &plan, &defs, &input, pull)
             }
         }
         None {}
     }
-    var rd = CopyRd{at: 0, line: 0, start: 0, stops: s.copy.delim[0..1] + "\n\r\\", notNull: fnn, forceNull: fnl}
-    var vs: []Val = []
-    var count = 0
-    var skipped = 0                         // the rows ON_ERROR ignore skipped
-    let where = "COPY " + lexdb_sql.baseName(&s.table) + ", line "
-    var noUp = noUpsert()                   // COPY has no ON CONFLICT
-    let noCols: []lexdb_sql.ColDef = []
-    let none: []Val = []
-    let noSubs: []SubRes = []
-    let noSeq: Option[SeqEnv] = None
-    let noEnv = Env{cols: &noCols, row: &none, aggs: &none, params: &none, subs: &noSubs, cur: &none, seq: &noSeq}
-    // The input as it comes (9.87): the client's parts, from pull, or
-    // input.data whole (Session.copyIn). buf holds what is not yet read:
-    // the record being read and what follows; a record that runs off its
-    // end waits for the next part.
-    var buf = ""
-    var ended = false
-    var given = false
-    let next = fn(): CopyPart {
-        if input.pull { return pull() }
-        if given { return CopyPart{rows: [], data: "", end: true, fail: "", proto: false} }
-        given = true
-        return CopyPart{rows: [], data: input.data.clone(), end: true, fail: input.fail.clone(), proto: input.proto}
-    }
-    var header = s.copy.header
-    // With foreign keys, the records after the one being read, those the buffer
-    // holds whole and well formed, are parsed ahead in chunks (32, doubling to
-    // BROWS) and their parents looked up together (fkAhead); the loop then takes
-    // each as it reaches it, with the reader's place after it as it would be
-    // had it parsed the record itself. What is not plain is left to the loop.
-    var pre: [][]Val = []
-    var preAt: []int = []                   // per record: rd.at, rd.line, rd.start after it
-    var preNext = 0
-    var want = 32
-    while true {
-        let at0 = rd.at
-        let line0 = rd.line
-        let start0 = rd.start
-        if preNext * 3 >= len(preAt) && len(t.fks) > 0 && !header {
-            pre = []
-            preAt = []
-            preNext = 0
-            while len(pre) < want {
-                var one: []Val = []
-                let more = match copyRecord(&buf, &s.copy, mut &rd, mut &one) { Ok(m) { m } Err(_) { false } }
-                if !more || len(one) != len(targets) || (!ended && rd.at >= len(buf) && buf[len(buf) - 1] != '\n') { break }
-                append(mut &pre, one)
-                append(mut &preAt, rd.at)
-                append(mut &preAt, rd.line)
-                append(mut &preAt, rd.start)
-            }
-            rd.at = at0
-            rd.line = line0
-            rd.start = start0
-            want = min(want * 2, lexdb_rows.BROWS)
-            if len(pre) > 1 { try fkAhead(st, txn, &t, &fw, &targets, mut &noUp, &pre) }
-        }
-        var taken = false
-        if preNext * 3 < len(preAt) {
-            vs = replace(mut &pre[preNext], [])
-            rd.at = preAt[preNext * 3]
-            rd.line = preAt[preNext * 3 + 1]
-            rd.start = preAt[preNext * 3 + 2]
-            preNext += 1
-            taken = true
-        }
-        var res: Result[bool, DbErr] = Ok(true)
-        if !taken { res = copyRecord(&buf, &s.copy, mut &rd, mut &vs) }
-        if !ended && !taken {
-            // ran off the end of what has come: wait for more
-            var short = false
-            match res {
-                Ok(more) { short = if more { rd.at >= len(buf) && buf[len(buf) - 1] != '\n' } else { at0 >= len(buf) } }
-                Err(_) { short = true }     // CSV's only error, an unterminated quote: the rest may yet come
-            }
-            if short {
-                rd.at = at0
-                rd.line = line0
-                let part = next()
-                if part.fail != "" {
-                    if part.proto { return Err(e("08P01", &part.fail)) }
-                    return Err(e("57014", &("COPY from stdin failed: " + part.fail)))
-                }
-                buf = buf[at0..len(buf)] + part.data
-                rd.at = 0
-                rd.start = 0
-                if part.end { ended = true }
-                continue
-            }
-        }
-        match res {
-            Ok(more) { if !more { break } }
-            Err(x) { return Err(within(x, &(where + rd.line.toStr() + ": " + quoted(&recordText(&buf, &rd))))) }
-        }
-        if header {
-            header = false
-            continue
-        }
-        if len(vs) < len(targets) {
-            return Err(within(e("22P04", &("missing data for column \"" + names[len(vs)] + "\"")), &(where + rd.line.toStr() + ": " + quoted(&recordText(&buf, &rd)))))
-        }
-        if len(vs) > len(targets) {
-            return Err(within(e("22P04", "extra data after last expected column"), &(where + rd.line.toStr() + ": " + quoted(&recordText(&buf, &rd)))))
-        }
-        match insertOne(st, txn, &t, &targets, &vs, &defs, &fw, mut &later, mut &noUp, &noEnv) {
-            Ok(_) {}
-            Err(x) {
-                // a value not of its column's type (insertOne turns them
-                // first, in order): which column, said as PostgreSQL does
-                var skip = false
-                for k in 0..len(vs) {
-                    match lexdb_ops.coerceZ(vs[k].clone(), &t.cols[targets[k]].typ, &txn.sql.zone) {
-                        Ok(_) {}
-                        Err(y) {
-                            if s.copy.onErr() == 0 { return Err(within(y, &(where + rd.line.toStr() + ", column " + names[k] + ": " + quoted(&lexdb_sql.text(&vs[k]))))) }
-                            // ON_ERROR ignore: the row is skipped (a value its column does not take; any other error ends the COPY)
-                            skip = true
-                            if s.copy.verb() == 1 {
-                                notice(st, txn, &"00000", &("skipping row due to data type incompatibility at line " + rd.line.toStr() + " for column \"" + names[k] + "\": " +
-                                                            quoted(&lexdb_sql.text(&vs[k]))), &"")
-                            }
-                            break
-                        }
-                    }
-                }
-                if !skip { return Err(within(x, &(where + rd.line.toStr()))) }
-                skipped += 1
-                if s.copy.reject() > 0 && skipped > s.copy.reject() {
-                    return Err(within(e("22P02", &("skipped more than REJECT_LIMIT (" + s.copy.reject().toStr() + ") rows due to data type incompatibility")),
-                                      &(where + rd.line.toStr() + ": " + quoted(&recordText(&buf, &rd)))))
-                }
-                continue
-            }
-        }
-        count += 1
-        if batch > 0 && count % batch == 0 {
-            // a batch's end: its foreign keys checked, then it commits; the
-            // rows after it go into a new transaction
-            try fkFinish(st, txn, &fw, mut &later)
-            later = []
-            noUp.fk.forget()
-            match lexdb_assert.stmtEnd(st, txn, true, s, &assertUp(st, txn.sql.sess, lim)) { Ok(_) {} Err(x) { return Err(within(x, &(where + rd.line.toStr() + " (" + (count - batch).toStr() + " rows committed before)"))) } }
-            let done = replace(txn, freshTxn(txn))
-            lexdb_assert.note(txn, &t, false)       // (the next batch's check, O23)
-            match st.commit(done) {
-                Ok(_) {}
-                Err(x) { return Err(within(x, &(where + rd.line.toStr() + " (" + (count - batch).toStr() + " rows committed before)"))) }
-            }
-        }
-    }
-    // what follows an end marker (\.) is not read; the wire drops it
-    try fkFinish(st, txn, &fw, mut &later)
-    if skipped > 0 && s.copy.verb() != 2 {
-        notice(st, txn, &"00000", &(if skipped == 1 { "1 row was skipped due to data type incompatibility" } else { skipped.toStr() + " rows were skipped due to data type incompatibility" }), &"")
-    }
-    return Ok(Res{cols: [], rows: [], tag: "COPY " + count.toStr(), hasRows: false, copy: COPY_NONE})
+    return copyFromLoop(st, txn, s, &t, &targets, &names, fnn, fnl, &defs, &fw, lim, input, pull)
 }
 
 // ---- COPY's fast path (design/par-db-perf.md)
