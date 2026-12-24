@@ -5,9 +5,10 @@
 #
 # quick: the steps the change can break (see below): the C seed's fixed point (it also builds
 #        compiler/out/lxlc from the seed, the compiler every later step uses), the conformance
-#        suite, the compiler tests, the Stage 1 kernel smoke (Linux x86_64 only), the library
-#        tests, the documentation examples (tools/doc_check.py), the borrow check (no library
-#        str parameter that the programs only read: tools/borrow_check.py), the run and lib tests
+#        suite, the compiler tests, the Stage 1 kernel smoke and the LexNet network simulator
+#        (both Linux x86_64 only), the library tests, the documentation examples
+#        (tools/doc_check.py), the borrow check (no library str parameter that the programs only
+#        read: tools/borrow_check.py), the run and lib tests
 #        as native, native -O and epoll (LXL_URING=0) builds (the conformance and library steps
 #        then run their error tests only), the native self-build, and the lexdb suite when lexdb
 #        changed. The library tests of an area are linked into one binary (tools/bundle.py).
@@ -69,6 +70,7 @@ else
   )
   if [ "$(uname -sm)" = "Linux x86_64" ]; then
     steps+=("kernel stage 1|python3 lexell/tests/kernel_stage1/run.py --compiler lexell/compiler/out/lxlc")
+    steps+=("kernel lexnet sim|python3 lexell/kernel-poc/tests/test_lexnet_sim.py")
   else
     echo "SKIP: Stage 1 kernel smoke requires Linux x86_64"
   fi
@@ -127,7 +129,7 @@ if [ "$tier" = quick ] && [ -z "${GATE_ALL:-}" ]; then
   done
   [ -z "$changed" ] && compiler=1
   want="seed fixed point,conformance,doc examples"
-  [ -n "$compiler" ] && want+=",compiler tests,lib,borrow check,native variants,native selfbuild,kernel stage 1,win64 conformance"
+  [ -n "$compiler" ] && want+=",compiler tests,lib,borrow check,native variants,native selfbuild,kernel stage 1,kernel lexnet sim,win64 conformance"
   [ -n "$lib" ] && want+=",lib,borrow check"
   [ -n "$app$lexdb" ] && want+=",borrow check"
   [ -n "$lexdb" ] && { want+=",lexdb"; steps+=("lexdb|$lexdb_cmd"); }
