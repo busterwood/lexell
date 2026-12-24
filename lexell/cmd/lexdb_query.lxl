@@ -1301,13 +1301,122 @@ pub fn resetBatchInPlace(b: mut &Batch, bp: &BPlan) {
     b.n = 0
 }
 
-fn parReadWorker(slab: &str, leaves: &[]ParLeaf, lo: int, hi: int, bp: &BPlan, lz: &Lazy, rw: &[]lexdb_rows.FixedLay,
-                 conds: &[]BNode, pushCol: int, ph: &PushH, hasCut: bool,
-                 needPl: &[]bool, maxPl: int): ParReadRes {
-    var out = ParReadRes{batches: [], read: 0, kept: 0, pushed: 0, cut: 0, batchesN: 0, kernRuns: 0, bail: false, err: None}
+fn emptyPushH(): PushH {
+    return PushH{
+        keys: newSecureMap(),
+        head: [],
+        cutB: [],
+        dense: [],
+        denseMin: 0,
+        countOnly: false,
+        fastCnt: lexdb_ht.newFastIntCount(),
+        useFast: false,
+        fastMap: lexdb_ht.newFastIntMap()
+    }
+}
+
+pub fn filterPushHash(b: &Batch, ch: &[]int, pushCol: int, ph: &PushH, hasCut: bool,
+                      pushed: mut &int, cut: mut &int): []int {
+    var fin: []int = withCapacity(len(ch))
+    let kc = &b.cols[pushCol]
+    let dLen = len(ph.dense)
+    if dLen > 0 {
+        let dMin = ph.denseMin
+        if ph.countOnly {
+            for r in ch {
+                if kc.nul[r] { pushed += 1; continue }
+                let d = kc.v[r] - dMin
+                if d >= 0 && d < dLen && ph.dense[d] > 0 { append(mut &fin, r) } else { pushed += 1 }
+            }
+        } else {
+            for r in ch {
+                if kc.nul[r] { pushed += 1; continue }
+                let d = kc.v[r] - dMin
+                if d >= 0 && d < dLen {
+                    let bk = ph.dense[d]
+                    if bk >= 0 {
+                        if ph.head[bk] >= 0 { append(mut &fin, r) } else {
+                            pushed += 1
+                            if hasCut { cut += ph.cutB[bk] }
+                        }
+                        continue
+                    }
+                }
+                pushed += 1
+            }
+        }
+    } else if ph.countOnly {
+        for r in ch {
+            if kc.nul[r] { pushed += 1; continue }
+            if ph.fastCnt.get(kc.v[r]) > 0 { append(mut &fin, r) } else { pushed += 1 }
+        }
+    } else if ph.useFast {
+        for r in ch {
+            if kc.nul[r] { pushed += 1; continue }
+            let bk = ph.fastMap.get(kc.v[r])
+            if bk >= 0 {
+                if ph.head[bk] >= 0 { append(mut &fin, r) } else {
+                    pushed += 1
+                    if hasCut { cut += ph.cutB[bk] }
+                }
+            } else { pushed += 1 }
+        }
+    } else {
+        for r in ch {
+            if kc.nul[r] { pushed += 1; continue }
+            match ph.keys.get(&kc.v[r]) {
+                Some(bk) {
+                    if ph.head[bk] >= 0 { append(mut &fin, r) } else {
+                        pushed += 1
+                        if hasCut { cut += ph.cutB[bk] }
+                    }
+                }
+                None { pushed += 1 }
+            }
+        }
+    }
+    return fin
+}
+
+type MorselStats = record {
+    read: int
+    kept: int
+    pushed: int
+    cut: int
+    batches: int
+    kernRuns: int
+    bail: bool
+    err: Option[DbErr]
+}
+
+fn newMorselStats(): MorselStats {
+    return MorselStats{read: 0, kept: 0, pushed: 0, cut: 0, batches: 0, kernRuns: 0, bail: false, err: None}
+}
+
+fn flushMorsel(b: mut &Batch, bp: &BPlan, idx: mut &[]int, stats: mut &MorselStats,
+               onChunk: &fn(&Batch, &[]int): Result[bool, DbErr]): bool {
+    stats.batches += 1
+    if len(idx) > 0 {
+        match onChunk(b, idx) {
+            Ok(cont) {
+                if !cont { stats.bail = true; return false }
+            }
+            Err(x) { stats.err = Some(x); return false }
+        }
+        idx = []
+    }
+    resetBatchInPlace(b, bp)
+    return true
+}
+
+fn scanMorsel(slab: &str, leaves: &[]ParLeaf, lo: int, hi: int, bp: &BPlan, lz: &Lazy, rw: &[]lexdb_rows.FixedLay,
+              conds: &[]BNode, pushCol: int, ph: &PushH, hasCut: bool,
+              needPl: &[]bool, maxPl: int, allowSkipApart: bool, stats: mut &MorselStats,
+              onDirectLeaf: &fn(&str, &[]int, &ParLeaf): Result[int, DbErr],
+              onChunk: &fn(&Batch, &[]int): Result[bool, DbErr]) {
     var b = lexdb_rows.newBatch(bp, lexdb_rows.BROWS)
-    var dst = lexdb_rows.noRows()
-    var hasDst = false
+    var dir: []int = []
+    var idx: []int = []
     var pushPl = -1
     if pushCol >= 0 && !hasCut && len(ph.dense) > 0 && len(lz.kern) > 0 && len(lz.raw) == 0 {
         for p in 0..len(bp.placeCol) {
@@ -1320,144 +1429,81 @@ fn parReadWorker(slab: &str, leaves: &[]ParLeaf, lo: int, hi: int, bp: &BPlan, l
         let s = &slab[pl.off..pl.off + pl.slen]
         if pl.kind == PL_ANY {
             let dirOpt = lexdb_rows.parseAnyCols(s, pl.n)
-            if dirOpt.isNone() { out.bail = true; return out }
-            let dir = dirOpt.unwrap()
+            if dirOpt.isNone() { stats.bail = true; return }
+            let anyDir = dirOpt.unwrap()
+            let useLazy = lz.on && len(lz.br.usedP) > 0
+            let bp0 = if useLazy { &lz.bf } else { bp }
             var k = pl.from
             while k < pl.to {
-                let take = min(pl.to - k, lexdb_rows.BROWS)
-                for i in 0..len(bp.kinds) {
-                    if !bp.needCol[i] { continue }
-                    for q in 0..take { b.cols[i].nul[q] = false }
-                    if bp.kinds[i] == BK_TEXT { b.txt[i].clear() }
+                if b.n == lexdb_rows.BROWS {
+                    if !flushMorsel(mut &b, bp, mut &idx, stats, onChunk) { return }
                 }
-                b.n = take
-                let useLazy = lz.on && len(lz.br.usedP) > 0
-                let bp0 = if useLazy { &lz.bf } else { bp }
-                for q in 0..take {
-                    match lexdb_rows.decodeWithLayouts(lexdb_rows.anyRowBytes(s, &dir, k + q), q, mut &b, bp0, rw) {
-                        Ok(code) { if code != 0 { out.bail = true; return out } }
-                        Err(x) { out.err = Some(x); return out }
-                    }
-                }
+                let take = min(pl.to - k, lexdb_rows.BROWS - b.n)
+                let r0 = b.n
                 var ch: []int = withCapacity(take)
-                for q in 0..take { append(mut &ch, q) }
-                for ci in 0..len(conds) {
-                    if len(ch) == 0 { break }
-                    match bTruePure(&conds[ci], &b, &ch) {
-                        Ok(pos) {
-                            var nx: []int = withCapacity(len(pos))
-                            for j in pos { append(mut &nx, ch[j]) }
-                            ch = nx
-                        }
-                        Err(x) { out.err = Some(x); return out }
+                var rowAt: []int = withCapacity(take)
+                var nIn = 0
+                for q in 0..take {
+                    let rowS = lexdb_rows.anyRowBytes(s, &anyDir, k + q)
+                    if allowSkipApart && lexdb_rows.rowNeedsStore(rowS, bp) { continue }
+                    let dstR = r0 + nIn
+                    match lexdb_rows.decodeWithLayouts(rowS, dstR, mut &b, bp0, rw) {
+                        Ok(code) { if code != 0 { stats.bail = true; return } }
+                        Err(x) { stats.err = Some(x); return }
                     }
+                    append(mut &ch, dstR)
+                    append(mut &rowAt, k + q)
+                    nIn += 1
                 }
-                out.kept += len(ch)
-                if pushCol >= 0 && len(ch) > 0 {
-                    var fin: []int = withCapacity(len(ch))
-                    let kc = &b.cols[pushCol]
-                    let dLen = len(ph.dense)
-                    if dLen > 0 {
-                        let dMin = ph.denseMin
-                        if ph.countOnly {
-                            for r in ch {
-                                if kc.nul[r] { out.pushed += 1; continue }
-                                let d = kc.v[r] - dMin
-                                if d >= 0 && d < dLen && ph.dense[d] > 0 { append(mut &fin, r) } else { out.pushed += 1 }
+                if nIn > 0 {
+                    for ci in 0..len(conds) {
+                        if len(ch) == 0 { break }
+                        match bTruePure(&conds[ci], &b, &ch) {
+                            Ok(pos) {
+                                var nx: []int = withCapacity(len(pos))
+                                for j in pos { append(mut &nx, ch[j]) }
+                                ch = nx
                             }
-                        } else {
-                            for r in ch {
-                                if kc.nul[r] { out.pushed += 1; continue }
-                                let d = kc.v[r] - dMin
-                                if d >= 0 && d < dLen {
-                                    let bk = ph.dense[d]
-                                    if bk >= 0 {
-                                        if ph.head[bk] >= 0 { append(mut &fin, r) } else {
-                                            out.pushed += 1
-                                            if hasCut { out.cut += ph.cutB[bk] }
-                                        }
-                                        continue
-                                    }
-                                }
-                                out.pushed += 1
-                            }
+                            Err(x) { stats.err = Some(x); return }
                         }
-                    } else if ph.countOnly {
+                    }
+                    stats.kept += len(ch)
+                    if pushCol >= 0 && len(ch) > 0 {
+                        ch = filterPushHash(&b, &ch, pushCol, ph, hasCut, mut &stats.pushed, mut &stats.cut)
+                    }
+                    if useLazy && len(ch) > 0 {
                         for r in ch {
-                            if kc.nul[r] { out.pushed += 1; continue }
-                            if ph.fastCnt.get(kc.v[r]) > 0 { append(mut &fin, r) } else { out.pushed += 1 }
-                        }
-                    } else if ph.useFast {
-                        for r in ch {
-                            if kc.nul[r] { out.pushed += 1; continue }
-                            let bk = ph.fastMap.get(kc.v[r])
-                            if bk >= 0 {
-                                if ph.head[bk] >= 0 { append(mut &fin, r) } else {
-                                    out.pushed += 1
-                                    if hasCut { out.cut += ph.cutB[bk] }
-                                }
-                            } else { out.pushed += 1 }
-                        }
-                    } else {
-                        for r in ch {
-                            if kc.nul[r] { out.pushed += 1; continue }
-                            match ph.keys.get(&kc.v[r]) {
-                                Some(bk) {
-                                    if ph.head[bk] >= 0 { append(mut &fin, r) } else {
-                                        out.pushed += 1
-                                        if hasCut { out.cut += ph.cutB[bk] }
-                                    }
-                                }
-                                None { out.pushed += 1 }
+                            let origRow = rowAt[r - r0]
+                            match lexdb_rows.decodeWithLayouts(lexdb_rows.anyRowBytes(s, &anyDir, origRow), r, mut &b, &lz.br, rw) {
+                                Ok(code) { if code != 0 { stats.bail = true; return } }
+                                Err(x) { stats.err = Some(x); return }
                             }
                         }
                     }
-                    ch = fin
+                    for r in ch { append(mut &idx, r) }
+                    b.n += nIn
+                    stats.read += nIn
                 }
-                if useLazy && len(ch) > 0 {
-                    for r in ch {
-                        match lexdb_rows.decodeWithLayouts(lexdb_rows.anyRowBytes(s, &dir, k + r), r, mut &b, &lz.br, rw) {
-                            Ok(code) { if code != 0 { out.bail = true; return out } }
-                            Err(x) { out.err = Some(x); return out }
-                        }
-                    }
-                }
-                if len(ch) > 0 {
-                    if !hasDst { dst = lexdb_rows.newBatch(bp, lexdb_rows.BROWS); hasDst = true }
-                    var pos = 0
-                    while pos < len(ch) {
-                        let space = lexdb_rows.BROWS - dst.n
-                        let copyN = min(space, len(ch) - pos)
-                        if !copyBatchRows(mut &dst, &b, &ch, pos, copyN, bp) { out.bail = true; return out }
-                        pos += copyN
-                        if dst.n == lexdb_rows.BROWS {
-                            append(mut &out.batches, replace(mut &dst, lexdb_rows.newBatch(bp, lexdb_rows.BROWS)))
-                        }
-                    }
-                }
-                out.read += take
                 k += take
             }
             continue
         }
-        let dirOpt = lexdb_rows.parseLeafCols(s, pl.n, needPl, maxPl)
-        if dirOpt.isNone() { out.bail = true; return out }
-        let dir = dirOpt.unwrap()
+        if !lexdb_rows.parseLeafColsInto(s, pl.n, needPl, maxPl, mut &dir) { stats.bail = true; return }
+        match onDirectLeaf(s, &dir, pl) {
+            Ok(done) { if done == 1 { continue } }
+            Err(x) { stats.err = Some(x); return }
+        }
         let np = lexdb_rows.colPlaces(&dir)
         var k = pl.from
         while k < pl.to {
-            let take = min(pl.to - k, lexdb_rows.BROWS)
-            // Reset scratch batch b in place (zero per-leaf heap allocations).
-            for i in 0..len(bp.kinds) {
-                if !bp.needCol[i] { continue }
-                for q in 0..take { b.cols[i].nul[q] = false }
-                if bp.kinds[i] == BK_TEXT { b.txt[i].clear() }
+            if b.n == lexdb_rows.BROWS {
+                if !flushMorsel(mut &b, bp, mut &idx, stats, onChunk) { return }
             }
-            b.n = take
-            let r0 = 0
+            let take = min(pl.to - k, lexdb_rows.BROWS - b.n)
+            let r0 = b.n
             var rs: []int = withCapacity(take)
             var didDensePush = false
-            // Pre-filter selective dense pushCol (e.g. TPC-H q21 l_suppkey 411/10000!) BEFORE heavy multi-col leaf kernels!
+            // Pre-filter selective dense pushCol (e.g. TPC-H q21 l_suppkey) BEFORE heavy multi-col leaf kernels!
             if pushPl >= 0 && !hasCut && pushPl < np && lexdb_rows.isIntKind(lexdb_rows.colKindOf(s, pushPl)) {
                 didDensePush = true
                 lexdb_rows.colIntsInto(s, &dir, pushPl, k, take, mut &pushScratch, 0)
@@ -1468,7 +1514,7 @@ fn parReadWorker(slab: &str, leaves: &[]ParLeaf, lo: int, hi: int, bp: &BPlan, l
                     for q in 0..take {
                         if pNulls && lexdb_rows.colIsNull(s, &dir, pushPl, k + q) { continue }
                         let d = pushScratch[q] - dMin
-                        if d >= 0 && d < dLen && ph.dense[d] > 0 { append(mut &rs, q) }
+                        if d >= 0 && d < dLen && ph.dense[d] > 0 { append(mut &rs, r0 + q) }
                     }
                 } else {
                     for q in 0..take {
@@ -1476,25 +1522,24 @@ fn parReadWorker(slab: &str, leaves: &[]ParLeaf, lo: int, hi: int, bp: &BPlan, l
                         let d = pushScratch[q] - dMin
                         if d >= 0 && d < dLen {
                             let bk = ph.dense[d]
-                            if bk >= 0 && ph.head[bk] >= 0 { append(mut &rs, q) }
+                            if bk >= 0 && ph.head[bk] >= 0 { append(mut &rs, r0 + q) }
                         }
                     }
                 }
-                let pDrop = take - len(rs)
-                out.pushed += pDrop
+                stats.pushed += take - len(rs)
                 if len(rs) == 0 {
-                    out.read += take
+                    stats.read += take
                     k += take
                     continue
                 }
             } else {
-                for q in 0..take { append(mut &rs, q) }
+                for q in 0..take { append(mut &rs, r0 + q) }
             }
             // 1. Leaf kernels
             var kerned = false
             if len(lz.kern) == 1 {
                 match lexdb_leafk.rowsOfCols(s, &dir, k, &rs, r0, take, &lz.kern[0]) {
-                    Some(x) { rs = x; kerned = true; out.kernRuns += 1 }
+                    Some(x) { rs = x; kerned = true; stats.kernRuns += 1 }
                     None {}
                 }
             } else if len(lz.kern) > 1 {
@@ -1507,15 +1552,15 @@ fn parReadWorker(slab: &str, leaves: &[]ParLeaf, lo: int, hi: int, bp: &BPlan, l
                         None { kerned = false; break }
                     }
                 }
-                if kerned { rs = cur; out.kernRuns += 1 }
+                if kerned { rs = cur; stats.kernRuns += 1 }
             }
             // 2. Raw LIKEs on column leaf bytes
             for x in 0..len(lz.raw) {
                 if len(rs) == 0 { break }
                 let rp = lz.rawPl[x]
                 if rp >= np || lexdb_rows.colKindOf(s, rp) != lexdb_rows.PK_TEXT {
-                    out.bail = true
-                    return out
+                    stats.bail = true
+                    return
                 }
                 rs = lexdb_rows.likeInLeafCols(s, &dir, k, &rs, r0, rp, &lz.pieces[x], lz.rawNeg[x])
             }
@@ -1534,8 +1579,8 @@ fn parReadWorker(slab: &str, leaves: &[]ParLeaf, lo: int, hi: int, bp: &BPlan, l
                     }
                 }
                 let rtDrop = pre - len(rs)
-                out.kept += rtDrop
-                out.pushed += rtDrop
+                stats.kept += rtDrop
+                stats.pushed += rtDrop
             }
             // 4. First-phase decode (remaining WHERE + pushCol)
             let firstPs = if kerned { &lz.firstK } else { &lz.first }
@@ -1543,10 +1588,10 @@ fn parReadWorker(slab: &str, leaves: &[]ParLeaf, lo: int, hi: int, bp: &BPlan, l
             if len(firstPs) > 0 && len(rs) > 0 {
                 let wide0 = didKern && 2 * len(rs) >= take
                 var qs0: []int = withCapacity(if wide0 { take } else { len(rs) })
-                if wide0 { for q in 0..take { append(mut &qs0, q) } } else { for r in rs { append(mut &qs0, r) } }
+                if wide0 { for q in 0..take { append(mut &qs0, q) } } else { for r in rs { append(mut &qs0, r - r0) } }
                 match lexdb_rows.colsIntoPure(s, &dir, k, &qs0, len(qs0) == take, r0, firstPs, mut &b, bp) {
-                    Ok(ok) { if !ok { out.bail = true; return out } }
-                    Err(x) { out.err = Some(x); return out }
+                    Ok(ok) { if !ok { stats.bail = true; return } }
+                    Err(x) { stats.err = Some(x); return }
                 }
             }
             // 5. Remaining WHERE conditions
@@ -1560,71 +1605,13 @@ fn parReadWorker(slab: &str, leaves: &[]ParLeaf, lo: int, hi: int, bp: &BPlan, l
                         for j in pos { append(mut &nx, ch[j]) }
                         ch = nx
                     }
-                    Err(x) { out.err = Some(x); return out }
+                    Err(x) { stats.err = Some(x); return }
                 }
             }
-            out.kept += len(ch)
+            stats.kept += len(ch)
             // 6. PushH hash-join pre-filter
             if pushCol >= 0 && !didDensePush && len(ch) > 0 {
-                var fin: []int = withCapacity(len(ch))
-                let kc = &b.cols[pushCol]
-                let dLen = len(ph.dense)
-                if dLen > 0 {
-                    let dMin = ph.denseMin
-                    if ph.countOnly {
-                        for r in ch {
-                            if kc.nul[r] { out.pushed += 1; continue }
-                            let d = kc.v[r] - dMin
-                            if d >= 0 && d < dLen && ph.dense[d] > 0 { append(mut &fin, r) } else { out.pushed += 1 }
-                        }
-                    } else {
-                        for r in ch {
-                            if kc.nul[r] { out.pushed += 1; continue }
-                            let d = kc.v[r] - dMin
-                            if d >= 0 && d < dLen {
-                                let bk = ph.dense[d]
-                                if bk >= 0 {
-                                    if ph.head[bk] >= 0 { append(mut &fin, r) } else {
-                                        out.pushed += 1
-                                        if hasCut { out.cut += ph.cutB[bk] }
-                                    }
-                                    continue
-                                }
-                            }
-                            out.pushed += 1
-                        }
-                    }
-                } else if ph.countOnly {
-                    for r in ch {
-                        if kc.nul[r] { out.pushed += 1; continue }
-                        if ph.fastCnt.get(kc.v[r]) > 0 { append(mut &fin, r) } else { out.pushed += 1 }
-                    }
-                } else if ph.useFast {
-                    for r in ch {
-                        if kc.nul[r] { out.pushed += 1; continue }
-                        let bk = ph.fastMap.get(kc.v[r])
-                        if bk >= 0 {
-                            if ph.head[bk] >= 0 { append(mut &fin, r) } else {
-                                out.pushed += 1
-                                if hasCut { out.cut += ph.cutB[bk] }
-                            }
-                        } else { out.pushed += 1 }
-                    }
-                } else {
-                    for r in ch {
-                        if kc.nul[r] { out.pushed += 1; continue }
-                        match ph.keys.get(&kc.v[r]) {
-                            Some(bk) {
-                                if ph.head[bk] >= 0 { append(mut &fin, r) } else {
-                                    out.pushed += 1
-                                    if hasCut { out.cut += ph.cutB[bk] }
-                                }
-                            }
-                            None { out.pushed += 1 }
-                        }
-                    }
-                }
-                ch = fin
+                ch = filterPushHash(&b, &ch, pushCol, ph, hasCut, mut &stats.pushed, mut &stats.cut)
             }
             // 7. Post-WHERE runtime hash-join leaf kernels
             if len(lz.rtKern) > 0 && !allDone && len(ch) > 0 {
@@ -1637,42 +1624,65 @@ fn parReadWorker(slab: &str, leaves: &[]ParLeaf, lo: int, hi: int, bp: &BPlan, l
                         None {}
                     }
                 }
-                out.pushed += pre - len(ch)
+                stats.pushed += pre - len(ch)
             }
             // 8. Second-phase decode (only for surviving rows!)
             let restPs = if kerned { &lz.restK } else { &lz.rest }
             if len(restPs) > 0 && len(ch) > 0 {
                 let wide = (didKern || len(lz.rtKern) > 0 || len(lz.raw) > 0) && 2 * len(ch) >= take
                 var qs: []int = withCapacity(if wide { take } else { len(ch) })
-                if wide { for q in 0..take { append(mut &qs, q) } } else { for r in ch { append(mut &qs, r) } }
+                if wide { for q in 0..take { append(mut &qs, q) } } else { for r in ch { append(mut &qs, r - r0) } }
                 match lexdb_rows.colsIntoPure(s, &dir, k, &qs, len(qs) == take, r0, restPs, mut &b, bp) {
-                    Ok(ok) { if !ok { out.bail = true; return out } }
-                    Err(x) { out.err = Some(x); return out }
+                    Ok(ok) { if !ok { stats.bail = true; return } }
+                    Err(x) { stats.err = Some(x); return }
                 }
             }
-            // 9. Compact surviving rows into dense BROWS output batches (keeps working set tiny).
-            let nc = len(ch)
-            if nc > 0 {
-                if !hasDst {
-                    dst = lexdb_rows.newBatch(bp, lexdb_rows.BROWS)
-                    hasDst = true
-                }
-                var pos = 0
-                while pos < nc {
-                    let room = lexdb_rows.BROWS - dst.n
-                    let copyN = min(nc - pos, room)
-                    if !copyBatchRows(mut &dst, &b, &ch, pos, copyN, bp) { out.bail = true; return out }
-                    pos += copyN
-                    if dst.n == lexdb_rows.BROWS {
-                        append(mut &out.batches, replace(mut &dst, lexdb_rows.newBatch(bp, lexdb_rows.BROWS)))
-                    }
-                }
-            }
-            out.read += take
+            for r in ch { append(mut &idx, r) }
+            b.n += take
+            stats.read += take
             k += take
         }
     }
-    if hasDst && dst.n > 0 {
+    if b.n > 0 {
+        flushMorsel(mut &b, bp, mut &idx, stats, onChunk)
+    }
+}
+
+fn parReadWorker(slab: &str, leaves: &[]ParLeaf, lo: int, hi: int, bp: &BPlan, lz: &Lazy, rw: &[]lexdb_rows.FixedLay,
+                 conds: &[]BNode, pushCol: int, ph: &PushH, hasCut: bool,
+                 needPl: &[]bool, maxPl: int): ParReadRes {
+    var out = ParReadRes{batches: [], read: 0, kept: 0, pushed: 0, cut: 0, batchesN: 0, kernRuns: 0, bail: false, err: None}
+    var dst = lexdb_rows.noRows()
+    var hasDst = false
+    var stats = newMorselStats()
+    scanMorsel(slab, leaves, lo, hi, bp, lz, rw, conds, pushCol, ph, hasCut, needPl, maxPl, false, mut &stats,
+        fn(ls: &str, ldir: &[]int, lpl: &ParLeaf): Result[int, DbErr] { return Ok(0) },
+        fn(b: &Batch, ch: &[]int): Result[bool, DbErr] {
+            let nc = len(ch)
+            if !hasDst {
+                dst = lexdb_rows.newBatch(bp, lexdb_rows.BROWS)
+                hasDst = true
+            }
+            var pos = 0
+            while pos < nc {
+                let copyN = min(nc - pos, lexdb_rows.BROWS - dst.n)
+                if !copyBatchRows(mut &dst, b, ch, pos, copyN, bp) { return Ok(false) }
+                pos += copyN
+                if dst.n == lexdb_rows.BROWS {
+                    append(mut &out.batches, replace(mut &dst, lexdb_rows.newBatch(bp, lexdb_rows.BROWS)))
+                }
+            }
+            return Ok(true)
+        })
+    out.read = stats.read
+    out.kept = stats.kept
+    out.pushed = stats.pushed
+    out.cut = stats.cut
+    out.batchesN = stats.batches
+    out.kernRuns = stats.kernRuns
+    out.bail = stats.bail
+    out.err = stats.err
+    if !out.bail && out.err.isNone() && hasDst && dst.n > 0 {
         append(mut &out.batches, dst)
     }
     return out
@@ -2748,8 +2758,6 @@ fn parAggWorker(slab: &str, leaves: &[]ParLeaf, lo: int, hi: int,
                 shareOf: &[]int, kinds: &[]int, fcols: &[]int, hb: &HavBound,
                 needPl: &[]bool, maxPl: int, allowSkipApart: bool): ParAggState {
     var st = newParAggState(meta.ns)
-    var b = lexdb_rows.newBatch(bp, lexdb_rows.BROWS)
-    var idx: []int = []
     for fi in flo..fhi {
         let fb = &fleafBatches[fi]
         let nr = fb.n
@@ -2777,7 +2785,6 @@ fn parAggWorker(slab: &str, leaves: &[]ParLeaf, lo: int, hi: int,
             }
         }
     }
-    var dir: []int = []
     var directCountOnly = meta.nkeys == 0 && len(fcols) == 0 && !meta.havOn && len(lz.raw) == 0 && len(lz.kern) == 1
     if directCountOnly {
         for ci in 0..len(bconds) {
@@ -2925,194 +2932,61 @@ fn parAggWorker(slab: &str, leaves: &[]ParLeaf, lo: int, hi: int,
         }
         if !anyInt { directIntAgg = false }
     }
-    for li in lo..hi {
-        let pl = &leaves[li]
-        let s = &slab[pl.off..pl.off + pl.slen]
-        if pl.kind == PL_ANY {
-            let dirOpt = lexdb_rows.parseAnyCols(s, pl.n)
-            if dirOpt.isNone() { st.bail = true; return st }
-            let anyDir = dirOpt.unwrap()
-            let useLazy = lz.on && len(lz.br.usedP) > 0
-            let bp0 = if useLazy { &lz.bf } else { bp }
-            var k = pl.from
-            while k < pl.to {
-                if b.n == lexdb_rows.BROWS {
-                    st.nBatches += 1
-                    if len(idx) > 0 {
-                        st.nJoined += len(idx)
-                        match parAggEat(mut &st, meta, keys, specs, shareOf, kinds, fcols, hb, &b, &idx) {
-                            Ok(ok) { if !ok { st.bail = true; return st } }
-                            Err(x) { st.err = Some(x); return st }
-                        }
-                        idx = []
-                    }
-                    resetBatchInPlace(mut &b, bp)
+    let anyDirect = directCountOnly || directStrLen || directIntAgg
+    var directSt = newParAggState(if anyDirect { meta.ns } else { 0 })
+    let noPh = emptyPushH()
+    var stats = newMorselStats()
+    scanMorsel(slab, leaves, lo, hi, bp, lz, rw, bconds, -1, &noPh, false, needPl, maxPl, allowSkipApart, mut &stats,
+        fn(ls: &str, ldir: &[]int, lpl: &ParLeaf): Result[int, DbErr] {
+            let leafCnt = lpl.to - lpl.from
+            if leafCnt <= 0 { return Ok(0) }
+            if directCountOnly {
+                if try tryDirectCountLeaf(mut &directSt, meta, specs, shareOf, ls, ldir, lpl.from, leafCnt, &lz.kern[0]) {
+                    return Ok(1)
                 }
-                let take = min(pl.to - k, lexdb_rows.BROWS - b.n)
-                let r0 = b.n
-                var ch: []int = withCapacity(take)
-                var rowAt: []int = withCapacity(take)
-                var nIn = 0
-                for q in 0..take {
-                    let rowS = lexdb_rows.anyRowBytes(s, &anyDir, k + q)
-                    if allowSkipApart && lexdb_rows.rowNeedsStore(rowS, bp) { continue }
-                    let dstR = r0 + nIn
-                    match lexdb_rows.decodeWithLayouts(rowS, dstR, mut &b, bp0, rw) {
-                        Ok(code) {
-                            if code != 0 { st.bail = true; return st }
-                        }
-                        Err(x) { st.err = Some(x); return st }
-                    }
-                    append(mut &ch, dstR)
-                    append(mut &rowAt, k + q)
-                    nIn += 1
-                }
-                if nIn > 0 {
-                    for ci in 0..len(bconds) {
-                        if len(ch) == 0 { break }
-                        match bTruePure(&bconds[ci], &b, &ch) {
-                            Ok(pos) {
-                                var nx: []int = withCapacity(len(pos))
-                                for j in pos { append(mut &nx, ch[j]) }
-                                ch = nx
-                            }
-                            Err(x) { st.err = Some(x); return st }
-                        }
-                    }
-                    if useLazy && len(ch) > 0 {
-                        for r in ch {
-                            let origRow = rowAt[r - r0]
-                            match lexdb_rows.decodeWithLayouts(lexdb_rows.anyRowBytes(s, &anyDir, origRow), r, mut &b, &lz.br, rw) {
-                                Ok(code) { if code != 0 { st.bail = true; return st } }
-                                Err(x) { st.err = Some(x); return st }
-                            }
-                        }
-                    }
-                    for r in ch { append(mut &idx, r) }
-                    b.n += nIn
-                    st.nRead += nIn
-                }
-                k += take
             }
-            continue
-        }
-        if !lexdb_rows.parseLeafColsInto(s, pl.n, needPl, maxPl, mut &dir) { st.bail = true; return st }
-        let np = lexdb_rows.colPlaces(&dir)
-        let leafCnt = pl.to - pl.from
-        if directCountOnly && leafCnt > 0 {
-            match tryDirectCountLeaf(mut &st, meta, specs, shareOf, s, &dir, pl.from, leafCnt, &lz.kern[0]) {
-                Ok(done) { if done { continue } }
+            if directStrLen {
+                if try tryDirectStrLenLeaf(mut &directSt, meta, specs, shareOf, &strLenPl, ls, ldir, lpl.from, leafCnt) {
+                    return Ok(1)
+                }
+            }
+            if directIntAgg {
+                if try tryDirectIntAggLeaf(mut &directSt, meta, specs, shareOf, &intPl, &intDelta, &intFit, &intScale,
+                                           &uniqPl, &uniqScale, &uniqNeedSum, &uniqNeedMM, &specUniq,
+                                           ls, ldir, lpl.from, leafCnt, lpl.n) {
+                    return Ok(1)
+                }
+            }
+            return Ok(0)
+        },
+        fn(b: &Batch, ch: &[]int): Result[bool, DbErr] {
+            st.nJoined += len(ch)
+            return parAggEat(mut &st, meta, keys, specs, shareOf, kinds, fcols, hb, b, ch)
+        })
+    st.nRead += stats.read
+    st.nBatches += stats.batches
+    st.kernRuns += stats.kernRuns
+    if anyDirect && directSt.nRead > 0 {
+        st.nRead += directSt.nRead
+        st.nJoined += directSt.nJoined
+        st.kernRuns += directSt.kernRuns
+        if directSt.ngroups > 0 {
+            if st.ngroups == 0 {
+                st.ngroups += 1
+                st.added += 32 + 64 * (meta.ns + 1)
+                if meta.room >= 0 && st.added > meta.room { st.err = Some(memErr(meta.maxHeld)); return st }
+                parNewGroup(mut &st, specs)
+            }
+            match parMergeGroupAccsPure(mut &st, 0, &directSt, 0, specs, shareOf) {
+                Ok(_) {}
                 Err(x) { st.err = Some(x); return st }
             }
-        }
-        if directStrLen && leafCnt > 0 {
-            match tryDirectStrLenLeaf(mut &st, meta, specs, shareOf, &strLenPl, s, &dir, pl.from, leafCnt) {
-                Ok(done) { if done { continue } }
-                Err(x) { st.err = Some(x); return st }
-            }
-        }
-        if directIntAgg && leafCnt > 0 {
-            match tryDirectIntAggLeaf(mut &st, meta, specs, shareOf, &intPl, &intDelta, &intFit, &intScale,
-                                      &uniqPl, &uniqScale, &uniqNeedSum, &uniqNeedMM, &specUniq,
-                                      s, &dir, pl.from, leafCnt, pl.n) {
-                Ok(done) { if done { continue } }
-                Err(x) { st.err = Some(x); return st }
-            }
-        }
-        var k = pl.from
-        while k < pl.to {
-            if b.n == lexdb_rows.BROWS {
-                st.nBatches += 1
-                if len(idx) > 0 {
-                    st.nJoined += len(idx)
-                    match parAggEat(mut &st, meta, keys, specs, shareOf, kinds, fcols, hb, &b, &idx) {
-                        Ok(ok) { if !ok { st.bail = true; return st } }
-                        Err(x) { st.err = Some(x); return st }
-                    }
-                    idx = []
-                }
-                resetBatchInPlace(mut &b, bp)
-            }
-            let take = min(pl.to - k, lexdb_rows.BROWS - b.n)
-            let r0 = b.n
-            var rs: []int = withCapacity(take)
-            for q in 0..take { append(mut &rs, r0 + q) }
-            var kerned = false
-            if len(lz.kern) == 1 {
-                match lexdb_leafk.rowsOfCols(s, &dir, k, &rs, r0, take, &lz.kern[0]) {
-                    Some(x) { rs = x; kerned = true; st.kernRuns += 1 }
-                    None {}
-                }
-            } else if len(lz.kern) > 1 {
-                var cur = collections.copyOf(&rs)
-                kerned = true
-                for lk in lz.kern {
-                    if len(cur) == 0 { break }
-                    match lexdb_leafk.rowsOfCols(s, &dir, k, &cur, r0, take, &lk) {
-                        Some(x) { cur = x }
-                        None { kerned = false; break }
-                    }
-                }
-                if kerned { rs = cur; st.kernRuns += 1 }
-            }
-            for x in 0..len(lz.raw) {
-                if len(rs) == 0 { break }
-                let rp = lz.rawPl[x]
-                if rp >= np || lexdb_rows.colKindOf(s, rp) != lexdb_rows.PK_TEXT {
-                    st.bail = true
-                    return st
-                }
-                rs = lexdb_rows.likeInLeafCols(s, &dir, k, &rs, r0, rp, &lz.pieces[x], lz.rawNeg[x])
-            }
-            let skArr = if kerned { &lz.skipK } else { &lz.skip }
-            let firstPs = if kerned { &lz.firstK } else { &lz.first }
-            if len(firstPs) > 0 && len(rs) > 0 {
-                let wide0 = kerned && 2 * len(rs) >= take
-                var qs0: []int = withCapacity(if wide0 { take } else { len(rs) })
-                if wide0 { for q in 0..take { append(mut &qs0, q) } } else { for r in rs { append(mut &qs0, r - r0) } }
-                match lexdb_rows.colsIntoPure(s, &dir, k, &qs0, len(qs0) == take, r0, firstPs, mut &b, bp) {
-                    Ok(ok) { if !ok { st.bail = true; return st } }
-                    Err(x) { st.err = Some(x); return st }
-                }
-            }
-            var ch = rs
-            for ci in 0..len(bconds) {
-                if len(ch) == 0 { break }
-                if ci < len(skArr) && skArr[ci] { continue }
-                match bTruePure(&bconds[ci], &b, &ch) {
-                    Ok(pos) {
-                        var nx: []int = withCapacity(len(pos))
-                        for j in pos { append(mut &nx, ch[j]) }
-                        ch = nx
-                    }
-                    Err(x) { st.err = Some(x); return st }
-                }
-            }
-            let restPs = if kerned { &lz.restK } else { &lz.rest }
-            if len(restPs) > 0 && len(ch) > 0 {
-                let wide = (kerned || len(lz.raw) > 0) && 2 * len(ch) >= take
-                var qs: []int = withCapacity(if wide { take } else { len(ch) })
-                if wide { for q in 0..take { append(mut &qs, q) } } else { for r in ch { append(mut &qs, r - r0) } }
-                match lexdb_rows.colsIntoPure(s, &dir, k, &qs, len(qs) == take, r0, restPs, mut &b, bp) {
-                    Ok(ok) { if !ok { st.bail = true; return st } }
-                    Err(x) { st.err = Some(x); return st }
-                }
-            }
-            for r in ch { append(mut &idx, r) }
-            b.n += take
-            st.nRead += take
-            k += take
         }
     }
-    if b.n > 0 {
-        st.nBatches += 1
-        if len(idx) > 0 {
-            st.nJoined += len(idx)
-            match parAggEat(mut &st, meta, keys, specs, shareOf, kinds, fcols, hb, &b, &idx) {
-                Ok(ok) { if !ok { st.bail = true; return st } }
-                Err(x) { st.err = Some(x); return st }
-            }
-        }
+    if stats.bail { st.bail = true }
+    match stats.err {
+        Some(x) { st.err = Some(x) }
+        None {}
     }
     return st
 }
@@ -3850,297 +3724,24 @@ fn parAggJoinWorker(slab: &str, leaves: &[]ParLeaf, lo: int, hi: int, jr: &JRun,
     for ji in 0..len(jr.jls) {
         append(mut &st.seen, if jr.jls[ji].right { array(jr.jls[ji].rows.n, false) } else { [] })
     }
-    var b = lexdb_rows.newBatch(bp, lexdb_rows.BROWS)
-    var idx: []int = []
-    for li in lo..hi {
-        let pl = &leaves[li]
-        let s = &slab[pl.off..pl.off + pl.slen]
-        if pl.kind == PL_ANY {
-            if b.n > 0 {
-                st.nBatches += 1
-                if len(idx) > 0 {
-                    var at0: [][]int = []
-                    append(mut &at0, idx)
-                    match parJoinFrom(jr, &b, 1, &at0, len(at0[0]), meta, keys, specs, shareOf, kinds, fcols, mut &st) {
-                        Ok(ok) { if !ok { st.bail = true; return st } }
-                        Err(x) { st.err = Some(x); return st }
-                    }
-                    idx = []
-                }
-                resetBatchInPlace(mut &b, bp)
-            }
-            let nr = pl.to - pl.from
-            if nr > lexdb_rows.BROWS { st.bail = true; return st }
-            let dirOpt = lexdb_rows.parseAnyCols(s, pl.n)
-            if dirOpt.isNone() { st.bail = true; return st }
-            let dir = dirOpt.unwrap()
-            let useLazy = lz.on && len(lz.br.usedP) > 0
-            let bp0 = if useLazy { &lz.bf } else { bp }
-            for q in 0..nr {
-                match lexdb_rows.decodeWithLayouts(lexdb_rows.anyRowBytes(s, &dir, pl.from + q), q, mut &b, bp0, rw) {
-                    Ok(code) { if code != 0 { st.bail = true; return st } }
-                    Err(x) { st.err = Some(x); return st }
-                }
-            }
-            var ch: []int = withCapacity(nr)
-            for q in 0..nr { append(mut &ch, q) }
-            for ci in 0..len(conds) {
-                if len(ch) == 0 { break }
-                match bTruePure(&conds[ci], &b, &ch) {
-                    Ok(pos) {
-                        var nx: []int = withCapacity(len(pos))
-                        for j in pos { append(mut &nx, ch[j]) }
-                        ch = nx
-                    }
-                    Err(x) { st.err = Some(x); return st }
-                }
-            }
-            st.jcnt[0].joined += len(ch)
-            if pushCol >= 0 && len(ch) > 0 {
-                var fin: []int = withCapacity(len(ch))
-                let kc = &b.cols[pushCol]
-                let dLen = len(ph.dense)
-                if dLen > 0 {
-                    let dMin = ph.denseMin
-                    if ph.countOnly {
-                        for r in ch {
-                            if kc.nul[r] { st.pushed += 1; continue }
-                            let d = kc.v[r] - dMin
-                            if d >= 0 && d < dLen && ph.dense[d] > 0 { append(mut &fin, r) } else { st.pushed += 1 }
-                        }
-                    } else {
-                        for r in ch {
-                            if kc.nul[r] { st.pushed += 1; continue }
-                            let d = kc.v[r] - dMin
-                            if d >= 0 && d < dLen {
-                                let bk = ph.dense[d]
-                                if bk >= 0 {
-                                    if ph.head[bk] >= 0 { append(mut &fin, r) } else {
-                                        st.pushed += 1
-                                        if hasCut { st.cut += ph.cutB[bk] }
-                                    }
-                                    continue
-                                }
-                            }
-                            st.pushed += 1
-                        }
-                    }
-                } else if ph.countOnly {
-                    for r in ch {
-                        if kc.nul[r] { st.pushed += 1; continue }
-                        if ph.fastCnt.get(kc.v[r]) > 0 { append(mut &fin, r) } else { st.pushed += 1 }
-                    }
-                } else if ph.useFast {
-                    for r in ch {
-                        if kc.nul[r] { st.pushed += 1; continue }
-                        let bk = ph.fastMap.get(kc.v[r])
-                        if bk >= 0 {
-                            if ph.head[bk] >= 0 { append(mut &fin, r) } else {
-                                st.pushed += 1
-                                if hasCut { st.cut += ph.cutB[bk] }
-                            }
-                        } else { st.pushed += 1 }
-                    }
-                } else {
-                    for r in ch {
-                        if kc.nul[r] { st.pushed += 1; continue }
-                        match ph.keys.get(&kc.v[r]) {
-                            Some(bk) {
-                                if ph.head[bk] >= 0 { append(mut &fin, r) } else {
-                                    st.pushed += 1
-                                    if hasCut { st.cut += ph.cutB[bk] }
-                                }
-                            }
-                            None { st.pushed += 1 }
-                        }
-                    }
-                }
-                ch = fin
-            }
-            if useLazy && len(ch) > 0 {
-                for r in ch {
-                    match lexdb_rows.decodeWithLayouts(lexdb_rows.anyRowBytes(s, &dir, pl.from + r), r, mut &b, &lz.br, rw) {
-                        Ok(code) { if code != 0 { st.bail = true; return st } }
-                        Err(x) { st.err = Some(x); return st }
-                    }
-                }
-            }
-            b.n = nr
-            st.nRead += nr
-            st.nBatches += 1
-            if len(ch) > 0 {
-                var at0: [][]int = []
-                append(mut &at0, ch)
-                match parJoinFrom(jr, &b, 1, &at0, len(at0[0]), meta, keys, specs, shareOf, kinds, fcols, mut &st) {
-                    Ok(ok) { if !ok { st.bail = true; return st } }
-                    Err(x) { st.err = Some(x); return st }
-                }
-            }
-            resetBatchInPlace(mut &b, bp)
-            continue
-        }
-        let dirOpt = lexdb_rows.parseLeafCols(s, pl.n, needPl, maxPl)
-        if dirOpt.isNone() { st.bail = true; return st }
-        let dir = dirOpt.unwrap()
-        let np = lexdb_rows.colPlaces(&dir)
-        var k = pl.from
-        while k < pl.to {
-            if b.n == lexdb_rows.BROWS {
-                st.nBatches += 1
-                if len(idx) > 0 {
-                    var at0: [][]int = []
-                    append(mut &at0, idx)
-                    match parJoinFrom(jr, &b, 1, &at0, len(at0[0]), meta, keys, specs, shareOf, kinds, fcols, mut &st) {
-                        Ok(ok) { if !ok { st.bail = true; return st } }
-                        Err(x) { st.err = Some(x); return st }
-                    }
-                    idx = []
-                }
-                resetBatchInPlace(mut &b, bp)
-            }
-            let take = min(pl.to - k, lexdb_rows.BROWS - b.n)
-            let r0 = b.n
-            var rs: []int = withCapacity(take)
-            for q in 0..take { append(mut &rs, r0 + q) }
-            var kerned = false
-            if len(lz.kern) == 1 {
-                match lexdb_leafk.rowsOfCols(s, &dir, k, &rs, r0, take, &lz.kern[0]) {
-                    Some(x) { rs = x; kerned = true; st.kernRuns += 1 }
-                    None {}
-                }
-            } else if len(lz.kern) > 1 {
-                var cur = collections.copyOf(&rs)
-                kerned = true
-                for lk in lz.kern {
-                    if len(cur) == 0 { break }
-                    match lexdb_leafk.rowsOfCols(s, &dir, k, &cur, r0, take, &lk) {
-                        Some(x) { cur = x }
-                        None { kerned = false; break }
-                    }
-                }
-                if kerned { rs = cur; st.kernRuns += 1 }
-            }
-            for x in 0..len(lz.raw) {
-                if len(rs) == 0 { break }
-                let rp = lz.rawPl[x]
-                if rp >= np || lexdb_rows.colKindOf(s, rp) != lexdb_rows.PK_TEXT {
-                    st.bail = true
-                    return st
-                }
-                rs = lexdb_rows.likeInLeafCols(s, &dir, k, &rs, r0, rp, &lz.pieces[x], lz.rawNeg[x])
-            }
-            let skArr = if kerned { &lz.skipK } else { &lz.skip }
-            let firstPs = if kerned { &lz.firstK } else { &lz.first }
-            if len(firstPs) > 0 && len(rs) > 0 {
-                let wide0 = kerned && 2 * len(rs) >= take
-                var qs0: []int = withCapacity(if wide0 { take } else { len(rs) })
-                if wide0 { for q in 0..take { append(mut &qs0, q) } } else { for r in rs { append(mut &qs0, r - r0) } }
-                match lexdb_rows.colsIntoPure(s, &dir, k, &qs0, len(qs0) == take, r0, firstPs, mut &b, bp) {
-                    Ok(ok) { if !ok { st.bail = true; return st } }
-                    Err(x) { st.err = Some(x); return st }
-                }
-            }
-            var ch = rs
-            for ci in 0..len(conds) {
-                if len(ch) == 0 { break }
-                if ci < len(skArr) && skArr[ci] { continue }
-                match bTruePure(&conds[ci], &b, &ch) {
-                    Ok(pos) {
-                        var nx: []int = withCapacity(len(pos))
-                        for j in pos { append(mut &nx, ch[j]) }
-                        ch = nx
-                    }
-                    Err(x) { st.err = Some(x); return st }
-                }
-            }
-            st.jcnt[0].joined += len(ch)
-            if pushCol >= 0 && len(ch) > 0 {
-                var fin: []int = withCapacity(len(ch))
-                let kc = &b.cols[pushCol]
-                let dLen = len(ph.dense)
-                if dLen > 0 {
-                    let dMin = ph.denseMin
-                    if ph.countOnly {
-                        for r in ch {
-                            if kc.nul[r] { st.pushed += 1; continue }
-                            let d = kc.v[r] - dMin
-                            if d >= 0 && d < dLen && ph.dense[d] > 0 { append(mut &fin, r) } else { st.pushed += 1 }
-                        }
-                    } else {
-                        for r in ch {
-                            if kc.nul[r] { st.pushed += 1; continue }
-                            let d = kc.v[r] - dMin
-                            if d >= 0 && d < dLen {
-                                let bk = ph.dense[d]
-                                if bk >= 0 {
-                                    if ph.head[bk] >= 0 { append(mut &fin, r) } else {
-                                        st.pushed += 1
-                                        if hasCut { st.cut += ph.cutB[bk] }
-                                    }
-                                    continue
-                                }
-                            }
-                            st.pushed += 1
-                        }
-                    }
-                } else if ph.countOnly {
-                    for r in ch {
-                        if kc.nul[r] { st.pushed += 1; continue }
-                        if ph.fastCnt.get(kc.v[r]) > 0 { append(mut &fin, r) } else { st.pushed += 1 }
-                    }
-                } else if ph.useFast {
-                    for r in ch {
-                        if kc.nul[r] { st.pushed += 1; continue }
-                        let bk = ph.fastMap.get(kc.v[r])
-                        if bk >= 0 {
-                            if ph.head[bk] >= 0 { append(mut &fin, r) } else {
-                                st.pushed += 1
-                                if hasCut { st.cut += ph.cutB[bk] }
-                            }
-                        } else { st.pushed += 1 }
-                    }
-                } else {
-                    for r in ch {
-                        if kc.nul[r] { st.pushed += 1; continue }
-                        match ph.keys.get(&kc.v[r]) {
-                            Some(bk) {
-                                if ph.head[bk] >= 0 { append(mut &fin, r) } else {
-                                    st.pushed += 1
-                                    if hasCut { st.cut += ph.cutB[bk] }
-                                }
-                            }
-                            None { st.pushed += 1 }
-                        }
-                    }
-                }
-                ch = fin
-            }
-            let restPs = if kerned { &lz.restK } else { &lz.rest }
-            if len(restPs) > 0 && len(ch) > 0 {
-                let wide = (kerned || len(lz.raw) > 0) && 2 * len(ch) >= take
-                var qs: []int = withCapacity(if wide { take } else { len(ch) })
-                if wide { for q in 0..take { append(mut &qs, q) } } else { for r in ch { append(mut &qs, r - r0) } }
-                match lexdb_rows.colsIntoPure(s, &dir, k, &qs, len(qs) == take, r0, restPs, mut &b, bp) {
-                    Ok(ok) { if !ok { st.bail = true; return st } }
-                    Err(x) { st.err = Some(x); return st }
-                }
-            }
-            for r in ch { append(mut &idx, r) }
-            b.n += take
-            st.nRead += take
-            k += take
-        }
-    }
-    if b.n > 0 {
-        st.nBatches += 1
-        if len(idx) > 0 {
+    var stats = newMorselStats()
+    scanMorsel(slab, leaves, lo, hi, bp, lz, rw, conds, pushCol, ph, hasCut, needPl, maxPl, false, mut &stats,
+        fn(ls: &str, ldir: &[]int, lpl: &ParLeaf): Result[int, DbErr] { return Ok(0) },
+        fn(b: &Batch, ch: &[]int): Result[bool, DbErr] {
             var at0: [][]int = []
-            append(mut &at0, idx)
-            match parJoinFrom(jr, &b, 1, &at0, len(at0[0]), meta, keys, specs, shareOf, kinds, fcols, mut &st) {
-                Ok(ok) { if !ok { st.bail = true; return st } }
-                Err(x) { st.err = Some(x); return st }
-            }
-        }
+            append(mut &at0, collections.copyOf(ch))
+            return parJoinFrom(jr, b, 1, &at0, len(at0[0]), meta, keys, specs, shareOf, kinds, fcols, mut &st)
+        })
+    st.nRead += stats.read
+    st.nBatches += stats.batches
+    st.kernRuns += stats.kernRuns
+    st.jcnt[0].joined += stats.kept
+    st.pushed += stats.pushed
+    st.cut += stats.cut
+    if stats.bail { st.bail = true }
+    match stats.err {
+        Some(x) { st.err = Some(x) }
+        None {}
     }
     return st
 }

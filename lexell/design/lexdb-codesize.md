@@ -185,4 +185,5 @@ Because performance is critical and running the entire 484-test suite + every be
 
 | Slice | Baseline → After LOC | `.text` Delta | Correctness Gate | Perf Gate (TPC-H SF1 / ClickBench / OLTP) |
 |---|---:|---:|---|---|
-| Baseline (`a25edad8`) | 204,558 LOC | 14,097,192 B | — | *(to be captured before M1)* |
+| Baseline (`a25edad8`) | 204,558 LOC | 14,097,192 B | — | TPC-H SF1: 4,111.5 ms wall / 7,327.5 ms CPU (0/22 bad); CB 1M (10q): 1,250.9 ms wall |
+| **M1** (`colsPickIn` + `scanMorsel` + `filterPushHash`) | 204,040 LOC (**-518 LOC**) | 14,041,848 B (**-55,344 B**) | `imports.py` ok; 27/27 targeted `lexdb.py` pass | TPC-H SF1: **4,097.7 ms** wall (`0.997×`) / **7,044.7 ms** CPU (`0.961×`, 0/22 bad); CB 1M 3-run `q18/q33/q39`: `1.003× / 0.988× / 0.995×` (0/10 bad) |
