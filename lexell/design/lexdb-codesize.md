@@ -1,0 +1,188 @@
+# LexDB Code-Size Analysis & Radical Reduction Plan
+
+Status: 2026-12-24, branch `analysis/lexdb-codesize` (based on `main` `a25edad8`).
+
+This document records the quantitative code-size audit of LexDB (both source
+LOC and compiled native x86-64 `.text` size), identifies both tactical
+deduplication wins (~6–8% LOC) and the **8 missing abstraction layers** needed
+to reach a **25%–33% source LOC reduction** (~51k–67k LOC) and **~40%–47%
+binary `.text` reduction** with **zero loss of functionality or performance**,
+and specifies the execution plan and tiered performance/regression gates for
+Phase 1 (Composable Morsel-Driven Operator Pipeline).
+
+---
+
+## 1. Baseline Measurements (`a25edad8`)
+
+### 1.1 Source Code Footprint
+
+- **114** `lexell/cmd/lexdb*.lxl` files (all 114 transitively reachable from `lexdb.lxl`)
+- **204,558 total LOC** (175,367 non-blank, non-comment LOC)
+- **8,154 functions** (2,812 `pub`)
+- **42 files ≥ 1,000 LOC** hold **180,709 LOC (88.3%)**
+- **42 files < 300 LOC** hold **7,093 LOC (3.5%)**
+
+| Subsystem | Source LOC | Share | Native `-O` `.text` | Key Modules |
+|---|---:|---:|---:|---|
+| 1. Execution & Query Engines | 64,912 | 31.7% | 4.28 MB | `lexdb_exec` (29,274), `lexdb_pipe` (19,628), `lexdb_query` (4,213), `lexdb_ht` (2,840), `lexdb_window` (2,003), `lexdb_agg*` (1,237), `lexdb_recur*`/`wcte` (1,531), `lexdb_leafk`/`vec` (1,505) |
+| 2. Storage, Codecs, Access & Skip | 36,097 | 17.6% | 1.61 MB | `lexdb_store` (13,403), `lexdb_access` (4,931), `lexdb_cols` (3,801), `lexdb_skip` (3,234), `lexdb_rows` (2,757), `lexdb_page` (1,871), `lexdb_disk` (1,497), `lexdb_stats` (1,318) |
+| 3. Planning, Binding & Parsing | 33,255 | 16.3% | 1.88 MB | `lexdb_parse` (15,018), `lexdb_plan` (10,336), `lexdb_bind` (3,933), `lexdb_sql` (1,898), `lexdb_tsqlparse` (1,543) |
+| 4. Functions, Ops, Time, JSON, Collation | 20,320 | 9.9% | 1.08 MB | `lexdb_json` (3,049), `lexdb_lib` (3,045), `lexdb_func` (2,345), `lexdb_time` (2,070), `lexdb_ops` (1,862), `lexdb_orafn` (1,608), `lexdb_newfn` (1,563), `lexdb_tsqlfn` (1,035) |
+| 5. Procedural Languages & Triggers | 16,808 | 8.2% | 0.99 MB | `lexdb_plsql` (5,689), `lexdb_tsql` (3,355), `lexdb_plpgsql` (1,936), `lexdb_oratrig` (1,875), `lexdb_routine` (1,380), `lexdb_trigger` (1,063) |
+| 6. Advanced Features | 12,268 | 6.0% | 0.80 MB | `lexdb_mview` (4,727), `lexdb_graph` (3,178), `lexdb_assert` (2,132), `lexdb_csr` (894), `lexdb_sketch` (520), `lexdb_gen` (473), `lexdb_pct` (344) |
+| 7. Catalogs & System Views | 10,545 | 5.2% | 0.72 MB | `lexdb_catalog` (2,294), `lexdb_syscat` (1,955), `lexdb_oracat` (1,706), `lexdb_pg` (1,293), `lexdb_oradata` (627), `lexdb_viewdep` (482) |
+| 8. Wire Protocols & Auth | 10,353 | 5.1% | 0.48 MB | `lexdb_tns` (3,869), `lexdb_tds` (2,360), `lexdb_wire` (1,822), `lexdb` (744), `lexdb_pgbin` (577), `lexdb_priv` (446) |
+| **Total (`lexdb*.lxl`)** | **204,558** | **100%** | **11.83 MB** | *(+1.49 MB `lib/*`, +0.39 MB runtime/glue, +0.39 MB rodata/tables = 14.10 MB `.text`)* |
+
+### 1.2 Native Binary Footprint & Compiler Flag Experiments
+
+Built with `lxlc lexell/cmd/lexdb.lxl`:
+
+| Build Mode | `.text` Bytes | Delta vs `-O` | ELF File Size |
+|---|---:|---:|---:|
+| `-O` (default) | 14,097,192 B | baseline | 15,183,344 B (15.18 MB) |
+| `-O --strip` | 14,097,192 B | 0 B | 14,676,616 B (14.68 MB, -507 KB) |
+| `-O` + `LXL_FALIGN=16` | 13,985,832 B | -111 KB (-0.8%) | 15,074,688 B |
+| `-O` + `LXL_LOOPS=0` | 13,934,472 B | -163 KB (-1.2%) | 15,019,952 B |
+| `-O` + `LXL_INLINE=0` | 12,380,784 B | **-1.72 MB (-12.2%)** | 13,566,000 B |
+| `-Os` | **10,154,736 B** | **-3.94 MB (-28.0%)** | 11,357,176 B (10.74 MB stripped) |
+
+**Key compiler findings:**
+1. **Out-of-loop runtime expansion (~2.0 MB):** `x64gen.lxl` already restricts `dropInline` to inside loops (`if (g.loops == 0 || g.optSize)`), using a compact trampoline outside loops. However, `pushInline` (`rt_arr_push`), `addByteInline` (`rt_str_append_byte`), and `memInline` (`rt_alloc` + `rt_free`) expand inline unconditionally even when `g.loops == 0` across cold parsers, DDL, and catalog builders. Gating these three on `g.loops > 0` recovers most of the ~2 MB gap without touching hot loop codegen.
+2. **Cold-function inlining bloat (~1.0+ MB):** Under `-O`, `opt.lxl` inflates huge cold functions:
+   - `lexdb_exec_alterTable`: 51.8 KB → **121.2 KB** (+69.5 KB, 2.3×)
+   - `lexdb_exec_planSelect_w`: 37.2 KB → **95.9 KB** (+58.7 KB, 2.6×)
+   - `lexdb_pg_viewRows`: 160.4 KB → **210.5 KB** (+50.1 KB; 31,358 insns, 1,830 calls)
+   - `lexdb_store_Store_sampleTree`: 28.4 KB → **57.3 KB** (+28.9 KB, 2.0×)
+   - `lexdb_parse_P_primary` / `P_statement` / `P_alterTable`: +66.1 KB combined
+3. **Stdlib pull-in (1.49 MB):** `tls_msg` (196 KB), `collections` (167 KB), `crypto_fiat` (145 KB — P-521/P-384), `crypto_ecc` (130 KB), `x509` (105 KB), `json` (96 KB), `regex*` (155 KB), `tds`/`tns` client libs (98 KB).
+
+### 1.3 Clone & Dead-Code Hotspots Measured
+
+- **Top exact 10-line normalized clone clusters:**
+  1. `lexdb_ht.lxl` (internal): **422 windows** (10 hand-copied hash tables: `grow` 8×, `get` 8×, `buildFilter` 5×, `getOrPut`/`put` 4×, `promote` 3×)
+  2. `lexdb_pipe.lxl` ↔ `lexdb_query.lxl`: **356 windows** (24 duplicated `BNode` variants + 12 twin kernel functions totaling 2,391 LOC in `pipe` vs 1,770 LOC in `query` + 180 LOC of conversion glue)
+  3. `lexdb_pipe.lxl` (internal): **325 windows** (`parAggArena` vs `parAggBatches`, `joinFromW`, `aggBatches`, `bEval`)
+  4. `lexdb_rows.lxl` (internal): **194 windows** (`colsPick` 184 LOC vs `colsPickPure` 172 LOC; `decodeFormat6` 153 LOC vs `decodeTaggedAt` 96 LOC)
+  5. `lexdb_query.lxl` (internal): **166 windows** (`parReadWorker` 441 LOC, `parAggWorker` 375 LOC, `parAggJoinWorker` 349 LOC duplicating the exact same leaf scan / filter / push-hash / lazy-decode loop)
+  6. `lexdb_oratrig.lxl` ↔ `lexdb_plpgsql.lxl`: **164 windows** (41 identically named functions, 1,220 / 1,367 LOC, 50% exact line overlap)
+  7. `lexdb_store.lxl` (internal): **155 windows** (7 `descend` paths, `scanLeavesIn` vs `scanLeavesSkipIn`, `sampleTree`, 1,306 LOC `Follower` re-implemented reader, legacy `upgradeLeaf` queue)
+- **Hand-written recursive `Expr` AST walkers (`Expr.Bin` match arms):** **375 separate walkers** across **23 files** (`lexdb_parse` 88, `lexdb_plan` 74, `lexdb_exec` 62, `lexdb_bind` 39, `lexdb_mview` 24, `lexdb_recur` 17, `lexdb_sql` 13, `lexdb_assert` 11, ...).
+- **Hand-written metadata codecs (`enc*`/`dec*`):** **62 functions / 1,483 LOC** (`lexdb_catalog` 613, `lexdb_mview` 503, `lexdb_skip` 302, ...).
+- **Dead / test-only functions:** 15 unused private fns (99 LOC), 39 zero-caller `pub` fns (448 LOC), 51 test-only `pub` fns (385 LOC).
+
+---
+
+## 2. The 8 Missing Abstraction Layers (Target: 25%–33% LOC Reduction)
+
+Incremental deduplication alone yields ~11k–15k LOC (~6–8%). Reaching **25%+ (~51,000+ LOC)** while retaining 100% of performance and functionality requires introducing **8 missing architectural abstractions**:
+
+| # | Missing Abstraction Layer | Current Footprint | Conservative Savings | Aggressive Savings | Perf Impact |
+|---|---|---:|---:|---:|---|
+| 1 | **Composable Morsel-Driven Operator Pipeline** (`Source -> Operator* -> Sink`; kills `lexdb_query` twin, Engines A/B/C copies, `joinFromW` explosion, `lexdb_ht` clones, R9 row engine) | ~55,900 LOC | 14,000 LOC | 18,000 LOC | Neutral to **faster** (smaller hot `.text`, better L1i/iTLB) |
+| 2 | **Single Typed `BX` Expression IR + `walkExpr`/`mapExpr` + Shared Predicate/Interval Algebra** (kills 375 AST walkers, 4 eval engines, 3 implication engines) | ~22,000 LOC | 6,000 LOC | 8,500 LOC | Neutral to **faster** |
+| 3 | **True Relational Algebra IR (`RelPlan`) + Neumann-Kemper General Unnesting** (replaces 5 ad-hoc unnest passes totaling 2,911 LOC + AST/SQL rewriters in MView/Graph/Assert) | ~23,000 LOC | 6,500 LOC | 8,000 LOC | Neutral to **faster** |
+| 4 | **Unified Procedural IR & VM (`ProcIR`)** (replaces 4 separate PL/SQL, T-SQL, PL/pgSQL, OraTrig lexers/parsers/interpreters) | ~18,350 LOC | 7,000 LOC | 9,000 LOC | **Faster** procedural execution; 0 SQL impact |
+| 5 | **Unified `TreeReader`/`PageView` Seam + Single Row Encoding + L1 Block-Unpack SIMD Codecs** (unifies Live/Snap/Follower/Sampler readers, drops legacy row formats & 5× bit-width loops) | ~36,100 LOC | 6,500 LOC | 9,000 LOC | Neutral (L1 block unpack matches AVX2) |
+| 6 | **SQL-Defined / Declarative System Catalogs + Derived `Serialize`/`Deserialize`** (replaces imperative `viewRows` + 1.5k LOC hand-written codecs) | ~12,000 LOC | 4,500 LOC | 6,000 LOC | 0 OLTP/OLAP impact; **-400 KB `.text`** |
+| 7 | **Table-Driven Parser Combinators & Dialect Sugar Tables** (shrinks `lexdb_parse` 15k + `lexdb_tsqlparse` 1.5k) | ~16,560 LOC | 4,000 LOC | 5,500 LOC | Neutral |
+| 8 | **Signature-Driven Function Registry (`FnRegistry`) & Alias Desugaring** (shrinks `lexdb_lib` 333 fns + `orafn`/`tsqlfn`/`func`/`newfn`) | ~15,000 LOC | 2,500 LOC | 3,500 LOC | Neutral |
+| **Total** | **204,558 LOC → ~137k–153.5k LOC** | **204,558 LOC** | **51,000 LOC (24.9%)** | **67,500 LOC (33.0%)** | **100% functionality & perf retained** |
+
+Combined with the `lxlc` out-of-loop `memInline`/`pushInline`/`addByteInline` + cold-inlining improvements (-2.0–3.0 MB), total binary `.text` drops from **14.1 MB → ~7.5–8.5 MB (-40% to -47%)**.
+
+---
+
+## 3. Phase 1 Detailed Design: Composable Morsel-Driven Operator Pipeline
+
+### 3.1 Core Principle & Constraints
+
+1. **Worker Cell purity (`lexdb_workers` / `lexdb_worker_ops`):** Worker Cells must remain global-free (no `Store`, no `Txn`, no `Shared` pools, no `DICTS` global cache) and transfer bulk data via `cell.ArenaStr`, `cell.ArenaBuf`, and `cell.FrozenBuf`.
+2. **Import layer rules (`lexell/tests/lexdb/imports.py`):**
+   - `lexdb_query` sits below `lexdb_worker_ops`, `lexdb_agg_arena`, and `lexdb_pipe`.
+   - `lexdb_pipe` sits below `lexdb_exec` and `lexdb_setop` only; it never reads `Txn.sql` or `lexdb_store` beyond `Store`/`Txn`.
+3. **Zero-allocation composition:** Use Lexell's borrowed stack closures (`&fn(...)`) for operator/sink callbacks (`onLeaf`, `onChunk`, `JoinSink`). Never allocate per-row or per-batch closures on the heap (`box fn`).
+4. **Preserve every fast path:**
+   - Direct zero-decode columnar aggregations (`directCountOnly`, `directStrLen`, `directIntAgg`)
+   - Two-step lazy decoding (`lz.bf` -> `bTrue` -> `lz.br`) + leaf kernels (`lz.kern`, `lz.rtKern`) + raw LIKE filters (`lz.raw`)
+   - Push-down hash pre-filtering (`pushCol` / `PushH` dense, `fastCnt`, `fastMap`, `SecureMap`)
+   - Arena-backed Engine B parallel aggregation (`parAggArena` + `lexdb_agg_arena`)
+   - Weighted count-only joins (`joinFromW`) & point-select single-row pipeline (`runPipe` / `runPointJ`)
+
+### 3.2 Incremental Slice Plan
+
+#### Slice M1 — Unified Pure Morsel Leaf Scanner (`lexdb_query.scanMorsel`) + `lexdb_rows.colsPick` Unification
+- **Target files:** `lexell/cmd/lexdb_rows.lxl`, `lexell/cmd/lexdb_query.lxl`
+- **Design:**
+  1. **`lexdb_rows.lxl`:** Merge `colsPick` (184 LOC) and `colsPickPure` (172 LOC) into one `colsPickIn(s: &str, dir: &[]int, from: int, qs: &[]int, rs: &[]int, all: bool, r0: int, ps: &[]int, b: mut &Batch, bp: &Projection, usePool: bool)`. Keep `colsPick` (`usePool = true`) and `colsPickPure` (`usePool = false`) as 1-line public wrappers so no callers break.
+  2. **`lexdb_query.lxl`:** Extract two composable pure primitives:
+     - `filterPushHash(b: &Batch, ch: []int, pushCol: int, ph: &PushH, hasCut: bool, pushed: mut &int, cut: mut &int): []int` — single implementation of dense/fastCnt/fastMap/SecureMap runtime hash pre-filtering (replaces the verbatim 55-line copies inside `parReadWorker` and `parAggJoinWorker`).
+     - `scanMorsel(slab: &str, leaves: &[]ParLeaf, lo: int, hi: int, bp: &BPlan, lz: &Lazy, rw: &[]lexdb_rows.FixedLay, conds: &[]BNode, pushCol: int, ph: &PushH, hasCut: bool, needPl: &[]bool, maxPl: int, allowSkipApart: bool, stats: mut &MorselStats, onDirectLeaf: &fn(&str, &[]int, &ParLeaf): int, onChunk: &fn(mut &Batch, &[]int): Result[bool, DbErr]): Result[bool, DbErr]`
+       - Owns ONE reusable `Batch`, ONE `dir: []int`, ONE `idx: []int`, and handles ALL leaf kinds (`PL_ANY` row-format leaves, columnar `C_ANY` leaves with `onDirectLeaf` hook, raw LIKE pre-filter, `lz.kern`/`lz.rtKern` leaf kernels, two-step lazy decode `lz.bf`/`lz.br`, `bTruePure` narrowing, `filterPushHash`, and `BROWS` batching + `resetBatchInPlace`).
+       - `onDirectLeaf` returns `0` (not handled -> decode normally), `1` (leaf consumed directly by fast agg -> skip decode), `2` (bail).
+     - Rewrite `parReadWorker`, `parAggWorker`, and `parAggJoinWorker` as thin sinks plugged into `scanMorsel`!
+  - **Expected savings:** ~700–900 LOC deleted, ~30–50 KB `.text`.
+
+#### Slice M2 — Eliminate `lexdb_pipe` ↔ `lexdb_query` Type & Pure-Kernel Duplication
+- **Target files:** `lexell/cmd/lexdb_query.lxl`, `lexell/cmd/lexdb_pipe.lxl`
+- **Design:**
+  1. Reuse `lexdb_query.Lazy`, `lexdb_query.PushH`, `lexdb_query.ParLeaf`, `lexdb_query.filterPushHash` directly in `lexdb_pipe` (deleting `workerLazy`, `workerPushH`, and duplicate `PushH`/`Lazy` structs + push-filter blocks in `readRows`).
+  2. In `lexdb_pipe.BNode`, embed `Pure(lexdb_query.BNode)` (or split into `Pure` + the 8 non-pure variants `Gen`, `InGen`, `JsonContains`, `JsonObj`, `ReReplace`, `TextInt`, `TsMicros`, `TzPart`), delegating `bEval`, `bTrue`, `bKeyEnc`, `bAccum`, `bAccVal`, `bAccVar`, `bAccDec` straight to `lexdb_query`'s pure implementations. Delete `workerNode`, `workerNodes`, `workerOpt`, `canParBNode` (becomes a 1-line check), and ~1,000+ LOC of duplicated kernel code in `lexdb_pipe`.
+  - **Expected savings:** ~1,200–1,600 LOC deleted, ~60–90 KB `.text`.
+
+#### Slice M3 — Unified Aggregation Core (`AggCore`) & Generic Parallel Morsel Driver
+- **Target files:** `lexell/cmd/lexdb_query.lxl`, `lexell/cmd/lexdb_pipe.lxl`, `lexell/cmd/lexdb_agg_arena.lxl`
+- **Design:**
+  1. Share the core hash-table + accumulator arrays (`AggCore`) between `lexdb_pipe.AggSt` and `lexdb_query.ParAggState`, unifying `AggSt.eat`/`accum` with `parAggEat`/`parAggAccum` and `mergeGroupAccs` with `parMergeGroupAccsPure`.
+  2. Extract a single parallel morsel driver in `lexdb_pipe` (`runMorselWave`, `drainApartRows`, `emitParPartitions`) shared by `parReadTable`, `parAggBatches`, `parAggArena`, and `parAggJoin`.
+  - **Expected savings:** ~1,200–1,600 LOC deleted, ~80–120 KB `.text`.
+
+#### Slice M4 — Unified Join Probe Engine (`JoinSink`) + `lexdb_ht` Deduplication
+- **Target files:** `lexell/cmd/lexdb_query.lxl`, `lexell/cmd/lexdb_pipe.lxl`, `lexell/cmd/lexdb_ht.lxl`
+- **Design:**
+  1. Unify `lexdb_pipe.joinFrom`/`joinTail` and `lexdb_query.parJoinFrom`/`parJoinTail` into one pure probe loop over a `&fn` `JoinSink`.
+  2. Factor `joinFromW` (879 LOC) via shared probe/weight-update helpers without losing dense/hash inner-loop speed.
+  3. Deduplicate `lexdb_ht.lxl` (2,840 LOC → ~1,500 LOC): unify `FastIntCount`/`FastIntMap` and `FastInt2Count`/`FastInt2Map`/`FastInt2Set`, extract `Bloom64` and shared 256-bucket promotion scaffolding.
+  - **Expected savings:** ~2,200–2,800 LOC deleted, ~90–130 KB `.text`.
+
+#### Slice M5 — Close R9 Blockers & Retire Legacy Row Engine in `lexdb_exec.lxl`
+- **Target files:** `lexell/cmd/lexdb_exec.lxl`, `lexell/cmd/lexdb_plan.lxl`, `lexell/cmd/lexdb_pipe.lxl`
+- **Design:** Finish remaining census shapes (correlated subquery in output/ORDER BY, 9.9 hashed probe, unbindable exprs), introduce `SET lexdb_vector = off` oracle for tests, and delete `runQuery`/`runLevel`/`materialize`/`batchLevel`/`winValues`/`winBatch`/`addToGroup`/`sortOutRows`/`eachRowBIn`.
+  - **Expected savings:** ~3,000–3,500 LOC deleted, ~250–350 KB `.text`.
+
+---
+
+## 4. Tiered Correctness & Performance Verification Strategy
+
+Because performance is critical and running the entire 484-test suite + every benchmark on every edit would be too slow, we use a **3-tier gate** matched to each slice's blast radius:
+
+### Tier 1 — Per-Slice Fast Gate (run after EVERY slice, ~1–2 min)
+1. **Architecture & leak-checked targeted correctness:**
+   - `python3 lexell/tests/lexdb/imports.py` (exact module layer check)
+   - `flock -s ~/tpch/.bench.lock env LXL_NOCACHE=1 python3 lexell/tests/lexdb.py --compiler /home/chris/Work/lexell/lexell/compiler/out/lxlc -j 4 <slice-filters>`
+     - **M1 filters:** `cols_codec exec_cols exec_cols_diff exec_colsfill exec_batch exec_batchexpr exec_batchjoin exec_batchdec exec_aggpipe exec_two_level_agg exec_paragg_error exec_join exec_rightjoin exec_pipe exec_r8`
+     - **M2 filters:** M1 + `exec_jsoncols exec_pctbatch exec_batchsort exec_batchindex exec_batchdml exec_subbatch exec_winpipe exec_r4 exec_r4b`
+     - **M3 filters:** M1 + `exec_agg exec_aggorder exec_aggsets exec_hashagg exec_unnest_agg exec_winagg`
+     - **M4 filters:** M1 + `exec_fulljoin exec_semijoin exec_joincost exec_joinorder exec_joinrange exec_joinusing exec_joinwrite exec_dmljoin tds_r4 tns_r4`
+2. **Code-size measurement:**
+   - `wc -l` delta on modified files + `lexdb` native `-O` `.text` byte size via `size`.
+3. **Performance A/B (exclusive lock `flock ~/tpch/.bench.lock`, pinned CPUs 0–3, fixed clock `TPCH_BOOST=off` / `CB_BOOST=off`):**
+   - **TPC-H SF1** (`TPCH_ONLY=lexdb TPCH_REF=/home/chris/tpch/out-baseline-1744ef99 lexell/bench/tpch/run.sh BIN ~/tpch 1 1` — verifies all 22 checksums + wall/CPU times across Engine A/B/C: `q1`, `q3`, `q5`, `q6`, `q9`, `q13`, `q18`, `q19`, `q21`).
+   - **ClickBench 1M targeted queries** (`CB_ONLY=lexdb CB_QUERIES=0,1,5,18,20,21,28,32,33,39 lexell/bench/clickbench/run.sh BIN ~/clickbench-1m 1000000 1` — exercises `directCountOnly`, `directStrLen`, `directIntAgg`, `parAggArena`, `parAggBatches`, raw LIKE, `TwoLevelArena`, `CondText`, `StrLen`).
+   - **OLTP point-select instruction count** (`perf stat -e instructions:u` with `LXL_HASH_SEED=1`, required for M2, M4, M5 whenever `lexdb_pipe` / `lexdb_exec` hot path is touched; zero regression allowed).
+
+### Tier 2 — Milestone Gate (after M2 and M4, ~4–6 min)
+- Multi-run interleaved A/B (3 runs each, base binary vs branch binary) on TPC-H SF1 (all 22) + ClickBench 1M (key queries) + OLTP point select & update `perf stat`.
+- Broad `lexdb.py` filter across all `exec_*`, `cols_*`, `wire_*`, plus representative `tds_*` and `tns_*` pipeline tests.
+
+### Tier 3 — Phase Completion Gate (after M5 / before merge to `main`)
+- Full `lexell/tests/lexdb.py` (all 484 tests) + `lexell/tools/gate.sh quick`.
+- Full TPC-H SF1 (3 runs) + full ClickBench 1M (43 queries) + OLTP point-select/update A/B vs `main` baseline.
+
+---
+
+## 5. Progress Log (branch `analysis/lexdb-codesize`)
+
+| Slice | Baseline → After LOC | `.text` Delta | Correctness Gate | Perf Gate (TPC-H SF1 / ClickBench / OLTP) |
+|---|---:|---:|---|---|
+| Baseline (`a25edad8`) | 204,558 LOC | 14,097,192 B | — | *(to be captured before M1)* |
