@@ -5,7 +5,8 @@ A team-2 tenant (ServiceCtx.teamId = 2, SVC_ISO_NET) tries destinations that
 `netpol.decide` must refuse, over IPv4 and IPv6, TCP and UDP, from its main thread
 and from threads on other cores (own socket, and a socket owned by the main
 thread's core). Allowed destinations, and the same ports from a process that is no
-tenant, must still work.
+tenant, must still work, also from a thread that takes a dead tenant thread's slot.
+A tenant that exits while its threads wait on refused calls must get nothing through.
 Each case prints `CASE <name> want=<errno> got=<errno>`; any mismatch fails the test.
 """
 
@@ -34,6 +35,7 @@ PROBE_C = r"""
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -41,6 +43,7 @@ PROBE_C = r"""
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #define NR_DROP_CAPS   @DROP_CAPS@
@@ -218,6 +221,113 @@ static int system_cases(void) {
     return rc;
 }
 
+static int become_team2(uint32_t svc);
+
+/* eight threads alive at once, so each has a slot of its own and most are on other cores */
+static int started, reuse_errno;
+static void *tenant_blocker(void *arg) {
+    (void)arg;
+    __atomic_add_fetch(&started, 1, __ATOMIC_ACQ_REL);
+    for (;;) pause();
+    return NULL;
+}
+static void *system_in_reused_slot(void *arg) {
+    (void)arg;
+    __atomic_add_fetch(&started, 1, __ATOMIC_ACQ_REL);
+    while (__atomic_load_n(&started, __ATOMIC_ACQUIRE) < 8) sched_yield();
+    /* a send, not a connect: its errno is the policy verdict, whatever listens */
+    int fd = udp_socket(AF_INET);
+    int e = sendto_fd(fd, AF_INET, "127.0.0.1", 9441);
+    close(fd);
+    printf("INFO reused slot thread cpu=%d errno=%d\n", cpu(), e);
+    if (e) __atomic_store_n(&reuse_errno, e, __ATOMIC_RELEASE);
+    return NULL;
+}
+static int slot_reuse(void) {
+    pid_t p = fork();
+    if (p == 0) {
+        if (become_team2(7)) _exit(SETUP_FAILED);
+        pthread_t t[8];
+        for (int i = 0; i < 8; i++) if (pthread_create(&t[i], NULL, tenant_blocker, NULL)) _exit(SETUP_FAILED);
+        while (__atomic_load_n(&started, __ATOMIC_ACQUIRE) < 8) sched_yield();
+        _exit(0); /* exit_group: the threads die where they are */
+    }
+    int st = 0; waitpid(p, &st, 0);
+    if (!WIFEXITED(st) || WEXITSTATUS(st)) { printf("SETUP blockers status=%d\n", st); return 3; }
+    pthread_t t[8];
+    for (int i = 0; i < 8; i++) if (pthread_create(&t[i], NULL, system_in_reused_slot, NULL)) return 3;
+    for (int i = 0; i < 8; i++) pthread_join(t[i], NULL);
+    report("system-threads-in-dead-tenant-slots", 0, reuse_errno);
+    return 0;
+}
+
+/* A tenant calls exit_group while its other threads wait for this core to run their
+ * refused calls on another: the call of a dying thread must not be judged as the system's. */
+#define RACERS 6
+static int r_tcp[RACERS + 1][2], r_udp[RACERS + 1];
+static int racing, exiter;
+static unsigned exit_delay_us;
+
+static uint64_t now_us(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000 + t.tv_nsec / 1000;
+}
+static void race(int i) {
+    __atomic_add_fetch(&racing, 1, __ATOMIC_ACQ_REL);
+    if (i == exiter) {
+        while (__atomic_load_n(&racing, __ATOMIC_ACQUIRE) <= RACERS) sched_yield();
+        uint64_t end = now_us() + exit_delay_us;
+        while (now_us() < end) {}
+        _exit(0);
+    }
+    for (;;) {
+        conn4_fd(r_tcp[i][0], "127.0.0.1", 9442);
+        sendto_fd(r_udp[i], AF_INET, "127.0.0.1", 9441);
+        conn4_fd(r_tcp[i][1], "100.64.0.10", 8080);
+        sendto_fd(r_udp[i], AF_INET, "100.64.0.10", 8080);
+    }
+}
+static void *racer(void *arg) { race((int)(intptr_t)arg); return NULL; }
+
+static int lfd[3];
+static int drain(void) {
+    int n = 0, fd;
+    char b[8];
+    for (int i = 0; i < 3; i++) while ((fd = accept(lfd[i], NULL, NULL)) >= 0) { close(fd); n++; }
+    while (recv(gossip_rx, b, sizeof b, MSG_DONTWAIT) > 0) n++;
+    while (recv(vip_rx, b, sizeof b, MSG_DONTWAIT) > 0) n++;
+    return n;
+}
+static int exit_race(void) {
+    for (int i = 0; i < 3; i++) fcntl(lfd[i], F_SETFL, O_NONBLOCK);
+    drain();
+    uint64_t end = now_us() + 12000000;
+    int rounds = 0;
+    for (; rounds < 600 && now_us() < end; rounds++) {
+        exit_delay_us = rounds * 137 % 3000;
+        pid_t p = fork();
+        if (p == 0) {
+            if (become_team2(7)) _exit(SETUP_FAILED);
+            for (int i = 0; i <= RACERS; i++) {
+                r_tcp[i][0] = tcp_socket(AF_INET); r_tcp[i][1] = tcp_socket(AF_INET);
+                r_udp[i] = udp_socket(AF_INET);
+            }
+            /* the main thread and a worker take turns to be the one that exits */
+            exiter = rounds % 2 ? RACERS : 0;
+            pthread_t t;
+            for (int i = 0; i < RACERS; i++) if (pthread_create(&t, NULL, racer, (void *)(intptr_t)i)) _exit(SETUP_FAILED);
+            race(RACERS);
+        }
+        int st = 0; waitpid(p, &st, 0);
+        if (!WIFEXITED(st) || WEXITSTATUS(st)) { printf("SETUP race round %d status=%d\n", rounds, st); return 3; }
+    }
+    usleep(200000);
+    printf("INFO exit race rounds=%d\n", rounds);
+    report("exit-race-nothing-arrived", 0, drain());
+    return 0;
+}
+
 static int listen_on(int fam, int port) {
     int fd = socket(fam, SOCK_STREAM, 0), rc;
     if (fam == AF_INET) {
@@ -288,9 +398,9 @@ static int tenant(void) {
 
 int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
-    listen_on(AF_INET, 9442);
-    listen_on(AF_INET6, 9440);
-    listen_on(AF_INET6, 30007);
+    lfd[0] = listen_on(AF_INET, 9442);
+    lfd[1] = listen_on(AF_INET6, 9440);
+    lfd[2] = listen_on(AF_INET6, 30007);
     gossip_rx = udp_socket(AF_INET);
     struct sockaddr_in ua = { .sin_family = AF_INET, .sin_port = htons(9441) };
     if (bind(gossip_rx, (void *)&ua, sizeof ua)) { printf("SETUP bind 9441 errno=%d\n", errno); return 3; }
@@ -318,6 +428,7 @@ int main(void) {
     }
     char b[8]; int n = recv(gossip_rx, b, sizeof b, MSG_DONTWAIT);
     report("gossip-got-nothing-from-tenant", 0, n > 0 ? n : 0);
+    if (slot_reuse() || exit_race()) return 3;
     printf("PROBE_DONE mismatches=%d\n", bad);
     return 0;
 }
@@ -356,7 +467,7 @@ def main() -> int:
             e2e.QEMU, "-enable-kvm", "-cpu", "host", "-smp", "4", "-m", "512M", "-serial", "stdio",
             "-no-reboot", "-display", "none", "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
             "-netdev", "user,id=n0", "-device", "virtio-net-pci,netdev=n0,disable-legacy=on",
-            "-cdrom", str(iso)], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+            "-cdrom", str(iso)], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=90)
         log = res.stdout.replace("\r", "")
         for line in log.splitlines():
             if line.startswith(("CASE ", "INFO ", "SETUP ", "PROBE_DONE")):
