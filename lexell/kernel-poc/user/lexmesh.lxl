@@ -7,7 +7,9 @@
 
 import "binary"
 import "collections"
+import "crypto_hybrid" as hyb
 import "crypto_sym" as sym
+import "strings"
 
 pub const HEADER: int     = 16
 pub const TAG: int        = 16
@@ -17,13 +19,14 @@ const MAGIC: int          = 0x4c58
 const WINDOW: int         = 2048
 const WORDS: int          = WINDOW / 64
 const KEEP_OLD_MS: int    = 30000
-const MAX_RECV: int       = 4
+const MAX_RECV: int       = 8
 pub const REKEY_AFTER: int = 1 << 40        // packets with one key
 
 type SendKey = record {
     gcm: sym.AesGcm
     id: int
     used: int
+    told: bool                  // that it is worn: takeWorn
 }
 
 type RecvKey = record {
@@ -32,6 +35,7 @@ type RecvKey = record {
     top: int                    // the highest counter seen
     seen: []u64                 // bit n % WINDOW: counter n, of the last WINDOW
     until: int                  // ms, 0 while in use
+    inUse: bool                 // the sender is known to seal with it
 }
 
 pub type Peer = record {
@@ -48,6 +52,7 @@ pub type Mesh = record {
     pub noKey: int
     pub forged: int
     pub replayed: int
+    pub rekeyAfter: int         // REKEY_AFTER, smaller only in a test
     nonce: []byte
     aad: []byte
     tag: []byte
@@ -55,7 +60,7 @@ pub type Mesh = record {
 
 pub fn newMesh(ip: int): Mesh {
     return Mesh{
-        ip: ip, peers: [], sealed: 0, opened: 0, noKey: 0, forged: 0, replayed: 0,
+        ip: ip, peers: [], sealed: 0, opened: 0, noKey: 0, forged: 0, replayed: 0, rekeyAfter: REKEY_AFTER,
         nonce: array(12, byte(0)), aad: array(HEADER + 8, byte(0)), tag: array(TAG, byte(0))
     }
 }
@@ -72,24 +77,43 @@ fn (m: mut &Mesh) ensure(ip: int): int {
     return len(m.peers) - 1
 }
 
+// The key that the sender is known to use: the newest it has sealed with, or said that
+// it holds. -1 before there is one.
+fn liveAt(p: &Peer): int {
+    var at = -1
+    for i in 0..len(p.recv) { if p.recv[i].inUse { at = i } }
+    return at
+}
+
 // A key to open packets from this node, under a number that we chose. Those before it
-// stay for a while: packets sealed with them are still on the way.
-pub fn (m: mut &Mesh) addRecvKey(ip: int, id: int, key: &[byte], nowMs: int): Result[Unit, str] {
+// stay until the sender is known to have left them (expire): an exchange that does not
+// come to its end must not cost the key in use, nor is that one given up to make room.
+pub fn (m: mut &Mesh) addRecvKey(ip: int, id: int, key: &[byte]): Result[Unit, str] {
     let gcm = try sym.newAesGcm(key)
     let at = m.ensure(ip)
-    for i in 0..len(m.peers[at].recv) {
-        if m.peers[at].recv[i].until == 0 { m.peers[at].recv[i].until = nowMs + KEEP_OLD_MS }
+    if len(m.peers[at].recv) >= MAX_RECV {
+        let old = if liveAt(&m.peers[at]) == 0 { 1 } else { 0 }
+        let _ = collections.removeAt(mut &m.peers[at].recv, old)
     }
-    if len(m.peers[at].recv) >= MAX_RECV { let _ = collections.removeAt(mut &m.peers[at].recv, 0) }
-    append(mut &m.peers[at].recv, RecvKey{gcm: gcm, id: id, top: 0, seen: array(WORDS, u64(0)), until: 0})
+    append(mut &m.peers[at].recv, RecvKey{gcm: gcm, id: id, top: 0, seen: array(WORDS, u64(0)), until: 0, inUse: false})
     return Ok(Unit{})
+}
+
+// The sender holds the key with this number and seals with it from now on.
+pub fn (m: mut &Mesh) recvKeyInUse(ip: int, id: int): bool {
+    let at = m.find(ip)
+    if at < 0 { return false }
+    for i in 0..len(m.peers[at].recv) {
+        if m.peers[at].recv[i].id == id { m.peers[at].recv[i].inUse = true; return true }
+    }
+    return false
 }
 
 // The key to seal packets to this node with, once that node has said that it holds it.
 pub fn (m: mut &Mesh) setSendKey(ip: int, id: int, key: &[byte]): Result[Unit, str] {
     let gcm = try sym.newAesGcm(key)
     let at = m.ensure(ip)
-    m.peers[at].send = [SendKey{gcm: gcm, id: id, used: 0}]
+    m.peers[at].send = [SendKey{gcm: gcm, id: id, used: 0, told: false}]
     return Ok(Unit{})
 }
 
@@ -98,9 +122,12 @@ pub fn (m: mut &Mesh) removePeer(ip: int) {
     if at >= 0 { let _ = collections.removeAt(mut &m.peers, at) }
 }
 
-// Forgets old keys whose time is up.
+// Gives the keys that the sender has left their last KEEP_OLD_MS, and forgets those whose
+// time is up.
 pub fn (m: mut &Mesh) expire(nowMs: int) {
     for p in 0..len(m.peers) {
+        let live = liveAt(&m.peers[p])
+        for i in 0..live { if m.peers[p].recv[i].until == 0 { m.peers[p].recv[i].until = nowMs + KEEP_OLD_MS } }
         var i = 0
         while i < len(m.peers[p].recv) {
             let until = m.peers[p].recv[i].until
@@ -120,7 +147,7 @@ fn setNonceAndAad(m: mut &Mesh, src: int, dst: int, header: &[byte], counter: in
 // there is no key for it.
 pub fn (m: mut &Mesh) seal(dst: int, inner: &[byte], n: int, out: mut &[]byte): int {
     let at = m.find(dst)
-    if at < 0 || len(m.peers[at].send) == 0 || m.peers[at].send[0].used >= 2 * REKEY_AFTER || n <= 0 || n > MAX_INNER {
+    if at < 0 || len(m.peers[at].send) == 0 || m.peers[at].send[0].used >= 2 * m.rekeyAfter || n <= 0 || n > MAX_INNER {
         m.noKey += 1
         return 0
     }
@@ -161,6 +188,7 @@ pub fn (m: mut &Mesh) open(src: int, packet: &[byte], n: int, out: mut &[]byte):
     }
     // Only now: a forged packet must not use up a counter.
     markSeen(mut &m.peers[at].recv[k], counter)
+    m.peers[at].recv[k].inUse = true
     m.opened += 1
     return inner
 }
@@ -188,8 +216,38 @@ fn markSeen(k: mut &RecvKey, n: int) {
     k.seen[b / 64] = k.seen[b / 64] | (u64(1) << (b % 64))
 }
 
-// Is there a key for this node that should be replaced soon?
-pub fn (m: &Mesh) worn(ip: int): bool {
-    let at = m.find(ip)
-    return at >= 0 && len(m.peers[at].send) > 0 && m.peers[at].send[0].used >= REKEY_AFTER
+// A node whose key has sealed so much that it should be replaced, once for each key;
+// 0 for none.
+pub fn (m: mut &Mesh) takeWorn(): int {
+    for p in 0..len(m.peers) {
+        if len(m.peers[p].send) > 0 && !m.peers[p].send[0].told && m.peers[p].send[0].used >= m.rekeyAfter {
+            m.peers[p].send[0].told = true
+            return m.peers[p].ip
+        }
+    }
+    return 0
+}
+
+// One line of lexplex's to the sealing process:
+//     recv <ip> <key number> <key>    a key to open packets from that node
+//     send <ip> <key number> <key>    the key to seal packets to it
+//     live <ip> <key number>          that node holds our receive key with this number
+//     drop <ip>
+pub fn (m: mut &Mesh) obey(line: &str): bool {
+    let w = strings.split(line, " ")
+    if len(w) < 2 { return false }
+    let ip = strings.parseIntOpt(&w[1]).unwrapOr(0)
+    if w[0] == "drop" { m.removePeer(ip); return true }
+    if len(w) < 3 { return false }
+    let id = strings.parseIntOpt(&w[2]).unwrapOr(0)
+    if w[0] == "live" { return m.recvKeyInUse(ip, id) }
+    if len(w) != 4 { return false }
+    match hyb.decodeHex(&w[3]) {
+        Ok(key) {
+            if len(key) != 32 { return false }
+            if w[0] == "recv" { return m.addRecvKey(ip, id, &key).isOk() }
+            return w[0] == "send" && m.setSendKey(ip, id, &key).isOk()
+        }
+        Err(_) { return false }
+    }
 }

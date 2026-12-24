@@ -27,6 +27,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import urllib.request
 
 TESTS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(TESTS_DIR))
@@ -4728,6 +4729,416 @@ int main(int argc, char **argv) {
     )
 
 
+# ---- Gate 63: sealing between nodes, driven by LexPlex ------------------------
+
+GATE63_OLD = "947e10dd"  # the last commit whose lexplex and kernel do not seal
+GATE63_MARK = b"SeCrEt-0123456789"
+GATE63_IPS = ["10.42.0.11", "10.42.0.12", "10.42.0.13"]
+
+
+class Gate63Switch(L2VirtualSwitch):
+    """The virtual switch, watching what goes from node to node. `sealed` holds the pairs
+    that must not show anything by now; `block_keys` loses what is sent for new keys."""
+
+    def __init__(self) -> None:
+        self.sealed: set[frozenset[int]] = set()
+        self.block_keys = False
+        self.shown: list[str] = []          # what must not have been seen
+        self.clear: dict[frozenset[int], int] = {}
+        self.sealed_frames: dict[frozenset[int], int] = {}
+        self.key_ids: dict[tuple[int, int], set[bytes]] = {}
+        super().__init__()
+
+    def _forward_frame(self, src_sock: socket.socket, frame: bytes) -> None:
+        if self._watch(frame):
+            super()._forward_frame(src_sock, frame)
+
+    def _watch(self, f: bytes) -> bool:
+        macs = [mac_str_to_bytes(m) for m in NODE_MACS[:3]]
+        if len(f) < 34 or f[6:12] not in macs:
+            return True
+        src = macs.index(f[6:12])
+        dst = macs.index(f[0:6]) if f[0:6] in macs else None
+        if dst is None:
+            if f[0:6] == b"\xff" * 6 and self.sealed and GATE63_MARK in f:
+                self.shown.append(f"a service's bytes to everybody from node {src}")
+            return True
+        pair = frozenset((src, dst))
+        marked = any(GATE63_MARK[i:] + GATE63_MARK[:i] in f for i in range(len(GATE63_MARK)))
+        if pair in self.sealed and marked:
+            at = 14 + (f[14] & 15) * 4
+            self.shown.append(f"a service's bytes from node {src} to node {dst}: ethertype {f[12:14].hex()}, protocol {f[23]}, "
+                              f"ports {struct.unpack('!HH', f[at:at + 4])}, {len(f)} bytes")
+        if f[12:14] != b"\x08\x00" or f[23] not in (6, 17):
+            return True
+        l4 = f[14 + (f[14] & 15) * 4:]
+        sport, dport = struct.unpack("!HH", l4[:4])
+        if f[23] == 17 and sport == dport == 9445 and l4[8:11] == b"\x4c\x58\x02":
+            self.sealed_frames[pair] = self.sealed_frames.get(pair, 0) + 1
+            self.key_ids.setdefault((src, dst), set()).add(bytes(l4[12:16]))
+        elif 9440 <= dport <= 9444 or (f[23] == 6 and 9440 <= sport <= 9444):
+            if self.block_keys and 9444 in (sport, dport) and f[23] == 6:
+                return False
+        else:
+            self.clear[pair] = self.clear.get(pair, 0) + 1
+            if pair in self.sealed:
+                self.shown.append(f"in clear from node {src} to node {dst}: protocol {f[23]}, ports {sport} {dport}")
+        return True
+
+
+def _gate63_old_build(out: Path) -> tuple[Path, Path]:
+    """Kernel and lexplex of the last version that does not seal."""
+    tree = out / "old_tree"
+    tree.mkdir(parents=True)
+    tar = out / "old.tar"
+    e2e.run_checked(["git", "-C", str(e2e.REPO_ROOT), "archive", "-o", str(tar), GATE63_OLD, "lexell"])
+    e2e.run_checked(["tar", "-xf", str(tar), "-C", str(tree)])
+    kdir = out / "old_kernel"
+    env = {"BUILD_DIR": str(kdir), "LEXELLC": str(e2e.LXLC), "LXL_LIB": str(tree / "lexell" / "lib")}
+    e2e.run_checked(["bash", str(tree / "lexell" / "kernel-poc" / "scripts" / "build_and_run_qemu.sh"), "--link-only"], env=env, timeout=300)
+    lexplex = out / "old_lexplex"
+    e2e.run_checked([str(e2e.LXLC), str(tree / "lexell" / "kernel-poc" / "user" / "lexplex.lxl"), "-O", "-o", str(lexplex)], env=env, timeout=300)
+    return kdir / "iso_root" / "boot" / "kernel.elf", lexplex
+
+
+def run_gate_63(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 63] 3-VM LexPlex cluster: sealed traffic between nodes, keys and list from LexPlex...")
+    t_gate = time.monotonic()
+    gate = tmpdir / "gate63_mesh"
+    gate.mkdir(parents=True, exist_ok=True)
+    lexplex_bin, _ = compile_lexplex_bins(gate / "bins")
+    lexctl = e2e._compile_cached_lxl_bin(
+        e2e.REPO_ROOT / "lexell" / "cmd" / "lexctl.lxl", "lexctl", gate / "lexctl",
+        [e2e.REPO_ROOT / "lexell" / "cmd" / "lexctl.lxl", e2e.REPO_ROOT / "lexell" / "lib" / "crypto_hybrid.lxl", e2e.LXLC],
+    )
+    old_kernel, old_lexplex = _gate63_old_build(gate)
+    new_kernel = kbuild / "iso_root" / "boot" / "kernel.elf"
+    tools = {}
+    for name in ("gate47_init", "gate63_app", "gate63_agent"):
+        tools[name] = gate / f"{name}.elf"
+        e2e.run_checked([e2e.MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+                         str(e2e.KERNEL_POC / "userspace" / f"{name}.c"), "-o", str(tools[name])])
+
+    keys = gate / "keys"
+    e2e.run_checked([str(lexctl), "admin", "keygen", "--nodes", "3", "--base-ip", GATE63_IPS[0], "--out", str(keys)])
+    e2e.run_checked([str(lexctl), "admin", "keygen", "--team", "dev", "--out", str(keys)])
+
+    sw = Gate63Switch()
+    socks = [socket.socket() for _ in range(9)]
+    for s in socks:
+        s.bind(("127.0.0.1", 0))
+    fwd = [{g: socks[i * 3 + k].getsockname()[1] for k, g in enumerate((9442, 9443, 7001))} for i in range(3)]
+    for s in socks:
+        s.close()
+    procs: list[subprocess.Popen[bytes] | None] = [None, None, None]
+    gateway = None
+
+    def image(i: int, kernel: Path, lexplex: Path) -> None:
+        nd = gate / f"node{i}"
+        boot = nd / "iso_root" / "boot"
+        boot.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(kernel, boot / "kernel.elf")
+        shutil.copy2(kbuild / "iso_root" / "boot" / "lexfsd.elf", boot / "lexfsd.elf")
+        shutil.copy2(tools["gate47_init"], boot / "gate47_init.elf")
+        libs = e2e.collect_host_ldd_libs([lexplex])
+        with tarfile.open(boot / "initrd.tar", "w", format=tarfile.USTAR_FORMAT) as tf:
+            def add(name: str, data: bytes, mode: int = 0o644) -> None:
+                e2e.add_tar_bytes(tf, name, data, mode)
+            add("bin/lexplex", lexplex.read_bytes(), 0o755)
+            add("bin/gate_agent", tools["gate63_agent"].read_bytes(), 0o755)
+            add("etc/lexplex-dev", b"1\n")
+            add("etc/lexplex.conf", (keys / f"node{i}.conf").read_bytes() + b"mesh_rekey_ms=2000\n")
+            add("run/secrets/operator_root.pub", (keys / "operator_root.pub").read_bytes())
+            add("run/secrets/node_seed.key", (keys / f"node{i}_seed.key").read_bytes(), 0o600)
+            add("etc/passwd", b"root:x:0:0:root:/root:/bin/sh\n")
+            add("etc/group", b"root:x:0:\n")
+            for name, real in sorted(libs.items()):
+                if name.endswith("ld-linux-x86-64.so.2"):
+                    add("usr/lib/ld-linux-x86-64.so.2", real.read_bytes(), 0o755)
+                    e2e.add_tar_symlink(tf, "lib64/ld-linux-x86-64.so.2", "../usr/lib/ld-linux-x86-64.so.2")
+                else:
+                    add(name, real.read_bytes(), 0o755)
+        (boot / "limine.conf").write_text(
+            "timeout: 0\n\n/LexellKernel\n    protocol: limine\n    kernel_path: boot():/boot/kernel.elf\n"
+            + "".join(f"    module_path: boot():/boot/{f}\n    module_cmdline: {n}\n" for f, n in
+                      [("lexfsd.elf", "lexfsd"), ("gate47_init.elf", "gate47_init"), ("initrd.tar", "initrd")]))
+        e2e.build_limine_iso(nd / "iso_root", nd / "boot.iso")
+
+    def boot(i: int) -> None:
+        nd = gate / f"node{i}"
+        with open(nd / "console.log", "ab") as log:
+            log.write(b"\n=== boot ===\n")
+            log.flush()
+            procs[i] = subprocess.Popen(
+                [e2e.QEMU, "-enable-kvm", "-cpu", "host", "-smp", "2", "-m", "512M", "-serial", "stdio",
+                 "-no-reboot", "-display", "none", "-monitor", "none",
+                 "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+                 "-drive", f"file={nd / 'disk.img'},if=none,id=vda,format=raw",
+                 "-device", "virtio-blk-pci,drive=vda,num-queues=2,vectors=3,disable-legacy=on",
+                 "-drive", f"file={nd / f'config2_node{i}.iso'},if=none,id=vdb,format=raw,readonly=on",
+                 "-device", "virtio-blk-pci,drive=vdb,disable-legacy=on",
+                 "-netdev", f"socket,id=n0,connect=127.0.0.1:{sw.port}",
+                 "-device", f"virtio-net-pci,netdev=n0,mac={NODE_MACS[i]},disable-legacy=on",
+                 "-cdrom", str(nd / "boot.iso")],
+                stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+
+    def halt(i: int) -> None:
+        p = procs[i]
+        if p is not None and p.poll() is None:
+            p.kill()
+            p.wait()
+
+    def ctl(*args: str, ok: bool = True) -> str:
+        env = dict(os.environ, LEX_SERVER=f"{GATE63_IPS[0]}:9442",
+                   LEX_NODE_MAP=",".join(f"{i}={GATE63_IPS[i]}=127.0.0.1:{fwd[i][9442]}" for i in range(3)),
+                   LEX_TEAM="dev", LEX_TEAM_KEY=str(keys / "dev.key"), LEX_OPERATOR_KEY=str(keys / "operator_root.key"))
+        r = subprocess.run([str(lexctl), *args], env=env, capture_output=True, text=True, timeout=60)
+        if ok and r.returncode != 0:
+            raise RuntimeError(f"lexctl {' '.join(args)}: {r.stdout}{r.stderr}")
+        return r.stdout + r.stderr if r.returncode == 0 else ""
+
+    def until(what: str, seconds: float, ask):
+        end = time.monotonic() + seconds
+        while True:
+            try:
+                got = ask()
+            except (OSError, RuntimeError, subprocess.TimeoutExpired):
+                got = None
+            if got:
+                return got
+            if time.monotonic() > end:
+                raise RuntimeError(f"timed out: {what}")
+            time.sleep(0.2)
+
+    def meshes() -> list[str]:
+        out = ctl("admin", "nodes")
+        found = dict(re.findall(r"^node(\d) .* mesh=(\w+)", out, re.M))
+        return [found.get(str(i), "?") for i in range(3)] + [re.search(r"REQUIRE_SRC_SLOT=(\w+)", out).group(1)]
+
+    def app(path: str, timeout: float = 15) -> str:
+        """The client service, through node 0's HTTP ingress."""
+        with urllib.request.urlopen(f"http://127.0.0.1:{fwd[0][9443]}/ingress/dev/client/{path}", timeout=timeout) as r:
+            return r.read().decode()
+
+    def once(target: str, seconds: float = 8) -> str:
+        """A new connection from the client service: how it went."""
+        app(f"once/{target}")
+        return until(f"a connection to {target}", seconds, lambda: (r := app("result")).startswith("errno") and r)
+
+    def agent(i: int, word: str) -> int:
+        with socket.create_connection(("127.0.0.1", fwd[i][7001]), 3) as s:
+            s.sendall(word.encode() + b"\n")
+            return int(s.recv(64) or b"0")
+
+    def stats() -> list[dict]:
+        rows = []
+        for line in app("stats").splitlines():
+            d = dict(kv.split("=", 1) for kv in line.split())
+            rows.append({k: (v if k == "to" else int(v)) for k, v in d.items()})
+        return rows
+
+    def intact(what: str) -> list[dict]:
+        rows = stats()
+        bad = [r for r in rows if r["broken"]]
+        if bad:
+            raise RuntimeError(f"{what}: a connection broke: {bad}")
+        return rows
+
+    def moving(what: str, seconds: float = 8) -> None:
+        """Every kept connection gets on, and none has broken."""
+        first = intact(what)
+        was = {r["id"]: r["rounds"] for r in first}
+        end = time.monotonic() + seconds
+        while True:
+            time.sleep(0.2)
+            rows = intact(what)
+            if all(r["rounds"] > was[r["id"]] + 5 for r in rows):
+                return
+            if time.monotonic() > end:
+                raise RuntimeError(f"{what}: traffic stands still: {first} then {rows}; "
+                                   f"clear {sw.clear}, sealed {sw.sealed_frames}, mesh {meshes()}")
+
+    def sealed_pairs(*pairs) -> None:
+        sw.sealed = {frozenset(p) for p in pairs}
+
+    def clean(what: str) -> None:
+        if sw.shown:
+            raise RuntimeError(f"{what}: {sw.shown[:5]} ({len(sw.shown)} frames)")
+
+    everyone = [(0, 1), (0, 2), (1, 2)]
+    try:
+        for i in range(3):
+            nd = gate / f"node{i}"
+            nd.mkdir(exist_ok=True)
+            image(i, old_kernel if i == 2 else new_kernel, old_lexplex if i == 2 else lexplex_bin)
+            build_config2_iso(nd, i, GATE63_IPS[i])
+            with open(nd / "disk.img", "wb") as f:
+                f.truncate(256 * 1024 * 1024)
+            e2e.run_checked(["mke2fs", "-q", "-t", "ext4", "-b", "4096", "-F", "-L", f"lexplex{i}", str(nd / "disk.img")])
+        hostfwd = "".join(f",hostfwd=tcp:127.0.0.1:{hp}-{GATE63_IPS[i]}:{gp}" for i in range(3) for gp, hp in fwd[i].items())
+        gateway = subprocess.Popen(
+            [e2e.QEMU, "-machine", "none", "-nodefaults", "-display", "none", "-monitor", "none", "-serial", "none",
+             "-netdev", f"user,id=u,net=10.42.0.0/24,host=10.42.0.1,dns=10.42.0.3,dhcpstart=10.42.0.200{hostfwd}",
+             "-netdev", f"socket,id=s,connect=127.0.0.1:{sw.port}",
+             "-netdev", "hubport,id=a,hubid=0,netdev=u", "-netdev", "hubport,id=b,hubid=0,netdev=s"],
+            stdin=subprocess.DEVNULL)
+
+        # 1. Two new nodes and an old one. The old one starts second, so that a new one leads.
+        boot(0)
+        boot(1)
+        grant = gate / "grant.yaml"
+        grant.write_text("team: dev\nteam_id: 1\npub_key_file: dev.pub\nmax_memory: 512M\nmax_replicas: 16\n"
+                         "max_tasks: 64\nmax_qos: latency-sla\nttl_sec: 31536000\nallowed_ingress_ports: [80, 8080]\n")
+        shutil.copy2(grant, keys / "grant.yaml")
+        until("a leader", 40, lambda: ctl("admin", "grant", "issue", "-f", str(keys / "grant.yaml")))
+        boot(2)
+        until("two sealed nodes and an old one", 30, lambda: meshes() == ["sealed", "sealed", "clear", "false"])
+        time.sleep(0.5)
+        sealed_pairs((0, 1))
+        for name, node in (("server", 1), ("client", 0)):
+            root = gate / "rootfs" / name
+            (root / "bin").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(tools["gate63_app"], root / "bin" / "app")
+            y = gate / f"{name}.yaml"
+            y.write_text(f"team: dev\nservice: {name}\nrootfs: {root}\nentry: /bin/app\ntarget_node: {node}\nreplicas: 1\n"
+                         f"port: 8080\ntarget_port: {18080 + node}\nmemory: 32M\n"
+                         + ("expose_ingress: true\n" if name == "client" else ""))
+            until(f"deploying {name}", 30, lambda: ctl("up", "-f", str(y)))
+        until("the client", 20, lambda: app("ready").startswith("ready"))
+        status = ctl("status")
+        found = re.search(r"(?:^|/)server\s+(100\.[\d.]+)", status, re.M)
+        if not found:
+            raise RuntimeError(f"no virtual address of the server in:\n{status}")
+        vip = found.group(1)
+        targets = [f"{vip}/8080", f"{GATE63_IPS[1]}/7000", f"{GATE63_IPS[2]}/7000"]
+        for t in targets:
+            app(f"start/{t}")
+        moving("mixed cluster")
+        if not sw.clear.get(frozenset((0, 2))) or not sw.sealed_frames.get(frozenset((0, 1))):
+            raise RuntimeError(f"mixed cluster: clear to the old node {sw.clear}, sealed between the new {sw.sealed_frames}")
+        clean("mixed cluster")
+        print("  [Gate 63] mixed: nodes 0 and 1 sealed, the old node 2 works in clear")
+
+        # 2. The old node is replaced. Traffic between the others goes on.
+        app("stop")
+        for t in targets[:2]:
+            app(f"start/{t}")
+        moving("before the upgrade")
+        halt(2)
+        image(2, new_kernel, lexplex_bin)
+        boot(2)
+        until("all sealed", 40, lambda: meshes() == ["sealed", "sealed", "sealed", "true"])
+        time.sleep(1)
+        sealed_pairs(*everyone)
+        moving("after the upgrade")
+        gaps = [r["gap"] for r in intact("upgrade")]
+        app(f"start/{targets[2]}")
+        moving("to the upgraded node")
+        clean("upgraded")
+        print(f"  [Gate 63] upgraded: all sealed, source slots required; longest pause during it {max(gaps)} ms")
+
+        # 3. New keys every 2 s under load.
+        had = {d: len(v) for d, v in sw.key_ids.items()}
+        time.sleep(7)
+        moving("rekey")
+        new = {d: len(v) - had.get(d, 0) for d, v in sw.key_ids.items() if 0 in d}
+        if min(new.get((0, 1), 0), new.get((1, 0), 0)) < 2:
+            raise RuntimeError(f"rekey: new keys seen in 7 s: {new}")
+        clean("rekey")
+        print(f"  [Gate 63] rekey under load: new key numbers in 7 s {new}, nothing broken")
+
+        # 4. The sealing process is killed, on the server's node and the client's.
+        for i in (1, 0, 1, 0):
+            pid = agent(i, "kill")
+            if not pid:
+                raise RuntimeError(f"no sealing process on node {i}")
+            moving(f"after killing the process of node {i}")
+            if agent(i, "pid") in (0, pid):
+                raise RuntimeError(f"node {i}: the process was not restarted")
+        clean("kills")
+        print("  [Gate 63] killed the sealing process 4 times: restarted, no connection broke")
+
+        # 5. No new keys can be had and a process dies: traffic stops, nothing in clear,
+        #    and 20 s later it all comes back.
+        sw.block_keys = True
+        if not agent(1, "kill"):
+            raise RuntimeError("no sealing process on node 1")
+        time.sleep(1)
+        was = intact("outage")
+        time.sleep(3)
+        now = intact("outage")
+        for a, b in zip(was, now):
+            if "10.42.0.13" not in a["to"] and b["rounds"] != a["rounds"]:
+                raise RuntimeError(f"traffic went on without keys: {a} then {b}")
+            if "10.42.0.13" in a["to"] and b["rounds"] <= a["rounds"]:
+                raise RuntimeError(f"traffic with another node stopped: {a} then {b}")
+        time.sleep(14)
+        clean("outage")
+        app(f"once/{targets[1]}")
+        time.sleep(2)
+        sw.block_keys = False
+        late = until("the connection begun without keys", 10, lambda: (r := app("result")).startswith("errno") and r)
+        moving("after the outage", 10)
+        if "errno=0" not in late:
+            raise RuntimeError(f"a connection made while there were no keys: {late}")
+        gaps = [r["gap"] for r in intact("outage")]
+        clean("after the outage")
+        print(f"  [Gate 63] 20 s without keys: stopped, nothing in clear, resumed (longest pause {max(gaps)} ms), "
+              f"a SYN 2 s before the end got through ({late.strip()})")
+
+        # 6. mesh off and on, under load.
+        sealed_pairs((0, 2))        # node 1 may be spoken to in clear as soon as Raft has it
+        ctl("admin", "mesh", "off", "1")
+        until("node 1 off", 10, lambda: meshes() == ["sealed", "off", "sealed", "false"])
+        time.sleep(1)
+        clear_before = sw.clear.get(frozenset((0, 1)), 0)
+        moving("mesh off")
+        if sw.clear.get(frozenset((0, 1)), 0) <= clear_before:
+            raise RuntimeError("mesh off: nothing went in clear to node 1")
+        time.sleep(1)
+        if meshes()[1] != "off":
+            raise RuntimeError("mesh off was undone")
+        clean("mesh off, the other nodes")
+        ctl("admin", "mesh", "on", "1")
+        until("node 1 on", 15, lambda: meshes() == ["sealed", "sealed", "sealed", "true"])
+        time.sleep(1)
+        sealed_pairs(*everyone)
+        moving("mesh on")
+        clean("mesh on")
+        print("  [Gate 63] mesh off and on again under load: nothing broke, off stayed off")
+
+        # 7. A node is rebooted.
+        app("stop")
+        halt(2)
+        boot(2)
+        until("node 2 back", 40, lambda: "errno=0" in once(targets[2]))
+        until("sealed again", 20, lambda: meshes() == ["sealed", "sealed", "sealed", "true"])
+        for t in targets[1:]:
+            app(f"start/{t}")
+        moving("after the reboot")
+        clean("reboot")
+        print("  [Gate 63] a rebooted node is sealed again; nothing in clear")
+        for i in range(3):
+            log = (gate / f"node{i}" / "console.log").read_text(errors="replace")
+            for bad in ("kernel panic", "KERNEL PANIC", "panicked at"):
+                if bad in log:
+                    raise RuntimeError(f"node {i}: {bad}")
+    except Exception:
+        for i in range(3):
+            p = gate / f"node{i}" / "console.log"
+            if p.exists():
+                print(f"---- node {i} ----\n" + "\n".join(p.read_text(errors="replace").splitlines()[-40:]), file=sys.stderr)
+        raise
+    finally:
+        for i in range(3):
+            halt(i)
+        if gateway is not None:
+            gateway.kill()
+            gateway.wait()
+        sw.stop()
+    print(f"  PASS Gate 63 ({time.monotonic() - t_gate:.1f}s)")
+
+
 def main() -> int:
     had_build = (e2e.KERNEL_POC / "build").exists()
     fuzz_line = run_sim_raft_fuzz()
@@ -4748,9 +5159,10 @@ def main() -> int:
         test_gate61_hybrid_pqc_and_cnsa2(tmpdir, kbuild)
         test_gate62a_multi_team_enclaves(tmpdir, kbuild)
         test_gate62b_lexctl_polyglot_teams(tmpdir, kbuild)
+        run_gate_63(tmpdir, kbuild)
     if not had_build and (e2e.KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")
-    print("GATES 47, 48, 49, 50, 51, 52, 56, 57, 59, 61, 62a & 62b PASSED!")
+    print("GATES 47, 48, 49, 50, 51, 52, 56, 57, 59, 61, 62a, 62b & 63 PASSED!")
     let_unused = fuzz_line
     return 0
 

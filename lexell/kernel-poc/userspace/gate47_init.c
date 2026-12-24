@@ -121,6 +121,13 @@ int main(void) {
         return 8;
     }
 
+    /* Gate 63: the test's hands on this node, next to lexplex */
+    if (stat("/bin/gate_agent", &st) == 0 && fork() == 0) {
+        char *const argv[] = { "/bin/gate_agent", NULL };
+        execve("/bin/gate_agent", argv, LEXPLEX_ENVP);
+        _exit(127);
+    }
+
     pid_t daemon_pid = fork();
     if (daemon_pid < 0) return 4;
     if (daemon_pid == 0) {

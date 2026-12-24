@@ -19,6 +19,8 @@ import "./lexplex_gossip" as gossip
 import "./lexplex_dns" as dns
 import "./lexdb_repl_net" as raft
 import "./lexcas" as cas
+import "./lexmesh_plan" as meshplan
+import "./lexplex_mesh" as meshnet
 
 // ---- Dynamic Cluster Peer Table & Raft Actor Types
 
@@ -421,6 +423,24 @@ pub fn peerDialSupervisorTask(arg: DialSupArg): int {
     return 0
 }
 
+// The members, and which of them have "1" and "0" under mesh/<id>, for the sealing of
+// traffic between nodes. A catalog that cannot be read changes nothing.
+fn meshFollow(node: &raft.RaftNode, st: &task.Shared[meshnet.State]) {
+    let rowsR = node.listCatalog(raft.CAT_META)
+    if rowsR.isErr() { return }
+    var members: []meshplan.Member = []
+    for m in &node.listPeers() { append(mut &members, meshplan.Member{id: m.id, ip: int(conf.parseIpv4U32(&m.ip))}) }
+    var on: []int = []
+    var off: []int = []
+    for kv in &rowsR.unwrap() {
+        if !strings.startsWith(&kv.key, meshplan.KEY) { continue }
+        let id = strings.parseIntOpt(&kv.key[len(meshplan.KEY)..len(kv.key)]).unwrapOr(-1)
+        if id < 0 { continue }
+        if kv.val == "1" { append(mut &on, id) } else if kv.val == "0" { append(mut &off, id) }
+    }
+    meshnet.follow(st, &members, &on, &off)
+}
+
 // ---- Raft Actor Loop
 
 pub type ActorArg = record {
@@ -771,7 +791,16 @@ pub fn raftActorLoop(arg: ActorArg): int {
     var lastGossipRotateMs = 0
     var gossipPropAtMs = -1
     var masterKeyPropAtMs = -1
+    var meshShares: []task.Shared[meshnet.State] = []
+    rtSt.with(fn(r: mut &RuntimeState) { append(mut &meshShares, r.mesh.share()) })
+    let meshSt = pop(mut &meshShares)
+    var meshApplied = node.lastApplied
+    var meshConf = node.confVersion
+    var meshNextMs = 0
+
     syncClusterMembership(&node, cfg.nodeId, &cp, &auth, &gossipSt, &dnsSt, &peerBoxes)
+    // First of all: the kernel must seal before any service of this node runs.
+    meshFollow(&node, &meshSt)
     syncGossipKeyFromStore(&node, &gossipSt)
     syncClusterCatalogToRuntime(&node, &rtSt, &gossipSt, &dnsSt)
 
@@ -860,6 +889,26 @@ pub fn raftActorLoop(arg: ActorArg): int {
             syncGossipKeyFromStore(&node, &gossipSt)
             syncClusterCatalogToRuntime(&node, &rtSt, &gossipSt, &dnsSt)
             lastSyncedApplied = node.lastApplied
+        }
+        if node.lastApplied != meshApplied || node.confVersion != meshConf {
+            meshFollow(&node, &meshSt)
+            meshApplied = node.lastApplied
+            meshConf = node.confVersion
+        }
+        if node.role != raft.ROLE_LEADER {
+            meshnet.notLeader(&meshSt)
+        } else if nowMs >= meshNextMs {
+            meshNextMs = nowMs + 100
+            let srcNow = node.getCatalog(raft.CAT_META, meshplan.SRC_KEY).unwrapOr("")
+            let changes = meshnet.leaderChanges(&meshSt, &strings.trim(&srcNow))
+            var mOps: []raft.CatalogOp = []
+            for c in &changes {
+                append(mut &mOps, raft.CatalogOp{treeKind: raft.CAT_META, isDel: c.del, key: c.key.clone(), val: c.val.clone()})
+            }
+            if len(mOps) > 0 && node.propose(&mOps, nowMs).isOk() {
+                meshNextMs = nowMs + 300            // until it is applied
+                pushPeerOutbox(&peerBoxes, mut &node)
+            }
         }
         if node.role == raft.ROLE_LEADER {
             var hasMasterKey = false
@@ -1124,6 +1173,7 @@ pub type RuntimeState = record {
     pub ingressTerms: FastMap[int, []str] // by service id; none: anyone
     pub openPorts: []int
     pub l4Fds: []int            // sockets of relayed connections
+    pub mesh: task.Shared[meshnet.State]    // sealing of traffic between nodes
 }
 
 pub fn emptyClusterLease(): ClusterLease {

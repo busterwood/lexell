@@ -22,6 +22,8 @@ import "./lexplex_runtime" as rt
 import "./lexnet_zones" as zones
 import "./lexplex_zones" as nz
 import "./lexdb_repl_net" as raft
+import "./lexmesh_plan" as meshplan
+import "./lexplex_mesh" as meshnet
 import "./lexcas" as cas
 
 fn roleStr(r: int): str {
@@ -309,6 +311,12 @@ fn applyKernelLocal(
     }
 }
 
+fn meshOf(rtSt: &task.Shared[rt.RuntimeState]): task.Shared[meshnet.State] {
+    var m: []task.Shared[meshnet.State] = []
+    rtSt.with(fn(r: mut &rt.RuntimeState) { append(mut &m, r.mesh.share()) })
+    return pop(mut &m)
+}
+
 fn handleGetStatus(
     c: &net.Conn,
     mbox: &task.Shared[rt.Mailbox],
@@ -322,6 +330,9 @@ fn handleGetStatus(
             var gc = 0
             var peersJson = "["
             var first = true
+            let meshSt = meshOf(rtSt)
+            var meshNodes: []str = []
+            for i in 0..raft.MAX_CLUSTER_NODES { append(mut &meshNodes, meshnet.stateOf(&meshSt, i)) }
             gossipSt.with(fn(g: mut &gossip.GossipState) {
                 gc = g.gossipCount
                 for i in 0..len(g.peers) {
@@ -332,6 +343,7 @@ fn handleGetStatus(
                     peersJson += "{\"id\":" + i.toStr() +
                                  ",\"alive\":" + (if pg.alive { "true" } else { "false" }) +
                                  ",\"role\":\"" + conf.roleByteToStr(pg.nodeRole) + "\"" +
+                                 ",\"mesh\":\"" + meshNodes[i] + "\"" +
                                  ",\"busyTicks\":" + pg.busyTicks.toStr() +
                                  ",\"idleWakeups\":" + pg.idleWakeups.toStr() +
                                  ",\"uptimeMs\":" + pg.uptimeMs.toStr() + "}"
@@ -356,6 +368,8 @@ fn handleGetStatus(
             })
             let kVer = readKernelRelease()
             let ffdcSt = readFfdcStats()
+            var srcSlot = false
+            rtSt.with(fn(r: mut &rt.RuntimeState) { srcSlot = r.requireSrcSlot })
             let js = "{\"nodeId\":" + st.nodeId.toStr() +
                      ",\"role\":\"" + roleStr(st.role) + "\"" +
                      ",\"term\":" + st.term.toStr() +
@@ -379,6 +393,8 @@ fn handleGetStatus(
                      ",\"rolloutsTotal\":" + rOutCnt.toStr() +
                      ",\"rollbacksTotal\":" + rBackCnt.toStr() +
                      ",\"ffdcFaults\":" + ffdcSt.writeSeq.toStr() +
+                     "," + meshnet.statusJson(&meshSt) +
+                     ",\"requireSrcSlot\":" + (if srcSlot { "true" } else { "false" }) +
                      ",\"peers\":" + peersJson + "}\n"
             conf.httpReply(c, "200 OK", &js)
         }
@@ -464,20 +480,25 @@ fn handleGetNodes(
         })
         var isDrained = false
         rtSt.with(fn(r: mut &rt.RuntimeState) { isDrained = r.drainedNodes.getOr(&p.id, false) })
+        let mesh = meshnet.stateOf(&meshOf(rtSt), p.id)
         if i > 0 { nodesJson += "," }
         nodesJson += "{\"id\":" + p.id.toStr() +
                      ",\"ip\":\"" + conf.jsonEscape(&p.ip) + "\"" +
                      ",\"role\":\"" + conf.roleByteToStr(p.role) + "\"" +
                      ",\"alive\":" + (if isAlive { "true" } else { "false" }) +
                      ",\"drained\":" + (if isDrained { "true" } else { "false" }) +
+                     ",\"mesh\":\"" + mesh + "\"" +
                      ",\"wlmSlaDepth\":" + wlmDepth.toStr() +
                      ",\"busyTicks\":" + busyT.toStr() +
                      ",\"idleWakeups\":" + idleW.toStr() +
                      ",\"uptimeMs\":" + upMs.toStr() + "}"
     }
     nodesJson += "]"
+    var srcSlot = false
+    rtSt.with(fn(r: mut &rt.RuntimeState) { srcSlot = r.requireSrcSlot })
     let js = "{\"ok\":true,\"voterCount\":" + voterCount.toStr() +
              ",\"learnerCount\":" + learnerCount.toStr() +
+             ",\"requireSrcSlot\":" + (if srcSlot { "true" } else { "false" }) +
              ",\"casChunksStored\":" + chunksStored.toStr() +
              ",\"casHits\":" + totalHits.toStr() +
              ",\"casDedupRatioPct\":" + dedupPct.toStr() +
@@ -514,6 +535,35 @@ fn handlePostNodesDrain(
                     &(" drainedNode=\"" + nid.toStr() + "\""),
                     &("Drained cluster node " + nid.toStr()))
     conf.httpReply(c, "200 OK", &("{\"ok\":true,\"nodeId\":" + nid.toStr() + ",\"drained\":true}\n"))
+}
+
+// `mesh off` keeps a node's traffic in clear, and the leader does not undo it; `mesh on`
+// removes that, and the node seals again once the leader has exchanged keys with it.
+fn handlePostNodesMesh(c: &net.Conn, cp: &task.Shared[rt.ClusterPeers], mbox: &task.Shared[rt.Mailbox], bodyStr: &str) {
+    let reqOpt = decodeBody[conf.NodeMeshReq](c, bodyStr)
+    if reqOpt.isNone() { return }
+    let req = reqOpt.unwrap()
+    if rt.findClusterPeerIp(cp, req.nodeId).isNone() {
+        conf.httpReply(c, "404 Not Found", "{\"ok\":false,\"error\":\"node not found\"}\n")
+        return
+    }
+    let ops = [raft.CatalogOp{treeKind: raft.CAT_META, isDel: req.on, key: meshplan.KEY + req.nodeId.toStr(),
+                              val: if req.on { "" } else { "0" }}]
+    let task.Handoff{promise: p, future: f} = task.promise[Result[u64, str]]()
+    rt.postCmd(mbox, rt.RaftCmd.Propose{ops: ops, done: p})
+    match f.waitFor(5000) {
+        Ok(r) {
+            match r {
+                Ok(_) {
+                    conf.httpReply(c, "200 OK", &("{\"ok\":true,\"nodeId\":" + req.nodeId.toStr() +
+                                                  ",\"mesh\":" + (if req.on { "true" } else { "false" }) + "}\n"))
+                }
+                // lexctl looks for the leader on "not leader".
+                Err(e) { conf.httpReply(c, "503 Service Unavailable", &("{\"ok\":false,\"error\":\"" + conf.jsonEscape(&e) + "\"}\n")) }
+            }
+        }
+        Err(_) { conf.httpReply(c, "504 Gateway Timeout", "{\"ok\":false,\"error\":\"raft timeout\"}\n") }
+    }
 }
 
 fn handlePostCasMissing(
@@ -2769,7 +2819,7 @@ fn handleHttpClient(arg: HttpConnArg): int {
     let isTeam = caller.role == "team"
     let isOp = caller.role == "operator"
     let isAdminRoute = (path == "/teams/grant" || path == "/teams/revoke" || path == "/teams" ||
-                        path == "/cluster/nodes" || path == "/nodes" || path == "/nodes/drain" ||
+                        path == "/cluster/nodes" || path == "/nodes" || path == "/nodes/drain" || path == "/nodes/mesh" ||
                         path == "/kernel/apply" || path == "/kernel/rollout" ||
                         path == "/compact" || path == "/cas/gc" || path == "/containers/stop" ||
                         path == "/shutdown" || path == "/local/spawn" || path == "/vip/sync" || path == "/vips" ||
@@ -2850,6 +2900,15 @@ fn handleHttpClient(arg: HttpConnArg): int {
     }
     if method == "POST" && path == "/nodes/drain" {
         handlePostNodesDrain(&c, &cfg, &cp, &gossipSt, &rtSt, &bodyStr)
+        return 0
+    }
+    if method == "POST" && path == "/nodes/mesh" {
+        if !isOp {
+            recordAuthRejection(&cfg, &rtSt, "OPERATOR_ONLY", &method, &path)
+            conf.httpReply(&c, "403 Forbidden", "{\"ok\":false,\"error\":\"OPERATOR_ONLY\"}\n")
+            return 0
+        }
+        handlePostNodesMesh(&c, &cp, &mbox, &bodyStr)
         return 0
     }
     if method == "GET" && path == "/proc-mem" {

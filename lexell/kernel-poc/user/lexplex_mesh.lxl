@@ -1,0 +1,684 @@
+// lexplex_mesh.lxl -- lexplex's side of the sealing of traffic between nodes
+// (docs/LEXNET_MESH.md): it runs the sealing process (lexmesh_proc.lxl), changes keys
+// with the other nodes over sessions of their own on port 9444, and gives the kernel the
+// list of nodes to seal with, which Raft has. What to do when is lexmesh_plan.lxl's.
+//
+// A key is made for one session, given to one run of the sealing process at each end, and
+// kept nowhere else: not logged, not stored, not on a command line.
+
+import "binary"
+import "collections"
+import "crypto_hash" as ch
+import "ffi"
+import "io"
+import "net"
+import "os"
+import "proc"
+import "strings"
+import "task"
+import "time"
+import "./lexmesh_plan" as plan
+import "./lexplex_conf" as conf
+import "./lexdb_repl_net" as raft
+
+pub const PORT: int = 9444
+
+const PROTO: str          = "LEXPLEX-MESH"      // not Raft's: neither completes the other's handshake
+const MAGIC: str          = "LEXMESH1"
+const NODES: int          = raft.MAX_CLUSTER_NODES
+const MESH_NODES: int     = 5 << 8              // SYS_LEXELL_SET_VIP_TABLE's operation
+const K_EXCHANGE: byte    = 1
+const K_ASK: byte         = 2
+const SESSION_MS: int     = 3000                // the longest a session may take
+const TELL_MS: int        = 1000                // the longest the process may take to answer
+const MAX_SESSIONS: int   = 8                   // accepted at a time,
+const MAX_PER_PEER: int   = 2                   // and from one node
+
+type Wait = record {
+    key: str                // the first three words of the line that it answers
+    done: task.Promise[bool]
+}
+
+pub type State = record {
+    pub myId: int
+    pub myIp: str
+    pub rekeyMs: int
+    pub gen: int            // the run of the sealing process that is ready, 0: none
+    started: int
+    listed: int             // nodes the kernel seals with, -1: it has not been told
+    members: []plan.Member  // as Raft has them, and which of them have "1" and "0"
+    on: []int
+    off: []int
+    lines: []str            // for the process
+    wake: []task.Promise[Unit]
+    waits: []Wait
+    links: []plan.Link      // by node id
+    since: []int            // the leader: since when a member has had no entry in Raft
+    serving: []int          // sessions accepted, by node id
+    pub exchanges: int      // that came through, either way
+}
+
+pub fn newState(myId: int, myIp: &str, rekeyMs: int): State {
+    var links: []plan.Link = []
+    var since: []int = []
+    var serving: []int = []
+    for _ in 0..NODES {
+        append(mut &links, plan.newLink())
+        append(mut &since, 0)
+        append(mut &serving, 0)
+    }
+    return State{
+        myId: myId, myIp: myIp.clone(), rekeyMs: rekeyMs, gen: 0, started: 0, listed: -1, members: [], on: [], off: [],
+        lines: [], wake: [],
+        waits: [], links: links, since: since, serving: serving, exchanges: 0
+    }
+}
+
+fn nowMs(): int { return time.monotonicNs() / 1000000 }
+
+fn log(st: &task.Shared[State], what: &str) {
+    var id = 0
+    st.with(fn(s: mut &State) { id = s.myId })
+    eprintln("[lexplex node " + id.toStr() + "] mesh: " + what)
+}
+
+fn genNow(st: &task.Shared[State]): int {
+    var g = 0
+    st.with(fn(s: mut &State) { g = s.gen })
+    return g
+}
+
+fn ipNum(ip: &str): int { return int(conf.parseIpv4U32(ip)) }
+
+// ---- the sealing process
+
+fn wakeWriter(st: &task.Shared[State]) {
+    var wake: []task.Promise[Unit] = []
+    st.with(fn(s: mut &State) { while len(s.wake) > 0 { append(mut &wake, pop(mut &s.wake)) } })
+    while len(wake) > 0 { pop(mut &wake).complete(Unit{}) }
+}
+
+// Gives a line about a peer to run `gen` of the process, for the session `seq` with that
+// peer, and waits until it is in force. Nothing goes to another run, and nothing once a
+// newer session has begun.
+fn tell(st: &task.Shared[State], gen: int, peer: int, seq: int, line: str, key: str): bool {
+    let task.Handoff{promise: promise, future: future} = task.promise[bool]()
+    var w: []Wait = [Wait{key: key, done: promise}]
+    var l: []str = [line]
+    var sent = false
+    st.with(fn(s: mut &State) {
+        if gen != 0 && s.gen == gen && s.links[peer].current(seq) {
+            append(mut &s.waits, pop(mut &w))
+            append(mut &s.lines, pop(mut &l))
+            sent = true
+        }
+    })
+    if !sent { return false }
+    wakeWriter(st)
+    var f = future
+    match f.waitFor(TELL_MS) {
+        Ok(ok) { return ok }
+        Err(_) { return false }
+    }
+}
+
+// An "ok ..." or "bad ..." of the process, or its "worn <ip>".
+fn answer(st: &task.Shared[State], line: &str) {
+    let w = strings.split(line, " ")
+    if len(w) == 2 && w[0] == "worn" {
+        let ip = strings.parseIntOpt(&w[1]).unwrapOr(0)
+        st.with(fn(s: mut &State) {
+            for m in &s.members { if m.ip == ip { s.links[m.id].wantKeys() } }
+        })
+        return
+    }
+    if len(w) < 3 { return }
+    var key = w[1].clone()
+    for i in 2..len(w) { key += " " + w[i] }
+    var done: []task.Promise[bool] = []
+    st.with(fn(s: mut &State) {
+        var i = 0
+        while i < len(s.waits) {
+            if s.waits[i].key == key {
+                let Wait{key: _, done: d} = collections.removeAt(mut &s.waits, i)
+                append(mut &done, d)
+            } else {
+                i += 1
+            }
+        }
+    })
+    let ok = w[0] == "ok"
+    while len(done) > 0 { pop(mut &done).complete(ok) }
+}
+
+type Writer = record {
+    pipe: proc.PipeWriter
+    st: task.Shared[State]
+    gen: int
+}
+
+fn writeTask(arg: Writer): int {
+    let Writer{pipe: pipe, st: st, gen: gen} = move(arg)
+    while true {
+        let task.Handoff{promise: promise, future: future} = task.promise[Unit]()
+        var p: []task.Promise[Unit] = [promise]
+        var lines: []str = []
+        var over = false
+        st.with(fn(s: mut &State) {
+            if s.gen != gen { over = true }
+            else if len(s.lines) > 0 { lines = replace(mut &s.lines, []) }
+            else { append(mut &s.wake, pop(mut &p)) }
+        })
+        if over { break }
+        if len(lines) == 0 {
+            var f = future
+            let _w = f.wait()
+        }
+        for l in &lines {
+            if pipe.writeStr(&(l + "\n")).isErr() { return 1 }    // it has died: the reader sees that
+        }
+    }
+    return 0
+}
+
+// One run of the sealing process, from start to end.
+fn runProcess(st: &task.Shared[State], stopFlag: &task.Shared[conf.StopBox]) {
+    var myIp = ""
+    st.with(fn(s: mut &State) { myIp = s.myIp.clone() })
+    let me = os.argv()[0].clone()
+    let path = if strings.indexOf(&me, "/", 0) >= 0 { me.clone() } else { "/bin/lexplex" }
+    var cmd = proc.command(&path, ["mesh", myIp.clone()])
+    cmd.stdin = proc.Stdio.Pipe
+    cmd.stdout = proc.Stdio.Pipe
+    let started = proc.start(&cmd)
+    if started.isErr() { log(st, &("cannot start the sealing process: " + started.unwrapErr().toStr())); return }
+    var child = started.unwrap()
+    var writers: []proc.PipeWriter = [child.takeStdin()]
+    let output = child.takeStdout()
+    task.scope(fn(tasks: mut &task.Scope) {
+        var pending = ""
+        var buf = array(512, byte(0))
+        var gen = 0
+        let began = nowMs()
+        while !conf.isStopping(stopFlag) {
+            let got = task.within(150, fn(): Result[int, proc.ProcError] { return output.read(mut &buf) })
+            match got {
+                Ok(n) {
+                    if n == 0 { break }
+                    pending += strFromBytes(&buf[0..n])
+                }
+                Err(e) { if !e.isTimeout() && !e.isCancelled() { break } }
+            }
+            while true {
+                let nl = strings.indexOf(&pending, "\n", 0)
+                if nl < 0 { break }
+                let line = pending[0..nl].toStr()
+                pending = pending[(nl + 1)..len(pending)].toStr()
+                if line != "ready" {
+                    answer(st, &line)
+                } else if gen == 0 {
+                    st.with(fn(s: mut &State) {
+                        s.started += 1
+                        s.gen = s.started
+                        gen = s.gen
+                        for i in 0..NODES { s.links[i].restarted() }
+                    })
+                    tasks.spawn(writeTask, Writer{pipe: pop(mut &writers), st: st.share(), gen: gen})
+                }
+            }
+            if gen == 0 && nowMs() - began > 5000 { break }
+        }
+        var lost: []task.Promise[bool] = []
+        st.with(fn(s: mut &State) {
+            s.gen = 0
+            s.lines = []
+            while len(s.waits) > 0 {
+                let Wait{key: _, done: d} = pop(mut &s.waits)
+                append(mut &lost, d)
+            }
+        })
+        while len(lost) > 0 { pop(mut &lost).complete(false) }
+        wakeWriter(st)
+    })
+    let _k = child.kill()
+    let _e = child.wait()
+}
+
+pub type RunArg = record {
+    pub st: task.Shared[State]
+    pub auth: task.Shared[raft.AuthConfig]
+    pub stopFlag: task.Shared[conf.StopBox]
+}
+
+// Keeps the sealing process running: at once again if it ends, more slowly if it keeps
+// ending.
+pub fn processTask(arg: RunArg): int {
+    let RunArg{st: st, auth: _, stopFlag: stopFlag} = move(arg)
+    var delay = 0
+    while !conf.isStopping(&stopFlag) {
+        let began = nowMs()
+        runProcess(&st, &stopFlag)
+        if conf.isStopping(&stopFlag) { break }
+        log(&st, "the sealing process ended")
+        delay = if nowMs() - began >= 5000 { 0 }
+                else if delay == 0 { 50 } else if delay >= 500 { 1000 } else { delay * 2 }
+        if delay > 0 { let _s = task.sleep(delay) }
+    }
+    return 0
+}
+
+// ---- a session: the two ends of an encrypted connection, one message at a time
+
+type Chan = record {
+    r: net.ReadHalf
+    w: net.WriteHalf
+    send: raft.PeerCipher
+    recv: raft.PeerCipher
+    outDir: byte
+}
+
+fn (c: mut &Chan) put(msg: &[]byte): Result[Unit, str] {
+    return raft.writeEncryptedFrame(&c.w, mut &c.send, c.outDir, msg)
+}
+
+fn (c: mut &Chan) take(): Result[[]byte, str] {
+    let inDir = byte(3) - c.outDir              // 1 from the dialer, 2 from the other
+    let got = try raft.readEncryptedFrameIdle(&c.r, mut &c.recv, inDir, SESSION_MS)
+    match got {
+        Some(m) { return Ok(m) }
+        None { return Err("no answer") }
+    }
+}
+
+fn (c: mut &Chan) expect(what: byte): Result[Unit, str] {
+    let m = try c.take()
+    if len(m) != 1 || m[0] != what { return Err("unexpected message") }
+    return Ok(Unit{})
+}
+
+// The first message of each side: what this is, who sends it, and what for.
+fn (c: mut &Chan) hello(myId: int, kind: byte): Result[Unit, str] {
+    var m: []byte = []
+    for b in MAGIC.bytes() { append(mut &m, b) }
+    binary.appendU32LE(mut &m, myId)
+    append(mut &m, kind)
+    return c.put(&m)
+}
+
+// Returns the kind. The identity must be the one that the handshake proved.
+fn (c: mut &Chan) peerHello(peer: int): Result[byte, str] {
+    let m = try c.take()
+    if len(m) != len(MAGIC) + 5 || strFromBytes(&m[0..len(MAGIC)]) != MAGIC { return Err("not a mesh session") }
+    if binary.readU32LE(&m, len(MAGIC)) != peer { return Err("another node's identity") }
+    return Ok(m[len(MAGIC) + 4])
+}
+
+type Key = record {
+    id: int
+    key: []byte
+}
+
+fn freshKey(): Result[Key, str] {
+    let r = try ch.randomBytes(36)
+    var k: []byte = withCapacity(32)
+    for i in 0..32 { append(mut &k, r[4 + i]) }
+    let id = binary.readU32LE(&r, 0)
+    return Ok(Key{id: if id == 0 { 1 } else { id }, key: k})
+}
+
+fn (c: mut &Chan) putKey(k: &Key): Result[Unit, str] {
+    var m: []byte = []
+    binary.appendU32LE(mut &m, k.id)
+    for b in &k.key { append(mut &m, b) }
+    return c.put(&m)
+}
+
+fn (c: mut &Chan) takeKey(): Result[Key, str] {
+    let m = try c.take()
+    if len(m) != 36 { return Err("bad key message") }
+    var k: []byte = withCapacity(32)
+    for i in 0..32 { append(mut &k, m[4 + i]) }
+    let id = binary.readU32LE(&m, 0)
+    if id == 0 { return Err("bad key number") }
+    return Ok(Key{id: id, key: k})
+}
+
+// What one session is about, on this side.
+type Ctx = value record {
+    peer: int           // node id
+    ip: int             // the peer's, as the sealing process takes it
+    gen: int            // the run of our process that the keys are for
+    seq: int
+}
+
+fn give(st: &task.Shared[State], x: Ctx, verb: &str, k: &Key): Result[Unit, str] {
+    let key = verb + " " + x.ip.toStr() + " " + k.id.toStr()
+    let line = key + " " + conf.toHex(&k.key)
+    if !tell(st, x.gen, x.peer, x.seq, line, key) { return Err("the sealing process did not take a key") }
+    return Ok(Unit{})
+}
+
+fn confirm(st: &task.Shared[State], x: Ctx, k: &Key): Result[Unit, str] {
+    let key = "live " + x.ip.toStr() + " " + k.id.toStr()
+    if !tell(st, x.gen, x.peer, x.seq, key.clone(), key) { return Err("the sealing process lost a key") }
+    return Ok(Unit{})
+}
+
+// The exchange as the node that dialled: its receive key first. Each side puts its own key
+// in force before it sends it, and says when it seals with the other's: only then may the
+// older receive keys go.
+fn offer(st: &task.Shared[State], x: Ctx, c: mut &Chan): Result[Unit, str] {
+    let mine = try freshKey()
+    try give(st, x, "recv", &mine)
+    try c.putKey(&mine)
+    try c.expect(byte('U'))
+    try confirm(st, x, &mine)
+    let theirs = try c.takeKey()
+    try give(st, x, "send", &theirs)
+    try c.put(&[byte('U')])
+    return c.expect(byte('D'))
+}
+
+fn answerOffer(st: &task.Shared[State], x: Ctx, c: mut &Chan): Result[Unit, str] {
+    let theirs = try c.takeKey()
+    try give(st, x, "send", &theirs)
+    try c.put(&[byte('U')])
+    let mine = try freshKey()
+    try give(st, x, "recv", &mine)
+    try c.putKey(&mine)
+    try c.expect(byte('U'))
+    try confirm(st, x, &mine)
+    return c.put(&[byte('D')])
+}
+
+fn cloneAuth(auth: &task.Shared[raft.AuthConfig]): raft.AuthConfig {
+    var out: []raft.AuthConfig = []
+    auth.with(fn(a: mut &raft.AuthConfig) { append(mut &out, a.clone()) })
+    return pop(mut &out)
+}
+
+fn myIdOf(st: &task.Shared[State]): int {
+    var id = 0
+    st.with(fn(s: mut &State) { id = s.myId })
+    return id
+}
+
+fn dialSession(st: &task.Shared[State], auth: &task.Shared[raft.AuthConfig], x: Ctx, kind: int): Result[Unit, str] {
+    let addr = conf.formatIpv4U32(u32(x.ip)) + ":" + PORT.toStr()
+    let conn = net.connectFor(&addr, 400)
+    if conn.isErr() { return Err("") }          // down, or a node that does not seal: not news
+    let cfg = cloneAuth(auth)
+    let net.Halves{read: r, write: w} = conn.unwrap().split()
+    let sess = try raft.authClientAs(PROTO, &cfg, x.peer, &r, &w)
+    let raft.PeerSession{peerId: _, send: send, recv: recv} = move(sess)
+    var c = Chan{r: r, w: w, send: send, recv: recv, outDir: byte(1)}
+    let what = if kind == plan.ASK { K_ASK } else { K_EXCHANGE }
+    try c.hello(cfg.nodeId, what)
+    let back = try c.peerHello(x.peer)
+    if back != what { return Err("unexpected kind") }
+    if kind == plan.ASK { return Ok(Unit{}) }
+    return offer(st, x, mut &c)
+}
+
+type Dial = record {
+    st: task.Shared[State]
+    auth: task.Shared[raft.AuthConfig]
+    x: Ctx
+    kind: int
+}
+
+fn dialTask(arg: Dial): int {
+    let Dial{st: st, auth: auth, x: x, kind: kind} = move(arg)
+    let res = task.within(SESSION_MS, fn(): Result[Unit, str] { return dialSession(&st, &auth, x, kind) })
+    let ok = res.isOk()
+    if !ok {
+        let e = res.unwrapErr()
+        if len(e) > 0 { log(&st, &("session with node " + x.peer.toStr() + ": " + e)) }
+    }
+    st.with(fn(s: mut &State) {
+        if kind == plan.ASK {
+            s.links[x.peer].askEnded(x.seq, nowMs())
+        } else {
+            s.links[x.peer].end(x.seq, ok, x.gen, s.gen, nowMs())
+            if ok { s.exchanges += 1 }
+        }
+    })
+    return 0
+}
+
+// A session that another node opened. `peer` is the node that has the address it came from.
+fn serveSession(st: &task.Shared[State], auth: &task.Shared[raft.AuthConfig], peer: int, peerIp: int, conn: net.Conn): Result[Unit, str] {
+    let cfg = cloneAuth(auth)
+    let net.Halves{read: r, write: w} = conn.split()
+    let sess = try raft.authServerAs(PROTO, &cfg, &r, &w)
+    let raft.PeerSession{peerId: pid, send: send, recv: recv} = move(sess)
+    if pid != peer { return Err("node " + pid.toStr() + " from the address of node " + peer.toStr()) }
+    var c = Chan{r: r, w: w, send: send, recv: recv, outDir: byte(2)}
+    let kind = try c.peerHello(peer)
+    var myIp = 0
+    st.with(fn(s: mut &State) { myIp = ipNum(&s.myIp) })
+    if kind == K_ASK {
+        if !plan.dials(myIp, peerIp) { return Err("asked by the node that dials") }
+        st.with(fn(s: mut &State) { s.links[peer].wantKeys() })
+        return c.hello(cfg.nodeId, kind)
+    }
+    if kind != K_EXCHANGE || !plan.dials(peerIp, myIp) { return Err("an exchange from the node that does not dial") }
+    var x = Ctx{peer: peer, ip: peerIp, gen: 0, seq: 0}
+    st.with(fn(s: mut &State) {
+        x.gen = s.gen
+        if s.gen != 0 { x.seq = s.links[peer].begin() }
+    })
+    if x.gen == 0 { return Err("") }            // no process yet: the peer tries again
+    var done = c.hello(cfg.nodeId, kind)
+    if done.isOk() { done = answerOffer(st, x, mut &c) }
+    let ok = done.isOk()
+    st.with(fn(s: mut &State) {
+        s.links[peer].end(x.seq, ok, x.gen, s.gen, nowMs())
+        if ok { s.exchanges += 1 }
+    })
+    return done
+}
+
+type Serve = record {
+    st: task.Shared[State]
+    auth: task.Shared[raft.AuthConfig]
+    conn: net.Conn
+    peer: int
+    ip: int
+}
+
+fn serveTask(arg: Serve): int {
+    let Serve{st: st, auth: auth, conn: conn, peer: peer, ip: ip} = move(arg)
+    var conns: []net.Conn = [conn]
+    let res = task.within(SESSION_MS, fn(): Result[Unit, str] { return serveSession(&st, &auth, peer, ip, pop(mut &conns)) })
+    if res.isErr() {
+        let e = res.unwrapErr()
+        if len(e) > 0 { log(&st, &("session from node " + peer.toStr() + ": " + e)) }
+    }
+    st.with(fn(s: mut &State) { s.serving[peer] -= 1 })
+    return 0
+}
+
+// Takes sessions from members only, a few at a time, so that nobody can hold up the rest.
+pub fn listenTask(arg: RunArg): int {
+    let RunArg{st: st, auth: auth, stopFlag: stopFlag} = move(arg)
+    var myIp = ""
+    st.with(fn(s: mut &State) { myIp = s.myIp.clone() })
+    let lr = net.listen(&(myIp + ":" + PORT.toStr()))
+    if lr.isErr() {
+        log(&st, &("listen :" + PORT.toStr() + " failed: " + lr.unwrapErr().toStr()))
+        return 1
+    }
+    let ln = lr.unwrap()
+    task.scope(fn(tasks: mut &task.Scope) {
+        while !conf.isStopping(&stopFlag) {
+            let got = task.within(150, fn(): Result[net.Conn, io.IoError] { return ln.accept() })
+            if got.isErr() { continue }
+            let conn = got.unwrap()
+            let from = conn.peerAddr()
+            let colon = strings.indexOf(&from, ":", 0)
+            if colon <= 0 { continue }
+            let ip = ipNum(&from[0..colon])
+            var peer = -1
+            st.with(fn(s: mut &State) {
+                var all = 0
+                for n in &s.serving { all += n }
+                for m in &s.members {
+                    if m.ip == ip && m.id != s.myId && all < MAX_SESSIONS && s.serving[m.id] < MAX_PER_PEER {
+                        peer = m.id
+                        s.serving[m.id] += 1
+                    }
+                }
+            })
+            if peer < 0 { continue }
+            tasks.spawn(serveTask, Serve{st: st.share(), auth: auth.share(), conn: conn, peer: peer, ip: ip})
+        }
+    })
+    return 0
+}
+
+// Starts the sessions that are due.
+pub fn planTask(arg: RunArg): int {
+    let RunArg{st: st, auth: auth, stopFlag: stopFlag} = move(arg)
+    var appliedAt = 0
+    task.scope(fn(tasks: mut &task.Scope) {
+        while !conf.isStopping(&stopFlag) {
+            var todo: []Ctx = []
+            var kinds: []int = []
+            st.with(fn(s: mut &State) {
+                let now = nowMs()
+                let myIp = ipNum(&s.myIp)
+                for m in &s.members {
+                    if m.id == s.myId { continue }
+                    let kind = s.links[m.id].due(plan.dials(myIp, m.ip), s.gen, now, s.rekeyMs)
+                    if kind != plan.NONE {
+                        let seq = s.links[m.id].begin()
+                        append(mut &todo, Ctx{peer: m.id, ip: m.ip, gen: s.gen, seq: seq})
+                        append(mut &kinds, kind)
+                    }
+                }
+            })
+            for i in 0..len(todo) {
+                tasks.spawn(dialTask, Dial{st: st.share(), auth: auth.share(), x: todo[i], kind: kinds[i]})
+            }
+            // The kernel again now and then: it may have been replaced under us.
+            if nowMs() - appliedAt >= 500 {
+                appliedAt = nowMs()
+                apply(&st)
+            }
+            let _s = task.sleep(20)
+        }
+    })
+    return 0
+}
+
+// What Raft has for a node: it seals, it was turned off, or neither yet.
+pub fn stateOf(st: &task.Shared[State], id: int): str {
+    var r = "clear"
+    st.with(fn(s: mut &State) {
+        if has(&s.on, id) { r = "sealed" } else if has(&s.off, id) { r = "off" }
+    })
+    return r
+}
+
+// For /status: the run of the sealing process (0: none), the key exchanges that have come
+// through, and the nodes that the kernel seals with.
+pub fn statusJson(st: &task.Shared[State]): str {
+    var j = ""
+    st.with(fn(s: mut &State) {
+        j = "\"meshGen\":" + s.gen.toStr() + ",\"meshExchanges\":" + s.exchanges.toStr() +
+            ",\"meshSealedWith\":" + (if s.listed < 0 { 0 } else { s.listed }).toStr()
+    })
+    return j
+}
+
+// ---- Raft's side: the list for the kernel, and what the leader writes
+
+fn setKernelList(ips: &[]int): int {
+    var buf = ffi.alloc(128)
+    for i in 0..len(ips) {
+        for b in 0..4 { buf.set(i * 4 + b, byte((ips[i] >> (b * 8)) & 255)) }
+    }
+    while true {
+        let rc = conf.sysCall(conf.SYS_LEXELL_SET_VIP_TABLE, conf.memAddr(&buf), len(ips), 0, MESH_NODES, 0)
+        if rc != -11 { return rc }                              // EAGAIN
+        let _y = conf.sysCall(24, 0, 0, 0, 0, 0)                // sched_yield
+    }
+    return 0
+}
+
+// The list depends on what Raft says alone, never on keys or on who is up.
+pub fn apply(st: &task.Shared[State]) {
+    var ips: []int = []
+    var known = false
+    st.with(fn(s: mut &State) {
+        ips = plan.sealList(s.myId, &s.members, &s.on)
+        known = len(s.members) > 0
+    })
+    if !known { return }
+    let rc = setKernelList(&ips)
+    var was = 0
+    st.with(fn(s: mut &State) {
+        was = s.listed
+        // With nobody to seal with, a kernel that cannot seal will do.
+        if rc == 0 || len(ips) == 0 { s.listed = len(ips) }
+    })
+    if rc != 0 && len(ips) > 0 {
+        log(st, &("the kernel refused the list of sealed nodes: " + rc.toStr()))
+    } else if was != len(ips) && (was >= 0 || len(ips) > 0) {
+        log(st, &("sealing traffic with " + len(ips).toStr() + " nodes"))
+    }
+}
+
+// Has the kernel been given the list?
+pub fn isListed(st: &task.Shared[State]): bool {
+    var yes = false
+    st.with(fn(s: mut &State) { yes = s.listed >= 0 })
+    return yes
+}
+
+pub fn follow(st: &task.Shared[State], members: &[]plan.Member, on: &[]int, off: &[]int) {
+    st.with(fn(s: mut &State) {
+        s.members = []
+        for m in members { if m.id >= 0 && m.id < NODES { append(mut &s.members, m) } }
+        s.on = []
+        for id in on { append(mut &s.on, id) }
+        s.off = []
+        for id in off { append(mut &s.off, id) }
+    })
+    apply(st)
+}
+
+fn has(xs: &[]int, x: int): bool {
+    for y in xs { if y == x { return true } }
+    return false
+}
+
+// What the leader should write now. A node with no entry gets "1" for an exchange that is
+// newer than the time at which the entry was missed: one from before `mesh off` says
+// nothing about what the node runs today.
+pub fn leaderChanges(st: &task.Shared[State], srcNow: &str): []plan.Change {
+    var out: []plan.Change = []
+    st.with(fn(s: mut &State) {
+        let now = nowMs()
+        var proven: []int = []
+        for m in &s.members {
+            if has(&s.on, m.id) || has(&s.off, m.id) {
+                s.since[m.id] = 0
+                continue
+            }
+            if s.since[m.id] == 0 {
+                s.since[m.id] = now
+                s.links[m.id].wantKeys()
+            }
+            let ok = if m.id == s.myId { s.gen != 0 } else { s.links[m.id].provenSince(s.gen, s.since[m.id]) }
+            if ok { append(mut &proven, m.id) }
+        }
+        out = plan.leaderChanges(&s.members, &s.on, &s.off, &proven, srcNow)
+    })
+    return out
+}
+
+pub fn notLeader(st: &task.Shared[State]) {
+    st.with(fn(s: mut &State) { for i in 0..NODES { s.since[i] = 0 } })
+}

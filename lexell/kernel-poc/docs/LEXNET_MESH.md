@@ -1,9 +1,7 @@
 # LexNet Phase 2: sealed traffic between nodes
 
-Status, 2026-12-24, branch `feat/lexnet`: the sealing itself and the kernel's side of it
-are built (M2 and M3 of section 9). The key exchange, the supervision by `lexplex`, the
-list in Raft and `lexctl admin mesh` are not (M4): until then only a test gives the kernel
-its list of sealed nodes and the process its keys.
+Status, 2026-12-24, branch `feat/lexnet`: built (M2, M3 and M4 of section 9). The
+measurements of section 8 are still to be written down.
 
 ## 1. What it must do
 
@@ -29,9 +27,12 @@ Not sealed:
 | Ports 9442 (API) and 9443 (HTTP ingress) | The nodes must be able to talk when sealing is down. Requests on 9442 are signed, not secret: service logs and deployment specs cross it in clear, as today |
 | ARP, ICMP, IPv6 | Nodes know each other by IPv4 address only |
 
-The exemption goes by port number alone: a service that listens or connects on one of
-these ports speaks in clear. To limit it to the node's own sockets is not built. A clear
-answer from an exempt port is taken only where a TCP connection to that port exists.
+The exemption goes by port number alone, so no tenant may use one of these ports on the
+wire: `netpol` refuses a connect or send by a tenant to 9440..9444, and to a VIP whose
+target is one, and `bind` refuses it those ports. A service may still have one of them as
+the port of its virtual address, which the wire never carries. A tenant therefore cannot
+reach a server outside the cluster on 9443 or 9444 either. A clear answer from an exempt
+port is taken only where a TCP connection to that port exists.
 
 ## 3. Packet
 
@@ -59,11 +60,12 @@ a segment as before, and less when there are SACK blocks to send, which must fit
 ## 4. Who does it
 
 Ring 0 has no vector registers, so it cannot run AES-NI, and keys do not belong
-there. A new process seals and opens: `lexplex mesh <ip of this node>`, the same binary (to be
-started and watched by `lexplex`, M4). It holds the keys, in its memory only. Its main
-thread stays on core 0, where alone the rings can be set up, and reads keys from standard
-input; a worker cell, which the kernel places on another core if there is one, does the
-sealing.
+there. A process of its own seals and opens: `lexplex mesh <ip of this node>`, the same
+binary, started by `lexplex` with a pipe each way. It holds the keys, in its memory only.
+Its main thread stays on core 0, where alone the rings can be set up, and reads keys from
+standard input; a worker cell, which the kernel places on another core if there is one,
+does the sealing. `lexplex` waits for its `ready`, numbers each run, and starts it again at
+once when it ends (more slowly, up to 2 s apart, if it keeps ending).
 
 ```
 core 0 (owns the NIC)                      lexplex mesh's worker
@@ -91,56 +93,78 @@ core 0 (owns the NIC)                      lexplex mesh's worker
 
 ## 5. Keys
 
-The key exchange is not built (M4). The process takes `recv`, `send` and `drop` lines
-on standard input and answers each once it is in force.
+`user/lexplex_mesh.lxl` does the sessions, `user/lexmesh_plan.lxl` decides who and when.
 
-- `lexplex` will run the handshake that Raft uses (`authClientTcp`, hybrid ML-KEM and
-  X25519, both nodes' certificates checked) on a connection of its own, port 9444.
-  Raft's connection is not touched: a rekey there would risk an election.
-- The first encrypted message on it must be a magic such as `LEXMESH1`, so that a Raft
-  session cannot be taken for a mesh one.
-- Data keys are not derived from the handshake. Each receiver makes its receive key at
-  random, with a random key number, hands it to its own process, and then sends it to the
-  other side over the encrypted session. `lexplex` passes keys to the process through a
-  pipe.
-- A sender therefore gets a key only once the receiver holds it, so a change of keys loses
-  nothing. Old receive keys are kept for 30 s.
-- New keys every hour, or after 2^40 packets.
-- **A key is never given to a second process.** A new one would start its counter at
-  zero again and repeat nonces, which breaks AES-GCM. After a crash all peers get new
-  handshakes.
+- One session per exchange, on port 9444, with the handshake that Raft uses (hybrid
+  ML-KEM and X25519, both certificates checked) under names of its own
+  (`LEXPLEX-MESH-...`): neither a Raft session nor a mesh one can be completed as the
+  other. The first encrypted message of each side is `LEXMESH1`, the node's id and what
+  is wanted. The id must be the certificate's, and the address that of that member.
+- Of two nodes, the one with the lower address dials. The higher one, when it needs keys
+  (its process is new, or a key is worn), opens a session that only asks. So two
+  exchanges between a pair never cross, and one runs at a time. A newer session accepted
+  from a peer takes over from an older one: only the newest may give the process a key.
+- Data keys are not derived from the handshake. Each side makes its receive key at
+  random, with a random nonzero number, gives it to its own process (`recv`), and only
+  then sends it to the other, which puts it in force (`send`) and says so (`live`).
+  A sender therefore gets a key only once the receiver holds it.
+- **An old receive key goes only 30 s after the sender has left it**: after a packet
+  sealed with a newer one, or the sender's word that it uses one. An exchange that does
+  not come to its end leaves the key in use in place.
+- **A key belongs to one run of the process at each end.** If a process is new, the
+  exchange that began before is thrown away. A new run has no keys, so no counter is ever
+  started twice with one key, which would break AES-GCM. Keys are not logged, stored or
+  put on a command line.
+- A new key every hour (`mesh_rekey_ms` in the configuration), or after 2^40 packets (the
+  process says `worn`). Failed sessions are tried again after 50 ms, doubling to 2 s.
+- The port takes sessions from members' addresses only, 8 at a time and 2 from one node,
+  each with 3 s. Frames of a handshake, here and on Raft's port, are bounded by 64 KiB.
 - Replays: a window of 2,048 counters per key. A packet is marked as seen only after
   its tag has been checked.
-- Handshakes with one peer are tried again after 50 ms, doubling to 2 s. The port
-  handles a few at a time, because each costs a signature check.
 
-## 6. Failure
+## 6. The list, and failure
 
-The kernel keeps the list of sealed nodes apart from the process. It is set by
-`lexplex` and stays when the process dies.
+Raft holds `mesh/<node>` in its meta catalog: `1` sealed, `0` off, nothing: not yet. Two
+nodes seal when both have `1`; each gives the kernel the others' addresses. The list
+follows from Raft alone, never from whether keys exist: blocking port 9444 stops traffic,
+it never puts it in clear. On start, `lexplex` sets the list from what it has committed
+before it starts the API, the ingresses, failover or anything else of a service, and it
+sets it again every half second (a kernel may be hot-swapped under it). A member that is
+removed leaves the list. A node that is down, or whose process or `lexplex` is, stays.
+
+The kernel keeps the list apart from the process. For a peer on it, TCP waits longer than
+usual, because keys may have to be made again: data in flight is given up after 66
+retransmissions, at least 30 s, and a SYN after 3.6 s, never more than 500 ms apart.
+Elsewhere nothing has changed (data 6 retransmissions, about 2.5 s on a LAN; SYN 0.28 s).
 
 | Event | Result |
 |---|---|
-| Process dies | Its rings are freed. Frames for sealed nodes are dropped, so TCP sends them again. A new connection to one is not made: the kernel gives up an unanswered SYN after 0.28 s, as it does for any silent host. One with data in flight is given up after six retransmissions, about 2.5 s on a LAN, and the peer is not told: the process must be back, with keys, before that. `lexplex` will start a new process and run the handshakes (M4) |
+| Process dies | Its rings are freed. Frames for sealed nodes are dropped, so TCP sends them again. `lexplex` starts a new process and new exchanges; traffic is back within a few hundred ms |
 | `lexplex` dies | The process ends too, when its pipe closes. A returning `lexplex` starts a new one |
-| A peer restarts | It has no keys, so it dials. Our old key is dropped when the new one is confirmed |
+| A peer restarts | It has no keys, so it dials or asks. Our old key is dropped when the new one is in use |
+| Port 9444 blocked | The keys in use go on working. A node whose process is new gets no traffic until it is unblocked |
 | Clear packet from a sealed node | Dropped, except on the exempt ports |
 | Ring full | The send is refused as it is when the NIC's ring is full, and tried again |
+| Older version on a node that has `1` | It gets no service traffic. That is on purpose: `lexctl admin mesh off <node>` first |
 
-## 7. Upgrade
+## 7. Upgrade, and turning it off
 
-Not built (M4).
-
-- A node that can seal listens on 9444. The leader tries every node, and writes
-  `mesh/<node> = 1` to Raft for each handshake that succeeds. Raft is authenticated,
-  so nobody on the network can keep two nodes from sealing by blocking a port.
-- Two nodes seal when Raft has both. Until then they talk as they do today.
+- A node that can seal runs the process and listens on 9444. The leader writes
+  `mesh/<node> = 1` for a member without an entry once it has had an exchange with it
+  (for itself: once its process runs). Raft is authenticated, so nobody on the network
+  can keep two nodes from sealing by blocking a port.
+- An older node answers on no 9444 and stays unsealed. Traffic with it goes on as before.
+  Upgraded, it dials or asks at once. While the leader is an older node, nothing new is
+  written; a new leader does.
 - Sealing starts for connections that are already open too: the segment size is
   worked out for each send.
-- When all members are in the list, the leader sets `lexnet_require_src_slot`. The
-  source slot can be trusted then, because it arrives sealed.
-- Going back to an older version on a node: `lexctl admin mesh off <node>` first.
-  Without it that node gets no service traffic. That is on purpose.
+- `lexctl admin mesh off <node>` writes `0`, which the leader never writes over;
+  `mesh on <node>` removes it, and the leader writes `1` after a new exchange (one from
+  before says nothing about what the node runs now). Operator only, `POST /nodes/mesh`.
+  `admin nodes` and `/status` show each node's state.
+- When all members have `1`, the leader sets `lexnet_require_src_slot`: the source slot
+  can be trusted then, because it arrives sealed. A member without `1` (off, or a new or
+  older one) lifts it.
 
 ## 8. Cost
 
@@ -161,5 +185,5 @@ If traffic between nodes becomes much slower, the user decides.
 | M1 Benchmark between two nodes, and the cost of sealing one packet | Numbers for today's kernel |
 | M2 `user/lexmesh.lxl`: seal, open, keys, replay window, without I/O. Built | `user/lexmesh_test.lxl`, run by `tests/test_lexnet_sim.py`: altered in every byte, replayed, reordered, too old, wrong key, wrong address |
 | M3 Kernel: rings, sealed-node list, submit and receive hooks, `lexplex mesh`. Built | `tests/test_lexnet_mesh.py`, two KVM nodes with 2 and 1 CPU and a hostile network between them: nothing in clear to a sealed node; forged packets ignored; altered, replayed, reordered; process killed under load; no leaked frames |
-| M4 Port 9444, supervision by `lexplex`, Raft list, `lexctl admin mesh` | Capture on the switch has no known text; process killed under load; keys changed under load; old and new nodes mixed |
+| M4 Port 9444, supervision by `lexplex`, Raft list, `lexctl admin mesh`. Built | Gate 63 in `tests/test_lexplex_3node.py`, three KVM nodes: mixed with the version before and upgraded; nothing known or in clear on the switch; new keys and killed processes under load; 20 s without keys; off and on; reboot. `user/lexmesh_plan_test.lxl` for who dials and what the leader writes |
 | M5 Measurements, docs | Section 8 |

@@ -1,0 +1,154 @@
+// lexmesh_plan.lxl -- what lexplex decides about keys between nodes and about who seals,
+// with no sockets and no Raft in it (docs/LEXNET_MESH.md; lexplex_mesh.lxl acts on it).
+
+pub const NONE: int     = 0
+pub const EXCHANGE: int = 1             // dial the peer and change keys with it
+pub const ASK: int      = 2             // ask the peer to dial us
+
+pub const BACKOFF_MS: int     = 50
+pub const MAX_BACKOFF_MS: int = 2000
+
+pub const KEY: str     = "mesh/"                    // in CAT_META: "1" seals, "0" off
+pub const SRC_KEY: str = "lexnet_require_src_slot"
+
+// One node of a pair dials, so that two exchanges never cross: a crossed pair could leave
+// a sender on a key that the receiver is about to drop.
+pub fn dials(myIp: int, peerIp: int): bool { return myIp < peerIp }
+
+// What one node knows about its keys with one other. A generation is one run of the
+// sealing process: keys belong to it, and 0 is none.
+pub type Link = value record {
+    doneGen: int                        // the run of ours that has keys with the peer
+    doneAt: int                         // ms
+    want: bool                          // asked for, or a key is worn, or the last try failed
+    busy: bool
+    nextTry: int                        // ms
+    backoff: int
+    pub seq: int                        // of the newest session with the peer
+}
+
+pub fn newLink(): Link {
+    return Link{doneGen: 0, doneAt: 0, want: false, busy: false, nextTry: 0, backoff: BACKOFF_MS, seq: 0}
+}
+
+// What to do now.
+pub fn (l: &Link) due(dialer: bool, gen: int, nowMs: int, rekeyMs: int): int {
+    if gen == 0 || l.busy || nowMs < l.nextTry { return NONE }
+    let fresh = l.doneGen == gen && !l.want && !(dialer && nowMs - l.doneAt >= rekeyMs)
+    if fresh { return NONE }
+    return if dialer { EXCHANGE } else { ASK }
+}
+
+// A session starts, one that we dial or one that the peer does. It takes over from any
+// other with this peer: only the holder of the newest number may give a key to anyone.
+pub fn (l: mut &Link) begin(): int {
+    l.busy = true
+    l.want = false
+    l.seq += 1
+    return l.seq
+}
+
+pub fn (l: &Link) current(seq: int): bool { return l.seq == seq }
+
+fn (l: mut &Link) later(nowMs: int) {
+    l.nextTry = nowMs + l.backoff
+    l.backoff = if l.backoff * 2 > MAX_BACKOFF_MS { MAX_BACKOFF_MS } else { l.backoff * 2 }
+}
+
+// An exchange ends. It counts if it came through and the process that it began with is
+// still the one that runs.
+pub fn (l: mut &Link) end(seq: int, ok: bool, startGen: int, gen: int, nowMs: int) {
+    if seq != l.seq { return }
+    l.busy = false
+    if ok && startGen == gen && gen != 0 {
+        l.doneGen = gen
+        l.doneAt = nowMs
+        l.backoff = BACKOFF_MS
+        l.nextTry = 0
+    } else {
+        l.want = true
+        l.later(nowMs)
+    }
+}
+
+// The session that only asked has ended. The keys are still wanted, until the peer's
+// exchange brings them.
+pub fn (l: mut &Link) askEnded(seq: int, nowMs: int) {
+    if seq != l.seq { return }
+    l.busy = false
+    l.want = true
+    l.later(nowMs)
+}
+
+// The peer asked, or a key is worn: act at once.
+pub fn (l: mut &Link) wantKeys() {
+    l.want = true
+    l.nextTry = 0
+    l.backoff = BACKOFF_MS
+}
+
+// Has an exchange of this run of ours come through since `since`?
+pub fn (l: &Link) provenSince(gen: int, since: int): bool {
+    return gen != 0 && since > 0 && l.doneGen == gen && l.doneAt >= since
+}
+
+// Our process is a new one.
+pub fn (l: mut &Link) restarted() {
+    l.nextTry = 0
+    l.backoff = BACKOFF_MS
+}
+
+pub type Member = value record {
+    pub id: int
+    pub ip: int
+}
+
+fn has(xs: &[]int, x: int): bool {
+    for y in xs { if y == x { return true } }
+    return false
+}
+
+// The nodes that the kernel seals traffic with: those that Raft has, if it has us too.
+// It depends on nothing else, so that no failure makes a node send in clear.
+pub fn sealList(myId: int, members: &[]Member, on: &[]int): []int {
+    var ips: []int = []
+    if !has(on, myId) || !isMember(members, myId) { return ips }     // removed: none
+    for m in members { if m.id != myId && has(on, m.id) { append(mut &ips, m.ip) } }
+    return ips
+}
+
+pub type Change = record {
+    pub key: str
+    pub val: str
+    pub del: bool
+}
+
+fn isMember(members: &[]Member, id: int): bool {
+    for m in members { if m.id == id { return true } }
+    return false
+}
+
+// What the leader writes. `on` and `off` are the nodes that have "1" and "0", `proven`
+// those that it has exchanged keys with (itself included, once its process runs), and
+// `srcNow` the value of SRC_KEY. An "off" is never written over.
+pub fn leaderChanges(members: &[]Member, on: &[]int, off: &[]int, proven: &[]int, srcNow: &str): []Change {
+    var out: []Change = []
+    if len(members) == 0 { return out }
+    var all = true
+    for m in members {
+        if has(on, m.id) { continue }
+        all = false
+        if !has(off, m.id) && has(proven, m.id) {
+            append(mut &out, Change{key: KEY + m.id.toStr(), val: "1", del: false})
+        }
+    }
+    for id in on { if !isMember(members, id) { append(mut &out, Change{key: KEY + id.toStr(), val: "", del: true}) } }
+    for id in off { if !isMember(members, id) { append(mut &out, Change{key: KEY + id.toStr(), val: "", del: true}) } }
+    // The receiver may insist on the sender's service slot once every node seals.
+    if all && srcNow != "1" {
+        append(mut &out, Change{key: SRC_KEY.clone(), val: "1", del: false})
+    } else if !all && srcNow == "1" {
+        append(mut &out, Change{key: SRC_KEY.clone(), val: "0", del: false})
+    }
+    return out
+}

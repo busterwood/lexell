@@ -51,7 +51,8 @@ Found by reading, not yet reproduced:
   knows or guesses the service id and generation can close connections by
   forging one.
 - **D11.** Tenants share `127.0.0.1` with the host and each other. A listener on
-  a port outside 9440-9442 and 30000-39999 is reachable by every tenant.
+  a port outside 9440-9442 and 30000-39999 is reachable by every tenant. (With
+  Phase 2, 9443 and 9444 are closed too: LEXNET_MESH.md.)
 - **D12.** LexIngress (`:9443`) forwards `/ingress/<service>` without checking
   `exposeIngress` or visibility. It runs as the system, which every route mask
   admits, so a private service is reachable from outside over HTTP. An unknown
@@ -315,7 +316,7 @@ Not built:
 - Closing established connections when a rule changes. They go on.
 - Ingress for UDP. A service without egress rules still gets datagrams sent to its
   port from outside; one with rules gets them only from where it may send to.
-- Ports 9440-9442 and 30000-39999 stay closed to services at external addresses too.
+- Ports 9440-9444 and 30000-39999 stay closed to services at external addresses too.
 
 ## 5. Slices
 
