@@ -856,201 +856,61 @@ fn noFast(reason: &str): FastAnalysis {
     return FastAnalysis{fp: emptyFastPlan(), deps: [], reason: reason.toStr()}
 }
 
-// Analyzes whether query q is eligible for Stage 1 FAST incremental maintenance.
-pub fn analyzeFast(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, q: &Stmt, path: &[]str, up: &Up): Result[FastAnalysis, DbErr] {
-    if hasSubOrWin(q) { return Ok(noFast("query uses unsupported clause (DISTINCT, LIMIT, window, subquery, set operation, HAVING, or GROUPING SETS)")) }
-    if len(q.from) == 0 { return Ok(noFast("query has no FROM tables")) }
+fn resolveFastOpt(x: &Expr, allCols: &[]lexdb_sql.ColDef, allowAgg: bool): Option[Expr] {
+    if !lexdb_bind.immutable(x) || (!allowAgg && lexdb_bind.hasAgg(x)) { return None }
+    match resolveFastExpr(x, allCols) {
+        Ok(rx) { return Some(rx) }
+        Err(_) { return None }
+    }
+}
 
-    var tables: []Table = []
-    var aliases: []str = []
-    var joins: []Option[Expr] = []
-    var allCols: []lexdb_sql.ColDef = []
-    var tabOffsets: []int = []
-
+fn loadFastTables(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, q: &Stmt, path: &[]str, up: &Up,
+                  tables: mut &[]Table, aliases: mut &[]str, allCols: mut &[]lexdb_sql.ColDef,
+                  tabOffsets: mut &[]int): Result[str, DbErr] {
     for fi in 0..len(q.from) {
         let f = &q.from[fi]
         if f.sub >= 0 || f.lateral || len(f.using) > 0 || f.natural {
-            return Ok(noFast("FROM item is a subquery, LATERAL, or USING/NATURAL join"))
+            return Ok("FROM item is a subquery, LATERAL, or USING/NATURAL join")
         }
         if fi > 0 && f.join != lexdb_sql.J_INNER && f.join != lexdb_sql.J_CROSS && f.join != lexdb_sql.J_FIRST {
-            return Ok(noFast("outer joins are not supported for FAST refresh"))
+            return Ok("outer joins are not supported for FAST refresh")
         }
         match try (up.findTable)(st, txn, &f.table, path) {
             Some(t) {
-                if len(t.view) > 0 { return Ok(noFast("FAST refresh over views is not supported")) }
-                if len(t.pk) == 0 { return Ok(noFast("base table has no primary key")) }
-                // Reject duplicate base table (self-join) in Stage 1 for simplicity; FORCE falls back to COMPLETE.
-                for prev in tables { if prev.name == t.name { return Ok(noFast("self-joins are not supported for FAST refresh")) } }
-                append(mut &tabOffsets, len(allCols))
+                if len(t.view) > 0 { return Ok("FAST refresh over views is not supported") }
+                if len(t.pk) == 0 { return Ok("base table has no primary key") }
+                for prev in tables { if prev.name == t.name { return Ok("self-joins are not supported for FAST refresh") } }
+                append(tabOffsets, len(allCols))
                 let al = if len(f.alias) > 0 { f.alias.clone() } else { lexdb_sql.baseName(&t.name) }
                 for c in t.cols {
                     var cc = c.clone()
                     cc.name = al + "." + c.name
-                    append(mut &allCols, cc)
+                    append(allCols, cc)
                 }
-                append(mut &tables, t)
-                append(mut &aliases, al)
+                append(tables, t)
+                append(aliases, al)
             }
-            None { return Ok(noFast("base table not found")) }
+            None { return Ok("base table not found") }
         }
     }
+    return Ok("")
+}
 
-    // Resolve ON conditions and WHERE.
-    for fi in 0..len(q.from) {
-        match q.from[fi].on {
-            Some(onx) {
-                if !lexdb_bind.immutable(&onx) || lexdb_bind.hasAgg(&onx) {
-                    return Ok(noFast("volatile or aggregate expression in JOIN ON"))
-                }
-                match resolveFastExpr(&onx, &allCols) {
-                    Ok(rx) { append(mut &joins, Some(rx)) }
-                    Err(_) { return Ok(noFast("cannot resolve JOIN ON expression")) }
-                }
-            }
-            None { append(mut &joins, None) }
-        }
-    }
-    var whereOpt: Option[Expr] = None
-    match q.where {
-        Some(wx) {
-            if !lexdb_bind.immutable(&wx) || lexdb_bind.hasAgg(&wx) {
-                return Ok(noFast("volatile or aggregate expression in WHERE"))
-            }
-            match resolveFastExpr(&wx, &allCols) {
-                Ok(rx) { whereOpt = Some(rx) }
-                Err(_) { return Ok(noFast("cannot resolve WHERE expression")) }
-            }
-        }
-        None {}
-    }
-
-    // Check if query has aggregates or GROUP BY.
-    var anyAgg = len(q.group) > 0
-    for it in q.items {
-        if !it.star {
-            match it.expr {
-                Some(ex) { if lexdb_bind.hasAgg(&ex) { anyAgg = true } }
-                None {}
-            }
-        }
-    }
-
-    // Resolve GROUP BY expressions (also supporting positional GROUP BY 1, 2).
-    var grpExprs: []Expr = []
-    for gx in q.group {
-        if lexdb_sql.isGbAll(&gx) { return Ok(noFast("GROUP BY ALL is not supported for FAST refresh")) }
-        let pos = lexdb_sql.litInt(&gx)
-        if pos >= 1 && pos <= len(q.items) && !q.items[pos - 1].star {
-            match q.items[pos - 1].expr {
-                Some(ix) {
-                    if !lexdb_bind.immutable(&ix) || lexdb_bind.hasAgg(&ix) { return Ok(noFast("invalid GROUP BY item")) }
-                    match resolveFastExpr(&ix, &allCols) {
-                        Ok(rx) { append(mut &grpExprs, rx) }
-                        Err(_) { return Ok(noFast("cannot resolve GROUP BY expression")) }
-                    }
-                }
-                None { return Ok(noFast("invalid GROUP BY item")) }
-            }
-        } else {
-            if !lexdb_bind.immutable(&gx) || lexdb_bind.hasAgg(&gx) { return Ok(noFast("invalid GROUP BY expression")) }
-            match resolveFastExpr(&gx, &allCols) {
-                Ok(rx) { append(mut &grpExprs, rx) }
-                Err(_) { return Ok(noFast("cannot resolve GROUP BY expression")) }
-            }
-        }
-    }
-
-    // Expand SELECT items and validate each item.
-    var fastItems: []FastItem = []
-    var visIdx = 0
-    for it in q.items {
-        if it.star {
-            if anyAgg { return Ok(noFast("SELECT * with aggregation is not supported for FAST refresh")) }
-            for ti in 0..len(tables) {
-                if len(it.qual) > 0 && it.qual != aliases[ti] { continue }
-                let off = tabOffsets[ti]
-                for ci in 0..len(tables[ti].cols) {
-                    if lexdb_catalog.hiddenName(&tables[ti].cols[ci].name) { continue }
-                    let slot = off + ci
-                    append(mut &fastItems, FastItem{visCol: visIdx, aggKind: AGG_NONE,
-                                                    expr: Expr.Col(allCols[slot].name.clone(), slot),
-                                                    filter: None, nnCol: -1, sumCol: -1, sumSqCol: -1, sketchCol: -1,
-                                                    pctFrac: 0.0f, pctDesc: false, oraDia: false})
-                    visIdx += 1
-                }
-            }
-            continue
-        }
-        let ex = match it.expr {
-            Some(x) { lexdb_sql.cloneExpr(&x) }
-            None { return Ok(noFast("empty SELECT item")) }
-        }
-        if anyAgg {
-            let ar = parseFastAgg(&ex)
-            if ar.wasAgg {
-                if ar.kind == AGG_NONE || ar.isDistinct { return Ok(noFast("aggregate function not supported for FAST refresh")) }
-                if !lexdb_bind.immutable(&ar.arg) { return Ok(noFast("volatile expression inside aggregate")) }
-                let rArg = match resolveFastExpr(&ar.arg, &allCols) {
-                    Ok(rx) { rx }
-                    Err(_) { return Ok(noFast("cannot resolve aggregate argument")) }
-                }
-                var rFlt: Option[Expr] = None
-                match ar.flt {
-                    Some(fx) {
-                        if !lexdb_bind.immutable(&fx) || lexdb_bind.hasAgg(&fx) { return Ok(noFast("invalid FILTER expression")) }
-                        match resolveFastExpr(&fx, &allCols) {
-                            Ok(rx) { rFlt = Some(rx) }
-                            Err(_) { return Ok(noFast("cannot resolve FILTER expression")) }
-                        }
-                    }
-                    None {}
-                }
-                append(mut &fastItems, FastItem{visCol: visIdx, aggKind: ar.kind, expr: rArg, filter: rFlt,
-                                                nnCol: -1, sumCol: -1, sumSqCol: -1, sketchCol: -1,
-                                                pctFrac: ar.pctFrac, pctDesc: ar.pctDesc, oraDia: ar.oraDia})
-                visIdx += 1
-            } else {
-                if lexdb_bind.hasAgg(&ex) {
-                    return Ok(noFast("complex expression wrapping aggregate is not supported for FAST refresh"))
-                }
-                if !lexdb_bind.immutable(&ex) { return Ok(noFast("volatile expression in SELECT list")) }
-                let rEx = match resolveFastExpr(&ex, &allCols) {
-                    Ok(rx) { rx }
-                    Err(_) { return Ok(noFast("cannot resolve SELECT expression")) }
-                }
-                append(mut &fastItems, FastItem{visCol: visIdx, aggKind: AGG_NONE, expr: rEx, filter: None,
-                                                nnCol: -1, sumCol: -1, sumSqCol: -1, sketchCol: -1,
-                                                pctFrac: 0.0f, pctDesc: false, oraDia: false})
-                visIdx += 1
-            }
-        } else {
-            if !lexdb_bind.immutable(&ex) { return Ok(noFast("volatile expression in SELECT list")) }
-            let rEx = match resolveFastExpr(&ex, &allCols) {
-                Ok(rx) { rx }
-                Err(_) { return Ok(noFast("cannot resolve SELECT expression")) }
-            }
-            append(mut &fastItems, FastItem{visCol: visIdx, aggKind: AGG_NONE, expr: rEx, filter: None,
-                                            nnCol: -1, sumCol: -1, sumSqCol: -1, sketchCol: -1,
-                                            pctFrac: 0.0f, pctDesc: false, oraDia: false})
-            visIdx += 1
-        }
-    }
-
-    // Collect referenced columns per base table (including PK columns for FAST_PROJ/FAST_JOIN!).
+fn buildFastDeps(tables: &[]Table, tabOffsets: &[]int, anyAgg: bool, whereOpt: &Option[Expr],
+                 joins: &[]Option[Expr], grpExprs: &[]Expr, fastItems: &[]FastItem): []MvDep {
     var slots: []int = []
-    match whereOpt { Some(w) { collectSlots(&w, mut &slots) } None {} }
+    match whereOpt { Some(w) { collectSlots(w, mut &slots) } None {} }
     for j in joins { match j { Some(jx) { collectSlots(&jx, mut &slots) } None {} } }
     for g in grpExprs { collectSlots(&g, mut &slots) }
     for fi in fastItems {
         collectSlots(&fi.expr, mut &slots)
-        match fi.filter { Some(fx) { collectSlots(&fx, mut &slots) } None {} }
+        match &fi.filter { Some(fx) { collectSlots(fx, mut &slots) } None {} }
     }
     var deps: []MvDep = []
     for ti in 0..len(tables) {
         let off = tabOffsets[ti]
         let end = off + len(tables[ti].cols)
         var cs: []str = []
-        // Always include PK columns for non-agg key tracking.
         if !anyAgg {
             for pkc in tables[ti].pk {
                 let cn = &tables[ti].cols[pkc].name
@@ -1065,7 +925,120 @@ pub fn analyzeFast(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, q: &Stmt, 
         }
         append(mut &deps, MvDep{table: tables[ti].name.clone(), cols: cs})
     }
+    return deps
+}
 
+fn makeFastItem(visIdx: int, aggKind: int, expr: Expr, filter: Option[Expr], pctFrac: float, pctDesc: bool, oraDia: bool): FastItem {
+    return FastItem{visCol: visIdx, aggKind: aggKind, expr: expr, filter: filter,
+                    nnCol: -1, sumCol: -1, sumSqCol: -1, sketchCol: -1,
+                    pctFrac: pctFrac, pctDesc: pctDesc, oraDia: oraDia}
+}
+
+// Analyzes whether query q is eligible for Stage 1 FAST incremental maintenance.
+pub fn analyzeFast(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, q: &Stmt, path: &[]str, up: &Up): Result[FastAnalysis, DbErr] {
+    if hasSubOrWin(q) { return Ok(noFast("query uses unsupported clause (DISTINCT, LIMIT, window, subquery, set operation, HAVING, or GROUPING SETS)")) }
+    if len(q.from) == 0 { return Ok(noFast("query has no FROM tables")) }
+    var tables: []Table = []
+    var aliases: []str = []
+    var joins: []Option[Expr] = []
+    var allCols: []lexdb_sql.ColDef = []
+    var tabOffsets: []int = []
+    let loadErr = try loadFastTables(st, txn, q, path, up, mut &tables, mut &aliases, mut &allCols, mut &tabOffsets)
+    if len(loadErr) > 0 { return Ok(noFast(&loadErr)) }
+
+    for fi in 0..len(q.from) {
+        match &q.from[fi].on {
+            Some(onx) {
+                match resolveFastOpt(onx, &allCols, false) {
+                    Some(rx) { append(mut &joins, Some(rx)) }
+                    None { return Ok(noFast("invalid JOIN ON expression")) }
+                }
+            }
+            None { append(mut &joins, None) }
+        }
+    }
+    var whereOpt: Option[Expr] = None
+    match &q.where {
+        Some(wx) {
+            match resolveFastOpt(wx, &allCols, false) {
+                Some(rx) { whereOpt = Some(rx) }
+                None { return Ok(noFast("invalid WHERE expression")) }
+            }
+        }
+        None {}
+    }
+
+    var anyAgg = len(q.group) > 0
+    for it in q.items {
+        if !it.star {
+            match &it.expr { Some(ex) { if lexdb_bind.hasAgg(ex) { anyAgg = true } } None {} }
+        }
+    }
+
+    var grpExprs: []Expr = []
+    for gx in q.group {
+        if lexdb_sql.isGbAll(&gx) { return Ok(noFast("GROUP BY ALL is not supported for FAST refresh")) }
+        let pos = lexdb_sql.litInt(&gx)
+        let target = if pos >= 1 && pos <= len(q.items) && !q.items[pos - 1].star {
+            match &q.items[pos - 1].expr { Some(ix) { ix } None { return Ok(noFast("invalid GROUP BY item")) } }
+        } else { &gx }
+        match resolveFastOpt(target, &allCols, false) {
+            Some(rx) { append(mut &grpExprs, rx) }
+            None { return Ok(noFast("invalid GROUP BY expression")) }
+        }
+    }
+
+    var fastItems: []FastItem = []
+    var visIdx = 0
+    for it in q.items {
+        if it.star {
+            if anyAgg { return Ok(noFast("SELECT * with aggregation is not supported for FAST refresh")) }
+            for ti in 0..len(tables) {
+                if len(it.qual) > 0 && it.qual != aliases[ti] { continue }
+                let off = tabOffsets[ti]
+                for ci in 0..len(tables[ti].cols) {
+                    if lexdb_catalog.hiddenName(&tables[ti].cols[ci].name) { continue }
+                    let slot = off + ci
+                    append(mut &fastItems, makeFastItem(visIdx, AGG_NONE, Expr.Col(allCols[slot].name.clone(), slot), None, 0.0f, false, false))
+                    visIdx += 1
+                }
+            }
+            continue
+        }
+        let ex = match &it.expr { Some(x) { lexdb_sql.cloneExpr(x) } None { return Ok(noFast("empty SELECT item")) } }
+        if anyAgg {
+            let ar = parseFastAgg(&ex)
+            if ar.wasAgg {
+                if ar.kind == AGG_NONE || ar.isDistinct { return Ok(noFast("aggregate function not supported for FAST refresh")) }
+                let rArg = match resolveFastOpt(&ar.arg, &allCols, true) {
+                    Some(rx) { rx }
+                    None { return Ok(noFast("invalid aggregate argument")) }
+                }
+                var rFlt: Option[Expr] = None
+                match &ar.flt {
+                    Some(fx) {
+                        match resolveFastOpt(fx, &allCols, false) {
+                            Some(rx) { rFlt = Some(rx) }
+                            None { return Ok(noFast("invalid FILTER expression")) }
+                        }
+                    }
+                    None {}
+                }
+                append(mut &fastItems, makeFastItem(visIdx, ar.kind, rArg, rFlt, ar.pctFrac, ar.pctDesc, ar.oraDia))
+                visIdx += 1
+                continue
+            }
+        }
+        match resolveFastOpt(&ex, &allCols, false) {
+            Some(rx) {
+                append(mut &fastItems, makeFastItem(visIdx, AGG_NONE, rx, None, 0.0f, false, false))
+                visIdx += 1
+            }
+            None { return Ok(noFast("invalid or aggregate-wrapping expression in SELECT list")) }
+        }
+    }
+
+    let deps = buildFastDeps(&tables, &tabOffsets, anyAgg, &whereOpt, &joins, &grpExprs, &fastItems)
     var eqPairs: []EqPair = []
     for j in joins { match j { Some(jx) { collectEqPairs(&jx, &tabOffsets, &tables, mut &eqPairs) } None {} } }
     match whereOpt { Some(w) { collectEqPairs(&w, &tabOffsets, &tables, mut &eqPairs) } None {} }
@@ -1702,10 +1675,190 @@ fn expandJoinDeltas(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, fp: &Fast
     return Ok(JoinExp{rows: joinedRows, signs: signs, pks: pks})
 }
 
+fn collectMvDeltaRows(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, mv: &MvMeta, fp: &FastPlan,
+                      stmtDeltas: &[]DeltaRec, z: &lexdb_time.Zone, up: &Up,
+                      rows: mut &[][]Val, signs: mut &[]int, rowPks: mut &[]str): Result[Unit, DbErr] {
+    for ti in 0..len(fp.tables) {
+        let tbKey = &fp.tables[ti].name
+        var relevant: []DeltaRec = []
+        for d in stmtDeltas {
+            if d.table == tbKey && deltaTouchesDep(&fp.tables[ti], &mv.deps[ti], &d) {
+                append(mut &relevant, d.clone())
+            }
+        }
+        if len(relevant) == 0 { continue }
+        if len(fp.tables) == 1 {
+            for d in relevant {
+                if try passesConds(fp, &d.row, z, up) {
+                    append(rows, collections.copyOf(&d.row))
+                    append(signs, d.sign)
+                    if !fp.isAgg { append(rowPks, fitMvGk(encBasePk(&fp.tables[0], &d.row))) }
+                }
+            }
+        } else {
+            let je = try expandJoinDeltas(st, txn, fp, ti, &relevant, z, up)
+            for k in 0..len(je.rows) {
+                append(rows, collections.copyOf(&je.rows[k]))
+                append(signs, je.signs[k])
+                if !fp.isAgg { append(rowPks, je.pks[k].clone()) }
+            }
+        }
+    }
+    return Ok(Unit{})
+}
+
+fn collapseProjDeltas(fp: &FastPlan, mvKeyStr: &str, mvTab: &Table, rows: &[][]Val, signs: &[]int,
+                      rowPks: &[]str, mark: int, z: &lexdb_time.Zone, up: &Up): Result[[]PendingDelta, DbErr] {
+    var out: []PendingDelta = []
+    var byKey: SecureMap[str, int] = newSecureMap()
+    for ri in 0..len(rows) {
+        let gk = rowPks[ri].clone()
+        let sg = signs[ri]
+        var vis: []Val = []
+        for it in fp.items {
+            let v = try (up.eval)(&fp.allCols, &rows[ri], &it.expr, z)
+            append(mut &vis, try lexdb_ops.coerceZ(v, &mvTab.cols[it.visCol].typ, z))
+        }
+        match byKey.get(&gk) {
+            Some(idx) {
+                out[idx].dSign += sg
+                if sg > 0 { out[idx].visRow = vis }
+            }
+            None {
+                byKey.put(gk.clone(), len(out))
+                var pd = emptyPending(mark, mvKeyStr, false, false, false)
+                pd.gk = gk
+                pd.visRow = vis
+                pd.dSign = sg
+                append(mut &out, pd)
+            }
+        }
+    }
+    return Ok(out)
+}
+
+fn accumAggItem(fp: &FastPlan, mvTab: &Table, k: int, r: &[]Val, sg: int, pd: mut &PendingDelta,
+                anySketch: bool, hlls: mut &[][]lexdb_sketch.Hll, tds: mut &[][]lexdb_sketch.TDigest,
+                idx: int, z: &lexdb_time.Zone, up: &Up): Result[Unit, DbErr] {
+    let it = &fp.items[k]
+    let ak = it.aggKind
+    if ak == AGG_NONE { return Ok(Unit{}) }
+    match it.filter {
+        Some(fx) {
+            let fv = try (up.eval)(&fp.allCols, r, &fx, z)
+            match lexdb_ops.truth(&fv) { Some(b) { if !b { return Ok(Unit{}) } } None { return Ok(Unit{}) } }
+        }
+        None {}
+    }
+    if ak == AGG_COUNT_STAR { pd.dNn[k] += sg; return Ok(Unit{}) }
+    let av = try (up.eval)(&fp.allCols, r, &it.expr, z)
+    if lexdb_ops.isNull(&av) { return Ok(Unit{}) }
+    pd.dNn[k] += sg
+    if sg < 0 { pd.dHasNeg[k] = true }
+    if ak == AGG_SUM || ak == AGG_AVG {
+        pd.dSum[k] = try signedAdd(&pd.dSum[k], &av, sg)
+    } else if isVarAgg(ak) {
+        let x = try lexdb_agg.varNumOf(&av, &varFname(ak))
+        let sq = try lexdb_ops.arith(lexdb_ops.OP_MUL, &x, &x)
+        pd.dSum[k] = try signedAdd(&pd.dSum[k], &x, sg)
+        pd.dSumSq[k] = try signedAdd(&pd.dSumSq[k], &sq, sg)
+    } else if ak == AGG_BOOL_AND || ak == AGG_BOOL_OR {
+        match lexdb_ops.truth(&av) {
+            Some(b) { if b { pd.dSum[k] = try signedAdd(&pd.dSum[k], &Val.Int(1), sg) } }
+            None { return Err(err("42883", "boolean aggregate requires a boolean argument")) }
+        }
+    } else if ak == AGG_BIT_XOR {
+        pd.dXor[k] = pd.dXor[k] ^ (try bitIntVal(&av))
+    } else if ak == AGG_MIN || ak == AGG_MAX {
+        let cv = try lexdb_ops.coerceZ(av.clone(), &mvTab.cols[it.visCol].typ, z)
+        if sg > 0 { pd.dExtAdd[k] = try extPick(&pd.dExtAdd[k], &cv, ak == AGG_MAX) }
+        else { pd.dExtDel[k] = try extPick(&pd.dExtDel[k], &cv, ak == AGG_MAX) }
+    } else if anySketch && sg > 0 {
+        if ak == AGG_HLL_AGG {
+            match &av {
+                Val.Bytes(b) { let hh = try lexdb_sketch.hllFromBytes(b); hlls[idx][k].merge(&hh) }
+                else { return Err(err("42883", "approx_count_distinct_agg requires a bytea sketch")) }
+            }
+        } else if isHllAgg(ak) {
+            hlls[idx][k].addVal(&av)
+        } else if ak == AGG_TDIGEST_AGG {
+            match &av {
+                Val.Bytes(b) { let tt = try lexdb_sketch.tdFromBytes(b); tds[idx][k].merge(&tt) }
+                else { return Err(err("42883", "approx_percentile_agg requires a bytea sketch")) }
+            }
+        } else if isTdAgg(ak) {
+            match lexdb_ops.asFloat(&av) {
+                Some(fv) { tds[idx][k].addFloat(fv) }
+                None { return Err(err("42883", "approx_percentile requires a numeric argument")) }
+            }
+        }
+    }
+    return Ok(Unit{})
+}
+
+fn collapseAggDeltas(fp: &FastPlan, mvKeyStr: &str, mvTab: &Table, rows: &[][]Val, signs: &[]int,
+                     mark: int, z: &lexdb_time.Zone, up: &Up): Result[[]PendingDelta, DbErr] {
+    let nItems = len(fp.items)
+    var anySketch = false
+    for it in fp.items { if isSketchAgg(it.aggKind) { anySketch = true; break } }
+    var out: []PendingDelta = []
+    var byGk: SecureMap[str, int] = newSecureMap()
+    var grpHlls: [][]lexdb_sketch.Hll = []
+    var grpTds: [][]lexdb_sketch.TDigest = []
+    for ri in 0..len(rows) {
+        let r = &rows[ri]
+        let sg = signs[ri]
+        var gVals: []Val = []
+        for gx in fp.group { append(mut &gVals, try (up.eval)(&fp.allCols, r, &gx, z)) }
+        let gk = encGroupKey(&gVals)
+        var idx = -1
+        match byGk.get(&gk) {
+            Some(i) { idx = i }
+            None {
+                idx = len(out)
+                byGk.put(gk.clone(), idx)
+                var visRow: []Val = array(nItems, Val.Null)
+                for k in 0..nItems {
+                    if fp.items[k].aggKind == AGG_NONE {
+                        let gv = try (up.eval)(&fp.allCols, r, &fp.items[k].expr, z)
+                        visRow[k] = try lexdb_ops.coerceZ(gv, &mvTab.cols[fp.items[k].visCol].typ, z)
+                    }
+                }
+                append(mut &out, PendingDelta{mark: mark, mvKey: mvKeyStr.toStr(), fullRefresh: false, truncate: false,
+                                              isAgg: true, globalAgg: fp.globalAgg, gk: gk, gVals: gVals, visRow: visRow,
+                                              dCnt: 0, dNn: array(nItems, 0), dSum: array(nItems, Val.Null),
+                                              dSumSq: array(nItems, Val.Null), dXor: array(nItems, 0),
+                                              dExtAdd: array(nItems, Val.Null), dExtDel: array(nItems, Val.Null),
+                                              dHasNeg: array(nItems, false), dSketch: array(nItems, ""), dSign: 0})
+                if anySketch {
+                    var hs: []lexdb_sketch.Hll = []
+                    var ts: []lexdb_sketch.TDigest = []
+                    for _ in 0..nItems { append(mut &hs, lexdb_sketch.newHll()); append(mut &ts, lexdb_sketch.newTDigest()) }
+                    append(mut &grpHlls, hs)
+                    append(mut &grpTds, ts)
+                }
+            }
+        }
+        out[idx].dCnt += sg
+        for k in 0..nItems {
+            try accumAggItem(fp, mvTab, k, r, sg, mut &out[idx], anySketch, mut &grpHlls, mut &grpTds, idx, z, up)
+        }
+    }
+    if anySketch {
+        for gi in 0..len(out) {
+            for k in 0..nItems {
+                let ak = fp.items[k].aggKind
+                if isHllAgg(ak) && !grpHlls[gi][k].isEmpty() { out[gi].dSketch[k] = grpHlls[gi][k].toBytes() }
+                else if isTdAgg(ak) && !grpTds[gi][k].isEmpty() { out[gi].dSketch[k] = grpTds[gi][k].toBytes() }
+            }
+        }
+    }
+    return Ok(out)
+}
+
 // Computes collapsed MV-level PendingDelta entries for one MV from one statement's base-table deltas.
 fn computeMvDeltas(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, mv: &MvMeta, mvTab: &Table,
                    stmtDeltas: &[]DeltaRec, mark: int, up: &Up): Result[[]PendingDelta, DbErr] {
-    // Check if any modified table had a TRUNCATE.
     for d in stmtDeltas {
         if d.sign == 0 {
             for dep in mv.deps {
@@ -1717,7 +1870,6 @@ fn computeMvDeltas(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, mv: &MvMet
         }
     }
     if mv.mode == MV_COMPLETE || mv.fastKind == FAST_NONE {
-        // Check if any delta actually touched a referenced column of this MV.
         var any = false
         for d in stmtDeltas {
             for dep in mv.deps {
@@ -1732,215 +1884,16 @@ fn computeMvDeltas(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, mv: &MvMet
         if !any { return Ok([]) }
         return Ok([emptyPending(mark, &mv.key, true, false, false)])
     }
-
     let fp = try getCachedPlan(st, txn, mv, mvTab, up)
-    if fp.kind == FAST_NONE {
-        return Ok([emptyPending(mark, &mv.key, true, false, false)])
-    }
+    if fp.kind == FAST_NONE { return Ok([emptyPending(mark, &mv.key, true, false, false)]) }
     let z = txn.sql.zone.clone()
-
-    // Collect passing combined rows (with sign and PK key) across all affected FROM tables.
     var rows: [][]Val = []
     var signs: []int = []
     var rowPks: []str = []
-    for ti in 0..len(fp.tables) {
-        let tbKey = &fp.tables[ti].name
-        var relevant: []DeltaRec = []
-        for d in stmtDeltas {
-            if d.table == tbKey && deltaTouchesDep(&fp.tables[ti], &mv.deps[ti], &d) {
-                append(mut &relevant, d.clone())
-            }
-        }
-        if len(relevant) == 0 { continue }
-        if len(fp.tables) == 1 {
-            for d in relevant {
-                if try passesConds(&fp, &d.row, &z, up) {
-                    append(mut &rows, collections.copyOf(&d.row))
-                    append(mut &signs, d.sign)
-                    if !fp.isAgg { append(mut &rowPks, fitMvGk(encBasePk(&fp.tables[0], &d.row))) }
-                }
-            }
-        } else {
-            let je = try expandJoinDeltas(st, txn, &fp, ti, &relevant, &z, up)
-            for k in 0..len(je.rows) {
-                append(mut &rows, collections.copyOf(&je.rows[k]))
-                append(mut &signs, je.signs[k])
-                if !fp.isAgg { append(mut &rowPks, je.pks[k].clone()) }
-            }
-        }
-    }
-
-    // ClickHouse empty-delta short-circuit: 0 matching delta rows -> 0 MV work!
+    try collectMvDeltaRows(st, txn, mv, &fp, stmtDeltas, &z, up, mut &rows, mut &signs, mut &rowPks)
     if len(rows) == 0 { return Ok([]) }
-
-    let nItems = len(fp.items)
-    if !fp.isAgg {
-        // Projection / filter / join-project MV: collapse by row PK so -old/+new for same PK updates cleanly.
-        var out: []PendingDelta = []
-        var byKey: SecureMap[str, int] = newSecureMap()
-        for ri in 0..len(rows) {
-            let gk = rowPks[ri].clone()
-            let sg = signs[ri]
-            var vis: []Val = []
-            for it in fp.items {
-                let v = try (up.eval)(&fp.allCols, &rows[ri], &it.expr, &z)
-                append(mut &vis, try lexdb_ops.coerceZ(v, &mvTab.cols[it.visCol].typ, &z))
-            }
-            match byKey.get(&gk) {
-                Some(idx) {
-                    out[idx].dSign += sg
-                    if sg > 0 { out[idx].visRow = vis }
-                }
-                None {
-                    byKey.put(gk.clone(), len(out))
-                    var pd = emptyPending(mark, &mv.key, false, false, false)
-                    pd.gk = gk
-                    pd.visRow = vis
-                    pd.dSign = sg
-                    append(mut &out, pd)
-                }
-            }
-        }
-        return Ok(out)
-    }
-
-    // Aggregate MV (single-table or join): vectorized in-memory pre-aggregation over ONLY the delta batch!
-    var anySketch = false
-    for it in fp.items { if isSketchAgg(it.aggKind) { anySketch = true; break } }
-    var out: []PendingDelta = []
-    var byGk: SecureMap[str, int] = newSecureMap()
-    // Per-group live sketch accumulators during this statement batch (serialized once at end).
-    var grpHlls: [][]lexdb_sketch.Hll = []
-    var grpTds: [][]lexdb_sketch.TDigest = []
-
-    for ri in 0..len(rows) {
-        let r = &rows[ri]
-        let sg = signs[ri]
-        var gVals: []Val = []
-        for gx in fp.group { append(mut &gVals, try (up.eval)(&fp.allCols, r, &gx, &z)) }
-        let gk = encGroupKey(&gVals)
-
-        var idx = -1
-        match byGk.get(&gk) {
-            Some(i) { idx = i }
-            None {
-                idx = len(out)
-                byGk.put(gk.clone(), idx)
-                var visRow: []Val = array(nItems, Val.Null)
-                for k in 0..nItems {
-                    if fp.items[k].aggKind == AGG_NONE {
-                        let gv = try (up.eval)(&fp.allCols, r, &fp.items[k].expr, &z)
-                        visRow[k] = try lexdb_ops.coerceZ(gv, &mvTab.cols[fp.items[k].visCol].typ, &z)
-                    }
-                }
-                append(mut &out, PendingDelta{mark: mark, mvKey: mv.key.clone(), fullRefresh: false, truncate: false,
-                                              isAgg: true, globalAgg: fp.globalAgg, gk: gk, gVals: gVals, visRow: visRow,
-                                              dCnt: 0, dNn: array(nItems, 0), dSum: array(nItems, Val.Null),
-                                              dSumSq: array(nItems, Val.Null), dXor: array(nItems, 0),
-                                              dExtAdd: array(nItems, Val.Null), dExtDel: array(nItems, Val.Null),
-                                              dHasNeg: array(nItems, false), dSketch: array(nItems, ""), dSign: 0})
-                if anySketch {
-                    var hs: []lexdb_sketch.Hll = []
-                    var ts: []lexdb_sketch.TDigest = []
-                    for _ in 0..nItems {
-                        append(mut &hs, lexdb_sketch.newHll())
-                        append(mut &ts, lexdb_sketch.newTDigest())
-                    }
-                    append(mut &grpHlls, hs)
-                    append(mut &grpTds, ts)
-                }
-            }
-        }
-        out[idx].dCnt += sg
-        for k in 0..nItems {
-            let it = &fp.items[k]
-            let ak = it.aggKind
-            if ak == AGG_NONE { continue }
-            var passFlt = true
-            match it.filter {
-                Some(fx) {
-                    let fv = try (up.eval)(&fp.allCols, r, &fx, &z)
-                    match lexdb_ops.truth(&fv) { Some(b) { passFlt = b } None { passFlt = false } }
-                }
-                None {}
-            }
-            if !passFlt { continue }
-            if ak == AGG_COUNT_STAR {
-                out[idx].dNn[k] += sg
-                continue
-            }
-            let av = try (up.eval)(&fp.allCols, r, &it.expr, &z)
-            if lexdb_ops.isNull(&av) { continue }
-            out[idx].dNn[k] += sg
-            if sg < 0 { out[idx].dHasNeg[k] = true }
-            if ak == AGG_SUM || ak == AGG_AVG {
-                out[idx].dSum[k] = try signedAdd(&out[idx].dSum[k], &av, sg)
-            } else if isVarAgg(ak) {
-                let x = try lexdb_agg.varNumOf(&av, &varFname(ak))
-                let sq = try lexdb_ops.arith(lexdb_ops.OP_MUL, &x, &x)
-                out[idx].dSum[k] = try signedAdd(&out[idx].dSum[k], &x, sg)
-                out[idx].dSumSq[k] = try signedAdd(&out[idx].dSumSq[k], &sq, sg)
-            } else if ak == AGG_BOOL_AND || ak == AGG_BOOL_OR {
-                match lexdb_ops.truth(&av) {
-                    Some(b) { if b { out[idx].dSum[k] = try signedAdd(&out[idx].dSum[k], &Val.Int(1), sg) } }
-                    None { return Err(err("42883", "boolean aggregate requires a boolean argument")) }
-                }
-            } else if ak == AGG_BIT_XOR {
-                let bv = try bitIntVal(&av)
-                out[idx].dXor[k] = out[idx].dXor[k] ^ bv
-            } else if ak == AGG_MIN || ak == AGG_MAX {
-                let isMax = ak == AGG_MAX
-                let cv = try lexdb_ops.coerceZ(av.clone(), &mvTab.cols[it.visCol].typ, &z)
-                if sg > 0 {
-                    out[idx].dExtAdd[k] = try extPick(&out[idx].dExtAdd[k], &cv, isMax)
-                } else {
-                    out[idx].dExtDel[k] = try extPick(&out[idx].dExtDel[k], &cv, isMax)
-                }
-            } else if ak == AGG_HLL_AGG {
-                if sg > 0 {
-                    match &av {
-                        Val.Bytes(b) {
-                            let hh = try lexdb_sketch.hllFromBytes(b)
-                            grpHlls[idx][k].merge(&hh)
-                        }
-                        else { return Err(err("42883", "approx_count_distinct_agg requires a bytea sketch")) }
-                    }
-                }
-            } else if isHllAgg(ak) {
-                if sg > 0 { grpHlls[idx][k].addVal(&av) }
-            } else if ak == AGG_TDIGEST_AGG {
-                if sg > 0 {
-                    match &av {
-                        Val.Bytes(b) {
-                            let tt = try lexdb_sketch.tdFromBytes(b)
-                            grpTds[idx][k].merge(&tt)
-                        }
-                        else { return Err(err("42883", "approx_percentile_agg requires a bytea sketch")) }
-                    }
-                }
-            } else if isTdAgg(ak) {
-                if sg > 0 {
-                    match lexdb_ops.asFloat(&av) {
-                        Some(fv) { grpTds[idx][k].addFloat(fv) }
-                        None { return Err(err("42883", "approx_percentile requires a numeric argument")) }
-                    }
-                }
-            }
-        }
-    }
-    if anySketch {
-        for gi in 0..len(out) {
-            for k in 0..nItems {
-                let ak = fp.items[k].aggKind
-                if isHllAgg(ak) && !grpHlls[gi][k].isEmpty() {
-                    out[gi].dSketch[k] = grpHlls[gi][k].toBytes()
-                } else if isTdAgg(ak) && !grpTds[gi][k].isEmpty() {
-                    out[gi].dSketch[k] = grpTds[gi][k].toBytes()
-                }
-            }
-        }
-    }
-    return Ok(out)
+    if !fp.isAgg { return collapseProjDeltas(&fp, &mv.key, mvTab, &rows, &signs, &rowPks, mark, &z, up) }
+    return collapseAggDeltas(&fp, &mv.key, mvTab, &rows, &signs, mark, &z, up)
 }
 
 // ---- Stage 3: Sharded append-only companion deltaTree codec, merge-on-read, and atomic folding
@@ -2269,6 +2222,86 @@ fn aggNeedsReprobe(fp: &FastPlan, oldOpt: &Option[[]Val], d: &PendingDelta, newC
     return Ok(false)
 }
 
+fn intAt(row: &[]Val, col: int): int {
+    return match row[col] { Val.Int(x) { x } else { 0 } }
+}
+
+fn mergeAggItem(it: &FastItem, mvTab: &Table, mv: &MvMeta, k: int, newRow: mut &[]Val, d: &PendingDelta,
+                isNew: bool, newCnt: int, z: &lexdb_time.Zone): Result[Unit, DbErr] {
+    let ak = it.aggKind
+    if ak == AGG_NONE { return Ok(Unit{}) }
+    if ak == AGG_COUNT_STAR || ak == AGG_COUNT_EXPR {
+        newRow[it.visCol] = Val.Int(max(intAt(newRow, it.visCol) + d.dNn[k], 0))
+        return Ok(Unit{})
+    }
+    if isHllAgg(ak) {
+        let skCol = if ak == AGG_HLL { it.sketchCol } else { it.visCol }
+        if newCnt <= 0 {
+            newRow[skCol] = Val.Null
+            if ak == AGG_HLL { newRow[it.visCol] = Val.Int(0) }
+        } else if len(d.dSketch[k]) > 0 {
+            let oldSk = match &newRow[skCol] { Val.Bytes(b) { b.clone() } else { "" } }
+            let merged = try lexdb_sketch.hllMergeBytes(&oldSk, &d.dSketch[k])
+            if isNew || merged != oldSk {
+                newRow[skCol] = if len(merged) == 0 { Val.Null } else { Val.Bytes(merged.clone()) }
+                if ak == AGG_HLL { newRow[it.visCol] = Val.Int(try lexdb_sketch.hllEstimateBytes(&merged)) }
+            }
+        }
+        return Ok(Unit{})
+    }
+    if isTdAgg(ak) {
+        let skCol = if ak == AGG_TDIGEST { it.sketchCol } else { it.visCol }
+        if newCnt <= 0 {
+            newRow[skCol] = Val.Null
+            if ak == AGG_TDIGEST { newRow[it.visCol] = Val.Null }
+        } else if len(d.dSketch[k]) > 0 {
+            let oldSk = match &newRow[skCol] { Val.Bytes(b) { b.clone() } else { "" } }
+            let merged = try lexdb_sketch.tdMergeBytes(&oldSk, &d.dSketch[k])
+            newRow[skCol] = if len(merged) == 0 { Val.Null } else { Val.Bytes(merged.clone()) }
+            if ak == AGG_TDIGEST {
+                let p = if it.pctDesc { 1.0f - it.pctFrac } else { it.pctFrac }
+                newRow[it.visCol] = match try lexdb_sketch.tdQuantileBytes(&merged, p) { Some(qv) { Val.Float(qv) } None { Val.Null } }
+            }
+        }
+        return Ok(Unit{})
+    }
+    let oldNn = intAt(newRow, it.nnCol)
+    let newNn = max(oldNn + d.dNn[k], 0)
+    newRow[it.nnCol] = Val.Int(newNn)
+    if ak == AGG_SUM {
+        newRow[it.visCol] = if newNn == 0 { Val.Null } else { try lexdb_ops.coerceZ(try combineSum(&newRow[it.visCol], &d.dSum[k]), &mvTab.cols[it.visCol].typ, z) }
+    } else if ak == AGG_AVG {
+        if newNn == 0 { newRow[it.sumCol] = Val.Null; newRow[it.visCol] = Val.Null }
+        else {
+            newRow[it.sumCol] = try lexdb_ops.coerceZ(try combineSum(&newRow[it.sumCol], &d.dSum[k]), &mvTab.cols[it.sumCol].typ, z)
+            let av = try avgVal(&newRow[it.sumCol], newNn, &mvTab.cols[it.visCol].typ, mv.mdialect)
+            newRow[it.visCol] = try lexdb_ops.coerceZ(av, &mvTab.cols[it.visCol].typ, z)
+        }
+    } else if isVarAgg(ak) {
+        if newNn == 0 { newRow[it.sumCol] = Val.Null; newRow[it.sumSqCol] = Val.Null; newRow[it.visCol] = Val.Null }
+        else {
+            newRow[it.sumCol] = try lexdb_ops.coerceZ(try combineSum(&newRow[it.sumCol], &d.dSum[k]), &mvTab.cols[it.sumCol].typ, z)
+            newRow[it.sumSqCol] = try lexdb_ops.coerceZ(try combineSum(&newRow[it.sumSqCol], &d.dSumSq[k]), &mvTab.cols[it.sumSqCol].typ, z)
+            let vr = try lexdb_agg.varResult(&varFname(ak), newNn, &newRow[it.sumCol], &newRow[it.sumSqCol])
+            newRow[it.visCol] = try lexdb_ops.coerceZ(vr, &mvTab.cols[it.visCol].typ, z)
+        }
+    } else if ak == AGG_BOOL_AND || ak == AGG_BOOL_OR {
+        let newTrue = max(intAt(newRow, it.sumCol) + (match d.dSum[k] { Val.Int(x) { x } else { 0 } }), 0)
+        newRow[it.sumCol] = Val.Int(newTrue)
+        newRow[it.visCol] = if newNn == 0 { Val.Null } else { Val.Bool(if ak == AGG_BOOL_AND { newTrue == newNn } else { newTrue > 0 }) }
+    } else if ak == AGG_BIT_XOR {
+        let newX = if newNn == 0 { 0 } else { intAt(newRow, it.sumCol) ^ d.dXor[k] }
+        newRow[it.sumCol] = Val.Int(newX)
+        newRow[it.visCol] = if newNn == 0 { if it.oraDia { Val.Num(Decimal.zero()) } else { Val.Null } }
+                            else { try lexdb_ops.coerceZ(Val.Int(newX), &mvTab.cols[it.visCol].typ, z) }
+    } else if ak == AGG_MIN || ak == AGG_MAX {
+        if newNn == 0 { newRow[it.visCol] = Val.Null }
+        else if oldNn == 0 { newRow[it.visCol] = try lexdb_ops.coerceZ(d.dExtAdd[k].clone(), &mvTab.cols[it.visCol].typ, z) }
+        else { newRow[it.visCol] = try lexdb_ops.coerceZ(try extPick(&newRow[it.visCol], &d.dExtAdd[k], ak == AGG_MAX), &mvTab.cols[it.visCol].typ, z) }
+    }
+    return Ok(Unit{})
+}
+
 // Applies one coalesced aggregate delta d onto oldOpt in O(1), producing the updated full backing row.
 fn mergeAggRow(fp: &FastPlan, mvTab: &Table, mv: &MvMeta, oldOpt: &Option[[]Val], d: &PendingDelta, newCnt: int, z: &lexdb_time.Zone): Result[[]Val, DbErr] {
     let nItems = len(fp.items)
@@ -2284,140 +2317,77 @@ fn mergeAggRow(fp: &FastPlan, mvTab: &Table, mv: &MvMeta, oldOpt: &Option[[]Val]
         }
     }
     newRow[fp.cntCol] = Val.Int(max(newCnt, 0))
-    for k in 0..nItems {
-        let it = &fp.items[k]
-        let ak = it.aggKind
-        if ak == AGG_NONE { continue }
-        if ak == AGG_COUNT_STAR || ak == AGG_COUNT_EXPR {
-            let oldN = match newRow[it.visCol] { Val.Int(x) { x } else { 0 } }
-            newRow[it.visCol] = Val.Int(max(oldN + d.dNn[k], 0))
-        } else if ak == AGG_SUM {
-            let oldNn = match newRow[it.nnCol] { Val.Int(x) { x } else { 0 } }
-            let newNn = max(oldNn + d.dNn[k], 0)
-            newRow[it.nnCol] = Val.Int(newNn)
-            if newNn == 0 {
-                newRow[it.visCol] = Val.Null
-            } else {
-                let s = try combineSum(&newRow[it.visCol], &d.dSum[k])
-                newRow[it.visCol] = try lexdb_ops.coerceZ(s, &mvTab.cols[it.visCol].typ, z)
-            }
-        } else if ak == AGG_AVG {
-            let oldNn = match newRow[it.nnCol] { Val.Int(x) { x } else { 0 } }
-            let newNn = max(oldNn + d.dNn[k], 0)
-            newRow[it.nnCol] = Val.Int(newNn)
-            if newNn == 0 {
-                newRow[it.sumCol] = Val.Null
-                newRow[it.visCol] = Val.Null
-            } else {
-                let s = try combineSum(&newRow[it.sumCol], &d.dSum[k])
-                newRow[it.sumCol] = try lexdb_ops.coerceZ(s, &mvTab.cols[it.sumCol].typ, z)
-                let av = try avgVal(&newRow[it.sumCol], newNn, &mvTab.cols[it.visCol].typ, mv.mdialect)
-                newRow[it.visCol] = try lexdb_ops.coerceZ(av, &mvTab.cols[it.visCol].typ, z)
-            }
-        } else if isVarAgg(ak) {
-            let oldNn = match newRow[it.nnCol] { Val.Int(x) { x } else { 0 } }
-            let newNn = max(oldNn + d.dNn[k], 0)
-            newRow[it.nnCol] = Val.Int(newNn)
-            if newNn == 0 {
-                newRow[it.sumCol] = Val.Null
-                newRow[it.sumSqCol] = Val.Null
-                newRow[it.visCol] = Val.Null
-            } else {
-                let s = try combineSum(&newRow[it.sumCol], &d.dSum[k])
-                let sq = try combineSum(&newRow[it.sumSqCol], &d.dSumSq[k])
-                newRow[it.sumCol] = try lexdb_ops.coerceZ(s, &mvTab.cols[it.sumCol].typ, z)
-                newRow[it.sumSqCol] = try lexdb_ops.coerceZ(sq, &mvTab.cols[it.sumSqCol].typ, z)
-                let vr = try lexdb_agg.varResult(&varFname(ak), newNn, &newRow[it.sumCol], &newRow[it.sumSqCol])
-                newRow[it.visCol] = try lexdb_ops.coerceZ(vr, &mvTab.cols[it.visCol].typ, z)
-            }
-        } else if ak == AGG_BOOL_AND || ak == AGG_BOOL_OR {
-            let oldNn = match newRow[it.nnCol] { Val.Int(x) { x } else { 0 } }
-            let newNn = max(oldNn + d.dNn[k], 0)
-            newRow[it.nnCol] = Val.Int(newNn)
-            let oldTrue = match newRow[it.sumCol] { Val.Int(x) { x } else { 0 } }
-            let dTrue = match d.dSum[k] { Val.Int(x) { x } else { 0 } }
-            let newTrue = max(oldTrue + dTrue, 0)
-            newRow[it.sumCol] = Val.Int(newTrue)
-            if newNn == 0 {
-                newRow[it.visCol] = Val.Null
-            } else {
-                newRow[it.visCol] = Val.Bool(if ak == AGG_BOOL_AND { newTrue == newNn } else { newTrue > 0 })
-            }
-        } else if ak == AGG_BIT_XOR {
-            let oldNn = match newRow[it.nnCol] { Val.Int(x) { x } else { 0 } }
-            let newNn = max(oldNn + d.dNn[k], 0)
-            newRow[it.nnCol] = Val.Int(newNn)
-            let oldX = match newRow[it.sumCol] { Val.Int(x) { x } else { 0 } }
-            let newX = if newNn == 0 { 0 } else { oldX ^ d.dXor[k] }
-            newRow[it.sumCol] = Val.Int(newX)
-            if newNn == 0 {
-                newRow[it.visCol] = if it.oraDia { Val.Num(Decimal.zero()) } else { Val.Null }
-            } else {
-                newRow[it.visCol] = try lexdb_ops.coerceZ(Val.Int(newX), &mvTab.cols[it.visCol].typ, z)
-            }
-        } else if ak == AGG_MIN || ak == AGG_MAX {
-            let oldNn = match newRow[it.nnCol] { Val.Int(x) { x } else { 0 } }
-            let newNn = max(oldNn + d.dNn[k], 0)
-            newRow[it.nnCol] = Val.Int(newNn)
-            if newNn == 0 {
-                newRow[it.visCol] = Val.Null
-            } else if oldNn == 0 {
-                newRow[it.visCol] = try lexdb_ops.coerceZ(d.dExtAdd[k].clone(), &mvTab.cols[it.visCol].typ, z)
-            } else {
-                let picked = try extPick(&newRow[it.visCol], &d.dExtAdd[k], ak == AGG_MAX)
-                newRow[it.visCol] = try lexdb_ops.coerceZ(picked, &mvTab.cols[it.visCol].typ, z)
-            }
-        } else if isHllAgg(ak) {
-            let skCol = if ak == AGG_HLL { it.sketchCol } else { it.visCol }
-            if newCnt <= 0 {
-                newRow[skCol] = Val.Null
-                if ak == AGG_HLL { newRow[it.visCol] = Val.Int(0) }
-            } else if len(d.dSketch[k]) > 0 {
-                let oldSk = match &newRow[skCol] { Val.Bytes(b) { b.clone() } else { "" } }
-                let merged = try lexdb_sketch.hllMergeBytes(&oldSk, &d.dSketch[k])
-                let changed = oldOpt.isNone() || merged != oldSk
-                if changed {
-                    newRow[skCol] = if len(merged) == 0 { Val.Null } else { Val.Bytes(merged.clone()) }
-                    if ak == AGG_HLL {
-                        newRow[it.visCol] = Val.Int(try lexdb_sketch.hllEstimateBytes(&merged))
-                    }
+    let isNew = oldOpt.isNone()
+    for k in 0..nItems { try mergeAggItem(&fp.items[k], mvTab, mv, k, mut &newRow, d, isNew, newCnt, z) }
+    return Ok(newRow)
+}
+
+fn mergeReadNonAgg(mvTab: &Table, fp: &FastPlan, deltas: &[]PendingDelta, rows: mut &[][]Val, alive: mut &[]bool, rowByGk: mut &SecureMap[str, int]) {
+    for d in coalesceNonAgg(deltas) {
+        match rowByGk.get(&d.gk) {
+            Some(idx) {
+                if d.dSign < 0 { alive[idx] = false }
+                else if len(d.visRow) > 0 {
+                    for k in 0..len(fp.items) { rows[idx][fp.items[k].visCol] = d.visRow[k].clone() }
+                    alive[idx] = true
                 }
             }
-        } else if isTdAgg(ak) {
-            let skCol = if ak == AGG_TDIGEST { it.sketchCol } else { it.visCol }
-            if newCnt <= 0 {
-                newRow[skCol] = Val.Null
-                if ak == AGG_TDIGEST { newRow[it.visCol] = Val.Null }
-            } else if len(d.dSketch[k]) > 0 {
-                let oldSk = match &newRow[skCol] { Val.Bytes(b) { b.clone() } else { "" } }
-                let merged = try lexdb_sketch.tdMergeBytes(&oldSk, &d.dSketch[k])
-                newRow[skCol] = if len(merged) == 0 { Val.Null } else { Val.Bytes(merged.clone()) }
-                if ak == AGG_TDIGEST {
-                    let p = if it.pctDesc { 1.0f - it.pctFrac } else { it.pctFrac }
-                    match try lexdb_sketch.tdQuantileBytes(&merged, p) {
-                        Some(qv) { newRow[it.visCol] = Val.Float(qv) }
-                        None { newRow[it.visCol] = Val.Null }
-                    }
+            None {
+                if d.dSign > 0 && len(d.visRow) > 0 {
+                    var nr = array(len(mvTab.cols), Val.Null)
+                    for k in 0..len(fp.items) { nr[fp.items[k].visCol] = d.visRow[k].clone() }
+                    nr[fp.gkCol] = Val.Bytes(d.gk.clone())
+                    rowByGk.put(d.gk.clone(), len(rows))
+                    append(rows, nr)
+                    append(alive, true)
                 }
             }
         }
     }
-    return Ok(newRow)
+}
+
+fn mergeReadAgg(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, mv: &MvMeta, mvTab: &Table, fp: &FastPlan,
+                deltas: &[]PendingDelta, z: &lexdb_time.Zone, up: &Up,
+                rows: mut &[][]Val, alive: mut &[]bool, rowByGk: mut &SecureMap[str, int]): Result[Unit, DbErr] {
+    let nItems = len(fp.items)
+    var parsedQ: Option[Stmt] = None
+    for d in try coalesceAgg(fp, deltas) {
+        if !aggDeltaNonZero(&d, nItems) { continue }
+        var oldIdx = -1
+        var oldOpt: Option[[]Val] = None
+        match rowByGk.get(&d.gk) {
+            Some(idx) { if alive[idx] { oldIdx = idx; oldOpt = Some(collections.copyOf(&rows[idx])) } }
+            None {}
+        }
+        let oldCnt = match &oldOpt { Some(orow) { intAt(orow, fp.cntCol) } None { 0 } }
+        let newCnt = oldCnt + d.dCnt
+        if newCnt <= 0 && !fp.globalAgg {
+            if oldIdx >= 0 { alive[oldIdx] = false }
+            continue
+        }
+        var mergedRow: Option[[]Val] = None
+        if try aggNeedsReprobe(fp, &oldOpt, &d, newCnt) {
+            if parsedQ.isNone() { parsedQ = Some(try parseQuery(&mv.query, mv.mdialect)) }
+            match &parsedQ { Some(qq) { mergedRow = try reprobeGroup(st, txn, mv, mvTab, fp, &qq, &d.gVals, z, up) } None {} }
+        } else {
+            mergedRow = Some(try mergeAggRow(fp, mvTab, mv, &oldOpt, &d, newCnt, z))
+        }
+        match mergedRow {
+            Some(nr) {
+                if oldIdx >= 0 { rows[oldIdx] = nr; alive[oldIdx] = true }
+                else { rowByGk.put(d.gk.clone(), len(rows)); append(rows, nr); append(alive, true) }
+            }
+            None { if oldIdx >= 0 { alive[oldIdx] = false } }
+        }
+    }
+    return Ok(Unit{})
 }
 
 // ON QUERY COMPUTATION merge-on-read: returns all rows of MV key (including hidden state columns for
 // query rewrite; SELECT * hides them via hiddenName), merging mv.tree with unfolded entries in mv.deltaTree.
 pub fn readMergedRows(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, key: &str, up: &Up): Result[[][]Val, DbErr] {
-    let mv = match try readMeta(st, txn, key) {
-        Some(m) { m }
-        None { return Ok([]) }
-    }
-    let mvTab = match try (up.loadTable)(st, txn, key) {
-        Some(t) { t }
-        None { return Ok([]) }
-    }
-
-    // Collect pending delta entries from deltaTree in txn's snapshot.
+    let mv = match try readMeta(st, txn, key) { Some(m) { m } None { return Ok([]) } }
+    let mvTab = match try (up.loadTable)(st, txn, key) { Some(t) { t } None { return Ok([]) } }
     var rawVals: []str = []
     if mv.deltaTree > 0 && mv.populated {
         try st.scan(txn, mv.deltaTree, "", "", fn(en: &lexdb_store.Entry): bool {
@@ -2425,112 +2395,25 @@ pub fn readMergedRows(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, key: &s
             return true
         })
     }
-
-    let baseRows = try scanAllRows(st, txn, &mvTab)
-    if len(rawVals) == 0 {
-        return Ok(baseRows)
-    }
-
+    var rows = try scanAllRows(st, txn, &mvTab)
+    if len(rawVals) == 0 { return Ok(rows) }
     var deltas: []PendingDelta = withCapacity(len(rawVals))
     for rv in rawVals { append(mut &deltas, try decPending(&mv.key, &rv)) }
-
     let fp = try getCachedPlan(st, txn, &mv, &mvTab, up)
-    if fp.kind == FAST_NONE {
-        return Ok(baseRows)
-    }
-
-    var rows = baseRows
+    if fp.kind == FAST_NONE { return Ok(rows) }
     var alive = array(len(rows), true)
     var rowByGk: SecureMap[str, int] = newSecureMap()
     for i in 0..len(rows) {
-        match &rows[i][fp.gkCol] {
-            Val.Bytes(gk) { rowByGk.put(gk.clone(), i) }
-            else {}
-        }
+        match &rows[i][fp.gkCol] { Val.Bytes(gk) { rowByGk.put(gk.clone(), i) } else {} }
     }
-
     let z = txn.sql.zone.clone()
     if !fp.isAgg {
-        let coal = coalesceNonAgg(&deltas)
-        for d in coal {
-            match rowByGk.get(&d.gk) {
-                Some(idx) {
-                    if d.dSign < 0 {
-                        alive[idx] = false
-                    } else if d.dSign >= 0 && len(d.visRow) > 0 {
-                        for k in 0..len(fp.items) { rows[idx][fp.items[k].visCol] = d.visRow[k].clone() }
-                        alive[idx] = true
-                    }
-                }
-                None {
-                    if d.dSign > 0 && len(d.visRow) > 0 {
-                        var nr = array(len(mvTab.cols), Val.Null)
-                        for k in 0..len(fp.items) { nr[fp.items[k].visCol] = d.visRow[k].clone() }
-                        nr[fp.gkCol] = Val.Bytes(d.gk.clone())
-                        rowByGk.put(d.gk.clone(), len(rows))
-                        append(mut &rows, nr)
-                        append(mut &alive, true)
-                    }
-                }
-            }
-        }
+        mergeReadNonAgg(&mvTab, &fp, &deltas, mut &rows, mut &alive, mut &rowByGk)
     } else {
-        let coal = try coalesceAgg(&fp, &deltas)
-        let nItems = len(fp.items)
-        var parsedQ: Option[Stmt] = None
-        for d in coal {
-            if !aggDeltaNonZero(&d, nItems) { continue }
-            var oldIdx = -1
-            var oldOpt: Option[[]Val] = None
-            match rowByGk.get(&d.gk) {
-                Some(idx) {
-                    if alive[idx] { oldIdx = idx; oldOpt = Some(collections.copyOf(&rows[idx])) }
-                }
-                None {}
-            }
-            var oldCnt = 0
-            match &oldOpt {
-                Some(orow) { match orow[fp.cntCol] { Val.Int(x) { oldCnt = x } else {} } }
-                None {}
-            }
-            let newCnt = oldCnt + d.dCnt
-            if newCnt <= 0 && !fp.globalAgg {
-                if oldIdx >= 0 { alive[oldIdx] = false }
-                continue
-            }
-            let needReprobe = try aggNeedsReprobe(&fp, &oldOpt, &d, newCnt)
-            var mergedRow: Option[[]Val] = None
-            if needReprobe {
-                if parsedQ.isNone() { parsedQ = Some(try parseQuery(&mv.query, mv.mdialect)) }
-                match &parsedQ {
-                    Some(qq) { mergedRow = try reprobeGroup(st, txn, &mv, &mvTab, &fp, &qq, &d.gVals, &z, up) }
-                    None {}
-                }
-            } else {
-                mergedRow = Some(try mergeAggRow(&fp, &mvTab, &mv, &oldOpt, &d, newCnt, &z))
-            }
-            match mergedRow {
-                Some(nr) {
-                    if oldIdx >= 0 {
-                        rows[oldIdx] = nr
-                        alive[oldIdx] = true
-                    } else {
-                        rowByGk.put(d.gk.clone(), len(rows))
-                        append(mut &rows, nr)
-                        append(mut &alive, true)
-                    }
-                }
-                None {
-                    if oldIdx >= 0 { alive[oldIdx] = false }
-                }
-            }
-        }
+        try mergeReadAgg(st, txn, &mv, &mvTab, &fp, &deltas, &z, up, mut &rows, mut &alive, mut &rowByGk)
     }
-
     var out: [][]Val = []
-    for i in 0..len(rows) {
-        if alive[i] { append(mut &out, rows[i].clone()) }
-    }
+    for i in 0..len(rows) { if alive[i] { append(mut &out, rows[i].clone()) } }
     return Ok(out)
 }
 
@@ -2618,166 +2501,124 @@ fn applyMvDeltas(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, mvKeyStr: &s
     return applyMvDeltasEx(st, txn, mvKeyStr, deltas, up, true)
 }
 
+fn mvDupErr(mvTab: &Table): DbErr {
+    return err("23505", &("duplicate key value violates unique index on materialized view \"" + lexdb_sql.baseName(&mvTab.name) + "\""))
+}
+
+fn deleteMvRowOpt(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, rel: &lexdb_access.Rel, mvTab: &Table,
+                  oldOpt: &Option[[]Val], hasDownstream: bool, up: &Up): Result[Unit, DbErr] {
+    let predFn = fn(xi: &Index, r: &[]Val): Result[bool, DbErr] { return (up.inIdx)(mvTab, xi, r) }
+    let exprFn = fn(xi: &Index, k: int, r: &[]Val): Result[Val, DbErr] { return (up.idxVal)(mvTab, xi, k, r) }
+    let noWrote = fn(_: &lexdb_store.Txn) {}
+    match oldOpt {
+        Some(oldRow) {
+            try lexdb_access.deleteRow(st, txn, rel, oldRow, predFn, exprFn, noWrote)
+            if hasDownstream { recordDelete(txn, mvTab, oldRow) }
+        }
+        None {}
+    }
+    return Ok(Unit{})
+}
+
+fn upsertMvRow(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, rel: &lexdb_access.Rel, mvTab: &Table,
+               oldOpt: &Option[[]Val], newRow: &[]Val, allowInsert: bool, hasDownstream: bool, up: &Up): Result[Unit, DbErr] {
+    let predFn = fn(xi: &Index, r: &[]Val): Result[bool, DbErr] { return (up.inIdx)(mvTab, xi, r) }
+    let exprFn = fn(xi: &Index, k: int, r: &[]Val): Result[Val, DbErr] { return (up.idxVal)(mvTab, xi, k, r) }
+    let noWrote = fn(_: &lexdb_store.Txn) {}
+    match oldOpt {
+        Some(oldRow) {
+            if (try lexdb_access.updateRow(st, txn, rel, oldRow, newRow, predFn, exprFn, noWrote)) >= 0 { return Err(mvDupErr(mvTab)) }
+            if hasDownstream { recordUpdate(txn, mvTab, oldRow, newRow) }
+        }
+        None {
+            if allowInsert {
+                if (try lexdb_access.insertRow(st, txn, rel, newRow, predFn, exprFn, noWrote)) >= 0 { return Err(mvDupErr(mvTab)) }
+                if hasDownstream { recordInsert(txn, mvTab, newRow) }
+            }
+        }
+    }
+    return Ok(Unit{})
+}
+
+fn mvGkKey(mvTab: &Table, gkCol: int, gk: &str): str {
+    var pkKey = ""
+    lexdb_access.encKeyCol(mut &pkKey, &mvTab.cols[gkCol], &Val.Bytes(gk.toStr()))
+    return pkKey
+}
+
+fn applyNonAggDeltas(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, rel: &lexdb_access.Rel,
+                     rr: &lexdb_access.RowRead, mvTab: &Table, fp: &FastPlan, deltas: &[]PendingDelta,
+                     hasDownstream: bool, up: &Up): Result[Unit, DbErr] {
+    for d in coalesceNonAgg(deltas) {
+        let pkKey = mvGkKey(mvTab, fp.gkCol, &d.gk)
+        let oldOpt = try lexdb_access.getRow(st, txn, rel, rr, &pkKey)
+        if d.dSign < 0 {
+            try deleteMvRowOpt(st, txn, rel, mvTab, &oldOpt, hasDownstream, up)
+        } else if len(d.visRow) > 0 {
+            var newRow = array(len(mvTab.cols), Val.Null)
+            for k in 0..len(fp.items) { newRow[fp.items[k].visCol] = d.visRow[k].clone() }
+            newRow[fp.gkCol] = Val.Bytes(d.gk.clone())
+            try upsertMvRow(st, txn, rel, mvTab, &oldOpt, &newRow, d.dSign > 0, hasDownstream, up)
+        }
+    }
+    return Ok(Unit{})
+}
+
+fn applyAggDeltas(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, rel: &lexdb_access.Rel,
+                  rr: &lexdb_access.RowRead, mv: &MvMeta, mvTab: &Table, fp: &FastPlan,
+                  deltas: &[]PendingDelta, z: &lexdb_time.Zone, hasDownstream: bool, up: &Up): Result[Unit, DbErr] {
+    let nItems = len(fp.items)
+    var parsedQ: Option[Stmt] = None
+    for d in try coalesceAgg(fp, deltas) {
+        if !aggDeltaNonZero(&d, nItems) { continue }
+        let pkKey = mvGkKey(mvTab, fp.gkCol, &d.gk)
+        let oldOpt = try lexdb_access.getRow(st, txn, rel, rr, &pkKey)
+        let oldCnt = match &oldOpt { Some(r) { intAt(r, fp.cntCol) } None { 0 } }
+        let newCnt = oldCnt + d.dCnt
+        if newCnt <= 0 && !fp.globalAgg {
+            try deleteMvRowOpt(st, txn, rel, mvTab, &oldOpt, hasDownstream, up)
+            continue
+        }
+        if try aggNeedsReprobe(fp, &oldOpt, &d, newCnt) {
+            if parsedQ.isNone() { parsedQ = Some(try parseQuery(&mv.query, mv.mdialect)) }
+            var reprobed: Option[[]Val] = None
+            match &parsedQ { Some(qq) { reprobed = try reprobeGroup(st, txn, mv, mvTab, fp, &qq, &d.gVals, z, up) } None {} }
+            match reprobed {
+                Some(freshRow) { try upsertMvRow(st, txn, rel, mvTab, &oldOpt, &freshRow, true, hasDownstream, up) }
+                None { try deleteMvRowOpt(st, txn, rel, mvTab, &oldOpt, hasDownstream, up) }
+            }
+            continue
+        }
+        let newRow = try mergeAggRow(fp, mvTab, mv, &oldOpt, &d, newCnt, z)
+        try upsertMvRow(st, txn, rel, mvTab, &oldOpt, &newRow, true, hasDownstream, up)
+    }
+    return Ok(Unit{})
+}
+
 fn applyMvDeltasEx(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, mvKeyStr: &str, deltas: &[]PendingDelta, up: &Up, writeCat: bool): Result[Unit, DbErr] {
     if len(deltas) == 0 { return Ok(Unit{}) }
-    let mvOpt = try readMeta(st, txn, mvKeyStr)
-    let mv0 = match mvOpt { Some(m) { m } None { return Ok(Unit{}) } }
-    if !mv0.populated { return Ok(Unit{}) }
-    var mv = mv0
-
-    // Check for fullRefresh or truncate first.
-    var needFull = false
-    var needTrunc = false
-    for d in deltas {
-        if d.fullRefresh { needFull = true }
-        if d.truncate { needTrunc = true }
-    }
-    if needFull {
+    var mv = match try readMeta(st, txn, mvKeyStr) { Some(m) { m } None { return Ok(Unit{}) } }
+    if !mv.populated { return Ok(Unit{}) }
+    if anyResetDelta(deltas) {
         try refreshComplete(st, txn, &mv.key, up)
         return Ok(Unit{})
     }
-    if needTrunc {
-        // Re-running refreshComplete on empty base table cleanly resets MV (including global agg 0-row!).
-        try refreshComplete(st, txn, &mv.key, up)
-        return Ok(Unit{})
-    }
-
-    var mvTab = match try (up.loadTable)(st, txn, &mv.key) {
-        Some(t) { t }
-        None { return Ok(Unit{}) }
-    }
+    var mvTab = match try (up.loadTable)(st, txn, &mv.key) { Some(t) { t } None { return Ok(Unit{}) } }
     let fp = try getCachedPlan(st, txn, &mv, &mvTab, up)
     if fp.kind == FAST_NONE {
         try refreshComplete(st, txn, &mv.key, up)
         return Ok(Unit{})
     }
-
     let rel = lexdb_catalog.relOf(&mvTab)
     let emptyNeed: []bool = []
     let rr = lexdb_access.rowRead(&rel, &emptyNeed)
     let z = txn.sql.zone.clone()
-    let predFn = fn(xi: &Index, r: &[]Val): Result[bool, DbErr] { return (up.inIdx)(&mvTab, xi, r) }
-    let exprFn = fn(xi: &Index, k: int, r: &[]Val): Result[Val, DbErr] { return (up.idxVal)(&mvTab, xi, k, r) }
-    let noWrote = fn(_: &lexdb_store.Txn) {}
-
     let hasDownstream = hasMarks(&mvTab.refBy)
-    // Coalesce deltas by gk (ClickHouse-style collapsing across statements in a transaction!).
     if !fp.isAgg {
-        let coal = coalesceNonAgg(deltas)
-        for d in coal {
-            // Build lookup key for MV_GK (encoded Bytes column).
-            var pkKey = ""
-            lexdb_access.encKeyCol(mut &pkKey, &mvTab.cols[fp.gkCol], &Val.Bytes(d.gk.clone()))
-            let oldOpt = try lexdb_access.getRow(st, txn, &rel, &rr, &pkKey)
-            if d.dSign < 0 {
-                match oldOpt {
-                    Some(oldRow) {
-                        try lexdb_access.deleteRow(st, txn, &rel, &oldRow, predFn, exprFn, noWrote)
-                        if hasDownstream { recordDelete(txn, &mvTab, &oldRow) }
-                    }
-                    None {}
-                }
-            } else if d.dSign >= 0 && len(d.visRow) > 0 {
-                var newRow = array(len(mvTab.cols), Val.Null)
-                for k in 0..len(fp.items) { newRow[fp.items[k].visCol] = d.visRow[k].clone() }
-                newRow[fp.gkCol] = Val.Bytes(d.gk.clone())
-                match oldOpt {
-                    Some(oldRow) {
-                        let c = try lexdb_access.updateRow(st, txn, &rel, &oldRow, &newRow, predFn, exprFn, noWrote)
-                        if c >= 0 { return Err(err("23505", &("duplicate key value violates unique index on materialized view \"" + lexdb_sql.baseName(&mvTab.name) + "\""))) }
-                        if hasDownstream { recordUpdate(txn, &mvTab, &oldRow, &newRow) }
-                    }
-                    None {
-                        if d.dSign > 0 {
-                            let c = try lexdb_access.insertRow(st, txn, &rel, &newRow, predFn, exprFn, noWrote)
-                            if c >= 0 { return Err(err("23505", &("duplicate key value violates unique index on materialized view \"" + lexdb_sql.baseName(&mvTab.name) + "\""))) }
-                            if hasDownstream { recordInsert(txn, &mvTab, &newRow) }
-                        }
-                    }
-                }
-            }
-        }
+        try applyNonAggDeltas(st, txn, &rel, &rr, &mvTab, &fp, deltas, hasDownstream, up)
     } else {
-        // Coalesce aggregate deltas by gk.
-        let nItems = len(fp.items)
-        let coal = try coalesceAgg(&fp, deltas)
-        var parsedQ: Option[Stmt] = None
-        for d in coal {
-            if !aggDeltaNonZero(&d, nItems) { continue }
-
-            var pkKey = ""
-            lexdb_access.encKeyCol(mut &pkKey, &mvTab.cols[fp.gkCol], &Val.Bytes(d.gk.clone()))
-            let oldOpt = try lexdb_access.getRow(st, txn, &rel, &rr, &pkKey)
-
-            var oldCnt = 0
-            match &oldOpt {
-                Some(oldRow) { match oldRow[fp.cntCol] { Val.Int(x) { oldCnt = x } else {} } }
-                None {}
-            }
-            let newCnt = oldCnt + d.dCnt
-            if newCnt <= 0 && !fp.globalAgg {
-                match oldOpt {
-                    Some(oldRow) {
-                        try lexdb_access.deleteRow(st, txn, &rel, &oldRow, predFn, exprFn, noWrote)
-                        if hasDownstream { recordDelete(txn, &mvTab, &oldRow) }
-                    }
-                    None {}
-                }
-                continue
-            }
-
-            let needReprobe = try aggNeedsReprobe(&fp, &oldOpt, &d, newCnt)
-            if needReprobe {
-                if parsedQ.isNone() { parsedQ = Some(try parseQuery(&mv.query, mv.mdialect)) }
-                var reprobed: Option[[]Val] = None
-                match &parsedQ {
-                    Some(qq) { reprobed = try reprobeGroup(st, txn, &mv, &mvTab, &fp, &qq, &d.gVals, &z, up) }
-                    None {}
-                }
-                match reprobed {
-                    Some(freshRow) {
-                        match oldOpt {
-                            Some(oldRow) {
-                                let c = try lexdb_access.updateRow(st, txn, &rel, &oldRow, &freshRow, predFn, exprFn, noWrote)
-                                if c >= 0 { return Err(err("23505", &("duplicate key value violates unique index on materialized view \"" + lexdb_sql.baseName(&mvTab.name) + "\""))) }
-                                if hasDownstream { recordUpdate(txn, &mvTab, &oldRow, &freshRow) }
-                            }
-                            None {
-                                let c = try lexdb_access.insertRow(st, txn, &rel, &freshRow, predFn, exprFn, noWrote)
-                                if c >= 0 { return Err(err("23505", &("duplicate key value violates unique index on materialized view \"" + lexdb_sql.baseName(&mvTab.name) + "\""))) }
-                                if hasDownstream { recordInsert(txn, &mvTab, &freshRow) }
-                            }
-                        }
-                    }
-                    None {
-                        match oldOpt {
-                            Some(oldRow) {
-                                try lexdb_access.deleteRow(st, txn, &rel, &oldRow, predFn, exprFn, noWrote)
-                                if hasDownstream { recordDelete(txn, &mvTab, &oldRow) }
-                            }
-                            None {}
-                        }
-                    }
-                }
-                continue
-            }
-
-            let newRow = try mergeAggRow(&fp, &mvTab, &mv, &oldOpt, &d, newCnt, &z)
-            match oldOpt {
-                Some(oldRow) {
-                    let c = try lexdb_access.updateRow(st, txn, &rel, &oldRow, &newRow, predFn, exprFn, noWrote)
-                    if c >= 0 { return Err(err("23505", &("duplicate key value violates unique index on materialized view \"" + lexdb_sql.baseName(&mvTab.name) + "\""))) }
-                    if hasDownstream { recordUpdate(txn, &mvTab, &oldRow, &newRow) }
-                }
-                None {
-                    let c = try lexdb_access.insertRow(st, txn, &rel, &newRow, predFn, exprFn, noWrote)
-                    if c >= 0 { return Err(err("23505", &("duplicate key value violates unique index on materialized view \"" + lexdb_sql.baseName(&mvTab.name) + "\""))) }
-                    if hasDownstream { recordInsert(txn, &mvTab, &newRow) }
-                }
-            }
-        }
+        try applyAggDeltas(st, txn, &rel, &rr, &mv, &mvTab, &fp, deltas, &z, hasDownstream, up)
     }
-
     if writeCat {
         mv.stale = false
         mv.lastRefresh = time.now().unixMicros()
@@ -2907,6 +2748,16 @@ pub fn beforeCommit(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, up: &Up):
 
 // ---- Atomic CoW COMPLETE Refresh
 
+fn makeAggCall(base: &str, arg: Expr, flt: &Option[Expr]): Expr {
+    var name = base.toStr()
+    var args: []Expr = [arg]
+    match flt {
+        Some(fx) { name = name + " filter"; append(mut &args, lexdb_sql.cloneExpr(fx)) }
+        None {}
+    }
+    return Expr.Call(name, args, false)
+}
+
 // Builds an augmented SELECT statement that produces all visible output columns plus the hidden
 // keys/state columns required by fp so subsequent FAST incremental maintenance is immediately exact.
 fn buildAugmentedSelect(q: &Stmt, fp: &FastPlan, mvTab: &Table): Stmt {
@@ -2919,7 +2770,6 @@ fn buildAugmentedSelect(q: &Stmt, fp: &FastPlan, mvTab: &Table): Stmt {
     aq.items = q.items.clone()
 
     if !fp.isAgg {
-        // Append PK columns of each base table so we can encode MV_GK directly.
         for ti in 0..len(fp.tables) {
             let al = &fp.aliases[ti]
             for pkc in fp.tables[ti].pk {
@@ -2930,7 +2780,6 @@ fn buildAugmentedSelect(q: &Stmt, fp: &FastPlan, mvTab: &Table): Stmt {
         return aq
     }
 
-    // For aggregate MVs: append GROUP BY expressions, COUNT(*), and per-agg hidden state expressions.
     for g in q.group {
         let gx = if lexdb_sql.litInt(&g) >= 1 && lexdb_sql.litInt(&g) <= len(q.items) {
             match q.items[lexdb_sql.litInt(&g) - 1].expr { Some(x) { lexdb_sql.cloneExpr(&x) } None { lexdb_sql.cloneExpr(&g) } }
@@ -2938,29 +2787,16 @@ fn buildAugmentedSelect(q: &Stmt, fp: &FastPlan, mvTab: &Table): Stmt {
         append(mut &aq.items, lexdb_sql.SelItem{star: false, qual: "", expr: Some(gx), alias: "", spell: ""})
     }
     append(mut &aq.items, lexdb_sql.SelItem{star: false, qual: "", expr: Some(Expr.Call("count", [], true)), alias: "", spell: ""})
-    // Re-extract raw (unslotted) agg args + filters from q.items to append hidden state aggregates.
     for i in 0..len(fp.items) {
         let ak = fp.items[i].aggKind
         if !needsNnCol(ak) && !needsSumCol(ak) && !needsSumSqCol(ak) && !needsSketchCol(ak) { continue }
         let rawEx = match q.items[i].expr { Some(x) { lexdb_sql.cloneExpr(&x) } None { continue } }
         let ar = parseFastAgg(&rawEx)
         if needsNnCol(ak) {
-            var cntName = "count"
-            var cntArgs: []Expr = [lexdb_sql.cloneExpr(&ar.arg)]
-            match ar.flt {
-                Some(fx) { cntName = "count filter"; append(mut &cntArgs, lexdb_sql.cloneExpr(&fx)) }
-                None {}
-            }
-            append(mut &aq.items, lexdb_sql.SelItem{star: false, qual: "", expr: Some(Expr.Call(cntName, cntArgs, false)), alias: "", spell: ""})
+            append(mut &aq.items, lexdb_sql.SelItem{star: false, qual: "", expr: Some(makeAggCall("count", lexdb_sql.cloneExpr(&ar.arg), &ar.flt)), alias: "", spell: ""})
         }
         if ak == AGG_AVG || isVarAgg(ak) {
-            var sumName = "sum"
-            var sumArgs: []Expr = [lexdb_sql.cloneExpr(&ar.arg)]
-            match ar.flt {
-                Some(fx) { sumName = "sum filter"; append(mut &sumArgs, lexdb_sql.cloneExpr(&fx)) }
-                None {}
-            }
-            append(mut &aq.items, lexdb_sql.SelItem{star: false, qual: "", expr: Some(Expr.Call(sumName, sumArgs, false)), alias: "", spell: ""})
+            append(mut &aq.items, lexdb_sql.SelItem{star: false, qual: "", expr: Some(makeAggCall("sum", lexdb_sql.cloneExpr(&ar.arg), &ar.flt)), alias: "", spell: ""})
         } else if ak == AGG_BOOL_AND || ak == AGG_BOOL_OR {
             let cond = match ar.flt {
                 Some(fx) { Expr.Bin("and", lexdb_sql.cloneExpr(&fx), lexdb_sql.cloneExpr(&ar.arg)) }
@@ -2968,43 +2804,18 @@ fn buildAugmentedSelect(q: &Stmt, fp: &FastPlan, mvTab: &Table): Stmt {
             }
             append(mut &aq.items, lexdb_sql.SelItem{star: false, qual: "", expr: Some(Expr.Call("count filter", [cond], true)), alias: "", spell: ""})
         } else if ak == AGG_BIT_XOR {
-            var xName = if fp.items[i].oraDia { "bit_xor dia:o" } else { "bit_xor" }
-            var xArgs: []Expr = [lexdb_sql.cloneExpr(&ar.arg)]
-            match ar.flt {
-                Some(fx) { xName = xName + " filter"; append(mut &xArgs, lexdb_sql.cloneExpr(&fx)) }
-                None {}
-            }
-            append(mut &aq.items, lexdb_sql.SelItem{star: false, qual: "", expr: Some(Expr.Call(xName, xArgs, false)), alias: "", spell: ""})
+            let xBase = if fp.items[i].oraDia { "bit_xor dia:o" } else { "bit_xor" }
+            append(mut &aq.items, lexdb_sql.SelItem{star: false, qual: "", expr: Some(makeAggCall(xBase, lexdb_sql.cloneExpr(&ar.arg), &ar.flt)), alias: "", spell: ""})
         }
         if isVarAgg(ak) {
             let sqTyp = mvTab.cols[fp.items[i].sumSqCol].typ.clone()
-            let cArg = Expr.Cast(lexdb_sql.cloneExpr(&ar.arg), sqTyp.clone())
-            let sqExpr = Expr.Bin("*", cArg, Expr.Cast(lexdb_sql.cloneExpr(&ar.arg), sqTyp))
-            var sqName = "sum"
-            var sqArgs: []Expr = [sqExpr]
-            match ar.flt {
-                Some(fx) { sqName = "sum filter"; append(mut &sqArgs, lexdb_sql.cloneExpr(&fx)) }
-                None {}
-            }
-            append(mut &aq.items, lexdb_sql.SelItem{star: false, qual: "", expr: Some(Expr.Call(sqName, sqArgs, false)), alias: "", spell: ""})
+            let sqExpr = Expr.Bin("*", Expr.Cast(lexdb_sql.cloneExpr(&ar.arg), sqTyp.clone()), Expr.Cast(lexdb_sql.cloneExpr(&ar.arg), sqTyp))
+            append(mut &aq.items, lexdb_sql.SelItem{star: false, qual: "", expr: Some(makeAggCall("sum", sqExpr, &ar.flt)), alias: "", spell: ""})
         }
         if ak == AGG_HLL {
-            // Single-pass sketch build: replace visible item i with _detail and derive visCol once per output group!
-            var hName = "approx_count_distinct_detail"
-            var hArgs: []Expr = [lexdb_sql.cloneExpr(&ar.arg)]
-            match ar.flt {
-                Some(fx) { hName = "approx_count_distinct_detail filter"; append(mut &hArgs, lexdb_sql.cloneExpr(&fx)) }
-                None {}
-            }
-            aq.items[i].expr = Some(Expr.Call(hName, hArgs, false))
+            aq.items[i].expr = Some(makeAggCall("approx_count_distinct_detail", lexdb_sql.cloneExpr(&ar.arg), &ar.flt))
         } else if ak == AGG_TDIGEST {
-            var tName = "approx_percentile_detail"
-            var tArgs: []Expr = [lexdb_sql.cloneExpr(&ar.arg)]
-            match ar.flt {
-                Some(fx) { tName = "approx_percentile_detail filter"; append(mut &tArgs, lexdb_sql.cloneExpr(&fx)) }
-                None {}
-            }
-            aq.items[i].expr = Some(Expr.Call(tName, tArgs, false))
+            aq.items[i].expr = Some(makeAggCall("approx_percentile_detail", lexdb_sql.cloneExpr(&ar.arg), &ar.flt))
         }
     }
     return aq
@@ -3097,6 +2908,105 @@ fn reprobeGroup(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, mv: &MvMeta, 
     return Ok(Some(try populateAggRow(&qr.rows[0], mvTab, fp, z)))
 }
 
+fn encodeProjGk(fp: &FastPlan, r: &[]Val, nVis: int, z: &lexdb_time.Zone): Result[str, DbErr] {
+    var colPos = nVis
+    var gkBytes = ""
+    if len(fp.tables) == 1 {
+        let bt = &fp.tables[0]
+        for pkc in bt.pk {
+            let v = try lexdb_ops.coerceZ(r[colPos].clone(), &bt.cols[pkc].typ, z)
+            lexdb_access.encKeyCol(mut &gkBytes, &bt.cols[pkc], &v)
+            colPos += 1
+        }
+    } else {
+        for ti in 0..len(fp.tables) {
+            let bt = &fp.tables[ti]
+            var onePk = ""
+            for pkc in bt.pk {
+                let v = try lexdb_ops.coerceZ(r[colPos].clone(), &bt.cols[pkc].typ, z)
+                lexdb_access.encKeyCol(mut &onePk, &bt.cols[pkc], &v)
+                colPos += 1
+            }
+            lexdb_access.encIdxPart(mut &gkBytes, &Val.Bytes(onePk))
+        }
+    }
+    return Ok(fitMvGk(gkBytes))
+}
+
+fn cascadeRefresh(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, mvTab: &Table, up: &Up): Result[Unit, DbErr] {
+    if !hasMarks(&mvTab.refBy) { return Ok(Unit{}) }
+    for dmk in marksOf(&mvTab.refBy) {
+        match try readMetaAt(st, txn, &dmk) {
+            Some(dmv0) {
+                if !dmv0.populated { continue }
+                if dmv0.timing == MV_DEMAND && dmv0.deltaTree == 0 {
+                    if !dmv0.stale {
+                        var dmv = dmv0
+                        dmv.stale = true
+                        try writeMeta(txn, &dmv)
+                    }
+                } else {
+                    let _rn = try refreshComplete(st, txn, &dmv0.key, up)
+                }
+            }
+            None {}
+        }
+    }
+    return Ok(Unit{})
+}
+
+fn putMvRow(txn: mut &lexdb_store.Txn, tree: int, rel: &lexdb_access.Rel, row: &[]Val): Result[Unit, DbErr] {
+    let pk = lexdb_access.keyOf(rel, row)
+    let enc = lexdb_access.encRow(rel, row)
+    return txn.putRow(tree, &pk, &enc, lexdb_rows.rowHead(&enc))
+}
+
+fn populateFastMv(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, mv: &MvMeta, mvTab: &Table,
+                  rel: &lexdb_access.Rel, q: &Stmt, z: &lexdb_time.Zone, up: &Up): Result[int, DbErr] {
+    var fa = try analyzeFast(st, txn, q, &mv.path, up)
+    var fp = replace(mut &fa.fp, emptyFastPlan())
+    bindHiddenCols(mut &fp, mvTab)
+    var bts: []int = []
+    for bt in fp.tables { append(mut &bts, bt.tree) }
+    cachePutPlan(mv, mvTab, &bts, &fp)
+    let aq = buildAugmentedSelect(q, &fp, mvTab)
+    let qr = try (up.runQuery)(st, txn, &aq, &mv.path)
+    let nVis = len(fp.items)
+    var rowCount = 0
+    for r in qr.rows {
+        var row: []Val = []
+        if !fp.isAgg {
+            row = array(len(mvTab.cols), Val.Null)
+            for k in 0..nVis { row[fp.items[k].visCol] = try lexdb_ops.coerceZ(r[k].clone(), &mvTab.cols[fp.items[k].visCol].typ, z) }
+            row[fp.gkCol] = Val.Bytes(try encodeProjGk(&fp, &r, nVis, z))
+        } else {
+            row = try populateAggRow(&r, mvTab, &fp, z)
+        }
+        try putMvRow(txn, mvTab.tree, rel, &row)
+        rowCount += 1
+    }
+    return Ok(rowCount)
+}
+
+fn populatePlainMv(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, mv: &MvMeta, mvTab: &Table,
+                   rel: &lexdb_access.Rel, q: &Stmt, z: &lexdb_time.Zone, up: &Up): Result[int, DbErr] {
+    let qr = try (up.runQuery)(st, txn, q, &mv.path)
+    let ridIdx = lexdb_bind.colIndex(&mvTab.cols, &lexdb_catalog.ROWID)
+    var nextRid = 1
+    for r in qr.rows {
+        var row = array(len(mvTab.cols), Val.Null)
+        var vis = 0
+        for ci in 0..len(mvTab.cols) {
+            if ci == ridIdx { continue }
+            if vis < len(r) { row[ci] = try lexdb_ops.coerceZ(r[vis].clone(), &mvTab.cols[ci].typ, z) }
+            vis += 1
+        }
+        if ridIdx >= 0 { row[ridIdx] = Val.Int(nextRid); nextRid += 1 }
+        try putMvRow(txn, mvTab.tree, rel, &row)
+    }
+    return Ok(len(qr.rows))
+}
+
 // Atomically populates/refreshes MV key into a brand-new B+tree + index trees, then swaps roots.
 pub fn refreshComplete(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, key: &str, up: &Up): Result[int, DbErr] {
     var mv = match try readMeta(st, txn, key) {
@@ -3107,104 +3017,22 @@ pub fn refreshComplete(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, key: &
         Some(t) { t }
         None { return Err(err("42P01", &("materialized view \"" + lexdb_sql.baseName(key) + "\" does not exist"))) }
     }
-
     let q = try parseQuery(&mv.query, mv.mdialect)
     let z = txn.sql.zone.clone()
-
-    // Create brand-new backing B+tree (CoW atomic swap!).
     let oldTree = mvTab.tree
-    let newTree = st.createTree(txn)
+    mvTab.tree = st.createTree(txn)
     var oldIdxTrees: []int = []
     for i in 0..len(mvTab.indexes) {
         append(mut &oldIdxTrees, mvTab.indexes[i].tree)
         mvTab.indexes[i].tree = st.createTree(txn)
     }
-    mvTab.tree = newTree
-
     let rel = lexdb_catalog.relOf(&mvTab)
-    var rowCount = 0
-
-    if mv.fastKind != FAST_NONE {
-        var fa = try analyzeFast(st, txn, &q, &mv.path, up)
-        var fp = replace(mut &fa.fp, emptyFastPlan())
-        bindHiddenCols(mut &fp, &mvTab)
-        var bts: []int = []
-        for bt in fp.tables { append(mut &bts, bt.tree) }
-        cachePutPlan(&mv, &mvTab, &bts, &fp)
-        let aq = buildAugmentedSelect(&q, &fp, &mvTab)
-        let qr = try (up.runQuery)(st, txn, &aq, &mv.path)
-        let nVis = len(fp.items)
-
-        for r in qr.rows {
-            var row: []Val = []
-            if !fp.isAgg {
-                row = array(len(mvTab.cols), Val.Null)
-                for k in 0..nVis {
-                    row[fp.items[k].visCol] = try lexdb_ops.coerceZ(r[k].clone(), &mvTab.cols[fp.items[k].visCol].typ, &z)
-                }
-                // Encode base table PK(s) from trailing augmented columns.
-                var colPos = nVis
-                var gkBytes = ""
-                if len(fp.tables) == 1 {
-                    let bt = &fp.tables[0]
-                    for pkc in bt.pk {
-                        let v = try lexdb_ops.coerceZ(r[colPos].clone(), &bt.cols[pkc].typ, &z)
-                        lexdb_access.encKeyCol(mut &gkBytes, &bt.cols[pkc], &v)
-                        colPos += 1
-                    }
-                } else {
-                    for ti in 0..len(fp.tables) {
-                        let bt = &fp.tables[ti]
-                        var onePk = ""
-                        for pkc in bt.pk {
-                            let v = try lexdb_ops.coerceZ(r[colPos].clone(), &bt.cols[pkc].typ, &z)
-                            lexdb_access.encKeyCol(mut &onePk, &bt.cols[pkc], &v)
-                            colPos += 1
-                        }
-                        lexdb_access.encIdxPart(mut &gkBytes, &Val.Bytes(onePk))
-                    }
-                }
-                row[fp.gkCol] = Val.Bytes(fitMvGk(gkBytes))
-            } else {
-                row = try populateAggRow(&r, &mvTab, &fp, &z)
-            }
-            let pk = lexdb_access.keyOf(&rel, &row)
-            let enc = lexdb_access.encRow(&rel, &row)
-            try txn.putRow(mvTab.tree, &pk, &enc, lexdb_rows.rowHead(&enc))
-            rowCount += 1
-        }
+    let rowCount = if mv.fastKind != FAST_NONE {
+        try populateFastMv(st, txn, &mv, &mvTab, &rel, &q, &z, up)
     } else {
-        // COMPLETE-only MV: plain ROWID-keyed table populated from SELECT.
-        let qr = try (up.runQuery)(st, txn, &q, &mv.path)
-        let ridIdx = lexdb_bind.colIndex(&mvTab.cols, &lexdb_catalog.ROWID)
-        var nextRid = 1
-        for r in qr.rows {
-            var row = array(len(mvTab.cols), Val.Null)
-            var vis = 0
-            for ci in 0..len(mvTab.cols) {
-                if ci == ridIdx { continue }
-                if vis < len(r) {
-                    row[ci] = try lexdb_ops.coerceZ(r[vis].clone(), &mvTab.cols[ci].typ, &z)
-                }
-                vis += 1
-            }
-            if ridIdx >= 0 {
-                row[ridIdx] = Val.Int(nextRid)
-                nextRid += 1
-            }
-            let pk = lexdb_access.keyOf(&rel, &row)
-            let enc = lexdb_access.encRow(&rel, &row)
-            try txn.putRow(mvTab.tree, &pk, &enc, lexdb_rows.rowHead(&enc))
-            rowCount += 1
-        }
+        try populatePlainMv(st, txn, &mv, &mvTab, &rel, &q, &z, up)
     }
-
-    // Rebuild all secondary indexes on the fresh tree (validating UNIQUE constraints cleanly).
-    if len(mvTab.indexes) > 0 {
-        try (up.rebuildIdx)(st, txn, mut &mvTab)
-    }
-
-    // Atomically commit the new table tree + index trees in catalog and drop old trees.
+    if len(mvTab.indexes) > 0 { try (up.rebuildIdx)(st, txn, mut &mvTab) }
     setUnpopMark(mut &mvTab, false)
     try (up.saveTable)(txn, &mvTab)
     txn.dropTree(oldTree)
@@ -3215,33 +3043,13 @@ pub fn refreshComplete(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, key: &
         txn.dropTree(oldDelta)
         mv.foldedSeq = nextDeltaSeq()
     }
-
     mv.populated = true
     mv.stale = false
     mv.lastRefresh = time.now().unixMicros()
     mv.lastType = "COMPLETE"
     try writeMeta(txn, &mv)
     try (up.bump)(st, txn, &mv.key)
-    // Cascade COMPLETE refresh or staleness to any downstream MVs subscribed to this MV.
-    if hasMarks(&mvTab.refBy) {
-        for dmk in marksOf(&mvTab.refBy) {
-            match try readMetaAt(st, txn, &dmk) {
-                Some(dmv0) {
-                    if !dmv0.populated { continue }
-                    if dmv0.timing == MV_DEMAND && dmv0.deltaTree == 0 {
-                        if !dmv0.stale {
-                            var dmv = dmv0
-                            dmv.stale = true
-                            try writeMeta(txn, &dmv)
-                        }
-                    } else {
-                        let _rn = try refreshComplete(st, txn, &dmv0.key, up)
-                    }
-                }
-                None {}
-            }
-        }
-    }
+    try cascadeRefresh(st, txn, &mvTab, up)
     return Ok(rowCount)
 }
 
@@ -3318,6 +3126,12 @@ pub fn unsubscribeDeps(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, mv: &M
     return Ok(Unit{})
 }
 
+fn pgMvDepErr(verb: &str, what: &str, mn: &str): DbErr {
+    return lexdb_base.errDetail("2BP01", &("cannot " + verb + " " + what + " because other objects depend on it"),
+                                &("materialized view " + mn + " depends on " + what),
+                                "Use DROP ... CASCADE to drop the dependent objects too.")
+}
+
 // Checks/handles DROP TABLE on a base table referenced by materialized views.
 // Returns the list of MV keys to cascade-drop when cascade is true.
 pub fn checkDropBase(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Table, cascade: bool, md: int): Result[[]str, DbErr] {
@@ -3337,9 +3151,7 @@ pub fn checkDropBase(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Tabl
         if md == MD_TSQL {
             return Err(err("TS3729", &("Cannot DROP TABLE '" + tn + "' because it is being referenced by object '" + mn + "'.")))
         }
-        return Err(lexdb_base.errDetail("2BP01", &("cannot drop table " + tn + " because other objects depend on it"),
-                                        &("materialized view " + mn + " depends on table " + tn),
-                                        "Use DROP ... CASCADE to drop the dependent objects too."))
+        return Err(pgMvDepErr("drop", &("table " + tn), &mn))
     }
     return Ok(mvKeys)
 }
@@ -3369,9 +3181,7 @@ pub fn checkAlterCol(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &Tabl
         return Err(err("TS15336", &("Object '" + tn + "." + col + "' cannot be renamed because the object participates in enforced dependencies.")))
     }
     if !drop || !cascade {
-        return Err(lexdb_base.errDetail("2BP01", &("cannot " + (if drop { "drop" } else { "rename" }) + " column " + col + " of table " + tn + " because other objects depend on it"),
-                                        &("materialized view " + mn + " depends on column " + col + " of table " + tn),
-                                        "Use DROP ... CASCADE to drop the dependent objects too."))
+        return Err(pgMvDepErr(if drop { "drop" } else { "rename" }, &("column " + col + " of table " + tn), &mn))
     }
     return Ok(depMvs)
 }
@@ -3700,66 +3510,57 @@ fn cmpImplies(opQ: &str, c: int, opM: &str): bool {
     return false
 }
 
+// Extracts literal IN-list values coerced to lhs's column type (skipping SQL NULLs); None if any item is non-const or incompatible.
+fn extractInLits(args: &[]Expr, lhs: &Expr, mvAllCols: &[]lexdb_sql.ColDef, z: &lexdb_time.Zone): Option[[]Val] {
+    var out: []Val = []
+    for i in 1..len(args) {
+        match &args[i] {
+            Expr.Lit(lv) { if lexdb_ops.isNull(lv) { continue } }
+            else {}
+        }
+        let raw = match extractLitVal(&args[i], z) { Some(v) { v } None { return None } }
+        let cv = match coerceForLhs(raw, lhs, mvAllCols, z) { Some(v) { v } None { return None } }
+        append(mut &out, cv)
+    }
+    return Some(out)
+}
+
 // Sound 3-valued-SQL implication check: returns true only when qp == TRUE guarantees mp == TRUE.
 fn predImplies(qp: &Expr, mp: &Expr, mvAllCols: &[]lexdb_sql.ColDef, z: &lexdb_time.Zone): bool {
     // 1. mp is (lhs IS NOT NULL): implied by any strict comparison or IN(...) on the same lhs.
     match mp {
         Expr.IsNull(mlhs, notNull) {
             if !notNull { return false }
-            match extractCmp(qp, z) {
-                Some(cq) { if exprEq(&cq.lhs, &mlhs) { return true } }
-                None {}
-            }
+            match extractCmp(qp, z) { Some(cq) { if exprEq(&cq.lhs, &mlhs) { return true } } None {} }
             match qp {
-                Expr.Call(qn, qargs, _) {
-                    if qn == "in" && len(qargs) >= 2 && exprEq(&qargs[0], &mlhs) { return true }
-                }
+                Expr.Call(qn, qargs, _) { if qn == "in" && len(qargs) >= 2 && exprEq(&qargs[0], &mlhs) { return true } }
                 else {}
             }
             return false
         }
         else {}
     }
-
-    // 2. mp is (lhs opM litM): check range/eq/neq implication from cmp or IN-list on same lhs.
+    // 2. mp is (lhs opM litM)
     match extractCmp(mp, z) {
         Some(cm) {
-            let mv = match coerceForLhs(cm.lit.clone(), &cm.lhs, mvAllCols, z) {
-                Some(v) { v }
-                None { return false }
-            }
+            let mv = match coerceForLhs(cm.lit.clone(), &cm.lhs, mvAllCols, z) { Some(v) { v } None { return false } }
             match extractCmp(qp, z) {
                 Some(cq) {
                     if !exprEq(&cq.lhs, &cm.lhs) { return false }
-                    let qv = match coerceForLhs(cq.lit.clone(), &cm.lhs, mvAllCols, z) {
-                        Some(v) { v }
-                        None { return false }
-                    }
-                    match lexdb_ops.compare(&qv, &mv) {
-                        Ok(c) { return cmpImplies(&cq.op, c, &cm.op) }
-                        Err(_) { return false }
-                    }
+                    let qv = match coerceForLhs(cq.lit.clone(), &cm.lhs, mvAllCols, z) { Some(v) { v } None { return false } }
+                    return match lexdb_ops.compare(&qv, &mv) { Ok(c) { cmpImplies(&cq.op, c, &cm.op) } Err(_) { false } }
                 }
                 None {}
             }
             match qp {
                 Expr.Call(qn, qargs, _) {
                     if qn == "in" && len(qargs) >= 2 && exprEq(&qargs[0], &cm.lhs) {
-                        var anyNonNull = false
-                        for i in 1..len(qargs) {
-                            match &qargs[i] {
-                                Expr.Lit(lv) { if lexdb_ops.isNull(lv) { continue } }
-                                else {}
-                            }
-                            let qraw = match extractLitVal(&qargs[i], z) { Some(v) { v } None { return false } }
-                            let qv = match coerceForLhs(qraw, &cm.lhs, mvAllCols, z) { Some(v) { v } None { return false } }
-                            match lexdb_ops.compare(&qv, &mv) {
-                                Ok(c) { if !cmpImplies(&"=", c, &cm.op) { return false } }
-                                Err(_) { return false }
-                            }
-                            anyNonNull = true
+                        let qs = match extractInLits(&qargs, &cm.lhs, mvAllCols, z) { Some(v) { v } None { return false } }
+                        if len(qs) == 0 { return false }
+                        for qv in qs {
+                            match lexdb_ops.compare(&qv, &mv) { Ok(c) { if !cmpImplies(&"=", c, &cm.op) { return false } } Err(_) { return false } }
                         }
-                        return anyNonNull
+                        return true
                     }
                 }
                 else {}
@@ -3768,30 +3569,15 @@ fn predImplies(qp: &Expr, mp: &Expr, mvAllCols: &[]lexdb_sql.ColDef, z: &lexdb_t
         }
         None {}
     }
-
-    // 3. mp is (lhs IN (m1, m2, ...)): implied by (lhs = v) or (lhs IN (subset)) with literal values.
+    // 3. mp is (lhs IN (m1, m2, ...))
     match mp {
         Expr.Call(mn, margs, _) {
             if mn != "in" || len(margs) < 2 { return false }
             let mlhs = &margs[0]
-            var mLits: []Val = []
-            for i in 1..len(margs) {
-                match &margs[i] {
-                    Expr.Lit(lv) { if lexdb_ops.isNull(lv) { continue } }
-                    else {}
-                }
-                let mraw = match extractLitVal(&margs[i], z) { Some(v) { v } None { return false } }
-                let mv = match coerceForLhs(mraw, mlhs, mvAllCols, z) { Some(v) { v } None { return false } }
-                append(mut &mLits, mv)
-            }
+            let mLits = match extractInLits(&margs, mlhs, mvAllCols, z) { Some(v) { v } None { return false } }
             if len(mLits) == 0 { return false }
             let inList = fn(qv: &Val): bool {
-                for mv in mLits {
-                    match lexdb_ops.compare(qv, &mv) {
-                        Ok(c) { if c == 0 { return true } }
-                        Err(_) {}
-                    }
-                }
+                for mv in mLits { match lexdb_ops.compare(qv, &mv) { Ok(c) { if c == 0 { return true } } Err(_) {} } }
                 return false
             }
             match extractCmp(qp, z) {
@@ -3805,18 +3591,10 @@ fn predImplies(qp: &Expr, mp: &Expr, mvAllCols: &[]lexdb_sql.ColDef, z: &lexdb_t
             match qp {
                 Expr.Call(qn, qargs, _) {
                     if qn == "in" && len(qargs) >= 2 && exprEq(&qargs[0], mlhs) {
-                        var anyNonNull = false
-                        for i in 1..len(qargs) {
-                            match &qargs[i] {
-                                Expr.Lit(lv) { if lexdb_ops.isNull(lv) { continue } }
-                                else {}
-                            }
-                            let qraw = match extractLitVal(&qargs[i], z) { Some(v) { v } None { return false } }
-                            let qv = match coerceForLhs(qraw, mlhs, mvAllCols, z) { Some(v) { v } None { return false } }
-                            if !inList(&qv) { return false }
-                            anyNonNull = true
-                        }
-                        return anyNonNull
+                        let qs = match extractInLits(&qargs, mlhs, mvAllCols, z) { Some(v) { v } None { return false } }
+                        if len(qs) == 0 { return false }
+                        for qv in qs { if !inList(&qv) { return false } }
+                        return true
                     }
                 }
                 else {}
@@ -3959,180 +3737,138 @@ fn distinctKeyUnique(fp: &FastPlan, d: &Expr, qGrpMapped: &[]Expr, extraCount: i
     return true
 }
 
-// Translates a canonical expression (possibly containing aggregates) against an aggregate MV:
-// - exactGroup == true: direct lookup of MV agg columns (no re-aggregation needed!)
-// - exactGroup == false: algebraic rollup re-aggregation over MV columns!
+fn translateDistinctAgg(ar: &FastAggRes, fp: &FastPlan, mvTab: &Table, mvAlias: &str, extraBase: int,
+                        qAllCols: &[]lexdb_sql.ColDef, qGrpMapped: &[]Expr, extraCount: int,
+                        exactGroup: bool): Option[Expr] {
+    if len(fp.group) == 0 { return None }
+    let td = match translateNonAgg(&ar.arg, fp, mvTab, mvAlias, extraBase, qAllCols) { Some(v) { v } None { return None } }
+    var tfx: Option[Expr] = None
+    match &ar.flt {
+        Some(fx) {
+            match translateNonAgg(fx, fp, mvTab, mvAlias, extraBase, qAllCols) { Some(v) { tfx = Some(v) } None { return None } }
+        }
+        None {}
+    }
+    if exactGroup {
+        if ar.kind != AGG_COUNT_DISTINCT { return None }
+        let int8T = lexdb_sql.TypeName{kind: lexdb_sql.K_INT, oid: lexdb_sql.OID_INT8, prec: 0, scale: 0, len: 0}
+        let nn = Expr.IsNull(td, true)
+        let cond = match &tfx { Some(f) { Expr.Bin("and", nn, lexdb_sql.cloneExpr(f)) } None { nn } }
+        return Some(Expr.Cast(Expr.Call("case else", [cond, Expr.Lit(Val.Int(1)), Expr.Lit(Val.Int(0))], false), int8T))
+    }
+    let uniq = distinctKeyUnique(fp, &ar.arg, qGrpMapped, extraCount)
+    let baseFn = if ar.kind == AGG_COUNT_DISTINCT { "count" } else if ar.kind == AGG_SUM_DISTINCT { "sum" } else { "avg" }
+    var callName = if uniq { baseFn.toStr() } else { baseFn + " distinct" }
+    var callArgs: []Expr = [td]
+    match &tfx { Some(f) { callName = callName + " filter"; append(mut &callArgs, lexdb_sql.cloneExpr(f)) } None {} }
+    return Some(Expr.Call(callName, callArgs, false))
+}
+
+fn translateExactAgg(ar: &FastAggRes, fp: &FastPlan, mvTab: &Table, mvAlias: &str): Option[Expr] {
+    let vis = findMvAggColIdx(fp, ar.kind, &ar.arg, &ar.flt, ar.pctFrac, ar.pctDesc)
+    if vis >= 0 { return Some(mvColExpr(mvAlias, mvTab, vis)) }
+    if ar.kind == AGG_COUNT_STAR || ar.kind == AGG_COUNT_EXPR {
+        let ci = findMvCountColIdx(fp, ar.kind, &ar.arg, &ar.flt)
+        return if ci >= 0 { Some(mvColExpr(mvAlias, mvTab, ci)) } else { None }
+    }
+    if ar.kind == AGG_AVG {
+        let sn = findMvSumNnCols(fp, &ar.arg, &ar.flt)
+        if sn.ok {
+            let divT = avgDivType(mvTab, sn.sumIdx)
+            let den = Expr.Call("nullif", [mvColExpr(mvAlias, mvTab, sn.nnIdx), Expr.Lit(Val.Int(0))], false)
+            return Some(Expr.Bin("/", Expr.Cast(mvColExpr(mvAlias, mvTab, sn.sumIdx), divT.clone()), Expr.Cast(den, divT)))
+        }
+    } else if isVarAgg(ar.kind) {
+        let vi = findMvVarItem(fp, &ar.arg, &ar.flt)
+        if vi >= 0 {
+            let it = &fp.items[vi]
+            return Some(Expr.Call("#mv_var", [Expr.Lit(Val.Text(varFname(ar.kind))),
+                                              mvColExpr(mvAlias, mvTab, it.nnCol),
+                                              mvColExpr(mvAlias, mvTab, it.sumCol),
+                                              mvColExpr(mvAlias, mvTab, it.sumSqCol)], false))
+        }
+    } else if ar.kind == AGG_HLL {
+        let si = findMvSketchColIdx(fp, true, &ar.arg, &ar.flt)
+        if si >= 0 {
+            return Some(Expr.Call("coalesce", [Expr.Call("to_approx_count_distinct", [mvColExpr(mvAlias, mvTab, si)], false), Expr.Lit(Val.Int(0))], false))
+        }
+    } else if ar.kind == AGG_TDIGEST {
+        let si = findMvSketchColIdx(fp, false, &ar.arg, &ar.flt)
+        if si >= 0 {
+            let p = if ar.pctDesc { 1.0f - ar.pctFrac } else { ar.pctFrac }
+            return Some(Expr.Call("to_approx_percentile", [mvColExpr(mvAlias, mvTab, si), Expr.Lit(Val.Float(p))], false))
+        }
+    }
+    return None
+}
+
+fn translateRollupAgg(ar: &FastAggRes, fp: &FastPlan, mvTab: &Table, mvAlias: &str, globalRollup: bool): Option[Expr] {
+    if ar.kind == AGG_COUNT_STAR || ar.kind == AGG_COUNT_EXPR {
+        let ci = findMvCountColIdx(fp, ar.kind, &ar.arg, &ar.flt)
+        if ci < 0 { return None }
+        let s = Expr.Call("sum", [mvColExpr(mvAlias, mvTab, ci)], false)
+        let base = if globalRollup { Expr.Call("coalesce", [s, Expr.Lit(Val.Int(0))], false) } else { s }
+        return Some(Expr.Cast(base, lexdb_sql.TypeName{kind: lexdb_sql.K_INT, oid: lexdb_sql.OID_INT8, prec: 0, scale: 0, len: 0}))
+    }
+    if ar.kind == AGG_SUM || ar.kind == AGG_MIN || ar.kind == AGG_MAX || ar.kind == AGG_BOOL_AND || ar.kind == AGG_BOOL_OR || ar.kind == AGG_BIT_XOR {
+        let ci = findMvAggColIdx(fp, ar.kind, &ar.arg, &ar.flt, 0.0f, false)
+        if ci < 0 { return None }
+        let fnm = if ar.kind == AGG_SUM { "sum" }
+                  else if ar.kind == AGG_MIN { "min" }
+                  else if ar.kind == AGG_MAX { "max" }
+                  else if ar.kind == AGG_BOOL_AND { "bool_and" }
+                  else if ar.kind == AGG_BOOL_OR { "bool_or" }
+                  else if ar.oraDia { "bit_xor dia:o" } else { "bit_xor" }
+        return Some(Expr.Call(fnm.toStr(), [mvColExpr(mvAlias, mvTab, ci)], false))
+    }
+    if ar.kind == AGG_AVG {
+        let sn = findMvSumNnCols(fp, &ar.arg, &ar.flt)
+        if !sn.ok { return None }
+        let divT = avgDivType(mvTab, sn.sumIdx)
+        let num = Expr.Call("sum", [mvColExpr(mvAlias, mvTab, sn.sumIdx)], false)
+        let den = Expr.Call("nullif", [Expr.Call("sum", [mvColExpr(mvAlias, mvTab, sn.nnIdx)], false), Expr.Lit(Val.Int(0))], false)
+        return Some(Expr.Bin("/", Expr.Cast(num, divT.clone()), Expr.Cast(den, divT)))
+    }
+    if isVarAgg(ar.kind) {
+        let vi = findMvVarItem(fp, &ar.arg, &ar.flt)
+        if vi < 0 { return None }
+        let it = &fp.items[vi]
+        return Some(Expr.Call("#mv_var", [Expr.Lit(Val.Text(varFname(ar.kind))),
+                                          Expr.Call("sum", [mvColExpr(mvAlias, mvTab, it.nnCol)], false),
+                                          Expr.Call("sum", [mvColExpr(mvAlias, mvTab, it.sumCol)], false),
+                                          Expr.Call("sum", [mvColExpr(mvAlias, mvTab, it.sumSqCol)], false)], false))
+    }
+    if isHllAgg(ar.kind) {
+        let si = findMvSketchColIdx(fp, true, &ar.arg, &ar.flt)
+        if si < 0 { return None }
+        let agg = Expr.Call("approx_count_distinct_agg", [mvColExpr(mvAlias, mvTab, si)], false)
+        if ar.kind != AGG_HLL { return Some(agg) }
+        let fin = Expr.Call("to_approx_count_distinct", [agg], false)
+        return Some(if globalRollup { Expr.Call("coalesce", [fin, Expr.Lit(Val.Int(0))], false) } else { fin })
+    }
+    if isTdAgg(ar.kind) {
+        let si = findMvSketchColIdx(fp, false, &ar.arg, &ar.flt)
+        if si < 0 { return None }
+        let agg = Expr.Call("approx_percentile_agg", [mvColExpr(mvAlias, mvTab, si)], false)
+        if ar.kind != AGG_TDIGEST { return Some(agg) }
+        let p = if ar.pctDesc { 1.0f - ar.pctFrac } else { ar.pctFrac }
+        return Some(Expr.Call("to_approx_percentile", [agg, Expr.Lit(Val.Float(p))], false))
+    }
+    return None
+}
+
 fn translateAggExpr(x: &Expr, fp: &FastPlan, mvTab: &Table, mvAlias: &str, extraBase: int,
                     qAllCols: &[]lexdb_sql.ColDef, qGrpMapped: &[]Expr, extraCount: int,
                     exactGroup: bool, globalRollup: bool): Option[Expr] {
     let ar = parseFastAgg(x)
     if ar.wasAgg {
         if ar.kind == AGG_NONE { return None }
-        let int8T = lexdb_sql.TypeName{kind: lexdb_sql.K_INT, oid: lexdb_sql.OID_INT8, prec: 0, scale: 0, len: 0}
-        // Exact COUNT(DISTINCT d), SUM(DISTINCT d), AVG(DISTINCT d) over an MV whose group keys cover d!
         if ar.kind == AGG_COUNT_DISTINCT || ar.kind == AGG_SUM_DISTINCT || ar.kind == AGG_AVG_DISTINCT {
-            if len(fp.group) == 0 { return None }
-            let td = match translateNonAgg(&ar.arg, fp, mvTab, mvAlias, extraBase, qAllCols) {
-                Some(v) { v }
-                None { return None }
-            }
-            var tfx: Option[Expr] = None
-            match &ar.flt {
-                Some(fx) {
-                    match translateNonAgg(fx, fp, mvTab, mvAlias, extraBase, qAllCols) {
-                        Some(v) { tfx = Some(v) }
-                        None { return None }
-                    }
-                }
-                None {}
-            }
-            if exactGroup {
-                if ar.kind == AGG_COUNT_DISTINCT {
-                    let nn = Expr.IsNull(td, true)
-                    let cond = match &tfx {
-                        Some(f) { Expr.Bin("and", nn, lexdb_sql.cloneExpr(f)) }
-                        None { nn }
-                    }
-                    return Some(Expr.Cast(Expr.Call("case else", [cond, Expr.Lit(Val.Int(1)), Expr.Lit(Val.Int(0))], false), int8T))
-                }
-                return None
-            }
-            let uniq = distinctKeyUnique(fp, &ar.arg, qGrpMapped, extraCount)
-            let baseFn = if ar.kind == AGG_COUNT_DISTINCT { "count" } else if ar.kind == AGG_SUM_DISTINCT { "sum" } else { "avg" }
-            var callName = if uniq { baseFn.toStr() } else { baseFn + " distinct" }
-            var callArgs: []Expr = [td]
-            match &tfx {
-                Some(f) { callName = callName + " filter"; append(mut &callArgs, lexdb_sql.cloneExpr(f)) }
-                None {}
-            }
-            return Some(Expr.Call(callName, callArgs, false))
+            return translateDistinctAgg(&ar, fp, mvTab, mvAlias, extraBase, qAllCols, qGrpMapped, extraCount, exactGroup)
         }
-        if exactGroup {
-            let vis = findMvAggColIdx(fp, ar.kind, &ar.arg, &ar.flt, ar.pctFrac, ar.pctDesc)
-            if vis >= 0 { return Some(mvColExpr(mvAlias, mvTab, vis)) }
-            // Exact group: COUNT(*) / COUNT(x) from hidden __mv_cnt / __mv_nn!
-            if ar.kind == AGG_COUNT_STAR || ar.kind == AGG_COUNT_EXPR {
-                let ci = findMvCountColIdx(fp, ar.kind, &ar.arg, &ar.flt)
-                if ci >= 0 { return Some(mvColExpr(mvAlias, mvTab, ci)) }
-            }
-            // Exact group: AVG(x) from stored SUM(x) and COUNT(x) (or hidden AVG/VAR state)!
-            if ar.kind == AGG_AVG {
-                let sn = findMvSumNnCols(fp, &ar.arg, &ar.flt)
-                if sn.ok {
-                    let divT = avgDivType(mvTab, sn.sumIdx)
-                    let den = Expr.Call("nullif", [mvColExpr(mvAlias, mvTab, sn.nnIdx), Expr.Lit(Val.Int(0))], false)
-                    return Some(Expr.Bin("/", Expr.Cast(mvColExpr(mvAlias, mvTab, sn.sumIdx), divT.clone()), Expr.Cast(den, divT)))
-                }
-            }
-            // Exact group: cross-stat VAR_*/STDDEV_* from hidden (nn, sum, sumsq) state!
-            if isVarAgg(ar.kind) {
-                let vi = findMvVarItem(fp, &ar.arg, &ar.flt)
-                if vi >= 0 {
-                    let it = &fp.items[vi]
-                    return Some(Expr.Call("#mv_var", [Expr.Lit(Val.Text(varFname(ar.kind))),
-                                                      mvColExpr(mvAlias, mvTab, it.nnCol),
-                                                      mvColExpr(mvAlias, mvTab, it.sumCol),
-                                                      mvColExpr(mvAlias, mvTab, it.sumSqCol)], false))
-                }
-            }
-            // Exact group: finalize a stored _DETAIL (or hidden) sketch column!
-            if ar.kind == AGG_HLL {
-                let si = findMvSketchColIdx(fp, true, &ar.arg, &ar.flt)
-                if si >= 0 {
-                    return Some(Expr.Call("coalesce", [Expr.Call("to_approx_count_distinct", [mvColExpr(mvAlias, mvTab, si)], false), Expr.Lit(Val.Int(0))], false))
-                }
-            }
-            if ar.kind == AGG_TDIGEST {
-                let si = findMvSketchColIdx(fp, false, &ar.arg, &ar.flt)
-                if si >= 0 {
-                    let p = if ar.pctDesc { 1.0f - ar.pctFrac } else { ar.pctFrac }
-                    return Some(Expr.Call("to_approx_percentile", [mvColExpr(mvAlias, mvTab, si), Expr.Lit(Val.Float(p))], false))
-                }
-            }
-            return None
-        }
-        // Rollup re-aggregation over finer-grain MV!
-        if ar.kind == AGG_COUNT_STAR || ar.kind == AGG_COUNT_EXPR {
-            let ci = findMvCountColIdx(fp, ar.kind, &ar.arg, &ar.flt)
-            if ci >= 0 {
-                let s = Expr.Call("sum", [mvColExpr(mvAlias, mvTab, ci)], false)
-                let base = if globalRollup { Expr.Call("coalesce", [s, Expr.Lit(Val.Int(0))], false) } else { s }
-                return Some(Expr.Cast(base, int8T))
-            }
-            return None
-        }
-        if ar.kind == AGG_SUM {
-            let ci = findMvAggColIdx(fp, AGG_SUM, &ar.arg, &ar.flt, 0.0f, false)
-            if ci >= 0 { return Some(Expr.Call("sum", [mvColExpr(mvAlias, mvTab, ci)], false)) }
-            return None
-        }
-        if ar.kind == AGG_MIN || ar.kind == AGG_MAX {
-            let ci = findMvAggColIdx(fp, ar.kind, &ar.arg, &ar.flt, 0.0f, false)
-            if ci >= 0 { return Some(Expr.Call(if ar.kind == AGG_MIN { "min" } else { "max" }, [mvColExpr(mvAlias, mvTab, ci)], false)) }
-            return None
-        }
-        if ar.kind == AGG_BOOL_AND || ar.kind == AGG_BOOL_OR {
-            let ci = findMvAggColIdx(fp, ar.kind, &ar.arg, &ar.flt, 0.0f, false)
-            if ci >= 0 { return Some(Expr.Call(if ar.kind == AGG_BOOL_AND { "bool_and" } else { "bool_or" }, [mvColExpr(mvAlias, mvTab, ci)], false)) }
-            return None
-        }
-        if ar.kind == AGG_BIT_XOR {
-            let ci = findMvAggColIdx(fp, AGG_BIT_XOR, &ar.arg, &ar.flt, 0.0f, false)
-            if ci >= 0 { return Some(Expr.Call(if ar.oraDia { "bit_xor dia:o" } else { "bit_xor" }, [mvColExpr(mvAlias, mvTab, ci)], false)) }
-            return None
-        }
-        if ar.kind == AGG_AVG {
-            let sn = findMvSumNnCols(fp, &ar.arg, &ar.flt)
-            if sn.ok {
-                let divT = avgDivType(mvTab, sn.sumIdx)
-                let num = Expr.Call("sum", [mvColExpr(mvAlias, mvTab, sn.sumIdx)], false)
-                let den = Expr.Call("nullif", [Expr.Call("sum", [mvColExpr(mvAlias, mvTab, sn.nnIdx)], false), Expr.Lit(Val.Int(0))], false)
-                return Some(Expr.Bin("/", Expr.Cast(num, divT.clone()), Expr.Cast(den, divT)))
-            }
-            return None
-        }
-        if isVarAgg(ar.kind) {
-            let vi = findMvVarItem(fp, &ar.arg, &ar.flt)
-            if vi >= 0 {
-                let it = &fp.items[vi]
-                return Some(Expr.Call("#mv_var", [Expr.Lit(Val.Text(varFname(ar.kind))),
-                                                  Expr.Call("sum", [mvColExpr(mvAlias, mvTab, it.nnCol)], false),
-                                                  Expr.Call("sum", [mvColExpr(mvAlias, mvTab, it.sumCol)], false),
-                                                  Expr.Call("sum", [mvColExpr(mvAlias, mvTab, it.sumSqCol)], false)], false))
-            }
-            return None
-        }
-        if ar.kind == AGG_HLL {
-            let si = findMvSketchColIdx(fp, true, &ar.arg, &ar.flt)
-            if si >= 0 {
-                let agg = Expr.Call("approx_count_distinct_agg", [mvColExpr(mvAlias, mvTab, si)], false)
-                let fin = Expr.Call("to_approx_count_distinct", [agg], false)
-                return Some(if globalRollup { Expr.Call("coalesce", [fin, Expr.Lit(Val.Int(0))], false) } else { fin })
-            }
-            return None
-        }
-        if ar.kind == AGG_HLL_DETAIL || ar.kind == AGG_HLL_AGG {
-            let si = findMvSketchColIdx(fp, true, &ar.arg, &ar.flt)
-            if si >= 0 { return Some(Expr.Call("approx_count_distinct_agg", [mvColExpr(mvAlias, mvTab, si)], false)) }
-            return None
-        }
-        if ar.kind == AGG_TDIGEST {
-            let si = findMvSketchColIdx(fp, false, &ar.arg, &ar.flt)
-            if si >= 0 {
-                let p = if ar.pctDesc { 1.0f - ar.pctFrac } else { ar.pctFrac }
-                let agg = Expr.Call("approx_percentile_agg", [mvColExpr(mvAlias, mvTab, si)], false)
-                return Some(Expr.Call("to_approx_percentile", [agg, Expr.Lit(Val.Float(p))], false))
-            }
-            return None
-        }
-        if ar.kind == AGG_TDIGEST_DETAIL || ar.kind == AGG_TDIGEST_AGG {
-            let si = findMvSketchColIdx(fp, false, &ar.arg, &ar.flt)
-            if si >= 0 { return Some(Expr.Call("approx_percentile_agg", [mvColExpr(mvAlias, mvTab, si)], false)) }
-            return None
-        }
-        return None
+        if exactGroup { return translateExactAgg(&ar, fp, mvTab, mvAlias) }
+        return translateRollupAgg(&ar, fp, mvTab, mvAlias, globalRollup)
     }
-    // Non-aggregate subexpression (or compound expression wrapping aggregates like SUM(x) + 1)
     if !lexdb_bind.hasAgg(x) { return translateNonAgg(x, fp, mvTab, mvAlias, extraBase, qAllCols) }
     return lexdb_sql.mapExprChildrenOpt(x, fn(c: &Expr): Option[Expr] {
         return translateAggExpr(c, fp, mvTab, mvAlias, extraBase, qAllCols, qGrpMapped, extraCount, exactGroup, globalRollup)
@@ -4164,63 +3900,56 @@ fn translateOverProj(x: &Expr, fp: &FastPlan, mvTab: &Table, mvAlias: &str, extr
     })
 }
 
-// Attempts automatic cost-based query rewrite of SELECT s against any fresh, ENABLE QUERY REWRITE MV.
-// Supports exact match, coarser & derived GROUP BY rollups, range/IN/IS NOT NULL predicate subsumption,
-// join-back to extra tables (including LEFT JOIN), and algebraic/sketch/variance rollups.
-// Fast path: returns None in O(|FROM|) when no FROM table has compatible MV marks (zero overhead!).
-pub fn tryRewrite(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &Stmt, path: &[]str, up: &Up): Result[Option[Stmt], DbErr] {
-    let sess = txn.sql.sess
-    if !isQueryRewriteOn(sess) || suppressCount(sess) >= 2 { return Ok(None) }
+type RwQuery = record {
+    tabs: []Table
+    aliases: []str
+    allCols: []lexdb_sql.ColDef
+    offsets: []int
+    innerJoins: []Expr
+    leftOns: []Option[Expr]
+    whereConj: []Expr
+    itemsRaw: []Expr
+    itemAliases: []str
+    itemSpells: []str
+    grpRaw: []Expr
+    havingRaw: Option[Expr]
+    ordRaw: []Expr
+    ordPos: []int
+    isAgg: bool
+}
+
+type RwCand = record { score: int; stmt: Stmt }
+
+fn rwAllowed(s: &Stmt, qHasAgg: mut &bool): bool {
     if s.kind != lexdb_sql.S_SELECT || s.setop != 0 || s.distinct || len(s.distinctOn) > 0 ||
        len(s.wins) > 0 || len(s.subs) > 0 || len(s.gsets) > 0 || s.cte >= 0 || len(s.mr) > 0 ||
        s.lockMode > 0 || len(s.srf) > 0 || len(s.from) == 0 {
-        return Ok(None)
+        return false
     }
     for fi in 0..len(s.from) {
         let f = &s.from[fi]
-        if f.sub >= 0 || f.work >= 0 || f.lateral || len(f.using) > 0 || f.natural { return Ok(None) }
+        if f.sub >= 0 || f.work >= 0 || f.lateral || len(f.using) > 0 || f.natural { return false }
         if fi > 0 && f.join != lexdb_sql.J_INNER && f.join != lexdb_sql.J_CROSS &&
            f.join != lexdb_sql.J_FIRST && f.join != lexdb_sql.J_LEFT {
-            return Ok(None)
+            return false
         }
     }
-    // Zero-allocation raw-AST pre-scan: reject SELECT * and determine qHasAgg before any catalog/expr work!
-    var qHasAgg = len(s.group) > 0 || s.having.isSome()
+    var hasAgg = len(s.group) > 0 || s.having.isSome()
     for it in s.items {
-        if it.star { return Ok(None) }
+        if it.star { return false }
         match &it.expr {
-            Some(ex) { if !qHasAgg && lexdb_bind.hasAgg(ex) { qHasAgg = true } }
-            None { return Ok(None) }
+            Some(ex) { if !hasAgg && lexdb_bind.hasAgg(ex) { hasAgg = true } }
+            None { return false }
         }
     }
-    if !qHasAgg {
-        for oi in s.order {
-            if lexdb_bind.hasAgg(&oi.expr) { qHasAgg = true; break }
-        }
+    if !hasAgg {
+        for oi in s.order { if lexdb_bind.hasAgg(&oi.expr) { hasAgg = true; break } }
     }
+    let _ = replace(qHasAgg, hasAgg)
+    return true
+}
 
-    // Load FROM tables and gather deduplicated candidate MV marks across ALL FROM tables (supports join-back!).
-    var qTabs: []Table = []
-    var candMarks: []str = []
-    for fi in 0..len(s.from) {
-        match try (up.findTable)(st, txn, &s.from[fi].table, path) {
-            Some(t) {
-                if len(t.view) > 0 { return Ok(None) }
-                for prev in qTabs { if prev.name == t.name { return Ok(None) } }
-                if s.from[fi].join != lexdb_sql.J_LEFT && hasMarks(&t.refBy) {
-                    for mk in marksOf(&t.refBy) {
-                        if !lexdb_base.hasStr(&candMarks, &mk) { append(mut &candMarks, mk) }
-                    }
-                }
-                append(mut &qTabs, t)
-            }
-            None { return Ok(None) }
-        }
-    }
-    if len(candMarks) == 0 { return Ok(None) }
-    if !mayMatchAnyCachedShape(&candMarks, len(s.from), qHasAgg) { return Ok(None) }
-
-    // Build query's aliases and canonical allCols.
+fn rwResolveQuery(s: &Stmt, qTabs: []Table): Option[RwQuery] {
     var qAliases: []str = []
     var qAllCols: []lexdb_sql.ColDef = []
     var qOffsets: []int = []
@@ -4234,31 +3963,19 @@ pub fn tryRewrite(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &Stmt, p
         }
         append(mut &qAliases, al)
     }
-
-    // Resolve query WHERE, inner JOIN ONs, LEFT JOIN ONs, GROUP BY, SELECT items, HAVING, ORDER BY in query slot space.
-    var qInnerJoinExprs: []Expr = []
+    var qInnerJoins: []Expr = []
     var qLeftOns: []Option[Expr] = []
     for fi in 0..len(s.from) {
         if fi > 0 && s.from[fi].join == lexdb_sql.J_LEFT {
             match s.from[fi].on {
-                Some(onx) {
-                    match resolveFastExpr(&onx, &qAllCols) {
-                        Ok(rx) { append(mut &qLeftOns, Some(rx)) }
-                        Err(_) { return Ok(None) }
-                    }
-                }
+                Some(onx) { match resolveFastExpr(&onx, &qAllCols) { Ok(rx) { append(mut &qLeftOns, Some(rx)) } Err(_) { return None } } }
                 None { append(mut &qLeftOns, None) }
             }
         } else {
             append(mut &qLeftOns, None)
             if fi > 0 {
                 match s.from[fi].on {
-                    Some(onx) {
-                        match resolveFastExpr(&onx, &qAllCols) {
-                            Ok(rx) { splitAnd(&rx, mut &qInnerJoinExprs) }
-                            Err(_) { return Ok(None) }
-                        }
-                    }
+                    Some(onx) { match resolveFastExpr(&onx, &qAllCols) { Ok(rx) { splitAnd(&rx, mut &qInnerJoins) } Err(_) { return None } } }
                     None {}
                 }
             }
@@ -4266,64 +3983,47 @@ pub fn tryRewrite(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &Stmt, p
     }
     var qWhereConj: []Expr = []
     match s.where {
-        Some(wx) {
-            match resolveFastExpr(&wx, &qAllCols) {
-                Ok(rx) { splitAnd(&rx, mut &qWhereConj) }
-                Err(_) { return Ok(None) }
-            }
-        }
+        Some(wx) { match resolveFastExpr(&wx, &qAllCols) { Ok(rx) { splitAnd(&rx, mut &qWhereConj) } Err(_) { return None } } }
         None {}
     }
-
     var qIsAgg = len(s.group) > 0 || s.having.isSome()
     var qItemsRaw: []Expr = []
     var qItemAliases: []str = []
     var qItemSpells: []str = []
     for it in s.items {
-        if it.star { return Ok(None) }
+        if it.star { return None }
         match it.expr {
             Some(ex) {
                 if lexdb_bind.hasAgg(&ex) { qIsAgg = true }
-                let rx = match resolveFastExpr(&ex, &qAllCols) { Ok(v) { v } Err(_) { return Ok(None) } }
+                let rx = match resolveFastExpr(&ex, &qAllCols) { Ok(v) { v } Err(_) { return None } }
                 append(mut &qItemsRaw, rx)
-                let al = if len(it.alias) > 0 { it.alias.clone() } else { defaultItemAlias(&ex) }
-                append(mut &qItemAliases, al)
+                append(mut &qItemAliases, if len(it.alias) > 0 { it.alias.clone() } else { defaultItemAlias(&ex) })
                 append(mut &qItemSpells, it.spell.clone())
             }
-            None { return Ok(None) }
+            None { return None }
         }
     }
     var qGrpRaw: []Expr = []
     for gx in s.group {
-        if lexdb_sql.isGbAll(&gx) { return Ok(None) }
+        if lexdb_sql.isGbAll(&gx) { return None }
         let pos = lexdb_sql.litInt(&gx)
         if pos >= 1 && pos <= len(qItemsRaw) {
             append(mut &qGrpRaw, lexdb_sql.cloneExpr(&qItemsRaw[pos - 1]))
         } else {
-            match resolveFastExpr(&gx, &qAllCols) {
-                Ok(rx) { append(mut &qGrpRaw, rx) }
-                Err(_) { return Ok(None) }
-            }
+            match resolveFastExpr(&gx, &qAllCols) { Ok(rx) { append(mut &qGrpRaw, rx) } Err(_) { return None } }
         }
     }
     var qHavingRaw: Option[Expr] = None
     match s.having {
-        Some(hx) {
-            match resolveFastExpr(&hx, &qAllCols) {
-                Ok(rx) { qHavingRaw = Some(rx) }
-                Err(_) { return Ok(None) }
-            }
-        }
+        Some(hx) { match resolveFastExpr(&hx, &qAllCols) { Ok(rx) { qHavingRaw = Some(rx) } Err(_) { return None } } }
         None {}
     }
     var qOrdRaw: []Expr = []
-    var qOrdPos: []int = []      // >= 0 if ORDER BY references SELECT output alias or position
+    var qOrdPos: []int = []
     for oi in s.order {
         let pos = lexdb_sql.litInt(&oi.expr)
         if pos >= 1 && pos <= len(qItemsRaw) {
-            append(mut &qOrdPos, pos - 1)
-            append(mut &qOrdRaw, Expr.Lit(Val.Null))
-            continue
+            append(mut &qOrdPos, pos - 1); append(mut &qOrdRaw, Expr.Lit(Val.Null)); continue
         }
         var byAlias = -1
         match &oi.expr {
@@ -4335,270 +4035,262 @@ pub fn tryRewrite(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &Stmt, p
             else {}
         }
         if byAlias >= 0 {
-            append(mut &qOrdPos, byAlias)
-            append(mut &qOrdRaw, Expr.Lit(Val.Null))
+            append(mut &qOrdPos, byAlias); append(mut &qOrdRaw, Expr.Lit(Val.Null))
         } else {
             if lexdb_bind.hasAgg(&oi.expr) { qIsAgg = true }
             match resolveFastExpr(&oi.expr, &qAllCols) {
                 Ok(rx) { append(mut &qOrdPos, -1); append(mut &qOrdRaw, rx) }
-                Err(_) { return Ok(None) }
+                Err(_) { return None }
             }
         }
     }
+    return Some(RwQuery{tabs: qTabs, aliases: qAliases, allCols: qAllCols, offsets: qOffsets,
+                        innerJoins: qInnerJoins, leftOns: qLeftOns, whereConj: qWhereConj,
+                        itemsRaw: qItemsRaw, itemAliases: qItemAliases, itemSpells: qItemSpells,
+                        grpRaw: qGrpRaw, havingRaw: qHavingRaw, ordRaw: qOrdRaw, ordPos: qOrdPos, isAgg: qIsAgg})
+}
 
+fn rwTranslate(x: &Expr, q: &RwQuery, fp: &FastPlan, mvTab: &Table, mvAlias: &str, tabPerm: &[]int,
+               extraBase: int, qGrpMapped: &[]Expr, extraCount: int, exactGroup: bool, globalRollup: bool): Option[Expr] {
+    let rm = remapSlots(x, &q.offsets, &q.tabs, tabPerm, &fp.tabOffsets, &fp.allCols, &q.allCols)
+    if !fp.isAgg { return translateOverProj(&rm, fp, mvTab, mvAlias, extraBase, &q.allCols) }
+    return translateAggExpr(&rm, fp, mvTab, mvAlias, extraBase, &q.allCols, qGrpMapped, extraCount, exactGroup, globalRollup)
+}
+
+fn rwSubsumePreds(q: &RwQuery, fp: &FastPlan, tabPerm: &[]int, z: &lexdb_time.Zone,
+                  allQPreds: mut &[]Expr, qUsed: mut &[]bool, hasMvPreds: mut &bool): bool {
+    var qp: []Expr = []
+    for jx in q.innerJoins { append(mut &qp, remapSlots(&jx, &q.offsets, &q.tabs, tabPerm, &fp.tabOffsets, &fp.allCols, &q.allCols)) }
+    for wx in q.whereConj { append(mut &qp, remapSlots(&wx, &q.offsets, &q.tabs, tabPerm, &fp.tabOffsets, &fp.allCols, &q.allCols)) }
+    var allMvPreds: []Expr = []
+    for j in fp.joins { match j { Some(jx) { splitAnd(&jx, mut &allMvPreds) } None {} } }
+    match fp.where { Some(wx) { splitAnd(&wx, mut &allMvPreds) } None {} }
+    let _ = replace(hasMvPreds, len(allMvPreds) > 0)
+    var used = array(len(qp), false)
+    for mp in allMvPreds {
+        var matched = false
+        for qi in 0..len(qp) {
+            if !used[qi] && exprEq(&mp, &qp[qi]) { used[qi] = true; matched = true; break }
+        }
+        if !matched {
+            for qi in 0..len(qp) {
+                if predImplies(&qp[qi], &mp, &fp.allCols, z) { matched = true; break }
+            }
+        }
+        if !matched { return false }
+    }
+    let _a = replace(allQPreds, qp)
+    let _b = replace(qUsed, used)
+    return true
+}
+
+fn rwMatchGroups(q: &RwQuery, fp: &FastPlan, mvTab: &Table, mvAlias: &str, tabPerm: &[]int,
+                 extraBase: int, extraCount: int, hasMvPreds: bool,
+                 exactGroup: mut &bool, globalRollup: mut &bool, rwGroup: mut &[]Expr,
+                 qGrpMapped: mut &[]Expr): int {
+    if !fp.isAgg {
+        for g in q.grpRaw {
+            let rg = remapSlots(&g, &q.offsets, &q.tabs, tabPerm, &fp.tabOffsets, &fp.allCols, &q.allCols)
+            match translateNonAgg(&rg, fp, mvTab, mvAlias, extraBase, &q.allCols) {
+                Some(tg) { append(rwGroup, tg) }
+                None { return -1 }
+            }
+        }
+        return (if hasMvPreds { 300 } else { 400 }) + extraCount * 10
+    }
+    for g in q.grpRaw { append(qGrpMapped, remapSlots(&g, &q.offsets, &q.tabs, tabPerm, &fp.tabOffsets, &fp.allCols, &q.allCols)) }
+    var ex = false
+    if extraCount == 0 {
+        if len(fp.group) == 0 { ex = len(qGrpMapped) == 0 }
+        else if len(qGrpMapped) >= len(fp.group) {
+            var allMvPresent = true
+            for mg in fp.group {
+                var found = false
+                for qg in qGrpMapped { if exprEq(&qg, &mg) { found = true; break } }
+                if !found { allMvPresent = false; break }
+            }
+            if allMvPresent {
+                ex = true
+                for qg in qGrpMapped {
+                    if !lexdb_bind.immutable(&qg) || translateNonAgg(&qg, fp, mvTab, mvAlias, extraBase, &q.allCols).isNone() {
+                        ex = false; break
+                    }
+                }
+            }
+        }
+    }
+    let gr = !ex && len(qGrpMapped) == 0
+    if !ex {
+        for qg in qGrpMapped {
+            if !lexdb_bind.immutable(&qg) { return -1 }
+            match translateNonAgg(&qg, fp, mvTab, mvAlias, extraBase, &q.allCols) {
+                Some(tg) { append(rwGroup, tg) }
+                None { return -1 }
+            }
+        }
+    }
+    let _e = replace(exactGroup, ex)
+    let _g = replace(globalRollup, gr)
+    return (if ex { 100 } else if extraCount == 0 { 200 } else { 250 + extraCount * 10 }) + len(fp.group)
+}
+
+fn rwTryMv(s: &Stmt, q: &RwQuery, mvTab: &Table, fp: &FastPlan, z: &lexdb_time.Zone): Option[RwCand] {
+    var mvAlias = lexdb_sql.baseName(&mvTab.name)
+    var suffix = 0
+    while lexdb_base.hasStr(&q.aliases, &mvAlias) {
+        mvAlias = lexdb_sql.baseName(&mvTab.name) + "_" + suffix.toStr()
+        suffix += 1
+    }
+    var tabPerm = array(len(q.tabs), -1)
+    var mvMatched = 0
+    for mi in 0..len(fp.tables) {
+        var foundQ = -1
+        for qi in 0..len(q.tabs) {
+            if tabPerm[qi] < 0 && s.from[qi].join != lexdb_sql.J_LEFT && q.tabs[qi].name == fp.tables[mi].name {
+                foundQ = qi; break
+            }
+        }
+        if foundQ < 0 { break }
+        tabPerm[foundQ] = mi
+        mvMatched += 1
+    }
+    if mvMatched != len(fp.tables) { return None }
+    let extraCount = len(q.tabs) - len(fp.tables)
+    if extraCount > 0 && fp.isAgg && fp.globalAgg { return None }
+    let extraBase = len(fp.allCols)
+
+    var allQPreds: []Expr = []
+    var qUsed: []bool = []
+    var hasMvPreds = false
+    if !rwSubsumePreds(q, fp, &tabPerm, z, mut &allQPreds, mut &qUsed, mut &hasMvPreds) { return None }
+
+    var resWhere: []Expr = []
+    for qi in 0..len(allQPreds) {
+        if qUsed[qi] { continue }
+        match translateNonAgg(&allQPreds[qi], fp, mvTab, &mvAlias, extraBase, &q.allCols) {
+            Some(tx) { append(mut &resWhere, tx) }
+            None { return None }
+        }
+    }
+    var rwLeftOns: []Option[Expr] = []
+    for qi in 0..len(q.tabs) {
+        if tabPerm[qi] < 0 && s.from[qi].join == lexdb_sql.J_LEFT {
+            match &q.leftOns[qi] {
+                Some(lx) {
+                    let rl = remapSlots(lx, &q.offsets, &q.tabs, &tabPerm, &fp.tabOffsets, &fp.allCols, &q.allCols)
+                    match translateNonAgg(&rl, fp, mvTab, &mvAlias, extraBase, &q.allCols) {
+                        Some(tl) { append(mut &rwLeftOns, Some(tl)) }
+                        None { return None }
+                    }
+                }
+                None { append(mut &rwLeftOns, None) }
+            }
+        } else { append(mut &rwLeftOns, None) }
+    }
+
+    var exactGroup = false
+    var globalRollup = false
+    var rwGroup: []Expr = []
+    var qGrpMapped: []Expr = []
+    let score = rwMatchGroups(q, fp, mvTab, &mvAlias, &tabPerm, extraBase, extraCount, hasMvPreds,
+                              mut &exactGroup, mut &globalRollup, mut &rwGroup, mut &qGrpMapped)
+    if score < 0 { return None }
+
+    var rwItems: []lexdb_sql.SelItem = []
+    for k in 0..len(q.itemsRaw) {
+        let tx = match rwTranslate(&q.itemsRaw[k], q, fp, mvTab, &mvAlias, &tabPerm, extraBase, &qGrpMapped, extraCount, exactGroup, globalRollup) {
+            Some(v) { v } None { return None }
+        }
+        append(mut &rwItems, lexdb_sql.SelItem{star: false, qual: "", expr: Some(tx),
+                                               alias: q.itemAliases[k].clone(), spell: q.itemSpells[k].clone()})
+    }
+    var rwHaving: Option[Expr] = None
+    match &q.havingRaw {
+        Some(hx) {
+            let tx = match rwTranslate(hx, q, fp, mvTab, &mvAlias, &tabPerm, extraBase, &qGrpMapped, extraCount, exactGroup, globalRollup) {
+                Some(v) { v } None { return None }
+            }
+            if fp.isAgg && exactGroup { append(mut &resWhere, tx) } else { rwHaving = Some(tx) }
+        }
+        None {}
+    }
+    var rwOrder: []lexdb_sql.OrderItem = []
+    for oi in 0..len(s.order) {
+        let ox = if q.ordPos[oi] >= 0 {
+            match &rwItems[q.ordPos[oi]].expr { Some(ex) { lexdb_sql.cloneExpr(ex) } None { Expr.Lit(Val.Null) } }
+        } else {
+            match rwTranslate(&q.ordRaw[oi], q, fp, mvTab, &mvAlias, &tabPerm, extraBase, &qGrpMapped, extraCount, exactGroup, globalRollup) {
+                Some(v) { v } None { return None }
+            }
+        }
+        append(mut &rwOrder, lexdb_sql.OrderItem{expr: ox, desc: s.order[oi].desc, nullsFirst: s.order[oi].nullsFirst})
+    }
+
+    var ns = lexdb_sql.newStmt(lexdb_sql.S_SELECT)
+    ns.mdialect = s.mdialect
+    append(mut &ns.from, lexdb_sql.FromItem{table: mvTab.name.clone(), alias: mvAlias, cols: [],
+                                            join: lexdb_sql.J_FIRST, on: None, using: [], natural: false,
+                                            sub: -1, lateral: false, work: -1, comma: true})
+    for qi in 0..len(q.tabs) {
+        if tabPerm[qi] >= 0 { continue }
+        let isLeft = s.from[qi].join == lexdb_sql.J_LEFT
+        let jOn = if isLeft { match &rwLeftOns[qi] { Some(lx) { Some(lexdb_sql.cloneExpr(lx)) } None { None } } } else { None }
+        append(mut &ns.from, lexdb_sql.FromItem{table: q.tabs[qi].name.clone(), alias: q.aliases[qi].clone(), cols: [],
+                                                join: if isLeft { lexdb_sql.J_LEFT } else { lexdb_sql.J_CROSS }, on: jOn,
+                                                using: [], natural: false, sub: -1, lateral: false, work: -1, comma: false})
+    }
+    ns.items = rwItems
+    ns.where = joinAnd(&resWhere)
+    ns.group = rwGroup
+    ns.having = rwHaving
+    ns.order = rwOrder
+    ns.limit = match &s.limit { Some(lx) { Some(lexdb_sql.cloneExpr(lx)) } None { None } }
+    ns.offset = match &s.offset { Some(ox) { Some(lexdb_sql.cloneExpr(ox)) } None { None } }
+    ns.withTies = s.withTies
+    ns.params = s.params
+    return Some(RwCand{score: score, stmt: ns})
+}
+
+// Attempts automatic cost-based query rewrite of SELECT s against any fresh, ENABLE QUERY REWRITE MV.
+// Fast path: returns None in O(|FROM|) when no FROM table has compatible MV marks (zero overhead!).
+pub fn tryRewrite(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &Stmt, path: &[]str, up: &Up): Result[Option[Stmt], DbErr] {
+    let sess = txn.sql.sess
+    if !isQueryRewriteOn(sess) || suppressCount(sess) >= 2 { return Ok(None) }
+    var qHasAgg = false
+    if !rwAllowed(s, mut &qHasAgg) { return Ok(None) }
+    var qTabs: []Table = []
+    var candMarks: []str = []
+    for fi in 0..len(s.from) {
+        match try (up.findTable)(st, txn, &s.from[fi].table, path) {
+            Some(t) {
+                if len(t.view) > 0 { return Ok(None) }
+                for prev in qTabs { if prev.name == t.name { return Ok(None) } }
+                if s.from[fi].join != lexdb_sql.J_LEFT && hasMarks(&t.refBy) {
+                    for mk in marksOf(&t.refBy) { if !lexdb_base.hasStr(&candMarks, &mk) { append(mut &candMarks, mk) } }
+                }
+                append(mut &qTabs, t)
+            }
+            None { return Ok(None) }
+        }
+    }
+    if len(candMarks) == 0 || !mayMatchAnyCachedShape(&candMarks, len(s.from), qHasAgg) { return Ok(None) }
+    let q = match rwResolveQuery(s, qTabs) { Some(rq) { rq } None { return Ok(None) } }
     let z = txn.sql.zone.clone()
     var bestScore = 1000000
     var bestStmt: Option[Stmt] = None
-
     for mk in candMarks {
-        if !markShapeCompatible(&mk, len(qTabs), qIsAgg) { continue }
+        if !markShapeCompatible(&mk, len(q.tabs), q.isAgg) { continue }
         let mv = match try readMetaAt(st, txn, &mk) { Some(m) { m } None { continue } }
         if !mv.rewrite || !mv.populated || mv.fastKind == FAST_NONE { continue }
         if mv.stale && mv.deltaTree == 0 { continue }
         if hasPendingForMv(sess, &mv.key) { continue }
         let mvTab = match try (up.loadTable)(st, txn, &mv.key) { Some(t) { t } None { continue } }
         let fp = try getCachedPlan(st, txn, &mv, &mvTab, up)
-        if fp.kind == FAST_NONE || len(fp.tables) > len(qTabs) { continue }
-        if fp.isAgg && !qIsAgg { continue }
-
-        // Pick a readable, collision-free MV alias (uses the MV's real name so EXPLAIN shows it clearly!).
-        var mvAlias = lexdb_sql.baseName(&mvTab.name)
-        var suffix = 0
-        while lexdb_base.hasStr(&qAliases, &mvAlias) {
-            mvAlias = lexdb_sql.baseName(&mvTab.name) + "_" + suffix.toStr()
-            suffix += 1
-        }
-
-        // Match MV tables onto a subset of query FROM tables (tabPerm[qi] >= 0 if MV table, -1 if extra join-back table).
-        var tabPerm = array(len(qTabs), -1)
-        var mvMatched = 0
-        for mi in 0..len(fp.tables) {
-            var foundQ = -1
-            for qi in 0..len(qTabs) {
-                if tabPerm[qi] < 0 && s.from[qi].join != lexdb_sql.J_LEFT && qTabs[qi].name == fp.tables[mi].name {
-                    foundQ = qi
-                    break
-                }
-            }
-            if foundQ < 0 { break }
-            tabPerm[foundQ] = mi
-            mvMatched += 1
-        }
-        if mvMatched != len(fp.tables) { continue }
-
-        let extraCount = len(qTabs) - len(fp.tables)
-        // A global aggregate MV (0 group keys) keeps 1 row even when empty, so never join-back it with extra tables.
-        if extraCount > 0 && fp.isAgg && fp.globalAgg { continue }
-
-        let extraBase = len(fp.allCols)
-
-        // Remap query's inner JOIN ON + WHERE conjuncts into MV + extra slot space and check predicate subsumption.
-        var mvJoinConj: []Expr = []
-        for j in fp.joins { match j { Some(jx) { splitAnd(&jx, mut &mvJoinConj) } None {} } }
-        var mvWhereConj: []Expr = []
-        match fp.where { Some(wx) { splitAnd(&wx, mut &mvWhereConj) } None {} }
-
-        var allQPreds: []Expr = []
-        for jx in qInnerJoinExprs { append(mut &allQPreds, remapSlots(&jx, &qOffsets, &qTabs, &tabPerm, &fp.tabOffsets, &fp.allCols, &qAllCols)) }
-        for wx in qWhereConj { append(mut &allQPreds, remapSlots(&wx, &qOffsets, &qTabs, &tabPerm, &fp.tabOffsets, &fp.allCols, &qAllCols)) }
-
-        var allMvPreds: []Expr = []
-        for jx in mvJoinConj { append(mut &allMvPreds, lexdb_sql.cloneExpr(&jx)) }
-        for wx in mvWhereConj { append(mut &allMvPreds, lexdb_sql.cloneExpr(&wx)) }
-
-        var qUsed = array(len(allQPreds), false)
-        var subsOk = true
-        for mp in allMvPreds {
-            var matched = false
-            // First try exact match (eliminates redundant filter from rewritten WHERE).
-            for qi in 0..len(allQPreds) {
-                if !qUsed[qi] && exprEq(&mp, &allQPreds[qi]) { qUsed[qi] = true; matched = true; break }
-            }
-            // Otherwise try sound implication / range / IN / IS NOT NULL subsumption (keeps tighter qp in residual WHERE!).
-            if !matched {
-                for qi in 0..len(allQPreds) {
-                    if predImplies(&allQPreds[qi], &mp, &fp.allCols, &z) { matched = true; break }
-                }
-            }
-            if !matched { subsOk = false; break }
-        }
-        if !subsOk { continue }
-
-        // Translate residual WHERE conjuncts onto MV visible non-agg columns + extra join-back tables.
-        var resWhere: []Expr = []
-        var resOk = true
-        for qi in 0..len(allQPreds) {
-            if qUsed[qi] { continue }
-            match translateNonAgg(&allQPreds[qi], &fp, &mvTab, &mvAlias, extraBase, &qAllCols) {
-                Some(tx) { append(mut &resWhere, tx) }
-                None { resOk = false; break }
-            }
-        }
-        if !resOk { continue }
-
-        // Translate LEFT JOIN ON conditions for any extra LEFT-joined tables.
-        var rwLeftOns: []Option[Expr] = []
-        for qi in 0..len(qTabs) {
-            if tabPerm[qi] < 0 && s.from[qi].join == lexdb_sql.J_LEFT {
-                match &qLeftOns[qi] {
-                    Some(lx) {
-                        let rl = remapSlots(lx, &qOffsets, &qTabs, &tabPerm, &fp.tabOffsets, &fp.allCols, &qAllCols)
-                        match translateNonAgg(&rl, &fp, &mvTab, &mvAlias, extraBase, &qAllCols) {
-                            Some(tl) { append(mut &rwLeftOns, Some(tl)) }
-                            None { resOk = false; break }
-                        }
-                    }
-                    None { append(mut &rwLeftOns, None) }
-                }
-            } else {
-                append(mut &rwLeftOns, None)
-            }
-        }
-        if !resOk { continue }
-
-        // Determine mode: non-agg MV vs exact-group agg MV vs rollup agg MV (including derived GROUP BY & join-back!).
-        var exactGroup = false
-        var globalRollup = false
-        var rwGroup: []Expr = []
-        var qGrpMapped: []Expr = []
-        var score = 400
-
-        if !fp.isAgg {
-            // Non-aggregate (projection/filter/join) MV: can serve both plain SELECT and aggregate queries!
-            for g in qGrpRaw {
-                let rg = remapSlots(&g, &qOffsets, &qTabs, &tabPerm, &fp.tabOffsets, &fp.allCols, &qAllCols)
-                match translateNonAgg(&rg, &fp, &mvTab, &mvAlias, extraBase, &qAllCols) {
-                    Some(tg) { append(mut &rwGroup, tg) }
-                    None { resOk = false; break }
-                }
-            }
-            if !resOk { continue }
-            score = (if len(allMvPreds) > 0 { 300 } else { 400 }) + extraCount * 10
-        } else {
-            // Aggregate MV: check exact-grain bijection (every MV group key in qGrpMapped, plus any
-            // deterministic functions of MV keys such as GROUP BY 1, url or GROUP BY ip, ip - 1), else rollup!
-            for g in qGrpRaw { append(mut &qGrpMapped, remapSlots(&g, &qOffsets, &qTabs, &tabPerm, &fp.tabOffsets, &fp.allCols, &qAllCols)) }
-            if extraCount == 0 {
-                if len(fp.group) == 0 {
-                    exactGroup = len(qGrpMapped) == 0
-                } else if len(qGrpMapped) >= len(fp.group) {
-                    var allMvPresent = true
-                    for mg in fp.group {
-                        var found = false
-                        for qg in qGrpMapped { if exprEq(&qg, &mg) { found = true; break } }
-                        if !found { allMvPresent = false; break }
-                    }
-                    if allMvPresent {
-                        var allDet = true
-                        for qg in qGrpMapped {
-                            if !lexdb_bind.immutable(&qg) || translateNonAgg(&qg, &fp, &mvTab, &mvAlias, extraBase, &qAllCols).isNone() {
-                                allDet = false; break
-                            }
-                        }
-                        exactGroup = allDet
-                    }
-                }
-            }
-            globalRollup = !exactGroup && len(qGrpMapped) == 0
-            if !exactGroup {
-                for qg in qGrpMapped {
-                    if !lexdb_bind.immutable(&qg) { resOk = false; break }
-                    match translateNonAgg(&qg, &fp, &mvTab, &mvAlias, extraBase, &qAllCols) {
-                        Some(tg) { append(mut &rwGroup, tg) }
-                        None { resOk = false; break }
-                    }
-                }
-                if !resOk { continue }
-            }
-            score = (if exactGroup { 100 } else if extraCount == 0 { 200 } else { 250 + extraCount * 10 }) + len(fp.group)
-        }
-
-        // Translate SELECT items.
-        var rwItems: []lexdb_sql.SelItem = []
-        var itemsOk = true
-        for k in 0..len(qItemsRaw) {
-            let rm = remapSlots(&qItemsRaw[k], &qOffsets, &qTabs, &tabPerm, &fp.tabOffsets, &fp.allCols, &qAllCols)
-            let txOpt = if !fp.isAgg { translateOverProj(&rm, &fp, &mvTab, &mvAlias, extraBase, &qAllCols) }
-                        else { translateAggExpr(&rm, &fp, &mvTab, &mvAlias, extraBase, &qAllCols, &qGrpMapped, extraCount, exactGroup, globalRollup) }
-            match txOpt {
-                Some(tx) {
-                    append(mut &rwItems, lexdb_sql.SelItem{star: false, qual: "", expr: Some(tx),
-                                                           alias: qItemAliases[k].clone(), spell: qItemSpells[k].clone()})
-                }
-                None { itemsOk = false; break }
-            }
-        }
-        if !itemsOk { continue }
-
-        // Translate HAVING (becomes WHERE when exactGroup == true, else stays HAVING!).
-        var rwHaving: Option[Expr] = None
-        match &qHavingRaw {
-            Some(hx) {
-                let rm = remapSlots(hx, &qOffsets, &qTabs, &tabPerm, &fp.tabOffsets, &fp.allCols, &qAllCols)
-                let txOpt = if !fp.isAgg { translateOverProj(&rm, &fp, &mvTab, &mvAlias, extraBase, &qAllCols) }
-                            else { translateAggExpr(&rm, &fp, &mvTab, &mvAlias, extraBase, &qAllCols, &qGrpMapped, extraCount, exactGroup, globalRollup) }
-                match txOpt {
-                    Some(tx) {
-                        if fp.isAgg && exactGroup { append(mut &resWhere, tx) } else { rwHaving = Some(tx) }
-                    }
-                    None { itemsOk = false }
-                }
-            }
+        if fp.kind == FAST_NONE || len(fp.tables) > len(q.tabs) || (fp.isAgg && !q.isAgg) { continue }
+        match rwTryMv(s, &q, &mvTab, &fp, &z) {
+            Some(cand) { if cand.score < bestScore { bestScore = cand.score; bestStmt = Some(cand.stmt) } }
             None {}
         }
-        if !itemsOk { continue }
-
-        // Translate ORDER BY.
-        var rwOrder: []lexdb_sql.OrderItem = []
-        for oi in 0..len(s.order) {
-            if qOrdPos[oi] >= 0 {
-                let idx = qOrdPos[oi]
-                let ox = match &rwItems[idx].expr { Some(ex) { lexdb_sql.cloneExpr(ex) } None { Expr.Lit(Val.Null) } }
-                append(mut &rwOrder, lexdb_sql.OrderItem{expr: ox, desc: s.order[oi].desc, nullsFirst: s.order[oi].nullsFirst})
-            } else {
-                let rm = remapSlots(&qOrdRaw[oi], &qOffsets, &qTabs, &tabPerm, &fp.tabOffsets, &fp.allCols, &qAllCols)
-                let txOpt = if !fp.isAgg { translateOverProj(&rm, &fp, &mvTab, &mvAlias, extraBase, &qAllCols) }
-                            else { translateAggExpr(&rm, &fp, &mvTab, &mvAlias, extraBase, &qAllCols, &qGrpMapped, extraCount, exactGroup, globalRollup) }
-                match txOpt {
-                    Some(tx) { append(mut &rwOrder, lexdb_sql.OrderItem{expr: tx, desc: s.order[oi].desc, nullsFirst: s.order[oi].nullsFirst}) }
-                    None { itemsOk = false; break }
-                }
-            }
-        }
-        if !itemsOk { continue }
-
-        if score < bestScore {
-            var ns = lexdb_sql.newStmt(lexdb_sql.S_SELECT)
-            ns.mdialect = s.mdialect
-            let mvName = mvTab.name.clone()
-            append(mut &ns.from, lexdb_sql.FromItem{table: mvName, alias: mvAlias.clone(), cols: [],
-                                                    join: lexdb_sql.J_FIRST, on: None, using: [], natural: false,
-                                                    sub: -1, lateral: false, work: -1, comma: true})
-            for qi in 0..len(qTabs) {
-                if tabPerm[qi] < 0 {
-                    let isLeft = s.from[qi].join == lexdb_sql.J_LEFT
-                    let jKind = if isLeft { lexdb_sql.J_LEFT } else { lexdb_sql.J_CROSS }
-                    let jOn = if isLeft {
-                        match &rwLeftOns[qi] { Some(lx) { Some(lexdb_sql.cloneExpr(lx)) } None { None } }
-                    } else { None }
-                    append(mut &ns.from, lexdb_sql.FromItem{table: qTabs[qi].name.clone(), alias: qAliases[qi].clone(), cols: [],
-                                                            join: jKind, on: jOn, using: [], natural: false,
-                                                            sub: -1, lateral: false, work: -1, comma: false})
-                }
-            }
-            ns.items = rwItems
-            ns.where = joinAnd(&resWhere)
-            ns.group = rwGroup
-            ns.having = rwHaving
-            ns.order = rwOrder
-            ns.limit = match &s.limit { Some(lx) { Some(lexdb_sql.cloneExpr(lx)) } None { None } }
-            ns.offset = match &s.offset { Some(ox) { Some(lexdb_sql.cloneExpr(ox)) } None { None } }
-            ns.withTies = s.withTies
-            ns.params = s.params
-            bestScore = score
-            bestStmt = Some(ns)
-        }
     }
-
     return Ok(bestStmt)
 }
