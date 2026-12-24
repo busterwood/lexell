@@ -142,6 +142,7 @@ static int arrived(int sent, int rx) {
     char b[8];
     return recv(rx, b, sizeof b, MSG_DONTWAIT) == 4 ? 0 : ENODATA;
 }
+static int bind_port(int fd, int fam, int port);
 static int udp_socket(int fam) { return socket(fam, SOCK_DGRAM, 0); }
 static int tcp_socket(int fam) { return socket(fam, SOCK_STREAM | SOCK_NONBLOCK, 0); }
 
@@ -223,6 +224,12 @@ static void system_remote(void) {
 
 static int system_cases(void) {
     report("system-v4-mgmt-9442",  0, conn4("127.0.0.1", 9442));
+    report("system-v4-ingress-9443-closed", ECONNREFUSED, conn4("127.0.0.1", 9443));
+    {
+        int t = tcp_socket(AF_INET);
+        report("system-bind-9444", 0, bind_port(t, AF_INET, 9444));
+        close(t);
+    }
     report("system-v6-wire-30007", 0, conn6("::1", 30007));
     int fd = udp_socket(AF_INET);
     report("system-udp-sendto-9441",  0, arrived(sendto_fd(fd, AF_INET, "127.0.0.1", 9441), gossip_rx));
@@ -492,6 +499,20 @@ static void team_only_remote(void) {
 }
 static int team_only(void) {
     if (become_team2(0) || on_other_core(team_only_remote)) return SETUP_FAILED;
+    /* this tenant may bind what it likes, but for the ports that cross unsealed */
+    static const int shut[5] = { 9440, 9441, 9442, 9443, 9444 };
+    int denied = 0;
+    for (int i = 0; i < 5; i++) {
+        int t4 = tcp_socket(AF_INET), t6 = tcp_socket(AF_INET6), d4 = udp_socket(AF_INET);
+        denied += bind_port(t4, AF_INET, shut[i]) == EACCES;
+        denied += bind_port(t6, AF_INET6, shut[i]) == EACCES;
+        denied += bind_port(d4, AF_INET, shut[i]) == EACCES;
+        close(t4); close(t6); close(d4);
+    }
+    report("team-only-bind-unsealed-ports-denied", 15, denied);
+    int next = tcp_socket(AF_INET);
+    report("team-only-bind-9445", 0, bind_port(next, AF_INET, 9445));
+    close(next);
     return bad > 100 ? 100 : bad;
 }
 
@@ -505,6 +526,14 @@ static int tenant(void) {
     report("main-v6mapped-wire-30007", EACCES, conn6("::ffff:127.0.0.1", 30007));
     report("main-v6-wire-30007",      EACCES, conn6("::1", 30007));
     report("main-v6-mgmt-9440",       EACCES, conn6("::1", 9440));
+    /* 9443 and 9444 cross between nodes unsealed, as 9440..9442 do: no tenant may use them */
+    report("main-v4-ingress-9443",    EACCES, conn4("127.0.0.1", 9443));
+    report("main-v6-meshkeys-9444",   EACCES, conn6("::1", 9444));
+    {
+        int u = udp_socket(AF_INET);
+        report("main-udp-sendto-9444", EACCES, sendto_fd(u, AF_INET, "127.0.0.1", 9444));
+        close(u);
+    }
 
     s_udp4 = udp_socket(AF_INET);
     s_udp6 = udp_socket(AF_INET6);
