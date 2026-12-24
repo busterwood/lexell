@@ -955,22 +955,10 @@ pub fn (st: &Store) beforeMark(t: mut &Txn, tree: int, key: &str, from: int): Re
 fn (db: mut &Db) allocSlot(): int {
     if len(db.freeSlots) > 0 {
         let s = pop(mut &db.freeSlots)
-        db.meta[s].used = true
-        db.meta[s].loaded = false
-        db.meta[s].dirty = false
-        db.meta[s].root = false
-        db.meta[s].disk = -1
-        db.meta[s].ckpt = 0
-        db.meta[s].version = 0
-        db.meta[s].subVer = 0
-        db.meta[s].subSeq = 0
-        db.meta[s].skipVer = -1
-        db.meta[s].skipEp = -1
-        db.meta[s].ref = false
-        db.meta[s].since = 0
-        db.meta[s].pinned = false
-        db.meta[s].cost = 0
-        db.meta[s].upg = 0
+        let m = &db.meta[s]
+        db.meta[s] = SlotMeta{used: true, gen: m.gen, loaded: false, dirty: false, root: false, disk: -1,
+                              ckpt: 0, version: 0, subVer: 0, subSeq: 0, skipVer: -1, skipEp: -1, ref: false, since: 0, pinned: false, cost: 0,
+                              listed: m.listed, frame: m.frame, upg: 0}
         return s
     }
     append(mut &db.meta, SlotMeta{used: true, gen: 0, loaded: false, dirty: false, root: false, disk: -1,
@@ -1386,13 +1374,12 @@ fn (db: mut &Db) prune() {
             }
             // In-place delta pruning: never call materializeHist/copyNode during prune() so
             // hot OLTP leaves never share n.keys (avoiding keys.unshare() churn under concurrent writes).
+            let hn = len(db.hist[s])
+            var firstD = hn
+            var keepFrom = hn
             if hasD {
-                let hn = len(db.hist[s])
-                var firstD = hn
                 while firstD > 0 && db.hist[s][firstD - 1].op != H_FULL { firstD -= 1 }
-                // Find the oldest still-needed delta in [firstD..hn). Any deltas BEFORE keepFrom
-                // are strictly older than every live snapshot and can be dropped directly!
-                var keepFrom = hn
+                // Any deltas before the oldest still-needed delta can be dropped directly.
                 for j in firstD..hn {
                     let h = &db.hist[s][j]
                     if h.since >= 0 && snapNeeds(&live, minL, maxL, h.since, h.until, db.durableSeq) {
@@ -1400,43 +1387,19 @@ fn (db: mut &Db) prune() {
                         break
                     }
                 }
-                var kept: []Hist = []
-                var old = replace(mut &db.hist[s], [])
-                for j in 0..hn {
-                    var h = replace(mut &old[j], Hist{since: -1, until: -1, op: H_FULL, at: 0, oldSize: 0, oldKey: None, oldVal: None, node: []})
-                    if j < firstD {
-                        if h.since >= 0 && snapNeeds(&live, minL, maxL, h.since, h.until, db.durableSeq) {
-                            append(mut &kept, h)
-                        } else {
-                            db.histCount -= 1
-                        }
-                    } else if j < keepFrom {
-                        db.histCount -= 1
-                    } else {
-                        if h.since >= 0 && !snapNeeds(&live, minL, maxL, h.since, h.until, db.durableSeq) {
-                            h.since = -1
-                            h.until = -1
-                        }
-                        append(mut &kept, h)
-                    }
-                }
-                if len(kept) > 0 {
-                    db.hist[s] = kept
-                    db.histSlots[w] = s
-                    w += 1
-                } else {
-                    db.meta[s].listed = false
-                }
-                continue
             }
             var kept: []Hist = []
             var old = replace(mut &db.hist[s], [])
-            while len(old) > 0 {
-                let h = pop(mut &old)
-                if h.since >= 0 && snapNeeds(&live, minL, maxL, h.since, h.until, db.durableSeq) {
-                    append(mut &kept, h)
-                } else {
+            for j in 0..hn {
+                var h = replace(mut &old[j], Hist{since: -1, until: -1, op: H_FULL, at: 0, oldSize: 0, oldKey: None, oldVal: None, node: []})
+                let needed = h.since >= 0 && snapNeeds(&live, minL, maxL, h.since, h.until, db.durableSeq)
+                if j < firstD {
+                    if needed { append(mut &kept, h) } else { db.histCount -= 1 }
+                } else if j < keepFrom {
                     db.histCount -= 1
+                } else {
+                    if !needed { h.since = -1; h.until = -1 }
+                    append(mut &kept, h)
                 }
             }
             if len(kept) > 0 {
@@ -1763,6 +1726,20 @@ fn hasIntIn(xs: &[]int, x: int): bool {
 // flat buffers for recycleFlat. Small and simulated reads stay inline.
 // The caller's thread also decodes the first span, so four cores give four
 // decoders (Cell 0 plus up to three Worker Cells).
+fn decodeChunkPrefix(chunks: &[]DecodeChunk, limit: int, out: mut &[]lexdb_page.DecodedPage): Result[Unit, lexdb_base.DbErr] {
+    var pi = 0
+    for c in chunks {
+        for j in 0..c.n {
+            if pi >= limit { return Ok(Unit{}) }
+            let off = j * lexdb_page.PAGE
+            let d = try lexdb_page.decodeChecked(&c.raw[off..off + lexdb_page.PAGE], c.page0 + j, c.pts[j])
+            append(out, try lexdb_page.finishDecoded(d, c.page0 + j))
+            pi += 1
+        }
+    }
+    return Ok(Unit{})
+}
+
 fn decodeChunks(chunks: mut &[]DecodeChunk, totalPages: int, f: &lexdb_disk.File): Result[[]lexdb_page.DecodedPage, lexdb_base.DbErr] {
     var zipped = 0
     for i in 0..len(chunks) {
@@ -1779,13 +1756,7 @@ fn decodeChunks(chunks: mut &[]DecodeChunk, totalPages: int, f: &lexdb_disk.File
     }
     if nw == 0 {
         var all: []lexdb_page.DecodedPage = withCapacity(totalPages)
-        for c in chunks {
-            for j in 0..c.n {
-                let off = j * lexdb_page.PAGE
-                let d = try lexdb_page.decodeChecked(&c.raw[off..off + lexdb_page.PAGE], c.page0 + j, c.pts[j])
-                append(mut &all, try lexdb_page.finishDecoded(d, c.page0 + j))
-            }
-        }
+        try decodeChunkPrefix(chunks, totalPages, mut &all)
         return Ok(all)
     }
     let parts = min(nw + 1, totalPages)
@@ -1843,37 +1814,18 @@ fn decodeChunks(chunks: mut &[]DecodeChunk, totalPages: int, f: &lexdb_disk.File
     }
     var batch: []WorkerJob = withCapacity(nw)
     for k in 0..nw {
-        let meta = replace(mut &partMeta[k], [])
-        let ds = replace(mut &partDs[k], [])
-        append(mut &batch, WorkerJob.Decode{meta: meta, ds: ds})
+        append(mut &batch, WorkerJob.Decode{meta: replace(mut &partMeta[k], []), ds: replace(mut &partDs[k], [])})
     }
     // partSlab is held in reverse job order (its last element is job 0's slab).
     var pending: Option[lexdb_workers.Pending] = None
     if len(batch) > 0 {
-        match lexdb_workers.startSpans(batch, replace(mut &partSlab, [])) {
-            Ok(p) { pending = Some(p) }
-            Err(e) { return Err(e) }
-        }
+        pending = Some(try lexdb_workers.startSpans(batch, replace(mut &partSlab, [])))
     }
     var mainErr: Option[lexdb_base.DbErr] = None
     if mainN > 0 {
-        var pi2 = 0
-        for c in chunks {
-            for j in 0..c.n {
-                if pi2 < mainN {
-                    let off = j * lexdb_page.PAGE
-                    match lexdb_page.decodeChecked(&c.raw[off..off + lexdb_page.PAGE], c.page0 + j, c.pts[j]) {
-                        Ok(d) {
-                            match lexdb_page.finishDecoded(d, c.page0 + j) {
-                                Ok(dd) { append(mut &mainPages, dd) }
-                                Err(e) { if mainErr.isNone() { mainErr = Some(e) } }
-                            }
-                        }
-                        Err(e) { if mainErr.isNone() { mainErr = Some(e) } }
-                    }
-                }
-                pi2 += 1
-            }
+        match decodeChunkPrefix(chunks, mainN, mut &mainPages) {
+            Ok(_) {}
+            Err(e) { mainErr = Some(e) }
         }
     }
     var replies: []WorkerReply = []
@@ -2133,20 +2085,21 @@ fn (db: mut &Db) descend(tree: int, k: &str): Descent {
         append(mut &hasLos, hasLo)
         append(mut &his, d.upper.clone())
         append(mut &hasHis, d.hasUpper)
-        if db.pool[db.meta[s].frame].leaf {
+        let sf = db.meta[s].frame
+        if db.pool[sf].leaf {
             db.lastLeaf = LastLeaf{tree: tree, shape: db.shape, path: collections.copyOf(&d.path), lo: los, hasLo: hasLos, hi: his, hasHi: hasHis}
             return d
         }
-        let i = db.pool[db.meta[s].frame].childW(k, w)
-        if i < db.pool[db.meta[s].frame].count() {
-            d.upper = db.pool[db.meta[s].frame].key(i)
+        let i = db.pool[sf].childW(k, w)
+        if i < db.pool[sf].count() {
+            d.upper = db.pool[sf].key(i)
             d.hasUpper = true
         }
         if i > 0 {
-            lo = db.pool[db.meta[s].frame].key(i - 1)
+            lo = db.pool[sf].key(i - 1)
             hasLo = true
         }
-        s = db.pool[db.meta[s].frame].kids[i]
+        s = db.pool[sf].kids[i]
     }
     return d
 }
@@ -2194,19 +2147,15 @@ fn nodeSize(n: &lexdb_page.Node): int {
 fn (db: mut &Db) split(s: int, atEnd: bool, at: int): Descent {
     db.shape += 1
     db.willChange(s)
-    db.pool[db.meta[s].frame].loosen()
-    let leaf = db.pool[db.meta[s].frame].leaf
-    let total = db.pool[db.meta[s].frame].size
-    let n = db.pool[db.meta[s].frame].count()
+    let sf = db.meta[s].frame
+    db.pool[sf].loosen()
+    let leaf = db.pool[sf].leaf
+    let total = db.pool[sf].size
+    let n = db.pool[sf].count()
     var right = lexdb_page.newNode(leaf)
     var sep = ""
     if leaf {
-        // Entry sizes front coded (lexdb_page T_FLEAF): each after the key
-        // before it; the right node's first entry, after none, takes its
-        // key whole (first), at most its bytes whole. A half of the
-        // entries is then at most about half the node and one entry, so
-        // both fit, as before (MAX_ENTRY).
-        let sizes = lexdb_page.leafSizes(&db.pool[db.meta[s].frame])
+        let sizes = lexdb_page.leafSizes(&db.pool[sf])
         var acc = 0
         var m = 0
         while m < n - 1 {
@@ -2215,53 +2164,52 @@ fn (db: mut &Db) split(s: int, atEnd: bool, at: int): Descent {
             acc += e
             m += 1
         }
-        if atEnd && n >= 2 { m = n - 1 }        // the left stays full: only the new entry goes right
+        if atEnd && n >= 2 { m = n - 1 }
         if at >= 0 {
             var left = 0
             for i in 0..at + 1 { left += sizes[i] }
-            let rightAt = if at + 1 < n { total - left - sizes[at + 1] + lexdb_page.frontEntry(&"", &db.pool[db.meta[s].frame].keys[at + 1], &db.pool[db.meta[s].frame].vals[at + 1]) } else { 0 }
+            let rightAt = if at + 1 < n { total - left - sizes[at + 1] + lexdb_page.frontEntry(&"", &db.pool[sf].keys[at + 1], &db.pool[sf].vals[at + 1]) } else { 0 }
             if at + 1 < n && left <= lexdb_page.NODE_ROOM && rightAt <= lexdb_page.NODE_ROOM {
                 m = at + 1
             } else {
                 left -= sizes[at]
-                let right2 = total - left - sizes[at] + lexdb_page.frontEntry(&"", &db.pool[db.meta[s].frame].keys[at], &db.pool[db.meta[s].frame].vals[at])
+                let right2 = total - left - sizes[at] + lexdb_page.frontEntry(&"", &db.pool[sf].keys[at], &db.pool[sf].vals[at])
                 if at > 0 && left <= lexdb_page.NODE_ROOM && right2 <= lexdb_page.NODE_ROOM { m = at }
             }
         }
         for i in m..n {
-            append(right.keys.unshare(), db.pool[db.meta[s].frame].keys[i].share())
-            append(mut &right.vals, db.pool[db.meta[s].frame].vals[i].share())
+            append(right.keys.unshare(), db.pool[sf].keys[i].share())
+            append(mut &right.vals, db.pool[sf].vals[i].share())
         }
         for i in m..n {
-            let k = pop(db.pool[db.meta[s].frame].keys.unshare())
-            let v = pop(mut &db.pool[db.meta[s].frame].vals)
+            let k = pop(db.pool[sf].keys.unshare())
+            let v = pop(mut &db.pool[sf].vals)
         }
         sep = lexdb_base.own(&right.keys[0])
     } else {
         var acc = lexdb_page.INNER_CHILD0
         var m = 1
         while m < n - 1 {
-            let e = lexdb_page.kidEntry(db.pool[db.meta[s].frame].keyView(m - 1))
+            let e = lexdb_page.kidEntry(db.pool[sf].keyView(m - 1))
             if acc + e > total / 2 { break }
             acc += e
             m += 1
         }
-        if atEnd && n >= 3 { m = n - 2 }        // the left stays full: the last two children go right
-        // keys[m] goes up; keys after it and kids after m go right
-        sep = lexdb_base.own(db.pool[db.meta[s].frame].keyView(m))
-        for i in m + 1..n { append(right.keys.unshare(), db.pool[db.meta[s].frame].keys[i].share()) }
-        for i in m + 1..n + 1 { append(mut &right.kids, db.pool[db.meta[s].frame].kids[i]) }
+        if atEnd && n >= 3 { m = n - 2 }
+        sep = lexdb_base.own(db.pool[sf].keyView(m))
+        for i in m + 1..n { append(right.keys.unshare(), db.pool[sf].keys[i].share()) }
+        for i in m + 1..n + 1 { append(mut &right.kids, db.pool[sf].kids[i]) }
         for i in m..n {
-            let k = pop(db.pool[db.meta[s].frame].keys.unshare())
-            let c = pop(mut &db.pool[db.meta[s].frame].kids)
+            let k = pop(db.pool[sf].keys.unshare())
+            let c = pop(mut &db.pool[sf].kids)
         }
     }
-    db.pool[db.meta[s].frame].size = nodeSize(&db.pool[db.meta[s].frame])
+    db.pool[sf].size = nodeSize(&db.pool[sf])
     right.size = nodeSize(&right)
-    db.pool[db.meta[s].frame].reword()
+    db.pool[sf].reword()
     right.reword()
     db.meta[s].version += 1
-    db.pool[db.meta[s].frame].packed = false
+    db.pool[sf].packed = false
     db.recost(s)
     let r = db.newNode(right)
     return Descent{path: [r], need: -1, upper: sep, hasUpper: true}
@@ -2305,16 +2253,17 @@ fn (db: mut &Db) hang(tree: int, path: &[]int, j: int, sp: &Descent, atEnd: bool
     }
     let p = path[j - 1]
     db.willChange(p)
+    let pf = db.meta[p].frame
     var at = 0
-    while db.pool[db.meta[p].frame].kids[at] != s { at += 1 }
+    while db.pool[pf].kids[at] != s { at += 1 }
     db.shape += 1
-    insertStr(db.pool[db.meta[p].frame].keys.unshare(), at, &sp.upper)
-    db.pool[db.meta[p].frame].reword()
-    collections.insert(mut &db.pool[db.meta[p].frame].kids, at + 1, r)
-    let end = atEnd && at + 2 == len(db.pool[db.meta[p].frame].kids)     // the new child is the parent's last
-    db.pool[db.meta[p].frame].size += lexdb_page.kidEntry(&sp.upper)
+    insertStr(db.pool[pf].keys.unshare(), at, &sp.upper)
+    db.pool[pf].reword()
+    collections.insert(mut &db.pool[pf].kids, at + 1, r)
+    let end = atEnd && at + 2 == len(db.pool[pf].kids)     // the new child is the parent's last
+    db.pool[pf].size += lexdb_page.kidEntry(&sp.upper)
     db.meta[p].version += 1
-    db.pool[db.meta[p].frame].packed = false
+    db.pool[pf].packed = false
     db.recost(p)
     return end
 }
@@ -2397,22 +2346,23 @@ fn (db: mut &Db) cutLeaf(tree: int, path: &[]int, m: int) {
     let s = path[j]
     db.shape += 1
     db.willChange(s)
-    db.pool[db.meta[s].frame].loosen()
-    let n = db.pool[db.meta[s].frame].count()
+    let sf = db.meta[s].frame
+    db.pool[sf].loosen()
+    let n = db.pool[sf].count()
     var right = lexdb_page.newNode(true)
     for i in m..n {
-        append(right.keys.unshare(), db.pool[db.meta[s].frame].keys[i].share())
-        append(mut &right.vals, db.pool[db.meta[s].frame].vals[i].share())
+        append(right.keys.unshare(), db.pool[sf].keys[i].share())
+        append(mut &right.vals, db.pool[sf].vals[i].share())
     }
     for i in m..n {
-        let k = pop(db.pool[db.meta[s].frame].keys.unshare())
-        let v = pop(mut &db.pool[db.meta[s].frame].vals)
+        let k = pop(db.pool[sf].keys.unshare())
+        let v = pop(mut &db.pool[sf].vals)
     }
     let sep = lexdb_base.own(&right.keys[0])
-    db.pool[db.meta[s].frame].size = nodeSize(&db.pool[db.meta[s].frame])
+    db.pool[sf].size = nodeSize(&db.pool[sf])
     right.size = nodeSize(&right)
     db.meta[s].version += 1
-    db.pool[db.meta[s].frame].packed = false
+    db.pool[sf].packed = false
     db.recost(s)
     let r = db.newNode(right)
     let sp = Descent{path: [r], need: -1, upper: sep, hasUpper: true}
@@ -2478,6 +2428,12 @@ fn (db: mut &Db) refit(zcache: mut &FastMap[int, ZipMemo]) {
     }
 }
 
+fn (db: &Db) putZipMemo(zcache: mut &FastMap[int, ZipMemo], s: int, spec: &lexdb_rows.Spec, zb: str) {
+    if len(zb) == 0 { return }
+    let m = &db.meta[s]
+    zcache.put(s, ZipMemo{gen: m.gen, ver: m.version, since: m.since, zdict: spec.zdict, cnt: db.pool[m.frame].count(), zb: zb})
+}
+
 fn (db: mut &Db) refitLeaf(tree: int, i: int, first: &str, zcache: mut &FastMap[int, ZipMemo]) {
     var k = first.toStr()
     let cols = db.colsOn()
@@ -2495,9 +2451,7 @@ fn (db: mut &Db) refitLeaf(tree: int, i: int, first: &str, zcache: mut &FastMap[
                 var zb0 = ""
                 match lexdb_page.colBodyZ(&db.pool[f], &db.specs[i], mut &zb0) {
                     Some(_) {
-                        if len(zb0) > 0 {
-                            zcache.put(s, ZipMemo{gen: db.meta[s].gen, ver: db.meta[s].version, since: db.meta[s].since, zdict: db.specs[i].zdict, cnt: db.pool[f].count(), zb: zb0})
-                        }
+                        db.putZipMemo(mut &zcache, s, &db.specs[i], zb0)
                         return
                     }
                     None {}
@@ -2520,9 +2474,7 @@ fn (db: mut &Db) refitLeaf(tree: int, i: int, first: &str, zcache: mut &FastMap[
                     if lexdb_cols.converted() != c0 { db.willChange(s) }
                     lexdb_page.repack(mut &db.pool[f], &b)
                     db.recost(s)
-                    if len(zb0) > 0 {
-                        zcache.put(s, ZipMemo{gen: db.meta[s].gen, ver: db.meta[s].version, since: db.meta[s].since, zdict: db.specs[i].zdict, cnt: db.pool[f].count(), zb: zb0})
-                    }
+                    db.putZipMemo(mut &zcache, s, &db.specs[i], zb0)
                     return
                 }
                 None {}
@@ -2573,9 +2525,7 @@ fn (db: mut &Db) refitLeaf(tree: int, i: int, first: &str, zcache: mut &FastMap[
         if len(body) > 0 {
             lexdb_page.repack(mut &db.pool[db.meta[s].frame], &body)
             db.recost(s)
-            if len(bodyZb) > 0 {
-                zcache.put(s, ZipMemo{gen: db.meta[s].gen, ver: db.meta[s].version, since: db.meta[s].since, zdict: db.specs[i].zdict, cnt: db.pool[db.meta[s].frame].count(), zb: bodyZb})
-            }
+            db.putZipMemo(mut &zcache, s, &db.specs[i], bodyZb)
         }
         k = next
     }
@@ -2591,45 +2541,40 @@ fn (db: mut &Db) applyPut(tree: int, key: &str, val: &str) {
     if len(d.path) == 0 { return }       // no such tree (recovery replays a dropped tree's rows)
     for s in d.path { db.markDirty(s) }
     let leaf = d.path[len(d.path) - 1]
-    let wasLazy = db.pool[db.meta[leaf].frame].lazy
+    let lf = db.meta[leaf].frame
+    let wasLazy = db.pool[lf].lazy
     if wasLazy {
         db.willChange(leaf)
-        db.pool[db.meta[leaf].frame].loosen()
+        db.pool[lf].loosen()
     }
-    let i = db.pool[db.meta[leaf].frame].lower(key)
-    // A key past every key in the tree (the rightmost leaf, at its end): an
-    // ascending load. Its splits leave the left node full, not half (as
-    // PostgreSQL's rightmost split and SQLite's quick balance do): a table
-    // loaded in key order then takes half the pages.
-    let cnt = db.pool[db.meta[leaf].frame].count()
+    let i = db.pool[lf].lower(key)
+    let cnt = db.pool[lf].count()
     let atEnd = !d.hasUpper && i == cnt
-    // the size front coded: the entry's bytes after the key before it, and
-    // the next entry's after it rather than after that one (lexdb_page T_FLEAF)
-    let prev = if i > 0 { db.pool[db.meta[leaf].frame].keys[i - 1].toStr() } else { "" }
-    if i < cnt && db.pool[db.meta[leaf].frame].keyView(i) == key {
+    let prev = if i > 0 { db.pool[lf].keys[i - 1].toStr() } else { "" }
+    if i < cnt && db.pool[lf].keyView(i) == key {
         if !wasLazy {
-            let oldSize = db.pool[db.meta[leaf].frame].size
-            let oldVal = db.pool[db.meta[leaf].frame].vals[i].share()
+            let oldSize = db.pool[lf].size
+            let oldVal = db.pool[lf].vals[i].share()
             if !db.recordLeafDelta(leaf, H_OVER, i, oldSize, None, Some(oldVal)) { db.willChange(leaf) }
         }
-        db.pool[db.meta[leaf].frame].size += lexdb_page.frontEntry(&prev, key, val) - lexdb_page.frontEntry(&prev, key, &db.pool[db.meta[leaf].frame].vals[i])
-        db.pool[db.meta[leaf].frame].vals[i] = rc(val.clone())
+        db.pool[lf].size += lexdb_page.frontEntry(&prev, key, val) - lexdb_page.frontEntry(&prev, key, &db.pool[lf].vals[i])
+        db.pool[lf].vals[i] = rc(val.clone())
     } else {
         if !wasLazy {
-            let oldSize = db.pool[db.meta[leaf].frame].size
+            let oldSize = db.pool[lf].size
             if !db.recordLeafDelta(leaf, H_INS, i, oldSize, None, None) { db.willChange(leaf) }
         }
         var grow = lexdb_page.frontEntry(&prev, key, val)
         if i < cnt {
-            grow += lexdb_page.frontEntry(key, &db.pool[db.meta[leaf].frame].keys[i], &db.pool[db.meta[leaf].frame].vals[i]) -
-                    lexdb_page.frontEntry(&prev, &db.pool[db.meta[leaf].frame].keys[i], &db.pool[db.meta[leaf].frame].vals[i])
+            grow += lexdb_page.frontEntry(key, &db.pool[lf].keys[i], &db.pool[lf].vals[i]) -
+                    lexdb_page.frontEntry(&prev, &db.pool[lf].keys[i], &db.pool[lf].vals[i])
         }
-        insertStr(db.pool[db.meta[leaf].frame].keys.unshare(), i, key)
-        collections.insert(mut &db.pool[db.meta[leaf].frame].vals, i, rc(val.clone()))
-        db.pool[db.meta[leaf].frame].size += grow
+        insertStr(db.pool[lf].keys.unshare(), i, key)
+        collections.insert(mut &db.pool[lf].vals, i, rc(val.clone()))
+        db.pool[lf].size += grow
     }
     db.meta[leaf].version += 1
-    db.pool[db.meta[leaf].frame].packed = false
+    db.pool[lf].packed = false
     db.recost(leaf)
     db.fixOverflow(tree, &d.path, len(d.path) - 1, atEnd, if isOvf(tree) { i } else { -1 })
 }
@@ -2642,80 +2587,81 @@ fn (db: mut &Db) applyDel(tree: int, key: &str) {
     let d = db.descend(tree, key)
     if len(d.path) == 0 { return }
     let leaf = d.path[len(d.path) - 1]
-    let i = db.pool[db.meta[leaf].frame].lower(key)
-    if i >= db.pool[db.meta[leaf].frame].count() || db.pool[db.meta[leaf].frame].keyView(i) != key { return }
+    let lf = db.meta[leaf].frame
+    let i = db.pool[lf].lower(key)
+    if i >= db.pool[lf].count() || db.pool[lf].keyView(i) != key { return }
     for s in d.path { db.markDirty(s) }
-    let wasLazy = db.pool[db.meta[leaf].frame].lazy
+    let wasLazy = db.pool[lf].lazy
     if wasLazy {
         db.willChange(leaf)
-        db.pool[db.meta[leaf].frame].loosen()
+        db.pool[lf].loosen()
     } else {
-        let oldSize = db.pool[db.meta[leaf].frame].size
-        let oldKey = db.pool[db.meta[leaf].frame].keys[i].share()
-        let oldVal = db.pool[db.meta[leaf].frame].vals[i].share()
+        let oldSize = db.pool[lf].size
+        let oldKey = db.pool[lf].keys[i].share()
+        let oldVal = db.pool[lf].vals[i].share()
         if !db.recordLeafDelta(leaf, H_DEL, i, oldSize, Some(oldKey), Some(oldVal)) { db.willChange(leaf) }
     }
-    // the size front coded (as applyPut's): the next entry then follows the key before this one
-    let prev = if i > 0 { db.pool[db.meta[leaf].frame].keys[i - 1].toStr() } else { "" }
-    var shrink = lexdb_page.frontEntry(&prev, &db.pool[db.meta[leaf].frame].keys[i], &db.pool[db.meta[leaf].frame].vals[i])
-    if i + 1 < db.pool[db.meta[leaf].frame].count() {
-        shrink += lexdb_page.frontEntry(&db.pool[db.meta[leaf].frame].keys[i], &db.pool[db.meta[leaf].frame].keys[i + 1], &db.pool[db.meta[leaf].frame].vals[i + 1]) -
-                  lexdb_page.frontEntry(&prev, &db.pool[db.meta[leaf].frame].keys[i + 1], &db.pool[db.meta[leaf].frame].vals[i + 1])
+    let prev = if i > 0 { db.pool[lf].keys[i - 1].toStr() } else { "" }
+    var shrink = lexdb_page.frontEntry(&prev, &db.pool[lf].keys[i], &db.pool[lf].vals[i])
+    if i + 1 < db.pool[lf].count() {
+        shrink += lexdb_page.frontEntry(&db.pool[lf].keys[i], &db.pool[lf].keys[i + 1], &db.pool[lf].vals[i + 1]) -
+                  lexdb_page.frontEntry(&prev, &db.pool[lf].keys[i + 1], &db.pool[lf].vals[i + 1])
     }
-    db.pool[db.meta[leaf].frame].size -= shrink
-    let k = removeStr(db.pool[db.meta[leaf].frame].keys.unshare(), i)
-    let v = collections.removeAt(mut &db.pool[db.meta[leaf].frame].vals, i)
+    db.pool[lf].size -= shrink
+    let k = removeStr(db.pool[lf].keys.unshare(), i)
+    let v = collections.removeAt(mut &db.pool[lf].vals, i)
     db.meta[leaf].version += 1
-    db.pool[db.meta[leaf].frame].packed = false
+    db.pool[lf].packed = false
     db.recost(leaf)
     // An empty node leaves its parent (no merging: design/lexdb.md 4.2),
     // its keys' range going to a neighbour: only when the neighbour's nodes
-    // that take that range are in memory. A later write of the same commit
-    // may go there, and a commit cannot load (writeNeeds loaded the nodes
-    // as they were). Otherwise the empty node stays.
+    // that take that range are in memory.
     var j = len(d.path) - 1
     while j > 0 {
         let c = d.path[j]
-        let empty = if db.pool[db.meta[c].frame].leaf { db.pool[db.meta[c].frame].count() == 0 } else { len(db.pool[db.meta[c].frame].kids) == 0 }
+        let cf = db.meta[c].frame
+        let empty = if db.pool[cf].leaf { db.pool[cf].count() == 0 } else { len(db.pool[cf].kids) == 0 }
         if !empty { break }
         let p = d.path[j - 1]
+        let pf = db.meta[p].frame
         var at = 0
-        while db.pool[db.meta[p].frame].kids[at] != c { at += 1 }
-        let nk = len(db.pool[db.meta[p].frame].kids)
-        if at > 0 && !db.edgeLoaded(db.pool[db.meta[p].frame].kids[at - 1], true) { break }
-        if at == 0 && nk > 1 && !db.edgeLoaded(db.pool[db.meta[p].frame].kids[1], false) { break }
+        while db.pool[pf].kids[at] != c { at += 1 }
+        let nk = len(db.pool[pf].kids)
+        if at > 0 && !db.edgeLoaded(db.pool[pf].kids[at - 1], true) { break }
+        if at == 0 && nk > 1 && !db.edgeLoaded(db.pool[pf].kids[1], false) { break }
         db.willChange(p)
         db.shape += 1
-        let gone = collections.removeAt(mut &db.pool[db.meta[p].frame].kids, at)
-        if db.pool[db.meta[p].frame].count() > 0 {
+        let gone = collections.removeAt(mut &db.pool[pf].kids, at)
+        if db.pool[pf].count() > 0 {
             let ki = if at == 0 { 0 } else { at - 1 }
-            let sk = removeStr(db.pool[db.meta[p].frame].keys.unshare(), ki)
+            let sk = removeStr(db.pool[pf].keys.unshare(), ki)
         }
-        db.pool[db.meta[p].frame].reword()
-        db.pool[db.meta[p].frame].size = nodeSize(&db.pool[db.meta[p].frame])
+        db.pool[pf].reword()
+        db.pool[pf].size = nodeSize(&db.pool[pf])
         db.meta[p].version += 1
-        db.pool[db.meta[p].frame].packed = false
+        db.pool[pf].packed = false
         db.recost(p)
         db.freeSlot(c)
         j -= 1
     }
-    // The root: an internal root with no children becomes an empty leaf, and
-    // one with a single child in memory gives way to it.
     var root = d.path[0]
-    if !db.pool[db.meta[root].frame].leaf && len(db.pool[db.meta[root].frame].kids) == 0 {
+    var rf = db.meta[root].frame
+    if !db.pool[rf].leaf && len(db.pool[rf].kids) == 0 {
         db.willChange(root)
         db.setNode(root, lexdb_page.newLeaf())
         db.meta[root].version += 1
         db.recost(root)
+        rf = db.meta[root].frame
     }
-    while !db.pool[db.meta[root].frame].leaf && len(db.pool[db.meta[root].frame].kids) == 1 && db.meta[db.pool[db.meta[root].frame].kids[0]].loaded {
-        let only = db.pool[db.meta[root].frame].kids[0]
+    while !db.pool[rf].leaf && len(db.pool[rf].kids) == 1 && db.meta[db.pool[rf].kids[0]].loaded {
+        let only = db.pool[rf].kids[0]
         db.markDirty(only)
         db.meta[only].root = true
         db.setRoot(tree, only)
         db.meta[root].root = false
         db.freeSlot(root)
         root = only
+        rf = db.meta[root].frame
     }
 }
 
@@ -2804,11 +2750,13 @@ fn (db: mut &Db) applyClone(tree: int, src: int) {
 // A slot for a copy of slot r's subtree: r's page when r is clean (a reference more), else a copy of its node in memory
 // with its children copied the same way.
 fn (db: mut &Db) cloneSlot(r: int): int {
-    if !db.meta[r].dirty && db.meta[r].disk >= 0 {
+    let rd = db.meta[r].disk
+    if !db.meta[r].dirty && rd >= 0 {
+        let rc0 = db.meta[r].ckpt
         let s = db.allocSlot()
-        db.meta[s].disk = db.meta[r].disk
-        db.meta[s].ckpt = db.meta[r].ckpt
-        db.addRef(db.meta[r].disk, 1)
+        db.meta[s].disk = rd
+        db.meta[s].ckpt = rc0
+        db.addRef(rd, 1)
         return s
     }
     var n = copyNode(&db.pool[db.meta[r].frame])
@@ -2831,8 +2779,10 @@ fn (db: mut &Db) applyDrop(tree: int) {
     // where nothing loaded it).
     var height = 0
     var x = r
-    while db.meta[x].loaded && !db.pool[db.meta[x].frame].leaf {
-        x = db.pool[db.meta[x].frame].kids[0]
+    while db.meta[x].loaded {
+        let xf = db.meta[x].frame
+        if db.pool[xf].leaf { break }
+        x = db.pool[xf].kids[0]
         height += 1
     }
     if !db.meta[x].loaded { height = -1 }
@@ -2846,13 +2796,15 @@ fn (db: mut &Db) dropSubtree(s: int, h: int) {
     while len(stack) > 0 {
         let depth = pop(mut &stack)
         let x = pop(mut &stack)
-        // a page another tree reaches too: it loses this tree's reference now, at the drop's commit (a checkpoint whose
-        // cut comes after it writes the counts without it), and nothing under it is freed
-        if db.meta[x].disk >= 0 && db.refsOver(db.meta[x].disk) > 0 { db.letGoShared(x, db.meta[x].disk) }
-        if db.meta[x].loaded && !db.pool[db.meta[x].frame].leaf {
-            for k in db.pool[db.meta[x].frame].kids {
-                append(mut &stack, k)
-                append(mut &stack, depth + 1)
+        let xd = db.meta[x].disk
+        if xd >= 0 && db.refsOver(xd) > 0 { db.letGoShared(x, xd) }
+        if db.meta[x].loaded {
+            let xf = db.meta[x].frame
+            if !db.pool[xf].leaf {
+                for k in db.pool[xf].kids {
+                    append(mut &stack, k)
+                    append(mut &stack, depth + 1)
+                }
             }
         }
         db.freeSubtree(x, if h >= 0 { h - depth } else { -1 }, true)
@@ -3242,9 +3194,10 @@ fn (db: mut &Db) leafVal(tree: int, key: &str): Option[str] {
     let d = db.descend(tree, key)
     if len(d.path) == 0 || d.need >= 0 { return None }
     let leaf = d.path[len(d.path) - 1]
-    let i = db.pool[db.meta[leaf].frame].lower(key)
-    if i < db.pool[db.meta[leaf].frame].count() && db.pool[db.meta[leaf].frame].keyView(i) == key {
-        return Some(db.pool[db.meta[leaf].frame].val(i))
+    let lf = db.meta[leaf].frame
+    let i = db.pool[lf].lower(key)
+    if i < db.pool[lf].count() && db.pool[lf].keyView(i) == key {
+        return Some(db.pool[lf].val(i))
     }
     return None
 }
@@ -3280,9 +3233,10 @@ fn (db: mut &Db) dropChunks(tree: int, key: &str) {
         let d = db.descend(ovf, &cursor)
         if len(d.path) == 0 || d.need >= 0 { break }
         let leaf = d.path[len(d.path) - 1]
-        var i = db.pool[db.meta[leaf].frame].lower(&cursor)
-        while i < db.pool[db.meta[leaf].frame].count() && db.pool[db.meta[leaf].frame].keyView(i) < hi {
-            append(mut &gone, lexdb_base.own(db.pool[db.meta[leaf].frame].keyView(i)))
+        let lf = db.meta[leaf].frame
+        var i = db.pool[lf].lower(&cursor)
+        while i < db.pool[lf].count() && db.pool[lf].keyView(i) < hi {
+            append(mut &gone, lexdb_base.own(db.pool[lf].keyView(i)))
             i += 1
         }
         if !d.hasUpper || d.upper >= hi { break }
@@ -3777,48 +3731,60 @@ fn (db: mut &Db) countSlot(c: mut &Cnt, s: int, nlo: &str, hasNlo: bool, nhi: &s
 // A page that is wrong (a read, checksum or shape) is the error: a page
 // freed and reused since the slots were seen reads as another page, which
 // the caller's slot check finds first.
+fn buildPageRuns(pages: &[]int, maxRun: int): []int {
+    var runs: []int = []
+    var i = 0
+    while i < len(pages) {
+        var j = i + 1
+        while j < len(pages) && j - i < maxRun && pages[j] == pages[j - 1] + 1 { j += 1 }
+        append(mut &runs, i)
+        append(mut &runs, j - i)
+        i = j
+    }
+    return runs
+}
+
+fn dispatchPageWave(f: &lexdb_disk.File, pages: &[]int, runs: &[]int, r: int, rend: int, cancelMsg: &str): Result[[][]byte, lexdb_base.DbErr] {
+    var reads: []PageRead = []
+    var q = r
+    while q < rend {
+        append(mut &reads, PageRead{f: f.share(), page: pages[runs[q]], n: runs[q + 1]})
+        q += 2
+    }
+    var got: []Result[[][]byte, lexdb_base.DbErr] = []
+    var res: Result[Unit, lexdb_base.DbErr] = Ok(Unit{})
+    task.scope(fn(sc: mut &task.Scope) {
+        var fs: []task.Future[Result[[][]byte, lexdb_base.DbErr]] = []
+        while len(reads) > 0 { append(mut &fs, sc.start(readOne, pop(mut &reads))) }
+        match task.all(fs) {
+            Ok(rs) { got = rs }
+            Err(_) { res = Err(lexdb_base.err(lexdb_base.S_INTERNAL, cancelMsg)) }
+        }
+    })
+    try res
+    var out: [][]byte = []
+    while len(got) > 0 {
+        let g = pop(mut &got)
+        if g.isErr() { return Err(g.unwrapErr()) }
+        var bufs = g.unwrap()
+        for k in 0..len(bufs) { append(mut &out, replace(mut &bufs[k], [])) }
+    }
+    return Ok(out)
+}
+
 fn (st: &Store) countPages(f: &lexdb_disk.File, c: mut &Cnt): Result[Unit, lexdb_base.DbErr] {
     while len(c.items) > 0 {
         var batch: []CItem = []
         while len(c.items) > 0 && len(batch) < READS_IN_FLIGHT * AHEAD_MAX { append(mut &batch, pop(mut &c.items)) }
         collections.sortBy(mut &batch, fn(a, b) { return a.page.cmp(&b.page) })
-        var runs: []int = []
-        var i = 0
-        while i < len(batch) {
-            var j = i + 1
-            while j < len(batch) && j - i < AHEAD_MAX && batch[j].page == batch[j - 1].page + 1 { j += 1 }
-            append(mut &runs, i)
-            append(mut &runs, j - i)
-            i = j
-        }
+        var bpages: []int = withCapacity(len(batch))
+        for b in &batch { append(mut &bpages, b.page) }
+        let runs = buildPageRuns(&bpages, AHEAD_MAX)
         var r = 0
         while r < len(runs) {
             let rend = min(r + 2 * READS_IN_FLIGHT, len(runs))
             let at = runs[r]
-            var reads: []PageRead = []
-            var q = r
-            while q < rend {
-                append(mut &reads, PageRead{f: f.share(), page: batch[runs[q]].page, n: runs[q + 1]})
-                q += 2
-            }
-            var got: []Result[[][]byte, lexdb_base.DbErr] = []
-            var res: Result[Unit, lexdb_base.DbErr] = Ok(Unit{})
-            task.scope(fn(sc: mut &task.Scope) {
-                var fs: []task.Future[Result[[][]byte, lexdb_base.DbErr]] = []
-                while len(reads) > 0 { append(mut &fs, sc.start(readOne, pop(mut &reads))) }
-                match task.all(fs) {
-                    Ok(rs) { got = rs }
-                    Err(_) { res = Err(lexdb_base.err(lexdb_base.S_INTERNAL, "count: a page read was cancelled")) }
-                }
-            })
-            try res
-            var pages: [][]byte = []
-            while len(got) > 0 {
-                let g = pop(mut &got)
-                if g.isErr() { return Err(g.unwrapErr()) }
-                var bufs = g.unwrap()
-                for k in 0..len(bufs) { append(mut &pages, replace(mut &bufs[k], [])) }
-            }
+            let pages = try dispatchPageWave(f, &bpages, &runs, r, rend, "count: a page read was cancelled")
             for j in 0..len(pages) { try c.countPage(&batch[at + j], &pages[j]) }
             r = rend
         }
@@ -3872,6 +3838,18 @@ fn (c: mut &Cnt) countPage(it: &CItem, b: &[]byte): Result[Unit, lexdb_base.DbEr
 // change below it would have loaded and dirtied it), else the count starts
 // again; after COUNT_TRIES tries it gives -1, and the caller counts rows.
 // Writes of other commits to the range are for noteRange to catch.
+fn (db: &Db) readGuard(t: &Txn, snap: bool, bad: mut &[]lexdb_base.DbErr): bool {
+    if len(db.failed) > 0 {
+        append(bad, db.failed[0].clone())
+        return false
+    }
+    if snap && db.snapGone(t.snap) {
+        append(bad, snapCancelled())
+        return false
+    }
+    return true
+}
+
 pub fn (st: &Store) countRange(t: mut &Txn, tree: int, lo: &str, hi: &str): Result[int, lexdb_base.DbErr] {
     if len(hi) > 0 && lo >= hi { return Ok(0) }
     let view = st.viewOf(t)
@@ -3894,20 +3872,8 @@ pub fn (st: &Store) countRange(t: mut &Txn, tree: int, lo: &str, hi: &str): Resu
         var bad: []lexdb_base.DbErr = []
         st.sh.with(fn(db: mut &Db) {
             f = db.data.share()
-            if len(db.failed) > 0 {
-                append(mut &bad, db.failed[0].clone())
-                return
-            }
-            var root = -1
-            if snap {
-                if db.snapGone(t.snap) {
-                    append(mut &bad, snapCancelled())
-                    return
-                }
-                root = db.snapRoot(t, tree)
-            } else {
-                root = match db.trees.get(&tree) { Some(r) { r } None { -1 } }
-            }
+            if !db.readGuard(t, snap, mut &bad) { return }
+            let root = if snap { db.snapRoot(t, tree) } else { match db.trees.get(&tree) { Some(r) { r } None { -1 } } }
             if root >= 0 { db.countSlot(mut &c, root, &"", false, &"", false, false) }
         })
         if len(bad) > 0 { return Err(bad[0].clone()) }
@@ -3959,45 +3925,16 @@ fn readDiskPages(f: &lexdb_disk.File, pages: &[]int): Result[[][]byte, lexdb_bas
     var order: []PageOrd = withCapacity(n)
     for i in 0..n { append(mut &order, PageOrd{page: pages[i], idx: i}) }
     collections.sortBy(mut &order, fn(a, b) { return a.page.cmp(&b.page) })
-    var runs: []int = []
-    var i = 0
-    while i < n {
-        var j = i + 1
-        while j < n && j - i < AHEAD_CHUNK && order[j].page == order[j - 1].page + 1 { j += 1 }
-        append(mut &runs, i)
-        append(mut &runs, j - i)
-        i = j
-    }
+    var opages: []int = withCapacity(n)
+    for o in &order { append(mut &opages, o.page) }
+    let runs = buildPageRuns(&opages, AHEAD_CHUNK)
     var r = 0
     while r < len(runs) {
         let rend = min(r + 2 * READS_IN_FLIGHT, len(runs))
         let at = runs[r]
-        var reads: []PageRead = []
-        var q = r
-        while q < rend {
-            append(mut &reads, PageRead{f: f.share(), page: order[runs[q]].page, n: runs[q + 1]})
-            q += 2
-        }
-        var got: []Result[[][]byte, lexdb_base.DbErr] = []
-        var res: Result[Unit, lexdb_base.DbErr] = Ok(Unit{})
-        task.scope(fn(sc: mut &task.Scope) {
-            var fs: []task.Future[Result[[][]byte, lexdb_base.DbErr]] = []
-            while len(reads) > 0 { append(mut &fs, sc.start(readOne, pop(mut &reads))) }
-            match task.all(fs) {
-                Ok(rs) { got = rs }
-                Err(_) { res = Err(lexdb_base.err(lexdb_base.S_INTERNAL, "sample: a page read was cancelled")) }
-            }
-        })
-        try res
-        var pos = at
-        while len(got) > 0 {
-            let g = pop(mut &got)
-            if g.isErr() { return Err(g.unwrapErr()) }
-            var bufs = g.unwrap()
-            for k in 0..len(bufs) {
-                out[order[pos].idx] = replace(mut &bufs[k], [])
-                pos += 1
-            }
+        var bufs = try dispatchPageWave(f, &opages, &runs, r, rend, "sample: a page read was cancelled")
+        for k in 0..len(bufs) {
+            out[order[at + k].idx] = replace(mut &bufs[k], [])
         }
         r = rend
     }
@@ -5131,8 +5068,9 @@ pub fn (st: &Store) treePages(tree: int): Result[int, lexdb_base.DbErr] {
                         need = s
                         return
                     }
-                    if db.pool[db.meta[s].frame].leaf { break }
-                    s = db.pool[db.meta[s].frame].kids[0]
+                    let sf = db.meta[s].frame
+                    if db.pool[sf].leaf { break }
+                    s = db.pool[sf].kids[0]
                     h += 1
                 }
                 if h == 0 {
@@ -5149,8 +5087,9 @@ pub fn (st: &Store) treePages(tree: int): Result[int, lexdb_base.DbErr] {
                             return
                         }
                         count += 1
-                        let nk = len(db.pool[db.meta[x].frame].kids)
-                        if depth == h - 1 { count += nk } else { for k in db.pool[db.meta[x].frame].kids { append(mut &next, k) } }
+                        let xf = db.meta[x].frame
+                        let nk = len(db.pool[xf].kids)
+                        if depth == h - 1 { count += nk } else { for k in db.pool[xf].kids { append(mut &next, k) } }
                     }
                     level = next
                     depth += 1
@@ -5537,16 +5476,9 @@ fn (st: &Store) scanIn(t: mut &Txn, tree: int, from: &str, to: &str, f: &fn(&Ent
         var upper = ""
         var hasUpper = false
         st.sh.with(fn(db: mut &Db) {
-            if len(db.failed) > 0 {
-                append(mut &bad, db.failed[0].clone())
-                return
-            }
+            if !db.readGuard(t, snap, mut &bad) { return }
             rseq = if snap { t.snapSeq } else { db.seq }
             if snap {
-                if db.snapGone(t.snap) {
-                    append(mut &bad, snapCancelled())
-                    return
-                }
                 let root = db.snapRoot(t, tree)
                 if root < 0 { return }
                 let d = db.snapDescend(root, t.snapSeq, &cursor, false)
@@ -5578,11 +5510,12 @@ fn (st: &Store) scanIn(t: mut &Txn, tree: int, from: &str, to: &str, f: &fn(&Ent
             }
             if len(d.path) == 0 { return }
             let leaf = d.path[len(d.path) - 1]
-            var i = db.pool[db.meta[leaf].frame].lower(&cursor)
-            while i < db.pool[db.meta[leaf].frame].count() {
-                let k = db.pool[db.meta[leaf].frame].key(i)
+            let lf = db.meta[leaf].frame
+            var i = db.pool[lf].lower(&cursor)
+            while i < db.pool[lf].count() {
+                let k = db.pool[lf].key(i)
                 if len(to) > 0 && k >= to { break }
-                append(mut &chunk, Entry{key: k, val: db.pool[db.meta[leaf].frame].val(i)})
+                append(mut &chunk, Entry{key: k, val: db.pool[lf].val(i)})
                 i += 1
             }
             hasUpper = d.hasUpper
@@ -6564,108 +6497,11 @@ fn (st: &Store) scanLeavesSkipIn(t: mut &Txn, tree: int, from: &str, to: str,
     return Ok(Unit{})
 }
 
-// scanLeaves over many ranges [los[x], his[x]) (his[x] "": to the end),
-// sorted by their starts: f(x, leaf, i, j) is given range x's entries in a
-// leaf, in order, and answers 0 (go on), 1 (range x is done) or 2 (stop).
-// Under one lock, each range's leaf is found from the last one's path
-// (a Finger, as getManyIn finds its keys': up to the lowest node holding
-// the range's start, then down), not from the root (an index's ranges per
-// key: q3's lineitem by order, 147k ranges). A range that crosses its
-// leaf's fence, or that the transaction's own writes or cuts meet, is read
-// by scanLeaves, as is every range of a replica's view or of a transaction
-// whose reads are noted. Leaves are marked as scanLeaves marks them.
-pub fn (st: &Store) scanRanges(t: mut &Txn, tree: int, los: &[]str, his: &[]str,
-                               f: &fn(int, &lexdb_rows.LeafView, int, int): int): Result[Unit, lexdb_base.DbErr] {
-    let nr = len(los)
-    let view = st.viewOf(t)
-    let each = view == View.Repl || t.noting() || (t.dirty && st.locks.hasDirty())
-    let snap = view == View.Snap
-    // per range: one the transaction's own writes or cuts meet (scanLeaves')
-    var slow: []bool = array(nr, each)
-    if !each { for z in 0..nr { slow[z] = len(t.ownRange(tree, &los[z], &his[z])) > 0 || t.cutsMeet(tree, &los[z], &his[z]) } }
-    var starts: []&str = withCapacity(nr)    // (for the read ahead: lookupAhead's keys)
-    for z in 0..nr { append(mut &starts, &los[z]) }
-    var x = 0
-    var stop = false
-    while x < nr && !stop {
-        if slow[x] {
-            try st.scanOne(t, tree, x, &los[x], &his[x], f, mut &stop)
-            x += 1
-            continue
-        }
-        var need = -1
-        var ahead: []int = []
-        var bad: []lexdb_base.DbErr = []
-        var empty = false
-        var cross = false               // range x crosses its leaf's fence
-        st.sh.with(fn(db: mut &Db) {
-            if len(db.failed) > 0 {
-                append(mut &bad, db.failed[0].clone())
-                return
-            }
-            if snap && db.snapGone(t.snap) {
-                append(mut &bad, snapCancelled())
-                return
-            }
-            let root = if snap { db.snapRoot(t, tree) } else { match db.trees.get(&tree) { Some(r) { r } None { -1 } } }
-            if root < 0 {
-                empty = true
-                return
-            }
-            let q = if snap { t.snapSeq } else { db.seq }
-            // each range's leaf from the last one's path (Finger): up to the
-            // lowest node holding its start, then down
-            var fg = newFinger()
-            while x < nr {
-                if slow[x] { return }
-                let wl = lexdb_page.keyWord(&los[x])
-                let d = db.fingerTo(mut &fg, root, snap, q, &los[x], wl, mut &need)
-                if d == -1 {
-                    ahead = db.lookupAhead(root, snap, q, &starts, x, need)
-                    return
-                }
-                if d == -2 {
-                    append(mut &bad, lexdb_base.err(lexdb_base.S_INTERNAL, "snapshot: a node version is missing"))
-                    return
-                }
-                if fg.vers[d] == -1 { db.noteLeaf(tree, fg.slots[d]) }
-                let wh = if len(his[x]) == 0 { u64(0) } else { lexdb_page.keyWord(&his[x]) }
-                if fg.his[d].s >= 0 && (len(his[x]) == 0 || db.snapNode(fg.his[d].s, fg.his[d].v).keyLt(fg.his[d].i, &his[x], wh)) {
-                    cross = true
-                    return
-                }
-                let n = db.snapNode(fg.slots[d], fg.vers[d])
-                let i = n.lowerW(&los[x], wl)
-                let j = if len(his[x]) == 0 { n.count() } else { n.lowerW(&his[x], wh) }
-                x += 1
-                if j > i {
-                    db.ensureLeafDir(fg.slots[d], fg.vers[d])
-                    let n2 = db.snapNode(fg.slots[d], fg.vers[d])
-                    let lv = lexdb_page.leafView(&n2)
-                    if f(x - 1, &lv, i, j) == 2 {
-                        stop = true
-                        return
-                    }
-                }
-            }
-        })
-        if len(bad) > 0 { return Err(bad[0].clone()) }
-        if need >= 0 {
-            if len(ahead) > 1 { try st.loadMany(&ahead) } else { try st.load(need) }
-            continue
-        }
-        if empty { return Ok(Unit{}) }
-        if cross {
-            try st.scanOne(t, tree, x, &los[x], &his[x], f, mut &stop)
-            x += 1
-        }
-    }
-    return Ok(Unit{})
-}
-
-// Like scanRanges, but groups consecutive ranges that fall entirely inside the
-// same leaf into one callback fBatch(leaf, xs, is, js) so columnar range lookups
-// (TPC-H q3/q4/q5/q10/q16/q21) do one fingerTo, one leafView, and one colsPick per leaf!
+// Groups consecutive sorted ranges [los[x], his[x]) (his[x] "": to the end)
+// that fall entirely inside the same leaf into one callback fBatch(leaf, xs, is, js)
+// so columnar range lookups (TPC-H q3/q4/q5/q10/q16/q21) do one fingerTo, one
+// leafView, and one colsPick per leaf. Ranges crossing a leaf fence, or meeting
+// the transaction's own writes/cuts, fall back to scanLeaves.
 pub fn (st: &Store) scanRangesBatched(t: mut &Txn, tree: int, los: &[]str, his: &[]str,
                                       fBatch: &fn(&lexdb_rows.LeafView, &[]int, &[]int, &[]int): int): Result[Unit, lexdb_base.DbErr] {
     let nr = len(los)
@@ -6813,13 +6649,14 @@ fn (db: mut &Db) descendBack(tree: int, k: &str): Descent {
         }
         db.meta[s].ref = true
         append(mut &d.path, s)
-        if db.pool[db.meta[s].frame].leaf { return d }
-        let j = if len(k) == 0 { db.pool[db.meta[s].frame].count() } else { db.pool[db.meta[s].frame].lower(k) }
+        let sf = db.meta[s].frame
+        if db.pool[sf].leaf { return d }
+        let j = if len(k) == 0 { db.pool[sf].count() } else { db.pool[sf].lower(k) }
         if j > 0 {
-            d.upper = db.pool[db.meta[s].frame].key(j - 1)       // here: the lower fence
+            d.upper = db.pool[sf].key(j - 1)       // here: the lower fence
             d.hasUpper = true
         }
-        s = db.pool[db.meta[s].frame].kids[j]
+        s = db.pool[sf].kids[j]
     }
     return d
 }
@@ -6864,16 +6701,9 @@ fn (st: &Store) scanBackIn(t: mut &Txn, tree: int, from: &str, to: &str, f: &fn(
         var lower = ""
         var hasLower = false
         st.sh.with(fn(db: mut &Db) {
-            if len(db.failed) > 0 {
-                append(mut &bad, db.failed[0].clone())
-                return
-            }
+            if !db.readGuard(t, snap, mut &bad) { return }
             rseq = if snap { t.snapSeq } else { db.seq }
             if snap {
-                if db.snapGone(t.snap) {
-                    append(mut &bad, snapCancelled())
-                    return
-                }
                 let root = db.snapRoot(t, tree)
                 if root < 0 { return }
                 let d = db.snapDescend(root, t.snapSeq, &cursor, true)
@@ -6903,12 +6733,13 @@ fn (st: &Store) scanBackIn(t: mut &Txn, tree: int, from: &str, to: &str, f: &fn(
             }
             if len(d.path) == 0 { return }
             let leaf = d.path[len(d.path) - 1]
-            var i = if len(cursor) == 0 { db.pool[db.meta[leaf].frame].count() } else { db.pool[db.meta[leaf].frame].lower(&cursor) }
+            let lf = db.meta[leaf].frame
+            var i = if len(cursor) == 0 { db.pool[lf].count() } else { db.pool[lf].lower(&cursor) }
             while i > 0 {
                 i -= 1
-                let k = db.pool[db.meta[leaf].frame].key(i)
+                let k = db.pool[lf].key(i)
                 if k < from { break }
-                append(mut &chunk, Entry{key: k, val: db.pool[db.meta[leaf].frame].val(i)})
+                append(mut &chunk, Entry{key: k, val: db.pool[lf].val(i)})
             }
             lower = d.upper.clone()
             hasLower = d.hasUpper
@@ -7186,6 +7017,36 @@ fn (db: &Db) txnStartSeq(t: &Txn): int {
 // Guarantees 100% true serializability (aborts write skew, 3-txn cycles,
 // read-only anomalies, First-Committer-Wins ww conflicts, and dropped trees)
 // while allowing non-cyclic single rw-antidependency edges to commit cleanly.
+fn (db: &Db) checkReadMarkSsi(m: &Mark, mode: int, roSnapSeq: int, outConflict: mut &bool, outMinSeq: mut &int): bool {
+    match db.wlogIdx.get(&m.tree) {
+        None { return true }
+        Some(ri) {
+            let r = &db.wlogs[ri]
+            if m.seq < r.floor { return false }
+            var j = r.firstAfter(m.seq)
+            while j < r.count {
+                let e = r.at(j)
+                if wEntryOverlapsMark(e, m) {
+                    if mode == 0 { return false }
+                    if mode == 1 && (e.all || m.tree == 1) { return false }
+                    if e.seq <= db.ssiFloor { return false }
+                    let ci = db.findSsiCommit(e.seq)
+                    if ci < 0 { return false }
+                    if mode == 1 {
+                        if db.ssi[ci].outConflict { return false }
+                    } else if db.ssi[ci].outConflict && db.ssi[ci].outMinSeq > 0 && db.ssi[ci].outMinSeq <= roSnapSeq {
+                        return false
+                    }
+                    outConflict = true
+                    if outMinSeq == 0 || e.seq < outMinSeq { outMinSeq = e.seq }
+                }
+                j += 1
+            }
+            return true
+        }
+    }
+}
+
 fn (db: &Db) validateAndPlanSSI(t: &Txn, plan: mut &SsiPlan): bool {
     // 1. Check written trees still exist, and the sources of clones.
     var last = -1
@@ -7205,19 +7066,10 @@ fn (db: &Db) validateAndPlanSSI(t: &Txn, plan: mut &SsiPlan): bool {
     // (preserves single-statement retry semantics and store_rowconflict expectations),
     // while still checking incoming edges from concurrent SSI blocks below.
     if !t.track {
+        var dummyC = false
+        var dummyM = 0
         for m in t.reads {
-            match db.wlogIdx.get(&m.tree) {
-                None {}
-                Some(ri) {
-                    let r = &db.wlogs[ri]
-                    if m.seq < r.floor { return false }
-                    var j = r.firstAfter(m.seq)
-                    while j < r.count {
-                        if wEntryOverlapsMark(r.at(j), &m) { return false }
-                        j += 1
-                    }
-                }
-            }
+            if !db.checkReadMarkSsi(&m, 0, -1, mut &dummyC, mut &dummyM) { return false }
         }
     }
     let startSeq = db.txnStartSeq(t)
@@ -7234,13 +7086,11 @@ fn (db: &Db) validateAndPlanSSI(t: &Txn, plan: mut &SsiPlan): bool {
                     var j = r.firstAfter(t.snapSeq)
                     while j < r.count {
                         let e = r.at(j)
-                        var hit = false
-                        if w.op == OP_DROP { hit = true }
-                        else if w.op == OP_DELRANGE { hit = wEntryOverlapsRange(e, &w.key, &w.val) }
-                        else if w.op == OP_PUT || w.op == OP_DEL { hit = wEntryOverlapsKey(e, &w.key) }
+                        let hit = if w.op == OP_DROP { true }
+                                  else if w.op == OP_DELRANGE { wEntryOverlapsRange(e, &w.key, &w.val) }
+                                  else if w.op == OP_PUT || w.op == OP_DEL { wEntryOverlapsKey(e, &w.key) }
+                                  else { false }
                         if hit {
-                            // If t updated/deleted via live row lock after e.seq, its read mark on w.key
-                            // has seq >= e.seq; otherwise this is a true SI First-Committer-Wins conflict.
                             var seenLive = false
                             if w.op == OP_PUT || w.op == OP_DEL {
                                 for m in t.reads {
@@ -7261,29 +7111,7 @@ fn (db: &Db) validateAndPlanSSI(t: &Txn, plan: mut &SsiPlan): bool {
     // 3. Outgoing rw-antidependencies (T -rw-> C) for tracked SERIALIZABLE blocks.
     if t.track {
         for m in t.reads {
-            match db.wlogIdx.get(&m.tree) {
-                None {}
-                Some(ri) {
-                    let r = &db.wlogs[ri]
-                    if m.seq < r.floor { return false }
-                    var j = r.firstAfter(m.seq)
-                    while j < r.count {
-                        let e = r.at(j)
-                        if wEntryOverlapsMark(e, &m) {
-                            // Dropped tree or catalog DDL write: always conflict.
-                            if e.all || m.tree == 1 { return false }
-                            plan.outConflict = true
-                            if plan.outMinSeq == 0 || e.seq < plan.outMinSeq { plan.outMinSeq = e.seq }
-                            if e.seq <= db.ssiFloor { return false }
-                            let ci = db.findSsiCommit(e.seq)
-                            if ci < 0 { return false }
-                            // Ports & Grittner Theorem 2.1 (Check A): T -rw-> C -rw-> X where X committed before C.
-                            if db.ssi[ci].outConflict { return false }
-                        }
-                        j += 1
-                    }
-                }
-            }
+            if !db.checkReadMarkSsi(&m, 1, -1, mut &plan.outConflict, mut &plan.outMinSeq) { return false }
         }
     }
     // 4. Pivot check (Check C: C -rw-> T -rw-> X where X committed before T).
@@ -7361,28 +7189,7 @@ fn (db: mut &Db) validateAndRecordReadOnlySSI(t: &Txn): bool {
     var outMinSeq = 0
     for m in t.reads {
         if m.tree == 1 { continue }
-        match db.wlogIdx.get(&m.tree) {
-            None {}
-            Some(ri) {
-                let r = &db.wlogs[ri]
-                if m.seq < r.floor { return false }
-                var j = r.firstAfter(m.seq)
-                while j < r.count {
-                    let e = r.at(j)
-                    if wEntryOverlapsMark(e, &m) {
-                        if e.seq <= db.ssiFloor { return false }
-                        let ci = db.findSsiCommit(e.seq)
-                        if ci < 0 { return false }
-                        if db.ssi[ci].outConflict && db.ssi[ci].outMinSeq > 0 && db.ssi[ci].outMinSeq <= t.snapSeq {
-                            return false
-                        }
-                        outConflict = true
-                        if outMinSeq == 0 || e.seq < outMinSeq { outMinSeq = e.seq }
-                    }
-                    j += 1
-                }
-            }
-        }
+        if !db.checkReadMarkSsi(&m, 2, t.snapSeq, mut &outConflict, mut &outMinSeq) { return false }
     }
     // Only record this read-only block in db.ssi if another active snapshot exists that
     // could later commit a write forming T_ro -rw-> T_writer -rw-> T_earlier.
@@ -7510,16 +7317,15 @@ pub fn (st: &Store) liveStale(t: &Txn): bool {
     return stale
 }
 
-// Commits: checks serializability (Cahill SSI for SERIALIZABLE blocks),
-// applies its writes and waits until the log holds them.
-pub fn (st: &Store) commit(t0: Txn): Result[Unit, lexdb_base.DbErr] {
+fn (st: &Store) finishCommit(t0: Txn, durable: bool): Result[Unit, lexdb_base.DbErr] {
     if st.fo.isSome() { return st.repEnd(&t0) }
     var t = t0
     let id = t.snap
     let lid = t.lockId
     let held = replace(mut &t.held, [])
     let hadLocks = lid != 0 && len(held) > 0
-    if id >= 0 && len(t.writes) == 0 {
+    var r: Result[Unit, lexdb_base.DbErr] = Ok(Unit{})
+    if durable && id >= 0 && len(t.writes) == 0 {
         var ok = true
         if t.track && len(t.reads) > 0 {
             st.sh.with(fn(db: mut &Db) {
@@ -7527,16 +7333,12 @@ pub fn (st: &Store) commit(t0: Txn): Result[Unit, lexdb_base.DbErr] {
                 if !ok { db.conflicts += 1 }
             })
         }
-        st.endSnap(id)
-        st.locks.clearDirty(lid)
-        st.locks.release(lid, &held)
-        if hadLocks { st.noteLockRelease() }
-        if !ok { return Err(lexdb_base.conflict()) }
-        return Ok(Unit{})
+        if !ok { r = Err(lexdb_base.conflict()) }
+    } else {
+        // a load into a compressed table that has no dictionary: one made from its rows first (9.153)
+        if durable && len(t.writes) >= ZDICT_LOAD_ROWS { st.dictForLoad(&t) }
+        r = st.commitLive(mut &t, durable)
     }
-    // a load into a compressed table that has no dictionary: one made from its rows first (9.153)
-    if len(t.writes) >= ZDICT_LOAD_ROWS { st.dictForLoad(&t) }
-    let r = st.commitLive(mut &t, true)
     st.endSnap(id)
     st.locks.clearDirty(lid)
     st.locks.release(lid, &held)            // after the commit: those woken read what it wrote
@@ -7544,23 +7346,18 @@ pub fn (st: &Store) commit(t0: Txn): Result[Unit, lexdb_base.DbErr] {
     return r
 }
 
+// Commits: checks serializability (Cahill SSI for SERIALIZABLE blocks),
+// applies its writes and waits until the log holds them.
+pub fn (st: &Store) commit(t0: Txn): Result[Unit, lexdb_base.DbErr] {
+    return st.finishCommit(t0, true)
+}
+
 // A commit that does not wait for the log to reach the disk: applied, and in
 // the log ahead of every commit after it, so durable once any later commit
 // is (a sequence's block, 9.43: no transaction using its values can be
 // durable before it). A crash before then loses it.
 pub fn (st: &Store) commitAhead(t0: Txn): Result[Unit, lexdb_base.DbErr] {
-    if st.fo.isSome() { return st.repEnd(&t0) }
-    var t = t0
-    let id = t.snap
-    let lid = t.lockId
-    let held = replace(mut &t.held, [])
-    let hadLocks = lid != 0 && len(held) > 0
-    let r = st.commitLive(mut &t, false)
-    st.endSnap(id)
-    st.locks.clearDirty(lid)
-    st.locks.release(lid, &held)
-    if hadLocks { st.noteLockRelease() }
-    return r
+    return st.finishCommit(t0, false)
 }
 
 // The order a commit checks and applies its writes in (9.110): each run of
@@ -7687,6 +7484,23 @@ fn ordIdx(order: &[]int, i: int): int { return if len(order) == 0 { i } else { o
 
 // Returns [] (empty identity sentinel) when t.writes is already in key order
 // (avoids an 80 MB []int allocation on 10M-row sorted COPY loads).
+fn runInOrder(t: &Txn, ws: &[]TxWrite, a: int, b: int): bool {
+    var u = a + 1
+    var fastTree = if t.isSortedTree(ws[a].tree) { ws[a].tree } else { -1 }
+    while u < b {
+        let x = &ws[u]
+        let y = &ws[u - 1]
+        if x.tree == fastTree && y.tree == fastTree {
+            u += 1
+            continue
+        }
+        if x.tree < y.tree || (x.tree == y.tree && x.key < y.key) { return false }
+        if x.tree != y.tree { fastTree = if t.isSortedTree(x.tree) { x.tree } else { -1 } }
+        u += 1
+    }
+    return true
+}
+
 fn commitOrder(t: &Txn): []int {
     let ws = &t.writes
     if len(ws) < ORDER_MIN { return [] }
@@ -7700,20 +7514,10 @@ fn commitOrder(t: &Txn): []int {
         }
         var b = a
         while b < len(ws) && (ws[b].op == OP_PUT || ws[b].op == OP_DEL) { b += 1 }
-        var u = a + 1
-        var fastTree = if t.isSortedTree(ws[a].tree) { ws[a].tree } else { -1 }
-        while allInOrder && u < b {
-            let x = &ws[u]
-            let y = &ws[u - 1]
-            if x.tree == fastTree && y.tree == fastTree {
-                u += 1
-                continue
-            }
-            if x.tree < y.tree || (x.tree == y.tree && x.key < y.key) { allInOrder = false }
-            else if x.tree != y.tree { fastTree = if t.isSortedTree(x.tree) { x.tree } else { -1 } }
-            u += 1
+        if !runInOrder(t, ws, a, b) {
+            allInOrder = false
+            break
         }
-        if !allInOrder { break }
         a = b
     }
     if allInOrder { return [] }
@@ -7727,21 +7531,7 @@ fn commitOrder(t: &Txn): []int {
         }
         var b = a
         while b < len(ws) && (ws[b].op == OP_PUT || ws[b].op == OP_DEL) { b += 1 }
-        var inOrder = true
-        var u = a + 1
-        var fastTree = if t.isSortedTree(ws[a].tree) { ws[a].tree } else { -1 }
-        while inOrder && u < b {
-            let x = &ws[u]
-            let y = &ws[u - 1]
-            if x.tree == fastTree && y.tree == fastTree {
-                u += 1
-                continue
-            }
-            if x.tree < y.tree || (x.tree == y.tree && x.key < y.key) { inOrder = false }
-            else if x.tree != y.tree { fastTree = if t.isSortedTree(x.tree) { x.tree } else { -1 } }
-            u += 1
-        }
-        if inOrder {
+        if runInOrder(t, ws, a, b) {
             a = b
             continue
         }
@@ -7799,22 +7589,67 @@ const BULK_LOAD_MIN = 64
 // checkpoint encoded each as a column leaf under half full (exec_colsfill_bulk).
 const DIRECT_COL_MIN = 100000
 
-fn (db: mut &Db) applyBulkLoad(tree: int, writes: mut &[]TxWrite, order: &[]int, from: int, knownSorted: bool): int {
+fn (db: &Db) canBulkTree(tree: int): bool {
+    return tree != 1 && tree != db.watched && !isOvf(tree) && !db.trees.has(&(tree + OVF))
+}
+
+fn bulkPutRunEnd(tree: int, writes: &[]TxWrite, order: &[]int, from: int, checkSorted: bool): int {
     let total = len(writes)
-    if total - from < BULK_LOAD_MIN { return 0 }
-    if tree == 1 || tree == db.watched || isOvf(tree) || db.trees.has(&(tree + OVF)) { return 0 }
-    let oldRoot = match db.trees.get(&tree) { Some(r) { r } None { -1 } }
-    if oldRoot < 0 || !db.meta[oldRoot].loaded { return 0 }
-    let rf = db.meta[oldRoot].frame
-    if !db.pool[rf].leaf || db.pool[rf].count() != 0 { return 0 }
     var end = from
     while end < total {
         let w = &writes[ordIdx(order, end)]
         if w.op != OP_PUT || w.tree != tree { break }
         if marked(&w.val) || lexdb_page.leafEntry(&w.key, &w.val) > lexdb_page.MAX_ENTRY { break }
-        if !knownSorted && end > from && !(w.key > writes[ordIdx(order, end - 1)].key) { break }
+        if checkSorted && end > from && !(w.key > writes[ordIdx(order, end - 1)].key) { break }
         end += 1
     }
+    return end
+}
+
+fn (db: mut &Db) packBulkLeaf(writes: mut &[]TxWrite, order: &[]int, k0: int, k: int, sz: int, directPack: bool): lexdb_page.Node {
+    if directPack {
+        // Large bulk load: pack directly into a flat lazy T_FLEAF Node (zero rc str boxes;
+        // checkpointer upgrades to T_CLEAF asynchronously) and release writes[qi].key/val
+        // per leaf right after WAL append.
+        var keys: []&str = withCapacity(k - k0)
+        var vals: []&str = withCapacity(k - k0)
+        for q in k0..k {
+            let qi = ordIdx(order, q)
+            append(mut &keys, &writes[qi].key)
+            append(mut &vals, &writes[qi].val)
+        }
+        let leaf = lexdb_page.packEntries(&keys, &vals, sz)
+        for q in k0..k {
+            let qi = ordIdx(order, q)
+            addRecord(mut &db.batch, &writes[qi])
+            db.batchCount += 1
+            let _dk = replace(mut &writes[qi].key, "")
+            let _dv = replace(mut &writes[qi].val, "")
+        }
+        return leaf
+    }
+    var leaf = lexdb_page.newNode(true)
+    for q in k0..k {
+        let qi = ordIdx(order, q)
+        addRecord(mut &db.batch, &writes[qi])
+        db.batchCount += 1
+        let mk = replace(mut &writes[qi].key, "")
+        let mv = replace(mut &writes[qi].val, "")
+        append(leaf.keys.unshare(), rc(mk))
+        append(mut &leaf.vals, rc(mv))
+    }
+    leaf.size = sz
+    return leaf
+}
+
+fn (db: mut &Db) applyBulkLoad(tree: int, writes: mut &[]TxWrite, order: &[]int, from: int, knownSorted: bool): int {
+    let total = len(writes)
+    if total - from < BULK_LOAD_MIN || !db.canBulkTree(tree) { return 0 }
+    let oldRoot = match db.trees.get(&tree) { Some(r) { r } None { -1 } }
+    if oldRoot < 0 || !db.meta[oldRoot].loaded { return 0 }
+    let rf = db.meta[oldRoot].frame
+    if !db.pool[rf].leaf || db.pool[rf].count() != 0 { return 0 }
+    let end = bulkPutRunEnd(tree, writes, order, from, !knownSorted)
     if end - from < BULK_LOAD_MIN { return 0 }
     let directPack = (end - from) >= DIRECT_COL_MIN
     let specIdx = if db.colsOn() {
@@ -7862,38 +7697,7 @@ fn (db: mut &Db) applyBulkLoad(tree: int, writes: mut &[]TxWrite, order: &[]int,
             }
             k += 1
         }
-        var leaf = lexdb_page.newNode(true)
-        if directPack {
-            // Large bulk load: pack directly into a flat lazy T_FLEAF Node (zero rc str boxes,
-            // zero synchronous colBodyRange commit latency; checkpointer upgrades to T_CLEAF
-            // asynchronously) and release writes[qi].key/val per leaf right after WAL append.
-            var keys: []&str = withCapacity(cnt)
-            var vals: []&str = withCapacity(cnt)
-            for q in k0..k {
-                let qi = ordIdx(order, q)
-                append(mut &keys, &writes[qi].key)
-                append(mut &vals, &writes[qi].val)
-            }
-            leaf = lexdb_page.packEntries(&keys, &vals, sz)
-            for q in k0..k {
-                let qi = ordIdx(order, q)
-                addRecord(mut &db.batch, &writes[qi])
-                db.batchCount += 1
-                let _dk = replace(mut &writes[qi].key, "")
-                let _dv = replace(mut &writes[qi].val, "")
-            }
-        } else {
-            for q in k0..k {
-                let qi = ordIdx(order, q)
-                addRecord(mut &db.batch, &writes[qi])
-                db.batchCount += 1
-                let mk = replace(mut &writes[qi].key, "")
-                let mv = replace(mut &writes[qi].val, "")
-                append(leaf.keys.unshare(), rc(mk))
-                append(mut &leaf.vals, rc(mv))
-            }
-            leaf.size = sz
-        }
+        let leaf = db.packBulkLeaf(writes, order, k0, k, sz, directPack)
         let firstKey = leaf.key(0)
         if specIdx >= 0 && room > lexdb_page.NODE_ROOM { db.specSplits[specIdx] += 1 }
         let s = db.newNode(leaf)
@@ -7950,16 +7754,9 @@ fn (db: mut &Db) applyBulkLoad(tree: int, writes: mut &[]TxWrite, order: &[]int,
 // layout (an index's). The entries it applied (0: none, the caller applies them one by one).
 fn (db: mut &Db) applyBulkAppend(tree: int, writes: mut &[]TxWrite, order: &[]int, from: int, knownSorted: bool): int {
     let total = len(writes)
-    if total - from < BULK_LOAD_MIN || !knownSorted { return 0 }
-    if tree == 1 || tree == db.watched || isOvf(tree) || db.trees.has(&(tree + OVF)) { return 0 }
+    if total - from < BULK_LOAD_MIN || !knownSorted || !db.canBulkTree(tree) { return 0 }
     if db.colsOn() && db.colSpecs.has(&tree) { return 0 }
-    var end = from
-    while end < total {
-        let w = &writes[ordIdx(order, end)]
-        if w.op != OP_PUT || w.tree != tree { break }
-        if marked(&w.val) || lexdb_page.leafEntry(&w.key, &w.val) > lexdb_page.MAX_ENTRY { break }
-        end += 1
-    }
+    let end = bulkPutRunEnd(tree, writes, order, from, false)
     if end - from < BULK_LOAD_MIN { return 0 }
     let first = writes[ordIdx(order, from)].key.clone()
     var d = db.descend(tree, &first)
@@ -7987,35 +7784,7 @@ fn (db: mut &Db) applyBulkAppend(tree: int, writes: mut &[]TxWrite, order: &[]in
             cnt += 1
             k += 1
         }
-        var leaf = lexdb_page.newNode(true)
-        if directPack {
-            var keys: []&str = withCapacity(cnt)
-            var vals: []&str = withCapacity(cnt)
-            for q in k0..k {
-                let qi = ordIdx(order, q)
-                append(mut &keys, &writes[qi].key)
-                append(mut &vals, &writes[qi].val)
-            }
-            leaf = lexdb_page.packEntries(&keys, &vals, sz)
-            for q in k0..k {
-                let qi = ordIdx(order, q)
-                addRecord(mut &db.batch, &writes[qi])
-                db.batchCount += 1
-                let _dk = replace(mut &writes[qi].key, "")
-                let _dv = replace(mut &writes[qi].val, "")
-            }
-        } else {
-            for q in k0..k {
-                let qi = ordIdx(order, q)
-                addRecord(mut &db.batch, &writes[qi])
-                db.batchCount += 1
-                let mk = replace(mut &writes[qi].key, "")
-                let mv = replace(mut &writes[qi].val, "")
-                append(leaf.keys.unshare(), rc(mk))
-                append(mut &leaf.vals, rc(mv))
-            }
-            leaf.size = sz
-        }
+        let leaf = db.packBulkLeaf(writes, order, k0, k, sz, directPack)
         let sep = leaf.key(0)
         let r = db.newNode(leaf)
         // beside the rightmost leaf (the path's last), then up the right edge as the parents overflow; the inner
@@ -9037,9 +8806,10 @@ fn (db: mut &Db) encodeSlot(s: int, n: int, out: mut &[]PageOut, tree: int, zcac
     if !db.meta[s].dirty { return db.meta[s].disk }
     var pages: []int = []
     var ckpts: []int = []
-    if !db.pool[db.meta[s].frame].leaf {
+    let sf = db.meta[s].frame
+    if !db.pool[sf].leaf {
         var kids: []int = []
-        for k in db.pool[db.meta[s].frame].kids { append(mut &kids, k) }
+        for k in db.pool[sf].kids { append(mut &kids, k) }
         for k in kids {
             append(mut &pages, db.encodeSlot(k, n, mut &out, tree, zcache))
             append(mut &ckpts, db.meta[k].ckpt)
@@ -9048,12 +8818,12 @@ fn (db: mut &Db) encodeSlot(s: int, n: int, out: mut &[]PageOut, tree: int, zcac
     let p = db.allocPage()
     var zb = ""
     let body = db.leafBody(s, &pages, &ckpts, tree, mut &zb, zcache)
-    lexdb_page.repack(mut &db.pool[db.meta[s].frame], &body)
+    lexdb_page.repack(mut &db.pool[sf], &body)
     db.recost(s)
     db.meta[s].dirty = false
     db.meta[s].disk = p
     db.meta[s].ckpt = n
-    append(mut &out, PageOut{no: p, leaf: db.pool[db.meta[s].frame].leaf, n: db.pool[db.meta[s].frame].count(), body: if len(zb) > 0 { zb } else { body }, raw: []})
+    append(mut &out, PageOut{no: p, leaf: db.pool[sf].leaf, n: db.pool[sf].count(), body: if len(zb) > 0 { zb } else { body }, raw: []})
     return p
 }
 
@@ -9516,6 +9286,108 @@ fn (db: mut &Db) ckptCollectSegs(c: &CkCut, target: mut &int, reserve: mut &[]in
     ckPages = db.npages
     for s in 1..c.seg { if db.holdSeg < 0 || s < db.holdSeg { append(oldSegs, s) } }
 }
+fn (st: &Store) ckptApplyChunk(
+    c: mut &CkCut, cached: mut &[]CachedLeaf, jobs: mut &[]LeafJob, jobCi: &[]int,
+    encs: mut &[]LeafEnc, offTree: mut &[]int, offKey: mut &[]str, zcache: mut &FastMap[int, ZipMemo]
+) {
+    st.sh.with(fn(db: mut &Db) {
+        for k in 0..len(cached) {
+            let ci = cached[k].ci
+            let sp = c.nodes[ci].spec
+            c.nodes[ci].n = cached[k].n
+            c.nodes[ci].conv = false
+            c.nodes[ci].body = replace(mut &cached[k].body, "")
+            c.nodes[ci].zb = replace(mut &cached[k].zb, "")
+            if sp >= 0 && c.colsOn { db.colLeaves += 1 }
+            db.zipLeaves += 1
+            if sp >= 0 && sp < len(db.specZips) { db.specZips[sp] += 1 }
+        }
+        for j in 0..len(jobs) {
+            let ci = jobCi[j]
+            if encs[j].kind == 2 {
+                append(offTree, c.nodes[ci].tree)
+                append(offKey, lexdb_base.own(jobs[j].node.keyView(0)))
+                continue
+            }
+            let s = c.nodes[ci].slot
+            let sp = c.nodes[ci].spec
+            let cnt = jobs[j].node.count()
+            c.nodes[ci].n = cnt
+            c.nodes[ci].conv = encs[j].conv
+            if encs[j].conv { lexdb_cols.noteConverted() }
+            if sp >= 0 && c.colsOn {
+                if encs[j].kind == 1 { db.colLeaves += 1 } else { db.rowLeaves += 1 }
+            }
+            let same = db.meta[s].used && db.meta[s].gen == c.nodes[ci].gen && db.meta[s].loaded && db.meta[s].since <= c.seq
+            if same && !encs[j].conv {
+                match replace(mut &encs[j].packed, None) {
+                    Some(p) {
+                        lexdb_page.adopt(mut &db.pool[db.meta[s].frame], p)
+                        db.recost(s)
+                    }
+                    None {}
+                }
+            }
+            c.nodes[ci].body = replace(mut &encs[j].body, "")
+            c.nodes[ci].zb = replace(mut &encs[j].zb, "")
+            if len(c.nodes[ci].zb) > 0 {
+                db.zipLeaves += 1
+                if sp >= 0 && sp < len(db.specZips) { db.specZips[sp] += 1 }
+                if same && !encs[j].conv && sp >= 0 && c.specs[sp].zip {
+                    db.putZipMemo(mut &zcache, s, &c.specs[sp], c.nodes[ci].zb.clone())
+                }
+            }
+        }
+    })
+}
+
+fn (st: &Store) ckptFinalize(
+    f: &lexdb_disk.File, fs: &lexdb_disk.Fs, out: &[]PageOut, metaPage: &[]byte,
+    n: int, target: int, reserve: &[]int, ckPages: int, newLists: mut &[]int, oldSegs: &[]int
+): Result[Unit, lexdb_base.DbErr] {
+    if len(reserve) == 2 {
+        let ok = f.reserve(reserve[0], reserve[1] - reserve[0]).isOk()
+        st.sh.with(fn(db: mut &Db) {
+            if ok { db.fileEnd = max(db.fileEnd, reserve[1]) } else { db.reserving = false }
+        })
+    }
+    match st.finishCheckpoint(f, out, metaPage, n, target) {
+        Ok(_) {}
+        Err(e) {
+            st.fail(e.clone())
+            return Err(e)
+        }
+    }
+    var woken: []task.Promise[Unit] = []
+    st.sh.with(fn(db: mut &Db) {
+        db.durableCkpt = n
+        db.ckptCovers = target
+        while len(db.changeWake) > 0 { append(mut &woken, pop(mut &db.changeWake)) }
+        let pf = replace(mut &db.pendingFree, [])
+        if db.holdCkpt >= 0 && db.holdCkpt < n {
+            append(mut &db.heldFree, HeldRuns{ckpt: n, runs: pf})
+        } else {
+            db.free = mergeRuns(&db.free, &pf)
+        }
+        db.listPages = replace(newLists, [])
+        db.fileEnd = max(db.fileEnd, ckPages * PAGE)
+        db.ckptRunning = false
+        db.wantDicts(mut &woken)
+        db.logSinceCkpt = 0
+        db.checkpoints += 1
+        db.maybeEvict()
+        while len(db.ckptDone) > 0 { append(mut &woken, pop(mut &db.ckptDone)) }
+    })
+    while len(woken) > 0 { pop(mut &woken).complete(Unit{}) }
+    for s in oldSegs {
+        let name = segName(s)
+        if fs.exists(name) {
+            if !fs.exists(SPARE) { try fs.rename(name, SPARE) } else { try fs.remove(name) }
+        }
+    }
+    return Ok(Unit{})
+}
+
 pub fn (st: &Store) checkpoint(): Result[Unit, lexdb_base.DbErr] {
     var out: []PageOut = []
     var metaPage: []byte = []
@@ -9541,17 +9413,10 @@ pub fn (st: &Store) checkpoint(): Result[Unit, lexdb_base.DbErr] {
     })
     if len(bad) > 0 { return Err(bad[0].clone()) }
     if busy { return Ok(Unit{}) }
-    // Clean row leaves the scans queued, made column leaves (9.114): changed
-    // nodes this checkpoint then writes.
     match st.upgradeQueued() {
         Ok(_) {}
-        Err(e) {
-            st.fail(e.clone())
-            return Err(e)
-        }
+        Err(e) { st.fail(e.clone()); return Err(e) }
     }
-    // Some of the dropped subtrees' pages: freed by this checkpoint, which
-    // names the rest.
     var gone: []int = []
     let shared = fn(p: int): bool {
         var was = false
@@ -9565,10 +9430,7 @@ pub fn (st: &Store) checkpoint(): Result[Unit, lexdb_base.DbErr] {
     }
     match walkDropped(&f, mut &todo, mut &gone, most, shared) {
         Ok(_) {}
-        Err(e) {
-            st.fail(e.clone())
-            return Err(e)
-        }
+        Err(e) { st.fail(e.clone()); return Err(e) }
     }
     var realFs = false
     st.sh.with(fn(db: mut &Db) {
@@ -9586,17 +9448,13 @@ pub fn (st: &Store) checkpoint(): Result[Unit, lexdb_base.DbErr] {
     var done = false
     while !done && tries < CUT_TRIES {
         tries += 1
-        // the cut
         var c = emptyCut()
         st.sh.with(fn(db: mut &Db) {
             if !db.ckptOk(mut &bad) { return }
             c = db.takeCut()
             db.lateRelease = false
         })
-        if len(bad) > 0 {
-            return Err(bad[0].clone())
-        }
-        // its leaves, encoded a chunk at a time
+        if len(bad) > 0 { return Err(bad[0].clone()) }
         var leaves: []int = []
         for i in 0..len(c.nodes) { if c.nodes[i].leaf { append(mut &leaves, i) } }
         var lost = false
@@ -9617,7 +9475,7 @@ pub fn (st: &Store) checkpoint(): Result[Unit, lexdb_base.DbErr] {
                     let ci = leaves[x]
                     let cn = &c.nodes[ci]
                     let v = db.verOf(cn.slot, c.seq)
-                    if v <= -2 || db.meta[cn.slot].gen != cn.gen {      // (a version missing, or not in memory: the cut's are)
+                    if v <= -2 || db.meta[cn.slot].gen != cn.gen {
                         lost = true
                         return
                     }
@@ -9645,76 +9503,16 @@ pub fn (st: &Store) checkpoint(): Result[Unit, lexdb_base.DbErr] {
                 match encodeChunk(&jobs, &c.specs, c.colsOn, c.check, realFs) {
                     Ok(es) { encs = es }
                     Err(e) {
-                        st.sh.with(fn(db: mut &Db) { db.endSnapIn(c.snap) })
+                        st.endSnap(c.snap)
                         return Err(e)
                     }
                 }
             }
-            st.sh.with(fn(db: mut &Db) {
-                for k in 0..len(cached) {
-                    let ci = cached[k].ci
-                    let sp = c.nodes[ci].spec
-                    c.nodes[ci].n = cached[k].n
-                    c.nodes[ci].conv = false
-                    c.nodes[ci].body = replace(mut &cached[k].body, "")
-                    c.nodes[ci].zb = replace(mut &cached[k].zb, "")
-                    if sp >= 0 && c.colsOn { db.colLeaves += 1 }
-                    db.zipLeaves += 1
-                    if sp >= 0 && sp < len(db.specZips) { db.specZips[sp] += 1 }
-                }
-                for j in 0..len(jobs) {
-                    let ci = jobCi[j]
-                    if encs[j].kind == 2 {
-                        append(mut &offTree, c.nodes[ci].tree)
-                        append(mut &offKey, lexdb_base.own(jobs[j].node.keyView(0)))
-                        continue
-                    }
-                    let body = replace(mut &encs[j].body, "")
-                    let s = c.nodes[ci].slot
-                    let sp = c.nodes[ci].spec
-                    let cnt = jobs[j].node.count()
-                    c.nodes[ci].n = cnt
-                    c.nodes[ci].conv = encs[j].conv
-                    if encs[j].conv { lexdb_cols.noteConverted() }
-                    if sp >= 0 && c.colsOn {
-                        // (no ratio sampled, unlike leafBody: before 9.136 refit had made
-                        // every leaf over a page a column leaf by then, so leafBody's
-                        // sample was never taken; leafRoom samples its own)
-                        if encs[j].kind == 1 { db.colLeaves += 1 } else { db.rowLeaves += 1 }
-                    }
-                    // a leaf not changed since the cut takes its page's form now
-                    // (what the encode in with did before): it is the same rows
-                    let same = db.meta[s].used && db.meta[s].gen == c.nodes[ci].gen && db.meta[s].loaded && db.meta[s].since <= c.seq
-                    if same && !encs[j].conv {
-                        match replace(mut &encs[j].packed, None) {
-                            Some(p) {
-                                lexdb_page.adopt(mut &db.pool[db.meta[s].frame], p)
-                                db.recost(s)
-                            }
-                            None {}
-                        }
-                    }
-                    c.nodes[ci].body = body
-                    c.nodes[ci].zb = replace(mut &encs[j].zb, "")
-                    if len(c.nodes[ci].zb) > 0 {
-                        db.zipLeaves += 1
-                        if sp >= 0 && sp < len(db.specZips) { db.specZips[sp] += 1 }
-                        if same && !encs[j].conv && sp >= 0 && c.specs[sp].zip {
-                            zcache.put(s, ZipMemo{gen: db.meta[s].gen, ver: db.meta[s].version, since: db.meta[s].since, zdict: c.specs[sp].zdict, cnt: cnt, zb: c.nodes[ci].zb.clone()})
-                        }
-                    }
-                }
-            })
+            st.ckptApplyChunk(mut &c, mut &cached, mut &jobs, &jobCi, mut &encs, mut &offTree, mut &offKey, mut &zcache)
             at = end
-            // (a pass that found leaves that do not fit goes on, so that one
-            // refit cuts them all before the cut is taken again)
-            match task.yield() {
-                Ok(_) {}
-                Err(_) { lost = true }
-            }
+            if task.yield().isErr() { lost = true }
         }
         if !lost && len(offTree) == 0 {
-            // the end: pages, inner nodes, which nodes are clean, the lists
             st.sh.with(fn(db: mut &Db) {
                 if !db.ckptOk(mut &bad) { return }
                 if !db.snapLive(c.snap) || !db.innersAt(&c) { lost = true; return }
@@ -9728,26 +9526,22 @@ pub fn (st: &Store) checkpoint(): Result[Unit, lexdb_base.DbErr] {
                 db.ckptCollectSegs(&c, mut &target, mut &reserve, mut &ckPages, mut &oldSegs)
                 done = true
             })
-            if len(bad) > 0 {
-                return Err(bad[0].clone())
-            }
+            if len(bad) > 0 { return Err(bad[0].clone()) }
         }
         if !done {
-            st.sh.with(fn(db: mut &Db) { db.endSnapIn(c.snap) })
+            st.endSnap(c.snap)
             if lost { break }
-            // the leaves that do not fit, cut (refit), and the cut taken again
             refitAll(st, &offTree, &offKey, mut &zcache)
             st.sh.with(fn(db: mut &Db) { db.cutRetries += 1 })
         }
     }
     if !done {
-        // whole, under one with
         st.sh.with(fn(db: mut &Db) {
             if !db.ckptOk(mut &bad) { return }
             db.ckptLocked += 1
             db.ckpt += 1
             n = db.ckpt
-            db.refit(mut &zcache)      // (it may split leaves, and roots: before the roots are taken)
+            db.refit(mut &zcache)
             var c = db.lockedCut()
             db.lateRelease = false
             var roots: []int = []
@@ -9763,50 +9557,7 @@ pub fn (st: &Store) checkpoint(): Result[Unit, lexdb_base.DbErr] {
         })
         if len(bad) > 0 { return Err(bad[0].clone()) }
     }
-    if len(reserve) == 2 {
-        let ok = f.reserve(reserve[0], reserve[1] - reserve[0]).isOk()
-        st.sh.with(fn(db: mut &Db) {
-            if ok { db.fileEnd = max(db.fileEnd, reserve[1]) } else { db.reserving = false }
-        })
-    }
-    let r = st.finishCheckpoint(&f, &out, &metaPage, n, target)
-    var woken: []task.Promise[Unit] = []
-    match r {
-        Ok(_) {}
-        Err(e) {
-            st.fail(e.clone())
-            return Err(e)
-        }
-    }
-    st.sh.with(fn(db: mut &Db) {
-        db.durableCkpt = n
-        db.ckptCovers = target
-        while len(db.changeWake) > 0 { append(mut &woken, pop(mut &db.changeWake)) }
-        let pf = replace(mut &db.pendingFree, [])
-        if db.holdCkpt >= 0 && db.holdCkpt < n {
-            append(mut &db.heldFree, HeldRuns{ckpt: n, runs: pf})        // base n - 1's: a follower may read them
-        } else {
-            db.free = mergeRuns(&db.free, &pf)
-        }
-        db.listPages = replace(mut &newLists, [])
-        db.fileEnd = max(db.fileEnd, ckPages * PAGE)
-        db.ckptRunning = false
-        // compressed tables that wrote enough leaves without a dictionary: the trainer makes theirs (9.153)
-        db.wantDicts(mut &woken)
-        db.logSinceCkpt = 0
-        db.checkpoints += 1
-        db.maybeEvict()
-        while len(db.ckptDone) > 0 { append(mut &woken, pop(mut &db.ckptDone)) }
-    })
-    while len(woken) > 0 { pop(mut &woken).complete(Unit{}) }
-    // Segments before the one recovery now starts from are not needed.
-    for s in oldSegs {
-        let name = segName(s)
-        if fs.exists(name) {
-            if !fs.exists(SPARE) { try fs.rename(name, SPARE) } else { try fs.remove(name) }
-        }
-    }
-    return Ok(Unit{})
+    return st.ckptFinalize(&f, &fs, &out, &metaPage, n, target, &reserve, ckPages, mut &newLists, &oldSegs)
 }
 
 // ---- the cut (9.136)
@@ -9945,7 +9696,9 @@ fn (db: mut &Db) cutPages(n: int, c: mut &CkCut, out: mut &[]PageOut, rootCkpts:
     for i in 0..len(c.nodes) { c.nodes[i].page = db.allocPage() }
     for i in 0..len(c.nodes) {
         let s = c.nodes[i].slot
-        if !c.nodes[i].leaf {
+        let isLeaf = c.nodes[i].leaf
+        let cpage = c.nodes[i].page
+        if !isLeaf {
             var pages: []int = []
             var ckpts: []int = []
             let v = db.verOf(s, c.seq)
@@ -9968,22 +9721,24 @@ fn (db: mut &Db) cutPages(n: int, c: mut &CkCut, out: mut &[]PageOut, rootCkpts:
             c.nodes[i].body = lexdb_page.nodeBodyE(node, &pages, &ckpts)
             c.nodes[i].n = node.count()
         }
+        let sf = db.meta[s].frame
         var ok = db.meta[s].used && db.meta[s].gen == c.nodes[i].gen && db.meta[s].dirty && db.meta[s].loaded && db.meta[s].since <= c.seq
-        if ok && !c.nodes[i].leaf {
-            for k in db.pool[db.meta[s].frame].kids { if db.meta[k].dirty { ok = false } }
+        if ok && !isLeaf {
+            for k in db.pool[sf].kids { if db.meta[k].dirty { ok = false } }
         }
         if ok {
-            if c.nodes[i].conv { db.willChange(s) }     // its rows rewritten (9.114): a snapshot keeps them as they were
-            if !c.nodes[i].leaf || c.nodes[i].conv {
-                lexdb_page.repack(mut &db.pool[db.meta[s].frame], &c.nodes[i].body)
+            let conv = c.nodes[i].conv
+            if conv { db.willChange(s) }
+            if !isLeaf || conv {
+                lexdb_page.repack(mut &db.pool[sf], &c.nodes[i].body)
                 db.recost(s)
             }
             db.meta[s].dirty = false
-            db.meta[s].disk = c.nodes[i].page
+            db.meta[s].disk = cpage
             db.meta[s].ckpt = n
-        } else { db.freePage(c.nodes[i].page) }
+        } else { db.freePage(cpage) }
         let pb = if len(c.nodes[i].zb) > 0 { replace(mut &c.nodes[i].zb, "") } else { replace(mut &c.nodes[i].body, "") }
-        append(mut &out, PageOut{no: c.nodes[i].page, leaf: c.nodes[i].leaf, n: c.nodes[i].n, body: pb, raw: []})
+        append(mut &out, PageOut{no: cpage, leaf: isLeaf, n: c.nodes[i].n, body: pb, raw: []})
     }
     var roots: []int = []
     for i in 0..len(c.ids) {
@@ -10008,6 +9763,22 @@ fn (db: mut &Db) cutPages(n: int, c: mut &CkCut, out: mut &[]PageOut, rootCkpts:
 // The rest of checkpoint n after its nodes' pages: the list pages of the
 // trees' roots (roots: (id, page) pairs), root write checkpoints, dropped subtrees
 // and free pages, added to out (and to lists), and its meta page.
+fn (db: mut &Db) allocListPages(n: int): []int {
+    var ps: []int = []
+    for _ in 0..lexdb_page.listPages(n) { append(mut &ps, db.allocPage()) }
+    return ps
+}
+
+fn pushListPages(vals: &[]int, pages: &[]int, out: mut &[]PageOut, lists: mut &[]int) {
+    var enc = lexdb_page.encodeList(vals, pages)
+    var i = len(enc) - 1
+    while i >= 0 {
+        append(out, PageOut{no: pages[i], leaf: false, n: 0, body: "", raw: pop(mut &enc)})
+        i -= 1
+    }
+    for p in pages { append(lists, p) }
+}
+
 fn (db: mut &Db) ckptLists(n: int, c: &CkCut, roots: &[]int, rootCkpts: &[]int, out: mut &[]PageOut, lists: mut &[]int): []byte {
     // the pages freed before the cut (those freed since are the next one's)
     var freed: []int = []
@@ -10031,17 +9802,12 @@ fn (db: mut &Db) ckptLists(n: int, c: &CkCut, roots: &[]int, rootCkpts: &[]int, 
         append(mut &sharedVals, db.sharedBase.keyAt(j))
         append(mut &sharedVals, db.sharedBase.valAt(j))
     }
-    var sharedPages: []int = []
-    for j in 0..lexdb_page.listPages(len(sharedVals)) { append(mut &sharedPages, db.allocPage()) }
+    let sharedPages = db.allocListPages(len(sharedVals))
     // The list pages come from the free pages; the free list then holds
     // what is left, and what this checkpoint frees.
-    var rootPages: []int = []
-    for i in 0..lexdb_page.listPages(len(roots)) { append(mut &rootPages, db.allocPage()) }
+    let rootPages = db.allocListPages(len(roots))
     let inlineCkpts = len(rootCkpts) <= lexdb_page.META_INLINE_MAX_TREES * 2
-    var rootCkptPages: []int = []
-    if !inlineCkpts {
-        for i in 0..lexdb_page.listPages(len(rootCkpts)) { append(mut &rootCkptPages, db.allocPage()) }
-    }
+    let rootCkptPages = if !inlineCkpts { db.allocListPages(len(rootCkpts)) } else { [] }
     var dropVals: []int = []
     var i = 0
     while i + 1 < len(c.dropped) {
@@ -10049,55 +9815,21 @@ fn (db: mut &Db) ckptLists(n: int, c: &CkCut, roots: &[]int, rootCkpts: &[]int, 
         append(mut &dropVals, c.dropped[i + 1] + 1)
         i += 2
     }
-    var dropPages: []int = []
-    for j in 0..lexdb_page.listPages(len(dropVals)) { append(mut &dropPages, db.allocPage()) }
+    let dropPages = db.allocListPages(len(dropVals))
     // As many list pages as the runs if none join (taking the lowest
     // free pages for them joins none and splits none).
     let freedRuns = runsOf(&freed)
-    var freePages: []int = []
     var heldRuns = 0
     for h in db.heldFree { heldRuns += len(h.runs) }
-    for j in 0..lexdb_page.listPages(len(db.free) + len(freedRuns) + heldRuns) { append(mut &freePages, db.allocPage()) }
+    let freePages = db.allocListPages(len(db.free) + len(freedRuns) + heldRuns)
     // pages held for a follower are free as far as recovery goes
     var freeVals = mergeRuns(&db.free, &freedRuns)
     for h in db.heldFree { freeVals = mergeRuns(&freeVals, &h.runs) }
-    var dl = lexdb_page.encodeList(&dropVals, &dropPages)
-    i = len(dl) - 1
-    while i >= 0 {
-        append(mut &out, PageOut{no: dropPages[i], leaf: false, n: 0, body: "", raw: pop(mut &dl)})
-        i -= 1
-    }
-    var rl = lexdb_page.encodeList(roots, &rootPages)
-    i = len(rl) - 1
-    while i >= 0 {
-        append(mut &out, PageOut{no: rootPages[i], leaf: false, n: 0, body: "", raw: pop(mut &rl)})
-        i -= 1
-    }
-    if !inlineCkpts {
-        var rcl = lexdb_page.encodeList(rootCkpts, &rootCkptPages)
-        i = len(rcl) - 1
-        while i >= 0 {
-            append(mut &out, PageOut{no: rootCkptPages[i], leaf: false, n: 0, body: "", raw: pop(mut &rcl)})
-            i -= 1
-        }
-    }
-    var fl = lexdb_page.encodeList(&freeVals, &freePages)
-    i = len(fl) - 1
-    while i >= 0 {
-        append(mut &out, PageOut{no: freePages[i], leaf: false, n: 0, body: "", raw: pop(mut &fl)})
-        i -= 1
-    }
-    var sl = lexdb_page.encodeList(&sharedVals, &sharedPages)
-    i = len(sl) - 1
-    while i >= 0 {
-        append(mut &out, PageOut{no: sharedPages[i], leaf: false, n: 0, body: "", raw: pop(mut &sl)})
-        i -= 1
-    }
-    for p in sharedPages { append(mut &lists, p) }
-    for p in rootPages { append(mut &lists, p) }
-    for p in rootCkptPages { append(mut &lists, p) }
-    for p in dropPages { append(mut &lists, p) }
-    for p in freePages { append(mut &lists, p) }
+    pushListPages(&dropVals, &dropPages, out, lists)
+    pushListPages(roots, &rootPages, out, lists)
+    if !inlineCkpts { pushListPages(rootCkpts, &rootCkptPages, out, lists) }
+    pushListPages(&freeVals, &freePages, out, lists)
+    pushListPages(&sharedVals, &sharedPages, out, lists)
     db.pendingFree = freedRuns
     let m = lexdb_page.Meta{ckpt: n, npages: db.npages,
                             roots: if len(rootPages) > 0 { rootPages[0] } else { 0 },
@@ -12424,6 +12156,24 @@ fn (f: mut &Fol) descend(root: int, k: &str, wantUpper: bool): Step {
     return st
 }
 
+// Looks up key in base bi's tree: returns >=0 (slot needed), -1 (absent), or -2 (found, pushed to out).
+fn (f: mut &Fol) baseLeafGet(bi: int, tree: int, key: &str, out: mut &[]str): int {
+    match f.bases[bi].roots.get(&tree) {
+        Some(root) {
+            let st = f.descend(root, key, false)
+            if st.need >= 0 { return st.need }
+            let n = &f.pool[st.leaf]
+            let i = n.lower(key)
+            if i < n.count() && n.keyView(i) == key {
+                append(out, n.val(i))
+                return -2
+            }
+        }
+        None {}
+    }
+    return -1
+}
+
 // The value the base holds for key in tree, as stored (marked when large
 // or escaped), if any.
 fn (fo: &Follower) baseGet(bi: int, tree: int, key: &str): Result[Option[str], lexdb_base.DbErr] {
@@ -12431,19 +12181,8 @@ fn (fo: &Follower) baseGet(bi: int, tree: int, key: &str): Result[Option[str], l
         var need = -1
         var out: []str = []
         fo.sh.with(fn(f: mut &Fol) {
-            match f.bases[bi].roots.get(&tree) {
-                Some(root) {
-                    let st = f.descend(root, key, false)
-                    if st.need >= 0 {
-                        need = st.need
-                        return
-                    }
-                    let n = &f.pool[st.leaf]
-                    let i = n.lower(key)
-                    if i < n.count() && n.keyView(i) == key { append(mut &out, n.val(i)) }
-                }
-                None {}
-            }
+            let r = f.baseLeafGet(bi, tree, key, mut &out)
+            if r >= 0 { need = r }
         })
         if need >= 0 {
             try fo.load(need)
@@ -12547,22 +12286,9 @@ pub fn (fo: &Follower) pointRead(tree: int, key: &str, wantCatGen: int,
             if !live { return }
             kind = f.version(tree, key, f.applied, mut &vs)
             if kind != 0 { return }
-            match f.bases[bi].roots.get(&tree) {
-                Some(root) {
-                    let st = f.descend(root, key, false)
-                    if st.need >= 0 {
-                        need = st.need
-                        return
-                    }
-                    let n = &f.pool[st.leaf]
-                    let i = n.lower(key)
-                    if i < n.count() && n.keyView(i) == key {
-                        append(mut &vs, n.val(i))
-                        kind = 3
-                    }
-                }
-                None {}
-            }
+            let r = f.baseLeafGet(bi, tree, key, mut &vs)
+            if r >= 0 { need = r }
+            else if r == -2 { kind = 3 }
         })
         if !cOk { catOk = false; return Ok(None) }
         catOk = true
@@ -12599,22 +12325,9 @@ pub fn (fo: &Follower) get(s: &FSnap, tree: int, key: &str): Result[Option[str],
         if !live { return }
         kind = f.version(tree, key, s.batch, mut &vs)
         if kind != 0 { return }
-        match f.bases[bi].roots.get(&tree) {
-            Some(root) {
-                let st = f.descend(root, key, false)
-                if st.need >= 0 {
-                    need = st.need
-                    return
-                }
-                let n = &f.pool[st.leaf]
-                let i = n.lower(key)
-                if i < n.count() && n.keyView(i) == key {
-                    append(mut &vs, n.val(i))
-                    kind = 3
-                }
-            }
-            None {}
-        }
+        let r = f.baseLeafGet(bi, tree, key, mut &vs)
+        if r >= 0 { need = r }
+        else if r == -2 { kind = 3 }
     })
     if bi < 0 { return Err(lexdb_base.err(lexdb_base.S_INTERNAL, "follower: the snapshot has ended")) }
     if !live || kind == 2 { return Ok(None) }
