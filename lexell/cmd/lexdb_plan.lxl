@@ -7804,13 +7804,12 @@ pub fn planXOrEval(x: &Expr, q: &Query, evals: mut &[]Expr): BX {
 }
 
 // sel's table's conditions for its plan: moved from Query.cc[0], unbound
-// conditions bound with planXOrEval on single-table queries (joins keep
-// planConds so joinRows never sees evalMarkAt in table 0's filter).
+// conditions bound with planXOrEval (joinRows handles evalMarkAt in cold evScan).
 pub fn planCondsOrEval(sel: mut &Sel, evals: mut &[]Expr): Option[[]BX] {
-    if len(sel.q.levels) != 1 { return planConds(sel) }
+    let useApply = applyLevel(&sel.q) >= 0
     var more: []Option[BX] = []
     for i in 0..len(sel.q.cc[0]) {
-        if sel.q.cc[0][i].isSome() || (sel.q.corr && applied(&sel.q, &sel.q.levels[0].cond[i])) { continue }
+        if sel.q.cc[0][i].isSome() || (useApply && applied(&sel.q, &sel.q.levels[0].cond[i])) { continue }
         let b = planXOrEval(&sel.q.levels[0].cond[i], &sel.q, evals)
         while len(more) < i { append(mut &more, None) }
         append(mut &more, Some(b))
@@ -7818,7 +7817,7 @@ pub fn planCondsOrEval(sel: mut &Sel, evals: mut &[]Expr): Option[[]BX] {
     var cc = replace(mut &sel.q.cc[0], [])
     var cs: []BX = withCapacity(len(cc))
     for i in 0..len(cc) {
-        if sel.q.corr && applied(&sel.q, &sel.q.levels[0].cond[i]) { continue }
+        if useApply && applied(&sel.q, &sel.q.levels[0].cond[i]) { continue }
         match replace(mut &cc[i], None) {
             Some(b) { append(mut &cs, b) }
             None { append(mut &cs, replace(mut &more[i], None).unwrap()) }
@@ -7887,21 +7886,27 @@ fn levelScan(q: &Query, k: int, batch: bool, stops: bool, sorted: bool, held: in
     return PScan{level: k, first: lv.first, kinds: kinds, need: need, part: len(lv.need) > 0, batch: batch, stops: stops, sorted: sorted, held: held}
 }
 
-fn planPathBounds(q: &Query, lv: &Level, ix: int, range: bool, j: mut &PJoin): bool {
+fn planPathBounds(q: &Query, lv: &Level, ix: int, range: bool, j: mut &PJoin, useEv: bool, evals: mut &[]Expr): bool {
     let t = &lv.t
     for i in 0..len(lv.path.eqs) {
         append(mut &j.ktypes, keyType(t, ix, i))
-        match planX(&lv.path.eqs[i], q) {
-            Some(b) { append(mut &j.keys, b) }
-            None { return false }
+        if useEv { append(mut &j.keys, planXOrEval(&lv.path.eqs[i], q, evals)) }
+        else {
+            match planX(&lv.path.eqs[i], q) {
+                Some(b) { append(mut &j.keys, b) }
+                None { return false }
+            }
         }
     }
     if range && len(lv.path.rng) > 0 {
         append(mut &j.ktypes, keyType(t, ix, len(lv.path.eqs)))
         for b in lv.path.rng {
-            match planX(&b.val, q) {
-                Some(v) { append(mut &j.rng, PBound{op: b.op.toStr(), val: v}) }
-                None { return false }
+            if useEv { append(mut &j.rng, PBound{op: b.op.toStr(), val: planXOrEval(&b.val, q, evals)}) }
+            else {
+                match planX(&b.val, q) {
+                    Some(v) { append(mut &j.rng, PBound{op: b.op.toStr(), val: v}) }
+                    None { return false }
+                }
             }
         }
     }
@@ -7941,7 +7946,7 @@ fn noJoin(lv: &Level) {
 // pipeline does not join (a subquery's or CTE's rows, LATERAL, a semi or
 // anti join, RIGHT or FULL, a locked table, a per-row path of another
 // kind, a collation's key, an expression that does not bind).
-fn joinsOverHash(q: &Query, k: int, lv: &Level, rj: bool, mark: int, j: mut &PJoin): bool {
+fn joinsOverHash(q: &Query, k: int, lv: &Level, rj: bool, mark: int, j: mut &PJoin, useEv: bool, evals: mut &[]Expr): bool {
     let t = &lv.t
     if lv.virt() { j.how = JH_ROWS }
     if lv.resNot {
@@ -7955,33 +7960,54 @@ fn joinsOverHash(q: &Query, k: int, lv: &Level, rj: bool, mark: int, j: mut &PJo
     }
     for hk in lv.hashKinds {
         if hk != lexdb_sql.COLL_EXACT {
-            if mark != MK_JOIN || lv.virt() { return false }
             j.colls = collections.copyOf(&lv.hashKinds)
         }
     }
     for i in 0..len(lv.hashCols) {
         append(mut &j.hcols, lv.hashCols[i])
         append(mut &j.ktypes, boundType(&t.cols[lv.hashCols[i]].typ))
-        if !pushPlanX(if len(j.colls) > 0 { unColl(&lv.hashVals[i]) } else { &lv.hashVals[i] }, q, mut &j.keys) { return false }
+        let hv = if len(j.colls) > 0 { unColl(&lv.hashVals[i]) } else { &lv.hashVals[i] }
+        if useEv { append(mut &j.keys, planXOrEval(hv, q, evals)) }
+        else if !pushPlanX(hv, q, mut &j.keys) { return false }
     }
-    if !planXs(&lv.local, q, mut &j.build) { return false }
+    if useEv {
+        for x in lv.local { append(mut &j.build, planXOrEval(&x, q, evals)) }
+    } else if !planXs(&lv.local, q, mut &j.build) {
+        return false
+    }
+    let useApply = applyLevel(q) >= 0
     for x in lv.cond {
         if !rj && !lv.semi && q.minLevel(&x) >= k { continue }
-        if applied(q, &x) { continue }
+        if useApply && applied(q, &x) { continue }
         if len(lv.hashCols) == 1 && isKeyEqAt(&x, q, lv, 0) { j.keq = len(j.conds) }
         if len(lv.hashCols) == 2 {
             if isKeyEqAt(&x, q, lv, 0) { j.keq = len(j.conds) }
             else if isKeyEqAt(&x, q, lv, 1) { j.keq2 = len(j.conds) }
         }
-        if !pushPlanX(&x, q, mut &j.conds) { return false }
+        if useEv { append(mut &j.conds, planXOrEval(&x, q, evals)) }
+        else if !pushPlanX(&x, q, mut &j.conds) { return false }
     }
     return true
 }
 
 pub fn joinsOver(q: &Query, base: PPlan): Result[PPlan, PPlan] {
+    var none: []Expr = []
+    return joinsOverIn(q, base, len(q.levels), false, mut &none)
+}
+
+pub fn joinsOverTo(q: &Query, base: PPlan, stop: int): Result[PPlan, PPlan] {
+    var none: []Expr = []
+    return joinsOverIn(q, base, stop, false, mut &none)
+}
+
+pub fn joinsOverEv(q: &Query, base: PPlan, evals: mut &[]Expr): Result[PPlan, PPlan] {
+    return joinsOverIn(q, base, len(q.levels), true, evals)
+}
+
+fn joinsOverIn(q: &Query, base: PPlan, stop: int, useEv: bool, evals: mut &[]Expr): Result[PPlan, PPlan] {
     var p = base
     var k = 1
-    while k < len(q.levels) {
+    while k < stop {
         let lv = &q.levels[k]
         if lv.grp > 0 {
             // a build group (optimizer 49): one hash of its levels' join
@@ -8030,13 +8056,13 @@ pub fn joinsOver(q: &Query, base: PPlan): Result[PPlan, PPlan] {
             // census: lexdb_census.no("join: an optimizer-50 level read per row")
             return Err(p)
         }
-        let corrPath = q.corr && pathCorr(&lv.path)
+        let corrPath = !useEv && q.corr && pathCorr(&lv.path)
         let look = !corrPath && lv.perRow && lv.semiSub < 0 && lookupPath(q, lv)
         let range = !corrPath && lv.perRow && !look && rangePath(q, lv)
         // (a primary key's lookup per element of an array, = ANY: Q8 R4b)
         let arr = !corrPath && lv.perRow && !look && !range && lv.semiSub < 0 && anyLook(q, lv)
         if lv.perRow && !look && !range && !arr {
-            match scanJoinArm(q, k, inner, mark) {
+            match scanJoinArm(q, k, inner, mark, useEv, evals) {
                 Some(j) {
                     p = PPlan.Join(p, j)
                     k += 1
@@ -8052,24 +8078,29 @@ pub fn joinsOver(q: &Query, base: PPlan): Result[PPlan, PPlan] {
         var j = newPJoin(JH_HASH, if inner { lexdb_sql.J_INNER } else { lv.join }, joinScan(q, k), lv.path.index, lv.path.noNulls)
         j.mark = mark
         if !lv.perRow {
-            if !joinsOverHash(q, k, lv, rj, mark, mut &j) { return Err(p) }
+            if !joinsOverHash(q, k, lv, rj, mark, mut &j, useEv, evals) { return Err(p) }
         } else {
             j.how = if look { JH_LOOK } else if arr { JH_ANY } else { JH_RANGE }
             let ix = if look || arr { -1 } else { lv.path.index }
-            if !planPathBounds(q, lv, ix, range, mut &j) { return Err(p) }
+            if !planPathBounds(q, lv, ix, range, mut &j, useEv, evals) { return Err(p) }
             if arr {
                 append(mut &j.ktypes, keyType(t, -1, len(lv.path.eqs)))
-                if !pushPlanX(&lv.path.inArr[0], q, mut &j.keys) { return Err(p) }
+                if useEv { append(mut &j.keys, planXOrEval(&lv.path.inArr[0], q, evals)) }
+                else if !pushPlanX(&lv.path.inArr[0], q, mut &j.keys) { return Err(p) }
             }
             j.capNulls = range && lv.path.index >= 0 && (len(lv.path.rng) > 0 || lv.path.noNulls)
+            let useApply = applyLevel(q) >= 0
             for x in lv.cond {
-                if applied(q, &x) { continue }
-                if !pushPlanX(&x, q, mut &j.conds) { return Err(p) }
+                if useApply && applied(q, &x) { continue }
+                if useEv { append(mut &j.conds, planXOrEval(&x, q, evals)) }
+                else if !pushPlanX(&x, q, mut &j.conds) { return Err(p) }
             }
         }
+        let useApply = applyLevel(q) >= 0
         for x in lv.post {
-            if applied(q, &x) { continue }
-            if !pushPlanX(&x, q, mut &j.post) { return Err(p) }
+            if useApply && applied(q, &x) { continue }
+            if useEv { append(mut &j.post, planXOrEval(&x, q, evals)) }
+            else if !pushPlanX(&x, q, mut &j.post) { return Err(p) }
         }
         p = PPlan.Join(p, j)
         k += 1
@@ -8266,7 +8297,8 @@ fn grpArm(q: &Query, g: int): Option[PJoin] {
         if l == g { continue }
         if isLook {
             let ix = if look { -1 } else { lv.path.index }
-            if !planPathBounds(q, lv, ix, range, mut &m) { return None }
+            var noEv: []Expr = []
+            if !planPathBounds(q, lv, ix, range, mut &m, false, mut &noEv) { return None }
         } else {
             if !planXs(&lv.local, q, mut &m.build) { return None }
             if len(m.hcols) == 1 { m.keq = mkey }
@@ -8321,12 +8353,6 @@ fn colName(q: &Query, slot: int): str {
     return q.levels[l].t.cols[slot - q.levels[l].first].name.clone()
 }
 
-// The build groups unmarked (the row engine runs their levels left-deep):
-// where no pipeline program holds the query's joins.
-pub fn flatGroups(q: mut &Query) {
-    for i in 0..len(q.levels) { q.levels[i].grp = 0 }
-}
-
 // Whether a conjunct reading a build group's table and another may be
 // evaluated on other rows than the left-deep order's (optimizer 49.2):
 // cannotFail's, with the wrappers the binder adds for chars and
@@ -8365,13 +8391,9 @@ pub fn pipeShape(sel: &Sel): bool {
     // operator applies, Q8 R7: lockShape)
     if !(pipeStream(sel) || sortShape(sel) || offsetShape(sel) || lockShape(sel)) || len(sel.feedback) > 0 || ((sel.topMode != 0 || sel.withTies) && !sel.sort) || sel.first >= 0 { return false }
     // (LATERAL levels after the first: the joins', Q8 R4b, latJoins)
-    if len(q.levels) == 0 || (q.corr && !lat0(q) && ((applyLevel(q) < 0 && !viewsCorr(q) && !latJoins(q)) || !applyR2(sel))) || len(q.top) > 0 { return false }
+    if len(q.levels) == 0 || len(q.top) > 0 { return false }
     if !firstRead(q, &q.levels[0]) { return false }
-    // (more outputs than its list's: a subquery run once into a hash, its
-    // keys and value, hashSub's, which runHashed reads; Q8 R1)
-    // (a lock's: each locked table's key after the outputs, Sel.locks)
-    if len(sel.exprs) != len(sel.outs) && !hashedOuts(sel) && len(sel.locks) == 0 { return false }
-    return len(sel.exprs) > 0 && len(sel.ox) == len(sel.exprs) && boundOnce(q)
+    return len(sel.exprs) > 0 && boundOnce(q)
 }
 
 // Whether sel locks the rows it gives (FOR UPDATE and the like, 9.86) and
@@ -8664,7 +8686,7 @@ pub fn pipeWin(sel: mut &Sel, evals: mut &[]Expr): Option[PPlan] {
     let got = planCondsOrEval(sel, evals)
     if got.isNone() { return noWin("a window: a condition does not bind (planX)") }
     let base = filterOver(scanArm(&sel.q, false), got.unwrap(), subsOf(&sel.q))
-    let joined = if len(sel.q.levels) > 1 { joinsOver(&sel.q, base) } else { Ok(base) }
+    let joined = if len(sel.q.levels) > 1 { joinsOverEv(&sel.q, base, evals) } else { Ok(base) }
     var jp = PPlan.Result([])
     match move(joined) {
         Ok(x) { jp = x }
@@ -8850,7 +8872,6 @@ fn queryWhy(sel: &Sel): str {
     if len(q.top) > 0 { return "conditions on no table (q.top)" }
     if !firstRead(q, &q.levels[0]) { return "first level: " + levelWhy(q, &q.levels[0]) }
     if len(sel.exprs) == 0 || (len(sel.exprs) != len(sel.outs) && !hashedOuts(sel)) { return "outputs and columns differ" }
-    if len(sel.ox) != len(sel.exprs) { return "outputs not bound for the plan (ox)" }
     if !boundOnce(q) { return "conditions not bound once (boundOnce)" }
     return ""
 }
@@ -8944,7 +8965,7 @@ pub fn pipeAgg(sel: mut &Sel, evals: mut &[]Expr): Option[PPlan] {
     if len(evals) > 0 { markEvalCols(evals, &sel.q.cols, mut &keep) }
     let condSafe = condSafeKeep(sel)
     let base = filterOver(ps, cs, subsOf(&sel.q))
-    let joined = if len(sel.q.levels) > 1 { joinsOver(&sel.q, base) } else { Ok(base) }
+    let joined = if len(sel.q.levels) > 1 { joinsOverEv(&sel.q, base, evals) } else { Ok(base) }
     var input = PPlan.Result([])
     match move(joined) {
         Ok(x) { input = x }
@@ -8962,7 +8983,7 @@ pub fn pipeAgg(sel: mut &Sel, evals: mut &[]Expr): Option[PPlan] {
 pub fn aggShape(sel: &Sel): bool {
     let q = &sel.q
     if sel.setop != 0 || len(sel.srf) > 0 || len(sel.locks) > 0 { return false }
-    if len(q.levels) == 0 || (q.corr && !lat0(q) && ((applyLevel(q) < 0 && !viewsCorr(q) && !latJoins(q)) || sel.first >= 0)) || len(q.top) > 0 ||
+    if len(q.levels) == 0 || (q.corr && sel.first >= 0) || len(q.top) > 0 ||
        !firstRead(q, &q.levels[0]) || !boundOnce(q) { return false }
     if len(q.levels) == 1 && (q.levels[0].first != 0 || len(q.cols) != len(q.levels[0].t.cols)) { return false }
     return !hasSrfCall(&sel.exprs)
@@ -9214,7 +9235,7 @@ pub fn unplan(sel: mut &Sel, p: PPlan) {
 pub fn oxBack(sel: mut &Sel, xs: []BX) {
     var v = xs
     // (keys made after the outputs, slice P3: the plan's alone)
-    for k in 0..min(len(v), len(sel.exprs)) {
+    for k in 0..min(len(v), len(sel.ox)) {
         let col = match sel.exprs[k] {
             Expr.Col(name, sl) { lexdb_bind.colSlot(&sel.q.cols, &name, sl) >= 0 }
             else { false }
@@ -9596,8 +9617,14 @@ pub fn applyOver(q: &Query, input: PPlan): PPlan {
     let k = applyLevel(q)
     // (no Apply: a LATERAL first level over outer values, run once a run, Q8 R3)
     // (LATERAL levels after the first: their subqueries run per row by the joins' asks, Q8 R4b)
-    return if k >= 0 { PPlan.Apply(applySubs(input), applyOf(q, k)) } else if viewsCorr(q) { applySubs(input) } else if lat0(q) { lat0Once(input, q.levels[0].src) } else if latJoins(q) { applySubs(input) }
-           else { input }
+    if k >= 0 { return PPlan.Apply(applySubs(input), applyOf(q, k)) }
+    if viewsCorr(q) || latJoins(q) { return applySubs(input) }
+    if lat0(q) { return lat0Once(input, q.levels[0].src) }
+    if q.corr {
+        let base = if q.levels[0].lateral { lat0Once(input, q.levels[0].src) } else { input }
+        return applySubs(base)
+    }
+    return input
 }
 
 // sel's joins jp under an Apply if its query has one (applyOver).
@@ -9708,8 +9735,8 @@ pub fn lat0(q: &Query): bool {
 
 // heldRead for a first level that is LATERAL (lat0).
 fn lat0Read(q: &Query, lv: &Level): bool {
-    return lv.lateral && lv.src >= 0 && lv.perRow && lv.lock == 0 && len(lv.post) == 0 && !lv.semi && !lv.anti && lv.semiSub < 0 &&
-           len(q.levels) > 0 && lv.src == q.levels[0].src && lat0(q)
+    return lv.lateral && lv.src >= 0 && lv.src < len(q.subs) && !q.subs[lv.src].hashed && q.subs[lv.src].use == lexdb_sql.SUB_FROM &&
+           lv.perRow && lv.lock == 0 && len(lv.post) == 0 && !lv.semi && !lv.anti && lv.semiSub < 0
 }
 
 // p (joins over a scan, or a scan) with its first table's subquery src,
@@ -9826,7 +9853,7 @@ fn outerColsRead(x: &Expr, cols: &[]lexdb_sql.ColDef, limit: int, dst: mut &[]in
 // Level k's per-row fallback arm (JH_SCAN): candidate rows fetched by the
 // caller via ask (pathScans/fetch, virtual rows, or semiSub), then joined
 // with conds/mark/post in joinTail.
-fn scanJoinArm(q: &Query, k: int, inner: bool, mark: int): Option[PJoin] {
+fn scanJoinArm(q: &Query, k: int, inner: bool, mark: int, useEv: bool, evals: mut &[]Expr): Option[PJoin] {
     let lv = &q.levels[k]
     if lv.mode != 0 || lv.lock != 0 || lv.grp != 0 || (mark != MK_JOIN && mark != MK_SEMI && mark != MK_ANTI) { return None }
     if lv.virt() && lv.src >= 0 && lazySeries(q, lv.src) { return None }
@@ -9837,18 +9864,21 @@ fn scanJoinArm(q: &Query, k: int, inner: bool, mark: int): Option[PJoin] {
     for x in lv.path.ins { outerColsRead(&x, &q.cols, lv.first, mut &j.hcols) }
     for b in lv.path.rng { outerColsRead(&b.val, &q.cols, lv.first, mut &j.hcols) }
     for x in lv.path.inArr { outerColsRead(&x, &q.cols, lv.first, mut &j.hcols) }
+    let useApply = applyLevel(q) >= 0
     if lv.semiSub >= 0 {
         // semiSub evaluates lv.cond inside the caller's scanAsk.
         for x in lv.cond { outerColsRead(&x, &q.cols, lv.first, mut &j.hcols) }
     } else {
         for x in lv.cond {
-            if applied(q, &x) { continue }
-            if !pushPlanX(&x, q, mut &j.conds) { return None }
+            if useApply && applied(q, &x) { continue }
+            if useEv { append(mut &j.conds, planXOrEval(&x, q, evals)) }
+            else if !pushPlanX(&x, q, mut &j.conds) { return None }
         }
     }
     for x in lv.post {
-        if applied(q, &x) { continue }
-        if !pushPlanX(&x, q, mut &j.post) { return None }
+        if useApply && applied(q, &x) { continue }
+        if useEv { append(mut &j.post, planXOrEval(&x, q, evals)) }
+        else if !pushPlanX(&x, q, mut &j.post) { return None }
     }
     return Some(j)
 }

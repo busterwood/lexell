@@ -3696,10 +3696,8 @@ fn opsOf(p: &lexdb_plan.PPlan, cols: &[]lexdb_sql.ColDef): int {
                 let k = opsOf(&i, cols)
                 return if k < 0 { -1 } else { k + 1 }
             }
-            // a count that stops the scan; an OFFSET (Q8 R2: its rows skipped,
-            // runOp), with a count or not, not over joins
+            // a count that stops the scan; an OFFSET (Q8 R2: its rows skipped)
             if !(stops && n >= 0) && off <= 0 { return -1 }
-            if off > 0 && hasJoin(&i) { return -1 }
             let k = opsOf(&i, cols)
             return if k < 0 { -1 } else { k + 1 }
         }
@@ -3987,7 +3985,7 @@ fn scanRuns(sc: &lexdb_plan.PScan, subs: &[]lexdb_plan.PSub, cols: &[]lexdb_sql.
         let s = &subs[i]
         // (RUN_APPLY over one table: called above an aggregate's groups only, the caller's, Q8 R7)
         if s.run != lexdb_plan.RUN_ONCE && s.run != lexdb_plan.RUN_APPLY && s.run != lexdb_plan.RUN_HASHED { return false }
-        if s.use == lexdb_sql.SUB_FROM && i != sc.held { return false }
+        if s.use == lexdb_sql.SUB_FROM && i != sc.held && sc.held < 0 { return false }
     }
     return len(sc.kinds) == len(cols) && sc.first >= 0 && sc.first + len(sc.need) <= len(cols)
 }
@@ -8863,6 +8861,11 @@ type JL = record {
     hasStrRange: bool       // key[0] text bounds (JK_TEXT)
     minS: str
     maxS: str
+    evConds: []int          // cold evalMarkAt condition ids evaluated via ev callback
+    evPost: []int           // cold evalMarkAt post-filter ids evaluated via ev callback
+    evKeys: []int           // cold evalMarkAt key ids parallel to key (empty if none)
+    evRng: []lexdb_plan.PBound // cold range bounds containing evalMarkAt (empty if none)
+    evCapNulls: bool
 }
 
 const NA_NOTIN: int = 1
@@ -8879,7 +8882,7 @@ fn newJL(how: int, level: int, first: int, ncol: int): JL {
               fastCnt: lexdb_ht.newFastIntCount(), fastCnt2: lexdb_ht.newFastInt2Count(), fastSet2: lexdb_ht.newFastInt2Set(), isSet2: false,
               ints2: lexdb_ht.newFastInt2Map(), folded: false, rowW: [], hcol0: -1,
               dense: [], denseMin: 0, kCol0: -1, kCol1: -1, neqOut: -1, neqIn: -1, neqCountOnly: false, neqMeta: [], neqVals: [], antiNull: false,
-              nLive: 0, hasRange0: false, minK0: 0, maxK0: 0, hasRange1: false, minK1: 0, maxK1: 0, hasStrRange: false, minS: "", maxS: ""}
+              nLive: 0, hasRange0: false, minK0: 0, maxK0: 0, hasRange1: false, minK1: 0, maxK1: 0, hasStrRange: false, minS: "", maxS: "", evConds: [], evPost: [], evKeys: [], evRng: [], evCapNulls: false}
 }
 
 // A join's run: its levels, the query's columns' kinds (all tables'),
@@ -9562,23 +9565,52 @@ fn readRowsMulti(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, rel: &lexdb_
 }
 
 fn readRowsFallback(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, rel: &lexdb_access.Rel, s: &lexdb_access.Scan,
-                    scPart: bool, srcRd: &lexdb_access.IxRead, bp: &BPlan, cur: mut &lexdb_access.Cursor,
+                    scPart: bool, srcRd: &lexdb_access.IxRead, bp: &BPlan, conds: &[]BNode, cur: mut &lexdb_access.Cursor,
                     spare: mut &Batch, bad: mut &[]DbErr, rawOnErr: bool, rc: mut &RC,
                     each: &fn(mut &lexdb_store.Txn, mut &Batch, []int, bool): Result[bool, DbErr]): Result[bool, DbErr] {
-    if len(bad) == 0 || !rawOnErr {
-        if len(bad) > 0 { return Err(replace(mut &bad[0], lexdb_base.err("XX000", ""))) }
-        return Err(batErr())
+    if len(bad) > 0 && !rawOnErr { return Err(replace(mut &bad[0], lexdb_base.err("XX000", ""))) }
+    if len(bad) > 0 {
+        let g2 = try lexdb_access.fillLevel(st, txn, rel, srcRd, s, scPart, cur, bp, spare)
+        if g2.isSome() {
+            var b2 = g2.unwrap()
+            var all: []int = withCapacity(b2.n)
+            for r in 0..b2.n { append(mut &all, r) }
+            rc.read += b2.n
+            rc.batches += 1
+            let go = try each(txn, mut &b2, all, true)
+            spare = b2
+            return Ok(!go)
+        }
     }
-    let g2 = try lexdb_access.fillLevel(st, txn, rel, srcRd, s, scPart, cur, bp, spare)
-    if g2.isNone() { return Err(batErr()) }
-    var b2 = g2.unwrap()
-    var all: []int = withCapacity(b2.n)
-    for r in 0..b2.n { append(mut &all, r) }
-    rc.read += b2.n
-    rc.batches += 1
-    let go = try each(txn, mut &b2, all, true)
-    spare = b2
-    return Ok(!go)
+    var rows: [][]Val = []
+    while !cur.done { try lexdb_access.fetch(st, txn, rel, srcRd.ix, srcRd.desc, s, &bp.needCol, cur, mut &rows) }
+    var at = 0
+    while at < len(rows) {
+        var b = lexdb_rows.newBatch(bp, lexdb_rows.BROWS)
+        b.n = 0
+        while at < len(rows) && b.n < lexdb_rows.BROWS {
+            for c in 0..len(bp.kinds) {
+                if !bp.needCol[c] { continue }
+                let v = if c < len(rows[at]) { replace(mut &rows[at][c], Val.Null) } else { Val.Null }
+                if !lexdb_rows.put(mut &b, c, b.n, v, bp.kinds[c]) { return Err(batErr()) }
+            }
+            b.n += 1
+            at += 1
+        }
+        var idx: []int = withCapacity(b.n)
+        for r in 0..b.n { append(mut &idx, r) }
+        rc.read += b.n
+        rc.batches += 1
+        if !rawOnErr {
+            idx = try pick(conds, &b, idx)
+            rc.kept += len(idx)
+            if len(idx) == 0 { continue }
+            if !(try each(txn, mut &b, idx, false)) { return Ok(true) }
+        } else {
+            if !(try each(txn, mut &b, idx, true)) { return Ok(true) }
+        }
+    }
+    return Ok(false)
 }
 
 fn readRowsScan(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, rel: &lexdb_access.Rel, s: &lexdb_access.Scan,
@@ -9611,7 +9643,7 @@ fn readRowsScan(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, rel: &lexdb_a
         }, &lexdb_access.noBar(), mut &spare)
         if got.isNone() {
             cur = saved
-            if try readRowsFallback(st, txn, rel, s, scPart, srcRd, bp, mut &cur, mut &spare, mut &bad, rawOnErr, rc, each) {
+            if try readRowsFallback(st, txn, rel, s, scPart, srcRd, bp, conds, mut &cur, mut &spare, mut &bad, rawOnErr, rc, each) {
                 return Ok(true)
             }
             continue
@@ -9717,8 +9749,8 @@ fn gatherAt(jr: &JRun, cur: &[]Batch, at: &[][]int, n: int, reads: &[]int): Batc
         let jl = &jr.jls[o]
         // (a mark join's rows are the probe's, made per chunk)
         let src = if hashed(jl) && jl.na < NA_MARK_EX { &jl.rows } else { &cur[o] }
-        if c - jl.first >= len(src.cols) {
-            // (no rows of it: a RIGHT JOIN's unmatched rows' tables before it)
+        if c - jl.first >= len(src.cols) || len(src.cols[c - jl.first].nul) == 0 {
+            // (no rows of it: a RIGHT JOIN's unmatched rows' tables before it, or un-decoded eval col)
             var col = lexdb_rows.bvec(n)
             for p in 0..n { col.nul[p] = true }
             w.cols[c] = col
@@ -9748,6 +9780,42 @@ fn keyVecs(jl: &JL, w: mut &Batch): Result[[]BVec, DbErr] {
         if jl.keyTyp[i] == BT_OTHER {
             match jl.key[i] {
                 BNode.Gen(g) { let c = bAddVals(w, &all, try bGenVals(&g, w, &all)) }
+                else {}
+            }
+            append(mut &kv, lexdb_rows.bvec(0))
+            continue
+        }
+        append(mut &kv, try bEval(&jl.key[i], w, &all))
+    }
+    return Ok(kv)
+}
+
+fn keyVecsEv(txn: mut &lexdb_store.Txn, jr: &JRun, jl: &JL, w: mut &Batch,
+             ev: &fn(mut &lexdb_store.Txn, int, &[]Val, &[]Val): Result[Val, DbErr]): Result[[]BVec, DbErr] {
+    var all: []int = withCapacity(w.n)
+    for r in 0..w.n { append(mut &all, r) }
+    let noAggs: []Val = []
+    var row: []Val = array(jr.nq, Val.Null)
+    var kv: []BVec = []
+    for i in 0..len(jl.key) {
+        if i < len(jl.evKeys) && jl.evKeys[i] >= 0 {
+            let id = jl.evKeys[i]
+            var vs: []Val = withCapacity(w.n)
+            for r in 0..w.n {
+                for c in 0..jr.nq {
+                    if c < len(w.cols) && r < len(w.cols[c].nul) {
+                        row[c] = if w.cols[c].nul[r] { Val.Null } else { bValAt(w, c, jr.kinds[c], r) }
+                    }
+                }
+                append(mut &vs, try ev(txn, id, &row, &noAggs))
+            }
+            let _ = bAddVals(w, &all, vs)
+            append(mut &kv, lexdb_rows.bvec(0))
+            continue
+        }
+        if jl.keyTyp[i] == BT_OTHER {
+            match jl.key[i] {
+                BNode.Gen(g) { let _ = bAddVals(w, &all, try bGenVals(&g, w, &all)) }
                 else {}
             }
             append(mut &kv, lexdb_rows.bvec(0))
@@ -9880,8 +9948,27 @@ fn markReads(xs: &[]BX, out: mut &[]bool) {
 // columns and bounds.
 fn setupJoinKeys(keys: &[]BX, ktypes: &[]lexdb_sql.TypeName, cols: &[]lexdb_sql.ColDef, jr: &JRun,
                  cx: &Ctx, dec: bool, avail: &[]bool, jl: mut &JL): Result[Unit, DbErr] {
-    for x in keys { try joinKey(&x, cols, jr, cx, dec, avail, jl) }
-    readsOf(keys, mut &jl.kreads)
+    var hasEv = false
+    for x in keys { if lexdb_bind.isEvalMark(&x) { hasEv = true } }
+    if hasEv {
+        for x in keys {
+            if lexdb_bind.isEvalMark(&x) {
+                var at = jr.nq
+                for c in jl.keyCol { if c >= jr.nq { at += 1 } }
+                append(mut &jl.keyTyp, BT_OTHER)
+                append(mut &jl.keyCol, at)
+                append(mut &jl.key, BNode.Const(0, true))
+                append(mut &jl.evKeys, lexdb_bind.evalMarkId(&x))
+            } else {
+                try joinKey(&x, cols, jr, cx, dec, avail, jl)
+                append(mut &jl.evKeys, -1)
+            }
+        }
+        for c in 0..len(avail) { if avail[c] { append(mut &jl.kreads, c) } }
+    } else {
+        for x in keys { try joinKey(&x, cols, jr, cx, dec, avail, jl) }
+        readsOf(keys, mut &jl.kreads)
+    }
     if len(jl.key) >= 1 { match jl.key[0] { BNode.Col(c) { jl.kCol0 = c } else {} } }
     if len(jl.key) >= 2 { match jl.key[1] { BNode.Col(c) { jl.kCol1 = c } else {} } }
     for x in ktypes { append(mut &jl.ktypes, x) }
@@ -9954,16 +10041,46 @@ fn selectJoinHashMode(nKeys: int, hcols: &[]int, ktypes: &[]lexdb_sql.TypeName, 
     }
 }
 
+fn pickEvalIds(txn: mut &lexdb_store.Txn, ids: &[]int, b: &Batch, keep: []int, base: int, nq: int, kinds: &[]int,
+               ev: &fn(mut &lexdb_store.Txn, int, &[]Val, &[]Val): Result[Val, DbErr]): Result[[]int, DbErr] {
+    if len(ids) == 0 || len(keep) == 0 { return Ok(keep) }
+    var out: []int = withCapacity(len(keep))
+    let noAggs: []Val = []
+    var row: []Val = array(nq, Val.Null)
+    let lim = min(len(b.cols), nq - base)
+    for r in keep {
+        for c in 0..lim {
+            if r >= len(b.cols[c].nul) { continue }
+            row[base + c] = if b.cols[c].nul[r] { Val.Null } else { bValAt(b, c, kinds[base + c], r) }
+        }
+        var ok = true
+        for id in ids {
+            if lexdb_ops.truth(&(try ev(txn, id, &row, &noAggs))) != Some(true) { ok = false; break }
+        }
+        if ok { append(mut &out, r) }
+    }
+    return Ok(out)
+}
+
 fn compileJoinConds(conds: &[]BX, keq: int, keq2: int, neqSkip: int, mode: int,
                     cols: &[]lexdb_sql.ColDef, kinds: &[]int, cx: &Ctx, dec: bool, avail: &[]bool,
-                    out: mut &[]BNode, reads: mut &[]int): Result[Unit, DbErr] {
+                    out: mut &[]BNode, reads: mut &[]int, evOut: mut &[]int): Result[Unit, DbErr] {
+    var hasEv = false
     for k in 0..len(conds) {
+        if lexdb_bind.isEvalMark(&conds[k]) {
+            append(evOut, lexdb_bind.evalMarkId(&conds[k]))
+            hasEv = true
+            continue
+        }
         if k == neqSkip || ((k == keq || (k == keq2 && (mode == JK_INT2 || mode == JK_INT2_64))) && mode != JK_GEN) { continue }
         match condNodeD(&conds[k], cols, kinds, cx, 0, avail, dec) {
             Some(n) { append(out, n) }
             None { return Err(batErr()) }
         }
         readsOf1(&conds[k], reads)
+    }
+    if hasEv {
+        for c in 0..len(avail) { if avail[c] { append(reads, c) } }
     }
     return Ok(Unit{})
 }
@@ -10000,7 +10117,7 @@ fn finalizeBuilder(bd: mut &Builder, jl: mut &JL, room: int) {
 
 fn joinSetup(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, p: &lexdb_plan.PPlan, cols: &[]lexdb_sql.ColDef,
              tabs: &[]&lexdb_catalog.Table, srcs: &[]Src, vrows: &[][][]Val, cx: &Ctx, jr: mut &JRun, dec: bool, bud: mut &Budget,
-             cnt: mut &[]Counts, above: &[]bool): Result[Unit, DbErr] {
+             cnt: mut &[]Counts, above: &[]bool, ev: &fn(mut &lexdb_store.Txn, int, &[]Val, &[]Val): Result[Val, DbErr]): Result[Unit, DbErr] {
     match p {
         lexdb_plan.PPlan.Join(i, j) {
             var ab2 = collections.copyOf(above)
@@ -10008,8 +10125,8 @@ fn joinSetup(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, p: &lexdb_plan.P
             markReads(&j.conds, mut &ab2)
             markReads(&j.post, mut &ab2)
             markReads(&j.res, mut &ab2)
-            try joinSetup(st, txn, &i, cols, tabs, srcs, vrows, cx, jr, dec, bud, cnt, &ab2)
-            if j.how == lexdb_plan.JH_JOIN { return grpSetup(st, txn, &j, cols, tabs, srcs, vrows, cx, jr, dec, bud, cnt, above) }
+            try joinSetup(st, txn, &i, cols, tabs, srcs, vrows, cx, jr, dec, bud, cnt, &ab2, ev)
+            if j.how == lexdb_plan.JH_JOIN { return grpSetup(st, txn, &j, cols, tabs, srcs, vrows, cx, jr, dec, bud, cnt, above, ev) }
             let sc = &j.scan
             let t = tabs[sc.level]
             var jl = newJL(j.how, sc.level, sc.first, len(t.cols))
@@ -10052,13 +10169,13 @@ fn joinSetup(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, p: &lexdb_plan.P
                 selectJoinHashMode(len(j.keys), &j.hcols, &j.ktypes, h0, h1, k0, &jr.kinds, mut &jl)
             }
             let neqSkip = detectNeqCols(&j, cols, jr, sc.first, len(t.cols), lvl, mut &jl)
-            try compileJoinConds(&j.conds, j.keq, j.keq2, neqSkip, jl.mode, cols, &jr.kinds, cx, dec, &avail, mut &jl.conds, mut &jl.creads)
-            try compileJoinConds(&j.post, -1, -1, -1, JK_GEN, cols, &jr.kinds, cx, dec, &avail, mut &jl.post, mut &jl.preads)
+            try compileJoinConds(&j.conds, j.keq, j.keq2, neqSkip, jl.mode, cols, &jr.kinds, cx, dec, &avail, mut &jl.conds, mut &jl.creads, mut &jl.evConds)
+            try compileJoinConds(&j.post, -1, -1, -1, JK_GEN, cols, &jr.kinds, cx, dec, &avail, mut &jl.post, mut &jl.preads, mut &jl.evPost)
             if j.how == lexdb_plan.JH_HASH || j.how == lexdb_plan.JH_ROWS {
                 var anyAbove = false
                 for c in 0..len(t.cols) { if sc.first + c < len(above) && above[sc.first + c] { anyAbove = true; break } }
                 if j.how == lexdb_plan.JH_HASH && jl.left && !jl.right && jl.mark == lexdb_plan.MK_JOIN &&
-                   isIntHashMode(jl.mode) && !anyAbove && jl.resCol < 0 && jl.na == 0 && jl.neqOut < 0 && len(jl.conds) == 0 &&
+                   isIntHashMode(jl.mode) && !anyAbove && jl.resCol < 0 && jl.na == 0 && jl.neqOut < 0 && len(jl.conds) == 0 && len(jl.evConds) == 0 &&
                    len(jr.apReads) == 0 && isLeftNullAnti(&j.post, sc.first, t, &j.hcols) {
                     jl.mark = lexdb_plan.MK_ANTI
                     jl.left = false
@@ -10068,14 +10185,14 @@ fn joinSetup(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, p: &lexdb_plan.P
                     jl.countOnly = true
                 } else if j.how == lexdb_plan.JH_HASH && jl.mark == lexdb_plan.MK_JOIN && isIntHashMode(jl.mode) &&
                    !anyAbove && !jl.right && (!jl.left || jr.weighted) && jl.resCol < 0 && jl.na == 0 && jl.neqOut < 0 &&
-                   len(jl.conds) == 0 && len(jl.post) == 0 && len(jr.apReads) == 0 {
+                   len(jl.conds) == 0 && len(jl.post) == 0 && len(jl.evConds) == 0 && len(jl.evPost) == 0 && len(jr.apReads) == 0 {
                     jl.countOnly = true
                 } else if jr.weighted && j.how == lexdb_plan.JH_HASH && jl.mark == lexdb_plan.MK_JOIN && jl.mode == JK_INT &&
                    !anyAbove && !jl.right && !jl.left && jl.resCol < 0 && jl.na == 0 && jl.neqOut >= 0 &&
-                   len(jl.conds) == 0 && len(jl.post) == 0 && len(jr.apReads) == 0 {
+                   len(jl.conds) == 0 && len(jl.post) == 0 && len(jl.evConds) == 0 && len(jl.evPost) == 0 && len(jr.apReads) == 0 {
                     jl.neqCountOnly = true
                 }
-                try hashBuild(st, txn, t, &j, &srcs[sc.level], &vrows[sc.level], cols, cx, mut &jl, jr, dec, bud, mut &cnt[sc.level])
+                try hashBuild(st, txn, t, &j, &srcs[sc.level], &vrows[sc.level], cols, cx, mut &jl, jr, dec, bud, mut &cnt[sc.level], ev)
             } else if j.how == lexdb_plan.JH_APPLY || j.how == lexdb_plan.JH_SCAN {
                 latSetup(t, &j, mut &jl, jr)
             } else {
@@ -10086,23 +10203,31 @@ fn joinSetup(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, p: &lexdb_plan.P
                 jl.index = j.index
                 jl.noNulls = j.noNulls
                 if j.how == lexdb_plan.JH_RANGE {
-                    var los: []Val = []
-                    var his: []Val = []
-                    let noAggs: []Val = []
-                    let noRow: []Val = []
-                    for b in j.rng {
-                        let v0 = try bxEval(&b.val, &noRow, &noAggs, cx)
-                        if !(try lexdb_ops.boundInto(v0, &j.ktypes[len(j.keys)], &b.op, &cx.zone, mut &los, mut &his)) { jl.noRange = true }
+                    var anyEvR = false
+                    for b in j.rng { if lexdb_bind.isEvalMark(&b.val) { anyEvR = true } }
+                    if anyEvR {
+                        for b in j.rng { append(mut &jl.evRng, lexdb_plan.PBound{op: b.op.clone(), val: b.val.clone()}) }
+                        jl.evCapNulls = j.capNulls
+                        for c in 0..len(avail) { if avail[c] { append(mut &jl.kreads, c) } }
+                    } else {
+                        var los: []Val = []
+                        var his: []Val = []
+                        let noAggs: []Val = []
+                        let noRow: []Val = []
+                        for b in j.rng {
+                            let v0 = try bxEval(&b.val, &noRow, &noAggs, cx)
+                            if !(try lexdb_ops.boundInto(v0, &j.ktypes[len(j.keys)], &b.op, &cx.zone, mut &los, mut &his)) { jl.noRange = true }
+                        }
+                        jl.tail = lexdb_access.tailOf(j.index, &los, &his, j.capNulls)
+                        jl.los = los
+                        jl.his = his
                     }
-                    jl.tail = lexdb_access.tailOf(j.index, &los, &his, j.capNulls)
-                    jl.los = los
-                    jl.his = his
                 }
             }
             append(mut &jr.jls, jl)
             return Ok(Unit{})
         }
-        lexdb_plan.PPlan.Filter(i, _) { return joinSetup(st, txn, &i, cols, tabs, srcs, vrows, cx, jr, dec, bud, cnt, above) }
+        lexdb_plan.PPlan.Filter(i, _) { return joinSetup(st, txn, &i, cols, tabs, srcs, vrows, cx, jr, dec, bud, cnt, above, ev) }
         lexdb_plan.PPlan.Scan(sc, _) {
             let t = tabs[sc.level]
             var jl = newJL(-1, sc.level, sc.first, len(t.cols))
@@ -10116,7 +10241,7 @@ fn joinSetup(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, p: &lexdb_plan.P
 
 fn grpSetup(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, j: &lexdb_plan.PJoin, cols: &[]lexdb_sql.ColDef,
             tabs: &[]&lexdb_catalog.Table, srcs: &[]Src, vrows: &[][][]Val, cx: &Ctx, jr: mut &JRun, dec: bool, bud: mut &Budget,
-            cnt: mut &[]Counts, above: &[]bool): Result[Unit, DbErr] {
+            cnt: mut &[]Counts, above: &[]bool, ev: &fn(mut &lexdb_store.Txn, int, &[]Val, &[]Val): Result[Val, DbErr]): Result[Unit, DbErr] {
     let nq = jr.nq
     let hub = j.scan.level
     var jl = newJL(lexdb_plan.JH_JOIN, hub, 0, nq)
@@ -10162,7 +10287,7 @@ fn grpSetup(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, j: &lexdb_plan.PJ
     var sub: []Counts = array(len(cnt), noCounts())
     hashBuilds += 1
     let na = noApply()
-    try joinRows(st, txn, build, cols, tabs, srcs, vrows, cx, dec, kinds, owner, collections.copyOf(&buildWant), false, bud, mut &sub, &na,
+    try joinRows(st, txn, build, cols, tabs, srcs, vrows, cx, dec, kinds, owner, collections.copyOf(&buildWant), false, bud, mut &sub, &na, ev,
                  fn(tx: mut &lexdb_store.Txn, f: mut &Batch): Result[bool, DbErr] {
         var all: []int = withCapacity(f.n)
         for r in 0..f.n { append(mut &all, r) }
@@ -10186,7 +10311,7 @@ fn grpSetup(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, j: &lexdb_plan.PJ
     }
     cnt[hub].kept += bd.kept
     finalizeBuilder(mut &bd, mut &jl, bud.room())
-    try compileJoinConds(&j.conds, j.keq, j.keq2, -1, jl.mode, cols, &jr.kinds, cx, dec, &avail, mut &jl.conds, mut &jl.creads)
+    try compileJoinConds(&j.conds, j.keq, j.keq2, -1, jl.mode, cols, &jr.kinds, cx, dec, &avail, mut &jl.conds, mut &jl.creads, mut &jl.evConds)
     append(mut &jr.jls, jl)
     return Ok(Unit{})
 }
@@ -10847,7 +10972,9 @@ fn (bd: mut &Builder) add(b: &Batch, idx: &[]int, bp: &BPlan, hc: &[]int, mode: 
             for k in 0..len(hc) {
                 let v = if b.cols[hc[k]].nul[r] { Val.Null } else { bValAt(b, hc[k], bp.kinds[hc[k]], r) }
                 if lexdb_ops.isNull(&v) { nul = true }
-                if raw { keyPart(mut &kb, &v) } else if len(colls) > 0 { lexdb_access.encIdxPart(mut &kb, &lexdb_sort.collVal(colls[k], &v)) } else { lexdb_access.encIdxPart(mut &kb, &v) }
+                if raw {
+                    if len(colls) > 0 { keyPart(mut &kb, &lexdb_sort.collVal(colls[k], &v)) } else { keyPart(mut &kb, &v) }
+                } else if len(colls) > 0 { lexdb_access.encIdxPart(mut &kb, &lexdb_sort.collVal(colls[k], &v)) } else { lexdb_access.encIdxPart(mut &kb, &v) }
             }
             if !nul {
                 match bd.gens.get(&kb) {
@@ -10948,12 +11075,17 @@ fn (bd: mut &Builder) add(b: &Batch, idx: &[]int, bp: &BPlan, hc: &[]int, mode: 
 // keeps them (built: rows read; kept: rows hashed).
 fn hashBuild(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &lexdb_catalog.Table, j: &lexdb_plan.PJoin, src: &Src,
              vrows: &[][]Val, cols: &[]lexdb_sql.ColDef, cx: &Ctx, jl: mut &JL, jr: &JRun, dec: bool, bud: mut &Budget,
-             c: mut &Counts): Result[Unit, DbErr] {
+             c: mut &Counts, ev: &fn(mut &lexdb_store.Txn, int, &[]Val, &[]Val): Result[Val, DbErr]): Result[Unit, DbErr] {
     hashBuilds += 1
     let sc = &j.scan
     var bp = projOf(t, sc, &jr.kinds)
     var conds: []BNode = []
+    var evBuild: []int = []
     for x in j.build {
+        if lexdb_bind.isEvalMark(&x) {
+            append(mut &evBuild, lexdb_bind.evalMarkId(&x))
+            continue
+        }
         match condNodeD(&x, cols, &jr.kinds, cx, sc.first, &sc.need, dec) {
             Some(n) { append(mut &conds, n) }
             None { return Err(batErr()) }
@@ -10988,7 +11120,8 @@ fn hashBuild(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &lexdb_catalo
             var idx: []int = withCapacity(b.n)
             for r in 0..b.n { append(mut &idx, r) }
             nread += b.n
-            let kept = try pick(&conds, &b, idx)
+            let kept0 = try pick(&conds, &b, idx)
+            let kept = if len(evBuild) > 0 { try pickEvalIds(txn, &evBuild, &b, kept0, sc.first, len(cols), &jr.kinds, ev) } else { kept0 }
             if jl.na == NA_NOTIN || jl.na == NA_MARK_IN { jl.summarize(&b, &kept, &bp, &j.hcols, mut &bd.gens) }
             try bd.add(&b, &kept, &bp, &j.hcols, mode, true, keepAll, j.resCol, room, maxHeld, &j.colls)
         }
@@ -11005,10 +11138,11 @@ fn hashBuild(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, t: &lexdb_catalo
         let noAfter: []bool = []
         let stop = try readRows(st, txn, t, sc, src, &noHeld, &bp, &conds, -1, &ph, &noRt, &noAfter, false, mut &rc,
                                 fn(tx: mut &lexdb_store.Txn, b: mut &Batch, idx: []int, raw2: bool): Result[bool, DbErr] {
+            let kept = if len(evBuild) > 0 { try pickEvalIds(tx, &evBuild, b, idx, sc.first, len(cols), &jr.kinds, ev) } else { idx }
             if countOnly {
-                try bd.addCount(b, &idx, &j.hcols, mode, useSet2, room, maxHeld)
+                try bd.addCount(b, &kept, &j.hcols, mode, useSet2, room, maxHeld)
             } else {
-                try bd.add(b, &idx, &bp, &j.hcols, mode, false, keepAll, j.resCol, room, maxHeld, &j.colls)
+                try bd.add(b, &kept, &bp, &j.hcols, mode, false, keepAll, j.resCol, room, maxHeld, &j.colls)
             }
             return Ok(true)
         })
@@ -11041,7 +11175,8 @@ fn (jl: mut &JL) summarize(b: &Batch, idx: &[]int, bp: &BPlan, hc: &[]int, gens:
                 nul = true
                 break
             }
-            keyPart(mut &kb, &bValAt(b, hc[k], bp.kinds[hc[k]], r))
+            let sv = bValAt(b, hc[k], bp.kinds[hc[k]], r)
+            if len(jl.colls) > 0 { keyPart(mut &kb, &lexdb_sort.collVal(jl.colls[k], &sv)) } else { keyPart(mut &kb, &sv) }
         }
         if nul { continue }
         let f = if b.cols[hc[jl.nk]].nul[r] { 3 } else { 1 }
@@ -11127,7 +11262,7 @@ fn naProbe(jl: &JL, kv: &[]BVec, w: &Batch, n: int, pj: mut &[]int, pi: mut &[]i
                 nul = true
                 break
             }
-            keyPart(mut &kb, &v)
+            if len(jl.colls) > 0 { keyPart(mut &kb, &lexdb_sort.collVal(jl.colls[k], &v)) } else { keyPart(mut &kb, &v) }
         }
         if !nul {
             if jl.na == NA_MARK_EX {
@@ -11144,7 +11279,7 @@ fn naProbe(jl: &JL, kv: &[]BVec, w: &Batch, n: int, pj: mut &[]int, pi: mut &[]i
                 let xNull = lexdb_ops.isNull(&x)
                 var found = false
                 if f > 0 && !xNull {
-                    keyPart(mut &kb, &x)
+                    if len(jl.colls) > 0 { keyPart(mut &kb, &lexdb_sort.collVal(jl.colls[jl.nk], &x)) } else { keyPart(mut &kb, &x) }
                     found = naBucket(jl, kv, w, r, &kb) >= 0
                 }
                 res = inMark(f, xNull, found)
@@ -11175,19 +11310,20 @@ fn naProbe(jl: &JL, kv: &[]BVec, w: &Batch, n: int, pj: mut &[]int, pi: mut &[]i
 // it gives joined on, as joinFrom's tail.
 fn naFrom(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, jr: &JRun, js: mut &JState, tabs: &[]&lexdb_catalog.Table, j: int,
           at: &[][]int, n: int, cx: &Ctx, bud: mut &Budget, cnt: mut &[]Counts, one: bool,
-          out: &fn(mut &lexdb_store.Txn, mut &Batch): Result[bool, DbErr]): Result[bool, DbErr] {
+          out: &fn(mut &lexdb_store.Txn, mut &Batch): Result[bool, DbErr],
+          ev: &fn(mut &lexdb_store.Txn, int, &[]Val, &[]Val): Result[Val, DbErr]): Result[bool, DbErr] {
     let jl = &jr.jls[j]
     let lv = jl.level
     var w = gatherAt(jr, &js.cur, &at, n, &jl.kreads)
-    let kv = try keyVecs(jl, mut &w)
+    let kv = if len(jl.evKeys) > 0 { try keyVecsEv(txn, jr, jl, mut &w, ev) } else { try keyVecs(jl, mut &w) }
     var pj: []int = withCapacity(n)
     var pi: []int = withCapacity(n)
     try naProbe(jl, &kv, &w, n, mut &pj, mut &pi, mut &js.cur[j], mut &cnt[lv])
     cnt[lv].starts += n
-    if one { return tailOne(st, txn, jr, js, tabs, j, at, &pj, &pi, cx, bud, cnt, out) }
-    let at2 = try joinTail(jr, js, j, at, n, &pj, pi, bud, cnt)
+    if one { return tailOne(st, txn, jr, js, tabs, j, at, &pj, &pi, cx, bud, cnt, out, ev) }
+    let at2 = try joinTail(txn, jr, js, j, at, n, &pj, pi, bud, cnt, ev)
     let n2 = len(at2[0])
-    return joinFrom(st, txn, jr, js, tabs, j + 1, at2, n2, cx, bud, cnt, false, out)
+    return joinFrom(st, txn, jr, js, tabs, j + 1, at2, n2, cx, bud, cnt, false, out, ev)
 }
 
 // The bucket of row r's whole key (kb: its keyPart encoding, JK_GEN) in an
@@ -11298,7 +11434,7 @@ fn probeHashBucket(jr: &JRun, jl: &JL, w: &Batch, kv: &[]BVec, r: int, wtxt: boo
         if jl.raw {
             let v = keyAt(jl, kv, w, i, r)
             if lexdb_ops.isNull(&v) { nul = true }
-            keyPart(kb, &v)
+            if len(jl.colls) > 0 { keyPart(kb, &lexdb_sort.collVal(jl.colls[i], &v)) } else { keyPart(kb, &v) }
             continue
         }
         match try keyOf(keyAt(jl, kv, w, i, r), &jl.ktypes[i], &jr.zone) {
@@ -11453,9 +11589,10 @@ fn joinFromIndex(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, jr: &JRun, j
 
 fn joinFrom(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, jr: &JRun, js: mut &JState, tabs: &[]&lexdb_catalog.Table, j: int,
             at: &[][]int, n: int, cx: &Ctx, bud: mut &Budget, cnt: mut &[]Counts, one: bool,
-            out: &fn(mut &lexdb_store.Txn, mut &Batch): Result[bool, DbErr]): Result[bool, DbErr] {
+            out: &fn(mut &lexdb_store.Txn, mut &Batch): Result[bool, DbErr],
+            ev: &fn(mut &lexdb_store.Txn, int, &[]Val, &[]Val): Result[Val, DbErr]): Result[bool, DbErr] {
     if n == 0 { return Ok(true) }
-    if j == jr.apAt && !js.applied { return applyFrom(st, txn, jr, js, tabs, j, at, n, cx, bud, cnt, one, out) }
+    if j == jr.apAt && !js.applied { return applyFrom(st, txn, jr, js, tabs, j, at, n, cx, bud, cnt, one, out, ev) }
     if j == len(jr.jls) {
         if js.sk.skip >= n { js.sk.skip -= n; return Ok(true) }
         var f = gatherAt(jr, &js.cur, &at, n, &jr.wantList)
@@ -11466,15 +11603,15 @@ fn joinFrom(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, jr: &JRun, js: mu
     if one && n > 1 {
         for r in 0..n {
             let one1: []int = [r]
-            if !(try joinFrom(st, txn, jr, js, tabs, j, compose(&at, &one1), 1, cx, bud, cnt, one, out)) { return Ok(false) }
+            if !(try joinFrom(st, txn, jr, js, tabs, j, compose(&at, &one1), 1, cx, bud, cnt, one, out, ev)) { return Ok(false) }
         }
         return Ok(true)
     }
     let jl = &jr.jls[j]
     let lv = jl.level
-    if jl.cross && !one { return crossFrom(st, txn, jr, js, tabs, j, at, n, cx, bud, cnt, out) }
-    if jl.na != 0 { return naFrom(st, txn, jr, js, tabs, j, at, n, cx, bud, cnt, one, out) }
-    if jl.how == lexdb_plan.JH_APPLY || jl.how == lexdb_plan.JH_SCAN { return latFrom(st, txn, jr, js, tabs, j, at, n, cx, bud, cnt, one, out) }
+    if jl.cross && !one { return crossFrom(st, txn, jr, js, tabs, j, at, n, cx, bud, cnt, out, ev) }
+    if jl.na != 0 { return naFrom(st, txn, jr, js, tabs, j, at, n, cx, bud, cnt, one, out, ev) }
+    if jl.how == lexdb_plan.JH_APPLY || jl.how == lexdb_plan.JH_SCAN { return latFrom(st, txn, jr, js, tabs, j, at, n, cx, bud, cnt, one, out, ev) }
     var pj: []int = withCapacity(n)
     var pi: []int = withCapacity(n)
     var held = 0
@@ -11525,11 +11662,64 @@ fn joinFrom(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, jr: &JRun, js: mu
         }
         cnt[lv].starts += n
     } else {
+        if len(jl.evRng) > 0 && n > 1 {
+            for r in 0..n {
+                let one1: []int = [r]
+                if !(try joinFrom(st, txn, jr, js, tabs, j, compose(&at, &one1), 1, cx, bud, cnt, one, out, ev)) { return Ok(false) }
+            }
+            return Ok(true)
+        }
         var w = gatherAt(jr, &js.cur, &at, n, &jl.kreads)
-        let kv = try keyVecs(jl, mut &w)
+        let kv = if len(jl.evKeys) > 0 { try keyVecsEv(txn, jr, jl, mut &w, ev) } else { try keyVecs(jl, mut &w) }
         if hashed(jl) {
             let noWs: []int = []
             try probeHashGen(jr, jl, &w, &kv, n, &noWs, false, cnt, mut &pj, mut &pi)
+        } else if len(jl.evRng) > 0 {
+            let noAggs: []Val = []
+            var row: []Val = array(jr.nq, Val.Null)
+            for c in 0..jr.nq {
+                if c < len(w.cols) && len(w.cols[c].nul) > 0 {
+                    row[c] = if w.cols[c].nul[0] { Val.Null } else { bValAt(&w, c, jr.kinds[c], 0) }
+                }
+            }
+            var los: []Val = []
+            var his: []Val = []
+            var noR = false
+            for b in jl.evRng {
+                let v0 = if lexdb_bind.isEvalMark(&b.val) { try ev(txn, lexdb_bind.evalMarkId(&b.val), &row, &noAggs) } else { try bxEval(&b.val, &row, &noAggs, cx) }
+                if !(try lexdb_ops.boundInto(v0, &jl.ktypes[len(jl.key)], &b.op, &cx.zone, mut &los, mut &his)) { noR = true }
+            }
+            let eqs = try rowKeys(jl, &kv, &w, &jr.zone)
+            let rel = lexdb_catalog.relOf(tabs[jl.level])
+            cnt[lv].starts += 1
+            if !noR {
+                let scR = lexdb_access.rangeScan(&rel, jl.index, &eqs, &los, &his, jl.noNulls)
+                var cur = lexdb_access.newCursor()
+                var anyR = false
+                var doneR = false
+                while !cur.done && !doneR {
+                    var rows: [][]Val = []
+                    try lexdb_access.fetch(st, txn, &rel, jl.index, false, &scR, &jl.bp.needCol, mut &cur, mut &rows)
+                    if len(rows) == 0 { break }
+                    var b = lexdb_rows.newBatch(&jl.bp, len(rows))
+                    b.n = len(rows)
+                    for rr in 0..len(rows) {
+                        for c in 0..len(jl.bp.kinds) {
+                            if !jl.bp.needCol[c] { continue }
+                            let v = if c < len(rows[rr]) { replace(mut &rows[rr][c], Val.Null) } else { Val.Null }
+                            if !lexdb_rows.put(mut &b, c, rr, v, jl.bp.kinds[c]) { return Err(batErr()) }
+                        }
+                    }
+                    var piR: []int = withCapacity(b.n)
+                    for rr in 0..b.n { append(mut &piR, rr) }
+                    js.cur[j] = b
+                    if !(try tailCands(st, txn, jr, js, tabs, j, &at, &piR, cx, bud, cnt, mut &anyR, mut &doneR, out, ev)) { return Ok(false) }
+                }
+                if !doneR { return tailEnd(st, txn, jr, js, tabs, j, &at, anyR, cx, bud, cnt, out, ev) }
+            } else {
+                return tailEnd(st, txn, jr, js, tabs, j, &at, false, cx, bud, cnt, out, ev)
+            }
+            return Ok(true)
         } else {
             var split = false
             try joinFromIndex(st, txn, jr, js, tabs, j, jl, &w, &kv, n, bud, cnt, mut &pj, mut &pi, mut &held, mut &split)
@@ -11537,27 +11727,27 @@ fn joinFrom(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, jr: &JRun, js: mu
                 let room0 = if bud.maxHeld > 0 { bud.maxHeld - bud.held - bud.aside } else { -1 }
                 if n == 1 {
                     if room0 < 0 { return Err(batErr()) }
-                    return rangeOne(st, txn, jr, js, tabs, j, &at, &(try rowKeys(jl, &kv, &w, &jr.zone)), cx, bud, cnt, out)
+                    return rangeOne(st, txn, jr, js, tabs, j, &at, &(try rowKeys(jl, &kv, &w, &jr.zone)), cx, bud, cnt, out, ev)
                 }
                 var lo: []int = []
                 var hi: []int = []
                 for r in 0..n { if r < n / 2 { append(mut &lo, r) } else { append(mut &hi, r) } }
-                if !(try joinFrom(st, txn, jr, js, tabs, j, compose(&at, &lo), len(lo), cx, bud, cnt, one, out)) { return Ok(false) }
-                return joinFrom(st, txn, jr, js, tabs, j, compose(&at, &hi), len(hi), cx, bud, cnt, one, out)
+                if !(try joinFrom(st, txn, jr, js, tabs, j, compose(&at, &lo), len(lo), cx, bud, cnt, one, out, ev)) { return Ok(false) }
+                return joinFrom(st, txn, jr, js, tabs, j, compose(&at, &hi), len(hi), cx, bud, cnt, one, out, ev)
             }
         }
     }
     bud.held += held
     if one {
-        let go = tailOne(st, txn, jr, js, tabs, j, &at, &pj, &pi, cx, bud, cnt, out)
+        let go = tailOne(st, txn, jr, js, tabs, j, &at, &pj, &pi, cx, bud, cnt, out, ev)
         bud.held -= held
         return go
     }
-    let next = joinTail(jr, js, j, &at, n, &pj, pi, bud, cnt)
+    let next = joinTail(txn, jr, js, j, &at, n, &pj, pi, bud, cnt, ev)
     if next.isErr() { bud.held -= held }
     let at2 = try next
     let n2 = len(at2[0])
-    let go = joinFrom(st, txn, jr, js, tabs, j + 1, at2, n2, cx, bud, cnt, false, out)
+    let go = joinFrom(st, txn, jr, js, tabs, j + 1, at2, n2, cx, bud, cnt, false, out, ev)
     bud.held -= held
     return go
 }
@@ -11571,7 +11761,8 @@ fn joinFrom(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, jr: &JRun, js: mu
 // as any join's (joinTail), counted as the row engine counts them.
 fn crossFrom(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, jr: &JRun, js: mut &JState, tabs: &[]&lexdb_catalog.Table, j: int,
              at: &[][]int, n: int, cx: &Ctx, bud: mut &Budget, cnt: mut &[]Counts,
-             out: &fn(mut &lexdb_store.Txn, mut &Batch): Result[bool, DbErr]): Result[bool, DbErr] {
+             out: &fn(mut &lexdb_store.Txn, mut &Batch): Result[bool, DbErr],
+             ev: &fn(mut &lexdb_store.Txn, int, &[]Val, &[]Val): Result[Val, DbErr]): Result[bool, DbErr] {
     let jl = &jr.jls[j]
     let m = jl.rows.n
     if jl.left && m > lexdb_rows.BROWS {
@@ -11580,7 +11771,7 @@ fn crossFrom(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, jr: &JRun, js: m
         var one1: []int = [0]
         for r in 0..n {
             one1[0] = r
-            if !(try joinFrom(st, txn, jr, js, tabs, j, compose(at, &one1), 1, cx, bud, cnt, true, out)) { return Ok(false) }
+            if !(try joinFrom(st, txn, jr, js, tabs, j, compose(at, &one1), 1, cx, bud, cnt, true, out, ev)) { return Ok(false) }
         }
         return Ok(true)
     }
@@ -11589,8 +11780,8 @@ fn crossFrom(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, jr: &JRun, js: m
         if !jl.left { return Ok(true) }
         // (a LEFT or FULL JOIN: its NULL rows)
         let none: []int = []
-        let at2 = try joinTail(jr, js, j, at, n, &none, [], bud, cnt)
-        return joinFrom(st, txn, jr, js, tabs, j + 1, at2, len(at2[0]), cx, bud, cnt, false, out)
+        let at2 = try joinTail(txn, jr, js, j, at, n, &none, [], bud, cnt, ev)
+        return joinFrom(st, txn, jr, js, tabs, j + 1, at2, len(at2[0]), cx, bud, cnt, false, out, ev)
     }
     var per = lexdb_rows.BROWS / m
     if per < 1 { per = 1 }
@@ -11612,9 +11803,9 @@ fn crossFrom(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, jr: &JRun, js: m
                 }
             }
             let atg = compose(at, &sel)
-            let at2 = try joinTail(jr, js, j, &atg, nr, &pj, pi, bud, cnt)
+            let at2 = try joinTail(txn, jr, js, j, &atg, nr, &pj, pi, bud, cnt, ev)
             let n2 = len(at2[0])
-            if !(try joinFrom(st, txn, jr, js, tabs, j + 1, at2, n2, cx, bud, cnt, false, out)) { return Ok(false) }
+            if !(try joinFrom(st, txn, jr, js, tabs, j + 1, at2, n2, cx, bud, cnt, false, out, ev)) { return Ok(false) }
             i0 = i1
         }
         r0 = r1
@@ -11637,19 +11828,21 @@ type JState = record { cur: []Batch; seen: [][]bool; sk: Skip; applied: bool }
 // the WHERE conjuncts after it on each row it gives.
 fn tailOne(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, jr: &JRun, js: mut &JState, tabs: &[]&lexdb_catalog.Table, j: int,
            at: &[][]int, pj: &[]int, pi: &[]int, cx: &Ctx, bud: mut &Budget, cnt: mut &[]Counts,
-           out: &fn(mut &lexdb_store.Txn, mut &Batch): Result[bool, DbErr]): Result[bool, DbErr] {
+           out: &fn(mut &lexdb_store.Txn, mut &Batch): Result[bool, DbErr],
+           ev: &fn(mut &lexdb_store.Txn, int, &[]Val, &[]Val): Result[Val, DbErr]): Result[bool, DbErr] {
     var any = false
     var done = false
-    if !(try tailCands(st, txn, jr, js, tabs, j, at, pi, cx, bud, cnt, mut &any, mut &done, out)) { return Ok(false) }
+    if !(try tailCands(st, txn, jr, js, tabs, j, at, pi, cx, bud, cnt, mut &any, mut &done, out, ev)) { return Ok(false) }
     if done { return Ok(true) }
-    return tailEnd(st, txn, jr, js, tabs, j, at, any, cx, bud, cnt, out)
+    return tailEnd(st, txn, jr, js, tabs, j, at, any, cx, bud, cnt, out, ev)
 }
 
 // The candidates pi of one row (at) in order, each joined on before the
 // next; any: one joined; done: a semi or anti join decided.
 fn tailCands(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, jr: &JRun, js: mut &JState, tabs: &[]&lexdb_catalog.Table, j: int,
              at: &[][]int, pi: &[]int, cx: &Ctx, bud: mut &Budget, cnt: mut &[]Counts, any: mut &bool, done: mut &bool,
-             out: &fn(mut &lexdb_store.Txn, mut &Batch): Result[bool, DbErr]): Result[bool, DbErr] {
+             out: &fn(mut &lexdb_store.Txn, mut &Batch): Result[bool, DbErr],
+             ev: &fn(mut &lexdb_store.Txn, int, &[]Val, &[]Val): Result[Val, DbErr]): Result[bool, DbErr] {
     let jl = &jr.jls[j]
     let lv = jl.level
     let zero: []int = [0]
@@ -11658,9 +11851,11 @@ fn tailCands(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, jr: &JRun, js: m
         try bud.tick()
         var atc = compose(at, &zero)
         append(mut &atc, [pi[c]])
-        if len(jl.conds) > 0 {
+        if len(jl.conds) > 0 || len(jl.evConds) > 0 {
             let w = gatherAt(jr, &js.cur, &atc, 1, &jl.creads)
-            if len(try pick(&jl.conds, &w, [0])) == 0 { continue }
+            var keep = if len(jl.conds) > 0 { try pick(&jl.conds, &w, [0]) } else { [0] }
+            if len(jl.evConds) > 0 && len(keep) > 0 { keep = try pickEvalIds(txn, &jl.evConds, &w, keep, 0, jr.nq, &jr.kinds, ev) }
+            if len(keep) == 0 { continue }
         }
         if jl.right && pi[c] >= 0 { js.seen[j][pi[c]] = true }
         cnt[lv].joined += 1
@@ -11670,7 +11865,7 @@ fn tailCands(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, jr: &JRun, js: m
             done = true
             return Ok(true)
         }
-        if !(try postOne(st, txn, jr, js, tabs, j, atc, cx, bud, cnt, out)) { return Ok(false) }
+        if !(try postOne(st, txn, jr, js, tabs, j, atc, cx, bud, cnt, out, ev)) { return Ok(false) }
         if jl.mark == lexdb_plan.MK_SEMI {
             done = true
             return Ok(true)
@@ -11683,7 +11878,8 @@ fn tailCands(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, jr: &JRun, js: m
 // JOIN's NULL row.
 fn tailEnd(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, jr: &JRun, js: mut &JState, tabs: &[]&lexdb_catalog.Table, j: int,
            at: &[][]int, any: bool, cx: &Ctx, bud: mut &Budget, cnt: mut &[]Counts,
-           out: &fn(mut &lexdb_store.Txn, mut &Batch): Result[bool, DbErr]): Result[bool, DbErr] {
+           out: &fn(mut &lexdb_store.Txn, mut &Batch): Result[bool, DbErr],
+           ev: &fn(mut &lexdb_store.Txn, int, &[]Val, &[]Val): Result[Val, DbErr]): Result[bool, DbErr] {
     let jl = &jr.jls[j]
     let zero: []int = [0]
     if any { return Ok(true) }
@@ -11691,7 +11887,7 @@ fn tailEnd(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, jr: &JRun, js: mut
         if jl.left { cnt[jl.level].nulls += 1 }
         var atn = compose(at, &zero)
         append(mut &atn, [-1])
-        return postOne(st, txn, jr, js, tabs, j, atn, cx, bud, cnt, out)
+        return postOne(st, txn, jr, js, tabs, j, atn, cx, bud, cnt, out, ev)
     }
     return Ok(true)
 }
@@ -11701,7 +11897,8 @@ fn tailEnd(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, jr: &JRun, js: mut
 // piece's rows its candidates in order, as the row engine reads a range.
 fn rangeOne(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, jr: &JRun, js: mut &JState, tabs: &[]&lexdb_catalog.Table, j: int,
             at: &[][]int, eqs: &[]Val, cx: &Ctx, bud: mut &Budget, cnt: mut &[]Counts,
-            out: &fn(mut &lexdb_store.Txn, mut &Batch): Result[bool, DbErr]): Result[bool, DbErr] {
+            out: &fn(mut &lexdb_store.Txn, mut &Batch): Result[bool, DbErr],
+            ev: &fn(mut &lexdb_store.Txn, int, &[]Val, &[]Val): Result[Val, DbErr]): Result[bool, DbErr] {
     let jl = &jr.jls[j]
     let rel = lexdb_catalog.relOf(tabs[jl.level])
     cnt[jl.level].starts += 1
@@ -11724,22 +11921,25 @@ fn rangeOne(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, jr: &JRun, js: mu
         var pi: []int = withCapacity(b.n)
         for r in 0..b.n { append(mut &pi, r) }
         js.cur[j] = b
-        if !(try tailCands(st, txn, jr, js, tabs, j, at, &pi, cx, bud, cnt, mut &any, mut &done, out)) { return Ok(false) }
+        if !(try tailCands(st, txn, jr, js, tabs, j, at, &pi, cx, bud, cnt, mut &any, mut &done, out, ev)) { return Ok(false) }
     }
     if done { return Ok(true) }
-    return tailEnd(st, txn, jr, js, tabs, j, at, any, cx, bud, cnt, out)
+    return tailEnd(st, txn, jr, js, tabs, j, at, any, cx, bud, cnt, out, ev)
 }
 
 // One joined row of level j: its WHERE conjuncts after it, then on.
 fn postOne(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, jr: &JRun, js: mut &JState, tabs: &[]&lexdb_catalog.Table, j: int,
            at: [][]int, cx: &Ctx, bud: mut &Budget, cnt: mut &[]Counts,
-           out: &fn(mut &lexdb_store.Txn, mut &Batch): Result[bool, DbErr]): Result[bool, DbErr] {
+           out: &fn(mut &lexdb_store.Txn, mut &Batch): Result[bool, DbErr],
+           ev: &fn(mut &lexdb_store.Txn, int, &[]Val, &[]Val): Result[Val, DbErr]): Result[bool, DbErr] {
     let jl = &jr.jls[j]
-    if len(jl.post) > 0 {
+    if len(jl.post) > 0 || len(jl.evPost) > 0 {
         let w = gatherAt(jr, &js.cur, &at, 1, &jl.preads)
-        if len(try pick(&jl.post, &w, [0])) == 0 { return Ok(true) }
+        var keep = if len(jl.post) > 0 { try pick(&jl.post, &w, [0]) } else { [0] }
+        if len(jl.evPost) > 0 && len(keep) > 0 { keep = try pickEvalIds(txn, &jl.evPost, &w, keep, 0, jr.nq, &jr.kinds, ev) }
+        if len(keep) == 0 { return Ok(true) }
     }
-    return joinFrom(st, txn, jr, js, tabs, j + 1, at, 1, cx, bud, cnt, true, out)
+    return joinFrom(st, txn, jr, js, tabs, j + 1, at, 1, cx, bud, cnt, true, out, ev)
 }
 
 // Chunks joined to a range per row (the tests' look).
@@ -11750,14 +11950,14 @@ pub fn rangeJoins(): int { return rangeJoinChunks }
 // A level's candidates (per candidate, its row before pj and its row of
 // the level's pi) as the rows it gives: its conditions over them, a LEFT
 // JOIN's NULL rows, its WHERE conjuncts. The rows' places per level.
-fn joinTail(jr: &JRun, js: mut &JState, j: int, at: &[][]int, n: int, pj: &[]int, pi: []int, bud: mut &Budget,
-            cnt: mut &[]Counts): Result[[][]int, DbErr] {
+fn joinTail(txn: mut &lexdb_store.Txn, jr: &JRun, js: mut &JState, j: int, at: &[][]int, n: int, pj: &[]int, pi: []int, bud: mut &Budget,
+            cnt: mut &[]Counts, ev: &fn(mut &lexdb_store.Txn, int, &[]Val, &[]Val): Result[Val, DbErr]): Result[[][]int, DbErr] {
     let jl = &jr.jls[j]
     let lv = jl.level
     let nc = len(pj)
     try bud.tickN(nc)
     // Fast path: plain inner join with no per-pair conditions, post-filters, or outer tracking
-    if len(jl.conds) == 0 && len(jl.post) == 0 && jl.mark == lexdb_plan.MK_JOIN && !jl.left && !jl.right {
+    if len(jl.conds) == 0 && len(jl.post) == 0 && len(jl.evConds) == 0 && len(jl.evPost) == 0 && jl.mark == lexdb_plan.MK_JOIN && !jl.left && !jl.right {
         cnt[lv].read += nc
         cnt[lv].joined += nc
         var ident = nc == n
@@ -11774,19 +11974,21 @@ fn joinTail(jr: &JRun, js: mut &JState, j: int, at: &[][]int, n: int, pj: &[]int
     append(mut &cat, pi)
     var keep: []int = withCapacity(nc)
     for x in 0..nc { append(mut &keep, x) }
-    if len(jl.conds) > 0 {
+    if len(jl.conds) > 0 || len(jl.evConds) > 0 {
         let w = gatherAt(jr, &js.cur, &cat, nc, &jl.creads)
-        keep = try pick(&jl.conds, &w, keep)
+        if len(jl.conds) > 0 { keep = try pick(&jl.conds, &w, keep) }
+        if len(jl.evConds) > 0 && len(keep) > 0 { keep = try pickEvalIds(txn, &jl.evConds, &w, keep, 0, jr.nq, &jr.kinds, ev) }
     }
     if jl.right { for x in keep { if cat[j][x] >= 0 { js.seen[j][cat[j][x]] = true } } }
     var outAt = lexdb_query.joinTailShape(at, move(cat), pj, &keep, n, j, jl.mark, jl.left, jl.antiNull,
                                           mut &cnt[lv].read, mut &cnt[lv].joined, mut &cnt[lv].nulls)
-    if len(jl.post) > 0 {
+    if len(jl.post) > 0 || len(jl.evPost) > 0 {
         let m = len(outAt[0])
         let w = gatherAt(jr, &js.cur, &outAt, m, &jl.preads)
         var all: []int = withCapacity(m)
         for x in 0..m { append(mut &all, x) }
-        let k2 = try pick(&jl.post, &w, all)
+        var k2 = if len(jl.post) > 0 { try pick(&jl.post, &w, all) } else { all }
+        if len(jl.evPost) > 0 && len(k2) > 0 { k2 = try pickEvalIds(txn, &jl.evPost, &w, k2, 0, jr.nq, &jr.kinds, ev) }
         if len(k2) < m { outAt = compose(&outAt, &k2) }
     }
     return Ok(outAt)
@@ -11798,18 +12000,20 @@ fn joinTail(jr: &JRun, js: mut &JState, j: int, at: &[][]int, n: int, pj: &[]int
 // gathered. dec: numerics as units.
 fn joinRows(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, top: &lexdb_plan.PPlan, cols: &[]lexdb_sql.ColDef,
             tabs: &[]&lexdb_catalog.Table, srcs: &[]Src, vrows: &[][][]Val, cx: &Ctx, dec: bool, kinds: []int, owner: []int, want: []bool, exact: bool,
-            bud: mut &Budget, cnt: mut &[]Counts, ap: &Apply, out: &fn(mut &lexdb_store.Txn, mut &Batch): Result[bool, DbErr]): Result[Unit, DbErr] {
+            bud: mut &Budget, cnt: mut &[]Counts, ap: &Apply, ev: &fn(mut &lexdb_store.Txn, int, &[]Val, &[]Val): Result[Val, DbErr],
+            out: &fn(mut &lexdb_store.Txn, mut &Batch): Result[bool, DbErr]): Result[Unit, DbErr] {
     var noParAg: []AggSt = []
     var noParRows = 0
     var noParGave = false
     var noParParts: []ParAggState = []
     return joinRowsWithAgg(st, txn, top, cols, tabs, srcs, vrows, cx, dec, kinds, owner, want, exact, bud, cnt, ap,
-                           mut &noParAg, mut &noParRows, mut &noParGave, mut &noParParts, out)
+                           mut &noParAg, mut &noParRows, mut &noParGave, mut &noParParts, ev, out)
 }
 
 fn joinDrainRights(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, jr: &JRun, js: mut &JState,
                    tabs: &[]&lexdb_catalog.Table, rights: &[]int, cx: &Ctx, bud: mut &Budget, cnt: mut &[]Counts,
                    parAg: mut &[]AggSt, parRows: mut &int, parGaveWay: mut &bool,
+                   ev: &fn(mut &lexdb_store.Txn, int, &[]Val, &[]Val): Result[Val, DbErr],
                    out: &fn(mut &lexdb_store.Txn, mut &Batch): Result[bool, DbErr]): Result[Unit, DbErr] {
     for rightAt in rights {
         let jl = &jr.jls[rightAt]
@@ -11828,11 +12032,12 @@ fn joinDrainRights(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, jr: &JRun,
             var at: [][]int = []
             for _ in 0..rightAt { append(mut &at, array(n, -1)) }
             append(mut &at, idx)
-            if len(jl.post) > 0 {
+            if len(jl.post) > 0 || len(jl.evPost) > 0 {
                 let w = gatherAt(jr, &js.cur, &at, n, &jl.preads)
                 var all: []int = withCapacity(n)
                 for r in 0..n { append(mut &all, r) }
-                let k2 = try pick(&jl.post, &w, all)
+                var k2 = if len(jl.post) > 0 { try pick(&jl.post, &w, all) } else { all }
+                if len(jl.evPost) > 0 && len(k2) > 0 { k2 = try pickEvalIds(txn, &jl.evPost, &w, k2, 0, jr.nq, &jr.kinds, ev) }
                 if len(k2) < n { at = compose(&at, &k2) }
             }
             let m = len(at[0])
@@ -11845,9 +12050,9 @@ fn joinDrainRights(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, jr: &JRun,
                     if !(try parAg[0].eat(f, &all2)) { parGaveWay = true; return Ok(false) }
                     parRows += f.n
                     return Ok(true)
-                })
+                }, ev)
             } else {
-                try joinFrom(st, txn, jr, js, tabs, rightAt + 1, at, m, cx, bud, cnt, false, out)
+                try joinFrom(st, txn, jr, js, tabs, rightAt + 1, at, m, cx, bud, cnt, false, out, ev)
             }
             if !okRight { return Ok(Unit{}) }
         }
@@ -11859,6 +12064,7 @@ fn compileScanConds(conds: &[]BX, cols: &[]lexdb_sql.ColDef, kinds: &[]int, cx: 
                     first: int, need: &[]bool, dec: bool): Option[[]BNode] {
     var cn: []BNode = []
     for x in conds {
+        if lexdb_bind.isEvalMark(&x) { continue }
         match condNodeD(&x, cols, kinds, cx, first, need, dec) {
             Some(n) { append(mut &cn, n) }
             None { return None }
@@ -11916,13 +12122,14 @@ fn joinRowsWithAgg(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, top: &lexd
                    tabs: &[]&lexdb_catalog.Table, srcs: &[]Src, vrows: &[][][]Val, cx: &Ctx, dec: bool, kinds: []int, owner: []int, want: []bool, exact: bool,
                    bud: mut &Budget, cnt: mut &[]Counts, ap: &Apply,
                    parAg: mut &[]AggSt, parRows: mut &int, parGaveWay: mut &bool, parParts: mut &[]ParAggState,
+                   ev: &fn(mut &lexdb_store.Txn, int, &[]Val, &[]Val): Result[Val, DbErr],
                    out: &fn(mut &lexdb_store.Txn, mut &Batch): Result[bool, DbErr]): Result[Unit, DbErr] {
     let nq = len(cols)
     var wl: []int = []
     for c in 0..len(want) { if want[c] { append(mut &wl, c) } }
     var jr = JRun{jls: [], kinds: kinds, owner: owner, want: want, wantList: wl, nq: nq, zone: cx.zone.clone(), apAt: -1, apReads: collections.copyOf(&ap.reads), one: ap.one, grow: false, weighted: false}
     let ab0 = collections.copyOf(&jr.want)
-    try joinSetup(st, txn, top, cols, tabs, srcs, vrows, cx, mut &jr, dec, bud, cnt, &ab0)
+    try joinSetup(st, txn, top, cols, tabs, srcs, vrows, cx, mut &jr, dec, bud, cnt, &ab0, ev)
     if ap.level >= 0 {
         // (Q8 R6) its rows asked after its level; no hash cut by a later
         // level's (a row the Apply asks of must not be dropped before it)
@@ -11952,6 +12159,8 @@ fn joinRowsWithAgg(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, top: &lexd
     jr.grow = sc.stops && jr.apAt < 0 && !jr.one
     var width = 1
     var unreached = 0
+    var evScan: []int = []
+    for x in conds { if lexdb_bind.isEvalMark(&x) { append(mut &evScan, lexdb_bind.evalMarkId(&x)) } }
     let cn = match compileScanConds(conds, cols, &jr.kinds, cx, sc.first, &sc.need, dec) {
         Some(xs) { xs }
         None { return Err(batErr()) }
@@ -12012,11 +12221,12 @@ fn joinRowsWithAgg(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, top: &lexd
                     parRows += f.n
                     return Ok(true)
                 }
-                got = if jr.grow && !raw { joinGrow(st, tx, &jr, mut &js, tabs, &cn, idx, exact, cx, bud, cnt, mut &rawKept, mut &width, mut &unreached, agOut) }
-                      else { joinChunk(st, tx, &jr, mut &js, tabs, &cn, idx, raw, exact, cx, bud, cnt, mut &rawKept, agOut) }
+                got = if jr.grow && !raw { joinGrow(st, tx, &jr, mut &js, tabs, &cn, idx, exact, cx, bud, cnt, mut &rawKept, mut &width, mut &unreached, ev, agOut) }
+                      else { joinChunk(st, tx, &jr, mut &js, tabs, &cn, idx, raw, exact, cx, bud, cnt, mut &rawKept, &evScan, sc.first, ev, agOut) }
             } else {
-                got = if jr.grow && !raw { joinGrow(st, tx, &jr, mut &js, tabs, &cn, idx, exact, cx, bud, cnt, mut &rawKept, mut &width, mut &unreached, out) }
-                      else { joinChunk(st, tx, &jr, mut &js, tabs, &cn, idx, raw, exact, cx, bud, cnt, mut &rawKept, out) }
+                let idx2 = if len(evScan) > 0 && !raw { try pickEvalIds(tx, &evScan, &js.cur[0], idx, sc.first, nq, &jr.kinds, ev) } else { idx }
+                got = if jr.grow && !raw { joinGrow(st, tx, &jr, mut &js, tabs, &cn, idx2, exact, cx, bud, cnt, mut &rawKept, mut &width, mut &unreached, ev, out) }
+                      else { joinChunk(st, tx, &jr, mut &js, tabs, &cn, idx2, raw, exact, cx, bud, cnt, mut &rawKept, &evScan, sc.first, ev, out) }
             }
             // (the batch back to the scan, used again)
             b = replace(mut &js.cur[0], lexdb_rows.noRows())
@@ -12025,7 +12235,7 @@ fn joinRowsWithAgg(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, top: &lexd
     }
     cnt[sc.level].joined += rawKept
     if !stopped && !parJoinDone && len(rights) > 0 {
-        try joinDrainRights(st, txn, &jr, mut &js, tabs, &rights, cx, bud, cnt, parAg, parRows, parGaveWay, out)
+        try joinDrainRights(st, txn, &jr, mut &js, tabs, &rights, cx, bud, cnt, parAg, parRows, parGaveWay, ev, out)
     }
     // (a first table that stops early: its rows past the last slice joined
     // not counted, as the row engine does not read them)
@@ -12038,6 +12248,8 @@ fn joinRowsWithAgg(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, top: &lexd
 // expression's error joins it again row by row where exact.
 fn joinChunk(st: &lexdb_store.Store, tx: mut &lexdb_store.Txn, jr: &JRun, js: mut &JState, tabs: &[]&lexdb_catalog.Table, cn: &[]BNode,
              idx: []int, raw: bool, exact: bool, cx: &Ctx, bud: mut &Budget, cnt: mut &[]Counts, rawKept: mut &int,
+             evScan: &[]int, scFirst: int,
+             ev: &fn(mut &lexdb_store.Txn, int, &[]Val, &[]Val): Result[Val, DbErr],
              out: &fn(mut &lexdb_store.Txn, mut &Batch): Result[bool, DbErr]): Result[bool, DbErr] {
 
         js.sk.skip = 0
@@ -12046,22 +12258,26 @@ fn joinChunk(st: &lexdb_store.Store, tx: mut &lexdb_store.Txn, jr: &JRun, js: mu
         if raw {
             // its conditions gave an error on one of its rows: row by row
             for r in 0..js.cur[0].n {
-                let k = try pick(cn, &js.cur[0], [r])
+                var k = try pick(cn, &js.cur[0], [r])
                 if len(k) == 0 { continue }
+                if len(evScan) > 0 {
+                    k = try pickEvalIds(tx, evScan, &js.cur[0], k, scFirst, jr.nq, &jr.kinds, ev)
+                    if len(k) == 0 { continue }
+                }
                 rawKept += 1
                 var at1: [][]int = []
                 append(mut &at1, [r])
-                if !(try joinFrom(st, tx, jr, js, tabs, 1, at1, 1, cx, bud, cnt, true, out)) { return Ok(false) }
+                if !(try joinFrom(st, tx, jr, js, tabs, 1, at1, 1, cx, bud, cnt, true, out, ev)) { return Ok(false) }
             }
             return Ok(true)
         }
         let n = len(idx)
         var at: [][]int = []
         append(mut &at, collections.copyOf(&idx))
-        if !exact { return joinFrom(st, tx, jr, js, tabs, 1, at, n, cx, bud, cnt, jr.one, out) }
+        if !exact { return joinFrom(st, tx, jr, js, tabs, 1, at, n, cx, bud, cnt, jr.one, out, ev) }
         let c0 = collections.copyOf(cnt)
         let h0 = bud.held
-        match joinFrom(st, tx, jr, js, tabs, 1, at, n, cx, bud, cnt, jr.one, out) {
+        match joinFrom(st, tx, jr, js, tabs, 1, at, n, cx, bud, cnt, jr.one, out, ev) {
             Ok(go) { return Ok(go) }
             Err(x) {
                 if isBat(&x) || x.state == "53200" || x.state == "57014" || isSpill(&x) { return Err(x) }
@@ -12075,7 +12291,7 @@ fn joinChunk(st: &lexdb_store.Store, tx: mut &lexdb_store.Txn, jr: &JRun, js: mu
                 js.applied = false
                 var at2: [][]int = []
                 append(mut &at2, idx)
-                return joinFrom(st, tx, jr, js, tabs, 1, at2, n, cx, bud, cnt, true, out)
+                return joinFrom(st, tx, jr, js, tabs, 1, at2, n, cx, bud, cnt, true, out, ev)
             }
         }
 }
@@ -12088,16 +12304,18 @@ fn joinChunk(st: &lexdb_store.Store, tx: mut &lexdb_store.Txn, jr: &JRun, js: mu
 // rows after the slice it stopped in added to unreached.
 fn joinGrow(st: &lexdb_store.Store, tx: mut &lexdb_store.Txn, jr: &JRun, js: mut &JState, tabs: &[]&lexdb_catalog.Table, cn: &[]BNode,
             idx: []int, exact: bool, cx: &Ctx, bud: mut &Budget, cnt: mut &[]Counts, rawKept: mut &int, width: mut &int, unreached: mut &int,
+            ev: &fn(mut &lexdb_store.Txn, int, &[]Val, &[]Val): Result[Val, DbErr],
             out: &fn(mut &lexdb_store.Txn, mut &Batch): Result[bool, DbErr]): Result[bool, DbErr] {
     let n = len(idx)
-    if width >= n { return joinChunk(st, tx, jr, js, tabs, cn, idx, false, exact, cx, bud, cnt, rawKept, out) }
+    let noEv: []int = []
+    if width >= n { return joinChunk(st, tx, jr, js, tabs, cn, idx, false, exact, cx, bud, cnt, rawKept, &noEv, 0, ev, out) }
     var a = 0
     while a < n {
         let b = min(n, a + width)
         var part: []int = withCapacity(b - a)
         for i in a..b { append(mut &part, idx[i]) }
         if width < lexdb_rows.BROWS { width = width * 2 }
-        if !(try joinChunk(st, tx, jr, js, tabs, cn, part, false, exact, cx, bud, cnt, rawKept, out)) {
+        if !(try joinChunk(st, tx, jr, js, tabs, cn, part, false, exact, cx, bud, cnt, rawKept, &noEv, 0, ev, out)) {
             unreached += n - b
             return Ok(false)
         }
@@ -12213,7 +12431,42 @@ pub fn runJEv(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, pg: &Prog, cols
         return sr.finish(txn, bud, give)
     }
     var lim = cap
-    limitOf(&pg.plan, mut &lim)
+    var off = 0
+    limitOffOf(&pg.plan, mut &lim, mut &off)
+    if off > 0 {
+        let limAll = if lim < 0 { -1 } else { lim + off }
+        var skipped = 0
+        var row: []Val = []
+        let noOb = lexdb_rows.noOutBatch()
+        let got = try runJProj(st, txn, pg, projOf2(&pg.plan), cols, tabs, srcs, vrows, cx, limAll, bud, cnt,
+                               fn(tx: mut &lexdb_store.Txn, ob: &lexdb_rows.OutBatch, r: &[]Val): Result[bool, DbErr] {
+            if skipped >= off { return give(tx, ob, r) }
+            if ob.n == 0 {
+                skipped += 1
+                return Ok(true)
+            }
+            if skipped + ob.n <= off {
+                skipped += ob.n
+                return Ok(true)
+            }
+            let start = off - skipped
+            skipped = off
+            for j in start..ob.n {
+                obRow(ob, j, mut &row)
+                if !(try give(tx, &noOb, &row)) { return Ok(false) }
+            }
+            return Ok(true)
+        },
+                               fn(tx: mut &lexdb_store.Txn, row2: &[]Val, rows: mut &[][]Val): Result[bool, DbErr] {
+            return askEv(tx, -1, row2, &noAggs, rows)
+        },
+                               fn(tx: mut &lexdb_store.Txn, id: int, row2: &[]Val, aggs: &[]Val): Result[Val, DbErr] {
+            var tmp: [][]Val = []
+            let _ = try askEv(tx, id, row2, aggs, mut &tmp)
+            return Ok(if len(tmp) > 0 && len(tmp[0]) > 0 { replace(mut &tmp[0][0], Val.Null) } else { Val.Null })
+        })
+        return Ok(max(0, got - off))
+    }
     return runJProj(st, txn, pg, projOf2(&pg.plan), cols, tabs, srcs, vrows, cx, lim, bud, cnt, give,
                     fn(tx: mut &lexdb_store.Txn, row: &[]Val, rows: mut &[][]Val): Result[bool, DbErr] {
         return askEv(tx, -1, row, &noAggs, rows)
@@ -12296,7 +12549,7 @@ fn runJProj(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, pg: &Prog, pr: &l
             let noOb = lexdb_rows.noOutBatch()
             let noAggs: []Val = []
             var evRow: []Val = if evOut { array(nq, Val.Null) } else { [] }
-            try joinRows(st, txn, top, cols, tabs, srcs, vrows, cx, false, kinds, owner, want, true, bud, cnt, &ap,
+            try joinRows(st, txn, top, cols, tabs, srcs, vrows, cx, false, kinds, owner, want, true, bud, cnt, &ap, ev,
                          fn(tx: mut &lexdb_store.Txn, f: mut &Batch): Result[bool, DbErr] {
                 if askOf(f, nq) {
                     try askRows(tx, f, nq, &ks, &ap.reads, ask)
@@ -12363,6 +12616,18 @@ fn projOf2(p: &lexdb_plan.PPlan): &lexdb_plan.PPlan {
         lexdb_plan.PPlan.Limit(i, _, _, _) { return projOf2(&i) }
         lexdb_plan.PPlan.Sort(i, _, _) { return projOf2(&i) }
         else { return p }
+    }
+}
+
+fn limitOffOf(p: &lexdb_plan.PPlan, lim: mut &int, off: mut &int) {
+    match p {
+        lexdb_plan.PPlan.Limit(i, _, n, o) {
+            if n >= 0 && (lim < 0 || n < lim) { lim = n }
+            if o > 0 { off += o }
+            limitOffOf(&i, lim, off)
+        }
+        lexdb_plan.PPlan.Sort(i, _, _) { limitOffOf(&i, lim, off) }
+        else {}
     }
 }
 
@@ -13163,7 +13428,7 @@ fn joinRowsCount(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, top: &lexdb_
     if sumQCol >= 0 && sumQCol < nq { want[sumQCol] = true; append(mut &wantList, sumQCol) }
     var jr = JRun{jls: [], kinds: kinds, owner: owner, want: want, wantList: wantList, nq: nq, zone: cx.zone.clone(), apAt: -1, apReads: [], one: false, grow: false, weighted: true}
     let ab0: []bool = array(nq, false)
-    try joinSetup(st, txn, top, cols, tabs, srcs, vrows, cx, mut &jr, false, bud, cnt, &ab0)
+    try joinSetup(st, txn, top, cols, tabs, srcs, vrows, cx, mut &jr, false, bud, cnt, &ab0, noEval)
     // Only use weighted fast path when all levels are clean (no RIGHT/FULL, cross, resCol, na, APPLY) and at least one level is countOnly
     var anyCountOnly = false
     for x in 1..len(jr.jls) {
@@ -13227,6 +13492,25 @@ fn joinRowsCount(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, top: &lexdb_
     })
     finishJoinScanCounts(&jr, sc.level, &rc, false, 0, cnt)
     return Ok(Some(total))
+}
+
+fn planHasEval(p: &lexdb_plan.PPlan): bool {
+    match p {
+        lexdb_plan.PPlan.Join(i, j) {
+            if planHasEval(&i) { return true }
+            for x in j.keys { if lexdb_bind.isEvalMark(&x) { return true } }
+            for x in j.build { if lexdb_bind.isEvalMark(&x) { return true } }
+            for x in j.conds { if lexdb_bind.isEvalMark(&x) { return true } }
+            for x in j.post { if lexdb_bind.isEvalMark(&x) { return true } }
+            for b in j.rng { if lexdb_bind.isEvalMark(&b.val) { return true } }
+            return false
+        }
+        lexdb_plan.PPlan.Filter(i, cs) {
+            for x in cs { if lexdb_bind.isEvalMark(&x) { return true } }
+            return planHasEval(&i)
+        }
+        else { return false }
+    }
 }
 
 fn aggJoinCountSum(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, top: &lexdb_plan.PPlan, a: &lexdb_plan.PAgg,
@@ -13314,7 +13598,7 @@ fn aggJoinScalar(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, top: &lexdb_
     let allStar = len(a.calls) == 1 && a.calls[0].star && a.calls[0].filter.isNone() && len(a.sets) == 0
     var rg = RowGroups{row: array(nq, Val.Null), ht: lexdb_ht.newTwoLevelArena(false), firsts: [], accs: [], starCnt: [], allStar: allStar, specs: callSpecs(a), added: 0, kb: "", sets: []}
     let ks = collections.copyOf(&kinds)
-    try joinRows(st, txn, top, cols, tabs, srcs, vrows, cx, false, kinds, owner, collections.copyOf(&want), false, bud, cnt, ap,
+    try joinRows(st, txn, top, cols, tabs, srcs, vrows, cx, false, kinds, owner, collections.copyOf(&want), false, bud, cnt, ap, ev,
                  fn(tx: mut &lexdb_store.Txn, f: mut &Batch): Result[bool, DbErr] {
         if askOf(f, nq) { try askRows(tx, f, nq, &ks, &ap.reads, ask); return Ok(true) }
         for r in 0..f.n {
@@ -13345,7 +13629,7 @@ fn aggJoin(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, top0: &lexdb_plan.
     var sumQCol = -1
     var sumCallIdx = -1
     var cntCallIdx = -1
-    if checkCountSum(a, &ap, top, tabs, vrows, nq, mut &sumQCol, mut &sumCallIdx, mut &cntCallIdx) {
+    if !planHasEval(top) && checkCountSum(a, &ap, top, tabs, vrows, nq, mut &sumQCol, mut &sumCallIdx, mut &cntCallIdx) {
         if try aggJoinCountSum(st, txn, top, a, cols, tabs, srcs, vrows, cx, bud, cnt, sumQCol, sumCallIdx, cntCallIdx, give) {
             return Ok(0)
         }
@@ -13372,12 +13656,12 @@ fn aggJoin(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, top0: &lexdb_plan.
             var parAgs = replace(mut &ag.ags, [])
             var parRows = ag.rows
             r = joinRowsWithAgg(st, txn, top, cols, tabs, srcs, vrows, cx, dec, kinds, owner, want, false, bud, cnt, &ap,
-                                mut &parAgs, mut &parRows, mut &gaveWay, mut &parParts,
+                                mut &parAgs, mut &parRows, mut &gaveWay, mut &parParts, ev,
                                 fn(tx: mut &lexdb_store.Txn, f: mut &Batch): Result[bool, DbErr] { return Ok(true) })
             ag.ags = parAgs
             ag.rows = parRows
         } else {
-            r = joinRows(st, txn, top, cols, tabs, srcs, vrows, cx, dec, kinds, owner, want, false, bud, cnt, &ap,
+            r = joinRows(st, txn, top, cols, tabs, srcs, vrows, cx, dec, kinds, owner, want, false, bud, cnt, &ap, ev,
                          fn(tx: mut &lexdb_store.Txn, f: mut &Batch): Result[bool, DbErr] {
                 if askOf(f, nq) { try askRows(tx, f, nq, &ks0, &ap.reads, ask); return Ok(true) }
                 var all: []int = withCapacity(f.n)
@@ -14508,6 +14792,18 @@ pub fn runLevels(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, pg: &Prog, c
                  srcs: &[]Src, vrows: &[][][]Val, cx: &Ctx, bud: mut &Budget, cnt: mut &[]Counts,
                  each: &fn(mut &lexdb_store.Txn, &[]Val): Result[bool, DbErr],
                  ask: &fn(mut &lexdb_store.Txn, &[]Val, mut &[][]Val): Result[bool, DbErr]): Result[Unit, DbErr] {
+    let noAggs: []Val = []
+    return runLevelsEv(st, txn, pg, cols, tabs, srcs, vrows, cx, bud, cnt, each,
+                       fn(tx: mut &lexdb_store.Txn, id: int, row: &[]Val, aggs: &[]Val, rows: mut &[][]Val): Result[bool, DbErr] {
+        if id < 0 { return ask(tx, row, rows) }
+        return Err(e("XX000", "eval callback not provided"))
+    })
+}
+
+pub fn runLevelsEv(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, pg: &Prog, cols: &[]lexdb_sql.ColDef, tabs: &[]&lexdb_catalog.Table,
+                   srcs: &[]Src, vrows: &[][][]Val, cx: &Ctx, bud: mut &Budget, cnt: mut &[]Counts,
+                   each: &fn(mut &lexdb_store.Txn, &[]Val): Result[bool, DbErr],
+                   askEv: &fn(mut &lexdb_store.Txn, int, &[]Val, &[]Val, mut &[][]Val): Result[bool, DbErr]): Result[Unit, DbErr] {
     runs += 1
     joinRuns += 1
     batchRuns += 1
@@ -14516,7 +14812,7 @@ pub fn runLevels(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, pg: &Prog, c
     let nq = len(cols)
     var kinds: []int = []
     var owner: []int = []
-    kindsFor(&pg.plan, tabs, vrows, nq, false, mut &kinds, mut &owner)
+    kindsFor(joinsIn(&pg.plan), tabs, vrows, nq, false, mut &kinds, mut &owner)
     var want: []bool = array(nq, false)
     decoded(joinsIn(&pg.plan), mut &want)
     let ap = applyIn(&pg.plan)
@@ -14524,12 +14820,20 @@ pub fn runLevels(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, pg: &Prog, c
     var wl: []int = []
     for c in 0..nq { if want[c] { append(mut &wl, c) } }
     let ks = collections.copyOf(&kinds)
+    let noAggs: []Val = []
     var row: []Val = array(nq, Val.Null)
     var bad: []DbErr = []
     try joinRows(st, txn, joinsIn(&pg.plan), cols, tabs, srcs, vrows, cx, false, kinds, owner, want, true, bud, cnt, &ap,
+                 fn(tx: mut &lexdb_store.Txn, id: int, r2: &[]Val, aggs: &[]Val): Result[Val, DbErr] {
+        var tmp: [][]Val = []
+        let _ = try askEv(tx, id, r2, aggs, mut &tmp)
+        return Ok(if len(tmp) > 0 && len(tmp[0]) > 0 { replace(mut &tmp[0][0], Val.Null) } else { Val.Null })
+    },
                  fn(tx: mut &lexdb_store.Txn, f: mut &Batch): Result[bool, DbErr] {
         if askOf(f, nq) {
-            try askRows(tx, f, nq, &ks, &ap.reads, ask)
+            try askRows(tx, f, nq, &ks, &ap.reads, fn(tx2: mut &lexdb_store.Txn, r2: &[]Val, rows: mut &[][]Val): Result[bool, DbErr] {
+                return askEv(tx2, -1, r2, &noAggs, rows)
+            })
             return Ok(true)
         }
         for r in 0..f.n {
@@ -14756,11 +15060,12 @@ fn joinOps(p: &lexdb_plan.PPlan, cols: &[]lexdb_sql.ColDef, avail: mut &[]bool):
 // level, as the row engine counts them.
 fn applyFrom(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, jr: &JRun, js: mut &JState, tabs: &[]&lexdb_catalog.Table, j: int,
              at: &[][]int, n: int, cx: &Ctx, bud: mut &Budget, cnt: mut &[]Counts, one: bool,
-             out: &fn(mut &lexdb_store.Txn, mut &Batch): Result[bool, DbErr]): Result[bool, DbErr] {
+             out: &fn(mut &lexdb_store.Txn, mut &Batch): Result[bool, DbErr],
+             ev: &fn(mut &lexdb_store.Txn, int, &[]Val, &[]Val): Result[Val, DbErr]): Result[bool, DbErr] {
     if one && n > 1 {
         for r in 0..n {
             let one1: []int = [r]
-            if !(try applyFrom(st, txn, jr, js, tabs, j, compose(at, &one1), 1, cx, bud, cnt, one, out)) { return Ok(false) }
+            if !(try applyFrom(st, txn, jr, js, tabs, j, compose(at, &one1), 1, cx, bud, cnt, one, out, ev)) { return Ok(false) }
         }
         return Ok(true)
     }
@@ -14776,7 +15081,7 @@ fn applyFrom(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, jr: &JRun, js: m
     if len(keep) == 0 { return Ok(true) }
     let at2 = compose(at, &keep)
     js.applied = true
-    let r = joinFrom(st, txn, jr, js, tabs, j, &at2, len(keep), cx, bud, cnt, one, out)
+    let r = joinFrom(st, txn, jr, js, tabs, j, &at2, len(keep), cx, bud, cnt, one, out, ev)
     js.applied = false
     return r
 }
@@ -16369,7 +16674,8 @@ fn latSetup(t: &lexdb_catalog.Table, j: &lexdb_plan.PJoin, jl: mut &JL, jr: &JRu
 // their subquery's rows, those joined on from j as a hash's candidates.
 fn latFrom(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, jr: &JRun, js: mut &JState, tabs: &[]&lexdb_catalog.Table, j: int,
            at: &[][]int, n: int, cx: &Ctx, bud: mut &Budget, cnt: mut &[]Counts, one: bool,
-           out: &fn(mut &lexdb_store.Txn, mut &Batch): Result[bool, DbErr]): Result[bool, DbErr] {
+           out: &fn(mut &lexdb_store.Txn, mut &Batch): Result[bool, DbErr],
+           ev: &fn(mut &lexdb_store.Txn, int, &[]Val, &[]Val): Result[Val, DbErr]): Result[bool, DbErr] {
     let jl = &jr.jls[j]
     let lv = jl.level
     let nq = jr.nq
@@ -16413,15 +16719,15 @@ fn latFrom(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, jr: &JRun, js: mut
     let held = m * jl.perRow
     bud.held += held
     if one {
-        let go = tailOne(st, txn, jr, js, tabs, j, at, &pj, &pi, cx, bud, cnt, out)
+        let go = tailOne(st, txn, jr, js, tabs, j, at, &pj, &pi, cx, bud, cnt, out, ev)
         bud.held -= held
         return go
     }
-    let next = joinTail(jr, js, j, at, n, &pj, pi, bud, cnt)
+    let next = joinTail(txn, jr, js, j, at, n, &pj, pi, bud, cnt, ev)
     if next.isErr() { bud.held -= held }
     let at2 = try next
     let n2 = len(at2[0])
-    let go = joinFrom(st, txn, jr, js, tabs, j + 1, at2, n2, cx, bud, cnt, false, out)
+    let go = joinFrom(st, txn, jr, js, tabs, j + 1, at2, n2, cx, bud, cnt, false, out, ev)
     bud.held -= held
     return go
 }
