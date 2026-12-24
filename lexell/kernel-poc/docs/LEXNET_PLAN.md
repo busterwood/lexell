@@ -190,6 +190,22 @@ route, so it tests the code generation that ships.
 | 3-node cluster | Rootless QEMU cluster and L2 switch, inside a test file | S7: a command that keeps it running |
 | Host to VIP | Only per-VM `hostfwd` | S7: a host-side forwarder that skips dead nodes; plain TCP needs S8 |
 
+S7 as built, `scripts/lexplex-dev`: a QEMU process without a machine joins user-mode
+networking to the switch. It is the nodes' gateway (10.42.0.1), so they also reach the
+internet, and the host's way in, whichever nodes run. Two host ports lead to any node
+that answers `/health`. `lexctl` on the host gets the nodes' forwarded addresses in
+`$LEX_NODE_MAP`. Starting takes about 8 s.
+
+S8 as built: `ingress_port: N` in `lex.yaml` opens TCP port N on every node, if the
+team's grant lists it (`allowed_ingress_ports`), and `lexplex` relays it to the VIP. One
+service per port; 9440-9449 and 5140 are refused. `expose_ingress: true` is separate and
+is for the HTTP proxy only. The relay tries again when a replica refuses, so a crashed
+one does not matter there. The service sees the node's address, not the client's. At most
+1,024 relayed connections per node.
+
+Found with it: LexPlex does not start a service again after its node has restarted, or
+elsewhere while the node is down (except an active/standby pair). It must be redeployed.
+
 Limits:
 
 - The simulator runs `net.lxl` and `netpol.lxl`, not system calls or cross-core
@@ -288,8 +304,8 @@ Each slice is a commit that passes the listed gates.
 | S4 (done) Socket side table and private loopback: D7, D11 | `net.lxl`, `syscall_net.lxl`, `tcb.lxl`, `proc.lxl`, `fdops.lxl`, `netpol.lxl`, `user/lexplex_dns.lxl`, `tests/test_languages.py` | Two tenants on one port; tenant cannot reach a host listener; 600 sockets with 0 leaked frames; simulator cases + loopback benchmark held |
 | S5 (done) Service slots and `allow_from` | `tcb.lxl`, `syscall.lxl`, `netpol.lxl`, `net.lxl`, `vippub.lxl`, `user/lexplex_{conf,api,runtime}.lxl`, `cmd/lexctl.lxl` | Service A allowed, B in the same team refused, on one node and across nodes; also after a rollback (gate 62a); a tenant without a slot is refused |
 | S6 (done) Same-node generation check, replica choice: D9 | `net.lxl`, `netpol.lxl`, `syscall_net.lxl`, `syscall.lxl`, `proc.lxl`, `user/lexplex{,_api,_conf,_runtime}.lxl` | Three replicas each get a share; stale generation refused locally |
-| S7 Developer cluster and ingress (4.6) | `scripts/lexplex-dev` (new), switch moved out of `test_lexplex_3node.py` | One command starts 3 nodes without root; host `curl` reaches a VIP (`psql` after S8); killing a node leaves new connections working |
-| S8 L4 ingress | `user/lexplex_ingress.lxl`, `net.lxl`, `netpol.lxl` | An external TCP client reaches an exposed VIP; an unexposed port is closed |
+| S7 (done) Developer cluster and ingress (4.6) | `scripts/lexplex-dev` (new), switch moved out of `test_lexplex_3node.py` | One command starts 3 nodes without root; host `curl` reaches a VIP (`psql` after S8); killing a node leaves new connections working |
+| S8 (done) L4 ingress | `user/lexplex_ingress.lxl`, `user/lexplex_api.lxl`, `cmd/lexctl.lxl` | An external TCP client reaches an exposed VIP; an unexposed port is closed |
 | S9 External classes: compiler, lookup, both directions (4.7) | `user/lexnet_zones.lxl` (new), `netpol.lxl`, `syscall_net.lxl`, `net.lxl`, `cmd/lexctl.lxl` | Simulator cases of 4.7; 200,000 ranges loaded; connect cost before and after |
 
 S1 is on `main`. Everything later stays on the branch (section 7).

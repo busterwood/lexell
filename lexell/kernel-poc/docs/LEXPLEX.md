@@ -147,6 +147,11 @@ Instead of installing separate metrics exporters, log shippers, and security age
 ## Try it yourself
 
 ```bash
+# A 3-node cluster on your own machine (Linux with KVM, no root), with a demo web
+# service and database that you can reach with curl and psql
+lexell/kernel-poc/scripts/lexplex-dev start
+lexell/kernel-poc/scripts/lexplex-dev demo
+
 # Run all 12 live multi-VM LexPlex cluster tests + 1,000-run Raft fuzz (Gates 47–52, 56–57, 59, 61–62)
 python3 lexell/kernel-poc/tests/test_lexplex_3node.py
 

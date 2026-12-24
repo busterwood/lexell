@@ -1,5 +1,8 @@
-// lexplex_ingress.lxl -- North-South LexIngress L4 WLM-weighted TCP router (port 9443)
+// lexplex_ingress.lxl -- the ways in from outside the cluster, open on every node:
+// the HTTP proxy on port 9443 (services with exposeIngress), and a plain TCP relay on
+// each port that a service names as its ingressPort.
 
+import "collections"
 import "task"
 import "net"
 import "io"
@@ -242,4 +245,175 @@ pub fn ingressListenTask(arg: IngressListenArg): int {
         }
     })
     return 0
+}
+
+// ---- plain TCP
+
+const L4_MAX_CONNS: int = 1024
+
+pub type L4Arg = record {
+    pub port: int
+    pub stopFlag: task.Shared[conf.StopBox]
+    pub rt: task.Shared[rt.RuntimeState]
+}
+
+type L4ConnArg = record {
+    c: net.Conn
+    vip: str
+    stopFlag: task.Shared[conf.StopBox]
+    rt: task.Shared[rt.RuntimeState]
+}
+
+type L4Pump = record {
+    from: net.ReadHalf
+    to: net.WriteHalf
+    fds: []int                  // the sockets of both sides
+}
+
+// The virtual address behind an ingress port, "" for a port no service has. If two
+// ever name the same port, every node must pick the same one: the older.
+fn l4Target(rtSt: &task.Shared[rt.RuntimeState], port: int): str {
+    var best = 0
+    var vip = ""
+    rtSt.with(fn(r: mut &rt.RuntimeState) {
+        for ve in &r.vipRoutes {
+            if ve.ingressPort != port || (best > 0 && ve.serviceId >= best) { continue }
+            best = ve.serviceId
+            vip = conf.formatIpv4U32(ve.vipIp) + ":" + int(ve.vipPort).toStr()
+        }
+    })
+    return vip
+}
+
+// Opens the ports that the routes name. Each closes itself when its service is gone.
+pub fn l4IngressTask(arg: L4Arg): int {
+    let L4Arg{port: _, stopFlag: stopFlag, rt: rtSt} = move(arg)
+    task.scope(fn(s: mut &task.Scope) {
+        while !conf.isStopping(&stopFlag) {
+            var open: []int = []
+            rtSt.with(fn(r: mut &rt.RuntimeState) {
+                for ve in &r.vipRoutes {
+                    if ve.ingressPort <= 0 || collections.contains(&r.l4Ports, &ve.ingressPort) { continue }
+                    append(mut &r.l4Ports, ve.ingressPort)
+                    append(mut &open, ve.ingressPort)
+                }
+            })
+            for p in open {
+                s.spawn(l4ListenTask, L4Arg{port: p, stopFlag: stopFlag.share(), rt: rtSt.share()})
+            }
+            let _sl = task.sleep(100)
+        }
+        // Their relays wait for data without a time limit.
+        rtSt.with(fn(r: mut &rt.RuntimeState) {
+            for fd in &r.l4Fds { let _ = conf.sysCall(48, fd, 2, 0, 0, 0) }
+        })
+    })
+    return 0
+}
+
+fn l4ListenTask(arg: L4Arg): int {
+    let L4Arg{port: port, stopFlag: stopFlag, rt: rtSt} = move(arg)
+    var said = false
+    task.scope(fn(s: mut &task.Scope) {
+        while !conf.isStopping(&stopFlag) && len(l4Target(&rtSt, port)) > 0 {
+            match net.listen(&("0.0.0.0:" + port.toStr())) {
+                Ok(ln) { l4Accept(s, &ln, port, &stopFlag, &rtSt); break }
+                Err(e) {
+                    if !said { eprintln("[lexplex] ingress port " + port.toStr() + ": " + e.toStr()) }
+                    said = true
+                    let _sl = task.sleep(250)
+                }
+            }
+        }
+        // From here on the port can be opened again; connections in progress go on.
+        rtSt.with(fn(r: mut &rt.RuntimeState) { without(mut &r.l4Ports, port) })
+    })
+    return 0
+}
+
+fn l4Accept(s: mut &task.Scope, ln: &net.Listener, port: int, stopFlag: &task.Shared[conf.StopBox], rtSt: &task.Shared[rt.RuntimeState]) {
+    while !conf.isStopping(stopFlag) {
+        let vip = l4Target(rtSt, port)
+        if len(vip) == 0 { return }
+        match task.within(150, fn(): Result[net.Conn, io.IoError] { return ln.accept() }) {
+            Ok(c) { s.spawn(l4Relay, L4ConnArg{c: c, vip: vip, stopFlag: stopFlag.share(), rt: rtSt.share()}) }
+            Err(_) {}
+        }
+    }
+}
+
+fn without(xs: mut &[]int, x: int) {
+    var i = 0
+    while i < len(xs) {
+        if xs[i] == x {
+            let last = pop(xs)
+            if i < len(xs) { xs[i] = last }
+        } else { i += 1 }
+    }
+}
+
+fn l4Relay(arg: L4ConnArg): int {
+    let L4ConnArg{c: c, vip: vip, stopFlag: stopFlag, rt: rtSt} = move(arg)
+    // Each attempt may choose another replica, so one that has crashed does not matter.
+    var up: []net.Conn = []
+    for _ in 0..4 {
+        match net.connectFor(&vip, 1500) {
+            Ok(b) { append(mut &up, b); break }
+            Err(_) {}
+        }
+    }
+    if len(up) == 0 { return 0 }
+    let b = pop(mut &up)
+    let _n1 = c.setNoDelay(true)
+    let _n2 = b.setNoDelay(true)
+    let _ka = c.setKeepAlive(true, 60, 15, 4) // a client that vanished must not hold a slot
+    let cFd = c.fd()
+    let bFd = b.fd()
+    var room = false
+    rtSt.with(fn(r: mut &rt.RuntimeState) {
+        if len(r.l4Fds) >= 2 * L4_MAX_CONNS { return }
+        room = true
+        append(mut &r.l4Fds, cFd)
+        append(mut &r.l4Fds, bFd)
+    })
+    if !room { return 0 }
+    // Both sockets stay open until they are off the list: a number is reused at once.
+    var ended: []L4Pump = []
+    if !conf.isStopping(&stopFlag) {
+        let net.Halves{read: cr, write: cw} = c.split()
+        let net.Halves{read: br, write: bw} = b.split()
+        var pumps = [L4Pump{from: cr, to: bw, fds: [cFd, bFd]}, L4Pump{from: br, to: cw, fds: [cFd, bFd]}]
+        task.scope(fn(s: mut &task.Scope) {
+            let f1 = s.start(l4Pump, pop(mut &pumps))
+            let f2 = s.start(l4Pump, pop(mut &pumps))
+            match f1.wait() { Ok(p) { append(mut &ended, p) } Err(_) {} }
+            match f2.wait() { Ok(p) { append(mut &ended, p) } Err(_) {} }
+        })
+    }
+    rtSt.with(fn(r: mut &rt.RuntimeState) {
+        without(mut &r.l4Fds, cFd)
+        without(mut &r.l4Fds, bFd)
+    })
+    return len(ended)
+}
+
+// Copies one direction to its end, and passes that end on. Returns its sockets open.
+fn l4Pump(p: L4Pump): L4Pump {
+    var buf = array(16384, byte(0))
+    var broken = false
+    while !broken {
+        match p.from.read(mut &buf) {
+            Ok(n) {
+                if n == 0 { break }
+                broken = p.to.write(&buf[0..n]).isErr()
+            }
+            Err(_) { broken = true }
+        }
+    }
+    if broken {
+        for fd in &p.fds { let _ = conf.sysCall(48, fd, 2, 0, 0, 0) }
+    } else {
+        let _cw = p.to.closeWrite()
+    }
+    return p
 }

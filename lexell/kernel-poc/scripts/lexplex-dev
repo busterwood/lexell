@@ -1,0 +1,459 @@
+#!/usr/bin/env python3
+"""A 3-node LexPlex cluster on this machine, in QEMU, without root.
+
+  lexplex-dev start            build, boot, and set up the team "dev"
+  lexplex-dev demo             deploy a small web service and a LexDB database
+  lexplex-dev ctl <args...>    run lexctl against the cluster
+  lexplex-dev status           nodes and addresses
+  lexplex-dev kill <node>      stop a node at once, as a power cut would
+  lexplex-dev boot <node>      start it again, with its disk as it was
+  lexplex-dev logs <node>      its console
+  lexplex-dev stop [--wipe]    stop everything; --wipe also deletes disks and keys
+
+Four ports on 127.0.0.1 go to any node that is alive: the API, the HTTP ingress, and
+ports 5432 and 8080 of the cluster, for services that set "ingress_port" to one of
+those. A connection to a node that dies is lost; the next one goes to another node.
+
+--dir (or $LEXPLEX_DEV_DIR) is where the cluster lives, --port the first of the four
+ports. With different ones, several clusters can run side by side.
+"""
+from __future__ import annotations
+
+import argparse
+import ctypes
+import http.client
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+
+SCRIPT = Path(__file__).resolve()
+KPOC = SCRIPT.parent.parent
+sys.path.insert(0, str(KPOC / "tests"))
+import test_kvm_e2e as e2e  # noqa: E402
+import lexplex_net as lnet  # noqa: E402
+
+NODES = 3
+API, INGRESS = 9442, 9443
+TCP_PORTS = [5432, 8080]  # cluster ports for ingress_port
+PORTS = [API, INGRESS, *TCP_PORTS]  # on the host: --port and the ones after it
+GATEWAY = "10.42.0.1"
+IPS = [f"10.42.0.{11 + i}" for i in range(NODES)]
+DISK_BYTES = 256 * 1024 * 1024
+
+
+def die(msg: str) -> None:
+    sys.exit(f"lexplex-dev: {msg}")
+
+
+# ---- files -------------------------------------------------------------------
+
+def build(d: Path) -> None:
+    kernel = d / "kernel" / "iso_root" / "boot"
+    print("building ...", flush=True)
+    e2e.run_checked(["bash", str(KPOC / "scripts" / "build_and_run_qemu.sh"), "--link-only"],
+                    env={"BUILD_DIR": str(d / "kernel")})
+    b = d / "bin"
+    b.mkdir(exist_ok=True)
+    srcs = list((KPOC / "user").glob("*.lxl")) + list((e2e.REPO_ROOT / "lexell" / "lib").glob("*.lxl")) \
+        + list((e2e.REPO_ROOT / "lexell" / "cmd").glob("lex*.lxl")) + [e2e.LXLC]
+    e2e._compile_cached_lxl_bin(KPOC / "user" / "lexplex.lxl", "lexplex", b / "lexplex", srcs)
+    e2e._compile_cached_lxl_bin(e2e.REPO_ROOT / "lexell" / "cmd" / "lexctl.lxl", "lexctl", b / "lexctl", srcs)
+    e2e._compile_cached_lxl_bin(e2e.REPO_ROOT / "lexell" / "cmd" / "lexdb.lxl", "lexdb", b / "lexdb", srcs)
+    for out, src in [("lexfsd.elf", "lexfsd.c"), ("gate47_init.elf", "gate47_init.c"), ("dev_web", "dev_web.c")]:
+        e2e.run_checked([e2e.MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", "-Werror",
+                         str(KPOC / "userspace" / src), "-o", str(b / out)])
+    keys = d / "keys"
+    if not (keys / "node0.conf").exists():
+        e2e.run_checked([str(b / "lexctl"), "admin", "keygen", "--nodes", str(NODES),
+                         "--base-ip", IPS[0], "--out", str(keys)])
+        e2e.run_checked([str(b / "lexctl"), "admin", "keygen", "--team", "dev", "--out", str(keys)])
+    libs = e2e.collect_host_ldd_libs([b / "lexplex"])
+    for i in range(NODES):
+        nd = d / f"node{i}"
+        boot = nd / "iso_root" / "boot"
+        boot.mkdir(parents=True, exist_ok=True)
+        for f in (kernel / "kernel.elf", b / "lexfsd.elf", b / "gate47_init.elf"):
+            shutil.copy2(f, boot / f.name)
+        with tarfile.open(boot / "initrd.tar", "w", format=tarfile.USTAR_FORMAT) as tf:
+            def add(name: str, data: bytes, mode: int = 0o644) -> None:
+                e2e.add_tar_bytes(tf, name, data, mode)
+            add("bin/lexplex", (b / "lexplex").read_bytes(), 0o755)
+            add("etc/lexplex-dev", b"1\n")
+            add("etc/lexplex.conf", (keys / f"node{i}.conf").read_bytes())
+            add("run/secrets/operator_root.pub", (keys / "operator_root.pub").read_bytes())
+            add("run/secrets/node_seed.key", (keys / f"node{i}_seed.key").read_bytes(), 0o600)
+            add("etc/passwd", b"root:x:0:0:root:/root:/bin/sh\n")
+            add("etc/group", b"root:x:0:\n")
+            for name, real in sorted(libs.items()):
+                if name.endswith("ld-linux-x86-64.so.2"):
+                    add("usr/lib/ld-linux-x86-64.so.2", real.read_bytes(), 0o755)
+                    e2e.add_tar_symlink(tf, "lib64/ld-linux-x86-64.so.2", "../usr/lib/ld-linux-x86-64.so.2")
+                else:
+                    add(name, real.read_bytes(), 0o755)
+        (boot / "limine.conf").write_text(
+            "timeout: 0\n\n/LexellKernel\n    protocol: limine\n    kernel_path: boot():/boot/kernel.elf\n"
+            + "".join(f"    module_path: boot():/boot/{f}\n    module_cmdline: {n}\n" for f, n in
+                      [("lexfsd.elf", "lexfsd"), ("gate47_init.elf", "gate47_init"), ("initrd.tar", "initrd")]))
+        e2e.build_limine_iso(nd / "iso_root", nd / "boot.iso")
+        lnet.build_config2_iso(nd, i, IPS[i])
+        disk = nd / "disk.img"
+        if not disk.exists():
+            with open(disk, "wb") as f:
+                f.truncate(DISK_BYTES)
+            e2e.run_checked(["mke2fs", "-q", "-t", "ext4", "-b", "4096", "-F", "-L", f"lexplex{i}", str(disk)])
+
+
+# ---- the server process: switch, gateway, nodes, forwarders ------------------
+
+def die_with_parent() -> None:
+    ctypes.CDLL(None).prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
+
+
+def free_ports(n: int) -> list[int]:
+    socks = [socket.socket() for _ in range(n)]
+    for s in socks:
+        s.bind(("127.0.0.1", 0))
+    ports = [s.getsockname()[1] for s in socks]
+    for s in socks:
+        s.close()
+    return ports
+
+
+class Server:
+    def __init__(self, d: Path, port: int) -> None:
+        self.d = d
+        self.port = port
+        self.sw = lnet.L2VirtualSwitch()
+        self.procs: list[subprocess.Popen[bytes] | None] = [None] * NODES
+        self.alive = [False] * NODES
+        self.turn = 0
+        p = free_ports(len(PORTS) * NODES)
+        self.fwd = [{g: p.pop() for g in PORTS} for _ in range(NODES)]
+        # A QEMU without a machine joins user-mode networking to the switch. It is the
+        # nodes' gateway, and the host's way in, whichever nodes are running.
+        hostfwd = "".join(f",hostfwd=tcp:127.0.0.1:{hp}-{IPS[i]}:{gp}"
+                          for i in range(NODES) for gp, hp in self.fwd[i].items())
+        self.gw = subprocess.Popen(
+            [e2e.QEMU, "-machine", "none", "-nodefaults", "-display", "none", "-monitor", "none", "-serial", "none",
+             "-netdev", f"user,id=u,net=10.42.0.0/24,host={GATEWAY},dns=10.42.0.3,dhcpstart=10.42.0.200{hostfwd}",
+             "-netdev", f"socket,id=s,connect=127.0.0.1:{self.sw.port}",
+             "-netdev", "hubport,id=a,hubid=0,netdev=u", "-netdev", "hubport,id=b,hubid=0,netdev=s"],
+            stdin=subprocess.DEVNULL, preexec_fn=die_with_parent)
+        for i in range(NODES):
+            self.boot(i)
+
+    def boot(self, i: int) -> None:
+        nd = self.d / f"node{i}"
+        with open(nd / "console.log", "ab") as log:
+            log.write(b"\n=== boot ===\n")
+            log.flush()
+            self.procs[i] = subprocess.Popen(
+                [e2e.QEMU, "-enable-kvm", "-cpu", "host", "-smp", "2", "-m", "512M", "-serial", "stdio",
+                 "-no-reboot", "-display", "none", "-monitor", "none",
+                 "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+                 "-drive", f"file={nd / 'disk.img'},if=none,id=vda,format=raw",
+                 "-device", "virtio-blk-pci,drive=vda,num-queues=2,vectors=3,disable-legacy=on",
+                 "-drive", f"file={nd / f'config2_node{i}.iso'},if=none,id=vdb,format=raw,readonly=on",
+                 "-device", "virtio-blk-pci,drive=vdb,disable-legacy=on",
+                 "-netdev", f"socket,id=n0,connect=127.0.0.1:{self.sw.port}",
+                 "-device", f"virtio-net-pci,netdev=n0,mac={lnet.NODE_MACS[i]},disable-legacy=on",
+                 "-cdrom", str(nd / "boot.iso")],
+                stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, preexec_fn=die_with_parent)
+
+    def running(self, i: int) -> bool:
+        p = self.procs[i]
+        return p is not None and p.poll() is None
+
+    def kill(self, i: int) -> None:
+        p = self.procs[i]
+        if p is not None and p.poll() is None:
+            p.kill()
+            p.wait()
+        self.alive[i] = False
+
+    def watch(self, i: int) -> None:
+        misses = 0
+        while True:
+            ok = False
+            if self.running(i):
+                c = http.client.HTTPConnection("127.0.0.1", self.fwd[i][API], timeout=1.0)
+                try:
+                    c.request("GET", "/health")
+                    ok = c.getresponse().status == 200
+                except (OSError, http.client.HTTPException):
+                    pass
+                finally:
+                    c.close()
+            misses = 0 if ok else misses + 1
+            if ok:
+                self.alive[i] = True
+            elif misses >= 2:
+                self.alive[i] = False
+            time.sleep(0.3)
+
+    def forward(self, gport: int, hport: int, ln: socket.socket) -> None:
+        while True:
+            c, _ = ln.accept()
+            up = [i for i in range(NODES) if self.alive[i] and self.running(i)]
+            if not up:
+                c.close()
+                continue
+            self.turn += 1
+            i = up[self.turn % len(up)]
+            try:
+                b = socket.create_connection(("127.0.0.1", self.fwd[i][gport]), 2)
+            except OSError:
+                c.close()
+                continue
+            b.settimeout(None)
+            left = [2]
+            lock = threading.Lock()
+            for x, y in ((c, b), (b, c)):
+                threading.Thread(target=self.pump, args=(x, y, left, lock), daemon=True).start()
+
+    @staticmethod
+    def pump(src: socket.socket, dst: socket.socket, left: list[int], lock: threading.Lock) -> None:
+        try:
+            while data := src.recv(65536):
+                dst.sendall(data)
+            dst.shutdown(socket.SHUT_WR)
+        except OSError:
+            for s in (src, dst):
+                try:
+                    s.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+        with lock:
+            left[0] -= 1
+            if left[0] == 0:
+                src.close()
+                dst.close()
+
+    def info(self) -> dict:
+        return {"port": self.port, "nodes": [
+            {"id": i, "ip": IPS[i], "running": self.running(i), "answers": self.alive[i],
+             "api": self.fwd[i][API]} for i in range(NODES)]}
+
+    def run(self) -> None:
+        for hport, gport in enumerate(PORTS, self.port):
+            ln = socket.socket()
+            ln.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            ln.bind(("127.0.0.1", hport))
+            ln.listen(128)
+            threading.Thread(target=self.forward, args=(gport, hport, ln), daemon=True).start()
+        for i in range(NODES):
+            threading.Thread(target=self.watch, args=(i,), daemon=True).start()
+        ctl = control_path(self.d)
+        ctl.unlink(missing_ok=True)
+        srv = socket.socket(socket.AF_UNIX)
+        srv.bind(str(ctl))
+        srv.listen(8)
+        # Commands run here, on the main thread: a node dies with the thread that started it.
+        while True:
+            c, _ = srv.accept()
+            with c:
+                c.settimeout(5)
+                try:
+                    req = json.loads(c.recv(4096) or b"{}")
+                    cmd, i = req.get("cmd"), int(req.get("node", 0))
+                    if cmd == "kill":
+                        self.kill(i)
+                    elif cmd == "boot" and not self.running(i):
+                        self.boot(i)
+                    elif cmd == "stop":
+                        self.shut_down()
+                    c.sendall(json.dumps(self.info()).encode())
+                except (OSError, ValueError, IndexError) as e:
+                    print("control:", e, flush=True)
+                    continue
+            if cmd == "stop":
+                break
+
+    def shut_down(self) -> None:
+        for i in range(NODES):
+            self.kill(i)
+        self.gw.kill()
+        control_path(self.d).unlink(missing_ok=True)
+
+
+# ---- client side -------------------------------------------------------------
+
+def control_path(d: Path) -> Path:
+    return d / "control.sock"
+
+
+def ask(d: Path, cmd: str, node: int = 0) -> dict | None:
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(15)
+    try:
+        s.connect(str(control_path(d)))
+        s.sendall(json.dumps({"cmd": cmd, "node": node}).encode())
+        out = b""
+        while chunk := s.recv(65536):
+            out += chunk
+        return json.loads(out)
+    except (FileNotFoundError, ConnectionRefusedError):
+        return None
+    finally:
+        s.close()
+
+
+def need(d: Path, cmd: str = "info", node: int = 0) -> dict:
+    info = ask(d, cmd, node)
+    if info is None:
+        die("the cluster is not running; use: lexplex-dev start")
+    return info
+
+
+def wait_for(what: str, seconds: float, test) -> None:
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if test():
+            return
+        time.sleep(0.1)
+    die(f"timed out waiting for {what}; see: lexplex-dev logs <node>")
+
+
+def ctl(d: Path, args: list[str], **kw) -> subprocess.CompletedProcess:
+    info = need(d)
+    up = [n for n in info["nodes"] if n["answers"]] or info["nodes"]
+    env = dict(os.environ,
+               LEX_SERVER=f"{up[0]['ip']}:{API}",
+               LEX_NODE_MAP=",".join(f"{n['id']}={n['ip']}=127.0.0.1:{n['api']}" for n in info["nodes"]),
+               LEX_TEAM="dev", LEX_TEAM_KEY=str(d / "keys" / "dev.key"),
+               LEX_OPERATOR_KEY=str(d / "keys" / "operator_root.key"))
+    return subprocess.run([str(d / "bin" / "lexctl"), *args], env=env, **kw)
+
+
+def show(d: Path) -> None:
+    info = need(d)
+    for n in info["nodes"]:
+        state = "up" if n["answers"] else "starting" if n["running"] else "off"
+        print(f"node {n['id']}  {n['ip']}  {state}")
+    print(f"API      http://127.0.0.1:{info['port']}")
+    print(f"ingress  http://127.0.0.1:{info['port'] + 1}/ingress/<team>/<service>/")
+    for hp, gp in enumerate(TCP_PORTS, info["port"] + 2):
+        print(f"TCP      127.0.0.1:{hp}, port {gp} of the cluster")
+
+
+def start(d: Path, port: int) -> None:
+    if ask(d, "info") is not None:
+        show(d)
+        return
+    for p in range(port, port + len(PORTS)):
+        with socket.socket() as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                s.bind(("127.0.0.1", p))
+            except OSError:
+                die(f"port {p} is in use; choose another with --port")
+    d.mkdir(parents=True, exist_ok=True, mode=0o700)
+    build(d)
+    with open(d / "server.log", "wb") as log:
+        srv = subprocess.Popen([sys.executable, str(SCRIPT), "--dir", str(d), "--port", str(port), "_serve"],
+                               stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+    print("booting ...", flush=True)
+
+    def nodes_up() -> bool:
+        if srv.poll() is not None:
+            die(f"the server process ended; see {d / 'server.log'}")
+        info = ask(d, "info")
+        return info is not None and all(n["answers"] for n in info["nodes"])
+    wait_for("the nodes", 40, nodes_up)
+    grant = d / "keys" / "dev_grant.yaml"
+    grant.write_text("team: dev\nteam_id: 1\npub_key_file: dev.pub\nmax_memory: 512M\nmax_replicas: 16\n"
+                     "max_tasks: 64\nmax_qos: latency-sla\nttl_sec: 31536000\n"
+                     "allowed_ingress_ports: [80, 5432, 8080, 8443]\n")
+    last = [""]
+
+    def granted() -> bool:
+        r = ctl(d, ["admin", "grant", "issue", "-f", str(grant)], capture_output=True, text=True)
+        last[0] = r.stdout + r.stderr
+        return r.returncode == 0
+    try:
+        wait_for("a leader", 20, granted)
+    except SystemExit:
+        print(last[0], file=sys.stderr)
+        raise
+    show(d)
+
+
+def demo(d: Path) -> None:
+    root = d / "rootfs" / "demo"
+    (root / "bin").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(d / "bin" / "dev_web", root / "bin" / "app")
+    y = d / "demo.yaml"
+    y.write_text(f"team: dev\nservice: demo\nrootfs: {root}\nentry: /bin/app\ntarget_node: 2\nreplicas: 3\n"
+                 "port: 8080\ntarget_port: 18080\nmemory: 16M\nexpose_ingress: true\ningress_port: 8080\n")
+    db = d / "rootfs" / "db"
+    (db / "bin").mkdir(parents=True, exist_ok=True)
+    (db / "tmp").mkdir(exist_ok=True)
+    shutil.copy2(d / "bin" / "lexdb", db / "bin" / "lexdb")
+    for name, real in e2e.collect_host_ldd_libs([d / "bin" / "lexdb"]).items():
+        (db / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(real, db / name)
+    ydb = d / "db.yaml"
+    ydb.write_text(f"team: dev\nservice: db\nrootfs: {db}\nentry: /bin/lexdb\ntarget_node: 1\n"
+                   "port: 5432\ntarget_port: 15432\nmemory: 256M\ningress_port: 5432\n"
+                   "args: [/tmp/data, \"0.0.0.0:15432\", --auth, trust, --cache-mb, \"32\"]\n")
+    for f in (y, ydb):
+        if ctl(d, ["up", "-f", str(f)]).returncode != 0:
+            die("deploy failed")
+    p = need(d)["port"]
+    print(f"try: curl http://127.0.0.1:{p + 1}/ingress/dev/demo/")
+    print(f"     curl http://127.0.0.1:{p + 3}/")
+    print(f"     psql -h 127.0.0.1 -p {p + 2} -U dev postgres")
+
+
+def main() -> None:
+    state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--dir", type=Path, default=Path(os.environ.get("LEXPLEX_DEV_DIR") or state / "lexplex-dev"))
+    ap.add_argument("--port", type=int, default=9442)
+    ap.add_argument("cmd", choices=["start", "demo", "ctl", "status", "kill", "boot", "logs", "stop", "_serve"],
+                    metavar="command")
+    ap.add_argument("args", nargs=argparse.REMAINDER)
+    a = ap.parse_args()
+    d = a.dir.resolve()
+    if len(str(control_path(d))) > 100:
+        die("--dir is too long a path for a Unix socket")
+
+    def node() -> int:
+        if len(a.args) != 1 or a.args[0] not in [str(i) for i in range(NODES)]:
+            die(f"{a.cmd} needs a node number, 0 to {NODES - 1}")
+        return int(a.args[0])
+    if a.cmd == "_serve":
+        Server(d, a.port).run()
+    elif a.cmd == "start":
+        start(d, a.port)
+    elif a.cmd == "demo":
+        demo(d)
+    elif a.cmd == "ctl":
+        sys.exit(ctl(d, a.args).returncode)
+    elif a.cmd == "status":
+        show(d)
+    elif a.cmd in ("kill", "boot"):
+        need(d, a.cmd, node())
+        show(d)
+    elif a.cmd == "logs":
+        sys.stdout.write((d / f"node{node()}" / "console.log").read_text(errors="replace"))
+    elif a.cmd == "stop":
+        ask(d, "stop")
+        if a.args == ["--wipe"]:
+            # Only what this command made, in case --dir names a folder with other things in it.
+            for n in ["bin", "kernel", "keys", "rootfs", *[f"node{i}" for i in range(NODES)]]:
+                shutil.rmtree(d / n, ignore_errors=True)
+            for n in ["demo.yaml", "db.yaml", "server.log"]:
+                (d / n).unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    main()

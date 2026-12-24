@@ -136,7 +136,9 @@ int main(void) {
     }
 
     pid_t probe_pid = -1;
-    if (strcmp(cfg.hostname, "lexplex-node0") == 0) {
+    /* scripts/lexplex-dev: a cluster to work with, no probe */
+    int is_dev = (stat("/etc/lexplex-dev", &st) == 0);
+    if (!is_dev && strcmp(cfg.hostname, "lexplex-node0") == 0) {
         usleep(150000);
         probe_pid = fork();
         if (probe_pid < 0) return 5;
