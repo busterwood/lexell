@@ -10,7 +10,7 @@
 - **Linux x86-64 ABI calls in table:** `386` (syscall numbers `0–472`; snapshot of Linux `asm/unistd_64.h`).
 - **Supported:** `211` (54.7%) — a matching dispatch arm exists in `kernel/syscall.lxl`.
 - **Not supported:** `175` (45.3%) — no Linux ABI handler.
-- **Lexell-native syscalls:** `24` (listed [below](#lexell-native-syscalls-not-linux-abi); these are not Linux ABI calls).
+- **Lexell-native syscalls:** `25` (listed [below](#lexell-native-syscalls-not-linux-abi); these are not Linux ABI calls).
 - **Linux numbers shadowed by Lexell-native syscalls:** `0`.
 
 ## How to read the map
@@ -18,7 +18,7 @@
 - **Supported** means the number has a dispatch arm in `kernel/syscall.lxl` (`onSyscallTrap`) or a helper it calls. Some supported handlers implement a subset of Linux flags/options; check the handler when a program depends on an unusual option.
 - **Not supported** means there is no Linux ABI handler. Unless the row names a native alternative, there is no automatic fallback: it returns `-ENOSYS` (errno `38`), logs `[core 0] -ENOSYS sysno=<n>` to the serial console, and resumes the task.
 - **Serial logging is suppressed** for `get_mempolicy` (239) and `io_uring_setup` (425); both still return `-ENOSYS`.
-- **Number collisions:** None. Lexell-native syscalls occupy numbers `1450–1481`, completely disjoint from the Linux x86-64 ABI (`0–472`). All unsupported Linux numbers return `-ENOSYS`.
+- **Number collisions:** None. Lexell-native syscalls occupy numbers `1450–1482`, completely disjoint from the Linux x86-64 ABI (`0–472`). All unsupported Linux numbers return `-ENOSYS`.
 - Linux 32-bit `ia32` emulation is not implemented; this map covers the x86-64 ABI (`asm/unistd_64.h`) only. There is no Linux `ebpf`/netlink/netfilter stack; `setsockopt` implements only the socket options used by supported network software.
 
 ## Supported Linux ABI calls (211)
@@ -494,6 +494,7 @@ These numbers are LexellKernel's own ABI, not Linux syscalls. They are dispatche
 | 1478 | `SYS_LEXELL_TTY_INJECT` | Inject a byte into the TTY (used by Ring-3 HID drivers). | — |
 | 1480 | `SYS_LEXELL_SET_SANDBOX` | Irreversibly restrict the task's sandbox mask (NO_SYS_ADMIN / NO_HW / NO_PTRACE). | — |
 | 1481 | `SYS_LEXELL_GET_SANDBOX` | Query the task's active sandbox restriction bitmask. | — |
+| 1482 | `SYS_LEXELL_MESH_WAIT` | For the process that seals traffic between nodes: hand ring slots back and sleep until there is more. | — |
 
 ## Verification
 

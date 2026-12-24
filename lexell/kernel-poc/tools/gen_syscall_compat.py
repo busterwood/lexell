@@ -53,6 +53,7 @@ NATIVE_DESCRIPTIONS = {
     "SYS_LEXELL_TTY_INJECT": "Inject a byte into the TTY (used by Ring-3 HID drivers).",
     "SYS_LEXELL_SET_SANDBOX": "Irreversibly restrict the task's sandbox mask (NO_SYS_ADMIN / NO_HW / NO_PTRACE).",
     "SYS_LEXELL_GET_SANDBOX": "Query the task's active sandbox restriction bitmask.",
+    "SYS_LEXELL_MESH_WAIT": "For the process that seals traffic between nodes: hand ring slots back and sleep until there is more.",
 }
 
 # Additional guidance for unsupported Linux calls. The default behavior for an
