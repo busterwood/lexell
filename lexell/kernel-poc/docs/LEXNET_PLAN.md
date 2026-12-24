@@ -297,9 +297,9 @@ Private loopback (4.4) is the default for tenants with `SVC_ISO_NET` (user,
 2026-12-24). A tenant that reached a host service through `127.0.0.1` must use a
 VIP instead. There is no opt-out flag.
 
-## 8. Open
+Egress (user, 2026-12-24): a service that declares no egress rules keeps open
+access to external addresses. Once it declares any rule, everything unlisted is
+denied (S9).
 
-Egress for a service that declares no egress rules (S9). Recommended: keep it
-open, and deny everything unlisted once a service declares any rule. The request
-says unclassified means deny; applied to every tenant, that would cut off
-existing services that call external APIs until each has a rule.
+S8 and S9 stay on `feat/lexnet` for now (user, 2026-12-24); they are not merged
+to `main` until the user says so.
