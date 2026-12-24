@@ -9,6 +9,9 @@ tenant, must still work, also from a thread that takes a dead tenant thread's sl
 A tenant that exits while its threads wait on refused calls must get nothing through.
 A service fenced with SVC_ISO_NET may bind only its own port, also on a socket owned
 by a core other than the leader's and while another thread rewrites the address.
+A service with a virtual address names its sockets by it, whichever core the caller and
+the socket are on, and a core that ran out of tasks still reaches the listeners of the
+others over loopback.
 Each case prints `CASE <name> want=<errno> got=<errno>`; any mismatch fails the test.
 """
 
@@ -343,9 +346,11 @@ static int listen_on(int fam, int port) {
     return fd;
 }
 
+static uint32_t svc_vip;   /* the virtual address of the next become_service, 0 for none */
 static int become_service(uint32_t svc, uint16_t own_port) {
     unsigned char x[36] = {0};
     uint32_t gen = 1, uid = 21001; uint16_t tasks = 64, iso = 7, team = 2;
+    memcpy(x + 8, &svc_vip, 4);
     memcpy(x, &svc, 4); memcpy(x + 4, &gen, 4); memcpy(x + 20, &uid, 4); memcpy(x + 24, &uid, 4);
     memcpy(x + 14, &own_port, 2);
     memcpy(x + 28, &tasks, 2); memcpy(x + 30, &iso, 2); memcpy(x + 34, &team, 2);
@@ -441,6 +446,38 @@ static int bind_iso(void) {
     return bad > 100 ? 100 : bad;
 }
 
+/* A service with a virtual address: a socket it binds answers by that name, whichever
+ * core the caller and the socket are on. */
+#define LW_VIP 0x64400014u     /* 100.64.0.20 */
+static int lw_near, lw_far;
+static int has_vip_name(int fd) {
+    struct sockaddr_in a = {0};
+    socklen_t l = sizeof a;
+    if (getsockname(fd, (void *)&a, &l)) return 0;
+    return ntohl(a.sin_addr.s_addr) == LW_VIP && ntohs(a.sin_port) == OWN_PORT;
+}
+static void lw_bind_near_from_far(void) {
+    report("lw-bind-proxied", 0, bind_port(lw_near, AF_INET, OWN_PORT));
+}
+static void lw_socket_far(void) { lw_far = tcp_socket(AF_INET); }
+static int lw_bind(void) {
+    svc_vip = LW_VIP;
+    if (become_service(9, OWN_PORT)) return SETUP_FAILED;
+    int fd = tcp_socket(AF_INET);
+    report("lw-bind-main", 0, bind_port(fd, AF_INET, OWN_PORT));
+    report("lw-bind-main-name", 1, has_vip_name(fd));
+    close(fd);
+    lw_near = tcp_socket(AF_INET);
+    if (on_other_core(lw_bind_near_from_far)) return SETUP_FAILED;
+    report("lw-bind-proxied-name", 1, has_vip_name(lw_near));
+    close(lw_near);
+    if (on_other_core(lw_socket_far)) return SETUP_FAILED;
+    report("lw-bind-far", 0, bind_port(lw_far, AF_INET, OWN_PORT));
+    report("lw-bind-far-name", 1, has_vip_name(lw_far));
+    close(lw_far);
+    return bad > 100 ? 100 : bad;
+}
+
 /* a team with no service id is a tenant too, also in a thread spawned on another core */
 static void team_only_remote(void) {
     report("team-only-remote-v4-mgmt-9442", EACCES, conn4("127.0.0.1", 9442));
@@ -486,6 +523,46 @@ static int tenant(void) {
     return bad > 100 ? 100 : bad;
 }
 
+/* ---- every core ---------------------------------------------------------- */
+#define NCPU 4
+#define EVERY_THREADS 16
+/* One thread on every core runs `every_body`. */
+static void (*every_body)(int);
+static int every_started, every_claimed[NCPU];
+static pthread_t every_t[EVERY_THREADS];
+static void *every_thread(void *arg) {
+    (void)arg;
+    __atomic_add_fetch(&every_started, 1, __ATOMIC_ACQ_REL);
+    while (__atomic_load_n(&every_started, __ATOMIC_ACQUIRE) < EVERY_THREADS) sched_yield();
+    int c = cpu();
+    if (c >= 0 && c < NCPU && !__atomic_exchange_n(&every_claimed[c], 1, __ATOMIC_ACQ_REL)) every_body(c);
+    return NULL;
+}
+static void on_every_core(void (*body)(int)) {
+    every_body = body; every_started = 0;
+    memset(every_claimed, 0, sizeof every_claimed);
+    for (int i = 0; i < EVERY_THREADS; i++)
+        if (pthread_create(&every_t[i], NULL, every_thread, NULL)) { printf("SETUP pthread\n"); exit(3); }
+    for (int i = 0; i < EVERY_THREADS; i++) pthread_join(every_t[i], NULL);
+    for (int c = 0; c < NCPU; c++)
+        if (!every_claimed[c]) { printf("SETUP no thread on cpu %d\n", c); exit(3); }
+}
+
+static void report_at(const char *what, int c, int want, int got) {
+    char name[64];
+    snprintf(name, sizeof name, "cpu%d-%s", c, what);
+    report(name, want, got);
+}
+
+/* A core that runs out of tasks must still know the listeners of the other cores. */
+static void loopback_first(int c) { report_at("loopback-9442", c, 0, conn4("127.0.0.1", 9442)); }
+static void loopback_again(int c) { report_at("loopback-9442-after-idle", c, 0, conn4("127.0.0.1", 9442)); }
+static void loopback_after_idle(void) {
+    on_every_core(loopback_first);
+    usleep(100000);
+    on_every_core(loopback_again);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     lfd[0] = listen_on(AF_INET, 9442);
@@ -507,8 +584,8 @@ int main(void) {
     if (system_cases()) return 3;
     /* team_only goes first: a dead thread leaves its ServiceCtx in the slot, so a later
      * one there would pass without having been given its own */
-    int (*children[3])(void) = { team_only, tenant, bind_iso };
-    for (int i = 0; i < 3; i++) {
+    int (*children[4])(void) = { team_only, tenant, bind_iso, lw_bind };
+    for (int i = 0; i < 4; i++) {
         int before = bad;
         pid_t p = fork();
         if (p == 0) { bad = 0; _exit(children[i]()); }
@@ -519,6 +596,7 @@ int main(void) {
     char b[8]; int n = recv(gossip_rx, b, sizeof b, MSG_DONTWAIT);
     report("gossip-got-nothing-from-tenant", 0, n > 0 ? n : 0);
     if (slot_reuse() || exit_race()) return 3;
+    loopback_after_idle();
     printf("PROBE_DONE mismatches=%d\n", bad);
     return 0;
 }
@@ -553,18 +631,24 @@ def main() -> int:
             "    module_path: boot():/boot/probe.elf\n    module_cmdline: probe\n")
         iso = tmp / "probe.iso"
         e2e.build_limine_iso(iso_root, iso)
-        res = subprocess.run([
-            e2e.QEMU, "-enable-kvm", "-cpu", "host", "-smp", "4", "-m", "512M", "-serial", "stdio",
-            "-no-reboot", "-display", "none", "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
-            "-netdev", "user,id=n0", "-device", "virtio-net-pci,netdev=n0,disable-legacy=on",
-            "-cdrom", str(iso)], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=90)
-        log = res.stdout.replace("\r", "")
+        # to a file, so that a probe that hangs shows how far it got
+        serial = Path(os.environ.get("LEXNET_SERIAL", tmp / "serial.log"))
+        with serial.open("wb") as out:
+            try:
+                rc = subprocess.run([
+                    e2e.QEMU, "-enable-kvm", "-cpu", "host", "-smp", "4", "-m", "512M", "-serial", "stdio",
+                    "-no-reboot", "-display", "none", "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+                    "-netdev", "user,id=n0", "-device", "virtio-net-pci,netdev=n0,disable-legacy=on",
+                    "-cdrom", str(iso)], stdin=subprocess.DEVNULL, stdout=out, stderr=out, timeout=90).returncode
+            except subprocess.TimeoutExpired:
+                rc = "timeout"
+        log = serial.read_text(errors="replace").replace("\r", "")
         for line in log.splitlines():
             if line.startswith(("CASE ", "INFO ", "SETUP ", "PROBE_DONE")):
                 print("  " + line)
         m = re.search(r"PROBE_DONE mismatches=(\d+)", log)
         if not m:
-            raise RuntimeError(f"probe did not finish (qemu rc={res.returncode})\n{log[-4000:]}")
+            raise RuntimeError(f"probe did not finish (qemu rc={rc})\n{log[-4000:]}")
         if m.group(1) != "0":
             raise RuntimeError(f"{m.group(1)} policy cases mismatched")
         print("PASS test_lexnet_policy")
