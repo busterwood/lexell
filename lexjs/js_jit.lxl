@@ -16032,6 +16032,23 @@ pub fn (jit: mut &JitEngine) compileFnEx(vm: mut &js_vm.Vm, fnId: int, forceReco
     if vm.functions[fnId].isLazy { vm.materializeLazyFn(fnId) }
     if vm.functions[fnId].isGenerator || vm.functions[fnId].isAsync { return false }
     if vm.functions[fnId].tier1Compiled && !forceRecompile { return true }
+    // Never JIT-compile giant loop-free top-level `<script>` data tables (e.g. FlightPlanner's 12MB waypoints.js):
+    // they execute once, waste compile time, and can overflow the JIT arena!
+    if vm.functions[fnId].name == "<script>" && len(vm.functions[fnId].code) > 4096 {
+        var hasBackEdge = false
+        let sCode = &vm.functions[fnId].code
+        for pcS in 0..len(sCode) {
+            let opS = js_bc.opOf(sCode[pcS])
+            if (opS >= js_bc.OP_JMP && opS <= js_bc.OP_JMP_FALSE) ||
+               (opS >= js_bc.OP_JMP_LT_R && opS <= js_bc.OP_JMP_NE_R) ||
+               opS == js_bc.OP_INC_LT_LOOP {
+                if opS == js_bc.OP_INC_LT_LOOP || js_bc.immSBx(sCode[pcS]) < 0 {
+                    hasBackEdge = true; break
+                }
+            }
+        }
+        if !hasBackEdge { return false }
+    }
     warmForwardNewSitesForFn(jit, vm, fnId)
     for pcR in 0..len(vm.functions[fnId].code) {
         let wR = vm.functions[fnId].code[pcR]
@@ -16251,8 +16268,8 @@ pub fn (jit: mut &JitEngine) compileFnEx(vm: mut &js_vm.Vm, fnId: int, forceReco
     let hotBase = (jit.hotCursor + 15) & (~15)
     let coldBase = (jit.coldCursor - coldBytes) & (~15)
     if hotBase + hotBytes + 64 >= coldBase {
-        jit.arenaFull = true
-        return false // Arena full
+        if (jit.coldCursor - jit.hotCursor) < 4 * 1024 * 1024 { jit.arenaFull = true }
+        return false // Function does not fit in remaining arena
     }
 
     // Resolve all hot->cold, cold->hot, LBBV stubs, and O(1) switch jump-table addresses using exact final arena offsets!
@@ -16466,7 +16483,7 @@ pub fn (jit: mut &JitEngine) compileL2Fn(vm: mut &js_vm.Vm, fnId: int, liveFrame
     let coldBase = (jit.coldCursor - coldBytes) & (~15)
     if hotBase + hotBytes + 64 >= coldBase {
         vm.functions[fnId].frameSize = u16(baseFrameSz + prevSr + prevL2)
-        jit.arenaFull = true
+        if (jit.coldCursor - jit.hotCursor) < 4 * 1024 * 1024 { jit.arenaFull = true }
         return false
     }
 
@@ -16775,10 +16792,18 @@ fn jitSlowBridge(op: int, fnId: int, arg1: int, arg2: int, accBits: int, rbxAddr
                     fastRet = js_val.u64BitsToInt(vm.callNativePub(nidE, bs, arg2, false))
                     fastHandled = true
                     return
-                } else if nidE >= js_vm.NAT_STR_FROM_CHAR && nidE <= js_vm.NAT_STR_SLICE {
-                    // LexJS v4: Zero-Nursery-sync express fast path for all non-allocating String natives!
+                } else if (nidE >= js_vm.NAT_STR_FROM_CHAR && nidE <= js_vm.NAT_STR_TRIM && nidE != js_vm.NAT_STR_SPLIT) || nidE == js_vm.NAT_STR_CP_AT {
+                    // LexJS v4: Zero-Nursery-sync express fast path for all non-Nursery-allocating String natives!
                     let bs = (rbxAddr - vm.vmStackAddr) >> 3
                     let tv = vm.stkGet(bs)
+                    if nidE == js_vm.NAT_STR_CP_AT && js_val.isStr(tv) &&
+                       (arg2 < 1 || (!js_val.isObj(vm.stkGet(bs + 1)) && !js_val.isDomNode(vm.stkGet(bs + 1)))) {
+                        let idx = if arg2 >= 1 { int(vm.toInt32(vm.stkGet(bs + 1))) } else { 0 }
+                        let cp = vm.h.strUtf16CodePointAt(tv, idx)
+                        fastRet = js_val.u64BitsToInt(if cp < 0 { js_val.JS_UNDEF } else { js_val.valInt(i32(cp)) })
+                        fastHandled = true
+                        return
+                    }
                     if nidE == js_vm.NAT_STR_FROM_CHAR || (!js_val.isObj(tv) && !js_val.isDomNode(tv)) {
                         var primArgs = true
                         for ai in 0..arg2 {
@@ -16789,6 +16814,67 @@ fn jitSlowBridge(op: int, fnId: int, arg1: int, arg2: int, accBits: int, rbxAddr
                             fastRet = js_val.u64BitsToInt(vm.callNativePub(nidE, bs, arg2, false))
                             fastHandled = true
                             return
+                        }
+                    }
+                } else if nidE == js_vm.NAT_STR_MATCH && arg2 >= 1 {
+                    let bs = (rbxAddr - vm.vmStackAddr) >> 3
+                    let tv = vm.stkGet(bs)
+                    let a0 = vm.stkGet(bs + 1)
+                    if js_val.isStr(tv) && js_val.isObj(a0) && vm.h.cellShape(js_val.asObjOff(a0)) == js_cage.SCHEMA_REGEXP {
+                        let rIdx = int(vm.h.cellAuxRaw(js_val.asObjOff(a0)))
+                        if rIdx >= 0 && rIdx < len(vm.regexes) && !vm.regexes[rIdx].global {
+                            let fnFrame = if fnId >= 0 && fnId < len(vm.functions) { int(vm.functions[fnId].frameSize) + 16 } else { 128 }
+                            let liveTop = bs + (if fnFrame > 128 { fnFrame } else { 128 })
+                            fastRet = js_val.u64BitsToInt(vm.natStrMatchExpress(tv, a0, liveTop))
+                            fastHandled = true
+                            return
+                        }
+                    }
+                } else if nidE == js_vm.NAT_ARR_SHIFT {
+                    let bs = (rbxAddr - vm.vmStackAddr) >> 3
+                    let tv = vm.stkGet(bs)
+                    if js_val.isObj(tv) && vm.h.cellShape(js_val.asObjOff(tv)) == js_cage.SCHEMA_ARRAY &&
+                       vm.h.readU32(js_cage.CAGE_ARR_PROTO_DIRTY_OFF) == u32(0) {
+                        let aOff = js_val.asObjOff(tv)
+                        let n = vm.h.arrayLen(aOff)
+                        if n == 0 {
+                            fastRet = js_val.u64BitsToInt(js_val.JS_UNDEF)
+                        } else {
+                            let first = vm.h.arrayGet(aOff, 0)
+                            if n > 1 { vm.h.arrayCopyRange(aOff, 0, aOff, 1, n - 1) }
+                            vm.h.arrayFillHoles(aOff, n - 1, n)
+                            vm.h.writeInlineProp(aOff, 0, js_val.valInt(i32(n - 1)))
+                            fastRet = js_val.u64BitsToInt(first)
+                        }
+                        fastHandled = true
+                        return
+                    }
+                } else if nidE == js_vm.NAT_ARR_JOIN && arg2 <= 1 {
+                    let bs = (rbxAddr - vm.vmStackAddr) >> 3
+                    let tv = vm.stkGet(bs)
+                    if js_val.isObj(tv) && vm.h.cellShape(js_val.asObjOff(tv)) == js_cage.SCHEMA_ARRAY &&
+                       vm.h.readU32(js_cage.CAGE_ARR_PROTO_DIRTY_OFF) == u32(0) &&
+                       (arg2 < 1 || (!js_val.isObj(vm.stkGet(bs + 1)) && !js_val.isDomNode(vm.stkGet(bs + 1)))) {
+                        let aOff = js_val.asObjOff(tv)
+                        let n = vm.h.arrayLen(aOff)
+                        let buf = vm.h.cellAuxOff(aOff)
+                        let cap = if buf != u32(0) { int(vm.h.readU32(buf + u32(4))) } else { 0 }
+                        if n == 0 {
+                            fastRet = js_val.u64BitsToInt(js_val.JS_EMPTY_STR)
+                            fastHandled = true
+                            return
+                        }
+                        if buf != u32(0) && cap >= n {
+                            var allPrim = true
+                            for ji in 0..n {
+                                let je = vm.h.readU64(buf + u32(8 + ji * 8))
+                                if js_val.isObj(je) || js_val.isDomNode(je) { allPrim = false; break }
+                            }
+                            if allPrim {
+                                fastRet = js_val.u64BitsToInt(vm.callNativePub(js_vm.NAT_ARR_JOIN, bs, arg2, false))
+                                fastHandled = true
+                                return
+                            }
                         }
                     }
                 } else if nidE == js_vm.NAT_STR_REPLACE {
@@ -16906,6 +16992,43 @@ fn jitSlowBridge(op: int, fnId: int, arg1: int, arg2: int, accBits: int, rbxAddr
                                     fastHandled = true
                                     return
                                 }
+                            } else if anid == js_vm.NAT_ARR_SHIFT {
+                                let aOff = js_val.asObjOff(recvVal)
+                                let n = vm.h.arrayLen(aOff)
+                                if n == 0 {
+                                    fastRet = js_val.u64BitsToInt(js_val.JS_UNDEF)
+                                } else {
+                                    let first = vm.h.arrayGet(aOff, 0)
+                                    if n > 1 { vm.h.arrayCopyRange(aOff, 0, aOff, 1, n - 1) }
+                                    vm.h.arrayFillHoles(aOff, n - 1, n)
+                                    vm.h.writeInlineProp(aOff, 0, js_val.valInt(i32(n - 1)))
+                                    fastRet = js_val.u64BitsToInt(first)
+                                }
+                                fastHandled = true
+                                return
+                            } else if anid == js_vm.NAT_ARR_JOIN && arg2 <= 1 &&
+                                      (arg2 < 1 || (!js_val.isObj(vm.stkGet(bs + 1)) && !js_val.isDomNode(vm.stkGet(bs + 1)))) {
+                                let aOff = js_val.asObjOff(recvVal)
+                                let n = vm.h.arrayLen(aOff)
+                                let buf = vm.h.cellAuxOff(aOff)
+                                let cap = if buf != u32(0) { int(vm.h.readU32(buf + u32(4))) } else { 0 }
+                                if n == 0 {
+                                    fastRet = js_val.u64BitsToInt(js_val.JS_EMPTY_STR)
+                                    fastHandled = true
+                                    return
+                                }
+                                if buf != u32(0) && cap >= n {
+                                    var allPrim = true
+                                    for ji in 0..n {
+                                        let je = vm.h.readU64(buf + u32(8 + ji * 8))
+                                        if js_val.isObj(je) || js_val.isDomNode(je) { allPrim = false; break }
+                                    }
+                                    if allPrim {
+                                        fastRet = js_val.u64BitsToInt(vm.callNativePub(js_vm.NAT_ARR_JOIN, bs, arg2, false))
+                                        fastHandled = true
+                                        return
+                                    }
+                                }
                             } else if anid == js_vm.NAT_ARR_INDEX_OF && arg2 <= 2 {
                                 let aOff = js_val.asObjOff(recvVal)
                                 let n = vm.h.arrayLen(aOff)
@@ -16965,7 +17088,13 @@ fn jitSlowBridge(op: int, fnId: int, arg1: int, arg2: int, accBits: int, rbxAddr
                         let mVal = vm.h.readObjSlot(vm.h.stringProtoOff, spSlot)
                         if js_val.isObj(mVal) && vm.h.cellShape(js_val.asObjOff(mVal)) == js_cage.SCHEMA_NATIVE_FN {
                             let nid = vm.h.cellAuxRaw(js_val.asObjOff(mVal))
-                            if nid >= js_vm.NAT_STR_CHAR_CODE_AT && nid <= js_vm.NAT_STR_SLICE {
+                            if nid == js_vm.NAT_STR_CP_AT && (arg2 < 1 || (!js_val.isObj(vm.stkGet(bs + 1)) && !js_val.isDomNode(vm.stkGet(bs + 1)))) {
+                                let idx = if arg2 >= 1 { int(vm.toInt32(vm.stkGet(bs + 1))) } else { 0 }
+                                let cp = vm.h.strUtf16CodePointAt(recvVal, idx)
+                                fastRet = js_val.u64BitsToInt(if cp < 0 { js_val.JS_UNDEF } else { js_val.valInt(i32(cp)) })
+                                fastHandled = true
+                                return
+                            } else if nid >= js_vm.NAT_STR_CHAR_CODE_AT && nid <= js_vm.NAT_STR_TRIM && nid != js_vm.NAT_STR_SPLIT {
                                 var primArgs = true
                                 for ai in 0..arg2 {
                                     let av = vm.stkGet(bs + 1 + ai)
@@ -16975,6 +17104,18 @@ fn jitSlowBridge(op: int, fnId: int, arg1: int, arg2: int, accBits: int, rbxAddr
                                     fastRet = js_val.u64BitsToInt(vm.callNativePub(nid, bs, arg2, false))
                                     fastHandled = true
                                     return
+                                }
+                            } else if nid == js_vm.NAT_STR_MATCH && arg2 >= 1 {
+                                let a0 = vm.stkGet(bs + 1)
+                                if js_val.isObj(a0) && vm.h.cellShape(js_val.asObjOff(a0)) == js_cage.SCHEMA_REGEXP {
+                                    let rIdx = int(vm.h.cellAuxRaw(js_val.asObjOff(a0)))
+                                    if rIdx >= 0 && rIdx < len(vm.regexes) && !vm.regexes[rIdx].global {
+                                        let fnFrame = if fnId >= 0 && fnId < len(vm.functions) { int(vm.functions[fnId].frameSize) + 16 } else { 128 }
+                                        let liveTop = bs + (if fnFrame > 128 { fnFrame } else { 128 })
+                                        fastRet = js_val.u64BitsToInt(vm.natStrMatchExpress(recvVal, a0, liveTop))
+                                        fastHandled = true
+                                        return
+                                    }
                                 }
                             } else if nid == js_vm.NAT_STR_REPLACE && arg2 >= 2 {
                                 let a0 = vm.stkGet(bs + 1); let a1 = vm.stkGet(bs + 2)
