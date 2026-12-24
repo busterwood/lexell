@@ -931,6 +931,7 @@ pub fn raftActorLoop(arg: ActorArg): int {
 pub const VIP_F_HAS_POLICY_ROW: int   = 0x0001
 pub const VIP_F_REQUIRE_SRC_SLOT: int = 0x0002
 pub const POLICY_ROW_BYTES: int       = 256
+const VIP_MAX_ROUTES: int             = 1024 // the kernel's limit
 
 pub type VipEntry = value record {
     pub vipIp: u32
@@ -938,6 +939,7 @@ pub type VipEntry = value record {
     pub targetNode: int
     pub targetIp: u32
     pub targetPort: u16
+    pub replicas: int           // on targetPort and the ports after it
     pub qosClass: int
     pub enclaveId: int
     pub serviceId: int
@@ -1099,6 +1101,8 @@ pub type RuntimeState = record {
     pub drainedNodes: FastMap[int, bool]
     pub svcSlots: FastMap[str, int]
     pub requireSrcSlot: bool
+    pub nodeWeights: []int      // as in the published VIP table
+    pub vipPublishing: bool
 }
 
 pub fn emptyClusterLease(): ClusterLease {
@@ -1250,7 +1254,62 @@ fn lookupSvcSlot(svcSlots: &FastMap[str, int], ownerTeamName: &str, name: &str):
     return 0
 }
 
+// How much of a service's traffic each node should get, by node id. 1: it is down.
+fn gossipNodeWeights(gossipSt: &task.Shared[gossip.GossipState]): []int {
+    var ws: []int = []
+    gossipSt.with(fn(g: mut &gossip.GossipState) {
+        for pg in &g.peers {
+            var w = 1
+            if pg.known && pg.alive {
+                w = 1000 - pg.wlmSlaDepth * 10
+                if w < 10 { w = 10 }
+            }
+            append(mut &ws, w)
+        }
+    })
+    return ws
+}
+
+fn replicaCount(n: &Option[int]): int {
+    let c = conf.optInt(n, 1)
+    return if c < 1 { 1 } else if c > 64 { 64 } else { c }
+}
+
 pub fn applyVipTable(rt: &task.Shared[RuntimeState], gossipSt: &task.Shared[gossip.GossipState]): int {
+    return publishVipTable(rt, gossipSt, true)
+}
+
+// Publishes the table again if gossip has changed a node's weight since the last time.
+pub fn refreshVipWeights(rt: &task.Shared[RuntimeState], gossipSt: &task.Shared[gossip.GossipState]) {
+    let ws = gossipNodeWeights(gossipSt)
+    var changed = false
+    rt.with(fn(r: mut &RuntimeState) {
+        if len(r.vipRoutes) == 0 { return }
+        changed = len(ws) != len(r.nodeWeights)
+        if !changed {
+            for i in 0..len(ws) { if ws[i] != r.nodeWeights[i] { changed = true; break } }
+        }
+    })
+    if changed { let _ = publishVipTable(rt, gossipSt, false) }
+}
+
+// One at a time: whoever reads the routes last must also publish last.
+fn publishVipTable(rt: &task.Shared[RuntimeState], gossipSt: &task.Shared[gossip.GossipState], announce: bool): int {
+    while true {
+        var mine = false
+        rt.with(fn(r: mut &RuntimeState) {
+            if !r.vipPublishing { r.vipPublishing = true; mine = true }
+        })
+        if mine { break }
+        let _ = task.sleep(1)
+    }
+    let rc = buildAndSetVipTable(rt, gossipSt, announce)
+    rt.with(fn(r: mut &RuntimeState) { r.vipPublishing = false })
+    return rc
+}
+
+fn buildAndSetVipTable(rt: &task.Shared[RuntimeState], gossipSt: &task.Shared[gossip.GossipState], announce: bool): int {
+    let nodeW = gossipNodeWeights(gossipSt)
     var routes: []VipEntry = []
     var metas: []Option[VipAclMeta] = []
     var slotsSnap: FastMap[str, int] = newFastMap()
@@ -1260,7 +1319,11 @@ pub fn applyVipTable(rt: &task.Shared[RuntimeState], gossipSt: &task.Shared[goss
         for k in r.svcSlots.keys() {
             slotsSnap.put(k.clone(), r.svcSlots.getOr(&k, 0))
         }
-        for x in &r.vipRoutes {
+        r.nodeWeights = nodeW.clone()
+        for x0 in &r.vipRoutes { for rep in 0..x0.replicas {
+            if len(routes) >= VIP_MAX_ROUTES || int(x0.targetPort) + rep > 65535 { break }
+            var x = x0
+            x.targetPort = u16(int(x0.targetPort) + rep)
             append(mut &routes, x)
             let k = x.serviceId.toStr()
             match r.vipAclMeta.get(&k) {
@@ -1277,28 +1340,12 @@ pub fn applyVipTable(rt: &task.Shared[RuntimeState], gossipSt: &task.Shared[goss
                 }
                 None { append(mut &metas, None) }
             }
-        }
+        } }
     })
     let n = len(routes)
     if n == 0 {
         return setVipTable(0, 0, 0, 0)
     }
-    var weights: []int = []
-    gossipSt.with(fn(g: mut &gossip.GossipState) {
-        for r in &routes {
-            var w = 1000
-            if r.targetNode >= 0 && r.targetNode < len(g.peers) {
-                let pg = g.peers[r.targetNode]
-                if !pg.known || !pg.alive { w = 1 }
-                else {
-                    w = 1000 - pg.wlmSlaDepth * 10
-                    if w < 10 { w = 10 }
-                }
-            }
-            if w > 65535 { w = 65535 }
-            append(mut &weights, w)
-        }
-    })
     var anyPolicyRow = false
     for mOpt in &metas {
         match mOpt {
@@ -1342,7 +1389,7 @@ pub fn applyVipTable(rt: &task.Shared[RuntimeState], gossipSt: &task.Shared[goss
         buf[off + 15] = byte(r.enclaveId & 0xff)
         binary.setU32LE(mut &buf, off + 16, r.serviceId)
         binary.setU32LE(mut &buf, off + 20, r.generation)
-        binary.setU16LE(mut &buf, off + 24, weights[i])
+        binary.setU16LE(mut &buf, off + 24, if r.targetNode >= 0 && r.targetNode < len(nodeW) { nodeW[r.targetNode] } else { 1000 })
         binary.setU16LE(mut &buf, off + 26, int(r.ownerTeamId))
         binary.setU32LE(mut &buf, off + 28, rRsv)
         let effMask = if r.allowedTeamsMask != u64(0) { r.allowedTeamsMask } else { u64(1) }
@@ -1361,7 +1408,7 @@ pub fn applyVipTable(rt: &task.Shared[RuntimeState], gossipSt: &task.Shared[goss
     }
     let pubFlags = if reqSrc { VIP_F_REQUIRE_SRC_SLOT } else { 0 }
     let _rc = setVipTable(ptrInt, n, policyPtr, pubFlags)
-    if _rc == 0 && n > 0 {
+    if announce && _rc == 0 {
         conf.emitGarp(&conf.formatIpv4U32(routes[0].vipIp))
     }
     return _rc
@@ -1436,6 +1483,7 @@ pub fn applyVipSyncReq(
     var entry = VipEntry{
         vipIp: vipIpU32, vipPort: u16(vReq.vipPort),
         targetNode: vReq.targetNode, targetIp: tgtIpU32, targetPort: u16(vReq.targetPort),
+        replicas: replicaCount(&vReq.replicas),
         qosClass: conf.optInt(&vReq.qosClass, 1), enclaveId: conf.optInt(&vReq.enclaveId, 1),
         serviceId: svcIdVal, generation: genVal, svcSlot: svcSlotVal,
         ownerTeamId: u16(ownerTid), allowedTeamsMask: allowedMask,
@@ -1452,7 +1500,7 @@ pub fn applyVipSyncReq(
                     if x.generation > entry.generation {
                         skipStale = true
                     } else if x.targetNode == entry.targetNode && x.targetIp == entry.targetIp &&
-                              x.targetPort == entry.targetPort && x.qosClass == entry.qosClass &&
+                              x.targetPort == entry.targetPort && x.replicas == entry.replicas && x.qosClass == entry.qosClass &&
                               x.enclaveId == entry.enclaveId && x.generation == entry.generation &&
                               x.svcSlot == entry.svcSlot &&
                               x.ownerTeamId == entry.ownerTeamId && x.allowedTeamsMask == entry.allowedTeamsMask &&
@@ -2060,7 +2108,9 @@ pub fn spawnLocalService(
                 if conf.procChdir("/") != i32(0) { conf.procExit(i32(124)) }
             }
             let _d = conf.sysCall(conf.SYS_LEXELL_DROP_CAPS, dropMask, 0, 0, 0, 0)
-            let effArg1 = if len(arg1) > 0 { arg1.clone() } else if instPort > 0 && isRootfs { instPort.toStr() } else { "" }
+            // A program told to listen on the target port: each replica has its own.
+            let isPortArg = instIdx > 0 && targetPort > 0 && arg1 == targetPort.toStr()
+            let effArg1 = if len(arg1) > 0 && !isPortArg { arg1.clone() } else if instPort > 0 && (isRootfs || isPortArg) { instPort.toStr() } else { "" }
             if len(effArg1) > 0 {
                 let m0 = ffi.cstr(&execPath)
                 let m1 = ffi.cstr(&effArg1)
@@ -2400,6 +2450,7 @@ pub fn leaseAndFailoverTask(arg: LeaseTaskArg): int {
                             vipPort: vipPort,
                             targetNode: stbNode,
                             targetPort: tgtPort,
+                            replicas: None,
                             qosClass: Some(qosClass),
                             enclaveId: Some(1),
                             serviceId: Some(svcId),
@@ -2419,7 +2470,7 @@ pub fn leaseAndFailoverTask(arg: LeaseTaskArg): int {
                             if peer.id == cfg.nodeId {
                                 let entry = VipEntry{
                                     vipIp: conf.parseIpv4U32(&vipIp), vipPort: u16(vipPort),
-                                    targetNode: stbNode, targetIp: conf.parseIpv4U32(&stbIp), targetPort: u16(tgtPort),
+                                    targetNode: stbNode, targetIp: conf.parseIpv4U32(&stbIp), targetPort: u16(tgtPort), replicas: 1,
                                     qosClass: qosClass, enclaveId: 1, serviceId: svcId, generation: newGen,
                                     svcSlot: savedSvcSlot,
                                     ownerTeamId: u16(ownerTid), allowedTeamsMask: allowedMask,

@@ -157,6 +157,14 @@ match the route, as they already must for remote connections. Replica choice
 becomes: two random candidates, keep the one with the higher weight, prefer a
 local replica on a tie. `lexplex` refreshes weights from gossip once a second.
 
+As built: the two candidates may be the same replica, so even the least loaded of
+three does not take everything. A node that is down is skipped while another is up.
+The choice is a function of the socket, because a connect looks the route up more than
+once. `lexplex` starts `count` replicas on one node, on `targetPort` and the ports after
+it, and publishes a route for each; before, only the first got traffic. A replica whose
+process has died, or has not started listening yet, still gets its share and refuses it:
+`lexplex` has no health check per replica.
+
 ### 4.6 Local testing (required by the user, 2026-12-24)
 
 Everything must be testable on one machine, without root or special hardware.
@@ -279,7 +287,7 @@ Each slice is a commit that passes the listed gates.
 | (S3, done) | `user/lexplex_probe.lxl` | Gate 62b passed 20/20 in a row. Root cause proven: `lexplex`'s native `rt.c` 2 MiB (`512`-page) THP heap chunk faulted in during step 6 + short 100 ms teardown settle, plus one-shot `/vip/sync` causing `ENOTFOUND`. Fixed by warmup + `waitNodeMemSettle` before `baseLive`/`afterLive` and Raft VIP reconciliation |
 | S4 (done) Socket side table and private loopback: D7, D11 | `net.lxl`, `syscall_net.lxl`, `tcb.lxl`, `proc.lxl`, `fdops.lxl`, `netpol.lxl`, `user/lexplex_dns.lxl`, `tests/test_languages.py` | Two tenants on one port; tenant cannot reach a host listener; 600 sockets with 0 leaked frames; simulator cases + loopback benchmark held |
 | S5 (done) Service slots and `allow_from` | `tcb.lxl`, `syscall.lxl`, `netpol.lxl`, `net.lxl`, `vippub.lxl`, `user/lexplex_{conf,api,runtime}.lxl`, `cmd/lexctl.lxl` | Service A allowed, B in the same team refused, on one node and across nodes; also after a rollback (gate 62a); a tenant without a slot is refused |
-| S6 Same-node generation check, replica choice: D9 | `netpol.lxl`, `syscall_net.lxl`, `user/lexplex_runtime.lxl` | Three replicas each get a share; stale generation refused locally |
+| S6 (done) Same-node generation check, replica choice: D9 | `net.lxl`, `netpol.lxl`, `syscall_net.lxl`, `syscall.lxl`, `proc.lxl`, `user/lexplex{,_api,_conf,_runtime}.lxl` | Three replicas each get a share; stale generation refused locally |
 | S7 Developer cluster and ingress (4.6) | `scripts/lexplex-dev` (new), switch moved out of `test_lexplex_3node.py` | One command starts 3 nodes without root; host `curl` reaches a VIP (`psql` after S8); killing a node leaves new connections working |
 | S8 L4 ingress | `user/lexplex_ingress.lxl`, `net.lxl`, `netpol.lxl` | An external TCP client reaches an exposed VIP; an unexposed port is closed |
 | S9 External classes: compiler, lookup, both directions (4.7) | `user/lexnet_zones.lxl` (new), `netpol.lxl`, `syscall_net.lxl`, `net.lxl`, `cmd/lexctl.lxl` | Simulator cases of 4.7; 200,000 ranges loaded; connect cost before and after |

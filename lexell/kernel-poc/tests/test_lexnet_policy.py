@@ -1355,6 +1355,39 @@ static int private_localhost_tests(void) {
     return 0;
 }
 
+/* A VIP connection on the same node must reach the generation the route names, on the
+ * listener's core and from another one. */
+#define GEN_WIRE 31990
+static int gen_want;
+static void gen_connects(int c) { report_at("same-node-generation", c, gen_want, conn4("100.64.0.20", OWN_PORT)); }
+static int same_node_generation(void) {
+    int rdy[2], stop[2];
+    if (pipe(rdy) || pipe(stop)) { printf("SETUP gen pipe\n"); return 3; }
+    pid_t p = fork();
+    if (p == 0) {
+        char c = 1;
+        if (become_service_ports(410, 2, LW_VIP, OWN_PORT, 0, GEN_WIRE)) _exit(SETUP_FAILED);
+        int fd = tcp_socket(AF_INET);
+        if (bind_port(fd, AF_INET, OWN_PORT) || listen(fd, 64)) _exit(SETUP_FAILED);
+        if (write(rdy[1], &c, 1) != 1 || read(stop[0], &c, 1) < 0) _exit(SETUP_FAILED);
+        _exit(0);
+    }
+    char c;
+    close(rdy[1]);
+    if (read(rdy[0], &c, 1) != 1) { printf("SETUP gen listener\n"); return 3; }
+    for (uint32_t gen = 1; gen <= 3; gen++) {
+        struct vip v = { LW_VIP, OWN_PORT, 0, 0x7f000001, GEN_WIRE, 1, 0, 410, gen == 3 ? 1 : gen, 1000, 2, 0, 0x5 };
+        report("same-node-generation-publish", 0, publish(&v, 1));
+        gen_want = gen == 2 ? ECONNREFUSED : 0;
+        on_every_core(gen_connects);
+    }
+    if (write(stop[1], "x", 1) != 1) return 3;
+    int st = 0; waitpid(p, &st, 0);
+    if (!WIFEXITED(st) || WEXITSTATUS(st)) { printf("SETUP gen listener status=%d\n", st); return 3; }
+    close(rdy[0]); close(stop[0]); close(stop[1]);
+    return 0;
+}
+
 static int sock_lw_growable_child(void) {
     if (become_service_ports(409, 2, LW_VIP, OWN_PORT, 0, 0)) return SETUP_FAILED;
     int fds[600];
@@ -1584,6 +1617,7 @@ int main(void) {
     loopback_after_idle();
     if (private_localhost_tests()) return 3;
     if (sock_lw_growable_test()) return 3;
+    if (same_node_generation()) return 3;
     if (allow_from_policy_row_test()) return 3;
     printf("PROBE_DONE mismatches=%d\n", bad);
     return 0;

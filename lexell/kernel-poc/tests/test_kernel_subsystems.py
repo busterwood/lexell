@@ -2551,7 +2551,7 @@ fn runStep27(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
     if !core0.setServiceCtx(pm, 3, scBad) { return 2710 }
 
     var ve = net.zeroVipRoute()
-    if !core0.net.lookupVip(pm, 0x6440_000a, 5432, mut &ve) { return 2711 }
+    if !core0.net.lookupVip(pm, 0x6440_000a, 5432, 0, mut &ve) { return 2711 }
     // 0 if netpol.decide lets task idx reach the address, else its errno. The deny cases
     // expect -EACCES, so that a route that failed to resolve does not pass for one.
     let eacces = ~u64(12)
@@ -2560,10 +2560,10 @@ fn runStep27(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
     if s27Verdict(core0, pm, 2, 0x6440_000a, 5432) != eacces { return 2714 }
     if s27Verdict(core0, pm, 3, 0x6440_000a, 5432) != eacces { return 2715 }
 
-    if !core0.net.lookupVip(pm, 0x6440_000b, 8080, mut &ve) { return 2716 }
+    if !core0.net.lookupVip(pm, 0x6440_000b, 8080, 0, mut &ve) { return 2716 }
     if s27Verdict(core0, pm, 2, 0x6440_000b, 8080) != 0 { return 2717 }
 
-    if !core0.net.lookupVip(pm, 0x6440_000c, 9090, mut &ve) { return 2718 }
+    if !core0.net.lookupVip(pm, 0x6440_000c, 9090, 0, mut &ve) { return 2718 }
     if s27Verdict(core0, pm, 0, 0x6440_000c, 9090) != eacces { return 2719 }
     if s27Verdict(core0, pm, 1, 0x6440_000c, 9090) != eacces { return 2720 }
     if s27Verdict(core0, pm, 2, 0x6440_000c, 9090) != eacces { return 2721 }
