@@ -1,0 +1,199 @@
+// lexmesh_proc.lxl -- the process that seals and opens packets between nodes:
+// `lexplex mesh <ip of this node>`, started by lexplex (docs/LEXNET_MESH.md). It shares two
+// rings with the kernel (kernel/meshring.lxl), and gets its keys on standard input:
+//     recv <ip> <key number> <key>      a key to open packets from that node
+//     send <ip> <key number> <key>      the key to seal packets to it
+//     drop <ip>
+// Each line is answered with its first three words once it is in force. The process ends
+// when its input does.
+
+import "binary"
+import "cell"
+import "crypto_hybrid" as hyb
+import "ffi"
+import "io"
+import "os"
+import "strings"
+import "time"
+import "./lexmesh" as mesh
+import "./lexplex_conf" as conf
+
+extern "c" fn cCopyIn(dst: mut &[byte], src: int, n: int): int as "memmove"
+extern "c" fn cCopyOut(dst: int, src: &[byte], n: int): int as "mempcpy"
+
+const SYS_MMAP: int          = 9
+const SYS_NETDEV_ATTACH: int = 1475
+const SYS_MESH_WAIT: int     = 1482
+
+const SLOTS: int      = 256
+const SLOT_BYTES: int = 2048
+const PAGE: int       = 4096
+const OUT_TAIL: int   = 0                    // byte offsets in the control page
+const OUT_DONE: int   = 64
+const IN_TAIL: int    = 128
+const IN_DONE: int    = 192
+const OUTER: int      = 58                   // in a slot: 16 of its own, 42 of headers
+const INNER: int      = 74
+const BATCH: int      = 32
+const IDLE_MS: int    = 20
+
+type Port = record {
+    ctrl: int                                // addresses
+    rings: int
+    word: []byte
+    head: []byte
+}
+
+// Whole, aligned 8-byte words, so that the copy is one load or store. The kernel's u32
+// is the low half; the other half is unused.
+fn (p: mut &Port) load(at: int): int {
+    let _r1 = cCopyIn(mut &p.word, p.ctrl + at, 8)
+    return binary.readU32LE(&p.word, 0)
+}
+
+fn (p: mut &Port) store(at: int, v: int) {
+    binary.setU32LE(mut &p.word, 0, v)
+    binary.setU32LE(mut &p.word, 4, 0)
+    let _r2 = cCopyOut(p.ctrl + at, &p.word, 8)
+}
+
+// Returns the address of the control page, which the rings follow.
+fn attach(): Result[int, str] {
+    let bytes = PAGE + 2 * SLOTS * SLOT_BYTES
+    let base = conf.sysCall(SYS_MMAP, 0, bytes, 3, 0x22, -1)
+    if base <= 0 { return Err("no memory") }
+    let zero = array(PAGE, byte(0))
+    for i in 0..(bytes / PAGE) { let _r3 = cCopyOut(base + i * PAGE, &zero, PAGE) }
+    var req = ffi.alloc(40)
+    for i in 0..40 { req.set(i, byte(0)) }
+    for b in 0..8 {
+        req.set(b, byte((base >> (b * 8)) & 255))
+        req.set(8 + b, byte(((base + PAGE) >> (b * 8)) & 255))
+    }
+    req.set(38, byte(3))
+    // The rings are core 0's, and only a caller there can set them up. The kernel starts
+    // every process of a node with a network card there, and spreads threads.
+    if conf.sysCall(SYS_NETDEV_ATTACH, conf.memAddr(&req), 0, 0, 0, 0) != 0 { return Err("the kernel refused the rings") }
+    return Ok(base)
+}
+
+// Seals or opens the slots from `done` to `tail`, at most BATCH. Returns the new `done`.
+fn work(p: mut &Port, m: mut &mesh.Mesh, inRing: bool, done: int, tail: int, buf: mut &[]byte, out: mut &[]byte): int {
+    var at = done
+    for _try in 0..BATCH {
+        if at == tail { break }
+        let slot = p.rings + ((if inRing { SLOTS } else { 0 }) + at % SLOTS) * SLOT_BYTES
+        let _r6 = cCopyIn(mut &p.head, slot, 16)
+        let n = binary.readU32LE(&p.head, 0)
+        let node = binary.readU32LE(&p.head, 8)
+        var got = 0
+        if n > 0 && n <= mesh.MAX_INNER + mesh.HEADER + mesh.TAG {
+            let from = if inRing { OUTER } else { INNER }
+            let to = if inRing { INNER } else { OUTER }
+            let _r7 = cCopyIn(mut &buf[0..n], slot + from, n)
+            got = if inRing { m.open(node, buf, n, out) } else { m.seal(node, buf, n, out) }
+            if got > 0 { let _r8 = cCopyOut(slot + to, out, got) }
+        }
+        binary.setU32LE(mut &p.head, 4, got)
+        let _r9 = cCopyOut(slot, &p.head, 16)
+        at = (at + 1) & 0xffffffff
+    }
+    if at != done { p.store(if inRing { IN_DONE } else { OUT_DONE }, at) }
+    return at
+}
+
+fn command(m: mut &mesh.Mesh, line: &str, nowMs: int): bool {
+    let w = strings.split(line, " ")
+    if len(w) < 2 { return false }
+    let ip = strings.parseIntOpt(&w[1]).unwrapOr(0)
+    if w[0] == "drop" { m.removePeer(ip); return true }
+    if len(w) != 4 { return false }
+    let id = strings.parseIntOpt(&w[2]).unwrapOr(0)
+    match hyb.decodeHex(&w[3]) {
+        Ok(key) {
+            if len(key) != 32 { return false }
+            if w[0] == "recv" { return m.addRecvKey(ip, id, &key, nowMs).isOk() }
+            return w[0] == "send" && m.setSendKey(ip, id, &key).isOk()
+        }
+        Err(_) { return false }
+    }
+}
+
+fn obey(m: mut &mesh.Mesh, inbox: mut &cell.Rx[str], nowMs: int) {
+    while true {
+        let got = inbox.tryRecv().unwrapOr(None)
+        if got.isNone() { return }
+        let line = got.unwrap()
+        let w = strings.split(&line, " ")
+        var said = if command(m, &line, nowMs) { "ok" } else { "bad" }
+        for i in 0..(if len(w) < 3 { len(w) } else { 3 }) { said += " " + w[i] }
+        println(said)
+        let _f = io.flushStdout()
+    }
+}
+
+// The thread that does the work. Its first message says where the rings are and which node
+// this is.
+fn worker(rx: cell.Rx[str]): int {
+    var inbox = rx
+    let first = inbox.recv().unwrapOr("")
+    let start = strings.split(&first, " ")
+    if len(start) != 2 { return 1 }
+    let base = strings.parseIntOpt(&start[0]).unwrapOr(0)
+    var p = Port{ctrl: base, rings: base + PAGE, word: array(8, byte(0)), head: array(16, byte(0))}
+    var m = mesh.newMesh(strings.parseIntOpt(&start[1]).unwrapOr(0))
+    var buf = array(SLOT_BYTES, byte(0))
+    var out = array(SLOT_BYTES, byte(0))
+    var outDone = 0
+    var inDone = 0
+    var lastInbox = 0
+    while true {
+        let now = time.monotonicNs()
+        if now - lastInbox > IDLE_MS * 1000000 / 2 {
+            lastInbox = now
+            obey(mut &m, mut &inbox, now / 1000000)
+            m.expire(now / 1000000)
+        }
+        let outTail = p.load(OUT_TAIL)
+        let inTail = p.load(IN_TAIL)
+        if outTail != outDone || inTail != inDone {
+            inDone = work(mut &p, mut &m, true, inDone, inTail, mut &buf, mut &out)
+            outDone = work(mut &p, mut &m, false, outDone, outTail, mut &buf, mut &out)
+            let _k = conf.sysCall(SYS_MESH_WAIT, outTail, inTail, 0, 0, 0)
+        } else {
+            // Fails when the time is up, too. Without a time it only fails without rings.
+            if conf.sysCall(SYS_MESH_WAIT, outTail, inTail, IDLE_MS, 0, 0) < 0 &&
+               conf.sysCall(SYS_MESH_WAIT, outTail, inTail, 0, 0, 0) < 0 {
+                eprintln("[lexplex mesh] the kernel has taken the rings away")
+                os.quit(1)
+            }
+        }
+    }
+    return 0
+}
+
+pub fn run(myIp: int): int {
+    let at = attach()
+    if at.isErr() { eprintln("[lexplex mesh] " + at.unwrapErr()); return 1 }
+    let cell.Pipe{tx: ptx, rx: prx} = cell.channel[str](64)
+    var tx = ptx
+    let h = cell.spawn(worker, prx)
+    if h.isErr() { eprintln("[lexplex mesh] no thread"); return 1 }
+    if tx.send(at.unwrap().toStr() + " " + myIp.toStr()).isErr() { return 1 }
+    println("ready")
+    let _f = io.flushStdout()
+    var pending = ""
+    var input = array(4096, byte(0))
+    while true {
+        let n = conf.readFd(0, mut &input[0..4096])
+        if n <= 0 { os.quit(0) }
+        pending += strFromBytes(&input[0..n])
+        while true {
+            let nl = strings.indexOf(&pending, "\n", 0)
+            if nl < 0 { break }
+            if tx.send(pending[0..nl].toStr()).isErr() { os.quit(1) }
+            pending = pending[(nl + 1)..len(pending)].toStr()
+        }
+    }
+    return 0
+}

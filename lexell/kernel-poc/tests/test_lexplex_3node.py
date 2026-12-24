@@ -38,6 +38,8 @@ def compile_lexplex_bins(work_dir: Path) -> tuple[Path, Path]:
     work_dir.mkdir(parents=True, exist_ok=True)
     lxl_watch = (
         list((e2e.KERNEL_POC / "user").glob("lexplex*.lxl"))
+        + list((e2e.KERNEL_POC / "user").glob("lexnet*.lxl"))
+        + list((e2e.KERNEL_POC / "user").glob("lexmesh*.lxl"))
         + [
             e2e.KERNEL_POC / "user" / "lexplex_probe.lxl",
             e2e.KERNEL_POC / "user" / "lexcas.lxl",

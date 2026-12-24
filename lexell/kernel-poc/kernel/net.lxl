@@ -2,6 +2,7 @@
 import "arch"
 import "./pmm"
 import "./extzone"
+import "./meshring"
 import "./ring"
 import "./virtio_net"
 import "./acpi"
@@ -198,6 +199,9 @@ pub const LEXWIRE_PORT: u16    = 9445
 pub const LEXWIRE_MAGIC: u16   = 0x4c58
 pub const LEXWIRE_DATA: byte   = 0x01
 pub const LEXWIRE_STALE: byte  = 0x80
+const LEXWIRE_SEALED: byte     = 0x02 // docs/LEXNET_MESH.md; user/lexmesh.lxl makes it
+const LEXWIRE_PLAIN: byte      = 0x03 // only within a sealed packet: what did not use LexWire
+const MESH_MAX_L4: int         = 1424 // of a sealed TCP segment or UDP datagram, with its header
 
 pub type VipRouteEntry = extern value record {
     pub vipIp: u32
@@ -782,6 +786,7 @@ pub type CoreNet = value record {
     arpValid: [16]byte
     pub dev: virtio_net.CoreNetDev
     pub bridge: NetBridge
+    pub mesh: meshring.MeshPort    // core 0's: traffic to other nodes that is sealed
     pub socketsPhys: u64
     pub hhdmBase: u64
     pub freeHead: u16
@@ -1231,6 +1236,7 @@ pub fn (net: mut &CoreNet) initOnBsp(
     net.initIpv6Defaults()
     net.dev               = virtio_net.CoreNetDev.empty()
     net.bridge            = NetBridge.empty()
+    net.mesh              = meshring.none()
     net.initSockets()
 
     match virtio_net.initOnBsp(pool, pm, kernelCr3, hhdmBase, ac, bspApicId, cpuCount, ap1ApicId) {
@@ -1346,7 +1352,193 @@ fn (net: mut &CoreNet) submitBridgeTx(pm: arch.PhysMapper, bufPhys: u64, totalEt
     return true
 }
 
+// Ports on which nodes speak to each other in the clear, or with encryption of their own:
+// Raft, gossip, the API, the HTTP ingress and the keys for everything else.
+fn meshExempt(port: u16): bool { return port >= 9440 && port <= 9444 }
+
+// Every frame passes here before it goes to the network card. One for a node that seals
+// goes to the sealing process instead, and to nobody if there is none: never out as it
+// is. In two steps, one after the other, because sends happen deep in the stack.
+const TO_CARD: int    = 0
+const TO_PROCESS: int = 1
+const TO_NOBODY: int  = 2
+
+fn (net: &CoreNet) meshRoute(pkt: &[byte], totalEth: int): int {
+    if totalEth < 42 || getU16BE(pkt, 12) != ETHERTYPE_IPV4 || !net.mesh.isNode(getU32BE(pkt, 30)) { return TO_CARD }
+    let proto = pkt[23]
+    if proto != IP_PROTO_TCP && proto != IP_PROTO_UDP { return TO_CARD }
+    if meshExempt(getU16BE(pkt, 36)) || (proto == IP_PROTO_TCP && meshExempt(getU16BE(pkt, 34))) { return TO_CARD }
+    // What did not use LexWire gets a header of 16 bytes, 8 more than the UDP header that
+    // what did loses.
+    if !net.mesh.active || pkt[14] != 0x45 || totalEth - 34 > MESH_MAX_L4 { return TO_NOBODY }
+    return TO_PROCESS
+}
+
+// Where to build a frame for a node that seals: in the ring already, so that what is to
+// be sealed ends up in its place. Never waits for the card, which may be waiting for us.
+fn (net: mut &CoreNet) allocMeshTx(pm: arch.PhysMapper, isLw: bool): u64 {
+    if !net.mesh.active || net.mesh.outFull() { return 0 }
+    let at = meshring.outSlot(&net.mesh, pm) + meshring.FRAME + u64(meshring.INNER) - (if isLw { 42 } else { 18 }) - net.pktOff()
+    pm.sliceMut[byte](at, 1)[0] = byte(0)          // the flags of the card's header, if there is one
+    return at
+}
+
+// Copies what is to be sealed into the next OUT slot, unless it was built there, and
+// returns its length.
+fn (net: &CoreNet) meshCopy(pm: arch.PhysMapper, bufPhys: u64, pkt: &[byte], totalEth: int): int {
+    let proto = pkt[23]                     // before the header goes over it
+    let isLw = proto == IP_PROTO_UDP && totalEth >= 58 && getU32BE(pkt, 34) == ((u32(LEXWIRE_PORT) << 16) | u32(LEXWIRE_PORT)) &&
+        getU16BE(pkt, 42) == LEXWIRE_MAGIC
+    let from = if isLw { 42 } else { 34 }
+    let hdr  = if isLw { 0 } else { 16 }
+    let n    = totalEth - from
+    let out  = pm.sliceMut[byte](meshring.outSlot(&net.mesh, pm) + meshring.FRAME + u64(meshring.INNER), hdr + n)
+    if !isLw {
+        for i in 0..16 { out[i] = 0 }
+        putU16BE(out, 0, LEXWIRE_MAGIC)
+        out[2] = LEXWIRE_PLAIN
+        out[3] = proto
+    }
+    if (bufPhys ^ meshring.outSlot(&net.mesh, pm)) >= meshring.SLOT_BYTES {
+        for i in 0..n { out[hdr + i] = pkt[from + i] }
+    }
+    if !isLw && !net.bridge.active && pm.sliceMut[byte](bufPhys, 1)[0] != 0 {
+        // The card was to finish the checksum: its field holds the pseudo-header's sum.
+        putU16BE(out, 16 + (if proto == IP_PROTO_TCP { 16 } else { 6 }), finishChecksum(onesCompAdd(0, &out[16..(16 + n)])))
+    }
+    return hdr + n
+}
+
+fn (net: mut &CoreNet) putMeshHeaders(pkt: mut &[byte], srcIp: u32, dstIp: u32, tos: byte, udpLen: int) {
+    putU16BE(pkt, 12, ETHERTYPE_IPV4)
+    pkt[14] = 0x45; pkt[15] = tos
+    putU16BE(pkt, 16, u16(20 + udpLen)); putU16BE(pkt, 18, net.nextIpId); net.nextIpId = net.nextIpId +% 1
+    putU16BE(pkt, 20, 0x4000); pkt[22] = 64; pkt[23] = IP_PROTO_UDP; putU16BE(pkt, 24, 0)
+    putU32BE(pkt, 26, srcIp); putU32BE(pkt, 30, dstIp)
+    putU16BE(pkt, 24, finishChecksum(onesCompAdd(0, &pkt[14..34])))
+    putU16BE(pkt, 34, LEXWIRE_PORT); putU16BE(pkt, 36, LEXWIRE_PORT)
+    putU16BE(pkt, 38, u16(udpLen)); putU16BE(pkt, 40, 0)
+}
+
+// What the process has done since: sealed packets go out, opened ones come in. Called by
+// the scheduler and not by poll, which is also called deep in the stack.
+pub fn (net: mut &CoreNet) pollMesh(pool: mut &pmm.FramePool, pm: arch.PhysMapper): bool {
+    if net.mesh.busy { return false }       // called from within itself
+    net.mesh.busy = true
+    net.mesh.lastWork = arch.rdtsc()
+    var did = false
+    var todo = meshring.doneCount(&net.mesh, pm, false)
+    while todo > 0 {
+        // Wait for the card and nothing comes in meanwhile. The other node may be waiting too.
+        if !net.bridge.active && !net.dev.hasTxSlot(pm) { net.mesh.doneSeen = true; break }
+        let d = meshring.sealedAt(&net.mesh, pm)
+        if d.n > 0 {
+            let total = meshring.OUTER + d.n
+            let bufPhys = net.allocEthTx(pm, total)
+            if bufPhys == 0 { net.mesh.doneSeen = true; break }
+            let pkt = pm.sliceMut[byte](bufPhys + net.pktOff(), total)
+            for i in 0..6 { pkt[i] = d.mac[i]; pkt[6 + i] = net.mac[i] }
+            net.putMeshHeaders(pkt, net.guestIp, d.ip, d.tos, 8 + d.n)
+            let sealed = pm.sliceMut[byte](d.phys, d.n)
+            for i in 0..d.n { pkt[meshring.OUTER + i] = sealed[i] }
+            let _ = net.submitClear(pm, bufPhys, total)
+            net.mesh.sent += 1
+        }
+        net.mesh.outSent = net.mesh.outSent +% 1
+        todo -= 1
+        did = true
+    }
+    todo = meshring.doneCount(&net.mesh, pm, true)
+    while todo > 0 && net.mesh.active {
+        let d = meshring.openedAt(&net.mesh, pm)
+        net.mesh.inTaken = net.mesh.inTaken +% 1
+        todo -= 1
+        did = true
+        if d.n > 0 {
+            net.mesh.received += 1
+            net.meshInput(pool, pm, &d)
+        }
+    }
+    net.mesh.busy = false
+    return did
+}
+
+fn (net: mut &CoreNet) meshInput(pool: mut &pmm.FramePool, pm: arch.PhysMapper, d: &meshring.Done) {
+    let frame = pm.sliceMut[byte](d.phys, meshring.INNER + d.n)
+    for i in 0..6 { frame[i] = net.mac[i]; frame[6 + i] = d.mac[i] }
+    net.putMeshHeaders(frame, d.ip, net.guestIp, 0, 24 + d.n)
+    let h = meshring.INNER
+    if getU16BE(frame, h) != LEXWIRE_MAGIC { return }
+    let svc = getU32BE(frame, h + 8)
+    let gen = getU32BE(frame, h + 12)
+    if frame[h + 2] == LEXWIRE_STALE {
+        net.handleLwStale(pool, pm, d.ip, svc, gen, getU16BE(frame, h + 4), getU16BE(frame, h + 6))
+    } else if frame[h + 2] == LEXWIRE_DATA {
+        net.handleTcp(pool, pm, frame, d.ip, h + 16, d.n - 16, true, svc, gen, frame[h + 3], getU16BE(frame, h + 4), getU16BE(frame, h + 6))
+    } else if frame[h + 2] == LEXWIRE_PLAIN && frame[h + 3] == IP_PROTO_TCP {
+        net.handleTcp(pool, pm, frame, d.ip, h + 16, d.n - 16, false, 0, 0, 0, 0, 0)
+    } else if frame[h + 2] == LEXWIRE_PLAIN && frame[h + 3] == IP_PROTO_UDP {
+        net.handleUdp(pool, pm, frame, d.ip, h + 16, d.n - 16)
+    }
+}
+
+// May this packet come in the clear from a node that seals? Only on the exempt ports.
+// An answer from one of them must belong to a connection: its source port alone could be
+// anybody's.
+fn (net: &CoreNet) clearAllowed(proto: byte, srcIp: u32, srcPort: u16, dstPort: u16): bool {
+    if meshExempt(dstPort) { return true }
+    if proto != IP_PROTO_TCP || !meshExempt(srcPort) { return false }
+    let sEnd = net.sockLoopEnd()
+    for i in 0..sEnd {
+        let ro = net.sockPtrRo(i)[0]
+        if ro.state != SOCK_FREE && ro.sockKind == SOCK_KIND_TCP && !ro.isLoopback && ro.localPort == dstPort &&
+           ro.remotePort == srcPort && ro.remoteIp == srcIp { return true }
+    }
+    return false
+}
+
+// A sealed packet goes to the sealing process; a clear one from a node that seals goes
+// nowhere, but for the exempt ports. True if handleIpv4 has no more to do with it.
+fn (net: mut &CoreNet) meshStops(pm: arch.PhysMapper, frame: &[byte]): bool {
+    let srcIp = getU32BE(frame, 26)
+    let proto = frame[23]
+    let off   = 14 + int(frame[14] & 0x0f) * 4
+    let n     = 14 + int(getU16BE(frame, 16)) - off
+    if (proto != IP_PROTO_TCP && proto != IP_PROTO_UDP) || n < 8 { return false }
+    let sport = getU16BE(frame, off)
+    let dport = getU16BE(frame, off + 2)
+    if net.mesh.active && proto == IP_PROTO_UDP && n >= 12 && sport == LEXWIRE_PORT && dport == LEXWIRE_PORT &&
+       getU16BE(frame, off + 8) == LEXWIRE_MAGIC && frame[off + 10] == LEXWIRE_SEALED {
+        let ulen = int(getU16BE(frame, off + 4))
+        if ulen >= 8 && ulen <= n { meshring.receive(mut &net.mesh, pm, srcIp, &frame[6..12], &frame[(off + 8)..(off + ulen)]) }
+        return true
+    }
+    return net.mesh.nodeCount != 0 && net.mesh.isNode(srcIp) && !net.clearAllowed(proto, srcIp, sport, dport)
+}
+
+fn (net: &CoreNet) isSealedPeer(sockIdx: int): bool {
+    return net.mesh.nodeCount != 0 && !meshExempt(net.sockPtrRo(sockIdx)[0].remotePort) &&
+        !meshExempt(net.sockPtrRo(sockIdx)[0].localPort) &&
+        (net.sockPtrRo(sockIdx)[0].sockFlags & SOCK_F_IPV6_WIRE) == 0 && net.mesh.isNode(net.sockPtrRo(sockIdx)[0].remoteIp)
+}
+
 fn (net: mut &CoreNet) submitEthTx(pm: arch.PhysMapper, bufPhys: u64, totalEth: int): bool {
+    if net.mesh.nodeCount != 0 {
+        let pkt = pm.sliceMut[byte](bufPhys + net.pktOff(), totalEth)
+        let to = net.meshRoute(pkt, totalEth)
+        if to == TO_PROCESS {
+            if net.mesh.outFull() { return false }
+            let dst = getU32BE(pkt, 30)      // before meshCopy, which writes over it in place
+            let n = net.meshCopy(pm, bufPhys, pkt, totalEth)
+            meshring.sendOut(mut &net.mesh, pm, dst, &pkt[0..6], pkt[15], n)
+            return true
+        }
+        if to == TO_NOBODY { net.mesh.dropped += 1; return true }
+    }
+    return net.submitClear(pm, bufPhys, totalEth)
+}
+
+fn (net: mut &CoreNet) submitClear(pm: arch.PhysMapper, bufPhys: u64, totalEth: int): bool {
     if net.bridge.active {
         return net.submitBridgeTx(pm, bufPhys, totalEth)
     }
@@ -2511,14 +2703,18 @@ pub fn (net: mut &CoreNet) writeTcpOptionsAt(
 }
 
 pub fn (net: &CoreNet) effectiveMss(sockIdx: int, isV6: bool, isLw: bool): int {
-    let baseMax = if isLw { TCP_VIP_MSS } else if isV6 { TCP6_MAX_MSS } else { TCP_MAX_MSS }
+    let sealed  = !isLw && !isV6 && net.isSealedPeer(sockIdx)
+    let baseMax = if isLw { TCP_VIP_MSS } else if isV6 { TCP6_MAX_MSS } else if sealed { MESH_MAX_L4 - 20 } else { TCP_MAX_MSS }
     if isLw || net.sockExtDirPhys == 0 || (net.sockPtrRo(sockIdx)[0].sockFlags & SOCK_F_HAS_EXT) == 0 {
         return baseMax
     }
     let extRo  = net.sockExtPtrRo(sockIdx)
-    let optLen = if (extRo[0].tcpOptFlags & TCP_OPT_F_TS) != 0 { 12 } else { 0 }
+    // With the SACK blocks, if there are any to report: a full segment must have room for them.
+    // A sealed one has none to spare: too big, it is lost, and with holes in both directions
+    // neither side could send again what the other lacks.
+    let optLen = net.tcpOptLenFor(sockIdx, TCP_ACK, true)
     let l2l3   = if isV6 { 54 } else { 34 }
-    let mtuCap = 1514 - l2l3 - 20 - optLen
+    let mtuCap = (if sealed { MESH_MAX_L4 } else { 1514 - l2l3 }) - 20 - optLen
     var mss    = if baseMax < mtuCap { baseMax } else { mtuCap }
     let pmss   = int(extRo[0].peerMss)
     if pmss >= 64 {
@@ -2674,7 +2870,9 @@ fn (net: mut &CoreNet) txTcpPayload4(
     let hdrLen   = tcpOff + tcpHdrL
     let totalEth = hdrLen + plen
     if totalEth > 1514 { return false }
-    let bufPhys = if net.bridge.active {
+    let bufPhys = if net.isSealedPeer(sockIdx) {
+        net.allocMeshTx(pm, isLw)
+    } else if net.bridge.active {
         net.allocBridgeTx(pm, totalEth)
     } else {
         virtio_net.allocTxBuf(mut &net.dev, pm, totalEth)
@@ -2718,11 +2916,7 @@ fn (net: mut &CoreNet) txTcpPayload4(
         psum = onesCompAdd(psum, &pkt[tcpOff..totalEth])
         putU16BE(pkt, tcpOff + 16, finishChecksum(psum))
     }
-    let sentOk = if net.bridge.active {
-        net.submitBridgeTx(pm, bufPhys, totalEth)
-    } else {
-        virtio_net.submitTxBuf(mut &net.dev, pm, bufPhys, totalEth)
-    }
+    let sentOk = net.submitEthTx(pm, bufPhys, totalEth)
     if sentOk && (flags & TCP_ACK) != 0 { net.sockPtr(sockIdx)[0].ackPending = false }
     return sentOk
 }
@@ -2886,6 +3080,18 @@ fn (net: mut &CoreNet) sendTcpZeroCopyScatter4(
     return sentOk
 }
 
+fn (net: mut &CoreNet) resendSealed(pm: arch.PhysMapper, sockIdx: int, seqNum: u32, payloadPhys: u64, payloadLen: int): bool {
+    // Sent once already, before the node began to seal; now in parts that fit.
+    let mss = net.effectiveMss(sockIdx, false, false)
+    var off = 0
+    while off < payloadLen {
+        let n = if payloadLen - off > mss { mss } else { payloadLen - off }
+        if !net.txTcpPayload4(pm, sockIdx, TCP_PSH | TCP_ACK, seqNum +% u32(off), pm.sliceMut[byte](payloadPhys + u64(off), n), 0, 0, n) { return false }
+        off += n
+    }
+    return true
+}
+
 fn (net: mut &CoreNet) sendTcpZeroCopyScatter(
     pm: arch.PhysMapper,
     sockIdx: int,
@@ -2896,6 +3102,7 @@ fn (net: mut &CoreNet) sendTcpZeroCopyScatter(
     if (net.sockPtrRo(sockIdx)[0].sockFlags & SOCK_F_IPV6_WIRE) != 0 {
         return net.sendTcpZeroCopyScatter6(pm, sockIdx, seqNum, payloadPhys, payloadLen)
     }
+    if net.isSealedPeer(sockIdx) { return net.resendSealed(pm, sockIdx, seqNum, payloadPhys, payloadLen) }
     return net.sendTcpZeroCopyScatter4(pm, sockIdx, seqNum, payloadPhys, payloadLen)
 }
 
@@ -2915,7 +3122,7 @@ pub fn (net: &CoreNet) canZeroCopySend(pm: arch.PhysMapper, sockIdx: int, payloa
     let s = net.sockPtrRo(sockIdx)[0]
     let isV6 = (s.sockFlags & SOCK_F_IPV6_WIRE) != 0
     let hasTso = if isV6 { net.dev.txTso6 } else { net.dev.txTso4 }
-    return s.sockKind == SOCK_KIND_TCP && !s.isLoopback && !net.isLwEnabled(pm, sockIdx) &&
+    return s.sockKind == SOCK_KIND_TCP && !s.isLoopback && !net.isLwEnabled(pm, sockIdx) && !net.isSealedPeer(sockIdx) &&
         (s.state == SOCK_ESTABLISHED || s.state == SOCK_CLOSE_WAIT) &&
         !net.bridge.active && net.dev.txCsumOffload && hasTso &&
         (s.sockFlags & SOCK_F_SHUT_WR) == 0 &&
@@ -3021,7 +3228,7 @@ fn (net: mut &CoreNet) txData(pm: arch.PhysMapper, sockIdx: int) {
     }
     let isLw        = net.isLwEnabled(pm, sockIdx)
     let hasTso      = if isV6 { net.dev.txTso6 } else { net.dev.txTso4 }
-    let useTso      = !net.bridge.active && net.dev.txCsumOffload && hasTso && !isLw && !hasSackPend
+    let useTso      = !net.bridge.active && net.dev.txCsumOffload && hasTso && !isLw && !hasSackPend && !net.isSealedPeer(sockIdx)
     let maxMss      = u32(net.effectiveMss(sockIdx, isV6, isLw))
     var empty: [1]byte = [0; 1]
     while true {
@@ -4356,7 +4563,7 @@ fn (net: mut &CoreNet) udpSendPacketExt(
     let totalUdp = 8 + plen
     let totalIp  = 20 + totalUdp
     let totalEth = 14 + totalIp
-    if totalEth > 1514 {
+    if totalEth > 1514 || (net.mesh.nodeCount != 0 && totalUdp > MESH_MAX_L4 && !meshExempt(dstPort) && net.mesh.isNode(dstIp)) {
         return -90 // -EMSGSIZE
     }
 
@@ -5441,19 +5648,6 @@ fn (net: mut &CoreNet) sendReset(pm: arch.PhysMapper, frame: &[byte], tcpOff: in
     if bufPhys == 0 { return }
     net.rstSent += 1
     let pkt = pm.sliceMut[byte](bufPhys + net.pktOff(), total)
-    if v6 {
-        net.writeEthIpv6Hdr(pkt, &frame[6..12], ipv6FromBytes(frame, 38), ipv6FromBytes(frame, 22), IP_PROTO_TCP, 20, 64)
-    } else {
-        for i in 0..6 { pkt[i] = frame[6 + i]; pkt[6 + i] = net.mac[i] }
-        putU16BE(pkt, 12, ETHERTYPE_IPV4)
-        pkt[14] = 0x45; pkt[15] = 0
-        putU16BE(pkt, 16, 40)
-        putU16BE(pkt, 18, net.nextIpId); net.nextIpId = net.nextIpId +% 1
-        putU16BE(pkt, 20, 0x4000); pkt[22] = 64; pkt[23] = IP_PROTO_TCP
-        putU16BE(pkt, 24, 0)
-        putU32BE(pkt, 26, getU32BE(frame, 30)); putU32BE(pkt, 30, getU32BE(frame, 26))
-        putU16BE(pkt, 24, finishChecksum(onesCompAdd(0, &pkt[14..34])))
-    }
     putU16BE(pkt, off + 0, getU16BE(frame, tcpOff + 2))
     putU16BE(pkt, off + 2, getU16BE(frame, tcpOff + 0))
     putU32BE(pkt, off + 4, seq)
@@ -5461,15 +5655,30 @@ fn (net: mut &CoreNet) sendReset(pm: arch.PhysMapper, frame: &[byte], tcpOff: in
     pkt[off + 12] = 0x50
     pkt[off + 13] = flags
     putU16BE(pkt, off + 14, 0); putU16BE(pkt, off + 16, 0); putU16BE(pkt, off + 18, 0)
-    var psum: u32 = 0
-    if v6 {
-        psum = u32(tcp6PseudoChecksum(ipv6FromBytes(frame, 38), ipv6FromBytes(frame, 22), 20))
-    } else {
-        psum = u32(tcpPseudoChecksum(getU32BE(frame, 30), getU32BE(frame, 26), 20))
-    }
-    psum = onesCompAdd(psum, &pkt[off..total])
-    putU16BE(pkt, off + 16, finishChecksum(psum))
+    if v6 { net.resetHeaders6(pkt, frame) } else { net.resetHeaders4(pkt, frame) }
     let _ = net.submitEthTx(pm, bufPhys, total)
+}
+
+// The rest of a reset, addresses turned round, and its checksums. Not part of sendReset
+// so that the send, deep in the stack, does not carry their locals.
+fn (net: mut &CoreNet) resetHeaders4(pkt: mut &[byte], frame: &[byte]) {
+    for i in 0..6 { pkt[i] = frame[6 + i]; pkt[6 + i] = net.mac[i] }
+    putU16BE(pkt, 12, ETHERTYPE_IPV4)
+    pkt[14] = 0x45; pkt[15] = 0
+    putU16BE(pkt, 16, 40)
+    putU16BE(pkt, 18, net.nextIpId); net.nextIpId = net.nextIpId +% 1
+    putU16BE(pkt, 20, 0x4000); pkt[22] = 64; pkt[23] = IP_PROTO_TCP
+    putU16BE(pkt, 24, 0)
+    putU32BE(pkt, 26, getU32BE(frame, 30)); putU32BE(pkt, 30, getU32BE(frame, 26))
+    putU16BE(pkt, 24, finishChecksum(onesCompAdd(0, &pkt[14..34])))
+    let psum = u32(tcpPseudoChecksum(getU32BE(frame, 30), getU32BE(frame, 26), 20))
+    putU16BE(pkt, 50, finishChecksum(onesCompAdd(psum, &pkt[34..54])))
+}
+
+fn (net: mut &CoreNet) resetHeaders6(pkt: mut &[byte], frame: &[byte]) {
+    net.writeEthIpv6Hdr(pkt, &frame[6..12], ipv6FromBytes(frame, 38), ipv6FromBytes(frame, 22), IP_PROTO_TCP, 20, 64)
+    let psum = u32(tcp6PseudoChecksum(ipv6FromBytes(frame, 38), ipv6FromBytes(frame, 22), 20))
+    putU16BE(pkt, 70, finishChecksum(onesCompAdd(psum, &pkt[54..74])))
 }
 
 // ---- receiving one ----------------------------------------------------------
@@ -5981,7 +6190,9 @@ fn (net: mut &CoreNet) handleTcpSyn(
         }
         net.activeCount += 1
         var empty: [1]byte = [0; 1]
-        let _ = net.sendTcpSegment(pm, childIdx, TCP_SYN | TCP_ACK, &empty[0..0])
+        // An IPv4 connection: not by way of sendTcpSegment, which would only add to the stack.
+        let nxt = net.sockPtrRo(childIdx)[0].sndNxt
+        let _ = net.txTcpPayload4(pm, childIdx, TCP_SYN | TCP_ACK, nxt, &empty[0..0], 0, 0, 0)
         let nSnd = net.sockPtrRo(childIdx)[0].sndNxt +% 1
         net.sockPtr(childIdx)[0].sndNxt = nSnd
         net.recordEpollNotify(listenIdx)
@@ -6253,8 +6464,11 @@ fn (net: mut &CoreNet) handleTcpEstRx(
                 }
             }
             let curTick = net.tick
+            let sealed = net.isSealedPeer(matchIdx)
             let s = net.sockPtr(matchIdx)
-            if drainedOoo || (s[0].sockFlags & SOCK_F_NODELAY) != 0 || s[0].ackPending || payloadLen >= 1024 {
+            // At once, or with the next segment, the answer, or the next tick. The latter for a
+            // node that seals: there an acknowledgement costs as much as a segment.
+            if drainedOoo || s[0].ackPending || (((s[0].sockFlags & SOCK_F_NODELAY) != 0 || payloadLen >= 1024) && !sealed) {
                 needAck = true
             } else if !needAck {
                 s[0].ackPending = true
@@ -6581,6 +6795,7 @@ fn (net: mut &CoreNet) handleIpv4(pool: mut &pmm.FramePool, pm: arch.PhysMapper,
     if !net.acceptIpv4AndLearn(frame, ihl, totalLen, dstIp, srcIp) {
         return
     }
+    if (net.mesh.active || net.mesh.nodeCount != 0) && net.meshStops(pm, frame) { return }
     let proto        = frame[23]
     let ipPayloadOff = 14 + ihl
     let ipPayloadLen = totalLen - ihl
@@ -8273,6 +8488,16 @@ fn (net: mut &CoreNet) rawSendIcmp6Ext(
     return i32(plen)
 }
 
+fn (net: &CoreNet) rawSrcIp6(sockIdx: int, dstIp6: Ipv6Addr, hopLim: mut &byte): Ipv6Addr {
+    if net.hasSockExt(sockIdx) {
+        let locIp6 = net.sockExtPtrRo(sockIdx)[0].localIp6
+        let rawHop = net.sockExtPtrRo(sockIdx)[0].ipv6HopLimit
+        if rawHop != 0 { hopLim = rawHop }
+        if !locIp6.isUnspecified() && !locIp6.isV4Mapped() { return locIp6 }
+    }
+    return net.selectSrcIp6(dstIp6)
+}
+
 pub fn (net: mut &CoreNet) rawSendTo6(
     pool: mut &pmm.FramePool,
     pm: arch.PhysMapper,
@@ -8306,16 +8531,8 @@ pub fn (net: mut &CoreNet) rawSendTo6(
         return net.rawSendTo6Loopback(pool, pm, data, dstIp6, isDgram, echoId)
     }
     if !net.ready { return -101 }
-    var srcIp6 = net.selectSrcIp6(dstIp6)
     var hopLim: byte = 64
-    if net.hasSockExt(sockIdx) {
-        let locIp6 = net.sockExtPtrRo(sockIdx)[0].localIp6
-        let rawHop = net.sockExtPtrRo(sockIdx)[0].ipv6HopLimit
-        if !locIp6.isUnspecified() && !locIp6.isV4Mapped() {
-            srcIp6 = locIp6
-        }
-        if rawHop != 0 { hopLim = rawHop }
-    }
+    let srcIp6 = net.rawSrcIp6(sockIdx, dstIp6, mut &hopLim)
     if srcIp6.isUnspecified() { return -101 }
     let hop6 = net.nextHopIp6(dstIp6)
     var dstMac: [6]byte = [0; 6]

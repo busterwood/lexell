@@ -1,0 +1,255 @@
+// kernel/meshring.lxl -- the memory that core 0 shares with the process that seals packets
+// between nodes (docs/LEXNET_MESH.md, user/lexmesh.lxl). Two rings, OUT for frames to be
+// sealed and IN for sealed ones from the network. The process rewrites a slot in place
+// and gives it back by moving an index, so each ring has one writer per index.
+//
+// What the process can write is a control page and the slots. All that must be true
+// whatever it does is in frames of the kernel's own: where the slots are, and to or from
+// which node each frame goes. Lengths are read once and checked.
+import "arch"
+import "./pmm"
+import "./ring"
+
+pub const SLOTS: u32       = 256
+pub const SLOT_BYTES: u64  = 2048
+pub const RING_PAGES: int  = 128
+pub const MAX_NODES: int   = 32
+
+// A slot: the frame's or packet's length, the result's length, the node; then, from
+// FRAME on, room for Ethernet, IPv4 and UDP, the outer header and the inner packet.
+const W_LEN: int       = 0
+const W_RESULT: int    = 1
+const W_NODE: int      = 2
+pub const FRAME: u64   = 16
+pub const OUTER: int   = 42               // where the UDP payload begins in a frame
+pub const INNER: int   = 58               // and behind the outer header, the inner packet
+pub const MAX_INNER: int = 1440
+pub const EXTRA: int   = 32               // outer header and tag
+
+// The control page, u32 words, each index on its own cache line.
+const OUT_TAIL: int  = 0                  // the kernel's
+const OUT_DONE: int  = 16                 // the process's
+const IN_TAIL: int   = 32
+const IN_DONE: int   = 48
+
+// The kernel's own frames, order 2.
+pub const DIR_ORDER: int   = 2
+const OFF_TO: u64          = 2048         // of each OUT slot: node, MAC, DSCP
+const OFF_SLEEP: u64       = 6144         // sequence, core, task slot of the sleeping process
+const OFF_KICK: u64        = 6160         // 1: core 0 has been told of slots given back, and has not looked yet
+const OFF_MSG: u64         = 6208         // the message that wakes it: made once, it is deep in the stack here
+const OFF_SCRATCH: u64     = 8192
+const OFF_FROM: u64        = 12288        // of each IN slot: node, MAC
+
+type To = extern value record {
+    ip: u32
+    mac: [6]byte
+    tos: byte
+    pad: byte
+    pad2: u32
+}
+
+pub type MeshPort = value record {
+    pub active: bool
+    pub busy: bool
+    pub localWake: bool
+    pub wakeDue: bool
+    pub doneSeen: bool         // the process says that slots have come back
+    pub waitKind: byte
+    pub nodeCount: u32
+    pub lastWork: u64          // on each core: when it last had to do with sealed packets
+    pub outTail: u32
+    pub outSent: u32
+    pub inTail: u32
+    pub inTaken: u32
+    pub waitCycles: u32
+    pub attachId: u32
+    pub cr3: u64               // page tables of the process, without the bits that differ by core
+    pub ctrlPhys: u64
+    pub dirPhys: u64
+    pub peerTx: u64            // where core 0 keeps its rings to the other cores
+    pub sent: u64
+    pub received: u64
+    pub dropped: u64           // to a sealed node, with nobody to seal
+    pub nodes: [32]u32
+}
+
+pub fn none(): MeshPort {
+    return MeshPort{
+        active: false, busy: false, localWake: false, wakeDue: false, doneSeen: false, waitKind: 0, nodeCount: 0, lastWork: 0, outTail: 0, outSent: 0,
+        inTail: 0, inTaken: 0, waitCycles: 0, attachId: 0, cr3: 0, ctrlPhys: 0, dirPhys: 0, peerTx: 0,
+        sent: 0, received: 0, dropped: 0, nodes: [0; 32]
+    }
+}
+
+pub fn (m: &MeshPort) isNode(ip: u32): bool {
+    for i in 0..int(m.nodeCount) { if m.nodes[i] == ip { return true } }
+    return false
+}
+
+fn word(m: &MeshPort, pm: arch.PhysMapper, at: int): u32 {
+    return arch.loadAcquireU32(&pm.sliceMut[u32](m.ctrlPhys, 64)[at])
+}
+
+pub fn slotPhys(m: &MeshPort, pm: arch.PhysMapper, inRing: bool, i: u32): u64 {
+    let n = int(i & (SLOTS - 1))
+    let page = (n >> 1) + (if inRing { RING_PAGES } else { 0 })
+    return pm.sliceMut[u64](m.dirPhys, 2 * RING_PAGES)[page] + u64(n & 1) * SLOT_BYTES
+}
+
+pub fn (m: &MeshPort) outFull(): bool { return m.outTail -% m.outSent >= SLOTS }
+
+// Wakes the process if it sleeps, or is about to: see beginSleep. sendOut and receive only
+// say that it is due: they run deep in the stack.
+pub fn wake(m: mut &MeshPort, pm: arch.PhysMapper) {
+    m.wakeDue = false
+    if !m.active { return }
+    arch.mfence()
+    let s = pm.sliceMut[u32](m.dirPhys + OFF_SLEEP, 3)
+    let seq = arch.loadAcquireU32(&s[0])
+    if seq == 0 { return }
+    arch.storeReleaseU32(mut &s[0], 0)
+    if s[1] == 0 || m.peerTx == 0 { m.localWake = true; return }
+    let at = arch.virtSliceMut[u64](m.peerTx, 256)[int(s[1] & 0xff)]
+    if at == 0 { return }
+    let tx = arch.virtSliceMut[ring.SpscRing](at, 1)
+    let words = pm.sliceMut[u32](m.dirPhys + OFF_MSG, 16)
+    words[4] = s[2]                         // FutexWakeTcbCmd: task slot, result 0, sequence
+    words[6] = seq
+    tx[0].pushSpin(pm.sliceMut[ring.KernelMsg](m.dirPhys + OFF_MSG, 1)[0], m.waitKind, m.waitCycles)
+}
+
+// The process says where it sleeps, then looks once more for work: `wake` publishes the
+// work, then looks whether anybody sleeps. One of the two sees the other. Runs on the
+// process's core, on core 0's record. True if it may sleep.
+pub fn beginSleep(m: &MeshPort, pm: arch.PhysMapper, seq: u32, coreId: byte, slot: int, outSeen: u32, inSeen: u32): bool {
+    let s = pm.sliceMut[u32](m.dirPhys + OFF_SLEEP, 3)
+    s[1] = u32(coreId)
+    s[2] = u32(slot)
+    arch.storeReleaseU32(mut &s[0], seq)
+    arch.mfence()
+    if word(m, pm, OUT_TAIL) == outSeen && word(m, pm, IN_TAIL) == inSeen { return true }
+    arch.storeReleaseU32(mut &s[0], 0)
+    return false
+}
+
+pub fn sleeper(m: &MeshPort, pm: arch.PhysMapper): int {
+    return int(pm.sliceMut[u32](m.dirPhys + OFF_SLEEP, 3)[2])
+}
+
+// The next free OUT slot, for `sendOut` once the inner packet is in it.
+pub fn outSlot(m: &MeshPort, pm: arch.PhysMapper): u64 { return slotPhys(m, pm, false, m.outTail) }
+
+pub fn sendOut(m: mut &MeshPort, pm: arch.PhysMapper, ip: u32, mac: &[byte], tos: byte, innerLen: int) {
+    let to = pm.sliceMut[To](m.dirPhys + OFF_TO, int(SLOTS))
+    let i = int(m.outTail & (SLOTS - 1))
+    to[i].ip = ip
+    for k in 0..6 { to[i].mac[k] = mac[k] }
+    to[i].tos = tos
+    let w = pm.sliceMut[u32](slotPhys(m, pm, false, m.outTail), 3)
+    w[W_LEN] = u32(innerLen); w[W_RESULT] = 0; w[W_NODE] = ip
+    m.outTail = m.outTail +% 1
+    arch.storeReleaseU32(mut &pm.sliceMut[u32](m.ctrlPhys, 64)[OUT_TAIL], m.outTail)
+    m.wakeDue = true
+}
+
+// A sealed packet from the network: the payload of its UDP datagram.
+pub fn receive(m: mut &MeshPort, pm: arch.PhysMapper, ip: u32, mac: &[byte], packet: &[byte]) {
+    let n = len(packet)
+    if n <= EXTRA || n > MAX_INNER + EXTRA || m.inTail -% m.inTaken >= SLOTS { m.dropped += 1; return }
+    let at = slotPhys(m, pm, true, m.inTail)
+    let b = pm.sliceMut[byte](at + FRAME + u64(OUTER), n)
+    for i in 0..n { b[i] = packet[i] }
+    let from = pm.sliceMut[To](m.dirPhys + OFF_FROM, int(SLOTS))
+    let i = int(m.inTail & (SLOTS - 1))
+    from[i].ip = ip
+    for k in 0..6 { from[i].mac[k] = mac[k] }
+    let w = pm.sliceMut[u32](at, 3)
+    w[W_LEN] = u32(n); w[W_RESULT] = 0; w[W_NODE] = ip
+    m.inTail = m.inTail +% 1
+    arch.storeReleaseU32(mut &pm.sliceMut[u32](m.ctrlPhys, 64)[IN_TAIL], m.inTail)
+    m.wakeDue = true
+}
+
+// True if core 0 has to be told. The process's core calls this after giving slots back,
+// core 0 calls `kicked` before it looks: again one of the two sees the other.
+pub fn needsKick(m: &MeshPort, pm: arch.PhysMapper): bool {
+    arch.mfence()
+    let k = pm.sliceMut[u32](m.dirPhys + OFF_KICK, 1)
+    if arch.loadAcquireU32(&k[0]) != 0 { return false }
+    arch.storeReleaseU32(mut &k[0], 1)
+    return true
+}
+
+pub fn kicked(m: &MeshPort, pm: arch.PhysMapper) {
+    arch.storeReleaseU32(mut &pm.sliceMut[u32](m.dirPhys + OFF_KICK, 1)[0], 0)
+    arch.mfence()
+}
+
+pub fn hasDone(m: &MeshPort, pm: arch.PhysMapper): bool {
+    return m.active && (word(m, pm, OUT_DONE) != m.outSent || word(m, pm, IN_DONE) != m.inTaken)
+}
+
+// How many slots the process has given back. An index outside what it was given counts
+// as none.
+pub fn doneCount(m: &MeshPort, pm: arch.PhysMapper, inRing: bool): u32 {
+    let done = word(m, pm, if inRing { IN_DONE } else { OUT_DONE })
+    let taken = if inRing { m.inTaken } else { m.outSent }
+    let given = (if inRing { m.inTail } else { m.outTail }) -% taken
+    let n = done -% taken
+    return if n <= given { n } else { 0 }
+}
+
+pub type Done = value record {
+    pub ip: u32
+    pub mac: [6]byte
+    pub tos: byte
+    pub n: int                 // length of the result, 0 for a packet to forget
+    pub phys: u64              // where it is
+}
+
+// The oldest OUT slot given back: the sealed packet.
+pub fn sealedAt(m: &MeshPort, pm: arch.PhysMapper): Done {
+    let to = pm.sliceMut[To](m.dirPhys + OFF_TO, int(SLOTS))[int(m.outSent & (SLOTS - 1))]
+    let at = slotPhys(m, pm, false, m.outSent)
+    let n = int(arch.loadAcquireU32(&pm.sliceMut[u32](at, 3)[W_RESULT]))
+    return Done{ip: to.ip, mac: to.mac, tos: to.tos, n: if n > EXTRA && n <= MAX_INNER + EXTRA { n } else { 0 }, phys: at + FRAME + u64(OUTER)}
+}
+
+// The oldest IN slot given back: the inner packet, copied to memory that the process
+// cannot write, behind room for the headers of a frame. `phys` is where that begins.
+pub fn openedAt(m: &MeshPort, pm: arch.PhysMapper): Done {
+    let from = pm.sliceMut[To](m.dirPhys + OFF_FROM, int(SLOTS))[int(m.inTaken & (SLOTS - 1))]
+    let at = slotPhys(m, pm, true, m.inTaken)
+    let n = int(arch.loadAcquireU32(&pm.sliceMut[u32](at, 3)[W_RESULT]))
+    if n < 24 || n > MAX_INNER { return Done{ip: from.ip, mac: from.mac, tos: 0, n: 0, phys: 0} }
+    let src = pm.sliceMut[byte](at + FRAME + u64(INNER), n)
+    let dst = pm.sliceMut[byte](m.dirPhys + OFF_SCRATCH, INNER + n)
+    for i in 0..n { dst[INNER + i] = src[i] }
+    return Done{ip: from.ip, mac: from.mac, tos: 0, n: n, phys: m.dirPhys + OFF_SCRATCH}
+}
+
+// ---- the process comes and goes
+
+pub fn detach(m: mut &MeshPort, pool: mut &pmm.FramePool, pm: arch.PhysMapper) {
+    if !m.active { return }
+    let dir = pm.sliceMut[u64](m.dirPhys, 2 * RING_PAGES)
+    for i in 0..(2 * RING_PAGES) { if dir[i] != 0 { pool.freeFrame(pm, dir[i]) } }
+    pool.freeFrame(pm, m.ctrlPhys)
+    pool.freeOrder(pm, m.dirPhys, DIR_ORDER)
+    m.active = false
+    m.localWake = false
+    m.cr3 = 0; m.ctrlPhys = 0; m.dirPhys = 0
+    m.outTail = 0; m.outSent = 0; m.inTail = 0; m.inTaken = 0
+}
+
+// Takes over the caller's reference to each page: the directory holds them.
+pub fn attach(m: mut &MeshPort, pm: arch.PhysMapper, cr3: u64, ctrlPhys: u64, dirPhys: u64, peerTx: u64, waitKind: byte, waitCycles: u32) {
+    let c = pm.sliceMut[u32](ctrlPhys, 64)
+    for i in 0..64 { c[i] = 0 }
+    m.cr3 = arch.cr3Phys(cr3); m.ctrlPhys = ctrlPhys; m.dirPhys = dirPhys
+    m.peerTx = peerTx; m.waitKind = waitKind; m.waitCycles = waitCycles
+    pm.sliceMut[ring.KernelMsg](dirPhys + OFF_MSG, 1)[0] = ring.KernelMsg.futexWakeTcb(0, 0, 0)
+    m.attachId = m.attachId +% 1
+    m.active = true
+}

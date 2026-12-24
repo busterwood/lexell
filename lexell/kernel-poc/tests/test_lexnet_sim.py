@@ -90,6 +90,12 @@ def main() -> int:
                 if res.returncode != 0:
                     raise RuntimeError(f"address lists: {res.stdout}{res.stderr}")
             print("  " + res.stdout.strip())
+            sealing = Path(td) / "lexmesh"  # seal, open and keys of the traffic between nodes
+            for cmd in ([LXLC, str(KERNEL_POC / "user" / "lexmesh_test.lxl"), "-O", "-o", str(sealing)], [str(sealing)]):
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+                if res.returncode != 0:
+                    raise RuntimeError(f"sealing: {res.stdout}{res.stderr}")
+            print("  " + res.stdout.strip())
         print(f"PASS test_lexnet_sim ({time.monotonic() - t0:.2f}s of runs)")
     return 0
 
