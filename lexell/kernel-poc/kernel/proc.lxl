@@ -32,6 +32,8 @@ import "./ffdc"
 import "./vippub"
 
 const SYS_CLONE: u64            = 56
+const SYS_FORK: u64             = 57
+const SYS_VFORK: u64            = 58
 const CLONE_THREAD: u64         = 0x0001_0000
 const CLONE_SETTLS: u64         = 0x0008_0000
 const CLONE_PARENT_SETTID: u64  = 0x0010_0000
@@ -1009,6 +1011,89 @@ fn privFutexOwnerCore(core: &tcb.CoreLocal, idx: int): byte {
     return core.coreId
 }
 
+const FUTEX_KEY_PRIV_BIT: u64 = 0x8000_0000_0000_0000
+const FUTEX_KEY_VA_MASK: u64  = 0x0000_7fff_ffff_fffc
+
+fn isPrivFutexKey(key: u64): bool {
+    return (key & FUTEX_KEY_PRIV_BIT) != 0
+}
+
+fn taskTgid(core: &tcb.CoreLocal, idx: int): u16 {
+    let t = core.tcbPtrRo(idx)[0].tgid
+    return if t != 0 { t } else { core.tcbPtrRo(idx)[0].id }
+}
+
+// Private futexes are keyed by (tgid, uaddr) so a COW break triggered by fork()
+// never splits waiters and wakers onto different physical frames.
+fn futexKey(tgid: u16, uaddr: u64, physAddr: u64, pte: u64): u64 {
+    if (pte & vm.PTE_SHARED) == 0 {
+        return FUTEX_KEY_PRIV_BIT | (u64(tgid) << 47) | (uaddr & FUTEX_KEY_VA_MASK)
+    }
+    return physAddr
+}
+
+fn findCr3OwnerSlot(core: &tcb.CoreLocal, cr3: u64): int {
+    var fallback = -1
+    for t in 0..core.tcbLoopEnd() {
+        var live = false
+        match core.tcbPtrRo(t)[0].state {
+            tcb.TaskState.Free, tcb.TaskState.Zombie {}
+            else { live = true }
+        }
+        if live && core.tcbPtrRo(t)[0].regs.cr3 == cr3 {
+            if !core.tcbPtrRo(t)[0].isThread { return t }
+            if fallback < 0 { fallback = t }
+        }
+    }
+    return fallback
+}
+
+fn resolveFutexCowAndFlush(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    mmIdx: int,
+    cr3: u64,
+    pageVa: u64
+) {
+    let _d = vm.resolveDemandPage(mut &core.pool, pm, cr3, pageVa, true, false)
+    if vm.resolveCowPage(mut &core.pool, pm, cr3, pageVa) {
+        mm.flushLocalVa(core, cr3, pageVa)
+        let targetIdx = if mmIdx >= 0 { mmIdx } else { findCr3OwnerSlot(core, cr3) }
+        if targetIdx >= 0 {
+            mm.performTlbShootdownForTaskVa(core, targetIdx, cr3, pageVa)
+        }
+    }
+}
+
+fn resolveFutexWordPhys(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    key: u64,
+    cr3: u64,
+    forWrite: bool
+): Option[u64] {
+    if !isPrivFutexKey(key) {
+        return Some(key)
+    }
+    if cr3 == 0 { return None }
+    let va = key & FUTEX_KEY_VA_MASK
+    let pageVa = va & pmm.PAGE_MASK
+    if forWrite && core.pool.ownsFrame(cr3) {
+        resolveFutexCowAndFlush(core, pm, -1, cr3, pageVa)
+    }
+    let pte = match vm.lookupUserPte(pm, cr3, pageVa) {
+        Some(e) { e }
+        None    { return None }
+    }
+    if forWrite && (pte & vm.PTE_WRITABLE) == 0 { return None }
+    let pagePhys = if (pte & vm.PTE_HUGE) != 0 {
+        (pte & vm.HUGE_PAGE_MASK) + (pageVa & 0x001f_f000)
+    } else {
+        pte & vm.PTE_ADDR_MASK
+    }
+    return Some(pagePhys + (va & 0xfff))
+}
+
 fn futexOwnerForPte(core: &tcb.CoreLocal, privOwner: byte, physAddr: u64, pte: u64): byte {
     if (pte & vm.PTE_SHARED) == 0 { return privOwner }
     return futexOwnerCore(core, physAddr)
@@ -1347,12 +1432,14 @@ fn fillSpawnHandoff(
     let rf32 = meta.regs.rflags & 0xffff_ffff
     let cLen = if len(cwdSlice) > 4095 { 4095 } else { len(cwdSlice) }
     h[0].meta             = meta
-    if meta.isMigration == 0 {
+    if meta.isMigration == 0 && meta.padMig == 0 {
         h[0].meta.regs.rax = 0
         h[0].meta.regs.rcx = meta.regs.rip
         h[0].meta.regs.r11 = rf32
     }
-    h[0].meta.regs.rflags = rf32 | 0x0202
+    if meta.padMig == 0 {
+        h[0].meta.regs.rflags = rf32 | 0x0202
+    }
     h[0].meta.cwdLen      = u16(cLen)
     h[0].meta.umask       = meta.umask & 0x1ff
     h[0].meta.hasSigTable = if leaderIdx >= 0 { byte(1) } else { byte(0) }
@@ -1467,7 +1554,7 @@ fn handleSpawnThreadMsg(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm
     } else {
         sendFreeFramesMsg(core, txPeer, msg.senderCore, cmd.handoffPhys, int(cmd.pages))
         if m.leaderCore != core.coreId {
-            sendToCore(core, txPeer, m.leaderCore, ring.KernelMsg.threadExited(core.coreId, m.regs.cr3, u32(m.tid), m.enclave))
+            sendToCore(core, txPeer, m.leaderCore, ring.KernelMsg.threadExited(core.coreId, m.regs.cr3, 0, u32(m.tid), m.tgid, m.enclave))
         }
     }
 }
@@ -1597,6 +1684,20 @@ fn sendFdProxyAck(
     }
     sendToCore(core, txPeer, dstCore, ring.KernelMsg.fdProxyAck(core.coreId, ring.FdProxyAckCmd{
         retRax: resRax, auxVal: auxVal, seq: seq, callerSlot: callerSlot
+    }))
+}
+
+fn sendRelocSetFd(
+    core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, dstCore: byte,
+    lSlot: int, fd: int, tw: u64, fdFlags: byte, cr3: u64,
+    relay: bool, relayCore: byte, seq: u32, callerSlot: u16, retRax: u64
+) {
+    let flagsMeta = u64(fdFlags) |
+        (if relay { (u64(relayCore) << 8) | (u64(1) << 16) } else { u64(0) })
+    sendToCore(core, txPeer, dstCore, ring.KernelMsg.fdProxyReq(core.coreId, ring.FdProxyReqCmd{
+        cr3: tw, arg1: retRax, arg2: flagsMeta, arg3: u64(lSlot),
+        seq: seq, fdOrResId: u32(fd), lenOrFlags: u32((cr3 >> 12) & 0xffff_ffff),
+        callerSlot: callerSlot, fdOp: ring.FD_OP_RELOC_SET_FD
     }))
 }
 
@@ -1923,8 +2024,14 @@ fn proxyNonSockRead(
             let maxPage  = u64(4096) - pageOff
             let rem      = count - totalRead
             let clampLen = u32(if rem < maxPage { rem } else { maxPage })
-            let _dp = vm.resolveDemandPage(mut &core.pool, pm, cr3, va & pmm.PAGE_MASK, true, false)
-            let _cp = vm.resolveCowPage(mut &core.pool, pm, cr3, va & pmm.PAGE_MASK)
+            let pageVa = va & pmm.PAGE_MASK
+            if core.pool.refBase == 0 || core.pool.ownsFrame(cr3) {
+                let _dp = vm.resolveDemandPage(mut &core.pool, pm, cr3, pageVa, true, false)
+                if vm.resolveCowPage(mut &core.pool, pm, cr3, pageVa) {
+                    mm.flushLocalVa(core, cr3, pageVa)
+                    mm.performTlbShootdownForTaskVa(core, core.fdOwner(lSlot), cr3, pageVa)
+                }
+            }
             var physPage: u64 = 0
             match vm.lookupUserWritablePage(pm, cr3, va & pmm.PAGE_MASK) {
                 Some(p) { physPage = p }
@@ -2456,6 +2563,12 @@ fn handleFdProxySockAsyncOp(
         var sIdx = int(fdOrResId)
         var addrLenArg = arg2
         var isNonBlk = (lenOrFlags & 1) != 0
+        var relocRelay = false
+        var relocLCore: byte = core.coreId
+        var relocLSlot: int = 0
+        var relocFd: int = 0
+        var relocFdFlags: byte = 0
+        var relocTw: u64 = 0
         if fdOp == ring.FD_OP_RELOC_CONNECT {
             let fd = int(fdOrResId)
             addrLenArg = u64(lenOrFlags)
@@ -2465,6 +2578,7 @@ fn handleFdProxySockAsyncOp(
             let epC = byte((arg2 >> 16) & 0xff)
             let epRaw = (arg2 >> 32) & 0xffff_ffff
             let lSlot = int(arg3 & 0xffff)
+            let lCore = byte((arg3 >> 16) & 0xff)
             isNonBlk = (fdFlags & tcb.FD_FLAG_NONBLOCK) != 0
             sIdx = if relV6 {
                 core.net.allocSocketV6(mut &core.pool, pm, net.SOCK_KIND_TCP)
@@ -2478,7 +2592,19 @@ fn handleFdProxySockAsyncOp(
             if relV6 && relV6Only { core.net.setSockV6Only(sIdx, true) }
             if isNonBlk { core.net.sockPtr(sIdx)[0].sockFlags |= net.SOCK_F_NONBLOCK }
             let tw = ring.makeFdTarget(1, tcb.FD_SOCKET, core.coreId, u32(sIdx))
-            let _uRel = core.setTgidFd(pm, lSlot, fd, tw, fdFlags, 0)
+            if lCore == core.coreId {
+                let _uRel = core.setTgidFd(pm, lSlot, fd, tw, fdFlags, 0)
+            } else if senderCore == lCore {
+                // FIFO on ring core 0 -> lCore guarantees FD_OP_RELOC_SET_FD runs before OP_FD_PROXY_ACK.
+                sendRelocSetFd(core, txPeer, lCore, lSlot, fd, tw, fdFlags, cr3, false, 0, 0, 0, 0)
+            } else {
+                relocRelay = true
+                relocLCore = lCore
+                relocLSlot = lSlot
+                relocFd = fd
+                relocFdFlags = fdFlags
+                relocTw = tw
+            }
             if epRaw < u64(0x7fff_ffff) {
                 let epN = i32(epRaw)
                 core.net.sockPtr(sIdx)[0].waitHead.nodeIdx = epN
@@ -2510,13 +2636,31 @@ fn handleFdProxySockAsyncOp(
         }
         let rc = syscall_net.proxySockConnect(core, pm, cr3, sIdx, arg1, addrLenArg, senderCore, callerSlot, seq)
         if rc == 0 {
-            sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, 0, 0)
+            if relocRelay {
+                sendRelocSetFd(core, txPeer, relocLCore, relocLSlot, relocFd, relocTw, relocFdFlags, cr3, true, senderCore, seq, callerSlot, 0)
+            } else {
+                sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, 0, 0)
+            }
         } else if rc < 0 {
-            sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, 0 -% u64(-int(rc)), 0)
+            let errRet = 0 -% u64(-int(rc))
+            if relocRelay {
+                sendRelocSetFd(core, txPeer, relocLCore, relocLSlot, relocFd, relocTw, relocFdFlags, cr3, true, senderCore, seq, callerSlot, errRet)
+            } else {
+                sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, errRet, 0)
+            }
         } else if isNonBlk {
-            sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, ~u64(114), 0)
-        } else if !enqueueProxyWaiter(core, pm, senderCore, callerSlot, seq, ring.FD_OP_CONNECT, slaClass, u32(sIdx), if isNonBlk { u32(1) } else { u32(0) }, cr3, arg1, addrLenArg, arg3, 0) {
-            sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, ~u64(10), 0)
+            if relocRelay {
+                sendRelocSetFd(core, txPeer, relocLCore, relocLSlot, relocFd, relocTw, relocFdFlags, cr3, true, senderCore, seq, callerSlot, ~u64(114))
+            } else {
+                sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, ~u64(114), 0)
+            }
+        } else {
+            if relocRelay {
+                sendRelocSetFd(core, txPeer, relocLCore, relocLSlot, relocFd, relocTw, relocFdFlags, cr3, false, 0, 0, 0, 0)
+            }
+            if !enqueueProxyWaiter(core, pm, senderCore, callerSlot, seq, ring.FD_OP_CONNECT, slaClass, u32(sIdx), if isNonBlk { u32(1) } else { u32(0) }, cr3, arg1, addrLenArg, arg3, 0) {
+                sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, ~u64(10), 0)
+            }
         }
         return
     }
@@ -3805,6 +3949,21 @@ fn handleFdProxyReq(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: ar
         }
         return
     }
+    if fdOp == ring.FD_OP_RELOC_SET_FD {
+        let lSlot = int(cmd.arg3 & 0xffff)
+        let fdFlags = byte(cmd.arg2 & 0xff)
+        if lSlot >= 0 && lSlot < int(core.tcbCap) &&
+           core.tcbPtrRo(lSlot)[0].fdTableL0Phys != 0 &&
+           core.tcbPtrRo(lSlot)[0].leaderCore == core.coreId &&
+           (cmd.lenOrFlags == 0 || (core.tcbPtrRo(lSlot)[0].regs.cr3 >> 12) == u64(cmd.lenOrFlags)) {
+            let _uRel = core.setTgidFd(pm, lSlot, int(cmd.fdOrResId), cmd.cr3, fdFlags, 0)
+        }
+        if ((cmd.arg2 >> 16) & 1) != 0 {
+            let relayCore = byte((cmd.arg2 >> 8) & 0xff)
+            sendFdProxyAck(core, txPeer, relayCore, cmd.seq, cmd.callerSlot, cmd.arg1, 0)
+        }
+        return
+    }
     if fdOp == ring.FD_OP_EPOLL_CTL_ASYNC {
         let _uEp = syscall_net.proxyEpollCtl(core, pm, cmd.cr3, cmd.arg2, int(cmd.fdOrResId), u64(cmd.lenOrFlags), cmd.arg1, 0)
         return
@@ -5056,6 +5215,12 @@ fn handleFdProxyNonExecAck(
             core.clearCont(callerSlot)
             core.tcbPtr(callerSlot)[0].regs.rip = core.tcbPtrRo(callerSlot)[0].regs.rip -% 2
             core.tcbPtr(callerSlot)[0].regs.rax = uVa2
+            core.enqueueReadySlot(u16(callerSlot))
+            return
+        }
+        if uVa1 == 2 {
+            flushLocalCr3(core, core.tcbPtrRo(callerSlot)[0].regs.cr3)
+            core.clearCont(callerSlot)
             core.enqueueReadySlot(u16(callerSlot))
             return
         }
@@ -7085,13 +7250,20 @@ fn handleInboundMsg(
             let b        = tcb.futexBucket(cmd.physAddr)
             core.futexBucketCounts[b] += 1
             arch.mfence()
-            let pagePhys = cmd.physAddr & pmm.PAGE_MASK
-            let words    = pm.sliceMut[u32](pagePhys, 1024)
-            let curVal   = arch.loadAcquireU32(&words[int(cmd.physAddr & 0xfff) >> 2])
-            let added    = (curVal == cmd.expected) && addFutexWaiter(core, msg.senderCore, u16(cmd.tcbIdx & 0xffff), cmd.physAddr, cmd.bitset, cmd.waitSeq)
+            var added = false
+            var failCode: i32 = -11
+            match resolveFutexWordPhys(core, pm, cmd.physAddr, cmd.cr3, false) {
+                Some(wPhys) {
+                    let pagePhys = wPhys & pmm.PAGE_MASK
+                    let words    = pm.sliceMut[u32](pagePhys, 1024)
+                    let curVal   = arch.loadAcquireU32(&words[int(wPhys & 0xfff) >> 2])
+                    added = (curVal == cmd.expected) && addFutexWaiter(core, msg.senderCore, u16(cmd.tcbIdx & 0xffff), cmd.physAddr, cmd.bitset, cmd.waitSeq)
+                }
+                None { failCode = -14 }
+            }
             core.futexBucketCounts[b] -= 1
             if !added {
-                sendToCore(core, txPeer, msg.senderCore, ring.KernelMsg.futexWakeTcb(cmd.tcbIdx, -11, cmd.waitSeq))
+                sendToCore(core, txPeer, msg.senderCore, ring.KernelMsg.futexWakeTcb(cmd.tcbIdx, failCode, cmd.waitSeq))
             }
         }
         ring.OP_FUTEX_WAKE {
@@ -7111,19 +7283,27 @@ fn handleInboundMsg(
             var res: i32 = 0
             var reqCnt: u32 = 0
             var cmpFail = false
+            var faultFail = false
             if cmd.hasCmp != 0 {
-                let pagePhys = cmd.physAddr1 & pmm.PAGE_MASK
-                let words    = pm.sliceMut[u32](pagePhys, 1024)
-                let curVal   = arch.loadAcquireU32(&words[int(cmd.physAddr1 & 0xfff) >> 2])
-                if curVal != cmd.cmpVal { cmpFail = true }
+                match resolveFutexWordPhys(core, pm, cmd.physAddr1, cmd.cr3, false) {
+                    Some(wPhys) {
+                        let pagePhys = wPhys & pmm.PAGE_MASK
+                        let words    = pm.sliceMut[u32](pagePhys, 1024)
+                        let curVal   = arch.loadAcquireU32(&words[int(wPhys & 0xfff) >> 2])
+                        if curVal != cmd.cmpVal { cmpFail = true }
+                    }
+                    None { faultFail = true }
+                }
             }
             let owner2 = cmd.ownerCore2
-            if cmpFail {
+            if faultFail {
+                res = -14 // -EFAULT
+            } else if cmpFail {
                 res = -11 // -EAGAIN
             } else {
                 res = i32(futexRequeueCore(core, txPeer, cmd.physAddr1, cmd.physAddr2, owner2, cmd.maxWake, cmd.maxRequeue, mut &reqCnt))
             }
-            if !cmpFail && reqCnt > 0 && owner2 != core.coreId {
+            if !faultFail && !cmpFail && reqCnt > 0 && owner2 != core.coreId {
                 sendToCore(core, txPeer, owner2, ring.KernelMsg.futexRequeueBarrier(core.coreId, cmd.callerCore, cmd.callerTcbIdx, res, cmd.waitSeq))
             } else if cmd.waitSeq != 0 {
                 if cmd.callerCore == core.coreId {
@@ -7136,12 +7316,20 @@ fn handleInboundMsg(
         ring.OP_FUTEX_WAKE_OP {
             let cmd = msg.decodeFutexWakeOp()
             var cmpOk = false
-            let ok = futexWakeOpApply(pm, cmd.physAddr2, cmd.opVal, mut &cmpOk)
-            if !ok {
+            var errCode: i32 = 0
+            match resolveFutexWordPhys(core, pm, cmd.physAddr2, cmd.cr3, true) {
+                Some(wPhys2) {
+                    if !futexWakeOpApply(pm, wPhys2, cmd.opVal, mut &cmpOk) {
+                        errCode = -38
+                    }
+                }
+                None { errCode = -14 }
+            }
+            if errCode != 0 {
                 if cmd.callerCore == core.coreId {
-                    wakeLocalFutexWaiter(core, int(cmd.callerTcbIdx), -38, cmd.waitSeq)
+                    wakeLocalFutexWaiter(core, int(cmd.callerTcbIdx), errCode, cmd.waitSeq)
                 } else {
-                    sendToCore(core, txPeer, cmd.callerCore, ring.KernelMsg.futexWakeTcb(cmd.callerTcbIdx, -38, cmd.waitSeq))
+                    sendToCore(core, txPeer, cmd.callerCore, ring.KernelMsg.futexWakeTcb(cmd.callerTcbIdx, errCode, cmd.waitSeq))
                 }
             } else {
                 var w2: u32 = 0
@@ -7222,6 +7410,34 @@ fn handleInboundMsg(
                     }
                 }
                 if ownerIdx >= 0 {
+                    if cmd.clearChildTid != 0 && (cmd.clearChildTid & 3) == 0 && cmd.clearChildTid < uaccess.USER_STACK_TOP {
+                        let pageVa = cmd.clearChildTid & pmm.PAGE_MASK
+                        if core.pool.ownsFrame(cmd.cr3) {
+                            resolveFutexCowAndFlush(core, pm, ownerIdx, cmd.cr3, pageVa)
+                        }
+                        match vm.lookupUserPte(pm, cmd.cr3, pageVa) {
+                            Some(cPte) {
+                                if (cPte & vm.PTE_WRITABLE) != 0 {
+                                    let pagePhys = if (cPte & vm.PTE_HUGE) != 0 {
+                                        (cPte & vm.HUGE_PAGE_MASK) + (cmd.clearChildTid & 0x001f_f000)
+                                    } else {
+                                        cPte & vm.PTE_ADDR_MASK
+                                    }
+                                    let words = pm.sliceMut[u32](pagePhys, 1024)
+                                    arch.storeReleaseU32(mut &words[int(cmd.clearChildTid & 0xfff) >> 2], 0)
+                                    let ctidPhys = pagePhys + (cmd.clearChildTid & 0xfff)
+                                    let ctidKey = futexKey(cmd.tgid, cmd.clearChildTid, ctidPhys, cPte)
+                                    let ownerCtid = futexOwnerForPte(core, core.coreId, ctidPhys, cPte)
+                                    if ownerCtid == core.coreId {
+                                        let _w = futexWakeBitset(core, txPeer, ctidKey, 1, 0xffff_ffff)
+                                    } else {
+                                        sendToCore(core, txPeer, ownerCtid, ring.KernelMsg.futexWake(core.coreId, ctidKey, 1, 0xffff_ffff, core.coreId, 0, 0, 0, msg.enclave))
+                                    }
+                                }
+                            }
+                            None {}
+                        }
+                    }
                     if core.tcbPtrRo(ownerIdx)[0].remoteLiveCount > 0 {
                         core.tcbPtr(ownerIdx)[0].remoteLiveCount -= 1
                     }
@@ -7935,6 +8151,77 @@ fn tryFastPollRpcAck(
     return false
 }
 
+fn maybePretouchRemoteSignalFrame(core: mut &tcb.CoreLocal, idx: int, eff: u64) {
+    var cr3: u64 = 0
+    var lCore: byte = 0
+    var lSlot: u16 = 0
+    var sig: int = 0
+    var altSp: u64 = 0
+    var altSz: u64 = 0
+    var rsp: u64 = 0
+    var sigFlag: byte = 0
+    var valid = false
+    if true {
+        let t = core.tcbPtrRo(idx)
+        if t[0].fdTableL0Phys != 0 && t[0].leaderCore != core.coreId && t[0].regs.cr3 != 0 {
+            let fSig = int(t[0].faultSig)
+            if fSig >= 1 && fSig <= 64 && (eff & (u64(1) << (fSig - 1))) != 0 {
+                sig = fSig
+            } else {
+                for s in 1..65 {
+                    if (eff & (u64(1) << (s - 1))) != 0 {
+                        sig = s
+                        break
+                    }
+                }
+            }
+            if sig != 0 && sig != 9 {
+                let sigSlot = sig - 1
+                if t[0].sigHandlers[sigSlot] > 1 && t[0].sigRestorers[sigSlot] != 0 {
+                    cr3     = t[0].regs.cr3
+                    lCore   = t[0].leaderCore
+                    lSlot   = t[0].fdLeaderIdx
+                    altSp   = t[0].sigAltSp
+                    altSz   = t[0].sigAltSize
+                    rsp     = t[0].regs.rsp
+                    sigFlag = t[0].sigFlags[sigSlot]
+                    valid   = true
+                }
+            }
+        }
+    }
+    if !valid { return }
+    let onAltNow  = altSz >= 2048 && altSp != 0 && rsp >= altSp && rsp <= (altSp +% altSz)
+    let switchAlt = (sigFlag & tcb.SA_FLAG_ONSTACK) != 0 && altSz >= 2048 && altSp != 0 && !onAltNow
+    let stackTop  = if switchAlt { altSp +% altSz } else { rsp }
+    let stackMin  = if switchAlt { altSp } else { u64(0) }
+    let redZone: u64 = if switchAlt { u64(0) } else { u64(128) }
+    if stackTop < stackMin +% redZone +% 2048 { return }
+    let fpregsVa  = (stackTop -% redZone -% 836) & ~u64(63)
+    let infoVa    = fpregsVa -% 128
+    let frameBase = (infoVa -% 968) & ~u64(15)
+    let newRsp    = frameBase -% 8
+    let frameEnd  = fpregsVa + 836
+    let pm = arch.PhysMapper.newWithInvpcid(core.hhdmBase, core.hasInvpcid != 0)
+    if !uaccess.needsDemandOrCowPretouch(pm, cr3, newRsp, frameEnd - newRsp) { return }
+    let seq = core.fdProxySeq
+    core.fdProxySeq = seq +% 1
+    core.tcbPtr(idx)[0].proxyReqSeq   = seq
+    core.tcbPtr(idx)[0].proxyWaitCore = lCore
+    core.tcbPtr(idx)[0].proxyOp       = ring.FD_OP_PRETOUCH
+    core.parkTask(idx, tcb.SyscallCont.WaitFdProxy {
+        userBufVa: 2, userBufVa2: 0, reqOp: ring.FD_OP_PRETOUCH, outLen: 0, dirWriteToUser: false
+    })
+    if core.pushPeerMsg(lCore, ring.KernelMsg.fdProxyReq(core.coreId, ring.FdProxyReqCmd{
+        cr3: 0, arg1: newRsp, arg2: frameEnd - newRsp, arg3: u64(lSlot),
+        seq: seq, fdOrResId: 0, lenOrFlags: 0, callerSlot: u16(idx), fdOp: ring.FD_OP_PRETOUCH
+    })) {
+        arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
+    }
+    core.clearCont(idx)
+    core.tcbPtr(idx)[0].state = tcb.TaskState.Running
+}
+
 pub fn resumeActiveSlot(core: mut &tcb.CoreLocal, slotIdx: int): never {
     let masked = slotIdx
     if hasPendingInboundFast(core) {
@@ -7946,6 +8233,7 @@ pub fn resumeActiveSlot(core: mut &tcb.CoreLocal, slotIdx: int): never {
     if pend != 0 {
         let eff = pend & (~core.tcbPtr(masked)[0].sigMask | (u64(1) << 8))
         if eff != 0 {
+            maybePretouchRemoteSignalFrame(core, masked, eff)
             let termSig = signals.deliverPendingSignals(core, masked)
             if termSig != 0 {
                 core.pendingExitGroupSlot = u16(masked)
@@ -8199,6 +8487,7 @@ fn dispatchRemoteSpawn(
 fn writeCloneTids(
     core: mut &tcb.CoreLocal,
     pm: arch.PhysMapper,
+    mmIdx: int,
     cr3: u64,
     flags: u64,
     a3Ptid: u64,
@@ -8208,10 +8497,20 @@ fn writeCloneTids(
     var tidBuf: [4]byte = [0; 4]
     ring.putU32LE(mut &tidBuf, 0, u32(tid))
     if (flags & CLONE_PARENT_SETTID) != 0 && a3Ptid != 0 {
-        let _u21 = uaccess.copyToUser(mut &core.pool, pm, cr3, a3Ptid, &tidBuf)
+        var sawCow = false
+        let _u21 = uaccess.copyToUserAsync(mut &core.pool, pm, cr3, a3Ptid, &tidBuf, mut &sawCow)
+        if sawCow {
+            let sVa = if (a3Ptid & pmm.PAGE_MASK) == ((a3Ptid + 3) & pmm.PAGE_MASK) { a3Ptid & pmm.PAGE_MASK } else { u64(0) }
+            mm.performTlbShootdownForTaskVa(core, mmIdx, cr3, sVa)
+        }
     }
     if (flags & CLONE_CHILD_SETTID) != 0 && a4Ctid != 0 {
-        let _u22 = uaccess.copyToUser(mut &core.pool, pm, cr3, a4Ctid, &tidBuf)
+        var sawCow = false
+        let _u22 = uaccess.copyToUserAsync(mut &core.pool, pm, cr3, a4Ctid, &tidBuf, mut &sawCow)
+        if sawCow {
+            let sVa = if (a4Ctid & pmm.PAGE_MASK) == ((a4Ctid + 3) & pmm.PAGE_MASK) { a4Ctid & pmm.PAGE_MASK } else { u64(0) }
+            mm.performTlbShootdownForTaskVa(core, mmIdx, cr3, sVa)
+        }
     }
 }
 
@@ -8713,7 +9012,7 @@ fn spawnThreadDistributed(
     meta.clearChildTid = if (flags & CLONE_CHILD_CLEARTID) != 0 { a4Ctid } else { 0 }
     if a2Rsp != 0 { meta.regs.rsp = a2Rsp }
     if (flags & CLONE_SETTLS) != 0 && a5Tls != 0 { meta.regs.fsBase = a5Tls }
-    writeCloneTids(core, pm, meta.regs.cr3, flags, a3Ptid, a4Ctid, tid)
+    writeCloneTids(core, pm, leaderIdx, meta.regs.cr3, flags, a3Ptid, a4Ctid, tid)
 
     let targetCore = pickLeastLoadedCore(core, leaderIdx, meta.svcCtx, meta.enclave, true)
     if targetCore == core.coreId {
@@ -8792,6 +9091,16 @@ fn handleRemoteCloneThreadReq(
     if cwdLen == 0 {
         cwdLen = core.getTcbCwd(pm, leaderIdx, cwdBuf)
     }
+    if meta.padMig != 0 {
+        let forkSysno = if meta.padMig == 1 { SYS_FORK } else if meta.padMig == 2 { SYS_CLONE } else { SYS_VFORK }
+        let res = forkChildProcess(
+            core, txPeer, pm, leaderIdx,
+            arch.addrOf[tcb.SavedRegs](&meta.regs), meta.gsBase,
+            forkSysno, u64(cmd.flags), cmd.childRsp, cmd.ptid, cmd.ctid, cmd.tls
+        )
+        sendRpcAck(core, txPeer, senderCore, ring.RPC_CLONE, cSeq, cSlot, byte(0), res, true)
+        return
+    }
     let res = spawnThreadDistributed(
         core, txPeer, pm, leaderIdx, leaderIdx, mut &meta,
         u64(cmd.flags), cmd.childRsp, cmd.ptid, cmd.ctid, cmd.tls, &cwdBuf[0..cwdLen]
@@ -8805,6 +9114,7 @@ fn forwardRemoteCloneThread(
     pm: arch.PhysMapper,
     idx: int,
     parentTgid: u16,
+    forkTag: byte,
     a1: u64,
     a2: u64,
     a3: u64,
@@ -8822,7 +9132,8 @@ fn forwardRemoteCloneThread(
     let fdL0  = core.tcbPtrRo(idx)[0].fdTableL0Phys
     let lCore = core.tcbPtrRo(idx)[0].leaderCore
     let lSlot = core.tcbPtrRo(idx)[0].fdLeaderIdx
-    let meta  = buildSpawnMetaFromTcb(core, pm, idx, parentTgid, fdL0, lCore, lSlot)
+    var meta  = buildSpawnMetaFromTcb(core, pm, idx, parentTgid, fdL0, lCore, lSlot)
+    meta.padMig = forkTag
     let cwdBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhysOf(tcb.SCRATCH_PATH_A), 4096)
     let cwdLen = core.getTcbCwd(pm, idx, cwdBuf)
     fillSpawnHandoff(core, pm, handoffPhys, -1, &meta, &cwdBuf[0..cwdLen])
@@ -8870,7 +9181,7 @@ fn cloneThreadLocalOnly(
     meta.clearChildTid = if (a1 & CLONE_CHILD_CLEARTID) != 0 { a4 } else { 0 }
     if a2 != 0 { meta.regs.rsp = a2 }
     if (a1 & CLONE_SETTLS) != 0 && a5 != 0 { meta.regs.fsBase = a5 }
-    writeCloneTids(core, pm, meta.regs.cr3, a1, a3, a4, tid)
+    writeCloneTids(core, pm, leaderIdx, meta.regs.cr3, a1, a3, a4, tid)
     let childIdx = core.allocTcbSlot(pm, meta.svcCtx)
     if childIdx < 0 { return ~u64(10) }
     fillLocalThreadSlot(core, pm, childIdx, idx, leaderIdx, &meta, &cwdBuf[0..cwdLen])
@@ -8912,6 +9223,8 @@ fn forkChildProcess(
     txPeer: mut &ring.SpscRing,
     pm: arch.PhysMapper,
     idx: int,
+    remoteRegsPtr: u64,
+    remoteGsBase: u64,
     sysno: u64,
     a1: u64,
     a2: u64,
@@ -8949,10 +9262,15 @@ fn forkChildProcess(
     var fkPcidValid: byte = 0
     let fkPcid = allocPcidForCr3(core, childCr3, childIdx, mut &fkPcidValid)
     if true {
-        core.tcbPtr(childIdx)[0].regs          = core.tcbPtrRo(idx)[0].regs
+        if remoteRegsPtr != 0 {
+            core.tcbPtr(childIdx)[0].regs   = arch.virtSlice[tcb.SavedRegs](remoteRegsPtr, 1)[0]
+            core.tcbPtr(childIdx)[0].gsBase = remoteGsBase
+        } else {
+            core.tcbPtr(childIdx)[0].regs   = core.tcbPtrRo(idx)[0].regs
+            core.tcbPtr(childIdx)[0].gsBase = core.tcbPtrRo(idx)[0].gsBase
+        }
         core.tcbPtr(childIdx)[0].regs.cr3      = childCr3
         core.tcbPtr(childIdx)[0].regs.rax      = u64(0)
-        core.tcbPtr(childIdx)[0].gsBase        = core.tcbPtrRo(idx)[0].gsBase
         if sysno == SYS_CLONE && a2 != 0 { core.tcbPtr(childIdx)[0].regs.rsp = a2 }
         if sysno == SYS_CLONE && (a1 & CLONE_SETTLS) != 0 && a5 != 0 { core.tcbPtr(childIdx)[0].regs.fsBase = a5 }
         core.tcbPtr(childIdx)[0].entryMode     = tcb.MODE_IRET
@@ -9042,7 +9360,12 @@ fn forkChildProcess(
         var tidBuf: [4]byte = [0; 4]
         ring.putU32LE(mut &tidBuf, 0, u32(childId))
         if (a1 & CLONE_PARENT_SETTID) != 0 && a3 != 0 {
-            let _u26 = uaccess.copyToUser(mut &core.pool, pm, parentCr3, a3, &tidBuf)
+            var sawCow = false
+            let _u26 = uaccess.copyToUserAsync(mut &core.pool, pm, parentCr3, a3, &tidBuf, mut &sawCow)
+            if sawCow {
+                let sVa = if (a3 & pmm.PAGE_MASK) == ((a3 + 3) & pmm.PAGE_MASK) { a3 & pmm.PAGE_MASK } else { u64(0) }
+                mm.performTlbShootdownForTaskVa(core, idx, parentCr3, sVa)
+            }
         }
         if (a1 & CLONE_CHILD_SETTID) != 0 && a4 != 0 {
             let _u27 = uaccess.copyToUser(mut &core.pool, pm, childCr3, a4, &tidBuf)
@@ -9089,16 +9412,23 @@ pub fn handleForkOrClone(
             }
         }
     }
+    let parentTgid = if core.tcbPtrRo(idx)[0].tgid != 0 { core.tcbPtrRo(idx)[0].tgid } else { core.tcbPtrRo(idx)[0].id }
+    let lCore = core.tcbPtrRo(idx)[0].leaderCore
     if sysno == SYS_CLONE && (a1 & CLONE_THREAD) != 0 {
-        let parentTgid = if core.tcbPtrRo(idx)[0].tgid != 0 { core.tcbPtrRo(idx)[0].tgid } else { core.tcbPtrRo(idx)[0].id }
-        let lCore = core.tcbPtrRo(idx)[0].leaderCore
         if core.tcbPtrRo(idx)[0].fdTableL0Phys != 0 && lCore != core.coreId {
-            forwardRemoteCloneThread(core, txPeer, pm, idx, parentTgid, a1, a2, a3, a4, a5)
+            forwardRemoteCloneThread(core, txPeer, pm, idx, parentTgid, byte(0), a1, a2, a3, a4, a5)
         }
         core.tcbPtr(idx)[0].regs.rax = cloneThreadOnLeaderCore(core, txPeer, pm, idx, parentTgid, a1, a2, a3, a4, a5)
         resumeActiveSlot(core, idx)
     }
-    core.tcbPtr(idx)[0].regs.rax = forkChildProcess(core, txPeer, pm, idx, sysno, a1, a2, a3, a4, a5)
+    if core.tcbPtrRo(idx)[0].fdTableL0Phys != 0 && lCore != core.coreId {
+        let forkTag = if sysno == SYS_FORK { byte(1) } else if sysno == SYS_CLONE { byte(2) } else { byte(3) }
+        forwardRemoteCloneThread(core, txPeer, pm, idx, parentTgid, forkTag, a1, a2, a3, a4, a5)
+    }
+    let ownerIdx = core.fdOwner(idx)
+    let callerRegsPtr: u64 = if ownerIdx != idx { arch.addrOf[tcb.SavedRegs](&core.tcbPtrRo(idx)[0].regs) } else { 0 }
+    let callerGs: u64 = if ownerIdx != idx { core.tcbPtrRo(idx)[0].gsBase } else { 0 }
+    core.tcbPtr(idx)[0].regs.rax = forkChildProcess(core, txPeer, pm, ownerIdx, callerRegsPtr, callerGs, sysno, a1, a2, a3, a4, a5)
     resumeActiveSlot(core, idx)
 }
 
@@ -9123,9 +9453,10 @@ pub fn handleWait4Option(
         targetPid = i32(a1)
     }
 
+    let ownerIdx = core.fdOwner(idx)
     var hasLivingChild = false
     for c in 0..core.tcbLoopEnd() {
-        if c == idx || core.tcbPtr(c)[0].parentIdx != byte(idx) { continue }
+        if c == idx || c == ownerIdx || core.tcbPtr(c)[0].parentIdx != byte(ownerIdx) { continue }
         let cid = core.tcbPtr(c)[0].id
         let cPgid = if core.tcbPtr(c)[0].pgid != 0 { i32(core.tcbPtr(c)[0].pgid) } else { i32(core.tcbPtr(c)[0].id) }
         if targetPid > 0 && i32(cid) != targetPid { continue }
@@ -9138,7 +9469,13 @@ pub fn handleWait4Option(
                 if a2 != 0 {
                     var wbuf: [4]byte = [0; 4]
                     ring.putU32LE(mut &wbuf, 0, wstatus)
-                    statusOk = uaccess.copyToUser(mut &core.pool, pm, core.tcbPtr(idx)[0].regs.cr3, a2, &wbuf)
+                    var sawCow = false
+                    let wCr3 = core.tcbPtr(idx)[0].regs.cr3
+                    statusOk = uaccess.copyToUserAsync(mut &core.pool, pm, wCr3, a2, &wbuf, mut &sawCow)
+                    if sawCow {
+                        let sVa = if (a2 & pmm.PAGE_MASK) == ((a2 + 3) & pmm.PAGE_MASK) { a2 & pmm.PAGE_MASK } else { u64(0) }
+                        mm.performTlbShootdownForTaskVa(core, ownerIdx, wCr3, sVa)
+                    }
                 }
                 core.tcbPtr(c)[0].state      = tcb.TaskState.Free
                 core.tcbPtr(c)[0].parentIdx  = byte(0xff)
@@ -9827,22 +10164,26 @@ fn notifyParentZombie(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, w
     core.clearCont(idx)
     signals.resetTcbSignals(core, idx, false, false)
 
-    match core.tcbPtr(pIdx)[0].state {
-        tcb.TaskState.Waiting {
-            match core.tcbPtr(pIdx)[0].cont {
-                tcb.SyscallCont.WaitReplay(cat, _, objId) {
-                    if cat == byte(tcb.WAIT_CAT_CHILD) {
-                        let targetPid: i32 = if objId >= 0x8000_0000 { i32(int(objId) - 0x1_0000_0000) } else { i32(objId) }
-                        let cPgid = if core.tcbPtr(idx)[0].pgid != 0 { i32(core.tcbPtr(idx)[0].pgid) } else { i32(core.tcbPtr(idx)[0].id) }
-                        if targetPid == -1 || (targetPid > 0 && targetPid == i32(childPid)) || (targetPid < -1 && cPgid == -targetPid) {
-                            core.wakeReplay(pIdx)
+    let cPgid = if core.tcbPtr(idx)[0].pgid != 0 { i32(core.tcbPtr(idx)[0].pgid) } else { i32(core.tcbPtr(idx)[0].id) }
+    let tEnd = core.tcbLoopEnd()
+    for t in 0..tEnd {
+        if t != pIdx && core.fdOwner(t) != pIdx { continue }
+        match core.tcbPtr(t)[0].state {
+            tcb.TaskState.Waiting {
+                match core.tcbPtr(t)[0].cont {
+                    tcb.SyscallCont.WaitReplay(cat, _, objId) {
+                        if cat == byte(tcb.WAIT_CAT_CHILD) {
+                            let targetPid: i32 = if objId >= 0x8000_0000 { i32(int(objId) - 0x1_0000_0000) } else { i32(objId) }
+                            if targetPid == -1 || (targetPid > 0 && targetPid == i32(childPid)) || (targetPid < -1 && cPgid == -targetPid) {
+                                core.wakeReplay(t)
+                            }
                         }
                     }
+                    else {}
                 }
-                else {}
             }
+            else {}
         }
-        else {}
     }
     signals.queueSignal(core, pIdx, 17) // SIGCHLD
 }
@@ -10216,6 +10557,7 @@ fn handleFutexDeath(
     pm: arch.PhysMapper,
     cr3: u64,
     tid: u16,
+    tgid: u16,
     uaddr: u64,
     privOwner: byte,
     enc: wlm.EnclaveTag
@@ -10223,8 +10565,7 @@ fn handleFutexDeath(
     if uaddr == 0 || (uaddr & 3) != 0 || uaddr >= uaccess.USER_STACK_TOP { return }
     let pageVa = uaddr & pmm.PAGE_MASK
     if core.pool.ownsFrame(cr3) {
-        let _d = vm.resolveDemandPage(mut &core.pool, pm, cr3, pageVa, true, false)
-        let _c = vm.resolveCowPage(mut &core.pool, pm, cr3, pageVa)
+        resolveFutexCowAndFlush(core, pm, -1, cr3, pageVa)
     }
     let pte = match vm.lookupUserPte(pm, cr3, pageVa) {
         Some(e) { e }
@@ -10243,11 +10584,12 @@ fn handleFutexDeath(
     let nval = (uval & FUTEX_WAITERS) | FUTEX_OWNER_DIED
     arch.storeReleaseU32(mut &words[wIdx], nval)
     let phys = pagePhys + (uaddr & 0xfff)
+    let key  = futexKey(tgid, uaddr, phys, pte)
     let owner = futexOwnerForPte(core, privOwner, phys, pte)
     if owner == core.coreId {
-        let _w = futexWakeBitset(core, txPeer, phys, 1, 0xffff_ffff)
+        let _w = futexWakeBitset(core, txPeer, key, 1, 0xffff_ffff)
     } else {
-        sendToCore(core, txPeer, owner, ring.KernelMsg.futexWake(core.coreId, phys, 1, 0xffff_ffff, core.coreId, 0, 0, 0, enc))
+        sendToCore(core, txPeer, owner, ring.KernelMsg.futexWake(core.coreId, key, 1, 0xffff_ffff, core.coreId, 0, 0, 0, enc))
     }
 }
 
@@ -10261,6 +10603,7 @@ pub fn exitRobustList(
     let headLen = core.tcbPtrRo(idx)[0].robustListLen
     let cr3     = core.tcbPtrRo(idx)[0].regs.cr3
     let tid     = core.tcbPtrRo(idx)[0].id
+    let tgid    = taskTgid(core, idx)
     let enc     = core.tcbPtrRo(idx)[0].enclave
     let privOwner = privFutexOwnerCore(core, idx)
     core.tcbPtr(idx)[0].robustListHead = u64(0)
@@ -10283,7 +10626,7 @@ pub fn exitRobustList(
         let nxt = ring.getU64LE(&nextBuf, 0) & ~u64(1)
         if curr != pendClean {
             let uaddr = curr +% futexOff
-            handleFutexDeath(core, txPeer, pm, cr3, tid, uaddr, privOwner, enc)
+            handleFutexDeath(core, txPeer, pm, cr3, tid, tgid, uaddr, privOwner, enc)
         }
         if nxt == curr { break }
         curr = nxt
@@ -10291,7 +10634,7 @@ pub fn exitRobustList(
     }
     if pendClean != 0 && pendClean != headVa {
         let pUaddr = pendClean +% futexOff
-        handleFutexDeath(core, txPeer, pm, cr3, tid, pUaddr, privOwner, enc)
+        handleFutexDeath(core, txPeer, pm, cr3, tid, tgid, pUaddr, privOwner, enc)
     }
 }
 
@@ -10343,7 +10686,9 @@ pub fn handleFutexOption(
         pte1 & vm.PTE_ADDR_MASK
     }
     let privOwner = privFutexOwnerCore(core, idx)
+    let tgid   = taskTgid(core, idx)
     let phys1  = pagePhys1 + (a1 & 0xfff)
+    let key1   = futexKey(tgid, a1, phys1, pte1)
     let owner1 = futexOwnerForPte(core, privOwner, phys1, pte1)
     let enc    = core.tcbPtrRo(idx)[0].enclave
 
@@ -10410,7 +10755,7 @@ pub fn handleFutexOption(
         }
         let wSeq = nextFutexSeq(core)
         if owner1 == core.coreId {
-            let b = tcb.futexBucket(phys1)
+            let b = tcb.futexBucket(key1)
             core.futexBucketCounts[b] += 1
             arch.mfence()
             let words = pm.sliceMut[u32](pagePhys1, 1024)
@@ -10423,12 +10768,12 @@ pub fn handleFutexOption(
                 core.futexBucketCounts[b] -= 1
                 return Some(~u64(109))
             }
-            let added = addFutexWaiter(core, core.coreId, u16(idx), phys1, bitset, wSeq)
+            let added = addFutexWaiter(core, core.coreId, u16(idx), key1, bitset, wSeq)
             core.futexBucketCounts[b] -= 1
             if !added { return Some(~u64(10)) }
             core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
             core.setCont(idx, tcb.SyscallCont.WaitFutex{
-                physAddr: phys1, deadlineTick: deadline, ownerCore: owner1, waitSeq: wSeq
+                physAddr: key1, deadlineTick: deadline, ownerCore: owner1, waitSeq: wSeq
             })
             return None
         } else {
@@ -10438,9 +10783,9 @@ pub fn handleFutexOption(
             if immediateTimeout { return Some(~u64(109)) }
             core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
             core.setCont(idx, tcb.SyscallCont.WaitFutex{
-                physAddr: phys1, deadlineTick: deadline, ownerCore: owner1, waitSeq: wSeq
+                physAddr: key1, deadlineTick: deadline, ownerCore: owner1, waitSeq: wSeq
             })
-            sendToCore(core, txPeer, owner1, ring.KernelMsg.futexWait(core.coreId, phys1, u32(a3 & 0xffff_ffff), u32(idx), bitset, wSeq, enc))
+            sendToCore(core, txPeer, owner1, ring.KernelMsg.futexWait(core.coreId, key1, cr3, u32(a3 & 0xffff_ffff), u32(idx), bitset, wSeq, enc))
             return None
         }
     }
@@ -10451,17 +10796,17 @@ pub fn handleFutexOption(
         let maxWake = u32(a3 & 0xffff_ffff)
         if maxWake == 0 { return Some(0) }
         if owner1 == core.coreId {
-            return Some(u64(futexWakeBitset(core, txPeer, phys1, maxWake, bitset)))
+            return Some(u64(futexWakeBitset(core, txPeer, key1, maxWake, bitset)))
         }
         if core.dynArenaBase != 0 {
             arch.mfence()
-            if loadRemoteFutexBucketCount(core, owner1, tcb.futexBucket(phys1)) == 0 {
+            if loadRemoteFutexBucketCount(core, owner1, tcb.futexBucket(key1)) == 0 {
                 return Some(0)
             }
         }
         let wSeq = nextFutexSeq(core)
         core.parkRpcWithSeq(idx, owner1, wSeq, ring.RPC_FUTEX_ACK, byte(0), u64(0), u64(0))
-        sendToCore(core, txPeer, owner1, ring.KernelMsg.futexWake(core.coreId, phys1, maxWake, bitset, core.coreId, u32(idx), wSeq, 0, enc))
+        sendToCore(core, txPeer, owner1, ring.KernelMsg.futexWake(core.coreId, key1, maxWake, bitset, core.coreId, u32(idx), wSeq, 0, enc))
         var wakeStatus: u64 = 0
         if tryFastPollRpcAck(core, txPeer, pm, owner1, ring.RPC_FUTEX_ACK, wSeq, idx, mut &wakeStatus) {
             return Some(wakeStatus)
@@ -10486,6 +10831,7 @@ pub fn handleFutexOption(
             pte2r & vm.PTE_ADDR_MASK
         }
         let phys2   = pagePhys2 + (a5 & 0xfff)
+        let key2    = futexKey(tgid, a5, phys2, pte2r)
         let owner2  = futexOwnerForPte(core, privOwner, phys2, pte2r)
         let maxWake = u32(a3 & 0xffff_ffff)
         let maxReq  = u32(a4 & 0xffff_ffff)
@@ -10498,7 +10844,7 @@ pub fn handleFutexOption(
                 if curVal != cmpVal { return Some(~u64(10)) } // -EAGAIN
             }
             var reqCnt: u32 = 0
-            let tot = futexRequeueCore(core, txPeer, phys1, phys2, owner2, maxWake, maxReq, mut &reqCnt)
+            let tot = futexRequeueCore(core, txPeer, key1, key2, owner2, maxWake, maxReq, mut &reqCnt)
             if reqCnt > 0 && owner2 != core.coreId {
                 let wSeq = nextFutexSeq(core)
                 core.parkRpcWithSeq(idx, owner2, wSeq, ring.RPC_FUTEX_ACK, byte(0), u64(0), u64(0))
@@ -10510,7 +10856,7 @@ pub fn handleFutexOption(
         let wSeq = nextFutexSeq(core)
         core.parkRpcWithSeq(idx, owner1, wSeq, ring.RPC_FUTEX_ACK, byte(0), u64(0), u64(0))
         sendToCore(core, txPeer, owner1, ring.KernelMsg.futexRequeue(
-            core.coreId, phys1, phys2, maxWake, maxReq, hasCmp, cmpVal, core.coreId, u32(idx), wSeq, owner2, enc
+            core.coreId, key1, key2, cr3, maxWake, maxReq, hasCmp, cmpVal, core.coreId, u32(idx), wSeq, owner2, enc
         ))
         return None
     }
@@ -10520,20 +10866,20 @@ pub fn handleFutexOption(
             return Some(~u64(21))
         }
         if isLocalCr3 {
-            let _d2 = vm.resolveDemandPage(mut &core.pool, pm, cr3, a5 & pmm.PAGE_MASK, true, false)
-            let _c2 = vm.resolveCowPage(mut &core.pool, pm, cr3, a5 & pmm.PAGE_MASK)
+            resolveFutexCowAndFlush(core, pm, core.fdOwner(idx), cr3, a5 & pmm.PAGE_MASK)
         }
         let pte2 = match vm.lookupUserPte(pm, cr3, a5 & pmm.PAGE_MASK) {
             Some(e) { e }
             None    { return Some(~u64(13)) }
         }
-        if (pte2 & vm.PTE_WRITABLE) == 0 { return Some(~u64(13)) }
+        if (pte2 & vm.PTE_WRITABLE) == 0 && (isLocalCr3 || (pte2 & vm.PTE_SHARED) != 0) { return Some(~u64(13)) }
         let pagePhys2 = if (pte2 & vm.PTE_HUGE) != 0 {
             (pte2 & vm.HUGE_PAGE_MASK) + (a5 & 0x001f_f000)
         } else {
             pte2 & vm.PTE_ADDR_MASK
         }
         let phys2    = pagePhys2 + (a5 & 0xfff)
+        let key2     = futexKey(tgid, a5, phys2, pte2)
         let owner2   = futexOwnerForPte(core, privOwner, phys2, pte2)
         let maxWake1 = u32(a3 & 0xffff_ffff)
         let maxWake2 = u32(a4 & 0xffff_ffff)
@@ -10546,23 +10892,23 @@ pub fn handleFutexOption(
             if !futexWakeOpApply(pm, phys2, opVal, mut &cmpOk) { return Some(~u64(37)) }
             var w2: u32 = 0
             if cmpOk && maxWake2 > 0 {
-                w2 = futexWakeBitset(core, txPeer, phys2, maxWake2, 0xffff_ffff)
+                w2 = futexWakeBitset(core, txPeer, key2, maxWake2, 0xffff_ffff)
             }
             if owner1 == core.coreId {
-                let w1 = futexWakeBitset(core, txPeer, phys1, maxWake1, 0xffff_ffff)
+                let w1 = futexWakeBitset(core, txPeer, key1, maxWake1, 0xffff_ffff)
                 return Some(u64(w1 + w2))
             }
             let wSeq = nextFutexSeq(core)
             core.parkRpcWithSeq(idx, owner1, wSeq, ring.RPC_FUTEX_ACK, byte(0), u64(0), u64(0))
             sendToCore(core, txPeer, owner1, ring.KernelMsg.futexWake(
-                core.coreId, phys1, maxWake1, 0xffff_ffff, core.coreId, u32(idx), wSeq, w2, enc
+                core.coreId, key1, maxWake1, 0xffff_ffff, core.coreId, u32(idx), wSeq, w2, enc
             ))
             return None
         }
         let wSeq = nextFutexSeq(core)
         core.parkRpcWithSeq(idx, owner2, wSeq, ring.RPC_FUTEX_ACK, byte(0), u64(0), u64(0))
         sendToCore(core, txPeer, owner2, ring.KernelMsg.futexWakeOp(
-            core.coreId, phys2, phys1, maxWake1, maxWake2, opVal, core.coreId, u32(idx), wSeq, owner1, enc
+            core.coreId, key2, key1, cr3, maxWake1, maxWake2, opVal, core.coreId, u32(idx), wSeq, owner1, enc
         ))
         return None
     }
@@ -10577,31 +10923,32 @@ pub fn exitThreadOnly(
     idx: int
 ) {
     let tid  = core.tcbPtr(idx)[0].id
+    let tgid = taskTgid(core, idx)
     let cr3  = core.tcbPtr(idx)[0].regs.cr3
     let ctid = core.tcbPtr(idx)[0].clearChildTid
     let enc  = core.tcbPtr(idx)[0].enclave
+    let isLocalCr3 = !core.tcbPtrRo(idx)[0].isThread || core.tcbPtrRo(idx)[0].leaderCore == core.coreId
 
-    if ctid != 0 && (ctid & 3) == 0 && ctid < uaccess.USER_STACK_TOP && cr3 != 0 {
-        let isLocalCr3 = !core.tcbPtrRo(idx)[0].isThread || core.tcbPtrRo(idx)[0].leaderCore == core.coreId
-        if isLocalCr3 {
-            let _d = vm.resolveDemandPage(mut &core.pool, pm, cr3, ctid & pmm.PAGE_MASK, true, false)
-            let _u31 = vm.resolveCowPage(mut &core.pool, pm, cr3, ctid & pmm.PAGE_MASK)
-        }
+    if isLocalCr3 && ctid != 0 && (ctid & 3) == 0 && ctid < uaccess.USER_STACK_TOP && cr3 != 0 {
+        resolveFutexCowAndFlush(core, pm, core.fdOwner(idx), cr3, ctid & pmm.PAGE_MASK)
         match vm.lookupUserPte(pm, cr3, ctid & pmm.PAGE_MASK) {
             Some(cPte) {
-                let pagePhys = if (cPte & vm.PTE_HUGE) != 0 {
-                    (cPte & vm.HUGE_PAGE_MASK) + (ctid & 0x001f_f000)
-                } else {
-                    cPte & vm.PTE_ADDR_MASK
-                }
-                let words = pm.sliceMut[u32](pagePhys, 1024)
-                arch.storeReleaseU32(mut &words[int(ctid & 0xfff) >> 2], 0)
-                let ctidPhys = pagePhys + (ctid & 0xfff)
-                let ownerCtid = futexOwnerForPte(core, privFutexOwnerCore(core, idx), ctidPhys, cPte)
-                if ownerCtid == core.coreId {
-                    let _w = futexWakeBitset(core, txPeer, ctidPhys, 1, 0xffff_ffff)
-                } else {
-                    sendToCore(core, txPeer, ownerCtid, ring.KernelMsg.futexWake(core.coreId, ctidPhys, 1, 0xffff_ffff, core.coreId, 0, 0, 0, enc))
+                if (cPte & vm.PTE_WRITABLE) != 0 {
+                    let pagePhys = if (cPte & vm.PTE_HUGE) != 0 {
+                        (cPte & vm.HUGE_PAGE_MASK) + (ctid & 0x001f_f000)
+                    } else {
+                        cPte & vm.PTE_ADDR_MASK
+                    }
+                    let words = pm.sliceMut[u32](pagePhys, 1024)
+                    arch.storeReleaseU32(mut &words[int(ctid & 0xfff) >> 2], 0)
+                    let ctidPhys = pagePhys + (ctid & 0xfff)
+                    let ctidKey  = futexKey(tgid, ctid, ctidPhys, cPte)
+                    let ownerCtid = futexOwnerForPte(core, privFutexOwnerCore(core, idx), ctidPhys, cPte)
+                    if ownerCtid == core.coreId {
+                        let _w = futexWakeBitset(core, txPeer, ctidKey, 1, 0xffff_ffff)
+                    } else {
+                        sendToCore(core, txPeer, ownerCtid, ring.KernelMsg.futexWake(core.coreId, ctidKey, 1, 0xffff_ffff, core.coreId, 0, 0, 0, enc))
+                    }
                 }
             }
             None {}
@@ -10677,7 +11024,7 @@ pub fn exitThreadOnly(
     if thrLeaderCore == core.coreId {
         decCoreLoad(core, int(core.coreId))
     } else {
-        sendToCore(core, txPeer, thrLeaderCore, ring.KernelMsg.threadExited(core.coreId, cr3, u32(tid), enc))
+        sendToCore(core, txPeer, thrLeaderCore, ring.KernelMsg.threadExited(core.coreId, cr3, ctid, u32(tid), tgid, enc))
     }
     reclaimCoreSlabsIfIdle(core, pm)
 }
@@ -11144,7 +11491,7 @@ pub fn killAndCleanupFaultedTcb(
     }
     let tlCoreF = core.tcbPtrRo(idx)[0].leaderCore
     if core.tcbPtr(idx)[0].isThread && tlCoreF != core.coreId {
-        sendToCore(core, txPeer, tlCoreF, ring.KernelMsg.threadExited(core.coreId, taskCr3, u32(core.tcbPtr(idx)[0].id), core.tcbPtr(idx)[0].enclave))
+        sendToCore(core, txPeer, tlCoreF, ring.KernelMsg.threadExited(core.coreId, taskCr3, 0, u32(core.tcbPtr(idx)[0].id), 0, core.tcbPtr(idx)[0].enclave))
     } else if core.tcbPtr(idx)[0].isThread && tlCoreF == core.coreId {
         decCoreLoad(core, int(core.coreId))
     }

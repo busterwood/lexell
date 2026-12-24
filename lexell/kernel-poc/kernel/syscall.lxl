@@ -4762,6 +4762,7 @@ fn maybeProxyExistingFdSync(
         if lCore == core.coreId {
             if uaccess.pretouchUserWrite(mut &core.pool, pm, cr3, bufVa, ptLen) {
                 proc.flushLocalCr3(core, cr3)
+                mm.performTlbShootdownForTask(core, core.fdOwner(idx), cr3)
             }
         } else if oc != lCore && uaccess.needsDemandOrCowPretouch(pm, cr3, bufVa, ptLen) {
             startFdProxyCmd(core, txPeer, idx, lCore, ring.FD_OP_PRETOUCH, 0, 0, 0, bufVa, ptLen, u64(lSlot), 1, sysno)
@@ -4847,6 +4848,7 @@ fn pretouchProxyRange(
     if lCore == core.coreId {
         if uaccess.pretouchUserWrite(mut &core.pool, pm, cr3, va, nbytes) {
             proc.flushLocalCr3(core, cr3)
+            mm.performTlbShootdownForTask(core, core.fdOwner(idx), cr3)
         }
     } else if oc != lCore && uaccess.needsDemandOrCowPretouch(pm, cr3, va, nbytes) {
         let origSys = core.tcbPtrRo(idx)[0].regs.rax
@@ -5221,74 +5223,102 @@ fn handleSysSocket(
     core.tcbPtr(idx)[0].regs.rax = syscall_net.sysSocket(core, pm, idx, a1, a2, a3); proc.resumeActiveSlot(core, idx)
 }
 
+fn isLocalIpv4Addr(core: &tcb.CoreLocal, ip: u32): bool {
+    return ip == 0 || ip == net.LOOPBACK_IP || (core.net.guestIp != 0 && ip == core.net.guestIp)
+}
+
+fn dst4NeedsRelocToNic(core: &tcb.CoreLocal, pm: arch.PhysMapper, dstIp: u32, dstPort: u16): bool {
+    if isLocalIpv4Addr(core, dstIp) { return false }
+    if (dstIp & 0xffc0_0000) == 0x6440_0000 { // VIP range 100.64.0.0/10
+        var ve = net.zeroVipRoute()
+        if core.net.lookupVip(pm, dstIp, dstPort, mut &ve) {
+            return !isLocalIpv4Addr(core, ve.targetIp)
+        }
+        return false
+    }
+    return true
+}
+
 fn handleSysConnect(
     core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, rxPeer: mut &ring.SpscRing,
     pm: arch.PhysMapper, idx: int, a1: u64, a2: u64, a3: u64
 ): never {
     maybeProxyExistingFd(core, txPeer, pm, idx, ring.FD_OP_CONNECT, a1, 0, a2, a3, 0)
-    let l0C = core.tcbPtrRo(idx)[0].fdTableL0Phys
-    if !core.net.ready && l0C != 0 && core.coreId != core.tcbPtrRo(idx)[0].leaderCore && a1 < u64(tcb.MAX_FDS) && a2 != 0 && a3 >= 8 {
-        let twC = tcb.readTgidFdTargetAcquire(pm, l0C, int(a1))
-        if twC != 0 && ring.fdTargetCore(twC) == core.coreId && ring.fdTargetKind(twC) == tcb.FD_SOCKET {
-            let sIdxC = int(ring.fdTargetResId(twC))
-            if sIdxC >= 0 && sIdxC < core.net.sockLoopEnd() {
-                let sRoC = core.net.sockPtrRo(sIdxC)[0]
-                if sRoC.sockKind == net.SOCK_KIND_TCP && sRoC.state == net.SOCK_UNBOUND {
-                    var needReloc = false
-                    let isV6C = (sRoC.sockFlags & net.SOCK_F_IPV6) != 0
-                    let v6OnlyC = (sRoC.sockFlags & net.SOCK_F_V6ONLY) != 0
-                    if isV6C && a3 >= 28 {
-                        var sa6C: [28]byte = [0; 28]
-                        if uaccess.copyFromUser(pm, core.tcbPtrRo(idx)[0].regs.cr3, a2, mut &sa6C) {
-                            let fam6C = u16(sa6C[0]) | (u16(sa6C[1]) << 8)
-                            if fam6C == 10 {
-                                let ip6C = net.ipv6FromBytes(&sa6C, 8)
-                                if ip6C.isV4Mapped() {
-                                    let v4C = ip6C.toV4()
-                                    if !v6OnlyC && v4C != 0 && v4C != net.LOOPBACK_IP { needReloc = true }
-                                } else if !ip6C.isUnspecified() && !ip6C.isLoopback() {
-                                    needReloc = true
-                                }
+    if !core.net.ready && core.dynArenaBase != 0 && a1 < u64(tcb.MAX_FDS) && a2 != 0 && a3 >= 8 &&
+       tcb.remoteCoreRoAt(core.dynArenaBase, 0)[0].net.ready {
+        syscall_net.syncLocalIpsFromBsp(core)
+        let l0C = core.tcbPtrRo(idx)[0].fdTableL0Phys
+        var sIdxC: int = -1
+        if l0C != 0 {
+            let twC = tcb.readTgidFdTargetAcquire(pm, l0C, int(a1))
+            if twC != 0 && ring.fdTargetCore(twC) == core.coreId && ring.fdTargetKind(twC) == tcb.FD_SOCKET {
+                sIdxC = int(ring.fdTargetResId(twC))
+            }
+        } else {
+            let feL = core.getFd(pm, idx, int(a1))
+            if feL.kind == tcb.FD_SOCKET {
+                sIdxC = int(feL.targetIdx)
+            }
+        }
+        if sIdxC >= 0 && sIdxC < core.net.sockLoopEnd() {
+            let sRoC = core.net.sockPtrRo(sIdxC)[0]
+            if sRoC.sockKind == net.SOCK_KIND_TCP && sRoC.state == net.SOCK_UNBOUND && sRoC.refCount <= 1 {
+                var needReloc = false
+                let isV6C = (sRoC.sockFlags & net.SOCK_F_IPV6) != 0
+                let v6OnlyC = (sRoC.sockFlags & net.SOCK_F_V6ONLY) != 0
+                if isV6C && a3 >= 28 {
+                    var sa6C: [28]byte = [0; 28]
+                    if uaccess.copyFromUser(pm, core.tcbPtrRo(idx)[0].regs.cr3, a2, mut &sa6C) {
+                        let fam6C = u16(sa6C[0]) | (u16(sa6C[1]) << 8)
+                        if fam6C == 10 {
+                            let port6C = (u16(sa6C[2]) << 8) | u16(sa6C[3])
+                            let ip6C = net.ipv6FromBytes(&sa6C, 8)
+                            if ip6C.isV4Mapped() {
+                                if !v6OnlyC { needReloc = dst4NeedsRelocToNic(core, pm, ip6C.toV4(), port6C) }
+                            } else if !ip6C.isUnspecified() && !ip6C.isLoopback() && !core.net.isLocalIpv6(ip6C) {
+                                needReloc = true
                             }
                         }
-                    } else if !isV6C {
-                        var saC: [8]byte = [0; 8]
-                        if uaccess.copyFromUser(pm, core.tcbPtrRo(idx)[0].regs.cr3, a2, mut &saC) {
-                            let famC = u16(saC[0]) | (u16(saC[1]) << 8)
-                            let dstIpC = (u32(saC[4]) << 24) | (u32(saC[5]) << 16) | (u32(saC[6]) << 8) | u32(saC[7])
-                            if famC == 2 && dstIpC != 0 && dstIpC != net.LOOPBACK_IP { needReloc = true }
+                    }
+                } else if !isV6C {
+                    var saC: [8]byte = [0; 8]
+                    if uaccess.copyFromUser(pm, core.tcbPtrRo(idx)[0].regs.cr3, a2, mut &saC) {
+                        let famC = u16(saC[0]) | (u16(saC[1]) << 8)
+                        let dstPortC = (u16(saC[2]) << 8) | u16(saC[3])
+                        let dstIpC = (u32(saC[4]) << 24) | (u32(saC[5]) << 16) | (u32(saC[6]) << 8) | u32(saC[7])
+                        if famC == 2 { needReloc = dst4NeedsRelocToNic(core, pm, dstIpC, dstPortC) }
+                    }
+                }
+                if needReloc && (l0C != 0 || core.ensureTgidFdTable(pm, idx)) {
+                    let epN = sRoC.waitHead.nodeIdx
+                    let epC = sRoC.waitHead.core
+                    let lCoreC = core.tcbPtrRo(idx)[0].leaderCore
+                    if epN >= 0 && epC == core.coreId && core.epollWatchDirPhys != 0 {
+                        let wpC = core.epollWatchPtr(pm, epN)
+                        if wpC[0].used && wpC[0].fd == i32(a1) {
+                            wpC[0].ownerCore = byte(0)
+                            wpC[0].lastEv = 0
+                            wpC[0].pad1 = 0
                         }
                     }
-                    if needReloc {
-                        let epN = sRoC.waitHead.nodeIdx
-                        let epC = sRoC.waitHead.core
-                        let lCoreC = core.tcbPtrRo(idx)[0].leaderCore
-                        if epN >= 0 && epC == core.coreId && core.epollWatchDirPhys != 0 {
-                            let wpC = core.epollWatchPtr(pm, epN)
-                            if wpC[0].used && wpC[0].fd == i32(a1) {
-                                wpC[0].ownerCore = lCoreC
-                                wpC[0].lastEv = 0
-                                wpC[0].pad1 = 0
-                            }
-                        }
-                        if (sRoC.waitHead.flags & ring.WH_F_OVERFLOW) != 0 {
-                            var whC = sRoC.waitHead
-                            core.waitHeadClearOverflow(pm, mut &whC, ring.WH_OBJ_SOCK, u16(sIdxC))
-                            core.net.sockPtr(sIdxC)[0].waitHead = whC
-                        }
-                        core.net.freeUnconnectedSocket(mut &core.pool, pm, sIdxC)
-                        let feC = core.getFd(pm, idx, int(a1))
-                        let encEpN: u64 = if epN >= 0 { u64(u32(epN)) } else { u64(0xffff_ffff) }
-                        var v6Meta: u64 = 0
-                        if isV6C { v6Meta |= u64(1) << 8 }
-                        if v6OnlyC { v6Meta |= u64(1) << 9 }
-                        let metaArg2 = (encEpN << 32) | (u64(epC) << 16) | v6Meta | u64(feC.flags)
-                        startFdProxyCmd(
-                            core, txPeer, idx, lCoreC, ring.FD_OP_RELOC_CONNECT,
-                            u32(a1), u32(a3 & 0xffff_ffff), core.tcbPtrRo(idx)[0].regs.cr3,
-                            a2, metaArg2, u64(core.tcbPtrRo(idx)[0].fdLeaderIdx), 0, 0
-                        )
+                    if (sRoC.waitHead.flags & ring.WH_F_OVERFLOW) != 0 {
+                        var whC = sRoC.waitHead
+                        core.waitHeadClearOverflow(pm, mut &whC, ring.WH_OBJ_SOCK, u16(sIdxC))
+                        core.net.sockPtr(sIdxC)[0].waitHead = whC
                     }
+                    let feFlagsC = core.getFd(pm, idx, int(a1)).flags
+                    core.net.freeUnconnectedSocket(mut &core.pool, pm, sIdxC)
+                    let encEpN: u64 = if epN >= 0 { u64(u32(epN)) } else { u64(0xffff_ffff) }
+                    var v6Meta: u64 = 0
+                    if isV6C { v6Meta |= u64(1) << 8 }
+                    if v6OnlyC { v6Meta |= u64(1) << 9 }
+                    let metaArg2 = (encEpN << 32) | (u64(epC) << 16) | v6Meta | u64(feFlagsC)
+                    let relocArg3 = u64(core.tcbPtrRo(idx)[0].fdLeaderIdx) | (u64(lCoreC) << 16)
+                    startFdProxyCmd(
+                        core, txPeer, idx, byte(0), ring.FD_OP_RELOC_CONNECT,
+                        u32(a1), u32(a3 & 0xffff_ffff), core.tcbPtrRo(idx)[0].regs.cr3,
+                        a2, metaArg2, relocArg3, 0, 0
+                    )
                 }
             }
         }
@@ -5767,6 +5797,10 @@ pub fn onSyscallTrap(
 
     if core.procNamesPhys != 0 { enforceSeccomp(core, txPeer, pm, idx) }
 
+    if core.tcbPtrRo(idx)[0].fdTableL0Phys != 0 && core.tcbPtrRo(idx)[0].leaderCore != core.coreId {
+        pretouchRemoteThreadSyscallOut(core, txPeer, pm, idx, sysno, a1, a2, a3, a4, a5, a6)
+    }
+
     if sysno >= 1450 {
         dispatchLexellSyscall(core, txPeer, rxPeer, pm, idx, sysno, a1, a2, a3, a4, a5, a6)
     }
@@ -5774,6 +5808,196 @@ pub fn onSyscallTrap(
         dispatchLinuxHigh(core, txPeer, rxPeer, pm, idx, sysno, a1, a2, a3, a4, a5, a6)
     }
     dispatchLinuxLow(core, txPeer, rxPeer, pm, idx, sysno, a1, a2, a3, a4, a5, a6)
+}
+
+fn pretouchRemoteRange(
+    core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: arch.PhysMapper,
+    idx: int, lCore: byte, lSlot: u16, cr3: u64, origSys: u64, va: u64, nbytes: u64
+) {
+    if va == 0 || nbytes == 0 || va >= uaccess.USER_STACK_TOP { return }
+    if uaccess.needsDemandOrCowPretouch(pm, cr3, va, nbytes) {
+        startFdProxyCmd(core, txPeer, idx, lCore, ring.FD_OP_PRETOUCH, 0, 0, 0, va, nbytes, u64(lSlot), 1, origSys)
+    }
+}
+
+fn pretouchRemoteIovecs(
+    core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: arch.PhysMapper,
+    idx: int, lCore: byte, lSlot: u16, cr3: u64, origSys: u64, iovVa: u64, iovCnt: u64
+) {
+    if iovVa == 0 || iovCnt == 0 || iovCnt >= 0x8000_0000 { return }
+    let cnt = if iovCnt > 16 { 16 } else { int(iovCnt) }
+    var iov: [16]byte = [0; 16]
+    for k in 0..cnt {
+        if !uaccess.copyFromUser(pm, cr3, iovVa +% u64(k * 16), mut &iov) { break }
+        let bVa = ring.getU64LE(&iov, 0)
+        let bLn = ring.getU64LE(&iov, 8)
+        if bVa != 0 && bLn > 0 {
+            pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, origSys, bVa, bLn)
+        }
+    }
+}
+
+fn pretouchRemoteRecvmsg(
+    core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: arch.PhysMapper,
+    idx: int, lCore: byte, lSlot: u16, cr3: u64, origSys: u64, msgVa: u64
+) {
+    if msgVa == 0 || msgVa >= uaccess.USER_STACK_TOP { return }
+    pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, origSys, msgVa, 56)
+    var mh: [56]byte = [0; 56]
+    if !uaccess.copyFromUser(pm, cr3, msgVa, mut &mh) { return }
+    let nameVa  = ring.getU64LE(&mh, 0)
+    let nameLen = u64(ring.getU32LE(&mh, 8))
+    let iovVa   = ring.getU64LE(&mh, 16)
+    let iovLen  = ring.getU64LE(&mh, 24)
+    let ctrlVa  = ring.getU64LE(&mh, 32)
+    let ctrlLen = ring.getU64LE(&mh, 40)
+    if nameVa != 0 && nameLen > 0 {
+        pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, origSys, nameVa, if nameLen > 256 { u64(256) } else { nameLen })
+    }
+    if ctrlVa != 0 && ctrlLen > 0 {
+        pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, origSys, ctrlVa, if ctrlLen > 4096 { u64(4096) } else { ctrlLen })
+    }
+    pretouchRemoteIovecs(core, txPeer, pm, idx, lCore, lSlot, cr3, origSys, iovVa, iovLen)
+}
+
+fn pretouchRemoteThreadSyscallOut(
+    core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: arch.PhysMapper,
+    idx: int, sysno: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64
+) {
+    var lCore: byte = 0
+    var lSlot: u16 = 0
+    var cr3: u64 = 0
+    if true {
+        let t = core.tcbPtrRo(idx)
+        lCore = t[0].leaderCore
+        lSlot = t[0].fdLeaderIdx
+        cr3   = t[0].regs.cr3
+    }
+    if cr3 == 0 { return }
+    match sysno {
+        SYS_RT_SIGPROCMASK {
+            let sz = if a4 > 0 && a4 <= 128 { a4 } else { u64(8) }
+            pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a3, sz)
+        }
+        SYS_RT_SIGACTION  { pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a3, 32) }
+        SYS_RT_SIGPENDING {
+            let sz = if a2 > 0 && a2 <= 128 { a2 } else { u64(8) }
+            pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a1, sz)
+        }
+        SYS_SIGALTSTACK   { pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a2, 24) }
+        SYS_GETITIMER     { pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a2, 32) }
+        SYS_SETITIMER     { pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a3, 32) }
+        SYS_GETRLIMIT     { pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a2, 16) }
+        SYS_PRLIMIT64     { pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a4, 16) }
+        SYS_GETRUSAGE     { pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a2, 144) }
+        SYS_TIMES         { pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a1, 32) }
+        SYS_SYSINFO       { pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a1, 112) }
+        SYS_UNAME         { pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a1, 390) }
+        SYS_TIME          { pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a1, 8) }
+        SYS_CLOCK_GETTIME, SYS_CLOCK_GETRES {
+            pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a2, 16)
+        }
+        SYS_GETTIMEOFDAY {
+            pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a1, 16)
+            pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a2, 8)
+        }
+        SYS_NANOSLEEP       { pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a2, 16) }
+        SYS_CLOCK_NANOSLEEP { pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a4, 16) }
+        SYS_GETCPU {
+            pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a1, 4)
+            pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a2, 4)
+        }
+        SYS_GETRANDOM, SYS_GETCWD {
+            let sz = if a2 > 4096 { u64(4096) } else { a2 }
+            pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a1, sz)
+        }
+        SYS_GETGROUPS {
+            if a1 > 0 && a1 < 0x8000_0000 {
+                let sz = if a1 > 64 { u64(256) } else { a1 * 4 }
+                pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a2, sz)
+            }
+        }
+        SYS_GETRESUID, SYS_GETRESGID {
+            pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a1, 4)
+            pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a2, 4)
+            pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a3, 4)
+        }
+        SYS_SCHED_GETAFFINITY {
+            let sz = if a2 > 128 { u64(128) } else { a2 }
+            pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a3, sz)
+        }
+        SYS_SCHED_GETPARAM { pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a2, 4) }
+        SYS_WAIT4 {
+            pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a2, 4)
+            pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a4, 144)
+        }
+        SYS_GET_ROBUST_LIST {
+            pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a2, 8)
+            pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a3, 8)
+        }
+        SYS_CAPGET { pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a2, 24) }
+        SYS_MINCORE {
+            if a2 > 0 && a2 < 0x1_0000_0000 {
+                pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a3, (a2 + 4095) >> 12)
+            }
+        }
+        SYS_PIPE, SYS_PIPE2 { pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a1, 8) }
+        SYS_SOCKETPAIR      { pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a4, 8) }
+        SYS_GETSOCKNAME, SYS_GETPEERNAME, SYS_ACCEPT, SYS_ACCEPT4 {
+            pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a2, 128)
+            pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a3, 4)
+        }
+        SYS_GETSOCKOPT {
+            pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a4, 128)
+            pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a5, 4)
+        }
+        SYS_RECVFROM {
+            pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a2, a3)
+            pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a5, 128)
+            pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a6, 4)
+        }
+        SYS_READ, SYS_PREAD64, SYS_GETDENTS64, SYS_READLINK, SYS_LISTXATTR, SYS_LLISTXATTR, SYS_FLISTXATTR {
+            pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a2, a3)
+        }
+        SYS_READV, SYS_PREADV, SYS_PREADV2 {
+            pretouchRemoteIovecs(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a2, a3)
+        }
+        SYS_RECVMSG { pretouchRemoteRecvmsg(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a2) }
+        SYS_STAT, SYS_LSTAT, SYS_FSTAT { pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a2, 144) }
+        SYS_NEWFSTATAT { pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a3, 144) }
+        SYS_STATX      { pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a5, 256) }
+        SYS_STATFS, SYS_FSTATFS { pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a2, 120) }
+        SYS_READLINKAT, SYS_GETXATTR, SYS_LGETXATTR, SYS_FGETXATTR {
+            pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a3, a4)
+        }
+        SYS_EPOLL_WAIT, SYS_EPOLL_PWAIT {
+            if a3 > 0 && a3 < 0x8000_0000 {
+                let maxEv = if a3 > 4096 { u64(4096) } else { a3 }
+                pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a2, maxEv * 12)
+            }
+        }
+        SYS_POLL, SYS_PPOLL {
+            if a2 > 0 && a2 < 0x8000_0000 {
+                let nfds = if a2 > 256 { u64(256) } else { a2 }
+                pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a1, nfds * 8)
+            }
+        }
+        SYS_SELECT, SYS_PSELECT6 {
+            pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a2, 128)
+            pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a3, 128)
+            pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a4, 128)
+            pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a5, 16)
+        }
+        SYS_IOCTL {
+            if a3 >= 0x1000 && a3 < uaccess.USER_STACK_TOP {
+                pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a3, 64)
+            }
+        }
+        SYS_SENDFILE        { pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a3, 8) }
+        SYS_TIMERFD_GETTIME { pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a2, 32) }
+        SYS_TIMERFD_SETTIME { pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a4, 32) }
+        else {}
+    }
 }
 
 fn dispatchLexellSyscall(
@@ -5955,7 +6179,12 @@ fn dispatchLinuxLow(
             proc.resumeActiveSlot(core, idx)
         }
         SYS_RT_SIGACTION {
-            let sr = signals.rtSigaction(core, pm, idx, a1, a2, a3, a4)
+            var sawCow = false
+            let sr = signals.rtSigaction(core, pm, idx, a1, a2, a3, a4, mut &sawCow)
+            if sawCow {
+                let sVa = if (a3 & pmm.PAGE_MASK) == ((a3 + 31) & pmm.PAGE_MASK) { a3 & pmm.PAGE_MASK } else { u64(0) }
+                mm.performTlbShootdownForTaskVa(core, core.fdOwner(idx), core.tcbPtrRo(idx)[0].regs.cr3, sVa)
+            }
             core.tcbPtr(idx)[0].regs.rax = sr
             if sr == 0 && a2 != 0 && core.cpuCount > 1 && (core.tcbPtrRo(idx)[0].isThread || core.tcbPtrRo(idx)[0].remoteLiveCount > 0) {
                 syncSigactionRemote(core, txPeer, idx, a1)
@@ -5963,7 +6192,12 @@ fn dispatchLinuxLow(
             proc.resumeActiveSlot(core, idx)
         }
         SYS_RT_SIGPROCMASK {
-            core.tcbPtr(idx)[0].regs.rax = signals.rtSigprocmask(core, pm, idx, a1, a2, a3, a4)
+            var sawCow = false
+            core.tcbPtr(idx)[0].regs.rax = signals.rtSigprocmask(core, pm, idx, a1, a2, a3, a4, mut &sawCow)
+            if sawCow {
+                let sVa = if (a3 & pmm.PAGE_MASK) == ((a3 + 7) & pmm.PAGE_MASK) { a3 & pmm.PAGE_MASK } else { u64(0) }
+                mm.performTlbShootdownForTaskVa(core, core.fdOwner(idx), core.tcbPtrRo(idx)[0].regs.cr3, sVa)
+            }
             proc.resumeActiveSlot(core, idx)
         }
         SYS_RT_SIGRETURN {

@@ -41,6 +41,7 @@ PROBE_C = r"""
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
@@ -49,6 +50,7 @@ PROBE_C = r"""
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -576,81 +578,87 @@ static void on_every_core(void (*body)(int)) {
         if (!every_claimed[c]) { printf("SETUP no thread on cpu %d\n", c); exit(3); }
 }
 
-/* A process on core c. A thread's own connect goes to its leader's core, so only a
- * process whose main thread is there is judged by that core's table. A thread that has
- * landed on c forks it, while no other thread runs, and waits for it: only the parent
- * thread can. It is detached first: this kernel finds a futex by its frame, so after
- * a fork the wake-up of a join can be lost. */
-static int fork_target, fork_started, fork_landed, fork_winner, fork_go;
-static pid_t fork_child;
-static void (*fork_body)(int);
-struct launched { pid_t pid; int status, exited; };
-static struct launched launched[64];
-static int nlaunched;
-static void *forker(void *arg) {
-    int i = (int)(intptr_t)arg, none = -1;
-    __atomic_add_fetch(&fork_started, 1, __ATOMIC_ACQ_REL);
-    while (__atomic_load_n(&fork_started, __ATOMIC_ACQUIRE) < EVERY_THREADS) sched_yield();
-    int mine = cpu() == fork_target && __atomic_compare_exchange_n(
-        &fork_winner, &none, i, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
-    __atomic_add_fetch(&fork_landed, 1, __ATOMIC_ACQ_REL);
-    if (!mine) return NULL;
-    while (!__atomic_load_n(&fork_go, __ATOMIC_ACQUIRE)) sched_yield();
-    pid_t p = fork();
-    if (p == 0) {
-        bad = 0;
-        if (cpu() != fork_target) { printf("SETUP process of cpu %d runs on %d\n", fork_target, cpu()); _exit(SETUP_FAILED); }
-        fork_body(fork_target);
-        _exit(bad > 100 ? 100 : bad);
+static int get_self_ip(char *buf, size_t n) {
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return -1;
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof ifr);
+    strncpy(ifr.ifr_name, "eth0", IFNAMSIZ - 1);
+    int rc = ioctl(fd, SIOCGIFADDR, &ifr);
+    close(fd);
+    if (rc < 0) return -1;
+    struct sockaddr_in *sa = (struct sockaddr_in *)&ifr.ifr_addr;
+    if (!inet_ntop(AF_INET, &sa->sin_addr, buf, n)) return -1;
+    return 0;
+}
+static int read_all(int fd, void *buf, size_t n) {
+    unsigned char *p = buf;
+    while (n > 0) {
+        ssize_t k = read(fd, p, n);
+        if (k <= 0) return -1;
+        p += k; n -= (size_t)k;
     }
-    __atomic_store_n(&fork_child, p, __ATOMIC_RELEASE);
-    if (p > 0) {
-        struct launched *l = &launched[nlaunched - 1];
-        if (waitpid(p, &l->status, 0) != p) l->status = SETUP_FAILED << 8;
-        __atomic_store_n(&l->exited, 1, __ATOMIC_RELEASE);
+    return 0;
+}
+static int write_all(int fd, const void *buf, size_t n) {
+    const unsigned char *p = buf;
+    while (n > 0) {
+        ssize_t k = write(fd, p, n);
+        if (k <= 0) return -1;
+        p += k; n -= (size_t)k;
     }
-    return NULL;
+    return 0;
 }
-static struct launched *process_on(int c, void (*body)(int)) {
-    pthread_t t[EVERY_THREADS];
-    for (int attempt = 0; attempt < 20; attempt++) {
-        fork_target = c; fork_body = body; fork_started = 0; fork_landed = 0; fork_winner = -1; fork_go = 0; fork_child = 0;
-        for (int i = 0; i < EVERY_THREADS; i++)
-            if (pthread_create(&t[i], NULL, forker, (void *)(intptr_t)i)) { printf("SETUP pthread\n"); exit(3); }
-        while (__atomic_load_n(&fork_landed, __ATOMIC_ACQUIRE) < EVERY_THREADS) sched_yield();
-        int w = fork_winner;
-        for (int i = 0; i < EVERY_THREADS; i++) if (i != w) pthread_join(t[i], NULL);
-        if (w < 0) continue;
-        struct launched *l = &launched[nlaunched++];
-        l->exited = 0;
-        pthread_detach(t[w]);
-        __atomic_store_n(&fork_go, 1, __ATOMIC_RELEASE);
-        pid_t p;
-        while (!(p = __atomic_load_n(&fork_child, __ATOMIC_ACQUIRE))) sched_yield();
-        if (p < 0) break;
-        return l;
-    }
-    printf("SETUP no process on cpu %d\n", c); exit(3);
-}
-static struct launched *procs[NCPU];
-static void start_processes(void (*body)(int)) {
-    for (int c = 0; c < NCPU; c++) procs[c] = process_on(c, body);
-}
-static void join_process(struct launched *l, int c) {
-    while (!__atomic_load_n(&l->exited, __ATOMIC_ACQUIRE)) sched_yield();
-    if (!WIFEXITED(l->status) || WEXITSTATUS(l->status) == SETUP_FAILED) {
-        printf("SETUP process cpu %d status=%d\n", c, l->status); exit(3);
-    }
-    bad += WEXITSTATUS(l->status);
-}
-static void join_processes(void) {
-    for (int c = 0; c < NCPU; c++) join_process(procs[c], c);
-}
-
 static void report_at(const char *what, int c, int want, int got) {
     char name[64];
     snprintf(name, sizeof name, "cpu%d-%s", c, what);
     report(name, want, got);
+}
+
+/* Spawn a team-2 child process with one worker thread verified on each of CPUs 0..3.
+ * Since local VIPs stay on the calling core (dst4NeedsRelocToNic), each thread exercises
+ * its own core's CoreNet.vipTablePhys directly. */
+static volatile int core_thr_started, core_thr_claimed[NCPU], core_thr_mask;
+static void (*core_thr_body)(int);
+static void *core_thr_fn(void *arg) {
+    (void)arg;
+    __atomic_add_fetch(&core_thr_started, 1, __ATOMIC_ACQ_REL);
+    while (__atomic_load_n(&core_thr_started, __ATOMIC_ACQUIRE) < EVERY_THREADS) sched_yield();
+    int c = cpu();
+    if (c >= 0 && c < NCPU && !__atomic_exchange_n(&core_thr_claimed[c], 1, __ATOMIC_ACQ_REL)) {
+        __atomic_or_fetch(&core_thr_mask, 1 << c, __ATOMIC_ACQ_REL);
+        core_thr_body(c);
+    }
+    return NULL;
+}
+static pid_t spawn_core_threads_child(const char *what, void (*body)(int)) {
+    pid_t p = fork();
+    if (p < 0) { printf("SETUP fork %s\n", what); exit(3); }
+    if (p == 0) {
+        if (become_team2(7)) _exit(SETUP_FAILED);
+        core_thr_body = body;
+        core_thr_started = 0;
+        core_thr_mask = 0;
+        memset((void *)core_thr_claimed, 0, sizeof core_thr_claimed);
+        pthread_t t[EVERY_THREADS];
+        for (int i = 0; i < EVERY_THREADS; i++) {
+            if (pthread_create(&t[i], NULL, core_thr_fn, NULL)) { printf("SETUP pthread %s\n", what); _exit(SETUP_FAILED); }
+        }
+        for (int i = 0; i < EVERY_THREADS; i++) pthread_join(t[i], NULL);
+        if (core_thr_mask != ((1 << NCPU) - 1)) {
+            printf("SETUP %s mask=0x%x want=0x%x\n", what, core_thr_mask, (1 << NCPU) - 1);
+            _exit(SETUP_FAILED);
+        }
+        _exit(bad > 100 ? 100 : bad);
+    }
+    return p;
+}
+static void wait_core_threads_child(pid_t p, const char *what) {
+    int st = 0;
+    if (waitpid(p, &st, 0) != p || !WIFEXITED(st) || WEXITSTATUS(st) == SETUP_FAILED) {
+        printf("SETUP %s status=%d\n", what, st); exit(3);
+    }
+    bad += WEXITSTATUS(st);
 }
 
 /* What the current table lets this process reach, and what it refuses it. */
@@ -658,14 +666,16 @@ static const char *vip_ok, *vip_no;
 static int near_ok[NCPU], near_no[NCPU], near_udp[NCPU];   /* sockets of the parent's core */
 static int far_ok[NCPU], far_no[NCPU], far_udp[NCPU];      /* sockets made by threads of every core */
 
-static void vip_calls_from(int c) {
-    report_at("own-allowed", c, 0, conn4(vip_ok, 8080));
-    report_at("own-denied", c, EACCES, conn4(vip_no, 8080));
+static void vip_own_calls_at(int c, const char *ok, const char *no) {
+    report_at("own-allowed", c, 0, conn4(ok, 8080));
+    report_at("own-denied", c, EACCES, conn4(no, 8080));
     int u = udp_socket(AF_INET);
-    report_at("own-udp-sendto", c, 0, sendto_fd(u, AF_INET, vip_ok, 8080));
-    report_at("own-udp-sendmsg", c, 0, sendmsg_fd(u, AF_INET, vip_ok, 8080));
-    report_at("own-udp-denied", c, EACCES, sendto_fd(u, AF_INET, vip_no, 8080));
+    report_at("own-udp-sendto", c, 0, sendto_fd(u, AF_INET, ok, 8080));
+    report_at("own-udp-sendmsg", c, 0, sendmsg_fd(u, AF_INET, ok, 8080));
+    report_at("own-udp-denied", c, EACCES, sendto_fd(u, AF_INET, no, 8080));
     close(u);
+}
+static void vip_shared_calls_from(int c) {
     report_at("shared-allowed", c, 0, conn4_fd(near_ok[c], vip_ok, 8080));
     report_at("shared-denied", c, EACCES, conn4_fd(near_no[c], vip_no, 8080));
     report_at("shared-udp-sendto", c, 0, sendto_fd(near_udp[c], AF_INET, vip_ok, 8080));
@@ -676,13 +686,16 @@ static void make_sockets_here(int c) {
     far_ok[c] = tcp_socket(AF_INET); far_no[c] = tcp_socket(AF_INET); far_udp[c] = udp_socket(AF_INET);
 }
 /* a tenant of team 2: every core, with its own sockets and with sockets of other cores */
+static void vip_own_calls_here(int c) {
+    vip_own_calls_at(c, vip_ok, vip_no);
+}
 static int vip_tenant(void) {
     if (become_team2(7)) return SETUP_FAILED;
+    on_every_core(vip_own_calls_here);
     for (int c = 0; c < NCPU; c++) {
         near_ok[c] = tcp_socket(AF_INET); near_no[c] = tcp_socket(AF_INET); near_udp[c] = udp_socket(AF_INET);
     }
-    start_processes(vip_calls_from);
-    join_processes();
+    on_every_core(vip_shared_calls_from);
     on_every_core(make_sockets_here);
     for (int c = 0; c < NCPU; c++) {
         report_at("socket-used-elsewhere-allowed", c, 0, conn4_fd(far_ok[c], vip_ok, 8080));
@@ -719,71 +732,84 @@ static void drain_vip_listeners(void) {
 /* Revocation: every core calls as soon as the set call has returned. */
 #define REV_ROUNDS 30
 static int go_pipe[NCPU][2], answer_pipe[NCPU][2];
+static int order_pipe[2], done_pipe[2];
 static const int rev_want[3] = { 0, ECONNREFUSED, EACCES };  /* allowed, route gone, team struck */
-static void rev_caller(int c) {
+static void rev_caller_thr(int c) {
     int u = udp_socket(AF_INET);
     unsigned char r, wrong;
-    while (read(go_pipe[c][0], &r, 1) == 1 && r) {
+    while (read_all(go_pipe[c][0], &r, 1) == 0 && r) {
         int want = rev_want[r % 3];
         int sent = sendto_fd(u, AF_INET, VIP11, 8080);
         int conn = conn4(VIP11, 8080);
         wrong = sent != want || conn != want;
         if (wrong) printf("INFO revocation round=%d cpu=%d want=%d sendto=%d connect=%d\n", r, c, want, sent, conn);
-        if (write(answer_pipe[c][1], &wrong, 1) != 1) break;
+        if (write_all(answer_pipe[c][1], &wrong, 1) != 0) break;
     }
+    close(u);
 }
-/* A publisher that stays on another core and publishes what it is told to. */
+/* A publisher thread on a non-0 core that publishes what it is told to. */
 struct order { unsigned char teams11, count, stop; };
-static int order_pipe[2], done_pipe[2];
 static int publish_revocation(struct order o) {
     struct vip v[2] = { route(0x6440000a, 0x3), route(0x6440000b, o.teams11) };
     return publish(v, o.count);
 }
-static void publisher(int c) {
+static volatile int pub_started, pub_claimed, pub_cpu = -1;
+static void *publisher_thr(void *arg) {
+    (void)arg;
+    __atomic_add_fetch(&pub_started, 1, __ATOMIC_ACQ_REL);
+    while (__atomic_load_n(&pub_started, __ATOMIC_ACQUIRE) < EVERY_THREADS) sched_yield();
+    int c = cpu();
+    if (c == 0 || __atomic_exchange_n(&pub_claimed, 1, __ATOMIC_ACQ_REL)) return NULL;
+    __atomic_store_n(&pub_cpu, c, __ATOMIC_RELEASE);
     printf("INFO revocation published from cpu=%d\n", c);
     struct order o;
-    while (read(order_pipe[0], &o, sizeof o) == sizeof o && !o.stop) {
+    while (read_all(order_pipe[0], &o, sizeof o) == 0 && !o.stop) {
         int rc = publish_revocation(o);
-        if (write(done_pipe[1], &rc, sizeof rc) != sizeof rc) break;
+        if (write_all(done_pipe[1], &rc, sizeof rc) != 0) break;
     }
+    return NULL;
 }
-/* from core 0, or through the publisher on core `from` */
-static void revocation(int from) {
-    struct launched *pub = NULL;
+/* from core 0, or through a publisher thread verified on cpu() != 0 */
+static void revocation(int remote_pub) {
     for (int c = 0; c < NCPU; c++)
         if (pipe(go_pipe[c]) || pipe(answer_pipe[c])) { printf("SETUP pipe\n"); exit(3); }
-    start_processes(rev_caller);
-    if (from) {
+    pid_t callers = spawn_core_threads_child("rev-callers", rev_caller_thr);
+    pthread_t pub_t[EVERY_THREADS];
+    if (remote_pub) {
         if (pipe(order_pipe) || pipe(done_pipe)) { printf("SETUP pipe\n"); exit(3); }
-        pub = process_on(from, publisher);
+        pub_started = 0; pub_claimed = 0; pub_cpu = -1;
+        for (int i = 0; i < EVERY_THREADS; i++)
+            if (pthread_create(&pub_t[i], NULL, publisher_thr, NULL)) { printf("SETUP pub pthread\n"); exit(3); }
+        while (__atomic_load_n(&pub_cpu, __ATOMIC_ACQUIRE) <= 0) sched_yield();
+        report("revocation-publisher-ap-core", 1, pub_cpu > 0 ? 1 : 0);
     }
     int wrong = 0;
     for (unsigned char r = 1; r <= REV_ROUNDS; r++) {
         struct order o = { r % 3 == 2 ? 0x2 : 0x7, r % 3 == 1 ? 1 : 2, 0 };
         int rc = -1;
-        if (!from) rc = publish_revocation(o);
-        else if (write(order_pipe[1], &o, sizeof o) != sizeof o || read(done_pipe[0], &rc, sizeof rc) != sizeof rc) exit(3);
+        if (!remote_pub) rc = publish_revocation(o);
+        else if (write_all(order_pipe[1], &o, sizeof o) != 0 || read_all(done_pipe[0], &rc, sizeof rc) != 0) exit(3);
         if (rc) { printf("INFO revocation publish rc=%d\n", rc); wrong++; }
-        for (int c = 0; c < NCPU; c++) if (write(go_pipe[c][1], &r, 1) != 1) exit(3);
+        for (int c = 0; c < NCPU; c++) if (write_all(go_pipe[c][1], &r, 1) != 0) exit(3);
         for (int c = 0; c < NCPU; c++) {
             unsigned char w = 1;
-            if (read(answer_pipe[c][0], &w, 1) != 1) w = 1;
+            if (read_all(answer_pipe[c][0], &w, 1) != 0) w = 1;
             wrong += w;
         }
         drain_vip_listeners();
     }
     unsigned char stop = 0;
-    for (int c = 0; c < NCPU; c++) if (write(go_pipe[c][1], &stop, 1) != 1) exit(3);
-    join_processes();
-    if (from) {
+    for (int c = 0; c < NCPU; c++) if (write_all(go_pipe[c][1], &stop, 1) != 0) exit(3);
+    wait_core_threads_child(callers, "rev-callers");
+    if (remote_pub) {
         struct order o = { 0, 0, 1 };
-        if (write(order_pipe[1], &o, sizeof o) != sizeof o) exit(3);
-        join_process(pub, from);
+        if (write_all(order_pipe[1], &o, sizeof o) != 0) exit(3);
+        for (int i = 0; i < EVERY_THREADS; i++) pthread_join(pub_t[i], NULL);
         close(order_pipe[0]); close(order_pipe[1]); close(done_pipe[0]); close(done_pipe[1]);
     }
     for (int c = 0; c < NCPU; c++)
         for (int i = 0; i < 2; i++) { close(go_pipe[c][i]); close(answer_pipe[c][i]); }
-    report(from ? "revocation-remote-wrong-answers" : "revocation-wrong-answers", 0, wrong);
+    report(remote_pub ? "revocation-remote-wrong-answers" : "revocation-wrong-answers", 0, wrong);
 }
 
 /* Two publishers swap tables that agree about .10 and .11 while every core calls. */
@@ -801,10 +827,10 @@ static void *swapper(void *arg) {
     return NULL;
 }
 /* calls in bursts, when told to */
-static void swap_caller(int c) {
+static void swap_caller_thr(int c) {
     int u = udp_socket(AF_INET);
     unsigned char go, wrong;
-    while (read(go_pipe[c][0], &go, 1) == 1 && go) {
+    while (read_all(go_pipe[c][0], &go, 1) == 0 && go) {
         wrong = 0;
         for (int i = 0; i < 16; i++) {
             int ok = sendto_fd(u, AF_INET, VIP11, 8080), no = sendto_fd(u, AF_INET, VIP10, 8080);
@@ -814,15 +840,16 @@ static void swap_caller(int c) {
                 wrong = 1;
             }
         }
-        if (write(answer_pipe[c][1], &wrong, 1) != 1) break;
+        if (write_all(answer_pipe[c][1], &wrong, 1) != 0) break;
     }
+    close(u);
 }
 static void burst(void) {
     unsigned char go = 1;
-    for (int c = 0; c < NCPU; c++) if (write(go_pipe[c][1], &go, 1) != 1) exit(3);
+    for (int c = 0; c < NCPU; c++) if (write_all(go_pipe[c][1], &go, 1) != 0) exit(3);
     for (int c = 0; c < NCPU; c++) {
         unsigned char w = 1;
-        if (read(answer_pipe[c][0], &w, 1) != 1) w = 1;
+        if (read_all(answer_pipe[c][0], &w, 1) != 0) w = 1;
         swap_wrong += w;
     }
     drain_vip_listeners();
@@ -923,7 +950,7 @@ static void one_table(void) {
     for (int c = 0; c < NCPU; c++)
         if (pipe(go_pipe[c]) || pipe(answer_pipe[c])) { printf("SETUP pipe\n"); exit(3); }
     publish_masks(0x3, 0x7);
-    start_processes(swap_caller);
+    pid_t swap_callers = spawn_core_threads_child("swap-callers", swap_caller_thr);
     swap_wrong = 0; swap_failed = 0;
     swap_round();
     long before = core0_pages();
@@ -931,8 +958,8 @@ static void one_table(void) {
     long after = core0_pages();
     printf("INFO core 0 live_pages before=%ld after=%ld\n", before, after);
     unsigned char stop = 0;
-    for (int c = 0; c < NCPU; c++) if (write(go_pipe[c][1], &stop, 1) != 1) exit(3);
-    join_processes();
+    for (int c = 0; c < NCPU; c++) if (write_all(go_pipe[c][1], &stop, 1) != 0) exit(3);
+    wait_core_threads_child(swap_callers, "swap-callers");
     for (int c = 0; c < NCPU; c++)
         for (int i = 0; i < 2; i++) { close(go_pipe[c][i]); close(answer_pipe[c][i]); }
     report("swap-wrong-answers", 0, swap_wrong);
@@ -950,6 +977,153 @@ static void loopback_after_idle(void) {
     on_every_core(loopback_first);
     usleep(100000);
     on_every_core(loopback_again);
+}
+
+/* Test from a non-0 core reaching the node's own IP directly, via VIPs, and an external IP. */
+static char test_self_ip[64];
+static void ap_own_ip_system(void) {
+    int c = cpu();
+    printf("INFO ap-own-ip-system cpu=%d self_ip=%s\n", c, test_self_ip);
+    report("ap-own-ip-nonzero-core", 1, c != 0 ? 1 : 0);
+    char got_ip[64] = {0};
+    int grc = get_self_ip(got_ip, sizeof got_ip);
+    report("ap-own-ip-siocgifaddr", 0, (grc == 0 && strcmp(got_ip, test_self_ip) == 0) ? 0 : -1);
+    report("ap-own-ip-system-direct", 0, conn4(test_self_ip, 30007));
+    int ext_e = conn4("10.0.2.2", 1);
+    printf("INFO ap-ext-ip-connect errno=%d\n", ext_e);
+    report("ap-ext-ip-not-enetunreach", 1, ext_e != ENETUNREACH ? 1 : 0);
+}
+static void ap_own_ip_tenant(void) {
+    report("ap-own-ip-tenant-direct-30007", EACCES, conn4(test_self_ip, 30007));
+    report("ap-own-ip-tenant-direct-9442", EACCES, conn4(test_self_ip, 9442));
+    report("ap-own-ip-tenant-vip-allowed", 0, conn4(VIP11, 8080));
+    report("ap-own-ip-tenant-vip-denied", EACCES, conn4(VIP10, 8080));
+    int u = udp_socket(AF_INET);
+    report("ap-own-ip-udp-vip-allowed", 0, sendto_fd(u, AF_INET, VIP11, 8080));
+    report("ap-own-ip-udp-vip-denied", EACCES, sendto_fd(u, AF_INET, VIP10, 8080));
+    close(u);
+}
+static int exec_own_ip_tenant_child(void) {
+    if (become_team2(7)) return SETUP_FAILED;
+    if (on_other_core(ap_own_ip_tenant)) return SETUP_FAILED;
+    return bad > 100 ? 100 : bad;
+}
+static void exec_own_ip_test(void) {
+    if (get_self_ip(test_self_ip, sizeof test_self_ip) != 0) {
+        printf("SETUP parent SIOCGIFADDR failed errno=%d\n", errno);
+        exit(3);
+    }
+    struct in_addr ina;
+    if (inet_pton(AF_INET, test_self_ip, &ina) != 1) exit(3);
+    uint32_t self_h = ntohl(ina.s_addr);
+    struct vip v[2] = {
+        { 0x6440000a, 8080, 0, self_h, 30007, 1, 0, 11, 1, 1000, 1, 0, 0x3 },
+        { 0x6440000b, 8080, 0, self_h, 30007, 1, 0, 11, 1, 1000, 1, 0, 0x7 },
+    };
+    report("exec-own-ip-publish", 0, publish(v, 2));
+    if (on_other_core(ap_own_ip_system)) exit(3);
+    run_child("ap-own-ip-tenant", exec_own_ip_tenant_child);
+    drain_vip_listeners();
+}
+
+/* Multithreaded fork() stress test: concurrent across all cores and mutex-serialized,
+ * while main joins all threads (no detach) and reaps every forked child with waitpid. */
+static volatile int mtf_started, mtf_claimed[NCPU], mtf_forked;
+static pthread_mutex_t mtf_lock = PTHREAD_MUTEX_INITIALIZER;
+static int mtf_serial;
+static void *mtf_thr(void *arg) {
+    (void)arg;
+    __atomic_add_fetch(&mtf_started, 1, __ATOMIC_ACQ_REL);
+    while (__atomic_load_n(&mtf_started, __ATOMIC_ACQUIRE) < EVERY_THREADS) sched_yield();
+    int c = cpu();
+    if (c >= 0 && c < NCPU && !__atomic_exchange_n(&mtf_claimed[c], 1, __ATOMIC_ACQ_REL)) {
+        if (mtf_serial) pthread_mutex_lock(&mtf_lock);
+        pid_t p = fork();
+        if (p == 0) _exit(0);
+        if (mtf_serial) pthread_mutex_unlock(&mtf_lock);
+        if (p > 0) __atomic_add_fetch(&mtf_forked, 1, __ATOMIC_RELAXED);
+        else __atomic_add_fetch(&bad, 1, __ATOMIC_RELAXED);
+    }
+    return NULL;
+}
+/* Regression: AP-core threads writing oldset/cpu via rt_sigprocmask & getcpu onto their
+ * stack right after fork() while exiting must never corrupt the child's COW stack page
+ * (which previously upgraded the shared frame in-place on the non-owner core). */
+static volatile int mtf_cow_ready, mtf_cow_go;
+static volatile uint64_t *mtf_cow_ptrs[EVERY_THREADS];
+static void *mtf_cow_thr(void *arg) {
+    int id = (int)(intptr_t)arg;
+    volatile uint64_t stack_guard = 0x5a5a5a5a00000000ULL ^ (uint64_t)id;
+    mtf_cow_ptrs[id] = &stack_guard;
+    __atomic_add_fetch(&mtf_cow_ready, 1, __ATOMIC_ACQ_REL);
+    while (!__atomic_load_n(&mtf_cow_go, __ATOMIC_ACQUIRE)) sched_yield();
+    uint64_t oldset = 0;
+    unsigned cur_cpu = 0, cur_node = 0;
+    syscall(SYS_rt_sigprocmask, 0 /* SIG_BLOCK */, NULL, &oldset, 8);
+    syscall(SYS_getcpu, &cur_cpu, &cur_node, NULL);
+    if (stack_guard != (0x5a5a5a5a00000000ULL ^ (uint64_t)id))
+        __atomic_add_fetch(&bad, 1, __ATOMIC_RELAXED);
+    return NULL;
+}
+static void mt_fork_cow_sigmask(void) {
+    int ok = 0, rounds = 10;
+    for (int r = 0; r < rounds; r++) {
+        pthread_t t[EVERY_THREADS];
+        mtf_cow_ready = 0;
+        mtf_cow_go = 0;
+        for (int i = 0; i < EVERY_THREADS; i++) mtf_cow_ptrs[i] = NULL;
+        for (int i = 0; i < EVERY_THREADS; i++) {
+            if (pthread_create(&t[i], NULL, mtf_cow_thr, (void *)(intptr_t)i)) {
+                printf("SETUP mtf_cow pthread\n"); exit(3);
+            }
+        }
+        while (__atomic_load_n(&mtf_cow_ready, __ATOMIC_ACQUIRE) < EVERY_THREADS) sched_yield();
+        pid_t p = fork();
+        if (p == 0) {
+            /* Verify none of the parent threads' exiting rt_sigprocmask/getcpu/pthread_exit
+             * writes leaked into the child's COW view of their stacks. */
+            int corrupt = 0;
+            for (int i = 0; i < EVERY_THREADS; i++) {
+                uint64_t exp = 0x5a5a5a5a00000000ULL ^ (uint64_t)i;
+                if (!mtf_cow_ptrs[i] || *mtf_cow_ptrs[i] != exp) corrupt++;
+            }
+            _exit(corrupt ? 7 : 0);
+        }
+        __atomic_store_n(&mtf_cow_go, 1, __ATOMIC_RELEASE);
+        for (int i = 0; i < EVERY_THREADS; i++) pthread_join(t[i], NULL);
+        if (p > 0) {
+            int st = 0;
+            if (waitpid(p, &st, 0) == p && WIFEXITED(st) && WEXITSTATUS(st) == 0) ok++;
+        }
+    }
+    report("mt-fork-cow-sigmask", rounds, ok);
+}
+static void mt_fork_stress(void) {
+    int total_forked = 0, total_reaped = 0;
+    for (int mode = 0; mode < 2; mode++) {
+        mtf_serial = mode;
+        for (int r = 0; r < 10; r++) {
+            pthread_t t[EVERY_THREADS];
+            mtf_started = 0; mtf_forked = 0;
+            memset((void *)mtf_claimed, 0, sizeof mtf_claimed);
+            for (int i = 0; i < EVERY_THREADS; i++) {
+                if (pthread_create(&t[i], NULL, mtf_thr, NULL)) { printf("SETUP mtf pthread\n"); exit(3); }
+            }
+            for (int i = 0; i < EVERY_THREADS; i++) pthread_join(t[i], NULL);
+            int reaped = 0;
+            while (reaped < mtf_forked) {
+                int st = 0;
+                pid_t wp = waitpid(-1, &st, 0);
+                if (wp <= 0) break;
+                reaped++;
+            }
+            total_forked += mtf_forked;
+            total_reaped += reaped;
+        }
+    }
+    printf("INFO mt-fork forked=%d reaped=%d\n", total_forked, total_reaped);
+    report("mt-fork-all-reaped", 1, (total_forked > 0 && total_reaped == total_forked) ? 1 : 0);
+    mt_fork_cow_sigmask();
 }
 
 int main(void) {
@@ -984,6 +1158,8 @@ int main(void) {
     }
     char b[8]; int n = recv(gossip_rx, b, sizeof b, MSG_DONTWAIT);
     report("gossip-got-nothing-from-tenant", 0, n > 0 ? n : 0);
+    exec_own_ip_test();
+    mt_fork_stress();
     one_table();
     if (slot_reuse() || exit_race()) return 3;
     loopback_after_idle();
