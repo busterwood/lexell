@@ -4671,7 +4671,7 @@ fn replaceNodeRefs(g: mut &L2Graph, repl: &[]i32) {
 // Escape Analysis & Scalar Replacement for non-escaping `L2_NEW_OBJ` allocations!
 // Forwards all slot reads directly to SSA slot values in GPR/XMM registers, eliminates `L2_CHECK_SHAPE`,
 // and completely kills `L2_NEW_OBJ` + `L2_CHECK_OBJ` + `L2_ST_SLOT` when no surviving deopt snapshot observes the object!
-fn runScalarReplacementPass(g: mut &L2Graph) {
+fn runScalarReplacementPass(g: mut &L2Graph, promoteEscaping: bool) {
     let nb = len(g.blocks)
     for _iter in 0..2 {
         let nn = len(g.nodes)
@@ -4679,7 +4679,7 @@ fn runScalarReplacementPass(g: mut &L2Graph) {
         for i in 0..nn {
             if g.nodes[i].op == L2_NEW_OBJ && (g.nodes[i].flags & NF_DEAD) == u16(0) { hasNewObj = true; break }
         }
-        if !hasNewObj { return }
+        if !hasNewObj { break }
 
         var nodeBlk = array(nn, -1)
         for b in 0..nb {
@@ -4689,9 +4689,54 @@ fn runScalarReplacementPass(g: mut &L2Graph) {
         for i in 0..nn {
             if g.nodes[i].op == L2_CONST_VAL && g.nodes[i].imm64 == js_val.JS_UNDEF { undefNode = i32(i); break }
         }
-        if undefNode < i32(0) { return }
+        if undefNode < i32(0) { break }
+
+        // Pre-mark all nodes referenced by LIVE PHIs and LIVE call/array-literal args (ignores stale dead PHI entries!)
+        var inLivePhiOrCall = array(nn, false)
+        for b in 0..nb {
+            for pi in 0..len(g.blocks[b].phis) {
+                let pid = g.blocks[b].phis[pi]
+                if g.nodes[pid].op != L2_PHI || (g.nodes[pid].flags & NF_DEAD) != u16(0) { continue }
+                let st = int(g.nodes[pid].a); let cnt = int(g.nodes[pid].b)
+                for k in 0..cnt {
+                    let a = int(g.phiArgs[st + k])
+                    if a >= 0 && a < nn { inLivePhiOrCall[a] = true }
+                }
+            }
+        }
+        for i in 0..nn {
+            let nd = g.nodes[i]; let op = nd.op
+            if op == L2_NOP || (nd.flags & NF_DEAD) != u16(0) { continue }
+            if op == L2_CALL_DIRECT || op == L2_NEW_CALL || op == L2_CALL_METH_POLY || op == L2_CALL_METH_NAT {
+                let s = int(nd.b); let cnt = int(nd.c)
+                for k in 0..cnt {
+                    let a = int(g.callArgs[s + k]); if a >= 0 && a < nn { inLivePhiOrCall[a] = true }
+                }
+            } else if op == L2_NEW_CALL_GENERIC {
+                let s = int(nd.a); let cnt = int(nd.b) + 1
+                for k in 0..cnt {
+                    let a = int(g.callArgs[s + k]); if a >= 0 && a < nn { inLivePhiOrCall[a] = true }
+                }
+            } else if op == L2_CALL_CLOSURE {
+                let s = int(nd.a); let cnt = int(nd.b) + 2
+                for k in 0..cnt {
+                    let a = int(g.callArgs[s + k]); if a >= 0 && a < nn { inLivePhiOrCall[a] = true }
+                }
+            } else if op == L2_NEW_ARR {
+                let s = int(nd.a); let cnt = int(nd.b)
+                for k in 0..cnt {
+                    let a = int(g.callArgs[s + k]); if a >= 0 && a < nn { inLivePhiOrCall[a] = true }
+                }
+            }
+        }
 
         var anyChanged = false
+        // Collect all non-escaping candidates for Group Fixed-Point Dead-Allocation Elimination!
+        var candObjs: []int = []
+        var candPtrs: [][]int = []
+        var candSts: [][]int = []
+        var ownerCand = array(nn, -1)
+
         for objId in 0..nn {
             if g.nodes[objId].op != L2_NEW_OBJ || (g.nodes[objId].flags & NF_DEAD) != u16(0) { continue }
             let objBlk = nodeBlk[objId]
@@ -4710,16 +4755,11 @@ fn runScalarReplacementPass(g: mut &L2Graph) {
                 }
             }
 
-            // 1. Check all IR uses (phiArgs, callArgs, nodes) for escape!
-            var escapes = false
-            for pi in 0..len(g.phiArgs) {
-                let a = int(g.phiArgs[pi])
-                if a >= 0 && a < nn && isObjOrPtr[a] { escapes = true; break }
-            }
+            // 1. Check all LIVE IR uses (live PHIs, live calls, live nodes) for escape!
+            var escapes = inLivePhiOrCall[objId]
             if !escapes {
-                for ci in 0..len(g.callArgs) {
-                    let a = int(g.callArgs[ci])
-                    if a >= 0 && a < nn && isObjOrPtr[a] { escapes = true; break }
+                for pi in 0..len(ptrIds) {
+                    if inLivePhiOrCall[ptrIds[pi]] { escapes = true; break }
                 }
             }
             var stIds: []int = []
@@ -4738,6 +4778,11 @@ fn runScalarReplacementPass(g: mut &L2Graph) {
                     if op == L2_CHECK_OBJ && int(nd.a) == objId { continue }
                     if op == L2_CHECK_SHAPE && nd.a >= i32(0) && isObjOrPtr[int(nd.a)] {
                         if nd.b != finalShape { escapes = true; break }
+                        append(mut &chkShapeIds, i)
+                        continue
+                    }
+                    if op == L2_CHECK_CAP7 && nd.a >= i32(0) && isObjOrPtr[int(nd.a)] {
+                        if g.nodes[objId].b == i32(0) { escapes = true; break }
                         append(mut &chkShapeIds, i)
                         continue
                     }
@@ -4914,32 +4959,52 @@ fn runScalarReplacementPass(g: mut &L2Graph) {
                 anyChanged = true
             }
 
-            // 3. Check if ANY surviving deoptable node references `objId` or any `ptrId` in its snapshot!
-            var isOwnNode = array(nn, false)
-            isOwnNode[objId] = true
-            for pi in 0..len(ptrIds) { isOwnNode[ptrIds[pi]] = true }
-            for si in 0..len(stIds) { isOwnNode[stIds[si]] = true }
-            var snapPinned = false
-            for i in 0..nn {
-                if isOwnNode[i] { continue }
-                let nd = g.nodes[i]
-                if nd.op == L2_NOP || (nd.flags & NF_DEAD) != u16(0) { continue }
-                if (nd.flags & NF_DEOPT) == u16(0) || nd.aux < i32(0) || int(nd.aux) >= len(g.snaps) { continue }
-                let sn = &g.snaps[int(nd.aux)]
-                if sn.accNode >= i32(0) && int(sn.accNode) < nn && isObjOrPtr[int(sn.accNode)] {
-                    snapPinned = true; break
+            // Register candidate for Group Fixed-Point Dead-Allocation Elimination!
+            let cIdx = len(candObjs)
+            ownerCand[objId] = cIdx
+            for pi in 0..len(ptrIds) { ownerCand[ptrIds[pi]] = cIdx }
+            for si in 0..len(stIds) { ownerCand[stIds[si]] = cIdx }
+            append(mut &candObjs, objId)
+            append(mut &candPtrs, ptrIds)
+            append(mut &candSts, stIds)
+        }
+
+        // 3. Group Fixed-Point Dead-Allocation Elimination:
+        //    If a chain of non-escaping L2_NEW_OBJs (e.g. Vec2 p -> v -> imp -> nv -> dp -> np)
+        //    only appear in EACH OTHER'S snapshots and NO external surviving NF_DEOPT node observes them,
+        //    eliminating the entire group simultaneously is 100% sound!
+        if len(candObjs) > 0 {
+            let nc = len(candObjs)
+            var deadCand = array(nc, true)
+            for _fp in 0..(nc + 1) {
+                var fpChanged = false
+                for i in 0..nn {
+                    let ocI = ownerCand[i]
+                    if ocI >= 0 && deadCand[ocI] { continue }
+                    let nd = g.nodes[i]
+                    if nd.op == L2_NOP || (nd.flags & NF_DEAD) != u16(0) { continue }
+                    if (nd.flags & NF_DEOPT) == u16(0) || nd.aux < i32(0) || int(nd.aux) >= len(g.snaps) { continue }
+                    let sn = &g.snaps[int(nd.aux)]
+                    if sn.accNode >= i32(0) && int(sn.accNode) < nn {
+                        let oc = ownerCand[int(sn.accNode)]
+                        if oc >= 0 && deadCand[oc] { deadCand[oc] = false; fpChanged = true }
+                    }
+                    for ei in 0..len(sn.entries) {
+                        let en = int(sn.entries[ei].nodeId)
+                        if en >= 0 && en < nn {
+                            let oc = ownerCand[en]
+                            if oc >= 0 && deadCand[oc] { deadCand[oc] = false; fpChanged = true }
+                        }
+                    }
                 }
-                for ei in 0..len(sn.entries) {
-                    let en = int(sn.entries[ei].nodeId)
-                    if en >= 0 && en < nn && isObjOrPtr[en] { snapPinned = true; break }
-                }
-                if snapPinned { break }
+                if !fpChanged { break }
             }
-            if !snapPinned {
-                // 100% dead allocation: eliminate L2_NEW_OBJ, L2_CHECK_OBJ, and all L2_ST_SLOTs!
-                g.nodes[objId].op = L2_NOP; g.nodes[objId].flags = NF_DEAD
-                for pi in 0..len(ptrIds) { g.nodes[ptrIds[pi]].op = L2_NOP; g.nodes[ptrIds[pi]].flags = NF_DEAD }
-                for si in 0..len(stIds) { g.nodes[stIds[si]].op = L2_NOP; g.nodes[stIds[si]].flags = NF_DEAD }
+            for c in 0..nc {
+                if !deadCand[c] { continue }
+                let oid = candObjs[c]
+                g.nodes[oid].op = L2_NOP; g.nodes[oid].flags = NF_DEAD
+                for pi in 0..len(candPtrs[c]) { let pid = candPtrs[c][pi]; g.nodes[pid].op = L2_NOP; g.nodes[pid].flags = NF_DEAD }
+                for si in 0..len(candSts[c]) { let sid = candSts[c][si]; g.nodes[sid].op = L2_NOP; g.nodes[sid].flags = NF_DEAD }
                 anyChanged = true
             }
         }
@@ -4947,7 +5012,7 @@ fn runScalarReplacementPass(g: mut &L2Graph) {
     }
     // Promote escaping `L2_NEW_OBJ` in safepoint-bearing functions/loops to NF_SAFEPOINT so Nursery-full
     // takes a cold SLOW_NEW_OBJ bridge instead of ejecting hot loops (CD/DeltaBlue/Havlak/Splay) to Tier-0!
-    if g.hasSafepoints {
+    if promoteEscaping && g.hasSafepoints {
         var blkHasSp = array(nb, false)
         for b in 0..nb {
             for ni in 0..len(g.blocks[b].nodes) {
@@ -5205,7 +5270,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
     }
 
     // 1c. Escape Analysis & Scalar Replacement (eliminates non-escaping `new Vector2D/Vector3D/Color/b2Vec2`!)
-    runScalarReplacementPass(g)
+    runScalarReplacementPass(g, false)
 
     // 1d. Schema Typed-Field Contracts (`schemaSlotReps`):
     //     If `(sid, slot)` has only ever held pure `SREP_F64` or `SREP_I32`, emit `L2_CHECK_SLOT_CONTRACT`
@@ -6682,7 +6747,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                                     //      satisfies `iv + outer_iv <= 2^29 - 2 < 2^31 - 1` -> drop `jo` & allow register coalescing!
                                     var denseLimBounded = false
                                     for ai in 0..len(arrLenIds) {
-                                        if guardedLen[ai] && arrTaKinds[ai] < 0 { denseLimBounded = true; break }
+                                        if guardedLen[ai] && (arrTaKinds[ai] < 0 || arrTaKinds[ai] >= 5) { denseLimBounded = true; break }
                                     }
                                     if denseLimBounded && nextId >= 0 {
                                         let nNd2 = g.nodes[nextId]
@@ -6800,6 +6865,69 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                                                 }
                                             }
                                         }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // (A2) Rotated `do-while` Loop BCE (`hdr == endB` or latch-tested `ivNext = iv + step; if (ivNext < lim) goto hdr;`)!
+                    if (ck == CMP_LT || ck == CMP_LE) && tBlk == hdr && (fBlk < hdr || fBlk > endB) && len(g.blocks[hdr].preds) == 2 {
+                        let ivNextId = int(tNd.a)
+                        let limId = int(tNd.b)
+                        let nNd = g.nodes[ivNextId]
+                        if nNd.op == L2_ADD_I32_IMM && int(nNd.b) >= 1 && int(nNd.b) <= 1024 && limId >= 0 && limId < len(defInLoop) && !defInLoop[limId] && g.nodes[limId].rep == REP_I32 {
+                            let ivId = int(nNd.a)
+                            let ivNd = g.nodes[ivId]
+                            if ivNd.op == L2_PHI && int(ivNd.c) == hdr && int(ivNd.b) == 2 && ivNd.rep == REP_I32 {
+                                let preK = if g.blocks[hdr].preds[0] == preHdr { 0 } else { 1 }
+                                let backK = 1 - preK
+                                let initId = int(g.phiArgs[int(ivNd.a) + preK])
+                                let backId = int(g.phiArgs[int(ivNd.a) + backK])
+                                if backId == ivNextId && initId >= 0 && g.nodes[initId].op == L2_CONST_I32 && int(g.nodes[initId].a) >= 0 {
+                                    let minInit = int(g.nodes[initId].a)
+                                    var guardedRot = array(len(arrLenIds), false)
+                                    var minP1Const = i32(-1)
+                                    for b in hdr..(endB + 1) {
+                                        for ni in 0..len(g.blocks[b].nodes) {
+                                            let id = g.blocks[b].nodes[ni]
+                                            let nd = g.nodes[id]
+                                            let isLd = nd.op == L2_LD_ELEM_DENSE || nd.op == L2_LD_TA_ELEM_I32 || nd.op == L2_LD_TA_ELEM_F64
+                                            let isSt = nd.op == L2_ST_ELEM_DENSE || nd.op == L2_ST_TA_ELEM_I32 || nd.op == L2_ST_TA_ELEM_F64
+                                            if !isLd && !isSt { continue }
+                                            let lId = if isLd { nd.a } else { i32(nd.imm64 & u64(0xFFFFFFFF)) }
+                                            let idxId = if isLd { int(nd.c) } else { int(nd.b) }
+                                            if idxId != ivId { continue }
+                                            var ai = -1
+                                            for k in 0..len(arrLenIds) { if arrLenIds[k] == lId { ai = k; break } }
+                                            if ai < 0 { continue }
+                                            if !guardedRot[ai] {
+                                                let lSnap = g.nodes[int(lId)].aux
+                                                if lSnap < i32(0) { continue }
+                                                if minP1Const < i32(0) {
+                                                    minP1Const = g.addNode(-1, L2_CONST_I32, REP_I32, NF_CONST, i32(minInit + 1), 0, 0, 0, u64(0))
+                                                    insertBeforeTerm(g, preHdr, int(minP1Const))
+                                                }
+                                                let ck0 = g.addNode(-1, L2_CHECK_LE_I32, REP_NONE, NF_DEOPT, minP1Const, lId, 0, lSnap, u64(0))
+                                                insertBeforeTerm(g, preHdr, int(ck0))
+                                                var hiLim = i32(limId)
+                                                if ck == CMP_LE {
+                                                    hiLim = g.addNode(-1, L2_ADD_I32_IMM, REP_I32, NF_DEOPT, i32(limId), i32(1), 0, lSnap, u64(0))
+                                                    insertBeforeTerm(g, preHdr, int(hiLim))
+                                                }
+                                                let ck1 = g.addNode(-1, L2_CHECK_LE_I32, REP_NONE, NF_DEOPT, hiLim, lId, 0, lSnap, u64(0))
+                                                insertBeforeTerm(g, preHdr, int(ck1))
+                                                guardedRot[ai] = true
+                                            }
+                                            g.nodes[id].flags = g.nodes[id].flags | NF_NO_BOUNDS
+                                        }
+                                    }
+                                    // Overflow-free proof on `ivNext = iv + step` when bounded by dense array or 4/8B TypedArray!
+                                    var rotLimBounded = false
+                                    for ai in 0..len(arrLenIds) {
+                                        if guardedRot[ai] && (arrTaKinds[ai] < 0 || arrTaKinds[ai] >= 5) { rotLimBounded = true; break }
+                                    }
+                                    if rotLimBounded {
+                                        g.nodes[ivNextId].flags = (g.nodes[ivNextId].flags | NF_TRUNC_I32) & (~NF_DEOPT)
                                     }
                                 }
                             }
@@ -7357,6 +7485,11 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
         }
         if anyRepl2 { replaceNodeRefs(g, &repl2) }
     }
+
+    // 3z2. Post-BCE Group Scalar Replacement & Escaping-Alloc Safepoint Promotion:
+    //      Now that BCE has cleared `NF_DEOPT` on pure array/TypedArray ops and bounded IVs,
+    //      re-run Group Dead-Allocation Elimination to kill entire non-escaping object chains (`Vec2`, `b2Vec2`, `Vector`)!
+    runScalarReplacementPass(g, true)
 
     // 3a. Call-Free Inner-Loop Invariant Live-Range Splitting (`L2_COPY_F64` / `L2_COPY_I32`):
     //     Runs AFTER all LICM passes finish so invariants hoisted all the way to `B0` (across outer calls
