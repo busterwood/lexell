@@ -15,6 +15,7 @@ pub const MAX_SOCKETS: int   = 512
 pub const MAX_SOCKETS_LIMIT: int = 16384
 pub const SOCK_MASK: int     = 511
 pub const SOCK_NONE: u16     = 0xffff
+pub const SOCK_ORPHAN: u16   = 0xfffe // listenParent of a closed connection still owed something
 pub const SOCK_BUF_SIZE: int = 65536
 pub const SOCK_BUF_MASK: int = 65535
 
@@ -96,6 +97,11 @@ pub const EXT_F_FIN_PEND: byte   = 0x02
 pub const EXT_F_SYN_COOKIE: byte = 0x04
 
 pub const SYN_COOKIE_THRESHOLD: u16 = 16
+
+// A closed connection whose data or FIN is not yet acknowledged stays as an orphan.
+pub const ORPHAN_MAX: u16 = 128                // per core; one is given up beyond this
+pub const ORPHAN_STALL_TICKS: u32 = 60_000     // nothing acknowledged for this long
+pub const ORPHAN_FIN_WAIT_TICKS: u32 = 5_000   // all acknowledged, no FIN from the peer
 
 pub const NET_TICK_US: u32    = 1000
 pub const RTO_MIN_TICKS: u32  = 20
@@ -258,6 +264,21 @@ pub type TcpSocket = value record {
     pub txBufPhys: u64
     pub zcPhys: u64
     pub waitHead: ring.WaitHead
+}
+
+// sndWriteSeq counts data only; the FIN is no byte of the stream. SOCK_F_SHUT_WR asks for
+// one, and it takes the number sndWriteSeq once all data before it has been sent.
+pub fn (s: &TcpSocket) finDue(): bool {
+    return (s.sockFlags & SOCK_F_SHUT_WR) != 0 && s.sndNxt == s.sndWriteSeq
+}
+
+pub fn (s: &TcpSocket) finAcked(): bool {
+    return (s.sockFlags & SOCK_F_SHUT_WR) != 0 && s.sndUna == s.sndWriteSeq +% u32(1)
+}
+
+// Closed by its owner and kept only for what it still owes the peer.
+pub fn (s: &TcpSocket) isOrphan(): bool {
+    return s.listenParent == SOCK_ORPHAN
 }
 
 pub fn (s: &TcpSocket) unixPeerPid(): u32 { return s.sndNxt }
@@ -764,7 +785,7 @@ pub type CoreNet = value record {
     pub epollNotifyOverflow: byte
     pub synCookiesForce: bool
     pub synCookieThreshold: u16
-    synCookiePad: u16
+    pub orphanCount: u16
     pub synCookieSecret: u64
     pub epollNotifySocks: [32]i32
 }
@@ -1156,6 +1177,7 @@ pub fn (net: mut &CoreNet) initSockets() {
     net.slaBoostMask = [0; 4]
     net.epollNotifyCount = 0
     net.epollNotifyOverflow = 0
+    net.orphanCount = 0
 }
 
 pub fn (net: mut &CoreNet) initOnBsp(
@@ -1220,6 +1242,7 @@ pub fn (net: mut &CoreNet) initOnBsp(
 
 pub fn (net: mut &CoreNet) detachBridge(pool: mut &pmm.FramePool, pm: arch.PhysMapper) {
     if !net.bridge.active { return }
+    net.purgeOrphans(pool, pm)
     if net.bridge.ctrlPhys != 0 { pool.freeFrame(pm, net.bridge.ctrlPhys) }
     for i in 0..int(net.bridge.numDataPages) {
         if net.bridge.txPages[i] != 0 { pool.freeFrame(pm, net.bridge.txPages[i]) }
@@ -1643,15 +1666,17 @@ fn (net: mut &CoreNet) freeSocketSlot(
             spins += 1
         }
     }
-    let rxOrd = net.sockRxBufOrder(sockIdx)
-    let txOrd = net.sockTxBufOrder(sockIdx)
-    let rxP = net.sockPtrRo(sockIdx)[0].rxBufPhys
-    if rxP != 0 {
-        pool.freeOrder(pm, rxP, rxOrd)
+    if true {           // scoped: this frame is on the deepest path the stack check finds
+        let rxP = net.sockPtrRo(sockIdx)[0].rxBufPhys
+        if rxP != 0 {
+            pool.freeOrder(pm, rxP, net.sockRxBufOrder(sockIdx))
+        }
     }
-    let txP = net.sockPtrRo(sockIdx)[0].txBufPhys
-    if txP != 0 {
-        pool.freeOrder(pm, txP, txOrd)
+    if true {
+        let txP = net.sockPtrRo(sockIdx)[0].txBufPhys
+        if txP != 0 {
+            pool.freeOrder(pm, txP, net.sockTxBufOrder(sockIdx))
+        }
     }
     if net.sockPtrRo(sockIdx)[0].sockKind == SOCK_KIND_UNIX && net.sockPtrRo(sockIdx)[0].zcPhys != 0 { pool.freeFrame(pm, net.sockPtrRo(sockIdx)[0].zcPhys) }
     let hadExt = (net.sockPtrRo(sockIdx)[0].sockFlags & SOCK_F_HAS_EXT) != 0
@@ -1662,6 +1687,9 @@ fn (net: mut &CoreNet) freeSocketSlot(
         if net.sockExtActiveCount > 0 {
             net.sockExtActiveCount -= 1
         }
+    }
+    if net.orphanAt(sockIdx) && net.orphanCount > 0 {
+        net.orphanCount -= 1
     }
     if net.sockPtrRo(sockIdx)[0].state != SOCK_FREE && net.activeCount > 0 {
         net.activeCount -= 1
@@ -1794,8 +1822,123 @@ pub fn (net: mut &CoreNet) releaseSocket(
             }
         }
     }
+    if net.lingerOnClose(pool, pm, sockIdx) { return }
     net.tcpClose(pm, sockIdx)
     net.freeSocketSlot(pool, pm, sockIdx)
+}
+
+// close() of a connection that has not had everything acknowledged: the slot stays,
+// without a descriptor, until it has. False: there is nothing to wait for.
+fn (net: mut &CoreNet) lingerOnClose(pool: mut &pmm.FramePool, pm: arch.PhysMapper, sockIdx: int): bool {
+    let ro = net.sockPtrRo(sockIdx)[0]
+    if !net.ready || ro.sockKind != SOCK_KIND_TCP || ro.isLoopback ||
+       (ro.state != SOCK_ESTABLISHED && ro.state != SOCK_CLOSE_WAIT) {
+        return false
+    }
+    net.tcpShutdownWr(pm, sockIdx)
+    if ro.state == SOCK_CLOSE_WAIT && net.sockPtrRo(sockIdx)[0].finAcked() { return false }
+    if net.orphanCount >= ORPHAN_MAX {
+        net.dropOrphan(pool, pm, net.orphanToEvict())
+    }
+    // Nothing will read what has arrived.
+    if ro.rxBufPhys != 0 { pool.freeOrder(pm, ro.rxBufPhys, net.sockRxBufOrder(sockIdx)) }
+    let now = net.tick
+    if true {
+        let s = net.sockPtr(sockIdx)
+        s[0].rxBufPhys    = u64(0)
+        s[0].rxHead       = s[0].rxTail
+        s[0].peerFin      = true            // ends a read another thread is blocked in
+        s[0].refCount     = byte(0)
+        s[0].listenParent = SOCK_ORPHAN
+        s[0].synTick      = now             // from here on: when it last made progress
+    }
+    net.orphanCount += 1
+    if net.isLwEnabled(pm, sockIdx) {
+        var lw = net.getSockLw(pm, sockIdx)
+        lw.ownerTcb = LW_NO_OWNER           // the task slot may be reused
+        let _ = net.setSockLw(pool, pm, sockIdx, lw)
+    }
+    return true
+}
+
+fn (net: &CoreNet) orphanDue(s: &TcpSocket): bool {
+    if s.state == SOCK_CLOSED { return true }           // reset, or out of retransmits
+    let idle = net.tick -% s.synTick
+    if s.finAcked() { return s.state == SOCK_CLOSE_WAIT || idle >= ORPHAN_FIN_WAIT_TICKS }
+    return idle >= ORPHAN_STALL_TICKS
+}
+
+fn (net: &CoreNet) orphanAt(slot: int): bool {
+    return net.sockPtrRo(slot)[0].isOrphan()
+}
+
+// New data for a closed connection can never be read: the sender gets a reset.
+fn (net: mut &CoreNet) refuseLateData(
+    pool: mut &pmm.FramePool, pm: arch.PhysMapper, matchIdx: int, seq: u32, ack: u32, payloadLen: int
+): bool {
+    if !net.orphanAt(matchIdx) || !seqGt(seq +% u32(payloadLen), net.sockPtrRo(matchIdx)[0].rcvNxt) {
+        return false
+    }
+    net.sockPtr(matchIdx)[0].sndNxt = ack
+    var empty: [1]byte = [0; 1]
+    let _ = net.sendTcpSegment(pm, matchIdx, TCP_RST | TCP_ACK, &empty[0..0])
+    net.freeSocketSlot(pool, pm, matchIdx)
+    return true
+}
+
+// One that only awaits the peer's FIN loses nothing; else the longest without progress.
+fn (net: &CoreNet) orphanToEvict(): int {
+    var pick = -1
+    var pickDone = false
+    var pickIdle: u32 = 0
+    for i in 0..net.sockLoopEnd() {
+        let s = net.sockPtrRo(i)[0]
+        if !s.isOrphan() { continue }
+        let done = s.finAcked()
+        let idle = net.tick -% s.synTick
+        if pick < 0 || (done && !pickDone) || (done == pickDone && idle > pickIdle) {
+            pick = i
+            pickDone = done
+            pickIdle = idle
+        }
+    }
+    return pick
+}
+
+// A peer that has not had everything is told with a reset.
+fn (net: mut &CoreNet) dropOrphan(pool: mut &pmm.FramePool, pm: arch.PhysMapper, sockIdx: int) {
+    if sockIdx < 0 { return }
+    let ro = net.sockPtrRo(sockIdx)[0]
+    if ro.state != SOCK_CLOSED && !ro.finAcked() {
+        var empty: [1]byte = [0; 1]
+        let _ = net.sendTcpSegment(pm, sockIdx, TCP_RST | TCP_ACK, &empty[0..0])
+    }
+    net.freeSocketSlot(pool, pm, sockIdx)
+}
+
+// Frees every orphan without a word: the link or the machine is going away.
+pub fn (net: mut &CoreNet) purgeOrphans(pool: mut &pmm.FramePool, pm: arch.PhysMapper) {
+    for i in 0..net.sockLoopEnd() {
+        if net.orphanCount == 0 { break }
+        if net.orphanAt(i) { net.freeSocketSlot(pool, pm, i) }
+    }
+}
+
+// An orphan on the 4-tuple of a new connection would take its segments.
+fn (net: mut &CoreNet) dropOrphanTuple(
+    pool: mut &pmm.FramePool, pm: arch.PhysMapper, localPort: u16, remotePort: u16, remoteIp: u32, remoteIp6: Ipv6Addr
+) {
+    for i in 0..net.sockLoopEnd() {
+        if net.orphanCount == 0 { break }
+        let s = net.sockPtrRo(i)[0]
+        if !s.isOrphan() || s.localPort != localPort || s.remotePort != remotePort { continue }
+        let same = if (s.sockFlags & SOCK_F_IPV6_WIRE) != 0 {
+            net.hasSockExt(i) && ipv6Eq(net.sockExtPtrRo(i)[0].remoteIp6, remoteIp6)
+        } else {
+            s.remoteIp == remoteIp
+        }
+        if same { net.dropOrphan(pool, pm, i) }
+    }
 }
 
 pub fn (net: mut &CoreNet) createUnixPair(
@@ -1862,7 +2005,7 @@ pub fn (net: &CoreNet) hasTxSpaceOrClosed(sockIdx: int): bool {
     if s.state == SOCK_MIGRATED || s.state == SOCK_MIG_RESERVED || (s.sockFlags & SOCK_F_MIGRATING) != 0 {
         return false
     }
-    if s.state == SOCK_FREE || s.state == SOCK_CLOSED {
+    if s.state == SOCK_FREE || s.state == SOCK_CLOSED || (s.sockFlags & SOCK_F_SHUT_WR) != 0 {
         return true
     }
     if s.sockKind == SOCK_KIND_UNIX || s.isLoopback {
@@ -1886,11 +2029,13 @@ pub fn (net: &CoreNet) hasTxSpaceOrClosed(sockIdx: int): bool {
 
 pub fn (net: &CoreNet) hasPendingRetransmit(): bool {
     if !net.ready || net.activeCount == 0 { return false }
+    if net.orphanCount != 0 { return true }
     let sEnd = net.sockLoopEnd()
     for i in 0..sEnd {
         let s = net.sockPtrRo(i)[0]
         if s.state == SOCK_FREE { continue }
-        if s.state == SOCK_SYN_SENT || ((s.state == SOCK_ESTABLISHED || s.state == SOCK_CLOSE_WAIT) && s.txTimerActive) {
+        if s.state == SOCK_SYN_SENT || ((s.state == SOCK_ESTABLISHED || s.state == SOCK_CLOSE_WAIT) &&
+           (s.txTimerActive || (s.sockKind == SOCK_KIND_TCP && !s.isLoopback && s.finDue()))) {
             return true
         }
     }
@@ -2534,6 +2679,7 @@ pub fn (net: &CoreNet) canZeroCopySend(pm: arch.PhysMapper, sockIdx: int, payloa
     return s.sockKind == SOCK_KIND_TCP && !s.isLoopback && !net.isLwEnabled(pm, sockIdx) &&
         (s.state == SOCK_ESTABLISHED || s.state == SOCK_CLOSE_WAIT) &&
         !net.bridge.active && net.dev.txCsumOffload && hasTso &&
+        (s.sockFlags & SOCK_F_SHUT_WR) == 0 &&
         s.sndWriteSeq == s.sndNxt && s.sndUna == s.sndNxt && !s.zcPending &&
         s.peerWnd >= u32(payloadLen)
 }
@@ -2569,7 +2715,39 @@ pub fn (net: mut &CoreNet) tcpSendZeroCopyPhys(
     return i32(payloadLen)
 }
 
+// Sends what the windows allow of the queued data, then the FIN if one is due.
 pub fn (net: mut &CoreNet) txDrain(pm: arch.PhysMapper, sockIdx: int) {
+    net.txData(pm, sockIdx)
+    if (net.sockPtrRo(sockIdx)[0].sockFlags & SOCK_F_SHUT_WR) != 0 {
+        net.txFin(pm, sockIdx)
+    }
+}
+
+fn (net: &CoreNet) canSendFin(sockIdx: int): bool {
+    let s = net.sockPtrRo(sockIdx)
+    return s[0].finDue() && s[0].sockKind == SOCK_KIND_TCP && !s[0].isLoopback && !s[0].zcPending &&
+        (s[0].state == SOCK_ESTABLISHED || s[0].state == SOCK_CLOSE_WAIT)
+}
+
+// The timer runs even if the frame cannot be queued, so that it is tried again.
+fn (net: mut &CoreNet) txFin(pm: arch.PhysMapper, sockIdx: int) {
+    if !net.canSendFin(sockIdx) { return }
+    if !net.sockPtrRo(sockIdx)[0].txTimerActive {
+        let now = net.tick
+        let sp = net.sockPtr(sockIdx)
+        sp[0].txTimerActive = true
+        sp[0].txRetryTick   = now
+        sp[0].txRetries     = 0
+    }
+    var empty: [1]byte = [0; 1]
+    if net.sendTcpSegment(pm, sockIdx, TCP_FIN | TCP_ACK, &empty[0..0]) {
+        let sp = net.sockPtr(sockIdx)
+        sp[0].sndNxt     = sp[0].sndNxt +% 1
+        sp[0].ackPending = false
+    }
+}
+
+fn (net: mut &CoreNet) txData(pm: arch.PhysMapper, sockIdx: int) {
     var txBufPhys: u64 = 0
     var pw: u32 = 0
     var isV6 = false
@@ -2791,7 +2969,7 @@ pub fn (net: mut &CoreNet) tcpQueueData(
     let used = s.sndWriteSeq -% s.sndUna
     let free = if used >= u32(txCap) { 0 } else { txCap - int(used) }
     if free == 0 {
-        net.txDrain(pm, sockIdx)
+        net.txData(pm, sockIdx)      // no FIN: a socket that can still be written has none
         return -11 // -EAGAIN
     }
     let toQueue  = if total < free { total } else { free }
@@ -2823,18 +3001,12 @@ pub fn (net: mut &CoreNet) tcpShutdownWr(pm: arch.PhysMapper, sockIdx: int) {
     if sockIdx < 0 || sockIdx >= net.sockLoopEnd() { return }
     let ro = net.sockPtrRo(sockIdx)[0]
     if !ro.isLoopback && ro.sockKind == SOCK_KIND_TCP && (ro.state == SOCK_ESTABLISHED || ro.state == SOCK_CLOSE_WAIT) {
+        net.sockPtr(sockIdx)[0].sockFlags |= SOCK_F_SHUT_WR
         net.txDrain(pm, sockIdx)
-        var empty: [1]byte = [0; 1]
-        let _ = net.sendTcpSegment(pm, sockIdx, TCP_FIN | TCP_ACK, &empty[0..0])
-        let nextSeq = net.sockPtrRo(sockIdx)[0].sndNxt +% 1
-        let sp = net.sockPtr(sockIdx)
-        sp[0].sndNxt = nextSeq
-        if (sp[0].sndWriteSeq -% nextSeq) >= 0x8000_0000 {
-            sp[0].sndWriteSeq = nextSeq
-        }
     }
 }
 
+// Ends both directions, as shutdown(SHUT_RDWR) does. releaseSocket frees the slot.
 pub fn (net: mut &CoreNet) tcpClose(pm: arch.PhysMapper, sockIdx: int) {
     if sockIdx < 0 || sockIdx >= net.sockLoopEnd() {
         return
@@ -2845,16 +3017,9 @@ pub fn (net: mut &CoreNet) tcpClose(pm: arch.PhysMapper, sockIdx: int) {
             net.detachPeerOnClose(sockIdx)
             net.sockPtr(sockIdx)[0].state = SOCK_CLOSED
         } else if net.sockPtrRo(sockIdx)[0].sockKind == SOCK_KIND_TCP {
-            net.txDrain(pm, sockIdx)
-            var empty: [1]byte = [0; 1]
-            let _ = net.sendTcpSegment(pm, sockIdx, TCP_FIN | TCP_ACK, &empty[0..0])
-            let nextSeq = net.sockPtrRo(sockIdx)[0].sndNxt +% 1
-            let sp = net.sockPtr(sockIdx)
-            sp[0].sndNxt = nextSeq
-            if (sp[0].sndWriteSeq -% nextSeq) >= 0x8000_0000 {
-                sp[0].sndWriteSeq = nextSeq
-            }
-            sp[0].state  = SOCK_CLOSED
+            // The queued data and the FIN still go out.
+            net.tcpShutdownWr(pm, sockIdx)
+            net.sockPtr(sockIdx)[0].peerFin = true
         }
     }
 }
@@ -3297,6 +3462,9 @@ pub fn (net: mut &CoreNet) tcpConnect(
         return -101 // -ENETUNREACH
     }
 
+    if net.orphanCount != 0 {
+        net.dropOrphanTuple(pool, pm, net.sockPtrRo(sockIdx)[0].localPort, dstPort, dstIp, ipv6Zero())
+    }
     let gIp = net.guestIp
     let isn = net.nextTcpIsn()
     let curTick = net.tick
@@ -3471,6 +3639,9 @@ pub fn (net: mut &CoreNet) tcpConnect6(
         return -101 // -ENETUNREACH
     }
 
+    if net.orphanCount != 0 {
+        net.dropOrphanTuple(pool, pm, net.sockPtrRo(sockIdx)[0].localPort, dstPort, 0, dstIp6)
+    }
     let isn = net.nextTcpIsn()
     let curTick = net.tick
     net.initWanExtForSyn(pool, pm, sockIdx, true)
@@ -3513,7 +3684,7 @@ pub fn (net: mut &CoreNet) tcpConnect6(
     return 1 // in progress
 }
 
-pub fn (net: mut &CoreNet) tickRetransmit(pm: arch.PhysMapper) {
+pub fn (net: mut &CoreNet) tickRetransmit(pool: mut &pmm.FramePool, pm: arch.PhysMapper) {
     if !net.ready {
         return
     }
@@ -3522,6 +3693,11 @@ pub fn (net: mut &CoreNet) tickRetransmit(pm: arch.PhysMapper) {
     for i in 0..sEnd {
         let s = net.sockPtrRo(i)[0]
         if s.state == SOCK_FREE { continue }
+        if s.isOrphan() && net.orphanDue(&s) {
+            net.dropOrphan(pool, pm, i)
+            if net.activeCount == 0 { break }       // the extra socket slabs are gone
+            continue
+        }
         if s.state == SOCK_SYN_SENT {
             if (net.tick -% s.synTick) >= 40 {
                 if s.synRetries >= 6 {
@@ -3567,8 +3743,10 @@ pub fn (net: mut &CoreNet) tickRetransmit(pm: arch.PhysMapper) {
                 net.sockPtr(i)[0].ackPending = false
                 let _ = net.sendTcpSegment(pm, i, TCP_ACK, &empty[0..0])
             }
-            if s.txTimerActive {
-                if s.sndNxt == s.sndUna && !s.zcPending {
+            if !s.txTimerActive && s.finDue() {
+                net.txDrain(pm, i)          // a shutdown() made before the handshake completed
+            } else if s.txTimerActive {
+                if s.sndNxt == s.sndUna && !s.zcPending && !s.finDue() {
                     net.sockPtr(i)[0].txTimerActive = false
                     net.sockPtr(i)[0].txRetries     = byte(0)
                 } else {
@@ -4910,12 +5088,14 @@ fn (net: mut &CoreNet) retransmitNextHole(pm: arch.PhysMapper, sockIdx: int, all
     if !net.hasSockExt(sockIdx) { return false }
     var una: u32 = 0
     var nxt: u32 = 0
+    var wseq: u32 = 0
     var txHead: u32 = 0
     var txBufPhys: u64 = 0
     var isV6 = false
     if true {
         let roP = net.sockPtrRo(sockIdx)
         if roP[0].zcPending || roP[0].txBufPhys == 0 { return false }
+        wseq      = roP[0].sndWriteSeq
         una       = roP[0].sndUna
         nxt       = roP[0].sndNxt
         txHead    = roP[0].txHead
@@ -4930,6 +5110,7 @@ fn (net: mut &CoreNet) retransmitNextHole(pm: arch.PhysMapper, sockIdx: int, all
         let extRo = net.sockExtPtrRo(sockIdx)
         limit = extRo[0].recoverSeq
         if seqGt(limit, nxt) { limit = nxt }
+        if seqGt(limit, wseq) { limit = wseq }      // the FIN is the timer's to resend
         cur = extRo[0].highRxt
         if seqLt(cur, una) { cur = una }
         scnt = int(extRo[0].sackBlockCount)
@@ -5259,10 +5440,13 @@ fn (net: mut &CoreNet) handleTcpEstAck(
         una = s[0].sndUna
         nxt = s[0].sndNxt
         let wseq = s[0].sndWriteSeq
-        let maxAck = if seqGt(wseq, nxt) { wseq } else { nxt }
+        let end = if (s[0].sockFlags & SOCK_F_SHUT_WR) != 0 { wseq +% 1 } else { wseq }
+        let maxAck = if seqGt(end, nxt) { end } else { nxt }
         if seqGt(ack, una) && seqLeq(ack, maxAck) {
             isNewAck = true
             ackedBytes = ack -% una
+            if seqGt(ack, wseq) { ackedBytes -= 1 }     // the FIN: no byte in the buffer
+            if s[0].listenParent == SOCK_ORPHAN { s[0].synTick = curTick }
             s[0].sndUna = ack
             if seqGt(ack, nxt) {
                 s[0].sndNxt = ack
@@ -5369,7 +5553,7 @@ fn (net: mut &CoreNet) handleTcpEstAck(
     if true {
         let sRo = net.sockPtrRo(matchIdx)
         let remUnsent = sRo[0].sndWriteSeq -% sRo[0].sndNxt
-        if !sRo[0].zcPending && remUnsent > 0 && remUnsent < 0x8000_0000 {
+        if !sRo[0].zcPending && ((remUnsent > 0 && remUnsent < 0x8000_0000) || sRo[0].finDue()) {
             action = action | u32(0x01)
         }
     }
@@ -5495,7 +5679,9 @@ fn (net: mut &CoreNet) handleTcpEstRx(
         let finSeq = seq +% u32(payloadLen)
         let st     = net.sockPtrRo(matchIdx)[0].state
         let curNxt = net.sockPtrRo(matchIdx)[0].rcvNxt
-        if st == SOCK_ESTABLISHED {
+        if st == SOCK_CLOSE_WAIT {
+            needAck = true          // the FIN again: our ACK of it was lost
+        } else if st == SOCK_ESTABLISHED {
             if finSeq == curNxt {
                 if true {
                     let s = net.sockPtr(matchIdx)
@@ -5519,6 +5705,7 @@ fn (net: mut &CoreNet) handleTcpEstablished(
     pool: mut &pmm.FramePool, pm: arch.PhysMapper, frame: &[byte], tcpOff: int, dataOff: int,
     matchIdx: int, seq: u32, ack: u32, flags: byte, payloadOff: int, payloadLen: int
 ) {
+    if payloadLen > 0 && net.refuseLateData(pool, pm, matchIdx, seq, ack, payloadLen) { return }
     let act = net.handleTcpEstAck(pm, frame, tcpOff, dataOff, matchIdx, seq, ack, flags, payloadLen)
     if (act & u32(0x08)) != 0 {
         net.sockPtr(matchIdx)[0].ackPending = false
@@ -5563,6 +5750,11 @@ fn (net: mut &CoreNet) handleTcp(
         if (st == SOCK_SYN_RCVD || st == SOCK_SYN_SENT || st == SOCK_ESTABLISHED || st == SOCK_CLOSE_WAIT) &&
            ro.sockKind == SOCK_KIND_TCP && !ro.isLoopback && (ro.sockFlags & SOCK_F_IPV6_WIRE) == 0 &&
            ro.localPort == dstPort && ro.remotePort == srcPort && ro.remoteIp == srcIp {
+            // A bare SYN: the peer has started over, and a closed connection makes way.
+            if (flags & (TCP_SYN | TCP_ACK)) == TCP_SYN && ro.listenParent == SOCK_ORPHAN {
+                net.sockPtr(i)[0].state = SOCK_CLOSED       // reaped by the next tick
+                continue
+            }
             matchIdx = i
             break
         }
@@ -6046,6 +6238,10 @@ fn (net: mut &CoreNet) handleTcp6(
            ro.sockKind == SOCK_KIND_TCP && !ro.isLoopback && (ro.sockFlags & SOCK_F_IPV6_WIRE) != 0 &&
            ro.localPort == dstPort && ro.remotePort == srcPort && net.hasSockExt(i) &&
            ipv6Eq(net.sockExtPtrRo(i)[0].remoteIp6, srcIp6) {
+            if (flags & (TCP_SYN | TCP_ACK)) == TCP_SYN && ro.listenParent == SOCK_ORPHAN {
+                net.sockPtr(i)[0].state = SOCK_CLOSED       // as for IPv4
+                continue
+            }
             matchIdx = i
             break
         }

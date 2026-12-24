@@ -368,7 +368,7 @@ pub fn fuzzTickAndDrain(st: mut &FuzzState, step: u32) {
     let pm = arch.PhysMapper.new(st.hhdm)
     st.net.tick = st.net.tick +% 10
     if (step & 15) == 0 {
-        st.net.tickRetransmit(pm)
+        st.net.tickRetransmit(mut &st.pool, pm)
         drainTx(pm)
     }
     var rbuf: [256]byte = [0; 256]
@@ -412,11 +412,12 @@ pub fn fuzzCleanup(st: mut &FuzzState): int {
     let pm = arch.PhysMapper.new(st.hhdm)
     let sEnd = st.net.sockLoopEnd()
     for i in 0..sEnd {
-        if st.net.sockPtrRo(i)[0].state != net.SOCK_FREE {
+        if st.net.sockPtrRo(i)[0].state != net.SOCK_FREE && !st.net.sockPtrRo(i)[0].isOrphan() {
             st.net.sockPtr(i)[0].refCount = byte(1)
             st.net.releaseSocket(mut &st.pool, pm, i)
         }
     }
+    st.net.purgeOrphans(mut &st.pool, pm)       // closed, still owed something
     st.net.freeVipAndLwTables(mut &st.pool, pm)
     st.net.reclaimSockExt(mut &st.pool, pm)
     return int(st.pool.livePages()) - int(st.baseline)

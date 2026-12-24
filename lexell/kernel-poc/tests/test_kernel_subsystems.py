@@ -4841,8 +4841,8 @@ fn s36TestRttAndBackoff(
         let _wd1 = s36WireDeliverDue(pm, wirePhys, curTick, ctrlA, rxA, ctrlB, rxB)
         let _pa = core0.net.poll(mut &core0.pool, pm)
         let _pb = core1.net.poll(mut &core1.pool, pm)
-        core0.net.tickRetransmit(pm)
-        core1.net.tickRetransmit(pm)
+        core0.net.tickRetransmit(mut &core0.pool, pm)
+        core1.net.tickRetransmit(mut &core1.pool, pm)
         if child < 0 {
             child = core1.net.findReadyChild(srv)
             if child >= 0 {
@@ -4884,7 +4884,7 @@ fn s36TestRttAndBackoff(
     for _b in 0..400 {
         curTick += 1
         core0.net.tick = curTick
-        core0.net.tickRetransmit(pm)
+        core0.net.tickRetransmit(mut &core0.pool, pm)
         s35DrainTxRing(pm, ctrlA, txA)
         let r = core0.net.sockPtrRo(cli)[0].txRetries
         if r != prevRetries {
@@ -4907,6 +4907,9 @@ fn s36TestRttAndBackoff(
     core0.net.releaseSocket(mut &core0.pool, pm, cli)
     core1.net.releaseSocket(mut &core1.pool, pm, child)
     core1.net.releaseSocket(mut &core1.pool, pm, srv)
+    // The wire is torn down: what the closed connections still owe must not reach the next test.
+    core0.net.purgeOrphans(mut &core0.pool, pm)
+    core1.net.purgeOrphans(mut &core1.pool, pm)
     s36WireClear(pm, wirePhys)
     s35DrainTxRing(pm, ctrlA, txA)
     s35DrainTxRing(pm, ctrlB, txB)
@@ -4996,8 +4999,8 @@ fn s36TestWanCubicTransfer(
             let _pb = core1.net.poll(mut &core1.pool, pm)
             s36PumpTxToWire(pm, wirePhys, curTick, oneWay, ctrlA, txA, ctrlB, txB, isV6, true, false, mut &dPkt, mut &dDrop, mut &dReord)
         }
-        core0.net.tickRetransmit(pm)
-        core1.net.tickRetransmit(pm)
+        core0.net.tickRetransmit(mut &core0.pool, pm)
+        core1.net.tickRetransmit(mut &core1.pool, pm)
 
         if child < 0 {
             child = core1.net.findReadyChild(srv)
@@ -5092,6 +5095,9 @@ fn s36TestWanCubicTransfer(
     core0.net.releaseSocket(mut &core0.pool, pm, cli)
     core1.net.releaseSocket(mut &core1.pool, pm, child)
     core1.net.releaseSocket(mut &core1.pool, pm, srv)
+    // The wire is torn down: what the closed connections still owe must not reach the next test.
+    core0.net.purgeOrphans(mut &core0.pool, pm)
+    core1.net.purgeOrphans(mut &core1.pool, pm)
     s36WireClear(pm, wirePhys)
     s35DrainTxRing(pm, ctrlA, txA)
     s35DrainTxRing(pm, ctrlB, txB)
