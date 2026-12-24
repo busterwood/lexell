@@ -263,7 +263,9 @@ Each slice is a commit that passes the listed gates.
 | S1 (done) One decision point: D1, D2, D3 | `netpol.lxl` (new), `syscall_net.lxl`, `proc.lxl`, `net.lxl`, `verify_abi.py` | Probe IPv6 and proxied denials pass, plus new `sendmsg` cases |
 | S1b (done) Simulator (4.6) | `tests/lexnet_sim/` (new), `lexell/tools/gate.sh` | 3 nodes, seeded loss, delay, reordering, partition and crash; same seed gives the same trace; under 1 s; the S1 decision table run through it |
 | S1c (done) TCP: no data lost at close, window probes, SYN_RCVD resend and reap, resets | `net.lxl`, `tests/lexnet_sim/` | The six gap cases of the simulator became ordinary cases; 1,000-seed soak |
-| S2 Shared snapshot: D4, D5, D6 | `syscall_net.lxl`, `ring.lxl`, `proc.lxl`, `net.lxl` | Whole probe passes; table swapped in a loop under load, no leaked frames |
+| S2 (done) Shared snapshot: D4, D5, D6 | `vippub.lxl` (new), `syscall_net.lxl`, `ring.lxl`, `proc.lxl`, `cold.lxl` | Whole probe passes; table swapped in a loop under load, no leaked frames |
+| S2, open: the node's own IP from other cores | `net.lxl`, `syscall.lxl` | A process led by a core other than 0 reaches the node's own IP, directly and through a VIP that targets it (reported: `ENETUNREACH`) |
+| S2, open: `fork` with threads can hang | `proc.lxl` | A multithreaded process forks in a loop without a lost futex wake-up (older than S2; suspected cause: futexes keyed by physical address) |
 | S3 Failover ACL and ingress exposure: D8, D12 | `user/lexplex_runtime.lxl`, `user/lexplex_ingress.lxl` | Gate 49 repeated with a team-owned service; a private service and an unknown name are refused at `:9443` |
 | (S3, also) | `user/lexplex_{api,runtime}.lxl` | `/vip/sync` and `/lease/init` are sent once and never repeated: a node that is down or starting misses them. Reconcile from the Raft state, and test it with a node that starts during a deploy |
 | (S3, also) | `user/lexplex_probe.lxl`, `user/lexplex_runtime.lxl` | Gate 62b passes 20 times in a row. On `main` it failed 2 runs of 4, before the TCP fixes: the page counts of Node 1 include a one-off growth of about 550 pages (a 2 MB block) that usually comes before the baseline; when it falls between two measurements the gate reports a leak or a SHARE_RO excess (also seen once after the TCP fixes). Find what grows, and measure after it, and `ENOTFOUND` instead of `EACCES` for `ledger-db.payments.lex` on the node of the web service (possibly the missed `/vip/sync`). Neither cause is proven |
@@ -274,7 +276,7 @@ Each slice is a commit that passes the listed gates.
 | S8 L4 ingress | `user/lexplex_ingress.lxl`, `net.lxl`, `netpol.lxl` | An external TCP client reaches an exposed VIP; an unexposed port is closed |
 | S9 External classes: compiler, lookup, both directions (4.7) | `user/lexnet_zones.lxl` (new), `netpol.lxl`, `syscall_net.lxl`, `net.lxl`, `cmd/lexctl.lxl` | Simulator cases of 4.7; 200,000 ranges loaded; connect cost before and after |
 
-S1 to S3 are fixes to a shipped guarantee and can merge to `main` on their own.
+S1 is on `main`. Everything later stays on the branch (section 7).
 Regression set: `verify_abi.py`, `test_socket_migration.py`,
 `test_net_packet_fuzz.py`, `test_lexplex_3node.py`, and a loopback connect and
 round-trip benchmark before and after S1, S2 and S4.
