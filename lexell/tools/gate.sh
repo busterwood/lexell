@@ -15,7 +15,8 @@
 # full:  every step of quick and the lexdb suite, the red-team programs among the native
 #        variants, the http server's request parsing against Go's net/http and Node's llhttp on
 #        generated request streams and the regex library against Go's regexp on random patterns
-#        (each oracle skipped when not installed). Before a merge.
+#        (each oracle skipped when not installed), and the kernel's subsystems as an ordinary
+#        process. Before a merge.
 # full-c: full, with the C backend under test as well: the native builds compared against the C
 #        ones, the red-team harnesses (rounds 1-5) and the task, net, url, http, http server
 #        and regex library tests under ASan+UBSan, the helper-pool and net tests under TSan,
@@ -82,6 +83,9 @@ else
 fi
 if [ "$tier" = full ] || [ "$tier" = full-c ]; then
   steps+=("lexdb|$lexdb_cmd")
+  if [ "$(uname -sm)" = "Linux x86_64" ]; then
+    steps+=("kernel subsystems|python3 lexell/kernel-poc/tests/test_kernel_subsystems.py")
+  fi
   if [ "$tier" = full-c ]; then
     steps+=(
       "redteam round 1|python3 lexell/redteam/rt.py"
