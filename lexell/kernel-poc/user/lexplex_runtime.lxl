@@ -642,7 +642,7 @@ pub fn decodeTeamsFromCatalog(rows: &[]raft.CatalogKV): []conf.TeamGrant {
     return out
 }
 
-fn syncClusterCatalogToRuntime(node: &raft.RaftNode, rtSt: &task.Shared[RuntimeState], gossipSt: &task.Shared[gossip.GossipState]) {
+fn syncClusterCatalogToRuntime(node: &raft.RaftNode, rtSt: &task.Shared[RuntimeState], gossipSt: &task.Shared[gossip.GossipState], dnsSt: &task.Shared[dns.DnsState]) {
     var masterKey: []byte = []
     match node.getCatalog(raft.CAT_META, "team_master_key") {
         Some(mkHex) {
@@ -667,7 +667,33 @@ fn syncClusterCatalogToRuntime(node: &raft.RaftNode, rtSt: &task.Shared[RuntimeS
             r.teamSecrets.put(kv.key.clone(), kv.val.clone())
         }
     })
+    let svcRows = node.listCatalog(raft.CAT_SERVICES).unwrapOr([])
+    var vipChanged = false
+    for kv in &svcRows {
+        if strings.startsWith(&kv.key, "vip/route/") {
+            match json.decode[conf.VipSyncReq](&kv.val) {
+                Ok(vReq) {
+                    match applyVipSyncReq(rtSt, dnsSt, gossipSt, &vReq, false) {
+                        Ok(res) { if res.changed { vipChanged = true } }
+                        Err(_) {}
+                    }
+                }
+                Err(_) {}
+            }
+        }
+    }
+    if vipChanged { let _ = applyVipTable(rtSt, gossipSt) }
     recomputeVipMasksAndApply(rtSt, gossipSt)
+    for kv in &svcRows {
+        if strings.startsWith(&kv.key, "lease/") {
+            match json.decode[conf.LeaseInitReq](&kv.val) {
+                Ok(lReq) {
+                    let _lr = applyLeaseInitReq(rtSt, &lReq, true)
+                }
+                Err(_) {}
+            }
+        }
+    }
 }
 
 pub fn raftActorLoop(arg: ActorArg): int {
@@ -697,7 +723,7 @@ pub fn raftActorLoop(arg: ActorArg): int {
     var masterKeyPropAtMs = -1
     syncClusterMembership(&node, cfg.nodeId, &cp, &auth, &gossipSt, &dnsSt, &peerBoxes)
     syncGossipKeyFromStore(&node, &gossipSt)
-    syncClusterCatalogToRuntime(&node, &rtSt, &gossipSt)
+    syncClusterCatalogToRuntime(&node, &rtSt, &gossipSt, &dnsSt)
 
     var pending: []PendingProp = []
     while !conf.isStopping(&stopFlag) {
@@ -782,7 +808,7 @@ pub fn raftActorLoop(arg: ActorArg): int {
         }
         if node.lastApplied > lastSyncedApplied {
             syncGossipKeyFromStore(&node, &gossipSt)
-            syncClusterCatalogToRuntime(&node, &rtSt, &gossipSt)
+            syncClusterCatalogToRuntime(&node, &rtSt, &gossipSt, &dnsSt)
             lastSyncedApplied = node.lastApplied
         }
         if node.role == raft.ROLE_LEADER {
@@ -875,6 +901,12 @@ pub type VipEntry = value record {
     pub generation: int
     pub ownerTeamId: u16
     pub allowedTeamsMask: u64
+    pub exposeIngress: bool
+}
+
+pub type VipSyncResult = value record {
+    pub changed: bool
+    pub rc: int
 }
 
 pub type VipAclMeta = record {
@@ -883,6 +915,7 @@ pub type VipAclMeta = record {
     pub ownerTeamName: str
     pub shortSvcName: str
     pub visibility: []str
+    pub exposeIngress: bool
 }
 
 pub const SVC_LOG_RING_CAP: int = 262144
@@ -1224,6 +1257,131 @@ pub fn upsertVipRoute(rt: &task.Shared[RuntimeState], dnsSt: &task.Shared[dns.Dn
         r.vipRoutes = next
     })
     if dnsChanged { dns.refreshActiveHosts(dnsSt) }
+}
+
+pub fn applyVipSyncReq(
+    rtSt: &task.Shared[RuntimeState],
+    dnsSt: &task.Shared[dns.DnsState],
+    gossipSt: &task.Shared[gossip.GossipState],
+    vReq: &conf.VipSyncReq,
+    applyNow: bool
+): Result[VipSyncResult, str] {
+    if conf.parseIpv4(&vReq.vipIp).isNone() || conf.parseIpv4(&vReq.targetIp).isNone() ||
+       vReq.vipPort < 1 || vReq.vipPort > 65535 || vReq.targetPort < 1 || vReq.targetPort > 65535 || vReq.targetNode < 0 {
+        return Err("invalid vip sync fields")
+    }
+    let svcName = conf.optStr(&vReq.name)
+    let ownerTid = conf.optInt(&vReq.ownerTeamId, 0)
+    let ownerTName = conf.optStr(&vReq.ownerTeamName)
+    let svcIdVal = conf.optInt(&vReq.serviceId, 0)
+    let genVal = conf.optInt(&vReq.generation, 1)
+    let exposeIng = conf.optBool(&vReq.exposeIngress, false)
+    let vipIpU32 = conf.parseIpv4U32(&vReq.vipIp)
+    let tgtIpU32 = conf.parseIpv4U32(&vReq.targetIp)
+    var visCopy: []str = []
+    match &vReq.visibility {
+        Some(vs) { for x in vs { append(mut &visCopy, x.clone()) } }
+        None {}
+    }
+    var allowedMask: u64 = match &vReq.allowedTeamsMaskHex {
+        Some(hx) { conf.hexToU64(hx).unwrapOr(u64(1)) }
+        None { u64(1) }
+    }
+    let shortN = shortServiceName(&svcName)
+    var skipStale = false
+    var sameRoute = false
+    var sameSvcName = len(svcName) == 0
+    var entry = VipEntry{
+        vipIp: vipIpU32, vipPort: u16(vReq.vipPort),
+        targetNode: vReq.targetNode, targetIp: tgtIpU32, targetPort: u16(vReq.targetPort),
+        qosClass: conf.optInt(&vReq.qosClass, 1), enclaveId: conf.optInt(&vReq.enclaveId, 1),
+        serviceId: svcIdVal, generation: genVal,
+        ownerTeamId: u16(ownerTid), allowedTeamsMask: allowedMask,
+        exposeIngress: exposeIng
+    }
+    rtSt.with(fn(r: mut &RuntimeState) {
+        if ownerTid > 0 && len(r.teams.keys()) > 0 {
+            allowedMask = computeAllowedTeamsMask(&r.teams, ownerTid, &ownerTName, &shortN, &visCopy)
+        }
+        entry.allowedTeamsMask = allowedMask
+        if !applyNow {
+            for x in &r.vipRoutes {
+                if x.vipIp == entry.vipIp && x.vipPort == entry.vipPort && x.serviceId == entry.serviceId {
+                    if x.generation > entry.generation {
+                        skipStale = true
+                    } else if x.targetNode == entry.targetNode && x.targetIp == entry.targetIp &&
+                              x.targetPort == entry.targetPort && x.qosClass == entry.qosClass &&
+                              x.enclaveId == entry.enclaveId && x.generation == entry.generation &&
+                              x.ownerTeamId == entry.ownerTeamId && x.allowedTeamsMask == entry.allowedTeamsMask &&
+                              x.exposeIngress == entry.exposeIngress {
+                        sameRoute = true
+                    }
+                    break
+                }
+            }
+            if len(svcName) > 0 && r.vipSvcNames.getOr(&svcName, -1) == entry.serviceId {
+                sameSvcName = true
+            }
+        }
+        if !skipStale && ownerTid > 0 {
+            var vc: []str = []
+            for x in &visCopy { append(mut &vc, x.clone()) }
+            r.vipAclMeta.put(svcIdVal.toStr(), VipAclMeta{
+                serviceId: svcIdVal, ownerTeamId: ownerTid, ownerTeamName: ownerTName.clone(),
+                shortSvcName: shortN.clone(), visibility: vc, exposeIngress: exposeIng
+            })
+        }
+    })
+    if skipStale {
+        return Ok(VipSyncResult{changed: false, rc: 0})
+    }
+    if !applyNow && sameRoute && sameSvcName {
+        var sameDns = true
+        if len(svcName) > 0 && entry.vipIp != u32(0) {
+            let dnsKey = dns.svcKeyToDnsKey(&svcName)
+            dnsSt.with(fn(d: mut &dns.DnsState) {
+                sameDns = d.dnsMap.getOr(&dnsKey, u32(0)) == entry.vipIp
+            })
+        }
+        if sameDns {
+            return Ok(VipSyncResult{changed: false, rc: 0})
+        }
+    }
+    upsertVipRoute(rtSt, dnsSt, &svcName, entry)
+    if applyNow {
+        let rc = applyVipTable(rtSt, gossipSt)
+        return Ok(VipSyncResult{changed: true, rc: rc})
+    }
+    return Ok(VipSyncResult{changed: true, rc: 0})
+}
+
+pub fn applyLeaseInitReq(rtSt: &task.Shared[RuntimeState], lReq: &conf.LeaseInitReq, onlyIfNewer: bool): Result[bool, str] {
+    if len(lReq.name) == 0 || conf.parseIpv4(&lReq.vipIp).isNone() ||
+       lReq.vipPort < 0 || lReq.vipPort > 65535 || lReq.targetPort < 0 || lReq.targetPort > 65535 {
+        return Err("invalid lease init fields")
+    }
+    let nowMs = time.monotonicNs() / 1000000
+    let qos = conf.optInt(&lReq.qosClass, 1)
+    let pol = conf.optInt(&lReq.partitionPolicy, 1)
+    let lMsR = conf.optInt(&lReq.leaseMs, 250)
+    let lMs = if lMsR > 0 { lMsR } else { 250 }
+    var applied = false
+    rtSt.with(fn(r: mut &RuntimeState) {
+        if onlyIfNewer && r.clusterLease.active && r.clusterLease.svcName == lReq.name && r.clusterLease.generation >= lReq.generation {
+            return
+        }
+        r.clusterLease = ClusterLease{
+            active: true, svcName: lReq.name.clone(), serviceId: lReq.serviceId, generation: lReq.generation,
+            vipIp: lReq.vipIp.clone(), vipPort: lReq.vipPort, primaryNode: lReq.primaryNode,
+            standbyNode: lReq.standbyNode, standbyReplPort: lReq.standbyReplPort, targetPort: lReq.targetPort,
+            qosClass: if qos >= 0 { qos } else { 1 },
+            partitionPolicy: if pol >= 0 { pol } else { 1 },
+            leaseMs: lMs, guardMs: 20, leaseIssuedMs: nowMs, leaseExpiryMs: nowMs + lMs,
+            promoted: false, promotionMs: -1, guardWaitMs: 0
+        }
+        applied = true
+    })
+    return Ok(applied)
 }
 
 pub fn removeVipRoutesForNode(rt: &task.Shared[RuntimeState], gossipSt: &task.Shared[gossip.GossipState], nodeId: int) {
@@ -2037,6 +2195,40 @@ pub fn leaseAndFailoverTask(arg: LeaseTaskArg): int {
                     let promoOk = strings.indexOf(&pRes.unwrapOr(""), "PROMOTE_OK", 0) >= 0
                     if promoOk {
                         let tAfterPromoNs = time.monotonicNs()
+                        var ownerTid = 0
+                        var ownerTName = ""
+                        var visCopy: []str = []
+                        var exposeIng = false
+                        var existingMask: u64 = u64(1)
+                        var haveExistingMask = false
+                        rt.with(fn(r: mut &RuntimeState) {
+                            match r.vipAclMeta.get(&svcId.toStr()) {
+                                Some(m) {
+                                    ownerTid = m.ownerTeamId
+                                    ownerTName = m.ownerTeamName.clone()
+                                    exposeIng = m.exposeIngress
+                                    for v in &m.visibility { append(mut &visCopy, v.clone()) }
+                                }
+                                None {}
+                            }
+                            for ve in &r.vipRoutes {
+                                if ve.serviceId == svcId {
+                                    if ownerTid == 0 && ve.ownerTeamId > u16(0) { ownerTid = int(ve.ownerTeamId) }
+                                    if ve.exposeIngress { exposeIng = true }
+                                    if ve.allowedTeamsMask != u64(0) {
+                                        existingMask = ve.allowedTeamsMask
+                                        haveExistingMask = true
+                                    }
+                                    break
+                                }
+                            }
+                            if ownerTid > 0 {
+                                let shortN = shortServiceName(&svcName)
+                                existingMask = computeAllowedTeamsMask(&r.teams, ownerTid, &ownerTName, &shortN, &visCopy)
+                                haveExistingMask = true
+                            }
+                        })
+                        let allowedMask = if haveExistingMask { existingMask } else { u64(1) }
                         let vReqObj = conf.VipSyncReq{
                             name: Some(svcName.clone()),
                             vipIp: vipIp.clone(),
@@ -2048,10 +2240,11 @@ pub fn leaseAndFailoverTask(arg: LeaseTaskArg): int {
                             enclaveId: Some(1),
                             serviceId: Some(svcId),
                             generation: Some(newGen),
-                            ownerTeamId: None,
-                            ownerTeamName: None,
-                            visibility: None,
-                            allowedTeamsMaskHex: None
+                            ownerTeamId: Some(ownerTid),
+                            ownerTeamName: if len(ownerTName) > 0 { Some(ownerTName.clone()) } else { None },
+                            visibility: Some(visCopy),
+                            allowedTeamsMaskHex: Some(conf.u64ToHex(allowedMask)),
+                            exposeIngress: Some(exposeIng)
                         }
                         let vBody = json.encode(&vReqObj)
                         let peers = snapshotClusterPeers(&cp)
@@ -2062,19 +2255,26 @@ pub fn leaseAndFailoverTask(arg: LeaseTaskArg): int {
                                     vipIp: conf.parseIpv4U32(&vipIp), vipPort: u16(vipPort),
                                     targetNode: stbNode, targetIp: conf.parseIpv4U32(&stbIp), targetPort: u16(tgtPort),
                                     qosClass: qosClass, enclaveId: 1, serviceId: svcId, generation: newGen,
-                                    ownerTeamId: u16(0), allowedTeamsMask: u64(1)
+                                    ownerTeamId: u16(ownerTid), allowedTeamsMask: allowedMask,
+                                    exposeIngress: exposeIng
                                 }
                                 upsertVipRoute(&rt, &dnsSt, &svcName, entry)
                                 let _av2 = applyVipTable(&rt, &gossipSt)
                             } else {
                                 let pAddr = peer.ip + ":" + cfg.httpPort.toStr()
-                                let _vr = conf.signedHttpCallFor(&pAddr, "POST", "/vip/sync", &vBody, "peer", cfg.nodeId, &cfg.nodeSigningKey, 500)
+                                for attempt in 0..3 {
+                                    let vr = conf.signedHttpCallFor(&pAddr, "POST", "/vip/sync", &vBody, "peer", cfg.nodeId, &cfg.nodeSigningKey, 500)
+                                    if vr.isOk() { break }
+                                    if attempt < 2 { let _sl = task.sleep(50) }
+                                }
                             }
                         }
                         let tAfterVipNs = time.monotonicNs()
                         let ops = [
                             raft.CatalogOp{treeKind: raft.CAT_PLACEMENTS, isDel: false, key: svcName.clone() + ":Active",
-                                           val: "node=" + stbNode.toStr() + ",target=" + stbIp + ":" + tgtPort.toStr() + ",svc=" + svcId.toStr() + ",gen=" + newGen.toStr() + ",role=Active"}
+                                           val: "node=" + stbNode.toStr() + ",target=" + stbIp + ":" + tgtPort.toStr() + ",svc=" + svcId.toStr() + ",gen=" + newGen.toStr() + ",role=Active"},
+                            raft.CatalogOp{treeKind: raft.CAT_SERVICES, isDel: false, key: "vip/route/" + svcName.clone(),
+                                           val: vBody.clone()}
                         ]
                         let task.Handoff{promise: p, future: f} = task.promise[Result[u64, str]]()
                         postCmd(&mbox, RaftCmd.Propose{ops: ops, done: p})

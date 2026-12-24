@@ -107,6 +107,24 @@ type LedgerTxResp = record {
     generation: Option[int]
 }
 
+type VipListItem = record {
+    name: Option[str]
+    vipIp: Option[str]
+    vipPort: Option[int]
+    targetNode: Option[int]
+    targetIp: Option[str]
+    targetPort: Option[int]
+    serviceId: Option[int]
+    generation: Option[int]
+    ownerTeamId: Option[int]
+    allowedTeamsMaskHex: Option[str]
+    exposeIngress: Option[bool]
+}
+
+type VipListResp = record {
+    vips: Option[[]VipListItem]
+}
+
 fn opGet(addr: &str, path: &str, opKey: &hyb.HybridSigningKey): Result[str, str] {
     return conf.signedGet(addr, path, "operator", 0, opKey)
 }
@@ -509,6 +527,62 @@ fn runProbe48(cfg: &conf.LexPlexConf, opSeed: &hyb.HybridSigningKey): int {
 
 // ---- Gate 49 Live 3-VM Probe (--probe49)
 
+fn checkIngressStatus(ingAddr: &str, path: &str, wantStatus: &str, label: &str): bool {
+    let req = "GET " + path + " HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+    let r = conf.httpCallFor(ingAddr, &req, 1500).unwrapOr("")
+    if strings.indexOf(&r, wantStatus, 0) < 0 {
+        eprintln("[gate49_probe] FAIL " + label + " expected " + wantStatus + " got: " + r)
+        return false
+    }
+    return true
+}
+
+fn checkVipAclOn(
+    addr: &str,
+    opSeed: &hyb.HybridSigningKey,
+    wantName: &str,
+    wantGen: int,
+    wantOwner: int,
+    wantMask: u64,
+    wantExpose: bool,
+    label: &str
+): bool {
+    var lastBody = ""
+    for _ in 0..30 {
+        let vr = opGet(addr, "/vips", opSeed)
+        if vr.isOk() {
+            lastBody = conf.httpBody(&vr.unwrap())
+            match json.decode[VipListResp](&lastBody) {
+                Ok(vl) {
+                    match &vl.vips {
+                        Some(items) {
+                            for it in items {
+                                if conf.optStr(&it.name) == wantName {
+                                    let gotGen = conf.optInt(&it.generation, -1)
+                                    let gotOwner = conf.optInt(&it.ownerTeamId, -1)
+                                    let gotMask = conf.hexToU64(&conf.optStr(&it.allowedTeamsMaskHex)).unwrapOr(u64(0))
+                                    let gotExpose = conf.optBool(&it.exposeIngress, false)
+                                    if gotGen == wantGen && gotOwner == wantOwner && gotMask == wantMask && gotExpose == wantExpose {
+                                        return true
+                                    }
+                                }
+                            }
+                        }
+                        None {}
+                    }
+                }
+                Err(_) {}
+            }
+        }
+        let _sl = task.sleep(25)
+    }
+    eprintln("[gate49_probe] FAIL VIP ACL check " + label + " want name=" + wantName +
+              " gen=" + wantGen.toStr() + " owner=" + wantOwner.toStr() +
+              " mask=" + conf.u64ToHex(wantMask) + " expose=" + (if wantExpose { "true" } else { "false" }) +
+              " body=" + lastBody)
+    return false
+}
+
 fn runProbe49(cfg: &conf.LexPlexConf, opSeed: &hyb.HybridSigningKey): int {
     let liR = waitForLeader(&cfg.peers, cfg.httpPort, "gate49_probe", opSeed)
     if liR.isErr() { eprintln("[gate49_probe] FAIL: " + liR.unwrapErr()); return 1 }
@@ -539,24 +613,41 @@ fn runProbe49(cfg: &conf.LexPlexConf, opSeed: &hyb.HybridSigningKey): int {
         eprintln("[gate49_probe] FAIL deploy echo-svc"); return 1
     }
 
+    // D8: Register team "ledger" (teamId=5) and deploy det-ledger as team-owned with exposeIngress=true
+    let suite = cfg.cryptoProfile.sigSuite()
+    let ledgerKey = hyb.hybridKeygen(suite).unwrap()
+    let ledgerGrant = makeSignedGrant(opSeed, 5, "ledger", &ledgerKey, 50000, 16384, 4, 16, 1, [8081], [])
+    let grRes = opCall(&leaderAddr, "POST", "/teams/grant", &json.encode(&ledgerGrant), opSeed, 5000).unwrapOr("")
+    if strings.indexOf(&grRes, "\"ok\":true", 0) < 0 {
+        eprintln("[gate49_probe] FAIL POST /teams/grant ledger: " + grRes); return 1
+    }
+    var teamSynced = false
+    for _ in 0..40 {
+        let tList = opGet(&n2Addr, "/teams", opSeed).unwrapOr("")
+        if strings.indexOf(&tList, "\"ledger\"", 0) >= 0 { teamSynced = true; break }
+        let _st = task.sleep(20)
+    }
+    if !teamSynced { eprintln("[gate49_probe] FAIL ledger team grant did not sync to Node 2"); return 1 }
+
     let depStb = "{\"name\":\"det-ledger\",\"manifestHash\":\"" + ledgerHash + "\",\"sourceIp\":\"" + n0Ip +
-                 "\",\"role\":\"HotStandby\",\"partitionPolicy\":1,\"deterministicPair\":1," +
+                 "\",\"role\":\"HotStandby\",\"partitionPolicy\":1,\"deterministicPair\":1,\"exposeIngress\":true," +
                  "\"vipIp\":\"100.64.0.20\",\"vipPort\":8081,\"targetNode\":2,\"targetPort\":18081," +
-                 "\"qosClass\":1,\"capsMask\":0,\"memLimitPages\":4096,\"serviceId\":20,\"generation\":2," +
+                 "\"qosClass\":1,\"capsMask\":0,\"memLimitPages\":4096,\"generation\":2," +
                  "\"arg1\":\"standby\",\"arg2\":\"8081\",\"arg3\":\"10.42.0.13:18082\",\"arg4\":\"2\",\"arg5\":\"none\",\"arg6\":\"10.42.0.11:9443\"}"
-    let depStbResp = opPost(&leaderAddr, "/deploy", &depStb, opSeed).unwrapOr("ERR")
+    let depStbResp = teamCall(&leaderAddr, "POST", "/deploy", &depStb, "ledger", &ledgerKey, 15000).unwrapOr("ERR")
     if strings.indexOf(&depStbResp, "\"ok\":true", 0) < 0 {
         eprintln("[gate49_probe] FAIL deploy det-ledger HotStandby resp=" + depStbResp); return 1
     }
 
     let depAct = "{\"name\":\"det-ledger\",\"manifestHash\":\"" + ledgerHash + "\",\"sourceIp\":\"" + n0Ip +
-                 "\",\"role\":\"Active\",\"partitionPolicy\":1,\"deterministicPair\":1," +
+                 "\",\"role\":\"Active\",\"partitionPolicy\":1,\"deterministicPair\":1,\"exposeIngress\":true," +
                  "\"standbyNode\":2,\"standbyReplPort\":18082,\"witnessNode\":0," +
                  "\"vipIp\":\"100.64.0.20\",\"vipPort\":8081,\"targetNode\":1,\"targetPort\":18081," +
-                 "\"qosClass\":1,\"capsMask\":0,\"memLimitPages\":4096,\"serviceId\":20,\"generation\":1," +
+                 "\"qosClass\":1,\"capsMask\":0,\"memLimitPages\":4096,\"generation\":1," +
                  "\"arg1\":\"active\",\"arg2\":\"8081\",\"arg3\":\"none\",\"arg4\":\"1\",\"arg5\":\"10.42.0.13:18082\",\"arg6\":\"10.42.0.11:9443\"}"
-    if strings.indexOf(&opPost(&leaderAddr, "/deploy", &depAct, opSeed).unwrapOr(""), "\"ok\":true", 0) < 0 {
-        eprintln("[gate49_probe] FAIL deploy det-ledger Active"); return 1
+    let depActResp = teamCall(&leaderAddr, "POST", "/deploy", &depAct, "ledger", &ledgerKey, 15000).unwrapOr("ERR")
+    if strings.indexOf(&depActResp, "\"ok\":true", 0) < 0 {
+        eprintln("[gate49_probe] FAIL deploy det-ledger Active resp=" + depActResp); return 1
     }
     let _wSpawn = task.sleep(40)
 
@@ -579,10 +670,16 @@ fn runProbe49(cfg: &conf.LexPlexConf, opSeed: &hyb.HybridSigningKey): int {
     println("GATE49_STEP1_HEALED_OK survive_kept_alive=1")
     let _fl1b = io.flushStdout()
 
+    // D12 + D8 pre-failover checks
+    if !checkIngressStatus(&n0Ing, "/ingress/echo-svc/", "403 Forbidden", "pre-failover echo-svc") { return 1 }
+    if !checkIngressStatus(&n0Ing, "/ingress/no-such-svc/", "404 Not Found", "pre-failover unknown") { return 1 }
+    if !checkVipAclOn(&n0Addr, opSeed, "ledger/det-ledger", 1, 5, u64(0x21), true, "pre-failover n0") { return 1 }
+    if !checkVipAclOn(&n2Addr, opSeed, "ledger/det-ledger", 1, 5, u64(0x21), true, "pre-failover n2") { return 1 }
+
     for txId in 1..21 {
         let txBody = "{\"txId\":" + txId.toStr() + ",\"key\":\"acctA\",\"delta\":" + txId.toStr() +
                      ",\"timestamp\":" + (1000 + txId).toStr() + ",\"rngSeed\":" + (42 + txId).toStr() + "}"
-        let r = conf.postJson(&n0Ing, "/ingress/det-ledger/tx", &txBody)
+        let r = conf.postJson(&n0Ing, "/ingress/ledger/det-ledger/tx", &txBody)
         if r.isErr() { eprintln("[gate49_probe] FAIL tx " + txId.toStr() + " err=" + r.unwrapErr()); return 1 }
         let rb = r.unwrap()
         let txDec = json.decode[LedgerTxResp](&rb)
@@ -592,7 +689,7 @@ fn runProbe49(cfg: &conf.LexPlexConf, opSeed: &hyb.HybridSigningKey): int {
             eprintln("[gate49_probe] FAIL tx " + txId.toStr() + " resp=" + rb); return 1
         }
     }
-    let bal1R = conf.httpCall(&n0Ing, "GET /ingress/det-ledger/balance HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    let bal1R = conf.httpCall(&n0Ing, "GET /ingress/ledger/det-ledger/balance HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
     if bal1R.isErr() { eprintln("[gate49_probe] FAIL pre-kill balance"); return 1 }
     let bal1 = conf.httpBody(&bal1R.unwrap())
     let b1Dec = json.decode[LedgerBalanceResp](&bal1)
@@ -634,7 +731,13 @@ fn runProbe49(cfg: &conf.LexPlexConf, opSeed: &hyb.HybridSigningKey): int {
     }
     if !promoted { eprintln("[gate49_probe] FAIL Node 2 HotStandby was not promoted after Node 1 kill -9"); return 1 }
 
-    let bal2R = conf.httpCall(&n0Ing, "GET /ingress/det-ledger/balance HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    // D12 + D8 post-failover checks
+    if !checkIngressStatus(&n0Ing, "/ingress/echo-svc/", "403 Forbidden", "post-failover echo-svc") { return 1 }
+    if !checkIngressStatus(&n0Ing, "/ingress/no-such-svc/", "404 Not Found", "post-failover unknown") { return 1 }
+    if !checkVipAclOn(&n0Addr, opSeed, "ledger/det-ledger", 2, 5, u64(0x21), true, "post-failover n0") { return 1 }
+    if !checkVipAclOn(&n2Addr, opSeed, "ledger/det-ledger", 2, 5, u64(0x21), true, "post-failover n2") { return 1 }
+
+    let bal2R = conf.httpCall(&n0Ing, "GET /ingress/ledger/det-ledger/balance HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
     if bal2R.isErr() { eprintln("[gate49_probe] FAIL post-failover balance"); return 1 }
     let bal2 = conf.httpBody(&bal2R.unwrap())
     let b2Dec = json.decode[LedgerBalanceResp](&bal2)
@@ -647,7 +750,7 @@ fn runProbe49(cfg: &conf.LexPlexConf, opSeed: &hyb.HybridSigningKey): int {
     for txId in 21..26 {
         let txBody = "{\"txId\":" + txId.toStr() + ",\"key\":\"acctA\",\"delta\":" + txId.toStr() +
                      ",\"timestamp\":" + (1000 + txId).toStr() + ",\"rngSeed\":" + (42 + txId).toStr() + "}"
-        let r = conf.postJson(&n0Ing, "/ingress/det-ledger/tx", &txBody)
+        let r = conf.postJson(&n0Ing, "/ingress/ledger/det-ledger/tx", &txBody)
         if r.isErr() { eprintln("[gate49_probe] FAIL post-failover tx " + txId.toStr() + " err=" + r.unwrapErr()); return 1 }
         let rb = r.unwrap()
         let txDec2 = json.decode[LedgerTxResp](&rb)
@@ -657,7 +760,7 @@ fn runProbe49(cfg: &conf.LexPlexConf, opSeed: &hyb.HybridSigningKey): int {
             eprintln("[gate49_probe] FAIL post-failover tx " + txId.toStr() + " resp=" + rb); return 1
         }
     }
-    let bal3R = conf.httpCall(&n0Ing, "GET /ingress/det-ledger/balance HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    let bal3R = conf.httpCall(&n0Ing, "GET /ingress/ledger/det-ledger/balance HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
     if bal3R.isErr() { eprintln("[gate49_probe] FAIL final balance"); return 1 }
     let bal3 = conf.httpBody(&bal3R.unwrap())
     let b3Dec = json.decode[LedgerBalanceResp](&bal3)
@@ -1334,6 +1437,19 @@ fn runProbe56(cfg: &conf.LexPlexConf, opSeed: &hyb.HybridSigningKey): int {
         }
     }
 
+    // Deploy echo-svc (with exposeIngress=true) BEFORE adding Node 3 so Node 3 misses initial /vip/sync and reconciles it
+    let echoHash = cas.packBinary("/mnt/var/lexcas", "/bin/lexplex_echo_svc", "lexplex_echo_svc.elf").unwrapOr("")
+    if !cas.isValidHash(&echoHash) { eprintln("[gate56_probe] FAIL pack echo_svc"); return 1 }
+    let depBody = "{\"name\":\"echo-svc\",\"manifestHash\":\"" + echoHash + "\",\"sourceIp\":\"" + cfg.peers[0].ip +
+                  "\",\"vipIp\":\"100.64.0.10\",\"vipPort\":8080,\"targetNode\":1,\"targetPort\":18080," +
+                  "\"qosClass\":1,\"capsMask\":0,\"memLimitPages\":64,\"serviceId\":1,\"generation\":1,\"exposeIngress\":true}"
+    let depR = opCall(&leaderAddr, "POST", "/deploy", &depBody, opSeed, 5000)
+    if depR.isErr() { eprintln("[gate56_probe] FAIL deploy echo-svc: " + depR.unwrapErr()); return 1 }
+    let depResp = depR.unwrap()
+    if strings.indexOf(&depResp, "\"ok\":true", 0) < 0 {
+        eprintln("[gate56_probe] FAIL deploy echo-svc: " + depResp); return 1
+    }
+
     // Wait briefly to confirm unjoined Node 3 is isolated & never starts election
     var st3PreR = opGet(&n3Addr, "/status", opSeed)
     for _ in 0..300 {       // nothing so far has waited for Node 3 to finish starting
@@ -1389,18 +1505,7 @@ fn runProbe56(cfg: &conf.LexPlexConf, opSeed: &hyb.HybridSigningKey): int {
     println("GATE56_STEP1_JOIN_LEARNER_PASS join_ms=" + joinMs.toStr() + " voters=3 learners=1")
     let _fl1 = io.flushStdout()
 
-    // Step 2: Deploy a service & verify Node 3 syncs state
-    let echoHash = cas.packBinary("/mnt/var/lexcas", "/bin/lexplex_echo_svc", "lexplex_echo_svc.elf").unwrapOr("")
-    if !cas.isValidHash(&echoHash) { eprintln("[gate56_probe] FAIL pack echo_svc"); return 1 }
-    let depBody = "{\"name\":\"echo-svc\",\"manifestHash\":\"" + echoHash + "\",\"sourceIp\":\"" + cfg.peers[0].ip +
-                  "\",\"vipIp\":\"100.64.0.10\",\"vipPort\":8080,\"targetNode\":1,\"targetPort\":18080," +
-                  "\"qosClass\":1,\"capsMask\":0,\"memLimitPages\":64,\"serviceId\":1,\"generation\":1}"
-    let depR = opCall(&leaderAddr, "POST", "/deploy", &depBody, opSeed, 5000)
-    if depR.isErr() { eprintln("[gate56_probe] FAIL deploy echo-svc: " + depR.unwrapErr()); return 1 }
-    let depResp = depR.unwrap()
-    if strings.indexOf(&depResp, "\"ok\":true", 0) < 0 {
-        eprintln("[gate56_probe] FAIL deploy echo-svc: " + depResp); return 1
-    }
+    // Step 2: Verify Node 3 synced pre-join echo-svc and reconciled its VIP route + ACL + exposeIngress
     var n3SvcOk = false
     for _ in 0..40 {
         let svcs3 = opGet(&n3Addr, "/services", opSeed).unwrapOr("")
@@ -1408,6 +1513,7 @@ fn runProbe56(cfg: &conf.LexPlexConf, opSeed: &hyb.HybridSigningKey): int {
         let _sl = task.sleep(20)
     }
     if !n3SvcOk { eprintln("[gate56_probe] FAIL Node 3 did not replicate echo-svc"); return 1 }
+    if !checkVipAclOn(&n3Addr, opSeed, "echo-svc", 1, 0, u64(1), true, "gate56 node3") { return 1 }
     println("GATE56_STEP2_DEPLOY_SYNC_PASS svc=echo-svc node3_synced=1")
     let _fl2 = io.flushStdout()
 
@@ -2487,6 +2593,27 @@ fn probeErr1(msg: &str): int {
     return 1
 }
 
+fn waitNodeMemSettle(addr: &str, opKey: &hyb.HybridSigningKey): int {
+    var prev = -1000000
+    var cur = -1
+    for _ in 0..30 {
+        let pm = conf.httpBody(&opGet(addr, "/proc-mem", opKey).unwrapOr(""))
+        match json.decode[ProcMemResp](&pm) {
+            Ok(p) {
+                cur = conf.optInt(&p.livePages, -1)
+                if cur >= 0 && prev >= 0 {
+                    let diff = if cur >= prev { cur - prev } else { prev - cur }
+                    if diff <= 4 { return cur }
+                }
+                prev = cur
+            }
+            Err(_) {}
+        }
+        let _sl = task.sleep(50)
+    }
+    return cur
+}
+
 fn runProbe62b(cfg: &conf.LexPlexConf, opKey: &hyb.HybridSigningKey): int {
     let n0Ip = cfg.ip.clone()
     let n0Addr = n0Ip + ":" + cfg.httpPort.toStr()
@@ -2699,10 +2826,31 @@ fn runProbe62b(cfg: &conf.LexPlexConf, opKey: &hyb.HybridSigningKey): int {
     let _ndStop = runCmdOut("/bin/lexctl", ["--server", n0Addr.clone(), "--team", "checkout", "--key", chkKey.toStr(), "exec", "checkout-web", "--", "/bin/app", "--stop"]).unwrap()
     let _st1a = opPost(&n1Addr, "/containers/stop", "{}", opKey)
     let _st2a = opPost(&n2Addr, "/containers/stop", "{}", opKey)
-    let _slStop = task.sleep(100)
+    let _settle0 = waitNodeMemSettle(&n1Addr, opKey)
 
-    let pmBase = conf.httpBody(&opGet(&n1Addr, "/proc-mem", opKey).unwrapOr(""))
-    let baseLive = match json.decode[ProcMemResp](&pmBase) { Ok(pm) { conf.optInt(&pm.livePages, 0) } Err(_) { 0 } }
+    // Warmup cycle: fault in lexplex's one-off 2 MiB (512-page) native THP heap chunk before baseLive
+    let upWarmPay = runCmdOut("/bin/lexctl", ["--server", n0Addr.clone(), "--team", "payments", "--key", payKey.toStr(), "up", "-f", "/mnt/g62b/ro_worker_pay.yaml"]).unwrap()
+    if !upWarmPay.exit.ok() { eprintln("[gate62b_probe] FAIL warmup ro_worker_pay: " + upWarmPay.stderrStr()); return 1 }
+    var wPayUp = false
+    for _ in 0..50 {
+        let r = conf.httpCallFor(&(n1Ip + ":18101"), &("GET /ping HTTP/1.1\r\nHost: " + n1Ip + "\r\nConnection: close\r\n\r\n"), 500).unwrapOr("")
+        if strings.indexOf(&r, "RO_WORKER_OK", 0) >= 0 { wPayUp = true; break }
+        let _s1w = task.sleep(30)
+    }
+    if !wPayUp { eprintln("[gate62b_probe] FAIL warmup ro_worker_pay not ready"); return 1 }
+    let upWarmChk = runCmdOut("/bin/lexctl", ["--server", n0Addr.clone(), "--team", "checkout", "--key", chkKey.toStr(), "up", "-f", "/mnt/g62b/ro_worker_chk.yaml"]).unwrap()
+    if !upWarmChk.exit.ok() { eprintln("[gate62b_probe] FAIL warmup ro_worker_chk: " + upWarmChk.stderrStr()); return 1 }
+    for rep in 0..4 {
+        var repUp = false
+        for _ in 0..50 {
+            let r = conf.httpCallFor(&(n1Ip + ":" + (18110 + rep).toStr()), &("GET /ping HTTP/1.1\r\nHost: " + n1Ip + "\r\nConnection: close\r\n\r\n"), 500).unwrapOr("")
+            if strings.indexOf(&r, "RO_WORKER_OK", 0) >= 0 { repUp = true; break }
+            let _s2w = task.sleep(30)
+        }
+        if !repUp { eprintln("[gate62b_probe] FAIL warmup ro_worker_chk replica " + rep.toStr() + " not ready"); return 1 }
+    }
+    let _stWarm1 = opPost(&n1Addr, "/containers/stop", "{}", opKey)
+    let baseLive = waitNodeMemSettle(&n1Addr, opKey)
 
     let upRoPay = runCmdOut("/bin/lexctl", ["--server", n0Addr.clone(), "--team", "payments", "--key", payKey.toStr(), "up", "-f", "/mnt/g62b/ro_worker_pay.yaml"]).unwrap()
     if !upRoPay.exit.ok() { eprintln("[gate62b_probe] FAIL ro_worker_pay: " + upRoPay.stderrStr()); return 1 }
@@ -2748,9 +2896,7 @@ fn runProbe62b(cfg: &conf.LexPlexConf, opKey: &hyb.HybridSigningKey): int {
 
     let _stEnd1 = opPost(&n1Addr, "/containers/stop", "{}", opKey)
     let _stEnd2 = opPost(&n2Addr, "/containers/stop", "{}", opKey)
-    let _slEnd = task.sleep(100)
-    let pmFinal = conf.httpBody(&opGet(&n1Addr, "/proc-mem", opKey).unwrapOr(""))
-    let afterLive = match json.decode[ProcMemResp](&pmFinal) { Ok(pm) { conf.optInt(&pm.livePages, 0) } Err(_) { -1 } }
+    let afterLive = waitNodeMemSettle(&n1Addr, opKey)
     if afterLive < 0 || afterLive > baseLive + 32 {
         eprintln("[gate62b_probe] FAIL physical frame leak after teardown: after=" + afterLive.toStr() + " base=" + baseLive.toStr())
         return 1
