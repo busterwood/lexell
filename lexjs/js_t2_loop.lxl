@@ -341,8 +341,12 @@ pub type T2LoopPlan = record {
     pub tripIsCountdown: bool  // LexJS v4: `while (--n >= 0)` countdown Fact-BCE!
     pub tripIsLe: bool
     pub tripIvVreg: int
-    pub tripBoundKind: byte    // 1 = vreg, 2 = HoistInv, 3 = imm32
+    pub tripBoundKind: byte    // 1 = vreg, 2 = HoistInv, 3 = imm32, 4 = HoistInv / (1 << tripBoundDivShift)
     pub tripBoundVal: int
+    pub tripBoundDivShift: int
+    pub taBulkKind: byte       // 0 = none, 1 = 32-bit TA AVX2 copy, 2 = 32-bit TA AVX2 zero-fill
+    pub taBulkDstAi: int
+    pub taBulkSrcAi: int
     pub unitIvVregs: []int
     pub noOvInc: []bool
     pub pcBceSafe: []bool
@@ -2943,6 +2947,7 @@ fn analyzeLoop(
     var tripIvVreg = -1
     var tripBoundKind = byte(0)
     var tripBoundVal = 0
+    var tripBoundDivShift = 0
     var unitIvVregs: []int = []
     var noOvInc = array(flatLen, false)
     var pcBceSafe = array(flatLen, false)
@@ -3042,6 +3047,26 @@ fn analyzeLoop(
                             tripIvVreg = iv; tripBoundKind = byte(3); tripBoundVal = fl.decA[lp1]
                             tripIsLe = false; headerLp0 = lp0; headerExitLp = lp1; hasTripFact = true
                         }
+                    }
+                }
+            }
+            // Case T2 (LexJS v4): top-tested `i < inv / (2|4|8)` (`inv; STAR tmp; LDA_SMI K; DIV_R tmp; JMP_LT_R iv -> exit`)!
+            if !hasTripFact && lp0 + 4 < flatLen && pcInvIdx[lp0] >= 0 &&
+               (invs[pcInvIdx[lp0]].vk == VK_I32 || invs[pcInvIdx[lp0]].vk == VK_F64) && invs[pcInvIdx[lp0]].physReg >= 0 {
+                let lpStar = lp0 + 1; let lpK = lp0 + 2; let lpDiv = lp0 + 3; let lpJmp = lp0 + 4
+                if !isIntTarget[lpStar] && !isIntTarget[lpK] && !isIntTarget[lpDiv] && !isIntTarget[lpJmp] &&
+                   fl.guardKind[lpStar] == GK_NONE && fl.guardKind[lpK] == GK_NONE &&
+                   fl.guardKind[lpDiv] == GK_NONE && fl.guardKind[lpJmp] == GK_NONE &&
+                   fl.ops[lpStar] == js_bc.OP_STAR && fl.ops[lpK] == js_bc.OP_LDA_SMI &&
+                   fl.ops[lpDiv] == js_bc.OP_DIV_R && fl.decA[lpDiv] == fl.decA[lpStar] &&
+                   fl.ops[lpJmp] == js_bc.OP_JMP_LT_R && fl.flatJmpTgt[lpJmp] == -2 {
+                    let kVal = fl.decSbx[lpK]
+                    let kSh = if kVal == 2 { 1 } else if kVal == 4 { 2 } else if kVal == 8 { 3 } else { 0 }
+                    let iv = fl.decA[lpJmp]
+                    if kSh > 0 && iv >= 0 && vk[iv] == VK_I32 && physReg[iv] >= 0 {
+                        tripIvVreg = iv; tripBoundKind = byte(4); tripBoundVal = pcInvIdx[lp0]
+                        tripBoundDivShift = kSh; tripIsLe = false
+                        headerLp0 = lp0; headerExitLp = lpJmp; hasTripFact = true
                     }
                 }
             }
@@ -3572,6 +3597,88 @@ fn analyzeLoop(
         }
     }
 
+    // ---- LexJS v4: 16-Wide (64B/iter) AVX2 32-bit TypedArray Bulk Copy (`dst[i] = src[i]`) & Zero-Fill (`dst[i] = 0`) ----
+    var taBulkKind: byte = byte(0)
+    var taBulkDstAi = -1
+    var taBulkSrcAi = -1
+    if !hasVec4 && hasTripFact && !tripIsCountdown && !tripIsLe &&
+       len(unitIvVregs) == 1 && unitIvVregs[0] == tripIvVreg &&
+       !hasGlobalStore && !needsMathGuard && len(fl.guardGlobalSlots) == 0 && len(arrs) >= 1 {
+        var bOk = true
+        for lp in 1..flatLen { if isIntTarget[lp] { bOk = false; break } }
+        var bLdAi = -1; var bStAi = -1; var bZeroFill = false
+        var bLdCnt = 0; var bStCnt = 0; var bIncCnt = 0
+        var bAccZero = false; var bAccFromLd = false
+        var bRegIsIv = array(numVregs, false)
+        bRegIsIv[tripIvVreg] = true
+        var bAccIsIv = false
+        var bWritten = array(numVregs, false)
+        var bReadBeforeWrite = array(numVregs, false)
+        if bOk {
+            for lp in 0..flatLen {
+                if fl.guardKind[lp] != GK_NONE { bOk = false; break }
+                if skipPc[lp] { continue }
+                if lp == backLp || (!tripIsBottom && lp >= headerLp0 && lp <= headerExitLp) { continue }
+                if fl.flatJmpTgt[lp] != -1 { bOk = false; break }
+                let op = fl.ops[lp]; let a = fl.decA[lp]; let b = fl.decB[lp]
+                if op == js_bc.OP_LDAR {
+                    if a >= 0 && a < numVregs {
+                        if !bWritten[a] { bReadBeforeWrite[a] = true }
+                        bAccIsIv = bRegIsIv[a]; bAccZero = false; bAccFromLd = false
+                    } else { bOk = false; break }
+                } else if op == js_bc.OP_STAR {
+                    if a >= 0 && a < numVregs && a != tripIvVreg {
+                        bWritten[a] = true; bRegIsIv[a] = bAccIsIv
+                    } else { bOk = false; break }
+                } else if op == js_bc.OP_MOV {
+                    if a >= 0 && a < numVregs && b >= 0 && b < numVregs && a != tripIvVreg {
+                        if !bWritten[b] { bReadBeforeWrite[b] = true }
+                        bWritten[a] = true; bRegIsIv[a] = bRegIsIv[b]
+                    } else { bOk = false; break }
+                } else if op == js_bc.OP_LDA_SMI {
+                    bAccZero = (fl.decSbx[lp] == 0); bAccIsIv = false; bAccFromLd = false
+                } else if op == js_bc.OP_LD_ELEM {
+                    let ai = pcArrIdx[lp]
+                    if ai < 0 || !pcBceSafe[lp] || !bAccIsIv { bOk = false; break }
+                    let tk = arrs[ai].knownTaKind
+                    if tk != 5 && tk != 6 { bOk = false; break }
+                    bLdAi = ai; bLdCnt += 1; bAccFromLd = true; bAccZero = false; bAccIsIv = false
+                } else if op == js_bc.OP_ST_ELEM {
+                    let ai = pcArrIdx[lp]
+                    if ai < 0 || !pcBceSafe[lp] || b < 0 || b >= numVregs || !bRegIsIv[b] { bOk = false; break }
+                    let tk = arrs[ai].knownTaKind
+                    if tk != 5 && tk != 6 { bOk = false; break }
+                    if bAccFromLd {
+                        if bLdAi < 0 || arrs[bLdAi].knownTaKind != tk { bOk = false; break }
+                    } else if bAccZero {
+                        bZeroFill = true
+                    } else {
+                        bOk = false; break
+                    }
+                    bStAi = ai; bStCnt += 1; bAccFromLd = false; bAccZero = false; bAccIsIv = false
+                } else if op == js_bc.OP_INC_R {
+                    if a != tripIvVreg { bOk = false; break }
+                    bIncCnt += 1; bAccIsIv = false; bAccFromLd = false; bAccZero = false
+                } else if op == js_bc.OP_NOP {
+                } else {
+                    bOk = false; break
+                }
+            }
+        }
+        if bOk && bStCnt == 1 && bIncCnt == 1 {
+            for r in 0..numVregs {
+                if r != tripIvVreg && bWritten[r] && bReadBeforeWrite[r] { bOk = false; break }
+            }
+            if bOk {
+                if bLdCnt == 1 && !bZeroFill && bLdAi >= 0 && bStAi >= 0 {
+                    taBulkKind = byte(1); taBulkDstAi = bStAi; taBulkSrcAi = bLdAi
+                } else if bLdCnt == 0 && bZeroFill && bStAi >= 0 {
+                    taBulkKind = byte(2); taBulkDstAi = bStAi; taBulkSrcAi = -1
+                }
+            }
+        }
+    }
+
     return Some(T2LoopPlan{
         loopStart: startPc,
         loopEnd: endPc,
@@ -3631,6 +3738,10 @@ fn analyzeLoop(
         tripIvVreg: tripIvVreg,
         tripBoundKind: tripBoundKind,
         tripBoundVal: tripBoundVal,
+        tripBoundDivShift: tripBoundDivShift,
+        taBulkKind: taBulkKind,
+        taBulkDstAi: taBulkDstAi,
+        taBulkSrcAi: taBulkSrcAi,
         unitIvVregs: unitIvVregs,
         noOvInc: noOvInc,
         pcBceSafe: pcBceSafe,
@@ -4510,6 +4621,22 @@ pub fn emitTier2Loop(
                 hb.movsxdRR(x64_v3.R11, pl.physReg[pl.tripBoundVal])
             } else if pl.tripBoundKind == byte(2) {
                 hb.movsxdRR(x64_v3.R11, pl.invs[pl.tripBoundVal].physReg)
+            } else if pl.tripBoundKind == byte(4) {
+                // Exact ES262 `i < inv / (1 << sh)` upper bound: ceil(inv / K) = (inv + K - 1) >> sh (for integer inv >= 0)!
+                let inv = &pl.invs[pl.tripBoundVal]
+                if inv.vk == VK_F64 {
+                    hb.cvttsd2siR64Xmm(x64_v3.R11, inv.physReg)
+                    hb.cvtsi2sdXmmR64(0, x64_v3.R11)
+                    hb.ucomisd(0, inv.physReg)
+                    append(mut &preBails, hb.jccRel32(x64_v3.CC_NE))
+                    append(mut &preBails, hb.jccRel32(x64_v3.CC_P))
+                } else {
+                    hb.movsxdRR(x64_v3.R11, inv.physReg)
+                }
+                hb.cmpImm(x64_v3.R11, 0)
+                append(mut &preBails, hb.jccRel32(x64_v3.CC_L))
+                hb.addImm(x64_v3.R11, (1 << pl.tripBoundDivShift) - 1)
+                hb.shrImm(x64_v3.R11, pl.tripBoundDivShift)
             } else {
                 hb.movImm64(x64_v3.R11, js_val.intBitsToU64(pl.tripBoundVal))
             }
@@ -4744,6 +4871,60 @@ pub fn emitTier2Loop(
             hb.vzeroupper()
             let afterVecPos = hb.pos()
             for j in 0..len(skipVecJumps) { hb.patchRel32(skipVecJumps[j], afterVecPos) }
+        }
+        // 1g. LexJS v4: 16-Wide (64B/iter) AVX2 32-bit TypedArray Bulk Copy (`dst[i] = src[i]`) & Zero-Fill (`dst[i] = 0`)!
+        // Leaves 1..16 elements for the scalar tail so all live-out vregs & ACC are 100% bit-exact!
+        if pl.taBulkKind != byte(0) {
+            var skipBulkJumps: []int = []
+            hb.cmpImm(x64_v3.R11, 17)
+            append(mut &skipBulkJumps, hb.jccRel32(x64_v3.CC_L))
+            let ivR = pl.physReg[pl.tripIvVreg]
+            // Load dstData -> RDX
+            if pl.arrs[pl.taBulkDstAi].bufReg >= 0 {
+                hb.movRR(x64_v3.RDX, pl.arrs[pl.taBulkDstAi].bufReg)
+            } else {
+                hb.movLoad64(x64_v3.RDX, x64_v3.RSP, pl.taBulkDstAi * ARR_SLOT_BYTES)
+            }
+            if pl.taBulkKind == byte(1) {
+                // Copy: load srcData -> RCX and verify non-overlap (`|dst - src| >= 64` or `dst == src`)!
+                if pl.arrs[pl.taBulkSrcAi].bufReg >= 0 {
+                    hb.movRR(x64_v3.RCX, pl.arrs[pl.taBulkSrcAi].bufReg)
+                } else {
+                    hb.movLoad64(x64_v3.RCX, x64_v3.RSP, pl.taBulkSrcAi * ARR_SLOT_BYTES)
+                }
+                hb.movRR(x64_v3.RAX, x64_v3.RDX)
+                hb.subRR(x64_v3.RAX, x64_v3.RCX)
+                let pSamePtr = hb.jccRel32(x64_v3.CC_E)
+                hb.addImm(x64_v3.RAX, 63)
+                hb.cmpImm(x64_v3.RAX, 127)
+                append(mut &skipBulkJumps, hb.jccRel32(x64_v3.CC_B))
+                hb.patchRel32(pSamePtr, hb.pos())
+            } else {
+                hb.vxorpdYmm(0, 0, 0)
+            }
+            // Compute vecIters = (R11 - 1) & ~15 -> RAX; endIv = iv + vecIters -> RAX
+            hb.movRR(x64_v3.RAX, x64_v3.R11)
+            hb.subImm(x64_v3.RAX, 1)
+            hb.andImm(x64_v3.RAX, -16)
+            hb.mov32RR(ivR, ivR) // zero-extend 32-bit IV for 64-bit SIB addressing `[base + iv*4]`!
+            hb.add32RR(x64_v3.RAX, ivR)
+            let bulkTop = hb.pos()
+            if pl.taBulkKind == byte(1) {
+                hb.vmovupdYmmLoadSib(0, x64_v3.RCX, ivR, 4, 0)
+                hb.vmovupdYmmLoadSib(1, x64_v3.RCX, ivR, 4, 32)
+                hb.vmovupdYmmStoreSib(x64_v3.RDX, ivR, 4, 0, 0)
+                hb.vmovupdYmmStoreSib(x64_v3.RDX, ivR, 4, 32, 1)
+            } else {
+                hb.vmovupdYmmStoreSib(x64_v3.RDX, ivR, 4, 0, 0)
+                hb.vmovupdYmmStoreSib(x64_v3.RDX, ivR, 4, 32, 0)
+            }
+            hb.add32Imm(ivR, 16)
+            hb.cmp32RR(ivR, x64_v3.RAX)
+            let jBulkBack = hb.jccRel32(x64_v3.CC_B)
+            hb.patchRel32(jBulkBack, bulkTop)
+            hb.vzeroupper()
+            let afterBulkPos = hb.pos()
+            for j in 0..len(skipBulkJumps) { hb.patchRel32(skipBulkJumps[j], afterBulkPos) }
         }
         if skipBceToHdr >= 0 { hb.patchRel32(skipBceToHdr, hb.pos()) }
     }
