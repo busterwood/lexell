@@ -5,7 +5,7 @@ import "../../kernel/net"
 import "../../kernel/netpol"
 import "./world"
 
-pub const CASES: int = 31
+pub const CASES: int = 34
 
 const ECONNRESET: int   = 104
 const ETIMEDOUT: int    = 110
@@ -710,15 +710,11 @@ fn shutdownEarly(w: mut &world.World) {
 }
 
 // A full send buffer, a peer whose window is shut, and a reader that takes its time.
-// Without loss: a lost window update stalls the sender (gap-window-update-lost).
 fn closeSlowReader(w: mut &world.World) {
     w.start()
     let p = establish(w)
     if w.failed { return }
-    let kind = faultKind(w, 4)
-    let k = if kind == 1 || kind == 6 { 0 } else { kind }
-    setLink(w, 0, 1, fault(k))
-    setLink(w, 1, 0, fault(k))
+    trouble(w, 4)
     var queued = 0
     for t in 0..200 {
         let buf = arch.virtSliceMut[byte](w.base + world.APP_BUF_OFF, 8192)
@@ -925,6 +921,166 @@ fn closeLateData(w: mut &world.World) {
     closePair(w, p, false)
 }
 
+// ---- a shut window -------------------------------------------------------------
+
+// Writes until the peer's window and the send buffer are both full.
+fn fill(w: mut &world.World, csock: int, key: u64): int {
+    var queued = 0
+    for t in 0..200 {
+        let buf = arch.virtSliceMut[byte](w.base + world.APP_BUF_OFF, 8192)
+        for i in 0..4096 { buf[i] = patternByte(key, queued + i) }
+        let rc = w.write(0, csock, &buf[0..4096])
+        if rc > 0 { queued += rc }
+        w.step()
+    }
+    if queued <= 100_000 { w.fail("the buffers did not fill") }
+    return queued
+}
+
+// Reads the total bytes of key that the other end of a connection still open sends.
+fn readAll(w: mut &world.World, k: int, s: int, key: u64, total: int) {
+    readRest(w, k, s, key, total, 0, 0)
+}
+
+fn readRest(w: mut &world.World, k: int, s: int, key: u64, total: int, from: int, fromSum: u64) {
+    var got = from
+    var sum = fromSum
+    for t in 0..20_000 {
+        if w.failed || got == total { return }
+        w.step()
+        let _ = drain(w, k, s, key, total, mut &got, mut &sum)
+    }
+    w.fail("the stream stopped short")
+}
+
+// The receiver's window closes and the updates that reopen it are lost.
+fn windowUpdateLost(w: mut &world.World) {
+    w.start()
+    let p = establish(w)
+    if w.failed { return }
+    trouble(w, 9)
+    let n = fill(w, p.csock, 21)
+    w.links[1 * world.NODES + 0].blocked = true
+    var got = 0
+    var sum: u64 = 0
+    for t in 0..200 {
+        w.step()
+        let _ = drain(w, 1, p.ssock, 21, n, mut &got, mut &sum)
+    }
+    if true {
+        // As if a loss recovery was still open when the window shut: it must not hold
+        // the probe back.
+        let n0 = arch.virtSliceMut[net.CoreNet](world.nodeBase(w, 0), 1)
+        let past = n0[0].sockPtrRo(p.csock)[0].sndNxt +% 100_000
+        let e = n0[0].sockExtPtr(p.csock)
+        e[0].caState    = net.TCP_CA_RECOVERY
+        e[0].recoverSeq = past
+    }
+    w.links[1 * world.NODES + 0].blocked = false
+    for t in 0..20_000 {
+        if w.failed || got == n { break }
+        w.step()
+        let _ = drain(w, 1, p.ssock, 21, n, mut &got, mut &sum)
+    }
+    if got != n { w.fail("a lost window update stalled the sender") }
+    closePair(w, p, true)
+}
+
+fn cwnd(w: &world.World, k: int, s: int): u32 {
+    let n = arch.virtSliceMut[net.CoreNet](world.nodeBase(w, k), 1)
+    return n[0].sockExtPtrRo(s)[0].cwnd
+}
+
+// The receiver reads nothing for five minutes. It answers the probes, so the connection
+// stays; a shut window is not congestion, so the sender keeps its rate.
+fn zeroWindowLong(w: mut &world.World) {
+    w.start()
+    let p = establish(w)
+    if w.failed { return }
+    trouble(w, 10)
+    let n = fill(w, p.csock, 22)
+    w.run(3000)
+    let before = cwnd(w, 0, p.csock)
+    for i in 0..300 {
+        w.idle(1000)
+        w.run(2)
+    }
+    if world.sockState(w, 0, p.csock) != net.SOCK_ESTABLISHED { w.fail("a patient sender gave up a live peer") }
+    if cwnd(w, 0, p.csock) < before { w.fail("a shut window was taken for congestion") }
+    // The first data sent into the reopened window is lost: the probes' backoff must not
+    // count against it.
+    w.links[0 * world.NODES + 1].blocked = true
+    var got = 0
+    var sum: u64 = 0
+    for t in 0..100 {
+        w.step()
+        let _ = drain(w, 1, p.ssock, 22, n, mut &got, mut &sum)
+    }
+    w.links[0 * world.NODES + 1].blocked = false
+    readRest(w, 1, p.ssock, 22, n, got, sum)
+    closePair(w, p, true)
+}
+
+// The receiver's window is shut and then it is gone: the sender gives up after a minute
+// of silence, not before.
+fn zeroWindowDead(w: mut &world.World) {
+    w.start()
+    let p = establish(w)
+    if w.failed { return }
+    trouble(w, 11)
+    let _ = fill(w, p.csock, 23)
+    everyLink(w, faults(0, 0, 0, 1, 0, 0))   // nothing but probes in flight when cut off
+    w.run(3000)
+    cut(w, true)
+    for i in 0..40 {
+        w.idle(1000)
+        w.run(2)
+    }
+    if world.sockState(w, 0, p.csock) != net.SOCK_ESTABLISHED { w.fail("gave up too soon") }
+    for i in 0..30 {
+        w.idle(1000)
+        w.run(2)
+    }
+    if world.sockState(w, 0, p.csock) != net.SOCK_CLOSED || pendingErr(w, 0, p.csock) != ETIMEDOUT {
+        w.fail("a dead peer with a shut window was never given up")
+    }
+    closePair(w, p, true)
+}
+
+// The transmit ring is full when a third connection writes, and nothing of it is in
+// flight that an ACK could answer: the data must leave all the same.
+fn txRingFull(w: mut &world.World) {
+    w.start()
+    let lsock = w.listen(1, 8000)
+    let a = connectTo(w, lsock)
+    let b = connectTo(w, lsock)
+    let c = connectTo(w, lsock)
+    if w.failed { return }
+    w.held[0] = true
+    if queue(w, 0, a.csock, 24, 60_000) != 60_000 || queue(w, 0, b.csock, 25, 60_000) != 60_000 ||
+       queue(w, 0, c.csock, 26, 3000) != 3000 {
+        w.fail("the data was not queued whole")
+    }
+    if true {
+        let n = arch.virtSliceMut[net.CoreNet](world.nodeBase(w, 0), 1)
+        if n[0].sockPtrRo(c.csock)[0].sndNxt != n[0].sockPtrRo(c.csock)[0].sndUna {
+            w.fail("the ring had room left")
+        }
+    }
+    w.run(3)
+    w.held[0] = false
+    readAll(w, 1, a.ssock, 24, 60_000)
+    readAll(w, 1, b.ssock, 25, 60_000)
+    readAll(w, 1, c.ssock, 26, 3000)
+    w.close(0, a.csock)
+    w.close(0, b.csock)
+    w.close(0, c.csock)
+    w.close(1, a.ssock)
+    w.close(1, b.ssock)
+    w.close(1, c.ssock)
+    teardown(w)
+}
+
 // ---- netpol.decide ------------------------------------------------------------
 
 // The system, a member of team 1, a tenant of team 2, and a tenant with no team.
@@ -1090,34 +1246,6 @@ fn gapHalfOpenKept(w: mut &world.World): bool {
     return left != 0
 }
 
-// The receiver's window closes and the update that reopens it is lost. TCP probes a
-// zero window until it learns of the space.
-fn gapWindowUpdateLost(w: mut &world.World): bool {
-    w.start()
-    let p = establish(w)
-    if w.failed { return false }
-    let key = u64(7)
-    let total = 150_000
-    var sent = 0
-    var got = 0
-    var sum: u64 = 0
-    for t in 0..500 {
-        sent = send(w, 0, p.csock, key, sent, total)
-        w.step()
-    }
-    w.links[1 * world.NODES + 0].dropFlags = byte(0x10)
-    w.links[1 * world.NODES + 0].dropArmed = true
-    for t in 0..3000 {
-        if got == total { break }
-        w.step()
-        sent = send(w, 0, p.csock, key, sent, total)
-        let _ = drain(w, 1, p.ssock, key, total, mut &got, mut &sum)
-    }
-    if !w.links[1 * world.NODES + 0].dropped { w.fail("no window update was dropped") }
-    closePair(w, p, true)
-    return got < total
-}
-
 // A restarted node gets a segment for a connection it does not know. TCP answers
 // with a reset, so the sender learns at once.
 fn gapNoReset(w: mut &world.World): bool {
@@ -1191,15 +1319,18 @@ pub fn name(i: int): &str {
         18 { "shutdown-ack-lost" }
         19 { "retransmit-overlap" }
         20 { "shutdown-early" }
-        21 { "close-slow-reader" }
-        22 { "close-partitioned" }
-        23 { "close-simultaneous" }
-        24 { "close-rebind" }
-        25 { "close-orphan-limit" }
-        26 { "close-late-data" }
-        27 { "gap-final-ack-lost" }
-        28 { "gap-half-open-kept" }
-        29 { "gap-window-update-lost" }
+        21 { "window-update-lost" }
+        22 { "zero-window-long" }
+        23 { "zero-window-dead" }
+        24 { "tx-ring-full" }
+        25 { "close-slow-reader" }
+        26 { "close-partitioned" }
+        27 { "close-simultaneous" }
+        28 { "close-rebind" }
+        29 { "close-orphan-limit" }
+        30 { "close-late-data" }
+        31 { "gap-final-ack-lost" }
+        32 { "gap-half-open-kept" }
         else { "gap-no-reset" }
     }
 }
@@ -1232,15 +1363,18 @@ pub fn run(w: mut &world.World, i: int): u64 {
         18 { shutdownAckLost(w) }
         19 { retransmitOverlap(w) }
         20 { shutdownEarly(w) }
-        21 { closeSlowReader(w) }
-        22 { closePartitioned(w) }
-        23 { closeSimultaneous(w) }
-        24 { closeRebind(w) }
-        25 { closeOrphanLimit(w) }
-        26 { closeLateData(w) }
-        27 { return status(gapFinalAckLost(w)) }
-        28 { return status(gapHalfOpenKept(w)) }
-        29 { return status(gapWindowUpdateLost(w)) }
+        21 { windowUpdateLost(w) }
+        22 { zeroWindowLong(w) }
+        23 { zeroWindowDead(w) }
+        24 { txRingFull(w) }
+        25 { closeSlowReader(w) }
+        26 { closePartitioned(w) }
+        27 { closeSimultaneous(w) }
+        28 { closeRebind(w) }
+        29 { closeOrphanLimit(w) }
+        30 { closeLateData(w) }
+        31 { return status(gapFinalAckLost(w)) }
+        32 { return status(gapHalfOpenKept(w)) }
         else { return status(gapNoReset(w)) }
     }
     return world.ST_OK

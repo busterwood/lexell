@@ -103,6 +103,9 @@ pub const ORPHAN_MAX: u16 = 128                // per core; one is given up beyo
 pub const ORPHAN_STALL_TICKS: u32 = 60_000     // nothing acknowledged for this long
 pub const ORPHAN_FIN_WAIT_TICKS: u32 = 5_000   // all acknowledged, no FIN from the peer
 
+// A shut window is probed for as long as the peer answers: this is how long it may not.
+pub const PERSIST_SILENT_TICKS: u32 = 60_000
+
 pub const NET_TICK_US: u32    = 1000
 pub const RTO_MIN_TICKS: u32  = 20
 pub const RTO_INIT_TICKS: u32 = 40
@@ -2718,6 +2721,7 @@ pub fn (net: mut &CoreNet) tcpSendZeroCopyPhys(
 // Sends what the windows allow of the queued data, then the FIN if one is due.
 pub fn (net: mut &CoreNet) txDrain(pm: arch.PhysMapper, sockIdx: int) {
     net.txData(pm, sockIdx)
+    if true { net.armPersist(sockIdx) }     // scoped, for the stack check
     if (net.sockPtrRo(sockIdx)[0].sockFlags & SOCK_F_SHUT_WR) != 0 {
         net.txFin(pm, sockIdx)
     }
@@ -2848,6 +2852,50 @@ fn (net: mut &CoreNet) txData(pm: arch.PhysMapper, sockIdx: int) {
             }
         }
     }
+}
+
+// Data that stays behind with nothing in flight (a shut window, a full transmit ring, a
+// recovery that has nothing left to resend) has no ACK coming to send it: the timer has to
+// come back for it.
+fn (net: mut &CoreNet) armPersist(sockIdx: int) {
+    let now = net.tick
+    let s = net.sockPtr(sockIdx)
+    let unsent = s[0].sndWriteSeq -% s[0].sndNxt
+    if s[0].txTimerActive || s[0].sndNxt != s[0].sndUna || unsent == 0 || unsent >= 0x8000_0000 ||
+       s[0].sockKind != SOCK_KIND_TCP || s[0].isLoopback ||
+       (s[0].state != SOCK_ESTABLISHED && s[0].state != SOCK_CLOSE_WAIT) {
+        return
+    }
+    s[0].txTimerActive = true
+    s[0].txRetryTick   = now
+    s[0].txRetries     = 0
+    if s[0].listenParent != SOCK_ORPHAN { s[0].synTick = now }     // the silence starts here
+}
+
+// Nothing is lost while the window is shut or the data never left: send it, or one byte of
+// it to learn the window, and wait twice as long for a shut window each time.
+fn (net: mut &CoreNet) txPersist(pm: arch.PhysMapper, sockIdx: int) {
+    let s = net.sockPtrRo(sockIdx)[0]
+    if s.peerWnd == 0 && (net.tick -% s.synTick) >= PERSIST_SILENT_TICKS {
+        let sp = net.sockPtr(sockIdx)
+        sp[0].txTimerActive = false
+        sp[0].state         = SOCK_CLOSED
+        sp[0].pendingErr    = byte(110) // ETIMEDOUT
+        return
+    }
+    if net.hasSockExt(sockIdx) && net.sockExtPtrRo(sockIdx)[0].caState == TCP_CA_RECOVERY {
+        net.sockExtPtr(sockIdx)[0].caState = TCP_CA_OPEN
+    }
+    let now = net.tick
+    if true {
+        let sp = net.sockPtr(sockIdx)
+        if s.peerWnd == 0 && s.txRetries < 6 { sp[0].txRetries = s.txRetries + 1 }
+        sp[0].txRetryTick = now
+        sp[0].sndNxt      = s.sndUna
+        if s.peerWnd == 0 { sp[0].peerWnd = u32(1) }
+    }
+    net.txDrain(pm, sockIdx)
+    if s.peerWnd == 0 { net.sockPtr(sockIdx)[0].peerWnd = u32(0) }
 }
 
 fn copyToPhysFast(pm: arch.PhysMapper, dstPhys: u64, src: &[byte], srcOff: int, count: int) {
@@ -3746,7 +3794,9 @@ pub fn (net: mut &CoreNet) tickRetransmit(pool: mut &pmm.FramePool, pm: arch.Phy
             if !s.txTimerActive && s.finDue() {
                 net.txDrain(pm, i)          // a shutdown() made before the handshake completed
             } else if s.txTimerActive {
-                if s.sndNxt == s.sndUna && !s.zcPending && !s.finDue() {
+                let unsent = s.sndWriteSeq -% s.sndNxt
+                let queued = s.sndWriteSeq -% s.sndUna
+                if s.sndNxt == s.sndUna && !s.zcPending && !s.finDue() && (unsent == 0 || unsent >= 0x8000_0000) {
                     net.sockPtr(i)[0].txTimerActive = false
                     net.sockPtr(i)[0].txRetries     = byte(0)
                 } else {
@@ -3769,7 +3819,10 @@ pub fn (net: mut &CoreNet) tickRetransmit(pool: mut &pmm.FramePool, pm: arch.Phy
                     var effRto = baseRto << sh
                     if effRto > RTO_MAX_TICKS { effRto = RTO_MAX_TICKS }
                     if (net.tick -% s.txRetryTick) >= effRto {
-                        if s.txRetries >= 6 {
+                        // Not a loss: the window is shut, or nothing is in flight at all.
+                        if !s.zcPending && (s.peerWnd == 0 || s.sndNxt == s.sndUna) && queued != 0 && queued < 0x8000_0000 {
+                            net.txPersist(pm, i)
+                        } else if s.txRetries >= 6 {
                             net.sockPtr(i)[0].txTimerActive = false
                             net.sockPtr(i)[0].zcPending     = false
                             net.sockPtr(i)[0].state         = SOCK_CLOSED
@@ -3789,11 +3842,6 @@ pub fn (net: mut &CoreNet) tickRetransmit(pool: mut &pmm.FramePool, pm: arch.Phy
                             }
                             if s.zcPending {
                                 let _ = net.sendTcpZeroCopyScatter(pm, i, s.zcSeq, s.zcPhys, int(s.zcLen))
-                            } else if s.peerWnd == 0 && (s.sndWriteSeq -% s.sndUna) > 0 {
-                                net.sockPtr(i)[0].peerWnd = u32(1)
-                                net.sockPtr(i)[0].sndNxt  = s.sndUna
-                                net.txDrain(pm, i)
-                                net.sockPtr(i)[0].peerWnd = u32(0)
                             } else {
                                 net.sockPtr(i)[0].sndNxt = s.sndUna
                                 net.txDrain(pm, i)
@@ -5469,8 +5517,15 @@ fn (net: mut &CoreNet) handleTcpEstAck(
                 s[0].txTimerActive = true
             }
         } else if ack == una && seqGt(nxt, una) && payloadLen == 0 && (flags & TCP_FIN) == 0 &&
-                  (scaledWin == oldPw || opts.sackCount > 0) {
-            isDupAck = true
+                  scaledWin != 0 && (scaledWin == oldPw || opts.sackCount > 0) {
+            isDupAck = true     // a shut window's ACKs only answer probes
+        }
+        if scaledWin == 0 {
+            if s[0].listenParent != SOCK_ORPHAN { s[0].synTick = curTick }     // the peer is there
+        } else if oldPw == 0 {
+            s[0].txRetries   = 0                // the probes' backoff ends with the shut window
+            s[0].txRetryTick = curTick
+            if s[0].sndNxt == s[0].sndUna +% 1 { s[0].sndNxt = s[0].sndUna }    // probe not taken
         }
     }
     if hasExt {
