@@ -274,6 +274,9 @@ pub const JH_APPLY: int = 5
 // column's type, unique, in key order (the keys: the equalities, then the
 // array)
 pub const JH_ANY: int = 6
+// per outer row, candidate rows fetched by the caller (pathScans / fetch /
+// semiSub / virtual rows) and joined via JH_APPLY's ask protocol
+pub const JH_SCAN: int = 7
 
 // What a join gives (PJoin.mark): the joined rows, or the outer rows
 // once each that have a match (semi) or none (anti).
@@ -458,7 +461,7 @@ fn joinUses(j: &PJoin, used: mut &[]bool) {
     for x in j.keys { uses(&x, used) }
     for x in j.conds { uses(&x, used) }
     for x in j.post { uses(&x, used) }
-    let at = if j.how == JH_JOIN || j.how == JH_APPLY { 0 } else { j.scan.first }
+    let at = if j.how == JH_JOIN || j.how == JH_APPLY || j.how == JH_SCAN { 0 } else { j.scan.first }
     for c in j.hcols { if at + c < len(used) { used[at + c] = true } }
     for x in j.res { uses(&x, used) }
     if j.resCol >= 0 && j.scan.first + j.resCol < len(used) { used[j.scan.first + j.resCol] = true }
@@ -7995,7 +7998,7 @@ pub fn joinsOver(q: &Query, base: PPlan): Result[PPlan, PPlan] {
         let inner = lv.join == lexdb_sql.J_INNER || lv.join == lexdb_sql.J_CROSS
         let rj = keepsRight(lv.join)
         // (a locked table too: its rows locked after they are made, Q8 R7)
-        if !(inner || rj || lv.join == lexdb_sql.J_LEFT) || (lv.lateral && !latJoins(q)) {
+        if !(inner || rj || lv.join == lexdb_sql.J_LEFT) {
             // census: noJoin(lv)
             return Err(p)
         }
@@ -8016,10 +8019,6 @@ pub fn joinsOver(q: &Query, base: PPlan): Result[PPlan, PPlan] {
             // census: lexdb_census.no("join: an inner level with a WHERE after it (post)")
             return Err(p)
         }
-        if q.corr && pathCorr(&lv.path) {
-            // census: lexdb_census.no("join: a correlated path")
-            return Err(p)
-        }
         // (a RIGHT or FULL JOIN: hashed, each with its own marks of the rows that joined)
         if rj && lv.perRow {
             // census: lexdb_census.no("join: RIGHT or FULL read per row")
@@ -8031,15 +8030,23 @@ pub fn joinsOver(q: &Query, base: PPlan): Result[PPlan, PPlan] {
             // census: lexdb_census.no("join: an optimizer-50 level read per row")
             return Err(p)
         }
-        // (under a first table that stops early too: the pipe joins its
-        // rows in slices that grow, Q8 R4)
-        let look = lv.perRow && lv.semiSub < 0 && lookupPath(q, lv)
-        let range = lv.perRow && !look && rangePath(q, lv)
+        let corrPath = q.corr && pathCorr(&lv.path)
+        let look = !corrPath && lv.perRow && lv.semiSub < 0 && lookupPath(q, lv)
+        let range = !corrPath && lv.perRow && !look && rangePath(q, lv)
         // (a primary key's lookup per element of an array, = ANY: Q8 R4b)
-        let arr = lv.perRow && !look && !range && lv.semiSub < 0 && anyLook(q, lv)
+        let arr = !corrPath && lv.perRow && !look && !range && lv.semiSub < 0 && anyLook(q, lv)
         if lv.perRow && !look && !range && !arr {
-            // census: lexdb_census.no("join: read per row, neither a key lookup nor a range")
-            return Err(p)
+            match scanJoinArm(q, k, inner, mark) {
+                Some(j) {
+                    p = PPlan.Join(p, j)
+                    k += 1
+                    continue
+                }
+                None {
+                    // census: lexdb_census.no("join: read per row, neither a key lookup nor a range")
+                    return Err(p)
+                }
+            }
         }
         let t = &lv.t
         var j = newPJoin(JH_HASH, if inner { lexdb_sql.J_INNER } else { lv.join }, joinScan(q, k), lv.path.index, lv.path.noNulls)
@@ -8955,7 +8962,6 @@ pub fn pipeAgg(sel: mut &Sel, evals: mut &[]Expr): Option[PPlan] {
 pub fn aggShape(sel: &Sel): bool {
     let q = &sel.q
     if sel.setop != 0 || len(sel.srf) > 0 || len(sel.locks) > 0 { return false }
-    if len(sel.wins) > 0 && sel.wins[0].qual.isSome() { return false }
     if len(q.levels) == 0 || (q.corr && !lat0(q) && ((applyLevel(q) < 0 && !viewsCorr(q) && !latJoins(q)) || sel.first >= 0)) || len(q.top) > 0 ||
        !firstRead(q, &q.levels[0]) || !boundOnce(q) { return false }
     if len(q.levels) == 1 && (q.levels[0].first != 0 || len(q.cols) != len(q.levels[0].t.cols)) { return false }
@@ -9024,6 +9030,10 @@ pub fn grpMarks(p: &PPlan): bool {
                             }
                         }
                     }
+                    match w.qual {
+                        Some(x) { if lexdb_bind.isEvalMark(&x) { return true } }
+                        None {}
+                    }
                 }
                 None {}
             }
@@ -9082,7 +9092,11 @@ fn grpViews(sel: &Sel, agg: PPlan): PPlan {
         var args: [][]BX = []
         var offs: [][]Option[BX] = []
         let _ = bindWinSpecs(&sel.wins, q, true, mut &keys, mut &args, mut &offs)
-        p = PPlan.Window(p, Some(PWin{wins: sel.wins.clone(), keys: keys, args: args, offs: offs, slots: [], qual: None}))
+        let qual: Option[BX] = match sel.wins[0].qual {
+            Some(qe) { Some(grpX(&qe, q)) }
+            None { None }
+        }
+        p = PPlan.Window(p, Some(PWin{wins: sel.wins.clone(), keys: keys, args: args, offs: offs, slots: [], qual: qual}))
     }
     // the outputs, then the ORDER BY keys that are not outputs (per set)
     let nk = len(sel.order)
@@ -9478,7 +9492,7 @@ pub fn applyWhy(q: &Query): str {
 // Whether q's correlated subqueries left per row are called above its
 // groups only (HAVING, the outputs, ORDER BY, the window calls: evaluated by
 // the caller as the row engine evaluates them, Q8 R7), none in its levels.
-fn viewsCorr(q: &Query): bool {
+pub fn viewsCorr(q: &Query): bool {
     if !q.corr || len(q.levels) == 0 || len(q.top) > 0 { return false }
     for lv in q.levels {
         if pathCorr(&lv.path) || lv.lateral || anyCorr(&lv.local) || anyCorr(&lv.hashVals) || (lv.resNot && hasCorr(&lv.resVal)) || anyCorr(&lv.cond) ||
@@ -9777,10 +9791,67 @@ pub fn latLater(q: &Query): bool {
     return false
 }
 
+fn hasScanJoin(p: &PPlan): bool {
+    match p {
+        PPlan.Join(i, j) { return j.how == JH_SCAN || hasScanJoin(&i) }
+        PPlan.Apply(i, _) { return hasScanJoin(&i) }
+        PPlan.Limit(i, _, _, _) { return hasScanJoin(&i) }
+        PPlan.Sort(i, _, _) { return hasScanJoin(&i) }
+        PPlan.Distinct(i, _, _) { return hasScanJoin(&i) }
+        PPlan.Project(i, _) { return hasScanJoin(&i) }
+        PPlan.Filter(i, _) { return hasScanJoin(&i) }
+        PPlan.Window(i, _) { return hasScanJoin(&i) }
+        PPlan.Agg(i, _, _) { return hasScanJoin(&i) }
+        PPlan.Match(i) { return hasScanJoin(&i) }
+        else { return false }
+    }
+}
+
 // Whether a join plan p of q asks its caller per row: an Apply's
-// (applyAt), or LATERAL levels after the first (latLater; one call for
-// runPipe, whose code a point select runs).
-pub fn asksJoin(p: &PPlan, q: &Query): bool { return applyAt(p) >= 0 || (q.corr && latLater(q)) }
+// (applyAt), LATERAL levels after the first (latLater), or JH_SCAN.
+pub fn asksJoin(p: &PPlan, q: &Query): bool { return applyAt(p) >= 0 || (q.corr && latLater(q)) || hasScanJoin(p) }
+
+// Collects columns from levels < limit referenced by x into dst.
+fn outerColsRead(x: &Expr, cols: &[]lexdb_sql.ColDef, limit: int, dst: mut &[]int) {
+    var all: []int = []
+    colsRead(x, cols, mut &all)
+    for c in all {
+        if c >= limit { continue }
+        var seen = false
+        for r in dst { if r == c { seen = true; break } }
+        if !seen { append(dst, c) }
+    }
+}
+
+// Level k's per-row fallback arm (JH_SCAN): candidate rows fetched by the
+// caller via ask (pathScans/fetch, virtual rows, or semiSub), then joined
+// with conds/mark/post in joinTail.
+fn scanJoinArm(q: &Query, k: int, inner: bool, mark: int): Option[PJoin] {
+    let lv = &q.levels[k]
+    if lv.mode != 0 || lv.lock != 0 || lv.grp != 0 || (mark != MK_JOIN && mark != MK_SEMI && mark != MK_ANTI) { return None }
+    if lv.virt() && lv.src >= 0 && lazySeries(q, lv.src) { return None }
+    if inner && len(lv.post) > 0 { return None }
+    var j = newPJoin(JH_SCAN, if inner { lexdb_sql.J_INNER } else { lv.join }, joinScan(q, k), -1, false)
+    j.mark = mark
+    for x in lv.path.eqs { outerColsRead(&x, &q.cols, lv.first, mut &j.hcols) }
+    for x in lv.path.ins { outerColsRead(&x, &q.cols, lv.first, mut &j.hcols) }
+    for b in lv.path.rng { outerColsRead(&b.val, &q.cols, lv.first, mut &j.hcols) }
+    for x in lv.path.inArr { outerColsRead(&x, &q.cols, lv.first, mut &j.hcols) }
+    if lv.semiSub >= 0 {
+        // semiSub evaluates lv.cond inside the caller's scanAsk.
+        for x in lv.cond { outerColsRead(&x, &q.cols, lv.first, mut &j.hcols) }
+    } else {
+        for x in lv.cond {
+            if applied(q, &x) { continue }
+            if !pushPlanX(&x, q, mut &j.conds) { return None }
+        }
+    }
+    for x in lv.post {
+        if applied(q, &x) { continue }
+        if !pushPlanX(&x, q, mut &j.post) { return None }
+    }
+    return Some(j)
+}
 
 // Level k's arm, a LATERAL subquery's rows per outer row (JH_APPLY; q
 // latJoins'): inner or LEFT, its outer values' columns (hcols, the query's

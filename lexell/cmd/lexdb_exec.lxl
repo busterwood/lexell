@@ -372,19 +372,6 @@ fn srfSeriesOid(args: &[]OutCol): Result[int, DbErr] {
     return Ok(oid)
 }
 
-// A function in FROM, run by the row engine: its arguments by eval, then
-// its rows (srfRows).
-fn execSrf(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sel: &Sel, params: &[]Val, cap: int,
-           rs: mut &Run): Result[Res, DbErr] {
-    let sqe = seqEnv(st, txn)
-    let m = try prepare(st, txn, &sel.q, params, rs)
-    let noRow: []Val = []
-    let env = Env{cols: &sel.q.cols, row: &noRow, aggs: &noRow, params: params, subs: &m.subs, cur: &noRow, seq: &sqe}
-    var args: []Val = []
-    for x in sel.exprs { append(mut &args, try evalX(st, txn, &sel.q, &x, &env, rs)) }
-    return srfRows(st, txn, sel, args, params, cap, rs)
-}
-
 // A function's rows from its arguments' values: a catalog relation's or a
 // sequence's read here, the others made by lexdb_srf.
 fn srfRows(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sel: &Sel, args: []Val, params: &[]Val, cap: int, rs: mut &Run): Result[Res, DbErr] {
@@ -4177,17 +4164,14 @@ fn probeRecursion(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, q: &Query, 
     let xkey = "x" + rec.toStr()
     let ckey = "c" + lexdb_recprobe.cteOf(&q.subs[i]).toStr()
     let need = q.subs[i].need
-    let batch = rs.batch
     var sr = lexdb_recprobe.start()
     var step = lexdb_recprobe.TRY
     while step == lexdb_recprobe.TRY {
         cachePut(mut &rs.cache, kkey.clone(), [[Val.Int(sr.cap)]])
         cacheDrop(mut &rs.cache, &ckey)
         cacheDrop(mut &rs.cache, &xkey)
-        rs.batch = false
         match prepareIn(st, txn, q, params, rs, true, true) {
             Err(x) {
-                rs.batch = batch
                 step = sr.failedWith(x)
             }
             Ok(m) {
@@ -4196,14 +4180,11 @@ fn probeRecursion(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, q: &Query, 
                 let how = if at < 0 { 0 } else { match rs.cache.rows[at][0][0] { Val.Int(h) { h } else { 0 } } }
                 var n = 0
                 if how > 0 {
-                    let ran = runQuery(st, txn, q, &m, params, fn(tx: mut &lexdb_store.Txn, r: &[]Val): Result[bool, DbErr] {
+                    try runQuery(st, txn, q, &m, params, fn(tx: mut &lexdb_store.Txn, r: &[]Val): Result[bool, DbErr] {
                         n += 1
                         return Ok(n < need)
                     }, rs)
-                    rs.batch = batch
-                    try ran
                 }
-                rs.batch = batch
                 step = sr.after(if how == 0 || n >= need { lexdb_recprobe.DONE } else if how == 1 { lexdb_recprobe.MORE } else { lexdb_recprobe.OUT })
             }
         }
@@ -10927,7 +10908,7 @@ fn levelsProgQ(q: mut &Query, held: bool) {
 
 fn levelsProgIn(q: mut &Query, held: bool) {
     // census: lexdb_census.reset()
-    if q.corr || len(q.refs) > 0 || len(q.top) > 0 {
+    if len(q.refs) > 0 || len(q.top) > 0 || (q.corr && lexdb_plan.applyLevel(q) < 0 && !lexdb_plan.viewsCorr(q) && !lexdb_plan.latJoins(q)) {
         // census: lexdb_census.no("joins: correlated, or conditions on no table")
         return
     }
@@ -10938,12 +10919,13 @@ fn levelsProgIn(q: mut &Query, held: bool) {
     // (a write's point, Q8 R5: no batch arm to plan; its conditions bound by
     // prepare, writePrep)
     // (with subqueries: the first arm's program, whose conditions bind them, planX)
-    if len(q.levels) == 1 && len(q.subs) == 0 && lexdb_plan.pointRead(&q.levels[0]) {
+    if len(q.levels) == 1 && len(q.subs) == 0 && !q.corr && lexdb_plan.pointRead(&q.levels[0]) {
         q.jp = Some(lexdb_pipe.pointProg(q.levels[0].first, collections.copyOf(&q.levels[0].need)))
         return
     }
     var cs: []BX = []
     for x in q.levels[0].cond {
+        if q.corr && lexdb_plan.hasCorr(&x) { continue }
         match lexdb_plan.planX(&x, q) {
             Some(b) { append(mut &cs, b) }
             None {
@@ -10955,7 +10937,8 @@ fn levelsProgIn(q: mut &Query, held: bool) {
     let base = lexdb_plan.filterOver(lexdb_plan.scanArm(q, false), cs, lexdb_plan.subsOf(q))
     let joined = lexdb_plan.joinsOver(q, base)
     match move(joined) {
-        Ok(p) {
+        Ok(p0) {
+            let p = if q.corr { lexdb_plan.applyOver(q, p0) } else { p0 }
             // (one table: a write's, Q8 R5)
             match if len(q.levels) > 1 { lexdb_pipe.compileLevels(p, &q.cols) } else { lexdb_pipe.compileRows(p, &q.cols) } {
                 Ok(pg) { q.jp = Some(pg) }
@@ -11353,6 +11336,12 @@ fn grpEval(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sel: &Sel, what: i
             None { return Ok(Val.Bool(true)) }
         }
     }
+    if what == lexdb_pipe.GV_QUAL {
+        match sel.wins[0].qual {
+            Some(qe) { return evalX(st, txn, q, &qe, env, rs) }
+            None { return Ok(Val.Bool(true)) }
+        }
+    }
     if what == lexdb_pipe.GV_OUT { return evalX(st, txn, q, if s >= 0 { &sel.gx[s][i] } else { &sel.exprs[i] }, env, rs) }
     if what == lexdb_pipe.GV_ORD { return orderX(st, txn, q, if s >= 0 { &sel.gord[s][i] } else { &sel.order[i] }, &sel.outs, outs, env, rs) }
     let hw = if what == lexdb_pipe.GV_WKEY { lexdb_window.H_KEY } else if what == lexdb_pipe.GV_WARG { lexdb_window.H_ARG } else { lexdb_window.H_OFF }
@@ -11713,8 +11702,21 @@ fn runLevelsProg(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, q: &Query, m
     for k in 0..len(q.levels) { append(mut &tabs, &q.levels[k].t) }
     var vrows: [][][]Val = []
     for k in 0..len(q.levels) { append(mut &vrows, if q.levels[k].virt() { copyRows(&m.vrows[k]) } else { [] }) }
+    var bud = rs.bud
+    let h0 = rs.bud.held
+    let t0 = rs.bud.ticks
+    let ak = lexdb_plan.applyAt(&pg.plan)
+    let sv = &m.subs
+    let sqe = seqEnv(st, txn)
+    let noAggs: []Val = []
     var cnt: []lexdb_pipe.Counts = []
-    try lexdb_pipe.runLevels(st, txn, pg, &q.cols, &tabs, &srcs, &vrows, &cx, mut &rs.bud, mut &cnt, emit)
+    let ran = lexdb_pipe.runLevels(st, txn, pg, &q.cols, &tabs, &srcs, &vrows, &cx, mut &bud, mut &cnt, emit,
+                                   fn(tx: mut &lexdb_store.Txn, row: &[]Val, rows: mut &[][]Val): Result[bool, DbErr] {
+        let env = Env{cols: &q.cols, row: row, aggs: &noAggs, params: params, subs: sv, cur: &noAggs, seq: &sqe}
+        return applyAsk(st, tx, q, ak, &env, rows, rs)
+    })
+    budBack(rs, &bud, h0, t0)
+    try ran
     levelCounts(rs, &cnt)
     return Ok(Unit{})
 }
@@ -12259,21 +12261,6 @@ fn firstRow(r: &[]Val, keep: &[]bool): []Val {
     var out: []Val = array(len(r), Val.Null)
     for i in 0..len(r) { if i < len(keep) && keep[i] { out[i] = r[i].clone() } }
     return out
-}
-
-// A correlated subquery in a GROUP BY key or an aggregate's argument or
-// FILTER.
-fn groupCorr(sel: &Sel): bool {
-    for g in sel.groupBy { if lexdb_plan.hasCorr(&g) { return true } }
-    for sp in sel.specs {
-        for a in sp.args { if lexdb_plan.hasCorr(&a) { return true } }
-        for o in sp.order { if lexdb_plan.hasCorr(&o) { return true } }
-        match sp.filter {
-            Some(f) { if lexdb_plan.hasCorr(&f) { return true } }
-            None {}
-        }
-    }
-    return false
 }
 
 // Adds one row (env) to an accumulator: the call's FILTER, then its
@@ -14653,29 +14640,10 @@ fn execSelGroupsPipe(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sel: &Se
     }
 }
 
-fn execSelGroupsLater(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sel: &Sel, q: &Query, m: &Mats,
-                      params: &[]Val, rs: mut &Run, sqe: &Option[SeqEnv], kept: &[][]Val,
-                      gs: mut &Groups, held: mut &int, room: int, rs0max: int): Result[Unit, DbErr] {
-    let noAggs: []Val = []
-    for r in kept {
-        let env = Env{cols: &q.cols, row: &r, aggs: &noAggs, params: params, subs: &m.subs, cur: &noAggs, seq: sqe}
-        var cur: []Val = array(len(q.subs), Val.Null)
-        for x in sel.groupBy { try fillCur(st, txn, q, &x, &env, rs, mut &cur) }
-        for sp in sel.specs {
-            for a in sp.args { try fillCur(st, txn, q, &a, &env, rs, mut &cur) }
-            for o in sp.order { try fillCur(st, txn, q, &o, &env, rs, mut &cur) }
-            match sp.filter { Some(f) { try fillCur(st, txn, q, &f, &env, rs, mut &cur) } None {} }
-        }
-        let env2 = Env{cols: &q.cols, row: &r, aggs: &noAggs, params: params, subs: &m.subs, cur: &cur, seq: sqe}
-        try addToGroup(sel, gs, &r, &env2, held, room, rs0max)
-    }
-    return Ok(Unit{})
-}
-
 fn execSelGroupsEmit(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sel: &Sel, q: &Query, m: &Mats,
-                     params: &[]Val, rs: mut &Run, sqe: &Option[SeqEnv], sorting: bool, windowed: bool, srf: bool,
+                     params: &[]Val, rs: mut &Run, sqe: &Option[SeqEnv], sorting: bool, srf: bool,
                      firsts: &[][]Val, accs: &[][]Acc, gsets: &[]int,
-                     seen: mut &SecureMap[str, int], bases: mut &[]WinRow, outRows: mut &[]OutRow,
+                     seen: mut &SecureMap[str, int], outRows: mut &[]OutRow,
                      held: mut &int): Result[Unit, DbErr] {
     let noAggs: []Val = []
     for gi in 0..len(firsts) {
@@ -14701,10 +14669,6 @@ fn execSelGroupsEmit(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sel: &Se
             Some(h) { if lexdb_ops.truth(&(try evalX(st, txn, q, &h, &env, rs))) != Some(true) { continue } }
             None {}
         }
-        if windowed {
-            append(bases, WinRow{row: collections.copyOf(&firsts[gi]), aggs: collections.copyOf(&vals)})
-            continue
-        }
         var out: []Val = []
         for x in sel.exprs { append(mut &out, try evalX(st, txn, q, &x, &env, rs)) }
         try pushSelOut(st, txn, sel, out, &env, sorting, srf, seen, outRows, held, rs)
@@ -14713,33 +14677,24 @@ fn execSelGroupsEmit(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sel: &Se
 }
 
 fn execSelGroups(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sel: &Sel, m: mut &Mats, params: &[]Val,
-                 cap: int, rs: mut &Run, sqe: &Option[SeqEnv], sorting: bool, windowed: bool, srf: bool, room: int,
-                 rs0max: int, seen: mut &SecureMap[str, int], bases: mut &[]WinRow, outRows: mut &[]OutRow,
+                 cap: int, rs: mut &Run, sqe: &Option[SeqEnv], sorting: bool, srf: bool, room: int,
+                 rs0max: int, seen: mut &SecureMap[str, int], outRows: mut &[]OutRow,
                  held: mut &int): Result[Option[Res], DbErr] {
     let q = &sel.q
     let noAggs: []Val = []
-    let later = q.corr && groupCorr(sel)
-    if rs.batch && pipeAggs(sel) {
+    if (rs.batch || len(sel.wins) > 0 || sel.q.corr) && pipeAggs(sel) {
         match try execSelGroupsPipe(st, txn, sel, m, params, cap, rs, room, held) {
             Some(r) { return Ok(Some(r)) }
             None {}
         }
     }
     var gs = Groups{index: newSecureMap(), firsts: [], accs: [], sets: [], keep: [], keepMade: false}
-    var kept: [][]Val = []
     try runQuery(st, txn, q, m, params, fn(tx: mut &lexdb_store.Txn, r: &[]Val): Result[bool, DbErr] {
         if sel.first >= 0 && lexdb_ops.isNull(&r[sel.first]) { return Ok(true) }
-        if later {
-            held += lexdb_pipe.rowBytes(r)
-            if room >= 0 && held > room { return Err(lexdb_pipe.memErr(rs0max)) }
-            append(mut &kept, collections.copyOf(r))
-            return Ok(sel.first < 0)
-        }
         let env = Env{cols: &q.cols, row: r, aggs: &noAggs, params: params, subs: &m.subs, cur: &noAggs, seq: sqe}
         try addToGroup(sel, mut &gs, r, &env, held, room, rs0max)
         return Ok(sel.first < 0)
     }, rs)
-    if len(kept) > 0 { try execSelGroupsLater(st, txn, sel, q, m, params, rs, sqe, &kept, mut &gs, held, room, rs0max) }
     var firsts = replace(mut &gs.firsts, [])
     var accs = replace(mut &gs.accs, [])
     var gsets = replace(mut &gs.sets, [])
@@ -14756,13 +14711,13 @@ fn execSelGroups(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sel: &Sel, m
         }
     }
     if anyRollup(q) { try evalRollups(st, txn, sel, &accs, params, mut &m.subs, rs) }
-    try execSelGroupsEmit(st, txn, sel, q, m, params, rs, sqe, sorting, windowed, srf, &firsts, &accs, &gsets, seen, bases, outRows, held)
+    try execSelGroupsEmit(st, txn, sel, q, m, params, rs, sqe, sorting, srf, &firsts, &accs, &gsets, seen, outRows, held)
     return Ok(None)
 }
 
 fn execSelLate(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sel: &Sel, m: &Mats, params: &[]Val,
-               rs: mut &Run, sqe: &Option[SeqEnv], sorting: bool, windowed: bool, srf: bool, early: bool, stopAt: int,
-               room: int, rs0max: int, seen: mut &SecureMap[str, int], bases: mut &[]WinRow,
+               rs: mut &Run, sqe: &Option[SeqEnv], sorting: bool, srf: bool, early: bool, stopAt: int,
+               room: int, rs0max: int, seen: mut &SecureMap[str, int],
                outRows: mut &[]OutRow, held: mut &int): Result[Unit, DbErr] {
     let q = &sel.q
     let noAggs: []Val = []
@@ -14773,10 +14728,6 @@ fn execSelLate(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sel: &Sel, m: 
         append(mut &raws, collections.copyOf(r))
         return Ok(!early || len(raws) < stopAt)
     }, rs)
-    if windowed {
-        for i in 0..len(raws) { append(bases, WinRow{row: replace(mut &raws[i], []), aggs: []}) }
-        return Ok(Unit{})
-    }
     if len(sel.feedback) > 0 {
         var keyed: []OutRow = []
         for i in 0..len(raws) {
@@ -14814,48 +14765,6 @@ fn execSelLate(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sel: &Sel, m: 
             match try outBound(sel, &oc, xi, &r) {
                 Some(v) { append(mut &vals, v) }
                 None { append(mut &vals, try evalX(st, txn, q, &sel.exprs[xi], &env, rs)) }
-            }
-        }
-        try pushSelOut(st, txn, sel, vals, &env, sorting, srf, seen, outRows, held, rs)
-    }
-    return Ok(Unit{})
-}
-
-fn execSelWindows(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sel: &Sel, m: &Mats, params: &[]Val,
-                  rs: mut &Run, sqe: &Option[SeqEnv], sorting: bool, srf: bool, seen: mut &SecureMap[str, int],
-                  bases: mut &[]WinRow, outRows: mut &[]OutRow, held: mut &int): Result[Unit, DbErr] {
-    let q = &sel.q
-    let noAggs: []Val = []
-    var wv = try winValues(st, txn, sel, bases, m, params, rs)
-    var at: []int = []
-    var cxs: []Option[lexdb_bind.BX] = []
-    for x in sel.exprs {
-        match x {
-            Expr.Col(name, sl) { append(mut &at, lexdb_bind.colSlot(&q.cols, &name, sl)) }
-            else { append(mut &at, -1) }
-        }
-        append(mut &cxs, if !(q.corr && lexdb_plan.hasCorr(&x)) { lexdb_bind.bindExpr(&x, &q.cols, params, true, &typing()) } else { None })
-    }
-    let ce = cenvOf(seqEnv(st, txn))
-    var qcx: Option[lexdb_bind.BX] = None
-    match sel.wins[0].qual {
-        Some(qe) { if !(q.corr && lexdb_plan.hasCorr(&qe)) { qcx = lexdb_bind.bindExpr(&qe, &q.cols, params, true, &typing()) } }
-        None {}
-    }
-    for bi in 0..len(bases) {
-        var aggs = if len(bases[bi].aggs) == 0 { replace(mut &wv[bi], []) } else { collections.copyOf(&bases[bi].aggs) }
-        if len(bases[bi].aggs) > 0 { for v in wv[bi] { append(mut &aggs, v.clone()) } }
-        let env = Env{cols: &q.cols, row: &bases[bi].row, aggs: &aggs, params: params, subs: &m.subs, cur: &noAggs, seq: sqe}
-        if sel.wins[0].qual.isSome() && !(try qualifies(st, txn, q, sel, &qcx, &bases[bi].row, &aggs, &env, &ce, rs)) { continue }
-        var vals: []Val = []
-        for xi in 0..len(sel.exprs) {
-            let c = at[xi]
-            if c >= 0 && c < len(bases[bi].row) { append(mut &vals, bases[bi].row[c].clone()) }
-            else {
-                match cxs[xi] {
-                    Some(cx) { append(mut &vals, try lexdb_pipe.bxEval(&cx, &bases[bi].row, &aggs, &ce)) }
-                    None { append(mut &vals, try evalX(st, txn, q, &sel.exprs[xi], &env, rs)) }
-                }
             }
         }
         try pushSelOut(st, txn, sel, vals, &env, sorting, srf, seen, outRows, held, rs)
@@ -14925,14 +14834,14 @@ fn execSelFinish(sel: &Sel, outRows: mut &[]OutRow, seen: mut &SecureMap[str, in
 fn execSelIn(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sel: &Sel, params: &[]Val, cap: int,
              rs: mut &Run): Result[Res, DbErr] {
     if len(sel.srf) > 0 { return srfRun(st, txn, sel, params, cap, rs) }
-    if rs.batch && pipeRows(sel) && (!rs.noLimit || len(sel.locks) > 0) {
+    if (rs.batch || (len(sel.wins) > 0 && !sel.aggQ)) && pipeRows(sel) && (!rs.noLimit || len(sel.locks) > 0) {
         match pipeHeld(st, txn, sel, params, cap, rs) {
             Ok(r) { return Ok(r) }
             Err(x) { if !lexdb_pipe.isBat(&x) { return Err(x) } }
         }
     }
     let sqe = seqEnv(st, txn)
-    let pa = rs.batch && pipeAggs(sel)
+    let pa = (rs.batch || len(sel.wins) > 0 || sel.q.corr) && pipeAggs(sel)
     var m = try prepareIn(st, txn, &sel.q, params, rs, !pa, !(pa && pipeJoins(sel)))
     let q = &sel.q
     let limit = if rs.noLimit { -1 } else if cap >= 0 && (sel.limit < 0 || cap < sel.limit) { cap } else { sel.limit }
@@ -14943,15 +14852,12 @@ fn execSelIn(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sel: &Sel, param
         for x in sel.exprs { if lexdb_plan.hasCorr(&x) { late = true } }
         if sorting { for x in sel.order { if lexdb_plan.hasCorr(&x) { late = true } } }
     }
-    let windowed = len(sel.wins) > 0
-    if windowed && !sel.aggQ { late = true }
-    var bases: []WinRow = []
     var outRows: []OutRow = []
     let room = rs.bud.room()
     var held = 0
     let rs0max = rs.bud.maxHeld
     let srf = lexdb_plan.hasSrfCall(&sel.exprs)
-    let early = !sel.aggQ && !sorting && limit >= 0 && !(late && sel.distinct) && !windowed && !srf
+    let early = !sel.aggQ && !sorting && limit >= 0 && !(late && sel.distinct) && !srf
     let stopAt = if offset > 0 { limit + offset } else { limit }
     let noAggs: []Val = []
     var seen: SecureMap[str, int] = newSecureMap()
@@ -14975,12 +14881,12 @@ fn execSelIn(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sel: &Sel, param
             append(mut &outRows, OutRow{vals: vals, ord: ord})
         }
     } else if sel.aggQ {
-        match try execSelGroups(st, txn, sel, mut &m, params, cap, rs, &sqe, sorting, windowed, srf, room, rs0max, mut &seen, mut &bases, mut &outRows, mut &held) {
+        match try execSelGroups(st, txn, sel, mut &m, params, cap, rs, &sqe, sorting, srf, room, rs0max, mut &seen, mut &outRows, mut &held) {
             Some(r) { return Ok(r) }
             None {}
         }
     } else if late {
-        try execSelLate(st, txn, sel, &m, params, rs, &sqe, sorting, windowed, srf, early, stopAt, room, rs0max, mut &seen, mut &bases, mut &outRows, mut &held)
+        try execSelLate(st, txn, sel, &m, params, rs, &sqe, sorting, srf, early, stopAt, room, rs0max, mut &seen, mut &outRows, mut &held)
     } else {
         let topK = if sorting && limit >= 0 && !sel.distinct && sel.donKey == 0 && !sel.withTies && !srf { limit + max(offset, 0) } else { -1 }
         var bar: []Val = []
@@ -15015,9 +14921,6 @@ fn execSelIn(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sel: &Sel, param
             }
             return Ok(!early || len(outRows) < stopAt)
         }, rs)
-    }
-    if windowed {
-        try execSelWindows(st, txn, sel, &m, params, rs, &sqe, sorting, srf, mut &seen, mut &bases, mut &outRows, mut &held)
     }
     try rs.bud.hold(held)
     return execSelFinish(sel, mut &outRows, mut &seen, sorting, srf, limit, offset)
@@ -21974,22 +21877,6 @@ fn qualifyOf(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.St
     return Ok(None)
 }
 
-// Whether a row (and the window calls' values aggs) passes QUALIFY's condition (the first window's qual): true, as WHERE's.
-fn qualifies(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, q: &Query, sel: &Sel, cx: &Option[lexdb_bind.BX], row: &[]Val, aggs: &[]Val, env: &Env,
-             ce: &Ctx, rs: mut &Run): Result[bool, DbErr] {
-    var v = Val.Null
-    match cx {
-        Some(b) { v = try lexdb_pipe.bxEval(&b, row, aggs, ce) }
-        None {
-            match sel.wins[0].qual {
-                Some(qe) { v = try evalX(st, txn, q, &qe, env, rs) }
-                None {}
-            }
-        }
-    }
-    return Ok(lexdb_ops.truth(&v) == Some(true))
-}
-
 fn hasWinOpt(x: &Option[Expr]): bool {
     match x {
         Some(v) { return hasWin(&v) }
@@ -22163,27 +22050,6 @@ fn winPlan(d: &lexdb_sql.WinDef): Result[WinPlan, DbErr] {
     return Ok(w)
 }
 
-// The values of a query's window calls for each of its rows: per call a column
-// (lexdb_window.allValues), by the batches' path (batches on: over typed key
-// columns, every call) or by the row path (lexdb_batch off: the tests'
-// reference); the engine evaluates what needs its scope, through a hook (a
-// key or argument by evalX, an aggregate's argument and FILTER plainly, as
-// accumulate does; a frame's offset once, over no row).
-fn winValues(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sel: &Sel, rows: &[]WinRow, m: &Mats, params: &[]Val,
-             rs: mut &Run): Result[[][]Val, DbErr] {
-    let sqe = seqEnv(st, txn)
-    let q = &sel.q
-    let noAggs: []Val = []
-    return lexdb_window.allValues(rs.batch, rows, &sel.wins, params, fn(name: &str, sl: int): int { return lexdb_bind.colSlot(&q.cols, name, sl) },
-                                  fn(what: int, wi: int, i: int, r: int): Result[Val, DbErr] {
-        // (a frame's offset: over no row)
-        let off = what == lexdb_window.H_OFF
-        let env = Env{cols: &q.cols, row: if off { &noAggs } else { &rows[r].row }, aggs: if off { &noAggs } else { &rows[r].aggs }, params: params,
-                      subs: &m.subs, cur: &noAggs, seq: &sqe}
-        return winEval(st, txn, sel, what, wi, i, &env, rs)
-    })
-}
-
 // A window call's (wi's) key, argument or frame's offset i (what: a
 // lexdb_window.H_*) for env's row, as the row engine evaluates it.
 fn winEval(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sel: &Sel, what: int, wi: int, i: int, env: &Env, rs: mut &Run): Result[Val, DbErr] {
@@ -22231,10 +22097,8 @@ pub const BK_VAL: int = lexdb_rows.BK_VAL    // ... or any other, as values
 // Grouped queries run over batches with numerics as units, and those that
 // gave way to the row path (a result past its units), for the tests.
 
-// Window calls whose values lexdb_window made by columns (the batches' path), and
-// by the row path (lexdb_batch off), for the tests.
+// Window calls whose values lexdb_window made by columns, for the tests.
 pub fn winRuns(): int { return lexdb_window.runCount() }
-pub fn winRowRuns(): int { return lexdb_window.rowRunCount() }
 
 pub fn decCounts(): []int {
     let pc = lexdb_pipe.aggCounts()
@@ -26778,12 +26642,11 @@ fn srfRun(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sel: &Sel, params: 
         let rows: [][]Val = if at >= 0 { copyRows(&rs.cache.rows[at]) } else { [] }
         return Ok(Res{cols: [], rows: rows, tag: "", hasRows: true, copy: COPY_NONE})
     }
-    if rs.batch && sel.pipe.isSome() {
+    if sel.pipe.isSome() {
         // census: lexdb_census.note("pipe", "")
         return pipeFunc(st, txn, sel, params, cap, rs)
     }
-    // census: lexdb_census.note(if rs.batch { "row" } else { "off" }, "a function in FROM: an argument does not bind (planX)")
-    return execSrf(st, txn, sel, params, cap, rs)
+    return Err(intErr("a function in FROM without a pipeline program"))
 }
 
 // A function in FROM, run by its pipeline program (Q8 R3): its subqueries
@@ -27130,19 +26993,75 @@ fn applyAsk(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, q: &Query, ak: in
     return applyTrue(st, txn, q, ak, env, rs)
 }
 
-// A LATERAL level's rows for env's row (its level at env.row's end), as
+// Per-row fallback join level's candidate rows (JH_SCAN): runs pathScans +
+// fetch (or virtual rows / semiSub) for the outer row in env.
+fn scanAsk(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, q: &Query, k: int, env: &Env, rows: mut &[][]Val, rs: mut &Run): Result[bool, DbErr] {
+    let lv = &q.levels[k]
+    if lv.semiSub >= 0 {
+        var rbuf: []Val = array(len(q.cols), Val.Null)
+        for c in 0..min(lv.first, len(env.row)) { rbuf[c] = env.row[c].clone() }
+        let scans = try pathScans(&lv.t, &lv.path, env)
+        for sc in scans {
+            var cur = lexdb_access.newCursor()
+            while !cur.done {
+                var batch: [][]Val = []
+                try fetch(st, txn, &lv.t, &lv.path, &sc, &lv.need, mut &cur, mut &batch)
+                for r in batch {
+                    try rs.bud.tick()
+                    for i in 0..len(r) { rbuf[lv.first + i] = r[i].clone() }
+                    let renv = Env{cols: &q.cols, row: &rbuf, aggs: env.aggs, params: env.params, subs: env.subs, cur: env.cur, seq: env.seq}
+                    var ok = true
+                    for x in lv.cond {
+                        if lexdb_ops.truth(&(try evalX(st, txn, q, &x, &renv, rs))) != Some(true) { ok = false; break }
+                    }
+                    if ok {
+                        append(rows, r)
+                        return Ok(true)
+                    }
+                }
+            }
+        }
+        return Ok(true)
+    }
+    if lv.virt() {
+        if lv.src >= 0 && lv.src < len(env.subs) {
+            rows = copyRows(&env.subs[lv.src].data)
+        }
+        return Ok(true)
+    }
+    let scans = try pathScans(&lv.t, &lv.path, env)
+    for sc in scans {
+        var cur = lexdb_access.newCursor()
+        while !cur.done {
+            var batch: [][]Val = []
+            try fetch(st, txn, &lv.t, &lv.path, &sc, &lv.need, mut &cur, mut &batch)
+            for r in batch {
+                try rs.bud.tick()
+                append(rows, r)
+            }
+        }
+    }
+    return Ok(true)
+}
+
+// A LATERAL or JH_SCAN level's rows for env's row (its level at env.row's end), as
 // runLevel's LATERAL arm makes them: its subquery's outer values by eval,
 // its rows from the run's memo under them (a hit counted), else its run
 // with them after the run's parameters (runChild), kept in the memo while
 // it holds under MEMO_MAX results (their bytes held).
 fn latAsk(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, q: &Query, env: &Env, rows: mut &[][]Val, rs: mut &Run): Result[bool, DbErr] {
     // a batch's rows one after another (lexdb_pipe.latRows): its keys run at once, into the memo
-    if len(env.row) > len(q.cols) + 1 { return latPrefetch(st, txn, q, env, rs) }
+    if len(env.row) > len(q.cols) + 1 {
+        let kp = match env.row[len(q.cols)] { Val.Int(x) { x } else { -1 } }
+        if kp < 1 || kp >= len(q.levels) || !q.levels[kp].lateral { return Ok(true) }
+        return latPrefetch(st, txn, q, env, rs)
+    }
     let k = match env.row[len(q.cols)] {
         Val.Int(x) { x }
         else { -1 }
     }
-    if k < 1 || k >= len(q.levels) || !q.levels[k].lateral { return Err(intErr("a LATERAL ask of a level that is not")) }
+    if k < 1 || k >= len(q.levels) { return Err(intErr("a LATERAL/SCAN ask of a level that is not")) }
+    if !q.levels[k].lateral { return scanAsk(st, txn, q, k, env, rows, rs) }
     let i = q.levels[k].src
     var refVals: []Val = []
     for x in q.subs[i].sel.q.refs { append(mut &refVals, try eval(&x, env)) }
