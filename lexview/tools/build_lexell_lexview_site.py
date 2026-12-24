@@ -1489,12 +1489,13 @@ def main() -> int:
         print(f"error: --src does not look like lexell repo: {src_root}", file=sys.stderr)
         return 1
 
-    # 1. Rebuild lexview.wasm + cap-partition.lexw.wasm
+    # 1. Rebuild lexview.wasm + .lexw widgets (cap-partition + mermaid)
     if not args.skip_build:
         build_wasm = script_dir / "build_wasm.sh"
-        print("==> Rebuilding lexview.wasm & cap-partition.lexw.wasm...")
+        print("==> Rebuilding lexview.wasm, cap-partition.lexw.wasm & mermaid.lexw.wasm...")
         subprocess.run([str(build_wasm), str(lexview_dir / "engine/main.lxl"), "-o", str(web_dir / "lexview.wasm")], check=True)
         subprocess.run([str(build_wasm), str(lexview_dir / "widgets/cap_partition.lxl"), "-o", str(web_dir / "widgets/cap-partition.lexw.wasm")], check=True)
+        subprocess.run([str(build_wasm), str(lexview_dir / "widgets/mermaid_widget.lxl"), "-o", str(web_dir / "widgets/mermaid.lexw.wasm")], check=True)
 
     # 2. Clean and populate output directory
     if out_dir.exists():
@@ -1506,7 +1507,8 @@ def main() -> int:
 
     for fname in ("lexview.wasm", "lexview-host.js", "lexw-runner.js", "demo-backend.js"):
         shutil.copy2(web_dir / fname, out_dir / fname)
-    shutil.copy2(web_dir / "widgets/cap-partition.lexw.wasm", out_dir / "widgets/cap-partition.lexw.wasm")
+    for wf in (web_dir / "widgets").glob("*.wasm"):
+        shutil.copy2(wf, out_dir / "widgets" / wf.name)
     for demo_file in (web_dir / "demos").iterdir():
         if demo_file.is_file():
             shutil.copy2(demo_file, out_dir / "demos" / demo_file.name)
