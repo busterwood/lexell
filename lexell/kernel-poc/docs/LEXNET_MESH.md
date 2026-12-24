@@ -1,7 +1,7 @@
 # LexNet Phase 2: sealed traffic between nodes
 
-Status, 2026-12-24, branch `feat/lexnet`: built (M2, M3 and M4 of section 9). The
-measurements of section 8 are still to be written down.
+Status, 2026-12-24, branch `feat/lexnet`: built (M2 to M5 of section 9), not merged to
+`main`.
 
 ## 1. What it must do
 
@@ -132,10 +132,21 @@ before it starts the API, the ingresses, failover or anything else of a service,
 sets it again every half second (a kernel may be hot-swapped under it). A member that is
 removed leaves the list. A node that is down, or whose process or `lexplex` is, stays.
 
+A node that was away, or is new, has an old list or none until Raft has caught up, while
+the leader can already push routes to it. So until it has once applied all that a leader
+had committed (`RaftNode.caughtUp`; a lone voter has nothing to catch up with), and while
+the kernel refuses its list, `lexplex` gives the kernel no route to any service (they are
+recorded, and go in then) and `/local/spawn` answers 503 after 5 s. The list is also set
+before the routes of the same state. A rebooted node in a cluster without a quorum
+therefore serves nothing until there is a leader. Once caught up, a node is behind the
+others only by the usual heartbeat.
+
 The kernel keeps the list apart from the process. For a peer on it, TCP waits longer than
 usual, because keys may have to be made again: data in flight is given up after 66
 retransmissions, at least 30 s, and a SYN after 3.6 s, never more than 500 ms apart.
-Elsewhere nothing has changed (data 6 retransmissions, about 2.5 s on a LAN; SYN 0.28 s).
+Data that could not leave at all, because this node's process was down, is not given up
+for that. Elsewhere nothing has changed (data 6 retransmissions, about 2.5 s on a LAN;
+SYN 0.28 s).
 
 | Event | Result |
 |---|---|
@@ -146,6 +157,24 @@ Elsewhere nothing has changed (data 6 retransmissions, about 2.5 s on a LAN; SYN
 | Clear packet from a sealed node | Dropped, except on the exempt ports |
 | Ring full | The send is refused as it is when the NIC's ring is full, and tried again |
 | Older version on a node that has `1` | It gets no service traffic. That is on purpose: `lexctl admin mesh off <node>` first |
+
+**Datagrams are lost in two windows** in which TCP just sends again, and UDP, syslog
+included, does not. None of this happens without sealing:
+
+- while one node of a pair seals and the other has not applied that yet, about a
+  heartbeat when a cluster forms or after `mesh on`: what the one behind sends in clear is
+  dropped by the other. Gate 50 lost its first syslog message in one run, presumably so;
+- from the start or the death of a sealing process until the exchange with that peer is
+  done, both ways (in gate 63 connections stood still for up to 0.3 s after the process
+  was killed, TCP's retransmission included).
+
+**Failover does not depend on sealed traffic.** Leases, fencing and the leader's view of
+who is alive use gossip (9441) and the API (9442), which are not sealed, so a restart of
+the sealing process cannot start a failover. This holds for the default ports: a
+`gossip_port` or `http_port` set outside 9440..9444 is sealed, and a restart longer than
+the lease (250 ms; a node counts as gone after 120 ms without gossip) would then count.
+The witness (9446) and a service's replication are sealed: while keys are missing a write
+waits, and a promotion that falls into that time is tried again.
 
 ## 7. Upgrade, and turning it off
 
@@ -168,15 +197,41 @@ Elsewhere nothing has changed (data 6 retransmissions, about 2.5 s on a LAN; SYN
 
 ## 8. Cost
 
-Every packet between nodes makes one more copy and passes through another process.
-Per packet that is about 1 us for AES-GCM and the copy, by estimate, and up to two
-wake-ups when the system is idle. To measure, before and after, between two nodes:
+**QEMU/KVM guests on one machine, not real network hardware.** Every packet between
+nodes is copied once more and passes through another process: AES-256-GCM takes about
+0.33 us for 1,396 bytes and 0.12 us for 60 (`user/lexmesh_test.lxl`, one core of the
+host), and an idle system needs up to two wake-ups.
 
-- round trip of 1 byte and of 16 KiB; connect; throughput of one connection and of 16;
-- the same with one core per node, where the process shares core 0;
-- traffic inside a node, which must not change.
+Two nodes of 2 CPUs, clear and sealed, medians of 4 rounds. The machine was shared with
+other work, so single rounds spread widely:
 
-If traffic between nodes becomes much slower, the user decides.
+| | clear | sealed | |
+|---|---|---|---|
+| Round trip, 1 byte | 53.8 us | 82.8 us | +54 % |
+| Round trip, 16 KiB | 166.5 us | 208.1 us | +25 % |
+| Connect | 165.0 us | 202.7 us | +23 % |
+| UDP round trip | 57.0 us | 94.2 us | +65 % |
+| Throughput, 1 connection | 1,285 Mbit/s | 992 Mbit/s | -23 % |
+| Throughput, 16 connections | 1,198 Mbit/s | 1,517 Mbit/s | +27 % |
+
+One CPU per node, where the process shares core 0 (change from clear to sealed): 1 byte
++5 %, 16 KiB +22 %, connect +42 %, UDP +42 %, 1 connection -25 %, 16 connections -20 %.
+
+Nodes that do not seal pay nothing that can be measured: the kernel before and after the
+mesh, 2 CPUs, medians of 6 rounds:
+
+| | before | after |
+|---|---|---|
+| Round trip, 1 byte | 53.8 us | 53.5 us |
+| Round trip, 16 KiB | 166.2 us | 165.1 us |
+| Connect | 164.8 us | 161.4 us |
+| UDP round trip | 57.0 us | 56.6 us |
+| Throughput, 1 connection | 1,274 Mbit/s | 1,314 Mbit/s |
+| Throughput, 16 connections | 1,199 Mbit/s | 1,187 Mbit/s |
+
+Memory, on 3 nodes (gate 47): `lexplex` grows from 14.3 to 16.4 MiB, one more 2 MiB
+chunk of heap and about 0.1 MiB besides, under a budget of 17,000 KiB. The sealing
+process has 13.2 MiB resident.
 
 ## 9. Slices
 
@@ -185,5 +240,5 @@ If traffic between nodes becomes much slower, the user decides.
 | M1 Benchmark between two nodes, and the cost of sealing one packet | Numbers for today's kernel |
 | M2 `user/lexmesh.lxl`: seal, open, keys, replay window, without I/O. Built | `user/lexmesh_test.lxl`, run by `tests/test_lexnet_sim.py`: altered in every byte, replayed, reordered, too old, wrong key, wrong address |
 | M3 Kernel: rings, sealed-node list, submit and receive hooks, `lexplex mesh`. Built | `tests/test_lexnet_mesh.py`, two KVM nodes with 2 and 1 CPU and a hostile network between them: nothing in clear to a sealed node; forged packets ignored; altered, replayed, reordered; process killed under load; no leaked frames |
-| M4 Port 9444, supervision by `lexplex`, Raft list, `lexctl admin mesh`. Built | Gate 63 in `tests/test_lexplex_3node.py`, three KVM nodes: mixed with the version before and upgraded; nothing known or in clear on the switch; new keys and killed processes under load; 20 s without keys; off and on; reboot. `user/lexmesh_plan_test.lxl` for who dials and what the leader writes |
-| M5 Measurements, docs | Section 8 |
+| M4 Port 9444, supervision by `lexplex`, Raft list, `lexctl admin mesh`. Built | Gate 63 in `tests/test_lexplex_3node.py`, three KVM nodes: mixed with the version before and upgraded; nothing known or in clear on the switch; new keys and killed processes under load; 20 s without keys; off and on; reboot; a node with no state and no Raft that is pushed a route. `user/lexmesh_plan_test.lxl` for who dials and what the leader writes; `user/lexraft_caughtup_test.lxl` for when a node counts as caught up |
+| M5 Measurements, docs. Built | Section 8 |

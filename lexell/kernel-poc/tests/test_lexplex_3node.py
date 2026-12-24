@@ -69,6 +69,33 @@ def compile_lexplex_bins(work_dir: Path) -> tuple[Path, Path]:
     return lexplex_bin, probe_bin
 
 
+def check_vip_crossed(sw: L2VirtualSwitch, node0_log: str, what: str) -> None:
+    """Service traffic went between nodes, LexWire in clear or sealed (which looks the same
+    from outside but for its type), and none in clear once its sender sealed."""
+    other = node0_log.count("[syslog-collector] ")      # sealed packets that may be no service's
+    if sw.lexwire_udp_9445 == 0 or sw.lexwire_magic_ok != sw.lexwire_udp_9445:
+        raise RuntimeError(f"{what} LexWire magic/count mismatch: udp9445={sw.lexwire_udp_9445} magic_ok={sw.lexwire_magic_ok}")
+    # A connection is several packets each way.
+    if sw.lexwire_udp_9445 - other < 6:
+        raise RuntimeError(f"{what}: no service traffic between nodes: udp9445={sw.lexwire_udp_9445}, {other} may be other things")
+    if sw.lexwire_clear_sealed:
+        raise RuntimeError(f"{what}: {sw.lexwire_clear_sealed} LexWire packets in clear between nodes that seal")
+
+
+def check_syslog(sw: L2VirtualSwitch, node0_log: str, msgid: str, what: str) -> list[str]:
+    """The syslog messages with `msgid` that reached the collector on node 0. The switch is
+    no place to look: what a node sends to one that seals with it is sealed. It is looked
+    at for the opposite, a message in clear where it must not be."""
+    mark = "[syslog-collector] "
+    got = [line.split(mark, 1)[1] for line in node0_log.splitlines() if mark in line]
+    hits = [msg for msg in got if msgid in msg]
+    if not hits:
+        raise RuntimeError(f"{what}: the collector got no {msgid}: {got}\n{node0_log}")
+    if sw.syslog_clear_sealed:
+        raise RuntimeError(f"{what}: syslog in clear between nodes that seal: {sw.syslog_clear_sealed}")
+    return hits
+
+
 def run_sim_raft_fuzz() -> str:
     print("[Gate 47A] Running SimNet + Fs.Sim 1,000-run Raft & CoW snapshot fuzz test...")
     res = e2e.run_checked(
@@ -863,8 +890,7 @@ def test_gate49b_nonstop_failover_and_partition_policies(tmpdir: Path, kbuild: P
             f"Gate 49B ledger/policy mismatch: pre={pre_bal} post={post_bal} tx={tx_count} gen={gen} survive={survive_alive}"
         )
 
-    if sw.lexwire_udp_9445 == 0 or sw.lexwire_magic_ok != sw.lexwire_udp_9445:
-        raise RuntimeError(f"Gate 49B LexWire mismatch: udp9445={sw.lexwire_udp_9445} magic_ok={sw.lexwire_magic_ok}")
+    check_vip_crossed(sw, full_logs[0], "Gate 49B")
 
     live_list: list[int] = []
     for i in [0, 2]:
@@ -1188,13 +1214,13 @@ def test_gate50_signed_canary_hotswap_and_observability(tmpdir: Path, kbuild: Pa
         if parsed_metrics.get(req_metric, 0) <= 0:
             raise RuntimeError(f"Gate 50 /metrics expected {req_metric} > 0, got {parsed_metrics.get(req_metric)}:\n{metrics_txt}")
 
-    # Verify all 3 RFC 5424 Syslog messages traversed UDP 5140 on L2VirtualSwitch
-    wire_syslog = "\n".join(sw.syslog_udp_5140)
+    # Verify all 3 RFC 5424 Syslog messages reached the collector
+    syslog_got = 0
     for msgid in ("SECURITY_SIG_REJECT", "KEXEC_UPGRADE_OK", "KEXEC_CANARY_ROLLBACK"):
-        if msgid not in wire_syslog:
-            raise RuntimeError(f"Gate 50 L2Switch UDP 5140 missing RFC 5424 {msgid}:\n{wire_syslog}")
-        if not any(re.match(r"^<\d+>1 \S+ lexplex-node\d+ lexplex \d+ " + msgid + r" \[lex@42424 ", msg) for msg in sw.syslog_udp_5140):
-            raise RuntimeError(f"Gate 50 UDP 5140 {msgid} malformed RFC 5424 header:\n{wire_syslog}")
+        hits = check_syslog(sw, full_logs[0], msgid, "Gate 50")
+        syslog_got += len(hits)
+        if not any(re.match(r"^<\d+>1 \S+ lexplex-node\d+ lexplex \d+ " + msgid + r" \[lex@42424 ", msg) for msg in hits):
+            raise RuntimeError(f"Gate 50 syslog {msgid} malformed RFC 5424 header: {hits}")
 
     # Verify host e2fsck -fn AND zero secret files on /mnt ext4
     for i, img in enumerate(ext4_imgs):
@@ -1206,7 +1232,7 @@ def test_gate50_signed_canary_hotswap_and_observability(tmpdir: Path, kbuild: Pa
         f"  PASS Gate 50 (LexPlex S4 Signed Canary kexec_core + FFDC Auto-Rollback + /metrics + RFC5424): "
         f"tamper_reject=403, canary_kexec={canary_kexec_us}us, ffdc_rollback={rollback_us}us (ffdc_delta={ffdc_delta}), "
         f"zero_drop_load={req_ok}/{req_ok} (pid={svc_pid}, pid_changes=0), "
-        f"syslog_udp5140={len(sw.syslog_udp_5140)} dgrams, "
+        f"syslog_collected={syslog_got}, "
         f"metrics(term={parsed_metrics['lexplex_raft_term']}, chunks={parsed_metrics['lexplex_cas_chunks_stored']}, "
         f"rollouts={parsed_metrics['lexplex_kexec_rollouts_total']}, rollbacks={parsed_metrics['lexplex_kexec_rollbacks_total']}, "
         f"ffdc={parsed_metrics['lexkernel_ffdc_faults_total']}, peers={parsed_metrics['lexplex_wlm_gossip_peers']}), "
@@ -2458,9 +2484,7 @@ int main(int argc, char **argv) {
         if marker not in full_logs[0]:
             raise RuntimeError(f"Gate 57 Node 0 missing {marker}:\n{full_logs[0]}")
 
-    auth_syslog = [s for s in sw.syslog_udp_5140 if "AUTH_REJECT" in s]
-    if not auth_syslog:
-        raise RuntimeError(f"Gate 57 L2 switch captured 0 RFC 5424 AUTH_REJECT syslog datagrams: {sw.syslog_udp_5140}")
+    auth_syslog = check_syslog(sw, full_logs[0], "AUTH_REJECT", "Gate 57")
 
     for i, img in enumerate(ext4_imgs):
         fsck_res = e2e.run_checked(["e2fsck", "-fn", str(img)])
@@ -3172,8 +3196,7 @@ def test_gate61_hybrid_pqc_and_cnsa2(tmpdir: Path, kbuild: Path) -> None:
         raise RuntimeError(f"Gate 61B wire check failed: raft_tcp={sw_h.raft_tcp_9440} plaintext_magic={sw_h.raft_plaintext_magic_seen}")
     if sw_h.gossip_udp_9441 == 0 or sw_h.gossip_max_udp_len <= 0 or sw_h.gossip_max_udp_len >= 88:
         raise RuntimeError(f"Gate 61B gossip wire len violation: count={sw_h.gossip_udp_9441} max_len={sw_h.gossip_max_udp_len}")
-    if not any("AUTH_REJECT" in s for s in sw_h.syslog_udp_5140):
-        raise RuntimeError(f"Gate 61B missing AUTH_REJECT syslog: {sw_h.syslog_udp_5140}")
+    check_syslog(sw_h, logs_h[0], "AUTH_REJECT", "Gate 61B")
     print(
         f"  PASS Gate 61B (Live 3-VM hybrid-pqc: HYBRID_DSA87 + HYBRID_KEM1024 + AES-256-GCM + HMAC-SHA-384 gossip): "
         f"raft_frames={sw_h.raft_tcp_9440} (0 plaintext), gossip_max={sw_h.gossip_max_udp_len}B (<88B), "
@@ -3188,8 +3211,7 @@ def test_gate61_hybrid_pqc_and_cnsa2(tmpdir: Path, kbuild: Path) -> None:
         raise RuntimeError(f"Gate 61C wire check failed: raft_tcp={sw_c.raft_tcp_9440} plaintext_magic={sw_c.raft_plaintext_magic_seen}")
     if sw_c.gossip_udp_9441 == 0 or sw_c.gossip_max_udp_len <= 0 or sw_c.gossip_max_udp_len >= 88:
         raise RuntimeError(f"Gate 61C gossip wire len violation: count={sw_c.gossip_udp_9441} max_len={sw_c.gossip_max_udp_len}")
-    if not any("AUTH_REJECT" in s for s in sw_c.syslog_udp_5140):
-        raise RuntimeError(f"Gate 61C missing AUTH_REJECT syslog: {sw_c.syslog_udp_5140}")
+    check_syslog(sw_c, logs_c[0], "AUTH_REJECT", "Gate 61C")
     print(
         f"  PASS Gate 61C (Live 3-VM cnsa2-strict: CNSA2_MLDSA87 + CNSA2_MLKEM1024 + AES-256-GCM + SHA-384 LexCAS): "
         f"raft_frames={sw_c.raft_tcp_9440} (0 plaintext), gossip_max={sw_c.gossip_max_udp_len}B (<88B), "
@@ -3712,10 +3734,8 @@ int main(int argc, char **argv) {
     for marker in ("GATE62A_RING0_FENCING_PASS", "GATE62A_QUOTA_RBAC_PASS", "GATE62A_ALLOW_FROM_PASS", "GATE62A_INGRESS_PASS", "GATE62A_PROBE_PASS"):
         if marker not in full_logs[0]:
             raise RuntimeError(f"Gate 62a Node 0 missing {marker}:\n{full_logs[0]}")
-    if not any("AUTH_REJECT" in s for s in sw.syslog_udp_5140):
-        raise RuntimeError(f"Gate 62a missing AUTH_REJECT syslog: {sw.syslog_udp_5140}")
-    if sw.lexwire_udp_9445 == 0 or sw.lexwire_magic_ok != sw.lexwire_udp_9445:
-        raise RuntimeError(f"Gate 62a LexWire check failed: udp9445={sw.lexwire_udp_9445} magic_ok={sw.lexwire_magic_ok}")
+    auth_syslog = check_syslog(sw, full_logs[0], "AUTH_REJECT", "Gate 62a")
+    check_vip_crossed(sw, full_logs[0], "Gate 62a")
 
     for i, img in enumerate(ext4_imgs):
         fsck_res = e2e.run_checked(["e2fsck", "-fn", str(img)])
@@ -3723,7 +3743,7 @@ int main(int argc, char **argv) {
 
     print(
         f"  PASS Gate 62a (Multi-Team Enclaves + Ring-0 Team Fencing + Encrypted Secrets + Scoped DNS): "
-        f"lexwire9445={sw.lexwire_udp_9445}, auth_rejects={sum('AUTH_REJECT' in s for s in sw.syslog_udp_5140)}, "
+        f"lexwire9445={sw.lexwire_udp_9445}, auth_rejects={len(auth_syslog)}, "
         f"live_pages={live_list}, elapsed={elapsed:.2f}s"
     )
 
@@ -4711,11 +4731,8 @@ int main(int argc, char **argv) {
             if marker in ln:
                 print(f"  [Gate 62b] {ln}")
 
-    syslog_count = sum("AUTH_REJECT" in s for s in sw.syslog_udp_5140) + full_logs[0].count("AUTH_REJECT")
-    if syslog_count == 0:
-        raise RuntimeError(f"Gate 62b missing AUTH_REJECT syslog: {sw.syslog_udp_5140}")
-    if sw.lexwire_udp_9445 == 0 or sw.lexwire_magic_ok != sw.lexwire_udp_9445:
-        raise RuntimeError(f"Gate 62b LexWire check failed: udp9445={sw.lexwire_udp_9445} magic_ok={sw.lexwire_magic_ok}")
+    syslog_count = len(check_syslog(sw, full_logs[0], "AUTH_REJECT", "Gate 62b"))
+    check_vip_crossed(sw, full_logs[0], "Gate 62b")
 
     for i, img in enumerate(ext4_imgs):
         fsck_res = e2e.run_checked(["e2fsck", "-fn", str(img)])
@@ -4742,6 +4759,8 @@ class Gate63Switch(L2VirtualSwitch):
     def __init__(self) -> None:
         self.sealed: set[frozenset[int]] = set()
         self.block_keys = False
+        self.no_raft: bytes | None = None   # the MAC of a node that gets no Raft
+        self.listless: bytes | None = None  # and of one that may not have its list yet
         self.shown: list[str] = []          # what must not have been seen
         self.clear: dict[frozenset[int], int] = {}
         self.sealed_frames: dict[frozenset[int], int] = {}
@@ -4758,6 +4777,10 @@ class Gate63Switch(L2VirtualSwitch):
             return True
         src = macs.index(f[6:12])
         dst = macs.index(f[0:6]) if f[0:6] in macs else None
+        if self.no_raft in (f[0:6], f[6:12]) and f[12:14] == b"\x08\x00" and f[23] == 6:
+            at = 14 + (f[14] & 15) * 4
+            if 9440 in struct.unpack("!HH", f[at:at + 4]):
+                return False
         if dst is None:
             if f[0:6] == b"\xff" * 6 and self.sealed and GATE63_MARK in f:
                 self.shown.append(f"a service's bytes to everybody from node {src}")
@@ -4780,8 +4803,12 @@ class Gate63Switch(L2VirtualSwitch):
                 return False
         else:
             self.clear[pair] = self.clear.get(pair, 0) + 1
-            if pair in self.sealed:
-                self.shown.append(f"in clear from node {src} to node {dst}: protocol {f[23]}, ports {sport} {dport}")
+            # A node with no list cannot know to seal: it turns down, in clear, what still
+            # comes for connections of before. That carries nothing, and is dropped.
+            refusal = f[23] == 6 and l4[13] & 4 and self.listless == f[6:12]
+            if pair in self.sealed and not refusal:
+                self.shown.append(f"in clear from node {src} to node {dst}: protocol {f[23]}, ports {sport} {dport}"
+                                  + (f", flags {l4[13]:#x}" if f[23] == 6 else ""))
         return True
 
 
@@ -4881,6 +4908,12 @@ def run_gate_63(tmpdir: Path, kbuild: Path) -> None:
                  "-cdrom", str(nd / "boot.iso")],
                 stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
 
+    def new_disk(i: int) -> None:
+        nd = gate / f"node{i}"
+        with open(nd / "disk.img", "wb") as f:
+            f.truncate(256 * 1024 * 1024)
+        e2e.run_checked(["mke2fs", "-q", "-t", "ext4", "-b", "4096", "-F", "-L", f"lexplex{i}", str(nd / "disk.img")])
+
     def halt(i: int) -> None:
         p = procs[i]
         if p is not None and p.poll() is None:
@@ -4971,9 +5004,7 @@ def run_gate_63(tmpdir: Path, kbuild: Path) -> None:
             nd.mkdir(exist_ok=True)
             image(i, old_kernel if i == 2 else new_kernel, old_lexplex if i == 2 else lexplex_bin)
             build_config2_iso(nd, i, GATE63_IPS[i])
-            with open(nd / "disk.img", "wb") as f:
-                f.truncate(256 * 1024 * 1024)
-            e2e.run_checked(["mke2fs", "-q", "-t", "ext4", "-b", "4096", "-F", "-L", f"lexplex{i}", str(nd / "disk.img")])
+            new_disk(i)
         hostfwd = "".join(f",hostfwd=tcp:127.0.0.1:{hp}-{GATE63_IPS[i]}:{gp}" for i in range(3) for gp, hp in fwd[i].items())
         gateway = subprocess.Popen(
             [e2e.QEMU, "-machine", "none", "-nodefaults", "-display", "none", "-monitor", "none", "-serial", "none",
@@ -5055,7 +5086,8 @@ def run_gate_63(tmpdir: Path, kbuild: Path) -> None:
             if agent(i, "pid") in (0, pid):
                 raise RuntimeError(f"node {i}: the process was not restarted")
         clean("kills")
-        print("  [Gate 63] killed the sealing process 4 times: restarted, no connection broke")
+        print(f"  [Gate 63] killed the sealing process 4 times: restarted, no connection broke; "
+              f"longest pause so far {max(r['gap'] for r in intact('kills'))} ms")
 
         # 5. No new keys can be had and a process dies: traffic stops, nothing in clear,
         #    and 20 s later it all comes back.
@@ -5117,6 +5149,42 @@ def run_gate_63(tmpdir: Path, kbuild: Path) -> None:
         moving("after the reboot")
         clean("reboot")
         print("  [Gate 63] a rebooted node is sealed again; nothing in clear")
+
+        # 8. A node that has lost its state and gets no Raft has no list of nodes to seal
+        #    with. The leader pushes routes to it all the same: it must not use them.
+        app("stop")
+        halt(2)
+        new_disk(2)
+        sw.no_raft = sw.listless = mac_str_to_bytes(NODE_MACS[2])
+        boot(2)
+        time.sleep(3)
+        root = gate / "rootfs" / "late"
+        (root / "bin").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(tools["gate63_app"], root / "bin" / "app")
+        y = gate / "late.yaml"
+        y.write_text(f"team: dev\nservice: late\nrootfs: {root}\nentry: /bin/app\ntarget_node: 1\nreplicas: 1\n"
+                     "port: 8080\ntarget_port: 18085\nmemory: 32M\nexpose_ingress: true\n")
+        until("deploying late", 30, lambda: ctl("up", "-f", str(y)))
+
+        def late_via_node2() -> int:
+            url = f"http://127.0.0.1:{fwd[2][9443]}/ingress/dev/late/ready"
+            try:
+                with urllib.request.urlopen(url, timeout=10) as r:
+                    return r.status
+            except urllib.error.HTTPError as e:
+                return e.code
+
+        got = until("node 2 knows the service", 20, lambda: (c := late_via_node2()) != 404 and c)
+        got = [got, late_via_node2()]
+        clean("no list yet")
+        if 200 in got:
+            raise RuntimeError(f"a node with no list relayed to another: {got}")
+        sw.no_raft = None
+        until("node 2 has caught up", 30, lambda: late_via_node2() == 200)
+        sw.listless = None
+        clean("caught up")
+        print(f"  [Gate 63] a node with no state and no Raft used no route pushed to it (HTTP {got}); "
+              "once caught up it did, sealed")
         for i in range(3):
             log = (gate / f"node{i}" / "console.log").read_text(errors="replace")
             for bad in ("kernel panic", "KERNEL PANIC", "panicked at"):

@@ -55,6 +55,13 @@ class L2VirtualSwitch:
         self.lexwire_stale_nacks = 0
         self.dropped_partition = 0
         self.syslog_udp_5140: list[str] = []
+        # Traffic between nodes that is sealed (docs/LEXNET_MESH.md) is LexWire packets of
+        # type 2. Once a node has sent one to another, nothing of a service's goes there in
+        # clear, syslog included.
+        self.lexwire_sealed = 0
+        self.lexwire_clear_sealed = 0           # in clear where the sender has sealed before
+        self._sealed_ways: set[tuple[bytes, bytes]] = set()     # (source MAC, destination)
+        self.syslog_clear_sealed: list[str] = []
 
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
@@ -118,12 +125,19 @@ class L2VirtualSwitch:
                             msg = frame[u_off:u_end].decode("utf-8", errors="replace")
                             with self._lock:
                                 self.syslog_udp_5140.append(msg)
+                                if (frame[6:12], frame[0:6]) in self._sealed_ways:
+                                    self.syslog_clear_sealed.append(msg)
                     elif sport == 9445 and dport == 9445 and len(frame) >= 14 + ihl + 8 + 16:
                         self.lexwire_udp_9445 += 1
                         lw_off = 14 + ihl + 8
                         magic, lw_flags, lw_qos, _enc, _rsv, _svc, _gen = struct.unpack_from(">HBBHHII", frame, lw_off)
                         if magic == 0x4C58:
                             self.lexwire_magic_ok += 1
+                            if lw_flags == 0x02:
+                                self.lexwire_sealed += 1
+                                self._sealed_ways.add((frame[6:12], frame[0:6]))
+                            elif (frame[6:12], frame[0:6]) in self._sealed_ways:
+                                self.lexwire_clear_sealed += 1
                             if lw_flags == 0x80:
                                 self.lexwire_stale_nacks += 1
                             elif lw_flags == 0x01 and len(frame) >= lw_off + 16 + 20:

@@ -348,12 +348,11 @@ round-trip benchmark before and after S1, S2 and S4.
 
 ## 6. Later phases
 
-- **Phase 2, mesh.** Derive per-peer data keys from the existing Raft
-  ML-KEM/X25519 handshake. Seal frames in a Ring-3 process between the kernel and
-  the NIC, with the LexWire header as associated data and a replay window. This
-  closes D10 and makes the source slot trustworthy. The sealing code takes frames
-  and time as arguments, so the simulator can run it with forged, altered and
-  replayed frames.
+- **Phase 2, mesh. Built on `feat/lexnet` (M2 to M5)**: design and measurements in
+  [LEXNET_MESH.md](LEXNET_MESH.md). A Ring-3 process seals what goes between nodes,
+  the LexWire header inside, with a replay window; keys are changed in sessions of
+  their own that use Raft's handshake, and the list of sealed nodes is in Raft. This
+  closes D10 and makes the source slot trustworthy.
 - **Phase 3, pacing.** First send `LatencySla` traffic on the unused second TX
   queue and measure. Add departure times for `BatchBg` only if that is not enough;
   the network tick is 1 ms, so finer pacing needs the deadline timer.
