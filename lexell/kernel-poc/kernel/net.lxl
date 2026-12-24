@@ -181,6 +181,7 @@ pub fn seqGeq(a: u32, b: u32): bool {
 }
 
 pub const SOCK_EXT_PER_CHUNK: int = 32
+pub const SOCK_LW_PER_CHUNK: int  = 128
 pub const VIP_MAX_ENTRIES: int = 1024
 pub const VIP_HASH_SLOTS: int  = 2048
 pub const VIP_HASH_MASK: u32   = 2047
@@ -226,6 +227,10 @@ pub type SockLw = extern value record {
     pub lwServiceId: u32
     pub lwGen: u32
     pub logicalIp: u32
+    pub netNs: u32          // 0 = system/host; non-zero = private loopback namespace for SVC_ISO_NET
+    pub ownerSvcSlot: u16   // reserved for S5 dense service slot
+    pub padLw: u16
+    pub padLw2: u32
 }
 
 pub type TcpSocket = value record {
@@ -975,10 +980,28 @@ pub fn (net: mut &CoreNet) setSockV6Only(sockIdx: int, on: bool) {
     }
 }
 
+pub fn (net: mut &CoreNet) reclaimSockLw(pool: mut &pmm.FramePool, pm: arch.PhysMapper) {
+    if net.sockLwPhys == 0 {
+        return
+    }
+    let dir = pm.sliceMut[u64](net.sockLwPhys, 512)
+    for ch in 0..512 {
+        if dir[ch] != 0 {
+            pool.freeFrame(pm, dir[ch])
+            dir[ch] = 0
+        }
+    }
+    pool.freeFrame(pm, net.sockLwPhys)
+    net.sockLwPhys = 0
+}
+
 pub fn (net: mut &CoreNet) reclaimDynamicSockets(pool: mut &pmm.FramePool, pm: arch.PhysMapper) {
     if net.activeCount != 0 { return }
     if net.sockExtDirPhys != 0 {
         net.reclaimSockExt(pool, pm)
+    }
+    if net.sockLwPhys != 0 {
+        net.reclaimSockLw(pool, pm)
     }
     if net.extraSockDirPhys == 0 { return }
     let dir = pm.sliceMut[u64](net.extraSockDirPhys, 256)
@@ -1680,44 +1703,119 @@ fn (net: mut &CoreNet) freeSocketSlot(
         net.freeHead = u16(sockIdx)
         net.freeTail = u16(sockIdx)
     }
-    net.clearSockLw(pm, sockIdx)
+    if net.sockLwPhys != 0 {
+        net.clearSockLwAll(pm, sockIdx)
+    }
     if (net.sockExtActiveCount == 0 || net.activeCount == 0) && net.sockExtDirPhys != 0 {
         net.reclaimSockExt(pool, pm)
     }
-    if net.activeCount == 0 && net.extraSockDirPhys != 0 {
+    if net.activeCount == 0 && (net.extraSockDirPhys != 0 || net.sockLwPhys != 0) {
         net.reclaimDynamicSockets(pool, pm)
     }
 }
 
 pub fn emptyLw(): SockLw {
-    return SockLw{ lwEnabled: 0, lwStale: 0, lwQos: 0, ownerTcb: 0, lwEnclaveId: 0, logicalPort: 0, lwServiceId: 0, lwGen: 0, logicalIp: 0 }
+    return SockLw{
+        lwEnabled: 0, lwStale: 0, lwQos: 0, ownerTcb: 0, lwEnclaveId: 0, logicalPort: 0,
+        lwServiceId: 0, lwGen: 0, logicalIp: 0, netNs: 0, ownerSvcSlot: 0, padLw: 0, padLw2: 0
+    }
 }
 
 pub fn (net: &CoreNet) getSockLw(pm: arch.PhysMapper, sIdx: int): SockLw {
-    if net.sockLwPhys == 0 || sIdx < 0 || sIdx >= MAX_SOCKETS { return emptyLw() }
-    return pm.sliceMut[SockLw](net.sockLwPhys, MAX_SOCKETS)[sIdx]
+    let _u = pm
+    if net.sockLwPhys == 0 || sIdx < 0 || sIdx >= net.sockLoopEnd() { return emptyLw() }
+    let ch = sIdx >> 7
+    if ch >= 512 { return emptyLw() }
+    let dir = arch.virtSliceMut[u64](net.hhdmBase + net.sockLwPhys, 512)
+    if dir[ch] == 0 { return emptyLw() }
+    return arch.virtSliceMut[SockLw](net.hhdmBase + dir[ch], SOCK_LW_PER_CHUNK)[sIdx & 127]
+}
+
+pub fn (net: &CoreNet) getSockNetNs(sIdx: int): u32 {
+    if net.sockLwPhys == 0 || sIdx < 0 || sIdx >= net.sockLoopEnd() { return u32(0) }
+    let ch = sIdx >> 7
+    if ch >= 512 { return u32(0) }
+    let dir = arch.virtSliceMut[u64](net.hhdmBase + net.sockLwPhys, 512)
+    if dir[ch] == 0 { return u32(0) }
+    let sl = arch.virtSliceMut[SockLw](net.hhdmBase + dir[ch], SOCK_LW_PER_CHUNK)
+    return sl[sIdx & 127].netNs
 }
 
 pub fn (net: mut &CoreNet) setSockLw(pool: mut &pmm.FramePool, pm: arch.PhysMapper, sIdx: int, lw: SockLw): bool {
-    if sIdx < 0 || sIdx >= MAX_SOCKETS { return false }
+    if sIdx < 0 || sIdx >= net.sockLoopEnd() { return false }
+    let ch = sIdx >> 7
+    if ch >= 512 { return false }
     if net.sockLwPhys == 0 {
-        match pool.allocOrder(pm, 2) {
-            Some(p) {
-                let w = pm.sliceMut[u64](p, 2048)
-                for i in 0..2048 { w[i] = 0 }
-                net.sockLwPhys = p
-            }
+        match pool.allocZeroed(pm) {
+            Some(p) { net.sockLwPhys = p }
             None    { return false }
         }
     }
-    pm.sliceMut[SockLw](net.sockLwPhys, MAX_SOCKETS)[sIdx] = lw
+    let dir = pm.sliceMut[u64](net.sockLwPhys, 512)
+    if dir[ch] == 0 {
+        match pool.allocZeroed(pm) {
+            Some(p) { dir[ch] = p }
+            None    { return false }
+        }
+    }
+    let sl = pm.sliceMut[SockLw](dir[ch], SOCK_LW_PER_CHUNK)
+    sl[sIdx & 127] = lw
     return true
 }
 
-pub fn (net: &CoreNet) clearSockLw(pm: arch.PhysMapper, sIdx: int) {
-    if net.sockLwPhys != 0 && sIdx >= 0 && sIdx < MAX_SOCKETS {
-        pm.sliceMut[SockLw](net.sockLwPhys, MAX_SOCKETS)[sIdx] = emptyLw()
+pub fn (net: mut &CoreNet) setSockNetNs(pool: mut &pmm.FramePool, pm: arch.PhysMapper, sIdx: int, ns: u32): bool {
+    if ns == 0 && net.sockLwPhys == 0 { return true }
+    if sIdx < 0 || sIdx >= net.sockLoopEnd() { return false }
+    let ch = sIdx >> 7
+    if ch >= 512 { return false }
+    if net.sockLwPhys == 0 {
+        match pool.allocZeroed(pm) {
+            Some(p) { net.sockLwPhys = p }
+            None    { return false }
+        }
     }
+    let dir = pm.sliceMut[u64](net.sockLwPhys, 512)
+    if dir[ch] == 0 {
+        if ns == 0 { return true }
+        match pool.allocZeroed(pm) {
+            Some(p) { dir[ch] = p }
+            None    { return false }
+        }
+    }
+    let sl = pm.sliceMut[SockLw](dir[ch], SOCK_LW_PER_CHUNK)
+    sl[sIdx & 127].netNs = ns
+    return true
+}
+
+pub fn (net: &CoreNet) clearSockLwAll(pm: arch.PhysMapper, sIdx: int) {
+    let _u = pm
+    if net.sockLwPhys == 0 || sIdx < 0 || sIdx >= net.sockLoopEnd() { return }
+    let ch = sIdx >> 7
+    if ch >= 512 { return }
+    let dir = arch.virtSliceMut[u64](net.hhdmBase + net.sockLwPhys, 512)
+    if dir[ch] == 0 { return }
+    let sl = arch.virtSliceMut[SockLw](net.hhdmBase + dir[ch], SOCK_LW_PER_CHUNK)
+    sl[sIdx & 127] = emptyLw()
+}
+
+pub fn (net: &CoreNet) clearSockLwProto(pm: arch.PhysMapper, sIdx: int) {
+    let _u = pm
+    if net.sockLwPhys == 0 || sIdx < 0 || sIdx >= net.sockLoopEnd() { return }
+    let ch = sIdx >> 7
+    if ch >= 512 { return }
+    let dir = arch.virtSliceMut[u64](net.hhdmBase + net.sockLwPhys, 512)
+    if dir[ch] == 0 { return }
+    let sl = arch.virtSliceMut[SockLw](net.hhdmBase + dir[ch], SOCK_LW_PER_CHUNK)
+    let cur = sl[sIdx & 127]
+    sl[sIdx & 127] = SockLw{
+        lwEnabled: 0, lwStale: 0, lwQos: 0, ownerTcb: 0, lwEnclaveId: 0, logicalPort: 0,
+        lwServiceId: 0, lwGen: 0, logicalIp: 0, netNs: cur.netNs, ownerSvcSlot: cur.ownerSvcSlot,
+        padLw: 0, padLw2: 0
+    }
+}
+
+pub fn (net: &CoreNet) clearSockLw(pm: arch.PhysMapper, sIdx: int) {
+    net.clearSockLwProto(pm, sIdx)
 }
 
 pub fn (net: &CoreNet) isLwEnabled(pm: arch.PhysMapper, sIdx: int): bool {
@@ -1730,7 +1828,7 @@ pub fn (net: &CoreNet) isSockStale(pm: arch.PhysMapper, sIdx: int): bool {
 
 pub fn (net: mut &CoreNet) freeVipAndLwTables(pool: mut &pmm.FramePool, pm: arch.PhysMapper) {
     if net.vipTablePhys != 0 { pool.freeOrder(pm, net.vipTablePhys, 5); net.vipTablePhys = 0 }
-    if net.sockLwPhys != 0   { pool.freeOrder(pm, net.sockLwPhys, 2);   net.sockLwPhys = 0 }
+    net.reclaimSockLw(pool, pm)
     net.vipCount = 0
 }
 
@@ -3345,43 +3443,111 @@ fn (net: mut &CoreNet) flushPendingSyn6(pm: arch.PhysMapper, resolvedHop: Ipv6Ad
     }
 }
 
-fn (net: &CoreNet) matchListenV4(dstIp: u32, dstPort: u16): int {
-    let sEnd = net.sockLoopEnd()
-    var v6Wild: int = -1
-    var v4Wild: int = -1
-    for i in 0..sEnd {
-        let ls = net.sockPtrRo(i)[0]
-        if ls.state != SOCK_LISTEN || ls.sockKind != SOCK_KIND_TCP || ls.localPort != dstPort {
-            continue
-        }
-        if (ls.sockFlags & SOCK_F_IPV6) == 0 {
-            if ls.localIp == dstIp { return i }
-            if ls.localIp == 0 && v4Wild < 0 { v4Wild = i }
-        } else if (ls.sockFlags & SOCK_F_V6ONLY) == 0 && net.hasSockExt(i) {
-            let lip6 = net.sockExtPtrRo(i)[0].localIp6
-            if lip6.isV4Mapped() && lip6.toV4() == dstIp { return i }
-            if lip6.isUnspecified() && v6Wild < 0 { v6Wild = i }
-        }
+pub fn nsMatches(sockNs: u32, targetNs: int): bool {
+    if targetNs >= 0 {
+        return u64(sockNs) == u64(targetNs)
     }
-    if v4Wild >= 0 { return v4Wild }
-    return v6Wild
+    if targetNs == -1 {
+        return true
+    }
+    let vipSvcId = u32(-targetNs - 2)
+    return sockNs == vipSvcId || sockNs == 0
 }
 
-fn (net: &CoreNet) matchListenV6(dstIp6: Ipv6Addr, dstPort: u16): int {
+pub fn (net: &CoreNet) defaultLoopbackTargetNs(pm: arch.PhysMapper, sockIdx: int, isLocalGuestIp: bool): int {
+    let lw = net.getSockLw(pm, sockIdx)
+    if lw.lwEnabled != 0 {
+        return -int(lw.lwServiceId) - 2
+    }
+    if isLocalGuestIp {
+        if lw.netNs == 0 { return -1 }
+        return -int(lw.netNs) - 2
+    }
+    return int(lw.netNs)
+}
+
+fn (net: &CoreNet) matchListenV4(dstIp: u32, dstPort: u16, targetNs: int): int {
     let sEnd = net.sockLoopEnd()
-    var wildIdx: int = -1
+    let checkNs = !(targetNs == 0 && net.sockLwPhys == 0)
+    let preferExact = targetNs <= -2 && u32(-targetNs - 2) != 0
+    var v4Exact: int = -1
+    var v6Exact: int = -1
+    var v4Wild: int  = -1
+    var v6Wild: int  = -1
+    var fbV4Exact: int = -1
+    var fbV6Exact: int = -1
+    var fbV4Wild: int  = -1
+    var fbV6Wild: int  = -1
     for i in 0..sEnd {
-        let ls = net.sockPtrRo(i)[0]
-        if ls.state != SOCK_LISTEN || ls.sockKind != SOCK_KIND_TCP || ls.localPort != dstPort {
+        let p = net.sockPtrRo(i)
+        if p[0].localPort != dstPort || p[0].state != SOCK_LISTEN || p[0].sockKind != SOCK_KIND_TCP {
             continue
         }
-        if (ls.sockFlags & SOCK_F_IPV6) != 0 && net.hasSockExt(i) {
+        var lsNs: u32 = 0
+        if checkNs {
+            lsNs = net.getSockNetNs(i)
+            if !nsMatches(lsNs, targetNs) { continue }
+        }
+        let isFb = preferExact && lsNs == 0
+        let sFlags = p[0].sockFlags
+        if (sFlags & SOCK_F_IPV6) == 0 {
+            let lip = p[0].localIp
+            if lip == dstIp {
+                if !isFb { return i }
+                if fbV4Exact < 0 { fbV4Exact = i }
+            } else if lip == 0 {
+                if !isFb { if v4Wild < 0 { v4Wild = i } }
+                else if fbV4Wild < 0 { fbV4Wild = i }
+            }
+        } else if (sFlags & SOCK_F_V6ONLY) == 0 && net.hasSockExt(i) {
             let lip6 = net.sockExtPtrRo(i)[0].localIp6
-            if ipv6Eq(lip6, dstIp6) { return i }
-            if lip6.isUnspecified() && wildIdx < 0 { wildIdx = i }
+            if lip6.isV4Mapped() && lip6.toV4() == dstIp {
+                if !isFb { if v6Exact < 0 { v6Exact = i } }
+                else if fbV6Exact < 0 { fbV6Exact = i }
+            } else if lip6.isUnspecified() {
+                if !isFb { if v6Wild < 0 { v6Wild = i } }
+                else if fbV6Wild < 0 { fbV6Wild = i }
+            }
         }
     }
-    return wildIdx
+    if v4Exact >= 0 { return v4Exact }
+    if v6Exact >= 0 { return v6Exact }
+    if v4Wild >= 0 { return v4Wild }
+    if v6Wild >= 0 { return v6Wild }
+    if fbV4Exact >= 0 { return fbV4Exact }
+    if fbV6Exact >= 0 { return fbV6Exact }
+    if fbV4Wild >= 0 { return fbV4Wild }
+    return fbV6Wild
+}
+
+fn (net: &CoreNet) matchListenV6(dstIp6: Ipv6Addr, dstPort: u16, targetNs: int): int {
+    let sEnd = net.sockLoopEnd()
+    let preferExact = targetNs <= -2 && u32(-targetNs - 2) != 0
+    var wildIdx: int = -1
+    var fbExact: int = -1
+    var fbWild: int  = -1
+    for i in 0..sEnd {
+        let p = net.sockPtrRo(i)
+        if p[0].localPort != dstPort || p[0].state != SOCK_LISTEN || p[0].sockKind != SOCK_KIND_TCP {
+            continue
+        }
+        let lsNs = net.getSockNetNs(i)
+        if !nsMatches(lsNs, targetNs) { continue }
+        let isFb = preferExact && lsNs == 0
+        if (p[0].sockFlags & SOCK_F_IPV6) != 0 && net.hasSockExt(i) {
+            let lip6 = net.sockExtPtrRo(i)[0].localIp6
+            if ipv6Eq(lip6, dstIp6) {
+                if !isFb { return i }
+                if fbExact < 0 { fbExact = i }
+            } else if lip6.isUnspecified() {
+                if !isFb { if wildIdx < 0 { wildIdx = i } }
+                else if fbWild < 0 { fbWild = i }
+            }
+        }
+    }
+    if wildIdx >= 0 { return wildIdx }
+    if fbExact >= 0 { return fbExact }
+    return fbWild
 }
 
 pub fn (net: mut &CoreNet) tcpConnect(
@@ -3390,6 +3556,18 @@ pub fn (net: mut &CoreNet) tcpConnect(
     sockIdx: int,
     dstIp: u32,
     dstPort: u16
+): i32 {
+    let isG = dstIp != LOOPBACK_IP && net.guestIp != 0 && dstIp == net.guestIp
+    return net.tcpConnectNs(pool, pm, sockIdx, dstIp, dstPort, net.defaultLoopbackTargetNs(pm, sockIdx, isG))
+}
+
+pub fn (net: mut &CoreNet) tcpConnectNs(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    sockIdx: int,
+    dstIp: u32,
+    dstPort: u16,
+    targetNs: int
 ): i32 {
     let sEnd = net.sockLoopEnd()
     if sockIdx < 0 || sockIdx >= sEnd {
@@ -3428,7 +3606,7 @@ pub fn (net: mut &CoreNet) tcpConnect(
 
     // Loopback (127.0.0.1 or local guestIp)
     if dstIp == LOOPBACK_IP || (net.guestIp != 0 && dstIp == net.guestIp) {
-        let listenIdx = net.matchListenV4(dstIp, dstPort)
+        let listenIdx = net.matchListenV4(dstIp, dstPort, targetNs)
         if listenIdx < 0 {
             return -111 // -ECONNREFUSED
         }
@@ -3440,6 +3618,9 @@ pub fn (net: mut &CoreNet) tcpConnect(
         }
         if childIdx < 0 {
             return -11 // -EAGAIN
+        }
+        if net.sockLwPhys != 0 {
+            let _ln = net.setSockNetNs(pool, pm, childIdx, net.getSockNetNs(listenIdx))
         }
         let cliPort = net.sockPtrRo(sockIdx)[0].localPort
         let cliGen  = net.sockPtrRo(sockIdx)[0].ackTick
@@ -3533,6 +3714,24 @@ pub fn (net: mut &CoreNet) tcpConnect6(
     dstIp6: Ipv6Addr,
     dstPort: u16
 ): i32 {
+    var isG = false
+    if dstIp6.isV4Mapped() {
+        let d4 = dstIp6.toV4()
+        isG = d4 != LOOPBACK_IP && net.guestIp != 0 && d4 == net.guestIp
+    } else {
+        isG = !dstIp6.isLoopback() && net.isLocalIpv6(dstIp6)
+    }
+    return net.tcpConnect6Ns(pool, pm, sockIdx, dstIp6, dstPort, net.defaultLoopbackTargetNs(pm, sockIdx, isG))
+}
+
+pub fn (net: mut &CoreNet) tcpConnect6Ns(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    sockIdx: int,
+    dstIp6: Ipv6Addr,
+    dstPort: u16,
+    targetNs: int
+): i32 {
     let sEnd = net.sockLoopEnd()
     if sockIdx < 0 || sockIdx >= sEnd {
         return -9 // -EBADF
@@ -3552,7 +3751,7 @@ pub fn (net: mut &CoreNet) tcpConnect6(
         }
         let dstIp4 = dstIp6.toV4()
         net.sockPtr(sockIdx)[0].sockFlags = net.sockPtrRo(sockIdx)[0].sockFlags & ~SOCK_F_IPV6_WIRE
-        let rc = net.tcpConnect(pool, pm, sockIdx, dstIp4, dstPort)
+        let rc = net.tcpConnectNs(pool, pm, sockIdx, dstIp4, dstPort, targetNs)
         if rc >= 0 {
             let curLip = net.sockPtrRo(sockIdx)[0].localIp
             let ext = net.sockExtPtr(sockIdx)
@@ -3599,13 +3798,16 @@ pub fn (net: mut &CoreNet) tcpConnect6(
 
     // IPv6 loopback (::1 or local guestIp6 / linkLocalIp6)
     if dstIp6.isLoopback() || net.isLocalIpv6(dstIp6) {
-        let listenIdx = net.matchListenV6(dstIp6, dstPort)
+        let listenIdx = net.matchListenV6(dstIp6, dstPort, targetNs)
         if listenIdx < 0 {
             return -111 // -ECONNREFUSED
         }
         let childIdx = net.allocSocketV6(pool, pm, SOCK_KIND_TCP)
         if childIdx < 0 {
             return -11 // -EAGAIN
+        }
+        if net.sockLwPhys != 0 {
+            let _ln = net.setSockNetNs(pool, pm, childIdx, net.getSockNetNs(listenIdx))
         }
         let cliPort = net.sockPtrRo(sockIdx)[0].localPort
         let cliGen  = net.sockPtrRo(sockIdx)[0].ackTick
@@ -3873,50 +4075,95 @@ pub fn (net: &CoreNet) hasPendingAck(): bool {
     return false
 }
 
-fn (net: &CoreNet) matchUdpV4(dstIp: u32, dstPort: u16): int {
+fn (net: &CoreNet) matchUdpV4(dstIp: u32, dstPort: u16, targetNs: int): int {
     let sEnd = net.sockLoopEnd()
-    var v4Wild: int = -1
-    var v6Wild: int = -1
+    let checkNs = !(targetNs == 0 && net.sockLwPhys == 0)
+    let preferExact = targetNs <= -2 && u32(-targetNs - 2) != 0
+    var v4Exact: int = -1
+    var v6Exact: int = -1
+    var v4Wild: int  = -1
+    var v6Wild: int  = -1
+    var fbV4Exact: int = -1
+    var fbV6Exact: int = -1
+    var fbV4Wild: int  = -1
+    var fbV6Wild: int  = -1
     for i in 0..sEnd {
-        let ro = net.sockPtrRo(i)[0]
-        if ro.state == SOCK_FREE || ro.sockKind != SOCK_KIND_UDP || ro.localPort != dstPort {
+        let p = net.sockPtrRo(i)
+        if p[0].localPort != dstPort || p[0].state == SOCK_FREE || p[0].sockKind != SOCK_KIND_UDP {
             continue
         }
-        if (ro.sockFlags & SOCK_F_IPV6) == 0 {
-            if ro.localIp == dstIp { return i }
-            if ro.localIp == 0 && v4Wild < 0 { v4Wild = i }
-        } else if (ro.sockFlags & SOCK_F_V6ONLY) == 0 && net.hasSockExt(i) {
+        var roNs: u32 = 0
+        if checkNs {
+            roNs = net.getSockNetNs(i)
+            if !nsMatches(roNs, targetNs) { continue }
+        }
+        let isFb = preferExact && roNs == 0
+        let sFlags = p[0].sockFlags
+        if (sFlags & SOCK_F_IPV6) == 0 {
+            let lip = p[0].localIp
+            if lip == dstIp {
+                if !isFb { return i }
+                if fbV4Exact < 0 { fbV4Exact = i }
+            } else if lip == 0 {
+                if !isFb { if v4Wild < 0 { v4Wild = i } }
+                else if fbV4Wild < 0 { fbV4Wild = i }
+            }
+        } else if (sFlags & SOCK_F_V6ONLY) == 0 && net.hasSockExt(i) {
             let lip6 = net.sockExtPtrRo(i)[0].localIp6
-            if lip6.isV4Mapped() && lip6.toV4() == dstIp { return i }
-            if lip6.isUnspecified() && v6Wild < 0 { v6Wild = i }
+            if lip6.isV4Mapped() && lip6.toV4() == dstIp {
+                if !isFb { if v6Exact < 0 { v6Exact = i } }
+                else if fbV6Exact < 0 { fbV6Exact = i }
+            } else if lip6.isUnspecified() {
+                if !isFb { if v6Wild < 0 { v6Wild = i } }
+                else if fbV6Wild < 0 { fbV6Wild = i }
+            }
         }
     }
+    if v4Exact >= 0 { return v4Exact }
+    if v6Exact >= 0 { return v6Exact }
     if v4Wild >= 0 { return v4Wild }
-    return v6Wild
+    if v6Wild >= 0 { return v6Wild }
+    if fbV4Exact >= 0 { return fbV4Exact }
+    if fbV6Exact >= 0 { return fbV6Exact }
+    if fbV4Wild >= 0 { return fbV4Wild }
+    return fbV6Wild
 }
 
-fn (net: &CoreNet) matchUdpV6(dstIp6: Ipv6Addr, dstPort: u16): int {
+fn (net: &CoreNet) matchUdpV6(dstIp6: Ipv6Addr, dstPort: u16, targetNs: int): int {
     let sEnd = net.sockLoopEnd()
+    let preferExact = targetNs <= -2 && u32(-targetNs - 2) != 0
     var wildIdx: int = -1
+    var fbExact: int = -1
+    var fbWild: int  = -1
     for i in 0..sEnd {
-        let ro = net.sockPtrRo(i)[0]
-        if ro.state == SOCK_FREE || ro.sockKind != SOCK_KIND_UDP || ro.localPort != dstPort {
+        let p = net.sockPtrRo(i)
+        if p[0].localPort != dstPort || p[0].state == SOCK_FREE || p[0].sockKind != SOCK_KIND_UDP {
             continue
         }
-        if (ro.sockFlags & SOCK_F_IPV6) != 0 && net.hasSockExt(i) {
+        let roNs = net.getSockNetNs(i)
+        if !nsMatches(roNs, targetNs) { continue }
+        let isFb = preferExact && roNs == 0
+        if (p[0].sockFlags & SOCK_F_IPV6) != 0 && net.hasSockExt(i) {
             let lip6 = net.sockExtPtrRo(i)[0].localIp6
-            if ipv6Eq(lip6, dstIp6) { return i }
-            if lip6.isUnspecified() && wildIdx < 0 { wildIdx = i }
+            if ipv6Eq(lip6, dstIp6) {
+                if !isFb { return i }
+                if fbExact < 0 { fbExact = i }
+            } else if lip6.isUnspecified() {
+                if !isFb { if wildIdx < 0 { wildIdx = i } }
+                else if fbWild < 0 { fbWild = i }
+            }
         }
     }
-    return wildIdx
+    if wildIdx >= 0 { return wildIdx }
+    if fbExact >= 0 { return fbExact }
+    return fbWild
 }
 
 fn (net: mut &CoreNet) udpSendToLoopback(
-    pool: mut &pmm.FramePool, pm: arch.PhysMapper, data: &[byte], srcPort: u16, dstIp: u32, dstPort: u16
+    pool: mut &pmm.FramePool, pm: arch.PhysMapper, data: &[byte], srcPort: u16, dstIp: u32, dstPort: u16, targetNs: int
 ): i32 {
     let plen = len(data)
-    let dstIdx = net.matchUdpV4(dstIp, dstPort)
+    let dstIdx = net.matchUdpV4(dstIp, dstPort, targetNs)
     if dstIdx < 0 { return i32(plen) }
     let copyLen = if plen > SOCK_BUF_SIZE { SOCK_BUF_SIZE } else { plen }
     let rxP     = net.ensureRxBuf(pool, pm, dstIdx)
@@ -4010,6 +4257,19 @@ pub fn (net: mut &CoreNet) udpSendTo(
     dstIp: u32,
     dstPort: u16
 ): i32 {
+    let isG = dstIp != LOOPBACK_IP && net.guestIp != 0 && dstIp == net.guestIp
+    return net.udpSendToNs(pool, pm, sockIdx, data, dstIp, dstPort, net.defaultLoopbackTargetNs(pm, sockIdx, isG))
+}
+
+pub fn (net: mut &CoreNet) udpSendToNs(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    sockIdx: int,
+    data: &[byte],
+    dstIp: u32,
+    dstPort: u16,
+    targetNs: int
+): i32 {
     if sockIdx < 0 || sockIdx >= net.sockLoopEnd() {
         return -9 // -EBADF
     }
@@ -4027,7 +4287,7 @@ pub fn (net: mut &CoreNet) udpSendTo(
 
     // Loopback UDP
     if dstIp == LOOPBACK_IP || (net.guestIp != 0 && dstIp == net.guestIp) {
-        return net.udpSendToLoopback(pool, pm, data, srcPort, dstIp, dstPort)
+        return net.udpSendToLoopback(pool, pm, data, srcPort, dstIp, dstPort, targetNs)
     }
 
     // External UDP over virtio-net-pci
@@ -4086,10 +4346,10 @@ pub fn (net: mut &CoreNet) udpRecvFrom(
 }
 
 fn (net: mut &CoreNet) udpSendToLoopback6(
-    pool: mut &pmm.FramePool, pm: arch.PhysMapper, data: &[byte], srcPort: u16, dstIp6: Ipv6Addr, dstPort: u16
+    pool: mut &pmm.FramePool, pm: arch.PhysMapper, data: &[byte], srcPort: u16, dstIp6: Ipv6Addr, dstPort: u16, targetNs: int
 ): i32 {
     let plen = len(data)
-    let dstIdx = net.matchUdpV6(dstIp6, dstPort)
+    let dstIdx = net.matchUdpV6(dstIp6, dstPort, targetNs)
     if dstIdx < 0 { return i32(plen) }
     let copyLen = if plen > SOCK_BUF_SIZE { SOCK_BUF_SIZE } else { plen }
     let rxP     = net.ensureRxBuf(pool, pm, dstIdx)
@@ -4154,6 +4414,25 @@ pub fn (net: mut &CoreNet) udpSendTo6(
     dstIp6: Ipv6Addr,
     dstPort: u16
 ): i32 {
+    var isG = false
+    if dstIp6.isV4Mapped() {
+        let d4 = dstIp6.toV4()
+        isG = d4 != LOOPBACK_IP && net.guestIp != 0 && d4 == net.guestIp
+    } else {
+        isG = !dstIp6.isLoopback() && net.isLocalIpv6(dstIp6)
+    }
+    return net.udpSendTo6Ns(pool, pm, sockIdx, data, dstIp6, dstPort, net.defaultLoopbackTargetNs(pm, sockIdx, isG))
+}
+
+pub fn (net: mut &CoreNet) udpSendTo6Ns(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    sockIdx: int,
+    data: &[byte],
+    dstIp6: Ipv6Addr,
+    dstPort: u16,
+    targetNs: int
+): i32 {
     if sockIdx < 0 || sockIdx >= net.sockLoopEnd() {
         return -9 // -EBADF
     }
@@ -4171,7 +4450,7 @@ pub fn (net: mut &CoreNet) udpSendTo6(
         if (ro.sockFlags & SOCK_F_V6ONLY) != 0 {
             return -101 // -ENETUNREACH
         }
-        return net.udpSendTo(pool, pm, sockIdx, data, dstIp6.toV4(), dstPort)
+        return net.udpSendToNs(pool, pm, sockIdx, data, dstIp6.toV4(), dstPort, targetNs)
     }
     var srcPort = ro.localPort
     if srcPort == 0 {
@@ -4181,7 +4460,7 @@ pub fn (net: mut &CoreNet) udpSendTo6(
 
     // Loopback IPv6 UDP
     if dstIp6.isLoopback() || net.isLocalIpv6(dstIp6) {
-        return net.udpSendToLoopback6(pool, pm, data, srcPort, dstIp6, dstPort)
+        return net.udpSendToLoopback6(pool, pm, data, srcPort, dstIp6, dstPort, targetNs)
     }
 
     // External IPv6 UDP
@@ -5318,7 +5597,7 @@ fn (net: mut &CoreNet) handleSynCookieAck4(
     srcIp: u32, tcpOff: int, srcPort: u16, dstPort: u16,
     seq: u32, ack: u32
 ): int {
-    let listenIdx = net.matchListenV4(net.guestIp, dstPort)
+    let listenIdx = net.matchListenV4(net.guestIp, dstPort, -1)
     if listenIdx < 0 { return -1 }
     if net.getSockLw(pm, listenIdx).lwEnabled != 0 { return -2 }
     var peerMss: u16 = 0
@@ -5351,7 +5630,8 @@ fn (net: mut &CoreNet) handleSynCookieAck4(
         chExt[0].extFlags    = EXT_F_SYN_COOKIE
     }
     net.initCubicState(childIdx, false)
-    net.clearSockLw(pm, childIdx)
+    net.clearSockLwAll(pm, childIdx)
+    let _lnAck4 = net.setSockNetNs(pool, pm, childIdx, net.getSockNetNs(listenIdx))
     if true {
         let ch = net.sockPtr(childIdx)
         ch[0].state        = SOCK_ESTABLISHED
@@ -5383,7 +5663,7 @@ fn (net: mut &CoreNet) handleSynCookieAck6(
     srcIp6: Ipv6Addr, dstIp6: Ipv6Addr, tcpOff: int, srcPort: u16, dstPort: u16,
     seq: u32, ack: u32
 ): int {
-    let listenIdx = net.matchListenV6(dstIp6, dstPort)
+    let listenIdx = net.matchListenV6(dstIp6, dstPort, -1)
     if listenIdx < 0 { return -1 }
     var peerMss: u16 = 0
     if !net.verifySynCookie6(srcIp6, dstIp6, srcPort, dstPort, seq -% 1, ack -% 1, mut &peerMss) {
@@ -5391,6 +5671,7 @@ fn (net: mut &CoreNet) handleSynCookieAck6(
     }
     let childIdx = net.allocSocketV6(pool, pm, SOCK_KIND_TCP)
     if childIdx < 0 { return -2 }
+    let _lnAck6 = net.setSockNetNs(pool, pm, childIdx, net.getSockNetNs(listenIdx))
     let lNoDelay = (net.sockPtrRo(listenIdx)[0].sockFlags & SOCK_F_NODELAY) != 0
     net.inheritListenBufOrders(pool, pm, listenIdx, childIdx)
     if true {
@@ -5434,7 +5715,7 @@ fn (net: mut &CoreNet) handleTcpSyn(
     fromLw: bool, lwSvcId: u32, lwGen: u32, lwQos: byte, lwEncId: u16
 ) {
     if (flags & TCP_SYN) != 0 && (flags & TCP_ACK) == 0 {
-        let listenIdx = net.matchListenV4(net.guestIp, dstPort)
+        let listenIdx = net.matchListenV4(net.guestIp, dstPort, -1)
         if listenIdx < 0 {
             if fromLw {
                 net.sendLwStaleNack(pm, srcIp, &frame[6..12], lwSvcId, lwGen, srcPort, dstPort)
@@ -5488,13 +5769,14 @@ fn (net: mut &CoreNet) handleTcpSyn(
             chExt[0].localIp6     = ipv6FromV4(gIp4)
             chExt[0].remoteIp6    = ipv6FromV4(srcIp)
         }
-        net.clearSockLw(pm, childIdx)
+        net.clearSockLwAll(pm, childIdx)
         if lLw.lwEnabled != 0 {
             var childLw = lLw
             childLw.lwQos = lwQos
             childLw.lwEnclaveId = lwEncId
             let _ = net.setSockLw(pool, pm, childIdx, childLw)
         } else {
+            let _lnSyn4 = net.setSockNetNs(pool, pm, childIdx, lLw.netNs)
             net.inheritListenBufOrders(pool, pm, listenIdx, childIdx)
             net.applySynOptsToChild(pool, pm, childIdx, opts, false, seq +% 1)
         }
@@ -6054,7 +6336,7 @@ fn (net: mut &CoreNet) handleUdp(pool: mut &pmm.FramePool, pm: arch.PhysMapper, 
     let payloadLen = uLen - 8
     let payloadOff = udpOff + 8
 
-    let dstIdx = net.matchUdpV4(net.guestIp, dstPort)
+    let dstIdx = net.matchUdpV4(net.guestIp, dstPort, -1)
     if dstIdx < 0 {
         return
     }
@@ -6317,7 +6599,7 @@ fn (net: mut &CoreNet) handleTcpSyn6(
     srcPort: u16, dstPort: u16, seq: u32, flags: byte
 ) {
     let bareSyn = (flags & (TCP_SYN | TCP_ACK)) == TCP_SYN
-    let listenIdx = if bareSyn { net.matchListenV6(dstIp6, dstPort) } else { -1 }
+    let listenIdx = if bareSyn { net.matchListenV6(dstIp6, dstPort, -1) } else { -1 }
     if listenIdx < 0 {
         net.sendReset(pm, frame, tcpOff)
         return
@@ -6339,6 +6621,7 @@ fn (net: mut &CoreNet) handleTcpSyn6(
         net.sendStatelessSynAck6(pm, &frame[6..12], dstIp6, srcIp6, dstPort, srcPort, cookie, seq +% 1, u16(65535))
         return
     }
+    let _lnSyn6 = net.setSockNetNs(pool, pm, childIdx, net.getSockNetNs(listenIdx))
     let isn = net.nextTcpIsn()
     let now = net.tick
     let lNoDelay = (net.sockPtrRo(listenIdx)[0].sockFlags & SOCK_F_NODELAY) != 0
@@ -6519,7 +6802,7 @@ fn (net: mut &CoreNet) handleUdp6(
     let payloadLen = uLen - 8
     let payloadOff = udpOff + 8
 
-    let dstIdx = net.matchUdpV6(dstIp6, dstPort)
+    let dstIdx = net.matchUdpV6(dstIp6, dstPort, -1)
     if dstIdx < 0 { return }
     let copyLen = if payloadLen > SOCK_BUF_SIZE { SOCK_BUF_SIZE } else { payloadLen }
     let rxP     = net.ensureRxBuf(pool, pm, dstIdx)

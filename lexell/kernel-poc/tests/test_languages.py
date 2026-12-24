@@ -390,6 +390,17 @@ int main(void) {
     pid_t db_pid = fork();
     if (db_pid < 0) return 3;
     if (db_pid == 0) {
+        struct lexell_svc_ctx_ext db_ext;
+        memset(&db_ext, 0, sizeof(db_ext));
+        db_ext.service_id = 6401;
+        db_ext.service_gen = 1;
+        db_ext.max_tasks = 64;
+        db_ext.isolation_flags = SVC_ISO_NET;
+        db_ext.team_id = 1;
+        if (syscall(SYS_LEXELL_SET_SERVICE_CTX, SVC_CTX_EXT_MAGIC, &db_ext, sizeof(db_ext), 0, 0) != 0) {
+            fprintf(stderr, "[gate64] SYS_LEXELL_SET_SERVICE_CTX(lexdb) failed errno=%d\n", errno);
+            _exit(125);
+        }
         char *const argv[] = { "/bin/lexdb", "/mnt/db", "127.0.0.1:5432", NULL };
         execve("/bin/lexdb", argv, LEXDB_ENVP);
         fprintf(stderr, "[gate64] execve /bin/lexdb failed errno=%d\n", errno);
@@ -409,11 +420,11 @@ int main(void) {
         _exit(127);
     }
 
-    printf("[gate64 @ core 0] launching ServiceCtx(6402, uid=1001, chroot=/mnt/svc_rust) /bin/rust_tokio_srv --client\n");
+    printf("[gate64 @ core 0] launching ServiceCtx(6401, uid=1001, chroot=/mnt/svc_rust) /bin/rust_tokio_srv --client\n");
     pid_t cli_pid = fork();
     if (cli_pid < 0) return 5;
     if (cli_pid == 0) {
-        if (apply_svc_ctx(6402, 1001, 2, 0, 0, "/mnt/svc_rust") != 0) _exit(125);
+        if (apply_svc_ctx(6401, 1001, 1, 0, 0, "/mnt/svc_rust") != 0) _exit(125);
         char *const argv[] = { "/bin/rust_tokio_srv", "--client", NULL };
         execve("/bin/rust_tokio_srv", argv, RUST_ENVP);
         fprintf(stderr, "[gate64] execve /bin/rust_tokio_srv --client failed errno=%d\n", errno);
@@ -718,11 +729,11 @@ int main(void) {
         _exit(127);
     }
 
-    printf("[gate65a @ core 0] launching ServiceCtx(6502, uid=1001, chroot=/mnt/svc_ruby) /usr/bin/ruby --yjit --client\n");
+    printf("[gate65a @ core 0] launching ServiceCtx(6501, uid=1001, chroot=/mnt/svc_ruby) /usr/bin/ruby --yjit --client\n");
     pid_t cli_pid = fork();
     if (cli_pid < 0) return 3;
     if (cli_pid == 0) {
-        if (apply_svc_ctx(6502, 1001, 2, 0, 0, "/mnt/svc_ruby") != 0) _exit(125);
+        if (apply_svc_ctx(6501, 1001, 1, 0, 0, "/mnt/svc_ruby") != 0) _exit(125);
         char *const argv[] = {
             "/usr/bin/ruby", "--yjit", "--yjit-call-threshold=5", "--yjit-stats=quiet", "/app/app.rb", "--client", NULL
         };
@@ -1195,11 +1206,11 @@ int main(void) {
         _exit(127);
     }
 
-    printf("[gate65b @ core 0] launching ServiceCtx(6512, uid=1001, chroot=/mnt/svc_py314) /usr/bin/python3 /app/app.py --client\n");
+    printf("[gate65b @ core 0] launching ServiceCtx(6511, uid=1001, chroot=/mnt/svc_py314) /usr/bin/python3 /app/app.py --client\n");
     pid_t cli_pid = fork();
     if (cli_pid < 0) return 3;
     if (cli_pid == 0) {
-        if (apply_svc_ctx(6512, 1001, 2, 0, 0, "/mnt/svc_py314") != 0) _exit(125);
+        if (apply_svc_ctx(6511, 1001, 1, 0, 0, "/mnt/svc_py314") != 0) _exit(125);
         char *const argv[] = { "/usr/bin/python3", "-u", "/app/app.py", "--client", NULL };
         execve("/usr/bin/python3", argv, PY_ENVP);
         fprintf(stderr, "[gate65b] execve /usr/bin/python3 --client failed errno=%d\n", errno);
@@ -1499,7 +1510,7 @@ int main(void) {
     pid_t ruby_cli = fork();
     if (ruby_cli < 0) { kill(ruby_srv, SIGKILL); kill(py_srv, SIGKILL); return 5; }
     if (ruby_cli == 0) {
-        if (apply_svc_ctx(6502, 1001, 3, 0, 0, "/mnt/svc_ruby") != 0) _exit(125);
+        if (apply_svc_ctx(6501, 1001, 1, 0, 0, "/mnt/svc_ruby") != 0) _exit(125);
         char *const argv[] = {
             "/usr/bin/ruby", "--yjit", "--yjit-call-threshold=5", "--yjit-stats=quiet", "/app/app.rb", "--client", NULL
         };
@@ -1510,7 +1521,7 @@ int main(void) {
     pid_t py_cli = fork();
     if (py_cli < 0) { kill(ruby_srv, SIGKILL); kill(py_srv, SIGKILL); kill(ruby_cli, SIGKILL); return 6; }
     if (py_cli == 0) {
-        if (apply_svc_ctx(6512, 1003, 4, 0, 0, "/mnt/svc_py314") != 0) _exit(125);
+        if (apply_svc_ctx(6511, 1003, 2, 0, 0, "/mnt/svc_py314") != 0) _exit(125);
         char *const argv[] = { "/usr/bin/python3", "-u", "/app/app.py", "--client", NULL };
         execve("/usr/bin/python3", argv, PY_ENVP);
         _exit(127);
@@ -1811,6 +1822,17 @@ int main(void) {
     pid_t db_pid = fork();
     if (db_pid < 0) return 3;
     if (db_pid == 0) {
+        struct lexell_svc_ctx_ext db_ext;
+        memset(&db_ext, 0, sizeof(db_ext));
+        db_ext.service_id = 6601;
+        db_ext.service_gen = 1;
+        db_ext.max_tasks = 64;
+        db_ext.isolation_flags = SVC_ISO_NET;
+        db_ext.team_id = 1;
+        if (syscall(SYS_LEXELL_SET_SERVICE_CTX, SVC_CTX_EXT_MAGIC, &db_ext, sizeof(db_ext), 0, 0) != 0) {
+            fprintf(stderr, "[gate66] SYS_LEXELL_SET_SERVICE_CTX(lexdb) failed errno=%d\n", errno);
+            _exit(125);
+        }
         char *const argv[] = { "/bin/lexdb", "/mnt/db", "127.0.0.1:5432", NULL };
         execve("/bin/lexdb", argv, LEXDB_ENVP);
         fprintf(stderr, "[gate66] execve /bin/lexdb failed errno=%d\n", errno);
@@ -1832,11 +1854,11 @@ int main(void) {
         _exit(127);
     }
 
-    printf("[gate66 @ core 0] launching ServiceCtx(6602, uid=1001, mem=512MiB, chroot=/mnt/svc_java) java App --client\n");
+    printf("[gate66 @ core 0] launching ServiceCtx(6601, uid=1001, mem=512MiB, chroot=/mnt/svc_java) java App --client\n");
     pid_t cli_pid = fork();
     if (cli_pid < 0) return 5;
     if (cli_pid == 0) {
-        if (apply_svc_ctx(6602, 1001, 2, 0, 0, "/mnt/svc_java") != 0) _exit(125);
+        if (apply_svc_ctx(6601, 1001, 1, 0, 0, "/mnt/svc_java") != 0) _exit(125);
         char *const argv[] = {
             "/usr/lib/jvm/java-21-openjdk/bin/java", "-XX:+ErrorFileToStderr", "-XX:+UseG1GC", "-cp", "/app/app.jar", "App", "--client", NULL
         };
@@ -2267,11 +2289,11 @@ int main(void) {
         _exit(127);
     }
 
-    printf("[gate67 @ core 0] launching ServiceCtx(6702, uid=1001, mem=512MiB, chroot=/mnt/svc_dotnet) /app/dotnet10_kestrel_srv --client\n");
+    printf("[gate67 @ core 0] launching ServiceCtx(6701, uid=1001, mem=512MiB, chroot=/mnt/svc_dotnet) /app/dotnet10_kestrel_srv --client\n");
     pid_t cli_pid = fork();
     if (cli_pid < 0) { kill(srv_pid, SIGKILL); return 3; }
     if (cli_pid == 0) {
-        if (apply_svc_ctx(6702, 1001, 2, 0, 0, "/mnt/svc_dotnet") != 0) _exit(125);
+        if (apply_svc_ctx(6701, 1001, 1, 0, 0, "/mnt/svc_dotnet") != 0) _exit(125);
         char *const argv[] = { "/app/dotnet10_kestrel_srv", "--client", NULL };
         execve("/app/dotnet10_kestrel_srv", argv, DOTNET_ENVP);
         fprintf(stderr, "[gate67] execve /app/dotnet10_kestrel_srv --client failed errno=%d\n", errno);

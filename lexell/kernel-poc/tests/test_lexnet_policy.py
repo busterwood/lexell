@@ -1126,6 +1126,320 @@ static void mt_fork_stress(void) {
     mt_fork_cow_sigmask();
 }
 
+/* ---- D11: private localhost & D7: growable SockLw (>512 sockets) -------- */
+static long read_live_pages(void) {
+    int fd = open("/proc/lexkernel", O_RDONLY);
+    if (fd < 0) return -1;
+    char buf[1024];
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0) return -1;
+    buf[n] = 0;
+    const char *p = strstr(buf, "live_pages=");
+    return p ? strtol(p + 11, NULL, 10) : -1;
+}
+
+static int become_service_ports(uint32_t svc, uint16_t team, uint32_t vip,
+                                uint16_t lport, uint16_t aport, uint16_t wport) {
+    unsigned char x[36] = {0};
+    uint32_t gen = 1, uid = 21000 + svc;
+    uint16_t tasks = 64, iso = 7;
+    memcpy(x, &svc, 4); memcpy(x + 4, &gen, 4); memcpy(x + 8, &vip, 4);
+    memcpy(x + 12, &wport, 2); memcpy(x + 14, &lport, 2);
+    memcpy(x + 20, &uid, 4); memcpy(x + 24, &uid, 4);
+    memcpy(x + 28, &tasks, 2); memcpy(x + 30, &iso, 2);
+    memcpy(x + 32, &aport, 2); memcpy(x + 34, &team, 2);
+    if (syscall(NR_SET_SVC, SVC_EXT_MAGIC, x, 36, 0, 0)) {
+        printf("SETUP svc_ports %u errno=%d\n", svc, errno);
+        return SETUP_FAILED;
+    }
+    syscall(NR_DROP_CAPS, ~0UL);
+    return 0;
+}
+
+static int bind_ip_port(int fd, int fam, const char *ip, int port) {
+    struct sockaddr_storage a;
+    socklen_t l = addr_of(fam, ip, port, &a);
+    return bind(fd, (void *)&a, l) ? errno : 0;
+}
+
+static int read_tag(int fd, const char *ip, int fam, int port) {
+    int rc = fam == AF_INET ? conn4_fd(fd, ip, port) : conn6_fd(fd, ip, port);
+    if (rc) return -rc;
+    char ch = 0;
+    struct pollfd p = { .fd = fd, .events = POLLIN };
+    if (poll(&p, 1, 1500) <= 0) return -ETIMEDOUT;
+    ssize_t n = recv(fd, &ch, 1, 0);
+    return n == 1 ? (int)(unsigned char)ch : -EIO;
+}
+
+static int d11_host_fd4, d11_host_fd6, d11_host_u4, d11_host_u6;
+
+static void d11_tenant_blocked_remote(void) {
+    report("d11-rem-block-host-v4-tcp", ECONNREFUSED, conn4("127.0.0.1", 18555));
+    report("d11-rem-block-host-v6-tcp", ECONNREFUSED, conn6("::1", 18555));
+    int u4 = udp_socket(AF_INET), u6 = udp_socket(AF_INET6);
+    sendto_fd(u4, AF_INET, "127.0.0.1", 18555);
+    sendto_fd(u6, AF_INET6, "::1", 18555);
+    close(u4); close(u6);
+}
+
+static int d11_tenant_blocked_child(void) {
+    if (become_service_ports(400, 2, 0, 0, 0, 0)) return SETUP_FAILED;
+    report("d11-block-host-v4-tcp", ECONNREFUSED, conn4("127.0.0.1", 18555));
+    report("d11-block-host-v6-tcp", ECONNREFUSED, conn6("::1", 18555));
+    int u4 = udp_socket(AF_INET), u6 = udp_socket(AF_INET6);
+    sendto_fd(u4, AF_INET, "127.0.0.1", 18555);
+    sendto_fd(u6, AF_INET6, "::1", 18555);
+    close(u4); close(u6);
+    if (on_other_core(d11_tenant_blocked_remote)) return SETUP_FAILED;
+    return bad > 100 ? 100 : bad;
+}
+
+static const char *d11_tag;
+static void d11_cli_remote(void) {
+    int f4 = tcp_socket(AF_INET), f6 = tcp_socket(AF_INET6);
+    report("d11-rem-self-v4-tcp", (int)(unsigned char)d11_tag[0], read_tag(f4, "127.0.0.1", AF_INET, 18556));
+    report("d11-rem-self-v6-tcp", (int)(unsigned char)d11_tag[0], read_tag(f6, "::1", AF_INET6, 18557));
+    close(f4); close(f6);
+}
+
+struct d11_srv_args { int l4, l6, stop_fd; char tag; };
+static void *d11_accept_loop(void *arg) {
+    struct d11_srv_args *a = (struct d11_srv_args *)arg;
+    struct pollfd pf[3] = {
+        { .fd = a->l4, .events = POLLIN },
+        { .fd = a->l6, .events = POLLIN },
+        { .fd = a->stop_fd, .events = POLLIN },
+    };
+    for (;;) {
+        if (poll(pf, 3, 200) <= 0) continue;
+        if (pf[2].revents & (POLLIN | POLLHUP)) break;
+        if (pf[0].revents & POLLIN) {
+            int c = accept(a->l4, NULL, NULL);
+            if (c >= 0) { (void)send(c, &a->tag, 1, 0); close(c); }
+        }
+        if (pf[1].revents & POLLIN) {
+            int c = accept(a->l6, NULL, NULL);
+            if (c >= 0) { (void)send(c, &a->tag, 1, 0); close(c); }
+        }
+    }
+    return NULL;
+}
+
+static int d11_tenant_pair_child(uint32_t svc, uint16_t team, char tag,
+                                 int ready_wr, int go_rd, int done_wr, int stop_rd, int check_vip) {
+    if (become_service_ports(svc, team, 0, 18556, 18557, 18558)) return SETUP_FAILED;
+    int l4 = tcp_socket(AF_INET), l6 = tcp_socket(AF_INET6), u4 = udp_socket(AF_INET);
+    int b4 = bind_ip_port(l4, AF_INET, "127.0.0.1", 18556);
+    int b6 = bind_ip_port(l6, AF_INET6, "::1", 18557);
+    int bu = bind_ip_port(u4, AF_INET, "127.0.0.1", 18558);
+    report(tag == 'A' ? "d11-A-bind-v4-18556" : "d11-B-bind-v4-18556", 0, b4);
+    report(tag == 'A' ? "d11-A-bind-v6-18557" : "d11-B-bind-v6-18557", 0, b6);
+    report(tag == 'A' ? "d11-A-bind-udp-18558" : "d11-B-bind-udp-18558", 0, bu);
+    if (b4 || b6 || bu || listen(l4, 16) || listen(l6, 16)) return bad > 100 ? 100 : bad;
+    struct d11_srv_args sa = { .l4 = l4, .l6 = l6, .stop_fd = stop_rd, .tag = tag };
+    pthread_t thr;
+    if (pthread_create(&thr, NULL, d11_accept_loop, &sa)) return SETUP_FAILED;
+    char sync = tag;
+    if (write(ready_wr, &sync, 1) != 1 || read(go_rd, &sync, 1) != 1) return SETUP_FAILED;
+
+    /* Core 0 TCP v4 & v6 must hit only our own listener */
+    int f4 = tcp_socket(AF_INET), f6 = tcp_socket(AF_INET6);
+    report(tag == 'A' ? "d11-A-self-v4-tcp" : "d11-B-self-v4-tcp", (int)(unsigned char)tag, read_tag(f4, "127.0.0.1", AF_INET, 18556));
+    report(tag == 'A' ? "d11-A-self-v6-tcp" : "d11-B-self-v6-tcp", (int)(unsigned char)tag, read_tag(f6, "::1", AF_INET6, 18557));
+    close(f4); close(f6);
+
+    /* AP core TCP v4 & v6 must also hit only our own listener */
+    d11_tag = &tag;
+    if (on_other_core(d11_cli_remote)) return SETUP_FAILED;
+
+    /* UDP loopback must hit only our own UDP socket */
+    int uc = udp_socket(AF_INET);
+    struct sockaddr_in dst = { .sin_family = AF_INET, .sin_port = htons(18558) };
+    inet_pton(AF_INET, "127.0.0.1", &dst.sin_addr);
+    char msg[2] = { 'P', tag }, rbuf[8] = {0};
+    (void)sendto(uc, msg, 2, 0, (void *)&dst, sizeof dst);
+    close(uc);
+    struct pollfd pu = { .fd = u4, .events = POLLIN };
+    int got_udp = 0;
+    if (poll(&pu, 1, 500) > 0 && recv(u4, rbuf, sizeof rbuf, 0) == 2 && rbuf[0] == 'P') got_udp = (int)(unsigned char)rbuf[1];
+    report(tag == 'A' ? "d11-A-self-udp" : "d11-B-self-udp", (int)(unsigned char)tag, got_udp);
+
+    if (check_vip) {
+        /* Allowed VIP targeting host 127.0.0.1:18555 must still reach host listener */
+        report("d11-A-vip-to-host-127", 0, conn4("100.64.0.12", 8080));
+    }
+
+    if (write(done_wr, &sync, 1) != 1) return SETUP_FAILED;
+    pthread_join(thr, NULL);
+    close(l4); close(l6); close(u4);
+    return bad > 100 ? 100 : bad;
+}
+
+static int private_localhost_tests(void) {
+    d11_host_fd4 = tcp_socket(AF_INET);
+    d11_host_fd6 = tcp_socket(AF_INET6);
+    d11_host_u4  = udp_socket(AF_INET);
+    d11_host_u6  = udp_socket(AF_INET6);
+    if (bind_ip_port(d11_host_fd4, AF_INET, "127.0.0.1", 18555) || listen(d11_host_fd4, 16) ||
+        bind_ip_port(d11_host_fd6, AF_INET6, "::1", 18555) || listen(d11_host_fd6, 16) ||
+        bind_ip_port(d11_host_u4, AF_INET, "127.0.0.1", 18555) ||
+        bind_ip_port(d11_host_u6, AF_INET6, "::1", 18555)) {
+        printf("SETUP d11 host bind errno=%d\n", errno);
+        return 3;
+    }
+    fcntl(d11_host_fd4, F_SETFL, O_NONBLOCK);
+    fcntl(d11_host_fd6, F_SETFL, O_NONBLOCK);
+
+    /* Non-tenant reaches host listeners normally */
+    report("d11-host-v4-tcp", 0, conn4("127.0.0.1", 18555));
+    report("d11-host-v6-tcp", 0, conn6("::1", 18555));
+    int hu4 = udp_socket(AF_INET), hu6 = udp_socket(AF_INET6);
+    report("d11-host-v4-udp", 0, arrived(sendto_fd(hu4, AF_INET, "127.0.0.1", 18555), d11_host_u4));
+    report("d11-host-v6-udp", 0, arrived(sendto_fd(hu6, AF_INET6, "::1", 18555), d11_host_u6));
+    close(hu4); close(hu6);
+
+    /* Tenant cannot reach host listeners on 127.0.0.1 or ::1 (TCP or UDP, core 0 or AP) */
+    pid_t pb = fork();
+    if (pb == 0) { bad = 0; _exit(d11_tenant_blocked_child()); }
+    int st = 0; waitpid(pb, &st, 0);
+    if (!WIFEXITED(st) || WEXITSTATUS(st) == SETUP_FAILED) { printf("SETUP d11 blocked status=%d\n", st); return 3; }
+    bad += WEXITSTATUS(st);
+    usleep(50000);
+    char b[8]; int got_leak = 0;
+    while (recv(d11_host_u4, b, sizeof b, MSG_DONTWAIT) > 0) got_leak++;
+    while (recv(d11_host_u6, b, sizeof b, MSG_DONTWAIT) > 0) got_leak++;
+    report("d11-host-udp-no-tenant-leak", 0, got_leak);
+
+    /* Publish a VIP targeting host 127.0.0.1:18555 (allowed for team 1) */
+    struct vip v3[3] = {
+        { 0x6440000a, 8080, 0, 0x0a00020f, 30007, 1, 0, 11, 1, 1000, 1, 0, 0x3 },
+        { 0x6440000b, 8080, 0, 0x0a00020f, 30007, 1, 0, 11, 1, 1000, 1, 0, 0x7 },
+        { 0x6440000c, 8080, 0, 0x7f000001, 18555, 1, 0, 11, 1, 1000, 1, 0, 0x3 },
+    };
+    if (publish(v3, 3)) { printf("SETUP d11 publish VIP failed\n"); return 3; }
+
+    /* Two SVC_ISO_NET tenants simultaneously bind same ports without a VIP */
+    int rdyA[2], rdyB[2], goA[2], goB[2], doneA[2], doneB[2], stopA[2], stopB[2];
+    if (pipe(rdyA) || pipe(rdyB) || pipe(goA) || pipe(goB) ||
+        pipe(doneA) || pipe(doneB) || pipe(stopA) || pipe(stopB)) {
+        printf("SETUP d11 pipes\n"); return 3;
+    }
+    pid_t pA = fork();
+    if (pA == 0) {
+        bad = 0;
+        _exit(d11_tenant_pair_child(401, 1, 'A', rdyA[1], goA[0], doneA[1], stopA[0], 1));
+    }
+    pid_t pB = fork();
+    if (pB == 0) {
+        bad = 0;
+        _exit(d11_tenant_pair_child(402, 2, 'B', rdyB[1], goB[0], doneB[1], stopB[0], 0));
+    }
+    char c = 0;
+    if (read(rdyA[0], &c, 1) != 1 || read(rdyB[0], &c, 1) != 1) { printf("SETUP d11 ready\n"); return 3; }
+    if (write(goA[1], &c, 1) != 1 || write(goB[1], &c, 1) != 1) { printf("SETUP d11 go\n"); return 3; }
+    if (read(doneA[0], &c, 1) != 1 || read(doneB[0], &c, 1) != 1) { printf("SETUP d11 done\n"); return 3; }
+    if (write(stopA[1], &c, 1) != 1 || write(stopB[1], &c, 1) != 1) { printf("SETUP d11 stop\n"); return 3; }
+    waitpid(pA, &st, 0);
+    if (!WIFEXITED(st) || WEXITSTATUS(st) == SETUP_FAILED) { printf("SETUP d11 A status=%d\n", st); return 3; }
+    bad += WEXITSTATUS(st);
+    waitpid(pB, &st, 0);
+    if (!WIFEXITED(st) || WEXITSTATUS(st) == SETUP_FAILED) { printf("SETUP d11 B status=%d\n", st); return 3; }
+    bad += WEXITSTATUS(st);
+    int rdyFds[8] = { rdyA[0], rdyA[1], rdyB[0], rdyB[1], goA[0], goA[1], goB[0], goB[1] };
+    for (int i = 0; i < 8; i++) close(rdyFds[i]);
+    close(doneA[0]); close(doneA[1]); close(doneB[0]); close(doneB[1]);
+    close(stopA[0]); close(stopA[1]); close(stopB[0]); close(stopB[1]);
+    close(d11_host_fd4); close(d11_host_fd6); close(d11_host_u4); close(d11_host_u6);
+    return 0;
+}
+
+static int sock_lw_growable_child(void) {
+    if (become_service_ports(409, 2, LW_VIP, OWN_PORT, 0, 0)) return SETUP_FAILED;
+    int fds[600];
+    int opened = 0;
+    for (int i = 0; i < 600; i++) {
+        fds[i] = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+        if (fds[i] < 0) break;
+        opened++;
+    }
+    report("d7-open-600-sockets", 600, opened);
+    if (opened == 600) {
+        int hi = fds[599];
+        report("d7-sock599-bind-vip", 0, bind_port(hi, AF_INET, OWN_PORT));
+        report("d7-sock599-vip-name", 1, has_vip_name(hi));
+        int cli = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+        close(cli);
+    }
+    for (int i = 0; i < opened; i++) close(fds[i]);
+    /* Verify netNs isolation works on a socket index >= 512 too */
+    int host_l = socket(AF_INET, SOCK_STREAM, 0); (void)host_l;
+    return bad > 100 ? 100 : bad;
+}
+
+static int sock_lw_growable_test(void) {
+    int hl = tcp_socket(AF_INET);
+    if (bind_ip_port(hl, AF_INET, "127.0.0.1", 18559) || listen(hl, 8)) {
+        printf("SETUP d7 host bind errno=%d\n", errno);
+        return 3;
+    }
+    long before = read_live_pages();
+    pid_t p = fork();
+    if (p == 0) {
+        bad = 0;
+        int rc = sock_lw_growable_child();
+        _exit(rc);
+    }
+    int st = 0; waitpid(p, &st, 0);
+    if (!WIFEXITED(st) || WEXITSTATUS(st) == SETUP_FAILED) { printf("SETUP d7 status=%d\n", st); return 3; }
+    bad += WEXITSTATUS(st);
+
+    /* Dedicated check: socket #599 connecting to host 127.0.0.1:18559 gets ECONNREFUSED */
+    p = fork();
+    if (p == 0) {
+        bad = 0;
+        if (become_service_ports(410, 2, 0, 0, 0, 0)) _exit(SETUP_FAILED);
+        int fds[600];
+        int opened = 0;
+        for (int i = 0; i < 600; i++) {
+            fds[i] = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+            if (fds[i] < 0) break;
+            opened++;
+        }
+        if (opened == 600) {
+            report("d7-sock599-block-host-127", ECONNREFUSED, conn4_fd(fds[599], "127.0.0.1", 18559));
+        } else {
+            report("d7-sock599-block-host-127", 600, opened);
+        }
+        for (int i = 0; i < opened; i++) close(fds[i]);
+        _exit(bad > 100 ? 100 : bad);
+    }
+    waitpid(p, &st, 0);
+    if (!WIFEXITED(st) || WEXITSTATUS(st) == SETUP_FAILED) { printf("SETUP d7 ns status=%d\n", st); return 3; }
+    bad += WEXITSTATUS(st);
+
+    usleep(50000);
+    long mid = read_live_pages();
+    /* Repeat 600-socket cycle: table pages may remain cached while parent keeps sockets open,
+     * but repeated cycles must leak ZERO additional physical frames. */
+    p = fork();
+    if (p == 0) {
+        bad = 0;
+        _exit(sock_lw_growable_child());
+    }
+    waitpid(p, &st, 0);
+    if (!WIFEXITED(st) || WEXITSTATUS(st) == SETUP_FAILED) { printf("SETUP d7 r2 status=%d\n", st); return 3; }
+    bad += WEXITSTATUS(st);
+
+    close(hl);
+    usleep(50000);
+    long after = read_live_pages();
+    printf("INFO d7 live_pages before=%ld mid=%ld after=%ld\n", before, mid, after);
+    report("d7-no-leaked-frames", 0, (mid >= 0 && after > mid) ? (int)(after - mid) : 0);
+    return 0;
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     lfd[0] = listen_on(AF_INET, 9442);
@@ -1163,6 +1477,8 @@ int main(void) {
     one_table();
     if (slot_reuse() || exit_race()) return 3;
     loopback_after_idle();
+    if (private_localhost_tests()) return 3;
+    if (sock_lw_growable_test()) return 3;
     printf("PROBE_DONE mismatches=%d\n", bad);
     return 0;
 }

@@ -1094,6 +1094,7 @@ fn writeSockPeerOrLocalAddr(
 fn hasBindConflictV6Aware(
     core: &tcb.CoreLocal,
     sIdx: int,
+    callerNs: u32,
     kind: byte,
     isV6: bool,
     v6Only: bool,
@@ -1110,6 +1111,7 @@ fn hasBindConflictV6Aware(
         if (ro.state != net.SOCK_BOUND && ro.state != net.SOCK_LISTEN) || ro.sockKind != kind || ro.localPort != port {
             continue
         }
+        if core.net.getSockNetNs(i) != callerNs { continue }
         if reusePort != 0 && ro.reusePort != 0 { continue }
         let oV6 = (ro.sockFlags & net.SOCK_F_IPV6) != 0
         if !isV6 && !oV6 { continue }
@@ -1188,6 +1190,13 @@ pub fn sysSocket(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, domain
     }
     if sIdx < 0 {
         return ~u64(22) // -ENFILE (-23)
+    }
+    if (domain == 2 || domain == 10) && (core.serviceCtxPhys != 0 || core.extraSvcDirPhys != 0) {
+        let sctx = core.getServiceCtx(pm, idx)
+        let ns = taskNetNs(&sctx)
+        if ns != 0 {
+            let _ = core.net.setSockNetNs(mut &core.pool, pm, sIdx, ns)
+        }
     }
     if kind == net.SOCK_KIND_UNIX && rawType == 5 { core.net.sockPtr(sIdx)[0].reusePort = byte(1) }
     if kind == net.SOCK_KIND_NETLINK {
@@ -1737,6 +1746,7 @@ fn bindInet(
     sctx: &tcb.ServiceCtx, hasNetPriv: bool, qos: byte, lwOwner: byte
 ): u64 {
     syncLocalIpsFromBsp(core)
+    let callerNs = taskNetNs(sctx)
     if core.net.isIpv6Sock(sIdx) {
         var ip6 = net.ipv6Zero()
         var port: u16 = 0
@@ -1752,10 +1762,13 @@ fn bindInet(
             return ~u64(0) // -EPERM
         }
         let sRo6 = core.net.sockPtrRo(sIdx)[0]
-        if hasBindConflictV6Aware(core, sIdx, sRo6.sockKind, true, core.net.isV6Only(sIdx), sRo6.reusePort, 0, ip6, port) {
+        if hasBindConflictV6Aware(core, sIdx, callerNs, sRo6.sockKind, true, core.net.isV6Only(sIdx), sRo6.reusePort, 0, ip6, port) {
             return ~u64(97) // -EADDRINUSE (-98)
         }
-        core.net.clearSockLw(pm, sIdx)
+        core.net.clearSockLwProto(pm, sIdx)
+        if callerNs != 0 || core.net.sockLwPhys != 0 {
+            let _ = core.net.setSockNetNs(mut &core.pool, pm, sIdx, callerNs)
+        }
         let brc = core.net.bindSocket6(mut &core.pool, pm, sIdx, ip6, port)
         if brc < 0 { return 0 -% u64(-brc) }
         core.net.sockExtPtr(sIdx)[0].ipv6FlowLabel = flow & 0x000f_ffff
@@ -1774,25 +1787,48 @@ fn bindInet(
         return ~u64(0) // -EPERM
     }
     let sRo4 = core.net.sockPtrRo(sIdx)[0]
-    if hasBindConflictV6Aware(core, sIdx, sRo4.sockKind, false, false, sRo4.reusePort, ip, net.ipv6Zero(), port) {
+    if hasBindConflictV6Aware(core, sIdx, callerNs, sRo4.sockKind, false, false, sRo4.reusePort, ip, net.ipv6Zero(), port) {
         return ~u64(97) // -EADDRINUSE (-98)
     }
     if sctx.virtualIp != 0 && (ip == 0 || ip == sctx.virtualIp) {
         let wp = if sctx.wirePort != 0 { sctx.wirePort } else { u16(49152 + sIdx) }
         let _u1 = core.net.setSockLw(mut &core.pool, pm, sIdx, net.SockLw{
             lwEnabled: 1, lwStale: 0, lwQos: qos, ownerTcb: lwOwner,
-            lwEnclaveId: 0, logicalPort: port, lwServiceId: sctx.serviceId, lwGen: sctx.serviceGen, logicalIp: sctx.virtualIp
+            lwEnclaveId: 0, logicalPort: port, lwServiceId: sctx.serviceId, lwGen: sctx.serviceGen, logicalIp: sctx.virtualIp,
+            netNs: callerNs, ownerSvcSlot: 0, padLw: 0, padLw2: 0
         })
         core.net.sockPtr(sIdx)[0].localIp   = u32(0)
         core.net.sockPtr(sIdx)[0].localPort = wp
         core.net.sockPtr(sIdx)[0].state     = net.SOCK_BOUND
         return 0
     }
-    core.net.clearSockLw(pm, sIdx)
+    core.net.clearSockLwProto(pm, sIdx)
+    if callerNs != 0 || core.net.sockLwPhys != 0 {
+        let _ = core.net.setSockNetNs(mut &core.pool, pm, sIdx, callerNs)
+    }
     core.net.sockPtr(sIdx)[0].localIp   = ip
     core.net.sockPtr(sIdx)[0].localPort = port
     core.net.sockPtr(sIdx)[0].state     = net.SOCK_BOUND
     return 0
+}
+
+pub fn taskNetNs(sctx: &tcb.ServiceCtx): u32 {
+    if (sctx.isolationFlags & tcb.SVC_ISO_NET) == 0 { return u32(0) }
+    if sctx.serviceId != 0 { return sctx.serviceId }
+    if sctx.teamId != 0 { return u32(0x8000_0000) | u32(sctx.teamId) }
+    return u32(0)
+}
+
+fn loopbackTargetNs(dst: &netpol.NetDst, callerNs: u32): int {
+    if dst.isVip {
+        return -int(dst.serviceId) - 2
+    }
+    let isLoop = if dst.isV6 && !dst.ip6.isV4Mapped() { dst.ip6.isLoopback() } else { dst.ip == net.LOOPBACK_IP }
+    if !isLoop {
+        if callerNs == 0 { return -1 }
+        return -int(callerNs) - 2
+    }
+    return int(callerNs)
 }
 
 fn identOf(s: &tcb.ServiceCtx): netpol.NetIdent {
@@ -1800,8 +1836,22 @@ fn identOf(s: &tcb.ServiceCtx): netpol.NetIdent {
 }
 
 pub fn netIdent(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int): netpol.NetIdent {
+    if core.serviceCtxPhys == 0 && core.extraSvcDirPhys == 0 {
+        return netpol.NetIdent{ teamId: 0, tenant: false }
+    }
     let s = core.getServiceCtx(pm, idx)
     return identOf(&s)
+}
+
+fn callerNetInfo(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, outWho: mut &netpol.NetIdent, outNs: mut &u32) {
+    if core.serviceCtxPhys == 0 && core.extraSvcDirPhys == 0 {
+        outWho = netpol.NetIdent{ teamId: 0, tenant: false }
+        outNs = u32(0)
+        return
+    }
+    let s = core.getServiceCtx(pm, idx)
+    outWho = identOf(&s)
+    outNs = taskNetNs(&s)
 }
 
 // ServiceCtx of the task on another core whose socket call (request seq, address
@@ -1817,42 +1867,103 @@ fn remoteServiceCtx(core: &tcb.CoreLocal, pm: arch.PhysMapper, senderCore: byte,
     return Some(sctx)
 }
 
-fn remoteNetIdent(core: &tcb.CoreLocal, pm: arch.PhysMapper, senderCore: byte, callerSlot: u16, seq: u32, cr3: u64): Option[netpol.NetIdent] {
-    return match remoteServiceCtx(core, pm, senderCore, callerSlot, seq, cr3) {
-        Some(s) { Some(identOf(&s)) }
-        None    { None }
+fn remoteNetCaller(
+    core: &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    senderCore: byte,
+    callerSlot: u16,
+    seq: u32,
+    cr3: u64,
+    outWho: mut &netpol.NetIdent,
+    outNs: mut &u32
+): bool {
+    if core.dynArenaBase == 0 { return false }
+    let sender = core.remoteCoreRo(int(senderCore))
+    // Context first, check second: see isProxySender.
+    let sctx = sender[0].getServiceCtx(pm, int(callerSlot))
+    if !sender[0].isProxySender(int(callerSlot), seq, cr3) { return false }
+    outWho = identOf(&sctx)
+    outNs = taskNetNs(&sctx)
+    return true
+}
+
+fn remoteDecideUdpDst(
+    core: &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    senderCore: byte,
+    callerSlot: u16,
+    seq: u32,
+    cr3: u64,
+    sIdx: int,
+    dstIp: mut &u32,
+    dstIp6: mut &net.Ipv6Addr,
+    dstPort: mut &u16,
+    targetNs: mut &int
+): u64 {
+    var who = netpol.NetIdent{ teamId: 0, tenant: false }
+    var callerNs: u32 = 0
+    if !remoteNetCaller(core, pm, senderCore, callerSlot, seq, cr3, mut &who, mut &callerNs) {
+        return ~u64(12) // -EACCES
     }
+    return decideUdpDst(core, pm, who, callerNs, sIdx, dstIp, dstIp6, dstPort, targetNs)
+}
+
+fn remoteNetIdent(core: &tcb.CoreLocal, pm: arch.PhysMapper, senderCore: byte, callerSlot: u16, seq: u32, cr3: u64): Option[netpol.NetIdent] {
+    var who = netpol.NetIdent{ teamId: 0, tenant: false }
+    var ns: u32 = 0
+    if !remoteNetCaller(core, pm, senderCore, callerSlot, seq, cr3, mut &who, mut &ns) { return None }
+    return Some(who)
 }
 
 // Decides an address just read for a UDP send and replaces it with the destination
 // to use. Returns 0 or the errno.
-fn decideUdpDst(core: &tcb.CoreLocal, pm: arch.PhysMapper, who: netpol.NetIdent, sIdx: int, dstIp: mut &u32, dstIp6: mut &net.Ipv6Addr, dstPort: mut &u16): u64 {
+fn decideUdpDst(
+    core: &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    who: netpol.NetIdent,
+    callerNs: u32,
+    sIdx: int,
+    dstIp: mut &u32,
+    dstIp6: mut &net.Ipv6Addr,
+    dstPort: mut &u16,
+    targetNs: mut &int
+): u64 {
     let isV6 = core.net.isIpv6Sock(sIdx)
     if isV6 && dstIp6.isV4Mapped() && core.net.isV6Only(sIdx) { return ~u64(100) } // -ENETUNREACH
     let want = if isV6 { netpol.dst6(dstIp6, dstPort) } else { netpol.dst4(dstIp, dstPort) }
     match netpol.decide(&core.net, pm, who, want) {
         netpol.NetVerdict.Deny(e) { return e }
-        netpol.NetVerdict.Allow(d) { dstIp = d.ip; dstIp6 = d.ip6; dstPort = d.port }
+        netpol.NetVerdict.Allow(d) {
+            dstIp = d.ip
+            dstIp6 = d.ip6
+            dstPort = d.port
+            targetNs = loopbackTargetNs(&d, callerNs)
+        }
     }
     return 0
 }
 
 // A VIP connection carries the route's LexWire identity; any other destination
 // must not keep a previous one.
-fn setDstLw(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: int, dst: &netpol.NetDst, ownerTcb: byte) {
+fn setDstLw(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: int, dst: &netpol.NetDst, ownerTcb: byte, callerNs: u32) {
     if !dst.isVip {
-        core.net.clearSockLw(pm, sIdx)
+        if callerNs == 0 && core.net.sockLwPhys == 0 {
+            return
+        }
+        core.net.clearSockLwProto(pm, sIdx)
+        let _ = core.net.setSockNetNs(mut &core.pool, pm, sIdx, callerNs)
         return
     }
     let _ = core.net.setSockLw(mut &core.pool, pm, sIdx, net.SockLw{
         lwEnabled: 1, lwStale: 0, lwQos: dst.qosClass, ownerTcb: ownerTcb,
-        lwEnclaveId: u16(dst.enclaveId), logicalPort: dst.vipPort, lwServiceId: dst.serviceId, lwGen: dst.generation, logicalIp: dst.vipIp
+        lwEnclaveId: u16(dst.enclaveId), logicalPort: dst.vipPort, lwServiceId: dst.serviceId, lwGen: dst.generation, logicalIp: dst.vipIp,
+        netNs: callerNs, ownerSvcSlot: 0, padLw: 0, padLw2: 0
     })
 }
 
 // Asks the core that owns the listener to accept a loopback connection. The caller
 // parks or reports EINPROGRESS. `dst` comes from netpol.decide.
-fn sendPeerLoopbackConnect(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: int, tCore: byte, tSock: u16, dst: &netpol.NetDst) {
+fn sendPeerLoopbackConnect(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: int, tCore: byte, tSock: u16, dst: &netpol.NetDst, targetNs: int) {
     let v6Wire = dst.isV6 && !dst.ip6.isV4Mapped()
     if core.net.sockPtrRo(sIdx)[0].localPort == 0 {
         core.net.sockPtr(sIdx)[0].localPort = core.net.assignEphemeralPort()
@@ -1881,13 +1992,16 @@ fn sendPeerLoopbackConnect(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: 
     ring.putU16LE(mut &cp, 8, core.net.sockPtrRo(sIdx)[0].ackTick)
     ring.putU16LE(mut &cp, 10, core.net.sockPtrRo(sIdx)[0].localPort)
     ring.putU64LE(mut &cp, 16, cRx)
-    let _ = core.pushPeerMsg(tCore, ring.msgWithPayloadMuxUrgent(ring.OP_LOOPBACK_CONN, core.coreId, byte(24), cp))
+    let encTargetNs: u64 = if targetNs < 0 { 0 -% u64(-targetNs) } else { u64(targetNs) }
+    ring.putU64LE(mut &cp, 24, encTargetNs)
+    let _ = core.pushPeerMsg(tCore, ring.msgWithPayloadMuxUrgent(ring.OP_LOOPBACK_CONN, core.coreId, byte(32), cp))
 }
 
 fn pickReusePortTarget(
     core: &tcb.CoreLocal,
     pm: arch.PhysMapper,
     port: u16,
+    targetNs: int,
     seed: u64,
     outCore: mut &byte,
     outSock: mut &u16
@@ -1895,23 +2009,43 @@ fn pickReusePortTarget(
     if core.reusePortTablePhys == 0 || core.reusePortCount == 0 {
         return false
     }
-    let tbl = pm.sliceMut[u64](core.reusePortTablePhys, 512)
-    var count: int = 0
-    for i in 0..512 {
-        let v = tbl[i]
-        if v != 0 && u16((v >> 32) & 0xffff) == port {
-            count += 1
+    let n = if int(core.reusePortCount) < tcb.REUSE_PORT_SLOTS { int(core.reusePortCount) } else { tcb.REUSE_PORT_SLOTS }
+    let tbl = pm.sliceMut[tcb.ReusePortEntry](core.reusePortTablePhys, tcb.REUSE_PORT_SLOTS)
+    if n == 1 {
+        let e = tbl[0]
+        if e.active != 0 && e.port == port && net.nsMatches(e.netNs, targetNs) {
+            outCore = e.ownerCore
+            outSock = e.sockIdx
+            return true
+        }
+        return false
+    }
+    let preferExact = targetNs <= -2 && u32(-targetNs - 2) != 0
+    var exactCount: int = 0
+    var fbCount: int = 0
+    for i in 0..n {
+        let e = tbl[i]
+        if e.active != 0 && e.port == port && net.nsMatches(e.netNs, targetNs) {
+            if preferExact && e.netNs == 0 {
+                fbCount += 1
+            } else {
+                exactCount += 1
+            }
         }
     }
+    let useExact = exactCount > 0
+    let count = if useExact { exactCount } else { fbCount }
     if count == 0 { return false }
     let pick = int((arch.loadAcquireU64(&core.ticks) ^ seed ^ (u64(core.coreId) * u64(0x9e3779b9))) % u64(count))
     var seen: int = 0
-    for i in 0..512 {
-        let v = tbl[i]
-        if v != 0 && u16((v >> 32) & 0xffff) == port {
+    for i in 0..n {
+        let e = tbl[i]
+        if e.active != 0 && e.port == port && net.nsMatches(e.netNs, targetNs) {
+            let isFb = preferExact && e.netNs == 0
+            if useExact && isFb { continue }
             if seen == pick {
-                outCore = byte((v >> 16) & 0xff)
-                outSock = u16(v & 0xffff)
+                outCore = e.ownerCore
+                outSock = e.sockIdx
                 return true
             }
             seen += 1
@@ -1954,14 +2088,33 @@ fn notifyLoopbackListener(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: i
 // The one connect of an inet socket, for a caller on this core or on another: policy
 // and VIP, the route's LexWire identity, then the connection. 0: connected; 1: under
 // way, the caller parks or reports EINPROGRESS; else -errno.
-fn connectInet(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: int, who: netpol.NetIdent, want: &netpol.NetDst, lwOwner: byte): int {
+fn connectInet(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: int, who: netpol.NetIdent, callerNs: u32, want: &netpol.NetDst, lwOwner: byte): int {
     syncLocalIpsFromBsp(core)
+    if !want.isV6 && !who.tenant && callerNs == 0 && core.net.sockLwPhys == 0 && netpol.isOpenToAll4(want.ip, want.port) {
+        let dstIp = want.ip
+        let dstPort = want.port
+        let isLb = dstIp == net.LOOPBACK_IP
+        let targetNs = if isLb { 0 } else { -1 }
+        let local = isLb || (core.net.guestIp != 0 && dstIp == core.net.guestIp)
+        if local && core.net.sockPtrRo(sIdx)[0].sockKind == net.SOCK_KIND_TCP && core.cpuCount > 1 {
+            var tCore: byte = 0
+            var tSock: u16  = 0
+            if pickReusePortTarget(core, pm, dstPort, targetNs, u64(sIdx), mut &tCore, mut &tSock) && tCore != core.coreId {
+                sendPeerLoopbackConnect(core, pm, sIdx, tCore, tSock, want, targetNs)
+                return 1
+            }
+        }
+        let rc = core.net.tcpConnectNs(mut &core.pool, pm, sIdx, dstIp, dstPort, targetNs)
+        if rc == 0 { notifyLoopbackListener(core, pm, sIdx) }
+        return int(rc)
+    }
     var dst = netpol.dst4(u32(0), u16(0))
     match netpol.decide(&core.net, pm, who, want) {
         netpol.NetVerdict.Deny(e) { return -int(0 -% e) }
         netpol.NetVerdict.Allow(d) { dst = d }
     }
-    setDstLw(core, pm, sIdx, &dst, lwOwner)
+    setDstLw(core, pm, sIdx, &dst, lwOwner, callerNs)
+    let targetNs = loopbackTargetNs(&dst, callerNs)
     // An IPv6 socket speaks IPv4 to a v4-mapped address.
     let wire6 = dst.isV6 && !dst.ip6.isV4Mapped()
     if dst.isV6 && !wire6 {
@@ -1975,15 +2128,15 @@ fn connectInet(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: int, who: ne
     if local && core.net.sockPtrRo(sIdx)[0].sockKind == net.SOCK_KIND_TCP && core.cpuCount > 1 {
         var tCore: byte = 0
         var tSock: u16  = 0
-        if pickReusePortTarget(core, pm, dst.port, u64(sIdx), mut &tCore, mut &tSock) && tCore != core.coreId {
-            sendPeerLoopbackConnect(core, pm, sIdx, tCore, tSock, &dst)
+        if pickReusePortTarget(core, pm, dst.port, targetNs, u64(sIdx), mut &tCore, mut &tSock) && tCore != core.coreId {
+            sendPeerLoopbackConnect(core, pm, sIdx, tCore, tSock, &dst, targetNs)
             return 1
         }
     }
     let rc = if wire6 {
-        core.net.tcpConnect6(mut &core.pool, pm, sIdx, dst.ip6, dst.port)
+        core.net.tcpConnect6Ns(mut &core.pool, pm, sIdx, dst.ip6, dst.port, targetNs)
     } else {
-        core.net.tcpConnect(mut &core.pool, pm, sIdx, dst.ip, dst.port)
+        core.net.tcpConnectNs(mut &core.pool, pm, sIdx, dst.ip, dst.port, targetNs)
     }
     if rc >= 0 && dst.isV6 && !wire6 && core.net.hasSockExt(sIdx) {
         let localIp = core.net.sockPtrRo(sIdx)[0].localIp
@@ -2064,7 +2217,10 @@ pub fn sysConnect(
     if pr < 0 { return Some(0 -% u64(-pr)) }
     // A slot that does not fit the owner byte gets no SLA boost.
     let lwOwner = if idx < int(net.LW_NO_OWNER) { byte(idx) } else { net.LW_NO_OWNER }
-    let rc = connectInet(core, pm, sIdx, netIdent(core, pm, idx), &want, lwOwner)
+    var who = netpol.NetIdent{ teamId: 0, tenant: false }
+    var callerNs: u32 = 0
+    callerNetInfo(core, pm, idx, mut &who, mut &callerNs)
+    let rc = connectInet(core, pm, sIdx, who, callerNs, &want, lwOwner)
     if rc < 0 { return Some(0 -% u64(-rc)) }
     if rc == 0 { return Some(0) }
     if (core.getFd(pm, idx, int(fd)).flags & tcb.FD_FLAG_NONBLOCK) != 0 {
@@ -2234,13 +2390,15 @@ pub fn sysListen(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: u6
     core.net.sockPtr(sIdx)[0].state = net.SOCK_LISTEN
     recordLocalSockOwner(core, sIdx, idx)
     if ro.sockKind == net.SOCK_KIND_TCP && ro.localPort != 0 && core.cpuCount > 1 {
-        core.regReusePortLocal(pm, core.coreId, u16(sIdx), ro.localPort, true)
+        let ns = core.net.getSockNetNs(sIdx)
+        core.regReusePortLocal(pm, core.coreId, u16(sIdx), ro.localPort, ns, true)
         var rp: [48]byte = [0; 48]
         rp[0] = byte(1)
         rp[1] = core.coreId
         ring.putU16LE(mut &rp, 2, ro.localPort)
         ring.putU16LE(mut &rp, 4, u16(sIdx))
-        let rm = ring.msgWithPayload(ring.OP_REUSEPORT_REG, core.coreId, byte(6), rp)
+        ring.putU32LE(mut &rp, 8, ns)
+        let rm = ring.msgWithPayload(ring.OP_REUSEPORT_REG, core.coreId, byte(12), rp)
         for j in 0..int(core.cpuCount) {
             if j != int(core.coreId) { let _u5 = core.pushPeerMsg(byte(j), rm) }
         }
@@ -2753,10 +2911,11 @@ fn socketWriteUdpFromUser(
     }
     if count == 0 {
         let eb: [1]byte = [0; 1]
+        let tns = defaultUdpTargetNs(core, pm, sockIdx, isV6, dstIp, dstIp6)
         let sent = if isV6 {
-            core.net.udpSendTo6(mut &core.pool, pm, sockIdx, &eb[0..0], dstIp6, dstPort)
+            core.net.udpSendTo6Ns(mut &core.pool, pm, sockIdx, &eb[0..0], dstIp6, dstPort, tns)
         } else {
-            core.net.udpSendTo(mut &core.pool, pm, sockIdx, &eb[0..0], dstIp, dstPort)
+            core.net.udpSendToNs(mut &core.pool, pm, sockIdx, &eb[0..0], dstIp, dstPort, tns)
         }
         return if sent < 0 { 0 -% u64(-sent) } else { u64(sent) }
     }
@@ -2769,13 +2928,25 @@ fn socketWriteUdpFromUser(
         core.pool.freeFrame(pm, tmpPhys)
         return ~u64(13) // -EFAULT
     }
+    let tns = defaultUdpTargetNs(core, pm, sockIdx, isV6, dstIp, dstIp6)
     let sent = if isV6 {
-        core.net.udpSendTo6(mut &core.pool, pm, sockIdx, &ubuf[0..int(count)], dstIp6, dstPort)
+        core.net.udpSendTo6Ns(mut &core.pool, pm, sockIdx, &ubuf[0..int(count)], dstIp6, dstPort, tns)
     } else {
-        core.net.udpSendTo(mut &core.pool, pm, sockIdx, &ubuf[0..int(count)], dstIp, dstPort)
+        core.net.udpSendToNs(mut &core.pool, pm, sockIdx, &ubuf[0..int(count)], dstIp, dstPort, tns)
     }
     core.pool.freeFrame(pm, tmpPhys)
     return if sent < 0 { 0 -% u64(-sent) } else { u64(sent) }
+}
+
+fn defaultUdpTargetNs(core: &tcb.CoreLocal, pm: arch.PhysMapper, sockIdx: int, isV6: bool, dstIp: u32, dstIp6: net.Ipv6Addr): int {
+    var isG = false
+    if isV6 && !dstIp6.isV4Mapped() {
+        isG = !dstIp6.isLoopback() && core.net.isLocalIpv6(dstIp6)
+    } else {
+        let d4 = if isV6 { dstIp6.toV4() } else { dstIp }
+        isG = d4 != net.LOOPBACK_IP && core.net.guestIp != 0 && d4 == core.net.guestIp
+    }
+    return core.net.defaultLoopbackTargetNs(pm, sockIdx, isG)
 }
 
 fn sendLoopbackSliceCrossCore(
@@ -3619,9 +3790,29 @@ fn sendToUdpFromUser(
             if pr < 0 { return 0 -% u64(-pr) }
         } else if dstIp == 0 || dstPort == 0 { return ~u64(106) }
     }
-    if addrVa != 0 && (isV6 || !netpol.isOpenToAll4(dstIp, dstPort)) {
-        let rc = decideUdpDst(core, pm, netIdent(core, pm, idx), sIdx, mut &dstIp, mut &dstIp6, mut &dstPort)
-        if rc != 0 { return rc }
+    var targetNs: int = 0
+    if addrVa != 0 && !isV6 && netpol.isOpenToAll4(dstIp, dstPort) {
+        if core.serviceCtxPhys == 0 && core.extraSvcDirPhys == 0 {
+            targetNs = if dstIp == net.LOOPBACK_IP { 0 } else { -1 }
+        } else {
+            let s = core.getServiceCtx(pm, idx)
+            let callerNs = taskNetNs(&s)
+            targetNs = if dstIp == net.LOOPBACK_IP { int(callerNs) } else if callerNs == 0 { -1 } else { -int(callerNs) - 2 }
+        }
+    } else {
+        let isG = if isV6 && !dstIp6.isV4Mapped() {
+            !dstIp6.isLoopback() && core.net.isLocalIpv6(dstIp6)
+        } else {
+            dstIp != net.LOOPBACK_IP && core.net.guestIp != 0 && dstIp == core.net.guestIp
+        }
+        targetNs = core.net.defaultLoopbackTargetNs(pm, sIdx, isG)
+        if addrVa != 0 {
+            var who = netpol.NetIdent{ teamId: 0, tenant: false }
+            var callerNs: u32 = 0
+            callerNetInfo(core, pm, idx, mut &who, mut &callerNs)
+            let rc = decideUdpDst(core, pm, who, callerNs, sIdx, mut &dstIp, mut &dstIp6, mut &dstPort, mut &targetNs)
+            if rc != 0 { return rc }
+        }
     }
     if count > 1472 { return ~u64(89) }
     let tmpPhys = match core.pool.allocOrder(pm, 0) { Some(p) { p } None { return ~u64(11) } }
@@ -3631,9 +3822,9 @@ fn sendToUdpFromUser(
         return ~u64(13)
     }
     let sent = if isV6 {
-        core.net.udpSendTo6(mut &core.pool, pm, sIdx, &ubuf[0..int(count)], dstIp6, dstPort)
+        core.net.udpSendTo6Ns(mut &core.pool, pm, sIdx, &ubuf[0..int(count)], dstIp6, dstPort, targetNs)
     } else {
-        core.net.udpSendTo(mut &core.pool, pm, sIdx, &ubuf[0..int(count)], dstIp, dstPort)
+        core.net.udpSendToNs(mut &core.pool, pm, sIdx, &ubuf[0..int(count)], dstIp, dstPort, targetNs)
     }
     core.pool.freeFrame(pm, tmpPhys)
     return if sent < 0 { 0 -% u64(-sent) } else { u64(sent) }
@@ -3830,9 +4021,29 @@ fn sendMsgUdpFromUser(
             return ~u64(106) // -ENOTCONN
         }
     }
-    if msgName != 0 && (isV6 || !netpol.isOpenToAll4(dstIp, dstPort)) {
-        let rc = decideUdpDst(core, pm, netIdent(core, pm, idx), sIdx, mut &dstIp, mut &dstIp6, mut &dstPort)
-        if rc != 0 { return rc }
+    var targetNs: int = 0
+    if msgName != 0 && !isV6 && netpol.isOpenToAll4(dstIp, dstPort) {
+        if core.serviceCtxPhys == 0 && core.extraSvcDirPhys == 0 {
+            targetNs = if dstIp == net.LOOPBACK_IP { 0 } else { -1 }
+        } else {
+            let s = core.getServiceCtx(pm, idx)
+            let callerNs = taskNetNs(&s)
+            targetNs = if dstIp == net.LOOPBACK_IP { int(callerNs) } else if callerNs == 0 { -1 } else { -int(callerNs) - 2 }
+        }
+    } else {
+        let isG = if isV6 && !dstIp6.isV4Mapped() {
+            !dstIp6.isLoopback() && core.net.isLocalIpv6(dstIp6)
+        } else {
+            dstIp != net.LOOPBACK_IP && core.net.guestIp != 0 && dstIp == core.net.guestIp
+        }
+        targetNs = core.net.defaultLoopbackTargetNs(pm, sIdx, isG)
+        if msgName != 0 {
+            var who = netpol.NetIdent{ teamId: 0, tenant: false }
+            var callerNs: u32 = 0
+            callerNetInfo(core, pm, idx, mut &who, mut &callerNs)
+            let rc = decideUdpDst(core, pm, who, callerNs, sIdx, mut &dstIp, mut &dstIp6, mut &dstPort, mut &targetNs)
+            if rc != 0 { return rc }
+        }
     }
     let tmpPhys = match core.pool.allocZeroed(pm) { Some(p) { p } None { return ~u64(11) } }
     let ubuf = pm.sliceMut[byte](tmpPhys, 1472)
@@ -3858,9 +4069,9 @@ fn sendMsgUdpFromUser(
         }
     }
     let sent = if isV6 {
-        core.net.udpSendTo6(mut &core.pool, pm, sIdx, &ubuf[0..uoff], dstIp6, dstPort)
+        core.net.udpSendTo6Ns(mut &core.pool, pm, sIdx, &ubuf[0..uoff], dstIp6, dstPort, targetNs)
     } else {
-        core.net.udpSendTo(mut &core.pool, pm, sIdx, &ubuf[0..uoff], dstIp, dstPort)
+        core.net.udpSendToNs(mut &core.pool, pm, sIdx, &ubuf[0..uoff], dstIp, dstPort, targetNs)
     }
     core.pool.freeFrame(pm, tmpPhys)
     return if sent < 0 { 0 -% u64(-sent) } else { u64(sent) }
@@ -6071,6 +6282,7 @@ fn proxySockSendToUdp(
     var dstIp   = core.net.sockPtrRo(sockIdx)[0].remoteIp
     var dstPort = core.net.sockPtrRo(sockIdx)[0].remotePort
     var dstIp6  = if isV6 && core.net.hasSockExt(sockIdx) { core.net.sockExtPtrRo(sockIdx)[0].remoteIp6 } else { net.ipv6Zero() }
+    var targetNs: int = 0
     let given = addrVa != 0 && (isV6 || addrLen >= 8)
     if given {
         if isV6 {
@@ -6082,12 +6294,15 @@ fn proxySockSendToUdp(
             let pr = parseSockAddrIn(pm, cr3, addrVa, addrLen, mut &dstIp, mut &dstPort)
             if pr < 0 { return 0 -% u64(-pr) }
         }
-        let who = match remoteNetIdent(core, pm, senderCore, callerSlot, seq, cr3) {
-            Some(w) { w }
-            None    { return ~u64(12) } // -EACCES
-        }
-        let rc = decideUdpDst(core, pm, who, sockIdx, mut &dstIp, mut &dstIp6, mut &dstPort)
+        let rc = remoteDecideUdpDst(core, pm, senderCore, callerSlot, seq, cr3, sockIdx, mut &dstIp, mut &dstIp6, mut &dstPort, mut &targetNs)
         if rc != 0 { return rc }
+    } else {
+        let isG = if isV6 && !dstIp6.isV4Mapped() {
+            !dstIp6.isLoopback() && core.net.isLocalIpv6(dstIp6)
+        } else {
+            dstIp != net.LOOPBACK_IP && core.net.guestIp != 0 && dstIp == core.net.guestIp
+        }
+        targetNs = core.net.defaultLoopbackTargetNs(pm, sockIdx, isG)
     }
     if isV6 {
         if dstIp6.isUnspecified() || dstPort == 0 { return ~u64(88) }
@@ -6103,9 +6318,9 @@ fn proxySockSendToUdp(
         return ~u64(13)
     }
     let sent = if isV6 {
-        core.net.udpSendTo6(mut &core.pool, pm, sockIdx, kslice, dstIp6, dstPort)
+        core.net.udpSendTo6Ns(mut &core.pool, pm, sockIdx, kslice, dstIp6, dstPort, targetNs)
     } else {
-        core.net.udpSendTo(mut &core.pool, pm, sockIdx, kslice, dstIp, dstPort)
+        core.net.udpSendToNs(mut &core.pool, pm, sockIdx, kslice, dstIp, dstPort, targetNs)
     }
     core.pool.freeFrame(pm, tmpPhys)
     return if sent < 0 { 0 -% u64(-sent) } else { u64(sent) }
@@ -6211,24 +6426,29 @@ pub fn proxySockSendMsgUdp(
         core.pool.freeFrame(pm, tmpPhys)
         return 0 -% u64(-int(uoff))
     }
+    var targetNs: int = 0
     if named {
-        let rc = match remoteNetIdent(core, pm, senderCore, callerSlot, seq, cr3) {
-            Some(who) { decideUdpDst(core, pm, who, sockIdx, mut &dstIp, mut &dstIp6, mut &dstPort) }
-            None      { ~u64(12) } // -EACCES
-        }
+        let rc = remoteDecideUdpDst(core, pm, senderCore, callerSlot, seq, cr3, sockIdx, mut &dstIp, mut &dstIp6, mut &dstPort, mut &targetNs)
         if rc != 0 {
             core.pool.freeFrame(pm, tmpPhys)
             return rc
         }
+    } else {
+        let isG = if isV6 && !dstIp6.isV4Mapped() {
+            !dstIp6.isLoopback() && core.net.isLocalIpv6(dstIp6)
+        } else {
+            dstIp != net.LOOPBACK_IP && core.net.guestIp != 0 && dstIp == core.net.guestIp
+        }
+        targetNs = core.net.defaultLoopbackTargetNs(pm, sockIdx, isG)
     }
     if (isV6 && (dstIp6.isUnspecified() || dstPort == 0)) || (!isV6 && (dstIp == 0 || dstPort == 0)) {
         core.pool.freeFrame(pm, tmpPhys)
         return ~u64(88)
     }
     let sent = if isV6 {
-        core.net.udpSendTo6(mut &core.pool, pm, sockIdx, &ubuf[0..int(uoff)], dstIp6, dstPort)
+        core.net.udpSendTo6Ns(mut &core.pool, pm, sockIdx, &ubuf[0..int(uoff)], dstIp6, dstPort, targetNs)
     } else {
-        core.net.udpSendTo(mut &core.pool, pm, sockIdx, &ubuf[0..int(uoff)], dstIp, dstPort)
+        core.net.udpSendToNs(mut &core.pool, pm, sockIdx, &ubuf[0..int(uoff)], dstIp, dstPort, targetNs)
     }
     core.pool.freeFrame(pm, tmpPhys)
     return if sent < 0 { 0 -% u64(-sent) } else { u64(sent) }
@@ -6306,12 +6526,14 @@ pub fn proxySockListen(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: int)
     if ro.state != net.SOCK_BOUND && ro.state != net.SOCK_LISTEN { return ~u64(21) }
     core.net.sockPtr(sIdx)[0].state = net.SOCK_LISTEN
     if ro.sockKind == net.SOCK_KIND_TCP && ro.localPort != 0 && core.cpuCount > 1 {
-        core.regReusePortLocal(pm, core.coreId, u16(sIdx), ro.localPort, true)
+        let ns = core.net.getSockNetNs(sIdx)
+        core.regReusePortLocal(pm, core.coreId, u16(sIdx), ro.localPort, ns, true)
         var rp: [48]byte = [0; 48]
         rp[0] = byte(1); rp[1] = core.coreId
         ring.putU16LE(mut &rp, 2, ro.localPort)
         ring.putU16LE(mut &rp, 4, u16(sIdx))
-        let rm = ring.msgWithPayload(ring.OP_REUSEPORT_REG, core.coreId, byte(6), rp)
+        ring.putU32LE(mut &rp, 8, ns)
+        let rm = ring.msgWithPayload(ring.OP_REUSEPORT_REG, core.coreId, byte(12), rp)
         for j in 0..int(core.cpuCount) {
             if j != int(core.coreId) { let _u32 = core.pushPeerMsg(byte(j), rm) }
         }
@@ -6345,11 +6567,12 @@ pub fn proxySockConnect(
     var want = netpol.dst4(u32(0), u16(0))
     let pr = parseConnectDst(core, pm, cr3, sIdx, addrVa, addrLen, mut &want)
     if pr < 0 { return pr }
-    let who = match remoteNetIdent(core, pm, senderCore, callerSlot, seq, cr3) {
-        Some(w) { w }
-        None    { return -13 } // -EACCES
+    var who = netpol.NetIdent{ teamId: 0, tenant: false }
+    var callerNs: u32 = 0
+    if !remoteNetCaller(core, pm, senderCore, callerSlot, seq, cr3, mut &who, mut &callerNs) {
+        return -13 // -EACCES
     }
-    return connectInet(core, pm, sIdx, who, &want, net.LW_NO_OWNER)
+    return connectInet(core, pm, sIdx, who, callerNs, &want, net.LW_NO_OWNER)
 }
 
 pub fn proxyAcceptReady(

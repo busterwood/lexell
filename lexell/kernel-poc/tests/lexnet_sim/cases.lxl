@@ -1,11 +1,12 @@
 // cases.lxl -- what the simulated cluster is put through. Each case starts from three
 // freshly booted nodes and ends with every socket closed and nothing left allocated.
 import "arch"
+import "../../kernel/pmm"
 import "../../kernel/net"
 import "../../kernel/netpol"
 import "./world"
 
-pub const CASES: int = 40
+pub const CASES: int = 42
 
 const ECONNRESET: int   = 104
 const ETIMEDOUT: int    = 110
@@ -1477,6 +1478,138 @@ fn vipSiblings(w: mut &world.World) {
     teardown(w)
 }
 
+// D7: growable SockLw side table supports socket indices >= 512 and frees cleanly.
+fn sockLwGrowable(w: mut &world.World) {
+    w.start()
+    let pm = world.pmOf(w, 0)
+    let n = arch.virtSliceMut[net.CoreNet](world.nodeBase(w, 0), 1)
+    let pool = arch.virtSliceMut[pmm.FramePool](world.poolVa(w, 0), 1)
+    n[0].sockCap = u16(net.BOOT_SOCKETS)
+    n[0].sockMaxCap = u16(net.MAX_SOCKETS_LIMIT)
+    let socks = arch.virtSliceMut[u16](w.base + world.APP_BUF_OFF, 600)
+    for i in 0..600 {
+        let s = n[0].allocSocket(mut &pool[0], pm)
+        if s < 0 { w.fail("allocSocket failed before 600 sockets"); return }
+        socks[i] = u16(s)
+    }
+    let hi = int(socks[599])
+    if hi < 512 { w.fail("expected socket index >= 512"); return }
+    let ok = n[0].setSockLw(mut &pool[0], pm, hi, net.SockLw{
+        lwEnabled: 1, lwStale: 0, lwQos: 1, ownerTcb: net.LW_NO_OWNER,
+        lwEnclaveId: 7, logicalPort: 8080, lwServiceId: 401, lwGen: 3, logicalIp: u32(0x6440_000a),
+        netNs: 401, ownerSvcSlot: 5, padLw: 0, padLw2: 0
+    })
+    if !ok { w.fail("setSockLw failed at index >= 512"); return }
+    let lw = n[0].getSockLw(pm, hi)
+    if lw.lwEnabled != 1 || lw.lwServiceId != 401 || lw.logicalPort != 8080 || lw.netNs != 401 || lw.ownerSvcSlot != 5 {
+        w.fail("SockLw metadata mismatch at index >= 512")
+    }
+    n[0].clearSockLwProto(pm, hi)
+    let lw2 = n[0].getSockLw(pm, hi)
+    if lw2.lwEnabled != 0 || lw2.lwServiceId != 0 || lw2.netNs != 401 || lw2.ownerSvcSlot != 5 {
+        w.fail("clearSockLwProto did not preserve netNs/ownerSvcSlot")
+    }
+    for i in 0..600 {
+        n[0].releaseSocket(mut &pool[0], pm, int(socks[i]))
+    }
+    if n[0].sockLwPhys != 0 { w.fail("sockLwPhys was not reclaimed when activeCount hit 0") }
+    teardown(w)
+}
+
+// D11: private localhost (127.0.0.1 and ::1) per SVC_ISO_NET namespace.
+fn privateLocalhost(w: mut &world.World) {
+    w.start()
+    let pm = world.pmOf(w, 0)
+    let n = arch.virtSliceMut[net.CoreNet](world.nodeBase(w, 0), 1)
+    let pool = arch.virtSliceMut[pmm.FramePool](world.poolVa(w, 0), 1)
+    let lb6 = net.ipv6Loopback()
+
+    // IPv4 TCP listeners: host(0), tenant A(401), tenant B(402) on 127.0.0.1:8080
+    let lh4 = n[0].allocSocketWithKind(mut &pool[0], pm, net.SOCK_KIND_TCP)
+    let la4 = n[0].allocSocketWithKind(mut &pool[0], pm, net.SOCK_KIND_TCP)
+    let lb4 = n[0].allocSocketWithKind(mut &pool[0], pm, net.SOCK_KIND_TCP)
+    let _ns1 = n[0].setSockNetNs(mut &pool[0], pm, la4, u32(401))
+    let _ns2 = n[0].setSockNetNs(mut &pool[0], pm, lb4, u32(402))
+    n[0].sockPtr(lh4)[0].localIp = net.LOOPBACK_IP
+    n[0].sockPtr(lh4)[0].localPort = u16(8080)
+    n[0].sockPtr(lh4)[0].state = net.SOCK_LISTEN
+    n[0].sockPtr(la4)[0].localIp = net.LOOPBACK_IP
+    n[0].sockPtr(la4)[0].localPort = u16(8080)
+    n[0].sockPtr(la4)[0].state = net.SOCK_LISTEN
+    n[0].sockPtr(lb4)[0].localIp = net.LOOPBACK_IP
+    n[0].sockPtr(lb4)[0].localPort = u16(8080)
+    n[0].sockPtr(lb4)[0].state = net.SOCK_LISTEN
+
+    // Tenant A connects to 127.0.0.1:8080 -> must hit la4
+    let ca4 = n[0].allocSocketWithKind(mut &pool[0], pm, net.SOCK_KIND_TCP)
+    let _ns3 = n[0].setSockNetNs(mut &pool[0], pm, ca4, u32(401))
+    if n[0].tcpConnectNs(mut &pool[0], pm, ca4, net.LOOPBACK_IP, u16(8080), int(401)) != 0 {
+        w.fail("tenant A v4 loopback connect failed")
+    }
+    let chA4 = n[0].findReadyChild(la4)
+    if chA4 < 0 || n[0].getSockNetNs(chA4) != u32(401) { w.fail("tenant A v4 did not reach its own listener") }
+    if n[0].findReadyChild(lh4) >= 0 || n[0].findReadyChild(lb4) >= 0 { w.fail("tenant A v4 leaked to another listener") }
+
+    // Tenant C (403) has no listener -> must get -ECONNREFUSED, never host listener
+    let cc4 = n[0].allocSocketWithKind(mut &pool[0], pm, net.SOCK_KIND_TCP)
+    let _ns4 = n[0].setSockNetNs(mut &pool[0], pm, cc4, u32(403))
+    if n[0].tcpConnectNs(mut &pool[0], pm, cc4, net.LOOPBACK_IP, u16(8080), int(403)) != i32(-ECONNREFUSED) {
+        w.fail("tenant C v4 reached a foreign/host listener on 127.0.0.1")
+    }
+
+    // VIP targeting 127.0.0.1:8080 for serviceId=999 falls back to host listener (0), never tenant A/B
+    let cv4 = n[0].allocSocketWithKind(mut &pool[0], pm, net.SOCK_KIND_TCP)
+    if n[0].tcpConnectNs(mut &pool[0], pm, cv4, net.LOOPBACK_IP, u16(8080), -int(999) - 2) != 0 {
+        w.fail("VIP targeting host 127.0.0.1:8080 failed")
+    }
+    let chV4 = n[0].findReadyChild(lh4)
+    if chV4 < 0 { w.fail("VIP did not reach host listener") }
+
+    // IPv6 TCP listeners: host(0), tenant A(401), tenant B(402) on [::1]:8080
+    let lh6 = n[0].allocSocketV6(mut &pool[0], pm, net.SOCK_KIND_TCP)
+    let la6 = n[0].allocSocketV6(mut &pool[0], pm, net.SOCK_KIND_TCP)
+    let lb6s = n[0].allocSocketV6(mut &pool[0], pm, net.SOCK_KIND_TCP)
+    let _ns5 = n[0].setSockNetNs(mut &pool[0], pm, la6, u32(401))
+    let _ns6 = n[0].setSockNetNs(mut &pool[0], pm, lb6s, u32(402))
+    let _b1 = n[0].bindSocket6(mut &pool[0], pm, lh6, lb6, u16(8080))
+    n[0].sockPtr(lh6)[0].state = net.SOCK_LISTEN
+    let _b2 = n[0].bindSocket6(mut &pool[0], pm, la6, lb6, u16(8080))
+    n[0].sockPtr(la6)[0].state = net.SOCK_LISTEN
+    let _b3 = n[0].bindSocket6(mut &pool[0], pm, lb6s, lb6, u16(8080))
+    n[0].sockPtr(lb6s)[0].state = net.SOCK_LISTEN
+    let cb6 = n[0].allocSocketV6(mut &pool[0], pm, net.SOCK_KIND_TCP)
+    let _ns7 = n[0].setSockNetNs(mut &pool[0], pm, cb6, u32(402))
+    if n[0].tcpConnect6Ns(mut &pool[0], pm, cb6, lb6, u16(8080), int(402)) != 0 {
+        w.fail("tenant B v6 loopback connect failed")
+    }
+    let chB6 = n[0].findReadyChild(lb6s)
+    if chB6 < 0 || n[0].getSockNetNs(chB6) != u32(402) { w.fail("tenant B v6 did not reach its own listener") }
+    if n[0].findReadyChild(lh6) >= 0 || n[0].findReadyChild(la6) >= 0 { w.fail("tenant B v6 leaked to another listener") }
+
+    let cc6 = n[0].allocSocketV6(mut &pool[0], pm, net.SOCK_KIND_TCP)
+    let _ns8 = n[0].setSockNetNs(mut &pool[0], pm, cc6, u32(403))
+    if n[0].tcpConnect6Ns(mut &pool[0], pm, cc6, lb6, u16(8080), int(403)) != i32(-ECONNREFUSED) {
+        w.fail("tenant C v6 reached a foreign/host listener on ::1")
+    }
+
+    // Release all sockets cleanly
+    n[0].releaseSocket(mut &pool[0], pm, ca4)
+    n[0].releaseSocket(mut &pool[0], pm, chA4)
+    n[0].releaseSocket(mut &pool[0], pm, cc4)
+    n[0].releaseSocket(mut &pool[0], pm, cv4)
+    n[0].releaseSocket(mut &pool[0], pm, chV4)
+    n[0].releaseSocket(mut &pool[0], pm, lh4)
+    n[0].releaseSocket(mut &pool[0], pm, la4)
+    n[0].releaseSocket(mut &pool[0], pm, lb4)
+    n[0].releaseSocket(mut &pool[0], pm, cb6)
+    n[0].releaseSocket(mut &pool[0], pm, chB6)
+    n[0].releaseSocket(mut &pool[0], pm, cc6)
+    n[0].releaseSocket(mut &pool[0], pm, lh6)
+    n[0].releaseSocket(mut &pool[0], pm, la6)
+    n[0].releaseSocket(mut &pool[0], pm, lb6s)
+    teardown(w)
+}
+
 // ---- the list -------------------------------------------------------------------
 
 pub fn name(i: int): &str {
@@ -1520,7 +1653,9 @@ pub fn name(i: int): &str {
         36 { "close-simultaneous" }
         37 { "close-rebind" }
         38 { "close-orphan-limit" }
-        else { "close-late-data" }
+        39 { "close-late-data" }
+        40 { "sock-lw-growable" }
+        else { "private-localhost" }
     }
 }
 
@@ -1570,7 +1705,9 @@ pub fn run(w: mut &world.World, i: int): u64 {
         36 { closeSimultaneous(w) }
         37 { closeRebind(w) }
         38 { closeOrphanLimit(w) }
-        else { closeLateData(w) }
+        39 { closeLateData(w) }
+        40 { sockLwGrowable(w) }
+        else { privateLocalhost(w) }
     }
     return world.ST_OK
 }

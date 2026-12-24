@@ -75,6 +75,8 @@ pub fn bspMain(
     x2: &lexvm.LexVmTable,
     y2: &net.TcpSocket,
     y3: &net.VipRouteEntry,
+    y4: &net.SockLw,
+    rp0: &tcb.ReusePortEntry,
     z2: &vfs.VfsNode,
     sc: &tcb.ServiceCtx,
     ee: &tcb.EevdfEnt,
@@ -616,6 +618,17 @@ ABI_SPECS = [
         "f_mask": 32,
     }),
     ("TcpSocket", "net_TcpSocket", None, 128, {}),
+    ("SockLw", "net_SockLw", 32, 32, {
+        "f_netNs": 20,
+        "f_ownerSvcSlot": 24,
+    }),
+    ("ReusePortEntry", "tcb_ReusePortEntry", 16, 16, {
+        "f_sockIdx": 0,
+        "f_port": 2,
+        "f_ownerCore": 4,
+        "f_active": 5,
+        "f_netNs": 8,
+    }),
     ("VfsNode", "vfs_VfsNode", None, 128, {}),
     ("PtySlot", "pty_PtySlot", None, 256, {}),
     ("LexVmRunState", "lexvm_LexVmRunState", 184, None, {
