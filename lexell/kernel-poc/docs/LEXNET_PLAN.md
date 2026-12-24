@@ -306,6 +306,9 @@ under traffic, and random tables against a plain linear search.
   own port does not, which was open before.
 - The HTTP ingress serves all services on one port, so it checks `ingress_from`
   itself and answers 403.
+- A team's service cannot connect to a node's ingress ports, which would lead past
+  `allow_from`. The failover witness was served there, on 9443. It now has port 9446,
+  for the cluster's nodes only: a manifest that names a witness must say `:9446`.
 
 Not built:
 
