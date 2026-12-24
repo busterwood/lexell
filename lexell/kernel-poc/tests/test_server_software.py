@@ -1297,12 +1297,12 @@ int main(void) {
     vips[511].weight      = 900;
     vips[511].allowed_teams_mask = 1ULL;
 
-    if (syscall(SYS_LEXELL_SET_VIP_TABLE, (long)vips, 512L) != 0) {
+    if (syscall(SYS_LEXELL_SET_VIP_TABLE, (long)vips, 512L, 0L, 0L) != 0) {
         fprintf(stderr, "SYS_LEXELL_SET_VIP_TABLE(512) failed errno=%d\n", errno);
         return 12;
     }
     /* Atomic flip test: reinstall 512 entries a second time */
-    if (syscall(SYS_LEXELL_SET_VIP_TABLE, (long)vips, 512L) != 0) {
+    if (syscall(SYS_LEXELL_SET_VIP_TABLE, (long)vips, 512L, 0L, 0L) != 0) {
         fprintf(stderr, "SYS_LEXELL_SET_VIP_TABLE flip failed errno=%d\n", errno);
         return 13;
     }
@@ -1329,7 +1329,7 @@ int main(void) {
     close(vfd);
 
     /* Free 16-page VIP hash table cleanly */
-    if (syscall(SYS_LEXELL_SET_VIP_TABLE, 0L, 0L) != 0) return 18;
+    if (syscall(SYS_LEXELL_SET_VIP_TABLE, 0L, 0L, 0L, 0L) != 0) return 18;
 
     printf("[gate58b @ core 0] concurrent_sockets=331 recycled=100 vip_routes=512 lexwire_ack=%s\n", ack);
     printf("GATE58B_SOCKETS_VIP_PASS\n");

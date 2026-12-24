@@ -182,9 +182,17 @@ pub fn seqGeq(a: u32, b: u32): bool {
 
 pub const SOCK_EXT_PER_CHUNK: int = 32
 pub const SOCK_LW_PER_CHUNK: int  = 128
-pub const VIP_MAX_ENTRIES: int = 1024
-pub const VIP_HASH_SLOTS: int  = 2048
-pub const VIP_HASH_MASK: u32   = 2047
+pub const VIP_MAX_ENTRIES: int        = 1024
+pub const VIP_HASH_SLOTS: int         = 2048
+pub const VIP_HASH_MASK: u32          = 2047
+pub const VIP_F_HAS_POLICY_ROW: u16   = 0x0001
+pub const VIP_F_REQUIRE_SRC_SLOT: u16 = 0x0002
+pub const POLICY_ROW_BYTES: int       = 256
+pub const POLICY_ROWS_OFFSET: u64     = 81920
+pub const POLICY_INDEX_OFFSET: u64    = 344064 // after the rows: serviceId -> its route, for routes with a row
+pub const SLOT_NONE: u16              = 2047   // a tenant that was given no service slot; no row admits it
+pub const LW_SLOT_VALID: u16          = 0x8000 // LexWire offset 6 carries a slot; older nodes send 0
+pub const VIP_TABLE_ORDER: int        = 7
 pub const LEXWIRE_PORT: u16    = 9445
 pub const LEXWIRE_MAGIC: u16   = 0x4c58
 pub const LEXWIRE_DATA: byte   = 0x01
@@ -1787,6 +1795,31 @@ pub fn (net: mut &CoreNet) setSockNetNs(pool: mut &pmm.FramePool, pm: arch.PhysM
     return true
 }
 
+pub fn (net: mut &CoreNet) setSockNsAndSlot(pool: mut &pmm.FramePool, pm: arch.PhysMapper, sIdx: int, ns: u32, svcSlot: u16): bool {
+    if ns == 0 && svcSlot == 0 && net.sockLwPhys == 0 { return true }
+    if sIdx < 0 || sIdx >= net.sockLoopEnd() { return false }
+    let ch = sIdx >> 7
+    if ch >= 512 { return false }
+    if net.sockLwPhys == 0 {
+        match pool.allocZeroed(pm) {
+            Some(p) { net.sockLwPhys = p }
+            None    { return false }
+        }
+    }
+    let dir = pm.sliceMut[u64](net.sockLwPhys, 512)
+    if dir[ch] == 0 {
+        if ns == 0 && svcSlot == 0 { return true }
+        match pool.allocZeroed(pm) {
+            Some(p) { dir[ch] = p }
+            None    { return false }
+        }
+    }
+    let sl = pm.sliceMut[SockLw](dir[ch], SOCK_LW_PER_CHUNK)
+    sl[sIdx & 127].netNs = ns
+    sl[sIdx & 127].ownerSvcSlot = svcSlot
+    return true
+}
+
 pub fn (net: &CoreNet) clearSockLwAll(pm: arch.PhysMapper, sIdx: int) {
     let _u = pm
     if net.sockLwPhys == 0 || sIdx < 0 || sIdx >= net.sockLoopEnd() { return }
@@ -1827,9 +1860,46 @@ pub fn (net: &CoreNet) isSockStale(pm: arch.PhysMapper, sIdx: int): bool {
 }
 
 pub fn (net: mut &CoreNet) freeVipAndLwTables(pool: mut &pmm.FramePool, pm: arch.PhysMapper) {
-    if net.vipTablePhys != 0 { pool.freeOrder(pm, net.vipTablePhys, 5); net.vipTablePhys = 0 }
+    if net.vipTablePhys != 0 { pool.freeOrder(pm, net.vipTablePhys, VIP_TABLE_ORDER); net.vipTablePhys = 0 }
     net.reclaimSockLw(pool, pm)
     net.vipCount = 0
+}
+
+// May a caller with this service slot reach the route that owns the row?
+pub fn (net: &CoreNet) policyRowAllows(pm: arch.PhysMapper, rowIdx: u16, slot: u16): bool {
+    if slot == 0 { return true } // the system
+    if net.vipTablePhys == 0 || int(rowIdx) >= VIP_MAX_ENTRIES || slot >= SLOT_NONE { return false }
+    let rowBase = net.vipTablePhys + POLICY_ROWS_OFFSET + u64(rowIdx) * u64(POLICY_ROW_BYTES)
+    let words = pm.sliceMut[u64](rowBase, 32)
+    return (words[int(slot >> 6)] & (u64(1) << int(slot & 63))) != 0
+}
+
+// Makes the route in `hashSlot` of a table under construction the one that
+// lookupPolicyRoute finds for its service. All routes of a service have equal rows.
+pub fn indexPolicyRoute(pm: arch.PhysMapper, table: u64, hashSlot: int, serviceId: u32) {
+    let tbl = pm.sliceMut[VipRouteEntry](table, VIP_HASH_SLOTS)
+    let ix = pm.sliceMut[u16](table + POLICY_INDEX_OFFSET, VIP_HASH_SLOTS)
+    var at = vipHash(serviceId, u16(0))
+    for _p in 0..VIP_HASH_SLOTS {
+        if ix[at] == 0 { ix[at] = u16(hashSlot + 1); return }
+        if tbl[int(ix[at]) - 1].serviceId == serviceId { return }
+        at = (at + 1) & int(VIP_HASH_MASK)
+    }
+}
+
+// A route of this service that has a policy row.
+fn (net: &CoreNet) lookupPolicyRoute(pm: arch.PhysMapper, serviceId: u32, outEntry: mut &VipRouteEntry): bool {
+    if net.vipTablePhys == 0 { return false }
+    let tbl = pm.sliceMut[VipRouteEntry](net.vipTablePhys, VIP_HASH_SLOTS)
+    let ix = pm.sliceMut[u16](net.vipTablePhys + POLICY_INDEX_OFFSET, VIP_HASH_SLOTS)
+    var at = vipHash(serviceId, u16(0))
+    for _p in 0..VIP_HASH_SLOTS {
+        if ix[at] == 0 { return false }
+        let cur = tbl[int(ix[at]) - 1]
+        if cur.serviceId == serviceId { outEntry = cur; return true }
+        at = (at + 1) & int(VIP_HASH_MASK)
+    }
+    return false
 }
 
 pub fn vipHash(vipIp: u32, vipPort: u16): int {
@@ -2523,7 +2593,7 @@ fn (net: mut &CoreNet) txTcpPayload4(
         putU16BE(pkt, 34, LEXWIRE_PORT); putU16BE(pkt, 36, LEXWIRE_PORT)
         putU16BE(pkt, 38, u16(44 + plen)); putU16BE(pkt, 40, 0)
         putU16BE(pkt, 42, LEXWIRE_MAGIC); pkt[44] = LEXWIRE_DATA; pkt[45] = lw.lwQos
-        putU16BE(pkt, 46, lw.lwEnclaveId); putU16BE(pkt, 48, 0)
+        putU16BE(pkt, 46, lw.lwEnclaveId); putU16BE(pkt, 48, LW_SLOT_VALID | lw.ownerSvcSlot)
         putU32BE(pkt, 50, lw.lwServiceId); putU32BE(pkt, 54, lw.lwGen)
     } else {
         net.writeEthIpHdr(pkt, sockIdx, 0, IP_PROTO_TCP, 20 + tcpHdrL + plen)
@@ -5712,7 +5782,7 @@ fn (net: mut &CoreNet) handleSynCookieAck6(
 fn (net: mut &CoreNet) handleTcpSyn(
     pool: mut &pmm.FramePool, pm: arch.PhysMapper, frame: &[byte], srcIp: u32, tcpOff: int, dataOff: int,
     srcPort: u16, dstPort: u16, seq: u32, flags: byte,
-    fromLw: bool, lwSvcId: u32, lwGen: u32, lwQos: byte, lwEncId: u16
+    fromLw: bool, lwSvcId: u32, lwGen: u32, lwQos: byte, lwEncId: u16, lwSrcSlot: u16
 ) {
     if (flags & TCP_SYN) != 0 && (flags & TCP_ACK) == 0 {
         let listenIdx = net.matchListenV4(net.guestIp, dstPort, -1)
@@ -5728,6 +5798,15 @@ fn (net: mut &CoreNet) handleTcpSyn(
         if fromLw {
             if lLw.lwEnabled == 0 || lLw.lwServiceId != lwSvcId || lLw.lwGen != lwGen {
                 net.sendLwStaleNack(pm, srcIp, &frame[6..12], lwSvcId, lwGen, 0, 0); return
+            }
+            // The sender has checked this too; its table may be older than ours.
+            var ve = zeroVipRoute()
+            if net.lookupPolicyRoute(pm, lwSvcId, mut &ve) {
+                if (lwSrcSlot & LW_SLOT_VALID) == 0 {
+                    if (ve.flags & VIP_F_REQUIRE_SRC_SLOT) != 0 { return }
+                } else if !net.policyRowAllows(pm, u16(ve.rsv & 0xffff), lwSrcSlot & ~LW_SLOT_VALID) {
+                    return
+                }
             }
             if lwQos == 1 { net.markSlaBoost(lLw.ownerTcb) }
         } else if lLw.lwEnabled != 0 { return }
@@ -6171,7 +6250,7 @@ fn (net: mut &CoreNet) handleTcpEstablished(
 
 fn (net: mut &CoreNet) handleTcp(
     pool: mut &pmm.FramePool, pm: arch.PhysMapper, frame: &[byte], srcIp: u32, tcpOff: int, tcpLen: int,
-    fromLw: bool, lwSvcId: u32, lwGen: u32, lwQos: byte, lwEncId: u16
+    fromLw: bool, lwSvcId: u32, lwGen: u32, lwQos: byte, lwEncId: u16, lwSrcSlot: u16
 ) {
     if tcpLen < 20 { return }
     let srcPort = getU16BE(frame, tcpOff + 0)
@@ -6211,7 +6290,7 @@ fn (net: mut &CoreNet) handleTcp(
             if ckIdx == -1 { net.sendReset(pm, frame, tcpOff) }
             return
         }
-        net.handleTcpSyn(pool, pm, frame, srcIp, tcpOff, dataOff, srcPort, dstPort, seq, flags, fromLw, lwSvcId, lwGen, lwQos, lwEncId)
+        net.handleTcpSyn(pool, pm, frame, srcIp, tcpOff, dataOff, srcPort, dstPort, seq, flags, fromLw, lwSvcId, lwGen, lwQos, lwEncId, lwSrcSlot)
         return
     }
     let mlw = net.getSockLw(pm, matchIdx)
@@ -6412,7 +6491,7 @@ fn (net: mut &CoreNet) handleIpv4(pool: mut &pmm.FramePool, pm: arch.PhysMapper,
     if proto == IP_PROTO_ICMP {
         net.handleIcmp(pool, pm, frame, srcIp, dstIp, ipPayloadOff, ipPayloadLen)
     } else if proto == IP_PROTO_TCP {
-        net.handleTcp(pool, pm, frame, srcIp, ipPayloadOff, ipPayloadLen, false, 0, 0, 0, 0)
+        net.handleTcp(pool, pm, frame, srcIp, ipPayloadOff, ipPayloadLen, false, 0, 0, 0, 0, 0)
     } else if proto == IP_PROTO_UDP {
         if ipPayloadLen >= 24 && getU16BE(frame, ipPayloadOff) == LEXWIRE_PORT && getU16BE(frame, ipPayloadOff + 2) == LEXWIRE_PORT {
             let uLen = int(getU16BE(frame, ipPayloadOff + 4))
@@ -6425,7 +6504,8 @@ fn (net: mut &CoreNet) handleIpv4(pool: mut &pmm.FramePool, pm: arch.PhysMapper,
                     let remotePort = getU16BE(frame, ipPayloadOff + 14)
                     net.handleLwStale(pool, pm, srcIp, lwSvcId, lwGen, localPort, remotePort)
                 } else if lwFlags == LEXWIRE_DATA && uLen >= 44 {
-                    net.handleTcp(pool, pm, frame, srcIp, ipPayloadOff + 24, uLen - 24, true, lwSvcId, lwGen, frame[ipPayloadOff + 11], getU16BE(frame, ipPayloadOff + 12))
+                    let lwSrcSlot = getU16BE(frame, ipPayloadOff + 14)
+                    net.handleTcp(pool, pm, frame, srcIp, ipPayloadOff + 24, uLen - 24, true, lwSvcId, lwGen, frame[ipPayloadOff + 11], getU16BE(frame, ipPayloadOff + 12), lwSrcSlot)
                 }
                 return
             }

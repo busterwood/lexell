@@ -667,7 +667,46 @@ fn syncClusterCatalogToRuntime(node: &raft.RaftNode, rtSt: &task.Shared[RuntimeS
             r.teamSecrets.put(kv.key.clone(), kv.val.clone())
         }
     })
+    let reqSrcSlot = match node.getCatalog(raft.CAT_META, "lexnet_require_src_slot") {
+        Some(v) { strings.trim(&v) == "1" }
+        None { false }
+    }
     let svcRows = node.listCatalog(raft.CAT_SERVICES).unwrapOr([])
+    var newSlots: FastMap[str, int] = newFastMap()
+    for kv in &svcRows {
+        if strings.startsWith(&kv.key, "slot/") {
+            let sName = kv.key[5..len(kv.key)].toStr()
+            let sVal = strings.parseIntOpt(&strings.trim(&kv.val)).unwrapOr(0)
+            if len(sName) > 0 && sVal >= 1 && sVal <= 1023 {
+                newSlots.put(sName, sVal)
+            }
+        }
+    }
+    var slotsChanged = false
+    var reqSrcChanged = false
+    rtSt.with(fn(r: mut &RuntimeState) {
+        if r.requireSrcSlot != reqSrcSlot {
+            r.requireSrcSlot = reqSrcSlot
+            reqSrcChanged = true
+        }
+        let newKeys = newSlots.keys()
+        if len(newKeys) != len(r.svcSlots.keys()) {
+            slotsChanged = true
+        } else {
+            for k in &newKeys {
+                if r.svcSlots.getOr(k, -1) != newSlots.getOr(k, -2) {
+                    slotsChanged = true
+                    break
+                }
+            }
+        }
+        if slotsChanged {
+            r.svcSlots = newFastMap()
+            for k in &newKeys {
+                r.svcSlots.put(k.clone(), newSlots.getOr(k, 0))
+            }
+        }
+    })
     var vipChanged = false
     for kv in &svcRows {
         if strings.startsWith(&kv.key, "vip/route/") {
@@ -682,7 +721,7 @@ fn syncClusterCatalogToRuntime(node: &raft.RaftNode, rtSt: &task.Shared[RuntimeS
             }
         }
     }
-    if vipChanged { let _ = applyVipTable(rtSt, gossipSt) }
+    if vipChanged || slotsChanged || reqSrcChanged { let _ = applyVipTable(rtSt, gossipSt) }
     recomputeVipMasksAndApply(rtSt, gossipSt)
     for kv in &svcRows {
         if strings.startsWith(&kv.key, "lease/") {
@@ -889,6 +928,10 @@ pub fn raftActorLoop(arg: ActorArg): int {
 
 // ---- VIP Routing, Managed Services & Hot-Standby Failover
 
+pub const VIP_F_HAS_POLICY_ROW: int   = 0x0001
+pub const VIP_F_REQUIRE_SRC_SLOT: int = 0x0002
+pub const POLICY_ROW_BYTES: int       = 256
+
 pub type VipEntry = value record {
     pub vipIp: u32
     pub vipPort: u16
@@ -899,6 +942,7 @@ pub type VipEntry = value record {
     pub enclaveId: int
     pub serviceId: int
     pub generation: int
+    pub svcSlot: int
     pub ownerTeamId: u16
     pub allowedTeamsMask: u64
     pub exposeIngress: bool
@@ -915,6 +959,7 @@ pub type VipAclMeta = record {
     pub ownerTeamName: str
     pub shortSvcName: str
     pub visibility: []str
+    pub allowFrom: []str
     pub exposeIngress: bool
 }
 
@@ -942,6 +987,7 @@ pub type ManagedSvc = record {
     pub pid: i32
     pub serviceId: int
     pub generation: int
+    pub svcSlot: int
     pub teamId: int
     pub teamName: str
     pub rootDir: str
@@ -1051,6 +1097,8 @@ pub type RuntimeState = record {
     pub serviceLogs: FastMap[str, ServiceLogRing]
     pub logPipes: []ServiceLogPipe
     pub drainedNodes: FastMap[int, bool]
+    pub svcSlots: FastMap[str, int]
+    pub requireSrcSlot: bool
 }
 
 pub fn emptyClusterLease(): ClusterLease {
@@ -1165,22 +1213,75 @@ pub fn recomputeVipMasksAndApply(rt: &task.Shared[RuntimeState], gossipSt: &task
 }
 
 // The kernel publishes one table at a time and refuses a second meanwhile.
-fn setVipTable(tablePtr: int, n: int): int {
+fn setVipTable(tablePtr: int, n: int, policyPtr: int, pubFlags: int): int {
     while true {
-        let rc = conf.sysCall(conf.SYS_LEXELL_SET_VIP_TABLE, tablePtr, n, 0, 0, 0)
+        let rc = conf.sysCall(conf.SYS_LEXELL_SET_VIP_TABLE, tablePtr, n, policyPtr, pubFlags, 0)
         if rc != -11 { return rc } // not -EAGAIN
         let _ = conf.sysCall(24, 0, 0, 0, 0, 0) // sched_yield
     }
 }
 
+fn ptrToInt(m: &ffi.Mem): int {
+    var pBox = ffi.alloc(8)
+    pBox.setPtr(0, m.ptr())
+    var ptrInt = 0
+    for b in 0..8 { ptrInt |= (int(pBox.get(b)) << (b * 8)) }
+    return ptrInt
+}
+
+fn setPolicyRowBit(policyBuf: mut &[]byte, rowIdx: int, slot: int) {
+    if rowIdx < 0 || slot < 0 || slot >= 2048 { return }
+    let byteOff = rowIdx * POLICY_ROW_BYTES + (slot >> 3)
+    policyBuf[byteOff] = policyBuf[byteOff] | byte(1 << (slot & 7))
+}
+
+fn lookupSvcSlot(svcSlots: &FastMap[str, int], ownerTeamName: &str, name: &str): int {
+    match svcSlots.get(name) {
+        Some(s) { if s >= 1 && s <= 1023 { return s } }
+        None {}
+    }
+    if len(ownerTeamName) > 0 && strings.indexOf(name, "/", 0) < 0 {
+        let qual = ownerTeamName + "/" + name
+        match svcSlots.get(&qual) {
+            Some(s) { if s >= 1 && s <= 1023 { return s } }
+            None {}
+        }
+    }
+    return 0
+}
+
 pub fn applyVipTable(rt: &task.Shared[RuntimeState], gossipSt: &task.Shared[gossip.GossipState]): int {
     var routes: []VipEntry = []
+    var metas: []Option[VipAclMeta] = []
+    var slotsSnap: FastMap[str, int] = newFastMap()
+    var reqSrc = false
     rt.with(fn(r: mut &RuntimeState) {
-        for x in &r.vipRoutes { append(mut &routes, x) }
+        reqSrc = r.requireSrcSlot
+        for k in r.svcSlots.keys() {
+            slotsSnap.put(k.clone(), r.svcSlots.getOr(&k, 0))
+        }
+        for x in &r.vipRoutes {
+            append(mut &routes, x)
+            let k = x.serviceId.toStr()
+            match r.vipAclMeta.get(&k) {
+                Some(m) {
+                    var vc: []str = []
+                    for v in &m.visibility { append(mut &vc, v.clone()) }
+                    var afc: []str = []
+                    for a in &m.allowFrom { append(mut &afc, a.clone()) }
+                    append(mut &metas, Some(VipAclMeta{
+                        serviceId: m.serviceId, ownerTeamId: m.ownerTeamId,
+                        ownerTeamName: m.ownerTeamName.clone(), shortSvcName: m.shortSvcName.clone(),
+                        visibility: vc, allowFrom: afc, exposeIngress: m.exposeIngress
+                    }))
+                }
+                None { append(mut &metas, None) }
+            }
+        }
     })
     let n = len(routes)
     if n == 0 {
-        return setVipTable(0, 0)
+        return setVipTable(0, 0, 0, 0)
     }
     var weights: []int = []
     gossipSt.with(fn(g: mut &gossip.GossipState) {
@@ -1198,12 +1299,43 @@ pub fn applyVipTable(rt: &task.Shared[RuntimeState], gossipSt: &task.Shared[goss
             append(mut &weights, w)
         }
     })
+    var anyPolicyRow = false
+    for mOpt in &metas {
+        match mOpt {
+            Some(m) { if len(m.allowFrom) > 0 { anyPolicyRow = true; break } }
+            None {}
+        }
+    }
+    var policyBuf: []byte = if anyPolicyRow { array(n * POLICY_ROW_BYTES, byte(0)) } else { [] }
     var buf = array(n * 40, byte(0))
     for i in 0..n {
         let r = routes[i]
         let off = i * 40
+        var rFlags = 0
+        var rRsv = 0
+        match &metas[i] {
+            Some(m) {
+                if len(m.allowFrom) > 0 {
+                    rFlags = VIP_F_HAS_POLICY_ROW
+                    if reqSrc { rFlags = rFlags | VIP_F_REQUIRE_SRC_SLOT }
+                    rRsv = i
+                    setPolicyRowBit(mut &policyBuf, i, 0) // system
+                    if r.svcSlot >= 1 && r.svcSlot <= 1023 {
+                        setPolicyRowBit(mut &policyBuf, i, r.svcSlot) // self
+                    }
+                    for aName in &m.allowFrom {
+                        let aSlot = lookupSvcSlot(&slotsSnap, &m.ownerTeamName, aName)
+                        if aSlot >= 1 && aSlot <= 1023 {
+                            setPolicyRowBit(mut &policyBuf, i, aSlot)
+                        }
+                    }
+                }
+            }
+            None {}
+        }
         binary.setU32LE(mut &buf, off + 0, int(r.vipIp))
         binary.setU16LE(mut &buf, off + 4, int(r.vipPort))
+        binary.setU16LE(mut &buf, off + 6, rFlags)
         binary.setU32LE(mut &buf, off + 8, int(r.targetIp))
         binary.setU16LE(mut &buf, off + 12, int(r.targetPort))
         buf[off + 14] = byte(r.qosClass & 0xff)
@@ -1212,7 +1344,7 @@ pub fn applyVipTable(rt: &task.Shared[RuntimeState], gossipSt: &task.Shared[goss
         binary.setU32LE(mut &buf, off + 20, r.generation)
         binary.setU16LE(mut &buf, off + 24, weights[i])
         binary.setU16LE(mut &buf, off + 26, int(r.ownerTeamId))
-        binary.setU32LE(mut &buf, off + 28, 0)
+        binary.setU32LE(mut &buf, off + 28, rRsv)
         let effMask = if r.allowedTeamsMask != u64(0) { r.allowedTeamsMask } else { u64(1) }
         for b in 0..8 {
             buf[off + 32 + b] = byte((effMask >> (b * 8)) & u64(0xff))
@@ -1220,11 +1352,15 @@ pub fn applyVipTable(rt: &task.Shared[RuntimeState], gossipSt: &task.Shared[goss
     }
     var m = ffi.alloc(n * 40)
     for j in 0..(n * 40) { m.set(j, buf[j]) }
-    var pBox = ffi.alloc(8)
-    pBox.setPtr(0, m.ptr())
-    var ptrInt = 0
-    for b in 0..8 { ptrInt |= (int(pBox.get(b)) << (b * 8)) }
-    let _rc = setVipTable(ptrInt, n)
+    let ptrInt = ptrToInt(&m)
+    var policyPtr = 0
+    var pMem = ffi.alloc(if anyPolicyRow { n * POLICY_ROW_BYTES } else { 1 })
+    if anyPolicyRow {
+        for j in 0..(n * POLICY_ROW_BYTES) { pMem.set(j, policyBuf[j]) }
+        policyPtr = ptrToInt(&pMem)
+    }
+    let pubFlags = if reqSrc { VIP_F_REQUIRE_SRC_SLOT } else { 0 }
+    let _rc = setVipTable(ptrInt, n, policyPtr, pubFlags)
     if _rc == 0 && n > 0 {
         conf.emitGarp(&conf.formatIpv4U32(routes[0].vipIp))
     }
@@ -1275,12 +1411,18 @@ pub fn applyVipSyncReq(
     let ownerTName = conf.optStr(&vReq.ownerTeamName)
     let svcIdVal = conf.optInt(&vReq.serviceId, 0)
     let genVal = conf.optInt(&vReq.generation, 1)
+    let svcSlotVal = conf.optInt(&vReq.svcSlot, 0)
     let exposeIng = conf.optBool(&vReq.exposeIngress, false)
     let vipIpU32 = conf.parseIpv4U32(&vReq.vipIp)
     let tgtIpU32 = conf.parseIpv4U32(&vReq.targetIp)
     var visCopy: []str = []
     match &vReq.visibility {
         Some(vs) { for x in vs { append(mut &visCopy, x.clone()) } }
+        None {}
+    }
+    var allowFromCopy: []str = []
+    match &vReq.allowFrom {
+        Some(afs) { for x in afs { if len(x) > 0 { append(mut &allowFromCopy, x.clone()) } } }
         None {}
     }
     var allowedMask: u64 = match &vReq.allowedTeamsMaskHex {
@@ -1295,7 +1437,7 @@ pub fn applyVipSyncReq(
         vipIp: vipIpU32, vipPort: u16(vReq.vipPort),
         targetNode: vReq.targetNode, targetIp: tgtIpU32, targetPort: u16(vReq.targetPort),
         qosClass: conf.optInt(&vReq.qosClass, 1), enclaveId: conf.optInt(&vReq.enclaveId, 1),
-        serviceId: svcIdVal, generation: genVal,
+        serviceId: svcIdVal, generation: genVal, svcSlot: svcSlotVal,
         ownerTeamId: u16(ownerTid), allowedTeamsMask: allowedMask,
         exposeIngress: exposeIng
     }
@@ -1312,9 +1454,22 @@ pub fn applyVipSyncReq(
                     } else if x.targetNode == entry.targetNode && x.targetIp == entry.targetIp &&
                               x.targetPort == entry.targetPort && x.qosClass == entry.qosClass &&
                               x.enclaveId == entry.enclaveId && x.generation == entry.generation &&
+                              x.svcSlot == entry.svcSlot &&
                               x.ownerTeamId == entry.ownerTeamId && x.allowedTeamsMask == entry.allowedTeamsMask &&
                               x.exposeIngress == entry.exposeIngress {
-                        sameRoute = true
+                        var sameAf = true
+                        match r.vipAclMeta.get(&svcIdVal.toStr()) {
+                            Some(em) {
+                                if len(em.allowFrom) != len(allowFromCopy) { sameAf = false }
+                                else {
+                                    for ai in 0..len(allowFromCopy) {
+                                        if em.allowFrom[ai] != allowFromCopy[ai] { sameAf = false; break }
+                                    }
+                                }
+                            }
+                            None { if len(allowFromCopy) > 0 { sameAf = false } }
+                        }
+                        sameRoute = sameAf
                     }
                     break
                 }
@@ -1323,12 +1478,14 @@ pub fn applyVipSyncReq(
                 sameSvcName = true
             }
         }
-        if !skipStale && ownerTid > 0 {
+        if !skipStale && (ownerTid > 0 || len(allowFromCopy) > 0 || r.vipAclMeta.get(&svcIdVal.toStr()).isSome()) {
             var vc: []str = []
             for x in &visCopy { append(mut &vc, x.clone()) }
+            var afc: []str = []
+            for x in &allowFromCopy { append(mut &afc, x.clone()) }
             r.vipAclMeta.put(svcIdVal.toStr(), VipAclMeta{
                 serviceId: svcIdVal, ownerTeamId: ownerTid, ownerTeamName: ownerTName.clone(),
-                shortSvcName: shortN.clone(), visibility: vc, exposeIngress: exposeIng
+                shortSvcName: shortN.clone(), visibility: vc, allowFrom: afc, exposeIngress: exposeIng
             })
         }
     })
@@ -1555,7 +1712,7 @@ pub fn execInService(rt: &task.Shared[RuntimeState], svcName: &str, cmd: &str, a
     if len(cmd) == 0 { return Err("missing command") }
     var found = false
     var target = ManagedSvc{
-        name: "", pid: i32(0), serviceId: 0, generation: 0, teamId: 0, teamName: "", rootDir: "",
+        name: "", pid: i32(0), serviceId: 0, generation: 0, svcSlot: 0, teamId: 0, teamName: "", rootDir: "",
         uid: 0, gid: 0, capsMask: 0, memLimitPages: 0, maxTasks: 0, isolationFlags: 0, logicalPort: 0, vipU32: u32(0),
         vipIp: "", vipPort: 0, targetNode: 0, targetPort: 0, standbyNode: -1, standbyReplPort: 0, witnessNode: -1,
         qosClass: 1, coupling: 0, partitionPolicy: 0, deterministicPair: false, role: "", fenced: false,
@@ -1566,7 +1723,7 @@ pub fn execInService(rt: &task.Shared[RuntimeState], svcName: &str, cmd: &str, a
             if m.name == svcName {
                 found = true
                 target = ManagedSvc{
-                    name: m.name.clone(), pid: m.pid, serviceId: m.serviceId, generation: m.generation,
+                    name: m.name.clone(), pid: m.pid, serviceId: m.serviceId, generation: m.generation, svcSlot: m.svcSlot,
                     teamId: m.teamId, teamName: m.teamName.clone(), rootDir: m.rootDir.clone(),
                     uid: m.uid, gid: m.gid, capsMask: m.capsMask, memLimitPages: m.memLimitPages,
                     maxTasks: m.maxTasks, isolationFlags: m.isolationFlags, logicalPort: m.logicalPort, vipU32: m.vipU32,
@@ -1599,7 +1756,7 @@ pub fn execInService(rt: &task.Shared[RuntimeState], svcName: &str, cmd: &str, a
             let effExecQos = if target.qosClass >= 1 && target.qosClass <= 3 { target.qosClass } else { 2 }
             let _e = conf.sysCall(conf.SYS_LEXELL_SET_ENCLAVE, effExecQos, 0, execEncFlags, 0, 0)
         }
-        var scMem = ffi.alloc(36)
+        var scMem = ffi.alloc(38)
         let vipVal = int(target.vipU32)
         for b in 0..4 { scMem.set(0 + b, byte((target.serviceId >> (b * 8)) & 0xff)) }
         for b in 0..4 { scMem.set(4 + b, byte((target.generation >> (b * 8)) & 0xff)) }
@@ -1613,7 +1770,8 @@ pub fn execInService(rt: &task.Shared[RuntimeState], svcName: &str, cmd: &str, a
         scMem.set(30, byte(target.isolationFlags & 0xff)); scMem.set(31, byte((target.isolationFlags >> 8) & 0xff))
         scMem.set(32, byte(0)); scMem.set(33, byte(0))
         scMem.set(34, byte(target.teamId & 0xff)); scMem.set(35, byte((target.teamId >> 8) & 0xff))
-        let _s = conf.sysCallPtr(conf.SYS_LEXELL_SET_SERVICE_CTX, conf.SVC_CTX_EXT_MAGIC, scMem.ptr(), 36, 0, 0)
+        scMem.set(36, byte(target.svcSlot & 0xff)); scMem.set(37, byte((target.svcSlot >> 8) & 0xff))
+        let _s = conf.sysCallPtr(conf.SYS_LEXELL_SET_SERVICE_CTX, conf.SVC_CTX_EXT_MAGIC, scMem.ptr(), 38, 0, 0)
         if len(target.rootDir) > 0 {
             let rBytes = conf.cStrBytes(&target.rootDir)
             if conf.procChroot(&rBytes) != i32(0) { conf.procExit(i32(125)) }
@@ -1665,6 +1823,7 @@ pub fn spawnLocalService(
     let roleStr = conf.optStr(&req.role)
     let svcId = conf.optInt(&req.serviceId, 0)
     let gen = conf.optInt(&req.generation, 0)
+    let svcSlotVal = conf.optInt(&req.svcSlot, 0)
     let teamId = conf.optInt(&req.teamId, 0)
     let teamName = conf.optStr(&req.teamName)
     let uidVal = if svcId > 0 { conf.optInt(&req.uid, 10000 + svcId) } else { conf.optInt(&req.uid, 0) }
@@ -1880,7 +2039,7 @@ pub fn spawnLocalService(
                 let effQos = if qosClass >= 1 && qosClass <= 3 { qosClass } else { 2 }
                 let _e = conf.sysCall(conf.SYS_LEXELL_SET_ENCLAVE, effQos, 0, enclaveFlags, 0, 0)
             }
-            var scMem = ffi.alloc(36)
+            var scMem = ffi.alloc(38)
             for b in 0..4 { scMem.set(0 + b, byte((svcId >> (b * 8)) & 0xff)) }
             for b in 0..4 { scMem.set(4 + b, byte((gen >> (b * 8)) & 0xff)) }
             for b in 0..4 { scMem.set(8 + b, byte((vipU32 >> (b * 8)) & 0xff)) }
@@ -1893,7 +2052,8 @@ pub fn spawnLocalService(
             scMem.set(30, byte(isoFlagsVal & 0xff)); scMem.set(31, byte((isoFlagsVal >> 8) & 0xff))
             scMem.set(32, byte(auxPortVal & 0xff)); scMem.set(33, byte((auxPortVal >> 8) & 0xff))
             scMem.set(34, byte(teamId & 0xff)); scMem.set(35, byte((teamId >> 8) & 0xff))
-            let _s = conf.sysCallPtr(conf.SYS_LEXELL_SET_SERVICE_CTX, conf.SVC_CTX_EXT_MAGIC, scMem.ptr(), 36, 0, 0)
+            scMem.set(36, byte(svcSlotVal & 0xff)); scMem.set(37, byte((svcSlotVal >> 8) & 0xff))
+            let _s = conf.sysCallPtr(conf.SYS_LEXELL_SET_SERVICE_CTX, conf.SVC_CTX_EXT_MAGIC, scMem.ptr(), 38, 0, 0)
             if len(rootDir) > 0 {
                 let rBytes = conf.cStrBytes(&rootDir)
                 if conf.procChroot(&rBytes) != i32(0) { conf.procExit(i32(125)) }
@@ -1935,7 +2095,7 @@ pub fn spawnLocalService(
             let effRole = if len(roleStr) > 0 { roleStr.clone() } else { "Stateless" }
             rt.with(fn(r: mut &RuntimeState) {
                 append(mut &r.managed, ManagedSvc{
-                    name: instName.clone(), pid: pid, serviceId: svcId, generation: gen,
+                    name: instName.clone(), pid: pid, serviceId: svcId, generation: gen, svcSlot: svcSlotVal,
                     teamId: teamId, teamName: teamName.clone(), rootDir: rootDir.clone(),
                     uid: uidVal, gid: gidVal, capsMask: capsMask, memLimitPages: memLimit,
                     maxTasks: maxTasksVal, isolationFlags: isoFlagsVal, logicalPort: effLogicalPort,
@@ -2198,6 +2358,8 @@ pub fn leaseAndFailoverTask(arg: LeaseTaskArg): int {
                         var ownerTid = 0
                         var ownerTName = ""
                         var visCopy: []str = []
+                        var allowFromCopy: []str = []
+                        var savedSvcSlot = 0
                         var exposeIng = false
                         var existingMask: u64 = u64(1)
                         var haveExistingMask = false
@@ -2208,12 +2370,14 @@ pub fn leaseAndFailoverTask(arg: LeaseTaskArg): int {
                                     ownerTName = m.ownerTeamName.clone()
                                     exposeIng = m.exposeIngress
                                     for v in &m.visibility { append(mut &visCopy, v.clone()) }
+                                    for af in &m.allowFrom { append(mut &allowFromCopy, af.clone()) }
                                 }
                                 None {}
                             }
                             for ve in &r.vipRoutes {
                                 if ve.serviceId == svcId {
                                     if ownerTid == 0 && ve.ownerTeamId > u16(0) { ownerTid = int(ve.ownerTeamId) }
+                                    if savedSvcSlot == 0 && ve.svcSlot > 0 { savedSvcSlot = ve.svcSlot }
                                     if ve.exposeIngress { exposeIng = true }
                                     if ve.allowedTeamsMask != u64(0) {
                                         existingMask = ve.allowedTeamsMask
@@ -2240,9 +2404,11 @@ pub fn leaseAndFailoverTask(arg: LeaseTaskArg): int {
                             enclaveId: Some(1),
                             serviceId: Some(svcId),
                             generation: Some(newGen),
+                            svcSlot: if savedSvcSlot > 0 { Some(savedSvcSlot) } else { None },
                             ownerTeamId: Some(ownerTid),
                             ownerTeamName: if len(ownerTName) > 0 { Some(ownerTName.clone()) } else { None },
                             visibility: Some(visCopy),
+                            allowFrom: if len(allowFromCopy) > 0 { Some(allowFromCopy) } else { None },
                             allowedTeamsMaskHex: Some(conf.u64ToHex(allowedMask)),
                             exposeIngress: Some(exposeIng)
                         }
@@ -2255,6 +2421,7 @@ pub fn leaseAndFailoverTask(arg: LeaseTaskArg): int {
                                     vipIp: conf.parseIpv4U32(&vipIp), vipPort: u16(vipPort),
                                     targetNode: stbNode, targetIp: conf.parseIpv4U32(&stbIp), targetPort: u16(tgtPort),
                                     qosClass: qosClass, enclaveId: 1, serviceId: svcId, generation: newGen,
+                                    svcSlot: savedSvcSlot,
                                     ownerTeamId: u16(ownerTid), allowedTeamsMask: allowedMask,
                                     exposeIngress: exposeIng
                                 }

@@ -577,6 +577,7 @@ fn syncVipRoutesToNode(cfg: &conf.LexPlexConf, rtSt: &task.Shared[rt.RuntimeStat
     for ve in &routes {
         let svcName = namesBySvcId.getOr(&ve.serviceId, "")
         var visOpt: Option[[]str] = None
+        var allowFromOpt: Option[[]str] = None
         var ownerTeamNameOpt: Option[str] = None
         match metaBySvcId.get(&ve.serviceId) {
             Some(m) {
@@ -584,6 +585,11 @@ fn syncVipRoutesToNode(cfg: &conf.LexPlexConf, rtSt: &task.Shared[rt.RuntimeStat
                 var vc: []str = []
                 for v in &m.visibility { append(mut &vc, v.clone()) }
                 visOpt = Some(vc)
+                if len(m.allowFrom) > 0 {
+                    var afc: []str = []
+                    for a in &m.allowFrom { append(mut &afc, a.clone()) }
+                    allowFromOpt = Some(afc)
+                }
             }
             None {}
         }
@@ -598,9 +604,11 @@ fn syncVipRoutesToNode(cfg: &conf.LexPlexConf, rtSt: &task.Shared[rt.RuntimeStat
             enclaveId: Some(ve.enclaveId),
             serviceId: Some(ve.serviceId),
             generation: Some(ve.generation),
+            svcSlot: if ve.svcSlot > 0 { Some(ve.svcSlot) } else { None },
             ownerTeamId: Some(int(ve.ownerTeamId)),
             ownerTeamName: ownerTeamNameOpt,
             visibility: visOpt,
+            allowFrom: allowFromOpt,
             allowedTeamsMaskHex: Some(conf.u64ToHex(ve.allowedTeamsMask)),
             exposeIngress: Some(ve.exposeIngress)
         }
@@ -1153,6 +1161,42 @@ fn intInList(xs: &[]int, v: int): bool {
     return false
 }
 
+// The service's slot (1..1023), the identity that allow_from is checked by. It is kept
+// in Raft under "slot/<name>" and never given to another service. Two deploys may pick
+// the same free one at once: the later in the log always sees the earlier when it reads
+// back, and picks again.
+fn ensureSvcSlot(mbox: &task.Shared[rt.Mailbox], name: &str): Result[int, str] {
+    for _try in 0..8 {
+        let task.Handoff{promise: pg, future: fg} = task.promise[[]raft.CatalogKV]()
+        rt.postCmd(mbox, rt.RaftCmd.GetServices{done: pg})
+        var mine = 0
+        var used: FastMap[int, bool] = newFastMap()
+        match fg.waitFor(2000) {
+            Ok(rows) {
+                for kv in &rows {
+                    if !strings.startsWith(&kv.key, "slot/") { continue }
+                    let slot = strings.parseIntOpt(&strings.trim(&kv.val)).unwrapOr(0)
+                    if kv.key[5..len(kv.key)] == name { mine = slot } else { used.put(slot, true) }
+                }
+            }
+            Err(_) { return Err("cannot read service slots") }
+        }
+        if mine >= 1 && mine <= 1023 && !used.getOr(&mine, false) { return Ok(mine) }
+        var free = 1
+        while free <= 1023 && used.getOr(&free, false) { free += 1 }
+        if free > 1023 { return Err("service slots exhausted") }
+        let task.Handoff{promise: ps, future: fs} = task.promise[Result[u64, str]]()
+        rt.postCmd(mbox, rt.RaftCmd.Propose{
+            ops: [raft.CatalogOp{treeKind: raft.CAT_SERVICES, isDel: false, key: "slot/" + name, val: free.toStr()}], done: ps
+        })
+        match fs.waitFor(3000) {
+            Ok(r) { match r { Ok(_) {} Err(e) { return Err(e) } } }
+            Err(_) { return Err("raft timeout") }
+        }
+    }
+    return Err("no unique service slot")
+}
+
 fn handleDeploy(
     c: &net.Conn,
     cfg: &conf.LexPlexConf,
@@ -1337,7 +1381,7 @@ fn handleDeploy(
             Ok(rows) {
                 let tPfx = effTeamName + "/"
                 for kv in &rows {
-                    if strings.startsWith(&kv.key, "deploy/") || strings.startsWith(&kv.key, "vip/") || strings.startsWith(&kv.key, "lease/") { continue }
+                    if strings.startsWith(&kv.key, "deploy/") || strings.startsWith(&kv.key, "vip/") || strings.startsWith(&kv.key, "lease/") || strings.startsWith(&kv.key, "slot/") { continue }
                     if strings.startsWith(&kv.key, &tPfx) {
                         let kSvc = extractSpecInt(&kv.val, "svc", 0)
                         if kSvc >= effTeamId * 1000 && kSvc < (effTeamId + 1) * 1000 {
@@ -1383,9 +1427,32 @@ fn handleDeploy(
         effIsoFlagsOpt = Some(conf.SVC_ISO_ALL)
     }
 
+    var allowFromList: []str = []
+    match &req.allowFrom {
+        Some(afs) {
+            for af in afs {
+                let t = strings.trim(af)
+                if len(t) == 0 { continue }
+                if strings.indexOf(&t, "/", 0) < 0 && len(effTeamName) > 0 {
+                    append(mut &allowFromList, effTeamName + "/" + t)
+                } else {
+                    append(mut &allowFromList, t)
+                }
+            }
+        }
+        None {}
+    }
+    // An empty list lets nobody else in; without a list the team rules apply.
+    if req.allowFrom.isSome() && len(allowFromList) == 0 { append(mut &allowFromList, name.clone()) }
+
     let tgtIpOpt = rt.findClusterPeerIp(cp, tgtNode)
     if tgtIpOpt.isNone() {
         conf.httpReply(c, "400 Bad Request", "{\"error\":\"bad targetNode\"}\n"); return
+    }
+    var svcSlot = 0
+    match ensureSvcSlot(mbox, &name) {
+        Ok(s) { svcSlot = s }
+        Err(e) { conf.httpReply(c, "503 Service Unavailable", &("{\"error\":\"" + conf.jsonEscape(&e) + "\"}\n")); return }
     }
     let tgtIp = tgtIpOpt.unwrap()
 
@@ -1443,6 +1510,8 @@ fn handleDeploy(
         var allowedMask: u64 = u64(1)
         var visForVip: []str = []
         for vx in &visTeams { append(mut &visForVip, vx.clone()) }
+        var afForVip: []str = []
+        for afx in &allowFromList { append(mut &afForVip, afx.clone()) }
         rtSt.with(fn(r: mut &rt.RuntimeState) {
             allowedMask = rt.computeAllowedTeamsMask(&r.teams, effTeamId, &effTeamName, &shortName, &visForVip)
         })
@@ -1457,9 +1526,11 @@ fn handleDeploy(
             enclaveId: Some(1),
             serviceId: Some(svcId),
             generation: Some(gen),
+            svcSlot: Some(svcSlot),
             ownerTeamId: Some(effTeamId),
             ownerTeamName: Some(effTeamName.clone()),
             visibility: Some(visForVip),
+            allowFrom: if len(afForVip) > 0 { Some(afForVip) } else { None },
             allowedTeamsMaskHex: Some(conf.u64ToHex(allowedMask)),
             exposeIngress: Some(exposeIng)
         }
@@ -1533,6 +1604,7 @@ fn handleDeploy(
         role: Some(effRole.clone()),
         serviceId: Some(svcId),
         generation: Some(gen),
+        svcSlot: Some(svcSlot),
         teamId: Some(effTeamId),
         teamName: Some(effTeamName.clone()),
         uid: effUidOpt,
@@ -2408,11 +2480,16 @@ fn handlePostRollback(
     if svcKeyOpt.isNone() { return }
     let svcKey = svcKeyOpt.unwrap()
     var svcVal = ""
+    var routeVal = ""
+    let routeKey = "vip/route/" + svcKey
     let task.Handoff{promise: p, future: f} = task.promise[[]raft.CatalogKV]()
     rt.postCmd(mbox, rt.RaftCmd.GetServices{done: p})
     match f.waitFor(2000) {
         Ok(rows) {
-            for kv in &rows { if kv.key == svcKey { svcVal = kv.val.clone(); break } }
+            for kv in &rows {
+                if kv.key == svcKey { svcVal = kv.val.clone() }
+                if kv.key == routeKey { routeVal = kv.val.clone() }
+            }
         }
         Err(_) {}
     }
@@ -2438,6 +2515,23 @@ fn handlePostRollback(
         vipIp = vipAndPort[0..col].toStr()
         vipPort = strings.parseIntOpt(&vipAndPort[(col + 1)..len(vipAndPort)]).unwrapOr(0)
     }
+    // Who may reach the service is not part of the old version: it stays as it is.
+    var allowFrom: Option[[]str] = None
+    var visJson = "[]"
+    var expose = false
+    if len(routeVal) > 0 {
+        match json.decode[conf.VipSyncReq](&routeVal) {
+            Ok(route) {
+                allowFrom = route.allowFrom.clone()
+                match &route.visibility { Some(vs) { visJson = json.encode(vs) } None {} }
+                expose = conf.optBool(&route.exposeIngress, false)
+            }
+            Err(_) {
+                conf.httpReply(c, "500 Internal Server Error", "{\"ok\":false,\"error\":\"unreadable route\"}\n")
+                return
+            }
+        }
+    }
     let depObj = conf.DeployReq{
         name: svcKey, manifestHash: prevH, sourceIp: Some(cfg.ip.clone()),
         vipIp: if len(vipIp) > 0 { Some(vipIp) } else { None },
@@ -2450,10 +2544,10 @@ fn handlePostRollback(
         isolationFlags: None, partitionPolicy: None, deterministicPair: None, role: None,
         standbyNode: None, standbyReplPort: None, witnessNode: None, rootfs: Some(true),
         trackManifest: Some(true), count: Some(repVal), ingressPort: None, ingressPorts: None,
-        exposeIngress: None, arg1: None, arg2: None, arg3: None, arg4: None, arg5: None, arg6: None
+        exposeIngress: Some(expose), allowFrom: allowFrom, arg1: None, arg2: None, arg3: None, arg4: None, arg5: None, arg6: None
     }
-    let depBody = json.encode(&depObj)
-    let _ = cp
+    let depJson = json.encode(&depObj)
+    let depBody = "{\"visibility\":" + visJson + "," + depJson[1..len(depJson)]
     handleDeploy(c, cfg, cp, mbox, dnsSt, rtSt, caller, &depBody)
 }
 

@@ -125,9 +125,17 @@ one waits until the first is acknowledged.
 - The reserved 16 bits at LexWire offset 6 carry the source slot, so the
   receiver repeats the check at SYN. Until Phase 2 authenticates the header this
   guards against stale tables, not against a hostile machine on the network.
-- During a rolling upgrade old nodes send 0. Receivers accept 0 until `lexplex`
-  sets a "whole cluster upgraded" flag. A freed slot is not reused until every
-  node has acknowledged a table without it.
+- Bit 15 at offset 6 says that a slot is present, so slot 0 (the system) of an
+  upgraded node differs from the 0 that old nodes send. Slot 2047 is a tenant that
+  has none (deployed before the upgrade); no row admits it. Receivers accept a header
+  without the bit until the Raft key `lexnet_require_src_slot` in `CAT_META` is 1.
+  Nothing sets that key yet: Phase 2 decides it with its own version negotiation.
+- A slot belongs to a service name for good (`slot/<name>` in Raft), since `lexplex`
+  has no way to delete a service. So 1,023 different names is the limit. If deletion
+  is added, a freed slot must not be reused until every node has acknowledged a table
+  without it.
+- An empty `allow_from` admits only the service itself. A rollback keeps `allow_from`,
+  `visibility` and the ingress setting of the current route.
 
 ### 4.4 A private network per service
 
@@ -270,7 +278,7 @@ Each slice is a commit that passes the listed gates.
 | (S3, done) | `user/lexplex_{api,runtime,probe}.lxl` | `/vip/sync` and `/lease/init` persisted in Raft `CAT_SERVICES` (`vip/route/*`, `lease/*`), retried on HTTP fan-out, and reconciled in `syncClusterCatalogToRuntime`; Gate 56 verifies pre-join deploy reconciles VIP + ACL + `exposeIngress` on newly joined Node 3 |
 | (S3, done) | `user/lexplex_probe.lxl` | Gate 62b passed 20/20 in a row. Root cause proven: `lexplex`'s native `rt.c` 2 MiB (`512`-page) THP heap chunk faulted in during step 6 + short 100 ms teardown settle, plus one-shot `/vip/sync` causing `ENOTFOUND`. Fixed by warmup + `waitNodeMemSettle` before `baseLive`/`afterLive` and Raft VIP reconciliation |
 | S4 (done) Socket side table and private loopback: D7, D11 | `net.lxl`, `syscall_net.lxl`, `tcb.lxl`, `proc.lxl`, `fdops.lxl`, `netpol.lxl`, `user/lexplex_dns.lxl`, `tests/test_languages.py` | Two tenants on one port; tenant cannot reach a host listener; 600 sockets with 0 leaked frames; simulator cases + loopback benchmark held |
-| S5 Service slots and `allow_from` | `tcb.lxl`, `syscall.lxl`, `netpol.lxl`, `net.lxl`, `user/lexplex_{conf,api,runtime}.lxl`, `cmd/lexctl.lxl` | Service A allowed, B in the same team refused, on one node and across nodes |
+| S5 (done) Service slots and `allow_from` | `tcb.lxl`, `syscall.lxl`, `netpol.lxl`, `net.lxl`, `vippub.lxl`, `user/lexplex_{conf,api,runtime}.lxl`, `cmd/lexctl.lxl` | Service A allowed, B in the same team refused, on one node and across nodes; also after a rollback (gate 62a); a tenant without a slot is refused |
 | S6 Same-node generation check, replica choice: D9 | `netpol.lxl`, `syscall_net.lxl`, `user/lexplex_runtime.lxl` | Three replicas each get a share; stale generation refused locally |
 | S7 Developer cluster and ingress (4.6) | `scripts/lexplex-dev` (new), switch moved out of `test_lexplex_3node.py` | One command starts 3 nodes without root; host `curl` reaches a VIP (`psql` after S8); killing a node leaves new connections working |
 | S8 L4 ingress | `user/lexplex_ingress.lxl`, `net.lxl`, `netpol.lxl` | An external TCP client reaches an exposed VIP; an unexposed port is closed |

@@ -3732,21 +3732,56 @@ int main(int argc, char **argv) {
     return 0;
 }
 """
+    conn_check_src = r"""
+#include <arpa/inet.h>
+#include <errno.h>
+#include <netinet/in.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {
+    if (argc < 3) { printf("CONN_USAGE\n"); return 2; }
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0) { printf("CONN_ERR=%d\n", errno); return 1; }
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_port = htons((uint16_t)atoi(argv[2]));
+    inet_pton(AF_INET, argv[1], &a.sin_addr);
+    if (connect(s, (struct sockaddr *)&a, sizeof(a)) != 0) {
+        int e = errno;
+        close(s);
+        printf("CONN_ERR=%d\n", e);
+        return 0;
+    }
+    char buf[64] = "";
+    (void)read(s, buf, sizeof(buf) - 1);
+    close(s);
+    printf("CONN_OK %s\n", buf);
+    return 0;
+}
+"""
     (g62_dir / "auth.c").write_text(auth_src)
     (g62_dir / "exec_check.c").write_text(exec_check_src)
+    (g62_dir / "conn_check.c").write_text(conn_check_src)
     (g62_dir / "ledger.c").write_text(ledger_src)
     (g62_dir / "cli.c").write_text(cli_src)
 
     auth_bin = g62_dir / "auth_app"
     exec_bin = g62_dir / "exec_check"
+    conn_bin = g62_dir / "conn_check"
     ledger_bin = g62_dir / "ledger_app"
     cli_bin = g62_dir / "cli_app"
     e2e.run_checked([e2e.MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", str(g62_dir / "auth.c"), "-o", str(auth_bin)])
     e2e.run_checked([e2e.MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", str(g62_dir / "exec_check.c"), "-o", str(exec_bin)])
+    e2e.run_checked([e2e.MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", str(g62_dir / "conn_check.c"), "-o", str(conn_bin)])
     e2e.run_checked([e2e.MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", str(g62_dir / "ledger.c"), "-o", str(ledger_bin)])
     e2e.run_checked([e2e.MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", str(g62_dir / "cli.c"), "-o", str(cli_bin)])
 
-    def build_rootfs(root: Path, app_bin: Path, extra_exec: Path | None = None, dns_only_nss: bool = False) -> None:
+    def build_rootfs(root: Path, app_bin: Path, extra_exec: Path | None = None, extra_conn: Path | None = None, dns_only_nss: bool = False) -> None:
         (root / "bin").mkdir(parents=True, exist_ok=True)
         (root / "etc").mkdir(parents=True, exist_ok=True)
         shutil.copy2(app_bin, root / "bin" / "app")
@@ -3754,6 +3789,9 @@ int main(int argc, char **argv) {
         if extra_exec is not None:
             shutil.copy2(extra_exec, root / "bin" / "exec_check")
             os.chmod(root / "bin" / "exec_check", 0o755)
+        if extra_conn is not None:
+            shutil.copy2(extra_conn, root / "bin" / "conn_check")
+            os.chmod(root / "bin" / "conn_check", 0o755)
         if dns_only_nss:
             (root / "etc" / "nsswitch.conf").write_text("hosts: dns\n")
             os.chmod(root / "etc" / "nsswitch.conf", 0o644)
@@ -3761,7 +3799,7 @@ int main(int argc, char **argv) {
     auth_rootfs = g62_dir / "auth_rootfs"
     ledger_rootfs = g62_dir / "ledger_rootfs"
     cli_rootfs = g62_dir / "cli_rootfs"
-    build_rootfs(auth_rootfs, auth_bin, extra_exec=exec_bin)
+    build_rootfs(auth_rootfs, auth_bin, extra_exec=exec_bin, extra_conn=conn_bin)
     build_rootfs(ledger_rootfs, ledger_bin)
     build_rootfs(cli_rootfs, cli_bin, dns_only_nss=True)
 
@@ -3902,7 +3940,7 @@ int main(int argc, char **argv) {
         if lp != 60:
             raise RuntimeError(f"Gate 62a Node {i} leaked frames: live_pages={lp} (expected 60)\n{full_logs[i]}")
 
-    for marker in ("GATE62A_RING0_FENCING_PASS", "GATE62A_QUOTA_RBAC_PASS", "GATE62A_PROBE_PASS"):
+    for marker in ("GATE62A_RING0_FENCING_PASS", "GATE62A_QUOTA_RBAC_PASS", "GATE62A_ALLOW_FROM_PASS", "GATE62A_PROBE_PASS"):
         if marker not in full_logs[0]:
             raise RuntimeError(f"Gate 62a Node 0 missing {marker}:\n{full_logs[0]}")
     if not any("AUTH_REJECT" in s for s in sw.syslog_udp_5140):

@@ -544,7 +544,7 @@ static struct vip route(uint32_t ip, uint64_t teams) {
 /* The set call, repeated while another publication is still under way. */
 static int publish(const struct vip *v, long n) {
     for (int i = 0; i < 1000000; i++) {
-        if (!syscall(NR_SET_VIP, v, n)) return 0;
+        if (!syscall(NR_SET_VIP, v, n, 0L, 0L)) return 0;
         if (errno != EAGAIN) return errno;
         sched_yield();
     }
@@ -861,7 +861,7 @@ static void burst(void) {
 static void *publish_forever(void *arg) {
     (void)arg;
     struct vip v[2] = { route(0x6440000a, 0x2), route(0x6440000b, 0x7) };
-    for (;;) syscall(NR_SET_VIP, v, 2);
+    for (;;) syscall(NR_SET_VIP, v, 2, 0L, 0L);
     return NULL;
 }
 static void spin_us(unsigned us) { uint64_t end = now_us() + us; while (now_us() < end) {} }
@@ -1440,6 +1440,111 @@ static int sock_lw_growable_test(void) {
     return 0;
 }
 
+static int become_service_slot(uint32_t svc, uint16_t team, uint16_t slot) {
+    unsigned char x[38] = {0};
+    uint32_t gen = 1, uid = 22000 + svc;
+    uint16_t tasks = 64, iso = 7;
+    memcpy(x, &svc, 4); memcpy(x + 4, &gen, 4);
+    memcpy(x + 20, &uid, 4); memcpy(x + 24, &uid, 4);
+    memcpy(x + 28, &tasks, 2); memcpy(x + 30, &iso, 2);
+    memcpy(x + 34, &team, 2); memcpy(x + 36, &slot, 2);
+    if (syscall(NR_SET_SVC, SVC_EXT_MAGIC, x, 38, 0, 0)) {
+        printf("SETUP svc_slot %u slot=%u errno=%d\n", svc, slot, errno);
+        return SETUP_FAILED;
+    }
+    syscall(NR_DROP_CAPS, ~0UL);
+    return 0;
+}
+
+static void *s5_ap_worker(void *arg) {
+    int allowed = *(int *)arg;
+    int want = allowed ? 0 : EACCES;
+    int tc = conn4("100.64.0.77", 8080);
+    report(allowed ? "s5-slot10-ap-tcp" : "s5-slot11-ap-tcp", want, tc);
+    int u = udp_socket(AF_INET);
+    int ur = arrived(sendto_fd(u, AF_INET, "100.64.0.77", 8080), vip_rx);
+    close(u);
+    report(allowed ? "s5-slot10-ap-udp" : "s5-slot11-ap-udp", want, ur);
+    return NULL;
+}
+
+static int allow_from_policy_row_test(void) {
+    struct vip v[1] = {
+        { 0x6440004d, 8080, 0x0001, 0x0a00020f, 30007, 1, 0, 501, 1, 1000, 2, 0, 0x4 }, /* VIP_F_HAS_POLICY_ROW */
+    };
+    unsigned char row[256] = {0};
+    row[10 >> 3] |= (unsigned char)(1U << (10 & 7)); /* allow ONLY slot 10 */
+    row[0] |= 1; /* and the system, as lexplex writes it */
+    long rc = syscall(NR_SET_VIP, v, 1L, row, 0L);
+    report("s5-set-vip-policy-row", 0, (int)rc);
+    if (rc != 0) return 0;
+
+    /* Slot 10 (team 2): allowed on core 0 and AP core, TCP and UDP */
+    pid_t p = fork();
+    if (p == 0) {
+        bad = 0;
+        if (become_service_slot(510, 2, 10)) _exit(SETUP_FAILED);
+        report("s5-slot10-main-tcp", 0, conn4("100.64.0.77", 8080));
+        int u = udp_socket(AF_INET);
+        report("s5-slot10-main-udp", 0, arrived(sendto_fd(u, AF_INET, "100.64.0.77", 8080), vip_rx));
+        close(u);
+        int flag = 1;
+        pthread_t th;
+        pthread_create(&th, NULL, s5_ap_worker, &flag);
+        pthread_join(th, NULL);
+        _exit(bad > 100 ? 100 : bad);
+    }
+    int st = 0; waitpid(p, &st, 0);
+    if (!WIFEXITED(st) || WEXITSTATUS(st) == SETUP_FAILED) { printf("SETUP s5 slot10 status=%d\n", st); return 3; }
+    bad += WEXITSTATUS(st);
+
+    /* Same team, but deployed without a slot: not the system, so denied */
+    p = fork();
+    if (p == 0) {
+        bad = 0;
+        if (become_service_slot(512, 2, 0)) _exit(SETUP_FAILED);
+        report("s5-no-slot-main-tcp", EACCES, conn4("100.64.0.77", 8080));
+        int flag = 0;
+        pthread_t th;
+        pthread_create(&th, NULL, s5_ap_worker, &flag);
+        pthread_join(th, NULL);
+        _exit(bad > 100 ? 100 : bad);
+    }
+    waitpid(p, &st, 0);
+    if (!WIFEXITED(st) || WEXITSTATUS(st) == SETUP_FAILED) { printf("SETUP s5 no slot status=%d\n", st); return 3; }
+    bad += WEXITSTATUS(st);
+
+    /* Slot 11 (SAME team 2): denied with EACCES on core 0 and AP core, TCP and UDP */
+    p = fork();
+    if (p == 0) {
+        bad = 0;
+        if (become_service_slot(511, 2, 11)) _exit(SETUP_FAILED);
+        /* Verify tenant cannot escape its assigned slot */
+        unsigned char bad_x[38] = {0};
+        uint32_t svc = 511, gen = 1, uid = 22511;
+        uint16_t tasks = 64, iso = 7, team = 2, esc = 10;
+        memcpy(bad_x, &svc, 4); memcpy(bad_x + 4, &gen, 4);
+        memcpy(bad_x + 20, &uid, 4); memcpy(bad_x + 24, &uid, 4);
+        memcpy(bad_x + 28, &tasks, 2); memcpy(bad_x + 30, &iso, 2);
+        memcpy(bad_x + 34, &team, 2); memcpy(bad_x + 36, &esc, 2);
+        report("s5-slot11-no-escape", EPERM, syscall(NR_SET_SVC, SVC_EXT_MAGIC, bad_x, 38, 0, 0) ? errno : 0);
+
+        report("s5-slot11-main-tcp", EACCES, conn4("100.64.0.77", 8080));
+        int u = udp_socket(AF_INET);
+        report("s5-slot11-main-udp", EACCES, arrived(sendto_fd(u, AF_INET, "100.64.0.77", 8080), vip_rx));
+        close(u);
+        int flag = 0;
+        pthread_t th;
+        pthread_create(&th, NULL, s5_ap_worker, &flag);
+        pthread_join(th, NULL);
+        _exit(bad > 100 ? 100 : bad);
+    }
+    waitpid(p, &st, 0);
+    if (!WIFEXITED(st) || WEXITSTATUS(st) == SETUP_FAILED) { printf("SETUP s5 slot11 status=%d\n", st); return 3; }
+    bad += WEXITSTATUS(st);
+    return 0;
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     lfd[0] = listen_on(AF_INET, 9442);
@@ -1456,7 +1561,7 @@ int main(void) {
         { 0x6440000a, 8080, 0, 0x0a00020f, 30007, 1, 0, 11, 1, 1000, 1, 0, 0x3 },  /* teams 0,1 */
         { 0x6440000b, 8080, 0, 0x0a00020f, 30007, 1, 0, 11, 1, 1000, 1, 0, 0x7 },  /* teams 0,1,2 */
     };
-    long rc = syscall(NR_SET_VIP, v, 2);
+    long rc = syscall(NR_SET_VIP, v, 2, 0L, 0L);
     printf("INFO parent cpu=%d set_vip=%ld\n", cpu(), rc);
     if (system_cases()) return 3;
     /* team_only goes first: a dead thread leaves its ServiceCtx in the slot, so a later
@@ -1479,6 +1584,7 @@ int main(void) {
     loopback_after_idle();
     if (private_localhost_tests()) return 3;
     if (sock_lw_growable_test()) return 3;
+    if (allow_from_policy_row_test()) return 3;
     printf("PROBE_DONE mismatches=%d\n", bad);
     return 0;
 }

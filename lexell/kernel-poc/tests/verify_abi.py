@@ -443,7 +443,7 @@ ABI_SPECS = [
         "f_logicalPort": 76,
         "f_auxPort": 78,
         "f_teamId": 80,
-        "f_padTeam": 82,
+        "f_svcSlot": 82,
     }),
     ("VipRouteEntry", "net_VipRouteEntry", 40, None, {
         "f_vipIp": 0,

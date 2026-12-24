@@ -6,7 +6,7 @@ import "../../kernel/net"
 import "../../kernel/netpol"
 import "./world"
 
-pub const CASES: int = 42
+pub const CASES: int = 44
 
 const ECONNRESET: int   = 104
 const ETIMEDOUT: int    = 110
@@ -18,7 +18,7 @@ const EAGAIN: int       = -11
 const SYSTEM_TEAMS: u64 = 0x3                 // route mask: teams 0 and 1
 
 fn system(): netpol.NetIdent {
-    return netpol.NetIdent{ teamId: 0, tenant: false }
+    return netpol.NetIdent{ teamId: 0, tenant: false, svcSlot: 0 }
 }
 
 // ---- a request and a response over one connection -----------------------------
@@ -1326,7 +1326,7 @@ fn finAfterForgotten(w: mut &world.World) {
 // The system, a member of team 1, a tenant of team 2, and a tenant with no team.
 fn caller(i: int): netpol.NetIdent {
     let team = if i == 1 { u16(1) } else if i == 2 { u16(2) } else { u16(0) }
-    return netpol.NetIdent{ teamId: team, tenant: i != 0 }
+    return netpol.NetIdent{ teamId: team, tenant: i != 0, svcSlot: 0 }
 }
 
 // The verdict for one destination, for each kind of caller: an errno, or 0 to allow.
@@ -1612,6 +1612,160 @@ fn privateLocalhost(w: mut &world.World) {
 
 // ---- the list -------------------------------------------------------------------
 
+// Same team (team=2): service A (slot=10) is allowed by policy row, service B (slot=11) is denied.
+// Verified both at netpol.decide (TX) and over simulated LexWire SYN across nodes (RX).
+fn allowFromSameTeam(w: mut &world.World) {
+    w.start()
+    everyLink(w, faults(0, 0, 0, 1, 0, 0))
+    let vip = u32(0x6440_004d) // 100.64.0.77
+    let vipPort = u16(8080)
+    let wirePort = u16(18080)
+    let svcId = u32(2001)
+    let gen = u32(1)
+    let ls = w.listenVip(1, vip, vipPort, wirePort, svcId, gen)
+    var ve = world.route(vip, vipPort, 1, wirePort, svcId, gen, u64(1) << 2)
+    ve.ownerTeamId = u16(2)
+    ve.flags = net.VIP_F_HAS_POLICY_ROW
+    ve.rsv = u32(0)
+    w.addRoute(0, ve)
+    w.setPolicyRowBit(0, u16(0), u16(10))
+    w.addRoute(1, ve)
+    w.setPolicyRowBit(1, u16(0), u16(10))
+
+    // TX policy decision via netpol.decide
+    let whoA = netpol.NetIdent{ teamId: u16(2), tenant: true, svcSlot: u16(10) }
+    let whoB = netpol.NetIdent{ teamId: u16(2), tenant: true, svcSlot: u16(11) }
+    let pm0 = world.pmOf(w, 0)
+    let n0 = arch.virtSliceMut[net.CoreNet](world.nodeBase(w, 0), 1)
+    match netpol.decide(&n0[0], pm0, whoA, netpol.dst4(vip, vipPort)) {
+        netpol.NetVerdict.Allow(_) {}
+        netpol.NetVerdict.Deny(_) { w.fail("slot 10 should be allowed by policy row") }
+    }
+    match netpol.decide(&n0[0], pm0, whoB, netpol.dst4(vip, vipPort)) {
+        netpol.NetVerdict.Allow(_) { w.fail("slot 11 should be denied by policy row") }
+        netpol.NetVerdict.Deny(e) {
+            if int(~e + 1) != EACCES { w.fail("slot 11 expected EACCES") }
+        }
+    }
+
+    // A tenant of the owning team that has no slot must not pass as the system.
+    match netpol.decide(&n0[0], pm0, netpol.NetIdent{ teamId: u16(2), tenant: true, svcSlot: 0 }, netpol.dst4(vip, vipPort)) {
+        netpol.NetVerdict.Allow(_) { w.fail("a tenant without a slot should be denied by the policy row") }
+        netpol.NetVerdict.Deny(_) {}
+    }
+    match netpol.decide(&n0[0], pm0, netpol.NetIdent{ teamId: 0, tenant: false, svcSlot: 0 }, netpol.dst4(vip, vipPort)) {
+        netpol.NetVerdict.Allow(_) {}
+        netpol.NetVerdict.Deny(_) { w.fail("the system should be allowed") }
+    }
+
+    // Cross-node LexWire RX check: A's SYN (offset-6 srcSlot=10) succeeds
+    let sa = w.connectRawLw(0, world.nodeIp(1), wirePort, vip, vipPort, svcId, gen, u16(10))
+    if sa < 0 { w.fail("raw lw connect A failed") }
+    var aEst = false
+    for _t in 0..40 {
+        w.step()
+        if world.sockState(w, 0, sa) == net.SOCK_ESTABLISHED { aEst = true; break }
+    }
+    if !aEst { w.fail("slot 10 LexWire SYN did not establish") }
+    var ca = -1
+    for _t in 0..40 {
+        ca = w.accept(1, ls)
+        if ca >= 0 { break }
+        w.step()
+    }
+    if ca < 0 { w.fail("slot 10 server accept failed"); return }
+    w.close(0, sa)
+    w.close(1, ca)
+    for _t in 0..20 { w.step() }
+
+    // Cross-node LexWire RX check: B's SYN (offset-6 srcSlot=11) is dropped
+    let sb = w.connectRawLw(0, world.nodeIp(1), wirePort, vip, vipPort, svcId, gen, u16(11))
+    if sb < 0 { w.fail("raw lw connect B failed") }
+    for _t in 0..40 {
+        w.step()
+        if world.sockState(w, 0, sb) == net.SOCK_ESTABLISHED { w.fail("slot 11 LexWire SYN should be dropped") }
+    }
+    if w.accept(1, ls) >= 0 { w.fail("slot 11 server must not accept unauthorized SYN") }
+    w.close(0, sb)
+    w.close(1, ls)
+    teardown(w)
+}
+
+// Rolling upgrade: an older node sends no slot. It is let in until the cluster requires
+// one; the system (slot 0) of an upgraded node is let in either way, and a tenant that
+// has no slot is not.
+fn rollingUpgradeSrcSlot(w: mut &world.World) {
+    w.start()
+    everyLink(w, faults(0, 0, 0, 1, 0, 0))
+    let vip = u32(0x6440_004e) // 100.64.0.78
+    let vipPort = u16(8081)
+    let wirePort = u16(18081)
+    let svcId = u32(2002)
+    let gen = u32(1)
+    let ls = w.listenVip(1, vip, vipPort, wirePort, svcId, gen)
+
+    w.oldLw[0] = true
+    // Phase 1: VIP_F_REQUIRE_SRC_SLOT == 0 -> srcSlot=0 accepted
+    var ve = world.route(vip, vipPort, 1, wirePort, svcId, gen, u64(1) << 2)
+    ve.ownerTeamId = u16(2)
+    ve.flags = net.VIP_F_HAS_POLICY_ROW
+    ve.rsv = u32(0)
+    w.addRoute(1, ve)
+    w.setPolicyRowBit(1, u16(0), u16(10))
+
+    let s1 = w.connectRawLw(0, world.nodeIp(1), wirePort, vip, vipPort, svcId, gen, u16(0))
+    if s1 < 0 { w.fail("raw lw connect phase 1 failed") }
+    var est1 = false
+    for _t in 0..40 {
+        w.step()
+        if world.sockState(w, 0, s1) == net.SOCK_ESTABLISHED { est1 = true; break }
+    }
+    if !est1 { w.fail("srcSlot=0 should succeed when VIP_F_REQUIRE_SRC_SLOT==0") }
+    var c1 = -1
+    for _t in 0..40 {
+        c1 = w.accept(1, ls)
+        if c1 >= 0 { break }
+        w.step()
+    }
+    if c1 < 0 { w.fail("phase 1 accept failed"); return }
+    w.close(0, s1)
+    w.close(1, c1)
+    for _t in 0..20 { w.step() }
+
+    // Phase 2: VIP_F_REQUIRE_SRC_SLOT == 1 -> srcSlot=0 dropped
+    ve.flags = net.VIP_F_HAS_POLICY_ROW | net.VIP_F_REQUIRE_SRC_SLOT
+    w.addRoute(1, ve)
+    let s2 = w.connectRawLw(0, world.nodeIp(1), wirePort, vip, vipPort, svcId, gen, u16(0))
+    if s2 < 0 { w.fail("raw lw connect phase 2 failed") }
+    for _t in 0..40 {
+        w.step()
+        if world.sockState(w, 0, s2) == net.SOCK_ESTABLISHED { w.fail("srcSlot=0 must be dropped when VIP_F_REQUIRE_SRC_SLOT==1") }
+    }
+    if w.accept(1, ls) >= 0 { w.fail("phase 2 must not accept srcSlot=0 SYN") }
+    w.close(0, s2)
+    for _t in 0..20 { w.step() }
+
+    w.oldLw[0] = false
+    let s3 = w.connectRawLw(0, world.nodeIp(1), wirePort, vip, vipPort, svcId, gen, net.SLOT_NONE)
+    if s3 < 0 { w.fail("raw lw connect phase 3 failed") }
+    for _t in 0..40 { w.step() }
+    if w.accept(1, ls) >= 0 { w.fail("a tenant without a slot must be refused") }
+    w.close(0, s3)
+    for _t in 0..20 { w.step() }
+    let s4 = w.connectRawLw(0, world.nodeIp(1), wirePort, vip, vipPort, svcId, gen, u16(0))
+    if s4 < 0 { w.fail("raw lw connect phase 4 failed") }
+    var c4 = -1
+    for _t in 0..40 {
+        w.step()
+        c4 = w.accept(1, ls)
+        if c4 >= 0 { break }
+    }
+    if c4 < 0 { w.fail("the system of an upgraded node must be let in") } else { w.close(1, c4) }
+    w.close(0, s4)
+    w.close(1, ls)
+    teardown(w)
+}
+
 pub fn name(i: int): &str {
     return match i {
         0 { "clean" }
@@ -1655,7 +1809,9 @@ pub fn name(i: int): &str {
         38 { "close-orphan-limit" }
         39 { "close-late-data" }
         40 { "sock-lw-growable" }
-        else { "private-localhost" }
+        41 { "private-localhost" }
+        42 { "allow-from-same-team" }
+        else { "rolling-upgrade-src-slot" }
     }
 }
 
@@ -1707,7 +1863,9 @@ pub fn run(w: mut &world.World, i: int): u64 {
         38 { closeOrphanLimit(w) }
         39 { closeLateData(w) }
         40 { sockLwGrowable(w) }
-        else { privateLocalhost(w) }
+        41 { privateLocalhost(w) }
+        42 { allowFromSameTeam(w) }
+        else { rollingUpgradeSrcSlot(w) }
     }
     return world.ST_OK
 }
