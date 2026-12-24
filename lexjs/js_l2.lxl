@@ -6621,8 +6621,46 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                                                     if isLd { g.nodes[id].c = i32(ivId) }
                                                     else { g.nodes[id].b = i32(ivId) }
                                                     g.nodes[id].flags = g.nodes[id].flags | NF_IDX_MINUS1
-                                                    // Since minInit >= 1, `ivId - 1` can NEVER underflow i32 -> pure so DCE kills it!
-                                                    g.nodes[idxId].flags = (g.nodes[idxId].flags & (~NF_DEOPT)) | NF_PURE
+                                                    // Since minInit >= 1, `ivId - 1` can NEVER underflow i32 -> pure & wrapping (no `jo`!)
+                                                    g.nodes[idxId].flags = (g.nodes[idxId].flags & (~NF_DEOPT)) | NF_PURE | NF_TRUNC_I32
+                                                }
+                                            }
+                                        }
+                                    }
+                                    // Overflow-Free Bounded-IV Proof:
+                                    // Any dense SCHEMA_ARRAY in our 4GB cage has `arrLen <= 2^28 - 1` (since cap*8 <= 2GB).
+                                    // So if `limId <= arrLen` was proven for a dense array, `0 <= iv <= lim <= 2^28 - 1`:
+                                    //   1) `iv + const_step` (1 <= step <= 1024) can NEVER overflow i32 -> drop `jo`!
+                                    //   2) `iv + outer_iv` (where `outer_iv` is also bounded by `limId`, e.g. Sieve `k += i` and `k = i + i`)
+                                    //      satisfies `iv + outer_iv <= 2^29 - 2 < 2^31 - 1` -> drop `jo` & allow register coalescing!
+                                    var denseLimBounded = false
+                                    for ai in 0..len(arrLenIds) {
+                                        if guardedLen[ai] && arrTaKinds[ai] < 0 { denseLimBounded = true; break }
+                                    }
+                                    if denseLimBounded && nextId >= 0 {
+                                        let nNd2 = g.nodes[nextId]
+                                        if nNd2.op == L2_ADD_I32_IMM && int(nNd2.a) == ivId && int(nNd2.b) >= 1 && int(nNd2.b) <= 1024 {
+                                            g.nodes[nextId].flags = (g.nodes[nextId].flags | NF_TRUNC_I32) & (~NF_DEOPT)
+                                        } else if nNd2.op == L2_ADD_I32 && (int(nNd2.a) == ivId || int(nNd2.b) == ivId) {
+                                            let stId = if int(nNd2.a) == ivId { int(nNd2.b) } else { int(nNd2.a) }
+                                            if stId >= 0 && stId < len(defInLoop) && !defInLoop[stId] {
+                                                let sNd2 = g.nodes[stId]
+                                                if sNd2.op == L2_CONST_I32 && int(sNd2.a) >= 1 && int(sNd2.a) <= 1024 {
+                                                    g.nodes[nextId].flags = (g.nodes[nextId].flags | NF_TRUNC_I32) & (~NF_DEOPT)
+                                                } else if sNd2.op == L2_PHI && sNd2.rep == REP_I32 {
+                                                    let oh = int(sNd2.c)
+                                                    if oh >= 1 && oh < hdr && len(g.blocks[oh].nodes) > 0 {
+                                                        let oTerm = g.nodes[g.blocks[oh].nodes[len(g.blocks[oh].nodes) - 1]]
+                                                        if oTerm.op == L2_BRANCH_CMP_I32 && int(oTerm.a) == stId && int(oTerm.b) == limId {
+                                                            let oCk = (int(oTerm.c) >> 24) & 0xFF
+                                                            if oCk == CMP_LT || oCk == CMP_LE {
+                                                                g.nodes[nextId].flags = (g.nodes[nextId].flags | NF_TRUNC_I32) & (~NF_DEOPT)
+                                                                if initId >= 0 && g.nodes[initId].op == L2_ADD_I32 && int(g.nodes[initId].a) == stId && int(g.nodes[initId].b) == stId {
+                                                                    g.nodes[initId].flags = (g.nodes[initId].flags | NF_TRUNC_I32) & (~NF_DEOPT)
+                                                                }
+                                                            }
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
@@ -14061,7 +14099,19 @@ pub fn compileL2(vm: &js_vm.Vm, ctx: &L2JitCtx, fnId: int): L2CompileResult {
         blkPos[b] = ec.hb.pos()
         let ns = &g.blocks[b].nodes
         let nLen = len(ns)
+        // Check if the final two instructions fuse `L2_TO_BOOL(REP_VAL) + L2_BRANCH` directly!
+        var fusedToBoolIdx = -1
+        if nLen >= 2 {
+            let termId = ns[nLen - 1]; let prevId = ns[nLen - 2]
+            let tNd = g.nodes[termId]; let pNd = g.nodes[prevId]
+            if tNd.op == L2_BRANCH && int(tNd.a) == prevId && pNd.op == L2_TO_BOOL &&
+               pNd.a >= i32(0) && g.nodes[int(pNd.a)].rep == REP_VAL &&
+               int(pNd.lastUsePos) == int(tNd.defPos) - 1 {
+                fusedToBoolIdx = nLen - 2
+            }
+        }
         for ni in 0..nLen {
+            if ni == fusedToBoolIdx { continue }
             let nid = ns[ni]
             let nd = g.nodes[nid]
             let op = nd.op
@@ -14081,6 +14131,92 @@ pub fn compileL2(vm: &js_vm.Vm, ctx: &L2JitCtx, fnId: int): L2CompileResult {
                 emitEdgePhiMoves(g, mut &ec, b, tgt)
                 if tgt != b + 1 {
                     append(mut &blkPatches, BlkPatch{at: ec.hb.jmpRel32(), targetBlk: tgt})
+                }
+            } else if op == L2_BRANCH && fusedToBoolIdx >= 0 {
+                // Fused `L2_BRANCH(L2_TO_BOOL(REP_VAL))`: direct 2-op `true` / 5-op `false|null|undef` / 6-op `obj` branch!
+                let valId = int(g.nodes[int(nd.a)].a)
+                let tBlk = int(nd.b); let fBlk = int(nd.c)
+                let tHasPhi = edgeHasPhiMoves(g, b, tBlk)
+                let fHasPhi = edgeHasPhiMoves(g, b, fBlk)
+                let sr = loadGprOrReg(g, mut &ec, valId, x64_v3.R10)
+                ec.hb.movImm64(x64_v3.R11, js_val.JS_TRUE)
+                ec.hb.cmpRR(sr, x64_v3.R11)
+                var pTrueJmp = -1
+                if tBlk == b + 1 { pTrueJmp = ec.hb.jccRel32(x64_v3.CC_E) }
+                else {
+                    let pj = ec.hb.jccRel32(x64_v3.CC_E)
+                    if tHasPhi { append(mut &edgeTramps, EdgeTramp{jccPatchAt: pj, fromBlk: b, toBlk: tBlk}) }
+                    else { append(mut &blkPatches, BlkPatch{at: pj, targetBlk: tBlk}) }
+                }
+                ec.hb.movRR(x64_v3.R11, sr)
+                ec.hb.shrImm(x64_v3.R11, 48)
+                ec.hb.cmp32Imm(x64_v3.R11, int(js_val.TAG16_SPECIAL))
+                var pFalseJmp = -1
+                if fBlk == b + 1 { pFalseJmp = ec.hb.jccRel32(x64_v3.CC_E) }
+                else {
+                    let pj = ec.hb.jccRel32(x64_v3.CC_E)
+                    if fHasPhi { append(mut &edgeTramps, EdgeTramp{jccPatchAt: pj, fromBlk: b, toBlk: fBlk}) }
+                    else { append(mut &blkPatches, BlkPatch{at: pj, targetBlk: fBlk}) }
+                }
+                ec.hb.cmp32Imm(x64_v3.R11, int(js_val.TAG16_OBJ))
+                var pObjTrue = -1
+                if tBlk == b + 1 { pObjTrue = ec.hb.jccRel32(x64_v3.CC_E) }
+                else {
+                    let pj = ec.hb.jccRel32(x64_v3.CC_E)
+                    if tHasPhi { append(mut &edgeTramps, EdgeTramp{jccPatchAt: pj, fromBlk: b, toBlk: tBlk}) }
+                    else { append(mut &blkPatches, BlkPatch{at: pj, targetBlk: tBlk}) }
+                }
+                ec.hb.cmp32Imm(x64_v3.R11, int(js_val.TAG16_INT))
+                let pColdTB = ec.hb.jccRel32(x64_v3.CC_NE)
+                ec.hb.test32RR(sr, sr)
+                if tBlk == b + 1 {
+                    let pIntT = ec.hb.jccRel32(x64_v3.CC_NE)
+                    let hotJmpFalse = ec.hb.pos()
+                    emitEdgePhiMoves(g, mut &ec, b, fBlk)
+                    append(mut &blkPatches, BlkPatch{at: ec.hb.jmpRel32(), targetBlk: fBlk})
+                    let hotFallTrue = ec.hb.pos()
+                    ec.hb.patchRel32(pTrueJmp, hotFallTrue)
+                    ec.hb.patchRel32(pObjTrue, hotFallTrue)
+                    ec.hb.patchRel32(pIntT, hotFallTrue)
+                    emitEdgePhiMoves(g, mut &ec, b, tBlk)
+                    let coldTB = ec.cb.pos()
+                    append(mut &ec.coldLinks, L2ColdLink{hotPatchAt: pColdTB, coldTarget: coldTB})
+                    ec.cb.cmp32Imm(x64_v3.R11, int(js_val.TAG16_ISTR_BASE))
+                    let pCFlt = ec.cb.jccRel32(x64_v3.CC_B)
+                    let pCStrF = ec.cb.jccRel32(x64_v3.CC_E)
+                    append(mut &ec.hotLinks, L2HotLink{coldPatchAt: ec.cb.jmpRel32(), hotTarget: hotFallTrue})
+                    ec.cb.patchRel32(pCFlt, ec.cb.pos())
+                    let cSr = coldLoadGprOrReg(g, mut &ec, valId, x64_v3.R10)
+                    ec.cb.movqXmmR64(0, cSr); ec.cb.xorpdRR(1, 1); ec.cb.ucomisd(0, 1)
+                    let pCFltT = ec.cb.jccRel32(x64_v3.CC_NE)
+                    ec.cb.patchRel32(pCStrF, ec.cb.pos())
+                    append(mut &ec.hotLinks, L2HotLink{coldPatchAt: ec.cb.jmpRel32(), hotTarget: hotJmpFalse})
+                    ec.cb.patchRel32(pCFltT, ec.cb.pos())
+                    append(mut &ec.hotLinks, L2HotLink{coldPatchAt: ec.cb.jmpRel32(), hotTarget: hotFallTrue})
+                } else {
+                    let pIntF = ec.hb.jccRel32(x64_v3.CC_E)
+                    let hotJmpTrue = ec.hb.pos()
+                    emitEdgePhiMoves(g, mut &ec, b, tBlk)
+                    append(mut &blkPatches, BlkPatch{at: ec.hb.jmpRel32(), targetBlk: tBlk})
+                    let hotFallFalse = ec.hb.pos()
+                    if pFalseJmp >= 0 { ec.hb.patchRel32(pFalseJmp, hotFallFalse) }
+                    ec.hb.patchRel32(pIntF, hotFallFalse)
+                    emitEdgePhiMoves(g, mut &ec, b, fBlk)
+                    if fBlk != b + 1 { append(mut &blkPatches, BlkPatch{at: ec.hb.jmpRel32(), targetBlk: fBlk}) }
+                    let coldTB = ec.cb.pos()
+                    append(mut &ec.coldLinks, L2ColdLink{hotPatchAt: pColdTB, coldTarget: coldTB})
+                    ec.cb.cmp32Imm(x64_v3.R11, int(js_val.TAG16_ISTR_BASE))
+                    let pCFlt = ec.cb.jccRel32(x64_v3.CC_B)
+                    let pCStrF = ec.cb.jccRel32(x64_v3.CC_E)
+                    append(mut &ec.hotLinks, L2HotLink{coldPatchAt: ec.cb.jmpRel32(), hotTarget: hotJmpTrue})
+                    ec.cb.patchRel32(pCFlt, ec.cb.pos())
+                    let cSr = coldLoadGprOrReg(g, mut &ec, valId, x64_v3.R10)
+                    ec.cb.movqXmmR64(0, cSr); ec.cb.xorpdRR(1, 1); ec.cb.ucomisd(0, 1)
+                    let pCFltT = ec.cb.jccRel32(x64_v3.CC_NE)
+                    ec.cb.patchRel32(pCStrF, ec.cb.pos())
+                    append(mut &ec.hotLinks, L2HotLink{coldPatchAt: ec.cb.jmpRel32(), hotTarget: hotFallFalse})
+                    ec.cb.patchRel32(pCFltT, ec.cb.pos())
+                    append(mut &ec.hotLinks, L2HotLink{coldPatchAt: ec.cb.jmpRel32(), hotTarget: hotJmpTrue})
                 }
             } else if op == L2_BRANCH {
                 let condR = loadGprOrReg(g, mut &ec, int(nd.a), x64_v3.R10)
