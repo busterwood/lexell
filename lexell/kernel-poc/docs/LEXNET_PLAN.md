@@ -145,6 +145,40 @@ match the route, as they already must for remote connections. Replica choice
 becomes: two random candidates, keep the one with the higher weight, prefer a
 local replica on a tie. `lexplex` refreshes weights from gossip once a second.
 
+### 4.6 Local testing (required by the user, 2026-12-24)
+
+Everything must be testable on one machine, without root or special hardware.
+From S1b on, each slice adds simulator cases where the simulator can see it.
+
+**The seams already exist, so no new interface goes into the kernel.**
+
+- *Transport:* `NetBridge` is a frame ring in plain memory. The simulator moves
+  frames between the rings of several `CoreNet`s. An abstract `WireTransport`
+  would add indirect calls to the packet path, and the kernel forbids function
+  pointers in its core state.
+- *Clock:* the TCP code reads `net.tick`, a field the caller advances. New code
+  takes the time as an argument and never reads the TSC itself.
+
+**Tried:** two unmodified `CoreNet` stacks, compiled with `--kernel --emit-obj`
+and linked into an ordinary program over an `mmap` buffer, completed a TCP
+handshake at virtual tick 2, in about 1 ms of real time. The simulator uses this
+route, so it tests the code generation that ships.
+
+| Workflow | Today | To add |
+|---|---|---|
+| Deterministic simulator | Raft only (`sim_raft_fuzz.lxl`) | S1b, then VIP and lease flips in S2-S6, mesh in Phase 2, pacing in Phase 3 |
+| 3-node cluster | Rootless QEMU cluster and L2 switch, inside a test file | S7: a command that keeps it running |
+| Host to VIP | Only per-VM `hostfwd` | S7: a host-side forwarder that skips dead nodes |
+
+Limits:
+
+- The simulator runs `net.lxl` and `netpol.lxl`, not system calls or cross-core
+  messages. D2 to D5 live there, so the KVM probe stays a required gate.
+- When a node dies, its established TCP connections die with it. Clients
+  reconnect to the same VIP; they do not keep the old connection.
+- Pacing must work without NIC launch-time support or multiple queues. It runs on
+  the core that owns the NIC (section 3, point 5), not on a wheel per core.
+
 ## 5. Slices
 
 Each slice is a commit that passes the listed gates.
@@ -153,11 +187,13 @@ Each slice is a commit that passes the listed gates.
 |---|---|---|
 | S0 (done) | `tests/test_lexnet_policy.py` | Fails today with 9 mismatches |
 | S1 One decision point: D1, D2, D3 | `netpol.lxl` (new), `syscall_net.lxl`, `proc.lxl`, `net.lxl`, `verify_abi.py` | Probe IPv6 and proxied denials pass, plus new `sendmsg` cases |
+| S1b Simulator (4.6), directly after S1 | `tests/lexnet_sim/` (new), `lexell/tools/gate.sh` | 3 nodes, seeded loss, delay, reordering, partition and crash; same seed gives the same trace; under 1 s; the S1 decision table run through it |
 | S2 Shared snapshot: D4, D5, D6 | `syscall_net.lxl`, `ring.lxl`, `proc.lxl`, `net.lxl` | Whole probe passes; table swapped in a loop under load, no leaked frames |
 | S3 Failover ACL: D8 | `user/lexplex_runtime.lxl` | Gate 49 repeated with a team-owned service |
 | S4 Socket side table and private loopback: D7, D11 | `net.lxl`, `syscall_net.lxl`, `tcb.lxl` | Two tenants on one port; tenant cannot reach a host listener; 600 sockets |
 | S5 Service slots and `allow_from` | `tcb.lxl`, `syscall.lxl`, `netpol.lxl`, `net.lxl`, `user/lexplex_{conf,api,runtime}.lxl`, `cmd/lexctl.lxl` | Service A allowed, B in the same team refused, on one node and across nodes |
 | S6 Same-node generation check, replica choice: D9 | `netpol.lxl`, `syscall_net.lxl`, `user/lexplex_runtime.lxl` | Three replicas each get a share; stale generation refused locally |
+| S7 Developer cluster and ingress (4.6) | `scripts/lexplex-dev` (new), switch moved out of `test_lexplex_3node.py` | One command starts 3 nodes without root; host `curl` and `psql` reach a VIP; killing a node leaves new connections working |
 
 S1 to S3 are fixes to a shipped guarantee and can merge to `main` on their own.
 Regression set: `verify_abi.py`, `test_socket_migration.py`,
@@ -169,7 +205,9 @@ round-trip benchmark before and after S1, S2 and S4.
 - **Phase 2, mesh.** Derive per-peer data keys from the existing Raft
   ML-KEM/X25519 handshake. Seal frames in a Ring-3 process between the kernel and
   the NIC, with the LexWire header as associated data and a replay window. This
-  closes D10 and makes the source slot trustworthy.
+  closes D10 and makes the source slot trustworthy. The sealing code takes frames
+  and time as arguments, so the simulator can run it with forged, altered and
+  replayed frames.
 - **Phase 3, pacing.** First send `LatencySla` traffic on the unused second TX
   queue and measure. Add departure times for `BatchBg` only if that is not enough;
   the network tick is 1 ms, so finer pacing needs the deadline timer.
