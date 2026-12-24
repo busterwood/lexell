@@ -2489,11 +2489,9 @@ fn runStep26(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper, rTest: mut &ring.Sp
     return 0
 }
 
-// netpol.decide for task idx, its identity taken from its ServiceCtx as syscall_net's
-// identOf takes it.
+// netpol.decide for task idx under the identity the socket syscalls give it.
 fn s27Verdict(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, ip: u32, port: u16): u64 {
-    let sc = core.getServiceCtx(pm, idx)
-    let who = netpol.NetIdent{ teamId: sc.teamId, tenant: sc.serviceId != 0 || sc.teamId != 0 }
+    let who = syscall_net.netIdent(core, pm, idx)
     return match netpol.decide(&core.net, pm, who, netpol.dst4(ip, port)) {
         netpol.NetVerdict.Allow(_) { u64(0) }
         netpol.NetVerdict.Deny(e) { e }
