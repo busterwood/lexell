@@ -1257,12 +1257,12 @@ def make_lexell_xml_chart(theme_name: str) -> str:
 
 def make_lexjs_size_chart(theme_name: str) -> str:
     t = THEMES[theme_name]
-    w, h = 840, 462
+    w, h = 840, 488
     parts = [
-        text_el(22, 30, "LexJS v3 — Codebase Size vs QuickJS & V8", size=15.5, fill=t["title"], weight="700"),
-        text_el(22, 48, "Measured core source lines (excl. tests & third-party) and Octane 2.0 efficiency at fixed 3.8 GHz", size=11.5, fill=t["sub"]),
+        text_el(22, 30, "LexJS v5 — Codebase Size vs QuickJS & V8", size=15.5, fill=t["title"], weight="700"),
+        text_el(22, 48, "Measured core source lines (excl. tests & third-party) and Octane / SunSpider / AWFY performance (25 Dec 2026)", size=11.5, fill=t["sub"]),
         draw_legend([
-            ("LexJS v3 (2-tier JIT)", t["lex"]),
+            ("LexJS v5 (2-tier SSA JIT)", t["lex"]),
             ("QuickJS (no JIT)", t["peer2"]),
             ("V8 (x64 JS-only)", t["peer1"]),
             ("V8 (all targets + Wasm)", t["peer3"]),
@@ -1274,8 +1274,8 @@ def make_lexjs_size_chart(theme_name: str) -> str:
     parts.append(f'  <rect x="{px}" y="{py}" width="{pw}" height="{ph}" rx="8" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
     parts.append(text_el(px + 14, py + 22, "Source Codebase Size (Lines of Code — true linear scale, lower is smaller)", size=12.5, fill=t["title"], weight="700"))
 
-    left = px + 168
-    right = px + pw - 152
+    left = px + 172
+    right = px + pw - 154
     bar_span = right - left
     max_loc = 2_000_000.0
     grid_top = py + 34
@@ -1286,10 +1286,10 @@ def make_lexjs_size_chart(theme_name: str) -> str:
         parts.append(text_el(tx, grid_bot + 14, label, size=10.0, fill=t["sub"], anchor="middle"))
 
     loc_rows = [
-        ("LexJS v3 (2-tier JIT)", 44_243, 0, t["lex"], True, "44.2K LOC  (11 files · 1.0×)"),
-        ("QuickJS (no JIT)", 82_256, 133_771, t["peer2"], False, "82.3K core / 133.8K w/ intl  (1.9×–3.0×)"),
-        ("V8 (x64 JS-only)", 1_334_748, 0, t["peer1"], False, "1.33M LOC  (30.2×)"),
-        ("V8 (all src + include)", 1_936_216, 0, t["peer3"], False, "1.94M LOC  (43.8×)"),
+        ("LexJS v5 (2-tier SSA JIT)", 74_078, 0, t["lex"], True, "74.1K LOC  (12 files · 1.0×)"),
+        ("QuickJS (no JIT)", 82_256, 133_771, t["peer2"], False, "82.3K core / 133.8K w/ intl  (1.1×–1.8×)"),
+        ("V8 (x64 JS-only)", 1_334_748, 0, t["peer1"], False, "1.33M LOC  (18.0×)"),
+        ("V8 (all src + include)", 1_936_216, 0, t["peer3"], False, "1.94M LOC  (26.1×)"),
     ]
     ry = grid_top + 6
     for rlabel, val, ext_val, col, bold, vtxt in loc_rows:
@@ -1306,50 +1306,60 @@ def make_lexjs_size_chart(theme_name: str) -> str:
 
     parts.append(text_el(
         px + 14, py + ph - 12,
-        "For scale: V8's src/regexp/ alone (50.2K LOC) is larger than all of LexJS v3 (44.2K); src/compiler/ alone is 356.6K LOC (8.1×).",
+        "For scale: V8's src/maglev/ alone (124.7K LOC) is 1.7× larger than all of LexJS v5 (74.1K); src/compiler/ alone is 356.6K (4.8×).",
         size=10.5, fill=t["badge_fg"], weight="600"
     ))
 
-    # Bottom-left panel: Octane 2.0 score
-    # Bottom-right panel: SunSpider 1.0.2 total time (lower is better)
     def draw_mini_panel(mx, my, mw, mh, title, rows, max_v, sub_note):
         parts.append(f'  <rect x="{mx}" y="{my}" width="{mw}" height="{mh}" rx="8" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
-        parts.append(text_el(mx + 14, my + 22, title, size=12.0, fill=t["title"], weight="700"))
-        bleft = mx + 104
-        bspan = mw - 210
+        parts.append(text_el(mx + 14, my + 22, title, size=11.4, fill=t["title"], weight="700"))
+        bleft = mx + 82
+        bspan = mw - 168
         cy = my + 38
         for rname, rval, col, bold, rtxt in rows:
             bh = 16.0
-            parts.append(text_el(bleft - 8, cy + 12, rname, size=11.0, fill=t["label"], weight="600" if bold else "400", anchor="end"))
+            parts.append(text_el(bleft - 7, cy + 12, rname, size=10.3, fill=t["label"], weight="600" if bold else "400", anchor="end"))
             bw = max(3.0, (rval / max_v) * bspan)
             parts.append(f'  <rect x="{bleft:.1f}" y="{cy:.1f}" width="{bw:.1f}" height="{bh:.1f}" rx="3" fill="{col}"/>')
-            parts.append(text_el(bleft + bw + 7, cy + 12, rtxt, size=10.5, fill=t["val"] if bold else t["val_muted"], weight="700" if bold else "500"))
-            cy += 23
-        parts.append(text_el(mx + 14, my + mh - 11, sub_note, size=10.0, fill=t["sub"]))
+            parts.append(text_el(bleft + bw + 6, cy + 12, rtxt, size=9.8, fill=t["val"] if bold else t["val_muted"], weight="700" if bold else "500"))
+            cy += 24
+        parts.append(text_el(mx + 14, my + mh - 11, sub_note, size=9.6, fill=t["sub"]))
 
     draw_mini_panel(
-        22, 298, 390, 148,
-        "Octane 2.0 Geomean (fixed 3.8 GHz, higher ↑)",
+        22, 298, 256, 174,
+        "Octane 2.0 Geomean (higher ↑)",
         [
-            ("LexJS v3", 13_713, t["lex"], True, "13,713  (3.9× QJS)"),
-            ("QuickJS", 3_547, t["peer2"], False, "3,547"),
-            ("V8 --jitless", 5_627, t["peer1"], False, "5,627"),
-            ("V8 full JIT", 75_040, t["peer3"], False, "75,040"),
+            ("LexJS v5", 37_030, t["lex"], True, "37,030"),
+            ("QuickJS", 4_606, t["peer2"], False, "4,606"),
+            ("V8 --jitless", 7_209, t["peer1"], False, "7,209"),
+            ("V8 full JIT", 96_388, t["peer3"], False, "96,388"),
         ],
-        85_000.0,
-        "Stripped CLI binary: LexJS 2.0 MB · QuickJS 2.9 MB · Node/V8 146 MB"
+        106_000.0,
+        "8.0× QJS · 5.1× V8-jitless · 38% V8 JIT"
     )
     draw_mini_panel(
-        428, 298, 390, 148,
-        "SunSpider 1.0.2 Total Time (fixed 3.8 GHz, lower ↓)",
+        292, 298, 256, 174,
+        "SunSpider 1.0.2 Total (lower ↓)",
         [
-            ("LexJS v3", 190.7, t["lex"], True, "190.7 ms"),
-            ("QuickJS", 447.1, t["peer2"], False, "447.1 ms"),
-            ("V8 --jitless", 331.1, t["peer1"], False, "331.1 ms"),
-            ("V8 full JIT", 151.8, t["peer3"], False, "151.8 ms"),
+            ("LexJS v5", 131.7, t["lex"], True, "131.7 ms"),
+            ("QuickJS", 355.5, t["peer2"], False, "355.5 ms"),
+            ("V8 --jitless", 267.3, t["peer1"], False, "267.3 ms"),
+            ("V8 full JIT", 138.7, t["peer3"], False, "138.7 ms"),
         ],
-        500.0,
-        "Total of 26 tests · LexJS 2.34× QuickJS, 1.74× V8 --jitless"
+        400.0,
+        "Beats V8 JIT (18/26 wins · 0.95×)"
+    )
+    draw_mini_panel(
+        562, 298, 256, 174,
+        "AreWeFastYet Geomean (lower ↓)",
+        [
+            ("LexJS v5", 8.55, t["lex"], True, "8.55 ms"),
+            ("QuickJS", 147.85, t["peer2"], False, "147.9 ms"),
+            ("V8 --jitless", 94.40, t["peer1"], False, "94.4 ms"),
+            ("V8 full JIT", 5.37, t["peer3"], False, "5.37 ms"),
+        ],
+        165.0,
+        "17.3× QJS · 11.0× jitless · 1.59× V8"
     )
 
     return svg_wrap(w, h, "\n".join(parts), t)
