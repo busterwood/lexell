@@ -461,6 +461,16 @@ fn isNonRefRep(rep: byte): bool {
     return rep == REP_I32 || rep == REP_F64 || rep == REP_BOOL
 }
 
+fn isNonRefValNode(g: &L2Graph, valId: int): bool {
+    let nd = g.nodes[valId]
+    if isNonRefRep(nd.rep) { return true }
+    if nd.op == L2_CONST_VAL {
+        let tag = nd.imm64 >> 48
+        return tag != u64(js_val.TAG16_OBJ) && tag != u64(js_val.TAG16_HSTR) && tag != u64(js_val.TAG16_ACCESSOR)
+    }
+    return false
+}
+
 // ---------------------------------------------------------------- Declarative OpInfo Table
 
 const MAX_L2_OP: int = 131
@@ -642,7 +652,7 @@ pub fn isL2Eligible(f: &js_bc.FunctionHeader): bool {
     if f.isGenerator || f.isAsync || f.isLazy { return false }
     if f.name == "<script>" || f.name == "<eval>" { return false }
     if len(f.excTable) > 0 { return false }
-    if f.l2Deopts >= (if len(f.code) >= 200 { byte(24) } else { byte(6) }) { return false }
+    if f.l2Deopts >= (if len(f.code) >= 200 { byte(24) } else { byte(16) }) { return false }
     let n = len(f.code)
     let maxN = if f.hasLoops { 9000 } else { 2400 }
     if n < 4 || n > maxN { return false }
@@ -8854,15 +8864,80 @@ fn runScalarReplacementPass(g: mut &L2Graph, promoteEscaping: bool) {
         // Always promote `L2_NEW_ARR` to NF_SAFEPOINT in Pass 1c (BEFORE GVN/LICM/BCE so no
         // REP_PTR is ever hoisted across it!). Leaving it non-safepoint causes DEOPT_REASON_L2_SOFT
         // on Nursery full, kicking hot alloc loops (e.g. a16_churn, PdfJS createTableEntry) to Tier-0!
+        // Also fuse consecutive `L2_ST_ELEM(ptr, const 0..k, constVal)` right after empty `L2_NEW_ARR`
+        // (e.g. `[0,1,2,3,4,5,6,7,8,9]` in A20/Splay!) directly into `L2_NEW_ARR`!
         for b in 0..nb {
-            for ni in 0..len(g.blocks[b].nodes) {
+            let blen = len(g.blocks[b].nodes)
+            var blkChanged = false
+            var newBlkNodes: []int = []
+            for ni in 0..blen {
                 let id = g.blocks[b].nodes[ni]
-                if (g.nodes[id].flags & NF_DEAD) != u16(0) { continue }
+                if (g.nodes[id].flags & NF_DEAD) != u16(0) {
+                    if blkChanged { append(mut &newBlkNodes, id) }
+                    continue
+                }
                 if g.nodes[id].op == L2_NEW_ARR {
                     g.nodes[id].flags = g.nodes[id].flags | NF_SAFEPOINT
                     g.hasSafepoints = true
+                    let initCap = int(g.nodes[id].c)
+                    if g.nodes[id].b == i32(0) && initCap > 0 && initCap <= 16 {
+                        var ptrId = id
+                        var fusedVals: []u64 = []
+                        var fusedSts: []int = []
+                        var scan = ni + 1
+                        while scan < blen && len(fusedVals) < initCap {
+                            let sid = g.blocks[b].nodes[scan]
+                            let sop = g.nodes[sid].op
+                            if sop == L2_NOP || (g.nodes[sid].flags & NF_DEAD) != u16(0) { scan += 1; continue }
+                            if sop == L2_CONST_I32 || sop == L2_CONST_F64 || sop == L2_CONST_VAL || sop == L2_CONST_BOOL { scan += 1; continue }
+                            if sop == L2_CHECK_OBJ && int(g.nodes[sid].a) == id { ptrId = sid; scan += 1; continue }
+                            if sop == L2_ST_ELEM && (int(g.nodes[sid].a) == ptrId || int(g.nodes[sid].a) == id) {
+                                let idxId = int(g.nodes[sid].b)
+                                let valId = int(g.nodes[sid].c)
+                                if idxId >= 0 && g.nodes[idxId].op == L2_CONST_I32 && int(g.nodes[idxId].a) == len(fusedVals) && valId >= 0 {
+                                    let vop = g.nodes[valId].op
+                                    if vop == L2_CONST_I32 {
+                                        append(mut &fusedVals, js_val.valInt(g.nodes[valId].a))
+                                        append(mut &fusedSts, sid)
+                                        scan += 1
+                                        continue
+                                    } else if vop == L2_CONST_VAL {
+                                        append(mut &fusedVals, g.nodes[valId].imm64)
+                                        append(mut &fusedSts, sid)
+                                        scan += 1
+                                        continue
+                                    } else if vop == L2_CONST_BOOL {
+                                        append(mut &fusedVals, if g.nodes[valId].a != i32(0) { js_val.JS_TRUE } else { js_val.JS_FALSE })
+                                        append(mut &fusedSts, sid)
+                                        scan += 1
+                                        continue
+                                    }
+                                }
+                            }
+                            break
+                        }
+                        if len(fusedVals) > 0 {
+                            if !blkChanged {
+                                for pk in 0..ni { append(mut &newBlkNodes, g.blocks[b].nodes[pk]) }
+                                blkChanged = true
+                            }
+                            let argStart = i32(len(g.callArgs))
+                            for fi in 0..len(fusedVals) {
+                                let cid = g.addNode(-1, L2_CONST_VAL, REP_VAL, NF_CONST, 0, 0, 0, 0, fusedVals[fi])
+                                append(mut &newBlkNodes, int(cid))
+                                append(mut &g.callArgs, cid)
+                                let stId = fusedSts[fi]
+                                g.nodes[stId].op = L2_NOP
+                                g.nodes[stId].flags = NF_DEAD
+                            }
+                            g.nodes[id].a = argStart
+                            g.nodes[id].b = i32(len(fusedVals))
+                        }
+                    }
                 }
+                if blkChanged { append(mut &newBlkNodes, id) }
             }
+            if blkChanged { g.blocks[b].nodes = newBlkNodes }
         }
     } else {
         // Compute exact [defPos, lastUsePos] of all REP_PTR / REP_RAW64 nodes so promoting an escaping L2_NEW_OBJ
@@ -10642,7 +10717,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                 var useSnap = nd.aux
                 if canHoist {
                     if (nd.flags & NF_DEOPT) != u16(0) && nd.aux >= i32(0) {
-                        var snapOk = hbIdx == hdr
+                        var snapOk = hbIdx == hdr && int(nd.aux) >= 0 && int(nd.aux) < len(g.snaps)
                         if snapOk {
                             let sn = &g.snaps[int(nd.aux)]
                             if sn.accNode >= i32(0) && defInLoop[int(sn.accNode)] { snapOk = false }
@@ -18357,7 +18432,7 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
             let ptrR2 = loadGprOrReg(g, ec, ptrId, x64_v3.R11)
             ec.hb.movStoreImm32Sib(x64_v3.R14, ptrR2, 1, 0, newSid)
         }
-        if !provenNonRef {
+        if !provenNonRef && !isNonRefValNode(g, valId) {
             let ptrR3 = loadGprOrReg(g, ec, ptrId, x64_v3.R11)
             // Conservative card barrier (R10 still holds boxed val!)
             ec.hb.cmp32Imm(ptrR3, int(js_cage.OLD_CELL_BASE))
@@ -19535,7 +19610,7 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
         ec.hb.pop(x64_v3.R11)
         ec.rspDelta -= 8
         ec.hb.movStore64(x64_v3.R10, 0, x64_v3.R11)
-        if !isNonRefRep(vRep) {
+        if !isNonRefRep(vRep) && !isNonRefValNode(g, valId) {
             let ptrR5 = loadGprOrReg(g, ec, ptrId, x64_v3.R11)
             ec.hb.cmp32Imm(ptrR5, int(js_cage.OLD_CELL_BASE))
             let pY = ec.hb.jccRel32(x64_v3.CC_B)
@@ -19910,27 +19985,61 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
         } else {
             ec.hb.movStoreImm32Sib(x64_v3.R14, x64_v3.R10, 1, 4, 0)
         }
+        var arrFlags = i32(0)
+        var allConst = count > 0
+        if count > 0 {
+            var allI32 = count == initCap
+            var anyRef = false
+            for ei in 0..count {
+                let aid = int(g.callArgs[argStart + ei])
+                let and = g.nodes[aid]
+                if and.op == L2_CONST_VAL {
+                    let cv = and.imm64
+                    if !js_val.isInt(cv) { allI32 = false }
+                    let tag = cv >> 48
+                    if tag == u64(js_val.TAG16_OBJ) || tag == u64(js_val.TAG16_HSTR) || tag == u64(js_val.TAG16_ACCESSOR) { anyRef = true }
+                } else {
+                    allConst = false
+                    allI32 = false
+                    if and.rep != REP_I32 && and.rep != REP_BOOL && and.rep != REP_F64 { anyRef = true }
+                }
+            }
+            arrFlags = if allI32 { js_cage.ARR_FLAG_PURE_I32 } else if anyRef { js_cage.ARR_FLAG_HAS_REF } else { i32(0) }
+        }
         ec.hb.movImm64(x64_v3.R11, js_val.valInt(i32(count)))
         ec.hb.movStore64Sib(x64_v3.R14, x64_v3.R10, 1, 8, x64_v3.R11)
-        ec.hb.movImm64(x64_v3.R11, js_val.valInt(i32(if count == 0 { 0 } else { 1 })))
+        ec.hb.movImm64(x64_v3.R11, js_val.valInt(arrFlags))
         ec.hb.movStore64Sib(x64_v3.R14, x64_v3.R10, 1, 16, x64_v3.R11)
         ec.hb.movStore64Sib(x64_v3.R14, x64_v3.R10, 1, 24, x64_v3.R15)
         if initCap > 0 {
-            ec.hb.push(x64_v3.R10); ec.rspDelta += 8
-            for ei in 0..count {
-                let aid = int(g.callArgs[argStart + ei])
-                loadGprInto(g, ec, aid, x64_v3.R10)
-                ec.hb.movLoad64(x64_v3.R11, x64_v3.RSP, 0)
-                ec.hb.movStore64Sib(x64_v3.R14, x64_v3.R11, 1, 40 + ei * 8, x64_v3.R10)
-            }
-            if count < initCap {
-                ec.hb.movLoad64(x64_v3.R11, x64_v3.RSP, 0)
-                ec.hb.movImm64(x64_v3.R10, js_val.JS_HOLE)
-                for ei in count..initCap {
+            if allConst {
+                for ei in 0..count {
+                    ec.hb.movImm64(x64_v3.R11, g.nodes[int(g.callArgs[argStart + ei])].imm64)
+                    ec.hb.movStore64Sib(x64_v3.R14, x64_v3.R10, 1, 40 + ei * 8, x64_v3.R11)
+                }
+                if count < initCap {
+                    ec.hb.movImm64(x64_v3.R11, js_val.JS_HOLE)
+                    for ei in count..initCap {
+                        ec.hb.movStore64Sib(x64_v3.R14, x64_v3.R10, 1, 40 + ei * 8, x64_v3.R11)
+                    }
+                }
+            } else {
+                ec.hb.push(x64_v3.R10); ec.rspDelta += 8
+                for ei in 0..count {
+                    let aid = int(g.callArgs[argStart + ei])
+                    loadGprInto(g, ec, aid, x64_v3.R10)
+                    ec.hb.movLoad64(x64_v3.R11, x64_v3.RSP, 0)
                     ec.hb.movStore64Sib(x64_v3.R14, x64_v3.R11, 1, 40 + ei * 8, x64_v3.R10)
                 }
+                if count < initCap {
+                    ec.hb.movLoad64(x64_v3.R11, x64_v3.RSP, 0)
+                    ec.hb.movImm64(x64_v3.R10, js_val.JS_HOLE)
+                    for ei in count..initCap {
+                        ec.hb.movStore64Sib(x64_v3.R14, x64_v3.R11, 1, 40 + ei * 8, x64_v3.R10)
+                    }
+                }
+                ec.hb.pop(x64_v3.R10); ec.rspDelta -= 8
             }
-            ec.hb.pop(x64_v3.R10); ec.rspDelta -= 8
         }
         ec.hb.movImm64(x64_v3.R11, js_val.TAG_OBJ)
         ec.hb.orRR(x64_v3.R10, x64_v3.R11)
@@ -20239,6 +20348,42 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
         let poly = &g.polys[int(nd.b)]
         let dst = if nd.physReg >= i32(0) { int(nd.physReg) } else { x64_v3.R10 }
         ec.hb.movLoad32Sib(x64_v3.R11, x64_v3.R14, ptrR, 1, 0)
+        var sameSlot = poly.nLanes >= 2 && poly.slots[0] < 7
+        if sameSlot {
+            for li in 1..poly.nLanes {
+                if poly.slots[li] != poly.slots[0] { sameSlot = false; break }
+            }
+        }
+        if sameSlot {
+            let sl = poly.slots[0]
+            var hitJmps: []int = []
+            for li in 0..(poly.nLanes - 1) {
+                ec.hb.cmp32Imm(x64_v3.R11, int(js_val.u32BitsToI32(poly.shapes[li])))
+                append(mut &hitJmps, ec.hb.jccRel32(x64_v3.CC_E))
+            }
+            ec.hb.cmp32Imm(x64_v3.R11, int(js_val.u32BitsToI32(poly.shapes[poly.nLanes - 1])))
+            addHotDeopt(ec, ec.hb.jccRel32(x64_v3.CC_NE), snap)
+            let hitPos = ec.hb.pos()
+            for hi in 0..len(hitJmps) { ec.hb.patchRel32(hitJmps[hi], hitPos) }
+            if sl < 3 {
+                ec.hb.movLoad64Sib(dst, x64_v3.R14, ptrR, 1, 8 + sl * 8)
+            } else {
+                ec.hb.movLoad32Sib(x64_v3.R11, x64_v3.R14, ptrR, 1, 4)
+                ec.hb.and32Imm(x64_v3.R11, 1)
+                let pOv = ec.hb.jccRel32(x64_v3.CC_E)
+                ec.hb.movLoad64Sib(dst, x64_v3.R14, ptrR, 1, 8 + sl * 8)
+                let pDone = ec.hb.jmpRel32()
+                ec.hb.patchRel32(pOv, ec.hb.pos())
+                ec.hb.movLoad32Sib(x64_v3.R11, x64_v3.R14, ptrR, 1, 4)
+                ec.hb.and32Imm(x64_v3.R11, -8)
+                ec.hb.test32RR(x64_v3.R11, x64_v3.R11)
+                addHotDeopt(ec, ec.hb.jccRel32(x64_v3.CC_E), snap)
+                ec.hb.movLoad64Sib(dst, x64_v3.R14, x64_v3.R11, 1, 8 + (sl - 3) * 8)
+                ec.hb.patchRel32(pDone, ec.hb.pos())
+            }
+            if nd.physReg < i32(0) { storeGprToNode(g, ec, nid, dst) }
+            return
+        }
         var doneJmps: []int = []
         for li in 0..poly.nLanes {
             ec.hb.cmp32Imm(x64_v3.R11, int(js_val.u32BitsToI32(poly.shapes[li])))
@@ -21201,6 +21346,45 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
         let ptrId = int(nd.a); let poly = &g.polys[int(nd.b)]; let valId = int(nd.c)
         let ptrR = loadGprOrReg(g, ec, ptrId, x64_v3.R10)
         ec.hb.movLoad32Sib(x64_v3.R11, x64_v3.R14, ptrR, 1, 0)
+        var sameSlotS = poly.nLanes >= 2 && poly.slots[0] < 7
+        let skipCardS = isNonRefValNode(g, valId)
+        if sameSlotS {
+            let sl0 = poly.slots[0]
+            for li in 0..poly.nLanes {
+                let sh = poly.shapes[li]
+                if poly.slots[li] != sl0 || sh < js_cage.FIRST_USER_SCHEMA || int(sh) >= js_cage.SCHEMA_PROTO_SLOTS || vm.h.getSchemaSlotRep(sh, sl0) != js_cage.SREP_ANY {
+                    sameSlotS = false; break
+                }
+            }
+        }
+        if sameSlotS {
+            let sl = poly.slots[0]
+            var hitJmps: []int = []
+            for li in 0..(poly.nLanes - 1) {
+                ec.hb.cmp32Imm(x64_v3.R11, int(js_val.u32BitsToI32(poly.shapes[li])))
+                append(mut &hitJmps, ec.hb.jccRel32(x64_v3.CC_E))
+            }
+            ec.hb.cmp32Imm(x64_v3.R11, int(js_val.u32BitsToI32(poly.shapes[poly.nLanes - 1])))
+            addHotDeopt(ec, ec.hb.jccRel32(x64_v3.CC_NE), snap)
+            let hitPos = ec.hb.pos()
+            for hi in 0..len(hitJmps) { ec.hb.patchRel32(hitJmps[hi], hitPos) }
+            if sl >= 3 {
+                ec.hb.testMem8ImmSib(x64_v3.R14, ptrR, 1, 4, byte(1))
+                addHotDeopt(ec, ec.hb.jccRel32(x64_v3.CC_E), snap)
+            }
+            emitBoxNodeToGpr(g, ec, valId, x64_v3.R10, x64_v3.R11)
+            let pR2 = loadGprOrReg(g, ec, ptrId, x64_v3.R11)
+            ec.hb.movStore64Sib(x64_v3.R14, pR2, 1, 8 + sl * 8, x64_v3.R10)
+            if !skipCardS {
+                ec.hb.cmp32Imm(pR2, int(js_cage.OLD_CELL_BASE))
+                let pY = ec.hb.jccRel32(x64_v3.CC_B)
+                ec.hb.mov32RR(x64_v3.R10, pR2)
+                ec.hb.shr32Imm(x64_v3.R10, 9)
+                ec.hb.movStoreImm8Sib(x64_v3.R14, x64_v3.R10, 1, int(js_cage.CARD_BASE), byte(3))
+                ec.hb.patchRel32(pY, ec.hb.pos())
+            }
+            return
+        }
         var doneJmps: []int = []
         for li in 0..poly.nLanes {
             ec.hb.cmp32Imm(x64_v3.R11, int(js_val.u32BitsToI32(poly.shapes[li])))
@@ -21239,7 +21423,7 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
                 ec.hb.patchRel32(pOvDone, ec.hb.pos())
                 ec.hb.pop(x64_v3.R10); ec.rspDelta -= 8
             }
-            if !isNonRefRep(g.nodes[valId].rep) {
+            if !isNonRefRep(g.nodes[valId].rep) && !isNonRefValNode(g, valId) {
                 let pR3 = loadGprOrReg(g, ec, ptrId, x64_v3.R11)
                 ec.hb.cmp32Imm(pR3, int(js_cage.OLD_CELL_BASE))
                 let pY = ec.hb.jccRel32(x64_v3.CC_B)
