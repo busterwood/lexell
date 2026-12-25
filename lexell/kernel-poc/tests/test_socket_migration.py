@@ -52,6 +52,7 @@ SOCK_MIG_TEST_C = r"""
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -854,6 +855,62 @@ static int run_test3_epoll_and_close_stress(void) {
     return 0;
 }
 
+/* --- Test 4: a blocking write from a core that does not own the socket blocks --- */
+#define BLOCK_TOTAL (1u << 20)
+
+struct block_arg {
+    int fd;
+    int worker_cpu;
+    int err;
+    size_t sent;
+};
+
+static void *blocking_writer(void *p) {
+    struct block_arg *a = (struct block_arg *)p;
+    static uint8_t buf[32768];
+    struct iovec iov[2] = { { buf, 16384 }, { buf + 16384, 16384 } };
+    a->worker_cpu = cur_cpu();
+    for (int i = 0; a->sent < BLOCK_TOTAL; i++) {
+        ssize_t w = (i & 1) ? writev(a->fd, iov, 2) : write(a->fd, buf, sizeof(buf));
+        if (w <= 0) {
+            a->err = w < 0 ? errno : -1;
+            break;
+        }
+        a->sent += (size_t)w;
+    }
+    shutdown(a->fd, SHUT_WR);
+    return NULL;
+}
+
+static int run_test4_blocking_write(void) {
+    int sfd = -1, cfd = -1;
+    if (make_loopback_pair(&sfd, &cfd, 0) != 0) return -1;
+    struct block_arg wa;
+    memset(&wa, 0, sizeof(wa));
+    wa.fd = cfd;
+    pthread_t th;
+    if (pthread_create(&th, NULL, blocking_writer, &wa) != 0) return -2;
+    usleep(100000); /* the writer fills the socket and has to wait */
+    static uint8_t rx[32768];
+    size_t got = 0;
+    ssize_t r;
+    while ((r = read(sfd, rx, sizeof(rx))) > 0) got += (size_t)r;
+    pthread_join(th, NULL);
+    close(sfd);
+    close(cfd);
+    if (wa.err != 0 || wa.sent < BLOCK_TOTAL || got != wa.sent) {
+        fprintf(stderr, "[sock_mig] FAIL Test 4 errno=%d sent=%zu got=%zu\n", wa.err, wa.sent, got);
+        return -3;
+    }
+    if (wa.worker_cpu == cur_cpu()) {
+        fprintf(stderr, "[sock_mig] FAIL Test 4 writer landed on same cpu=%d\n", wa.worker_cpu);
+        return -4;
+    }
+    printf("[sock_mig] PASS Test 4 blocking write from another core (main_cpu=%d writer_cpu=%d)\n",
+           cur_cpu(), wa.worker_cpu);
+    return 0;
+}
+
 int main(void) {
     struct mig_stats st0, st1;
     if (read_mig_stats(&st0) != 0) {
@@ -878,6 +935,9 @@ int main(void) {
 
     rc = run_test3_epoll_and_close_stress();
     if (rc != 0) return 40 - rc;
+
+    rc = run_test4_blocking_write();
+    if (rc != 0) return 60 - rc;
 
     if (read_mig_stats(&st1) != 0) return 99;
     printf("[sock_mig @ core %d] ALL SOCKET MIGRATION TESTS PASSED! "
@@ -966,6 +1026,7 @@ def main() -> int:
             "[sock_mig] PASS Test 3a concurrent epoll",
             "[sock_mig] PASS Test 3b concurrent migration+close/shutdown race stress",
             "[sock_mig] PASS Test 3c pipelined full-duplex stream mid-migration",
+            "[sock_mig] PASS Test 4 blocking write from another core",
             "ALL SOCKET MIGRATION TESTS PASSED!",
             "[core 0] process exited cleanly with status 0",
         ):
