@@ -480,6 +480,7 @@ pub type Vm = record {
     pub genEntryIp: int
     pub genEntryAcc: js_val.JsVal
     pub genThrowOnEntry: bool
+    pub nestedDeoptChains: []NestedDeoptChain
     pub moduleLoader: fn(&str): Result[str, str]
     pub moduleResolver: fn(&str, &str): Result[str, str]
     pub moduleCache: FastMap[str, u32]
@@ -900,6 +901,7 @@ pub fn newVm(): Vm {
         genEntryIp: 0,
         genEntryAcc: js_val.JS_UNDEF,
         genThrowOnEntry: false,
+        nestedDeoptChains: [],
         moduleLoader: defaultModuleLoader,
         moduleResolver: defaultModuleResolver,
         moduleCache: newFastMap(),
@@ -10580,6 +10582,125 @@ fn (vm: mut &Vm) callTier1Hook(onTier1: &fn(mut &Vm, int, int, int, bool): js_va
     if vm.hasException { vm.finalizeException(targetFn) }
     vm.dbgPopFn()
     return r
+}
+
+pub type NestedDeoptFrameDesc = record {
+    pub fnId: int
+    pub frameBase: int
+    pub frameSize: int
+    pub resumePc: int
+    pub stageOff: int
+    pub vregs: []u16
+}
+
+pub type NestedDeoptChain = record {
+    pub stageBase: int
+    pub totalStageWords: int
+    pub totalFramesSize: int
+    pub frames: []NestedDeoptFrameDesc
+}
+
+pub fn (vm: mut &Vm) execNestedDeopt(
+    rootFnId: int,
+    baseSlot: int,
+    chainId: int,
+    innerAcc: js_val.JsVal,
+    onTier1: &fn(mut &Vm, int, int, int, bool): js_val.JsVal
+): js_val.JsVal {
+    if chainId < 0 || chainId >= len(vm.nestedDeoptChains) {
+        vm.raiseStackOverflow()
+        return js_val.JS_UNDEF
+    }
+    let stageBase = vm.nestedDeoptChains[chainId].stageBase
+    let totalStageWords = vm.nestedDeoptChains[chainId].totalStageWords
+    let totalFramesSize = vm.nestedDeoptChains[chainId].totalFramesSize
+    let nFrames = len(vm.nestedDeoptChains[chainId].frames)
+    // Save root `this` (required by `new Ctor(...)` callers when ctor returns undefined/primitive!)
+    // + all staged words into GC-safe tempRoots so zero-fill + frame layout never aliases stageBase!
+    let savedRootThis = vm.stkGet(baseSlot)
+    let mk = vm.h.pushTempRoot(innerAcc)
+    let _srt = vm.h.pushTempRoot(savedRootThis)
+    for si in 0..totalStageWords {
+        let _t = vm.h.pushTempRoot(vm.stkGet(baseSlot + stageBase + si))
+    }
+    if baseSlot + totalFramesSize + 256 >= VM_STACK_SLOTS {
+        vm.h.popTempRootsTo(mk)
+        vm.raiseStackOverflow()
+        return js_val.JS_UNDEF
+    }
+    for wi in 0..totalFramesSize { vm.stkSet(baseSlot + wi, js_val.JS_UNDEF) }
+    vm.stkSet(baseSlot, vm.h.tempRoots[mk + 1])
+    for fi in 0..nFrames {
+        let fBase = vm.nestedDeoptChains[chainId].frames[fi].frameBase
+        let fStageOff = vm.nestedDeoptChains[chainId].frames[fi].stageOff
+        let nEnt = len(vm.nestedDeoptChains[chainId].frames[fi].vregs)
+        for ei in 0..nEnt {
+            let vr = int(vm.nestedDeoptChains[chainId].frames[fi].vregs[ei])
+            vm.stkSet(baseSlot + fBase + vr, vm.h.tempRoots[mk + 2 + fStageOff + ei])
+        }
+    }
+    let startAcc = vm.h.tempRoots[mk]
+    vm.h.popTempRootsTo(mk)
+    vm.setLiveTop(baseSlot + totalFramesSize + 8)
+
+    // Record deopt feedback on the innermost callee (never corrupting root fnId feedback!)
+    let innerFn = vm.nestedDeoptChains[chainId].frames[nFrames - 1].fnId
+    let innerBase = baseSlot + vm.nestedDeoptChains[chainId].frames[nFrames - 1].frameBase
+    let innerPc = vm.nestedDeoptChains[chainId].frames[nFrames - 1].resumePc
+    if innerFn >= 0 && innerFn < len(vm.functions) && innerPc >= 0 && innerPc < len(vm.functions[innerFn].code) {
+        let dWord = vm.functions[innerFn].code[innerPc]
+        let dOp = js_bc.opOf(dWord)
+        let prevD = vm.functions[innerFn].l2DeoptPc
+        vm.functions[innerFn].l2DeoptPc = u32(innerPc)
+        if dOp == js_bc.OP_ADD_R || dOp == js_bc.OP_SUB_R || dOp == js_bc.OP_MUL_R || dOp == js_bc.OP_MOD_R ||
+           dOp == js_bc.OP_USHR_R || dOp == js_bc.OP_NEG || dOp == js_bc.OP_INC_R || dOp == js_bc.OP_DEC_R ||
+           dOp == js_bc.OP_ADD_SMI || dOp == js_bc.OP_SUB_SMI || dOp == js_bc.OP_LD_PROP_ADD ||
+           dOp == js_bc.OP_JMP_LT_SMI || dOp == js_bc.OP_JMP_EQ_SMI ||
+           (dOp >= js_bc.OP_LT_R && dOp <= js_bc.OP_GE_R) || (dOp >= js_bc.OP_JMP_LT_R && dOp <= js_bc.OP_JMP_GE_R) {
+            let lhsV = vm.stkGet(innerBase + js_bc.regA(dWord))
+            if js_val.isNumber(lhsV) && js_val.isNumber(startAcc) {
+                js_bc.markFloatPc(mut &vm.functions[innerFn], innerPc)
+                js_bc.fbMarkDeopt(mut &vm.functions[innerFn], innerPc, js_bc.FB_DEOPT_OVERFLOW)
+            } else {
+                js_bc.fbMarkDeopt(mut &vm.functions[innerFn], innerPc, js_bc.FB_DEOPT_SPEC)
+            }
+        } else if dOp == js_bc.OP_LD_ELEM || dOp == js_bc.OP_ST_ELEM {
+            js_bc.fbMarkDeopt(mut &vm.functions[innerFn], innerPc, js_bc.FB_DEOPT_ELEM)
+        } else {
+            let seen = js_bc.fbHasDeopt(&vm.functions[innerFn].feedback, innerPc, js_bc.FB_DEOPT_SEEN)
+            js_bc.fbMarkDeopt(mut &vm.functions[innerFn], innerPc, js_bc.FB_DEOPT_SEEN)
+            if seen || prevD == u32(innerPc) {
+                js_bc.fbMarkDeopt(mut &vm.functions[innerFn], innerPc, js_bc.FB_DEOPT_SPEC)
+            }
+        }
+    }
+    if rootFnId >= 0 && rootFnId < len(vm.functions) && nFrames >= 2 {
+        let callPc = vm.nestedDeoptChains[chainId].frames[0].resumePc - 1
+        if callPc >= 0 && callPc < len(vm.functions[rootFnId].code) {
+            vm.functions[rootFnId].l2DeoptPc = u32(callPc)
+        }
+    }
+
+    // Resume innermost frame K down to root frame 0; any throw in an inlined frame (no excTable!) unwinds to root!
+    var curAcc = startAcc
+    var fi = nFrames - 1
+    while fi >= 0 {
+        let fFn = vm.nestedDeoptChains[chainId].frames[fi].fnId
+        let fBase = vm.nestedDeoptChains[chainId].frames[fi].frameBase
+        let fPc = vm.nestedDeoptChains[chainId].frames[fi].resumePc
+        vm.genEntryIp = fPc
+        vm.genEntryAcc = curAcc
+        vm.genThrowOnEntry = false
+        if vm.hasException {
+            if fi > 0 { fi = 0; continue }
+            vm.genThrowOnEntry = true
+            vm.genEntryAcc = vm.excVal
+            vm.hasException = false
+        }
+        curAcc = vm.runTier0Hooked(fFn, baseSlot + fBase, onTier1)
+        fi -= 1
+    }
+    return curAcc
 }
 
 pub fn (vm: mut &Vm) runTier0Hooked(entryFnId: int, entryBase: int, onTier1: &fn(mut &Vm, int, int, int, bool): js_val.JsVal): js_val.JsVal {

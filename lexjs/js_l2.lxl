@@ -63,8 +63,10 @@ pub fn dumpTraceStats() {
 
 // ---------------------------------------------------------------- Public Bridge / Result Types
 
-pub const DEOPT_REASON_L2: int      = 3
-pub const DEOPT_REASON_L2_SOFT: int = 4
+pub const DEOPT_REASON_L2: int             = 3
+pub const DEOPT_REASON_L2_SOFT: int        = 4
+pub const DEOPT_REASON_L2_NESTED: int      = 5
+pub const DEOPT_REASON_L2_SOFT_NESTED: int = 6
 
 pub type L2ColdLink = value record {
     pub hotPatchAt: int
@@ -170,6 +172,7 @@ pub type L2JitCtx = record {
     pub liveFrameBase: int
     pub trace: bool
     pub dumpIr: bool
+    pub nestedChainBase: int
 }
 
 pub type L2CompileResult = record {
@@ -190,6 +193,7 @@ pub type L2CompileResult = record {
     pub osrOffs: []int
     pub loopCount: int
     pub regEntryOff: int
+    pub nestedChains: []js_vm.NestedDeoptChain
 }
 
 fn emptyResult(reason: str): L2CompileResult {
@@ -198,7 +202,8 @@ fn emptyResult(reason: str): L2CompileResult {
         hb: x64_v3.newBuf(0), cb: x64_v3.newBuf(0),
         coldLinks: [], hotLinks: [], directCalls: [], switchPatches: [],
         extraGcSlots: 0, nodeCount: 0, regsUsed: 0, spillsUsed: 0,
-        foldedGlobalSyms: [], osrPcs: [], osrOffs: [], loopCount: 0, regEntryOff: -1
+        foldedGlobalSyms: [], osrPcs: [], osrOffs: [], loopCount: 0, regEntryOff: -1,
+        nestedChains: []
     }
 }
 
@@ -429,11 +434,19 @@ type L2DeoptEntry = value record {
     nodeId: i32
 }
 
+type L2InlineFrame = record {
+    parentSnap: i32
+    calleeFnId: i32
+    calleeFrameSize: i32
+    resumeCallerPc: i32
+}
+
 type L2DeoptSnap = record {
     bcPc: int
     accNode: i32
     entries: []L2DeoptEntry
     vobjs: []L2VirtualObj
+    inlineFrame: i32
 }
 
 type L2PolyEntry = record {
@@ -461,6 +474,7 @@ type L2Graph = record {
     phiVregs: []i32
     callArgs: []i32
     snaps: []L2DeoptSnap
+    inlineFrames: []L2InlineFrame
     polys: []L2PolyEntry
     switches: []L2SwitchEntry
     hasCalls: bool
@@ -1216,6 +1230,14 @@ type LowerCtx = record {
     needsRpoReorder: bool
     multiInlineCount: int
     foldedGlobalSyms: []u32
+    curInlineFrame: i32
+    curFrameSize: int
+    inlineDepth: int
+    inlineStack: []int
+    inlinedNodesAdded: int
+    inlinedClosureVal: u64
+    curKnownThisShape: u32
+    generalInlineCount: int
 }
 
 fn packCallArgs(lc: mut &LowerCtx, bIdx: int, env: &[]i32, startReg: int, count: int): i32 {
@@ -1230,13 +1252,59 @@ fn captureSnap(lc: mut &LowerCtx, bcPc: int, env: &[]i32, acc: i32): i32 {
     let id = i32(len(lc.g.snaps))
     let lm = lc.bcLiveIn[bcPc]
     var ents: []L2DeoptEntry = withCapacity(8)
-    for r in 0..lc.g.frameSize {
+    let curFSz = lc.curFrameSize
+    for r in 0..curFSz {
         if maskHas(lm, r) && env[r] >= i32(0) {
             append(mut &ents, L2DeoptEntry{vreg: u16(r), nodeId: env[r]})
         }
     }
-    append(mut &lc.g.snaps, L2DeoptSnap{bcPc: bcPc, accNode: acc, entries: ents, vobjs: []})
+    append(mut &lc.g.snaps, L2DeoptSnap{bcPc: bcPc, accNode: acc, entries: ents, vobjs: [], inlineFrame: lc.curInlineFrame})
     return id
+}
+
+fn markSnapChainBool(g: &L2Graph, snapId: int, dst: mut &[]bool, limit: int) {
+    var cur = snapId
+    var guard = 0
+    while cur >= 0 && cur < len(g.snaps) && guard < 8 {
+        let sn = &g.snaps[cur]
+        if sn.accNode >= i32(0) && int(sn.accNode) < limit { dst[int(sn.accNode)] = true }
+        for ei in 0..len(sn.entries) {
+            let en = int(sn.entries[ei].nodeId)
+            if en >= 0 && en < limit { dst[en] = true }
+        }
+        for vi in 0..len(sn.vobjs) {
+            for ki in 0..len(sn.vobjs[vi].slotNodes) {
+                let en = int(sn.vobjs[vi].slotNodes[ki])
+                if en >= 0 && en < limit { dst[en] = true }
+            }
+        }
+        if sn.inlineFrame < i32(0) || int(sn.inlineFrame) >= len(g.inlineFrames) { break }
+        cur = int(g.inlineFrames[int(sn.inlineFrame)].parentSnap)
+        guard += 1
+    }
+}
+
+fn snapChainHasBool(g: &L2Graph, snapId: int, flags: &[]bool, limit: int): bool {
+    var cur = snapId
+    var guard = 0
+    while cur >= 0 && cur < len(g.snaps) && guard < 8 {
+        let sn = &g.snaps[cur]
+        if sn.accNode >= i32(0) && int(sn.accNode) < limit && flags[int(sn.accNode)] { return true }
+        for ei in 0..len(sn.entries) {
+            let en = int(sn.entries[ei].nodeId)
+            if en >= 0 && en < limit && flags[en] { return true }
+        }
+        for vi in 0..len(sn.vobjs) {
+            for ki in 0..len(sn.vobjs[vi].slotNodes) {
+                let en = int(sn.vobjs[vi].slotNodes[ki])
+                if en >= 0 && en < limit && flags[en] { return true }
+            }
+        }
+        if sn.inlineFrame < i32(0) || int(sn.inlineFrame) >= len(g.inlineFrames) { break }
+        cur = int(g.inlineFrames[int(sn.inlineFrame)].parentSnap)
+        guard += 1
+    }
+    return false
 }
 
 fn ensureBoxed(g: mut &L2Graph, blkId: int, v: i32): i32 {
@@ -1574,7 +1642,7 @@ fn reconcilePhis(g: mut &L2Graph, blkEnvOut: &[][]i32, blkAccOut: &[]i32, prevDe
         }
         if okPre {
             let sid = i32(len(g.snaps))
-            append(mut &g.snaps, L2DeoptSnap{bcPc: g.snaps[hIdx].bcPc, accNode: pAcc, entries: pEnts, vobjs: []})
+            append(mut &g.snaps, L2DeoptSnap{bcPc: g.snaps[hIdx].bcPc, accNode: pAcc, entries: pEnts, vobjs: [], inlineFrame: g.snaps[hIdx].inlineFrame})
             loopPreSnap[b] = sid
         }
     }
@@ -3671,7 +3739,7 @@ fn tryInlineThisMathDag(
     }
     var tmpG = L2Graph{
         fnId: targetFn, frameSize: fSz, arity: int(tf.arity),
-        nodes: [], blocks: [], phiArgs: [], phiVregs: [], callArgs: [], snaps: [], polys: [], switches: [],
+        nodes: [], blocks: [], phiArgs: [], phiVregs: [], callArgs: [], snaps: [], inlineFrames: [], polys: [], switches: [],
         hasCalls: false, hasSafepoints: false, usedCalleeMask: u32(0),
         numNativeSpills: 0, numGcSpills: 0, gcSpillBase: fSz, callWinBase: fSz + 3, isRegEntry: false,
         coldCallSaves: [], numColdSaveSlots: 0
@@ -3698,7 +3766,7 @@ fn tryInlineThisMathDag(
         loopDepth: curDepth, isLoopHeader: false, loopEndBlk: -1, hdrEntrySnap: i32(-1), phis: [], nodes: []
     })
     while len(lc.blkEnvOut) < len(lc.g.blocks) {
-        append(mut &lc.blkEnvOut, array(lc.g.frameSize, lc.constUndef))
+        append(mut &lc.blkEnvOut, array(lc.curFrameSize, lc.constUndef))
         append(mut &lc.blkAccOut, lc.constUndef)
         append(mut &lc.blkVisited, true)
     }
@@ -3925,7 +3993,7 @@ fn tryInlineMultiBlockD(
     // 1. Build mini-CFG of callee to check block count & validate all ICs BEFORE mutating caller graph!
     var tmpG = L2Graph{
         fnId: targetFn, frameSize: fSz, arity: int(tf.arity),
-        nodes: [], blocks: [], phiArgs: [], phiVregs: [], callArgs: [], snaps: [], polys: [], switches: [],
+        nodes: [], blocks: [], phiArgs: [], phiVregs: [], callArgs: [], snaps: [], inlineFrames: [], polys: [], switches: [],
         hasCalls: false, hasSafepoints: false, usedCalleeMask: u32(0),
         numNativeSpills: 0, numGcSpills: 0, gcSpillBase: fSz, callWinBase: fSz + 3, isRegEntry: false,
         coldCallSaves: [], numColdSaveSlots: 0
@@ -4337,7 +4405,7 @@ fn tryInlineMultiBlockD(
                     let ntfM = &vm.functions[nfn]
                     var tmpN = L2Graph{
                         fnId: nfn, frameSize: int(ntfM.frameSize), arity: int(ntfM.arity),
-                        nodes: [], blocks: [], phiArgs: [], phiVregs: [], callArgs: [], snaps: [], polys: [], switches: [],
+                        nodes: [], blocks: [], phiArgs: [], phiVregs: [], callArgs: [], snaps: [], inlineFrames: [], polys: [], switches: [],
                         hasCalls: false, hasSafepoints: false, usedCalleeMask: u32(0),
                         numNativeSpills: 0, numGcSpills: 0, gcSpillBase: int(ntfM.frameSize), callWinBase: int(ntfM.frameSize) + 3, isRegEntry: false,
                         coldCallSaves: [], numColdSaveSlots: 0
@@ -4435,7 +4503,7 @@ fn tryInlineMultiBlockD(
         loopDepth: curDepth, isLoopHeader: false, loopEndBlk: -1, hdrEntrySnap: i32(-1), phis: [], nodes: []
     })
     while len(lc.blkEnvOut) < len(lc.g.blocks) {
-        append(mut &lc.blkEnvOut, array(lc.g.frameSize, lc.constUndef))
+        append(mut &lc.blkEnvOut, array(lc.curFrameSize, lc.constUndef))
         append(mut &lc.blkAccOut, lc.constUndef)
         append(mut &lc.blkVisited, true)
     }
@@ -5132,8 +5200,10 @@ fn reorderGraphRpo(lc: mut &LowerCtx) {
         var nEx = len(lc.g.blocks[b].extraSuccs)
         let nNodes = len(lc.g.blocks[b].nodes)
         if nNodes > 0 {
-            let topOp = lc.g.nodes[lc.g.blocks[b].nodes[nNodes - 1]].op
+            let topNd = lc.g.nodes[lc.g.blocks[b].nodes[nNodes - 1]]
+            let topOp = topNd.op
             if topOp == L2_RET || topOp == L2_DEOPT_UNCOND { s0 = -1; s1 = -1; nEx = 0 }
+            else if topOp == L2_JMP { s0 = int(topNd.a); s1 = -1; nEx = 0 }
         }
         if st < nEx {
             stkStep[top] = st + 1
@@ -5507,7 +5577,7 @@ fn tryInlineTailForEach(
     let _rt = lc.g.addNode(exitBlk, L2_RET, REP_NONE, NF_SIDE_EFF, lc.constUndef, 0, 0, 0, u64(0))
     // Keep blkEnvOut / blkAccOut / blkVisited lengths matching len(lc.g.blocks) for reconcilePhis!
     while len(lc.blkEnvOut) < len(lc.g.blocks) {
-        append(mut &lc.blkEnvOut, array(lc.g.frameSize, lc.constUndef))
+        append(mut &lc.blkEnvOut, array(lc.curFrameSize, lc.constUndef))
         append(mut &lc.blkAccOut, lc.constUndef)
         append(mut &lc.blkVisited, true)
     }
@@ -5880,7 +5950,7 @@ fn tryInlineRangeIter(
         let phiVals: []i32 = [cTrue, cFalse]
         let resVal = makeSynthPhi(lc, contBlk, &phiPreds, &phiVals)
         while len(lc.blkEnvOut) < len(lc.g.blocks) {
-            append(mut &lc.blkEnvOut, array(lc.g.frameSize, lc.constUndef))
+            append(mut &lc.blkEnvOut, array(lc.curFrameSize, lc.constUndef))
             append(mut &lc.blkAccOut, lc.constUndef)
             append(mut &lc.blkVisited, true)
         }
@@ -6031,7 +6101,7 @@ fn tryInlineRangeIter(
     let phiVals: []i32 = [callRet, emptyRet]
     let resVal = makeSynthPhi(lc, contBlk, &phiPreds, &phiVals)
     while len(lc.blkEnvOut) < len(lc.g.blocks) {
-        append(mut &lc.blkEnvOut, array(lc.g.frameSize, lc.constUndef))
+        append(mut &lc.blkEnvOut, array(lc.curFrameSize, lc.constUndef))
         append(mut &lc.blkAccOut, lc.constUndef)
         append(mut &lc.blkVisited, true)
     }
@@ -6039,42 +6109,275 @@ fn tryInlineRangeIter(
     return RangeIterRes{ok: true, retVal: resVal, contBlk: contBlk, killedLocalEnv: canSinkEnv}
 }
 
-fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
-    let f = &vm.functions[fnId]
-    let fSz = int(f.frameSize)
-    var g = L2Graph{
-        fnId: fnId, frameSize: fSz, arity: int(f.arity),
-        nodes: withCapacity(len(f.code) * 2 + 32),
-        blocks: [], phiArgs: [], phiVregs: [], callArgs: [], snaps: [], polys: [], switches: [],
-        hasCalls: false, hasSafepoints: false,
-        usedCalleeMask: u32(0), numNativeSpills: 0, numGcSpills: 0,
-        gcSpillBase: fSz, callWinBase: fSz + 3, isRegEntry: false,
+
+fn canInlineGeneralCfg(vm: &js_vm.Vm, targetFn: int, lc: &LowerCtx, allowClosure: bool): bool {
+    if lc.inlineDepth >= 3 || lc.generalInlineCount >= 24 || lc.inlinedNodesAdded >= 380 { return false }
+    if len(lc.g.nodes) >= 1000 || len(lc.g.blocks) >= 240 { return false }
+    if targetFn < 0 || targetFn >= len(vm.functions) { return false }
+    for si in 0..len(lc.inlineStack) {
+        if lc.inlineStack[si] == targetFn { return false }
+    }
+    let tf = &vm.functions[targetFn]
+    if tf.isAsync || tf.isGenerator || tf.isLazy || tf.needsCallMeta { return false }
+    if len(tf.excTable) > 0 { return false }
+    if int(tf.frameSize) > 48 || int(tf.arity) > 8 { return false }
+    if tf.usesUpvals && !allowClosure { return false }
+    let n = len(tf.code)
+    if n < 2 || n > 160 { return false }
+    var pc = 0
+    while pc < n {
+        let w = tf.code[pc]
+        let op = js_bc.opOf(w)
+        if isJumpOp(op) {
+            let tgt = jumpTargetPc(w, pc)
+            if tgt <= pc || tgt >= n { return false } // acyclic DAG only (0 back-edges!)
+        } else if op == js_bc.OP_EVAL || op == js_bc.OP_LD_ARGUMENTS ||
+                  op == js_bc.OP_YIELD || op == js_bc.OP_FOR_IN_KEYS ||
+                  op == js_bc.OP_SWITCH_TABLE || op == js_bc.OP_WIDE {
+            return false
+        }
+        pc += 1
+    }
+    return true
+}
+
+fn tryInlineGeneralCfg(
+    lc: mut &LowerCtx,
+    vm: &js_vm.Vm,
+    targetFn: int,
+    callerFn: int,
+    callerPc: int,
+    entryBlk: int,
+    callerEnv: &[]i32,
+    callerAcc: i32,
+    args: &[]i32,
+    closureVal: u64,
+    knownRecvSh: u32
+): MultiInlineRes {
+    let fail = MultiInlineRes{ok: false, retVal: i32(-1), contBlk: entryBlk}
+    if callerFn < 0 || callerFn >= len(vm.functions) || callerPc + 1 >= len(vm.functions[callerFn].code) { return fail }
+    if !canInlineGeneralCfg(vm, targetFn, lc, closureVal != u64(0)) { return fail }
+    let tf = &vm.functions[targetFn]
+    let fSz = int(tf.frameSize)
+    var tmpG = L2Graph{
+        fnId: targetFn, frameSize: fSz, arity: int(tf.arity),
+        nodes: [], blocks: [], phiArgs: [], phiVregs: [], callArgs: [], snaps: [], inlineFrames: [], polys: [], switches: [],
+        hasCalls: false, hasSafepoints: false, usedCalleeMask: u32(0),
+        numNativeSpills: 0, numGcSpills: 0, gcSpillBase: fSz, callWinBase: fSz + 3, isRegEntry: false,
         coldCallSaves: [], numColdSaveSlots: 0
     }
-    let pcToBlk = buildCfg(f, mut &g)
-    let nb = len(g.blocks)
-    if nb == 0 || nb > 1536 {
-        return LowerCtx{ok: false, bailReason: "cfg-bounds", g: g, blkEnvOut: [], blkAccOut: [], blkVisited: [], pcToBlk: [], bcLiveIn: [], floatSite: [], constZeroI32: -1, constOneI32: -1, constUndef: -1, needsRpoReorder: false, multiInlineCount: 0, foldedGlobalSyms: []}
+    let rawPcToBlk = buildCfg(tf, mut &tmpG)
+    let cNb = len(tmpG.blocks)
+    if cNb < 1 || cNb > 24 { return fail }
+    for cb in 0..cNb {
+        if tmpG.blocks[cb].isLoopHeader { return fail }
     }
-    let bcLiveIn = computeBcLiveness(vm, f, &g, &pcToBlk)
-    let floatSite = computeFloatSites(vm, f, liveFrameBase)
+    // Check total live words stay bounded for VM stack headroom
+    var totalStackEst = lc.g.frameSize + 8 + fSz + 8
+    var curF = lc.curInlineFrame
+    var gF = 0
+    while curF >= i32(0) && int(curF) < len(lc.g.inlineFrames) && gF < 8 {
+        totalStackEst += int(lc.g.inlineFrames[int(curF)].calleeFrameSize) + 8
+        let ps = int(lc.g.inlineFrames[int(curF)].parentSnap)
+        curF = lc.g.snaps[ps].inlineFrame
+        gF += 1
+    }
+    if totalStackEst > 180 { return fail }
 
-    var blkEnvOut: [][]i32 = []
-    for _i in 0..nb { append(mut &blkEnvOut, array(fSz, i32(-1))) }
-    var lc = LowerCtx{
-        ok: true, bailReason: "", g: g,
-        blkEnvOut: blkEnvOut,
-        blkAccOut: array(nb, i32(-1)),
-        blkVisited: array(nb, false),
-        pcToBlk: pcToBlk, bcLiveIn: bcLiveIn, floatSite: floatSite,
-        constZeroI32: -1, constOneI32: -1, constUndef: -1,
-        needsRpoReorder: false, multiInlineCount: 0, foldedGlobalSyms: []
+    // Checkpoint caller graph & entryBlk for atomic rollback on any bail inside callee!
+    let cpNodes = len(lc.g.nodes)
+    let cpBlocks = len(lc.g.blocks)
+    let cpPhiArgs = len(lc.g.phiArgs)
+    let cpPhiVregs = len(lc.g.phiVregs)
+    let cpCallArgs = len(lc.g.callArgs)
+    let cpSnaps = len(lc.g.snaps)
+    let cpInlineFrames = len(lc.g.inlineFrames)
+    let cpPolys = len(lc.g.polys)
+    let cpSwitches = len(lc.g.switches)
+    let cpEntryNodes = len(lc.g.blocks[entryBlk].nodes)
+    let cpEntryS0 = lc.g.blocks[entryBlk].succ0
+    let cpEntryS1 = lc.g.blocks[entryBlk].succ1
+    let cpEntryEx = lc.g.blocks[entryBlk].extraSuccs.clone()
+    let cpInlNodesAdded = lc.inlinedNodesAdded
+    let cpGenInlCnt = lc.generalInlineCount
+    let cpMultiInlCnt = lc.multiInlineCount
+    let cpNeedsRpo = lc.needsRpoReorder
+    let cpFolded = len(lc.foldedGlobalSyms)
+    let cpOk = lc.ok
+    let cpBail = lc.bailReason.clone()
+
+    // Capture caller parent snapshot AT `callerPc + 1` (right AFTER the call, where callee's return value enters acc!)
+    let parentSnap = captureSnap(mut &lc, callerPc + 1, callerEnv, callerAcc)
+    let newFrameIdx = i32(len(lc.g.inlineFrames))
+    append(mut &lc.g.inlineFrames, L2InlineFrame{
+        parentSnap: parentSnap,
+        calleeFnId: i32(targetFn),
+        calleeFrameSize: i32(fSz),
+        resumeCallerPc: i32(callerPc + 1)
+    })
+
+    let blkBase = len(lc.g.blocks)
+    let curDepth = lc.g.blocks[entryBlk].loopDepth
+    var cPcToBlk = array(len(rawPcToBlk), 0)
+    for k in 0..len(rawPcToBlk) {
+        cPcToBlk[k] = if rawPcToBlk[k] >= 0 { blkBase + rawPcToBlk[k] } else { -1 }
+    }
+    let cBcLiveIn = computeBcLiveness(vm, tf, &tmpG, &rawPcToBlk)
+    let cFloatSite = computeFloatSites(vm, tf, -1)
+
+    for cb in 0..cNb {
+        let tb = &tmpG.blocks[cb]
+        var nPreds: []int = []
+        if cb == 0 {
+            append(mut &nPreds, entryBlk)
+        } else {
+            for pk in 0..len(tb.preds) { append(mut &nPreds, blkBase + tb.preds[pk]) }
+        }
+        var nEx: []int = []
+        for ek in 0..len(tb.extraSuccs) { append(mut &nEx, blkBase + tb.extraSuccs[ek]) }
+        append(mut &lc.g.blocks, L2Block{
+            id: blkBase + cb, bcStart: tb.bcStart, bcEnd: tb.bcEnd,
+            preds: nPreds,
+            succ0: if tb.succ0 >= 0 { blkBase + tb.succ0 } else { -1 },
+            succ1: if tb.succ1 >= 0 { blkBase + tb.succ1 } else { -1 },
+            extraSuccs: nEx,
+            isLoopHeader: false, loopDepth: curDepth, loopEndBlk: -1,
+            hdrEntrySnap: i32(-1), phis: [], nodes: []
+        })
+    }
+    let retContBlk = len(lc.g.blocks)
+    append(mut &lc.g.blocks, L2Block{
+        id: retContBlk, bcStart: 0, bcEnd: 0,
+        preds: [], succ0: -1, succ1: -1, extraSuccs: [],
+        isLoopHeader: false, loopDepth: curDepth, loopEndBlk: -1,
+        hdrEntrySnap: i32(-1), phis: [], nodes: []
+    })
+    lc.g.blocks[entryBlk].succ0 = blkBase
+    lc.g.blocks[entryBlk].succ1 = -1
+    lc.g.blocks[entryBlk].extraSuccs = []
+    let _je = lc.g.addNode(entryBlk, L2_JMP, REP_NONE, NF_SIDE_EFF, i32(blkBase), 0, 0, 0, u64(0))
+
+    // Save caller LowerCtx state & swap in callee state
+    let svBlkEnvOut = replace(mut &lc.blkEnvOut, [])
+    let svBlkAccOut = replace(mut &lc.blkAccOut, [])
+    let svBlkVisited = replace(mut &lc.blkVisited, [])
+    let svPcToBlk = replace(mut &lc.pcToBlk, cPcToBlk)
+    let svBcLiveIn = replace(mut &lc.bcLiveIn, cBcLiveIn)
+    let svFloatSite = replace(mut &lc.floatSite, cFloatSite)
+    let svCurInlFrame = lc.curInlineFrame
+    let svCurFSz = lc.curFrameSize
+    let svInlDepth = lc.inlineDepth
+    let svInlClo = lc.inlinedClosureVal
+    let svCurKts = lc.curKnownThisShape
+
+    var cEnvOut: [][]i32 = []
+    let initLen = blkBase + cNb + 1
+    for _i in 0..initLen { append(mut &cEnvOut, array(fSz, lc.constUndef)) }
+    lc.blkEnvOut = cEnvOut
+    lc.blkAccOut = array(initLen, lc.constUndef)
+    lc.blkVisited = array(initLen, false)
+    lc.curInlineFrame = newFrameIdx
+    lc.curFrameSize = fSz
+    lc.inlineDepth = svInlDepth + 1
+    lc.inlinedClosureVal = closureVal
+    lc.curKnownThisShape = knownRecvSh
+    append(mut &lc.inlineStack, targetFn)
+
+    var retBlks: []int = []
+    var retVals: []i32 = []
+    let okBody = lowerFnBlocks(mut &lc, vm, targetFn, -1, blkBase, cNb, retContBlk, mut &retBlks, mut &retVals, args, knownRecvSh)
+
+    // Wire callee PHIs BEFORE restoring caller's blkEnvOut, and mark vreg = -2 so outer reconcilePhis leaves them intact!
+    if okBody && len(retBlks) > 0 {
+        for b in blkBase..len(lc.g.blocks) {
+            if b == retContBlk { continue }
+            let nP = len(lc.g.blocks[b].preds)
+            for pi in 0..len(lc.g.blocks[b].phis) {
+                let pid = lc.g.blocks[b].phis[pi]
+                let argStart = int(lc.g.nodes[pid].a)
+                let vreg = int(lc.g.phiVregs[argStart])
+                if vreg == -2 { continue }
+                for k in 0..nP {
+                    let pr = lc.g.blocks[b].preds[k]
+                    let inc = if vreg < 0 { lc.blkAccOut[pr] } else { lc.blkEnvOut[pr][vreg] }
+                    lc.g.phiArgs[argStart + k] = inc
+                }
+                lc.g.phiVregs[argStart] = i32(-2)
+            }
+        }
     }
 
+    // Restore caller LowerCtx state
+    let _p = pop(mut &lc.inlineStack)
+    lc.blkEnvOut = svBlkEnvOut
+    lc.blkAccOut = svBlkAccOut
+    lc.blkVisited = svBlkVisited
+    lc.pcToBlk = svPcToBlk
+    lc.bcLiveIn = svBcLiveIn
+    lc.floatSite = svFloatSite
+    lc.curInlineFrame = svCurInlFrame
+    lc.curFrameSize = svCurFSz
+    lc.inlineDepth = svInlDepth
+    lc.inlinedClosureVal = svInlClo
+    lc.curKnownThisShape = svCurKts
+
+    if !okBody || len(retBlks) == 0 || (len(lc.g.nodes) - cpNodes) > 260 {
+        // Atomic rollback!
+        while len(lc.g.nodes) > cpNodes { let _x = pop(mut &lc.g.nodes) }
+        while len(lc.g.blocks) > cpBlocks { let _x = pop(mut &lc.g.blocks) }
+        while len(lc.g.phiArgs) > cpPhiArgs { let _x = pop(mut &lc.g.phiArgs) }
+        while len(lc.g.phiVregs) > cpPhiVregs { let _x = pop(mut &lc.g.phiVregs) }
+        while len(lc.g.callArgs) > cpCallArgs { let _x = pop(mut &lc.g.callArgs) }
+        while len(lc.g.snaps) > cpSnaps { let _x = pop(mut &lc.g.snaps) }
+        while len(lc.g.inlineFrames) > cpInlineFrames { let _x = pop(mut &lc.g.inlineFrames) }
+        while len(lc.g.polys) > cpPolys { let _x = pop(mut &lc.g.polys) }
+        while len(lc.g.switches) > cpSwitches { let _x = pop(mut &lc.g.switches) }
+        while len(lc.g.blocks[entryBlk].nodes) > cpEntryNodes { let _x = pop(mut &lc.g.blocks[entryBlk].nodes) }
+        lc.g.blocks[entryBlk].succ0 = cpEntryS0
+        lc.g.blocks[entryBlk].succ1 = cpEntryS1
+        lc.g.blocks[entryBlk].extraSuccs = cpEntryEx
+        while len(lc.foldedGlobalSyms) > cpFolded { let _x = pop(mut &lc.foldedGlobalSyms) }
+        lc.inlinedNodesAdded = cpInlNodesAdded
+        lc.generalInlineCount = cpGenInlCnt
+        lc.multiInlineCount = cpMultiInlCnt
+        lc.needsRpoReorder = cpNeedsRpo
+        lc.ok = cpOk
+        lc.bailReason = cpBail
+        return fail
+    }
+
+    let resVal = makeSynthPhi(mut &lc, retContBlk, &retBlks, &retVals)
+    lc.g.blocks[retContBlk].preds = retBlks
+    while len(lc.blkEnvOut) < len(lc.g.blocks) {
+        append(mut &lc.blkEnvOut, array(svCurFSz, lc.constUndef))
+        append(mut &lc.blkAccOut, lc.constUndef)
+        append(mut &lc.blkVisited, true)
+    }
+    lc.needsRpoReorder = true
+    lc.inlinedNodesAdded += (len(lc.g.nodes) - cpNodes)
+    lc.generalInlineCount += 1
+    return MultiInlineRes{ok: true, retVal: resVal, contBlk: retContBlk}
+}
+
+fn lowerFnBlocks(
+    lc: mut &LowerCtx,
+    vm: &js_vm.Vm,
+    fnId: int,
+    liveFrameBase: int,
+    blkBase: int,
+    nb: int,
+    retContBlk: int,
+    retBlks: mut &[]int,
+    retVals: mut &[]i32,
+    entryArgs: &[]i32,
+    knownRecvSh: u32
+): bool {
+    let f = &vm.functions[fnId]
+    let fSz = int(f.frameSize)
     let icBase = f.icBaseOff
     // Pre-scan warmed `LD_THIS_PROP_IC` / `ST_THIS_PROP_IC` to find a monomorphic `this` shape for resolving
     // cold branches (`st == 0`) on `this.prop` without soft-deopting (e.g. Bounce's 4 wall checks, Richards, DeltaBlue)!
-    var knownThisShape = js_val.NO_SHAPE
+    var knownThisShape = if knownRecvSh >= js_cage.FIRST_USER_SCHEMA { knownRecvSh } else { js_val.NO_SHAPE }
     var thisShapeAmbig = false
     for pc in 0..len(f.code) {
         let w = f.code[pc]; let op = js_bc.opOf(w)
@@ -6091,11 +6394,11 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
             }
         }
     }
-    if thisShapeAmbig { knownThisShape = js_val.NO_SHAPE }
+    if thisShapeAmbig && knownRecvSh < js_cage.FIRST_USER_SCHEMA { knownThisShape = js_val.NO_SHAPE }
 
     // Pre-scan `OP_ST_UPVAL` outside block 0 so immutable local env slots can be forwarded before escape!
     var envSlotMutAfterB0 = u32(0)
-    let b0EndPc = lc.g.blocks[0].bcEnd
+    let b0EndPc = lc.g.blocks[blkBase].bcEnd
     for pc in b0EndPc..len(f.code) {
         let w = f.code[pc]
         if js_bc.opOf(w) == js_bc.OP_ST_UPVAL && js_bc.regB(w) == 0 {
@@ -6111,7 +6414,8 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
     var localEnvSlots: []i32 = []
     var localEnvStNodes: []i32 = []
     var dictUpvalMask: u64 = u64(0)
-    for origBlk in 0..nb {
+    for localOrig in 0..nb {
+        let origBlk = blkBase + localOrig
         var bIdx = origBlk
         let bStart = lc.g.blocks[origBlk].bcStart
         let bEnd = lc.g.blocks[origBlk].bcEnd
@@ -6121,22 +6425,30 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
         var env = array(fSz, i32(-1))
         var acc = i32(-1)
 
-        if bIdx == 0 {
-            lc.constUndef = lc.g.addNode(0, L2_CONST_VAL, REP_VAL, NF_CONST, 0, 0, 0, 0, js_val.JS_UNDEF)
-            lc.constZeroI32 = lc.g.addNode(0, L2_CONST_I32, REP_I32, NF_CONST, i32(0), 0, 0, 0, u64(0))
-            lc.constOneI32 = lc.g.addNode(0, L2_CONST_I32, REP_I32, NF_CONST, i32(1), 0, 0, 0, u64(0))
+        if localOrig == 0 {
             acc = lc.constUndef
-            // Materialize parameters (0 = this, 1..arity = args) and undefined locals
-            let lm0 = lc.bcLiveIn[0]
-            for r in 0..fSz {
-                if r <= int(f.arity) {
-                    if maskHas(lm0, r) {
-                        env[r] = lc.g.addNode(0, L2_PARAM, REP_VAL, NF_NONE, i32(r), 0, 0, 0, u64(0))
+            if retContBlk < 0 {
+                lc.constUndef = lc.g.addNode(0, L2_CONST_VAL, REP_VAL, NF_CONST, 0, 0, 0, 0, js_val.JS_UNDEF)
+                lc.constZeroI32 = lc.g.addNode(0, L2_CONST_I32, REP_I32, NF_CONST, i32(0), 0, 0, 0, u64(0))
+                lc.constOneI32 = lc.g.addNode(0, L2_CONST_I32, REP_I32, NF_CONST, i32(1), 0, 0, 0, u64(0))
+                acc = lc.constUndef
+                // Materialize parameters (0 = this, 1..arity = args) and undefined locals
+                let lm0 = lc.bcLiveIn[0]
+                for r in 0..fSz {
+                    if r <= int(f.arity) {
+                        if maskHas(lm0, r) {
+                            env[r] = lc.g.addNode(0, L2_PARAM, REP_VAL, NF_NONE, i32(r), 0, 0, 0, u64(0))
+                        } else {
+                            env[r] = lc.constUndef
+                        }
                     } else {
                         env[r] = lc.constUndef
                     }
-                } else {
-                    env[r] = lc.constUndef
+                }
+            } else {
+                for r in 0..fSz {
+                    if r < len(entryArgs) { env[r] = entryArgs[r] }
+                    else { env[r] = lc.constUndef }
                 }
             }
         } else {
@@ -6144,14 +6456,18 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
             if nPreds == 0 {
                 // Unreachable block: emit dummy RET so block is well-formed
                 let u = lc.g.addNode(bIdx, L2_CONST_VAL, REP_VAL, NF_CONST, 0, 0, 0, 0, js_val.JS_UNDEF)
-                let _t = lc.g.addNode(bIdx, L2_RET, REP_NONE, NF_SIDE_EFF, u, 0, 0, 0, u64(0))
+                if retContBlk >= 0 {
+                    let _t = lc.g.addNode(bIdx, L2_JMP, REP_NONE, NF_SIDE_EFF, i32(retContBlk), 0, 0, 0, u64(0))
+                } else {
+                    let _t = lc.g.addNode(bIdx, L2_RET, REP_NONE, NF_SIDE_EFF, u, 0, 0, 0, u64(0))
+                }
                 lc.blkVisited[bIdx] = true
                 continue
             }
             if nPreds == 1 && !lc.g.blocks[bIdx].isLoopHeader {
                 let pr = lc.g.blocks[bIdx].preds[0]
                 if !lc.blkVisited[pr] {
-                    lc.ok = false; lc.bailReason = "irreducible-cfg"; return lc
+                    lc.ok = false; lc.bailReason = "irreducible-cfg"; return false
                 }
                 for r in 0..fSz { env[r] = lc.blkEnvOut[pr][r] }
                 acc = lc.blkAccOut[pr]
@@ -6270,15 +6586,22 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
                 }
             } else if op == js_bc.OP_LD_CALLEE_ENV {
                 let snap = captureSnap(mut &lc, pc, &env, acc)
-                env[a] = lc.g.addNode(bIdx, L2_CALLEE_ENV, REP_VAL, NF_DEOPT, 0, 0, 0, snap, u64(0))
+                if lc.curInlineFrame >= i32(0) {
+                    if lc.inlinedClosureVal == u64(0) { lc.ok = false; lc.bailReason = "inl-no-clo"; return false }
+                    let cloConst = lc.g.addNode(bIdx, L2_CONST_VAL, REP_VAL, NF_CONST, 0, 0, 0, 0, lc.inlinedClosureVal)
+                    let cloPtr = lc.g.addNode(bIdx, L2_CHECK_OBJ, REP_PTR, NF_DEOPT, cloConst, 0, 0, snap, u64(0))
+                    env[a] = lc.g.addNode(bIdx, L2_LD_SLOT, REP_VAL, NF_DEOPT, cloPtr, i32(0), 0, snap, u64(0))
+                } else {
+                    env[a] = lc.g.addNode(bIdx, L2_CALLEE_ENV, REP_VAL, NF_DEOPT, 0, 0, 0, snap, u64(0))
+                }
             } else if op == js_bc.OP_NEW_ENV {
-                if b > 64 { lc.ok = false; lc.bailReason = "large-env"; return lc }
+                if b > 64 { lc.ok = false; lc.bailReason = "large-env"; return false }
                 let snap = captureSnap(mut &lc, pc, &env, acc)
                 let pNode = if c == 255 { i32(-1) } else { ensureBoxed(mut &lc.g, bIdx, env[c]) }
                 let en = lc.g.addNode(bIdx, L2_NEW_ENV, REP_VAL, NF_DEOPT | NF_SIDE_EFF, i32(b), pNode, 0, snap, u64(0))
                 env[a] = en
                 if c == localEnvVreg && localEnvVreg >= 0 { localEnvEscaped = true }
-                if bIdx == 0 && !lc.g.blocks[0].isLoopHeader && localEnvVreg < 0 {
+                if retContBlk < 0 && bIdx == 0 && !lc.g.blocks[0].isLoopHeader && localEnvVreg < 0 {
                     localEnvVreg = a
                     localEnvNode = en
                     localEnvEscaped = false
@@ -6293,13 +6616,13 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
                 }
             } else if op == js_bc.OP_MAKE_CLOSURE {
                 if bx >= len(vm.functions) || vm.functions[bx].isClassMethod {
-                    lc.ok = false; lc.bailReason = "make-closure-method"; return lc
+                    lc.ok = false; lc.bailReason = "make-closure-method"; return false
                 }
                 let csid = int(vm.functions[bx].ctorSchemaId)
                 let po = if csid >= 0 && csid < len(vm.h.schemas) { vm.h.schemas[csid].protoOff } else { u32(0) }
                 let poSid = if po != u32(0) { vm.h.cellShape(po) } else { u32(0) }
                 if po != u32(0) && poSid != js_cage.SCHEMA_DICT && vm.h.lookupSchemaSlot(poSid, vm.symConstructor) < 0 {
-                    lc.ok = false; lc.bailReason = "make-closure-init"; return lc
+                    lc.ok = false; lc.bailReason = "make-closure-init"; return false
                 }
                 let snap = captureSnap(mut &lc, pc, &env, acc)
                 let envNode = if a == 255 { i32(-1) } else { ensureBoxed(mut &lc.g, bIdx, env[a]) }
@@ -6335,7 +6658,7 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
                         knownSlot = vm.h.lookupSchemaSlot(gSid, vm.ics.getKeySym(icBase, bx))
                     }
                 }
-                if knownSlot < 0 { lc.ok = false; lc.bailReason = "cold-global-ic"; return lc }
+                if knownSlot < 0 { lc.ok = false; lc.bailReason = "cold-global-ic"; return false }
                 let snap = captureSnap(mut &lc, pc, &env, acc)
                 if isLoad {
                     let gKeySym = vm.ics.getKeySym(icBase, bx)
@@ -6547,7 +6870,7 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
                         let mp = vm.ics.getMonoPtr(icBase, bx)
                         let holderOff = mp & u64(0xFFFFFFFF)
                         let hSlot = mp >> 32
-                        if holderOff == u64(0) { lc.ok = false; lc.bailReason = "ld-prop-proto-null"; return lc }
+                        if holderOff == u64(0) { lc.ok = false; lc.bailReason = "ld-prop-proto-null"; return false }
                         let pIdx = i32(len(lc.g.polys))
                         append(mut &lc.g.polys, L2PolyEntry{nLanes: 1, shapes: [sh], slots: [0], arities: [], icOwnerFn: -1, icIdx: -1})
                         let ptrN = ensureObjPtr(mut &lc.g, bIdx, env[objReg], snap)
@@ -6556,7 +6879,7 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
                         } else if int(sh) < js_cage.SCHEMA_PROTO_SLOTS {
                             loaded = lc.g.addNode(bIdx, L2_LD_PROTO_SLOT, REP_VAL, NF_DEOPT, ptrN, pIdx, i32(js_val.u32BitsToI32(u32(holderOff))), snap, (hSlot << 32) | u64(sh))
                         } else {
-                            lc.ok = false; lc.bailReason = "ld-prop-proto-null"; return lc
+                            lc.ok = false; lc.bailReason = "ld-prop-proto-null"; return false
                         }
                     } else if sh >= js_cage.FIRST_USER_SCHEMA {
                         let lvOwn = resolveLiveValAt(vm, &lc.g, liveFrameBase, env[objReg], 4)
@@ -6573,7 +6896,7 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
                             loaded = lc.g.addNode(bIdx, L2_LD_SLOT, REP_VAL, NF_DEOPT, ptrN, i32(sl), i32(cap7), snap, u64(sh))
                         }
                     } else {
-                        lc.ok = false; lc.bailReason = "ld-prop-exotic"; return lc
+                        lc.ok = false; lc.bailReason = "ld-prop-exotic"; return false
                     }
                 } else if st >= 2 && st <= 8 && fl == js_bc.IC_FLAG_OWN {
                     let ldPolyCold = ((st == 8 && f.l2Deopts >= byte(3)) ||
@@ -6595,7 +6918,7 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
                             }
                             append(mut &shs, sh); append(mut &sls, sl)
                         }
-                        if !okP { lc.ok = false; lc.bailReason = "ld-prop-poly-exotic"; return lc }
+                        if !okP { lc.ok = false; lc.bailReason = "ld-prop-poly-exotic"; return false }
                         let pIdx = i32(len(lc.g.polys))
                         append(mut &lc.g.polys, L2PolyEntry{nLanes: st, shapes: shs, slots: sls, arities: [], icOwnerFn: -1, icIdx: -1})
                         let ptrN = ensureObjPtr(mut &lc.g, bIdx, env[objReg], snap)
@@ -6605,7 +6928,7 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
                     let mp = vm.ics.getMonoPtr(icBase, bx)
                     let holderOff = mp & u64(0xFFFFFFFF)
                     let hSlot = mp >> 32
-                    if holderOff == u64(0) { lc.ok = false; lc.bailReason = "ld-prop-proto-null"; return lc }
+                    if holderOff == u64(0) { lc.ok = false; lc.bailReason = "ld-prop-proto-null"; return false }
                     var shs: []u32 = []; var sls: []int = []; var allSmall = true
                     for li in 0..st {
                         let sh = vm.ics.getShape(icBase, bx, li)
@@ -6622,12 +6945,12 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
                     } else if allSmall {
                         loaded = lc.g.addNode(bIdx, L2_LD_PROTO_SLOT, REP_VAL, NF_DEOPT, ptrN, pIdx, i32(js_val.u32BitsToI32(u32(holderOff))), snap, (hSlot << 32) | u64(sh0))
                     } else {
-                        lc.ok = false; lc.bailReason = "ld-prop-proto-null"; return lc
+                        lc.ok = false; lc.bailReason = "ld-prop-proto-null"; return false
                     }
                 } else if st >= 1 && st <= 8 && fl == js_bc.IC_FLAG_GETTER {
                     // Prototype 0-arg getter IC (`get rank()`, Box2D getters): shape-guard + inline or direct call!
                     let gFnId = int(vm.ics.getSlot(icBase, bx, 0))
-                    if gFnId < 0 || gFnId >= len(vm.functions) { lc.ok = false; lc.bailReason = "ld-prop-getter-fn"; return lc }
+                    if gFnId < 0 || gFnId >= len(vm.functions) { lc.ok = false; lc.bailReason = "ld-prop-getter-fn"; return false }
                     let gf = &vm.functions[gFnId]
                     if gf.isGenerator || gf.isAsync || gf.usesUpvals || int(gf.arity) != 0 {
                         loaded = lc.g.addNode(bIdx, L2_LD_PROP_COLD, REP_VAL, NF_DEOPT | NF_SAFEPOINT | NF_SIDE_EFF, ensureBoxed(mut &lc.g, bIdx, env[objReg]), i32(bx), 0, snap, u64(0))
@@ -6676,7 +6999,7 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
                             allOkM = false; break
                         }
                     }
-                    if !allOkM { lc.ok = false; lc.bailReason = "ld-prop-missing-invalid"; return lc }
+                    if !allOkM { lc.ok = false; lc.bailReason = "ld-prop-missing-invalid"; return false }
                     let pIdx = i32(len(lc.g.polys))
                     append(mut &lc.g.polys, L2PolyEntry{nLanes: st, shapes: shsM, slots: slsM, arities: [], icOwnerFn: -1, icIdx: -1})
                     let ptrN = ensureObjPtr(mut &lc.g, bIdx, env[objReg], snap)
@@ -6687,7 +7010,7 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
                     let rawSl = vm.ics.getSlot(icBase, bx, 0)
                     let recvSid = if (rawSl & js_vm.IC_LD_BAG_NATIVE) != u16(0) { js_cage.SCHEMA_NATIVE_FN } else { js_cage.SCHEMA_CLOSURE }
                     let bagSlot = int(rawSl & js_vm.IC_LD_BAG_SLOT_MASK)
-                    if bagSid < js_cage.FIRST_USER_SCHEMA { lc.ok = false; lc.bailReason = "ld-prop-bag-exotic"; return lc }
+                    if bagSid < js_cage.FIRST_USER_SCHEMA { lc.ok = false; lc.bailReason = "ld-prop-bag-exotic"; return false }
                     let ptrN = ensureObjPtr(mut &lc.g, bIdx, env[objReg], snap)
                     let _ck1 = lc.g.addNode(bIdx, L2_CHECK_SHAPE, REP_NONE, NF_DEOPT, ptrN, i32(js_val.u32BitsToI32(recvSid)), 0, snap, u64(0))
                     let bagVal = lc.g.addNode(bIdx, L2_LD_SLOT, REP_VAL, NF_DEOPT, ptrN, i32(2), 0, snap, u64(0))
@@ -6708,7 +7031,7 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
                         let _d = lc.g.addNode(bIdx, L2_DEOPT_UNCOND, REP_NONE, NF_DEOPT | NF_SIDE_EFF, 0, 0, 0, snap, u64(0))
                         terminated = true; break
                     } else {
-                        lc.ok = false; lc.bailReason = "ld-prop-ic-state"; return lc
+                        lc.ok = false; lc.bailReason = "ld-prop-ic-state"; return false
                     }
                 } else if st == 0 && liveFrameBase >= 0 && !vm.hasAccessorForSym(keySym) &&
                           !js_bc.fbHasDeopt(&f.feedback, pc, js_bc.FB_DEOPT_SPEC) &&
@@ -6756,7 +7079,7 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
                             terminated = true
                             break
                         }
-                        lc.ok = false; lc.bailReason = "ld-prop-ic-state"; return lc
+                        lc.ok = false; lc.bailReason = "ld-prop-ic-state"; return false
                     }
                 } else if st == 0 {
                     // SCHEMA_DICT namespace objects (e.g. `TypeScript.NodeType`, `TypeScript.TokenID.OpenParen`, `CanvasGraphics_showText`) and
@@ -6877,7 +7200,7 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
                             let valN = ensureI32(mut &lc.g, bIdx, acc, snap)
                             let _st = lc.g.addNode(bIdx, L2_ST_SLOT, REP_NONE, NF_DEOPT | NF_SIDE_EFF, ptrN, i32(1), valN, snap, u64(sh))
                         } else {
-                            lc.ok = false; lc.bailReason = "st-prop-exotic"; return lc
+                            lc.ok = false; lc.bailReason = "st-prop-exotic"; return false
                         }
                     } else {
                         let ptrN = ensureObjPtr(mut &lc.g, bIdx, env[objReg], snap)
@@ -6900,7 +7223,7 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
                 } else if st >= 1 && st <= 8 && fl == js_bc.IC_FLAG_SETTER {
                     // Prototype 0/1-arg setter IC (e.g. Box2D Features.referenceEdge/incidentEdge/key): shape-guard + inline or direct call!
                     let sFnId = int(vm.ics.getSlot(icBase, bx, 0))
-                    if sFnId < 0 || sFnId >= len(vm.functions) { lc.ok = false; lc.bailReason = "st-prop-setter-fn"; return lc }
+                    if sFnId < 0 || sFnId >= len(vm.functions) { lc.ok = false; lc.bailReason = "st-prop-setter-fn"; return false }
                     let sf = &vm.functions[sFnId]
                     if sf.isGenerator || sf.isAsync || sf.usesUpvals || int(sf.arity) > 1 {
                         let objBox = ensureBoxed(mut &lc.g, bIdx, env[objReg])
@@ -6945,7 +7268,7 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
                         if sh < js_cage.FIRST_USER_SCHEMA { okP = false; break }
                         append(mut &shs, sh); append(mut &sls, sl)
                     }
-                    if !okP { lc.ok = false; lc.bailReason = "st-prop-poly-exotic"; return lc }
+                    if !okP { lc.ok = false; lc.bailReason = "st-prop-poly-exotic"; return false }
                     let pIdx = i32(len(lc.g.polys))
                     append(mut &lc.g.polys, L2PolyEntry{nLanes: st, shapes: shs, slots: sls, arities: [], icOwnerFn: -1, icIdx: -1})
                     let ptrN = ensureObjPtr(mut &lc.g, bIdx, env[objReg], snap)
@@ -6973,7 +7296,7 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
                     terminated = true
                     break
                 } else {
-                    lc.ok = false; lc.bailReason = "st-prop-ic-state"; return lc
+                    lc.ok = false; lc.bailReason = "st-prop-ic-state"; return false
                 }
             } else if op == js_bc.OP_ST_THIS_PROP {
                 let snap = captureSnap(mut &lc, pc, &env, acc)
@@ -7062,13 +7385,13 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
                 acc = lc.g.addNode(bIdx, L2_NEW_OBJ, REP_VAL, NF_DEOPT | NF_SIDE_EFF, i32(bx), i32(cap7), 0, snap, u64(0))
             } else if op == js_bc.OP_NEW_ARR {
                 let initCap = if b > c { b } else { c }
-                if b > 16 || initCap > 16 { lc.ok = false; lc.bailReason = "large-new-arr"; return lc }
+                if b > 16 || initCap > 16 { lc.ok = false; lc.bailReason = "large-new-arr"; return false }
                 let snap = captureSnap(mut &lc, pc, &env, acc)
                 let argStart = i32(len(lc.g.callArgs))
                 for k in 0..b { append(mut &lc.g.callArgs, ensureBoxed(mut &lc.g, bIdx, env[a + k])) }
                 acc = lc.g.addNode(bIdx, L2_NEW_ARR, REP_VAL, NF_DEOPT | NF_SIDE_EFF, argStart, i32(b), i32(initCap), snap, u64(0))
             } else if op == js_bc.OP_CALL {
-                if b > 16 || a < 3 { lc.ok = false; lc.bailReason = "call-arity"; return lc }
+                if b > 16 || a < 3 { lc.ok = false; lc.bailReason = "call-arity"; return false }
                 let snap = captureSnap(mut &lc, pc, &env, acc)
                 // Detect cached `var sin = Math.sin` / global `Math.*` native function call OR known global/upval JS closure!
                 var resolvedNat = u32(0)
@@ -7082,7 +7405,7 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
                         let pVr = int(lc.g.phiVregs[int(lc.g.nodes[int(origCal)].a)])
                         if pVr < 0 || pBlk < 0 || len(lc.g.blocks[pBlk].preds) == 0 { break }
                         let pre = lc.g.blocks[pBlk].preds[0]
-                        if pre >= pBlk || !lc.blkVisited[pre] { break }
+                        if pre < blkBase || pre >= pBlk || !lc.blkVisited[pre] { break }
                         origCal = lc.blkEnvOut[pre][pVr]
                         hops += 1
                     }
@@ -7129,7 +7452,7 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
                                     let pv = int(lc.g.phiVregs[int(lc.g.nodes[int(gObj)].a)])
                                     if pv < 0 || pb < 0 || len(lc.g.blocks[pb].preds) == 0 { break }
                                     let pre = lc.g.blocks[pb].preds[0]
-                                    if pre >= pb || !lc.blkVisited[pre] { break }
+                                    if pre < blkBase || pre >= pb || !lc.blkVisited[pre] { break }
                                     gObj = lc.blkEnvOut[pre][pv]
                                     gh += 1
                                 }
@@ -7287,10 +7610,10 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
                 }
             } else if op == js_bc.OP_CALL_DIRECT {
                 let targetFn = bx
-                if targetFn < 0 || targetFn >= len(vm.functions) { lc.ok = false; lc.bailReason = "bad-direct-fn"; return lc }
+                if targetFn < 0 || targetFn >= len(vm.functions) { lc.ok = false; lc.bailReason = "bad-direct-fn"; return false }
                 let tf = &vm.functions[targetFn]
                 let dArity = int(tf.arity)
-                if dArity > 8 || tf.isGenerator || tf.isAsync || tf.usesUpvals { lc.ok = false; lc.bailReason = "direct-call-kind"; return lc }
+                if dArity > 8 || tf.isGenerator || tf.isAsync || tf.usesUpvals { lc.ok = false; lc.bailReason = "direct-call-kind"; return false }
                 let snap = captureSnap(mut &lc, pc, &env, acc)
                 var inlRes = i32(-1)
                 if canInlineStraightLine(vm, targetFn, fnId, 0, false) {
@@ -7302,6 +7625,12 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
                     var inlArgs: []i32 = []
                     for k in 0..(dArity + 1) { append(mut &inlArgs, env[a + k]) }
                     let mr = tryInlineMultiBlock(mut &lc, vm, targetFn, bIdx, &inlArgs, snap, u64(0))
+                    if mr.ok { inlRes = mr.retVal; bIdx = mr.contBlk }
+                }
+                if inlRes < i32(0) && canInlineGeneralCfg(vm, targetFn, &lc, false) {
+                    var inlArgs: []i32 = []
+                    for k in 0..(dArity + 1) { append(mut &inlArgs, env[a + k]) }
+                    let mr = tryInlineGeneralCfg(mut &lc, vm, targetFn, fnId, pc, bIdx, &env, acc, &inlArgs, u64(0), js_val.NO_SHAPE)
                     if mr.ok { inlRes = mr.retVal; bIdx = mr.contBlk }
                 }
                 if inlRes >= i32(0) {
@@ -7553,7 +7882,7 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
                             // Check if this is a tail `forEach` followed immediately by `LDA_SPEC 0; RET` (or `RET`)!
                             let isTailFe = (pc + 1 < bEnd && js_bc.opOf(f.code[pc + 1]) == js_bc.OP_RET) ||
                                            (pc + 2 < bEnd && js_bc.opOf(f.code[pc + 1]) == js_bc.OP_LDA_SPEC && js_bc.regA(f.code[pc + 1]) == 0 && js_bc.opOf(f.code[pc + 2]) == js_bc.OP_RET)
-                            if isTailFe && tryInlineTailForEach(mut &lc, vm, fnId, bIdx, env[a], env[a + 1], localEnvVreg, &localEnvSlots) {
+                            if retContBlk < 0 && isTailFe && tryInlineTailForEach(mut &lc, vm, fnId, bIdx, env[a], env[a + 1], localEnvVreg, &localEnvSlots) {
                                 acc = lc.constUndef
                                 terminated = true
                                 break
@@ -7580,7 +7909,7 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
                             let argStart = packCallArgs(mut &lc, bIdx, &env, a, argc + 1)
                             acc = lc.g.addNode(bIdx, L2_CALL_METH_NAT, REP_VAL, NF_DEOPT | NF_SAFEPOINT | NF_SIDE_EFF, i32(bx), argStart, i32(argc + 1), snap, u64(0))
                         } else {
-                            lc.ok = false; lc.bailReason = "call-meth-nat"; return lc
+                            lc.ok = false; lc.bailReason = "call-meth-nat"; return false
                         }
                     } else if ((f.l2Deopts >= byte(1) && (fl == js_bc.IC_FLAG_METH_OWN || fl == js_bc.IC_FLAG_METH_CLOSURE)) || f.l2Deopts >= byte(2)) && js_bc.fbHasDeopt(&f.feedback, pc, js_bc.FB_DEOPT_SPEC) && argc <= 8 {
                         // Break repeated stuck monomorphic OP_CALL_METH_IC deopt storms (e.g. Typescript METH_OWN) without blocking poly growth!
@@ -7652,11 +7981,11 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
                                 acc = lc.g.addNode(bIdx, L2_CALL_CLOSURE, REP_VAL, NF_DEOPT | NF_SAFEPOINT | NF_SIDE_EFF, argStart, i32(argc), 0, snap, u64(0))
                             }
                         } else {
-                            lc.ok = false; lc.bailReason = "meth-own-bag"; return lc
+                            lc.ok = false; lc.bailReason = "meth-own-bag"; return false
                         }
                     } else {
                         let targetFn = int(sl)
-                        if targetFn < 0 || targetFn >= len(vm.functions) { lc.ok = false; lc.bailReason = "bad-meth-fn"; return lc }
+                        if targetFn < 0 || targetFn >= len(vm.functions) { lc.ok = false; lc.bailReason = "bad-meth-fn"; return false }
                         let tf = &vm.functions[targetFn]
                         let dArity = int(tf.arity)
                         var handledRange = false
@@ -7665,12 +7994,12 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
                                 let argStart = packCallArgs(mut &lc, bIdx, &env, a, argc + 1)
                                 acc = lc.g.addNode(bIdx, L2_CALL_METH_NAT, REP_VAL, NF_DEOPT | NF_SAFEPOINT | NF_SIDE_EFF, i32(bx), argStart, i32(argc + 1), snap, u64(0))
                                 handledRange = true
-                            } else { lc.ok = false; lc.bailReason = "meth-arity"; return lc }
+                            } else { lc.ok = false; lc.bailReason = "meth-arity"; return false }
                         }
                         if !handledRange {
                         let closureVal = if fl == js_bc.IC_FLAG_METH_CLOSURE { vm.ics.getMonoPtr(icBase, bx) } else { u64(0) }
-                        if tf.usesUpvals && closureVal == u64(0) { lc.ok = false; lc.bailReason = "meth-upval"; return lc }
-                        if argc == 1 && env[a + 1] >= i32(0) && lc.g.nodes[int(env[a + 1])].op == L2_MAKE_CLOSURE {
+                        if tf.usesUpvals && closureVal == u64(0) { lc.ok = false; lc.bailReason = "meth-upval"; return false }
+                        if retContBlk < 0 && argc == 1 && env[a + 1] >= i32(0) && lc.g.nodes[int(env[a + 1])].op == L2_MAKE_CLOSURE {
                             var cbSingle = true
                             for ri in 0..len(env) { if ri != a + 1 && env[ri] == env[a + 1] { cbSingle = false; break } }
                             if cbSingle && pc + 1 < len(f.code) && maskHas(lc.bcLiveIn[pc + 1], a + 1) { cbSingle = false }
@@ -7704,6 +8033,13 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
                             for k in 0..passN { append(mut &inlArgs, env[a + 1 + k]) }
                             for _k in passN..dArity { append(mut &inlArgs, lc.constUndef) }
                             let mr = tryInlineMultiBlockSh(mut &lc, vm, targetFn, bIdx, &inlArgs, snap, closureVal, sh)
+                            if mr.ok { inlRes = mr.retVal; bIdx = mr.contBlk }
+                        }
+                        if !skipInlHere && inlRes < i32(0) && canInlineGeneralCfg(vm, targetFn, &lc, closureVal != u64(0)) {
+                            var inlArgs: []i32 = [env[a]]
+                            for k in 0..passN { append(mut &inlArgs, env[a + 1 + k]) }
+                            for _k in passN..dArity { append(mut &inlArgs, lc.constUndef) }
+                            let mr = tryInlineGeneralCfg(mut &lc, vm, targetFn, fnId, pc, bIdx, &env, acc, &inlArgs, closureVal, sh)
                             if mr.ok { inlRes = mr.retVal; bIdx = mr.contBlk }
                         }
                         if inlRes >= i32(0) {
@@ -7742,11 +8078,11 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
                     let targetFn = int(vm.ics.getSlot(icBase, bx, 0))
                     let closureVal = vm.ics.getMonoPtr(icBase, bx)
                     if targetFn < 0 || targetFn >= len(vm.functions) || closureVal == u64(0) {
-                        lc.ok = false; lc.bailReason = "bad-meth-clo-poly"; return lc
+                        lc.ok = false; lc.bailReason = "bad-meth-clo-poly"; return false
                     }
                     let tf = &vm.functions[targetFn]
                     if argc > int(tf.arity) || int(tf.arity) > 8 || tf.isGenerator || tf.isAsync {
-                        lc.ok = false; lc.bailReason = "meth-clo-poly-arity"; return lc
+                        lc.ok = false; lc.bailReason = "meth-clo-poly-arity"; return false
                     }
                     var shsC: []u32 = []; var fnsC: []int = []; var arsC: []int = []
                     for li in 0..st {
@@ -7755,7 +8091,7 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
                         append(mut &arsC, int(tf.arity))
                     }
                     var handledRangeC = false
-                    if argc == 1 && env[a + 1] >= i32(0) && lc.g.nodes[int(env[a + 1])].op == L2_MAKE_CLOSURE {
+                    if retContBlk < 0 && argc == 1 && env[a + 1] >= i32(0) && lc.g.nodes[int(env[a + 1])].op == L2_MAKE_CLOSURE {
                         var cbSingle = true
                         for ri in 0..len(env) { if ri != a + 1 && env[ri] == env[a + 1] { cbSingle = false; break } }
                         if cbSingle && pc + 1 < len(f.code) && maskHas(lc.bcLiveIn[pc + 1], a + 1) { cbSingle = false }
@@ -7788,6 +8124,13 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
                         for k in 0..argc { append(mut &inlArgs, env[a + 1 + k]) }
                         for _k in argc..int(tf.arity) { append(mut &inlArgs, lc.constUndef) }
                         let mr = tryInlineMultiBlock(mut &lc, vm, targetFn, bIdx, &inlArgs, snap, closureVal)
+                        if mr.ok { inlRes = mr.retVal; bIdx = mr.contBlk }
+                    }
+                    if inlRes < i32(0) && canInlineGeneralCfg(vm, targetFn, &lc, true) {
+                        var inlArgs: []i32 = [env[a]]
+                        for k in 0..argc { append(mut &inlArgs, env[a + 1 + k]) }
+                        for _k in argc..int(tf.arity) { append(mut &inlArgs, lc.constUndef) }
+                        let mr = tryInlineGeneralCfg(mut &lc, vm, targetFn, fnId, pc, bIdx, &env, acc, &inlArgs, closureVal, js_val.NO_SHAPE)
                         if mr.ok { inlRes = mr.retVal; bIdx = mr.contBlk }
                     }
                     if inlRes >= i32(0) {
@@ -7826,7 +8169,7 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
                         }
                     }
                     if !okP {
-                        if lc.g.blocks[origBlk].loopDepth > 0 { lc.ok = false; lc.bailReason = "call-meth-poly"; return lc }
+                        if lc.g.blocks[origBlk].loopDepth > 0 { lc.ok = false; lc.bailReason = "call-meth-poly"; return false }
                         let argStart = packCallArgs(mut &lc, bIdx, &env, a, argc + 1)
                         acc = lc.g.addNode(bIdx, L2_CALL_METH_NAT, REP_VAL, NF_DEOPT | NF_SAFEPOINT | NF_SIDE_EFF, i32(bx), argStart, i32(argc + 1), snap, u64(0))
                     } else {
@@ -7857,7 +8200,7 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
                         // All 2..8 subclass shapes inherit the EXACT SAME prototype method!
                         let firstFn = uFns[0]
                         var handledRangeP = false
-                        if argc == 1 && env[a + 1] >= i32(0) && lc.g.nodes[int(env[a + 1])].op == L2_MAKE_CLOSURE {
+                        if retContBlk < 0 && argc == 1 && env[a + 1] >= i32(0) && lc.g.nodes[int(env[a + 1])].op == L2_MAKE_CLOSURE {
                             var cbSingle = true
                             for ri in 0..len(env) { if ri != a + 1 && env[ri] == env[a + 1] { cbSingle = false; break } }
                             if cbSingle && pc + 1 < len(f.code) && maskHas(lc.bcLiveIn[pc + 1], a + 1) { cbSingle = false }
@@ -7893,6 +8236,13 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
                             let mr = tryInlineMultiBlock(mut &lc, vm, firstFn, bIdx, &inlArgs, snap, u64(0))
                             if mr.ok { inlRes = mr.retVal; bIdx = mr.contBlk }
                         }
+                        if inlRes < i32(0) && canInlineGeneralCfg(vm, firstFn, &lc, false) {
+                            var inlArgs: []i32 = [env[a]]
+                            for k in 0..argc { append(mut &inlArgs, env[a + 1 + k]) }
+                            for _k in argc..int(tf.arity) { append(mut &inlArgs, lc.constUndef) }
+                            let mr = tryInlineGeneralCfg(mut &lc, vm, firstFn, fnId, pc, bIdx, &env, acc, &inlArgs, u64(0), js_val.NO_SHAPE)
+                            if mr.ok { inlRes = mr.retVal; bIdx = mr.contBlk }
+                        }
                         if inlRes >= i32(0) {
                             acc = inlRes
                         } else {
@@ -7903,7 +8253,7 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
                             acc = lc.g.addNode(bIdx, L2_CALL_DIRECT, REP_VAL, NF_DEOPT | NF_SAFEPOINT | NF_SIDE_EFF, i32(firstFn), argStart, i32(int(tf.arity) + 1), snap, u64(0))
                         }
                         }
-                    } else if canPolyInline || (!deoptHere && len(uFns) == 1 && fl == js_bc.IC_FLAG_METH && usePolyFallback && argc <= int(vm.functions[uFns[0]].arity) && lc.multiInlineCount < 16 && (canInlineStraightLine(vm, uFns[0], fnId, 0, false) || canInlineMultiBlock(vm, uFns[0], fnId, false))) {
+                    } else if canPolyInline || (!deoptHere && len(uFns) == 1 && fl == js_bc.IC_FLAG_METH && usePolyFallback && argc <= int(vm.functions[uFns[0]].arity) && lc.multiInlineCount < 16 && (canInlineStraightLine(vm, uFns[0], fnId, 0, false) || canInlineMultiBlock(vm, uFns[0], fnId, false) || canInlineGeneralCfg(vm, uFns[0], &lc, false))) {
                         // 1..6-Target Polymorphic Method Inlining with zero-deopt cold `L2_CALL_METH_NAT` fallback when `usePolyFallback`!
                         let curDepth = lc.g.blocks[bIdx].loopDepth
                         let contBlk = len(lc.g.blocks)
@@ -7961,6 +8311,11 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
                                 let mr = tryInlineMultiBlockShs(mut &lc, vm, tfn, armBlk, &inlArgs, snap, u64(0), &uShapes[ui])
                                 if mr.ok { aRet = mr.retVal; endArmBlk = mr.contBlk }
                             }
+                            if aRet < i32(0) && !deoptHere && len(uFns) <= 3 && len(tf.code) <= 100 && canInlineGeneralCfg(vm, tfn, &lc, false) {
+                                let kSh = if len(uShapes[ui]) == 1 { uShapes[ui][0] } else { js_val.NO_SHAPE }
+                                let mr = tryInlineGeneralCfg(mut &lc, vm, tfn, fnId, pc, armBlk, &env, acc, &inlArgs, u64(0), kSh)
+                                if mr.ok { aRet = mr.retVal; endArmBlk = mr.contBlk }
+                            }
                             if aRet < i32(0) {
                                 let argStart = i32(len(lc.g.callArgs))
                                 append(mut &lc.g.callArgs, ensureBoxed(mut &lc.g, endArmBlk, env[a]))
@@ -8008,7 +8363,7 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
                     } else { u64(0) }
                     acc = lc.g.addNode(bIdx, L2_CALL_METH_NAT, REP_VAL, NF_DEOPT | NF_SAFEPOINT | NF_SIDE_EFF, i32(bx), argStart, i32(argc + 1), snap, fastImmSt0)
                 } else {
-                    lc.ok = false; lc.bailReason = "call-meth-ic-state"; return lc
+                    lc.ok = false; lc.bailReason = "call-meth-ic-state"; return false
                 }
             } else if op == js_bc.OP_NEW_CALL {
                 let snap = captureSnap(mut &lc, pc, &env, acc)
@@ -8029,7 +8384,7 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
                     inlNew = tryInlineStraightCtor(mut &lc, vm, f, pc, bIdx, calNode, &cArgsAll, snap)
                 }
                 if inlNew < i32(0) {
-                    inlNew = tryInlineDerivedCtor(mut &lc, vm, f, pc, bIdx, calNode, &cArgsAll, snap, liveFrameBase)
+                    if retContBlk < 0 { inlNew = tryInlineDerivedCtor(mut &lc, vm, f, pc, bIdx, calNode, &cArgsAll, snap, liveFrameBase) }
                 }
                 if inlNew >= i32(0) {
                     acc = inlNew
@@ -8102,7 +8457,7 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
                     let custBit: u64 = if isCustCtor { u64(2) } else { u64(0) }
                     acc = lc.g.addNode(bIdx, L2_NEW_CALL, REP_VAL, NF_DEOPT | NF_SAFEPOINT | NF_SIDE_EFF, i32(ctorFn), argStart, i32(maxArg + 1), snap, (u64(ctorSid) << 32) | (u64(b) << 8) | cap7 | custBit)
                 } else {
-                    if b > 8 { lc.ok = false; lc.bailReason = "new-call-many-args"; return lc }
+                    if b > 8 { lc.ok = false; lc.bailReason = "new-call-many-args"; return false }
                     let argStart = i32(len(lc.g.callArgs))
                     append(mut &lc.g.callArgs, calleeBox)
                     for k in 0..b { append(mut &lc.g.callArgs, ensureBoxed(mut &lc.g, bIdx, env[a + 1 + k])) }
@@ -8252,32 +8607,42 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
                 } else if b == js_bc.INTR_ITER_NEXT {
                     acc = lc.g.addNode(bIdx, L2_ITER_NEXT, REP_VAL, NF_DEOPT | NF_SIDE_EFF, ensureBoxed(mut &lc.g, bIdx, env[a]), 0, 0, snap, u64(0))
                 } else if b == js_bc.INTR_LD_CALLEE {
+                    if lc.curInlineFrame >= i32(0) { lc.ok = false; lc.bailReason = "inl-ld-callee"; return false }
                     acc = lc.g.addNode(bIdx, L2_CALLEE_ENV, REP_VAL, NF_PURE, i32(1), 0, 0, snap, u64(0))
                 } else if b == js_bc.INTR_SUPER_CALL_DIRECT {
-                    if a < 3 || c > 8 || a + c >= len(env) { lc.ok = false; lc.bailReason = "super-call-args"; return lc }
+                    if a < 3 || c > 8 || a + c >= len(env) { lc.ok = false; lc.bailReason = "super-call-args"; return false }
                     let argStart = i32(len(lc.g.callArgs))
                     append(mut &lc.g.callArgs, ensureBoxed(mut &lc.g, bIdx, env[a - 3]))
                     append(mut &lc.g.callArgs, ensureBoxed(mut &lc.g, bIdx, env[a]))
                     for k in 0..c { append(mut &lc.g.callArgs, ensureBoxed(mut &lc.g, bIdx, env[a + 1 + k])) }
                     acc = lc.g.addNode(bIdx, L2_CALL_CLOSURE, REP_VAL, NF_DEOPT | NF_SAFEPOINT | NF_SIDE_EFF, argStart, i32(c), 0, snap, u64(1))
                 } else {
-                    lc.ok = false; lc.bailReason = "unsupported-intr"; return lc
+                    lc.ok = false; lc.bailReason = "unsupported-intr"; return false
                 }
             } else if op == js_bc.OP_THROW {
-                if origBlk > 0 {
+                if origBlk > 0 || retContBlk >= 0 {
                     let snap = captureSnap(mut &lc, pc, &env, acc)
                     let _d = lc.g.addNode(bIdx, L2_DEOPT_UNCOND, REP_NONE, NF_DEOPT | NF_SIDE_EFF, 0, 0, 0, snap, u64(0))
                     terminated = true
                     break
                 } else {
-                    lc.ok = false; lc.bailReason = "throw-entry"; return lc
+                    lc.ok = false; lc.bailReason = "throw-entry"; return false
                 }
             } else if op == js_bc.OP_RET {
                 let rv = ensureBoxed(mut &lc.g, bIdx, acc)
-                let _t = lc.g.addNode(bIdx, L2_RET, REP_NONE, NF_SIDE_EFF, rv, 0, 0, 0, u64(0))
+                if retContBlk >= 0 {
+                    append(mut &retBlks, bIdx)
+                    append(mut &retVals, rv)
+                    let _t = lc.g.addNode(bIdx, L2_JMP, REP_NONE, NF_SIDE_EFF, i32(retContBlk), 0, 0, 0, u64(0))
+                    lc.g.blocks[bIdx].succ0 = retContBlk; lc.g.blocks[bIdx].succ1 = -1; lc.g.blocks[bIdx].extraSuccs = []
+                    terminated = true
+                    break
+                } else {
+                    let _t = lc.g.addNode(bIdx, L2_RET, REP_NONE, NF_SIDE_EFF, rv, 0, 0, 0, u64(0))
+                }
                 terminated = true
             } else {
-                lc.ok = false; lc.bailReason = "unsupported-op:" + js_bc.opName(op); return lc
+                lc.ok = false; lc.bailReason = "unsupported-op:" + js_bc.opName(op); return false
             }
         }
         if !terminated {
@@ -8285,10 +8650,18 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
                 let _t = lc.g.addNode(bIdx, L2_JMP, REP_NONE, NF_SIDE_EFF, i32(origSucc0), 0, 0, 0, u64(0))
             } else {
                 let rv = ensureBoxed(mut &lc.g, bIdx, acc)
-                let _t = lc.g.addNode(bIdx, L2_RET, REP_NONE, NF_SIDE_EFF, rv, 0, 0, 0, u64(0))
+                if retContBlk >= 0 {
+                    append(mut &retBlks, bIdx)
+                    append(mut &retVals, rv)
+                    let _t = lc.g.addNode(bIdx, L2_JMP, REP_NONE, NF_SIDE_EFF, i32(retContBlk), 0, 0, 0, u64(0))
+                    lc.g.blocks[bIdx].succ0 = retContBlk; lc.g.blocks[bIdx].succ1 = -1; lc.g.blocks[bIdx].extraSuccs = []
+                } else {
+                    let _t = lc.g.addNode(bIdx, L2_RET, REP_NONE, NF_SIDE_EFF, rv, 0, 0, 0, u64(0))
+                }
             }
         }
-        if bIdx != origBlk {
+        let endedWithRetJmp = retContBlk >= 0 && len(lc.g.blocks[bIdx].nodes) > 0 && lc.g.nodes[lc.g.blocks[bIdx].nodes[len(lc.g.blocks[bIdx].nodes) - 1]].op == L2_JMP && int(lc.g.nodes[lc.g.blocks[bIdx].nodes[len(lc.g.blocks[bIdx].nodes) - 1]].a) == retContBlk
+        if bIdx != origBlk && !endedWithRetJmp {
             lc.g.blocks[bIdx].succ0 = origSucc0
             lc.g.blocks[bIdx].succ1 = origSucc1
             lc.g.blocks[bIdx].extraSuccs = origExtraSuccs.clone()
@@ -8311,11 +8684,62 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
                 }
             }
         }
+        while len(lc.blkEnvOut) <= bIdx {
+            append(mut &lc.blkEnvOut, array(fSz, lc.constUndef))
+            append(mut &lc.blkAccOut, lc.constUndef)
+            append(mut &lc.blkVisited, false)
+        }
+        if len(lc.blkEnvOut[bIdx]) < fSz { lc.blkEnvOut[bIdx] = array(fSz, lc.constUndef) }
         for r in 0..fSz { lc.blkEnvOut[bIdx][r] = env[r] }
         lc.blkAccOut[bIdx] = acc
         lc.blkVisited[bIdx] = true
     }
 
+    return true
+}
+
+fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
+    let f = &vm.functions[fnId]
+    let fSz = int(f.frameSize)
+    var g = L2Graph{
+        fnId: fnId, frameSize: fSz, arity: int(f.arity),
+        nodes: withCapacity(len(f.code) * 2 + 32),
+        blocks: [], phiArgs: [], phiVregs: [], callArgs: [], snaps: [], inlineFrames: [], polys: [], switches: [],
+        hasCalls: false, hasSafepoints: false,
+        usedCalleeMask: u32(0), numNativeSpills: 0, numGcSpills: 0,
+        gcSpillBase: fSz, callWinBase: fSz + 3, isRegEntry: false,
+        coldCallSaves: [], numColdSaveSlots: 0
+    }
+    let pcToBlk = buildCfg(f, mut &g)
+    let nb = len(g.blocks)
+    if nb == 0 || nb > 1536 {
+        return LowerCtx{ok: false, bailReason: "cfg-bounds", g: g, blkEnvOut: [], blkAccOut: [], blkVisited: [], pcToBlk: [], bcLiveIn: [], floatSite: [], constZeroI32: -1, constOneI32: -1, constUndef: -1, needsRpoReorder: false, multiInlineCount: 0, foldedGlobalSyms: [], curInlineFrame: i32(-1), curFrameSize: fSz, inlineDepth: 0, inlineStack: [], inlinedNodesAdded: 0, inlinedClosureVal: u64(0), curKnownThisShape: js_val.NO_SHAPE, generalInlineCount: 0}
+    }
+    let bcLiveIn = computeBcLiveness(vm, f, &g, &pcToBlk)
+    let floatSite = computeFloatSites(vm, f, liveFrameBase)
+
+    var blkEnvOut: [][]i32 = []
+    for _i in 0..nb { append(mut &blkEnvOut, array(fSz, i32(-1))) }
+    var lc = LowerCtx{
+        ok: true, bailReason: "", g: g,
+        blkEnvOut: blkEnvOut,
+        blkAccOut: array(nb, i32(-1)),
+        blkVisited: array(nb, false),
+        pcToBlk: pcToBlk, bcLiveIn: bcLiveIn, floatSite: floatSite,
+        constZeroI32: -1, constOneI32: -1, constUndef: -1,
+        needsRpoReorder: false, multiInlineCount: 0, foldedGlobalSyms: [],
+        curInlineFrame: i32(-1), curFrameSize: fSz, inlineDepth: 0,
+        inlineStack: [fnId], inlinedNodesAdded: 0, inlinedClosureVal: u64(0),
+        curKnownThisShape: js_val.NO_SHAPE, generalInlineCount: 0
+    }
+
+    let icBase = f.icBaseOff
+    var retBlks0: []int = []
+    var retVals0: []i32 = []
+    let noArgs: []i32 = []
+    if !lowerFnBlocks(mut &lc, vm, fnId, liveFrameBase, 0, nb, -1, mut &retBlks0, mut &retVals0, &noArgs, js_val.NO_SHAPE) {
+        return lc
+    }
     if lc.needsRpoReorder {
         reorderGraphRpo(mut &lc)
     }
@@ -8539,7 +8963,7 @@ fn srCloneSnap(g: mut &L2Graph, srcId: int): int {
         append(mut &vos, L2VirtualObj{shapeId: g.snaps[srcId].vobjs[vi].shapeId, cap7: g.snaps[srcId].vobjs[vi].cap7, slotNodes: sns})
     }
     let nid = len(g.snaps)
-    append(mut &g.snaps, L2DeoptSnap{bcPc: bcPc, accNode: accNode, entries: ents, vobjs: vos})
+    append(mut &g.snaps, L2DeoptSnap{bcPc: bcPc, accNode: accNode, entries: ents, vobjs: vos, inlineFrame: g.snaps[srcId].inlineFrame})
     return nid
 }
 
@@ -8887,26 +9311,11 @@ fn runScalarReplacementPass(g: mut &L2Graph, promoteEscaping: bool) {
                 let nd = g.nodes[i]
                 if nd.op == L2_NOP || (nd.flags & NF_DEAD) != u16(0) || (nd.flags & NF_DEOPT) == u16(0) { continue }
                 if nd.aux < i32(0) || int(nd.aux) >= len(g.snaps) { continue }
-                let sn = &g.snaps[int(nd.aux)]
-                var obs = false
-                if sn.accNode >= i32(0) && int(sn.accNode) < nn && isObjOrPtr[int(sn.accNode)] { obs = true }
-                if !obs {
-                    for ei in 0..len(sn.entries) {
-                        let en = int(sn.entries[ei].nodeId)
-                        if en >= 0 && en < nn && isObjOrPtr[en] { obs = true; break }
-                    }
-                }
-                if !obs {
-                    for vi in 0..len(sn.vobjs) {
-                        for ki in 0..len(sn.vobjs[vi].slotNodes) {
-                            let en = int(sn.vobjs[vi].slotNodes[ki])
-                            if en >= 0 && en < nn && isObjOrPtr[en] { obs = true; break }
-                        }
-                        if obs { break }
-                    }
-                }
+                let obs = snapChainHasBool(g, int(nd.aux), &isObjOrPtr, nn)
+                if obs && g.snaps[int(nd.aux)].inlineFrame >= i32(0) { escapes = true; break }
                 if obs { nodeObsCand[i] = true }
             }
+            if escapes { continue }
 
             // 2. Forward CFG dataflow over RPO blocks dominated by `objBlk` (inserting synthetic L2_PHIs at merges!).
             var outSlots: [][]i32 = array(nb, [])
@@ -9677,8 +10086,8 @@ fn resolveLiveValAt(vm: &js_vm.Vm, g: &L2Graph, liveFrameBase: int, nid: i32, de
     if nd.op == L2_LD_PROP_COLD && g.fnId >= 0 && g.fnId < len(vm.functions) {
         let objVal = resolveLiveValAt(vm, g, liveFrameBase, nd.a, depth - 1)
         let icIdx = int(nd.b)
-        if js_val.isObj(objVal) && icIdx >= 0 && icIdx < vm.functions[g.fnId].icCount {
-            let ks = vm.ics.getKeySym(vm.functions[g.fnId].icBaseOff, icIdx)
+        if js_val.isObj(objVal) && icIdx >= 0 && icIdx < vm.functions[icOwnerOfNode(g, g.fnId, nd.aux)].icCount {
+            let ks = vm.ics.getKeySym(vm.functions[icOwnerOfNode(g, g.fnId, nd.aux)].icBaseOff, icIdx)
             if vm.h.cellShape(js_val.asObjOff(objVal)) == js_cage.SCHEMA_DICT && ks != u32(0) {
                 return vm.h.dictGet(js_val.asObjOff(objVal), ks)
             }
@@ -9970,18 +10379,7 @@ fn demoteTruncatedF64Chains(g: mut &L2Graph) {
             let skipTruncSnap = op == L2_F64_TO_I32 && nd.b == i32(0) &&
                                 nd.a >= i32(0) && int(nd.a) < dNn && fWeight[int(nd.a)] > 0
             if !skipTruncSnap && (nd.flags & NF_DEOPT) != u16(0) && nd.aux >= i32(0) && int(nd.aux) < len(g.snaps) {
-                let sn = &g.snaps[int(nd.aux)]
-                if sn.accNode >= i32(0) && int(sn.accNode) < dNn { fPin[int(sn.accNode)] = true }
-                for ei in 0..len(sn.entries) {
-                    let en = int(sn.entries[ei].nodeId)
-                    if en >= 0 && en < dNn { fPin[en] = true }
-                }
-                for vi in 0..len(sn.vobjs) {
-                    for ki in 0..len(sn.vobjs[vi].slotNodes) {
-                        let en = int(sn.vobjs[vi].slotNodes[ki])
-                        if en >= 0 && en < dNn { fPin[en] = true }
-                    }
-                }
+                markSnapChainBool(g, int(nd.aux), mut &fPin, dNn)
             }
             if op == L2_F64_TO_I32 && nd.b == i32(0) {
                 if nd.a >= i32(0) && int(nd.a) < dNn { fTruncUse[int(nd.a)] = true }
@@ -10042,18 +10440,7 @@ fn demoteTruncatedF64Chains(g: mut &L2Graph) {
         let skipTruncSnap = op == L2_F64_TO_I32 && nd.b == i32(0) &&
                             nd.a >= i32(0) && int(nd.a) < dNn && fDemote[int(nd.a)]
         if !skipTruncSnap && (nd.flags & NF_DEOPT) != u16(0) && nd.aux >= i32(0) && int(nd.aux) < len(g.snaps) {
-            let sn = &g.snaps[int(nd.aux)]
-            if sn.accNode >= i32(0) && int(sn.accNode) < dNn { chkF64Other[int(sn.accNode)] = true }
-            for ei in 0..len(sn.entries) {
-                let en = int(sn.entries[ei].nodeId)
-                if en >= 0 && en < dNn { chkF64Other[en] = true }
-            }
-            for vi in 0..len(sn.vobjs) {
-                for ki in 0..len(sn.vobjs[vi].slotNodes) {
-                    let en = int(sn.vobjs[vi].slotNodes[ki])
-                    if en >= 0 && en < dNn { chkF64Other[en] = true }
-                }
-            }
+            markSnapChainBool(g, int(nd.aux), mut &chkF64Other, dNn)
         }
         let inp = opInputs(op)
         if (inp & IN_A) != byte(0) && nd.a >= i32(0) && int(nd.a) < dNn { chkF64Other[int(nd.a)] = true }
@@ -10200,6 +10587,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
             let a = int(nd.a)
             if a >= 0 && a < nn { nonF64Use[a] = true }
             let ldSpecDeopt = a >= 0 && a < nn && g.nodes[a].op == L2_LD_SLOT && g.nodes[a].aux >= i32(0) && int(g.nodes[a].aux) < len(g.snaps) &&
+                              g.snaps[int(g.nodes[a].aux)].inlineFrame < i32(0) &&
                               g.fnId >= 0 && g.fnId < len(vm.functions) &&
                               js_bc.fbHasDeopt(&vm.functions[g.fnId].feedback, int(g.snaps[int(g.nodes[a].aux)].bcPc), js_bc.FB_DEOPT_SPEC)
             var okSlotI32 = false
@@ -10923,18 +11311,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                     if nd.op == L2_NOP || (nd.flags & NF_DEAD) != u16(0) { continue }
                     if (nd.flags & NF_TRUNC_I32) != u16(0) { continue }
                     if (nd.flags & NF_DEOPT) != u16(0) && nd.aux >= i32(0) && int(nd.aux) < len(g.snaps) {
-                        let sn = &g.snaps[int(nd.aux)]
-                        if sn.accNode >= i32(0) && int(sn.accNode) < tNn { inSnap[int(sn.accNode)] = true }
-                        for si in 0..len(sn.entries) {
-                            let vn = sn.entries[si].nodeId
-                            if vn >= i32(0) && int(vn) < tNn { inSnap[int(vn)] = true }
-                        }
-                        for vi in 0..len(sn.vobjs) {
-                            for ki in 0..len(sn.vobjs[vi].slotNodes) {
-                                let vn = sn.vobjs[vi].slotNodes[ki]
-                                if vn >= i32(0) && int(vn) < tNn { inSnap[int(vn)] = true }
-                            }
-                        }
+                        markSnapChainBool(g, int(nd.aux), mut &inSnap, tNn)
                     }
                 }
             }
@@ -11215,7 +11592,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                 }
                 if okPre {
                     preHdrSnap = i32(len(g.snaps))
-                    append(mut &g.snaps, L2DeoptSnap{bcPc: hBcPc, accNode: pAcc, entries: pEnts, vobjs: pVobjs})
+                    append(mut &g.snaps, L2DeoptSnap{bcPc: hBcPc, accNode: pAcc, entries: pEnts, vobjs: pVobjs, inlineFrame: g.snaps[hIdx].inlineFrame})
                 }
             }
         }
@@ -11307,15 +11684,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                 if canHoist {
                     if (nd.flags & NF_DEOPT) != u16(0) && nd.aux >= i32(0) {
                         var snapOk = hbIdx == hdr && int(nd.aux) >= 0 && int(nd.aux) < len(g.snaps)
-                        if snapOk {
-                            let sn = &g.snaps[int(nd.aux)]
-                            if sn.accNode >= i32(0) && defInLoop[int(sn.accNode)] { snapOk = false }
-                            if snapOk {
-                                for ei in 0..len(sn.entries) {
-                                    if defInLoop[int(sn.entries[ei].nodeId)] { snapOk = false; break }
-                                }
-                            }
-                        }
+                        if snapOk && snapChainHasBool(g, int(nd.aux), &defInLoop, len(defInLoop)) { snapOk = false }
                         if !snapOk {
                             if preHdrSnap >= i32(0) && (hbIdx == hdr || allowArrHoist) {
                                 useSnap = preHdrSnap
@@ -13873,17 +14242,22 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
         let nd = g.nodes[i]; let op = nd.op
         if op == L2_NOP || (nd.flags & NF_DEAD) != u16(0) { continue }
         if (nd.flags & NF_DEOPT) != u16(0) && nd.aux >= i32(0) && int(nd.aux) < len(g.snaps) {
-            let sn = &g.snaps[int(nd.aux)]
-            if sn.accNode >= i32(0) && int(sn.accNode) < foldNn { totalUses[int(sn.accNode)] += 2 }
-            for ei in 0..len(sn.entries) {
-                let en = int(sn.entries[ei].nodeId)
-                if en >= 0 && en < foldNn { totalUses[en] += 2 }
-            }
-            for vi in 0..len(sn.vobjs) {
-                for ki in 0..len(sn.vobjs[vi].slotNodes) {
-                    let en = int(sn.vobjs[vi].slotNodes[ki])
+            var curS = int(nd.aux); var guardS = 0
+            while curS >= 0 && curS < len(g.snaps) && guardS < 8 {
+                let sn = &g.snaps[curS]
+                if sn.accNode >= i32(0) && int(sn.accNode) < foldNn { totalUses[int(sn.accNode)] += 2 }
+                for ei in 0..len(sn.entries) {
+                    let en = int(sn.entries[ei].nodeId)
                     if en >= 0 && en < foldNn { totalUses[en] += 2 }
                 }
+                for vi in 0..len(sn.vobjs) {
+                    for ki in 0..len(sn.vobjs[vi].slotNodes) {
+                        let en = int(sn.vobjs[vi].slotNodes[ki])
+                        if en >= 0 && en < foldNn { totalUses[en] += 2 }
+                    }
+                }
+                if sn.inlineFrame < i32(0) || int(sn.inlineFrame) >= len(g.inlineFrames) { break }
+                curS = int(g.inlineFrames[int(sn.inlineFrame)].parentSnap); guardS += 1
             }
         }
         let inp = opInputs(op)
@@ -14171,18 +14545,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
             let nd = g.nodes[i]; let op = nd.op
             if op == L2_NOP || (nd.flags & NF_DEAD) != u16(0) { continue }
             if (nd.flags & NF_DEOPT) != u16(0) && nd.aux >= i32(0) && int(nd.aux) < len(g.snaps) {
-                let sn = &g.snaps[int(nd.aux)]
-                if sn.accNode >= i32(0) && int(sn.accNode) < uNn { ushrUsed[int(sn.accNode)] = true }
-                for ei in 0..len(sn.entries) {
-                    let en = int(sn.entries[ei].nodeId)
-                    if en >= 0 && en < uNn { ushrUsed[en] = true }
-                }
-                for vi in 0..len(sn.vobjs) {
-                    for ki in 0..len(sn.vobjs[vi].slotNodes) {
-                        let en = int(sn.vobjs[vi].slotNodes[ki])
-                        if en >= 0 && en < uNn { ushrUsed[en] = true }
-                    }
-                }
+                markSnapChainBool(g, int(nd.aux), mut &ushrUsed, uNn)
             }
             let inp = opInputs(op)
             if (inp & IN_A) != byte(0) && nd.a >= i32(0) && int(nd.a) < uNn { ushrUsed[int(nd.a)] = true }
@@ -14247,18 +14610,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
             let nd = g.nodes[i]; let op = nd.op
             if op == L2_NOP || (nd.flags & NF_DEAD) != u16(0) { continue }
             if (nd.flags & NF_DEOPT) != u16(0) && nd.aux >= i32(0) && int(nd.aux) < len(g.snaps) {
-                let sn = &g.snaps[int(nd.aux)]
-                if sn.accNode >= i32(0) && int(sn.accNode) < tNn { pinned[int(sn.accNode)] = true }
-                for ei in 0..len(sn.entries) {
-                    let en = int(sn.entries[ei].nodeId)
-                    if en >= 0 && en < tNn { pinned[en] = true }
-                }
-                for vi in 0..len(sn.vobjs) {
-                    for ki in 0..len(sn.vobjs[vi].slotNodes) {
-                        let en = int(sn.vobjs[vi].slotNodes[ki])
-                        if en >= 0 && en < tNn { pinned[en] = true }
-                    }
-                }
+                markSnapChainBool(g, int(nd.aux), mut &pinned, tNn)
             }
             if op == L2_BIT_AND || op == L2_BIT_OR || op == L2_BIT_XOR || op == L2_SHL_I32 || op == L2_SHR_I32 || op == L2_USHR_I32 {
                 if nd.a >= i32(0) && int(nd.a) < tNn { hasTruncUse[int(nd.a)] = true }
@@ -14630,14 +14982,19 @@ fn markNodeUses(g: &L2Graph, nid: int, mark: &fn(int)) {
         }
     }
     if (nd.flags & NF_DEOPT) != u16(0) && nd.aux >= i32(0) {
-        let sn = &g.snaps[int(nd.aux)]
-        if sn.accNode >= i32(0) { mark(int(sn.accNode)) }
-        for ei in 0..len(sn.entries) { mark(int(sn.entries[ei].nodeId)) }
-        for vi in 0..len(sn.vobjs) {
-            for ki in 0..len(sn.vobjs[vi].slotNodes) {
-                let u = int(sn.vobjs[vi].slotNodes[ki])
-                if u >= 0 { mark(u) }
+        var curS = int(nd.aux); var guardS = 0
+        while curS >= 0 && curS < len(g.snaps) && guardS < 8 {
+            let sn = &g.snaps[curS]
+            if sn.accNode >= i32(0) { mark(int(sn.accNode)) }
+            for ei in 0..len(sn.entries) { mark(int(sn.entries[ei].nodeId)) }
+            for vi in 0..len(sn.vobjs) {
+                for ki in 0..len(sn.vobjs[vi].slotNodes) {
+                    let u = int(sn.vobjs[vi].slotNodes[ki])
+                    if u >= 0 { mark(u) }
+                }
             }
+            if sn.inlineFrame < i32(0) || int(sn.inlineFrame) >= len(g.inlineFrames) { break }
+            curS = int(g.inlineFrames[int(sn.inlineFrame)].parentSnap); guardS += 1
         }
     }
 }
@@ -14866,24 +15223,29 @@ fn runBackwardScanRegalloc(g: mut &L2Graph): bool {
                         }
                     }
                     if (nd.flags & NF_DEOPT) != u16(0) && nd.aux >= i32(0) {
-                        let sn = &g.snaps[int(nd.aux)]
-                        // Snapshot values must survive THROUGH `defPos = useP + 1` so `nid` never overwrites
-                        // a register needed by its own cold deopt stub!
+                        // Snapshot values (incl. enclosing parentSnap chain!) must survive THROUGH `defPos = useP + 1`
+                        // so `nid` never overwrites a register needed by its own cold deopt stub!
                         let snapPos = useP + 1
-                        if sn.accNode >= i32(0) {
-                            let u = int(sn.accNode)
-                            isUsed[u] = true; if snapPos > lastUse[u] { lastUse[u] = snapPos }
-                        }
-                        for ei in 0..len(sn.entries) {
-                            let u = int(sn.entries[ei].nodeId)
-                            if u >= 0 { isUsed[u] = true; if snapPos > lastUse[u] { lastUse[u] = snapPos } }
-                        }
-                        for vi in 0..len(sn.vobjs) {
-                            let sNodes = &sn.vobjs[vi].slotNodes
-                            for ki in 0..len(sNodes) {
-                                let u = int(sNodes[ki])
+                        var curS = int(nd.aux); var guardS = 0
+                        while curS >= 0 && curS < len(g.snaps) && guardS < 8 {
+                            let sn = &g.snaps[curS]
+                            if sn.accNode >= i32(0) {
+                                let u = int(sn.accNode)
+                                isUsed[u] = true; if snapPos > lastUse[u] { lastUse[u] = snapPos }
+                            }
+                            for ei in 0..len(sn.entries) {
+                                let u = int(sn.entries[ei].nodeId)
                                 if u >= 0 { isUsed[u] = true; if snapPos > lastUse[u] { lastUse[u] = snapPos } }
                             }
+                            for vi in 0..len(sn.vobjs) {
+                                let sNodes = &sn.vobjs[vi].slotNodes
+                                for ki in 0..len(sNodes) {
+                                    let u = int(sNodes[ki])
+                                    if u >= 0 { isUsed[u] = true; if snapPos > lastUse[u] { lastUse[u] = snapPos } }
+                                }
+                            }
+                            if sn.inlineFrame < i32(0) || int(sn.inlineFrame) >= len(g.inlineFrames) { break }
+                            curS = int(g.inlineFrames[int(sn.inlineFrame)].parentSnap); guardS += 1
                         }
                     }
                 }
@@ -15471,6 +15833,8 @@ type L2EmitCtx = record {
     osrPcs: []int           // bytecode loop-header PCs with valid L2 OSR stubs
     osrOffs: []int          // cold-buffer offsets of the L2 OSR entry stubs
     regEntryOff: int        // hot-buffer offset of register fast-entry (-1 if ineligible)
+    nestedChainBase: int
+    nestedChains: []js_vm.NestedDeoptChain
 }
 
 // Cycle-safe parallel register-to-register move using R10 as scratch cycle-breaker.
@@ -15810,6 +16174,16 @@ fn emitL2CheckExcAndStore(g: &L2Graph, ec: mut &L2EmitCtx, nid: int) {
     ec.hb.cmpMem32Imm(x64_v3.R14, int(js_cage.CAGE_EXC_FLAG_OFF), 0)
     append(mut &ec.excRetPatches, ec.hb.jccRel32(x64_v3.CC_NE))
     storeGprToNode(g, ec, nid, x64_v3.RAX)
+}
+
+fn icOwnerOfNode(g: &L2Graph, fallbackFn: int, snapAux: i32): int {
+    if snapAux >= i32(0) && int(snapAux) < len(g.snaps) {
+        let ifr = g.snaps[int(snapAux)].inlineFrame
+        if ifr >= i32(0) && int(ifr) < len(g.inlineFrames) {
+            return int(g.inlineFrames[int(ifr)].calleeFnId)
+        }
+    }
+    return fallbackFn
 }
 
 fn emitL2BridgeCall(cb: mut &x64_v3.Buf, bridgeAddr: int, op: int, fnId: int) {
@@ -16614,7 +16988,133 @@ fn emitDeoptParamMoves(g: &L2Graph, cb: mut &x64_v3.Buf, sn: &L2DeoptSnap) {
     }
 }
 
+fn emitNestedDeoptStub(g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, sn: &L2DeoptSnap, reason: int) {
+    // Build frame chain [0]=root, [1]=outermost callee, ..., [K]=innermost callee
+    var revSnaps: []int = []
+    var revFnIds: []int = []
+    var revFrameSizes: []int = []
+    var revResumePcs: []int = []
+    var curSnapIdx = -1
+    var curInlFrame = sn.inlineFrame
+    var curBcPc = sn.bcPc
+    // Find snap index of `sn` by walking back from `sn.inlineFrame` (we pass `snIdx` via wrapper below)
+    var curGuard = 0
+    while curInlFrame >= i32(0) && int(curInlFrame) < len(g.inlineFrames) && curGuard < 8 {
+        let ifr = &g.inlineFrames[int(curInlFrame)]
+        append(mut &revFnIds, int(ifr.calleeFnId))
+        append(mut &revFrameSizes, int(ifr.calleeFrameSize))
+        append(mut &revResumePcs, curBcPc)
+        let pSnap = int(ifr.parentSnap)
+        append(mut &revSnaps, pSnap)
+        curBcPc = int(ifr.resumeCallerPc)
+        curInlFrame = g.snaps[pSnap].inlineFrame
+        curGuard += 1
+    }
+    let nInl = len(revFnIds)
+    let nFrames = nInl + 1
+    var chainSnaps = array(nFrames, -1)
+    var chainFnIds = array(nFrames, 0)
+    var chainFrameSizes = array(nFrames, 0)
+    var chainResumePcs = array(nFrames, 0)
+    // Root frame [0]
+    chainFnIds[0] = g.fnId
+    chainFrameSizes[0] = g.frameSize
+    chainResumePcs[0] = curBcPc
+    chainSnaps[0] = revSnaps[nInl - 1]
+    // Inlined frames [1..nFrames-1]
+    for k in 0..nInl {
+        let dst = nFrames - 1 - k
+        chainFnIds[dst] = revFnIds[k]
+        chainFrameSizes[dst] = revFrameSizes[k]
+        chainResumePcs[dst] = revResumePcs[k]
+        if k > 0 { chainSnaps[dst] = revSnaps[k - 1] }
+    }
+    // Note: chainSnaps[nFrames - 1] stays -1 meaning `sn` itself!
+
+    // Compute non-overlapping VM stack layout [0]=root, [1..K]=inlined callees (+8 headroom each)
+    var fDescs: []js_vm.NestedDeoptFrameDesc = []
+    var fBaseCursor = 0
+    var stageCursor = 0
+    for fi in 0..nFrames {
+        let fSn = if fi == nFrames - 1 { sn } else { &g.snaps[chainSnaps[fi]] }
+        var vregs: []u16 = withCapacity(len(fSn.entries))
+        for ei in 0..len(fSn.entries) {
+            append(mut &vregs, fSn.entries[ei].vreg)
+        }
+        let nVregs = len(vregs)
+        append(mut &fDescs, js_vm.NestedDeoptFrameDesc{
+            fnId: chainFnIds[fi],
+            frameBase: fBaseCursor,
+            frameSize: chainFrameSizes[fi],
+            resumePc: chainResumePcs[fi],
+            stageOff: stageCursor,
+            vregs: vregs
+        })
+        stageCursor += nVregs
+        fBaseCursor += chainFrameSizes[fi] + 8
+    }
+    let stageBase = ec.callWinBase
+    let accStageWord = stageBase + stageCursor
+    let totalStageWords = stageCursor + 1
+    let chainId = ec.nestedChainBase + len(ec.nestedChains)
+    append(mut &ec.nestedChains, js_vm.NestedDeoptChain{
+        stageBase: stageBase,
+        totalStageWords: totalStageWords,
+        totalFramesSize: fBaseCursor,
+        frames: fDescs
+    })
+
+    // Dump all 12 free GPRs to [RSP + reg*8] -> ZERO clobber hazard while reading live regs/params/gcSpills!
+    ec.cb.subImm(x64_v3.RSP, 128)
+    ec.cb.movStore64(x64_v3.RSP, x64_v3.RAX * 8, x64_v3.RAX)
+    ec.cb.movStore64(x64_v3.RSP, x64_v3.RCX * 8, x64_v3.RCX)
+    ec.cb.movStore64(x64_v3.RSP, x64_v3.RDX * 8, x64_v3.RDX)
+    ec.cb.movStore64(x64_v3.RSP, x64_v3.RBP * 8, x64_v3.RBP)
+    ec.cb.movStore64(x64_v3.RSP, x64_v3.RSI * 8, x64_v3.RSI)
+    ec.cb.movStore64(x64_v3.RSP, x64_v3.RDI * 8, x64_v3.RDI)
+    ec.cb.movStore64(x64_v3.RSP, x64_v3.R8  * 8, x64_v3.R8)
+    ec.cb.movStore64(x64_v3.RSP, x64_v3.R9  * 8, x64_v3.R9)
+    ec.cb.movStore64(x64_v3.RSP, x64_v3.R10 * 8, x64_v3.R10)
+    ec.cb.movStore64(x64_v3.RSP, x64_v3.R11 * 8, x64_v3.R11)
+    ec.cb.movStore64(x64_v3.RSP, x64_v3.R12 * 8, x64_v3.R12)
+    ec.cb.movStore64(x64_v3.RSP, x64_v3.R13 * 8, x64_v3.R13)
+
+    // Stage ALL live vregs across ALL frames into [RBX + (stageBase + stageOff + ei)*8] (zero aliasing!).
+    for fi in 0..nFrames {
+        let fSn = if fi == nFrames - 1 { sn } else { &g.snaps[chainSnaps[fi]] }
+        let sOff = ec.nestedChains[len(ec.nestedChains) - 1].frames[fi].stageOff
+        for ei in 0..len(fSn.entries) {
+            let nid = int(fSn.entries[ei].nodeId)
+            if nid >= 0 {
+                emitDeoptMaterialize(g, mut &ec.cb, ec.gcSpillBase, nid, x64_v3.R10)
+            } else {
+                ec.cb.movImm64(x64_v3.R10, js_val.JS_UNDEF)
+            }
+            ec.cb.movStore64(x64_v3.RBX, (stageBase + sOff + ei) * 8, x64_v3.R10)
+        }
+    }
+    // Stage innermost ACC into RAX
+    if sn.accNode >= i32(0) {
+        emitDeoptMaterialize(g, mut &ec.cb, ec.gcSpillBase, int(sn.accNode), x64_v3.RAX)
+    } else {
+        ec.cb.movImm64(x64_v3.RAX, js_val.JS_UNDEF)
+    }
+    ec.cb.movStore64(x64_v3.RBX, accStageWord * 8, x64_v3.RAX)
+    ec.cb.addImm(x64_v3.RSP, 128)
+
+    let nestedReason = if reason == DEOPT_REASON_L2_SOFT { DEOPT_REASON_L2_SOFT_NESTED } else { DEOPT_REASON_L2_NESTED }
+    ec.cb.movImm32(x64_v3.RDX, sn.bcPc)
+    ec.cb.movImm32(x64_v3.RCX, (chainId << 8) | nestedReason)
+    emitL2BridgeCall(mut &ec.cb, ctx.bridgeAddr, ctx.slowDeoptOp, ec.fnId)
+    emitL2Epilogue(mut &ec.cb, ec.frameBytes, ec.usedCalleeMask)
+    ec.cb.ret()
+}
+
 fn emitSingleDeoptStub(g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, sn: &L2DeoptSnap, reason: int) {
+    if sn.inlineFrame >= i32(0) {
+        emitNestedDeoptStub(g, ctx, mut &ec, sn, reason)
+        return
+    }
     // Dump all 12 free GPRs to [RSP + reg*8] after `sub rsp, 128` -> ZERO clobber hazard!
     ec.cb.subImm(x64_v3.RSP, 128)
     ec.cb.movStore64(x64_v3.RSP, x64_v3.RAX * 8, x64_v3.RAX)
@@ -22624,7 +23124,7 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
                 append(mut &ec.coldLinks, L2ColdLink{hotPatchAt: pGrNegCur, coldTarget: coldLenSt})
                 append(mut &ec.coldLinks, L2ColdLink{hotPatchAt: pGrFull, coldTarget: coldGrPop})
                 ec.cb.movImm32(x64_v3.RDX, int(nd.b))
-                emitL2BridgeCall(mut &ec.cb, ctx.bridgeAddr, ctx.slowStPropOp, ec.fnId)
+                emitL2BridgeCall(mut &ec.cb, ctx.bridgeAddr, ctx.slowStPropOp, icOwnerOfNode(g, ec.fnId, nd.aux))
                 ec.cb.cmpMem32Imm(x64_v3.R14, int(js_cage.CAGE_EXC_FLAG_OFF), 0)
                 let pLenNoExc = ec.cb.jccRel32(x64_v3.CC_E)
                 ec.cb.movImm64(x64_v3.RAX, js_val.JS_UNDEF)
@@ -22635,7 +23135,7 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
                 return
             }
             ec.hb.movImm32(x64_v3.RDX, int(nd.b))
-            emitL2BridgeCall(mut &ec.hb, ctx.bridgeAddr, ctx.slowStPropOp, ec.fnId)
+            emitL2BridgeCall(mut &ec.hb, ctx.bridgeAddr, ctx.slowStPropOp, icOwnerOfNode(g, ec.fnId, nd.aux))
             ec.hb.cmpMem32Imm(x64_v3.R14, int(js_cage.CAGE_EXC_FLAG_OFF), 0)
             append(mut &ec.excRetPatches, ec.hb.jccRel32(x64_v3.CC_NE))
             return
@@ -22979,7 +23479,7 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
         append(mut &ec.coldLinks, L2ColdLink{hotPatchAt: pNotObjM, coldTarget: coldSt})
         append(mut &ec.coldLinks, L2ColdLink{hotPatchAt: pTransMiss, coldTarget: coldSt})
         ec.cb.movImm32(x64_v3.RDX, int(nd.b))
-        emitL2BridgeCall(mut &ec.cb, ctx.bridgeAddr, ctx.slowStPropOp, ec.fnId)
+        emitL2BridgeCall(mut &ec.cb, ctx.bridgeAddr, ctx.slowStPropOp, icOwnerOfNode(g, ec.fnId, nd.aux))
         append(mut &ec.hotLinks, L2HotLink{coldPatchAt: ec.cb.jmpRel32(), hotTarget: afterColdStPos})
         return
     }
@@ -23350,7 +23850,7 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
             ec.cb.addImm(x64_v3.RBX, winBytes)
             ec.cb.movImm32(x64_v3.RDX, fnCallIc)
             ec.cb.movImm32(x64_v3.RCX, argc + 1)
-            emitL2BridgeCall(mut &ec.cb, ctx.bridgeAddr, ctx.slowCallMethOp, ec.fnId)
+            emitL2BridgeCall(mut &ec.cb, ctx.bridgeAddr, ctx.slowCallMethOp, icOwnerOfNode(g, ec.fnId, nd.aux))
             ec.cb.subImm(x64_v3.RBX, winBytes)
         } else {
             if !isSuper && argc == 1 && ctx.strCtorFastAddr != 0 {
@@ -23448,8 +23948,8 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
     if op == L2_LD_PROP_COLD {
         let icIdx = int(nd.b)
         emitBoxNodeToGpr(g, ec, int(nd.a), x64_v3.RCX, x64_v3.R11)
-        let keySym = if icIdx >= 0 && icIdx < vm.functions[ec.fnId].icCount {
-            vm.ics.getKeySym(vm.functions[ec.fnId].icBaseOff, icIdx)
+        let keySym = if icIdx >= 0 && icIdx < vm.functions[icOwnerOfNode(g, ec.fnId, nd.aux)].icCount {
+            vm.ics.getKeySym(vm.functions[icOwnerOfNode(g, ec.fnId, nd.aux)].icBaseOff, icIdx)
         } else { u32(0) }
         if keySym != u32(0) && vm.reMatchBagSchema != u32(0) && vm.h.symName(keySym) == "index" {
             var idxM: []int = []
@@ -23467,7 +23967,7 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
             let afterIdx = ec.hb.pos(); let coldIdx = ec.cb.pos()
             for mi in 0..len(idxM) { append(mut &ec.coldLinks, L2ColdLink{hotPatchAt: idxM[mi], coldTarget: coldIdx}) }
             ec.cb.movImm32(x64_v3.RDX, icIdx)
-            emitL2BridgeCall(mut &ec.cb, ctx.bridgeAddr, ctx.slowLdPropOp, ec.fnId)
+            emitL2BridgeCall(mut &ec.cb, ctx.bridgeAddr, ctx.slowLdPropOp, icOwnerOfNode(g, ec.fnId, nd.aux))
             append(mut &ec.hotLinks, L2HotLink{coldPatchAt: ec.cb.jmpRel32(), hotTarget: afterIdx})
             emitL2CheckExcAndStore(g, ec, nid)
             return
@@ -23514,7 +24014,7 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
                         let coldDict = ec.cb.pos()
                         append(mut &ec.coldLinks, L2ColdLink{hotPatchAt: pMissDict, coldTarget: coldDict})
                         ec.cb.movImm32(x64_v3.RDX, icIdx)
-                        emitL2BridgeCall(mut &ec.cb, ctx.bridgeAddr, ctx.slowLdPropOp, ec.fnId)
+                        emitL2BridgeCall(mut &ec.cb, ctx.bridgeAddr, ctx.slowLdPropOp, icOwnerOfNode(g, ec.fnId, nd.aux))
                         append(mut &ec.hotLinks, L2HotLink{coldPatchAt: ec.cb.jmpRel32(), hotTarget: afterDict})
                         emitL2CheckExcAndStore(g, ec, nid)
                         return
@@ -23545,13 +24045,13 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
             let coldDict = ec.cb.pos()
             append(mut &ec.coldLinks, L2ColdLink{hotPatchAt: pMissDict, coldTarget: coldDict})
             ec.cb.movImm32(x64_v3.RDX, icIdx)
-            emitL2BridgeCall(mut &ec.cb, ctx.bridgeAddr, ctx.slowLdPropOp, ec.fnId)
+            emitL2BridgeCall(mut &ec.cb, ctx.bridgeAddr, ctx.slowLdPropOp, icOwnerOfNode(g, ec.fnId, nd.aux))
             append(mut &ec.hotLinks, L2HotLink{coldPatchAt: ec.cb.jmpRel32(), hotTarget: afterDict})
             emitL2CheckExcAndStore(g, ec, nid)
             return
         }
         ec.hb.movImm32(x64_v3.RDX, icIdx)
-        emitL2BridgeCall(mut &ec.hb, ctx.bridgeAddr, ctx.slowLdPropOp, ec.fnId)
+        emitL2BridgeCall(mut &ec.hb, ctx.bridgeAddr, ctx.slowLdPropOp, icOwnerOfNode(g, ec.fnId, nd.aux))
         emitL2CheckExcAndStore(g, ec, nid)
         return
     }
@@ -23614,7 +24114,7 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
                 ec.cb.addImm(x64_v3.RBX, winBytes)
                 ec.cb.movImm32(x64_v3.RDX, icIdx)
                 ec.cb.movImm32(x64_v3.RCX, argCount - 1)
-                emitL2BridgeCall(mut &ec.cb, ctx.bridgeAddr, ctx.slowCallMethOp, ec.fnId)
+                emitL2BridgeCall(mut &ec.cb, ctx.bridgeAddr, ctx.slowCallMethOp, icOwnerOfNode(g, ec.fnId, nd.aux))
                 ec.cb.subImm(x64_v3.RBX, winBytes)
                 append(mut &ec.hotLinks, L2HotLink{coldPatchAt: ec.cb.jmpRel32(), hotTarget: afterFcc})
                 ec.hb.cmpMem32Imm(x64_v3.R14, int(js_cage.CAGE_EXC_FLAG_OFF), 0)
@@ -23672,7 +24172,7 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
                 ec.cb.addImm(x64_v3.RBX, winBytes)
                 ec.cb.movImm32(x64_v3.RDX, icIdx)
                 ec.cb.movImm32(x64_v3.RCX, 0)
-                emitL2BridgeCall(mut &ec.cb, ctx.bridgeAddr, ctx.slowCallMethOp, ec.fnId)
+                emitL2BridgeCall(mut &ec.cb, ctx.bridgeAddr, ctx.slowCallMethOp, icOwnerOfNode(g, ec.fnId, nd.aux))
                 ec.cb.subImm(x64_v3.RBX, winBytes)
                 append(mut &ec.hotLinks, L2HotLink{coldPatchAt: ec.cb.jmpRel32(), hotTarget: afterNatRng})
                 ec.hb.cmpMem32Imm(x64_v3.R14, int(js_cage.CAGE_EXC_FLAG_OFF), 0)
@@ -23724,7 +24224,7 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
                 ec.cb.addImm(x64_v3.RBX, winBytes)
                 ec.cb.movImm32(x64_v3.RDX, icIdx)
                 ec.cb.movImm32(x64_v3.RCX, argCount - 1)
-                emitL2BridgeCall(mut &ec.cb, ctx.bridgeAddr, ctx.slowCallMethOp, ec.fnId)
+                emitL2BridgeCall(mut &ec.cb, ctx.bridgeAddr, ctx.slowCallMethOp, icOwnerOfNode(g, ec.fnId, nd.aux))
                 ec.cb.subImm(x64_v3.RBX, winBytes)
                 append(mut &ec.hotLinks, L2HotLink{coldPatchAt: ec.cb.jmpRel32(), hotTarget: afterNatD})
                 ec.hb.cmpMem32Imm(x64_v3.R14, int(js_cage.CAGE_EXC_FLAG_OFF), 0)
@@ -23766,7 +24266,7 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
                 ec.cb.addImm(x64_v3.RBX, winBytes)
                 ec.cb.movImm32(x64_v3.RDX, icIdx)
                 ec.cb.movImm32(x64_v3.RCX, argCount - 1)
-                emitL2BridgeCall(mut &ec.cb, ctx.bridgeAddr, ctx.slowCallMethOp, ec.fnId)
+                emitL2BridgeCall(mut &ec.cb, ctx.bridgeAddr, ctx.slowCallMethOp, icOwnerOfNode(g, ec.fnId, nd.aux))
                 ec.cb.subImm(x64_v3.RBX, winBytes)
                 append(mut &ec.hotLinks, L2HotLink{coldPatchAt: ec.cb.jmpRel32(), hotTarget: afterNatIo})
                 ec.hb.cmpMem32Imm(x64_v3.R14, int(js_cage.CAGE_EXC_FLAG_OFF), 0)
@@ -23826,7 +24326,7 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
                 ec.cb.addImm(x64_v3.RBX, winBytes)
                 ec.cb.movImm32(x64_v3.RDX, icIdx)
                 ec.cb.movImm32(x64_v3.RCX, argCount - 1)
-                emitL2BridgeCall(mut &ec.cb, ctx.bridgeAddr, ctx.slowCallMethOp, ec.fnId)
+                emitL2BridgeCall(mut &ec.cb, ctx.bridgeAddr, ctx.slowCallMethOp, icOwnerOfNode(g, ec.fnId, nd.aux))
                 ec.cb.subImm(x64_v3.RBX, winBytes)
                 append(mut &ec.hotLinks, L2HotLink{coldPatchAt: ec.cb.jmpRel32(), hotTarget: afterNatFill})
                 ec.hb.cmpMem32Imm(x64_v3.R14, int(js_cage.CAGE_EXC_FLAG_OFF), 0)
@@ -23948,7 +24448,7 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
                 ec.cb.addImm(x64_v3.RBX, winBytes)
                 ec.cb.movImm32(x64_v3.RDX, icIdx)
                 ec.cb.movImm32(x64_v3.RCX, argCount - 1)
-                emitL2BridgeCall(mut &ec.cb, ctx.bridgeAddr, ctx.slowCallMethOp, ec.fnId)
+                emitL2BridgeCall(mut &ec.cb, ctx.bridgeAddr, ctx.slowCallMethOp, icOwnerOfNode(g, ec.fnId, nd.aux))
                 ec.cb.subImm(x64_v3.RBX, winBytes)
                 append(mut &ec.hotLinks, L2HotLink{coldPatchAt: ec.cb.jmpRel32(), hotTarget: afterNatSl})
                 ec.hb.cmpMem32Imm(x64_v3.R14, int(js_cage.CAGE_EXC_FLAG_OFF), 0)
@@ -23990,7 +24490,7 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
                 ec.cb.addImm(x64_v3.RBX, winBytes)
                 ec.cb.movImm32(x64_v3.RDX, icIdx)
                 ec.cb.movImm32(x64_v3.RCX, argCount - 1)
-                emitL2BridgeCall(mut &ec.cb, ctx.bridgeAddr, ctx.slowCallMethOp, ec.fnId)
+                emitL2BridgeCall(mut &ec.cb, ctx.bridgeAddr, ctx.slowCallMethOp, icOwnerOfNode(g, ec.fnId, nd.aux))
                 ec.cb.subImm(x64_v3.RBX, winBytes)
                 append(mut &ec.hotLinks, L2HotLink{coldPatchAt: ec.cb.jmpRel32(), hotTarget: afterNatSp})
                 ec.hb.cmpMem32Imm(x64_v3.R14, int(js_cage.CAGE_EXC_FLAG_OFF), 0)
@@ -24017,7 +24517,7 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
                 ec.cb.addImm(x64_v3.RBX, winBytes)
                 ec.cb.movImm32(x64_v3.RDX, icIdx)
                 ec.cb.movImm32(x64_v3.RCX, argCount - 1)
-                emitL2BridgeCall(mut &ec.cb, ctx.bridgeAddr, ctx.slowCallMethOp, ec.fnId)
+                emitL2BridgeCall(mut &ec.cb, ctx.bridgeAddr, ctx.slowCallMethOp, icOwnerOfNode(g, ec.fnId, nd.aux))
                 ec.cb.subImm(x64_v3.RBX, winBytes)
                 append(mut &ec.hotLinks, L2HotLink{coldPatchAt: ec.cb.jmpRel32(), hotTarget: afterNatRe})
                 ec.hb.cmpMem32Imm(x64_v3.R14, int(js_cage.CAGE_EXC_FLAG_OFF), 0)
@@ -24045,7 +24545,7 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
                 ec.cb.addImm(x64_v3.RBX, winBytes)
                 ec.cb.movImm32(x64_v3.RDX, icIdx)
                 ec.cb.movImm32(x64_v3.RCX, argCount - 1)
-                emitL2BridgeCall(mut &ec.cb, ctx.bridgeAddr, ctx.slowCallMethOp, ec.fnId)
+                emitL2BridgeCall(mut &ec.cb, ctx.bridgeAddr, ctx.slowCallMethOp, icOwnerOfNode(g, ec.fnId, nd.aux))
                 ec.cb.subImm(x64_v3.RBX, winBytes)
                 append(mut &ec.hotLinks, L2HotLink{coldPatchAt: ec.cb.jmpRel32(), hotTarget: afterNatRep})
                 ec.hb.cmpMem32Imm(x64_v3.R14, int(js_cage.CAGE_EXC_FLAG_OFF), 0)
@@ -24067,22 +24567,22 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
             ec.cb.addImm(x64_v3.RBX, winBytes)
             ec.cb.movImm32(x64_v3.RDX, icIdx)
             ec.cb.movImm32(x64_v3.RCX, argCount - 1)
-            emitL2BridgeCall(mut &ec.cb, ctx.bridgeAddr, ctx.slowCallMethOp, ec.fnId)
+            emitL2BridgeCall(mut &ec.cb, ctx.bridgeAddr, ctx.slowCallMethOp, icOwnerOfNode(g, ec.fnId, nd.aux))
             ec.cb.subImm(x64_v3.RBX, winBytes)
             append(mut &ec.hotLinks, L2HotLink{coldPatchAt: ec.cb.jmpRel32(), hotTarget: afterNat})
         } else {
-            let mSym = if icIdx >= 0 && icIdx < vm.functions[ec.fnId].icCount {
-                vm.ics.getKeySym(vm.functions[ec.fnId].icBaseOff, icIdx)
+            let mSym = if icIdx >= 0 && icIdx < vm.functions[icOwnerOfNode(g, ec.fnId, nd.aux)].icCount {
+                vm.ics.getKeySym(vm.functions[icOwnerOfNode(g, ec.fnId, nd.aux)].icBaseOff, icIdx)
             } else { u32(0) }
             if len(g.nodes) >= 120 {
                 let pGoM = ec.hb.jmpRel32()
                 let afterM = ec.hb.pos()
                 let coldM = ec.cb.pos()
                 append(mut &ec.coldLinks, L2ColdLink{hotPatchAt: pGoM, coldTarget: coldM})
-                emitL2MegaMethCall(mut &ec.cb, ctx, mSym, winBytes, argCount - 1, icIdx, ec.fnId)
+                emitL2MegaMethCall(mut &ec.cb, ctx, mSym, winBytes, argCount - 1, icIdx, icOwnerOfNode(g, ec.fnId, nd.aux))
                 append(mut &ec.hotLinks, L2HotLink{coldPatchAt: ec.cb.jmpRel32(), hotTarget: afterM})
             } else {
-                emitL2MegaMethCall(mut &ec.hb, ctx, mSym, winBytes, argCount - 1, icIdx, ec.fnId)
+                emitL2MegaMethCall(mut &ec.hb, ctx, mSym, winBytes, argCount - 1, icIdx, icOwnerOfNode(g, ec.fnId, nd.aux))
             }
         }
         emitL2CheckExcAndStore(g, ec, nid)
@@ -25671,6 +26171,9 @@ pub fn compileL2(vm: &js_vm.Vm, ctx: &L2JitCtx, fnId: int): L2CompileResult {
     lc.g.isRegEntry = isRegEntryEligible(f)
     runOptimizePass(vm, ctx, mut &lc.g, f.l2Deopts <= byte(3), f.l2Deopts <= byte(1))
     if !runBackwardScanRegalloc(mut &lc.g) { return emptyResult("regalloc-safepoint-ptr") }
+    if ctx.trace && lc.generalInlineCount > 0 {
+        println("  [L2-GINL] fn#" + intToStr(fnId) + " " + f.name + " count=" + intToStr(lc.generalInlineCount) + " addedNodes=" + intToStr(lc.inlinedNodesAdded) + " totalNodes=" + intToStr(len(lc.g.nodes)) + " frames=" + intToStr(len(lc.g.inlineFrames)))
+    }
 
     if ctx.dumpIr {
         println("  === L2-IR fn#" + intToStr(fnId) + " " + f.name + " (spills=" + intToStr(lc.g.numNativeSpills) + " gc=" + intToStr(lc.g.numGcSpills) + ") ===")
@@ -25719,7 +26222,8 @@ pub fn compileL2(vm: &js_vm.Vm, ctx: &L2JitCtx, fnId: int): L2CompileResult {
         softDeoptPatches: [], softDeoptSnapIds: [],
         coldDeoptPatches: [], coldDeoptSnapIds: [],
         coldSoftDeoptPatches: [], coldSoftDeoptSnapIds: [], excRetPatches: [],
-        osrPcs: [], osrOffs: [], regEntryOff: -1
+        osrPcs: [], osrOffs: [], regEntryOff: -1,
+        nestedChainBase: ctx.nestedChainBase, nestedChains: []
     }
 
     // 1. Dual-Entry (Entry 0: boxedEntry [RBX+k*8] -> Entry 1: regEntry {R8,RDX,RCX,R9,RAX}) + Minimal L2 Prologue
@@ -26375,6 +26879,7 @@ pub fn compileL2(vm: &js_vm.Vm, ctx: &L2JitCtx, fnId: int): L2CompileResult {
         osrPcs: replace(mut &ec.osrPcs, []),
         osrOffs: replace(mut &ec.osrOffs, []),
         loopCount: loopCount,
-        regEntryOff: ec.regEntryOff
+        regEntryOff: ec.regEntryOff,
+        nestedChains: replace(mut &ec.nestedChains, [])
     }
 }
