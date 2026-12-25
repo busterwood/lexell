@@ -1982,6 +1982,23 @@ pub fn onTimerPreempt(
     core.armedDeadlineTsc = 0
     let _ = core.syncTicksFromTsc()
     core.timerPreempts += 1
+    // The end of a starved thread's turn, not of a time slice: no tick is charged.
+    if core.irqHeld != 0 {
+        // A timer that expired while the kernel ran is delivered only now, before the
+        // thread the hold is for has run.
+        let now = core.lastTsc
+        if core.activeSlot() >= 0 && now < core.irqHoldUntil {
+            armHoldTimer(core, now)
+            proc.drainUrgentTlb(core)
+            proc.resumeActiveSlotDirect(core, core.activeSlot())
+        }
+        if core.activeSlot() >= 0 {
+            let held = core.activeSlot()
+            core.eevdfPrepareIrqPreempt(u16(held))
+            core.enqueueReadySlot(u16(held))
+        }
+        scheduleNext(core, txPeer, rxPeer)
+    }
     if core.tscPerMs != 0 {
         let nowTsc = if core.lastTsc > core.lastTransitionTsc { core.lastTsc } else { core.lastTransitionTsc }
         core.busyTscTotal += (nowTsc -% core.lastTransitionTsc)
@@ -2050,7 +2067,7 @@ fn drainIpiWorkNeedsPreempt(
     return true
 }
 
-pub fn onIpiWakeFromUser(core: mut &tcb.CoreLocal): u32 {
+pub fn onIpiWakeFromUser(core: mut &tcb.CoreLocal, rip: u64): u32 {
     proc.drainUrgentTlb(core)
     if core.activeTcbPtr == 0 || core.rxRingPtr == 0 || core.txRingPtr == 0 {
         return u32(0)
@@ -2058,6 +2075,10 @@ pub fn onIpiWakeFromUser(core: mut &tcb.CoreLocal): u32 {
     let txPeer = arch.virtSliceMut[ring.SpscRing](core.txRingPtr, 1)
     let rxPeer = arch.virtSliceMut[ring.SpscRing](core.rxRingPtr, 1)
     if !anyInboundPending(core, &rxPeer[0]) {
+        return u32(0)
+    }
+    if core.net.ready && core.activeSlot() >= 0 && starved(core, rip) {
+        holdIrqs(core)
         return u32(0)
     }
     if drainIpiWorkNeedsPreempt(core, mut &txPeer[0], mut &rxPeer[0]) {
@@ -2091,10 +2112,47 @@ pub fn onIpiPreempt(
     scheduleNext(core, txPeer, rxPeer)
 }
 
+// A thread on the card's core can be starved by interrupts: the next one is already waiting
+// when it gets the CPU back, so it runs nothing, and with frames or other cores' requests
+// coming faster than the kernel handles them that repeats for as long as they come. It then
+// gets a turn: card interrupts off and inbound requests left until a timer ends it.
+const IRQ_HOLD_US: u64 = 30       // the turn
+const IRQ_STARVED_US: u64 = 10    // from resume to interrupt, resume path included
+
+// Whether the interrupt that found the thread at rip came before it had run at all.
+// core.lastTsc is the interrupt's entry, core.resumeTsc the thread's last resume: trap.S
+// stamps both, as arch.rdtsc traps to the hypervisor.
+fn starved(core: mut &tcb.CoreLocal, rip: u64): bool {
+    let same = rip == core.irqRip && core.lastTsc -% core.resumeTsc < core.tscPerUs * IRQ_STARVED_US
+    core.irqRip = rip
+    return same
+}
+
+fn armHoldTimer(core: mut &tcb.CoreLocal, now: u64) {
+    if core.armedDeadlineTsc <= now || core.armedDeadlineTsc > core.irqHoldUntil {
+        core.armedDeadlineTsc = core.irqHoldUntil
+        arch.setTscDeadline(core.irqHoldUntil)
+    }
+}
+
+fn holdIrqs(core: mut &tcb.CoreLocal) {
+    let now = core.lastTsc
+    // A turn still running keeps its end, so that nothing can stretch it.
+    if core.irqHeld == 0 || now >= core.irqHoldUntil { core.irqHoldUntil = now + core.tscPerUs * IRQ_HOLD_US }
+    core.irqHeld = 1
+    core.net.dev.setRxIrq(arch.PhysMapper.newWithInvpcid(core.hhdmBase, core.hasInvpcid != 0), false)
+    armHoldTimer(core, now)
+}
+
 // Entry from trap.S `isr_virtio_blk` (Vector 0x30 MSI-X completion while in Ring 3)
 pub fn onVirtioBlkIrq(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, rxPeer: mut &ring.SpscRing): never {
     let now = core.syncTicksFromTsc()
     core.virtioIrqs += 1
+    if core.activeSlot() >= 0 && core.net.ready && starved(core, core.tcbPtrRo(core.activeSlot())[0].regs.rip) {
+        proc.drainUrgentTlb(core)
+        holdIrqs(core)
+        proc.resumeActiveSlotDirect(core, core.activeSlot())
+    }
     if core.activeSlot() >= 0 && arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.freeSlotMask == 0xffff_ffff && (!arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueueB.ready || arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueueB.freeSlotMask == 0xffff_ffff) {
         let pm = arch.PhysMapper.newWithInvpcid(core.hhdmBase, core.hasInvpcid != 0)
         if core.net.ready && (core.net.activeCount > 0 || core.net.dev.hasRxPending(pm)) {
@@ -3234,6 +3292,10 @@ pub fn scheduleNext(
     core.inCommitSection = 0
     let pm = arch.PhysMapper.newWithInvpcid(core.hhdmBase, core.hasInvpcid != 0)
     var idlePollStreak: u32 = 0
+    if core.irqHeld != 0 {   // the card and the inbound rings are served below
+        core.irqHeld = 0
+        core.net.dev.setRxIrq(pm, true)
+    }
 
     while true {
         if core.mwaitPending != 0 {

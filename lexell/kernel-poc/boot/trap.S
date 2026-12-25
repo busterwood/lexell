@@ -59,6 +59,7 @@
 .equ CL_INPUT_IRQ_PENDING,   632
 .equ CL_LEXVM_PENDING_EXIT,  633
 .equ CL_ACTIVE_GS,           640
+.equ CL_RESUME_TSC,    648     /* when a thread was last given the CPU */
 
 /* SavedRegs / Tcb prefix offsets (must match kernel/tcb.lxl SavedRegs & Tcb) */
 .equ REG_RAX,          0
@@ -317,6 +318,7 @@ isr_ipi_wake:
     cld
     rdgsbase rdi
     mov rbp, rsp
+    mov rsi, qword ptr [rbp + 80]   /* the interrupted rip, above the ten pushes */
     and rsp, -16
     call onIpiWakeFromUser
     mov r10d, eax
@@ -341,6 +343,7 @@ isr_ipi_wake:
     test r10d, r10d
     jnz .Lipi_preempt_user
     mov dword ptr gs:[CL_IN_USER_MODE], 1
+    rdtsc; shl rdx, 32; or rax, rdx; mov qword ptr gs:[CL_RESUME_TSC], rax   /* both restored below */
     mov rsp, rbp
     pop r11
     pop r10
@@ -805,6 +808,7 @@ lxl_resume_tcb:
     shl rdx, 32
     or  rax, rdx
     mov qword ptr [rdi + CL_LAST_TSC], rax
+    mov qword ptr [rdi + CL_RESUME_TSC], rax
     mov r8, qword ptr [rdi + CL_ARMED_DEADLINE_TSC]
     test r8, r8
     jz .Larm_new_deadline
