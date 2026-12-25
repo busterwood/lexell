@@ -109,6 +109,10 @@ pub const GC_GREY_CAP: int              = 524288 // 512K u32 entries (2 MiB MAP_
 pub const GC_GREY_BYTES: int            = GC_GREY_CAP * 4
 pub const GC_MAJOR_GREY_CAP: int        = 4194304 // 4M u32 entries (16 MiB MAP_NORESERVE)
 pub const GC_MAJOR_GREY_BYTES: int      = GC_MAJOR_GREY_CAP * 4
+pub const GC_MAJOR_PAGE_Q_CAP: int      = 262144  // power of 2 > OLD_ALLOC_MAX_PAGES * 4 (163,840)
+pub const GC_MAJOR_PAGE_Q_MASK: int     = 262143
+pub const GC_MAJOR_PAGE_Q_BYTES: int    = GC_MAJOR_PAGE_Q_CAP * 4
+pub const GC_PAGE_QUEUED_BYTES: int     = 32768
 pub const GC_STR_MARK_CAP: int          = 65536   // 64K u32 string IDs (256 KiB MAP_NORESERVE)
 pub const GC_STR_MARK_BYTES: int        = GC_STR_MARK_CAP * 4
 pub const OLD_ALLOC_MAX_PAGES: int      = 40960 // covers entire 2.5 GiB Old-Gen cell space
@@ -409,6 +413,14 @@ pub type Heap = record {
     pub oldAllocArenaAddr: int
     pub oldMarkArena: ptr
     pub oldMarkArenaAddr: int
+    pub oldScanArena: ptr
+    pub oldScanArenaAddr: int
+    pub gcMajorPageQueue: ptr
+    pub gcMajorPageQueueAddr: int
+    pub pageQueuedBits: ptr
+    pub pageQueuedBitsAddr: int
+    pub majorPageQHead: int
+    pub majorPageQTail: int
     pub gcScratch: ptr
     pub gcScratchAddr: int
     pub gcGreyBuf: ptr
@@ -517,6 +529,15 @@ pub fn newHeap(): Heap {
     let omArena = cMmap(nullPtr(), OLD_ALLOC_ARENA_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)
     let omAddr = cPtrAddr(omArena)
     if omAddr == 0 || omAddr == -1 { panic("js_cage: oldMarkArena mmap failed") }
+    let osArena = cMmap(nullPtr(), OLD_ALLOC_ARENA_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)
+    let osAddr = cPtrAddr(osArena)
+    if osAddr == 0 || osAddr == -1 { panic("js_cage: oldScanArena mmap failed") }
+    let mpq = cMmap(nullPtr(), GC_MAJOR_PAGE_Q_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)
+    let mpqAddr = cPtrAddr(mpq)
+    if mpqAddr == 0 || mpqAddr == -1 { panic("js_cage: gcMajorPageQueue mmap failed") }
+    let pqb = cMmap(nullPtr(), GC_PAGE_QUEUED_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)
+    let pqbAddr = cPtrAddr(pqb)
+    if pqbAddr == 0 || pqbAddr == -1 { panic("js_cage: pageQueuedBits mmap failed") }
     let gcScr = cMmap(nullPtr(), GC_SCRATCH_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
     let gcScrAddr = cPtrAddr(gcScr)
     if gcScrAddr == 0 || gcScrAddr == -1 { panic("js_cage: gcScratch mmap failed") }
@@ -686,6 +707,14 @@ pub fn newHeap(): Heap {
         oldAllocArenaAddr: oaAddr,
         oldMarkArena: omArena,
         oldMarkArenaAddr: omAddr,
+        oldScanArena: osArena,
+        oldScanArenaAddr: osAddr,
+        gcMajorPageQueue: mpq,
+        gcMajorPageQueueAddr: mpqAddr,
+        pageQueuedBits: pqb,
+        pageQueuedBitsAddr: pqbAddr,
+        majorPageQHead: 0,
+        majorPageQTail: 0,
         gcScratch: gcScr,
         gcScratchAddr: gcScrAddr,
         gcGreyBuf: gcGb,
@@ -826,7 +855,7 @@ pub fn (h: mut &Heap) syncCageNurseryToMem() {
         if h.needMajorGc {
             effLim = u32(0)
         } else if h.gcPhase != GC_IDLE {
-            if h.gcPhase == GC_SWEEP_STR || h.majorGreyHead < len(h.majorGreyQueue) {
+            if h.gcPhase == GC_SWEEP_STR || h.majorGreyHead < len(h.majorGreyQueue) || h.majorPageQHead != h.majorPageQTail {
                 if h.markTripwire < effLim { effLim = h.markTripwire }
             }
         }
@@ -1239,6 +1268,21 @@ pub fn (h: mut &Heap) destroy() {
         h.schemaPropCnt = nullPtr()
         h.schemaPropCntAddr = 0
     }
+    if !isNull(h.pageQueuedBits) {
+        let _rpq = cMunmap(h.pageQueuedBits, GC_PAGE_QUEUED_BYTES)
+        h.pageQueuedBits = nullPtr()
+        h.pageQueuedBitsAddr = 0
+    }
+    if !isNull(h.gcMajorPageQueue) {
+        let _rmpq = cMunmap(h.gcMajorPageQueue, GC_MAJOR_PAGE_Q_BYTES)
+        h.gcMajorPageQueue = nullPtr()
+        h.gcMajorPageQueueAddr = 0
+    }
+    if !isNull(h.oldScanArena) {
+        let _ros = cMunmap(h.oldScanArena, OLD_ALLOC_ARENA_BYTES)
+        h.oldScanArena = nullPtr()
+        h.oldScanArenaAddr = 0
+    }
     if !isNull(h.oldMarkArena) {
         let _rom = cMunmap(h.oldMarkArena, OLD_ALLOC_ARENA_BYTES)
         h.oldMarkArena = nullPtr()
@@ -1402,7 +1446,8 @@ fn (h: mut &Heap) allocOldCellRaw(shapeId: u32, cap7: bool): u32 {
                     h.oldLiveCells += 1
                     let off = h.oldPages[pi].baseOff + u32((wi * 64 + bit) * 32)
                     pokeU64(h.cage, int(off >> 3), u64(shapeId))
-                    if h.gcPhase == GC_MARK || h.sweepPageCursor < h.sweepPageLimit { pokeU64(h.oldMarkArena, aIdx, peekU64(h.oldMarkArena, aIdx) | mask) }
+                    if h.gcPhase == GC_MARK { pokeU64(h.oldMarkArena, aIdx, peekU64(h.oldMarkArena, aIdx) | mask); h.enqueueMajorSpan(off) }
+                    else if h.sweepPageCursor < h.sweepPageLimit { pokeU64(h.oldMarkArena, aIdx, peekU64(h.oldMarkArena, aIdx) | mask) }
                     return off
                 }
             }
@@ -1424,7 +1469,8 @@ fn (h: mut &Heap) allocOldCellRaw(shapeId: u32, cap7: bool): u32 {
                         h.oldLiveCells += 2
                         let off = h.oldPages[pi].baseOff + u32((wi * 64 + bit) * 32)
                         pokeU64(h.cage, int(off >> 3), u64(shapeId) | (u64(AUX_FLAG_CAP7) << 32))
-                        if h.gcPhase == GC_MARK || h.sweepPageCursor < h.sweepPageLimit { pokeU64(h.oldMarkArena, aIdx, peekU64(h.oldMarkArena, aIdx) | mask) }
+                        if h.gcPhase == GC_MARK { pokeU64(h.oldMarkArena, aIdx, peekU64(h.oldMarkArena, aIdx) | mask); h.enqueueMajorSpan(off) }
+                        else if h.sweepPageCursor < h.sweepPageLimit { pokeU64(h.oldMarkArena, aIdx, peekU64(h.oldMarkArena, aIdx) | mask) }
                         return off
                     }
                 }
@@ -1459,7 +1505,8 @@ fn (h: mut &Heap) allocOldCellRaw(shapeId: u32, cap7: bool): u32 {
                 h.oldAllocHint = pi
                 let off = h.oldPages[pi].baseOff + u32((wi * 64 + bit) * 32)
                 pokeU64(h.cage, int(off >> 3), u64(shapeId))
-                if h.gcPhase == GC_MARK || h.sweepPageCursor < h.sweepPageLimit { pokeU64(h.oldMarkArena, aIdx, peekU64(h.oldMarkArena, aIdx) | mask) }
+                if h.gcPhase == GC_MARK { pokeU64(h.oldMarkArena, aIdx, peekU64(h.oldMarkArena, aIdx) | mask); h.enqueueMajorSpan(off) }
+                else if h.sweepPageCursor < h.sweepPageLimit { pokeU64(h.oldMarkArena, aIdx, peekU64(h.oldMarkArena, aIdx) | mask) }
                 return off
             } else {
                 let pairUsed = (used | (used >> 1)) & evenMask
@@ -1475,7 +1522,8 @@ fn (h: mut &Heap) allocOldCellRaw(shapeId: u32, cap7: bool): u32 {
                     h.oldAllocHint64 = pi
                     let off = h.oldPages[pi].baseOff + u32((wi * 64 + bit) * 32)
                     pokeU64(h.cage, int(off >> 3), u64(shapeId) | (u64(AUX_FLAG_CAP7) << 32))
-                    if h.gcPhase == GC_MARK || h.sweepPageCursor < h.sweepPageLimit { pokeU64(h.oldMarkArena, aIdx, peekU64(h.oldMarkArena, aIdx) | mask) }
+                    if h.gcPhase == GC_MARK { pokeU64(h.oldMarkArena, aIdx, peekU64(h.oldMarkArena, aIdx) | mask); h.enqueueMajorSpan(off) }
+                    else if h.sweepPageCursor < h.sweepPageLimit { pokeU64(h.oldMarkArena, aIdx, peekU64(h.oldMarkArena, aIdx) | mask) }
                     return off
                 }
             }
@@ -1495,7 +1543,8 @@ fn (h: mut &Heap) allocOldCellRaw(shapeId: u32, cap7: bool): u32 {
         h.oldLiveCells += 1
         let off = h.oldPages[pi].baseOff
         pokeU64(h.cage, int(off >> 3), u64(shapeId))
-        if h.gcPhase == GC_MARK || h.sweepPageCursor < h.sweepPageLimit { pokeU64(h.oldMarkArena, pi * WORDS_PER_PAGE, peekU64(h.oldMarkArena, pi * WORDS_PER_PAGE) | u64(1)) }
+        if h.gcPhase == GC_MARK { pokeU64(h.oldMarkArena, pi * WORDS_PER_PAGE, peekU64(h.oldMarkArena, pi * WORDS_PER_PAGE) | u64(1)); h.enqueueMajorSpan(off) }
+        else if h.sweepPageCursor < h.sweepPageLimit { pokeU64(h.oldMarkArena, pi * WORDS_PER_PAGE, peekU64(h.oldMarkArena, pi * WORDS_PER_PAGE) | u64(1)) }
         return off
     }
     h.oldAllocHint64 = pi
@@ -1504,7 +1553,8 @@ fn (h: mut &Heap) allocOldCellRaw(shapeId: u32, cap7: bool): u32 {
     h.oldLiveCells += 2
     let off = h.oldPages[pi].baseOff
     pokeU64(h.cage, int(off >> 3), u64(shapeId) | (u64(AUX_FLAG_CAP7) << 32))
-    if h.gcPhase == GC_MARK || h.sweepPageCursor < h.sweepPageLimit { pokeU64(h.oldMarkArena, pi * WORDS_PER_PAGE, peekU64(h.oldMarkArena, pi * WORDS_PER_PAGE) | u64(3)) }
+    if h.gcPhase == GC_MARK { pokeU64(h.oldMarkArena, pi * WORDS_PER_PAGE, peekU64(h.oldMarkArena, pi * WORDS_PER_PAGE) | u64(3)); h.enqueueMajorSpan(off) }
+    else if h.sweepPageCursor < h.sweepPageLimit { pokeU64(h.oldMarkArena, pi * WORDS_PER_PAGE, peekU64(h.oldMarkArena, pi * WORDS_PER_PAGE) | u64(3)) }
     return off
 }
 
@@ -1561,7 +1611,7 @@ pub fn (h: mut &Heap) allocCell(shapeId: u32, cap7: bool, stackBase: ptr, active
         // Never run while host GC-busy guard is active (host may hold unrooted handles).
         if !busy && h.gcPhase != GC_IDLE && h.nurseryTop >= h.markTripwire {
             h.markTripwire = h.nurseryTop + u32(256 * 1024)
-            if h.gcPhase == GC_MARK && h.majorGreyHead < len(h.majorGreyQueue) {
+            if h.gcPhase == GC_MARK && (h.majorGreyHead < len(h.majorGreyQueue) || h.majorPageQHead != h.majorPageQTail) {
                 h.stepMajorMark(16384)
             } else if h.gcPhase == GC_SWEEP_STR {
                 if h.sweepPageCursor < h.sweepPageLimit {
@@ -1595,20 +1645,21 @@ pub fn (h: mut &Heap) ensureNurserySpace(needBytes: u32, stackBase: ptr, activeR
     if !busy && h.needMajorGc {
         let _ms0 = h.collectMajor(stackBase, activeRbx)
     }
-    if !busy && h.gcPhase != GC_IDLE && h.nurseryTop >= h.markTripwire {
-        h.markTripwire = h.nurseryTop + u32(256 * 1024)
-        if h.gcPhase == GC_MARK && h.majorGreyHead < len(h.majorGreyQueue) {
+    let aligned = (h.nurseryTop + u32(31)) & (~u32(31))
+    if !busy && h.gcPhase != GC_IDLE && aligned + needBytes >= h.markTripwire {
+        let markBase = if aligned + needBytes > h.nurseryTop { aligned + needBytes } else { h.nurseryTop }
+        h.markTripwire = markBase + u32(256 * 1024)
+        if h.gcPhase == GC_MARK && (h.majorGreyHead < len(h.majorGreyQueue) || h.majorPageQHead != h.majorPageQTail) {
             h.stepMajorMark(16384)
         } else if h.gcPhase == GC_SWEEP_STR {
             if h.sweepPageCursor < h.sweepPageLimit {
                 h.stepMajorSweepCells(16)
             } else {
-                h.stepMajorSweepStr(65536)
+                h.stepMajorSweepStr(262144)
             }
             if h.sweepPageCursor >= h.sweepPageLimit && h.sweepStrCursor >= h.sweepStrLimit { let _r = h.finalizeMajorGc() }
         }
     }
-    let aligned = (h.nurseryTop + u32(31)) & (~u32(31))
     if aligned + needBytes <= h.nurseryLimit { return }
     if busy { return }
     let _st = h.collectMinor(stackBase, activeRbx)
@@ -2591,6 +2642,9 @@ pub fn (h: mut &Heap) concatStr(a: js_val.JsVal, b: js_val.JsVal): js_val.JsVal 
 // Pops a free HeapString slot (flags == 0, text == ""), growing the table a chunk at a time.
 // Pool slots are not HSTR_ALIVE, so the string sweep never re-frees them.
 fn (h: mut &Heap) takeHeapStrSlot(): int {
+    if len(h.freeHeapStrs) == 0 && h.gcPhase == GC_SWEEP_STR && h.sweepStrCursor < h.sweepStrLimit {
+        h.stepMajorSweepStrImpl(262144, false)
+    }
     if len(h.freeHeapStrs) == 0 {
         let base = len(h.heapStrs)
         for _k in 0..HSTR_POOL_CHUNK {
@@ -4972,6 +5026,20 @@ fn (h: mut &Heap) markHeapStr(v: js_val.JsVal) {
     h.markHeapStrCore(v)
 }
 
+fn (h: mut &Heap) enqueueMajorSpan(off: u32) {
+    if isNull(h.pageQueuedBits) || isNull(h.gcMajorPageQueue) || !isInOldCells(off) { return }
+    let spanIdx = int((off - OLD_CELL_BASE) >> 14)
+    if spanIdx < 0 || spanIdx >= OLD_ALLOC_MAX_PAGES * 4 { return }
+    let qw = spanIdx >> 6
+    let qb = spanIdx & 63
+    let qMask = u64(1) << qb
+    let curQ = peekU64(h.pageQueuedBits, qw)
+    if (curQ & qMask) != u64(0) { return }
+    pokeU64(h.pageQueuedBits, qw, curQ | qMask)
+    cPokeI32(h.gcMajorPageQueue, h.majorPageQTail & GC_MAJOR_PAGE_Q_MASK, spanIdx)
+    h.majorPageQTail += 1
+}
+
 fn (h: mut &Heap) markOldCell(off: u32) {
     if !isInOldCells(off) { return }
     let pageIdx = int((off - OLD_CELL_BASE) >> 16)
@@ -4992,7 +5060,11 @@ fn (h: mut &Heap) markOldCell(off: u32) {
     } else {
         pokeU64(h.oldMarkArena, mIdx, curM | bit)
     }
-    append(mut &h.majorGreyQueue, off)
+    if !isNull(h.gcX64.code) && !isNull(h.oldScanArena) && !isNull(h.gcMajorPageQueue) {
+        h.enqueueMajorSpan(off)
+    } else {
+        append(mut &h.majorGreyQueue, off)
+    }
 }
 
 fn (h: mut &Heap) markValMajor(v: js_val.JsVal) {
@@ -5190,7 +5262,14 @@ fn (h: mut &Heap) startMajorMark(stackBase: ptr, activeRbx: ptr) {
     // Nursery MUST be empty (called immediately after collectMinor).
     h.flushJitRopes(false)
     let totalWords = len(h.oldPages) * WORDS_PER_PAGE
-    for wi in 0..totalWords { pokeU64(h.oldMarkArena, wi, u64(0)) }
+    for wi in 0..totalWords {
+        pokeU64(h.oldMarkArena, wi, u64(0))
+        pokeU64(h.oldScanArena, wi, u64(0))
+    }
+    let qWords = (len(h.oldPages) * 4 + 63) >> 6
+    for qi in 0..qWords { pokeU64(h.pageQueuedBits, qi, u64(0)) }
+    h.majorPageQHead = 0
+    h.majorPageQTail = 0
     for bi in 0..len(h.arrayBufs) { h.arrayBufs[bi].marked = false }
     // Clear Old-Gen card bytes so bit 1 cleanly tracks mutations during GC_MARK
     let firstCard = int(OLD_CELL_BASE >> CARD_SHIFT)
@@ -5218,19 +5297,15 @@ fn (h: mut &Heap) startMajorMark(stackBase: ptr, activeRbx: ptr) {
 fn (h: mut &Heap) stepMajorMark(budget: int) {
     h.flushJitRopes(true)
     var done = 0
-    if !isNull(h.gcX64.code) && !isNull(h.gcMajorGreyBuf) && !isNull(h.gcStrMarkBuf) {
-        var qTop = 0
-        // Move pending roots/barriers from h.majorGreyQueue into DFS stack
-        while h.majorGreyHead < len(h.majorGreyQueue) && qTop < GC_MAJOR_GREY_CAP {
-            cPokeI32(h.gcMajorGreyBuf, qTop, int(js_val.u32BitsToI32(h.majorGreyQueue[h.majorGreyHead])))
+    if !isNull(h.gcX64.code) && !isNull(h.oldScanArena) && !isNull(h.gcMajorPageQueue) && !isNull(h.gcStrMarkBuf) {
+        while h.majorGreyHead < len(h.majorGreyQueue) {
+            h.enqueueMajorSpan(h.majorGreyQueue[h.majorGreyHead])
             h.majorGreyHead += 1
-            qTop += 1
         }
-        if h.majorGreyHead >= len(h.majorGreyQueue) {
+        if len(h.majorGreyQueue) > 0 {
             while len(h.majorGreyQueue) > 0 { let _d = pop(mut &h.majorGreyQueue) }
             h.majorGreyHead = 0
         }
-        pokeU64(h.gcScratch, 1, u64(GC_MAJOR_GREY_CAP))
         pokeU64(h.gcScratch, 3, js_val.intBitsToU64(h.schemaPropCntAddr))
         pokeU64(h.gcScratch, 4, js_val.intBitsToU64(h.oldMarkArenaAddr))
         pokeU64(h.gcScratch, 5, u64(h.oldHighWater))
@@ -5239,49 +5314,37 @@ fn (h: mut &Heap) stepMajorMark(budget: int) {
         pokeU64(h.gcScratch, 9, js_val.intBitsToU64(h.hstrInfoAddr))
         pokeU64(h.gcScratch, 15, js_val.intBitsToU64(h.hstrFlagsAddr))
         pokeU64(h.gcScratch, 16, js_val.intBitsToU64(h.hstrLinksAddr))
+        pokeU64(h.gcScratch, 17, js_val.intBitsToU64(h.oldScanArenaAddr))
+        pokeU64(h.gcScratch, 18, js_val.intBitsToU64(h.pageQueuedBitsAddr))
         while done < budget {
-            while h.majorGreyHead < len(h.majorGreyQueue) && qTop < GC_MAJOR_GREY_CAP {
-                cPokeI32(h.gcMajorGreyBuf, qTop, int(js_val.u32BitsToI32(h.majorGreyQueue[h.majorGreyHead])))
+            while h.majorGreyHead < len(h.majorGreyQueue) {
+                h.enqueueMajorSpan(h.majorGreyQueue[h.majorGreyHead])
                 h.majorGreyHead += 1
-                qTop += 1
             }
-            if h.majorGreyHead >= len(h.majorGreyQueue) {
+            if len(h.majorGreyQueue) > 0 {
                 while len(h.majorGreyQueue) > 0 { let _d = pop(mut &h.majorGreyQueue) }
                 h.majorGreyHead = 0
             }
-            if qTop == 0 { break }
-            pokeU64(h.gcScratch, 0, u64(qTop))
+            if h.majorPageQHead == h.majorPageQTail { break }
+            pokeU64(h.gcScratch, 0, u64(h.majorPageQHead))
+            pokeU64(h.gcScratch, 1, u64(h.majorPageQTail))
             pokeU64(h.gcScratch, 2, u64(budget - done))
             pokeU64(h.gcScratch, 7, u64(0))
-            let bail = h.gcX64.runMajorMark(h.gcScratchAddr, h.cageAddr, h.gcMajorGreyBufAddr)
-            qTop = int(peekU64(h.gcScratch, 0))
+            let bail = h.gcX64.runMajorMark(h.gcScratchAddr, h.cageAddr, h.gcMajorPageQueueAddr)
+            h.majorPageQHead = int(peekU64(h.gcScratch, 0))
+            h.majorPageQTail = int(peekU64(h.gcScratch, 1))
             let strCnt = int(peekU64(h.gcScratch, 7))
             let bailedCell = u32(peekU64(h.gcScratch, 11))
             done += int(peekU64(h.gcScratch, 12))
             for si in 0..strCnt {
                 h.markHeapStrId(cPeekI32(h.gcStrMarkBuf, si) & 0x7FFFFFFF)
             }
-            if bail == js_gc_x64.MAJ_BAIL_CELL {
-                let _st = h.scanOldCellMajor(bailedCell)
-                done += 1
-            } else if bail == js_gc_x64.MAJ_BAIL_STRFULL {
-                if qTop < GC_MAJOR_GREY_CAP {
-                    cPokeI32(h.gcMajorGreyBuf, qTop, int(js_val.u32BitsToI32(bailedCell)))
-                    qTop += 1
-                } else {
-                    append(mut &h.majorGreyQueue, bailedCell)
-                }
-            } else if bail == js_gc_x64.MAJ_BAIL_QFULL {
+            if bail == js_gc_x64.MAJ_BAIL_CELL || bail == js_gc_x64.MAJ_BAIL_STRFULL {
                 let _st = h.scanOldCellMajor(bailedCell)
                 done += 1
             } else {
                 break
             }
-        }
-        // Preserve any unscanned cells back into h.majorGreyQueue for next incremental slice
-        while qTop > 0 {
-            qTop -= 1
-            append(mut &h.majorGreyQueue, u32(cPeekI32(h.gcMajorGreyBuf, qTop) & 0xFFFFFFFF))
         }
         return
     }
@@ -5381,6 +5444,10 @@ fn (h: mut &Heap) finishMajorMarkAndSweepCells(stackBase: ptr, activeRbx: ptr) {
     h.sweepLiveUnits = 0
     h.sweepStrCursor = 0
     h.sweepStrLimit = len(h.heapStrs)
+    // Native x86-64 cell sweep is <2ms for thousands of pages; sweep atomically to kill floating garbage!
+    if !isNull(h.gcX64.code) && h.sweepPageCursor < h.sweepPageLimit {
+        h.stepMajorSweepCells(64)
+    }
 }
 
 fn (h: mut &Heap) stepMajorSweepCells(pageBudget: int) {
@@ -5482,7 +5549,11 @@ fn (h: mut &Heap) stepMajorSweepCells(pageBudget: int) {
 }
 
 fn (h: mut &Heap) stepMajorSweepStr(budget: int) {
-    h.flushJitRopes(true)
+    h.stepMajorSweepStrImpl(budget, true)
+}
+
+fn (h: mut &Heap) stepMajorSweepStrImpl(budget: int, doFlush: bool) {
+    if doFlush { h.flushJitRopes(true) }
     let clearMark = ~HSTR_MARKED
     let lim = h.sweepStrLimit
     var i = h.sweepStrCursor
@@ -5508,12 +5579,15 @@ fn (h: mut &Heap) stepMajorSweepStr(budget: int) {
             let nextI = int(peekU64(h.gcScratch, 0))
             let nRopes = int(peekU64(h.gcScratch, 5))
             let nTexts = int(peekU64(h.gcScratch, 8))
-            for k in 0..nRopes {
-                let id = cPeekI32(h.gcStrMarkBuf, k) & 0x7FFFFFFF
+            var rk = nRopes - 1
+            while rk >= 0 {
+                let id = cPeekI32(h.gcStrMarkBuf, rk) & 0x7FFFFFFF
                 append(mut &h.freeHeapStrs, u32(id))
+                rk -= 1
             }
-            for k in 0..nTexts {
-                let id = cPeekI32(h.gcStrMarkBuf, halfCap + k) & 0x7FFFFFFF
+            var tk = nTexts - 1
+            while tk >= 0 {
+                let id = cPeekI32(h.gcStrMarkBuf, halfCap + tk) & 0x7FFFFFFF
                 let fl = h.heapStrs[id].flags
                 h.heapStrs[id].flags = byte(0)
                 h.heapStrs[id].byteLen = u32(0)
@@ -5526,6 +5600,7 @@ fn (h: mut &Heap) stepMajorSweepStr(budget: int) {
                 if id < HSTR_FLAT_HALF && !isNull(h.hstrSym) { cPokeI32(h.hstrSym, id, 0) }
                 if (fl & HSTR_FLAT_CACHED) != byte(0) && id < HSTR_FLAT_HALF && !isNull(h.hstrFlat) { pokeU64(h.hstrFlat, (id + HSTR_FLAT_HALF) * 2, u64(0)) }
                 append(mut &h.freeHeapStrs, u32(id))
+                tk -= 1
             }
             swept += nRopes + nTexts
             if nextI <= i { break }
@@ -5597,13 +5672,13 @@ fn (h: mut &Heap) incrementalMajorStep(stackBase: ptr, activeRbx: ptr) {
         return
     }
     if h.gcPhase == GC_MARK {
-        if h.majorGreyHead < len(h.majorGreyQueue) {
-            var markBudget = h.nurseryGcPromoted * 2
-            if markBudget < 16384 { markBudget = 16384 }
-            if markBudget > 65536 { markBudget = 65536 }
+        if h.majorGreyHead < len(h.majorGreyQueue) || h.majorPageQHead != h.majorPageQTail {
+            var markBudget = h.nurseryGcPromoted * 4
+            if markBudget < 32768 { markBudget = 32768 }
+            if markBudget > 262144 { markBudget = 262144 }
             h.stepMajorMark(markBudget)
         }
-        if h.majorGreyHead >= len(h.majorGreyQueue) {
+        if h.majorGreyHead >= len(h.majorGreyQueue) && h.majorPageQHead == h.majorPageQTail {
             if h.nurseryTop > h.nurseryBase {
                 let _m = h.collectMinorInternal(stackBase, activeRbx, true)
             }
@@ -5616,7 +5691,7 @@ fn (h: mut &Heap) incrementalMajorStep(stackBase: ptr, activeRbx: ptr) {
         if h.sweepPageCursor < h.sweepPageLimit {
             h.stepMajorSweepCells(64)
         }
-        h.stepMajorSweepStr(65536)
+        h.stepMajorSweepStr(262144)
         if h.sweepPageCursor >= h.sweepPageLimit && h.sweepStrCursor >= h.sweepStrLimit {
             let varCompThresh = if h.maxHeapBytes > 0 && h.maxHeapBytes / 2 < 768 * 1024 * 1024 {
                 u32(h.maxHeapBytes / 2)

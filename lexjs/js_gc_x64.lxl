@@ -772,10 +772,28 @@ pub fn buildGcX64(nurseryBase: u32, nurseryHardEnd: u32, firstUserSchema: u32, s
 
     var cardQFullJumps: []int = []
 
+    // Emit AVX2 32-byte zero-skip (`vmovdqu` + `vpcmpeqb` + `vpmovmskb`) for ~30 GB/s clean-card skip!
+    b.vxorpdYmm(0, 0, 0) // ymm0 = all zeros
+
     let cardLoop = b.pos()
     b.movLoad64(x64_v3.R10, x64_v3.R12, 8) // lastCard
     b.cmpRR(x64_v3.RBX, x64_v3.R10)
     let pCardsDone = b.jccRel32(x64_v3.CC_GE)
+
+    // Fast 32-card (16 KB Old-Gen) AVX2 zero-skip
+    b.movRR(x64_v3.RAX, x64_v3.RBX)
+    b.addImm(x64_v3.RAX, 32)
+    b.cmpRR(x64_v3.RAX, x64_v3.R10)
+    let pNoAvx32 = b.jccRel32(x64_v3.CC_G)
+    b.vmovdquYmmLoadSibDisp(1, x64_v3.R14, x64_v3.RBX, cBase)
+    b.vpcmpeqbYmm(1, 1, 0)
+    b.vpmovmskbYmm(x64_v3.RAX, 1)
+    b.cmp32Imm(x64_v3.RAX, -1)
+    let pHasDirty32 = b.jccRel32(x64_v3.CC_NE)
+    b.addImm(x64_v3.RBX, 32)
+    b.patchRel32(b.jmpRel32(), cardLoop)
+    b.patchRel32(pHasDirty32, b.pos())
+    b.patchRel32(pNoAvx32, b.pos())
 
     // Fast 8-card qword path if (ci & 7) == 0 && ci + 8 <= lastCard
     b.mov32RR(x64_v3.R11, x64_v3.RBX)
@@ -1019,6 +1037,7 @@ pub fn buildGcX64(nurseryBase: u32, nurseryHardEnd: u32, firstUserSchema: u32, s
 
     let cardsExit = b.pos()
     b.patchRel32(pCardsExit0, cardsExit)
+    b.vzeroupper()
     b.movStore64(x64_v3.R12, 0, x64_v3.RBX)
     b.movStore64(x64_v3.R12, 16, x64_v3.RBP)
     b.pop(x64_v3.R15)
@@ -1030,22 +1049,30 @@ pub fn buildGcX64(nurseryBase: u32, nurseryHardEnd: u32, firstUserSchema: u32, s
     b.ret()
 
     // =========================================================================
-    // Native x86-64 Major GC Mark Loop (`runMajorMark`, a3 == 1)
-    //   mctx[0]  = qTop (u64, rw)           — DFS stack top in majorGreyBuf
-    //   mctx[8]  = qCap (u64, ro)           — capacity of majorGreyBuf (u32 entries)
-    //   mctx[16] = budget (u64, ro)         — max cells to scan before returning
-    //   mctx[24] = schemaPropCntAddr (ro)   — ptr to u16[65536]
-    //   mctx[32] = oldMarkArenaAddr (rw)    — contiguous u64 bitmap over Old-Gen
-    //   mctx[40] = oldHighWater (u64, ro)   — upper bound of allocated Old-Gen cells
-    //   mctx[48] = strMarkBufAddr (rw)      — ptr to u32[strCap]
-    //   mctx[56] = strCount (u64, rw)       — # u32 heap string IDs buffered
-    //   mctx[64] = strCap (u64, ro)         — capacity of strMarkBuf
-    //   mctx[72] = hstrInfoAddr (ro)        — ptr to i32[HSTR_INFO_SLOTS] (bit 31 = HSTR_MARKED)
-    //   mctx[80] = bailCode (u64, wo)       — MAJ_BAIL_*
-    //   mctx[88] = bailedCellOff (u64, wo)  — current popped cell on bail
-    //   mctx[96] = doneDelta (u64, wo)      — # cells completed in this call
+    // Native x86-64 Green Tea FIFO 16 KB Page-Queue Major GC Mark (`runMajorMark`, a3 == 1)
+    //   mctx[0]  = qHead (u64, rw)             — FIFO ring head (masked & 0x3FFFF)
+    //   mctx[8]  = qTail (u64, rw)             — FIFO ring tail (masked & 0x3FFFF)
+    //   mctx[16] = budget (u64, ro)            — max cells to scan before returning
+    //   mctx[24] = schemaPropCntAddr (ro)      — ptr to u16[65536]
+    //   mctx[32] = oldMarkArenaAddr (rw)       — contiguous u64 seen bitmap (64B / 16KB span)
+    //   mctx[40] = oldHighWater (u64, ro)      — upper bound of allocated Old-Gen cells
+    //   mctx[48] = strMarkBufAddr (rw)         — ptr to u32[strCap]
+    //   mctx[56] = strCount (u64, rw)          — # u32 heap string IDs buffered
+    //   mctx[64] = strCap (u64, ro)            — capacity of strMarkBuf
+    //   mctx[72] = hstrInfoAddr (ro)           — ptr to i32[HSTR_INFO_SLOTS] (bit 31 = HSTR_MARKED)
+    //   mctx[80] = bailCode (u64, wo)          — MAJ_BAIL_*
+    //   mctx[88] = bailedCellOff (u64, wo)     — current cell on bail
+    //   mctx[96] = doneDelta (u64, wo)         — # cells completed in this call
     //   mctx[104]= ovCount (u32, internal)
     //   mctx[112]= ovBase (u32, internal)
+    //   mctx[120]= hstrFlagsAddr (ro)
+    //   mctx[128]= hstrLinksAddr (ro)
+    //   mctx[136]= oldScanArenaAddr (rw)       — contiguous u64 scanned bitmap (64B / 16KB span)
+    //   mctx[144]= pageQueuedBitsAddr (rw)     — 1 bit per 16KB span
+    //   mctx[152]= curSpanIdx (u64, internal)
+    //   mctx[160]= curWordIdx (u64, internal)
+    //   mctx[168]= curTodo (u64, internal)
+    //   Args: a0=mctx, a1=cage, a2=gcMajorPageQueue (u32[262144]), a3=1
     // =========================================================================
     b.patchRel32(pToMajorMark, b.pos())
     b.push(x64_v3.RBX)
@@ -1055,37 +1082,128 @@ pub fn buildGcX64(nurseryBase: u32, nurseryHardEnd: u32, firstUserSchema: u32, s
     b.push(x64_v3.R14)
     b.push(x64_v3.R15)
 
-    // R12=mctx, R14=cage, R13=majorGreyBuf, R15=oldMarkArena, RBX=qTop, RBP=done
+    // R12=mctx, R14=cage, R13=gcMajorPageQueue, R15=oldMarkArena, RBX=qTail, RBP=done
     b.movRR(x64_v3.R12, x64_v3.RDI)
     b.movRR(x64_v3.R14, x64_v3.RSI)
     b.movRR(x64_v3.R13, x64_v3.RDX)
     b.movLoad64(x64_v3.R15, x64_v3.R12, 32)
-    b.movLoad64(x64_v3.RBX, x64_v3.R12, 0)
+    b.movLoad64(x64_v3.RBX, x64_v3.R12, 8) // qTail
     b.xor32RR(x64_v3.RBP, x64_v3.RBP)
     b.movStore64(x64_v3.R12, 80, x64_v3.RBP)
     b.movStore64(x64_v3.R12, 88, x64_v3.RBP)
+    b.movStore64(x64_v3.R12, 168, x64_v3.RBP)
 
     var mmBailCell: []int = []
-    var mmBailQFull: []int = []
     var mmBailStrFull: []int = []
 
-    let mmOuter = b.pos()
-    b.cmpImm(x64_v3.RBX, 0)
-    let pMmDone0 = b.jccRel32(x64_v3.CC_LE)
-    b.movLoad64(x64_v3.R10, x64_v3.R12, 16) // budget
-    b.cmpRR(x64_v3.RBP, x64_v3.R10)
+    // ---- Outer FIFO 16 KB Span Loop ----
+    let mmSpanLoop = b.pos()
+    b.movLoad64(x64_v3.R10, x64_v3.R12, 0) // qHead
+    b.cmpRR(x64_v3.R10, x64_v3.RBX)
+    let pMmDone0 = b.jccRel32(x64_v3.CC_AE)
+    b.movLoad64(x64_v3.R11, x64_v3.R12, 16) // budget
+    b.cmpRR(x64_v3.RBP, x64_v3.R11)
     let pMmDone1 = b.jccRel32(x64_v3.CC_AE)
 
-    // Pop DFS stack: cellOff = majorGreyBuf[--qTop]
-    b.subImm(x64_v3.RBX, 1)
-    b.movLoad32Sib(x64_v3.RDI, x64_v3.R13, x64_v3.RBX, 4, 0)
-    b.movStore64(x64_v3.R12, 88, x64_v3.RDI) // save cellOff for any bailout
+    // Pop spanIdx = gcMajorPageQueue[qHead & 0x3FFFF]; qHead++
+    b.mov32RR(x64_v3.R11, x64_v3.R10)
+    b.and32Imm(x64_v3.R11, 0x3FFFF)
+    b.movLoad32Sib(x64_v3.RAX, x64_v3.R13, x64_v3.R11, 4, 0) // eax = spanIdx
+    b.addImm(x64_v3.R10, 1)
+    b.movStore64(x64_v3.R12, 0, x64_v3.R10)
+    b.movStore64(x64_v3.R12, 152, x64_v3.RAX) // curSpanIdx = spanIdx
+    // Clear pageQueuedBits[spanIdx]
+    b.mov32RR(x64_v3.RCX, x64_v3.RAX)
+    b.and32Imm(x64_v3.RCX, 63)
+    b.shr32Imm(x64_v3.RAX, 6) // qw
+    b.movLoad64(x64_v3.R10, x64_v3.R12, 144) // pageQueuedBits
+    b.movImm32(x64_v3.RDX, 1)
+    b.shlCl(x64_v3.RDX)
+    b.not64R(x64_v3.RDX)
+    b.movLoad64Sib(x64_v3.R11, x64_v3.R10, x64_v3.RAX, 8, 0)
+    b.andRR(x64_v3.R11, x64_v3.RDX)
+    b.movStore64Sib(x64_v3.R10, x64_v3.RAX, 8, 0, x64_v3.R11)
+
+    // Loop w = 0..7 over the 16 KB span's 8 u64 words
     b.xor32RR(x64_v3.R10, x64_v3.R10)
-    b.movStore32(x64_v3.R12, 104, x64_v3.R10) // ovCount = 0
+    b.movStore64(x64_v3.R12, 160, x64_v3.R10) // curWordIdx = 0
+
+    let mmWordLoop = b.pos()
+    b.movLoad64(x64_v3.RCX, x64_v3.R12, 160) // w
+    b.cmp32Imm(x64_v3.RCX, 8)
+    b.patchRel32(b.jccRel32(x64_v3.CC_AE), mmSpanLoop)
+    b.movLoad64(x64_v3.RAX, x64_v3.R12, 152) // spanIdx
+    b.shlImm(x64_v3.RAX, 3)
+    b.addRR(x64_v3.RAX, x64_v3.RCX) // arenaWordIdx = spanIdx*8 + w
+    b.movLoad64Sib(x64_v3.R8, x64_v3.R15, x64_v3.RAX, 8, 0) // seen
+    b.movLoad64(x64_v3.R10, x64_v3.R12, 136) // oldScanArena
+    b.movLoad64Sib(x64_v3.R9, x64_v3.R10, x64_v3.RAX, 8, 0) // scanned
+    b.movRR(x64_v3.R11, x64_v3.R9)
+    b.not64R(x64_v3.R11)
+    b.andRR(x64_v3.R11, x64_v3.R8) // todo = seen & ~scanned
+    b.testRR(x64_v3.R11, x64_v3.R11)
+    let pMmWordEmpty = b.jccRel32(x64_v3.CC_E)
+    // Mark all todo bits as scanned up-front; restore remaining curTodo if we suspend or bail!
+    b.orRR(x64_v3.R9, x64_v3.R11)
+    b.movStore64Sib(x64_v3.R10, x64_v3.RAX, 8, 0, x64_v3.R9)
+    b.movStore64(x64_v3.R12, 168, x64_v3.R11) // curTodo = todo
+
+    // ---- Inner ascending-address cell loop over todo bits in this word ----
+    let mmTodoLoop = b.pos()
+    b.movLoad64(x64_v3.R11, x64_v3.R12, 168) // todo
+    b.testRR(x64_v3.R11, x64_v3.R11)
+    let pMmWordDone = b.jccRel32(x64_v3.CC_E)
+    b.movLoad64(x64_v3.R10, x64_v3.R12, 16) // budget
+    b.cmpRR(x64_v3.RBP, x64_v3.R10)
+    let pMmSuspend = b.jccRel32(x64_v3.CC_AE)
+
+    b.tzcnt64(x64_v3.RCX, x64_v3.R11) // cl = b (0..63), ascending order!
+    // cellOff (RDI) = oBase + (spanIdx << 14) + (curWordIdx << 11) + (b << 5)
+    b.movLoad32(x64_v3.RDI, x64_v3.R12, 152) // spanIdx
+    b.shl32Imm(x64_v3.RDI, 14)
+    b.add32Imm(x64_v3.RDI, oBase)
+    b.movLoad32(x64_v3.RAX, x64_v3.R12, 160) // w
+    b.shl32Imm(x64_v3.RAX, 11)
+    b.add32RR(x64_v3.RDI, x64_v3.RAX)
+    b.mov32RR(x64_v3.RAX, x64_v3.RCX)
+    b.shl32Imm(x64_v3.RAX, 5)
+    b.add32RR(x64_v3.RDI, x64_v3.RAX) // RDI = cellOff
+    b.movStore64(x64_v3.R12, 88, x64_v3.RDI) // save cellOff for any bailout
 
     // Load header: RAX = [R14 + RDI] (lo32=sid, hi32=rawAux)
     b.movLoad64Sib(x64_v3.RAX, x64_v3.R14, x64_v3.RDI, 1, 0)
-    b.mov32RR(x64_v3.RDX, x64_v3.RAX)
+    b.mov32RR(x64_v3.RDX, x64_v3.RAX) // edx = sid
+    // Compute stepMask (3<<b if cap7 else 1<<b) and clear from curTodo!
+    b.movImm32(x64_v3.R8, 1)
+    b.movRR(x64_v3.R9, x64_v3.RAX)
+    b.shrImm(x64_v3.R9, 32)
+    b.and32Imm(x64_v3.R9, 1)
+    let pMmStNotC7a = b.jccRel32(x64_v3.CC_E)
+    b.cmp32Imm(x64_v3.RDX, uSid)
+    let pMmStIsC7 = b.jccRel32(x64_v3.CC_AE)
+    b.cmp32Imm(x64_v3.RDX, 32)
+    let pMmStNotC7b = b.jccRel32(x64_v3.CC_AE)
+    b.push(x64_v3.RCX)
+    b.mov32RR(x64_v3.RCX, x64_v3.RDX)
+    b.movImm32(x64_v3.R9, c7Mask)
+    b.shr32Cl(x64_v3.R9)
+    b.pop(x64_v3.RCX)
+    b.and32Imm(x64_v3.R9, 1)
+    let pMmStNotC7c = b.jccRel32(x64_v3.CC_E)
+    b.patchRel32(pMmStIsC7, b.pos())
+    b.movImm32(x64_v3.R8, 3)
+    let mmStClrReady = b.pos()
+    b.patchRel32(pMmStNotC7a, mmStClrReady)
+    b.patchRel32(pMmStNotC7b, mmStClrReady)
+    b.patchRel32(pMmStNotC7c, mmStClrReady)
+    b.shlCl(x64_v3.R8)
+    b.not64R(x64_v3.R8)
+    b.andRR(x64_v3.R11, x64_v3.R8)
+    b.movStore64(x64_v3.R12, 168, x64_v3.R11) // curTodo updated!
+
+    b.xor32RR(x64_v3.R10, x64_v3.R10)
+    b.movStore32(x64_v3.R12, 104, x64_v3.R10) // ovCount = 0
+
     b.cmp32Imm(x64_v3.RDX, uSid)
     let pMmUser = b.jccRel32(x64_v3.CC_AE)
     b.cmp32Imm(x64_v3.RDX, arrSid)
@@ -1286,7 +1404,7 @@ pub fn buildGcX64(nurseryBase: u32, nurseryHardEnd: u32, firstUserSchema: u32, s
     b.pop(x64_v3.R8); b.pop(x64_v3.RSI); b.pop(x64_v3.RDI)
     let pMmNext3b = b.jmpRel32()
 
-    // TAG16_OBJ: mark Old-Gen cell in oldMarkArena & push onto DFS stack
+    // TAG16_OBJ: Green Tea mark seen bit in oldMarkArena & FIFO-enqueue 16 KB span if newly queued!
     b.patchRel32(pMmIsObj, b.pos())
     b.mov32RR(x64_v3.R9, x64_v3.R9) // R9 = zero-extended childOff
     b.cmp32Imm(x64_v3.R9, oBase)
@@ -1305,11 +1423,7 @@ pub fn buildGcX64(nurseryBase: u32, nurseryHardEnd: u32, firstUserSchema: u32, s
     b.movImm32(x64_v3.RDX, 1)
     b.shlCl(x64_v3.RDX)
     b.testRR(x64_v3.RAX, x64_v3.RDX)
-    let pMmNext6 = b.jccRel32(x64_v3.CC_NE) // already marked
-    // Guard stack capacity BEFORE mutating oldMarkArena!
-    b.movLoad64(x64_v3.R10, x64_v3.R12, 8) // qCap
-    b.cmpRR(x64_v3.RBX, x64_v3.R10)
-    append(mut &mmBailQFull, b.jccRel32(x64_v3.CC_AE))
+    let pMmNext6 = b.jccRel32(x64_v3.CC_NE) // already seen
     // Check child header for cap7 (preserving RCX=bitIdx, R11=wordIdx, RAX=oldWord, RDX=1<<bitIdx!)
     b.movLoad64Sib(x64_v3.R10, x64_v3.R14, x64_v3.R9, 1, 0)
     b.push(x64_v3.RCX)
@@ -1338,7 +1452,23 @@ pub fn buildGcX64(nurseryBase: u32, nurseryHardEnd: u32, firstUserSchema: u32, s
     b.patchRel32(pMmDoMark, b.pos())
     b.orRR(x64_v3.RAX, x64_v3.RDX)
     b.movStore64Sib(x64_v3.R15, x64_v3.R11, 8, 0, x64_v3.RAX)
-    b.movStore32Sib(x64_v3.R13, x64_v3.RBX, 4, 0, x64_v3.R9)
+    // Enqueue 16 KB spanIdx = wordIdx >> 3 if pageQueuedBits[spanIdx] == 0!
+    b.shr32Imm(x64_v3.R11, 3) // spanIdx
+    b.mov32RR(x64_v3.RCX, x64_v3.R11)
+    b.and32Imm(x64_v3.RCX, 63)
+    b.mov32RR(x64_v3.R9, x64_v3.R11)
+    b.shr32Imm(x64_v3.R9, 6) // qw
+    b.movLoad64(x64_v3.R10, x64_v3.R12, 144) // pageQueuedBits
+    b.movImm32(x64_v3.RDX, 1)
+    b.shlCl(x64_v3.RDX)
+    b.movLoad64Sib(x64_v3.RAX, x64_v3.R10, x64_v3.R9, 8, 0)
+    b.testRR(x64_v3.RAX, x64_v3.RDX)
+    let pMmAlreadyQ = b.jccRel32(x64_v3.CC_NE)
+    b.orRR(x64_v3.RAX, x64_v3.RDX)
+    b.movStore64Sib(x64_v3.R10, x64_v3.R9, 8, 0, x64_v3.RAX)
+    b.mov32RR(x64_v3.R10, x64_v3.RBX)
+    b.and32Imm(x64_v3.R10, 0x3FFFF)
+    b.movStore32Sib(x64_v3.R13, x64_v3.R10, 4, 0, x64_v3.R11)
     b.addImm(x64_v3.RBX, 1)
 
     let mmNext = b.pos()
@@ -1350,6 +1480,7 @@ pub fn buildGcX64(nurseryBase: u32, nurseryHardEnd: u32, firstUserSchema: u32, s
     b.patchRel32(pMmNext4, mmNext)
     b.patchRel32(pMmNext5, mmNext)
     b.patchRel32(pMmNext6, mmNext)
+    b.patchRel32(pMmAlreadyQ, mmNext)
     b.add32Imm(x64_v3.R8, 1)
     b.patchRel32(b.jmpRel32(), mmSlotLoop)
 
@@ -1370,33 +1501,78 @@ pub fn buildGcX64(nurseryBase: u32, nurseryHardEnd: u32, firstUserSchema: u32, s
     b.patchRel32(pMmArrNoAux, mmCellDone)
     b.patchRel32(pMmArrZero, mmCellDone)
     b.addImm(x64_v3.RBP, 1)
-    b.patchRel32(b.jmpRel32(), mmOuter)
+    b.patchRel32(b.jmpRel32(), mmTodoLoop)
 
+    // Word finished (todo == 0): advance curWordIdx
+    let mmWordDonePos = b.pos()
+    b.patchRel32(pMmWordEmpty, mmWordDonePos)
+    b.patchRel32(pMmWordDone, mmWordDonePos)
+    b.movLoad64(x64_v3.R10, x64_v3.R12, 160)
+    b.addImm(x64_v3.R10, 1)
+    b.movStore64(x64_v3.R12, 160, x64_v3.R10)
+    b.patchRel32(b.jmpRel32(), mmWordLoop)
+
+    // Clean exit when queue empty or budget hit between spans
     let mmDonePos = b.pos()
     b.patchRel32(pMmDone0, mmDonePos)
     b.patchRel32(pMmDone1, mmDonePos)
     b.xor32RR(x64_v3.RAX, x64_v3.RAX)
     let pMmExit0 = b.jmpRel32()
 
+    // Suspend/bail mid-span: restore curTodo in oldScanArena & re-enqueue curSpanIdx!
+    let mmSuspendPos = b.pos()
+    b.patchRel32(pMmSuspend, mmSuspendPos)
+    b.xor32RR(x64_v3.RAX, x64_v3.RAX)
+    let pMmRestore0 = b.jmpRel32()
+
     let mmCellBailPos = b.pos()
     for ji in 0..len(mmBailCell) { b.patchRel32(mmBailCell[ji], mmCellBailPos) }
     b.movImm32(x64_v3.RAX, MAJ_BAIL_CELL)
-    let pMmExit1 = b.jmpRel32()
-
-    let mmQFullPos = b.pos()
-    for ji in 0..len(mmBailQFull) { b.patchRel32(mmBailQFull[ji], mmQFullPos) }
-    b.movImm32(x64_v3.RAX, MAJ_BAIL_QFULL)
-    let pMmExit2 = b.jmpRel32()
+    let pMmRestore1 = b.jmpRel32()
 
     let mmStrFullPos = b.pos()
     for ji in 0..len(mmBailStrFull) { b.patchRel32(mmBailStrFull[ji], mmStrFullPos) }
     b.movImm32(x64_v3.RAX, MAJ_BAIL_STRFULL)
 
+    let mmRestore = b.pos()
+    b.patchRel32(pMmRestore0, mmRestore)
+    b.patchRel32(pMmRestore1, mmRestore)
+    b.movLoad64(x64_v3.R11, x64_v3.R12, 168) // curTodo
+    b.movLoad64(x64_v3.R8, x64_v3.R12, 152)  // curSpanIdx
+    b.testRR(x64_v3.R11, x64_v3.R11)
+    let pNoClrScan = b.jccRel32(x64_v3.CC_E)
+    b.movLoad64(x64_v3.R9, x64_v3.R12, 160)  // curWordIdx
+    b.movRR(x64_v3.R10, x64_v3.R8)
+    b.shlImm(x64_v3.R10, 3)
+    b.addRR(x64_v3.R10, x64_v3.R9) // arenaWordIdx
+    b.movLoad64(x64_v3.RDX, x64_v3.R12, 136) // oldScanArena
+    b.not64R(x64_v3.R11)
+    b.movLoad64Sib(x64_v3.RCX, x64_v3.RDX, x64_v3.R10, 8, 0)
+    b.andRR(x64_v3.RCX, x64_v3.R11)
+    b.movStore64Sib(x64_v3.RDX, x64_v3.R10, 8, 0, x64_v3.RCX)
+    b.patchRel32(pNoClrScan, b.pos())
+    // Re-enqueue curSpanIdx if pageQueuedBits[curSpanIdx] == 0
+    b.mov32RR(x64_v3.RCX, x64_v3.R8)
+    b.and32Imm(x64_v3.RCX, 63)
+    b.mov32RR(x64_v3.R9, x64_v3.R8)
+    b.shr32Imm(x64_v3.R9, 6)
+    b.movLoad64(x64_v3.R10, x64_v3.R12, 144) // pageQueuedBits
+    b.movImm32(x64_v3.RDX, 1)
+    b.shlCl(x64_v3.RDX)
+    b.movLoad64Sib(x64_v3.R11, x64_v3.R10, x64_v3.R9, 8, 0)
+    b.testRR(x64_v3.R11, x64_v3.RDX)
+    let pSkipReq = b.jccRel32(x64_v3.CC_NE)
+    b.orRR(x64_v3.R11, x64_v3.RDX)
+    b.movStore64Sib(x64_v3.R10, x64_v3.R9, 8, 0, x64_v3.R11)
+    b.mov32RR(x64_v3.R10, x64_v3.RBX)
+    b.and32Imm(x64_v3.R10, 0x3FFFF)
+    b.movStore32Sib(x64_v3.R13, x64_v3.R10, 4, 0, x64_v3.R8)
+    b.addImm(x64_v3.RBX, 1)
+    b.patchRel32(pSkipReq, b.pos())
+
     let mmExit = b.pos()
     b.patchRel32(pMmExit0, mmExit)
-    b.patchRel32(pMmExit1, mmExit)
-    b.patchRel32(pMmExit2, mmExit)
-    b.movStore64(x64_v3.R12, 0, x64_v3.RBX)
+    b.movStore64(x64_v3.R12, 8, x64_v3.RBX) // qTail
     b.movStore64(x64_v3.R12, 80, x64_v3.RAX)
     b.movStore64(x64_v3.R12, 96, x64_v3.RBP)
     b.pop(x64_v3.R15)
