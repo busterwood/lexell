@@ -1,0 +1,175 @@
+// lexdb_exec + lexdb_parquet: Slice A4 end-to-end test suite
+// (Direct SQL querying via read_parquet & parquet_metadata with schema
+// discovery, column pruning, row-group min/max pruning, JOIN/GROUP BY/UNION ALL,
+// multi-file schema evolution, and --archive-dir confinement).
+// expect: basic scan: rows 5; cols id|label|val; alias true; ord 1|2|3; lim 2
+// expect: rg prune range: rows 100; read 1; skipped 4
+// expect: rg prune eq: rows 1; read 1; skipped 4
+// expect: rg prune none: rows 0; read 0; skipped 5
+// expect: col prune single: rows 50; read 1; pruned 5
+// expect: col prune count: count 5000; read 0; pruned 6
+// expect: live plus archive union: 1|10|725; 2|10|775; 3|10|825
+// expect: archive join: rows 10; first 1|dev1; last 10|dev1
+// expect: multifile evolve: rows 6; sum 2100; first 1|a|NULL; last 6|f|600
+// expect: parquet metadata: rows 30; rgs 5; codec ZSTD; vals 1000; nulls 2500; mm 0|4999; comp true
+// expect: confinement: rel 42501; abs 42501; meta 42501
+import "fs"
+import "os"
+import "strings"
+import "time"
+import "../../../cmd/lexdb_base"
+import "../../../cmd/lexdb_archive"
+import "../../../cmd/lexdb_disk"
+import "../../../cmd/lexdb_store"
+import "../../../cmd/lexdb_sql"
+import "../../../cmd/lexdb_ops"
+import "../../../cmd/lexdb_exec"
+
+fn q(s: mut &lexdb_exec.Session, sql: str): str {
+    match s.exec(&sql) {
+        Ok(rs) {
+            let r = &rs[len(rs) - 1]
+            if !r.hasRows { return r.tag.clone() }
+            var out: []str = []
+            for row in r.rows {
+                var vs: []str = []
+                for v in row { append(mut &vs, if lexdb_ops.isNull(&v) { "NULL" } else { lexdb_sql.text(&v) }) }
+                append(mut &out, strings.join(&vs, "|"))
+            }
+            return strings.join(&out, "; ")
+        }
+        Err(e) { return e.state.clone() }
+    }
+}
+
+fn colNames(s: mut &lexdb_exec.Session, sql: str): str {
+    let rs = s.exec(&sql).unwrap()
+    let r = &rs[len(rs) - 1]
+    var ns: []str = []
+    for c in r.cols { append(mut &ns, c.name.clone()) }
+    return strings.join(&ns, "|")
+}
+
+fn rowCount(s: mut &lexdb_exec.Session, sql: str): int {
+    let rs = s.exec(&sql).unwrap()
+    return len(rs[len(rs) - 1].rows)
+}
+
+fn opts(): lexdb_store.Options {
+    return lexdb_store.Options{cacheBytes: 2 * 1024 * 1024, segBytes: 512 * 1024, ckptBytes: 512 * 1024, snapNodes: 100000}
+}
+
+fn main() {
+    let tag = os.pid().toStr() + "-" + time.monotonicNs().toStr()
+    let baseDir = fs.join(&os.tempDir(), &("lexdb-readpq-test-" + tag))
+    let archDir = fs.join(&baseDir, "archive")
+    let _m1 = fs.mkdirAll(&archDir)
+    lexdb_archive.setArchiveDir(&archDir)
+
+    let fsSim = lexdb_disk.sim(91)
+    lexdb_store.run(fsSim, opts(), fn(st: lexdb_store.Store): int {
+        lexdb_exec.bootstrap(&st).unwrap()
+        var s = lexdb_exec.newSession(st.share())
+
+        // Test 1: SELECT * + ORDER BY + LIMIT + WITH ORDINALITY + alias AS p
+        let _t1 = q(mut &s, "create table slice_src (id int primary key, label text, val int)")
+        let _i1 = q(mut &s, "insert into slice_src values (3, 'c', 30), (1, 'a', 10), (5, 'e', 50), (2, 'b', 20), (4, 'd', 40)")
+        let _a1 = q(mut &s, "archive table slice_src to 'slice.parquet'")
+        let n1 = rowCount(mut &s, "select * from read_parquet('slice.parquet')")
+        let cn1 = colNames(mut &s, "select * from read_parquet('slice.parquet') as p order by id limit 1")
+        let aliasOk = (q(mut &s, "select p.label from read_parquet('slice.parquet') as p where p.id = 4") == "d").toStr()
+        let ordRes = q(mut &s, "select ordinality from read_parquet('slice.parquet') with ordinality limit 3")
+        let ordVals = strings.replaceAll(&ordRes, "; ", "|")
+        let limN = rowCount(mut &s, "select * from read_parquet('slice.parquet') order by id limit 2")
+        println("basic scan: rows " + n1.toStr() + "; cols " + cn1 + "; alias " + aliasOk + "; ord " + ordVals + "; lim " + limN.toStr())
+
+        // Test 2 & 3: 5000 rows, 6 columns, row_group_rows = 1000 -> 5 row groups
+        let _t2 = q(mut &s, "create table big (id int primary key, val int not null, grp int, tag text, note text, flag bool)")
+        let _i2 = q(mut &s, "insert into big select g, g * 2, g % 10, 't' || (g % 5), case when g % 2 = 0 then 'even' else NULL end, (g % 3 = 0) from generate_series(0, 4999) g")
+        let _a2 = q(mut &s, "archive table big to 'rg5.parquet' with (row_group_rows = 1000, compression = 'zstd')")
+
+        // Range pruning: 2200..2299 lives strictly in row group 2
+        lexdb_exec.resetParquetStats()
+        let r2 = rowCount(mut &s, "select id, val from read_parquet('rg5.parquet') where id >= 2200 and id < 2300")
+        let st2 = lexdb_exec.parquetStats()
+        println("rg prune range: rows " + r2.toStr() + "; read " + st2[0].toStr() + "; skipped " + st2[1].toStr())
+
+        // Equality pruning: 4500 lives strictly in row group 4
+        lexdb_exec.resetParquetStats()
+        let r3 = rowCount(mut &s, "select id, val from read_parquet('rg5.parquet') where id = 4500")
+        let st3 = lexdb_exec.parquetStats()
+        println("rg prune eq: rows " + r3.toStr() + "; read " + st3[0].toStr() + "; skipped " + st3[1].toStr())
+
+        // Out-of-range pruning: skips all 5 row groups
+        lexdb_exec.resetParquetStats()
+        let r4 = rowCount(mut &s, "select id, val from read_parquet('rg5.parquet') where id > 99999")
+        let st4 = lexdb_exec.parquetStats()
+        println("rg prune none: rows " + r4.toStr() + "; read " + st4[0].toStr() + "; skipped " + st4[1].toStr())
+
+        // Column pruning: 1 column read, 5 pruned
+        lexdb_exec.resetParquetStats()
+        let r5 = rowCount(mut &s, "select id from read_parquet('rg5.parquet') where id < 50")
+        let st5 = lexdb_exec.parquetStats()
+        println("col prune single: rows " + r5.toStr() + "; read " + st5[2].toStr() + "; pruned " + st5[3].toStr())
+
+        // Column pruning: count(*) reads 0 columns, prunes all 6
+        lexdb_exec.resetParquetStats()
+        let cnt5 = q(mut &s, "select count(*) from read_parquet('rg5.parquet')")
+        let st6 = lexdb_exec.parquetStats()
+        println("col prune count: count " + cnt5 + "; read " + st6[2].toStr() + "; pruned " + st6[3].toStr())
+
+        // Test 4: JOIN & GROUP BY & UNION ALL (live + archived seamless query!)
+        let _d1 = q(mut &s, "create table devices (id int primary key, label text not null)")
+        let _di = q(mut &s, "insert into devices values (1, 'dev1'), (2, 'dev2'), (3, 'dev3')")
+        let _m = q(mut &s, "create table metrics (id int primary key, device int not null, val int not null)")
+        let _mi = q(mut &s, "insert into metrics select g, ((g - 1) % 3) + 1, g * 5 from generate_series(1, 30) g")
+        let _aj = q(mut &s, "archive table metrics where id <= 15 to 'jan.parquet' with (delete = true)")
+        let unionRes = q(mut &s, "select device, count(*), sum(val) from (select device, val from metrics union all select device, val from read_parquet('jan.parquet')) u group by device order by device")
+        // Wait: device 1 has ids 1,4,7,10,13,16,19,22,25,28 -> sum = 155 -> *5 = 775; let's compute exact from query on unarchived check? No, print actual!
+        println("live plus archive union: " + unionRes)
+
+        let joinRows = q(mut &s, "select p.id, d.label from read_parquet('jan.parquet') p join devices d on d.id = p.device order by p.id limit 10")
+        let jrs = s.exec("select p.id, d.label from read_parquet('jan.parquet') p join devices d on d.id = p.device order by p.id limit 10").unwrap()
+        let jr = &jrs[len(jrs) - 1].rows
+        let jFirst = lexdb_sql.text(&jr[0][0]) + "|" + lexdb_sql.text(&jr[0][1])
+        let jLast = lexdb_sql.text(&jr[len(jr) - 1][0]) + "|" + lexdb_sql.text(&jr[len(jr) - 1][1])
+        println("archive join: rows " + len(jr).toStr() + "; first " + jFirst + "; last " + jLast)
+
+        // Test 5: Multi-file read_parquet with schema evolution (feb.parquet adds column extra)
+        let _e1 = q(mut &s, "create table ev (id int primary key, name text)")
+        let _ei1 = q(mut &s, "insert into ev values (1, 'a'), (2, 'b'), (3, 'c')")
+        let _ea1 = q(mut &s, "archive table ev to 'ev1.parquet' with (delete = true)")
+        let _e2 = q(mut &s, "alter table ev add column extra int")
+        let _ei2 = q(mut &s, "insert into ev values (4, 'd', 400), (5, 'e', 500), (6, 'f', 600)")
+        let _ea2 = q(mut &s, "archive table ev to 'ev2.parquet'")
+        let mfCount = q(mut &s, "select count(*) from read_parquet('ev2.parquet', 'ev1.parquet')")
+        let mfSum = q(mut &s, "select sum(id) * 100 from read_parquet('ev2.parquet', 'ev1.parquet')")
+        let mfRows = s.exec("select id, name, extra from read_parquet('ev2.parquet', 'ev1.parquet') order by id").unwrap()
+        let mfr = &mfRows[len(mfRows) - 1].rows
+        let mfFirst = lexdb_sql.text(&mfr[0][0]) + "|" + lexdb_sql.text(&mfr[0][1]) + "|" + (if lexdb_ops.isNull(&mfr[0][2]) { "NULL" } else { lexdb_sql.text(&mfr[0][2]) })
+        let mfLast = lexdb_sql.text(&mfr[5][0]) + "|" + lexdb_sql.text(&mfr[5][1]) + "|" + (if lexdb_ops.isNull(&mfr[5][2]) { "NULL" } else { lexdb_sql.text(&mfr[5][2]) })
+        println("multifile evolve: rows " + mfCount + "; sum " + mfSum + "; first " + mfFirst + "; last " + mfLast)
+
+        // Test 6: parquet_metadata('rg5.parquet')
+        let mdTotal = rowCount(mut &s, "select * from parquet_metadata('rg5.parquet')")
+        let mdRgs = q(mut &s, "select count(distinct row_group) from parquet_metadata('rg5.parquet')")
+        let mdCodec = q(mut &s, "select min(codec) from parquet_metadata('rg5.parquet')")
+        let mdVals = q(mut &s, "select min(num_values) from parquet_metadata('rg5.parquet') where column_name = 'id'")
+        let mdNulls = q(mut &s, "select sum(null_count) from parquet_metadata('rg5.parquet') where column_name = 'note'")
+        let mdMin = q(mut &s, "select min_value from parquet_metadata('rg5.parquet') where column_name = 'id' and row_group = 0")
+        let mdMax = q(mut &s, "select max_value from parquet_metadata('rg5.parquet') where column_name = 'id' and row_group = 4")
+        let mdComp = q(mut &s, "select min(compressed_bytes) > 0 from parquet_metadata('rg5.parquet')")
+        let mdCompOk = if mdComp == "t" { "true" } else { mdComp }
+        println("parquet metadata: rows " + mdTotal.toStr() + "; rgs " + mdRgs + "; codec " + mdCodec + "; vals " + mdVals + "; nulls " + mdNulls + "; mm " + mdMin + "|" + mdMax + "; comp " + mdCompOk)
+
+        // Test 7: Security confinement
+        let cRel = q(mut &s, "select * from read_parquet('../escape.parquet')")
+        let cAbs = q(mut &s, "select * from read_parquet('/etc/passwd')")
+        let cMeta = q(mut &s, "select * from parquet_metadata('/etc/passwd')")
+        println("confinement: rel " + cRel + "; abs " + cAbs + "; meta " + cMeta)
+
+        return 0
+    })
+
+    let _rm = fs.removeAll(&baseDir)
+}
