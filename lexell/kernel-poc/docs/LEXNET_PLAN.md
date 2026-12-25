@@ -529,7 +529,11 @@ from any core (the same test).
 **A request from another core** that reads or writes a task's memory holds it
 (`callerCopyCr3` in the serving core's peer table) and first looks that the task
 is still there; an address space is freed only when no core holds it. A request
-of a task that has been torn down is dropped.
+of a task that has been torn down is dropped. A receive on a TCP or UDP socket
+that has nothing for it touches nothing and is not held: it is held when
+something has come. On loopback in KVM these holds and looks leave a round trip
+between two cores about 4 % (0.2 us) longer than at `4ce0ec6c`; on one core it
+is unchanged.
 
 **A descriptor closed or given to another socket** while a call waits on it: the
 call ends in `EBADF`, from any core (the same test; Linux would go on waiting on

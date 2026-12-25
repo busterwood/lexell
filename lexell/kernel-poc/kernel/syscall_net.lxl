@@ -2263,36 +2263,36 @@ pub fn parkedSock(core: &tcb.CoreLocal, idx: int): int {
     return if (v & PARKED_ON) == 0 { -1 } else { int((v & ~PARKED_ON) >> 16) }
 }
 
-// Has that socket been closed under it?
-fn isParkedSockClosed(core: &tcb.CoreLocal, idx: int): bool {
-    let s = parkedSock(core, idx)
-    return s >= 0 && core.net.closedUnder(s, u16(core.tcbPtrRo(idx)[0].regs.r11 & 0xffff))
-}
-
 // Does the descriptor of the woken call `idx` (its first argument) still mean the socket
-// it parked on? True for a call that did not park on one.
+// it parked on? True for a call that did not park on one. Every woken call comes through
+// here, so each thing is looked up once.
 pub fn stillOnItsSocket(core: &tcb.CoreLocal, idx: int): bool {
-    let s = parkedSock(core, idx)
-    if s < 0 { return true }
-    if isParkedSockClosed(core, idx) { return false }
+    let t = core.tcbPtrRo(idx)
+    let v = t[0].regs.r11
+    if (v & PARKED_ON) == 0 { return true }
+    let s = int((v & ~PARKED_ON) >> 16)
+    if s >= core.net.sockLoopEnd() { return false }
+    let sp = core.net.sockPtrRo(s)
+    let state = sp[0].state
+    if state == net.SOCK_FREE || sp[0].ackTick != u16(v & 0xffff) || sp[0].isOrphan() { return false }
     // moved to another core with its connection: the descriptor follows it there
-    if core.net.sockPtrRo(s)[0].state == net.SOCK_MIGRATED { return true }
-    let fd = core.tcbPtrRo(idx)[0].regs.rdi
-    let l0 = core.tcbPtrRo(idx)[0].fdTableL0Phys
+    if state == net.SOCK_MIGRATED { return true }
+    let fd = t[0].regs.rdi
+    let l0 = t[0].fdTableL0Phys
+    let pm = arch.PhysMapper.newWithInvpcid(core.hhdmBase, core.hasInvpcid != 0)
     if l0 != 0 && fd < u64(tcb.MAX_FDS) {
-        let pm = arch.PhysMapper.newWithInvpcid(core.hhdmBase, core.hasInvpcid != 0)
         let tw = tcb.readTgidFdTargetAcquire(pm, l0, int(fd))
         return tw != 0 && ring.fdTargetKind(tw) == tcb.FD_SOCKET && ring.fdTargetCore(tw) == core.coreId &&
             int(ring.fdTargetResId(tw)) == s
     }
-    let pm = arch.PhysMapper.newWithInvpcid(core.hhdmBase, core.hasInvpcid != 0)
     let fe = core.getFd(pm, idx, int(fd))
     return fe.kind == tcb.FD_SOCKET && int(fe.targetIdx) == s
 }
 
 // Parks a call that is made again when the socket has what it waits for.
 pub fn parkOnSock(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, sIdx: int, subKind: byte) {
-    armSockTime(core, pm, idx, sIdx, subKind == tcb.REPLAY_NET_SEND)
+    // no socket of this core has a time: nothing to start
+    if core.net.sockTimesPhys != 0 { armSockTime(core, pm, idx, sIdx, subKind == tcb.REPLAY_NET_SEND) }
     noteParkedSock(core, idx, sIdx)
     core.parkReplay(idx, tcb.WAIT_CAT_NET, subKind, u32(sIdx))
 }
@@ -4647,9 +4647,16 @@ pub fn pollMeshDone(core: mut &tcb.CoreLocal, pm: arch.PhysMapper): bool {
     return true
 }
 
-fn isSockTimeUp(core: &tcb.CoreLocal, t: int): bool {
-    let dl = sockDeadline(core, t)
-    return dl != 0 && arch.loadAcquireU64(&core.ticks) >= dl
+// What ends the wait of the parked call `t` whatever has arrived: 1 its time is up, 2 its
+// socket has been closed under it, 0 neither. Asked for every waiting call at every pass,
+// so the task and the socket are each looked up once.
+fn parkedEnd(core: &tcb.CoreLocal, t: int): int {
+    let task = core.tcbPtrRo(t)
+    let rcx = task[0].regs.rcx
+    if (rcx & PARKED_UNTIL) != 0 && arch.loadAcquireU64(&core.ticks) >= (rcx & ~PARKED_UNTIL) { return 1 }
+    let v = task[0].regs.r11
+    if (v & PARKED_ON) == 0 { return 0 }
+    return if core.net.closedUnder(int((v & ~PARKED_ON) >> 16), u16(v & 0xffff)) { 2 } else { 0 }
 }
 
 pub fn pollNetwork(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
@@ -4715,6 +4722,10 @@ pub fn pollNetwork(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
         }
     }
     if !core.hasWaiters(tcb.WAIT_CAT_NET) { return }
+    // Only a time set on a socket, or a socket made since the last look (which may sit
+    // where a call's socket was), can end a wait that what has arrived does not.
+    let look = core.net.sockTimesPhys != 0 || core.net.scannedGen != core.net.sockNextGen
+    core.net.scannedGen = core.net.sockNextGen
     var nextT = core.nextWaitingSlot(0)
     while nextT >= 0 {
         let t = nextT
@@ -4729,7 +4740,8 @@ pub fn pollNetwork(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
         }
         match core.tcbPtr(t)[0].cont {
             tcb.SyscallCont.WaitNetConnect(sockIdx) {
-                if isParkedSockClosed(core, t) {
+                let end = parkedEnd(core, t)       // (connects are few: always)
+                if end == 2 {
                     core.wakeTask(t, ~u64(8)) // -EBADF
                     continue
                 }
@@ -4738,16 +4750,17 @@ pub fn pollNetwork(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
                     core.wakeTask(t, u64(0))
                 } else if s.state == net.SOCK_CLOSED || s.state == net.SOCK_FREE {
                     core.wakeTask(t, if core.net.isSockStale(pm, int(sockIdx)) { ~u64(103) } else { ~u64(110) })
-                } else if isSockTimeUp(core, t) {
+                } else if end == 1 {
                     core.wakeTask(t, ~u64(114)) // -EINPROGRESS: the connection goes on
                 }
             }
             tcb.SyscallCont.WaitReplay(cat, subKind, objId) {
                 if cat == byte(tcb.WAIT_CAT_NET) {
                     let sIdx = int(objId)
-                    if isSockTimeUp(core, t) {
+                    let end = if look { parkedEnd(core, t) } else { 0 }
+                    if end == 1 {
                         core.wakeTask(t, ~u64(10)) // -EAGAIN
-                    } else if isParkedSockClosed(core, t) {
+                    } else if end == 2 {
                         core.wakeReplay(t)          // to EBADF
                     } else if subKind == tcb.REPLAY_NET_ACCEPT {
                         if core.net.findReadyChild(sIdx) >= 0 || core.net.sockPtrRo(sIdx)[0].state != net.SOCK_LISTEN {

@@ -358,6 +358,17 @@ static void give_to_pair(void) {
     /* a send that waits has room to be woken for */
     if (drain_fd >= 0) while (recv(drain_fd, big, sizeof big, MSG_DONTWAIT) > 0) { }
 }
+/* The number is closed and, before anything looks at the waiting call, more datagram sockets
+ * are made than a core has free places for, so that one takes the closed one's. Nothing
+ * arrives for any of them. */
+#define MANY 600
+static int many[MANY];
+static void new_datagrams(void) {
+    usleep(100000);
+    close(victim);
+    for (int i = 0; i < MANY; i++) many[i] = socket(AF_INET, SOCK_DGRAM, 0);
+    if (many[MANY - 1] < 0) printf("SETUP sockets errno=%d\n", errno);
+}
 /* a listener with a connection waiting takes it */
 static void give_to_listener(void) {
     usleep(100000);
@@ -439,6 +450,15 @@ static void reused(void) {
     close(p[1]);
     victim = listener(&port);
     MEANWHILE("accept-fd-closed", close_it, 1, EBADF, accept(victim, NULL, NULL));
+
+    for (int same = 1; same >= 0; same--) {
+        struct sockaddr_in any = { .sin_family = AF_INET };
+        victim = socket(AF_INET, SOCK_DGRAM, 0);
+        if (bind(victim, (void *)&any, sizeof any)) printf("SETUP udp bind errno=%d\n", errno);
+        MEANWHILE(same ? "udp-socket-reused-at-once" : "udp-socket-reused-at-once-elsewhere", new_datagrams, same, EBADF,
+                  recv(victim, b, sizeof b, 0));
+        for (int i = 0; i < MANY; i++) close(many[i]);
+    }
 
     tcp_pair(p); victim = p[0]; fresh_peer = p[1];
     MEANWHILE("read-fd-given-back", give_back, 1, 0, read(victim, b, sizeof b));

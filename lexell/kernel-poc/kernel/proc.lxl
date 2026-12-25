@@ -1884,6 +1884,30 @@ fn usesCallerMemory(op: u16): bool {
         op == ring.FD_OP_EPOLL_WAIT || op == ring.FD_OP_SYNC_SYSCALL || op == ring.FD_OP_SET_VIP
 }
 
+// Is this a request to receive on a TCP or UDP socket of this core that has nothing for it?
+// Serving it then takes nothing and touches none of the caller's memory, so it need not be
+// held: it only waits.
+fn hasNothingToReceive(core: &tcb.CoreLocal, op: u16, sIdx: int, arg3: u64, arg2: u64, lenOrFlags: u32): bool {
+    let count = if op == ring.FD_OP_RECVFROM { u64(lenOrFlags & 0x3fff_ffff) }
+        else if op == ring.FD_OP_READ && (arg3 & 1) != 0 { arg2 }
+        else { u64(0) }
+    if count == 0 || sIdx < 0 || sIdx >= core.net.sockLoopEnd() { return false }
+    let kind = core.net.sockPtrRo(sIdx)[0].sockKind
+    return (kind == net.SOCK_KIND_TCP || kind == net.SOCK_KIND_UDP) && !core.net.hasRxOrEof(sIdx)
+}
+
+// Would an attempt at this waiter do nothing at all? Not if its socket has been closed or
+// has moved, its time is up, or its caller is gone.
+fn isStillIdle(core: &tcb.CoreLocal, w: tcb.ProxyWaiter, now: u64): bool {
+    let sIdx = int(w.fdOrResId)
+    if (w.deadlineTick != 0 && now >= w.deadlineTick) ||
+       !hasNothingToReceive(core, u16(w.fdOp), sIdx, w.arg3, w.arg2, w.lenOrFlags) {
+        return false
+    }
+    // (hasRxOrEof says nothing has come for a socket that has moved to another core)
+    return !isSockMigratedOrFree(core, sIdx) && !core.net.closedUnder(sIdx, w.sockGen) && callerStillWaits(core, w)
+}
+
 fn tryRunProxyWaiter(
     core: mut &tcb.CoreLocal,
     txPeer: mut &ring.SpscRing,
@@ -2071,10 +2095,14 @@ pub fn serviceProxyWaiters(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing,
     for i in 0..64 {
         if pw[i].used != 0 {
             let entry = pw[i]
-            let away = entry.cr3 != 0 && entry.senderCore != core.coreId
-            if away { holdCallerMemory(core, entry.cr3) } // the check is callerStillWaits
-            let done = tryRunProxyWaiter(core, txPeer, pm, entry, now)
-            if away { releaseCallerMemory(core) }
+            // Most passes find nothing for most waiters: those cost no hold.
+            var done = false
+            if !isStillIdle(core, entry, now) {
+                let away = entry.cr3 != 0 && entry.senderCore != core.coreId
+                if away { holdCallerMemory(core, entry.cr3) } // the check is callerStillWaits
+                done = tryRunProxyWaiter(core, txPeer, pm, entry, now)
+                if away { releaseCallerMemory(core) }
+            }
             if done {
                 pw[i].used = 0
                 if core.proxyWaiterCount > 0 { core.proxyWaiterCount -= 1 }
@@ -4109,6 +4137,7 @@ fn handleFdProxySetVip(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm:
 fn holdRequestCaller(core: mut &tcb.CoreLocal, msg: &ring.KernelMsg): bool {
     let cmd = msg.decodeFdProxyReq()
     if cmd.cr3 == 0 || msg.senderCore == core.coreId || core.dynArenaBase == 0 || !usesCallerMemory(cmd.fdOp) { return true }
+    if hasNothingToReceive(core, cmd.fdOp, int(cmd.fdOrResId), cmd.arg3, cmd.arg2, cmd.lenOrFlags) { return true }
     holdCallerMemory(core, cmd.cr3)
     if core.remoteCoreRo(int(msg.senderCore))[0].isProxySender(int(cmd.callerSlot), cmd.seq, cmd.cr3) { return true }
     releaseCallerMemory(core)
