@@ -10,7 +10,11 @@ cluster (scripts/lexplex-dev), from the host:
   - `lexctl remove` takes a service away for good, also from a node that was off;
   - a revoked team's service is not started when its node restarts;
   - a program in a service lowers its class and comes back, never above what it was
-    deployed with; no class named is interactive."""
+    deployed with; no class named is interactive;
+  - a program of a service has descriptors 0, 1 and 2 and nothing else of the daemon's,
+    also restarted or started by `lexctl exec`, which says when it fails;
+  - a team's users are its own: a grant that would share them with another team or with
+    the system is refused."""
 from __future__ import annotations
 
 from importlib.machinery import SourceFileLoader
@@ -351,9 +355,6 @@ def class_ceiling(c: Cluster) -> None:
                      str(TESTS.parent / "userspace" / "gate64_class.c"), "-o", str(c.d / "gate64_class")])
     lowest = class_team(c, "low", 3, "max_qos: batch\n")
     crit = class_team(c, "crit", 4, "max_qos: critical\n")
-    high = class_team(c, "high", 5, "max_qos: latency-sla\nuid_base: 70000\n")
-    # Its first service has the user of dev/batch, the second service of team dev.
-    twin = class_team(c, "twin", 7, "max_qos: latency-sla\nuid_base: 20001\n")
     bad: list[str] = []
 
     out = c.dev("ctl", "up", "-f", str(class_yaml(c, "fast", "dev", 2, 18100, "latency-sla", "")))
@@ -364,8 +365,7 @@ def class_ceiling(c: Cluster) -> None:
     # Not all on one node: each takes one of a core's few pipes for its log.
     for name, team, args, node, qos, ceiling in (
             ("batch", "dev", ["ctl"], 1, "batch", 3), ("plain", "dev", ["ctl"], 0, "", 2),
-            ("slow", "low", lowest, 0, "", 3), ("zero", "crit", crit, 0, "critical", 1),
-            ("twin", "twin", twin, 1, "interactive", 2)):
+            ("slow", "low", lowest, 0, "", 3), ("zero", "crit", crit, 0, "critical", 1)):
         at = 18101 + len(reports)
         out = c.dev(*args, "up", "-f", str(class_yaml(c, name, team, node, at, qos, urgent if team == "dev" else "")), ok=False)
         if "deployed service=" not in out:
@@ -386,6 +386,13 @@ def class_ceiling(c: Cluster) -> None:
         "name": "opid", "manifestHash": image, "targetNode": 0, "serviceId": 500, "qosClass": 3,
         "vipPort": 8080, "vipIp": "auto", "targetPort": 18120, "rootfs": True, "arg1": "18120"}))
     reports["opid"] = (class_report(lambda: c.as_operator("logs", "opid")), 3, True)
+
+    # A service with the user of dev/batch: it still reaches no process of that service.
+    operator_ctl(c, "deploy", json.dumps({
+        "name": "twin", "manifestHash": image, "targetNode": 1, "serviceId": 502, "qosClass": 2,
+        "uid": reports["batch"][0]["uid"], "gid": reports["batch"][0]["uid"], "isolationFlags": 7,
+        "vipPort": 8080, "vipIp": "auto", "targetPort": 18124, "rootfs": True, "arg1": "18124"}))
+    reports["twin"] = (class_report(lambda: c.as_operator("logs", "twin")), 2, True)
 
     # A user the kernel does not take: the program is not started unconfined, as root.
     operator_ctl(c, "deploy", json.dumps({
@@ -419,19 +426,116 @@ def class_ceiling(c: Cluster) -> None:
     if "WLM_CLASS_PASS" not in r.stdout:
         bad.append(f"a native-ring claim: {r.stdout}{r.stderr}")
 
-    out = c.dev(*high, "up", "-f", str(class_yaml(c, "root", "high", 1, 18121, "", "")), ok=False)
-    time.sleep(1)
-    ran = c.dev(*high, "logs", "root", ok=False)
-    if "UID_OUT_OF_RANGE" not in out or "R uid=0" in ran:
-        bad.append(f"a team whose users do not fit: {out.strip()}\n{ran[-600:]}")
     if bad:
         print("\n".join(bad), flush=True)
         raise RuntimeError(f"{len(bad)} services did not keep to their class")
 
 
+def fds_yaml(c: Cluster, name: str, team: str, port: int, args: str, binary: bool = False) -> Path:
+    root = c.d / "rootfs" / "fds"
+    if not root.exists():
+        (root / "bin").mkdir(parents=True)
+        (root / "tmp").mkdir()
+        shutil.copy2(c.d / "gate64_fds", root / "bin" / "app")
+    y = c.d / f"{name}.yaml"
+    y.write_text((f"team: {team}\n" if team else "") + f"service: {name}\n"
+                 + (f"binary: {c.d / 'gate64_fds'}\n" if binary else f"rootfs: {root}\nentry: /bin/app\n")
+                 + f"target_node: 2\nport: 8080\ntarget_port: {port}\nmemory: 16M\nexpose_ingress: true\n"
+                 + f"args: [{args}]\n")
+    return y
+
+
+def descriptors(c: Cluster) -> None:
+    e2e.run_checked([e2e.MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", "-Werror",
+                     str(TESTS.parent / "userspace" / "gate64_fds.c"), "-o", str(c.d / "gate64_fds")])
+    # What the daemon starts with a program's descriptor 0..2, and nothing of its own: the
+    # read end of another service's log pipe was among what it used to leave open.
+    other = class_team(c, "noisy", 9, "allowed_ingress_ports: [8080]\n")
+    c.dev(*other, "up", "-f", str(fds_yaml(c, "noisy", "noisy", 18130, '"18130", "talk"')))
+    bad: list[str] = []
+    # 2: no such file in the service's root; 13: the daemon's root, and not the service's to read.
+    want = lambda db: {"fds": 3, "fdmax": 2, "null0": 1, "db": db}
+    server = lambda db: want(db) | {"closed": 3, "closedmax": 2, "kept": 1, "done": 1}
+
+    def check(who: str, said: str, wanted: dict[str, int]) -> None:
+        got = {k: int(v) for k, v in re.findall(r"R (\w+)=(-?\d+)", said)}
+        wrong = {k: (got.get(k), v) for k, v in wanted.items() if got.get(k) != v}
+        if wrong or "close_range" in got or "high" in got:
+            bad.append(f"{who}: got, wanted {wrong}: {said.strip()[-600:]}")
+
+    def logged(logs, times: int) -> str:
+        said = until("the report", 30, lambda: (t := logs()).count("R done=1") >= times and t)
+        return said[said.rindex("R fds="):]
+
+    team_logs = lambda: c.dev("ctl", "logs", "fdsteam")
+    c.dev("ctl", "up", "-f", str(fds_yaml(c, "fdsteam", "dev", 18131, '"18131"')))
+    check("a team service", logged(team_logs, 1), server(2))
+    c.as_operator("up", "-f", str(fds_yaml(c, "fdsop", "", 18132, '"18132"')))
+    check("an operator service", logged(lambda: c.as_operator("logs", "fdsop"), 1), server(2))
+    c.dev("ctl", "up", "-f", str(fds_yaml(c, "bare", "dev", 18133, '"18133"', binary=True)))
+    check("a service with no root file system", logged(lambda: c.dev("ctl", "logs", "bare"), 1), server(13))
+
+    for n in range(2, 7):
+        until("fdsteam answers", 30, lambda: answers(c, "fdsteam"))
+        c.get("fdsteam", "exit")
+        check(f"a service started {n} times", logged(team_logs, n), server(2))
+    for n in range(20):
+        check(f"lexctl exec, run {n}", c.dev("ctl", "exec", "fdsteam", "--", "/bin/app", "one"), want(2))
+
+    for name, command, why in (("fdsteam", ["/bin/missing"], "cannot run"), ("fdsteam", ["/bin/app", "die"], "137"),
+                               ("nosuch", ["/bin/app", "one"], "404")):
+        try:
+            bad.append(f"lexctl exec {name} {command} succeeded: {c.dev('ctl', 'exec', name, '--', *command)}")
+        except RuntimeError as exc:
+            if why not in str(exc):
+                bad.append(f"lexctl exec {name} {command}: {why} not in {exc}")
+
+    # The daemon after all those starts: it takes a deploy, which is a Raft commit, and the
+    # first service's log still arrives, with nothing missing.
+    lines = lambda: [int(n) for n in re.findall(r"R line=(\d+)", c.dev(*other, "logs", "noisy"))]
+    before = lines()
+    deploy(c, "after", 2, 1, 18134)
+    after = until("more of noisy's log", 20, lambda: (t := lines()) and before and t[-1] > before[-1] + 5 and t)
+    if after != list(range(after[0], after[-1] + 1)):
+        bad.append(f"noisy's log has holes: {after[:5]} .. {after[-20:]}")
+    if bad:
+        print("\n".join(bad), flush=True)
+        raise RuntimeError(f"{len(bad)} checks of what a service is started with failed")
+
+
+def uid_ranges(c: Cluster) -> None:
+    bad: list[str] = []
+
+    def refused(name: str, team_id: int, lines: str, why: str) -> None:
+        try:
+            class_team(c, name, team_id, lines)
+            bad.append(f"team {name} granted with {lines!r}")
+        except RuntimeError as exc:
+            said = str(exc)
+            if why not in said or f"team {name}" not in said or "explicit uid_base" not in said:
+                bad.append(f"team {name}: {said}")
+
+    refused("high", 5, "uid_base: 70000\n", "not in 1000..64536")
+    refused("sys", 10, "uid_base: 999\n", "not in 1000..64536")
+    refused("zeroth", 11, "uid_base: 0\n", "not in 1000..64536")
+    refused("late47", 47, "", "uid_base 66000 is not in")     # the default of a high team id
+    refused("twin", 7, "uid_base: 20001\n", "shares users with team dev")
+    refused("below", 12, "uid_base: 19001\n", "shares users with team dev")
+    class_team(c, "edge", 12, "uid_base: 19000\n")             # the thousand next to dev's
+    # A renewal keeps the team's users.
+    c.dev("ctl", "admin", "grant", "issue", "-f", str(c.d / "edge" / "grant.yaml"))
+    c.dev("ctl", "admin", "grant", "revoke", "edge")
+    # A revoked team's files stay its own, unless a new team takes over its id.
+    refused("next", 13, "uid_base: 19000\n", "shares users with team edge")
+    class_team(c, "heir", 12, "uid_base: 19000\n")
+    if bad:
+        print("\n".join(bad), flush=True)
+        raise RuntimeError(f"{len(bad)} grants were not decided as they should be")
+
+
 # revoked_team is last: it leaves team qa revoked.
 SECTIONS = [lost_spawn_call, node_restart, crash_and_exit, down_replica, port_takeover, rollback, remove,
-            class_ceiling, revoked_team]
+            class_ceiling, descriptors, uid_ranges, revoked_team]
 
 
 def main(only: list[str] | None = None) -> int:

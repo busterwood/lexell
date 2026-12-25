@@ -144,11 +144,32 @@ A service runs in one of four classes: `critical` (the system's), `latency-sla` 
 - **A team is never `critical`.** A grant with `max_qos: critical` counts as `latency-sla`, as
   does an operator's `qos: critical`.
 - A service reaches no other service's priority, as it reaches none of its signals.
-- A team's users must fit below 65536: with `uid_base` too high a deploy is refused with
-  `UID_OUT_OF_RANGE`. `lexctl`'s default `uid_base`, `20000 + (team_id - 1) * 1000`, is too
-  high from `team_id` 47 on, so name one.
 
 `/proc/<pid>/enclave` shows the class (`qos`) and, in a service, the ceiling (`ceiling`).
+
+### A team's users
+
+A team's programs run as `uid_base + 1` to `uid_base + 999`. A new grant is refused if that
+thousand is not within 1000..65535 (`uid_base` 1000 to 64536) or meets another team's: two
+teams with one user would reach each other's files and processes. A revoked team keeps its
+users, since its files remain, unless the new team takes over its `team_id`. Renewing a grant
+with the `uid_base` the team has is not refused for another team's sake. Grants already stored
+stay as they are. `lexctl`'s default, `20000 + (team_id - 1) * 1000`, is too high from
+`team_id` 46 on, so name a `uid_base` for those teams.
+
+### What a program starts with
+
+- Descriptor 0 is `/dev/null`, 1 and 2 are the service's log, and nothing else is open. This
+  holds after a restart and for `lexctl exec`.
+- A core has 16 pipes, and each service's log takes one. When none is left, a new service
+  writes its output to the node's console, has no log, and `lexctl exec` fails with
+  `pipe failed`.
+- A service deployed with `binary:` runs in the node's root file system, as its own user. The
+  cluster's database (`db_dir`) is root only. Other files of the node that are readable to
+  all, the images of other services among them, it can read: use a root file system
+  (`rootfs:`) for a team's service.
+- `lexctl exec` exits with the program's status, 128 plus the signal if one ended it, and 1
+  with the reason on stderr if the program could not be started.
 
 ---
 
