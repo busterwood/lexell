@@ -876,6 +876,19 @@ static void marks_poll(const char *what, int waits, long ns) {
     char c;
     while (recv(marks_ready[0], &c, 1, MSG_DONTWAIT) == 1) { }
 }
+/* and when the time runs out while the parts are being looked through */
+static void marks_time_out(const char *what) {
+    int bad_ = 0;
+    for (int k = 0; k < 400; k++) {
+        for (int i = 0; i < MARKS; i++) marks[i] = (struct pollfd){ marks_idle[0], POLLIN, 0x7fff };
+        struct timespec limit = { 0, (k % 40) * 50000 + 1 };
+        long r = ppoll(marks, MARKS, &limit, NULL);
+        int marked = 0;
+        for (int i = 0; i < MARKS; i++) marked += marks[i].revents != 0;
+        bad_ += r != marked;
+    }
+    report(what, 0, bad_);
+}
 static void marks_cases(void) {
     char name[64];
     const char *who = cpu() == main_cpu ? "own" : "far";
@@ -885,6 +898,8 @@ static void marks_cases(void) {
     M("timed-out", 1, 50000000);
     M("at-once", 0, 0);
 #undef M
+    snprintf(name, sizeof name, "poll-marks-%s-timing-out", who);
+    marks_time_out(name);
 }
 static void poll_marks(void) {
     marks_make();
