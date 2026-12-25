@@ -5,6 +5,7 @@ import "./tcb"
 import "./ring"
 import "./net"
 import "./netpol"
+import "./netrecheck"
 import "./vippub"
 import "./meshring"
 import "./uaccess"
@@ -1815,7 +1816,7 @@ fn bindInet(
         let named = core.net.setSockLw(mut &core.pool, pm, sIdx, net.SockLw{
             lwEnabled: 1, lwStale: 0, lwQos: qos, ownerTcb: lwOwner,
             lwEnclaveId: 0, logicalPort: port, lwServiceId: sctx.serviceId, lwGen: sctx.serviceGen, logicalIp: sctx.virtualIp,
-            netNs: callerNs, ownerSvcSlot: sctx.svcSlot, padLw: 0, padLw2: 0
+            netNs: callerNs, ownerSvcSlot: sctx.svcSlot, polWord: 0, polKind: 0
         })
         if !named { return ~u64(11) } // -ENOMEM
         core.net.sockPtr(sIdx)[0].localIp   = u32(0)
@@ -2101,7 +2102,7 @@ fn setDstLw(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: int, dst: &netp
     return core.net.setSockLw(mut &core.pool, pm, sIdx, net.SockLw{
         lwEnabled: 1, lwStale: 0, lwQos: dst.qosClass, ownerTcb: ownerTcb,
         lwEnclaveId: u16(dst.enclaveId), logicalPort: dst.vipPort, lwServiceId: dst.serviceId, lwGen: dst.generation, logicalIp: dst.vipIp,
-        netNs: callerNs, ownerSvcSlot: ownerSvcSlot, padLw: 0, padLw2: 0
+        netNs: callerNs, ownerSvcSlot: ownerSvcSlot, polWord: 0, polKind: 0
     })
 }
 
@@ -2272,6 +2273,7 @@ fn connectInet(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: int, who: ne
         netpol.NetVerdict.Allow(d) { dst = d }
     }
     if !setDstLw(core, pm, sIdx, &dst, lwOwner, callerNs, who.svcSlot) { return -12 } // -ENOMEM
+    if who.tenant { core.net.setSockPolicy(pm, sIdx, net.POL_MADE, who.teamId) }
     let targetNs = loopbackTargetNs(&dst, callerNs)
     // An IPv6 socket speaks IPv4 to a v4-mapped address.
     let wire6 = dst.isV6 && !dst.ip6.isV4Mapped()
@@ -3033,6 +3035,56 @@ pub fn sysGetsockopt(
     )
 }
 
+// Looks at up to 64 sockets for connections that the tables now forbid, and ends those.
+// Called once a tick while a pass is under way.
+pub fn sweepPolicy(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
+    let end = core.net.sockLoopEnd()
+    var i = int(core.net.sweepPos)
+    let stop = if i + 64 < end { i + 64 } else { end }
+    while i < stop {
+        if netrecheck.forbidden(&core.net, pm, i) {
+            if (core.net.sockPtrRo(i)[0].sockFlags & net.SOCK_F_MIGRATING) != 0 {
+                core.net.policyChanged()        // it moves to another core: look again
+            } else {
+                endForbidden(core, pm, i)
+            }
+        }
+        i += 1
+    }
+    if i < end {
+        core.net.sweepPos = u32(i)
+    } else {
+        core.net.sweepPos = 0
+        core.net.sweepState -= 1
+    }
+}
+
+fn wakeSock(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: int) {
+    fdops.notifySocketEpoll(core, pm, sIdx)
+    core.wakeReplayWaiters(tcb.WAIT_CAT_NET, tcb.REPLAY_NET_RECV, u32(sIdx), 0)
+    core.wakeReplayWaiters(tcb.WAIT_CAT_NET, tcb.REPLAY_NET_SEND, u32(sIdx), 0)
+}
+
+fn endForbidden(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: int) {
+    let ro = core.net.sockPtrRo(sIdx)[0]
+    if !ro.isLoopback {
+        core.net.resetForbiddenWire(mut &core.pool, pm, sIdx)
+        wakeSock(core, pm, sIdx)
+        return
+    }
+    // The other end too: here if it is on this core, else by what shutdown sends it.
+    let p = int(ro.peerSock)
+    if ro.peerCore == byte(0xff) && ro.peerSock != net.SOCK_NONE && p < core.net.sockLoopEnd() {
+        if core.net.sockPtrRo(p)[0].state != net.SOCK_FREE && core.net.sockPtrRo(p)[0].peerSock == u16(sIdx) {
+            core.net.markForbidden(mut &core.pool, pm, p)
+            wakeSock(core, pm, p)
+        }
+    }
+    if ro.state != net.SOCK_CLOSED { let _ = shutdownBoth(core, pm, sIdx, true) }
+    core.net.markForbidden(mut &core.pool, pm, sIdx)
+    wakeSock(core, pm, sIdx)
+}
+
 pub fn sockShutdownCore(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: int, how: u64): u64 {
     if sIdx < 0 || sIdx >= core.net.sockLoopEnd() { return ~u64(8) }
     if how > 2 { return ~u64(21) } // -EINVAL
@@ -3072,6 +3124,12 @@ pub fn sockShutdownCore(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: int
         fdops.notifySocketEpoll(core, pm, sIdx)
         return 0
     }
+    return shutdownBoth(core, pm, sIdx, false)
+}
+
+// SHUT_RDWR. `reset`: a loopback peer on another core is told to end with ECONNRESET.
+fn shutdownBoth(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: int, reset: bool): u64 {
+    let ro = core.net.sockPtrRo(sIdx)[0]
     // SHUT_RDWR (how == 2)
     core.net.sockPtr(sIdx)[0].sockFlags |= net.SOCK_F_SHUT_WR
     if (ro.sockKind == net.SOCK_KIND_UNIX || ro.isLoopback) && ro.peerCore != byte(0xff) && ro.peerSock != net.SOCK_NONE {
@@ -3095,6 +3153,7 @@ pub fn sockShutdownCore(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: int
                 core.net.sockPtr(sIdx)[0].zcPhys    = u64(0)
             }
             fp[0] = byte(0)
+            if reset { fp[1] = byte(2) }
             ring.putU16LE(mut &fp, 2, ro.peerSock)
             ring.putU16LE(mut &fp, 4, ro.zcLen)
             if defRx != 0 && isForeignRx { fp[6] = rxOrigCore + 1 }
@@ -3950,13 +4009,13 @@ fn socketReadTcpNoPark(
             let sp = core.net.sockPtrRo(sockIdx)
             rxBufPhys = sp[0].rxBufPhys
             isLb = sp[0].isLoopback
-            if sp[0].sockKind == net.SOCK_KIND_TCP && rxBufPhys != 0 {
+            // Not a closed one: tcpRead knows whether it ended or was reset.
+            if sp[0].sockKind == net.SOCK_KIND_TCP && rxBufPhys != 0 && sp[0].state != net.SOCK_CLOSED {
                 useFast = true
                 rxHead = sp[0].rxHead
                 rxTail = sp[0].rxTail
                 let st = sp[0].state
-                eofFast = sp[0].peerFin || st == net.SOCK_CLOSE_WAIT ||
-                    st == net.SOCK_CLOSED || st == net.SOCK_FREE
+                eofFast = sp[0].peerFin || st == net.SOCK_CLOSE_WAIT || st == net.SOCK_FREE
             }
         }
         if useFast {
@@ -4846,6 +4905,7 @@ pub fn pollNetwork(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
         if core.net.activeCount > 0 && core.net.tick != core.net.lastRetransTick {
             core.net.lastRetransTick = core.net.tick
             core.net.tickRetransmit(mut &core.pool, pm)
+            if core.net.sweepState != 0 { sweepPolicy(core, pm) }
         }
     }
     if !core.hasWaiters(tcb.WAIT_CAT_NET) { return }

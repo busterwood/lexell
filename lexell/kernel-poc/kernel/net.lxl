@@ -261,9 +261,12 @@ pub type SockLw = extern value record {
     pub logicalIp: u32
     pub netNs: u32          // 0 = system/host; non-zero = private loopback namespace for SVC_ISO_NET
     pub ownerSvcSlot: u16   // reserved for S5 dense service slot
-    pub padLw: u16
-    pub padLw2: u32
+    pub polWord: u16        // POL_MADE: the owner's team; POL_FROM_NODE: the caller's slot word
+    pub polKind: u32        // which of netrecheck's questions fits the connection; 0: neither
 }
+
+pub const POL_MADE: u32      = 1   // by a tenant's connect
+pub const POL_FROM_NODE: u32 = 2   // accepted from a service on another node
 
 pub type TcpSocket = value record {
     pub state: byte
@@ -842,6 +845,8 @@ pub type CoreNet = value record {
     pub sockTimesPhys: u64    // sockTimes(); 0 until a socket has a time set
     pub lwNamedOnly: bool     // lexplex has said there are other nodes: see lwClearFrom
     pub scannedGen: u16       // sockNextGen when the parked calls were last looked over
+    pub sweepPos: u32         // netrecheck: the next socket to ask about
+    pub sweepState: byte      // 0: none; 1: a pass under way; 2: and another after it
 }
 
 pub fn (net: mut &CoreNet) sockets(): mut &[TcpSocket] {
@@ -1284,6 +1289,8 @@ pub fn (net: mut &CoreNet) initOnBsp(
     net.vipTablePhys      = 0
     net.extPhys           = 0
     net.lwNamedOnly       = false
+    net.sweepPos          = 0
+    net.sweepState        = 0
     net.sockLwPhys        = 0
     net.sockTimesPhys     = 0
     net.hhdmBase          = hhdmBase
@@ -2066,7 +2073,7 @@ fn (net: mut &CoreNet) freeSocketSlot(
 pub fn emptyLw(): SockLw {
     return SockLw{
         lwEnabled: 0, lwStale: 0, lwQos: 0, ownerTcb: 0, lwEnclaveId: 0, logicalPort: 0,
-        lwServiceId: 0, lwGen: 0, logicalIp: 0, netNs: 0, ownerSvcSlot: 0, padLw: 0, padLw2: 0
+        lwServiceId: 0, lwGen: 0, logicalIp: 0, netNs: 0, ownerSvcSlot: 0, polWord: 0, polKind: 0
     }
 }
 
@@ -2184,8 +2191,18 @@ pub fn (net: &CoreNet) clearSockLwProto(pm: arch.PhysMapper, sIdx: int) {
     sl[sIdx & 127] = SockLw{
         lwEnabled: 0, lwStale: 0, lwQos: 0, ownerTcb: 0, lwEnclaveId: 0, logicalPort: 0,
         lwServiceId: 0, lwGen: 0, logicalIp: 0, netNs: cur.netNs, ownerSvcSlot: cur.ownerSvcSlot,
-        padLw: 0, padLw2: 0
+        polWord: 0, polKind: 0
     }
+}
+
+pub fn (net: &CoreNet) setSockPolicy(pm: arch.PhysMapper, sIdx: int, kind: u32, word: u16) {
+    var lw = net.getSockLw(pm, sIdx)
+    if net.sockLwPhys == 0 || sIdx < 0 || sIdx >= net.sockLoopEnd() { return }
+    let dir = pm.sliceMut[u64](net.sockLwPhys, 512)
+    if dir[sIdx >> 7] == 0 { return }           // none of its fields is set: no tenant's
+    lw.polKind = kind
+    lw.polWord = word
+    pm.sliceMut[SockLw](dir[sIdx >> 7], SOCK_LW_PER_CHUNK)[sIdx & 127] = lw
 }
 
 pub fn (net: &CoreNet) clearSockLw(pm: arch.PhysMapper, sIdx: int) {
@@ -2259,6 +2276,58 @@ fn (net: &CoreNet) ingressAllows(pm: arch.PhysMapper, class: u16, dstPort: u16, 
     return extzone.ingressAllows(pm, net.extPhys, dstPort, class)
 }
 
+// The same question of a connection that was accepted: may its peer still be heard?
+pub fn (net: &CoreNet) ingressStillAllows(pm: arch.PhysMapper, sIdx: int, lw: &SockLw): bool {
+    if net.extPhys == 0 { return true }
+    let s = net.sockPtrRo(sIdx)[0]
+    if (s.sockFlags & SOCK_F_IPV6_WIRE) != 0 && net.hasSockExt(sIdx) {
+        let from = net.sockExtPtrRo(sIdx)[0].remoteIp6
+        return net.isLocalIpv6(from) || net.ingressAllows(pm, extzone.classOf6(pm, net.extPhys, ipv6Top(from)), s.localPort, lw)
+    }
+    return s.remoteIp == net.guestIp || net.ingressAllows(pm, extzone.classOf4(pm, net.extPhys, s.remoteIp), s.localPort, lw)
+}
+
+// The tables have changed: the established connections are looked over again.
+pub fn (net: mut &CoreNet) policyChanged() {
+    if net.sweepState == 0 {
+        if net.activeCount == 0 { return }
+        net.sweepPos = 0
+        net.sweepState = 1
+    } else {
+        net.sweepState = 2          // once more when this pass is done
+    }
+}
+
+// Ends a connection that is no longer allowed, on this side: nothing more is delivered
+// or sent, and every call reports ECONNRESET.
+pub fn (net: mut &CoreNet) markForbidden(pool: mut &pmm.FramePool, pm: arch.PhysMapper, sIdx: int) {
+    var lw = net.getSockLw(pm, sIdx)
+    lw.lwStale = 1
+    let _ = net.setSockLw(pool, pm, sIdx, lw)
+    let sp = net.sockPtr(sIdx)
+    sp[0].state         = SOCK_CLOSED
+    sp[0].pendingErr    = byte(104)
+    sp[0].sockFlags    &= ~SOCK_F_SHUT_WR       // or send would say EPIPE
+    sp[0].txTimerActive = false
+    sp[0].zcPending     = false
+    sp[0].peerFin       = true
+    sp[0].rxHead        = sp[0].rxTail
+    net.recordEpollNotify(sIdx)
+}
+
+// The same for a connection on the wire: the peer is told with a reset.
+pub fn (net: mut &CoreNet) resetForbiddenWire(pool: mut &pmm.FramePool, pm: arch.PhysMapper, sIdx: int) {
+    if net.sockPtrRo(sIdx)[0].state != SOCK_CLOSED {
+        var empty: [1]byte = [0; 1]
+        let _ = net.sendTcpSegment(pm, sIdx, TCP_RST | TCP_ACK, &empty[0..0])
+    }
+    if net.sockPtrRo(sIdx)[0].isOrphan() {
+        net.freeSocketSlot(pool, pm, sIdx)
+    } else {
+        net.markForbidden(pool, pm, sIdx)
+    }
+}
+
 // A service with rules hears only from where it may send to.
 fn (net: &CoreNet) udpFromAllowed(pm: arch.PhysMapper, sIdx: int, class: u16, srcPort: u16): bool {
     let slot = net.getSockLw(pm, sIdx).ownerSvcSlot
@@ -2289,7 +2358,7 @@ pub fn indexPolicyRoute(pm: arch.PhysMapper, table: u64, hashSlot: int, serviceI
 }
 
 // A route of this service that has a policy row.
-fn (net: &CoreNet) lookupPolicyRoute(pm: arch.PhysMapper, serviceId: u32, outEntry: mut &VipRouteEntry): bool {
+pub fn (net: &CoreNet) lookupPolicyRoute(pm: arch.PhysMapper, serviceId: u32, outEntry: mut &VipRouteEntry): bool {
     if net.vipTablePhys == 0 { return false }
     let tbl = pm.sliceMut[VipRouteEntry](net.vipTablePhys, VIP_HASH_SLOTS)
     let ix = pm.sliceMut[u16](net.vipTablePhys + POLICY_INDEX_OFFSET, VIP_HASH_SLOTS)
@@ -6459,6 +6528,8 @@ fn (net: mut &CoreNet) handleTcpSyn(
             var childLw = lLw
             childLw.lwQos = qos
             childLw.lwEnclaveId = lwEncId
+            childLw.polKind = POL_FROM_NODE
+            childLw.polWord = lwSrcSlot
             let _ = net.setSockLw(pool, pm, childIdx, childLw)
         } else {
             let _lnSyn4 = net.setSockNetNs(pool, pm, childIdx, lLw.netNs)
