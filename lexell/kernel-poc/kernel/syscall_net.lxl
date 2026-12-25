@@ -1934,7 +1934,7 @@ pub fn proxyWriteRange(
         if k == 0 { va = arg1; n = 128 }
         if k == 1 { va = arg2; n = 4 }
     } else if fdOp == ring.FD_OP_READV {
-        if u64(k) >= arg2 || k >= IOV_MOST { return false }
+        if u64(k) >= arg2 || k >= IOV_SERVED { return false }
         return iovRange(pm, cr3, arg1, k, mut &va, mut &n)
     } else if fdOp == ring.FD_OP_RECVMSG {
         var mh: [56]byte = [0; 56]
@@ -1946,7 +1946,8 @@ pub fn proxyWriteRange(
         if k == 1 && nameVa != 0 { va = nameVa; n = if nameLen > 256 { u64(256) } else { nameLen } }
         if k == 2 { va = ring.getU64LE(&mh, 32); n = if ctrlLen > 4096 { u64(4096) } else { ctrlLen } }
         if k >= 3 {
-            if u64(k - 3) >= ring.getU64LE(&mh, 24) || k - 3 >= IOV_MOST { return false }
+            let iovs = ring.getU64LE(&mh, 24)
+            if iovs > u64(IOV_SERVED) || u64(k - 3) >= iovs { return false }   // more: EINVAL
             return iovRange(pm, cr3, ring.getU64LE(&mh, 16), k - 3, mut &va, mut &n)
         }
     } else {
@@ -1955,7 +1956,8 @@ pub fn proxyWriteRange(
     return true
 }
 
-pub const IOV_MOST: int = 1024
+pub const IOV_MOST: int = 1024  // of a readv on the caller's own core
+pub const IOV_SERVED: int = 64  // of a call that another core answers
 
 fn iovRange(pm: arch.PhysMapper, cr3: u64, iovVa: u64, k: int, va: mut &u64, n: mut &u64): bool {
     var iov: [16]byte = [0; 16]
@@ -1970,19 +1972,42 @@ pub fn epollEventBytes(maxEvents: u64): u64 {
     return (if maxEvents > 43690 { u64(43690) } else { maxEvents }) * 12
 }
 
-// Would the answer to this request, written by this core, need a page made writable that
-// only the address space's own core can give?
+// Would the answer to this request, written by this core now, need a page made writable
+// that only the address space's own core can give? No more than `most` bytes are looked at,
+// what there is to receive, so that the look does not cost more than the copy it goes ahead
+// of, and nothing when there is nothing.
 pub fn answerNeedsOwner(
     core: &tcb.CoreLocal, pm: arch.PhysMapper, cr3: u64, fdOp: u16, lenOrFlags: u32, arg1: u64, arg2: u64, arg3: u64,
-    va: mut &u64, n: mut &u64
+    most: u64, va: mut &u64, n: mut &u64
 ): bool {
-    if !uaccess.isOthersAddressSpace(&core.pool, cr3) { return false }
+    if most == 0 { return false }
+    // With no page taken away since boot, what the caller made writable still is: it did so
+    // for the first 512 KiB of each buffer.
+    if most <= u64(512 * 1024) && core.forkStamp() == 0 { return false }
+    var left = most
     var k = 0
     while proxyWriteRange(pm, cr3, fdOp, lenOrFlags, arg1, arg2, arg3, k, mut &va, mut &n) {
-        if uaccess.needsDemandOrCowPretouch(pm, cr3, va, n) { return true }
+        // what is received fills the buffers in turn; an address or a header is as long as it is
+        let isData = fdOp == ring.FD_OP_READ || fdOp == ring.FD_OP_READV || fdOp == ring.FD_OP_EPOLL_WAIT ||
+                     (fdOp == ring.FD_OP_RECVFROM && k == 0) || (fdOp == ring.FD_OP_RECVMSG && k >= 3)
+        if isData {
+            if n > left { n = left }
+            left -= n
+        }
+        if uaccess.needsDemandOrCowAll(pm, cr3, va, n) { return true }
         k += 1
+        if left == 0 && fdOp == ring.FD_OP_READV { break }
     }
     return false
+}
+
+// The events an epoll_wait would be given now: none with nothing on the ready list.
+pub fn epollAtMost(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, eIdx: int, maxEvents: u64): u64 {
+    if !core.epollValid(eIdx) || !core.epollPtr(pm, eIdx)[0].used || core.epollPtr(pm, eIdx)[0].readyHead < 0 {
+        return 0
+    }
+    let watched = u64(core.epollPtr(pm, eIdx)[0].watchCount)
+    return epollEventBytes(if maxEvents < watched { maxEvents } else { watched })
 }
 
 fn remoteNetCaller(
@@ -6270,8 +6295,12 @@ pub fn checkWaitMuxTask(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, t: int, n
     if !isWaiting { return }
     // A thread on a core that does not own the address space: a fork since the call began
     // leaves the answer nowhere to go until the owner has been asked.
-    let cr3 = core.tcbPtrRo(t)[0].regs.cr3
-    if uaccess.isOthersAddressSpace(&core.pool, cr3) && waitingAnswerNeedsOwner(core, pm, t, cr3) { return }
+    let stamp = core.forkStamp()
+    if stamp != core.tcbPtrRo(t)[0].forkSeen {
+        let cr3 = core.tcbPtrRo(t)[0].regs.cr3
+        if uaccess.isOthersAddressSpace(&core.pool, cr3) && waitingAnswerNeedsOwner(core, pm, t, cr3) { return }
+        core.tcbPtr(t)[0].forkSeen = stamp
+    }
     match core.tcbPtr(t)[0].cont {
         tcb.SyscallCont.WaitPoll(fdsVa, nfds, deadlineTick) {
             let timedOut = (deadlineTick != 0 && now >= deadlineTick)

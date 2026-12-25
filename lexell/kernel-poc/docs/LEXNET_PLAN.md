@@ -547,8 +547,12 @@ has come.
 give it a page of its own. A thread on another core, and a core answering for
 one, ask the owner before writing: at the start of a system call, and again
 while a `poll`, `select`, `epoll_wait` or blocking socket call waits, without
-restarting its time limit. Not covered: a fork in the microseconds in which the
-answer to an already sent file or descriptor request is on its way.
+restarting its time limit. The core that answers looks only at what it is
+about to write (what there is to receive), and a waiting call is looked at only
+after a fork or `MADV_DONTNEED` somewhere since the last look, so that a caller
+cannot hold that core with large buffers. Not covered: a fork in the
+microseconds in which the answer to an already sent file or descriptor request
+is on its way.
 
 **A descriptor closed or given to another socket** while a call waits on it: the
 call ends in `EBADF`, from any core (the same test; Linux would go on waiting on

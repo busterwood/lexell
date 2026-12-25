@@ -1921,6 +1921,43 @@ fn awaitCallerMemory(core: mut &tcb.CoreLocal, cr3: u64): bool {
     return true
 }
 
+// What there is for a request of another core's task to receive now.
+fn answerAtMost(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, fdOp: u16, fdOrResId: u32, lenOrFlags: u32, arg3: u64): u64 {
+    if fdOp == ring.FD_OP_ACCEPT { return 256 }   // an address and its length
+    if fdOp == ring.FD_OP_EPOLL_WAIT {
+        return syscall_net.epollAtMost(core, pm, int(fdOrResId), u64(lenOrFlags & 0x7fff_ffff))
+    }
+    if fdOp == ring.FD_OP_RECVFROM || fdOp == ring.FD_OP_RECVMSG || (arg3 & 1) != 0 {
+        return core.net.receiveAtMost(int(fdOrResId))
+    }
+    let fe = resolveProxyNonSockFe(core, pm, int((arg3 >> 32) & 0xffff), u64(fdOrResId), arg3)
+    let tgt = int(fe.targetIdx)
+    var size: u64 = 0
+    if fe.kind == tcb.FD_PIPE_READ {
+        return u64(core.pipes[tgt & pipe.PIPE_MASK].bufferedBytes())
+    } else if fe.kind == tcb.FD_VFS_FILE {
+        if tgt < 0 || tgt >= vfs.VFS_MAX_NODES { return 0 }
+        size = u64(core.vfs.nodes()[tgt].size)
+    } else if fe.kind == tcb.FD_MEMFD {
+        size = memfd.sizeOf(core, pm, tgt)
+    } else if fe.kind == tcb.FD_BLKDEV || fe.kind == tcb.FD_BLKDEV_B || fe.kind == tcb.FD_NVME_DEV {
+        return ~u64(0)   // as much as is asked for
+    } else {
+        return if fe.kind == tcb.FD_NONE || fe.kind == tcb.FD_INOTIFY { u64(0) } else { u64(65536) }
+    }
+    return if size > u64(fe.offset) { size - u64(fe.offset) } else { u64(0) }
+}
+
+// syscall_net.answerNeedsOwner for a request this core is about to answer.
+fn mustAskOwner(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper, cr3: u64, fdOp: u16, fdOrResId: u32, lenOrFlags: u32,
+    arg1: u64, arg2: u64, arg3: u64, va: mut &u64, n: mut &u64
+): bool {
+    if !uaccess.isOthersAddressSpace(&core.pool, cr3) { return false }
+    let most = answerAtMost(core, pm, fdOp, fdOrResId, lenOrFlags, arg3)
+    return syscall_net.answerNeedsOwner(core, pm, cr3, fdOp, lenOrFlags, arg1, arg2, arg3, most, mut &va, mut &n)
+}
+
 fn pretouchForWaiting(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, va: u64, n: u64, cr3P: u64) {
     for t in 0..core.tcbLoopEnd() {
         match core.tcbPtrRo(t)[0].state {
@@ -1928,7 +1965,15 @@ fn pretouchForWaiting(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, va: u64, n:
             else {
                 let cr3 = core.tcbPtrRo(t)[0].regs.cr3
                 if cr3 != 0 && arch.cr3Phys(cr3) == cr3P {
-                    if uaccess.pretouchUserWrite(mut &core.pool, pm, cr3, va, n) {
+                    // (pretouchUserWrite stops at 512 KiB; what will be received may be longer)
+                    var done: u64 = 0
+                    var changed = false
+                    while done < n {
+                        let part = if n - done > u64(512 * 1024) { u64(512 * 1024) } else { n - done }
+                        if uaccess.pretouchUserWrite(mut &core.pool, pm, cr3, va +% done, part) { changed = true }
+                        done += part
+                    }
+                    if changed {
                         flushLocalCr3(core, cr3)
                         mm.performTlbShootdownForTask(core, t, cr3)
                     }
@@ -2157,8 +2202,8 @@ pub fn serviceProxyWaiters(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing,
                 if away { holdCallerMemory(core, entry.cr3) } // the check is callerStillWaits
                 var va: u64 = 0
                 var n: u64 = 0
-                if away && callerStillWaits(core, entry) && syscall_net.answerNeedsOwner(core, pm, entry.cr3,
-                       u16(entry.fdOp), entry.lenOrFlags, entry.arg1, entry.arg2, entry.arg3, mut &va, mut &n) {
+                if away && callerStillWaits(core, entry) && mustAskOwner(core, pm, entry.cr3, u16(entry.fdOp),
+                       entry.fdOrResId, entry.lenOrFlags, entry.arg1, entry.arg2, entry.arg3, mut &va, mut &n) {
                     syscall_net.askOwnerToPretouch(core, entry.cr3, va, n)
                 } else {
                     done = tryRunProxyWaiter(core, txPeer, pm, entry, now)
@@ -2721,7 +2766,7 @@ fn tryFdProxyNonSockIoVec(
     fdOp: u16, fdOrResId: u32, cr3: u64, arg1: u64, arg2: u64, arg3: u64
 ): u64 {
     var total: u64 = 0
-    let cnt = if arg2 > 64 { 64 } else { int(arg2) }
+    let cnt = if arg2 > u64(syscall_net.IOV_SERVED) { syscall_net.IOV_SERVED } else { int(arg2) }
     let lSlot = int((arg3 >> 32) & 0xffff)
     for i in 0..cnt {
         var base: u64 = 0
@@ -2747,7 +2792,7 @@ fn tryFdProxySockIoVec(
     core: mut &tcb.CoreLocal, pm: arch.PhysMapper,
     fdOp: u16, fdOrResId: u32, cr3: u64, arg1: u64, arg2: u64
 ): u64 {
-    let cnt = if arg2 > 64 { 64 } else { int(arg2) }
+    let cnt = if arg2 > u64(syscall_net.IOV_SERVED) { syscall_net.IOV_SERVED } else { int(arg2) }
     if fdOp == ring.FD_OP_WRITEV {
         match syscall_net.tryFastLoopbackWriteV(core, pm, cr3, int(fdOrResId), arg1, cnt) {
             Some(rv) { return rv }
@@ -4216,10 +4261,12 @@ fn holdRequestCaller(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: a
        core.remoteCoreRo(int(msg.senderCore))[0].isProxySender(int(cmd.callerSlot), cmd.seq, cmd.cr3) {
         var va: u64 = 0
         var n: u64 = 0
-        if !syscall_net.answerNeedsOwner(core, pm, cmd.cr3, cmd.fdOp, cmd.lenOrFlags, cmd.arg1, cmd.arg2, cmd.arg3, mut &va, mut &n) {
+        if !mustAskOwner(core, pm, cmd.cr3, cmd.fdOp, cmd.fdOrResId, cmd.lenOrFlags, cmd.arg1, cmd.arg2, cmd.arg3, mut &va, mut &n) {
             return true
         }
-        // forked since it asked: it makes the call again, and its pages writable first
+        // forked since it asked: it makes the call again, and its pages writable first. It
+        // does that for 512 KiB of a buffer; beyond, the owner is asked from here.
+        if n > u64(512 * 1024) { syscall_net.askOwnerToPretouch(core, cmd.cr3, va, n) }
         sendFdProxyAck(core, txPeer, msg.senderCore, cmd.seq, cmd.callerSlot, 0, ring.FD_PROXY_AUX_RETRY_MIGRATED)
     }
     releaseCallerMemory(core)
@@ -9641,6 +9688,7 @@ fn forkChildProcess(
     if core.pool.refBase != 0 {
         vm.splitPrivateHugePages(mut &core.pool, pm, parentCr3)
     }
+    core.stampFork()
     match vm.cloneUserAddressSpace(mut &core.pool, pm, core.kernelCr3, parentCr3) {
         Ok(c) {
             childCr3 = c
@@ -9648,6 +9696,7 @@ fn forkChildProcess(
                 flushLocalCr3(core, parentCr3)
                 mm.performTlbShootdownForTask(core, core.fdOwner(idx), parentCr3)
             }
+            core.stampFork()
         }
         Err(_) {
             core.inCommitSection = 0

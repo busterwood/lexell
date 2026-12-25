@@ -837,6 +837,116 @@ static void torn_waiting(void) {
     report("torn-down-waiting-reader-takes-nothing", 4, worst);
 }
 
+/* A tenant must not keep the core that answers its receive calls busy. Its threads wait on
+ * an empty socket and an empty pipe of another core with lists of 1024 buffers that are one
+ * and the same 512 KiB, and one asks with such a list again and again. A neighbour's round
+ * trips on that core cost about what they cost before. */
+#define HOLD_EACH 4
+static int hold_sock[2], hold_pipe[2], near_sock[2];
+static char hold_buf[512 * 1024] __attribute__((aligned(4096)));
+static struct iovec hold_iov[1024];
+/* A read longer than the 512 KiB that are made writable ahead of a call on another core's
+ * descriptor: all of it arrives in pages that a fork made copy-on-write. */
+#define LARGE (2 * 1024 * 1024)
+static char large_src[LARGE], large_dst[LARGE] __attribute__((aligned(4096)));
+static int large_fd;
+static const char *large_who;
+static void large_make(void) {
+    large_fd = syscall(SYS_memfd_create, "large", 0);
+    if (large_fd < 0 || write(large_fd, large_src, LARGE) != LARGE) printf("SETUP large memfd errno=%d\n", errno);
+}
+static void large_read(void) {
+    char name[64];
+    memset(large_dst, 0, LARGE);
+    pid_t p = fork();
+    if (p == 0) _exit(0);
+    if (p < 0 || (waitpid(p, NULL, 0) != p && errno != ECHILD)) printf("SETUP large fork errno=%d\n", errno);
+    struct dog d; dog_start(&d); errno = 0;
+    if (lseek(large_fd, 0, SEEK_SET) != 0) printf("INFO large lseek errno=%d\n", errno);
+    long n = read(large_fd, large_dst, LARGE);
+    int got = n < 0 ? -errno : (int)n;
+    dog_stop(&d);
+    snprintf(name, sizeof name, "cow-large-read-%s", large_who);
+    report(name, LARGE, got);
+    snprintf(name, sizeof name, "cow-large-content-%s", large_who);
+    report(name, 0, memcmp(large_src, large_dst, LARGE) != 0);
+}
+static void large_reads(void) {
+    for (int i = 0; i < LARGE; i++) large_src[i] = (char)(i * 7 + (i >> 12));
+    large_make();
+    large_who = "own-core-file";
+    on_other_core(large_read);
+    close(large_fd);
+    on_other_core(large_make);
+    large_who = "other-core-file-here";
+    large_read();
+    large_who = "other-core-file-there";
+    on_other_core(large_read);
+    close(large_fd);
+}
+
+static volatile int hold_core, hold_go, hold_parked, hold_stop, hold_slots, hold_ended, hold_asked;
+static long hold_before, hold_during;
+static long near_trips(int n) {             /* mean ns */
+    char c = 'x';
+    struct timespec a, b;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    for (int i = 0; i < n; i++)
+        if (write(near_sock[0], &c, 1) != 1 || read(near_sock[1], &c, 1) != 1) { printf("SETUP hold trip\n"); break; }
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    return ((b.tv_sec - a.tv_sec) * 1000000000L + (b.tv_nsec - a.tv_nsec)) / n;
+}
+static void *hold_thread(void *unused) {
+    (void)unused;
+    while (!hold_go) usleep(1000);
+    if (cpu() == hold_core) return NULL;
+    int slot = __atomic_fetch_add(&hold_slots, 1, __ATOMIC_ACQ_REL);
+    if (slot > 2 * HOLD_EACH) return NULL;
+    struct msghdr m = { .msg_iov = hold_iov, .msg_iovlen = 1024 };
+    __atomic_fetch_add(&hold_parked, 1, __ATOMIC_ACQ_REL);
+    if (slot == 2 * HOLD_EACH) {
+        while (!hold_stop) { if (recvmsg(hold_sock[0], &m, MSG_DONTWAIT) > 0) break; hold_asked++; }
+    } else {
+        long r = readv(slot < HOLD_EACH ? hold_sock[0] : hold_pipe[0], hold_iov, 1024);
+        if (r != 0) printf("INFO hold reader slot=%d got=%ld errno=%d\n", slot, r, r < 0 ? errno : 0);
+    }
+    __atomic_fetch_add(&hold_ended, 1, __ATOMIC_ACQ_REL);
+    return NULL;
+}
+static void hold_neighbour(void) {          /* makes what the others wait on, on its core */
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, hold_sock) || pipe(hold_pipe) || socketpair(AF_UNIX, SOCK_STREAM, 0, near_sock))
+        printf("SETUP hold pairs errno=%d\n", errno);
+    near_trips(100);
+    hold_before = near_trips(400);
+    hold_core = cpu();
+    hold_go = 1;
+    for (int i = 0; i < 2000 && hold_parked < 2 * HOLD_EACH + 1; i++) usleep(1000);
+    usleep(100000);
+    hold_during = near_trips(400);
+    hold_stop = 1;
+}
+static void held_core(void) {
+    pid_t p = fork();      /* without a fork nothing is looked at */
+    if (p == 0) _exit(0);
+    if (p < 0 || waitpid(p, NULL, 0) != p) printf("SETUP hold fork errno=%d\n", errno);
+    for (int i = 0; i < 1024; i++) hold_iov[i] = (struct iovec){ hold_buf, sizeof hold_buf };
+    memset(hold_buf, 1, sizeof hold_buf);
+    pthread_t h[32], n[WORKERS];
+    for (int i = 0; i < 32; i++) if (pthread_create(&h[i], NULL, hold_thread, NULL)) printf("SETUP hold pthread\n");
+    start(hold_neighbour, 0, n);
+    for (int i = 0; i < 1000 && !hold_stop; i++) usleep(10000);
+    int served = hold_stop;    /* the neighbour may get nowhere at all */
+    if (hold_parked != 2 * HOLD_EACH + 1) printf("SETUP hold: %d threads off core %d\n", hold_parked, hold_core);
+    hold_stop = 1;
+    shutdown(hold_sock[1], SHUT_WR);
+    close(hold_pipe[1]);
+    finish(n);
+    for (int i = 0; i < 32; i++) pthread_join(h[i], NULL);
+    printf("INFO hold neighbour round trip before=%ld ns during=%ld ns asked=%d\n", hold_before, hold_during, hold_asked);
+    report("hold-neighbour-not-slowed", 1, served && hold_during < 4 * hold_before + 20000);
+    close(hold_sock[0]); close(hold_sock[1]); close(hold_pipe[0]); close(near_sock[0]); close(near_sock[1]);
+}
+
 static int cow_far[2];
 static void use_far(void) {
     char c[8] = "far";
@@ -870,6 +980,8 @@ int main(void) {
     side = "here";
     torn_down();
     torn_waiting();
+    large_reads();
+    held_core();
 
     printf("PROBE_DONE mismatches=%d\n", bad);
     return 0;
