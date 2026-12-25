@@ -45,8 +45,13 @@ none is taken at all. The nodes are those in the table of external addresses, wh
 `lexplex` publishes before it starts a service or listens for one, and again when the
 membership or an address changes, also when the rest of a new table (address list, rules)
 cannot be had. A new node's LexWire is dropped by a node that has not heard of it yet, and
-its TCP sends again. Without a table (a bare kernel with only `SET_VIP`) LexWire is taken
-from anybody while no node seals, and from nobody once one does.
+its TCP sends again.
+
+Without a table LexWire is taken from anybody, as long as no node seals and `lexplex` has
+not said that there are other nodes (a bare kernel with only `SET_VIP`, a single node, the
+time before `lexplex` starts). `lexplex` says so before its first try to publish the list:
+if that fails, clear LexWire is dropped and counted until a try succeeds, which `lexplex`
+logs and repeats twice a second (`tests/test_lexnet_named_only.py`).
 
 Without sealing, a host that can send with a node's source address is still believed.
 What comes out of a sealed packet has the address of the node whose key opened it, and
