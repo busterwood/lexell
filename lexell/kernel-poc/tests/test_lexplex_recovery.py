@@ -456,6 +456,8 @@ def descriptors(c: Cluster) -> None:
     # 2: no such file in the service's root; 13: the daemon's root, and not the service's to read.
     want = lambda db: {"fds": 3, "fdmax": 2, "null0": 1, "db": db}
     server = lambda db: want(db) | {"closed": 3, "closedmax": 2, "kept": 1, "done": 1}
+    # A team of its own: the services here would use up team dev's replicas.
+    ctl = class_team(c, "fdsq", 14, "allowed_ingress_ports: [8080]\n")
 
     def check(who: str, said: str, wanted: dict[str, int]) -> None:
         got = {k: int(v) for k, v in re.findall(r"R (\w+)=(-?\d+)", said)}
@@ -467,25 +469,25 @@ def descriptors(c: Cluster) -> None:
         said = until("the report", 30, lambda: (t := logs()).count("R done=1") >= times and t)
         return said[said.rindex("R fds="):]
 
-    team_logs = lambda: c.dev("ctl", "logs", "fdsteam")
-    c.dev("ctl", "up", "-f", str(fds_yaml(c, "fdsteam", "dev", 18131, '"18131"')))
+    team_logs = lambda: c.dev(*ctl, "logs", "fdsteam")
+    c.dev(*ctl, "up", "-f", str(fds_yaml(c, "fdsteam", "fdsq", 18131, '"18131"')))
     check("a team service", logged(team_logs, 1), server(2))
     c.as_operator("up", "-f", str(fds_yaml(c, "fdsop", "", 18132, '"18132"')))
     check("an operator service", logged(lambda: c.as_operator("logs", "fdsop"), 1), server(2))
-    c.dev("ctl", "up", "-f", str(fds_yaml(c, "bare", "dev", 18133, '"18133"', binary=True)))
-    check("a service with no root file system", logged(lambda: c.dev("ctl", "logs", "bare"), 1), server(13))
+    c.dev(*ctl, "up", "-f", str(fds_yaml(c, "bare", "fdsq", 18133, '"18133"', binary=True)))
+    check("a service with no root file system", logged(lambda: c.dev(*ctl, "logs", "bare"), 1), server(13))
 
     for n in range(2, 7):
-        until("fdsteam answers", 30, lambda: answers(c, "fdsteam"))
-        c.get("fdsteam", "exit")
+        until("fdsteam answers", 30, lambda: answers(c, "fdsteam", "fdsq"))
+        c.get("fdsteam", "exit", team="fdsq")
         check(f"a service started {n} times", logged(team_logs, n), server(2))
     for n in range(20):
-        check(f"lexctl exec, run {n}", c.dev("ctl", "exec", "fdsteam", "--", "/bin/app", "one"), want(2))
+        check(f"lexctl exec, run {n}", c.dev(*ctl, "exec", "fdsteam", "--", "/bin/app", "one"), want(2))
 
     for name, command, why in (("fdsteam", ["/bin/missing"], "cannot run"), ("fdsteam", ["/bin/app", "die"], "137"),
                                ("nosuch", ["/bin/app", "one"], "404")):
         try:
-            bad.append(f"lexctl exec {name} {command} succeeded: {c.dev('ctl', 'exec', name, '--', *command)}")
+            bad.append(f"lexctl exec {name} {command} succeeded: {c.dev(*ctl, 'exec', name, '--', *command)}")
         except RuntimeError as exc:
             if why not in str(exc):
                 bad.append(f"lexctl exec {name} {command}: {why} not in {exc}")
@@ -494,7 +496,8 @@ def descriptors(c: Cluster) -> None:
     # first service's log still arrives, with nothing missing.
     lines = lambda: [int(n) for n in re.findall(r"R line=(\d+)", c.dev(*other, "logs", "noisy"))]
     before = lines()
-    deploy(c, "after", 2, 1, 18134)
+    c.dev(*ctl, "up", "-f", str(c.manifest("after", 2, 1, 18134, team="fdsq")))
+    until("a deploy after all those starts", 10, lambda: answers(c, "after", "fdsq"))
     after = until("more of noisy's log", 20, lambda: (t := lines()) and before and t[-1] > before[-1] + 5 and t)
     if after != list(range(after[0], after[-1] + 1)):
         bad.append(f"noisy's log has holes: {after[:5]} .. {after[-20:]}")
