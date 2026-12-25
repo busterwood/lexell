@@ -2897,43 +2897,7 @@ pub fn bValAt(b: &Batch, c: int, k: int, r: int): Val {
 // counts and values (sp.vcol): row by row, in order, with eval's arith and
 // compare, as accumulate does (the last of equal values kept).
 pub fn bAccVal(sp: &BSpec, b: &Batch, rows: &[]int, gids: &[]int, cn: mut &[]int, av: mut &[]Val): Result[Unit, DbErr] {
-    let c = sp.vcol
-    let summing = sp.kind == BA_SUM || sp.kind == BA_AVG
-    let mx = sp.kind == BA_MAX
-    if lexdb_rows.isTextCol(b, c) {
-        // a text column's min or max (a text's sum errs as the row path's)
-        for j in 0..len(rows) {
-            let r = rows[j]
-            if b.cols[c].nul[r] { continue }
-            let g = gids[j]
-            let t = lexdb_rows.textAt(b, c, r)
-            if lexdb_ops.isNull(&av[g]) {
-                av[g] = Val.Text(t.clone())
-            } else if summing {
-                av[g] = try lexdb_ops.arith(lexdb_ops.OP_ADD, &av[g], &Val.Text(t.clone()))
-            } else {
-                let x = try textCmp(t, &av[g])
-                if (mx && x >= 0) || (!mx && x <= 0) { av[g] = Val.Text(t.clone()) }
-            }
-            cn[g] += 1
-        }
-        return Ok(Unit{})
-    }
-    for j in 0..len(rows) {
-        let r = rows[j]
-        if b.cols[c].nul[r] { continue }
-        let g = gids[j]
-        if lexdb_ops.isNull(&av[g]) {
-            av[g] = b.vals[c][r].clone()
-        } else if summing {
-            av[g] = try lexdb_agg.sumAdd(&av[g], &b.vals[c][r])
-        } else {
-            let x = try lexdb_ops.compare(&b.vals[c][r], &av[g])
-            if lexdb_agg.takes(x, if mx { 1 } else { -1 }, &b.vals[c][r]) { av[g] = b.vals[c][r].clone() }
-        }
-        cn[g] += 1
-    }
-    return Ok(Unit{})
+    return lexdb_query.accumValCol(sp.vcol, sp.kind, b, rows, gids, cn, av)
 }
 
 // Adds the rows (gids: their groups) of a batch to a numeric aggregate's
@@ -7038,6 +7002,217 @@ fn (ag: mut &AggSt) newGroup(born: int) {
 // b's rows idx into their groups (new groups made in the rows' order),
 // each call's state added to. false: the batches give way (a text key not
 // a text).
+fn (ag: mut &AggSt) addGroupCost(b: &Batch, r: int, j: int, keyBytes: int, gCap: int, anyDrop: mut &bool): Result[int, DbErr] {
+    if gCap >= 0 && ag.ngroups >= gCap {
+        anyDrop = true
+        return Ok(-1)
+    }
+    let g = ag.ngroups
+    ag.ngroups += 1
+    let fcost = if len(ag.fcols) > 0 { bFirstVals(b, r, &ag.kinds, &ag.fcols, mut &ag.fv) } else { 32 }
+    ag.added += fcost + 64 * (len(ag.specs) + 1) + keyBytes
+    if ag.room >= 0 && ag.added > ag.room { return Err(memErr(ag.maxHeld)) }
+    ag.newGroup(ag.base + j)
+    return Ok(g)
+}
+
+fn (ag: mut &AggSt) eatReOut(rc: &lexdb_lib.ReCompiled, sr: mut &lexdb_lib.ReSearcher, x: &str, tmp: mut &str,
+                             b: &Batch, r: int, j: int, gCap: int, anyDrop: mut &bool): Result[int, DbErr] {
+    let span = lexdb_lib.reReplaceSliceWith(rc, sr, x, &ag.reRepl, tmp)
+    let out: &str = if span >= 0 { &x[(span >> 28)..(span & 0xfffffff)] } else { tmp }
+    let oh = lexdb_ht.hashStr(out)
+    var g = ag.textHt.getHash(out, oh)
+    if g < 0 {
+        g = try ag.addGroupCost(b, r, j, len(out), gCap, anyDrop)
+        if g >= 0 { ag.textHt.putHash(out, oh, g) }
+    }
+    return Ok(g)
+}
+
+fn (ag: mut &AggSt) eatReMemo(rc: &lexdb_lib.ReCompiled, sr: mut &lexdb_lib.ReSearcher, x: &str, tmp: mut &str,
+                              b: &Batch, r: int, j: int, gCap: int, anyDrop: mut &bool): Result[int, DbErr] {
+    let xh = lexdb_ht.hashStr(x)
+    var g = ag.reMemo.get(x, xh)
+    if g < 0 {
+        g = try ag.eatReOut(rc, sr, x, tmp, b, r, j, gCap, anyDrop)
+        if g >= 0 { ag.reMemo.put(x, xh, g) }
+    }
+    return Ok(g)
+}
+
+fn (ag: mut &AggSt) eatReReplace(b: &Batch, idx: &[]int, gCap: int, gid: mut &[]int, anyDrop: mut &bool): Result[bool, DbErr] {
+    let nc = len(idx)
+    let tc = ag.reCol
+    let tcol = lexdb_rows.isTextCol(b, tc)
+    var wcW: []int = array(64, -1)
+    var wcG: []int = array(64, -1)
+    var prevW = -1
+    var prevG = -1
+    var tmp = ""
+    var rcOpt = replace(mut &ag.reComp, None)
+    var srOpt = replace(mut &ag.reSr, None)
+    let rc = rcOpt.unwrap()
+    var sr = srOpt.unwrap()
+    let fastUrl = rc.fastKind == 1 && len(ag.reRepl) == 2 && ag.reRepl[0] == '\\' && ag.reRepl[1] == '1'
+    var errOut: Option[DbErr] = None
+    var bailOut = false
+    for j in 0..nc {
+        let r = idx[j]
+        if b.cols[tc].nul[r] {
+            var g = ag.nullGroup
+            if g < 0 {
+                match ag.addGroupCost(b, r, j, 1, gCap, anyDrop) {
+                    Ok(ng) {
+                        g = ng
+                        if g >= 0 { ag.nullGroup = g }
+                    }
+                    Err(x) { errOut = Some(x); break }
+                }
+            }
+            gid[j] = g
+            continue
+        }
+        if tcol {
+            let w = b.cols[tc].v[r]
+            if w == prevW && prevG >= 0 { gid[j] = prevG; continue }
+            let wi = ((w >> 24) ^ w) & 63
+            if wcW[wi] == w && wcG[wi] >= 0 {
+                let g = wcG[wi]
+                gid[j] = g; prevW = w; prevG = g
+                continue
+            }
+            let x = lexdb_rows.textAt(b, tc, r)
+            let got = if fastUrl { ag.eatReOut(&rc, mut &sr, x, mut &tmp, b, r, j, gCap, anyDrop) }
+                      else { ag.eatReMemo(&rc, mut &sr, x, mut &tmp, b, r, j, gCap, anyDrop) }
+            var g = -1
+            match got {
+                Ok(ng) { g = ng }
+                Err(er) { errOut = Some(er); break }
+            }
+            gid[j] = g
+            if g >= 0 {
+                wcW[wi] = w; wcG[wi] = g
+                prevW = w; prevG = g
+            }
+        } else {
+            match &b.vals[tc][r] {
+                Val.Text(x) {
+                    match ag.eatReMemo(&rc, mut &sr, x, mut &tmp, b, r, j, gCap, anyDrop) {
+                        Ok(ng) { gid[j] = ng }
+                        Err(er) { errOut = Some(er); break }
+                    }
+                }
+                else { bailOut = true; break }
+            }
+        }
+    }
+    ag.reComp = Some(rc)
+    ag.reSr = Some(sr)
+    if errOut.isSome() { return Err(errOut.unwrap()) }
+    return Ok(!bailOut)
+}
+
+fn (ag: mut &AggSt) eatSortedKey(b: &Batch, idx: &[]int, gCap: int, gid: mut &[]int, anyDrop: mut &bool): Result[Unit, DbErr] {
+    let kv0 = try bEval(&ag.keys[0].n, b, idx)
+    for j in 0..len(idx) {
+        var g = -1
+        if kv0.nul[j] { g = ag.nullGroup }
+        else if ag.lastG >= 0 && kv0.v[j] == ag.lastKey { g = ag.lastG }
+        if g < 0 {
+            g = try ag.addGroupCost(b, idx[j], j, 9, gCap, anyDrop)
+            if g >= 0 {
+                if kv0.nul[j] { ag.nullGroup = g }
+                else { ag.lastKey = kv0.v[j]; ag.lastG = g }
+            }
+        }
+        gid[j] = g
+    }
+    return Ok(Unit{})
+}
+
+fn (ag: mut &AggSt) eatCompositeKey(b: &Batch, idx: &[]int, gCap: int, gid: mut &[]int, anyDrop: mut &bool): Result[Unit, DbErr] {
+    let nc = len(idx)
+    let ktxt = keyTexts(&ag.keys, b)
+    var kvs: []BVec = []
+    var kvals: [][]Val = []
+    for k in ag.keys {
+        if k.typ == BT_VALS {
+            match &k.n {
+                BNode.Gen(g) { append(mut &kvals, try bGenVals(&g, b, idx)) }
+                else { append(mut &kvals, []) }
+            }
+            append(mut &kvs, lexdb_rows.bvec(0))
+        } else {
+            append(mut &kvals, [])
+            append(mut &kvs, try bEval(&k.n, b, idx))
+        }
+    }
+    var kbuf = ""
+    var koff: []int = array(nc, 0)
+    var klenA: []int = array(nc, 0)
+    for j in 0..nc {
+        let st0 = len(kbuf)
+        koff[j] = st0
+        for ki in 0..len(ag.keys) {
+            if ag.keys[ki].typ == BT_VALS {
+                if (ag.padMask & (1 << ki)) != 0 { encHashVal(mut &kbuf, &lexdb_sort.collVal(lexdb_sql.COLL_PAD, &kvals[ki][j])) }
+                else { encHashVal(mut &kbuf, &kvals[ki][j]) }
+            } else {
+                bKeyEncFast(mut &kbuf, &ag.keys[ki], &kvs[ki], j, b, idx[j], ktxt[ki], (ag.padMask & (1 << ki)) != 0)
+            }
+        }
+        klenA[j] = len(kbuf) - st0
+    }
+    var khs: []u64 = array(nc, u64(0))
+    ag.keyHt.probeBufBatch(&kbuf, &koff, &klenA, nc, mut &khs, gid)
+    var anyNew = false
+    for j in 0..nc {
+        if gid[j] >= 0 { continue }
+        let st0 = koff[j]
+        let kl = klenA[j]
+        let sl = &kbuf[st0..st0 + kl]
+        var g = if anyNew { ag.keyHt.getHash(sl, khs[j]) } else { -1 }
+        if g < 0 {
+            g = try ag.addGroupCost(b, idx[j], j, kl, gCap, anyDrop)
+            if g >= 0 {
+                ag.keyHt.putHash(sl, khs[j], g)
+                anyNew = true
+            }
+        }
+        gid[j] = g
+    }
+    return Ok(Unit{})
+}
+
+fn (ag: mut &AggSt) eatAccum(b: mut &Batch, rows: &[]int, gids: &[]int): Result[bool, DbErr] {
+    let one = len(ag.keys) == 0
+    var specs = replace(mut &ag.specs, [])
+    for si in 0..len(specs) {
+        match ag.gens[si] {
+            Some(g) {
+                match bGenVals(&g, b, rows) {
+                    Ok(vs) { specs[si].vcol = bAddVals(b, rows, vs) }
+                    Err(x) {
+                        ag.specs = specs
+                        return Err(x)
+                    }
+                }
+            }
+            None {}
+        }
+    }
+    let got = ag.accum(&specs, b, rows, gids, one)
+    ag.specs = specs
+    match got {
+        Ok(_) { return Ok(true) }
+        Err(x) {
+            // an integer sum past 2^63 (bAccum): the batches give way to the row path, whose sum is a numeric
+            if isBat(&x) { return Ok(false) }
+            return Err(x)
+        }
+    }
+}
+
 fn (ag: mut &AggSt) eat(b: mut &Batch, idx: &[]int): Result[bool, DbErr] {
     let nc = len(idx)
     let ns = len(ag.specs)
@@ -7048,9 +7223,8 @@ fn (ag: mut &AggSt) eat(b: mut &Batch, idx: &[]int): Result[bool, DbErr] {
     if len(ag.keys) == 0 {
         if ag.ngroups == 0 {
             let fcost = if hasFcols { bFirstVals(b, idx[0], &ag.kinds, &ag.fcols, mut &ag.fv) } else { 32 }
-            let cost = fcost + 64 * (ns + 1)
             ag.ngroups += 1
-            ag.added += cost
+            ag.added += fcost + 64 * (ns + 1)
             if ag.room >= 0 && ag.added > ag.room { return Err(memErr(ag.maxHeld)) }
             ag.newGroup(ag.base)
         }
@@ -7083,143 +7257,7 @@ fn (ag: mut &AggSt) eat(b: mut &Batch, idx: &[]int): Result[bool, DbErr] {
         for j in newRows { ag.newGroup(ag.base + j) }
     } else if ag.reCol >= 0 {
         // Memoized + C_DICT-deduped vectorized REGEXP_REPLACE(textCol, pat, repl) GROUP BY (ClickBench q28!)
-        let tc = ag.reCol
-        let tcol = lexdb_rows.isTextCol(b, tc)
-        var wcW: []int = array(64, -1)
-        var wcG: []int = array(64, -1)
-        var prevW = -1
-        var prevG = -1
-        var tmp = ""
-        var rcOpt = replace(mut &ag.reComp, None)
-        var srOpt = replace(mut &ag.reSr, None)
-        let rc = rcOpt.unwrap()
-        var sr = srOpt.unwrap()
-        let fastUrl = rc.fastKind == 1 && len(ag.reRepl) == 2 && ag.reRepl[0] == '\\' && ag.reRepl[1] == '1'
-        var errOut: Option[DbErr] = None
-        var bailOut = false
-        for j in 0..nc {
-            let r = idx[j]
-            let isNul = b.cols[tc].nul[r]
-            if isNul {
-                var g = ag.nullGroup
-                if g < 0 {
-                    if gCap >= 0 && ag.ngroups >= gCap {
-                        gid[j] = -1
-                        anyDrop = true
-                        continue
-                    }
-                    g = ag.ngroups
-                    ag.ngroups += 1
-                    let fcost = if hasFcols { bFirstVals(b, r, &ag.kinds, &ag.fcols, mut &ag.fv) } else { 32 }
-                    ag.added += fcost + 64 * (ns + 1) + 1
-                    if ag.room >= 0 && ag.added > ag.room { errOut = Some(memErr(ag.maxHeld)); break }
-                    ag.newGroup(ag.base + j)
-                    ag.nullGroup = g
-                }
-                gid[j] = g
-                continue
-            }
-            if tcol {
-                let w = b.cols[tc].v[r]
-                if w == prevW && prevG >= 0 {
-                    gid[j] = prevG
-                    continue
-                }
-                let wi = ((w >> 24) ^ w) & 63
-                if wcW[wi] == w && wcG[wi] >= 0 {
-                    let g = wcG[wi]
-                    gid[j] = g
-                    prevW = w; prevG = g
-                    continue
-                }
-                let x = lexdb_rows.textAt(b, tc, r)
-                var g = -1
-                if fastUrl {
-                    let span = lexdb_lib.reReplaceSliceWith(&rc, mut &sr, x, &ag.reRepl, mut &tmp)
-                    let out: &str = if span >= 0 { &x[(span >> 28)..(span & 0xfffffff)] } else { &tmp }
-                    let oh = lexdb_ht.hashStr(out)
-                    g = ag.textHt.getHash(out, oh)
-                    if g < 0 {
-                        if gCap >= 0 && ag.ngroups >= gCap {
-                            gid[j] = -1
-                            anyDrop = true
-                            continue
-                        }
-                        g = ag.ngroups
-                        ag.ngroups += 1
-                        let klen = len(out)
-                        let fcost = if hasFcols { bFirstVals(b, r, &ag.kinds, &ag.fcols, mut &ag.fv) } else { 32 }
-                        ag.added += fcost + 64 * (ns + 1) + klen
-                        if ag.room >= 0 && ag.added > ag.room { errOut = Some(memErr(ag.maxHeld)); break }
-                        ag.newGroup(ag.base + j)
-                        ag.textHt.putHash(out, oh, g)
-                    }
-                } else {
-                    let xh = lexdb_ht.hashStr(x)
-                    g = ag.reMemo.get(x, xh)
-                    if g < 0 {
-                        let span = lexdb_lib.reReplaceSliceWith(&rc, mut &sr, x, &ag.reRepl, mut &tmp)
-                        let out: &str = if span >= 0 { &x[(span >> 28)..(span & 0xfffffff)] } else { &tmp }
-                        let oh = lexdb_ht.hashStr(out)
-                        g = ag.textHt.getHash(out, oh)
-                        if g < 0 {
-                            if gCap >= 0 && ag.ngroups >= gCap {
-                                gid[j] = -1
-                                anyDrop = true
-                                continue
-                            }
-                            g = ag.ngroups
-                            ag.ngroups += 1
-                            let klen = len(out)
-                            let fcost = if hasFcols { bFirstVals(b, r, &ag.kinds, &ag.fcols, mut &ag.fv) } else { 32 }
-                            ag.added += fcost + 64 * (ns + 1) + klen
-                            if ag.room >= 0 && ag.added > ag.room { errOut = Some(memErr(ag.maxHeld)); break }
-                            ag.newGroup(ag.base + j)
-                            ag.textHt.putHash(out, oh, g)
-                        }
-                        ag.reMemo.put(x, xh, g)
-                    }
-                }
-                gid[j] = g
-                wcW[wi] = w; wcG[wi] = g
-                prevW = w; prevG = g
-            } else {
-                match &b.vals[tc][r] {
-                    Val.Text(x) {
-                        let xh = lexdb_ht.hashStr(x)
-                        var g = ag.reMemo.get(x, xh)
-                        if g < 0 {
-                            let span = lexdb_lib.reReplaceSliceWith(&rc, mut &sr, x, &ag.reRepl, mut &tmp)
-                            let out: &str = if span >= 0 { &x[(span >> 28)..(span & 0xfffffff)] } else { &tmp }
-                            let oh = lexdb_ht.hashStr(out)
-                            g = ag.textHt.getHash(out, oh)
-                            if g < 0 {
-                                if gCap >= 0 && ag.ngroups >= gCap {
-                                    gid[j] = -1
-                                    anyDrop = true
-                                    continue
-                                }
-                                g = ag.ngroups
-                                ag.ngroups += 1
-                                let klen = len(out)
-                                let fcost = if hasFcols { bFirstVals(b, r, &ag.kinds, &ag.fcols, mut &ag.fv) } else { 32 }
-                                ag.added += fcost + 64 * (ns + 1) + klen
-                                if ag.room >= 0 && ag.added > ag.room { errOut = Some(memErr(ag.maxHeld)); break }
-                                ag.newGroup(ag.base + j)
-                                ag.textHt.putHash(out, oh, g)
-                            }
-                            ag.reMemo.put(x, xh, g)
-                        }
-                        gid[j] = g
-                    }
-                    else { bailOut = true; break }
-                }
-            }
-        }
-        ag.reComp = Some(rc)
-        ag.reSr = Some(sr)
-        if errOut.isSome() { return Err(errOut.unwrap()) }
-        if bailOut { return Ok(false) }
+        if !(try ag.eatReReplace(b, idx, gCap, mut &gid, mut &anyDrop)) { return Ok(false) }
     } else if ag.twoText && lexdb_rows.isTextCol(b, ag.twoTextC0) && lexdb_rows.isTextCol(b, ag.twoTextC1) {
         // Two BK_TEXT columns (e.g. TPC-H q1 l_returnflag, l_linestatus): 64-slot (w0, w1) C_DICT word cache!
         var newRows: []int = []
@@ -7230,92 +7268,10 @@ fn (ag: mut &AggSt) eat(b: mut &Batch, idx: &[]int): Result[bool, DbErr] {
         for j in newRows { ag.newGroup(ag.base + j) }
     } else if ag.oneKey {
         // Sorted single-key (ag.sorted == true)
-        let kv0 = try bEval(&ag.keys[0].n, b, idx)
-        for j in 0..nc {
-            var g = -1
-            if kv0.nul[j] {
-                g = ag.nullGroup
-            } else if ag.lastG >= 0 && kv0.v[j] == ag.lastKey {
-                g = ag.lastG
-            }
-            if g < 0 {
-                if gCap >= 0 && ag.ngroups >= gCap {
-                    gid[j] = -1
-                    anyDrop = true
-                    continue
-                }
-                g = ag.ngroups
-                ag.ngroups += 1
-                let fcost = if hasFcols { bFirstVals(b, idx[j], &ag.kinds, &ag.fcols, mut &ag.fv) } else { 32 }
-                let cost = fcost + 64 * (ns + 1) + 9
-                ag.added += cost
-                if ag.room >= 0 && ag.added > ag.room { return Err(memErr(ag.maxHeld)) }
-                ag.newGroup(ag.base + j)
-                if kv0.nul[j] { ag.nullGroup = g }
-                else { ag.lastKey = kv0.v[j]; ag.lastG = g }
-            }
-            gid[j] = g
-        }
+        try ag.eatSortedKey(b, idx, gCap, mut &gid, mut &anyDrop)
     } else {
         // Composite keys in adaptive two-level bump-arena with batch-grouped 256-bucket L2 probe (ClickBench q18/q39!)
-        let ktxt = keyTexts(&ag.keys, b)
-        var kvs: []BVec = []
-        var kvals: [][]Val = []
-        for k in ag.keys {
-            if k.typ == BT_VALS {
-                match &k.n {
-                    BNode.Gen(g) { append(mut &kvals, try bGenVals(&g, b, idx)) }
-                    else { append(mut &kvals, []) }
-                }
-                append(mut &kvs, lexdb_rows.bvec(0))
-            } else {
-                append(mut &kvals, [])
-                append(mut &kvs, try bEval(&k.n, b, idx))
-            }
-        }
-        var kbuf = ""
-        var koff: []int = array(nc, 0)
-        var klenA: []int = array(nc, 0)
-        for j in 0..nc {
-            let st0 = len(kbuf)
-            koff[j] = st0
-            for ki in 0..len(ag.keys) {
-                if ag.keys[ki].typ == BT_VALS {
-                    if (ag.padMask & (1 << ki)) != 0 { encHashVal(mut &kbuf, &lexdb_sort.collVal(lexdb_sql.COLL_PAD, &kvals[ki][j])) }
-                    else { encHashVal(mut &kbuf, &kvals[ki][j]) }
-                } else {
-                    bKeyEncFast(mut &kbuf, &ag.keys[ki], &kvs[ki], j, b, idx[j], ktxt[ki], (ag.padMask & (1 << ki)) != 0)
-                }
-            }
-            klenA[j] = len(kbuf) - st0
-        }
-        var khs: []u64 = array(nc, u64(0))
-        ag.keyHt.probeBufBatch(&kbuf, &koff, &klenA, nc, mut &khs, mut &gid)
-        var anyNew = false
-        for j in 0..nc {
-            if gid[j] >= 0 { continue }
-            let st0 = koff[j]
-            let kl = klenA[j]
-            let sl = &kbuf[st0..st0 + kl]
-            var g = if anyNew { ag.keyHt.getHash(sl, khs[j]) } else { -1 }
-            if g < 0 {
-                if gCap >= 0 && ag.ngroups >= gCap {
-                    gid[j] = -1
-                    anyDrop = true
-                    continue
-                }
-                g = ag.ngroups
-                ag.ngroups += 1
-                let fcost = if hasFcols { bFirstVals(b, idx[j], &ag.kinds, &ag.fcols, mut &ag.fv) } else { 32 }
-                let cost = fcost + 64 * (ns + 1) + kl
-                ag.added += cost
-                if ag.room >= 0 && ag.added > ag.room { return Err(memErr(ag.maxHeld)) }
-                ag.newGroup(ag.base + j)
-                ag.keyHt.putHash(sl, khs[j], g)
-                anyNew = true
-            }
-            gid[j] = g
-        }
+        try ag.eatCompositeKey(b, idx, gCap, mut &gid, mut &anyDrop)
     }
     if anyDrop {
         var kIdx: []int = []
@@ -7327,127 +7283,9 @@ fn (ag: mut &AggSt) eat(b: mut &Batch, idx: &[]int): Result[bool, DbErr] {
             }
         }
         if len(kIdx) == 0 { return Ok(true) }
-        let one = len(ag.keys) == 0
-        var specs = replace(mut &ag.specs, [])
-        for si in 0..len(specs) {
-            match ag.gens[si] {
-                Some(g) {
-                    match bGenVals(&g, b, &kIdx) {
-                        Ok(vs) { specs[si].vcol = bAddVals(b, &kIdx, vs) }
-                        Err(x) {
-                            ag.specs = specs
-                            return Err(x)
-                        }
-                    }
-                }
-                None {}
-            }
-        }
-        let got = ag.accum(&specs, b, &kIdx, &kGid, one)
-        ag.specs = specs
-        match got {
-            Ok(_) {}
-            Err(x) {
-                if isBat(&x) { return Ok(false) }
-                return Err(x)
-            }
-        }
-        return Ok(true)
+        return ag.eatAccum(b, &kIdx, &kGid)
     }
-    // the calls: per call its rows (FILTER), its argument's values, one loop
-    let one = len(ag.keys) == 0
-    var specs = replace(mut &ag.specs, [])
-    for si in 0..len(specs) {
-        match ag.gens[si] {
-            Some(g) {
-                match bGenVals(&g, b, idx) {
-                    Ok(vs) { specs[si].vcol = bAddVals(b, idx, vs) }
-                    Err(x) {
-                        ag.specs = specs
-                        return Err(x)
-                    }
-                }
-            }
-            None {}
-        }
-    }
-    let got = ag.accum(&specs, b, idx, &gid, one)
-    ag.specs = specs
-    match got {
-        Ok(_) {}
-        Err(x) {
-            // an integer sum past 2^63 (bAccum): the batches give way to the row path, whose sum is a numeric
-            if isBat(&x) { return Ok(false) }
-            return Err(x)
-        }
-    }
-    return Ok(true)
-}
-
-type SumColOff = value record {
-    col: int
-    delta: int
-    fitBits: int
-}
-
-// Unwraps optional Fit(inner, bits) and checks if n is Col(c) or Col(c) +/- Const(kv).
-// Returns SumColOff with col = -1 if not matching.
-fn sumColOffsetQ(qn: &QNode, kinds: &[]int): SumColOff {
-    var fitBits = 64
-    var cur = qn
-    match qn {
-        QNode.Fit(inner, bits) {
-            fitBits = bits
-            cur = &inner
-        }
-        else {}
-    }
-    match cur {
-        QNode.Col(c) {
-            if c >= 0 && c < len(kinds) && kinds[c] == BK_INT { return SumColOff{col: c, delta: 0, fitBits: fitBits} }
-        }
-        QNode.Arith(op, a, b) {
-            if op == 0 || op == 1 {
-                match &a {
-                    QNode.Col(c) {
-                        if c >= 0 && c < len(kinds) && kinds[c] == BK_INT {
-                            match &b {
-                                QNode.Const(kv, nul) {
-                                    if !nul { return SumColOff{col: c, delta: if op == 0 { kv } else { -kv }, fitBits: fitBits} }
-                                }
-                                else {}
-                            }
-                        }
-                    }
-                    else {}
-                }
-                if op == 0 {
-                    match &a {
-                        QNode.Const(kv, nul) {
-                            if !nul {
-                                match &b {
-                                    QNode.Col(c) {
-                                        if c >= 0 && c < len(kinds) && kinds[c] == BK_INT { return SumColOff{col: c, delta: kv, fitBits: fitBits} }
-                                    }
-                                    else {}
-                                }
-                            }
-                        }
-                        else {}
-                    }
-                }
-            }
-        }
-        else {}
-    }
-    return SumColOff{col: -1, delta: 0, fitBits: 64}
-}
-
-fn sumColOffset(n: &BNode, kinds: &[]int): SumColOff {
-    match n {
-        BNode.Pure(q) { return sumColOffsetQ(&q, kinds) }
-        else { return SumColOff{col: -1, delta: 0, fitBits: 64} }
-    }
+    return ag.eatAccum(b, idx, &gid)
 }
 
 // Each call's state added to for b's rows idx (gid: their groups).
@@ -7486,33 +7324,7 @@ fn (ag: mut &AggSt) accum(specs: &[]BSpec, b: &Batch, idx: &[]int, gid: &[]int, 
                                             }
                                         }
                                         if hit >= 0 {
-                                            let lv = &cseVec[hit]
-                                            var fused = false
-                                            match rhs {
-                                                QNode.DArith(yop, yx, ysa, yy, ysb) {
-                                                    if (yop == 0 || yop == 1) && ysa == ysb {
-                                                        match &yx {
-                                                            QNode.Const(kv, nul) {
-                                                                if !nul {
-                                                                    match &yy {
-                                                                        QNode.Col(cy) {
-                                                                            try lexdb_query.accumDecCseMulAddSub(lv, yop, kv, b, cy, idx, gid, one, mut &ag.an[si], mut &ag.adec[si])
-                                                                            fused = true
-                                                                        }
-                                                                        else {}
-                                                                    }
-                                                                }
-                                                            }
-                                                            else {}
-                                                        }
-                                                    }
-                                                }
-                                                else {}
-                                            }
-                                            if !fused {
-                                                let rv = try lexdb_query.bEvalPure(rhs, b, idx)
-                                                try lexdb_query.accumDecCseMulVec(lv, &rv, gid, one, mut &ag.an[si], mut &ag.adec[si])
-                                            }
+                                            try lexdb_query.accumDecCseMul(&cseVec[hit], rhs, b, idx, gid, one, mut &ag.an[si], mut &ag.adec[si])
                                             continue
                                         }
                                     }
@@ -7536,14 +7348,19 @@ fn (ag: mut &AggSt) accum(specs: &[]BSpec, b: &Batch, idx: &[]int, gid: &[]int, 
         if one && (sp.kind == BA_SUM || sp.kind == BA_AVG) && sp.filter.isNone() && sp.vcol < 0 && sp.dsc < 0 {
             match &sp.arg {
                 Some(ax) {
-                    let sco = sumColOffset(ax, &ag.kinds)
-                    if sco.col >= 0 {
-                        if lexdb_query.accumSumColOffset(sco.col, sco.delta, sco.fitBits, b, idx,
-                                                         mut &sumCol, mut &sumColS, mut &sumColC,
-                                                         mut &sumColMin, mut &sumColMax, mut &sumColOk,
-                                                         mut &ag.an[si], mut &ag.adec[si]) {
-                            continue
+                    match ax {
+                        BNode.Pure(qax) {
+                            let sco = lexdb_query.sumColOffset(&qax, &ag.kinds)
+                            if sco.col >= 0 {
+                                if lexdb_query.accumSumColOffset(sco.col, sco.delta, sco.fitBits, b, idx,
+                                                                 mut &sumCol, mut &sumColS, mut &sumColC,
+                                                                 mut &sumColMin, mut &sumColMax, mut &sumColOk,
+                                                                 mut &ag.an[si], mut &ag.adec[si]) {
+                                    continue
+                                }
+                            }
                         }
+                        else {}
                     }
                 }
                 None {}
@@ -7618,11 +7435,8 @@ fn genRows(gc: &GCall, accs: mut &[]Acc, b: &Batch, rows: &[]int, gids: &[]int):
     return Ok(Unit{})
 }
 
-// Group g's first row (the query's columns, those kept; first: nq of them) and each
-// call's accumulator (accs), as the row engine's holds them.
-fn (ag: mut &AggSt) groupAt(g: int, first: mut &[]Val, accs: mut &[]Acc): Result[Unit, DbErr] {
+fn (ag: mut &AggSt) fillFirstAt(g: int, first: mut &[]Val) {
     let nf = len(ag.fcols)
-    let ns = len(ag.specs)
     for fi in 0..nf { first[ag.fcols[fi]] = replace(mut &ag.fv[g * nf + fi], Val.Null) }
     if ag.elideText {
         first[ag.textCol] = if g == ag.nullGroup { Val.Null } else { Val.Text(ag.textHt.keyAt(g)) }
@@ -7647,67 +7461,62 @@ fn (ag: mut &AggSt) groupAt(g: int, first: mut &[]Val, accs: mut &[]Acc): Result
         decodeCompKey(&ag.keyHt.keyAt(g), &ag.compCols, &ag.compTypes, first)
     }
     for sy in ag.synth { first[sy.doc] = Val.Text(jsonSynthDoc(&sy, first)) }
-    for si in 0..ns {
-        let kd = ag.specs[si].kind
-        if kd == BA_GEN {
-            accs[si] = replace(mut &ag.gcs[si].accs[g], lexdb_agg.newAcc())
-            continue
-        }
-        if kd == BA_CNTD {
-            let acc = mut &accs[si]
-            acc.n = ag.asets[si][g].size()
-            acc.sum = Val.Null
-            acc.sumsq = Val.Null
-            acc.val = Val.Null
-            continue
-        }
-        if kd == BA_CNTD_TEXT {
-            let acc = mut &accs[si]
-            acc.n = ag.atsets[si][g].size()
-            acc.sum = Val.Null
-            acc.sumsq = Val.Null
-            acc.val = Val.Null
-            continue
-        }
-        let src = if ag.shareOf[si] >= 0 { ag.shareOf[si] } else { si }
-        let acc = mut &accs[si]
-        acc.n = ag.an[src][g]
-        acc.sum = Val.Null
-        acc.sumsq = Val.Null
-        acc.val = Val.Null
-        if kd == BA_VAR {
-            if acc.n > 0 {
-                acc.sum = Val.Float(ag.afs[si][g])
-                acc.sumsq = Val.Float(ag.afq[si][g])
+}
+
+fn (ag: &AggSt) fillAccAt(g: int, si: int, acc: mut &Acc): Result[Unit, DbErr] {
+    let kd = ag.specs[si].kind
+    acc.sum = Val.Null
+    acc.sumsq = Val.Null
+    acc.val = Val.Null
+    if kd == BA_CNTD { acc.n = ag.asets[si][g].size(); return Ok(Unit{}) }
+    if kd == BA_CNTD_TEXT { acc.n = ag.atsets[si][g].size(); return Ok(Unit{}) }
+    let src = if ag.shareOf[si] >= 0 { ag.shareOf[si] } else { si }
+    acc.n = ag.an[src][g]
+    if acc.n == 0 { return Ok(Unit{}) }
+    if kd == BA_VAR {
+        acc.sum = Val.Float(ag.afs[si][g])
+        acc.sumsq = Val.Float(ag.afq[si][g])
+    } else if kd == BA_AND || kd == BA_OR {
+        acc.val = Val.Bool(ag.amm[si][g] != 0)
+    } else if ag.specs[si].vcol >= 0 {
+        if kd == BA_SUM || kd == BA_AVG { acc.sum = ag.aval[si][g].clone() }
+        if kd == BA_MIN || kd == BA_MAX { acc.val = ag.aval[si][g].clone() }
+    } else if ag.specs[si].dsc >= 0 {
+        // as the row engine's Decimal sum of the same values (display scale dsc)
+        let ds = ag.specs[si].dsc
+        if kd == BA_SUM || kd == BA_AVG {
+            match lexdb_vec.sumVal(ag.adec[src][g], ds) {
+                Some(v) { acc.sum = v }
+                None { return Err(lexdb_ops.decErr()) }
             }
-        } else if kd == BA_AND || kd == BA_OR {
-            if acc.n > 0 { acc.val = Val.Bool(ag.amm[si][g] != 0) }
-        } else if acc.n > 0 && ag.specs[si].vcol >= 0 {
-            if kd == BA_SUM || kd == BA_AVG { acc.sum = ag.aval[si][g].clone() }
-            if kd == BA_MIN || kd == BA_MAX { acc.val = ag.aval[si][g].clone() }
-        } else if acc.n > 0 && ag.specs[si].dsc >= 0 {
-            // as the row engine's Decimal sum of the same values (display scale dsc)
-            let ds = ag.specs[si].dsc
-            if kd == BA_SUM || kd == BA_AVG {
-                match lexdb_vec.sumVal(ag.adec[src][g], ds) {
+        }
+        if kd == BA_MIN || kd == BA_MAX { acc.val = lexdb_rows.decVal(ag.amm[si][g], ds) }
+    } else {
+        if kd == BA_SUM || kd == BA_AVG {
+            let u = ag.adec[src][g]
+            if u >= i128(-9223372036854775807 - 1) && u <= i128(9223372036854775807) {
+                acc.sum = Val.Int(int(u))
+            } else {
+                match lexdb_vec.sumVal(u, 0) {
                     Some(v) { acc.sum = v }
                     None { return Err(lexdb_ops.decErr()) }
                 }
             }
-            if kd == BA_MIN || kd == BA_MAX { acc.val = lexdb_rows.decVal(ag.amm[si][g], ds) }
-        } else if acc.n > 0 {
-            if kd == BA_SUM || kd == BA_AVG {
-                let u = ag.adec[src][g]
-                if u >= i128(-9223372036854775807 - 1) && u <= i128(9223372036854775807) {
-                    acc.sum = Val.Int(int(u))
-                } else {
-                    match lexdb_vec.sumVal(u, 0) {
-                        Some(v) { acc.sum = v }
-                        None { return Err(lexdb_ops.decErr()) }
-                    }
-                }
-            }
-            if kd == BA_MIN || kd == BA_MAX { acc.val = if ag.specs[si].tz { Val.Tstz(ag.amm[si][g]) } else { Val.Int(ag.amm[si][g]) } }
+        }
+        if kd == BA_MIN || kd == BA_MAX { acc.val = if ag.specs[si].tz { Val.Tstz(ag.amm[si][g]) } else { Val.Int(ag.amm[si][g]) } }
+    }
+    return Ok(Unit{})
+}
+
+// Group g's first row (the query's columns, those kept; first: nq of them) and each
+// call's accumulator (accs), as the row engine's holds them.
+fn (ag: mut &AggSt) groupAt(g: int, first: mut &[]Val, accs: mut &[]Acc): Result[Unit, DbErr] {
+    ag.fillFirstAt(g, first)
+    for si in 0..len(ag.specs) {
+        if ag.specs[si].kind == BA_GEN {
+            accs[si] = replace(mut &ag.gcs[si].accs[g], lexdb_agg.newAcc())
+        } else {
+            try ag.fillAccAt(g, si, mut &accs[si])
         }
     }
     return Ok(Unit{})
@@ -7825,39 +7634,18 @@ fn (ag: mut &AggSt) flushSorted(rowLen: int, top: &TopAgg, hb: &HavBound,
         let kd = ag.specs[si].kind
         if kd == BA_GEN {
             ag.gcs[si].accs[0] = replace(mut &ag.gcs[si].accs[last], lexdb_agg.newAcc())
-            while len(ag.gcs[si].accs) > 1 { let gone = pop(mut &ag.gcs[si].accs) }
+            while len(ag.gcs[si].accs) > 1 { let _ = pop(mut &ag.gcs[si].accs) }
             continue
         }
-        if kd == BA_CNTD {
-            ag.asets[si][0] = replace(mut &ag.asets[si][last], lexdb_ht.newIntSet())
-            while len(ag.asets[si]) > 1 { let gone = pop(mut &ag.asets[si]) }
-            continue
-        }
-        if kd == BA_CNTD_TEXT {
-            ag.atsets[si][0] = replace(mut &ag.atsets[si][last], lexdb_ht.newTwoLevelArena(false))
-            while len(ag.atsets[si]) > 1 { let gone = pop(mut &ag.atsets[si]) }
-            continue
-        }
-        ag.an[si][0] = ag.an[si][last]
-        while len(ag.an[si]) > 1 { let gone = pop(mut &ag.an[si]) }
-        if kd == BA_VAR {
-            ag.afs[si][0] = ag.afs[si][last]
-            ag.afq[si][0] = ag.afq[si][last]
-            while len(ag.afs[si]) > 1 { let gone = pop(mut &ag.afs[si]) }
-            while len(ag.afq[si]) > 1 { let gone = pop(mut &ag.afq[si]) }
-        } else if kd == BA_AND || kd == BA_OR {
-            ag.amm[si][0] = ag.amm[si][last]
-            while len(ag.amm[si]) > 1 { let gone = pop(mut &ag.amm[si]) }
-        } else if ag.specs[si].vcol >= 0 || ag.gens[si].isSome() {
-            ag.aval[si][0] = replace(mut &ag.aval[si][last], Val.Null)
-            while len(ag.aval[si]) > 1 { let gone = pop(mut &ag.aval[si]) }
-        } else if kd == BA_SUM || kd == BA_AVG {
-            ag.adec[si][0] = ag.adec[si][last]
-            while len(ag.adec[si]) > 1 { let gone = pop(mut &ag.adec[si]) }
-        } else if kd == BA_MIN || kd == BA_MAX {
-            ag.amm[si][0] = ag.amm[si][last]
-            while len(ag.amm[si]) > 1 { let gone = pop(mut &ag.amm[si]) }
-        }
+        let hasVal = ag.specs[si].vcol >= 0 || ag.gens[si].isSome()
+        lexdb_query.copyAccCol(0, last, kd, hasVal,
+                               mut &ag.an[si], mut &ag.amm[si], mut &ag.adec[si],
+                               mut &ag.afs[si], mut &ag.afq[si], mut &ag.aval[si],
+                               mut &ag.asets[si], mut &ag.atsets[si])
+        lexdb_query.truncAccCol(1, kd, hasVal,
+                                mut &ag.an[si], mut &ag.amm[si], mut &ag.adec[si],
+                                mut &ag.afs[si], mut &ag.afq[si], mut &ag.aval[si],
+                                mut &ag.asets[si], mut &ag.atsets[si])
     }
     ag.ngroups = 1
     ag.lastG = 0
@@ -7870,54 +7658,8 @@ fn (ag: mut &AggSt) flushSorted(rowLen: int, top: &TopAgg, hb: &HavBound,
 // a call whose state groupAt moves (BA_GEN, a generic argument's: vcol -2).
 fn (ag: &AggSt) accsPeek(g: int, accs: mut &[]Acc): Result[bool, DbErr] {
     for si in 0..len(ag.specs) {
-        let kd = ag.specs[si].kind
-        if kd == BA_GEN || ag.specs[si].vcol == -2 { return Ok(false) }
-        let acc = mut &accs[si]
-        acc.sum = Val.Null
-        acc.sumsq = Val.Null
-        acc.val = Val.Null
-        if kd == BA_CNTD {
-            acc.n = ag.asets[si][g].size()
-            continue
-        }
-        if kd == BA_CNTD_TEXT {
-            acc.n = ag.atsets[si][g].size()
-            continue
-        }
-        let src = if ag.shareOf[si] >= 0 { ag.shareOf[si] } else { si }
-        acc.n = ag.an[src][g]
-        if acc.n == 0 { continue }
-        if kd == BA_VAR {
-            acc.sum = Val.Float(ag.afs[si][g])
-            acc.sumsq = Val.Float(ag.afq[si][g])
-        } else if kd == BA_AND || kd == BA_OR {
-            acc.val = Val.Bool(ag.amm[si][g] != 0)
-        } else if ag.specs[si].vcol >= 0 {
-            if kd == BA_SUM || kd == BA_AVG { acc.sum = ag.aval[si][g].clone() }
-            if kd == BA_MIN || kd == BA_MAX { acc.val = ag.aval[si][g].clone() }
-        } else if ag.specs[si].dsc >= 0 {
-            let ds = ag.specs[si].dsc
-            if kd == BA_SUM || kd == BA_AVG {
-                match lexdb_vec.sumVal(ag.adec[src][g], ds) {
-                    Some(v) { acc.sum = v }
-                    None { return Err(lexdb_ops.decErr()) }
-                }
-            }
-            if kd == BA_MIN || kd == BA_MAX { acc.val = lexdb_rows.decVal(ag.amm[si][g], ds) }
-        } else {
-            if kd == BA_SUM || kd == BA_AVG {
-                let u = ag.adec[src][g]
-                if u >= i128(-9223372036854775807 - 1) && u <= i128(9223372036854775807) {
-                    acc.sum = Val.Int(int(u))
-                } else {
-                    match lexdb_vec.sumVal(u, 0) {
-                        Some(v) { acc.sum = v }
-                        None { return Err(lexdb_ops.decErr()) }
-                    }
-                }
-            }
-            if kd == BA_MIN || kd == BA_MAX { acc.val = if ag.specs[si].tz { Val.Tstz(ag.amm[si][g]) } else { Val.Int(ag.amm[si][g]) } }
-        }
+        if ag.specs[si].kind == BA_GEN || ag.specs[si].vcol == -2 { return Ok(false) }
+        try ag.fillAccAt(g, si, mut &accs[si])
     }
     return Ok(true)
 }
@@ -7998,13 +7740,18 @@ fn (ag: mut &AggSets) finishKey(nq: int, top: &TopAgg, tk: &TopKey, cx: &Ctx, gi
     collections.sort(mut &cand)
     topKeyRuns += 1
     let rowLen = aggRowLenOf(&ag.ags[0])
-    for g in cand {
-        var first: []Val = array(rowLen, Val.Null)
-        var gaccs = lexdb_agg.newAccs(ns)
-        try ag.ags[0].groupAt(g, mut &first, mut &gaccs)
-        try give(mut &first, -1, mut &gaccs)
-    }
+    try emitGroupIds(mut &ag.ags[0], &cand, rowLen, ns, give)
     return Ok(true)
+}
+
+fn emitGroupIds(ag: mut &AggSt, gids: &[]int, rowLen: int, ns: int,
+                give: &fn(mut &[]Val, int, mut &[]Acc): Result[Unit, DbErr]): Result[Unit, DbErr] {
+    var first: []Val = array(rowLen, Val.Null)
+    var accs = lexdb_agg.newAccs(ns)
+    for g in gids {
+        try emitGroup(ag, g, -1, rowLen, ns, give, mut &first, mut &accs)
+    }
+    return Ok(Unit{})
 }
 
 fn (ag: mut &AggSets) finishTop(nq: int, top: &TopAgg, give: &fn(mut &[]Val, int, mut &[]Acc): Result[Unit, DbErr]): Result[Unit, DbErr] {
@@ -8038,11 +7785,7 @@ fn (ag: mut &AggSets) finishTop(nq: int, top: &TopAgg, give: &fn(mut &[]Val, int
             }
         }
         if didTop {
-            var first: []Val = array(rowLen, Val.Null)
-            var accs = lexdb_agg.newAccs(ns)
-            for g in keepGids {
-                try emitGroup(mut &ag.ags[0], g, -1, rowLen, ns, give, mut &first, mut &accs)
-            }
+            try emitGroupIds(mut &ag.ags[0], &keepGids, rowLen, ns, give)
             return Ok(Unit{})
         }
     }
@@ -17349,19 +17092,8 @@ fn mergeGroupAccs(dst: mut &AggSt, dg: int, src: mut &ParAggState, sg: int, skip
         if sp.vcol >= 0 {
             let sn = src.an[si][sg]
             if sn == 0 { continue }
-            let dn = dst.an[si][dg]
-            if dn == 0 || lexdb_ops.isNull(&dst.aval[si][dg]) {
-                dst.aval[si][dg] = replace(mut &src.aval[si][sg], Val.Null)
-            } else if kd == BA_SUM || kd == BA_AVG {
-                dst.aval[si][dg] = try lexdb_agg.sumAdd(&dst.aval[si][dg], &src.aval[si][sg])
-            } else {
-                let mx = kd == BA_MAX
-                let x = try lexdb_ops.compare(&src.aval[si][sg], &dst.aval[si][dg])
-                if lexdb_agg.takes(x, if mx { 1 } else { -1 }, &src.aval[si][sg]) {
-                    dst.aval[si][dg] = replace(mut &src.aval[si][sg], Val.Null)
-                }
-            }
-            dst.an[si][dg] = dn + sn
+            try lexdb_query.mergeAccValPure(mut &dst.an[si], mut &dst.aval[si], dg, sn,
+                                            replace(mut &src.aval[si][sg], Val.Null), kd)
             continue
         }
         try lexdb_query.mergeAccNonVal(mut &dst.an[si], mut &dst.amm[si], mut &dst.adec[si],
@@ -17513,8 +17245,7 @@ fn mergeParAgg(dst: mut &AggSt, src: mut &ParAggState, top: &TopAgg, streamOn: b
                 let kh = src.textHt.hashAt(sg)
                 dg = dst.textHt.getHash(src.textHt.keySliceAt(sg), kh)
                 if dg < 0 {
-                    let klen = len(src.textHt.keySliceAt(sg))
-                    dg = try addParGroup(dst, src, sg, klen)
+                    dg = try addParGroup(dst, src, sg, len(src.textHt.keySliceAt(sg)))
                     dst.textHt.putHash(src.textHt.keySliceAt(sg), kh, dg)
                 }
             }
@@ -17528,8 +17259,7 @@ fn mergeParAgg(dst: mut &AggSt, src: mut &ParAggState, top: &TopAgg, streamOn: b
         let kh = src.keyHt.hashAt(sg)
         var dg = dst.keyHt.getHash(src.keyHt.keySliceAt(sg), kh)
         if dg < 0 {
-            let klen = len(src.keyHt.keySliceAt(sg))
-            dg = try addParGroup(dst, src, sg, klen)
+            dg = try addParGroup(dst, src, sg, len(src.keyHt.keySliceAt(sg)))
             dst.keyHt.putHash(src.keyHt.keySliceAt(sg), kh, dg)
         }
         try mergeGroupAccs(dst, dg, src, sg, false)
