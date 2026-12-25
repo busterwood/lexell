@@ -720,6 +720,9 @@ def test_gate49b_nonstop_failover_and_partition_policies(tmpdir: Path, kbuild: P
     node2_partitioned = threading.Event()
     node2_healed = threading.Event()
     node1_killed = threading.Event()
+    node1_booted: list[int] = []        # where in logs[1] its second life begins
+    node1_cmd: list[str] = []
+    killed_rc: list[int] = []
     kill_ts: list[float] = [0.0]
 
     try:
@@ -790,6 +793,8 @@ def test_gate49b_nonstop_failover_and_partition_policies(tmpdir: Path, kbuild: P
                 "-device", f"virtio-net-pci,netdev=n0,mac={NODE_MACS[i]},disable-legacy=on",
                 "-cdrom", str(iso_path),
             ]
+            if i == 1:
+                node1_cmd = cmd
             procs.append(subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT))
 
         t0 = time.monotonic()
@@ -812,6 +817,15 @@ def test_gate49b_nonstop_failover_and_partition_policies(tmpdir: Path, kbuild: P
                         kill_ts[0] = time.monotonic()
                         node1_killed.set()
                         print(f"  [PSU Explosion] Sent SIGKILL (kill -9) to Node 1 QEMU pid={procs[1].pid}")
+                    elif "GATE49_STEP4_BOOT_NODE1" in line_s and not node1_booted:
+                        killed_rc.append(procs[1].wait(timeout=5.0))
+                        thrs[1].join(timeout=2.0)
+                        node1_booted.append(len(logs[1]))
+                        procs[1] = subprocess.Popen(node1_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                                    stderr=subprocess.STDOUT)
+                        thrs[1] = threading.Thread(target=reader_thr, args=(1, procs[1]), daemon=True)
+                        thrs[1].start()
+                        print(f"  [PSU Explosion] Booted Node 1 again, QEMU pid={procs[1].pid}")
                 elif idx == 2:
                     if "GATE49_SURVIVE_PARTITION_PASS" in line_s and not node2_healed.is_set():
                         sw.unblock_mac(NODE_MACS[2])
@@ -830,7 +844,7 @@ def test_gate49b_nonstop_failover_and_partition_policies(tmpdir: Path, kbuild: P
                 rcs[i] = procs[i].wait(timeout=rem)
                 if i == 0 and rcs[0] != 33:
                     raise RuntimeError(f"Gate 49B Node 0 exited early rc={rcs[0]}")
-            rcs[1] = procs[1].wait(timeout=5.0)
+            rcs[1] = procs[1].wait(timeout=10.0)
         except Exception as exc:
             for p in procs:
                 if p.poll() is None:
@@ -855,8 +869,13 @@ def test_gate49b_nonstop_failover_and_partition_policies(tmpdir: Path, kbuild: P
             f"heal={node2_healed.is_set()} kill={node1_killed.is_set()}\n"
             f"--- Node 0 ---\n{full_logs[0]}\n--- Node 2 ---\n{full_logs[2]}"
         )
-    if rcs[1] != -9:
-        raise RuntimeError(f"Gate 49B Node 1 expected rc=-9 (SIGKILL), got rc={rcs[1]}")
+    if killed_rc != [-9]:
+        raise RuntimeError(f"Gate 49B Node 1 expected rc=-9 (SIGKILL), got {killed_rc}")
+    again = "".join(logs[1][node1_booted[0]:])
+    if rcs[1] != 33 or "services: started echo-mark" not in again or "echo-mark exited" in again:
+        raise RuntimeError(f"Gate 49B Node 1 booted again but did not start its service, rc={rcs[1]}\n{again}")
+    if "started ledger/det-ledger" in again or "[det_ledger" in again:
+        raise RuntimeError(f"Gate 49B the old primary came back on Node 1\n{again}")
     for i in [0, 2]:
         if rcs[i] != 33:
             raise RuntimeError(f"Gate 49B surviving Node {i} exited rc={rcs[i]} (expected 33)\n{full_logs[i]}")
