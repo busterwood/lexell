@@ -406,8 +406,10 @@ core 0, was already pending at each return to it, so it got no instruction,
 hundreds of times in a row. A thread that has had less than 10 us since it was
 resumed now keeps the core for 30 us, with the card's interrupts off and the
 inbound ring left for the timer. It needs the TSC-deadline timer. Ordinary system
-calls, pipes and scheduling are unchanged with and without a card. There is no
-test for this.
+calls, pipes and scheduling are unchanged with and without a card.
+`tests/test_lexnet_irq_turn.py` sends datagrams without pause to a socket of core
+0: a thread counting there keeps 7 to 11 % of its speed, and 0.3 % or less with
+the turn taken out.
 
 ### Numbers (QEMU)
 
