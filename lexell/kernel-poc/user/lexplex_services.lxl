@@ -75,13 +75,9 @@ fn keyService(key: &str): str {
     return key[0..end].toStr()
 }
 
-fn overlaps(a: int, aCount: int, b: int, bCount: int): bool {
-    return a > 0 && b > 0 && a < b + bCount && b < a + aCount
-}
-
 // What a deploy changes under "spawn/", in the same proposal as the service's rows:
-// its own entry; the entries that its start would kill on the node, another service on
-// the same port; and the entry of a role that it replaces.
+// its own entry; the entries that its start would kill on the node, another service of
+// the same team on the same port; and the entry of a role that it replaces.
 pub fn deployOps(
     rows: &[]raft.CatalogKV, name: &str, role: &str, node: int, req: &conf.SpawnReq
 ): []raft.CatalogOp {
@@ -101,7 +97,8 @@ pub fn deployOps(
         } else {
             match json.decode[conf.SpawnEntry](&kv.val) {
                 Ok(o) {
-                    gone = o.node == node && overlaps(port, count, conf.optInt(&o.req.targetPort, 0), conf.optInt(&o.req.count, 1))
+                    gone = o.node == node && conf.optStr(&o.req.teamName) == conf.optStr(&req.teamName) &&
+                           conf.portsOverlap(port, count, conf.optInt(&o.req.targetPort, 0), conf.optInt(&o.req.count, 1))
                 }
                 Err(_) {}
             }
@@ -111,6 +108,190 @@ pub fn deployOps(
     append(mut &ops, raft.CatalogOp{treeKind: raft.CAT_META, isDel: false, key: mine,
         val: "{\"node\":" + node.toStr() + ",\"req\":" + json.encode(req) + "}"})
     return ops
+}
+
+// ---- Ports: a node's port is one team's
+//
+// A deploy would otherwise stop another team's service, or take what comes to it. The
+// operator's services count as a team of their own, "".
+
+pub type PortUse = record {
+    pub node: int                       // -1: every node (an ingress port)
+    pub port: int
+    pub count: int
+}
+
+// What a service takes: the replicas' ports, a standby's port for replication (which the
+// active names too, with the standby's node) and the ingress port.
+pub fn portsOf(
+    node: int, port: int, count: int, standbyAddr: &str, replNode: int, replPort: int, ingress: int
+): []PortUse {
+    var uses = [PortUse{node: node, port: port, count: count}]
+    if len(standbyAddr) > 0 { append(mut &uses, PortUse{node: node, port: conf.addrPort(standbyAddr), count: 1}) }
+    if replNode >= 0 { append(mut &uses, PortUse{node: replNode, port: replPort, count: 1}) }
+    if ingress > 0 { append(mut &uses, PortUse{node: -1, port: ingress, count: 1}) }
+    return uses
+}
+
+fn clash(mine: &[]PortUse, theirs: &[]PortUse): bool {
+    for a in mine {
+        for b in theirs {
+            if (a.node < 0 || b.node < 0 || a.node == b.node) && conf.portsOverlap(a.port, a.count, b.port, b.count) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+fn specField(spec: &str, key: &str): str {
+    for part in strings.splitByte(spec, byte(',')) {
+        if strings.startsWith(&part, &(key + "=")) { return part[(len(key) + 1)..len(part)].toStr() }
+    }
+    return ""
+}
+
+// Whether a service of a team other than `team` has one of the ports in `mine`. What
+// runs is in the spawn entries; a service from before they were has placements only.
+pub fn portTaken(
+    name: &str, team: &str, mine: &[]PortUse,
+    svcRows: &[]raft.CatalogKV, places: &[]raft.CatalogKV, meta: &[]raft.CatalogKV
+): bool {
+    var others: FastMap[str, int] = newFastMap()           // name to its replicas
+    var listed: FastMap[str, bool] = newFastMap()          // has a spawn entry
+    for kv in svcRows {
+        if isRowName(&kv.key) || kv.key == name || specField(&kv.val, "team") == team { continue }
+        others.put(kv.key.clone(), strings.parseIntOpt(&specField(&kv.val, "replicas")).unwrapOr(1))
+    }
+    for kv in meta {
+        if !strings.startsWith(&kv.key, SPAWN_PREFIX) { continue }
+        let svc = keyService(&kv.key[len(SPAWN_PREFIX)..len(kv.key)].toStr())
+        if !others.has(&svc) { continue }
+        match json.decode[conf.SpawnEntry](&kv.val) {
+            Ok(e) {
+                listed.put(svc, true)
+                let standby = if conf.optStr(&e.req.role) == "HotStandby" { conf.optStr(&e.req.arg3) } else { "" }
+                let theirs = portsOf(e.node, conf.optInt(&e.req.targetPort, 0), conf.optInt(&e.req.count, 1),
+                                     &standby, -1, 0, 0)
+                if clash(mine, &theirs) { return true }
+            }
+            Err(_) {}
+        }
+    }
+    for kv in places {
+        let svc = keyService(&kv.key)
+        if !others.has(&svc) || listed.has(&svc) { continue }
+        let node = strings.parseIntOpt(&specField(&kv.val, "node")).unwrapOr(-2)
+        let theirs = portsOf(node, conf.addrPort(&specField(&kv.val, "target")), others.getOr(&svc, 1), "", -1, 0, 0)
+        if clash(mine, &theirs) { return true }
+    }
+    // Ingress ports, and the standby's port that a lease names.
+    for kv in svcRows {
+        var node = -1
+        var port = 0
+        if strings.startsWith(&kv.key, "net/") && others.has(&kv.key[4..len(kv.key)].toStr()) {
+            match json.decode[conf.NetRules](&kv.val) { Ok(r) { port = r.ingressPort } Err(_) {} }
+        } else if strings.startsWith(&kv.key, "vip/route/") && others.has(&kv.key[10..len(kv.key)].toStr()) {
+            match json.decode[conf.VipSyncReq](&kv.val) { Ok(r) { port = conf.optInt(&r.ingressPort, 0) } Err(_) {} }
+        } else if strings.startsWith(&kv.key, "lease/") && others.has(&kv.key[6..len(kv.key)].toStr()) {
+            match json.decode[conf.LeaseInitReq](&kv.val) {
+                Ok(l) { node = l.standbyNode; port = l.standbyReplPort }
+                Err(_) {}
+            }
+        }
+        let theirs = [PortUse{node: node, port: port, count: 1}]
+        if port > 0 && clash(mine, &theirs) { return true }
+    }
+    return false
+}
+
+pub type Refusal = record {
+    pub status: str
+    pub error: str
+}
+
+fn refusal(status: &str, error: &str): Refusal { return Refusal{status: status.clone(), error: error.clone()} }
+
+fn rows(mbox: &task.Shared[rt.Mailbox], kind: int): Result[[]raft.CatalogKV, Refusal] {
+    let task.Handoff{promise: p, future: f} = task.promise[[]raft.CatalogKV]()
+    rt.postCmd(mbox, rt.RaftCmd.GetCatalog{kind: kind, done: p})
+    match f.waitFor(2000) {
+        Ok(r) { return Ok(r) }
+        Err(_) { return Err(refusal("503 Service Unavailable", "service catalog unavailable")) }
+    }
+}
+
+// PORT_TAKEN unless the ports are free of other teams' services, as far as this node's
+// catalog knows.
+pub fn checkPorts(mbox: &task.Shared[rt.Mailbox], name: &str, team: &str, uses: &[]PortUse): Result[int, Refusal] {
+    let svcRows = try rows(mbox, raft.CAT_SERVICES)
+    let places = try rows(mbox, raft.CAT_PLACEMENTS)
+    let meta = try rows(mbox, raft.CAT_META)
+    if portTaken(name, team, uses, &svcRows, &places, &meta) { return Err(refusal("409 Conflict", "PORT_TAKEN")) }
+    return Ok(0)
+}
+
+// Until the leader has applied all that is in its log: what an earlier deploy wrote
+// is then in the catalog, or will never be.
+fn settled(mbox: &task.Shared[rt.Mailbox]): Result[int, Refusal] {
+    for _try in 0..300 {
+        let task.Handoff{promise: p, future: f} = task.promise[rt.NodeStatus]()
+        rt.postCmd(mbox, rt.RaftCmd.GetStatus{done: p})
+        match f.waitFor(2000) {
+            Ok(st) {
+                if st.role != raft.ROLE_LEADER { return Err(refusal("503 Service Unavailable", "not leader")) }
+                if st.settled { return Ok(0) }
+            }
+            Err(_) {}
+        }
+        let _ = task.sleep(10)
+    }
+    return Err(refusal("503 Service Unavailable", "catalog busy"))
+}
+
+// Writes a deploy's rows, with its spawn entry, and returns their Raft index. The leader
+// does this for one deploy at a time, from a settled catalog, so of two that want one
+// port the later sees the earlier and is refused: conflicting rows never enter the log.
+pub fn proposeDeploy(
+    rtSt: &task.Shared[rt.RuntimeState], mbox: &task.Shared[rt.Mailbox],
+    base: &[]raft.CatalogOp, name: &str, role: &str, node: int, uses: &[]PortUse, req: &conf.SpawnReq
+): Result[u64, Refusal] {
+    while true {
+        var mine = false
+        rtSt.with(fn(r: mut &rt.RuntimeState) {
+            if !r.desired.deploying { r.desired.deploying = true; mine = true }
+        })
+        if mine { break }
+        let _ = task.sleep(5)
+    }
+    let res = proposeLocked(mbox, base, name, role, node, uses, req)
+    rtSt.with(fn(r: mut &rt.RuntimeState) { r.desired.deploying = false })
+    return res
+}
+
+fn proposeLocked(
+    mbox: &task.Shared[rt.Mailbox],
+    base: &[]raft.CatalogOp, name: &str, role: &str, node: int, uses: &[]PortUse, req: &conf.SpawnReq
+): Result[u64, Refusal] {
+    let _leader = try settled(mbox)
+    let _free = try checkPorts(mbox, name, &conf.optStr(&req.teamName), uses)
+    let meta = try rows(mbox, raft.CAT_META)
+    var ops: []raft.CatalogOp = []
+    for op in base {
+        append(mut &ops, raft.CatalogOp{treeKind: op.treeKind, isDel: op.isDel, key: op.key.clone(), val: op.val.clone()})
+    }
+    for op in deployOps(&meta, name, role, node, req) { append(mut &ops, op) }
+    let task.Handoff{promise: p, future: f} = task.promise[Result[u64, str]]()
+    rt.postCmd(mbox, rt.RaftCmd.Propose{ops: ops, done: p})
+    match f.waitFor(3000) {
+        Ok(r) {
+            match r {
+                Ok(idx) { return Ok(idx) }
+                Err(e) { return Err(refusal("503 Service Unavailable", &e)) }
+            }
+        }
+        Err(_) { return Err(refusal("504 Gateway Timeout", "raft timeout")) }
+    }
 }
 
 // /containers/stop: what is assigned to the node now stays stopped until it is deployed
@@ -339,7 +520,7 @@ fn unfit(rtSt: &task.Shared[rt.RuntimeState], req: &conf.SpawnReq): str {
             }
         }
         for m in &r.managed {
-            if m.pid > i32(0) && m.service != name && overlaps(port, count, m.targetPort, 1) { why = "another service has its port" }
+            if m.pid > i32(0) && m.service != name && conf.portsOverlap(port, count, m.targetPort, 1) { why = "another service has its port" }
         }
         // A service must not run before its own rules do.
         if len(why) == 0 && r.netApplied.getOr(&name, "") != r.netRules.getOr(&name, "") { why = "wait" }

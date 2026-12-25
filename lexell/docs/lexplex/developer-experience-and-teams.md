@@ -112,6 +112,11 @@ A deployed service is kept running until you remove it.
   DNS name, the network rules, the leases and the placements. If the node that ran it is off, it is
   not started when the node returns; the command lists such nodes in `nodesNotReached`.
 - Services deployed before this behaviour existed are restarted only after their next deploy.
+- **A node's port belongs to one team.** A deploy is refused with `PORT_TAKEN` if it would take a
+  port that another team's service has on that node (a replica's port or a standby's replication
+  port), another team's ingress port, or an ingress port that is another team's service port. The
+  operator's services count as another team, in both directions. Your own team's deploy on the same
+  port replaces your service, as before.
 
 ---
 

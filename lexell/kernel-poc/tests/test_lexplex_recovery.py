@@ -5,6 +5,7 @@ cluster (scripts/lexplex-dev), from the host:
   - a node that was killed runs its services again, without a new deploy;
   - a process that crashes is started again, one that exits with 0 is not;
   - a replica that is down gets no connections;
+  - a team cannot take a node's port from another team's service;
   - `lexctl remove` takes a service away for good, also from a node that was off."""
 from __future__ import annotations
 
@@ -38,9 +39,9 @@ class Cluster:
             raise RuntimeError(f"lexplex-dev {' '.join(args)}: {r.stdout}{r.stderr}")
         return r.stdout + r.stderr
 
-    def get(self, svc: str, path: str = "") -> tuple[int, str]:
+    def get(self, svc: str, path: str = "", team: str = "dev") -> tuple[int, str]:
         try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{self.port + 1}/ingress/dev/{svc}/{path}", timeout=5) as r:
+            with urllib.request.urlopen(f"http://127.0.0.1:{self.port + 1}/ingress/{team}/{svc}/{path}", timeout=5) as r:
                 return r.status, r.read().decode()
         except urllib.error.HTTPError as e:
             return e.code, e.read().decode()
@@ -50,13 +51,13 @@ class Cluster:
     def console(self, node: int) -> str:
         return (self.d / f"node{node}" / "console.log").read_text(errors="replace")
 
-    def manifest(self, name: str, node: int, replicas: int, target_port: int) -> Path:
+    def manifest(self, name: str, node: int, replicas: int, target_port: int, team: str = "dev") -> Path:
         root = self.d / "rootfs" / name
         (root / "bin").mkdir(parents=True, exist_ok=True)
         (root / "tmp").mkdir(exist_ok=True)
         shutil.copy2(self.d / "gate64_app", root / "bin" / "app")
         y = self.d / f"{name}.yaml"
-        y.write_text(f"team: dev\nservice: {name}\nrootfs: {root}\nentry: /bin/app\ntarget_node: {node}\n"
+        y.write_text(f"team: {team}\nservice: {name}\nrootfs: {root}\nentry: /bin/app\ntarget_node: {node}\n"
                      f"replicas: {replicas}\nport: 8080\ntarget_port: {target_port}\nmemory: 16M\nexpose_ingress: true\n")
         return y
 
@@ -72,8 +73,8 @@ def until(what: str, seconds: float, ask):
         time.sleep(0.2)
 
 
-def answers(c: Cluster, svc: str):
-    st, body = c.get(svc)
+def answers(c: Cluster, svc: str, team: str = "dev"):
+    st, body = c.get(svc, team=team)
     m = re.match(r"ok port (\d+) pid (\d+)", body)
     return (int(m[1]), int(m[2])) if st == 200 and m else None
 
@@ -143,6 +144,48 @@ def down_replica(c: Cluster) -> None:
         raise RuntimeError(f"{len(bad)} of 40 requests did not reach the replica that is up: {bad[:3]}")
 
 
+def second_team(c: Cluster) -> list[str]:
+    """Grants team qa, and returns the lexctl arguments that act as it."""
+    keys = c.d / "qa"
+    if not keys.exists():
+        e2e.run_checked([str(c.d / "bin" / "lexctl"), "admin", "keygen", "--team", "qa", "--out", str(keys)])
+        grant = keys / "grant.yaml"
+        grant.write_text(f"team: qa\nteam_id: 2\npub_key_file: {keys / 'qa.pub'}\nmax_memory: 512M\n"
+                         "max_replicas: 16\nmax_tasks: 64\nmax_qos: latency-sla\nttl_sec: 31536000\n"
+                         "allowed_ingress_ports: [8080]\n")
+        c.dev("ctl", "admin", "grant", "issue", "-f", str(grant))
+    return ["ctl", "--team", "qa", "--key", str(keys / "qa.key")]
+
+
+def port_takeover(c: Cluster) -> None:
+    deploy(c, "owner", 1, 2, 18092)
+    qa = second_team(c)
+    before = until("owner answers", 10, lambda: answers(c, "owner"))
+    pids = lambda: {answers(c, "owner") for _ in range(8)}
+    owned = pids()
+    # Its second replica's port, so the range and not the first port decides.
+    out = c.dev(*qa, "up", "-f", str(c.manifest("squat", 1, 1, 18093, team="qa")), ok=False)
+    if "PORT_TAKEN" not in out or "owner" in out:
+        raise RuntimeError(f"deploying on another team's port: {out}")
+    time.sleep(1.5)
+    if pids() != owned:
+        raise RuntimeError(f"another team's deploy replaced the service: {before} {owned} -> {pids()}")
+    # Two teams at the same moment: one gets the port, and keeps it.
+    lexctl = [str(DEV), "--dir", str(c.d), "--port", str(c.port)]
+    both = [subprocess.Popen([*lexctl, *as_team, "up", "-f", str(c.manifest(name, 2, 1, 18095, team=team))],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            for team, name, as_team in (("dev", "first", ["ctl"]), ("qa", "second", qa))]
+    outs = [p.communicate(timeout=120)[0] for p in both]
+    won = [p.returncode == 0 for p in both]
+    if sorted(won) != [False, True] or "PORT_TAKEN" not in outs[won.index(False)]:
+        raise RuntimeError(f"two deploys on one port: {[p.returncode for p in both]} {outs}")
+    name, team = ("first", "dev") if won[0] else ("second", "qa")
+    _, pid = until(f"{name} answers", 10, lambda: answers(c, name, team))
+    time.sleep(1.5)
+    if (answers(c, name, team) or (0, 0))[1] != pid:
+        raise RuntimeError(f"the deploy that got the port lost it: {outs}")
+
+
 def remove(c: Cluster) -> None:
     deploy(c, "stays", 2, 1, 18088)
     deploy(c, "gone", 2, 1, 18089)
@@ -175,7 +218,7 @@ def remove(c: Cluster) -> None:
     deploy(c, "here", 1, 1, 18090)
 
 
-SECTIONS = [lost_spawn_call, node_restart, crash_and_exit, down_replica, remove]
+SECTIONS = [lost_spawn_call, node_restart, crash_and_exit, down_replica, port_takeover, remove]
 
 
 def main(only: list[str] | None = None) -> int:

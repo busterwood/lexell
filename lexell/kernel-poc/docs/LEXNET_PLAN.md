@@ -660,6 +660,14 @@ with rules keep their rule, and get this one as well.
 - A service that exited with 0 is started again when its node restarts: it is still
   deployed. An instance started by `/local/spawn` alone is waited for but not restarted.
 - Draining a node means what it did before; the manager does not look at it.
+- A node's port is one team's (the operator's services count as a team). A deploy that
+  would take another team's replica port, standby replication port or ingress port, or
+  whose ingress port is such a port, gets 409 `PORT_TAKEN`, without the other's name. The
+  leader looks before anything is written and again as it writes, one deploy at a time and
+  only when all in its log is applied, so of two deploys for one port the later is refused
+  and never enters the log. A node refuses a spawn that would stop another team's instance.
+  An entry of another team is never deleted by a deploy. In the kernel a plain SYN to an
+  ingress port reaches only a listener of the system, whatever a service has bound there.
 - Connections are looked over by `kernel/netrecheck.lxl`. The node's own connections are
   never closed, but a client from outside on an ingress port that `ingress_from` no longer
   allows is, although a socket of the node accepted it.
