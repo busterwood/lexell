@@ -547,6 +547,29 @@ static int team_only(void) {
     return bad > 100 ? 100 : bad;
 }
 
+/* A socket that was only sent from is in its maker's namespace too, also when a thread of
+ * another core than the leader's made it: the answer of the tenant's own server arrives. */
+static int port_of(int fd);
+static void own_udp_answer(const char *name, int fam) {
+    int srv = udp_socket(fam), c = udp_socket(fam);
+    if (bind_port(srv, fam, 0)) printf("SETUP answer bind errno=%d\n", errno);
+    struct sockaddr_storage from; socklen_t fl = sizeof from;
+    char b[8];
+    int e = sendto_fd(c, fam, fam == AF_INET ? "127.0.0.1" : "::1", port_of(srv));
+    struct pollfd p = { .fd = srv, .events = POLLIN };
+    if (!e && poll(&p, 1, 1000) != 1) e = ETIMEDOUT;
+    if (!e && recvfrom(srv, b, sizeof b, 0, (void *)&from, &fl) != 4) e = errno;
+    if (!e && sendto(srv, "PONG", 4, 0, (void *)&from, fl) != 4) e = errno;
+    p.fd = c;
+    if (!e && poll(&p, 1, 1000) != 1) e = ETIMEDOUT;
+    report(name, 0, e);
+    close(srv); close(c);
+}
+static void udp_answers_far(void) {
+    own_udp_answer("udp-answer-off-core-v4", AF_INET);
+    own_udp_answer("udp-answer-off-core-v6", AF_INET6);
+}
+
 static int tenant(void) {
     if (become_team2(7)) return SETUP_FAILED;
 
@@ -605,6 +628,9 @@ static int tenant(void) {
     s_udpvip = c4;
     s_udpconn = udp_socket(AF_INET);
     if (on_other_core(tenant_remote)) return SETUP_FAILED;
+    own_udp_answer("udp-answer-here-v4", AF_INET);
+    own_udp_answer("udp-answer-here-v6", AF_INET6);
+    if (on_other_core(udp_answers_far)) return SETUP_FAILED;
     return bad > 100 ? 100 : bad;
 }
 
@@ -1712,6 +1738,15 @@ static int ext_mapped(const char *ip, int port) {
     close(fd);
     return e;
 }
+static int ext_ping(const char *ip) {   /* a ping socket made by this thread, wherever it is */
+    int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP);
+    unsigned char echo[8] = { 8, 0, 0xf7, 0xff };
+    struct sockaddr_in a = { .sin_family = AF_INET };
+    inet_pton(AF_INET, ip, &a.sin_addr);
+    int e = sendto(fd, echo, sizeof echo, 0, (void *)&a, sizeof a) < 0 ? errno : 0;
+    close(fd);
+    return e == EACCES ? e : 0;
+}
 static int ext_slot;
 static void ext_cases(int c) {
     int deny = ext_slot == 12 ? 0 : EACCES, only = ext_slot == 11 ? EACCES : 0;
@@ -1725,6 +1760,8 @@ static void ext_cases(int c) {
     EXT("udp-class", deny, ext_udp("10.0.2.9", 7000));
     EXT("udp-mapped-port", deny, ext_mapped("::ffff:10.0.2.2", 7001));
     EXT("udp-mapped-listed", only, ext_mapped("::ffff:10.0.2.2", 7000));
+    EXT("ping-listed", only, ext_ping("10.0.2.2"));
+    EXT("ping-class", deny, ext_ping("10.0.2.9"));
 }
 static void ext_pub_here(int c) { /* one at a time: the steps of two must not mix */
     static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;
