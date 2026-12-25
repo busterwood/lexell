@@ -125,16 +125,21 @@ pub fn (a: mut &RegexJitArena) setReMeta(idx: int, plan: &CompiledReFast, isGlob
     if isIc { flags |= 2 }
     if isMl { flags |= 4 }
     if len(plan.reqLit) > 0 { flags |= 8 }
+    if plan.trimNbsp { flags |= 16 }
     let w1 = u64(flags & 0xFFFF) | (u64(plan.numGroups & 0xFFFF) << 32)
     js_cage.pokeU64(a.metaBuf, base + 1, w1)
     let nl = len(plan.litBytes)
     let storeLit = (plan.fastKind == RE_FAST_ANCHORED_LIT || plan.fastKind == RE_FAST_LIT) && nl > 0 && nl <= 8 && !isIc && !plan.litWordBound
-    let litLen = if storeLit { nl } else { 0 }
+    let nReq = len(plan.reqLit)
+    let storeReq = !storeLit && plan.jitCodeAddr == 0 && plan.fastKind == RE_FAST_NONE && !isIc && nReq > 0 && nReq <= 8
+    let litLen = if storeLit { nl } else if storeReq { nReq } else { 0 }
     let w2 = u64(plan.fastKind) | (u64(litLen) << 32)
     js_cage.pokeU64(a.metaBuf, base + 2, w2)
     var lb8 = u64(0)
     if storeLit {
         for i in 0..nl { lb8 |= u64(plan.litBytes[i]) << (i * 8) }
+    } else if storeReq {
+        for i in 0..nReq { lb8 |= u64(plan.reqLit[i]) << (i * 8) }
     }
     js_cage.pokeU64(a.metaBuf, base + 3, lb8)
 }
@@ -964,13 +969,161 @@ fn extractBranchAnchor(bt: &js_regex_bt.BtRegex, rawId: int): BranchAnchor {
     }
 }
 
+fn emitIsWsJump(b: mut &x64_v3.Buf, rByte: int, jumpIfWs: bool): []int {
+    // Tests whether byte in rByte is ASCII whitespace (9..13 or 32); clobbers RAX.
+    var patches: []int = []
+    b.mov32RR(x64_v3.RAX, rByte)
+    b.cmp32Imm(x64_v3.RAX, 32)
+    if jumpIfWs {
+        append(mut &patches, b.jccRel32(x64_v3.CC_E))
+        b.sub32Imm(x64_v3.RAX, 9)
+        b.cmp32Imm(x64_v3.RAX, 4)
+        append(mut &patches, b.jccRel32(x64_v3.CC_BE))
+    } else {
+        let pIsSp = b.jccRel32(x64_v3.CC_E)
+        b.sub32Imm(x64_v3.RAX, 9)
+        b.cmp32Imm(x64_v3.RAX, 4)
+        append(mut &patches, b.jccRel32(x64_v3.CC_A))
+        b.patchRel32(pIsSp, b.pos())
+    }
+    return patches
+}
+
+fn emitTrimJit(arena: mut &RegexJitArena, isFull: bool, isPlus: bool): int {
+    // Exact ASCII x86-64 JIT for RE_FAST_TRIM_WS (^\s*|\s*$, ^\s+|\s+$, ^[\s\xa0]+|[\s\xa0]+$)
+    // and RE_FAST_FULL_TRIM (^\s*(\S*(\s+\S+)*)\s*$).
+    // RDI=strPtr, RSI=strLen, RDX=startPos, RCX=capsPtr
+    if arena.full { return 0 }
+    var b = x64_v3.newBuf(192)
+    if isFull {
+        b.cmpImm(x64_v3.RDX, 0)
+        let pFail = b.jccRel32(x64_v3.CC_NE)
+        // lo = R8 = skip leading ws from 0
+        b.xor32RR(x64_v3.R8, x64_v3.R8)
+        let loTop = b.pos()
+        b.cmpRR(x64_v3.R8, x64_v3.RSI); let pLoEnd = b.jccRel32(x64_v3.CC_AE)
+        b.movzx8Sib(x64_v3.R10, x64_v3.RDI, x64_v3.R8, 1, 0)
+        let pLoNonWs = emitIsWsJump(mut &b, x64_v3.R10, false)
+        b.addImm(x64_v3.R8, 1); b.patchRel32(b.jmpRel32(), loTop)
+        let loDone = b.pos()
+        b.patchRel32(pLoEnd, loDone)
+        for pi in 0..len(pLoNonWs) { b.patchRel32(pLoNonWs[pi], loDone) }
+        // hi = R9 = skip trailing ws from strLen down to lo
+        b.movRR(x64_v3.R9, x64_v3.RSI)
+        let hiTop = b.pos()
+        b.cmpRR(x64_v3.R9, x64_v3.R8); let pHiEnd = b.jccRel32(x64_v3.CC_BE)
+        b.movzx8Sib(x64_v3.R10, x64_v3.RDI, x64_v3.R9, 1, -1)
+        let pHiNonWs = emitIsWsJump(mut &b, x64_v3.R10, false)
+        b.subImm(x64_v3.R9, 1); b.patchRel32(b.jmpRel32(), hiTop)
+        let hiDone = b.pos()
+        b.patchRel32(pHiEnd, hiDone)
+        for pi in 0..len(pHiNonWs) { b.patchRel32(pHiNonWs[pi], hiDone) }
+        // caps[0]=0, caps[1]=strLen, caps[2]=lo, caps[3]=hi
+        b.xor32RR(x64_v3.RAX, x64_v3.RAX)
+        b.movStore64(x64_v3.RCX, 0, x64_v3.RAX)
+        b.movStore64(x64_v3.RCX, 8, x64_v3.RSI)
+        b.movStore64(x64_v3.RCX, 16, x64_v3.R8)
+        b.movStore64(x64_v3.RCX, 24, x64_v3.R9)
+        // Group 2: last (\s+\S+) run inside [lo, hi)
+        b.movRR(x64_v3.R11, x64_v3.R9)
+        let g2aTop = b.pos()
+        b.cmpRR(x64_v3.R11, x64_v3.R8); let pNoG2 = b.jccRel32(x64_v3.CC_BE)
+        b.movzx8Sib(x64_v3.R10, x64_v3.RDI, x64_v3.R11, 1, -1)
+        let pG2Ws = emitIsWsJump(mut &b, x64_v3.R10, true)
+        b.subImm(x64_v3.R11, 1); b.patchRel32(b.jmpRel32(), g2aTop)
+        let g2WsPos = b.pos()
+        for pi in 0..len(pG2Ws) { b.patchRel32(pG2Ws[pi], g2WsPos) }
+        let g2bTop = b.pos()
+        b.cmpRR(x64_v3.R11, x64_v3.R8); let pG2bEnd = b.jccRel32(x64_v3.CC_BE)
+        b.movzx8Sib(x64_v3.R10, x64_v3.RDI, x64_v3.R11, 1, -1)
+        let pG2bDone = emitIsWsJump(mut &b, x64_v3.R10, false)
+        b.subImm(x64_v3.R11, 1); b.patchRel32(b.jmpRel32(), g2bTop)
+        let g2Store = b.pos()
+        b.patchRel32(pG2bEnd, g2Store)
+        for pi in 0..len(pG2bDone) { b.patchRel32(pG2bDone[pi], g2Store) }
+        b.movStore64(x64_v3.RCX, 32, x64_v3.R11)
+        b.movStore64(x64_v3.RCX, 40, x64_v3.R9)
+        b.movImm32(x64_v3.RAX, 1); b.ret()
+        b.patchRel32(pNoG2, b.pos())
+        b.movImm64(x64_v3.R10, js_val.intBitsToU64(-1))
+        b.movStore64(x64_v3.RCX, 32, x64_v3.R10)
+        b.movStore64(x64_v3.RCX, 40, x64_v3.R10)
+        b.movImm32(x64_v3.RAX, 1); b.ret()
+        b.patchRel32(pFail, b.pos())
+        b.xor32RR(x64_v3.RAX, x64_v3.RAX); b.ret()
+    } else {
+        // RE_FAST_TRIM_WS: try ^\s* / ^\s+ when startPos == 0
+        b.cmpImm(x64_v3.RDX, 0)
+        let pNotStart = b.jccRel32(x64_v3.CC_NE)
+        b.xor32RR(x64_v3.R8, x64_v3.R8)
+        let loTop = b.pos()
+        b.cmpRR(x64_v3.R8, x64_v3.RSI); let pLoEnd = b.jccRel32(x64_v3.CC_AE)
+        b.movzx8Sib(x64_v3.R10, x64_v3.RDI, x64_v3.R8, 1, 0)
+        let pLoNonWs = emitIsWsJump(mut &b, x64_v3.R10, false)
+        b.addImm(x64_v3.R8, 1); b.patchRel32(b.jmpRel32(), loTop)
+        let loDone = b.pos()
+        b.patchRel32(pLoEnd, loDone)
+        for pi in 0..len(pLoNonWs) { b.patchRel32(pLoNonWs[pi], loDone) }
+        var pTryTail = -1
+        if isPlus {
+            b.cmpImm(x64_v3.R8, 0)
+            pTryTail = b.jccRel32(x64_v3.CC_E)
+        }
+        b.xor32RR(x64_v3.RAX, x64_v3.RAX)
+        b.movStore64(x64_v3.RCX, 0, x64_v3.RAX)
+        b.movStore64(x64_v3.RCX, 8, x64_v3.R8)
+        b.movImm32(x64_v3.RAX, 1); b.ret()
+        // \s*$ or \s+$: scan backwards from strLen down to startPos
+        let tailPos = b.pos()
+        b.patchRel32(pNotStart, tailPos)
+        if pTryTail >= 0 { b.patchRel32(pTryTail, tailPos) }
+        b.movRR(x64_v3.R9, x64_v3.RSI)
+        let hiTop = b.pos()
+        b.cmpRR(x64_v3.R9, x64_v3.RDX); let pHiEnd = b.jccRel32(x64_v3.CC_BE)
+        b.movzx8Sib(x64_v3.R10, x64_v3.RDI, x64_v3.R9, 1, -1)
+        let pHiNonWs = emitIsWsJump(mut &b, x64_v3.R10, false)
+        b.subImm(x64_v3.R9, 1); b.patchRel32(b.jmpRel32(), hiTop)
+        let hiDone = b.pos()
+        b.patchRel32(pHiEnd, hiDone)
+        for pi in 0..len(pHiNonWs) { b.patchRel32(pHiNonWs[pi], hiDone) }
+        var pFailPlus = -1
+        if isPlus {
+            b.cmpRR(x64_v3.R9, x64_v3.RSI)
+            pFailPlus = b.jccRel32(x64_v3.CC_AE)
+        }
+        b.movStore64(x64_v3.RCX, 0, x64_v3.R9)
+        b.movStore64(x64_v3.RCX, 8, x64_v3.RSI)
+        b.movImm32(x64_v3.RAX, 1); b.ret()
+        if pFailPlus >= 0 {
+            b.patchRel32(pFailPlus, b.pos())
+            b.xor32RR(x64_v3.RAX, x64_v3.RAX); b.ret()
+        }
+    }
+    b.align(16, byte(0x90))
+    let nBytes = len(b.bytes)
+    if arena.codeCursor + nBytes > RE_ARENA_BYTES { arena.full = true; return 0 }
+    let off = arena.codeCursor
+    let pStart = (arena.codeAddr + off) & (~4095)
+    let pEnd = (arena.codeAddr + off + nBytes + 4095) & (~4095)
+    let _rw = cMprotectReAddr(pStart, pEnd - pStart, 3)
+    cCopyInRe(arena.codeBuf, off, &b.bytes, nBytes)
+    let _rx = cMprotectReAddr(pStart, pEnd - pStart, 5)
+    arena.codeCursor += nBytes
+    return arena.codeAddr + off
+}
+
 pub fn compileRegexPlan(arena: mut &RegexJitArena, pat: &str, bt: &js_regex_bt.BtRegex): CompiledReFast {
     var plan = makeEmptyFast()
     plan.numGroups = bt.numGroups
     classifyFastPattern(pat, bt, mut &plan)
-    // Pure anchored literal / trim patterns keep dedicated ultra-fast paths;
-    // also JIT RE_FAST_LIT so re.exec/re.test bypass the slow bridge directly via reExecFastAddr/reTestFastAddr!
-    if plan.fastKind != RE_FAST_NONE && plan.fastKind != RE_FAST_LIT { return plan }
+    if !arena.full && !bt.multiline && (plan.fastKind == RE_FAST_TRIM_WS || plan.fastKind == RE_FAST_FULL_TRIM) {
+        let isPlus = pat != "^\\s*|\\s*$"
+        plan.jitCodeAddr = emitTrimJit(arena, plan.fastKind == RE_FAST_FULL_TRIM, isPlus)
+        return plan
+    }
+    // Pure anchored literal keeps dedicated inline path;
+    // also JIT RE_FAST_LIT and RE_FAST_CHARCLASS so re.exec/re.test/re.replace bypass the slow bridge!
+    if plan.fastKind != RE_FAST_NONE && plan.fastKind != RE_FAST_LIT && plan.fastKind != RE_FAST_CHARCLASS { return plan }
     if arena.full || bt.numGroups >= 62 { return plan }
 
     var emptyFollow: []byte = array(256, byte(0))
