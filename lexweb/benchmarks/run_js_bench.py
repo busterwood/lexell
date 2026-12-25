@@ -176,15 +176,21 @@ def discover_engines(selected):
     if node:
         engines["v8-jitless"] = [node, "--jitless"]
         engines["v8-jit"] = [node]
+    sm = shutil.which("js140") or shutil.which("js128") or shutil.which("js")
+    if sm:
+        engines["sm-jitless"] = [sm, "--no-ion", "--no-baseline", "--no-blinterp"]
+        engines["spidermonkey"] = [sm]
     if selected:
         return {k: engines[k] for k in selected if k in engines}
-    # Default selection excludes lexjs-t1 unless explicitly requested
-    return {k: v for k, v in engines.items() if k != "lexjs-t1"}
+    # Default selection excludes lexjs-t1 / sm-jitless unless explicitly requested
+    return {k: v for k, v in engines.items() if k not in ("lexjs-t1", "sm-jitless")}
 
 
 def engine_prelude(engine_name):
     if engine_name in ("lexjs", "lexjs-t1"):
         return "var __benchNow = __nowMs;\n"
+    if engine_name in ("spidermonkey", "sm-jitless"):
+        return "var __benchNow = function() { return performance.now(); };\n"
     if engine_name == "quickjs":
         return (
             "var load = std.loadScript;\n"
@@ -615,7 +621,7 @@ def print_jetstream2_table(names, results, engines):
 def main():
     ap = argparse.ArgumentParser(description="Run SunSpider 1.0.2, Octane 2.0, AWFY & JetStream 2.2 across JS engines")
     ap.add_argument("--suite", choices=["all", "sunspider", "octane", "awfy", "jetstream2"], default="all")
-    ap.add_argument("--engines", nargs="+", choices=["lexjs", "lexjs-t1", "quickjs", "v8-jitless", "v8-jit"])
+    ap.add_argument("--engines", nargs="+", choices=["lexjs", "lexjs-t1", "quickjs", "v8-jitless", "v8-jit", "spidermonkey", "sm-jitless"])
     ap.add_argument("--runs", type=int, default=5, help="SunSpider runs per test (median)")
     ap.add_argument("--ss-timeout", type=int, default=30)
     ap.add_argument("--oct-timeout", type=int, default=75)
