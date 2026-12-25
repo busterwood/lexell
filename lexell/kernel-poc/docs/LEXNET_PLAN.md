@@ -519,9 +519,12 @@ task's exit ends the wait (`test_socket_migration.py`, tests 4 and 5).
 **`SO_SNDTIMEO` and `SO_RCVTIMEO`** limit every blocking socket call, from the
 socket's core or another: `EAGAIN` when the time is up, `EINPROGRESS` for
 `connect`; an accepted connection has its listener's times
-(`test_lexnet_socket_waits.py`). An unanswered `connect` to a node that does not
-seal is still given up after some 280 ms, and with `ECONNREFUSED`, not
-`ETIMEDOUT`.
+(`test_lexnet_socket_waits.py`).
+
+**A `connect` that nothing answers** ends in `ETIMEDOUT`: the SYN is sent again
+at doubling intervals for some 20 s to a node that does not seal (some 3.6 s to
+one that does). `ECONNREFUSED` is for a reset. LexPlex, LexCas and the ledger
+actor give a node that is down 500 ms (`SO_SNDTIMEO`).
 
 **A send that ends in `EPIPE`** raises `SIGPIPE` unless `MSG_NOSIGNAL` is given,
 from any core (the same test).

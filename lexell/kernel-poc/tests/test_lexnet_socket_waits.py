@@ -32,12 +32,15 @@ PROBE_C = r"""
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/epoll.h>
+#include <sys/select.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
@@ -185,11 +188,10 @@ static void timeouts(void) {
     set_time(lfd_idle, SO_RCVTIMEO, WAIT_US);
     TIMED("accept", EAGAIN, accept(lfd_idle, NULL, NULL));
 
-    /* the card of this guest is on a hub of its own: nothing answers */
+    /* no such host: nothing answers */
     struct sockaddr_in far = { .sin_family = AF_INET, .sin_port = htons(80) };
     inet_pton(AF_INET, "10.0.2.99", &far.sin_addr);
     int c = socket(AF_INET, SOCK_STREAM, 0);
-    /* the kernel gives up on an unanswered SYN after some 280 ms: the time set is under that */
     set_time(c, SO_SNDTIMEO, 100000);
     TIMED_IN("connect", EINPROGRESS, connect(c, (void *)&far, sizeof far), 95, 260);
     report("connect-keeps-sndtimeo", 100000, (int)get_time(c, SO_SNDTIMEO));
@@ -288,7 +290,49 @@ static void drop_broken(void) {
     close(shut[0]); close(shut[1]); close(gone[0]); close(packets[0]); close(filled[0]); close(pipe_out[1]);
 }
 
-static void all_cases(void) { timeouts(); inherited(); broken(); }
+/* A connect nothing answers goes on for some 20 s and ends in ETIMEDOUT; one that is
+ * reset ends in ECONNREFUSED at once. */
+static struct sockaddr_in in_addr_of(const char *ip, int port) {
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port) };
+    inet_pton(AF_INET, ip, &a.sin_addr);
+    return a;
+}
+static void refused(void) {
+    struct sockaddr_in none = lo_addr(9), host = in_addr_of("10.0.2.2", 1);
+    int c = socket(AF_INET, SOCK_STREAM, 0);
+    TIMED_IN("refused-loopback", ECONNREFUSED, connect(c, (void *)&none, sizeof none), 0, 200);
+    close(c);
+    c = socket(AF_INET, SOCK_STREAM, 0);
+    TIMED_IN("refused-by-reset", ECONNREFUSED, connect(c, (void *)&host, sizeof host), 0, 1000);
+    close(c);
+}
+static void *unanswered_run(void *arg) {
+    int non_blocking = arg != NULL;
+    struct sockaddr_in far = in_addr_of("10.0.2.99", 80);
+    int c = socket(AF_INET, SOCK_STREAM | (non_blocking ? SOCK_NONBLOCK : 0), 0), e = 0;
+    long t0 = now_ms();
+    if (connect(c, (void *)&far, sizeof far)) e = errno;
+    if (non_blocking) {
+        report("unanswered-nonblock-starts", EINPROGRESS, e);
+        struct pollfd w = { c, POLLOUT, 0 };
+        socklen_t l = sizeof e;
+        if (poll(&w, 1, 60000) != 1 || getsockopt(c, SOL_SOCKET, SO_ERROR, &e, &l)) e = -1;
+    }
+    long dt = now_ms() - t0;
+    printf("INFO %s-unanswered%s took %ld ms\n", side, non_blocking ? "-nonblock" : "", dt);
+    report(non_blocking ? "unanswered-nonblock" : "unanswered", ETIMEDOUT, e);
+    report(non_blocking ? "unanswered-nonblock-in-time" : "unanswered-in-time", 1, dt >= 15000 && dt < 30000);
+    close(c);
+    return NULL;
+}
+static void unanswered(void) {
+    pthread_t t;
+    if (pthread_create(&t, NULL, unanswered_run, (void *)1)) printf("SETUP unanswered\n");
+    unanswered_run(NULL);
+    pthread_join(t, NULL);
+}
+
+static void all_cases(void) { timeouts(); inherited(); broken(); refused(); unanswered(); }
 
 static void (*body)(void);
 static int main_cpu, want_same;
@@ -599,8 +643,8 @@ def main() -> int:
                 rc = subprocess.run([
                     e2e.QEMU, "-enable-kvm", "-cpu", "host", "-smp", "4", "-m", "512M", "-serial", "stdio",
                     "-no-reboot", "-display", "none", "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
-                    "-netdev", "hubport,id=n0,hubid=0", "-device", "virtio-net-pci,netdev=n0,disable-legacy=on",
-                    "-cdrom", str(iso)], stdin=subprocess.DEVNULL, stdout=out, stderr=out, timeout=120).returncode
+                    "-netdev", "user,id=n0", "-device", "virtio-net-pci,netdev=n0,disable-legacy=on",
+                    "-cdrom", str(iso)], stdin=subprocess.DEVNULL, stdout=out, stderr=out, timeout=240).returncode
             except subprocess.TimeoutExpired:
                 rc = "timeout"
         log = serial.read_text(errors="replace").replace("\r", "")
