@@ -2,6 +2,7 @@
  * tests/test_lexplex_recovery.py. It says in its log what it was started with.
  *   app <port>          a server: says it, then GET /exit ends it with status 3
  *   app <port> talk     a service whose log has a numbered line every 100 ms
+ *   app peek <file>...  what `lexctl exec` sees of these files of the node
  *   app one             what a `lexctl exec` program was started with
  *   app die             ends by a signal */
 #define _GNU_SOURCE
@@ -29,6 +30,25 @@ static void count(const char *open_name, const char *max_name) {
     say(max_name, max);
 }
 
+static void tried(const char *what, const char *path, int flags) {
+    int fd = open(path, flags);
+    say(what, fd < 0 ? errno : 0);
+    if (fd >= 0) close(fd);
+}
+
+/* The operator types on the console, and the node's image store holds every team's images. */
+static void node_things(void) {
+    tried("tty_r", "/dev/tty", O_RDONLY);
+    tried("tty_w", "/dev/tty", O_WRONLY);
+    tried("con_r", "/dev/console", O_RDONLY);
+    tried("con_w", "/dev/console", O_WRONLY);
+    tried("ls_chunks", "/mnt/var/lexcas/chunks", O_RDONLY | O_DIRECTORY);
+    tried("ls_manifests", "/mnt/var/lexcas/manifests", O_RDONLY | O_DIRECTORY);
+    tried("ls_files", "/mnt/var/lexcas/files", O_RDONLY | O_DIRECTORY);
+    tried("ls_bin", "/mnt/var/lexcas/bin", O_RDONLY | O_DIRECTORY);
+    tried("ls_r", "/mnt/var/lexcas/r", O_RDONLY | O_DIRECTORY);
+}
+
 static void report(void) {
     char c;
     count("fds", "fdmax");
@@ -39,6 +59,7 @@ static void report(void) {
     int db = open("/mnt/lexplex.db/data.lxdb", O_RDONLY);
     say("db", db < 0 ? errno : 0);
     if (db >= 0) close(db);
+    node_things();
 }
 
 /* close_range in a child, with descriptors past the small table; the parent keeps its own. */
@@ -58,6 +79,15 @@ static void high(void) {
 
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "die")) raise(SIGKILL);
+    if (argc > 1 && !strcmp(argv[1], "peek")) {
+        for (int i = 2; i < argc; i++) {
+            char name[16];
+            snprintf(name, sizeof(name), "peek%d", i - 2);
+            tried(name, argv[i], O_RDONLY);
+        }
+        say("done", 1);
+        return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "one")) {
         report();
         return 0;

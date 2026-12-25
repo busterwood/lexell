@@ -17,6 +17,7 @@ cluster (scripts/lexplex-dev), from the host:
     the system is refused."""
 from __future__ import annotations
 
+import hashlib
 from importlib.machinery import SourceFileLoader
 import json
 import os
@@ -454,8 +455,14 @@ def descriptors(c: Cluster) -> None:
     c.dev(*other, "up", "-f", str(fds_yaml(c, "noisy", "noisy", 18130, '"18130", "talk"')))
     bad: list[str] = []
     # 2: no such file in the service's root; 13: the daemon's root, and not the service's to read.
-    want = lambda db: {"fds": 3, "fdmax": 2, "null0": 1, "db": db}
-    server = lambda db: want(db) | {"closed": 3, "closedmax": 2, "kept": 1, "done": 1}
+    # A team's program opens no console (6: there is no terminal; 13) and lists nothing of the
+    # image store; an operator's still does both.
+    def want(db: int, team: bool = True) -> dict[str, int]:
+        tty, con = (6, 13) if team else (0, 0)
+        stores = {f"ls_{d}": db for d in ("chunks", "manifests", "files", "bin", "r")}
+        return {"fds": 3, "fdmax": 2, "null0": 1, "db": db, "tty_r": tty, "tty_w": tty, "con_r": con, "con_w": con} | stores
+
+    server = lambda db, team=True: want(db, team) | {"closed": 3, "closedmax": 2, "kept": 1, "done": 1}
     # A team of its own: the services here would use up team dev's replicas.
     ctl = class_team(c, "fdsq", 14, "allowed_ingress_ports: [8080]\n")
 
@@ -473,7 +480,7 @@ def descriptors(c: Cluster) -> None:
     c.dev(*ctl, "up", "-f", str(fds_yaml(c, "fdsteam", "fdsq", 18131, '"18131"')))
     check("a team service", logged(team_logs, 1), server(2))
     c.as_operator("up", "-f", str(fds_yaml(c, "fdsop", "", 18132, '"18132"')))
-    check("an operator service", logged(lambda: c.as_operator("logs", "fdsop"), 1), server(2))
+    check("an operator service", logged(lambda: c.as_operator("logs", "fdsop"), 1), server(2, team=False))
     c.dev(*ctl, "up", "-f", str(fds_yaml(c, "bare", "fdsq", 18133, '"18133"', binary=True)))
     check("a service with no root file system", logged(lambda: c.dev(*ctl, "logs", "bare"), 1), server(13))
 
@@ -483,6 +490,21 @@ def descriptors(c: Cluster) -> None:
         check(f"a service started {n} times", logged(team_logs, n), server(2))
     for n in range(20):
         check(f"lexctl exec, run {n}", c.dev(*ctl, "exec", "fdsteam", "--", "/bin/app", "one"), want(2))
+
+    # Another team's files, by their names: a root file system and an executable.
+    listed = operator_ctl(c, "raw", "GET", "/services")
+    specs = {r["name"]: r["spec"] for r in json.loads(listed[listed.index("{"):listed.rindex("}") + 1])["services"]}
+    image = {n: re.search(r"hash=([0-9a-f]+)", specs[n])[1] for n in ("noisy/noisy", "fdsq/bare")}
+    root = f"/mnt/var/lexcas/r/t9-{hashlib.sha256(b'noisy/noisy').hexdigest()[:6]}-{image['noisy/noisy'][:12]}"
+    others = [f"{root}/bin/app", f"/mnt/var/lexcas/manifests/{image['noisy/noisy']}"]
+    own = f"/mnt/var/lexcas/bin/{image['fdsq/bare']}"
+    # The operator's service has the same image, and reads what a team's must not.
+    c.as_operator("up", "-f", str(fds_yaml(c, "opbare", "", 18135, '"18135"', binary=True)))
+    logged(lambda: c.as_operator("logs", "opbare"), 1)
+    said = c.as_operator("exec", "opbare", "--", own, "peek", *others, own)
+    check("an operator reads the node's files", said, {"peek0": 0, "peek1": 0, "peek2": 0, "done": 1})
+    said = c.dev(*ctl, "exec", "bare", "--", own, "peek", *others, own)
+    check("a team reads another's files", said, {"peek0": 13, "peek1": 13, "peek2": 0, "done": 1})
 
     for name, command, why in (("fdsteam", ["/bin/missing"], "cannot run"), ("fdsteam", ["/bin/app", "die"], "137"),
                                ("nosuch", ["/bin/app", "one"], "404")):

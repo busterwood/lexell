@@ -164,10 +164,15 @@ stay as they are. `lexctl`'s default, `20000 + (team_id - 1) * 1000`, is too hig
 - A core has 16 pipes, and each service's log takes one. When none is left, a new service
   writes its output to the node's console, has no log, and `lexctl exec` fails with
   `pipe failed`.
+- **The console is the operator's.** A team's program cannot open `/dev/console` (`EACCES`)
+  or `/dev/tty` (`ENXIO`): through both it would read what an operator types.
 - A service deployed with `binary:` runs in the node's root file system, as its own user. The
-  cluster's database (`db_dir`) is root only. Other files of the node that are readable to
-  all, the images of other services among them, it can read: use a root file system
-  (`rootfs:`) for a team's service.
+  cluster's database (`db_dir`) is root only. In the image store (`/mnt/var/lexcas`) it can
+  reach its own executable and lists nothing, and a team service's root file system is open to
+  that service's group only. Other files of the node that are readable to all it can read:
+  use a root file system (`rootfs:`) for a team's service. An operator's root file system is
+  open as before, so a team that has the very same image, and so knows its name, could read
+  what an operator's service writes there for all to read.
 - `lexctl exec` exits with the program's status, 128 plus the signal if one ended it, and 1
   with the reason on stderr if the program could not be started.
 
