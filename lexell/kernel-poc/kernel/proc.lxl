@@ -1602,6 +1602,12 @@ fn waitsOnSocket(op: u16, arg3: u64): bool {
         op == ring.FD_OP_CONNECT || op == ring.FD_OP_ACCEPT
 }
 
+// Is a parked request on a socket one that SO_SNDTIMEO limits?
+fn waitSends(op: u16): bool {
+    return op == ring.FD_OP_WRITE || op == ring.FD_OP_WRITEV || op == ring.FD_OP_SENDTO || op == ring.FD_OP_SENDMSG ||
+        op == ring.FD_OP_CONNECT
+}
+
 // Has the socket that a request waits on been closed? Its slot may be another's by now. One
 // that moved to another core keeps its generation and is not closed.
 fn sockClosedUnder(core: &tcb.CoreLocal, sIdx: int, gen: u16): bool {
@@ -1670,14 +1676,24 @@ fn enqueueProxyWaiter(
     }
     let pw = pm.sliceMut[tcb.ProxyWaiter](core.proxyWaitersPhys, 64)
     let sIdx = int(fdOrResId)
-    let gen = if waitsOnSocket(fdOp, arg3) && sIdx >= 0 && sIdx < core.net.sockLoopEnd() { core.net.sockPtrRo(sIdx)[0].ackTick } else { u16(0) }
+    var gen: u16 = 0
+    var until = deadlineTick
+    if waitsOnSocket(fdOp, arg3) && sIdx >= 0 && sIdx < core.net.sockLoopEnd() {
+        gen = core.net.sockPtrRo(sIdx)[0].ackTick
+        let t = core.net.sockTimes(pm, sIdx)
+        let ms = u32(if waitSends(fdOp) { t >> 32 } else { t & 0xffff_ffff })
+        if ms != 0 {
+            let now = core.syncTicksFromTsc()
+            until = if ms == net.SOCK_TIME_AT_ONCE { now } else { now +% u64(ms) +% 1 }
+        }
+    }
     for i in 0..64 {
         if pw[i].used == 0 {
             pw[i] = tcb.ProxyWaiter{
                 used: 1, senderCore: senderCore, fdOp: byte(fdOp & 0xff), slaClass: slaClass,
                 callerSlot: callerSlot, sockGen: gen, seq: seq, fdOrResId: fdOrResId,
                 lenOrFlags: lenOrFlags, pad1: 0, cr3: cr3, arg1: arg1, arg2: arg2,
-                arg3: arg3, deadlineTick: deadlineTick
+                arg3: arg3, deadlineTick: until
             }
             core.proxyWaiterCount += 1
             core.syncMuxWaiterCount()
@@ -2019,6 +2035,12 @@ pub fn serviceProxyWaiters(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing,
                 if (eop == ring.FD_OP_READ && (entry.arg3 & 1) != 0) || eop == ring.FD_OP_RECVFROM {
                     recordRemoteSockOpAndMaybeMigrate(core, txPeer, pm, entry.senderCore, int(entry.fdOrResId), entry.arg3)
                 }
+            } else if entry.deadlineTick != 0 && now >= entry.deadlineTick && waitsOnSocket(u16(entry.fdOp), entry.arg3) {
+                // -EINPROGRESS: the connection goes on. -EAGAIN for the rest.
+                let late: u64 = if u16(entry.fdOp) == ring.FD_OP_CONNECT { ~u64(114) } else { ~u64(10) }
+                sendFdProxyAck(core, txPeer, entry.senderCore, entry.seq, entry.callerSlot, late, 0)
+                pw[i].used = 0
+                if core.proxyWaiterCount > 0 { core.proxyWaiterCount -= 1 }
             }
             rem -= 1
             if rem <= 0 { break }
@@ -2707,6 +2729,14 @@ fn handleFdProxySockAsyncOp(
             }
             if relV6 && relV6Only { core.net.setSockV6Only(sIdx, true) }
             if isNonBlk { core.net.sockPtr(sIdx)[0].sockFlags |= net.SOCK_F_NONBLOCK }
+            if core.dynArenaBase != 0 {
+                var times: u64 = 0
+                if true {
+                    let from = core.remoteCoreRo(int(senderCore))
+                    times = from[0].tcbPtrRo(int(callerSlot))[0].proxyAux
+                }
+                let _t = core.net.setSockTimes(mut &core.pool, pm, sIdx, times)
+            }
             let tw = ring.makeFdTarget(1, tcb.FD_SOCKET, core.coreId, u32(sIdx))
             if lCore == core.coreId {
                 let _uRel = core.setTgidFd(pm, lSlot, fd, tw, fdFlags, 0)
@@ -5630,6 +5660,7 @@ type SockMigrateHandoff = extern value record {
     pub reusePort: byte
     pub pad0: byte
     pub waitHead: ring.WaitHead
+    pub times: u64          // net.sockTimes()
 }
 
 fn isSockMigratedOrFree(core: &tcb.CoreLocal, sIdx: int): bool {
@@ -5866,7 +5897,8 @@ fn commitSocketMigration(
         peerAlreadyUpdated: if localPeer { byte(1) } else { byte(0) },
         reusePort: ro.reusePort,
         pad0: byte(0),
-        waitHead: ro.waitHead
+        waitHead: ro.waitHead,
+        times: core.net.sockTimes(pm, oldSock)
     }
 
     if true {
@@ -6129,6 +6161,7 @@ fn handleSockMigrateMsg(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm
             ns[0].setMigRxOrig(h.rxBufOrigCore, h.rxBufPhys != 0 && h.rxBufOrigCore != myCore)
             ns[0].resetMigStreak()
         }
+        let _t = core.net.setSockTimes(mut &core.pool, pm, newSock, h.times)
         if h.peerCore == core.coreId {
             let pIdx = int(h.peerSock)
             var peerAlive = false

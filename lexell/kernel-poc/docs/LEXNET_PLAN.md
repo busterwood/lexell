@@ -514,6 +514,13 @@ own for urgent frames restored the bulk and gave no steady gain.
 returned `EAGAIN` on a full socket. They wait now, and a signal, a close or the
 task's exit ends the wait (`test_socket_migration.py`, tests 4 and 5).
 
+**`SO_SNDTIMEO` and `SO_RCVTIMEO`** limit every blocking socket call, from the
+socket's core or another: `EAGAIN` when the time is up, `EINPROGRESS` for
+`connect`; an accepted connection has its listener's times
+(`test_lexnet_socket_waits.py`). An unanswered `connect` to a node that does not
+seal is still given up after some 280 ms, and with `ECONNREFUSED`, not
+`ETIMEDOUT`.
+
 **Seen on the way, not changed.** Reading the TSC in the kernel is `rdmsr`, which
 traps under KVM (about 0.9 us a call). On a machine without a disk the "no block
 request in flight" tests are false, so every card interrupt from user code takes

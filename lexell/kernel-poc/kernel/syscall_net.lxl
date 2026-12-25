@@ -2181,6 +2181,41 @@ fn connectInet(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: int, who: ne
     return int(rc)
 }
 
+// ---- waiting with a time limit ----------------------------------------------
+
+// In the saved rcx of a call that waits on a socket of this core: the bit, and under it
+// the tick at which its time is up. The syscall instruction puts the caller's rip in
+// rcx, so a new call never has the bit, and the call made again after a wake still does.
+const PARKED_UNTIL: u64 = 1 << 63
+
+// The tick at which the parked call of `idx` gives up, 0 for never.
+pub fn sockDeadline(core: &tcb.CoreLocal, idx: int): u64 {
+    let v = core.tcbPtrRo(idx)[0].regs.rcx
+    return if (v & PARKED_UNTIL) == 0 { u64(0) } else { v & ~PARKED_UNTIL }
+}
+
+// Starts the socket's time, unless the call has parked before and it is running.
+fn armSockTime(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, sIdx: int, sending: bool) {
+    if (core.tcbPtrRo(idx)[0].regs.rcx & PARKED_UNTIL) != 0 { return }
+    let t = core.net.sockTimes(pm, sIdx)
+    let ms = u32(if sending { t >> 32 } else { t & 0xffff_ffff })
+    if ms == 0 { return }
+    let now = core.syncTicksFromTsc()
+    core.tcbPtr(idx)[0].regs.rcx = PARKED_UNTIL | (if ms == net.SOCK_TIME_AT_ONCE { now } else { now +% u64(ms) +% 1 })
+}
+
+// Parks a call that is made again when the socket has what it waits for.
+pub fn parkOnSock(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, sIdx: int, subKind: byte) {
+    armSockTime(core, pm, idx, sIdx, subKind == tcb.REPLAY_NET_SEND)
+    core.parkReplay(idx, tcb.WAIT_CAT_NET, subKind, u32(sIdx))
+}
+
+// The connection a listener hands out has the listener's times.
+fn inheritSockTimes(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, childIdx: int, listenIdx: int) {
+    if core.net.sockTimesPhys == 0 { return }
+    let _t = core.net.setSockTimes(mut &core.pool, pm, childIdx, core.net.sockTimes(pm, listenIdx))
+}
+
 pub fn sysConnect(
     core: mut &tcb.CoreLocal,
     pm: arch.PhysMapper,
@@ -2260,6 +2295,7 @@ pub fn sysConnect(
     if (core.getFd(pm, idx, int(fd)).flags & tcb.FD_FLAG_NONBLOCK) != 0 {
         return Some(~u64(114)) // -EINPROGRESS (-115)
     }
+    armSockTime(core, pm, idx, sIdx, true)
     core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
     core.setCont(idx, tcb.SyscallCont.WaitNetConnect{ sockIdx: u16(sIdx) })
     return None
@@ -2440,6 +2476,43 @@ pub fn sysListen(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: u6
     return 0
 }
 
+// SO_RCVTIMEO and SO_SNDTIMEO, under either of their two numbers.
+pub fn isSockTimeOpt(optname: u64): bool { return optname == 20 || optname == 21 || optname == 66 || optname == 67 }
+fn isRcvTimeOpt(optname: u64): bool { return optname == 20 || optname == 66 }
+
+fn setSockTime(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, cr3: u64, sIdx: int, rcv: bool, optvalVa: u64, optlen: u64): u64 {
+    if optlen < 16 { return ~u64(21) } // -EINVAL
+    var tv: [16]byte = [0; 16]
+    if !uaccess.copyFromUser(pm, cr3, optvalVa, mut &tv) { return ~u64(13) } // -EFAULT
+    let sec  = int(ring.getU64LE(&tv, 0))
+    let usec = int(ring.getU64LE(&tv, 8))
+    if usec < 0 || usec >= 1_000_000 { return ~u64(32) } // -EDOM
+    // More than some 46 days is kept as 46 days.
+    let ms: u32 = if sec < 0 { net.SOCK_TIME_AT_ONCE }
+        else if sec >= 4_000_000 { u32(4_000_000_000) }
+        else { u32(u64(sec) * 1000 + (u64(usec) + 999) / 1000) }
+    let old = core.net.sockTimes(pm, sIdx)
+    let now = if rcv { (old & (0xffff_ffff << 32)) | u64(ms) } else { (old & 0xffff_ffff) | (u64(ms) << 32) }
+    return if core.net.setSockTimes(mut &core.pool, pm, sIdx, now) { u64(0) } else { ~u64(11) } // -ENOMEM
+}
+
+fn getSockTime(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper, cr3: u64, sIdx: int, rcv: bool,
+    optvalVa: u64, optlenVa: u64, olen: u32
+): u64 {
+    let t = core.net.sockTimes(pm, sIdx)
+    let kept = u32(if rcv { t & 0xffff_ffff } else { t >> 32 })
+    let ms = if kept == net.SOCK_TIME_AT_ONCE { u32(0) } else { kept }
+    var tv: [16]byte = [0; 16]
+    ring.putU64LE(mut &tv, 0, u64(ms / 1000))
+    ring.putU64LE(mut &tv, 8, u64(ms % 1000) * 1000)
+    let n = if olen > 16 { 16 } else { int(olen) }
+    if n > 0 && !uaccess.copyToUser(mut &core.pool, pm, cr3, optvalVa, &tv[0..n]) { return ~u64(13) } // -EFAULT
+    var lb: [4]byte = [0; 4]
+    ring.putU32LE(mut &lb, 0, u32(n))
+    return if uaccess.copyToUser(mut &core.pool, pm, cr3, optlenVa, &lb) { u64(0) } else { ~u64(13) }
+}
+
 pub fn sockSetsockoptCore(
     core: mut &tcb.CoreLocal,
     pm: arch.PhysMapper,
@@ -2475,6 +2548,8 @@ pub fn sockSetsockoptCore(
                     return ~u64(1) // -ENOENT (-2)
                 }
             }
+        } else if level == 1 && isSockTimeOpt(optname) {
+            return setSockTime(core, pm, cr3, sIdx, isRcvTimeOpt(optname), optvalVa, optlen)
         } else if level == 1 && (optname == 7 || optname == 8) && optlen >= 4 {
             let reqU32 = ring.getU32LE(&probeBuf, 0)
             let reqSz  = if (reqU32 & 0x8000_0000) != 0 { u32(65536) } else { reqU32 }
@@ -2589,6 +2664,9 @@ pub fn sockGetsockoptCore(
     let olen = ring.getU32LE(&lenBuf, 0)
     if (olen & 0x8000_0000) != 0 {
         return ~u64(21) // -EINVAL
+    }
+    if level == 1 && isSockTimeOpt(optname) {
+        return getSockTime(core, pm, cr3, sIdx, isRcvTimeOpt(optname), optvalVa, optlenVa, olen)
     }
     if level == 6 && optname == 11 {
         return copyTcpInfoToUser(core, pm, cr3, sIdx, optvalVa, optlenVa, olen)
@@ -2866,6 +2944,7 @@ fn tryAcceptReady(
     }
     core.net.sockPtr(childIdx)[0].accepted = true
     core.net.sockPtr(childIdx)[0].refCount = byte(1)
+    inheritSockTimes(core, pm, childIdx, listenIdx)
     recordLocalSockOwner(core, childIdx, idx)
     if core.net.isLwEnabled(pm, childIdx) {
         var lw = core.net.getSockLw(pm, childIdx)
@@ -2911,7 +2990,7 @@ pub fn sysAccept(
         return Some(~u64(10)) // -EAGAIN
     }
 
-    core.parkReplay(idx, tcb.WAIT_CAT_NET, tcb.REPLAY_NET_ACCEPT, u32(listenIdx))
+    parkOnSock(core, pm, idx, listenIdx, tcb.REPLAY_NET_ACCEPT)
     return None
 }
 
@@ -3553,7 +3632,7 @@ pub fn trySocketWriteOrPark(
     }
     if res == ~u64(10) && canPark { // -EAGAIN (-11)
         donateToLocalSockPeer(core, idx, sockIdx)
-        core.parkReplay(idx, tcb.WAIT_CAT_NET, tcb.REPLAY_NET_SEND, u32(sockIdx))
+        parkOnSock(core, pm, idx, sockIdx, tcb.REPLAY_NET_SEND)
         return None
     }
     if (res >> 63) == 0 && res > 0 {
@@ -3783,7 +3862,7 @@ pub fn trySocketReadOrPark(
     let res = socketReadNoPark(core, pm, idx, sockIdx, userVa, count)
     if res == ~u64(10) && canPark { // -EAGAIN (-11)
         donateToLocalSockPeer(core, idx, sockIdx)
-        core.parkReplay(idx, tcb.WAIT_CAT_NET, tcb.REPLAY_NET_RECV, u32(sockIdx))
+        parkOnSock(core, pm, idx, sockIdx, tcb.REPLAY_NET_RECV)
         return None
     }
     if (res >> 63) == 0 && res > 0 {
@@ -3969,7 +4048,7 @@ pub fn sysRecvFrom(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: 
         if resNl == ~u64(10) {
             clearEpollEdge(core, pm, fd, 1)
             if !nonBlock {
-                core.parkReplay(idx, tcb.WAIT_CAT_NET, tcb.REPLAY_NET_RECV, u32(sIdx))
+                parkOnSock(core, pm, idx, sIdx, tcb.REPLAY_NET_RECV)
                 return None
             }
         } else if !isPeekNl && !core.net.hasRxOrEof(sIdx) {
@@ -3984,7 +4063,7 @@ pub fn sysRecvFrom(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: 
         if resRw == ~u64(10) {
             clearEpollEdge(core, pm, fd, 1)
             if !nonBlock {
-                core.parkReplay(idx, tcb.WAIT_CAT_NET, tcb.REPLAY_NET_RECV, u32(sIdx))
+                parkOnSock(core, pm, idx, sIdx, tcb.REPLAY_NET_RECV)
                 return None
             }
         } else if !isPeekRw && !core.net.hasRxOrEof(sIdx) {
@@ -3995,7 +4074,7 @@ pub fn sysRecvFrom(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: 
     if core.net.sockPtr(sIdx)[0].sockKind == net.SOCK_KIND_UDP {
         let res = tryCompleteUdpRecvFrom(core, pm, idx, sIdx, bufVa, count, addrVa, addrLenVa)
         if res == ~u64(10) && !nonBlock {
-            core.parkReplay(idx, tcb.WAIT_CAT_NET, tcb.REPLAY_NET_RECV, u32(sIdx))
+            parkOnSock(core, pm, idx, sIdx, tcb.REPLAY_NET_RECV)
             return None
         }
         return Some(res)
@@ -4266,7 +4345,7 @@ pub fn sysSendMsg(
     let fe = core.getFd(pm, idx, int(fd))
     if rv == ~u64(10) && (fe.flags & tcb.FD_FLAG_NONBLOCK) == 0 && (flags & 0x40) == 0 {
         donateToLocalSockPeer(core, idx, sIdx)
-        core.parkReplay(idx, tcb.WAIT_CAT_NET, tcb.REPLAY_NET_SEND, u32(sIdx))
+        parkOnSock(core, pm, idx, sIdx, tcb.REPLAY_NET_SEND)
         return None
     }
     return Some(rv)
@@ -4459,7 +4538,7 @@ pub fn sysRecvMsg(
     let res = tryCompleteRecvMsg(core, pm, idx, sIdx, msgVa, u32(flags & 0xffff_ffff))
     if res == ~u64(10) && !nonBlock {
         donateToLocalSockPeer(core, idx, sIdx)
-        core.parkReplay(idx, tcb.WAIT_CAT_NET, tcb.REPLAY_NET_RECV, u32(sIdx))
+        parkOnSock(core, pm, idx, sIdx, tcb.REPLAY_NET_RECV)
         return None
     }
     if (res >> 63) == 0 && res > 0 {
@@ -4478,6 +4557,11 @@ pub fn pollMeshDone(core: mut &tcb.CoreLocal, pm: arch.PhysMapper): bool {
     if !core.net.pollMesh(mut &core.pool, pm) { return false }
     pollNetwork(core, pm)
     return true
+}
+
+fn isSockTimeUp(core: &tcb.CoreLocal, t: int): bool {
+    let dl = sockDeadline(core, t)
+    return dl != 0 && arch.loadAcquireU64(&core.ticks) >= dl
 }
 
 pub fn pollNetwork(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
@@ -4561,12 +4645,16 @@ pub fn pollNetwork(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
                     core.wakeTask(t, u64(0))
                 } else if s.state == net.SOCK_CLOSED || s.state == net.SOCK_FREE {
                     core.wakeTask(t, if core.net.isSockStale(pm, int(sockIdx)) { ~u64(103) } else { ~u64(110) })
+                } else if isSockTimeUp(core, t) {
+                    core.wakeTask(t, ~u64(114)) // -EINPROGRESS: the connection goes on
                 }
             }
             tcb.SyscallCont.WaitReplay(cat, subKind, objId) {
                 if cat == byte(tcb.WAIT_CAT_NET) {
                     let sIdx = int(objId)
-                    if subKind == tcb.REPLAY_NET_ACCEPT {
+                    if isSockTimeUp(core, t) {
+                        core.wakeTask(t, ~u64(10)) // -EAGAIN
+                    } else if subKind == tcb.REPLAY_NET_ACCEPT {
                         if core.net.findReadyChild(sIdx) >= 0 || core.net.sockPtrRo(sIdx)[0].state != net.SOCK_LISTEN {
                             core.wakeReplay(t)
                         }
@@ -6692,6 +6780,7 @@ pub fn proxyAcceptReady(
     }
     core.net.sockPtr(childIdx)[0].accepted = true
     core.net.sockPtr(childIdx)[0].refCount = byte(1)
+    inheritSockTimes(core, pm, childIdx, listenIdx)
     if core.net.findReadyChild(listenIdx) < 0 { clearEpollEdgeBySock(core, pm, listenIdx, 1) }
     return int(childIdx)
 }
