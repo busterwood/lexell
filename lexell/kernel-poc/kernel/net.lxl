@@ -3207,24 +3207,29 @@ fn (net: &CoreNet) txTail(pm: arch.PhysMapper): u32 {
     return u32(net.dev.txIdx)
 }
 
-// Room for one more data segment. Urgent data may use the whole ring. While there is
-// some, other data may only use a part of it, so that an urgent frame never has much
-// ahead of it; and it keeps a little, so that it moves however much is urgent.
-fn (net: mut &CoreNet) txRoom(pm: arch.PhysMapper, urgent: bool): bool {
-    let free = net.freeEthTxSlots(pm)
+// Room for one more data segment in the card's ring, or for a sealed connection in the
+// ring to the sealing process. Urgent data may use the whole ring. While there is some,
+// other data may only use a part of it, so that an urgent frame never has much ahead of
+// it; and it keeps a little, so that it moves however much is urgent.
+fn (net: mut &CoreNet) txRoom(pm: arch.PhysMapper, urgent: bool, sealed: bool): bool {
+    var free = net.freeEthTxSlots(pm)
+    if free <= 0 { return false }
+    if sealed { free = int(meshring.SLOTS) - int(net.mesh.outTail -% net.mesh.outSent) }
     if free <= 0 { return false }
     if net.txqPhys == 0 { return true }
     let st = pm.sliceMut[txq.State](net.txqPhys, 1)
+    let others = st[0].held[txq.OTHER + (if sealed { txq.SEALED } else { 0 })].n
     // Those who already wait go first: an acknowledgement must not take their room.
-    if !urgent && st[0].other.n != 0 && !st[0].serving { return false }
-    if urgent && st[0].other.n == 0 { return true }
-    let cap = if net.bridge.active { int(net.bridge.ringMask) + 1 } else { virtio_net.TX_SLOT_COUNT }
-    let mask: u32 = if net.bridge.active { 0xffff_ffff } else { 0xffff }
-    let tail = net.txTail(pm)
+    if !urgent && others != 0 && !st[0].serving { return false }
+    if urgent && others == 0 { return true }
+    let cap = if sealed { int(meshring.SLOTS) } else if net.bridge.active { int(net.bridge.ringMask) + 1 } else { virtio_net.TX_SLOT_COUNT }
+    let mask: u32 = if sealed || net.bridge.active { 0xffff_ffff } else { 0xffff }
+    let tail = if sealed { net.mesh.outTail } else { net.txTail(pm) }
     let queued = u32(cap - free)
-    if urgent { return free > TX_BULK_MIN || !st[0].card.room(TX_BULK_MIN, tail, queued, mask) }
+    let gate = if sealed { st[0].seal } else { st[0].card }
+    if urgent { return free > TX_BULK_MIN || !gate.room(TX_BULK_MIN, tail, queued, mask) }
     let alone = (net.tick -% st[0].urgentAt) >= URGENT_RECENT
-    return alone || st[0].card.room(cap / 4, tail, queued, mask)
+    return alone || gate.room(cap / 4, tail, queued, mask)
 }
 
 fn (net: mut &CoreNet) isUrgent(pm: arch.PhysMapper, sockIdx: int): bool {
@@ -3232,19 +3237,19 @@ fn (net: mut &CoreNet) isUrgent(pm: arch.PhysMapper, sockIdx: int): bool {
 }
 
 // May this socket send one more data segment? If not, it is noted to be served later.
-// Data for the sealing process is left to the persist timer: serving it at once, or
-// bounding what waits for the process, stalled urgent connections (LEXNET_PLAN.md).
 fn (net: mut &CoreNet) txAdmit(pm: arch.PhysMapper, sockIdx: int): bool {
-    if net.isSealedPeer(sockIdx) { return net.freeEthTxSlots(pm) > 0 }
+    let sealed = net.isSealedPeer(sockIdx)
     let urgent = net.isUrgent(pm, sockIdx)
-    if !net.txRoom(pm, urgent) {
-        net.holdBack(pm, sockIdx, urgent)
+    if !net.txRoom(pm, urgent, sealed) {
+        net.holdBack(pm, sockIdx, urgent, sealed)
         return false
     }
     if net.txqPhys != 0 {
         let st = pm.sliceMut[txq.State](net.txqPhys, 1)
         if urgent {
             st[0].urgentAt = net.tick
+        } else if sealed {
+            st[0].seal.note(net.mesh.outTail)
         } else {
             st[0].card.note(net.txTail(pm))
         }
@@ -3252,29 +3257,32 @@ fn (net: mut &CoreNet) txAdmit(pm: arch.PhysMapper, sockIdx: int): bool {
     return true
 }
 
-fn (net: &CoreNet) holdBack(pm: arch.PhysMapper, sockIdx: int, urgent: bool) {
+fn (net: &CoreNet) holdBack(pm: arch.PhysMapper, sockIdx: int, urgent: bool, sealed: bool) {
     if net.txqPhys == 0 { return }
     let st = pm.sliceMut[txq.State](net.txqPhys, 1)
-    if urgent { st[0].urgent.add(sockIdx) } else { st[0].other.add(sockIdx) }
+    let c = (if urgent { txq.URGENT } else { txq.OTHER }) + (if sealed { txq.SEALED } else { 0 })
+    st[0].held[c].add(sockIdx)
 }
 
 // Sends what found no room before, urgent sockets first, each in its turn.
 pub fn (net: mut &CoreNet) flushHeld(pm: arch.PhysMapper) {
     if net.txqPhys == 0 { return }
     let st = pm.sliceMut[txq.State](net.txqPhys, 1)
-    if st[0].urgent.n == 0 && st[0].other.n == 0 { return }
+    if st[0].held[0].n == 0 && st[0].held[1].n == 0 && st[0].held[2].n == 0 && st[0].held[3].n == 0 { return }
     st[0].serving = true
-    net.flushClass(pm, true)
-    net.flushClass(pm, false)
+    net.flushClass(pm, txq.URGENT)
+    net.flushClass(pm, txq.URGENT + txq.SEALED)
+    net.flushClass(pm, txq.OTHER)
+    net.flushClass(pm, txq.OTHER + txq.SEALED)
     st[0].serving = false
 }
 
-fn (net: mut &CoreNet) flushClass(pm: arch.PhysMapper, urgent: bool) {
+fn (net: mut &CoreNet) flushClass(pm: arch.PhysMapper, c: int) {
     let st = pm.sliceMut[txq.State](net.txqPhys, 1)
-    var turns = if urgent { st[0].urgent.n } else { st[0].other.n }
+    var turns = st[0].held[c].n
     while turns != 0 {
         turns -= u32(1)
-        let s = if urgent { st[0].urgent.take() } else { st[0].other.take() }
+        let s = st[0].held[c].take()
         if s < 0 { return }
         if s >= net.sockLoopEnd() { continue }
         // The persist timer armed while it waited is not the age of what is sent now.
@@ -3285,7 +3293,7 @@ fn (net: mut &CoreNet) flushClass(pm: arch.PhysMapper, urgent: bool) {
         }
         if idle { net.sockPtr(s)[0].txTimerActive = false }
         net.txDrain(pm, s)
-        if (if urgent { st[0].urgent.has(s) } else { st[0].other.has(s) }) { return }   // no room
+        if st[0].held[c].has(s) { return }   // no room
     }
 }
 
@@ -3293,12 +3301,14 @@ fn (net: mut &CoreNet) flushClass(pm: arch.PhysMapper, urgent: bool) {
 pub fn (net: mut &CoreNet) heldCanGo(pm: arch.PhysMapper): bool {
     if net.txqPhys == 0 || !net.dev.ready || net.bridge.active { return false }
     let st = pm.sliceMut[txq.State](net.txqPhys, 1)
-    if st[0].urgent.n != 0 && net.txRoom(pm, true) { return true }
-    if st[0].other.n == 0 { return false }
-    st[0].serving = true
-    let room = net.txRoom(pm, false)
-    st[0].serving = false
-    return room
+    for c in 0..4 {
+        if st[0].held[c].n == 0 { continue }
+        st[0].serving = true
+        let room = net.txRoom(pm, (c & 1) == txq.URGENT, c >= txq.SEALED)
+        st[0].serving = false
+        if room { return true }
+    }
+    return false
 }
 
 // Sends what the windows allow of the queued data, then the FIN if one is due.
