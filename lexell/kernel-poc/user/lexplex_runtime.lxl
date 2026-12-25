@@ -1139,6 +1139,15 @@ pub type ExecResult = record {
     pub output: str
 }
 
+// What it takes to start an instance again.
+pub type Launch = record {
+    pub execPath: str
+    pub args: []str             // the program's arguments, or none
+    pub auxPort: int
+}
+
+pub fn noLaunch(): Launch { return Launch{execPath: "", args: [], auxPort: 0} }
+
 pub type ManagedSvc = record {
     pub name: str
     pub pid: i32
@@ -1176,6 +1185,10 @@ pub type ManagedSvc = record {
     pub service: str            // name without the replica's number
     pub spawnId: str            // of the deploy that started it (lexplex_services.lxl)
     pub result: str             // the answer to its spawn
+    pub launch: Launch
+    pub startedMs: int
+    pub backoffMs: int          // the last wait before a restart
+    pub restartAtMs: int        // 0: not waiting to be restarted
 }
 
 // What the catalog says should run, and the service manager's state.
@@ -1831,6 +1844,18 @@ fn readRingString(ring: &ServiceLogRing): str {
     return strFromBytes(&out)
 }
 
+// Adds a line about an instance to what it printed itself.
+pub fn noteServiceLog(rt: &task.Shared[RuntimeState], name: &str, line: &str) {
+    rt.with(fn(r: mut &RuntimeState) {
+        var ring = match r.serviceLogs.get(name) {
+            Some(x) { x }
+            None { ServiceLogRing{buf: [], head: 0, totalBytes: 0} }
+        }
+        appendRingBytes(mut &ring, ("[lexplex] " + line + "\n").bytes())
+        r.serviceLogs.put(name.clone(), ring)
+    })
+}
+
 pub fn closeLogPipes(rt: &task.Shared[RuntimeState], name: &str) {
     rt.with(fn(r: mut &RuntimeState) {
         var keep: []ServiceLogPipe = []
@@ -1962,38 +1987,120 @@ fn materializeTeamSecrets(rt: &task.Shared[RuntimeState], rootDir: &str, teamNam
     }
 }
 
+pub fn cloneSvc(m: &ManagedSvc): ManagedSvc {
+    var args: []str = []
+    for a in &m.launch.args { append(mut &args, a.clone()) }
+    return ManagedSvc{
+        name: m.name.clone(), pid: m.pid, serviceId: m.serviceId, generation: m.generation, svcSlot: m.svcSlot,
+        teamId: m.teamId, teamName: m.teamName.clone(), rootDir: m.rootDir.clone(),
+        uid: m.uid, gid: m.gid, capsMask: m.capsMask, memLimitPages: m.memLimitPages,
+        maxTasks: m.maxTasks, isolationFlags: m.isolationFlags, logicalPort: m.logicalPort, vipU32: m.vipU32,
+        vipIp: m.vipIp.clone(), vipPort: m.vipPort, targetNode: m.targetNode, targetPort: m.targetPort,
+        standbyNode: m.standbyNode, standbyReplPort: m.standbyReplPort, witnessNode: m.witnessNode,
+        qosClass: m.qosClass, coupling: m.coupling, partitionPolicy: m.partitionPolicy, deterministicPair: m.deterministicPair,
+        role: m.role.clone(), fenced: m.fenced, leaseExpiryMs: m.leaseExpiryMs, lastRenewMs: m.lastRenewMs,
+        surviveKeptAlive: m.surviveKeptAlive, surviveVerified: m.surviveVerified,
+        service: m.service.clone(), spawnId: m.spawnId.clone(), result: m.result.clone(),
+        launch: Launch{execPath: m.launch.execPath.clone(), args: args, auxPort: m.launch.auxPort},
+        startedMs: m.startedMs, backoffMs: m.backoffMs, restartAtMs: m.restartAtMs
+    }
+}
+
+// Starts the program of one instance, its output into a new log pipe. -1: fork failed.
+pub fn forkInstance(rt: &task.Shared[RuntimeState], m: &ManagedSvc): i32 {
+    var logPipe = array(2, i32(-1))
+    let useLogPipe = len(m.service) > 0 && conf.fdPipe(mut &logPipe) == i32(0)
+    let pid = conf.procFork()
+    if pid < i32(0) {
+        if useLogPipe { let _c0 = conf.fdClose(logPipe[0]); let _c1 = conf.fdClose(logPipe[1]) }
+        return pid
+    }
+    if pid == i32(0) {
+        if useLogPipe {
+            let _c0 = conf.fdClose(logPipe[0])
+            let _d1 = conf.fdDup2(logPipe[1], i32(1))
+            let _d2 = conf.fdDup2(logPipe[1], i32(2))
+            if logPipe[1] > i32(2) { let _c1 = conf.fdClose(logPipe[1]) }
+        }
+        runInstance(m)
+    }
+    if useLogPipe {
+        let _c1 = conf.fdClose(logPipe[1])
+        let _nb = conf.sysCall(72, int(logPipe[0]), 4, 0x800, 0, 0)
+        let key = m.name.clone()
+        rt.with(fn(r: mut &RuntimeState) {
+            append(mut &r.logPipes, ServiceLogPipe{svcKey: key.clone(), fd: logPipe[0], pid: pid})
+            if r.serviceLogs.get(&key).isNone() {
+                r.serviceLogs.put(key.clone(), ServiceLogRing{buf: [], head: 0, totalBytes: 0})
+            }
+        })
+    }
+    return pid
+}
+
+// In the child: enclave, service context, root and capabilities, then the program.
+fn runInstance(m: &ManagedSvc) {
+    let enclaveFlags = (m.coupling & 3) << 2
+    if m.qosClass > 0 || enclaveFlags != 0 {
+        let effQos = if m.qosClass >= 1 && m.qosClass <= 3 { m.qosClass } else { 2 }
+        let _e = conf.sysCall(conf.SYS_LEXELL_SET_ENCLAVE, effQos, 0, enclaveFlags, 0, 0)
+    }
+    let svcId = m.serviceId
+    let gen = m.generation
+    let vipU32 = int(m.vipU32)
+    let instPort = m.targetPort
+    let memLimit = m.memLimitPages
+    var scMem = ffi.alloc(38)
+    for b in 0..4 { scMem.set(0 + b, byte((svcId >> (b * 8)) & 0xff)) }
+    for b in 0..4 { scMem.set(4 + b, byte((gen >> (b * 8)) & 0xff)) }
+    for b in 0..4 { scMem.set(8 + b, byte((vipU32 >> (b * 8)) & 0xff)) }
+    scMem.set(12, byte(instPort & 0xff)); scMem.set(13, byte((instPort >> 8) & 0xff))
+    scMem.set(14, byte(m.logicalPort & 0xff)); scMem.set(15, byte((m.logicalPort >> 8) & 0xff))
+    for b in 0..4 { scMem.set(16 + b, byte((memLimit >> (b * 8)) & 0xff)) }
+    for b in 0..4 { scMem.set(20 + b, byte((m.uid >> (b * 8)) & 0xff)) }
+    for b in 0..4 { scMem.set(24 + b, byte((m.gid >> (b * 8)) & 0xff)) }
+    scMem.set(28, byte(m.maxTasks & 0xff)); scMem.set(29, byte((m.maxTasks >> 8) & 0xff))
+    scMem.set(30, byte(m.isolationFlags & 0xff)); scMem.set(31, byte((m.isolationFlags >> 8) & 0xff))
+    scMem.set(32, byte(m.launch.auxPort & 0xff)); scMem.set(33, byte((m.launch.auxPort >> 8) & 0xff))
+    scMem.set(34, byte(m.teamId & 0xff)); scMem.set(35, byte((m.teamId >> 8) & 0xff))
+    scMem.set(36, byte(m.svcSlot & 0xff)); scMem.set(37, byte((m.svcSlot >> 8) & 0xff))
+    let _s = conf.sysCallPtr(conf.SYS_LEXELL_SET_SERVICE_CTX, conf.SVC_CTX_EXT_MAGIC, scMem.ptr(), 38, 0, 0)
+    if len(m.rootDir) > 0 {
+        let rBytes = conf.cStrBytes(&m.rootDir)
+        if conf.procChroot(&rBytes) != i32(0) { conf.procExit(i32(125)) }
+        if conf.procChdir("/") != i32(0) { conf.procExit(i32(124)) }
+    }
+    let _d = conf.sysCall(conf.SYS_LEXELL_DROP_CAPS, ~m.capsMask, 0, 0, 0, 0)
+    let pBytes = conf.cStrBytes(&m.launch.execPath)
+    if len(m.launch.args) == 6 {
+        let m0 = ffi.cstr(&m.launch.execPath)
+        let m1 = ffi.cstr(&m.launch.args[0])
+        let m2 = ffi.cstr(&m.launch.args[1])
+        let m3 = ffi.cstr(&m.launch.args[2])
+        let m4 = ffi.cstr(&m.launch.args[3])
+        let m5 = ffi.cstr(&m.launch.args[4])
+        let m6 = ffi.cstr(&m.launch.args[5])
+        let mNull = ffi.alloc(8)
+        let argv: []ptr = [m0.ptr(), m1.ptr(), m2.ptr(), m3.ptr(), m4.ptr(), m5.ptr(), m6.ptr(), mNull.getPtr(0)]
+        let _xv = conf.procExecv(&pBytes, &argv)
+    } else {
+        let zArg = conf.cStrBytes("")
+        let _x = conf.procExecl6(&pBytes, &pBytes, &zArg, &zArg, &zArg, &zArg, 0)
+    }
+    conf.procExit(i32(127))
+}
+
 pub fn execInService(rt: &task.Shared[RuntimeState], svcName: &str, cmd: &str, args: &[]str): Result[ExecResult, str] {
     if len(cmd) == 0 { return Err("missing command") }
-    var found = false
-    var target = ManagedSvc{
-        name: "", pid: i32(0), serviceId: 0, generation: 0, svcSlot: 0, teamId: 0, teamName: "", rootDir: "",
-        uid: 0, gid: 0, capsMask: 0, memLimitPages: 0, maxTasks: 0, isolationFlags: 0, logicalPort: 0, vipU32: u32(0),
-        vipIp: "", vipPort: 0, targetNode: 0, targetPort: 0, standbyNode: -1, standbyReplPort: 0, witnessNode: -1,
-        qosClass: 1, coupling: 0, partitionPolicy: 0, deterministicPair: false, role: "", fenced: false,
-        leaseExpiryMs: 0, lastRenewMs: 0, surviveKeptAlive: 0, surviveVerified: false,
-        service: "", spawnId: "", result: ""
-    }
+    var copies: []ManagedSvc = []
     rt.with(fn(r: mut &RuntimeState) {
         for m in &r.managed {
-            if m.name == svcName {
-                found = true
-                target = ManagedSvc{
-                    name: m.name.clone(), pid: m.pid, serviceId: m.serviceId, generation: m.generation, svcSlot: m.svcSlot,
-                    teamId: m.teamId, teamName: m.teamName.clone(), rootDir: m.rootDir.clone(),
-                    uid: m.uid, gid: m.gid, capsMask: m.capsMask, memLimitPages: m.memLimitPages,
-                    maxTasks: m.maxTasks, isolationFlags: m.isolationFlags, logicalPort: m.logicalPort, vipU32: m.vipU32,
-                    vipIp: m.vipIp.clone(), vipPort: m.vipPort, targetNode: m.targetNode, targetPort: m.targetPort,
-                    standbyNode: m.standbyNode, standbyReplPort: m.standbyReplPort, witnessNode: m.witnessNode,
-                    qosClass: m.qosClass, coupling: m.coupling, partitionPolicy: m.partitionPolicy, deterministicPair: m.deterministicPair,
-                    role: m.role.clone(), fenced: m.fenced, leaseExpiryMs: m.leaseExpiryMs, lastRenewMs: m.lastRenewMs,
-                    surviveKeptAlive: m.surviveKeptAlive, surviveVerified: m.surviveVerified,
-                    service: m.service.clone(), spawnId: m.spawnId.clone(), result: ""
-                }
-                break
-            }
+            if m.name == svcName { append(mut &copies, cloneSvc(&m)); break }
         }
     })
+    let found = len(copies) > 0
     if !found { return Err("service not running locally: " + svcName) }
+    let target = pop(mut &copies)
 
     var fds = array(2, i32(0))
     if conf.fdPipe(mut &fds) != i32(0) { return Err("pipe failed") }
@@ -2226,8 +2333,6 @@ pub fn spawnLocalService(
         }
     }
 
-    let pBytes = conf.cStrBytes(&execPath)
-    let zArg = conf.cStrBytes("")
     let vipU32 = int(conf.parseIpv4U32(&vipStr))
     if len(svcName) > 0 && vipU32 != 0 {
         let dnsKey = dns.svcKeyToDnsKey(&svcName)
@@ -2264,99 +2369,40 @@ pub fn spawnLocalService(
             materializeTeamSecrets(rt, &rootDir, &teamName, uidVal, gidVal)
         }
     }
-    let dropMask = ~capsMask
     var lastPid: i32 = i32(0)
     for instIdx in 0..spawnCount {
         let instName = if spawnCount == 1 { svcName.clone() } else { svcName + "-" + instIdx.toStr() }
         let instPort = if targetPort > 0 { targetPort + instIdx } else { 0 }
-        var logPipe = array(2, i32(-1))
-        let useLogPipe = len(svcName) > 0 && conf.fdPipe(mut &logPipe) == i32(0)
-        let pid = conf.procFork()
-        if pid < i32(0) {
-            if useLogPipe { let _c0 = conf.fdClose(logPipe[0]); let _c1 = conf.fdClose(logPipe[1]) }
-            return Err("fork failed")
-        }
-        if pid == i32(0) {
-            if useLogPipe {
-                let _c0 = conf.fdClose(logPipe[0])
-                let _d1 = conf.fdDup2(logPipe[1], i32(1))
-                let _d2 = conf.fdDup2(logPipe[1], i32(2))
-                if logPipe[1] > i32(2) { let _c1 = conf.fdClose(logPipe[1]) }
-            }
-            if qosClass > 0 || enclaveFlags != 0 {
-                let effQos = if qosClass >= 1 && qosClass <= 3 { qosClass } else { 2 }
-                let _e = conf.sysCall(conf.SYS_LEXELL_SET_ENCLAVE, effQos, 0, enclaveFlags, 0, 0)
-            }
-            var scMem = ffi.alloc(38)
-            for b in 0..4 { scMem.set(0 + b, byte((svcId >> (b * 8)) & 0xff)) }
-            for b in 0..4 { scMem.set(4 + b, byte((gen >> (b * 8)) & 0xff)) }
-            for b in 0..4 { scMem.set(8 + b, byte((vipU32 >> (b * 8)) & 0xff)) }
-            scMem.set(12, byte(instPort & 0xff)); scMem.set(13, byte((instPort >> 8) & 0xff))
-            scMem.set(14, byte(effLogicalPort & 0xff)); scMem.set(15, byte((effLogicalPort >> 8) & 0xff))
-            for b in 0..4 { scMem.set(16 + b, byte((memLimit >> (b * 8)) & 0xff)) }
-            for b in 0..4 { scMem.set(20 + b, byte((uidVal >> (b * 8)) & 0xff)) }
-            for b in 0..4 { scMem.set(24 + b, byte((gidVal >> (b * 8)) & 0xff)) }
-            scMem.set(28, byte(maxTasksVal & 0xff)); scMem.set(29, byte((maxTasksVal >> 8) & 0xff))
-            scMem.set(30, byte(isoFlagsVal & 0xff)); scMem.set(31, byte((isoFlagsVal >> 8) & 0xff))
-            scMem.set(32, byte(auxPortVal & 0xff)); scMem.set(33, byte((auxPortVal >> 8) & 0xff))
-            scMem.set(34, byte(teamId & 0xff)); scMem.set(35, byte((teamId >> 8) & 0xff))
-            scMem.set(36, byte(svcSlotVal & 0xff)); scMem.set(37, byte((svcSlotVal >> 8) & 0xff))
-            let _s = conf.sysCallPtr(conf.SYS_LEXELL_SET_SERVICE_CTX, conf.SVC_CTX_EXT_MAGIC, scMem.ptr(), 38, 0, 0)
-            if len(rootDir) > 0 {
-                let rBytes = conf.cStrBytes(&rootDir)
-                if conf.procChroot(&rBytes) != i32(0) { conf.procExit(i32(125)) }
-                if conf.procChdir("/") != i32(0) { conf.procExit(i32(124)) }
-            }
-            let _d = conf.sysCall(conf.SYS_LEXELL_DROP_CAPS, dropMask, 0, 0, 0, 0)
-            // A program told to listen on the target port: each replica has its own.
-            let isPortArg = instIdx > 0 && targetPort > 0 && arg1 == targetPort.toStr()
-            let effArg1 = if len(arg1) > 0 && !isPortArg { arg1.clone() } else if instPort > 0 && (isRootfs || isPortArg) { instPort.toStr() } else { "" }
-            if len(effArg1) > 0 {
-                let m0 = ffi.cstr(&execPath)
-                let m1 = ffi.cstr(&effArg1)
-                let m2 = ffi.cstr(&arg2)
-                let m3 = ffi.cstr(&arg3)
-                let m4 = ffi.cstr(&arg4)
-                let m5 = ffi.cstr(&arg5)
-                let m6 = ffi.cstr(&arg6)
-                let mNull = ffi.alloc(8)
-                let argv: []ptr = [m0.ptr(), m1.ptr(), m2.ptr(), m3.ptr(), m4.ptr(), m5.ptr(), m6.ptr(), mNull.getPtr(0)]
-                let _xv = conf.procExecv(&pBytes, &argv)
-            } else {
-                let _x = conf.procExecl6(&pBytes, &pBytes, &zArg, &zArg, &zArg, &zArg, 0)
-            }
-            conf.procExit(i32(127))
-        }
-        if useLogPipe {
-            let _c1 = conf.fdClose(logPipe[1])
-            let _nb = conf.sysCall(72, int(logPipe[0]), 4, 0x800, 0, 0)
-            rt.with(fn(r: mut &RuntimeState) {
-                append(mut &r.logPipes, ServiceLogPipe{svcKey: instName.clone(), fd: logPipe[0], pid: pid})
-                if r.serviceLogs.get(&instName).isNone() {
-                    r.serviceLogs.put(instName.clone(), ServiceLogRing{buf: [], head: 0, totalBytes: 0})
-                }
-            })
-        }
-        lastPid = pid
+        // A program told to listen on the target port: each replica has its own.
+        let isPortArg = instIdx > 0 && targetPort > 0 && arg1 == targetPort.toStr()
+        let effArg1 = if len(arg1) > 0 && !isPortArg { arg1.clone() } else if instPort > 0 && (isRootfs || isPortArg) { instPort.toStr() } else { "" }
+        var args: []str = []
+        if len(effArg1) > 0 { args = [effArg1, arg2.clone(), arg3.clone(), arg4.clone(), arg5.clone(), arg6.clone()] }
         let nowMs = time.monotonicNs() / 1000000
+        let effRole = if len(roleStr) > 0 { roleStr.clone() } else { "Stateless" }
+        var m = ManagedSvc{
+            name: instName, pid: i32(0), serviceId: svcId, generation: gen, svcSlot: svcSlotVal,
+            teamId: teamId, teamName: teamName.clone(), rootDir: rootDir.clone(),
+            uid: uidVal, gid: gidVal, capsMask: capsMask, memLimitPages: memLimit,
+            maxTasks: maxTasksVal, isolationFlags: isoFlagsVal, logicalPort: effLogicalPort,
+            vipU32: u32(vipU32), vipIp: vipStr.clone(), vipPort: vipPort, targetNode: myNodeId, targetPort: instPort,
+            standbyNode: -1, standbyReplPort: 0, witnessNode: -1,
+            qosClass: qosClass, coupling: couplingMode, partitionPolicy: pol, deterministicPair: detPair,
+            role: effRole, fenced: false, leaseExpiryMs: nowMs + 250, lastRenewMs: nowMs,
+            surviveKeptAlive: 0, surviveVerified: false,
+            service: svcName.clone(), spawnId: spawnId.clone(), result: "",
+            launch: Launch{execPath: execPath.clone(), args: args, auxPort: auxPortVal},
+            startedMs: nowMs, backoffMs: 0, restartAtMs: 0
+        }
+        let pid = forkInstance(rt, &m)
+        if pid < i32(0) { return Err("fork failed") }
+        lastPid = pid
         if len(svcName) == 0 {
             rt.with(fn(r: mut &RuntimeState) { r.svcPid = pid })
         } else {
-            let effRole = if len(roleStr) > 0 { roleStr.clone() } else { "Stateless" }
-            rt.with(fn(r: mut &RuntimeState) {
-                append(mut &r.managed, ManagedSvc{
-                    name: instName.clone(), pid: pid, serviceId: svcId, generation: gen, svcSlot: svcSlotVal,
-                    teamId: teamId, teamName: teamName.clone(), rootDir: rootDir.clone(),
-                    uid: uidVal, gid: gidVal, capsMask: capsMask, memLimitPages: memLimit,
-                    maxTasks: maxTasksVal, isolationFlags: isoFlagsVal, logicalPort: effLogicalPort,
-                    vipU32: u32(vipU32), vipIp: vipStr.clone(), vipPort: vipPort, targetNode: myNodeId, targetPort: instPort,
-                    standbyNode: -1, standbyReplPort: 0, witnessNode: -1,
-                    qosClass: qosClass, coupling: couplingMode, partitionPolicy: pol, deterministicPair: detPair,
-                    role: effRole.clone(), fenced: false, leaseExpiryMs: nowMs + 250, lastRenewMs: nowMs,
-                    surviveKeptAlive: 0, surviveVerified: false,
-                    service: svcName.clone(), spawnId: spawnId.clone(), result: ""
-                })
-            })
+            m.pid = pid
+            var one = [m]
+            rt.with(fn(r: mut &RuntimeState) { append(mut &r.managed, pop(mut &one)) })
         }
     }
     let _sl = task.sleep(2)
@@ -2515,6 +2561,9 @@ pub fn leaseAndFailoverTask(arg: LeaseTaskArg): int {
                 let mpid = r.managed[i].pid
                 if pol == 1 && r.managed[i].role == "Active" && !fenced && mpid > i32(0) {
                     if nowMs >= r.managed[i].leaseExpiryMs - 20 {
+                        // Killed here; the supervisor waits for it.
+                        r.managed[i].fenced = true
+                        let _kk = conf.procKill(mpid, i32(9))
                         fenceIdx = i
                         fencePid = mpid
                         fenceSvcId = r.managed[i].serviceId
@@ -2536,14 +2585,7 @@ pub fn leaseAndFailoverTask(arg: LeaseTaskArg): int {
         })
 
         if fenceIdx >= 0 && fencePid > i32(0) {
-            let _kk = conf.procKill(fencePid, i32(9))
-            var wst: i32 = 0
-            let _kw = conf.procWaitpid(fencePid, mut &wst, i32(1))
             rt.with(fn(r: mut &RuntimeState) {
-                if fenceIdx < len(r.managed) {
-                    r.managed[fenceIdx].fenced = true
-                    r.managed[fenceIdx].pid = i32(0)
-                }
                 r.fencedCount += 1
                 var keepV: []VipEntry = []
                 for v in &r.vipRoutes {

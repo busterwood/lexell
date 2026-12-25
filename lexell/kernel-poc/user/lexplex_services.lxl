@@ -1,6 +1,7 @@
 // lexplex_services.lxl -- what should run is in Raft ("spawn/<service>:<role>" in CAT_META,
 // written by /deploy); the service manager on each node starts what is the node's and does
-// not run, and stops what has no entry any more. Removing a service for good is here too.
+// not run, and stops what has no entry any more. Removing a service for good is here too,
+// and waiting for the processes.
 
 import "io"
 import "json"
@@ -425,6 +426,123 @@ pub fn managerTask(arg: ManagerArg): int {
         done = reconcile(&arg, mut &retries)
         unlock(&arg.rt)
         againMs = nowMs() + 200
+    }
+    return 0
+}
+
+// ---- The supervisor: processes are waited for, and those that crashed are started again
+
+const RESTART_FIRST_MS: int = 100
+const RESTART_MAX_MS: int = 30000
+const RESTART_RESET_MS: int = 60000      // having run this long, it begins again with the first
+
+// An instance is started again if its own deploy still says that it should run here.
+fn mayRestart(r: &rt.RuntimeState, m: &rt.ManagedSvc, myNode: int): bool {
+    if len(m.spawnId) == 0 || (m.partitionPolicy == 1 && m.role != "HotStandby") { return false }
+    let key = entryKey(&m.service, &m.role)
+    let row = r.desired.rows.getOr(&key, "")
+    if len(row) == 0 || r.desired.held.getOr(&key, "") == row { return false }
+    if m.teamId > 0 {
+        match r.teams.get(&m.teamName) {
+            Some(g) { if conf.optBool(&g.revoked, false) || g.teamId != m.teamId { return false } }
+            None { return false }
+        }
+    }
+    return match json.decode[conf.SpawnEntry](&row) {
+        Ok(e) { e.node == myNode && conf.optStr(&e.req.spawnId) == m.spawnId }
+        Err(_) { false }
+    }
+}
+
+type Ended = record {
+    name: str
+    line: str
+}
+
+fn reap(a: &ManagerArg) {
+    var ended: []Ended = []
+    a.rt.with(fn(r: mut &rt.RuntimeState) {
+        var st: i32 = 0
+        if r.svcPid > i32(0) && conf.procWaitpid(r.svcPid, mut &st, i32(1)) == r.svcPid { r.svcPid = i32(0) }
+        for i in 0..len(r.managed) {
+            let pid = r.managed[i].pid
+            if pid <= i32(0) { continue }
+            st = i32(0)
+            let w = conf.procWaitpid(pid, mut &st, i32(1))
+            if w != pid && (w == i32(0) || conf.procKill(pid, i32(0)) == i32(0)) { continue }
+            // Reaped: the number must not be signalled again.
+            r.managed[i].pid = i32(0)
+            let signal = int(st) & 0x7f
+            let code = (int(st) >> 8) & 0xff
+            var line = if w != pid { "is gone" }
+                       else if signal != 0 { "killed by signal " + signal.toStr() }
+                       else { "exited with status " + code.toStr() }
+            if w == pid && signal == 0 && code == 0 {
+                line += ": finished"
+            } else if mayRestart(r, &r.managed[i], a.cfg.nodeId) {
+                let now = nowMs()
+                var wait = r.managed[i].backoffMs * 2
+                if wait == 0 || now - r.managed[i].startedMs >= RESTART_RESET_MS { wait = RESTART_FIRST_MS }
+                if wait > RESTART_MAX_MS { wait = RESTART_MAX_MS }
+                r.managed[i].backoffMs = wait
+                r.managed[i].restartAtMs = now + wait
+                line += ", restarting in " + wait.toStr() + " ms"
+            }
+            append(mut &ended, Ended{name: r.managed[i].name.clone(), line: line})
+        }
+    })
+    if len(ended) == 0 { return }
+    rt.drainServiceLogs(&a.rt)          // its last words first
+    for e in &ended {
+        rt.closeLogPipes(&a.rt, &e.name)
+        rt.noteServiceLog(&a.rt, &e.name, &e.line)
+        say(&a.cfg, e.name + " " + e.line)
+    }
+}
+
+fn restartDue(a: &ManagerArg) {
+    var names: []str = []
+    a.rt.with(fn(r: mut &rt.RuntimeState) {
+        let now = nowMs()
+        for m in &r.managed {
+            if m.restartAtMs > 0 && now >= m.restartAtMs { append(mut &names, m.name.clone()) }
+        }
+    })
+    // A deploy or a stop is in progress: later.
+    if len(names) == 0 || !tryLock(&a.rt) { return }
+    for name in &names {
+        var copies: []rt.ManagedSvc = []
+        a.rt.with(fn(r: mut &rt.RuntimeState) {
+            for i in 0..len(r.managed) {
+                if r.managed[i].name != name || r.managed[i].restartAtMs == 0 { continue }
+                if mayRestart(r, &r.managed[i], a.cfg.nodeId) { append(mut &copies, rt.cloneSvc(&r.managed[i])) }
+                else { r.managed[i].restartAtMs = 0 }
+            }
+        })
+        if len(copies) == 0 { continue }
+        let m = pop(mut &copies)
+        let pid = rt.forkInstance(&a.rt, &m)
+        a.rt.with(fn(r: mut &rt.RuntimeState) {
+            for i in 0..len(r.managed) {
+                if r.managed[i].name != name { continue }
+                if pid < i32(0) {
+                    r.managed[i].restartAtMs = nowMs() + r.managed[i].backoffMs
+                } else {
+                    r.managed[i].pid = pid
+                    r.managed[i].startedMs = nowMs()
+                    r.managed[i].restartAtMs = 0
+                }
+            }
+        })
+    }
+    unlock(&a.rt)
+}
+
+pub fn superviseTask(arg: ManagerArg): int {
+    while !conf.isStopping(&arg.stopFlag) {
+        let _sl = task.sleep(50)
+        reap(&arg)
+        restartDue(&arg)
     }
     return 0
 }

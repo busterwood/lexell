@@ -3,6 +3,7 @@
 cluster (scripts/lexplex-dev), from the host:
   - a deploy whose spawn call was lost (the node was off) starts when the node is back;
   - a node that was killed runs its services again, without a new deploy;
+  - a process that crashes is started again, one that exits with 0 is not;
   - `lexctl remove` takes a service away for good, also from a node that was off."""
 from __future__ import annotations
 
@@ -104,6 +105,25 @@ def node_restart(c: Cluster) -> None:
     until("web after its node's restart, with no new deploy", 20, lambda: answers(c, "web"))
 
 
+def crash_and_exit(c: Cluster) -> None:
+    deploy(c, "crash", 1, 1, 18084)
+    for how in ("crash", "exit/3"):
+        _, pid = until("crash answers", 10, lambda: answers(c, "crash"))
+        c.get("crash", how)
+        until(f"a new process after {how}", 8, lambda: (a := answers(c, "crash")) and a[1] != pid)
+    logs = c.dev("ctl", "logs", "crash")
+    for want in ("killed by signal 11", "exited with status 3", "restarting in"):
+        if want not in logs:
+            raise RuntimeError(f"the log does not say {want!r}:\n{logs}")
+    c.get("crash", "exit/0")
+    time.sleep(2)
+    if answers(c, "crash"):
+        raise RuntimeError("a process that exited with 0 was started again")
+    logs = c.dev("ctl", "logs", "crash")
+    if "finished" not in logs:
+        raise RuntimeError(f"the log does not say that it finished:\n{logs}")
+
+
 def remove(c: Cluster) -> None:
     deploy(c, "stays", 2, 1, 18088)
     deploy(c, "gone", 2, 1, 18089)
@@ -136,7 +156,7 @@ def remove(c: Cluster) -> None:
     deploy(c, "here", 1, 1, 18090)
 
 
-SECTIONS = [lost_spawn_call, node_restart, remove]
+SECTIONS = [lost_spawn_call, node_restart, crash_and_exit, remove]
 
 
 def main(only: list[str] | None = None) -> int:
