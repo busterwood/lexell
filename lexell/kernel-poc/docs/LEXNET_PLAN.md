@@ -663,6 +663,13 @@ with rules keep their rule, and get this one as well.
 - A service that exited with 0 is started again when its node restarts: it is still
   deployed. An instance started by `/local/spawn` alone is waited for but not restarted.
 - Draining a node means what it did before; the manager does not look at it.
+- `/rollback` repeats the deploy that the spawn entry holds, with the previous manifest and
+  the next generation; who may reach the service stays as it now is. The operator rolling
+  back a team's service deploys as that team, under its limits. A service with a lease or a
+  standby is refused (409 `NO_ROLLBACK_WITH_A_STANDBY`): one deploy cannot make two roles,
+  and after a promotion they have changed places. A service without an entry is rolled back
+  from its summary row as before, which knows no arguments and takes `vipPort + 10000` as
+  the target port.
 - A node's port is one team's (the operator's services count as a team). A deploy that
   would take another team's replica port, standby replication port or ingress port, or
   whose ingress port is such a port, gets 409 `PORT_TAKEN`, without the other's name. The

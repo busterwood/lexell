@@ -108,6 +108,10 @@ A deployed service is kept running until you remove it.
   over. A standby is restarted as a standby. Deploy the service again to replace a lost primary.
 - **A service that was stopped** through the node's `/containers/stop` or `/shutdown` stays
   stopped until it is deployed again.
+- **`lexctl rollback <service>`** takes the previous image and leaves the rest as deployed: port,
+  replicas, arguments, limits, and the team, also when the operator does it. A service with a lease
+  or a standby is two deploys, and is refused with `NO_ROLLBACK_WITH_A_STANDBY`: deploy the
+  previous image for both roles instead.
 - **`lexctl remove <service>`** works for your own team's services only. It deletes the route, the
   DNS name, the network rules, the leases and the placements. If the node that ran it is off, it is
   not started when the node returns; the command lists such nodes in `nodesNotReached`.

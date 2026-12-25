@@ -6,9 +6,12 @@ cluster (scripts/lexplex-dev), from the host:
   - a process that crashes is started again, one that exits with 0 is not;
   - a replica that is down gets no connections;
   - a team cannot take a node's port from another team's service;
+  - `lexctl rollback` takes the previous image and leaves the rest as deployed;
   - `lexctl remove` takes a service away for good, also from a node that was off."""
 from __future__ import annotations
 
+from importlib.machinery import SourceFileLoader
+import os
 from pathlib import Path
 import re
 import shutil
@@ -38,6 +41,20 @@ class Cluster:
         if ok and r.returncode != 0:
             raise RuntimeError(f"lexplex-dev {' '.join(args)}: {r.stdout}{r.stderr}")
         return r.stdout + r.stderr
+
+    def as_operator(self, *args: str) -> str:
+        """lexctl with no team, which `lexplex-dev ctl` does not do."""
+        dev = SourceFileLoader("lexplex_dev", str(DEV)).load_module()
+        info = dev.ask(self.d, "info")
+        up = [n for n in info["nodes"] if n["answers"]]
+        env = {k: v for k, v in os.environ.items() if k not in ("LEX_TEAM", "LEX_TEAM_KEY")}
+        env.update(LEX_SERVER=f"{up[0]['ip']}:{dev.API}",
+                   LEX_NODE_MAP=",".join(f"{n['id']}={n['ip']}=127.0.0.1:{n['api']}" for n in info["nodes"]),
+                   LEX_OPERATOR_KEY=str(self.d / "keys" / "operator_root.key"))
+        r = subprocess.run([str(self.d / "bin" / "lexctl"), *args], env=env, capture_output=True, text=True, timeout=120)
+        if r.returncode != 0:
+            raise RuntimeError(f"lexctl {' '.join(args)}: {r.stdout}{r.stderr}")
+        return r.stdout
 
     def get(self, svc: str, path: str = "", team: str = "dev") -> tuple[int, str]:
         try:
@@ -186,6 +203,30 @@ def port_takeover(c: Cluster) -> None:
         raise RuntimeError(f"the deploy that got the port lost it: {outs}")
 
 
+def what_runs(c: Cluster, svc: str):
+    """(port, uid, image version, argument) as the service itself says."""
+    st, body = c.get(svc)
+    m = re.match(r"ok port (\d+) pid \d+ uid (\d+) ver (\S+) tag (\S+)", body)
+    return (int(m[1]), int(m[2]), m[3], m[4]) if st == 200 and m else None
+
+
+def rollback(c: Cluster) -> None:
+    for version in ("one", "two"):
+        y = c.manifest("back", 2, 1, 18096)
+        y.write_text(y.read_text() + 'args: ["18096", "kept"]\n')
+        (c.d / "rootfs" / "back" / "version").write_text(version + "\n")
+        c.dev("ctl", "up", "-f", str(y))
+        until(f"version {version}", 10, lambda: (w := what_runs(c, "back")) and w[2] == version)
+    port, uid, _, tag = what_runs(c, "back")
+    if (port, tag) != (18096, "kept"):
+        raise RuntimeError(f"deployed: {what_runs(c, 'back')}")
+    for who, want in (("the team", "one"), ("the operator", "two")):
+        c.dev("ctl", "rollback", "back") if who == "the team" else c.as_operator("rollback", "dev/back")
+        got = until(f"rollback by {who}", 10, lambda: (w := what_runs(c, "back")) and w[2] == want and w)
+        if got != (port, uid, want, "kept"):
+            raise RuntimeError(f"rolled back by {who}: {got}, deployed as port {port} uid {uid} tag kept")
+
+
 def remove(c: Cluster) -> None:
     deploy(c, "stays", 2, 1, 18088)
     deploy(c, "gone", 2, 1, 18089)
@@ -218,7 +259,7 @@ def remove(c: Cluster) -> None:
     deploy(c, "here", 1, 1, 18090)
 
 
-SECTIONS = [lost_spawn_call, node_restart, crash_and_exit, down_replica, port_takeover, remove]
+SECTIONS = [lost_spawn_call, node_restart, crash_and_exit, down_replica, port_takeover, rollback, remove]
 
 
 def main(only: list[str] | None = None) -> int:
