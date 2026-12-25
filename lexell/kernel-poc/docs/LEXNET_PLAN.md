@@ -401,30 +401,48 @@ card's ring. Urgent means the class the kernel gave the socket from the route
 | 8, one way, normal | 41 ms | 1.5 ms | 1,359, 1,314 |
 | 8, both ways, normal | 241 ms | 2.3 ms | 1,837, 1,719 |
 
-With eight connections one way the bulk loses 3 to 5 %, both ways 6 % less with
-normal bulk and 14 % more with `BatchBg`. One normal-class connection one way was
-worse in two rounds of three (0.7 to 0.9 ms, 1,157 to 957 Mbit/s); an earlier run
-of nearly the same kernel showed no difference. With 4 vCPUs and eight
-connections both ways p99 is 3.5 to 5 ms (the head before this step stopped).
+The table and this paragraph were measured before the changes below. With eight
+connections one way the bulk loses 3 to 5 %, both ways 6 % less with normal bulk
+and 14 % more with `BatchBg`. With 4 vCPUs and eight connections both ways p99 is
+3.5 to 5 ms (the head before this step stopped).
 With 1 vCPU and eight normal connections one way 40-60 ms becomes 3.5 ms, but
 eight `BatchBg` connections both ways went from 2-3 to 4 ms. Unloaded round trip
 (52 us) and one stream (1,316 and 1,350 Mbit/s) are unchanged, sealed too (84 and
 87 us, 977 and 997 Mbit/s).
 
-**Stalls that this does not fix.** Which core the service's threads land on
-decides a lot. With the server's threads shifted by one, urgent round trips take
-up to about 1 s under a single bulk connection, before this step and after it,
-and on the Phase 2 head too. In a traced run neither side then had data queued,
-in flight or unread on the urgent connection, nor had retransmitted it: a thread
-was not run or not woken. In that placement only the cases with eight connections
-both ways clearly improved (`BatchBg` 126 ms to 4 ms). The cause is not found.
+**The stalls of one to two seconds** that depended on where the threads landed
+had one cause. The urgent thread was woken and dispatched, but not run: on core 0
+the card's next interrupt, or the wake-up interrupt of a core that writes through
+core 0, was already pending at each return to it, so it got no instruction,
+hundreds of times in a row. A thread that has had less than 10 us since it was
+resumed now keeps the core for 30 us, with the card's interrupts off and the
+inbound ring left for the timer. It needs the TSC-deadline timer. One byte, one
+`BatchBg` stream, the service's threads on core 0: p99 from about 1 s to 0.75 ms.
+The same threads elsewhere: p99 3.9 to 0.84 ms. Ordinary system calls, pipes and
+scheduling are unchanged with and without a card. There is no test for this.
 
-**Sealed traffic is left as it was.** Serving its waiting sockets at once, and
-bounding what waits for the sealing process, cut p99 from 40-120 ms to 2-6 ms in
-one thread placement, and made it 1 s and more in the other (with the bound, one
-urgent round trip per second: each time the bound lapsed). The cause is not
-found, so neither is built. Urgent sealed frames still wait in the one ring to
-the sealing process.
+A blocking `write` or `writev` from another core than the socket's returned
+`EAGAIN` when the socket was full. It waits now (`test_socket_migration.py`,
+test 4). `send` and `sendmsg` still return it there.
+
+**Sealed connections** are served in the same way, with a ring of their own to
+count: the one to the sealing process. A socket that finds it full is noted and
+served when slots come back, urgent ones first, and bulk may have a quarter of
+it while there is urgent data. One byte against eight `BatchBg` streams, sealed,
+p99:
+
+| Threads | before | after | Bulk Mbit/s before, after |
+|---|---|---|---|
+| urgent not on core 0 | 177 ms | 2.4 ms | 1,681, 1,764 |
+| urgent on core 0 | 172 ms | 2.3 ms | 1,623, 1,751 |
+
+Eight normal streams one way went from 121 to 2.9 ms, and both ways (`BatchBg`,
+threads on core 0) from 406 to 3.9 ms. The sealing process still takes what it is
+given in order: opened and sealed frames of both classes share its two rings.
+
+One normal stream and nothing urgent, eight rounds against the baseline: 1,160 to
+1,349 Mbit/s in one placement, 1,376 to 1,340 in the other, where the baseline
+stalls for up to a second.
 
 **The second TX queue is not used.** Measured on multiqueue taps in a user
 namespace. All LexWire traffic between two nodes is one UDP port pair, and the
@@ -432,6 +450,11 @@ host delivers it to the receive queue the pair was last sent from. Urgent frames
 on queue 2 moved the whole pair to and fro, frames of one connection overtook
 each other, and bulk fell from 1.9 Gbit/s to 13-31 Mbit/s. A source port of its
 own for urgent frames restored the bulk and gave no steady gain.
+
+**Seen on the way, not changed.** Reading the TSC in the kernel is `rdmsr`, which
+traps under KVM (about 0.9 us a call). On a machine without a disk the "no block
+request in flight" tests are false, so every card interrupt from user code takes
+the long way.
 
 **Three fixes found on the way, all also on `main`:**
 
