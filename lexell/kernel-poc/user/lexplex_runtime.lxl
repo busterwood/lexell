@@ -1135,6 +1135,9 @@ pub const VIP_F_HAS_POLICY_ROW: int   = 0x0001
 pub const VIP_F_REQUIRE_SRC_SLOT: int = 0x0002
 pub const POLICY_ROW_BYTES: int       = 256
 const VIP_MAX_ROUTES: int             = 1024 // the kernel's limit
+const PUB_TEAM_SHARES: int            = 7 << 8  // nor is this a table (vippub.lxl, TEAM_SHARES)
+const SHARE_DEFAULT: int              = 100     // what the kernel takes for a team it is not told of
+const URGENT_PCT_DEFAULT: int         = 25
 
 pub type VipEntry = value record {
     pub vipIp: u32
@@ -1371,6 +1374,8 @@ pub type RuntimeState = record {
     pub netApplied: FastMap[str, str]   // netRules as this node's kernel has them
     pub zones: zones.ZoneDb             // likewise
     pub nodesNamed: bool                // the kernel has been told the cluster's nodes
+    pub shareRows: str                  // teamShareRows, as the kernel has them
+    pub sharesGiven: bool               // false: the kernel may have another's
     pub ingressTerms: FastMap[int, []str] // by service id; none: anyone
     pub openPorts: []int
     pub l4Fds: []int            // sockets of relayed connections
@@ -1468,7 +1473,70 @@ pub fn computeAllowedTeamsMask(
     return mask
 }
 
+// What the grants say of the teams' shares of a link, as the kernel takes it (vippub.lxl,
+// TEAM_SHARES): eight bytes a team, u16 team, weight, urgent percent and 0, in the order
+// of the ids. A team whose grant says nothing but the defaults is left out, and so is a
+// revoked one: its id may be another's next.
+pub fn teamShareRows(teams: &FastMap[str, conf.TeamGrant]): []byte {
+    var share: [64]int = [0; 64]
+    var pct: [64]int = [0; 64]
+    for k in teams.keys() {
+        match teams.get(&k) {
+            Some(g) {
+                if g.teamId < 1 || g.teamId > 63 || conf.optBool(&g.revoked, false) { continue }
+                let s = conf.optInt(g.share, SHARE_DEFAULT)
+                share[g.teamId] = if s < 1 { 1 } else if s > 10000 { 10000 } else { s }
+                pct[g.teamId] = if g.slaDiskSlotBudgetPct < 0 { 0 } else if g.slaDiskSlotBudgetPct > 100 { 100 } else { g.slaDiskSlotBudgetPct }
+            }
+            None {}
+        }
+    }
+    var out: []byte = []
+    for t in 1..64 {
+        if share[t] == 0 || (share[t] == SHARE_DEFAULT && pct[t] == URGENT_PCT_DEFAULT) { continue }
+        for v in [t, share[t], pct[t], 0] {
+            append(mut &out, byte(v & 0xff))
+            append(mut &out, byte(v >> 8))
+        }
+    }
+    return out
+}
+
+// Gives the kernel the list again if the grants say something else than it has. One at a
+// time, as tables are published: whoever reads the grants last must also give them last.
+fn publishTeamShares(rt: &task.Shared[RuntimeState]) {
+    while true {
+        var mine = false
+        rt.with(fn(r: mut &RuntimeState) {
+            if !r.vipPublishing { r.vipPublishing = true; mine = true }
+        })
+        if mine { break }
+        let _ = task.sleep(1)
+    }
+    var rows: []byte = []
+    var text = ""
+    var due = false
+    rt.with(fn(r: mut &RuntimeState) {
+        rows = teamShareRows(&r.teams)
+        text = conf.toHex(&rows)
+        due = !r.sharesGiven || text != r.shareRows
+    })
+    if due {
+        let n = len(rows)
+        var m = ffi.alloc(n + 1)
+        for j in 0..n { m.set(j, rows[j]) }
+        let ptr = if n == 0 { 0 } else { ptrToInt(&m) }
+        // A failure is tried again at the next change of the catalog.
+        if setVipTable(ptr, n / 8, 0, PUB_TEAM_SHARES) == 0 {
+            rt.with(fn(r: mut &RuntimeState) { r.shareRows = text.clone(); r.sharesGiven = true })
+            if n > 0 { eprintln("[lexplex] link shares of " + (n / 8).toStr() + " teams given to the kernel") }
+        }
+    }
+    rt.with(fn(r: mut &RuntimeState) { r.vipPublishing = false })
+}
+
 pub fn recomputeVipMasksAndApply(rt: &task.Shared[RuntimeState], gossipSt: &task.Shared[gossip.GossipState]) {
+    publishTeamShares(rt)
     var changed = false
     rt.with(fn(r: mut &RuntimeState) {
         for i in 0..len(r.vipRoutes) {
