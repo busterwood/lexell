@@ -115,6 +115,14 @@ pub fn deployOps(
         if keyService(&key) == name {
             let other = key[(len(name) + 1)..len(key)].toStr()
             gone = (role == "Stateless") != (other == "Stateless")
+            // A primary is deployed again: a standby that had taken over starts afresh as
+            // a standby, or there would be two primaries.
+            if !gone && role == "Active" && other == "HotStandby" {
+                let promoted = match decodeEntry(&kv.val) { Some(o) { o.promoted.isSome() } None { false } }
+                if promoted {
+                    append(mut &ops, raft.CatalogOp{treeKind: raft.CAT_META, isDel: false, key: kv.key.clone(), val: asStandby(&kv.val)})
+                }
+            }
         } else {
             match json.decode[conf.SpawnEntry](&kv.val) {
                 Ok(o) {
@@ -129,6 +137,106 @@ pub fn deployOps(
     append(mut &ops, raft.CatalogOp{treeKind: raft.CAT_META, isDel: false, key: mine,
         val: "{\"node\":" + node.toStr() + ",\"req\":" + json.encode(req) + "}"})
     return ops
+}
+
+// ---- Failovers in Raft
+//
+// The failover task makes the standby primary; reportTask hands what that changes to the
+// leader, until it is written or no longer applies. One proposal says that the standby is
+// the primary, in its entry and in the "lease/" row, and drops the old primary's entry: a
+// node that restarts starts it and makes it primary again, and nothing fails over twice.
+
+fn decodeEntry(row: &str): Option[conf.SpawnEntry] {
+    match json.decode[conf.SpawnEntry](row) {
+        Ok(e) { return Some(e) }
+        Err(_) { return None }
+    }
+}
+
+// The entry as a new deploy of the same standby: its node stops the process and starts a
+// fresh one.
+fn asStandby(row: &str): str {
+    var e = decodeEntry(row).unwrap()
+    e.promoted = None
+    e.req.spawnId = Some(newId())
+    return json.encode(&e)
+}
+
+fn value(rows: &[]raft.CatalogKV, key: &str): str {
+    for kv in rows { if kv.key == key { return kv.val.clone() } }
+    return ""
+}
+
+// The generation that a deploy of a service must have at least. A route of an older one is
+// ignored, so after a failover a deploy must get above the one that made it.
+pub fn genFloor(svcRows: &[]raft.CatalogKV, name: &str): int {
+    let row = value(svcRows, &("lease/" + name))
+    if len(row) == 0 { return 0 }
+    return match json.decode[conf.LeaseInitReq](&row) {
+        Ok(l) { if conf.optBool(&l.promoted, false) { l.generation + 1 } else { l.generation } }
+        Err(_) { 0 }
+    }
+}
+
+// What a failover still has to write. Nothing if it is written, or if the service has been
+// removed or deployed again since. If only the primary was, the standby that was made
+// primary meanwhile is started afresh as a standby.
+pub fn promotionOps(q: &conf.PromotionReq, svcRows: &[]raft.CatalogKV, meta: &[]raft.CatalogKV): []raft.CatalogOp {
+    let oldKey = SPAWN_PREFIX + entryKey(&q.name, "Active")
+    let stbKey = SPAWN_PREFIX + entryKey(&q.name, "HotStandby")
+    let lease = value(svcRows, &("lease/" + q.name))
+    let active = value(meta, &oldKey)
+    let standby = value(meta, &stbKey)
+    var ops: []raft.CatalogOp = []
+    if standby != q.standby || len(lease) == 0 { return ops }
+    var entry = decodeEntry(&standby)
+    if len(standby) > 0 && entry.isNone() { return ops }
+    if lease != q.lease || active != q.active {
+        if active != q.active && len(active) > 0 && entry.isSome() {
+            append(mut &ops, raft.CatalogOp{treeKind: raft.CAT_META, isDel: false, key: stbKey, val: asStandby(&standby)})
+        }
+        return ops
+    }
+    var l = match json.decode[conf.LeaseInitReq](&lease) {
+        Ok(x) { x }
+        Err(_) { return ops }
+    }
+    l.primaryNode = l.standbyNode
+    l.generation = q.generation
+    l.promoted = Some(true)
+    // The old primary must not be started again.
+    append(mut &ops, raft.CatalogOp{treeKind: raft.CAT_META, isDel: true, key: oldKey, val: ""})
+    append(mut &ops, raft.CatalogOp{treeKind: raft.CAT_PLACEMENTS, isDel: false, key: q.name + ":Active", val: q.placement.clone()})
+    append(mut &ops, raft.CatalogOp{treeKind: raft.CAT_SERVICES, isDel: false, key: "vip/route/" + q.name, val: q.route.clone()})
+    append(mut &ops, raft.CatalogOp{treeKind: raft.CAT_SERVICES, isDel: false, key: "lease/" + q.name, val: json.encode(&l)})
+    match move(entry) {
+        Some(found) {
+            var e = found
+            e.promoted = Some(conf.Promoted{generation: q.generation, port: q.port})
+            append(mut &ops, raft.CatalogOp{treeKind: raft.CAT_META, isDel: false, key: stbKey, val: json.encode(&e)})
+        }
+        None {}
+    }
+    return ops
+}
+
+// The leader writes a failover, between deploys and removals, from a settled catalog.
+pub fn recordPromotion(
+    rtSt: &task.Shared[rt.RuntimeState], mbox: &task.Shared[rt.Mailbox], q: &conf.PromotionReq
+): Result[u64, Refusal] {
+    lockCatalog(rtSt)
+    let res = recordLocked(mbox, q)
+    unlockCatalog(rtSt)
+    return res
+}
+
+fn recordLocked(mbox: &task.Shared[rt.Mailbox], q: &conf.PromotionReq): Result[u64, Refusal] {
+    let _leader = try settled(mbox)
+    let svcRows = try rows(mbox, raft.CAT_SERVICES)
+    let meta = try rows(mbox, raft.CAT_META)
+    let ops = promotionOps(q, &svcRows, &meta)
+    if len(ops) == 0 { return Ok(u64(0)) }
+    return commit(mbox, ops)
 }
 
 // ---- Ports: a node's port is one team's
@@ -313,13 +421,9 @@ fn settled(mbox: &task.Shared[rt.Mailbox]): Result[int, Refusal] {
     return Err(refusal("503 Service Unavailable", "catalog busy"))
 }
 
-// Writes a deploy's rows, with its spawn entry, and returns their Raft index. The leader
-// does this for one deploy at a time, from a settled catalog, so of two that want one
-// port the later sees the earlier and is refused: conflicting rows never enter the log.
-pub fn proposeDeploy(
-    rtSt: &task.Shared[rt.RuntimeState], mbox: &task.Shared[rt.Mailbox],
-    base: &[]raft.CatalogOp, name: &str, role: &str, node: int, uses: &[]PortUse, req: &conf.SpawnReq
-): Result[u64, Refusal] {
+// Whoever writes what it has read of the services holds this: deploys, removals and
+// failovers, on the leader.
+pub fn lockCatalog(rtSt: &task.Shared[rt.RuntimeState]) {
     while true {
         var mine = false
         rtSt.with(fn(r: mut &rt.RuntimeState) {
@@ -328,23 +432,13 @@ pub fn proposeDeploy(
         if mine { break }
         let _ = task.sleep(5)
     }
-    let res = proposeLocked(mbox, base, name, role, node, uses, req)
-    rtSt.with(fn(r: mut &rt.RuntimeState) { r.desired.deploying = false })
-    return res
 }
 
-fn proposeLocked(
-    mbox: &task.Shared[rt.Mailbox],
-    base: &[]raft.CatalogOp, name: &str, role: &str, node: int, uses: &[]PortUse, req: &conf.SpawnReq
-): Result[u64, Refusal] {
-    let _leader = try settled(mbox)
-    let _free = try checkPorts(mbox, name, &conf.optStr(&req.teamName), uses)
-    let meta = try rows(mbox, raft.CAT_META)
-    var ops: []raft.CatalogOp = []
-    for op in base {
-        append(mut &ops, raft.CatalogOp{treeKind: op.treeKind, isDel: op.isDel, key: op.key.clone(), val: op.val.clone()})
-    }
-    for op in deployOps(&meta, name, role, node, req) { append(mut &ops, op) }
+pub fn unlockCatalog(rtSt: &task.Shared[rt.RuntimeState]) {
+    rtSt.with(fn(r: mut &rt.RuntimeState) { r.desired.deploying = false })
+}
+
+fn commit(mbox: &task.Shared[rt.Mailbox], ops: []raft.CatalogOp): Result[u64, Refusal] {
     let task.Handoff{promise: p, future: f} = task.promise[Result[u64, str]]()
     rt.postCmd(mbox, rt.RaftCmd.Propose{ops: ops, done: p})
     match f.waitFor(3000) {
@@ -356,6 +450,38 @@ fn proposeLocked(
         }
         Err(_) { return Err(refusal("504 Gateway Timeout", "raft timeout")) }
     }
+}
+
+// Writes a deploy's rows, with its spawn entry, and returns their Raft index. The leader
+// does this for one deploy at a time, from a settled catalog, so of two that want one
+// port the later sees the earlier and is refused: conflicting rows never enter the log.
+pub fn proposeDeploy(
+    rtSt: &task.Shared[rt.RuntimeState], mbox: &task.Shared[rt.Mailbox],
+    base: &[]raft.CatalogOp, name: &str, role: &str, node: int, uses: &[]PortUse, req: &conf.SpawnReq
+): Result[u64, Refusal] {
+    lockCatalog(rtSt)
+    let res = proposeLocked(mbox, base, name, role, node, uses, req)
+    unlockCatalog(rtSt)
+    return res
+}
+
+fn proposeLocked(
+    mbox: &task.Shared[rt.Mailbox],
+    base: &[]raft.CatalogOp, name: &str, role: &str, node: int, uses: &[]PortUse, req: &conf.SpawnReq
+): Result[u64, Refusal] {
+    let _leader = try settled(mbox)
+    let _free = try checkPorts(mbox, name, &conf.optStr(&req.teamName), uses)
+    let svcRows = try rows(mbox, raft.CAT_SERVICES)
+    if genFloor(&svcRows, name) > conf.optInt(&req.generation, 1) {
+        return Err(refusal("503 Service Unavailable", "the service failed over meanwhile: deploy it again"))
+    }
+    let meta = try rows(mbox, raft.CAT_META)
+    var ops: []raft.CatalogOp = []
+    for op in base {
+        append(mut &ops, raft.CatalogOp{treeKind: op.treeKind, isDel: op.isDel, key: op.key.clone(), val: op.val.clone()})
+    }
+    for op in deployOps(&meta, name, role, node, req) { append(mut &ops, op) }
+    return commit(mbox, ops)
 }
 
 // /containers/stop: what is assigned to the node now stays stopped until it is deployed
@@ -447,6 +573,27 @@ pub fn removeOps(
         append(mut &ops, raft.CatalogOp{treeKind: raft.CAT_META, isDel: false, key: RETIRED_SVC + serviceId.toStr(), val: note})
     }
     return Some(ops)
+}
+
+// Writes a removal and returns its Raft index.
+pub fn proposeRemoval(
+    rtSt: &task.Shared[rt.RuntimeState], mbox: &task.Shared[rt.Mailbox], name: &str
+): Result[u64, Refusal] {
+    lockCatalog(rtSt)
+    let res = removeLocked(mbox, name)
+    unlockCatalog(rtSt)
+    return res
+}
+
+fn removeLocked(mbox: &task.Shared[rt.Mailbox], name: &str): Result[u64, Refusal] {
+    let _leader = try settled(mbox)
+    let svcRows = try rows(mbox, raft.CAT_SERVICES)
+    let places = try rows(mbox, raft.CAT_PLACEMENTS)
+    let meta = try rows(mbox, raft.CAT_META)
+    var ops: Option[[]raft.CatalogOp] = None
+    if !isRowName(name) { ops = removeOps(name, &svcRows, &places, &meta, time.unixSeconds()) }
+    if ops.isNone() { return Err(refusal("404 Not Found", "service not found")) }
+    return commit(mbox, ops.unwrap())
 }
 
 // ---- Starting
@@ -774,7 +921,9 @@ fn restartDue(a: &ManagerArg) {
             }
         })
         if len(copies) == 0 { continue }
-        let m = pop(mut &copies)
+        var m = pop(mut &copies)
+        a.rt.with(fn(r: mut &rt.RuntimeState) { m.asPrimary = rt.promotedOf(r, &m).isSome() })
+        let asPrimary = m.asPrimary
         let pid = rt.forkInstance(&a.rt, &m)
         a.rt.with(fn(r: mut &rt.RuntimeState) {
             for i in 0..len(r.managed) {
@@ -786,6 +935,8 @@ fn restartDue(a: &ManagerArg) {
                     r.managed[i].startedMs = nowMs()
                     r.managed[i].restartAtMs = 0
                     r.managed[i].probeUntilMs = nowMs() + PROBE_MS
+                    r.managed[i].asPrimary = asPrimary
+                    r.managed[i].primaryGen = 0
                 }
             }
         })
@@ -843,6 +994,81 @@ fn probeRestarted(a: &ManagerArg) {
     }
 }
 
+type Due = record {
+    name: str
+    pid: i32
+    port: int
+    generation: int
+    asPrimary: bool
+    startedMs: int
+}
+
+// The standbys here that have taken over and have not been seen to be primary: one that
+// was started since is told /promote, as in the failover, until it says PROMOTE_OK.
+fn promoteDue(a: &ManagerArg, tried: mut &FastMap[str, int]) {
+    var due: []Due = []
+    a.rt.with(fn(r: mut &rt.RuntimeState) {
+        for m in &r.managed {
+            if m.pid <= i32(0) { continue }
+            match rt.promotedOf(r, &m) {
+                Some(p) {
+                    if p.generation == m.primaryGen { continue }
+                    append(mut &due, Due{name: m.name.clone(), pid: m.pid, port: p.port, generation: p.generation,
+                                         asPrimary: m.asPrimary, startedMs: m.startedMs})
+                }
+                None {}
+            }
+        }
+    })
+    for d in &due {
+        if nowMs() < tried.getOr(&d.name, 0) { continue }
+        tried.put(d.name.clone(), nowMs() + 100)
+        let addr = a.cfg.ip + ":" + d.port.toStr()
+        let body = "{\"generation\":" + d.generation.toStr() + "}"
+        let post = "POST /promote HTTP/1.1\r\nHost: " + addr + "\r\nContent-Length: " + len(body).toStr() +
+                   "\r\nConnection: close\r\n\r\n" + body
+        let answer = conf.httpCallFor(&addr, &post, 500).unwrapOr("")
+        let ok = strings.indexOf(&answer, "PROMOTE_OK", 0) >= 0
+        // One that was running when the failover made it primary need not listen there
+        // any more. A process that has just started may not listen yet.
+        if !ok && (d.asPrimary || nowMs() - d.startedMs < PROBE_MS || net.connectFor(&addr, 100).isOk()) { continue }
+        if ok { say(&a.cfg, d.name + " is primary, generation " + d.generation.toStr()) }
+        a.rt.with(fn(r: mut &rt.RuntimeState) {
+            for i in 0..len(r.managed) {
+                if r.managed[i].name == d.name && r.managed[i].pid == d.pid { r.managed[i].primaryGen = d.generation }
+            }
+        })
+    }
+}
+
+// Failovers that this node made, to the leader until it has them.
+fn sendPromotions(a: &ManagerArg) {
+    var bodies: []str = []
+    var names: []str = []
+    a.rt.with(fn(r: mut &rt.RuntimeState) {
+        for q in &r.desired.promotions {
+            append(mut &names, q.name.clone())
+            append(mut &bodies, json.encode(q))
+        }
+    })
+    if len(names) == 0 { return }
+    let addr = leaderAddr(a)
+    if len(addr) == 0 { return }
+    for i in 0..len(names) {
+        let answer = conf.signedHttpCallFor(&addr, "POST", "/svc/promoted", &bodies[i], "peer", a.cfg.nodeId, &a.cfg.nodeSigningKey, 4000).unwrapOr("")
+        if !strings.startsWith(&answer, "HTTP/1.1 200") { continue }
+        say(&a.cfg, "the failover of " + names[i] + " is in the catalog")
+        a.rt.with(fn(r: mut &rt.RuntimeState) {
+            var k = 0
+            while k < len(r.desired.promotions) {
+                if r.desired.promotions[k].name != names[i] { k += 1; continue }
+                let last = pop(mut &r.desired.promotions)
+                if k < len(r.desired.promotions) { r.desired.promotions[k] = last }
+            }
+        })
+    }
+}
+
 // The services whose route leads here and whose replicas differ from what the catalog says.
 fn downChanges(a: &ManagerArg): []Down {
     var out: []Down = []
@@ -853,7 +1079,7 @@ fn downChanges(a: &ManagerArg): []Down {
             for v in &r.vipRoutes {
                 let rep = m.targetPort - int(v.targetPort)
                 if v.serviceId != sid || v.targetNode != a.cfg.nodeId || rep < 0 || rep >= v.replicas || rep >= 62 { continue }
-                let down = m.pid <= i32(0) || m.probeUntilMs > 0
+                let down = m.pid <= i32(0) || m.probeUntilMs > 0 || (m.asPrimary && m.primaryGen == 0)
                 // What an older deploy left behind says nothing about this one.
                 if down && len(m.spawnId) > 0 && !current(r, &m, a.cfg.nodeId) { continue }
                 var at = -1
@@ -882,9 +1108,12 @@ fn leaderAddr(a: &ManagerArg): str {
 
 pub fn reportTask(arg: ManagerArg): int {
     var sent: FastMap[str, Sent] = newFastMap()
+    var tried: FastMap[str, int] = newFastMap()
     while !conf.isStopping(&arg.stopFlag) {
         let _sl = task.sleep(50)
+        sendPromotions(&arg)
         probeRestarted(&arg)
+        promoteDue(&arg, mut &tried)
         for d in &downChanges(&arg) {
             if d.mask == d.known { sent.remove(&d.name); continue }
             let last = sent.getOr(&d.name, Sent{mask: -1, atMs: 0})

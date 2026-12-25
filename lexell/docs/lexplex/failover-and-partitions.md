@@ -36,6 +36,20 @@ For `FenceOnLeaseExpiry` workloads, LexPlex eliminates both split-brain and cold
 3. **In-memory promotion & `generation` bump (`2–4 ms`):** Once the lease guard band elapses, Raft atomically increments the service placement to `generation = g + 1`, promotes Node 2's warm standby in **`2–4 ms`**, updates per-core `VipRoutePage` entries across the cluster, and broadcasts Gratuitous ARP (`GARP`) for external North-South VIPs.
 4. **Hardware-fast stale-packet rejection:** Even if a zombie packet from Generation `g` were delayed in a switch buffer, its 16-byte `LexWire` header carries `gen = g`, causing receiving kernels to drop it immediately with `LEXWIRE_STALE_ROUTE`.
 
+### After a failover
+
+The failover is written to the cluster's catalog, so it survives restarts:
+
+- If the promoted node restarts, its instance is started as a standby and made primary
+  again with the same `/promote` request and generation. It counts as down until it has
+  answered `PROMOTE_OK`. A service that keeps its state only in memory comes back empty.
+- The old primary is not started again, and no restarted node fails the service over a
+  second time.
+- To get a pair again, deploy the primary again. The instance that had taken over is
+  restarted as a standby, and the deploy gets a generation above the failover's, whatever
+  it names. Deploying only the standby replaces the instance that had taken over, and the
+  service has no primary until the primary is deployed too.
+
 ---
 
 ## 3. Build-Time Determinism Checking (`lxlc --deterministic`)

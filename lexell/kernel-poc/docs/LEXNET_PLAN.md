@@ -670,9 +670,26 @@ with rules keep their rule, and get this one as well.
   and after a promotion they have changed places. A service without an entry is rolled back
   from its summary row as before, which knows no arguments and takes `vipPort + 10000` as
   the target port.
-- A promotion changes neither the standby's spawn entry nor the `lease/` row. If the
-  promoted instance's node restarts, the instance comes back as a standby with no primary,
-  until both roles are deployed again. (Before the manager it did not come back at all.)
+- **A failover is in Raft** (2026-12-25). One proposal deletes the old primary's entry,
+  moves the route and the placement, marks the standby's entry (`promoted`: the new
+  generation and the port of `/promote`) and rewrites the `lease/` row (the new primary,
+  the generation, `promoted`). A node that reads the row never fails over on its account.
+  The service manager starts a marked standby and sends it the failover's `POST /promote`
+  until it answers `PROMOTE_OK`; until then the replica is down.
+  - The standby is promoted first and the proposal follows (`POST /svc/promoted` from the
+    node that did it to the leader, again until it is there): the failover takes no
+    longer. The leader writes it between deploys and removals, and only if the lease row
+    and both entries are still those that the failover was decided on. If only the primary
+    has been deployed again, the standby that was just promoted gets a new spawn id and
+    starts afresh as a standby.
+  - Deploying the primary again after a failover does the same to the standby's entry, so
+    that there are not two primaries, and the deploy's generation is raised above the
+    failover's: routes ignore an older one.
+  - A leader does not promote a standby whose entry is on another node than the lease's.
+  - If the node that promoted dies before its report arrives, nothing records the
+    failover: nodes that restart route to the old primary's node, and there is no primary
+    there. A restart of the standby's node makes the leader promote it again, and records
+    it. There are never two primaries.
 - A node's port is one team's (the operator's services count as a team). A deploy that
   would take another team's replica port, standby replication port or ingress port, or
   whose ingress port is such a port, gets 409 `PORT_TAKEN`, without the other's name. The
