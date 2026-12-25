@@ -3107,6 +3107,88 @@ pub fn (h: mut &Heap) newArray(initCap: int, stackBase: ptr, activeRbx: ptr): u3
     return off
 }
 
+// GC-free fast path for `arr.splice(start, deleteCount[, i0, i1, i2])` (dense SCHEMA_ARRAY, 0..3 inserted items).
+// Returns 0 on nursery exhaustion, capacity grow, or exotic/sparse layout so caller falls back cleanly to SLOW_CALL_METH.
+pub fn (h: mut &Heap) arrSplice2NoGc(arrBits: js_val.JsVal, startIn: int, delIn: int, insCount: int, insAddr: int): js_val.JsVal {
+    if !js_val.isObj(arrBits) || insCount < 0 || insCount > 3 { return u64(0) }
+    let ao = js_val.asObjOff(arrBits)
+    if h.cellShape(ao) != SCHEMA_ARRAY || js_val.isObj(h.readInlineProp(ao, 2)) { return u64(0) }
+    let n = h.arrayLen(ao)
+    var start = startIn
+    if start < 0 { start = n + start; if start < 0 { start = 0 } }
+    if start > n { start = n }
+    var del = delIn
+    if del < 0 { del = 0 }
+    if start + del > n { del = n - start }
+    let newLen = n - del + insCount
+    let srcBuf = h.cellAuxOff(ao)
+    let srcCap = if srcBuf != u32(0) { int(h.readU32(srcBuf + u32(4))) } else { 0 }
+    if del > 0 && (srcBuf == u32(0) || start + del > srcCap) { return u64(0) }
+    if insCount > 0 && (srcBuf == u32(0) || newLen > srcCap) { return u64(0) }
+    let liveTop = h.readU32(CAGE_NURSERY_TOP_OFF)
+    if liveTop < h.nurseryBase || liveTop > h.nurseryLimit { return u64(0) }
+    let remOff = (liveTop + u32(31)) & u32(0xFFFFFFE0)
+    var bufOff = u32(0)
+    var newTop = remOff + u32(32)
+    if del > 0 {
+        bufOff = (newTop + u32(7)) & u32(0xFFFFFFF8)
+        newTop = bufOff + u32(8 + del * 8)
+    }
+    if newTop > h.nurseryLimit || newTop < remOff { return u64(0) }
+    h.nurseryTop = newTop
+    h.writeU32(CAGE_NURSERY_TOP_OFF, newTop)
+    let oldFl = js_val.asInt(h.readInlineProp(ao, 1))
+    h.writeU32(remOff, SCHEMA_ARRAY)
+    h.writeU32(remOff + u32(4), bufOff)
+    h.writeInlineProp(remOff, 0, js_val.valInt(i32(del)))
+    h.writeInlineProp(remOff, 1, js_val.valInt(if del > 0 { oldFl & i32(7) } else { i32(0) }))
+    h.writeInlineProp(remOff, 2, js_val.valInt(i32(0)))
+    if del > 0 {
+        h.writeU32(bufOff, remOff)
+        h.writeU32(bufOff + u32(4), u32(del))
+        let _cp = cMemcpyAddr(h.cageAddr + int(bufOff) + 8, h.cageAddr + int(srcBuf) + 8 + start * 8, del * 8)
+    }
+    if del > 0 || insCount > 0 {
+        let tail = n - (start + del)
+        var movedTail = 0
+        if insCount != del && tail > 0 && start + del < srcCap {
+            let remSrc = srcCap - (start + del)
+            movedTail = if remSrc < tail { remSrc } else { tail }
+            if movedTail > 0 {
+                let _mv = cMemmoveAddr(h.cageAddr + int(srcBuf) + 8 + (start + insCount) * 8, h.cageAddr + int(srcBuf) + 8 + (start + del) * 8, movedTail * 8)
+            }
+        }
+        if insCount > 0 {
+            let _cpIns = cMemcpyAddr(h.cageAddr + int(srcBuf) + 8 + start * 8, insAddr, insCount * 8)
+            var dirtyCard = false
+            var newFl = oldFl & i32(1)
+            for k in 0..insCount {
+                let iv = h.readU64(srcBuf + u32(8 + (start + k) * 8))
+                if js_val.isObj(iv) {
+                    newFl = i32(1)
+                    if isInNursery(js_val.asObjOff(iv)) { dirtyCard = true }
+                } else if js_val.isHeapStr(iv) {
+                    newFl = i32(1)
+                }
+            }
+            if newFl != oldFl { h.writeInlineProp(ao, 1, js_val.valInt(newFl)) }
+            if dirtyCard && ao >= OLD_CELL_BASE {
+                let cOff = CARD_BASE + (ao >> CARD_SHIFT)
+                h.writeU8(cOff, h.readU8(cOff) | (if h.gcPhase == GC_MARK { byte(3) } else { byte(1) }))
+            }
+        }
+        if newLen < n {
+            let holeEnd = if n < srcCap { n } else { srcCap }
+            let holeStart = if insCount == del || newLen < start + insCount + movedTail { newLen } else { start + insCount + movedTail }
+            for hi in holeStart..holeEnd {
+                pokeU64(h.cage, int((srcBuf + u32(8 + hi * 8)) >> 3), js_val.JS_HOLE)
+            }
+        }
+        h.writeInlineProp(ao, 0, js_val.valInt(i32(newLen)))
+    }
+    return js_val.valObj(remOff)
+}
+
 pub fn (h: &Heap) arrayLen(arrOff: u32): int {
     return int(js_val.asInt(h.readInlineProp(arrOff, 0)))
 }
@@ -4102,7 +4184,7 @@ fn (h: mut &Heap) drainGreyBufX64(rootEnd: int, initTail: int): bool {
         pokeU64(h.gcScratch, 1, u64(qTail))
         pokeU64(h.gcScratch, 8, u64(h.oldVarTop))
         pokeU64(h.gcScratch, 9, u64(varLim))
-        pokeU64(h.gcScratch, 85, u64(0)) // oldVarReusedBytes = 0
+        pokeU64(h.gcScratch, 88, u64(0)) // oldVarReusedBytes = 0
 
         let bail = h.gcX64.runDrain(h.gcScratchAddr, h.cageAddr, h.gcGreyBufAddr)
 
@@ -4112,7 +4194,7 @@ fn (h: mut &Heap) drainGreyBufX64(rootEnd: int, initTail: int): bool {
         let d64 = int(peekU64(h.gcScratch, 18))
         h.oldLiveCells += d32 + d64
 
-        let reusedVar = int(peekU64(h.gcScratch, 85))
+        let reusedVar = int(peekU64(h.gcScratch, 88))
         if reusedVar > 0 {
             h.oldVarLiveBytes += reusedVar
             if h.oldVarFreeBytes >= reusedVar { h.oldVarFreeBytes -= reusedVar } else { h.oldVarFreeBytes = 0 }
