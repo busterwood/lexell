@@ -2909,6 +2909,13 @@ fn handleSetServiceCtx(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, 
     core.tcbPtr(idx)[0].mm.memLimitPages = memLim
     if sctx.uid != 0 { core.tcbPtr(idx)[0].uid = sctx.uid; core.tcbPtr(idx)[0].euid = sctx.uid; core.tcbPtr(idx)[0].suid = sctx.uid }
     if sctx.gid != 0 { core.tcbPtr(idx)[0].gid = sctx.gid; core.tcbPtr(idx)[0].egid = sctx.gid; core.tcbPtr(idx)[0].sgid = sctx.gid }
+    // The class the task has now is the most its service ever has. No tenant is critical.
+    var enc = core.tcbPtr(idx)[0].enclave
+    if wlm.ceilingOf(enc) == 0 || (core.tcbPtr(idx)[0].caps & tcb.CAP_WLM_ADMIN) != 0 {
+        if sctx.teamId != 0 && enc.qosClass == wlm.QOS_CRITICAL_SYS { enc.qosClass = wlm.QOS_LATENCY_SLA }
+        core.tcbPtr(idx)[0].enclave = wlm.withCeiling(enc)
+        core.eevdfRefreshSlot(u16(idx))
+    }
     return 0
 }
 
@@ -5703,19 +5710,22 @@ fn enforceSeccomp(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: arch
     arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
 }
 
-fn findPriorityTarget(core: &tcb.CoreLocal, idx: int, which: u64, who: u64, isIoprio: bool): int {
+fn findPriorityTarget(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, which: u64, who: u64, isIoprio: bool): int {
     let minW: u64 = if isIoprio { 1 } else { 0 }
     let maxW: u64 = if isIoprio { 3 } else { 2 }
     if which < minW || which > maxW { return -22 }
     if who == 0 { return idx }
     let kind = which - minW
+    // A service that is isolated for signals reaches no other service's priority either.
+    let sc = core.getServiceCtx(pm, idx)
+    let onlySvc = if (sc.isolationFlags & tcb.SVC_ISO_SIGNAL) != 0 { sc.serviceId } else { u32(0) }
     for t in 0..core.tcbLoopEnd() {
         var alive = false
         match core.tcbPtrRo(t)[0].state {
             tcb.TaskState.Ready, tcb.TaskState.Running, tcb.TaskState.Waiting { alive = true }
             else {}
         }
-        if !alive { continue }
+        if !alive || (onlySvc != 0 && core.getServiceCtx(pm, t).serviceId != onlySvc) { continue }
         let ro = core.tcbPtrRo(t)[0]
         if kind == 0 && (u64(ro.id) == who || u64(ro.tgid) == who) { return t }
         if kind == 1 && u64(ro.pgid) == who { return t }
@@ -5724,14 +5734,21 @@ fn findPriorityTarget(core: &tcb.CoreLocal, idx: int, which: u64, who: u64, isIo
     return -3 // -ESRCH
 }
 
-fn handleGetPriority(core: &tcb.CoreLocal, idx: int, which: u64, who: u64): u64 {
-    let t = findPriorityTarget(core, idx, which, who, false)
+// The class task t gets when task idx asks for one: no higher than t's service was deployed
+// with, unless the caller has the privilege that a deploy has.
+fn classAllowed(core: &tcb.CoreLocal, idx: int, t: int, requested: byte): byte {
+    if (core.tcbPtrRo(idx)[0].caps & tcb.CAP_WLM_ADMIN) != 0 { return requested }
+    return wlm.clampClass(requested, core.tcbPtrRo(t)[0].enclave)
+}
+
+fn handleGetPriority(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, which: u64, who: u64): u64 {
+    let t = findPriorityTarget(core, pm, idx, which, who, false)
     if t < 0 { return 0 -% u64(-t) }
     return u64(20 - int(core.tcbPtrRo(t)[0].niceVal))
 }
 
-fn handleSetPriority(core: mut &tcb.CoreLocal, idx: int, which: u64, who: u64, prio: u64): u64 {
-    let t = findPriorityTarget(core, idx, which, who, false)
+fn handleSetPriority(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, which: u64, who: u64, prio: u64): u64 {
+    let t = findPriorityTarget(core, pm, idx, which, who, false)
     if t < 0 { return 0 -% u64(-t) }
     let raw32 = prio & 0xffff_ffff
     var newNice: i32 = if (raw32 & 0x8000_0000) != 0 { i32(int(raw32) - 0x1_0000_0000) } else { i32(raw32) }
@@ -5749,15 +5766,16 @@ fn handleSetPriority(core: mut &tcb.CoreLocal, idx: int, which: u64, who: u64, p
     } else {
         wlm.QOS_INTERACTIVE
     }
+    let allowed = classAllowed(core, idx, t, qos)
     let tp = core.tcbPtr(t)
     tp[0].niceVal = newNice
-    tp[0].enclave.qosClass = qos
+    tp[0].enclave.qosClass = allowed
     core.eevdfRefreshSlot(u16(t))
     return 0
 }
 
-fn handleIoprioSet(core: mut &tcb.CoreLocal, idx: int, which: u64, who: u64, ioprio: u64): u64 {
-    let t = findPriorityTarget(core, idx, which, who, true)
+fn handleIoprioSet(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, which: u64, who: u64, ioprio: u64): u64 {
+    let t = findPriorityTarget(core, pm, idx, which, who, true)
     if t < 0 { return 0 -% u64(-t) }
     if ioprio > 0xffff { return ~u64(21) }
     let cls  = (ioprio >> 13) & 7
@@ -5774,15 +5792,16 @@ fn handleIoprioSet(core: mut &tcb.CoreLocal, idx: int, which: u64, who: u64, iop
     } else {
         wlm.QOS_INTERACTIVE
     }
+    let allowed = classAllowed(core, idx, t, qos)
     let tp = core.tcbPtr(t)
     tp[0].ioprioVal = u16(ioprio)
-    tp[0].enclave.qosClass = qos
+    tp[0].enclave.qosClass = allowed
     core.eevdfRefreshSlot(u16(t))
     return 0
 }
 
-fn handleIoprioGet(core: &tcb.CoreLocal, idx: int, which: u64, who: u64): u64 {
-    let t = findPriorityTarget(core, idx, which, who, true)
+fn handleIoprioGet(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, which: u64, who: u64): u64 {
+    let t = findPriorityTarget(core, pm, idx, which, who, true)
     if t < 0 { return 0 -% u64(-t) }
     let v = core.tcbPtrRo(t)[0].ioprioVal
     return if v == 0 { u64((2 << 13) | 4) } else { u64(v) }
@@ -6084,13 +6103,17 @@ fn dispatchLexellSyscall(
             sched.kickAndWaitOne(core, txPeer, rxPeer, pm, idx, a1, a2)
         }
         SYS_LEXELL_SET_ENCLAVE {
-            if a1 <= 1 && (core.tcbPtr(idx)[0].caps & tcb.CAP_WLM_ADMIN) == 0 {
+            // 0 and 1 take the privilege; a service deployed with 1 may also come back to it.
+            let enc = core.tcbPtr(idx)[0].enclave
+            let top = u64(wlm.ceilingOf(enc))
+            if a1 <= 1 && (core.tcbPtr(idx)[0].caps & tcb.CAP_WLM_ADMIN) == 0 && (top == 0 || a1 < top) {
                 core.tcbPtr(idx)[0].regs.rax = ~u64(0) // -EPERM
             } else if a1 == 0 || a1 > 3 {
                 core.tcbPtr(idx)[0].regs.rax = ~u64(21)
             } else {
+                let qos = classAllowed(core, idx, idx, byte(a1))
                 core.tcbPtr(idx)[0].enclave = wlm.EnclaveTag{
-                    qosClass: byte(a1), flags: byte(a3 & 0xff), deadlineTicks: u16(a2 & 0xffff)
+                    qosClass: qos, flags: wlm.programFlags(enc, byte(a3 & 0xff)), deadlineTicks: u16(a2 & 0xffff)
                 }
                 core.eevdfRefreshSlot(u16(idx))
                 core.tcbPtr(idx)[0].regs.rax = u64(0)
@@ -7036,10 +7059,10 @@ fn dispatchLinuxHigh(
         }
         SYS_CAPGET { core.tcbPtr(idx)[0].regs.rax = handleCapGetSet(core, pm, idx, false, a1, a2); proc.resumeActiveSlot(core, idx) }
         SYS_CAPSET { core.tcbPtr(idx)[0].regs.rax = handleCapGetSet(core, pm, idx, true, a1, a2); proc.resumeActiveSlot(core, idx) }
-        SYS_GETPRIORITY { core.tcbPtr(idx)[0].regs.rax = handleGetPriority(core, idx, a1, a2); proc.resumeActiveSlot(core, idx) }
-        SYS_SETPRIORITY { core.tcbPtr(idx)[0].regs.rax = handleSetPriority(core, idx, a1, a2, a3); proc.resumeActiveSlot(core, idx) }
-        SYS_IOPRIO_SET  { core.tcbPtr(idx)[0].regs.rax = handleIoprioSet(core, idx, a1, a2, a3); proc.resumeActiveSlot(core, idx) }
-        SYS_IOPRIO_GET  { core.tcbPtr(idx)[0].regs.rax = handleIoprioGet(core, idx, a1, a2); proc.resumeActiveSlot(core, idx) }
+        SYS_GETPRIORITY { core.tcbPtr(idx)[0].regs.rax = handleGetPriority(core, pm, idx, a1, a2); proc.resumeActiveSlot(core, idx) }
+        SYS_SETPRIORITY { core.tcbPtr(idx)[0].regs.rax = handleSetPriority(core, pm, idx, a1, a2, a3); proc.resumeActiveSlot(core, idx) }
+        SYS_IOPRIO_SET  { core.tcbPtr(idx)[0].regs.rax = handleIoprioSet(core, pm, idx, a1, a2, a3); proc.resumeActiveSlot(core, idx) }
+        SYS_IOPRIO_GET  { core.tcbPtr(idx)[0].regs.rax = handleIoprioGet(core, pm, idx, a1, a2); proc.resumeActiveSlot(core, idx) }
         SYS_SCHED_SETPARAM { core.tcbPtr(idx)[0].regs.rax = if a2 == 0 { ~u64(21) } else { 0 }; proc.resumeActiveSlot(core, idx) }
         SYS_SCHED_GETPARAM {
             if a2 == 0 { core.tcbPtr(idx)[0].regs.rax = ~u64(21) }

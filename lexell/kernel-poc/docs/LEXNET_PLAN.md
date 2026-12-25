@@ -749,3 +749,17 @@ urgent:
 - The class ceiling and the default of step 1.
 
 The default share and allowance are set after measuring, not before.
+
+**Step 1 as built.**
+
+- The ceiling is two bits of the enclave tag's flags (4 and 5), not a field of the Tcb: fork,
+  clone, exec, migration and every message carry it already. `SET_SERVICE_CTX` sets it from the
+  class the task has; `wlm.clampClass` is the one rule. A program cannot name the bits.
+- Only `CAP_WLM_ADMIN` goes above a ceiling. Uid 0 does not.
+- Urgent data raises a task of no service only. A service's task has its class already, or a
+  lower one that it chose, so there is nothing to undo.
+- No program can be given class 0 (`SET_ENCLAVE(0)` answers `-EINVAL`), so a service deployed
+  `critical` runs at 1, as before (it inherited the daemon's).
+- A tenant had a way to uid 0: a user of 65536 or more made `SET_SERVICE_CTX` fail, and the
+  program ran without one. The child now ends there, and the deploy says `UID_OUT_OF_RANGE`.
+- A client of an urgent service still sends its own frames as urgent (the route's class): step 2.

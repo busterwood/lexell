@@ -8,10 +8,13 @@ cluster (scripts/lexplex-dev), from the host:
   - a team cannot take a node's port from another team's service;
   - `lexctl rollback` takes the previous image and leaves the rest as deployed;
   - `lexctl remove` takes a service away for good, also from a node that was off;
-  - a revoked team's service is not started when its node restarts."""
+  - a revoked team's service is not started when its node restarts;
+  - a program in a service lowers its class and comes back, never above what it was
+    deployed with; no class named is interactive."""
 from __future__ import annotations
 
 from importlib.machinery import SourceFileLoader
+import json
 import os
 from pathlib import Path
 import re
@@ -277,9 +280,158 @@ def revoked_team(c: Cluster) -> None:
         raise RuntimeError(f"a revoked team's service after a restart:\n{since[-2000:]}")
 
 
+def class_team(c: Cluster, name: str, team_id: int, lines: str) -> list[str]:
+    """Grants a team, and returns the lexctl arguments that act as it."""
+    keys = c.d / name
+    if not keys.exists():
+        e2e.run_checked([str(c.d / "bin" / "lexctl"), "admin", "keygen", "--team", name, "--out", str(keys)])
+        grant = keys / "grant.yaml"
+        grant.write_text(f"team: {name}\nteam_id: {team_id}\npub_key_file: {keys / (name + '.pub')}\n"
+                         f"max_memory: 512M\nmax_replicas: 16\nmax_tasks: 64\nttl_sec: 31536000\n{lines}")
+        c.dev("ctl", "admin", "grant", "issue", "-f", str(grant))
+    return ["ctl", "--team", name, "--key", str(keys / f"{name}.key")]
+
+
+def class_yaml(c: Cluster, name: str, team: str, node: int, port: int, qos: str, urgent: str) -> Path:
+    root = c.d / "rootfs" / "class"
+    if not root.exists():
+        (root / "bin").mkdir(parents=True)
+        (root / "tmp").mkdir()
+        shutil.copy2(c.d / "gate64_class", root / "bin" / "app")
+        shutil.copy2(c.d / "gate64_class", root / "bin" / "suid")
+        (root / "bin" / "suid").chmod(0o4755)
+    y = c.d / f"{name}.yaml"
+    y.write_text((f"team: {team}\n" if team else "") + f"service: {name}\nrootfs: {root}\nentry: /bin/app\n"
+                 f"target_node: {node}\nport: 8080\ntarget_port: {port}\nmemory: 16M\n"
+                 + (f"qos: {qos}\n" if qos else "") + f'args: ["{port}", "{urgent}"]\n')
+    return y
+
+
+def operator_ctl(c: Cluster, *args: str) -> str:
+    """`lexplex ctl`, for what lexctl cannot say: it gives an operator's service no id."""
+    dev = SourceFileLoader("lexplex_dev", str(DEV)).load_module()
+    out = ""
+    for n in dev.ask(c.d, "info")["nodes"]:
+        r = subprocess.run([str(c.d / "bin" / "lexplex"), "ctl", *args, "--addr", f"127.0.0.1:{n['api']}",
+                            "--key", str(c.d / "keys" / "operator_root.key")],
+                           capture_output=True, text=True, timeout=60)
+        out = r.stdout + r.stderr
+        if r.returncode == 0:
+            return r.stdout
+    raise RuntimeError(f"lexplex ctl {' '.join(args)}: {out}")
+
+
+def class_report(logs) -> dict[str, int]:
+    until("the report", 20, lambda: "R done=1" in logs())
+    return {k: int(v) for k, v in re.findall(r"R ([\w.]+)=(-?\d+)", logs())}
+
+
+EPERM, EACCES = 1, 13
+
+
+def class_wanted(ceiling: int, tenant: bool) -> dict[str, int]:
+    """What the probe must report in a service deployed with this class."""
+    at = lambda q: max(q, ceiling)
+    want = {"start": ceiling, "nice10": 3, "nice0": at(2), "idle": 3, "be": at(2),
+            "set2.rc": 0, "set2": at(2), "flags": at(2), "fork": at(2), "thread": at(2), "exec": at(2),
+            "sibling": at(2), "sibling.rc": 0}
+    # 1 is asked with the privilege, or back to what the service was deployed with; 0 never.
+    want.update({"set1.rc": 0 if ceiling == 1 else EPERM, "set1": at(1) if ceiling == 1 else at(2),
+                 "set0.rc": EPERM, "set0": 3})
+    if not tenant:
+        want["rt"] = at(1)          # root in an operator's service without an id: no higher either
+    if tenant:
+        want.update({"others": 0, "setuid.rc": EPERM, "setreuid.rc": EPERM, "setresuid.rc": EPERM,
+                     "negative.rc": EACCES, "nice": 0, "rt.rc": EPERM})
+    return want
+
+
+def class_ceiling(c: Cluster) -> None:
+    e2e.run_checked([e2e.MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+                     str(TESTS.parent / "userspace" / "gate64_class.c"), "-o", str(c.d / "gate64_class")])
+    lowest = class_team(c, "low", 3, "max_qos: batch\n")
+    crit = class_team(c, "crit", 4, "max_qos: critical\n")
+    high = class_team(c, "high", 5, "max_qos: latency-sla\nuid_base: 70000\n")
+    # Its first service has the user of dev/batch, the second service of team dev.
+    twin = class_team(c, "twin", 7, "max_qos: latency-sla\nuid_base: 20001\n")
+    bad: list[str] = []
+
+    out = c.dev("ctl", "up", "-f", str(class_yaml(c, "fast", "dev", 2, 18100, "latency-sla", "")))
+    urgent = re.search(r"vip=([\d.]+):8080", out)[1]
+    fast = class_report(lambda: c.dev("ctl", "logs", "fast"))
+    reports = {"fast": (fast, 1, True)}
+
+    # Not all on one node: each takes one of a core's few pipes for its log.
+    for name, team, args, node, qos, ceiling in (
+            ("batch", "dev", ["ctl"], 1, "batch", 3), ("plain", "dev", ["ctl"], 0, "", 2),
+            ("slow", "low", lowest, 0, "", 3), ("zero", "crit", crit, 0, "critical", 1),
+            ("twin", "twin", twin, 1, "interactive", 2)):
+        at = 18101 + len(reports)
+        out = c.dev(*args, "up", "-f", str(class_yaml(c, name, team, node, at, qos, urgent if team == "dev" else "")), ok=False)
+        if "deployed service=" not in out:
+            bad.append(f"{name}: not deployed: {out.strip()}")
+            continue
+        reports[name] = (class_report(lambda: c.dev(*args, "logs", name)), ceiling, True)
+    for name, qos, ceiling in (("opbatch", "batch", 3), ("opplain", "", 2), ("opcrit", "critical", 1)):
+        at = 18101 + len(reports)
+        c.as_operator("up", "-f", str(class_yaml(c, name, "", 0, at, qos, "")))
+        reports[name] = (class_report(lambda: c.as_operator("logs", name)), ceiling, False)
+
+    # An operator's service with a service id, which has a user of its own. The image is
+    # the one the team's services have.
+    listed = operator_ctl(c, "raw", "GET", "/services")
+    specs = {r["name"]: r["spec"] for r in json.loads(listed[listed.index("{"):listed.rindex("}") + 1])["services"]}
+    image = re.search(r"hash=([0-9a-f]+)", specs["dev/batch"])[1]
+    operator_ctl(c, "deploy", json.dumps({
+        "name": "opid", "manifestHash": image, "targetNode": 0, "serviceId": 500, "qosClass": 3,
+        "vipPort": 8080, "vipIp": "auto", "targetPort": 18120, "rootfs": True, "arg1": "18120"}))
+    reports["opid"] = (class_report(lambda: c.as_operator("logs", "opid")), 3, True)
+
+    # A user the kernel does not take: the program is not started unconfined, as root.
+    operator_ctl(c, "deploy", json.dumps({
+        "name": "opuid", "manifestHash": image, "targetNode": 0, "serviceId": 501, "uid": 70000, "vipPort": 8080,
+        "vipIp": "auto", "targetPort": 18122, "rootfs": True, "arg1": "18122"}))
+    said = until("opuid to end", 10, lambda: (t := c.as_operator("logs", "opuid")) and "status 123" in t and t)
+    if "R start" in said:
+        bad.append(f"a service whose user is refused ran: {said[-600:]}")
+
+    for name, (got, ceiling, tenant) in reports.items():
+        want = class_wanted(ceiling, tenant)
+        if name in ("batch", "plain"):
+            want["received"] = 3         # the program chose this; an urgent answer changes nothing
+        wrong = {k: (got.get(k), v) for k, v in want.items() if got.get(k) != v}
+        if tenant:
+            users = {got.get(k) for k in ("uid", "euid", "userns.euid", "suid.euid") if k in got}
+            if len(users) != 1 or 0 in users:
+                wrong["users"] = users
+        if wrong:
+            bad.append(f"{name} (class {ceiling}): got, wanted {wrong}\n    all: {got}")
+
+    # `lexctl exec` runs a program as the service.
+    said = c.dev("ctl", "exec", "batch", "--", "/bin/app", "one")
+    if "R exec=3" not in said:
+        bad.append(f"lexctl exec in a batch service: {said.strip()}")
+
+    # A native-ring entry's claim cannot be seen from a service: the function that reads it.
+    native = c.d / "wlm_class"
+    e2e.run_checked([str(e2e.LXLC), str(TESTS / "wlm_class_test.lxl"), "-o", str(native)])
+    r = subprocess.run([str(native)], capture_output=True, text=True, timeout=30)
+    if "WLM_CLASS_PASS" not in r.stdout:
+        bad.append(f"a native-ring claim: {r.stdout}{r.stderr}")
+
+    out = c.dev(*high, "up", "-f", str(class_yaml(c, "root", "high", 1, 18121, "", "")), ok=False)
+    time.sleep(1)
+    ran = c.dev(*high, "logs", "root", ok=False)
+    if "UID_OUT_OF_RANGE" not in out or "R uid=0" in ran:
+        bad.append(f"a team whose users do not fit: {out.strip()}\n{ran[-600:]}")
+    if bad:
+        print("\n".join(bad), flush=True)
+        raise RuntimeError(f"{len(bad)} services did not keep to their class")
+
+
 # revoked_team is last: it leaves team qa revoked.
 SECTIONS = [lost_spawn_call, node_restart, crash_and_exit, down_replica, port_takeover, rollback, remove,
-            revoked_team]
+            class_ceiling, revoked_team]
 
 
 def main(only: list[str] | None = None) -> int:

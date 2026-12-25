@@ -122,6 +122,34 @@ A deployed service is kept running until you remove it.
   operator's services count as another team, in both directions. Your own team's deploy on the same
   port replaces your service, as before.
 
+### Priority classes
+
+A service runs in one of four classes: `critical` (the system's), `latency-sla` (urgent),
+`interactive` or `batch`. `qos:` in `lex.yaml` names it.
+
+- **A service that names no class is `interactive`**, a team's and the operator's alike. If the
+  team's grant allows no higher than `batch`, it is `batch`. Before, a team's service got the
+  highest class that its grant allowed: **such a service becomes interactive at its next
+  deploy**. Name `qos: latency-sla` to keep it urgent. An operator's service that was deployed
+  without a class stays as it was until it is deployed again.
+- **The class deployed is a ceiling.** A program may lower its class and come back up to it,
+  never above: not with `setpriority` or `ioprio_set` (which succeed where they would on Linux,
+  and give at most the ceiling), not with `lexkernel`'s `setEnclave` or a native-ring request,
+  and not in a child, a thread, a program it `exec`s or one that `lexctl exec` starts in the
+  service. `getpriority` and `ioprio_get` still answer what was asked for. A service deployed
+  `latency-sla` returns to it with `setEnclave(lk.QoS.LatencySla, ...)`; `setpriority` with a
+  negative nice and `IOPRIO_CLASS_RT` are refused to a team's program, as before.
+- **Urgent traffic** raises the receiver only if it belongs to no service. A service has its own
+  class already.
+- **A team is never `critical`.** A grant with `max_qos: critical` counts as `latency-sla`, as
+  does an operator's `qos: critical`.
+- A service reaches no other service's priority, as it reaches none of its signals.
+- A team's users must fit below 65536: with `uid_base` too high a deploy is refused with
+  `UID_OUT_OF_RANGE`. `lexctl`'s default `uid_base`, `20000 + (team_id - 1) * 1000`, is too
+  high from `team_id` 47 on, so name one.
+
+`/proc/<pid>/enclave` shows the class (`qos`) and, in a service, the ceiling (`ceiling`).
+
 ---
 
 ## 3. Fail-Closed Multi-Team Isolation in Ring 0

@@ -58,6 +58,7 @@ static void*conn(void*p){int c=(int)(long)p,one=1;setsockopt(c,IPPROTO_TCP,TCP_N
  close(c);free(b);return 0;}
 static void serve(int k){unsigned char x[38]={0};uint32_t svc=11+k,gen=1;uint16_t tasks=64,wire=WIRE[k];uint32_t vv=VIP+k;
  memcpy(x,&svc,4);memcpy(x+4,&gen,4);memcpy(x+8,&vv,4);memcpy(x+12,&wire,2);memcpy(x+28,&tasks,2);
+ if(QOS[k]==1&&syscall(1452,1,0,0,0,0))die("class"); // the urgent one as deployed: the class before the service
  if(syscall(1474,0x53564358ffffffffULL,x,38,0,0))die("svc");
  if(QOS[k]==3)setclass(3);
  int l=socket(AF_INET,SOCK_STREAM,0),one=1;setsockopt(l,SOL_SOCKET,SO_REUSEADDR,&one,sizeof one);struct sockaddr_in a=ad(0,PORT[k]);
