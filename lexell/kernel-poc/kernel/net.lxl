@@ -4,6 +4,7 @@ import "./pmm"
 import "./extzone"
 import "./meshring"
 import "./ring"
+import "./txq"
 import "./virtio_net"
 import "./acpi"
 
@@ -203,6 +204,13 @@ pub const SLOT_NONE: u16              = 2047   // a tenant that was given no ser
 pub const LW_SLOT_VALID: u16          = 0x8000 // LexWire offset 6 carries a slot; older nodes send 0
 pub const VIP_TABLE_ORDER: int        = 7
 pub const LEXWIRE_PORT: u16    = 9445
+// The class of a service whose frames go first (wlm.QOS_LATENCY_SLA). It comes from the
+// route's table, never from a tenant.
+pub const LW_URGENT: byte      = 1
+// While urgent data has been sent in the last second, the rest may take a quarter of the
+// card's ring.
+const URGENT_RECENT: u32       = 1000  // ticks, one a millisecond
+const TX_BULK_MIN: int         = 2     // and this much of the card's ring is always its
 pub const LEXWIRE_MAGIC: u16   = 0x4c58
 pub const LEXWIRE_DATA: byte   = 0x01
 pub const LEXWIRE_STALE: byte  = 0x80
@@ -826,6 +834,7 @@ pub type CoreNet = value record {
     pub orphanCount: u16
     pub synCookieSecret: u64
     pub epollNotifySocks: [32]i32
+    pub txqPhys: u64          // txq.State: who waits for room to send
 }
 
 pub fn (net: mut &CoreNet) sockets(): mut &[TcpSocket] {
@@ -1238,6 +1247,7 @@ pub fn (net: mut &CoreNet) initOnBsp(
     net.sockExtDirPhys    = 0
     net.sockExtActiveCount = 0
     net.synCookiesForce   = false
+    net.txqPhys           = 0
     net.synCookieThreshold = SYN_COOKIE_THRESHOLD
     net.synCookieSecret   = (net.isnSeed ^ 0x6a09_e667_f3bc_c908) | 1
     net.initIpv6Defaults()
@@ -1773,6 +1783,7 @@ pub fn (net: mut &CoreNet) allocSocketWithKind(
     net.sockPtr(i)[0].sockKind = kind
     net.sockPtr(i)[0].refCount = byte(1)
     net.sockPtr(i)[0].ackTick  = g
+    if kind == SOCK_KIND_TCP { net.initTxq(pool, pm) }
     if kind == SOCK_KIND_UNIX {
         net.sockPtr(i)[0].setUnixPeerCred(0, 0, 0)
         net.sockPtr(i)[0].setUnixOwner(0, 0, 0)
@@ -1913,6 +1924,10 @@ fn (net: mut &CoreNet) freeSocketSlot(
     }
     if net.sockPtrRo(sockIdx)[0].state != SOCK_FREE && net.activeCount > 0 {
         net.activeCount -= 1
+    }
+    if net.activeCount == 0 && net.txqPhys != 0 {
+        pool.freeOrder(pm, net.txqPhys, txq.ORDER)
+        net.txqPhys = 0
     }
     clearSocket(mut &net.sockPtr(sockIdx)[0])
     if net.freeTail != SOCK_NONE {
@@ -2895,7 +2910,7 @@ fn (net: mut &CoreNet) txTcpPayload4(
     if bufPhys == 0 { return false }
     let pkt = pm.sliceMut[byte](bufPhys + net.pktOff(), totalEth)
     if isLw {
-        let tos: byte = if lw.lwQos == 1 { 0xb8 } else { 0 }
+        let tos: byte = if lw.lwQos == LW_URGENT { 0xb8 } else { 0 }
         net.writeEthIpHdr(pkt, sockIdx, tos, IP_PROTO_UDP, 64 + plen)
         putU16BE(pkt, 34, LEXWIRE_PORT); putU16BE(pkt, 36, LEXWIRE_PORT)
         putU16BE(pkt, 38, u16(44 + plen)); putU16BE(pkt, 40, 0)
@@ -3176,6 +3191,114 @@ pub fn (net: mut &CoreNet) tcpSendZeroCopyPhys(
     return i32(payloadLen)
 }
 
+// The state is there while there are sockets and a card or a bridge. Without it, data
+// that finds no room waits for its persist timer.
+fn (net: mut &CoreNet) initTxq(pool: mut &pmm.FramePool, pm: arch.PhysMapper) {
+    if net.txqPhys == 0 && (net.dev.ready || net.bridge.active) {
+        net.txqPhys = match pool.allocOrderZeroed(pm, txq.ORDER) { Some(p) { p } None { 0 } }
+    }
+}
+
+// Where the next frame goes in the card's ring, or in the bridge's.
+fn (net: &CoreNet) txTail(pm: arch.PhysMapper): u32 {
+    if net.bridge.active { return pm.sliceMut[NetBridgeCtrl](net.bridge.ctrlPhys, 1)[0].txTail }
+    return u32(net.dev.txIdx)
+}
+
+// Room for one more data segment. Urgent data may use the whole ring. While there is
+// some, other data may only use a part of it, so that an urgent frame never has much
+// ahead of it; and it keeps a little, so that it moves however much is urgent.
+fn (net: mut &CoreNet) txRoom(pm: arch.PhysMapper, urgent: bool): bool {
+    let free = net.freeEthTxSlots(pm)
+    if free <= 0 { return false }
+    if net.txqPhys == 0 { return true }
+    let st = pm.sliceMut[txq.State](net.txqPhys, 1)
+    // Those who already wait go first: an acknowledgement must not take their room.
+    if !urgent && st[0].other.n != 0 && !st[0].serving { return false }
+    if urgent && st[0].other.n == 0 { return true }
+    let cap = if net.bridge.active { int(net.bridge.ringMask) + 1 } else { virtio_net.TX_SLOT_COUNT }
+    let mask: u32 = if net.bridge.active { 0xffff_ffff } else { 0xffff }
+    let tail = net.txTail(pm)
+    let queued = u32(cap - free)
+    if urgent { return free > TX_BULK_MIN || !st[0].card.room(TX_BULK_MIN, tail, queued, mask) }
+    let alone = (net.tick -% st[0].urgentAt) >= URGENT_RECENT
+    return alone || st[0].card.room(cap / 4, tail, queued, mask)
+}
+
+fn (net: mut &CoreNet) isUrgent(pm: arch.PhysMapper, sockIdx: int): bool {
+    return net.isLwEnabled(pm, sockIdx) && net.getSockLw(pm, sockIdx).lwQos == LW_URGENT
+}
+
+// May this socket send one more data segment? If not, it is noted to be served later.
+// Data for the sealing process is left to the persist timer: serving it at once, or
+// bounding what waits for the process, stalled urgent connections (LEXNET_PLAN.md).
+fn (net: mut &CoreNet) txAdmit(pm: arch.PhysMapper, sockIdx: int): bool {
+    if net.isSealedPeer(sockIdx) { return net.freeEthTxSlots(pm) > 0 }
+    let urgent = net.isUrgent(pm, sockIdx)
+    if !net.txRoom(pm, urgent) {
+        net.holdBack(pm, sockIdx, urgent)
+        return false
+    }
+    if net.txqPhys != 0 {
+        let st = pm.sliceMut[txq.State](net.txqPhys, 1)
+        if urgent {
+            st[0].urgentAt = net.tick
+        } else {
+            st[0].card.note(net.txTail(pm))
+        }
+    }
+    return true
+}
+
+fn (net: &CoreNet) holdBack(pm: arch.PhysMapper, sockIdx: int, urgent: bool) {
+    if net.txqPhys == 0 { return }
+    let st = pm.sliceMut[txq.State](net.txqPhys, 1)
+    if urgent { st[0].urgent.add(sockIdx) } else { st[0].other.add(sockIdx) }
+}
+
+// Sends what found no room before, urgent sockets first, each in its turn.
+pub fn (net: mut &CoreNet) flushHeld(pm: arch.PhysMapper) {
+    if net.txqPhys == 0 { return }
+    let st = pm.sliceMut[txq.State](net.txqPhys, 1)
+    if st[0].urgent.n == 0 && st[0].other.n == 0 { return }
+    st[0].serving = true
+    net.flushClass(pm, true)
+    net.flushClass(pm, false)
+    st[0].serving = false
+}
+
+fn (net: mut &CoreNet) flushClass(pm: arch.PhysMapper, urgent: bool) {
+    let st = pm.sliceMut[txq.State](net.txqPhys, 1)
+    var turns = if urgent { st[0].urgent.n } else { st[0].other.n }
+    while turns != 0 {
+        turns -= u32(1)
+        let s = if urgent { st[0].urgent.take() } else { st[0].other.take() }
+        if s < 0 { return }
+        if s >= net.sockLoopEnd() { continue }
+        // The persist timer armed while it waited is not the age of what is sent now.
+        var idle = false
+        if true {
+            let so = net.sockPtrRo(s)
+            idle = so[0].sndNxt == so[0].sndUna && so[0].peerWnd != 0 && so[0].sockKind == SOCK_KIND_TCP
+        }
+        if idle { net.sockPtr(s)[0].txTimerActive = false }
+        net.txDrain(pm, s)
+        if (if urgent { st[0].urgent.has(s) } else { st[0].other.has(s) }) { return }   // no room
+    }
+}
+
+// For the idle loop: the card signals no room, so it has to be looked at.
+pub fn (net: mut &CoreNet) heldCanGo(pm: arch.PhysMapper): bool {
+    if net.txqPhys == 0 || !net.dev.ready || net.bridge.active { return false }
+    let st = pm.sliceMut[txq.State](net.txqPhys, 1)
+    if st[0].urgent.n != 0 && net.txRoom(pm, true) { return true }
+    if st[0].other.n == 0 { return false }
+    st[0].serving = true
+    let room = net.txRoom(pm, false)
+    st[0].serving = false
+    return room
+}
+
 // Sends what the windows allow of the queued data, then the FIN if one is due.
 pub fn (net: mut &CoreNet) txDrain(pm: arch.PhysMapper, sockIdx: int) {
     net.txData(pm, sockIdx)
@@ -3263,7 +3386,7 @@ fn (net: mut &CoreNet) txData(pm: arch.PhysMapper, sockIdx: int) {
         if unsent == 0 || unsent >= 0x8000_0000 || inFlight >= effWnd {
             break
         }
-        if net.freeEthTxSlots(pm) <= 0 {
+        if !net.txAdmit(pm, sockIdx) {
             break
         }
         let wndRem  = effWnd - inFlight
@@ -6118,6 +6241,7 @@ fn (net: mut &CoreNet) handleTcpSyn(
             return
         }
         let lLw = net.getSockLw(pm, listenIdx)
+        var qos = lwQos
         if fromLw {
             if lLw.lwEnabled == 0 || lLw.lwServiceId != lwSvcId || lLw.lwGen != lwGen {
                 net.sendLwStaleNack(pm, srcIp, &frame[6..12], lwSvcId, lwGen, 0, 0); return
@@ -6125,13 +6249,14 @@ fn (net: mut &CoreNet) handleTcpSyn(
             // The sender has checked this too; its table may be older than ours.
             var ve = zeroVipRoute()
             if net.lookupPolicyRoute(pm, lwSvcId, mut &ve) {
+                qos = ve.qosClass                   // not what the frame says
                 if (lwSrcSlot & LW_SLOT_VALID) == 0 {
                     if (ve.flags & VIP_F_REQUIRE_SRC_SLOT) != 0 { return }
                 } else if !net.policyRowAllows(pm, u16(ve.rsv & 0xffff), lwSrcSlot & ~LW_SLOT_VALID) {
                     return
                 }
             }
-            if lwQos == 1 { net.markSlaBoost(lLw.ownerTcb) }
+            if qos == LW_URGENT { net.markSlaBoost(lLw.ownerTcb) }
         } else if lLw.lwEnabled != 0 { return }
         else if net.extPhys != 0 && srcIp != net.guestIp &&
                 !net.ingressAllows(pm, extzone.classOf4(pm, net.extPhys, srcIp), dstPort, &lLw) { return }
@@ -6176,7 +6301,7 @@ fn (net: mut &CoreNet) handleTcpSyn(
         net.clearSockLwAll(pm, childIdx)
         if lLw.lwEnabled != 0 {
             var childLw = lLw
-            childLw.lwQos = lwQos
+            childLw.lwQos = qos
             childLw.lwEnclaveId = lwEncId
             let _ = net.setSockLw(pool, pm, childIdx, childLw)
         } else {
@@ -6636,7 +6761,7 @@ fn (net: mut &CoreNet) handleTcp(
         if mlw.lwEnabled == 0 || mlw.lwServiceId != lwSvcId || mlw.lwGen != lwGen {
             net.sendLwStaleNack(pm, srcIp, &frame[6..12], lwSvcId, lwGen, 0, 0); return
         }
-        if lwQos == 1 { net.markSlaBoost(mlw.ownerTcb) }
+        if mlw.lwQos == LW_URGENT { net.markSlaBoost(mlw.ownerTcb) }
     } else if mlw.lwEnabled != 0 { return }
 
     var empty: [1]byte = [0; 1]
@@ -7333,6 +7458,7 @@ pub fn (net: mut &CoreNet) poll(pool: mut &pmm.FramePool, pm: arch.PhysMapper): 
             ctrl[0].rxPackets += 1
             processed = true
         }
+        net.flushHeld(pm)
         return processed
     }
     var slot: int     = 0
@@ -7357,6 +7483,7 @@ pub fn (net: mut &CoreNet) poll(pool: mut &pmm.FramePool, pm: arch.PhysMapper): 
             virtio_net.repostRx1(mut &net.dev, pm, slot)
         }
     }
+    net.flushHeld(pm)               // after the acknowledgements have made room
     return processed
 }
 

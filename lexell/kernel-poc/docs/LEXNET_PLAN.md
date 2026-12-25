@@ -18,7 +18,7 @@ transport, because same-node TCP already skips the TCP stack.
 | 2. VIPs and failover | VIP table, auto-VIPs, DNS, LexWire generation fence, lease failover | Table is loaded on one core only; replica choice is static | Fix in Phase 1 |
 | 3. Identity policy | 64-bit team mask per VIP, checked at `connect`/`sendto` | Bypasses (section 2); team granularity only; receiver learns no source identity | Fix, then extend to services |
 | 4. Encrypted mesh | Hybrid PQC on the Raft channel. LexWire data is clear text and unauthenticated | All of the data plane | Phase 2, in Ring 3 |
-| 5. EDT pacing | QoS byte and DSCP on the wire; unused `pacingRateBps`/`nextPaceTick` fields | No pacing; second virtio TX queue is set up but never used | Phase 3 |
+| 5. EDT pacing | QoS byte and DSCP on the wire; unused `pacingRateBps`/`nextPaceTick` fields | No pacing; second virtio TX queue is set up but never used | Phase 3; step 1 built (8) |
 
 ## 2. Defects found
 
@@ -353,9 +353,10 @@ round-trip benchmark before and after S1, S2 and S4.
   the LexWire header inside, with a replay window; keys are changed in sessions of
   their own that use Raft's handshake, and the list of sealed nodes is in Raft. This
   closes D10 and makes the source slot trustworthy.
-- **Phase 3, pacing.** First send `LatencySla` traffic on the unused second TX
-  queue and measure. Add departure times for `BatchBg` only if that is not enough;
-  the network tick is 1 ms, so finer pacing needs the deadline timer.
+- **Phase 3, pacing.** Step 1, urgent data first, is built on `feat/lexnet`
+  (section 8). The second TX queue was measured and is not used. Departure times
+  for `BatchBg` are not built; the network tick is 1 ms, so finer pacing needs the
+  deadline timer.
 
 ## 7. Decided
 
@@ -370,3 +371,78 @@ denied (S9).
 S1, S1b and S1c are on `main`. Everything after them, all later phases included,
 is built on `feat/lexnet` and merged to `main` together when the user says so
 (user, 2026-12-24). `main` is merged into the branch regularly until then.
+
+## 8. Phase 3, step 1: urgent traffic while others send in bulk
+
+All numbers: two QEMU/KVM guests of 2 vCPUs on one machine, `dgram` link, vCPUs
+pinned. "Urgent" is the round trip of a 1-byte request and reply to a
+`LatencySla` service through a VIP; bulk is another service sending from the same
+node. The baseline is the kernel before this step with the first two fixes below.
+
+**Where the time went.** When the card's ring was full, a socket stopped sending
+and nothing came back for it before its persist timer: 40 ms, then twice as long
+each time, urgent and bulk alike (also on `main`). What is left under one bulk
+connection is mostly on the host: up to about 90 datagrams (some 0.8 ms) wait in
+the `dgram` link.
+
+**Built** (`kernel/txq.lxl`, `net.lxl`). A socket that finds no room is noted and
+served when there is room, urgent ones first, the others each in turn. While
+urgent data was sent in the last second, the rest may have only a quarter of the
+card's ring. Urgent means the class the kernel gave the socket from the route
+(`LatencySla`), not anything a tenant sets.
+
+| Bulk (8 = eight connections) | p99 before | p99 after | Bulk Mbit/s before, after |
+|---|---|---|---|
+| none | 103 us | 100 us | |
+| 1, one way, `BatchBg` | 3.2 ms | 4.3 ms (ranges overlap) | 1,329, 1,355 |
+| 8, one way, `BatchBg` | 120 ms | 1.2 ms | 1,389, 1,339 |
+| 1, both ways, `BatchBg` | 41 ms | 1.8 ms | 811, 813 |
+| 8, both ways, `BatchBg` | 200 ms | 2.9 ms | 1,952, 2,218 |
+| 8, one way, normal | 41 ms | 1.5 ms | 1,359, 1,314 |
+| 8, both ways, normal | 241 ms | 2.3 ms | 1,837, 1,719 |
+
+With eight connections one way the bulk loses 3 to 5 %, both ways 6 % less with
+normal bulk and 14 % more with `BatchBg`. One normal-class connection one way was
+worse in two rounds of three (0.7 to 0.9 ms, 1,157 to 957 Mbit/s); an earlier run
+of nearly the same kernel showed no difference. With 4 vCPUs and eight
+connections both ways p99 is 3.5 to 5 ms (the head before this step stopped).
+With 1 vCPU and eight normal connections one way 40-60 ms becomes 3.5 ms, but
+eight `BatchBg` connections both ways went from 2-3 to 4 ms. Unloaded round trip
+(52 us) and one stream (1,316 and 1,350 Mbit/s) are unchanged, sealed too (84 and
+87 us, 977 and 997 Mbit/s).
+
+**Stalls that this does not fix.** Which core the service's threads land on
+decides a lot. With the server's threads shifted by one, urgent round trips take
+up to about 1 s under a single bulk connection, before this step and after it,
+and on the Phase 2 head too. In a traced run neither side then had data queued,
+in flight or unread on the urgent connection, nor had retransmitted it: a thread
+was not run or not woken. In that placement only the cases with eight connections
+both ways clearly improved (`BatchBg` 126 ms to 4 ms). The cause is not found.
+
+**Sealed traffic is left as it was.** Serving its waiting sockets at once, and
+bounding what waits for the sealing process, cut p99 from 40-120 ms to 2-6 ms in
+one thread placement, and made it 1 s and more in the other (with the bound, one
+urgent round trip per second: each time the bound lapsed). The cause is not
+found, so neither is built. Urgent sealed frames still wait in the one ring to
+the sealing process.
+
+**The second TX queue is not used.** Measured on multiqueue taps in a user
+namespace. All LexWire traffic between two nodes is one UDP port pair, and the
+host delivers it to the receive queue the pair was last sent from. Urgent frames
+on queue 2 moved the whole pair to and fro, frames of one connection overtook
+each other, and bulk fell from 1.9 Gbit/s to 13-31 Mbit/s. A source port of its
+own for urgent frames restored the bulk and gave no steady gain.
+
+**Three fixes found on the way, all also on `main`:**
+
+- With the transmit ring full, the driver waited for a free slot without end and
+  without receiving. Two nodes that both send stopped for good (reproduced with
+  2 and with 4 vCPUs, eight connections both ways: core 0 of both in that wait).
+  The wait is now bounded and the frame dropped.
+- A delayed acknowledgement wrote its tick over the socket's generation, so a
+  `shutdown` or `setsockopt` from another core was dropped without a word.
+- With a multiqueue card, the second receive queue interrupted core 1, which
+  does not serve the card: what arrived on it waited until core 0 woke for
+  something else (41 ms round trips on a multiqueue tap, once the queue 2
+  experiment made the host use it). It now interrupts core 0.
+

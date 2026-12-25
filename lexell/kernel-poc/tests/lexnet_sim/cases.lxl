@@ -7,7 +7,7 @@ import "../../kernel/netpol"
 import "../../kernel/extzone"
 import "./world"
 
-pub const CASES: int = 50
+pub const CASES: int = 52
 
 const ECONNRESET: int   = 104
 const ETIMEDOUT: int    = 110
@@ -1079,6 +1079,122 @@ fn txRingFull(w: mut &world.World) {
     w.close(1, a.ssock)
     w.close(1, b.ssock)
     w.close(1, c.ssock)
+    teardown(w)
+}
+
+// ---- urgent data and bulk ------------------------------------------------------
+
+// Frames node k has in its transmit ring.
+fn ringUsed(w: &world.World, k: int): int {
+    let n = core(w, k)
+    let ctrl = world.pmOf(w, k).sliceMut[net.NetBridgeCtrl](n[0].bridge.ctrlPhys, 1)
+    return int(ctrl[0].txTail -% ctrl[0].txHead)
+}
+
+fn unsent(w: &world.World, k: int, s: int): int {
+    let n = core(w, k)
+    return int(n[0].sockPtrRo(s)[0].sndWriteSeq -% n[0].sockPtrRo(s)[0].sndNxt)
+}
+
+// Node 1's listeners: a plain one for bulk, and one of a LatencySla service behind a VIP.
+fn twoClasses(w: mut &world.World): [2]int {
+    let vip = u32(0x6440_000a)
+    var ls: [2]int = [0; 2]
+    ls[0] = w.listen(1, 8000)
+    ls[1] = w.listenVip(1, vip, u16(80), u16(30007), 11, 2)
+    var r = world.route(vip, u16(80), 1, u16(30007), 11, 2, SYSTEM_TEAMS)
+    r.qosClass = byte(1)
+    w.addRoute(0, r)
+    return ls
+}
+
+fn closePairs(w: mut &world.World, a: Pair, b: Pair) {
+    w.close(0, a.csock)
+    w.close(0, b.csock)
+    w.close(1, a.ssock)
+    w.close(1, b.ssock)
+}
+
+// One urgent message and its arrival: bulk is held to a part of the rings after it.
+fn urgentNow(w: mut &world.World, urg: Pair, key: u64) {
+    if queue(w, 0, urg.csock, key, 100) != 100 { w.fail("urgent data was not taken") }
+    readAll(w, 1, urg.ssock, key, 100)
+    w.run(20)
+}
+
+// Bulk alone may fill the ring. While there is urgent data it may not, and an urgent
+// segment goes in at once, however much bulk is queued behind.
+fn urgentFirst(w: mut &world.World) {
+    w.start()
+    let ls = twoClasses(w)
+    let bulk = connectTo(w, ls[0])
+    let urg = connectVip(w, ls[1], u32(0x6440_000a))
+    if w.failed { return }
+    w.run(20)
+    w.held[0] = true
+    if queue(w, 0, bulk.csock, 60, 60_000) != 60_000 { w.fail("the data was not queued whole") }
+    if ringUsed(w, 0) <= 8 { w.fail("bulk alone did not get the ring") }
+    w.held[0] = false
+    readAll(w, 1, bulk.ssock, 60, 60_000)
+    urgentNow(w, urg, 61)
+    w.held[0] = true
+    if queue(w, 0, bulk.csock, 62, 60_000) != 60_000 { w.fail("the data was not queued whole") }
+    let used = ringUsed(w, 0)
+    if used == 0 || used > 4 { w.fail("bulk took more than a quarter of the ring, or nothing") }
+    if queue(w, 0, urg.csock, 63, 1000) != 1000 || unsent(w, 0, urg.csock) != 0 || ringUsed(w, 0) != used + 1 {
+        w.fail("urgent data had to wait")
+    }
+    w.run(3)
+    w.held[0] = false
+    readAll(w, 1, urg.ssock, 63, 1000)
+    readAll(w, 1, bulk.ssock, 62, 60_000)
+    closePairs(w, bulk, urg)
+    teardown(w)
+}
+
+// Connections that found no room are served as soon as there is some, each in its turn,
+// while urgent data keeps coming: none waits for its persist timer.
+fn heldServed(w: mut &world.World) {
+    w.start()
+    let ls = twoClasses(w)
+    var p: [4]int = [0; 4]
+    var s: [4]int = [0; 4]
+    for i in 0..4 {
+        let c = connectTo(w, ls[0])
+        p[i] = c.csock
+        s[i] = c.ssock
+    }
+    let urg = connectVip(w, ls[1], u32(0x6440_000a))
+    if w.failed { return }
+    w.run(5)
+    urgentNow(w, urg, 66)
+    w.held[0] = true
+    for i in 0..4 {
+        if queue(w, 0, p[i], u64(63 + i), 60_000) != 60_000 { w.fail("the data was not queued whole") }
+    }
+    if unsent(w, 0, p[3]) != 60_000 { w.fail("the ring had room left") }
+    var sent = 0
+    for t in 0..24 {
+        w.held[0] = (t & 1) == 0
+        let buf = arch.virtSliceMut[byte](w.base + world.APP_BUF_OFF, 8192)
+        for i in 0..500 { buf[i] = patternByte(67, sent + i) }
+        let rc = w.write(0, urg.csock, &buf[0..500])
+        if rc != 500 { w.fail("urgent data was not taken") }
+        sent += 500
+        w.step()
+    }
+    w.held[0] = false
+    for i in 0..4 {
+        if unsent(w, 0, p[i]) == 60_000 { w.fail("a connection that found no room was not served") }
+    }
+    readAll(w, 1, urg.ssock, 67, sent)
+    for i in 0..4 {
+        readAll(w, 1, s[i], u64(63 + i), 60_000)
+        w.close(0, p[i])
+        w.close(1, s[i])
+    }
+    w.close(0, urg.csock)
+    w.close(1, urg.ssock)
     teardown(w)
 }
 
@@ -2171,7 +2287,9 @@ pub fn name(i: int): &str {
         46 { "zone-rules" }
         47 { "sealed-outage" }
         48 { "unsealed-limits" }
-        else { "sealed-stale" }
+        49 { "sealed-stale" }
+        50 { "urgent-first" }
+        else { "held-served" }
     }
 }
 
@@ -2231,7 +2349,9 @@ pub fn run(w: mut &world.World, i: int): u64 {
         46 { zoneRules(w) }
         47 { sealedOutage(w) }
         48 { unsealedLimits(w) }
-        else { sealedStale(w) }
+        49 { sealedStale(w) }
+        50 { urgentFirst(w) }
+        else { heldServed(w) }
     }
     return world.ST_OK
 }
