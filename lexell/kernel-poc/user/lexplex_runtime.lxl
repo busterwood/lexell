@@ -765,6 +765,33 @@ fn syncClusterCatalogToRuntime(node: &raft.RaftNode, rtSt: &task.Shared[RuntimeS
             }
         }
     }
+    syncDesired(node, rtSt)
+}
+
+// After the routes and rules of the same entries: the service manager acts on this.
+fn syncDesired(node: &raft.RaftNode, rtSt: &task.Shared[RuntimeState]) {
+    match node.listCatalog(raft.CAT_META) {
+        Ok(metaRows) {
+            var rows: FastMap[str, str] = newFastMap()
+            var n = 0
+            for kv in &metaRows {
+                if strings.startsWith(&kv.key, "spawn/") {
+                    rows.put(kv.key[6..len(kv.key)].toStr(), kv.val.clone())
+                    n += 1
+                }
+            }
+            rtSt.with(fn(r: mut &RuntimeState) {
+                var same = n == r.desired.rows.size()
+                for k in &rows.keys() { if same && r.desired.rows.getOr(k, "") != rows.getOr(k, "") { same = false } }
+                if !same {
+                    r.desired.rows = rows.clone()
+                    r.desired.version += 1
+                }
+                r.desired.idx = node.lastApplied
+            })
+        }
+        Err(_) {}
+    }
 }
 
 pub fn raftActorLoop(arg: ActorArg): int {
@@ -1091,6 +1118,22 @@ pub type ManagedSvc = record {
     pub lastRenewMs: int
     pub surviveKeptAlive: int
     pub surviveVerified: bool
+    pub service: str            // name without the replica's number
+    pub spawnId: str            // of the deploy that started it (lexplex_services.lxl)
+    pub result: str             // the answer to its spawn
+}
+
+// What the catalog says should run, and the service manager's state.
+pub type Desired = record {
+    pub rows: FastMap[str, str]     // "<service>:<role>" to conf.SpawnEntry, as JSON
+    pub version: int                // counts changes of rows
+    pub idx: u64                    // the Raft entry they are as of
+    pub busy: bool                  // something is being started or stopped
+    pub paused: bool                // /containers/stop: until the next deploy to this node
+}
+
+pub fn newDesired(): Desired {
+    return Desired{rows: newFastMap(), version: 0, idx: 0, busy: false, paused: false}
 }
 
 pub type ClusterLease = record {
@@ -1187,6 +1230,7 @@ pub type RuntimeState = record {
     pub openPorts: []int
     pub l4Fds: []int            // sockets of relayed connections
     pub mesh: task.Shared[meshnet.State]    // sealing of traffic between nodes
+    pub desired: Desired
 }
 
 pub fn emptyClusterLease(): ClusterLease {
@@ -1725,6 +1769,17 @@ fn readRingString(ring: &ServiceLogRing): str {
     return strFromBytes(&out)
 }
 
+pub fn closeLogPipes(rt: &task.Shared[RuntimeState], name: &str) {
+    rt.with(fn(r: mut &RuntimeState) {
+        var keep: []ServiceLogPipe = []
+        for lp in &r.logPipes {
+            if lp.svcKey == name { let _cl = conf.fdClose(lp.fd) }
+            else { append(mut &keep, ServiceLogPipe{svcKey: lp.svcKey.clone(), fd: lp.fd, pid: lp.pid}) }
+        }
+        r.logPipes = keep
+    })
+}
+
 pub fn drainServiceLogs(rt: &task.Shared[RuntimeState]) {
     var pipes: []ServiceLogPipe = []
     rt.with(fn(r: mut &RuntimeState) {
@@ -1853,7 +1908,8 @@ pub fn execInService(rt: &task.Shared[RuntimeState], svcName: &str, cmd: &str, a
         uid: 0, gid: 0, capsMask: 0, memLimitPages: 0, maxTasks: 0, isolationFlags: 0, logicalPort: 0, vipU32: u32(0),
         vipIp: "", vipPort: 0, targetNode: 0, targetPort: 0, standbyNode: -1, standbyReplPort: 0, witnessNode: -1,
         qosClass: 1, coupling: 0, partitionPolicy: 0, deterministicPair: false, role: "", fenced: false,
-        leaseExpiryMs: 0, lastRenewMs: 0, surviveKeptAlive: 0, surviveVerified: false
+        leaseExpiryMs: 0, lastRenewMs: 0, surviveKeptAlive: 0, surviveVerified: false,
+        service: "", spawnId: "", result: ""
     }
     rt.with(fn(r: mut &RuntimeState) {
         for m in &r.managed {
@@ -1868,7 +1924,8 @@ pub fn execInService(rt: &task.Shared[RuntimeState], svcName: &str, cmd: &str, a
                     standbyNode: m.standbyNode, standbyReplPort: m.standbyReplPort, witnessNode: m.witnessNode,
                     qosClass: m.qosClass, coupling: m.coupling, partitionPolicy: m.partitionPolicy, deterministicPair: m.deterministicPair,
                     role: m.role.clone(), fenced: m.fenced, leaseExpiryMs: m.leaseExpiryMs, lastRenewMs: m.lastRenewMs,
-                    surviveKeptAlive: m.surviveKeptAlive, surviveVerified: m.surviveVerified
+                    surviveKeptAlive: m.surviveKeptAlive, surviveVerified: m.surviveVerified,
+                    service: m.service.clone(), spawnId: m.spawnId.clone(), result: ""
                 }
                 break
             }
@@ -1950,7 +2007,8 @@ pub fn spawnLocalService(
     httpPort: int,
     rt: &task.Shared[RuntimeState],
     dnsSt: &task.Shared[dns.DnsState],
-    req: &conf.SpawnReq
+    req: &conf.SpawnReq,
+    moreIps: &[]str
 ): Result[str, str] {
     let t0Ns = time.monotonicNs()
     let svcName = conf.optStr(&req.name)
@@ -1993,6 +2051,8 @@ pub fn spawnLocalService(
 
     var peerAddrs: []str = []
     if len(srcIp) > 0 { append(mut &peerAddrs, srcIp + ":" + httpPort.toStr()) }
+    for ip in moreIps { append(mut &peerAddrs, ip + ":" + httpPort.toStr()) }
+    let spawnId = conf.optStr(&req.spawnId)
 
     var execPath = ""
     var rootDir = ""
@@ -2074,11 +2134,7 @@ pub fn spawnLocalService(
             if targetPort > 0 && r.managed[mi].targetPort >= targetPort && r.managed[mi].targetPort < targetPort + spawnCount {
                 matchPort = true
             }
-            var matchName = false
-            if len(svcName) > 0 {
-                if spawnCount == 1 { matchName = r.managed[mi].name == svcName }
-                else { matchName = strings.startsWith(&r.managed[mi].name, &(svcName + "-")) }
-            }
+            let matchName = len(svcName) > 0 && r.managed[mi].service == svcName
             if matchName || matchPort {
                 if vipPortR <= 0 && svcId > 0 && r.managed[mi].serviceId == svcId && r.managed[mi].vipPort > 0 {
                     inheritedLogicalPort = r.managed[mi].vipPort
@@ -2097,14 +2153,7 @@ pub fn spawnLocalService(
     }
     if len(svcName) > 0 {
         drainServiceLogs(rt)
-        rt.with(fn(r: mut &RuntimeState) {
-            var keepP: []ServiceLogPipe = []
-            for lp in &r.logPipes {
-                if lp.svcKey == svcName { let _cl = conf.fdClose(lp.fd) }
-                else { append(mut &keepP, ServiceLogPipe{svcKey: lp.svcKey.clone(), fd: lp.fd, pid: lp.pid}) }
-            }
-            r.logPipes = keepP
-        })
+        closeLogPipes(rt, &svcName)
     }
 
     var auxPortVal = 0
@@ -2242,14 +2291,15 @@ pub fn spawnLocalService(
                     standbyNode: -1, standbyReplPort: 0, witnessNode: -1,
                     qosClass: qosClass, coupling: couplingMode, partitionPolicy: pol, deterministicPair: detPair,
                     role: effRole.clone(), fenced: false, leaseExpiryMs: nowMs + 250, lastRenewMs: nowMs,
-                    surviveKeptAlive: 0, surviveVerified: false
+                    surviveKeptAlive: 0, surviveVerified: false,
+                    service: svcName.clone(), spawnId: spawnId.clone(), result: ""
                 })
             })
         }
     }
     let _sl = task.sleep(2)
     let deployMs = (time.monotonicNs() - t0Ns) / 1000000
-    return Ok("{\"ok\":true,\"pid\":" + int(lastPid).toStr() +
+    let answer = "{\"ok\":true,\"pid\":" + int(lastPid).toStr() +
               ",\"deployMs\":" + deployMs.toStr() +
               ",\"filesTotal\":" + filesTotal.toStr() +
               ",\"filesDeduped\":" + filesDeduped.toStr() +
@@ -2258,7 +2308,15 @@ pub fn spawnLocalService(
               ",\"chunksFetched\":" + chunksFetched.toStr() +
               ",\"bytesReused\":" + bytesReused.toStr() +
               ",\"bytesFetched\":" + bytesFetched.toStr() +
-              ",\"rootDir\":\"" + conf.jsonEscape(&rootDir) + "\"}\n")
+              ",\"rootDir\":\"" + conf.jsonEscape(&rootDir) + "\"}\n"
+    if len(spawnId) > 0 {
+        rt.with(fn(r: mut &RuntimeState) {
+            for i in 0..len(r.managed) {
+                if r.managed[i].service == svcName && r.managed[i].spawnId == spawnId { r.managed[i].result = answer.clone() }
+            }
+        })
+    }
+    return Ok(answer)
 }
 
 fn runLocalVipClientEcho(vipIp: &str, port: int, count: int): str {
@@ -2581,6 +2639,8 @@ pub fn leaseAndFailoverTask(arg: LeaseTaskArg): int {
                         }
                         let tAfterVipNs = time.monotonicNs()
                         let ops = [
+                            // The old primary must not be started again.
+                            raft.CatalogOp{treeKind: raft.CAT_META, isDel: true, key: "spawn/" + svcName.clone() + ":Active", val: ""},
                             raft.CatalogOp{treeKind: raft.CAT_PLACEMENTS, isDel: false, key: svcName.clone() + ":Active",
                                            val: "node=" + stbNode.toStr() + ",target=" + stbIp + ":" + tgtPort.toStr() + ",svc=" + svcId.toStr() + ",gen=" + newGen.toStr() + ",role=Active"},
                             raft.CatalogOp{treeKind: raft.CAT_SERVICES, isDel: false, key: "vip/route/" + svcName.clone(),

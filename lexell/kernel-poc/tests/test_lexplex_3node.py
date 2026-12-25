@@ -32,6 +32,7 @@ import urllib.request
 TESTS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(TESTS_DIR))
 import test_kvm_e2e as e2e  # noqa: E402
+import test_lexplex_recovery  # noqa: E402
 from lexplex_net import NODE_MACS, L2VirtualSwitch, build_config2_iso, mac_str_to_bytes
 
 
@@ -5227,9 +5228,10 @@ def main() -> int:
         test_gate62a_multi_team_enclaves(tmpdir, kbuild)
         test_gate62b_lexctl_polyglot_teams(tmpdir, kbuild)
         run_gate_63(tmpdir, kbuild)
+    test_lexplex_recovery.main()
     if not had_build and (e2e.KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")
-    print("GATES 47, 48, 49, 50, 51, 52, 56, 57, 59, 61, 62a, 62b & 63 PASSED!")
+    print("GATES 47, 48, 49, 50, 51, 52, 56, 57, 59, 61, 62a, 62b, 63 & 64 PASSED!")
     let_unused = fuzz_line
     return 0
 
