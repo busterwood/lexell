@@ -1896,6 +1896,85 @@ pub fn inheritCallerNs(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: int,
     }
 }
 
+// The k-th stretch of the asking task's memory that the answer to a request from another
+// core may be written into, read off the request. False past the last one; an empty one
+// has n = 0. The core that asks and the core that answers go by the same list: what the
+// one makes writable beforehand is what the other looks at.
+pub fn proxyWriteRange(
+    pm: arch.PhysMapper, cr3: u64, fdOp: u16, lenOrFlags: u32, arg1: u64, arg2: u64, arg3: u64,
+    k: int, va: mut &u64, n: mut &u64
+): bool {
+    va = u64(0)
+    n = u64(0)
+    if fdOp == ring.FD_OP_READ {
+        if k > 0 { return false }
+        va = arg1
+        n = arg2
+    } else if fdOp == ring.FD_OP_RECVFROM {
+        if k > 2 { return false }
+        if k == 0 { va = arg1; n = u64(lenOrFlags & u32(0x3fff_ffff)) }
+        if k == 1 { va = arg2; n = 128 }
+        if k == 2 { va = arg3; n = 4 }
+    } else if fdOp == ring.FD_OP_EPOLL_WAIT {
+        if k > 0 { return false }
+        va = arg1
+        n = epollEventBytes(u64(lenOrFlags & u32(0x7fff_ffff)))
+    } else if fdOp == ring.FD_OP_ACCEPT {
+        if k > 1 { return false }
+        if k == 0 { va = arg1; n = 128 }
+        if k == 1 { va = arg2; n = 4 }
+    } else if fdOp == ring.FD_OP_READV {
+        if u64(k) >= arg2 || k >= IOV_MOST { return false }
+        return iovRange(pm, cr3, arg1, k, mut &va, mut &n)
+    } else if fdOp == ring.FD_OP_RECVMSG {
+        var mh: [56]byte = [0; 56]
+        if !uaccess.copyFromUser(pm, cr3, arg1, mut &mh) { return false }
+        let nameVa  = ring.getU64LE(&mh, 0)
+        let nameLen = u64(ring.getU32LE(&mh, 8))
+        let ctrlLen = ring.getU64LE(&mh, 40)
+        if k == 0 { va = arg1; n = 56 }
+        if k == 1 && nameVa != 0 { va = nameVa; n = if nameLen > 256 { u64(256) } else { nameLen } }
+        if k == 2 { va = ring.getU64LE(&mh, 32); n = if ctrlLen > 4096 { u64(4096) } else { ctrlLen } }
+        if k >= 3 {
+            if u64(k - 3) >= ring.getU64LE(&mh, 24) || k - 3 >= IOV_MOST { return false }
+            return iovRange(pm, cr3, ring.getU64LE(&mh, 16), k - 3, mut &va, mut &n)
+        }
+    } else {
+        return false
+    }
+    return true
+}
+
+pub const IOV_MOST: int = 1024
+
+fn iovRange(pm: arch.PhysMapper, cr3: u64, iovVa: u64, k: int, va: mut &u64, n: mut &u64): bool {
+    var iov: [16]byte = [0; 16]
+    if !uaccess.copyFromUser(pm, cr3, iovVa +% u64(k * 16), mut &iov) { return false }
+    va = ring.getU64LE(&iov, 0)
+    n = ring.getU64LE(&iov, 8)
+    return true
+}
+
+// Room for maxEvents events, as far as a pretouch goes.
+pub fn epollEventBytes(maxEvents: u64): u64 {
+    return (if maxEvents > 43690 { u64(43690) } else { maxEvents }) * 12
+}
+
+// Would the answer to this request, written by this core, need a page made writable that
+// only the address space's own core can give?
+pub fn answerNeedsOwner(
+    core: &tcb.CoreLocal, pm: arch.PhysMapper, cr3: u64, fdOp: u16, lenOrFlags: u32, arg1: u64, arg2: u64, arg3: u64,
+    va: mut &u64, n: mut &u64
+): bool {
+    if !uaccess.isOthersAddressSpace(&core.pool, cr3) { return false }
+    var k = 0
+    while proxyWriteRange(pm, cr3, fdOp, lenOrFlags, arg1, arg2, arg3, k, mut &va, mut &n) {
+        if uaccess.needsDemandOrCowPretouch(pm, cr3, va, n) { return true }
+        k += 1
+    }
+    return false
+}
+
 fn remoteNetCaller(
     core: &tcb.CoreLocal,
     pm: arch.PhysMapper,
@@ -5156,6 +5235,9 @@ pub fn applyPollBatchAck(ps: mut &PollProxyState, packedRev: u64) {
     }
 }
 
+// The answer cannot be written yet: go round again.
+pub const POLL_LATER: int = 2
+
 pub fn finishPollChunk(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, ps: mut &PollProxyState): int {
     let cr3 = core.tcbPtr(idx)[0].regs.cr3
     let writeZero = (ps.isImm != 0) || (ps.timedOut != 0)
@@ -5169,6 +5251,11 @@ pub fn finishPollChunk(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, 
             }
         }
         if chunkReady || writeZero {
+            let at = ps.userVa0 + u64(int(ps.baseEntry)) * 8
+            if uaccess.isOthersAddressSpace(&core.pool, cr3) && uaccess.needsDemandOrCowPretouch(pm, cr3, at, u64(chunk) * 8) {
+                askOwnerToPretouch(core, cr3, at, u64(chunk) * 8)
+                return POLL_LATER
+            }
             var buf: [256]byte = [0; 256]
             var sub: int = 0
             while sub < chunk {
@@ -5224,6 +5311,21 @@ pub fn finishPollChunk(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, 
     }
     let nBytes = if ps.nfds == 0 { 0 } else { ((int(ps.nfds) + 31) / 32) * 4 }
     if nBytes > 0 && (ps.readyCount > 0 || writeZero) {
+        if uaccess.isOthersAddressSpace(&core.pool, cr3) {
+            var later = false
+            var sets: [3]u64 = [0; 3]
+            sets[0] = ps.userVa0
+            sets[1] = ps.userVa1
+            sets[2] = ps.userVa2
+            for k in 0..3 {
+                let va = sets[k]
+                if uaccess.needsDemandOrCowPretouch(pm, cr3, va, u64(nBytes)) {
+                    askOwnerToPretouch(core, cr3, va, u64(nBytes))
+                    later = true
+                }
+            }
+            if later { return POLL_LATER }
+        }
         if ps.userVa0 != 0 && !uaccess.copyToUser(mut &core.pool, pm, cr3, ps.userVa0, &ps.selectBits[384..(384 + nBytes)]) { return -14 }
         if ps.userVa1 != 0 && !uaccess.copyToUser(mut &core.pool, pm, cr3, ps.userVa1, &ps.selectBits[512..(512 + nBytes)]) { return -14 }
         if ps.userVa2 != 0 && !uaccess.copyToUser(mut &core.pool, pm, cr3, ps.userVa2, &ps.selectBits[640..(640 + nBytes)]) { return -14 }
@@ -6100,6 +6202,55 @@ pub fn serviceEventFdWaiters(core: mut &tcb.CoreLocal, _pm: arch.PhysMapper, tar
     }
 }
 
+// Asks the core that owns the address space cr3 to make [va, va+n) writable: a fork has
+// made it copy-on-write while a call that this core has to answer was waiting. No answer
+// comes; the call stays waiting and is looked at again. Once a millisecond is enough.
+pub fn askOwnerToPretouch(core: mut &tcb.CoreLocal, cr3: u64, va: u64, n: u64) {
+    if core.dynArenaBase == 0 || !core.hasPeers() { return }
+    let now = core.ticksNow() +% 1
+    if core.pretouchAskTick == now && core.pretouchAskVa == va { return }
+    core.pretouchAskTick = now
+    core.pretouchAskVa = va
+    let cr3P = arch.cr3Phys(cr3)
+    let nCpus = if int(core.cpuCount) > tcb.MAX_CORES { tcb.MAX_CORES } else { int(core.cpuCount) }
+    var owner = -1
+    for c in 0..nCpus {
+        if core.remoteCoreRo(c)[0].pool.ownsFrame(cr3P) { owner = c }
+    }
+    if owner < 0 || owner == int(core.coreId) { return }
+    let _sent = core.pushPeerMsg(byte(owner), ring.KernelMsg.fdProxyReq(core.coreId, ring.FdProxyReqCmd{
+        cr3: 0, arg1: va, arg2: n, arg3: cr3P,
+        seq: 0, fdOrResId: 0, lenOrFlags: PRETOUCH_NO_ANSWER, callerSlot: 0, fdOp: ring.FD_OP_PRETOUCH
+    }))
+}
+
+pub const PRETOUCH_NO_ANSWER: u32 = 0xffff_ffff
+
+// Asks for what a waiting poll, select or epoll_wait of task `t` will write and cannot.
+fn waitingAnswerNeedsOwner(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, t: int, cr3: u64): bool {
+    var va: [3]u64 = [0; 3]
+    var n: u64 = 0
+    match core.tcbPtrRo(t)[0].cont {
+        tcb.SyscallCont.WaitPoll(fdsVa, nfds, _) { va[0] = fdsVa; n = u64(nfds) * 8 }
+        tcb.SyscallCont.WaitSelect(nfds, rVa, wVa, eVa, _) {
+            va[0] = rVa
+            va[1] = wVa
+            va[2] = eVa
+            n = u64((int(nfds) + 63) / 64 * 8)
+        }
+        tcb.SyscallCont.WaitEpoll(_, eventsVa, maxEvents, _) { va[0] = eventsVa; n = epollEventBytes(u64(maxEvents)) }
+        else { return false }
+    }
+    var needs = false
+    for k in 0..3 {
+        if uaccess.needsDemandOrCowPretouch(pm, cr3, va[k], n) {
+            askOwnerToPretouch(core, cr3, va[k], n)
+            needs = true
+        }
+    }
+    return needs
+}
+
 pub fn checkWaitMuxTask(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, t: int, now: u64, outIsRemote: mut &bool) {
     outIsRemote = false
     var isWaiting = false
@@ -6108,6 +6259,10 @@ pub fn checkWaitMuxTask(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, t: int, n
         else {}
     }
     if !isWaiting { return }
+    // A thread on a core that does not own the address space: a fork since the call began
+    // leaves the answer nowhere to go until the owner has been asked.
+    let cr3 = core.tcbPtrRo(t)[0].regs.cr3
+    if uaccess.isOthersAddressSpace(&core.pool, cr3) && waitingAnswerNeedsOwner(core, pm, t, cr3) { return }
     match core.tcbPtr(t)[0].cont {
         tcb.SyscallCont.WaitPoll(fdsVa, nfds, deadlineTick) {
             let timedOut = (deadlineTick != 0 && now >= deadlineTick)

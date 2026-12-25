@@ -375,7 +375,165 @@ static void relocated(void) {
     keeps("ip6", AF_INET6, &far6, sizeof far6, six, 5);
 }
 
-static void all_cases(void) { timeouts(); inherited(); broken(); refused(); relocated(); unanswered(); }
+/* After a fork the pages are copy-on-write. A call by a thread on a core other than the
+ * process's must still be able to put its answer into them. */
+#define COW_FDS 2048
+static struct pollfd cow_poll[COW_FDS] __attribute__((aligned(4096)));
+static union { fd_set set; char page[4096]; } cow_sets[3] __attribute__((aligned(4096)));
+static struct epoll_event cow_ev[512] __attribute__((aligned(4096)));
+static char cow_buf[24][4096] __attribute__((aligned(4096)));
+static struct iovec cow_iov[24] __attribute__((aligned(4096)));
+static union { struct msghdr m; char page[4096]; } cow_msg __attribute__((aligned(4096)));
+
+static void fork_now(void) {
+    pid_t p = fork();
+    if (p == 0) _exit(0);
+    /* (a thread of another core is told ECHILD: the child is left to be reaped at the end) */
+    if (p < 0 || (waitpid(p, NULL, 0) != p && errno != ECHILD)) printf("SETUP cow fork errno=%d\n", errno);
+}
+struct feed { int fd, pipe_to; };
+/* once the caller waits: its pages become copy-on-write, then what it waits for comes */
+static void *fork_then_feed(void *arg) {
+    int fd = (int)(long)arg;
+    usleep(100000);
+    fork_now();
+    usleep(50000);
+    if (write(fd, "0123456789abcdefghijklmn", 24) != 24) printf("SETUP cow write errno=%d\n", errno);
+    return NULL;
+}
+static void cow_fill(int fd) { if (write(fd, "0123456789abcdefghijklmn", 24) != 24) printf("SETUP cow write errno=%d\n", errno); }
+static void cow_arm(int rfd) {
+    for (int i = 0; i < COW_FDS; i++) cow_poll[i] = (struct pollfd){ rfd, POLLIN, 0 };
+    memset(cow_sets, 0, sizeof cow_sets);
+    FD_SET(rfd, &cow_sets[0].set);
+    memset(cow_ev, 0, sizeof cow_ev);
+    memset(cow_buf, 0, sizeof cow_buf);
+    for (int i = 0; i < 24; i++) cow_iov[i] = (struct iovec){ cow_buf[i], 1 };
+    cow_msg.m = (struct msghdr){ .msg_iov = cow_iov, .msg_iovlen = 24 };
+}
+
+/* `expr` must answer `want`, after a fork: at once with data there, or while it waits */
+#define COW(what, waits, wfd, rfd, want, expr) do { \
+    cow_arm(rfd); \
+    pthread_t t_; struct dog d_; \
+    if (waits) { if (pthread_create(&t_, NULL, fork_then_feed, (void *)(long)(wfd))) printf("SETUP cow thread\n"); } \
+    else { cow_fill(wfd); fork_now(); } \
+    dog_start(&d_); errno = 0; \
+    long r_ = (expr); \
+    int got_ = r_ < 0 ? -errno : (int)r_; \
+    dog_stop(&d_); \
+    if (waits) pthread_join(t_, NULL); \
+    char drain_[64]; while (recv(rfd, drain_, sizeof drain_, MSG_DONTWAIT) > 0) { } \
+    report(what, want, got_); \
+} while (0)
+
+static long some(long n, int only_some) { return only_some && n > 0 ? 1 : n; }
+/* a socket pair, so that what is left can be drained without waiting */
+static void cow_cases(int r, int w, const char *whose) {
+    char name[64];
+    int ep = epoll_create1(0);
+    struct epoll_event e = { EPOLLIN, { .fd = r } };
+    if (epoll_ctl(ep, EPOLL_CTL_ADD, r, &e)) printf("SETUP cow epoll errno=%d\n", errno);
+    for (int waits = 0; waits < 2; waits++) {
+#define N(x) (snprintf(name, sizeof name, "cow-%s-%s%s", whose, x, waits ? "-waiting" : ""), name)
+        /* (entries looked at before the data came may be left out of the count) */
+        COW(N("poll"), waits, w, r, waits ? 1 : COW_FDS, some(poll(cow_poll, COW_FDS, -1), waits));
+        COW(N("ppoll"), waits, w, r, waits ? 1 : COW_FDS, some(ppoll(cow_poll, COW_FDS, NULL, NULL), waits));
+        COW(N("select"), waits, w, r, 1, select(r + 1, &cow_sets[0].set, NULL, NULL, NULL));
+        COW(N("pselect"), waits, w, r, 1, pselect(r + 1, &cow_sets[0].set, NULL, NULL, NULL, NULL));
+        COW(N("epoll"), waits, w, r, 1, epoll_wait(ep, cow_ev, 512, -1));
+        COW(N("read"), waits, w, r, 24, read(r, cow_buf, 24));
+        COW(N("recv"), waits, w, r, 24, recv(r, cow_buf, 24, 0));
+        COW(N("readv"), waits, w, r, 24, readv(r, cow_iov, 24));
+        COW(N("recvmsg"), waits, w, r, 24, recvmsg(r, &cow_msg.m, 0));
+#undef N
+    }
+    close(ep);
+}
+/* a pipe, and a child's status, written by others than the caller */
+static void cow_others(void) {
+    char name[64];
+    static union { int status; char page[4096]; } child __attribute__((aligned(4096)));
+    for (int waits = 0; waits < 2; waits++) {
+        int p[2];
+        if (pipe(p)) printf("SETUP cow pipe errno=%d\n", errno);
+        cow_arm(p[0]);
+        pthread_t t;
+        struct dog d;
+        if (waits) { if (pthread_create(&t, NULL, fork_then_feed, (void *)(long)p[1])) printf("SETUP cow thread\n"); }
+        else { cow_fill(p[1]); fork_now(); }
+        dog_start(&d); errno = 0;
+        long r = read(p[0], cow_buf, 24);
+        int got = r < 0 ? -errno : (int)r;
+        dog_stop(&d);
+        if (waits) pthread_join(t, NULL);
+        snprintf(name, sizeof name, "cow-pipe-read%s", waits ? "-waiting" : "");
+        report(name, 24, got);
+        close(p[0]); close(p[1]);
+    }
+    if (!strcmp(side, "away")) return;     /* such a thread cannot wait for a child: ECHILD */
+    child.status = -1;
+    pid_t p = fork();
+    if (p == 0) { usleep(400000); _exit(7); }
+    pthread_t t;
+    struct dog d;
+    int sink[2];
+    if (pipe(sink)) printf("SETUP cow pipe errno=%d\n", errno);
+    if (pthread_create(&t, NULL, fork_then_feed, (void *)(long)sink[1])) printf("SETUP cow thread\n");
+    dog_start(&d); errno = 0;
+    pid_t r = waitpid(p, &child.status, 0);
+    int got = r != p ? -errno : WEXITSTATUS(child.status);
+    dog_stop(&d);
+    pthread_join(t, NULL);
+    report("cow-waitpid-waiting", 7, got);
+    close(sink[0]); close(sink[1]);
+}
+/* a signal's frame, on a stack that a fork has made copy-on-write */
+static char cow_stack[65536] __attribute__((aligned(4096)));
+static volatile int cow_signals;
+static void on_usr2(int n) { (void)n; cow_signals++; }
+static void *fork_then_signal(void *arg) {
+    usleep(100000);
+    fork_now();
+    usleep(50000);
+    pthread_kill(*(pthread_t *)arg, SIGUSR2);
+    return NULL;
+}
+static void cow_signal(void) {
+    struct sigaction sa = { .sa_handler = on_usr2, .sa_flags = SA_ONSTACK };
+    sigaction(SIGUSR2, &sa, NULL);
+    stack_t ss = { .ss_sp = cow_stack, .ss_size = sizeof cow_stack }, old;
+    memset(cow_stack, 1, sizeof cow_stack);
+    if (sigaltstack(&ss, &old)) printf("SETUP cow sigaltstack errno=%d\n", errno);
+    int p[2];
+    if (pipe(p)) printf("SETUP cow pipe errno=%d\n", errno);
+    pthread_t me = pthread_self(), t;
+    struct dog d;
+    char c;
+    cow_signals = 0;
+    if (pthread_create(&t, NULL, fork_then_signal, &me)) printf("SETUP cow thread\n");
+    dog_start(&d); errno = 0;
+    long r = read(p[0], &c, 1);
+    int got = r < 0 ? -errno : (int)r;
+    dog_stop(&d);
+    pthread_join(t, NULL);
+    report("cow-signal-interrupts", -EINTR, got);
+    report("cow-signal-handled", 1, cow_signals);
+    close(p[0]); close(p[1]);
+    sigaltstack(&old, NULL);
+}
+static int cow_first[2];    /* made by the first thread: another core's calls are sent over */
+static void cow(void) {
+    if (!strcmp(side, "away")) cow_cases(cow_first[0], cow_first[1], "theirs");
+    int p[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, p)) printf("SETUP cow pair errno=%d\n", errno);
+    cow_cases(p[0], p[1], "own");
+    close(p[0]); close(p[1]);
+    cow_others();
+    cow_signal();
+}
+
+static void all_cases(void) { timeouts(); inherited(); broken(); refused(); relocated(); unanswered(); cow(); }
 
 static void (*body)(void);
 static int main_cpu, want_same;
@@ -638,6 +796,14 @@ static void torn_down(void) {
     report("torn-down-reader-takes-nothing", 4, worst);
 }
 
+static int cow_far[2];
+static void use_far(void) {
+    char c[8] = "far";
+    for (int i = 0; i < 400; i++) {
+        if (send(cow_far[1], c, 4, 0) != 4 || recv(cow_far[0], c, 4, 0) != 4) printf("SETUP cow far round errno=%d\n", errno);
+    }
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     struct sigaction sa = { .sa_handler = on_usr1 };
@@ -645,9 +811,15 @@ int main(void) {
 
     reused();       /* first: one of its cases needs that there is no other socket */
 
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, cow_first)) printf("SETUP cow pair errno=%d\n", errno);
     make_sockets(); make_broken();
     all_cases();
     drop_sockets(); drop_broken();
+
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, cow_far)) printf("SETUP cow far errno=%d\n", errno);
+    on_other_core(use_far);
+    cow_cases(cow_far[0], cow_far[1], "far");
+    close(cow_far[0]); close(cow_far[1]);
 
     side = "away";
     make_sockets(); make_broken();

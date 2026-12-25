@@ -1921,6 +1921,24 @@ fn awaitCallerMemory(core: mut &tcb.CoreLocal, cr3: u64): bool {
     return true
 }
 
+fn pretouchForWaiting(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, va: u64, n: u64, cr3P: u64) {
+    for t in 0..core.tcbLoopEnd() {
+        match core.tcbPtrRo(t)[0].state {
+            tcb.TaskState.Free {}
+            else {
+                let cr3 = core.tcbPtrRo(t)[0].regs.cr3
+                if cr3 != 0 && arch.cr3Phys(cr3) == cr3P {
+                    if uaccess.pretouchUserWrite(mut &core.pool, pm, cr3, va, n) {
+                        flushLocalCr3(core, cr3)
+                        mm.performTlbShootdownForTask(core, t, cr3)
+                    }
+                    return
+                }
+            }
+        }
+    }
+}
+
 // Is this a request to receive on a TCP or UDP socket of this core that has nothing for it?
 // Serving it then takes nothing and touches none of the caller's memory, so it need not be
 // held: it only waits.
@@ -2137,7 +2155,14 @@ pub fn serviceProxyWaiters(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing,
             if !isStillIdle(core, entry, now) {
                 let away = entry.cr3 != 0 && entry.senderCore != core.coreId
                 if away { holdCallerMemory(core, entry.cr3) } // the check is callerStillWaits
-                done = tryRunProxyWaiter(core, txPeer, pm, entry, now)
+                var va: u64 = 0
+                var n: u64 = 0
+                if away && callerStillWaits(core, entry) && syscall_net.answerNeedsOwner(core, pm, entry.cr3,
+                       u16(entry.fdOp), entry.lenOrFlags, entry.arg1, entry.arg2, entry.arg3, mut &va, mut &n) {
+                    syscall_net.askOwnerToPretouch(core, entry.cr3, va, n)
+                } else {
+                    done = tryRunProxyWaiter(core, txPeer, pm, entry, now)
+                }
                 if away { releaseCallerMemory(core) }
             }
             if done {
@@ -3421,6 +3446,10 @@ fn handleFdProxyMmAuxOp(
             rv = mm.mmMmapPopulatedSync(core, pm, lSlot, prot, flags, cmd.cr3, feDummy, false, isFixed, isShared, usedHint, baseVa, cmd.arg2, pteFlags)
         }
     } else if cmd.fdOp == ring.FD_OP_PRETOUCH {
+        if cmd.lenOrFlags == syscall_net.PRETOUCH_NO_ANSWER {
+            pretouchForWaiting(core, pm, cmd.arg1, cmd.arg2, cmd.arg3)
+            return
+        }
         if cmd.cr3 != 0 {
             let bReq = pm.sliceMut[lexfs.LexFsReq](cmd.cr3, 1)
             let rk = bReq[0].reqKind
@@ -4173,13 +4202,21 @@ fn handleFdProxySetVip(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm:
 // down since (another thread's exit_group): nothing is then taken from a socket or written
 // for it. Otherwise its memory is held, if the request uses it, until releaseCallerMemory.
 // (Not a wrapper of handleFdProxyReq: the kernel stack has no room for another frame.)
-fn holdRequestCaller(core: mut &tcb.CoreLocal, msg: &ring.KernelMsg): bool {
+fn holdRequestCaller(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: arch.PhysMapper, msg: &ring.KernelMsg): bool {
     let cmd = msg.decodeFdProxyReq()
     if cmd.cr3 == 0 || msg.senderCore == core.coreId || core.dynArenaBase == 0 || !ring.usesCallerMemory(cmd.fdOp) { return true }
     if hasNothingToReceive(core, cmd.fdOp, int(cmd.fdOrResId), cmd.arg3, cmd.arg2, cmd.lenOrFlags) { return true }
     holdCallerMemory(core, cmd.cr3)
-    if !takenSince(core, msg.senderCore, cmd.seq) { return true }
-    if core.remoteCoreRo(int(msg.senderCore))[0].isProxySender(int(cmd.callerSlot), cmd.seq, cmd.cr3) { return true }
+    if !takenSince(core, msg.senderCore, cmd.seq) ||
+       core.remoteCoreRo(int(msg.senderCore))[0].isProxySender(int(cmd.callerSlot), cmd.seq, cmd.cr3) {
+        var va: u64 = 0
+        var n: u64 = 0
+        if !syscall_net.answerNeedsOwner(core, pm, cmd.cr3, cmd.fdOp, cmd.lenOrFlags, cmd.arg1, cmd.arg2, cmd.arg3, mut &va, mut &n) {
+            return true
+        }
+        // forked since it asked: it makes the call again, and its pages writable first
+        sendFdProxyAck(core, txPeer, msg.senderCore, cmd.seq, cmd.callerSlot, 0, ring.FD_PROXY_AUX_RETRY_MIGRATED)
+    }
     releaseCallerMemory(core)
     return false
 }
@@ -4827,17 +4864,19 @@ fn advanceRemotePollOrFinish(
         }
         let fc = syscall_net.finishPollChunk(core, pm, idx, mut &ps[0])
         if fc == 1 { continue }
-        let res = if fc < 0 { fc } else { int(ps[0].readyCount) }
+        let later = fc == syscall_net.POLL_LATER
+        let res = if fc < 0 { fc } else if later { 0 } else { int(ps[0].readyCount) }
         let pendSig = core.tcbPtrRo(idx)[0].sigPending & (~core.tcbPtrRo(idx)[0].sigMask | (u64(1) << 8))
         let isImm = ps[0].isImm != 0
         let isTmo = ps[0].timedOut != 0
-        let isDone = (res != 0) || isImm || isTmo || (pendSig != 0)
+        let isDone = !later && ((res != 0) || isImm || isTmo || (pendSig != 0))
         let isSel = ps[0].isSelect != 0
         let nfd = ps[0].nfds
         let u0 = ps[0].userVa0
         let u1 = ps[0].userVa1
         let u2 = ps[0].userVa2
-        let dl = ps[0].deadlineTick
+        // one that must not wait, but has to: its time is up at once
+        let dl = if later && isImm { nowTicks } else { ps[0].deadlineTick }
         core.pool.freeFrame(pm, bPhys)
         core.tcbPtr(idx)[0].proxyBouncePhys = u64(0)
         if isDone {
@@ -7916,7 +7955,7 @@ fn handleInboundMsg(
         ring.OP_NVME_PROXY_REQ  { handleNvmeProxyReqMsg(core, txPeer, pm, msg) }
         ring.OP_VFIO_PROXY_REQ  { handleVfioProxyReqMsg(core, txPeer, pm, msg) }
         ring.OP_FD_PROXY_REQ    {
-            if holdRequestCaller(core, &msg) {
+            if holdRequestCaller(core, txPeer, pm, &msg) {
                 handleFdProxyReq(core, txPeer, pm, msg.senderCore, &msg)
                 releaseCallerMemory(core)
             }
@@ -8506,7 +8545,7 @@ fn tryFastPollRpcAck(
     return false
 }
 
-fn maybePretouchRemoteSignalFrame(core: mut &tcb.CoreLocal, idx: int, eff: u64) {
+pub fn maybePretouchRemoteSignalFrame(core: mut &tcb.CoreLocal, idx: int, eff: u64) {
     var cr3: u64 = 0
     var lCore: byte = 0
     var lSlot: u16 = 0

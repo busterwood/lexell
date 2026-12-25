@@ -543,6 +543,13 @@ task that has been torn down is dropped. A receive on a TCP or UDP socket that
 has nothing for it touches nothing and is not held: it is held when something
 has come.
 
+**Copy-on-write after a fork.** Only the core that owns an address space can
+give it a page of its own. A thread on another core, and a core answering for
+one, ask the owner before writing: at the start of a system call, and again
+while a `poll`, `select`, `epoll_wait` or blocking socket call waits, without
+restarting its time limit. Not covered: a fork in the microseconds in which the
+answer to an already sent file or descriptor request is on its way.
+
 **A descriptor closed or given to another socket** while a call waits on it: the
 call ends in `EBADF`, from any core (the same test; Linux would go on waiting on
 the old socket).
