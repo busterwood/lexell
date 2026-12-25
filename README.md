@@ -1,11 +1,11 @@
 # Lexell
 
-Lexell is a memory-safe language that compiles in milliseconds and produces small, fast native executables. Like Rust, it rules out the memory errors behind many of the security holes in C and C++ programs, and it does so without a garbage collector. Unlike Rust, the compiler is ~4.2 MB (4.17 MB, or 4.08 MB with `--strip`, or 3.48 MB with `-Os`), rebuilds itself in ~1.25 s, and needs no lifetime annotations.
+Lexell is a memory-safe language that compiles in milliseconds and produces small, fast native executables. Like Rust, it rules out the memory errors behind many of the security holes in C and C++ programs, and it does so without a garbage collector. Unlike Rust, the compiler is ~4.8 MB (4.80 MB, or 4.69 MB with `--strip`, or 4.36 MB with `-Os`), rebuilds itself in ~1.62 s, and needs no lifetime annotations.
 
 - **Memory safe, without a garbage collector.** Every value has one owner, and the compiler checks that a borrow never outlives what it borrows, so there is no use after free and no double free. Memory is released as soon as its owner goes away: no collector, no pauses, and a small footprint (2–31 MB peak across 19 of 20 benchmarks, where the JVM takes 43 MB–2.3 GB). Reference counting is there when you ask for it (`rc T`).
 - **No nulls, no unchecked memory access.** A value that may be missing is an `Option`, and the compiler makes you handle the missing case. Indexes are bounds-checked, and integer overflow stops the program instead of wrapping silently. There is no pointer arithmetic and no `unsafe` block; the only unchecked code is a call into a C library declared `extern`, which the standard library wraps.
 - **No data races, and no shared-memory threads.** A server handles thousands of connections as cooperative tasks on one thread, written as plain sequential code, with no locks, atomics or `async`. For CPU-bound work inside a native Linux x86-64 process, **Cells** are sub-processes within a process: each has its own private heap, task scheduler and event loop, protected by hardware memory-protection keys, and they communicate only through typed, lock-free single-producer/single-consumer ring buffers and a shared Exchange Arena. For multi-core servers and stronger isolation, run separate processes that share nothing, as nginx does, so adding cores adds no locks and no contention (see [concurrency](#concurrency-the-right-tool-for-each-problem)).
-- **A quick feedback loop.** Hello world compiles in 24.8 ms, against 54.5 ms for Rust, and the nine benchmark programs in 232.4 ms, against 4.36 s (at fixed 3.8 GHz).
+- **A quick feedback loop.** Hello world compiles in 26.0 ms, against 52.4 ms for Rust, and the nine benchmark programs in 241.5 ms, against 4.48 s (at fixed 3.8 GHz).
 - **Small, fast executables.** The compiler writes Linux executables directly (with experimental Windows x64 cross-compilation via `--target win64`). Hello world is 22 KB, against Rust's 330 KB, and the generated normal (scalar) code is faster than Rust's on 17 of the 19 [benchmarks](#performance) they share (with the remaining two within 7–12%).
 - **Built for modern Linux, without legacy baggage.** Rather than targeting decades-old baselines, the native backend assumes Linux `x86-64-v3` (AVX2, BMI2, CRC32C) out of the box with built-in explicit `vector[T]` SIMD types, and the event loop uses `io_uring` natively for sockets and files with an automatic `epoll` fallback on older kernels or restricted containers.
 
@@ -21,7 +21,7 @@ I wanted the quick edit–compile–run loop I remember from Turbo Pascal, with 
 
 ## Performance
 
-Measured on an AMD Ryzen 7 8745HS running Linux 7.2 at a fixed 3.8 GHz clock (`cpu-boost off`, [PERFORMANCE.md](PERFORMANCE.md) refreshed 10 December 2026; HTTP sections updated after subsequent HTTP/1.1 and HTTP/3 optimizations). Full tables, caveats and reproduction steps are in the [performance report](PERFORMANCE.md) and [LexDB performance](lexell/docs/lexdb/performance.md).
+Measured on an AMD Ryzen 7 8745HS running Linux 7.2 at a fixed 3.8 GHz clock (`cpu-boost off`, [PERFORMANCE.md](PERFORMANCE.md) refreshed 10 December 2026; HTTP sections updated after subsequent HTTP/1.1 and HTTP/3 optimizations; compile-time, compiler binary-size, and LexDB Worker-Cells TPC-H/ClickBench sections refreshed 25 December 2026). Full tables, caveats and reproduction steps are in the [performance report](PERFORMANCE.md) and [LexDB performance](lexell/docs/lexdb/performance.md).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexell-compile-dark.svg">
@@ -37,7 +37,7 @@ Measured on an AMD Ryzen 7 8745HS running Linux 7.2 at a fixed 3.8 GHz clock (`c
 
 | Area | Headline result (fixed 3.8 GHz) | Details |
 |---|---|---|
-| Compile time | Hello world in 24.8 ms (2.2× faster than Rust); 9-program suite in 232.4 ms (18.8× faster) | [PERFORMANCE.md](PERFORMANCE.md) |
+| Compile time | Hello world in 26.0 ms (2.0× faster than Rust); 9-program suite in 241.5 ms (18.6× faster) | [PERFORMANCE.md](PERFORMANCE.md) |
 | Generated code (`-O`, scalar) | Ahead of Rust on **17 of 19** shared normal benchmarks (`alloc` 20×, `matmul` 2.8×, `interp` 1.7×, `bitpack` 1.7× faster; within 7–12% on the remaining 2); ahead of warmed-up Java on 15 of 20 (`bitpack`/`closures` 2.7×, `interp` 2.6×, `alloc` 1.7× faster) | [PERFORMANCE.md](PERFORMANCE.md) |
 | Explicit SIMD (`vector[T]`) | Up to 3.65× faster than scalar Lexell; ahead of Rust `unsafe` AVX2 on **2 of 5** (`sieve_vec`, `array_vec`) and within 0–2% on 2 more (`bitpack_vec`, `dot_vec`); ahead of Java Vector API on **3 of 5** (`bitpack_vec`, `sieve_vec`, `array_vec`, within 7% on `dot_vec`/`matmul_vec`) | [PERFORMANCE.md](PERFORMANCE.md) |
 | Peak memory | 2–31 MB across 19 of 20 benchmarks (vs. 43 MB–2.3 GB on the JVM) | [PERFORMANCE.md](PERFORMANCE.md) |
@@ -45,7 +45,7 @@ Measured on an AMD Ryzen 7 8745HS running Linux 7.2 at a fixed 3.8 GHz clock (`c
 | Pure-Lexell TLS 1.3 (PQ) | **1,355 full `X25519MLKEM768` handshakes/s (`501 µs` client CPU) — 1.10× faster than OpenSSL 4.1.1's 1,234 (`550 µs`)**; **1,590 MB/s bulk 1 GiB GET (`1.15×` curl)**; 73.0k–118.8k keep-alive HTTPS req/s (`4.40×` curl) | [PERFORMANCE.md](PERFORMANCE.md) |
 | CLI tools & parsers | Faster than Go's `regexp`, `jq`, `eza`, GNU `grep` (within 7% of `rg` at 0.56× instructions), multi-threaded GNU `sort` (**3.07× faster**), `cmark` on repo Markdown & spec examples, Python/Node JSON, and Go `encoding/xml` on XML serialization/attribute-heavy workloads | [PERFORMANCE.md](PERFORMANCE.md) |
 | 38-digit `Decimal` | Faster than .NET `Decimal` on every operation (up to 6.6×) and Java `BigDecimal` on 9 of 10 (up to 5.3×) | [PERFORMANCE.md](PERFORMANCE.md) |
-| LexDB vs. PostgreSQL 18 | **2.63–2.83× faster** than 4-core PostgreSQL on ClickBench and TPC-H warm (**1.10–2.95×** disk-cold), **43/43** ClickBench warm faster, **2.37×** JSONBench (1M) on one core warm (**6.62×** disk-cold), **1.96×** building JSON from tables (geomean; 9/10 level or ahead), **2.69–2.79×** durable updates (`pgbench`), **1.45×** 4-core OLTP reads via 3 replicas | [LEXDB.md](LEXDB.md) · [full report](lexell/docs/lexdb/performance.md) |
+| LexDB vs. PostgreSQL 18 | **1.98–2.31× faster** than 4-core PostgreSQL on TPC-H and ClickBench warm via Worker Cells (**42/43** ClickBench warm faster; **1.10–2.95×** disk-cold), **2.37×** JSONBench (1M) on one core warm (**6.62×** disk-cold), **1.96×** building JSON from tables (geomean; 9/10 level or ahead), **2.69–2.79×** durable updates (`pgbench`), **1.45×** 4-core OLTP reads via 3 replicas | [LEXDB.md](LEXDB.md) · [full report](lexell/docs/lexdb/performance.md) |
 | LexJS v3 (JavaScript engine) | **13,713** Octane 2.0 geomean (17/17: **3.87×** QuickJS, **2.44×** V8 `--jitless`); **190.7 ms** SunSpider 1.0.2 (26/26: **2.34×** QuickJS, **1.74×** V8 `--jitless`, faster than full V8 JIT on 8/26) in **44,243 LOC** / **2.1 MB** CLI | [LEXJS.md](LEXJS.md) |
 | LexWeb (web browser) | **20/20 Speedometer 3.1** (**Score 9.37**, `106.74 ms` geomean — `2.09×` of Chromium V8 `--jitless`, `1.14×` on `Perf-Dashboard`); ~9–20 MiB reading tabs, **0.00** idle CPU wakeups/s, **~20 MB** total across 5 binaries | [LEXWEB.md](LEXWEB.md) |
 | lxa coding agent | **25 MB** peak over a real DeepSeek session with 5 subagents at once; **94.5 MB** with 20 subagents each making 60 tool calls (OpenCode 2.4.4: about 410 MB idle) | [LXA.md](LXA.md) |
@@ -255,7 +255,7 @@ This also prints `24.49`. The repository includes [other command-line tools, a R
 
 ## LexDB
 
-[LexDB](LEXDB.md) is a SQL database server written in Lexell, and the largest program in the repository. One executable speaks the PostgreSQL, SQL Server and Oracle wire protocols and SQL dialects over the same tables, so `psql`, `sqlcmd`, JDBC and the other usual clients connect unchanged. It runs every session as a task on one thread, with the same no-locks design as Lexell's servers, scales reads across cores with shared-nothing replica processes, and handles both transactions and analytics in one engine.
+[LexDB](LEXDB.md) is a SQL database server written in Lexell, and the largest program in the repository (`193,503` LOC, compiling to a single `11.8 MB` native `-O` executable — `11.2 MB` stripped, `11.13 MB` `.text`). One executable speaks the PostgreSQL, SQL Server and Oracle wire protocols and SQL dialects over the same tables, so `psql`, `sqlcmd`, JDBC and the other usual clients connect unchanged. It runs every session as a task on one thread, with the same no-locks design as Lexell's servers, scales reads across cores with shared-nothing replica processes, parallelizes large analytical scans with Worker Cells, and handles both transactions and analytics in one vectorized pipeline engine.
 
 [LEXDB.md](LEXDB.md) introduces it, with its features and benchmarks against PostgreSQL 18. The [LexDB documentation](lexell/docs/lexdb/README.md) has the SQL references for all three dialects.
 

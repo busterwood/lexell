@@ -136,7 +136,7 @@ def make_compile_chart(theme_name: str) -> str:
     w, h = 840, 270
     parts = [
         text_el(22, 30, "Lexell vs Rust — Compile Time & Executable Size", size=15.5, fill=t["title"], weight="700"),
-        text_el(22, 48, "Native -O builds at fixed 3.8 GHz — lower is better · Compiler self-build: 1.25 s (4.17 MB / 4.08 MB stripped / 3.48 MB -Os)", size=11.5, fill=t["sub"]),
+        text_el(22, 48, "Native -O builds at fixed 3.8 GHz — lower is better · Compiler self-build: 1.62 s (4.80 MB / 4.69 MB stripped / 4.36 MB -Os)", size=11.5, fill=t["sub"]),
         draw_legend([("Lexell (lxlc)", t["lex"]), ("Rust 1.100.1 (cargo)", t["peer1"])], 22, 70, t),
     ]
 
@@ -145,8 +145,8 @@ def make_compile_chart(theme_name: str) -> str:
             22, 84, 388, 166,
             "Compile Time (ms, lower is better)",
             [
-                ("Hello world", 24.8, 54.5, "2.2× faster", 80.0),
-                ("9-program suite", 232.4, 4360.0, "18.8× faster", 4600.0),
+                ("Hello world", 26.0, 52.4, "2.0× faster", 80.0),
+                ("9-program suite", 241.5, 4480.0, "18.6× faster", 4700.0),
             ],
             lambda v: f"{v:,.0f} ms" if v >= 1000 else f"{v:.1f} ms",
         ),
@@ -155,7 +155,7 @@ def make_compile_chart(theme_name: str) -> str:
             "Executable Size (KB, lower is better)",
             [
                 ("Hello world", 22, 330, "15.0× smaller", 380.0),
-                ("9 programs total", 220, 551, "2.5× smaller", 620.0),
+                ("9 programs total", 228, 551, "2.4× smaller", 620.0),
             ],
             lambda v: f"{v:,.0f} KB",
         ),
@@ -198,8 +198,8 @@ def make_lexdb_olap_chart(theme_name: str) -> str:
             22, 84, 388, 278,
             "Warm Cache (seconds, lower is better)",
             [
-                ("TPC-H SF1 (22q)", 3.15, 8.93, "2.83× faster", 12.2),
-                ("ClickBench 1M (43q)", 4.36, 11.47, "2.63× faster", 12.2),
+                ("TPC-H SF1 (22q)", 4.51, 8.93, "1.98× faster", 12.2),
+                ("ClickBench 1M (43q)", 4.96, 11.47, "2.31× faster", 12.2),
                 ("35 Analytic (1M)", 3.40, 4.86, "1.64× geomean", 12.2),
                 ("JSONBench 1M (5q, 1c)", 0.84, 1.98, "2.37× faster", 12.2),
             ],
@@ -349,11 +349,11 @@ def make_lexdb_summary_chart(theme_name: str) -> str:
     w, h = 840, 458
     rows = [
         ("TPC-H SF1 (Disk-Cold, 22q)", 2.95, "13.53 s vs 39.86 s · parallel cold I/O", t["lex_cold"]),
-        ("TPC-H SF1 (Warm, 22q)", 2.83, "3.15 s vs 8.93 s · 3.24× less CPU", t["lex"]),
         ("Durable OLTP Updates (32c)", 2.79, "65.2k/s vs 23.4k/s · 0.41 ms p50", t["lex"]),
-        ("ClickBench 1M (Warm, 43q)", 2.63, "4.36 s vs 11.47 s · 43/43 faster", t["lex"]),
         ("JSONBench 1M (Warm, 5q, 1 core)", 2.37, "0.84 s vs 1.98 s · 5/5 faster · cold 6.62×", t["lex"]),
+        ("ClickBench 1M (Warm, 43q)", 2.31, "4.96 s vs 11.47 s · 42/43 faster (Cells)", t["lex"]),
         ("Bulk \\copy Load (10M rows)", 2.16, "3.53 s vs 7.64 s · 2.1 GB RSS", t["lex"]),
+        ("TPC-H SF1 (Warm, 22q)", 1.98, "4.51 s vs 8.93 s · 1.95× less CPU (Cells)", t["lex"]),
         ("JSON Output (TPC-H, 10q, 1 core)", 1.96, "0.51× geomean · 9/10 level/ahead · bulk 4.1–5.0×", t["lex"]),
         ("OLTP Selects (32c, 3 replicas)", 1.45, "470–472k/s vs 325.1k/s · 0.18 ms lag", t["lex"]),
         ("ClickBench 1M (Disk-Cold, 43q)", 1.10, "19.83 s vs 21.83 s · parallel read-ahead", t["lex_cold"]),
@@ -1257,99 +1257,158 @@ def make_lexell_xml_chart(theme_name: str) -> str:
 
 def make_lexjs_size_chart(theme_name: str) -> str:
     t = THEMES[theme_name]
-    w, h = 840, 462
+    w, h = 840, 326
     parts = [
-        text_el(22, 30, "LexJS v3 — Codebase Size vs QuickJS & V8", size=15.5, fill=t["title"], weight="700"),
-        text_el(22, 48, "Measured core source lines (excl. tests & third-party) and Octane 2.0 efficiency at fixed 3.8 GHz", size=11.5, fill=t["sub"]),
+        text_el(22, 30, "LexJS — Codebase & Binary Size", size=15.5, fill=t["title"], weight="700"),
+        text_el(22, 48, "Comparing LexJS against QuickJS, Mozilla SpiderMonkey 140, and Node.js / V8 (Linux x86-64)", size=11.5, fill=t["sub"]),
         draw_legend([
-            ("LexJS v3 (2-tier JIT)", t["lex"]),
-            ("QuickJS (no JIT)", t["peer2"]),
-            ("V8 (x64 JS-only)", t["peer1"]),
-            ("V8 (all targets + Wasm)", t["peer3"]),
+            ("LexJS", t["lex"]),
+            ("QuickJS", t["peer2"]),
+            ("SpiderMonkey 140", t["peer4"]),
+            ("V8 (Node.js)", t["peer3"]),
         ], 22, 70, t),
     ]
 
-    # Top panel: linear-scale source codebase size
-    px, py, pw, ph = 22, 84, 796, 200
+    # Left panel: Source Codebase Size (LOC)
+    px, py, pw, ph = 22, 84, 398, 224
     parts.append(f'  <rect x="{px}" y="{py}" width="{pw}" height="{ph}" rx="8" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
-    parts.append(text_el(px + 14, py + 22, "Source Codebase Size (Lines of Code — true linear scale, lower is smaller)", size=12.5, fill=t["title"], weight="700"))
+    parts.append(text_el(px + 14, py + 22, "Source Code Size (lines, lower is smaller)", size=12.0, fill=t["title"], weight="700"))
 
-    left = px + 168
-    right = px + pw - 152
+    left = px + 114
+    right = px + pw - 96
     bar_span = right - left
-    max_loc = 2_000_000.0
-    grid_top = py + 34
+    max_loc = 2_050_000.0
+    grid_top = py + 36
     grid_bot = py + 152
-    for tick, label in [(0, "0"), (500_000, "500K"), (1_000_000, "1.0M"), (1_500_000, "1.5M"), (2_000_000, "2.0M")]:
+    for tick, label in [(0, "0"), (500_000, "500K"), (1_000_000, "1M"), (1_500_000, "1.5M"), (2_000_000, "2M")]:
         tx = left + (tick / max_loc) * bar_span
         parts.append(f'  <line x1="{tx:.1f}" y1="{grid_top}" x2="{tx:.1f}" y2="{grid_bot}" stroke="{t["grid"]}" stroke-width="1"/>')
-        parts.append(text_el(tx, grid_bot + 14, label, size=10.0, fill=t["sub"], anchor="middle"))
+        parts.append(text_el(tx, grid_bot + 14, label, size=9.5, fill=t["sub"], anchor="middle"))
 
     loc_rows = [
-        ("LexJS v3 (2-tier JIT)", 44_243, 0, t["lex"], True, "44.2K LOC  (11 files · 1.0×)"),
-        ("QuickJS (no JIT)", 82_256, 133_771, t["peer2"], False, "82.3K core / 133.8K w/ intl  (1.9×–3.0×)"),
-        ("V8 (x64 JS-only)", 1_334_748, 0, t["peer1"], False, "1.33M LOC  (30.2×)"),
-        ("V8 (all src + include)", 1_936_216, 0, t["peer3"], False, "1.94M LOC  (43.8×)"),
+        ("LexJS (12 files)", 74_542, 0, t["lex"], True, "74.5K"),
+        ("QuickJS", 82_256, 133_771, t["peer2"], False, "82.3K / 134K*"),
+        ("SpiderMonkey 140", 1_213_011, 1_340_877, t["peer4"], False, "1.21M / 1.34M†"),
+        ("V8 (Node.js 26)", 1_334_748, 1_936_216, t["peer3"], False, "1.33M / 1.94M‡"),
     ]
     ry = grid_top + 6
     for rlabel, val, ext_val, col, bold, vtxt in loc_rows:
-        bh = 20.0
-        parts.append(text_el(left - 10, ry + 14, rlabel, size=11.5, fill=t["label"], weight="600" if bold else "400", anchor="end"))
+        bh = 19.0
+        parts.append(text_el(left - 8, ry + 13, rlabel, size=10.5, fill=t["label"], weight="600" if bold else "400", anchor="end"))
         if ext_val > val:
             ew = max(2.0, (ext_val / max_loc) * bar_span)
-            parts.append(f'  <rect x="{left:.1f}" y="{ry:.1f}" width="{ew:.1f}" height="{bh:.1f}" rx="3" fill="{col}" fill-opacity="0.32"/>')
+            parts.append(f'  <rect x="{left:.1f}" y="{ry:.1f}" width="{ew:.1f}" height="{bh:.1f}" rx="3" fill="{col}" fill-opacity="0.30"/>')
         bw = max(3.0, (val / max_loc) * bar_span)
         parts.append(f'  <rect x="{left:.1f}" y="{ry:.1f}" width="{bw:.1f}" height="{bh:.1f}" rx="3" fill="{col}"/>')
-        label_x = left + (max(ew if ext_val > val else 0.0, bw)) + 8
-        parts.append(text_el(label_x, ry + 14, vtxt, size=10.5, fill=t["val"] if bold else t["val_muted"], weight="700" if bold else "500"))
-        ry += 28
+        label_x = left + (max(ew if ext_val > val else 0.0, bw)) + 6
+        parts.append(text_el(label_x, ry + 13, vtxt, size=9.6, fill=t["val"] if bold else t["val_muted"], weight="700" if bold else "500"))
+        ry += 27
+    parts.append(text_el(px + 14, py + ph - 40, "*QuickJS: 82.3K core, 133.8K incl. intl.", size=9.4, fill=t["sub"]))
+    parts.append(text_el(px + 14, py + ph - 26, "†SpiderMonkey 140: C++/C/Rust excl. wasm / incl. wasm (no tests).", size=9.4, fill=t["sub"]))
+    parts.append(text_el(px + 14, py + ph - 12, "‡V8 (Node 26): x64 JS-only / all targets + Wasm.", size=9.4, fill=t["sub"]))
 
-    parts.append(text_el(
-        px + 14, py + ph - 12,
-        "For scale: V8's src/regexp/ alone (50.2K LOC) is larger than all of LexJS v3 (44.2K); src/compiler/ alone is 356.6K LOC (8.1×).",
-        size=10.5, fill=t["badge_fg"], weight="600"
-    ))
+    # Right panel: Executable Binary Size (MB)
+    bx, by, bw_p, bh_p = 432, 84, 386, 224
+    parts.append(f'  <rect x="{bx}" y="{by}" width="{bw_p}" height="{bh_p}" rx="8" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
+    parts.append(text_el(bx + 14, by + 22, "CLI Binary Size (MB, lower is smaller)", size=12.0, fill=t["title"], weight="700"))
 
-    # Bottom-left panel: Octane 2.0 score
-    # Bottom-right panel: SunSpider 1.0.2 total time (lower is better)
+    bleft = bx + 116
+    bright = bx + bw_p - 86
+    bspan = bright - bleft
+    max_mb = 155.0
+    for tick, label in [(0, "0"), (50, "50"), (100, "100"), (150, "150 MB")]:
+        tx = bleft + (tick / max_mb) * bspan
+        parts.append(f'  <line x1="{tx:.1f}" y1="{grid_top}" x2="{tx:.1f}" y2="{grid_bot}" stroke="{t["grid"]}" stroke-width="1"/>')
+        parts.append(text_el(tx, grid_bot + 14, label, size=9.5, fill=t["sub"], anchor="middle"))
+
+    bin_rows = [
+        ("QuickJS (stripped)", 2.9, 0.0, t["peer2"], False, "2.9 MB"),
+        ("LexJS (stripped)", 3.3, 0.0, t["lex"], True, "3.3 MB"),
+        ("SpiderMonkey 140", 35.0, 71.0, t["peer4"], False, "35 MB (71 MB*)"),
+        ("Node.js (V8 26)", 146.0, 0.0, t["peer3"], False, "146 MB"),
+    ]
+    ry = grid_top + 6
+    for rlabel, val, ext_val, col, bold, vtxt in bin_rows:
+        bh = 19.0
+        parts.append(text_el(bleft - 8, ry + 13, rlabel, size=10.5, fill=t["label"], weight="600" if bold else "400", anchor="end"))
+        if ext_val > val:
+            ew = max(2.0, (ext_val / max_mb) * bspan)
+            parts.append(f'  <rect x="{bleft:.1f}" y="{ry:.1f}" width="{ew:.1f}" height="{bh:.1f}" rx="3" fill="{col}" fill-opacity="0.30"/>')
+        bw = max(3.0, (val / max_mb) * bspan)
+        parts.append(f'  <rect x="{bleft:.1f}" y="{ry:.1f}" width="{bw:.1f}" height="{bh:.1f}" rx="3" fill="{col}"/>')
+        label_x = bleft + (max(ew if ext_val > val else 0.0, bw)) + 6
+        parts.append(text_el(label_x, ry + 13, vtxt, size=9.8, fill=t["val"] if bold else t["val_muted"], weight="700" if bold else "500"))
+        ry += 27
+    parts.append(text_el(bx + 14, by + bh_p - 26, "*SpiderMonkey 140: 35 MB js140 + 36 MB libmozjs-140.so.", size=9.4, fill=t["sub"]))
+    parts.append(text_el(bx + 14, by + bh_p - 12, "LexJS ships as a single self-contained executable (3.4 MB unstripped).", size=9.4, fill=t["sub"]))
+
+    return svg_wrap(w, h, "\n".join(parts), t)
+
+
+def make_lexjs_bench_chart(theme_name: str) -> str:
+    t = THEMES[theme_name]
+    w, h = 840, 286
+    parts = [
+        text_el(22, 30, "LexJS — JavaScript Benchmark Comparison", size=15.5, fill=t["title"], weight="700"),
+        text_el(22, 48, "Measured on the same Linux x86-64 machine with unmodified benchmark suites (25 Dec 2026)", size=11.5, fill=t["sub"]),
+        draw_legend([
+            ("LexJS", t["lex"]),
+            ("QuickJS", t["peer2"]),
+            ("SpiderMonkey 140", t["peer4"]),
+            ("V8 JIT (Node 26)", t["peer3"]),
+        ], 22, 70, t),
+    ]
+
     def draw_mini_panel(mx, my, mw, mh, title, rows, max_v, sub_note):
         parts.append(f'  <rect x="{mx}" y="{my}" width="{mw}" height="{mh}" rx="8" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
-        parts.append(text_el(mx + 14, my + 22, title, size=12.0, fill=t["title"], weight="700"))
-        bleft = mx + 104
-        bspan = mw - 210
-        cy = my + 38
+        parts.append(text_el(mx + 13, my + 22, title, size=11.2, fill=t["title"], weight="700"))
+        bleft = mx + 92
+        bspan = mw - 166
+        cy = my + 39
         for rname, rval, col, bold, rtxt in rows:
-            bh = 16.0
-            parts.append(text_el(bleft - 8, cy + 12, rname, size=11.0, fill=t["label"], weight="600" if bold else "400", anchor="end"))
+            bh = 19.0
+            parts.append(text_el(bleft - 7, cy + 13.5, rname, size=10.2, fill=t["label"], weight="600" if bold else "400", anchor="end"))
             bw = max(3.0, (rval / max_v) * bspan)
             parts.append(f'  <rect x="{bleft:.1f}" y="{cy:.1f}" width="{bw:.1f}" height="{bh:.1f}" rx="3" fill="{col}"/>')
-            parts.append(text_el(bleft + bw + 7, cy + 12, rtxt, size=10.5, fill=t["val"] if bold else t["val_muted"], weight="700" if bold else "500"))
-            cy += 23
-        parts.append(text_el(mx + 14, my + mh - 11, sub_note, size=10.0, fill=t["sub"]))
+            parts.append(text_el(bleft + bw + 5, cy + 13.5, rtxt, size=9.8, fill=t["val"] if bold else t["val_muted"], weight="700" if bold else "500"))
+            cy += 29
+        parts.append(text_el(mx + 13, my + mh - 12, sub_note, size=9.4, fill=t["sub"]))
 
     draw_mini_panel(
-        22, 298, 390, 148,
-        "Octane 2.0 Geomean (fixed 3.8 GHz, higher ↑)",
+        22, 84, 256, 186,
+        "Octane 2.0 Geomean (higher ↑)",
         [
-            ("LexJS v3", 13_713, t["lex"], True, "13,713  (3.9× QJS)"),
-            ("QuickJS", 3_547, t["peer2"], False, "3,547"),
-            ("V8 --jitless", 5_627, t["peer1"], False, "5,627"),
-            ("V8 full JIT", 75_040, t["peer3"], False, "75,040"),
+            ("LexJS", 37_811, t["lex"], True, "37,811"),
+            ("QuickJS", 4_689, t["peer2"], False, "4,689"),
+            ("SpiderMonkey", 49_967, t["peer4"], False, "49,967"),
+            ("V8 JIT", 95_167, t["peer3"], False, "95,167"),
         ],
-        85_000.0,
-        "Stripped CLI binary: LexJS 2.0 MB · QuickJS 2.9 MB · Node/V8 146 MB"
+        106_000.0,
+        "8.1× QJS · 76% SM · 40% V8 JIT"
     )
     draw_mini_panel(
-        428, 298, 390, 148,
-        "SunSpider 1.0.2 Total Time (fixed 3.8 GHz, lower ↓)",
+        292, 84, 256, 186,
+        "SunSpider 1.0.2 Total (lower ↓)",
         [
-            ("LexJS v3", 190.7, t["lex"], True, "190.7 ms"),
-            ("QuickJS", 447.1, t["peer2"], False, "447.1 ms"),
-            ("V8 --jitless", 331.1, t["peer1"], False, "331.1 ms"),
-            ("V8 full JIT", 151.8, t["peer3"], False, "151.8 ms"),
+            ("LexJS", 134.5, t["lex"], True, "134.5 ms"),
+            ("QuickJS", 370.0, t["peer2"], False, "370.0 ms"),
+            ("SpiderMonkey", 84.4, t["peer4"], False, "84.4 ms"),
+            ("V8 JIT", 133.0, t["peer3"], False, "133.0 ms"),
         ],
-        500.0,
-        "Total of 26 tests · LexJS 2.34× QuickJS, 1.74× V8 --jitless"
+        405.0,
+        "2.8× QJS · 1.01× V8 (17/26 wins)"
+    )
+    draw_mini_panel(
+        562, 84, 256, 186,
+        "AreWeFastYet Geomean (lower ↓)",
+        [
+            ("LexJS", 8.60, t["lex"], True, "8.60 ms"),
+            ("QuickJS", 149.11, t["peer2"], False, "149.1 ms"),
+            ("SpiderMonkey", 11.82, t["peer4"], False, "11.8 ms"),
+            ("V8 JIT", 5.27, t["peer3"], False, "5.27 ms"),
+        ],
+        166.0,
+        "1.38× faster than SM (12/14 wins)"
     )
 
     return svg_wrap(w, h, "\n".join(parts), t)
@@ -1451,6 +1510,7 @@ GENERATORS = {
     "lexdb-compression": make_lexdb_compression_chart,
     "lxa-summary": make_lxa_summary_chart,
     "lexjs-size": make_lexjs_size_chart,
+    "lexjs-bench": make_lexjs_bench_chart,
 }
 
 
