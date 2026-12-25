@@ -584,3 +584,100 @@ also at 4ce0ec6c.
   something else (41 ms round trips on a multiqueue tap, once the queue 2
   experiment made the host use it). It now interrupts core 0.
 
+
+## 9. Service recovery in LexPlex (agreed 2026-12-25)
+
+**What is wrong today.** `/deploy` commits the service to Raft and then starts it
+with one HTTP call to its node. Raft holds the route, the rules and a summary, but
+not what is needed to start the service again. So:
+
+- after a node restarts, its services stay down until someone deploys them again,
+  while every node goes on sending to them;
+- if the leader stops between the commit and the call, the service never starts;
+- nobody waits for a service's process. One that has crashed stays a zombie, and
+  its replica goes on getting its share of new connections.
+
+**What should run is in Raft.** A deploy also commits `spawn/<service>:<role>` in
+`CAT_META`: the node, the whole `SpawnReq`, and an id that no other deploy has. One
+service manager per node starts what is assigned to the node and does not run. It
+begins when the node has caught up (`waitMayServe`) and its network rules are in
+place, and looks again when the catalog changes.
+
+- `/local/spawn` and the manager go through one lock. A spawn whose id already runs
+  answers as if it had started it, so that a deploy and the manager never start the
+  same thing twice, and a new deploy of the same manifest still restarts it.
+- The image comes from the node's own LexCAS, else from any live node: the one that
+  the deploy came from may be gone. LexCAS garbage collection keeps every manifest
+  that a `spawn/` entry names.
+- **Not restarted: a service with a lease** (`partitionPolicy` 1). Its standby may
+  have been promoted, and two primaries would write. Promotion removes the old
+  primary's entry in the same proposal. A standby is restarted as a standby.
+- `/containers/stop` stops the manager until the next deploy to that node or the
+  next start of LexPlex.
+- With services that come back, there must be a way to be rid of one:
+  `lexctl remove <service>` stops it and deletes its rows. A team can remove only
+  its own.
+
+**A process that ends** is waited for within 100 ms. Exit status 0 means that it is
+finished: it is not started again. Any other end is a crash: it is started again
+after 100 ms, doubling to 30 s, and from 100 ms again once it has run for 60 s. Its
+log is kept, with a line that says how it ended.
+
+**No traffic to a replica that is down.** The node that runs it tells the leader,
+which commits `svcdown/<service>` (generation and a bit per replica). Every node
+leaves those replicas out of the VIP table. When all are down the table keeps them,
+so that a client is refused at once by the node instead of finding no route. A
+replica counts as up again when its port listens, or 5 s after it started if it
+never does (UDP services). A new generation starts with all replicas up. Gossip was
+considered: its packet has a fixed size that older nodes insist on.
+
+**Connections that a rule change forbids are closed.** After the VIP table, the
+policy rows or the external rules change, each core goes through its established TCP
+sockets in steps (at most 64 sockets per tick, only after a change) and asks the
+same function as `connect` again: for a service's outgoing connections `decide`, for
+incoming ones the policy row or `ingress_from`. What is no longer allowed gets RST
+and `ECONNRESET`. A connection whose replica merely left the table, or whose service
+has a new address or generation, is not forbidden and is left alone. System sockets
+are never closed.
+
+**Unsolicited UDP.** A service without egress rules takes a datagram from outside
+the cluster only from an address and port that it has sent to in the last 180 s, or
+that its socket is connected to. The nodes' own sockets are not affected. Services
+with rules keep their rule, and get this one as well.
+
+## 10. The same priority classes for CPU, disk and network (agreed 2026-12-25)
+
+The classes are those of the scheduler: critical system, urgent (`LatencySla`),
+interactive, background, with CPU weights 16384, 4096, 1024 and 128. In this order,
+each step measured against the one before:
+
+1. **Class ceiling and a safer default.** A running program may lower its class but
+   not raise it above the one it was deployed with. To be reproduced first:
+   `setpriority`, `ioprio_set`, `SYS_LEXELL_SET_ENCLAVE`, a native-ring request that
+   claims `LATENCY_SLA`, and uid 0 inside a tenant. A service that names no class is
+   interactive; today it gets the highest that its team's grant allows. For the user
+   docs: such services drop to interactive at their next deploy.
+2. **Network.** Four weighted classes for all traffic; a share that is not used goes
+   to whoever needs it. The class is the destination service's, but a background
+   sender stays background. Above the classes, a share for each team.
+3. **Timed pacing.** Optional link speed for a node and cap for a service, by time of
+   departure, on the TSC-deadline timer and before sealing. Without either setting
+   nothing is paced and nothing is slower.
+4. **Disk.** The same weighted shares in place of today's single limit (background
+   may not start above 24 of 32 slots).
+5. **CPU shares for each team.** In the scheduler, on its own, with speed checks
+   before and after.
+6. **One test** that loads CPU, disk and network together, with a hostile tenant
+   (everything urgent, many threads and connections) beside a well-behaved one.
+
+**Tenant protections**, since classes alone protect nobody when everyone claims to be
+urgent:
+
+- Fair share for each team first, then by class within the team. Equal unless the
+  grant gives a weight. More threads, connections or replicas earn nothing more. The
+  system has a reserved share. On each machine, not across the cluster.
+- An urgent allowance for each team (`slaDiskSlotBudgetPct` is in the grant today but
+  nothing enforces it). Urgent work beyond it counts as interactive.
+- The class ceiling and the default of step 1.
+
+The default share and allowance are set after measuring, not before.
