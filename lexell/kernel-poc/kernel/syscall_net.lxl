@@ -4911,6 +4911,31 @@ pub fn pollNetwork(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
     }
 }
 
+// Zeroes the revents of the first `count` entries: a part of the array that had nothing was
+// not written, and what was in it before must not be left once a later part has something.
+// Only what differs is written.
+fn clearRevents(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, cr3: u64, fdsVa: u64, count: int): bool {
+    var buf: [256]byte = [0; 256]
+    var base: int = 0
+    while base < count {
+        let chunk = if count - base > 32 { 32 } else { count - base }
+        let bytes = chunk * 8
+        let va    = fdsVa + u64(base * 8)
+        if !uaccess.copyFromUser(pm, cr3, va, mut &buf[0..bytes]) { return false }
+        var marked = false
+        for i in 0..chunk {
+            if buf[i * 8 + 6] != 0 || buf[i * 8 + 7] != 0 {
+                buf[i * 8 + 6] = byte(0)
+                buf[i * 8 + 7] = byte(0)
+                marked = true
+            }
+        }
+        if marked && !uaccess.copyToUser(mut &core.pool, pm, cr3, va, &buf[0..bytes]) { return false }
+        base += chunk
+    }
+    return true
+}
+
 fn tryCompletePoll(
     core: mut &tcb.CoreLocal,
     pm: arch.PhysMapper,
@@ -4935,7 +4960,7 @@ fn tryCompletePoll(
         if !uaccess.copyFromUser(pm, cr3, va, mut &buf[0..bytes]) {
             return -14 // -EFAULT
         }
-        var chunkReady = false
+        let readyBefore = readyCount
         for i in 0..chunk {
             let off = i * 8
             let fd  = ring.getI32LE(&buf, off)
@@ -4945,13 +4970,16 @@ fn tryCompletePoll(
                 rev = fdops.fdPollEvents(core, pm, idx, fd) & (reqEv | fdops.POLLERR | fdops.POLLHUP | fdops.POLLNVAL)
                 if rev != 0 {
                     readyCount += 1
-                    chunkReady = true
                 }
             }
             buf[off + 6] = byte(rev & 0xff)
             buf[off + 7] = byte((rev >> 8) & 0xff)
         }
-        if chunkReady || writeBackIfZero {
+        // with anything ready, every entry is written: what the call returns counts them
+        if readyCount > 0 || writeBackIfZero {
+            if readyBefore == 0 && baseIdx > 0 && !writeBackIfZero && !clearRevents(core, pm, cr3, fdsVa, baseIdx) {
+                return -14 // -EFAULT
+            }
             if !uaccess.copyToUser(mut &core.pool, pm, cr3, va, &buf[0..bytes]) {
                 return -14 // -EFAULT
             }
@@ -5277,19 +5305,24 @@ pub fn finishPollChunk(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, 
     let writeZero = (ps.isImm != 0) || (ps.timedOut != 0)
     if ps.isSelect == 0 {
         let chunk = int(ps.chunkLen)
-        var chunkReady = false
+        let readyBefore = ps.readyCount
         for i in 0..chunk {
             if ps.fds[i] >= 0 && ps.revents[i] != 0 {
                 ps.readyCount += 1
-                chunkReady = true
             }
         }
-        if chunkReady || writeZero {
-            let at = ps.userVa0 + u64(int(ps.baseEntry)) * 8
-            if uaccess.isOthersAddressSpace(&core.pool, cr3) && uaccess.needsDemandOrCowPretouch(pm, cr3, at, u64(chunk) * 8) {
-                askOwnerToPretouch(core, cr3, at, u64(chunk) * 8)
+        // with anything ready, every entry is written: what the call returns counts them.
+        // Those of the parts before, which had nothing, are cleared now.
+        if ps.readyCount > 0 || writeZero {
+            let clear = readyBefore == 0 && ps.baseEntry > 0 && !writeZero
+            let from = if clear { u32(0) } else { ps.baseEntry }
+            let at = ps.userVa0 + u64(from) * 8
+            let span = u64(int(ps.baseEntry) + chunk - int(from)) * 8
+            if uaccess.isOthersAddressSpace(&core.pool, cr3) && uaccess.needsDemandOrCowPretouch(pm, cr3, at, span) {
+                askOwnerToPretouch(core, cr3, at, span)
                 return POLL_LATER
             }
+            if clear && !clearRevents(core, pm, cr3, ps.userVa0, int(ps.baseEntry)) { return -14 }
             var buf: [256]byte = [0; 256]
             var sub: int = 0
             while sub < chunk {

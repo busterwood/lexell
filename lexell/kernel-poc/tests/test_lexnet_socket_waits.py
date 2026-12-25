@@ -845,6 +845,55 @@ static void torn_waiting(void) {
 static int hold_sock[2], hold_pipe[2], near_sock[2];
 static char hold_buf[512 * 1024] __attribute__((aligned(4096)));
 static struct iovec hold_iov[1024];
+/* What poll returns is the number of entries that are marked, whatever was in revents
+ * before: entries with nothing are written too, also those of a part that had none. */
+#define MARKS 600
+static struct pollfd marks[MARKS];
+static int marks_idle[2], marks_ready[2];
+static void marks_make(void) {
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, marks_idle) || socketpair(AF_UNIX, SOCK_STREAM, 0, marks_ready))
+        printf("SETUP marks pair errno=%d\n", errno);
+}
+static void *marks_feed(void *arg) {
+    (void)arg;
+    usleep(100000);
+    if (write(marks_ready[1], "x", 1) != 1) printf("SETUP marks write errno=%d\n", errno);
+    return NULL;
+}
+static void marks_poll(const char *what, int waits, long ns) {
+    for (int i = 0; i < MARKS; i++) marks[i] = (struct pollfd){ i < MARKS - 8 ? marks_idle[0] : marks_ready[0], POLLIN, 0x7fff };
+    pthread_t t;
+    if (!waits) marks_feed(NULL);
+    else if (ns < 0 && pthread_create(&t, NULL, marks_feed, NULL)) printf("SETUP marks thread\n");
+    struct dog d; dog_start(&d);
+    struct timespec limit = { 0, ns };
+    long r = ppoll(marks, MARKS, ns < 0 ? NULL : &limit, NULL);
+    dog_stop(&d);
+    if (waits && ns < 0) pthread_join(t, NULL);
+    int marked = 0;
+    for (int i = 0; i < MARKS; i++) marked += marks[i].revents != 0;
+    report(what, r < 0 ? -errno : (int)r, marked);
+    char c;
+    while (recv(marks_ready[0], &c, 1, MSG_DONTWAIT) == 1) { }
+}
+static void marks_cases(void) {
+    char name[64];
+    const char *who = cpu() == main_cpu ? "own" : "far";
+#define M(x, waits, ns) (snprintf(name, sizeof name, "poll-marks-%s-%s", who, x), marks_poll(name, waits, ns))
+    M("there", 0, -1);
+    M("waiting", 1, -1);
+    M("timed-out", 1, 50000000);
+    M("at-once", 0, 0);
+#undef M
+}
+static void poll_marks(void) {
+    marks_make();
+    main_cpu = cpu();
+    marks_cases();                   /* sockets of this core */
+    on_other_core(marks_cases);      /* and of another */
+    for (int i = 0; i < 2; i++) { close(marks_idle[i]); close(marks_ready[i]); }
+}
+
 /* A read longer than the 512 KiB that are made writable ahead of a call on another core's
  * descriptor: all of it arrives in pages that a fork made copy-on-write. */
 #define LARGE (2 * 1024 * 1024)
@@ -980,6 +1029,7 @@ int main(void) {
     side = "here";
     torn_down();
     torn_waiting();
+    poll_marks();
     large_reads();
     held_core();
 
