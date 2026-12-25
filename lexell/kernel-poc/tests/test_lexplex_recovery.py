@@ -13,6 +13,7 @@ cluster (scripts/lexplex-dev), from the host:
     deployed with; no class named is interactive;
   - a program of a service has descriptors 0, 1 and 2 and nothing else of the daemon's,
     also restarted or started by `lexctl exec`, which says when it fails;
+  - a grant's share of the link and urgent allowance reach the kernel of every node;
   - a team's users are its own: a grant that would share them with another team or with
     the system is refused."""
 from __future__ import annotations
@@ -528,6 +529,21 @@ def descriptors(c: Cluster) -> None:
         raise RuntimeError(f"{len(bad)} checks of what a service is started with failed")
 
 
+def link_shares(c: Cluster) -> None:
+    """A grant's share of the link reaches the kernel of every node."""
+    class_team(c, "wide", 20, "share: 300\nurgent_pct: 10\n")
+    told = "link shares of 1 teams given to the kernel"
+    until("every node's kernel has the share", 20, lambda: all(told in c.console(n) for n in range(3)))
+    for line, why in (("share: 0\n", "share must be 1..10000"), ("urgent_pct: 101\n", "urgent_pct must be 0..100")):
+        try:
+            class_team(c, "badly" + line[0], 21, line)
+        except RuntimeError as exc:
+            if why in str(exc):
+                continue
+            raise
+        raise RuntimeError(f"a grant with {line!r} was taken")
+
+
 def uid_ranges(c: Cluster) -> None:
     bad: list[str] = []
 
@@ -560,7 +576,7 @@ def uid_ranges(c: Cluster) -> None:
 
 # revoked_team is last: it leaves team qa revoked.
 SECTIONS = [lost_spawn_call, node_restart, crash_and_exit, down_replica, port_takeover, rollback, remove,
-            class_ceiling, descriptors, uid_ranges, revoked_team]
+            class_ceiling, descriptors, link_shares, uid_ranges, revoked_team]
 
 
 def main(only: list[str] | None = None) -> int:
