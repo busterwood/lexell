@@ -2958,7 +2958,7 @@ int main(int argc, char **argv) {
         if lp != 60:
             raise RuntimeError(f"Gate 59 Node {i} leaked frames: live_pages={lp} (expected 60)\n{full_logs[i]}")
 
-    for marker in ("GATE59_ISOLATION_PASS", "GATE59_CAS_GC_PASS", "GATE59_PROBE_PASS"):
+    for marker in ("GATE59_ISOLATION_PASS", "GATE59_CAS_GC_PASS", "GATE59_CAS_GC_PIN_PASS", "GATE59_PROBE_PASS"):
         if marker not in full_logs[0]:
             raise RuntimeError(f"Gate 59 Node 0 missing {marker}:\n{full_logs[0]}")
 
