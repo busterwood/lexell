@@ -1157,6 +1157,8 @@ pub fn tagNewSock(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, sIdx:
     }
     // For datagrams and pings a service that was given no slot must still count as one.
     if kind == net.SOCK_KIND_RAW || kind == net.SOCK_KIND_UDP { slot = netIdent(core, pm, idx).svcSlot }
+    // Who sends, until a connect, a bind or an accept says so again.
+    core.net.setSendTag(mut &core.pool, pm, sIdx, netIdent(core, pm, idx).teamId, core.tcbPtrRo(idx)[0].enclave.qosClass)
     if ns == 0 && slot == 0 { return true }
     return core.net.setSockNsAndSlot(mut &core.pool, pm, sIdx, ns, slot)
 }
@@ -1753,7 +1755,10 @@ pub fn sysBind(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: u64,
     let hasNetPriv = (core.tcbPtr(idx)[0].caps & tcb.CAP_NET_PRIV) != 0
     // A slot that does not fit the owner byte gets no SLA boost.
     let lwOwner = if idx < int(net.LW_NO_OWNER) { byte(idx) } else { net.LW_NO_OWNER }
-    return bindInet(core, pm, core.tcbPtr(idx)[0].regs.cr3, sIdx, addrVa, addrLen, &sctx, hasNetPriv, core.tcbPtr(idx)[0].enclave.qosClass, lwOwner)
+    let qos = core.tcbPtr(idx)[0].enclave.qosClass
+    let brc = bindInet(core, pm, core.tcbPtr(idx)[0].regs.cr3, sIdx, addrVa, addrLen, &sctx, hasNetPriv, qos, lwOwner)
+    if brc == 0 { core.net.setSendTag(mut &core.pool, pm, sIdx, sctx.teamId, qos) }
+    return brc
 }
 
 // The one bind of an inet socket, for a caller on this core or on another: its port
@@ -1818,7 +1823,7 @@ fn bindInet(
         let named = core.net.setSockLw(mut &core.pool, pm, sIdx, net.SockLw{
             lwEnabled: 1, lwStale: 0, lwQos: qos, ownerTcb: lwOwner,
             lwEnclaveId: 0, logicalPort: port, lwServiceId: sctx.serviceId, lwGen: sctx.serviceGen, logicalIp: sctx.virtualIp,
-            netNs: callerNs, ownerSvcSlot: sctx.svcSlot, polWord: 0, polKind: 0
+            netNs: callerNs, ownerSvcSlot: sctx.svcSlot, polWord: 0, polKind: 0, sendClass: 0, sendTeam: 0
         })
         if !named { return ~u64(11) } // -ENOMEM
         core.net.sockPtr(sIdx)[0].localIp   = u32(0)
@@ -1881,6 +1886,12 @@ fn callerNetInfo(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, outWho: mu
     outNs = taskNetNs(&s)
 }
 
+// The class of a task of another core whose socket call this core is running.
+pub fn senderClass(core: &tcb.CoreLocal, senderCore: byte, callerSlot: u16): byte {
+    if core.dynArenaBase == 0 { return wlm.QOS_INTERACTIVE }
+    return core.remoteCoreRo(int(senderCore))[0].tcbPtrRo(int(callerSlot))[0].enclave.qosClass
+}
+
 // ServiceCtx of the task on another core whose socket call (request seq, address
 // space cr3) this core is running. It was parked when it asked, but another
 // thread's exit_group can kill it at any time. None means deny: the context
@@ -1903,6 +1914,7 @@ pub fn inheritCallerNs(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: int,
             if (ns != 0 || sctx.svcSlot != 0) && !core.net.setSockNsAndSlot(mut &core.pool, pm, sIdx, ns, sctx.svcSlot) {
                 return ~u64(11) // -ENOMEM
             }
+            core.net.setSendTag(mut &core.pool, pm, sIdx, sctx.teamId, senderClass(core, senderCore, callerSlot))
             return 0
         }
         None { return ~u64(12) } // -EACCES: it cannot be told whose it is
@@ -2104,7 +2116,7 @@ fn setDstLw(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: int, dst: &netp
     return core.net.setSockLw(mut &core.pool, pm, sIdx, net.SockLw{
         lwEnabled: 1, lwStale: 0, lwQos: dst.qosClass, ownerTcb: ownerTcb,
         lwEnclaveId: u16(dst.enclaveId), logicalPort: dst.vipPort, lwServiceId: dst.serviceId, lwGen: dst.generation, logicalIp: dst.vipIp,
-        netNs: callerNs, ownerSvcSlot: ownerSvcSlot, polWord: 0, polKind: 0
+        netNs: callerNs, ownerSvcSlot: ownerSvcSlot, polWord: 0, polKind: 0, sendClass: 0, sendTeam: 0
     })
 }
 
@@ -2249,7 +2261,7 @@ fn notifyLoopbackListener(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: i
 // The one connect of an inet socket, for a caller on this core or on another: policy
 // and VIP, the route's LexWire identity, then the connection. 0: connected; 1: under
 // way, the caller parks or reports EINPROGRESS; else -errno.
-fn connectInet(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: int, who: netpol.NetIdent, callerNs: u32, want: &netpol.NetDst, lwOwner: byte): int {
+fn connectInet(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: int, who: netpol.NetIdent, callerNs: u32, want: &netpol.NetDst, lwOwner: byte, qos: byte): int {
     syncLocalIpsFromBsp(core)
     if !want.isV6 && !who.tenant && callerNs == 0 && who.svcSlot == 0 && core.net.sockLwPhys == 0 && netpol.isOpenToAll4(want.ip, want.port) {
         let dstIp = want.ip
@@ -2276,6 +2288,7 @@ fn connectInet(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: int, who: ne
     }
     if !setDstLw(core, pm, sIdx, &dst, lwOwner, callerNs, who.svcSlot) { return -12 } // -ENOMEM
     if who.tenant { core.net.setSockPolicy(pm, sIdx, net.POL_MADE, who.teamId) }
+    core.net.setSendTag(mut &core.pool, pm, sIdx, who.teamId, qos)
     let targetNs = loopbackTargetNs(&dst, callerNs)
     // An IPv6 socket speaks IPv4 to a v4-mapped address.
     let wire6 = dst.isV6 && !dst.ip6.isV4Mapped()
@@ -2507,7 +2520,7 @@ pub fn sysConnect(
     var who = netpol.NetIdent{ teamId: 0, tenant: false, svcSlot: 0 }
     var callerNs: u32 = 0
     callerNetInfo(core, pm, idx, mut &who, mut &callerNs)
-    let rc = connectInet(core, pm, sIdx, who, callerNs, &want, lwOwner)
+    let rc = connectInet(core, pm, sIdx, who, callerNs, &want, lwOwner, core.tcbPtrRo(idx)[0].enclave.qosClass)
     if rc < 0 { return Some(0 -% u64(-rc)) }
     if rc == 0 { return Some(0) }
     if (core.getFd(pm, idx, int(fd)).flags & tcb.FD_FLAG_NONBLOCK) != 0 {
@@ -3222,6 +3235,8 @@ fn tryAcceptReady(
     core.net.sockPtr(childIdx)[0].refCount = byte(1)
     inheritSockTimes(core, pm, childIdx, listenIdx)
     recordLocalSockOwner(core, childIdx, idx)
+    // What a server answers has the server's class, whatever the caller said of it.
+    core.net.setSendTag(mut &core.pool, pm, childIdx, netIdent(core, pm, idx).teamId, core.tcbPtrRo(idx)[0].enclave.qosClass)
     if core.net.isLwEnabled(pm, childIdx) {
         var lw = core.net.getSockLw(pm, childIdx)
         lw.ownerTcb = byte(idx)
@@ -7108,7 +7123,9 @@ pub fn proxySockBind(
     if ro.state != net.SOCK_UNBOUND {
         return ~u64(21) // -EINVAL
     }
-    return bindInet(core, pm, cr3, sIdx, addrVa, addrLen, &sctx, hasNetPriv, qos, net.LW_NO_OWNER)
+    let brc = bindInet(core, pm, cr3, sIdx, addrVa, addrLen, &sctx, hasNetPriv, qos, net.LW_NO_OWNER)
+    if brc == 0 { core.net.setSendTag(mut &core.pool, pm, sIdx, sctx.teamId, qos) }
+    return brc
 }
 
 pub fn proxySockListen(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: int): u64 {
@@ -7163,7 +7180,7 @@ pub fn proxySockConnect(
     if !remoteNetCaller(core, pm, senderCore, callerSlot, seq, cr3, mut &who, mut &callerNs) {
         return -13 // -EACCES
     }
-    return connectInet(core, pm, sIdx, who, callerNs, &want, net.LW_NO_OWNER)
+    return connectInet(core, pm, sIdx, who, callerNs, &want, net.LW_NO_OWNER, senderClass(core, senderCore, callerSlot))
 }
 
 pub fn proxyAcceptReady(
@@ -7172,7 +7189,8 @@ pub fn proxyAcceptReady(
     cr3: u64,
     listenIdx: int,
     addrVa: u64,
-    addrLenVa: u64
+    addrLenVa: u64,
+    qos: byte
 ): int {
     let childIdx = core.net.findReadyChild(listenIdx)
     if childIdx < 0 {
@@ -7190,6 +7208,8 @@ pub fn proxyAcceptReady(
     core.net.sockPtr(childIdx)[0].accepted = true
     core.net.sockPtr(childIdx)[0].refCount = byte(1)
     inheritSockTimes(core, pm, childIdx, listenIdx)
+    // As in an accept on this core: the server's class, which here is the caller's.
+    core.net.setSendTag(mut &core.pool, pm, childIdx, core.net.getSockLw(pm, childIdx).sendTeam, qos)
     if core.net.findReadyChild(listenIdx) < 0 { clearEpollEdgeBySock(core, pm, listenIdx, 1) }
     return int(childIdx)
 }

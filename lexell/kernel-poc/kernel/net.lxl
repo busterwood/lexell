@@ -5,6 +5,7 @@ import "./extzone"
 import "./meshring"
 import "./ring"
 import "./txq"
+import "./wlm"
 import "./virtio_net"
 import "./acpi"
 
@@ -262,11 +263,31 @@ pub type SockLw = extern value record {
     pub netNs: u32          // 0 = system/host; non-zero = private loopback namespace for SVC_ISO_NET
     pub ownerSvcSlot: u16   // reserved for S5 dense service slot
     pub polWord: u16        // POL_MADE: the owner's team; POL_FROM_NODE: the caller's slot word
-    pub polKind: u32        // which of netrecheck's questions fits the connection; 0: neither
+    pub polKind: byte       // which of netrecheck's questions fits the connection; 0: neither
+    pub sendClass: byte     // the class of who sends, plus 1; 0: an interactive task's
+    pub sendTeam: u16       // the team that sends; 0: the system and operator services
 }
 
-pub const POL_MADE: u32      = 1   // by a tenant's connect
-pub const POL_FROM_NODE: u32 = 2   // accepted from a service on another node
+pub const POL_MADE: byte      = 1   // by a tenant's connect
+pub const POL_FROM_NODE: byte = 2   // accepted from a service on another node
+
+// Whose traffic a socket's is, and in which class (kernel/txq.lxl).
+pub type SendTag = value record {
+    pub team: u16
+    pub cls: int
+}
+
+// A route gives its class to who calls it, unless the caller is in the background. Who
+// answers has its own. A team is never in the critical class.
+fn sendTagOf(lw: &SockLw): SendTag {
+    let own = if lw.sendClass == 0 { int(wlm.QOS_INTERACTIVE) } else { int(lw.sendClass) - 1 }
+    var c = own
+    if own != int(wlm.QOS_BATCH_BG) && lw.lwEnabled != 0 && lw.polKind != POL_FROM_NODE {
+        c = if lw.lwQos > wlm.QOS_BATCH_BG { int(wlm.QOS_BATCH_BG) } else { int(lw.lwQos) }
+    }
+    if c == int(wlm.QOS_CRITICAL_SYS) && lw.sendTeam != 0 { c = int(wlm.QOS_LATENCY_SLA) }
+    return SendTag{team: lw.sendTeam, cls: c}
+}
 
 pub type TcpSocket = value record {
     pub state: byte
@@ -1904,7 +1925,7 @@ pub fn (net: mut &CoreNet) allocSocketWithKind(
     net.sockPtr(i)[0].sockKind = kind
     net.sockPtr(i)[0].refCount = byte(1)
     net.sockPtr(i)[0].ackTick  = g
-    if kind == SOCK_KIND_TCP { net.initTxq(pool, pm) }
+    if kind == SOCK_KIND_TCP || kind == SOCK_KIND_UDP || kind == SOCK_KIND_RAW { net.initTxq(pool, pm) }
     if kind == SOCK_KIND_UNIX {
         net.sockPtr(i)[0].setUnixPeerCred(0, 0, 0)
         net.sockPtr(i)[0].setUnixOwner(0, 0, 0)
@@ -2048,10 +2069,7 @@ fn (net: mut &CoreNet) freeSocketSlot(
     if net.sockPtrRo(sockIdx)[0].state != SOCK_FREE && net.activeCount > 0 {
         net.activeCount -= 1
     }
-    if net.activeCount == 0 && net.txqPhys != 0 {
-        pool.freeOrder(pm, net.txqPhys, txq.ORDER)
-        net.txqPhys = 0
-    }
+    net.txForget(pool, pm, sockIdx)
     if net.activeCount == 0 { net.freeSockTimes(pool, pm) }
     clearSocket(mut &net.sockPtr(sockIdx)[0])
     if net.freeTail != SOCK_NONE {
@@ -2075,7 +2093,8 @@ fn (net: mut &CoreNet) freeSocketSlot(
 pub fn emptyLw(): SockLw {
     return SockLw{
         lwEnabled: 0, lwStale: 0, lwQos: 0, ownerTcb: 0, lwEnclaveId: 0, logicalPort: 0,
-        lwServiceId: 0, lwGen: 0, logicalIp: 0, netNs: 0, ownerSvcSlot: 0, polWord: 0, polKind: 0
+        lwServiceId: 0, lwGen: 0, logicalIp: 0, netNs: 0, ownerSvcSlot: 0, polWord: 0, polKind: 0,
+        sendClass: 0, sendTeam: 0
     }
 }
 
@@ -2193,11 +2212,43 @@ pub fn (net: &CoreNet) clearSockLwProto(pm: arch.PhysMapper, sIdx: int) {
     sl[sIdx & 127] = SockLw{
         lwEnabled: 0, lwStale: 0, lwQos: 0, ownerTcb: 0, lwEnclaveId: 0, logicalPort: 0,
         lwServiceId: 0, lwGen: 0, logicalIp: 0, netNs: cur.netNs, ownerSvcSlot: cur.ownerSvcSlot,
-        polWord: 0, polKind: 0
+        polWord: 0, polKind: 0, sendClass: cur.sendClass, sendTeam: cur.sendTeam
     }
 }
 
-pub fn (net: &CoreNet) setSockPolicy(pm: arch.PhysMapper, sIdx: int, kind: u32, word: u16) {
+// Who sends on a socket from now on, and in which class. A system task's socket of the
+// default class needs no entry, and makes none.
+pub fn (net: mut &CoreNet) setSendTag(pool: mut &pmm.FramePool, pm: arch.PhysMapper, sIdx: int, team: u16, qos: byte) {
+    let plain = team == 0 && qos == wlm.QOS_INTERACTIVE
+    if sIdx < 0 || sIdx >= net.sockLoopEnd() || (sIdx >> 7) >= 512 { return }
+    let ch = sIdx >> 7
+    if net.sockLwPhys == 0 {
+        if plain { return }
+        match pool.allocZeroed(pm) {
+            Some(p) { net.sockLwPhys = p }
+            None    { return }
+        }
+    }
+    let dir = pm.sliceMut[u64](net.sockLwPhys, 512)
+    if dir[ch] == 0 {
+        if plain { return }
+        match pool.allocZeroed(pm) {
+            Some(p) { dir[ch] = p }
+            None    { return }
+        }
+    }
+    let sl = pm.sliceMut[SockLw](dir[ch], SOCK_LW_PER_CHUNK)
+    sl[sIdx & 127].sendTeam = team
+    sl[sIdx & 127].sendClass = (if qos > wlm.QOS_BATCH_BG { wlm.QOS_BATCH_BG } else { qos }) + byte(1)
+}
+
+// A connection that a listener gets is the server's.
+fn (net: mut &CoreNet) inheritSendTag(pool: mut &pmm.FramePool, pm: arch.PhysMapper, listenIdx: int, childIdx: int) {
+    let lw = net.getSockLw(pm, listenIdx)
+    if lw.sendClass != 0 { net.setSendTag(pool, pm, childIdx, lw.sendTeam, lw.sendClass - byte(1)) }
+}
+
+pub fn (net: &CoreNet) setSockPolicy(pm: arch.PhysMapper, sIdx: int, kind: byte, word: u16) {
     var lw = net.getSockLw(pm, sIdx)
     if net.sockLwPhys == 0 || sIdx < 0 || sIdx >= net.sockLoopEnd() { return }
     let dir = pm.sliceMut[u64](net.sockLwPhys, 512)
@@ -3179,6 +3230,7 @@ fn (net: mut &CoreNet) txTcpPayload6(
     } else {
         virtio_net.submitTxBuf(mut &net.dev, pm, bufPhys, totalEth)
     }
+    if sentOk { net.txCharge(pm, sockIdx, totalEth, false) }
     if sentOk && (flags & TCP_ACK) != 0 { net.sockPtr(sockIdx)[0].ackPending = false }
     return sentOk
 }
@@ -3250,6 +3302,7 @@ fn (net: mut &CoreNet) txTcpPayload4(
         putU16BE(pkt, tcpOff + 16, finishChecksum(psum))
     }
     let sentOk = net.submitEthTx(pm, bufPhys, totalEth)
+    if sentOk { net.txCharge(pm, sockIdx, totalEth, net.isSealedPeer(sockIdx)) }
     if sentOk && (flags & TCP_ACK) != 0 { net.sockPtr(sockIdx)[0].ackPending = false }
     return sentOk
 }
@@ -3342,6 +3395,11 @@ fn (net: mut &CoreNet) buildScatter6Hdr(
     return hdrLen
 }
 
+// What a segment that the card cuts into packets of `mss` puts on the wire.
+fn tsoBytes(payloadLen: int, hdrLen: int, mss: int): int {
+    return payloadLen + hdrLen * (if mss == 0 { 1 } else { (payloadLen + mss - 1) / mss })
+}
+
 fn (net: mut &CoreNet) sendTcpZeroCopyScatter6(
     pm: arch.PhysMapper,
     sockIdx: int,
@@ -3359,6 +3417,7 @@ fn (net: mut &CoreNet) sendTcpZeroCopyScatter6(
         virtio_net.VIRTIO_NET_HDR_F_NEEDS_CSUM, gsoType, u16(hdrLen), gsoSize, 54, 16
     )
     if sentOk {
+        net.txCharge(pm, sockIdx, tsoBytes(payloadLen, hdrLen, int(gsoSize)), false)
         net.sockPtr(sockIdx)[0].ackPending = false
     }
     return sentOk
@@ -3408,6 +3467,7 @@ fn (net: mut &CoreNet) sendTcpZeroCopyScatter4(
         virtio_net.VIRTIO_NET_HDR_F_NEEDS_CSUM, gsoType, u16(hdrLen), gsoSize, 34, 16
     )
     if sentOk {
+        net.txCharge(pm, sockIdx, tsoBytes(payloadLen, hdrLen, int(gsoSize)), false)
         net.sockPtr(sockIdx)[0].ackPending = false
     }
     return sentOk
@@ -3497,11 +3557,47 @@ pub fn (net: mut &CoreNet) tcpSendZeroCopyPhys(
 // The state is there while there are sockets and a card or a bridge. Without it, data
 // that finds no room waits for its persist timer.
 fn (net: mut &CoreNet) initTxq(pool: mut &pmm.FramePool, pm: arch.PhysMapper) {
-    if net.txqPhys == 0 && (net.dev.ready || net.bridge.active) {
-        net.txqPhys = match pool.allocOrderZeroed(pm, txq.ORDER) { Some(p) { p } None { 0 } }
-        // No urgent data yet: not "at tick 0", which the first second would count as recent.
-        if net.txqPhys != 0 { pm.sliceMut[txq.State](net.txqPhys, 1)[0].urgentAt = net.tick -% URGENT_RECENT }
+    if net.dev.ready || net.bridge.active { net.makeTxq(pool, pm) }
+}
+
+fn (net: mut &CoreNet) makeTxq(pool: mut &pmm.FramePool, pm: arch.PhysMapper) {
+    if net.txqPhys != 0 && !net.hasTxq(pm) {
+        // Left by the kernel before a live upgrade, which had another layout.
+        pool.freeOrder(pm, net.txqPhys, 2)
+        net.txqPhys = 0
     }
+    if net.txqPhys != 0 { return }
+    net.txqPhys = match pool.allocOrderZeroed(pm, txq.ORDER) { Some(p) { p } None { 0 } }
+    if net.txqPhys == 0 { return }
+    let st = pm.sliceMut[txq.State](net.txqPhys, 1)
+    st[0].start(net.tick)
+    // No urgent data yet: not "at tick 0", which the first second would count as recent.
+    st[0].urgentAt = net.tick -% URGENT_RECENT
+}
+
+// A socket's slot is about to be free: its next owner must wait in no queue. The state
+// stays once it holds what the grants say.
+fn (net: mut &CoreNet) txForget(pool: mut &pmm.FramePool, pm: arch.PhysMapper, sockIdx: int) {
+    if !net.hasTxq(pm) { return }
+    let st = pm.sliceMut[txq.State](net.txqPhys, 1)
+    st[0].unlink(sockIdx)
+    if net.activeCount == 0 && st[0].cfgN == 0 {
+        pool.freeOrder(pm, net.txqPhys, txq.ORDER)
+        net.txqPhys = 0
+    }
+}
+
+fn (net: &CoreNet) hasTxq(pm: arch.PhysMapper): bool {
+    return net.txqPhys != 0 && pm.sliceMut[u64](net.txqPhys, 1)[0] == txq.MAGIC
+}
+
+// What the grants say of the teams' shares and urgent allowances (vippub.lxl).
+pub fn (net: mut &CoreNet) setTeamShares(pool: mut &pmm.FramePool, pm: arch.PhysMapper, cfg: &[txq.Cfg]): bool {
+    if len(cfg) == 0 && !net.hasTxq(pm) { return true }      // nothing to forget
+    net.makeTxq(pool, pm)
+    if net.txqPhys == 0 { return false }
+    pm.sliceMut[txq.State](net.txqPhys, 1)[0].setTeams(cfg)
+    return true
 }
 
 // Where the next frame goes in the card's ring, or in the bridge's.
@@ -3511,20 +3607,19 @@ fn (net: &CoreNet) txTail(pm: arch.PhysMapper): u32 {
 }
 
 // Room for one more data segment in the card's ring, or for a sealed connection in the
-// ring to the sealing process. Urgent data may use the whole ring. While there is some,
-// other data may only use a part of it, so that an urgent frame never has much ahead of
-// it; and it keeps a little, so that it moves however much is urgent.
+// ring to the sealing process. Urgent data within its team's allowance may use the whole
+// ring. While there is some, other data may only use a part of it, so that an urgent
+// frame never has much ahead of it; and it keeps a little, so that it moves however much
+// is urgent.
 fn (net: mut &CoreNet) txRoom(pm: arch.PhysMapper, urgent: bool, sealed: bool): bool {
     var free = net.freeEthTxSlots(pm)
     if free <= 0 { return false }
     if sealed { free = int(meshring.SLOTS) - int(net.mesh.outTail -% net.mesh.outSent) }
     if free <= virtio_net.TX_SYN_SLOTS { return false }
-    if net.txqPhys == 0 { return true }
+    if !net.hasTxq(pm) { return true }
     let st = pm.sliceMut[txq.State](net.txqPhys, 1)
-    let others = st[0].held[txq.OTHER + (if sealed { txq.SEALED } else { 0 })].n
-    // Those who already wait go first: an acknowledgement must not take their room.
-    if !urgent && others != 0 && !st[0].serving { return false }
-    if urgent && others == 0 { return true }
+    let r = if sealed { 1 } else { 0 }
+    if urgent && st[0].queued[r] == st[0].urgQ[r] { return true }
     let cap = if sealed { int(meshring.SLOTS) } else if net.bridge.active { int(net.bridge.ringMask) + 1 } else { virtio_net.TX_SLOT_COUNT }
     let mask: u32 = if sealed || net.bridge.active { 0xffff_ffff } else { 0xffff }
     let tail = if sealed { net.mesh.outTail } else { net.txTail(pm) }
@@ -3535,57 +3630,102 @@ fn (net: mut &CoreNet) txRoom(pm: arch.PhysMapper, urgent: bool, sealed: bool): 
     return alone || gate.room(cap / 4, tail, queued, mask)
 }
 
-fn (net: mut &CoreNet) isUrgent(pm: arch.PhysMapper, sockIdx: int): bool {
-    return net.isLwEnabled(pm, sockIdx) && net.getSockLw(pm, sockIdx).lwQos == LW_URGENT
-}
-
 // May this socket send one more data segment? If not, it is noted to be served later.
+// With room and nobody waiting it may, whatever it has sent before.
 fn (net: mut &CoreNet) txAdmit(pm: arch.PhysMapper, sockIdx: int): bool {
     let sealed = net.isSealedPeer(sockIdx)
-    let urgent = net.isUrgent(pm, sockIdx)
-    if !net.txRoom(pm, urgent, sealed) {
-        net.holdBack(pm, sockIdx, urgent, sealed)
+    if !net.hasTxq(pm) { return net.txRoom(pm, false, sealed) }
+    let tag = sendTagOf(&net.getSockLw(pm, sockIdx))
+    let st = pm.sliceMut[txq.State](net.txqPhys, 1)
+    let r = if sealed { 1 } else { 0 }
+    let t = st[0].slotOf(tag.team, net.tick)
+    let turn = st[0].serving && int(st[0].turnSock) == sockIdx
+    let urgent = tag.cls <= 1 && st[0].within(t, r, net.tick)
+    var go = false
+    if turn {
+        // A turn by the allowance ends with the allowance, not with the turn's bytes.
+        go = st[0].turnLeft > 0 && (urgent || !st[0].turnUrgent) && net.txRoom(pm, st[0].turnUrgent, sealed)
+    } else if urgent {
+        go = st[0].urgentFlow(r, net.tick) < 0 && net.txRoom(pm, true, sealed)
+    } else {
+        go = st[0].queued[r] == 0 && net.txRoom(pm, false, sealed)
+    }
+    if !go {
+        st[0].push(t, r, tag.cls, sockIdx, turn && st[0].turnLeft == txq.QUANTUM)
         return false
     }
-    if net.txqPhys != 0 {
-        let st = pm.sliceMut[txq.State](net.txqPhys, 1)
-        if urgent {
-            st[0].urgentAt = net.tick
-        } else if sealed {
-            st[0].seal.note(net.mesh.outTail)
-        } else {
-            st[0].card.note(net.txTail(pm))
-        }
+    if urgent {
+        st[0].urgentAt = net.tick
+    } else if sealed {
+        st[0].seal.note(net.mesh.outTail)
+    } else {
+        st[0].card.note(net.txTail(pm))
     }
     return true
 }
 
-fn (net: &CoreNet) holdBack(pm: arch.PhysMapper, sockIdx: int, urgent: bool, sealed: bool) {
-    if net.txqPhys == 0 { return }
-    let st = pm.sliceMut[txq.State](net.txqPhys, 1)
-    let c = (if urgent { txq.URGENT } else { txq.OTHER }) + (if sealed { txq.SEALED } else { 0 })
-    st[0].held[c].add(sockIdx)
+// Team and class of a socket's sender, as team * 4 + class.
+fn (net: &CoreNet) sendWho(pm: arch.PhysMapper, sockIdx: int): int {
+    let tag = sendTagOf(&net.getSockLw(pm, sockIdx))
+    return int(tag.team) * 4 + tag.cls
 }
 
-// Sends what found no room before, urgent sockets first, each in its turn.
+// A frame of a socket has gone to the card or to the sealing process: whatever it is,
+// data, again or not, or an acknowledgement, its team has sent it.
+fn (net: mut &CoreNet) txCharge(pm: arch.PhysMapper, sockIdx: int, bytes: int, sealed: bool) {
+    if !net.hasTxq(pm) { return }
+    let who = net.sendWho(pm, sockIdx)
+    let st = pm.sliceMut[txq.State](net.txqPhys, 1)
+    let t = st[0].slotOf(u16(who >> 2), net.tick)
+    st[0].charge(t, if sealed { 1 } else { 0 }, who & 3, u64(bytes), net.tick)
+    if st[0].serving && int(st[0].turnSock) == sockIdx { st[0].turnLeft -= bytes }
+}
+
+// Would a datagram to this address go to the sealing process?
+fn (net: &CoreNet) sealsTo(dstIp: u32, dstPort: u16): bool {
+    return net.mesh.nodeCount != 0 && !meshExempt(dstPort) && net.mesh.isNode(dstIp)
+}
+
+// A datagram of a flow that is ahead of one that waits finds no room, as on a full ring.
+fn (net: mut &CoreNet) txDgramAdmit(pm: arch.PhysMapper, sockIdx: int, sealed: bool): bool {
+    if !net.hasTxq(pm) { return true }
+    let tag = sendTagOf(&net.getSockLw(pm, sockIdx))
+    let st = pm.sliceMut[txq.State](net.txqPhys, 1)
+    let t = st[0].slotOf(tag.team, net.tick)
+    return st[0].dgramMayGo(t, if sealed { 1 } else { 0 }, tag.cls, net.tick)
+}
+
+// What became of a datagram of `bytes` on the wire: sent, or no room (-EIO).
+fn (net: mut &CoreNet) txDgramDone(pm: arch.PhysMapper, sockIdx: int, sealed: bool, rc: i32, bytes: int) {
+    if rc >= 0 {
+        net.txCharge(pm, sockIdx, bytes, sealed)
+    } else if rc == -5 && net.hasTxq(pm) {
+        let tag = sendTagOf(&net.getSockLw(pm, sockIdx))
+        let st = pm.sliceMut[txq.State](net.txqPhys, 1)
+        let t = st[0].slotOf(tag.team, net.tick)
+        st[0].dgramRefused(t, if sealed { 1 } else { 0 }, net.tick)
+    }
+}
+
+// Sends what found no room before.
 pub fn (net: mut &CoreNet) flushHeld(pm: arch.PhysMapper) {
-    if net.txqPhys == 0 { return }
+    if !net.hasTxq(pm) { return }
     let st = pm.sliceMut[txq.State](net.txqPhys, 1)
-    if st[0].held[0].n == 0 && st[0].held[1].n == 0 && st[0].held[2].n == 0 && st[0].held[3].n == 0 { return }
-    st[0].serving = true
-    net.flushClass(pm, txq.URGENT)
-    net.flushClass(pm, txq.URGENT + txq.SEALED)
-    net.flushClass(pm, txq.OTHER)
-    net.flushClass(pm, txq.OTHER + txq.SEALED)
-    st[0].serving = false
+    if st[0].queued[0] == 0 && st[0].queued[1] == 0 { return }
+    net.flushRing(pm, 0)
+    net.flushRing(pm, 1)
 }
 
-fn (net: mut &CoreNet) flushClass(pm: arch.PhysMapper, c: int) {
+// Urgent data within its team's allowance first, then by share; one socket at a time,
+// for a turn of at most txq.QUANTUM bytes.
+fn (net: mut &CoreNet) flushRing(pm: arch.PhysMapper, r: int) {
     let st = pm.sliceMut[txq.State](net.txqPhys, 1)
-    var turns = st[0].held[c].n
-    while turns != 0 {
-        turns -= u32(1)
-        let s = st[0].held[c].take()
+    while st[0].queued[r] != 0 {
+        var flow = st[0].urgentFlow(r, net.tick)
+        let urgent = flow >= 0
+        if !urgent { flow = st[0].fairFlow(r, net.tick) }
+        if flow < 0 || !net.txRoom(pm, urgent, r == 1) { return }
+        let s = st[0].take(flow, urgent)
         if s < 0 { return }
         if s >= net.sockLoopEnd() { continue }
         // The persist timer armed while it waited is not the age of what is sent now.
@@ -3595,21 +3735,23 @@ fn (net: mut &CoreNet) flushClass(pm: arch.PhysMapper, c: int) {
             idle = so[0].sndNxt == so[0].sndUna && so[0].peerWnd != 0 && so[0].sockKind == SOCK_KIND_TCP
         }
         if idle { net.sockPtr(s)[0].txTimerActive = false }
+        st[0].turnSock = u16(s)
+        st[0].turnLeft = txq.QUANTUM
+        st[0].turnUrgent = urgent
+        st[0].serving = true
         net.txDrain(pm, s)
-        if st[0].held[c].has(s) { return }   // no room
+        st[0].serving = false
+        if st[0].waitsIn(s) >= 0 && st[0].turnLeft == txq.QUANTUM { return }   // no room
     }
 }
 
 // For the idle loop: the card signals no room, so it has to be looked at.
 pub fn (net: mut &CoreNet) heldCanGo(pm: arch.PhysMapper): bool {
-    if net.txqPhys == 0 || !net.dev.ready || net.bridge.active { return false }
+    if !net.dev.ready || net.bridge.active || !net.hasTxq(pm) { return false }
     let st = pm.sliceMut[txq.State](net.txqPhys, 1)
-    for c in 0..4 {
-        if st[0].held[c].n == 0 { continue }
-        st[0].serving = true
-        let room = net.txRoom(pm, (c & 1) == txq.URGENT, c >= txq.SEALED)
-        st[0].serving = false
-        if room { return true }
+    for r in 0..2 {
+        if st[0].queued[r] == 0 { continue }
+        if net.txRoom(pm, st[0].urgentFlow(r, net.tick) >= 0, r == 1) { return true }
     }
     return false
 }
@@ -5158,7 +5300,18 @@ pub fn (net: mut &CoreNet) udpSendToNs(
         }
     }
     net.noteUdpPeer(pool, pm, sockIdx, ipv6FromV4(dstIp), dstPort)
-    return net.udpSendPacketExt(pm, data, &dstMac, srcPort, dstIp, dstPort)
+    return net.udpSendShared(pm, sockIdx, data, &dstMac, srcPort, dstIp, dstPort)
+}
+
+// A service's datagrams count like the rest of what it sends. Apart, for the stack.
+fn (net: mut &CoreNet) udpSendShared(
+    pm: arch.PhysMapper, sockIdx: int, data: &[byte], dstMac: &[byte], srcPort: u16, dstIp: u32, dstPort: u16
+): i32 {
+    let sealed = net.sealsTo(dstIp, dstPort)
+    if !net.txDgramAdmit(pm, sockIdx, sealed) { return -5 } // -EIO, as on a full ring
+    let rc = net.udpSendPacketExt(pm, data, dstMac, srcPort, dstIp, dstPort)
+    net.txDgramDone(pm, sockIdx, sealed, rc, 42 + len(data))
+    return rc
 }
 
 pub fn (net: mut &CoreNet) udpRecvFrom(
@@ -5343,7 +5496,10 @@ pub fn (net: mut &CoreNet) udpSendTo6Ns(
         if !net.lookupNdp(hop6, mut &dstMac) { return -11 }
     }
     net.noteUdpPeer(pool, pm, sockIdx, dstIp6, dstPort)
-    return net.udpSendPacketExt6(pm, data, &dstMac, srcIp6, srcPort, dstIp6, dstPort, hopLim)
+    if !net.txDgramAdmit(pm, sockIdx, false) { return -5 } // -EIO, as on a full ring
+    let rc = net.udpSendPacketExt6(pm, data, &dstMac, srcIp6, srcPort, dstIp6, dstPort, hopLim)
+    net.txDgramDone(pm, sockIdx, false, rc, 62 + len(data))
+    return rc
 }
 
 pub fn (net: mut &CoreNet) udpRecvFrom6(
@@ -5828,6 +5984,7 @@ fn (net: mut &CoreNet) initWanExtForSyn(pool: mut &pmm.FramePool, pm: arch.PhysM
 }
 
 fn (net: mut &CoreNet) inheritListenBufOrders(pool: mut &pmm.FramePool, pm: arch.PhysMapper, listenIdx: int, childIdx: int) {
+    net.inheritSendTag(pool, pm, listenIdx, childIdx)     // here for every child's sake
     if !net.hasSockExt(listenIdx) { return }
     let lRxOrd = net.sockExtPtrRo(listenIdx)[0].rxBufOrder
     let lTxOrd = net.sockExtPtrRo(listenIdx)[0].txBufOrder
@@ -8928,7 +9085,10 @@ pub fn (net: mut &CoreNet) rawSendTo4(
         }
         if !net.lookupArp(hop, mut &dstMac) { return -11 }
     }
-    return net.rawSendIcmp4Ext(pm, data, &dstMac, dstIp, isDgram, echoId)
+    if !net.txDgramAdmit(pm, sockIdx, false) { return -5 }
+    let rc = net.rawSendIcmp4Ext(pm, data, &dstMac, dstIp, isDgram, echoId)
+    net.txDgramDone(pm, sockIdx, false, rc, 34 + len(data))
+    return rc
 }
 
 fn (net: mut &CoreNet) rawSendTo6Loopback(
@@ -9041,7 +9201,10 @@ pub fn (net: mut &CoreNet) rawSendTo6(
         }
         if !net.lookupNdp(hop6, mut &dstMac) { return -11 }
     }
-    return net.rawSendIcmp6Ext(pm, data, &dstMac, srcIp6, dstIp6, hopLim, isDgram, echoId)
+    if !net.txDgramAdmit(pm, sockIdx, false) { return -5 }
+    let rc = net.rawSendIcmp6Ext(pm, data, &dstMac, srcIp6, dstIp6, hopLim, isDgram, echoId)
+    net.txDgramDone(pm, sockIdx, false, rc, 54 + len(data))
+    return rc
 }
 
 pub fn (net: mut &CoreNet) rawRecvPacket(

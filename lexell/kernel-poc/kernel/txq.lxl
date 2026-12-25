@@ -1,15 +1,34 @@
 // kernel/txq.lxl -- who sends next when a transmit ring has no room (docs/LEXNET_PLAN.md,
-// Phase 3). Two rules. A socket whose data found no room is noted, and served when there
-// is, urgent ones first: without that it waits for its persist timer, 40 ms and then
-// twice as long each time. And while there is urgent data, the rest may only have so much
-// waiting in the ring, so that an urgent frame never has much ahead of it.
-pub const WORDS: int = 256            // one bit a socket, net.MAX_SOCKETS_LIMIT of them
-pub const ORDER: int = 2              // pages for a State
-// The sets of waiting sockets: urgent or not, plus SEALED if the frames go to the
-// sealing process, which has a ring of its own.
-pub const URGENT: int = 0
-pub const OTHER: int  = 1
-pub const SEALED: int = 2
+// sections 8 and 10).
+//
+// A flow is a team and a class, for each of two rings: the card's (or the bridge's), and
+// the one to the sealing process. The sockets of a flow that found no room wait in its
+// queue and are served in turn. Among teams, the one that has sent least for its weight
+// goes first; within a team the same among its classes, weighted as the scheduler weighs
+// them. A team's urgent data goes before other teams' data while it is within the team's
+// allowance, and beyond that counts as interactive, in the team's own share.
+//
+// Only core 0 sends to the card, so nothing here is locked.
+//
+// Virtual times count bytes over weight. They wrap, so only their differences are looked
+// at, and a flow that comes back after silence is brought to the present: it has earned
+// nothing by being silent.
+
+pub const TEAMS: int = 64             // teams at a time; slot 0 is the system's
+pub const SOCKS: int = 16384          // net.MAX_SOCKETS_LIMIT
+pub const ORDER: int = 5              // pages for a State
+pub const MAGIC: u64 = 0x5458_5132_7374_6174  // a State of this layout, see net.hasTxq
+pub const CFG_MAX: int = 64           // teams whose grant gives a share or an allowance
+
+pub const SYSTEM_SHARE: u16 = 400     // team 0; a team's share is 1..10000
+pub const DEFAULT_SHARE: u16 = 100
+pub const DEFAULT_URGENT_PCT: u16 = 25
+pub const URGENT_BURST: u64 = 65536   // urgent bytes a team may send beyond its percent
+pub const WINDOW_SHIFT: int = 6       // what "lately" means: halved every 64 ticks
+pub const SILENT_TICKS: u32 = 1000    // a team this long silent may lose its slot
+pub const DGRAM_WAIT: u32 = 8         // a datagram that found no room is waited for so long
+pub const QUANTUM: int = 16384        // bytes a socket sends in one turn
+pub const MAX_LEAD: u64 = 1 << 40     // no flow is this far ahead of the present
 
 // The last data frames that were not urgent, by their place in a ring.
 pub type Gate = value record {
@@ -17,19 +36,68 @@ pub type Gate = value record {
     pub at: [32]u32
 }
 
-pub type Held = value record {
-    pub n: u32
-    pub next: u32                     // where the next turn starts, so that all get one
-    pub bits: [256]u64
+pub type Flow = value record {
+    pub head: u16
+    pub tail: u16
+    pub n: u16                        // sockets waiting; head and tail mean nothing at 0
+    pub vt: u64                       // among the team's classes
+    pub bytes: u64                    // counted in this flow, ever
+}
+
+pub type Team = value record {
+    pub id: u16
+    pub share: u16
+    pub pct: u16                      // urgent allowance, percent
+    pub used: bool
+    pub lastClass: byte               // to take classes that are level in turn
+    pub lastTick: u32
+    pub nq: [2]u32                    // sockets waiting, by ring
+    pub urgQ: [2]u32                  // of them, in the two urgent classes
+    pub vt: [2]u64                    // among teams
+    pub urg: [2]u64                   // urgent bytes lately, within the allowance
+    pub urgEpoch: [2]u32
+    pub refusedTick: [2]u32           // when a datagram of the team last found no room
+    pub classV: [2]u64                // the present among the team's classes
+    pub flows: [8]Flow                // ring * 4 + class
+}
+
+// What the grant of a team says. Teams not listed have the defaults.
+pub type Cfg = extern value record {
+    pub team: u16
+    pub share: u16
+    pub pct: u16
+    pub pad: u16
 }
 
 pub type State = value record {
-    pub held: [4]Held
+    pub magic: u64
     pub card: Gate                    // the card's ring, or the bridge's
     pub seal: Gate                    // the ring to the sealing process
-    pub serving: bool                 // the waiting sockets are being served now
+    pub serving: bool                 // a waiting socket is being served now ...
+    pub turnUrgent: bool              // ... by its team's allowance
+    pub turnSock: u16
+    pub turnLeft: int                 // bytes it may still send in this turn
     pub urgentAt: u32                 // the tick of the last urgent segment
+    pub used: u32                     // team slots in use are below this
+    pub queued: [2]u32
+    pub urgQ: [2]u32
+    pub present: [2]u64               // virtual time of the team served last
+    pub total: [2]u64                 // bytes the ring has carried lately
+    pub totalEpoch: [2]u32
+    pub refusedAt: [2]u32             // when any datagram last found no room
+    pub cfgN: u32
+    pub cfg: [64]Cfg
+    pub teams: [64]Team
+    pub next: [4][4096]u16            // the next socket in the same queue
+    pub flowOf: [4][4096]u16          // team slot * 8 + ring * 4 + class + 1; 0: not waiting
 }
+
+pub fn (s: &State) nextOf(sock: int): int { return int(s.next[sock >> 12][sock & 4095]) }
+fn (s: mut &State) setNext(sock: int, to: int) { s.next[sock >> 12][sock & 4095] = u16(to) }
+fn (s: mut &State) setFlowOf(sock: int, flow: int) { s.flowOf[sock >> 12][sock & 4095] = u16(flow + 1) }
+
+// The flow a socket waits in, or -1.
+pub fn (s: &State) waitsIn(sock: int): int { return int(s.flowOf[sock >> 12][sock & 4095]) - 1 }
 
 // Are fewer than `limit` of these frames still in the ring? `tail` is where the next
 // frame goes, `queued` how many are in it, `mask` how far its indices count.
@@ -44,32 +112,319 @@ pub fn (g: mut &Gate) note(at: u32) {
     g.n += 1
 }
 
-pub fn (h: mut &Held) add(s: int) {
-    let w = s >> 6
-    let b = u64(1) << (s & 63)
-    if (h.bits[w] & b) != 0 { return }
-    h.bits[w] |= b
-    h.n += 1
+pub fn before(a: u64, b: u64): bool { return (a -% b) > 0x7fff_ffff_ffff_ffff }
+
+// A flow that has waited for nothing starts at the present, unless it is ahead of it.
+fn catchUp(vt: u64, present: u64): u64 { return if vt -% present > MAX_LEAD { present } else { vt } }
+
+fn faded(v: u64, from: u32, now: u32): u64 {
+    let d = now -% from
+    return if d >= 63 { u64(0) } else { v >> int(d) }
 }
 
-pub fn (h: &Held) has(s: int): bool { return (h.bits[s >> 6] & (u64(1) << (s & 63))) != 0 }
+// The scheduler's weights 16384, 4096, 1024 and 128, as a cost of each byte.
+fn classCost(c: int): u64 {
+    return if c == 0 { u64(1) } else if c == 1 { u64(4) } else if c == 2 { u64(16) } else { u64(128) }
+}
 
-// Removes and returns the next noted socket from where the last one was, -1 if none.
-pub fn (h: mut &Held) take(): int {
-    if h.n == 0 { return -1 }
-    let from = int(h.next) & (WORDS * 64 - 1)
-    for k in 0..(WORDS + 1) {
-        let w = ((from >> 6) + k) & (WORDS - 1)
-        var bits = h.bits[w]
-        if k == 0 { bits &= ~u64(0) << (from & 63) }
-        if bits == 0 { continue }
-        var b = 0
-        while (bits & (u64(1) << b)) == 0 { b += 1 }
-        h.bits[w] &= ~(u64(1) << b)
-        h.n -= u32(1)
-        let s = w * 64 + b
-        h.next = u32(s + 1)
-        return s
+// A State of zeroes becomes an empty one.
+pub fn (s: mut &State) start(tick: u32) {
+    s.magic = MAGIC
+    s.used = 1
+    s.teams[0].used = true
+    s.teams[0].id = 0
+    s.teams[0].share = SYSTEM_SHARE
+    s.teams[0].pct = 100              // the system's urgent data is always urgent
+    for r in 0..2 {
+        s.refusedAt[r] = tick -% DGRAM_WAIT
+        s.teams[0].refusedTick[r] = tick -% DGRAM_WAIT
     }
-    return -1
+}
+
+fn (s: mut &State) weigh(t: int) {
+    if t == 0 { return }
+    var share = DEFAULT_SHARE
+    var pct = DEFAULT_URGENT_PCT
+    for k in 0..int(s.cfgN) {
+        if s.cfg[k].team == s.teams[t].id {
+            share = s.cfg[k].share
+            pct = s.cfg[k].pct
+        }
+    }
+    s.teams[t].share = share
+    s.teams[t].pct = pct
+}
+
+// What the grants say now. The caller has checked the values.
+pub fn (s: mut &State) setTeams(cfg: &[Cfg]) {
+    let n = if len(cfg) > CFG_MAX { CFG_MAX } else { len(cfg) }
+    for k in 0..n { s.cfg[k] = cfg[k] }
+    s.cfgN = u32(n)
+    for t in 1..int(s.used) {
+        if s.teams[t].used { s.weigh(t) }
+    }
+}
+
+// A slot for a new team, in three steps for the stack: see slotOf.
+fn (s: mut &State) claim(t: int, team: u16, tick: u32) {
+    s.teams[t].id = team
+    s.teams[t].used = true
+    s.teams[t].lastClass = 0
+    s.teams[t].lastTick = tick
+    if u32(t) >= s.used { s.used = u32(t + 1) }
+}
+
+fn (s: mut &State) clearSlot(t: int, tick: u32) {
+    for r in 0..2 {
+        s.teams[t].nq[r] = 0
+        s.teams[t].urgQ[r] = 0
+        s.teams[t].vt[r] = s.present[r]
+        s.teams[t].urg[r] = 0
+        s.teams[t].urgEpoch[r] = 0
+        s.teams[t].refusedTick[r] = tick -% DGRAM_WAIT
+        s.teams[t].classV[r] = 0
+    }
+    for f in 0..8 {
+        s.teams[t].flows[f].n = 0
+        s.teams[t].flows[f].vt = 0
+        s.teams[t].flows[f].bytes = 0
+    }
+}
+
+// The slot of a team. When the table is full, the team silent for longest gives up its
+// slot. When none is silent, the newcomer shares the slot its number points at: it is
+// then counted, weighed and served as one with the team that has it.
+pub fn (s: mut &State) slotOf(team: u16, tick: u32): int {
+    if team == 0 { return 0 }
+    let home = 1 + int(team) % (TEAMS - 1)
+    if s.teams[home].used && s.teams[home].id == team { return home }
+    let t = s.search(team, home, tick)
+    if t >= 0 { return t }
+    s.claim(-t - 1, team, tick)         // one after the other, for the stack
+    s.clearSlot(-t - 1, tick)
+    s.weigh(-t - 1)
+    return -t - 1
+}
+
+// The team's slot, or -1 - the one it is to have.
+fn (s: &State) search(team: u16, home: int, tick: u32): int {
+    var free = -1
+    var old = -1
+    var oldAge: u32 = 0
+    for k in 0..(TEAMS - 1) {
+        let i = 1 + (home - 1 + k) % (TEAMS - 1)
+        if !s.teams[i].used {
+            if free < 0 { free = i }
+            continue
+        }
+        if s.teams[i].id == team { return i }
+        if s.teams[i].nq[0] == 0 && s.teams[i].nq[1] == 0 {
+            let age = tick -% s.teams[i].lastTick
+            if age >= SILENT_TICKS && (old < 0 || age > oldAge) {
+                old = i
+                oldAge = age
+            }
+        }
+    }
+    if free >= 0 { return -free - 1 }
+    return if old >= 0 { -old - 1 } else { home }
+}
+
+// Is the team's urgent data still within its allowance?
+pub fn (s: &State) within(t: int, r: int, tick: u32): bool {
+    let pct = u64(s.teams[t].pct)
+    if pct >= 100 { return true }
+    if pct == 0 { return false }
+    let ep = tick >> WINDOW_SHIFT
+    let urg = faded(s.teams[t].urg[r], s.teams[t].urgEpoch[r], ep)
+    let all = faded(s.total[r], s.totalEpoch[r], ep)
+    return urg * 100 <= all * pct + URGENT_BURST * 100
+}
+
+// In parts, each with a small frame: frames are counted deep in the kernel's stack.
+// The class a frame is counted in: urgent beyond the allowance is interactive.
+fn (s: mut &State) countUrgent(t: int, r: int, cls: int, bytes: u64, tick: u32): int {
+    if cls > 1 { return cls }
+    if !s.within(t, r, tick) { return 2 }
+    let ep = tick >> WINDOW_SHIFT
+    s.teams[t].urg[r] = faded(s.teams[t].urg[r], s.teams[t].urgEpoch[r], ep) + bytes
+    s.teams[t].urgEpoch[r] = ep
+    return cls
+}
+
+fn (s: mut &State) countTeam(t: int, r: int, bytes: u64, tick: u32) {
+    let ep = tick >> WINDOW_SHIFT
+    s.total[r] = faded(s.total[r], s.totalEpoch[r], ep) + bytes
+    s.totalEpoch[r] = ep
+    var vt = s.teams[t].vt[r]
+    if s.teams[t].nq[r] == 0 {
+        vt = catchUp(vt, s.present[r])
+        if s.queued[r] == 0 { s.present[r] = vt }
+    }
+    s.teams[t].vt[r] = vt +% (bytes << 16) / u64(s.teams[t].share)
+    s.teams[t].lastTick = tick
+}
+
+fn (s: mut &State) countClass(t: int, r: int, c: int, bytes: u64) {
+    let f = r * 4 + c
+    var vt = s.teams[t].flows[f].vt
+    if s.teams[t].flows[f].n == 0 {
+        vt = catchUp(vt, s.teams[t].classV[r])
+        if s.teams[t].nq[r] == 0 { s.teams[t].classV[r] = vt }
+    }
+    s.teams[t].flows[f].vt = vt +% bytes * classCost(c)
+    s.teams[t].flows[f].bytes = s.teams[t].flows[f].bytes +% bytes
+}
+
+// Counts a frame of `bytes` that a team has sent in a class.
+pub fn (s: mut &State) charge(t: int, r: int, cls: int, bytes: u64, tick: u32) {
+    let c = s.countUrgent(t, r, cls, bytes, tick)
+    s.countTeam(t, r, bytes, tick)
+    s.countClass(t, r, c, bytes)
+}
+
+// Puts a socket in its flow's queue: at the front if its turn gave it nothing. A socket
+// that waits already stays where it is.
+pub fn (s: mut &State) push(t: int, r: int, cls: int, sock: int, front: bool) {
+    if sock < 0 || sock >= SOCKS || s.waitsIn(sock) >= 0 { return }
+    if s.teams[t].nq[r] == 0 { s.teams[t].vt[r] = catchUp(s.teams[t].vt[r], s.present[r]) }
+    let f = r * 4 + cls
+    if s.teams[t].flows[f].n == 0 {
+        s.teams[t].flows[f].vt = catchUp(s.teams[t].flows[f].vt, s.teams[t].classV[r])
+        s.teams[t].flows[f].head = u16(sock)
+        s.teams[t].flows[f].tail = u16(sock)
+    } else if front {
+        s.setNext(sock, int(s.teams[t].flows[f].head))
+        s.teams[t].flows[f].head = u16(sock)
+    } else {
+        s.setNext(int(s.teams[t].flows[f].tail), sock)
+        s.teams[t].flows[f].tail = u16(sock)
+    }
+    s.teams[t].flows[f].n += 1
+    s.setFlowOf(sock, t * 8 + f)
+    s.teams[t].nq[r] += 1
+    s.queued[r] += 1
+    if cls <= 1 {
+        s.teams[t].urgQ[r] += 1
+        s.urgQ[r] += 1
+    }
+}
+
+fn (s: mut &State) left(flow: int) {
+    let t = flow >> 3
+    let r = (flow >> 2) & 1
+    s.teams[t].flows[flow & 7].n -= u16(1)
+    s.teams[t].nq[r] -= u32(1)
+    s.queued[r] -= u32(1)
+    if (flow & 3) <= 1 {
+        s.teams[t].urgQ[r] -= u32(1)
+        s.urgQ[r] -= u32(1)
+    }
+}
+
+// Takes a socket out of the queue it is in, wherever in it: before its slot is used again.
+pub fn (s: mut &State) unlink(sock: int) {
+    if sock < 0 || sock >= SOCKS || s.waitsIn(sock) < 0 { return }
+    let flow = s.waitsIn(sock)
+    let t = flow >> 3
+    let f = flow & 7
+    var at = int(s.teams[t].flows[f].head)
+    if at == sock {
+        s.teams[t].flows[f].head = u16(s.nextOf(sock))
+    } else {
+        for _k in 1..int(s.teams[t].flows[f].n) {
+            let nx = s.nextOf(at)
+            if nx == sock {
+                s.setNext(at, s.nextOf(sock))
+                if int(s.teams[t].flows[f].tail) == sock { s.teams[t].flows[f].tail = u16(at) }
+                break
+            }
+            at = nx
+        }
+    }
+    s.setFlowOf(sock, -1)
+    s.left(flow)
+}
+
+// The urgent flow of a ring whose turn it is, or -1: of the teams within their allowance
+// the one that has sent least, and of its urgent classes the higher.
+pub fn (s: &State) urgentFlow(r: int, tick: u32): int {
+    if s.urgQ[r] == 0 { return -1 }
+    var best = -1
+    for t in 0..int(s.used) {
+        if s.teams[t].urgQ[r] == 0 || !s.within(t, r, tick) { continue }
+        if best < 0 || before(s.teams[t].vt[r], s.teams[best].vt[r]) { best = t }
+    }
+    if best < 0 { return -1 }
+    let c = if s.teams[best].flows[r * 4].n != 0 { 0 } else { 1 }
+    return best * 8 + r * 4 + c
+}
+
+// Otherwise: the team that has sent least for its weight, and its class that has sent
+// least for the class's. Urgent data beyond the allowance is interactive here.
+pub fn (s: &State) fairFlow(r: int, tick: u32): int {
+    if s.queued[r] == 0 { return -1 }
+    var best = -1
+    for t in 0..int(s.used) {
+        if s.teams[t].nq[r] == 0 { continue }
+        if best < 0 || before(s.teams[t].vt[r], s.teams[best].vt[r]) { best = t }
+    }
+    if best < 0 { return -1 }
+    let within = s.within(best, r, tick)
+    var pick = -1
+    var key: u64 = 0
+    for c in 0..4 {
+        if s.teams[best].flows[r * 4 + c].n == 0 { continue }
+        let k = s.teams[best].flows[r * 4 + (if c <= 1 && !within { 2 } else { c })].vt
+        if pick < 0 || before(k, key) || (k == key && int(s.teams[best].lastClass) == pick) {
+            pick = c
+            key = k
+        }
+    }
+    return if pick < 0 { -1 } else { best * 8 + r * 4 + pick }
+}
+
+// The next socket of a flow that urgentFlow or fairFlow named: its turn begins.
+pub fn (s: mut &State) take(flow: int, urgent: bool): int {
+    let t = flow >> 3
+    let r = (flow >> 2) & 1
+    let f = flow & 7
+    if s.teams[t].flows[f].n == 0 { return -1 }
+    if !urgent {
+        s.present[r] = s.teams[t].vt[r]
+        s.teams[t].classV[r] = s.teams[t].flows[f].vt
+    }
+    s.teams[t].lastClass = byte(flow & 3)
+    let sock = int(s.teams[t].flows[f].head)
+    s.teams[t].flows[f].head = u16(s.nextOf(sock))
+    s.setFlowOf(sock, -1)
+    s.left(flow)
+    return sock
+}
+
+// A datagram cannot wait. While others do, it finds no room if its flow is ahead of one
+// of them.
+pub fn (s: &State) dgramMayGo(t: int, r: int, cls: int, tick: u32): bool {
+    if s.queued[r] == 0 && tick -% s.refusedAt[r] >= DGRAM_WAIT { return true }
+    if cls <= 1 && s.within(t, r, tick) { return true }
+    let vt = if s.teams[t].nq[r] == 0 { catchUp(s.teams[t].vt[r], s.present[r]) } else { s.teams[t].vt[r] }
+    for u in 0..int(s.used) {
+        if u == t || !s.teams[u].used { continue }
+        if (s.teams[u].nq[r] != 0 || tick -% s.teams[u].refusedTick[r] < DGRAM_WAIT) && before(s.teams[u].vt[r], vt) {
+            return false
+        }
+    }
+    let mine = s.teams[t].flows[r * 4 + cls].vt
+    for c in 0..4 {
+        if c != cls && s.teams[t].flows[r * 4 + c].n != 0 && before(s.teams[t].flows[r * 4 + c].vt, mine) {
+            return false
+        }
+    }
+    return true
+}
+
+pub fn (s: mut &State) dgramRefused(t: int, r: int, tick: u32) {
+    s.teams[t].refusedTick[r] = tick
+    s.refusedAt[r] = tick
+    s.teams[t].lastTick = tick
 }

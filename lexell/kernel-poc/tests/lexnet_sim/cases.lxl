@@ -4,11 +4,12 @@ import "../../kernel/meshring"
 import "arch"
 import "../../kernel/pmm"
 import "../../kernel/net"
+import "../../kernel/txq"
 import "../../kernel/netpol"
 import "../../kernel/extzone"
 import "./world"
 
-pub const CASES: int = 65
+pub const CASES: int = 74
 
 const ECONNRESET: int   = 104
 const ETIMEDOUT: int    = 110
@@ -1327,6 +1328,416 @@ fn heldServed(w: mut &world.World) {
     teardown(w)
 }
 
+// ---- shares of the link ---------------------------------------------------------
+
+// Connections of one team from node 0 to node 1, all of which have more to send.
+const GROUP: int = 96
+// The groups of a case are in the world's memory, not on the stack: four places.
+const GA: u64 = 0x70_0000
+const GB: u64 = 0x70_1000
+const GC: u64 = 0x70_2000
+const GD: u64 = 0x70_3000
+
+type Group = value record {
+    n: int
+    c: [96]int
+    s: [96]int
+    got: [96]int                    // bytes that have arrived, per connection
+}
+
+fn groupOpen(w: mut &world.World, g: mut &Group, lsock: int, count: int, team: u16, cls: byte) {
+    for i in 0..count {
+        if w.failed || g.n >= GROUP { return }
+        let p = connectTo(w, lsock)
+        w.tag(0, p.csock, team, cls)
+        g.c[g.n] = p.csock
+        g.s[g.n] = p.ssock
+        g.n += 1
+    }
+}
+
+fn groupWrite(w: mut &world.World, g: &Group) {
+    for i in 0..g.n {
+        let buf = arch.virtSliceMut[byte](w.base + world.APP_BUF_OFF, 4096)
+        for _k in 0..16 {
+            if w.write(0, g.c[i], &buf[0..4096]) <= 0 { break }
+        }
+    }
+}
+
+fn groupRead(w: mut &world.World, g: mut &Group) {
+    for i in 0..g.n {
+        let buf = arch.virtSliceMut[byte](w.base + world.APP_BUF_OFF, 8192)
+        for _k in 0..16 {
+            let rc = w.read(1, g.s[i], mut &buf[0..8192])
+            if rc <= 0 { break }
+            g.got[i] += rc
+        }
+    }
+}
+
+fn groupGot(g: &Group): int {
+    var sum = 0
+    for i in 0..g.n { sum += g.got[i] }
+    return sum
+}
+
+fn groupReset(g: mut &Group) {
+    for i in 0..g.n { g.got[i] = 0 }
+}
+
+fn groupClose(w: mut &world.World, g: &Group) {
+    for i in 0..g.n {
+        w.close(0, g.c[i])
+        w.close(1, g.s[i])
+    }
+}
+
+// Both groups send as much as they can for `steps`; who writes first takes turns. The
+// card takes one ring full in a step: nothing leaves while they write, or every call
+// would find the ring empty.
+fn compete(w: mut &world.World, a: mut &Group, b: mut &Group, steps: int) {
+    for t in 0..steps {
+        if w.failed { return }
+        w.held[0] = true
+        if (t & 1) == 0 {
+            groupWrite(w, a)
+            groupWrite(w, b)
+        } else {
+            groupWrite(w, b)
+            groupWrite(w, a)
+        }
+        w.held[0] = false
+        w.step()
+        groupRead(w, a)
+        groupRead(w, b)
+    }
+}
+
+// What both sent for a while, then what each got in `steps` after it.
+fn measure(w: mut &world.World, a: mut &Group, b: mut &Group, steps: int) {
+    compete(w, a, b, 100)
+    groupReset(a)
+    groupReset(b)
+    compete(w, a, b, steps)
+}
+
+// The first's percent of the two. The trace has it, for who changes these cases.
+fn percent(w: mut &world.World, what: int, a: int, b: int): int {
+    let p = if a + b == 0 { 0 } else { a * 100 / (a + b) }
+    w.event(world.T_ERROR, 0, 0, 0, u32(what), u32(a >> 10), b >> 10, u64(p))
+    return p
+}
+
+// What the queues count is what they hold.
+fn queuesAgree(w: mut &world.World, k: int) {
+    if core(w, k)[0].txqPhys == 0 { return }
+    let stPm = world.pmOf(w, k)
+    let stPhys = core(w, k)[0].txqPhys
+    let st = stPm.sliceMut[txq.State](stPhys, 1)
+    var marked = 0
+    var urgent = 0
+    for s in 0..core(w, k)[0].sockLoopEnd() {
+        let f = st[0].waitsIn(s)
+        if f < 0 { continue }
+        marked += 1
+        if (f & 3) <= 1 { urgent += 1 }
+        if core(w, k)[0].sockPtrRo(s)[0].state == net.SOCK_FREE { w.fail("a free slot is waiting to send") }
+    }
+    var listed = 0
+    for t in 0..txq.TEAMS {
+        for r in 0..2 {
+            var mine = 0
+            for c in 0..4 {
+                let f = r * 4 + c
+                var at = int(st[0].teams[t].flows[f].head)
+                for i in 0..int(st[0].teams[t].flows[f].n) {
+                    if st[0].waitsIn(at) != t * 8 + f { w.fail("a queue holds a socket that waits elsewhere"); return }
+                    if i + 1 < int(st[0].teams[t].flows[f].n) { at = st[0].nextOf(at) }
+                    else if at != int(st[0].teams[t].flows[f].tail) { w.fail("a queue ends elsewhere than at its tail") }
+                    mine += 1
+                }
+            }
+            if mine != int(st[0].teams[t].nq[r]) { w.fail("a team's count of waiting sockets is off") }
+            listed += mine
+        }
+    }
+    if listed != marked || listed != int(st[0].queued[0] + st[0].queued[1]) || urgent != int(st[0].urgQ[0] + st[0].urgQ[1]) {
+        w.fail("the count of waiting sockets is off")
+    }
+}
+
+// One connection of one team beside 32 of another: the bytes are split between the
+// teams, not between the connections.
+fn shareConnections(w: mut &world.World, sealed: bool) {
+    w.start()
+    let lsock = w.listen(1, 8000)
+    if sealed {
+        w.seal(0, 1)
+        w.startSealer(0)
+        w.startSealer(1)
+    }
+    let a = arch.virtSliceMut[Group](w.base + GA, 1)
+    let b = arch.virtSliceMut[Group](w.base + GB, 1)
+    // The sealed ring takes more in a step than one connection has in flight.
+    groupOpen(w, mut &a[0], lsock, if sealed { 8 } else { 1 }, u16(1), byte(2))
+    groupOpen(w, mut &b[0], lsock, 32, u16(2), byte(2))
+    measure(w, mut &a[0], mut &b[0], 400)
+    queuesAgree(w, 0)
+    let p = percent(w, 1, groupGot(&a[0]), groupGot(&b[0]))
+    if p < 45 || p > 55 { w.fail("one connection did not get its team's half beside 32 of another") }
+    // All of them have their turn.
+    for i in 0..b[0].n {
+        if b[0].got[i] == 0 { w.fail("a connection of the many was not served") }
+    }
+    // A team that sends nothing leaves its share to the others.
+    let before = groupGot(&a[0]) + groupGot(&b[0])
+    let none = arch.virtSliceMut[Group](w.base + GD, 1)
+    groupReset(mut &b[0])
+    compete(w, mut &none[0], mut &b[0], 400)
+    if groupGot(&b[0]) * 100 < before * 80 { w.fail("the share of a silent team was not used by the other") }
+    groupClose(w, &a[0])
+    groupClose(w, &b[0])
+    teardown(w)
+}
+
+fn shareWeights(w: mut &world.World) {
+    w.start()
+    let lsock = w.listen(1, 8000)
+    let cfg: [1]txq.Cfg = [txq.Cfg{team: 2, share: 300, pct: 25, pad: 0}; 1]
+    w.shares(0, &cfg)
+    let a = arch.virtSliceMut[Group](w.base + GA, 1)
+    let b = arch.virtSliceMut[Group](w.base + GB, 1)
+    groupOpen(w, mut &a[0], lsock, 8, u16(1), byte(2))
+    groupOpen(w, mut &b[0], lsock, 8, u16(2), byte(2))
+    measure(w, mut &a[0], mut &b[0], 600)
+    let p = percent(w, 2, groupGot(&a[0]), groupGot(&b[0]))
+    if p < 22 || p > 28 { w.fail("weights 100 and 300 did not give a quarter and three quarters") }
+    groupClose(w, &a[0])
+    groupClose(w, &b[0])
+    teardown(w)
+}
+
+// Everything of one team is urgent, on 16 connections. It goes first up to the
+// allowance, and in all it gets no more than its share.
+fn shareUrgent(w: mut &world.World) {
+    w.start()
+    let lsock = w.listen(1, 8000)
+    let a = arch.virtSliceMut[Group](w.base + GA, 1)
+    let b = arch.virtSliceMut[Group](w.base + GB, 1)
+    groupOpen(w, mut &a[0], lsock, 4, u16(1), byte(2))
+    groupOpen(w, mut &b[0], lsock, 16, u16(2), byte(1))
+    let m = arch.virtSliceMut[Group](w.base + GC, 1)                       // a third team, one modest urgent connection
+    groupOpen(w, mut &m[0], lsock, 1, u16(3), byte(1))
+    measure(w, mut &a[0], mut &b[0], 400)
+    let p = percent(w, 3, groupGot(&a[0]), groupGot(&b[0]))
+    if p < 42 || p > 58 { w.fail("a team that calls all its data urgent got more than its share") }
+    let stPm = world.pmOf(w, 0)
+    let stPhys = core(w, 0)[0].txqPhys
+    let st = stPm.sliceMut[txq.State](stPhys, 1)
+    let t = st[0].slotOf(u16(2), core(w, 0)[0].tick)
+    let pct = percent(w, 4, int(st[0].teams[t].urg[0]), int(st[0].total[0]) - int(st[0].teams[t].urg[0]))
+    if pct < 15 || pct > 36 { w.fail("urgent bytes within the allowance are not about its percent") }
+    // Small urgent messages of a team within its allowance wait for hardly anything.
+    var worst = 0
+    var sent = 0
+    for i in 0..40 {
+        if w.failed { return }
+        w.held[0] = true
+        groupWrite(w, &a[0])
+        groupWrite(w, &b[0])
+        let buf = arch.virtSliceMut[byte](w.base + world.APP_BUF_OFF, 8192)
+        if w.write(0, m[0].c[0], &buf[0..100]) != 100 { w.fail("an urgent message was not taken") }
+        sent += 100
+        var waited = 0
+        while m[0].got[0] < sent && waited < 100 {
+            w.held[0] = false
+            w.step()
+            groupRead(w, mut &a[0])
+            groupRead(w, mut &b[0])
+            groupRead(w, mut &m[0])
+            waited += 1
+            w.held[0] = true
+            groupWrite(w, &a[0])
+            groupWrite(w, &b[0])
+        }
+        w.held[0] = false
+        if waited > worst { worst = waited }
+    }
+    w.event(world.T_ERROR, 0, 0, 0, u32(5), 0, 0, u64(worst))
+    if worst > 4 { w.fail("a small urgent message waited behind a team that calls all urgent") }
+    queuesAgree(w, 0)
+    groupClose(w, &a[0])
+    groupClose(w, &b[0])
+    groupClose(w, &m[0])
+    teardown(w)
+}
+
+// Within a team the classes are weighted as the scheduler weighs them: interactive 8
+// times background.
+fn shareClasses(w: mut &world.World) {
+    w.start()
+    let lsock = w.listen(1, 8000)
+    let a = arch.virtSliceMut[Group](w.base + GA, 1)
+    let b = arch.virtSliceMut[Group](w.base + GB, 1)
+    groupOpen(w, mut &a[0], lsock, 4, u16(1), byte(2))
+    groupOpen(w, mut &b[0], lsock, 4, u16(1), byte(3))
+    measure(w, mut &a[0], mut &b[0], 600)
+    let p = percent(w, 6, groupGot(&a[0]), groupGot(&b[0]))
+    if p < 84 || p > 94 { w.fail("interactive did not get 8 times what background got") }
+    groupClose(w, &a[0])
+    groupClose(w, &b[0])
+    teardown(w)
+}
+
+// A team that was silent comes back: it has its share from then on, and nothing for the
+// time it was away.
+fn shareReturns(w: mut &world.World) {
+    w.start()
+    let lsock = w.listen(1, 8000)
+    let a = arch.virtSliceMut[Group](w.base + GA, 1)
+    let b = arch.virtSliceMut[Group](w.base + GB, 1)
+    groupOpen(w, mut &a[0], lsock, 8, u16(1), byte(2))
+    groupOpen(w, mut &b[0], lsock, 8, u16(2), byte(2))
+    measure(w, mut &a[0], mut &b[0], 100)
+    let none = arch.virtSliceMut[Group](w.base + GD, 1)
+    compete(w, mut &none[0], mut &b[0], 1500)
+    groupReset(mut &a[0])
+    groupReset(mut &b[0])
+    compete(w, mut &a[0], mut &b[0], 40)
+    let p = percent(w, 7, groupGot(&a[0]), groupGot(&b[0]))
+    // Its connections have nothing in flight, so it may be a little ahead at first.
+    if p < 35 || p > 70 { w.fail("a team that came back did not get just its share") }
+    groupClose(w, &a[0])
+    groupClose(w, &b[0])
+    teardown(w)
+}
+
+// A team floods datagrams; another sends over one connection. The flood finds no room
+// while the connection waits and the flood is ahead.
+fn shareDatagrams(w: mut &world.World) {
+    w.start()
+    let lsock = w.listen(1, 8000)
+    let a = arch.virtSliceMut[Group](w.base + GA, 1)
+    groupOpen(w, mut &a[0], lsock, 1, u16(1), byte(2))
+    let u = w.udpOpen(0, u16(0), u16(5000), false)
+    w.tag(0, u, u16(2), byte(2))
+    w.udpSend(0, u, 1, u16(7000), false)    // the neighbour is known from here on
+    if w.failed { return }
+    var sent = 0
+    var refused = 0
+    groupReset(mut &a[0])
+    for t in 0..500 {
+        if w.failed { return }
+        let data = arch.virtSliceMut[byte](w.base + world.APP_BUF_OFF, 1400)
+        w.held[0] = true
+        if true {
+            let n = arch.virtSliceMut[net.CoreNet](world.nodeBase(w, 0), 1)
+            let pool = arch.virtSliceMut[pmm.FramePool](world.poolVa(w, 0), 1)
+            for _k in 0..40 {
+                let rc = n[0].udpSendToNs(mut &pool[0], world.pmOf(w, 0), u, &data[0..1400], world.nodeIp(1), u16(7000), -1)
+                w.collect(0)
+                if rc == i32(1400) { sent += 1442 } else { refused += 1; break }
+            }
+        }
+        groupWrite(w, &a[0])
+        w.held[0] = false
+        w.step()
+        groupRead(w, mut &a[0])
+    }
+    let p = percent(w, 8, groupGot(&a[0]), sent)
+    if p < 40 { w.fail("a flood of datagrams took the share of a connection") }
+    if refused == 0 { w.fail("no datagram of the flood was refused") }
+    groupClose(w, &a[0])
+    w.close(0, u)
+    teardown(w)
+}
+
+// A socket that is closed while it waits leaves nothing behind for who gets its slot.
+fn shareSlotReuse(w: mut &world.World) {
+    w.start()
+    let lsock = w.listen(1, 8000)
+    let a = arch.virtSliceMut[Group](w.base + GA, 1)
+    let b = arch.virtSliceMut[Group](w.base + GB, 1)
+    groupOpen(w, mut &a[0], lsock, 6, u16(1), byte(2))
+    groupOpen(w, mut &b[0], lsock, 2, u16(2), byte(2))
+    if w.failed { return }
+    w.held[0] = true
+    groupWrite(w, &a[0])
+    groupWrite(w, &b[0])
+    let stPm = world.pmOf(w, 0)
+    let stPhys = core(w, 0)[0].txqPhys
+    let st = stPm.sliceMut[txq.State](stPhys, 1)
+    var waiting = -1
+    for i in 0..a[0].n {
+        if st[0].waitsIn(a[0].c[i]) >= 0 { waiting = i; break }
+    }
+    if waiting < 0 { w.fail("nothing waited on a ring that is not drained"); return }
+    // Every connection of the first team is reset while some wait: their slots are free.
+    let slot = a[0].c[waiting]
+    for i in 0..a[0].n {
+        let n = arch.virtSliceMut[net.CoreNet](world.nodeBase(w, 0), 1)
+        let pool = arch.virtSliceMut[pmm.FramePool](world.poolVa(w, 0), 1)
+        n[0].sockPtr(a[0].c[i])[0].state = net.SOCK_CLOSED
+        n[0].releaseSocket(mut &pool[0], world.pmOf(w, 0), a[0].c[i])
+    }
+    if st[0].waitsIn(slot) >= 0 { w.fail("a slot that is free still waits") }
+    queuesAgree(w, 0)
+    w.held[0] = false
+    w.run(5)
+    let c = arch.virtSliceMut[Group](w.base + GC, 1)
+    groupOpen(w, mut &c[0], lsock, 6, u16(3), byte(2))
+    queuesAgree(w, 0)
+    measure(w, mut &c[0], mut &b[0], 300)
+    queuesAgree(w, 0)
+    let p = percent(w, 9, groupGot(&c[0]), groupGot(&b[0]))
+    if p < 42 || p > 58 { w.fail("the new owners of the slots did not get their team's share") }
+    groupClose(w, &c[0])
+    groupClose(w, &b[0])
+    for i in 0..a[0].n { w.close(1, a[0].s[i]) }
+    teardown(w)
+}
+
+// The table itself: more teams than it holds, and virtual times about to wrap.
+fn shareTable(w: mut &world.World) {
+    w.start()
+    let lsock = w.listen(1, 8000)
+    let g = arch.virtSliceMut[Group](w.base + GA, 1)
+    for i in 0..90 { groupOpen(w, mut &g[0], lsock, 1, u16(i + 1), byte(2)) }
+    let none = arch.virtSliceMut[Group](w.base + GD, 1)
+    compete(w, mut &g[0], mut &none[0], 300)
+    for i in 0..g[0].n {
+        if g[0].got[i] == 0 { w.fail("with more teams than the table holds, one was never served") }
+    }
+    queuesAgree(w, 0)
+    let stPm = world.pmOf(w, 0)
+    let stPhys = core(w, 0)[0].txqPhys
+    let st = stPm.sliceMut[txq.State](stPhys, 1)
+    if st[0].used > u32(txq.TEAMS) { w.fail("the table grew past its end") }
+    groupClose(w, &g[0])
+    w.run(1500)                             // all silent: their slots may be taken
+    let a = arch.virtSliceMut[Group](w.base + GA, 1)
+    let b = arch.virtSliceMut[Group](w.base + GB, 1)
+    groupOpen(w, mut &a[0], lsock, 1, u16(200), byte(2))
+    groupOpen(w, mut &b[0], lsock, 1, u16(201), byte(2))
+    // Virtual times just short of wrapping: the order of who has sent less survives it.
+    let now = core(w, 0)[0].tick
+    let ta = st[0].slotOf(u16(200), now)
+    let tb = st[0].slotOf(u16(201), now)
+    if st[0].teams[ta].id != 200 || st[0].teams[tb].id != 201 { w.fail("a silent team did not give up its slot") }
+    let almost = u64(0) -% u64(200_000)
+    st[0].present[0] = almost
+    st[0].teams[ta].vt[0] = almost
+    st[0].teams[tb].vt[0] = almost
+    measure(w, mut &a[0], mut &b[0], 300)
+    let p = percent(w, 10, groupGot(&a[0]), groupGot(&b[0]))
+    if p < 40 || p > 60 { w.fail("virtual times that wrapped upset the shares") }
+    if !txq.before(u64(0) -% u64(1), u64(1)) { w.fail("a time before the wrap is not earlier than one after it") }
+    groupClose(w, &a[0])
+    groupClose(w, &b[0])
+    teardown(w)
+}
+
 // ---- a tenant forges LexWire ---------------------------------------------------
 
 // What a tenant's sendto does with a datagram to LexWire's port, from that port: the
@@ -2093,7 +2504,7 @@ fn sockLwGrowable(w: mut &world.World) {
     let ok = n[0].setSockLw(mut &pool[0], pm, hi, net.SockLw{
         lwEnabled: 1, lwStale: 0, lwQos: 1, ownerTcb: net.LW_NO_OWNER,
         lwEnclaveId: 7, logicalPort: 8080, lwServiceId: 401, lwGen: 3, logicalIp: u32(0x6440_000a),
-        netNs: 401, ownerSvcSlot: 5, polWord: 0, polKind: 0
+        netNs: 401, ownerSvcSlot: 5, polWord: 0, polKind: 0, sendClass: 0, sendTeam: 0
     })
     if !ok { w.fail("setSockLw failed at index >= 512"); return }
     let lw = n[0].getSockLw(pm, hi)
@@ -2794,7 +3205,16 @@ pub fn name(i: int): &str {
         61 { "named-talk" }
         62 { "policy-recheck" }
         63 { "udp-solicited" }
-        else { "syn-full-ring" }
+        64 { "syn-full-ring" }
+        65 { "share-connections" }
+        66 { "share-weights" }
+        67 { "share-urgent" }
+        68 { "share-classes" }
+        69 { "share-returns" }
+        70 { "share-datagrams" }
+        71 { "share-sealed" }
+        72 { "share-slot-reuse" }
+        else { "share-table" }
     }
 }
 
@@ -2869,7 +3289,16 @@ pub fn run(w: mut &world.World, i: int): u64 {
         61 { namedTalk(w) }
         62 { policyRecheck(w) }
         63 { udpSolicited(w) }
-        else { synFullRing(w) }
+        64 { synFullRing(w) }
+        65 { shareConnections(w, false) }
+        66 { shareWeights(w) }
+        67 { shareUrgent(w) }
+        68 { shareClasses(w) }
+        69 { shareReturns(w) }
+        70 { shareDatagrams(w) }
+        71 { shareConnections(w, true) }
+        72 { shareSlotReuse(w) }
+        else { shareTable(w) }
     }
     return world.ST_OK
 }
