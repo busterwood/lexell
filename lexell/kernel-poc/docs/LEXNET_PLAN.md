@@ -313,11 +313,13 @@ under traffic, and random tables against a plain linear search.
   `allow_from`. The failover witness was served there, on 9443. It now has port 9446,
   for the cluster's nodes only: a manifest that names a witness must say `:9446`.
 
+- Established connections that a new rule forbids are always closed, with no flag on
+  the update (section 9).
+
 Not built:
 
-- Closing established connections when a rule changes. They go on.
-- Ingress for UDP. A service without egress rules still gets datagrams sent to its
-  port from outside; one with rules gets them only from where it may send to.
+- Ingress for UDP. No service gets a datagram from outside unless it asked for it
+  (section 9); one with egress rules must be allowed to send there as well.
 - Ports 9440-9444 and 30000-39999 stay closed to services at external addresses too.
 
 ## 5. Slices
@@ -644,6 +646,34 @@ are never closed.
 the cluster only from an address and port that it has sent to in the last 180 s, or
 that its socket is connected to. The nodes' own sockets are not affected. Services
 with rules keep their rule, and get this one as well.
+
+**As built.**
+
+- The desired state, the manager and `lexctl remove` are in `user/lexplex_services.lxl`.
+  `/containers/stop` and `/shutdown` hold what they stop until that service is deployed
+  again, not until the next deploy to the node: an unrelated deploy started the stopped
+  services again (gate 62b).
+- A removed service's slot and service id are kept aside (`retired_slot/`, `retired_svc/`):
+  the same name gets its own back, and another gets one only when no unused number is left,
+  the longest retired first. Kernels that have not yet heard of the removal therefore
+  cannot mistake a new service for the old one.
+- A service that exited with 0 is started again when its node restarts: it is still
+  deployed. An instance started by `/local/spawn` alone is waited for but not restarted.
+- Draining a node means what it did before; the manager does not look at it.
+- Connections are looked over by `kernel/netrecheck.lxl`. The node's own connections are
+  never closed, but a client from outside on an ingress port that `ingress_from` no longer
+  allows is, although a socket of the node accepted it.
+- The UDP rule takes a page for each service socket that sends outside: 170 destinations,
+  the longest unused dropped. Simulator cases `policy-recheck` and `udp-solicited`, and
+  `tests/test_lexnet_recheck.py` on a live kernel.
+- Daemon memory (2026-12-25): nothing grows with use. RSS is 16.7 MB after start and
+  17.0-17.2 MB after the first deploys, then flat through 20 deploys, 12 MB images and
+  status polling; before this work it was the same less 40 KB. About 5.3 MB is code and
+  libraries. The heap comes in 2 MiB chunks that LexKernel backs with huge pages at first
+  touch (it ignores `MADV_NOHUGEPAGE`), so RSS moves in steps of 2 MiB as the allocator
+  takes a chunk or its idle trim retires one. Gate 47's limit of 17000 KiB is within one
+  such step: on the developer cluster the daemon passes it after a few deploys, with or
+  without this work.
 
 ## 10. The same priority classes for CPU, disk and network (agreed 2026-12-25)
 

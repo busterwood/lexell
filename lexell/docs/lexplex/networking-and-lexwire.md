@@ -44,6 +44,22 @@ Before an East-West packet leaves the source kernel, LexKernel prepends a compac
 
 ---
 
+## What the Kernel Refuses After a Change, and From Outside
+
+- **Connections that a rule change forbids are closed.** When the VIP table, `allow_from`,
+  `egress` or `ingress_from` changes, each node looks its established TCP connections over and ends
+  those that a new `connect` would refuse: both ends get a reset, and every later call reports
+  `ECONNRESET`. A connection whose replica only left the table, or whose service was redeployed
+  elsewhere, is left alone. The node's own connections are never closed.
+- **A service hears no strangers over UDP.** A datagram from outside the cluster reaches a
+  service's socket only if the socket is connected to the sender, or has sent to that address and
+  port in the last 180 seconds. This holds for IPv4 and IPv6, with or without a zone list. A socket
+  remembers the last 170 destinations it has sent to outside. Replies to DNS queries and other
+  requests arrive as before, and so does UDP between services through VIPs. A UDP server that must
+  be reached first from outside cannot be run as a service yet.
+
+---
+
 ## 4. Trade-Offs & Boundaries
 
 - **L4 socket-level load balancing vs. L7 envoy rewrites:** `LexWire` operates at L4 TCP/UDP socket speed in O(1) with zero proxy copies. If your architecture relies on regex URL path rewriting, L7 header mutation, or gRPC transcoding at the mesh layer, run a dedicated stateless HTTP router service (`httpd.lxl` or standard proxy) at the edge rather than paying a sidecar proxy tax on every internal hop.

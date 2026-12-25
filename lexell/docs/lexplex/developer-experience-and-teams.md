@@ -90,7 +90,28 @@ lexctl logs authorizer -f              # Stream 256 KiB per-service stdout/stder
 lexctl exec authorizer -- /bin/sh      # Run a command inside the service's ServiceCtx
 lexctl quota                           # Current RAM, replica & cert expiry headroom
 lexctl rollback authorizer             # Instant revert to previous LexCAS manifest
+lexctl remove authorizer               # Stop it and delete it, on every node
 ```
+
+### What keeps running
+
+A deployed service is kept running until you remove it.
+
+- **A node that restarts** starts its services again, without a new deploy. So does a node that
+  was off when a deploy named it.
+- **A process that exits with status 0** is finished and is not started again. Any other end is a
+  crash: it is started again after 100 ms, doubling to 30 s, and from 100 ms again once it has run
+  for 60 s. `lexctl logs <service>` says how each process ended.
+- **A replica that is down** gets no new connections until its port listens again (or 5 s after it
+  started, if it never listens on TCP).
+- **Not restarted: a primary with a lease** (`partitionPolicy` 1), whose standby may have taken
+  over. A standby is restarted as a standby. Deploy the service again to replace a lost primary.
+- **A service that was stopped** through the node's `/containers/stop` or `/shutdown` stays
+  stopped until it is deployed again.
+- **`lexctl remove <service>`** works for your own team's services only. It deletes the route, the
+  DNS name, the network rules, the leases and the placements. If the node that ran it is off, it is
+  not started when the node returns; the command lists such nodes in `nodesNotReached`.
+- Services deployed before this behaviour existed are restarted only after their next deploy.
 
 ---
 
