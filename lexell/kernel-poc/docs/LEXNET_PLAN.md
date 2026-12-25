@@ -524,6 +524,11 @@ seal is still given up after some 280 ms, and with `ECONNREFUSED`, not
 **A send that ends in `EPIPE`** raises `SIGPIPE` unless `MSG_NOSIGNAL` is given,
 from any core (the same test).
 
+**A request from another core** that reads or writes a task's memory holds it
+(`callerCopyCr3` in the serving core's peer table) and first looks that the task
+is still there; an address space is freed only when no core holds it. A request
+of a task that has been torn down is dropped.
+
 **A descriptor closed or given to another socket** while a call waits on it: the
 call ends in `EBADF`, from any core (the same test; Linux would go on waiting on
 the old socket).

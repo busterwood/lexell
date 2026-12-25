@@ -5,6 +5,9 @@ descriptor closed or given to another socket while a call waits on it.
 One guest process runs every case on the core it starts on, then again from a thread on
 another core, whose calls are sent to the sockets' core. A call the kernel does not end by
 itself is interrupted after a while and reported as EINTR.
+
+Last, a process is torn down while a request of one of its threads is on the way to a core
+that is busy: the request must not be served any more.
 """
 
 from __future__ import annotations
@@ -29,15 +32,18 @@ PROBE_C = r"""
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/uio.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -442,6 +448,89 @@ static void reused(void) {
     for (int i = 0; i < WORKERS; i++) { pthread_join(here[i], NULL); pthread_join(away[i], NULL); }
 }
 
+/* A process is torn down while a request of one of its threads is on the way to the core
+ * that has the socket, which is kept busy in one long poll: nothing may be taken from the
+ * socket for the thread that is gone. */
+struct torn { volatile int up, go, reader_cpu, answered, polled; volatile long poll_us; };
+static struct torn *torn;
+static int tp[2];
+#define TORN_FDS 65536
+#define TORN_ROUNDS 12
+static struct pollfd *torn_many;    /* shared memory: a fork must not make it copy-on-write */
+static long now_us(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000000L + t.tv_nsec / 1000;
+}
+static void *torn_owner(void *unused) {
+    (void)unused;
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, tp) || send(tp[0], "DATA", 4, 0) != 4) printf("SETUP torn pair\n");
+    for (int i = 0; i < TORN_FDS; i++) torn_many[i] = (struct pollfd){ tp[0], POLLIN, 0 };
+    int mine = cpu();
+    torn->up = mine + 1;
+    while (!torn->go) ;
+    long t0 = now_us();
+    if (poll(torn_many, TORN_FDS, 0) < 0) printf("SETUP torn poll %d\n", errno);
+    torn->poll_us = now_us() - t0;
+    torn->polled = 1;
+    return NULL;
+}
+static void *torn_reader(void *unused) {
+    (void)unused;
+    static char b[4];
+    torn->reader_cpu = cpu() + 1;
+    while (!torn->go) ;
+    long t0 = now_us();
+    while (now_us() - t0 < 100) ;
+    recv(tp[1], b, 4, 0);
+    torn->answered = 1;
+    for (;;) pause();
+    return NULL;
+}
+static void torn_down(void) {
+    torn = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    torn_many = mmap(NULL, TORN_FDS * sizeof *torn_many, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (torn == MAP_FAILED || torn_many == MAP_FAILED) { printf("SETUP torn memory\n"); return; }
+    memset(torn_many, 0, TORN_FDS * sizeof *torn_many);
+    int tried = 0, worst = 4;
+    for (int round = 0; round < TORN_ROUNDS; round++) {
+        memset((void *)torn, 0, sizeof *torn);
+        pthread_t o;
+        if (pthread_create(&o, NULL, torn_owner, NULL)) { printf("SETUP torn thread\n"); return; }
+        while (!torn->up) sched_yield();
+        pid_t p = fork();
+        if (p == 0) {
+            pthread_t t;
+            if (pthread_create(&t, NULL, torn_reader, NULL)) _exit(1);
+            while (!torn->go) ;
+            usleep(1000);
+            _exit(0);           /* takes the reader with it */
+        }
+        if (p < 0) printf("SETUP torn fork\n");
+        long t0 = now_ms();
+        while (!torn->reader_cpu && now_ms() - t0 < 2000) sched_yield();
+        usleep(20000);
+        torn->go = 1;
+        int st;
+        waitpid(p, &st, 0);
+        while (!torn->polled) usleep(1000);
+        pthread_join(o, NULL);
+        usleep(20000);
+        char b[8];
+        int got = (int)recv(tp[1], b, sizeof b, MSG_DONTWAIT);
+        /* a reader that was answered before the exit took the data, and rightly */
+        if (!torn->answered && torn->reader_cpu != torn->up) {
+            tried++;
+            if (got != 4) worst = got;
+        }
+        printf("INFO torn round=%d owner=%d reader=%d poll_us=%ld answered=%d left=%d\n",
+               round, torn->up - 1, torn->reader_cpu - 1, torn->poll_us, torn->answered, got);
+        close(tp[0]); close(tp[1]);
+    }
+    if (tried < 3) printf("SETUP torn: only %d rounds had the reader torn down unanswered\n", tried);
+    report("torn-down-reader-takes-nothing", 4, worst);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     struct sigaction sa = { .sa_handler = on_usr1 };
@@ -457,6 +546,9 @@ int main(void) {
     make_sockets(); make_broken();
     on_other_core(all_cases);
     drop_sockets(); drop_broken();
+
+    side = "here";
+    torn_down();
 
     printf("PROBE_DONE mismatches=%d\n", bad);
     return 0;
