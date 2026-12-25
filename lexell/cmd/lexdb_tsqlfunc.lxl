@@ -27,33 +27,15 @@ type Sym = record { subs: []Stmt; types: []TypeName; names: []str; ret: TypeName
 
 fn unsupported(msg: &str): DbErr { return lexdb_base.err("0A000", &("lexdb: " + msg + " is not supported yet in a function that reads tables")) }
 
-fn hasSub(x: &Expr): bool {
-    match x {
-        Expr.Unary(_, a) { return hasSub(&a) }
-        Expr.Bin(_, a, b) { return hasSub(&a) || hasSub(&b) }
-        Expr.IsNull(a, _) { return hasSub(&a) }
-        Expr.Cast(a, _) { return hasSub(&a) }
-        Expr.Call(n, args, _) {
-            if lexdb_sql.isSubCall(&n) { return true }
-            for a in args { if hasSub(&a) { return true } }
-            return false
-        }
-        else { return false }
+fn paramSub(y: &Expr, env: &[]Expr): Option[Expr] {
+    match y {
+        Expr.Param(n) { return if n >= 1 && n <= len(env) { Some(lexdb_sql.cloneExpr(&env[n - 1])) } else { None } }
+        else { return None }
     }
 }
 
 // x with each variable ($n) the expression env has for it.
-fn substE(x: &Expr, env: &[]Expr): Expr {
-    return lexdb_routine.mapE(x, fn(y: &Expr): Option[Expr] {
-        match y {
-            Expr.Param(n) {
-                if n >= 1 && n <= len(env) { return Some(lexdb_sql.cloneExpr(&env[n - 1])) }
-                return None
-            }
-            else { return None }
-        }
-    })
-}
+fn substE(x: &Expr, env: &[]Expr): Expr { return lexdb_routine.mapE(x, fn(y: &Expr): Option[Expr] { return paramSub(y, env) }) }
 
 // x with the numbers of its subqueries moved on by base.
 fn shiftSubs(x: &Expr, base: int): Expr {
@@ -84,16 +66,8 @@ fn shiftSubs(x: &Expr, base: int): Expr {
 // A statement of the body (a subquery) with the variables put in: an expression that is itself a subquery's value cannot be
 // (its number would be of another list).
 fn substS(s: &Stmt, env: &[]Expr): Result[Stmt, DbErr] {
-    for x in env { if hasSub(&x) { return Err(unsupported("a variable that holds the result of a query, read in another query")) } }
-    return Ok(lexdb_routine.mapStmt(s, fn(y: &Expr): Option[Expr] {
-        match y {
-            Expr.Param(n) {
-                if n >= 1 && n <= len(env) { return Some(lexdb_sql.cloneExpr(&env[n - 1])) }
-                return None
-            }
-            else { return None }
-        }
-    }))
+    for x in env { if lexdb_sql.hasSubExpr(&x) { return Err(unsupported("a variable that holds the result of a query, read in another query")) } }
+    return Ok(lexdb_routine.mapStmt(s, fn(y: &Expr): Option[Expr] { return paramSub(y, env) }))
 }
 
 fn firstExpr(s: &Stmt, i: int): Expr {
@@ -129,6 +103,74 @@ fn adopt(g: mut &Sym, s: &Stmt, x: Expr, env: &[]Expr): Result[Expr, DbErr] {
     return Ok(substE(&shiftSubs(&x, base), env))
 }
 
+fn splice(head: &[]TStmt, tail: &[]TStmt, from: int): []TStmt {
+    var out: []TStmt = []
+    for x in head { append(mut &out, x.clone()) }
+    for j in from..len(tail) { append(mut &out, tail[j].clone()) }
+    return out
+}
+
+fn runDeclare(g: mut &Sym, t: &TStmt, env: mut &[]Expr): Result[Unit, DbErr] {
+    for n in 0..len(t.names) {
+        let idx = varAt(g, &t.names[n])
+        var v = Expr.Lit(Val.Null)
+        for s in t.stmt {
+            if len(s.assign) > 0 && s.assign[0] == t.names[n] {
+                if len(s.from) > 0 { return Err(unsupported("a query in DECLARE")) }
+                v = try adopt(g, &s, firstExpr(&s, 0), env)
+            }
+        }
+        env[idx] = Expr.Cast(v, g.types[idx])
+    }
+    return Ok(Unit{})
+}
+
+fn makeAssignSub(s: &Stmt, n: int, env: &[]Expr): Result[Stmt, DbErr] {
+    var q = try substS(s, env)
+    q.assign = []
+    q.assignAt = []
+    q.items = [q.items[n].clone()]
+    // SELECT @v = ... of several rows keeps the last: the query's order reversed, its first row
+    if q.limit.isNone() {
+        for o in 0..len(q.order) {
+            q.order[o].desc = !q.order[o].desc
+            q.order[o].nullsFirst = !q.order[o].nullsFirst
+        }
+        q.limit = Some(Expr.Lit(Val.Int(1)))
+    }
+    q.use = lexdb_sql.SUB_SCALAR
+    q.params = 0
+    q.src = ""
+    return Ok(q)
+}
+
+fn runAssign(g: mut &Sym, s: &Stmt, env: mut &[]Expr): Result[Unit, DbErr] {
+    if s.kind != lexdb_sql.S_SELECT || len(s.assign) == 0 { return Err(unsupported("this statement")) }
+    var vals: []Expr = []
+    for n in 0..len(s.assign) {
+        if len(s.assign[n]) == 0 || n >= len(s.items) { append(mut &vals, Expr.Lit(Val.Null)); continue }
+        if len(s.from) > 0 {
+            append(mut &g.subs, try makeAssignSub(s, n, env))
+            append(mut &vals, Expr.Call("#sub", [Expr.Lit(Val.Int(len(g.subs) - 1))], false))
+        } else {
+            append(mut &vals, try adopt(g, s, firstExpr(s, n), env))
+        }
+    }
+    for n in 0..len(s.assign) {
+        if len(s.assign[n]) == 0 { continue }
+        let idx = varAt(g, &s.assign[n])
+        env[idx] = Expr.Cast(vals[n].clone(), g.types[idx])
+    }
+    return Ok(Unit{})
+}
+
+fn runIf(g: mut &Sym, t: &TStmt, ts: &[]TStmt, from: int, env: &[]Expr): Result[Expr, DbErr] {
+    let c = try adopt(g, &t.stmt[0], condOf(&t.stmt[0]), env)
+    let a = try run(g, splice(&t.body, ts, from), env.clone())
+    let b = try run(g, splice(&t.els, ts, from), env.clone())
+    return Ok(Expr.Call("case else", [c, a, b], false))
+}
+
 fn run(g: mut &Sym, ts0: []TStmt, env0: []Expr): Result[Expr, DbErr] {
     var ts = ts0
     var env = env0
@@ -136,79 +178,21 @@ fn run(g: mut &Sym, ts0: []TStmt, env0: []Expr): Result[Expr, DbErr] {
     while i < len(ts) {
         g.steps += 1
         if g.steps > 400 { return Err(unsupported("a body this branched")) }
-        let t = ts[i].clone()
-        let k = t.kind
+        let k = ts[i].kind
         if k == lexdb_tsqlparse.TS_BLOCK {
-            var rest: []TStmt = []
-            for x in t.body { append(mut &rest, x.clone()) }
-            for j in i + 1..len(ts) { append(mut &rest, ts[j].clone()) }
-            ts = rest
+            ts = splice(&ts[i].body, &ts, i + 1)
             i = 0
             continue
         }
         if k == lexdb_tsqlparse.TS_DECLARE {
-            for n in 0..len(t.names) {
-                let idx = varAt(g, &t.names[n])
-                var v = Expr.Lit(Val.Null)
-                for s in t.stmt {
-                    if len(s.assign) > 0 && s.assign[0] == t.names[n] {
-                        if len(s.from) > 0 { return Err(unsupported("a query in DECLARE")) }
-                        v = try adopt(g, &s, firstExpr(&s, 0), &env)
-                    }
-                }
-                env[idx] = Expr.Cast(v, g.types[idx])
-            }
+            try runDeclare(g, &ts[i], mut &env)
         } else if k == lexdb_tsqlparse.TS_SQL {
-            let s = &t.stmt[0]
-            if s.kind != lexdb_sql.S_SELECT || len(s.assign) == 0 { return Err(unsupported("this statement")) }
-            // each assigned item, in order: a value, or the query's column as a scalar subquery
-            var vals: []Expr = []
-            for n in 0..len(s.assign) {
-                if len(s.assign[n]) == 0 || n >= len(s.items) { append(mut &vals, Expr.Lit(Val.Null)); continue }
-                if len(s.from) > 0 {
-                    var q = try substS(s, &env)
-                    q.assign = []
-                    q.assignAt = []
-                    q.items = [q.items[n].clone()]
-                    // SELECT @v = ... of several rows keeps the last: the query's order reversed, its first row
-                    if q.limit.isNone() {
-                        for o in 0..len(q.order) {
-                            q.order[o].desc = !q.order[o].desc
-                            q.order[o].nullsFirst = !q.order[o].nullsFirst
-                        }
-                        q.limit = Some(Expr.Lit(Val.Int(1)))
-                    }
-                    q.use = lexdb_sql.SUB_SCALAR
-                    q.params = 0
-                    q.src = ""
-                    append(mut &g.subs, q)
-                    append(mut &vals, Expr.Call("#sub", [Expr.Lit(Val.Int(len(g.subs) - 1))], false))
-                } else {
-                    append(mut &vals, try adopt(g, s, firstExpr(s, n), &env))
-                }
-            }
-            for n in 0..len(s.assign) {
-                if len(s.assign[n]) == 0 { continue }
-                let idx = varAt(g, &s.assign[n])
-                env[idx] = Expr.Cast(vals[n].clone(), g.types[idx])
-            }
+            try runAssign(g, &ts[i].stmt[0], mut &env)
         } else if k == lexdb_tsqlparse.TS_IF {
-            let c = try adopt(g, &t.stmt[0], condOf(&t.stmt[0]), &env)
-            var thenL: []TStmt = []
-            var elseL: []TStmt = []
-            for x in t.body { append(mut &thenL, x.clone()) }
-            for x in t.els { append(mut &elseL, x.clone()) }
-            for j in i + 1..len(ts) {
-                append(mut &thenL, ts[j].clone())
-                append(mut &elseL, ts[j].clone())
-            }
-            let a = try run(g, thenL, env.clone())
-            let b = try run(g, elseL, env.clone())
-            return Ok(Expr.Call("case else", [c, a, b], false))
+            return runIf(g, &ts[i], &ts, i + 1, &env)
         } else if k == lexdb_tsqlparse.TS_RETURN {
-            if len(t.stmt) == 0 { return Ok(Expr.Lit(Val.Null)) }
-            let v = try adopt(g, &t.stmt[0], firstExpr(&t.stmt[0], 0), &env)
-            return Ok(Expr.Cast(v, g.ret))
+            if len(ts[i].stmt) == 0 { return Ok(Expr.Lit(Val.Null)) }
+            return Ok(Expr.Cast(try adopt(g, &ts[i].stmt[0], firstExpr(&ts[i].stmt[0], 0), &env), g.ret))
         } else if k == lexdb_tsqlparse.TS_WHILE {
             return Err(unsupported("a WHILE loop"))
         } else if k == lexdb_tsqlparse.TS_EXEC {

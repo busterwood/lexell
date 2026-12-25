@@ -24,8 +24,6 @@ pub const TAG_TDIGEST = 3
 
 // ---- 64-bit deterministic value hash (FNV-1a + SplitMix64 avalanche)
 
-fn rotl64(x: u64, k: int): u64 { return (x << k) | (x >> (64 - k)) }
-
 fn mix64(x: u64): u64 {
     // 4-round 32-bit-lane ARX mixer (non-linear carry diffusion across all 64 bits; cannot overflow u64).
     let m32 = u64(0xffffffff)
@@ -203,6 +201,29 @@ fn pow2Neg(r: int): float {
     return math.fromBits((1023 - r) << 52)
 }
 
+fn readU64LEStr(s: &str, off: int): u64 {
+    return u64(binary.readU32LEStr(s, off)) | (u64(binary.readU32LEStr(s, off + 4)) << 32)
+}
+
+fn checkHllSparse(s: &str): Result[int, DbErr] {
+    if len(s) < 5 { return Err(e("22023", "invalid APPROX_COUNT_DISTINCT sketch data")) }
+    let n = binary.readU32LEStr(s, 1)
+    if len(s) != 5 + n * 8 { return Err(e("22023", "corrupt APPROX_COUNT_DISTINCT sparse sketch")) }
+    return Ok(n)
+}
+
+fn checkHllDense(s: &str): Result[Unit, DbErr] {
+    if len(s) != 1 + HLL_M { return Err(e("22023", "corrupt APPROX_COUNT_DISTINCT dense sketch")) }
+    return Ok(Unit{})
+}
+
+fn hllFinishEst(sum: float, zeros: int): int {
+    let m = float(HLL_M)
+    var est = HLL_ALPHA * m * m / sum
+    if est <= 2.5f * m && zeros > 0 { est = m * (m / float(zeros)).ln() }
+    return int((est + 0.5f).floor())
+}
+
 pub fn (h: &Hll) estimate(): int {
     if h.isEmpty() { return 0 }
     if len(h.dense) == 0 { return len(h.sparse) }
@@ -213,12 +234,7 @@ pub fn (h: &Hll) estimate(): int {
         if r == 0 { zeros += 1 }
         sum += pow2Neg(r)
     }
-    let m = float(HLL_M)
-    var est = HLL_ALPHA * m * m / sum
-    if est <= 2.5f * m && zeros > 0 {
-        est = m * (m / float(zeros)).ln()
-    }
-    return int((est + 0.5f).floor())
+    return hllFinishEst(sum, zeros)
 }
 
 pub fn (h: &Hll) toBytes(): str {
@@ -243,20 +259,13 @@ pub fn hllFromBytes(s: &str): Result[Hll, DbErr] {
     if len(s) == 0 { return Ok(newHll()) }
     let tag = int(s[0])
     if tag == TAG_HLL_SPARSE {
-        if len(s) < 5 { return Err(e("22023", "invalid APPROX_COUNT_DISTINCT sketch data")) }
-        let n = binary.readU32LEStr(s, 1)
-        if len(s) != 5 + n * 8 { return Err(e("22023", "corrupt APPROX_COUNT_DISTINCT sparse sketch")) }
+        let n = try checkHllSparse(s)
         var sp: []u64 = withCapacity(n)
-        for i in 0..n {
-            let off = 5 + i * 8
-            let lo = u64(binary.readU32LEStr(s, off))
-            let hi = u64(binary.readU32LEStr(s, off + 4))
-            append(mut &sp, lo | (hi << 32))
-        }
+        for i in 0..n { append(mut &sp, readU64LEStr(s, 5 + i * 8)) }
         return Ok(Hll{dense: [], sparse: sp})
     }
     if tag == TAG_HLL_DENSE {
-        if len(s) != 1 + HLL_M { return Err(e("22023", "corrupt APPROX_COUNT_DISTINCT dense sketch")) }
+        try checkHllDense(s)
         var d: []byte = withCapacity(HLL_M)
         for i in 0..HLL_M { append(mut &d, s[1 + i]) }
         return Ok(Hll{dense: d, sparse: []})
@@ -266,27 +275,18 @@ pub fn hllFromBytes(s: &str): Result[Hll, DbErr] {
 
 // Fast-path merge of sparse bytes into dense bytes without decoding/allocating when no register improves.
 fn mergeSparseIntoDense(denseStr: &str, sparseStr: &str): Result[str, DbErr] {
-    if len(denseStr) != 1 + HLL_M { return Err(e("22023", "corrupt APPROX_COUNT_DISTINCT dense sketch")) }
-    if len(sparseStr) < 5 { return Err(e("22023", "invalid APPROX_COUNT_DISTINCT sketch data")) }
-    let n = binary.readU32LEStr(sparseStr, 1)
-    if len(sparseStr) != 5 + n * 8 { return Err(e("22023", "corrupt APPROX_COUNT_DISTINCT sparse sketch")) }
+    try checkHllDense(denseStr)
+    let n = try checkHllSparse(sparseStr)
     var changed = false
     for i in 0..n {
-        let off = 5 + i * 8
-        let lo = u64(binary.readU32LEStr(sparseStr, off))
-        let hi = u64(binary.readU32LEStr(sparseStr, off + 4))
-        let h = lo | (hi << 32)
-        let idx = int(h >> 52)
-        if hllRho(h) > denseStr[1 + idx] { changed = true; break }
+        let h = readU64LEStr(sparseStr, 5 + i * 8)
+        if hllRho(h) > denseStr[1 + int(h >> 52)] { changed = true; break }
     }
     if !changed { return Ok(denseStr.toStr()) }
     var out: []byte = withCapacity(1 + HLL_M)
     appendStr(mut &out, denseStr)
     for i in 0..n {
-        let off = 5 + i * 8
-        let lo = u64(binary.readU32LEStr(sparseStr, off))
-        let hi = u64(binary.readU32LEStr(sparseStr, off + 4))
-        let h = lo | (hi << 32)
+        let h = readU64LEStr(sparseStr, 5 + i * 8)
         let idx = int(h >> 52)
         let rho = hllRho(h)
         if rho > out[1 + idx] { out[1 + idx] = rho }
@@ -302,9 +302,8 @@ pub fn hllMergeBytes(a: &str, b: &str): Result[str, DbErr] {
     if ta == TAG_HLL_DENSE && tb == TAG_HLL_SPARSE { return mergeSparseIntoDense(a, b) }
     if ta == TAG_HLL_SPARSE && tb == TAG_HLL_DENSE { return mergeSparseIntoDense(b, a) }
     if ta == TAG_HLL_DENSE && tb == TAG_HLL_DENSE {
-        if len(a) != 1 + HLL_M || len(b) != 1 + HLL_M {
-            return Err(e("22023", "corrupt APPROX_COUNT_DISTINCT dense sketch"))
-        }
+        try checkHllDense(a)
+        try checkHllDense(b)
         var out: []byte = withCapacity(1 + HLL_M)
         append(mut &out, byte(TAG_HLL_DENSE))
         for i in 0..HLL_M {
@@ -323,14 +322,9 @@ pub fn hllMergeBytes(a: &str, b: &str): Result[str, DbErr] {
 pub fn hllEstimateBytes(s: &str): Result[int, DbErr] {
     if len(s) == 0 { return Ok(0) }
     let tag = int(s[0])
-    if tag == TAG_HLL_SPARSE {
-        if len(s) < 5 { return Err(e("22023", "invalid APPROX_COUNT_DISTINCT sketch data")) }
-        let n = binary.readU32LEStr(s, 1)
-        if len(s) != 5 + n * 8 { return Err(e("22023", "corrupt APPROX_COUNT_DISTINCT sparse sketch")) }
-        return Ok(n)
-    }
+    if tag == TAG_HLL_SPARSE { return checkHllSparse(s) }
     if tag == TAG_HLL_DENSE {
-        if len(s) != 1 + HLL_M { return Err(e("22023", "corrupt APPROX_COUNT_DISTINCT dense sketch")) }
+        try checkHllDense(s)
         var sum = 0.0f
         var zeros = 0
         for i in 0..HLL_M {
@@ -338,12 +332,7 @@ pub fn hllEstimateBytes(s: &str): Result[int, DbErr] {
             if r == 0 { zeros += 1 }
             sum += pow2Neg(r)
         }
-        let m = float(HLL_M)
-        var est = HLL_ALPHA * m * m / sum
-        if est <= 2.5f * m && zeros > 0 {
-            est = m * (m / float(zeros)).ln()
-        }
-        return Ok(int((est + 0.5f).floor()))
+        return Ok(hllFinishEst(sum, zeros))
     }
     return Err(e("22023", "invalid APPROX_COUNT_DISTINCT sketch tag"))
 }

@@ -107,28 +107,59 @@ fn broken(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, v: &Table, plan: &P
     }
 }
 
+fn dropViews(txn: mut &lexdb_store.Txn, names: &[]str) {
+    for b in names {
+        lexdb_catalog.catDel(txn, &b)
+        lexdb_catalog.catDel(txn, &(lexdb_catalog.ACL_PRE + lexdb_catalog.relObj(&b)))
+    }
+}
+
+fn depErr(head: &str, detail: &[]str): DbErr {
+    return lexdb_base.errDetail("2BP01", &(head + " because other objects depend on it"),
+                                &strings.join(detail, "\n"), "Use DROP ... CASCADE to drop the dependent objects too.")
+}
+
+fn depLine(v: &Table, k: &str, deps: &[]str, selfLabel: &str): str {
+    var on = selfLabel.toStr()
+    if !lexdb_base.hasStr(&v.deps, k) {
+        for d in v.deps { if d != k && lexdb_base.hasStr(deps, &d) { on = "view " + lexdb_sql.shown(&d); break } }
+    }
+    return "view " + lexdb_sql.shown(&v.name) + " depends on " + on
+}
+
+fn ts5074(v: &Table, col: &str): DbErr {
+    return err("TS5074", &("The object '" + lexdb_sql.baseName(&v.name) + "' is dependent on column '" + col + "'."))
+}
+
+fn shownOr(spell: &str, name: &str): str { return if len(spell) > 0 { spell.clone() } else { name.clone() } }
+
 // After ALTER TABLE wrote table k's new definition: its DROP COLUMN actions checked against the views that read k (see the
 // head of the file), in the door's dialect (s.mdialect).
 pub fn afterAlter(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt, k: &str, plan: &PlanFn, bump: &BumpFn): Result[Unit, DbErr] {
     var col = ""
     var cascade = false
     var cols = false
+    var hasType = false
     for a in s.alters {
         if a.kind == lexdb_sql.A_DROP_COL {
             if len(col) == 0 { col = a.name.clone() }
             if a.cascade { cascade = true }
         }
+        if a.kind == lexdb_sql.A_TYPE { hasType = true }
         if a.kind == lexdb_sql.A_ADD || a.kind == lexdb_sql.A_DROP_COL || a.kind == lexdb_sql.A_TYPE || a.kind == lexdb_sql.A_RENAME_COL { cols = true }
     }
     // (the assertions that read the table: INVALID, as Oracle's)
     if cols { try lexdb_assert.columnsChanged(st, txn, k) }
-    // SQL Server: ALTER COLUMN of a column a view WITH SCHEMABINDING names is 5074
-    if s.mdialect == lexdb_sql.MD_TSQL {
+    let tsql = s.mdialect == lexdb_sql.MD_TSQL
+    var all: []Table = []
+    if tsql && hasType {
+        all = try lexdb_catalog.allViews(st, txn)
+        // SQL Server: ALTER COLUMN of a column a view WITH SCHEMABINDING names is 5074
         for a in s.alters {
             if a.kind != lexdb_sql.A_TYPE { continue }
-            for v in try lexdb_catalog.allViews(st, txn) {
+            for v in all {
                 if lexdb_sql.viewBound(&v.view) && lexdb_base.hasStr(&v.deps, k) && wordIn(&lexdb_sql.viewKept(&v.view), &a.name) {
-                    return Err(err("TS5074", &("The object '" + lexdb_sql.baseName(&v.name) + "' is dependent on column '" + a.name + "'.")))
+                    return Err(ts5074(&v, &a.name))
                 }
             }
         }
@@ -136,38 +167,29 @@ pub fn afterAlter(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_s
     if len(col) == 0 || s.mdialect == lexdb_sql.MD_ORA { return Ok(Unit{}) }
     let deps = try lexdb_catalog.dependentViews(st, txn, k)
     if len(deps) == 0 { return Ok(Unit{}) }
-    var views: []Table = []
-    for v in try lexdb_catalog.allViews(st, txn) { if lexdb_base.hasStr(&deps, &v.name) { append(mut &views, v) } }
+    if len(all) == 0 { all = try lexdb_catalog.allViews(st, txn) }
     let rel = lexdb_sql.baseName(k)
-    if s.mdialect == lexdb_sql.MD_TSQL {
-        // SQL Server: a view WITH SCHEMABINDING that reads the table and uses the column keeps it
-        for v in views {
-            if !lexdb_sql.viewBound(&v.view) || !lexdb_base.hasStr(&v.deps, k) { continue }
-            if (try broken(st, txn, &v, plan)).isSome() { return Err(err("TS5074", &("The object '" + lexdb_sql.baseName(&v.name) + "' is dependent on column '" + col + "'."))) }
-        }
-        return Ok(Unit{})
-    }
-    // PostgreSQL: the views that use the column (directly, or through a view that does)
+    let selfLabel = "column " + col + " of table " + rel
     var bad: []str = []
     var detail: []str = []
-    for v in views {
+    for v in all {
+        if !lexdb_base.hasStr(&deps, &v.name) { continue }
+        if tsql {
+            // SQL Server: a view WITH SCHEMABINDING that reads the table and uses the column keeps it
+            if lexdb_sql.viewBound(&v.view) && lexdb_base.hasStr(&v.deps, k) && (try broken(st, txn, &v, plan)).isSome() {
+                return Err(ts5074(&v, &col))
+            }
+            continue
+        }
+        // PostgreSQL: the views that use the column (directly, or through a view that does)
         if (try broken(st, txn, &v, plan)).isNone() { continue }
         append(mut &bad, v.name.clone())
-        var under = ""
-        for d in v.deps { if len(under) == 0 && d != k && lexdb_base.hasStr(&deps, &d) { under = d.clone() } }
-        let on = if lexdb_base.hasStr(&v.deps, k) || len(under) == 0 { "column " + col + " of table " + rel } else { "view " + lexdb_sql.shown(&under) }
-        append(mut &detail, "view " + lexdb_sql.shown(&v.name) + " depends on " + on)
+        append(mut &detail, depLine(&v, k, &deps, &selfLabel))
     }
-    if len(bad) == 0 { return Ok(Unit{}) }
-    if !cascade {
-        return Err(lexdb_base.errDetail("2BP01", &("cannot drop column " + col + " of table " + rel + " because other objects depend on it"),
-                                        &strings.join(&detail, "\n"), "Use DROP ... CASCADE to drop the dependent objects too."))
-    }
+    if tsql || len(bad) == 0 { return Ok(Unit{}) }
+    if !cascade { return Err(depErr(&("cannot drop " + selfLabel), &detail)) }
     // (the views and their grants, as DROP VIEW ... CASCADE drops them)
-    for b in bad {
-        lexdb_catalog.catDel(txn, &b)
-        lexdb_catalog.catDel(txn, &(lexdb_catalog.ACL_PRE + lexdb_catalog.relObj(&b)))
-    }
+    dropViews(txn, &bad)
     return bump(st, txn)
 }
 
@@ -209,7 +231,7 @@ pub fn boundOver(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sq
     if s.mdialect != lexdb_sql.MD_TSQL || !lexdb_sql.viewBound(&s.index) || len(deps) == 0 { return Ok(Unit{}) }
     for v in try lexdb_catalog.allViews(st, txn) {
         if !lexdb_base.hasStr(deps, &v.name) || lexdb_sql.viewBound(&v.view) { continue }
-        let vn = if len(s.spell) > 0 { s.spell.clone() } else { lexdb_sql.baseName(&s.table) }
+        let vn = shownOr(&s.spell, &lexdb_sql.baseName(&s.table))
         let on = (if lexdb_sql.isQual(&v.name) { lexdb_sql.schemaOf(&v.name) } else { "dbo" }) + "." + lexdb_sql.baseName(&v.name)
         return Err(err("TS4513", &("Cannot schema bind view '" + vn + "'. '" + on + "' is not schema bound.")))
     }
@@ -261,26 +283,18 @@ pub fn dropTable(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sq
     }
     if s.cascade {
         // (the views and their grants, as DROP VIEW ... CASCADE drops them)
-        for b in deps {
-            lexdb_catalog.catDel(txn, &b)
-            lexdb_catalog.catDel(txn, &(lexdb_catalog.ACL_PRE + lexdb_catalog.relObj(&b)))
-        }
+        dropViews(txn, &deps)
         return Ok(Unit{})
     }
     // (PostgreSQL's DETAIL: the foreign keys of other tables on it, then the views; CASCADE drops the keys where the executor
     // unlinks the table)
     var detail = try fkLines(st, txn, k)
     if len(deps) == 0 && len(detail) == 0 { return Ok(Unit{}) }
+    let selfLabel = "table " + lexdb_sql.shown(k)
     for v in try lexdb_catalog.allViews(st, txn) {
-        if !lexdb_base.hasStr(&deps, &v.name) { continue }
-        var on = ""
-        if lexdb_base.hasStr(&v.deps, k) { on = "table " + lexdb_sql.shown(k) } else {
-            for d in v.deps { if len(on) == 0 && lexdb_base.hasStr(&deps, &d) { on = "view " + lexdb_sql.shown(&d) } }
-        }
-        append(mut &detail, "view " + lexdb_sql.shown(&v.name) + " depends on " + on)
+        if lexdb_base.hasStr(&deps, &v.name) { append(mut &detail, depLine(&v, k, &deps, &selfLabel)) }
     }
-    return Err(lexdb_base.errDetail("2BP01", &("cannot drop table " + lexdb_sql.shown(k) + " because other objects depend on it"),
-                                    &strings.join(&detail, "\n"), "Use DROP ... CASCADE to drop the dependent objects too."))
+    return Err(depErr(&("cannot drop " + selfLabel), &detail))
 }
 
 // PostgreSQL's DETAIL lines for the foreign keys of other tables that reference table k ("constraint fk on table c depends on
@@ -310,11 +324,18 @@ fn fkLines(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, k: &str): Result[[
 // door's with dbo for public): per view the relations its query reads (its kept dependencies), and of those the columns its text
 // names (by name, qualified by the relation or an alias, or all of them for *). Rows: view_catalog, view_schema, view_name,
 // table_catalog, table_schema, table_name[, column_name].
+fn pushUsage(out: mut &[][]lexdb_sql.Val, db: &str, vs: &str, vn: &str, cs: &str, cn: &str, col: &str, withCol: bool) {
+    var r: []lexdb_sql.Val = [tv(db), tv(vs), tv(vn), tv(db), tv(cs), tv(cn)]
+    if withCol { append(mut &r, tv(col)) }
+    append(out, r)
+}
+
 pub fn usageRows(snap: &lexdb_catalog.CatSnap, cols: bool, db: &str): [][]lexdb_sql.Val {
     var out: [][]lexdb_sql.Val = []
     for v in snap.views {
         if lexdb_base.isTempSchema(&v.schema) { continue }
         let refs = if cols { refsOf(&lexdb_sql.viewKept(&v.t.view)) } else { [] }
+        let vn = shownOr(&v.t.spell, &v.name)
         for d in v.t.deps {
             var dt = -1
             var isView = false
@@ -329,20 +350,16 @@ pub fn usageRows(snap: &lexdb_catalog.CatSnap, cols: bool, db: &str): [][]lexdb_
             }
             if dt < 0 { continue }
             let ct = if isView { &snap.views[dt] } else { &snap.tabs[dt] }
-            var used: []str = []
-            if cols {
-                for c in ct.t.cols {
-                    if lexdb_catalog.hiddenName(&c.name) || c.name == lexdb_catalog.ROWID { continue }
-                    if usesCol(&refs, &lexdb_sql.baseName(&d), &c.name) { append(mut &used, lexdb_sql.colShown(&c)) }
-                }
-            } else {
-                append(mut &used, "")
+            let cn = shownOr(&ct.t.spell, &ct.name)
+            if !cols {
+                pushUsage(mut &out, db, &v.schema, &vn, &ct.schema, &cn, "", false)
+                continue
             }
-            for u in used {
-                var r: []lexdb_sql.Val = [tv(db), tv(&v.schema), tv(&(if len(v.t.spell) > 0 { v.t.spell.clone() } else { v.name.clone() })), tv(db), tv(&ct.schema),
-                                          tv(&(if len(ct.t.spell) > 0 { ct.t.spell.clone() } else { ct.name.clone() }))]
-                if cols { append(mut &r, tv(&u)) }
-                append(mut &out, r)
+            for c in ct.t.cols {
+                if lexdb_catalog.hiddenName(&c.name) || c.name == lexdb_catalog.ROWID { continue }
+                if usesCol(&refs, &lexdb_sql.baseName(&d), &c.name) {
+                    pushUsage(mut &out, db, &v.schema, &vn, &ct.schema, &cn, &lexdb_sql.colShown(&c), true)
+                }
             }
         }
     }
@@ -354,6 +371,13 @@ fn tv(s: &str): lexdb_sql.Val { return lexdb_sql.Val.Text(s.toStr()) }
 // The names a view's query text refers to: each a name and its qualifier ("" none), lower case; "*" for a star.
 type Ref = record { qual: str; name: str }
 
+fn scanTo(text: &str, from: int, stop: byte): int {
+    var j = from
+    let n = len(text)
+    while j < n && text[j] != stop { j += 1 }
+    return j
+}
+
 fn refsOf(text: &str): []Ref {
     var words: []str = []        // the names, and "." and "*" between them
     var i = 0
@@ -361,19 +385,15 @@ fn refsOf(text: &str): []Ref {
     while i < n {
         let c = text[i]
         if c == '\'' {
-            i += 1
-            while i < n && text[i] != '\'' { i += 1 }
-            i += 1
+            i = scanTo(text, i + 1, '\'') + 1
             continue
         }
         if c == '-' && i + 1 < n && text[i + 1] == '-' {
-            while i < n && text[i] != '\n' { i += 1 }
+            i = scanTo(text, i, '\n')
             continue
         }
         if c == '[' || c == '"' {
-            let close: byte = if c == '[' { ']' } else { '"' }
-            var j = i + 1
-            while j < n && text[j] != close { j += 1 }
+            let j = scanTo(text, i + 1, if c == '[' { ']' } else { '"' })
             append(mut &words, strings.toLowerAscii(&text[i + 1..min(j, n)]))
             i = j + 1
             continue

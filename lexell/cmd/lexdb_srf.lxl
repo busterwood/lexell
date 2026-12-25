@@ -41,6 +41,193 @@ pub type Fn = record {
 // caller's: a catalog relation, a sequence's).
 pub fn ours(name: &str): bool { return !strings.startsWith(name, "#") || strings.startsWith(name, "#values:") }
 
+fn emitRows(src: [][]Val, cap: int, ordin: bool, tick: bool, held: &fn(&[]Val, bool): Result[Unit, DbErr], out: mut &[][]Val): Result[Unit, DbErr] {
+    var rows = src
+    var n = 0
+    for i in 0..len(rows) {
+        if cap >= 0 && len(out) >= cap { break }
+        n += 1
+        var r = replace(mut &rows[i], [])
+        if ordin { append(mut &r, Val.Int(n)) }
+        try held(&r, tick)
+        append(mut &out, r)
+    }
+    return Ok(Unit{})
+}
+
+fn srfValues(f: &Fn, av: mut &[]Val, zone: &lexdb_time.Zone): Result[[][]Val, DbErr] {
+    var out: [][]Val = []
+    let k = len(f.oids)
+    var i = 0
+    // T-SQL: '' in a column of numbers is 0 (design/lexdb-tds.md, section 13)
+    while i + k <= len(av) {
+        var row: []Val = []
+        for c in 0..k {
+            let ty = lexdb_sql.oidType(f.oids[c])
+            let blank = f.tsql && (ty.kind == lexdb_sql.K_INT || ty.kind == lexdb_sql.K_FLOAT) &&
+                        lexdb_ops.kindOf(&av[i + c]) == lexdb_sql.K_TEXT &&
+                        len(strings.trim(&lexdb_sql.text(&av[i + c]))) == 0
+            let v = replace(mut &av[i + c], Val.Null)
+            append(mut &row, if ty.kind == lexdb_sql.K_TEXT { v } else if blank { try lexdb_ops.coerceZ(Val.Int(0), &ty, zone) } else { try lexdb_ops.coerceZ(v, &ty, zone) })
+        }
+        append(mut &out, row)
+        i += k
+    }
+    return Ok(out)
+}
+
+fn srfRegex(f: &Fn, av: &[]Val, held: &fn(&[]Val, bool): Result[Unit, DbErr], call: &fn(&str, &[]Val): Result[Val, DbErr]): Result[[][]Val, DbErr] {
+    var out: [][]Val = []
+    let v = try call(&f.name, av)
+    match parts(&v) {
+        Some(ps) {
+            var src: [][]Val = []
+            for p in ps {
+                if f.cap >= 0 && len(src) >= f.cap { break }
+                append(mut &src, [match p { Some(t) { Val.Text(t.clone()) } None { Val.Null } }])
+            }
+            try emitRows(src, f.cap, f.ordin, false, held, mut &out)
+        }
+        None {}
+    }
+    return Ok(out)
+}
+
+fn optArg(av: &[]Val, i: int): Val { return if i < len(av) { av[i].clone() } else { Val.Null } }
+
+fn oidAt(oids: &[]int, c: int): int { return if c < len(oids) { oids[c] } else { lexdb_sql.OID_TEXT } }
+
+fn coerceJsonCell(v: &Val, oid: int, zone: &lexdb_time.Zone): Result[Val, DbErr] {
+    let ty = lexdb_sql.oidType(oid)
+    if lexdb_ops.isNull(v) || ty.kind == lexdb_sql.K_TEXT { return Ok(v.clone()) }
+    var cv = v.clone()
+    if ty.kind == lexdb_sql.K_NUM || ty.kind == lexdb_sql.K_INT {
+        match cv { Val.Bool(b) { cv = Val.Int(if b { 1 } else { 0 }) } else {} }
+    }
+    return lexdb_ops.coerceZ(cv, &ty, zone)
+}
+
+fn srfJsonTable(f: &Fn, av: &[]Val, zone: &lexdb_time.Zone, held: &fn(&[]Val, bool): Result[Unit, DbErr]): Result[[][]Val, DbErr] {
+    let isOpen = strings.startsWith(&f.name, "openjson_with:")
+    let spec = if isOpen { f.name[14..len(f.name)].toStr() } else { f.name[11..len(f.name)].toStr() }
+    let doc = optArg(av, 0)
+    let path = optArg(av, 1)
+    let onErr = if len(av) >= 3 { match av[2] { Val.Int(x) { x } else { 0 } } } else { 0 }
+    var passing: []lexdb_json.PassVar = []
+    var pi = 3
+    while pi + 1 < len(av) {
+        append(mut &passing, lexdb_json.PassVar{name: lexdb_sql.text(&av[pi]), val: av[pi + 1].clone(), oid: lexdb_ops.kindOid(&av[pi + 1])})
+        pi += 2
+    }
+    var coerced: [][]Val = []
+    for rr in try lexdb_json.jsonTableRows(&doc, &path, &passing, &spec, isOpen, onErr, zone) {
+        if f.cap >= 0 && len(coerced) >= f.cap { break }
+        var row: []Val = []
+        for c in 0..len(rr) { append(mut &row, try coerceJsonCell(&rr[c], oidAt(&f.oids, c), zone)) }
+        append(mut &coerced, row)
+    }
+    var out: [][]Val = []
+    try emitRows(coerced, f.cap, false, false, held, mut &out)
+    return Ok(out)
+}
+
+fn srfJson(f: &Fn, av: &[]Val, zone: &lexdb_time.Zone, held: &fn(&[]Val, bool): Result[Unit, DbErr]): Result[[][]Val, DbErr] {
+    var out: [][]Val = []
+    if f.name == "jsonb_path_query" {
+        if len(av) < 2 || len(av) > 4 { return Err(e("42883", "jsonb_path_query takes 2 to 4 arguments")) }
+        let silent = if len(av) >= 4 { lexdb_ops.truth(&av[3]).unwrapOr(false) } else { false }
+        try emitRows(try lexdb_json.jsonbPathQueryRows(&av[0], &av[1], &optArg(av, 2), silent, zone), f.cap, f.ordin, false, held, mut &out)
+        return Ok(out)
+    }
+    if f.name == "openjson" {
+        if len(av) < 1 || len(av) > 2 { return Err(e("42883", "OPENJSON takes 1 or 2 arguments")) }
+        try emitRows(try lexdb_json.openJsonDefault(&av[0], &optArg(av, 1), zone), f.cap, false, false, held, mut &out)
+        return Ok(out)
+    }
+    if len(av) != 1 { return Err(e("42883", &(f.name + " takes 1 argument"))) }
+    let jsonb = strings.startsWith(&f.name, "jsonb_")
+    let asText = strings.endsWith(&f.name, "_text")
+    let src = if strings.contains(&f.name, "_each") { try lexdb_json.eachRows(&av[0], asText, jsonb) }
+              else if strings.contains(&f.name, "_array_") { try lexdb_json.arrayElemRows(&av[0], asText, jsonb) }
+              else { try lexdb_json.objectKeyRows(&av[0], jsonb) }
+    try emitRows(src, f.cap, f.ordin, false, held, mut &out)
+    return Ok(out)
+}
+
+fn takeCoerce(av: mut &[]Val, i: int, ty: &lexdb_sql.TypeName, zone: &lexdb_time.Zone): Result[Val, DbErr] {
+    return lexdb_ops.coerceZ(replace(mut &av[i], Val.Null), ty, zone)
+}
+
+fn seriesStepDir(av: mut &[]Val, ty: &lexdb_sql.TypeName, isTs: bool, zone: &lexdb_time.Zone, stepOut: mut &Val): Result[int, DbErr] {
+    let step = if isTs { try takeCoerce(av, 2, &lexdb_sql.oidType(lexdb_sql.OID_IVAL), zone) }
+               else if len(av) > 2 { try takeCoerce(av, 2, ty, zone) }
+               else { try lexdb_ops.coerce(Val.Int(1), ty) }
+    let dir = if isTs { match step { Val.Ival(iv) { lexdb_time.ivalCmp(&iv, &lexdb_time.Ival{months: 0, days: 0, us: 0}) } else { 0 } } }
+              else { try lexdb_ops.compare(&step, &(try lexdb_ops.coerce(Val.Int(0), ty))) }
+    if dir == 0 { return Err(e("22023", "step size cannot equal zero")) }
+    let _old = replace(stepOut, step)
+    return Ok(dir)
+}
+
+fn seriesNext(v: &Val, step: &Val, ty: &lexdb_sql.TypeName, isTs: bool, zone: &lexdb_time.Zone): Option[Val] {
+    let x = match lexdb_ops.arithZ(lexdb_ops.OP_ADD, v, step, zone) { Ok(r) { r } Err(_) { return None } }
+    if !isTs && ty.kind == lexdb_sql.K_INT { return match lexdb_ops.coerce(x, ty) { Ok(r) { Some(r) } Err(_) { None } } }
+    return Some(x)
+}
+
+fn srfSeries(f: &Fn, av: mut &[]Val, zone: &lexdb_time.Zone, held: &fn(&[]Val, bool): Result[Unit, DbErr]): Result[[][]Val, DbErr] {
+    for a in av { if lexdb_ops.isNull(&a) { return Ok([]) } }
+    let ty = lexdb_sql.oidType(f.oids[0])
+    let isTs = ty.kind == lexdb_sql.K_TS || ty.kind == lexdb_sql.K_TSTZ
+    var v = try takeCoerce(av, 0, &ty, zone)
+    let stop = try takeCoerce(av, 1, &ty, zone)
+    var step = Val.Null
+    let dir = try seriesStepDir(av, &ty, isTs, zone, mut &step)
+    var out: [][]Val = []
+    var n = 0
+    while true {
+        let c = try lexdb_ops.compare(&v, &stop)
+        if (dir > 0 && c > 0) || (dir < 0 && c < 0) || (f.cap >= 0 && len(out) >= f.cap) { break }
+        n += 1
+        var row: []Val = [v.clone()]
+        if f.ordin { append(mut &row, Val.Int(n)) }
+        try held(&row, true)
+        append(mut &out, row)
+        match seriesNext(&v, &step, &ty, isTs, zone) { Some(x) { v = x } None { break } }
+    }
+    return Ok(out)
+}
+
+fn srfUnnest(f: &Fn, av: &[]Val, held: &fn(&[]Val, bool): Result[Unit, DbErr]): Result[[][]Val, DbErr] {
+    // unnest: the arrays side by side, the shorter padded with NULLs
+    var cols: [][]Val = []
+    var most = 0
+    for k in 0..len(av) {
+        var vals: []Val = []
+        match av[k] {
+            Val.Text(x) {
+                let et = lexdb_sql.oidType(f.oids[k])
+                for part in try lexdb_ops.arrayParts(&x) {
+                    append(mut &vals, match part { Some(p) { try lexdb_ops.coerce(Val.Text(p), &et) } None { Val.Null } })
+                }
+            }
+            else {}
+        }
+        if len(vals) > most { most = len(vals) }
+        append(mut &cols, vals)
+    }
+    var src: [][]Val = []
+    let lim = if f.cap >= 0 && f.cap < most { f.cap } else { most }
+    for i in 0..lim {
+        var row: []Val = []
+        for k in 0..len(cols) { append(mut &row, if i < len(cols[k]) { replace(mut &cols[k][i], Val.Null) } else { Val.Null }) }
+        append(mut &src, row)
+    }
+    var out: [][]Val = []
+    try emitRows(src, f.cap, f.ordin, true, held, mut &out)
+    return Ok(out)
+}
+
 // The rows of f over its arguments' values. Each row made of a series, an
 // array or a match is given to held first (its bytes counted against the
 // run's budget; tick: a step of the run's, the series' and arrays' rows);
@@ -48,232 +235,31 @@ pub fn ours(name: &str): bool { return !strings.startsWith(name, "#") || strings
 pub fn rows(f: &Fn, args: []Val, zone: &lexdb_time.Zone, held: &fn(&[]Val, bool): Result[Unit, DbErr],
             call: &fn(&str, &[]Val): Result[Val, DbErr]): Result[[][]Val, DbErr] {
     var av = args
-    var rows: [][]Val = []
-    let cap = f.cap
-    if f.name == "pg_available_extensions" {
-        // none
-    } else if f.name == "pg_partition_ancestors" {
+    if f.name == "pg_available_extensions" { return Ok([]) }
+    if f.name == "pg_partition_ancestors" {
         // no partitions in lexdb: a relation is its only ancestor
+        var out: [][]Val = []
         if len(av) == 1 && !lexdb_ops.isNull(&av[0]) {
             let o = lexdb_ops.oidArg(&av[0]).unwrapOr(0)
             var row: []Val = [Val.Reg(o, o.toStr())]
             if f.ordin { append(mut &row, Val.Int(1)) }
-            append(mut &rows, row)
+            append(mut &out, row)
         }
-    } else if strings.startsWith(&f.name, "#values:") {
-        let k = len(f.oids)
-        var i = 0
-        // T-SQL: '' in a column of numbers is 0 (design/lexdb-tds.md, section 13)
-        while i + k <= len(av) {
-            var row: []Val = []
-            for c in 0..k {
-                let ty = lexdb_sql.oidType(f.oids[c])
-                let blank = f.tsql && (ty.kind == lexdb_sql.K_INT || ty.kind == lexdb_sql.K_FLOAT) && lexdb_ops.kindOf(&av[i + c]) == lexdb_sql.K_TEXT &&
-                            len(strings.trim(&lexdb_sql.text(&av[i + c]))) == 0
-                append(mut &row, if ty.kind == lexdb_sql.K_TEXT { replace(mut &av[i + c], Val.Null) } else if blank { try lexdb_ops.coerceZ(Val.Int(0), &ty, zone) } else { try lexdb_ops.coerceZ(replace(mut &av[i + c], Val.Null), &ty, zone) })
-            }
-            append(mut &rows, row)
-            i += k
-        }
-    } else if f.name == "tsql_regexp_matches" || f.name == "tsql_regexp_split_to_table" {
-        // SQL Server 2025's: a row per match (match_id, start_position, end_position, match_value, substring_matches), per piece (value, ordinal)
-        for row in (if f.name == "tsql_regexp_matches" { try lexdb_lib.tsqlMatchRows(&av) } else { try lexdb_lib.tsqlSplitRows(&av) }) {
-            if cap >= 0 && len(rows) >= cap { break }
-            try held(&row, false)
-            append(mut &rows, row)
-        }
-    } else if f.name == "regexp_matches" || f.name == "regexp_split_to_table" || f.name == "string_to_table" {
-        let v = try call(&f.name, &av)
-        match parts(&v) {
-            Some(ps) {
-                for i in 0..len(ps) {
-                    if cap >= 0 && len(rows) >= cap { break }
-                    var row: []Val = [match ps[i] { Some(t) { Val.Text(t.clone()) } None { Val.Null } }]
-                    if f.ordin { append(mut &row, Val.Int(i + 1)) }
-                    try held(&row, false)
-                    append(mut &rows, row)
-                }
-            }
-            None {}
-        }
-    } else if f.name == "json_each" || f.name == "jsonb_each" || f.name == "json_each_text" || f.name == "jsonb_each_text" {
-        if len(av) != 1 { return Err(e("42883", &(f.name + " takes 1 argument"))) }
-        let jsonb = f.name == "jsonb_each" || f.name == "jsonb_each_text"
-        let asText = f.name == "json_each_text" || f.name == "jsonb_each_text"
-        var n = 0
-        for row in try lexdb_json.eachRows(&av[0], asText, jsonb) {
-            if cap >= 0 && len(rows) >= cap { break }
-            n += 1
-            var r = row
-            if f.ordin { append(mut &r, Val.Int(n)) }
-            try held(&r, false)
-            append(mut &rows, r)
-        }
-    } else if f.name == "json_array_elements" || f.name == "jsonb_array_elements" || f.name == "json_array_elements_text" || f.name == "jsonb_array_elements_text" {
-        if len(av) != 1 { return Err(e("42883", &(f.name + " takes 1 argument"))) }
-        let jsonb = f.name == "jsonb_array_elements" || f.name == "jsonb_array_elements_text"
-        let asText = f.name == "json_array_elements_text" || f.name == "jsonb_array_elements_text"
-        var n = 0
-        for row in try lexdb_json.arrayElemRows(&av[0], asText, jsonb) {
-            if cap >= 0 && len(rows) >= cap { break }
-            n += 1
-            var r = row
-            if f.ordin { append(mut &r, Val.Int(n)) }
-            try held(&r, false)
-            append(mut &rows, r)
-        }
-    } else if f.name == "json_object_keys" || f.name == "jsonb_object_keys" {
-        if len(av) != 1 { return Err(e("42883", &(f.name + " takes 1 argument"))) }
-        let jsonb = f.name == "jsonb_object_keys"
-        var n = 0
-        for row in try lexdb_json.objectKeyRows(&av[0], jsonb) {
-            if cap >= 0 && len(rows) >= cap { break }
-            n += 1
-            var r = row
-            if f.ordin { append(mut &r, Val.Int(n)) }
-            try held(&r, false)
-            append(mut &rows, r)
-        }
-    } else if f.name == "jsonb_path_query" {
-        if len(av) < 2 || len(av) > 4 { return Err(e("42883", "jsonb_path_query takes 2 to 4 arguments")) }
-        let vars = if len(av) >= 3 { av[2].clone() } else { Val.Null }
-        let silent = if len(av) >= 4 { lexdb_ops.truth(&av[3]).unwrapOr(false) } else { false }
-        var n = 0
-        for row in try lexdb_json.jsonbPathQueryRows(&av[0], &av[1], &vars, silent, zone) {
-            if cap >= 0 && len(rows) >= cap { break }
-            n += 1
-            var r = row
-            if f.ordin { append(mut &r, Val.Int(n)) }
-            try held(&r, false)
-            append(mut &rows, r)
-        }
-    } else if f.name == "openjson" {
-        if len(av) < 1 || len(av) > 2 { return Err(e("42883", "OPENJSON takes 1 or 2 arguments")) }
-        let p = if len(av) >= 2 { av[1].clone() } else { Val.Null }
-        for row in try lexdb_json.openJsonDefault(&av[0], &p, zone) {
-            if cap >= 0 && len(rows) >= cap { break }
-            try held(&row, false)
-            append(mut &rows, row)
-        }
-    } else if strings.startsWith(&f.name, "json_table:") || strings.startsWith(&f.name, "openjson_with:") {
-        let isOpen = strings.startsWith(&f.name, "openjson_with:")
-        let spec = if isOpen { f.name[14..len(f.name)].toStr() } else { f.name[11..len(f.name)].toStr() }
-        let doc = if len(av) >= 1 { av[0].clone() } else { Val.Null }
-        let path = if len(av) >= 2 { av[1].clone() } else { Val.Null }
-        let onErr = if len(av) >= 3 { match av[2] { Val.Int(x) { x } else { 0 } } } else { 0 }
-        var passing: []lexdb_json.PassVar = []
-        var pi = 3
-        while pi + 1 < len(av) {
-            append(mut &passing, lexdb_json.PassVar{name: lexdb_sql.text(&av[pi]), val: av[pi + 1].clone(), oid: lexdb_ops.kindOid(&av[pi + 1])})
-            pi += 2
-        }
-        let rawRows = try lexdb_json.jsonTableRows(&doc, &path, &passing, &spec, isOpen, onErr, zone)
-        for rr in rawRows {
-            if cap >= 0 && len(rows) >= cap { break }
-            var row: []Val = []
-            for c in 0..len(rr) {
-                let oid = if c < len(f.oids) { f.oids[c] } else { lexdb_sql.OID_TEXT }
-                let ty = lexdb_sql.oidType(oid)
-                if lexdb_ops.isNull(&rr[c]) || ty.kind == lexdb_sql.K_TEXT {
-                    append(mut &row, rr[c].clone())
-                } else {
-                    var cv = rr[c].clone()
-                    if ty.kind == lexdb_sql.K_NUM || ty.kind == lexdb_sql.K_INT {
-                        match cv { Val.Bool(b) { cv = Val.Int(if b { 1 } else { 0 }) } else {} }
-                    }
-                    append(mut &row, try lexdb_ops.coerceZ(cv, &ty, zone))
-                }
-            }
-            try held(&row, false)
-            append(mut &rows, row)
-        }
-    } else if f.name == "generate_series" {
-        for a in av { if lexdb_ops.isNull(&a) { return Ok([]) } }
-        let ty = lexdb_sql.oidType(f.oids[0])
-        if ty.kind == lexdb_sql.K_TS || ty.kind == lexdb_sql.K_TSTZ {
-            // timestamps stepped by an interval; a timestamptz's days and months in the session's zone (9.95)
-            var v = try lexdb_ops.coerceZ(replace(mut &av[0], Val.Null), &ty, zone)
-            let stop = try lexdb_ops.coerceZ(replace(mut &av[1], Val.Null), &ty, zone)
-            let step = try lexdb_ops.coerceZ(replace(mut &av[2], Val.Null), &lexdb_sql.oidType(lexdb_sql.OID_IVAL), zone)
-            let dir = match step { Val.Ival(iv) { lexdb_time.ivalCmp(&iv, &lexdb_time.Ival{months: 0, days: 0, us: 0}) } else { 0 } }
-            if dir == 0 { return Err(e("22023", "step size cannot equal zero")) }
-            var n = 0
-            while true {
-                let c = try lexdb_ops.compare(&v, &stop)
-                if (dir > 0 && c > 0) || (dir < 0 && c < 0) { break }
-                if cap >= 0 && len(rows) >= cap { break }
-                n += 1
-                var row: []Val = [v.clone()]
-                if f.ordin { append(mut &row, Val.Int(n)) }
-                try held(&row, true)
-                append(mut &rows, row)
-                match lexdb_ops.arithZ(lexdb_ops.OP_ADD, &v, &step, zone) {
-                    Ok(x) { v = x }
-                    Err(_) { break }
-                }
-            }
-            return Ok(rows)
-        }
-        let start = try lexdb_ops.coerceZ(replace(mut &av[0], Val.Null), &ty, zone)
-        let stop = try lexdb_ops.coerceZ(replace(mut &av[1], Val.Null), &ty, zone)
-        let step = if len(av) > 2 { try lexdb_ops.coerceZ(replace(mut &av[2], Val.Null), &ty, zone) } else { try lexdb_ops.coerce(Val.Int(1), &ty) }
-        let zero = try lexdb_ops.coerce(Val.Int(0), &ty)
-        let dir = try lexdb_ops.compare(&step, &zero)
-        if dir == 0 { return Err(e("22023", "step size cannot equal zero")) }
-        var v = start
-        var n = 0
-        while true {
-            let c = try lexdb_ops.compare(&v, &stop)
-            if (dir > 0 && c > 0) || (dir < 0 && c < 0) { break }
-            if cap >= 0 && len(rows) >= cap { break }
-            n += 1
-            var row: []Val = [v.clone()]
-            if f.ordin { append(mut &row, Val.Int(n)) }
-            try held(&row, true)
-            append(mut &rows, row)
-            // the next value; past the type's range: the end
-            match lexdb_ops.arithZ(lexdb_ops.OP_ADD, &v, &step, zone) {
-                Ok(x) { v = x }
-                Err(_) { break }
-            }
-            if ty.kind == lexdb_sql.K_INT {
-                match lexdb_ops.coerce(v.clone(), &ty) {
-                    Ok(x) { v = x }
-                    Err(_) { break }
-                }
-            }
-        }
-    } else {
-        // unnest: the arrays side by side, the shorter padded with NULLs
-        var cols: [][]Val = []
-        var most = 0
-        for k in 0..len(av) {
-            var vals: []Val = []
-            match av[k] {
-                Val.Text(x) {
-                    let et = lexdb_sql.oidType(f.oids[k])
-                    for part in try lexdb_ops.arrayParts(&x) {
-                        match part {
-                            Some(p) { append(mut &vals, try lexdb_ops.coerce(Val.Text(p), &et)) }
-                            None { append(mut &vals, Val.Null) }
-                        }
-                    }
-                }
-                else {}
-            }
-            if len(vals) > most { most = len(vals) }
-            append(mut &cols, vals)
-        }
-        for i in 0..most {
-            if cap >= 0 && len(rows) >= cap { break }
-            var row: []Val = []
-            for k in 0..len(cols) { append(mut &row, if i < len(cols[k]) { replace(mut &cols[k][i], Val.Null) } else { Val.Null }) }
-            if f.ordin { append(mut &row, Val.Int(i + 1)) }
-            try held(&row, true)
-            append(mut &rows, row)
-        }
+        return Ok(out)
     }
-    return Ok(rows)
+    if strings.startsWith(&f.name, "#values:") { return srfValues(f, mut &av, zone) }
+    if f.name == "tsql_regexp_matches" || f.name == "tsql_regexp_split_to_table" {
+        // SQL Server 2025's: a row per match (match_id, start_position, end_position, match_value, substring_matches), per piece (value, ordinal)
+        var out: [][]Val = []
+        let src = if f.name == "tsql_regexp_matches" { try lexdb_lib.tsqlMatchRows(&av) } else { try lexdb_lib.tsqlSplitRows(&av) }
+        try emitRows(src, f.cap, false, false, held, mut &out)
+        return Ok(out)
+    }
+    if f.name == "regexp_matches" || f.name == "regexp_split_to_table" || f.name == "string_to_table" { return srfRegex(f, &av, held, call) }
+    if strings.startsWith(&f.name, "json_table:") || strings.startsWith(&f.name, "openjson_with:") { return srfJsonTable(f, &av, zone, held) }
+    if strings.startsWith(&f.name, "json_") || strings.startsWith(&f.name, "jsonb_") || f.name == "openjson" { return srfJson(f, &av, zone, held) }
+    if f.name == "generate_series" { return srfSeries(f, mut &av, zone, held) }
+    return srfUnnest(f, &av, held)
 }
 
 // generate_series in a select list (ProjectSet): its values as a set's (lexdb_lib.srfMark), made as the function's rows in
@@ -347,10 +333,7 @@ pub fn expand(vals: &[]Val, oids: &[]int): Result[Option[[][]Val], DbErr] {
     var n = -1
     for v in vals {
         let p = parts(v)
-        match p {
-            Some(x) { if len(x) > n { n = len(x) } }
-            None {}
-        }
+        match p { Some(x) { if len(x) > n { n = len(x) } } None {} }
         append(mut &ps, p)
     }
     if n < 0 { return Ok(None) }
@@ -363,14 +346,12 @@ pub fn expand(vals: &[]Val, oids: &[]int): Result[Option[[][]Val], DbErr] {
                     if k < len(xs) {
                         match xs[k] {
                             Some(t) {
-                                let ty = lexdb_sql.oidType(if c < len(oids) { oids[c] } else { lexdb_sql.OID_TEXT })
+                                let ty = lexdb_sql.oidType(oidAt(oids, c))
                                 append(mut &row, if ty.kind == lexdb_sql.K_REG { Val.Reg(strings.parseIntOpt(&t).unwrapOr(0), t.clone()) } else { try lexdb_ops.coerce(Val.Text(t.clone()), &ty) })
                             }
                             None { append(mut &row, Val.Null) }
                         }
-                    } else {
-                        append(mut &row, Val.Null)
-                    }
+                    } else { append(mut &row, Val.Null) }
                 }
                 None { append(mut &row, vals[c].clone()) }
             }
