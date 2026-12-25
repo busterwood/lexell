@@ -2030,7 +2030,9 @@ fn (net: mut &CoreNet) freeSocketSlot(
             pool.freeOrder(pm, txP, net.sockTxBufOrder(sockIdx))
         }
     }
-    if net.sockPtrRo(sockIdx)[0].sockKind == SOCK_KIND_UNIX && net.sockPtrRo(sockIdx)[0].zcPhys != 0 { pool.freeFrame(pm, net.sockPtrRo(sockIdx)[0].zcPhys) }
+    // A UNIX socket's passed descriptors, or whom a datagram socket has sent to.
+    let kind = net.sockPtrRo(sockIdx)[0].sockKind
+    if (kind == SOCK_KIND_UNIX || kind == SOCK_KIND_UDP) && net.sockPtrRo(sockIdx)[0].zcPhys != 0 { pool.freeFrame(pm, net.sockPtrRo(sockIdx)[0].zcPhys) }
     let hadExt = (net.sockPtrRo(sockIdx)[0].sockFlags & SOCK_F_HAS_EXT) != 0
     if hadExt {
         if net.sockExtDirPhys != 0 {
@@ -2266,6 +2268,87 @@ fn ipv6Top(a: Ipv6Addr): u64 {
     var v: u64 = 0
     for i in 0..8 { v = (v << 8) | u64(a.b[i]) }
     return v
+}
+
+fn ipv6Low(a: Ipv6Addr): u64 {
+    var v: u64 = 0
+    for i in 8..16 { v = (v << 8) | u64(a.b[i]) }
+    return v
+}
+
+// ---- unsolicited datagrams ---------------------------------------------------
+// A service's datagram socket takes from outside the cluster only an answer. It keeps,
+// in a page of its own (zcPhys), whom outside it has sent to: used from the first entry
+// on, and the longest unused one goes when all are taken. So it is bounded, and one
+// socket cannot push out another's.
+
+type UdpPeer = extern value record {
+    pub hi: u64
+    pub lo: u64
+    pub port: u16           // 0: this entry and those after it are free
+    pub pad: u16
+    pub tick: u32           // of the last datagram sent there
+}
+
+const UDP_PEERS: int = 170          // a page
+const UDP_PEER_MS: u32 = 180_000
+
+// Is this a socket of the node's, or an address of the cluster's: what the rule leaves alone.
+fn (net: &CoreNet) udpUnruled(pm: arch.PhysMapper, sIdx: int, a: Ipv6Addr): bool {
+    let lw = net.getSockLw(pm, sIdx)
+    if lw.ownerSvcSlot == 0 && lw.netNs == 0 { return true }
+    if a.isV4Mapped() {
+        let ip = a.toV4()
+        return ip == net.guestIp || net.mesh.isNode(ip) ||
+            (net.extPhys != 0 && extzone.classOf4(pm, net.extPhys, ip) == extzone.CLASS_INSIDE)
+    }
+    return net.isLocalIpv6(a) || (net.extPhys != 0 && extzone.classOf6(pm, net.extPhys, ipv6Top(a)) == extzone.CLASS_INSIDE)
+}
+
+fn (net: mut &CoreNet) noteUdpPeer(pool: mut &pmm.FramePool, pm: arch.PhysMapper, sIdx: int, to: Ipv6Addr, port: u16) {
+    if net.udpUnruled(pm, sIdx, to) { return }
+    var page = net.sockPtrRo(sIdx)[0].zcPhys
+    if page == 0 {
+        match pool.allocZeroed(pm) { Some(p) { page = p } None { return } }
+        net.sockPtr(sIdx)[0].zcPhys = page
+    }
+    let t = pm.sliceMut[UdpPeer](page, UDP_PEERS)
+    let hi = ipv6Top(to)
+    let lo = ipv6Low(to)
+    var at = 0
+    var oldest: u32 = 0
+    for i in 0..UDP_PEERS {
+        if t[i].port == 0 || (t[i].port == port && t[i].lo == lo && t[i].hi == hi) { at = i; break }
+        let age = net.tick -% t[i].tick
+        if age >= oldest { oldest = age; at = i }
+    }
+    t[at] = UdpPeer{ hi: hi, lo: lo, port: port, pad: 0, tick: net.tick }
+}
+
+// May this datagram from outside be given to the socket? It may if the socket is connected
+// to its sender, or has sent there of late.
+fn (net: &CoreNet) udpSolicited(pm: arch.PhysMapper, sIdx: int, from: Ipv6Addr, port: u16): bool {
+    if net.udpUnruled(pm, sIdx, from) { return true }
+    let s = net.sockPtrRo(sIdx)
+    if s[0].remotePort == port {
+        if (s[0].sockFlags & SOCK_F_IPV6) != 0 {
+            if net.hasSockExt(sIdx) {
+                let peer = net.sockExtPtrRo(sIdx)[0].remoteIp6
+                if ipv6Low(peer) == ipv6Low(from) && ipv6Top(peer) == ipv6Top(from) { return true }
+            }
+        } else if from.isV4Mapped() && s[0].remoteIp == from.toV4() {
+            return true
+        }
+    }
+    if s[0].zcPhys == 0 { return false }
+    let t = pm.sliceMut[UdpPeer](s[0].zcPhys, UDP_PEERS)
+    let hi = ipv6Top(from)
+    let lo = ipv6Low(from)
+    for i in 0..UDP_PEERS {
+        if t[i].port == 0 { break }
+        if t[i].port == port && t[i].lo == lo && t[i].hi == hi { return net.tick -% t[i].tick <= UDP_PEER_MS }
+    }
+    return false
 }
 
 // May this sender open a plain TCP connection to a listener here? From outside the
@@ -5048,6 +5131,7 @@ pub fn (net: mut &CoreNet) udpSendToNs(
             if !net.lookupArp(hop, mut &dstMac) { return -11 }
         }
     }
+    net.noteUdpPeer(pool, pm, sockIdx, ipv6FromV4(dstIp), dstPort)
     return net.udpSendPacketExt(pm, data, &dstMac, srcPort, dstIp, dstPort)
 }
 
@@ -5232,6 +5316,7 @@ pub fn (net: mut &CoreNet) udpSendTo6Ns(
         }
         if !net.lookupNdp(hop6, mut &dstMac) { return -11 }
     }
+    net.noteUdpPeer(pool, pm, sockIdx, dstIp6, dstPort)
     return net.udpSendPacketExt6(pm, data, &dstMac, srcIp6, srcPort, dstIp6, dstPort, hopLim)
 }
 
@@ -7109,6 +7194,7 @@ fn (net: mut &CoreNet) handleUdp(pool: mut &pmm.FramePool, pm: arch.PhysMapper, 
     if dstIdx < 0 {
         return
     }
+    if !net.udpSolicited(pm, dstIdx, ipv6FromV4(srcIp), srcPort) { return }
     if net.extPhys != 0 && !net.udpFromAllowed(pm, dstIdx, extzone.classOf4(pm, net.extPhys, srcIp), srcPort) { return }
     let copyLen = if payloadLen > SOCK_BUF_SIZE { SOCK_BUF_SIZE } else { payloadLen }
     let rxP     = net.ensureRxBuf(pool, pm, dstIdx)
@@ -7581,6 +7667,7 @@ fn (net: mut &CoreNet) handleUdp6(
 
     let dstIdx = net.matchUdpV6(dstIp6, dstPort, -1)
     if dstIdx < 0 { return }
+    if !net.udpSolicited(pm, dstIdx, srcIp6, srcPort) { return }
     if net.extPhys != 0 && !net.udpFromAllowed(pm, dstIdx, extzone.classOf6(pm, net.extPhys, ipv6Top(srcIp6)), srcPort) { return }
     let copyLen = if payloadLen > SOCK_BUF_SIZE { SOCK_BUF_SIZE } else { payloadLen }
     let rxP     = net.ensureRxBuf(pool, pm, dstIdx)

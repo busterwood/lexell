@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Live KVM probe: established TCP connections that a rule change forbids are closed.
+"""Live KVM probe: established TCP connections that a rule change forbids are closed, and a
+service's datagram socket takes from outside only an answer.
 
 One guest, four cores. Connections are made while they are allowed, then the VIP table, its
 policy rows or the table of external addresses is replaced:
@@ -13,6 +14,11 @@ policy rows or the table of external addresses is replaced:
     outbound of a service without rules                  untouched
     inbound from outside to a port now closed to it      ECONNRESET
     inbound from outside to a socket of the system       untouched
+
+    datagram from outside that nobody asked for          not given to a service,
+                                                         given to the system
+    answer from where the service has sent to            given to the service
+Both without a table of external addresses and with one.
 """
 
 from __future__ import annotations
@@ -204,6 +210,51 @@ static void look(struct client *c) {
 
 /* ---- the cases ---------------------------------------------------------- */
 
+static int udp(int port) {
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port) };
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0 || bind(fd, (void *)&a, sizeof a)) die("udp");
+    return fd;
+}
+/* 0 if a datagram comes within `ms`, else the error */
+static int datagram(int fd, int ms) {
+    struct timeval t = { ms / 1000, ms % 1000 * 1000 };
+    char b[16];
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &t, sizeof t)) die("udp");
+    return recv(fd, b, sizeof b, 0) > 0 ? 0 : errno;
+}
+
+/* The host sends to the service's port and to the system's when the phase says so, and
+ * answers what comes to @UDPPORT@. */
+static void unsolicited(int round, const char *stranger, const char *system_name, const char *answer) {
+    int sys = udp(8006), go[2], ready[2];
+    if (pipe(go) || pipe(ready)) die("pipe");
+    pid_t p = fork();
+    if (!p) {
+        char b = 0;
+        bad = 0;
+        pin(1);
+        become(514, 2, 14, 8005);
+        int fd = udp(8005);
+        if (write(ready[1], &b, 1) != 1 || read(go[0], &b, 1) != 1) die("pipe");
+        report(stranger, EAGAIN, datagram(fd, 500));
+        struct sockaddr_in host = { .sin_family = AF_INET, .sin_port = htons(@UDPPORT@) };
+        inet_pton(AF_INET, "10.0.2.2", &host.sin_addr);
+        if (sendto(fd, "q", 1, 0, (void *)&host, sizeof host) != 1) die("sendto");
+        report(answer, 0, datagram(fd, 3000));
+        _exit(bad);
+    }
+    char b = 0;
+    if (read(ready[0], &b, 1) != 1) die("tenant datagram socket");
+    printf("PHASE udp-stranger-%d\n", round);
+    report(system_name, 0, datagram(sys, 3000));
+    if (write(go[1], &b, 1) != 1) die("pipe");
+    int st = 0;
+    if (waitpid(p, &st, 0) != p || !WIFEXITED(st)) die("tenant");
+    bad += WEXITSTATUS(st);
+    close(sys); close(go[0]); close(go[1]); close(ready[0]); close(ready[1]);
+}
+
 static void inbound(void) {
     int sys = listener(8002), go[2], ready[2];
     if (pipe(go) || pipe(ready)) die("pipe");
@@ -309,20 +360,22 @@ static void loopback(void) {
 int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     pin(0);
+    unsolicited(1, "udp-stranger", "udp-stranger-system", "udp-answer");
     inbound();
     outbound();
     loopback();
+    unsolicited(2, "udp-zoned-stranger", "udp-zoned-stranger-system", "udp-zoned-answer");
     printf("PROBE_DONE mismatches=%d\n", bad);
     return 0;
 }
 """
 
 
-def bound() -> socket.socket:
+def bound(kind: int = socket.SOCK_STREAM) -> socket.socket:
     """A socket on a port above 40000: the guest's tenants may not talk to a port in the
     range of the nodes' wire ports (30000..39999), as a peer's either."""
     while True:
-        s = socket.socket()
+        s = socket.socket(socket.AF_INET, kind)
         try:
             s.bind(("127.0.0.1", 40000 + int.from_bytes(os.urandom(2), "big") % 20000))
             return s
@@ -330,8 +383,8 @@ def bound() -> socket.socket:
             s.close()
 
 
-def free_port() -> int:
-    with bound() as s:
+def free_port(kind: int = socket.SOCK_STREAM) -> int:
+    with bound(kind) as s:
         return s.getsockname()[1]
 
 
@@ -372,7 +425,10 @@ def main() -> int:
         server.listen(8)
         host_port = server.getsockname()[1]
         in_tenant, in_system = free_port(), free_port()
-        src = PROBE_C.replace("@HOSTPORT@", str(host_port))
+        answerer = bound(socket.SOCK_DGRAM)
+        stranger = bound(socket.SOCK_DGRAM)
+        udp_tenant, udp_system = free_port(socket.SOCK_DGRAM), free_port(socket.SOCK_DGRAM)
+        src = PROBE_C.replace("@HOSTPORT@", str(host_port)).replace("@UDPPORT@", str(answerer.getsockname()[1]))
         for tag, name in (("DROP_CAPS", "SYS_LEXELL_DROP_CAPS"), ("SET_VIP", "SYS_LEXELL_SET_VIP_TABLE"),
                           ("SET_SVC", "SYS_LEXELL_SET_SERVICE_CTX")):
             src = src.replace(f"@{tag}@", syscall_nr(name))
@@ -390,7 +446,8 @@ def main() -> int:
         qemu = subprocess.Popen(
             [e2e.QEMU, "-enable-kvm", "-cpu", "host", "-smp", "4", "-m", "512M", "-serial", "stdio", "-no-reboot",
              "-display", "none", "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04", "-netdev",
-             f"user,id=n0,hostfwd=tcp:127.0.0.1:{in_tenant}-:8001,hostfwd=tcp:127.0.0.1:{in_system}-:8002",
+             f"user,id=n0,hostfwd=tcp:127.0.0.1:{in_tenant}-:8001,hostfwd=tcp:127.0.0.1:{in_system}-:8002,"
+             f"hostfwd=udp:127.0.0.1:{udp_tenant}-:8005,hostfwd=udp:127.0.0.1:{udp_system}-:8006",
              "-device", "virtio-net-pci,netdev=n0,disable-legacy=on", "-cdrom", str(iso)],
             stdin=subprocess.DEVNULL, stdout=out, stderr=out)
         inbound: list[socket.socket] = []
@@ -414,15 +471,23 @@ def main() -> int:
                     ended = len(outbound) - len(open_ones)
                     for c in open_ones:
                         c.sendall(b"x")
-                if select.select([server], [], [], 0.05)[0]:
+                for phase in ("udp-stranger-1", "udp-stranger-2"):
+                    if f"PHASE {phase}\n" in log and phase not in seen:
+                        seen.add(phase)
+                        for port in (udp_tenant, udp_system):
+                            stranger.sendto(b"x", ("127.0.0.1", port))
+                ready = select.select([server, answerer], [], [], 0.05)[0]
+                if server in ready:
                     outbound.append(server.accept()[0])
+                if answerer in ready:
+                    answerer.sendto(b"a", answerer.recvfrom(64)[1])
                 if "PROBE_DONE" in log:
                     break
         finally:
             qemu.kill()
             qemu.wait()
             out.close()
-            for c in [server, *inbound, *outbound]:
+            for c in [server, answerer, stranger, *inbound, *outbound]:
                 c.close()
         log = serial.read_text(errors="replace").replace("\r", "")
         for line in log.splitlines():
