@@ -2,7 +2,8 @@
 """Gate 64: LexPlex brings services back, and can be rid of them. On the developer
 cluster (scripts/lexplex-dev), from the host:
   - a deploy whose spawn call was lost (the node was off) starts when the node is back;
-  - a node that was killed runs its services again, without a new deploy."""
+  - a node that was killed runs its services again, without a new deploy;
+  - `lexctl remove` takes a service away for good, also from a node that was off."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -103,7 +104,39 @@ def node_restart(c: Cluster) -> None:
     until("web after its node's restart, with no new deploy", 20, lambda: answers(c, "web"))
 
 
-SECTIONS = [lost_spawn_call, node_restart]
+def remove(c: Cluster) -> None:
+    deploy(c, "stays", 2, 1, 18088)
+    deploy(c, "gone", 2, 1, 18089)
+    deploy(c, "here", 1, 1, 18090)
+    other = c.dev("ctl", "remove", "other/gone", ok=False)
+    if "CROSS_TEAM_ACCESS" not in other:
+        raise RuntimeError(f"removing another team's service: {other}")
+    c.dev("ctl", "remove", "here")
+    until("here is gone", 5, lambda: c.get("here")[0] == 404)
+    listed = c.dev("ctl", "status")
+    if "dev/here" in listed:
+        raise RuntimeError(f"a removed service is still listed:\n{listed}")
+    again = c.dev("ctl", "remove", "here", ok=False)
+    if "not found" not in again:
+        raise RuntimeError(f"removing it twice: {again}")
+    # While its node is off.
+    c.dev("kill", "2")
+    c.dev("ctl", "remove", "gone")
+    booted = len(c.console(2))
+    c.dev("boot", "2")
+    node_back(c, 2)
+    until("stays is back", 20, lambda: answers(c, "stays"))   # the node has started what it should
+    time.sleep(2)
+    since = c.console(2)[booted:]
+    if "started dev/gone" in since or c.get("gone")[0] != 404:
+        raise RuntimeError(f"a service removed while its node was off came back: {c.get('gone')}\n{since[-2000:]}")
+    if "dev/gone" in c.dev("ctl", "status"):
+        raise RuntimeError("dev/gone is still listed")
+    # The name is free again.
+    deploy(c, "here", 1, 1, 18090)
+
+
+SECTIONS = [lost_spawn_call, node_restart, remove]
 
 
 def main(only: list[str] | None = None) -> int:

@@ -693,7 +693,9 @@ fn syncClusterCatalogToRuntime(node: &raft.RaftNode, rtSt: &task.Shared[RuntimeS
         Some(v) { strings.trim(&v) == "1" }
         None { false }
     }
-    let svcRows = node.listCatalog(raft.CAT_SERVICES).unwrapOr([])
+    let svcRes = node.listCatalog(raft.CAT_SERVICES)
+    let haveRows = svcRes.isOk()
+    let svcRows = svcRes.unwrapOr([])
     var newSlots: FastMap[str, int] = newFastMap()
     let zonesHash = node.getCatalog(raft.CAT_META, "lexnet_zones").unwrapOr("")
     var newNet: FastMap[str, str] = newFastMap()
@@ -739,7 +741,7 @@ fn syncClusterCatalogToRuntime(node: &raft.RaftNode, rtSt: &task.Shared[RuntimeS
             }
         }
     })
-    var vipChanged = false
+    var vipChanged = haveRows && forgetRemovedRoutes(&svcRows, rtSt, dnsSt)
     for kv in &svcRows {
         if strings.startsWith(&kv.key, "vip/route/") {
             match json.decode[conf.VipSyncReq](&kv.val) {
@@ -766,6 +768,59 @@ fn syncClusterCatalogToRuntime(node: &raft.RaftNode, rtSt: &task.Shared[RuntimeS
         }
     }
     syncDesired(node, rtSt)
+}
+
+// Takes away what this node has of the services whose route row is gone since the last
+// look: their routes, their name, who may call them and their lease.
+fn forgetRemovedRoutes(
+    svcRows: &[]raft.CatalogKV, rtSt: &task.Shared[RuntimeState], dnsSt: &task.Shared[dns.DnsState]
+): bool {
+    var now: FastMap[str, RouteKey] = newFastMap()
+    for kv in svcRows {
+        if !strings.startsWith(&kv.key, "vip/route/") { continue }
+        match json.decode[conf.VipSyncReq](&kv.val) {
+            Ok(v) {
+                now.put(kv.key[10..len(kv.key)].toStr(), RouteKey{
+                    vipIp: conf.parseIpv4U32(&v.vipIp), vipPort: u16(v.vipPort), serviceId: conf.optInt(&v.serviceId, 0)
+                })
+            }
+            Err(_) {}
+        }
+    }
+    var gone: []str = []
+    rtSt.with(fn(r: mut &RuntimeState) {
+        for name in &r.desired.routes.keys() {
+            if now.has(name) { continue }
+            append(mut &gone, name.clone())
+            let k = r.desired.routes.getOr(name, RouteKey{vipIp: u32(0), vipPort: u16(0), serviceId: 0})
+            var keep: []VipEntry = []
+            var idUsed = false
+            for x in &r.vipRoutes {
+                if x.serviceId == k.serviceId && x.vipIp == k.vipIp && x.vipPort == k.vipPort { continue }
+                if x.serviceId == k.serviceId { idUsed = true }
+                append(mut &keep, x)
+            }
+            r.vipRoutes = keep
+            if !idUsed { r.vipAclMeta.remove(&k.serviceId.toStr()) }
+            r.vipSvcNames.remove(name)
+            if r.clusterLease.svcName == name { r.clusterLease = emptyClusterLease() }
+            var history: []ManifestTrack = []
+            for mt in &r.manifestHistory {
+                if mt.name != name {
+                    append(mut &history, ManifestTrack{name: mt.name.clone(), activeHash: mt.activeHash.clone(), rollbackHash: mt.rollbackHash.clone()})
+                }
+            }
+            r.manifestHistory = history
+        }
+        r.desired.routes = now.clone()
+    })
+    if len(gone) == 0 { return false }
+    dnsSt.with(fn(d: mut &dns.DnsState) {
+        for name in &gone { d.dnsMap.remove(&dns.svcKeyToDnsKey(name)) }
+        d.dnsVersion += 1
+    })
+    dns.refreshActiveHosts(dnsSt)
+    return true
 }
 
 // After the routes and rules of the same entries: the service manager acts on this.
@@ -1129,11 +1184,18 @@ pub type Desired = record {
     pub version: int                // counts changes of rows
     pub idx: u64                    // the Raft entry they are as of
     pub busy: bool                  // something is being started or stopped
-    pub paused: bool                // /containers/stop: until the next deploy to this node
+    pub held: FastMap[str, str]     // rows that /containers/stop stopped: not started again
+    pub routes: FastMap[str, RouteKey]  // by service, the "vip/route/" rows of the last sync
+}
+
+pub type RouteKey = value record {
+    pub vipIp: u32
+    pub vipPort: u16
+    pub serviceId: int
 }
 
 pub fn newDesired(): Desired {
-    return Desired{rows: newFastMap(), version: 0, idx: 0, busy: false, paused: false}
+    return Desired{rows: newFastMap(), version: 0, idx: 0, busy: false, held: newFastMap(), routes: newFastMap()}
 }
 
 pub type ClusterLease = record {

@@ -1216,8 +1216,18 @@ fn intInList(xs: &[]int, v: int): bool {
     return false
 }
 
+fn readMeta(mbox: &task.Shared[rt.Mailbox]): Option[[]raft.CatalogKV] {
+    let task.Handoff{promise: p, future: f} = task.promise[[]raft.CatalogKV]()
+    rt.postCmd(mbox, rt.RaftCmd.GetCatalog{kind: raft.CAT_META, done: p})
+    match f.waitFor(2000) {
+        Ok(rows) { return Some(rows) }
+        Err(_) { return None }
+    }
+}
+
 // The service's slot (1..1023), the identity that allow_from is checked by. It is kept
-// in Raft under "slot/<name>" and never given to another service. Two deploys may pick
+// in Raft under "slot/<name>" and not given to another service (services.pickNumber).
+// Two deploys may pick
 // the same free one at once: the later in the log always sees the earlier when it reads
 // back, and picks again.
 fn ensureSvcSlot(mbox: &task.Shared[rt.Mailbox], name: &str): Result[int, str] {
@@ -1226,6 +1236,9 @@ fn ensureSvcSlot(mbox: &task.Shared[rt.Mailbox], name: &str): Result[int, str] {
         rt.postCmd(mbox, rt.RaftCmd.GetServices{done: pg})
         var mine = 0
         var used: FastMap[int, bool] = newFastMap()
+        let metaOpt = readMeta(mbox)
+        if metaOpt.isNone() { return Err("cannot read service slots") }
+        let meta = metaOpt.unwrap()
         match fg.waitFor(2000) {
             Ok(rows) {
                 for kv in &rows {
@@ -1237,12 +1250,12 @@ fn ensureSvcSlot(mbox: &task.Shared[rt.Mailbox], name: &str): Result[int, str] {
             Err(_) { return Err("cannot read service slots") }
         }
         if mine >= 1 && mine <= 1023 && !used.getOr(&mine, false) { return Ok(mine) }
-        var free = 1
-        while free <= 1023 && used.getOr(&free, false) { free += 1 }
-        if free > 1023 { return Err("service slots exhausted") }
+        let free = services.pickNumber(name, 1, 1023, &used, &meta, services.RETIRED_SLOT)
+        if free == 0 { return Err("service slots exhausted") }
         let task.Handoff{promise: ps, future: fs} = task.promise[Result[u64, str]]()
         rt.postCmd(mbox, rt.RaftCmd.Propose{
-            ops: [raft.CatalogOp{treeKind: raft.CAT_SERVICES, isDel: false, key: "slot/" + name, val: free.toStr()}], done: ps
+            ops: [raft.CatalogOp{treeKind: raft.CAT_SERVICES, isDel: false, key: "slot/" + name, val: free.toStr()},
+                  raft.CatalogOp{treeKind: raft.CAT_META, isDel: true, key: services.RETIRED_SLOT + free.toStr(), val: ""}], done: ps
         })
         match fs.waitFor(3000) {
             Ok(r) { match r { Ok(_) {} Err(e) { return Err(e) } } }
@@ -1526,7 +1539,20 @@ fn handleDeploy(
         if existingSvcId >= effTeamId * 1000 && existingSvcId < (effTeamId + 1) * 1000 {
             svcIdx = existingSvcId - effTeamId * 1000
         } else {
-            while usedSlots.getOr(&svcIdx, false) && svcIdx < 999 { svcIdx += 1 }
+            let metaOpt = readMeta(mbox)
+            if metaOpt.isNone() {
+                conf.httpReply(c, "503 Service Unavailable", "{\"ok\":false,\"error\":\"service catalog unavailable\"}\n")
+                return
+            }
+            var used: FastMap[int, bool] = newFastMap()
+            for k in &usedSlots.keys() { used.put(effTeamId * 1000 + k, true) }
+            let id = services.pickNumber(&name, effTeamId * 1000 + 1, effTeamId * 1000 + 999, &used, &metaOpt.unwrap(),
+                                         services.RETIRED_SVC)
+            if id == 0 {
+                conf.httpReply(c, "503 Service Unavailable", "{\"ok\":false,\"error\":\"service ids exhausted\"}\n")
+                return
+            }
+            svcIdx = id - effTeamId * 1000
         }
         svcId = effTeamId * 1000 + svcIdx
         effUidOpt = Some(grant.uidBase + svcIdx)
@@ -1729,7 +1755,11 @@ fn handleDeploy(
                             ",memPages=" + memLimit.toStr() + ",replicas=" + spawnCount.toStr() +
                             ",svc=" + svcId.toStr() + teamPart + coupPart},
         raft.CatalogOp{treeKind: raft.CAT_PLACEMENTS, isDel: false, key: name.clone() + ":" + effRole,
-                       val: "node=" + tgtNode.toStr() + ",target=" + tgtIp + ":" + tgtPort.toStr() + ",svc=" + svcId.toStr() + ",gen=" + gen.toStr() + ",role=" + effRole + ",leaseExpiryMs=" + leaseExp.toStr()}
+                       val: "node=" + tgtNode.toStr() + ",target=" + tgtIp + ":" + tgtPort.toStr() + ",svc=" + svcId.toStr() + ",gen=" + gen.toStr() + ",role=" + effRole + ",leaseExpiryMs=" + leaseExp.toStr()},
+        // Again, should a removal have come between ensureSvcSlot and here.
+        raft.CatalogOp{treeKind: raft.CAT_SERVICES, isDel: false, key: "slot/" + name, val: svcSlot.toStr()},
+        raft.CatalogOp{treeKind: raft.CAT_META, isDel: true, key: services.RETIRED_SLOT + svcSlot.toStr(), val: ""},
+        raft.CatalogOp{treeKind: raft.CAT_META, isDel: true, key: services.RETIRED_SVC + svcId.toStr(), val: ""}
     ]
     if len(vipStr) > 0 && len(name) > 0 {
         append(mut &ops, raft.CatalogOp{treeKind: raft.CAT_SERVICES, isDel: false, key: "deploy/" + name,
@@ -2765,6 +2795,78 @@ fn handlePostRollback(
     handleDeploy(c, cfg, cp, mbox, dnsSt, rtSt, caller, &depBody)
 }
 
+// Takes a service away: its rows on every node, and its processes on those that answer.
+// A node that does not will find no entry for it when it is back, and not start it.
+fn handlePostRemove(
+    c: &net.Conn,
+    cfg: &conf.LexPlexConf,
+    cp: &task.Shared[rt.ClusterPeers],
+    mbox: &task.Shared[rt.Mailbox],
+    rtSt: &task.Shared[rt.RuntimeState],
+    caller: &AuthCaller,
+    path: &str
+) {
+    let tail = path[8..len(path)].toStr()
+    let svcKeyOpt = resolveTeamScopedSvcKey(c, cfg, rtSt, caller, "POST", path, &tail)
+    if svcKeyOpt.isNone() { return }
+    let name = svcKeyOpt.unwrap()
+    let task.Handoff{promise: ps, future: fs} = task.promise[rt.NodeStatus]()
+    rt.postCmd(mbox, rt.RaftCmd.GetStatus{done: ps})
+    match fs.waitFor(2000) {
+        Ok(st) {
+            if st.role != raft.ROLE_LEADER {
+                conf.httpReply(c, "503 Service Unavailable", "{\"ok\":false,\"error\":\"not leader\"}\n")
+                return
+            }
+        }
+        Err(_) { conf.httpReply(c, "504 Gateway Timeout", "{\"ok\":false,\"error\":\"raft timeout\"}\n"); return }
+    }
+    let task.Handoff{promise: pr, future: fr} = task.promise[[]raft.CatalogKV]()
+    rt.postCmd(mbox, rt.RaftCmd.GetServices{done: pr})
+    let task.Handoff{promise: pl, future: fl} = task.promise[[]raft.CatalogKV]()
+    rt.postCmd(mbox, rt.RaftCmd.GetCatalog{kind: raft.CAT_PLACEMENTS, done: pl})
+    let meta = readMeta(mbox)
+    var rows: []raft.CatalogKV = []
+    var places: []raft.CatalogKV = []
+    var read = meta.isSome()
+    match fr.waitFor(2000) { Ok(x) { rows = x } Err(_) { read = false } }
+    match fl.waitFor(2000) { Ok(x) { places = x } Err(_) { read = false } }
+    if !read {
+        conf.httpReply(c, "503 Service Unavailable", "{\"ok\":false,\"error\":\"service catalog unavailable\"}\n")
+        return
+    }
+    var opsOpt: Option[[]raft.CatalogOp] = None
+    if !services.isRowName(&name) { opsOpt = services.removeOps(&name, &rows, &places, &meta.unwrap(), time.unixSeconds()) }
+    if opsOpt.isNone() {
+        conf.httpReply(c, "404 Not Found", "{\"ok\":false,\"error\":\"service not found\"}\n")
+        return
+    }
+    let task.Handoff{promise: p, future: f} = task.promise[Result[u64, str]]()
+    rt.postCmd(mbox, rt.RaftCmd.Propose{ops: opsOpt.unwrap(), done: p})
+    var idx = 0
+    match f.waitFor(3000) {
+        Ok(r) {
+            match r {
+                Ok(i) { idx = int(i) }
+                Err(e) { conf.httpReply(c, "503 Service Unavailable", &("{\"ok\":false,\"error\":\"" + conf.jsonEscape(&e) + "\"}\n")); return }
+            }
+        }
+        Err(_) { conf.httpReply(c, "504 Gateway Timeout", "{\"ok\":false,\"error\":\"raft timeout\"}\n"); return }
+    }
+    // Every node, not only the one the service was last deployed to.
+    let body = json.encode(&conf.RemoveReq{name: name.clone(), raftIndex: idx})
+    var missed = ""
+    for peer in &rt.snapshotClusterPeers(cp) {
+        let addr = peer.ip + ":" + cfg.httpPort.toStr()
+        let answer = conf.signedHttpCallFor(&addr, "POST", "/local/remove", &body, "peer", cfg.nodeId, &cfg.nodeSigningKey, 6000).unwrapOr("")
+        if !strings.startsWith(&answer, "HTTP/1.1 200") {
+            if len(missed) > 0 { missed += "," }
+            missed += peer.id.toStr()
+        }
+    }
+    conf.httpReply(c, "200 OK", &("{\"ok\":true,\"service\":\"" + conf.jsonEscape(&name) + "\",\"nodesNotReached\":[" + missed + "]}\n"))
+}
+
 fn handlePostExec(
     c: &net.Conn,
     cfg: &conf.LexPlexConf,
@@ -2863,7 +2965,7 @@ fn handleHttpClient(arg: HttpConnArg): int {
                         path == "/cluster/nodes" || path == "/nodes" || path == "/nodes/drain" || path == "/nodes/mesh" ||
                         path == "/kernel/apply" || path == "/kernel/rollout" ||
                         path == "/compact" || path == "/cas/gc" || path == "/containers/stop" ||
-                        path == "/shutdown" || path == "/local/spawn" || path == "/vip/sync" || path == "/vips" ||
+                        path == "/shutdown" || path == "/local/spawn" || path == "/local/remove" || path == "/vip/sync" || path == "/vips" ||
                         path == "/lease/init" || path == "/lease/renew" || path == "/witness" ||
                         path == "/syslog" || path == "/proc-mem" || path == "/proc-rss" || path == "/zones" || path == "/service")
     if isTeam && isAdminRoute {
@@ -2911,6 +3013,10 @@ fn handleHttpClient(arg: HttpConnArg): int {
     }
     if method == "POST" && strings.startsWith(&path, "/rollback/") {
         handlePostRollback(&c, &cfg, &cp, &mbox, &dnsSt, &rtSt, &caller, &path)
+        return 0
+    }
+    if method == "POST" && strings.startsWith(&path, "/remove/") {
+        handlePostRemove(&c, &cfg, &cp, &mbox, &rtSt, &caller, &path)
         return 0
     }
     if method == "POST" && strings.startsWith(&path, "/exec/") {
@@ -2987,7 +3093,7 @@ fn handleHttpClient(arg: HttpConnArg): int {
         var pids: []i32 = []
         services.lock(&rtSt)
         rtSt.with(fn(r: mut &rt.RuntimeState) {
-            r.desired.paused = true
+            services.holdAll(mut &r.desired)
             while len(r.managed) > 0 {
                 let m = pop(mut &r.managed)
                 if m.pid > i32(0) { append(mut &pids, m.pid) }
@@ -3330,9 +3436,6 @@ fn handleHttpClient(arg: HttpConnArg): int {
             }
         }
         if current {
-            rtSt.with(fn(r: mut &rt.RuntimeState) {
-                if r.desired.paused { r.desired.paused = false; r.desired.version += 1 }
-            })
             match services.spawnOnce(cfg.nodeId, cfg.httpPort, &rtSt, &dnsSt, &spReq, &[]) {
                 Ok(js) { conf.httpReply(&c, "200 OK", &js) }
                 Err(e) { conf.httpReply(&c, "500 Internal Server Error", &("{\"error\":\"" + conf.jsonEscape(&e) + "\"}\n")) }
@@ -3341,6 +3444,21 @@ fn handleHttpClient(arg: HttpConnArg): int {
             conf.httpReply(&c, "409 Conflict", "{\"error\":\"a later deploy or a removal replaced this one\"}\n")
         }
         services.unlock(&rtSt)
+        return 0
+    }
+    if method == "POST" && path == "/local/remove" {
+        let rqOpt = decodeBody[conf.RemoveReq](&c, &bodyStr)
+        if rqOpt.isNone() { return 0 }
+        let rq = rqOpt.unwrap()
+        // Before the removal is here, the service manager would start it again.
+        if !services.waitCatalog(&rtSt, rq.raftIndex) {
+            conf.httpReply(&c, "503 Service Unavailable", "{\"error\":\"this node has not caught up with the removal\"}\n")
+            return 0
+        }
+        services.lock(&rtSt)
+        let n = services.stopInstances(&rtSt, &dnsSt, fn(m: &rt.ManagedSvc, d: &rt.Desired): bool { return m.service == rq.name })
+        services.unlock(&rtSt)
+        conf.httpReply(&c, "200 OK", &("{\"ok\":true,\"stopped\":" + n.toStr() + "}\n"))
         return 0
     }
     if method == "POST" && path == "/vip/sync" {
@@ -3370,7 +3488,7 @@ fn handleHttpClient(arg: HttpConnArg): int {
         var sdManaged: []i32 = []
         services.lock(&rtSt)
         rtSt.with(fn(r: mut &rt.RuntimeState) {
-            r.desired.paused = true
+            services.holdAll(mut &r.desired)
             sdSvc = r.svcPid; r.svcPid = i32(0)
             for m in &r.managed {
                 if m.pid > i32(0) { append(mut &sdManaged, m.pid) }

@@ -1,6 +1,6 @@
 // lexplex_services.lxl -- what should run is in Raft ("spawn/<service>:<role>" in CAT_META,
 // written by /deploy); the service manager on each node starts what is the node's and does
-// not run, and stops what has no entry any more.
+// not run, and stops what has no entry any more. Removing a service for good is here too.
 
 import "io"
 import "json"
@@ -109,6 +109,97 @@ pub fn deployOps(
     return ops
 }
 
+// /containers/stop: what is assigned to the node now stays stopped until it is deployed
+// again, or LexPlex starts again. The lock is held.
+pub fn holdAll(d: mut &rt.Desired) {
+    for key in &d.rows.keys() { d.held.put(key.clone(), d.rows.getOr(key, "")) }
+}
+
+// ---- Removing, and the numbers that a removed service had
+//
+// A slot says who a caller is (allow_from), and a service id which routes and rules are
+// whose. A node that is away may still run the removed service, or hold its rules, so
+// neither is given to another service while a number that no service has had is left.
+// The same name may have its own back: it is the same identity to everyone.
+
+pub const RETIRED_SLOT: str = "retired_slot/"   // and the number; "<unix seconds> <name>"
+pub const RETIRED_SVC: str = "retired_svc/"
+
+// A number in lo..hi for `name` that no other service has (`used`): the one it had when it
+// was removed, else one never retired, else the one retired longest ago. 0: none left.
+pub fn pickNumber(name: &str, lo: int, hi: int, used: &FastMap[int, bool], meta: &[]raft.CatalogKV, prefix: &str): int {
+    var when: FastMap[int, int] = newFastMap()
+    for kv in meta {
+        if !strings.startsWith(&kv.key, prefix) { continue }
+        let n = strings.parseIntOpt(&kv.key[len(prefix)..len(kv.key)]).unwrapOr(0)
+        let sp = strings.indexOf(&kv.val, " ", 0)
+        if n < lo || n > hi || sp < 0 || used.getOr(&n, false) { continue }
+        if kv.val[(sp + 1)..len(kv.val)] == name { return n }
+        when.put(n, strings.parseIntOpt(&kv.val[0..sp]).unwrapOr(0))
+    }
+    for n in lo..(hi + 1) {
+        if !used.getOr(&n, false) && !when.has(&n) { return n }
+    }
+    var best = 0
+    for n in &when.keys() {
+        if best == 0 || when.getOr(n, 0) < when.getOr(&best, 0) { best = n }
+    }
+    return best
+}
+
+// Names under which CAT_SERVICES keeps other things than a service.
+pub fn isRowName(name: &str): bool {
+    for p in ["deploy/", "vip/", "net/", "lease/", "slot/"] {
+        if strings.startsWith(name, p) { return true }
+    }
+    return false
+}
+
+// Deletes everything the catalog holds of a service and retires its numbers. None: there
+// is no such service.
+pub fn removeOps(
+    name: &str, svcRows: &[]raft.CatalogKV, places: &[]raft.CatalogKV, meta: &[]raft.CatalogKV, nowSec: int
+): Option[[]raft.CatalogOp] {
+    var ops: []raft.CatalogOp = []
+    var slot = 0
+    var serviceId = 0
+    for kv in svcRows {
+        let k = &kv.key
+        let own = k == name || k == "deploy/" + name || k == "vip/alloc/" + name || k == "vip/route/" + name ||
+                  k == "net/" + name || k == "lease/" + name || k == "slot/" + name
+        if !own { continue }
+        if k == "slot/" + name { slot = strings.parseIntOpt(&strings.trim(&kv.val)).unwrapOr(0) }
+        if k == name {
+            let at = strings.indexOf(&kv.val, ",svc=", 0)
+            if at >= 0 {
+                var end = at + 5
+                while end < len(kv.val) && kv.val[end] != byte(',') { end += 1 }
+                serviceId = strings.parseIntOpt(&kv.val[(at + 5)..end]).unwrapOr(0)
+            }
+        }
+        append(mut &ops, raft.CatalogOp{treeKind: raft.CAT_SERVICES, isDel: true, key: kv.key.clone(), val: ""})
+    }
+    for kv in places {
+        if strings.startsWith(&kv.key, &(name + ":")) {
+            append(mut &ops, raft.CatalogOp{treeKind: raft.CAT_PLACEMENTS, isDel: true, key: kv.key.clone(), val: ""})
+        }
+    }
+    for kv in meta {
+        if strings.startsWith(&kv.key, &(SPAWN_PREFIX + name + ":")) || kv.key == "svcdown/" + name {
+            append(mut &ops, raft.CatalogOp{treeKind: raft.CAT_META, isDel: true, key: kv.key.clone(), val: ""})
+        }
+    }
+    if len(ops) == 0 { return None }
+    let note = nowSec.toStr() + " " + name
+    if slot > 0 {
+        append(mut &ops, raft.CatalogOp{treeKind: raft.CAT_META, isDel: false, key: RETIRED_SLOT + slot.toStr(), val: note.clone()})
+    }
+    if serviceId > 0 {
+        append(mut &ops, raft.CatalogOp{treeKind: raft.CAT_META, isDel: false, key: RETIRED_SVC + serviceId.toStr(), val: note})
+    }
+    return Some(ops)
+}
+
 // ---- Starting
 
 // /local/spawn and the manager both start through here, under the lock. A spawn whose id
@@ -143,6 +234,7 @@ pub fn stopInstances(
 ): int {
     var pids: []i32 = []
     var names: []str = []
+    var services: []str = []
     var roots: []str = []
     rtSt.with(fn(r: mut &rt.RuntimeState) {
         var i = 0
@@ -150,6 +242,7 @@ pub fn stopInstances(
             if !drop(&r.managed[i], &r.desired) { i += 1; continue }
             if r.managed[i].pid > i32(0) { append(mut &pids, r.managed[i].pid) }
             append(mut &names, r.managed[i].name.clone())
+            append(mut &services, r.managed[i].service.clone())
             if len(r.managed[i].rootDir) > 0 { append(mut &roots, r.managed[i].rootDir.clone()) }
             let last = pop(mut &r.managed)
             if i < len(r.managed) { r.managed[i] = last }
@@ -167,6 +260,13 @@ pub fn stopInstances(
     for p in pids { rt.stopPid(p) }
     rt.drainServiceLogs(rtSt)
     for n in &names { rt.closeLogPipes(rtSt, n) }
+    rtSt.with(fn(r: mut &rt.RuntimeState) {
+        for i in 0..len(names) {
+            if r.desired.rows.has(&entryKey(&services[i], "Stateless")) || r.desired.rows.has(&entryKey(&services[i], "Active")) ||
+               r.desired.rows.has(&entryKey(&services[i], "HotStandby")) { continue }
+            r.serviceLogs.remove(&names[i])
+        }
+    })
     if len(roots) > 0 {
         dnsSt.with(fn(d: mut &dns.DnsState) {
             var kept: []str = []
@@ -256,7 +356,9 @@ fn reconcile(a: &ManagerArg, retries: mut &FastMap[str, Retry]): bool {
 
     var keys: []str = []
     a.rt.with(fn(r: mut &rt.RuntimeState) {
-        for k in &r.desired.rows.keys() { append(mut &keys, k.clone()) }
+        for k in &r.desired.rows.keys() {
+            if r.desired.held.getOr(k, "") != r.desired.rows.getOr(k, "") { append(mut &keys, k.clone()) }
+        }
     })
     var done = true
     for key in &keys {
@@ -316,12 +418,8 @@ pub fn managerTask(arg: ManagerArg): int {
         let _sl = task.sleep(50)
         if !meshnet.mayServe(&mesh) { continue }
         var version = 0
-        var paused = false
-        arg.rt.with(fn(r: mut &rt.RuntimeState) {
-            version = r.desired.version
-            paused = r.desired.paused
-        })
-        if paused || (version == seen && (done || nowMs() < againMs)) { continue }
+        arg.rt.with(fn(r: mut &rt.RuntimeState) { version = r.desired.version })
+        if version == seen && (done || nowMs() < againMs) { continue }
         if !tryLock(&arg.rt) { continue }
         seen = version
         done = reconcile(&arg, mut &retries)

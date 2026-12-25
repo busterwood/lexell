@@ -102,6 +102,12 @@ def main() -> int:
                 if res.returncode != 0:
                     raise RuntimeError(f"the plan for keys: {res.stdout}{res.stderr}")
             print("  " + res.stdout.strip())
+            services = Path(td) / "services"  # what deploys and removals change in Raft
+            for cmd in ([LXLC, str(KERNEL_POC / "user" / "lexplex_services_test.lxl"), "-O", "-o", str(services)], [str(services)]):
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=200)
+                if res.returncode != 0:
+                    raise RuntimeError(f"services: {res.stdout}{res.stderr}")
+            print("  " + res.stdout.strip())
             caughtup = Path(td) / "lexraft_caughtup"  # until then lexplex publishes no route
             for cmd in ([LXLC, str(KERNEL_POC / "user" / "lexraft_caughtup_test.lxl"), "-O", "-o", str(caughtup)], [str(caughtup)]):
                 res = subprocess.run(cmd, capture_output=True, text=True, timeout=200)
