@@ -524,7 +524,10 @@ socket's core or another: `EAGAIN` when the time is up, `EINPROGRESS` for
 **A `connect` that nothing answers** ends in `ETIMEDOUT`: the SYN is sent again
 at doubling intervals for some 20 s to a node that does not seal (some 3.6 s to
 one that does). `ECONNREFUSED` is for a reset. LexPlex, LexCas and the ledger
-actor give a node that is down 500 ms (`SO_SNDTIMEO`).
+actor give a node that is down 500 ms (`SO_SNDTIMEO`). A `connect` that moves to
+core 0 takes the socket's options with it: `TCP_NODELAY`, `SO_SNDBUF`,
+`SO_RCVBUF`, `SO_REUSEPORT`, `SO_SNDTIMEO`, `SO_RCVTIMEO`, `IPV6_V6ONLY`,
+`IPV6_UNICAST_HOPS`, `IPV6_TCLASS`, and the namespace and service of its owner.
 
 **A send that ends in `EPIPE`** raises `SIGPIPE` unless `MSG_NOSIGNAL` is given,
 from any core (the same test).

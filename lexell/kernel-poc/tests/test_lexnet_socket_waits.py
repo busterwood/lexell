@@ -332,7 +332,50 @@ static void unanswered(void) {
     pthread_join(t, NULL);
 }
 
-static void all_cases(void) { timeouts(); inherited(); broken(); refused(); unanswered(); }
+/* A connect that goes to the card's core takes the socket's options with it. */
+struct opt { const char *name; int level, name_, set; };
+static void keeps(const char *fam, int domain, const void *far, socklen_t farlen,
+                  const struct opt *o, int n) {
+    int c = socket(domain, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    int before[16];
+    for (int i = 0; i < n; i++) {
+        socklen_t l = sizeof before[i];
+        if (setsockopt(c, o[i].level, o[i].name_, &o[i].set, sizeof o[i].set) ||
+            getsockopt(c, o[i].level, o[i].name_, &before[i], &l)) printf("SETUP option %s errno=%d\n", o[i].name, errno);
+    }
+    set_time(c, SO_SNDTIMEO, 700000);
+    set_time(c, SO_RCVTIMEO, 800000);
+    if (connect(c, far, farlen) == 0 || errno != EINPROGRESS) printf("SETUP %s connect errno=%d\n", fam, errno);
+    char name[64];
+    for (int i = 0; i < n; i++) {
+        int got = -1;
+        socklen_t l = sizeof got;
+        if (getsockopt(c, o[i].level, o[i].name_, &got, &l)) got = -errno;
+        snprintf(name, sizeof name, "%s-connect-keeps-%s", fam, o[i].name);
+        report(name, before[i], got);
+    }
+    snprintf(name, sizeof name, "%s-connect-keeps-times", fam);
+    report(name, 1, get_time(c, SO_SNDTIMEO) == 700000 && get_time(c, SO_RCVTIMEO) == 800000);
+    close(c);
+}
+static void relocated(void) {
+    static const struct opt four[] = {
+        { "nodelay", IPPROTO_TCP, TCP_NODELAY, 1 }, { "sndbuf", SOL_SOCKET, SO_SNDBUF, 262144 },
+        { "rcvbuf", SOL_SOCKET, SO_RCVBUF, 262144 }, { "reuseport", SOL_SOCKET, SO_REUSEPORT, 1 },
+    };
+    static const struct opt six[] = {
+        { "nodelay", IPPROTO_TCP, TCP_NODELAY, 1 }, { "v6only", IPPROTO_IPV6, IPV6_V6ONLY, 1 },
+        { "hops", IPPROTO_IPV6, IPV6_UNICAST_HOPS, 7 }, { "tclass", IPPROTO_IPV6, IPV6_TCLASS, 32 },
+        { "sndbuf", SOL_SOCKET, SO_SNDBUF, 131072 },
+    };
+    struct sockaddr_in far = in_addr_of("10.0.2.99", 80);
+    struct sockaddr_in6 far6 = { .sin6_family = AF_INET6, .sin6_port = htons(80) };
+    inet_pton(AF_INET6, "fec0::99", &far6.sin6_addr);
+    keeps("ip4", AF_INET, &far, sizeof far, four, 4);
+    keeps("ip6", AF_INET6, &far6, sizeof far6, six, 5);
+}
+
+static void all_cases(void) { timeouts(); inherited(); broken(); refused(); relocated(); unanswered(); }
 
 static void (*body)(void);
 static int main_cpu, want_same;
