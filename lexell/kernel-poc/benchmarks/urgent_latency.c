@@ -1,5 +1,5 @@
 // Guest program of urgent_latency.py, which says how to run it.  -DNODE=1|2 [-DSEAL]
-// [-DPLACE_CORE0] [-DONLY="b0,no1up"]
+// [-DPLACE_CORE0] [-DONLY="b0,no1up"] [-DQUIET]
 //
 // Node 1 serves an urgent echo (LatencySla) and two bulk services (BatchBg, normal), each in a
 // process of its own behind a VIP. Node 2 times the urgent round trip, 1 byte and 1 KiB, while
@@ -127,6 +127,14 @@ int main(void){setvbuf(stdout,0,_IOLBF,0);signal(SIGPIPE,SIG_IGN);int me=NODE;se
 #endif
   printf("CFG %s\n",cf[i].name);
   if(cf[i].n){char m[4]={'n',(char)cf[i].n,(char)cf[i].k,(char)cf[i].dup};char g;if(wr(cmd[1],m,4)||rd(rep[0],&g,1))die("start");usleep(250000);}
+#ifdef QUIET
+  if(cf[i].n){long long s0[2],s1[2];char q='r';
+   usleep(1500000);   // by now nothing is urgent: a second has passed since the last of it
+   if(wr(cmd[1],&q,1)||rd(rep[0],(char*)s0,16))die("read");
+   double t0=now();usleep(2000000);double dt=now()-t0;
+   if(wr(cmd[1],&q,1)||rd(rep[0],(char*)s1,16))die("read");
+   printf("R %s up=%.0f down=%.0f\n",cf[i].name,(s1[0]-s0[0])*8/dt,(s1[1]-s0[1])*8/dt);}
+#else
   for(int size=1;size<=1024;size*=1024){
    long long s0[2]={0,0},s1[2]={0,0};char q='r';if(cf[i].n){if(wr(cmd[1],&q,1)||rd(rep[0],(char*)s0,16))die("read");}
    double t0=now();int N=ping(c,size,1.2,lat);double dt=now()-t0;
@@ -134,6 +142,7 @@ int main(void){setvbuf(stdout,0,_IOLBF,0);signal(SIGPIPE,SIG_IGN);int me=NODE;se
    qsort(lat,N,sizeof*lat,cmpd);
    printf("R %s_%d p50=%.1f p99=%.1f p999=%.1f max=%.1f n=%d up=%.0f down=%.0f\n",cf[i].name,size,lat[N/2],lat[(int)(N*0.99)],lat[(int)(N*0.999)],lat[N-1],N,
     (s1[0]-s0[0])*8/dt,(s1[1]-s0[1])*8/dt);}
+#endif
   if(cf[i].n){char q='x',d;if(wr(cmd[1],&q,1)||rd(rep[0],&d,1))die("stop");usleep(100000);}
  }
  puts("BENCH_DONE");return 0;}

@@ -14,6 +14,7 @@ A kernel is built by `scripts/build_and_run_qemu.sh --link-only` (build/iso_root
   --sealed                      the nodes seal what they send (`lexplex mesh`, built here)
   --rounds N, --smp N           default 3 rounds, 2 vCPUs
   --only b0,no1up               only these configurations
+  --quiet                       no urgent traffic while the bulk sends: bulk figures only
   --cpus A-B                    host CPUs, 2 x (vCPUs + 1) of them; default from CPU 2 up
 
 Prints the median over the rounds with the range, latency in us and bulk in Mbit/s. These are
@@ -45,6 +46,8 @@ def guest_images(tmp: Path, args, place: str, lexplex: Path | None) -> dict:
         flags.append("-DSEAL")
     if place == "core0":
         flags.append("-DPLACE_CORE0")
+    if args.quiet:
+        flags.append("-DQUIET")
     if args.only:
         flags.append(f'-DONLY="{args.only}"')
     isos = {}
@@ -140,7 +143,8 @@ def one_run(tmp: Path, isos: dict, name: str, args, results: dict) -> None:
 def report(args, place: str, results: dict) -> None:
     mode = "sealed" if args.sealed else "clear"
     where = "off core 0" if place == "away" else "on core 0"
-    print(f"== {mode}, urgent thread {where}, {args.smp} vCPUs, {args.rounds} rounds; "
+    what = "no urgent traffic, " if args.quiet else ""
+    print(f"== {mode}, {what}urgent thread {where}, {args.smp} vCPUs, {args.rounds} rounds; "
           "QEMU numbers: latency us, bulk Mbit/s; median (range)")
     for config, by_kernel in results.items():
         for key in ("p50", "p99", "p999", "max", "up", "down"):
@@ -160,6 +164,7 @@ def main() -> None:
     p.add_argument("--rounds", type=int, default=3)
     p.add_argument("--smp", type=int, default=2)
     p.add_argument("--only", default="")
+    p.add_argument("--quiet", action="store_true")
     p.add_argument("--cpus", default="")
     args = p.parse_args()
     if any(len(k) != 2 or not Path(k[1]).is_file() for k in args.kernels):

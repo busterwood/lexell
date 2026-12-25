@@ -449,17 +449,59 @@ These say how the two kernels differ on this set-up, not what hardware would do.
 
 What it costs:
 
-- One normal connection both ways with urgent traffic beside it moves less
-  (clear: 1,207 to 961 and 1,327 to 854 Mbit/s), and the urgent round trip,
-  0.5 to 0.9 ms before where the urgent thread was off core 0, is 1.2 to 1.5 ms.
-  Before, one direction had nearly all of it; now both move alike.
 - With normal bulk one way and the urgent thread off core 0, the median is higher
   than before (clear: 367 to 446 us with one connection, 812 to 951 us with
   eight) though the p99 is not.
 - Sealed, eight normal connections both ways still have a p99 of 15 to 31 ms.
+- One normal connection both ways moves less in total, and where both directions
+  now run, the urgent round trip beside them can be slower: below.
 
-Measured before on earlier builds and not again: 1 and 4 vCPUs, and one bulk
-stream with no urgent traffic at all.
+### Both directions at once
+
+Before, one of the two directions of a normal connection had nearly all of the
+link: the thread that served the other got no instructions on the card's core
+(the livelock above). The total was one stream's. Now both move, at about 460
+Mbit/s each, and the sum is less than the one stream had. `--quiet` sends nothing
+urgent. Clear, 2 vCPUs, 5 rounds, Mbit/s up + down:
+
+| One connection | urgent thread | before | after |
+|---|---|---|---|
+| both ways, normal, nothing urgent | off core 0 | 41 + 1,209 | 463 + 466 |
+| both ways, normal, nothing urgent | on core 0 | 1,056 + 274 | 438 + 436 |
+| both ways, normal, urgent beside | off core 0 | 39 + 1,181 | 449 + 450 |
+| both ways, normal, urgent beside | on core 0 | 1,254 + 109 | 439 + 437 |
+| both ways, `BatchBg`, nothing urgent | off core 0 | 424 + 423 | 420 + 419 |
+| both ways, `BatchBg`, nothing urgent | on core 0 | 416 + 415 | 414 + 413 |
+| one way, normal, nothing urgent | off core 0 | 1,237 | 1,439 |
+| one way, normal, nothing urgent | on core 0 | 1,432 | 1,424 |
+
+`BatchBg` threads did not starve before, and their figures are unchanged: two
+directions that both run give about 830 to 930 Mbit/s on this set-up, before and
+after.
+
+The cause is the 30 us turn alone, shown with one mechanism off at a time in
+throwaway kernels. Without the quarter limit, without the slot for a SYN, or
+without serving waiting sockets, the split stays at about 450 + 450. With no turn
+it is 60 + 1,165 as before (urgent beside it, off core 0: 62 + 1,140, p99 0.95 ms
+against 1.47 with the turn; before, 0.87). On core 0 a kernel with no turn has
+urgent p99 of 32 ms and medians up to 1.4 s, so the turn stays. A limit that
+restored the old total would have to starve a thread again.
+
+### Eight connections both ways on 1 and 4 vCPUs
+
+Clear, 3 rounds, urgent thread off core 0 (1 vCPU: there is only core 0). Bulk
+Mbit/s up + down; urgent p99 where there is urgent traffic.
+
+| vCPUs, class | bulk before | bulk after | p99 before | p99 after | nothing urgent, before | after |
+|---|---|---|---|---|---|---|
+| 1, `BatchBg` | 304 + 974 | 1,213 + 1,206 | 2.1 ms | 2.7 ms | 203 + 1,138 | 1,201 + 1,288 |
+| 1, normal | 320 + 990 | 1,215 + 1,208 | 40 ms | 2.8 ms | 362 + 979 | 1,197 + 1,282 |
+| 4, `BatchBg` | 1,118 + 805 | 1,097 + 1,093 | 362 ms | 5.9 ms | 1,090 + 804 | 1,102 + 1,121 |
+| 4, normal | 1,018 + 815 | 1,121 + 1,160 | 241 ms | 4.8 ms | 1,005 + 830 | 1,177 + 1,190 |
+
+On 1 vCPU the urgent median with `BatchBg` bulk goes from 0.45 to 1.5 ms: twice
+the bulk now moves, one direction having been starved there too (without the
+turn: 0.45 ms and 342 + 915).
 
 **The second TX queue is not used.** Measured on multiqueue taps in a user
 namespace. All LexWire traffic between two nodes is one UDP port pair, and the
