@@ -5,6 +5,7 @@
 
 import "io"
 import "json"
+import "net"
 import "strings"
 import "task"
 import "time"
@@ -89,6 +90,8 @@ pub fn deployOps(
     let mine = SPAWN_PREFIX + entryKey(name, role)
     var ops: []raft.CatalogOp = []
     for kv in rows {
+        // All replicas of a new deploy are up until its node says otherwise.
+        if kv.key == "svcdown/" + name { append(mut &ops, raft.CatalogOp{treeKind: raft.CAT_META, isDel: true, key: kv.key.clone(), val: ""}) }
         if !strings.startsWith(&kv.key, SPAWN_PREFIX) || kv.key == mine { continue }
         let key = kv.key[len(SPAWN_PREFIX)..len(kv.key)].toStr()
         var gone = false
@@ -435,23 +438,29 @@ pub fn managerTask(arg: ManagerArg): int {
 const RESTART_FIRST_MS: int = 100
 const RESTART_MAX_MS: int = 30000
 const RESTART_RESET_MS: int = 60000      // having run this long, it begins again with the first
+const PROBE_MS: int = 5000               // a restarted one that does not listen counts as up after this
+
+// Whether the instance is of the deploy that now says what runs here.
+fn current(r: &rt.RuntimeState, m: &rt.ManagedSvc, myNode: int): bool {
+    let key = entryKey(&m.service, &m.role)
+    let row = r.desired.rows.getOr(&key, "")
+    if len(row) == 0 || r.desired.held.getOr(&key, "") == row { return false }
+    return match json.decode[conf.SpawnEntry](&row) {
+        Ok(e) { e.node == myNode && conf.optStr(&e.req.spawnId) == m.spawnId }
+        Err(_) { false }
+    }
+}
 
 // An instance is started again if its own deploy still says that it should run here.
 fn mayRestart(r: &rt.RuntimeState, m: &rt.ManagedSvc, myNode: int): bool {
     if len(m.spawnId) == 0 || (m.partitionPolicy == 1 && m.role != "HotStandby") { return false }
-    let key = entryKey(&m.service, &m.role)
-    let row = r.desired.rows.getOr(&key, "")
-    if len(row) == 0 || r.desired.held.getOr(&key, "") == row { return false }
     if m.teamId > 0 {
         match r.teams.get(&m.teamName) {
             Some(g) { if conf.optBool(&g.revoked, false) || g.teamId != m.teamId { return false } }
             None { return false }
         }
     }
-    return match json.decode[conf.SpawnEntry](&row) {
-        Ok(e) { e.node == myNode && conf.optStr(&e.req.spawnId) == m.spawnId }
-        Err(_) { false }
-    }
+    return current(r, m, myNode)
 }
 
 type Ended = record {
@@ -531,6 +540,7 @@ fn restartDue(a: &ManagerArg) {
                     r.managed[i].pid = pid
                     r.managed[i].startedMs = nowMs()
                     r.managed[i].restartAtMs = 0
+                    r.managed[i].probeUntilMs = nowMs() + PROBE_MS
                 }
             }
         })
@@ -545,4 +555,121 @@ pub fn superviseTask(arg: ManagerArg): int {
         restartDue(&arg)
     }
     return 0
+}
+
+// ---- Replicas that are down: the node that runs them tells the leader, which commits
+// "svcdown/<service>". Every node then leaves them out of its VIP table.
+
+type Down = record {
+    name: str
+    generation: int
+    mask: int           // as it should be
+    known: int          // as the catalog has it
+}
+
+type Probe = record {
+    name: str
+    port: int
+    until: int
+}
+
+type Sent = value record {
+    mask: int
+    atMs: int
+}
+
+// Restarted instances count as down until their port listens.
+fn probeRestarted(a: &ManagerArg) {
+    var probes: []Probe = []
+    a.rt.with(fn(r: mut &rt.RuntimeState) {
+        for m in &r.managed {
+            if m.probeUntilMs > 0 && m.pid > i32(0) {
+                append(mut &probes, Probe{name: m.name.clone(), port: m.targetPort, until: m.probeUntilMs})
+            }
+        }
+    })
+    for p in &probes {
+        if nowMs() < p.until && net.connectFor(&(a.cfg.ip + ":" + p.port.toStr()), 100).isErr() { continue }
+        a.rt.with(fn(r: mut &rt.RuntimeState) {
+            for i in 0..len(r.managed) {
+                if r.managed[i].name == p.name { r.managed[i].probeUntilMs = 0 }
+            }
+        })
+    }
+}
+
+// The services whose route leads here and whose replicas differ from what the catalog says.
+fn downChanges(a: &ManagerArg): []Down {
+    var out: []Down = []
+    a.rt.with(fn(r: mut &rt.RuntimeState) {
+        for m in &r.managed {
+            let sid = r.vipSvcNames.getOr(&m.service, -1)
+            if sid < 0 || m.targetNode != a.cfg.nodeId { continue }
+            for v in &r.vipRoutes {
+                let rep = m.targetPort - int(v.targetPort)
+                if v.serviceId != sid || v.targetNode != a.cfg.nodeId || rep < 0 || rep >= v.replicas || rep >= 62 { continue }
+                let down = m.pid <= i32(0) || m.probeUntilMs > 0
+                // What an older deploy left behind says nothing about this one.
+                if down && len(m.spawnId) > 0 && !current(r, &m, a.cfg.nodeId) { continue }
+                var at = -1
+                for i in 0..len(out) { if out[i].name == m.service { at = i } }
+                if at < 0 {
+                    let known = rt.downMask(&r.desired.down.getOr(&m.service, ""), v.generation)
+                    append(mut &out, Down{name: m.service.clone(), generation: v.generation, mask: known, known: known})
+                    at = len(out) - 1
+                }
+                out[at].mask = if down { out[at].mask | (1 << rep) } else { out[at].mask & ~(1 << rep) }
+            }
+        }
+    })
+    return out
+}
+
+fn leaderAddr(a: &ManagerArg): str {
+    var leader = -1
+    a.gossip.with(fn(g: mut &gossip.GossipState) { leader = g.myLeaderId })
+    if leader == a.cfg.nodeId { return a.cfg.ip + ":" + a.cfg.httpPort.toStr() }
+    match rt.findClusterPeerIp(&a.clusterPeers, leader) {
+        Some(ip) { return ip + ":" + a.cfg.httpPort.toStr() }
+        None { return "" }
+    }
+}
+
+pub fn reportTask(arg: ManagerArg): int {
+    var sent: FastMap[str, Sent] = newFastMap()
+    while !conf.isStopping(&arg.stopFlag) {
+        let _sl = task.sleep(50)
+        probeRestarted(&arg)
+        for d in &downChanges(&arg) {
+            if d.mask == d.known { sent.remove(&d.name); continue }
+            let last = sent.getOr(&d.name, Sent{mask: -1, atMs: 0})
+            // Said already: give the leader time before saying it again.
+            if last.mask == d.mask && nowMs() - last.atMs < 1000 { continue }
+            let addr = leaderAddr(&arg)
+            if len(addr) == 0 { continue }
+            sent.put(d.name.clone(), Sent{mask: d.mask, atMs: nowMs()})
+            let body = json.encode(&conf.DownReq{name: d.name.clone(), generation: d.generation, mask: d.mask})
+            let _r = conf.signedHttpCallFor(&addr, "POST", "/svc/down", &body, "peer", arg.cfg.nodeId, &arg.cfg.nodeSigningKey, 1000)
+        }
+    }
+    return 0
+}
+
+// What the leader commits for a report, if it says something new about a service that is there.
+pub fn downOps(q: &conf.DownReq, svcRows: &[]raft.CatalogKV, meta: &[]raft.CatalogKV): []raft.CatalogOp {
+    var there = false
+    for kv in svcRows {
+        if kv.key != "vip/route/" + q.name { continue }
+        match json.decode[conf.VipSyncReq](&kv.val) {
+            Ok(v) { there = conf.optInt(&v.generation, 1) == q.generation }
+            Err(_) {}
+        }
+    }
+    if !there { return [] }
+    let key = "svcdown/" + q.name
+    var row = ""
+    for kv in meta { if kv.key == key { row = kv.val.clone() } }
+    if rt.downMask(&row, q.generation) == q.mask { return [] }
+    let val = if q.mask == 0 { "" } else { rt.downValue(q.generation, q.mask) }
+    return [raft.CatalogOp{treeKind: raft.CAT_META, isDel: q.mask == 0, key: key, val: val}]
 }

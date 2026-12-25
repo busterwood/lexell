@@ -4,6 +4,7 @@ cluster (scripts/lexplex-dev), from the host:
   - a deploy whose spawn call was lost (the node was off) starts when the node is back;
   - a node that was killed runs its services again, without a new deploy;
   - a process that crashes is started again, one that exits with 0 is not;
+  - a replica that is down gets no connections;
   - `lexctl remove` takes a service away for good, also from a node that was off."""
 from __future__ import annotations
 
@@ -124,6 +125,24 @@ def crash_and_exit(c: Cluster) -> None:
         raise RuntimeError(f"the log does not say that it finished:\n{logs}")
 
 
+def down_replica(c: Cluster) -> None:
+    deploy(c, "two", 2, 2, 18086)
+    both = lambda: {(answers(c, "two") or (0, 0))[0] for _ in range(8)} == {18086, 18087}
+    until("both replicas", 10, both)
+    c.get("two", "crash")                                   # one of them, started again at once
+    time.sleep(0.5)
+    until("the crashed replica to get requests again", 10, both)
+    st, body = c.get("two", "break")
+    if st != 200:
+        raise RuntimeError(f"/break: {st} {body}")
+    broken = int(re.match(r"ok port (\d+)", body)[1])
+    time.sleep(1.5)
+    got = [c.get("two") for _ in range(40)]
+    bad = [g for g in got if g[0] != 200 or f"port {broken} " in g[1]]
+    if bad:
+        raise RuntimeError(f"{len(bad)} of 40 requests did not reach the replica that is up: {bad[:3]}")
+
+
 def remove(c: Cluster) -> None:
     deploy(c, "stays", 2, 1, 18088)
     deploy(c, "gone", 2, 1, 18089)
@@ -156,7 +175,7 @@ def remove(c: Cluster) -> None:
     deploy(c, "here", 1, 1, 18090)
 
 
-SECTIONS = [lost_spawn_call, node_restart, crash_and_exit, remove]
+SECTIONS = [lost_spawn_call, node_restart, crash_and_exit, down_replica, remove]
 
 
 def main(only: list[str] | None = None) -> int:

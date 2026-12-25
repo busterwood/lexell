@@ -767,7 +767,7 @@ fn syncClusterCatalogToRuntime(node: &raft.RaftNode, rtSt: &task.Shared[RuntimeS
             }
         }
     }
-    syncDesired(node, rtSt)
+    syncDesired(node, rtSt, gossipSt)
 }
 
 // Takes away what this node has of the services whose route row is gone since the last
@@ -824,29 +824,46 @@ fn forgetRemovedRoutes(
 }
 
 // After the routes and rules of the same entries: the service manager acts on this.
-fn syncDesired(node: &raft.RaftNode, rtSt: &task.Shared[RuntimeState]) {
+fn syncDesired(node: &raft.RaftNode, rtSt: &task.Shared[RuntimeState], gossipSt: &task.Shared[gossip.GossipState]) {
     match node.listCatalog(raft.CAT_META) {
         Ok(metaRows) {
             var rows: FastMap[str, str] = newFastMap()
-            var n = 0
+            var down: FastMap[str, str] = newFastMap()
             for kv in &metaRows {
-                if strings.startsWith(&kv.key, "spawn/") {
-                    rows.put(kv.key[6..len(kv.key)].toStr(), kv.val.clone())
-                    n += 1
-                }
+                if strings.startsWith(&kv.key, "spawn/") { rows.put(kv.key[6..len(kv.key)].toStr(), kv.val.clone()) }
+                if strings.startsWith(&kv.key, "svcdown/") { down.put(kv.key[8..len(kv.key)].toStr(), kv.val.clone()) }
             }
+            var downChanged = false
             rtSt.with(fn(r: mut &RuntimeState) {
-                var same = n == r.desired.rows.size()
-                for k in &rows.keys() { if same && r.desired.rows.getOr(k, "") != rows.getOr(k, "") { same = false } }
-                if !same {
+                if !sameRows(&r.desired.rows, &rows) {
                     r.desired.rows = rows.clone()
                     r.desired.version += 1
                 }
+                if !sameRows(&r.desired.down, &down) {
+                    r.desired.down = down.clone()
+                    downChanged = true
+                }
                 r.desired.idx = node.lastApplied
             })
+            if downChanged { let _ = applyVipTable(rtSt, gossipSt) }
         }
         Err(_) {}
     }
+}
+
+fn sameRows(a: &FastMap[str, str], b: &FastMap[str, str]): bool {
+    if a.size() != b.size() { return false }
+    for k in &b.keys() { if a.getOr(k, "") != b.getOr(k, "") { return false } }
+    return true
+}
+
+// A "svcdown/" row is "<generation> <bit per replica>".
+pub fn downValue(generation: int, mask: int): str { return generation.toStr() + " " + mask.toStr() }
+
+pub fn downMask(row: &str, generation: int): int {
+    let sp = strings.indexOf(row, " ", 0)
+    if sp < 0 || strings.parseIntOpt(&row[0..sp]).unwrapOr(-1) != generation { return 0 }
+    return strings.parseIntOpt(&row[(sp + 1)..len(row)]).unwrapOr(0)
 }
 
 pub fn raftActorLoop(arg: ActorArg): int {
@@ -1189,6 +1206,7 @@ pub type ManagedSvc = record {
     pub startedMs: int
     pub backoffMs: int          // the last wait before a restart
     pub restartAtMs: int        // 0: not waiting to be restarted
+    pub probeUntilMs: int       // restarted and not listening yet: down until then. 0: not
 }
 
 // What the catalog says should run, and the service manager's state.
@@ -1199,6 +1217,7 @@ pub type Desired = record {
     pub busy: bool                  // something is being started or stopped
     pub held: FastMap[str, str]     // rows that /containers/stop stopped: not started again
     pub routes: FastMap[str, RouteKey]  // by service, the "vip/route/" rows of the last sync
+    pub down: FastMap[str, str]     // by service, its "svcdown/" row: which replicas are down
 }
 
 pub type RouteKey = value record {
@@ -1208,7 +1227,7 @@ pub type RouteKey = value record {
 }
 
 pub fn newDesired(): Desired {
-    return Desired{rows: newFastMap(), version: 0, idx: 0, busy: false, held: newFastMap(), routes: newFastMap()}
+    return Desired{rows: newFastMap(), version: 0, idx: 0, busy: false, held: newFastMap(), routes: newFastMap(), down: newFastMap()}
 }
 
 pub type ClusterLease = record {
@@ -1528,7 +1547,16 @@ fn buildAndSetVipTable(rt: &task.Shared[RuntimeState], gossipSt: &task.Shared[go
             slotsSnap.put(k.clone(), r.svcSlots.getOr(&k, 0))
         }
         r.nodeWeights = nodeW.clone()
-        for x0 in &r.vipRoutes { for rep in 0..x0.replicas {
+        var downRows: FastMap[str, str] = newFastMap()     // by service id
+        for name in &r.desired.down.keys() {
+            downRows.put(r.vipSvcNames.getOr(name, -1).toStr(), r.desired.down.getOr(name, ""))
+        }
+        for x0 in &r.vipRoutes {
+            var down = if downRows.size() == 0 { 0 } else { downMask(&downRows.getOr(&x0.serviceId.toStr(), ""), x0.generation) }
+            // With all of them down they stay: a client is then refused at once.
+            if x0.replicas < 63 && (down & ((1 << x0.replicas) - 1)) == (1 << x0.replicas) - 1 { down = 0 }
+          for rep in 0..x0.replicas {
+            if rep < 63 && ((down >> rep) & 1) == 1 { continue }
             if len(routes) >= VIP_MAX_ROUTES || int(x0.targetPort) + rep > 65535 { break }
             var x = x0
             x.targetPort = u16(int(x0.targetPort) + rep)
@@ -2002,7 +2030,7 @@ pub fn cloneSvc(m: &ManagedSvc): ManagedSvc {
         surviveKeptAlive: m.surviveKeptAlive, surviveVerified: m.surviveVerified,
         service: m.service.clone(), spawnId: m.spawnId.clone(), result: m.result.clone(),
         launch: Launch{execPath: m.launch.execPath.clone(), args: args, auxPort: m.launch.auxPort},
-        startedMs: m.startedMs, backoffMs: m.backoffMs, restartAtMs: m.restartAtMs
+        startedMs: m.startedMs, backoffMs: m.backoffMs, restartAtMs: m.restartAtMs, probeUntilMs: m.probeUntilMs
     }
 }
 
@@ -2392,7 +2420,7 @@ pub fn spawnLocalService(
             surviveKeptAlive: 0, surviveVerified: false,
             service: svcName.clone(), spawnId: spawnId.clone(), result: "",
             launch: Launch{execPath: execPath.clone(), args: args, auxPort: auxPortVal},
-            startedMs: nowMs, backoffMs: 0, restartAtMs: 0
+            startedMs: nowMs, backoffMs: 0, restartAtMs: 0, probeUntilMs: 0
         }
         let pid = forkInstance(rt, &m)
         if pid < i32(0) { return Err("fork failed") }
