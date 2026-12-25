@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Blocking socket calls that have to wait: SO_SNDTIMEO and SO_RCVTIMEO.
+"""Blocking socket calls: SO_SNDTIMEO and SO_RCVTIMEO, and SIGPIPE with EPIPE.
 
 One guest process runs every case on the core it starts on, then again from a thread on
 another core, whose calls are sent to the sockets' core. A call the kernel does not end by
@@ -215,7 +215,73 @@ static void drop_sockets(void) {
     close(fresh[0]); close(fresh[1]); close(udp_idle); close(lfd_idle); close(unconnected);
 }
 
-static void all_cases(void) { timeouts(); inherited(); }
+static volatile int pipes_raised;
+static void on_pipe(int s) { (void)s; __atomic_add_fetch(&pipes_raised, 1, __ATOMIC_SEQ_CST); }
+
+/* `expr` must fail with EPIPE, and raise SIGPIPE `raised` times */
+#define BROKEN(what, raised, expr) do { \
+    int before_ = pipes_raised; errno = 0; \
+    long r_ = (expr); \
+    report(what, EPIPE, r_ < 0 ? errno : 0); \
+    report(what "-sigpipe", raised, pipes_raised - before_); \
+} while (0)
+
+/* made and broken by the first thread */
+static int shut[2], gone[2], packets[2], filled[2], pipe_out[2];
+
+static void make_broken(void) {
+    tcp_pair(shut);
+    shutdown(shut[0], SHUT_WR);
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, gone)) printf("SETUP socketpair errno=%d\n", errno);
+    close(gone[1]);
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, packets)) printf("SETUP seqpacket errno=%d\n", errno);
+    close(packets[1]);
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, filled)) printf("SETUP socketpair errno=%d\n", errno);
+    fill(filled[0]);
+    if (pipe(pipe_out)) printf("SETUP pipe errno=%d\n", errno);
+    close(pipe_out[0]);
+}
+
+static void *close_later(void *a) {
+    usleep(200000);
+    close(*(int *)a);
+    return NULL;
+}
+
+static void broken(void) {
+    signal(SIGPIPE, on_pipe);
+    struct iovec v[2] = { { big, 4 }, { big, 4 } };
+    struct msghdr m = { .msg_iov = v, .msg_iovlen = 2 };
+    BROKEN("shut-send", 1, send(shut[0], big, 4, 0));
+    BROKEN("shut-send-nosignal", 0, send(shut[0], big, 4, MSG_NOSIGNAL));
+    BROKEN("shut-write", 1, write(shut[0], big, 4));
+    BROKEN("shut-writev", 1, writev(shut[0], v, 2));
+    BROKEN("shut-sendto", 1, sendto(shut[0], big, 4, 0, NULL, 0));
+    BROKEN("shut-sendmsg", 1, sendmsg(shut[0], &m, 0));
+    BROKEN("shut-sendmsg-nosignal", 0, sendmsg(shut[0], &m, MSG_NOSIGNAL));
+    BROKEN("unix-send", 1, send(gone[0], big, 4, 0));
+    BROKEN("unix-send-nosignal", 0, send(gone[0], big, 4, MSG_NOSIGNAL));
+    BROKEN("unix-write", 1, write(gone[0], big, 4));
+    BROKEN("unix-sendmsg", 1, sendmsg(gone[0], &m, 0));
+    BROKEN("seqpacket-send", 0, send(packets[0], big, 4, 0));
+    BROKEN("pipe-write", 1, write(pipe_out[1], big, 4));
+
+    pthread_t t;
+    if (pthread_create(&t, NULL, close_later, &filled[1])) printf("SETUP pthread\n");
+    struct dog d; dog_start(&d);
+    BROKEN("waiting-send-peer-closes", 1, send(filled[0], big, 4, 0));
+    dog_stop(&d);
+    pthread_join(t, NULL);
+
+    signal(SIGPIPE, SIG_IGN);
+    BROKEN("ignored-send", 0, send(shut[0], big, 4, 0));
+}
+
+static void drop_broken(void) {
+    close(shut[0]); close(shut[1]); close(gone[0]); close(packets[0]); close(filled[0]); close(pipe_out[1]);
+}
+
+static void all_cases(void) { timeouts(); inherited(); broken(); }
 
 static void (*body)(void);
 static int main_cpu, want_same;
@@ -242,14 +308,14 @@ int main(void) {
     struct sigaction sa = { .sa_handler = on_usr1 };
     sigaction(SIGUSR1, &sa, NULL);
 
-    make_sockets();
+    make_sockets(); make_broken();
     all_cases();
-    drop_sockets();
+    drop_sockets(); drop_broken();
 
     side = "away";
-    make_sockets();
+    make_sockets(); make_broken();
     on_other_core(all_cases);
-    drop_sockets();
+    drop_sockets(); drop_broken();
 
     printf("PROBE_DONE mismatches=%d\n", bad);
     return 0;

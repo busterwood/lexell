@@ -521,6 +521,9 @@ socket's core or another: `EAGAIN` when the time is up, `EINPROGRESS` for
 seal is still given up after some 280 ms, and with `ECONNREFUSED`, not
 `ETIMEDOUT`.
 
+**A send that ends in `EPIPE`** raises `SIGPIPE` unless `MSG_NOSIGNAL` is given,
+from any core (the same test).
+
 **Seen on the way, not changed.** Reading the TSC in the kernel is `rdmsr`, which
 traps under KVM (about 0.9 us a call). On a machine without a disk the "no block
 request in flight" tests are false, so every card interrupt from user code takes
