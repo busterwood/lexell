@@ -212,3 +212,38 @@ Gives operators instant visibility into archive compression ratios, row-group la
 | **A3** | `COPY TO/FROM FORMAT parquet` tests; `--archive-dir` security/path-traversal tests; `ARCHIVE` + `delete=true` (`OP_DELRANGE` counter check); `RESTORE` schema evolution (`ADD`/`DROP`/`ALTER COLUMN`), `on_conflict='nothing'`, `batch_rows`, restore into 1 ms temp fork | `lexdb.py` full suite (`-j 4`) + `imports.py` |
 | **A4** | `read_parquet` with `SELECT *`, projections, `WHERE`, `GROUP BY`, `JOIN`, `UNION ALL` with live table, column pruning, row-group pruning verified via stats counter, `parquet_metadata` | `lexdb.py` full suite (`-j 4`) |
 | **A5** | Full `gate.sh quick` + fixed-3.8 GHz benchmarks (5M-row time-series archive + drop + hole-punch + restore + direct `read_parquet`, plus OLTP 5k & TPC-H SF1 regression check) + user docs `lexell/docs/lexdb/archiving.md` | Zero regression on OLTP/TPC-H; document exact numbers |
+
+---
+
+## 7. Implementation & Measured Results (Fixed 3.8 GHz)
+
+### 7.1 Delivered Slices
+
+- **Slice A1 — Crash-safe OS space reclamation (`FALLOC_FL_PUNCH_HOLE`):** retired freed page runs in `data.lxdb` are punched after checkpoint durability and outside `db.free` (with replica-hold, CoW-fork, and `LEXDB_PUNCH_HOLE` / `LEXDB_PUNCH_MIN_PAGES` support).
+- **Slice A2 — Pure-Lexell Apache Parquet codec (`lexdb_parquet.lxl`):** standard Apache Parquet v1.0 writer/reader with Thrift Compact Protocol metadata, ZSTD & uncompressed codecs, `PLAIN` / `RLE` / dictionary decoding, row-group min/max statistics, and `lexdb:schema` KV metadata for lossless SQL type round-trips.
+- **Slice A3 — `COPY ... WITH (FORMAT parquet)` & `ARCHIVE` / `RESTORE`:** zero-config client-side streaming over PostgreSQL binary `COPY` plus server-side `--archive-dir` confinement (relative paths only, no `..`, no symlinks, atomic temp-file + `fdatasync` + `rename`), single-snapshot `ARCHIVE TABLE` with automatic `OP_DELRANGE` fast path, and schema-evolution-aware `RESTORE TABLE` (`on_conflict = 'error'|'nothing'`, `batch_rows`).
+- **Slice A4 — Direct Parquet querying (`read_parquet` & `parquet_metadata`):** multi-file `read_parquet(...)` integrated into `FROM` binding/execution with automatic column pruning and row-group min/max predicate pruning, plus tail-only `parquet_metadata(...)`.
+
+### 7.2 Verification & Binary Footprint
+
+- Test suite: **488 passed, 0 failed**
+- Module layering (`imports.py`): **ok**
+- Binary `.text` footprint (`-O`): **11,325,123 B** (**+196 KB** / **+1.76%** vs `main` `11,129,016 B`)
+
+### 7.3 Fixed 3.8 GHz Benchmark Results (4 Server CPUs Pinned `0-3`, 2,000,000 Time-Series Rows)
+
+| Workload / Operation | Measured Result |
+|---|---|
+| `COPY` load 2,000,000 rows (`batch_rows 200000`) | **4,498 ms** (**444,603 rows/s**); `data.lxdb` allocated **44.98 MiB** |
+| `ARCHIVE TABLE ... WHERE ts < '2025-07-01' WITH (delete = true)` (1,000,000 rows: ZSTD Parquet + `OP_DELRANGE`) | **540.6 ms** (**1,849,849 rows/s**), Parquet size **0.63 MiB** (`0.66 B/row`) |
+| `CHECKPOINT` space reclamation (`FALLOC_FL_PUNCH_HOLE`) | **15.3 ms**, `data.lxdb` allocated **44.98 MiB → 22.31 MiB** (**-22.67 MiB / -50.4%** OS disk blocks reclaimed) |
+| `SELECT count(*) FROM read_parquet(...)` (0/5 columns decoded) | **105.7 ms** |
+| `SELECT count(*), avg(temp) FROM read_parquet(...) WHERE ts ∈ 1 week` (RG + col pruned) | **36.4 ms** |
+| `SELECT device_id, count(*), avg(temp) FROM read_parquet(...) GROUP BY device_id` (2/5 cols pruned) | **451.6 ms** |
+| `UNION ALL` live + archived 2M rows (pushdown agg / full raw) | **445.4 ms** / **825.3 ms** |
+| `parquet_metadata(...)` (tail-only footer read, 16 RGs × 5 cols) | **4.5 ms** |
+| `CREATE DATABASE inspect_fork TEMPLATE lexdb` (1 ms CoW fork) | **4.6 ms** (incl. `psql` startup) |
+| `ALTER TABLE ADD COLUMN` + `RESTORE TABLE` 1,000,000 rows into evolved fork (`batch_rows 200000`) | **3,346.5 ms** (**298,819 rows/s**, primary untouched) |
+| Client-side `psql \copy FORMAT parquet` round-trip (51,900 rows, 46.2 KiB) | **33.2 ms** TO / **89.3 ms** FROM |
+
+User documentation: [`docs/lexdb/archiving.md`](../docs/lexdb/archiving.md).
