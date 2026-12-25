@@ -49,7 +49,9 @@ Found by reading, not yet reproduced:
   node goes to one replica.
 - **D10.** The LexWire stale NACK is unauthenticated. A host on the segment that
   knows or guesses the service id and generation can close connections by
-  forging one.
+  forging one. (Narrowed on `feat/lexnet`: clear LexWire is taken only from a node
+  of the cluster that does not seal. What is left is a forged node address between
+  nodes that do not seal: LEXNET_MESH.md.)
 - **D11.** Tenants share `127.0.0.1` with the host and each other. A listener on
   a port outside 9440-9442 and 30000-39999 is reachable by every tenant. (With
   Phase 2, 9443 and 9444 are closed too: LEXNET_MESH.md.)

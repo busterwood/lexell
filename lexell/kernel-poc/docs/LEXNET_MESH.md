@@ -6,7 +6,7 @@ Status, 2026-12-24, branch `feat/lexnet`: built (M2 to M5 of section 9), not mer
 ## 1. What it must do
 
 - Service traffic between two nodes cannot be read, altered, forged or replayed by
-  anyone on the network. That includes the stale NACK, which today closes a
+  anyone on the network. That includes the stale NACK, which on `main` closes a
   connection for whoever sends one (D10).
 - If the sealing process dies, traffic between nodes stops and then recovers. It
   is never sent in clear.
@@ -36,8 +36,22 @@ port is taken only where a TCP connection to that port exists.
 
 Port 9445 is closed to tenants in the same way, though it is sealed: a kernel takes a
 datagram from 9445 to 9445 for another kernel's LexWire, with the source slot, class and
-stale notice it names. `lexplex` refuses to deploy a tenant service on 9440..9445. Who
-sends from outside the cluster is not a tenant and is not covered by this (D10).
+stale notice it names. `lexplex` refuses to deploy a tenant service on 9440..9445.
+
+Who sends from outside the cluster is no tenant. Clear LexWire, data and stale notice
+alike, is therefore taken only from the address of a node of the cluster that does not
+seal (`lwClearFrom`); anything else is dropped without an answer. With every node sealing,
+none is taken at all. The nodes are those in the table of external addresses, which
+`lexplex` publishes before it starts a service or listens for one, and again when the
+membership or an address changes, also when the rest of a new table (address list, rules)
+cannot be had. A new node's LexWire is dropped by a node that has not heard of it yet, and
+its TCP sends again. Without a table (a bare kernel with only `SET_VIP`) LexWire is taken
+from anybody while no node seals, and from nobody once one does.
+
+Without sealing, a host that can send with a node's source address is still believed.
+What comes out of a sealed packet has the address of the node whose key opened it, and
+the inner packet carries no address, so a node cannot speak for another. LexWire does not
+go over IPv6, and nothing there reads it.
 
 ## 3. Packet
 

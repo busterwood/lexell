@@ -2,7 +2,8 @@
 """Two KVM nodes whose traffic is sealed (docs/LEXNET_MESH.md), with a hostile network between them.
 
 Every frame passes through a relay in this test, which reads, alters, replays, drops and
-forges. Node 2 runs the cases against node 1: TCP and UDP through a VIP (LexWire) and to
+forges, also from an address that is no node's (both nodes are told which two are). Node 2
+runs the cases against node 1: TCP and UDP through a VIP (LexWire) and to
 the node's own ports. The forged packets are sent once before sealing begins, when they
 must have their effect: else their refusal later would prove nothing. The process that
 seals is killed under load, and given new keys. No frame may show what a service sent.
@@ -33,6 +34,7 @@ import test_kvm_e2e as e2e  # noqa: E402
 MARK = b"SeCrEt-0123456789"
 IP1, IP2 = bytes([10, 42, 0, 11]), bytes([10, 42, 0, 12])
 MAC1, MAC2 = bytes.fromhex("525400420011"), bytes.fromhex("525400420012")
+STRANGER, STRANGER_MAC = bytes([10, 42, 0, 99]), bytes.fromhex("525400420063")     # no node of the cluster
 
 PROBE_C = r"""
 #define _GNU_SOURCE
@@ -85,6 +87,9 @@ static void mesh_key(const char*how,int k){int from=how[0]=='r'?peer&255:me&255,
  if(strcmp(l,w)){printf("mesh said '%s', not '%s'\n",l,w);exit(1);}}
 static void mesh_kill(void){kill(meshPid,SIGKILL);waitpid(meshPid,0,0);close(meshIn);close(meshOut);}
 static void seal(int on){if(syscall(1473,&peer,(long)on,0L,5L<<8))die("sealed nodes");}
+// The cluster's nodes, as lexplex names them: a table of external addresses with no ranges.
+static void name_nodes(void){static unsigned char h[397312];uint32_t n=2,a=N1,b=N2;memcpy(h,&n,4);memcpy(h+64,&a,4);memcpy(h+68,&b,4);
+ if(syscall(1473,h,0L,0L,1L<<8))die("nodes");while(syscall(1473,0L,0L,0L,4L<<8)){if(errno!=EAGAIN)die("nodes");usleep(1000);}}
 
 // ---- node 1
 static void*echo(void*p){int c=(int)(long)p;char*b=malloc(65536);for(;;){long r=read(c,b,65536);if(r<=0||wr(c,b,r))break;}close(c);free(b);return 0;}
@@ -133,7 +138,7 @@ static void newkeys(int k){ask("r",k);mesh_key("recv",k);ask("s",k);mesh_key("se
 
 int main(void){setvbuf(stdout,0,_IOLBF,0);signal(SIGPIPE,SIG_IGN);me=NODE==1?N1:N2;peer=NODE==1?N2:N1;setip(me);
  struct vip v={VIP,8080,0,N1,30007,1,0,11,1,1000,1,0,0x7};if(syscall(1473,&v,1L,0L,0L))die("vip");
- mesh_run();
+ name_nodes();mesh_run();
  if(NODE==1){unsigned char x[38]={0};uint32_t svc=11,gen=1;uint16_t tasks=64,wire=30007;uint32_t vv=VIP;memcpy(x,&svc,4);memcpy(x+4,&gen,4);memcpy(x+8,&vv,4);memcpy(x+12,&wire,2);memcpy(x+28,&tasks,2);
   pthread_t t;pthread_create(&t,0,udp,(void*)8082L);pthread_create(&t,0,lst,(void*)8081L);
   int p=fork();if(!p){if(syscall(1474,0x53564358ffffffffULL,x,38,0,0))die("svc");pthread_create(&t,0,udp,(void*)8080L);lst((void*)8080L);}
@@ -194,6 +199,20 @@ def tcp(sport: int, dport: int, seq: int, ack: int, flags: int) -> bytes:
     return frame(6, h[:16] + struct.pack("!H", c) + h[18:])
 
 
+def stranger(data: bytes) -> bytes:
+    """A LexWire datagram to node 1 from an address that is none of the cluster's."""
+    l4 = struct.pack("!HHHH", 9445, 9445, 8 + len(data), 0) + data
+    ip = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(l4), 7, 0x4000, 64, 17, 0, STRANGER, IP1)
+    return MAC1 + STRANGER_MAC + b"\x08\x00" + ip[:10] + struct.pack("!H", ipsum(ip)) + ip[12:] + l4
+
+
+def stranger_syn(slot: int) -> bytes:
+    """A connection to the VIP's service: the caller's slot is whatever it says."""
+    h = struct.pack("!HHIIBBHHH", 50000, 30007, 1, 0, 0x50, 0x02, 65535, 0, 0)
+    c = ipsum(STRANGER + IP1 + struct.pack("!BBH", 0, 6, 20) + h)
+    return stranger(struct.pack("!HBBHHII", 0x4C58, 1, 0, 0, slot, 11, 1) + h[:16] + struct.pack("!H", c) + h[18:])
+
+
 class Relay(threading.Thread):
     def __init__(self, tmp: Path) -> None:
         super().__init__(daemon=True)
@@ -211,6 +230,7 @@ class Relay(threading.Thread):
         self.held: list[tuple[int, bytes]] = []
         self.rst_seq = 0
         self.synacks = 0
+        self.to_stranger: list[str] = []
         self.forging, self.answers = False, 0
         self.modes: list[str] = []
 
@@ -223,6 +243,9 @@ class Relay(threading.Thread):
             pass
 
     def forge(self, port: int) -> None:
+        for slot in (0, 0x8000 | 10):
+            self.put(1, stranger_syn(slot))
+        self.put(1, stranger(struct.pack("!HBBHHII", 0x4C58, 0x80, 0, 0, 0, 11, 1)))
         self.put(2, udp(8080, 7000, b"FORGED"))
         self.put(2, tcp(5555, 8099, 1000, 0, 0x02))
         self.put(2, tcp(8081, port, self.rst_seq, 0, 0x04))
@@ -254,6 +277,8 @@ class Relay(threading.Thread):
             self.put(to, f)
             return
         ihl = 14 + (f[14] & 15) * 4
+        if f[30:34] == STRANGER:
+            self.to_stranger.append(self.mode)
         proto, l4 = f[23], f[ihl:]
         sport, dport = struct.unpack("!HH", l4[:4])
         if proto == 17 and l4[8:14] == b"RELAY ":
@@ -354,6 +379,8 @@ def run(tmp: Path, kernel: Path, lexplex: Path, smp: int) -> None:
         if ln.startswith(("CASE", "INFO", "DIE", "mesh")):
             print("  " + ln)
     print(f"  relay: {relay.sealed} sealed frames, {relay.altered} altered, {relay.replayed} replayed, {relay.reordered} out of order")
+    if relay.to_stranger:
+        raise RuntimeError(f"{len(relay.to_stranger)} answers to LexWire from outside the cluster, first while {relay.to_stranger[0]}")
     if relay.exposed:
         raise RuntimeError(f"{len(relay.exposed)} frames in the clear, such as: " + "; ".join(relay.exposed[:4]))
     if "MESH_PASS" not in out or relay.modes[-1:] != ["end"]:
