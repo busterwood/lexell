@@ -563,6 +563,14 @@ traps under KVM (about 0.9 us a call). On a machine without a disk the "no block
 request in flight" tests are false, so every card interrupt from user code takes
 the long way.
 
+**A child forked by a thread of another core than the process's.** `waitpid`
+for it, from that thread, answers `ECHILD`: in a process whose first thread is on
+core 0, a thread on core 1 runs `p = fork()` (the child calls `_exit(7)`) and
+then `waitpid(p, &st, 0)`, which gives -1, `ECHILD`. The first thread's
+`waitpid(p, &st, WNOHANG)` afterwards reaps it, status 7. From the same thread,
+`pread` of a memfd that the first thread made gives `EBADF` (`read` works). Both
+also at 4ce0ec6c.
+
 **Three fixes found on the way, all also on `main`:**
 
 - With the transmit ring full, the driver waited for a free slot without end and
