@@ -7,7 +7,8 @@ cluster (scripts/lexplex-dev), from the host:
   - a replica that is down gets no connections;
   - a team cannot take a node's port from another team's service;
   - `lexctl rollback` takes the previous image and leaves the rest as deployed;
-  - `lexctl remove` takes a service away for good, also from a node that was off."""
+  - `lexctl remove` takes a service away for good, also from a node that was off;
+  - a revoked team's service is not started when its node restarts."""
 from __future__ import annotations
 
 from importlib.machinery import SourceFileLoader
@@ -259,7 +260,26 @@ def remove(c: Cluster) -> None:
     deploy(c, "here", 1, 1, 18090)
 
 
-SECTIONS = [lost_spawn_call, node_restart, crash_and_exit, down_replica, port_takeover, rollback, remove]
+def revoked_team(c: Cluster) -> None:
+    qa = second_team(c)
+    c.dev(*qa, "up", "-f", str(c.manifest("banned", 1, 1, 18097, team="qa")))
+    until("banned answers", 10, lambda: answers(c, "banned", "qa"))
+    deploy(c, "kept", 1, 1, 18098)
+    c.dev("ctl", "admin", "grant", "revoke", "qa")
+    c.dev("kill", "1")
+    booted = len(c.console(1))
+    c.dev("boot", "1")
+    node_back(c, 1)
+    until("kept is back", 20, lambda: answers(c, "kept"))   # the node has started what it should
+    time.sleep(2)
+    since = c.console(1)[booted:]
+    if "started qa/banned" in since or "not starting qa/banned" not in since:
+        raise RuntimeError(f"a revoked team's service after a restart:\n{since[-2000:]}")
+
+
+# revoked_team is last: it leaves team qa revoked.
+SECTIONS = [lost_spawn_call, node_restart, crash_and_exit, down_replica, port_takeover, rollback, remove,
+            revoked_team]
 
 
 def main(only: list[str] | None = None) -> int:

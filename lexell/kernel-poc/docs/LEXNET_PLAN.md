@@ -670,6 +670,9 @@ with rules keep their rule, and get this one as well.
   and after a promotion they have changed places. A service without an entry is rolled back
   from its summary row as before, which knows no arguments and takes `vipPort + 10000` as
   the target port.
+- A promotion changes neither the standby's spawn entry nor the `lease/` row. If the
+  promoted instance's node restarts, the instance comes back as a standby with no primary,
+  until both roles are deployed again. (Before the manager it did not come back at all.)
 - A node's port is one team's (the operator's services count as a team). A deploy that
   would take another team's replica port, standby replication port or ingress port, or
   whose ingress port is such a port, gets 409 `PORT_TAKEN`, without the other's name. The
