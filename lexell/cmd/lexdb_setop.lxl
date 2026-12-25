@@ -65,6 +65,21 @@ pub fn distinctRows(rows: [][]Val, seen: mut &SecureMap[str, int], kinds: &[]int
     return out
 }
 
+fn matchRight(op: int, all: bool, rset: mut &SecureMap[str, int], k: &str): bool {
+    let n = rset.get(k).unwrapOr(0)
+    if op == lexdb_sql.SET_INTERSECT {
+        if n <= 0 { return false }
+        rset.put(k.clone(), if all { n - 1 } else { 0 })
+        return true
+    }
+    if all {
+        if n <= 0 { return true }
+        rset.put(k.clone(), n - 1)
+        return false
+    }
+    return n == 0
+}
+
 // The rows of op (lexdb_sql.SET_*) over the rows of its two parts, held.
 pub fn combine(op: int, all: bool, l: [][]Val, r: [][]Val, kinds: &[]int): [][]Val {
     var la = l
@@ -76,33 +91,25 @@ pub fn combine(op: int, all: bool, l: [][]Val, r: [][]Val, kinds: &[]int): [][]V
         }
         var seen: SecureMap[str, int] = newSecureMap()
         var out = distinctRows(la, mut &seen, kinds)
-        let more = distinctRows(ra, mut &seen, kinds)
-        var mo = more
+        var mo = distinctRows(ra, mut &seen, kinds)
         for i in 0..len(mo) { append(mut &out, replace(mut &mo[i], [])) }
         return out
     }
     var cnt: SecureMap[str, int] = newSecureMap()
     for row in ra {
         let k = rowKeyIn(&row, kinds)
-        let n = cnt.get(&k).unwrapOr(0)
-        cnt.put(k, n + 1)
+        cnt.put(k, cnt.get(&k).unwrapOr(0) + 1)
     }
     var out: [][]Val = []
     var done: SecureMap[str, int] = newSecureMap()
     for i in 0..len(la) {
         let k = rowKeyIn(&la[i], kinds)
-        let n = cnt.get(&k).unwrapOr(0)
-        if op == lexdb_sql.SET_INTERSECT {
-            if n > 0 {
-                append(mut &out, replace(mut &la[i], []))
-                cnt.put(k, if all { n - 1 } else { 0 })
-            }
-        } else if all {
-            if n > 0 { cnt.put(k, n - 1) } else { append(mut &out, replace(mut &la[i], [])) }
-        } else if n == 0 && done.get(&k).isNone() {
+        if !matchRight(op, all, mut &cnt, &k) { continue }
+        if !all && op == lexdb_sql.SET_EXCEPT {
+            if done.get(&k).isSome() { continue }
             done.put(k, 1)
-            append(mut &out, replace(mut &la[i], []))
         }
+        append(mut &out, replace(mut &la[i], []))
     }
     return out
 }
@@ -173,14 +180,14 @@ fn giveSet(sink: &fn(&[]OutCol, &[]Val, &OutBatch, bool): bool, outs: &[]OutCol,
     }
     let noRow: []Val = []
     let noB = lexdb_rows.noOutBatch()
+    var gave = 0
     if ob.n == 0 {
         if g.skip > 0 {
             g.skip -= 1
             return true
         }
         if !sink(outs, row, &noB, false) { return false }
-        g.total += 1
-        if g.left >= 0 { g.left -= 1 }
+        gave = 1
     } else {
         var from = 0
         if g.skip > 0 {
@@ -194,21 +201,20 @@ fn giveSet(sink: &fn(&[]OutCol, &[]Val, &OutBatch, bool): bool, outs: &[]OutCol,
         let have = ob.n - from
         if from == 0 && (g.left < 0 || have <= g.left) {
             if !sink(outs, &noRow, ob, false) { return false }
-            g.total += have
-            if g.left >= 0 { g.left -= have }
+            gave = have
         } else {
             // the OFFSET ends, or the LIMIT ends, inside the batch: its rows
             // between, as rows
-            let take = if g.left < 0 || have <= g.left { have } else { g.left }
+            gave = if g.left < 0 || have <= g.left { have } else { g.left }
             var r: []Val = []
-            for j in from..from + take {
+            for j in from..from + gave {
                 lexdb_pipe.obRow(ob, j, mut &r)
                 if !sink(outs, &r, &noB, false) { return false }
             }
-            g.total += take
-            if g.left >= 0 { g.left -= take }
         }
     }
+    g.total += gave
+    if g.left >= 0 { g.left -= gave }
     if g.left == 0 { g.full = true }
     return true
 }
@@ -305,51 +311,24 @@ fn setRun(txn: mut &lexdb_store.Txn, sp: &Spec, sink: &fn(&[]OutCol, &[]Val, &Ou
 fn runSetTo(txn: mut &lexdb_store.Txn, sp: &Spec, sink: &fn(&[]OutCol, &[]Val, &OutBatch, bool): bool,
             part: &fn(mut &lexdb_store.Txn, int, int, &fn(&[]OutCol, &[]Val, &OutBatch, bool): bool): Result[[][]Val, DbErr],
             g: mut &SetGive): Result[Unit, DbErr] {
+    let noK: []int = []
     for i in 0..2 {
         if g.full { break }
-        var asked = false
-        let r = part(txn, i, sp.held + g.srt.held(), fn(cs: &[]OutCol, row: &[]Val, ob: &OutBatch, start: bool): bool {
-            if start {
-                asked = true
-                return true
-            }
-            return giveSet(sink, &sp.outs, mut &g, row, ob) && !g.full
+        let stopped = try feedPart(txn, i, sp.held + g.srt.held(), &noK, false, part, fn(k: &str, ob: &OutBatch, j: int, r: &[]Val): bool {
+            return giveSet(sink, &sp.outs, mut &g, r, ob) && !g.full
         })
         try setFailed(mut &g)
-        match r {
-            Ok(rows) {
-                // a part that held its rows (not streamed): given here
-                if !asked {
-                    let noB = lexdb_rows.noOutBatch()
-                    for row in rows {
-                        if !giveSet(sink, &sp.outs, mut &g, &row, &noB) {
-                            try setFailed(mut &g)
-                            if !g.full { return Err(lostRows()) }
-                            break
-                        }
-                        if g.full { break }
-                    }
-                }
-            }
-            Err(x) {
-                // the LIMIT stopped the part: its refusal is no error
-                if !g.full { return Err(x) }
-            }
-        }
+        if stopped && !g.full { return Err(lostRows()) }
     }
     return Ok(Unit{})
 }
 
-// One part of a set operation run for its rows' keys: proc gets each row's
-// key (rowKeyIn's under kinds, the collations of the columns), then the
-// batch ob and the row's place j in it (ob.n > 0), or the row (ob.n 0), in
-// order, and returns false to stop. A batch's keys are made from its
-// columns (lexdb_pipe.obKey), no row made. Ok(true): stopped (by proc, or
-// by the sink's refusal, which the caller tells apart). A part that held
-// its rows is given to proc here. held: what the statement holds meanwhile.
-fn setPart(txn: mut &lexdb_store.Txn, i: int, held: int, kinds: &[]int,
-           part: &fn(mut &lexdb_store.Txn, int, int, &fn(&[]OutCol, &[]Val, &OutBatch, bool): bool): Result[[][]Val, DbErr],
-           proc: &fn(&str, &OutBatch, int, &[]Val): bool): Result[bool, DbErr] {
+// One part of a set operation fed to proc: with needKeys, each row's key
+// (rowKeyIn's / obKey's) and row/batch slot; without it, each row or batch
+// as the part gives it. Ok(true): stopped by proc.
+fn feedPart(txn: mut &lexdb_store.Txn, i: int, held: int, kinds: &[]int, needKeys: bool,
+            part: &fn(mut &lexdb_store.Txn, int, int, &fn(&[]OutCol, &[]Val, &OutBatch, bool): bool): Result[[][]Val, DbErr],
+            proc: &fn(&str, &OutBatch, int, &[]Val): bool): Result[bool, DbErr] {
     var asked = false
     var stopped = false
     var kb = ""
@@ -361,6 +340,13 @@ fn setPart(txn: mut &lexdb_store.Txn, i: int, held: int, kinds: &[]int,
             return true
         }
         if stopped { return false }
+        if !needKeys {
+            if !proc(&"", ob, 0, row) {
+                stopped = true
+                return false
+            }
+            return true
+        }
         if ob.n == 0 {
             kb = rowKeyIn(row, kinds)
             if !proc(&kb, &noB, 0, row) {
@@ -382,7 +368,7 @@ fn setPart(txn: mut &lexdb_store.Txn, i: int, held: int, kinds: &[]int,
         Ok(rows) {
             if !asked {
                 for row in rows {
-                    kb = rowKeyIn(&row, kinds)
+                    kb = if needKeys { rowKeyIn(&row, kinds) } else { "" }
                     if !proc(&kb, &noB, 0, &row) { return Ok(true) }
                 }
             }
@@ -396,7 +382,17 @@ fn setPart(txn: mut &lexdb_store.Txn, i: int, held: int, kinds: &[]int,
     }
 }
 
-// The row a part gave to setPart's proc (place j of the batch ob, or r),
+fn putCharged(m: mut &SecureMap[str, int], k: &str, mem: int, bytes: mut &int, over: mut &bool): bool {
+    bytes += len(k) + SET_KEY_BYTES
+    if mem > 0 && bytes > mem {
+        over = true
+        return false
+    }
+    m.put(k.clone(), 1)
+    return true
+}
+
+// The row a part gave to feedPart's proc (place j of the batch ob, or r),
 // given by giveSet; one holds a batch's row.
 fn giveAt(sink: &fn(&[]OutCol, &[]Val, &OutBatch, bool): bool, outs: &[]OutCol, g: mut &SetGive, ob: &OutBatch, j: int,
           r: &[]Val, one: mut &[]Val): bool {
@@ -411,18 +407,7 @@ fn giveAt(sink: &fn(&[]OutCol, &[]Val, &OutBatch, bool): bool, outs: &[]OutCol, 
 const SET_KEY_BYTES = 48
 
 // UNION, INTERSECT and EXCEPT, with or without ALL, except UNION ALL, given
-// to a sink as their parts make their rows. UNION gives the left part's
-// rows, then the right's that the left did not give (each once). INTERSECT
-// and EXCEPT read the right part's keys first, then give the left's rows the
-// right has (INTERSECT) or lacks (EXCEPT), each once; with ALL the right's
-// keys are counted, and a left row is given while its key's count lasts
-// (INTERSECT ALL, each given row using one) or once it is spent (EXCEPT ALL,
-// each row skipped using one), in the left's order, as combine does. A row's
-// key is rowKeyIn's, as combine's, so the same rows are alike here and in
-// the held path. Keys are charged against sp.mem with what the statement
-// held before (a statement holding more fails as the held path does), and a
-// part runs holding them, as the held path's right part runs holding the
-// left's rows.
+// to a sink as their parts make their rows.
 fn runSetKeys(txn: mut &lexdb_store.Txn, sp: &Spec, sink: &fn(&[]OutCol, &[]Val, &OutBatch, bool): bool,
               part: &fn(mut &lexdb_store.Txn, int, int, &fn(&[]OutCol, &[]Val, &OutBatch, bool): bool): Result[[][]Val, DbErr],
               g: mut &SetGive): Result[Unit, DbErr] {
@@ -435,19 +420,13 @@ fn runSetKeys(txn: mut &lexdb_store.Txn, sp: &Spec, sink: &fn(&[]OutCol, &[]Val,
     var over = false
     if mode != lexdb_sql.SET_UNION && !g.full {
         // the right part's keys (no rows given), with ALL their counts
-        let rstop = try setPart(txn, 1, bytes, &kinds, part, fn(k: &str, ob: &OutBatch, j: int, r: &[]Val): bool {
+        let rstop = try feedPart(txn, 1, bytes, &kinds, true, part, fn(k: &str, ob: &OutBatch, j: int, r: &[]Val): bool {
             let n = rset.get(k).unwrapOr(0)
             if n > 0 {
                 if all { rset.put(k.clone(), n + 1) }
                 return true
             }
-            bytes += len(k) + SET_KEY_BYTES
-            if sp.mem > 0 && bytes > sp.mem {
-                over = true
-                return false
-            }
-            rset.put(k.clone(), 1)
-            return true
+            return putCharged(mut &rset, k, sp.mem, mut &bytes, mut &over)
         })
         if over { return Err(lexdb_pipe.memErr(sp.mem)) }
     }
@@ -455,29 +434,14 @@ fn runSetKeys(txn: mut &lexdb_store.Txn, sp: &Spec, sink: &fn(&[]OutCol, &[]Val,
     let sides: []int = if mode == lexdb_sql.SET_UNION { [0, 1] } else { [0] }
     for i in sides {
         if g.full { break }
-        let stopped = try setPart(txn, i, bytes + g.srt.held(), &kinds, part, fn(k: &str, ob: &OutBatch, j: int, r: &[]Val): bool {
+        let stopped = try feedPart(txn, i, bytes + g.srt.held(), &kinds, true, part, fn(k: &str, ob: &OutBatch, j: int, r: &[]Val): bool {
             if g.full { return false }
             if mode != lexdb_sql.SET_UNION {
-                let n = rset.get(k).unwrapOr(0)
-                if all {
-                    if mode == lexdb_sql.SET_INTERSECT {
-                        if n <= 0 { return true }
-                        rset.put(k.clone(), n - 1)
-                    } else if n > 0 {
-                        rset.put(k.clone(), n - 1)
-                        return true
-                    }
-                    return giveAt(sink, &sp.outs, mut &g, ob, j, r, mut &one)
-                }
-                if (mode == lexdb_sql.SET_INTERSECT) != (n > 0) { return true }
+                if !matchRight(mode, all, mut &rset, k) { return true }
+                if all { return giveAt(sink, &sp.outs, mut &g, ob, j, r, mut &one) }
             }
             if seen.get(k).isSome() { return true }
-            bytes += len(k) + SET_KEY_BYTES
-            if sp.mem > 0 && bytes > sp.mem {
-                over = true
-                return false
-            }
-            seen.put(k.clone(), 1)
+            if !putCharged(mut &seen, k, sp.mem, mut &bytes, mut &over) { return false }
             return giveAt(sink, &sp.outs, mut &g, ob, j, r, mut &one)
         })
         if over { return Err(lexdb_pipe.memErr(sp.mem)) }

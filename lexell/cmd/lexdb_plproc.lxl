@@ -1,0 +1,2379 @@
+// lexdb_plproc: unified procedural trigger/block engine for PL/pgSQL (PL_PG)
+// and Oracle PL/SQL triggers (PL_ORA).
+// Owns the shared lexer, AST, parser, variable/record substitution, and execution
+// runtime; dialect adapters (lexdb_plpgsql, lexdb_oratrig) supply thin wrappers,
+// DDL parsing, catalog lookups, and SQL text rewriting via Dialect hooks.
+import "strings"
+import "collections"
+import "task"
+import "./lexdb_base"
+import "./lexdb_sql"
+import "./lexdb_store"
+import "./lexdb_parse"
+import "./lexdb_exec"
+import "./lexdb_bind"
+import "./lexdb_ops"
+import "./lexdb_trigger"
+
+type DbErr = lexdb_base.DbErr
+type Val = lexdb_sql.Val
+type TypeName = lexdb_sql.TypeName
+type ColDef = lexdb_sql.ColDef
+type RowFireReq = lexdb_trigger.RowFireReq
+
+pub const PL_PG = 0
+pub const PL_ORA = 1
+pub const PL_PLSQL = 2
+
+pub type Dialect = value record {
+    kind: int
+    rewriteSql: fn(&str): str
+    typeByName: fn(&str): int
+}
+
+pub fn newDialect(kind: int, rewriteSql: fn(&str): str, typeByName: fn(&str): int): Dialect {
+    return Dialect{kind: kind, rewriteSql: rewriteSql, typeByName: typeByName}
+}
+
+pub fn pgErr(state: &str, msg: &str): DbErr { return lexdb_base.err(state, msg) }
+
+pub fn oraErr(num: int, msg: &str): DbErr {
+    var s = num.toStr()
+    while len(s) < 5 { s = "0" + s }
+    return lexdb_base.err(&("ORA" + s), msg)
+}
+
+const ORA_PREDEF_EXCS = "NO_DATA_FOUND=1403 TOO_MANY_ROWS=1422 ZERO_DIVIDE=1476 DUP_VAL_ON_INDEX=1 INVALID_NUMBER=1722 VALUE_ERROR=6502 CURSOR_ALREADY_OPEN=6511 INVALID_CURSOR=1001 LOGIN_DENIED=1017 NOT_LOGGED_ON=1012 PROGRAM_ERROR=6501 STORAGE_ERROR=6500 TIMEOUT_ON_RESOURCE=51 ACCESS_INTO_NULL=6530 COLLECTION_IS_NULL=6531 SUBSCRIPT_BEYOND_COUNT=6533 SUBSCRIPT_OUTSIDE_LIMIT=6532 CASE_NOT_FOUND=6592 SELF_IS_NULL=30625 SYS_INVALID_ROWID=1410 ROWTYPE_MISMATCH=6504 NO_DATA_NEEDED=6548"
+const ORA_STD_TEXTS = "1=unique constraint violated|51=timeout occurred while waiting for a resource|1001=cursor number is invalid or does not exist|1012=not logged on|1017=invalid username/password; logon denied|1403=no data found|1422=exact fetch returned more than the requested number of rows |1476=divisor is equal to zero|1722=invalid number|6501=PL/SQL: program error|6502=PL/SQL: value or conversion error|6511=PL/SQL: cursor already open|6530=Reference to uninitialized composite|6531=Reference to uninitialized collection|6592=CASE not found while executing CASE statement"
+
+pub fn oraPredefNum(name: &str): int {
+    let up = strings.toUpperAscii(name)
+    match lexdb_base.mapWord(ORA_PREDEF_EXCS, &up) {
+        Some(v) { return strings.parseIntOpt(&v).unwrapOr(0) }
+        None { return 0 }
+    }
+}
+
+pub fn oraStdText(num: int): str {
+    return lexdb_base.mapDelim(ORA_STD_TEXTS, '|', &num.toStr()).unwrapOr("User-Defined Exception")
+}
+
+pub fn checkRaiseAppCode(code: int): Option[DbErr] {
+    if code > -20000 || code < -20999 {
+        return Some(oraErr(21000, &("error number argument to raise_application_error of " + code.toStr() + " is out of range")))
+    }
+    return None
+}
+
+pub fn plainText(v: &Val): str {
+    match v {
+        Val.Null { return "" }
+        Val.Text(s) { return s.clone() }
+        else { return lexdb_sql.text(v) }
+    }
+}
+
+pub fn tagRowCount(tag: &str): int {
+    let sp = strings.lastIndexOf(tag, " ")
+    if sp >= 0 && sp + 1 < len(tag) {
+        return strings.parseIntOpt(&tag[sp + 1..len(tag)]).unwrapOr(0)
+    }
+    return 0
+}
+
+// ---- shared token-slice helpers
+
+// The index of the ")" that closes the "(" at i, -1 none.
+pub fn matchParen(toks: &[]Tok, i: int): int {
+    var d = 0
+    var j = i
+    while j < len(toks) {
+        let t = &toks[j]
+        if t.kind == TK_OP {
+            if t.text == "(" { d += 1 }
+            else if t.text == ")" {
+                d -= 1
+                if d == 0 { return j }
+            }
+        }
+        j += 1
+    }
+    return -1
+}
+
+// The ranges of the arguments between a and b (exclusive), split at commas outside brackets: s0, e0, s1, e1, ...
+pub fn splitArgs(toks: &[]Tok, a: int, b: int): []int {
+    var out: []int = []
+    if b <= a { return out }
+    var d = 0
+    var s = a
+    var j = a
+    while j < b {
+        let t = &toks[j]
+        if t.kind == TK_OP {
+            if t.text == "(" { d += 1 }
+            else if t.text == ")" { d -= 1 }
+            else if t.text == "," && d == 0 {
+                append(mut &out, s)
+                append(mut &out, j)
+                s = j + 1
+            }
+        }
+        j += 1
+    }
+    append(mut &out, s)
+    append(mut &out, b)
+    return out
+}
+
+// The index of the first token from `from` that is one of stops (by folded low text, or an operator), outside
+// brackets and CASE ... END; the last token (the end) when none.
+pub fn findEndW(toks: &[]Tok, from: int, stops: &str): int {
+    var d = 0
+    var cs = 0
+    var j = from
+    while j < len(toks) {
+        let t = &toks[j]
+        if t.kind == TK_EOF { return j }
+        if t.kind == TK_OP && t.text == "(" { d += 1 }
+        else if t.kind == TK_OP && t.text == ")" {
+            if d == 0 { return j }
+            d -= 1
+        } else if d == 0 && cs == 0 {
+            if (t.kind == TK_ID && lexdb_base.inWords(stops, &t.low)) || (t.kind == TK_OP && lexdb_base.inWords(stops, &t.text)) { return j }
+        }
+        if t.kind == TK_ID && t.low == "CASE" { cs += 1 }
+        else if t.kind == TK_ID && t.low == "END" && cs > 0 {
+            cs -= 1
+            if j + 1 < len(toks) && toks[j + 1].kind == TK_ID && toks[j + 1].low == "CASE" { j += 1 }
+        }
+        j += 1
+    }
+    return len(toks) - 1
+}
+
+pub fn findEnd(toks: &[]Tok, from: int, stops: &[]str): int {
+    return findEndW(toks, from, &(strings.join(stops, " ")))
+}
+
+// ---- shared ProcIR control-flow core
+
+pub const CF_NEXT = 0
+pub const CF_EXIT = 1
+pub const CF_CONT = 2
+pub const CF_RET = 3
+pub const CF_END = 4
+pub const CF_ERR = 5
+
+// Returns 0 = continue loop, 1 = break loop, 2 = propagate flow outward, -1 = exceeded maxIters.
+pub fn stepLoop(flow: int, exitLabel: &str, loopLabel: &str, iters: mut &int, maxIters: int, yieldEvery: int, clearLabel: mut &bool): int {
+    clearLabel = false
+    iters += 1
+    if maxIters > 0 && iters > maxIters { return -1 }
+    if yieldEvery > 0 && iters % yieldEvery == 0 { let _ = task.yield() }
+    if flow == CF_NEXT { return 0 }
+    if flow >= CF_RET { return 2 }
+    let mine = len(exitLabel) == 0 || (len(loopLabel) > 0 && exitLabel == loopLabel)
+    if !mine { return 2 }
+    clearLabel = true
+    return if flow == CF_EXIT { 1 } else { 0 }
+}
+
+fn synErr(dialect: int, pgState: &str, pgMsg: &str, oraNum: int, oraMsg: &str): DbErr {
+    if dialect == PL_ORA { return oraErr(oraNum, oraMsg) }
+    return pgErr(pgState, pgMsg)
+}
+
+// ---- lexer
+
+pub const TK_EOF = 0
+pub const TK_ID = 1     // identifier or keyword; low is lowercase
+pub const TK_QID = 2    // "quoted identifier"; text is unquoted, low is lowercase
+pub const TK_STR = 3    // 'string', $$string$$, or q'[string]'; text is raw SQL literal, val is unquoted text
+pub const TK_NUM = 4    // numeric literal
+pub const TK_OP = 5     // operator / punctuation
+pub const TK_BIND = 6   // :name or :1 (PL_PLSQL only; low holds upper-case name)
+
+pub type Tok = value record {
+    pub kind: int
+    pub text: str
+    pub low: str    // folded: lowercase for PL_PG/PL_ORA, uppercase for PL_PLSQL (exact for TK_QID)
+    pub val: str
+    pub s: int
+    pub e: int
+    pub line: int
+    pub col: int
+}
+
+pub fn (t: &Tok) isKind(k: int): bool { return t.kind == k }
+pub fn (t: &Tok) getLow(): str { return t.low.clone() }
+pub fn (t: &Tok) getText(): str { return t.text.clone() }
+pub fn (t: &Tok) getStart(): int { return t.s }
+
+fn isIdStart(c: byte): bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c >= 0x80
+}
+
+fn isAlpha(c: byte): bool {
+    return isIdStart(c) || c == '_'
+}
+
+fn isDigit(c: byte): bool { return c >= '0' && c <= '9' }
+
+pub fn isOraIdChar(c: byte): bool { return isAlnum(c, true) }
+
+fn isAlnum(c: byte, isOra: bool): bool {
+    return isAlpha(c) || isDigit(c) || c == '$' || (isOra && c == '#')
+}
+
+fn mkTok(kind: int, text: str, low: str, val: str, s: int, e: int, line: int, col: int): Tok {
+    return Tok{kind: kind, text: text, low: low, val: val, s: s, e: e, line: line, col: col}
+}
+
+fn qCloser(c: byte): byte {
+    if c == '[' { return ']' }
+    if c == '(' { return ')' }
+    if c == '{' { return '}' }
+    if c == '<' { return '>' }
+    return c
+}
+
+fn skipBlockComment(src: &str, i0: int, dialect: int, line: mut &int, ls: mut &int): Result[int, DbErr] {
+    let n = len(src)
+    let isPg = dialect == PL_PG
+    var i = i0 + 2
+    var depth = 1
+    while i + 1 < n && depth > 0 {
+        if src[i] == '\n' { line += 1; ls = i + 1; i += 1 }
+        else if isPg && src[i] == '/' && src[i + 1] == '*' { depth += 1; i += 2 }
+        else if src[i] == '*' && src[i + 1] == '/' { depth -= 1; i += 2 }
+        else { i += 1 }
+    }
+    if depth > 0 {
+        if dialect == PL_PLSQL { return Err(oraErr(6550, "unterminated comment")) }
+        return Err(synErr(dialect, "42601", "unterminated /* comment", 1756, "unterminated /* comment"))
+    }
+    return Ok(i)
+}
+
+fn lexSingleQuoted(src: &str, start: int, cur: int, escapes: bool, isOra: bool, needVal: bool,
+                   line: mut &int, ls: mut &int, tline: int, col: int): Result[Tok, DbErr] {
+    let n = len(src)
+    var i = cur
+    var v = ""
+    var done = false
+    while i < n {
+        if src[i] == '\n' { line += 1; ls = i + 1 }
+        if escapes && src[i] == '\\' && i + 1 < n {
+            if needVal {
+                let nx = src[i + 1]
+                if nx == 'n' { v.addByte('\n') }
+                else if nx == 't' { v.addByte('\t') }
+                else if nx == 'r' { v.addByte('\r') }
+                else { v.addByte(nx) }
+            }
+            i += 2
+        } else if src[i] == '\'' {
+            if i + 1 < n && src[i + 1] == '\'' {
+                if needVal { v.addByte('\'') }
+                i += 2
+            } else { i += 1; done = true; break }
+        } else {
+            if needVal { v.addByte(src[i]) }
+            i += 1
+        }
+    }
+    if !done {
+        return Err(if isOra { oraErr(1756, "quoted string not properly terminated") } else { pgErr("42601", "unterminated quoted string") })
+    }
+    return Ok(mkTok(TK_STR, src[start..i].toStr(), "", v, start, i, tline, col))
+}
+
+fn lexOraQuoted(src: &str, start: int, i0: int, c: byte, needVal: bool,
+                line: mut &int, ls: mut &int, tline: int, col: int): Result[Tok, DbErr] {
+    var j = i0 + 1
+    if c == 'n' || c == 'N' { j += 1 }
+    let n = len(src)
+    if j + 1 < n && src[j] == '\'' {
+        let cl = qCloser(src[j + 1])
+        var k = j + 2
+        var done = false
+        while k + 1 < n {
+            if src[k] == cl && src[k + 1] == '\'' { done = true; break }
+            if src[k] == '\n' { line += 1; ls = k + 1 }
+            k += 1
+        }
+        if !done { return Err(oraErr(1756, "quoted string not properly terminated")) }
+        let val = if needVal { src[j + 2..k].toStr() } else { "" }
+        return Ok(mkTok(TK_STR, src[start..k + 2].toStr(), "", val, start, k + 2, tline, col))
+    }
+    return Ok(mkTok(TK_EOF, "", "", "", i0, i0, tline, col))
+}
+
+fn lexPgDollar(src: &str, start: int, i0: int, line: int, col: int): Result[Tok, DbErr] {
+    let n = len(src)
+    var j = i0 + 1
+    if j < n && isAlpha(src[j]) {
+        while j < n && (isAlpha(src[j]) || isDigit(src[j])) { j += 1 }
+    }
+    if j < n && src[j] == '$' {
+        let tag = src[i0..j + 1].toStr()
+        let closeAt = strings.indexOf(src, &tag, j + 1)
+        if closeAt < 0 { return Err(pgErr("42601", "unterminated dollar-quoted string")) }
+        return Ok(mkTok(TK_STR, src[start..closeAt + len(tag)].toStr(), "", src[j + 1..closeAt].toStr(), start, closeAt + len(tag), line, col))
+    }
+    if i0 + 1 < n && isDigit(src[i0 + 1]) {
+        var k = i0 + 1
+        while k < n && isDigit(src[k]) { k += 1 }
+        let w = src[i0..k].toStr()
+        return Ok(mkTok(TK_ID, w.clone(), w, "", start, k, line, col))
+    }
+    return Ok(mkTok(TK_EOF, "", "", "", i0, i0, line, col))
+}
+
+fn lexQuotedId(src: &str, start: int, dialect: int, line: int, col: int): Result[Tok, DbErr] {
+    let n = len(src)
+    var i = start + 1
+    if dialect == PL_PLSQL {
+        while i < n && src[i] != '"' { i += 1 }
+        if i >= n { return Err(oraErr(972, "identifier is too long")) }
+        let t = src[start + 1..i].toStr()
+        return Ok(mkTok(TK_QID, t.clone(), t, "", start, i + 1, line, col))
+    }
+    var v = ""
+    var done = false
+    while i < n {
+        if src[i] == '"' {
+            if i + 1 < n && src[i + 1] == '"' { v.addByte('"'); i += 2 }
+            else { i += 1; done = true; break }
+        } else { v.addByte(src[i]); i += 1 }
+    }
+    if !done { return Err(synErr(dialect, "42601", "unterminated quoted identifier", 1740, "missing double quote in identifier")) }
+    let low = strings.toLowerAscii(&v)
+    return Ok(mkTok(TK_QID, v.clone(), low, v, start, i, line, col))
+}
+
+fn lexNum(src: &str, start: int, isPlSql: bool, line: int, col: int): Tok {
+    let n = len(src)
+    var j = start
+    while j < n && isDigit(src[j]) { j += 1 }
+    if j < n && src[j] == '.' && !(j + 1 < n && src[j + 1] == '.') {
+        j += 1
+        while j < n && isDigit(src[j]) { j += 1 }
+    }
+    if j < n && (src[j] == 'e' || src[j] == 'E') {
+        var k = j + 1
+        if k < n && (src[k] == '+' || src[k] == '-') { k += 1 }
+        if k < n && isDigit(src[k]) {
+            while k < n && isDigit(src[k]) { k += 1 }
+            j = k
+        }
+    }
+    if isPlSql && j < n && (src[j] == 'f' || src[j] == 'F' || src[j] == 'd' || src[j] == 'D') &&
+       !(j + 1 < n && isAlnum(src[j + 1], true)) { j += 1 }
+    let w = src[start..j].toStr()
+    return mkTok(TK_NUM, w.clone(), if isPlSql { "" } else { w }, "", start, j, line, col)
+}
+
+fn lexOp(src: &str, i: int, dialect: int, line: int, col: int): Tok {
+    let n = len(src)
+    let isPg = dialect == PL_PG
+    let isOra = !isPg
+    if isPg && i + 2 < n && src[i..i + 3] == "->>" {
+        return mkTok(TK_OP, "->>", "->>", "", i, i + 3, line, col)
+    }
+    if i + 1 < n {
+        let two = src[i..i + 2]
+        let common = lexdb_base.inWords(":= <> != <= >= || .. << >> =>", two)
+        if common || (isPg && (two == "::" || two == "->")) ||
+           (isOra && (two == "^=" || two == "**" || (dialect == PL_PLSQL && two == "~="))) {
+            let s = two.toStr()
+            return mkTok(TK_OP, s.clone(), s, "", i, i + 2, line, col)
+        }
+    }
+    let one = src[i..i + 1].toStr()
+    return mkTok(TK_OP, one.clone(), one, "", i, i + 1, line, col)
+}
+
+fn lexOne(src: &str, i: int, dialect: int, line: mut &int, ls: mut &int, tline: int, col: int): Result[Tok, DbErr] {
+    let isPlSql = dialect == PL_PLSQL
+    let isOra = dialect != PL_PG
+    let n = len(src)
+    let c = src[i]
+    if isOra {
+        if c == 'q' || c == 'Q' || ((c == 'n' || c == 'N') && i + 1 < n && (src[i + 1] == 'q' || src[i + 1] == 'Q')) {
+            let tk = try lexOraQuoted(src, i, i, c, !isPlSql, line, ls, tline, col)
+            if tk.kind != TK_EOF { return Ok(tk) }
+        }
+        if (c == 'n' || c == 'N') && i + 1 < n && src[i + 1] == '\'' {
+            return lexSingleQuoted(src, i, i + 2, false, true, !isPlSql, line, ls, tline, col)
+        }
+    } else if (c == 'e' || c == 'E') && i + 1 < n && src[i + 1] == '\'' {
+        return lexSingleQuoted(src, i, i + 2, true, false, true, line, ls, tline, col)
+    }
+    if c == '\'' { return lexSingleQuoted(src, i, i + 1, false, isOra, !isPlSql, line, ls, tline, col) }
+    if !isOra && c == '$' {
+        let tk = try lexPgDollar(src, i, i, tline, col)
+        if tk.kind != TK_EOF { return Ok(tk) }
+    }
+    if c == '"' { return lexQuotedId(src, i, dialect, tline, col) }
+    if isPlSql && c == ':' && i + 1 < n && src[i + 1] != '=' && (isIdStart(src[i + 1]) || isDigit(src[i + 1])) {
+        var j = i + 1
+        while j < n && isAlnum(src[j], true) { j += 1 }
+        return Ok(mkTok(TK_BIND, src[i..j].toStr(), strings.toUpperAscii(src[i + 1..j]), "", i, j, tline, col))
+    }
+    if (if isPlSql { isIdStart(c) } else { isAlpha(c) }) {
+        var j = i + 1
+        while j < n && isAlnum(src[j], isOra) { j += 1 }
+        let w = src[i..j].toStr()
+        return Ok(mkTok(TK_ID, w.clone(), if isPlSql { strings.toUpperAscii(&w) } else { strings.toLowerAscii(&w) }, "", i, j, tline, col))
+    }
+    if isDigit(c) || (c == '.' && i + 1 < n && isDigit(src[i + 1])) { return Ok(lexNum(src, i, isPlSql, tline, col)) }
+    return Ok(lexOp(src, i, dialect, tline, col))
+}
+
+pub fn lex(src: &str, dialect: int): Result[[]Tok, DbErr] {
+    var out: []Tok = []
+    let n = len(src)
+    var i = 0
+    var line = 1
+    var ls = 0
+    while i < n {
+        let c = src[i]
+        if c == '\n' { line += 1; ls = i + 1; i += 1; continue }
+        if c == ' ' || c == '\t' || c == '\r' || c == '\x0c' { i += 1; continue }
+        if c == '-' && i + 1 < n && src[i + 1] == '-' { while i < n && src[i] != '\n' { i += 1 }; continue }
+        if c == '/' && i + 1 < n && src[i + 1] == '*' { i = try skipBlockComment(src, i, dialect, mut &line, mut &ls); continue }
+        let tk = try lexOne(src, i, dialect, mut &line, mut &ls, line, i - ls + 1)
+        i = tk.e
+        append(mut &out, tk)
+    }
+    append(mut &out, mkTok(TK_EOF, "", "", "", n, n, line, n - ls + 1))
+    return Ok(out)
+}
+
+// ---- AST
+
+const ST_BLOCK = 1
+const ST_ASSIGN = 2
+const ST_IF = 3
+const ST_CASE = 4
+const ST_LOOP = 5
+const ST_WHILE = 6
+const ST_FOR_INT = 7
+const ST_FOR_QUERY = 8
+const ST_EXIT = 9
+const ST_RETURN = 10
+const ST_RAISE = 11
+const ST_PERFORM = 12
+const ST_DIAG = 13
+const ST_EXEC = 14
+const ST_SQL = 15
+const ST_NULL = 16
+const ST_RAISE_APP = 17
+
+type Decl = record {
+    name: str
+    typName: str        // raw type spec (e.g. "integer", "record", "tbl%rowtype", "tbl.col%type")
+    isExc: bool
+    isPragma: bool
+    pragmaCode: int
+    isConst: bool
+    notNull: bool
+    hasInit: bool
+    initExpr: str
+}
+
+type ExcHandler = record {
+    conds: []str        // condition names or "sqlstate:XXXXX"
+    body: []PStmt
+}
+
+pub type PStmt = record {
+    kind: int
+    label: str
+    // ST_BLOCK
+    decls: []Decl
+    body: []PStmt
+    handlers: []ExcHandler
+    // ST_ASSIGN / ST_DIAG / ST_FOR_*
+    target: str
+    expr: str
+    expr2: str          // ST_RAISE_APP message expression
+    // ST_IF / ST_CASE
+    conds: []str        // IF/ELSIF conditions or CASE WHEN expr lists (PG joins multi with \x00)
+    branches: [][]PStmt
+    elseBody: []PStmt
+    // ST_FOR_INT
+    reverse: bool
+    loExpr: str
+    hiExpr: str
+    stepExpr: str
+    // ST_EXIT
+    isCont: bool
+    // ST_RAISE
+    level: str          // "exception", "notice", "warning", "info", "log", "debug"
+    args: []str
+    usingKeys: []str
+    usingVals: []str
+    // ST_SQL / ST_EXEC
+    intoTargets: []str
+    strict: bool
+    isSelect: bool
+    usingExprs: []str
+}
+
+fn emptyStmt(kind: int): PStmt {
+    return PStmt{
+        kind: kind, label: "", decls: [], body: [], handlers: [], target: "", expr: "", expr2: "",
+        conds: [], branches: [], elseBody: [], reverse: false, loExpr: "", hiExpr: "", stepExpr: "",
+        isCont: false, level: "", args: [], usingKeys: [], usingVals: [],
+        intoTargets: [], strict: false, isSelect: false, usingExprs: [],
+    }
+}
+
+// ---- parser
+
+pub type Parser = record {
+    src: str
+    toks: []Tok
+    pos: int
+    dialect: int
+}
+
+pub fn newParser(src: str, toks: []Tok, dialect: int): Parser {
+    return Parser{src: src, toks: toks, pos: 0, dialect: dialect}
+}
+
+fn (p: &Parser) idx(off: int): int {
+    let i = p.pos + off
+    if i < 0 { return 0 }
+    if i >= len(p.toks) { return len(p.toks) - 1 }
+    return i
+}
+
+pub fn (p: &Parser) peek(): Tok { return p.toks[p.idx(0)].clone() }
+pub fn (p: &Parser) peekAt(off: int): Tok { return p.toks[p.idx(off)].clone() }
+
+pub fn (p: mut &Parser) next(): Tok {
+    let t = p.toks[p.idx(0)].clone()
+    if p.pos < len(p.toks) - 1 { p.pos += 1 }
+    return t
+}
+
+pub fn (p: mut &Parser) advance() {
+    if p.pos < len(p.toks) - 1 { p.pos += 1 }
+}
+
+fn (p: mut &Parser) nextLow(): str {
+    let s = p.toks[p.idx(0)].low.clone()
+    p.advance()
+    return s
+}
+
+fn (p: mut &Parser) nextVal(): str {
+    let s = p.toks[p.idx(0)].val.clone()
+    p.advance()
+    return s
+}
+
+pub fn (p: &Parser) isKw(w: &str): bool {
+    let t = &p.toks[p.idx(0)]
+    return t.kind == TK_ID && t.low == w
+}
+
+pub fn (p: &Parser) isOp(w: &str): bool {
+    let t = &p.toks[p.idx(0)]
+    return t.kind == TK_OP && t.text == w
+}
+
+pub fn (p: mut &Parser) acceptKw(w: &str): bool {
+    if p.isKw(w) { p.pos += 1; return true }
+    return false
+}
+
+pub fn (p: mut &Parser) acceptOp(w: &str): bool {
+    if p.isOp(w) { p.pos += 1; return true }
+    return false
+}
+
+fn (p: mut &Parser) expectErr(w: &str): DbErr {
+    let t = &p.toks[p.idx(0)]
+    let near = if t.kind == TK_EOF { "end of input" } else { t.text.clone() }
+    if p.dialect == PL_ORA {
+        return oraErr(6550, &("PLS-00103: Encountered the symbol \"" + near + "\" when expecting " + w))
+    }
+    return pgErr("42601", &("syntax error at or near \"" + near + "\" (expected " + w + ")"))
+}
+
+pub fn (p: mut &Parser) expectKw(w: &str): Result[Unit, DbErr] {
+    if p.acceptKw(w) { return Ok(Unit{}) }
+    return Err(p.expectErr(w))
+}
+
+pub fn (p: mut &Parser) expectOp(w: &str): Result[Unit, DbErr] {
+    if p.acceptOp(w) { return Ok(Unit{}) }
+    return Err(p.expectErr(w))
+}
+
+pub fn (p: &Parser) sliceSrc(fromIdx: int, toIdx: int): str {
+    if fromIdx >= toIdx || fromIdx >= len(p.toks) { return "" }
+    let s = p.toks[fromIdx].s
+    let e = p.toks[toIdx - 1].e
+    if s >= e || e > len(p.src) { return "" }
+    return strings.trim(&p.src[s..e]).toStr()
+}
+
+fn (p: &Parser) stepDepth(t: &Tok, d: int): int {
+    if t.kind != TK_OP { return d }
+    if t.text == "(" || (p.dialect == PL_PG && t.text == "[") { return d + 1 }
+    if (t.text == ")" || (p.dialect == PL_PG && t.text == "]")) && d > 0 { return d - 1 }
+    return d
+}
+
+pub fn parseBlockSrc(src: &str, dialect: int): Result[PStmt, DbErr] {
+    let toks = try lex(src, dialect)
+    var p = newParser(src.toStr(), toks, dialect)
+    let blk = try p.parseBlock("")
+    let _ = p.acceptOp(";")
+    if p.peek().kind != TK_EOF {
+        let tx = p.peek().text
+        if dialect == PL_ORA {
+            return Err(oraErr(6550, &("PLS-00103: Encountered the symbol \"" + tx + "\"")))
+        }
+        return Err(pgErr("42601", &("syntax error at or near \"" + tx + "\"")))
+    }
+    return Ok(blk)
+}
+
+fn (p: mut &Parser) parseOptLabel(): Result[str, DbErr] {
+    if !p.acceptOp("<<") { return Ok("") }
+    let t = p.next()
+    if p.dialect == PL_PG && t.kind != TK_ID && t.kind != TK_QID {
+        return Err(pgErr("42601", &("invalid label \"" + t.text + "\"")))
+    }
+    try p.expectOp(">>")
+    return Ok(t.low)
+}
+
+fn (p: mut &Parser) parseHandlers(): Result[[]ExcHandler, DbErr] {
+    var hs: []ExcHandler = []
+    while p.acceptKw("when") {
+        var h = ExcHandler{conds: [], body: []}
+        while true {
+            if p.dialect == PL_PG && p.acceptKw("sqlstate") {
+                if p.toks[p.idx(0)].kind != TK_STR { return Err(pgErr("42601", "expected SQLSTATE string literal")) }
+                append(mut &h.conds, "sqlstate:" + strings.toUpperAscii(&p.nextVal()))
+            } else {
+                let i = p.idx(0)
+                if p.toks[i].kind != TK_ID {
+                    if p.dialect == PL_ORA { return Err(oraErr(6550, "invalid exception name")) }
+                    return Err(pgErr("42601", &("invalid exception condition \"" + p.toks[i].text + "\"")))
+                }
+                append(mut &h.conds, p.nextLow())
+            }
+            if !p.acceptKw("or") { break }
+        }
+        try p.expectKw("then")
+        h.body = try p.parseStmts("when end")
+        append(mut &hs, h)
+    }
+    return Ok(hs)
+}
+
+fn (p: mut &Parser) parseBlock(labelIn: &str): Result[PStmt, DbErr] {
+    var st = emptyStmt(ST_BLOCK)
+    st.label = if len(labelIn) == 0 && p.isOp("<<") { try p.parseOptLabel() } else { labelIn.toStr() }
+    if p.acceptKw("declare") {
+        while !p.isKw("begin") && p.toks[p.idx(0)].kind != TK_EOF {
+            if p.dialect == PL_PG && p.acceptKw("declare") { continue }
+            append(mut &st.decls, try p.parseDecl())
+        }
+    }
+    try p.expectKw("begin")
+    st.body = try p.parseStmts("exception end")
+    if p.acceptKw("exception") { st.handlers = try p.parseHandlers() }
+    try p.expectKw("end")
+    let tk = &p.toks[p.idx(0)]
+    if (tk.kind == TK_ID || tk.kind == TK_QID) && !p.isKw("if") && !p.isKw("loop") && !p.isKw("case") { p.advance() }
+    return Ok(st)
+}
+
+fn parseDeclPragma(p: mut &Parser): Result[Decl, DbErr] {
+    let pn = p.nextLow()
+    var d = Decl{name: "", typName: "", isExc: false, isPragma: true, pragmaCode: 0, isConst: false, notNull: false, hasInit: false, initExpr: ""}
+    if pn == "exception_init" {
+        try p.expectOp("(")
+        d.name = p.nextLow()
+        try p.expectOp(",")
+        var sign = 1
+        if p.acceptOp("-") { sign = -1 } else { let _ = p.acceptOp("+") }
+        d.pragmaCode = sign * strings.parseIntOpt(&p.toks[p.idx(0)].text).unwrapOr(0)
+        p.advance()
+        try p.expectOp(")")
+    } else { try p.skipToSemi() }
+    try p.expectOp(";")
+    return Ok(d)
+}
+
+fn (p: mut &Parser) parseDecl(): Result[Decl, DbErr] {
+    if p.dialect == PL_ORA && p.acceptKw("pragma") { return parseDeclPragma(p) }
+    let nt = p.next()
+    if nt.kind != TK_ID && nt.kind != TK_QID {
+        if p.dialect == PL_ORA { return Err(oraErr(6550, &("invalid declaration near \"" + nt.text + "\""))) }
+        return Err(pgErr("42601", &("syntax error in DECLARE at \"" + nt.text + "\"")))
+    }
+    var d = Decl{name: nt.low, typName: "", isExc: false, isPragma: false, pragmaCode: 0, isConst: false, notNull: false, hasInit: false, initExpr: ""}
+    if p.dialect == PL_ORA && p.acceptKw("exception") {
+        d.isExc = true
+        try p.expectOp(";")
+        return Ok(d)
+    }
+    if p.acceptKw("constant") { d.isConst = true }
+    let typeStart = p.pos
+    var depth = 0
+    while p.toks[p.idx(0)].kind != TK_EOF {
+        let t = &p.toks[p.idx(0)]
+        if depth == 0 {
+            if t.kind == TK_OP && (t.text == ";" || t.text == ":=" || (p.dialect == PL_PG && t.text == "=")) { break }
+            if t.kind == TK_ID && (t.low == "default" || (t.low == "not" && p.toks[p.idx(1)].low == "null")) { break }
+        }
+        depth = p.stepDepth(t, depth)
+        p.pos += 1
+    }
+    d.typName = p.sliceSrc(typeStart, p.pos)
+    if p.dialect == PL_PG && len(d.typName) == 0 {
+        return Err(pgErr("42601", &("missing type for variable \"" + d.name + "\"")))
+    }
+    if p.isKw("not") && p.toks[p.idx(1)].low == "null" {
+        p.pos += 2
+        d.notNull = true
+    }
+    let hasAssign = p.acceptOp(":=") || (p.dialect == PL_PG && p.acceptOp("=")) || p.acceptKw("default")
+    if hasAssign {
+        let eStart = p.pos
+        try p.skipToSemi()
+        d.hasInit = true
+        d.initExpr = p.sliceSrc(eStart, p.pos)
+    }
+    try p.expectOp(";")
+    return Ok(d)
+}
+
+fn (p: mut &Parser) skipToSemi(): Result[Unit, DbErr] {
+    var depth = 0
+    while p.toks[p.idx(0)].kind != TK_EOF {
+        let t = &p.toks[p.idx(0)]
+        if depth == 0 && t.kind == TK_OP && t.text == ";" { return Ok(Unit{}) }
+        depth = p.stepDepth(t, depth)
+        p.pos += 1
+    }
+    return Err(synErr(p.dialect, "42601", "syntax error: missing semicolon", 6550, "PLS-00103: missing semicolon"))
+}
+
+fn (p: mut &Parser) readUntilKw(stops: &str): Result[str, DbErr] {
+    let start = p.pos
+    var depth = 0
+    while p.toks[p.idx(0)].kind != TK_EOF {
+        let t = &p.toks[p.idx(0)]
+        if depth == 0 && ((t.kind == TK_ID && lexdb_base.inWords(stops, &t.low)) || (t.kind == TK_OP && t.text == ";")) {
+            return Ok(p.sliceSrc(start, p.pos))
+        }
+        depth = p.stepDepth(t, depth)
+        p.pos += 1
+    }
+    return Err(synErr(p.dialect, "42601", "unexpected end of input in PL/pgSQL expression", 6550, "unexpected end of PL/SQL block"))
+}
+
+fn (p: mut &Parser) parseStmts(stops: &str): Result[[]PStmt, DbErr] {
+    var out: []PStmt = []
+    while p.toks[p.idx(0)].kind != TK_EOF {
+        while p.acceptOp(";") {}
+        let t = &p.toks[p.idx(0)]
+        if t.kind == TK_EOF || (t.kind == TK_ID && lexdb_base.inWords(stops, &t.low)) { break }
+        append(mut &out, try p.parseStmt())
+    }
+    return Ok(out)
+}
+
+fn (p: mut &Parser) readBalanced(stopOps: &str, stopKws: &str): str {
+    let start = p.pos
+    var depth = 0
+    while p.toks[p.idx(0)].kind != TK_EOF {
+        let t = &p.toks[p.idx(0)]
+        if depth == 0 && ((t.kind == TK_OP && lexdb_base.inWords(stopOps, &t.text)) ||
+                          (t.kind == TK_ID && len(stopKws) > 0 && lexdb_base.inWords(stopKws, &t.low))) { break }
+        depth = p.stepDepth(t, depth)
+        p.pos += 1
+    }
+    return p.sliceSrc(start, p.pos)
+}
+
+fn (p: mut &Parser) finishLoopBody(): Result[[]PStmt, DbErr] {
+    let body = try p.parseStmts("end")
+    try p.expectKw("end")
+    try p.expectKw("loop")
+    let k = p.toks[p.idx(0)].kind
+    if k == TK_ID || k == TK_QID { p.advance() }
+    try p.expectOp(";")
+    return Ok(body)
+}
+
+fn (p: mut &Parser) parseAssignStmt(save: int, tkind: int): Result[PStmt, DbErr] {
+    var tgt = ""
+    if p.dialect == PL_ORA && p.acceptOp(":") {
+        let r = p.next()
+        if (r.kind == TK_ID || r.kind == TK_QID) && p.acceptOp(".") {
+            let f = p.next()
+            if f.kind == TK_ID || f.kind == TK_QID { tgt = ":" + r.low + "." + f.low }
+        }
+    } else if tkind == TK_ID || tkind == TK_QID {
+        tgt = p.next().low
+        if p.acceptOp(".") {
+            let f = p.next()
+            if f.kind == TK_ID || f.kind == TK_QID {
+                tgt = tgt + "." + f.low
+            } else if p.dialect == PL_PG {
+                p.pos = save
+                return Err(pgErr("42601", &("syntax error at or near \"" + f.text + "\"")))
+            } else {
+                tgt = ""
+            }
+        }
+    }
+    if len(tgt) > 0 && (p.acceptOp(":=") || (p.dialect == PL_PG && p.acceptOp("="))) {
+        let es = p.pos
+        try p.skipToSemi()
+        var st = emptyStmt(ST_ASSIGN)
+        st.target = tgt
+        st.expr = p.sliceSrc(es, p.pos)
+        try p.expectOp(";")
+        return Ok(st)
+    }
+    p.pos = save
+    let tx = &p.toks[p.idx(0)].text
+    return Err(synErr(p.dialect, "42601", &("syntax error at or near \"" + tx + "\""), 6550, &("PLS-00103: Encountered the symbol \"" + tx + "\"")))
+}
+
+fn (p: mut &Parser) readExprToSemi(): Result[str, DbErr] {
+    let es = p.pos
+    try p.skipToSemi()
+    let ex = p.sliceSrc(es, p.pos)
+    try p.expectOp(";")
+    return Ok(ex)
+}
+
+fn (p: mut &Parser) parseWhileLoop(lbl: &str, isWhile: bool): Result[PStmt, DbErr] {
+    p.pos += 1
+    var st = emptyStmt(if isWhile { ST_WHILE } else { ST_LOOP })
+    st.label = lbl.toStr()
+    if isWhile {
+        st.expr = try p.readUntilKw("loop")
+        try p.expectKw("loop")
+    }
+    st.body = try p.finishLoopBody()
+    return Ok(st)
+}
+
+fn (p: mut &Parser) parseExit(isCont: bool): Result[PStmt, DbErr] {
+    p.pos += 1
+    var st = emptyStmt(ST_EXIT)
+    st.isCont = isCont
+    let nk = p.toks[p.idx(0)].kind
+    if (nk == TK_ID || nk == TK_QID) && !p.isKw("when") { st.label = p.next().low }
+    if p.acceptKw("when") { st.expr = try p.readExprToSemi() }
+    else { try p.expectOp(";") }
+    return Ok(st)
+}
+
+fn (p: mut &Parser) parseGetDiag(): Result[PStmt, DbErr] {
+    p.pos += 1
+    let _ = p.acceptKw("current")
+    try p.expectKw("diagnostics")
+    let tgt = p.next()
+    if tgt.kind != TK_ID && tgt.kind != TK_QID { return Err(pgErr("42601", "invalid target in GET DIAGNOSTICS")) }
+    if !p.acceptOp(":=") { try p.expectOp("=") }
+    let item = p.next()
+    try p.expectOp(";")
+    var st = emptyStmt(ST_DIAG)
+    st.target = tgt.low
+    st.expr = item.low
+    return Ok(st)
+}
+
+fn (p: mut &Parser) parseStmt(): Result[PStmt, DbErr] {
+    var lbl = ""
+    if p.isOp("<<") { lbl = try p.parseOptLabel() }
+    let t = &p.toks[p.idx(0)]
+    if t.kind == TK_ID {
+        let kw = t.low.clone()
+        let isPg = p.dialect == PL_PG
+        if kw == "declare" || kw == "begin" {
+            let blk = try p.parseBlock(&lbl)
+            try p.expectOp(";")
+            return Ok(blk)
+        }
+        if kw == "if" { return p.parseIf() }
+        if kw == "case" { return p.parseCase() }
+        if kw == "loop" || kw == "while" { return p.parseWhileLoop(&lbl, kw == "while") }
+        if kw == "for" { return p.parseFor(&lbl) }
+        if kw == "exit" || kw == "continue" { return p.parseExit(kw == "continue") }
+        if kw == "return" {
+            p.pos += 1
+            var st = emptyStmt(ST_RETURN)
+            if isPg && !p.isOp(";") { st.expr = try p.readExprToSemi() }
+            else { try p.expectOp(";") }
+            return Ok(st)
+        }
+        if kw == "raise" {
+            if isPg { return p.parsePgRaise() }
+            p.pos += 1
+            var st = emptyStmt(ST_RAISE)
+            if !p.isOp(";") { st.target = p.nextLow() }
+            try p.expectOp(";")
+            return Ok(st)
+        }
+        if kw == "execute" { return p.parseExecute() }
+        if kw == "null" {
+            p.pos += 1
+            try p.expectOp(";")
+            return Ok(emptyStmt(ST_NULL))
+        }
+        if lexdb_base.inWords("select insert update delete with", &kw) ||
+           (isPg && (kw == "truncate" || kw == "values")) || (!isPg && kw == "merge") {
+            return p.parseEmbeddedSql()
+        }
+        if kw == "commit" || kw == "rollback" {
+            return Err(synErr(p.dialect, "0A000", "invalid transaction termination in trigger function", 4092, "cannot COMMIT or ROLLBACK in a trigger"))
+        }
+        if !isPg && kw == "raise_application_error" { return p.parseRaiseApp() }
+        if isPg && kw == "perform" {
+            p.pos += 1
+            var st = emptyStmt(ST_PERFORM)
+            st.expr = try p.readExprToSemi()
+            return Ok(st)
+        }
+        if isPg && kw == "get" { return p.parseGetDiag() }
+    }
+    return p.parseAssignStmt(p.pos, p.toks[p.idx(0)].kind)
+}
+
+fn (p: mut &Parser) parseIf(): Result[PStmt, DbErr] {
+    try p.expectKw("if")
+    var st = emptyStmt(ST_IF)
+    let isPg = p.dialect == PL_PG
+    let stops = if isPg { "elsif elseif else end" } else { "elsif else end" }
+    while true {
+        let cond = try p.readUntilKw("then")
+        try p.expectKw("then")
+        let br = try p.parseStmts(stops)
+        append(mut &st.conds, cond)
+        append(mut &st.branches, br)
+        if !(p.acceptKw("elsif") || (isPg && p.acceptKw("elseif"))) { break }
+    }
+    if p.acceptKw("else") {
+        st.elseBody = try p.parseStmts("end")
+    }
+    try p.expectKw("end")
+    try p.expectKw("if")
+    try p.expectOp(";")
+    return Ok(st)
+}
+
+fn (p: mut &Parser) parseCase(): Result[PStmt, DbErr] {
+    try p.expectKw("case")
+    var st = emptyStmt(ST_CASE)
+    if !p.isKw("when") { st.expr = try p.readUntilKw("when") }
+    let isPg = p.dialect == PL_PG
+    while p.acceptKw("when") {
+        var condStr = ""
+        if isPg {
+            var whens: []str = []
+            while true {
+                append(mut &whens, p.readBalanced(",", "then"))
+                if !p.acceptOp(",") { break }
+            }
+            condStr = strings.join(&whens, "\x00")
+        } else {
+            condStr = try p.readUntilKw("then")
+        }
+        try p.expectKw("then")
+        append(mut &st.conds, condStr)
+        append(mut &st.branches, try p.parseStmts("when else end"))
+    }
+    if p.acceptKw("else") { st.elseBody = try p.parseStmts("end") }
+    try p.expectKw("end")
+    if isPg { try p.expectKw("case") } else { let _ = p.acceptKw("case") }
+    try p.expectOp(";")
+    return Ok(st)
+}
+
+fn (p: mut &Parser) parseFor(lbl: &str): Result[PStmt, DbErr] {
+    try p.expectKw("for")
+    let vk = p.toks[p.idx(0)].kind
+    if p.dialect == PL_PG && vk != TK_ID && vk != TK_QID {
+        return Err(pgErr("42601", "expected loop variable after FOR"))
+    }
+    let vname = p.nextLow()
+    try p.expectKw("in")
+    let rev = p.acceptKw("reverse")
+    let headStart = p.pos
+    var depth = 0
+    var dotsAt = -1
+    while p.toks[p.idx(0)].kind != TK_EOF {
+        let t = &p.toks[p.idx(0)]
+        if depth == 0 && t.kind == TK_ID && t.low == "loop" { break }
+        if depth == 0 && t.kind == TK_OP && t.text == ".." && dotsAt < 0 { dotsAt = p.pos }
+        depth = p.stepDepth(t, depth)
+        p.pos += 1
+    }
+    let headEnd = p.pos
+    try p.expectKw("loop")
+    let body = try p.finishLoopBody()
+    if dotsAt >= 0 {
+        var st = emptyStmt(ST_FOR_INT)
+        st.label = lbl.toStr()
+        st.target = vname
+        st.reverse = rev
+        st.loExpr = p.sliceSrc(headStart, dotsAt)
+        var byAt = -1
+        if p.dialect == PL_PG {
+            var d2 = 0
+            for k in (dotsAt + 1)..headEnd {
+                let tk = &p.toks[k]
+                if d2 == 0 && tk.kind == TK_ID && tk.low == "by" { byAt = k; break }
+                d2 = p.stepDepth(tk, d2)
+            }
+        }
+        if byAt >= 0 {
+            st.hiExpr = p.sliceSrc(dotsAt + 1, byAt)
+            st.stepExpr = p.sliceSrc(byAt + 1, headEnd)
+        } else {
+            st.hiExpr = p.sliceSrc(dotsAt + 1, headEnd)
+        }
+        st.body = body
+        return Ok(st)
+    }
+    var qsrc = p.sliceSrc(headStart, headEnd)
+    if p.dialect == PL_ORA && len(qsrc) >= 2 && qsrc[0] == '(' && qsrc[len(qsrc) - 1] == ')' {
+        qsrc = strings.trim(&qsrc[1..len(qsrc) - 1]).toStr()
+    }
+    var st = emptyStmt(ST_FOR_QUERY)
+    st.label = lbl.toStr()
+    st.target = vname
+    st.expr = qsrc
+    st.body = body
+    return Ok(st)
+}
+
+fn (p: mut &Parser) parsePgRaise(): Result[PStmt, DbErr] {
+    try p.expectKw("raise")
+    var st = emptyStmt(ST_RAISE)
+    st.level = "exception"
+    if p.acceptOp(";") { st.target = "reraise"; return Ok(st) }
+    let t0 = &p.toks[p.idx(0)]
+    if t0.kind == TK_ID && lexdb_base.inWords("debug log info notice warning exception", &t0.low) {
+        st.level = p.nextLow()
+    }
+    let pk = p.toks[p.idx(0)].kind
+    if pk == TK_STR {
+        st.expr = p.nextVal()
+        while p.acceptOp(",") { append(mut &st.args, p.readBalanced(", ;", "using")) }
+    } else if pk == TK_ID && !p.isKw("using") {
+        var code = ""
+        if p.acceptKw("sqlstate") {
+            if p.toks[p.idx(0)].kind != TK_STR { return Err(pgErr("42601", "expected SQLSTATE string")) }
+            code = p.nextVal()
+        } else {
+            let cname = p.nextLow()
+            code = conditionToState(&cname)
+        }
+        append(mut &st.usingKeys, "errcode")
+        append(mut &st.usingVals, "'" + code + "'")
+    }
+    if p.acceptKw("using") {
+        while true {
+            if p.toks[p.idx(0)].kind != TK_ID { return Err(pgErr("42601", "expected option name after USING")) }
+            let optLow = p.nextLow()
+            if !p.acceptOp("=") { try p.expectOp(":=") }
+            append(mut &st.usingKeys, optLow)
+            append(mut &st.usingVals, p.readBalanced(", ;", ""))
+            if !p.acceptOp(",") { break }
+        }
+    }
+    try p.expectOp(";")
+    return Ok(st)
+}
+
+fn (p: mut &Parser) parseRaiseApp(): Result[PStmt, DbErr] {
+    p.pos += 1
+    try p.expectOp("(")
+    var args: []str = []
+    while true {
+        append(mut &args, p.readBalanced(", )", ""))
+        if !p.acceptOp(",") { break }
+    }
+    try p.expectOp(")")
+    try p.expectOp(";")
+    if len(args) < 2 { return Err(oraErr(6550, "RAISE_APPLICATION_ERROR requires code and message")) }
+    var st = emptyStmt(ST_RAISE_APP)
+    st.expr = args[0].clone()
+    st.expr2 = args[1].clone()
+    return Ok(st)
+}
+
+fn (p: mut &Parser) parseExecute(): Result[PStmt, DbErr] {
+    try p.expectKw("execute")
+    if p.dialect == PL_ORA { try p.expectKw("immediate") }
+    var st = emptyStmt(ST_EXEC)
+    st.expr = p.readBalanced(";", "into using")
+    if p.acceptKw("into") {
+        if p.dialect == PL_PG { st.strict = p.acceptKw("strict") }
+        while true {
+            var nm = p.nextLow()
+            if p.acceptOp(".") { nm = nm + "." + p.nextLow() }
+            append(mut &st.intoTargets, nm)
+            if !p.acceptOp(",") { break }
+        }
+    }
+    if p.acceptKw("using") {
+        while true {
+            append(mut &st.usingExprs, p.readBalanced(", ;", ""))
+            if !p.acceptOp(",") { break }
+        }
+    }
+    try p.expectOp(";")
+    return Ok(st)
+}
+
+fn (p: mut &Parser) parseIntoTargets(st: mut &PStmt): Result[Unit, DbErr] {
+    p.pos += 1
+    if p.dialect == PL_PG { st.strict = p.acceptKw("strict") }
+    while true {
+        var nm = ""
+        if p.dialect == PL_ORA && p.acceptOp(":") {
+            let rlow = p.nextLow()
+            try p.expectOp(".")
+            let flow = p.nextLow()
+            nm = ":" + rlow + "." + flow
+        } else {
+            let nk = p.toks[p.idx(0)].kind
+            if p.dialect == PL_PG && nk != TK_ID && nk != TK_QID {
+                return Err(pgErr("42601", "invalid INTO target"))
+            }
+            nm = p.nextLow()
+            if p.acceptOp(".") { nm = nm + "." + p.nextLow() }
+        }
+        append(mut &st.intoTargets, nm)
+        if !p.acceptOp(",") { break }
+    }
+    return Ok(Unit{})
+}
+
+fn (p: mut &Parser) parseEmbeddedSql(): Result[PStmt, DbErr] {
+    var st = emptyStmt(ST_SQL)
+    let firstKw = p.toks[p.idx(0)].low.clone()
+    st.isSelect = firstKw == "select" || (p.dialect == PL_PG && firstKw == "values")
+    let start = p.pos
+    var depth = 0
+    var intoStart = -1
+    var intoEnd = -1
+    var seenReturning = false
+    while p.toks[p.idx(0)].kind != TK_EOF {
+        let ti = p.idx(0)
+        let tk = p.toks[ti].kind
+        if depth == 0 && tk == TK_OP && p.toks[ti].text == ";" { break }
+        if depth == 0 && tk == TK_ID {
+            if p.toks[ti].low == "returning" { seenReturning = true }
+            if p.toks[ti].low == "into" && (firstKw == "select" || seenReturning) && intoStart < 0 {
+                intoStart = p.pos
+                try p.parseIntoTargets(mut &st)
+                intoEnd = p.pos
+                continue
+            }
+        }
+        depth = p.stepDepth(&p.toks[ti], depth)
+        p.pos += 1
+    }
+    let endPos = p.pos
+    try p.expectOp(";")
+    st.expr = if intoStart >= 0 {
+        strings.trim(&(p.sliceSrc(start, intoStart) + " " + p.sliceSrc(intoEnd, endPos))).toStr()
+    } else {
+        p.sliceSrc(start, endPos)
+    }
+    return Ok(st)
+}
+
+// ---- exception condition mapping
+
+const PG_COND_MAP = "raise_exception=P0001 no_data_found=P0002 too_many_rows=P0003 assert_failure=P0004 unique_violation=23505 foreign_key_violation=23503 not_null_violation=23502 check_violation=23514 restrict_violation=23001 integrity_constraint_violation=23000 division_by_zero=22012 invalid_text_representation=22P02 numeric_value_out_of_range=22003 string_data_right_truncation=22001 data_exception=22000 undefined_table=42P01 undefined_column=42703 undefined_function=42883 duplicate_table=42P07 duplicate_object=42710 insufficient_privilege=42501 feature_not_supported=0A000 object_not_in_prerequisite_state=55000"
+
+fn conditionToState(cond: &str): str {
+    let c = strings.toLowerAscii(cond)
+    return lexdb_base.mapWord(PG_COND_MAP, &c).unwrapOr("P0001")
+}
+
+fn matchesPgExcCond(cond: &str, errState: &str): bool {
+    if cond == "others" { return true }
+    if strings.startsWith(cond, "sqlstate:") {
+        return strings.toUpperAscii(&cond[9..len(cond)]) == strings.toUpperAscii(errState)
+    }
+    let want = conditionToState(cond)
+    if want == strings.toUpperAscii(errState) { return true }
+    if len(want) == 5 && strings.endsWith(&want, "000") && len(errState) == 5 && want[0..2] == strings.toUpperAscii(&errState[0..2]) {
+        return true
+    }
+    return false
+}
+
+fn oraCodeOfErr(err: &DbErr): int {
+    if strings.startsWith(&err.state, "ORA") {
+        let n = strings.parseIntOpt(&err.state[3..len(err.state)]).unwrapOr(0)
+        if n > 0 { return -n }
+    }
+    match lexdb_base.mapWord("23505=-1 22012=-1476 P0002=100 P0003=-1422", &err.state) {
+        Some(s) { return strings.parseIntOpt(&s).unwrapOr(-1) }
+        None { return -1 }
+    }
+}
+
+fn matchesOraExc(env: &RunEnv, cond: &str, err: &DbErr): bool {
+    if cond == "others" { return true }
+    let code = oraCodeOfErr(err)
+    match lexdb_base.mapWord("dup_val_on_index=23505,ORA00001 no_data_found=ORA01403,P0002 too_many_rows=ORA01422,P0003 zero_divide=22012,ORA01476", cond) {
+        Some(pair) { return lexdb_base.inDelim(&pair, ',', &err.state) }
+        None {}
+    }
+    if cond == "value_error" { return lexdb_base.inWords("ORA06502 22P02 22003", &err.state) }
+    let ei = env.findExc(cond)
+    if ei >= 0 {
+        let ex = &env.excs[ei]
+        if ex.code < 0 && code == ex.code { return true }
+        if err.state == "ORAX" + ex.name { return true }
+    }
+    return false
+}
+
+// ---- runtime environment
+
+pub type VarSlot = record {
+    name: str
+    val: Val
+    typ: TypeName
+    hasType: bool
+    isConst: bool
+    notNull: bool
+}
+
+pub type RecSlot = record {
+    name: str
+    cols: []str
+    types: []TypeName
+    vals: []Val
+    isNull: bool
+}
+
+pub type UserExc = record {
+    name: str
+    code: int       // negative Oracle error code if PRAGMA EXCEPTION_INIT, else positive synthetic
+}
+
+pub const FL_NONE = CF_NEXT
+pub const FL_EXIT = CF_EXIT
+pub const FL_CONTINUE = CF_CONT
+pub const FL_RETURN = CF_RET
+
+pub const RET_NULL = 0
+pub const RET_NEW = 1
+pub const RET_OLD = 2
+pub const RET_REC = 3
+
+pub type Flow = record {
+    kind: int
+    label: str
+    retKind: int
+    retVals: []Val
+}
+
+pub fn (fl: &Flow) getKind(): int { return fl.kind }
+pub fn (fl: &Flow) getRetKind(): int { return fl.retKind }
+pub fn (fl: &Flow) getRetVals(): []Val { return collections.copyOf(&fl.retVals) }
+
+fn noFlow(): Flow { return Flow{kind: FL_NONE, label: "", retKind: RET_NULL, retVals: []} }
+
+pub type RunEnv = record {
+    dialect: Dialect
+    vars: []VarSlot
+    recs: []RecSlot
+    excs: []UserExc
+    argv: []str
+    timing: int
+    event: int
+    cols: []ColDef
+    updatedCols: []bool
+    oldAlias: str
+    newAlias: str
+    lastRowCount: int
+    sqlFound: bool
+    curErrCode: int
+    curErrState: str
+    curErrMsg: str
+    newModified: bool
+    hasNew: bool
+    hasOld: bool
+}
+
+pub fn makeRecs(req: &RowFireReq): []RecSlot {
+    var colNames: []str = []
+    var colTypes: []TypeName = []
+    for c in req.cols {
+        append(mut &colNames, c.name.clone())
+        append(mut &colTypes, c.typ)
+    }
+    let newRec = RecSlot{name: "new", cols: colNames.clone(), types: colTypes.clone(), vals: collections.copyOf(&req.newRow), isNull: !req.hasNew}
+    let oldRec = RecSlot{name: "old", cols: colNames, types: colTypes, vals: collections.copyOf(&req.oldRow), isNull: !req.hasOld}
+    return [newRec, oldRec]
+}
+
+fn pushStrVar(vars: mut &[]VarSlot, name: &str, val: str, isConst: bool) {
+    append(vars, VarSlot{name: name.toStr(), val: Val.Text(val), typ: lexdb_sql.oidType(lexdb_sql.OID_TEXT), hasType: true, isConst: isConst, notNull: false})
+}
+
+pub fn newPgEnv(dialect: Dialect, req: &RowFireReq): RunEnv {
+    let whenStr = if req.trig.timing == lexdb_trigger.TT_BEFORE { "BEFORE" }
+                  else if req.trig.timing == lexdb_trigger.TT_AFTER { "AFTER" }
+                  else { "INSTEAD OF" }
+    let levelStr = if req.trig.level == lexdb_trigger.TL_ROW { "ROW" } else { "STATEMENT" }
+    let opStr = if req.event == lexdb_trigger.TE_INSERT { "INSERT" }
+                else if req.event == lexdb_trigger.TE_UPDATE { "UPDATE" }
+                else if req.event == lexdb_trigger.TE_DELETE { "DELETE" }
+                else { "TRUNCATE" }
+    var vars: []VarSlot = []
+    pushStrVar(mut &vars, "tg_name", req.trig.name.clone(), true)
+    pushStrVar(mut &vars, "tg_when", whenStr, true)
+    pushStrVar(mut &vars, "tg_level", levelStr, true)
+    pushStrVar(mut &vars, "tg_op", opStr, true)
+    pushStrVar(mut &vars, "tg_table_name", req.targetName.clone(), true)
+    pushStrVar(mut &vars, "tg_table_schema", req.targetSchema.clone(), true)
+    pushStrVar(mut &vars, "sqlstate", "00000", false)
+    pushStrVar(mut &vars, "sqlerrm", "successful completion", false)
+    append(mut &vars, VarSlot{name: "tg_relid", val: Val.Int(req.targetOid), typ: lexdb_sql.oidType(lexdb_sql.OID_OID), hasType: true, isConst: true, notNull: false})
+    append(mut &vars, VarSlot{name: "tg_nargs", val: Val.Int(len(req.trig.funcArgs)), typ: lexdb_sql.oidType(lexdb_sql.OID_INT4), hasType: true, isConst: true, notNull: false})
+    append(mut &vars, VarSlot{name: "found", val: Val.Bool(false), typ: lexdb_sql.oidType(lexdb_sql.OID_BOOL), hasType: true, isConst: false, notNull: false})
+    return RunEnv{
+        dialect: dialect,
+        vars: vars,
+        recs: makeRecs(req),
+        excs: [],
+        argv: collections.copyOf(&req.trig.funcArgs),
+        timing: req.trig.timing,
+        event: req.event,
+        cols: [],
+        updatedCols: [],
+        oldAlias: "old",
+        newAlias: "new",
+        lastRowCount: 0,
+        sqlFound: false,
+        curErrCode: 0,
+        curErrState: "00000",
+        curErrMsg: "successful completion",
+        newModified: false,
+        hasNew: req.hasNew,
+        hasOld: req.hasOld,
+    }
+}
+
+pub fn newOraEnv(dialect: Dialect, req: &RowFireReq): RunEnv {
+    let oldAlias = if len(req.trig.refOld) > 0 { strings.toLowerAscii(&req.trig.refOld) } else { "old" }
+    let newAlias = if len(req.trig.refNew) > 0 { strings.toLowerAscii(&req.trig.refNew) } else { "new" }
+    return RunEnv{
+        dialect: dialect,
+        vars: [],
+        recs: makeRecs(req),
+        excs: [],
+        argv: [],
+        timing: req.trig.timing,
+        event: req.event,
+        cols: req.cols.clone(),
+        updatedCols: collections.copyOf(&req.updatedCols),
+        oldAlias: oldAlias,
+        newAlias: newAlias,
+        lastRowCount: 0,
+        sqlFound: false,
+        curErrCode: 0,
+        curErrState: "00000",
+        curErrMsg: "ORA-0000: normal, successful completion",
+        newModified: false,
+        hasNew: req.hasNew,
+        hasOld: req.hasOld,
+    }
+}
+
+pub fn (e: &RunEnv) isNewModified(): bool { return e.newModified }
+pub fn (e: &RunEnv) getNewVals(): []Val { return collections.copyOf(&e.recs[0].vals) }
+
+fn (e: &RunEnv) findVar(name: &str): int {
+    var i = len(e.vars) - 1
+    while i >= 0 {
+        if e.vars[i].name == name { return i }
+        i -= 1
+    }
+    return -1
+}
+
+fn (e: &RunEnv) findRec(name: &str): int {
+    var i = len(e.recs) - 1
+    while i >= 0 {
+        if e.recs[i].name == name { return i }
+        i -= 1
+    }
+    return -1
+}
+
+fn (e: &RunEnv) findExc(name: &str): int {
+    var i = len(e.excs) - 1
+    while i >= 0 {
+        if e.excs[i].name == name { return i }
+        i -= 1
+    }
+    return -1
+}
+
+fn (e: mut &RunEnv) setVarVal(name: &str, v: Val) {
+    let i = e.findVar(name)
+    if i >= 0 {
+        e.vars[i].val = v
+    } else {
+        append(mut &e.vars, VarSlot{name: name.toStr(), val: v, typ: lexdb_sql.oidType(lexdb_sql.OID_TEXT), hasType: false, isConst: false, notNull: false})
+    }
+}
+
+type ParsedType = record {
+    isRec: bool
+    typ: TypeName
+    hasType: bool
+}
+
+fn parseTypeSpec(d: &Dialect, spec: &str): ParsedType {
+    let low = strings.toLowerAscii(&(strings.trim(spec)))
+    var oid = lexdb_sql.OID_TEXT
+    var hasType = false
+    var isRec = false
+    if strings.endsWith(&low, "%rowtype") || (d.kind != PL_ORA && low == "record") {
+        isRec = true
+    } else if !strings.endsWith(&low, "%type") {
+        if d.kind == PL_ORA {
+            if lexdb_base.inWords("integer int pls_integer binary_integer simple_integer natural positive", &low) {
+                oid = lexdb_sql.OID_INT8; hasType = true
+            } else if lexdb_base.inWords("boolean bool", &low) {
+                oid = lexdb_sql.OID_BOOL; hasType = true
+            } else if low == "clob" || low == "nclob" || strings.startsWith(&low, "varchar") || strings.startsWith(&low, "nvarchar") || strings.startsWith(&low, "char") {
+                hasType = true
+            } else if strings.startsWith(&low, "number") || strings.startsWith(&low, "numeric") || strings.startsWith(&low, "decimal") {
+                oid = lexdb_sql.OID_NUMERIC; hasType = true
+            } else if low == "date" || strings.startsWith(&low, "timestamp") {
+                oid = lexdb_sql.OID_TS; hasType = true
+            }
+        } else {
+            let tbn = d.typeByName
+            let found = tbn(&low)
+            if found > 0 { oid = found; hasType = true }
+            else if low == "text" { hasType = true }
+            else if lexdb_base.inWords("bool boolean", &low) { oid = lexdb_sql.OID_BOOL; hasType = true }
+            else if low == "date" { oid = lexdb_sql.OID_DATE; hasType = true }
+            else if lexdb_base.inWords("bigint int8", &low) { oid = lexdb_sql.OID_INT8; hasType = true }
+            else if lexdb_base.inWords("smallint int2", &low) { oid = lexdb_sql.OID_INT2; hasType = true }
+            else if strings.startsWith(&low, "int") { oid = lexdb_sql.OID_INT4; hasType = true }
+            else if strings.startsWith(&low, "varchar") || strings.startsWith(&low, "character varying") { oid = lexdb_sql.OID_VARCHAR; hasType = true }
+            else if strings.startsWith(&low, "numeric") || strings.startsWith(&low, "decimal") { oid = lexdb_sql.OID_NUMERIC; hasType = true }
+            else if strings.startsWith(&low, "timestamp") {
+                oid = if strings.contains(&low, "with time zone") || low == "timestamptz" { lexdb_sql.OID_TSTZ } else { lexdb_sql.OID_TS }
+                hasType = true
+            }
+        }
+    }
+    return ParsedType{isRec: isRec, typ: lexdb_sql.oidType(oid), hasType: hasType}
+}
+
+fn oidOfVal(v: &Val): int {
+    match v {
+        Val.Reg(o, _) { return o }
+        else { return lexdb_ops.kindOid(v) }
+    }
+}
+
+fn recFieldIdx(r: &RecSlot, col: &str): int {
+    for i in 0..len(r.cols) {
+        if r.cols[i] == col { return i }
+    }
+    return -1
+}
+
+fn recsEqual(a: &RecSlot, b: &RecSlot, distinct: bool): bool {
+    if a.isNull || b.isNull {
+        if distinct { return a.isNull != b.isNull }
+        return false
+    }
+    let n = min(len(a.vals), len(b.vals))
+    for i in 0..n {
+        let an = lexdb_ops.isNull(&a.vals[i])
+        let bn = lexdb_ops.isNull(&b.vals[i])
+        if an && bn { continue }
+        if an != bn { return distinct }
+        if lexdb_sql.text(&a.vals[i]) != lexdb_sql.text(&b.vals[i]) { return distinct }
+    }
+    return !distinct
+}
+
+fn colWasUpdated(env: &RunEnv, colName: &str): bool {
+    if env.event != lexdb_trigger.TE_UPDATE { return false }
+    let low = strings.toLowerAscii(colName)
+    for i in 0..len(env.cols) {
+        if env.cols[i].name == low {
+            return i < len(env.updatedCols) && env.updatedCols[i]
+        }
+    }
+    return false
+}
+
+fn pushParam(params: mut &[]Val, ptypes: mut &[]int, v: Val, o: int, out: mut &str) {
+    append(mut &params, v)
+    append(mut &ptypes, o)
+    let idx = len(params).toStr()
+    out.addByte(' ')
+    out.addByte('$')
+    for i in 0..len(idx) { out.addByte(idx[i]) }
+    out.addByte(' ')
+}
+
+type SubstRes = record {
+    sql: str
+    params: []Val
+    ptypes: []int
+}
+
+fn pushRecField(rec: &RecSlot, fi: int, params: mut &[]Val, ptypes: mut &[]int, out: mut &str) {
+    let v = if rec.isNull { Val.Null } else { rec.vals[fi].clone() }
+    let o = if fi < len(rec.types) && rec.types[fi].oid > 0 { rec.types[fi].oid } else { oidOfVal(&v) }
+    pushParam(mut &params, mut &ptypes, v, o, mut &out)
+}
+
+fn oraRecName(env: &RunEnv, low: &str): str {
+    if low == env.newAlias { return "new" }
+    if low == env.oldAlias { return "old" }
+    return ""
+}
+
+fn pushOraRec(env: &RunEnv, ralias: &str, ftok: &Tok, oraCode: int, errMsg: &str,
+              params: mut &[]Val, ptypes: mut &[]int, out: mut &str): Result[bool, DbErr] {
+    let rname = oraRecName(env, ralias)
+    if len(rname) == 0 { return Ok(false) }
+    let ri = env.findRec(&rname)
+    if ri < 0 { return Ok(false) }
+    let rec = &env.recs[ri]
+    let fi = recFieldIdx(rec, &ftok.low)
+    if fi < 0 { return Err(oraErr(oraCode, errMsg)) }
+    pushRecField(rec, fi, params, ptypes, out)
+    return Ok(true)
+}
+
+fn substOraPred(env: &RunEnv, toks: &[]Tok, i: int, n: int, next: &Tok, params: mut &[]Val, ptypes: mut &[]int, out: mut &str): int {
+    let w = &toks[i].low
+    let isCall = next.text == "("
+    if w == "sql" {
+        if next.text != "%" || i + 2 >= n || toks[i + 2].kind != TK_ID { return 0 }
+        let attr = &toks[i + 2].low
+        if attr == "rowcount" { pushParam(params, ptypes, Val.Int(env.lastRowCount), lexdb_sql.OID_INT8, out); return 3 }
+        if attr == "found" || attr == "notfound" {
+            pushParam(params, ptypes, Val.Bool(if attr == "found" { env.sqlFound } else { !env.sqlFound }), lexdb_sql.OID_BOOL, out)
+            return 3
+        }
+        return 0
+    }
+    if w == "updating" {
+        if isCall {
+            if i + 3 < n && toks[i + 2].kind == TK_STR && toks[i + 3].text == ")" {
+                pushParam(params, ptypes, Val.Bool(colWasUpdated(env, &toks[i + 2].val)), lexdb_sql.OID_BOOL, out)
+                return 4
+            }
+            return 0
+        }
+        pushParam(params, ptypes, Val.Bool(env.event == lexdb_trigger.TE_UPDATE), lexdb_sql.OID_BOOL, out)
+        return 1
+    }
+    if isCall { return 0 }
+    if w == "inserting" { pushParam(params, ptypes, Val.Bool(env.event == lexdb_trigger.TE_INSERT), lexdb_sql.OID_BOOL, out); return 1 }
+    if w == "deleting" { pushParam(params, ptypes, Val.Bool(env.event == lexdb_trigger.TE_DELETE), lexdb_sql.OID_BOOL, out); return 1 }
+    if w == "sqlcode" { pushParam(params, ptypes, Val.Int(env.curErrCode), lexdb_sql.OID_INT8, out); return 1 }
+    if w == "sqlerrm" { pushParam(params, ptypes, Val.Text(env.curErrMsg.clone()), lexdb_sql.OID_TEXT, out); return 1 }
+    return 0
+}
+
+fn isIdTok(t: &Tok): bool { return t.kind == TK_ID || t.kind == TK_QID }
+
+fn substOraToken(env: &RunEnv, toks: &[]Tok, i: int, n: int, isWhen: bool, params: mut &[]Val, ptypes: mut &[]int, out: mut &str): Result[int, DbErr] {
+    let t = &toks[i]
+    let prev = if i > 0 { &toks[i - 1] } else { &toks[n] }
+    let next = if i + 1 < n { &toks[i + 1] } else { &toks[n] }
+    // :NEW.col / :OLD.col (or custom REFERENCING aliases)
+    if t.text == ":" && i + 3 < n && toks[i + 2].text == "." && isIdTok(&toks[i + 1]) && isIdTok(&toks[i + 3]) {
+        let rtok = &toks[i + 1]
+        let ftok = &toks[i + 3]
+        if try pushOraRec(env, &rtok.low, ftok, 49, &("bad bind variable '" + rtok.text + "." + ftok.text + "'"), params, ptypes, out) {
+            return Ok(4)
+        }
+    }
+    if isIdTok(t) && prev.text != "." && next.text == "." && i + 2 < n && isIdTok(&toks[i + 2]) {
+        let ftok = &toks[i + 2]
+        if isWhen {
+            if try pushOraRec(env, &t.low, ftok, 904, &("\"" + strings.toUpperAscii(&ftok.text) + "\": invalid identifier"), params, ptypes, out) {
+                return Ok(3)
+            }
+        }
+        if prev.text != ":" && t.low != "new" && t.low != "old" {
+            let ri = env.findRec(&t.low)
+            if ri >= 0 {
+                let fi = recFieldIdx(&env.recs[ri], &ftok.low)
+                if fi >= 0 { pushRecField(&env.recs[ri], fi, params, ptypes, out); return Ok(3) }
+            }
+        }
+    }
+    if t.kind == TK_ID && prev.text != "." && next.text != "." {
+        return Ok(substOraPred(env, toks, i, n, next, params, ptypes, out))
+    }
+    return Ok(0)
+}
+
+fn substPgArgv(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, env: &RunEnv, sql: &str, toks: &[]Tok, i: int, n: int,
+               params: mut &[]Val, ptypes: mut &[]int, out: mut &str): Result[int, DbErr] {
+    var j = i + 2
+    var depth = 1
+    while j < n && depth > 0 {
+        if toks[j].kind == TK_OP && toks[j].text == "[" { depth += 1 }
+        else if toks[j].kind == TK_OP && toks[j].text == "]" { depth -= 1; if depth == 0 { break } }
+        j += 1
+    }
+    if depth != 0 { return Err(pgErr("42601", "unterminated TG_ARGV subscript")) }
+    let idxSrc = if i + 2 < j { strings.trim(&sql[toks[i + 2].s..toks[j - 1].e]).toStr() } else { "0" }
+    let idxVal = try evalExpr(st, txn, env, &idxSrc, false)
+    var v = Val.Null
+    let idxOpt: Option[int] = match idxVal {
+        Val.Int(idx) { Some(idx) }
+        else { strings.parseIntOpt(&lexdb_sql.text(&idxVal)) }
+    }
+    match idxOpt {
+        Some(idx) { if idx >= 0 && idx < len(env.argv) { v = Val.Text(env.argv[idx].clone()) } }
+        None {}
+    }
+    pushParam(params, ptypes, v, lexdb_sql.OID_TEXT, out)
+    return Ok(j + 1 - i)
+}
+
+fn substPgRecCmp(env: &RunEnv, toks: &[]Tok, i: int, n: int, ri: int,
+                 params: mut &[]Val, ptypes: mut &[]int, out: mut &str): int {
+    let next = &toks[i + 1]
+    var bAdv = 0
+    var bVal = false
+    if next.kind == TK_ID && next.low == "is" {
+        if i + 2 < n && toks[i + 2].low == "null" {
+            bVal = env.recs[ri].isNull; bAdv = 3
+        } else if i + 3 < n && toks[i + 2].low == "not" && toks[i + 3].low == "null" {
+            bVal = !env.recs[ri].isNull; bAdv = 4
+        } else {
+            let neg = i + 2 < n && toks[i + 2].low == "not"
+            let off = if neg { 3 } else { 2 }
+            if i + off + 2 < n && toks[i + off].low == "distinct" && toks[i + off + 1].low == "from" {
+                let r2 = env.findRec(&toks[i + off + 2].low)
+                if r2 >= 0 {
+                    let eq = recsEqual(&env.recs[ri], &env.recs[r2], true)
+                    bVal = if neg { !eq } else { eq }
+                    bAdv = off + 3
+                }
+            }
+        }
+    } else if i + 2 < n && lexdb_base.inWords("= <> !=", &next.text) {
+        let r2 = env.findRec(&toks[i + 2].low)
+        if r2 >= 0 {
+            let eq = recsEqual(&env.recs[ri], &env.recs[r2], false)
+            bVal = if next.text == "=" { eq } else { !eq }
+            bAdv = 3
+        }
+    }
+    if bAdv > 0 { pushParam(params, ptypes, Val.Bool(bVal), lexdb_sql.OID_BOOL, out) }
+    return bAdv
+}
+
+fn substPgToken(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, env: &RunEnv, sql: &str, toks: &[]Tok, i: int, n: int,
+                params: mut &[]Val, ptypes: mut &[]int, out: mut &str): Result[int, DbErr] {
+    let t = &toks[i]
+    let prev = if i > 0 { &toks[i - 1] } else { &toks[n] }
+    let next = if i + 1 < n { &toks[i + 1] } else { &toks[n] }
+    if t.kind == TK_ID && t.low == "tg_argv" && next.kind == TK_OP && next.text == "[" {
+        return substPgArgv(st, txn, env, sql, toks, i, n, params, ptypes, out)
+    }
+    if !(t.kind == TK_ID || t.kind == TK_QID) || prev.text == "." { return Ok(0) }
+    let ri = env.findRec(&t.low)
+    if ri < 0 { return Ok(0) }
+    if next.kind == TK_OP && next.text == "." && i + 2 < n {
+        let ft = &toks[i + 2]
+        if ft.kind == TK_ID || ft.kind == TK_QID {
+            let rec = &env.recs[ri]
+            if rec.isNull { return Err(pgErr("55000", &("record \"" + t.low + "\" is not assigned yet"))) }
+            let fi = recFieldIdx(rec, &ft.low)
+            if fi < 0 { return Err(pgErr("42703", &("record \"" + t.low + "\" has no field \"" + ft.low + "\""))) }
+            pushRecField(rec, fi, params, ptypes, out)
+            return Ok(3)
+        }
+        return Ok(0)
+    }
+    return Ok(substPgRecCmp(env, toks, i, n, ri, params, ptypes, out))
+}
+
+fn trackSqlClause(t: &Tok, prev: &Tok, inSetLhs: mut &bool, inInsertCols: mut &bool, insParenDepth: mut &int) {
+    if t.kind == TK_ID {
+        if t.low == "set" { inSetLhs = true }
+        else if lexdb_base.inWords("where from returning", &t.low) { inSetLhs = false }
+        else if t.low == "into" && prev.low == "insert" { inInsertCols = true; insParenDepth = 0 }
+        else if lexdb_base.inWords("values select default", &t.low) { inInsertCols = false }
+    } else if t.kind == TK_OP {
+        if inSetLhs {
+            if t.text == "=" { inSetLhs = false }
+            else if t.text == "," { inSetLhs = true }
+        }
+        if inInsertCols {
+            if t.text == "(" { insParenDepth += 1 }
+            else if t.text == ")" {
+                insParenDepth -= 1
+                if insParenDepth <= 0 { inInsertCols = false }
+            }
+        }
+    }
+}
+
+fn trySubstVar(env: &RunEnv, t: &Tok, prev: &Tok, next: &Tok, isOra: bool, isWhen: bool, inSetLhs: bool, inInsertCols: bool,
+               params: mut &[]Val, ptypes: mut &[]int, out: mut &str): bool {
+    if isWhen || !isIdTok(t) || prev.text == "." || prev.text == "::" || (isOra && prev.text == ":") || next.text == "(" || next.text == "." || inSetLhs || inInsertCols {
+        return false
+    }
+    if prev.kind == TK_ID && (lexdb_base.inWords("as from join into update table", &prev.low) || (!isOra && prev.low == "schema")) {
+        return false
+    }
+    let vi = env.findVar(&t.low)
+    if vi < 0 { return false }
+    let v = env.vars[vi].val.clone()
+    let o = if env.vars[vi].hasType && env.vars[vi].typ.oid > 0 { env.vars[vi].typ.oid } else { oidOfVal(&v) }
+    pushParam(params, ptypes, v, o, out)
+    return true
+}
+
+fn appendTokRaw(out: mut &str, t: &Tok) {
+    out.addByte(' ')
+    if t.kind == TK_QID {
+        out.addByte('"')
+        let q = strings.replaceAll(&t.text, "\"", "\"\"")
+        for k in 0..len(q) { out.addByte(q[k]) }
+        out.addByte('"')
+    } else {
+        for k in 0..len(t.text) { out.addByte(t.text[k]) }
+    }
+    out.addByte(' ')
+}
+
+fn substSql(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, env: &RunEnv, sql: &str, isWhen: bool, isExpr: bool): Result[SubstRes, DbErr] {
+    let isOra = env.dialect.kind == PL_ORA
+    let toks = try lex(sql, env.dialect.kind)
+    var params: []Val = []
+    var ptypes: []int = []
+    var out = ""
+    var i = 0
+    let n = len(toks) - 1
+    var inSetLhs = false
+    var inInsertCols = false
+    var insParenDepth = 0
+    let trackSql = !isExpr && !isWhen
+    while i < n {
+        let t = &toks[i]
+        let prev = if i > 0 { &toks[i - 1] } else { &toks[n] }
+        let next = if i + 1 < n { &toks[i + 1] } else { &toks[n] }
+        if trackSql { trackSqlClause(t, prev, mut &inSetLhs, mut &inInsertCols, mut &insParenDepth) }
+        let adv = if isOra {
+            try substOraToken(env, &toks, i, n, isWhen, mut &params, mut &ptypes, mut &out)
+        } else {
+            try substPgToken(st, txn, env, sql, &toks, i, n, mut &params, mut &ptypes, mut &out)
+        }
+        if adv > 0 { i += adv; continue }
+        if trySubstVar(env, t, prev, next, isOra, isWhen, inSetLhs, inInsertCols, mut &params, mut &ptypes, mut &out) {
+            i += 1
+            continue
+        }
+        appendTokRaw(mut &out, t)
+        i += 1
+    }
+    return Ok(SubstRes{sql: strings.trim(&out).toStr(), params: params, ptypes: ptypes})
+}
+
+fn runSql(d: &Dialect, st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sql: &str, params: &[]Val, ptypes: &[]int): Result[Option[lexdb_exec.Res], DbErr] {
+    if d.kind == PL_ORA {
+        let rw = d.rewriteSql
+        let rewritten = rw(sql)
+        let stmts = try lexdb_parse.parseFor(&rewritten, lexdb_sql.MD_ORA)
+        if len(stmts) == 0 { return Err(oraErr(900, "invalid SQL statement")) }
+        let res = try lexdb_exec.execNested(st, txn, &stmts[0], params, ptypes)
+        return Ok(Some(res))
+    }
+    let stmts = try lexdb_parse.parse(sql)
+    if len(stmts) == 0 { return Ok(None) }
+    let res = try lexdb_exec.execNested(st, txn, &stmts[0], params, ptypes)
+    return Ok(Some(res))
+}
+
+fn evalExpr(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, env: &RunEnv, exprSrc: &str, isWhen: bool): Result[Val, DbErr] {
+    let sub = try substSql(st, txn, env, exprSrc, isWhen, true)
+    let q = if env.dialect.kind == PL_ORA { "SELECT " + sub.sql + " FROM DUAL" } else { "SELECT " + sub.sql }
+    let resOpt = try runSql(&env.dialect, st, txn, &q, &sub.params, &sub.ptypes)
+    let res = match move(resOpt) {
+        Some(r) { r }
+        None { return Ok(Val.Null) }
+    }
+    if len(res.rows) == 0 || len(res.rows[0]) == 0 { return Ok(Val.Null) }
+    return Ok(res.rows[0][0].clone())
+}
+
+pub fn evalBool(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, env: &RunEnv, exprSrc: &str, isWhen: bool): Result[bool, DbErr] {
+    let v = try evalExpr(st, txn, env, exprSrc, isWhen)
+    return Ok(lexdb_ops.truth(&v) == Some(true))
+}
+
+fn evalInt(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, env: &RunEnv, exprSrc: &str): Result[int, DbErr] {
+    let v = try evalExpr(st, txn, env, exprSrc, false)
+    match v {
+        Val.Int(n) { return Ok(n) }
+        else {
+            match strings.parseIntOpt(&lexdb_sql.text(&v)) {
+                Some(n) { return Ok(n) }
+                None {
+                    if env.dialect.kind == PL_ORA {
+                        return Err(oraErr(6502, &("PL/SQL: numeric or value error: " + lexdb_sql.text(&v))))
+                    }
+                    return Err(pgErr("22P02", &("invalid input syntax for type integer: \"" + lexdb_sql.text(&v) + "\"")))
+                }
+            }
+        }
+    }
+}
+
+fn formatRaiseMsg(fmt: &str, vals: &[]Val): str {
+    var out = ""
+    var ai = 0
+    var i = 0
+    let n = len(fmt)
+    while i < n {
+        if fmt[i] == '%' {
+            if i + 1 < n && fmt[i + 1] == '%' {
+                out.addByte('%')
+                i += 2
+                continue
+            }
+            if ai < len(vals) {
+                if lexdb_ops.isNull(&vals[ai]) { out = out + "<NULL>" }
+                else { out = out + lexdb_sql.text(&vals[ai]) }
+                ai += 1
+            } else {
+                out.addByte('%')
+            }
+            i += 1
+            continue
+        }
+        out.addByte(fmt[i])
+        i += 1
+    }
+    return out
+}
+
+fn setRecField(txn: &lexdb_store.Txn, env: mut &RunEnv, ri: int, fi: int, v0: Val, doCoerce: bool): Result[Unit, DbErr] {
+    var v = v0
+    if doCoerce && fi < len(env.recs[ri].types) && env.recs[ri].types[fi].oid > 0 {
+        v = try lexdb_ops.coerceZ(v, &env.recs[ri].types[fi], &txn.sql.zone)
+    }
+    env.recs[ri].vals[fi] = v
+    return Ok(Unit{})
+}
+
+fn assignOraBind(txn: &lexdb_store.Txn, env: mut &RunEnv, target: &str, v0: Val): Result[Unit, DbErr] {
+    let rest = &target[1..len(target)]
+    let dot = strings.indexOf(rest, ".", 0)
+    if dot <= 0 { return Err(oraErr(49, &("bad bind variable '" + rest + "'"))) }
+    let ralias = &rest[0..dot]
+    let fname = &rest[dot + 1..len(rest)]
+    if ralias == env.oldAlias { return Err(oraErr(4085, "cannot change the value of OLD reference variables")) }
+    if ralias != env.newAlias { return Err(oraErr(49, &("bad bind variable '" + rest + "'"))) }
+    if env.timing == lexdb_trigger.TT_AFTER { return Err(oraErr(4084, "cannot change NEW values for this trigger type")) }
+    let ri = env.findRec(&"new")
+    if ri < 0 || env.recs[ri].isNull { return Err(oraErr(4084, "cannot change NEW values for this trigger type")) }
+    let fi = recFieldIdx(&env.recs[ri], fname)
+    if fi < 0 { return Err(oraErr(49, &("bad bind variable '" + rest + "'"))) }
+    try setRecField(txn, env, ri, fi, v0, true)
+    env.newModified = true
+    return Ok(Unit{})
+}
+
+fn assignTarget(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, env: mut &RunEnv, target: &str, v0: Val): Result[Unit, DbErr] {
+    let isOra = env.dialect.kind == PL_ORA
+    let dk = env.dialect.kind
+    if isOra && strings.startsWith(target, ":") { return assignOraBind(txn, env, target, v0) }
+    let dot = strings.indexOf(target, ".", 0)
+    if dot > 0 {
+        let rname = &target[0..dot]
+        let fname = &target[dot + 1..len(target)]
+        let ri = env.findRec(rname)
+        if ri < 0 { return Err(synErr(dk, "42703", &("record \"" + rname + "\" does not exist"), 6550, &("identifier '" + target + "' must be declared"))) }
+        if !isOra && env.recs[ri].isNull { return Err(pgErr("55000", &("record \"" + rname + "\" is not assigned yet"))) }
+        let fi = recFieldIdx(&env.recs[ri], fname)
+        if fi < 0 { return Err(synErr(dk, "42703", &("record \"" + rname + "\" has no field \"" + fname + "\""), 6550, &("component '" + fname + "' must be declared"))) }
+        try setRecField(txn, env, ri, fi, v0, !isOra)
+        if !isOra && rname == "new" { env.newModified = true }
+        return Ok(Unit{})
+    }
+    let vi = env.findVar(target)
+    if vi < 0 { return Err(synErr(dk, "42703", &("\"" + target + "\" is not a known variable"), 6550, &("identifier '" + target + "' must be declared"))) }
+    if env.vars[vi].isConst { return Err(synErr(dk, "42601", &("variable \"" + target + "\" is declared CONSTANT"), 6550, &("expression '" + target + "' cannot be used as an assignment target"))) }
+    var v = v0
+    if env.vars[vi].hasType { v = try lexdb_ops.coerceZ(v, &env.vars[vi].typ, &txn.sql.zone) }
+    if env.vars[vi].notNull && lexdb_ops.isNull(&v) {
+        return Err(synErr(dk, "22004", &("null value cannot be assigned to variable \"" + target + "\" declared NOT NULL"), 6502, "PL/SQL: numeric or value error: NULL value assigned to NOT NULL variable"))
+    }
+    env.vars[vi].val = v
+    return Ok(Unit{})
+}
+
+fn colsToNamesTypes(cols: &[]lexdb_bind.OutCol, cs: mut &[]str, ts: mut &[]TypeName) {
+    for oc in cols {
+        append(cs, strings.toLowerAscii(&oc.name))
+        append(ts, lexdb_sql.oidType(oc.oid))
+    }
+}
+
+fn assignInto(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, env: mut &RunEnv, targets: &[]str, strict: bool, res: &lexdb_exec.Res): Result[Unit, DbErr] {
+    let nr = len(res.rows)
+    if env.dialect.kind == PL_ORA {
+        if nr == 0 { return Err(oraErr(1403, "no data found")) }
+        if nr > 1 { return Err(oraErr(1422, "exact fetch returns more than requested number of rows")) }
+    } else {
+        if strict {
+            if nr == 0 { return Err(pgErr("P0002", "query returned no rows")) }
+            if nr > 1 { return Err(pgErr("P0003", "query returned more than one row")) }
+        }
+        if len(targets) == 1 {
+            let ri = env.findRec(&targets[0])
+            if ri >= 0 {
+                if nr == 0 {
+                    env.recs[ri].isNull = true
+                    env.recs[ri].vals = []
+                    return Ok(Unit{})
+                }
+                var cs: []str = []
+                var ts: []TypeName = []
+                colsToNamesTypes(&res.cols, mut &cs, mut &ts)
+                env.recs[ri].cols = cs
+                env.recs[ri].types = ts
+                env.recs[ri].vals = collections.copyOf(&res.rows[0])
+                env.recs[ri].isNull = false
+                return Ok(Unit{})
+            }
+        }
+    }
+    for k in 0..len(targets) {
+        let v = if nr > 0 && k < len(res.rows[0]) { res.rows[0][k].clone() } else { Val.Null }
+        try assignTarget(st, txn, env, &targets[k], v)
+    }
+    return Ok(Unit{})
+}
+
+// ---- executor
+
+fn evalDeclInit(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, env: mut &RunEnv, d: &Decl, pt: &ParsedType): Result[Val, DbErr] {
+    if !d.hasInit { return Ok(Val.Null) }
+    let v0 = try evalExpr(st, txn, env, &d.initExpr, false)
+    if pt.hasType { return lexdb_ops.coerceZ(v0, &pt.typ, &txn.sql.zone) }
+    return Ok(v0)
+}
+
+fn initBlockDecls(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, env: mut &RunEnv, blk: &PStmt): Option[DbErr] {
+    let isOra = env.dialect.kind == PL_ORA
+    for d in blk.decls {
+        if isOra && d.isPragma {
+            let ei = env.findExc(&d.name)
+            if ei >= 0 { env.excs[ei].code = d.pragmaCode }
+            continue
+        }
+        if isOra && d.isExc {
+            append(mut &env.excs, UserExc{name: d.name.clone(), code: 1})
+            continue
+        }
+        let pt = parseTypeSpec(&env.dialect, &d.typName)
+        if pt.isRec {
+            append(mut &env.recs, RecSlot{name: d.name.clone(), cols: [], types: [], vals: [], isNull: true})
+            continue
+        }
+        let initVal = match evalDeclInit(st, txn, env, &d, &pt) {
+            Ok(v) { v }
+            Err(x) { return Some(x) }
+        }
+        if d.notNull && lexdb_ops.isNull(&initVal) {
+            return Some(synErr(env.dialect.kind, "22004", &("null value cannot be assigned to variable \"" + d.name + "\" declared NOT NULL"), 6502, "PL/SQL: numeric or value error"))
+        }
+        append(mut &env.vars, VarSlot{name: d.name.clone(), val: initVal, typ: pt.typ, hasType: pt.hasType, isConst: d.isConst, notNull: d.notNull})
+    }
+    return None
+}
+
+fn handleBlockErr(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, env: mut &RunEnv, blk: &PStmt, mk: int, errObj: DbErr): Result[Flow, DbErr] {
+    let isOra = env.dialect.kind == PL_ORA
+    var matched = -1
+    for hi in 0..len(blk.handlers) {
+        for c in blk.handlers[hi].conds {
+            if (if isOra { matchesOraExc(env, &c, &errObj) } else { matchesPgExcCond(&c, &errObj.state) }) { matched = hi; break }
+        }
+        if matched >= 0 { break }
+    }
+    if matched < 0 { return Err(errObj) }
+    txn.undoTo(mk)
+    lexdb_trigger.undoTo(txn.sql.sess, mk)
+    let prevCode = env.curErrCode
+    let prevSt = env.curErrState.clone()
+    let prevMsg = env.curErrMsg.clone()
+    if isOra { env.curErrCode = oraCodeOfErr(&errObj) }
+    env.curErrState = errObj.state.clone()
+    env.curErrMsg = errObj.msg.clone()
+    if !isOra {
+        env.setVarVal(&"sqlstate", Val.Text(errObj.state.clone()))
+        env.setVarVal(&"sqlerrm", Val.Text(errObj.msg.clone()))
+    }
+    let res = execStmts(st, txn, env, &blk.handlers[matched].body)
+    env.curErrCode = prevCode
+    env.curErrState = prevSt
+    env.curErrMsg = prevMsg
+    if !isOra {
+        env.setVarVal(&"sqlstate", Val.Text(env.curErrState.clone()))
+        env.setVarVal(&"sqlerrm", Val.Text(env.curErrMsg.clone()))
+    }
+    return res
+}
+
+pub fn execBlock(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, env: mut &RunEnv, blk: &PStmt): Result[Flow, DbErr] {
+    let savedVars = len(env.vars)
+    let savedRecs = len(env.recs)
+    let savedExcs = len(env.excs)
+    let hasExc = len(blk.handlers) > 0
+    let mk = if hasExc { txn.mark() } else { 0 }
+    var ran: Result[Flow, DbErr] = match initBlockDecls(st, txn, env, blk) {
+        Some(x) { Err(x) }
+        None { execStmts(st, txn, env, &blk.body) }
+    }
+    if hasExc {
+        match move(ran) {
+            Ok(fl) { ran = Ok(fl) }
+            Err(errObj) { ran = handleBlockErr(st, txn, env, blk, mk, errObj) }
+        }
+    }
+    while len(env.vars) > savedVars { let _ = pop(mut &env.vars) }
+    while len(env.recs) > savedRecs { let _ = pop(mut &env.recs) }
+    while len(env.excs) > savedExcs { let _ = pop(mut &env.excs) }
+    match move(ran) {
+        Ok(fl) {
+            if fl.kind == FL_EXIT && len(fl.label) > 0 && fl.label == blk.label { return Ok(noFlow()) }
+            return Ok(fl)
+        }
+        Err(x) { return Err(x) }
+    }
+}
+
+fn execStmts(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, env: mut &RunEnv, stmts: &[]PStmt): Result[Flow, DbErr] {
+    for s in stmts {
+        let fl = try execStmt(st, txn, env, &s)
+        if fl.kind != FL_NONE { return Ok(fl) }
+    }
+    return Ok(noFlow())
+}
+
+fn loopLimitErr(dialect: int): DbErr {
+    if dialect == PL_ORA { return oraErr(6500, "PL/SQL loop iteration limit exceeded") }
+    return pgErr("54000", "PL/pgSQL loop iteration limit exceeded")
+}
+
+fn execCase(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, env: mut &RunEnv, s: &PStmt): Result[Flow, DbErr] {
+    let isOra = env.dialect.kind == PL_ORA
+    let hasSel = len(s.expr) > 0
+    var svNull = false
+    var svText = ""
+    if hasSel {
+        let sv = try evalExpr(st, txn, env, &s.expr, false)
+        svNull = lexdb_ops.isNull(&sv)
+        if !svNull { svText = lexdb_sql.text(&sv) }
+    }
+    for i in 0..len(s.conds) {
+        var matched = false
+        if !hasSel {
+            matched = try evalBool(st, txn, env, &s.conds[i], false)
+        } else if isOra || strings.indexOf(&s.conds[i], "\x00", 0) < 0 {
+            let wv = try evalExpr(st, txn, env, &s.conds[i], false)
+            matched = !svNull && !lexdb_ops.isNull(&wv) && svText == lexdb_sql.text(&wv)
+        } else {
+            for w in strings.split(&s.conds[i], "\x00") {
+                let wv = try evalExpr(st, txn, env, &w, false)
+                if !svNull && !lexdb_ops.isNull(&wv) && svText == lexdb_sql.text(&wv) { matched = true; break }
+            }
+        }
+        if matched { return execStmts(st, txn, env, &s.branches[i]) }
+    }
+    return if len(s.elseBody) > 0 { execStmts(st, txn, env, &s.elseBody) } else { Ok(noFlow()) }
+}
+
+fn stepProcLoop(fl: &Flow, label: &str, iters: mut &int, maxIters: int): int {
+    var clr = false
+    return stepLoop(fl.kind, &fl.label, label, iters, maxIters, 0, mut &clr)
+}
+
+fn execLoop(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, env: mut &RunEnv, s: &PStmt, cond: bool): Result[Flow, DbErr] {
+    var iters = 0
+    while !cond || (try evalBool(st, txn, env, &s.expr, false)) {
+        if iters >= 100000 { return Err(loopLimitErr(env.dialect.kind)) }
+        let fl = try execStmts(st, txn, env, &s.body)
+        let stp = stepProcLoop(&fl, &s.label, mut &iters, 0)
+        if stp == 1 { break }
+        if stp == 2 { return Ok(fl) }
+    }
+    return Ok(noFlow())
+}
+
+fn execForIntLoop(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, env: mut &RunEnv, s: &PStmt, slot: int, lo: int, hi: int, step: int): Result[Flow, DbErr] {
+    var cur = if s.reverse { hi } else { lo }
+    var iters = 0
+    while (if s.reverse { cur >= lo } else { cur <= hi }) {
+        if iters >= 100000 { return Err(loopLimitErr(env.dialect.kind)) }
+        env.vars[slot].val = Val.Int(cur)
+        let fl = try execStmts(st, txn, env, &s.body)
+        let stp = stepProcLoop(&fl, &s.label, mut &iters, 0)
+        if stp == 1 { break }
+        if stp == 2 { return Ok(fl) }
+        cur += if s.reverse { -step } else { step }
+    }
+    return Ok(noFlow())
+}
+
+fn execForInt(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, env: mut &RunEnv, s: &PStmt): Result[Flow, DbErr] {
+    let isOra = env.dialect.kind == PL_ORA
+    let lo = try evalInt(st, txn, env, &s.loExpr)
+    let hi = try evalInt(st, txn, env, &s.hiExpr)
+    let step = if !isOra && len(s.stepExpr) > 0 { try evalInt(st, txn, env, &s.stepExpr) } else { 1 }
+    if !isOra && step <= 0 { return Err(pgErr("22023", "BY value of FOR loop must be greater than zero")) }
+    let saved = len(env.vars)
+    append(mut &env.vars, VarSlot{name: s.target.clone(), val: Val.Int(lo), typ: lexdb_sql.oidType(if isOra { lexdb_sql.OID_INT8 } else { lexdb_sql.OID_INT4 }), hasType: true, isConst: isOra, notNull: false})
+    let res = execForIntLoop(st, txn, env, s, saved, lo, hi, step)
+    while len(env.vars) > saved { let _ = pop(mut &env.vars) }
+    return res
+}
+
+fn execForQueryRows(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, env: mut &RunEnv, s: &PStmt, isOra: bool, slot: int, cs: &[]str, ts: &[]TypeName, rows: &[][]Val): Result[Flow, DbErr] {
+    var iters = 0
+    for row in rows {
+        if !isOra {
+            env.recs[slot].cols = collections.copyOf(cs)
+            env.recs[slot].types = collections.copyOf(ts)
+        }
+        env.recs[slot].vals = collections.copyOf(&row)
+        env.recs[slot].isNull = false
+        let fl = try execStmts(st, txn, env, &s.body)
+        let stp = stepProcLoop(&fl, &s.label, mut &iters, 0)
+        if stp == 1 { break }
+        if stp == 2 { return Ok(fl) }
+    }
+    if !isOra { env.setVarVal(&"found", Val.Bool(iters > 0)) }
+    return Ok(noFlow())
+}
+
+fn execForQuery(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, env: mut &RunEnv, s: &PStmt): Result[Flow, DbErr] {
+    let isOra = env.dialect.kind == PL_ORA
+    let sub = try substSql(st, txn, env, &s.expr, false, false)
+    let resOpt = try runSql(&env.dialect, st, txn, &sub.sql, &sub.params, &sub.ptypes)
+    let res = match move(resOpt) {
+        Some(r) { r }
+        None { return Ok(noFlow()) }
+    }
+    var cs: []str = []
+    var ts: []TypeName = []
+    colsToNamesTypes(&res.cols, mut &cs, mut &ts)
+    let savedRecs = len(env.recs)
+    var slot = if isOra { -1 } else { env.findRec(&s.target) }
+    let pushed = slot < 0
+    if pushed {
+        append(mut &env.recs, RecSlot{name: s.target.clone(), cols: cs.clone(), types: ts.clone(), vals: [], isNull: true})
+        slot = savedRecs
+    }
+    let out = execForQueryRows(st, txn, env, s, isOra, slot, &cs, &ts, &res.rows)
+    if pushed { while len(env.recs) > savedRecs { let _ = pop(mut &env.recs) } }
+    return out
+}
+
+fn execReturn(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, env: mut &RunEnv, s: &PStmt): Result[Flow, DbErr] {
+    if env.dialect.kind == PL_ORA { return Ok(Flow{kind: FL_RETURN, label: "", retKind: RET_NULL, retVals: []}) }
+    let ex = strings.toLowerAscii(&(strings.trim(&s.expr)))
+    if len(ex) == 0 || ex == "null" { return Ok(Flow{kind: FL_RETURN, label: "", retKind: RET_NULL, retVals: []}) }
+    if ex == "new" || ex == "old" {
+        let ri = env.findRec(&ex)
+        if ri < 0 || env.recs[ri].isNull { return Err(pgErr("55000", &("record \"" + ex + "\" is not assigned yet"))) }
+        return Ok(Flow{kind: FL_RETURN, label: "", retKind: if ex == "new" { RET_NEW } else { RET_OLD }, retVals: collections.copyOf(&env.recs[ri].vals)})
+    }
+    let ri = env.findRec(&ex)
+    if ri >= 0 {
+        if env.recs[ri].isNull { return Ok(Flow{kind: FL_RETURN, label: "", retKind: RET_NULL, retVals: []}) }
+        return Ok(Flow{kind: FL_RETURN, label: "", retKind: RET_REC, retVals: collections.copyOf(&env.recs[ri].vals)})
+    }
+    let v = try evalExpr(st, txn, env, &s.expr, false)
+    if lexdb_ops.isNull(&v) { return Ok(Flow{kind: FL_RETURN, label: "", retKind: RET_NULL, retVals: []}) }
+    return Err(pgErr("42804", "RETURN cannot have a parameter in function returning trigger other than NEW, OLD, or NULL"))
+}
+
+fn execOraRaise(env: &RunEnv, s: &PStmt): Result[Flow, DbErr] {
+    if len(s.target) == 0 {
+        if len(env.curErrState) == 0 || env.curErrState == "00000" {
+            return Err(oraErr(6550, "RAISE without exception name outside exception handler"))
+        }
+        return Err(lexdb_base.err(&env.curErrState, &env.curErrMsg))
+    }
+    let ocode = oraPredefNum(&s.target)
+    if ocode > 0 { return Err(oraErr(ocode, &(oraStdText(ocode)))) }
+    let ei = env.findExc(&s.target)
+    if ei >= 0 {
+        let ex = &env.excs[ei]
+        if ex.code < 0 { return Err(oraErr(-ex.code, &("user-defined exception " + strings.toUpperAscii(&ex.name)))) }
+        return Err(lexdb_base.err(&("ORAX" + ex.name), "User-Defined Exception"))
+    }
+    return Err(oraErr(6510, &("PL/SQL: unhandled user-defined exception: " + s.target)))
+}
+
+fn execRaise(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, env: mut &RunEnv, s: &PStmt): Result[Flow, DbErr] {
+    if env.dialect.kind == PL_ORA { return execOraRaise(env, s) }
+    if s.target == "reraise" {
+        if len(env.curErrState) == 0 || env.curErrState == "00000" {
+            return Err(pgErr("0Z002", "RAISE without parameters cannot be used outside an exception handler"))
+        }
+        return Err(pgErr(&env.curErrState, &env.curErrMsg))
+    }
+    var vals: []Val = []
+    for a in s.args { append(mut &vals, try evalExpr(st, txn, env, &a, false)) }
+    var msg = if len(s.expr) > 0 { formatRaiseMsg(&s.expr, &vals) } else { "" }
+    var state = "P0001"
+    var detail = ""
+    var hint = ""
+    for i in 0..len(s.usingKeys) {
+        let k = &s.usingKeys[i]
+        let ustr = lexdb_sql.text(&(try evalExpr(st, txn, env, &s.usingVals[i], false)))
+        if k == "errcode" { state = if len(ustr) == 5 { strings.toUpperAscii(&ustr) } else { conditionToState(&ustr) } }
+        else if k == "message" { msg = ustr }
+        else if k == "detail" { detail = ustr }
+        else if k == "hint" { hint = ustr }
+    }
+    if s.level == "exception" {
+        if len(msg) == 0 { msg = state.clone() }
+        return Err(lexdb_base.errDetail(&state, &msg, &detail, &hint))
+    }
+    if lexdb_base.inWords("notice warning info log", &s.level) {
+        lexdb_exec.emitNotice(st, txn, if s.level == "warning" { "01000" } else { "00000" }, &msg, &detail)
+    }
+    return Ok(noFlow())
+}
+
+fn finishSqlRes(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, env: mut &RunEnv, s: &PStmt, resOpt: Option[lexdb_exec.Res]): Result[Flow, DbErr] {
+    let res = match move(resOpt) {
+        Some(r) { r }
+        None { return Ok(noFlow()) }
+    }
+    let n = if res.hasRows { len(res.rows) } else { tagRowCount(&res.tag) }
+    env.lastRowCount = n
+    env.sqlFound = n > 0
+    if env.dialect.kind != PL_ORA { env.setVarVal(&"found", Val.Bool(n > 0)) }
+    if len(s.intoTargets) > 0 { try assignInto(st, txn, env, &s.intoTargets, s.strict, &res) }
+    return Ok(noFlow())
+}
+
+fn execRaiseApp(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, env: mut &RunEnv, s: &PStmt): Result[Flow, DbErr] {
+    let code = try evalInt(st, txn, env, &s.expr)
+    let msg = plainText(&(try evalExpr(st, txn, env, &s.expr2, false)))
+    match checkRaiseAppCode(code) {
+        Some(e) { return Err(e) }
+        None { return Err(oraErr(-code, &msg)) }
+    }
+}
+
+fn execDynSql(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, env: mut &RunEnv, s: &PStmt): Result[Flow, DbErr] {
+    let sqlVal = try evalExpr(st, txn, env, &s.expr, false)
+    if lexdb_ops.isNull(&sqlVal) {
+        return Err(synErr(env.dialect.kind, "22004", "query string argument of EXECUTE is null", 6535, "statement string in EXECUTE IMMEDIATE is NULL"))
+    }
+    let sqlStr = lexdb_sql.text(&sqlVal)
+    var params: []Val = []
+    var ptypes: []int = []
+    for ue in s.usingExprs {
+        let v = try evalExpr(st, txn, env, &ue, false)
+        append(mut &ptypes, oidOfVal(&v))
+        append(mut &params, v)
+    }
+    return finishSqlRes(st, txn, env, s, try runSql(&env.dialect, st, txn, &sqlStr, &params, &ptypes))
+}
+
+fn execIf(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, env: mut &RunEnv, s: &PStmt): Result[Flow, DbErr] {
+    for i in 0..len(s.conds) {
+        if try evalBool(st, txn, env, &s.conds[i], false) {
+            return execStmts(st, txn, env, &s.branches[i])
+        }
+    }
+    return if len(s.elseBody) > 0 { execStmts(st, txn, env, &s.elseBody) } else { Ok(noFlow()) }
+}
+
+fn execPerform(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, env: mut &RunEnv, s: &PStmt): Result[Flow, DbErr] {
+    let sub = try substSql(st, txn, env, &("SELECT " + s.expr), false, false)
+    let resOpt = try runSql(&env.dialect, st, txn, &sub.sql, &sub.params, &sub.ptypes)
+    match move(resOpt) {
+        Some(res) {
+            env.lastRowCount = len(res.rows)
+            env.setVarVal(&"found", Val.Bool(len(res.rows) > 0))
+        }
+        None {}
+    }
+    return Ok(noFlow())
+}
+
+fn execStmt(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, env: mut &RunEnv, s: &PStmt): Result[Flow, DbErr] {
+    match s.kind {
+        ST_BLOCK { return execBlock(st, txn, env, s) }
+        ST_ASSIGN {
+            let v = try evalExpr(st, txn, env, &s.expr, false)
+            try assignTarget(st, txn, env, &s.target, v)
+        }
+        ST_IF { return execIf(st, txn, env, s) }
+        ST_CASE { return execCase(st, txn, env, s) }
+        ST_LOOP { return execLoop(st, txn, env, s, false) }
+        ST_WHILE { return execLoop(st, txn, env, s, true) }
+        ST_FOR_INT { return execForInt(st, txn, env, s) }
+        ST_FOR_QUERY { return execForQuery(st, txn, env, s) }
+        ST_EXIT {
+            if len(s.expr) == 0 || (try evalBool(st, txn, env, &s.expr, false)) {
+                return Ok(Flow{kind: if s.isCont { FL_CONTINUE } else { FL_EXIT }, label: s.label.clone(), retKind: RET_NULL, retVals: []})
+            }
+        }
+        ST_RETURN { return execReturn(st, txn, env, s) }
+        ST_RAISE { return execRaise(st, txn, env, s) }
+        ST_RAISE_APP { return execRaiseApp(st, txn, env, s) }
+        ST_PERFORM { return execPerform(st, txn, env, s) }
+        ST_DIAG { if s.expr == "row_count" { try assignTarget(st, txn, env, &s.target, Val.Int(env.lastRowCount)) } }
+        ST_EXEC { return execDynSql(st, txn, env, s) }
+        ST_SQL {
+            let sub = try substSql(st, txn, env, &s.expr, false, false)
+            return finishSqlRes(st, txn, env, s, try runSql(&env.dialect, st, txn, &sub.sql, &sub.params, &sub.ptypes))
+        }
+        else {}
+    }
+    return Ok(noFlow())
+}

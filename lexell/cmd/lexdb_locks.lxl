@@ -77,8 +77,51 @@ pub fn (l: &Locks) lockAs(me: int, lk: &str, mode: int, wait: int, keep: bool, a
     return l.lockAsUntilSess(me, 0, lk, mode, wait, keep, 0, added)
 }
 
-pub fn (l: &Locks) lockAsUntil(me: int, lk: &str, mode: int, wait: int, keep: bool, deadlineNs: int, added: mut &bool): Result[int, lexdb_base.DbErr] {
-    return l.lockAsUntilSess(me, 0, lk, mode, wait, keep, deadlineNs, added)
+fn errCancelled(): lexdb_base.DbErr {
+    return lexdb_base.err("57014", "canceling statement due to user request")
+}
+
+fn (l: &Locks) dropWaiter(me: int, lk: &str) {
+    var dropped: []LockWait = []
+    l.sh.with(fn(s: mut &LockState) {
+        if s.waitFor.size() > 0 { let gone = s.waitFor.remove(&me) }
+        if s.waitByKey.size() > 0 && s.waitByKey.has(lk) {
+            var empty = false
+            {
+                let ws = s.waitByKey.atMut(lk)
+                var i = 0
+                while i < len(ws) {
+                    if ws[i].id == me { append(mut &dropped, collections.swapRemove(ws, i)) } else { i += 1 }
+                }
+                empty = len(ws) == 0
+            }
+            if empty { let rm = s.waitByKey.remove(lk) }
+        }
+    })
+}
+
+fn (l: &Locks) waitLock(me: int, sb: int, lk: &str, f: task.Future[Unit], deadlineNs: int, leftMs: int): Result[int, lexdb_base.DbErr] {
+    if deadlineNs > 0 {
+        match f.waitFor(leftMs) {
+            Ok(_) {}
+            Err(c) {
+                l.dropWaiter(me, lk)
+                if sb != 0 && lexdb_base.isCancelled(sb) { return Err(errCancelled()) }
+                if c.eq(&task.Cancelled.Timeout) { return Ok(LOCK_TIMED_OUT) }
+                return Err(lexdb_base.err("57014", "canceling statement: its session has ended"))
+            }
+        }
+    } else {
+        match f.wait() {
+            Ok(_) {}
+            Err(_) {
+                if sb != 0 && lexdb_base.isCancelled(sb) { return Err(errCancelled()) }
+                return Err(lexdb_base.err(lexdb_base.S_INTERNAL, "lock: the waker has gone"))
+            }
+        }
+    }
+    if sb != 0 && lexdb_base.isCancelled(sb) { return Err(errCancelled()) }
+    return Ok(-1)
 }
 
 // lockAs with session id (for cancel wakeups) and optional monotonic nanosecond deadline (0: no deadline).
@@ -87,9 +130,7 @@ pub fn (l: &Locks) lockAsUntilSess(me: int, sess: int, lk: &str, mode: int, wait
     let sb = lexdb_base.sidBits(sess)
     var waited = false
     while true {
-        if sb != 0 && lexdb_base.isCancelled(sb) {
-            return Err(lexdb_base.err("57014", "canceling statement due to user request"))
-        }
+        if sb != 0 && lexdb_base.isCancelled(sb) { return Err(errCancelled()) }
         var out = -1
         var bad: []lexdb_base.DbErr = []
         var fut: []task.Future[Unit] = []
@@ -141,86 +182,24 @@ pub fn (l: &Locks) lockAsUntilSess(me: int, sess: int, lk: &str, mode: int, wait
                 out = if waited { LOCKED_AFTER_WAIT } else { LOCKED }
                 return
             }
-            if wait == 1 {
-                append(mut &bad, lexdb_base.err("55P03", "could not obtain lock on row"))
-                return
-            }
-            if wait == 2 {
-                out = LOCK_SKIPPED
-                return
-            }
-            if s.cycle(me, &others) {
-                append(mut &bad, lexdb_base.err("40P01", "deadlock detected"))
-                return
-            }
-            if sb != 0 && lexdb_base.isCancelled(sb) {
-                append(mut &bad, lexdb_base.err("57014", "canceling statement due to user request"))
-                return
-            }
+            if wait == 1 { append(mut &bad, lexdb_base.err("55P03", "could not obtain lock on row")); return }
+            if wait == 2 { out = LOCK_SKIPPED; return }
+            if s.cycle(me, &others) { append(mut &bad, lexdb_base.err("40P01", "deadlock detected")); return }
+            if sb != 0 && lexdb_base.isCancelled(sb) { append(mut &bad, errCancelled()); return }
             if deadlineNs > 0 {
                 leftMs = (deadlineNs - time.monotonicNs() + 999999) / 1000000
-                if leftMs <= 0 {
-                    out = LOCK_TIMED_OUT
-                    return
-                }
+                if leftMs <= 0 { out = LOCK_TIMED_OUT; return }
             }
             let task.Handoff{promise: p, future: f} = task.promise[Unit]()
             let lw = LockWait{key: lk.toStr(), id: me, sess: sb, p: p}
-            if s.waitByKey.has(lk) {
-                append(mut &s.waitByKey.atMut(lk), lw)
-            } else {
-                s.waitByKey.put(lk.toStr(), [lw])
-            }
+            if s.waitByKey.has(lk) { append(mut &s.waitByKey.atMut(lk), lw) } else { s.waitByKey.put(lk.toStr(), [lw]) }
             s.waitFor.put(me, lk.toStr())
             append(mut &fut, f)
         })
         if len(bad) > 0 { return Err(bad[0].clone()) }
         if out >= 0 { return Ok(out) }
-        if deadlineNs > 0 {
-            match pop(mut &fut).waitFor(leftMs) {
-                Ok(_) {}
-                Err(c) {
-                    var dropped: []LockWait = []
-                    l.sh.with(fn(s: mut &LockState) {
-                        if s.waitFor.size() > 0 { let gone = s.waitFor.remove(&me) }
-                        if s.waitByKey.size() > 0 && s.waitByKey.has(lk) {
-                            var empty = false
-                            {
-                                let ws = s.waitByKey.atMut(lk)
-                                var i = 0
-                                while i < len(ws) {
-                                    if ws[i].id == me {
-                                        append(mut &dropped, collections.swapRemove(ws, i))
-                                    } else {
-                                        i += 1
-                                    }
-                                }
-                                empty = len(ws) == 0
-                            }
-                            if empty { let rm = s.waitByKey.remove(lk) }
-                        }
-                    })
-                    if sb != 0 && lexdb_base.isCancelled(sb) {
-                        return Err(lexdb_base.err("57014", "canceling statement due to user request"))
-                    }
-                    if c.eq(&task.Cancelled.Timeout) { return Ok(LOCK_TIMED_OUT) }
-                    return Err(lexdb_base.err("57014", "canceling statement: its session has ended"))
-                }
-            }
-        } else {
-            match pop(mut &fut).wait() {
-                Ok(_) {}
-                Err(_) {
-                    if sb != 0 && lexdb_base.isCancelled(sb) {
-                        return Err(lexdb_base.err("57014", "canceling statement due to user request"))
-                    }
-                    return Err(lexdb_base.err(lexdb_base.S_INTERNAL, "lock: the waker has gone"))
-                }
-            }
-        }
-        if sb != 0 && lexdb_base.isCancelled(sb) {
-            return Err(lexdb_base.err("57014", "canceling statement due to user request"))
-        }
+        let wr = try l.waitLock(me, sb, lk, pop(mut &fut), deadlineNs, leftMs)
+        if wr >= 0 { return Ok(wr) }
         waited = true
     }
     return Ok(LOCKED)

@@ -192,6 +192,64 @@ fn keyOf(rows: &[]WinRow, kc: mut &KeyCol, part: bool, desc: bool, nf: bool, key
     return lexdb_sort.skOfValsRef(&kc.vals, desc, nf, key)
 }
 
+fn partEnd(srt: &Sorted, lo: int, n: int): int {
+    var hi = lo + 1
+    while hi < n && !srt.partBreak[hi] { hi += 1 }
+    return hi
+}
+
+fn buildBreaks(keys: &[]lexdb_sort.SKey, np: int, idx: &[]int, n: int, partBreak: mut &[]bool, peerBreak: mut &[]bool) {
+    let nk = len(keys)
+    for p in 1..n {
+        if lexdb_sort.skCmp(keys, 0, np, idx[p - 1], idx[p]) != 0 {
+            partBreak[p] = true
+            peerBreak[p] = true
+        } else if lexdb_sort.skCmp(keys, np, nk, idx[p - 1], idx[p]) != 0 { peerBreak[p] = true }
+    }
+}
+
+fn buildPeerGroups(pbk: &[]bool, lo: int, m: int, grp: mut &[]int, gStart: mut &[]int, gEnd: mut &[]int) {
+    for k in 0..m {
+        if k == 0 || pbk[lo + k] {
+            if k > 0 { append(gEnd, k) }
+            append(gStart, k)
+        }
+        append(grp, len(gStart) - 1)
+    }
+    append(gEnd, m)
+}
+
+fn rangeKeyVal(rows: &[]WinRow, okey: &KeyCol, r: int): Val {
+    if okey.slot >= 0 {
+        let row = &rows[r].row
+        if okey.slot < len(row) { return row[okey.slot].clone() }
+        return Val.Null
+    }
+    if r < len(okey.vals) { return okey.vals[r].clone() }
+    return Val.Null
+}
+
+fn ntileBucket(k: int, n: int, nb: int): int {
+    // n rows in nb buckets: the first n % nb one row bigger
+    let size = n / nb
+    let extra = n % nb
+    if size <= 0 { return k + 1 }
+    let big = (size + 1) * extra
+    return if k < big { k / (size + 1) + 1 } else { extra + (k - big) / size + 1 }
+}
+
+fn isSimplePosFrame(w: &WinPlan): bool {
+    return w.start == lexdb_sql.B_UNBOUNDED_PRECEDING && w.exclude == lexdb_sql.EX_NONE &&
+           (w.end == lexdb_sql.B_CURRENT || w.end == lexdb_sql.B_UNBOUNDED_FOLLOWING)
+}
+
+fn exprColSlot(x: &Expr, slotOf: &fn(&str, int): int): int {
+    match x {
+        Expr.Col(name, sl) { return slotOf(&name, sl) }
+        else { return -1 }
+    }
+}
+
 // The rows in the order of w's partitions (cols[0..np]) then its order
 // (the rest), ties in the rows' order; false (nothing made, every column's
 // values made) if an order key is of mixed kinds, for the row path's sort.
@@ -212,13 +270,7 @@ pub fn sortRows(rows: &[]WinRow, cols: mut &[]KeyCol, np: int, w: &WinPlan, out:
     let idx = lexdb_sort.skSort(mut &keys, n)
     var partBreak: []bool = array(n, false)
     var peerBreak: []bool = array(n, false)
-    let nk = len(keys)
-    for p in 1..n {
-        if lexdb_sort.skCmp(&keys, 0, np, idx[p - 1], idx[p]) != 0 {
-            partBreak[p] = true
-            peerBreak[p] = true
-        } else if lexdb_sort.skCmp(&keys, np, nk, idx[p - 1], idx[p]) != 0 { peerBreak[p] = true }
-    }
+    buildBreaks(&keys, np, &idx, n, mut &partBreak, mut &peerBreak)
     out = Sorted{idx: idx, partBreak: partBreak, peerBreak: peerBreak}
     return true
 }
@@ -327,12 +379,10 @@ pub fn values(rows: &[]WinRow, w: &WinPlan, args: &[]ArgSrc, srt: &Sorted, okey:
     // first_value, last_value and nth_value: the frame from the partition's start to the
     // current row (or its peers) or to its end, none excluded, is a position; any other
     // frame is found row by row
-    let simple = w.start == lexdb_sql.B_UNBOUNDED_PRECEDING && w.exclude == lexdb_sql.EX_NONE &&
-                 (w.end == lexdb_sql.B_CURRENT || w.end == lexdb_sql.B_UNBOUNDED_FOLLOWING)
+    let simple = isSimplePosFrame(w)
     var lo = 0
     while lo < n {
-        var hi = lo + 1
-        while hi < n && !srt.partBreak[hi] { hi += 1 }
+        let hi = partEnd(srt, lo, n)
         if f <= F_CUME_DIST { ranks(f, srt, lo, hi, col) }
         else if f >= F_FIRST && !simple { try byFrame(f, rows, w, args, srt, okey, so, eo, &ki, lo, hi, ev, col) }
         else { try byArgs(f, rows, w, args, srt, &cached, &ki, lo, hi, ev, col) }
@@ -372,9 +422,65 @@ fn ranks(f: int, srt: &Sorted, lo: int, hi: int, col: mut &[]Val) {
     }
 }
 
+fn readIntArg(rows: &[]WinRow, args: &[]ArgSrc, ai: int, r: int, ki: &KInt, ev: &fn(int, int): Result[Val, DbErr]): Result[Option[int], DbErr] {
+    if ki.kind == KI_NULL { return Ok(None) }
+    if ki.kind == KI_INT { return Ok(Some(ki.v)) }
+    let v = try getArg(rows, &args[ai], ai, r, ev)
+    if lexdb_ops.isNull(&v) { return Ok(None) }
+    return Ok(Some(try toInt(v)))
+}
+
+fn checkNth(nth: int, nulls: int): Result[Unit, DbErr] {
+    if nth <= 0 {
+        if nulls == NULLS_ORA { return Err(e("ORA01428", &("Argument " + nth.toStr() + " is out of range."))) }
+        return Err(e("22016", "argument of nth_value must be greater than zero"))
+    }
+    return Ok(Unit{})
+}
+
+fn byNtile(rows: &[]WinRow, args: &[]ArgSrc, srt: &Sorted, ki: &KInt, lo: int, hi: int,
+           ev: &fn(int, int): Result[Val, DbErr], col: mut &[]Val): Result[Unit, DbErr] {
+    let n = hi - lo
+    let idx = &srt.idx
+    for k in 0..n {
+        let r = idx[lo + k]
+        let nbOpt = try readIntArg(rows, args, 0, r, ki, ev)
+        if nbOpt.isNone() { continue }
+        let nb = nbOpt.unwrap()
+        if nb <= 0 { return Err(e("22014", "argument of ntile must be greater than zero")) }
+        col[r] = Val.Int(ntileBucket(k, n, nb))
+    }
+    return Ok(Unit{})
+}
+
+fn byLagLead(f: int, rows: &[]WinRow, args: &[]ArgSrc, srt: &Sorted, cached: &[]Val, ki: &KInt, lo: int, hi: int,
+             ev: &fn(int, int): Result[Val, DbErr], col: mut &[]Val): Result[Unit, DbErr] {
+    let n = hi - lo
+    let idx = &srt.idx
+    for k in 0..n {
+        let r = idx[lo + k]
+        var off = 1
+        if len(args) > 1 {
+            let ov = try readIntArg(rows, args, 1, r, ki, ev)
+            if ov.isNone() { continue }
+            off = ov.unwrap()
+        }
+        let at = if f == F_LAG { k - off } else { k + off }
+        if at >= 0 && at < n {
+            let src = idx[lo + at]
+            col[r] = if len(cached) > 0 { cached[src].clone() } else { try getArg(rows, &args[0], 0, src, ev) }
+        } else if len(args) > 2 {
+            col[r] = try getArg(rows, &args[2], 2, r, ev)
+        }
+    }
+    return Ok(Unit{})
+}
+
 // One partition's ntile, lag, lead, first_value, last_value or nth_value.
 fn byArgs(f: int, rows: &[]WinRow, w: &WinPlan, args: &[]ArgSrc, srt: &Sorted, cached: &[]Val, ki: &KInt, lo: int, hi: int,
           ev: &fn(int, int): Result[Val, DbErr], col: mut &[]Val): Result[Unit, DbErr] {
+    if f == F_NTILE { return byNtile(rows, args, srt, ki, lo, hi, ev, col) }
+    if f == F_LAG || f == F_LEAD { return byLagLead(f, rows, args, srt, cached, ki, lo, hi, ev, col) }
     let n = hi - lo
     let idx = &srt.idx
     let pbk = &srt.peerBreak
@@ -384,64 +490,16 @@ fn byArgs(f: int, rows: &[]WinRow, w: &WinPlan, args: &[]ArgSrc, srt: &Sorted, c
     var ge = 0
     for k in 0..n {
         let r = idx[lo + k]
-        if f == F_NTILE {
-            var nb = ki.v
-            if ki.kind == KI_NULL { continue }
-            if ki.kind == KI_NONE {
-                let bv = try getArg(rows, &args[0], 0, r, ev)
-                if lexdb_ops.isNull(&bv) { continue }
-                nb = try toInt(bv)
-            }
-            if nb <= 0 { return Err(e("22014", "argument of ntile must be greater than zero")) }
-            // n rows in nb buckets: the first n % nb one row bigger
-            let size = n / nb
-            let extra = n % nb
-            var bucket = k + 1
-            if size > 0 {
-                bucket = if k < (size + 1) * extra { k / (size + 1) + 1 } else { extra + (k - (size + 1) * extra) / size + 1 }
-            }
-            col[r] = Val.Int(bucket)
-            continue
-        }
-        if f == F_LAG || f == F_LEAD {
-            var off = 1
-            if len(args) > 1 {
-                if ki.kind == KI_NULL { continue }
-                if ki.kind == KI_INT { off = ki.v } else {
-                    let ov = try getArg(rows, &args[1], 1, r, ev)
-                    if lexdb_ops.isNull(&ov) { continue }
-                    off = try toInt(ov)
-                }
-            }
-            let at = if f == F_LAG { k - off } else { k + off }
-            if at >= 0 && at < n {
-                if len(cached) > 0 { col[r] = cached[idx[lo + at]].clone() }
-                else { col[r] = try getArg(rows, &args[0], 0, idx[lo + at], ev) }
-            } else if len(args) > 2 {
-                col[r] = try getArg(rows, &args[2], 2, r, ev)
-            }
-            continue
-        }
-        // over the frame: its first row is the partition's; its last, the
-        // partition's, the row's (ROWS) or its peers' (found where a group starts)
-        if !whole && !byRow && (k == 0 || pbk[lo + k]) {
-            ge = k + 1
-            while ge < n && !pbk[lo + ge] { ge += 1 }
-        }
+        if !whole && !byRow && (k == 0 || pbk[lo + k]) { ge = peerEnd(pbk, lo, hi, k) }
         var nth = 1
         if f == F_NTH {
-            if ki.kind == KI_NULL { continue }
-            if ki.kind == KI_INT { nth = ki.v } else {
-                let nv = try getArg(rows, &args[1], 1, r, ev)
-                if lexdb_ops.isNull(&nv) { continue }
-                nth = try toInt(nv)
-            }
-            if nth <= 0 { return Err(e("22016", "argument of nth_value must be greater than zero")) }
+            let nv = try readIntArg(rows, args, 1, r, ki, ev)
+            if nv.isNone() { continue }
+            nth = nv.unwrap()
+            try checkNth(nth, w.nulls)
         }
-        var b = n - 1
-        if !whole { b = if byRow { k } else { ge - 1 } }
-        var at = -1
-        if f == F_LAST { at = b } else if nth - 1 <= b { at = nth - 1 }
+        let b = if whole { n - 1 } else if byRow { k } else { ge - 1 }
+        let at = if f == F_LAST { b } else if nth - 1 <= b { nth - 1 } else { -1 }
         if at >= 0 { col[r] = try getArg(rows, &args[0], 0, idx[lo + at], ev) }
     }
     return Ok(Unit{})
@@ -509,12 +567,7 @@ fn startFrames(w: &WinPlan, srt: &Sorted, rows: &[]WinRow, okey: &KeyCol, lo: in
     var tag = -1
     fc.homog = true
     for k in 0..n {
-        let r = srt.idx[lo + k]
-        var v = Val.Null
-        if okey.slot >= 0 {
-            let row = &rows[r].row
-            if okey.slot < len(row) { v = row[okey.slot].clone() }
-        } else if r < len(okey.vals) { v = okey.vals[r].clone() }
+        let v = rangeKeyVal(rows, okey, srt.idx[lo + k])
         if !lexdb_ops.isNull(&v) {
             let t = kindTag(&v)
             if t == 0 || (tag >= 0 && t != tag) { fc.homog = false }
@@ -577,16 +630,7 @@ fn nextFrame(w: &WinPlan, fc: mut &FrameCtx, srt: &Sorted, lo: int, k: int, a: m
     var x = 0
     var y = n - 1
     if w.mode == lexdb_sql.FR_GROUPS {
-        let g = fc.gi
-        let ng = len(fc.gStart)
-        let sn = fc.soI
-        let en = fc.eoI
-        if w.start == lexdb_sql.B_PRECEDING { x = if g - sn < 0 { 0 } else { fc.gStart[g - sn] } }
-        else if w.start == lexdb_sql.B_CURRENT { x = fc.gs }
-        else if w.start == lexdb_sql.B_FOLLOWING { x = if g + sn >= ng { n } else { fc.gStart[g + sn] } }
-        if w.end == lexdb_sql.B_PRECEDING { y = if g - en < 0 { -1 } else { (if g - en + 1 < ng { fc.gStart[g - en + 1] } else { n }) - 1 } }
-        else if w.end == lexdb_sql.B_CURRENT { y = fc.ge - 1 }
-        else if w.end == lexdb_sql.B_FOLLOWING { y = if g + en >= ng { n - 1 } else { (if g + en + 1 < ng { fc.gStart[g + en + 1] } else { n }) - 1 } }
+        groupBounds(w, fc.gi, fc.gs, fc.ge, &fc.gStart, len(fc.gStart), n, fc.soI, fc.eoI, mut &x, mut &y)
     } else {
         // RANGE: by the one ORDER BY value; a NULL one's frame is its peers
         if w.start == lexdb_sql.B_CURRENT { x = fc.gs }
@@ -689,13 +733,10 @@ fn byFrame(f: int, rows: &[]WinRow, w: &WinPlan, args: &[]ArgSrc, srt: &Sorted, 
         try nextFrame(w, mut &fc, srt, lo, k, mut &a, mut &b)
         var nth = 1
         if f == F_NTH {
-            if ki.kind == KI_NULL { continue }
-            if ki.kind == KI_INT { nth = ki.v } else {
-                let nv = try getArg(rows, &args[1], 1, r, ev)
-                if lexdb_ops.isNull(&nv) { continue }
-                nth = try toInt(nv)
-            }
-            if nth <= 0 { return Err(e("22016", "argument of nth_value must be greater than zero")) }
+            let nv = try readIntArg(rows, args, 1, r, ki, ev)
+            if nv.isNone() { continue }
+            nth = nv.unwrap()
+            try checkNth(nth, w.nulls)
         }
         exclOf(w.exclude, k, fc.gs, fc.ge, mut &x1, mut &y1, mut &x2, mut &y2)
         let at = if f == F_LAST { lastIn(a, b, x1, y1, x2, y2) } else { nthIn(a, b, nth, x1, y1, x2, y2) }
@@ -1002,19 +1043,25 @@ fn reString(rows: &[]WinRow, args: &[]ArgSrc, srt: &Sorted, lo: int, a: int, b: 
     return Ok(if cnt == 0 { Val.Null } else { Val.Text(out) })
 }
 
+fn reEvalFrame(rows: &[]WinRow, sp: &AggSpec, args: &[]ArgSrc, srt: &Sorted, lo: int, a: int, b: int, x1: int, y1: int, x2: int, y2: int,
+               ev: &fn(int, int): Result[Val, DbErr], cs: mut &Cells, acc: mut &lexdb_agg.Acc): Result[Val, DbErr] {
+    if sp.op == lexdb_agg.OP_STRING { return reString(rows, args, srt, lo, a, b, x1, y1, x2, y2, ev, cs) }
+    try reAdd(rows, sp, args, srt, lo, a, b, x1, y1, x2, y2, ev, cs, acc)
+    return lexdb_agg.finish(sp, acc)
+}
+
 // Aggregate call w's value for each of the rows (see values).
-fn aggValues(rows: &[]WinRow, w: &WinPlan, args: &[]ArgSrc, srt: &Sorted, okey: &KeyCol, so: &Val, eo: &Val,
-             ev: &fn(int, int): Result[Val, DbErr], col: mut &[]Val): Result[Unit, DbErr] {
-    let n = len(rows)
-    let sp = &w.spec
+fn makeExprArgs(n: int): []ArgSrc {
+    var out: []ArgSrc = []
+    for i in 0..n { append(mut &out, ArgSrc{kind: AK_EXPR, slot: -1, konst: Val.Null}) }
+    return out
+}
+
+fn newCells(sp: &AggSpec, n: int, direct: bool, slot: int): Cells {
     let hasF = sp.filter.isSome()
     let star = sp.star
     let isStr = lexdb_agg.hasSep(sp)
-    // an argument that is a column of the rows is read from them (it has no
-    // error to give, nor a place in the row path's order)
-    var direct = !star && !hasF && !isStr && args[0].kind == AK_COL
-    if direct { for r in 0..n { if args[0].slot >= len(rows[r].row) { direct = false } } }
-    var cs = Cells{star: star, direct: direct, slot: if direct { args[0].slot } else { -1 }, hasF: hasF, fi: len(sp.args), isStr: isStr, vals: [],
+    var cs = Cells{star: star, direct: direct, slot: if direct { slot } else { -1 }, hasF: hasF, fi: len(sp.args), isStr: isStr, vals: [],
                    skip: [], seps: [], evald: []}
     if !direct && !(star && !hasF) {
         cs.vals = array(n, Val.Null)
@@ -1022,6 +1069,19 @@ fn aggValues(rows: &[]WinRow, w: &WinPlan, args: &[]ArgSrc, srt: &Sorted, okey: 
         if hasF { cs.skip = array(n, false) }
         if isStr { cs.seps = array(n, Val.Null) }
     }
+    return cs
+}
+
+fn aggValues(rows: &[]WinRow, w: &WinPlan, args: &[]ArgSrc, srt: &Sorted, okey: &KeyCol, so: &Val, eo: &Val,
+             ev: &fn(int, int): Result[Val, DbErr], col: mut &[]Val): Result[Unit, DbErr] {
+    let n = len(rows)
+    let sp = &w.spec
+    let hasF = sp.filter.isSome()
+    let star = sp.star
+    let isStr = lexdb_agg.hasSep(sp)
+    var direct = !star && !hasF && !isStr && args[0].kind == AK_COL
+    if direct { for r in 0..n { if args[0].slot >= len(rows[r].row) { direct = false } } }
+    var cs = newCells(sp, n, direct, if direct { args[0].slot } else { -1 })
     let hasEx = w.exclude != lexdb_sql.EX_NONE
     let growing = w.start == lexdb_sql.B_UNBOUNDED_PRECEDING && !hasEx
     var acc = lexdb_agg.newAcc()
@@ -1030,8 +1090,7 @@ fn aggValues(rows: &[]WinRow, w: &WinPlan, args: &[]ArgSrc, srt: &Sorted, okey: 
     var fc = newFrameCtx()
     var lo = 0
     while lo < n {
-        var hi = lo + 1
-        while hi < n && !srt.partBreak[hi] { hi += 1 }
+        let hi = partEnd(srt, lo, n)
         startFrames(w, srt, rows, okey, lo, hi, so, eo, mut &fc)
         if star && !hasF { try starPart(w, srt, mut &fc, lo, hi, col) }
         else if hasEx { try exclPart(rows, w, args, srt, mut &fc, lo, hi, ev, mut &cs, mut &acc, col) }
@@ -1091,6 +1150,39 @@ fn growPart(rows: &[]WinRow, w: &WinPlan, args: &[]ArgSrc, srt: &Sorted, fc: mut
     return Ok(Unit{})
 }
 
+fn buildIntPrefix(rows: &[]WinRow, srt: &Sorted, lo: int, n: int, cs: &Cells, op: int, pc: mut &[]int, pt: mut &[]int): bool {
+    let lim = (1 << 62) / n
+    pc = array(n + 1, 0)
+    pt = array(n + 1, 0)
+    for p in 0..n {
+        var c = 0
+        var t = 0
+        match valAt(rows, srt, lo, p, cs) {
+            Val.Null {}
+            Val.Int(i) {
+                if op != lexdb_agg.OP_COUNT && (i > lim || i < -lim) { return false }
+                c = 1
+                t = if op == lexdb_agg.OP_COUNT { 0 } else { i }
+            }
+            else {
+                if op != lexdb_agg.OP_COUNT { return false }
+                c = 1
+            }
+        }
+        pc[p + 1] = pc[p] + c
+        pt[p + 1] = pt[p] + t
+    }
+    return true
+}
+
+fn aggFinalInt(sp: &AggSpec, cnt: int, tot: int, acc: mut &lexdb_agg.Acc): Result[Val, DbErr] {
+    if sp.op == lexdb_agg.OP_COUNT { return Ok(Val.Int(cnt)) }
+    if sp.op == lexdb_agg.OP_SUM { return Ok(if cnt > 0 { Val.Int(tot) } else { Val.Null }) }
+    acc.n = cnt
+    acc.sum = if cnt > 0 { Val.Int(tot) } else { Val.Null }
+    return lexdb_agg.finish(sp, acc)
+}
+
 // EXCLUDE: prefix counts and totals (count(x), sum and avg of a column of
 // integers, none so large that a total could pass an integer), or the frames'
 // rows added again.
@@ -1099,38 +1191,10 @@ fn exclPart(rows: &[]WinRow, w: &WinPlan, args: &[]ArgSrc, srt: &Sorted, fc: mut
     let n = hi - lo
     let sp = &w.spec
     let op = sp.op
-    var pref = cs.direct && (op == lexdb_agg.OP_COUNT || op == lexdb_agg.OP_SUM || op == lexdb_agg.OP_AVG)
     var pc: []int = []
     var pt: []int = []
-    if pref {
-        let lim = (1 << 62) / n
-        pc = array(n + 1, 0)
-        pt = array(n + 1, 0)
-        for p in 0..n {
-            var c = 0
-            var t = 0
-            match valAt(rows, srt, lo, p, cs) {
-                Val.Null {}
-                Val.Int(i) {
-                    if op != lexdb_agg.OP_COUNT && (i > lim || i < -lim) {
-                        pref = false
-                        break
-                    }
-                    c = 1
-                    t = if op == lexdb_agg.OP_COUNT { 0 } else { i }
-                }
-                else {
-                    if op != lexdb_agg.OP_COUNT {
-                        pref = false
-                        break
-                    }
-                    c = 1
-                }
-            }
-            pc[p + 1] = pc[p] + c
-            pt[p + 1] = pt[p] + t
-        }
-    }
+    let pref = cs.direct && (op == lexdb_agg.OP_COUNT || op == lexdb_agg.OP_SUM || op == lexdb_agg.OP_AVG) &&
+               buildIntPrefix(rows, srt, lo, n, cs, op, mut &pc, mut &pt)
     var a = 0
     var b = 0
     var x1 = 0
@@ -1142,10 +1206,7 @@ fn exclPart(rows: &[]WinRow, w: &WinPlan, args: &[]ArgSrc, srt: &Sorted, fc: mut
         exclOf(w.exclude, k, fc.gs, fc.ge, mut &x1, mut &y1, mut &x2, mut &y2)
         let r = srt.idx[lo + k]
         if !pref {
-            if op == lexdb_agg.OP_STRING { col[r] = try reString(rows, args, srt, lo, a, b, x1, y1, x2, y2, ev, cs) } else {
-                try reAdd(rows, sp, args, srt, lo, a, b, x1, y1, x2, y2, ev, cs, acc)
-                col[r] = try lexdb_agg.finish(sp, acc)
-            }
+            col[r] = try reEvalFrame(rows, sp, args, srt, lo, a, b, x1, y1, x2, y2, ev, cs, acc)
             continue
         }
         var cnt = 0
@@ -1154,22 +1215,72 @@ fn exclPart(rows: &[]WinRow, w: &WinPlan, args: &[]ArgSrc, srt: &Sorted, fc: mut
             cnt = pc[b + 1] - pc[a]
             tot = pt[b + 1] - pt[a]
             for i in 0..2 {
-                let x = if i == 0 { x1 } else { x2 }
-                let y = if i == 0 { y1 } else { y2 }
-                let cx = if x > a { x } else { a }
-                let cy = if y < b { y } else { b }
+                let cx = max(if i == 0 { x1 } else { x2 }, a)
+                let cy = min(if i == 0 { y1 } else { y2 }, b)
                 if cy >= cx {
                     cnt -= pc[cy + 1] - pc[cx]
                     tot -= pt[cy + 1] - pt[cx]
                 }
             }
         }
-        if op == lexdb_agg.OP_COUNT { col[r] = Val.Int(cnt) }
-        else if op == lexdb_agg.OP_SUM { col[r] = if cnt > 0 { Val.Int(tot) } else { Val.Null } }
-        else {
-            acc.n = cnt
-            acc.sum = if cnt > 0 { Val.Int(tot) } else { Val.Null }
-            col[r] = try lexdb_agg.finish(sp, acc)
+        col[r] = try aggFinalInt(sp, cnt, tot, acc)
+    }
+    return Ok(Unit{})
+}
+
+fn slideLeave(rows: &[]WinRow, srt: &Sorted, lo: int, cs: &Cells, mode: int, s: mut &int, e: int, a: int,
+              cnt: mut &int, total: mut &int) {
+    while s < a {
+        if s < e {
+            match valAt(rows, srt, lo, s, cs) {
+                Val.Null {}
+                Val.Int(i) {
+                    cnt -= 1
+                    if mode == M_INT { total -= i }
+                }
+                else { cnt -= 1 }
+            }
+        }
+        s += 1
+    }
+}
+
+fn slideDeqPush(rows: &[]WinRow, sp: &AggSpec, srt: &Sorted, lo: int, cs: &Cells, dq: mut &[]int,
+                head: int, tail: mut &int, pos: int, vr: &Val, isMin: bool, exact: bool): Result[Unit, DbErr] {
+    while head < tail {
+        let c = try cmpAgg(sp, valAt(rows, srt, lo, dq[lo + tail - 1], cs), vr)
+        let beaten = if isMin { if exact { c >= 0 } else { c > 0 } } else { if exact { c <= 0 } else { c < 0 } }
+        if !beaten { break }
+        tail -= 1
+    }
+    dq[lo + tail] = pos
+    tail += 1
+    return Ok(Unit{})
+}
+
+fn slideEnter(rows: &[]WinRow, sp: &AggSpec, args: &[]ArgSrc, srt: &Sorted, lo: int, b: int, lim: int,
+              isMin: bool, exact: bool, ev: &fn(int, int): Result[Val, DbErr], cs: mut &Cells, dq: mut &[]int,
+              mode: mut &int, e: mut &int, cnt: mut &int, total: mut &int, head: int, tail: mut &int, tag: mut &int): Result[Unit, DbErr] {
+    while e <= b {
+        if !cs.direct { try cellEval(rows, args, srt, lo, e, ev, cs) }
+        let vr = valAt(rows, srt, lo, e, cs)
+        e += 1
+        if lexdb_ops.isNull(vr) { continue }
+        if mode == M_COUNT { cnt += 1 }
+        else if mode == M_INT {
+            match vr {
+                Val.Int(i) {
+                    if i > lim || i < -lim { mode = M_SLOW; return Ok(Unit{}) }
+                    cnt += 1
+                    total += i
+                }
+                else { mode = M_SLOW; return Ok(Unit{}) }
+            }
+        } else {
+            let t = kindTag(vr)
+            if t == 0 || (tag != 0 && t != tag) { mode = M_SLOW; return Ok(Unit{}) }
+            tag = t
+            try slideDeqPush(rows, sp, srt, lo, cs, dq, head, tail, e - 1, vr, isMin, exact)
         }
     }
     return Ok(Unit{})
@@ -1188,12 +1299,11 @@ fn slidePart(rows: &[]WinRow, w: &WinPlan, args: &[]ArgSrc, srt: &Sorted, fc: mu
     else if sp.op == lexdb_agg.OP_SUM || sp.op == lexdb_agg.OP_AVG { mode = M_INT }
     else if sp.op == lexdb_agg.OP_MIN || sp.op == lexdb_agg.OP_MAX { mode = M_DEQ }
     let isSum = sp.op == lexdb_agg.OP_SUM
-    // an integer in range of the totals: no sum of a frame's rows is past an int
     let lim = (1 << 62) / frameMax(w, fc.soI, fc.eoI, n)
     let isMin = sp.op == lexdb_agg.OP_MIN
     let exact = sp.kind == lexdb_sql.COLL_EXACT
-    var s = 0                       // the rows s..e are in the count and total
-    var e = 0                       // (the deque's: those after head)
+    var s = 0
+    var e = 0
     var total = 0
     var cnt = 0
     var head = 0
@@ -1207,91 +1317,25 @@ fn slidePart(rows: &[]WinRow, w: &WinPlan, args: &[]ArgSrc, srt: &Sorted, fc: mu
     for k in 0..n {
         try nextFrame(w, fc, srt, lo, k, mut &a, mut &b)
         if mode != M_SLOW {
-            // the rows before the frame leave
             if mode == M_DEQ {
                 while head < tail && dq[lo + head] < a { head += 1 }
             } else {
-                while s < a {
-                    if s < e {
-                        match valAt(rows, srt, lo, s, cs) {
-                            Val.Null {}
-                            Val.Int(i) {
-                                cnt -= 1
-                                if mode == M_INT { total -= i }
-                            }
-                            else { cnt -= 1 }
-                        }
-                    }
-                    s += 1
-                }
+                slideLeave(rows, srt, lo, cs, mode, mut &s, e, a, mut &cnt, mut &total)
             }
             if e < a { e = a }
-            // the rows that reach it enter
-            while e <= b {
-                if !cs.direct { try cellEval(rows, args, srt, lo, e, ev, cs) }
-                let vr = valAt(rows, srt, lo, e, cs)
-                e += 1
-                if lexdb_ops.isNull(vr) { continue }
-                if mode == M_COUNT { cnt += 1 }
-                else if mode == M_INT {
-                    match vr {
-                        Val.Int(i) {
-                            if i > lim || i < -lim {
-                                mode = M_SLOW
-                                break
-                            }
-                            cnt += 1
-                            total += i
-                        }
-                        else {
-                            mode = M_SLOW
-                            break
-                        }
-                    }
-                } else {
-                    let t = kindTag(vr)
-                    if t == 0 || (tag != 0 && t != tag) {
-                        mode = M_SLOW
-                        break
-                    }
-                    tag = t
-                    // the candidates keep their order: a new value takes the place of those it beats
-                    while head < tail {
-                        let c = try cmpAgg(sp, valAt(rows, srt, lo, dq[lo + tail - 1], cs), vr)
-                        let beaten = if isMin { if exact { c >= 0 } else { c > 0 } } else { if exact { c <= 0 } else { c < 0 } }
-                        if !beaten { break }
-                        tail -= 1
-                    }
-                    dq[lo + tail] = e - 1
-                    tail += 1
-                }
-            }
+            try slideEnter(rows, sp, args, srt, lo, b, lim, isMin, exact, ev, cs, dq, mut &mode, mut &e, mut &cnt, mut &total, head, mut &tail, mut &tag)
         }
-        // a count and a sum of integers are made as they are written
-        if mode == M_COUNT {
-            col[idx[lo + k]] = Val.Int(cnt)
-            continue
-        }
-        if mode == M_INT && isSum {
-            col[idx[lo + k]] = if cnt > 0 { Val.Int(total) } else { Val.Null }
+        if mode == M_COUNT || (mode == M_INT && isSum) {
+            col[idx[lo + k]] = try aggFinalInt(sp, cnt, total, acc)
             continue
         }
         if lastA == a && lastB == b {
             col[idx[lo + k]] = val.clone()
             continue
         }
-        if mode == M_INT {
-            acc.n = cnt
-            acc.sum = if cnt > 0 { Val.Int(total) } else { Val.Null }
-            val = try lexdb_agg.finish(sp, acc)
-        } else if mode == M_DEQ { val = if head < tail { valAt(rows, srt, lo, dq[lo + head], cs).clone() } else { Val.Null } }
-        else {
-            // the frame's rows added in order, as the row path
-            if sp.op == lexdb_agg.OP_STRING { val = try reString(rows, args, srt, lo, a, b, 1, 0, 1, 0, ev, cs) } else {
-                try reAdd(rows, sp, args, srt, lo, a, b, 1, 0, 1, 0, ev, cs, acc)
-                val = try lexdb_agg.finish(sp, acc)
-            }
-        }
+        if mode == M_INT { val = try aggFinalInt(sp, cnt, total, acc) }
+        else if mode == M_DEQ { val = if head < tail { valAt(rows, srt, lo, dq[lo + head], cs).clone() } else { Val.Null } }
+        else { val = try reEvalFrame(rows, sp, args, srt, lo, a, b, 1, 0, 1, 0, ev, cs, acc) }
         lastA = a
         lastB = b
         col[idx[lo + k]] = val.clone()
@@ -1340,33 +1384,30 @@ pub fn winSpecText(w: &WinPlan): str {
     return b
 }
 
+fn groupBounds(w: &WinPlan, g: int, gs: int, ge: int, gStart: &[]int, ng: int, n: int, sn: int, en: int,
+               a: mut &int, b: mut &int) {
+    if w.start == lexdb_sql.B_PRECEDING { a = if g - sn < 0 { 0 } else { gStart[g - sn] } }
+    else if w.start == lexdb_sql.B_CURRENT { a = gs }
+    else if w.start == lexdb_sql.B_FOLLOWING { a = if g + sn >= ng { n } else { gStart[g + sn] } }
+    if w.end == lexdb_sql.B_PRECEDING { b = if g - en < 0 { -1 } else { (if g - en + 1 < ng { gStart[g - en + 1] } else { n }) - 1 } }
+    else if w.end == lexdb_sql.B_CURRENT { b = ge - 1 }
+    else if w.end == lexdb_sql.B_FOLLOWING { b = if g + en >= ng { n - 1 } else { (if g + en + 1 < ng { gStart[g + en + 1] } else { n }) - 1 } }
+}
+
 // The frame's first and last positions in the partition (k the current
 // row's; may be empty: first > last).
 fn frameBounds(w: &WinPlan, k: int, n: int, grp: &[]int, gStart: &[]int, gEnd: &[]int, keyAt: &[]Val, so: &Val, eo: &Val,
                    first: mut &int, last: mut &int): Result[Unit, DbErr] {
     let g = grp[k]
-    // (an offset past any partition's rows is the same, and its sums stay in an int)
     let sn = min(offInt(so), 1 << 40)
     let en = min(offInt(eo), 1 << 40)
-    let ng = len(gStart)
     var a = 0
     var b = n - 1
     if w.mode == lexdb_sql.FR_ROWS {
-        if w.start == lexdb_sql.B_PRECEDING { a = k - sn }
-        else if w.start == lexdb_sql.B_CURRENT { a = k }
-        else if w.start == lexdb_sql.B_FOLLOWING { a = k + sn }
-        if w.end == lexdb_sql.B_PRECEDING { b = k - en }
-        else if w.end == lexdb_sql.B_CURRENT { b = k }
-        else if w.end == lexdb_sql.B_FOLLOWING { b = k + en }
+        frameOf(w, k, n, gStart[g], gEnd[g], sn, en, mut &a, mut &b)
     } else if w.mode == lexdb_sql.FR_GROUPS {
-        if w.start == lexdb_sql.B_PRECEDING { a = if g - sn < 0 { 0 } else { gStart[g - sn] } }
-        else if w.start == lexdb_sql.B_CURRENT { a = gStart[g] }
-        else if w.start == lexdb_sql.B_FOLLOWING { a = if g + sn >= ng { n } else { gStart[g + sn] } }
-        if w.end == lexdb_sql.B_PRECEDING { b = if g - en < 0 { -1 } else { gEnd[g - en] - 1 } }
-        else if w.end == lexdb_sql.B_CURRENT { b = gEnd[g] - 1 }
-        else if w.end == lexdb_sql.B_FOLLOWING { b = if g + en >= ng { n - 1 } else { gEnd[g + en] - 1 } }
+        groupBounds(w, g, gStart[g], gEnd[g], gStart, len(gStart), n, sn, en, mut &a, mut &b)
     } else {
-        // RANGE: by the one ORDER BY value; a NULL one's frame is its peers
         if w.start == lexdb_sql.B_CURRENT { a = gStart[g] }
         if w.end == lexdb_sql.B_CURRENT { b = gEnd[g] - 1 }
         let sOff = w.start == lexdb_sql.B_PRECEDING || w.start == lexdb_sql.B_FOLLOWING
@@ -1433,15 +1474,9 @@ fn excluded(w: &WinPlan, p: int, k: int, grp: &[]int): bool {
 // by row: the frame found for each row (frameBounds), its rows added or picked
 // one at a time, nothing kept from the row before.
 
-// Windows computed by the row path, for the tests.
-var rowRuns: int = 0
-
-pub fn rowRunCount(): int { return rowRuns }
-
 // The rows in the order of the partitions (the values vcols[0..np]) then the
-// window's order (the rest), peers in the rows' order; n rows. The old way
-// compares the encoded partition keys and winCmp's order values, for keys of
-// mixed kinds.
+// window's order (the rest), peers in the rows' order; n rows. Compares the
+// encoded partition keys and winCmp's order values, for keys of mixed kinds.
 pub fn sortVals(vcols: &[][]Val, np: int, n: int, w: &WinPlan, out: mut &Sorted) {
     let nob = len(w.order)
     var idx: []int = []
@@ -1466,12 +1501,7 @@ pub fn sortVals(vcols: &[][]Val, np: int, n: int, w: &WinPlan, out: mut &Sorted)
     }
     if typed {
         idx = lexdb_sort.skSort(mut &keys, n)
-        for p in 1..n {
-            if lexdb_sort.skCmp(&keys, 0, np, idx[p - 1], idx[p]) != 0 {
-                partBreak[p] = true
-                peerBreak[p] = true
-            } else if lexdb_sort.skCmp(&keys, np, np + nob, idx[p - 1], idx[p]) != 0 { peerBreak[p] = true }
-        }
+        buildBreaks(&keys, np, &idx, n, mut &partBreak, mut &peerBreak)
         out = Sorted{idx: idx, partBreak: partBreak, peerBreak: peerBreak}
         return
     }
@@ -1509,289 +1539,98 @@ pub fn sortVals(vcols: &[][]Val, np: int, n: int, w: &WinPlan, out: mut &Sorted)
     out = Sorted{idx: idx, partBreak: partBreak, peerBreak: peerBreak}
 }
 
-// A whole number argument.
-fn coerceInt(v: Val): Result[int, DbErr] {
-    let t = lexdb_sql.TypeName{kind: lexdb_sql.K_INT, oid: lexdb_sql.OID_INT8, prec: 0, scale: 0, len: 0}
-    return Ok(offInt(&(try lexdb_ops.coerce(v, &t))))
-}
-
-// What a row adds to an aggregate: the engine's accumulate over its hook (the
-// FILTER, the argument, string_agg's separator).
-fn accRow(sp: &AggSpec, acc: mut &lexdb_agg.Acc, ev: &fn(int, int): Result[Val, DbErr], r: int): Result[Unit, DbErr] {
-    if sp.filter.isSome() {
-        let f = try ev(len(sp.args), r)
-        if lexdb_ops.truth(&f) != Some(true) { return Ok(Unit{}) }
-    }
-    if sp.star {
-        acc.n += 1
-        return Ok(Unit{})
-    }
-    let v = try ev(0, r)
-    if !lexdb_agg.admit(sp, acc, &v) { return Ok(Unit{}) }
-    var more: []Val = []
-    if lexdb_agg.hasSep(sp) { append(mut &more, try ev(1, r)) }
-    return lexdb_agg.add(sp, acc, v, more)
-}
-
-// Call w's value for each of the rows in col, the row path's: ocol is the
-// first ORDER BY key's values (by row), ev as in values.
-pub fn rowValues(rows: &[]WinRow, w: &WinPlan, srt: &Sorted, ocol: &[]Val, so: &Val, eo: &Val, ev: &fn(int, int): Result[Val, DbErr],
-                 col: mut &[]Val): Result[Unit, DbErr] {
-    rowRuns += 1
-    let n = len(rows)
-    var lo = 0
-    while lo < n {
-        var hi = lo + 1
-        while hi < n && !srt.partBreak[hi] { hi += 1 }
-        try rowPart(w, &srt.idx, lo, hi, &srt.peerBreak, ocol, so, eo, ev, col)
-        lo = hi
-    }
-    return Ok(Unit{})
-}
-
-// One partition's values of call w: its rows idx[lo..hi], in its order.
-fn rowPart(w: &WinPlan, idx: &[]int, lo: int, hi: int, peerBreak: &[]bool, ocol: &[]Val, so: &Val, eo: &Val,
-           ev: &fn(int, int): Result[Val, DbErr], col: mut &[]Val): Result[Unit, DbErr] {
-    let n = hi - lo
-    // peer groups: rows equal in the window's ORDER BY
-    var grp: []int = []
-    var gStart: []int = []
-    var gEnd: []int = []
-    for k in 0..n {
-        if k == 0 || peerBreak[lo + k] {
-            if k > 0 { append(mut &gEnd, k) }
-            append(mut &gStart, k)
-        }
-        append(mut &grp, len(gStart) - 1)
-    }
-    append(mut &gEnd, n)
-    var keyAt: []Val = []
-    if w.mode == lexdb_sql.FR_RANGE && len(w.order) == 1 { for k in 0..n { append(mut &keyAt, ocol[idx[lo + k]].clone()) } }
-    let f = &w.fname
-    if f == "row_number" || f == "rank" || f == "dense_rank" || f == "percent_rank" || f == "cume_dist" {
-        for k in 0..n {
-            let g = grp[k]
-            var v = Val.Int(k + 1)
-            if f == "rank" { v = Val.Int(gStart[g] + 1) }
-            if f == "dense_rank" { v = Val.Int(g + 1) }
-            // double precision, as PostgreSQL's (9.94)
-            if f == "percent_rank" { v = Val.Float(if n <= 1 { 0.0f } else { float(gStart[g]) / float(n - 1) }) }
-            if f == "cume_dist" { v = Val.Float(float(gEnd[g]) / float(n)) }
-            col[idx[lo + k]] = v
-        }
-        return Ok(Unit{})
-    }
-    if f == "ntile" || f == "lag" || f == "lead" {
-        for k in 0..n {
-            let r = idx[lo + k]
-            if f == "ntile" {
-                let bv = try ev(0, r)
-                if lexdb_ops.isNull(&bv) { continue }
-                let nb = try coerceInt(bv)
-                if nb <= 0 { return Err(e("22014", "argument of ntile must be greater than zero")) }
-                // n rows in nb buckets: the first n % nb one row bigger
-                let size = n / nb
-                let extra = n % nb
-                var bucket = k + 1
-                if size > 0 {
-                    bucket = if k < (size + 1) * extra { k / (size + 1) + 1 } else { extra + (k - (size + 1) * extra) / size + 1 }
-                }
-                col[r] = Val.Int(bucket)
-                continue
-            }
-            var off = 1
-            if len(w.args) > 1 {
-                let ov = try ev(1, r)
-                if lexdb_ops.isNull(&ov) { continue }
-                off = try coerceInt(ov)
-            }
-            let at = if f == "lag" { k - off } else { k + off }
-            if at >= 0 && at < n { col[r] = try ev(0, idx[lo + at]) }
-            else if len(w.args) > 2 { col[r] = try ev(2, r) }
-        }
-        return Ok(Unit{})
-    }
-    // over the frame: an aggregate, first_value, last_value, nth_value
-    if w.agg && w.start == lexdb_sql.B_UNBOUNDED_PRECEDING && w.exclude == lexdb_sql.EX_NONE {
-        // the frame only grows: one accumulator, its value made again only when it does
-        var acc = lexdb_agg.newAcc()
-        var added = -1
-        var lastEnd = -(1 << 62)
-        var val = Val.Null
-        for k in 0..n {
-            var a = 0
-            var b = 0
-            try frameBounds(w, k, n, &grp, &gStart, &gEnd, &keyAt, so, eo, mut &a, mut &b)
-            while added < b {
-                added += 1
-                try accRow(&w.spec, mut &acc, ev, idx[lo + added])
-            }
-            if b != lastEnd {
-                val = try lexdb_agg.finish(&w.spec, &acc)
-                lastEnd = b
-            }
-            col[idx[lo + k]] = val.clone()
-        }
-        return Ok(Unit{})
-    }
-    for k in 0..n {
-        let r = idx[lo + k]
-        var a = 0
-        var b = 0
-        try frameBounds(w, k, n, &grp, &gStart, &gEnd, &keyAt, so, eo, mut &a, mut &b)
-        if w.agg {
-            var acc = lexdb_agg.newAcc()
-            for p in a..b + 1 {
-                if excluded(w, p, k, &grp) { continue }
-                try accRow(&w.spec, mut &acc, ev, idx[lo + p])
-            }
-            col[r] = try lexdb_agg.finish(&w.spec, &acc)
-            continue
-        }
-        var nth = 1
-        if f == "nth_value" {
-            let nv = try ev(1, r)
-            if lexdb_ops.isNull(&nv) { continue }
-            nth = try coerceInt(nv)
-            if nth <= 0 { return Err(e("22016", "argument of nth_value must be greater than zero")) }
-        }
-        // the frame's rows, those excluded left out
-        var at = -1
-        var seen = 0
-        if f == "last_value" {
-            var p = b
-            while p >= a {
-                if !excluded(w, p, k, &grp) {
-                    at = p
-                    break
-                }
-                p -= 1
-            }
-        } else {
-            for p in a..b + 1 {
-                if excluded(w, p, k, &grp) { continue }
-                seen += 1
-                if seen == nth {
-                    at = p
-                    break
-                }
-            }
-        }
-        if at >= 0 { col[r] = try ev(0, idx[lo + at]) }
-    }
-    return Ok(Unit{})
-}
-
-// Call w's values by the batches' columns (batch) or by the row path.
-pub fn compute(batch: bool, rows: &[]WinRow, w: &WinPlan, args: &[]ArgSrc, srt: &Sorted, okey: &KeyCol, so: &Val, eo: &Val,
+// Call w's values by the batches' columns.
+pub fn compute(rows: &[]WinRow, w: &WinPlan, args: &[]ArgSrc, srt: &Sorted, okey: &KeyCol, so: &Val, eo: &Val,
                ev: &fn(int, int): Result[Val, DbErr], col: mut &[]Val): Result[Unit, DbErr] {
     if w.nulls != NULLS_RESPECT { return nullsValues(rows, w, args, srt, okey, so, eo, ev, col) }
-    if batch { return values(rows, w, args, srt, okey, so, eo, ev, col) }
-    return rowValues(rows, w, srt, &okey.vals, so, eo, ev, col)
+    return values(rows, w, args, srt, okey, so, eo, ev, col)
 }
 
-// ---- A query's window calls, every one (exec's row engine and the
-// pipeline's Window operator, design/lexdb-layers.md 6.3.Q8 R7)
+// ---- A query's window calls, every one (the pipeline's Window operator,
+// design/lexdb-layers.md 6.3.Q8 R7)
 
 pub const H_KEY = 0             // the hook's work: key i (PARTITION BY, then ORDER BY) of call w at row r ...
 pub const H_ARG = 1             // ... argument i (argsOf's) of call w at row r ...
 pub const H_OFF = 2             // ... the frame's start (i 0) or end (i 1) offset of call w, once
 
 // The values of the window calls wins for each of the rows: per row, a
-// value per call. batch: by the batches' columns (sortRows, values), else
-// by the row path (sortVals, rowValues: lexdb_batch off, the tests'
-// reference). Windows of one partitioning and order share their sort (as
-// PostgreSQL's). A key or argument that is a column of the rows (slotOf
+// value per call, by the batches' columns (sortRows, values; sortVals for
+// mixed-kind keys). Windows of one partitioning and order share their sort
+// (as PostgreSQL's). A key or argument that is a column of the rows (slotOf
 // gives its slot, else -1) is read at its place; ev evaluates the others:
 // ev(H_KEY, w, i, r), ev(H_ARG, w, i, r), and a frame's offset, ev(H_OFF,
-// w, 0 or 1, 0), checked here (frameOff). The calls are made in order, and
-// within a call the rows as values and compute reach them, so the first
-// error is the row path's.
-pub fn allValues(batch: bool, rows: &[]WinRow, wins: &[]WinPlan, params: &[]Val, slotOf: &fn(&str, int): int,
+// w, 0 or 1, 0), checked here (frameOff).
+fn sortWinGroup(rows: &[]WinRow, w: &WinPlan, wi: int, slotOf: &fn(&str, int): int,
+                ev: &fn(int, int, int, int): Result[Val, DbErr], srt: mut &Sorted, okey: mut &KeyCol): Result[Unit, DbErr] {
+    let n = len(rows)
+    let np = len(w.part)
+    let nob = len(w.order)
+    let nx = np + nob
+    var at: []int = []
+    var plain = true
+    for i in 0..nx {
+        let c = if i < np { exprColSlot(&w.part[i], slotOf) } else { exprColSlot(&w.order[i - np], slotOf) }
+        append(mut &at, c)
+        if c < 0 { plain = false }
+    }
+    var vcols: [][]Val = []
+    var sorted = false
+    var kcols: []KeyCol = []
+    for i in 0..nx { append(mut &kcols, KeyCol{slot: at[i], vals: if at[i] >= 0 { [] } else { withCapacity(n) }}) }
+    if !plain {
+        for b in 0..n {
+            for i in 0..nx { if at[i] < 0 { append(mut &kcols[i].vals, try ev(H_KEY, wi, i, b)) } }
+        }
+    }
+    if sortRows(rows, mut &kcols, np, w, srt) {
+        sorted = true
+        if nob > 0 { okey = KeyCol{slot: kcols[np].slot, vals: replace(mut &kcols[np].vals, [])} }
+    } else {
+        for i in 0..nx { append(mut &vcols, replace(mut &kcols[i].vals, [])) }
+    }
+    if !sorted {
+        sortVals(&vcols, np, n, w, srt)
+        if nob > 0 { okey = KeyCol{slot: -1, vals: replace(mut &vcols[np], [])} }
+    }
+    return Ok(Unit{})
+}
+
+fn winOffVal(wv: &WinPlan, wj: int, start: bool, ev: &fn(int, int, int, int): Result[Val, DbErr]): Result[Val, DbErr] {
+    let has = if start { wv.startOff.isSome() } else { wv.endOff.isSome() }
+    if !has { return Ok(Val.Int(0)) }
+    return frameOff(try ev(H_OFF, wj, if start { 0 } else { 1 }, 0), wv, start)
+}
+
+fn evalWinCall(rows: &[]WinRow, wv: &WinPlan, wj: int, params: &[]Val, slotOf: &fn(&str, int): int,
+               srt: &Sorted, okey: &KeyCol, ev: &fn(int, int, int, int): Result[Val, DbErr], col: mut &[]Val): Result[Unit, DbErr] {
+    let so = try winOffVal(wv, wj, true, ev)
+    let eo = try winOffVal(wv, wj, false, ev)
+    let wargs = argsOf(wv)
+    let srcs = argSrcs(&wargs, params, slotOf)
+    return compute(rows, wv, &srcs, srt, okey, &so, &eo, fn(ai: int, r: int): Result[Val, DbErr] { return ev(H_ARG, wj, ai, r) }, col)
+}
+
+pub fn allValues(rows: &[]WinRow, wins: &[]WinPlan, params: &[]Val, slotOf: &fn(&str, int): int,
                  ev: &fn(int, int, int, int): Result[Val, DbErr]): Result[[][]Val, DbErr] {
     let n = len(rows)
     var cols: [][]Val = []
-    for w in wins { append(mut &cols, array(n, Val.Null)) }
     var specs: []str = []
-    for w in wins { append(mut &specs, winSpecText(&w)) }
+    for w in wins {
+        append(mut &cols, array(n, Val.Null))
+        append(mut &specs, winSpecText(&w))
+    }
     var done: []bool = array(len(wins), false)
     for wi in 0..len(wins) {
         if done[wi] { continue }
-        let w = &wins[wi]
-        let np = len(w.part)
-        let nob = len(w.order)
-        let nx = np + nob
-        // each row's partition and order values, a column per expression;
-        // an expression that is a column read at its place, found once, not
-        // by its name per row (9.105)
-        var at: []int = []
-        var plain = true
-        for i in 0..nx {
-            var c = -1
-            if i < np {
-                match w.part[i] {
-                    Expr.Col(name, sl) { c = slotOf(&name, sl) }
-                    else {}
-                }
-            } else {
-                match w.order[i - np] {
-                    Expr.Col(name, sl) { c = slotOf(&name, sl) }
-                    else {}
-                }
-            }
-            append(mut &at, c)
-            if c < 0 { plain = false }
-        }
-        var vcols: [][]Val = []
         var srt = noSorted()
         var okey = KeyCol{slot: -1, vals: []}
-        var sorted = false
-        if batch {
-            // a column read at its place stays in the rows; the others' values made
-            var kcols: []KeyCol = []
-            for i in 0..nx { append(mut &kcols, KeyCol{slot: at[i], vals: if at[i] >= 0 { [] } else { withCapacity(n) }}) }
-            if !plain {
-                for b in 0..n {
-                    for i in 0..nx { if at[i] < 0 { append(mut &kcols[i].vals, try ev(H_KEY, wi, i, b)) } }
-                }
-            }
-            if sortRows(rows, mut &kcols, np, w, mut &srt) {
-                sorted = true
-                if nob > 0 { okey = KeyCol{slot: kcols[np].slot, vals: replace(mut &kcols[np].vals, [])} }
-            } else {
-                // an order key of mixed kinds: every column's values are made, and sorted by value
-                for i in 0..nx { append(mut &vcols, replace(mut &kcols[i].vals, [])) }
-            }
-        } else {
-            for i in 0..nx { append(mut &vcols, withCapacity(n)) }
-            for b in 0..n {
-                let r = &rows[b].row
-                for i in 0..nx {
-                    if at[i] >= 0 && at[i] < len(r) { append(mut &vcols[i], r[at[i]].clone()) }
-                    else if plain { append(mut &vcols[i], Val.Null) }
-                    else { append(mut &vcols[i], try ev(H_KEY, wi, i, b)) }
-                }
-            }
-        }
-        // the rows in partition order, then the window's (peers keep the
-        // rows' order); where a partition and a peer group start
-        if !sorted {
-            sortVals(&vcols, np, n, w, mut &srt)
-            if nob > 0 { okey = KeyCol{slot: -1, vals: replace(mut &vcols[np], [])} }
-        }
+        try sortWinGroup(rows, &wins[wi], wi, slotOf, ev, mut &srt, mut &okey)
         for wj in wi..len(wins) {
             if done[wj] || specs[wj] != specs[wi] { continue }
             done[wj] = true
-            let wv = &wins[wj]
-            let so = if wv.startOff.isSome() { try frameOff(try ev(H_OFF, wj, 0, 0), wv, true) } else { Val.Int(0) }
-            let eo = if wv.endOff.isSome() { try frameOff(try ev(H_OFF, wj, 1, 0), wv, false) } else { Val.Int(0) }
-            let wargs = argsOf(wv)
-            let srcs = argSrcs(&wargs, params, slotOf)
-            try compute(batch, rows, wv, &srcs, &srt, &okey, &so, &eo, fn(ai: int, r: int): Result[Val, DbErr] { return ev(H_ARG, wj, ai, r) },
-                        mut &cols[wj])
+            try evalWinCall(rows, &wins[wj], wj, params, slotOf, &srt, &okey, ev, mut &cols[wj])
         }
     }
-    // the calls' columns, put in the rows' values
     var out: [][]Val = withCapacity(n)
     for b in 0..n {
         var vs: []Val = withCapacity(len(wins))
@@ -1860,12 +1699,88 @@ fn nullsValues(rows: &[]WinRow, w: &WinPlan, args: &[]ArgSrc, srt: &Sorted, okey
     let n = len(rows)
     var lo = 0
     while lo < n {
-        var hi = lo + 1
-        while hi < n && !srt.partBreak[hi] { hi += 1 }
+        let hi = partEnd(srt, lo, n)
         try nullsPart(rows, w, args, srt, okey, so, eo, ev, lo, hi, col)
         lo = hi
     }
     return Ok(Unit{})
+}
+
+fn nullsLagLead(f: int, rows: &[]WinRow, w: &WinPlan, args: &[]ArgSrc, idx: &[]int, vals: &[]Val, nn: &[]int, before: &[]int,
+                lo: int, m: int, ev: &fn(int, int): Result[Val, DbErr], col: mut &[]Val): Result[Unit, DbErr] {
+    let back = f == F_LAG
+    for k in 0..m {
+        let r = idx[lo + k]
+        var off = 1
+        if len(args) > 1 {
+            let ov = try getArg(rows, &args[1], 1, r, ev)
+            if lexdb_ops.isNull(&ov) { continue }
+            off = try toInt(ov)
+        }
+        if w.nulls == NULLS_ORA && off < 1 { return Err(e("ORA01428", &("Argument " + off.toStr() + " is out of range."))) }
+        if w.nulls == NULLS_TSQL && off < 0 { return Err(e("TS8730", "Offset parameter for Lag and Lead functions cannot be a negative value.")) }
+        var at = -2
+        if w.nulls == NULLS_TSQL {
+            let t = if back { k - off } else { k + off }
+            if t >= 0 && t < m {
+                at = t
+                if back { while at >= 0 && lexdb_ops.isNull(&vals[at]) { at -= 1 } }
+                else {
+                    while at < m && lexdb_ops.isNull(&vals[at]) { at += 1 }
+                    if at >= m { at = -1 }
+                }
+            }
+        } else {
+            let o = if back { off } else { -off }
+            if o == 0 { at = k }
+            else if o > 0 {
+                let j = before[k] - o
+                if j >= 0 { at = nn[j] }
+            } else {
+                let j = before[k + 1] - o - 1
+                if j < len(nn) { at = nn[j] }
+            }
+        }
+        if at >= 0 { col[r] = vals[at].clone() }
+        else if at == -2 && len(args) > 2 { col[r] = try getArg(rows, &args[2], 2, r, ev) }
+    }
+    return Ok(Unit{})
+}
+
+fn nullsPick(f: int, nth: int, before: &[]int, nn: &[]int, a: int, b: int, x1: int, y1: int, x2: int, y2: int): int {
+    var ps: []int = []
+    var c = a
+    for i in 0..2 {
+        let x = if i == 0 { x1 } else { x2 }
+        let y = if i == 0 { y1 } else { y2 }
+        if x > y { continue }
+        if c <= min(b, x - 1) {
+            append(mut &ps, c)
+            append(mut &ps, min(b, x - 1))
+        }
+        c = max(c, y + 1)
+    }
+    if c <= b {
+        append(mut &ps, c)
+        append(mut &ps, b)
+    }
+    if f == F_LAST {
+        var i = len(ps) - 2
+        while i >= 0 {
+            if before[ps[i + 1] + 1] > before[ps[i]] { return nn[before[ps[i + 1] + 1] - 1] }
+            i -= 2
+        }
+        return -1
+    }
+    var rem = nth
+    var i = 0
+    while i < len(ps) {
+        let cnt = before[ps[i + 1] + 1] - before[ps[i]]
+        if cnt >= rem { return nn[before[ps[i]] + rem - 1] }
+        rem -= cnt
+        i += 2
+    }
+    return -1
 }
 
 fn nullsPart(rows: &[]WinRow, w: &WinPlan, args: &[]ArgSrc, srt: &Sorted, okey: &KeyCol, so: &Val, eo: &Val,
@@ -1883,67 +1798,21 @@ fn nullsPart(rows: &[]WinRow, w: &WinPlan, args: &[]ArgSrc, srt: &Sorted, okey: 
     }
     append(mut &before, len(nn))
     let f = funcOf(&w.fname)
-    if f == F_LAG || f == F_LEAD {
-        for k in 0..m {
-            let r = idx[lo + k]
-            var off = 1
-            if len(args) > 1 {
-                let ov = try getArg(rows, &args[1], 1, r, ev)
-                if lexdb_ops.isNull(&ov) { continue }
-                off = try toInt(ov)
-            }
-            if w.nulls == NULLS_ORA && off < 1 { return Err(e("ORA01428", &("Argument " + off.toStr() + " is out of range."))) }
-            if w.nulls == NULLS_TSQL && off < 0 { return Err(e("TS8730", "Offset parameter for Lag and Lead functions cannot be a negative value.")) }
-            let back = f == F_LAG
-            var at = -2                         // the position of the value; -2: the default's; -1: NULL
-            if w.nulls == NULLS_TSQL {
-                let t = if back { k - off } else { k + off }
-                if t >= 0 && t < m {
-                    at = t
-                    if back { while at >= 0 && lexdb_ops.isNull(&vals[at]) { at -= 1 } }
-                    else {
-                        while at < m && lexdb_ops.isNull(&vals[at]) { at += 1 }
-                        if at >= m { at = -1 }
-                    }
-                }
-            } else {
-                let o = if back { off } else { -off }   // a lag of o: o > 0 before, o < 0 after
-                if o == 0 { at = k }
-                else if o > 0 {
-                    let j = before[k] - o
-                    if j >= 0 { at = nn[j] }
-                } else {
-                    let j = before[k + 1] - o - 1
-                    if j < len(nn) { at = nn[j] }
-                }
-            }
-            if at >= 0 { col[r] = vals[at].clone() }
-            else if at == -2 && len(args) > 2 { col[r] = try getArg(rows, &args[2], 2, r, ev) }
-        }
-        return Ok(Unit{})
-    }
-    // first_value, last_value, nth_value: the frames as the row path finds them
-    let pbk = &srt.peerBreak
+    if f == F_LAG || f == F_LEAD { return nullsLagLead(f, rows, w, args, idx, &vals, &nn, &before, lo, m, ev, col) }
     var grp: []int = []
     var gStart: []int = []
     var gEnd: []int = []
-    for k in 0..m {
-        if k == 0 || pbk[lo + k] {
-            if k > 0 { append(mut &gEnd, k) }
-            append(mut &gStart, k)
-        }
-        append(mut &grp, len(gStart) - 1)
-    }
-    append(mut &gEnd, m)
+    buildPeerGroups(&srt.peerBreak, lo, m, mut &grp, mut &gStart, mut &gEnd)
     var keyAt: []Val = []
     if w.mode == lexdb_sql.FR_RANGE && len(w.order) == 1 {
-        for k in 0..m {
-            let r = idx[lo + k]
-            if okey.slot >= 0 && okey.slot < len(rows[r].row) { append(mut &keyAt, rows[r].row[okey.slot].clone()) }
-            else if r < len(okey.vals) { append(mut &keyAt, okey.vals[r].clone()) }
-            else { append(mut &keyAt, Val.Null) }
-        }
+        for k in 0..m { append(mut &keyAt, rangeKeyVal(rows, okey, idx[lo + k])) }
     }
+    var a = 0
+    var b = 0
+    var x1 = 0
+    var y1 = 0
+    var x2 = 0
+    var y2 = 0
     for k in 0..m {
         let r = idx[lo + k]
         var nth = 1
@@ -1951,52 +1820,13 @@ fn nullsPart(rows: &[]WinRow, w: &WinPlan, args: &[]ArgSrc, srt: &Sorted, okey: 
             let nv = try getArg(rows, &args[1], 1, r, ev)
             if lexdb_ops.isNull(&nv) { continue }
             nth = try toInt(nv)
-            if nth <= 0 && w.nulls == NULLS_ORA { return Err(e("ORA01428", &("Argument " + nth.toStr() + " is out of range."))) }
-            if nth <= 0 { return Err(e("22016", "argument of nth_value must be greater than zero")) }
+            try checkNth(nth, w.nulls)
         }
-        var a = 0
-        var b = 0
         try frameBounds(w, k, m, &grp, &gStart, &gEnd, &keyAt, so, eo, mut &a, mut &b)
         if b < a { continue }
-        var x1 = 0
-        var y1 = 0
-        var x2 = 0
-        var y2 = 0
         let g = grp[k]
         exclOf(w.exclude, k, gStart[g], gEnd[g], mut &x1, mut &y1, mut &x2, mut &y2)
-        // the frame less the excluded intervals: up to three pieces, in order
-        var ps: []int = []
-        var c = a
-        for i in 0..2 {
-            let x = if i == 0 { x1 } else { x2 }
-            let y = if i == 0 { y1 } else { y2 }
-            if x > y { continue }
-            if c <= min(b, x - 1) {
-                append(mut &ps, c)
-                append(mut &ps, min(b, x - 1))
-            }
-            c = max(c, y + 1)
-        }
-        if c <= b {
-            append(mut &ps, c)
-            append(mut &ps, b)
-        }
-        var at = -1
-        if f == F_LAST {
-            var i = len(ps) - 2
-            while i >= 0 && at < 0 {
-                if before[ps[i + 1] + 1] > before[ps[i]] { at = nn[before[ps[i + 1] + 1] - 1] }
-                i -= 2
-            }
-        } else {
-            var rem = nth
-            var i = 0
-            while i < len(ps) && at < 0 {
-                let cnt = before[ps[i + 1] + 1] - before[ps[i]]
-                if cnt >= rem { at = nn[before[ps[i]] + rem - 1] } else { rem -= cnt }
-                i += 2
-            }
-        }
+        let at = nullsPick(f, nth, &before, &nn, a, b, x1, y1, x2, y2)
         if at >= 0 { col[r] = vals[at].clone() }
     }
     return Ok(Unit{})

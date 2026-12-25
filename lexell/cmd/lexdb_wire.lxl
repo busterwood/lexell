@@ -367,17 +367,22 @@ fn sendTo(c: &net.Conn, eng: mut &[]tls.Engine, b: &[byte]): Result[Unit, io.IoE
     return c.write(b)
 }
 
+fn addErrField(b: mut &str, tag: byte, s: &str) {
+    b.addByte(tag)
+    addC(b, s)
+}
+
+fn addErrHead(b: mut &str, sev: &str, state: &str, msg: &str) {
+    addErrField(b, 'S', sev)
+    addErrField(b, 'V', sev)
+    addErrField(b, 'C', state)
+    addErrField(b, 'M', msg)
+}
+
 // A FATAL error, sent now: the connection ends after it.
 fn (w: mut &Wire) fatal(state: &str, msg: &str): Result[bool, io.IoError] {
     var b = ""
-    b.addByte('S')
-    addC(mut &b, &"FATAL")
-    b.addByte('V')
-    addC(mut &b, &"FATAL")
-    b.addByte('C')
-    addC(mut &b, state)
-    b.addByte('M')
-    addC(mut &b, msg)
+    addErrHead(mut &b, &"FATAL", state, msg)
     b.addByte(0)
     w.msg('E', &b)
     try w.flush()
@@ -399,26 +404,10 @@ fn (w: mut &Wire) paramStatus(name: &str, value: &str) {
 fn (w: mut &Wire) error(e: &lexdb_base.DbErr) {
     var b = ""
     let sev = if e.state == "57P01" { "FATAL" } else { "ERROR" }
-    b.addByte('S')
-    addC(mut &b, &sev)
-    b.addByte('V')
-    addC(mut &b, &sev)
-    b.addByte('C')
-    addC(mut &b, &e.state)
-    b.addByte('M')
-    addC(mut &b, &e.msg)
-    if e.detail != "" {
-        b.addByte('D')
-        addC(mut &b, &e.detail)
-    }
-    if e.hint != "" {
-        b.addByte('H')
-        addC(mut &b, &e.hint)
-    }
-    if e.context != "" {
-        b.addByte('W')
-        addC(mut &b, &e.context)
-    }
+    addErrHead(mut &b, &sev, &e.state, &e.msg)
+    if e.detail != "" { addErrField(mut &b, 'D', &e.detail) }
+    if e.hint != "" { addErrField(mut &b, 'H', &e.hint) }
+    if e.context != "" { addErrField(mut &b, 'W', &e.context) }
     b.addByte(0)
     w.sendNotices()
     w.msg('E', &b)
@@ -429,18 +418,8 @@ fn (w: mut &Wire) error(e: &lexdb_base.DbErr) {
 fn (w: mut &Wire) sendNotices() {
     for n in w.sess.takeNotices() {
         var b = ""
-        b.addByte('S')
-        addC(mut &b, &"NOTICE")
-        b.addByte('V')
-        addC(mut &b, &"NOTICE")
-        b.addByte('C')
-        addC(mut &b, &n.state)
-        b.addByte('M')
-        addC(mut &b, &n.msg)
-        if n.detail != "" {
-            b.addByte('D')
-            addC(mut &b, &n.detail)
-        }
+        addErrHead(mut &b, &"NOTICE", &n.state, &n.msg)
+        if n.detail != "" { addErrField(mut &b, 'D', &n.detail) }
         b.addByte(0)
         w.msg('N', &b)
     }
@@ -1069,6 +1048,84 @@ fn (w: mut &Wire) parseMsg(ps: mut &Ps, body: &str): Result[Unit, lexdb_base.DbE
     return Ok(Unit{})
 }
 
+fn readResultFmts(r: mut &Rd, body: &str): Result[[]int, lexdb_base.DbErr] {
+    let nr = r.i16(body)
+    let fmtAt = r.at
+    var anyBin = false
+    for i in 0..nr { if r.i16(body) != 0 { anyBin = true } }
+    if r.bad { return Err(protoErr("invalid Bind message")) }
+    if anyBin { return lexdb_pgbin.formats(body, fmtAt, nr) }
+    return Ok([])
+}
+
+fn (w: mut &Wire) finishBind(ps: mut &Ps, portal: str, name: str, vals: []Val, np: int, need: int, rfmts: []int): Result[Unit, lexdb_base.DbErr] {
+    if np != need {
+        return Err(protoErr(&("bind message supplies " + np.toStr() + " parameters, but prepared statement \"" + name +
+                            "\" requires " + need.toStr())))
+    }
+    ps.putPortal(portal, Portal{stmt: name, params: vals, fmts: rfmts})
+    w.empty('2')
+    return Ok(Unit{})
+}
+
+fn (w: mut &Wire) bindTextSlow(ps: mut &Ps, r: mut &Rd, body: &str, portal: str, name: str, paramAt: int, np: int): Result[Unit, lexdb_base.DbErr] {
+    r.at = paramAt
+    var texts: []Option[str] = withCapacity(np)
+    for i in 0..np {
+        let n = r.i32(body)
+        if n < 0 { append(mut &texts, None) } else { append(mut &texts, Some(r.bytes(body, n))) }
+    }
+    let rfmts = try readResultFmts(r, body)
+    var vals: []Val = []
+    var need = 0
+    {
+        let p = ps.stmts.at(&name)
+        need = if len(p.stmts) == 1 { p.stmts[0].params } else { 0 }
+        if np == need { vals = try w.sess.paramVals(&texts, &p.ptypes) }
+    }
+    return w.finishBind(ps, portal, name, vals, np, need, rfmts)
+}
+
+fn (w: mut &Wire) bindFormatted(ps: mut &Ps, r: mut &Rd, body: &str, portal: str, name: str, nf: int): Result[Unit, lexdb_base.DbErr] {
+    var fmts: []int = []
+    for i in 0..nf { append(mut &fmts, r.i16(body)) }
+    let np = r.i16(body)
+    var raw: []Option[str] = []
+    var isBin: []bool = []
+    for i in 0..np {
+        let n = r.i32(body)
+        if n < 0 { append(mut &raw, None) } else { append(mut &raw, Some(r.bytes(body, n))) }
+        let f = if nf == 1 { fmts[0] } else if i < nf { fmts[i] } else { 0 }
+        append(mut &isBin, f == 1)
+    }
+    let rfmts = try readResultFmts(r, body)
+    if !ps.stmts.has(&name) {
+        return Err(lexdb_base.err("26000", &("prepared statement \"" + name + "\" does not exist")))
+    }
+    var vals: []Val = []
+    var need = 0
+    {
+        let p = ps.stmts.at(&name)
+        var texts: []Option[str] = []
+        for i in 0..np {
+            match raw[i] {
+                Some(d) {
+                    if isBin[i] {
+                        let oid = if i < len(p.ptypes) { p.ptypes[i] } else { lexdb_sql.OID_TEXT }
+                        append(mut &texts, Some(try lexdb_pgbin.param(&d, oid)))
+                    } else {
+                        append(mut &texts, Some(d.clone()))
+                    }
+                }
+                None { append(mut &texts, None) }
+            }
+        }
+        need = if len(p.stmts) == 1 { p.stmts[0].params } else { 0 }
+        if np == need { vals = try w.sess.paramVals(&texts, &p.ptypes) }
+    }
+    return w.finishBind(ps, portal, name, vals, np, need, rfmts)
+}
+
 fn (w: mut &Wire) bindMsg(ps: mut &Ps, body: &str): Result[Unit, lexdb_base.DbErr] {
     var r = Rd{at: 0, bad: false}
     let pSt = r.at
@@ -1079,36 +1136,30 @@ fn (w: mut &Wire) bindMsg(ps: mut &Ps, body: &str): Result[Unit, lexdb_base.DbEr
     if r.bad { return Err(protoErr("invalid Bind message")) }
     let portal = if pEnd == pSt { "" } else { body[pSt..pEnd].clone() }
     let name = if nEnd == nSt { "" } else { body[nSt..nEnd].clone() }
-    // Fast path: all-text parameter formats (nf == 0)
-    if nf == 0 {
-        let np = r.i16(body)
-        if r.bad { return Err(protoErr("invalid Bind message")) }
-        if !ps.stmts.has(&name) {
-            return Err(lexdb_base.err("26000", &("prepared statement \"" + name + "\" does not exist")))
-        }
+    if nf != 0 { return w.bindFormatted(ps, mut &r, body, portal, name, nf) }
+    let np = r.i16(body)
+    if r.bad { return Err(protoErr("invalid Bind message")) }
+    if !ps.stmts.has(&name) {
+        return Err(lexdb_base.err("26000", &("prepared statement \"" + name + "\" does not exist")))
+    }
+    let paramAt = r.at
+    var vals: []Val = withCapacity(np)
+    var fastOk = true
+    var need = 0
+    {
         let p = ps.stmts.at(&name)
-        let need = if len(p.stmts) == 1 { p.stmts[0].params } else { 0 }
-        // Parse param slices in place (no intermediate raw array, direct int fast path!)
-        var vals: []Val = withCapacity(np)
-        var fastOk = true
-        let paramAt = r.at
+        need = if len(p.stmts) == 1 { p.stmts[0].params } else { 0 }
         for i in 0..np {
             let n = r.i32(body)
             if r.bad { return Err(protoErr("invalid Bind message")) }
-            if n < 0 {
-                append(mut &vals, Val.Null)
-                continue
-            }
+            if n < 0 { append(mut &vals, Val.Null); continue }
             if r.at + n > len(body) { return Err(protoErr("invalid Bind message")) }
             let st0 = r.at
             r.at += n
             let oid = if i < len(p.ptypes) { p.ptypes[i] } else { lexdb_sql.OID_TEXT }
             if oid == lexdb_sql.OID_INT4 || oid == lexdb_sql.OID_INT8 {
                 var iv = 0
-                if parseFastInt(body, st0, n, oid, mut &iv) {
-                    append(mut &vals, Val.Int(iv))
-                    continue
-                }
+                if parseFastInt(body, st0, n, oid, mut &iv) { append(mut &vals, Val.Int(iv)); continue }
                 fastOk = false
                 break
             } else if oid == lexdb_sql.OID_TEXT || oid == lexdb_sql.OID_VARCHAR {
@@ -1119,97 +1170,14 @@ fn (w: mut &Wire) bindMsg(ps: mut &Ps, body: &str): Result[Unit, lexdb_base.DbEr
                 break
             }
         }
-        if !fastOk {
-            r.at = paramAt
-            var texts: []Option[str] = withCapacity(np)
-            for i in 0..np {
-                let n = r.i32(body)
-                if n < 0 { append(mut &texts, None) }
-                else { append(mut &texts, Some(r.bytes(body, n))) }
-            }
-            let nr = r.i16(body)
-            let fmtAt = r.at
-            var anyBin = false
-            for i in 0..nr { if r.i16(body) != 0 { anyBin = true } }
-            if r.bad { return Err(protoErr("invalid Bind message")) }
-            var rfmts: []int = []
-            if anyBin { rfmts = try lexdb_pgbin.formats(body, fmtAt, nr) }
-            if np != need {
-                return Err(protoErr(&("bind message supplies " + np.toStr() + " parameters, but prepared statement \"" + name +
-                                    "\" requires " + need.toStr())))
-            }
-            vals = try w.sess.paramVals(&texts, &p.ptypes)
-            ps.putPortal(portal, Portal{stmt: name, params: vals, fmts: rfmts})
-            w.empty('2')
-            return Ok(Unit{})
-        }
-        let nr = r.i16(body)
-        let fmtAt = r.at
-        var anyBin = false
-        for i in 0..nr { if r.i16(body) != 0 { anyBin = true } }
-        if r.bad { return Err(protoErr("invalid Bind message")) }
-        var rfmts: []int = []
-        if anyBin { rfmts = try lexdb_pgbin.formats(body, fmtAt, nr) }
-        if np != need {
-            return Err(protoErr(&("bind message supplies " + np.toStr() + " parameters, but prepared statement \"" + name +
-                                "\" requires " + need.toStr())))
-        }
-        ps.putPortal(portal, Portal{stmt: name, params: vals, fmts: rfmts})
-        w.empty('2')
-        return Ok(Unit{})
     }
-    var fmts: []int = []
-    for i in 0..nf { append(mut &fmts, r.i16(body)) }
-    let np = r.i16(body)
-    var raw: []Option[str] = []
-    var isBin: []bool = []
-    for i in 0..np {
-        let n = r.i32(body)
-        if n < 0 {
-            append(mut &raw, None)
-        } else {
-            append(mut &raw, Some(r.bytes(body, n)))
-        }
-        let f = if nf == 1 { fmts[0] } else if i < nf { fmts[i] } else { 0 }
-        append(mut &isBin, f == 1)
-    }
-    let nr = r.i16(body)
-    let fmtAt = r.at
-    var anyBin = false
-    for i in 0..nr { if r.i16(body) != 0 { anyBin = true } }
-    if r.bad { return Err(protoErr("invalid Bind message")) }
-    var rfmts: []int = []
-    if anyBin { rfmts = try lexdb_pgbin.formats(body, fmtAt, nr) }
-    if !ps.stmts.has(&name) {
-        return Err(lexdb_base.err("26000", &("prepared statement \"" + name + "\" does not exist")))
-    }
-    var vals: []Val = []
-    {
-    let p = ps.stmts.at(&name)
-    var texts: []Option[str] = []
-    for i in 0..np {
-        match raw[i] {
-            Some(d) {
-                if isBin[i] {
-                    let oid = if i < len(p.ptypes) { p.ptypes[i] } else { lexdb_sql.OID_TEXT }
-                    append(mut &texts, Some(try lexdb_pgbin.param(&d, oid)))
-                } else {
-                    append(mut &texts, Some(d.clone()))
-                }
-            }
-            None { append(mut &texts, None) }
-        }
-    }
-    let need = if len(p.stmts) == 1 { p.stmts[0].params } else { 0 }
-    if np != need {
-        return Err(protoErr(&("bind message supplies " + np.toStr() + " parameters, but prepared statement \"" + name +
-                            "\" requires " + need.toStr())))
-    }
-    vals = try w.sess.paramVals(&texts, &p.ptypes)
-    }
-    ps.putPortal(portal, Portal{stmt: name, params: vals, fmts: rfmts})
-    w.empty('2')
-    return Ok(Unit{})
+    if !fastOk { return w.bindTextSlow(ps, mut &r, body, portal, name, paramAt, np) }
+    let rfmts = try readResultFmts(mut &r, body)
+    return w.finishBind(ps, portal, name, vals, np, need, rfmts)
+}
+
+fn (w: mut &Wire) sendDescCols(cols: &[]lexdb_bind.OutCol, framed: &str, bin: bool, ps: &Ps, name: &str) {
+    if bin { w.msg('T', &lexdb_pgbin.rowDesc(cols, &ps.portalAt(name).fmts)) } else { w.out += framed }
 }
 
 fn (w: mut &Wire) describeMsg(ps: mut &Ps, body: &str): Result[Unit, lexdb_base.DbErr] {
@@ -1239,21 +1207,18 @@ fn (w: mut &Wire) describeMsg(ps: mut &Ps, body: &str): Result[Unit, lexdb_base.
         w.empty('n')
         return Ok(Unit{})
     }
-    // Describing plans the query: libpq describes the portal before every
-    // execution, so the columns and pre-framed 'T' bytes are kept while the catalog is unchanged.
     let now = w.st.changes()
     if p.colsAt == now && p.pathAt == w.sess.pathVersion() {
-        if bin { w.msg('T', &lexdb_pgbin.rowDesc(&p.cols, &ps.portalAt(&name).fmts)) } else { w.out += &p.rowDescMsg }
+        w.sendDescCols(&p.cols, &p.rowDescMsg, bin, ps, &name)
         return Ok(Unit{})
     }
     let cols = try w.sess.describe(&p.stmts[0], &p.ptypes)
-    // (a CALL with no OUT parameters gives no rows)
     if len(cols) == 0 && p.stmts[0].kind == lexdb_sql.S_CALL {
         w.empty('n')
         return Ok(Unit{})
     }
     let framed = rowDescFramed(&cols)
-    if bin { w.msg('T', &lexdb_pgbin.rowDesc(&cols, &ps.portalAt(&name).fmts)) } else { w.out += &framed }
+    w.sendDescCols(&cols, &framed, bin, ps, &name)
     let m = ps.stmts.atMut(&stmtName)
     m.cols = cols
     m.rowDescMsg = framed
@@ -1335,6 +1300,92 @@ fn (w: mut &Wire) closeMsg(ps: mut &Ps, body: &str): Result[Unit, lexdb_base.DbE
 
 // ---- a connection
 
+fn extractIsoOption(pval: &str): str {
+    let k = "default_transaction_isolation="
+    let pos = strings.indexOf(&strings.toLowerAscii(pval), k, 0)
+    if pos < 0 { return "" }
+    var v = strings.trim(&(pval[pos + len(k)..len(pval)].toStr()))
+    if len(v) >= 2 && (v[0] == '\'' || v[0] == '"') {
+        let e = strings.indexOf(&v, &(v[0..1].toStr()), 1)
+        if e > 0 { v = v[1..e].toStr() }
+    } else {
+        let sp = strings.indexOf(&v, " -", 0)
+        if sp > 0 { v = v[0..sp].toStr() }
+    }
+    return strings.replaceAll(&v, "\\ ", " ")
+}
+
+fn parseStartupParams(body: &str, user: mut &str, dbname: mut &str, zone: mut &str, iso: mut &str) {
+    var at = 4
+    while at < len(body) {
+        let ke = strings.indexOf(body, "\x00", at)
+        if ke <= at { break }
+        let ve = strings.indexOf(body, "\x00", ke + 1)
+        if ve < 0 { break }
+        let pname = strings.toLowerAscii(body[at..ke])
+        let pval = body[ke + 1..ve].toStr()
+        if pname == "user" { user = pval }
+        else if pname == "database" { dbname = pval }
+        else if pname == "timezone" { zone = pval }
+        else if pname == "default_transaction_isolation" { iso = pval }
+        else if pname == "options" {
+            let opt = extractIsoOption(&pval)
+            if opt != "" { iso = opt }
+        }
+        at = ve + 1
+    }
+}
+
+const STARTUP_PARAMS: []str = [
+    "server_version", "16.0",
+    "server_encoding", "UTF8",
+    "client_encoding", "UTF8",
+    "DateStyle", "ISO, MDY",
+    "integer_datetimes", "on",
+    "standard_conforming_strings", "on",
+    "application_name", ""
+]
+
+fn (w: mut &Wire) finishStartup(user: &str, dbname: &str): Result[bool, io.IoError] {
+    let conf = confOf(&w.st)
+    if (if w.c.isUnix() { &conf.local } else { &conf.tcp }) == "scram-sha-256" { w.sess.setSystemUser(&("scram-sha-256:" + user)) }
+    w.authMsg(0, &"")
+    let want = strings.toLowerAscii(&(if len(dbname) == 0 { user.toStr() } else { dbname.toStr() }))
+    match w.sess.attach(&want) {
+        Ok(_) {}
+        Err(x) {
+            if x.state != "3D000" || strictDatabases(&w.st) { return w.fatal(&x.state, &x.msg) }
+            match w.sess.attach(&"") {
+                Ok(_) {}
+                Err(y) { return w.fatal(&y.state, &y.msg) }
+            }
+        }
+    }
+    var i = 0
+    while i + 1 < len(STARTUP_PARAMS) {
+        w.paramStatus(&STARTUP_PARAMS[i], &STARTUP_PARAMS[i + 1])
+        i += 2
+    }
+    let ro = lexdb_standby.standbySetting(&w.st)
+    w.paramStatus("default_transaction_read_only", &ro)
+    w.paramStatus("in_hot_standby", &ro)
+    w.tzShown = w.sess.zone().name
+    let tzs = w.tzShown.clone()
+    w.paramStatus("TimeZone", &tzs)
+    let secret = match crypto.randomBytes(4) {
+        Ok(x) { binary.readU32BEStr(&x, 0) }
+        Err(_) { 0 }
+    }
+    w.st.memo.put(&cancelKey(w.sess.number()), &secret.toStr())
+    var k = ""
+    binary.addU32BE(mut &k, w.sess.number())
+    binary.addU32BE(mut &k, secret)
+    w.msg('K', &k)
+    w.ready()
+    try w.flush()
+    return Ok(true)
+}
+
 fn startup(w: mut &Wire, ctx: &[]tls.Context): Result[bool, io.IoError] {
     while true {
         match try w.readMsg(true) {
@@ -1342,7 +1393,6 @@ fn startup(w: mut &Wire, ctx: &[]tls.Context): Result[bool, io.IoError] {
             Some(m) {
                 let code = if len(m.body) >= 4 { binary.readI32BEStr(&m.body, 0) } else { 0 }
                 if code == SSL_REQUEST && len(ctx) > 0 && len(w.eng) == 0 {
-                    // bytes after the request, before TLS: refused (CVE-2021-23214)
                     if w.inPos < w.inEnd { return w.fatal(&"08P01", &"received unencrypted data after SSL request") }
                     try w.c.writeStr("S")
                     if !(try w.tlsAccept(&ctx[0])) { return Ok(false) }
@@ -1353,7 +1403,6 @@ fn startup(w: mut &Wire, ctx: &[]tls.Context): Result[bool, io.IoError] {
                     continue
                 }
                 if code == CANCEL_REQUEST {
-                    // answered by closing the connection, whether it matched or not (PostgreSQL's)
                     if len(m.body) == 12 { cancelSession(&w.st, binary.readI32BEStr(&m.body, 4), binary.readU32BEStr(&m.body, 8)) }
                     return Ok(false)
                 }
@@ -1362,102 +1411,21 @@ fn startup(w: mut &Wire, ctx: &[]tls.Context): Result[bool, io.IoError] {
                     try w.flush()
                     return Ok(false)
                 }
-                // the startup parameters: name, value, ..., then an empty name
-                var at = 4
                 var user = ""
                 var dbname = ""
                 var zone = ""
                 var iso = ""
-                while at < len(m.body) {
-                    let ke = strings.indexOf(&m.body, "\x00", at)
-                    if ke <= at { break }
-                    let ve = strings.indexOf(&m.body, "\x00", ke + 1)
-                    if ve < 0 { break }
-                    let pname = strings.toLowerAscii(m.body[at..ke])
-                    let pval = m.body[ke + 1..ve].toStr()
-                    if pname == "user" { user = pval }
-                    else if pname == "database" { dbname = pval }
-                    // TimeZone as a startup parameter (pgJDBC sends it; PGTZ libpq's)
-                    else if pname == "timezone" { zone = pval }
-                    else if pname == "default_transaction_isolation" { iso = pval }
-                    else if pname == "options" {
-                        let k = "default_transaction_isolation="
-                        let pos = strings.indexOf(&strings.toLowerAscii(&pval), k, 0)
-                        if pos >= 0 {
-                            var v = strings.trim(&(pval[pos + len(k)..len(pval)].toStr()))
-                            if len(v) >= 2 && (v[0] == '\'' || v[0] == '"') {
-                                let q = v[0]
-                                let e = strings.indexOf(&v, &(v[0..1].toStr()), 1)
-                                if e > 0 { v = v[1..e].toStr() }
-                            } else {
-                                let sp = strings.indexOf(&v, " -", 0)
-                                if sp > 0 { v = v[0..sp].toStr() }
-                            }
-                            iso = strings.replaceAll(&v, "\\ ", " ")
-                        }
-                    }
-                    at = ve + 1
-                }
+                parseStartupParams(&m.body, mut &user, mut &dbname, mut &zone, mut &iso)
                 if len(user) == 0 { return w.fatal(&"28000", &"no PostgreSQL user name specified in startup packet") }
                 w.sess.setUser(&user)
                 if zone != "" {
-                    match w.sess.startupZone(&zone) {
-                        Ok(_) {}
-                        Err(x) { return w.fatal(&x.state, &x.msg) }
-                    }
+                    match w.sess.startupZone(&zone) { Ok(_) {} Err(x) { return w.fatal(&x.state, &x.msg) } }
                 }
                 if iso != "" {
-                    match w.sess.startupIsolation(&iso) {
-                        Ok(_) {}
-                        Err(x) { return w.fatal(&x.state, &x.msg) }
-                    }
+                    match w.sess.startupIsolation(&iso) { Ok(_) {} Err(x) { return w.fatal(&x.state, &x.msg) } }
                 }
                 if !(try w.authenticate(&user)) { return Ok(false) }
-                let conf = confOf(&w.st)
-                if (if w.c.isUnix() { &conf.local } else { &conf.tcp }) == "scram-sha-256" { w.sess.setSystemUser(&("scram-sha-256:" + user)) }
-                var b = ""
-                binary.addU32BE(mut &b, 0)
-                w.msg('R', &b)                       // AuthenticationOk
-                // the database (design/lexdb-multidb.md 3.3): none named is the user's name, PostgreSQL's rule; one that does not
-                // exist is the default database unless the server was started with --strict-databases (FATAL 3D000, O1)
-                let want = strings.toLowerAscii(&(if len(dbname) == 0 { user.clone() } else { dbname.clone() }))
-                match w.sess.attach(&want) {
-                    Ok(_) {}
-                    Err(x) {
-                        if x.state != "3D000" || strictDatabases(&w.st) { return w.fatal(&x.state, &x.msg) }
-                        match w.sess.attach(&"") {
-                            Ok(_) {}
-                            Err(y) { return w.fatal(&y.state, &y.msg) }
-                        }
-                    }
-                }
-                w.paramStatus("server_version", "16.0")
-                w.paramStatus("server_encoding", "UTF8")
-                w.paramStatus("client_encoding", "UTF8")
-                w.paramStatus("DateStyle", "ISO, MDY")
-                w.paramStatus("integer_datetimes", "on")
-                w.paramStatus("standard_conforming_strings", "on")
-                // a replica is a hot standby (9.137): libpq's target_session_attrs reads these two
-                let ro = lexdb_standby.standbySetting(&w.st)
-                w.paramStatus("default_transaction_read_only", &ro)
-                w.paramStatus("in_hot_standby", &ro)
-                w.tzShown = w.sess.zone().name
-                let tzs = w.tzShown.clone()
-                w.paramStatus("TimeZone", &tzs)
-                w.paramStatus("application_name", "")
-                // BackendKeyData: the session's number (pg_backend_pid) and a random secret, kept for a CancelRequest
-                let secret = match crypto.randomBytes(4) {
-                    Ok(x) { binary.readU32BEStr(&x, 0) }
-                    Err(_) { 0 }
-                }
-                w.st.memo.put(&cancelKey(w.sess.number()), &secret.toStr())
-                var k = ""
-                binary.addU32BE(mut &k, w.sess.number())
-                binary.addU32BE(mut &k, secret)
-                w.msg('K', &k)
-                w.ready()
-                try w.flush()
-                return Ok(true)
+                return w.finishStartup(&user, &dbname)
             }
         }
     }
@@ -1546,6 +1514,26 @@ fn tlsContext(a: &AuthConf): Result[tls.Context, tls.Error] {
     return tls.server(o)
 }
 
+fn (w: mut &Wire) authMsg(code: int, body: &str) {
+    var b = ""
+    binary.addU32BE(mut &b, code)
+    b += body
+    w.msg('R', &b)
+}
+
+fn (w: mut &Wire) readSaslReply(): Result[Option[str], io.IoError] {
+    match try w.readMsg(false) {
+        None { return Ok(None) }
+        Some(m) {
+            if m.typ != 'p' {
+                let _ = try w.fatal(&"08P01", &"expected SASL response")
+                return Ok(None)
+            }
+            return Ok(Some(m.body))
+        }
+    }
+}
+
 fn (w: mut &Wire) authenticate(user: &str): Result[bool, io.IoError] {
     let conf = confOf(&w.st)
     let local = w.c.isUnix()
@@ -1566,52 +1554,35 @@ fn (w: mut &Wire) authenticate(user: &str): Result[bool, io.IoError] {
         }
     }
     let plus = len(w.eng) > 0 && len(w.bind) > 0
-    // AuthenticationSASL: the mechanisms, the bound one first when there is TLS
-    var b = ""
-    binary.addU32BE(mut &b, 10)
-    if plus { addC(mut &b, &lexdb_auth.MECH_PLUS) }
-    addC(mut &b, &lexdb_auth.MECH)
-    b.addByte(0)
-    w.msg('R', &b)
+    var mechs = ""
+    if plus { addC(mut &mechs, &lexdb_auth.MECH_PLUS) }
+    addC(mut &mechs, &lexdb_auth.MECH)
+    mechs.addByte(0)
+    w.authMsg(10, &mechs)
     try w.flush()
-    let fail = "password authentication failed for user \"" + user + "\""
     var sc = match lexdb_auth.begin(ver, plus) {
         Ok(x) { x }
         Err(x) { return w.fatal(&x.state, &x.msg) }
     }
-    // SASLInitialResponse: the mechanism, then the client-first-message's length and bytes
-    let m1 = match try w.readMsg(false) {
-        Some(m) { m }
-        None { return Ok(false) }
-    }
-    if m1.typ != 'p' { return w.fatal(&"08P01", &"expected SASL response") }
+    let b1 = match try w.readSaslReply() { Some(x) { x } None { return Ok(false) } }
     var r1 = Rd{at: 0, bad: false}
-    let mech = r1.cstr(&m1.body)
-    let n1 = r1.i32(&m1.body)
-    if r1.bad || n1 < 0 || r1.at + n1 > len(m1.body) { return w.fatal(&"08P01", &"malformed SASL message") }
-    let first = match lexdb_auth.serverFirst(mut &sc, &mech, &m1.body[r1.at..r1.at + n1]) {
+    let mech = r1.cstr(&b1)
+    let n1 = r1.i32(&b1)
+    if r1.bad || n1 < 0 || r1.at + n1 > len(b1) { return w.fatal(&"08P01", &"malformed SASL message") }
+    let first = match lexdb_auth.serverFirst(mut &sc, &mech, &b1[r1.at..r1.at + n1]) {
         Ok(x) { x }
         Err(x) { return w.fatal(&x.state, &x.msg) }
     }
-    var c = ""
-    binary.addU32BE(mut &c, 11)                 // AuthenticationSASLContinue
-    c += &first
-    w.msg('R', &c)
+    w.authMsg(11, &first)
     try w.flush()
-    let m2 = match try w.readMsg(false) {
-        Some(m) { m }
-        None { return Ok(false) }
-    }
-    if m2.typ != 'p' { return w.fatal(&"08P01", &"expected SASL response") }
-    let fin = match lexdb_auth.serverFinal(mut &sc, &m2.body, &w.bind) {
+    let b2 = match try w.readSaslReply() { Some(x) { x } None { return Ok(false) } }
+    let fail = "password authentication failed for user \"" + user + "\""
+    let fin = match lexdb_auth.serverFinal(mut &sc, &b2, &w.bind) {
         Ok(x) { x }
         Err(x) { return w.fatal(&x.state, &(if x.state == "28P01" { fail } else { x.msg.clone() })) }
     }
     if !login { return w.fatal(&"28000", &("role \"" + user + "\" is not permitted to log in")) }
-    var f = ""
-    binary.addU32BE(mut &f, 12)                 // AuthenticationSASLFinal
-    f += &fin
-    w.msg('R', &f)
+    w.authMsg(12, &fin)
     return Ok(true)
 }
 
