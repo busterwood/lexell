@@ -376,11 +376,6 @@ is built on `feat/lexnet` and merged to `main` together when the user says so
 
 ## 8. Phase 3, step 1: urgent traffic while others send in bulk
 
-All numbers: two QEMU/KVM guests of 2 vCPUs on one machine, `dgram` link, vCPUs
-pinned. "Urgent" is the round trip of a 1-byte request and reply to a
-`LatencySla` service through a VIP; bulk is another service sending from the same
-node. The baseline is the kernel before this step with the first two fixes below.
-
 **Where the time went.** When the card's ring was full, a socket stopped sending
 and nothing came back for it before its persist timer: 40 ms, then twice as long
 each time, urgent and bulk alike (also on `main`). What is left under one bulk
@@ -393,24 +388,16 @@ urgent data was sent in the last second, the rest may have only a quarter of the
 card's ring. Urgent means the class the kernel gave the socket from the route
 (`LatencySla`), not anything a tenant sets.
 
-| Bulk (8 = eight connections) | p99 before | p99 after | Bulk Mbit/s before, after |
-|---|---|---|---|
-| none | 103 us | 100 us | |
-| 1, one way, `BatchBg` | 3.2 ms | 4.3 ms (ranges overlap) | 1,329, 1,355 |
-| 8, one way, `BatchBg` | 120 ms | 1.2 ms | 1,389, 1,339 |
-| 1, both ways, `BatchBg` | 41 ms | 1.8 ms | 811, 813 |
-| 8, both ways, `BatchBg` | 200 ms | 2.9 ms | 1,952, 2,218 |
-| 8, one way, normal | 41 ms | 1.5 ms | 1,359, 1,314 |
-| 8, both ways, normal | 241 ms | 2.3 ms | 1,837, 1,719 |
+**Sealed connections** are served in the same way, with a ring of their own to
+count: the one to the sealing process. A socket that finds it full is noted and
+served when slots come back, urgent ones first, and bulk may have a quarter of
+it while there is urgent data. The sealing process still takes what it is given
+in order: opened and sealed frames of both classes share its two rings.
 
-The table and this paragraph were measured before the changes below. With eight
-connections one way the bulk loses 3 to 5 %, both ways 6 % less with normal bulk
-and 14 % more with `BatchBg`. With 4 vCPUs and eight connections both ways p99 is
-3.5 to 5 ms (the head before this step stopped).
-With 1 vCPU and eight normal connections one way 40-60 ms becomes 3.5 ms, but
-eight `BatchBg` connections both ways went from 2-3 to 4 ms. Unloaded round trip
-(52 us) and one stream (1,316 and 1,350 Mbit/s) are unchanged, sealed too (84 and
-87 us, 977 and 997 Mbit/s).
+**A slot for a SYN.** Serving waiting sockets at once keeps a ring full, and a
+SYN or SYN-ACK then found no room every time it was sent again: with eight
+connections both ways, the next connect was refused after 280 ms. Data and
+acknowledgements leave one slot of each ring for a SYN.
 
 **The stalls of one to two seconds** that depended on where the threads landed
 had one cause. The urgent thread was woken and dispatched, but not run: on core 0
@@ -418,33 +405,61 @@ the card's next interrupt, or the wake-up interrupt of a core that writes throug
 core 0, was already pending at each return to it, so it got no instruction,
 hundreds of times in a row. A thread that has had less than 10 us since it was
 resumed now keeps the core for 30 us, with the card's interrupts off and the
-inbound ring left for the timer. It needs the TSC-deadline timer. One byte, one
-`BatchBg` stream, the service's threads on core 0: p99 from about 1 s to 0.75 ms.
-The same threads elsewhere: p99 3.9 to 0.84 ms. Ordinary system calls, pipes and
-scheduling are unchanged with and without a card. There is no test for this.
+inbound ring left for the timer. It needs the TSC-deadline timer. Ordinary system
+calls, pipes and scheduling are unchanged with and without a card. There is no
+test for this.
 
-A blocking `write` or `writev` from another core than the socket's returned
-`EAGAIN` when the socket was full. It waits now (`test_socket_migration.py`,
-test 4). `send` and `sendmsg` still return it there.
+### Numbers (QEMU)
 
-**Sealed connections** are served in the same way, with a ring of their own to
-count: the one to the sealing process. A socket that finds it full is noted and
-served when slots come back, urgent ones first, and bulk may have a quarter of
-it while there is urgent data. One byte against eight `BatchBg` streams, sealed,
-p99:
+From `benchmarks/urgent_latency.py`, which says what is run: two QEMU/KVM guests
+of 2 vCPUs on one machine, a `dgram` link, vCPUs pinned, three rounds with the
+kernels taking turns; medians. The round trip is 1 byte each way to a
+`LatencySla` service through a VIP, while another service on the same node sends.
+"Before" is `d7bbbd00` with the transmit-ring and acknowledgement fixes below;
+"after" is the branch with everything here. Bulk is both directions added.
+These say how the two kernels differ on this set-up, not what hardware would do.
 
-| Threads | before | after | Bulk Mbit/s before, after |
-|---|---|---|---|
-| urgent not on core 0 | 177 ms | 2.4 ms | 1,681, 1,764 |
-| urgent on core 0 | 172 ms | 2.3 ms | 1,623, 1,751 |
+**Clear** (before / after)
 
-Eight normal streams one way went from 121 to 2.9 ms, and both ways (`BatchBg`,
-threads on core 0) from 406 to 3.9 ms. The sealing process still takes what it is
-given in order: opened and sealed frames of both classes share its two rings.
+| Bulk | p50, urgent off core 0 | p99, off core 0 | p50, on core 0 | p99, on core 0 | Bulk Mbit/s, off | Bulk Mbit/s, on |
+|---|---|---|---|---|---|---|
+| none | 86 us / 85 us | 99 us / 104 us | 68 us / 56 us | 85 us / 73 us |  |  |
+| 1, one way, `BatchBg` | 682 us / 480 us | 11 ms / 770 us | 12 ms / 437 us | 72 ms / 662 us | 1,429 / 1,383 | 1,403 / 1,367 |
+| 8, one way, `BatchBg` | 1.7 ms / 961 us | 132 ms / 1.2 ms | 704 ms / 969 us | 2.0 s / 1.5 ms | 1,443 / 1,416 | 1,409 / 1,371 |
+| 1, both ways, `BatchBg` | 1.4 ms / 1.3 ms | 41 ms / 1.7 ms | 13 ms / 1.3 ms | 56 ms / 1.7 ms | 833 / 842 | 839 / 834 |
+| 8, both ways, `BatchBg` | 43 ms / 1.6 ms | 281 ms / 2.9 ms | 3.7 ms / 1.6 ms | 88 ms / 2.8 ms | 1,933 / 2,384 | 1,983 / 2,366 |
+| 1, one way, normal | 367 us / 446 us | 696 us / 733 us | 15 ms / 440 us | 45 ms / 700 us | 1,209 / 1,403 | 1,404 / 1,359 |
+| 8, one way, normal | 812 us / 951 us | 41 ms / 1.2 ms | 114 ms / 952 us | 2.0 s / 2.0 ms | 1,395 / 1,426 | 1,399 / 1,420 |
+| 1, both ways, normal | 496 us / 1.2 ms | 879 us / 1.5 ms | 856 us / 1.3 ms | 32 ms / 1.7 ms | 1,207 / 961 | 1,327 / 854 |
+| 8, both ways, normal | 41 ms / 1.6 ms | 241 ms / 2.9 ms | 58 ms / 1.6 ms | 1.1 s / 3.4 ms | 1,778 / 2,398 | 1,426 / 2,405 |
 
-One normal stream and nothing urgent, eight rounds against the baseline: 1,160 to
-1,349 Mbit/s in one placement, 1,376 to 1,340 in the other, where the baseline
-stalls for up to a second.
+**Sealed** (before / after)
+
+| Bulk | p50, urgent off core 0 | p99, off core 0 | p50, on core 0 | p99, on core 0 | Bulk Mbit/s, off | Bulk Mbit/s, on |
+|---|---|---|---|---|---|---|
+| none | 99 us / 97 us | 138 us / 121 us | 117 us / 120 us | 149 us / 147 us |  |  |
+| 1, one way, `BatchBg` | 16 ms / 322 us | 64 ms / 537 us | 422 us / 376 us | 695 us / 533 us | 1,724 / 1,657 | 1,678 / 1,655 |
+| 8, one way, `BatchBg` | 61 ms / 1.1 ms | 147 ms / 1.6 ms | 41 ms / 1.1 ms | 81 ms / 1.6 ms | 1,867 / 1,875 | 1,801 / 1,863 |
+| 1, both ways, `BatchBg` | 4.2 ms / 590 us | 22 ms / 945 us | 843 us / 662 us | 2.4 ms / 1.0 ms | 1,850 / 1,887 | 1,851 / 1,880 |
+| 8, both ways, `BatchBg` | 13 ms / 1.8 ms | 68 ms / 3.1 ms | 42 ms / 2.5 ms | 84 ms / 3.3 ms | 2,082 / 2,210 | 2,089 / 2,190 |
+| 1, one way, normal | 16 ms / 328 us | 96 ms / 532 us | 481 us / 365 us | 641 us / 542 us | 1,707 / 1,645 | 1,099 / 1,533 |
+| 8, one way, normal | 2.7 s / 1.1 ms | 2.7 s / 2.5 ms | 877 us / 1.1 ms | 41 ms / 2.3 ms | 1,849 / 1,933 | 1,851 / 1,909 |
+| 1, both ways, normal | 1.4 ms / 584 us | 90 ms / 1.2 ms | 724 us / 639 us | 1.3 ms / 1.1 ms | 1,681 / 1,818 | 1,428 / 1,811 |
+| 8, both ways, normal | 49 ms / 1.4 ms | 150 ms / 31 ms | 42 ms / 1.5 ms | 161 ms / 15 ms | 1,862 / 2,097 | 1,825 / 2,082 |
+
+What it costs:
+
+- One normal connection both ways with urgent traffic beside it moves less
+  (clear: 1,207 to 961 and 1,327 to 854 Mbit/s), and the urgent round trip,
+  0.5 to 0.9 ms before where the urgent thread was off core 0, is 1.2 to 1.5 ms.
+  Before, one direction had nearly all of it; now both move alike.
+- With normal bulk one way and the urgent thread off core 0, the median is higher
+  than before (clear: 367 to 446 us with one connection, 812 to 951 us with
+  eight) though the p99 is not.
+- Sealed, eight normal connections both ways still have a p99 of 15 to 31 ms.
+
+Measured before on earlier builds and not again: 1 and 4 vCPUs, and one bulk
+stream with no urgent traffic at all.
 
 **The second TX queue is not used.** Measured on multiqueue taps in a user
 namespace. All LexWire traffic between two nodes is one UDP port pair, and the
@@ -452,6 +467,10 @@ host delivers it to the receive queue the pair was last sent from. Urgent frames
 on queue 2 moved the whole pair to and fro, frames of one connection overtook
 each other, and bulk fell from 1.9 Gbit/s to 13-31 Mbit/s. A source port of its
 own for urgent frames restored the bulk and gave no steady gain.
+
+**Blocking calls from another core** than the socket's: `write` and the sends
+returned `EAGAIN` on a full socket. They wait now, and a signal, a close or the
+task's exit ends the wait (`test_socket_migration.py`, tests 4 and 5).
 
 **Seen on the way, not changed.** Reading the TSC in the kernel is `rdmsr`, which
 traps under KVM (about 0.9 us a call). On a machine without a disk the "no block
