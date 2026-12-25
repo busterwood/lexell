@@ -10805,6 +10805,27 @@ fn demoteTruncatedF64Chains(g: mut &L2Graph) {
     if anyDR { replaceNodeRefs(g, &dRepl) }
 }
 
+fn collectDomPathBlocks(g: &L2Graph, dom: int, b: int, visStamp: mut &[]int, stamp: int, q: mut &[]int) {
+    while len(q) > 0 { let _d = pop(mut &q) }
+    let nb = len(g.blocks)
+    for pi in 0..len(g.blocks[b].preds) {
+        let p = g.blocks[b].preds[pi]
+        if p >= 0 && p < nb && p != dom && visStamp[p] != stamp {
+            visStamp[p] = stamp; append(mut &q, p)
+        }
+    }
+    var qi = 0
+    while qi < len(q) {
+        let k = q[qi]; qi += 1
+        for pi in 0..len(g.blocks[k].preds) {
+            let p = g.blocks[k].preds[pi]
+            if p >= 0 && p < nb && p != dom && visStamp[p] != stamp {
+                visStamp[p] = stamp; append(mut &q, p)
+            }
+        }
+    }
+}
+
 fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist: bool, allowPureArr: bool) {
     let nn = len(g.nodes)
     var repl = array(nn, i32(-1))
@@ -11110,6 +11131,9 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
     for _b in 0..nb {
         append(mut &blkSeenOp, []); append(mut &blkSeenA, []); append(mut &blkSeenB, []); append(mut &blkSeenId, []); append(mut &blkSeenSh, [])
     }
+    var cseVisStamp = array(nb, 0)
+    var cseStamp = 0
+    var csePathQ: []int = withCapacity(32)
     for b in 0..nb {
         var seenOp: []byte = withCapacity(32)
         var seenA: []i32 = withCapacity(32)
@@ -11133,9 +11157,11 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                 // Safepoints in RPO-intervening side-blocks (e.g. B5 between B2 and B6) do NOT execute on `dom -> b`.
                 spBetween = false
             } else {
-                // Diamond join or loop header: summarize all blocks between `dom` and `b` (plus loop body if `b` is a loop header!)
-                let scanEnd = if g.blocks[b].isLoopHeader && g.blocks[b].loopEndBlk >= b { g.blocks[b].loopEndBlk + 1 } else { b }
-                for k in (dom + 1)..scanEnd {
+                // Exact CFG backward-BFS from b's preds stopping at dom (ignores dead-end L2_RET side-blocks!).
+                cseStamp += 1
+                collectDomPathBlocks(g, dom, b, mut &cseVisStamp, cseStamp, mut &csePathQ)
+                for qi in 0..len(csePathQ) {
+                    let k = csePathQ[qi]
                     if blkHasSafepoint[k] { spBetween = true }
                     if blkMutShape[k] { shapeMut = true }
                     if blkMutGlobal[k] { globMut = true }
@@ -11275,8 +11301,8 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                 let isSlotLd = op == L2_LD_SLOT || op == L2_LD_SLOT_F64 || op == L2_LD_SLOT_I32
                 let ra = if op == L2_LD_GLOBAL || op == L2_CHECK_SLOT_CONTRACT || op == L2_CONST_I32 { nd.a } else { resolveRepl(&repl, nd.a) }
                 let rb = if isAluBin { resolveRepl(&repl, nd.b) } else if op == L2_LD_UPVAL { i32((int(nd.b) << 16) | (int(nd.c) & 0xFFFF)) } else { nd.b }
-                // Propagate known cap7 to slots 3..6 (skip per-slot `aux & 1` branch!)
-                if isSlotLd && int(rb) >= 3 && int(rb) < 7 {
+                // Propagate known cap7 to slots >= 3 (skip per-slot `aux & 1` branch!)
+                if isSlotLd && int(rb) >= 3 {
                     for si in 0..len(seenOp) {
                         if seenOp[si] == L2_CHECK_CAP7 && seenA[si] == ra {
                             g.nodes[nid].flags = g.nodes[nid].flags | NF_KNOWN_CAP7
@@ -11346,8 +11372,8 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                 let stPtr = resolveRepl(&repl, nd.a)
                 let stVal = resolveRepl(&repl, nd.c)
                 let stSh = u32(nd.imm64 & u64(0xFFFFFFFF))
-                // If storing to slot 3..6, propagate NF_KNOWN_CAP7 if L2_CHECK_CAP7 already dominates!
-                if int(nd.b) >= 3 && int(nd.b) < 7 {
+                // If storing to slot >= 3, propagate NF_KNOWN_CAP7 if L2_CHECK_CAP7 already dominates!
+                if int(nd.b) >= 3 {
                     for si in 0..len(seenOp) {
                         if seenOp[si] == L2_CHECK_CAP7 && seenA[si] == stPtr {
                             g.nodes[nid].flags = g.nodes[nid].flags | NF_KNOWN_CAP7
@@ -11768,13 +11794,35 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
         var loopHasArrGrow = false
         var loopHasNonF64ArrSt = false
         var loopHasNonI32ArrSt = false
-        // Mark all nodes defined inside the loop [hdr..endB]
+        // Mark all nodes defined inside the loop [hdr..endB]; compute reachesBackEdge so dead-end
+        // early-exit/L2_RET blocks (e.g. Emscripten `abort(); return;`) never poison loop LICM!
+        var reachesBE = array(endB - hdr + 1, false)
+        var beQ: []int = withCapacity(16)
+        for pi in 0..len(g.blocks[hdr].preds) {
+            let p = g.blocks[hdr].preds[pi]
+            if p >= hdr && p <= endB && !reachesBE[p - hdr] {
+                reachesBE[p - hdr] = true; append(mut &beQ, p)
+            }
+        }
+        var beQi = 0
+        while beQi < len(beQ) {
+            let k = beQ[beQi]; beQi += 1
+            if k == hdr { continue }
+            for pi in 0..len(g.blocks[k].preds) {
+                let p = g.blocks[k].preds[pi]
+                if p >= hdr && p <= endB && !reachesBE[p - hdr] {
+                    reachesBE[p - hdr] = true; append(mut &beQ, p)
+                }
+            }
+        }
         var defInLoop = array(len(g.nodes), false)
         for b in hdr..(endB + 1) {
             for pi in 0..len(g.blocks[b].phis) { defInLoop[g.blocks[b].phis[pi]] = true }
+            let canLoop = reachesBE[b - hdr]
             for ni in 0..len(g.blocks[b].nodes) {
                 let id = g.blocks[b].nodes[ni]
                 defInLoop[id] = true
+                if !canLoop { continue }
                 let nd = g.nodes[id]
                 if (nd.flags & NF_SAFEPOINT) != u16(0) { loopSafepoint = true; loopMutShape = true; loopMutGlobal = true; loopMutUpval = true; loopMutSlotMask = ~u64(0); loopUnknownSlotMut = true; loopWidenF64Slots = ~u32(0); loopWidenI32Slots = ~u32(0); loopMutArrLen = true; loopHasArrGrow = true; loopHasNonF64ArrSt = true; loopHasNonI32ArrSt = true }
                 if nd.op == L2_ST_SLOT {
@@ -11890,10 +11938,10 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
 
         // Hoist loop-invariant checks/loads from `hdr`, `hdr + 1` (single-pred), and `endB` (latch)!
         var hoistBlks: []int = [hdr]
-        if hdr + 1 <= endB && len(g.blocks[hdr + 1].preds) == 1 && g.blocks[hdr + 1].preds[0] == hdr {
+        if hdr + 1 <= endB && reachesBE[1] && len(g.blocks[hdr + 1].preds) == 1 && g.blocks[hdr + 1].preds[0] == hdr {
             append(mut &hoistBlks, hdr + 1)
         }
-        if endB > hdr + 1 && len(g.blocks[endB].nodes) > 0 {
+        if endB > hdr + 1 && reachesBE[endB - hdr] && len(g.blocks[endB].nodes) > 0 {
             // Only hoist unconditionally-safe CHECK_I32/CHECK_F64 from latch block `endB` (e.g. poly_dispatch_js `n`)!
             append(mut &hoistBlks, endB)
         }
@@ -12009,6 +12057,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
             var isGlobChain = array(len(g.nodes), false)
             var globOffMap = array(len(g.nodes), u32(0))
             for b in (hdr + 1)..(endB + 1) {
+                if !reachesBE[b - hdr] { continue }
                 var hoistedG: []int = []
                 var keptG: []int = withCapacity(len(g.blocks[b].nodes))
                 for ni in 0..len(g.blocks[b].nodes) {
@@ -13858,6 +13907,9 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
             append(mut &pSeenOp, []); append(mut &pSeenA, []); append(mut &pSeenB, []); append(mut &pSeenId, []); append(mut &pSeenExp, [])
             append(mut &pTaAddr, []); append(mut &pTaBase, [])
         }
+        var zVisStamp = array(nb, 0)
+        var zStamp = 0
+        var zPathQ: []int = withCapacity(32)
         for b in 0..nb {
             var sOp: []byte = withCapacity(24); var sA: []i32 = withCapacity(24); var sB: []i32 = withCapacity(24); var sId: []i32 = withCapacity(24); var sExp: []u32 = withCapacity(24)
             var tAddr: []u64 = withCapacity(8); var tBase: []i32 = withCapacity(8)
@@ -13868,16 +13920,18 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                     append(mut &tAddr, pTaAddr[dom][ti]); append(mut &tBase, pTaBase[dom][ti])
                 }
                 let isDir = len(g.blocks[b].preds) == 1 && g.blocks[b].preds[0] == dom && !g.blocks[b].isLoopHeader
-                let scanEnd = if g.blocks[b].isLoopHeader && g.blocks[b].loopEndBlk >= b { g.blocks[b].loopEndBlk + 1 } else { b }
                 var spB = false; var shB = false; var upvB = false; var lenB = false
-                if isDir {
-                    if g.hasSafepoints { for k in (dom + 1)..b { if bSp2[k] { spB = true; break } } }
-                } else {
-                    for k in (dom + 1)..scanEnd {
+                if !isDir {
+                    // Exact CFG backward-BFS from b's preds stopping at dom (ignores dead-end L2_RET side-blocks!).
+                    zStamp += 1
+                    collectDomPathBlocks(g, dom, b, mut &zVisStamp, zStamp, mut &zPathQ)
+                    for qi in 0..len(zPathQ) {
+                        let k = zPathQ[qi]
                         if bSp2[k] { spB = true }
                         if bSh2[k] { shB = true }
                         if bUpv2[k] { upvB = true }
                         if bLen2[k] { lenB = true }
+                        if spB && shB && upvB && lenB { break }
                     }
                 }
                 for si in 0..len(pSeenOp[dom]) {
@@ -20408,22 +20462,28 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
             ec.cb.movLoad64Sib(dst, x64_v3.R14, x64_v3.R11, 1, 8 + (slot - 3) * 8)
             append(mut &ec.hotLinks, L2HotLink{coldPatchAt: ec.cb.jmpRel32(), hotTarget: resumePos})
         } else {
-            ec.hb.movLoad32Sib(x64_v3.R11, x64_v3.R14, ptrR, 1, 4)
-            ec.hb.and32Imm(x64_v3.R11, 1)
-            let pCap7 = ec.hb.jccRel32(x64_v3.CC_NE)
-            ec.hb.movLoad32Sib(x64_v3.R11, x64_v3.R14, ptrR, 1, 4)
-            ec.hb.and32Imm(x64_v3.R11, -8)
-            ec.hb.test32RR(x64_v3.R11, x64_v3.R11)
-            addHotDeopt(ec, ec.hb.jccRel32(x64_v3.CC_E), snap)
-            ec.hb.movLoad64Sib(dst, x64_v3.R14, x64_v3.R11, 1, 8 + (slot - 3) * 8)
-            let pDone = ec.hb.jmpRel32()
-            ec.hb.patchRel32(pCap7, ec.hb.pos())
+            // Fast cap7 overflow-slot load (cold cap3 fallback; zero branch when NF_KNOWN_CAP7!)
+            var pCap3Ld = -1
+            if (nd.flags & NF_KNOWN_CAP7) == u16(0) {
+                ec.hb.testMem8ImmSib(x64_v3.R14, ptrR, 1, 4, byte(1))
+                pCap3Ld = ec.hb.jccRel32(x64_v3.CC_E)
+            }
             ec.hb.movLoad32Sib(x64_v3.R11, x64_v3.R14, ptrR, 1, 4)
             ec.hb.and32Imm(x64_v3.R11, -8)
             ec.hb.test32RR(x64_v3.R11, x64_v3.R11)
             addHotDeopt(ec, ec.hb.jccRel32(x64_v3.CC_E), snap)
             ec.hb.movLoad64Sib(dst, x64_v3.R14, x64_v3.R11, 1, 8 + (slot - 7) * 8)
-            ec.hb.patchRel32(pDone, ec.hb.pos())
+            if pCap3Ld >= 0 {
+                let resumeLd7 = ec.hb.pos()
+                let coldCap3Ld = ec.cb.pos()
+                append(mut &ec.coldLinks, L2ColdLink{hotPatchAt: pCap3Ld, coldTarget: coldCap3Ld})
+                ec.cb.movLoad32Sib(x64_v3.R11, x64_v3.R14, ptrR, 1, 4)
+                ec.cb.and32Imm(x64_v3.R11, -8)
+                ec.cb.test32RR(x64_v3.R11, x64_v3.R11)
+                addColdDeopt(ec, ec.cb.jccRel32(x64_v3.CC_E), snap)
+                ec.cb.movLoad64Sib(dst, x64_v3.R14, x64_v3.R11, 1, 8 + (slot - 3) * 8)
+                append(mut &ec.hotLinks, L2HotLink{coldPatchAt: ec.cb.jmpRel32(), hotTarget: resumeLd7})
+            }
         }
         if nd.physReg < i32(0) { storeGprToNode(g, ec, nid, dst) }
         return
@@ -20768,22 +20828,24 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
             ec.cb.movStore64Sib(x64_v3.R14, x64_v3.R11, 1, 8 + (slot - 3) * 8, x64_v3.R10)
             append(mut &ec.hotLinks, L2HotLink{coldPatchAt: ec.cb.jmpRel32(), hotTarget: afterSt})
         } else {
-            ec.hb.push(x64_v3.R10)
-            ec.hb.movLoad32Sib(x64_v3.R10, x64_v3.R14, ptrR, 1, 4)
-            ec.hb.and32Imm(x64_v3.R10, 1)
-            let pC7 = ec.hb.jccRel32(x64_v3.CC_NE)
-            ec.hb.movLoad32Sib(x64_v3.R10, x64_v3.R14, ptrR, 1, 4)
-            ec.hb.and32Imm(x64_v3.R10, -8)
-            ec.hb.movLoad64(x64_v3.R11, x64_v3.RSP, 0)
-            ec.hb.movStore64Sib(x64_v3.R14, x64_v3.R10, 1, 8 + (slot - 3) * 8, x64_v3.R11)
-            let pDone = ec.hb.jmpRel32()
-            ec.hb.patchRel32(pC7, ec.hb.pos())
-            ec.hb.movLoad32Sib(x64_v3.R10, x64_v3.R14, ptrR, 1, 4)
-            ec.hb.and32Imm(x64_v3.R10, -8)
-            ec.hb.movLoad64(x64_v3.R11, x64_v3.RSP, 0)
-            ec.hb.movStore64Sib(x64_v3.R14, x64_v3.R10, 1, 8 + (slot - 7) * 8, x64_v3.R11)
-            ec.hb.patchRel32(pDone, ec.hb.pos())
-            ec.hb.pop(x64_v3.R10)
+            // Fast cap7 overflow-slot store (cold cap3 fallback; zero push/pop, zero branch when NF_KNOWN_CAP7!)
+            var pCap3St = -1
+            if (nd.flags & NF_KNOWN_CAP7) == u16(0) {
+                ec.hb.testMem8ImmSib(x64_v3.R14, ptrR, 1, 4, byte(1))
+                pCap3St = ec.hb.jccRel32(x64_v3.CC_E)
+            }
+            ec.hb.movLoad32Sib(x64_v3.R11, x64_v3.R14, ptrR, 1, 4)
+            ec.hb.and32Imm(x64_v3.R11, -8)
+            ec.hb.movStore64Sib(x64_v3.R14, x64_v3.R11, 1, 8 + (slot - 7) * 8, x64_v3.R10)
+            if pCap3St >= 0 {
+                let afterSt7 = ec.hb.pos()
+                let coldCap3St = ec.cb.pos()
+                append(mut &ec.coldLinks, L2ColdLink{hotPatchAt: pCap3St, coldTarget: coldCap3St})
+                ec.cb.movLoad32Sib(x64_v3.R11, x64_v3.R14, ptrR, 1, 4)
+                ec.cb.and32Imm(x64_v3.R11, -8)
+                ec.cb.movStore64Sib(x64_v3.R14, x64_v3.R11, 1, 8 + (slot - 3) * 8, x64_v3.R10)
+                append(mut &ec.hotLinks, L2HotLink{coldPatchAt: ec.cb.jmpRel32(), hotTarget: afterSt7})
+            }
         }
         if isTrans {
             let ptrR2 = loadGprOrReg(g, ec, ptrId, x64_v3.R11)
