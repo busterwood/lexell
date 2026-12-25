@@ -93,6 +93,7 @@ pub type L2JitCtx = record {
     pub bridgeAddr: int
     pub fnTableAddr: int
     pub schemaInitFnAddr: int
+    pub schemaInitClosureAddr: int
     pub schemaSlotRepsAddr: int
     pub schemaProtoAddr: int
     pub hstrFlatAddr: int
@@ -14446,8 +14447,13 @@ fn runBackwardScanRegalloc(g: mut &L2Graph): bool {
                 }
                 if bestVictim >= 0 {
                     let ow = gprOwner[bestVictim]
-                    let ns = len(natSpillMinDef)
-                    append(mut &natSpillMinDef, int(g.nodes[ow].defPos))
+                    let owDef = int(g.nodes[ow].defPos); let owEnd = int(g.nodes[ow].lastUsePos)
+                    var ns = -1
+                    for si in 0..len(natSpillMinDef) {
+                        if natSpillMinDef[si] > owEnd { ns = si; break }
+                    }
+                    if ns < 0 { ns = len(natSpillMinDef); append(mut &natSpillMinDef, INF_POS) }
+                    if owDef < natSpillMinDef[ns] { natSpillMinDef[ns] = owDef }
                     g.nodes[ow].physReg = i32(-1)
                     g.nodes[ow].spillSlot = i32(ns)
                     gprMinDef[bestVictim] = gprPrevMinDef[bestVictim]
@@ -14488,6 +14494,127 @@ fn runBackwardScanRegalloc(g: mut &L2Graph): bool {
         pos -= 1
     }
 
+    // Post-scan Hole-Fill + Weight-Ordered Spill-Slot Packing:
+    //   1) Evictions can leave free interval holes in GPRs/XMMs; recover highest-weight spills into them.
+    //   2) Re-pack remaining native spill slots in decreasing weight order so hot loop spills land in
+    //      compact disp8 [RSP + 0..120] slots (slots 0..15) and disjoint intervals share slots tightly.
+    var spillCands: []int = []
+    for i in 0..nn {
+        let nd = g.nodes[i]
+        if (nd.flags & NF_DEAD) == u16(0) && nd.spillSlot >= i32(0) && nd.rep != REP_NONE {
+            append(mut &spillCands, i)
+        }
+    }
+    var numSpillSlots = len(natSpillMinDef)
+    if len(spillCands) > 0 {
+        // Insertion sort descending by weight (tie-break: shorter span first)
+        for ci in 1..len(spillCands) {
+            let key = spillCands[ci]
+            let kw = weight[key]
+            let ks = int(g.nodes[key].lastUsePos) - int(g.nodes[key].defPos)
+            var cj = ci - 1
+            while cj >= 0 {
+                let prev = spillCands[cj]
+                let pw = weight[prev]
+                if pw > kw || (pw == kw && (int(g.nodes[prev].lastUsePos) - int(g.nodes[prev].defPos)) <= ks) { break }
+                spillCands[cj + 1] = prev
+                cj -= 1
+            }
+            spillCands[cj + 1] = key
+        }
+        // Build exact interval lists per GPR and XMM for hole-fill
+        var gprDef: [][]int = []; var gprEnd: [][]int = []
+        var xmmDef: [][]int = []; var xmmEnd: [][]int = []
+        for _r in 0..16 {
+            append(mut &gprDef, []); append(mut &gprEnd, [])
+            append(mut &xmmDef, []); append(mut &xmmEnd, [])
+        }
+        for i in 0..nn {
+            let nd = g.nodes[i]
+            if (nd.flags & NF_DEAD) != u16(0) || nd.physReg < i32(0) || nd.rep == REP_NONE { continue }
+            let pr = int(nd.physReg)
+            if pr >= 0 && pr < 16 {
+                if isXmmRep(nd.rep) {
+                    append(mut &xmmDef[pr], int(nd.defPos))
+                    append(mut &xmmEnd[pr], int(nd.lastUsePos))
+                } else {
+                    append(mut &gprDef[pr], int(nd.defPos))
+                    append(mut &gprEnd[pr], int(nd.lastUsePos))
+                }
+            }
+        }
+        for ci in 0..len(spillCands) {
+            let vid = spillCands[ci]
+            let nd = g.nodes[vid]
+            let d = int(nd.defPos); let e = int(nd.lastUsePos)
+            let xCall = crossesCall[vid]
+            if isXmmRep(nd.rep) {
+                if !xCall {
+                    for xr in 2..16 {
+                        var clash = false
+                        let ds = &xmmDef[xr]; let es = &xmmEnd[xr]
+                        for k in 0..len(ds) {
+                            if ds[k] <= e && d <= es[k] { clash = true; break }
+                        }
+                        if !clash {
+                            g.nodes[vid].physReg = i32(xr)
+                            g.nodes[vid].spillSlot = i32(-1)
+                            append(mut &xmmDef[xr], d); append(mut &xmmEnd[xr], e)
+                            break
+                        }
+                    }
+                }
+            } else {
+                let pool = if xCall { &calleeGprs } else { &allGprs }
+                for pi in 0..len(pool) {
+                    let r = pool[pi]
+                    var clash = false
+                    let ds = &gprDef[r]; let es = &gprEnd[r]
+                    for k in 0..len(ds) {
+                        if ds[k] <= e && d <= es[k] { clash = true; break }
+                    }
+                    if !clash {
+                        g.nodes[vid].physReg = i32(r)
+                        g.nodes[vid].spillSlot = i32(-1)
+                        append(mut &gprDef[r], d); append(mut &gprEnd[r], e)
+                        if r == x64_v3.R13 || r == x64_v3.RSI || r == x64_v3.RDI ||
+                           r == x64_v3.RBP || r == x64_v3.R12 {
+                            g.usedCalleeMask = g.usedCalleeMask | (u32(1) << r)
+                        }
+                        break
+                    }
+                }
+            }
+        }
+        // First-fit exact spill-slot packing in decreasing weight order
+        var slotDef: [][]int = []
+        var slotEnd: [][]int = []
+        for ci in 0..len(spillCands) {
+            let vid = spillCands[ci]
+            if g.nodes[vid].spillSlot < i32(0) { continue }
+            let d = int(g.nodes[vid].defPos); let e = int(g.nodes[vid].lastUsePos)
+            var slot = -1
+            for si in 0..len(slotDef) {
+                var clash = false
+                let ds = &slotDef[si]; let es = &slotEnd[si]
+                for k in 0..len(ds) {
+                    if ds[k] <= e && d <= es[k] { clash = true; break }
+                }
+                if !clash { slot = si; break }
+            }
+            if slot < 0 {
+                slot = len(slotDef)
+                append(mut &slotDef, [d])
+                append(mut &slotEnd, [e])
+            } else {
+                append(mut &slotDef[slot], d)
+                append(mut &slotEnd[slot], e)
+            }
+            g.nodes[vid].spillSlot = i32(slot)
+        }
+        numSpillSlots = len(slotDef)
+    }
+
     // Compute per-cold-call caller-saved GPR & XMM masks for hot values saved across cold side-block calls
     var maxSaveSlots = 0
     for ci in 0..len(callPositions) {
@@ -14521,7 +14648,7 @@ fn runBackwardScanRegalloc(g: mut &L2Graph): bool {
         }
     }
     g.numColdSaveSlots = maxSaveSlots
-    g.numNativeSpills = len(natSpillMinDef)
+    g.numNativeSpills = numSpillSlots
     g.numGcSpills = len(gcSpillMinDef)
     g.gcSpillBase = g.frameSize
     g.callWinBase = g.frameSize + g.numGcSpills + 3
@@ -21899,6 +22026,22 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
         ec.hb.orRR(x64_v3.RDX, x64_v3.R9)
         ec.hb.movStore64(x64_v3.RBX, winBytes, x64_v3.RDX)
         ec.hb.movStore64(x64_v3.RBX, winBytes - 8, x64_v3.RDX)
+        // Swap callee slot [RBX + winBytes - 24] to initClosure if forwarded initFn usesUpvals
+        ec.hb.mov32RR(x64_v3.R9, x64_v3.RDX)
+        ec.hb.movLoad32Sib(x64_v3.R9, x64_v3.R14, x64_v3.R9, 1, 0)
+        ec.hb.and32Imm(x64_v3.R9, 0x7FFFFFFF)
+        ec.hb.cmp32Imm(x64_v3.R9, js_cage.SCHEMA_PROTO_SLOTS)
+        let pIcOob = ec.hb.jccRel32(x64_v3.CC_AE)
+        ec.hb.movImm64(x64_v3.R11, js_val.intBitsToU64(ctx.schemaInitClosureAddr))
+        ec.hb.movLoad32Sib(x64_v3.R9, x64_v3.R11, x64_v3.R9, 4, 0)
+        ec.hb.test32RR(x64_v3.R9, x64_v3.R9)
+        let pIcZero = ec.hb.jccRel32(x64_v3.CC_E)
+        ec.hb.movImm64(x64_v3.R11, js_val.TAG_OBJ)
+        ec.hb.orRR(x64_v3.R9, x64_v3.R11)
+        ec.hb.movStore64(x64_v3.RBX, winBytes - 24, x64_v3.R9)
+        let pIcDone = ec.hb.pos()
+        ec.hb.patchRel32(pIcOob, pIcDone)
+        ec.hb.patchRel32(pIcZero, pIcDone)
         ec.hb.addImm(x64_v3.RBX, winBytes)
         ec.hb.callReg(x64_v3.R10)
         ec.hb.subImm(x64_v3.RBX, winBytes)
