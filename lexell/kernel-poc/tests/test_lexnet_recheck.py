@@ -19,6 +19,11 @@ policy rows or the table of external addresses is replaced:
                                                          given to the system
     answer from where the service has sent to            given to the service
 Both without a table of external addresses and with one.
+
+    port 30000..39999, a service's: this node, loopback  EACCES, IPv4, IPv6 and v4-mapped
+    the same outside, node list unknown, own subnet      EACCES
+    the same outside, node list known                    connects, sends and hears
+    accepted from a client on such a port                send, sendto and sendmsg work
 """
 
 from __future__ import annotations
@@ -144,10 +149,11 @@ static void vips(int n, uint32_t generation, uint32_t slots) {
 static unsigned char head[397312];
 static void rules(int ten) {
     struct { uint32_t start; uint16_t cls, pad; } r[2] = { { 0x0a000202, 1030, 0 }, { 0x0a000203, 1024, 0 } };
-    uint32_t one = 1, me = 0x0a00020f;
+    /* the cluster: this node, one next to it and one in another subnet */
+    uint32_t n = 3, nodes[3] = { 0x0a00020f, 0x0a000263, 0xc6336407 };
     uint16_t v[3] = { @HOSTPORT@, @HOSTPORT@, 0 };
     memset(head, 0, sizeof head);
-    memcpy(head, &one, 4); memcpy(head + 64, &me, 4);
+    memcpy(head, &n, 4); memcpy(head + 64, nodes, sizeof nodes);
     unsigned char *rule = head + 4096 + 10 * 128;
     rule[0] = ten ? 6 : 255;
     if (ten) memcpy(rule + 2, v, 6);
@@ -253,6 +259,84 @@ static void unsolicited(int round, const char *stranger, const char *system_name
     if (waitpid(p, &st, 0) != p || !WIFEXITED(st)) die("tenant");
     bad += WEXITSTATUS(st);
     close(sys); close(go[0]); close(go[1]); close(ready[0]); close(ready[1]);
+}
+
+/* ---- the ports of the nodes' wire range --------------------------------- */
+
+static struct sockaddr_in at4(const char *ip, int port) {
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port) };
+    inet_pton(AF_INET, ip, &a.sin_addr);
+    return a;
+}
+/* 0, or the error of connect */
+static int tried(const char *ip, int port, int *out) {
+    int fd, rc;
+    if (strchr(ip, ':')) {
+        struct sockaddr_in6 a = { .sin6_family = AF_INET6, .sin6_port = htons(port) };
+        inet_pton(AF_INET6, ip, &a.sin6_addr);
+        fd = socket(AF_INET6, SOCK_STREAM, 0);
+        rc = connect(fd, (void *)&a, sizeof a) ? errno : 0;
+    } else {
+        struct sockaddr_in a = at4(ip, port);
+        fd = tcp();
+        rc = connect(fd, (void *)&a, sizeof a) ? errno : 0;
+    }
+    if (out) *out = fd; else close(fd);
+    return rc;
+}
+static int sent(int fd, const char *ip, int port) {
+    struct sockaddr_in a = at4(ip, port);
+    return sendto(fd, "q", 1, 0, (void *)&a, sizeof a) == 1 ? 0 : errno;
+}
+
+static void wireports(int zoned, const char *prefix) {
+    int here = listener(35000), here_udp = udp(35000), l = listener(8003), go[2];
+    char name[64];
+    if (pipe(go)) die("pipe");
+#define CASE(what, want, got) (snprintf(name, sizeof name, "%s-%s", prefix, what), report(name, want, got))
+    pid_t p = fork();
+    if (!p) {
+        bad = 0;
+        pin(1);
+        become(515, 2, 15, 8003);
+        CASE("loopback", EACCES, tried("127.0.0.1", 35000, NULL));
+        CASE("this-node", EACCES, tried("10.0.2.15", 35000, NULL));
+        CASE("loopback-v6", EACCES, tried("::1", 35000, NULL));
+        CASE("loopback-mapped", EACCES, tried("::ffff:127.0.0.1", 35000, NULL));
+        CASE("this-node-mapped", EACCES, tried("::ffff:10.0.2.15", 35000, NULL));
+        CASE("other-node", EACCES, tried("10.0.2.99", 35000, NULL));
+        CASE("other-node-mapped", EACCES, tried("::ffff:10.0.2.99", 35000, NULL));
+        if (zoned) CASE("far-node", EACCES, tried("198.51.100.7", 35000, NULL));
+        int u = socket(AF_INET, SOCK_DGRAM, 0);
+        CASE("udp-loopback", EACCES, sent(u, "127.0.0.1", 35000));
+        CASE("udp-this-node", EACCES, sent(u, "10.0.2.15", 35000));
+        CASE("udp-subnet-broadcast", EACCES, sent(u, "10.0.2.255", 35000));
+        int c = -1;
+        CASE("outside", zoned ? 0 : EACCES, tried("10.0.2.2", @WIREPORT@, &c));
+        if (zoned) {
+            CASE("outside-send", 1, (int)send(c, "x", 1, MSG_NOSIGNAL));
+            CASE("outside-hears", ALIVE, hear(c));
+        }
+        CASE("outside-udp", zoned ? 0 : EACCES, sent(u, "10.0.2.2", @WIREUDP@));
+        if (zoned) CASE("outside-udp-answer", 0, datagram(u, 3000));
+        /* Accepted from a client whose own port is one of them. */
+        int fd = take(l);
+        char b = 'x';
+        struct iovec v = { &b, 1 };
+        struct msghdr m = { .msg_iov = &v, .msg_iovlen = 1 };
+        CASE("accepted-send", 0, send(fd, "x", 1, MSG_NOSIGNAL) == 1 ? 0 : errno);
+        CASE("accepted-sendto", 0, sendto(fd, "x", 1, MSG_NOSIGNAL, NULL, 0) == 1 ? 0 : errno);
+        CASE("accepted-sendmsg", 0, sendmsg(fd, &m, MSG_NOSIGNAL) == 1 ? 0 : errno);
+        _exit(bad);
+    }
+    struct sockaddr_in mine = at4("127.0.0.1", 35001), to = at4("127.0.0.1", 8003);
+    int fd = tcp(), one = 1, st = 0;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    if (bind(fd, (void *)&mine, sizeof mine) || connect(fd, (void *)&to, sizeof to)) die("client on a wire port");
+    if (waitpid(p, &st, 0) != p || !WIFEXITED(st)) die("tenant");
+    bad += WEXITSTATUS(st);
+    close(fd); close(here); close(here_udp); close(l); close(go[0]); close(go[1]);
+#undef CASE
 }
 
 static void inbound(void) {
@@ -361,10 +445,12 @@ int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     pin(0);
     unsolicited(1, "udp-stranger", "udp-stranger-system", "udp-answer");
+    wireports(0, "wire");
     inbound();
     outbound();
     loopback();
     unsolicited(2, "udp-zoned-stranger", "udp-zoned-stranger-system", "udp-zoned-answer");
+    wireports(1, "wire-zoned");
     printf("PROBE_DONE mismatches=%d\n", bad);
     return 0;
 }
@@ -378,6 +464,17 @@ def bound(kind: int = socket.SOCK_STREAM) -> socket.socket:
         s = socket.socket(socket.AF_INET, kind)
         try:
             s.bind(("127.0.0.1", 40000 + int.from_bytes(os.urandom(2), "big") % 20000))
+            return s
+        except OSError:
+            s.close()
+
+
+def wire_port(kind: int = socket.SOCK_STREAM) -> socket.socket:
+    """A socket on a port in the range of the nodes' wire ports (30000..39999)."""
+    while True:
+        s = socket.socket(socket.AF_INET, kind)
+        try:
+            s.bind(("127.0.0.1", 30000 + int.from_bytes(os.urandom(2), "big") % 10000))
             return s
         except OSError:
             s.close()
@@ -428,7 +525,12 @@ def main() -> int:
         answerer = bound(socket.SOCK_DGRAM)
         stranger = bound(socket.SOCK_DGRAM)
         udp_tenant, udp_system = free_port(socket.SOCK_DGRAM), free_port(socket.SOCK_DGRAM)
+        wire = wire_port()
+        wire.listen(4)
+        wire_udp = wire_port(socket.SOCK_DGRAM)
+        wired: list[socket.socket] = []
         src = PROBE_C.replace("@HOSTPORT@", str(host_port)).replace("@UDPPORT@", str(answerer.getsockname()[1]))
+        src = src.replace("@WIREPORT@", str(wire.getsockname()[1])).replace("@WIREUDP@", str(wire_udp.getsockname()[1]))
         for tag, name in (("DROP_CAPS", "SYS_LEXELL_DROP_CAPS"), ("SET_VIP", "SYS_LEXELL_SET_VIP_TABLE"),
                           ("SET_SVC", "SYS_LEXELL_SET_SERVICE_CTX")):
             src = src.replace(f"@{tag}@", syscall_nr(name))
@@ -476,7 +578,12 @@ def main() -> int:
                         seen.add(phase)
                         for port in (udp_tenant, udp_system):
                             stranger.sendto(b"x", ("127.0.0.1", port))
-                ready = select.select([server, answerer], [], [], 0.05)[0]
+                ready = select.select([server, answerer, wire, wire_udp], [], [], 0.05)[0]
+                if wire in ready:
+                    wired.append(wire.accept()[0])
+                    wired[-1].sendall(b"y")
+                if wire_udp in ready:
+                    wire_udp.sendto(b"a", wire_udp.recvfrom(64)[1])
                 if server in ready:
                     outbound.append(server.accept()[0])
                 if answerer in ready:
@@ -487,7 +594,7 @@ def main() -> int:
             qemu.kill()
             qemu.wait()
             out.close()
-            for c in [server, answerer, stranger, *inbound, *outbound]:
+            for c in [server, answerer, stranger, wire, wire_udp, *wired, *inbound, *outbound]:
                 c.close()
         log = serial.read_text(errors="replace").replace("\r", "")
         for line in log.splitlines():

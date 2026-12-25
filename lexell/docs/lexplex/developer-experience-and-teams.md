@@ -134,7 +134,7 @@ Suppose the **`checkout`** team deploys a Node.js v26 web service (`checkout-web
 - **O(1) fail-closed Ring-0 VIP bitmask (`0` locks, `0` `iptables`):**
   - `authorizer.payments.lex` declared `visibility: [checkout]` **and** `checkout`'s `TeamGrant` allows `authorizer.payments.lex` → Ring 0 sets bit `2` in `VipRouteEntry.allowedTeamsMask` → `checkout-web` gets **`200 OK`**.
   - `ledger-db.payments.lex` is `visibility: private` → bit `2` is clear → `checkout-web` calling `connect("ledger-db.payments.lex:5432")` fails immediately inside Ring 0 with **`-EACCES` (`errno = 13`)**.
-  - Any tenant attempting raw non-VIP east-west traffic to cluster management ports (`9440..9442`) or node underlay ports (`30000..39999`) is likewise blocked in Ring 0 with **`-EACCES`**.
+  - Any tenant attempting raw non-VIP east-west traffic to the nodes' own ports (`9440..9445`) or to a node's underlay ports (`30000..39999`) is likewise blocked in Ring 0 with **`-EACCES`**. The second range is closed only towards cluster nodes, the node itself and loopback (and the local subnet while the node list is not known): a server outside the cluster may be called on any such port.
 - **Shared RAM, isolated secrets:** Both teams still share read-only `glibc`, Go, PostgreSQL, and Node.js pages in physical RAM via `LexCAS SHARE_RO` (**`444 KiB`** incremental RAM per extra container across teams), while `/run/team-secrets/` is decrypted only for the owning team (`mode 0400`, `uid = uidBase + svcIdx`).
 - **Audited policy rejections:** Any team attempting `qos: critical`, exceeding `max_memory`, reading another team's logs/secrets, or deploying into another team's namespace is rejected with **`403 Forbidden`** and emits a structured RFC 5424 `AUTH_REJECT` Syslog alert.
 

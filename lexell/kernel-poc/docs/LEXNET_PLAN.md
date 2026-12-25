@@ -320,7 +320,10 @@ Not built:
 
 - Ingress for UDP. No service gets a datagram from outside unless it asked for it
   (section 9); one with egress rules must be allowed to send there as well.
-- Ports 9440-9444 and 30000-39999 stay closed to services at external addresses too.
+- Ports 9440-9445 (9445 is LexWire's) stay closed to services at external addresses too.
+  30000-39999 are closed only towards a node's address, this node and loopback (and
+  the local subnet while no table names the nodes; over IPv6 always the local segment,
+  as the table has no IPv6 addresses of the nodes).
 
 ## 5. Slices
 
