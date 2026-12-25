@@ -83,6 +83,12 @@ pub const CAGE_EXC_FLAG_OFF: u32         = 0x00010050
 pub const CAGE_OBJ_PROTO_DIRTY_OFF: u32  = 0x00010054
 pub const CAGE_GLOBAL_CONST_EPOCH_OFF: u32 = 0x00010058
 pub const CAGE_PROTO_EPOCH_OFF: u32      = 0x0001005C
+pub const CAGE_IMMIX_RING_HEAD_OFF: u32  = 0x00010060
+pub const CAGE_IMMIX_RING_TAIL_OFF: u32  = 0x00010064
+pub const CAGE_IMMIX_RING_PTR_OFF: u32   = 0x00010068
+pub const CAGE_IMMIX_REFILL_FN_OFF: u32  = 0x00010070
+const IMMIX_HOLE_RING_CAP: int           = 256
+const IMMIX_HOLE_RING_SCRATCH_OFF: int   = 2048 // gcScratch[2048..4095] (u32 idx 512..1023)
 pub const JIT_ROPE_CAP: int              = 4096
 pub const JIT_ROPE_POOL_BYTES: int       = 131072
 pub const HSTR_INFO_SLOTS: int           = 67108864
@@ -524,7 +530,7 @@ fn (h: &Heap) majorThresholdFloor(): int {
     return f
 }
 
-pub fn emptyGcX64(): js_gc_x64.GcX64 { return js_gc_x64.GcX64{code: nullPtr()} }
+pub fn emptyGcX64(): js_gc_x64.GcX64 { return js_gc_x64.GcX64{code: nullPtr(), fastRefillAddr: 0} }
 
 pub fn newHeap(): Heap {
     let cage = cMmap(nullPtr(), CAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)
@@ -894,6 +900,10 @@ pub fn newHeap(): Heap {
     h.writeU64(CAGE_STACK_LIM_OFF, u64(0x7FFFFFFFFFFFFFFF))
     h.writeU32(CAGE_OP_BUDGET_OFF, u32(0xFFFFFFFF))
     h.writeU32(CAGE_QUOTA_FLAG_OFF, u32(0))
+    h.writeU32(CAGE_IMMIX_RING_HEAD_OFF, u32(0))
+    h.writeU32(CAGE_IMMIX_RING_TAIL_OFF, u32(0))
+    h.writeU64(CAGE_IMMIX_RING_PTR_OFF, js_val.intBitsToU64(h.gcScratchAddr + IMMIX_HOLE_RING_SCRATCH_OFF))
+    h.writeU64(CAGE_IMMIX_REFILL_FN_OFF, js_val.intBitsToU64(h.gcX64.fastRefillAddr))
     if h.immixMode {
         let _ok = h.immixRefillHole(64)
     }
@@ -935,6 +945,7 @@ pub fn (h: mut &Heap) nurseryNormalize() {
         if (h.nurseryBase >= NURSERY_BASE && h.nurseryBase < IMMIX_BASE) || (h.nurseryLimit >= NURSERY_BASE && h.nurseryLimit <= IMMIX_BASE) {
             // Legacy semi-space test or embedder pinned nurseryLimit inside [NURSERY_BASE..IMMIX_BASE): switch to semi-space!
             h.immixMode = false
+            h.immixClearHoleRing()
             if h.nurseryBase >= IMMIX_BASE {
                 let req = if h.nurseryLimit >= NURSERY_BASE && h.nurseryLimit <= NURSERY_HARD_END { h.nurseryLimit - NURSERY_BASE } else { NURSERY_INITIAL }
                 h.nurseryBase = NURSERY_BASE
@@ -975,8 +986,12 @@ pub fn (h: mut &Heap) syncCageNurseryToMem() {
     if !isNull(h.cage) {
         h.writeU32(CAGE_NURSERY_TOP_OFF, h.nurseryTop)
         var effLim = h.nurseryLimit
+        if h.immixMode && h.immixStickyBudget < IMMIX_STICKY_BUDGET_MIN {
+            h.immixClearHoleRing()
+        }
         if h.needMajorGc {
             effLim = u32(0)
+            h.immixClearHoleRing()
         } else if h.gcPhase != GC_IDLE {
             let hasWork = if h.immixMode {
                 h.gcPhase == GC_SWEEP_STR || h.immixMajGreyTail > 0 || len(h.majorGreyQueue) > 0
@@ -992,6 +1007,16 @@ pub fn (h: mut &Heap) syncCageNurseryToMem() {
 pub fn (h: mut &Heap) syncCageNurseryFromMem() {
     if !isNull(h.cage) {
         h.nurseryTop = h.readU32(CAGE_NURSERY_TOP_OFF)
+        if h.immixMode {
+            let memLim = h.readU32(CAGE_NURSERY_LIM_OFF)
+            if memLim >= IMMIX_BASE && memLim <= IMMIX_END && memLim != h.nurseryLimit {
+                h.nurseryLimit = memLim
+                h.immixCurLim = memLim
+                if h.nurseryTop <= memLim { h.nurseryBase = h.nurseryTop }
+                h.nurserySize = if memLim > h.nurseryBase { memLim - h.nurseryBase } else { u32(0) }
+                h.nurserySurvivorEnd = h.nurseryBase
+            }
+        }
     }
 }
 
@@ -6059,7 +6084,7 @@ fn (h: mut &Heap) finalizeMajorGc(): int {
         u32(768 * 1024 * 1024)
     }
     let reclaimedVar = if (h.oldVarTop - OLD_VAR_BASE) > varCompThresh { h.compactOldVarSlab() } else { 0 }
-    h.clearSchemaInitFns()
+    if !h.immixMode { h.clearSchemaInitFns() }
     h.clearMegaCaches()
     h.majorGcRuns += 1
     h.needMajorGc = false
@@ -6246,6 +6271,7 @@ pub fn (h: mut &Heap) trimForBackground() {
         let _r = h.compactOldVarSlab()
     }
     if h.immixMode {
+        h.immixClearHoleRing()
         h.immixCurBlk = -1
         let _ok = h.immixRefillHole(64)
     } else {
@@ -6294,6 +6320,7 @@ pub fn (h: mut &Heap) trimForBackground() {
 
 pub fn (h: mut &Heap) setImmixMode(on: bool) {
     if on == h.immixMode { return }
+    h.immixClearHoleRing()
     if on {
         h.immixMode = true
         h.immixCurBlk = -1
@@ -6310,6 +6337,27 @@ pub fn (h: mut &Heap) setImmixMode(on: bool) {
         h.nurseryTop = NURSERY_BASE
         h.nurseryAdaptive = true
         h.syncCageNurseryToMem()
+    }
+}
+
+fn (h: mut &Heap) immixClearHoleRing() {
+    if !isNull(h.cage) {
+        if !isNull(h.gcScratch) {
+            let rHead = int(h.readU32(CAGE_IMMIX_RING_HEAD_OFF))
+            let rTail = int(h.readU32(CAGE_IMMIX_RING_TAIL_OFF))
+            if rHead < rTail && rTail <= IMMIX_HOLE_RING_CAP {
+                var unused = 0
+                for ri in rHead..rTail {
+                    let s = u32(cPeekI32(h.gcScratch, 512 + ri * 2) & 0xFFFFFFFF)
+                    let e = u32(cPeekI32(h.gcScratch, 512 + ri * 2 + 1) & 0xFFFFFFFF)
+                    if e > s { unused += int(e - s) }
+                }
+                h.immixYoungBytes -= unused
+                if h.immixYoungBytes < 0 { h.immixYoungBytes = 0 }
+            }
+        }
+        h.writeU32(CAGE_IMMIX_RING_HEAD_OFF, u32(0))
+        h.writeU32(CAGE_IMMIX_RING_TAIL_OFF, u32(0))
     }
 }
 
@@ -6379,10 +6427,7 @@ fn (h: mut &Heap) pushImmixFreeBlock(blk: int) {
     append(mut &h.immixFreeBlocks, (blk << 16) | 1)
 }
 
-fn (h: mut &Heap) immixRefillHole(minBytes: int): bool {
-    var needLines = (minBytes + 255) >> 8
-    if needLines < 12 { needLines = 12 } // 3 KiB min hole: catches 6 KiB Splay PayloadTrees while minimizing bridge calls!
-    if needLines > IMMIX_LINES_PER_BLK { return false }
+fn (h: mut &Heap) immixNextHoleRaw(needLines: int, maxSpanBlks: int, budgetLim: int): u64 {
     while true {
         if h.immixCurBlk >= 0 {
             let blk = h.immixCurBlk
@@ -6420,41 +6465,35 @@ fn (h: mut &Heap) immixRefillHole(minBytes: int): bool {
                     }
                 }
                 cur = e
-                if e - s >= needLines {
-                    if len(h.immixProf) >= 8 { h.immixProf[5] += 1; h.immixProf[6] += 1 }
+                // 512B card-align holes (even 256B line boundaries) so young writes NEVER share a 512B card with old live objects!
+                let s2 = (s + 1) & (~1)
+                let e2 = e & (~1)
+                if e2 - s2 >= needLines {
+                    if len(h.immixProf) >= 8 { h.immixProf[6] += 1 }
                     let blkBase = IMMIX_BASE + u32(blk << IMMIX_BLOCK_SHIFT)
-                    let holeStart = blkBase + u32(s << IMMIX_LINE_SHIFT)
-                    let holeEnd = blkBase + u32(e << IMMIX_LINE_SHIFT)
+                    let holeStart = blkBase + u32(s2 << IMMIX_LINE_SHIFT)
+                    let holeEnd = blkBase + u32(e2 << IMMIX_LINE_SHIFT)
                     h.immixCurLineCursor = e
-                    h.immixCurHoleStart = holeStart
-                    h.immixCurLim = holeEnd
                     h.immixYoungBytes += int(holeEnd - holeStart)
                     if h.immixBlockState[blk] != IMMIX_BLK_YOUNG {
                         h.immixBlockState[blk] = IMMIX_BLK_YOUNG
                         append(mut &h.immixYoungBlocks, blk)
                     }
-                    h.nurseryBase = holeStart
-                    h.nurseryTop = holeStart
-                    h.nurseryLimit = holeEnd
-                    h.nurserySize = holeEnd - holeStart
-                    h.nurserySurvivorEnd = holeStart
-                    if h.gcPhase != GC_IDLE { h.markTripwire = holeStart + u32(256 * 1024) }
-                    h.syncCageNurseryToMem()
-                    return true
+                    return (u64(holeEnd) << 32) | u64(holeStart)
                 }
             }
             h.immixCurBlk = -1
         }
-        if h.immixYoungBytes >= h.immixStickyBudget { return false }
+        if h.immixYoungBytes >= budgetLim { return u64(0) }
         // Classic Immix priority: recycle partially-empty blocks FIRST (keeps working set compact!),
-        // then coalesced free runs (up to 1 MiB!), then fresh blocks (up to 1 MiB!).
+        // then coalesced free runs, then fresh blocks.
         if len(h.immixRecycleBlocks) > 0 {
             let rblk = pop(mut &h.immixRecycleBlocks)
             h.immixCurBlk = rblk
             h.immixCurLineCursor = 0
             continue
         }
-        var remBudgetBlks = (h.immixStickyBudget - h.immixYoungBytes) >> IMMIX_BLOCK_SHIFT
+        var remBudgetBlks = (budgetLim - h.immixYoungBytes) >> IMMIX_BLOCK_SHIFT
         if remBudgetBlks < 1 { remBudgetBlks = 1 }
         var blk = -1
         var nBlks = 1
@@ -6462,7 +6501,7 @@ fn (h: mut &Heap) immixRefillHole(minBytes: int): bool {
             let entry = pop(mut &h.immixFreeBlocks)
             let rStart = entry >> 16
             let rLen = entry & 0xFFFF
-            var want = 32 // up to 1 MiB contiguous span per refill!
+            var want = maxSpanBlks
             if remBudgetBlks < want { want = remBudgetBlks }
             if rLen < want { want = rLen }
             if want < 1 { want = 1 }
@@ -6473,10 +6512,9 @@ fn (h: mut &Heap) immixRefillHole(minBytes: int): bool {
                 append(mut &h.immixFreeBlocks, ((rStart + nBlks) << 16) | (rLen - nBlks))
             }
         } else {
-            if h.immixHighBlock >= IMMIX_MAX_BLOCKS - 64 { return false }
+            if h.immixHighBlock >= IMMIX_MAX_BLOCKS - 64 { return u64(0) }
             blk = h.immixHighBlock
-            // Coalesce up to 32 contiguous fresh blocks (1 MiB) while within sticky budget!
-            var want = 32
+            var want = maxSpanBlks
             if remBudgetBlks < want { want = remBudgetBlks }
             if h.immixHighBlock + want > IMMIX_MAX_BLOCKS - 64 { want = IMMIX_MAX_BLOCKS - 64 - h.immixHighBlock }
             if want < 1 { want = 1 }
@@ -6494,27 +6532,98 @@ fn (h: mut &Heap) immixRefillHole(minBytes: int): bool {
         }
         let blkBase = IMMIX_BASE + u32(blk << IMMIX_BLOCK_SHIFT)
         let spanBytes = u32(nBlks << IMMIX_BLOCK_SHIFT)
-        if len(h.immixProf) >= 8 { h.immixProf[5] += 1 }
         let holeEnd = blkBase + spanBytes
         h.immixCurBlk = -1
         h.immixCurLineCursor = IMMIX_LINES_PER_BLK
-        h.immixCurHoleStart = blkBase
-        h.immixCurLim = holeEnd
         h.immixYoungBytes += int(spanBytes)
         for k in 0..nBlks {
             let bi = blk + k
             h.immixBlockState[bi] = IMMIX_BLK_YOUNG
             append(mut &h.immixYoungBlocks, bi)
         }
-        h.nurseryBase = blkBase
-        h.nurseryTop = blkBase
-        h.nurseryLimit = holeEnd
-        h.nurserySize = spanBytes
-        h.nurserySurvivorEnd = blkBase
-        if h.gcPhase != GC_IDLE { h.markTripwire = blkBase + u32(256 * 1024) }
-        h.syncCageNurseryToMem()
-        return true
+        return (u64(holeEnd) << 32) | u64(blkBase)
     }
+}
+
+fn (h: mut &Heap) immixRefillHole(minBytes: int): bool {
+    var needLines = (minBytes + 255) >> 8
+    if needLines < 12 { needLines = 12 } // 3 KiB min hole: catches 6 KiB Splay PayloadTrees while minimizing refills!
+    if needLines > IMMIX_LINES_PER_BLK { return false }
+    // Fast path: scan L1d hole ring for a hole >= minBytes (swap with rHead if needed)!
+    if !isNull(h.cage) && !isNull(h.gcScratch) {
+        let rHead = int(h.readU32(CAGE_IMMIX_RING_HEAD_OFF))
+        let rTail = int(h.readU32(CAGE_IMMIX_RING_TAIL_OFF))
+        if rHead < rTail && rTail <= IMMIX_HOLE_RING_CAP {
+            var hitIdx = -1
+            for ri in rHead..rTail {
+                let s = u32(cPeekI32(h.gcScratch, 512 + ri * 2) & 0xFFFFFFFF)
+                let e = u32(cPeekI32(h.gcScratch, 512 + ri * 2 + 1) & 0xFFFFFFFF)
+                if e > s && int(e - s) >= minBytes { hitIdx = ri; break }
+            }
+            if hitIdx >= 0 {
+                let s = u32(cPeekI32(h.gcScratch, 512 + hitIdx * 2) & 0xFFFFFFFF)
+                let e = u32(cPeekI32(h.gcScratch, 512 + hitIdx * 2 + 1) & 0xFFFFFFFF)
+                if hitIdx > rHead {
+                    let hs = cPeekI32(h.gcScratch, 512 + rHead * 2)
+                    let he = cPeekI32(h.gcScratch, 512 + rHead * 2 + 1)
+                    cPokeI32(h.gcScratch, 512 + hitIdx * 2, hs)
+                    cPokeI32(h.gcScratch, 512 + hitIdx * 2 + 1, he)
+                }
+                h.writeU32(CAGE_IMMIX_RING_HEAD_OFF, u32(rHead + 1))
+                h.immixCurHoleStart = s
+                h.immixCurLim = e
+                h.nurseryBase = s
+                h.nurseryTop = s
+                h.nurseryLimit = e
+                h.nurserySize = e - s
+                h.nurserySurvivorEnd = s
+                if h.gcPhase != GC_IDLE { h.markTripwire = s + u32(256 * 1024) }
+                h.syncCageNurseryToMem()
+                return true
+            }
+        }
+    }
+    let maxSpanBlks = if h.gcPhase != GC_IDLE { 8 } else { 32 }
+    var first = h.immixNextHoleRaw(needLines, maxSpanBlks, h.immixStickyBudget)
+    if first == u64(0) && !isNull(h.cage) && h.readU32(CAGE_IMMIX_RING_HEAD_OFF) < h.readU32(CAGE_IMMIX_RING_TAIL_OFF) {
+        // Refund unconsumed small ring holes before triggering Sticky GC so large allocs never cause premature GC!
+        h.immixClearHoleRing()
+        first = h.immixNextHoleRaw(needLines, maxSpanBlks, h.immixStickyBudget)
+    }
+    if first == u64(0) { return false }
+    if len(h.immixProf) >= 8 { h.immixProf[5] += 1 }
+    let holeStart = u32(first & u64(0xFFFFFFFF))
+    let holeEnd = u32(first >> 32)
+    h.immixCurHoleStart = holeStart
+    h.immixCurLim = holeEnd
+    h.nurseryBase = holeStart
+    h.nurseryTop = holeStart
+    h.nurseryLimit = holeEnd
+    h.nurserySize = holeEnd - holeStart
+    h.nurserySurvivorEnd = holeStart
+    if h.gcPhase != GC_IDLE { h.markTripwire = holeStart + u32(256 * 1024) }
+
+    // Batch-populate L1d hole ring (up to 256 holes, capped at +1 MiB per batch) when ring is empty!
+    if !isNull(h.cage) && !isNull(h.gcScratch) {
+        let rHead = int(h.readU32(CAGE_IMMIX_RING_HEAD_OFF))
+        let rTail = int(h.readU32(CAGE_IMMIX_RING_TAIL_OFF))
+        if rHead >= rTail {
+            var ringBudget = h.immixStickyBudget
+            if h.gcPhase != GC_IDLE && h.immixNextMarkBytes < ringBudget { ringBudget = h.immixNextMarkBytes }
+            var cnt = 0
+            while cnt < IMMIX_HOLE_RING_CAP && h.immixYoungBytes < ringBudget {
+                let nh = h.immixNextHoleRaw(12, maxSpanBlks, ringBudget)
+                if nh == u64(0) { break }
+                cPokeI32(h.gcScratch, 512 + cnt * 2, int(js_val.u32BitsToI32(u32(nh & u64(0xFFFFFFFF)))))
+                cPokeI32(h.gcScratch, 512 + cnt * 2 + 1, int(js_val.u32BitsToI32(u32(nh >> 32))))
+                cnt += 1
+            }
+            h.writeU32(CAGE_IMMIX_RING_HEAD_OFF, u32(0))
+            h.writeU32(CAGE_IMMIX_RING_TAIL_OFF, u32(cnt))
+        }
+    }
+    h.syncCageNurseryToMem()
+    return true
 }
 
 fn (h: mut &Heap) markImmixObj(off: u32) {
@@ -6650,6 +6759,7 @@ fn (h: mut &Heap) scanImmixStickyCell(cellOff: u32): int {
 
 pub fn (h: mut &Heap) collectImmixSticky(stackBase: ptr, activeRbx: ptr): GcStats {
     let t0 = time.monotonicNs()
+    h.immixClearHoleRing()
     h.flushJitRopes(true)
     h.minorGcRuns += 1
     h.needMinorGc = false
@@ -6950,14 +7060,23 @@ pub fn (h: mut &Heap) collectImmixSticky(stackBase: ptr, activeRbx: ptr): GcStat
     h.immixCurBlk = -1
     h.immixCurLineCursor = 0
 
-    // Adaptive sticky budget (4 MiB .. 12 MiB); honor embedder-pinned tiny budgets
+    // Adaptive sticky budget (4 MiB .. 16 MiB); honor embedder-pinned tiny budgets
     if h.immixStickyBudget >= IMMIX_STICKY_BUDGET_MIN {
         let survBytes = markedCount * 32
+        var newBud = IMMIX_STICKY_BUDGET_MIN
         if prevYoungBytes > 0 && survBytes * 100 / prevYoungBytes < 25 {
-            h.immixStickyBudget = IMMIX_STICKY_BUDGET_MAX
-        } else {
-            h.immixStickyBudget = IMMIX_STICKY_BUDGET_MIN
+            newBud = IMMIX_STICKY_BUDGET_MAX
+        } else if h.immixLiveBlocks >= 512 {
+            // Keep high-survival sticky pauses bounded (4..6 MiB) for SplayLatency while amortizing dirty-card scans!
+            newBud = (h.immixLiveLinesTotal * 256) / 10
+            if newBud < 4 * 1024 * 1024 { newBud = 4 * 1024 * 1024 }
+            if newBud > 6 * 1024 * 1024 { newBud = 6 * 1024 * 1024 }
         }
+        if h.maxHeapBytes > 0 && newBud > h.maxHeapBytes / 8 {
+            newBud = h.maxHeapBytes / 8
+            if newBud < IMMIX_STICKY_BUDGET_MIN { newBud = IMMIX_STICKY_BUDGET_MIN }
+        }
+        h.immixStickyBudget = newBud
     }
     h.nurseryGcPromoted = markedCount
     h.nurseryGcCopied = 0
@@ -7171,6 +7290,7 @@ fn (h: mut &Heap) markImmixMajorRoots(stackBase: ptr, activeRbx: ptr) {
 
 fn (h: mut &Heap) startImmixMajorMark(stackBase: ptr, activeRbx: ptr) {
     let t0 = time.monotonicNs()
+    h.immixClearHoleRing()
     h.flushJitRopes(false)
     h.lastMajorSweptCells = 0
     h.lastMajorSweptStrs = 0
@@ -7401,6 +7521,7 @@ fn (h: mut &Heap) scanImmixMajorDirtyCards(keepBit0: bool): int {
 
 fn (h: mut &Heap) finishImmixMajorMark(stackBase: ptr, activeRbx: ptr) {
     let t0 = time.monotonicNs()
+    h.immixClearHoleRing()
     h.flushJitRopes(false)
 
     // 1. Final Remark: re-scan roots + stack + ALL dirty cards (clearing them to 0!)
@@ -7550,21 +7671,22 @@ fn (h: mut &Heap) advanceImmixMajorMark(budget: int, stackBase: ptr, activeRbx: 
 fn (h: mut &Heap) incrementalImmixMajorStep(stackBase: ptr, activeRbx: ptr) {
     if h.gcPhase == GC_IDLE {
         let immixAllocBlocks = h.immixHighBlock - h.immixFreeCount
-        var growLive = h.immixPrevMajorLiveBlocks / 2
-        if growLive > 2048 { growLive = 2048 }
+        var growLive = (h.immixPrevMajorLiveBlocks * 3) / 4
+        if growLive > 3072 { growLive = 3072 }
         var majThresh = h.immixPrevMajorLiveBlocks + growLive
-        if majThresh < 2560 { majThresh = 2560 }
+        if majThresh < 3584 { majThresh = 3584 }
         var growAlloc = h.immixPrevMajorLiveBlocks
-        if growAlloc > 3072 { growAlloc = 3072 }
+        if growAlloc > 4096 { growAlloc = 4096 }
         var allocThresh = h.immixPrevMajorLiveBlocks + growAlloc
-        if allocThresh < 3584 { allocThresh = 3584 }
+        if allocThresh < 4608 { allocThresh = 4608 }
         if h.maxHeapBytes > 0 {
             var capBlks = (h.maxHeapBytes / 2) >> IMMIX_BLOCK_SHIFT
             if capBlks < 64 { capBlks = 64 }
             if majThresh > capBlks { majThresh = capBlks }
             if allocThresh > capBlks { allocThresh = capBlks }
         }
-        if h.immixLiveBlocks >= majThresh || immixAllocBlocks >= allocThresh || h.oldLiveCells >= h.oldMajorThreshold {
+        let sparseFrag = h.immixLiveBlocks >= 192 && h.immixLiveBlocks >= h.immixPrevMajorLiveBlocks + 160 && h.immixLiveLinesTotal < h.immixLiveBlocks * 16
+        if h.immixLiveBlocks >= majThresh || immixAllocBlocks >= allocThresh || sparseFrag || h.oldLiveCells >= h.oldMajorThreshold {
             h.startImmixMajorMark(stackBase, activeRbx)
             h.advanceImmixMajorMark(24576, stackBase, activeRbx)
         }
