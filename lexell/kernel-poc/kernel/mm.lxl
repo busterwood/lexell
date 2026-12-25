@@ -147,6 +147,11 @@ pub fn flushLocalRange(core: mut &tcb.CoreLocal, cr3: u64, startVa: u64, pageCou
     }
 }
 
+// In place of an address space in a shootdown request: nothing is to be flushed. (A request
+// it was written over had not been waited for by its sender, but must still be done, so it
+// is only used where the one before has been.)
+const SERIALISE_ONLY: u64 = 1
+
 pub fn drainUrgentTlbPeer(core: mut &tcb.CoreLocal, s: int) {
     if s < 0 || s >= tcb.MAX_CORES { return }
     let me = int(core.coreId)
@@ -205,7 +210,7 @@ pub fn drainUrgentTlbPeer(core: mut &tcb.CoreLocal, s: int) {
         } else if core.activeCr3 != 0 {
             arch.writeCr3(core.activeCr3)
         }
-    } else if coalesced {
+    } else if coalesced && reqCr3 != SERIALISE_ONLY {
         core.pendingInvlpgCount = 0
         if core.hasPcid != 0 {
             for t in 0..core.tcbLoopEnd() { core.tcbPtr(t)[0].pcidValid = byte(0) }
@@ -219,7 +224,7 @@ pub fn drainUrgentTlbPeer(core: mut &tcb.CoreLocal, s: int) {
                 arch.writeCr3(core.activeCr3)
             }
         }
-    } else if reqCr3 != 0 {
+    } else if reqCr3 != 0 && reqCr3 != SERIALISE_ONLY {
         if reqVa != 0 && core.activeSlot() >= 0 && arch.cr3Phys(core.activeCr3) == reqCr3 {
             let baseVa = reqVa & pmm.PAGE_MASK
             let rawCnt = int(reqVa & 0xfff)
@@ -355,6 +360,52 @@ pub fn performTlbShootdownMaskVa(core: mut &tcb.CoreLocal, cr3: u64, mask: tcb.C
             arch.spinHint()
         }
     }
+}
+
+// Returns once every other core has gone through a fence since this was called, answered
+// from its interrupt or from drainUrgentTlb. False if one has not within 100 ms.
+pub fn serialiseOtherCores(core: mut &tcb.CoreLocal): bool {
+    if core.dynArenaBase == 0 || !core.hasPeers() { return true }
+    let me = int(core.coreId)
+    if me >= tcb.MAX_CORES { return true }
+    let nCpus = if int(core.cpuCount) > tcb.MAX_CORES { tcb.MAX_CORES } else { int(core.cpuCount) }
+    core.tlbEpoch = core.tlbEpoch +% 2
+    if core.tlbEpoch == 0 { core.tlbEpoch = 2 }
+    let epoch = core.tlbEpoch
+    let myPeersVa = core.peerTableVa
+    let summaryOn = core.inboundPendingReady != 0
+    for c in 0..nCpus {
+        if c == me { continue }
+        let dst = core.peerTableForCore(c)
+        // has it done the last request of this core's? Then this one hides nothing.
+        let done = arch.loadAcquireU64(&dst[0].tlbSeenSeq[me]) == dst[0].tlbReqSeq[me]
+        arch.storeReleaseU64(mut &dst[0].tlbReqSeq[me], epoch - 1)
+        dst[0].tlbReqCr3[me] = if done { SERIALISE_ONLY } else { u64(0) }
+        dst[0].tlbReqVa[me]  = 0
+        arch.storeReleaseU64(mut &dst[0].tlbReqSeq[me], epoch)
+        if summaryOn {
+            arch.mmioWrite8(arch.addrOf[byte](&dst[0].inboundPending[me]), byte(1))
+        }
+    }
+    arch.mfence()
+    for c in 0..nCpus {
+        if c != me {
+            arch.sendX2ApicIpi(arch.virtSlice[tcb.CorePeerTable](myPeersVa, 1)[0].apicIds[c], arch.IPI_WAKE_VECTOR)
+        }
+    }
+    let start = arch.rdtsc()
+    for c in 0..nCpus {
+        if c == me { continue }
+        while arch.loadAcquireU64(&arch.virtSlice[tcb.CorePeerTable](myPeersVa, 1)[0].tlbAckSeq[c]) != epoch {
+            if arch.rdtsc() -% start > core.tscPerUs * 100_000 {
+                core.serial.writeStr("[kernel] a core did not answer: an address space is kept\r\n")
+                return false
+            }
+            drainUrgentTlb(core)
+            arch.spinHint()
+        }
+    }
+    return true
 }
 
 pub fn performTlbShootdownMask(core: mut &tcb.CoreLocal, cr3: u64, mask: tcb.CoreMask) {

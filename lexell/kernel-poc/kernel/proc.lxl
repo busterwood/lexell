@@ -310,6 +310,7 @@ pub fn sendToCore(
     if tc == int(core.coreId) {
         return
     }
+    core.noteSentAway(&msg)
     if tc < tcb.MAX_CORES && core.hasPeers() {
         let txPtr = core.peersRo()[0].peerTxPtrs[tc]
         if txPtr != 0 {
@@ -1609,7 +1610,10 @@ fn waitSends(op: u16): bool {
 }
 
 fn waitsFor(c: &tcb.CoreLocal, slot: int, seq: u32, cr3: u64): bool {
-    if slot >= int(c.tcbCap) || c.tcbPtrRo(slot)[0].proxyReqSeq != seq || c.tcbPtrRo(slot)[0].regs.cr3 != cr3 { return false }
+    if slot >= int(c.tcbCap) { return false }
+    let t = c.tcbPtrRo(slot)
+    // volatile: after holdCallerMemory
+    if arch.loadAcquireU32(&t[0].proxyReqSeq) != seq || arch.loadAcquireU64(&t[0].regs.cr3) != cr3 { return false }
     match c.tcbPtrRo(slot)[0].state {
         tcb.TaskState.Waiting {}
         else { return false }
@@ -1625,6 +1629,8 @@ fn waitsFor(c: &tcb.CoreLocal, slot: int, seq: u32, cr3: u64): bool {
 fn callerStillWaits(core: &tcb.CoreLocal, w: tcb.ProxyWaiter): bool {
     if w.senderCore == core.coreId { return waitsFor(core, int(w.callerSlot), w.seq, w.cr3) }
     if core.dynArenaBase == 0 { return true }
+    // nothing taken away there since: it need not be fetched (see holdCallerMemory)
+    if core.hasPeers() && core.takenSeqOf(int(w.senderCore)) == w.takenAt { return true }
     let other = core.remoteCoreRo(int(w.senderCore))
     return waitsFor(&other[0], int(w.callerSlot), w.seq, w.cr3)
 }
@@ -1679,12 +1685,19 @@ fn enqueueProxyWaiter(
             until = if ms == net.SOCK_TIME_AT_ONCE { now } else { now +% u64(ms) +% 1 }
         }
     }
+    // The sender's takenSeq now, if the caller has not been taken away since it asked. If it
+    // may have been: a value behind it, which takenSeq does not return to.
+    var takenAt: u32 = 0
+    if senderCore != core.coreId && core.dynArenaBase != 0 && core.hasPeers() {
+        let taken = core.takenSeqOf(int(senderCore))
+        takenAt = if taken -% seq >= 0x8000_0000 { taken } else { taken -% 1 }
+    }
     for i in 0..64 {
         if pw[i].used == 0 {
             pw[i] = tcb.ProxyWaiter{
                 used: 1, senderCore: senderCore, fdOp: byte(fdOp & 0xff), slaClass: slaClass,
                 callerSlot: callerSlot, sockGen: gen, seq: seq, fdOrResId: fdOrResId,
-                lenOrFlags: lenOrFlags, pad1: 0, cr3: cr3, arg1: arg1, arg2: arg2,
+                lenOrFlags: lenOrFlags, takenAt: takenAt, cr3: cr3, arg1: arg1, arg2: arg2,
                 arg3: arg3, deadlineTick: until
             }
             core.proxyWaiterCount += 1
@@ -1837,14 +1850,20 @@ fn tryAcceptProxyWaiter(
 }
 
 // The memory of a task on another core. The core that reads or writes it says so in its own
-// peer table first, and only then looks whether the task is still there; whoever frees the
-// memory takes the task away first, and then waits for the word to go. Either the one sees
-// the task gone or the other sees the word.
+// peer table (callerCopyCr3) and then looks whether the task is still there. Whoever frees
+// the memory takes the task away, has the other cores serialise (takeCallerAway), and only
+// then waits for the word to go.
+//
+// The serving core needs no fence. A core answers the serialising request after a fence, so
+// if it handles it after its store of the word, the store can be seen by whoever has the
+// answer. If it handles it before, in the interrupt or in drainUrgentTlb inside a handler,
+// then it has read a request made after the task was taken away, and every load it makes
+// afterwards sees that. So one of the two is seen. The store and the loads after it are
+// volatile, which keeps the compiler from changing their order.
 fn holdCallerMemory(core: mut &tcb.CoreLocal, cr3: u64) {
     if core.dynArenaBase == 0 || !core.hasPeers() { return }
     let mine = core.peerTableForCore(int(core.coreId))
     arch.storeReleaseU64(mut &mine[0].callerCopyCr3, arch.cr3Phys(cr3))
-    arch.mfence()
 }
 
 fn releaseCallerMemory(core: mut &tcb.CoreLocal) {
@@ -1853,9 +1872,34 @@ fn releaseCallerMemory(core: mut &tcb.CoreLocal) {
     arch.storeReleaseU64(mut &mine[0].callerCopyCr3, 0)
 }
 
-// Waits until no core reads or writes the address space cr3, whose tasks are all gone, so
-// that none starts again. False if one does not finish (it may be waiting for room in a
-// ring of this core, which is not read from here): the memory must then be kept.
+// Has `sender` taken any task away since it sent its request `seq`? If not, the task that
+// asked is still there, and its core's record of it need not be fetched to know that.
+fn takenSince(core: mut &tcb.CoreLocal, sender: byte, seq: u32): bool {
+    let from = core.peerTableForCore(int(sender))
+    return arch.loadAcquireU32(&from[0].takenSeq) -% seq < 0x8000_0000
+}
+
+// Task `slot` of this core is going, with its memory or without: its requests are no longer
+// for it. If it has sent any that use its memory, every other core serialises before this
+// returns. One that does not answer may be waiting for room in a ring of this core, which
+// is not read from here: the memory is then never freed.
+fn takeCallerAway(core: mut &tcb.CoreLocal, slot: int) {
+    core.tcbPtr(slot)[0].proxyReqSeq = core.allocRpcSeq()
+    if core.dynArenaBase == 0 || !core.hasPeers() { return }
+    let me = int(core.coreId)
+    let seq = core.fdProxySeq
+    arch.storeReleaseU32(mut &core.peerTableForCore(me)[0].takenSeq, seq)
+    if core.tcbPtrRo(slot)[0].sentAway == byte(0) { return }
+    core.tcbPtr(slot)[0].sentAway = byte(0)
+    let cr3P = arch.cr3Phys(core.tcbPtrRo(slot)[0].regs.cr3)
+    if !mm.serialiseOtherCores(core) {
+        arch.storeReleaseU64(mut &core.peerTableForCore(me)[0].keepCr3, cr3P)
+    }
+}
+
+// Waits until no core reads or writes the address space cr3, whose tasks have all been
+// taken away, so that none starts again. False if the memory must be kept: a core does not
+// finish, or did not answer when a task of it was taken away.
 fn awaitCallerMemory(core: mut &tcb.CoreLocal, cr3: u64): bool {
     if core.dynArenaBase == 0 || !core.hasPeers() { return true }
     arch.mfence()
@@ -1863,6 +1907,7 @@ fn awaitCallerMemory(core: mut &tcb.CoreLocal, cr3: u64): bool {
     let cr3P = arch.cr3Phys(cr3)
     let start = arch.rdtsc()
     for c in 0..nCpus {
+        if arch.loadAcquireU64(&core.peerTableForCore(c)[0].keepCr3) == cr3P { return false }
         if c == int(core.coreId) { continue }
         while arch.loadAcquireU64(&core.peerTableForCore(c)[0].callerCopyCr3) == cr3P {
             if arch.rdtsc() -% start > core.tscPerUs * 100_000 {
@@ -1874,14 +1919,6 @@ fn awaitCallerMemory(core: mut &tcb.CoreLocal, cr3: u64): bool {
         }
     }
     return true
-}
-
-// Requests that read or write the memory of the task that asks.
-fn usesCallerMemory(op: u16): bool {
-    return op == ring.FD_OP_READ || op == ring.FD_OP_WRITE || op == ring.FD_OP_READV || op == ring.FD_OP_WRITEV ||
-        op == ring.FD_OP_SENDTO || op == ring.FD_OP_RECVFROM || op == ring.FD_OP_SENDMSG || op == ring.FD_OP_RECVMSG ||
-        op == ring.FD_OP_ACCEPT || op == ring.FD_OP_CONNECT || op == ring.FD_OP_RELOC_CONNECT ||
-        op == ring.FD_OP_EPOLL_WAIT || op == ring.FD_OP_SYNC_SYSCALL || op == ring.FD_OP_SET_VIP
 }
 
 // Is this a request to receive on a TCP or UDP socket of this core that has nothing for it?
@@ -4136,9 +4173,10 @@ fn handleFdProxySetVip(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm:
 // (Not a wrapper of handleFdProxyReq: the kernel stack has no room for another frame.)
 fn holdRequestCaller(core: mut &tcb.CoreLocal, msg: &ring.KernelMsg): bool {
     let cmd = msg.decodeFdProxyReq()
-    if cmd.cr3 == 0 || msg.senderCore == core.coreId || core.dynArenaBase == 0 || !usesCallerMemory(cmd.fdOp) { return true }
+    if cmd.cr3 == 0 || msg.senderCore == core.coreId || core.dynArenaBase == 0 || !ring.usesCallerMemory(cmd.fdOp) { return true }
     if hasNothingToReceive(core, cmd.fdOp, int(cmd.fdOrResId), cmd.arg3, cmd.arg2, cmd.lenOrFlags) { return true }
     holdCallerMemory(core, cmd.cr3)
+    if !takenSince(core, msg.senderCore, cmd.seq) { return true }
     if core.remoteCoreRo(int(msg.senderCore))[0].isProxySender(int(cmd.callerSlot), cmd.seq, cmd.cr3) { return true }
     releaseCallerMemory(core)
     return false
@@ -7301,6 +7339,7 @@ fn handleMigrateExecAck(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm
         if arch.cr3Phys(core.activeCr3) == oldCr3 && core.kernelCr3 != 0 {
             mm.switchToKernelCr3(core)
         }
+        takeCallerAway(core, stubSlot)
         if awaitCallerMemory(core, oldCr3) {
             let _freed = vm.freeUserAddressSpace(mut &core.pool, pm, oldCr3)
         }
@@ -8739,6 +8778,7 @@ pub fn tryPushMigrateToIdlePeer(
     core.freeExtraFds(pm, candIdx)
     freeDynFpuIfNeeded(core, pm, candIdx)
     signals.resetTcbSignals(core, candIdx, false, false)
+    takeCallerAway(core, candIdx)
     core.tcbPtr(candIdx)[0].regs.cr3       = u64(0)
     core.tcbPtr(candIdx)[0].pcidValid      = byte(0)
     core.tcbPtr(candIdx)[0].isThread       = false
@@ -9972,6 +10012,7 @@ fn finishExecveSwapCommit(
         if arch.cr3Phys(core.activeCr3) == oldCr3 && core.kernelCr3 != 0 {
             mm.switchToKernelCr3(core)
         }
+        takeCallerAway(core, idx)
         if awaitCallerMemory(core, oldCr3) {
             let _freed = vm.freeUserAddressSpace(mut &core.pool, pm, oldCr3)
         }
@@ -10589,6 +10630,7 @@ fn cleanupSiblingThreads(
             virt_mod.cleanupForTcb(core, pm, t)
             seccomp.releaseTask(core, pm, t)
             let wasThr = core.tcbPtrRo(t)[0].isThread
+            takeCallerAway(core, t)
             if true {
                 let tcbs = core.tcbPtr(t)
                 tcbs[0].regs.cr3      = u64(0)
@@ -10683,8 +10725,7 @@ pub fn terminateTask(
         if arch.cr3Phys(core.activeCr3) == taskCr3 && core.kernelCr3 != 0 {
             mm.switchToKernelCr3(core)
         }
-        // a request it has sent to another core is no longer for it
-        core.tcbPtr(idx)[0].proxyReqSeq = core.allocRpcSeq()
+        takeCallerAway(core, idx)
         if awaitCallerMemory(core, taskCr3) {
             let _freed = vm.freeUserAddressSpace(mut &core.pool, pm, taskCr3)
         }
@@ -11318,6 +11359,7 @@ pub fn exitThreadOnly(
     core.freeExtraFds(pm, idx)
     freeDynFpuIfNeeded(core, pm, idx)
     let thrLeaderCore = core.tcbPtrRo(idx)[0].leaderCore
+    takeCallerAway(core, idx)
     core.tcbPtr(idx)[0].regs.cr3      = u64(0)
     core.tcbPtr(idx)[0].pcidValid     = byte(0)
     core.tcbPtr(idx)[0].isThread      = false
@@ -11804,9 +11846,9 @@ pub fn killAndCleanupFaultedTcb(
         if arch.cr3Phys(core.activeCr3) == taskCr3 && core.kernelCr3 != 0 {
             mm.switchToKernelCr3(core)
         }
+        takeCallerAway(core, idx)
         if !core.tcbPtr(idx)[0].isThread {
             cold.of(core)[0].clearSharedFileMapsForCr3(taskCr3)
-            core.tcbPtr(idx)[0].proxyReqSeq = core.allocRpcSeq()
             if awaitCallerMemory(core, taskCr3) {
                 let _freed = vm.freeUserAddressSpace(mut &core.pool, pm, taskCr3)
             }

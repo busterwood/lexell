@@ -527,13 +527,15 @@ seal is still given up after some 280 ms, and with `ECONNREFUSED`, not
 from any core (the same test).
 
 **A request from another core** that reads or writes a task's memory holds it
-(`callerCopyCr3` in the serving core's peer table) and first looks that the task
-is still there; an address space is freed only when no core holds it. A request
-of a task that has been torn down is dropped. A receive on a TCP or UDP socket
-that has nothing for it touches nothing and is not held: it is held when
-something has come. On loopback in KVM these holds and looks leave a round trip
-between two cores about 4 % (0.2 us) longer than at `4ce0ec6c`; on one core it
-is unchanged.
+(`callerCopyCr3` in the serving core's peer table); an address space is freed
+only when no core holds it. The serving core needs no fence, and looks at the
+caller's task only if the caller's core has taken one away since the request
+was sent (`takenSeq`; a request that waits keeps the value). Taking away a task that has sent such a request makes
+every other core serialise (an IPI each, answered through the shootdown path),
+so its exit is that much slower; other tasks exit as before. A request of a
+task that has been torn down is dropped. A receive on a TCP or UDP socket that
+has nothing for it touches nothing and is not held: it is held when something
+has come.
 
 **A descriptor closed or given to another socket** while a call waits on it: the
 call ends in `EBADF`, from any core (the same test; Linux would go on waiting on
