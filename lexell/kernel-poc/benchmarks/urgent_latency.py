@@ -56,20 +56,25 @@ def guest_images(tmp: Path, args, place: str, lexplex: Path | None) -> dict:
         e2e.run_checked([e2e.MUSL_GCC, "-static", "-O2", "-w", "-pthread", f"-DNODE={n}", *flags,
                          str(BENCH / "urgent_latency.c"), "-o", str(probe)])
         for name, kernel in args.kernels:
-            root = tmp / f"{name}-{n}"
-            boot = root / "boot"
-            boot.mkdir(parents=True)
-            shutil.copy2(kernel, boot / "kernel.elf")
-            shutil.copy2(probe, boot / "probe.elf")
-            conf = ("timeout: 0\n\n/LexellKernel\n    protocol: limine\n    kernel_path: boot():/boot/kernel.elf\n"
-                    "    module_path: boot():/boot/probe.elf\n    module_cmdline: probe\n")
-            if lexplex:
-                lexplex_initrd(boot / "initrd.tar", lexplex)
-                conf += "    module_path: boot():/boot/initrd.tar\n    module_cmdline: initrd\n"
-            (boot / "limine.conf").write_text(conf)
-            isos[name, n] = tmp / f"{name}-{n}.iso"
-            e2e.build_limine_iso(root, isos[name, n])
+            isos[name, n] = guest_iso(tmp, f"{name}-{n}", kernel, probe, lexplex)
     return isos
+
+
+def guest_iso(tmp: Path, name: str, kernel, probe: Path, lexplex: Path | None) -> Path:
+    root = tmp / name
+    boot = root / "boot"
+    boot.mkdir(parents=True)
+    shutil.copy2(kernel, boot / "kernel.elf")
+    shutil.copy2(probe, boot / "probe.elf")
+    conf = ("timeout: 0\n\n/LexellKernel\n    protocol: limine\n    kernel_path: boot():/boot/kernel.elf\n"
+            "    module_path: boot():/boot/probe.elf\n    module_cmdline: probe\n")
+    if lexplex:
+        lexplex_initrd(boot / "initrd.tar", lexplex)
+        conf += "    module_path: boot():/boot/initrd.tar\n    module_cmdline: initrd\n"
+    (boot / "limine.conf").write_text(conf)
+    iso = tmp / f"{name}.iso"
+    e2e.build_limine_iso(root, iso)
+    return iso
 
 
 def start(tmp: Path, iso: Path, n: int, smp: int, cpus: list, log):
