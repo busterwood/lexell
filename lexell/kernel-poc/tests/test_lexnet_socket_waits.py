@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Blocking socket calls: SO_SNDTIMEO and SO_RCVTIMEO, and SIGPIPE with EPIPE.
+"""Blocking socket calls: SO_SNDTIMEO and SO_RCVTIMEO, SIGPIPE with EPIPE, and a
+descriptor closed or given to another socket while a call waits on it.
 
 One guest process runs every case on the core it starts on, then again from a thread on
 another core, whose calls are sent to the sockets' core. A call the kernel does not end by
@@ -295,18 +296,158 @@ static void *worker(void *arg) {
     ran = 1;
     return NULL;
 }
+#define WORKERS 64
+/* starts `f` on the core of the caller, or on another one */
+static void start(void (*f)(void), int same, pthread_t t[WORKERS]) {
+    main_cpu = cpu(); body = f; gate = 0; ran = 0; want_same = same;
+    for (int i = 0; i < WORKERS; i++) if (pthread_create(&t[i], NULL, worker, NULL)) printf("SETUP pthread\n");
+}
+static void finish(pthread_t t[WORKERS]) {
+    for (int i = 0; i < WORKERS; i++) pthread_join(t[i], NULL);
+    if (!ran) { printf("SETUP no worker %s cpu %d\n", want_same ? "on" : "off", main_cpu); bad++; }
+}
 static void on_other_core(void (*f)(void)) {
-    main_cpu = cpu(); body = f; gate = 0; ran = 0; want_same = 0;
-    pthread_t t[8];
-    for (int i = 0; i < 8; i++) if (pthread_create(&t[i], NULL, worker, NULL)) printf("SETUP pthread\n");
-    for (int i = 0; i < 8; i++) pthread_join(t[i], NULL);
-    if (!ran) { printf("SETUP no worker left cpu %d\n", main_cpu); bad++; }
+    pthread_t t[WORKERS];
+    start(f, 0, t);
+    finish(t);
+}
+
+/* a thread that stays, one on the first thread's core and one off it, and does what it
+ * is handed while the first thread waits in a call */
+static void (*volatile job[2])(void);
+static volatile int quit;
+static void serve(int same) {
+    while (!quit) {
+        void (*f)(void) = job[same];
+        if (!f) { usleep(1000); continue; }
+        if ((cpu() == main_cpu) != same) printf("SETUP helper moved\n");
+        f();
+        job[same] = NULL;
+    }
+}
+static void serve_here(void) { serve(1); }
+static void serve_away(void) { serve(0); }
+
+/* ---- what another thread does to the descriptor a call waits on ---------- */
+
+static int victim, fresh_peer, drain_fd, client;
+
+static void take_number(int fd) {
+    if (fd != victim) {
+        if (dup2(fd, victim) != victim) printf("SETUP dup2 errno=%d\n", errno);
+        close(fd);
+    }
+}
+static void close_it(void) { usleep(100000); close(victim); }
+/* a connected socket with data for it takes the number */
+static void give_to_pair(void) {
+    usleep(100000);
+    close(victim);
+    int p[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, p)) printf("SETUP socketpair errno=%d\n", errno);
+    if (p[1] == victim) { p[1] = p[0]; p[0] = victim; }
+    take_number(p[0]);
+    fresh_peer = p[1];
+    if (write(fresh_peer, "NEW", 3) != 3) printf("SETUP write errno=%d\n", errno);
+    /* a send that waits has room to be woken for */
+    if (drain_fd >= 0) while (recv(drain_fd, big, sizeof big, MSG_DONTWAIT) > 0) { }
+}
+/* a listener with a connection waiting takes it */
+static void give_to_listener(void) {
+    usleep(100000);
+    close(victim);
+    int port, l = listener(&port);
+    take_number(l);
+    struct sockaddr_in a = lo_addr(port);
+    client = socket(AF_INET, SOCK_STREAM, 0);
+    if (connect(client, (void *)&a, sizeof a)) printf("SETUP connect errno=%d\n", errno);
+}
+/* the same socket again under the same number: the call goes on */
+static void give_back(void) {
+    usleep(100000);
+    int keep = dup(victim);
+    close(victim);
+    take_number(keep);
+    usleep(50000);
+    if (write(fresh_peer, "OLD", 3) != 3) printf("SETUP write errno=%d\n", errno);
+}
+
+#define MEANWHILE(what, change, same, want, expr) do { \
+    struct dog d_; dog_start(&d_); \
+    job[same] = (change); \
+    errno = 0; \
+    long r_ = (expr); \
+    int e_ = r_ < 0 ? errno : 0; \
+    dog_stop(&d_); \
+    for (int i_ = 0; job[same] && i_ < 3000; i_++) usleep(1000); \
+    if (job[same]) printf("SETUP %s: the other thread did not run\n", what); \
+    report(what, want, e_); \
+} while (0)
+
+static void reused(void) {
+    int p[2], port;
+    char b[16];
+    drain_fd = -1;
+    pthread_t here[WORKERS], away[WORKERS];
+    start(serve_here, 1, here);
+    usleep(50000);
+    if (!gate) printf("SETUP no thread on cpu %d\n", main_cpu);
+    start(serve_away, 0, away);
+    usleep(50000);
+    if (!gate) printf("SETUP no thread off cpu %d\n", main_cpu);
+
+    victim = listener(&port);
+    MEANWHILE("accept-only-socket-closed", close_it, 1, EBADF, accept(victim, NULL, NULL));
+
+    tcp_pair(p); victim = p[0];
+    MEANWHILE("read-fd-reused", give_to_pair, 1, EBADF, read(victim, b, sizeof b));
+    report("read-fd-reused-data-kept", 3, (int)recv(victim, b, sizeof b, MSG_DONTWAIT));
+    close(victim); close(p[1]); close(fresh_peer);
+
+    tcp_pair(p); victim = p[0];
+    MEANWHILE("recv-fd-reused-elsewhere", give_to_pair, 0, EBADF, recv(victim, b, sizeof b, 0));
+    close(victim); close(p[1]); close(fresh_peer);
+
+    victim = listener(&port);
+    client = -1;
+    MEANWHILE("accept-fd-reused", give_to_listener, 1, EBADF, accept(victim, NULL, NULL));
+    close(victim); close(client);
+
+    tcp_pair(p); victim = p[0]; fill(victim); drain_fd = p[1];
+    MEANWHILE("send-fd-reused", give_to_pair, 1, EBADF, send(victim, "BIG", 3, 0));
+    report("send-fd-reused-nothing-sent", EAGAIN, recv(fresh_peer, b, sizeof b, MSG_DONTWAIT) < 0 ? errno : 0);
+    drain_fd = -1;
+    close(victim); close(p[1]); close(fresh_peer);
+
+    struct sockaddr_in far = { .sin_family = AF_INET, .sin_port = htons(80) };
+    inet_pton(AF_INET, "10.0.2.99", &far.sin_addr);
+    victim = socket(AF_INET, SOCK_STREAM, 0);
+    MEANWHILE("connect-fd-reused", give_to_pair, 1, EBADF, connect(victim, (void *)&far, sizeof far));
+    close(victim); close(fresh_peer);
+
+    tcp_pair(p); victim = p[0];
+    MEANWHILE("read-fd-closed", close_it, 1, EBADF, read(victim, b, sizeof b));
+    close(p[1]);
+    tcp_pair(p); victim = p[0]; fill(victim);
+    MEANWHILE("send-fd-closed", close_it, 1, EBADF, send(victim, "BIG", 3, 0));
+    close(p[1]);
+    victim = listener(&port);
+    MEANWHILE("accept-fd-closed", close_it, 1, EBADF, accept(victim, NULL, NULL));
+
+    tcp_pair(p); victim = p[0]; fresh_peer = p[1];
+    MEANWHILE("read-fd-given-back", give_back, 1, 0, read(victim, b, sizeof b));
+    close(victim); close(p[1]);
+
+    quit = 1;
+    for (int i = 0; i < WORKERS; i++) { pthread_join(here[i], NULL); pthread_join(away[i], NULL); }
 }
 
 int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     struct sigaction sa = { .sa_handler = on_usr1 };
     sigaction(SIGUSR1, &sa, NULL);
+
+    reused();       /* first: one of its cases needs that there is no other socket */
 
     make_sockets(); make_broken();
     all_cases();

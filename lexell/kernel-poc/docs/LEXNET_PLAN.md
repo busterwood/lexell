@@ -524,6 +524,10 @@ seal is still given up after some 280 ms, and with `ECONNREFUSED`, not
 **A send that ends in `EPIPE`** raises `SIGPIPE` unless `MSG_NOSIGNAL` is given,
 from any core (the same test).
 
+**A descriptor closed or given to another socket** while a call waits on it: the
+call ends in `EBADF`, from any core (the same test; Linux would go on waiting on
+the old socket).
+
 **Seen on the way, not changed.** Reading the TSC in the kernel is `rdmsr`, which
 traps under KVM (about 0.9 us a call). On a machine without a disk the "no block
 request in flight" tests are false, so every card interrupt from user code takes
