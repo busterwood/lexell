@@ -1,6 +1,6 @@
 # Lexell performance
 
-Measured on 10 December 2026 on `main` at `393823f7` (with HTTP/1.1, HTTP/2, and HTTP/3 server sections refreshed after subsequent runtime and HTTP stack optimizations) across every section with **CPU frequency boost disabled (`cpu-boost off`, locked to the 3.8 GHz base clock)** so all languages and long runs execute at an identical, thermally stable clock with no boost decay or thermal throttling (except the seven `roxmltree` sample files in the XML table, which retain the 9 December 2026 `boost=1` figures).
+Measured on 10 December 2026 on `main` at `393823f7` (with HTTP/1.1, HTTP/2, and HTTP/3 server sections refreshed after subsequent runtime and HTTP stack optimizations, and compile-time / compiler binary-size figures refreshed on 25 December 2026 on `main` at `67b28504`) across every section with **CPU frequency boost disabled (`cpu-boost off`, locked to the 3.8 GHz base clock)** so all languages and long runs execute at an identical, thermally stable clock with no boost decay or thermal throttling (except the seven `roxmltree` sample files in the XML table, which retain the 9 December 2026 `boost=1` figures).
 Every number compares Lexell only with external tools.
 Lexell's own C backend and earlier builds are not compared.
 For LexDB database benchmarks against PostgreSQL 18, see [LEXDB.md](LEXDB.md) and the dedicated [LexDB performance report](lexell/docs/lexdb/performance.md).
@@ -19,7 +19,7 @@ Method: **fixed 3.8 GHz clock** (`/sys/devices/system/cpu/cpufreq/boost = 0`, `s
 
 | Area | Against | Result (fixed 3.8 GHz) |
 |---|---|---|
-| Compile time | Rust | Much faster: 2.2× faster for hello world (`24.8` vs `54.5 ms`), 18.8× faster for nine programs (`232.4 ms` vs `4.36 s`) |
+| Compile time | Rust | Much faster: 2.0× faster for hello world (`26.0` vs `52.4 ms`), 18.6× faster for nine programs (`241.5 ms` vs `4.48 s`) |
 | Microbenchmarks (normal) | Rust, Java, Go | Faster than Rust on **seventeen of nineteen** (including `alloc` at `0.05×`, `matmul` at `0.36×`, `interp` at `0.58×`, `bitpack` at `0.60×`, `enum_eval` at `0.91×`, `hashagg` at `0.93×`, `closures` at `0.99×`, `btree` and `loop` at `1.00×` by 1 ms) and within `1.07–1.12×` on the remaining two (`tokens` `1.07×`, `nbody` `1.12×`); faster than warmed-up Java on fifteen of twenty (including `pingpong` at `0.08×`, `bitpack` and `closures` at `0.37×`, `interp` at `0.39×`, `alloc` at `0.60×`, `maps` at `0.86×`, `btree` at `0.96×`); task switching 1.78× Go's speed; 2–31 MB on nineteen of twenty against the JVM's 43–2,325 MB |
 | Microbenchmarks (explicit SIMD) | Rust (`std::arch`), Java (Vector API) | Safe built-in `vector[T]` speeds up Lexell by up to 3.65× over scalar; ahead of Rust `unsafe` AVX2 on **two of five** (`sieve_vec` `0.97×`, `array_vec` `0.98×`) and within 0–2% on two (`bitpack_vec` `1.00×`, `dot_vec` `1.02×`; `matmul_vec` `1.18×`); ahead of Java Vector API on **three of five** (`bitpack_vec` `0.56×`, `sieve_vec` `0.81×`, `array_vec` `0.88×`; `dot_vec`/`matmul_vec` `1.07×`) at 3–31 MB vs 100–686 MB RSS |
 | Regex | Go, Rust | Faster than Go on all (4.7×–861×); **ahead of Rust on five of seven** (`\w+` **10.5×** at `1.93` vs `20.21 ms`, `(?m)^ERROR .*timeout$` **3.9×** at `0.19` vs `0.74 ms`, `(?i)sherlock` **1.83×** at `0.30` vs `0.55 ms`, `alternation` **1.33×** at `0.39` vs `0.52 ms`, and `email` at `0.11` vs `0.12 ms`), and within `1.24×–1.33×` on `dates` and `literal` |
@@ -49,12 +49,12 @@ step fails on a broken system symlink.
 
 | case | Lexell | Rust |
 |---|---:|---:|
-| hello world, compile | 24.8 ms | 54.5 ms |
+| hello world, compile | 26.0 ms | 52.4 ms |
 | hello world, binary | 22 KB | 330 KB |
-| nine benchmark programs, clean compile | 232.4 ms | 4,360 ms |
-| nine benchmark programs, binaries | 220 KB | 551 KB |
+| nine benchmark programs, clean compile | 241.5 ms | 4,480 ms |
+| nine benchmark programs, binaries | 228 KB | 551 KB |
 
-The compiler's own self-build takes 1.25 s at 3.8 GHz (no external reference; compiler binary 4.17 MB, or 4.08 MB with `--strip`, or 3.48 MB with `-Os`).
+The compiler's own self-build takes 1.62 s at 3.8 GHz (no external reference; compiler binary 4.80 MB, or 4.69 MB with `--strip`, or 4.36 MB with `-Os`).
 
 ## Microbenchmarks
 

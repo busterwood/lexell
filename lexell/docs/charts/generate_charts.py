@@ -136,7 +136,7 @@ def make_compile_chart(theme_name: str) -> str:
     w, h = 840, 270
     parts = [
         text_el(22, 30, "Lexell vs Rust — Compile Time & Executable Size", size=15.5, fill=t["title"], weight="700"),
-        text_el(22, 48, "Native -O builds at fixed 3.8 GHz — lower is better · Compiler self-build: 1.25 s (4.17 MB / 4.08 MB stripped / 3.48 MB -Os)", size=11.5, fill=t["sub"]),
+        text_el(22, 48, "Native -O builds at fixed 3.8 GHz — lower is better · Compiler self-build: 1.62 s (4.80 MB / 4.69 MB stripped / 4.36 MB -Os)", size=11.5, fill=t["sub"]),
         draw_legend([("Lexell (lxlc)", t["lex"]), ("Rust 1.100.1 (cargo)", t["peer1"])], 22, 70, t),
     ]
 
@@ -145,8 +145,8 @@ def make_compile_chart(theme_name: str) -> str:
             22, 84, 388, 166,
             "Compile Time (ms, lower is better)",
             [
-                ("Hello world", 24.8, 54.5, "2.2× faster", 80.0),
-                ("9-program suite", 232.4, 4360.0, "18.8× faster", 4600.0),
+                ("Hello world", 26.0, 52.4, "2.0× faster", 80.0),
+                ("9-program suite", 241.5, 4480.0, "18.6× faster", 4700.0),
             ],
             lambda v: f"{v:,.0f} ms" if v >= 1000 else f"{v:.1f} ms",
         ),
@@ -155,7 +155,7 @@ def make_compile_chart(theme_name: str) -> str:
             "Executable Size (KB, lower is better)",
             [
                 ("Hello world", 22, 330, "15.0× smaller", 380.0),
-                ("9 programs total", 220, 551, "2.5× smaller", 620.0),
+                ("9 programs total", 228, 551, "2.4× smaller", 620.0),
             ],
             lambda v: f"{v:,.0f} KB",
         ),
@@ -198,8 +198,8 @@ def make_lexdb_olap_chart(theme_name: str) -> str:
             22, 84, 388, 278,
             "Warm Cache (seconds, lower is better)",
             [
-                ("TPC-H SF1 (22q)", 3.15, 8.93, "2.83× faster", 12.2),
-                ("ClickBench 1M (43q)", 4.36, 11.47, "2.63× faster", 12.2),
+                ("TPC-H SF1 (22q)", 4.51, 8.93, "1.98× faster", 12.2),
+                ("ClickBench 1M (43q)", 4.96, 11.47, "2.31× faster", 12.2),
                 ("35 Analytic (1M)", 3.40, 4.86, "1.64× geomean", 12.2),
                 ("JSONBench 1M (5q, 1c)", 0.84, 1.98, "2.37× faster", 12.2),
             ],
@@ -349,11 +349,11 @@ def make_lexdb_summary_chart(theme_name: str) -> str:
     w, h = 840, 458
     rows = [
         ("TPC-H SF1 (Disk-Cold, 22q)", 2.95, "13.53 s vs 39.86 s · parallel cold I/O", t["lex_cold"]),
-        ("TPC-H SF1 (Warm, 22q)", 2.83, "3.15 s vs 8.93 s · 3.24× less CPU", t["lex"]),
         ("Durable OLTP Updates (32c)", 2.79, "65.2k/s vs 23.4k/s · 0.41 ms p50", t["lex"]),
-        ("ClickBench 1M (Warm, 43q)", 2.63, "4.36 s vs 11.47 s · 43/43 faster", t["lex"]),
         ("JSONBench 1M (Warm, 5q, 1 core)", 2.37, "0.84 s vs 1.98 s · 5/5 faster · cold 6.62×", t["lex"]),
+        ("ClickBench 1M (Warm, 43q)", 2.31, "4.96 s vs 11.47 s · 42/43 faster (Cells)", t["lex"]),
         ("Bulk \\copy Load (10M rows)", 2.16, "3.53 s vs 7.64 s · 2.1 GB RSS", t["lex"]),
+        ("TPC-H SF1 (Warm, 22q)", 1.98, "4.51 s vs 8.93 s · 1.95× less CPU (Cells)", t["lex"]),
         ("JSON Output (TPC-H, 10q, 1 core)", 1.96, "0.51× geomean · 9/10 level/ahead · bulk 4.1–5.0×", t["lex"]),
         ("OLTP Selects (32c, 3 replicas)", 1.45, "470–472k/s vs 325.1k/s · 0.18 ms lag", t["lex"]),
         ("ClickBench 1M (Disk-Cold, 43q)", 1.10, "19.83 s vs 21.83 s · parallel read-ahead", t["lex_cold"]),

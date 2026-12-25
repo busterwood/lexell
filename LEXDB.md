@@ -1,6 +1,6 @@
 # LexDB
 
-LexDB is a fast, full-featured SQL database server written in [Lexell](README.md). It ships as a single native executable built for modern NVMe/SSD storage, and handles **OLTP transactions**, **columnar analytics**, and **SQL:2023 property graphs** in one engine — with no locks, no page latches, and no separate analytics or graph database to maintain.
+LexDB is a fast, full-featured SQL database server written in [Lexell](README.md). It ships as a single native executable (`11.8 MB` built with `-O`, `11.2 MB` with `--strip`, `11.13 MB` `.text` across `193,503` LOC) built for modern NVMe/SSD storage, and handles **OLTP transactions**, **columnar analytics**, and **SQL:2023 property graphs** in one single-engine vectorized pipeline — with no locks, no page latches, and no separate analytics or graph database to maintain.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexdb-summary-dark.svg">
@@ -309,9 +309,7 @@ On durable transactional writes, LexDB's lock-free `io_uring` event loop with gr
 
 ### 2. OLAP analytics and bulk loads
 
-These historical results used the retired thread pool. Current LexDB uses Worker Cells; the numbers below do not measure that implementation.
-
-With **no materialized views and no explicit skipping indexes**, LexDB's AVX2-vectorized columnar engine — using the legacy pool across the same 4-core budget as PostgreSQL for large scans, hash-join probes, and aggregations while keeping small tables and low-compute scans single-threaded — beats 4-process PostgreSQL across every analytical suite and bulk load:
+With **no materialized views and no explicit skipping indexes**, LexDB's AVX2-vectorized columnar pipeline — parallelizing large scans, hash-join probes, and aggregations across the same 4-core budget as PostgreSQL via **Worker Cells** (with isolated private heaps and hardware memory-protection keys) while keeping small tables and low-compute scans single-threaded — beats 4-process PostgreSQL across every analytical suite and bulk load (`TPC-H SF1` and `ClickBench 1M` refreshed on 25 December 2026 on `main` at `67b28504` using Worker Cells; `35 Analytic Queries` retains the historical legacy-pool measurement):
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexdb-olap-dark.svg">
@@ -321,9 +319,9 @@ With **no materialized views and no explicit skipping indexes**, LexDB's AVX2-ve
 
 | OLAP & load workload (3.8 GHz) | LexDB | PostgreSQL 18 | Takeaway |
 |---|---:|---:|---|
-| **TPC-H SF1** (22 queries, 4 cores via the legacy pool) | **3.15 s** *(4.70 s CPU)* | 8.93 s (4 proc) *(15.21 s 1c CPU)* | **2.83× faster** than 4-process PG overall (`0.48×` geomean, 19/22 faster; `q1` **270 ms** — **3.19×**, `q6` **106 ms** — **1.95×**, `q9` **318 ms** — **2.39×**, `q13` **211 ms** — **3.81×**, `q18` **98 ms** — **30.6×**); **3.24× less total CPU** |
-| **ClickBench 1M** (43 queries, 105 cols, 4 cores via the legacy pool) | **4.36 s** *(6.53 s CPU)* | 11.47 s (4 proc) *(23.17 s 1c CPU)* | **2.63× faster** than 4-process PG (**43/43** faster, `0.47×` geomean, no MVs); **3.55× less total CPU** (`0.27×` geomean) |
-| **35 Analytic Queries** (1M rows, 4 cores via the legacy pool) | **0.36× CPU / 0.61× wall** | 1 core / 4 proc | **2.76× less total CPU** than 1-core PG (**35/35** ahead of PG1 on wall); **1.64× faster** geomean wall time than 4-process PG (**31/35** level or ahead, summed **3,401** vs 4,858 ms) |
+| **TPC-H SF1** (22 queries, 4 cores via Worker Cells) | **4.51 s** *(7.79 s CPU)* | 8.93 s (4 proc) *(15.21 s 1c CPU)* | **1.98× faster** than 4-process PG overall (`0.59×` geomean, 15/22 faster; `q1` **183 ms** — **4.71×**, `q6` **106 ms** — **1.95×**, `q9` **315 ms** — **2.41×**, `q18` **90 ms** — **33.3×**); **1.95× less total CPU** |
+| **ClickBench 1M** (43 queries, 105 cols, 4 cores via Worker Cells) | **4.96 s** *(9.49 s CPU)* | 11.47 s (4 proc) *(23.17 s 1c CPU)* | **2.31× faster** than 4-process PG (**42/43** faster, `0.52×` geomean, no MVs); **2.44× less total CPU** (`0.35×` geomean) |
+| **35 Analytic Queries** (1M rows, historical legacy pool) | **0.36× CPU / 0.61× wall** | 1 core / 4 proc | **2.76× less total CPU** than 1-core PG (**35/35** ahead of PG1 on wall); **1.64× faster** geomean wall time than 4-process PG (**31/35** level or ahead, summed **3,401** vs 4,858 ms) |
 | **JSONBench 1M** (5 queries over one `JSONB` column, LexDB on 1 core) | **0.84 s** wall | 1.98 s (4 proc) / 2.28 s (1 core) | **2.37× faster** than 4-process PG, **2.73×** than 1-core PG; **5/5** queries ahead of both ([JSON](#3-json)) |
 | **JSONBench 10M** (the same, 10M documents) | **9.33 s** wall | 16.36 s (4 proc) / 23.37 s (1 core) | **1.75× faster** than 4-process PG, **2.51×** than 1-core PG; 4/5 ahead of 4-process PG (Q3 **4.53 vs 3.48 s**, PG parallel) |
 | **Selective star-schema joins** (1M fact rows, 6 patterns, 1 core) | **1.63–90.35 ms** | 0.24–76.49 ms (1 core) / 0.24–49.64 ms (4 proc) | `J6` **1.63 ms** (**15.2×** PG4), `J5` **46.65 ms** (**1.17×** PG1); `J1`/`J2`/`J4` at `49.4–83.0 ms` under `2ed41259` |
@@ -400,8 +398,8 @@ To isolate true disk-cold NVMe I/O (`btrfs` over LUKS), each server was stopped,
 
 | Cold suite (OS cache flushed per trial) | LexDB (warm → cold) | PostgreSQL 18 cold | LexDB / PG cold | Highlights |
 |---|---:|---:|---:|---|
-| **TPC-H SF1** (22 queries, 4c vs 4p) | `3.15 s` → **13.53 s** | 39.86 s *(baseline)* | **0.34×** (**2.95× faster**) | `q20` **362.5 ms**, `q17` **157.1 ms**, `q18` **469.5 ms** (vs `5,943.7 / 1,562.2 / 3,890.0 ms` PG4 baseline) |
-| **ClickBench 1M** (43 queries, 4c vs 4p) | `4.36 s` → **19.83 s** | 21.83 s *(baseline)* | **0.91×** (**1.10× faster**) | Parallel 1–2 MiB slab `io_uring` read-ahead + retired `par.map` page decode + lazy `cdir`: `q9` **445.9 ms**, `q28` **487.5 ms**, `q32` **514.5 ms** |
+| **TPC-H SF1** (22 queries, 4c vs 4p) | `4.51 s` → **13.53 s** *(cold: legacy pool)* | 39.86 s *(baseline)* | **0.34×** (**2.95× faster**) | `q20` **362.5 ms**, `q17` **157.1 ms**, `q18` **469.5 ms** (vs `5,943.7 / 1,562.2 / 3,890.0 ms` PG4 baseline) |
+| **ClickBench 1M** (43 queries, 4c vs 4p) | `4.96 s` → **19.83 s** *(cold: legacy pool)* | 21.83 s *(baseline)* | **0.91×** (**1.10× faster**) | Parallel 1–2 MiB slab `io_uring` read-ahead + lazy `cdir`: `q9` **445.9 ms**, `q28` **487.5 ms**, `q32` **514.5 ms** |
 | **ClickBench + 3 skipping indexes** (`q19`–`q23`, 4c) | `361.6–575.0 ms` *(no index, cold)* → `284.8–1,635.5 ms` | — | — | First-query cold times (`q19` **284.8 ms**, `q22` **1,184.0 ms**, `q20`/`q21`/`q23` **1,598–1,635 ms**); see `2ed41259` regression note below |
 | **Social Graph 11q** (`G1`–`G11`, 1c) | `451.2 ms` → **841.7 ms** | 8,150.6 ms *(baseline)* | **0.10×** (**9.68× faster**) | `G10` **21.8 vs 1,404.4 ms** (**64.4×**), `G11` **63.7 vs 1,662.5 ms** (**26.1×**), `G9` **247.6 vs 2,279.1 ms** (**9.2×**) |
 | **JSONBench 1M / 10M** (5 queries, LexDB 1c vs 4p) | `0.84 s` → **3.20 s** / `9.33 s` → **32.69 s** | 21.21 s / 179.02 s | **0.15× / 0.18×** (**6.62× / 5.48× faster**, **5/5** both) | Q2 reads its index alone: **0.22 vs 6.24 s** (1M), **2.68 vs 65.72 s** (10M); compressed: **2.23 s / 24.10 s** |
@@ -427,7 +425,7 @@ It also supports **cascading multi-level rollup DAGs** and **composable HyperLog
 
 | Benchmark (1M rows, 3.8 GHz) | Without MVs | With MVs (unmodified queries) | Live write cost |
 |---|---:|---:|---|
-| **ClickBench 1M** (43 queries, +8 general MVs) | 4.36 s | 21 of 43 queries transparently rewritten to **0.43–84.36 ms** (geomean `0.022×` rewritten / `0.103×` all 43 vs PG4) | 1 / 100 new rows updating all 8 MVs live: **4.16 / 9.65 ms** |
+| **ClickBench 1M** (43 queries, +8 general MVs) | 4.96 s | 21 of 43 queries transparently rewritten to **0.43–84.36 ms** (geomean `0.022×` rewritten / `0.103×` all 43 vs PG4) | 1 / 100 new rows updating all 8 MVs live: **4.16 / 9.65 ms** |
 | **35 Analytic Queries** (+4 general MVs) | geomean `0.37×` PG1 / `0.61×` PG4 | 9 aggregate & join queries drop to **3–4 ms** (geomean **`0.19×` PG1 / `0.32×` PG4**) | 1 / 100 / 1,000 new rows updating all 4 MVs live: **4.53 / 6.89 / 24.78 ms** vs PG `REFRESH` **691 / 236 ms** |
 | **Grouped / Sketch / 3-level DAG** | 8.74 ms grouped / 219.5 ms sketch | **0.21 ms** (42×) / **0.52 ms** (422×) / **0.07 ms** | 1-row `FAST` update: **0.47–0.83 ms** vs PG `REFRESH` **61–416 ms** (**73–884× faster**) |
 
