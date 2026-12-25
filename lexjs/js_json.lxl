@@ -5,24 +5,33 @@ import "./js_val"
 import "./js_cage"
 
 const MAX_JSON_DEPTH: int = 512
+const KEY_CACHE_SIZE: int = 1024
+const KEY_CACHE_MASK: int = 1023
+const TRANS_CACHE_SIZE: int = 512
+const TRANS_CACHE_MASK: int = 511
 
 type JsonParser = record {
-    src: str
     pos: int
     n: int
     depth: int
     err: str
+    keyCache: []u32      // symId + 1 (0 = empty)
+    transKeys: []u64     // (sid << 32) | symId (0 = empty)
+    transVals: []u64     // (slot << 32) | nextSid
 }
 
-fn (p: mut &JsonParser) skipWs() {
-    while p.pos < p.n {
-        let b = strByte(&p.src, p.pos)
+fn (p: mut &JsonParser) skipWs(sb: &[byte]) {
+    var pos = p.pos
+    let n = p.n
+    while pos < n {
+        let b = sb[pos]
         if b == byte(32) || b == byte(9) || b == byte(10) || b == byte(13) {
-            p.pos += 1
+            pos += 1
         } else {
             break
         }
     }
+    p.pos = pos
 }
 
 fn hexVal(b: byte): int {
@@ -51,15 +60,15 @@ fn appendUtf8Codepoint(out: mut &[]byte, cp: int) {
     }
 }
 
-fn (p: mut &JsonParser) parseHex4(): int {
+fn (p: mut &JsonParser) parseHex4(sb: &[byte]): int {
     if p.pos + 4 > p.n {
         p.err = "SyntaxError: JSON.parse: truncated unicode escape"
         return -1
     }
-    let h0 = hexVal(strByte(&p.src, p.pos))
-    let h1 = hexVal(strByte(&p.src, p.pos + 1))
-    let h2 = hexVal(strByte(&p.src, p.pos + 2))
-    let h3 = hexVal(strByte(&p.src, p.pos + 3))
+    let h0 = hexVal(sb[p.pos])
+    let h1 = hexVal(sb[p.pos + 1])
+    let h2 = hexVal(sb[p.pos + 2])
+    let h3 = hexVal(sb[p.pos + 3])
     if h0 < 0 || h1 < 0 || h2 < 0 || h3 < 0 {
         p.err = "SyntaxError: JSON.parse: invalid unicode escape"
         return -1
@@ -68,33 +77,16 @@ fn (p: mut &JsonParser) parseHex4(): int {
     return (h0 << 12) | (h1 << 8) | (h2 << 4) | h3
 }
 
-fn (p: mut &JsonParser) parseRawStr(): str {
-    if p.pos >= p.n || strByte(&p.src, p.pos) != byte('"') {
-        p.err = "SyntaxError: JSON.parse: expected string"
-        return ""
-    }
-    p.pos += 1
-    let start = p.pos
-    // Fast scan for unescaped ASCII/UTF-8 strings
-    var scan = start
-    while scan < p.n {
-        let b = strByte(&p.src, scan)
-        if b == byte('"') {
-            p.pos = scan + 1
-            return p.src[start..scan].clone()
-        }
-        if b == byte('\\') { break }
-        if b < byte(0x20) {
-            p.err = "SyntaxError: JSON.parse: unescaped control character in string"
-            return ""
-        }
-        scan += 1
-    }
+fn (p: mut &JsonParser) parseEscapedStrTail(sb: &[byte], start: int, scan: int): str {
     var out: []byte = withCapacity(scan - start + 16)
-    for k in start..scan { append(mut &out, strByte(&p.src, k)) }
+    let prefixLen = scan - start
+    if prefixLen > 0 {
+        let base = bytesGrow(mut &out, prefixLen)
+        for k in 0..prefixLen { out[base + k] = sb[start + k] }
+    }
     p.pos = scan
     while p.pos < p.n {
-        let b = strByte(&p.src, p.pos)
+        let b = sb[p.pos]
         if b == byte('"') {
             p.pos += 1
             return strFromBytes(&out)
@@ -109,7 +101,7 @@ fn (p: mut &JsonParser) parseRawStr(): str {
                 p.err = "SyntaxError: JSON.parse: unterminated escape"
                 return ""
             }
-            let e = strByte(&p.src, p.pos)
+            let e = sb[p.pos]
             p.pos += 1
             if e == byte('"') { append(mut &out, byte('"')) }
             else if e == byte('\\') { append(mut &out, byte('\\')) }
@@ -120,13 +112,13 @@ fn (p: mut &JsonParser) parseRawStr(): str {
             else if e == byte('r') { append(mut &out, byte(13)) }
             else if e == byte('t') { append(mut &out, byte(9)) }
             else if e == byte('u') {
-                let u1 = p.parseHex4()
+                let u1 = p.parseHex4(sb)
                 if len(p.err) > 0 { return "" }
                 if u1 >= 0xD800 && u1 <= 0xDBFF &&
-                   p.pos + 2 <= p.n && strByte(&p.src, p.pos) == byte('\\') && strByte(&p.src, p.pos + 1) == byte('u') {
+                   p.pos + 2 <= p.n && sb[p.pos] == byte('\\') && sb[p.pos + 1] == byte('u') {
                     let savedPos = p.pos
                     p.pos += 2
-                    let u2 = p.parseHex4()
+                    let u2 = p.parseHex4(sb)
                     if len(p.err) > 0 { return "" }
                     if u2 >= 0xDC00 && u2 <= 0xDFFF {
                         let cp = 0x10000 + ((u1 - 0xD800) << 10) + (u2 - 0xDC00)
@@ -151,77 +143,174 @@ fn (p: mut &JsonParser) parseRawStr(): str {
     return ""
 }
 
-fn (p: mut &JsonParser) parseNumber(): js_val.JsVal {
+// Parse an object property key and intern it to SymId with zero mallocs & zero strByte C calls!
+fn (p: mut &JsonParser) parseKeySym(h: mut &js_cage.Heap, src: &str, sb: &[byte]): js_val.SymId {
+    p.pos += 1 // consume '"'
     let start = p.pos
-    var neg = false
-    if p.pos < p.n && strByte(&p.src, p.pos) == byte('-') {
-        neg = true
-        p.pos += 1
+    var scan = start
+    let n = p.n
+    var hash: u32 = u32(2166136261)
+    while scan < n {
+        let b = sb[scan]
+        if b == byte('"') {
+            p.pos = scan + 1
+            let klen = scan - start
+            let slot = int(hash) & KEY_CACHE_MASK
+            let cached = p.keyCache[slot]
+            if cached != u32(0) {
+                let sid = cached - u32(1)
+                let cname = &h.symNames[int(sid)]
+                if len(cname) == klen {
+                    let cb = strBytes(cname)
+                    var eq = true
+                    for i in 0..klen {
+                        if cb[i] != sb[start + i] { eq = false; break }
+                    }
+                    if eq { return sid }
+                }
+            }
+            let sid = h.internSym(&src[start..scan])
+            p.keyCache[slot] = sid + u32(1)
+            return sid
+        }
+        if b == byte('\\') {
+            let s = p.parseEscapedStrTail(sb, start, scan)
+            if len(p.err) > 0 { return u32(0) }
+            return h.internSym(&s)
+        }
+        if b < byte(0x20) {
+            p.err = "SyntaxError: JSON.parse: unescaped control character in string"
+            return u32(0)
+        }
+        hash = (hash ^ u32(b)) *% u32(16777619)
+        scan += 1
     }
-    if p.pos >= p.n {
+    p.err = "SyntaxError: JSON.parse: unterminated string"
+    return u32(0)
+}
+
+// Parse a JSON string value in a single pass with zero strByte C calls!
+fn (p: mut &JsonParser) parseStrVal(h: mut &js_cage.Heap, src: &str, sb: &[byte]): js_val.JsVal {
+    p.pos += 1 // consume '"'
+    let start = p.pos
+    var scan = start
+    let n = p.n
+    var hasNonAscii = false
+    while scan < n {
+        let b = sb[scan]
+        if b == byte('"') {
+            p.pos = scan + 1
+            let slen = scan - start
+            if slen <= 6 && !hasNonAscii {
+                var v: u64 = js_val.TAG_ISTR_BASE | (u64(slen) << 48)
+                for i in 0..slen {
+                    v |= u64(sb[start + i]) << (i * 8)
+                }
+                return v
+            }
+            if hasNonAscii { return h.newUtf8Str(&src[start..scan]) }
+            return h.newStr(&src[start..scan])
+        }
+        if b == byte('\\') {
+            let s = p.parseEscapedStrTail(sb, start, scan)
+            if len(p.err) > 0 { return js_val.JS_UNDEF }
+            if !hasNonAscii {
+                let sbs = strBytes(&s)
+                for si in 0..len(sbs) { if sbs[si] >= byte(0x80) { hasNonAscii = true; break } }
+            }
+            if hasNonAscii { return h.newUtf8StrOwned(s) }
+            return h.newStrOwned(s)
+        }
+        if b < byte(0x20) {
+            p.err = "SyntaxError: JSON.parse: unescaped control character in string"
+            return js_val.JS_UNDEF
+        }
+        if b >= byte(0x80) { hasNonAscii = true }
+        scan += 1
+    }
+    p.err = "SyntaxError: JSON.parse: unterminated string"
+    return js_val.JS_UNDEF
+}
+
+fn (p: mut &JsonParser) parseNumber(src: &str, sb: &[byte]): js_val.JsVal {
+    let start = p.pos
+    var pos = p.pos
+    let n = p.n
+    var neg = false
+    if pos < n && sb[pos] == byte('-') {
+        neg = true
+        pos += 1
+    }
+    if pos >= n {
+        p.pos = pos
         p.err = "SyntaxError: JSON.parse: unexpected end in number"
         return js_val.JS_UNDEF
     }
-    let first = strByte(&p.src, p.pos)
+    let first = sb[pos]
     var intAcc = 0
     var intDigits = 0
     if first == byte('0') {
-        p.pos += 1
+        pos += 1
         intDigits = 1
-        if p.pos < p.n {
-            let nxt = strByte(&p.src, p.pos)
+        if pos < n {
+            let nxt = sb[pos]
             if nxt >= byte('0') && nxt <= byte('9') {
+                p.pos = pos
                 p.err = "SyntaxError: JSON.parse: leading zero in number"
                 return js_val.JS_UNDEF
             }
         }
     } else if first >= byte('1') && first <= byte('9') {
-        while p.pos < p.n {
-            let d = strByte(&p.src, p.pos)
+        while pos < n {
+            let d = sb[pos]
             if d < byte('0') || d > byte('9') { break }
             if intDigits < 10 { intAcc = intAcc * 10 + int(d - byte('0')) }
             intDigits += 1
-            p.pos += 1
+            pos += 1
         }
     } else {
+        p.pos = pos
         p.err = "SyntaxError: JSON.parse: invalid number"
         return js_val.JS_UNDEF
     }
 
     var isFloat = false
-    if p.pos < p.n && strByte(&p.src, p.pos) == byte('.') {
+    if pos < n && sb[pos] == byte('.') {
         isFloat = true
-        p.pos += 1
-        let fracStart = p.pos
-        while p.pos < p.n && strByte(&p.src, p.pos) >= byte('0') && strByte(&p.src, p.pos) <= byte('9') {
-            p.pos += 1
+        pos += 1
+        let fracStart = pos
+        while pos < n && sb[pos] >= byte('0') && sb[pos] <= byte('9') {
+            pos += 1
         }
-        if p.pos == fracStart {
+        if pos == fracStart {
+            p.pos = pos
             p.err = "SyntaxError: JSON.parse: missing digits after decimal point"
             return js_val.JS_UNDEF
         }
     }
-    if p.pos < p.n && (strByte(&p.src, p.pos) == byte('e') || strByte(&p.src, p.pos) == byte('E')) {
+    if pos < n && (sb[pos] == byte('e') || sb[pos] == byte('E')) {
         isFloat = true
-        p.pos += 1
-        if p.pos < p.n && (strByte(&p.src, p.pos) == byte('+') || strByte(&p.src, p.pos) == byte('-')) {
-            p.pos += 1
+        pos += 1
+        if pos < n && (sb[pos] == byte('+') || sb[pos] == byte('-')) {
+            pos += 1
         }
-        let expStart = p.pos
-        while p.pos < p.n && strByte(&p.src, p.pos) >= byte('0') && strByte(&p.src, p.pos) <= byte('9') {
-            p.pos += 1
+        let expStart = pos
+        while pos < n && sb[pos] >= byte('0') && sb[pos] <= byte('9') {
+            pos += 1
         }
-        if p.pos == expStart {
+        if pos == expStart {
+            p.pos = pos
             p.err = "SyntaxError: JSON.parse: missing digits in exponent"
             return js_val.JS_UNDEF
         }
     }
+    p.pos = pos
     if !isFloat && intDigits <= 9 {
         if neg && intAcc == 0 { return js_val.SIGN_BIT } // -0.0
         let iv = if neg { -intAcc } else { intAcc }
         return js_val.valInt(i32(iv))
     }
-    let slice = p.src[start..p.pos].clone()
+    let slice = src[start..pos].clone()
     var f = 0.0f
     if !parseFloat(&slice, mut &f) {
         p.err = "SyntaxError: JSON.parse: invalid number"
@@ -231,20 +320,44 @@ fn (p: mut &JsonParser) parseNumber(): js_val.JsVal {
     return js_val.valNum(f)
 }
 
-fn (p: mut &JsonParser) parseValue(h: mut &js_cage.Heap): js_val.JsVal {
-    p.skipWs()
+// Fast JSON object property setter using Parser's 512-entry schema transition cache!
+// Sound because every fresh JSON object starts at SCHEMA_EMPTY with clean Object.prototype,
+// and a cached (sid, symId) -> nextSid transition proves `symId` is a brand-new own slot!
+fn (p: mut &JsonParser) setObjPropFast(h: mut &js_cage.Heap, objOff: u32, sym: js_val.SymId, v: js_val.JsVal) {
+    let sid = h.cellShape(objOff)
+    if sid != js_cage.SCHEMA_DICT {
+        let tk = (u64(sid) << 32) | u64(sym)
+        let idx = int((tk ^ (tk >> 17) ^ (tk >> 33)) & u64(TRANS_CACHE_MASK))
+        if p.transKeys[idx] == tk {
+            let tv = p.transVals[idx]
+            let nextSid = u32(tv & u64(0xFFFFFFFF))
+            let sl = int(tv >> 32)
+            h.setCellShape(objOff, nextSid)
+            h.writeObjSlot(objOff, sl, v)
+            return
+        }
+        let nextSid = h.findTransition(sid, sym)
+        if nextSid != u32(0) {
+            let sl = int(h.schemas[int(sid)].propCount)
+            p.transKeys[idx] = tk
+            p.transVals[idx] = (u64(sl) << 32) | u64(nextSid)
+            h.setCellShape(objOff, nextSid)
+            h.writeObjSlot(objOff, sl, v)
+            return
+        }
+    }
+    h.setProp(objOff, sym, v)
+}
+
+fn (p: mut &JsonParser) parseValue(h: mut &js_cage.Heap, src: &str, sb: &[byte]): js_val.JsVal {
+    p.skipWs(sb)
     if p.pos >= p.n {
         p.err = "SyntaxError: JSON.parse: unexpected end of input"
         return js_val.JS_UNDEF
     }
-    let b = strByte(&p.src, p.pos)
+    let b = sb[p.pos]
     if b == byte('"') {
-        let s = p.parseRawStr()
-        if len(p.err) > 0 { return js_val.JS_UNDEF }
-        var hasNonAscii = false
-        for si in 0..len(&s) { if strByte(&s, si) >= byte(0x80) { hasNonAscii = true; break } }
-        if hasNonAscii { return h.newUtf8Str(&s) }
-        return h.newStr(&s)
+        return p.parseStrVal(h, src, sb)
     }
     if b == byte('{') {
         if p.depth >= MAX_JSON_DEPTH {
@@ -253,50 +366,51 @@ fn (p: mut &JsonParser) parseValue(h: mut &js_cage.Heap): js_val.JsVal {
         }
         p.depth += 1
         p.pos += 1
-        p.skipWs()
+        p.skipWs(sb)
         let objOff0 = h.allocCell(js_cage.SCHEMA_EMPTY, true, nullPtr(), nullPtr())
-        let mark = h.pushTempRoot(js_val.valObj(objOff0))
-        if p.pos < p.n && strByte(&p.src, p.pos) == byte('}') {
+        if p.pos < p.n && sb[p.pos] == byte('}') {
             p.pos += 1
             p.depth -= 1
-            let res = h.tempRoots[mark]
-            h.popTempRootsTo(mark)
-            return res
+            return js_val.valObj(objOff0)
         }
+        let mark = h.pushTempRoot(js_val.valObj(objOff0))
         while true {
-            p.skipWs()
-            if p.pos >= p.n || strByte(&p.src, p.pos) != byte('"') {
+            p.skipWs(sb)
+            if p.pos >= p.n || sb[p.pos] != byte('"') {
                 p.err = "SyntaxError: JSON.parse: expected property name string"
                 p.depth -= 1
                 h.popTempRootsTo(mark)
                 return js_val.JS_UNDEF
             }
-            let key = p.parseRawStr()
+            let sym = p.parseKeySym(h, src, sb)
             if len(p.err) > 0 { p.depth -= 1; h.popTempRootsTo(mark); return js_val.JS_UNDEF }
-            p.skipWs()
-            if p.pos >= p.n || strByte(&p.src, p.pos) != byte(':') {
+            p.skipWs(sb)
+            if p.pos >= p.n || sb[p.pos] != byte(':') {
                 p.err = "SyntaxError: JSON.parse: expected ':' after property name"
                 p.depth -= 1
                 h.popTempRootsTo(mark)
                 return js_val.JS_UNDEF
             }
             p.pos += 1
-            let v = p.parseValue(h)
+            let v = p.parseValue(h, src, sb)
             if len(p.err) > 0 { p.depth -= 1; h.popTempRootsTo(mark); return js_val.JS_UNDEF }
-            let vMark = h.pushTempRoot(v)
-            let sym = h.internSym(&key)
-            let liveObj = js_val.asObjOff(h.tempRoots[mark])
-            let liveV = h.tempRoots[vMark]
-            h.setProp(liveObj, sym, liveV)
-            h.popTempRootsTo(vMark)
-            p.skipWs()
+            if js_val.isObj(v) || js_val.isHeapStr(v) {
+                let vMark = h.pushTempRoot(v)
+                let liveObj = js_val.asObjOff(h.tempRoots[mark])
+                let liveV = h.tempRoots[vMark]
+                p.setObjPropFast(h, liveObj, sym, liveV)
+                h.popTempRootsTo(vMark)
+            } else {
+                p.setObjPropFast(h, js_val.asObjOff(h.tempRoots[mark]), sym, v)
+            }
+            p.skipWs(sb)
             if p.pos >= p.n {
                 p.err = "SyntaxError: JSON.parse: unterminated object"
                 p.depth -= 1
                 h.popTempRootsTo(mark)
                 return js_val.JS_UNDEF
             }
-            let sep = strByte(&p.src, p.pos)
+            let sep = sb[p.pos]
             if sep == byte(',') {
                 p.pos += 1
                 continue
@@ -322,32 +436,34 @@ fn (p: mut &JsonParser) parseValue(h: mut &js_cage.Heap): js_val.JsVal {
         }
         p.depth += 1
         p.pos += 1
-        p.skipWs()
-        let arrOff0 = h.newArray(0, nullPtr(), nullPtr())
-        let mark = h.pushTempRoot(js_val.valObj(arrOff0))
-        if p.pos < p.n && strByte(&p.src, p.pos) == byte(']') {
+        p.skipWs(sb)
+        if p.pos < p.n && sb[p.pos] == byte(']') {
             p.pos += 1
             p.depth -= 1
-            let res = h.tempRoots[mark]
-            h.popTempRootsTo(mark)
-            return res
+            return js_val.valObj(h.newArray(0, nullPtr(), nullPtr()))
         }
+        let arrOff0 = h.newArray(4, nullPtr(), nullPtr())
+        let mark = h.pushTempRoot(js_val.valObj(arrOff0))
         while true {
-            let v = p.parseValue(h)
+            let v = p.parseValue(h, src, sb)
             if len(p.err) > 0 { p.depth -= 1; h.popTempRootsTo(mark); return js_val.JS_UNDEF }
-            let vMark = h.pushTempRoot(v)
-            let liveArr = js_val.asObjOff(h.tempRoots[mark])
-            let liveV = h.tempRoots[vMark]
-            let _n = h.arrayPush(liveArr, liveV)
-            h.popTempRootsTo(vMark)
-            p.skipWs()
+            if js_val.isObj(v) || js_val.isHeapStr(v) {
+                let vMark = h.pushTempRoot(v)
+                let liveArr = js_val.asObjOff(h.tempRoots[mark])
+                let liveV = h.tempRoots[vMark]
+                let _n = h.arrayPush(liveArr, liveV)
+                h.popTempRootsTo(vMark)
+            } else {
+                let _n = h.arrayPush(js_val.asObjOff(h.tempRoots[mark]), v)
+            }
+            p.skipWs(sb)
             if p.pos >= p.n {
                 p.err = "SyntaxError: JSON.parse: unterminated array"
                 p.depth -= 1
                 h.popTempRootsTo(mark)
                 return js_val.JS_UNDEF
             }
-            let sep = strByte(&p.src, p.pos)
+            let sep = sb[p.pos]
             if sep == byte(',') {
                 p.pos += 1
                 continue
@@ -366,8 +482,11 @@ fn (p: mut &JsonParser) parseValue(h: mut &js_cage.Heap): js_val.JsVal {
         h.popTempRootsTo(mark)
         return res
     }
+    if b == byte('-') || (b >= byte('0') && b <= byte('9')) {
+        return p.parseNumber(src, sb)
+    }
     if b == byte('t') {
-        if p.pos + 4 <= p.n && p.src[p.pos..(p.pos + 4)] == "true" {
+        if p.pos + 4 <= p.n && sb[p.pos + 1] == byte('r') && sb[p.pos + 2] == byte('u') && sb[p.pos + 3] == byte('e') {
             p.pos += 4
             return js_val.JS_TRUE
         }
@@ -375,7 +494,7 @@ fn (p: mut &JsonParser) parseValue(h: mut &js_cage.Heap): js_val.JsVal {
         return js_val.JS_UNDEF
     }
     if b == byte('f') {
-        if p.pos + 5 <= p.n && p.src[p.pos..(p.pos + 5)] == "false" {
+        if p.pos + 5 <= p.n && sb[p.pos + 1] == byte('a') && sb[p.pos + 2] == byte('l') && sb[p.pos + 3] == byte('s') && sb[p.pos + 4] == byte('e') {
             p.pos += 5
             return js_val.JS_FALSE
         }
@@ -383,54 +502,216 @@ fn (p: mut &JsonParser) parseValue(h: mut &js_cage.Heap): js_val.JsVal {
         return js_val.JS_UNDEF
     }
     if b == byte('n') {
-        if p.pos + 4 <= p.n && p.src[p.pos..(p.pos + 4)] == "null" {
+        if p.pos + 4 <= p.n && sb[p.pos + 1] == byte('u') && sb[p.pos + 2] == byte('l') && sb[p.pos + 3] == byte('l') {
             p.pos += 4
             return js_val.JS_NULL
         }
         p.err = "SyntaxError: JSON.parse: unexpected token"
         return js_val.JS_UNDEF
     }
-    if b == byte('-') || (b >= byte('0') && b <= byte('9')) {
-        return p.parseNumber()
-    }
     p.err = "SyntaxError: JSON.parse: unexpected character"
     return js_val.JS_UNDEF
 }
 
 pub fn parseJson(h: mut &js_cage.Heap, src: &str): Result[js_val.JsVal, str] {
-    var p = JsonParser{src: src.clone(), pos: 0, n: len(src), depth: 0, err: ""}
-    let v = p.parseValue(h)
+    var kc: []u32 = withCapacity(KEY_CACHE_SIZE)
+    for _i in 0..KEY_CACHE_SIZE { append(mut &kc, u32(0)) }
+    var tk: []u64 = withCapacity(TRANS_CACHE_SIZE)
+    var tv: []u64 = withCapacity(TRANS_CACHE_SIZE)
+    for _j in 0..TRANS_CACHE_SIZE { append(mut &tk, u64(0)); append(mut &tv, u64(0)) }
+    let sb = strBytes(src)
+    var p = JsonParser{pos: 0, n: len(sb), depth: 0, err: "", keyCache: kc, transKeys: tk, transVals: tv}
+    let v = p.parseValue(h, src, sb)
     if len(p.err) > 0 { return Err(p.err.clone()) }
-    p.skipWs()
+    p.skipWs(sb)
     if p.pos < p.n {
         return Err("SyntaxError: JSON.parse: unexpected trailing data")
     }
     return Ok(v)
 }
 
-pub fn escapeJsonStr(s: &str): str {
-    let hex = "0123456789abcdef"
-    var out: []byte = withCapacity(len(s) + 4)
-    append(mut &out, byte('"'))
-    for i in 0..len(s) {
-        let b = strByte(s, i)
-        if b == byte('"') { append(mut &out, byte('\\')); append(mut &out, byte('"')) }
-        else if b == byte('\\') { append(mut &out, byte('\\')); append(mut &out, byte('\\')) }
-        else if b == byte(8) { append(mut &out, byte('\\')); append(mut &out, byte('b')) }
-        else if b == byte(12) { append(mut &out, byte('\\')); append(mut &out, byte('f')) }
-        else if b == byte(10) { append(mut &out, byte('\\')); append(mut &out, byte('n')) }
-        else if b == byte(13) { append(mut &out, byte('\\')); append(mut &out, byte('r')) }
-        else if b == byte(9) { append(mut &out, byte('\\')); append(mut &out, byte('t')) }
-        else if b < byte(0x20) {
-            let c = int(b)
-            append(mut &out, byte('\\')); append(mut &out, byte('u'))
-            append(mut &out, byte('0')); append(mut &out, byte('0'))
-            append(mut &out, strByte(&hex, (c >> 4) & 15))
-            append(mut &out, strByte(&hex, c & 15))
-        } else {
-            append(mut &out, b)
+pub type JsonOut = record {
+    pub buf: []byte
+    pub pos: int
+}
+
+pub fn (jw: mut &JsonOut) ensure(need: int) {
+    let curLen = len(jw.buf)
+    if jw.pos + need <= curLen { return }
+    var target = if curLen < 4096 { 4096 } else { curLen * 2 }
+    while target < jw.pos + need { target *= 2 }
+    let _g = bytesGrow(mut &jw.buf, target - curLen)
+}
+
+pub fn (jw: mut &JsonOut) putByte(b: byte) {
+    if jw.pos >= len(jw.buf) { jw.ensure(1) }
+    jw.buf[jw.pos] = b
+    jw.pos += 1
+}
+
+pub fn (jw: mut &JsonOut) putLit2(b0: byte, b1: byte) {
+    if jw.pos + 2 > len(jw.buf) { jw.ensure(2) }
+    let p = jw.pos
+    jw.buf[p] = b0
+    jw.buf[p + 1] = b1
+    jw.pos = p + 2
+}
+
+pub fn (jw: mut &JsonOut) putLit4(b0: byte, b1: byte, b2: byte, b3: byte) {
+    if jw.pos + 4 > len(jw.buf) { jw.ensure(4) }
+    let p = jw.pos
+    jw.buf[p] = b0; jw.buf[p + 1] = b1; jw.buf[p + 2] = b2; jw.buf[p + 3] = b3
+    jw.pos = p + 4
+}
+
+pub fn (jw: mut &JsonOut) putLit5(b0: byte, b1: byte, b2: byte, b3: byte, b4: byte) {
+    if jw.pos + 5 > len(jw.buf) { jw.ensure(5) }
+    let p = jw.pos
+    jw.buf[p] = b0; jw.buf[p + 1] = b1; jw.buf[p + 2] = b2; jw.buf[p + 3] = b3; jw.buf[p + 4] = b4
+    jw.pos = p + 5
+}
+
+pub fn (jw: mut &JsonOut) putRawStr(s: &str) {
+    let sb = strBytes(s)
+    let n = len(sb)
+    if jw.pos + n > len(jw.buf) { jw.ensure(n) }
+    let p = jw.pos
+    for i in 0..n { jw.buf[p + i] = sb[i] }
+    jw.pos = p + n
+}
+
+pub fn (jw: mut &JsonOut) putInt(iv: int) {
+    if jw.pos + 24 > len(jw.buf) { jw.ensure(24) }
+    var p = jw.pos
+    if iv >= 0 {
+        if iv < 10 {
+            jw.buf[p] = byte(48 + iv)
+            jw.pos = p + 1
+            return
+        }
+        if iv < 100 {
+            jw.buf[p] = byte(48 + (iv / 10))
+            jw.buf[p + 1] = byte(48 + (iv % 10))
+            jw.pos = p + 2
+            return
+        }
+        if iv < 1000 {
+            jw.buf[p] = byte(48 + (iv / 100))
+            jw.buf[p + 1] = byte(48 + ((iv / 10) % 10))
+            jw.buf[p + 2] = byte(48 + (iv % 10))
+            jw.pos = p + 3
+            return
+        }
+        if iv < 10000 {
+            jw.buf[p] = byte(48 + (iv / 1000))
+            jw.buf[p + 1] = byte(48 + ((iv / 100) % 10))
+            jw.buf[p + 2] = byte(48 + ((iv / 10) % 10))
+            jw.buf[p + 3] = byte(48 + (iv % 10))
+            jw.pos = p + 4
+            return
+        }
+        if iv < 100000 {
+            jw.buf[p] = byte(48 + (iv / 10000))
+            jw.buf[p + 1] = byte(48 + ((iv / 1000) % 10))
+            jw.buf[p + 2] = byte(48 + ((iv / 100) % 10))
+            jw.buf[p + 3] = byte(48 + ((iv / 10) % 10))
+            jw.buf[p + 4] = byte(48 + (iv % 10))
+            jw.pos = p + 5
+            return
         }
     }
-    append(mut &out, byte('"'))
-    return strFromBytes(&out)
+    var u = iv
+    if u < 0 {
+        if u == (-9223372036854775807 - 1) {
+            jw.putRawStr("-9223372036854775808")
+            return
+        }
+        jw.buf[p] = byte('-')
+        p += 1
+        u = -u
+    }
+    var tmp: [24]byte = [byte(0); 24]
+    var k = 0
+    while u > 0 {
+        tmp[k] = byte(48 + (u % 10))
+        u = u / 10
+        k += 1
+    }
+    for j in 0..k { jw.buf[p + j] = tmp[k - 1 - j] }
+    jw.pos = p + k
+}
+
+// Single-pass zero-call JSON string escaper using `strBytes` slice indexing directly into `jw.buf`!
+pub fn (jw: mut &JsonOut) putEscapedStr(s: &str) {
+    let sb = strBytes(s)
+    let n = len(sb)
+    if jw.pos + n * 6 + 2 > len(jw.buf) { jw.ensure(n * 6 + 2) }
+    var p = jw.pos
+    jw.buf[p] = byte('"')
+    p += 1
+    var i = 0
+    while i < n {
+        let b = sb[i]
+        if b >= byte(0x20) && b != byte('"') && b != byte('\\') {
+            jw.buf[p] = b
+            p += 1
+        } else if b == byte('"') {
+            jw.buf[p] = byte('\\'); jw.buf[p + 1] = byte('"'); p += 2
+        } else if b == byte('\\') {
+            jw.buf[p] = byte('\\'); jw.buf[p + 1] = byte('\\'); p += 2
+        } else if b == byte(8) {
+            jw.buf[p] = byte('\\'); jw.buf[p + 1] = byte('b'); p += 2
+        } else if b == byte(12) {
+            jw.buf[p] = byte('\\'); jw.buf[p + 1] = byte('f'); p += 2
+        } else if b == byte(10) {
+            jw.buf[p] = byte('\\'); jw.buf[p + 1] = byte('n'); p += 2
+        } else if b == byte(13) {
+            jw.buf[p] = byte('\\'); jw.buf[p + 1] = byte('r'); p += 2
+        } else if b == byte(9) {
+            jw.buf[p] = byte('\\'); jw.buf[p + 1] = byte('t'); p += 2
+        } else {
+            let hex = strBytes("0123456789abcdef")
+            let c = int(b)
+            jw.buf[p] = byte('\\'); jw.buf[p + 1] = byte('u')
+            jw.buf[p + 2] = byte('0'); jw.buf[p + 3] = byte('0')
+            jw.buf[p + 4] = hex[(c >> 4) & 15]
+            jw.buf[p + 5] = hex[c & 15]
+            p += 6
+        }
+        i += 1
+    }
+    jw.buf[p] = byte('"')
+    jw.pos = p + 1
+}
+
+// Fast key + colon writer: emits `"key":` (or `,"key":` if `needComma`) using zero-call `strBytes`!
+pub fn (jw: mut &JsonOut) putKeyColon(s: &str, needComma: bool) {
+    let sb = strBytes(s)
+    let n = len(sb)
+    if jw.pos + n * 6 + 4 > len(jw.buf) { jw.ensure(n * 6 + 4) }
+    var p = jw.pos
+    if needComma { jw.buf[p] = byte(','); p += 1 }
+    jw.buf[p] = byte('"')
+    p += 1
+    for i in 0..n {
+        let b = sb[i]
+        if b >= byte(0x20) && b != byte('"') && b != byte('\\') {
+            jw.buf[p] = b
+            p += 1
+        } else {
+            if needComma { jw.buf[jw.pos] = byte(','); jw.pos += 1 }
+            jw.putEscapedStr(s)
+            jw.putByte(byte(':'))
+            return
+        }
+    }
+    jw.buf[p] = byte('"')
+    jw.buf[p + 1] = byte(':')
+    jw.pos = p + 2
+}
+
+pub fn escapeJsonStr(s: &str): str {
+    var jw = JsonOut{buf: [], pos: 0}
+    jw.putEscapedStr(s)
+    return strFromBytes(&jw.buf[0..jw.pos])
 }

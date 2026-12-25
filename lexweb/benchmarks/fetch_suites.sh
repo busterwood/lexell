@@ -60,20 +60,48 @@ fetch_speedometer3() {
     fi
 }
 
+fetch_awfy() {
+    local dst="${SUITES_DIR}/awfy"
+    if [ -d "${dst}/benchmarks/JavaScript" ] && [ -f "${dst}/benchmarks/JavaScript/harness.js" ]; then
+        echo "[fetch_suites] AreWeFastYet (JS) already present at ${dst}"
+    else
+        echo "[fetch_suites] Sparse-cloning AreWeFastYet JS benchmarks from smarr/are-we-fast-yet..."
+        rm -rf "${dst}"
+        git clone --depth 1 --filter=blob:none --no-checkout --sparse https://github.com/smarr/are-we-fast-yet.git "${dst}"
+        git -C "${dst}" sparse-checkout set --no-cone /benchmarks/JavaScript
+        git -C "${dst}" checkout -q
+    fi
+}
+
+fetch_jetstream2() {
+    local dst="${SUITES_DIR}/jetstream2"
+    if [ -d "${dst}/.git" ] && [ -f "${dst}/cli.js" ]; then
+        echo "[fetch_suites] JetStream 2.2 already present at ${dst}"
+    else
+        echo "[fetch_suites] Cloning WebKit/JetStream (JetStream2.2)..."
+        rm -rf "${dst}"
+        git clone --depth 1 --branch JetStream2.2 https://github.com/WebKit/JetStream.git "${dst}"
+    fi
+}
+
 MODE="${1:-all}"
 case "${MODE}" in
     octane)       fetch_octane ;;
     sunspider)    fetch_sunspider ;;
     quickjs)      fetch_quickjs ;;
     speedometer3) fetch_speedometer3 ;;
+    awfy)         fetch_awfy ;;
+    jetstream2)   fetch_jetstream2 ;;
     all)
         fetch_octane
         fetch_sunspider
         fetch_quickjs
         fetch_speedometer3
+        fetch_awfy
+        fetch_jetstream2
         ;;
     *)
-        echo "Usage: $0 [all|octane|sunspider|quickjs|speedometer3]" >&2
+        echo "Usage: $0 [all|octane|sunspider|quickjs|speedometer3|awfy|jetstream2]" >&2
         exit 2
         ;;
 esac
