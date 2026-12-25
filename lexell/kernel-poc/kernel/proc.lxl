@@ -1595,6 +1595,57 @@ fn wakeNetConnectWaiter(core: mut &tcb.CoreLocal, sockIdx: u16, resRax: u64) {
     }
 }
 
+// Is fdOrResId of such a parked request a socket's slot?
+fn waitsOnSocket(op: u16, arg3: u64): bool {
+    if op == ring.FD_OP_READ || op == ring.FD_OP_WRITE || op == ring.FD_OP_READV || op == ring.FD_OP_WRITEV { return (arg3 & 1) != 0 }
+    return op == ring.FD_OP_SENDTO || op == ring.FD_OP_SENDMSG || op == ring.FD_OP_RECVFROM || op == ring.FD_OP_RECVMSG ||
+        op == ring.FD_OP_CONNECT || op == ring.FD_OP_ACCEPT
+}
+
+// Has the socket that a request waits on been closed? Its slot may be another's by now. One
+// that moved to another core keeps its generation and is not closed.
+fn sockClosedUnder(core: &tcb.CoreLocal, sIdx: int, gen: u16): bool {
+    if sIdx < 0 || sIdx >= core.net.sockLoopEnd() { return true }
+    let s = core.net.sockPtrRo(sIdx)[0]
+    return s.state == net.SOCK_FREE || s.ackTick != gen || s.isOrphan()
+}
+
+fn waitsFor(c: &tcb.CoreLocal, slot: int, seq: u32, cr3: u64): bool {
+    if slot >= int(c.tcbCap) || c.tcbPtrRo(slot)[0].proxyReqSeq != seq || c.tcbPtrRo(slot)[0].regs.cr3 != cr3 { return false }
+    match c.tcbPtrRo(slot)[0].state {
+        tcb.TaskState.Waiting {}
+        else { return false }
+    }
+    match c.tcbPtrRo(slot)[0].cont {
+        tcb.SyscallCont.WaitFdProxy(_, _, _, _, _) { return true }
+        else { return false }
+    }
+}
+
+// Is the task that asked still waiting? One that was torn down meanwhile has no memory to
+// copy from or to any more. A look at its core's record, which that core writes.
+fn callerStillWaits(core: &tcb.CoreLocal, w: tcb.ProxyWaiter): bool {
+    if w.senderCore == core.coreId { return waitsFor(core, int(w.callerSlot), w.seq, w.cr3) }
+    if core.dynArenaBase == 0 { return true }
+    let other = core.remoteCoreRo(int(w.senderCore))
+    return waitsFor(&other[0], int(w.callerSlot), w.seq, w.cr3)
+}
+
+// A signal for the caller: its request is answered with EINTR, unless it has been answered.
+fn cancelProxyWaiter(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: arch.PhysMapper, senderCore: byte, callerSlot: u16, seq: u32) {
+    if core.proxyWaiterCount == 0 || core.proxyWaitersPhys == 0 { return }
+    let pw = pm.sliceMut[tcb.ProxyWaiter](core.proxyWaitersPhys, 64)
+    for i in 0..64 {
+        if pw[i].used != 0 && pw[i].senderCore == senderCore && pw[i].callerSlot == callerSlot && pw[i].seq == seq {
+            pw[i].used = 0
+            core.proxyWaiterCount -= 1
+            core.syncMuxWaiterCount()
+            sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, ~u64(3), 0) // -EINTR
+            return
+        }
+    }
+}
+
 fn enqueueProxyWaiter(
     core: mut &tcb.CoreLocal,
     pm: arch.PhysMapper,
@@ -1618,11 +1669,13 @@ fn enqueueProxyWaiter(
         }
     }
     let pw = pm.sliceMut[tcb.ProxyWaiter](core.proxyWaitersPhys, 64)
+    let sIdx = int(fdOrResId)
+    let gen = if waitsOnSocket(fdOp, arg3) && sIdx >= 0 && sIdx < core.net.sockLoopEnd() { core.net.sockPtrRo(sIdx)[0].ackTick } else { u16(0) }
     for i in 0..64 {
         if pw[i].used == 0 {
             pw[i] = tcb.ProxyWaiter{
                 used: 1, senderCore: senderCore, fdOp: byte(fdOp & 0xff), slaClass: slaClass,
-                callerSlot: callerSlot, pad0: 0, seq: seq, fdOrResId: fdOrResId,
+                callerSlot: callerSlot, sockGen: gen, seq: seq, fdOrResId: fdOrResId,
                 lenOrFlags: lenOrFlags, pad1: 0, cr3: cr3, arg1: arg1, arg2: arg2,
                 arg3: arg3, deadlineTick: deadlineTick
             }
@@ -1782,6 +1835,33 @@ fn tryRunProxyWaiter(
     let op = u16(w.fdOp)
     let cr3 = w.cr3
     let timedOut = (w.deadlineTick != 0 && now >= w.deadlineTick)
+    if cr3 != 0 && !callerStillWaits(core, w) { return true }
+    if waitsOnSocket(op, w.arg3) && sockClosedUnder(core, int(w.fdOrResId), w.sockGen) {
+        sendFdProxyAck(core, txPeer, w.senderCore, w.seq, w.callerSlot, ~u64(8), 0) // -EBADF
+        return true
+    }
+    if op == ring.FD_OP_SENDTO {
+        let sIdx = int(w.fdOrResId)
+        if isSockMigratedOrFree(core, sIdx) {
+            sendFdProxyAck(core, txPeer, w.senderCore, w.seq, w.callerSlot, 0, ring.FD_PROXY_AUX_RETRY_MIGRATED)
+            return true
+        }
+        let res = syscall_net.proxySockWrite(core, pm, cr3, sIdx, w.arg1, u64(w.lenOrFlags))
+        if res == ~u64(10) { return false }
+        sendFdProxyAck(core, txPeer, w.senderCore, w.seq, w.callerSlot, res, 0)
+        return true
+    }
+    if op == ring.FD_OP_SENDMSG {
+        let sIdx = int(w.fdOrResId)
+        if isSockMigratedOrFree(core, sIdx) {
+            sendFdProxyAck(core, txPeer, w.senderCore, w.seq, w.callerSlot, 0, ring.FD_PROXY_AUX_RETRY_MIGRATED)
+            return true
+        }
+        let res = syscall_net.proxySockSendMsg(core, pm, int(w.arg3), cr3, sIdx, w.arg1)
+        if res == ~u64(10) { return false }
+        sendFdProxyAck(core, txPeer, w.senderCore, w.seq, w.callerSlot, res, 0)
+        return true
+    }
     if op == ring.FD_OP_POLL {
         let cnt = if w.lenOrFlags > 4 { 4 } else { int(w.lenOrFlags) }
         var packed: u64 = 0
@@ -3952,6 +4032,10 @@ fn handleFdProxyReq(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: ar
         handleRemoteSyncSyscall(core, txPeer, pm, senderCore, cmd)
         return
     }
+    if fdOp == ring.FD_OP_CANCEL_WAIT {
+        cancelProxyWaiter(core, txPeer, pm, senderCore, cmd.callerSlot, cmd.seq)
+        return
+    }
     if fdOp == ring.FD_OP_FREE_FRAMES {
         if cmd.arg1 != 0 {
             if (cmd.arg1 & u64(1)) != 0 {
@@ -4133,6 +4217,12 @@ fn handleFdProxyReq(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: ar
     sendFdProxyAck(core, txPeer, senderCore, cmd.seq, cmd.callerSlot, ~u64(37), 0)
 }
 
+fn isStreamSock(core: &tcb.CoreLocal, sIdx: int): bool {
+    if sIdx < 0 || sIdx >= core.net.sockLoopEnd() { return false }
+    let k = core.net.sockPtrRo(sIdx)[0].sockKind
+    return k == net.SOCK_KIND_TCP || k == net.SOCK_KIND_UNIX
+}
+
 fn handleFdProxyDatagramOp(
     core: mut &tcb.CoreLocal,
     txPeer: mut &ring.SpscRing,
@@ -4157,9 +4247,15 @@ fn handleFdProxyDatagramOp(
     }
     if fdOp == ring.FD_OP_SENDTO {
         let addrLenArg = if (arg3 >> 63) != 0 { u64(0) } else { arg3 }
-        let res = syscall_net.proxySockSendTo(core, pm, cr3, sIdxD, arg1, u64(lenOrFlags), arg2, addrLenArg, senderCore, callerSlot, seq)
+        let count = lenOrFlags & 0x7fff_ffff
+        let res = syscall_net.proxySockSendTo(core, pm, cr3, sIdxD, arg1, u64(count), arg2, addrLenArg, senderCore, callerSlot, seq)
         if res == ~u64(10) && sIdxD >= 0 && sIdxD < core.net.sockLoopEnd() && (core.net.sockPtrRo(sIdxD)[0].sockFlags & net.SOCK_F_MIGRATING) != 0 {
             sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, 0, ring.FD_PROXY_AUX_RETRY_MIGRATED)
+            return
+        }
+        // A stream with no room, and the call blocks: answer when there is room.
+        if res == ~u64(10) && (lenOrFlags & 0x8000_0000) == 0 && isStreamSock(core, sIdxD) &&
+           enqueueProxyWaiter(core, pm, senderCore, callerSlot, seq, fdOp, slaClass, fdOrResId, count, cr3, arg1, arg2, arg3, 0) {
             return
         }
         sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, res, 0)
@@ -4177,6 +4273,10 @@ fn handleFdProxyDatagramOp(
         }
         if res == ~u64(10) && sIdx >= 0 && sIdx < core.net.sockLoopEnd() && (core.net.sockPtrRo(sIdx)[0].sockFlags & net.SOCK_F_MIGRATING) != 0 {
             sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, 0, ring.FD_PROXY_AUX_RETRY_MIGRATED)
+            return
+        }
+        if res == ~u64(10) && (lenOrFlags & 0x40) == 0 && isStreamSock(core, sIdx) &&
+           enqueueProxyWaiter(core, pm, senderCore, callerSlot, seq, fdOp, slaClass, fdOrResId, lenOrFlags, cr3, arg1, arg2, arg3, 0) {
             return
         }
         sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, res, 0)
@@ -5563,9 +5663,7 @@ fn hasProxyWaiterForSock(core: &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: int): 
     for i in 0..64 {
         if pw[i].used != 0 {
             let op = u16(pw[i].fdOp)
-            if pw[i].fdOrResId == u32(sIdx) &&
-               (((op == ring.FD_OP_READ || op == ring.FD_OP_WRITE || op == ring.FD_OP_READV || op == ring.FD_OP_WRITEV) && (pw[i].arg3 & 1) != 0) ||
-                op == ring.FD_OP_RECVFROM || op == ring.FD_OP_RECVMSG || op == ring.FD_OP_CONNECT) {
+            if pw[i].fdOrResId == u32(sIdx) && waitsOnSocket(op, pw[i].arg3) {
                 return true
             }
             rem -= 1

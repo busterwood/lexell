@@ -45,6 +45,7 @@ SOCK_MIG_TEST_C = r"""
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -53,6 +54,7 @@ SOCK_MIG_TEST_C = r"""
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -869,9 +871,20 @@ static void *blocking_writer(void *p) {
     struct block_arg *a = (struct block_arg *)p;
     static uint8_t buf[32768];
     struct iovec iov[2] = { { buf, 16384 }, { buf + 16384, 16384 } };
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = iov;
+    msg.msg_iovlen = 2;
     a->worker_cpu = cur_cpu();
     for (int i = 0; a->sent < BLOCK_TOTAL; i++) {
-        ssize_t w = (i & 1) ? writev(a->fd, iov, 2) : write(a->fd, buf, sizeof(buf));
+        ssize_t w;
+        switch (i % 5) {
+        case 0: w = write(a->fd, buf, sizeof(buf)); break;
+        case 1: w = writev(a->fd, iov, 2); break;
+        case 2: w = send(a->fd, buf, sizeof(buf), 0); break;
+        case 3: w = sendto(a->fd, buf, sizeof(buf), 0, NULL, 0); break;
+        default: w = sendmsg(a->fd, &msg, 0); break;
+        }
         if (w <= 0) {
             a->err = w < 0 ? errno : -1;
             break;
@@ -882,32 +895,206 @@ static void *blocking_writer(void *p) {
     return NULL;
 }
 
+/* Fills the socket without waiting, each way: what must come back is EAGAIN. */
+static void *nowait_writer(void *p) {
+    struct block_arg *a = (struct block_arg *)p;
+    static uint8_t buf[32768];
+    struct iovec iov = { buf, sizeof(buf) };
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    a->worker_cpu = cur_cpu();
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass == 1) fcntl(a->fd, F_SETFL, fcntl(a->fd, F_GETFL, 0) | O_NONBLOCK);
+        int fl = pass == 0 ? MSG_DONTWAIT : 0;
+        for (int k = 0; k < 3; k++) {
+            ssize_t w = 0;
+            for (int n = 0; n < 64 && w >= 0; n++) {
+                w = k == 0 ? send(a->fd, buf, sizeof(buf), fl) : k == 1 ? sendmsg(a->fd, &msg, fl)
+                    : pass == 0 ? send(a->fd, buf, 100, fl) : write(a->fd, buf, sizeof(buf));
+                if (w > 0) a->sent += (size_t)w;
+            }
+            if (w >= 0 || errno != EAGAIN) a->err = w >= 0 ? -1 : errno;
+        }
+    }
+    shutdown(a->fd, SHUT_WR);
+    return NULL;
+}
+
+static int drain_all(int fd, size_t *got) {
+    static uint8_t rx[32768];
+    ssize_t r;
+    while ((r = read(fd, rx, sizeof(rx))) > 0) *got += (size_t)r;
+    return r == 0 ? 0 : -1;
+}
+
 static int run_test4_blocking_write(void) {
+    for (int nowait = 0; nowait < 2; nowait++) {
+        int sfd = -1, cfd = -1;
+        if (make_loopback_pair(&sfd, &cfd, 0) != 0) return -1;
+        struct block_arg wa;
+        memset(&wa, 0, sizeof(wa));
+        wa.fd = cfd;
+        pthread_t th;
+        if (pthread_create(&th, NULL, nowait ? nowait_writer : blocking_writer, &wa) != 0) return -2;
+        usleep(100000); /* the writer fills the socket and has to wait, or is done */
+        size_t got = 0;
+        drain_all(sfd, &got);
+        pthread_join(th, NULL);
+        close(sfd);
+        close(cfd);
+        if (wa.err != 0 || (!nowait && wa.sent < BLOCK_TOTAL) || got != wa.sent) {
+            fprintf(stderr, "[sock_mig] FAIL Test 4 nowait=%d errno=%d sent=%zu got=%zu\n", nowait, wa.err, wa.sent, got);
+            return -3;
+        }
+        if (wa.worker_cpu == cur_cpu()) {
+            fprintf(stderr, "[sock_mig] FAIL Test 4 writer landed on same cpu=%d\n", wa.worker_cpu);
+            return -4;
+        }
+    }
+    printf("[sock_mig] PASS Test 4 blocking write from another core (main_cpu=%d)\n", cur_cpu());
+    return 0;
+}
+
+/* --- Test 5: what becomes of a read or write that waits on another core --- */
+enum { W_WRITE, W_READ, W_SEND };
+
+struct wait_arg {
+    int fd;
+    int op;
+    volatile int done;
+    int worker_cpu;
+    int err;
+    ssize_t last;
+};
+
+static void *waiter(void *p) {
+    struct wait_arg *a = (struct wait_arg *)p;
+    static uint8_t buf[32768];
+    a->worker_cpu = cur_cpu();
+    errno = 0;
+    do {
+        a->last = a->op == W_READ ? read(a->fd, buf, sizeof(buf))
+                : a->op == W_SEND ? send(a->fd, buf, sizeof(buf), 0) : write(a->fd, buf, sizeof(buf));
+    } while (a->op != W_READ && a->last > 0);
+    a->err = a->last < 0 ? errno : 0;
+    a->done = 1;
+    return NULL;
+}
+
+static int finished(volatile int *done) {
+    for (int i = 0; i < 200 && !*done; i++) usleep(10000);
+    return *done;
+}
+
+static void on_usr1(int s) { (void)s; }
+
+/* how: 0 another thread closes the socket, and a new connection takes its place;
+ *      1 the peer goes away with data unread; 2 a signal arrives. */
+static int wait_case(int op, int how) {
+    int reading = op == W_READ;
     int sfd = -1, cfd = -1;
     if (make_loopback_pair(&sfd, &cfd, 0) != 0) return -1;
-    struct block_arg wa;
-    memset(&wa, 0, sizeof(wa));
-    wa.fd = cfd;
+    static struct wait_arg a;
+    memset(&a, 0, sizeof(a));
+    a.fd = cfd;
+    a.op = op;
     pthread_t th;
-    if (pthread_create(&th, NULL, blocking_writer, &wa) != 0) return -2;
-    usleep(100000); /* the writer fills the socket and has to wait */
-    static uint8_t rx[32768];
-    size_t got = 0;
-    ssize_t r;
-    while ((r = read(sfd, rx, sizeof(rx))) > 0) got += (size_t)r;
+    if (pthread_create(&th, NULL, waiter, &a) != 0) return -2;
+    usleep(100000);
+    if (a.done) { fprintf(stderr, "[sock_mig] FAIL Test 5 %d/%d did not wait\n", op, how); return -3; }
+    int ns = -1, nc = -1;
+    if (how == 0) {
+        close(cfd);
+        if (make_loopback_pair(&ns, &nc, 0) != 0) return -4;
+        if (write(ns, "SECRET", 6) != 6) return -5;
+    } else if (how == 1) {
+        close(sfd);
+    } else {
+        pthread_kill(th, SIGUSR1);
+    }
+    if (!finished(&a.done)) { fprintf(stderr, "[sock_mig] FAIL Test 5 %d/%d still waits\n", op, how); return -6; }
     pthread_join(th, NULL);
+    int ok = 1;
+    if (how == 0) {
+        /* the new connection got nothing of the old writer's, and gave the old reader nothing */
+        uint8_t b[64];
+        fcntl(ns, F_SETFL, O_NONBLOCK);
+        if (reading) ok = a.last <= 0 && read(nc, b, sizeof(b)) == 6;
+        else ok = a.last < 0 && read(ns, b, sizeof(b)) < 0;
+        close(ns);
+        close(nc);
+        close(sfd);
+    } else {
+        if (how == 1) ok = reading ? a.last <= 0 : a.last < 0;
+        else ok = a.last < 0 && a.err == EINTR;
+        if (how == 2) close(sfd);
+        close(cfd);
+    }
+    if (!ok || a.worker_cpu == cur_cpu()) {
+        fprintf(stderr, "[sock_mig] FAIL Test 5 %d/%d last=%zd errno=%d cpu=%d/%d\n",
+                op, how, a.last, a.err, a.worker_cpu, cur_cpu());
+        return -7;
+    }
+    return 0;
+}
+
+/* A process whose thread waits to write is killed, or leaves: it goes at once, and
+ * nothing more is written from the memory it had. */
+static int exit_case(int bykill) {
+    int sfd = -1, cfd = -1;
+    if (make_loopback_pair(&sfd, &cfd, 0) != 0) return -1;
+    pid_t p = fork();
+    if (p == 0) {
+        static struct wait_arg a;
+        a.fd = cfd;
+        a.op = W_WRITE;
+        pthread_t th;
+        if (pthread_create(&th, NULL, waiter, &a) != 0) _exit(1);
+        if (bykill) pthread_join(th, NULL);
+        usleep(100000);
+        _exit(0);
+    }
+    /* cfd stays open here, so the socket outlives the process that waits on it */
+    usleep(200000);
+    if (bykill) kill(p, SIGKILL);
+    int st = 0, gone = 0;
+    for (int i = 0; i < 200 && !gone; i++) {
+        gone = waitpid(p, &st, WNOHANG) == p;
+        if (!gone) usleep(10000);
+    }
+    if (!gone) { fprintf(stderr, "[sock_mig] FAIL Test 5 exit %d: still there\n", bykill); return -2; }
+    fcntl(sfd, F_SETFL, O_NONBLOCK);
+    static uint8_t rx[32768];
+    size_t before = 0, after = 0;
+    ssize_t r;
+    while ((r = read(sfd, rx, sizeof(rx))) > 0) before += (size_t)r;
+    usleep(100000);
+    while ((r = read(sfd, rx, sizeof(rx))) > 0) after += (size_t)r;
     close(sfd);
     close(cfd);
-    if (wa.err != 0 || wa.sent < BLOCK_TOTAL || got != wa.sent) {
-        fprintf(stderr, "[sock_mig] FAIL Test 4 errno=%d sent=%zu got=%zu\n", wa.err, wa.sent, got);
+    if (before > 65536 || after != 0) {
+        fprintf(stderr, "[sock_mig] FAIL Test 5 exit %d: %zu bytes, then %zu from a dead process\n", bykill, before, after);
         return -3;
     }
-    if (wa.worker_cpu == cur_cpu()) {
-        fprintf(stderr, "[sock_mig] FAIL Test 4 writer landed on same cpu=%d\n", wa.worker_cpu);
-        return -4;
-    }
-    printf("[sock_mig] PASS Test 4 blocking write from another core (main_cpu=%d writer_cpu=%d)\n",
-           cur_cpu(), wa.worker_cpu);
+    return 0;
+}
+
+static int run_test5_waiting(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_usr1;
+    sigaction(SIGUSR1, &sa, NULL);
+    signal(SIGPIPE, SIG_IGN);
+    int bad = 0;
+    for (int op = W_WRITE; op <= W_SEND; op++)
+        for (int how = 0; how < 3; how++)
+            if (wait_case(op, how) != 0) bad++;
+    if (exit_case(0) != 0) bad++;
+    if (exit_case(1) != 0) bad++;
+    if (bad) return -1;
+    printf("[sock_mig] PASS Test 5 waiting read, write and send: close, reset, signal, exit, kill\n");
     return 0;
 }
 
@@ -938,6 +1125,9 @@ int main(void) {
 
     rc = run_test4_blocking_write();
     if (rc != 0) return 60 - rc;
+
+    rc = run_test5_waiting();
+    if (rc != 0) return 70 - rc;
 
     if (read_mig_stats(&st1) != 0) return 99;
     printf("[sock_mig @ core %d] ALL SOCKET MIGRATION TESTS PASSED! "
@@ -1027,6 +1217,7 @@ def main() -> int:
             "[sock_mig] PASS Test 3b concurrent migration+close/shutdown race stress",
             "[sock_mig] PASS Test 3c pipelined full-duplex stream mid-migration",
             "[sock_mig] PASS Test 4 blocking write from another core",
+            "[sock_mig] PASS Test 5 waiting read, write and send",
             "ALL SOCKET MIGRATION TESTS PASSED!",
             "[core 0] process exited cleanly with status 0",
         ):
