@@ -792,3 +792,98 @@ hundred turns. In its place:
   of what is signed only when given, so that stored grants stay valid) and reach the kernel
   with the VIP table's publication.
 - The share is of what this node sends. Nothing here limits what other nodes send to it.
+
+**Step 2 as built.**
+
+- *Queues, not bitmaps* (`kernel/txq.lxl`): one `next` per socket, so a socket waits in one
+  queue at most, and a table of 64 teams (slot 0 is the system's), each with a queue, a
+  virtual time and a byte count for every ring and class. With the table full, a team silent
+  for a second or longer gives up its slot; if none is, the newcomer shares the slot its
+  number points at, and is counted and served as that team. Closing a socket takes it out of
+  its queue before the slot can be used again. The state is 128 KiB, allocated when there are
+  sockets and a card, and kept while grants have been published.
+- *The tag* (team, and the class of who sends) is in the socket's `SockLw` entry, which the
+  send path reads anyway. It is set when the socket is made (not at the first send), and
+  again at bind, connect and accept. An accepted socket takes the class of the task that
+  accepts, not what a packet claims.
+- *Picking.* Among teams within their allowance the one with the least virtual time sends its
+  urgent data. Otherwise the team with the least virtual time sends, from the class of its
+  own with the least. A turn is 64 KiB: with 16 KiB, the round trip p99 beside 8 connections
+  both ways was about 40 % worse than with the old full drain. A socket with other than urgent data now also waits
+  if urgent data waits.
+- *Allowance.* Urgent bytes against what the ring has carried lately (halved every 64 ms),
+  plus 64 KiB. Only urgent data within it keeps other data to a quarter of the ring. The
+  system has no limit on its urgent data.
+- *What is counted*: TCP segments, segmented (TSO) and zero-copy sends, retransmissions,
+  ACKs, SYNs, FINs, UDP and raw datagrams, with their headers. Retransmissions, ACKs, SYNs
+  and FINs are never held back. ARP, NDP, resets, SYN cookies, stale-route notices and echo
+  replies are not counted. Loopback does not go to the card.
+- *Datagrams.* One is refused (`EIO`, as with a full ring) while another team waits, or had
+  one refused within 8 ms, and is behind, or while the team's own other class waits and is
+  behind.
+- *Grants.* `share` is in the signed text only when given. LexPlex gives the kernel the teams
+  whose grants say other than the defaults (`SET_VIP_TABLE`, operation 7), on every node,
+  when the catalog changes. The kernel takes weights 1..10000 and allowances 0..100.
+- *A live upgrade* from a kernel with the four bitmaps finds another layout and replaces the
+  state: what was held is sent again by the persist timer, and sockets opened before count as
+  the system's, interactive, until they connect again.
+
+**Step 2, measured (QEMU numbers, not the speed of any hardware).**
+`benchmarks/team_shares.py`: node 2 sends to node 1. A hostile team (32 `latency-sla`
+threads on 32 connections to an urgent service, 4 threads flooding datagrams) runs beside
+team 1 or the system. 4 vCPUs, three rounds, medians; before is `9dbbdc5f`.
+
+| beside the hostile team | before | after |
+|---|---|---|
+| team 1, 8 connections: its part of the bytes | 6 % | 50 % |
+| the same, urgent | 20 % | 47 % |
+| team 1, 1 connection: its part | 6 % | 26 % |
+| the same, urgent | 3 % | 34 % |
+| system, 8 connections: its part (weights say 80 %) | 6 % | 75 % |
+| urgent round trip p50 / p99, ms | 6.3 / 46 | 1.2 / 3.4 |
+| interactive round trip p50 / p99, ms | 1.17 / 2.7 | 1.19 / 3.2 |
+| system's interactive round trip p50 / p99, ms | 1.44 / 3.1 | **1.79 / 3.5** |
+
+One connection sends no more than its window in a round trip, so its part stays small
+whatever the queue does. The system gets less than its weight says because the team's
+urgent allowance goes first.
+
+The system's round trips are slower for one reason: the datagrams. Before, a full ring
+refused them (8 Mbit/s got through); now they get the hostile team's share (290 Mbit/s),
+and the link and the receiver carry that much more. With a hostile team of connections
+only:
+
+| beside 32 hostile connections, no datagrams | before | after |
+|---|---|---|
+| interactive round trip p50 / p99, ms | 0.86 / 2.3 | 0.97 / 1.8 |
+| urgent round trip p50 / p99, ms | 5.7 / 38 | 0.96 / 1.7 |
+| system's interactive round trip p50 / p99, ms | 0.91 / 2.4 | 0.97 / 1.7 |
+| team 1, 8 connections: its part | 7 % | 50 % |
+
+**The allowance.** Tried with 10, 25 and 50 (datagrams on):
+
+| allowance | 10 | 25 | 50 |
+|---|---|---|---|
+| interactive round trip p50 / p99, ms | 1.02 / 2.9 | 1.15 / 3.2 | 1.61 / 3.4 |
+| urgent round trip p50 / p99, ms | 1.07 / 3.2 | 1.26 / 3.3 | 1.66 / 3.5 |
+| system, 8 connections: its part | 78 % | 75 % | 50 % |
+| team 1, 8 urgent connections: its part | 49 % | 48 % | 50 % |
+
+The default stays 25: 10 is hardly better, and 50 is worse for everybody else.
+
+**Without contention** (`benchmarks/urgent_latency.py`, clear and `--sealed`, three rounds,
+the old kernel run twice as a noise check). Idle round trips, loopback and fork+exit are
+unchanged, within 1.5 %. Bulk throughput: -3 to +2 % in the clear, -6 to +3 % sealed, with
+ranges that overlap. Urgent round trips beside one bulk connection or eight, one way, in the
+clear: p50 0 to 3 % higher (up to 25 us of 440 to 1000), which the noise check does not
+explain. The accounting itself is 13 to 24 ns a frame on the host. The tails of the
+both-ways cases are too noisy to judge. Eight connections both ways in the clear showed p99
+11 to 18 % higher in this run (the old kernel against itself: -5 to +76 %) and not higher
+in an earlier one. One sealed case (eight up, urgent thread on core 0) showed p99 35 %
+higher over three rounds; seven rounds of the same case gave 1.61 ms against 1.74 and
+1.65 ms, so that was chance.
+
+**A finding that is older than this step.** Small round trips get longer each time a sender
+of many connections starts and stops again (1.15 to 1.6 ms over eight restarts on the old
+kernel, p99 3.0 to 4.8 ms; 1.6 to 2.5 ms and 4.3 to 14 ms with the new one while turns
+were 16 KiB). With the sender left running they do not. The cause was not looked for.

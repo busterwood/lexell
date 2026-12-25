@@ -29,6 +29,8 @@ max_tasks: 32
 max_qos: latency-sla           # Teams can never claim critical kernel QoS (0)
 uid_base: 20000                # Deterministic non-root UIDs 20000..20999
 allowed_ingress_ports: [8080]
+share: 100                     # Optional: the team's weight on a busy network link (1..10000)
+urgent_pct: 25                 # Optional: how much of the link its urgent data may take first
 ```
 
 ```bash
@@ -146,6 +148,34 @@ A service runs in one of four classes: `critical` (the system's), `latency-sla` 
 - A service reaches no other service's priority, as it reaches none of its signals.
 
 `/proc/<pid>/enclave` shows the class (`qos`) and, in a service, the ceiling (`ceiling`).
+
+### The network link
+
+When teams have more to send than a node's network card takes, the card is shared by team,
+not by connection: a team with a hundred connections gets no more than a team with one.
+
+- **`share`** (1..10000, 100 if the grant does not say) is the team's weight. Of two teams
+  that both wait, one with `share: 300` sends three times as much as one with 100. The
+  operator's services and the system (the cluster's own traffic among it) count as one team
+  with weight 400.
+- **`urgent_pct`** (0..100, 25 if the grant does not say) is the part of the link's recent
+  bytes, plus 64 KiB, that the team's urgent data (`latency-sla`) may take ahead of other
+  teams. Beyond it, the data is sent like the team's interactive data, out of the team's own
+  share: calling everything urgent gets a team nothing more. It is the same setting as
+  `sla_disk_pct`; name one of them.
+- Within a team the classes are weighted as the scheduler weighs them: `latency-sla` 4 times
+  `interactive`, `interactive` 8 times `batch`. A connection's class is that of the service
+  it goes to; a program that is `batch` stays `batch`.
+- A datagram cannot wait. One of a team that is ahead of its share while others wait is
+  refused, as when the card's queue is full (`EIO`).
+- **Nothing is a speed limit.** A team that is alone gets the whole link, and one that was
+  silent has saved nothing.
+- **The share is of what each node sends.** It is not a share of what a node receives: other
+  nodes' senders are not slowed for it. It is also no share of a queue outside the node: what
+  is already on its way, at the switch or at the receiver, is served as it comes, and one
+  connection still sends no more than its window in each round trip.
+- A node older than this refuses a grant that names `share` (`TEAM_GRANT_SIG_INVALID`).
+  Grants without it are as before.
 
 ### A team's users
 
