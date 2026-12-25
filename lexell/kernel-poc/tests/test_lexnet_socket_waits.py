@@ -796,6 +796,47 @@ static void torn_down(void) {
     report("torn-down-reader-takes-nothing", 4, worst);
 }
 
+/* The same for a request that already waits there, on a socket with nothing in it. */
+static void *torn_waiting_reader(void *unused) {
+    (void)unused;
+    static char b[4];
+    torn->reader_cpu = cpu() + 1;
+    recv(tp[1], b, 4, 0);
+    torn->answered = 1;
+    for (;;) pause();
+    return NULL;
+}
+static void torn_waiting(void) {
+    int tried = 0, worst = 4;
+    for (int round = 0; round < 6; round++) {
+        memset((void *)torn, 0, sizeof *torn);
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, tp)) { printf("SETUP torn waiting pair\n"); return; }
+        int owner = cpu();
+        pid_t p = fork();
+        if (p == 0) {
+            pthread_t t;
+            if (pthread_create(&t, NULL, torn_waiting_reader, NULL)) _exit(1);
+            usleep(50000);
+            _exit(0);
+        }
+        if (p < 0) printf("SETUP torn waiting fork\n");
+        int st;
+        waitpid(p, &st, 0);
+        if (send(tp[0], "DATA", 4, 0) != 4) printf("SETUP torn waiting send\n");
+        usleep(20000);
+        char b[8];
+        int got = (int)recv(tp[1], b, sizeof b, MSG_DONTWAIT);
+        if (torn->reader_cpu && torn->reader_cpu - 1 != owner) {
+            tried++;
+            if (got != 4 || torn->answered) worst = got;
+        }
+        printf("INFO torn waiting round=%d owner=%d reader=%d left=%d\n", round, owner, torn->reader_cpu - 1, got);
+        close(tp[0]); close(tp[1]);
+    }
+    if (tried < 3) printf("SETUP torn waiting: only %d rounds had the reader on another core\n", tried);
+    report("torn-down-waiting-reader-takes-nothing", 4, worst);
+}
+
 static int cow_far[2];
 static void use_far(void) {
     char c[8] = "far";
@@ -828,6 +869,7 @@ int main(void) {
 
     side = "here";
     torn_down();
+    torn_waiting();
 
     printf("PROBE_DONE mismatches=%d\n", bad);
     return 0;
