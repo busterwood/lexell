@@ -29,6 +29,12 @@ import "os"
 pub const INLINE_LIMIT = 25
 // Size-mode inliner limit: only tiny functions smaller than call setup + return.
 const SIZE_INLINE_LIMIT = 2
+// Cold-site (outside loops or inside an unconditionally returning branch) limits:
+// refuse multi-caller drop-glue bodies larger than COLD_DROP_LIM, and cap multi-caller
+// inlining inside large callers (>= COLD_CALLER_MIN nodes) at COLD_INLINE_LIMIT.
+const COLD_DROP_LIM = 4
+const COLD_INLINE_LIMIT = 8
+const COLD_CALLER_MIN = 350
 const GROWTH = 20000
 // The most nodes a recursive function may have to be inlined into itself, one level (visit): one
 // copy of its body, against a call at every level, as C2's hot band lets a recursive call in.
@@ -125,6 +131,8 @@ type Opt = record {
     dvDropN: int
     dvPolyN: int
     optSize: bool
+    inRetExit: bool
+    curSize: int
 }
 
 // What unbox knows of a local of the function at hand.
@@ -147,7 +155,7 @@ fn optimizeMode(p: ir.Ir, optSize: bool): ir.Ir {
     var o = Opt{u: p, state: [], form: [], size: [], rets: [], ro: [], refs: [], callCnt: [], aTaken: [], mk: [], mv: [], bound: [], budget: 0, cur: -1,
         grown: 0, limit: 0, dest: D_NONE, dl: -1, lv: -1, aty: -1, single: false, nrvo: -1,
         dupF: -1, dropF: -1, stamp: 0, sStamp: [], sCand: [], cands: [], prevFresh: -1, adj: -1, selfOnce: false, fpOf: [], fpList: [], ren: newFastMap(), allocF: -1, freeF: -1, ub: [], ubSeen: [], wf: -1, recur: [], hasLoop: [], loopDepth: 0, allocs: [],
-        devirt: 1, dvPoly: !optSize, drunF: -1, dpushF: -1, noopDropF: -1, cloSid: -1, vtMap: newFastMap(), monoMap: newFastMap(), polyVts: newFastMap(), vtGlobSet: newFastMap(), simpleDrop: [], dvMonoN: 0, dvLocalN: 0, dvCloN: 0, dvDropN: 0, dvPolyN: 0, optSize: optSize}
+        devirt: 1, dvPoly: !optSize, drunF: -1, dpushF: -1, noopDropF: -1, cloSid: -1, vtMap: newFastMap(), monoMap: newFastMap(), polyVts: newFastMap(), vtGlobSet: newFastMap(), simpleDrop: [], dvMonoN: 0, dvLocalN: 0, dvCloN: 0, dvDropN: 0, dvPolyN: 0, optSize: optSize, inRetExit: false, curSize: 0}
     let defLim = if optSize { SIZE_INLINE_LIMIT } else { INLINE_LIMIT }
     o.limit = defLim
     let ev = os.envOr("LXL_INLINE", "")
@@ -953,6 +961,8 @@ fn (o: mut &Opt) visit(f: int) {
     o.wf = wf
     o.cur = f
     o.grown = 0
+    o.curSize = o.cost(o.u.funcs[f].body)
+    o.inRetExit = false
     o.stmtIn(o.u.funcs[f].body)
     if o.devirt > 0 {
         for _ in 0..3 {
@@ -961,6 +971,8 @@ fn (o: mut &Opt) visit(f: int) {
             let sc = o.cur
             let sg = o.grown
             let sw = o.wf
+            let sSz = o.curSize
+            let sRet = o.inRetExit
             for nf in news {
                 if nf >= 0 && o.u.funcs[nf].body >= 0 && o.state[nf] == 0 { o.visit(nf) }
                 if nf >= 0 && (nf == o.allocF || o.allocs[nf]) { o.allocs[f] = true }
@@ -968,6 +980,8 @@ fn (o: mut &Opt) visit(f: int) {
             o.cur = sc
             o.grown = sg
             o.wf = sw
+            o.curSize = sSz
+            o.inRetExit = sRet
             o.stmtIn(o.u.funcs[f].body)
         }
         if o.dvPoly && o.polyVts.size() > 0 {
@@ -976,6 +990,8 @@ fn (o: mut &Opt) visit(f: int) {
                 let sc = o.cur
                 let sg = o.grown
                 let sw = o.wf
+                let sSz = o.curSize
+                let sRet = o.inRetExit
                 for nf in pnews {
                     if nf >= 0 && o.u.funcs[nf].body >= 0 && o.state[nf] == 0 { o.visit(nf) }
                     if nf >= 0 && (nf == o.allocF || o.allocs[nf]) { o.allocs[f] = true }
@@ -983,6 +999,8 @@ fn (o: mut &Opt) visit(f: int) {
                 o.cur = sc
                 o.grown = sg
                 o.wf = sw
+                o.curSize = sSz
+                o.inRetExit = sRet
                 o.stmtIn(o.u.funcs[f].body)
             }
         }
@@ -1992,6 +2010,24 @@ fn (o: mut &Opt) split(c: int, x: int, out: mut &[]int) {
 
 // ---------------------------------------------------------------- call sites
 
+fn (o: &Opt) endsInReturn(s: int): bool { return o.endsInReturnRec(s, 8) }
+
+fn (o: &Opt) endsInReturnRec(s: int, depth: int): bool {
+    if s < 0 || depth <= 0 { return false }
+    let n = o.u.nodes[s]
+    if n.k == ir.S_RETURN { return true }
+    if n.k == ir.S_BLOCK {
+        let l = n.a
+        var r = o.u.listLen(l) - 1
+        while r >= 0 && o.u.nk(o.u.listAt(l, r)) == ir.S_EMPTY { r -= 1 }
+        return r >= 0 && o.endsInReturnRec(o.u.listAt(l, r), depth - 1)
+    }
+    if n.k == ir.S_IF && n.c >= 0 {
+        return o.endsInReturnRec(n.b, depth - 1) && o.endsInReturnRec(n.c, depth - 1)
+    }
+    return false
+}
+
 // Inlines the calls in the statements inside s (not s itself).
 fn (o: mut &Opt) stmtIn(s: int) {
     if s < 0 { return }
@@ -1999,8 +2035,15 @@ fn (o: mut &Opt) stmtIn(s: int) {
     if k == ir.S_BLOCK {
         o.blockIn(s)
     } else if k == ir.S_IF {
+        let prevRet = o.inRetExit
+        if !prevRet && o.endsInReturn(o.u.nodes[s].b) { o.inRetExit = true }
         o.u.nodes[s].b = o.bodyIn(o.u.nodes[s].b)
-        if o.u.nodes[s].c >= 0 { o.u.nodes[s].c = o.bodyIn(o.u.nodes[s].c) }
+        o.inRetExit = prevRet
+        if o.u.nodes[s].c >= 0 {
+            if !prevRet && o.endsInReturn(o.u.nodes[s].c) { o.inRetExit = true }
+            o.u.nodes[s].c = o.bodyIn(o.u.nodes[s].c)
+            o.inRetExit = prevRet
+        }
     } else if k == ir.S_WHILE {
         o.loopDepth += 1
         o.u.nodes[s].b = o.bodyIn(o.u.nodes[s].b)
@@ -2097,6 +2140,9 @@ fn (o: &Opt) target(c: int): int {
     if !o.optSize && !o.selfOnce && o.isCloFn(g) && o.limit + CLO_SLACK > lim { lim = o.limit + CLO_SLACK }
     if !o.selfOnce && o.callCnt[g] == 1 && !o.recur[g] && o.limit + SINGLE_SLACK > lim { lim = o.limit + SINGLE_SLACK }
     if !o.selfOnce && o.hasLoop[g] && o.callCnt[g] > 1 && o.loopDepth == 0 { return -1 }
+    let coldSite = o.loopDepth == 0 || o.inRetExit
+    if !o.optSize && coldSite && o.dropGlue(g) && o.callCnt[g] > 1 && o.size[g] > COLD_DROP_LIM { return -1 }
+    if !o.optSize && !o.selfOnce && coldSite && o.callCnt[g] > 1 && o.curSize >= COLD_CALLER_MIN && lim > COLD_INLINE_LIMIT { lim = COLD_INLINE_LIMIT }
     if o.size[g] > lim { return -1 }
     if o.grown + o.size[g] > GROWTH { return -1 }
     return g
