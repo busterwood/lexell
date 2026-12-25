@@ -763,3 +763,32 @@ The default share and allowance are set after measuring, not before.
 - A tenant had a way to uid 0: a user of 65536 or more made `SET_SERVICE_CTX` fail, and the
   program ran without one. The child now ends there, and the deploy says `UID_OUT_OF_RANGE`.
 - A client of an urgent service still sends its own frames as urgent (the route's class): step 2.
+
+**Step 2, design (network).** `kernel/txq.lxl` today knows two kinds of waiting socket,
+urgent and other, and takes them in turn, so a team with a hundred connections gets a
+hundred turns. In its place:
+
+- *A flow is a team and a class*, for each of the two rings (the card's or the bridge's, and
+  the one to the sealing process). The team is the one that sends; it is fixed when the
+  socket connects, is accepted or first sends, like the class. The system (no service, or
+  an operator's service: team 0) is a team with a reserved weight.
+- *The class of a connection* is that of the destination service's route; without a route it
+  is the sender's own. A sender whose class is background stays background. What a server
+  answers has the server's class.
+- *Order when there is no room.* Among teams: the one that has sent least for its weight
+  (a virtual time each, in bytes over weight). Within the team: the same among its
+  classes, with the scheduler's weights 16384, 4096, 1024 and 128. A flow that comes back
+  after silence starts at the present virtual time: silence earns nothing. Within a flow
+  the sockets take turns.
+- *Urgent first, within an allowance.* A team's urgent data goes before other teams' data as
+  long as its urgent bytes are within its allowance, a part of what the ring has carried
+  lately plus a small burst. Beyond it the data counts as interactive, in the team's own
+  share. The part of the ring that other data may fill while there is urgent data stays.
+- *With room and nobody waiting* a segment is sent at once and only counted: one lookup and
+  two additions. Nothing is held back for a class or team that is silent.
+- *Datagrams* are counted in the same way. While others wait, a datagram of a flow that is
+  ahead of its share finds no room, which is what its sender sees today on a full ring.
+- *Weight and allowance* come from the grant (`share`, `urgent_pct`, both optional and part
+  of what is signed only when given, so that stored grants stay valid) and reach the kernel
+  with the VIP table's publication.
+- The share is of what this node sends. Nothing here limits what other nodes send to it.
