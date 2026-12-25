@@ -1,4 +1,4 @@
-// LexJS v5 Unified Mechanical-Sympathy JS Oracle Suite (22 archetypes)
+// LexJS v5 Unified Mechanical-Sympathy JS Oracle Suite (28 archetypes)
 // Exact 1:1 counterparts to oracles.c, runnable identically in node (V8) and lexjs-cli.
 //
 // Filtering & run count:
@@ -1187,6 +1187,689 @@ function run_A19() {
 }
 
 // ============================================================
+// A20: Splay-Tree Working-Set Churn + Payload Arrays
+// Models Octane Splay / SplayLatency / AWFY Havlak
+// ============================================================
+function A20Payload(arr, tag) {
+    this.arr = arr;
+    this.tag = tag;
+}
+
+function A20Node(key, payload) {
+    this.key = key;
+    this.left = null;
+    this.right = null;
+    this.payload = payload;
+}
+
+function A20Tree() {
+    this.root = null;
+}
+
+A20Tree.prototype.splay = function(key) {
+    let root = this.root;
+    if (root === null) return;
+    const dummy = { key: 0, left: null, right: null, payload: null };
+    let left = dummy;
+    let right = dummy;
+    for (;;) {
+        if (key < root.key) {
+            if (root.left === null) break;
+            if (key < root.left.key) {
+                const tmp = root.left;
+                root.left = tmp.right;
+                tmp.right = root;
+                root = tmp;
+                if (root.left === null) break;
+            }
+            right.left = root;
+            right = root;
+            root = root.left;
+        } else if (key > root.key) {
+            if (root.right === null) break;
+            if (key > root.right.key) {
+                const tmp = root.right;
+                root.right = tmp.left;
+                tmp.left = root;
+                root = tmp;
+                if (root.right === null) break;
+            }
+            left.right = root;
+            left = root;
+            root = root.right;
+        } else {
+            break;
+        }
+    }
+    left.right = root.left;
+    right.left = root.right;
+    root.left = dummy.right;
+    root.right = dummy.left;
+    this.root = root;
+};
+
+A20Tree.prototype.insert = function(key, payload) {
+    if (this.root === null) {
+        this.root = new A20Node(key, payload);
+        return;
+    }
+    this.splay(key);
+    if (this.root.key === key) {
+        this.root.payload = payload;
+        return;
+    }
+    const nd = new A20Node(key, payload);
+    if (key < this.root.key) {
+        nd.left = this.root.left;
+        nd.right = this.root;
+        this.root.left = null;
+    } else {
+        nd.right = this.root.right;
+        nd.left = this.root;
+        this.root.right = null;
+    }
+    this.root = nd;
+};
+
+A20Tree.prototype.remove = function(key) {
+    if (this.root === null) return null;
+    this.splay(key);
+    if (this.root.key !== key) return null;
+    const removed = this.root;
+    if (this.root.left === null) {
+        this.root = this.root.right;
+    } else {
+        const rightSub = this.root.right;
+        this.root = this.root.left;
+        this.splay(key);
+        this.root.right = rightSub;
+    }
+    return removed;
+};
+
+function a20_makePayload(tag) {
+    const arr = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+    arr[tag & 7] = (tag * 3) & 255;
+    return new A20Payload(arr, tag);
+}
+
+function a20_checksum(root) {
+    if (root === null) return 0;
+    const stack = new Array(2048);
+    let sp = 0;
+    stack[sp++] = root;
+    let chk = 0;
+    while (sp > 0) {
+        const nd = stack[--sp];
+        const p = nd.payload;
+        const a = p.arr;
+        const asum = (a[0] + a[1] + a[2] + a[3] + a[4] + a[5] + a[6] + a[7] + a[8] + a[9]) | 0;
+        chk = (chk + (nd.key | 0) + (p.tag | 0) + asum) | 0;
+        if (nd.left !== null) stack[sp++] = nd.left;
+        if (nd.right !== null) stack[sp++] = nd.right;
+    }
+    return chk >>> 0;
+}
+
+function a20_workload(treeN, iters) {
+    const tree = new A20Tree();
+    const liveKeys = new Int32Array(treeN);
+    let rng = 0x12345678 | 0;
+    for (let i = 0; i < treeN; i++) {
+        rng = (Math.imul(rng, 1664525) + 1013904223) | 0;
+        const key = (((rng >>> 0) & 0x0007ffff) << 11) | i;
+        liveKeys[i] = key;
+        tree.insert(key, a20_makePayload(i));
+    }
+    for (let i = 0; i < iters; i++) {
+        const slot = i & (treeN - 1);
+        const oldKey = liveKeys[slot];
+        tree.remove(oldKey);
+        rng = (Math.imul(rng, 1664525) + 1013904223) | 0;
+        const newKey = (((rng >>> 0) & 0x0007ffff) << 11) | slot;
+        liveKeys[slot] = newKey;
+        tree.insert(newKey, a20_makePayload(treeN + i));
+    }
+    return a20_checksum(tree.root);
+}
+
+function run_A20() {
+    const TREE_N = 2048;
+    const ITERS = 30000;
+    const times = [];
+    let chk = 0;
+    for (let r = -1; r < _cfg.runs; r++) {
+        const iters = (r < 0) ? 500 : ITERS;
+        const t0 = _now();
+        const s = a20_workload(TREE_N, iters);
+        const dt = _now() - t0;
+        if (r >= 0) { times.push(dt); chk = s; }
+    }
+    _emit('A20', times, chk);
+}
+
+// ============================================================
+// A21: PDF Stream Lexer + Array push/splice Token Buffer
+// Models Octane PdfJS (Lexer.getObj, Stream.getByte, Type1Font)
+// ============================================================
+function A21RawStream(bytes, start, end) {
+    this.bytes = bytes;
+    this.pos = start;
+    this.end = end;
+}
+A21RawStream.prototype.getByte = function() {
+    if (this.pos >= this.end) return -1;
+    return this.bytes[this.pos++];
+};
+A21RawStream.prototype.peekByte = function() {
+    if (this.pos >= this.end) return -1;
+    return this.bytes[this.pos];
+};
+
+function A21XorStream(bytes, start, end, key) {
+    this.bytes = bytes;
+    this.pos = start;
+    this.end = end;
+    this.key = key;
+}
+A21XorStream.prototype.getByte = function() {
+    if (this.pos >= this.end) return -1;
+    return this.bytes[this.pos++] ^ this.key;
+};
+A21XorStream.prototype.peekByte = function() {
+    if (this.pos >= this.end) return -1;
+    return this.bytes[this.pos] ^ this.key;
+};
+
+const _a21Ops = '|BT|ET|Tf|Td|Tj|cm|rg|RG|re|f|m|l|c|S|q|Q|';
+
+function _a21BuildBuf(size) {
+    const buf = new Uint8Array(size);
+    const snippets = [
+        'BT /F1 12 Tf 10 20 Td (ab) Tj ET ',
+        '1 0 0 1 120 -45 cm 0 1 0 rg q Q ',
+        '10 20 300 400 re f [1 2 3] m 5 6 l S ',
+        'BT 24 Tf -15 80 Td 0 0 1 RG ET ',
+        'q 2 0 0 2 -30 40 cm 99 100 c S Q '
+    ];
+    let pos = 0;
+    let si = 0;
+    while (pos < size) {
+        const s = snippets[si % snippets.length];
+        si++;
+        for (let i = 0; i < s.length && pos < size; i++) {
+            buf[pos++] = s.charCodeAt(i);
+        }
+    }
+    // XOR-encode second half so XorStream decodes identically
+    const half = size >> 1;
+    for (let i = half; i < size; i++) {
+        buf[i] = buf[i] ^ 0x5a;
+    }
+    return buf;
+}
+
+function a21_lexStream(stream, tokens, state) {
+    let chk = state.chk | 0;
+    let batches = state.batches | 0;
+    for (;;) {
+        let ch = stream.getByte();
+        while (ch >= 0 && ch <= 32) ch = stream.getByte();
+        if (ch < 0) break;
+
+        if ((ch >= 48 && ch <= 57) || (ch === 45 && stream.peekByte() >= 48 && stream.peekByte() <= 57)) {
+            let neg = 0;
+            let val = 0;
+            let len = 1;
+            if (ch === 45) {
+                neg = 1;
+                ch = stream.getByte();
+                len++;
+            }
+            val = ch - 48;
+            for (;;) {
+                const pk = stream.peekByte();
+                if (pk >= 48 && pk <= 57) {
+                    val = ((Math.imul(val, 10)) + (stream.getByte() - 48)) | 0;
+                    len++;
+                } else {
+                    break;
+                }
+            }
+            if (neg) val = (-val) | 0;
+            tokens.push({ kind: 1, val: val, len: len });
+        } else if ((ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch === 47) {
+            const c0 = ch;
+            let c1 = 0, c2 = 0, c3 = 0, len = 1;
+            for (let k = 1; k < 4; k++) {
+                const pk = stream.peekByte();
+                if ((pk >= 65 && pk <= 90) || (pk >= 97 && pk <= 122) || (pk >= 48 && pk <= 57)) {
+                    const nc = stream.getByte();
+                    if (k === 1) c1 = nc;
+                    else if (k === 2) c2 = nc;
+                    else c3 = nc;
+                    len++;
+                } else {
+                    break;
+                }
+            }
+            let op;
+            if (len === 1) op = String.fromCharCode(c0);
+            else if (len === 2) op = String.fromCharCode(c0, c1);
+            else if (len === 3) op = String.fromCharCode(c0, c1, c2);
+            else op = String.fromCharCode(c0, c1, c2, c3);
+            const idx = _a21Ops.indexOf(op);
+            tokens.push({ kind: 2, val: idx, len: len });
+        } else {
+            tokens.push({ kind: 3, val: ch, len: 1 });
+        }
+
+        if (tokens.length >= 16) {
+            const sp = tokens.splice(0, 4);
+            for (let j = 0; j < sp.length; j++) {
+                const t = sp[j];
+                chk = (Math.imul(chk, 1664525) + 1013904223 + (t.kind << 8) + (t.val | 0) + t.len) | 0;
+            }
+            batches++;
+            if ((batches & 7) === 0 && tokens.length >= 8) {
+                const mid = tokens.splice(2, 1);
+                const mt = mid[0];
+                chk = (chk ^ ((mt.val | 0) + (mt.len << 4) + mt.kind)) | 0;
+            }
+        }
+    }
+    state.chk = chk | 0;
+    state.batches = batches | 0;
+}
+
+function run_A21() {
+    const SZ = 65536;
+    const HALF = SZ >> 1;
+    const ITERS = 10;
+    const buf = _a21BuildBuf(SZ);
+    const times = [];
+    let chk = 0;
+    for (let r = -1; r < _cfg.runs; r++) {
+        const iters = (r < 0) ? 1 : ITERS;
+        const t0 = _now();
+        const state = { chk: 0x2468ace1 | 0, batches: 0 };
+        const tokens = [];
+        for (let it = 0; it < iters; it++) {
+            const s0 = new A21RawStream(buf, 0, HALF);
+            const s1 = new A21XorStream(buf, HALF, SZ, 0x5a);
+            a21_lexStream(s0, tokens, state);
+            a21_lexStream(s1, tokens, state);
+        }
+        let c = state.chk | 0;
+        for (let j = 0; j < tokens.length; j++) {
+            const t = tokens[j];
+            c = (Math.imul(c, 1664525) + 1013904223 + (t.kind << 8) + (t.val | 0) + t.len) | 0;
+        }
+        const dt = _now() - t0;
+        if (r >= 0) { times.push(dt); chk = c >>> 0; }
+    }
+    _emit('A21', times, chk);
+}
+
+// ============================================================
+// A22: Physics Contact Solver with Nested Object Field Chains
+// Models Octane Box2D (SolveVelocityConstraints) / AWFY CD
+// ============================================================
+function A22Vec2(x, y) {
+    this.x = x;
+    this.y = y;
+}
+
+function A22Body(vx, vy, invMass, invI, angVel) {
+    this.vel = new A22Vec2(vx, vy);
+    this.invMass = invMass;
+    this.invI = invI;
+    this.angVel = angVel;
+}
+
+function A22Point(rAx, rAy, rBx, rBy, nMass, tMass, bias) {
+    this.rAx = rAx;
+    this.rAy = rAy;
+    this.rBx = rBx;
+    this.rBy = rBy;
+    this.normalMass = nMass;
+    this.tangentMass = tMass;
+    this.normalImpulse = 0.0;
+    this.tangentImpulse = 0.0;
+    this.bias = bias;
+}
+
+function A22Contact(bodyA, bodyB, nx, ny, friction, pt0, pt1, next) {
+    this.bodyA = bodyA;
+    this.bodyB = bodyB;
+    this.nx = nx;
+    this.ny = ny;
+    this.friction = friction;
+    this.points = [pt0, pt1];
+    this.next = next;
+}
+
+function a22_solve(head, iters) {
+    for (let it = 0; it < iters; it++) {
+        for (let c = head; c !== null; c = c.next) {
+            const nx = c.nx;
+            const ny = c.ny;
+            const tx = ny;
+            const ty = -nx;
+            for (let p = 0; p < 2; p++) {
+                const pt = c.points[p];
+                const dvx = c.bodyB.vel.x - pt.rBy * c.bodyB.angVel - c.bodyA.vel.x + pt.rAy * c.bodyA.angVel;
+                const dvy = c.bodyB.vel.y + pt.rBx * c.bodyB.angVel - c.bodyA.vel.y - pt.rAx * c.bodyA.angVel;
+                const vt = dvx * tx + dvy * ty;
+                let lambda = pt.tangentMass * (-vt);
+                const maxF = c.friction * pt.normalImpulse;
+                const newT = Math.max(-maxF, Math.min(pt.tangentImpulse + lambda, maxF));
+                lambda = newT - pt.tangentImpulse;
+                pt.tangentImpulse = newT;
+                const P = new A22Vec2(lambda * tx, lambda * ty);
+                c.bodyA.vel.x -= c.bodyA.invMass * P.x;
+                c.bodyA.vel.y -= c.bodyA.invMass * P.y;
+                c.bodyA.angVel -= c.bodyA.invI * (pt.rAx * P.y - pt.rAy * P.x);
+                c.bodyB.vel.x += c.bodyB.invMass * P.x;
+                c.bodyB.vel.y += c.bodyB.invMass * P.y;
+                c.bodyB.angVel += c.bodyB.invI * (pt.rBx * P.y - pt.rBy * P.x);
+
+                const dvx2 = c.bodyB.vel.x - pt.rBy * c.bodyB.angVel - c.bodyA.vel.x + pt.rAy * c.bodyA.angVel;
+                const dvy2 = c.bodyB.vel.y + pt.rBx * c.bodyB.angVel - c.bodyA.vel.y - pt.rAx * c.bodyA.angVel;
+                const vn = dvx2 * nx + dvy2 * ny;
+                let nLambda = -pt.normalMass * (vn - pt.bias);
+                const newN = Math.max(pt.normalImpulse + nLambda, 0.0);
+                nLambda = newN - pt.normalImpulse;
+                pt.normalImpulse = newN;
+                const Q = new A22Vec2(nLambda * nx, nLambda * ny);
+                c.bodyA.vel.x -= c.bodyA.invMass * Q.x;
+                c.bodyA.vel.y -= c.bodyA.invMass * Q.y;
+                c.bodyA.angVel -= c.bodyA.invI * (pt.rAx * Q.y - pt.rAy * Q.x);
+                c.bodyB.vel.x += c.bodyB.invMass * Q.x;
+                c.bodyB.vel.y += c.bodyB.invMass * Q.y;
+                c.bodyB.angVel += c.bodyB.invI * (pt.rBx * Q.y - pt.rBy * Q.x);
+            }
+        }
+    }
+}
+
+function run_A22() {
+    const N = 512;
+    const NB = N + 1;
+    const ITERS = 1200;
+    const times = [];
+    let chk = 0;
+    for (let r = -1; r < _cfg.runs; r++) {
+        const bodies = new Array(NB);
+        for (let i = 0; i < NB; i++) {
+            const vx = ((i % 13) - 6) * 0.25;
+            const vy = ((i % 11) - 5) * 0.2;
+            const invM = (i === 0) ? 0.0 : (0.5 + (i % 5) * 0.1);
+            const invI = (i === 0) ? 0.0 : (0.25 + (i % 3) * 0.05);
+            const av = ((i % 7) - 3) * 0.1;
+            bodies[i] = new A22Body(vx, vy, invM, invI, av);
+        }
+        let head = null;
+        for (let i = N - 1; i >= 0; i--) {
+            const ang = (i % 8) * 0.25;
+            const nx = Math.cos(ang);
+            const ny = Math.sin(ang);
+            const pt0 = new A22Point(0.2, -0.1, -0.2, 0.1, 0.4, 0.35, 0.01);
+            const pt1 = new A22Point(-0.15, 0.12, 0.15, -0.12, 0.38, 0.32, 0.0);
+            head = new A22Contact(bodies[i], bodies[i + 1], nx, ny, 0.3, pt0, pt1, head);
+        }
+        const iters = (r < 0) ? 10 : ITERS;
+        const t0 = _now();
+        a22_solve(head, iters);
+        const dt = _now() - t0;
+        if (r >= 0) {
+            let acc = 0.0;
+            for (let i = 0; i < NB; i++) {
+                const b = bodies[i];
+                acc += b.vel.x + b.vel.y + b.angVel;
+            }
+            times.push(dt);
+            chk = _u32Round(acc * 100.0);
+        }
+    }
+    _emit('A22', times, chk);
+}
+
+// ============================================================
+// A23: Compiler Scanner + Megamorphic AST + Dict Symbol Table
+// Models Octane Typescript (Scanner.scan + Parser + SymbolTable)
+// ============================================================
+function TsIdent(name, cnt) { this.kind = 0; this.name = name; this.cnt = cnt; }
+function TsNum(val, tag)    { this.val = val; this.kind = 1; this.tag = tag; }
+function TsBin(op, l, r)    { this.left = l; this.op = op; this.right = r; this.kind = 2; }
+function TsCall(cal, arg)   { this.arg = arg; this.kind = 3; this.callee = cal; }
+function TsAssign(nm, val)  { this.val = val; this.name = nm; this.kind = 4; }
+function TsRet(expr, line)  { this.expr = expr; this.line = line; this.kind = 5; }
+
+function _a23BuildSource(targetLen) {
+    const names = [];
+    const prefixes = ['val', 'node', 'item', 'count', 'index', 'state', 'cache', 'scope'];
+    const suffixes = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'];
+    for (let p = 0; p < prefixes.length; p++) {
+        for (let s = 0; s < suffixes.length; s++) {
+            names.push(prefixes[p] + suffixes[s]);
+        }
+    }
+    const kw = ['function', 'return', 'const', 'let', 'class', 'while', 'switch', 'if', 'else', 'for'];
+    const out = [];
+    let len = 0;
+    let i = 0;
+    while (len < targetLen) {
+        const a = names[i % 80];
+        const b = names[(i * 7 + 3) % 80];
+        const c = names[(i * 13 + 11) % 80];
+        const k = kw[i % kw.length];
+        const n1 = (i * 17 + 5) % 97;
+        const n2 = (i * 29 + 1) % 53;
+        const stmt = k + ' ' + a + ' = ' + b + '(' + n1 + ') + ' + c + ' * ' + n2 + '; return ' + a + ' - ' + b + ';\n';
+        out.push(stmt);
+        len += stmt.length;
+        i++;
+    }
+    return out.join('').substring(0, targetLen);
+}
+
+function a23_eval(nd) {
+    switch (nd.kind) {
+        case 0: return (nd.cnt * 3 + nd.name.length) | 0;
+        case 1: return (nd.val + nd.tag) | 0;
+        case 2: return ((a23_eval(nd.left) + a23_eval(nd.right)) ^ nd.op) | 0;
+        case 3: return (Math.imul(a23_eval(nd.callee), 5) + a23_eval(nd.arg)) | 0;
+        case 4: return ((a23_eval(nd.val) + nd.name.length) * 3) | 0;
+        default: return (a23_eval(nd.expr) + nd.line) | 0;
+    }
+}
+
+function a23_scanParse(src) {
+    const n = src.length;
+    const symTab = {};
+    let pos = 0;
+    let tokCnt = 0;
+    let opCnt = 0;
+    let numSum = 0;
+    let astSum = 0;
+    let line = 1;
+    let pending = null;
+    let lastOp = 43;
+    while (pos < n) {
+        const ch = src.charCodeAt(pos);
+        switch (ch) {
+            case 32:
+            case 9:
+            case 13:
+                pos++;
+                break;
+            case 10:
+                line++;
+                pos++;
+                break;
+            case 43: case 45: case 42: case 47:
+            case 61: case 60: case 62: case 38:
+            case 124: case 94: case 33: case 58: case 63:
+                lastOp = ch;
+                opCnt++;
+                tokCnt++;
+                pos++;
+                break;
+            case 40: case 41: case 123: case 125:
+            case 91: case 93: case 44: case 59: case 46:
+                tokCnt++;
+                if (ch === 59 && pending !== null) {
+                    const retNode = new TsRet(pending, line);
+                    astSum = (astSum + a23_eval(retNode)) | 0;
+                    pending = null;
+                }
+                pos++;
+                break;
+            default:
+                if (ch >= 48 && ch <= 57) {
+                    let v = ch - 48;
+                    pos++;
+                    while (pos < n) {
+                        const d = src.charCodeAt(pos);
+                        if (d >= 48 && d <= 57) {
+                            v = (Math.imul(v, 10) + (d - 48)) | 0;
+                            pos++;
+                        } else break;
+                    }
+                    numSum = (numSum + v) | 0;
+                    tokCnt++;
+                    const nd = new TsNum(v, tokCnt & 7);
+                    pending = (pending === null) ? nd : new TsCall(pending, nd);
+                } else if ((ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch === 95) {
+                    const start = pos;
+                    pos++;
+                    while (pos < n) {
+                        const c = src.charCodeAt(pos);
+                        if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 95) {
+                            pos++;
+                        } else break;
+                    }
+                    const ident = src.substring(start, pos);
+                    const cnt = ((symTab[ident] | 0) + 1) | 0;
+                    symTab[ident] = cnt;
+                    tokCnt++;
+                    const idNode = new TsIdent(ident, cnt);
+                    if (pending === null) {
+                        pending = new TsAssign(ident, idNode);
+                    } else {
+                        pending = new TsBin(lastOp, pending, idNode);
+                    }
+                } else {
+                    pos++;
+                }
+                break;
+        }
+    }
+    if (pending !== null) {
+        astSum = (astSum + a23_eval(pending)) | 0;
+    }
+    let symSum = 0;
+    const keys = Object.keys(symTab);
+    for (let i = 0; i < keys.length; i++) {
+        symSum = (symSum + (symTab[keys[i]] | 0)) | 0;
+    }
+    return ((tokCnt * 17) ^ (opCnt * 31) ^ numSum ^ astSum ^ (symSum * 13)) >>> 0;
+}
+
+function run_A23() {
+    const src = _a23BuildSource(16384);
+    const ITERS = 24;
+    const times = [];
+    let chk = 0;
+    for (let r = -1; r < _cfg.runs; r++) {
+        const iters = (r < 0) ? 1 : ITERS;
+        const t0 = _now();
+        let s = 0x13572468 | 0;
+        for (let it = 0; it < iters; it++) {
+            s = (Math.imul(s, 1664525) + 1013904223 + a23_scanParse(src)) | 0;
+        }
+        const dt = _now() - t0;
+        if (r >= 0) { times.push(dt); chk = s >>> 0; }
+    }
+    _emit('A23', times, chk);
+}
+
+// ============================================================
+// A24: RegExp exec / test Throughput
+// Models Octane RegExp / SunSpider regexp-dna
+// ============================================================
+function _a24BuildCorpus(targetLen) {
+    const lines = [
+        'visit http://alpha.example.com/v1/assets/app.js for function details; ',
+        'docs at https://sub-2.domain.org/api_9/index.html return const class data. ',
+        'note functional returned constant myclass meanwhile switched are not keywords! ',
+        'while checking switch cases see http://cdn.net/pkg/core_1.2.min.js ok. ',
+        'another https://mirror.io/docs/guide/ref-3.txt and function return const end.\n'
+    ];
+    const parts = [];
+    let len = 0;
+    let i = 0;
+    while (len < targetLen) {
+        const ln = lines[i % lines.length];
+        parts.push(ln);
+        len += ln.length;
+        i++;
+    }
+    return parts.join('').substring(0, targetLen);
+}
+
+function _a24BuildCandidates() {
+    return [
+        'alpha_1', '_fooBar23', 'x99', '1bad', 'ab', 'foo-bar',
+        'too_long_identifier_name_exceeding_limit_123', 'a$b',
+        'Widget_42', '_x', 'validName0', 'z9_A', '9start', 'ok_ok',
+        'helloWorld', 'A_B_C_1234567890', 'has space', 'sym#1', 'id2', 'Q__'
+    ];
+}
+
+function a24_workload(corpus, cands, iters) {
+    const reUrl = /https?:\/\/[a-z0-9._-]+\/[a-z0-9_\/.-]+/g;
+    const reKw = /\b(function|return|const|class|while|switch)\b/g;
+    const reId = /^[a-zA-Z_][a-zA-Z0-9_]{2,24}$/;
+    let chk = 0;
+    const nc = cands.length;
+    for (let it = 0; it < iters; it++) {
+        reUrl.lastIndex = 0;
+        let m;
+        while ((m = reUrl.exec(corpus)) !== null) {
+            chk = (chk + m[0].length * 3 + (m.index & 1023)) | 0;
+        }
+        reKw.lastIndex = 0;
+        while ((m = reKw.exec(corpus)) !== null) {
+            chk = (chk + m[0].length * 5 + (m.index & 511)) | 0;
+        }
+        let ok = 0;
+        for (let j = 0; j < 10000; j++) {
+            if (reId.test(cands[j % nc])) ok++;
+        }
+        chk = (chk + ok * 7) | 0;
+    }
+    return chk >>> 0;
+}
+
+function run_A24() {
+    const corpus = _a24BuildCorpus(32768);
+    const cands = _a24BuildCandidates();
+    const ITERS = 60;
+    const times = [];
+    let chk = 0;
+    for (let r = -1; r < _cfg.runs; r++) {
+        const iters = (r < 0) ? 2 : ITERS;
+        const t0 = _now();
+        const s = a24_workload(corpus, cands, iters);
+        const dt = _now() - t0;
+        if (r >= 0) { times.push(dt); chk = s; }
+    }
+    _emit('A24', times, chk);
+}
+
+// ============================================================
 // ORACLE1: DeltaBlue/Box2D Polymorphic Call ABI
 // ============================================================
 function O1Var(v) { this.val = v | 0; }
@@ -1293,5 +1976,10 @@ if (_shouldRun('A16'))     run_A16();
 if (_shouldRun('A17'))     run_A17();
 if (_shouldRun('A18'))     run_A18();
 if (_shouldRun('A19'))     run_A19();
+if (_shouldRun('A20'))     run_A20();
+if (_shouldRun('A21'))     run_A21();
+if (_shouldRun('A22'))     run_A22();
+if (_shouldRun('A23'))     run_A23();
+if (_shouldRun('A24'))     run_A24();
 if (_shouldRun('ORACLE1')) run_ORACLE1();
 if (_shouldRun('ORACLE2')) run_ORACLE2();

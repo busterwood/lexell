@@ -1,5 +1,5 @@
 /*
- * LexJS v5 Unified Mechanical-Sympathy Hardware Oracle Suite (22 archetypes)
+ * LexJS v5 Unified Mechanical-Sympathy Hardware Oracle Suite (28 archetypes)
  *
  * Compiles with: gcc -O3 -march=native -ffp-contract=off -lm -o build/oracles_c oracles.c
  * Usage:
@@ -1175,6 +1175,848 @@ static void run_A19(int runs) {
 }
 
 /* ============================================================
+ * A20: Splay-Tree Working-Set Churn + Payload Arrays
+ * Mechanical-sympathy ceiling: slab free-list recycling
+ * ============================================================ */
+typedef struct {
+    int32_t arr[10];
+    int32_t tag;
+} A20Payload;
+
+typedef struct A20Node {
+    int32_t key;
+    struct A20Node *left;
+    struct A20Node *right;
+    A20Payload payload;
+} A20Node;
+
+typedef struct {
+    A20Node *pool;
+    A20Node *free_list;
+    size_t cap;
+    size_t used;
+    A20Node *root;
+} A20Tree;
+
+static void a20_tree_init(A20Tree *t, size_t cap) {
+    t->pool = (A20Node *)malloc(cap * sizeof(A20Node));
+    t->free_list = NULL;
+    t->cap = cap;
+    t->used = 0;
+    t->root = NULL;
+}
+
+static void a20_tree_free(A20Tree *t) {
+    free(t->pool);
+    t->pool = NULL;
+    t->free_list = NULL;
+    t->root = NULL;
+}
+
+static inline A20Node *a20_alloc(A20Tree *t) {
+    if (t->free_list) {
+        A20Node *nd = t->free_list;
+        t->free_list = nd->left;
+        return nd;
+    }
+    return &t->pool[t->used++];
+}
+
+static inline void a20_release(A20Tree *t, A20Node *nd) {
+    nd->left = t->free_list;
+    t->free_list = nd;
+}
+
+static void a20_splay(A20Tree *t, int32_t key) {
+    A20Node *root = t->root;
+    if (!root) return;
+    A20Node dummy;
+    dummy.left = NULL;
+    dummy.right = NULL;
+    A20Node *left = &dummy;
+    A20Node *right = &dummy;
+    for (;;) {
+        if (key < root->key) {
+            if (!root->left) break;
+            if (key < root->left->key) {
+                A20Node *tmp = root->left;
+                root->left = tmp->right;
+                tmp->right = root;
+                root = tmp;
+                if (!root->left) break;
+            }
+            right->left = root;
+            right = root;
+            root = root->left;
+        } else if (key > root->key) {
+            if (!root->right) break;
+            if (key > root->right->key) {
+                A20Node *tmp = root->right;
+                root->right = tmp->left;
+                tmp->left = root;
+                root = tmp;
+                if (!root->right) break;
+            }
+            left->right = root;
+            left = root;
+            root = root->right;
+        } else {
+            break;
+        }
+    }
+    left->right = root->left;
+    right->left = root->right;
+    root->left = dummy.right;
+    root->right = dummy.left;
+    t->root = root;
+}
+
+static inline void a20_fill_payload(A20Payload *p, int32_t tag) {
+    for (int j = 0; j < 10; j++) p->arr[j] = j;
+    p->arr[tag & 7] = (tag * 3) & 255;
+    p->tag = tag;
+}
+
+static void a20_insert(A20Tree *t, int32_t key, int32_t tag) {
+    if (!t->root) {
+        A20Node *nd = a20_alloc(t);
+        nd->key = key;
+        nd->left = NULL;
+        nd->right = NULL;
+        a20_fill_payload(&nd->payload, tag);
+        t->root = nd;
+        return;
+    }
+    a20_splay(t, key);
+    if (t->root->key == key) {
+        a20_fill_payload(&t->root->payload, tag);
+        return;
+    }
+    A20Node *nd = a20_alloc(t);
+    nd->key = key;
+    a20_fill_payload(&nd->payload, tag);
+    if (key < t->root->key) {
+        nd->left = t->root->left;
+        nd->right = t->root;
+        t->root->left = NULL;
+    } else {
+        nd->right = t->root->right;
+        nd->left = t->root;
+        t->root->right = NULL;
+    }
+    t->root = nd;
+}
+
+static void a20_remove(A20Tree *t, int32_t key) {
+    if (!t->root) return;
+    a20_splay(t, key);
+    if (t->root->key != key) return;
+    A20Node *removed = t->root;
+    if (!t->root->left) {
+        t->root = t->root->right;
+    } else {
+        A20Node *right_sub = t->root->right;
+        t->root = t->root->left;
+        a20_splay(t, key);
+        t->root->right = right_sub;
+    }
+    a20_release(t, removed);
+}
+
+static uint32_t a20_checksum(A20Node *root) {
+    if (!root) return 0;
+    A20Node *stack[2048];
+    int sp = 0;
+    stack[sp++] = root;
+    uint32_t chk = 0;
+    while (sp > 0) {
+        A20Node *nd = stack[--sp];
+        uint32_t asum = 0;
+        for (int j = 0; j < 10; j++) asum += (uint32_t)nd->payload.arr[j];
+        chk += (uint32_t)nd->key + (uint32_t)nd->payload.tag + asum;
+        if (nd->left) stack[sp++] = nd->left;
+        if (nd->right) stack[sp++] = nd->right;
+    }
+    return chk;
+}
+
+__attribute__((noinline))
+static uint32_t a20_workload(int tree_n, int iters, uint32_t seed) {
+    A20Tree tree;
+    a20_tree_init(&tree, (size_t)tree_n + 4);
+    int32_t *live_keys = (int32_t *)malloc((size_t)tree_n * sizeof(int32_t));
+    uint32_t rng = seed;
+    for (int i = 0; i < tree_n; i++) {
+        rng = rng * 1664525u + 1013904223u;
+        int32_t key = (int32_t)(((rng & 0x0007ffffu) << 11) | (uint32_t)i);
+        live_keys[i] = key;
+        a20_insert(&tree, key, i);
+    }
+    for (int i = 0; i < iters; i++) {
+        int slot = i & (tree_n - 1);
+        int32_t old_key = live_keys[slot];
+        a20_remove(&tree, old_key);
+        rng = rng * 1664525u + 1013904223u;
+        int32_t new_key = (int32_t)(((rng & 0x0007ffffu) << 11) | (uint32_t)slot);
+        live_keys[slot] = new_key;
+        a20_insert(&tree, new_key, tree_n + i);
+    }
+    uint32_t chk = a20_checksum(tree.root);
+    free(live_keys);
+    a20_tree_free(&tree);
+    return chk;
+}
+
+static void run_A20(int runs) {
+    const int TREE_N = 2048;
+    const int ITERS = 30000 + g_opaque_i;
+    uint32_t seed = 0x12345678u ^ g_opaque_u;
+    double times[64];
+    uint32_t chk = 0;
+    for (int r = -1; r < runs; r++) {
+        int iters = (r < 0) ? 500 : ITERS;
+        double t0 = now_ms();
+        uint32_t s = a20_workload(TREE_N, iters, seed);
+        mem_barrier_u32(s);
+        double dt = now_ms() - t0;
+        if (r >= 0) { times[r] = dt; chk = s; }
+    }
+    printf("ORACLE A20 %.4f %u\n", median_ms(times, runs), chk);
+}
+
+/* ============================================================
+ * A21: PDF Stream Lexer + Array push/splice Token Buffer
+ * ============================================================ */
+typedef struct {
+    int kind;
+    int32_t val;
+    int len;
+} A21Tok;
+
+typedef struct {
+    int kind; /* 0 = raw, 1 = xor */
+    const uint8_t *bytes;
+    int pos;
+    int end;
+    uint8_t key;
+} A21Stream;
+
+static inline int a21_get_byte(A21Stream *s) {
+    if (s->pos >= s->end) return -1;
+    uint8_t b = s->bytes[s->pos++];
+    return s->kind ? (int)(b ^ s->key) : (int)b;
+}
+
+static inline int a21_peek_byte(const A21Stream *s) {
+    if (s->pos >= s->end) return -1;
+    uint8_t b = s->bytes[s->pos];
+    return s->kind ? (int)(b ^ s->key) : (int)b;
+}
+
+static const char * const A21_OPS = "|BT|ET|Tf|Td|Tj|cm|rg|RG|re|f|m|l|c|S|q|Q|";
+
+static uint8_t *a21_build_buf(int size) {
+    static const char * const snippets[5] = {
+        "BT /F1 12 Tf 10 20 Td (ab) Tj ET ",
+        "1 0 0 1 120 -45 cm 0 1 0 rg q Q ",
+        "10 20 300 400 re f [1 2 3] m 5 6 l S ",
+        "BT 24 Tf -15 80 Td 0 0 1 RG ET ",
+        "q 2 0 0 2 -30 40 cm 99 100 c S Q "
+    };
+    uint8_t *buf = (uint8_t *)malloc((size_t)size);
+    int pos = 0, si = 0;
+    while (pos < size) {
+        const char *s = snippets[si % 5];
+        si++;
+        for (int i = 0; s[i] && pos < size; i++) buf[pos++] = (uint8_t)s[i];
+    }
+    int half = size >> 1;
+    for (int i = half; i < size; i++) buf[i] ^= 0x5au;
+    return buf;
+}
+
+__attribute__((noinline))
+static void a21_lex_stream(A21Stream *s, A21Tok *tokens, int *ntok, uint32_t *chk_io, int *batches_io) {
+    uint32_t chk = *chk_io;
+    int batches = *batches_io;
+    int n = *ntok;
+    for (;;) {
+        int ch = a21_get_byte(s);
+        while (ch >= 0 && ch <= 32) ch = a21_get_byte(s);
+        if (ch < 0) break;
+
+        if ((ch >= 48 && ch <= 57) || (ch == 45 && a21_peek_byte(s) >= 48 && a21_peek_byte(s) <= 57)) {
+            int neg = 0, len = 1;
+            if (ch == 45) {
+                neg = 1;
+                ch = a21_get_byte(s);
+                len++;
+            }
+            uint32_t val = (uint32_t)(ch - 48);
+            for (;;) {
+                int pk = a21_peek_byte(s);
+                if (pk >= 48 && pk <= 57) {
+                    val = val * 10u + (uint32_t)(a21_get_byte(s) - 48);
+                    len++;
+                } else {
+                    break;
+                }
+            }
+            int32_t sval = neg ? (int32_t)(0u - val) : (int32_t)val;
+            tokens[n].kind = 1;
+            tokens[n].val = sval;
+            tokens[n].len = len;
+            n++;
+        } else if ((ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 47) {
+            char op[5];
+            op[0] = (char)ch;
+            int len = 1;
+            for (int k = 1; k < 4; k++) {
+                int pk = a21_peek_byte(s);
+                if ((pk >= 65 && pk <= 90) || (pk >= 97 && pk <= 122) || (pk >= 48 && pk <= 57)) {
+                    op[len++] = (char)a21_get_byte(s);
+                } else {
+                    break;
+                }
+            }
+            op[len] = '\0';
+            const char *found = strstr(A21_OPS, op);
+            int idx = found ? (int)(found - A21_OPS) : -1;
+            tokens[n].kind = 2;
+            tokens[n].val = idx;
+            tokens[n].len = len;
+            n++;
+        } else {
+            tokens[n].kind = 3;
+            tokens[n].val = ch;
+            tokens[n].len = 1;
+            n++;
+        }
+
+        if (n >= 16) {
+            for (int j = 0; j < 4; j++) {
+                A21Tok t = tokens[j];
+                chk = chk * 1664525u + 1013904223u + (uint32_t)(t.kind << 8) + (uint32_t)t.val + (uint32_t)t.len;
+            }
+            memmove(tokens, tokens + 4, (size_t)(n - 4) * sizeof(A21Tok));
+            n -= 4;
+            batches++;
+            if ((batches & 7) == 0 && n >= 8) {
+                A21Tok mt = tokens[2];
+                chk ^= (uint32_t)mt.val + (uint32_t)(mt.len << 4) + (uint32_t)mt.kind;
+                memmove(tokens + 2, tokens + 3, (size_t)(n - 3) * sizeof(A21Tok));
+                n--;
+            }
+        }
+    }
+    *ntok = n;
+    *chk_io = chk;
+    *batches_io = batches;
+}
+
+static void run_A21(int runs) {
+    const int SZ = 65536;
+    const int HALF = SZ >> 1;
+    const int ITERS = 10 + g_opaque_i;
+    uint8_t *buf = a21_build_buf(SZ);
+    A21Tok tokens[64];
+    double times[64];
+    uint32_t chk = 0;
+    for (int r = -1; r < runs; r++) {
+        int iters = (r < 0) ? 1 : ITERS;
+        double t0 = now_ms();
+        uint32_t c = 0x2468ace1u ^ g_opaque_u;
+        int batches = 0, ntok = 0;
+        for (int it = 0; it < iters; it++) {
+            A21Stream s0 = { 0, buf, 0, HALF, 0 };
+            A21Stream s1 = { 1, buf, HALF, SZ, 0x5au };
+            a21_lex_stream(&s0, tokens, &ntok, &c, &batches);
+            a21_lex_stream(&s1, tokens, &ntok, &c, &batches);
+        }
+        for (int j = 0; j < ntok; j++) {
+            A21Tok t = tokens[j];
+            c = c * 1664525u + 1013904223u + (uint32_t)(t.kind << 8) + (uint32_t)t.val + (uint32_t)t.len;
+        }
+        mem_barrier_u32(c);
+        double dt = now_ms() - t0;
+        if (r >= 0) { times[r] = dt; chk = c; }
+    }
+    free(buf);
+    printf("ORACLE A21 %.4f %u\n", median_ms(times, runs), chk);
+}
+
+/* ============================================================
+ * A22: Physics Contact Solver with Nested Object Field Chains
+ * ============================================================ */
+typedef struct {
+    double x, y;
+} A22Vec2;
+
+typedef struct {
+    A22Vec2 *vel;
+    double inv_mass;
+    double inv_i;
+    double ang_vel;
+} A22Body;
+
+typedef struct {
+    double rAx, rAy, rBx, rBy;
+    double normal_mass;
+    double tangent_mass;
+    double normal_impulse;
+    double tangent_impulse;
+    double bias;
+} A22Point;
+
+typedef struct A22Contact {
+    A22Body *bodyA;
+    A22Body *bodyB;
+    double nx, ny;
+    double friction;
+    A22Point *points[2];
+    struct A22Contact *next;
+} A22Contact;
+
+__attribute__((noinline))
+static void a22_solve(A22Contact *head, int iters) {
+    for (int it = 0; it < iters; it++) {
+        for (A22Contact *c = head; c != NULL; c = c->next) {
+            double nx = c->nx;
+            double ny = c->ny;
+            double tx = ny;
+            double ty = -nx;
+            for (int p = 0; p < 2; p++) {
+                A22Point *pt = c->points[p];
+                double dvx = c->bodyB->vel->x - pt->rBy * c->bodyB->ang_vel - c->bodyA->vel->x + pt->rAy * c->bodyA->ang_vel;
+                double dvy = c->bodyB->vel->y + pt->rBx * c->bodyB->ang_vel - c->bodyA->vel->y - pt->rAx * c->bodyA->ang_vel;
+                double vt = dvx * tx + dvy * ty;
+                double lambda = pt->tangent_mass * (-vt);
+                double maxF = c->friction * pt->normal_impulse;
+                double candT = pt->tangent_impulse + lambda;
+                if (candT > maxF) candT = maxF;
+                double newT = candT < -maxF ? -maxF : candT;
+                lambda = newT - pt->tangent_impulse;
+                pt->tangent_impulse = newT;
+                double px = lambda * tx;
+                double py = lambda * ty;
+                c->bodyA->vel->x -= c->bodyA->inv_mass * px;
+                c->bodyA->vel->y -= c->bodyA->inv_mass * py;
+                c->bodyA->ang_vel -= c->bodyA->inv_i * (pt->rAx * py - pt->rAy * px);
+                c->bodyB->vel->x += c->bodyB->inv_mass * px;
+                c->bodyB->vel->y += c->bodyB->inv_mass * py;
+                c->bodyB->ang_vel += c->bodyB->inv_i * (pt->rBx * py - pt->rBy * px);
+
+                double dvx2 = c->bodyB->vel->x - pt->rBy * c->bodyB->ang_vel - c->bodyA->vel->x + pt->rAy * c->bodyA->ang_vel;
+                double dvy2 = c->bodyB->vel->y + pt->rBx * c->bodyB->ang_vel - c->bodyA->vel->y - pt->rAx * c->bodyA->ang_vel;
+                double vn = dvx2 * nx + dvy2 * ny;
+                double nLambda = -pt->normal_mass * (vn - pt->bias);
+                double newN = pt->normal_impulse + nLambda;
+                if (newN < 0.0) newN = 0.0;
+                nLambda = newN - pt->normal_impulse;
+                pt->normal_impulse = newN;
+                double qx = nLambda * nx;
+                double qy = nLambda * ny;
+                c->bodyA->vel->x -= c->bodyA->inv_mass * qx;
+                c->bodyA->vel->y -= c->bodyA->inv_mass * qy;
+                c->bodyA->ang_vel -= c->bodyA->inv_i * (pt->rAx * qy - pt->rAy * qx);
+                c->bodyB->vel->x += c->bodyB->inv_mass * qx;
+                c->bodyB->vel->y += c->bodyB->inv_mass * qy;
+                c->bodyB->ang_vel += c->bodyB->inv_i * (pt->rBx * qy - pt->rBy * qx);
+            }
+        }
+    }
+}
+
+static void run_A22(int runs) {
+    const int N = 512;
+    const int NB = N + 1;
+    const int ITERS = 1200 + g_opaque_i;
+    A22Vec2 *vels = (A22Vec2 *)malloc((size_t)NB * sizeof(A22Vec2));
+    A22Body *bodies = (A22Body *)malloc((size_t)NB * sizeof(A22Body));
+    A22Point *pts = (A22Point *)malloc((size_t)(N * 2) * sizeof(A22Point));
+    A22Contact *contacts = (A22Contact *)malloc((size_t)N * sizeof(A22Contact));
+    double times[64];
+    uint32_t chk = 0;
+    for (int r = -1; r < runs; r++) {
+        for (int i = 0; i < NB; i++) {
+            vels[i].x = ((i % 13) - 6) * 0.25;
+            vels[i].y = ((i % 11) - 5) * 0.2;
+            bodies[i].vel = &vels[i];
+            bodies[i].inv_mass = (i == 0) ? 0.0 : (0.5 + (i % 5) * 0.1);
+            bodies[i].inv_i = (i == 0) ? 0.0 : (0.25 + (i % 3) * 0.05);
+            bodies[i].ang_vel = ((i % 7) - 3) * 0.1;
+        }
+        A22Contact *head = NULL;
+        for (int i = N - 1; i >= 0; i--) {
+            double ang = (i % 8) * 0.25;
+            A22Point *p0 = &pts[i * 2];
+            A22Point *p1 = &pts[i * 2 + 1];
+            *p0 = (A22Point){ 0.2, -0.1, -0.2, 0.1, 0.4, 0.35, 0.0, 0.0, 0.01 };
+            *p1 = (A22Point){ -0.15, 0.12, 0.15, -0.12, 0.38, 0.32, 0.0, 0.0, 0.0 };
+            contacts[i].bodyA = &bodies[i];
+            contacts[i].bodyB = &bodies[i + 1];
+            contacts[i].nx = cos(ang);
+            contacts[i].ny = sin(ang);
+            contacts[i].friction = 0.3;
+            contacts[i].points[0] = p0;
+            contacts[i].points[1] = p1;
+            contacts[i].next = head;
+            head = &contacts[i];
+        }
+        int iters = (r < 0) ? 10 : ITERS;
+        double t0 = now_ms();
+        a22_solve(head, iters);
+        double dt = now_ms() - t0;
+        if (r >= 0) {
+            double acc = 0.0;
+            for (int i = 0; i < NB; i++) {
+                acc += bodies[i].vel->x + bodies[i].vel->y + bodies[i].ang_vel;
+            }
+            uint32_t c = (uint32_t)(int64_t)llround(acc * 100.0);
+            mem_barrier_u32(c);
+            times[r] = dt;
+            chk = c;
+        }
+    }
+    free(vels); free(bodies); free(pts); free(contacts);
+    printf("ORACLE A22 %.4f %u\n", median_ms(times, runs), chk);
+}
+
+/* ============================================================
+ * A23: Compiler Scanner + Megamorphic AST + Dict Symbol Table
+ * ============================================================ */
+typedef struct A23Node {
+    int kind;
+    int32_t val;
+    int32_t tag;
+    int32_t op;
+    int32_t cnt;
+    int32_t line;
+    int32_t name_len;
+    struct A23Node *a;
+    struct A23Node *b;
+} A23Node;
+
+typedef struct {
+    const char *src;
+    int start;
+    int len;
+    uint32_t hash;
+    int32_t count;
+} A23SymEntry;
+
+static char *a23_build_source(int target_len) {
+    static const char * const prefixes[8] = { "val", "node", "item", "count", "index", "state", "cache", "scope" };
+    static const char * const kw[10] = { "function", "return", "const", "let", "class", "while", "switch", "if", "else", "for" };
+    char names[80][16];
+    for (int p = 0; p < 8; p++) {
+        for (int s = 0; s < 10; s++) {
+            snprintf(names[p * 10 + s], 16, "%s%d", prefixes[p], s);
+        }
+    }
+    char *buf = (char *)malloc((size_t)target_len + 256);
+    int len = 0, i = 0;
+    while (len < target_len) {
+        const char *a = names[i % 80];
+        const char *b = names[(i * 7 + 3) % 80];
+        const char *c = names[(i * 13 + 11) % 80];
+        const char *k = kw[i % 10];
+        int n1 = (i * 17 + 5) % 97;
+        int n2 = (i * 29 + 1) % 53;
+        int wrote = snprintf(buf + len, (size_t)(target_len + 256 - len),
+                             "%s %s = %s(%d) + %s * %d; return %s - %s;\n",
+                             k, a, b, n1, c, n2, a, b);
+        if (wrote <= 0) break;
+        len += wrote;
+        i++;
+    }
+    buf[target_len] = '\0';
+    return buf;
+}
+
+static int32_t a23_sym_inc(A23SymEntry *tab, int cap, const char *src, int start, int len) {
+    uint32_t h = 2166136261u;
+    for (int i = 0; i < len; i++) {
+        h ^= (uint8_t)src[start + i];
+        h *= 16777619u;
+    }
+    uint32_t idx = h & (uint32_t)(cap - 1);
+    for (;;) {
+        A23SymEntry *e = &tab[idx];
+        if (e->len == 0) {
+            e->src = src;
+            e->start = start;
+            e->len = len;
+            e->hash = h;
+            e->count = 1;
+            return 1;
+        }
+        if (e->hash == h && e->len == len && memcmp(e->src + e->start, src + start, (size_t)len) == 0) {
+            return ++e->count;
+        }
+        idx = (idx + 1u) & (uint32_t)(cap - 1);
+    }
+}
+
+static uint32_t a23_eval(const A23Node *nd) {
+    switch (nd->kind) {
+        case 0: return (uint32_t)(nd->cnt * 3 + nd->name_len);
+        case 1: return (uint32_t)(nd->val + nd->tag);
+        case 2: return (a23_eval(nd->a) + a23_eval(nd->b)) ^ (uint32_t)nd->op;
+        case 3: return a23_eval(nd->a) * 5u + a23_eval(nd->b);
+        case 4: return (a23_eval(nd->a) + (uint32_t)nd->name_len) * 3u;
+        default: return a23_eval(nd->a) + (uint32_t)nd->line;
+    }
+}
+
+__attribute__((noinline))
+static uint32_t a23_scan_parse(const char *src, int n, A23Node *pool, A23SymEntry *sym_tab) {
+    memset(sym_tab, 0, 256 * sizeof(A23SymEntry));
+    int pos = 0, used = 0;
+    uint32_t tok_cnt = 0, op_cnt = 0, num_sum = 0, ast_sum = 0;
+    int32_t line = 1, last_op = 43;
+    A23Node *pending = NULL;
+
+    while (pos < n) {
+        int ch = (uint8_t)src[pos];
+        switch (ch) {
+            case 32: case 9: case 13:
+                pos++;
+                break;
+            case 10:
+                line++;
+                pos++;
+                break;
+            case 43: case 45: case 42: case 47:
+            case 61: case 60: case 62: case 38:
+            case 124: case 94: case 33: case 58: case 63:
+                last_op = ch;
+                op_cnt++;
+                tok_cnt++;
+                pos++;
+                break;
+            case 40: case 41: case 123: case 125:
+            case 91: case 93: case 44: case 59: case 46:
+                tok_cnt++;
+                if (ch == 59 && pending) {
+                    A23Node ret_nd = { 5, 0, 0, 0, 0, line, 0, pending, NULL };
+                    ast_sum += a23_eval(&ret_nd);
+                    pending = NULL;
+                    used = 0;
+                }
+                pos++;
+                break;
+            default:
+                if (ch >= 48 && ch <= 57) {
+                    uint32_t v = (uint32_t)(ch - 48);
+                    pos++;
+                    while (pos < n) {
+                        int d = (uint8_t)src[pos];
+                        if (d >= 48 && d <= 57) { v = v * 10u + (uint32_t)(d - 48); pos++; }
+                        else break;
+                    }
+                    num_sum += v;
+                    tok_cnt++;
+                    A23Node *nd = &pool[used++];
+                    nd->kind = 1; nd->val = (int32_t)v; nd->tag = (int32_t)(tok_cnt & 7u);
+                    if (!pending) {
+                        pending = nd;
+                    } else {
+                        A23Node *cn = &pool[used++];
+                        cn->kind = 3; cn->a = pending; cn->b = nd;
+                        pending = cn;
+                    }
+                } else if ((ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95) {
+                    int start = pos;
+                    pos++;
+                    while (pos < n) {
+                        int c = (uint8_t)src[pos];
+                        if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95) pos++;
+                        else break;
+                    }
+                    int ilen = pos - start;
+                    int32_t cnt = a23_sym_inc(sym_tab, 256, src, start, ilen);
+                    tok_cnt++;
+                    A23Node *idn = &pool[used++];
+                    idn->kind = 0; idn->cnt = cnt; idn->name_len = ilen;
+                    if (!pending) {
+                        A23Node *as = &pool[used++];
+                        as->kind = 4; as->a = idn; as->name_len = ilen;
+                        pending = as;
+                    } else {
+                        A23Node *bn = &pool[used++];
+                        bn->kind = 2; bn->op = last_op; bn->a = pending; bn->b = idn;
+                        pending = bn;
+                    }
+                } else {
+                    pos++;
+                }
+                break;
+        }
+    }
+    if (pending) ast_sum += a23_eval(pending);
+    uint32_t sym_sum = 0;
+    for (int i = 0; i < 256; i++) sym_sum += (uint32_t)sym_tab[i].count;
+    return (tok_cnt * 17u) ^ (op_cnt * 31u) ^ num_sum ^ ast_sum ^ (sym_sum * 13u);
+}
+
+static void run_A23(int runs) {
+    const int LEN = 16384;
+    const int ITERS = 24 + g_opaque_i;
+    char *src = a23_build_source(LEN);
+    A23Node *pool = (A23Node *)malloc(4096 * sizeof(A23Node));
+    A23SymEntry *sym_tab = (A23SymEntry *)malloc(256 * sizeof(A23SymEntry));
+    double times[64];
+    uint32_t chk = 0;
+    for (int r = -1; r < runs; r++) {
+        int iters = (r < 0) ? 1 : ITERS;
+        double t0 = now_ms();
+        uint32_t s = 0x13572468u ^ g_opaque_u;
+        for (int it = 0; it < iters; it++) {
+            s = s * 1664525u + 1013904223u + a23_scan_parse(src, LEN, pool, sym_tab);
+        }
+        mem_barrier_u32(s);
+        double dt = now_ms() - t0;
+        if (r >= 0) { times[r] = dt; chk = s; }
+    }
+    free(src); free(pool); free(sym_tab);
+    printf("ORACLE A23 %.4f %u\n", median_ms(times, runs), chk);
+}
+
+/* ============================================================
+ * A24: RegExp exec / test Throughput (hand-rolled C scanners)
+ * ============================================================ */
+static char *a24_build_corpus(int target_len) {
+    static const char * const lines[5] = {
+        "visit http://alpha.example.com/v1/assets/app.js for function details; ",
+        "docs at https://sub-2.domain.org/api_9/index.html return const class data. ",
+        "note functional returned constant myclass meanwhile switched are not keywords! ",
+        "while checking switch cases see http://cdn.net/pkg/core_1.2.min.js ok. ",
+        "another https://mirror.io/docs/guide/ref-3.txt and function return const end.\n"
+    };
+    char *buf = (char *)malloc((size_t)target_len + 256);
+    int len = 0, i = 0;
+    while (len < target_len) {
+        const char *ln = lines[i % 5];
+        int l = (int)strlen(ln);
+        memcpy(buf + len, ln, (size_t)l);
+        len += l;
+        i++;
+    }
+    buf[target_len] = '\0';
+    return buf;
+}
+
+static inline int a24_is_word(unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+static inline int a24_is_host(unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+}
+static inline int a24_is_path(unsigned char c) {
+    return a24_is_host(c) || c == '/';
+}
+
+__attribute__((noinline))
+static uint32_t a24_workload(const char *corpus, int clen, const char * const *cands, const int *cand_lens, int nc, int iters) {
+    static const char * const kws[6] = { "function", "return", "const", "class", "while", "switch" };
+    static const int kwl[6] = { 8, 6, 5, 5, 5, 6 };
+    uint32_t chk = 0;
+    for (int it = 0; it < iters; it++) {
+        /* Pattern 1: /https?:\/\/[a-z0-9._-]+\/[a-z0-9_\/.-]+/g */
+        const char *p = corpus;
+        const char *end = corpus + clen;
+        while (p < end) {
+            const char *h = (const char *)memchr(p, 'h', (size_t)(end - p));
+            if (!h) break;
+            if (end - h >= 9 && memcmp(h, "http", 4) == 0) {
+                const char *q = h + 4;
+                if (*q == 's') q++;
+                if (end - q >= 5 && q[0] == ':' && q[1] == '/' && q[2] == '/') {
+                    q += 3;
+                    const char *hs = q;
+                    while (q < end && a24_is_host((unsigned char)*q)) q++;
+                    if (q > hs && q < end && *q == '/') {
+                        q++;
+                        const char *ps = q;
+                        while (q < end && a24_is_path((unsigned char)*q)) q++;
+                        if (q > ps) {
+                            int mlen = (int)(q - h);
+                            int midx = (int)(h - corpus);
+                            chk += (uint32_t)(mlen * 3 + (midx & 1023));
+                            p = q;
+                            continue;
+                        }
+                    }
+                }
+            }
+            p = h + 1;
+        }
+        /* Pattern 2: /\b(function|return|const|class|while|switch)\b/g */
+        for (int i = 0; i < clen; i++) {
+            unsigned char ch = (unsigned char)corpus[i];
+            if (ch != 'f' && ch != 'r' && ch != 'c' && ch != 'w' && ch != 's') continue;
+            if (i > 0 && a24_is_word((unsigned char)corpus[i - 1])) continue;
+            for (int k = 0; k < 6; k++) {
+                int l = kwl[k];
+                if (corpus[i] == kws[k][0] && i + l <= clen &&
+                    memcmp(corpus + i, kws[k], (size_t)l) == 0 &&
+                    (i + l == clen || !a24_is_word((unsigned char)corpus[i + l]))) {
+                    chk += (uint32_t)(l * 5 + (i & 511));
+                    i += l - 1;
+                    break;
+                }
+            }
+        }
+        /* Pattern 3: /^[a-zA-Z_][a-zA-Z0-9_]{2,24}$/ */
+        int ok = 0;
+        for (int j = 0; j < 10000; j++) {
+            int ci = j % nc;
+            const char *s = cands[ci];
+            int l = cand_lens[ci];
+            if (l >= 3 && l <= 25) {
+                unsigned char c0 = (unsigned char)s[0];
+                if ((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_') {
+                    int good = 1;
+                    for (int m = 1; m < l; m++) {
+                        if (!a24_is_word((unsigned char)s[m])) { good = 0; break; }
+                    }
+                    if (good) ok++;
+                }
+            }
+        }
+        chk += (uint32_t)(ok * 7);
+    }
+    return chk;
+}
+
+static void run_A24(int runs) {
+    static const char * const cands[20] = {
+        "alpha_1", "_fooBar23", "x99", "1bad", "ab", "foo-bar",
+        "too_long_identifier_name_exceeding_limit_123", "a$b",
+        "Widget_42", "_x", "validName0", "z9_A", "9start", "ok_ok",
+        "helloWorld", "A_B_C_1234567890", "has space", "sym#1", "id2", "Q__"
+    };
+    int cand_lens[20];
+    for (int i = 0; i < 20; i++) cand_lens[i] = (int)strlen(cands[i]);
+    const int LEN = 32768;
+    const int ITERS = 60 + g_opaque_i;
+    char *corpus = a24_build_corpus(LEN);
+    double times[64];
+    uint32_t chk = 0;
+    for (int r = -1; r < runs; r++) {
+        int iters = (r < 0) ? 2 : ITERS;
+        double t0 = now_ms();
+        uint32_t s = a24_workload(corpus, LEN, cands, cand_lens, 20, iters);
+        mem_barrier_u32(s);
+        double dt = now_ms() - t0;
+        if (r >= 0) { times[r] = dt; chk = s; }
+    }
+    free(corpus);
+    printf("ORACLE A24 %.4f %u\n", median_ms(times, runs), chk);
+}
+
+/* ============================================================
  * ORACLE1: DeltaBlue/Box2D Polymorphic Call ABI (ideal inlined)
  * ============================================================ */
 typedef struct { uint32_t val; } O1Var;
@@ -1306,6 +2148,11 @@ int main(int argc, char **argv) {
     if (should_run("A17", filter))     run_A17(runs);
     if (should_run("A18", filter))     run_A18(runs);
     if (should_run("A19", filter))     run_A19(runs);
+    if (should_run("A20", filter))     run_A20(runs);
+    if (should_run("A21", filter))     run_A21(runs);
+    if (should_run("A22", filter))     run_A22(runs);
+    if (should_run("A23", filter))     run_A23(runs);
+    if (should_run("A24", filter))     run_A24(runs);
     if (should_run("ORACLE1", filter)) run_ORACLE1(runs);
     if (should_run("ORACLE2", filter)) run_ORACLE2(runs);
     return (int)g_sink_u32;

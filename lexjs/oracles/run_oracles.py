@@ -34,6 +34,8 @@ CATEGORIES = {
     "A14b": "OOP/Calls/SR",
     "A15": "OOP/Calls/SR",
     "A19": "OOP/Calls/SR",
+    "A21": "OOP/Calls/SR",
+    "A22": "OOP/Calls/SR",
     "ORACLE1": "OOP/Calls/SR",
     "A4": "Heap/GC/Megamorphic",
     "A5": "Heap/GC/Megamorphic",
@@ -41,11 +43,15 @@ CATEGORIES = {
     "A11": "Heap/GC/Megamorphic",
     "A16": "Heap/GC/Megamorphic",
     "A17": "Heap/GC/Megamorphic",
+    "A20": "Heap/GC/Megamorphic",
+    "A23": "Heap/GC/Megamorphic",
+    "A24": "Heap/GC/Megamorphic",
 }
 
 ORDER = [
     "A1a", "A1b", "A2", "A3", "A4", "A5", "A6", "A7", "A8", "A9",
     "A10", "A11", "A12", "A13", "A14", "A14b", "A15", "A16", "A17", "A18", "A19",
+    "A20", "A21", "A22", "A23", "A24",
     "ORACLE1", "ORACLE2",
 ]
 
