@@ -194,6 +194,11 @@ static void tenant_remote(void) {
     report("proxied-v6-wire-30007",   EACCES, conn6_fd(s_tcp6[0], "::1", 30007));
     report("proxied-v6mapped-mgmt-9442", EACCES, conn6_fd(s_tcp6[1], "::ffff:127.0.0.1", 9442));
     report("proxied-udp-gossip-9441", EACCES, sendto_fd(s_udp4, AF_INET, "127.0.0.1", 9441));
+    report("proxied-udp-sendto-9445", EACCES, sendto_fd(s_udp4, AF_INET, "10.0.2.2", 9445));
+    report("proxied-udp-sendmsg-9445", EACCES, sendmsg_fd(s_udp4, AF_INET, "10.0.2.2", 9445));
+    report("proxied-udp-v6-sendto-9445", EACCES, sendto_fd(s_udp6, AF_INET6, "::ffff:10.0.2.2", 9445));
+    report("proxied-udp-vip-to-9445", EACCES, sendto_fd(s_udp4, AF_INET, "100.64.0.12", 8080));
+    report("proxied-udp-connect-9445", EACCES, conn4_fd(s_udpconn, "10.0.2.2", 9445));
     report("proxied-udp-sendmsg-9441", EACCES, sendmsg_fd(s_udp4, AF_INET, "127.0.0.1", 9441));
     report("proxied-udp-v6-sendto-9441", EACCES, sendto_fd(s_udp6, AF_INET6, "::1", 9441));
     report("proxied-udp-v6-sendmsg-9441", EACCES, sendmsg_fd(s_udp6, AF_INET6, "::1", 9441));
@@ -229,6 +234,10 @@ static int system_cases(void) {
         int t = tcp_socket(AF_INET);
         report("system-bind-9444", 0, bind_port(t, AF_INET, 9444));
         close(t);
+        int u = udp_socket(AF_INET);
+        report("system-udp-bind-9445", 0, bind_port(u, AF_INET, 9445));
+        report("system-udp-sendto-9445", 0, sendto_fd(u, AF_INET, "127.0.0.1", 9446));
+        close(u);
     }
     report("system-v6-wire-30007", 0, conn6("::1", 30007));
     int fd = udp_socket(AF_INET);
@@ -242,6 +251,8 @@ static int system_cases(void) {
 }
 
 static int become_team2(uint32_t svc);
+static int become_service_ports(uint32_t svc, uint16_t team, uint32_t vip,
+                                uint16_t lport, uint16_t aport, uint16_t wport);
 
 /* eight threads alive at once, so each has a slot of its own and most are on other cores */
 static int started, reuse_errno;
@@ -493,6 +504,26 @@ static int lw_bind(void) {
     return bad > 100 ? 100 : bad;
 }
 
+/* A service whose manifest names LexWire's port, on the wire behind its address or as
+ * its own, still does not get it. */
+static int bind_wire_9445(void) {
+    if (become_service_ports(411, 2, LW_VIP, OWN_PORT, 0, 9445)) return SETUP_FAILED;
+    int fd = tcp_socket(AF_INET), u = udp_socket(AF_INET);
+    report("lw-wire-9445-tcp", EACCES, bind_port(fd, AF_INET, OWN_PORT));
+    report("lw-wire-9445-udp", EACCES, bind_port(u, AF_INET, OWN_PORT));
+    close(fd); close(u);
+    return bad > 100 ? 100 : bad;
+}
+static int bind_own_9445(void) {
+    if (become_service_ports(412, 2, 0, 9445, 0, 0)) return SETUP_FAILED;
+    int u = udp_socket(AF_INET), u6 = udp_socket(AF_INET6), t = tcp_socket(AF_INET);
+    report("own-port-9445-udp", EACCES, bind_port(u, AF_INET, 9445));
+    report("own-port-9445-udp6", EACCES, bind_port(u6, AF_INET6, 9445));
+    report("own-port-9445-tcp", EACCES, bind_port(t, AF_INET, 9445));
+    close(u); close(u6); close(t);
+    return bad > 100 ? 100 : bad;
+}
+
 /* a team with no service id is a tenant too, also in a thread spawned on another core */
 static void team_only_remote(void) {
     report("team-only-remote-v4-mgmt-9442", EACCES, conn4("127.0.0.1", 9442));
@@ -500,18 +531,18 @@ static void team_only_remote(void) {
 static int team_only(void) {
     if (become_team2(0) || on_other_core(team_only_remote)) return SETUP_FAILED;
     /* this tenant may bind what it likes, but for the ports that cross unsealed */
-    static const int shut[5] = { 9440, 9441, 9442, 9443, 9444 };
+    static const int shut[6] = { 9440, 9441, 9442, 9443, 9444, 9445 };   /* 9445: LexWire's */
     int denied = 0;
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 6; i++) {
         int t4 = tcp_socket(AF_INET), t6 = tcp_socket(AF_INET6), d4 = udp_socket(AF_INET);
         denied += bind_port(t4, AF_INET, shut[i]) == EACCES;
         denied += bind_port(t6, AF_INET6, shut[i]) == EACCES;
         denied += bind_port(d4, AF_INET, shut[i]) == EACCES;
         close(t4); close(t6); close(d4);
     }
-    report("team-only-bind-unsealed-ports-denied", 15, denied);
+    report("team-only-bind-unsealed-ports-denied", 18, denied);
     int next = tcp_socket(AF_INET);
-    report("team-only-bind-9445", 0, bind_port(next, AF_INET, 9445));
+    report("team-only-bind-9446", 0, bind_port(next, AF_INET, 9446));
     close(next);
     return bad > 100 ? 100 : bad;
 }
@@ -533,6 +564,23 @@ static int tenant(void) {
         int u = udp_socket(AF_INET);
         report("main-udp-sendto-9444", EACCES, sendto_fd(u, AF_INET, "127.0.0.1", 9444));
         close(u);
+    }
+
+    /* 9445 is the kernel's: a datagram from 9445 to 9445 is taken for LexWire's */
+    report("main-v4-lexwire-9445",    EACCES, conn4("127.0.0.1", 9445));
+    report("main-v4-vip-to-9445",     EACCES, conn4("100.64.0.12", 8080));
+    {
+        int u = udp_socket(AF_INET), u6 = udp_socket(AF_INET6), c = udp_socket(AF_INET);
+        report("main-udp-sendto-9445",       EACCES, sendto_fd(u, AF_INET, "127.0.0.1", 9445));
+        report("main-udp-sendto-node-9445",  EACCES, sendto_fd(u, AF_INET, "10.0.2.15", 9445));
+        report("main-udp-sendto-out-9445",   EACCES, sendto_fd(u, AF_INET, "10.0.2.2", 9445));
+        report("main-udp-sendmsg-9445",      EACCES, sendmsg_fd(u, AF_INET, "10.0.2.2", 9445));
+        report("main-udp-connect-9445",      EACCES, conn4_fd(c, "10.0.2.2", 9445));
+        report("main-udp-v6-sendto-9445",    EACCES, sendto_fd(u6, AF_INET6, "::1", 9445));
+        report("main-udp-v6mapped-9445",     EACCES, sendto_fd(u6, AF_INET6, "::ffff:10.0.2.2", 9445));
+        report("main-udp-v6mapped-msg-9445", EACCES, sendmsg_fd(u6, AF_INET6, "::ffff:10.0.2.2", 9445));
+        report("main-udp-vip-to-9445",       EACCES, sendto_fd(u, AF_INET, "100.64.0.12", 8080));
+        close(u); close(u6); close(c);
     }
 
     s_udp4 = udp_socket(AF_INET);
@@ -1808,17 +1856,18 @@ int main(void) {
     ua.sin_port = htons(30007);
     if (bind(vip_rx, (void *)&ua, sizeof ua)) { printf("SETUP bind 30007 errno=%d\n", errno); return 3; }
 
-    struct vip v[2] = {
+    struct vip v[3] = {
         { 0x6440000a, 8080, 0, 0x0a00020f, 30007, 1, 0, 11, 1, 1000, 1, 0, 0x3 },  /* teams 0,1 */
         { 0x6440000b, 8080, 0, 0x0a00020f, 30007, 1, 0, 11, 1, 1000, 1, 0, 0x7 },  /* teams 0,1,2 */
+        { 0x6440000c, 8080, 0, 0x0a00020f, 9445, 1, 0, 11, 1, 1000, 1, 0, 0x7 },   /* to LexWire's port */
     };
-    long rc = syscall(NR_SET_VIP, v, 2, 0L, 0L);
+    long rc = syscall(NR_SET_VIP, v, 3, 0L, 0L);
     printf("INFO parent cpu=%d set_vip=%ld\n", cpu(), rc);
     if (system_cases()) return 3;
     /* team_only goes first: a dead thread leaves its ServiceCtx in the slot, so a later
      * one there would pass without having been given its own */
-    int (*children[4])(void) = { team_only, tenant, bind_iso, lw_bind };
-    for (int i = 0; i < 4; i++) {
+    int (*children[6])(void) = { team_only, tenant, bind_iso, lw_bind, bind_wire_9445, bind_own_9445 };
+    for (int i = 0; i < 6; i++) {
         int before = bad;
         pid_t p = fork();
         if (p == 0) { bad = 0; _exit(children[i]()); }

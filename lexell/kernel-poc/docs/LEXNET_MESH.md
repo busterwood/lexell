@@ -34,6 +34,11 @@ the port of its virtual address, which the wire never carries. A tenant therefor
 reach a server outside the cluster on 9443 or 9444 either. A clear answer from an exempt
 port is taken only where a TCP connection to that port exists.
 
+Port 9445 is closed to tenants in the same way, though it is sealed: a kernel takes a
+datagram from 9445 to 9445 for another kernel's LexWire, with the source slot, class and
+stale notice it names. `lexplex` refuses to deploy a tenant service on 9440..9445. Who
+sends from outside the cluster is not a tenant and is not covered by this (D10).
+
 ## 3. Packet
 
 ```

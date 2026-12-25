@@ -7,7 +7,7 @@ import "../../kernel/netpol"
 import "../../kernel/extzone"
 import "./world"
 
-pub const CASES: int = 53
+pub const CASES: int = 55
 
 const ECONNRESET: int   = 104
 const ETIMEDOUT: int    = 110
@@ -1215,6 +1215,112 @@ fn heldServed(w: mut &world.World) {
     teardown(w)
 }
 
+// ---- a tenant forges LexWire ---------------------------------------------------
+
+// What a tenant's sendto does with a datagram to LexWire's port, from that port: the
+// policy decides, then the stack sends. The bytes are the header and a TCP header, as the
+// receiving kernel reads them. Binding the port is the syscall layer's business
+// (test_lexnet_policy).
+fn forgeDatagram(w: mut &world.World, k: int, toNode: int, kind: byte, srcSlot: u16, svcId: u32, gen: u32, dstPort: u16) {
+    var f: [36]byte = [0; 36]
+    f[0] = byte(0x4c); f[1] = byte(0x58); f[2] = kind; f[3] = byte(1)
+    f[6] = byte(srcSlot >> 8); f[7] = byte(srcSlot & 0xff)
+    for i in 0..4 {
+        f[8 + i] = byte((svcId >> (24 - 8 * i)) & u32(0xff))
+        f[12 + i] = byte((gen >> (24 - 8 * i)) & u32(0xff))
+    }
+    f[16] = byte(0xc3); f[17] = byte(0x50)                          // from port 50000
+    f[18] = byte(dstPort >> 8); f[19] = byte(dstPort & 0xff)
+    f[23] = byte(1)                                                 // sequence
+    f[28] = byte(0x50); f[29] = byte(0x02); f[30] = byte(0xff); f[31] = byte(0xff)    // a SYN
+    // The checksum a TCP segment between the two nodes would have.
+    let a = world.nodeIp(k)
+    let to = world.nodeIp(toNode)
+    var sum = (a >> 16) + (a & u32(0xffff)) + (to >> 16) + (to & u32(0xffff)) + u32(6 + 20)
+    for i in 0..10 { sum += (u32(f[16 + 2 * i]) << 8) | u32(f[17 + 2 * i]) }
+    while (sum >> 16) != 0 { sum = (sum & u32(0xffff)) + (sum >> 16) }
+    let csum = ~sum & u32(0xffff)
+    f[32] = byte(csum >> 8); f[33] = byte(csum & u32(0xff))
+    let n = if kind == net.LEXWIRE_STALE { 16 } else { 36 }
+    let pm = world.pmOf(w, k)
+    let cn = arch.virtSliceMut[net.CoreNet](world.nodeBase(w, k), 1)
+    let pool = arch.virtSliceMut[pmm.FramePool](world.poolVa(w, k), 1)
+    let tenant = netpol.NetIdent{ teamId: 2, tenant: true, svcSlot: 5 }
+    var want = netpol.dst4(world.nodeIp(toNode), net.LEXWIRE_PORT)
+    want.proto = byte(17)
+    match netpol.decide(&cn[0], pm, tenant, want) {
+        netpol.NetVerdict.Deny(_) {}
+        netpol.NetVerdict.Allow(d) {
+            let u = cn[0].allocSocketWithKind(mut &pool[0], pm, net.SOCK_KIND_UDP)
+            if u < 0 { w.fail("cannot allocate a datagram socket"); return }
+            cn[0].sockPtr(u)[0].localPort = net.LEXWIRE_PORT
+            cn[0].sockPtr(u)[0].state = net.SOCK_BOUND
+            if cn[0].udpSendToNs(mut &pool[0], pm, u, &f[0..n], d.ip, d.port, -1) != i32(n) {
+                w.fail("the datagram was not sent")
+            }
+            w.collect(k)
+            cn[0].releaseSocket(mut &pool[0], pm, u)
+        }
+    }
+}
+
+// Half-open and open connections of a listener.
+fn children(w: &world.World, k: int, lsock: int): int {
+    let n = core(w, k)
+    var count = 0
+    for i in 0..n[0].sockLoopEnd() {
+        let so = n[0].sockPtrRo(i)[0]
+        if so.state != net.SOCK_FREE && so.listenParent == u16(lsock) { count += 1 }
+    }
+    return count
+}
+
+// A service whose policy row lets in slot 10 alone, on node 1.
+fn guarded(w: mut &world.World): int {
+    let vip = u32(0x6440_004f)
+    let ls = w.listenVip(1, vip, u16(80), u16(30007), 11, 2)
+    var ve = world.route(vip, u16(80), 1, u16(30007), 11, 2, u64(1) << 2)
+    ve.ownerTeamId = u16(2)
+    ve.flags = net.VIP_F_HAS_POLICY_ROW | net.VIP_F_REQUIRE_SRC_SLOT
+    ve.rsv = u32(0)
+    w.addRoute(1, ve)
+    w.setPolicyRowBit(1, u16(0), u16(10))
+    return ls
+}
+
+// A tenant claims the slot that the service's row allows.
+fn forgedData(w: mut &world.World) {
+    w.start()
+    let ls = guarded(w)
+    forgeDatagram(w, 0, 1, net.LEXWIRE_DATA, net.LW_SLOT_VALID | u16(10), 11, 2, u16(30007))
+    // Looked at each tick: the SYN-ACK goes to the forger's node, whose kernel knows of no
+    // such connection and says so, and the half-open one goes.
+    var reached = false
+    for t in 0..10 {
+        w.step()
+        if children(w, 1, ls) != 0 { reached = true }
+    }
+    if reached { w.fail("a tenant's forged connection reached the service") }
+    teardown(w)
+}
+
+// A tenant says that the service's generation is gone: who is connected to it stays so.
+fn forgedStale(w: mut &world.World) {
+    w.start()
+    let ls = twoClasses(w)
+    let p = connectVip(w, ls[1], u32(0x6440_000a))
+    if w.failed { return }
+    w.run(5)
+    forgeDatagram(w, 1, 0, net.LEXWIRE_STALE, u16(0), 11, 2, u16(0))
+    w.run(5)
+    if world.sockState(w, 0, p.csock) != net.SOCK_ESTABLISHED || pendingErr(w, 0, p.csock) != 0 {
+        w.fail("a tenant's forged notice closed a connection")
+    }
+    w.close(0, p.csock)
+    w.close(1, p.ssock)
+    teardown(w)
+}
+
 // ---- the handshake -------------------------------------------------------------
 
 // The last ACK of the handshake is lost and the server speaks first. The SYN-ACK comes
@@ -1506,6 +1612,7 @@ fn policyTable(w: mut &world.World) {
     w.addRoute(0, world.route(0x6440_000d, u16(81), 1, u16(9442), 11, 7, ~u64(0)))
     w.addRoute(0, world.route(0x6440_000e, u16(9443), 1, u16(30010), 11, 7, ~u64(0)))
     w.addRoute(0, world.route(0x6440_000f, u16(82), 1, u16(9444), 11, 7, ~u64(0)))
+    w.addRoute(0, world.route(0x6440_0010, u16(83), 1, u16(9445), 11, 7, ~u64(0)))
 
     row(w, v4(ext, 443), 0, 0, 0, 0, ext, u16(443))
     row(w, v4(0, 8080), 0, 0, 0, 0, lo, u16(8080))
@@ -1515,7 +1622,7 @@ fn policyTable(w: mut &world.World) {
     row(w, v4(lo, 9442), 0, EACCES, EACCES, EACCES, lo, u16(9442))
     row(w, v4(lo, 9443), 0, EACCES, EACCES, EACCES, lo, u16(9443))     // never sealed
     row(w, v4(peer, 9444), 0, EACCES, EACCES, EACCES, peer, u16(9444))
-    row(w, v4(lo, 9445), 0, 0, 0, 0, lo, u16(9445))
+    row(w, v4(lo, 9445), 0, EACCES, EACCES, EACCES, lo, u16(9445))     // LexWire's own
     row(w, v4(lo, 29999), 0, 0, 0, 0, lo, u16(29999))
     row(w, v4(lo, 30000), 0, EACCES, EACCES, EACCES, lo, u16(30000))
     row(w, v4(lo, 39999), 0, EACCES, EACCES, EACCES, lo, u16(39999))
@@ -1530,6 +1637,7 @@ fn policyTable(w: mut &world.World) {
     // A virtual address may have a port that the wire never carries; its target may not.
     row(w, v4(0x6440_000e, 9443), 0, 0, 0, 0, target, u16(30010))
     row(w, v4(0x6440_000f, 82), 0, EACCES, EACCES, EACCES, target, u16(9444))
+    row(w, v4(0x6440_0010, 83), 0, EACCES, EACCES, EACCES, target, u16(9445))
     row(w, v4(0x6440_000a, 81), ECONNREFUSED, ECONNREFUSED, ECONNREFUSED, ECONNREFUSED, 0, u16(0))
     row(w, v4(0x647f_ffff, 80), ECONNREFUSED, ECONNREFUSED, ECONNREFUSED, ECONNREFUSED, 0, u16(0))
     row(w, v4(0x6480_0000, 80), 0, 0, 0, 0, 0x6480_0000, u16(80))
@@ -2307,7 +2415,9 @@ pub fn name(i: int): &str {
         49 { "sealed-stale" }
         50 { "urgent-first" }
         51 { "held-served" }
-        else { "young-clock" }
+        52 { "young-clock" }
+        53 { "forged-data" }
+        else { "forged-stale" }
     }
 }
 
@@ -2370,7 +2480,9 @@ pub fn run(w: mut &world.World, i: int): u64 {
         49 { sealedStale(w) }
         50 { urgentFirst(w) }
         51 { heldServed(w) }
-        else { youngClock(w) }
+        52 { youngClock(w) }
+        53 { forgedData(w) }
+        else { forgedStale(w) }
     }
     return world.ST_OK
 }
