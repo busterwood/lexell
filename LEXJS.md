@@ -7,7 +7,7 @@ LexJS runs ES6–ES2023 JavaScript inside a single **3.7 MB** executable (**~84,
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexjs-bench-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexjs-bench-light.svg">
-  <img alt="LexJS benchmark comparison against QuickJS, SpiderMonkey 140, and V8 JIT across Octane 2.0, SunSpider 1.0.2, and AreWeFastYet" src="lexell/docs/charts/lexjs-bench-light.svg">
+  <img alt="LexJS benchmark comparison against SpiderMonkey 140 and V8 JIT across Octane 2.0, SunSpider 1.0.2, and AreWeFastYet" src="lexell/docs/charts/lexjs-bench-light.svg">
 </picture>
 
 <picture>

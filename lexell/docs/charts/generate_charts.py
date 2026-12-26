@@ -1347,13 +1347,12 @@ def make_lexjs_size_chart(theme_name: str) -> str:
 
 def make_lexjs_bench_chart(theme_name: str) -> str:
     t = THEMES[theme_name]
-    w, h = 840, 286
+    w, h = 840, 268
     parts = [
         text_el(22, 30, "LexJS — JavaScript Benchmark Comparison", size=15.5, fill=t["title"], weight="700"),
         text_el(22, 48, "Measured on the same Linux x86-64 machine with unmodified benchmark suites (26 Dec 2026)", size=11.5, fill=t["sub"]),
         draw_legend([
             ("LexJS", t["lex"]),
-            ("QuickJS", t["peer2"]),
             ("SpiderMonkey 140", t["peer4"]),
             ("V8 JIT (Node 26)", t["peer3"]),
         ], 22, 70, t),
@@ -1364,50 +1363,47 @@ def make_lexjs_bench_chart(theme_name: str) -> str:
         parts.append(text_el(mx + 13, my + 22, title, size=11.2, fill=t["title"], weight="700"))
         bleft = mx + 92
         bspan = mw - 166
-        cy = my + 39
+        cy = my + 40
         for rname, rval, col, bold, rtxt in rows:
-            bh = 19.0
-            parts.append(text_el(bleft - 7, cy + 13.5, rname, size=10.2, fill=t["label"], weight="600" if bold else "400", anchor="end"))
+            bh = 22.0
+            parts.append(text_el(bleft - 7, cy + 15.0, rname, size=10.2, fill=t["label"], weight="600" if bold else "400", anchor="end"))
             bw = max(3.0, (rval / max_v) * bspan)
             parts.append(f'  <rect x="{bleft:.1f}" y="{cy:.1f}" width="{bw:.1f}" height="{bh:.1f}" rx="3" fill="{col}"/>')
-            parts.append(text_el(bleft + bw + 5, cy + 13.5, rtxt, size=9.8, fill=t["val"] if bold else t["val_muted"], weight="700" if bold else "500"))
-            cy += 29
+            parts.append(text_el(bleft + bw + 5, cy + 15.0, rtxt, size=9.8, fill=t["val"] if bold else t["val_muted"], weight="700" if bold else "500"))
+            cy += 34
         parts.append(text_el(mx + 13, my + mh - 12, sub_note, size=9.4, fill=t["sub"]))
 
     draw_mini_panel(
-        22, 84, 256, 186,
+        22, 84, 256, 168,
         "Octane 2.0 Geomean (higher ↑)",
         [
             ("LexJS", 48_219, t["lex"], True, "48,219"),
-            ("QuickJS", 4_405, t["peer2"], False, "4,405"),
             ("SpiderMonkey", 48_008, t["peer4"], False, "48,008"),
             ("V8 JIT", 96_426, t["peer3"], False, "96,426"),
         ],
-        106_000.0,
-        "11.0× QJS · Beats SM · 50% V8 JIT"
+        104_000.0,
+        "Beats SM · 50% of V8 JIT"
     )
     draw_mini_panel(
-        292, 84, 256, 186,
+        292, 84, 256, 168,
         "SunSpider 1.0.2 Total (lower ↓)",
         [
             ("LexJS", 114.8, t["lex"], True, "114.8 ms"),
-            ("QuickJS", 355.8, t["peer2"], False, "355.8 ms"),
             ("SpiderMonkey", 81.5, t["peer4"], False, "81.5 ms"),
             ("V8 JIT", 132.9, t["peer3"], False, "132.9 ms"),
         ],
-        405.0,
+        148.0,
         "18.1 ms faster than V8 JIT (18/26)"
     )
     draw_mini_panel(
-        562, 84, 256, 186,
+        562, 84, 256, 168,
         "AreWeFastYet Geomean (lower ↓)",
         [
             ("LexJS", 8.60, t["lex"], True, "8.60 ms"),
-            ("QuickJS", 153.90, t["peer2"], False, "153.9 ms"),
             ("SpiderMonkey", 12.13, t["peer4"], False, "12.1 ms"),
             ("V8 JIT", 5.32, t["peer3"], False, "5.32 ms"),
         ],
-        175.0,
+        13.5,
         "1.41× faster than SM (14/14 wins)"
     )
 
