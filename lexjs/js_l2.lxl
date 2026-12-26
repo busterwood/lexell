@@ -67,6 +67,7 @@ pub const DEOPT_REASON_L2: int             = 3
 pub const DEOPT_REASON_L2_SOFT: int        = 4
 pub const DEOPT_REASON_L2_NESTED: int      = 5
 pub const DEOPT_REASON_L2_SOFT_NESTED: int = 6
+pub const DEOPT_REASON_L2_OSR_BAIL: int    = 7
 
 pub type L2ColdLink = value record {
     pub hotPatchAt: int
@@ -25334,6 +25335,71 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
                     }
                 }
             }
+            // Wave 27: Inline 0-deopt polymorphic own-slot fast path before `ldPropColdAddr`!
+            // Eliminates megamorphic `megaProp` L3/DRAM misses on hot poly sites (e.g. SplayTree.Node 561/563/564/565/566!).
+            let pOwner = icOwnerOfNode(g, ec.fnId, nd.aux)
+            let pBase = vm.functions[pOwner].icBaseOff
+            let pSt = int(vm.ics.getState(pBase, icIdx))
+            let pFl = vm.ics.getFlags(pBase, icIdx)
+            var pShs: []u32 = []
+            var pSls: []int = []
+            if nd.c != i32(1) && pSt >= 1 && pSt <= 8 && pFl == js_bc.IC_FLAG_OWN && !vm.hasAccessorForSym(keySym) {
+                for li in 0..pSt {
+                    let sh = vm.ics.getShape(pBase, icIdx, li)
+                    let sl = int(vm.ics.getSlot(pBase, icIdx, li))
+                    if sh >= js_cage.FIRST_USER_SCHEMA && sl < 7 {
+                        append(mut &pShs, sh)
+                        append(mut &pSls, sl)
+                    }
+                }
+            }
+            var pPolyHits: []int = []
+            var pPolyMiss: []int = []
+            var pSameSl = len(pShs) >= 2
+            if pSameSl {
+                for li in 1..len(pShs) {
+                    if pSls[li] != pSls[0] { pSameSl = false; break }
+                }
+            }
+            if len(pShs) >= 1 && (pSameSl || len(pShs) <= 6) {
+                ec.hb.movRR(x64_v3.R11, x64_v3.RCX); ec.hb.shrImm(x64_v3.R11, 48)
+                ec.hb.cmp32Imm(x64_v3.R11, int(js_val.TAG16_OBJ))
+                append(mut &pPolyMiss, ec.hb.jccRel32(x64_v3.CC_NE))
+                ec.hb.mov32RR(x64_v3.R10, x64_v3.RCX)
+                ec.hb.movLoad32Sib(x64_v3.R11, x64_v3.R14, x64_v3.R10, 1, 0)
+                if pSameSl {
+                    let sl = pSls[0]
+                    var shHitJmps: []int = []
+                    for li in 0..len(pShs) {
+                        ec.hb.cmp32Imm(x64_v3.R11, int(js_val.u32BitsToI32(pShs[li])))
+                        append(mut &shHitJmps, ec.hb.jccRel32(x64_v3.CC_E))
+                    }
+                    append(mut &pPolyMiss, ec.hb.jmpRel32())
+                    let hitAt = ec.hb.pos()
+                    for hi in 0..len(shHitJmps) { ec.hb.patchRel32(shHitJmps[hi], hitAt) }
+                    if sl >= 3 {
+                        ec.hb.testMem8ImmSib(x64_v3.R14, x64_v3.R10, 1, 4, byte(1))
+                        append(mut &pPolyMiss, ec.hb.jccRel32(x64_v3.CC_E))
+                    }
+                    ec.hb.movLoad64Sib(x64_v3.RAX, x64_v3.R14, x64_v3.R10, 1, 8 + sl * 8)
+                    append(mut &pPolyHits, ec.hb.jmpRel32())
+                } else {
+                    for li in 0..len(pShs) {
+                        ec.hb.cmp32Imm(x64_v3.R11, int(js_val.u32BitsToI32(pShs[li])))
+                        let pNext = ec.hb.jccRel32(x64_v3.CC_NE)
+                        let sl = pSls[li]
+                        if sl >= 3 {
+                            ec.hb.testMem8ImmSib(x64_v3.R14, x64_v3.R10, 1, 4, byte(1))
+                            append(mut &pPolyMiss, ec.hb.jccRel32(x64_v3.CC_E))
+                        }
+                        ec.hb.movLoad64Sib(x64_v3.RAX, x64_v3.R14, x64_v3.R10, 1, 8 + sl * 8)
+                        append(mut &pPolyHits, ec.hb.jmpRel32())
+                        ec.hb.patchRel32(pNext, ec.hb.pos())
+                    }
+                }
+                let fallPos = ec.hb.pos()
+                for mi in 0..len(pPolyMiss) { ec.hb.patchRel32(pPolyMiss[mi], fallPos) }
+            }
             // Wave 4B: Call shared L1i helper stub (megaProp + 24-probe SCHEMA_DICT + int-proto-undef)
             // Shrinks every L2_LD_PROP_COLD site from ~700B inline to ~28B (kills Typescript 36.8MB hotKB!).
             let dictOnlyHint = nd.c == i32(1)
@@ -25357,6 +25423,7 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
             ec.hb.cmpRR(x64_v3.RAX, x64_v3.R11)
             let pMissDict = ec.hb.jccRel32(x64_v3.CC_E)
             let afterDict = ec.hb.pos()
+            for hi in 0..len(pPolyHits) { ec.hb.patchRel32(pPolyHits[hi], afterDict) }
             let coldDict = ec.cb.pos()
             append(mut &ec.coldLinks, L2ColdLink{hotPatchAt: pMissDict, coldTarget: coldDict})
             ec.cb.movImm32(x64_v3.RDX, icIdx)
@@ -27818,7 +27885,7 @@ fn emitOsrEntryStubs(
         ec.cb.movLoad64(x64_v3.RAX, x64_v3.RSP, savedAccOff)
         ec.cb.addImm(x64_v3.RSP, tempBytes)
         ec.cb.movImm32(x64_v3.RDX, hdrBcPc)
-        ec.cb.movImm32(x64_v3.RCX, DEOPT_REASON_L2_SOFT)
+        ec.cb.movImm32(x64_v3.RCX, DEOPT_REASON_L2_OSR_BAIL)
         emitL2BridgeCall(mut &ec.cb, ctx.bridgeAddr, ctx.slowDeoptOp, ec.fnId)
         emitL2Epilogue(mut &ec.cb, ec.frameBytes, mask)
         ec.cb.ret()
