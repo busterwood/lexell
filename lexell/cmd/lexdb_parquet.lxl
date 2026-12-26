@@ -1,0 +1,2691 @@
+// lexdb_parquet: pure-Lexell standard Apache Parquet v1/v2 codec
+// (design/lexdb-archive.md Section 3).
+//
+// Writes standard Apache Parquet v1.0 files (`PAR1` magic at offset 0 and EOF,
+// 4-byte LE footer length before trailing `PAR1`, Thrift Compact Protocol
+// `FileMetaData` footer) readable by DuckDB, PyArrow, Polars, Spark, and
+// ClickHouse, with optional ZSTD compression via lexdb_zip (libzstd) and
+// `lexdb:schema` key-value metadata for lossless LexDB SQL type round-trips.
+//
+// Reads DATA_PAGE (v1), DATA_PAGE_V2, DICTIONARY_PAGE (PLAIN_DICTIONARY /
+// RLE_DICTIONARY), PLAIN, RLE/bit-packed hybrid definition levels, UNCOMPRESSED
+// and ZSTD, with column pruning and row-group min/max pruning via fs.pread.
+
+import "strings"
+import "binary"
+import "math"
+import "fs"
+import "io"
+import "json"
+import "./lexdb_base"
+import "./lexdb_sql"
+import "./lexdb_ops"
+import "./lexdb_time"
+import "./lexdb_float"
+import "./lexdb_zip"
+
+type Val = lexdb_sql.Val
+type DbErr = lexdb_base.DbErr
+
+// ---- POSIX helpers for random-access file I/O (pread / pwrite)
+
+extern "c" fn pqOpen(path: &str, flags: i32, mode: u32): i32 as "open"
+extern "c" fn pqClose(fd: i32): i32 as "close"
+extern "c" fn pqLseek(fd: i32, off: int, whence: i32): int as "lseek"
+extern "c" fn pqMalloc(size: int): ptr as "malloc"
+extern "c" fn pqFree(p: ptr) as "free"
+extern "c" fn pqErrno(): int as "lxl_errno"
+extern "c" fn pqCopyIn(dst: ptr, at: int, src: &[byte], n: int) as "lxllib_copy_in"
+extern "c" fn pqCopyOut(dst: mut &[byte], src: ptr, at: int, n: int) as "lxllib_copy_out"
+
+const O_RDONLY: i32 = 0
+const O_WRONLY: i32 = 1
+const O_CREAT: i32 = 64
+const O_TRUNC: i32 = 512
+const O_CLOEXEC: i32 = 524288
+const SEEK_END: i32 = 2
+const FILE_MODE: u32 = 420 // 0644
+
+// ---- Parquet public constants
+
+pub const CODEC_UNCOMPRESSED = 0
+pub const CODEC_ZSTD = 6
+
+pub const DEFAULT_ROW_GROUP_ROWS = 65536
+
+pub const PT_BOOLEAN = 0
+pub const PT_INT32 = 1
+pub const PT_INT64 = 2
+pub const PT_INT96 = 3
+pub const PT_FLOAT = 4
+pub const PT_DOUBLE = 5
+pub const PT_BYTE_ARRAY = 6
+pub const PT_FIXED_LEN_BYTE_ARRAY = 7
+
+const CODEC_SNAPPY = 1
+const CODEC_GZIP = 2
+const CODEC_LZO = 3
+const CODEC_BROTLI = 4
+const CODEC_LZ4 = 5
+const CODEC_LZ4_RAW = 7
+
+// RepetitionType
+const REP_REQUIRED = 0
+const REP_OPTIONAL = 1
+const REP_REPEATED = 2
+
+// ConvertedType
+const CT_NONE = -1
+const CT_UTF8 = 0
+const CT_MAP = 1
+const CT_MAP_KEY_VALUE = 2
+const CT_LIST = 3
+const CT_ENUM = 4
+const CT_DECIMAL = 5
+const CT_DATE = 6
+const CT_TIME_MILLIS = 7
+const CT_TIME_MICROS = 8
+const CT_TIMESTAMP_MILLIS = 9
+const CT_TIMESTAMP_MICROS = 10
+const CT_UINT_8 = 11
+const CT_UINT_16 = 12
+const CT_UINT_32 = 13
+const CT_UINT_64 = 14
+const CT_INT_8 = 15
+const CT_INT_16 = 16
+const CT_INT_32 = 17
+const CT_INT_64 = 18
+const CT_JSON = 19
+const CT_BSON = 20
+const CT_INTERVAL = 21
+
+// LogicalType kind (internal tag matching parquet.thrift union field IDs)
+const LT_NONE = 0
+const LT_STRING = 1
+const LT_DECIMAL = 5
+const LT_DATE = 6
+const LT_TIME = 7
+const LT_TIMESTAMP = 8
+const LT_INTEGER = 10
+const LT_JSON = 12
+const LT_BSON = 13
+const LT_UUID = 14
+
+// TimeUnit
+const TU_NONE = 0
+const TU_MILLIS = 1
+const TU_MICROS = 2
+const TU_NANOS = 3
+
+// PageType
+const PAGE_DATA = 0
+const PAGE_INDEX = 1
+const PAGE_DICTIONARY = 2
+const PAGE_DATA_V2 = 3
+
+// Encoding
+const ENC_PLAIN = 0
+const ENC_PLAIN_DICT = 2
+const ENC_RLE = 3
+const ENC_BIT_PACKED = 4
+const ENC_RLE_DICT = 8
+
+// Epoch offsets between PostgreSQL/LexDB (2000-01-01) and Parquet/Unix (1970-01-01)
+const UNIX_DAYS = 10957
+const UNIX_US = 946684800000000
+const I32_MIN = -2147483648
+const I32_MAX = 2147483647
+const I64_MIN = -9223372036854775807 - 1
+const I64_MAX = 9223372036854775807
+
+// Thrift Compact Protocol types
+const TC_STOP: byte = 0
+const TC_TRUE: byte = 1
+const TC_FALSE: byte = 2
+const TC_BYTE: byte = 3
+const TC_I16: byte = 4
+const TC_I32: byte = 5
+const TC_I64: byte = 6
+const TC_DOUBLE: byte = 7
+const TC_BINARY: byte = 8
+const TC_LIST: byte = 9
+const TC_SET: byte = 10
+const TC_MAP: byte = 11
+const TC_STRUCT: byte = 12
+const TC_UUID: byte = 13
+
+const MAX_THRIFT_DEPTH = 64
+
+// ---- Public types
+
+pub type ColSpec = record {
+    pub name: str
+    pub oid: int
+    pub prec: int
+    pub scale: int
+    pub nullable: bool
+}
+
+pub type ColStats = record {
+    pub hasMinMax: bool
+    pub nullCount: int
+    pub minVal: Val
+    pub maxVal: Val
+    pub minRaw: []byte
+    pub maxRaw: []byte
+}
+
+pub type ColMeta = record {
+    pub name: str
+    pub physType: int
+    pub codec: int
+    pub numValues: int
+    pub totalUncompressed: int
+    pub totalCompressed: int
+    pub dataPageOffset: int
+    pub dictPageOffset: int
+    pub hasDictPage: bool
+    pub stats: ColStats
+}
+
+pub type RowGroupMeta = record {
+    pub numRows: int
+    pub totalByteSize: int
+    pub cols: []ColMeta
+}
+
+pub type FileMeta = record {
+    pub numRows: int
+    pub cols: []ColSpec
+    pub rowGroups: []RowGroupMeta
+    pub createdBy: str
+    pub hasLexdbSchema: bool
+}
+
+pub type RgBound = record {
+    pub colIdx: int
+    pub op: str
+    pub val: Val
+}
+
+pub type ScanStats = record {
+    pub rowGroupsTotal: int
+    pub rowGroupsRead: int
+    pub rowGroupsSkipped: int
+    pub rowsRead: int
+}
+
+// ---- Name helpers
+
+pub fn physTypeName(pt: int): str {
+    if pt == PT_BOOLEAN { return "BOOLEAN" }
+    if pt == PT_INT32 { return "INT32" }
+    if pt == PT_INT64 { return "INT64" }
+    if pt == PT_INT96 { return "INT96" }
+    if pt == PT_FLOAT { return "FLOAT" }
+    if pt == PT_DOUBLE { return "DOUBLE" }
+    if pt == PT_BYTE_ARRAY { return "BYTE_ARRAY" }
+    if pt == PT_FIXED_LEN_BYTE_ARRAY { return "FIXED_LEN_BYTE_ARRAY" }
+    return "UNKNOWN(" + pt.toStr() + ")"
+}
+
+pub fn codecName(c: int): str {
+    if c == CODEC_UNCOMPRESSED { return "UNCOMPRESSED" }
+    if c == CODEC_SNAPPY { return "SNAPPY" }
+    if c == CODEC_GZIP { return "GZIP" }
+    if c == CODEC_LZO { return "LZO" }
+    if c == CODEC_BROTLI { return "BROTLI" }
+    if c == CODEC_LZ4 { return "LZ4" }
+    if c == CODEC_ZSTD { return "ZSTD" }
+    if c == CODEC_LZ4_RAW { return "LZ4_RAW" }
+    return "UNKNOWN(" + c.toStr() + ")"
+}
+
+fn badFmt(msg: &str): DbErr { return lexdb_base.err("XX001", &("parquet: " + msg)) }
+
+fn emptyStats(): ColStats {
+    return ColStats{hasMinMax: false, nullCount: 0, minVal: Val.Null, maxVal: Val.Null, minRaw: [], maxRaw: []}
+}
+
+fn cloneBytes(b: &[byte]): []byte {
+    let n = len(b)
+    if n == 0 { return [] }
+    return strToBytes(&strFromBytes(b))
+}
+
+fn appendBytes(dst: mut &[]byte, src: &[byte]) {
+    let s = strFromBytes(src)
+    appendStr(dst, &s)
+}
+
+fn appendRawStr(dst: mut &[]byte, s: &str) {
+    appendStr(dst, s)
+}
+
+// ---- Bit / zigzag helpers (no trapping u64 casts or signed overflows)
+
+fn logicalShr(x: int, n: int): int {
+    if n <= 0 { return x }
+    if n >= 64 { return 0 }
+    if n == 1 { return (x >> 1) & 0x7FFFFFFFFFFFFFFF }
+    let mask = (1 << (64 - n)) - 1
+    return (x >> n) & mask
+}
+
+fn toI16(v: int): int {
+    let u = v & 0xFFFF
+    return if u >= 0x8000 { u - 0x10000 } else { u }
+}
+
+fn toI32(v: int): int {
+    let u = v & 0xFFFFFFFF
+    return if u >= 0x80000000 { u - 0x100000000 } else { u }
+}
+
+fn zigzagEncode32(v: int): int {
+    let v32 = toI32(v)
+    return ((v32 << 1) ^ (v32 >> 31)) & 0xFFFFFFFF
+}
+
+fn zigzagDecode32(z: int): int {
+    let zu = z & 0xFFFFFFFF
+    return toI32((zu >> 1) ^ (-(zu & 1)))
+}
+
+fn zigzagEncode64(v: int): int {
+    let lo = (v & 0x3FFFFFFFFFFFFFFF) << 1
+    let hi = if ((v >> 62) & 1) != 0 { I64_MIN } else { 0 }
+    return (lo | hi) ^ (v >> 63)
+}
+
+fn zigzagDecode64(z: int): int {
+    return logicalShr(z, 1) ^ (-(z & 1))
+}
+
+// ---- Thrift Compact Protocol Writer
+
+type TWriter = record {
+    buf: []byte
+    lastField: int
+    fieldStack: []int
+}
+
+fn newTWriter(): TWriter { return TWriter{buf: [], lastField: 0, fieldStack: []} }
+
+fn (t: mut &TWriter) writeByte(b: byte) { append(mut &t.buf, b) }
+
+fn (t: mut &TWriter) writeUVarint(v0: int) {
+    var v = v0
+    while (v & ~0x7F) != 0 {
+        append(mut &t.buf, byte((v & 0x7F) | 0x80))
+        v = logicalShr(v, 7)
+    }
+    append(mut &t.buf, byte(v & 0x7F))
+}
+
+fn (t: mut &TWriter) writeStructBegin() {
+    append(mut &t.fieldStack, t.lastField)
+    t.lastField = 0
+}
+
+fn (t: mut &TWriter) writeStructEnd() {
+    append(mut &t.buf, TC_STOP)
+    if len(t.fieldStack) > 0 {
+        t.lastField = pop(mut &t.fieldStack)
+    } else {
+        t.lastField = 0
+    }
+}
+
+fn (t: mut &TWriter) writeFieldHeader(id: int, ftype: byte) {
+    let delta = id - t.lastField
+    if delta > 0 && delta <= 15 {
+        append(mut &t.buf, byte((delta << 4) | int(ftype)))
+    } else {
+        append(mut &t.buf, ftype)
+        t.writeUVarint(zigzagEncode32(id))
+    }
+    t.lastField = id
+}
+
+fn (t: mut &TWriter) writeFieldBool(id: int, v: bool) {
+    t.writeFieldHeader(id, if v { TC_TRUE } else { TC_FALSE })
+}
+
+fn (t: mut &TWriter) writeFieldByte(id: int, v: int) {
+    t.writeFieldHeader(id, TC_BYTE)
+    append(mut &t.buf, byte(v & 0xFF))
+}
+
+fn (t: mut &TWriter) writeFieldI16(id: int, v: int) {
+    t.writeFieldHeader(id, TC_I16)
+    t.writeUVarint(zigzagEncode32(toI16(v)))
+}
+
+fn (t: mut &TWriter) writeFieldI32(id: int, v: int) {
+    t.writeFieldHeader(id, TC_I32)
+    t.writeUVarint(zigzagEncode32(v))
+}
+
+fn (t: mut &TWriter) writeFieldI64(id: int, v: int) {
+    t.writeFieldHeader(id, TC_I64)
+    t.writeUVarint(zigzagEncode64(v))
+}
+
+fn (t: mut &TWriter) writeFieldBin(id: int, bs: &[byte]) {
+    t.writeFieldHeader(id, TC_BINARY)
+    t.writeUVarint(len(bs))
+    appendBytes(mut &t.buf, bs)
+}
+
+fn (t: mut &TWriter) writeFieldStr(id: int, s: &str) {
+    t.writeFieldHeader(id, TC_BINARY)
+    t.writeUVarint(len(s))
+    appendRawStr(mut &t.buf, s)
+}
+
+fn (t: mut &TWriter) writeListHeader(elemType: byte, count: int) {
+    if count < 15 {
+        append(mut &t.buf, byte((count << 4) | int(elemType)))
+    } else {
+        append(mut &t.buf, byte(0xF0 | int(elemType)))
+        t.writeUVarint(count)
+    }
+}
+
+fn (t: mut &TWriter) writeI32Val(v: int) { t.writeUVarint(zigzagEncode32(v)) }
+
+fn (t: mut &TWriter) writeStrVal(s: &str) {
+    t.writeUVarint(len(s))
+    appendRawStr(mut &t.buf, s)
+}
+
+// ---- Thrift Compact Protocol Reader
+
+type TReader = record {
+    data: []byte
+    pos: int
+    end: int
+    lastField: int
+    fieldStack: []int
+}
+
+fn newTReader(src: &[byte]): TReader {
+    return TReader{data: cloneBytes(src), pos: 0, end: len(src), lastField: 0, fieldStack: []}
+}
+
+fn (t: mut &TReader) readByte(): Result[byte, DbErr] {
+    if t.pos >= t.end { return Err(badFmt("unexpected EOF in Thrift metadata")) }
+    let b = t.data[t.pos]
+    t.pos += 1
+    return Ok(b)
+}
+
+fn (t: mut &TReader) readUVarint(): Result[int, DbErr] {
+    var result = 0
+    var shift = 0
+    for _ in 0..10 {
+        let b = int(try t.readByte())
+        result = result | ((b & 0x7F) << shift)
+        if (b & 0x80) == 0 { return Ok(result) }
+        shift += 7
+    }
+    return Err(badFmt("varint too long in Thrift metadata"))
+}
+
+fn (t: mut &TReader) readI16(): Result[int, DbErr] {
+    let z = try t.readUVarint()
+    let v = zigzagDecode32(z)
+    return Ok(toI16(v))
+}
+
+fn (t: mut &TReader) readI32(): Result[int, DbErr] {
+    let z = try t.readUVarint()
+    return Ok(zigzagDecode32(z))
+}
+
+fn (t: mut &TReader) readI64(): Result[int, DbErr] {
+    let z = try t.readUVarint()
+    return Ok(zigzagDecode64(z))
+}
+
+fn (t: mut &TReader) readBin(): Result[[]byte, DbErr] {
+    let n = try t.readUVarint()
+    if n < 0 || n > t.end - t.pos { return Err(badFmt("binary field length out of bounds")) }
+    let out = cloneBytes(&t.data[t.pos..t.pos + n])
+    t.pos += n
+    return Ok(out)
+}
+
+fn (t: mut &TReader) readStr(): Result[str, DbErr] {
+    let n = try t.readUVarint()
+    if n < 0 || n > t.end - t.pos { return Err(badFmt("string field length out of bounds")) }
+    let s = strFromBytes(&t.data[t.pos..t.pos + n])
+    t.pos += n
+    return Ok(s)
+}
+
+fn (t: mut &TReader) beginStruct() {
+    append(mut &t.fieldStack, t.lastField)
+    t.lastField = 0
+}
+
+fn (t: mut &TReader) endStruct() {
+    if len(t.fieldStack) > 0 {
+        t.lastField = pop(mut &t.fieldStack)
+    } else {
+        t.lastField = 0
+    }
+}
+
+type FieldHdr = value record { id: int; ftype: byte }
+
+fn (t: mut &TReader) readFieldHeader(): Result[FieldHdr, DbErr] {
+    let b = try t.readByte()
+    if b == TC_STOP {
+        t.endStruct()
+        return Ok(FieldHdr{id: -1, ftype: TC_STOP})
+    }
+    let ftype = b & 0x0F
+    let delta = int((b >> 4) & 0x0F)
+    var fid = 0
+    if delta == 0 {
+        fid = try t.readI16()
+    } else {
+        fid = t.lastField + delta
+    }
+    t.lastField = fid
+    return Ok(FieldHdr{id: fid, ftype: ftype})
+}
+
+type ListHdr = value record { elemType: byte; size: int }
+
+fn (t: mut &TReader) readListHeader(): Result[ListHdr, DbErr] {
+    let b = try t.readByte()
+    let hi = int((b >> 4) & 0x0F)
+    let et = b & 0x0F
+    let sz = if hi == 15 { try t.readUVarint() } else { hi }
+    if sz < 0 { return Err(badFmt("negative list size")) }
+    return Ok(ListHdr{elemType: et, size: sz})
+}
+
+fn (t: mut &TReader) skip(ftype: byte, depth: int): Result[Unit, DbErr] {
+    if depth > MAX_THRIFT_DEPTH { return Err(badFmt("Thrift nesting too deep")) }
+    if ftype == TC_TRUE || ftype == TC_FALSE { return Ok(Unit{}) }
+    if ftype == TC_BYTE {
+        let _b = try t.readByte()
+        return Ok(Unit{})
+    }
+    if ftype == TC_I16 || ftype == TC_I32 || ftype == TC_I64 {
+        let _v = try t.readUVarint()
+        return Ok(Unit{})
+    }
+    if ftype == TC_DOUBLE {
+        if 8 > t.end - t.pos { return Err(badFmt("truncated double in Thrift")) }
+        t.pos += 8
+        return Ok(Unit{})
+    }
+    if ftype == TC_BINARY {
+        let n = try t.readUVarint()
+        if n < 0 || n > t.end - t.pos { return Err(badFmt("truncated binary in Thrift")) }
+        t.pos += n
+        return Ok(Unit{})
+    }
+    if ftype == TC_UUID {
+        if 16 > t.end - t.pos { return Err(badFmt("truncated uuid in Thrift")) }
+        t.pos += 16
+        return Ok(Unit{})
+    }
+    if ftype == TC_LIST || ftype == TC_SET {
+        let lh = try t.readListHeader()
+        for _ in 0..lh.size {
+            if lh.elemType == TC_TRUE || lh.elemType == TC_FALSE {
+                let _b = try t.readByte()
+            } else {
+                try t.skip(lh.elemType, depth + 1)
+            }
+        }
+        return Ok(Unit{})
+    }
+    if ftype == TC_MAP {
+        let sz = try t.readUVarint()
+        if sz < 0 { return Err(badFmt("negative map size")) }
+        if sz > 0 {
+            let kt = try t.readByte()
+            let ktype = (kt >> 4) & 0x0F
+            let vtype = kt & 0x0F
+            for _ in 0..sz {
+                if ktype == TC_TRUE || ktype == TC_FALSE { let _b = try t.readByte() } else { try t.skip(ktype, depth + 1) }
+                if vtype == TC_TRUE || vtype == TC_FALSE { let _b = try t.readByte() } else { try t.skip(vtype, depth + 1) }
+            }
+        }
+        return Ok(Unit{})
+    }
+    if ftype == TC_STRUCT {
+        t.beginStruct()
+        while true {
+            let fh = try t.readFieldHeader()
+            if fh.ftype == TC_STOP { break }
+            try t.skip(fh.ftype, depth + 1)
+        }
+        return Ok(Unit{})
+    }
+    return Err(badFmt("unknown Thrift compact type: " + int(ftype).toStr()))
+}
+
+// ---- Parquet internal schema / metadata structs
+
+type LogicalInfo = value record {
+    kind: int
+    bitWidth: int
+    isSigned: bool
+    isAdjustedToUTC: bool
+    timeUnit: int
+    decScale: int
+    decPrec: int
+}
+
+fn noLogical(): LogicalInfo {
+    return LogicalInfo{kind: LT_NONE, bitWidth: 0, isSigned: true, isAdjustedToUTC: false, timeUnit: TU_NONE, decScale: 0, decPrec: 0}
+}
+
+type SchemaElem = record {
+    hasType: bool
+    physType: int
+    typeLength: int
+    hasRep: bool
+    repType: int
+    name: str
+    hasChildren: bool
+    numChildren: int
+    convertedType: int
+    scale: int
+    precision: int
+    logical: LogicalInfo
+}
+
+type KeyVal = record { key: str; val: str }
+
+type StatsRaw = record {
+    hasNullCount: bool
+    nullCount: int
+    hasMinValue: bool
+    minValue: []byte
+    hasMaxValue: bool
+    maxValue: []byte
+    hasMin: bool
+    minOld: []byte
+    hasMax: bool
+    maxOld: []byte
+}
+
+fn emptyStatsRaw(): StatsRaw {
+    return StatsRaw{hasNullCount: false, nullCount: 0, hasMinValue: false, minValue: [], hasMaxValue: false, maxValue: [], hasMin: false, minOld: [], hasMax: false, maxOld: []}
+}
+
+type ColChunkRaw = record {
+    filePath: str
+    fileOffset: int
+    physType: int
+    codec: int
+    numValues: int
+    totalUncompressed: int
+    totalCompressed: int
+    dataPageOffset: int
+    hasDictPage: bool
+    dictPageOffset: int
+    stats: StatsRaw
+    pathInSchema: []str
+}
+
+type RowGroupRaw = record {
+    cols: []ColChunkRaw
+    totalByteSize: int
+    totalCompressed: int
+    numRows: int
+    ordinal: int
+}
+
+type FileMetaRaw = record {
+    version: int
+    schema: []SchemaElem
+    numRows: int
+    rowGroups: []RowGroupRaw
+    kv: []KeyVal
+    createdBy: str
+}
+
+type ColInfo = record {
+    spec: ColSpec
+    physType: int
+    typeLength: int
+    repType: int
+    convertedType: int
+    logical: LogicalInfo
+    scale: int
+    precision: int
+}
+
+type ParsedMeta = record {
+    pub meta: FileMeta
+    colInfos: []ColInfo
+    rawRgs: []RowGroupRaw
+    footerLen: int
+}
+
+// ---- LexDB OID <-> Parquet schema mapping
+
+type OidMap = value record {
+    physType: int
+    convertedType: int
+    logical: LogicalInfo
+}
+
+fn oidToParquet(oid: int): OidMap {
+    if oid == lexdb_sql.OID_BOOL {
+        return OidMap{physType: PT_BOOLEAN, convertedType: CT_NONE, logical: noLogical()}
+    }
+    if oid == lexdb_sql.OID_INT2 {
+        return OidMap{physType: PT_INT32, convertedType: CT_INT_16,
+                      logical: LogicalInfo{kind: LT_INTEGER, bitWidth: 16, isSigned: true, isAdjustedToUTC: false, timeUnit: TU_NONE, decScale: 0, decPrec: 0}}
+    }
+    if oid == lexdb_sql.OID_INT4 || oid == lexdb_sql.OID_OID {
+        return OidMap{physType: PT_INT32, convertedType: CT_INT_32,
+                      logical: LogicalInfo{kind: LT_INTEGER, bitWidth: 32, isSigned: true, isAdjustedToUTC: false, timeUnit: TU_NONE, decScale: 0, decPrec: 0}}
+    }
+    if oid == lexdb_sql.OID_INT8 {
+        return OidMap{physType: PT_INT64, convertedType: CT_INT_64,
+                      logical: LogicalInfo{kind: LT_INTEGER, bitWidth: 64, isSigned: true, isAdjustedToUTC: false, timeUnit: TU_NONE, decScale: 0, decPrec: 0}}
+    }
+    if oid == lexdb_sql.OID_FLOAT4 {
+        return OidMap{physType: PT_FLOAT, convertedType: CT_NONE, logical: noLogical()}
+    }
+    if oid == lexdb_sql.OID_FLOAT8 {
+        return OidMap{physType: PT_DOUBLE, convertedType: CT_NONE, logical: noLogical()}
+    }
+    if oid == lexdb_sql.OID_DATE {
+        return OidMap{physType: PT_INT32, convertedType: CT_DATE,
+                      logical: LogicalInfo{kind: LT_DATE, bitWidth: 0, isSigned: true, isAdjustedToUTC: false, timeUnit: TU_NONE, decScale: 0, decPrec: 0}}
+    }
+    if oid == lexdb_sql.OID_TIME {
+        return OidMap{physType: PT_INT64, convertedType: CT_TIME_MICROS,
+                      logical: LogicalInfo{kind: LT_TIME, bitWidth: 0, isSigned: true, isAdjustedToUTC: false, timeUnit: TU_MICROS, decScale: 0, decPrec: 0}}
+    }
+    if oid == lexdb_sql.OID_TS {
+        return OidMap{physType: PT_INT64, convertedType: CT_TIMESTAMP_MICROS,
+                      logical: LogicalInfo{kind: LT_TIMESTAMP, bitWidth: 0, isSigned: true, isAdjustedToUTC: false, timeUnit: TU_MICROS, decScale: 0, decPrec: 0}}
+    }
+    if oid == lexdb_sql.OID_TSTZ {
+        return OidMap{physType: PT_INT64, convertedType: CT_TIMESTAMP_MICROS,
+                      logical: LogicalInfo{kind: LT_TIMESTAMP, bitWidth: 0, isSigned: true, isAdjustedToUTC: true, timeUnit: TU_MICROS, decScale: 0, decPrec: 0}}
+    }
+    if oid == lexdb_sql.OID_BYTEA {
+        return OidMap{physType: PT_BYTE_ARRAY, convertedType: CT_NONE, logical: noLogical()}
+    }
+    if oid == lexdb_sql.OID_JSON || oid == lexdb_sql.OID_JSONB {
+        return OidMap{physType: PT_BYTE_ARRAY, convertedType: CT_JSON,
+                      logical: LogicalInfo{kind: LT_JSON, bitWidth: 0, isSigned: true, isAdjustedToUTC: false, timeUnit: TU_NONE, decScale: 0, decPrec: 0}}
+    }
+    // Text, varchar, bpchar, name, char, numeric, uuid, interval, arrays, enums, other -> UTF8 BYTE_ARRAY
+    return OidMap{physType: PT_BYTE_ARRAY, convertedType: CT_UTF8,
+                  logical: LogicalInfo{kind: LT_STRING, bitWidth: 0, isSigned: true, isAdjustedToUTC: false, timeUnit: TU_NONE, decScale: 0, decPrec: 0}}
+}
+
+fn inferOid(elem: &SchemaElem): int {
+    let pt = elem.physType
+    let lt = &elem.logical
+    let ct = elem.convertedType
+    if lt.kind == LT_INTEGER {
+        if lt.isSigned {
+            if lt.bitWidth <= 16 { return lexdb_sql.OID_INT2 }
+            if lt.bitWidth <= 32 { return lexdb_sql.OID_INT4 }
+            return lexdb_sql.OID_INT8
+        } else {
+            if lt.bitWidth <= 16 { return lexdb_sql.OID_INT4 }
+            return lexdb_sql.OID_INT8
+        }
+    }
+    if lt.kind == LT_DECIMAL || ct == CT_DECIMAL { return lexdb_sql.OID_NUMERIC }
+    if lt.kind == LT_DATE || ct == CT_DATE { return lexdb_sql.OID_DATE }
+    if lt.kind == LT_TIME || ct == CT_TIME_MILLIS || ct == CT_TIME_MICROS { return lexdb_sql.OID_TIME }
+    if lt.kind == LT_TIMESTAMP {
+        return if lt.isAdjustedToUTC { lexdb_sql.OID_TSTZ } else { lexdb_sql.OID_TS }
+    }
+    if ct == CT_TIMESTAMP_MILLIS || ct == CT_TIMESTAMP_MICROS { return lexdb_sql.OID_TS }
+    if lt.kind == LT_JSON || ct == CT_JSON { return lexdb_sql.OID_JSON }
+    if lt.kind == LT_UUID { return lexdb_sql.OID_UUID }
+    if lt.kind == LT_STRING || ct == CT_UTF8 || ct == CT_ENUM { return lexdb_sql.OID_TEXT }
+    if ct == CT_INT_8 || ct == CT_INT_16 { return lexdb_sql.OID_INT2 }
+    if ct == CT_INT_32 || ct == CT_UINT_8 || ct == CT_UINT_16 { return lexdb_sql.OID_INT4 }
+    if ct == CT_INT_64 || ct == CT_UINT_32 || ct == CT_UINT_64 { return lexdb_sql.OID_INT8 }
+    if pt == PT_BOOLEAN { return lexdb_sql.OID_BOOL }
+    if pt == PT_INT32 { return lexdb_sql.OID_INT4 }
+    if pt == PT_INT64 { return lexdb_sql.OID_INT8 }
+    if pt == PT_FLOAT { return lexdb_sql.OID_FLOAT4 }
+    if pt == PT_DOUBLE { return lexdb_sql.OID_FLOAT8 }
+    if pt == PT_BYTE_ARRAY { return lexdb_sql.OID_BYTEA }
+    if pt == PT_FIXED_LEN_BYTE_ARRAY && elem.typeLength == 16 { return lexdb_sql.OID_BYTEA }
+    return lexdb_sql.OID_BYTEA
+}
+
+// ---- Thrift encoding for Parquet metadata
+
+fn writeLogicalType(t: mut &TWriter, lt: &LogicalInfo) {
+    if lt.kind == LT_NONE { return }
+    t.writeFieldHeader(10, TC_STRUCT)
+    t.writeStructBegin()
+    if lt.kind == LT_STRING {
+        t.writeFieldHeader(1, TC_STRUCT)
+        t.writeStructBegin()
+        t.writeStructEnd()
+    } else if lt.kind == LT_DECIMAL {
+        t.writeFieldHeader(5, TC_STRUCT)
+        t.writeStructBegin()
+        t.writeFieldI32(1, lt.decScale)
+        t.writeFieldI32(2, lt.decPrec)
+        t.writeStructEnd()
+    } else if lt.kind == LT_DATE {
+        t.writeFieldHeader(6, TC_STRUCT)
+        t.writeStructBegin()
+        t.writeStructEnd()
+    } else if lt.kind == LT_TIME {
+        t.writeFieldHeader(7, TC_STRUCT)
+        t.writeStructBegin()
+        t.writeFieldBool(1, lt.isAdjustedToUTC)
+        t.writeFieldHeader(2, TC_STRUCT)
+        t.writeStructBegin()
+        let unitId = if lt.timeUnit == TU_MILLIS { 1 } else if lt.timeUnit == TU_NANOS { 3 } else { 2 }
+        t.writeFieldHeader(unitId, TC_STRUCT)
+        t.writeStructBegin()
+        t.writeStructEnd()
+        t.writeStructEnd()
+        t.writeStructEnd()
+    } else if lt.kind == LT_TIMESTAMP {
+        t.writeFieldHeader(8, TC_STRUCT)
+        t.writeStructBegin()
+        t.writeFieldBool(1, lt.isAdjustedToUTC)
+        t.writeFieldHeader(2, TC_STRUCT)
+        t.writeStructBegin()
+        let unitId = if lt.timeUnit == TU_MILLIS { 1 } else if lt.timeUnit == TU_NANOS { 3 } else { 2 }
+        t.writeFieldHeader(unitId, TC_STRUCT)
+        t.writeStructBegin()
+        t.writeStructEnd()
+        t.writeStructEnd()
+        t.writeStructEnd()
+    } else if lt.kind == LT_INTEGER {
+        t.writeFieldHeader(10, TC_STRUCT)
+        t.writeStructBegin()
+        t.writeFieldByte(1, lt.bitWidth)
+        t.writeFieldBool(2, lt.isSigned)
+        t.writeStructEnd()
+    } else if lt.kind == LT_JSON {
+        t.writeFieldHeader(12, TC_STRUCT)
+        t.writeStructBegin()
+        t.writeStructEnd()
+    } else if lt.kind == LT_BSON {
+        t.writeFieldHeader(13, TC_STRUCT)
+        t.writeStructBegin()
+        t.writeStructEnd()
+    } else if lt.kind == LT_UUID {
+        t.writeFieldHeader(14, TC_STRUCT)
+        t.writeStructBegin()
+        t.writeStructEnd()
+    }
+    t.writeStructEnd()
+}
+
+fn writeStatistics(t: mut &TWriter, st: &ColStats) {
+    t.writeStructBegin()
+    t.writeFieldI64(3, st.nullCount)
+    if st.hasMinMax {
+        t.writeFieldBin(5, &st.maxRaw)
+        t.writeFieldBin(6, &st.minRaw)
+    }
+    t.writeStructEnd()
+}
+
+fn writeDataPageHeader(codec: int, numValues: int, enc: int, defEnc: int, repEnc: int, uncompLen: int, compLen: int): []byte {
+    var t = newTWriter()
+    t.writeStructBegin()
+    t.writeFieldI32(1, PAGE_DATA)
+    t.writeFieldI32(2, uncompLen)
+    t.writeFieldI32(3, compLen)
+    t.writeFieldHeader(5, TC_STRUCT)
+    t.writeStructBegin()
+    t.writeFieldI32(1, numValues)
+    t.writeFieldI32(2, enc)
+    t.writeFieldI32(3, defEnc)
+    t.writeFieldI32(4, repEnc)
+    t.writeStructEnd()
+    t.writeStructEnd()
+    let _c = codec
+    return t.buf
+}
+
+fn encodeLexdbSchemaJson(cols: &[]ColSpec): str {
+    var arr = json.emptyArray()
+    for c in cols {
+        var obj = json.object()
+        obj.set("name", json.string(&c.name))
+        obj.set("oid", json.integer(c.oid))
+        obj.set("prec", json.integer(c.prec))
+        obj.set("scale", json.integer(c.scale))
+        arr.push(obj)
+    }
+    return json.write(&arr, &json.compact())
+}
+
+type WrittenChunk = record {
+    name: str
+    physType: int
+    codec: int
+    numValues: int
+    totalUncompressed: int
+    totalCompressed: int
+    dataPageOffset: int
+    stats: ColStats
+}
+
+type WrittenRg = record {
+    chunks: []WrittenChunk
+    totalByteSize: int
+    totalCompressed: int
+    numRows: int
+    fileOffset: int
+}
+
+fn encodeFileMeta(cols: &[]ColSpec, rgs: &[]WrittenRg, totalRows: int): []byte {
+    var t = newTWriter()
+    t.writeStructBegin()
+    // 1: version = 1
+    t.writeFieldI32(1, 1)
+    // 2: schema (root + leaf columns)
+    t.writeFieldHeader(2, TC_LIST)
+    t.writeListHeader(TC_STRUCT, 1 + len(cols))
+    // root element
+    t.writeStructBegin()
+    t.writeFieldStr(4, "schema")
+    t.writeFieldI32(5, len(cols))
+    t.writeStructEnd()
+    for c in cols {
+        let m = oidToParquet(c.oid)
+        t.writeStructBegin()
+        t.writeFieldI32(1, m.physType)
+        t.writeFieldI32(3, if c.nullable { REP_OPTIONAL } else { REP_REQUIRED })
+        t.writeFieldStr(4, &c.name)
+        if m.convertedType != CT_NONE {
+            t.writeFieldI32(6, m.convertedType)
+        }
+        if m.logical.kind != LT_NONE {
+            writeLogicalType(mut &t, &m.logical)
+        }
+        t.writeStructEnd()
+    }
+    // 3: num_rows
+    t.writeFieldI64(3, totalRows)
+    // 4: row_groups
+    t.writeFieldHeader(4, TC_LIST)
+    t.writeListHeader(TC_STRUCT, len(rgs))
+    for rgIdx in 0..len(rgs) {
+        let rg = &rgs[rgIdx]
+        t.writeStructBegin()
+        // 1: columns
+        t.writeFieldHeader(1, TC_LIST)
+        t.writeListHeader(TC_STRUCT, len(rg.chunks))
+        for ch in rg.chunks {
+            t.writeStructBegin()
+            // 2: file_offset
+            t.writeFieldI64(2, ch.dataPageOffset)
+            // 3: meta_data
+            t.writeFieldHeader(3, TC_STRUCT)
+            t.writeStructBegin()
+            t.writeFieldI32(1, ch.physType)
+            // 2: encodings [PLAIN, RLE]
+            t.writeFieldHeader(2, TC_LIST)
+            t.writeListHeader(TC_I32, 2)
+            t.writeI32Val(ENC_PLAIN)
+            t.writeI32Val(ENC_RLE)
+            // 3: path_in_schema [name]
+            t.writeFieldHeader(3, TC_LIST)
+            t.writeListHeader(TC_BINARY, 1)
+            t.writeStrVal(&ch.name)
+            // 4: codec
+            t.writeFieldI32(4, ch.codec)
+            // 5: num_values
+            t.writeFieldI64(5, ch.numValues)
+            // 6: total_uncompressed_size
+            t.writeFieldI64(6, ch.totalUncompressed)
+            // 7: total_compressed_size
+            t.writeFieldI64(7, ch.totalCompressed)
+            // 9: data_page_offset
+            t.writeFieldI64(9, ch.dataPageOffset)
+            // 12: statistics
+            t.writeFieldHeader(12, TC_STRUCT)
+            writeStatistics(mut &t, &ch.stats)
+            t.writeStructEnd()
+            t.writeStructEnd()
+        }
+        // 2: total_byte_size
+        t.writeFieldI64(2, rg.totalByteSize)
+        // 3: num_rows
+        t.writeFieldI64(3, rg.numRows)
+        // 5: file_offset
+        t.writeFieldI64(5, rg.fileOffset)
+        // 6: total_compressed_size
+        t.writeFieldI64(6, rg.totalCompressed)
+        // 7: ordinal
+        t.writeFieldI16(7, rgIdx)
+        t.writeStructEnd()
+    }
+    // 5: key_value_metadata
+    t.writeFieldHeader(5, TC_LIST)
+    t.writeListHeader(TC_STRUCT, 1)
+    t.writeStructBegin()
+    t.writeFieldStr(1, "lexdb:schema")
+    let sj = encodeLexdbSchemaJson(cols)
+    t.writeFieldStr(2, &sj)
+    t.writeStructEnd()
+    // 6: created_by
+    t.writeFieldStr(6, "lexdb")
+    t.writeStructEnd()
+    return t.buf
+}
+
+// ---- Thrift decoding for Parquet metadata
+
+fn readTimeUnit(t: mut &TReader): Result[int, DbErr] {
+    var tu = TU_NONE
+    t.beginStruct()
+    while true {
+        let fh = try t.readFieldHeader()
+        if fh.ftype == TC_STOP { break }
+        if fh.id == 1 && fh.ftype == TC_STRUCT { tu = TU_MILLIS; try t.skip(fh.ftype, 1) }
+        else if fh.id == 2 && fh.ftype == TC_STRUCT { tu = TU_MICROS; try t.skip(fh.ftype, 1) }
+        else if fh.id == 3 && fh.ftype == TC_STRUCT { tu = TU_NANOS; try t.skip(fh.ftype, 1) }
+        else { try t.skip(fh.ftype, 1) }
+    }
+    return Ok(tu)
+}
+
+fn readLogicalType(t: mut &TReader): Result[LogicalInfo, DbErr] {
+    var lt = noLogical()
+    t.beginStruct()
+    while true {
+        let fh = try t.readFieldHeader()
+        if fh.ftype == TC_STOP { break }
+        if fh.id == 1 && fh.ftype == TC_STRUCT { lt.kind = LT_STRING; try t.skip(fh.ftype, 1) }
+        else if fh.id == 5 && fh.ftype == TC_STRUCT {
+            lt.kind = LT_DECIMAL
+            t.beginStruct()
+            while true {
+                let sf = try t.readFieldHeader()
+                if sf.ftype == TC_STOP { break }
+                if sf.id == 1 && sf.ftype == TC_I32 { lt.decScale = try t.readI32() }
+                else if sf.id == 2 && sf.ftype == TC_I32 { lt.decPrec = try t.readI32() }
+                else { try t.skip(sf.ftype, 2) }
+            }
+        } else if fh.id == 6 && fh.ftype == TC_STRUCT { lt.kind = LT_DATE; try t.skip(fh.ftype, 1) }
+        else if fh.id == 7 && fh.ftype == TC_STRUCT {
+            lt.kind = LT_TIME
+            t.beginStruct()
+            while true {
+                let sf = try t.readFieldHeader()
+                if sf.ftype == TC_STOP { break }
+                if sf.id == 1 && (sf.ftype == TC_TRUE || sf.ftype == TC_FALSE) { lt.isAdjustedToUTC = sf.ftype == TC_TRUE }
+                else if sf.id == 2 && sf.ftype == TC_STRUCT { lt.timeUnit = try readTimeUnit(t) }
+                else { try t.skip(sf.ftype, 2) }
+            }
+        } else if fh.id == 8 && fh.ftype == TC_STRUCT {
+            lt.kind = LT_TIMESTAMP
+            t.beginStruct()
+            while true {
+                let sf = try t.readFieldHeader()
+                if sf.ftype == TC_STOP { break }
+                if sf.id == 1 && (sf.ftype == TC_TRUE || sf.ftype == TC_FALSE) { lt.isAdjustedToUTC = sf.ftype == TC_TRUE }
+                else if sf.id == 2 && sf.ftype == TC_STRUCT { lt.timeUnit = try readTimeUnit(t) }
+                else { try t.skip(sf.ftype, 2) }
+            }
+        } else if fh.id == 10 && fh.ftype == TC_STRUCT {
+            lt.kind = LT_INTEGER
+            t.beginStruct()
+            while true {
+                let sf = try t.readFieldHeader()
+                if sf.ftype == TC_STOP { break }
+                if sf.id == 1 && sf.ftype == TC_BYTE { lt.bitWidth = int(try t.readByte()) }
+                else if sf.id == 2 && (sf.ftype == TC_TRUE || sf.ftype == TC_FALSE) { lt.isSigned = sf.ftype == TC_TRUE }
+                else { try t.skip(sf.ftype, 2) }
+            }
+        } else if fh.id == 12 && fh.ftype == TC_STRUCT { lt.kind = LT_JSON; try t.skip(fh.ftype, 1) }
+        else if fh.id == 13 && fh.ftype == TC_STRUCT { lt.kind = LT_BSON; try t.skip(fh.ftype, 1) }
+        else if fh.id == 14 && fh.ftype == TC_STRUCT { lt.kind = LT_UUID; try t.skip(fh.ftype, 1) }
+        else { try t.skip(fh.ftype, 1) }
+    }
+    return Ok(lt)
+}
+
+fn readSchemaElement(t: mut &TReader): Result[SchemaElem, DbErr] {
+    var se = SchemaElem{
+        hasType: false, physType: 0, typeLength: 0, hasRep: false, repType: REP_OPTIONAL,
+        name: "", hasChildren: false, numChildren: 0, convertedType: CT_NONE,
+        scale: 0, precision: 0, logical: noLogical()
+    }
+    t.beginStruct()
+    while true {
+        let fh = try t.readFieldHeader()
+        if fh.ftype == TC_STOP { break }
+        if fh.id == 1 && fh.ftype == TC_I32 { se.hasType = true; se.physType = try t.readI32() }
+        else if fh.id == 2 && fh.ftype == TC_I32 { se.typeLength = try t.readI32() }
+        else if fh.id == 3 && fh.ftype == TC_I32 { se.hasRep = true; se.repType = try t.readI32() }
+        else if fh.id == 4 && fh.ftype == TC_BINARY { se.name = try t.readStr() }
+        else if fh.id == 5 && fh.ftype == TC_I32 { se.hasChildren = true; se.numChildren = try t.readI32() }
+        else if fh.id == 6 && fh.ftype == TC_I32 { se.convertedType = try t.readI32() }
+        else if fh.id == 7 && fh.ftype == TC_I32 { se.scale = try t.readI32() }
+        else if fh.id == 8 && fh.ftype == TC_I32 { se.precision = try t.readI32() }
+        else if fh.id == 10 && fh.ftype == TC_STRUCT { se.logical = try readLogicalType(t) }
+        else { try t.skip(fh.ftype, 1) }
+    }
+    return Ok(se)
+}
+
+fn readStatistics(t: mut &TReader): Result[StatsRaw, DbErr] {
+    var st = emptyStatsRaw()
+    t.beginStruct()
+    while true {
+        let fh = try t.readFieldHeader()
+        if fh.ftype == TC_STOP { break }
+        if fh.id == 1 && fh.ftype == TC_BINARY { st.hasMax = true; st.maxOld = try t.readBin() }
+        else if fh.id == 2 && fh.ftype == TC_BINARY { st.hasMin = true; st.minOld = try t.readBin() }
+        else if fh.id == 3 && fh.ftype == TC_I64 { st.hasNullCount = true; st.nullCount = try t.readI64() }
+        else if fh.id == 5 && fh.ftype == TC_BINARY { st.hasMaxValue = true; st.maxValue = try t.readBin() }
+        else if fh.id == 6 && fh.ftype == TC_BINARY { st.hasMinValue = true; st.minValue = try t.readBin() }
+        else { try t.skip(fh.ftype, 1) }
+    }
+    return Ok(st)
+}
+
+fn readColChunk(t: mut &TReader): Result[ColChunkRaw, DbErr] {
+    var cc = ColChunkRaw{
+        filePath: "", fileOffset: 0, physType: 0, codec: 0, numValues: 0,
+        totalUncompressed: 0, totalCompressed: 0, dataPageOffset: 0,
+        hasDictPage: false, dictPageOffset: 0, stats: emptyStatsRaw(), pathInSchema: []
+    }
+    t.beginStruct()
+    while true {
+        let fh = try t.readFieldHeader()
+        if fh.ftype == TC_STOP { break }
+        if fh.id == 1 && fh.ftype == TC_BINARY { cc.filePath = try t.readStr() }
+        else if fh.id == 2 && fh.ftype == TC_I64 { cc.fileOffset = try t.readI64() }
+        else if fh.id == 3 && fh.ftype == TC_STRUCT {
+            t.beginStruct()
+            while true {
+                let mf = try t.readFieldHeader()
+                if mf.ftype == TC_STOP { break }
+                if mf.id == 1 && mf.ftype == TC_I32 { cc.physType = try t.readI32() }
+                else if mf.id == 3 && mf.ftype == TC_LIST {
+                    let lh = try t.readListHeader()
+                    for _ in 0..lh.size { append(mut &cc.pathInSchema, try t.readStr()) }
+                } else if mf.id == 4 && mf.ftype == TC_I32 { cc.codec = try t.readI32() }
+                else if mf.id == 5 && mf.ftype == TC_I64 { cc.numValues = try t.readI64() }
+                else if mf.id == 6 && mf.ftype == TC_I64 { cc.totalUncompressed = try t.readI64() }
+                else if mf.id == 7 && mf.ftype == TC_I64 { cc.totalCompressed = try t.readI64() }
+                else if mf.id == 9 && mf.ftype == TC_I64 { cc.dataPageOffset = try t.readI64() }
+                else if mf.id == 11 && mf.ftype == TC_I64 { cc.hasDictPage = true; cc.dictPageOffset = try t.readI64() }
+                else if mf.id == 12 && mf.ftype == TC_STRUCT { cc.stats = try readStatistics(t) }
+                else { try t.skip(mf.ftype, 2) }
+            }
+        } else { try t.skip(fh.ftype, 1) }
+    }
+    return Ok(cc)
+}
+
+fn readRowGroup(t: mut &TReader): Result[RowGroupRaw, DbErr] {
+    var rg = RowGroupRaw{cols: [], totalByteSize: 0, totalCompressed: 0, numRows: 0, ordinal: 0}
+    t.beginStruct()
+    while true {
+        let fh = try t.readFieldHeader()
+        if fh.ftype == TC_STOP { break }
+        if fh.id == 1 && fh.ftype == TC_LIST {
+            let lh = try t.readListHeader()
+            for _ in 0..lh.size { append(mut &rg.cols, try readColChunk(t)) }
+        } else if fh.id == 2 && fh.ftype == TC_I64 { rg.totalByteSize = try t.readI64() }
+        else if fh.id == 3 && fh.ftype == TC_I64 { rg.numRows = try t.readI64() }
+        else if fh.id == 6 && fh.ftype == TC_I64 { rg.totalCompressed = try t.readI64() }
+        else if fh.id == 7 && fh.ftype == TC_I16 { rg.ordinal = try t.readI16() }
+        else { try t.skip(fh.ftype, 1) }
+    }
+    return Ok(rg)
+}
+
+fn readKeyValue(t: mut &TReader): Result[KeyVal, DbErr] {
+    var kv = KeyVal{key: "", val: ""}
+    t.beginStruct()
+    while true {
+        let fh = try t.readFieldHeader()
+        if fh.ftype == TC_STOP { break }
+        if fh.id == 1 && fh.ftype == TC_BINARY { kv.key = try t.readStr() }
+        else if fh.id == 2 && fh.ftype == TC_BINARY { kv.val = try t.readStr() }
+        else { try t.skip(fh.ftype, 1) }
+    }
+    return Ok(kv)
+}
+
+fn readFileMetaRaw(footer: &[byte]): Result[FileMetaRaw, DbErr] {
+    var t = newTReader(footer)
+    var fm = FileMetaRaw{version: 0, schema: [], numRows: 0, rowGroups: [], kv: [], createdBy: ""}
+    t.beginStruct()
+    while true {
+        let fh = try t.readFieldHeader()
+        if fh.ftype == TC_STOP { break }
+        if fh.id == 1 && fh.ftype == TC_I32 { fm.version = try t.readI32() }
+        else if fh.id == 2 && fh.ftype == TC_LIST {
+            let lh = try t.readListHeader()
+            for _ in 0..lh.size { append(mut &fm.schema, try readSchemaElement(mut &t)) }
+        } else if fh.id == 3 && fh.ftype == TC_I64 { fm.numRows = try t.readI64() }
+        else if fh.id == 4 && fh.ftype == TC_LIST {
+            let lh = try t.readListHeader()
+            for _ in 0..lh.size { append(mut &fm.rowGroups, try readRowGroup(mut &t)) }
+        } else if fh.id == 5 && fh.ftype == TC_LIST {
+            let lh = try t.readListHeader()
+            for _ in 0..lh.size { append(mut &fm.kv, try readKeyValue(mut &t)) }
+        } else if fh.id == 6 && fh.ftype == TC_BINARY { fm.createdBy = try t.readStr() }
+        else { try t.skip(fh.ftype, 1) }
+    }
+    if len(fm.schema) == 0 { return Err(badFmt("empty schema in FileMetaData")) }
+    if fm.numRows < 0 { return Err(badFmt("negative num_rows in FileMetaData")) }
+    return Ok(fm)
+}
+
+type DecodedPageHdr = record {
+    pageType: int
+    uncompSize: int
+    compSize: int
+    numValues: int
+    numNulls: int
+    numRows: int
+    encoding: int
+    defEnc: int
+    repEnc: int
+    defBytesLen: int
+    repBytesLen: int
+    isCompressed: bool
+}
+
+type PageHdrRes = record { hdr: DecodedPageHdr; nextPos: int }
+
+fn readPageHeaderWin(src: &[byte], start: int, win: int): Result[PageHdrRes, DbErr] {
+    var t = TReader{data: cloneBytes(src[start..start + win]), pos: 0, end: win, lastField: 0, fieldStack: []}
+    var ph = DecodedPageHdr{
+        pageType: -1, uncompSize: 0, compSize: 0, numValues: 0, numNulls: 0, numRows: 0,
+        encoding: ENC_PLAIN, defEnc: ENC_RLE, repEnc: ENC_RLE,
+        defBytesLen: 0, repBytesLen: 0, isCompressed: true
+    }
+    t.beginStruct()
+    while true {
+        let fh = try t.readFieldHeader()
+        if fh.ftype == TC_STOP { break }
+        if fh.id == 1 && fh.ftype == TC_I32 { ph.pageType = try t.readI32() }
+        else if fh.id == 2 && fh.ftype == TC_I32 { ph.uncompSize = try t.readI32() }
+        else if fh.id == 3 && fh.ftype == TC_I32 { ph.compSize = try t.readI32() }
+        else if fh.id == 5 && fh.ftype == TC_STRUCT {
+            t.beginStruct()
+            while true {
+                let sf = try t.readFieldHeader()
+                if sf.ftype == TC_STOP { break }
+                if sf.id == 1 && sf.ftype == TC_I32 { ph.numValues = try t.readI32() }
+                else if sf.id == 2 && sf.ftype == TC_I32 { ph.encoding = try t.readI32() }
+                else if sf.id == 3 && sf.ftype == TC_I32 { ph.defEnc = try t.readI32() }
+                else if sf.id == 4 && sf.ftype == TC_I32 { ph.repEnc = try t.readI32() }
+                else { try t.skip(sf.ftype, 2) }
+            }
+        } else if fh.id == 7 && fh.ftype == TC_STRUCT {
+            t.beginStruct()
+            while true {
+                let sf = try t.readFieldHeader()
+                if sf.ftype == TC_STOP { break }
+                if sf.id == 1 && sf.ftype == TC_I32 { ph.numValues = try t.readI32() }
+                else if sf.id == 2 && sf.ftype == TC_I32 { ph.encoding = try t.readI32() }
+                else { try t.skip(sf.ftype, 2) }
+            }
+        } else if fh.id == 8 && fh.ftype == TC_STRUCT {
+            t.beginStruct()
+            while true {
+                let sf = try t.readFieldHeader()
+                if sf.ftype == TC_STOP { break }
+                if sf.id == 1 && sf.ftype == TC_I32 { ph.numValues = try t.readI32() }
+                else if sf.id == 2 && sf.ftype == TC_I32 { ph.numNulls = try t.readI32() }
+                else if sf.id == 3 && sf.ftype == TC_I32 { ph.numRows = try t.readI32() }
+                else if sf.id == 4 && sf.ftype == TC_I32 { ph.encoding = try t.readI32() }
+                else if sf.id == 5 && sf.ftype == TC_I32 { ph.defBytesLen = try t.readI32() }
+                else if sf.id == 6 && sf.ftype == TC_I32 { ph.repBytesLen = try t.readI32() }
+                else if sf.id == 7 && (sf.ftype == TC_TRUE || sf.ftype == TC_FALSE) { ph.isCompressed = sf.ftype == TC_TRUE }
+                else { try t.skip(sf.ftype, 2) }
+            }
+        } else { try t.skip(fh.ftype, 1) }
+    }
+    if ph.uncompSize < 0 || ph.compSize < 0 { return Err(badFmt("negative page size")) }
+    return Ok(PageHdrRes{hdr: ph, nextPos: start + t.pos})
+}
+
+fn readPageHeader(src: &[byte], start: int): Result[PageHdrRes, DbErr] {
+    let rem = len(src) - start
+    let win = if rem > 4096 { 4096 } else { rem }
+    let r = readPageHeaderWin(src, start, win)
+    if r.isOk() || win == rem { return r }
+    return readPageHeaderWin(src, start, rem)
+}
+
+// ---- RLE / Bit-Packed Hybrid codec
+
+fn writeUVarintInto(out: mut &[]byte, v0: int) {
+    var v = v0
+    while (v & ~0x7F) != 0 {
+        append(out, byte((v & 0x7F) | 0x80))
+        v = logicalShr(v, 7)
+    }
+    append(out, byte(v & 0x7F))
+}
+
+// Encode boolean definition levels (bitWidth = 1) using RLE runs.
+fn encodeDefLevelsRle(defs: &[]byte): []byte {
+    var out: []byte = []
+    let n = len(defs)
+    var i = 0
+    while i < n {
+        let v = defs[i]
+        var j = i + 1
+        while j < n && defs[j] == v { j += 1 }
+        let count = j - i
+        writeUVarintInto(mut &out, count << 1)
+        append(mut &out, v)
+        i = j
+    }
+    return out
+}
+
+type RleRes = record { vals: []int; nextPos: int }
+
+// Decode `count` values of `bitWidth` bits from RLE/bit-packed hybrid stream
+// starting at `src[pos..end]`. Returns decoded values and new pos.
+fn decodeRleHybrid(src: &[byte], start: int, end: int, bitWidth: int, count: int): Result[RleRes, DbErr] {
+    var out: []int = []
+    if count <= 0 { return Ok(RleRes{vals: out, nextPos: start}) }
+    if bitWidth == 0 {
+        for _ in 0..count { append(mut &out, 0) }
+        return Ok(RleRes{vals: out, nextPos: start})
+    }
+    if bitWidth < 0 || bitWidth > 32 { return Err(badFmt("invalid RLE bit width: " + bitWidth.toStr())) }
+    var pos = start
+    while len(out) < count {
+        if pos >= end { return Err(badFmt("unexpected EOF in RLE hybrid stream")) }
+        var hdr = 0
+        var shift = 0
+        var done = false
+        for _ in 0..10 {
+            if pos >= end { return Err(badFmt("truncated RLE header varint")) }
+            let b = int(src[pos])
+            pos += 1
+            hdr = hdr | ((b & 0x7F) << shift)
+            if (b & 0x80) == 0 { done = true; break }
+            shift += 7
+        }
+        if !done { return Err(badFmt("RLE header varint too long")) }
+        if (hdr & 1) == 0 {
+            // RLE run
+            let runLen = logicalShr(hdr, 1)
+            let byteWidth = (bitWidth + 7) / 8
+            if pos + byteWidth > end { return Err(badFmt("truncated RLE run value")) }
+            var val = 0
+            for k in 0..byteWidth {
+                val = val | (int(src[pos + k]) << (8 * k))
+            }
+            pos += byteWidth
+            let take = min(runLen, count - len(out))
+            for _ in 0..take { append(mut &out, val) }
+        } else {
+            // Bit-packed run: numGroups * 8 values, numGroups * bitWidth bytes
+            let numGroups = logicalShr(hdr, 1)
+            let totalVals = numGroups * 8
+            let totalBytes = numGroups * bitWidth
+            if pos + totalBytes > end { return Err(badFmt("truncated bit-packed run")) }
+            let mask = if bitWidth == 32 { 0xFFFFFFFF } else { (1 << bitWidth) - 1 }
+            var bitBuf = 0
+            var bitCount = 0
+            var bpos = pos
+            let bend = pos + totalBytes
+            for _ in 0..totalVals {
+                while bitCount < bitWidth && bpos < bend {
+                    bitBuf = bitBuf | (int(src[bpos]) << bitCount)
+                    bitCount += 8
+                    bpos += 1
+                }
+                if len(out) < count {
+                    append(mut &out, bitBuf & mask)
+                }
+                bitBuf = logicalShr(bitBuf, bitWidth)
+                bitCount -= bitWidth
+            }
+            pos = bend
+        }
+    }
+    return Ok(RleRes{vals: out, nextPos: pos})
+}
+
+// ---- External DECIMAL (big-endian two's complement) & UUID helpers
+
+fn bigEndianToDecimal(bs: &[byte], scale: int): Result[Decimal, DbErr] {
+    if len(bs) == 0 { return Ok(Decimal.zero()) }
+    var neg = (int(bs[0]) & 0x80) != 0
+    var mag = cloneBytes(bs)
+    if neg {
+        var carry = 1
+        var i = len(mag) - 1
+        while i >= 0 {
+            let v = (int(mag[i]) ^ 0xFF) + carry
+            mag[i] = byte(v & 0xFF)
+            carry = v >> 8
+            i -= 1
+        }
+    }
+    // Convert big-endian unsigned bytes in mag to decimal digits
+    var digits: []byte = []
+    var start = 0
+    while start < len(mag) && mag[start] == byte(0) { start += 1 }
+    if start >= len(mag) { return Ok(Decimal.zero()) }
+    var cur = cloneBytes(&mag[start..len(mag)])
+    while len(cur) > 0 {
+        var rem = 0
+        var next: []byte = []
+        for b in cur {
+            let v = rem * 256 + int(b)
+            let q = v / 10
+            rem = v % 10
+            if len(next) > 0 || q > 0 { append(mut &next, byte(q)) }
+        }
+        append(mut &digits, byte(int('0') + rem))
+        cur = next
+    }
+    // Reverse digits
+    var s = ""
+    if neg { s.addByte('-') }
+    var nd = len(digits)
+    if scale > 0 {
+        if nd <= scale {
+            s += "0."
+            for _ in 0..(scale - nd) { s.addByte('0') }
+            var i = nd - 1
+            while i >= 0 { s.addByte(digits[i]); i -= 1 }
+        } else {
+            let intLen = nd - scale
+            var i = nd - 1
+            var emitted = 0
+            while i >= 0 {
+                if emitted == intLen { s.addByte('.') }
+                s.addByte(digits[i])
+                emitted += 1
+                i -= 1
+            }
+        }
+    } else {
+        var i = nd - 1
+        while i >= 0 { s.addByte(digits[i]); i -= 1 }
+        if scale < 0 {
+            for _ in 0..(-scale) { s.addByte('0') }
+        }
+    }
+    match Decimal.parse(&s) {
+        Ok(d) { return Ok(d) }
+        Err(_) { return Err(badFmt("invalid decimal value: " + s)) }
+    }
+}
+
+fn formatUuidBytes(bs: &[byte]): Result[str, DbErr] {
+    if len(bs) != 16 { return Err(badFmt("UUID fixed_len_byte_array must be 16 bytes")) }
+    let hex = "0123456789abcdef"
+    var s = ""
+    for i in 0..16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 { s.addByte('-') }
+        let b = int(bs[i])
+        s.addByte(hex[b >> 4])
+        s.addByte(hex[b & 15])
+    }
+    return Ok(s)
+}
+
+fn i64ToDecimal(v: int, scale: int): Result[Decimal, DbErr] {
+    var b: []byte = []
+    binary.appendU64BE(mut &b, v)
+    return bigEndianToDecimal(&b, scale)
+}
+
+// ---- Encoding values to Parquet PLAIN + statistics
+
+fn valToI32(v: &Val, oid: int): Result[int, DbErr] {
+    match v {
+        Val.Int(n) { return Ok(toI32(n)) }
+        Val.Date(d) {
+            if d == lexdb_time.INF { return Ok(I32_MAX) }
+            if d == lexdb_time.NINF { return Ok(I32_MIN) }
+            let u = d + UNIX_DAYS
+            if u >= I32_MAX { return Ok(I32_MAX) }
+            if u <= I32_MIN { return Ok(I32_MIN) }
+            return Ok(u)
+        }
+        Val.Bool(b) { return Ok(if b { 1 } else { 0 }) }
+        Val.Reg(o, _) { return Ok(toI32(o)) }
+        else { return Err(badFmt("expected INT32-compatible value for oid " + oid.toStr())) }
+    }
+}
+
+fn valToI64(v: &Val, oid: int): Result[int, DbErr] {
+    match v {
+        Val.Int(n) { return Ok(n) }
+        Val.Time(u) { return Ok(u) }
+        Val.Ts(u) {
+            if u == lexdb_time.INF { return Ok(I64_MAX) }
+            if u == lexdb_time.NINF { return Ok(I64_MIN) }
+            if u > I64_MAX - UNIX_US { return Ok(I64_MAX) }
+            return Ok(u + UNIX_US)
+        }
+        Val.Tstz(u) {
+            if u == lexdb_time.INF { return Ok(I64_MAX) }
+            if u == lexdb_time.NINF { return Ok(I64_MIN) }
+            if u > I64_MAX - UNIX_US { return Ok(I64_MAX) }
+            return Ok(u + UNIX_US)
+        }
+        Val.Tsz(u, _) {
+            if u == lexdb_time.INF { return Ok(I64_MAX) }
+            if u == lexdb_time.NINF { return Ok(I64_MIN) }
+            if u > I64_MAX - UNIX_US { return Ok(I64_MAX) }
+            return Ok(u + UNIX_US)
+        }
+        Val.Date(d) {
+            if d == lexdb_time.INF { return Ok(I64_MAX) }
+            if d == lexdb_time.NINF { return Ok(I64_MIN) }
+            return Ok(d + UNIX_DAYS)
+        }
+        else { return Err(badFmt("expected INT64-compatible value for oid " + oid.toStr())) }
+    }
+}
+
+fn valToFloat32(v: &Val): Result[float, DbErr] {
+    match v {
+        Val.Real(x) { return Ok(x) }
+        Val.Float(x) { return Ok(lexdb_float.round4(x)) }
+        Val.Int(n) { return Ok(lexdb_float.round4(float(n))) }
+        Val.Num(d) { return Ok(lexdb_float.round4(d.toFloat())) }
+        else { return Err(badFmt("expected FLOAT-compatible value")) }
+    }
+}
+
+fn valToFloat64(v: &Val): Result[float, DbErr] {
+    match v {
+        Val.Float(x) { return Ok(x) }
+        Val.Real(x) { return Ok(x) }
+        Val.Int(n) { return Ok(float(n)) }
+        Val.Num(d) { return Ok(d.toFloat()) }
+        else { return Err(badFmt("expected DOUBLE-compatible value")) }
+    }
+}
+
+fn valToBytes(v: &Val, oid: int): str {
+    if oid == lexdb_sql.OID_BYTEA {
+        match v {
+            Val.Bytes(b) { return b.clone() }
+            else { return lexdb_sql.text(v) }
+        }
+    }
+    return lexdb_sql.text(v)
+}
+
+fn encodeStatRaw(v: &Val, pt: int, oid: int): []byte {
+    var b: []byte = []
+    if pt == PT_BOOLEAN {
+        let bv = match v { Val.Bool(x) { x } else { false } }
+        append(mut &b, if bv { byte(1) } else { byte(0) })
+        return b
+    }
+    if pt == PT_INT32 {
+        let n = match valToI32(v, oid) { Ok(x) { x } Err(_) { 0 } }
+        binary.appendU32LE(mut &b, n)
+        return b
+    }
+    if pt == PT_INT64 {
+        let n = match valToI64(v, oid) { Ok(x) { x } Err(_) { 0 } }
+        binary.appendU64LE(mut &b, n)
+        return b
+    }
+    if pt == PT_FLOAT {
+        let x = match valToFloat32(v) { Ok(f) { f } Err(_) { 0.0f } }
+        let bits = math.bitsOf32Int(x)
+        binary.appendU32LE(mut &b, bits)
+        return b
+    }
+    if pt == PT_DOUBLE {
+        let x = match valToFloat64(v) { Ok(f) { f } Err(_) { 0.0f } }
+        let bits = math.bitsOf(x)
+        binary.appendU64LE(mut &b, bits)
+        return b
+    }
+    let s = valToBytes(v, oid)
+    return strToBytes(&s)
+}
+
+fn isNanVal(v: &Val): bool {
+    match v {
+        Val.Float(x) { return x.isNaN() }
+        Val.Real(x) { return x.isNaN() }
+        else { return false }
+    }
+}
+
+fn statCmp(a: &Val, b: &Val, pt: int, oid: int): int {
+    if pt == PT_BYTE_ARRAY {
+        let sa = valToBytes(a, oid)
+        let sb = valToBytes(b, oid)
+        return sa.cmp(&sb)
+    }
+    if pt == PT_FLOAT || pt == PT_DOUBLE {
+        let fa = match a { Val.Float(x) { x } Val.Real(x) { x } else { 0.0f } }
+        let fb = match b { Val.Float(x) { x } Val.Real(x) { x } else { 0.0f } }
+        if fa < fb { return -1 }
+        if fa > fb { return 1 }
+        return 0
+    }
+    match lexdb_ops.compare(a, b) {
+        Ok(c) { return c }
+        Err(_) { return lexdb_sql.text(a).cmp(&lexdb_sql.text(b)) }
+    }
+}
+
+type EncodedChunk = record {
+    hdr: []byte
+    payload: []byte
+    stats: ColStats
+    usedCodec: int
+    uncompSize: int
+}
+
+fn encodeColumnChunk(spec: &ColSpec, vals: &[]Val, physType: int, codec: int): Result[EncodedChunk, DbErr] {
+    let n = len(vals)
+    var defLevels: []byte = []
+    var rawData: []byte = []
+    var nullCount = 0
+    var hasMinMax = false
+    var minVal: Val = Val.Null
+    var maxVal: Val = Val.Null
+
+    // For boolean bit-packing
+    var boolByte = 0
+    var boolBit = 0
+
+    for i in 0..n {
+        let v = &vals[i]
+        let isN = lexdb_ops.isNull(v)
+        if isN {
+            if !spec.nullable {
+                return Err(lexdb_base.err("23502", &("parquet: null value in non-nullable column \"" + spec.name + "\"")))
+            }
+            nullCount += 1
+            append(mut &defLevels, byte(0))
+            continue
+        }
+        if spec.nullable { append(mut &defLevels, byte(1)) }
+        // Update statistics (skip NaN for floats)
+        if !isNanVal(v) {
+            if !hasMinMax {
+                hasMinMax = true
+                minVal = v.clone()
+                maxVal = v.clone()
+            } else {
+                if statCmp(v, &minVal, physType, spec.oid) < 0 { minVal = v.clone() }
+                if statCmp(v, &maxVal, physType, spec.oid) > 0 { maxVal = v.clone() }
+            }
+        }
+        // Encode PLAIN value
+        if physType == PT_BOOLEAN {
+            let bv = match v { Val.Bool(x) { x } else { return Err(badFmt("expected bool for column " + spec.name)) } }
+            if bv { boolByte = boolByte | (1 << boolBit) }
+            boolBit += 1
+            if boolBit == 8 {
+                append(mut &rawData, byte(boolByte))
+                boolByte = 0
+                boolBit = 0
+            }
+        } else if physType == PT_INT32 {
+            let iv = try valToI32(v, spec.oid)
+            binary.appendU32LE(mut &rawData, iv)
+        } else if physType == PT_INT64 {
+            let iv = try valToI64(v, spec.oid)
+            binary.appendU64LE(mut &rawData, iv)
+        } else if physType == PT_FLOAT {
+            let fv = try valToFloat32(v)
+            binary.appendU32LE(mut &rawData, math.bitsOf32Int(fv))
+        } else if physType == PT_DOUBLE {
+            let fv = try valToFloat64(v)
+            binary.appendU64LE(mut &rawData, math.bitsOf(fv))
+        } else {
+            let s = valToBytes(v, spec.oid)
+            binary.appendU32LE(mut &rawData, len(s))
+            appendRawStr(mut &rawData, &s)
+        }
+    }
+    if physType == PT_BOOLEAN && boolBit > 0 {
+        append(mut &rawData, byte(boolByte))
+    }
+
+    // Build uncompressed page bytes: [4-byte LE defLen + RLE defLevels] (if optional) + rawData
+    var uncomp: []byte = []
+    if spec.nullable {
+        let dl = encodeDefLevelsRle(&defLevels)
+        binary.appendU32LE(mut &uncomp, len(dl))
+        appendBytes(mut &uncomp, &dl)
+    }
+    appendBytes(mut &uncomp, &rawData)
+
+    var payload: []byte = []
+    var usedCodec = CODEC_UNCOMPRESSED
+    if codec == CODEC_ZSTD {
+        match lexdb_zip.pack(&uncomp, len(uncomp), -1, 0) {
+            Some(z) {
+                payload = z
+                usedCodec = CODEC_ZSTD
+            }
+            None {
+                return Err(badFmt("zstd compression failed for column " + spec.name))
+            }
+        }
+    } else if codec == CODEC_UNCOMPRESSED {
+        payload = cloneBytes(&uncomp)
+        usedCodec = CODEC_UNCOMPRESSED
+    } else {
+        return Err(badFmt("unsupported write codec: " + codec.toStr()))
+    }
+
+    let hdr = writeDataPageHeader(usedCodec, n, ENC_PLAIN, ENC_RLE, ENC_RLE, len(uncomp), len(payload))
+    var minRaw: []byte = []
+    var maxRaw: []byte = []
+    if hasMinMax {
+        minRaw = encodeStatRaw(&minVal, physType, spec.oid)
+        maxRaw = encodeStatRaw(&maxVal, physType, spec.oid)
+    }
+    let stats = ColStats{
+        hasMinMax: hasMinMax,
+        nullCount: nullCount,
+        minVal: minVal,
+        maxVal: maxVal,
+        minRaw: minRaw,
+        maxRaw: maxRaw
+    }
+    return Ok(EncodedChunk{hdr: hdr, payload: payload, stats: stats, usedCodec: usedCodec, uncompSize: len(uncomp)})
+}
+
+// ---- Decoding values from Parquet physical bytes
+
+fn decodeRawStatVal(raw: &[byte], info: &ColInfo): Result[Val, DbErr] {
+    let pt = info.physType
+    let oid = info.spec.oid
+    if pt == PT_BOOLEAN {
+        if len(raw) < 1 { return Err(badFmt("truncated boolean stat")) }
+        return Ok(Val.Bool(raw[0] != byte(0)))
+    }
+    if pt == PT_INT32 {
+        if len(raw) < 4 { return Err(badFmt("truncated INT32 stat")) }
+        let n = binary.readI32LE(raw, 0)
+        return decodeI32Val(n, info)
+    }
+    if pt == PT_INT64 {
+        if len(raw) < 8 { return Err(badFmt("truncated INT64 stat")) }
+        let n = binary.readI64LE(raw, 0)
+        return decodeI64Val(n, info)
+    }
+    if pt == PT_FLOAT {
+        if len(raw) < 4 { return Err(badFmt("truncated FLOAT stat")) }
+        return Ok(Val.Real(math.fromBits32Int(binary.readU32LE(raw, 0))))
+    }
+    if pt == PT_DOUBLE {
+        if len(raw) < 8 { return Err(badFmt("truncated DOUBLE stat")) }
+        return Ok(Val.Float(math.fromBits(binary.readI64LE(raw, 0))))
+    }
+    if pt == PT_FIXED_LEN_BYTE_ARRAY {
+        if info.logical.kind == LT_DECIMAL || info.convertedType == CT_DECIMAL {
+            let sc = if info.logical.kind == LT_DECIMAL { info.logical.decScale } else { info.scale }
+            return Ok(Val.Num(try bigEndianToDecimal(raw, sc)))
+        }
+        if info.logical.kind == LT_UUID && len(raw) == 16 {
+            return Ok(Val.Uuid(try formatUuidBytes(raw)))
+        }
+        return Ok(Val.Bytes(strFromBytes(raw)))
+    }
+    // BYTE_ARRAY
+    if oid == lexdb_sql.OID_BYTEA {
+        return Ok(Val.Bytes(strFromBytes(raw)))
+    }
+    if info.logical.kind == LT_DECIMAL || info.convertedType == CT_DECIMAL {
+        let sc = if info.logical.kind == LT_DECIMAL { info.logical.decScale } else { info.scale }
+        // Could be LexDB UTF8 decimal text or raw big-endian decimal bytes
+        let s = strFromBytes(raw)
+        if oid == lexdb_sql.OID_NUMERIC {
+            match Decimal.parse(&s) {
+                Ok(d) { return Ok(Val.Num(d)) }
+                Err(_) { return Ok(Val.Num(try bigEndianToDecimal(raw, sc))) }
+            }
+        }
+        return Ok(Val.Num(try bigEndianToDecimal(raw, sc)))
+    }
+    return decodeByteArrayVal(raw, info)
+}
+
+fn decodeI32Val(n: int, info: &ColInfo): Result[Val, DbErr] {
+    let oid = info.spec.oid
+    let lt = &info.logical
+    let ct = info.convertedType
+    if oid == lexdb_sql.OID_DATE || lt.kind == LT_DATE || ct == CT_DATE {
+        if n == I32_MAX { return Ok(Val.Date(lexdb_time.INF)) }
+        if n == I32_MIN { return Ok(Val.Date(lexdb_time.NINF)) }
+        return Ok(Val.Date(n - UNIX_DAYS))
+    }
+    if oid == lexdb_sql.OID_TIME || ct == CT_TIME_MILLIS || (lt.kind == LT_TIME && lt.timeUnit == TU_MILLIS) {
+        return Ok(Val.Time(n * 1000))
+    }
+    if lt.kind == LT_DECIMAL || ct == CT_DECIMAL {
+        let sc = if lt.kind == LT_DECIMAL { lt.decScale } else { info.scale }
+        return Ok(Val.Num(try i64ToDecimal(n, sc)))
+    }
+    if oid == lexdb_sql.OID_INT8 { return Ok(Val.Int(n)) }
+    if oid == lexdb_sql.OID_INT2 { return Ok(Val.Int(n)) }
+    return Ok(Val.Int(n))
+}
+
+fn decodeI64Val(n: int, info: &ColInfo): Result[Val, DbErr] {
+    let oid = info.spec.oid
+    let lt = &info.logical
+    let ct = info.convertedType
+    if oid == lexdb_sql.OID_TIME || lt.kind == LT_TIME || ct == CT_TIME_MICROS {
+        let us = if lt.timeUnit == TU_NANOS { n / 1000 } else if lt.timeUnit == TU_MILLIS { n * 1000 } else { n }
+        return Ok(Val.Time(us))
+    }
+    if oid == lexdb_sql.OID_TSTZ || (lt.kind == LT_TIMESTAMP && lt.isAdjustedToUTC) {
+        if n == I64_MAX { return Ok(Val.Tstz(lexdb_time.INF)) }
+        if n == I64_MIN { return Ok(Val.Tstz(lexdb_time.NINF)) }
+        let us = if lt.timeUnit == TU_NANOS { n / 1000 } else if lt.timeUnit == TU_MILLIS { n * 1000 } else { n }
+        return Ok(Val.Tstz(us - UNIX_US))
+    }
+    if oid == lexdb_sql.OID_TS || lt.kind == LT_TIMESTAMP || ct == CT_TIMESTAMP_MICROS || ct == CT_TIMESTAMP_MILLIS {
+        if n == I64_MAX { return Ok(Val.Ts(lexdb_time.INF)) }
+        if n == I64_MIN { return Ok(Val.Ts(lexdb_time.NINF)) }
+        let us = if lt.timeUnit == TU_NANOS { n / 1000 } else if lt.timeUnit == TU_MILLIS || ct == CT_TIMESTAMP_MILLIS { n * 1000 } else { n }
+        return Ok(Val.Ts(us - UNIX_US))
+    }
+    if lt.kind == LT_DECIMAL || ct == CT_DECIMAL {
+        let sc = if lt.kind == LT_DECIMAL { lt.decScale } else { info.scale }
+        return Ok(Val.Num(try i64ToDecimal(n, sc)))
+    }
+    return Ok(Val.Int(n))
+}
+
+fn decodeByteArrayVal(raw: &[byte], info: &ColInfo): Result[Val, DbErr] {
+    let oid = info.spec.oid
+    if oid == lexdb_sql.OID_BYTEA {
+        return Ok(Val.Bytes(strFromBytes(raw)))
+    }
+    if oid == lexdb_sql.OID_NUMERIC {
+        let s = strFromBytes(raw)
+        match Decimal.parse(&s) {
+            Ok(d) { return Ok(Val.Num(d)) }
+            Err(_) {
+                if info.logical.kind == LT_DECIMAL || info.convertedType == CT_DECIMAL {
+                    let sc = if info.logical.kind == LT_DECIMAL { info.logical.decScale } else { info.scale }
+                    return Ok(Val.Num(try bigEndianToDecimal(raw, sc)))
+                }
+                return Err(badFmt("invalid numeric value: " + s))
+            }
+        }
+    }
+    if oid == lexdb_sql.OID_UUID {
+        let s = strFromBytes(raw)
+        return Ok(Val.Uuid(try lexdb_ops.parseUuid(&s)))
+    }
+    if oid == lexdb_sql.OID_IVAL {
+        let s = strFromBytes(raw)
+        return Ok(Val.Ival(try lexdb_time.parseIval(&s)))
+    }
+    if oid == lexdb_sql.OID_JSON || oid == lexdb_sql.OID_JSONB {
+        return Ok(Val.Text(strFromBytes(raw)))
+    }
+    if oid == lexdb_sql.OID_BOOL {
+        let s = strFromBytes(raw)
+        match lexdb_ops.parseBool(&s) {
+            Some(b) { return Ok(Val.Bool(b)) }
+            None { return Err(badFmt("invalid bool value: " + s)) }
+        }
+    }
+    if oid == lexdb_sql.OID_INT2 || oid == lexdb_sql.OID_INT4 || oid == lexdb_sql.OID_INT8 || oid == lexdb_sql.OID_OID {
+        let s = strFromBytes(raw)
+        match strings.parseIntOpt(&s) {
+            Some(n) { return Ok(Val.Int(n)) }
+            None { return Err(badFmt("invalid int value: " + s)) }
+        }
+    }
+    if oid == lexdb_sql.OID_FLOAT4 {
+        let s = strFromBytes(raw)
+        return Ok(Val.Real(try lexdb_float.parse(&s, true)))
+    }
+    if oid == lexdb_sql.OID_FLOAT8 {
+        let s = strFromBytes(raw)
+        return Ok(Val.Float(try lexdb_float.parse(&s, false)))
+    }
+    if oid == lexdb_sql.OID_DATE {
+        let s = strFromBytes(raw)
+        return Ok(Val.Date(try lexdb_time.parseDate(&s, lexdb_time.utc())))
+    }
+    if oid == lexdb_sql.OID_TIME {
+        let s = strFromBytes(raw)
+        return Ok(Val.Time(try lexdb_time.parseTime(&s)))
+    }
+    if oid == lexdb_sql.OID_TS {
+        let s = strFromBytes(raw)
+        return Ok(Val.Ts(try lexdb_time.parseTs(&s, lexdb_time.utc())))
+    }
+    if oid == lexdb_sql.OID_TSTZ {
+        let s = strFromBytes(raw)
+        return Ok(Val.Tstz(try lexdb_time.parseTstz(&s, lexdb_time.utc())))
+    }
+    return Ok(Val.Text(strFromBytes(raw)))
+}
+
+type DecValsRes = record { vals: []Val; nextPos: int }
+
+fn decodePlainValues(src: &[byte], start: int, end: int, count: int, info: &ColInfo): Result[DecValsRes, DbErr] {
+    var out: []Val = []
+    if count <= 0 { return Ok(DecValsRes{vals: out, nextPos: start}) }
+    let pt = info.physType
+    var pos = start
+    if pt == PT_BOOLEAN {
+        let nBytes = (count + 7) / 8
+        if pos + nBytes > end { return Err(badFmt("truncated boolean PLAIN page")) }
+        for i in 0..count {
+            let bv = ((int(src[pos + (i >> 3)]) >> (i & 7)) & 1) != 0
+            append(mut &out, Val.Bool(bv))
+        }
+        return Ok(DecValsRes{vals: out, nextPos: pos + nBytes})
+    }
+    if pt == PT_INT32 {
+        if pos + count * 4 > end { return Err(badFmt("truncated INT32 PLAIN page")) }
+        for _ in 0..count {
+            let n = binary.readI32LE(src, pos)
+            pos += 4
+            append(mut &out, try decodeI32Val(n, info))
+        }
+        return Ok(DecValsRes{vals: out, nextPos: pos})
+    }
+    if pt == PT_INT64 {
+        if pos + count * 8 > end { return Err(badFmt("truncated INT64 PLAIN page")) }
+        for _ in 0..count {
+            let n = binary.readI64LE(src, pos)
+            pos += 8
+            append(mut &out, try decodeI64Val(n, info))
+        }
+        return Ok(DecValsRes{vals: out, nextPos: pos})
+    }
+    if pt == PT_FLOAT {
+        if pos + count * 4 > end { return Err(badFmt("truncated FLOAT PLAIN page")) }
+        for _ in 0..count {
+            let bits = binary.readU32LE(src, pos)
+            pos += 4
+            append(mut &out, Val.Real(math.fromBits32Int(bits)))
+        }
+        return Ok(DecValsRes{vals: out, nextPos: pos})
+    }
+    if pt == PT_DOUBLE {
+        if pos + count * 8 > end { return Err(badFmt("truncated DOUBLE PLAIN page")) }
+        for _ in 0..count {
+            let bits = binary.readI64LE(src, pos)
+            pos += 8
+            append(mut &out, Val.Float(math.fromBits(bits)))
+        }
+        return Ok(DecValsRes{vals: out, nextPos: pos})
+    }
+    if pt == PT_BYTE_ARRAY {
+        for _ in 0..count {
+            if pos + 4 > end { return Err(badFmt("truncated BYTE_ARRAY length")) }
+            let n = binary.readI32LE(src, pos)
+            pos += 4
+            if n < 0 || n > end - pos { return Err(badFmt("BYTE_ARRAY length out of bounds")) }
+            append(mut &out, try decodeByteArrayVal(&src[pos..pos + n], info))
+            pos += n
+        }
+        return Ok(DecValsRes{vals: out, nextPos: pos})
+    }
+    if pt == PT_FIXED_LEN_BYTE_ARRAY {
+        let fl = info.typeLength
+        if fl < 0 || pos + count * fl > end { return Err(badFmt("truncated FIXED_LEN_BYTE_ARRAY page")) }
+        for _ in 0..count {
+            let slice = &src[pos..pos + fl]
+            pos += fl
+            if info.logical.kind == LT_DECIMAL || info.convertedType == CT_DECIMAL {
+                let sc = if info.logical.kind == LT_DECIMAL { info.logical.decScale } else { info.scale }
+                append(mut &out, Val.Num(try bigEndianToDecimal(slice, sc)))
+            } else if info.logical.kind == LT_UUID && fl == 16 {
+                append(mut &out, Val.Uuid(try formatUuidBytes(slice)))
+            } else {
+                append(mut &out, Val.Bytes(strFromBytes(slice)))
+            }
+        }
+        return Ok(DecValsRes{vals: out, nextPos: pos})
+    }
+    return Err(badFmt("unsupported physical type: " + pt.toStr()))
+}
+
+fn decompressPage(src: &[byte], start: int, compSize: int, uncompSize: int, codec: int): Result[[]byte, DbErr] {
+    if uncompSize == 0 { return Ok([]) }
+    if codec == CODEC_UNCOMPRESSED {
+        if compSize != uncompSize { return Err(badFmt("uncompressed page size mismatch")) }
+        return Ok(cloneBytes(&src[start..start + compSize]))
+    }
+    if codec == CODEC_ZSTD {
+        match lexdb_zip.unpack(src, start, compSize, uncompSize) {
+            Some(buf) { return Ok(buf) }
+            None { return Err(badFmt("zstd decompression failed")) }
+        }
+    }
+    return Err(badFmt("unsupported compression codec: " + codecName(codec)))
+}
+
+fn decodeColumnChunkBytes(chunkBytes: &[byte], cc: &ColChunkRaw, info: &ColInfo, numRows: int): Result[[]Val, DbErr] {
+    var out: []Val = []
+    var dictVals: []Val = []
+    var hasDict = false
+    let maxDef = if info.repType == REP_OPTIONAL { 1 } else { 0 }
+    var pos = 0
+    let end = len(chunkBytes)
+
+    while len(out) < numRows && pos < end {
+        let phr = try readPageHeader(chunkBytes, pos)
+        let ph = &phr.hdr
+        pos = phr.nextPos
+        if ph.compSize > end - pos { return Err(badFmt("truncated page payload")) }
+
+        if ph.pageType == PAGE_DICTIONARY {
+            let page = try decompressPage(chunkBytes, pos, ph.compSize, ph.uncompSize, cc.codec)
+            let dvr = try decodePlainValues(&page, 0, len(page), ph.numValues, info)
+            dictVals = dvr.vals
+            hasDict = true
+            pos += ph.compSize
+        } else if ph.pageType == PAGE_DATA {
+            let page = try decompressPage(chunkBytes, pos, ph.compSize, ph.uncompSize, cc.codec)
+            pos += ph.compSize
+            var ppos = 0
+            let pend = len(page)
+            var defs: []int = []
+            if maxDef > 0 {
+                if ppos + 4 > pend { return Err(badFmt("truncated definition levels length")) }
+                let defLen = binary.readI32LE(&page, ppos)
+                ppos += 4
+                if defLen < 0 || defLen > pend - ppos { return Err(badFmt("definition levels length out of bounds")) }
+                let dr = try decodeRleHybrid(&page, ppos, ppos + defLen, 1, ph.numValues)
+                defs = dr.vals
+                ppos += defLen
+            }
+            var nonNull = ph.numValues
+            if maxDef > 0 {
+                nonNull = 0
+                for d in defs { if d == maxDef { nonNull += 1 } }
+            }
+            var vals: []Val = []
+            if ph.encoding == ENC_PLAIN {
+                let dvr = try decodePlainValues(&page, ppos, pend, nonNull, info)
+                vals = dvr.vals
+            } else if ph.encoding == ENC_RLE_DICT || ph.encoding == ENC_PLAIN_DICT {
+                if !hasDict { return Err(badFmt("dictionary-encoded page without dictionary page")) }
+                if nonNull > 0 {
+                    if ppos >= pend { return Err(badFmt("truncated dictionary bit width")) }
+                    let bw = int(page[ppos])
+                    ppos += 1
+                    let ir = try decodeRleHybrid(&page, ppos, pend, bw, nonNull)
+                    for idx in ir.vals {
+                        if idx < 0 || idx >= len(dictVals) { return Err(badFmt("dictionary index out of bounds")) }
+                        append(mut &vals, dictVals[idx].clone())
+                    }
+                }
+            } else {
+                return Err(badFmt("unsupported page encoding: " + ph.encoding.toStr()))
+            }
+            var vi = 0
+            for i in 0..ph.numValues {
+                if len(out) >= numRows { break }
+                if maxDef > 0 && defs[i] < maxDef {
+                    append(mut &out, Val.Null)
+                } else {
+                    append(mut &out, vals[vi].clone())
+                    vi += 1
+                }
+            }
+        } else if ph.pageType == PAGE_DATA_V2 {
+            let levelsLen = ph.repBytesLen + ph.defBytesLen
+            if ph.repBytesLen < 0 || ph.defBytesLen < 0 || levelsLen > ph.compSize || levelsLen > ph.uncompSize {
+                return Err(badFmt("invalid DATA_PAGE_V2 level byte lengths"))
+            }
+            let defStart = pos + ph.repBytesLen
+            let defEnd = defStart + ph.defBytesLen
+            var defs: []int = []
+            if maxDef > 0 {
+                let dr = try decodeRleHybrid(chunkBytes, defStart, defEnd, 1, ph.numValues)
+                defs = dr.vals
+            }
+            let dataCompStart = pos + levelsLen
+            let dataCompLen = ph.compSize - levelsLen
+            let dataUncompLen = ph.uncompSize - levelsLen
+            let pageCodec = if ph.isCompressed { cc.codec } else { CODEC_UNCOMPRESSED }
+            let dataPage = try decompressPage(chunkBytes, dataCompStart, dataCompLen, dataUncompLen, pageCodec)
+            pos += ph.compSize
+            var nonNull = ph.numValues
+            if maxDef > 0 {
+                nonNull = 0
+                for d in defs { if d == maxDef { nonNull += 1 } }
+            }
+            var vals: []Val = []
+            if ph.encoding == ENC_PLAIN {
+                let dvr = try decodePlainValues(&dataPage, 0, len(dataPage), nonNull, info)
+                vals = dvr.vals
+            } else if ph.encoding == ENC_RLE_DICT || ph.encoding == ENC_PLAIN_DICT {
+                if !hasDict { return Err(badFmt("dictionary-encoded V2 page without dictionary page")) }
+                if nonNull > 0 {
+                    if len(dataPage) == 0 { return Err(badFmt("truncated V2 dictionary bit width")) }
+                    let bw = int(dataPage[0])
+                    let ir = try decodeRleHybrid(&dataPage, 1, len(dataPage), bw, nonNull)
+                    for idx in ir.vals {
+                        if idx < 0 || idx >= len(dictVals) { return Err(badFmt("dictionary index out of bounds")) }
+                        append(mut &vals, dictVals[idx].clone())
+                    }
+                }
+            } else {
+                return Err(badFmt("unsupported DATA_PAGE_V2 encoding: " + ph.encoding.toStr()))
+            }
+            var vi = 0
+            for i in 0..ph.numValues {
+                if len(out) >= numRows { break }
+                if maxDef > 0 && defs[i] < maxDef {
+                    append(mut &out, Val.Null)
+                } else {
+                    append(mut &out, vals[vi].clone())
+                    vi += 1
+                }
+            }
+        } else if ph.pageType == PAGE_INDEX {
+            pos += ph.compSize
+        } else {
+            return Err(badFmt("unsupported page type: " + ph.pageType.toStr()))
+        }
+    }
+    if len(out) != numRows {
+        return Err(badFmt("column " + info.spec.name + " decoded " + len(out).toStr() + " rows, expected " + numRows.toStr()))
+    }
+    return Ok(out)
+}
+
+// ---- Parse FileMetaData into public FileMeta + internal ColInfos
+
+type LexdbColMeta = record { name: str; oid: int; prec: int; scale: int }
+
+type LexSchemaRes = record { found: bool; cols: []LexdbColMeta }
+
+fn parseLexdbSchemaKv(kv: &[]KeyVal): LexSchemaRes {
+    for e in kv {
+        if e.key != "lexdb:schema" { continue }
+        match json.parse(&e.val) {
+            Ok(j) {
+                if !j.isArray() { return LexSchemaRes{found: false, cols: []} }
+                var out: []LexdbColMeta = []
+                for item in j.items() {
+                    let nm = item.field("name").asStr().unwrapOr("")
+                    let oid = item.field("oid").asInt().unwrapOr(lexdb_sql.OID_TEXT)
+                    let prec = item.field("prec").asInt().unwrapOr(0)
+                    let sc = item.field("scale").asInt().unwrapOr(0)
+                    append(mut &out, LexdbColMeta{name: nm, oid: oid, prec: prec, scale: sc})
+                }
+                return LexSchemaRes{found: true, cols: out}
+            }
+            Err(_) { return LexSchemaRes{found: false, cols: []} }
+        }
+    }
+    return LexSchemaRes{found: false, cols: []}
+}
+
+fn buildParsedMeta(fm: FileMetaRaw, footerLen: int): Result[ParsedMeta, DbErr] {
+    let lexRes = parseLexdbSchemaKv(&fm.kv)
+    let hasLex = lexRes.found
+    let lexCols = &lexRes.cols
+    var colInfos: []ColInfo = []
+    var specs: []ColSpec = []
+    // Flat schema leaves (skip root element 0)
+    for i in 1..len(fm.schema) {
+        let se = &fm.schema[i]
+        if se.hasChildren && se.numChildren > 0 && !se.hasType { continue }
+        let idx = len(colInfos)
+        let nullable = if se.hasRep { se.repType != REP_REQUIRED } else { true }
+        var oid = inferOid(se)
+        var prec = if se.logical.kind == LT_DECIMAL { se.logical.decPrec } else { se.precision }
+        var scale = if se.logical.kind == LT_DECIMAL { se.logical.decScale } else { se.scale }
+        if hasLex && idx < len(lexCols) && lexCols[idx].name == se.name {
+            oid = lexCols[idx].oid
+            prec = lexCols[idx].prec
+            scale = lexCols[idx].scale
+        }
+        let spec = ColSpec{name: se.name.clone(), oid: oid, prec: prec, scale: scale, nullable: nullable}
+        let ci = ColInfo{
+            spec: spec.clone(),
+            physType: se.physType,
+            typeLength: se.typeLength,
+            repType: if se.hasRep { se.repType } else { REP_OPTIONAL },
+            convertedType: se.convertedType,
+            logical: se.logical,
+            scale: scale,
+            precision: prec
+        }
+        append(mut &specs, spec)
+        append(mut &colInfos, ci)
+    }
+
+    var rgMetas: []RowGroupMeta = []
+    for rg in fm.rowGroups {
+        var cms: []ColMeta = []
+        for ci in 0..len(rg.cols) {
+            let cc = &rg.cols[ci]
+            var st = emptyStats()
+            st.nullCount = if cc.stats.hasNullCount { cc.stats.nullCount } else { 0 }
+            if ci < len(colInfos) {
+                let info = &colInfos[ci]
+                var minBytes: []byte = []
+                var maxBytes: []byte = []
+                let haveMin = cc.stats.hasMinValue || cc.stats.hasMin
+                let haveMax = cc.stats.hasMaxValue || cc.stats.hasMax
+                if cc.stats.hasMinValue { minBytes = cloneBytes(&cc.stats.minValue) }
+                else if cc.stats.hasMin { minBytes = cloneBytes(&cc.stats.minOld) }
+                if cc.stats.hasMaxValue { maxBytes = cloneBytes(&cc.stats.maxValue) }
+                else if cc.stats.hasMax { maxBytes = cloneBytes(&cc.stats.maxOld) }
+                if haveMin && haveMax {
+                    match decodeRawStatVal(&minBytes, info) {
+                        Ok(minV) {
+                            match decodeRawStatVal(&maxBytes, info) {
+                                Ok(maxV) {
+                                    st.hasMinMax = true
+                                    st.minVal = minV
+                                    st.maxVal = maxV
+                                    st.minRaw = minBytes
+                                    st.maxRaw = maxBytes
+                                }
+                                Err(_) {}
+                            }
+                        }
+                        Err(_) {}
+                    }
+                }
+            }
+            let name = if ci < len(colInfos) { colInfos[ci].spec.name.clone() } else if len(cc.pathInSchema) > 0 { cc.pathInSchema[0].clone() } else { "" }
+            append(mut &cms, ColMeta{
+                name: name,
+                physType: cc.physType,
+                codec: cc.codec,
+                numValues: cc.numValues,
+                totalUncompressed: cc.totalUncompressed,
+                totalCompressed: cc.totalCompressed,
+                dataPageOffset: cc.dataPageOffset,
+                dictPageOffset: cc.dictPageOffset,
+                hasDictPage: cc.hasDictPage,
+                stats: st
+            })
+        }
+        append(mut &rgMetas, RowGroupMeta{numRows: rg.numRows, totalByteSize: rg.totalByteSize, cols: cms})
+    }
+
+    let meta = FileMeta{
+        numRows: fm.numRows,
+        cols: specs,
+        rowGroups: rgMetas,
+        createdBy: fm.createdBy.clone(),
+        hasLexdbSchema: hasLex
+    }
+    return Ok(ParsedMeta{meta: meta, colInfos: colInfos, rawRgs: fm.rowGroups.clone(), footerLen: footerLen})
+}
+
+fn checkMagic(bs: &[byte], at: int): bool {
+    if at < 0 || at + 4 > len(bs) { return false }
+    return bs[at] == 'P' && bs[at + 1] == 'A' && bs[at + 2] == 'R' && bs[at + 3] == '1'
+}
+
+fn parseMetaBytesInternal(data: &[byte]): Result[ParsedMeta, DbErr] {
+    let n = len(data)
+    if n < 12 { return Err(badFmt("file too small to be Parquet (" + n.toStr() + " bytes)")) }
+    if !checkMagic(data, 0) { return Err(badFmt("missing leading PAR1 magic")) }
+    if !checkMagic(data, n - 4) { return Err(badFmt("missing trailing PAR1 magic")) }
+    let footerLen = binary.readI32LE(data, n - 8)
+    if footerLen < 0 || footerLen > n - 12 { return Err(badFmt("invalid footer length: " + footerLen.toStr())) }
+    let fm = try readFileMetaRaw(&data[n - 8 - footerLen..n - 8])
+    return buildParsedMeta(fm, footerLen)
+}
+
+// ---- Low-level file I/O helpers (using fs.pread / fs.pwrite)
+
+const IO_CHUNK = 1048576
+
+fn preadAll(fd: i32, off: int, n: int): Result[[]byte, DbErr] {
+    if n < 0 { return Err(badFmt("negative read length")) }
+    if n == 0 { return Ok([]) }
+    let bufSz = min(n, IO_CHUNK)
+    let p = pqMalloc(bufSz)
+    if isNull(p) { return Err(lexdb_base.ioErr("malloc", 12)) }
+    var out = array(n, byte(0))
+    var got = 0
+    while got < n {
+        let want = min(bufSz, n - got)
+        let r = fs.pread(int(fd), p, want, off + got)
+        if r < 0 {
+            pqFree(p)
+            return Err(lexdb_base.ioErr("pread", -r))
+        }
+        if r == 0 {
+            pqFree(p)
+            return Err(badFmt("unexpected EOF reading Parquet file"))
+        }
+        pqCopyOut(mut &out[got..got + r], p, 0, r)
+        got += r
+    }
+    pqFree(p)
+    return Ok(out)
+}
+
+fn pwriteAll(fd: i32, off: int, bs: &[byte]): Result[Unit, DbErr] {
+    let n = len(bs)
+    if n == 0 { return Ok(Unit{}) }
+    let bufSz = min(n, IO_CHUNK)
+    let p = pqMalloc(bufSz)
+    if isNull(p) { return Err(lexdb_base.ioErr("malloc", 12)) }
+    var put = 0
+    while put < n {
+        let step = min(bufSz, n - put)
+        pqCopyIn(p, 0, &bs[put..put + step], step)
+        let r = fs.pwrite(int(fd), p, step, off + put)
+        if r < 0 {
+            pqFree(p)
+            return Err(lexdb_base.ioErr("pwrite", -r))
+        }
+        if r == 0 {
+            pqFree(p)
+            return Err(lexdb_base.ioErr("pwrite", 5))
+        }
+        put += r
+    }
+    pqFree(p)
+    return Ok(Unit{})
+}
+
+type MetaFileRes = record { pm: ParsedMeta; size: int }
+
+fn parseMetaFileInternal(fd: i32): Result[MetaFileRes, DbErr] {
+    let size = pqLseek(fd, 0, SEEK_END)
+    if size < 0 { return Err(lexdb_base.ioErr("lseek", pqErrno())) }
+    if size < 12 { return Err(badFmt("file too small to be Parquet (" + size.toStr() + " bytes)")) }
+    let head = try preadAll(fd, 0, 4)
+    if !checkMagic(&head, 0) { return Err(badFmt("missing leading PAR1 magic")) }
+    let tail = try preadAll(fd, size - 8, 8)
+    if !checkMagic(&tail, 4) { return Err(badFmt("missing trailing PAR1 magic")) }
+    let footerLen = binary.readI32LE(&tail, 0)
+    if footerLen < 0 || footerLen > size - 12 { return Err(badFmt("invalid footer length: " + footerLen.toStr())) }
+    let footer = try preadAll(fd, size - 8 - footerLen, footerLen)
+    let fm = try readFileMetaRaw(&footer)
+    let pm = try buildParsedMeta(fm, footerLen)
+    return Ok(MetaFileRes{pm: pm, size: size})
+}
+
+// ---- Public Streaming Writer
+
+pub type Writer = record {
+    cols: []ColSpec
+    physTypes: []int
+    codec: int
+    rowGroupRows: int
+    zone: lexdb_time.Zone
+    bufs: [][]Val
+    bufferedRows: int
+    headerWritten: bool
+    offset: int
+    rowGroups: []WrittenRg
+    totalRows: int
+}
+
+pub fn newWriter(cols: &[]ColSpec, codec: int, rowGroupRows: int, zone: &lexdb_time.Zone): Writer {
+    var pts: []int = []
+    var bufs: [][]Val = []
+    for c in cols {
+        append(mut &pts, oidToParquet(c.oid).physType)
+        append(mut &bufs, [])
+    }
+    let rgRows = if rowGroupRows > 0 { rowGroupRows } else { DEFAULT_ROW_GROUP_ROWS }
+    return Writer{
+        cols: cols.clone(),
+        physTypes: pts,
+        codec: codec,
+        rowGroupRows: rgRows,
+        zone: zone.clone(),
+        bufs: bufs,
+        bufferedRows: 0,
+        headerWritten: false,
+        offset: 0,
+        rowGroups: [],
+        totalRows: 0
+    }
+}
+
+fn magicBytes(): []byte { return strToBytes("PAR1") }
+
+fn (w: mut &Writer) ensureHeader(emit: &fn(&[]byte): Result[Unit, DbErr]): Result[Unit, DbErr] {
+    if !w.headerWritten {
+        let m = magicBytes()
+        try emit(&m)
+        w.headerWritten = true
+        w.offset = 4
+    }
+    return Ok(Unit{})
+}
+
+fn (w: mut &Writer) flushRowGroup(emit: &fn(&[]byte): Result[Unit, DbErr]): Result[Unit, DbErr] {
+    if w.bufferedRows == 0 { return Ok(Unit{}) }
+    try w.ensureHeader(emit)
+    let rgOffset = w.offset
+    var chunks: []WrittenChunk = []
+    var totalUncomp = 0
+    var totalComp = 0
+    for ci in 0..len(w.cols) {
+        let ec = try encodeColumnChunk(&w.cols[ci], &w.bufs[ci], w.physTypes[ci], w.codec)
+        let chunkOff = w.offset
+        try emit(&ec.hdr)
+        try emit(&ec.payload)
+        let chunkComp = len(ec.hdr) + len(ec.payload)
+        let exactUncomp = len(ec.hdr) + ec.uncompSize
+        w.offset += chunkComp
+        totalUncomp += exactUncomp
+        totalComp += chunkComp
+        append(mut &chunks, WrittenChunk{
+            name: w.cols[ci].name.clone(),
+            physType: w.physTypes[ci],
+            codec: ec.usedCodec,
+            numValues: w.bufferedRows,
+            totalUncompressed: exactUncomp,
+            totalCompressed: chunkComp,
+            dataPageOffset: chunkOff,
+            stats: ec.stats.clone()
+        })
+        w.bufs[ci] = []
+    }
+    append(mut &w.rowGroups, WrittenRg{
+        chunks: chunks,
+        totalByteSize: totalUncomp,
+        totalCompressed: totalComp,
+        numRows: w.bufferedRows,
+        fileOffset: rgOffset
+    })
+    w.totalRows += w.bufferedRows
+    w.bufferedRows = 0
+    return Ok(Unit{})
+}
+
+pub fn (w: mut &Writer) addRow(row: &[]Val, emit: &fn(&[]byte): Result[Unit, DbErr]): Result[Unit, DbErr] {
+    try w.ensureHeader(emit)
+    for ci in 0..len(w.cols) {
+        let v = if ci < len(row) { row[ci].clone() } else { Val.Null }
+        append(mut &w.bufs[ci], v)
+    }
+    w.bufferedRows += 1
+    if w.bufferedRows >= w.rowGroupRows {
+        try w.flushRowGroup(emit)
+    }
+    return Ok(Unit{})
+}
+
+pub fn (w: mut &Writer) finish(emit: &fn(&[]byte): Result[Unit, DbErr]): Result[Unit, DbErr] {
+    try w.ensureHeader(emit)
+    if w.bufferedRows > 0 {
+        try w.flushRowGroup(emit)
+    }
+    let footer = encodeFileMeta(&w.cols, &w.rowGroups, w.totalRows)
+    try emit(&footer)
+    var tail: []byte = []
+    binary.appendU32LE(mut &tail, len(footer))
+    appendRawStr(mut &tail, "PAR1")
+    try emit(&tail)
+    w.offset += len(footer) + len(tail)
+    return Ok(Unit{})
+}
+
+pub fn writeBytes(cols: &[]ColSpec, rows: &[][]Val, codec: int, rowGroupRows: int, zone: &lexdb_time.Zone): Result[[]byte, DbErr] {
+    var out: []byte = []
+    var w = newWriter(cols, codec, rowGroupRows, zone)
+    {
+        let emit = fn(chunk: &[]byte): Result[Unit, DbErr] {
+            appendBytes(mut &out, chunk)
+            return Ok(Unit{})
+        }
+        for r in rows {
+            try w.addRow(r, emit)
+        }
+        try w.finish(emit)
+    }
+    return Ok(out)
+}
+
+pub fn writeFile(path: &str, cols: &[]ColSpec, rows: &[][]Val, codec: int, rowGroupRows: int, zone: &lexdb_time.Zone): Result[Unit, DbErr] {
+    let fd = pqOpen(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, FILE_MODE)
+    if fd < 0 { return Err(lexdb_base.ioErr("open", pqErrno())) }
+    var off = 0
+    var w = newWriter(cols, codec, rowGroupRows, zone)
+    let emit = fn(chunk: &[]byte): Result[Unit, DbErr] {
+        try pwriteAll(fd, off, chunk)
+        off += len(chunk)
+        return Ok(Unit{})
+    }
+    var writeErr: Option[DbErr] = None
+    for r in rows {
+        match w.addRow(r, emit) {
+            Ok(_) {}
+            Err(e) { writeErr = Some(e); break }
+        }
+    }
+    if writeErr.isNone() {
+        match w.finish(emit) {
+            Ok(_) {}
+            Err(e) { writeErr = Some(e) }
+        }
+    }
+    if writeErr.isNone() {
+        let sr = fs.fdatasync(int(fd))
+        if sr < 0 { writeErr = Some(lexdb_base.ioErr("fdatasync", -sr)) }
+    }
+    let _c = pqClose(fd)
+    match writeErr {
+        Some(e) { return Err(e) }
+        None { return Ok(Unit{}) }
+    }
+}
+
+// ---- Public Reader & Pruning API
+
+pub fn readMetaBytes(data: &[byte]): Result[FileMeta, DbErr] {
+    let pm = try parseMetaBytesInternal(data)
+    return Ok(pm.meta)
+}
+
+pub fn readMetaFile(path: &str): Result[FileMeta, DbErr] {
+    let fd = pqOpen(path, O_RDONLY | O_CLOEXEC, 0)
+    if fd < 0 { return Err(lexdb_base.ioErr("open", pqErrno())) }
+    let res = parseMetaFileInternal(fd)
+    let _c = pqClose(fd)
+    match res {
+        Ok(mfr) { return Ok(mfr.pm.meta.clone()) }
+        Err(e) { return Err(e) }
+    }
+}
+
+pub fn rgMayMatch(meta: &FileMeta, rgIdx: int, bounds: &[]RgBound): bool {
+    if rgIdx < 0 || rgIdx >= len(meta.rowGroups) { return true }
+    let rg = &meta.rowGroups[rgIdx]
+    for b in bounds {
+        if b.colIdx < 0 || b.colIdx >= len(rg.cols) { continue }
+        let st = &rg.cols[b.colIdx].stats
+        if b.op == "IS NULL" {
+            if st.nullCount == 0 { return false }
+            continue
+        }
+        if b.op == "IS NOT NULL" {
+            if st.nullCount >= rg.numRows { return false }
+            continue
+        }
+        if lexdb_ops.isNull(&b.val) { return false }
+        if isNanVal(&b.val) { continue }
+        if st.nullCount >= rg.numRows { return false }
+        if !st.hasMinMax { continue }
+        let cMin = match lexdb_ops.compare(&b.val, &st.minVal) { Ok(c) { c } Err(_) { continue } }
+        let cMax = match lexdb_ops.compare(&b.val, &st.maxVal) { Ok(c) { c } Err(_) { continue } }
+        if b.op == "=" {
+            if cMin < 0 || cMax > 0 { return false }
+        } else if b.op == ">" {
+            // match requires max > val  <=>  val < max  <=>  cMax < 0
+            if cMax >= 0 { return false }
+        } else if b.op == ">=" {
+            // match requires max >= val  <=>  val <= max  <=>  cMax <= 0
+            if cMax > 0 { return false }
+        } else if b.op == "<" {
+            // match requires min < val  <=>  val > min  <=>  cMin > 0
+            if cMin <= 0 { return false }
+        } else if b.op == "<=" {
+            // match requires min <= val  <=>  val >= min  <=>  cMin >= 0
+            if cMin < 0 { return false }
+        } else if b.op == "!=" || b.op == "<>" {
+            if st.nullCount == 0 && cMin == 0 && cMax == 0 { return false }
+        }
+    }
+    return true
+}
+
+type RangeRes = record { start: int; size: int }
+
+fn colChunkRange(cc: &ColChunkRaw, fileSize: int): Result[RangeRes, DbErr] {
+    let start = if cc.hasDictPage && cc.dictPageOffset >= 0 { cc.dictPageOffset } else { cc.dataPageOffset }
+    let sz = cc.totalCompressed
+    if start < 0 || sz < 0 || start + sz > fileSize {
+        return Err(badFmt("column chunk range out of bounds"))
+    }
+    return Ok(RangeRes{start: start, size: sz})
+}
+
+fn colWanted(colMask: &[]bool, ci: int): bool {
+    if len(colMask) == 0 { return true }
+    if ci >= len(colMask) { return false }
+    return colMask[ci]
+}
+
+fn emitRgRows(colsData: &[][]Val, ncols: int, numRows: int, stats: mut &ScanStats, onRow: &fn(&[]Val): Result[bool, DbErr]): Result[bool, DbErr] {
+    for r in 0..numRows {
+        var row: []Val = withCapacity(ncols)
+        for ci in 0..ncols {
+            if len(colsData[ci]) > 0 {
+                append(mut &row, colsData[ci][r].clone())
+            } else {
+                append(mut &row, Val.Null)
+            }
+        }
+        stats.rowsRead += 1
+        let keepGoing = try onRow(&row)
+        if !keepGoing { return Ok(false) }
+    }
+    return Ok(true)
+}
+
+pub fn scanBytes(data: &[byte], colMask: &[]bool, bounds: &[]RgBound, zone: &lexdb_time.Zone, onRow: &fn(&[]Val): Result[bool, DbErr]): Result[ScanStats, DbErr] {
+    let _z = zone
+    let pm = try parseMetaBytesInternal(data)
+    let ncols = len(pm.colInfos)
+    var stats = ScanStats{rowGroupsTotal: len(pm.rawRgs), rowGroupsRead: 0, rowGroupsSkipped: 0, rowsRead: 0}
+    let fsize = len(data)
+    for rgIdx in 0..len(pm.rawRgs) {
+        if !rgMayMatch(&pm.meta, rgIdx, bounds) {
+            stats.rowGroupsSkipped += 1
+            continue
+        }
+        stats.rowGroupsRead += 1
+        let rg = &pm.rawRgs[rgIdx]
+        var colsData: [][]Val = []
+        for ci in 0..ncols {
+            if !colWanted(colMask, ci) || ci >= len(rg.cols) {
+                append(mut &colsData, [])
+                continue
+            }
+            let cc = &rg.cols[ci]
+            let rr = try colChunkRange(cc, fsize)
+            let vals = try decodeColumnChunkBytes(&data[rr.start..rr.start + rr.size], cc, &pm.colInfos[ci], rg.numRows)
+            append(mut &colsData, vals)
+        }
+        let cont = try emitRgRows(&colsData, ncols, rg.numRows, mut &stats, onRow)
+        if !cont { break }
+    }
+    return Ok(stats)
+}
+
+pub fn scanFile(path: &str, colMask: &[]bool, bounds: &[]RgBound, zone: &lexdb_time.Zone, onRow: &fn(&[]Val): Result[bool, DbErr]): Result[ScanStats, DbErr] {
+    let _z = zone
+    let fd = pqOpen(path, O_RDONLY | O_CLOEXEC, 0)
+    if fd < 0 { return Err(lexdb_base.ioErr("open", pqErrno())) }
+    var res: Result[ScanStats, DbErr] = Err(badFmt("uninitialized"))
+    match parseMetaFileInternal(fd) {
+        Err(e) { res = Err(e) }
+        Ok(mfr) {
+            let pm = &mfr.pm
+            let fsize = mfr.size
+            let ncols = len(pm.colInfos)
+            var stats = ScanStats{rowGroupsTotal: len(pm.rawRgs), rowGroupsRead: 0, rowGroupsSkipped: 0, rowsRead: 0}
+            var scanErr: Option[DbErr] = None
+            var stopped = false
+            for rgIdx in 0..len(pm.rawRgs) {
+                if !rgMayMatch(&pm.meta, rgIdx, bounds) {
+                    stats.rowGroupsSkipped += 1
+                    continue
+                }
+                stats.rowGroupsRead += 1
+                let rg = &pm.rawRgs[rgIdx]
+                var colsData: [][]Val = []
+                for ci in 0..ncols {
+                    if !colWanted(colMask, ci) || ci >= len(rg.cols) {
+                        append(mut &colsData, [])
+                        continue
+                    }
+                    let cc = &rg.cols[ci]
+                    match colChunkRange(cc, fsize) {
+                        Err(e) { scanErr = Some(e); break }
+                        Ok(rr) {
+                            match preadAll(fd, rr.start, rr.size) {
+                                Err(e) { scanErr = Some(e); break }
+                                Ok(chunk) {
+                                    match decodeColumnChunkBytes(&chunk, cc, &pm.colInfos[ci], rg.numRows) {
+                                        Err(e) { scanErr = Some(e); break }
+                                        Ok(vals) { append(mut &colsData, vals) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if scanErr.isSome() { break }
+                match emitRgRows(&colsData, ncols, rg.numRows, mut &stats, onRow) {
+                    Err(e) { scanErr = Some(e); break }
+                    Ok(cont) { if !cont { stopped = true; break } }
+                }
+            }
+            let _s = stopped
+            match scanErr {
+                Some(e) { res = Err(e) }
+                None { res = Ok(stats) }
+            }
+        }
+    }
+    let _c = pqClose(fd)
+    return res
+}

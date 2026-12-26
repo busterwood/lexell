@@ -22,7 +22,10 @@ import "collections"
 import "time"
 import "task"
 import "os"
+import "fs"
 import "./lexdb_base"
+import "./lexdb_archive"
+import "./lexdb_parquet"
 import "./lexdb_dbs"
 import "./lexdb_time"
 import "./lexdb_float"
@@ -280,6 +283,21 @@ fn srfCols(name: &str, ordin: bool, args: &[]OutCol): Result[[]OutCol, DbErr] {
     if strings.startsWith(name, &("#" + MV_OQC_REL)) { return Ok(mvOqcOutCols(name)) }
     if strings.startsWith(name, &("#" + lexdb_trigger.TRG_REL)) { return Ok(trgRelOutCols(name)) }
     if strings.startsWith(name, lexdb_graph.PGQ_SHORTEST_PRE) { return Ok(pgqShortestOutCols(name)) }
+    if name == "#parquet_metadata" {
+        if len(args) != 1 { return Err(noFn("parquet_metadata requires exactly 1 file path argument")) }
+        pushCol(mut &out, "row_group", lexdb_sql.OID_INT4)
+        pushCol(mut &out, "column_name", lexdb_sql.OID_TEXT)
+        pushCol(mut &out, "physical_type", lexdb_sql.OID_TEXT)
+        pushCol(mut &out, "codec", lexdb_sql.OID_TEXT)
+        pushCol(mut &out, "num_values", lexdb_sql.OID_INT8)
+        pushCol(mut &out, "null_count", lexdb_sql.OID_INT8)
+        pushCol(mut &out, "compressed_bytes", lexdb_sql.OID_INT8)
+        pushCol(mut &out, "uncompressed_bytes", lexdb_sql.OID_INT8)
+        pushCol(mut &out, "min_value", lexdb_sql.OID_TEXT)
+        pushCol(mut &out, "max_value", lexdb_sql.OID_TEXT)
+        pushOrd(mut &out, ordin)
+        return Ok(out)
+    }
     if strings.startsWith(&name, "#") {
         let isTsql = strings.endsWith(&name, lexdb_sql.TSQL_IS)
         for c in lexdb_pgcat.relCols(&lexdb_sql.catRelName(name)) {
@@ -372,11 +390,166 @@ fn srfSeriesOid(args: &[]OutCol): Result[int, DbErr] {
     return Ok(oid)
 }
 
+// Diagnostic counters for read_parquet column pruning and row-group pruning.
+var PQ_RGS_READ: int = 0
+var PQ_RGS_SKIPPED: int = 0
+var PQ_COLS_READ: int = 0
+var PQ_COLS_PRUNED: int = 0
+
+pub fn parquetStats(): []int {
+    return [PQ_RGS_READ, PQ_RGS_SKIPPED, PQ_COLS_READ, PQ_COLS_PRUNED]
+}
+
+pub fn resetParquetStats() {
+    PQ_RGS_READ = 0
+    PQ_RGS_SKIPPED = 0
+    PQ_COLS_READ = 0
+    PQ_COLS_PRUNED = 0
+}
+
+fn pqFileArg(v: &Val, who: &str): Result[str, DbErr] {
+    if lexdb_ops.isNull(v) || lexdb_ops.kindOf(v) != lexdb_sql.K_TEXT {
+        return Err(badVal(&(who + " file path must be non-null text")))
+    }
+    return Ok(lexdb_sql.text(v))
+}
+
+fn srfReadParquet(txn: &lexdb_store.Txn, sel: &Sel, args: &[]Val, cap: int, rs: mut &Run): Result[[][]Val, DbErr] {
+    if len(args) < 1 { return Err(noFn("read_parquet requires at least 1 file path argument")) }
+    let ncols = len(sel.outs) - (if sel.ordin { 1 } else { 0 })
+    let room = rs.bud.room()
+    let mh = rs.bud.maxHeld
+    let zone = txn.sql.zone.clone()
+    var rows: [][]Val = []
+    var ord = 0
+    var bytes = 0
+    for a in args {
+        if cap >= 0 && len(rows) >= cap { break }
+        let rel = try pqFileArg(&a, "read_parquet")
+        let path = try lexdb_archive.resolvePath(&rel, false)
+        let meta = try lexdb_parquet.readMetaFile(&path)
+        let fcols = len(meta.cols)
+        var outToFile: []int = array(ncols, -1)
+        var fileMask: []bool = array(fcols, false)
+        for oi in 0..ncols {
+            let want = strings.toLowerAscii(&sel.outs[oi].name)
+            var found = -1
+            for fi in 0..fcols {
+                if strings.toLowerAscii(&meta.cols[fi].name) == want { found = fi; break }
+            }
+            outToFile[oi] = found
+            if found >= 0 && (len(sel.pqCols) == 0 || (oi < len(sel.pqCols) && sel.pqCols[oi])) {
+                fileMask[found] = true
+            }
+        }
+        var fileBounds: []lexdb_parquet.RgBound = []
+        var skipFile = false
+        for b in sel.pqBounds {
+            let fi = if b.col >= 0 && b.col < ncols { outToFile[b.col] } else { -1 }
+            if fi < 0 {
+                if b.op == "IS NULL" { continue }
+                skipFile = true
+                break
+            }
+            var bv = b.val.clone()
+            if !lexdb_ops.isNull(&bv) && meta.cols[fi].oid != sel.outs[b.col].oid {
+                match pqCoerceBound(bv, meta.cols[fi].oid, &zone) {
+                    Some(cv) { bv = cv }
+                    None { continue }
+                }
+            }
+            append(mut &fileBounds, lexdb_parquet.RgBound{colIdx: fi, op: b.op.clone(), val: bv})
+        }
+        for m in fileMask {
+            if m { PQ_COLS_READ += 1 } else { PQ_COLS_PRUNED += 1 }
+        }
+        if skipFile {
+            PQ_RGS_SKIPPED += len(meta.rowGroups)
+            continue
+        }
+        let scanStats = try lexdb_parquet.scanFile(&path, &fileMask, &fileBounds, &zone, fn(rawRow: &[]Val): Result[bool, DbErr] {
+            var outRow: []Val = withCapacity(len(sel.outs))
+            for oi in 0..ncols {
+                let fi = outToFile[oi]
+                if fi < 0 || fi >= len(rawRow) || !fileMask[fi] {
+                    append(mut &outRow, Val.Null)
+                } else {
+                    let v = rawRow[fi].clone()
+                    if meta.cols[fi].oid != sel.outs[oi].oid && !lexdb_ops.isNull(&v) {
+                        let ty = lexdb_sql.oidType(sel.outs[oi].oid)
+                        append(mut &outRow, try lexdb_ops.coerceZ(v, &ty, &zone))
+                    } else {
+                        append(mut &outRow, v)
+                    }
+                }
+            }
+            if sel.ordin {
+                ord += 1
+                append(mut &outRow, Val.Int(ord))
+            }
+            bytes += lexdb_pipe.rowBytes(&outRow)
+            if room >= 0 && bytes > room { return Err(lexdb_pipe.memErr(mh)) }
+            try rs.bud.tick()
+            append(mut &rows, outRow)
+            if cap >= 0 && len(rows) >= cap { return Ok(false) }
+            return Ok(true)
+        })
+        PQ_RGS_READ += scanStats.rowGroupsRead
+        PQ_RGS_SKIPPED += scanStats.rowGroupsSkipped
+    }
+    return Ok(rows)
+}
+
+fn srfParquetMetadata(sel: &Sel, args: &[]Val, cap: int, rs: mut &Run): Result[[][]Val, DbErr] {
+    if len(args) != 1 { return Err(noFn("parquet_metadata requires exactly 1 file path argument")) }
+    let rel = try pqFileArg(&args[0], "parquet_metadata")
+    let path = try lexdb_archive.resolvePath(&rel, false)
+    let meta = try lexdb_parquet.readMetaFile(&path)
+    let room = rs.bud.room()
+    let mh = rs.bud.maxHeld
+    var rows: [][]Val = []
+    var ord = 0
+    var bytes = 0
+    for rgIdx in 0..len(meta.rowGroups) {
+        let rg = &meta.rowGroups[rgIdx]
+        for cm in rg.cols {
+            if cap >= 0 && len(rows) >= cap { return Ok(rows) }
+            let minV = if cm.stats.hasMinMax && !lexdb_ops.isNull(&cm.stats.minVal) { Val.Text(lexdb_sql.text(&cm.stats.minVal)) } else { Val.Null }
+            let maxV = if cm.stats.hasMinMax && !lexdb_ops.isNull(&cm.stats.maxVal) { Val.Text(lexdb_sql.text(&cm.stats.maxVal)) } else { Val.Null }
+            var r: []Val = [
+                Val.Int(rgIdx),
+                Val.Text(cm.name.clone()),
+                Val.Text(lexdb_parquet.physTypeName(cm.physType)),
+                Val.Text(lexdb_parquet.codecName(cm.codec)),
+                Val.Int(cm.numValues),
+                Val.Int(cm.stats.nullCount),
+                Val.Int(cm.totalCompressed),
+                Val.Int(cm.totalUncompressed),
+                minV,
+                maxV
+            ]
+            if sel.ordin {
+                ord += 1
+                append(mut &r, Val.Int(ord))
+            }
+            bytes += lexdb_pipe.rowBytes(&r)
+            if room >= 0 && bytes > room { return Err(lexdb_pipe.memErr(mh)) }
+            try rs.bud.tick()
+            append(mut &rows, r)
+        }
+    }
+    return Ok(rows)
+}
+
 // A function's rows from its arguments' values: a catalog relation's or a
 // sequence's read here, the others made by lexdb_srf.
 fn srfRows(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, sel: &Sel, args: []Val, params: &[]Val, cap: int, rs: mut &Run): Result[Res, DbErr] {
     var rows: [][]Val = []
-    if lexdb_srf.ours(&sel.srf) {
+    if sel.srf == "#read_parquet" {
+        rows = try srfReadParquet(txn, sel, &args, cap, rs)
+    } else if sel.srf == "#parquet_metadata" {
+        rows = try srfParquetMetadata(sel, &args, cap, rs)
+    } else if lexdb_srf.ours(&sel.srf) {
         var oids: []int = withCapacity(len(sel.outs))
         for o in sel.outs { append(mut &oids, o.oid) }
         let f = lexdb_srf.Fn{name: sel.srf.clone(), oids: oids, ordin: sel.ordin, cap: cap,
@@ -2475,6 +2648,25 @@ fn planSubIn(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.St
         if wi < 0 { return Err(intErr("missing modifying CTE schema")) }
         sel.outs = lexdb_wcte.defsToCols(&sc.works[wi].cols)
         sel.lp = lexdb_bind.LPlan.CteRef(s.cte, false, outBCols(&sel.outs))
+    } else if s.srf == "#read_parquet" {
+        if len(sel.exprs) < 1 { return Err(noFn("read_parquet requires at least 1 file path argument")) }
+        let sqe = seqEnv(st, txn)
+        let noCols: []lexdb_sql.ColDef = []
+        let noRow: []Val = []
+        let noSubs: []SubRes = []
+        let env = Env{cols: &noCols, row: &noRow, aggs: &noRow, params: params, subs: &noSubs, cur: &noRow, seq: &sqe}
+        let fv = try eval(&sel.exprs[0], &env)
+        let rel = try pqFileArg(&fv, "read_parquet")
+        let path = try lexdb_archive.resolvePath(&rel, false)
+        let meta = try lexdb_parquet.readMetaFile(&path)
+        var outs: []OutCol = []
+        for c in meta.cols {
+            append(mut &outs, OutCol{name: c.name.clone(), oid: c.oid, spell: "", coll: "", scale: if c.scale > 0 { c.scale } else { -1 }})
+        }
+        pushOrd(mut &outs, s.ordin)
+        sel.outs = outs
+        let args = lexdb_sql.cloneAllExpr(&sel.exprs)
+        sel.lp = lexdb_bind.LPlan.Func(s.srf.toStr(), s.ordin, args, outBCols(&sel.outs))
     } else if len(s.srf) > 0 {
         if strings.startsWith(&s.srf, "#values:") && len(sel.exprs) == len(sel.outs) {
             // an untyped literal or parameter takes its column's type (srfCols)
@@ -2888,6 +3080,262 @@ fn pruneViews(sel: mut &Sel) {
     countViews(sel, mut &counts)
     dropSingleViews(sel, &counts)
     markRollups(sel)
+}
+
+// ---- read_parquet schema-aware column pruning and row-group min/max pruning
+
+fn selHasReadParquet(sel: &Sel): bool {
+    if sel.srf == "#read_parquet" { return true }
+    for sp in sel.q.subs { if selHasReadParquet(&sp.sel) { return true } }
+    for p in sel.parts { if selHasReadParquet(&p) { return true } }
+    return false
+}
+
+fn pqColIdx(cols: &[]lexdb_sql.ColDef, lv: &Level, ncols: int, name: &str, slot: int): int {
+    let si = lexdb_bind.colSlot(cols, name, slot)
+    if si >= lv.first && si < lv.first + ncols {
+        return si - lv.first
+    }
+    if si < 0 && len(lv.alias) > 0 {
+        let pre = lv.alias + "."
+        if strings.startsWith(name, &pre) {
+            let cn = name[len(pre)..len(name)]
+            for j in 0..ncols {
+                if lv.first + j < len(cols) && cols[lv.first + j].name == cn { return j }
+            }
+        }
+    }
+    return -1
+}
+
+fn pqMarkExpr(x: &Expr, cols: &[]lexdb_sql.ColDef, lv: &Level, ncols: int, mask: mut &[]bool) {
+    let _u = lexdb_sql.everyExpr(x, fn(ex: &Expr): bool {
+        match ex {
+            Expr.Col(n, sl) {
+                let ci = pqColIdx(cols, lv, ncols, &n, sl)
+                if ci >= 0 && ci < ncols { mask[ci] = true }
+            }
+            Expr.Call(fnNm, args, _) {
+                if lexdb_sql.wholeRowCall(&fnNm) && len(args) >= 1 {
+                    match &args[0] {
+                        Expr.Col(cn, _) {
+                            if cn == lv.alias {
+                                for j in 0..ncols { mask[j] = true }
+                            }
+                        }
+                        else {}
+                    }
+                }
+            }
+            else {}
+        }
+        return true
+    })
+}
+
+fn pqMarkExprs(xs: &[]Expr, cols: &[]lexdb_sql.ColDef, lv: &Level, ncols: int, mask: mut &[]bool) {
+    for x in xs { pqMarkExpr(&x, cols, lv, ncols, mask) }
+}
+
+fn pqMarkPath(p: &lexdb_plan.Path, cols: &[]lexdb_sql.ColDef, lv: &Level, ncols: int, mask: mut &[]bool) {
+    pqMarkExprs(&p.eqs, cols, lv, ncols, mask)
+    for b in p.rng { pqMarkExpr(&b.val, cols, lv, ncols, mask) }
+    pqMarkExprs(&p.ins, cols, lv, ncols, mask)
+    pqMarkExprs(&p.inArr, cols, lv, ncols, mask)
+}
+
+fn pqMarkAllRefs(sel: &Sel, lv: &Level, ncols: int, mask: mut &[]bool) {
+    let cols = &sel.q.cols
+    pqMarkExprs(&sel.exprs, cols, lv, ncols, mask)
+    pqMarkExprs(&sel.groupBy, cols, lv, ncols, mask)
+    pqMarkExprs(&sel.order, cols, lv, ncols, mask)
+    match &sel.having { Some(h) { pqMarkExpr(h, cols, lv, ncols, mask) } None {} }
+    for xs in sel.gx { pqMarkExprs(&xs, cols, lv, ncols, mask) }
+    for xs in sel.gord { pqMarkExprs(&xs, cols, lv, ncols, mask) }
+    for ho in sel.gh { match ho { Some(h) { pqMarkExpr(&h, cols, lv, ncols, mask) } None {} } }
+    pqMarkExprs(&sel.q.top, cols, lv, ncols, mask)
+    for sp in sel.specs {
+        pqMarkExprs(&sp.args, cols, lv, ncols, mask)
+        pqMarkExprs(&sp.order, cols, lv, ncols, mask)
+        match &sp.filter { Some(f) { pqMarkExpr(f, cols, lv, ncols, mask) } None {} }
+    }
+    for w in sel.wins {
+        pqMarkExprs(&w.args, cols, lv, ncols, mask)
+        pqMarkExprs(&w.part, cols, lv, ncols, mask)
+        pqMarkExprs(&w.order, cols, lv, ncols, mask)
+        match &w.startOff { Some(o) { pqMarkExpr(o, cols, lv, ncols, mask) } None {} }
+        match &w.endOff { Some(o) { pqMarkExpr(o, cols, lv, ncols, mask) } None {} }
+        match &w.qual { Some(q) { pqMarkExpr(q, cols, lv, ncols, mask) } None {} }
+        if w.agg {
+            pqMarkExprs(&w.spec.args, cols, lv, ncols, mask)
+            pqMarkExprs(&w.spec.order, cols, lv, ncols, mask)
+            match &w.spec.filter { Some(f) { pqMarkExpr(f, cols, lv, ncols, mask) } None {} }
+        }
+    }
+    for hc in lv.hashCols {
+        if hc >= 0 && hc < ncols { mask[hc] = true }
+    }
+    if lv.resCol >= 0 && lv.resCol < ncols { mask[lv.resCol] = true }
+    for lv2 in sel.q.levels {
+        pqMarkExprs(&lv2.cond, cols, lv, ncols, mask)
+        pqMarkExprs(&lv2.local, cols, lv, ncols, mask)
+        pqMarkExprs(&lv2.post, cols, lv, ncols, mask)
+        pqMarkExprs(&lv2.hashVals, cols, lv, ncols, mask)
+        pqMarkExpr(&lv2.resVal, cols, lv, ncols, mask)
+        pqMarkPath(&lv2.path, cols, lv, ncols, mask)
+        match &lv2.ors {
+            Some(ps) { for p in ps { pqMarkPath(&p, cols, lv, ncols, mask) } }
+            None {}
+        }
+    }
+    for sp in sel.q.subs {
+        pqMarkExprs(&sp.sel.q.refs, cols, lv, ncols, mask)
+        pqMarkExprs(&sp.keyOuter, cols, lv, ncols, mask)
+        pqMarkExprs(&sp.res, cols, lv, ncols, mask)
+    }
+}
+
+fn isPqCmpOp(op: &str): bool {
+    return op == "=" || op == "<" || op == "<=" || op == ">" || op == ">=" || op == "!=" || op == "<>"
+}
+
+fn pqOpFlip(op: &str): str {
+    if op == "=" || op == "!=" || op == "<>" { return op.toStr() }
+    if op == "<" { return ">" }
+    if op == "<=" { return ">=" }
+    if op == ">" { return "<" }
+    if op == ">=" { return "<=" }
+    return ""
+}
+
+fn pqConstExpr(x: &Expr): bool {
+    if exprHasCol(x) || !exprPure(x) { return false }
+    return lexdb_sql.everyExpr(x, fn(ex: &Expr): bool {
+        match ex {
+            Expr.Call(n, _, _) { return !strings.startsWith(&n, "#") || n == "#bptrim" || n == "#bppad" }
+            else { return true }
+        }
+    })
+}
+
+fn pqCoerceBound(v: Val, colOid: int, zone: &lexdb_time.Zone): Option[Val] {
+    if lexdb_ops.isNull(&v) { return Some(Val.Null) }
+    let ty = lexdb_sql.oidType(colOid)
+    let vk = lexdb_ops.kindOf(&v)
+    if ty.kind == lexdb_sql.K_INT && (vk == lexdb_sql.K_FLOAT || vk == lexdb_sql.K_NUM) {
+        return None
+    }
+    if ty.kind == lexdb_sql.K_TEXT && vk == lexdb_sql.K_TEXT {
+        return Some(v)
+    }
+    match lexdb_ops.coerceZ(v, &ty, zone) {
+        Ok(cv) { return Some(cv) }
+        Err(_) { return None }
+    }
+}
+
+fn pqPushConjunct(x: &Expr, cols: &[]lexdb_sql.ColDef, lv: &Level, outs: &[]OutCol, ncols: int,
+                  env: &Env, zone: &lexdb_time.Zone, bounds: mut &[]lexdb_plan.PqBound) {
+    match x {
+        Expr.Bin(op, l, r) {
+            if op == "and" {
+                pqPushConjunct(&l, cols, lv, outs, ncols, env, zone, bounds)
+                pqPushConjunct(&r, cols, lv, outs, ncols, env, zone, bounds)
+                return
+            }
+            if !isPqCmpOp(&op) { return }
+            var ci = -1
+            var effOp = ""
+            var rhs: Option[&Expr] = None
+            match &l {
+                Expr.Col(n, sl) {
+                    let k = pqColIdx(cols, lv, ncols, n, sl)
+                    if k >= 0 && pqConstExpr(&r) {
+                        ci = k
+                        effOp = op.clone()
+                        rhs = Some(&r)
+                    }
+                }
+                else {}
+            }
+            if ci < 0 {
+                match &r {
+                    Expr.Col(n, sl) {
+                        let k = pqColIdx(cols, lv, ncols, n, sl)
+                        if k >= 0 && pqConstExpr(&l) {
+                            ci = k
+                            effOp = pqOpFlip(&op)
+                            rhs = Some(&l)
+                        }
+                    }
+                    else {}
+                }
+            }
+            if ci < 0 || len(effOp) == 0 { return }
+            match rhs {
+                Some(rx) {
+                    match eval(rx, env) {
+                        Ok(v) {
+                            match pqCoerceBound(v, outs[ci].oid, zone) {
+                                Some(cv) { append(bounds, lexdb_plan.PqBound{col: ci, op: effOp, val: cv}) }
+                                None {}
+                            }
+                        }
+                        Err(_) {}
+                    }
+                }
+                None {}
+            }
+        }
+        Expr.IsNull(a, notNull) {
+            match &a {
+                Expr.Col(n, sl) {
+                    let ci = pqColIdx(cols, lv, ncols, n, sl)
+                    if ci >= 0 {
+                        append(bounds, lexdb_plan.PqBound{col: ci, op: if notNull { "IS NOT NULL" } else { "IS NULL" }, val: Val.Null})
+                    }
+                }
+                else {}
+            }
+        }
+        else {}
+    }
+}
+
+fn pushParquetPrune(st: &lexdb_store.Store, txn: &lexdb_store.Txn, sel: mut &Sel, params: &[]Val) {
+    let sqe = seqEnv(st, txn)
+    let noCols: []lexdb_sql.ColDef = []
+    let noRow: []Val = []
+    let noSubs: []SubRes = []
+    let env = Env{cols: &noCols, row: &noRow, aggs: &noRow, params: params, subs: &noSubs, cur: &noRow, seq: &sqe}
+    let zone = &txn.sql.zone
+    for k in 0..len(sel.q.levels) {
+        let src = sel.q.levels[k].src
+        if src < 0 || src >= len(sel.q.subs) { continue }
+        if sel.q.subs[src].sel.srf != "#read_parquet" { continue }
+        let ordin = sel.q.subs[src].sel.ordin
+        let ncols = len(sel.q.subs[src].sel.outs) - (if ordin { 1 } else { 0 })
+        if ncols < 0 { continue }
+        var mask: []bool = array(ncols, false)
+        pqMarkAllRefs(sel, &sel.q.levels[k], ncols, mut &mask)
+        var bounds: []lexdb_plan.PqBound = []
+        var laterRight = false
+        for k2 in (k + 1)..len(sel.q.levels) {
+            if lexdb_plan.keepsRight(sel.q.levels[k2].join) { laterRight = true; break }
+        }
+        let canPush = !laterRight && !lexdb_plan.keepsRight(sel.q.levels[k].join) && !lexdb_plan.keepsLeft(sel.q.levels[k].join)
+        if canPush {
+            let cols = &sel.q.cols
+            let lv = &sel.q.levels[k]
+            let outs = &sel.q.subs[src].sel.outs
+            for c in lv.local { pqPushConjunct(&c, cols, lv, outs, ncols, &env, zone, mut &bounds) }
+            for c in lv.cond { pqPushConjunct(&c, cols, lv, outs, ncols, &env, zone, mut &bounds) }
+        }
+        sel.q.subs[src].sel.pqCols = mask
+        sel.q.subs[src].sel.pqBounds = bounds
+    }
+    for i in 0..len(sel.q.subs) { pushParquetPrune(st, txn, mut &sel.q.subs[i].sel, params) }
+    for i in 0..len(sel.parts) { pushParquetPrune(st, txn, mut &sel.parts[i], params) }
 }
 
 fn sameValExact(a: &Val, b: &Val): bool {
@@ -3882,6 +4330,7 @@ fn buildDmlQuery(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sq
 
 fn planSelPipe(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt, params: &[]Val, sc: mut &Scope): Result[Sel, DbErr] {
     var sel = try planSelect(st, txn, s, params, sc)
+    pushParquetPrune(st, txn, mut &sel, params)
     bindSel(mut &sel)
     pipeSel(mut &sel)
     return Ok(sel)
@@ -4428,6 +4877,7 @@ fn createTableAs(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sq
     }
     var sc = newScopeIn(st, txn, params, ptypes)
     var sel = try planSelect(st, txn, &s.inner[0], params, mut &sc)
+    pushParquetPrune(st, txn, mut &sel, params)
     bindSel(mut &sel)
     pipeSel(mut &sel)
     if len(s.names) > len(sel.outs) { return Err(synErr("too many column names were specified")) }
@@ -7273,6 +7723,7 @@ fn insertFromSelect(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb
     var ssc = newScopeIn(st, txn, params, ptypes)
     addWcteWorks(mut &ssc, wr)
     var sel = try planSelect(st, txn, &s.inner[0], params, mut &ssc)
+    pushParquetPrune(st, txn, mut &sel, params)
     bindSel(mut &sel)
     pipeSel(mut &sel)
     let lp = lexdb_bind.LPlan.Insert(t.name.toStr(), collections.copyOf(targets), lexdb_plan.takeLp(mut &sel), [])
@@ -9887,10 +10338,11 @@ fn select(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt,
     sc.noLp = true
     var sel = try planSelect(st, txn, s, params, mut &sc)
     pruneViews(mut &sel)
+    pushParquetPrune(st, txn, mut &sel, params)
     bindSel(mut &sel)
     pipeSel(mut &sel)
     let looks = replace(mut &sc.looks, [])
-    if !pc.keep || len(pc.sels) >= PLAN_VARIANTS {
+    if !pc.keep || len(pc.sels) >= PLAN_VARIANTS || selHasReadParquet(&sel) {
         if pc.captureXml {
             let t0 = time.monotonicNs()
             var rs = newRun(&sel.q)
@@ -12480,7 +12932,7 @@ fn planSelectBuildSel(s: &lexdb_sql.Stmt, q: mut &Query, outs: []OutCol, groupBy
                   parts: [], setop: 0, setAll: false, split: 0, rec: -1, srf: s.srf.clone(), ordin: s.ordin, wins: wins, nAggs: nAggs,
                   locks: locks, nOut: nOut, donKey: donKey, withTies: s.withTies, gsets: lexdb_plan.copySets(&s.gsets), gx: gx, gord: gord, gh: gh,
                   groupKinds: groupKinds, ordKinds: ordKinds, outKinds: outKinds,
-                  topMode: s.topMode, topN: topN, feedback: fb, mr: [], conv: [], ox: [], oxParam: false, lp: lp, pipe: None, forJson: s.forJson.clone()})
+                  topMode: s.topMode, topN: topN, feedback: fb, mr: [], conv: [], ox: [], oxParam: false, lp: lp, pipe: None, forJson: s.forJson.clone(), pqCols: [], pqBounds: []})
 }
 
 fn planSelectTail(s: &lexdb_sql.Stmt, q: mut &Query, outs: []OutCol, groupBy: mut &[]Expr, groupKinds: mut &[]int,
@@ -12730,7 +13182,7 @@ fn planSet(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt
                   setop: s.setop, setAll: s.setAll, split: split, rec: if s.rec { s.cte } else { -1 }, srf: "", ordin: false,
                   wins: [], nAggs: 0, locks: [], nOut: len(outs), donKey: 0, withTies: s.withTies, gsets: [], gx: [], gord: [], gh: [],
                   groupKinds: [], ordKinds: ordKinds, outKinds: setKinds,
-                  topMode: 0, topN: -1, feedback: [], mr: [], conv: conv, ox: [], oxParam: false, lp: lp, pipe: None, forJson: s.forJson.clone()})
+                  topMode: 0, topN: -1, feedback: [], mr: [], conv: conv, ox: [], oxParam: false, lp: lp, pipe: None, forJson: s.forJson.clone(), pqCols: [], pqBounds: []})
 }
 
 // The type of a set operation's side's i-th column for its common type:
@@ -13712,6 +14164,7 @@ fn buildStmtShowplanXml(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &l
         var idGen = 0
         if s.kind == lexdb_sql.S_SELECT {
             var sel = try planSelect(st, txn, s, params, mut &sc)
+            pushParquetPrune(st, txn, mut &sel, params)
             bindSel(mut &sel); pipeSel(mut &sel)
             return Ok(formatSelShowplanXml(&sel, &none, &noStats, us, stmtText, actual, actRows))
         }
@@ -13747,6 +14200,7 @@ fn selectWith(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.S
     var sc = newScopeIn(st, txn, params, ptypes)
     var sel = try planSelect(st, txn, s, params, mut &sc)
     pruneViews(mut &sel)
+    pushParquetPrune(st, txn, mut &sel, params)
     bindSel(mut &sel)
     pipeSel(mut &sel)
     var rs = newRun(&sel.q)
@@ -14469,7 +14923,7 @@ fn parseIsolation(v: &str): Result[bool, DbErr] {
 fn rcPlain(k: int): bool {
     return k == lexdb_sql.S_SELECT || k == lexdb_sql.S_EXPLAIN || k == lexdb_sql.S_SHOW || k == lexdb_sql.S_COPY || k == lexdb_sql.S_CALL ||
            k == lexdb_sql.S_SET || k == lexdb_sql.S_EMPTY || k == lexdb_sql.S_BEGIN || k == lexdb_sql.S_COMMIT || k == lexdb_sql.S_ROLLBACK ||
-           k == lexdb_sql.S_SAVEPOINT || k == lexdb_sql.S_RELEASE || k == lexdb_sql.S_ROLLBACK_TO || k == lexdb_sql.S_ANALYZE || k == lexdb_sql.S_MAINT
+           k == lexdb_sql.S_SAVEPOINT || k == lexdb_sql.S_RELEASE || k == lexdb_sql.S_ROLLBACK_TO || k == lexdb_sql.S_ANALYZE || k == lexdb_sql.S_MAINT || k == lexdb_sql.S_ARCHIVE
 }
 
 // SET TRANSACTION ISOLATION LEVEL in the T-SQL and Oracle doors (and ALTER SESSION SET ISOLATION_LEVEL): rc read committed,
@@ -15510,7 +15964,7 @@ fn (s: mut &Session) tempWrite(stmt: &lexdb_sql.Stmt): bool {
         })
     }
     if !(stmt.kind == lexdb_sql.S_INSERT || stmt.kind == lexdb_sql.S_UPDATE || stmt.kind == lexdb_sql.S_DELETE ||
-         stmt.kind == lexdb_sql.S_MERGE || (stmt.kind == lexdb_sql.S_COPY && stmt.copy.from)) { return false }
+         stmt.kind == lexdb_sql.S_MERGE || stmt.kind == lexdb_sql.S_RESTORE || (stmt.kind == lexdb_sql.S_ARCHIVE && stmt.archive.del) || (stmt.kind == lexdb_sql.S_COPY && stmt.copy.from)) { return false }
     let st = s.st.share()
     match catKey(&st, mut &s.txn[0], &stmt.table, false) {
         Ok(k) { return lexdb_catalog.tempRel(&k) }
@@ -15535,7 +15989,7 @@ fn roDefaultRefuses(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb
         }) { return Ok(Unit{}) }
         return Err(e("25006", &("cannot execute " + what + " in a read-only transaction")))
     }
-    if s.kind == lexdb_sql.S_INSERT || s.kind == lexdb_sql.S_UPDATE || s.kind == lexdb_sql.S_DELETE || s.kind == lexdb_sql.S_MERGE || (s.kind == lexdb_sql.S_COPY && s.copy.from) {
+    if s.kind == lexdb_sql.S_INSERT || s.kind == lexdb_sql.S_UPDATE || s.kind == lexdb_sql.S_DELETE || s.kind == lexdb_sql.S_MERGE || s.kind == lexdb_sql.S_RESTORE || (s.kind == lexdb_sql.S_ARCHIVE && s.archive.del) || (s.kind == lexdb_sql.S_COPY && s.copy.from) {
         match catKey(st, txn, &s.table, false) {
             Ok(k) { if lexdb_catalog.tempRel(&k) { return Ok(Unit{}) } }
             Err(_) {}
@@ -15557,7 +16011,11 @@ fn isWrite(kind: int): bool {
            kind == lexdb_sql.S_TRUNCATE || kind == lexdb_sql.S_ANALYZE || kind == lexdb_sql.S_MERGE || kind == lexdb_sql.S_ALTER_DB || kind == lexdb_sql.S_SP_RENAME ||
            kind == lexdb_sql.S_CREATE_ROUTINE || kind == lexdb_sql.S_DROP_ROUTINE || kind == lexdb_sql.S_CREATE_GRAPH || kind == lexdb_sql.S_DROP_GRAPH || kind == lexdb_sql.S_ASSERT ||
            kind == lexdb_sql.S_CREATE_MVIEW || kind == lexdb_sql.S_DROP_MVIEW || kind == lexdb_sql.S_REFRESH_MVIEW || kind == lexdb_sql.S_ALTER_MVIEW || kind == lexdb_sql.S_MVIEW_LOG || kind == lexdb_sql.S_COMMENT ||
-           kind == lexdb_sql.S_CREATE_TRIGGER || kind == lexdb_sql.S_DROP_TRIGGER || kind == lexdb_sql.S_ALTER_TRIGGER
+           kind == lexdb_sql.S_CREATE_TRIGGER || kind == lexdb_sql.S_DROP_TRIGGER || kind == lexdb_sql.S_ALTER_TRIGGER || kind == lexdb_sql.S_RESTORE
+}
+
+fn isWriteStmt(s: &lexdb_sql.Stmt): bool {
+    return isWrite(s.kind) || (s.kind == lexdb_sql.S_ARCHIVE && s.archive.del)
 }
 
 fn stmtName(kind: int): str {
@@ -15607,6 +16065,8 @@ fn stmtName(kind: int): str {
         lexdb_sql.S_CREATE_TRIGGER { "CREATE TRIGGER" }
         lexdb_sql.S_DROP_TRIGGER { "DROP TRIGGER" }
         lexdb_sql.S_ALTER_TRIGGER { "ALTER TRIGGER" }
+        lexdb_sql.S_ARCHIVE { "ARCHIVE TABLE" }
+        lexdb_sql.S_RESTORE { "RESTORE TABLE" }
         else { "DELETE" }
     }
 }
@@ -15711,6 +16171,7 @@ fn selectW(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt
     addWcteWorks(mut &sc, wr)
     var sel = try planSelect(st, txn, s, params, mut &sc)
     pruneViews(mut &sel)
+    pushParquetPrune(st, txn, mut &sel, params)
     bindSel(mut &sel)
     pipeSel(mut &sel)
     return runSelIn(st, txn, &sel, params, lim, mut &wr[0].sh)
@@ -15899,6 +16360,8 @@ fn execStmt(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stm
         lexdb_sql.S_DROP_TRIGGER { return dropTrigger(st, txn, s) }
         lexdb_sql.S_ALTER_TRIGGER { return alterTrigger(st, txn, s) }
         lexdb_sql.S_COPY { return copyStmt(st, txn, s, params, ptypes, lim, pc, input, out, pull) }
+        lexdb_sql.S_ARCHIVE { return archiveStmt(st, txn, s, params, ptypes, lim, pc) }
+        lexdb_sql.S_RESTORE { return restoreStmt(st, txn, s, lim) }
         lexdb_sql.S_EXPLAIN { return explain(st, txn, s, params, lim, ptypes) }
         else { return Err(intErr("not a data statement")) }
     }
@@ -15922,6 +16385,7 @@ fn writesOn(s: &lexdb_sql.Stmt): Option[str] {
     if s.kind == lexdb_sql.S_SELECT && s.lockMode > 0 { return Some("SELECT " + lexdb_sql.lockName(s.lockMode)) }
     if s.kind == lexdb_sql.S_SELECT { return None }
     if s.kind == lexdb_sql.S_COPY { return if s.copy.from { Some("COPY FROM") } else { None } }
+    if s.kind == lexdb_sql.S_ARCHIVE { return if s.archive.del { Some("ARCHIVE TABLE") } else { None } }
     if s.kind == lexdb_sql.S_EXPLAIN {
         if s.ifFlag && len(s.inner) > 0 { return writesOn(&s.inner[0]) }
         return None
@@ -16399,13 +16863,13 @@ fn (s: mut &Session) runStmt(stmt: &lexdb_sql.Stmt, params: &[]Val, ptypes: &[]i
             return r
         }
         let wcteW = lexdb_wcte.hasDmlWctes(stmt)
-        if s.readOnly && ((isWrite(stmt.kind) || wcteW || (stmt.kind == lexdb_sql.S_COPY && stmt.copy.from)) && !s.tempWrite(stmt) || (stmt.kind == lexdb_sql.S_SELECT && stmt.lockMode > 0)) {
+        if s.readOnly && ((isWriteStmt(stmt) || wcteW || (stmt.kind == lexdb_sql.S_COPY && stmt.copy.from)) && !s.tempWrite(stmt) || (stmt.kind == lexdb_sql.S_SELECT && stmt.lockMode > 0)) {
             return Err(s.blockRoErr(stmt, wcteW))
         }
         let st = &s.st
         let isDirty = stmt.kind == lexdb_sql.S_SELECT && stmt.lockMode == 0 && (hasNoLock(stmt) || s.readUncommitted)
         var isLive = stmt.kind == lexdb_sql.S_UPDATE || stmt.kind == lexdb_sql.S_DELETE || stmt.kind == lexdb_sql.S_INSERT || stmt.kind == lexdb_sql.S_MERGE ||
-                     wcteW || (stmt.kind == lexdb_sql.S_COPY && stmt.copy.from) || (stmt.kind == lexdb_sql.S_SELECT && (stmt.lockMode > 0 || isDirty))
+                     wcteW || (stmt.kind == lexdb_sql.S_COPY && stmt.copy.from) || stmt.kind == lexdb_sql.S_RESTORE || (stmt.kind == lexdb_sql.S_ARCHIVE && stmt.archive.del) || (stmt.kind == lexdb_sql.S_SELECT && (stmt.lockMode > 0 || isDirty))
         if s.readOnly { isLive = false }
         s.txn[0].live = isLive
         s.txn[0].dirty = isDirty
@@ -16450,7 +16914,7 @@ fn (s: mut &Session) runStmt(stmt: &lexdb_sql.Stmt, params: &[]Val, ptypes: &[]i
             if r.isOk() { try s.finishBlockTriggers(trgMark) } else { let _ = lexdb_trigger.popScope(s.id) }
         }
         if len(s.txn) == 0 { return r }
-        if s.pubDirty && r.isOk() && (isWrite(stmt.kind) || wcteW || (stmt.kind == lexdb_sql.S_COPY && stmt.copy.from)) { s.st.syncDirty(mut &s.txn[0]) }
+        if s.pubDirty && r.isOk() && (isWriteStmt(stmt) || wcteW || (stmt.kind == lexdb_sql.S_COPY && stmt.copy.from)) { s.st.syncDirty(mut &s.txn[0]) }
         if len(s.txn[0].onCommit) > 0 || lexdb_mview.hasStmtDeltas(s.id) { return s.blockEnd(stmt, r) }
         s.txn[0].live = false
         if r.isErr() { s.failed = true }
@@ -16466,7 +16930,7 @@ fn (s: mut &Session) runStmt(stmt: &lexdb_sql.Stmt, params: &[]Val, ptypes: &[]i
     while true {
         let isDirty = stmt.kind == lexdb_sql.S_SELECT && stmt.lockMode == 0 && (hasNoLock(stmt) || s.readUncommitted)
         let explained = stmt.kind == lexdb_sql.S_EXPLAIN && len(stmt.inner) > 0 && stmt.inner[0].lockMode == 0 && !(stmt.ifFlag && lexdb_wcte.hasDmlWctes(&stmt.inner[0]))
-        let snap = (stmt.kind == lexdb_sql.S_SELECT && stmt.lockMode == 0 && !isDirty && !lexdb_wcte.hasDmlWctes(stmt)) || explained || (stmt.kind == lexdb_sql.S_COPY && !stmt.copy.from)
+        let snap = (stmt.kind == lexdb_sql.S_SELECT && stmt.lockMode == 0 && !isDirty && !lexdb_wcte.hasDmlWctes(stmt)) || explained || (stmt.kind == lexdb_sql.S_COPY && !stmt.copy.from) || (stmt.kind == lexdb_sql.S_ARCHIVE && !stmt.archive.del)
         var t = if snap { try s.st.beginSnapshot() } else { lexdb_store.begin() }
         s.setUp(mut &t)
         if isDirty { t.dirty = true; t.quiet = true }
@@ -16488,7 +16952,10 @@ fn (s: mut &Session) runStmt(stmt: &lexdb_sql.Stmt, params: &[]Val, ptypes: &[]i
                 if (len(s.onCommit) > 0 && t.hasWrites()) || len(t.onCommit) > 0 || lexdb_mview.hasWork(s.id) {
                     match s.finishAutoSlowCommit(stmt, mut &t, lim) {
                         Ok(k) { kept = k }
-                        Err(x) { s.st.abort(t); return Err(x) }
+                        Err(x) {
+                            if stmt.kind == lexdb_sql.S_ARCHIVE { abortArchivePending(&s.st, s.id) }
+                            s.st.abort(t); return Err(x)
+                        }
                     }
                 }
                 let ddl = t.tmpDdl
@@ -16496,23 +16963,28 @@ fn (s: mut &Session) runStmt(stmt: &lexdb_sql.Stmt, params: &[]Val, ptypes: &[]i
                     Ok(_) {
                         s.onCommit = kept
                         lexdb_stats.chgEnd(&s.st, s.id, s.auto)
+                        if stmt.kind == lexdb_sql.S_ARCHIVE {
+                            try commitArchivePending(&s.st, s.id)
+                        }
                         return Ok(r)
                     }
                     Err(x) {
+                        if stmt.kind == lexdb_sql.S_ARCHIVE { abortArchivePending(&s.st, s.id) }
                         if ddl { tmpChanged(&s.st, s.id) }
                         tries += 1
-                        if x.state != lexdb_base.S_CONFLICT || tries >= 10 || input.pull || stmt.copy.batchRows > 0 { return Err(x) }
+                        if x.state != lexdb_base.S_CONFLICT || tries >= 10 || input.pull || stmt.copy.batchRows > 0 || stmt.archive.batchRows > 0 { return Err(x) }
                     }
                 }
             }
             Err(x) {
+                if stmt.kind == lexdb_sql.S_ARCHIVE { abortArchivePending(&s.st, s.id) }
                 lexdb_mview.clearTxn(s.id)
                 s.adopt(&t)
                 s.tmpUndo(&t)
                 s.st.abort(t)
                 tries += 1
                 let again = (snap && x.state == "72000") ||
-                            (!snap && x.state == lexdb_base.S_CONFLICT && !input.pull && stmt.copy.batchRows == 0)
+                            (!snap && x.state == lexdb_base.S_CONFLICT && !input.pull && stmt.copy.batchRows == 0 && stmt.archive.batchRows == 0)
                 if !again || tries >= 10 || input.stream || sent { return Err(x) }
             }
         }
@@ -16708,10 +17180,11 @@ fn execWaitLock(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql
     sc.noLp = true
     var sel = try planSelect(st, txn, s, params, mut &sc)
     pruneViews(mut &sel)
+    pushParquetPrune(st, txn, mut &sel, params)
     bindSel(mut &sel)
     pipeSel(mut &sel)
     let looks = replace(mut &sc.looks, [])
-    if pc.keep && len(pc.sels) < PLAN_VARIANTS {
+    if pc.keep && len(pc.sels) < PLAN_VARIANTS && !selHasReadParquet(&sel) {
         append(mut &pc.sels, sel)
         append(mut &pc.looks, looks)
         pc.plans += 1
@@ -19624,6 +20097,9 @@ fn copyStmt(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stm
     }
     let defs = try defaultsOf(st, txn, &t)
     let fw = try fkTables(st, txn, &t, true, false)
+    if s.copy.parquet {
+        return copyFromParquet(st, txn, s, &t, &targets, &names, &defs, &fw, lim, input, pull)
+    }
     match fastCopyPlan(&t, &targets, s) {
         Some(plan) {
             if !txn.inBlock() && (try lexdb_access.rowCount(st, txn, &lexdb_catalog.relOf(&t))) == 0 {
@@ -20732,6 +21208,9 @@ fn csvRecord(data: &str, o: &lexdb_sql.CopyOpts, at: int, line: mut &int, notNul
 fn copyOut(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt, params: &[]Val, ptypes: &[]int,
            lim: Limits, pc: mut &PlanCache): Result[Res, DbErr] {
     var res = try select(st, txn, &s.inner[0], params, ptypes, lim, pc, noSink)
+    if s.copy.parquet {
+        return copyOutParquet(txn, s, res)
+    }
     var names: []str = []
     for c in res.cols { append(mut &names, c.name.clone()) }
     var fq = try forced(&s.copy.forceQuote, &names, &"FORCE_QUOTE")
@@ -20769,8 +21248,12 @@ fn copyStream(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.S
               lim: Limits, out: &fn(int, &[]byte): bool): Result[Res, DbErr] {
     var sc = newScopeIn(st, txn, params, ptypes)
     var sel = try planSelect(st, txn, &s.inner[0], params, mut &sc)
+    pushParquetPrune(st, txn, mut &sel, params)
     bindSel(mut &sel)
     pipeSel(mut &sel)
+    if s.copy.parquet {
+        return copyStreamParquet(st, txn, s, &sel, params, lim, out)
+    }
     let n = len(sel.outs)
     var names: []str = []
     for c in sel.outs { append(mut &names, c.name.clone()) }
@@ -26462,7 +26945,8 @@ pub fn execNested(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, stmt: &lexd
 
 fn isDmlTriggerStmt(s: &lexdb_sql.Stmt): bool {
     return s.kind == lexdb_sql.S_INSERT || s.kind == lexdb_sql.S_UPDATE || s.kind == lexdb_sql.S_DELETE ||
-           s.kind == lexdb_sql.S_MERGE || s.kind == lexdb_sql.S_TRUNCATE ||
+           s.kind == lexdb_sql.S_MERGE || s.kind == lexdb_sql.S_TRUNCATE || s.kind == lexdb_sql.S_RESTORE ||
+           (s.kind == lexdb_sql.S_ARCHIVE && s.archive.del) ||
            (s.kind == lexdb_sql.S_COPY && s.copy.from) || lexdb_wcte.hasDmlWctes(s)
 }
 
@@ -26721,6 +27205,7 @@ fn (s: mut &Session) runAutoWithTriggers(stmt: &lexdb_sql.Stmt, params: &[]Val, 
                 match s.firePendingTriggers() {
                     Ok(_) {}
                     Err(x) {
+                        if stmt.kind == lexdb_sql.S_ARCHIVE { abortArchivePending(&s.st, s.id) }
                         lexdb_mview.clearTxn(s.id)
                         if len(s.txn) > 0 {
                             let tx = pop(mut &s.txn)
@@ -26733,6 +27218,7 @@ fn (s: mut &Session) runAutoWithTriggers(stmt: &lexdb_sql.Stmt, params: &[]Val, 
                     }
                 }
                 if len(s.txn) == 0 {
+                    if stmt.kind == lexdb_sql.S_ARCHIVE { abortArchivePending(&s.st, s.id) }
                     return Err(e("TS3609", "The transaction ended in the trigger. The batch has been aborted."))
                 }
                 var kept = collections.copyOf(&s.onCommit)
@@ -26741,6 +27227,7 @@ fn (s: mut &Session) runAutoWithTriggers(stmt: &lexdb_sql.Stmt, params: &[]Val, 
                     match onCommitDo(&st2, mut &s.txn[0], &kept, lim, stmt) {
                         Ok(k) { kept = k }
                         Err(x) {
+                            if stmt.kind == lexdb_sql.S_ARCHIVE { abortArchivePending(&s.st, s.id) }
                             lexdb_mview.clearTxn(s.id)
                             let tx = pop(mut &s.txn)
                             s.adopt(&tx)
@@ -26757,16 +27244,21 @@ fn (s: mut &Session) runAutoWithTriggers(stmt: &lexdb_sql.Stmt, params: &[]Val, 
                     Ok(_) {
                         s.onCommit = kept
                         lexdb_stats.chgEnd(&s.st, s.id, s.auto)
+                        if stmt.kind == lexdb_sql.S_ARCHIVE {
+                            try commitArchivePending(&s.st, s.id)
+                        }
                         return Ok(r)
                     }
                     Err(x) {
+                        if stmt.kind == lexdb_sql.S_ARCHIVE { abortArchivePending(&s.st, s.id) }
                         if ddl { tmpChanged(&s.st, s.id) }
                         tries += 1
-                        if x.state != lexdb_base.S_CONFLICT || tries >= 10 || input.pull || stmt.copy.batchRows > 0 { return Err(x) }
+                        if x.state != lexdb_base.S_CONFLICT || tries >= 10 || input.pull || stmt.copy.batchRows > 0 || stmt.archive.batchRows > 0 { return Err(x) }
                     }
                 }
             }
             Err(x) {
+                if stmt.kind == lexdb_sql.S_ARCHIVE { abortArchivePending(&s.st, s.id) }
                 let _ = lexdb_trigger.popScope(s.id)
                 lexdb_mview.clearTxn(s.id)
                 if len(s.txn) > 0 {
@@ -26777,7 +27269,7 @@ fn (s: mut &Session) runAutoWithTriggers(stmt: &lexdb_sql.Stmt, params: &[]Val, 
                 }
                 s.failed = false
                 tries += 1
-                let again = x.state == lexdb_base.S_CONFLICT && !input.pull && stmt.copy.batchRows == 0
+                let again = x.state == lexdb_base.S_CONFLICT && !input.pull && stmt.copy.batchRows == 0 && stmt.archive.batchRows == 0
                 if !again || tries >= 10 || input.stream || sent { return Err(x) }
             }
         }
@@ -27436,6 +27928,7 @@ fn insteadOfInsertRows(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &le
     var ssc = newScopeIn(st, txn, params, ptypes)
     addWcteWorks(mut &ssc, wr)
     var sel = try planSelect(st, txn, &s.inner[0], params, mut &ssc)
+    pushParquetPrune(st, txn, mut &sel, params)
     bindSel(mut &sel)
     pipeSel(mut &sel)
     let res = try runSel(st, txn, &sel, params, lim)
@@ -27532,4 +28025,351 @@ fn insteadOfDelete(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_
     }
     let noCols: []bool = []
     return insteadOfFinish(st, txn, s, t, params, ptypes, lexdb_trigger.TE_DELETE, [], delRows, &noCols, &"DELETE ")
+}
+
+// ---- Parquet COPY, ARCHIVE TABLE & RESTORE TABLE (design/lexdb-archive.md Section 4)
+
+fn pqSpecsOfCols(cols: &[]OutCol): []lexdb_parquet.ColSpec {
+    var specs: []lexdb_parquet.ColSpec = []
+    for c in cols {
+        append(mut &specs, lexdb_parquet.ColSpec{name: c.name.clone(), oid: c.oid, prec: 0, scale: if c.scale > 0 { c.scale } else { 0 }, nullable: true})
+    }
+    return specs
+}
+
+fn copyOutParquet(txn: &lexdb_store.Txn, s: &lexdb_sql.Stmt, res: Res): Result[Res, DbErr] {
+    var r = res
+    let specs = pqSpecsOfCols(&r.cols)
+    let codec = if s.copy.pqCodec == 0 { 0 } else { lexdb_parquet.CODEC_ZSTD }
+    let zone = txn.sql.zone.clone()
+    let pqBytes = try lexdb_parquet.writeBytes(&specs, &r.rows, codec, s.copy.pqRowGroupRows, &zone)
+    let n = len(r.rows)
+    return Ok(Res{cols: replace(mut &r.cols, []), rows: [[Val.Text(strFromBytes(&pqBytes))]], tag: "COPY " + n.toStr(), hasRows: false, copy: COPY_OUT})
+}
+
+fn copyStreamParquet(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt, sel: &Sel,
+                     params: &[]Val, lim: Limits, out: &fn(int, &[]byte): bool): Result[Res, DbErr] {
+    let n = len(sel.outs)
+    let specs = pqSpecsOfCols(&sel.outs)
+    let codec = if s.copy.pqCodec == 0 { 0 } else { lexdb_parquet.CODEC_ZSTD }
+    let zone = txn.sql.zone.clone()
+    var w = lexdb_parquet.newWriter(&specs, codec, s.copy.pqRowGroupRows, &zone)
+    var b: []byte = withCapacity(COPY_PART * 2)
+    var count = 0
+    {
+        let emit = fn(chunk: &[]byte): Result[Unit, DbErr] {
+            var off = 0
+            let total = len(chunk)
+            while off < total {
+                let rem = total - off
+                let step = if rem > COPY_PART { COPY_PART } else { rem }
+                let at = copyMsgStart(mut &b)
+                for j in 0..step { append(mut &b, chunk[off + j]) }
+                copyMsgEnd(mut &b, at)
+                off += step
+                if len(b) >= COPY_PART {
+                    if !out(n, &b) { return Err(e("08006", "lexdb: the connection was lost during COPY")) }
+                    b = withCapacity(COPY_PART * 2)
+                }
+            }
+            return Ok(Unit{})
+        }
+        try eachRow(st, txn, sel, params, lim, fn(tx: mut &lexdb_store.Txn, r: &[]Val): Result[bool, DbErr] {
+            try w.addRow(r, emit)
+            count += 1
+            return Ok(true)
+        })
+        try w.finish(emit)
+    }
+    if !out(n, &b) { return Err(e("08006", "lexdb: the connection was lost during COPY")) }
+    return Ok(Res{cols: [], rows: [], tag: "COPY " + count.toStr(), hasRows: false, copy: COPY_NONE})
+}
+
+fn gatherCopyBytes(input: &CopyInput, pull: &fn(): CopyPart): Result[[]byte, DbErr] {
+    if !input.pull {
+        if input.fail != "" {
+            if input.proto { return Err(e("08P01", &input.fail)) }
+            return Err(e("57014", &("COPY from stdin failed: " + input.fail)))
+        }
+        return Ok(strToBytes(&input.data))
+    }
+    var out: []byte = []
+    while true {
+        let part = pull()
+        if part.fail != "" {
+            if part.proto { return Err(e("08P01", &part.fail)) }
+            return Err(e("57014", &("COPY from stdin failed: " + part.fail)))
+        }
+        if len(part.data) > 0 {
+            let chunk = strToBytes(&part.data)
+            for i in 0..len(chunk) { append(mut &out, chunk[i]) }
+        }
+        if part.end { break }
+    }
+    return Ok(out)
+}
+
+type PqColMap = record {
+    colMask: []bool
+    pqIndices: []int
+    targets: []int
+}
+
+fn mapParquetCols(meta: &lexdb_parquet.FileMeta, t: &Table, explicit: &[]int): Result[PqColMap, DbErr] {
+    let npq = len(meta.cols)
+    var colMask: []bool = array(npq, false)
+    var pqIndices: []int = []
+    var targets: []int = []
+    if len(explicit) > 0 {
+        if npq != len(explicit) {
+            return Err(e("22P04", &("Parquet column count (" + npq.toStr() + ") does not match COPY column list (" + len(explicit).toStr() + ")")))
+        }
+        for pi in 0..npq {
+            colMask[pi] = true
+            append(mut &pqIndices, pi)
+            append(mut &targets, explicit[pi])
+        }
+        return Ok(PqColMap{colMask: colMask, pqIndices: pqIndices, targets: targets})
+    }
+    for pi in 0..npq {
+        let nm = strings.toLowerAscii(&meta.cols[pi].name)
+        let ci = lexdb_bind.colIndex(&t.cols, &nm)
+        if ci >= 0 && t.cols[ci].name != lexdb_catalog.ROWID && t.cols[ci].genKind == lexdb_sql.GEN_NONE {
+            var dup = false
+            for prev in targets { if prev == ci { dup = true } }
+            if dup {
+                return Err(dupColErr(&meta.cols[pi].name))
+            }
+            colMask[pi] = true
+            append(mut &pqIndices, pi)
+            append(mut &targets, ci)
+        }
+    }
+    return Ok(PqColMap{colMask: colMask, pqIndices: pqIndices, targets: targets})
+}
+
+fn copyFromParquet(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt, t: &Table,
+                   targets: &[]int, names: &[]str, defs: &Defs, fw: &[]Table, lim: Limits,
+                   input: &CopyInput, pull: &fn(): CopyPart): Result[Res, DbErr] {
+    let _nm = names
+    let raw = try gatherCopyBytes(input, pull)
+    let meta = try lexdb_parquet.readMetaBytes(&raw)
+    let explicit: []int = if len(s.names) > 0 { collections.copyOf(targets) } else { [] }
+    let cmap = try mapParquetCols(&meta, t, &explicit)
+    let batch = s.copy.batchRows
+    let zone = txn.sql.zone.clone()
+    let noBounds: []lexdb_parquet.RgBound = []
+    var later: []FkLater = []
+    var up = noUpsert()
+    let noCols: []lexdb_sql.ColDef = []
+    let none: []Val = []
+    let noSubs: []SubRes = []
+    let noSeq: Option[SeqEnv] = None
+    let noEnv = Env{cols: &noCols, row: &none, aggs: &none, params: &none, subs: &noSubs, cur: &none, seq: &noSeq}
+    let where = "COPY " + lexdb_sql.baseName(&s.table) + ", row "
+    var count = 0
+    var rowNum = 0
+    let _stats = try lexdb_parquet.scanBytes(&raw, &cmap.colMask, &noBounds, &zone, fn(pqRow: &[]Val): Result[bool, DbErr] {
+        rowNum += 1
+        var vs: []Val = withCapacity(len(cmap.pqIndices))
+        for pi in cmap.pqIndices {
+            append(mut &vs, if pi < len(pqRow) { pqRow[pi].clone() } else { Val.Null })
+        }
+        let ctx = where + rowNum.toStr()
+        match insertOne(st, txn, t, &cmap.targets, &vs, defs, fw, mut &later, mut &up, &noEnv) {
+            Ok(_) {}
+            Err(x) { return Err(within(x, &ctx)) }
+        }
+        count += 1
+        if batch > 0 && count % batch == 0 {
+            try copyBatchCommit(st, txn, s, t, lim, &where, rowNum, count, batch, fw, mut &later, mut &up)
+        }
+        return Ok(true)
+    })
+    try fkFinish(st, txn, fw, mut &later)
+    return Ok(Res{cols: [], rows: [], tag: "COPY " + count.toStr(), hasRows: false, copy: COPY_NONE})
+}
+
+type ArchivePending = record { tmp: str; target: str }
+
+fn archivePendingKey(sess: int): str { return "arch:" + sess.toStr() }
+
+fn takeArchivePending(st: &lexdb_store.Store, sess: int): Option[ArchivePending] {
+    let k = archivePendingKey(sess)
+    match st.memo.get(&k) {
+        Some(v) {
+            st.memo.del(&k)
+            let z = strings.indexOf(&v, "\x00", 0)
+            if z < 0 { return None }
+            return Some(ArchivePending{tmp: v[0..z].toStr(), target: v[z + 1..len(v)].toStr()})
+        }
+        None { return None }
+    }
+}
+
+fn commitArchivePending(st: &lexdb_store.Store, sess: int): Result[Unit, DbErr] {
+    match takeArchivePending(st, sess) {
+        Some(p) { return lexdb_archive.commitTempFile(&p.tmp, &p.target) }
+        None { return Ok(Unit{}) }
+    }
+}
+
+fn abortArchivePending(st: &lexdb_store.Store, sess: int) {
+    match takeArchivePending(st, sess) {
+        Some(p) { let _rm = fs.remove(&p.tmp) }
+        None {}
+    }
+}
+
+fn archiveStmt(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt, params: &[]Val, ptypes: &[]int,
+               lim: Limits, pc: mut &PlanCache): Result[Res, DbErr] {
+    let t = try needTable(st, txn, &s.table)
+    let who = try lexdb_priv.whoNow(st, txn)
+    try lexdb_priv.needRel(st, txn, &who, &t.name, &"r", &"table")
+    if s.archive.del {
+        try lexdb_priv.needRel(st, txn, &who, &t.name, &"d", &"table")
+    }
+    let target = try lexdb_archive.resolvePath(&s.archive.path, true)
+    if !s.archive.overwrite && fs.exists(&target) {
+        return Err(e("42P07", &("archive file already exists: " + s.archive.path)))
+    }
+    var selStmt = lexdb_sql.newStmt(lexdb_sql.S_SELECT)
+    var specs: []lexdb_parquet.ColSpec = []
+    for i in 0..len(t.cols) {
+        let c = &t.cols[i]
+        if c.name == lexdb_catalog.ROWID || c.genKind != lexdb_sql.GEN_NONE { continue }
+        append(mut &selStmt.items, lexdb_sql.SelItem{star: false, qual: "", expr: Some(Expr.Col(c.name.clone(), -1)), alias: c.name.clone(), spell: c.spell.clone()})
+        append(mut &specs, lexdb_parquet.ColSpec{name: c.name.clone(), oid: c.typ.oid, prec: c.typ.prec, scale: c.typ.scale, nullable: !c.notNull})
+    }
+    append(mut &selStmt.from, lexdb_sql.FromItem{table: t.name.clone(), alias: lexdb_sql.baseName(&t.name), join: lexdb_sql.J_FIRST, on: None, sub: -1, cols: [], work: -1, lateral: false, using: [], natural: false, comma: false})
+    selStmt.where = s.where.clone()
+    selStmt.subs = s.subs.clone()
+    selStmt.wins = s.wins.clone()
+    selStmt.params = s.params
+
+    var sc = newScopeIn(st, txn, params, ptypes)
+    var sel = try planSelect(st, txn, &selStmt, params, mut &sc)
+    bindSel(mut &sel)
+    pipeSel(mut &sel)
+
+    let tmp = lexdb_archive.tempPathFor(&target)
+    var of = try lexdb_archive.openWrite(&tmp)
+    let zone = txn.sql.zone.clone()
+    let codec = if s.archive.codec == 0 { 0 } else { lexdb_parquet.CODEC_ZSTD }
+    var w = lexdb_parquet.newWriter(&specs, codec, s.archive.rowGroupRows, &zone)
+    var count = 0
+    var writeErr: Option[DbErr] = None
+    {
+        let emit = fn(chunk: &[]byte): Result[Unit, DbErr] {
+            return of.write(chunk)
+        }
+        let scanRes = eachRow(st, txn, &sel, params, lim, fn(tx: mut &lexdb_store.Txn, r: &[]Val): Result[bool, DbErr] {
+            try w.addRow(r, emit)
+            count += 1
+            return Ok(true)
+        })
+        match scanRes {
+            Ok(_) {
+                match w.finish(emit) {
+                    Ok(_) {}
+                    Err(x) { writeErr = Some(x) }
+                }
+            }
+            Err(x) { writeErr = Some(x) }
+        }
+    }
+    match writeErr {
+        Some(x) { of.abortAndRemove(); return Err(x) }
+        None {}
+    }
+    match of.syncAndClose() {
+        Ok(_) {}
+        Err(x) { of.abortAndRemove(); return Err(x) }
+    }
+    if s.archive.del {
+        var delStmt = lexdb_sql.newStmt(lexdb_sql.S_DELETE)
+        delStmt.table = t.name.clone()
+        delStmt.where = s.where.clone()
+        delStmt.subs = s.subs.clone()
+        delStmt.wins = s.wins.clone()
+        delStmt.params = s.params
+        match delete(st, txn, &delStmt, params, ptypes, lim, pc) {
+            Ok(_) {}
+            Err(x) { let _rm = fs.remove(&tmp); return Err(x) }
+        }
+        if txn.inBlock() {
+            match lexdb_archive.commitTempFile(&tmp, &target) {
+                Ok(_) {}
+                Err(x) { let _rm = fs.remove(&tmp); return Err(x) }
+            }
+        } else {
+            st.memo.put(&archivePendingKey(txn.sql.sess), &(tmp + "\x00" + target))
+        }
+    } else {
+        match lexdb_archive.commitTempFile(&tmp, &target) {
+            Ok(_) {}
+            Err(x) { let _rm = fs.remove(&tmp); return Err(x) }
+        }
+    }
+    return Ok(tagOnly(&("ARCHIVE " + count.toStr())))
+}
+
+fn restoreStmt(st: &lexdb_store.Store, txn: mut &lexdb_store.Txn, s: &lexdb_sql.Stmt, lim: Limits): Result[Res, DbErr] {
+    let t = try needTable(st, txn, &s.table)
+    let who = try lexdb_priv.whoNow(st, txn)
+    try lexdb_priv.needRel(st, txn, &who, &t.name, &"a", &"table")
+    let batch = s.archive.batchRows
+    if batch > 0 && txn.inBlock() {
+        return Err(e("25001", "lexdb: RESTORE with batch_rows cannot run inside a transaction block"))
+    }
+    let path = try lexdb_archive.resolvePath(&s.archive.path, false)
+    let meta = try lexdb_parquet.readMetaFile(&path)
+    let noExp: []int = []
+    let cmap = try mapParquetCols(&meta, &t, &noExp)
+    let defs = try defaultsOf(st, txn, &t)
+    let fw = try fkTables(st, txn, &t, true, false)
+    var up = noUpsert()
+    if s.archive.onConflictNothing {
+        up.mode = lexdb_sql.CONFLICT_NOTHING
+        if lexdb_catalog.hasPk(&t) { append(mut &up.arb, -1) }
+        for i in 0..len(t.indexes) {
+            if t.indexes[i].unique { append(mut &up.arb, i) }
+        }
+    }
+    let zone = txn.sql.zone.clone()
+    let noBounds: []lexdb_parquet.RgBound = []
+    var later: []FkLater = []
+    let noCols: []lexdb_sql.ColDef = []
+    let none: []Val = []
+    let noSubs: []SubRes = []
+    let noSeq: Option[SeqEnv] = None
+    let noEnv = Env{cols: &noCols, row: &none, aggs: &none, params: &none, subs: &noSubs, cur: &none, seq: &noSeq}
+    let where = "RESTORE " + lexdb_sql.baseName(&s.table) + ", row "
+    var inserted = 0
+    var rowNum = 0
+    let _stats = try lexdb_parquet.scanFile(&path, &cmap.colMask, &noBounds, &zone, fn(pqRow: &[]Val): Result[bool, DbErr] {
+        rowNum += 1
+        var vs: []Val = withCapacity(len(cmap.pqIndices))
+        for pi in cmap.pqIndices {
+            append(mut &vs, if pi < len(pqRow) { pqRow[pi].clone() } else { Val.Null })
+        }
+        let ctx = where + rowNum.toStr()
+        match insertOne(st, txn, &t, &cmap.targets, &vs, &defs, &fw, mut &later, mut &up, &noEnv) {
+            Ok(opt) {
+                match opt {
+                    Some(_) {
+                        inserted += 1
+                        if batch > 0 && inserted % batch == 0 {
+                            try copyBatchCommit(st, txn, s, &t, lim, &where, rowNum, inserted, batch, &fw, mut &later, mut &up)
+                        }
+                    }
+                    None {}
+                }
+            }
+            Err(x) { return Err(within(x, &ctx)) }
+        }
+        return Ok(true)
+    })
+    try fkFinish(st, txn, &fw, mut &later)
+    return Ok(tagOnly(&("RESTORE " + inserted.toStr())))
 }

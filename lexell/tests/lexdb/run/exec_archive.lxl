@@ -1,0 +1,245 @@
+// lexdb_exec + lexdb_archive: Slice A3 end-to-end test suite
+// (COPY ... FORMAT parquet, --archive-dir confinement, ARCHIVE TABLE,
+// RESTORE TABLE, schema evolution, 1 ms fork restore, real-FS hole-punch
+// st_blocks reclamation, and contextual keywords).
+// expect: copy parquet roundtrip: COPY 4; COPY 4; same true
+// expect: copy parquet query: COPY 2; 1|alpha|1.5; 3|gamma|3.5
+// expect: copy parquet stream: COPY 4; magic PAR1; same true
+// expect: copy parquet batch: COPY 4; rows 4
+// expect: copy parquet opts rejected: header 0A000; delim 42601; badfmt 22023; fromcomp 22023
+// expect: confinement unconfigured: 42501
+// expect: confinement traversal: abs 42501; dotdot 42501; mid 42501; symlink 42501
+// expect: archive delete: ARCHIVE 30; rdel true; live 20
+// expect: archive overwrite: default 42P07; overwrite ARCHIVE 20
+// expect: archive readonly: ARCHIVE 20; live 20
+// expect: restore evolve: RESTORE 30; total 50; added 99; widened true
+// expect: restore conflict: err 23505; nothing RESTORE 0; total 50
+// expect: restore batch: RESTORE 30; inblock 25001
+// expect: fork restore: primary 20; fork 50
+// expect: contextual keywords: ok 1|keep
+// expect: hole punch: archived ARCHIVE 4000; rdel true; shrunk true
+import "fs"
+import "os"
+import "strings"
+import "time"
+import "../../../cmd/lexdb_base"
+import "../../../cmd/lexdb_archive"
+import "../../../cmd/lexdb_disk"
+import "../../../cmd/lexdb_store"
+import "../../../cmd/lexdb_sql"
+import "../../../cmd/lexdb_ops"
+import "../../../cmd/lexdb_parse"
+import "../../../cmd/lexdb_exec"
+
+fn q(s: mut &lexdb_exec.Session, sql: str): str {
+    match s.exec(&sql) {
+        Ok(rs) {
+            let r = &rs[len(rs) - 1]
+            if !r.hasRows { return r.tag.clone() }
+            var out: []str = []
+            for row in r.rows {
+                var vs: []str = []
+                for v in row { append(mut &vs, if lexdb_ops.isNull(&v) { "NULL" } else { lexdb_sql.text(&v) }) }
+                append(mut &out, strings.join(&vs, "|"))
+            }
+            return strings.join(&out, "; ")
+        }
+        Err(e) { return e.state.clone() }
+    }
+}
+
+fn copyOutBytes(s: mut &lexdb_exec.Session, sql: str): str {
+    let rs = s.exec(&sql).unwrap()
+    let r = &rs[len(rs) - 1]
+    if r.copy != lexdb_exec.COPY_OUT { panic("expected COPY_OUT") }
+    return lexdb_sql.text(&r.rows[0][0])
+}
+
+fn copyInBytes(s: mut &lexdb_exec.Session, sql: str, data: &str): str {
+    let stmts = lexdb_parse.parse(&sql).unwrap()
+    let none: []lexdb_sql.Val = []
+    let nt: []int = []
+    match s.run(&stmts[0], &none, &nt) {
+        Ok(r) {
+            if r.copy != lexdb_exec.COPY_IN { return "not COPY_IN" }
+            match s.copyIn(&stmts[0], lexdb_exec.CopyInput{have: true, data: data.clone(), fail: "", proto: false, stream: false, pull: false}) {
+                Ok(r2) { return r2.tag.clone() }
+                Err(e) { return e.state.clone() }
+            }
+        }
+        Err(e) { return e.state.clone() }
+    }
+}
+
+// Parse CopyData ('d' + u32be len + payload) frames from runOut streaming.
+fn extractCopyData(framed: &[byte]): []byte {
+    var out: []byte = []
+    var i = 0
+    while i + 5 <= len(framed) {
+        if framed[i] != 'd' { panic("expected CopyData frame 'd'") }
+        let mlen = (int(framed[i + 1]) << 24) | (int(framed[i + 2]) << 16) | (int(framed[i + 3]) << 8) | int(framed[i + 4])
+        let plen = mlen - 4
+        if i + 5 + plen > len(framed) { panic("truncated CopyData frame") }
+        for j in 0..plen { append(mut &out, framed[i + 5 + j]) }
+        i += 5 + plen
+    }
+    return out
+}
+
+fn opts(): lexdb_store.Options {
+    return lexdb_store.Options{cacheBytes: 2 * 1024 * 1024, segBytes: 512 * 1024, ckptBytes: 512 * 1024, snapNodes: 100000}
+}
+
+fn main() {
+    let tag = os.pid().toStr() + "-" + time.monotonicNs().toStr()
+    let baseDir = fs.join(&os.tempDir(), &("lexdb-arch-test-" + tag))
+    let archDir = fs.join(&baseDir, "archive")
+    let outDir = fs.join(&baseDir, "outside")
+    let dbDir = fs.join(&baseDir, "realdb")
+    let _m1 = fs.mkdirAll(&archDir)
+    let _m2 = fs.mkdirAll(&outDir)
+    let _m3 = fs.mkdirAll(&dbDir)
+
+    let fsSim = lexdb_disk.sim(77)
+    lexdb_store.run(fsSim, opts(), fn(st: lexdb_store.Store): int {
+        lexdb_exec.bootstrap(&st).unwrap()
+        var s = lexdb_exec.newSession(st.share())
+
+        // Test 1: COPY TO/FROM FORMAT parquet across types + NULLs + query + stream + batch_rows
+        let _c1 = q(mut &s, "create table tp (id int primary key, b bool, i8 bigint, f8 double precision, n numeric(10,2), t text, d date, bt bytea)")
+        let _i1 = q(mut &s, "insert into tp values (1, true, 10000000000, 1.5, 12.34, 'alpha', '2025-01-10', E'\\\\x0102'), (2, false, NULL, 2.5, NULL, NULL, '2025-02-10', NULL), (3, true, -42, 3.5, 99.00, 'gamma', '2025-03-10', E'\\\\xff'), (4, NULL, 0, NULL, -1.25, 'delta', NULL, E'\\\\x00')")
+        let pqAll = copyOutBytes(mut &s, "copy tp to stdout with (format parquet)")
+        let pqTag = q(mut &s, "copy tp to stdout with (format parquet)")
+        let _c2 = q(mut &s, "create table tp2 (id int primary key, b bool, i8 bigint, f8 double precision, n numeric(10,2), t text, d date, bt bytea)")
+        let inTag = copyInBytes(mut &s, "copy tp2 from stdin with (format parquet)", &pqAll)
+        let same = q(mut &s, "select id, b, i8, f8, n, t, d, encode(bt, 'hex') from tp order by id") ==
+                   q(mut &s, "select id, b, i8, f8, n, t, d, encode(bt, 'hex') from tp2 order by id")
+        println("copy parquet roundtrip: " + pqTag + "; " + inTag + "; same " + same.toStr())
+
+        let pqQ = copyOutBytes(mut &s, "copy (select id, t, f8 from tp where id in (1, 3) order by id) to stdout with (format parquet, compression 'none', row_group_rows 2)")
+        let _c3 = q(mut &s, "create table tpq (id int primary key, t text, f8 double precision)")
+        let inQ = copyInBytes(mut &s, "copy tpq (id, t, f8) from stdin with (format parquet)", &pqQ)
+        println("copy parquet query: " + inQ + "; " + q(mut &s, "select id, t, f8 from tpq order by id"))
+
+        // Streaming copyOut (runOut)
+        let stmtsOut = lexdb_parse.parse("copy tp to stdout with (format parquet)").unwrap()
+        var pcOut = lexdb_exec.oneShot()
+        var framed: []byte = []
+        let stRes = s.runOut(&stmtsOut[0], &[], &[], mut &pcOut, fn(n: int, b: &[]byte): bool {
+            for k in 0..len(b) { append(mut &framed, b[k]) }
+            return true
+        }).unwrap()
+        let rawStream = extractCopyData(&framed)
+        let magic = strFromBytes(&rawStream[0..4])
+        let _c4 = q(mut &s, "create table tps (id int primary key, b bool, i8 bigint, f8 double precision, n numeric(10,2), t text, d date, bt bytea)")
+        let _inS = copyInBytes(mut &s, "copy tps from stdin with (format parquet)", &strFromBytes(&rawStream))
+        let sameS = q(mut &s, "select id, b, i8, f8, n, t, d, encode(bt, 'hex') from tp order by id") ==
+                    q(mut &s, "select id, b, i8, f8, n, t, d, encode(bt, 'hex') from tps order by id")
+        println("copy parquet stream: " + stRes.tag + "; magic " + magic + "; same " + sameS.toStr())
+
+        // batch_rows on COPY FROM parquet
+        let _c5 = q(mut &s, "create table tpb (id int primary key, b bool, i8 bigint, f8 double precision, n numeric(10,2), t text, d date, bt bytea)")
+        let inB = copyInBytes(mut &s, "copy tpb from stdin with (format parquet, batch_rows 2)", &pqAll)
+        println("copy parquet batch: " + inB + "; rows " + q(mut &s, "select count(*) from tpb"))
+
+        // Rejected incompatible options
+        println("copy parquet opts rejected: header " + q(mut &s, "copy tp to stdout with (format parquet, header true)") +
+                "; delim " + q(mut &s, "copy tp to stdout with (format parquet, delimiter ',')") +
+                "; badfmt " + q(mut &s, "copy tp to stdout with (format parquet, compression 'lz4')") +
+                "; fromcomp " + q(mut &s, "copy tp from stdin with (format parquet, compression 'zstd')"))
+
+        // Test 2: --archive-dir security confinement
+        let _m = q(mut &s, "create table metrics (ts int primary key, val int not null, note text)")
+        let _mi = q(mut &s, "insert into metrics select g, g * 10, 'r' || g from generate_series(1, 50) g")
+        lexdb_archive.setArchiveDir(&"")
+        println("confinement unconfigured: " + q(mut &s, "archive table metrics to 'x.parquet'"))
+
+        lexdb_archive.setArchiveDir(&archDir)
+        let outsideFile = fs.join(&outDir, "secret.parquet")
+        let symPath = fs.join(&archDir, "escape_link.parquet")
+        let _sf = fs.symlink(&outsideFile, &symPath)
+        println("confinement traversal: abs " + q(mut &s, "archive table metrics to '/etc/passwd'") +
+                "; dotdot " + q(mut &s, "archive table metrics to '../escape.parquet'") +
+                "; mid " + q(mut &s, "archive table metrics to 'a/../../b.parquet'") +
+                "; symlink " + q(mut &s, "archive table metrics to 'escape_link.parquet'"))
+
+        // Test 3: ARCHIVE TABLE with delete = true (OP_DELRANGE fast path) + overwrite + read-only
+        let rd0 = lexdb_exec.rangeDeletes()
+        let aDel = q(mut &s, "archive table metrics where ts <= 30 to 'jan.parquet' with (delete = true, row_group_rows = 10)")
+        let rd1 = lexdb_exec.rangeDeletes()
+        println("archive delete: " + aDel + "; rdel " + (rd1 > rd0).toStr() + "; live " + q(mut &s, "select count(*) from metrics"))
+
+        let ow1 = q(mut &s, "archive table metrics to 'jan.parquet'")
+        let ow2 = q(mut &s, "archive table metrics to 'jan_copy.parquet' with (overwrite = true)")
+        let ow3 = q(mut &s, "archive table metrics to 'jan_copy.parquet' with (overwrite = true)")
+        println("archive overwrite: default " + ow1 + "; overwrite " + ow3)
+
+        let _ro1 = q(mut &s, "begin read only")
+        let roA = q(mut &s, "archive table metrics to 'ro.parquet'")
+        let _ro2 = q(mut &s, "commit")
+        println("archive readonly: " + roA + "; live " + q(mut &s, "select count(*) from metrics"))
+
+        // Test 4: RESTORE TABLE after schema evolution (ADD COLUMN DEFAULT, DROP COLUMN, ALTER TYPE widen)
+        let _e1 = q(mut &s, "alter table metrics add column tag int default 99")
+        let _e2 = q(mut &s, "alter table metrics drop column note")
+        let _e3 = q(mut &s, "alter table metrics alter column val type bigint")
+        let rTag = q(mut &s, "restore table metrics from 'jan.parquet'")
+        let addedOk = q(mut &s, "select min(tag) from metrics where ts <= 30")
+        let widenOk = (q(mut &s, "select sum(val) from metrics where ts = 30") == "300").toStr()
+        println("restore evolve: " + rTag + "; total " + q(mut &s, "select count(*) from metrics") + "; added " + addedOk + "; widened " + widenOk)
+
+        // Test 5: RESTORE TABLE on_conflict = 'nothing' vs default 23505 + batch_rows
+        let cErr = q(mut &s, "restore table metrics from 'jan.parquet'")
+        let cNoth = q(mut &s, "restore table metrics from 'jan.parquet' with (on_conflict = 'nothing')")
+        println("restore conflict: err " + cErr + "; nothing " + cNoth + "; total " + q(mut &s, "select count(*) from metrics"))
+
+        let _del30 = q(mut &s, "delete from metrics where ts <= 30")
+        let rBatch = q(mut &s, "restore table metrics from 'jan.parquet' with (batch_rows = 7)")
+        let _b1 = q(mut &s, "begin")
+        let rInBlk = q(mut &s, "restore table metrics from 'jan.parquet' with (batch_rows = 5)")
+        let _b2 = q(mut &s, "rollback")
+        println("restore batch: " + rBatch + "; inblock " + rInBlk)
+
+        // Test 6: Restore into a 1 ms database fork leaving primary untouched
+        let _delAgain = q(mut &s, "delete from metrics where ts <= 30")
+        let _fk0 = q(mut &s, "create database arch_fork template lexdb")
+        var sf = lexdb_exec.newSession(st.share())
+        sf.attach(&"arch_fork").unwrap()
+        let _fkR = q(mut &sf, "restore table metrics from 'jan.parquet'")
+        println("fork restore: primary " + q(mut &s, "select count(*) from metrics") + "; fork " + q(mut &sf, "select count(*) from metrics"))
+        sf.close()
+
+        // Test 8: Contextual keywords (archive & restore remain usable identifiers)
+        let _kw1 = q(mut &s, "create table archive (restore int primary key, archive text)")
+        let _kw2 = q(mut &s, "insert into archive values (1, 'keep')")
+        println("contextual keywords: ok " + q(mut &s, "select restore, archive from archive"))
+
+        s.close()
+        return 0
+    }).unwrap()
+
+    // Test 7: Real filesystem Archive + Delete (OP_DELRANGE) + CHECKPOINT -> st_blocks shrinks
+    lexdb_archive.setArchiveDir(&archDir)
+    let realFs = lexdb_disk.real(&dbDir)
+    lexdb_store.run(realFs, opts(), fn(st: lexdb_store.Store): int {
+        lexdb_exec.bootstrap(&st).unwrap()
+        var s = lexdb_exec.newSession(st.share())
+        let _t = q(mut &s, "create table events (ts int primary key, pad text not null)")
+        let _ins = q(mut &s, "insert into events select g, repeat('x', 500) from generate_series(1, 5000) g")
+        st.checkpointAll().unwrap()
+        let dataPath = fs.join(&dbDir, "data.lxdb")
+        let beforeBlocks = fs.stat(&dataPath).unwrap().blocks
+        let rd0 = lexdb_exec.rangeDeletes()
+        let aTag = q(mut &s, "archive table events where ts <= 4000 to 'big_slice.parquet' with (delete = true)")
+        let rd1 = lexdb_exec.rangeDeletes()
+        st.checkpointAll().unwrap()
+        st.checkpointAll().unwrap()
+        let afterBlocks = fs.stat(&dataPath).unwrap().blocks
+        let shrunk = afterBlocks < beforeBlocks
+        println("hole punch: archived " + aTag + "; rdel " + (rd1 > rd0).toStr() + "; shrunk " + shrunk.toStr())
+        s.close()
+        return 0
+    }).unwrap()
+
+    let _rm = fs.removeAll(&baseDir)
+}
