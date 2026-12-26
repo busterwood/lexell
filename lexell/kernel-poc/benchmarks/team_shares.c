@@ -49,8 +49,8 @@ static long wio(int c,const char*b,long n){for(;;){long r=write(c,b,n);if(r>=0||
 static int rd(int c,void*b,int n){int g=0;while(g<n){long r=rio(c,(char*)b+g,n-g);if(r<=0)return -1;g+=r;}return 0;}
 static int wr(int c,const void*b,int n){int g=0;while(g<n){long r=wio(c,(const char*)b+g,n-g);if(r<=0)return -1;g+=r;}return 0;}
 #ifdef MIXED
-// The normal service on a port of the nodes' own, which is never sealed: the system, which
-// alone may use it, is clear beside the sealed teams.
+// The normal server is no service and on a port of the nodes' own, which is never sealed:
+// the system, which alone may use it, is clear beside the sealed teams.
 static const int PORT[2]={8080,9440},WIRE[2]={30007,9440},QOS[2]={1,2};
 #else
 static const int PORT[2]={8080,8081},WIRE[2]={30007,30008},QOS[2]={1,2};
@@ -69,6 +69,9 @@ static void*conn(void*p){int c=(int)(long)p,one=1;setsockopt(c,IPPROTO_TCP,TCP_N
   else{for(;;){long r=rio(c,b,65536);if(r<=0)break;}}}
  close(c);free(b);return 0;}
 static void serve(int k){if(QOS[k]==1&&syscall(1452,1,0,0,0,0))die("class");
+#ifdef MIXED
+ if(k==URG)
+#endif
  service(11+k,0,VIP+k,WIRE[k]);
  int l=socket(AF_INET,SOCK_STREAM,0),one=1;setsockopt(l,SOL_SOCKET,SO_REUSEADDR,&one,sizeof one);struct sockaddr_in a=ad(0,PORT[k]);
  if(bind(l,(void*)&a,sizeof a)||listen(l,128))die("listen");puts("SERVING");
@@ -78,7 +81,11 @@ static void*udpsink(void*x){(void)x;int s=socket(AF_INET,SOCK_DGRAM,0);struct so
 // ---- node 2: a process for each sender, told what to do through a pipe
 struct cmd{int op,k,n,udp;double secs;};
 struct rep{double tcp,udp,p50,p99;long n;};
-static int cn(int k,char m){int c=socket(AF_INET,SOCK_STREAM,0),one=1;struct sockaddr_in a=ad(VIP+k,PORT[k]);if(connect(c,(void*)&a,sizeof a)){close(c);return -1;}
+static int cn(int k,char m){int c=socket(AF_INET,SOCK_STREAM,0),one=1;struct sockaddr_in a=ad(VIP+k,PORT[k]);
+#ifdef MIXED
+ if(k==NOR)a=ad(N1,PORT[k]);
+#endif
+ if(connect(c,(void*)&a,sizeof a)){close(c);return -1;}
  setsockopt(c,IPPROTO_TCP,TCP_NODELAY,&one,sizeof one);char b;if(wr(c,&m,1)||rd(c,&b,1))die("hello");return c;}
 static int cnr(int k,char m){int c=-1;for(int i=0;i<200&&c<0;i++){c=cn(k,m);if(c<0)usleep(20000);}if(c<0)die("connect");return c;}
 static volatile int stop;
