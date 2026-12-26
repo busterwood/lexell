@@ -168,14 +168,58 @@ not by connection: a team with a hundred connections gets no more than a team wi
   it goes to; a program that is `batch` stays `batch`.
 - A datagram cannot wait. One of a team that is ahead of its share while others wait is
   refused, as when the card's queue is full (`EIO`).
-- **Nothing is a speed limit.** A team that is alone gets the whole link, and one that was
-  silent has saved nothing.
+- **A share is not a speed limit.** A team that is alone gets the whole link, and one that was
+  silent has saved nothing. The two speed limits are the settings below.
 - **The share is of what each node sends.** It is not a share of what a node receives: other
   nodes' senders are not slowed for it. It is also no share of a queue outside the node: what
   is already on its way, at the switch or at the receiver, is served as it comes, and one
   connection still sends no more than its window in each round trip.
 - A node older than this refuses a grant that names `share` (`TEAM_GRANT_SIG_INVALID`).
   Grants without it are as before.
+
+### A slower network behind the card, and speed limits
+
+Shares decide who goes next where the node's own network card is the slowest place on the
+way. If the switch or the provider's limit is slower, the queue forms there, where nobody
+knows teams or classes. Two optional settings keep the traffic within a speed. **Both limit
+what a node sends, not what it receives.**
+
+- **`link_mbit`**, a line in the node's `lexplex.conf`: what the node may send, in Mbit/s
+  (1..1000000).
+
+  ```
+  link_mbit=940
+  ```
+
+  Set it **a little below the real speed**, some 5 %: only then does the queue form in the
+  node, where shares and priorities hold, and not behind it. With it, shares also hold
+  between sealed and unsealed traffic. It takes effect when `lexplex` starts.
+- **`cap_mbit`**, a field of a service in `lex.yaml` (`capMbit` in a deploy request): what
+  the service may send from each node, in Mbit/s (1..1000000). All its replicas on one node
+  share it.
+
+  ```yaml
+    - service: exporter
+      rootfs: ./rootfs/exporter
+      entry: /bin/app
+      cap_mbit: 200
+  ```
+
+  Deploy the service again to change the cap, or without the field to remove it.
+  `lexctl rollback` keeps it. A node takes caps for at most 128 services, and a deploy of one
+  more is refused.
+- A cap gives no right to a share, and a capped service holds up no other.
+- Counted is what goes on the wire: headers, sealing and Ethernet's framing included, and
+  also retransmissions and acknowledgements, which are never held back. A program sees some
+  4 % less than the setting as its data.
+- A datagram ahead of its time is refused, as when the card's queue is full (`EIO`).
+- Traffic within a node (loopback) is neither limited nor counted. So are ARP, ping answers
+  and the few frames of LexWire's own handshake.
+- A cap is on what the service's own sockets send. What a client outside gets through an
+  ingress port or the HTTP ingress is sent by `lexplex`, which the cap does not limit.
+- **Older nodes** ignore both settings. A node whose kernel is older than its `lexplex` says so
+  in its log and runs without them. While the leader is older, a deploy drops `cap_mbit`:
+  deploy the service again after the upgrade.
 
 ### A team's users
 
