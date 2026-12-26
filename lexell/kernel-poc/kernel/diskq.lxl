@@ -38,13 +38,16 @@ pub type TeamAcct = value record {
     pub urg: u64                         // urgent time lately, within the allowance
     pub classV: u64                      // the present among the team's classes
     pub cvt: [4]u64
+    pub unwritten: u64                   // bytes it has written since the last sync
 }
 
 pub type Acct = value record {
     pub present: u64                     // virtual time of the team served last
     pub total: u64                       // time the server has given lately
     pub totalEpoch: u32
-    pub pad: u32
+    pub asked: u32                       // syncs answered together, not yet charged ...
+    pub syncUs: u64                      // ... and the time they took
+    pub askTag: [32]u32                  // who asked for them
     pub teams: [64]TeamAcct
 }
 
@@ -172,6 +175,7 @@ fn slotOf(core: &tcb.CoreLocal, pm: arch.PhysMapper, a: mut &Acct, team: u16, no
     a.teams[t].urgEpoch = 0
     a.teams[t].classV = 0
     for c in 0..4 { a.teams[t].cvt[c] = 0 }
+    a.teams[t].unwritten = 0
     var share: u16 = 0
     var pct: u16 = 0
     weigh(core, pm, team, mut &share, mut &pct)
@@ -290,7 +294,7 @@ pub fn nextSync(core: &tcb.CoreLocal, slot: int, pm: arch.PhysMapper): int {
 }
 
 // The server has answered the request in slot c: its time is its team's. Called before the
-// request is finished or goes on.
+// request is finished or goes on. settle() follows the last answer of a batch.
 pub fn answered(core: &tcb.CoreLocal, slot: int, pm: arch.PhysMapper, c: int) {
     let fs = core.lexfsPtrRo(slot)
     if fs.chanPagesPhys == 0 || (fs.activeMask & (u32(1) << c)) == 0 { return }
@@ -298,9 +302,61 @@ pub fn answered(core: &tcb.CoreLocal, slot: int, pm: arch.PhysMapper, c: int) {
     if cs.share.acctPhys == 0 { return }
     let pIdx = 1 + (c / 6)
     let hdr = pm.sliceMut[lexfs.LexFsShmHdr](fs.shmPhys[pIdx] + u64((c % 6) * 640), 1)
-    let moved = if hdr[0].op == lexfs.OP_WRITE { hdr[0].length } else { u64(hdr[0].respDataLen) }
-    let bytes = if moved > lexfs.LEXFS_BULK_MAX { lexfs.LEXFS_BULK_MAX } else { moved }
-    charge(core, slot, pm, cs.share.slotTag[c], estimate(bytes))
+    let tag = cs.share.slotTag[c]
+    var us: u64 = 0
+    let ctrl = pm.sliceMut[lexfs.LexFsChanCtrl](fs.shmPhys[0] + 640, 1)
+    if ctrl[0].serverVersion == lexfs.LEXFS_SHM_VERSION && core.tscPerMs != 0 {
+        let cost = pm.sliceMut[u32](fs.shmPhys[0] + lexfs.LEXFS_COST_OFF, lexfs.LEXFS_CHAN_SLOTS)
+        us = u64(cost[c]) * 1_024_000 / core.tscPerMs
+    } else {
+        let moved = if hdr[0].op == lexfs.OP_WRITE { hdr[0].length } else { u64(hdr[0].respDataLen) }
+        us = estimate(if moved > lexfs.LEXFS_BULK_MAX { lexfs.LEXFS_BULK_MAX } else { moved })
+    }
+    let a = mut &pm.sliceMut[Acct](cs.share.acctPhys, 1)[0]
+    if hdr[0].op == lexfs.OP_SYNC && a.asked < 32 {
+        a.askTag[int(a.asked)] = tag
+        a.asked += 1
+        a.syncUs += us
+        return
+    }
+    if hdr[0].op == lexfs.OP_WRITE && hdr[0].respStatus >= 0 {
+        let t = slotOf(core, pm, a, u16(tag & 0xffff), core.ticksNow())
+        a.teams[t].unwritten += hdr[0].length
+    }
+    charge(core, slot, pm, tag, us)
+}
+
+// Charges the syncs of a batch of answers. A sync writes what anyone has written, so its
+// time is divided by what each team had unwritten, not between those who asked.
+pub fn settle(core: &tcb.CoreLocal, slot: int, pm: arch.PhysMapper) {
+    let fs = core.lexfsPtrRo(slot)
+    if fs.chanPagesPhys == 0 { return }
+    let phys = pm.sliceMut[lexfs.LexFsChanState](fs.chanPagesPhys, 1)[0].share.acctPhys
+    if phys == 0 { return }
+    let a = mut &pm.sliceMut[Acct](phys, 1)[0]
+    if a.asked == 0 { return }
+    var all: u64 = 0
+    for i in 0..64 {
+        if a.teams[i].used { all += a.teams[i].unwritten }
+    }
+    if all == 0 {
+        // Nothing was written since: those who asked share it.
+        for k in 0..int(a.asked) { charge(core, slot, pm, a.askTag[k], a.syncUs / u64(a.asked)) }
+    } else {
+        for i in 0..64 {
+            if !a.teams[i].used || a.teams[i].unwritten == 0 { continue }
+            let tag = u32(a.teams[i].id) | (u32(wlm.QOS_INTERACTIVE) << lexfs.TAG_CLS_SHIFT)
+            var cls = tag
+            for k in 0..int(a.asked) {
+                if (a.askTag[k] & 0xffff) == u32(a.teams[i].id) { cls = a.askTag[k] }
+            }
+            let part = a.syncUs * a.teams[i].unwritten / all
+            a.teams[i].unwritten = 0
+            charge(core, slot, pm, cls, part)
+        }
+    }
+    a.asked = 0
+    a.syncUs = 0
 }
 
 // The server has given `us` microseconds to the request of a tag.
@@ -334,6 +390,5 @@ pub fn charge(core: &tcb.CoreLocal, slot: int, pm: arch.PhysMapper, tag: u32, us
     a.teams[t].cvt[cls] = txq.catchUp(a.teams[t].cvt[cls], a.teams[t].classV) +% us * txq.classCost(cls)
 }
 
-// What a request the server has just answered cost it, by its size: for a server that does
-// not say.
+// What a request cost the server, by its size: for one that does not say.
 pub fn estimate(bytes: u64): u64 { return 20 + bytes / 256 }

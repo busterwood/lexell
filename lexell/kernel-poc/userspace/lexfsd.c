@@ -18,6 +18,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/sysinfo.h>
+#include <x86intrin.h>
 #include <unistd.h>
 
 #ifndef ENODATA
@@ -38,6 +39,10 @@
 #define LEXFS_SHM_VERSION     2U
 #define LEXFS_SHM_VERSION_V3  3U
 #define LEXFS_SHM_VERSION_V4  4U
+#define LEXFS_SHM_VERSION_V5  5U  /* and says how long each request took */
+/* In the first page, after the channel control: by slot, the time its last request took,
+ * in units of 1024 TSC ticks. The kernel charges it to who asked. */
+#define LEXFS_COST_OFF        1472
 #define LEXFS_SHM_PAGES       17
 #define LEXFS_SHM_V3_PAGES    19
 #define LEXFS_SHM_V4_PAGES    7
@@ -5431,6 +5436,11 @@ static int mount_filesystem(const char *dev_path) {
     return 0;
 }
 
+static uint32_t request_cost(uint64_t ticks) {
+    ticks >>= 10;
+    return ticks > 0x7fffffffULL ? 0x7fffffffU : (uint32_t)ticks;
+}
+
 int main(int argc, char **argv) {
     const char *dev = NULL;
     for (int i = 1; i < argc; i++) {
@@ -5512,6 +5522,10 @@ int main(int argc, char **argv) {
     hdr->cache_misses = G.cache_misses;
     hdr->pinned_ro_pages = G.pinned_ro_pages;
 
+    /* Tells the kernel that the times are written, which it then believes. */
+    uint32_t *cost = (uint32_t *)(shm + LEXFS_COST_OFF);
+    ctrl->pad = LEXFS_SHM_VERSION_V5;
+
     long rc = syscall(SYS_LEXELL_FS_POLL, handle, 0L);
     while (!g_stop && rc > 0 && !G.dev_stale) {
         uint32_t head = *(volatile uint32_t *)&ctrl->req_head;
@@ -5556,6 +5570,7 @@ int main(int argc, char **argv) {
                             sync_cnt = 0;
                         }
                     }
+                    uint64_t began = __rdtsc();
                     handle_request(
                         sh,
                         path_arena + (size_t)s * LEXFS_PATH_SLOT_SPAN,
@@ -5564,6 +5579,7 @@ int main(int argc, char **argv) {
                         bulk_wr    + (size_t)s * LEXFS_BULK_MAX,
                         bulk_rd    + (size_t)s * LEXFS_BULK_MAX
                     );
+                    cost[s] = request_cost(__rdtsc() - began);
                     hdr->cache_bytes     = sh->cache_bytes;
                     hdr->cache_hits      = sh->cache_hits;
                     hdr->cache_misses    = sh->cache_misses;
@@ -5577,11 +5593,15 @@ int main(int argc, char **argv) {
             if (sync_cnt == 0) break;
         }
         if (sync_cnt > 0 && !G.dev_stale) {
+            uint64_t began = __rdtsc();
             int grp_rc = (sync_cnt == 1)
                 ? sync_ino(slot_hdr(shm, sync_slots[0])->ino, (slot_hdr(shm, sync_slots[0])->flags & 1U) != 0)
                 : sync_tx(0);
             int all_clean = (grp_rc == 0 && fs_all_durable());
             if (grp_rc == 0 && G.valid_slots > (G.num_slots / 2U)) maybe_reclaim_cache(1);
+            /* The write was one: its time on one of them, and the kernel divides it. */
+            for (int si = 0; si < sync_cnt; si++) cost[sync_slots[si]] = 0;
+            cost[sync_slots[0]] = request_cost(__rdtsc() - began);
             for (int si = 0; si < sync_cnt; si++) {
                 struct lexfs_shm_hdr *ssh = slot_hdr(shm, sync_slots[si]);
                 ssh->resp_status = (grp_rc != 0) ? -EIO : 0;
