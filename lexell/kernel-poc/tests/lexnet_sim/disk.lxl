@@ -1,0 +1,349 @@
+// disk.lxl -- the order of a file server's queue (kernel/diskq.lxl) and who is charged for
+// its time. The kernel's queue, pump and accounting run as compiled; the tasks are made up,
+// and the server here takes one request at a time and as long as the case says.
+import "arch"
+import "./world"
+import "../../kernel/tcb"
+import "../../kernel/lexfs"
+import "../../kernel/diskq"
+import "../../kernel/sched"
+import "../../kernel/txq"
+import "../../kernel/pmm"
+import "../../kernel/wlm"
+
+const TASKS: int = 210            // task 200 is the server
+const SERVER: int = 200
+const TICKS_PER_US: u64 = 1000    // the simulated TSC counts nanoseconds
+const BACK_OFF: u64 = 0x20_0000   // past the CoreLocal, in the app buffer
+
+type Sim = value record {
+    core: u64                     // where the CoreLocal is
+    chan: u64                     // the channel's state ...
+    shm: u64                      // ... and the first page it shares with the server
+    pm: arch.PhysMapper
+    seq: u64                      // requests made
+    last: [8]u64                  // by team and class: the last one served
+    served: [2]u64                // by team, of 1 and 2
+    spent: [2]u64                 // server time by team, us
+    cost: [2]u64                  // what a request of team 1 and 2 takes, us
+    think: [2]u64                 // team k's tasks ask again this long after an answer, us
+}
+
+fn pages(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, n: int): u64 {
+    return match core.pool.allocContiguousZeroed(pm, n) { Some(p) { p } None { 0 } }
+}
+
+fn blank(w: &world.World): Sim {
+    return Sim{
+        core: w.base + world.APP_BUF_OFF, chan: 0, shm: 0, pm: world.pmOf(w, 0), seq: 0, last: [0; 8],
+        served: [0; 2], spent: [0; 2], cost: [100; 2], think: [0; 2]
+    }
+}
+
+
+// A core with TASKS tasks waiting for the file server it serves, and a mounted channel.
+fn setup(w: mut &world.World, s: mut &Sim) {
+    let zero = arch.virtSliceMut[u64](s.core, int(BACK_OFF >> 3) + TASKS)
+    for i in 0..len(zero) { zero[i] = 0 }
+    let core = mut &arch.virtSliceMut[tcb.CoreLocal](s.core, 1)[0]
+    core.pool = pmm.FramePool.init(0x10_0000, 0x1f0_0000)
+    core.hhdmBase = s.pm.hhdmBase
+    core.tcbsPhys = pages(core, s.pm, 512)
+    core.serviceCtxPhys = pages(core, s.pm, 16)
+    core.tcbCap = 256
+    core.tscPerMs = TICKS_PER_US * 1000
+    core.lexfs.chanPagesPhys = pages(core, s.pm, lexfs.LEXFS_CHAN_STATE_PAGES)
+    for i in 0..7 { core.lexfs.shmPhys[i] = pages(core, s.pm, 1) }
+    core.lexfs.mounted = byte(1)
+    core.lexfs.serverTcbIdx = byte(SERVER)
+    s.chan = core.lexfs.chanPagesPhys
+    s.shm = core.lexfs.shmPhys[0]
+    s.pm.sliceMut[lexfs.LexFsChanCtrl](s.shm + 640, 1)[0].serverVersion = lexfs.LEXFS_SHM_VERSION
+    core.net.txqPhys = pages(core, s.pm, 1 << txq.ORDER)
+    if core.tcbsPhys == 0 || core.serviceCtxPhys == 0 || core.lexfs.chanPagesPhys == 0 || core.net.txqPhys == 0 {
+        w.fail("no memory for the core")
+    }
+}
+
+// The teams' shares and urgent allowances, as the grants would set them.
+fn shares(s: &Sim, share1: u16, share2: u16, pct: u16) {
+    let core = mut &arch.virtSliceMut[tcb.CoreLocal](s.core, 1)[0]
+    let st = s.pm.sliceMut[txq.State](core.net.txqPhys, 1)
+    st[0].magic = txq.MAGIC
+    st[0].cfgN = 2
+    st[0].cfg[0].team = u16(1)
+    st[0].cfg[0].share = share1
+    st[0].cfg[0].pct = pct
+    st[0].cfg[1].team = u16(2)
+    st[0].cfg[1].share = share2
+    st[0].cfg[1].pct = pct
+}
+
+fn task(s: &Sim, t: int, team: u16, cls: byte) {
+    let core = mut &arch.virtSliceMut[tcb.CoreLocal](s.core, 1)[0]
+    let tasks = arch.virtSliceMut[tcb.Tcb](core.hhdmBase + core.tcbsPhys, tcb.BOOT_TCBS)
+    tasks[t].generation = u16(1)
+    tasks[t].state = tcb.TaskState.Waiting
+    tasks[t].cont = tcb.SyscallCont.LexFsClientWait
+    tasks[t].enclave.qosClass = cls
+    s.pm.sliceMut[tcb.ServiceCtx](core.serviceCtxPhys, tcb.BOOT_TCBS)[t].teamId = team
+}
+
+fn teamOf(s: &Sim, t: int): int {
+    let core = mut &arch.virtSliceMut[tcb.CoreLocal](s.core, 1)[0]
+    return int(core.getServiceCtx(s.pm, t).teamId) - 1
+}
+
+// Task t asks the server for something.
+fn ask(w: mut &world.World, s: mut &Sim, t: int, kind: byte, op: u32, length: u64) {
+    let core = mut &arch.virtSliceMut[tcb.CoreLocal](s.core, 1)[0]
+    s.seq += 1
+    var req = lexfs.emptyReq()
+    req.used = true
+    req.tcbIdx = byte(t)
+    req.reqKind = kind
+    req.op = op
+    req.ino = 5
+    req.offset = s.seq
+    req.length = length
+    if !diskq.push(core, 0, s.pm, &req, byte(t), u16(1), 0) { w.fail("a request was refused") }
+    let _ = sched.pumpLexFsQueue(core, s.pm, 0)
+}
+
+fn read(w: mut &world.World, s: mut &Sim, t: int) { ask(w, s, t, lexfs.REQ_READ, lexfs.OP_READ, 4096) }
+
+fn setTime(w: &world.World, s: &Sim, us: u64) {
+    arch.virtSliceMut[world.Ctl](w.base, 1)[0].tsc = us * TICKS_PER_US
+}
+
+fn timeUs(w: &world.World): u64 { return arch.virtSliceMut[world.Ctl](w.base, 1)[0].tsc / TICKS_PER_US }
+
+// The server answers one request, and the kernel takes the answer. Returns the task it was
+// for, or -1 if the server had nothing to do.
+fn serve(w: mut &world.World, s: mut &Sim): int {
+    let ctrl = s.pm.sliceMut[lexfs.LexFsChanCtrl](s.shm + 640, 1)
+    if ctrl[0].reqHead == ctrl[0].reqTail { return -1 }
+    let c = int(ctrl[0].reqRing[int(ctrl[0].reqHead) & 31])
+    ctrl[0].reqHead = ctrl[0].reqHead +% 1
+    let cs = s.pm.sliceMut[lexfs.LexFsChanState](s.chan, 1)
+    let t = int(cs[0].slots[c].tcbIdx)
+    let team = teamOf(s, t)
+    let seq = cs[0].slots[c].offset
+    let cls = int((cs[0].share.slotTag[c] >> lexfs.TAG_CLS_SHIFT) & 3)
+    // One team's requests of one class are served in the order they were made.
+    let key = team * 4 + cls
+    if seq < s.last[key] { w.fail("requests of one team and class changed places") }
+    s.last[key] = seq
+
+    let core = mut &arch.virtSliceMut[tcb.CoreLocal](s.core, 1)[0]
+    let fs = mut &arch.virtSliceMut[tcb.CoreLocal](s.core, 1)[0].lexfs
+    let us = s.cost[team]
+    setTime(w, s, timeUs(w) + us)
+    s.pm.sliceMut[u32](fs.shmPhys[0] + lexfs.LEXFS_COST_OFF, 32)[c] = u32(us * TICKS_PER_US / 1024)
+    let hdr = fs.slotHdr(s.pm, c)
+    hdr.respStatus = 0
+    ctrl[0].respTail = ctrl[0].respTail +% 1
+    diskq.answered(core, 0, s.pm, c)
+    cs[0].slots[c].used = false
+    fs.freeChanSlot(c)
+    ctrl[0].respHead = ctrl[0].respHead +% 1
+    diskq.settle(core, 0, s.pm)
+    let _ = sched.pumpLexFsQueue(core, s.pm, 0)
+    s.served[team] += 1
+    s.spent[team] += us
+    w.hash = (w.hash ^ (u64(t) << 32 | seq)) *% 1099511628211
+    return t
+}
+
+// Runs the server for `us` of its time; every task answered asks again, after its team's
+// time to think.
+fn run(w: mut &world.World, s: mut &Sim, us: u64) {
+    let end = timeUs(w) + us
+    while !w.failed && timeUs(w) < end {
+        for t in 0..TASKS {
+            let back = arch.virtSliceMut[u64](s.core + BACK_OFF, TASKS)     // when each asks again, or 0
+            if back[t] != 0 && back[t] <= timeUs(w) {
+                back[t] = 0
+                read(w, s, t)
+            }
+        }
+        let t = serve(w, s)
+        if t < 0 {
+            var next: u64 = 0
+            for i in 0..TASKS {
+                let at = arch.virtSliceMut[u64](s.core + BACK_OFF, TASKS)[i]
+                if at != 0 && (next == 0 || at < next) { next = at }
+            }
+            if next == 0 {
+                w.fail("the server has nothing to do and nobody will ask")
+                return
+            }
+            setTime(w, s, next)
+            continue
+        }
+        let think = s.think[teamOf(s, t)]
+        if think == 0 { read(w, s, t) }
+        else { arch.virtSliceMut[u64](s.core + BACK_OFF, TASKS)[t] = timeUs(w) + think }
+    }
+}
+
+fn reset(s: mut &Sim) {
+    s.served = [0; 2]
+    s.spent = [0; 2]
+}
+
+// part / (part + rest), in percent.
+fn pct(part: u64, rest: u64): u64 { return if part + rest == 0 { 0 } else { part * 100 / (part + rest) } }
+
+fn expectPct(w: mut &world.World, got: u64, low: u64, high: u64, what: &str) {
+    if got < low || got > high { w.fail(what) }
+}
+
+// Two teams with a backlog: the server's time goes by their shares, whatever the requests
+// cost and however many threads ask, and nobody is refused.
+pub fn diskShares(w: mut &world.World) {
+    var s = blank(w)
+    setup(w, mut &s)
+    shares(&s, u16(100), u16(100), u16(25))
+    for t in 0..20 { task(&s, t, u16(1), wlm.QOS_INTERACTIVE) }
+    for t in 20..190 { task(&s, t, u16(2), wlm.QOS_INTERACTIVE) }
+    // The hostile team first, with more than the 32 slots and the 64 places hold.
+    for t in 20..190 { read(w, mut &s, t) }
+    for t in 0..20 { read(w, mut &s, t) }
+    if int(arch.virtSliceMut[tcb.CoreLocal](s.core, 1)[0].lexfs.waitCount) <= lexfs.LEXFS_CHAN_WAITERS { w.fail("the case did not fill the places") }
+    run(w, mut &s, 100_000)
+    reset(mut &s)
+    run(w, mut &s, 400_000)
+    expectPct(w, pct(s.spent[0], s.spent[1]), 48, 52, "equal shares, equal cost: not half each")
+
+    // Team 1's requests cost four times as much: half the time, a fifth of the requests.
+    s.cost[0] = 400
+    run(w, mut &s, 100_000)
+    reset(mut &s)
+    run(w, mut &s, 400_000)
+    expectPct(w, pct(s.spent[0], s.spent[1]), 47, 53, "equal shares, dearer requests: not half the time")
+    expectPct(w, pct(s.served[0], s.served[1]), 18, 22, "the cost of a request is not charged")
+
+    shares(&s, u16(300), u16(100), u16(25))
+    // The shares are read when a team's account is made.
+    s.pm.sliceMut[lexfs.LexFsChanState](s.chan, 1)[0].share.acctPhys = u64(0)
+    run(w, mut &s, 100_000)
+    reset(mut &s)
+    run(w, mut &s, 400_000)
+    expectPct(w, pct(s.spent[0], s.spent[1]), 72, 78, "three to one is not held")
+}
+
+// An urgent team goes first, up to its allowance of the server's time, and past that has
+// its share like anyone.
+pub fn diskUrgent(w: mut &world.World) {
+    var s = blank(w)
+    setup(w, mut &s)
+    // Team 2's share is a tenth; its allowance a quarter.
+    shares(&s, u16(900), u16(100), u16(25))
+    for t in 0..40 { task(&s, t, u16(1), wlm.QOS_INTERACTIVE) }
+    for t in 40..80 { task(&s, t, u16(2), wlm.QOS_LATENCY_SLA) }
+    for t in 0..80 { read(w, mut &s, t) }
+    run(w, mut &s, 200_000)
+    reset(mut &s)
+    run(w, mut &s, 800_000)
+    expectPct(w, pct(s.spent[1], s.spent[0]), 20, 30, "urgent does not stay at its allowance")
+
+    // Within the allowance, one urgent request passes the whole backlog of the other team.
+    var v = blank(w)
+    setup(w, mut &v)
+    shares(&v, u16(100), u16(100), u16(25))
+    for t in 0..40 { task(&v, t, u16(1), wlm.QOS_INTERACTIVE) }
+    task(&v, 40, u16(2), wlm.QOS_LATENCY_SLA)
+    for t in 0..40 { read(w, mut &v, t) }
+    run(w, mut &v, 50_000)
+    // The first one waits behind what the server was already given while team 1 was alone.
+    v.think[1] = 1_000_000_000
+    read(w, mut &v, 40)
+    run(w, mut &v, 20_000)
+    read(w, mut &v, 40)
+    var before = 0
+    for _ in 0..80 {
+        let t = serve(w, mut &v)
+        if t == 40 || t < 0 { break }
+        read(w, mut &v, t)
+        before += 1
+    }
+    if before > 1 { w.fail("an urgent request waited behind the backlog") }
+}
+
+// A sync writes what anyone wrote: it is charged by what each team had unwritten; and a
+// team past its amount is told to write out its own.
+pub fn diskUnwritten(w: mut &world.World) {
+    var s = blank(w)
+    setup(w, mut &s)
+    shares(&s, u16(100), u16(100), u16(25))
+    task(&s, 0, u16(1), wlm.QOS_INTERACTIVE)
+    task(&s, 1, u16(2), wlm.QOS_INTERACTIVE)
+    let fs = mut &arch.virtSliceMut[tcb.CoreLocal](s.core, 1)[0].lexfs
+    let left = s.pm.sliceMut[u32](fs.shmPhys[0] + lexfs.LEXFS_UNWRITTEN_OFF, 1)
+    left[0] = 100
+    // Both teams ask, so that the account exists.
+    read(w, mut &s, 1)
+    read(w, mut &s, 0)
+    while serve(w, mut &s) >= 0 {}
+    let phys = s.pm.sliceMut[lexfs.LexFsChanState](s.chan, 1)[0].share.acctPhys
+    if phys == 0 { w.fail("no account after two teams asked") }
+    if w.failed { return }
+    let a = mut &s.pm.sliceMut[diskq.Acct](phys, 1)[0]
+
+    // Team 2 has 3 MiB unwritten, team 1 nothing: team 1's sync is charged to team 2.
+    for i in 0..64 {
+        if a.teams[i].used && a.teams[i].id == u16(2) { a.teams[i].unwritten = 3 << 20 }
+    }
+    var before: [2]u64 = [0; 2]
+    for i in 0..64 {
+        if a.teams[i].used { before[int(a.teams[i].id) - 1] = a.teams[i].vt }
+    }
+    s.cost[0] = 10_000
+    left[0] = 0
+    ask(w, mut &s, 0, lexfs.REQ_SYNC, lexfs.OP_SYNC, 0)
+    let _ = serve(w, mut &s)
+    var after: [2]u64 = [0; 2]
+    var unwritten: u64 = 0
+    for i in 0..64 {
+        if a.teams[i].used {
+            after[int(a.teams[i].id) - 1] = a.teams[i].vt
+            unwritten += a.teams[i].unwritten
+        }
+    }
+    let one = after[0] -% before[0]
+    let two = after[1] -% before[1]
+    if two < (u64(9_000) << 16) / 100 { w.fail("the sync was not charged to who had written") }
+    if one > two / 4 { w.fail("who asked for the sync paid for another's writes") }
+    if unwritten != 0 { w.fail("the server holds nothing, and the account still does") }
+
+    // 1.5 MiB, then 1 MiB: the second takes team 2 past the amount and is told to write out.
+    left[0] = 400
+    s.cost[1] = 100
+    let core = mut &arch.virtSliceMut[tcb.CoreLocal](s.core, 1)[0]
+    let ctrl = s.pm.sliceMut[lexfs.LexFsChanCtrl](s.shm + 640, 1)
+    let cs = s.pm.sliceMut[lexfs.LexFsChanState](s.chan, 1)
+    var flagged: [2]bool = [false; 2]
+    var sizes: [2]u64 = [0; 2]
+    sizes[0] = 1_572_864
+    sizes[1] = 1_048_576
+    for k in 0..2 {
+        // Both teams have just asked: the server is shared.
+        read(w, mut &s, 0)
+        while serve(w, mut &s) >= 0 {}
+        let c = fs.allocChanSlot()
+        cs[0].share.slotTag[c] = u32(2) | (u32(wlm.QOS_INTERACTIVE) << lexfs.TAG_CLS_SHIFT)
+        let hdr = fs.slotHdr(s.pm, c)
+        hdr.op = lexfs.OP_WRITE
+        hdr.flags = 0
+        hdr.length = sizes[k]
+        hdr.respStatus = 0
+        diskq.sending(core, 0, s.pm, c)
+        flagged[k] = (hdr.flags & lexfs.LEXFS_SLOT_F_WRITE_OUT) != 0
+        diskq.answered(core, 0, s.pm, c)
+        ctrl[0].respHead = ctrl[0].respTail
+        fs.freeChanSlot(c)
+    }
+    if flagged[0] { w.fail("told to write out before the amount") }
+    if !flagged[1] { w.fail("past the amount and not told to write out") }
+}
