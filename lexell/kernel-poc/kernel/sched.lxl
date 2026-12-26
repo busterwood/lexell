@@ -11,6 +11,7 @@ import "./lexring"
 import "./pipe"
 import "./vfs"
 import "./lexfs"
+import "./diskq"
 import "./net"
 import "./meshring"
 import "./wlm"
@@ -331,7 +332,10 @@ pub fn prepareSlotLexFsShm(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, slot: 
             ((rk == lexfs.REQ_READ && rem > u64(lexfs.LEXFS_DATA_MAX)) ||
              (rk == lexfs.REQ_EXECVE && rem > u64(lexfs.LEXFS_DATA_MAX)))
         if useBulkRd {
-            let step = if rem > lexfs.LEXFS_BULK_MAX { lexfs.LEXFS_BULK_MAX } else { rem }
+            // A long read is cut while others wait, so that they wait for a piece of it.
+            // A write is not: one that appends must stay in one piece.
+            let longest = if diskq.contended(core, slot, pm) { diskq.CUT } else { lexfs.LEXFS_BULK_MAX }
+            let step = if rem > longest { longest } else { rem }
             let _ = lexfs.writeSlotReqToShm(mut &fss[0], mut &core.pool, pm, cSlot, serverCr3, lexfs.OP_READ, lexfs.LEXFS_SLOT_F_BULK_RD | nbFl, rIno, rOff + rDone, step, 0, false, 0, 0, 0, 0)
             return 0
         }
@@ -367,6 +371,22 @@ pub fn prepareSlotLexFsShm(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, slot: 
     return 0
 }
 
+// Gives the server the request in slot c.
+pub fn pushReqRing(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, slot: int, c: int) {
+    let fss = arch.virtSliceMut[lexfs.CoreLexFs](core.lexfsSlotVa(slot), 1)
+    let ctrl = pm.sliceMut[lexfs.LexFsChanCtrl](fss[0].shmPhys[0] + 640, 1)
+    let t = ctrl[0].reqTail
+    ctrl[0].reqRing[int(t) & 31] = u32(c)
+    ctrl[0].reqTail = t +% 1
+}
+
+// Gives the server the next piece that waits in slot c.
+fn sendPiece(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, slot: int, c: int) {
+    let fss = arch.virtSliceMut[lexfs.CoreLexFs](core.lexfsSlotVa(slot), 1)
+    pm.sliceMut[lexfs.LexFsChanState](fss[0].chanPagesPhys, 1)[0].share.pieces &= ~(u32(1) << c)
+    pushReqRing(core, pm, slot, c)
+}
+
 pub fn pumpLexFsQueue(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, slot: int): bool {
     let mMounted = core.lexfsPtrRo(slot).mounted
     if mMounted == 0 { return false }
@@ -391,10 +411,39 @@ pub fn pumpLexFsQueue(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, slot: int):
             pushed = true
         }
     }
-    while core.lexfsPtrRo(slot).waitCount > 0 && core.lexfsPtrRo(slot).activeMask != 0xffff_ffff {
+    var syncsGo = false          // a sync went: the others waiting join its group
+    // Pieces that waited for a turn go at once when nobody else waits any more, or when the
+    // server is to stop.
+    var pieces = diskq.pieces(core, slot, pm)
+    if pieces != 0 && (mShuttingDown != 0 || !diskq.contended(core, slot, pm)) {
+        for c in 0..lexfs.LEXFS_CHAN_SLOTS {
+            if (pieces & (u32(1) << c)) != 0 { sendPiece(core, pm, slot, c) }
+        }
+        pieces = 0
+        pushed = true
+    }
+    while pieces != 0 || (core.lexfsPtrRo(slot).waitCount > 0 && core.lexfsPtrRo(slot).activeMask != 0xffff_ffff) {
+        // Alone, the queue is served as it comes. While others wait for this server too, it
+        // is given little at a time, so that the order can still be chosen (diskq.lxl).
+        var k = 0
+        if diskq.contended(core, slot, pm) {
+            if diskq.inServer(core, slot, pm) < diskq.SHORT { k = diskq.pick(core, slot, pm) }
+            else if syncsGo { k = diskq.nextSync(core, slot, pm) }
+            else { break }
+            if k < 0 { break }
+            if k >= diskq.PIECE {
+                sendPiece(core, pm, slot, k - diskq.PIECE)
+                pieces &= ~(u32(1) << (k - diskq.PIECE))
+                pushed = true
+                continue
+            }
+            if core.lexfsPtrRo(slot).activeMask == 0xffff_ffff { break }
+        }
         var w = lexfs.emptyReq()
         var wProxy: u64 = 0
-        if !core.lexfsPtr(slot).popWaiter(pm, mut &w, mut &wProxy) { break }
+        var wTag: u32 = 0
+        let fssT = arch.virtSliceMut[lexfs.CoreLexFs](core.lexfsSlotVa(slot), 1)
+        if !fssT[0].takeWaiter(mut &core.pool, pm, k, mut &w, mut &wProxy, mut &wTag) { break }
         if !w.used {
             proc.freeReqExecArg0(core, pm, mut &w)
             lexfs.freeReqPaths(mut &core.pool, pm, mut &w)
@@ -412,6 +461,8 @@ pub fn pumpLexFsQueue(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, slot: int):
         let cs = pm.sliceMut[lexfs.LexFsChanState](csPhys, 1)
         cs[0].slots[cSlot] = w
         cs[0].slotProxies[cSlot] = wProxy
+        cs[0].share.slotTag[cSlot] = wTag
+        if w.reqKind == lexfs.REQ_SYNC { syncsGo = true }
         cs[0].slotBulkPages[cSlot] = 0
         cs[0].slotBulkKind[cSlot] = 0
         let prep = prepareSlotLexFsShm(core, pm, slot, cSlot)
@@ -425,6 +476,14 @@ pub fn pumpLexFsQueue(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, slot: int):
         let t = ctrl[0].reqTail
         ctrl[0].reqRing[int(t) & 31] = u32(cSlot)
         ctrl[0].reqTail = t +% 1
+        pushed = true
+    }
+    // Nothing would call this again with the server idle: a piece left over goes now.
+    pieces = diskq.pieces(core, slot, pm)
+    if pieces != 0 && diskq.inServer(core, slot, pm) == 0 {
+        for c in 0..lexfs.LEXFS_CHAN_SLOTS {
+            if (pieces & (u32(1) << c)) != 0 { sendPiece(core, pm, slot, c) }
+        }
         pushed = true
     }
     return pushed
@@ -602,8 +661,7 @@ fn submitSelfRemoteLexFsReq(
     reqIn.proxyCorePlus1 = core.coreId + 1
     reqIn.isRemoteProc   = byte(1)
     let pMetaS = (u64(seqS) << 32) | (u64(idx) << 16) | u64(idx)
-    let fssS = arch.virtSliceMut[lexfs.CoreLexFs](core.lexfsSlotVa(ownerSlot), 1)
-    if !fssS[0].pushWaiterRemote(mut &core.pool, pm, reqIn, u16(idx), pMetaS) {
+    if !diskq.push(core, ownerSlot, pm, reqIn, byte(idx & 0xff), u16(idx), pMetaS) {
         if chdirBp != 0 { core.pool.freeFrame(pm, chdirBp) }
         core.tcbPtr(idx)[0].lexFsLockWaiting = byte(0)
         proc.freeReqExecArg0(core, pm, reqIn)
@@ -736,8 +794,7 @@ pub fn submitLexFsReq(
         }
     }
     let cGen = core.tcbPtrRo(idx)[0].generation
-    let fssSub = arch.virtSliceMut[lexfs.CoreLexFs](core.lexfsSlotVa(ownerSlot), 1)
-    if !fssSub[0].pushWaiter(mut &core.pool, pm, reqIn, byte(idx), cGen, 0) {
+    if !diskq.push(core, ownerSlot, pm, reqIn, byte(idx), cGen, 0) {
         core.tcbPtr(idx)[0].lexFsLockWaiting = byte(0)
         proc.freeReqExecArg0(core, pm, reqIn)
         lexfs.freeReqPaths(mut &core.pool, pm, reqIn)

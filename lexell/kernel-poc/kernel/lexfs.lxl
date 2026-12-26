@@ -18,6 +18,13 @@ pub const LEXFS_CHAN_SLOTS: int     = 32
 pub const LEXFS_CHAN_WAITERS: int   = 64
 pub const LEXFS_CHAN_LOCK_WAITERS: int = 64
 pub const LEXFS_CHAN_STATE_PAGES: int  = 24
+pub const LEXFS_RING_OPEN: int    = 56      // places of `waiters` any team may take
+pub const LEXFS_ACCT_PAGES: int   = 2       // what the teams have had of the server (diskq.lxl)
+pub const LEXFS_OV_ENTRIES: int   = 6       // waiting requests a page of the overflow holds
+// What a waiting request carries of who asked (diskq.lxl): team, class, and two marks.
+pub const TAG_CLS_SHIFT: int      = 16
+pub const TAG_BARRIER: u32        = 1 << 18 // goes to the server after all that waited before it
+pub const TAG_KERNEL: u32         = 1 << 19 // the kernel's own request
 pub const LEXFS_SLOT_F_BULK_WR: u32 = 0x8000_0000
 pub const LEXFS_SLOT_F_BULK_RD: u32 = 0x4000_0000
 pub const LEXFS_MOUNT_F_RESMGR: u32 = 1
@@ -205,7 +212,40 @@ pub type LexFsChanState = value record {
     pub resReadyValid: [64]byte
     pub resWaitHead: ring.WaitHead
     pub resWaitIno: u32
+    pub share: LexFsShare
 }
+
+// Added at the end of the state, in pages that were zero there: a kernel swapped live finds
+// zeroes, which are a valid start, and nothing before this has moved.
+pub type LexFsShare = value record {
+    pub ringTag: [64]u32          // of the request at the same place in waiters
+    pub slotTag: [32]u32          // of the request in the same slot
+    pub ovHead: u64               // the pages of the overflow, oldest first, or 0
+    pub ovTail: u64
+    pub ovCount: u32              // requests waiting in them; waitCount counts these too
+    pub lastKey: u32              // team and class of the last request, plus 1
+    pub lastKeyTick: u64
+    pub contendedTick: u64        // when two of them last came close together, plus 1
+    pub acctPhys: u64             // LEXFS_ACCT_PAGES pages, or 0 (diskq.Acct)
+    pub pieces: u32               // slots whose next piece waits its turn for the server
+}
+
+// Requests that found the 64 places taken wait here, so that no program is refused because
+// others wait. An entry is not moved until it goes to `waiters` or is dropped.
+pub type LexFsOvEnt = value record {
+    pub req: LexFsReq
+    pub proxy: u64
+    pub tag: u32
+    pub pad: u32
+}
+
+pub type LexFsOvPage = value record {
+    pub next: u64
+    pub used: u32                 // entries written
+    pub live: u32                 // bits of those still waiting
+    pub ent: [6]LexFsOvEnt
+}
+
 
 pub type CoreLexFs = value record {
     pub mounted: byte
@@ -298,6 +338,16 @@ pub fn (fs: mut &CoreLexFs) ensureChanState(pool: mut &pmm.FramePool, pm: arch.P
 
 pub fn (fs: mut &CoreLexFs) freeChanState(pool: mut &pmm.FramePool, pm: arch.PhysMapper) {
     if fs.chanPagesPhys != 0 && fs.chanPageCount > 0 {
+        let cs = mut &pm.sliceMut[LexFsChanState](fs.chanPagesPhys, 1)[0]
+        var ov = cs.share.ovHead
+        while ov != 0 {
+            let next = pm.sliceMut[LexFsOvPage](ov, 1)[0].next
+            pool.freeFrame(pm, ov)
+            ov = next
+        }
+        if cs.share.acctPhys != 0 {
+            for p in 0..LEXFS_ACCT_PAGES { pool.freeFrame(pm, cs.share.acctPhys + u64(p) * pmm.PAGE_SIZE) }
+        }
         let n = int(fs.chanPageCount)
         for p in 0..n {
             pool.freeFrame(pm, fs.chanPagesPhys + u64(p) * pmm.PAGE_SIZE)
@@ -536,41 +586,195 @@ fn copyReqInto(dst: mut &LexFsReq, req: &LexFsReq, tcbIdx: byte, clientGen: u16)
     }
 }
 
+// Has the team a request in the overflow?
+fn overflowHas(pm: arch.PhysMapper, cs: &LexFsChanState, team: u32): bool {
+    var p = cs.share.ovHead
+    while p != 0 {
+        let pg = pm.sliceMut[LexFsOvPage](p, 1)
+        for i in 0..int(pg[0].used) {
+            if (pg[0].live & (u32(1) << i)) != 0 && (pg[0].ent[i].tag & 0xffff) == team { return true }
+        }
+        p = pg[0].next
+    }
+    return false
+}
+
+// The queue of requests that wait for a slot is `waiters`, a ring of 64, followed by the
+// overflow. waitCount counts both. The last places of the ring are kept for a team that has
+// none there, so that it is among those chosen from at once.
 pub fn (fs: mut &CoreLexFs) pushWaiter(
     pool: mut &pmm.FramePool, pm: arch.PhysMapper,
-    req: &LexFsReq, tcbIdx: byte, clientGen: u16, proxyMeta: u64
+    req: &LexFsReq, tcbIdx: byte, clientGen: u16, proxyMeta: u64, tag: u32
 ): bool {
     if !fs.ensureChanState(pool, pm) { return false }
-    if int(fs.waitCount) >= LEXFS_CHAN_WAITERS { return false }
     let cs = mut &pm.sliceMut[LexFsChanState](fs.chanPagesPhys, 1)[0]
+    let ringN = int(fs.waitCount) - int(cs.share.ovCount)
+    var direct = cs.share.ovCount == 0 && ringN < LEXFS_RING_OPEN
+    if !direct && ringN < LEXFS_CHAN_WAITERS && (tag & TAG_BARRIER) == 0 {
+        direct = ringOfTeam(cs, int(fs.waitHead), ringN, tag & 0xffff) == 0 && !overflowHas(pm, cs, tag & 0xffff)
+    }
+    if !direct { return fs.pushOverflow(pool, pm, req, tcbIdx, clientGen, proxyMeta, tag) }
     let slot = int(fs.waitTail) & (LEXFS_CHAN_WAITERS - 1)
     copyReqInto(mut &cs.waiters[slot], req, tcbIdx, clientGen)
     cs.waitersProxy[slot] = proxyMeta
+    cs.share.ringTag[slot] = tag
     fs.waitTail = u16((slot + 1) & (LEXFS_CHAN_WAITERS - 1))
     fs.waitCount += 1
     return true
 }
 
-pub fn (fs: mut &CoreLexFs) pushWaiterRemote(
+fn (fs: mut &CoreLexFs) pushOverflow(
     pool: mut &pmm.FramePool, pm: arch.PhysMapper,
-    req: &LexFsReq, lSlot: u16, proxyMeta: u64
+    req: &LexFsReq, tcbIdx: byte, clientGen: u16, proxyMeta: u64, tag: u32
 ): bool {
-    return fs.pushWaiter(pool, pm, req, byte(lSlot & 0xff), lSlot, proxyMeta)
+    let cs = mut &pm.sliceMut[LexFsChanState](fs.chanPagesPhys, 1)[0]
+    if fs.waitCount == 0xffff { return false }
+    if cs.share.ovTail == 0 || int(pm.sliceMut[LexFsOvPage](cs.share.ovTail, 1)[0].used) >= LEXFS_OV_ENTRIES {
+        match pool.allocZeroed(pm) {
+            Some(p) {
+                if cs.share.ovTail == 0 { cs.share.ovHead = p }
+                else { pm.sliceMut[LexFsOvPage](cs.share.ovTail, 1)[0].next = p }
+                cs.share.ovTail = p
+            }
+            None { return false }
+        }
+    }
+    let pg = mut &pm.sliceMut[LexFsOvPage](cs.share.ovTail, 1)[0]
+    let i = int(pg.used)
+    copyReqInto(mut &pg.ent[i].req, req, tcbIdx, clientGen)
+    pg.ent[i].proxy = proxyMeta
+    pg.ent[i].tag = tag
+    pg.used += 1
+    pg.live |= u32(1) << i
+    cs.share.ovCount += 1
+    fs.waitCount += 1
+    return true
 }
 
-pub fn (fs: mut &CoreLexFs) popWaiter(pm: arch.PhysMapper, dst: mut &LexFsReq, outProxy: mut &u64): bool {
+// Takes entry i of an overflow page out of the overflow. A page with nothing left in it is
+// freed: a caller that walks the pages reads `next` before this.
+fn (fs: mut &CoreLexFs) ovLeft(pool: mut &pmm.FramePool, pm: arch.PhysMapper, phys: u64, i: int) {
+    let cs = mut &pm.sliceMut[LexFsChanState](fs.chanPagesPhys, 1)[0]
+    let pg = mut &pm.sliceMut[LexFsOvPage](phys, 1)[0]
+    pg.ent[i].req.used = false
+    pg.ent[i].req.pathPagePhys = 0
+    pg.ent[i].req.path2PagePhys = 0
+    pg.live &= ~(u32(1) << i)
+    cs.share.ovCount -= 1
+    if pg.live != 0 { return }
+    if cs.share.ovHead == phys {
+        cs.share.ovHead = pg.next
+        if cs.share.ovTail == phys { cs.share.ovTail = 0 }
+    } else {
+        var prev = cs.share.ovHead
+        while pm.sliceMut[LexFsOvPage](prev, 1)[0].next != phys { prev = pm.sliceMut[LexFsOvPage](prev, 1)[0].next }
+        pm.sliceMut[LexFsOvPage](prev, 1)[0].next = pg.next
+        if cs.share.ovTail == phys { cs.share.ovTail = prev }
+    }
+    pool.freeFrame(pm, phys)
+}
+
+// Drops an overflow entry whose program has gone; its paths are freed already.
+pub fn (fs: mut &CoreLexFs) ovDrop(pool: mut &pmm.FramePool, pm: arch.PhysMapper, phys: u64, i: int) {
+    fs.ovLeft(pool, pm, phys, i)
+    fs.waitCount -= 1
+}
+
+// Places of `waiters` that a team holds.
+fn ringOfTeam(cs: &LexFsChanState, head: int, n: int, team: u32): int {
+    var held = 0
+    for k in 0..n {
+        if (cs.share.ringTag[(head + k) & (LEXFS_CHAN_WAITERS - 1)] & 0xffff) == team { held += 1 }
+    }
+    return held
+}
+
+// Fills a place of `waiters` from the overflow: with the oldest request of the team that
+// holds fewest places there, so that every team is soon among those the server's next
+// request is chosen from. A barrier is taken only when nothing is older.
+fn (fs: mut &CoreLexFs) refill(pool: mut &pmm.FramePool, pm: arch.PhysMapper) {
+    let cs = mut &pm.sliceMut[LexFsChanState](fs.chanPagesPhys, 1)[0]
+    let ringN = int(fs.waitCount) - int(cs.share.ovCount)
+    if cs.share.ovCount == 0 || ringN >= LEXFS_RING_OPEN { return }
+    let head = int(fs.waitHead)
+    var bestPage: u64 = 0
+    var bestI = 0
+    var bestHeld = LEXFS_CHAN_WAITERS + 1
+    var first = true
+    var p = cs.share.ovHead
+    while p != 0 && bestHeld > 0 {
+        let pg = mut &pm.sliceMut[LexFsOvPage](p, 1)[0]
+        var i = 0
+        while i < int(pg.used) && bestHeld > 0 {
+            if (pg.live & (u32(1) << i)) != 0 {
+                let tag = pg.ent[i].tag
+                if (tag & TAG_BARRIER) == 0 || first {
+                    let held = ringOfTeam(cs, head, ringN, tag & 0xffff)
+                    if held < bestHeld {
+                        bestPage = p
+                        bestI = i
+                        bestHeld = held
+                    }
+                }
+                first = false
+            }
+            i += 1
+        }
+        p = pg.next
+    }
+    if bestPage == 0 { return }
+    let pg = mut &pm.sliceMut[LexFsOvPage](bestPage, 1)[0]
+    let slot = int(fs.waitTail) & (LEXFS_CHAN_WAITERS - 1)
+    cs.waiters[slot] = pg.ent[bestI].req
+    cs.waitersProxy[slot] = pg.ent[bestI].proxy
+    cs.share.ringTag[slot] = pg.ent[bestI].tag
+    fs.waitTail = u16((slot + 1) & (LEXFS_CHAN_WAITERS - 1))
+    fs.ovLeft(pool, pm, bestPage, bestI)
+}
+
+pub fn (fs: mut &CoreLexFs) pushWaiterRemote(
+    pool: mut &pmm.FramePool, pm: arch.PhysMapper,
+    req: &LexFsReq, lSlot: u16, proxyMeta: u64, tag: u32
+): bool {
+    return fs.pushWaiter(pool, pm, req, byte(lSlot & 0xff), lSlot, proxyMeta, tag)
+}
+
+// Takes the request at place k of `waiters`, 0 the oldest. The others keep their order.
+pub fn (fs: mut &CoreLexFs) takeWaiter(
+    pool: mut &pmm.FramePool, pm: arch.PhysMapper, k: int,
+    dst: mut &LexFsReq, outProxy: mut &u64, outTag: mut &u32
+): bool {
     if fs.waitCount == 0 || fs.chanPagesPhys == 0 { return false }
     let cs = mut &pm.sliceMut[LexFsChanState](fs.chanPagesPhys, 1)[0]
-    let slot = int(fs.waitHead) & (LEXFS_CHAN_WAITERS - 1)
-    dst = cs.waiters[slot]
-    outProxy = cs.waitersProxy[slot]
-    cs.waiters[slot].used = false
-    cs.waiters[slot].pathPagePhys = 0
-    cs.waiters[slot].path2PagePhys = 0
-    cs.waitersProxy[slot] = 0
-    fs.waitHead = u16((slot + 1) & (LEXFS_CHAN_WAITERS - 1))
+    if k < 0 || k >= int(fs.waitCount) - int(cs.share.ovCount) { return false }
+    let head = int(fs.waitHead) & (LEXFS_CHAN_WAITERS - 1)
+    let at = (head + k) & (LEXFS_CHAN_WAITERS - 1)
+    dst = cs.waiters[at]
+    outProxy = cs.waitersProxy[at]
+    outTag = cs.share.ringTag[at]
+    var i = k
+    while i > 0 {
+        let to = (head + i) & (LEXFS_CHAN_WAITERS - 1)
+        let from = (head + i - 1) & (LEXFS_CHAN_WAITERS - 1)
+        cs.waiters[to] = cs.waiters[from]
+        cs.waitersProxy[to] = cs.waitersProxy[from]
+        cs.share.ringTag[to] = cs.share.ringTag[from]
+        i -= 1
+    }
+    cs.waiters[head].used = false
+    cs.waiters[head].pathPagePhys = 0
+    cs.waiters[head].path2PagePhys = 0
+    cs.waitersProxy[head] = 0
+    cs.share.ringTag[head] = 0
+    fs.waitHead = u16((head + 1) & (LEXFS_CHAN_WAITERS - 1))
     fs.waitCount -= 1
+    fs.refill(pool, pm)
     return true
+}
+
+pub fn (fs: mut &CoreLexFs) popWaiter(pool: mut &pmm.FramePool, pm: arch.PhysMapper, dst: mut &LexFsReq, outProxy: mut &u64): bool {
+    var tag: u32 = 0
+    return fs.takeWaiter(pool, pm, 0, dst, outProxy, mut &tag)
 }
 
 pub fn (fs: &CoreLexFs) slotReqRo(pm: arch.PhysMapper, cSlot: int): &LexFsReq {
