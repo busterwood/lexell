@@ -89,6 +89,12 @@ def start(tmp: Path, iso: Path, n: int, smp: int, cpus: list, log):
          "-device", f"virtio-net-pci,netdev=n,disable-legacy=on,mac=52:54:00:42:00:{0x10 + n:02x}",
          "-monitor", f"unix:{mon},server,nowait", "-cdrom", str(iso)],
         stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+    pin(proc, mon, smp, cpus)
+    return proc
+
+
+def pin(proc, mon: Path, smp: int, cpus: list) -> None:
+    """Each vCPU of a QEMU on a host CPU of `cpus`, the rest of it on the last of them."""
     s = socket.socket(socket.AF_UNIX)
     for _ in range(200):
         try:
@@ -111,7 +117,6 @@ def start(tmp: Path, iso: Path, n: int, smp: int, cpus: list, log):
     subprocess.run(["taskset", "-a", "-cp", str(cpus[-1]), str(proc.pid)], stdout=subprocess.DEVNULL, check=True)
     for cpu, tid in zip(cpus, ids):
         subprocess.run(["taskset", "-cp", str(cpu), str(tid)], stdout=subprocess.DEVNULL, check=True)
-    return proc
 
 
 def one_run(tmp: Path, isos: dict, name: str, args, results: dict) -> None:
