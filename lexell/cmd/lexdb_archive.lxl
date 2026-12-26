@@ -1,0 +1,225 @@
+// lexdb_archive: server-side archive directory confinement and atomic
+// temp-file helpers (design/lexdb-archive.md Section 4.2).
+//
+// Disabled by default (ARCHIVE_DIR == ""). Enabled via `lexdb --archive-dir DIR`
+// (or `lexdb_archive.setArchiveDir`). Every relative archive path is strictly
+// confined inside ARCHIVE_DIR with traversal and symlink checks on every path
+// component. Writes go to a sibling hidden temp file, are fdatasync'd, and
+// atomically renamed into place with a best-effort parent directory fsync.
+
+import "fs"
+import "os"
+import "strings"
+import "time"
+import "./lexdb_base"
+import "./lexdb_sql"
+import "./lexdb_parquet"
+
+type DbErr = lexdb_base.DbErr
+
+extern "c" fn archOpen(path: &str, flags: i32, mode: u32): i32 as "open"
+extern "c" fn archClose(fd: i32): i32 as "close"
+extern "c" fn archErrno(): int as "lxl_errno"
+extern "c" fn archMalloc(size: int): ptr as "malloc"
+extern "c" fn archFree(p: ptr) as "free"
+extern "c" fn archCopyIn(dst: ptr, at: int, src: &[byte], n: int) as "lxllib_copy_in"
+
+const O_RDONLY: i32 = 0
+const O_WRONLY: i32 = 1
+const O_CREAT: i32 = 64
+const O_TRUNC: i32 = 512
+const O_DIRECTORY: i32 = 65536
+const O_CLOEXEC: i32 = 524288
+const FILE_MODE: u32 = 420 // 0644
+const WRITE_BUF_CAP: int = 262144
+
+// Process-wide server archive directory ("" = disabled).
+var ARCHIVE_DIR: str = ""
+
+pub fn setArchiveDir(dir: &str) {
+    ARCHIVE_DIR = if len(dir) == 0 { "" } else { fs.clean(dir) }
+}
+
+pub fn archiveDir(): str {
+    return ARCHIVE_DIR.clone()
+}
+
+fn checkNoSymlink(cur: &str): Result[Unit, DbErr] {
+    match fs.lstat(cur) {
+        Ok(st) {
+            if st.isLink() {
+                return Err(lexdb_base.err("42501", "archive path must not traverse symbolic links"))
+            }
+        }
+        Err(_) {}
+    }
+    return Ok(Unit{})
+}
+
+// Resolve a relative path strictly inside ARCHIVE_DIR.
+// Rejects unconfigured archive dir, empty paths, NUL bytes, leading `/` or `\`,
+// `.` or `..` segments, and any symlink component under ARCHIVE_DIR.
+pub fn resolvePath(rel: &str, forWrite: bool): Result[str, DbErr] {
+    if len(ARCHIVE_DIR) == 0 {
+        return Err(lexdb_base.err("42501", "server archive directory is not configured (start lexdb with --archive-dir)"))
+    }
+    if len(rel) == 0 {
+        return Err(lexdb_base.err("42501", "archive path must not be empty"))
+    }
+    for i in 0..len(rel) {
+        if rel[i] == byte(0) {
+            return Err(lexdb_base.err("42501", "archive path must not contain NUL bytes"))
+        }
+    }
+    if rel[0] == '/' || rel[0] == '\\' {
+        return Err(lexdb_base.err("42501", "archive path must be relative to --archive-dir"))
+    }
+    let root = ARCHIVE_DIR.clone()
+    if !fs.isDir(&root) {
+        return Err(lexdb_base.err("42501", "server archive directory does not exist or is not a directory"))
+    }
+    let norm = strings.replaceAll(rel, "\\", "/")
+    if strings.endsWith(&norm, "/") {
+        return Err(lexdb_base.err("42501", "archive path must name a file, not a directory"))
+    }
+    let parts = strings.split(&norm, "/")
+    var cur = root.clone()
+    var segCount = 0
+    for seg in parts {
+        if len(seg) == 0 { continue }
+        if seg == "." || seg == ".." {
+            return Err(lexdb_base.err("42501", "archive path must not contain '.' or '..' segments"))
+        }
+        cur = fs.join(&cur, &seg)
+        try checkNoSymlink(&cur)
+        segCount += 1
+    }
+    if segCount == 0 {
+        return Err(lexdb_base.err("42501", "archive path must not be empty"))
+    }
+    if forWrite {
+        let parent = fs.dirName(&cur)
+        if parent != root && !fs.isDir(&parent) {
+            match fs.mkdirAll(&parent) {
+                Ok(_) {}
+                Err(e) { return Err(lexdb_base.err("42501", &("cannot create archive directory: " + e.toStr()))) }
+            }
+        }
+    }
+    return Ok(cur)
+}
+
+// Sibling hidden temp path in the same directory as target (for atomic rename).
+pub fn tempPathFor(target: &str): str {
+    let dir = fs.dirName(target)
+    let base = fs.baseName(target)
+    let name = ".tmp-" + base + "-" + os.pid().toStr() + "-" + time.monotonicNs().toStr()
+    return fs.join(&dir, &name)
+}
+
+// Best-effort fsync of the directory containing path.
+pub fn syncParentDir(path: &str) {
+    let dir = fs.dirName(path)
+    let fd = archOpen(&dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0)
+    if fd >= 0 {
+        let _sr = fs.fsync(int(fd))
+        let _cr = archClose(fd)
+    }
+}
+
+// Atomically rename tmp -> target and sync the parent directory.
+pub fn commitTempFile(tmp: &str, target: &str): Result[Unit, DbErr] {
+    match fs.rename(tmp, target) {
+        Ok(_) {}
+        Err(e) { return Err(lexdb_base.err("58030", &("cannot commit archive file: " + e.toStr()))) }
+    }
+    syncParentDir(target)
+    return Ok(Unit{})
+}
+
+// Buffered POSIX sequential writer for streaming Parquet archives directly to disk.
+pub type OutFile = record {
+    fd: i32
+    path: str
+    off: int
+    buf: []byte
+    isClosed: bool
+}
+
+pub fn openWrite(path: &str): Result[OutFile, DbErr] {
+    let fd = archOpen(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, FILE_MODE)
+    if fd < 0 { return Err(lexdb_base.ioErr("open", archErrno())) }
+    return Ok(OutFile{fd: fd, path: path.clone(), off: 0, buf: withCapacity(WRITE_BUF_CAP), isClosed: false})
+}
+
+fn pwriteAll(fd: i32, off: int, bs: &[byte]): Result[Unit, DbErr] {
+    let n = len(bs)
+    if n == 0 { return Ok(Unit{}) }
+    let chunkCap = if n < WRITE_BUF_CAP { n } else { WRITE_BUF_CAP }
+    let p = archMalloc(chunkCap)
+    if isNull(p) { return Err(lexdb_base.ioErr("malloc", 12)) }
+    var put = 0
+    while put < n {
+        let rem = n - put
+        let step = if rem < chunkCap { rem } else { chunkCap }
+        archCopyIn(p, 0, &bs[put..put + step], step)
+        let r = fs.pwrite(int(fd), p, step, off + put)
+        if r < 0 {
+            archFree(p)
+            return Err(lexdb_base.ioErr("pwrite", -r))
+        }
+        if r == 0 {
+            archFree(p)
+            return Err(lexdb_base.ioErr("pwrite", 5))
+        }
+        put += r
+    }
+    archFree(p)
+    return Ok(Unit{})
+}
+
+pub fn (f: mut &OutFile) flush(): Result[Unit, DbErr] {
+    if len(f.buf) == 0 { return Ok(Unit{}) }
+    try pwriteAll(f.fd, f.off, &f.buf)
+    f.off += len(f.buf)
+    replace(mut &f.buf, withCapacity(WRITE_BUF_CAP))
+    return Ok(Unit{})
+}
+
+pub fn (f: mut &OutFile) write(bs: &[byte]): Result[Unit, DbErr] {
+    let n = len(bs)
+    if n == 0 { return Ok(Unit{}) }
+    if len(f.buf) + n > WRITE_BUF_CAP {
+        try f.flush()
+    }
+    if n >= WRITE_BUF_CAP {
+        try pwriteAll(f.fd, f.off, bs)
+        f.off += n
+        return Ok(Unit{})
+    }
+    for i in 0..n { append(mut &f.buf, bs[i]) }
+    return Ok(Unit{})
+}
+
+pub fn (f: mut &OutFile) syncAndClose(): Result[Unit, DbErr] {
+    if f.isClosed { return Ok(Unit{}) }
+    let fl = f.flush()
+    if fl.isErr() {
+        f.isClosed = true
+        let _c = archClose(f.fd)
+        return fl
+    }
+    let sr = fs.fdatasync(int(f.fd))
+    f.isClosed = true
+    let _c = archClose(f.fd)
+    if sr < 0 { return Err(lexdb_base.ioErr("fdatasync", -sr)) }
+    return Ok(Unit{})
+}
+
+pub fn (f: mut &OutFile) abortAndRemove() {
+    if !f.isClosed {
+        f.isClosed = true
+        let _c = archClose(f.fd)
+    }
+    let _r = fs.remove(&f.path)
+}

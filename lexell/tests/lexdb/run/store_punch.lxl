@@ -1,0 +1,327 @@
+// lexdb_store: crash-safe OS space reclamation via FALLOC_FL_PUNCH_HOLE
+// (design/lexdb-archive.md section 2, slice A1).
+// - SimFs bulk delete (~80% rows): punchedPages > 0, punchedBytes > 0,
+//   5 crash seeds recover remaining 20% rows intact, reuse freed pages, audit clean.
+// - CoW clone safety: dropping a clean cloned tree punches 0 shared pages while
+//   the clone lives; dropping the clone punches them while another tree stays intact.
+// - Replica holdFor safety: pages freed while held at ck0 are NOT punched until
+//   holdFor advances to ck1, then punched immediately.
+// - Real Linux filesystem st_blocks reclamation: bulk delRange + checkpoint
+//   reclaims >= 40% of data.lxdb blocks while keeping remaining rows intact.
+// - Small OLTP churn (1-2 pages) does NOT punch holes.
+// expect: simfs bulk: ok
+// expect: cow clone: ok
+// expect: replica hold: ok
+// expect: real fs: ok
+// expect: small churn: ok
+// timeout: 120
+import "../../../cmd/lexdb_store"
+import "../../../cmd/lexdb_disk"
+import "../../../cmd/lexdb_base"
+import "strings"
+import "fs"
+import "os"
+
+fn opts(): lexdb_store.Options {
+    return lexdb_store.Options{cacheBytes: 256 * 1024, segBytes: 64 * 1024, ckptBytes: 4 * 1024 * 1024, snapNodes: 1000}
+}
+
+fn key(i: int): str { return "k" + strings.padLeft(&(i.toStr()), 6, '0') + strings.repeat("x", 32) }
+
+fn val(i: int, size: int): str {
+    let head = "v" + i.toStr() + ":"
+    if len(head) >= size { return head[0..size].toStr() }
+    return head + strings.repeat("a", size - len(head))
+}
+
+fn auditClean(f: lexdb_disk.Fs): bool {
+    return match lexdb_store.testHooks().audit(f) {
+        Ok(s) { strings.contains(&s, &"lost 0, twice 0") && !strings.contains(&s, &"miscounted ") }
+        Err(_) { false }
+    }
+}
+
+fn auditHealth(f: lexdb_disk.Fs): str {
+    return match lexdb_store.testHooks().audit(f) {
+        Ok(s) { s }
+        Err(e) { "err: " + e.toStr() }
+    }
+}
+
+fn walkAndCkpt(st: &lexdb_store.Store) {
+    var rounds = 0
+    while st.stats().dropped > 0 && rounds < 200 {
+        st.checkpoint().unwrap()
+        rounds += 1
+    }
+    st.checkpointAll().unwrap()
+    st.checkpoint().unwrap()
+}
+
+fn countRows(st: &lexdb_store.Store, tree: int): int {
+    var t = lexdb_store.begin()
+    var n = 0
+    st.scan(mut &t, tree, "", "", fn(e: &lexdb_store.Entry): bool {
+        n += 1
+        return true
+    }).unwrap()
+    st.abort(t)
+    return n
+}
+
+fn checkRows(st: &lexdb_store.Store, tree: int, loIdx: int, hiIdx: int, size: int): str {
+    var t = lexdb_store.begin()
+    var got = 0
+    var bad = ""
+    st.scan(mut &t, tree, "", "", fn(e: &lexdb_store.Entry): bool {
+        let wantIdx = loIdx + got
+        if wantIdx >= hiIdx {
+            bad = "extra row at " + got.toStr()
+            return false
+        }
+        let wk = key(wantIdx)
+        let wv = val(wantIdx, size)
+        if e.key != wk || e.val != wv {
+            bad = "mismatch at " + wantIdx.toStr()
+            return false
+        }
+        got += 1
+        return true
+    }).unwrap()
+    st.abort(t)
+    if bad != "" { return bad }
+    if got != hiIdx - loIdx { return "got " + got.toStr() + " want " + (hiIdx - loIdx).toStr() }
+    return ""
+}
+
+fn insertBatch(st: &lexdb_store.Store, tree: int, from: int, to: int, size: int) {
+    var i = from
+    while i < to {
+        var t = lexdb_store.begin()
+        var j = i
+        while j < i + 100 && j < to {
+            t.put(tree, &(key(j)), &(val(j, size))).unwrap()
+            j += 1
+        }
+        st.commit(t).unwrap()
+        i = j
+    }
+}
+
+fn testSimBulk(): str {
+    let f = lexdb_disk.sim(1001)
+    let total = 1500
+    let keepFrom = 1200
+    var tree = -1
+    var punchedP = 0
+    var punchedB = 0
+    var pagesBefore = 0
+    lexdb_store.run(f.share(), opts(), fn(st: lexdb_store.Store): int {
+        var t = lexdb_store.begin()
+        tree = st.createTree(mut &t)
+        st.commit(t).unwrap()
+        insertBatch(&st, tree, 0, total, 350)
+        st.checkpointAll().unwrap()
+        pagesBefore = st.stats().pages
+        var d = lexdb_store.begin()
+        d.delRange(tree, "", &(key(keepFrom)))
+        st.commit(d).unwrap()
+        walkAndCkpt(&st)
+        punchedP = st.punchedPages()
+        return 0
+    }).unwrap()
+    punchedB = f.punchedBytes()
+    if punchedP <= 0 { return "punchedPages=" + punchedP.toStr() }
+    if punchedB <= 0 { return "punchedBytes=" + punchedB.toStr() }
+    let au = auditHealth(f.share())
+    if !strings.contains(&au, &"lost 0, twice 0") { return "audit: " + au }
+
+    for seed in 1..6 {
+        let cf = f.crash(seed * 17)
+        var err = ""
+        lexdb_store.run(cf.share(), opts(), fn(st: lexdb_store.Store): int {
+            err = checkRows(&st, tree, keepFrom, total, 350)
+            if err != "" { return 0 }
+            // Re-insert rows reusing freed pages.
+            insertBatch(&st, tree, 0, 500, 350)
+            st.checkpointAll().unwrap()
+            let pagesAfter = st.stats().pages
+            if pagesAfter > pagesBefore + 8 {
+                err = "grew " + pagesBefore.toStr() + " -> " + pagesAfter.toStr()
+            }
+            return 0
+        }).unwrap()
+        if err != "" { return "seed " + seed.toStr() + ": " + err }
+        let au2 = auditHealth(cf)
+        if !strings.contains(&au2, &"lost 0, twice 0") { return "seed " + seed.toStr() + " audit: " + au2 }
+    }
+    return "ok"
+}
+
+fn testCowClone(): str {
+    let f = lexdb_disk.sim(2002)
+    let total = 1000
+    var a = -1
+    var b = -1
+    var c = -1
+    var punchedWhileAlive = -1
+    var punchedAfterDrop = 0
+    var err = ""
+    lexdb_store.run(f.share(), opts(), fn(st: lexdb_store.Store): int {
+        var t = lexdb_store.begin()
+        a = st.createTree(mut &t)
+        c = st.createTree(mut &t)
+        t.put(c, "guard", "alive").unwrap()
+        st.commit(t).unwrap()
+        insertBatch(&st, a, 0, total, 350)
+        st.checkpointAll().unwrap()
+        var cl = lexdb_store.begin()
+        b = st.cloneTree(mut &cl, a)
+        st.commit(cl).unwrap()
+        st.checkpointAll().unwrap()
+        let p0 = st.punchedPages()
+        // Drop original tree a while clone b is alive: shared pages must NOT be punched.
+        var da = lexdb_store.begin()
+        da.dropTree(a)
+        st.commit(da).unwrap()
+        walkAndCkpt(&st)
+        punchedWhileAlive = st.punchedPages() - p0
+        err = checkRows(&st, b, 0, total, 350)
+        if err != "" { return 0 }
+        // Now drop clone b: shared pages become unreferenced and MUST be punched.
+        var db = lexdb_store.begin()
+        db.dropTree(b)
+        st.commit(db).unwrap()
+        walkAndCkpt(&st)
+        punchedAfterDrop = st.punchedPages() - p0
+        return 0
+    }).unwrap()
+    if err != "" { return "clone read: " + err }
+    if punchedWhileAlive != 0 { return "punched while clone alive: " + punchedWhileAlive.toStr() }
+    if punchedAfterDrop <= 0 { return "not punched after clone drop: " + punchedAfterDrop.toStr() }
+    // Reopen and verify tree c intact.
+    var guardOk = false
+    lexdb_store.run(f.share(), opts(), fn(st: lexdb_store.Store): int {
+        var t = lexdb_store.begin()
+        match st.get(mut &t, c, &"guard").unwrap() {
+            Some(v) { guardOk = (v == "alive") }
+            None {}
+        }
+        st.abort(t)
+        return 0
+    }).unwrap()
+    if !guardOk { return "guard tree corrupted" }
+    let au = auditHealth(f)
+    if !strings.contains(&au, &"lost 0, twice 0") { return "audit: " + au }
+    return "ok"
+}
+
+fn testReplicaHold(): str {
+    let f = lexdb_disk.sim(3003)
+    let total = 1000
+    var tree = -1
+    var pHeld = -1
+    var pReleased = -1
+    var err = ""
+    lexdb_store.run(f.share(), opts(), fn(st: lexdb_store.Store): int {
+        var t = lexdb_store.begin()
+        tree = st.createTree(mut &t)
+        st.commit(t).unwrap()
+        insertBatch(&st, tree, 0, total, 350)
+        st.checkpointAll().unwrap()
+        let ck0 = st.durableCheckpoint()
+        st.holdFor(1, ck0, 0)
+        let p0 = st.punchedPages()
+        var d = lexdb_store.begin()
+        d.delRange(tree, "", "")
+        st.commit(d).unwrap()
+        walkAndCkpt(&st)
+        let ck1 = st.durableCheckpoint()
+        pHeld = st.punchedPages() - p0
+        if pHeld != 0 {
+            err = "punched while held: " + pHeld.toStr()
+            return 0
+        }
+        st.holdFor(1, ck1, 0)
+        pReleased = st.punchedPages() - p0
+        return 0
+    }).unwrap()
+    if err != "" { return err }
+    if pReleased <= 0 { return "not punched after hold released: " + pReleased.toStr() }
+    let au = auditHealth(f)
+    if !strings.contains(&au, &"lost 0, twice 0") { return "audit: " + au }
+    return "ok"
+}
+
+fn testRealFs(): str {
+    let dir = "/tmp/lexdb_test_punch_" + os.pid().toStr()
+    let _rm0 = fs.removeAll(&dir)
+    fs.mkdirAll(&dir).unwrap()
+    let dataPath = fs.join(&dir, lexdb_store.DATA)
+    let rf = lexdb_disk.real(&dir)
+    let total = 8000
+    let keepFrom = 6800
+    var tree = -1
+    var blocksBefore = 0
+    var blocksAfter = 0
+    var punchedP = 0
+    lexdb_store.run(rf.share(), opts(), fn(st: lexdb_store.Store): int {
+        var t = lexdb_store.begin()
+        tree = st.createTree(mut &t)
+        st.commit(t).unwrap()
+        insertBatch(&st, tree, 0, total, 400)
+        st.checkpointAll().unwrap()
+        blocksBefore = fs.stat(&dataPath).unwrap().blocks
+        var d = lexdb_store.begin()
+        d.delRange(tree, "", &(key(keepFrom)))
+        st.commit(d).unwrap()
+        walkAndCkpt(&st)
+        punchedP = st.punchedPages()
+        blocksAfter = fs.stat(&dataPath).unwrap().blocks
+        return 0
+    }).unwrap()
+    if os.env("SHOW_BLOCKS").unwrapOr("") == "1" {
+        println("blocks: " + blocksBefore.toStr() + " -> " + blocksAfter.toStr() + " (punchedPages=" + punchedP.toStr() + ")")
+    }
+    var err = ""
+    if punchedP <= 0 { err = "punchedPages=" + punchedP.toStr() }
+    else if blocksAfter >= blocksBefore { err = "blocks did not shrink: " + blocksBefore.toStr() + " -> " + blocksAfter.toStr() }
+    else if blocksAfter * 10 > blocksBefore * 6 { err = "reduction < 40%: " + blocksBefore.toStr() + " -> " + blocksAfter.toStr() }
+    if err == "" {
+        lexdb_store.run(rf, opts(), fn(st: lexdb_store.Store): int {
+            err = checkRows(&st, tree, keepFrom, total, 400)
+            return 0
+        }).unwrap()
+    }
+    let _rm1 = fs.removeAll(&dir)
+    return if err == "" { "ok" } else { err }
+}
+
+fn testSmallChurn(): str {
+    let f = lexdb_disk.sim(4004)
+    var punched = -1
+    lexdb_store.run(f.share(), opts(), fn(st: lexdb_store.Store): int {
+        var t = lexdb_store.begin()
+        let tree = st.createTree(mut &t)
+        st.commit(t).unwrap()
+        insertBatch(&st, tree, 0, 200, 200)
+        st.checkpointAll().unwrap()
+        let p0 = st.punchedPages()
+        // Update a single row: only 1-2 pages modified (below PUNCH_MIN_RUN=4).
+        var u = lexdb_store.begin()
+        u.put(tree, &(key(10)), &(val(999, 200))).unwrap()
+        st.commit(u).unwrap()
+        st.checkpointAll().unwrap()
+        punched = st.punchedPages() - p0
+        return 0
+    }).unwrap()
+    return if punched == 0 { "ok" } else { "unexpected punch: " + punched.toStr() }
+}
+
+fn main() {
+    println("simfs bulk: " + testSimBulk())
+    println("cow clone: " + testCowClone())
+    println("replica hold: " + testReplicaHold())
+    println("real fs: " + testRealFs())
+    println("small churn: " + testSmallChurn())
+}

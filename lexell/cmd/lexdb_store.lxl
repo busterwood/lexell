@@ -23,6 +23,7 @@ import "hash"
 import "binary"
 import "collections"
 import "strings"
+import "os"
 import "time"
 import "crypto"
 import "./lexdb_base"
@@ -133,6 +134,10 @@ type HoldAt = value record { ckpt: int; seg: int }
 // follower may read an earlier checkpoint (hold).
 type HeldRuns = record { ckpt: int; runs: []int }
 
+// Retired page runs currently being punched on disk (not yet in db.free, but
+// still included in checkpoint freelists so a concurrent cut never loses them).
+type PunchBatch = record { id: int; runs: []int }
+
 type Waiter = record { batch: int; p: task.Promise[Result[Unit, lexdb_base.DbErr]] }
 
 // A page a checkpoint writes: a node's body (the node's own string since
@@ -174,6 +179,9 @@ pub type Db = record {
     free: []int                 // pages free now: runs, (first, count) pairs, highest first (9.33)
     freeAfterNext: []int        // pages the next checkpoint frees
     pendingFree: []int          // runs the checkpoint in flight frees when durable
+    punchingFree: []PunchBatch  // retired runs currently being hole-punched before joining db.free
+    nextPunchId: int
+    pub punchedPages: int
     ovfLens: FastMap[int, str]  // per companion tree: the key lengths (u16 each) its chunks had when the commit's writes were last planned (applyRange's fallback)
     dropped: []int              // subtrees no tree reaches, their pages to free: (page, height or -1) pairs (9.32)
     // Pages more than one tree reaches (clones: design/lexdb-forks.md 5.3), as their references less one; a page not here
@@ -8745,6 +8753,67 @@ fn runPages(runs: &[]int): int {
     return n
 }
 
+const PUNCH_MIN_RUN = 4
+const PUNCH_BULK_TOTAL = 64
+
+fn punchEnabled(): bool {
+    match os.env("LEXDB_PUNCH_HOLE") {
+        Some(v) { return v != "0" }
+        None { return true }
+    }
+}
+
+fn punchMinRun(): int {
+    match os.env("LEXDB_PUNCH_MIN_PAGES") {
+        Some(v) {
+            let n = strings.parseIntOpt(&v).unwrapOr(PUNCH_MIN_RUN)
+            return if n > 0 { n } else { PUNCH_MIN_RUN }
+        }
+        None { return PUNCH_MIN_RUN }
+    }
+}
+
+fn punchRuns(f: &lexdb_disk.File, runs: &[]int): int {
+    if !punchEnabled() || len(runs) == 0 { return 0 }
+    let total = runPages(runs)
+    let minRun = if total >= PUNCH_BULK_TOTAL { 1 } else { punchMinRun() }
+    var punched = 0
+    var i = 0
+    while i + 1 < len(runs) {
+        let first = runs[i]
+        let count = runs[i + 1]
+        if first >= 2 && count >= minRun {
+            if f.punchHole(first * PAGE, count * PAGE).isOk() {
+                punched += count
+            }
+        }
+        i += 2
+    }
+    return punched
+}
+
+fn (db: mut &Db) removePunchBatch(id: int) {
+    var i = 0
+    while i < len(db.punchingFree) {
+        if db.punchingFree[i].id == id {
+            let last = len(db.punchingFree) - 1
+            if i != last { db.punchingFree[i] = replace(mut &db.punchingFree[last], PunchBatch{id: 0, runs: []}) }
+            let _x = pop(mut &db.punchingFree)
+            return
+        }
+        i += 1
+    }
+}
+
+fn (st: &Store) finishPunch(punchId: int, f: &lexdb_disk.File, runs: &[]int) {
+    let punched = punchRuns(f, runs)
+    st.sh.with(fn(db: mut &Db) {
+        db.removePunchBatch(punchId)
+        db.free = mergeRuns(&db.free, runs)
+        db.punchedPages += punched
+    })
+}
+
 // The most pages of dropped subtrees one checkpoint reads (9.32).
 const DROP_READS = 256
 
@@ -9359,6 +9428,8 @@ fn (st: &Store) ckptFinalize(
         }
     }
     var woken: []task.Promise[Unit] = []
+    var toPunch: []int = []
+    var punchId = 0
     st.sh.with(fn(db: mut &Db) {
         db.durableCkpt = n
         db.ckptCovers = target
@@ -9366,19 +9437,36 @@ fn (st: &Store) ckptFinalize(
         let pf = replace(mut &db.pendingFree, [])
         if db.holdCkpt >= 0 && db.holdCkpt < n {
             append(mut &db.heldFree, HeldRuns{ckpt: n, runs: pf})
-        } else {
-            db.free = mergeRuns(&db.free, &pf)
+        } else if len(pf) > 0 {
+            punchId = db.nextPunchId
+            db.nextPunchId += 1
+            toPunch = pf.clone()
+            append(mut &db.punchingFree, PunchBatch{id: punchId, runs: pf})
         }
         db.listPages = replace(newLists, [])
         db.fileEnd = max(db.fileEnd, ckPages * PAGE)
-        db.ckptRunning = false
         db.wantDicts(mut &woken)
         db.logSinceCkpt = 0
         db.checkpoints += 1
         db.maybeEvict()
-        while len(db.ckptDone) > 0 { append(mut &woken, pop(mut &db.ckptDone)) }
+        if len(toPunch) == 0 {
+            db.ckptRunning = false
+            while len(db.ckptDone) > 0 { append(mut &woken, pop(mut &db.ckptDone)) }
+        }
     })
     while len(woken) > 0 { pop(mut &woken).complete(Unit{}) }
+    if len(toPunch) > 0 {
+        let punched = punchRuns(f, &toPunch)
+        var doneWoken: []task.Promise[Unit] = []
+        st.sh.with(fn(db: mut &Db) {
+            db.removePunchBatch(punchId)
+            db.free = mergeRuns(&db.free, &toPunch)
+            db.punchedPages += punched
+            db.ckptRunning = false
+            while len(db.ckptDone) > 0 { append(mut &doneWoken, pop(mut &db.ckptDone)) }
+        })
+        while len(doneWoken) > 0 { pop(mut &doneWoken).complete(Unit{}) }
+    }
     for s in oldSegs {
         let name = segName(s)
         if fs.exists(name) {
@@ -9821,10 +9909,12 @@ fn (db: mut &Db) ckptLists(n: int, c: &CkCut, roots: &[]int, rootCkpts: &[]int, 
     let freedRuns = runsOf(&freed)
     var heldRuns = 0
     for h in db.heldFree { heldRuns += len(h.runs) }
+    for b in db.punchingFree { heldRuns += len(b.runs) }
     let freePages = db.allocListPages(len(db.free) + len(freedRuns) + heldRuns)
-    // pages held for a follower are free as far as recovery goes
+    // pages held for a follower or being punched are free as far as recovery goes
     var freeVals = mergeRuns(&db.free, &freedRuns)
     for h in db.heldFree { freeVals = mergeRuns(&freeVals, &h.runs) }
+    for b in db.punchingFree { freeVals = mergeRuns(&freeVals, &b.runs) }
     pushListPages(&dropVals, &dropPages, out, lists)
     pushListPages(roots, &rootPages, out, lists)
     if !inlineCkpts { pushListPages(rootCkpts, &rootCkptPages, out, lists) }
@@ -10520,7 +10610,7 @@ fn checkLog(fs: &lexdb_disk.Fs, logFs: &lexdb_disk.Fs, split: bool, create: bool
 fn newDb(fs: lexdb_disk.Fs, logFs: lexdb_disk.Fs, data: lexdb_disk.File, opts: Options, m: &lexdb_page.Meta): Db {
     return Db{opts: opts, fs: fs, logFs: logFs, data: data, watched: -1, watchedWrites: 0, pool: [], owner: [], meta: [], freeSlots: [], ovfLens: newFastMap(), loadedCount: 0, cacheUsed: 0, wlogIdx: newFastMap(), wlogs: [], ssi: [], ssiHead: 0, ssiFloor: 0, hand: 0,
               trees: newFastMap(), lastLeaf: LastLeaf{tree: -1, shape: -1, path: [], lo: [], hasLo: [], hi: [], hasHi: []}, shape: 0, nextTree: m.nextTree, npages: m.npages, fileEnd: 0, reserving: true, free: [], freeAfterNext: [],
-              pendingFree: [], dropped: [], shared: newFastMap(), sharedLog: [], sharedBase: newFastMap(), frameMax: FRAME_MAX, dropReads: DROP_READS, countHook: [], countMode: 0, countArg: "", countCalls: 0, listPages: [], ckpt: m.ckpt, durableCkpt: m.ckpt, ckptRunning: false,
+              pendingFree: [], punchingFree: [], nextPunchId: 1, punchedPages: 0, dropped: [], shared: newFastMap(), sharedLog: [], sharedBase: newFastMap(), frameMax: FRAME_MAX, dropReads: DROP_READS, countHook: [], countMode: 0, countArg: "", countCalls: 0, listPages: [], ckpt: m.ckpt, durableCkpt: m.ckpt, ckptRunning: false,
               batch: [], batchCount: 0, batchNo: m.replayBatch, appliedBatch: m.replayBatch - 1,
               durableBatch: m.replayBatch - 1, waiters: [], writerWake: [], ckptWake: [], ckptDone: [], seg: m.replaySeg,
               segOff: m.replayOff, logSinceCkpt: 0, failed: [], closing: false, seq: 0, catGen: 1, catSeq: 0, treeSeq: newFastMap(), snaps: [], nextSnap: 0,
@@ -10900,15 +10990,25 @@ pub fn (st: &Store) hold(ckpt: int, seg: int) { st.holdFor(0, ckpt, seg) }
 // hold, for follower id (each replica its own, 9.73): what is kept is what
 // the oldest hold needs.
 pub fn (st: &Store) holdFor(id: int, ckpt: int, seg: int) {
+    var released: []int = []
+    var punchId = 0
+    var f = lexdb_disk.File.Real(-1, false)
     st.sh.with(fn(db: mut &Db) {
         if ckpt < 0 { let x = db.holds.remove(&id) } else { db.holds.put(id, HoldAt{ckpt: ckpt, seg: seg}) }
-        db.rehold()
+        released = db.rehold()
+        if len(released) > 0 {
+            punchId = db.nextPunchId
+            db.nextPunchId += 1
+            append(mut &db.punchingFree, PunchBatch{id: punchId, runs: released.clone()})
+            f = db.data.share()
+        }
     })
+    if len(released) > 0 { st.finishPunch(punchId, &f, &released) }
 }
 
 // The effective hold, the oldest of the followers', and the pages it no
-// longer keeps freed.
-fn (db: mut &Db) rehold() {
+// longer keeps held (returned for hole-punching before joining db.free).
+fn (db: mut &Db) rehold(): []int {
     var ck = -1
     var sg = -1
     for i in 0..db.holds.size() {
@@ -10919,11 +11019,13 @@ fn (db: mut &Db) rehold() {
     db.holdCkpt = ck
     db.holdSeg = sg
     var keep: []HeldRuns = []
+    var released: []int = []
     while len(db.heldFree) > 0 {
         let h = pop(mut &db.heldFree)
-        if ck >= 0 && ck < h.ckpt { append(mut &keep, h) } else { db.free = mergeRuns(&db.free, &h.runs) }
+        if ck >= 0 && ck < h.ckpt { append(mut &keep, h) } else { released = mergeRuns(&released, &h.runs) }
     }
     db.heldFree = keep
+    return released
 }
 
 // Whether the last durable checkpoint says which batch it covers (one
@@ -11079,12 +11181,29 @@ fn (st: &Store) holdNow(): int { return st.holdNowFor(0) }
 // holdNow, for follower id.
 pub fn (st: &Store) holdNowFor(id: int): int {
     var c = 0
+    var released: []int = []
+    var punchId = 0
+    var f = lexdb_disk.File.Real(-1, false)
     st.sh.with(fn(db: mut &Db) {
         c = db.durableCkpt
         db.holds.put(id, HoldAt{ckpt: c, seg: 0})
-        db.rehold()
+        released = db.rehold()
+        if len(released) > 0 {
+            punchId = db.nextPunchId
+            db.nextPunchId += 1
+            append(mut &db.punchingFree, PunchBatch{id: punchId, runs: released.clone()})
+            f = db.data.share()
+        }
     })
+    if len(released) > 0 { st.finishPunch(punchId, &f, &released) }
     return c
+}
+
+// Total pages punched out to the OS via FALLOC_FL_PUNCH_HOLE since open.
+pub fn (st: &Store) punchedPages(): int {
+    var n = 0
+    st.sh.with(fn(db: mut &Db) { n = db.punchedPages })
+    return n
 }
 
 pub fn (st: &Store) stats(): Stats {

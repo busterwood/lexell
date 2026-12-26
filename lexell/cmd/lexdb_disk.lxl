@@ -34,7 +34,11 @@ extern "c" fn posix_memalign(out: mut &ptr, align: int, size: int): i32
 extern "c" fn freeMem(p: ptr) as "free"
 extern "c" fn lseek(fd: i32, off: int, whence: i32): int
 extern "c" fn errno(): int as "lxl_errno"
+extern "c" fn cLinuxFallocate(fd: i32, mode: i32, off: int, n: int): i32 as "fallocate" blocking
 extern "c" fn copyIn(dst: ptr, at: int, src: &[byte], n: int) as "lxllib_copy_in"
+
+const FALLOC_FL_KEEP_SIZE: i32 = 1
+const FALLOC_FL_PUNCH_HOLE: i32 = 2
 extern "c" fn copyOut(dst: mut &[byte], src: ptr, at: int, n: int) as "lxllib_copy_out"
 extern "c" fn cSyscall(n: int, a1: int, a2: int, a3: int, a4: int, a5: int): int as "syscall"
 
@@ -409,6 +413,7 @@ pub type SimFs = record {
     rng: lexdb_base.Rng
     pub writes: int                 // counters, for the tests
     pub flushes: int
+    pub punchedBytes: int
     failAt: int                     // the I/O call that fails (EIO), or -1
     ios: int
     space: int                      // the most bytes all files together may hold (ENOSPC past it), or -1
@@ -429,7 +434,7 @@ pub fn logDsync(): bool { return LOG_DSYNC && !NO_SYNC }
 pub fn real(dir: &str): Fs { return Fs.Real(dir.clone()) }
 
 pub fn sim(seed: int): Fs {
-    return Fs.Sim(task.shared(SimFs{files: [], rng: lexdb_base.rng(seed), writes: 0, flushes: 0,
+    return Fs.Sim(task.shared(SimFs{files: [], rng: lexdb_base.rng(seed), writes: 0, flushes: 0, punchedBytes: 0,
                                      failAt: -1, ios: 0, space: -1, hold: ""}))
 }
 
@@ -795,7 +800,7 @@ pub fn (f: &Fs) crash(seed: int): Fs {
             })
         }
     }
-    return Fs.Sim(task.shared(SimFs{files: files, rng: lexdb_base.rng(seed + 1), writes: 0, flushes: 0,
+    return Fs.Sim(task.shared(SimFs{files: files, rng: lexdb_base.rng(seed + 1), writes: 0, flushes: 0, punchedBytes: 0,
                                      failAt: -1, ios: 0, space: -1, hold: ""}))
 }
 
@@ -848,6 +853,16 @@ pub fn (f: &Fs) flushes(): int {
     match f {
         Fs.Real(_) {}
         Fs.Sim(sh) { sh.with(fn(st: mut &SimFs) { n = st.flushes }) }
+    }
+    return n
+}
+
+// The total bytes punched out of a simulated Fs (0 for Real).
+pub fn (f: &Fs) punchedBytes(): int {
+    var n = 0
+    match f {
+        Fs.Real(_) {}
+        Fs.Sim(sh) { sh.with(fn(st: mut &SimFs) { n = st.punchedBytes }) }
     }
     return n
 }
@@ -1055,6 +1070,50 @@ pub fn (f: &File) reserve(off: int, n: int): Result[Unit, lexdb_base.DbErr] {
             if lrMetaIsRaw(m) { return lrRawGrow(lrMetaSlot(m), baseLba, off + n, true) }
             let r = fs.fallocate(int(lrMetaFd(m)), off, n)
             if r != 0 { return Err(lexdb_base.ioErr("fallocate", -r)) }
+            return Ok(Unit{})
+        }
+    }
+}
+
+// Releases backing blocks for [off, off + n) without changing the file size
+// (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE). On a simulated Fs, zeroes the
+// range in both cur and durable so any later read of a punched live page trips
+// its CRC32C check.
+pub fn (f: &File) punchHole(off: int, n: int): Result[Unit, lexdb_base.DbErr] {
+    try alignedCheck(off, n, "punchHole")
+    match f {
+        File.Real(fd, _) {
+            let r = cLinuxFallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, off, n)
+            if r < 0 {
+                let e = errno()
+                if e == 95 || e == 38 || e == 22 { return Ok(Unit{}) }
+                return Err(lexdb_base.ioErr("fallocate(punch)", e))
+            }
+            return Ok(Unit{})
+        }
+        File.Sim(sh, idx) {
+            sh.with(fn(st: mut &SimFs) {
+                let endC = min(off + n, len(st.files[idx].cur))
+                if off < endC {
+                    for i in off..endC { st.files[idx].cur[i] = byte(0) }
+                }
+                let endD = min(off + n, len(st.files[idx].durable))
+                if off < endD {
+                    for i in off..endD { st.files[idx].durable[i] = byte(0) }
+                }
+                st.punchedBytes += n
+            })
+            return Ok(Unit{})
+        }
+        File.LexRing(m, _) {
+            if !lrMetaIsRaw(m) {
+                let r = cLinuxFallocate(lrMetaFd(m), FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, off, n)
+                if r < 0 {
+                    let e = errno()
+                    if e == 95 || e == 38 || e == 22 { return Ok(Unit{}) }
+                    return Err(lexdb_base.ioErr("fallocate(punch)", e))
+                }
+            }
             return Ok(Unit{})
         }
     }
