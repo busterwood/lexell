@@ -23,7 +23,7 @@ allows a shared-memory data race:
 | Communication | calls, `Promise`/`Future`, `Shared.with` | typed SPSC channels; Exchange Arena; deep-send values | inherited sockets/listeners, databases, IPC; fork copies memory |
 | CPU parallelism | no (one thread) | yes, native Linux x86-64 | yes |
 | Isolation on failure | a fault in main ends the process; tasks cancel cooperatively | a worker fault is contained in that Cell (`CellFault`) | contained in that process; the supervisor can restart it |
-| Cost and limits | tiny, many tasks | thread + heap/stack; at most 32 Cells and up to 15 protection keys in the prototype | heavier, separate address space |
+| Cost and limits | tiny, many tasks | thread + heap/stack; at most 32 Cells and up to 14 protection keys in the prototype | heavier, separate address space |
 | Use for | I/O concurrency, servers | CPU-bound work and pipelines in one process | multi-core servers, strong isolation |
 
 Tasks are covered first below; the [Cells](#cells-sub-processes-in-one-process)
@@ -476,7 +476,7 @@ worker is still a leak. `cell.isolation()` reports `Isolation.Keys(n)` or
 `Isolation.NoKeys` for the process's fence. `LXL_CELL_KEYS=0` (or a CPU/kernel
 without OSPKE) disables the protection-key fence: Cells and channels still
 work, but `cell.isolation()` reports `NoKeys` and a cross-Cell write is no
-longer trapped. With keys available, up to 15 keys are allocated and Cell `c`
+longer trapped. With keys available, up to 14 keys are allocated and Cell `c`
 uses `keys[c % n]`, so Cells sharing a key are not fenced from each other.
 
 Cells are **not a security boundary**. Key 0, the runtime rings, the arena and
@@ -485,8 +485,9 @@ bypass the fence. Treat protection keys as fault containment for accidental
 cross-Cell writes, not as sandboxing; use separate processes when the boundary
 must hold against hostile code. The worker subset is experimental: native
 Linux x86-64 only (`--c`, `--emit-c`, `--emit-c-json`, `--emit-obj`, `--kernel`,
-`--wasm` and `--target win64` refuse a Cell program); workers are currently
-epoll-only; it has 32 Cell slots, up to 15 keys, at most 1024 rings, 4096 live
+`--wasm` and `--target win64` refuse a Cell program); each Cell uses its own
+`io_uring` ring with automatic `epoll` fallback (`LXL_URING=0`); it has 32 Cell
+slots, up to 14 keys, at most 1024 rings, 4096 live
 arena slots and 4096 live transit blobs; it shares only frozen buffers, has no broadcast channel, `select`, `Rx` endpoints in messages, or cross-Cell
 durability. Some prototype limits are detailed in [cells.md](cells.md); the
 benchmark comparisons and protection-key machine facts are in

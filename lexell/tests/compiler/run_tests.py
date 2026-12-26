@@ -368,6 +368,7 @@ def cells():
                     envs = [
                         ('LXL_CHECK=0', {'LXL_CHECK': '0'}),
                         ('LXL_CHECK=1', {'LXL_CHECK': '1'}),
+                        ('LXL_CHECK=1 LXL_URING=0', {'LXL_CHECK': '1', 'LXL_URING': '0'}),
                         ('LXL_CHECK=1 LXL_MWAIT=0', {'LXL_CHECK': '1', 'LXL_MWAIT': '0'}),
                         ('LXL_CHECK=1 LXL_CELL_KEYS=0 LXL_URING=0',
                          {'LXL_CHECK': '1', 'LXL_CELL_KEYS': '0', 'LXL_URING': '0'}),

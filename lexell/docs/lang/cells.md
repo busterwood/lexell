@@ -356,11 +356,13 @@ deadline (`task.within`) gives `SendError.Timeout(v)` and `RecvError.Timeout`.
 
 `cell.isolation()` reports the process's fence as `Isolation.Keys(n)` or
 `Isolation.NoKeys`. With protection keys available, the runtime allocates up
-to 15 keys and assigns each Cell a key by `id % n` (so Cells share a key when
-there are more Cells than keys). A worker writing memory protected by a
-different key faults with `SEGV_PKUERR`. Its `join` reports `MemoryViolation`
-with the fault address and the key that protected it. Workers sharing a key
-are not fenced from each other.
+to 14 keys (leaving key 15 unused) and assigns each Cell a key by `id % n` (so
+Cells share a key when there are more Cells than keys). A worker writing memory
+protected by a different key faults with `SEGV_PKUERR`. Its `join` reports
+`MemoryViolation` with the fault address and the key that protected it. Workers
+sharing a key are not fenced from each other. Each Cell (including workers)
+uses its own `io_uring` ring for socket reads and concurrent positioned file
+I/O, with automatic fallback to `epoll` and its helper pool (or `LXL_URING=0`).
 
 **This is not a security boundary.** Key 0 and the runtime's shared state
 (rings, globals and the C library heap) are reachable by every Cell,
