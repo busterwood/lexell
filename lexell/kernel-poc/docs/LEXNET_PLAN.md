@@ -1063,3 +1063,28 @@ Loopback, which looked 2 to 4 % slower (UDP round trip 8.9 to 9.2 us, TCP and co
 
 The urgent round trip beside the hostile team read 2 to 6 % higher in runs of one binary
 each, about as far as the old kernel was from itself; it was not measured over placements.
+
+**Step 4, design (disk).** Tenants cannot open a raw disk, so all they do to the disk goes
+through a file system server (`lexfsd`), which serves one request at a time. The kernel keeps
+what waits for it: 32 requests in the channel and 64 behind them, first come first served, and
+answers `EAGAIN` when both are full. So a team with many threads takes nearly all of the
+server's time, and can have other teams' requests refused.
+
+- *What is shared is the server's time*, measured: from when it could begin a request (handed
+  over, and the one before answered) to its answer. That counts seeks, the journal and cache
+  hits for what they cost, and needs no model of the device.
+- *Who is next* is decided as on the network (`kernel/txq.lxl`): the team that has had least
+  for its weight, within it the class that has had least, with the scheduler's weights; urgent
+  requests first within the team's allowance (`share` and `urgent_pct` of the grant, the same
+  values). The class is the caller's own: there is no destination service. Silence earns
+  nothing. Requests of one team and class keep their order.
+- *While more than one team or class waits, the channel is kept short*, as what is in it can
+  no longer be put in another order. With one of them alone it is filled as today.
+- *The waiting places* cannot all be one team's: some are kept for teams that hold few.
+- *Written data that is not on the disk yet* is paid for by who wrote it. A sync by one team
+  must not have to write, at its own cost and time, what another has piled up: a team with
+  more than a set amount unwritten writes it out in its own next request.
+- *The system's requests* (LexPlex's Raft log above all) are team 0's, with its weight.
+- *Raw disks* (`/dev/vda`, NVMe, the native rings) are the operator's alone. Their queues are
+  per core and stay as they are, with background work limited to 24 of 32 slots.
+- *Nobody else waits*: the same path as today, two additions more.
