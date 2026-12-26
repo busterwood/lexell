@@ -675,14 +675,35 @@ fn unpatchRegCallsRw(jit: &JitEngine, f: &js_bc.FunctionHeader) {
     }
 }
 
+fn isFnCallLoop(f: &js_bc.FunctionHeader): bool {
+    let bcLen = len(f.code)
+    if bcLen > 1600 || !f.hasLoops || len(f.switchTables) > 0 { return false }
+    for k in 0..bcLen {
+        let opk = js_bc.opOf(f.code[k])
+        if opk == js_bc.OP_CALL_DIRECT || opk == js_bc.OP_CALL_METH_IC || opk == js_bc.OP_CALL || opk == js_bc.OP_NEW_CALL {
+            return true
+        }
+    }
+    return false
+}
+
 fn restoreTier1WithActiveJit(vm: mut &js_vm.Vm, fnId: int, t1Ptr: u64, permanent: bool) {
     var jit = takeActiveJit()
     if fnId < FN_TABLE_SLOTS { js_cage.pokeU64(jit.fnTable, fnId * 2, t1Ptr) }
     vm.functions[fnId].l2RegEntry = u64(0)
     if !isNull(jit.l2Budgets) && fnId < FN_TABLE_SLOTS {
+        let f = &vm.functions[fnId]
+        let d = f.l2Deopts
+        let cl = len(f.code)
         let retryB = if permanent { 0x3FFFFFFF }
-                     else if len(vm.functions[fnId].code) > 300 { 256 }
-                     else if vm.functions[fnId].hasLoops && vm.functions[fnId].l2Deopts <= byte(2) { 4 }
+                     else if cl > 300 {
+                         if isFnCallLoop(f) {
+                             if d >= byte(4) { 4096 }
+                             else if d >= byte(2) { 1024 }
+                             else { 512 }
+                         } else { 256 }
+                     }
+                     else if f.hasLoops && d <= byte(2) { 4 }
                      else { 64 }
         cPokeI32Jit(jit.l2Budgets, fnId, retryB)
     }
@@ -2408,11 +2429,12 @@ pub fn newJitEngine(): JitEngine {
     for i in 0..len(fastStrEqCode) { cPokeByteJit(arenaRw, fastStrEqOff + i, int(fastStrEqCode[i])) }
     let slotRepsPtrAddr = fnTableAddr + FN_TABLE_BYTES - 184
     let notNumPtrAddr = fnTableAddr + (FN_TABLE_SLOTS * 2 - 33) * 8
+    let propCntPtrAddr = fnTableAddr + (FN_TABLE_SLOTS * 2 - 34) * 8
     let slotRepUpdOff = (fastStrEqOff + len(fastStrEqCode) + 31) & (~31)
     let slotRepUpdCode = emitSlotRepUpdateHelper(slotRepsPtrAddr, notNumPtrAddr)
     for i in 0..len(slotRepUpdCode) { cPokeByteJit(arenaRw, slotRepUpdOff + i, int(slotRepUpdCode[i])) }
     let slotRepJoinOff = (slotRepUpdOff + len(slotRepUpdCode) + 31) & (~31)
-    let slotRepJoinCode = emitSlotRepJoinHelper(slotRepsPtrAddr, notNumPtrAddr)
+    let slotRepJoinCode = emitSlotRepJoinHelper(slotRepsPtrAddr, notNumPtrAddr, propCntPtrAddr)
     for i in 0..len(slotRepJoinCode) { cPokeByteJit(arenaRw, slotRepJoinOff + i, int(slotRepJoinCode[i])) }
     let reBuildAddr = cBridgeAddr(jitReBuildMatch); js_cage.pokeU64(fnTable, FN_TABLE_SLOTS * 2 - 27, js_val.intBitsToU64(reBuildAddr))
     let reExecInlOff = (slotRepJoinOff + len(slotRepJoinCode) + 31) & (~31); let reExecInlCode = js_regex_jit.emitInlineReExecHelper(fnTableAddr, FN_TABLE_BYTES, reBuildAddr)
@@ -3374,13 +3396,62 @@ fn emitSlotRepUpdateHelper(slotRepsPtrAddr: int, notNumPtrAddr: int): []byte {
     b.push(x64_v3.R10)
     b.mov32RR(x64_v3.R8, x64_v3.R11)       // r8d = sid
     b.shrImm(x64_v3.R11, 32)               // r11d = slot
-    b.cmp32Imm(x64_v3.R11, 16)
+    b.cmp32Imm(x64_v3.R11, js_cage.SCHEMA_REP_MAX_SLOTS)
     let pBigSl = b.jccRel32(x64_v3.CC_AE)
     b.cmp32Imm(x64_v3.R8, int(js_cage.FIRST_USER_SCHEMA))
     let pLowSid = b.jccRel32(x64_v3.CC_B)
     b.cmp32Imm(x64_v3.R8, js_cage.SCHEMA_PROTO_SLOTS)
     let pBigSid = b.jccRel32(x64_v3.CC_AE)
-    // Classify R10 -> r9d (1=I32, 2=F64, 3=ANY)
+    // Flatten (chunk = slot >> 4, sid) -> r8d = (chunk << 16) | sid, r11d = slot & 15!
+    b.mov32RR(x64_v3.RCX, x64_v3.R11)
+    b.shr32Imm(x64_v3.RCX, 4)
+    b.shl32Imm(x64_v3.RCX, 16)
+    b.or32RR(x64_v3.R8, x64_v3.RCX)
+    b.and32Imm(x64_v3.R11, 15)
+    // Wave 56: Load current 2-bit rep ONCE; fast-exit absorbing (SREP_ANY && notNum) without classifying R10!
+    b.movImm64(x64_v3.R9, js_val.intBitsToU64(slotRepsPtrAddr))
+    b.movLoad64(x64_v3.R9, x64_v3.R9, 0)
+    b.cmpImm(x64_v3.R9, 0)
+    let pNull = b.jccRel32(x64_v3.CC_E)
+    b.movLoad32Sib(x64_v3.R10, x64_v3.R9, x64_v3.R8, 4, 0)
+    b.mov32RR(x64_v3.RCX, x64_v3.R11)
+    b.shl32Imm(x64_v3.RCX, 1)
+    b.shr32Cl(x64_v3.R10)
+    b.and32Imm(x64_v3.R10, 3)
+    b.cmp32Imm(x64_v3.R10, 3)
+    let pNotAny = b.jccRel32(x64_v3.CC_NE)
+    b.movImm64(x64_v3.R9, js_val.intBitsToU64(notNumPtrAddr))
+    b.movLoad64(x64_v3.R9, x64_v3.R9, 0)
+    b.cmpImm(x64_v3.R9, 0)
+    let pAnyDone1 = b.jccRel32(x64_v3.CC_E)
+    b.movLoad32Sib(x64_v3.R10, x64_v3.R9, x64_v3.R8, 4, 0)
+    b.mov32RR(x64_v3.RCX, x64_v3.R11)
+    b.shr32Cl(x64_v3.R10)
+    b.and32Imm(x64_v3.R10, 1)
+    let pAnyAbsorb = b.jccRel32(x64_v3.CC_NE)
+    // curRep == SREP_ANY but notNum bit clear: only need to set notNum if val is non-numeric!
+    b.movLoad64(x64_v3.R10, x64_v3.RSP, 0)
+    b.movRR(x64_v3.RCX, x64_v3.R10)
+    b.xorRR(x64_v3.RCX, x64_v3.R15)
+    b.shrImm(x64_v3.RCX, 48)
+    let pAnyNum1 = b.jccRel32(x64_v3.CC_E)
+    b.movRR(x64_v3.RCX, x64_v3.R10)
+    b.shrImm(x64_v3.RCX, 48)
+    b.and32Imm(x64_v3.RCX, 0x7FFF)
+    b.cmp32Imm(x64_v3.RCX, 0x7FF7)
+    let pAnyNum2 = b.jccRel32(x64_v3.CC_BE)
+    b.movImm32(x64_v3.R10, 1)
+    b.mov32RR(x64_v3.RCX, x64_v3.R11)
+    b.shl32Cl(x64_v3.R10)
+    b.movLoad32Sib(x64_v3.RCX, x64_v3.R9, x64_v3.R8, 4, 0)
+    b.or32RR(x64_v3.R10, x64_v3.RCX)
+    b.movStore32Sib(x64_v3.R9, x64_v3.R8, 4, 0, x64_v3.R10)
+    let pAnyDone2 = b.jmpRel32()
+    b.patchRel32(pNotAny, b.pos())
+    // Keep curRep in RCX? Save curRep on wait -> just check curRep == 1 or 2 with R10!
+    b.push(x64_v3.R10) // [RSP+0] = curRep, [RSP+8] = saved R10 (val)
+    b.movLoad64(x64_v3.R10, x64_v3.RSP, 8)
+    // Classify val -> r9d (1=I32, 2=F64, 3=ANY), preserving slotRepsBase? Reload slotRepsBase on write.
     b.movRR(x64_v3.RCX, x64_v3.R10)
     b.xorRR(x64_v3.RCX, x64_v3.R15)
     b.shrImm(x64_v3.RCX, 48)
@@ -3390,7 +3461,7 @@ fn emitSlotRepUpdateHelper(slotRepsPtrAddr: int, notNumPtrAddr: int): []byte {
     b.and32Imm(x64_v3.RCX, 0x7FFF)
     b.cmp32Imm(x64_v3.RCX, 0x7FF7)
     let pIsF64 = b.jccRel32(x64_v3.CC_BE)
-    // Non-numeric (ref/bool/undef/NaN): mark schemaNotNum[sid] |= (1 << slot)!
+    // Non-numeric: mark notNum and rep=3
     b.movImm32(x64_v3.R9, 1)
     b.mov32RR(x64_v3.RCX, x64_v3.R11)
     b.shl32Cl(x64_v3.R9)
@@ -3408,16 +3479,10 @@ fn emitSlotRepUpdateHelper(slotRepsPtrAddr: int, notNumPtrAddr: int): []byte {
     b.movImm32(x64_v3.R9, 3)
     let pApply1 = b.jmpRel32()
     b.patchRel32(pIsInt, b.pos())
-    // If slot is already SREP_F64 (2), convert TAG_INT -> IEEE-754 f64 in R10 and keep contract intact!
-    b.movImm64(x64_v3.R9, js_val.intBitsToU64(slotRepsPtrAddr))
-    b.movLoad64(x64_v3.R9, x64_v3.R9, 0)
-    b.cmpImm(x64_v3.R9, 0)
-    let pIntNull = b.jccRel32(x64_v3.CC_E)
-    b.movLoad32Sib(x64_v3.R9, x64_v3.R9, x64_v3.R8, 4, 0)
-    b.mov32RR(x64_v3.RCX, x64_v3.R11)
-    b.shl32Imm(x64_v3.RCX, 1)
-    b.shr32Cl(x64_v3.R9)
-    b.and32Imm(x64_v3.R9, 3)
+    // curRep at [RSP+0]: if SREP_F64 (2), convert TAG_INT -> f64; if SREP_I32 (1), already matches!
+    b.pop(x64_v3.R9)
+    b.cmp32Imm(x64_v3.R9, 1)
+    let pIntSame = b.jccRel32(x64_v3.CC_E)
     b.cmp32Imm(x64_v3.R9, 2)
     let pIntNotF64 = b.jccRel32(x64_v3.CC_NE)
     b.addImm(x64_v3.RSP, 8)
@@ -3428,8 +3493,8 @@ fn emitSlotRepUpdateHelper(slotRepsPtrAddr: int, notNumPtrAddr: int): []byte {
     b.movsdLoadMem(0, x64_v3.RSP, 0)
     b.addImm(x64_v3.RSP, 16)
     let pIntNormDone = b.jmpRel32()
-    b.patchRel32(pIntNull, b.pos())
     b.patchRel32(pIntNotF64, b.pos())
+    b.push(x64_v3.R9)
     b.movImm32(x64_v3.R9, 1)
     let pApply2 = b.jmpRel32()
     b.patchRel32(pIsF64, b.pos())
@@ -3437,21 +3502,22 @@ fn emitSlotRepUpdateHelper(slotRepsPtrAddr: int, notNumPtrAddr: int): []byte {
     let applyPos = b.pos()
     b.patchRel32(pApply1, applyPos)
     b.patchRel32(pApply2, applyPos)
+    b.pop(x64_v3.R10) // drop curRep
+    b.cmp32RR(x64_v3.R9, x64_v3.R10)
+    let pRepSame = b.jccRel32(x64_v3.CC_E)
     b.mov32RR(x64_v3.RCX, x64_v3.R11)
     b.shl32Imm(x64_v3.RCX, 1)              // cl = slot * 2
     b.shl32Cl(x64_v3.R9)                   // r9d = rep << (slot * 2)
     b.movImm64(x64_v3.R10, js_val.intBitsToU64(slotRepsPtrAddr))
     b.movLoad64(x64_v3.R10, x64_v3.R10, 0)
-    b.cmpImm(x64_v3.R10, 0)
-    let pNull = b.jccRel32(x64_v3.CC_E)
     b.movLoad32Sib(x64_v3.R11, x64_v3.R10, x64_v3.R8, 4, 0)
     b.or32RR(x64_v3.R9, x64_v3.R11)
-    b.cmp32RR(x64_v3.R9, x64_v3.R11)
-    let pSame = b.jccRel32(x64_v3.CC_E)
     b.movStore32Sib(x64_v3.R10, x64_v3.R8, 4, 0, x64_v3.R9)
     let doneP = b.pos()
     b.patchRel32(pBigSl, doneP); b.patchRel32(pLowSid, doneP); b.patchRel32(pBigSid, doneP)
-    b.patchRel32(pNull, doneP); b.patchRel32(pSame, doneP)
+    b.patchRel32(pNull, doneP); b.patchRel32(pAnyDone1, doneP); b.patchRel32(pAnyAbsorb, doneP)
+    b.patchRel32(pAnyNum1, doneP); b.patchRel32(pAnyNum2, doneP); b.patchRel32(pAnyDone2, doneP)
+    b.patchRel32(pIntSame, doneP); b.patchRel32(pRepSame, doneP)
     b.pop(x64_v3.R10)
     let retP = b.pos()
     b.patchRel32(pIntNormDone, retP)
@@ -3463,8 +3529,8 @@ fn emitSlotRepUpdateHelper(slotRepsPtrAddr: int, notNumPtrAddr: int): []byte {
 }
 
 // Join input: R10d = fromSid, R11d = toSid (table[toSid] |= table[fromSid], notNum[toSid] |= notNum[fromSid]).
-fn emitSlotRepJoinHelper(slotRepsPtrAddr: int, notNumPtrAddr: int): []byte {
-    var b = x64_v3.newBuf(192)
+fn emitSlotRepJoinHelper(slotRepsPtrAddr: int, notNumPtrAddr: int, propCntPtrAddr: int): []byte {
+    var b = x64_v3.newBuf(320)
     b.push(x64_v3.R8)
     b.push(x64_v3.R9)
     b.push(x64_v3.R10)
@@ -3506,9 +3572,65 @@ fn emitSlotRepJoinHelper(slotRepsPtrAddr: int, notNumPtrAddr: int): []byte {
     b.cmp32RR(x64_v3.R9, x64_v3.R10)
     let pNnS = b.jccRel32(x64_v3.CC_E)
     b.movStore32Sib(x64_v3.R8, x64_v3.R11, 4, 0, x64_v3.R9)
+    let extChk = b.pos()
+    b.patchRel32(pNnN, extChk); b.patchRel32(pNnZ, extChk); b.patchRel32(pNnS, extChk)
+    // Join chunks 1..15 only when schemaPropCnt[fromSid] > 16!
+    b.movLoad32(x64_v3.R10, x64_v3.RSP, 8) // reload fromSid
+    b.movImm64(x64_v3.R8, js_val.intBitsToU64(propCntPtrAddr))
+    b.movLoad64(x64_v3.R8, x64_v3.R8, 0)
+    b.cmpImm(x64_v3.R8, 0)
+    let pPcNull = b.jccRel32(x64_v3.CC_E)
+    b.movzx16Sib(x64_v3.R9, x64_v3.R8, x64_v3.R10, 2, 0)
+    b.cmp32Imm(x64_v3.R9, 16)
+    let pSmall = b.jccRel32(x64_v3.CC_BE)
+    b.cmp32Imm(x64_v3.R9, js_cage.SCHEMA_REP_MAX_SLOTS)
+    let pCapOk = b.jccRel32(x64_v3.CC_BE)
+    b.movImm32(x64_v3.R9, js_cage.SCHEMA_REP_MAX_SLOTS)
+    b.patchRel32(pCapOk, b.pos())
+    b.sub32Imm(x64_v3.R9, 1)
+    b.shr32Imm(x64_v3.R9, 4) // maxC in 1..15
+    b.push(x64_v3.RCX)
+    b.push(x64_v3.RDX)
+    b.mov32RR(x64_v3.RCX, x64_v3.R9)
+    b.movLoad32(x64_v3.R11, x64_v3.RSP, 16) // toSid
+    let extLoop = b.pos()
+    b.add32Imm(x64_v3.R10, js_cage.SCHEMA_PROTO_SLOTS)
+    b.add32Imm(x64_v3.R11, js_cage.SCHEMA_PROTO_SLOTS)
+    b.movImm64(x64_v3.R8, js_val.intBitsToU64(slotRepsPtrAddr))
+    b.movLoad64(x64_v3.R8, x64_v3.R8, 0)
+    b.cmpImm(x64_v3.R8, 0)
+    let pESrN = b.jccRel32(x64_v3.CC_E)
+    b.movLoad32Sib(x64_v3.R9, x64_v3.R8, x64_v3.R10, 4, 0)
+    b.test32RR(x64_v3.R9, x64_v3.R9)
+    let pESrZ = b.jccRel32(x64_v3.CC_E)
+    b.movLoad32Sib(x64_v3.RDX, x64_v3.R8, x64_v3.R11, 4, 0)
+    b.or32RR(x64_v3.R9, x64_v3.RDX)
+    b.cmp32RR(x64_v3.R9, x64_v3.RDX)
+    let pESrS = b.jccRel32(x64_v3.CC_E)
+    b.movStore32Sib(x64_v3.R8, x64_v3.R11, 4, 0, x64_v3.R9)
+    let eNn = b.pos()
+    b.patchRel32(pESrN, eNn); b.patchRel32(pESrZ, eNn); b.patchRel32(pESrS, eNn)
+    b.movImm64(x64_v3.R8, js_val.intBitsToU64(notNumPtrAddr))
+    b.movLoad64(x64_v3.R8, x64_v3.R8, 0)
+    b.cmpImm(x64_v3.R8, 0)
+    let pENnN = b.jccRel32(x64_v3.CC_E)
+    b.movLoad32Sib(x64_v3.R9, x64_v3.R8, x64_v3.R10, 4, 0)
+    b.test32RR(x64_v3.R9, x64_v3.R9)
+    let pENnZ = b.jccRel32(x64_v3.CC_E)
+    b.movLoad32Sib(x64_v3.RDX, x64_v3.R8, x64_v3.R11, 4, 0)
+    b.or32RR(x64_v3.R9, x64_v3.RDX)
+    b.cmp32RR(x64_v3.R9, x64_v3.RDX)
+    let pENnS = b.jccRel32(x64_v3.CC_E)
+    b.movStore32Sib(x64_v3.R8, x64_v3.R11, 4, 0, x64_v3.R9)
+    let eNext = b.pos()
+    b.patchRel32(pENnN, eNext); b.patchRel32(pENnZ, eNext); b.patchRel32(pENnS, eNext)
+    b.sub32Imm(x64_v3.RCX, 1)
+    b.patchRel32(b.jccRel32(x64_v3.CC_NE), extLoop)
+    b.pop(x64_v3.RDX)
+    b.pop(x64_v3.RCX)
     let doneP = b.pos()
     b.patchRel32(pLowF, doneP); b.patchRel32(pBigF, doneP); b.patchRel32(pBigT, doneP)
-    b.patchRel32(pNnN, doneP); b.patchRel32(pNnZ, doneP); b.patchRel32(pNnS, doneP)
+    b.patchRel32(pPcNull, doneP); b.patchRel32(pSmall, doneP)
     b.pop(x64_v3.R11)
     b.pop(x64_v3.R10)
     b.pop(x64_v3.R9)
@@ -3519,7 +3641,7 @@ fn emitSlotRepJoinHelper(slotRepsPtrAddr: int, notNumPtrAddr: int): []byte {
 
 fn emitDynSlotRepUpdate(b: mut &x64_v3.Buf, objOffReg: int, slotReg: int, valReg: int, slotRepUpdateAddr: int) {
     if slotRepUpdateAddr == 0 { return }
-    b.cmp32Imm(slotReg, 16)
+    b.cmp32Imm(slotReg, js_cage.SCHEMA_REP_MAX_SLOTS)
     let pBig = b.jccRel32(x64_v3.CC_AE)
     b.mov32RR(x64_v3.R11, slotReg)
     b.shlImm(x64_v3.R11, 32)
@@ -7782,6 +7904,7 @@ pub fn (jit: mut &JitEngine) compileFnEx(vm: mut &js_vm.Vm, fnId: int, forceReco
     if !isNull(jit.fnTable) {
         js_cage.pokeU64(jit.fnTable, FN_TABLE_SLOTS * 2 - 23, js_val.intBitsToU64(vm.h.schemaSlotRepsAddr))
         js_cage.pokeU64(jit.fnTable, FN_TABLE_SLOTS * 2 - 33, js_val.intBitsToU64(vm.h.schemaNotNumAddr))
+        js_cage.pokeU64(jit.fnTable, FN_TABLE_SLOTS * 2 - 34, js_val.intBitsToU64(vm.h.schemaPropCntAddr))
         js_cage.pokeU64(jit.fnTable, FN_TABLE_SLOTS * 2 - 24, js_val.intBitsToU64(vm.h.hstrFlatAddr))
         js_cage.pokeU64(jit.fnTable, FN_TABLE_SLOTS * 2 - 30, js_val.intBitsToU64(vm.h.hstrSymAddr))
         js_cage.pokeU64(jit.fnTable, FN_TABLE_SLOTS * 2 - 31, js_val.intBitsToU64(vm.h.megaPropAddr))
