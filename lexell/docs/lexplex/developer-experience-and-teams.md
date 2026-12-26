@@ -212,7 +212,10 @@ what a node sends, not what it receives.**
 - Counted is what goes on the wire: headers, sealing and Ethernet's framing included, and
   also retransmissions and acknowledgements, which are never held back. A program sees some
   4 % less than the setting as its data.
-- A datagram ahead of its time is refused, as when the card's queue is full (`EIO`).
+- A datagram ahead of its time is refused, as when the card's queue is full (`EIO`). The node's
+  link speed never refuses the operator's and the system's datagrams, or a team's urgent ones
+  within its allowance. A team's flood of datagrams takes the team's share, and may leave the
+  same team's own connections very little of it.
 - Traffic within a node (loopback) is neither limited nor counted. So are ARP, ping answers
   and the few frames of LexWire's own handshake.
 - A cap is on what the service's own sockets send. What a client outside gets through an

@@ -950,3 +950,99 @@ kernel.
   and the scheduler's; none is armed when nobody waits. Without a TSC-deadline timer the
   1 ms tick serves, with a burst of 1 ms.
 - *Loopback* is not paced and does not count.
+
+**Step 3 as built.**
+
+- *Clocks* (`kernel/pace.lxl`): a link's and each cap's time of departure, in TSC cycles with
+  16 bits of fraction. The TSC is read by the `rdtsc` instruction, a new intrinsic:
+  `arch.rdtsc` reads the MSR, which traps to the hypervisor. A burst is 100 us, or 1 ms
+  without a TSC-deadline timer.
+- *Settings.* `link_mbit` in `lexplex.conf`; `cap_mbit` in `lex.yaml`, `capMbit` in a deploy
+  request and as a member of the service's network rules in Raft. It is no field of those
+  records, so a service without a cap is written and hashed as before. `SET_VIP_TABLE`
+  operation 8 takes the link speed (a `u32`, count 0 for none) and operation 9 the caps
+  (`slot u16, 0 u16, mbit u32`, at most 128), with the checks of the others. 0, negative
+  and more than 1,000,000 are refused by `lexctl`, the API, `lexplex.conf` and the kernel.
+- *The queues* (`kernel/txq.lxl`): a queue for each cap beside the teams'. With a link speed
+  the two rings are one order.
+- *The timer.* The earliest departure that somebody waits for shortens core 0's armed
+  deadline, also while a thread runs there (`paceArm`), and counts in the idle loop's next
+  wake-up. A deadline that is only the pacing's sends and resumes the thread, and takes no
+  scheduler tick. With neither setting one byte of the core is tested.
+- *A setting that changes* moves what waits for a cap back to its team's queue and has the
+  queues looked at by the next timer. Nothing is sent from inside the system call, whose
+  stack would not take it.
+
+Where it differs from the design:
+
+- *A cap's bytes are counted when a socket leaves the cap's queue*, not when it sends: it is
+  given what 10 ms carry, at most 64 KiB, or a turn of 64 KiB when others of its team wait
+  before it, and what it does not use is given back. Counted at the send, a service that
+  waited for its cap and then again in its team's queue lost the time between: in the
+  simulator it got 56 % of its cap beside other traffic on a paced link.
+- *Datagrams are not always refused ahead of the clock.* While connections wait for a clock
+  they are served the moment it frees, and a datagram never found it free. Their turns now
+  let datagrams send as many bytes, up to 2 ms ahead. The link never refuses the system's
+  datagrams, nor urgent ones within their allowance, and one it refuses is waited for as on
+  a full ring: before this, a team flooding datagrams cost the system a fifth of its own in
+  the simulator.
+- *A second departure counts data alone*, at four times its time, and data goes when either
+  allows: acknowledgements and retransmissions, which are never held, cannot take more
+  than three quarters of a speed.
+
+Not counted: ARP, ping answers and the frames of LexWire's handshake, which are no socket's;
+loopback. What `lexplex` relays from an ingress port is not under the service's cap.
+`SockExt`'s unused pacing fields are now `spare`: nothing read them, and the record's
+layout is carried over a live upgrade. Older nodes ignore `capMbit` and `link_mbit`; an
+older leader drops a cap from a deploy; an older kernel refuses the two operations, which
+`lexplex` logs.
+
+**Step 3, tests.** The simulator has a TSC of its own and pacing timers (`rdtsc` traps in
+its process). Ten cases: rates at 1 to 1000 Mbit/s within 2 %, shares by team and class,
+sealed beside clear, caps with a neighbour, idle links, changed and removed settings, sockets
+closed while they wait, datagrams, the clock arithmetic up to 100 Gbit/s, and the random
+cases with pacing on. `tests/test_lexnet_policy.py` checks the two operations' refusals
+and gate 64 that the settings reach every node, also one that restarts, and that a cap
+holds (20 Mbit/s: 18.2 of data, 363.6 without it).
+
+**Step 3, measured (QEMU numbers, not the speed of any hardware).** `team_shares.py` as in
+step 2, 4 vCPUs, three rounds, medians.
+
+With a link speed of 500 Mbit/s on both nodes. Round trips are p50 / p99 in us; "8 conns"
+is the part of the bytes that team 1's, or the system's, eight connections got.
+
+| | clear | sealed | hostile team sealed, system clear |
+|---|---|---|---|
+| team 1 alone, one connection, Mbit/s of data | 465 | 455 | |
+| interactive round trip beside the hostile team | 194 / 292 | 298 / 600 | |
+| urgent round trip beside it | 216 / 318 | 298 / 655 | 299 / 623 |
+| system's interactive round trip beside it | 218 / 318 | 368 / 1466 | 259 / 1578 |
+| team 1, 8 conns | 49 % | 49 % | |
+| system, 8 conns (weights say 80 %) | 73 % | 73 % | 73 % |
+
+Without a link speed the same round trips are, clear: interactive 1.8 / 3.8 ms, urgent 1.3 /
+3.5 ms, system 1.2 / 3.4 ms; sealed: interactive 2.8 / 4.1 ms, urgent 2.7 / 3.9 ms, system
+12 to 40 ms with p99 of 280 ms. The link speed takes the queue away from where it is slow:
+here the pair of guests carries about 1.1 Gbit/s clear.
+
+With no link speed and a cap of 200 Mbit/s on the hostile team's service, that team got 196,
+team 1's one connection 1096 (1101 without the cap), and its interactive round trip was 119
+/ 386 us.
+
+Core 0 takes a whole host CPU in every one of these cases, with and without a link speed,
+idle ones too: the kernel polls in these guests. What pacing costs it was not measured.
+
+**With neither setting**, against `808d06b1`, old / new / old again. `urgent_latency.py`,
+clear: the same, but beside eight connections sending 0.5 to 0.8 % slower, as in step 2.
+`team_shares.py` sealed: the same. Clear: the same but for one figure.
+
+**Slower:**
+
+- The urgent round trip beside the hostile team, clear: p50 1.30 ms. The old kernel in the
+  same three runs gave 1.21 to 1.28 ms, and the old against itself differed by up to 56 us.
+  About 4 %. A build of the new kernel without any per-frame pacing code gave the same
+  1.30 ms; the cause was not found.
+- On loopback: a UDP round trip 2 to 3.5 % (0.3 us), TCP and connect about 1 %, fork+exit
+  1.6 %. The machine code of the datagram path is the same in both kernels, and removing the
+  one new test on the way back to a thread changes nothing, so this is taken to be where the
+  code landed. Not proven.
