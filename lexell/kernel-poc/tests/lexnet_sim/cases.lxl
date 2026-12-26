@@ -5,11 +5,12 @@ import "arch"
 import "../../kernel/pmm"
 import "../../kernel/net"
 import "../../kernel/txq"
+import "../../kernel/pace"
 import "../../kernel/netpol"
 import "../../kernel/extzone"
 import "./world"
 
-pub const CASES: int = 75
+pub const CASES: int = 85
 
 const ECONNRESET: int   = 104
 const ETIMEDOUT: int    = 110
@@ -1343,6 +1344,7 @@ type Group = value record {
     c: [96]int
     s: [96]int
     got: [96]int                    // bytes that have arrived, per connection
+    node: int                       // where the other ends are
 }
 
 fn groupOpen(w: mut &world.World, g: mut &Group, lsock: int, count: int, team: u16, cls: byte) {
@@ -1353,6 +1355,7 @@ fn groupOpen(w: mut &world.World, g: mut &Group, lsock: int, count: int, team: u
         g.c[g.n] = p.csock
         g.s[g.n] = p.ssock
         g.n += 1
+        g.node = 1
     }
 }
 
@@ -1369,7 +1372,7 @@ fn groupRead(w: mut &world.World, g: mut &Group) {
     for i in 0..g.n {
         let buf = arch.virtSliceMut[byte](w.base + world.APP_BUF_OFF, 8192)
         for _k in 0..16 {
-            let rc = w.read(1, g.s[i], mut &buf[0..8192])
+            let rc = w.read(g.node, g.s[i], mut &buf[0..8192])
             if rc <= 0 { break }
             g.got[i] += rc
         }
@@ -1389,7 +1392,7 @@ fn groupReset(g: mut &Group) {
 fn groupClose(w: mut &world.World, g: &Group) {
     for i in 0..g.n {
         w.close(0, g.c[i])
-        w.close(1, g.s[i])
+        w.close(g.node, g.s[i])
     }
 }
 
@@ -1465,6 +1468,23 @@ fn queuesAgree(w: mut &world.World, k: int) {
     if listed != marked || listed != int(st[0].queued[0] + st[0].queued[1]) || urgent != int(st[0].urgQ[0] + st[0].urgQ[1]) {
         w.fail("the count of waiting sockets is off")
     }
+    var capped = 0
+    for s in 0..core(w, k)[0].sockLoopEnd() {
+        if st[0].capOf(s) < 0 { continue }
+        capped += 1
+        if core(w, k)[0].sockPtrRo(s)[0].state == net.SOCK_FREE { w.fail("a free slot is waiting for a cap") }
+    }
+    var held = 0
+    for q in 0..pace.CAPS {
+        var at = int(st[0].capHead[q])
+        for i in 0..int(st[0].capQ[q]) {
+            if st[0].capOf(at) != q { w.fail("a cap's queue holds a socket that waits elsewhere"); return }
+            if i + 1 < int(st[0].capQ[q]) { at = st[0].nextOf(at) }
+            else if at != int(st[0].capTail[q]) { w.fail("a cap's queue ends elsewhere than at its tail") }
+            held += 1
+        }
+    }
+    if held != capped || held != int(st[0].capWaiting) { w.fail("the count of sockets waiting for a cap is off") }
 }
 
 // One connection of one team beside 32 of another: the bytes are split between the
@@ -1778,6 +1798,474 @@ fn shareBatches(w: mut &world.World) {
     if st[0].teams[t400].flows[2].bytes != u64(300) { w.fail("a new team's first frame was counted as another's") }
     groupClose(w, &a[0])
     w.close(0, u)
+    teardown(w)
+}
+
+// ---- timed pacing ----------------------------------------------------------------
+
+fn groupOpenAt(w: mut &world.World, g: mut &Group, node: int, lsock: int, count: int, team: u16, cls: byte) {
+    for i in 0..count {
+        if w.failed || g.n >= GROUP { return }
+        let p = connectNode(w, node, lsock)
+        w.tag(0, p.csock, team, cls)
+        g.c[g.n] = p.csock
+        g.s[g.n] = p.ssock
+        g.n += 1
+        g.node = node
+    }
+}
+
+fn ofService(w: mut &world.World, g: &Group, slot: u16) {
+    for i in 0..g.n { w.ofService(0, g.c[i], slot) }
+}
+
+// Both write what they can each tick, taking turns to be first. The card is not held: here
+// it is time that is scarce.
+fn pump(w: mut &world.World, a: mut &Group, b: mut &Group, steps: int) {
+    for t in 0..steps {
+        if w.failed { return }
+        if (t & 1) == 0 {
+            groupWrite(w, a)
+            groupWrite(w, b)
+        } else {
+            groupWrite(w, b)
+            groupWrite(w, a)
+        }
+        w.step()
+        groupRead(w, a)
+        groupRead(w, b)
+    }
+}
+
+// What both got in `steps` ticks, after `warm` of the same, and what node 0 put on the wire.
+fn paced(w: mut &world.World, a: mut &Group, b: mut &Group, warm: int, steps: int): int {
+    pump(w, a, b, warm)
+    groupReset(a)
+    groupReset(b)
+    w.sent[0] = 0
+    pump(w, a, b, steps)
+    return int(w.sent[0])
+}
+
+// The same where only what arrived matters.
+fn measured(w: mut &world.World, a: mut &Group, b: mut &Group, warm: int, steps: int) {
+    let _ = paced(w, a, b, warm, steps)
+}
+
+// Within so many thousandths; the trace has both numbers.
+fn near(w: mut &world.World, what: int, got: int, want: int, perMille: int, why: &str) {
+    w.event(world.T_ERROR, 0, 0, 0, u32(what), u32(want >> 10), got >> 10, u64(if want == 0 { 0 } else { got * 1000 / want }))
+    let off = if got > want { got - want } else { want - got }
+    if off * 1000 > want * perMille { w.fail(why) }
+}
+
+// Bytes a link of so many Mbit/s carries in so many ticks.
+fn carries(mbit: int, ticks: int): int { return mbit * 125 * ticks }
+
+fn paceState(w: &world.World, k: int): &[txq.State] {
+    let pm = world.pmOf(w, k)
+    let phys = core(w, k)[0].txqPhys
+    return pm.sliceMut[txq.State](phys, 1)
+}
+
+// The node sends no faster than its link speed says and no slower, at any speed; and what
+// waits goes out by the timer alone, with no other pass to find it.
+fn paceRates(w: mut &world.World) {
+    w.start()
+    let lsock = w.listen(1, 8000)
+    let a = arch.virtSliceMut[Group](w.base + GA, 1)
+    let none = arch.virtSliceMut[Group](w.base + GD, 1)
+    groupOpen(w, mut &a[0], lsock, 16, u16(1), byte(2))
+    var speeds: [4]int = [10; 4]
+    speeds[1] = 1000
+    speeds[2] = 100
+    speeds[3] = 1
+    for i in 0..4 {
+        let mbit = speeds[i]
+        w.linkSpeed(0, u32(mbit))
+        w.timerOnly = i == 2
+        let ticks = if mbit == 1000 { 400 } else { 1000 }
+        let sent = paced(w, mut &a[0], mut &none[0], 200, ticks)
+        near(w, 10 + i, sent, carries(mbit, ticks), 20, "the link speed was not held within 2 percent")
+    }
+    if w.timerFired == 0 { w.fail("the pacing timer never went off") }
+    queuesAgree(w, 0)
+    w.timerOnly = false
+    w.linkSpeed(0, u32(0))
+    groupClose(w, &a[0])
+    teardown(w)
+}
+
+// With a link speed the teams and their classes have their shares of it, as of a full ring.
+fn paceShares(w: mut &world.World) {
+    w.start()
+    let lsock = w.listen(1, 8000)
+    let a = arch.virtSliceMut[Group](w.base + GA, 1)
+    let b = arch.virtSliceMut[Group](w.base + GB, 1)
+    let c = arch.virtSliceMut[Group](w.base + GC, 1)
+    let none = arch.virtSliceMut[Group](w.base + GD, 1)
+    groupOpen(w, mut &a[0], lsock, 1, u16(1), byte(2))
+    groupOpen(w, mut &b[0], lsock, 32, u16(2), byte(2))
+    let urg = connectTo(w, lsock)
+    w.tag(0, urg.csock, u16(3), byte(1))
+    w.linkSpeed(0, u32(100))
+    let sent = paced(w, mut &a[0], mut &b[0], 200, 800)
+    near(w, 20, sent, carries(100, 800), 20, "two teams did not fill the link")
+    var p = percent(w, 21, groupGot(&a[0]), groupGot(&b[0]))
+    if p < 45 || p > 55 { w.fail("with a link speed one connection did not get its team's half") }
+    queuesAgree(w, 0)
+    // An urgent message does not wait behind what the others have queued.
+    let buf = arch.virtSliceMut[byte](w.base + world.APP_BUF_OFF, 1000)
+    for i in 0..20 {
+        pump(w, mut &a[0], mut &b[0], 9)
+        if w.failed { return }
+        groupWrite(w, &a[0])
+        groupWrite(w, &b[0])
+        if w.write(0, urg.csock, &buf[0..1000]) != 1000 { w.fail("an urgent message was not taken") }
+        var got = 0
+        var ticks = 0
+        while got < 1000 && ticks < 50 {
+            w.step()
+            ticks += 1
+            let rc = w.read(1, urg.ssock, mut &buf[0..1000])
+            if rc > 0 { got += rc }
+            groupRead(w, mut &a[0])
+            groupRead(w, mut &b[0])
+        }
+        if ticks > 3 { w.fail("an urgent message waited behind others' data at a paced link"); return }
+    }
+    let cfg: [1]txq.Cfg = [txq.Cfg{team: 2, share: 300, pct: 25, pad: 0}; 1]
+    w.shares(0, &cfg)
+    measured(w, mut &a[0], mut &b[0], 200, 800)
+    p = percent(w, 22, groupGot(&a[0]), groupGot(&b[0]))
+    if p < 22 || p > 28 { w.fail("with a link speed weights 100 and 300 did not give a quarter and three quarters") }
+    // Classes within a team.
+    w.run(50)
+    groupOpen(w, mut &c[0], lsock, 4, u16(4), byte(2))
+    let d = arch.virtSliceMut[Group](w.base + GB, 1)
+    groupClose(w, &b[0])
+    d[0].n = 0
+    groupOpen(w, mut &d[0], lsock, 4, u16(4), byte(3))
+    measured(w, mut &c[0], mut &d[0], 200, 800)
+    p = percent(w, 23, groupGot(&c[0]), groupGot(&d[0]))
+    if p < 84 || p > 94 { w.fail("with a link speed interactive did not get 8 times what background got") }
+    groupClose(w, &a[0])
+    groupClose(w, &c[0])
+    groupClose(w, &d[0])
+    w.close(0, urg.csock)
+    w.close(1, urg.ssock)
+    teardown(w)
+}
+
+// Sealed and clear traffic share one order: the team that sends sealed gets no more and
+// no less than the one that sends clear to another node.
+fn paceSealed(w: mut &world.World) {
+    w.start()
+    let lsock = w.listen(1, 8000)
+    let other = w.listen(2, 8000)
+    w.seal(0, 1)
+    w.startSealer(0)
+    w.startSealer(1)
+    let a = arch.virtSliceMut[Group](w.base + GA, 1)
+    let b = arch.virtSliceMut[Group](w.base + GB, 1)
+    groupOpenAt(w, mut &a[0], 1, lsock, 8, u16(1), byte(2))
+    groupOpenAt(w, mut &b[0], 2, other, 32, u16(2), byte(2))
+    w.linkSpeed(0, u32(100))
+    let sent = paced(w, mut &a[0], mut &b[0], 200, 1000)
+    near(w, 30, sent, carries(100, 1000), 20, "sealed and clear together did not hold the link speed")
+    var p = percent(w, 31, groupGot(&a[0]), groupGot(&b[0]))
+    if p < 45 || p > 53 { w.fail("a sealed and a clear team did not share a paced link") }
+    queuesAgree(w, 0)
+    w.timerOnly = true
+    measured(w, mut &a[0], mut &b[0], 100, 500)
+    p = percent(w, 32, groupGot(&a[0]), groupGot(&b[0]))
+    if p < 45 || p > 53 { w.fail("by the timer alone a sealed and a clear team did not share a paced link") }
+    w.timerOnly = false
+    w.linkSpeed(0, u32(0))
+    groupClose(w, &a[0])
+    groupClose(w, &b[0])
+    teardown(w)
+}
+
+// A service with a cap sends at its speed and no faster, and holds up nobody: not its own
+// team's other services, not an urgent message, not another cap.
+fn paceCaps(w: mut &world.World) {
+    w.start()
+    let lsock = w.listen(1, 8000)
+    let a = arch.virtSliceMut[Group](w.base + GA, 1)
+    let b = arch.virtSliceMut[Group](w.base + GB, 1)
+    let none = arch.virtSliceMut[Group](w.base + GD, 1)
+    groupOpen(w, mut &a[0], lsock, 8, u16(1), byte(2))
+    groupOpen(w, mut &b[0], lsock, 8, u16(1), byte(2))
+    ofService(w, &a[0], u16(5))
+    let urg = connectTo(w, lsock)
+    w.tag(0, urg.csock, u16(1), byte(1))
+    let ten: [1]pace.CapRow = [pace.CapRow{slot: 5, pad: 0, mbit: 10}; 1]
+    w.caps(0, &ten)
+    var sent = paced(w, mut &a[0], mut &none[0], 200, 1000)
+    near(w, 40, sent, carries(10, 1000), 20, "a cap was not held within 2 percent")
+    let alone = groupGot(&a[0])
+    measured(w, mut &a[0], mut &b[0], 200, 1000)
+    near(w, 41, groupGot(&a[0]), alone, 20, "a capped service did not keep its speed beside another")
+    if groupGot(&b[0]) < 5 * alone { w.fail("an uncapped service was slowed by a capped one of its team") }
+    let buf = arch.virtSliceMut[byte](w.base + world.APP_BUF_OFF, 1000)
+    w.held[0] = false
+    if w.write(0, urg.csock, &buf[0..1000]) != 1000 { w.fail("an urgent message was not taken") }
+    w.step()
+    w.step()
+    if w.read(1, urg.ssock, mut &buf[0..1000]) != 1000 { w.fail("an urgent message waited behind a capped service") }
+    // Under a link speed the cap stays, and the rest of the link is the other's.
+    w.linkSpeed(0, u32(100))
+    sent = paced(w, mut &a[0], mut &b[0], 200, 1000)
+    near(w, 42, sent, carries(100, 1000), 20, "with a cap the link speed was not held")
+    near(w, 43, groupGot(&a[0]), alone, 20, "a capped service did not keep its speed on a paced link")
+    queuesAgree(w, 0)
+    w.linkSpeed(0, u32(0))
+    // Two caps, each its own.
+    ofService(w, &b[0], u16(6))
+    let two: [2]pace.CapRow = [pace.CapRow{slot: 5, pad: 0, mbit: 10}; 2]
+    var rows = two
+    rows[1] = pace.CapRow{slot: 6, pad: 0, mbit: 30}
+    w.caps(0, &rows)
+    sent = paced(w, mut &a[0], mut &b[0], 200, 1000)
+    near(w, 44, sent, carries(40, 1000), 20, "two caps were not held")
+    let p = percent(w, 45, groupGot(&a[0]), groupGot(&b[0]))
+    if p < 23 || p > 27 { w.fail("caps of 10 and 30 did not give a quarter and three quarters") }
+    // A service that was idle has saved nothing.
+    w.run(1000)
+    w.sent[0] = 0
+    w.held[0] = true
+    groupWrite(w, &a[0])
+    groupWrite(w, &b[0])
+    w.held[0] = false
+    w.step()
+    if w.sent[0] > u64(4 * 1538 + 200) { w.fail("an idle cap let more than its burst out at once") }
+    w.caps(0, &rows[0..0])
+    w.run(100)
+    w.linkSpeed(0, u32(1000))
+    w.run(1000)
+    w.sent[0] = 0
+    w.held[0] = true
+    groupWrite(w, &a[0])
+    groupWrite(w, &b[0])
+    w.held[0] = false
+    w.step()
+    // What a link carries in the tick, its burst and a frame.
+    if w.sent[0] > u64(carries(1000, 1) + 12_500 + 2 * 1538) { w.fail("an idle link let more than its burst out at once") }
+    w.linkSpeed(0, u32(0))
+    groupClose(w, &a[0])
+    groupClose(w, &b[0])
+    w.close(0, urg.csock)
+    w.close(1, urg.ssock)
+    teardown(w)
+}
+
+// Settings change and go away while sockets wait for them, and sockets close while they
+// wait: nothing is left waiting for a clock that is gone.
+fn paceChanges(w: mut &world.World) {
+    w.start()
+    let lsock = w.listen(1, 8000)
+    let a = arch.virtSliceMut[Group](w.base + GA, 1)
+    let b = arch.virtSliceMut[Group](w.base + GB, 1)
+    let none = arch.virtSliceMut[Group](w.base + GD, 1)
+    groupOpen(w, mut &a[0], lsock, 16, u16(1), byte(2))
+    groupOpen(w, mut &b[0], lsock, 4, u16(2), byte(2))
+    ofService(w, &a[0], u16(5))
+    var one: [1]pace.CapRow = [pace.CapRow{slot: 5, pad: 0, mbit: 1}; 1]
+    w.caps(0, &one)
+    w.linkSpeed(0, u32(5))
+    pump(w, mut &a[0], mut &b[0], 100)
+    if w.failed { return }
+    if paceState(w, 0)[0].capWaiting == 0 { w.fail("nothing waited for the cap") }
+    queuesAgree(w, 0)
+    // The cap goes: all of them send.
+    w.caps(0, &one[0..0])
+    w.linkSpeed(0, u32(50))
+    measured(w, mut &a[0], mut &b[0], 20, 300)
+    for i in 0..a[0].n {
+        if a[0].got[i] == 0 { w.fail("a socket still waited for a cap that was removed") }
+    }
+    queuesAgree(w, 0)
+    // Closed while waiting, and their slots used again.
+    w.caps(0, &one)
+    pump(w, mut &a[0], mut &b[0], 100)
+    groupClose(w, &a[0])
+    queuesAgree(w, 0)
+    a[0].n = 0
+    pump(w, mut &none[0], mut &b[0], 50)
+    groupOpen(w, mut &a[0], lsock, 16, u16(3), byte(2))
+    groupReset(mut &a[0])
+    measured(w, mut &a[0], mut &b[0], 20, 300)
+    queuesAgree(w, 0)
+    for i in 0..a[0].n {
+        if a[0].got[i] == 0 { w.fail("a socket in a slot of one that waited was not served") }
+    }
+    // Slower and faster while they wait.
+    w.linkSpeed(0, u32(1))
+    pump(w, mut &a[0], mut &b[0], 100)
+    w.linkSpeed(0, u32(200))
+    var sent = paced(w, mut &a[0], mut &b[0], 20, 300)
+    near(w, 50, sent, carries(200, 300), 30, "a faster link speed did not take effect")
+    // Off altogether, with sockets waiting for their time.
+    w.linkSpeed(0, u32(1))
+    ofService(w, &a[0], u16(5))
+    w.caps(0, &one)
+    pump(w, mut &a[0], mut &b[0], 100)
+    w.linkSpeed(0, u32(0))
+    w.caps(0, &one[0..0])
+    if paceState(w, 0)[0].paced { w.fail("pacing did not go off") }
+    sent = paced(w, mut &a[0], mut &b[0], 5, 100)
+    // As the sim's card has always drained a queue: a ring full a tick, far over 1 Mbit/s.
+    if sent < carries(100, 100) { w.fail("without settings the node did not send at full speed again") }
+    for i in 0..a[0].n {
+        if a[0].got[i] == 0 { w.fail("a socket still waited for a clock that is gone") }
+    }
+    queuesAgree(w, 0)
+    // Without any pass but the timer, and without writers: what waits still leaves.
+    w.linkSpeed(0, u32(10))
+    one[0].mbit = u32(10)
+    w.caps(0, &one)
+    w.timerOnly = true
+    let buf = arch.virtSliceMut[byte](w.base + world.APP_BUF_OFF, 4096)
+    for i in 0..a[0].n {
+        groupRead(w, mut &a[0])
+        let _ = w.write(0, a[0].c[i], &buf[0..4096])
+    }
+    w.run(3000)
+    queuesAgree(w, 0)
+    let st = paceState(w, 0)
+    if st[0].capWaiting != 0 || st[0].queued[0] != 0 { w.fail("something was left waiting for the timer") }
+    w.timerOnly = false
+    w.caps(0, &one[0..0])
+    w.linkSpeed(0, u32(0))
+    groupClose(w, &a[0])
+    groupClose(w, &b[0])
+    teardown(w)
+}
+
+// Datagrams ahead of a cap are refused, those of a connection beside them go on; and
+// acknowledgements, which are never held, do not stop data.
+fn paceDatagrams(w: mut &world.World) {
+    w.start()
+    let lsock = w.listen(1, 8000)
+    let a = arch.virtSliceMut[Group](w.base + GA, 1)
+    let none = arch.virtSliceMut[Group](w.base + GD, 1)
+    let u = w.udpOpen(0, u16(5), u16(5000), false)
+    w.tag(0, u, u16(1), byte(2))
+    w.udpSend(0, u, 1, u16(7000), false)
+    groupOpen(w, mut &a[0], lsock, 2, u16(1), byte(2))
+    ofService(w, &a[0], u16(5))
+    let ten: [1]pace.CapRow = [pace.CapRow{slot: 5, pad: 0, mbit: 10}; 1]
+    w.caps(0, &ten)
+    var dgram = 0
+    var refused = 0
+    for t in 0..1200 {
+        if w.failed { return }
+        if t == 200 {
+            dgram = 0
+            w.sent[0] = 0
+            groupReset(mut &a[0])
+        }
+        if true {
+            let n = arch.virtSliceMut[net.CoreNet](world.nodeBase(w, 0), 1)
+            let pool = arch.virtSliceMut[pmm.FramePool](world.poolVa(w, 0), 1)
+            let data = arch.virtSliceMut[byte](w.base + world.APP_BUF_OFF, 1400)
+            for _k in 0..10 {
+                let rc = n[0].udpSendToNs(mut &pool[0], world.pmOf(w, 0), u, &data[0..1400], world.nodeIp(1), u16(7000), -1)
+                w.collect(0)
+                if rc == i32(1400) { dgram += 1466 } else { refused += 1; break }
+            }
+        }
+        groupWrite(w, &a[0])
+        w.step()
+        groupRead(w, mut &a[0])
+    }
+    near(w, 60, int(w.sent[0]), carries(10, 1000), 30, "datagrams and a connection did not hold their cap")
+    if refused == 0 { w.fail("no datagram was refused ahead of the cap") }
+    let p = percent(w, 61, groupGot(&a[0]), dgram)
+    if p < 25 || p > 75 { w.fail("datagrams and a connection of one cap did not both get on") }
+    w.caps(0, &ten[0..0])
+    w.run(100)
+    // Node 0 receives much and so acknowledges much, far more than its link speed; its
+    // own data still moves.
+    w.linkSpeed(0, u32(1))
+    var back = 0
+    var got = 0
+    for t in 0..1000 {
+        if w.failed { return }
+        let buf = arch.virtSliceMut[byte](w.base + world.APP_BUF_OFF, 8192)
+        for i in 0..1 {
+            for _k in 0..16 {
+                if w.write(1, a[0].s[i], &buf[0..4096]) <= 0 { break }
+            }
+        }
+        let rc = w.write(0, a[0].c[1], &buf[0..4096])
+        w.step()
+        for _k in 0..16 {
+            let r = w.read(0, a[0].c[0], mut &buf[0..8192])
+            if r <= 0 { break }
+            back += r
+        }
+        for _k in 0..16 {
+            let r = w.read(1, a[0].s[1], mut &buf[0..8192])
+            if r <= 0 { break }
+            got += r
+        }
+    }
+    if back < 10 * carries(1, 1000) { w.fail("too little arrived to fill the link with acknowledgements") }
+    w.event(world.T_ERROR, 0, 0, 0, u32(62), u32(back >> 10), got >> 10, 0)
+    if got < carries(1, 1000) / 8 { w.fail("acknowledgements kept data from being sent") }
+    w.linkSpeed(0, u32(0))
+    groupClose(w, &a[0])
+    w.close(0, u)
+    teardown(w)
+}
+
+// The arithmetic alone: large frames at the slowest and the fastest speeds, far into the
+// counter, for long enough that a drift would show.
+fn paceClock(w: mut &world.World) {
+    w.start()
+    var speeds: [4]u32 = [u32(1); 4]
+    speeds[1] = u32(7)
+    speeds[2] = u32(1000)
+    speeds[3] = u32(100_000)
+    let perMs: u64 = 3_000_000                       // 3 GHz
+    for i in 0..4 {
+        let mbit = speeds[i]
+        var c = pace.Clock{ step: 0, burst: 0, dep: 0, frac: 0, data: 0, ahead: 0, credit: 0 }
+        let start: u64 = u64(1) << 61
+        var now = start
+        c.set(mbit, perMs, pace.BURST_US, now)
+        var bytes: u64 = 0
+        var frames = 0
+        var waits = 0
+        while frames < 100_000 && waits < 1_000_000 {
+            if c.mayGo(now) {
+                c.charge(u64(65536 + 45 * 24), now, true)
+                bytes += u64(65536 + 45 * 24)
+                frames += 1
+            } else {
+                let at = c.nextAt(now)
+                if at <= now { w.fail("a clock named a time that had passed"); return }
+                now = at
+                waits += 1
+            }
+        }
+        // Microseconds the counted bytes take, and those the clock says they took.
+        let want = int(bytes * u64(8) / u64(mbit))
+        let took = int((c.dep - start) / (perMs / 1000))
+        near(w, 70 + i, took, want, 1, "a clock drifted from its speed")
+    }
+    // Frames that are never held cannot put data off for ever.
+    var c = pace.Clock{ step: 0, burst: 0, dep: 0, frac: 0, data: 0, ahead: 0, credit: 0 }
+    let now: u64 = 1 << 40
+    c.set(u32(1), perMs, pace.BURST_US, now)
+    c.charge(u64(1538), now, true)
+    for _i in 0..10_000 { c.charge(u64(1538), now, false) }
+    let most = now + c.burst + u64(8) * pace.AHEAD_BYTES * perMs / 1000
+    if c.dep > most { w.fail("never-held frames moved a departure without end") }
+    let guard = c.data
+    if c.mayGo(now + c.burst) || !c.mayGo(guard) || c.nextAt(now + c.burst) > guard { w.fail("data did not go after its guard") }
     teardown(w)
 }
 
@@ -3298,7 +3786,17 @@ pub fn name(i: int): &str {
         71 { "share-sealed" }
         72 { "share-slot-reuse" }
         73 { "share-batches" }
-        else { "share-table" }
+        74 { "share-table" }
+        75 { "pace-rates" }
+        76 { "pace-shares" }
+        77 { "pace-sealed" }
+        78 { "pace-caps" }
+        79 { "pace-changes" }
+        80 { "pace-datagrams" }
+        81 { "pace-clock" }
+        82 { "pace-mixed" }
+        83 { "pace-lossy" }
+        else { "pace-disorder" }
     }
 }
 
@@ -3383,7 +3881,17 @@ pub fn run(w: mut &world.World, i: int): u64 {
         71 { shareConnections(w, true) }
         72 { shareSlotReuse(w) }
         73 { shareBatches(w) }
-        else { shareTable(w) }
+        74 { shareTable(w) }
+        75 { paceRates(w) }
+        76 { paceShares(w) }
+        77 { paceSealed(w) }
+        78 { paceCaps(w) }
+        79 { paceChanges(w) }
+        80 { paceDatagrams(w) }
+        81 { paceClock(w) }
+        82 { w.paceAll = 50; mixed(w) }
+        83 { w.paceAll = 20; transfer(w, faults(50, 0, 0, 1, 0, 0)) }
+        else { w.paceAll = 20; transfer(w, faults(0, 100, 100, 2, 4, 0)) }
     }
     return world.ST_OK
 }

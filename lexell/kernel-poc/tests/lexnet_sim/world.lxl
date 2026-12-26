@@ -4,6 +4,7 @@
 import "arch"
 import "../../kernel/net"
 import "../../kernel/txq"
+import "../../kernel/pace"
 import "../../kernel/extzone"
 import "../../kernel/netpol"
 import "../../kernel/netrecheck"
@@ -14,6 +15,7 @@ pub const NODES: int = 3
 
 // One tick is one millisecond: the kernel's net.tick counts ms (NET_TICK_US).
 pub const BOOT_TICK: u64 = 1000
+pub const TSC_PER_MS: u64 = 1_000_000         // the simulated TSC counts nanoseconds
 
 const TRACE_OFF: u64   = 0x1000
 pub const TRACE_CAP: int = 4096
@@ -69,6 +71,7 @@ pub type Ctl = extern value record {
     pub caseCount: u64
     pub msg: [160]byte
     pub name: [48]byte
+    pub tsc: u64                              // what the stack reads as the TSC, see host.c
 }
 
 pub type TraceEnt = extern value record {
@@ -139,6 +142,10 @@ pub type World = value record {
     pub rstSeq: u32                           // the last of them
     pub rstAck: u32
     pub rstFlags: byte
+    pub sent: [3]u64                          // bytes each node has put on the wire, Ethernet's too
+    pub timerOnly: bool                       // what waits for time has only the pacing timer
+    pub timerFired: u64
+    pub paceAll: u32                          // a link speed every node has from the start
     queue: [2048]QEnt
 }
 
@@ -362,8 +369,9 @@ pub fn (w: mut &World) checkNoLeak(k: int) {
     }
     if freeSlots(w, k) != n[0].sockLoopEnd() { w.fail("socket leak: a slot fell off the free list") }
     n[0].freeVipAndLwTables(mut &pool[0], pm)
-    if n[0].txqPhys != 0 {                  // it stays only when grants have said something
-        if pm.sliceMut[txq.State](n[0].txqPhys, 1)[0].cfgN == 0 { w.fail("the transmit queues were not freed") }
+    if n[0].txqPhys != 0 {                  // it stays only when grants or pacing have said something
+        let st = pm.sliceMut[txq.State](n[0].txqPhys, 1)
+        if st[0].cfgN == 0 && !st[0].paced { w.fail("the transmit queues were not freed") }
         pool[0].freeOrder(pm, n[0].txqPhys, txq.ORDER)
         n[0].txqPhys = 0
     }
@@ -391,7 +399,7 @@ pub fn (w: mut &World) service(k: int) {
         let wall = u32((w.now +% 1) & 0xffff_ffff)
         if (wall -% n[0].tick) < 0x8000_0000 { n[0].tick = wall }
         if rxReady { let _ = n[0].poll(mut &pool[0], pm) }
-        if !rxReady { n[0].flushHeld(pm) }
+        if !rxReady && !(w.timerOnly && n[0].paced(pm)) { n[0].flushHeld(pm) }
         for i in 0..4 { n[0].slaBoostMask[i] = 0 }
         if n[0].activeCount > 0 && n[0].tick != n[0].lastRetransTick {
             n[0].lastRetransTick = n[0].tick
@@ -571,6 +579,7 @@ pub fn (w: mut &World) collect(k: int) {
             w.rstFlags = info.flags
         }
         w.foldBytes(f)
+        w.sent[k] += u64(flen + 24)
         arch.virtSliceMut[Ctl](w.base, 1)[0].frames += 1
         let group = (f[0] & 1) != 0           // broadcast or multicast
         var sent = false
@@ -681,7 +690,9 @@ fn (w: mut &World) receive(q: int) {
 
 // One millisecond: deliver what is due, in (time, send order), then run every node.
 pub fn (w: mut &World) step() {
+    w.paceTimers()
     w.now += 1
+    w.setTsc(w.now * TSC_PER_MS)
     while true {
         var best = -1
         for q in 0..w.qHigh {
@@ -705,6 +716,54 @@ pub fn (w: mut &World) run(ticks: int) {
     }
 }
 
+pub fn (w: mut &World) tsc(): u64 { return arch.virtSliceMut[Ctl](w.base, 1)[0].tsc }
+
+// The counter never goes back.
+pub fn (w: mut &World) setTsc(at: u64) {
+    let c = arch.virtSliceMut[Ctl](w.base, 1)
+    if at > c[0].tsc { c[0].tsc = at }
+}
+
+// The pacing timers that go off before the next tick, the earliest first, as core 0
+// takes its TSC deadline: what waited goes out, a little late as interrupts are.
+fn (w: mut &World) paceTimers() {
+    let end = (w.now + 1) * TSC_PER_MS
+    var rounds = 0
+    while !w.failed {
+        var k = -1
+        var due: u64 = 0
+        for i in 0..NODES {
+            if !w.mach[i].up { continue }
+            let d = arch.virtSliceMut[net.CoreNet](nodeBase(w, i), 1)[0].paceDue(pmOf(w, i))
+            if d != 0 && d < end && (k < 0 || d < due) { k = i; due = d }
+        }
+        if k < 0 { return }
+        w.setTsc(due + u64(w.below(30_000)))
+        w.timerFired += 1
+        w.flushNode(k)
+        rounds += 1
+        if rounds > 20_000 { w.fail("the pacing timer goes off and nothing moves"); return }
+    }
+}
+
+// Core 0 sends what waits until no more goes: as its idle loop does when the card has
+// room again.
+fn (w: mut &World) flushNode(k: int) {
+    let pm = pmOf(w, k)
+    let n = arch.virtSliceMut[net.CoreNet](nodeBase(w, k), 1)
+    for _i in 0..64 {
+        let before = w.sent[k]
+        n[0].flushHeld(pm)
+        if n[0].mesh.active {
+            w.sealerPass(k)
+            let pool = arch.virtSliceMut[pmm.FramePool](poolVa(w, k), 1)
+            let _ = n[0].pollMesh(mut &pool[0], pm)
+        }
+        w.collect(k)
+        if w.sent[k] == before { return }
+    }
+}
+
 // Time passes without a scheduler pass, then one: how a case reaches a long deadline.
 pub fn (w: mut &World) idle(ticks: int) {
     w.now += u64(ticks)
@@ -721,6 +780,9 @@ pub fn (w: mut &World) startAt(tick: u64) {
     w.hash = 0xcbf2_9ce4_8422_2325
     for k in 0..NODES { w.boot(k) }
     w.run(3)
+    if w.paceAll != 0 {
+        for k in 0..NODES { w.linkSpeed(k, w.paceAll) }
+    }
 }
 
 // ---- the socket calls ----------------------------------------------------------
@@ -1010,6 +1072,26 @@ pub fn (w: mut &World) tag(k: int, s: int, team: u16, cls: byte) {
     let n = arch.virtSliceMut[net.CoreNet](nodeBase(w, k), 1)
     let pool = arch.virtSliceMut[pmm.FramePool](poolVa(w, k), 1)
     n[0].setSendTag(mut &pool[0], pmOf(w, k), s, team, cls)
+}
+
+// What publications of the pacing settings do, see vippub.lxl.
+pub fn (w: mut &World) linkSpeed(k: int, mbit: u32) {
+    let n = arch.virtSliceMut[net.CoreNet](nodeBase(w, k), 1)
+    let pool = arch.virtSliceMut[pmm.FramePool](poolVa(w, k), 1)
+    if !n[0].setLinkSpeed(mut &pool[0], pmOf(w, k), mbit, TSC_PER_MS, pace.BURST_US) { w.fail("no memory for the link speed") }
+}
+
+pub fn (w: mut &World) caps(k: int, rows: &[pace.CapRow]) {
+    let n = arch.virtSliceMut[net.CoreNet](nodeBase(w, k), 1)
+    let pool = arch.virtSliceMut[pmm.FramePool](poolVa(w, k), 1)
+    if !n[0].setServiceCaps(mut &pool[0], pmOf(w, k), rows, TSC_PER_MS, pace.BURST_US) { w.fail("no memory for the caps") }
+}
+
+// The service a socket sends for, as socket() records it.
+pub fn (w: mut &World) ofService(k: int, s: int, slot: u16) {
+    let n = arch.virtSliceMut[net.CoreNet](nodeBase(w, k), 1)
+    let pool = arch.virtSliceMut[pmm.FramePool](poolVa(w, k), 1)
+    let _ = n[0].setSockNsAndSlot(mut &pool[0], pmOf(w, k), s, u32(0), slot)
 }
 
 // What a publication of the grants' shares does.

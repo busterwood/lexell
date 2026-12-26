@@ -1806,7 +1806,27 @@ static int external_addresses(void) {
     if (ext_child(12, 1, "no table")) return 3;
     report("ext-add-before-begin", EINVAL, ext_call(2, ext_good, 2));
     report("ext-commit-before-begin", EINVAL, ext_call(4, 0, 0));
-    report("ext-unknown-step", EINVAL, ext_call(9, 0, 0));
+    report("ext-unknown-step", EINVAL, ext_call(10, 0, 0));
+
+    /* Timed pacing: the link speed (8, a u32) and the services' caps (9, slot and Mbit/s). */
+    static const uint32_t fast = 1000001, none = 0, some = 1000;
+    report("pace-link-too-fast", EINVAL, ext_call(8, &fast, 1));
+    report("pace-link-zero", EINVAL, ext_call(8, &none, 1));
+    report("pace-link-two", EINVAL, ext_call(8, &some, 2));
+    report("pace-link-bad-pointer", EFAULT, ext_call(8, (void *)0x10, 1));
+    report("pace-link", 0, ext_call(8, &some, 1));
+    report("pace-link-none", 0, ext_call(8, 0, 0));
+    struct cap { uint16_t slot, pad; uint32_t mbit; };
+    static const struct cap twice[2] = { { 5, 0, 10 }, { 5, 0, 20 } }, system_slot[1] = { { 0, 0, 10 } },
+        high_slot[1] = { { 1024, 0, 10 } }, stopped[1] = { { 5, 0, 0 } }, two[2] = { { 5, 0, 10 }, { 6, 0, 1000000 } };
+    report("pace-caps-twice", EINVAL, ext_call(9, twice, 2));
+    report("pace-caps-of-the-system", EINVAL, ext_call(9, system_slot, 1));
+    report("pace-caps-no-such-slot", EINVAL, ext_call(9, high_slot, 1));
+    report("pace-caps-zero", EINVAL, ext_call(9, stopped, 1));
+    report("pace-caps-too-many", EINVAL, ext_call(9, two, 129));
+    report("pace-caps-bad-pointer", EFAULT, ext_call(9, (void *)0x10, 1));
+    report("pace-caps", 0, ext_call(9, two, 2));
+    report("pace-caps-none", 0, ext_call(9, 0, 0));
     ext_fill();
     on_every_core(ext_pub_here);
     if (ext_child(12, 1, "a table")) return 3;
@@ -1878,6 +1898,15 @@ static int external_addresses(void) {
     }
     waitpid(p, &st, 0);
     report("ext-publish-by-a-service", EPERM, WEXITSTATUS(st));
+
+    p = fork();
+    if (p == 0) {
+        if (become_service_slot(613, 2, 12)) _exit(SETUP_FAILED);
+        uint32_t speed = 1;
+        _exit(ext_call(8, &speed, 1) != EPERM ? 1 : ext_call(9, 0, 0));
+    }
+    waitpid(p, &st, 0);
+    report("pace-set-by-a-service", EPERM, WEXITSTATUS(st));
     return 0;
 }
 

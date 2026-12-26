@@ -1,5 +1,6 @@
 /* host.c -- runs the simulator object: fresh zeroed memory for every case and seed,
- * then prints what the run left in it. No time, randomness or address reaches it. */
+ * then prints what the run left in it. No time, randomness or address reaches it:
+ * the only clock is the one the world keeps in the control block. */
 #define _GNU_SOURCE
 #include <signal.h>
 #include <stdint.h>
@@ -7,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <ucontext.h>
 #include <unistd.h>
 
@@ -17,6 +19,7 @@
 struct ctl {                                            /* world.lxl: Ctl */
     uint64_t case_idx, seed, op, status, hash, ticks, frames, drops, trace_next, msg_len, name_len, case_count;
     char msg[160], name[48];
+    uint64_t tsc;                                       /* what the stack's RDTSC reads */
 };
 struct ent {                                            /* world.lxl: TraceEnt */
     uint32_t tick; uint8_t kind, src, dst, flags;
@@ -62,6 +65,14 @@ static void on_signal(int sig, siginfo_t *info, void *context) {
     /* The stack reads the time-stamp counter with RDMSR, which only ring 0 may: it gets 0. */
     greg_t *regs = ((ucontext_t *)context)->uc_mcontext.gregs;
     const uint8_t *at = (const uint8_t *)regs[REG_RIP];
+    /* RDTSC, which the process has made to trap: the simulated counter. */
+    if (sig == SIGSEGV && at[0] == 0x0f && at[1] == 0x31) {
+        uint64_t tsc = ((const struct ctl *)(const void *)arena)->tsc;
+        regs[REG_RAX] = (uint32_t)tsc;
+        regs[REG_RDX] = tsc >> 32;
+        regs[REG_RIP] += 2;
+        return;
+    }
     if (sig == SIGSEGV && at[0] == 0x0f && at[1] == 0x32) {
         regs[REG_RAX] = 0;
         regs[REG_RDX] = 0;
@@ -104,6 +115,7 @@ int main(int argc, char **argv) {
     sigaction(SIGSEGV, &sa, NULL);
     sigaction(SIGBUS, &sa, NULL);
     sigaction(SIGILL, &sa, NULL);
+    if (prctl(PR_SET_TSC, PR_TSC_SIGSEGV)) { perror("prctl"); return 2; }
     uint64_t count = fresh(0, 0, 1)->case_count;
     int failed = 0, ran = 0;
     for (uint64_t seed = first; seed < first + seeds; seed++) {
