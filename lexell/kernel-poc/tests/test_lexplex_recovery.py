@@ -220,6 +220,8 @@ def port_takeover(c: Cluster) -> None:
     time.sleep(1.5)
     if (answers(c, name, team) or (0, 0))[1] != pid:
         raise RuntimeError(f"the deploy that got the port lost it: {outs}")
+    # Either may win: the cases after this find dev with the same replicas each time.
+    c.dev(*(["ctl"] if team == "dev" else qa), "remove", name)
 
 
 def what_runs(c: Cluster, svc: str):
