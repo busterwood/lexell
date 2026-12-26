@@ -1042,17 +1042,24 @@ team 1's one connection 1096 (1101 without the cap), and its interactive round t
 Core 0 takes a whole host CPU in every one of these cases, with and without a link speed,
 idle ones too: the kernel polls in these guests. What pacing costs it was not measured.
 
-**With neither setting**, against `808d06b1`, old / new / old again. `urgent_latency.py`,
-clear: the same, but beside eight connections sending 0.5 to 0.8 % slower, as in step 2.
-`team_shares.py` sealed: the same. Clear: the same but for one figure.
+**With neither setting**, against `808d06b1`, old / new / old again. `team_shares.py` sealed:
+the same. `urgent_latency.py`, clear, in sixteen rounds of its `bg8up` case: p99 1.20 to
+1.23 ms in all three, on core 0 and off it, p999 within old against old, p50 0.7 to 1 %
+higher, and level (0.97 ms) with both kernels moved by 16 bytes a function.
 
-**Slower:**
+Loopback, which looked 2 to 4 % slower (UDP round trip 8.9 to 9.2 us, TCP and connect about
+1 %, fork+exit 1.3 %), is **where the code landed**, not what it does:
 
-- The urgent round trip beside the hostile team, clear: p50 1.30 ms. The old kernel in the
-  same three runs gave 1.21 to 1.28 ms, and the old against itself differed by up to 56 us.
-  About 4 %. A build of the new kernel without any per-frame pacing code gave the same
-  1.30 ms; the cause was not found.
-- On loopback: a UDP round trip 2 to 3.5 % (0.3 us), TCP and connect about 1 %, fork+exit
-  1.6 %. The machine code of the datagram path is the same in both kernels, and removing the
-  one new test on the way back to a thread changes nothing, so this is taken to be where the
-  code landed. Not proven.
+- `808d06b1` with 8 to 48 bytes before every function (`LXL_PADB`, the compiler's own switch for
+  this) is itself 2.9 to 3.9 % slower in the UDP round trip than as built, and up to 5 % in
+  connect. Nothing else differs.
+- Both kernels at eight such placements, mean of the eight, new against old: UDP round trip
+  +0.7 % across cores and +0.5 % on one, TCP +0.7 and +0.6, connect +0.1 and -0.5, fork+exit
+  +0.2. The eight placements of one kernel lie 2 to 5 % apart.
+- One change at a time gave nothing: the 16 bytes that `CoreLocal` grew, the service slot
+  inherited by a listener's children, the tests of `paceOn` on the way to a thread.
+- Aligning every function to 64 bytes (`LXL_FALIGN=64`) narrows the spread but does not end
+  it, and costs fork+exit 1.3 %. Not taken.
+
+The urgent round trip beside the hostile team read 2 to 6 % higher in runs of one binary
+each, about as far as the old kernel was from itself; it was not measured over placements.
