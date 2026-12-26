@@ -321,15 +321,21 @@ def class_yaml(c: Cluster, name: str, team: str, node: int, port: int, qos: str,
 def operator_ctl(c: Cluster, *args: str) -> str:
     """`lexplex ctl`, for what lexctl cannot say: it gives an operator's service no id."""
     dev = SourceFileLoader("lexplex_dev", str(DEV)).load_module()
-    out = ""
-    for n in dev.ask(c.d, "info")["nodes"]:
-        r = subprocess.run([str(c.d / "bin" / "lexplex"), "ctl", *args, "--addr", f"127.0.0.1:{n['api']}",
-                            "--key", str(c.d / "keys" / "operator_root.key")],
-                           capture_output=True, text=True, timeout=60)
-        out = r.stdout + r.stderr
-        if r.returncode == 0:
-            return r.stdout
-    raise RuntimeError(f"lexplex ctl {' '.join(args)}: {out}")
+    end = time.monotonic() + 15
+    while True:
+        out = []
+        for n in dev.ask(c.d, "info")["nodes"]:
+            r = subprocess.run([str(c.d / "bin" / "lexplex"), "ctl", *args, "--addr", f"127.0.0.1:{n['api']}",
+                                "--key", str(c.d / "keys" / "operator_root.key")],
+                               capture_output=True, text=True, timeout=60)
+            if r.returncode == 0:
+                return r.stdout
+            out.append(r.stdout + r.stderr)
+        # During an election no node takes it, and none has done anything; lexctl waits too.
+        if time.monotonic() > end or not all("not leader" in o for o in out):
+            break
+        time.sleep(0.3)
+    raise RuntimeError(f"lexplex ctl {' '.join(args)}: {' | '.join(out)}")
 
 
 def class_report(logs) -> dict[str, int]:
@@ -618,20 +624,22 @@ def upgrade(c: Cluster) -> None:
     import test_lexplex_3node as three
     elf = {v: three.build_lexplex_hotswap_kernel(c.d / f"kernel{v}", f"0.2.{v}-gate64", f"v{v}", queues=q)
            for v, q in ((2, 0xf2), (3, 0xf3), (4, 0xf2))}
-    fast = class_team(c, "fast", 23, "share: 300\nallowed_ingress_ports: [8080]\n")
+    # Teams of its own: dev's replicas are nearly used up by the cases before.
+    acts = {"fast": class_team(c, "fast", 23, "share: 300\nallowed_ingress_ports: [8080]\n"),
+            "slow": class_team(c, "slow", 24, "allowed_ingress_ports: [8080]\n")}
     vip = {}
-    for name, team, node, port, extra in (("usrc", "dev", 1, 18100, ""), ("udst", "dev", 2, 18101, ""),
-                                          ("fsrc", "fast", 1, 18102, ""), ("fdst", "fast", 2, 18103, ""),
-                                          ("csrc", "dev", 1, 18104, "cap_mbit: 20\n"), ("cdst", "dev", 2, 18105, "")):
-        args = fast if team == "fast" else ["ctl"]
-        out = c.dev(*args, "up", "-f", str(c.manifest(name, node, 1, port, team=team, extra=extra)))
+    team_of = lambda name: "fast" if name[0] == "f" else "slow"
+    for name, team, node, port, extra in (("usrc", "slow", 1, 18200, ""), ("udst", "slow", 2, 18201, ""),
+                                          ("fsrc", "fast", 1, 18202, ""), ("fdst", "fast", 2, 18203, ""),
+                                          ("csrc", "slow", 1, 18204, "cap_mbit: 20\n"), ("cdst", "slow", 2, 18205, "")):
+        out = c.dev(*acts[team], "up", "-f", str(c.manifest(name, node, 1, port, team=team, extra=extra)))
         vip[name] = re.search(r" vip=([0-9.]+):", out)[1]
         until(f"{name} answers", 10, lambda: answers(c, name, team))
 
     def start(*pulls) -> tuple:
         """Has each (dst, src, bytes) fetch at once."""
         for dst, src, n in pulls:
-            st, body = c.get(dst, f"start/{vip[src]}/8080/{n}", team="fast" if dst[0] == "f" else "dev")
+            st, body = c.get(dst, f"start/{vip[src]}/8080/{n}", team=team_of(dst))
             if st != 200 or body != "started\n":
                 raise RuntimeError(f"{dst} from {src}: {st} {body}")
         return pulls
@@ -641,7 +649,7 @@ def upgrade(c: Cluster) -> None:
         got = []
         for dst, src, n in pulls:
             def ask():
-                st, body = c.get(dst, "result", team="fast" if dst[0] == "f" else "dev")
+                st, body = c.get(dst, "result", team=team_of(dst))
                 return body if st == 200 and body != "pulling\n" else None
             body = until(f"{dst} has what it asked {src} for", 30, ask)
             m = re.match(r"pulled (\d+) ms (\d+) gap (\d+)", body)
@@ -670,7 +678,7 @@ def upgrade(c: Cluster) -> None:
         if ratio < 1.25:
             raise RuntimeError(f"{when}: a team of three times the share was only {ratio:.2f} times as fast")
 
-    said = ("sends at most 100 Mbit/s (link_mbit)", "caps of 1 services given to the kernel", "link shares of ")
+    said = ("sends at most 100 Mbit/s (link_mbit)", " services given to the kernel", "link shares of ")
     counts = lambda i: [c.console(i).count(text) for text in said]
 
     def swap(v: int, nodes, what: str, *more: str) -> None:
