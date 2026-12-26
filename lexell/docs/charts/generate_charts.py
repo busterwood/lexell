@@ -1286,7 +1286,7 @@ def make_lexjs_size_chart(theme_name: str) -> str:
         parts.append(text_el(tx, grid_bot + 14, label, size=9.5, fill=t["sub"], anchor="middle"))
 
     loc_rows = [
-        ("LexJS (13 files)", 84_516, 0, t["lex"], True, "84.5K"),
+        ("LexJS (13 files)", 84_660, 0, t["lex"], True, "84.7K"),
         ("QuickJS", 82_256, 133_771, t["peer2"], False, "82.3K / 134K*"),
         ("SpiderMonkey 140", 1_213_011, 1_340_877, t["peer4"], False, "1.21M / 1.34M†"),
         ("V8 (Node.js 26)", 1_334_748, 1_936_216, t["peer3"], False, "1.33M / 1.94M‡"),
@@ -1377,34 +1377,34 @@ def make_lexjs_bench_chart(theme_name: str) -> str:
         22, 84, 256, 168,
         "Octane 2.0 Geomean (higher ↑)",
         [
-            ("LexJS", 48_219, t["lex"], True, "48,219"),
-            ("SpiderMonkey", 48_008, t["peer4"], False, "48,008"),
-            ("V8 JIT", 96_426, t["peer3"], False, "96,426"),
+            ("LexJS", 53_353, t["lex"], True, "53,353"),
+            ("SpiderMonkey", 51_486, t["peer4"], False, "51,486"),
+            ("V8 JIT", 96_424, t["peer3"], False, "96,424"),
         ],
         104_000.0,
-        "Beats SM · 50% of V8 JIT"
+        "1.04× SM (9/17) · 55% of V8 JIT"
     )
     draw_mini_panel(
         292, 84, 256, 168,
         "SunSpider 1.0.2 Total (lower ↓)",
         [
-            ("LexJS", 114.8, t["lex"], True, "114.8 ms"),
-            ("SpiderMonkey", 81.5, t["peer4"], False, "81.5 ms"),
-            ("V8 JIT", 132.9, t["peer3"], False, "132.9 ms"),
+            ("LexJS", 117.7, t["lex"], True, "117.7 ms"),
+            ("SpiderMonkey", 81.4, t["peer4"], False, "81.4 ms"),
+            ("V8 JIT", 130.7, t["peer3"], False, "130.7 ms"),
         ],
-        148.0,
-        "18.1 ms faster than V8 JIT (18/26)"
+        145.0,
+        "13.0 ms faster than V8 JIT (17/26)"
     )
     draw_mini_panel(
         562, 84, 256, 168,
         "AreWeFastYet Geomean (lower ↓)",
         [
-            ("LexJS", 8.60, t["lex"], True, "8.60 ms"),
-            ("SpiderMonkey", 12.13, t["peer4"], False, "12.1 ms"),
-            ("V8 JIT", 5.32, t["peer3"], False, "5.32 ms"),
+            ("LexJS", 8.42, t["lex"], True, "8.42 ms"),
+            ("SpiderMonkey", 11.74, t["peer4"], False, "11.7 ms"),
+            ("V8 JIT", 5.17, t["peer3"], False, "5.17 ms"),
         ],
-        13.5,
-        "1.41× faster than SM (14/14 wins)"
+        13.2,
+        "1.39× faster than SM (11/14 wins)"
     )
 
     return svg_wrap(w, h, "\n".join(parts), t)
