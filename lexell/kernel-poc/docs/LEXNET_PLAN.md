@@ -1005,6 +1005,11 @@ cases with pacing on. `tests/test_lexnet_policy.py` checks the two operations' r
 and gate 64 that the settings reach every node, also one that restarts, and that a cap
 holds (20 Mbit/s: 18.2 of data, 363.6 without it).
 
+Open: a live upgrade from a kernel without pacing does not bring the settings with it.
+LexPlex gives the link speed only when it starts, and tries refused caps again only when a
+network rule changes. Restarting LexPlex on the node does both. A live upgrade with pacing on
+was not run.
+
 **Step 3, measured (QEMU numbers, not the speed of any hardware).** `team_shares.py` as in
 step 2, 4 vCPUs, three rounds, medians.
 

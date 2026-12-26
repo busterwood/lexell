@@ -221,8 +221,9 @@ what a node sends, not what it receives.**
 - A cap is on what the service's own sockets send. What a client outside gets through an
   ingress port or the HTTP ingress is sent by `lexplex`, which the cap does not limit.
 - **Older nodes** ignore both settings. A node whose kernel is older than its `lexplex` says so
-  in its log and runs without them. While the leader is older, a deploy drops `cap_mbit`:
-  deploy the service again after the upgrade.
+  in its log and runs without them. After such a kernel has been upgraded while it runs, restart
+  `lexplex` on the node, which gives the kernel its link speed only when it starts. While the
+  leader is older, a deploy drops `cap_mbit`: deploy the service again after the upgrade.
 
 ### A team's users
 
