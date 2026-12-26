@@ -17,7 +17,7 @@
 pub const TEAMS: int = 64             // teams at a time; slot 0 is the system's
 pub const SOCKS: int = 16384          // net.MAX_SOCKETS_LIMIT
 pub const ORDER: int = 5              // pages for a State
-pub const MAGIC: u64 = 0x5458_5132_7374_6174  // a State of this layout, see net.hasTxq
+pub const MAGIC: u64 = 0x5458_5133_7374_6174  // a State of this layout, see net.hasTxq
 pub const CFG_MAX: int = 64           // teams whose grant gives a share or an allowance
 
 pub const SYSTEM_SHARE: u16 = 400     // team 0; a team's share is 1..10000
@@ -78,6 +78,11 @@ pub type State = value record {
     pub turnSock: u16
     pub turnLeft: int                 // bytes it may still send in this turn
     pub urgentAt: u32                 // the tick of the last urgent segment
+    pub admSock: int                  // the socket admitted last, plus 1, until its frame
+    pub admWho: int                   // is counted, and whose it is: team * 4 + class
+    pub owedKey: int                  // bytes sent and not yet counted, see owe: whose ...
+    pub owedSlot: int
+    pub owed: u64                     // ... and how many
     pub used: u32                     // team slots in use are below this
     pub queued: [2]u32
     pub urgQ: [2]u32
@@ -175,6 +180,10 @@ fn (s: mut &State) claim(t: int, team: u16, tick: u32) {
 }
 
 fn (s: mut &State) clearSlot(t: int, tick: u32) {
+    if t == s.owedSlot {              // what the slot's last team still owed is let go
+        s.owed = 0
+        s.owedKey = -1
+    }
     for r in 0..2 {
         s.teams[t].nq[r] = 0
         s.teams[t].urgQ[r] = 0
@@ -234,20 +243,25 @@ fn (s: &State) search(team: u16, home: int, tick: u32): int {
 pub fn (s: &State) within(t: int, r: int, tick: u32): bool {
     let pct = u64(s.teams[t].pct)
     if pct >= 100 { return true }
-    if pct == 0 { return false }
     let ep = tick >> WINDOW_SHIFT
     let urg = faded(s.teams[t].urg[r], s.teams[t].urgEpoch[r], ep)
-    let all = faded(s.total[r], s.totalEpoch[r], ep)
-    return urg * 100 <= all * pct + URGENT_BURST * 100
+    return allowed(urg, faded(s.total[r], s.totalEpoch[r], ep), pct)
+}
+
+fn allowed(urg: u64, all: u64, pct: u64): bool {
+    return pct != 0 && urg * 100 <= all * pct + URGENT_BURST * 100
 }
 
 // In parts, each with a small frame: frames are counted deep in the kernel's stack.
 // The class a frame is counted in: urgent beyond the allowance is interactive.
 fn (s: mut &State) countUrgent(t: int, r: int, cls: int, bytes: u64, tick: u32): int {
     if cls > 1 { return cls }
-    if !s.within(t, r, tick) { return 2 }
+    // As within(), but not by calling it: a frame less on the deepest path of the stack.
     let ep = tick >> WINDOW_SHIFT
-    s.teams[t].urg[r] = faded(s.teams[t].urg[r], s.teams[t].urgEpoch[r], ep) + bytes
+    let urg = faded(s.teams[t].urg[r], s.teams[t].urgEpoch[r], ep)
+    let pct = u64(s.teams[t].pct)
+    if pct < 100 && !allowed(urg, faded(s.total[r], s.totalEpoch[r], ep), pct) { return 2 }
+    s.teams[t].urg[r] = urg + bytes
     s.teams[t].urgEpoch[r] = ep
     return cls
 }
@@ -276,11 +290,39 @@ fn (s: mut &State) countClass(t: int, r: int, c: int, bytes: u64) {
     s.teams[t].flows[f].bytes = s.teams[t].flows[f].bytes +% bytes
 }
 
-// Counts a frame of `bytes` that a team has sent in a class.
-pub fn (s: mut &State) charge(t: int, r: int, cls: int, bytes: u64, tick: u32) {
-    let c = s.countUrgent(t, r, cls, bytes, tick)
-    s.countTeam(t, r, bytes, tick)
-    s.countClass(t, r, c, bytes)
+// A frame of `bytes` that a team has sent in a class. The share arithmetic is not done
+// for every frame: bytes add up while the same team sends in the same class and ring, and
+// are counted (settle) when another sends, after a turn's worth, and before anything that
+// could be decided differently by them.
+pub fn (s: mut &State) owe(team: u16, r: int, cls: int, bytes: u64, tick: u32) {
+    let key = int(team) * 8 + r * 4 + cls
+    if key != s.owedKey {
+        s.settle(tick)
+        s.owedKey = key
+        s.owedSlot = s.slotOf(team, tick)
+    }
+    s.owed += bytes
+    if s.owed >= u64(QUANTUM) { s.settle(tick) }
+}
+
+// Counts what is owed.
+pub fn (s: mut &State) settle(tick: u32) {
+    if s.owed == 0 { return }
+    let t = s.owedSlot
+    let r = (s.owedKey >> 2) & 1
+    let c = s.countUrgent(t, r, s.owedKey & 3, s.owed, tick)
+    s.countTeam(t, r, s.owed, tick)
+    s.countClass(t, r, c, s.owed)
+    s.owed = 0
+}
+
+// Does what is owed matter for who goes next in a ring? Not if it went into the other
+// ring, and not while all that waits is of the flow that owes and none of it is urgent:
+// there is nobody to choose between.
+pub fn (s: &State) contested(r: int): bool {
+    if s.queued[r] == 0 || s.owed == 0 || ((s.owedKey >> 2) & 1) != r { return false }
+    if s.urgQ[r] != 0 { return true }
+    return s.queued[r] > u32(s.teams[s.owedSlot].flows[s.owedKey & 7].n)
 }
 
 // Puts a socket in its flow's queue: at the front if its turn gave it nothing. A socket
@@ -324,6 +366,7 @@ fn (s: mut &State) left(flow: int) {
 
 // Takes a socket out of the queue it is in, wherever in it: before its slot is used again.
 pub fn (s: mut &State) unlink(sock: int) {
+    if s.admSock == sock + 1 { s.admSock = 0 }
     if sock < 0 || sock >= SOCKS || s.waitsIn(sock) < 0 { return }
     let flow = s.waitsIn(sock)
     let t = flow >> 3
