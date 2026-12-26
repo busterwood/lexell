@@ -1005,10 +1005,15 @@ cases with pacing on. `tests/test_lexnet_policy.py` checks the two operations' r
 and gate 64 that the settings reach every node, also one that restarts, and that a cap
 holds (20 Mbit/s: 18.2 of data, 363.6 without it).
 
-Open: a live upgrade from a kernel without pacing does not bring the settings with it.
-LexPlex gives the link speed only when it starts, and tries refused caps again only when a
-network rule changes. Restarting LexPlex on the node does both. A live upgrade with pacing on
-was not run.
+**After a live upgrade or a rollback** LexPlex gives the kernel the link speed, the caps and
+the teams' shares again: a kernel that lays the queues' state out otherwise drops what the one
+before it left, the shares of step 2 too, and one without pacing has refused the link speed.
+`applyKernelLocal` gives them right after each swap (`kernelChanged`), and counts it, so that
+the task that publishes the external addresses gives them once more: a list that changed
+meanwhile is then given last. What waited in the dropped queues goes on by its ACKs or
+persist timer. Gate 64 changes kernels under capped and uncapped transfers: to other queues,
+back from one that trips the rollback, and to the same ones. Without this, after the first of
+these a cap of 20 Mbit/s gave 909, a link of 100 gave 914, and shares of 3 to 1 gave 1 to 1.
 
 **Step 3, measured (QEMU numbers, not the speed of any hardware).** `team_shares.py` as in
 step 2, 4 vCPUs, three rounds, medians.

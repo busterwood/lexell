@@ -957,11 +957,19 @@ def test_gate49b_nonstop_failover_and_partition_policies(tmpdir: Path, kbuild: P
     )
 
 
-def build_lexplex_hotswap_kernel(out_dir: Path, version_str: str, label: str) -> Path:
+def build_lexplex_hotswap_kernel(out_dir: Path, version_str: str, label: str, queues: int | None = None) -> Path:
+    """`queues`: another magic number for the send queues' state, as a kernel with another layout of it
+    has; the kernel then drops the state the one before it left."""
     src_dir = out_dir / "src"
     src_dir.mkdir(parents=True, exist_ok=True)
     for src in (e2e.KERNEL_POC / "kernel").glob("*.lxl"):
         shutil.copy2(src, src_dir / src.name)
+    if queues is not None:
+        txq = src_dir / "txq.lxl"
+        txt, n = re.subn(r"(pub const MAGIC: u64 = 0x5458_51)..", rf"\g<1>{queues:02x}", txq.read_text())
+        if n != 1:
+            raise RuntimeError("no MAGIC in kernel/txq.lxl")
+        txq.write_text(txt)
 
     v1_banner = '"0.1.0-shared-nothing"'
     for fname in ("sched.lxl", "procfs.lxl"):

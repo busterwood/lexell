@@ -2,7 +2,10 @@
  * responder that can be told how to end.
  *   GET /            "ok port <port> pid <pid> uid <uid> ver <the file /version> tag <argv[2]>"
  *   GET /bulk/<n>    <n> bytes
- *   GET /pull/<name>/<port>/<n>  fetches /bulk/<n> of another service: "pulled <bytes> ms <ms>"
+ *   GET /pull/<name>/<port>/<n>  fetches /bulk/<n> of another service: "pulled <bytes> ms <ms>
+ *                    gap <ms>", the gap being the longest wait between two reads
+ *   GET /start/<name>/<port>/<n> the same in a child, for longer than the ingress waits
+ *   GET /result      what the last of those said; "pulling" until then
  *   GET /exit/<n>    exit with status n
  *   GET /crash       die of SIGSEGV
  *   GET /break       exit with status 1, and again at every start on this port */
@@ -14,6 +17,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -41,15 +45,30 @@ static void pull(const char *name, const char *port, long n, char *body, size_t 
     if (connect(s, ai->ai_addr, ai->ai_addrlen) || write(s, q, (size_t)m) != m) {
         snprintf(body, cap, "cannot reach %s\n", name);
     } else {
-        struct timespec a, b;
-        long got = 0, r;
+        struct timespec a, b, last;
+        long got = 0, r, gap = 0;
         clock_gettime(CLOCK_MONOTONIC, &a);
-        while ((r = read(s, chunk, sizeof(chunk))) > 0) got += r;
+        last = a;
+        while ((r = read(s, chunk, sizeof(chunk))) > 0) {
+            got += r;
+            clock_gettime(CLOCK_MONOTONIC, &b);
+            long waited = (b.tv_sec - last.tv_sec) * 1000 + (b.tv_nsec - last.tv_nsec) / 1000000;
+            if (waited > gap) gap = waited;
+            last = b;
+        }
         clock_gettime(CLOCK_MONOTONIC, &b);
-        snprintf(body, cap, "pulled %ld ms %ld\n", got, (b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000);
+        snprintf(body, cap, "pulled %ld ms %ld gap %ld\n", got, (b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000, gap);
     }
     close(s);
     freeaddrinfo(ai);
+}
+
+static void reply(int c, const char *body) {
+    char r[288];
+    int m = snprintf(r, sizeof(r), "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+                     "Content-Length: %zu\r\nConnection: close\r\n\r\n%s", strlen(body), body);
+    if (write(c, r, (size_t)m) != m) perror("write");
+    close(c);
 }
 
 int main(int argc, char **argv) {
@@ -81,13 +100,32 @@ int main(int argc, char **argv) {
         q[len] = 0;
         long want;
         char name[32], at[8];
+        while (waitpid(-1, NULL, WNOHANG) > 0) {}
         if (sscanf(q, "GET /bulk/%ld", &want) == 1) { bulk(c, want); close(c); continue; }
+        if (sscanf(q, "GET /start/%31[^/]/%7[0-9]/%ld", name, at, &want) == 3) {
+            unlink("/tmp/result");
+            pid_t p = fork();
+            if (p == 0) {
+                close(srv);
+                close(c);
+                pull(name, at, want, body, sizeof(body));
+                FILE *f = fopen("/tmp/result.new", "w");
+                if (f) { fputs(body, f); fclose(f); rename("/tmp/result.new", "/tmp/result"); }
+                _exit(0);
+            }
+            reply(c, p > 0 ? "started\n" : "cannot fork\n");
+            continue;
+        }
+        if (!strncmp(q, "GET /result", 11)) {
+            FILE *f = fopen("/tmp/result", "r");
+            if (!f || !fgets(body, sizeof(body), f)) snprintf(body, sizeof(body), "pulling\n");
+            if (f) fclose(f);
+            reply(c, body);
+            continue;
+        }
         if (sscanf(q, "GET /pull/%31[^/]/%7[0-9]/%ld", name, at, &want) == 3) {
             pull(name, at, want, body, sizeof(body));
-            int m = snprintf(r, sizeof(r), "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
-                             "Content-Length: %zu\r\nConnection: close\r\n\r\n%s", strlen(body), body);
-            if (write(c, r, (size_t)m) != m) perror("write");
-            close(c);
+            reply(c, body);
             continue;
         }
         int n = snprintf(body, sizeof(body), "ok port %d pid %d uid %d ver %s tag %.20s\n",

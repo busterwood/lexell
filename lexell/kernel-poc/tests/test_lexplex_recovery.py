@@ -16,6 +16,8 @@ cluster (scripts/lexplex-dev), from the host:
   - a grant's share of the link and urgent allowance reach the kernel of every node;
   - a node's link speed and a service's cap reach the kernel of every node, also one that
     restarts, a cap holds what the service sends, and bad values are refused;
+  - they and the shares hold after the kernel was upgraded while it ran, and after a rollback,
+    also to a kernel that lays its send queues out otherwise; what waited goes on;
   - a team's users are its own: a grant that would share them with another team or with
     the system is refused."""
 from __future__ import annotations
@@ -30,6 +32,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -68,9 +71,9 @@ class Cluster:
             raise RuntimeError(f"lexctl {' '.join(args)}: {r.stdout}{r.stderr}")
         return r.stdout
 
-    def get(self, svc: str, path: str = "", team: str = "dev") -> tuple[int, str]:
+    def get(self, svc: str, path: str = "", team: str = "dev", timeout: float = 5) -> tuple[int, str]:
         try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{self.port + 1}/ingress/{team}/{svc}/{path}", timeout=5) as r:
+            with urllib.request.urlopen(f"http://127.0.0.1:{self.port + 1}/ingress/{team}/{svc}/{path}", timeout=timeout) as r:
                 return r.status, r.read().decode()
         except urllib.error.HTTPError as e:
             return e.code, e.read().decode()
@@ -602,6 +605,104 @@ def pacing(c: Cluster) -> None:
         raise RuntimeError(f"link_mbit=0 was taken: {r.returncode} {r.stdout}{r.stderr}")
 
 
+def upgrade(c: Cluster) -> None:
+    """The link speed, the caps and the teams' shares hold after the kernel was upgraded while it
+    ran, also to one that lays its send queues out otherwise, and after a rollback."""
+    c.dev("stop")
+    for i in range(3):
+        conf = c.d / "keys" / f"node{i}.conf"
+        rest = [ln for ln in conf.read_text().splitlines(True) if not ln.startswith("link_mbit=")]
+        conf.write_text("".join(rest) + "link_mbit=100\n")
+    c.dev("start")
+    # Kernels to change to: 2 and 4 lay the queues out alike, 3 otherwise again.
+    import test_lexplex_3node as three
+    elf = {v: three.build_lexplex_hotswap_kernel(c.d / f"kernel{v}", f"0.2.{v}-gate64", f"v{v}", queues=q)
+           for v, q in ((2, 0xf2), (3, 0xf3), (4, 0xf2))}
+    fast = class_team(c, "fast", 23, "share: 300\nallowed_ingress_ports: [8080]\n")
+    vip = {}
+    for name, team, node, port, extra in (("usrc", "dev", 1, 18100, ""), ("udst", "dev", 2, 18101, ""),
+                                          ("fsrc", "fast", 1, 18102, ""), ("fdst", "fast", 2, 18103, ""),
+                                          ("csrc", "dev", 1, 18104, "cap_mbit: 20\n"), ("cdst", "dev", 2, 18105, "")):
+        args = fast if team == "fast" else ["ctl"]
+        out = c.dev(*args, "up", "-f", str(c.manifest(name, node, 1, port, team=team, extra=extra)))
+        vip[name] = re.search(r" vip=([0-9.]+):", out)[1]
+        until(f"{name} answers", 10, lambda: answers(c, name, team))
+
+    def start(*pulls) -> tuple:
+        """Has each (dst, src, bytes) fetch at once."""
+        for dst, src, n in pulls:
+            st, body = c.get(dst, f"start/{vip[src]}/8080/{n}", team="fast" if dst[0] == "f" else "dev")
+            if st != 200 or body != "started\n":
+                raise RuntimeError(f"{dst} from {src}: {st} {body}")
+        return pulls
+
+    def done(pulls: tuple) -> list:
+        """(bytes, ms, longest gap in ms) of each."""
+        got = []
+        for dst, src, n in pulls:
+            def ask():
+                st, body = c.get(dst, "result", team="fast" if dst[0] == "f" else "dev")
+                return body if st == 200 and body != "pulling\n" else None
+            body = until(f"{dst} has what it asked {src} for", 30, ask)
+            m = re.match(r"pulled (\d+) ms (\d+) gap (\d+)", body)
+            if not m or int(m[1]) <= n:
+                raise RuntimeError(f"{dst} from {src}: {body}")
+            got.append((int(m[1]), int(m[2]), int(m[3])))
+        return got
+
+    def pull(dst: str, src: str, n: int) -> tuple:
+        return done(start((dst, src, n)))[0]
+
+    def mbit(g) -> float:
+        return g[0] * 8 / max(g[1], 1) / 1000
+
+    def held(when: str) -> None:
+        capped = mbit(pull("cdst", "csrc", 5_000_000))
+        link = mbit(pull("udst", "usrc", 12_000_000))
+        a, b = done(start(("udst", "usrc", 12_000_000), ("fdst", "fsrc", 12_000_000)))
+        ratio = a[1] / max(b[1], 1)     # weights 100 and 300: the slower takes 1.5 times as long
+        print(f"  [Gate 64] {when}: cap 20 -> {capped:.1f}, link 100 -> {link:.1f} Mbit/s, "
+              f"share 300 over 100 -> {ratio:.2f} times as fast", flush=True)
+        if not 14 <= capped <= 21:
+            raise RuntimeError(f"{when}: {capped:.1f} Mbit/s with a cap of 20")
+        if not 60 <= link <= 101:
+            raise RuntimeError(f"{when}: {link:.1f} Mbit/s on a link of 100")
+        if ratio < 1.25:
+            raise RuntimeError(f"{when}: a team of three times the share was only {ratio:.2f} times as fast")
+
+    said = ("sends at most 100 Mbit/s (link_mbit)", "caps of 1 services given to the kernel", "link shares of ")
+    counts = lambda i: [c.console(i).count(text) for text in said]
+
+    def swap(v: int, nodes, what: str, *more: str) -> None:
+        """Changes the kernel while a capped and an uncapped transfer wait for their time."""
+        before = {i: counts(i) for i in nodes}
+        busy = start(("cdst", "csrc", 12_000_000), ("udst", "usrc", 60_000_000))
+        t0 = time.monotonic()
+        out = c.as_operator("admin", "kernel", "rollout", str(elf[v]), "--version", f"0.2.{v}-gate64", "--canary", "1", *more)
+        took = (time.monotonic() - t0) * 1000
+        want = '"status":"ROLLED_BACK"' if more else '"status":"ROLLED_OUT"'
+        if want not in out:
+            raise RuntimeError(f"{what}: {out}")
+        capped, free = done(busy)
+        if min(capped[1], free[1]) <= took:
+            raise RuntimeError(f"{what}: a transfer was over before the kernels were changed: {capped[1]} ms and "
+                               f"{free[1]} ms, {took:.0f} ms")
+        print(f"  [Gate 64] {what}: the transfers that waited went on, capped {mbit(capped):.1f} Mbit/s with "
+              f"a longest gap of {capped[2]} ms, uncapped {mbit(free):.1f} with {free[2]} ms", flush=True)
+        for i in nodes:
+            until(f"node {i} has its settings again after {what}", 10,
+                  lambda: all(now > was for now, was in zip(counts(i), before[i])))
+
+    until("every node's kernel has the settings", 20, lambda: all(all(counts(i)) for i in range(3)))
+    held("before")
+    swap(2, range(3), "upgrade, queues laid out otherwise")
+    held("after the upgrade")
+    swap(3, [1], "upgrade and rollback", "--inject-fault")
+    held("after the rollback")
+    swap(4, range(3), "upgrade, queues laid out alike")
+    held("after the second upgrade")
+
+
 def uid_ranges(c: Cluster) -> None:
     bad: list[str] = []
 
@@ -634,7 +735,7 @@ def uid_ranges(c: Cluster) -> None:
 
 # revoked_team is last: it leaves team qa revoked.
 SECTIONS = [lost_spawn_call, node_restart, crash_and_exit, down_replica, port_takeover, rollback, remove,
-            class_ceiling, descriptors, link_shares, uid_ranges, pacing, revoked_team]
+            class_ceiling, descriptors, link_shares, uid_ranges, pacing, upgrade, revoked_team]
 
 
 def main(only: list[str] | None = None) -> int:
