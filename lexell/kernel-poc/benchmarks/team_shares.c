@@ -1,5 +1,5 @@
 // Guest program of team_shares.py, which says how to run it.
-// -DNODE=1|2 [-DSEAL] [-DPCT=n] [-DONLY="rt,split"]
+// -DNODE=1|2 [-DSEAL] [-DPCT=n] [-DONLY="rt,split"] [-DLINK=mbit] [-DCAP=mbit] [-DMIXED]
 //
 // Node 1 serves two services behind VIPs, one LatencySla (urgent) and one normal, and drains
 // UDP. Node 2 sends: team 2 is hostile (LatencySla tasks, 32 threads on 32 connections to the
@@ -48,9 +48,18 @@ static long rio(int c,char*b,long n){for(;;){long r=read(c,b,n);if(r>=0||errno!=
 static long wio(int c,const char*b,long n){for(;;){long r=write(c,b,n);if(r>=0||errno!=EAGAIN)return r;struct pollfd p={c,POLLOUT,0};poll(&p,1,5);}}
 static int rd(int c,void*b,int n){int g=0;while(g<n){long r=rio(c,(char*)b+g,n-g);if(r<=0)return -1;g+=r;}return 0;}
 static int wr(int c,const void*b,int n){int g=0;while(g<n){long r=wio(c,(const char*)b+g,n-g);if(r<=0)return -1;g+=r;}return 0;}
+#ifdef MIXED
+// The normal service on a port of the nodes' own, which is never sealed: the system, which
+// alone may use it, is clear beside the sealed teams.
+static const int PORT[2]={8080,9440},WIRE[2]={30007,9440},QOS[2]={1,2};
+#else
 static const int PORT[2]={8080,8081},WIRE[2]={30007,30008},QOS[2]={1,2};
+#endif
 // A service's context: its number and its team (0: an operator's).
 static void service(int svc,int team,uint32_t vv,uint16_t wire){unsigned char x[38]={0};uint32_t id=svc,gen=1;uint16_t tasks=128,t=team;
+#ifdef CAP
+ uint16_t slot=team?20+team:0;memcpy(x+36,&slot,2);
+#endif
  memcpy(x,&id,4);memcpy(x+4,&gen,4);memcpy(x+8,&vv,4);memcpy(x+12,&wire,2);memcpy(x+28,&tasks,2);memcpy(x+34,&t,2);
  if(syscall(1474,0x53564358ffffffffULL,x,38,0,0))die("svc");}
 // ---- node 1. First byte: 'e' echo (2 bytes of size before each), 's' sink
@@ -125,7 +134,7 @@ static const struct{const char*name;int hostile,sys,bulk,urgent;}CF[]={
  {"rt_end",1,0,0,0},
  {"rt_tcp",2,0,0,0},{"rt_urg_tcp",2,0,0,1},{"sys_rt_tcp",2,1,0,0},{"split8_tcp",2,0,8,0},{"idle_end",0,0,0,0}};
 int main(void){setvbuf(stdout,0,_IOLBF,0);signal(SIGPIPE,SIG_IGN);int me=NODE;setip(me==1?N1:N2);
- struct vip v[2]={{VIP,8080,0,N1,30007,1,0,11,1,1000,1,0,0x7},{VIP+1,8081,0,N1,30008,2,0,12,1,1000,1,0,0x7}};
+ struct vip v[2]={{VIP,PORT[0],0,N1,WIRE[0],1,0,11,1,1000,1,0,0x7},{VIP+1,PORT[1],0,N1,WIRE[1],2,0,12,1,1000,1,0,0x7}};
  if(syscall(1473,v,2L,0L,0L))die("vip");
  name_nodes();
 #ifdef SEAL
@@ -135,9 +144,20 @@ int main(void){setvbuf(stdout,0,_IOLBF,0);signal(SIGPIPE,SIG_IGN);int me=NODE;se
  // teams 1 and 2 with their allowance; a kernel without shares refuses the call
  static uint16_t cfg[8]={1,100,PCT,0,2,100,PCT,0};
  if(syscall(1473,cfg,2L,0L,7L<<8))printf("NOSHARES errno=%d\n",errno);
+#ifdef LINK
+ static uint32_t speed=LINK;if(syscall(1473,&speed,1L,0L,8L<<8))die("link speed");
+#endif
+#ifdef CAP
+ // the hostile team's service (slot 22) may send so much
+ static struct{uint16_t slot,pad;uint32_t mbit;}cap={22,0,CAP};if(syscall(1473,&cap,1L,0L,9L<<8))die("cap");
+#endif
  struct who sys=spawn(0,2),good=spawn(1,2),bad=spawn(2,1);
- ask(good,'c',URG,0,0,0);ask(good,'c',NOR,0,0,0);ask(sys,'c',NOR,0,0,0);
- ask(good,'p',NOR,0,0,0.3);
+ ask(good,'c',URG,0,0,0);ask(sys,'c',NOR,0,0,0);
+#ifdef MIXED
+ ask(sys,'p',NOR,0,0,0.3);
+#else
+ ask(good,'c',NOR,0,0,0);ask(good,'p',NOR,0,0,0.3);
+#endif
  int on=0;
  for(unsigned i=0;i<sizeof CF/sizeof*CF;i++){
 #ifdef ONLY

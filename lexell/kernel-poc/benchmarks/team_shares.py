@@ -24,6 +24,10 @@ got, in Mbit/s; `share` the one's percent of all three. QEMU numbers: not the sp
 hardware. Not a gate. Run it on an idle machine.
 
   --only rt,split               only these
+  --link MBIT                   the nodes' link speed, as `link_mbit` sets it
+  --cap MBIT                    a cap for the hostile team's service, as `cap_mbit` sets it
+  --mixed                       with --sealed: the system's normal traffic is clear beside the
+                                sealed teams'. Only sys_* and *_urg cases then
   --sealed, --rounds N, --smp N (default 4), --cpus A-B as in urgent_latency.py
 """
 import argparse
@@ -48,6 +52,9 @@ def main() -> None:
     p.add_argument("--smp", type=int, default=4)
     p.add_argument("--cpus", default="")
     p.add_argument("--only", default="")
+    p.add_argument("--link", type=int, default=0)
+    p.add_argument("--cap", type=int, default=0)
+    p.add_argument("--mixed", action="store_true")
     args = p.parse_args()
     specs = [(k[0], *(k[1].split(",") + ["25"])[:2]) for k in args.kernels if len(k) == 2]
     if len(specs) != len(args.kernels) or any(not Path(k).is_file() for _, k, _ in specs):
@@ -74,14 +81,20 @@ def main() -> None:
                 probe = tmp / f"probe-{name}-{n}.elf"
                 e2e.run_checked([e2e.MUSL_GCC, "-static", "-O2", "-w", "-pthread", f"-DNODE={n}", f"-DPCT={int(pct)}",
                                  *(["-DSEAL"] if args.sealed else []),
-                                 *([f'-DONLY="{args.only}"'] if args.only else []), str(BENCH / "team_shares.c"), "-o", str(probe)])
+                                 *([f'-DONLY="{args.only}"'] if args.only else []),
+                                 *([f"-DLINK={args.link}"] if args.link else []),
+                                 *([f"-DCAP={args.cap}"] if args.cap else []),
+                                 *(["-DMIXED"] if args.mixed else []), str(BENCH / "team_shares.c"), "-o", str(probe)])
                 isos[name, n] = ul.guest_iso(tmp, f"{name}-{n}", kernel, probe, lexplex)
         results: dict = {}
         for i in range(args.rounds):
             for name, _ in (args.kernels if i % 2 == 0 else args.kernels[::-1]):
                 ul.one_run(tmp, isos, name, args, results)
                 print(f"round {i + 1}, {name} done", flush=True)
-        print(f"== {'sealed' if args.sealed else 'clear'}, {args.smp} vCPUs, {args.rounds} rounds; "
+        how = f"{'sealed' if args.sealed else 'clear'}{', mixed' if args.mixed else ''}"
+        how += f", link {args.link}" if args.link else ""
+        how += f", cap {args.cap}" if args.cap else ""
+        print(f"== {how}, {args.smp} vCPUs, {args.rounds} rounds; "
               "QEMU numbers: latency us, Mbit/s; median (range)")
         for config, by_kernel in results.items():
             for key in ("p50", "p99", "mine", "tcp", "udp", "share"):
