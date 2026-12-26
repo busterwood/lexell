@@ -177,6 +177,7 @@ pub type L2JitCtx = record {
     pub liveFrameBase: int
     pub trace: bool
     pub dumpIr: bool
+    pub irStats: bool
     pub nestedChainBase: int
     pub deoptDescBase: int
     pub deoptWordBase: int
@@ -197,6 +198,11 @@ pub type L2CompileResult = record {
     pub nodeCount: int
     pub regsUsed: int
     pub spillsUsed: int
+    pub hoisted: int
+    pub bceElim: int
+    pub noBounds: int
+    pub inlined: int
+    pub srKilled: int
     pub foldedGlobalSyms: []u32
     pub osrPcs: []int
     pub osrOffs: []int
@@ -215,6 +221,7 @@ fn emptyResult(reason: str): L2CompileResult {
         hb: x64_v3.newBuf(0), cb: x64_v3.newBuf(0),
         coldLinks: [], hotLinks: [], directCalls: [], switchPatches: [],
         extraGcSlots: 0, nodeCount: 0, regsUsed: 0, spillsUsed: 0,
+        hoisted: 0, bceElim: 0, noBounds: 0, inlined: 0, srKilled: 0,
         foldedGlobalSyms: [], osrPcs: [], osrOffs: [], loopCount: 0, regEntryOff: -1,
         nestedChains: [], deoptDescs: [], deoptWords: [], deoptConsts: [], deoptVobjs: []
     }
@@ -501,6 +508,10 @@ type L2Graph = record {
     isRegEntry: bool
     coldCallSaves: []L2ColdCallSave
     numColdSaveSlots: int
+    trackIrStats: bool
+    hoisted: int
+    bceElim: int
+    srKilled: int
 }
 
 fn isXmmRep(rep: byte): bool { return rep == REP_F64 }
@@ -703,6 +714,53 @@ fn (g: mut &L2Graph) addNode(blkId: int, op: byte, rep: byte, flags: u16, a: i32
 }
 
 // ---------------------------------------------------------------- Eligibility Check
+
+pub fn deoptReasonName(code: int): str {
+    let lo = code & 0xFF
+    if code == 0 { return "NONE" }
+    if code == 1 { return "T1_SPEC" }
+    if code == 2 { return "T1_LOOP_PIN" }
+    if code == DEOPT_REASON_L2 { return "L2" }
+    if code == DEOPT_REASON_L2_SOFT { return "L2_SOFT" }
+    if lo == DEOPT_REASON_L2_NESTED { return "L2_NESTED#" + intToStr(code >> 8) }
+    if lo == DEOPT_REASON_L2_SOFT_NESTED { return "L2_SOFT_NESTED#" + intToStr(code >> 8) }
+    if code == DEOPT_REASON_L2_OSR_BAIL { return "L2_OSR_BAIL" }
+    return "R" + intToStr(code)
+}
+
+pub fn l2RejectReason(f: &js_bc.FunctionHeader): str {
+    if f.isGenerator { return "generator" }
+    if f.isAsync { return "async" }
+    if f.isLazy { return "lazy" }
+    if f.name == "<eval>" { return "eval" }
+    if f.name == "<script>" && (!f.hasLoops || len(f.code) > 128) { return "scriptLen=" + intToStr(len(f.code)) }
+    if len(f.excTable) > 0 { return "excTable=" + intToStr(len(f.excTable)) }
+    let maxD = if len(f.code) >= 200 { 24 } else { 16 }
+    if int(f.l2Deopts) >= maxD { return "l2Deopts=" + intToStr(int(f.l2Deopts)) + ">=" + intToStr(maxD) }
+    let n = len(f.code)
+    let maxN = if f.hasLoops { if len(f.switchTables) > 0 { 24000 } else { 9000 } } else { 2400 }
+    if n < 4 { return "len=" + intToStr(n) + "<4" }
+    if n > maxN { return "len=" + intToStr(n) + ">" + intToStr(maxN) }
+    if len(f.switchTables) > 0 && !f.hasLoops && n > 256 { return "swNoLoop(len=" + intToStr(n) + ")" }
+    if int(f.frameSize) > 192 { return "frame=" + intToStr(int(f.frameSize)) + ">192" }
+    for pc in 0..n {
+        let w = f.code[pc]
+        let op = js_bc.opOf(w)
+        if op == js_bc.OP_INTRINSIC {
+            let intrId = js_bc.regB(w)
+            if intrId != js_bc.INTR_GET_ITER && intrId != js_bc.INTR_ITER_NEXT &&
+               intrId != js_bc.INTR_LD_CALLEE && intrId != js_bc.INTR_SUPER_CALL_DIRECT { return "intr=" + intToStr(intrId) }
+            continue
+        }
+        if op == js_bc.OP_WIDE || op == js_bc.OP_EVAL || op == js_bc.OP_YIELD ||
+           op == js_bc.OP_LD_ARGUMENTS || op == js_bc.OP_NEW_REGEXP ||
+           op == js_bc.OP_FOR_IN_KEYS || op == js_bc.OP_DEL_PROP || op == js_bc.OP_DEF_GETTER ||
+           op == js_bc.OP_DEF_SETTER {
+            return "op=" + js_bc.opName(op)
+        }
+    }
+    return ""
+}
 
 pub fn isL2Eligible(f: &js_bc.FunctionHeader): bool {
     if f.isGenerator || f.isAsync || f.isLazy { return false }
@@ -3756,7 +3814,8 @@ fn tryInlineThisMathDag(
         nodes: [], blocks: [], phiArgs: [], phiVregs: [], callArgs: [], snaps: [], inlineFrames: [], polys: [], switches: [],
         hasCalls: false, hasSafepoints: false, usedCalleeMask: u32(0),
         numNativeSpills: 0, numGcSpills: 0, gcSpillBase: fSz, callWinBase: fSz + 3, isRegEntry: false,
-        coldCallSaves: [], numColdSaveSlots: 0
+        coldCallSaves: [], numColdSaveSlots: 0,
+        trackIrStats: false, hoisted: 0, bceElim: 0, srKilled: 0
     }
     let cPcToBlk = buildCfg(tf, mut &tmpG)
     let cNb = len(tmpG.blocks)
@@ -4010,7 +4069,8 @@ fn tryInlineMultiBlockD(
         nodes: [], blocks: [], phiArgs: [], phiVregs: [], callArgs: [], snaps: [], inlineFrames: [], polys: [], switches: [],
         hasCalls: false, hasSafepoints: false, usedCalleeMask: u32(0),
         numNativeSpills: 0, numGcSpills: 0, gcSpillBase: fSz, callWinBase: fSz + 3, isRegEntry: false,
-        coldCallSaves: [], numColdSaveSlots: 0
+        coldCallSaves: [], numColdSaveSlots: 0,
+        trackIrStats: false, hoisted: 0, bceElim: 0, srKilled: 0
     }
     let cPcToBlk = buildCfg(tf, mut &tmpG)
     let cNb = len(tmpG.blocks)
@@ -4422,7 +4482,8 @@ fn tryInlineMultiBlockD(
                         nodes: [], blocks: [], phiArgs: [], phiVregs: [], callArgs: [], snaps: [], inlineFrames: [], polys: [], switches: [],
                         hasCalls: false, hasSafepoints: false, usedCalleeMask: u32(0),
                         numNativeSpills: 0, numGcSpills: 0, gcSpillBase: int(ntfM.frameSize), callWinBase: int(ntfM.frameSize) + 3, isRegEntry: false,
-                        coldCallSaves: [], numColdSaveSlots: 0
+                        coldCallSaves: [], numColdSaveSlots: 0,
+                        trackIrStats: false, hoisted: 0, bceElim: 0, srKilled: 0
                     }
                     let _pcN = buildCfg(ntfM, mut &tmpN)
                     if len(tmpN.blocks) < 2 || len(tmpN.blocks) > 10 {
@@ -6232,7 +6293,8 @@ fn tryInlineGeneralCfg(
         nodes: [], blocks: [], phiArgs: [], phiVregs: [], callArgs: [], snaps: [], inlineFrames: [], polys: [], switches: [],
         hasCalls: false, hasSafepoints: false, usedCalleeMask: u32(0),
         numNativeSpills: 0, numGcSpills: 0, gcSpillBase: fSz, callWinBase: fSz + 3, isRegEntry: false,
-        coldCallSaves: [], numColdSaveSlots: 0
+        coldCallSaves: [], numColdSaveSlots: 0,
+        trackIrStats: false, hoisted: 0, bceElim: 0, srKilled: 0
     }
     let rawPcToBlk = buildCfg(tf, mut &tmpG)
     let cNb = len(tmpG.blocks)
@@ -8879,7 +8941,8 @@ fn lowerBytecodeToSsa(vm: &js_vm.Vm, fnId: int, liveFrameBase: int): LowerCtx {
         hasCalls: false, hasSafepoints: false,
         usedCalleeMask: u32(0), numNativeSpills: 0, numGcSpills: 0,
         gcSpillBase: fSz, callWinBase: fSz + 3, isRegEntry: false,
-        coldCallSaves: [], numColdSaveSlots: 0
+        coldCallSaves: [], numColdSaveSlots: 0,
+        trackIrStats: false, hoisted: 0, bceElim: 0, srKilled: 0
     }
     let pcToBlk = buildCfg(f, mut &g)
     let nb = len(g.blocks)
@@ -10166,6 +10229,7 @@ fn runScalarReplacementPass(g: mut &L2Graph, promoteEscaping: bool) {
             // Kill all eliminated candidates (`L2_NEW_OBJ` + `L2_CHECK_OBJ` + `L2_ST_SLOT`)!
             for c in 0..nc {
                 if !elimCand[c] { continue }
+                if g.trackIrStats { g.srKilled += 1 }
                 let oid = candObjs[c]
                 g.nodes[oid].op = L2_NOP; g.nodes[oid].flags = NF_DEAD
                 for pi in 0..len(candPtrs[c]) { let pid = candPtrs[c][pi]; g.nodes[pid].op = L2_NOP; g.nodes[pid].flags = NF_DEAD }
@@ -12144,6 +12208,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                 }
             }
             if len(hoistedIds) > 0 {
+                if g.trackIrStats { g.hoisted += len(hoistedIds) }
                 g.blocks[hbIdx].nodes = keptIds
                 for hi in 0..len(hoistedIds) {
                     insertBeforeTerm(g, preHdr, hoistedIds[hi])
@@ -12203,6 +12268,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                     }
                 }
                 if len(hoistedG) > 0 {
+                    if g.trackIrStats { g.hoisted += len(hoistedG) }
                     g.blocks[b].nodes = keptG
                     for hi in 0..len(hoistedG) { insertBeforeTerm(g, preHdr, hoistedG[hi]) }
                 }
@@ -14643,6 +14709,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                             if safe {
                                 g.nodes[id].aux = preSnap
                                 insertBeforeTerm(g, preHdr, id)
+                                if g.trackIrStats { g.hoisted += 1 }
                                 anyMoved = true
                                 continue
                             }
@@ -15440,6 +15507,13 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
             let noDeopt = op != L2_LD_TA_ELEM_I32 || ((nd.imm64 & u64(0xFF)) != u64(6) || ((nd.imm64 >> 8) & u64(1)) != u64(0))
             if noDeopt { g.nodes[i].flags = g.nodes[i].flags & (~NF_DEOPT) }
         }
+    }
+    if g.trackIrStats {
+        var bCnt = 0
+        for ni in 0..len(g.nodes) {
+            if (g.nodes[ni].flags & (NF_DEAD | NF_NO_BOUNDS)) == NF_NO_BOUNDS { bCnt += 1 }
+        }
+        g.bceElim = bCnt
     }
 
     // 4g. Direct Tail-Call Optimization (`L2_CALL_DIRECT` -> `L2_TAIL_CALL_DIRECT`):
@@ -28442,6 +28516,7 @@ pub fn compileL2(vm: &js_vm.Vm, ctx: &L2JitCtx, fnId: int): L2CompileResult {
 
     var lc = lowerBytecodeToSsa(vm, fnId, ctx.liveFrameBase)
     if !lc.ok { return emptyResult(lc.bailReason.clone()) }
+    lc.g.trackIrStats = ctx.irStats
 
     lc.g.isRegEntry = isRegEntryEligible(f)
     runOptimizePass(vm, ctx, mut &lc.g, f.l2Deopts <= byte(3), f.l2Deopts <= byte(1))
@@ -29144,6 +29219,12 @@ pub fn compileL2(vm: &js_vm.Vm, ctx: &L2JitCtx, fnId: int): L2CompileResult {
     for r in 0..16 {
         if (mask & (u32(1) << r)) != u32(0) { regsUsed += 1 }
     }
+    var noBoundsLive = 0
+    if g.trackIrStats {
+        for ni in 0..len(g.nodes) {
+            if (g.nodes[ni].flags & (NF_DEAD | NF_NO_BOUNDS)) == NF_NO_BOUNDS { noBoundsLive += 1 }
+        }
+    }
     return L2CompileResult{
         ok: true, reason: "",
         hb: replace(mut &ec.hb, x64_v3.newBuf(0)), cb: replace(mut &ec.cb, x64_v3.newBuf(0)),
@@ -29153,6 +29234,8 @@ pub fn compileL2(vm: &js_vm.Vm, ctx: &L2JitCtx, fnId: int): L2CompileResult {
         nodeCount: len(g.nodes),
         regsUsed: regsUsed,
         spillsUsed: g.numNativeSpills + g.numGcSpills,
+        hoisted: g.hoisted, bceElim: g.bceElim, noBounds: noBoundsLive,
+        inlined: lc.generalInlineCount, srKilled: g.srKilled,
         foldedGlobalSyms: replace(mut &lc.foldedGlobalSyms, []),
         osrPcs: replace(mut &ec.osrPcs, []),
         osrOffs: replace(mut &ec.osrOffs, []),

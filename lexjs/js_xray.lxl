@@ -1,0 +1,320 @@
+// js_xray: Tiny, permanent, zero-overhead X-Ray diagnostic kit for LexJS v5.
+// Flags live in a single per-Cell int bitmask (`percell_keys.JS_XRAY_FLAGS`),
+// so disabled checks are a single load + mask with zero allocations or overhead.
+
+import "io"
+import "os"
+import "percell"
+import "percell_keys"
+import "strings"
+import "time"
+
+extern "c" fn cOpenJd(path: &str, flags: i32, mode: i32): i32 as "open"
+extern "c" fn cCloseJd(fd: i32): i32 as "close"
+extern "c" fn cWriteJdBuf(fd: int, buf: &[byte], n: int): int as "lxllib_write"
+extern "c" fn cWriteJdPtr(fd: i32, p: int, n: int): int as "write"
+extern "c" fn cMmapJd(addr: ptr, length: int, prot: int, flags: int, fd: int, off: int): ptr as "mmap"
+extern "c" fn cMunmapJd(addr: ptr, length: int): int as "munmap"
+extern "c" fn cPtrAddrJd(p: ptr): int as "lxllib_ptr_addr"
+
+const F_PERF: int    = 1
+const F_EXPLAIN: int = 2
+const F_IR: int      = 4
+const F_GC: int      = 8
+const F_INIT: int    = 16
+
+type FnRec = record {
+    id: int; name: str; tier: str; reject: str; compiles: int
+    hotB: int; coldB: int; nodes: int; spills: int; gcSlots: int
+    hoisted: int; bceElim: int; noBounds: int; inlined: int; srKilled: int; deopts: int
+}
+
+type XrayState = record {
+    perfPath: str; explainSub: str; irPath: str; hotStart: int
+    jdFd: i32; jdMmap: ptr; jdIdx: int
+    fns: []FnRec; fnIdx: []int
+    minorPausesNs: []int; majorPausesNs: []int
+    minorTotalNs: int; majorTotalNs: int; scanNs: int; drainNs: int
+    seedsSum: int; markedSum: int; bailsSum: int; bailsMax: int
+    survBytesSum: int; youngBytesSum: int
+}
+
+fn newState(): XrayState {
+    return XrayState{
+        perfPath: "", explainSub: "", irPath: "", hotStart: 0,
+        jdFd: i32(-1), jdMmap: nullPtr(), jdIdx: 0, fns: [], fnIdx: [],
+        minorPausesNs: [], majorPausesNs: [], minorTotalNs: 0, majorTotalNs: 0,
+        scanNs: 0, drainNs: 0, seedsSum: 0, markedSum: 0, bailsSum: 0, bailsMax: 0,
+        survBytesSum: 0, youngBytesSum: 0
+    }
+}
+
+fn withState(f: &fn(mut &XrayState)) { percell.with[XrayState](percell_keys.JS_XRAY_STATE, newState, f) }
+pub fn perfMapOn(): bool { return (percell.iGet(percell_keys.JS_XRAY_FLAGS) & F_PERF) != 0 }
+pub fn explainOrIrOn(): bool { return (percell.iGet(percell_keys.JS_XRAY_FLAGS) & (F_EXPLAIN | F_IR)) != 0 }
+pub fn gcStatsOn(): bool { return (percell.iGet(percell_keys.JS_XRAY_FLAGS) & F_GC) != 0 }
+fn setFlag(bit: int) { percell.iSet(percell_keys.JS_XRAY_FLAGS, percell.iGet(percell_keys.JS_XRAY_FLAGS) | bit) }
+fn eprintln(s: &str) { var w = io.stderr(); w.writeln(s); let _f = w.flush() }
+
+fn pushU32(b: mut &[]byte, v: int) {
+    let x = u32(v)
+    append(mut &b, byte(x & u32(0xFF))); append(mut &b, byte((x >> 8) & u32(0xFF)))
+    append(mut &b, byte((x >> 16) & u32(0xFF))); append(mut &b, byte((x >> 24) & u32(0xFF)))
+}
+fn pushU64(b: mut &[]byte, v: u64) {
+    for s in 0..8 { append(mut &b, byte((v >> (s * 8)) & u64(0xFF))) }
+}
+
+pub fn enablePerfMap() {
+    if perfMapOn() { return }
+    let pid = os.pid()
+    let p = "/tmp/perf-" + intToStr(pid) + ".map"
+    let jp = "/tmp/jit-" + intToStr(pid) + ".dump"
+    let _w = io.write(&p, "")
+    let fd = cOpenJd(&jp, i32(578), i32(384)) // O_RDWR|O_CREAT|O_TRUNC, 0600
+    var mp = nullPtr()
+    if fd >= i32(0) {
+        var hdr: []byte = withCapacity(40)
+        pushU32(mut &hdr, 0x4A695444); pushU32(mut &hdr, 1); pushU32(mut &hdr, 40)
+        pushU32(mut &hdr, 62); pushU32(mut &hdr, 0); pushU32(mut &hdr, pid)
+        pushU64(mut &hdr, u64(time.monotonicNs())); pushU64(mut &hdr, u64(0))
+        let _wh = cWriteJdBuf(int(fd), &hdr, len(hdr))
+        mp = cMmapJd(nullPtr(), 4096, 5, 2, int(fd), 0) // PROT_READ|PROT_EXEC, MAP_PRIVATE
+        let ma = cPtrAddrJd(mp)
+        if ma == 0 || ma == -1 { mp = nullPtr() }
+    }
+    withState(fn(st: mut &XrayState) { st.perfPath = p.clone(); st.jdFd = fd; st.jdMmap = mp })
+    setFlag(F_PERF)
+}
+pub fn setExplainSubstr(sub: &str) { withState(fn(st: mut &XrayState) { st.explainSub = sub.clone() }); setFlag(F_EXPLAIN) }
+pub fn setIrSummaryPath(p: &str) { withState(fn(st: mut &XrayState) { st.irPath = p.clone() }); setFlag(F_IR) }
+pub fn enableGcStats() { setFlag(F_GC) }
+
+pub fn initFromEnv() {
+    let cur = percell.iGet(percell_keys.JS_XRAY_FLAGS)
+    if (cur & F_INIT) != 0 { return }
+    percell.iSet(percell_keys.JS_XRAY_FLAGS, cur | F_INIT)
+    match os.env("LEXJS_PERF_MAP") { Some(v) { if len(v) > 0 && v != "0" { enablePerfMap() } } None {} }
+    match os.env("LEXJS_EXPLAIN_FN") { Some(v) { if len(v) > 0 { setExplainSubstr(&v) } } None {} }
+    match os.env("LEXJS_IR_SUMMARY") { Some(v) { if len(v) > 0 { setIrSummaryPath(&v) } } None {} }
+    match os.env("LEXJS_GC_STATS") { Some(v) { if len(v) > 0 && v != "0" { enableGcStats() } } None {} }
+}
+
+pub fn setHotStart(off: int) {
+    if (percell.iGet(percell_keys.JS_XRAY_FLAGS) & (F_PERF | F_EXPLAIN | F_IR)) == 0 { return }
+    withState(fn(st: mut &XrayState) { st.hotStart = off })
+}
+
+fn toHexU64(v: u64): str {
+    if v == u64(0) { return "0" }
+    let digits = "0123456789abcdef"
+    var tmp: []byte = []
+    var x = v
+    while x != u64(0) { append(mut &tmp, digits[int(x & u64(15))]); x = x >> 4 }
+    var out: []byte = withCapacity(len(tmp))
+    var i = len(tmp) - 1
+    while i >= 0 { append(mut &out, tmp[i]); i -= 1 }
+    return strFromBytes(&out)
+}
+
+fn sanSym(s: &str): str {
+    if len(s) == 0 { return "<anon>" }
+    var out: []byte = withCapacity(len(s))
+    for i in 0..len(s) {
+        let c = s[i]
+        append(mut &out, if c == byte(' ') || c == byte('\n') || c == byte('\r') || c == byte('\t') { byte('_') } else { c })
+    }
+    return strFromBytes(&out)
+}
+
+pub fn perfSym(addr: int, size: int, sym: &str) {
+    if !perfMapOn() || addr == 0 || size <= 0 { return }
+    let nm = sanSym(sym)
+    let line = toHexU64(u64(addr)) + " " + toHexU64(u64(size)) + " " + nm + "\n"
+    var path = ""; var fd = i32(-1); var idx = 0
+    withState(fn(st: mut &XrayState) {
+        path = st.perfPath.clone(); fd = st.jdFd; idx = st.jdIdx; st.jdIdx += 1
+    })
+    if len(path) > 0 { let _a = io.appendTo(&path, &line) }
+    if fd >= i32(0) {
+        let pid = os.pid()
+        let nLen = len(nm) + 1
+        var rec: []byte = withCapacity(56 + nLen)
+        pushU32(mut &rec, 0); pushU32(mut &rec, 56 + nLen + size)
+        pushU64(mut &rec, u64(time.monotonicNs())); pushU32(mut &rec, pid); pushU32(mut &rec, pid)
+        pushU64(mut &rec, u64(addr)); pushU64(mut &rec, u64(addr)); pushU64(mut &rec, u64(size)); pushU64(mut &rec, u64(idx))
+        for i in 0..len(nm) { append(mut &rec, nm[i]) }
+        append(mut &rec, byte(0))
+        let _wr = cWriteJdBuf(int(fd), &rec, len(rec))
+        let _wc = cWriteJdPtr(fd, addr, size)
+    }
+}
+
+pub fn perfFnSym(prefix: &str, name: &str, fnId: int, addr: int, size: int) {
+    if !perfMapOn() || addr == 0 || size <= 0 { return }
+    perfSym(addr, size, &(prefix + (if len(name) > 0 { name.clone() } else { "<anon>" }) + "#" + intToStr(fnId)))
+}
+
+fn matchesSub(sub: &str, name: &str): bool { return len(sub) > 0 && (sub == "*" || strings.indexOf(name, sub, 0) >= 0) }
+
+fn ensureRec(st: mut &XrayState, fnId: int, name: &str): int {
+    if fnId >= 0 {
+        while len(st.fnIdx) <= fnId { append(mut &st.fnIdx, -1) }
+        if st.fnIdx[fnId] >= 0 { return st.fnIdx[fnId] }
+    }
+    let idx = len(st.fns)
+    append(mut &st.fns, FnRec{
+        id: fnId, name: if len(name) > 0 { name.clone() } else { "<anon>" },
+        tier: "NONE", reject: "", compiles: 0, hotB: 0, coldB: 0, nodes: 0,
+        spills: 0, gcSlots: 0, hoisted: 0, bceElim: 0, noBounds: 0, inlined: 0, srKilled: 0, deopts: 0
+    })
+    if fnId >= 0 { st.fnIdx[fnId] = idx }
+    return idx
+}
+
+pub fn recordReject(fnId: int, name: &str, reason: &str) {
+    if !explainOrIrOn() { return }
+    let show = (percell.iGet(percell_keys.JS_XRAY_FLAGS) & F_EXPLAIN) != 0
+    var line = ""
+    withState(fn(st: mut &XrayState) {
+        let idx = ensureRec(mut &st, fnId, name)
+        st.fns[idx].reject = reason.clone()
+        if show && matchesSub(&st.explainSub, &st.fns[idx].name) {
+            line = "[XRAY-REJ] fn#" + intToStr(fnId) + " " + st.fns[idx].name + " reason=" + reason
+        }
+    })
+    if len(line) > 0 { eprintln(&line) }
+}
+
+pub fn recordCompile(fnId: int, name: &str, tier: &str, nodes: int, hotB: int, coldB: int,
+                     spills: int, gcSlots: int, hoisted: int, bceElim: int, noBounds: int, inlined: int, srKilled: int) {
+    if !explainOrIrOn() { return }
+    let show = (percell.iGet(percell_keys.JS_XRAY_FLAGS) & F_EXPLAIN) != 0
+    var line = ""
+    withState(fn(st: mut &XrayState) {
+        let idx = ensureRec(mut &st, fnId, name)
+        st.fns[idx].tier = tier.clone(); st.fns[idx].reject = ""; st.fns[idx].compiles += 1
+        st.fns[idx].nodes = nodes; st.fns[idx].hotB = hotB; st.fns[idx].coldB = coldB
+        st.fns[idx].spills = spills; st.fns[idx].gcSlots = gcSlots; st.fns[idx].hoisted = hoisted
+        st.fns[idx].bceElim = bceElim; st.fns[idx].noBounds = noBounds; st.fns[idx].inlined = inlined; st.fns[idx].srKilled = srKilled
+        if show && matchesSub(&st.explainSub, &st.fns[idx].name) {
+            line = "[XRAY-CMP] fn#" + intToStr(fnId) + " " + st.fns[idx].name + " tier=" + tier + " c#=" + intToStr(st.fns[idx].compiles) +
+                " nodes=" + intToStr(nodes) + " hotB=" + intToStr(hotB) + " coldB=" + intToStr(coldB) + " hotStart=" + intToStr(st.hotStart) +
+                " spills=" + intToStr(spills) + " gcSlots=" + intToStr(gcSlots) + " hoisted=" + intToStr(hoisted) +
+                " bceElim=" + intToStr(bceElim) + " noBounds=" + intToStr(noBounds) + " inlined=" + intToStr(inlined) +
+                " srKilled=" + intToStr(srKilled) + " deopts=" + intToStr(st.fns[idx].deopts)
+        }
+    })
+    if len(line) > 0 { eprintln(&line) }
+}
+
+pub fn recordDeopt(fnId: int, name: &str, pc: int, reason: &str, recompiles: int, disabled: bool) {
+    if !explainOrIrOn() { return }
+    let show = (percell.iGet(percell_keys.JS_XRAY_FLAGS) & F_EXPLAIN) != 0
+    var line = ""
+    withState(fn(st: mut &XrayState) {
+        let idx = ensureRec(mut &st, fnId, name)
+        st.fns[idx].deopts += 1
+        if show && matchesSub(&st.explainSub, &st.fns[idx].name) {
+            line = "[XRAY-DEOPT] fn#" + intToStr(fnId) + " " + st.fns[idx].name + " pc=" + intToStr(pc) +
+                " reason=" + reason + " recompile#=" + intToStr(recompiles) + " disabled=" + (if disabled { "1" } else { "0" })
+        }
+    })
+    if len(line) > 0 { eprintln(&line) }
+}
+
+pub fn recordMinorGc(pauseNs: int, scanNs: int, drainNs: int, seeds: int, marked: int, bails: int, survBytes: int, youngBytes: int) {
+    withState(fn(st: mut &XrayState) {
+        append(mut &st.minorPausesNs, pauseNs); st.minorTotalNs += pauseNs
+        st.scanNs += scanNs; st.drainNs += drainNs; st.seedsSum += seeds; st.markedSum += marked
+        st.bailsSum += bails; if bails > st.bailsMax { st.bailsMax = bails }
+        st.survBytesSum += survBytes; st.youngBytesSum += youngBytes
+    })
+}
+
+pub fn recordMajorPause(pauseNs: int) {
+    withState(fn(st: mut &XrayState) { append(mut &st.majorPausesNs, pauseNs); st.majorTotalNs += pauseNs })
+}
+
+fn jsonEsc(s: &str): str {
+    var out: []byte = withCapacity(len(s) + 4)
+    for i in 0..len(s) {
+        let c = s[i]
+        if c == byte('"') || c == byte('\\') { append(mut &out, byte('\\')); append(mut &out, c) }
+        else if c == byte('\n') || c == byte('\r') || c == byte('\t') { append(mut &out, byte(' ')) }
+        else { append(mut &out, c) }
+    }
+    return strFromBytes(&out)
+}
+
+fn pctLine(label: &str, xs: mut &[]int): str {
+    let n = len(xs)
+    if n == 0 { return label + " p50=0 p99=0 max=0 us (n=0)" }
+    for i in 1..n {
+        let v = xs[i]; var j = i - 1
+        while j >= 0 && xs[j] > v { xs[j + 1] = xs[j]; j -= 1 }
+        xs[j + 1] = v
+    }
+    let p99i = (n * 99) / 100
+    return label + " p50=" + intToStr(xs[n / 2] / 1000) + " p99=" + intToStr(xs[if p99i >= n { n - 1 } else { p99i }] / 1000) +
+        " max=" + intToStr(xs[n - 1] / 1000) + " us (n=" + intToStr(n) + ")"
+}
+
+pub fn finish(hotKB: int, coldKB: int, majorMarkNs: int, stickySweepNs: int, minorRuns: int, majorRuns: int, totalGcNs: int) {
+    let flags = percell.iGet(percell_keys.JS_XRAY_FLAGS)
+    if (flags & (F_PERF | F_EXPLAIN | F_IR | F_GC)) == 0 { return }
+    var irOut = ""; var irPath = ""; var sumLine = ""; var gc1 = ""; var gc2 = ""; var gc3 = ""
+    withState(fn(st: mut &XrayState) {
+        if !isNull(st.jdMmap) { let _u = cMunmapJd(st.jdMmap, 4096); st.jdMmap = nullPtr() }
+        if st.jdFd >= i32(0) { let _c = cCloseJd(st.jdFd); st.jdFd = i32(-1) }
+        if (flags & (F_EXPLAIN | F_IR)) != 0 {
+            var nT1 = 0; var nL2 = 0; var nRej = 0; var nM = 0
+            var tSp = 0; var tH = 0; var tB = 0; var tNb = 0; var tIn = 0; var tSr = 0; var tDe = 0
+            irPath = st.irPath.clone()
+            if (flags & F_IR) != 0 {
+                irOut = "{\"id\":-1,\"name\":\"__meta__\",\"hotStart\":" + intToStr(st.hotStart) +
+                    ",\"hotKB\":" + intToStr(hotKB) + ",\"coldKB\":" + intToStr(coldKB) + "}\n"
+            }
+            for i in 0..len(st.fns) {
+                let r = &st.fns[i]
+                if r.tier == "T1" { nT1 += 1 } else if r.tier == "L2" { nL2 += 1 }
+                if len(r.reject) > 0 && r.tier != "L2" { nRej += 1 }
+                if (flags & F_EXPLAIN) != 0 && matchesSub(&st.explainSub, &r.name) { nM += 1 }
+                tSp += r.spills; tH += r.hoisted; tB += r.bceElim; tNb += r.noBounds; tIn += r.inlined; tSr += r.srKilled; tDe += r.deopts
+                if (flags & F_IR) != 0 {
+                    irOut = irOut + "{\"id\":" + intToStr(r.id) + ",\"name\":\"" + jsonEsc(&r.name) +
+                        "\",\"tier\":\"" + r.tier + "\",\"reject\":\"" + jsonEsc(&r.reject) +
+                        "\",\"hotB\":" + intToStr(r.hotB) + ",\"coldB\":" + intToStr(r.coldB) +
+                        ",\"nodes\":" + intToStr(r.nodes) + ",\"spills\":" + intToStr(r.spills) +
+                        ",\"gcSlots\":" + intToStr(r.gcSlots) + ",\"hoisted\":" + intToStr(r.hoisted) +
+                        ",\"bceElim\":" + intToStr(r.bceElim) + ",\"noBounds\":" + intToStr(r.noBounds) +
+                        ",\"inlined\":" + intToStr(r.inlined) + ",\"srKilled\":" + intToStr(r.srKilled) +
+                        ",\"deopts\":" + intToStr(r.deopts) + "}\n"
+                }
+            }
+            sumLine = "[XRAY-SUM] fns=" + intToStr(len(st.fns)) +
+                (if (flags & F_EXPLAIN) != 0 { " matched=" + intToStr(nM) } else { "" }) +
+                " t1=" + intToStr(nT1) + " l2=" + intToStr(nL2) + " rej=" + intToStr(nRej) +
+                " hotKB=" + intToStr(hotKB) + " coldKB=" + intToStr(coldKB) + " hotStart=" + intToStr(st.hotStart) +
+                " spills=" + intToStr(tSp) + " hoisted=" + intToStr(tH) + " bceElim=" + intToStr(tB) +
+                " noBounds=" + intToStr(tNb) + " inlined=" + intToStr(tIn) + " srKilled=" + intToStr(tSr) + " deopts=" + intToStr(tDe)
+        }
+        if (flags & F_GC) != 0 {
+            let mc = len(st.minorPausesNs); let sUs = st.scanNs / 1000; let dUs = st.drainNs / 1000
+            let surv = if st.youngBytesSum > 0 { (st.survBytesSum * 100) / st.youngBytesSum } else { 0 }
+            gc1 = "[GC-STATS] minorCount=" + intToStr(minorRuns) + " majorCount=" + intToStr(majorRuns) +
+                " totalGcMs=" + intToStr(totalGcNs / 1000000) + " minorTotalMs=" + intToStr(st.minorTotalNs / 1000000) +
+                " majorTotalMs=" + intToStr(st.majorTotalNs / 1000000) + " majorMarkMs=" + intToStr(majorMarkNs / 1000000) +
+                " stickySweepMs=" + intToStr(stickySweepNs / 1000000)
+            gc2 = "  scanUs=" + intToStr(sUs) + " (avg=" + intToStr(if mc > 0 { sUs / mc } else { 0 }) + ")" +
+                " drainUs=" + intToStr(dUs) + " (avg=" + intToStr(if mc > 0 { dUs / mc } else { 0 }) + ")" +
+                " seeds=" + intToStr(st.seedsSum) + " (avg=" + intToStr(if mc > 0 { st.seedsSum / mc } else { 0 }) + ")" +
+                " marked=" + intToStr(st.markedSum) + " (avg=" + intToStr(if mc > 0 { st.markedSum / mc } else { 0 }) + ")" +
+                " bails=" + intToStr(st.bailsSum) + " (max=" + intToStr(st.bailsMax) + ") survival=" + intToStr(surv) + "%"
+            gc3 = "  " + pctLine(&"minor", mut &st.minorPausesNs) + " | " + pctLine(&"major", mut &st.majorPausesNs)
+        }
+    })
+    if len(irPath) > 0 { let _w = io.write(&irPath, &irOut); sumLine = sumLine + " -> " + irPath }
+    if len(sumLine) > 0 { eprintln(&sumLine) }
+    if len(gc1) > 0 { eprintln(&gc1); eprintln(&gc2); eprintln(&gc3) }
+}
