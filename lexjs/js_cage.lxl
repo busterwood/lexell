@@ -175,6 +175,9 @@ pub const IMMIX_BLK_UNAVAILABLE: byte = 2
 pub const IMMIX_BLK_YOUNG: byte       = 3
 pub const IMMIX_STICKY_BUDGET_MIN: int = 4 * 1024 * 1024
 pub const IMMIX_STICKY_BUDGET_MAX: int = 12 * 1024 * 1024
+pub const IMMIX_HIGH_SURV_PCT: int     = 35
+pub const IMMIX_HIGH_SURV_STREAK: int  = 2
+pub const IMMIX_SKIP_WINDOW_BYTES: int = 8 * 1024 * 1024
 pub const OLD_CELL_BASE: u32      = 0x21810000
 pub const OLD_VAR_BASE: u32       = 0xA0000000
 pub const OLD_VAR_HARD_END: u32   = 0xFFF00000
@@ -512,6 +515,9 @@ pub type Heap = record {
     pub immixCurLim: u32
     pub immixYoungBytes: int
     pub immixStickyBudget: int
+    pub immixHighSurvStreak: int
+    pub immixSkipSticky: bool
+    pub immixSkipBudget: int
     pub immixLiveLinesTotal: int
     pub immixLiveBlocks: int
     pub immixPrevMajorLiveBlocks: int
@@ -850,6 +856,9 @@ pub fn newHeap(): Heap {
         immixCurLim: IMMIX_BASE,
         immixYoungBytes: 0,
         immixStickyBudget: IMMIX_STICKY_BUDGET_MIN,
+        immixHighSurvStreak: 0,
+        immixSkipSticky: false,
+        immixSkipBudget: 0,
         immixLiveLinesTotal: 0,
         immixLiveBlocks: 0,
         immixPrevMajorLiveBlocks: 0,
@@ -943,6 +952,11 @@ fn (h: mut &Heap) setSchemaPropCnt(sid: u32, cnt: int) {
 // Pin a small Sticky-Immix GC budget (for stress tests / embedders) and cap the active hole.
 pub fn (h: mut &Heap) pinStickyBudget(bytes: int) {
     h.immixStickyBudget = bytes
+    if bytes < IMMIX_STICKY_BUDGET_MIN {
+        h.immixHighSurvStreak = 0
+        h.immixSkipSticky = false
+        h.immixSkipBudget = 0
+    }
     if bytes > 0 && h.nurseryTop + u32(bytes) < h.nurseryLimit {
         h.nurseryLimit = h.nurseryTop + u32(bytes)
     }
@@ -1858,12 +1872,7 @@ pub fn (h: mut &Heap) allocCell(shapeId: u32, cap7: bool, stackBase: ptr, active
     if busy {
         return h.allocOldCell(shapeId, cap7)
     }
-    let _st = h.collectMinor(stackBase, activeRbx)
-    if h.needMajorGc {
-        let _ms = h.collectMajor(stackBase, activeRbx)
-    } else {
-        h.incrementalImmixMajorStep(stackBase, activeRbx)
-    }
+    h.onNurseryExhausted(64, stackBase, activeRbx)
     let off2 = h.tryAllocNurseryCell(shapeId, cap7)
     if off2 != u32(0) { return off2 }
     // Fallback directly to Old-Gen if nursery limit is tiny
@@ -1894,6 +1903,36 @@ pub fn (h: mut &Heap) ensureNurserySpace(needBytes: u32, stackBase: ptr, activeR
     if aligned + needBytes <= h.nurseryLimit { return }
     if needBytes <= IMMIX_BLOCK_BYTES && h.immixRefillHole(int(needBytes)) { return }
     if busy { return }
+    let reqMin = if needBytes <= IMMIX_BLOCK_BYTES { int(needBytes) } else { 64 }
+    h.onNurseryExhausted(reqMin, stackBase, activeRbx)
+}
+
+fn (h: mut &Heap) onNurseryExhausted(minBytes: int, stackBase: ptr, activeRbx: ptr) {
+    if h.immixSkipSticky && !h.needMajorGc && h.immixStickyBudget >= IMMIX_STICKY_BUDGET_MIN {
+        let nearCap = (h.immixHighBlock - h.immixFreeCount) >= IMMIX_MAX_BLOCKS - 256
+        let nearOom = h.maxHeapBytes > 0 && h.estimatedHeapBytes() >= h.maxHeapBytes * 5 / 8
+        if !nearCap && !nearOom {
+            h.incrementalImmixMajorStep(stackBase, activeRbx)
+            if h.needMajorGc {
+                let _ms = h.collectMajor(stackBase, activeRbx)
+                return
+            }
+            if h.immixSkipSticky {
+                h.immixSkipBudget = h.immixYoungBytes + IMMIX_SKIP_WINDOW_BYTES
+            }
+            if h.immixRefillHole(minBytes) { return }
+            if h.immixSkipSticky {
+                let _ms = h.collectMajor(stackBase, activeRbx)
+            }
+            return
+        }
+        h.immixSkipSticky = false
+        h.immixSkipBudget = 0
+        if h.gcPhase == GC_MARK {
+            let _ms = h.collectMajor(stackBase, activeRbx)
+            return
+        }
+    }
     let _st = h.collectMinor(stackBase, activeRbx)
     if h.needMajorGc {
         let _ms = h.collectMajor(stackBase, activeRbx)
@@ -5890,11 +5929,12 @@ fn (h: mut &Heap) immixRefillHole(minBytes: int): bool {
         }
     }
     let maxSpanBlks = if h.gcPhase != GC_IDLE { 8 } else { 32 }
-    var first = h.immixNextHoleRaw(needLines, maxSpanBlks, h.immixStickyBudget)
+    let budLim = if h.immixSkipSticky && h.immixStickyBudget >= IMMIX_STICKY_BUDGET_MIN { h.immixSkipBudget } else { h.immixStickyBudget }
+    var first = h.immixNextHoleRaw(needLines, maxSpanBlks, budLim)
     if first == u64(0) && !isNull(h.cage) && h.readU32(CAGE_IMMIX_RING_HEAD_OFF) < h.readU32(CAGE_IMMIX_RING_TAIL_OFF) {
         // Refund unconsumed small ring holes before triggering Sticky GC so large allocs never cause premature GC!
         h.immixClearHoleRing()
-        first = h.immixNextHoleRaw(needLines, maxSpanBlks, h.immixStickyBudget)
+        first = h.immixNextHoleRaw(needLines, maxSpanBlks, budLim)
     }
     if first == u64(0) { return false }
     if len(h.immixProf) >= 8 { h.immixProf[5] += 1 }
@@ -5913,7 +5953,7 @@ fn (h: mut &Heap) immixRefillHole(minBytes: int): bool {
         let rHead = int(h.readU32(CAGE_IMMIX_RING_HEAD_OFF))
         let rTail = int(h.readU32(CAGE_IMMIX_RING_TAIL_OFF))
         if rHead >= rTail {
-            var ringBudget = h.immixStickyBudget
+            var ringBudget = budLim
             if h.gcPhase != GC_IDLE && h.immixNextMarkBytes < ringBudget { ringBudget = h.immixNextMarkBytes }
             var cnt = 0
             var bigCnt = 0
@@ -6422,8 +6462,9 @@ pub fn (h: mut &Heap) collectImmixSticky(stackBase: ptr, activeRbx: ptr): GcStat
     // Adaptive sticky budget (4 MiB .. 16 MiB); honor embedder-pinned tiny budgets
     if h.immixStickyBudget >= IMMIX_STICKY_BUDGET_MIN {
         let survBytes = markedCount * 32
+        let survPct = if prevYoungBytes > 0 { survBytes * 100 / prevYoungBytes } else { 0 }
         var newBud = IMMIX_STICKY_BUDGET_MIN
-        if prevYoungBytes > 0 && survBytes * 100 / prevYoungBytes < 25 {
+        if prevYoungBytes > 0 && survPct < 25 {
             newBud = IMMIX_STICKY_BUDGET_MAX
         } else if h.immixLiveBlocks >= 512 {
             // Keep high-survival sticky pauses <= 1ms for SplayLatency while amortizing dirty-card scans!
@@ -6436,6 +6477,22 @@ pub fn (h: mut &Heap) collectImmixSticky(stackBase: ptr, activeRbx: ptr): GcStat
             if newBud < IMMIX_STICKY_BUDGET_MIN { newBud = IMMIX_STICKY_BUDGET_MIN }
         }
         h.immixStickyBudget = newBud
+        let underHeapCap = h.maxHeapBytes <= 0 || h.estimatedHeapBytes() < h.maxHeapBytes * 5 / 8
+        if prevYoungBytes >= IMMIX_STICKY_BUDGET_MIN && survPct >= IMMIX_HIGH_SURV_PCT && h.immixLiveBlocks >= 256 && underHeapCap {
+            h.immixHighSurvStreak += 1
+            if h.immixHighSurvStreak >= IMMIX_HIGH_SURV_STREAK {
+                h.immixSkipSticky = true
+                h.immixSkipBudget = IMMIX_SKIP_WINDOW_BYTES
+            }
+        } else {
+            h.immixHighSurvStreak = 0
+            h.immixSkipSticky = false
+            h.immixSkipBudget = 0
+        }
+    } else {
+        h.immixHighSurvStreak = 0
+        h.immixSkipSticky = false
+        h.immixSkipBudget = 0
     }
     h.nurseryGcPromoted = markedCount
     h.nurseryGcLiveBytes = h.immixLiveLinesTotal * 256
@@ -6880,6 +6937,15 @@ fn (h: mut &Heap) startImmixMajorMark(stackBase: ptr, activeRbx: ptr) {
     if nOldPages > 0 {
         let _cm = cMemset(h.oldMarkArena, 0, nOldPages * WORDS_PER_PAGE * 8)
     }
+    if h.immixSkipSticky {
+        // Clear stale GC_IDLE cards (L2 writes byte(3) unconditionally) so preclean/remark only scan GC_MARK writes!
+        let c0 = (int(CARD_BASE) + int(IMMIX_BASE >> CARD_SHIFT)) >> 3
+        let c1 = (int(CARD_BASE) + int((IMMIX_BASE + u32(h.immixHighBlock << IMMIX_BLOCK_SHIFT)) >> CARD_SHIFT) + 7) >> 3
+        for qi in c0..c1 { pokeU64(h.cage, qi, u64(0)) }
+        let o0 = (int(CARD_BASE) + int(OLD_CELL_BASE >> CARD_SHIFT)) >> 3
+        let o1 = (int(CARD_BASE) + int(h.oldHighWater >> CARD_SHIFT) + 7) >> 3
+        for qi in o0..o1 { pokeU64(h.cage, qi, u64(0)) }
+    }
     if h.majorGcRuns == 0 {
         let clearMark = ~HSTR_MARKED
         for i in 0..len(h.heapStrs) {
@@ -7217,6 +7283,9 @@ fn (h: mut &Heap) finishImmixMajorMark(stackBase: ptr, activeRbx: ptr) {
     }
     h.immixPrevMajorLiveBlocks = h.immixLiveBlocks
     h.immixYoungBytes = 0
+    h.immixHighSurvStreak = if h.immixSkipSticky { IMMIX_HIGH_SURV_STREAK - 1 } else { 0 }
+    h.immixSkipSticky = false
+    h.immixSkipBudget = 0
     h.immixNextMarkBytes = 256 * 1024
     h.immixCurBlk = -1
     h.immixCurLineCursor = 0
@@ -7287,7 +7356,9 @@ fn (h: mut &Heap) incrementalImmixMajorStep(stackBase: ptr, activeRbx: ptr) {
         }
         let sparseFrag = h.immixLiveBlocks >= 192 && h.immixLiveBlocks >= h.immixPrevMajorLiveBlocks + 160 && h.immixLiveLinesTotal < h.immixLiveBlocks * 16
         let strPressure = len(h.heapStrs) >= h.strGcThresh && (len(h.freeHeapStrs) + h.freeRopeLen) * 2 < len(h.heapStrs) && len(h.heapStrs) >= h.immixLiveBlocks * 1024
-        if h.immixLiveBlocks >= majThresh || immixAllocBlocks >= allocThresh || sparseFrag || h.oldLiveCells >= h.oldMajorThreshold || strPressure {
+        let skipMajBlks = if h.immixPrevMajorLiveBlocks * 2 > 8192 { 8192 } else if h.immixPrevMajorLiveBlocks * 2 > 2048 { h.immixPrevMajorLiveBlocks * 2 } else { 2048 }
+        let skipPressure = h.immixSkipSticky && h.immixYoungBytes >= (skipMajBlks << IMMIX_BLOCK_SHIFT)
+        if h.immixLiveBlocks >= majThresh || immixAllocBlocks >= allocThresh || sparseFrag || skipPressure || h.oldLiveCells >= h.oldMajorThreshold || strPressure {
             h.startImmixMajorMark(stackBase, activeRbx)
             h.advanceImmixMajorMark(24576, stackBase, activeRbx)
         }
