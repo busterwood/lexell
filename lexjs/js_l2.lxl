@@ -151,6 +151,7 @@ pub type L2JitCtx = record {
     pub reReplaceFastAddr: int
     pub symForKeyValAddr: int
     pub slowDeoptOp: int
+    pub slowL2DeoptDescOp: int
     pub slowL2MatVobjOp: int
     pub slowCallDirectOp: int
     pub slowCallMethOp: int
@@ -175,6 +176,10 @@ pub type L2JitCtx = record {
     pub trace: bool
     pub dumpIr: bool
     pub nestedChainBase: int
+    pub deoptDescBase: int
+    pub deoptWordBase: int
+    pub deoptConstBase: int
+    pub deoptVobjBase: int
 }
 
 pub type L2CompileResult = record {
@@ -196,6 +201,10 @@ pub type L2CompileResult = record {
     pub loopCount: int
     pub regEntryOff: int
     pub nestedChains: []js_vm.NestedDeoptChain
+    pub deoptDescs: []js_vm.L2DeoptDesc
+    pub deoptWords: []u32
+    pub deoptConsts: []u64
+    pub deoptVobjs: []js_vm.L2DeoptVobj
 }
 
 fn emptyResult(reason: str): L2CompileResult {
@@ -205,7 +214,7 @@ fn emptyResult(reason: str): L2CompileResult {
         coldLinks: [], hotLinks: [], directCalls: [], switchPatches: [],
         extraGcSlots: 0, nodeCount: 0, regsUsed: 0, spillsUsed: 0,
         foldedGlobalSyms: [], osrPcs: [], osrOffs: [], loopCount: 0, regEntryOff: -1,
-        nestedChains: []
+        nestedChains: [], deoptDescs: [], deoptWords: [], deoptConsts: [], deoptVobjs: []
     }
 }
 
@@ -16306,6 +16315,14 @@ type L2EmitCtx = record {
     regEntryOff: int        // hot-buffer offset of register fast-entry (-1 if ineligible)
     nestedChainBase: int
     nestedChains: []js_vm.NestedDeoptChain
+    deoptDescBase: int
+    deoptWordBase: int
+    deoptConstBase: int
+    deoptVobjBase: int
+    deoptDescs: []js_vm.L2DeoptDesc
+    deoptWords: []u32
+    deoptConsts: []u64
+    deoptVobjs: []js_vm.L2DeoptVobj
 }
 
 // Cycle-safe parallel register-to-register move using R10 as scratch cycle-breaker.
@@ -17475,71 +17492,124 @@ fn swapCmpKind(ck: int): int {
     return ck
 }
 
-// Emit cold deopt materialization stubs (one shared stub per unique referenced snapId!)
-// Cycle-safe parallel move for zero-copy param home slots `[RBX + pSlot*8]` -> `[RBX + vreg*8]` in cold deopt stubs!
-fn emitDeoptParamMoves(g: &L2Graph, cb: mut &x64_v3.Buf, sn: &L2DeoptSnap) {
-    var pDst: []int = []
-    var pSrc: []int = []
-    for ei in 0..len(sn.entries) {
-        let vreg = int(sn.entries[ei].vreg)
-        let nid = int(sn.entries[ei].nodeId)
-        if nid < 0 { continue }
-        let sp = g.nodes[nid].spillSlot
-        if sp <= i32(-10000) {
-            let pSlot = -(int(sp) + 10000)
-            if vreg != pSlot {
-                append(mut &pDst, vreg)
-                append(mut &pSrc, pSlot)
-            }
-        }
-    }
-    let n = len(pDst)
-    if n == 0 { return }
-    var done = array(n, false)
-    var rem = n
-    while rem > 0 {
-        var progressed = false
-        for i in 0..n {
-            if done[i] { continue }
-            var dstIsSrc = false
-            for j in 0..n {
-                if !done[j] && pSrc[j] == pDst[i] { dstIsSrc = true; break }
-            }
-            if !dstIsSrc {
-                if pSrc[i] == -1 {
-                    cb.movStore64(x64_v3.RBX, pDst[i] * 8, x64_v3.R11)
-                } else {
-                    cb.movLoad64(x64_v3.R10, x64_v3.RBX, pSrc[i] * 8)
-                    cb.movStore64(x64_v3.RBX, pDst[i] * 8, x64_v3.R10)
-                }
-                done[i] = true; rem -= 1; progressed = true
-            }
-        }
-        if !progressed {
-            for i in 0..n {
-                if !done[i] {
-                    let cycSlot = pDst[i]
-                    cb.movLoad64(x64_v3.R11, x64_v3.RBX, cycSlot * 8)
-                    for j in 0..n {
-                        if !done[j] && pSrc[j] == cycSlot { pSrc[j] = -1 }
-                    }
-                    break
-                }
-            }
-        }
-    }
+// Compact cold deopt descriptor table (replaces 500-1200B inline machine code stubs with 11B stubs + 1 shared trampoline!).
+// Word encoding (u32):
+//   bits 0..11  : dst (vreg slot for single-frame)
+//   bits 12..14 : boxRep (0=VAL, 1=I32, 2=BOOL, 3=PTR, 4=F64)
+//   bits 15..18 : kind (0=UNDEF, 1=GPR, 2=XMM, 3=SPILL, 4=PARAM, 5=GC_SPILL, 6=CONST_IDX, 7=VOBJ_REF, 8=CONST_SMI, 9=SKIP)
+//   bits 19..31 : loc (reg/xmm/spillSlot/paramSlot/gcSlot/constOffset/vobjIdx/smallI32)
+const DK_UNDEF: u32     = 0
+const DK_GPR: u32       = 1
+const DK_XMM: u32       = 2
+const DK_SPILL: u32     = 3
+const DK_PARAM: u32     = 4
+const DK_GC_SPILL: u32  = 5
+const DK_CONST_IDX: u32 = 6
+const DK_VOBJ_REF: u32  = 7
+const DK_CONST_SMI: u32 = 8
+const DK_SKIP: u32      = 9
+
+fn packDeoptWord(dst: int, boxRep: u32, kind: u32, loc: int): u32 {
+    return u32(dst & 0xFFF) | (boxRep << 12) | (kind << 15) | (u32(loc & 0x1FFF) << 19)
 }
 
-fn emitNestedDeoptStub(g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, sn: &L2DeoptSnap, reason: int) {
-    // Build frame chain [0]=root, [1]=outermost callee, ..., [K]=innermost callee
+fn encodeDeoptNode(g: &L2Graph, ec: mut &L2EmitCtx, constStart: int, dst: int, nid: int, skipIfNeg: bool): u32 {
+    if nid <= int(VOBJ_REF_BASE) {
+        return packDeoptWord(dst, u32(0), DK_VOBJ_REF, int(VOBJ_REF_BASE) - nid)
+    }
+    if nid < 0 {
+        return packDeoptWord(dst, u32(0), if skipIfNeg { DK_SKIP } else { DK_UNDEF }, 0)
+    }
+    let nd = g.nodes[nid]
+    let rep = nd.rep
+    if rep == REP_F64 {
+        if nd.physReg >= i32(0) {
+            return packDeoptWord(dst, u32(4), DK_XMM, int(nd.physReg))
+        }
+        if nd.spillSlot >= i32(0) {
+            return packDeoptWord(dst, u32(4), DK_SPILL, int(nd.spillSlot))
+        }
+        if nd.op == L2_CONST_F64 {
+            let cOff = len(ec.deoptConsts) - constStart
+            append(mut &ec.deoptConsts, nd.imm64)
+            return packDeoptWord(dst, u32(0), DK_CONST_IDX, cOff)
+        }
+        return packDeoptWord(dst, u32(0), DK_UNDEF, 0)
+    }
+    var boxRep = u32(0)
+    if rep == REP_I32 { boxRep = u32(1) }
+    else if rep == REP_BOOL { boxRep = u32(2) }
+    else if rep == REP_PTR { boxRep = u32(3) }
+    if nd.physReg >= i32(0) {
+        return packDeoptWord(dst, boxRep, DK_GPR, int(nd.physReg))
+    }
+    if nd.spillSlot >= i32(0) {
+        return packDeoptWord(dst, boxRep, DK_SPILL, int(nd.spillSlot))
+    }
+    if nd.spillSlot <= i32(-10000) {
+        return packDeoptWord(dst, boxRep, DK_PARAM, -(int(nd.spillSlot) + 10000))
+    }
+    if nd.spillSlot <= i32(-2) {
+        return packDeoptWord(dst, boxRep, DK_GC_SPILL, -(int(nd.spillSlot) + 2))
+    }
+    if nd.op == L2_CONST_I32 || nd.op == L2_CONST_BOOL {
+        let iv = int(nd.a)
+        if rep == REP_I32 && iv >= 0 && iv <= 8191 {
+            return packDeoptWord(dst, u32(0), DK_CONST_SMI, iv)
+        }
+        var cv = js_val.intBitsToU64(iv) & u64(0xFFFFFFFF)
+        if rep == REP_I32 { cv |= js_val.TAG_INT }
+        else if rep == REP_BOOL { cv |= js_val.JS_FALSE }
+        else if rep == REP_PTR { cv |= js_val.TAG_OBJ }
+        let cOff = len(ec.deoptConsts) - constStart
+        append(mut &ec.deoptConsts, cv)
+        return packDeoptWord(dst, u32(0), DK_CONST_IDX, cOff)
+    }
+    if nd.op == L2_CONST_VAL {
+        let cOff = len(ec.deoptConsts) - constStart
+        append(mut &ec.deoptConsts, nd.imm64)
+        return packDeoptWord(dst, u32(0), DK_CONST_IDX, cOff)
+    }
+    return packDeoptWord(dst, u32(0), DK_UNDEF, 0)
+}
+
+fn emitDeoptVobjsDesc(g: &L2Graph, ec: mut &L2EmitCtx, sn: &L2DeoptSnap, constStart: int, fieldCursorIn: int, outVobjStart: mut &int, outVobjCount: mut &int): int {
+    let nVobjs = len(sn.vobjs)
+    if nVobjs == 0 {
+        outVobjStart = 0
+        outVobjCount = 0
+        return fieldCursorIn
+    }
+    outVobjStart = ec.deoptVobjBase + len(ec.deoptVobjs)
+    outVobjCount = nVobjs
+    var fieldCursor = fieldCursorIn
+    for vi in 0..nVobjs {
+        let vo = &sn.vobjs[vi]
+        let sNodes = &vo.slotNodes
+        let fStart = ec.deoptWordBase + len(ec.deoptWords)
+        let fBase = fieldCursor
+        fieldCursor += len(sNodes)
+        for ki in 0..len(sNodes) {
+            append(mut &ec.deoptWords, encodeDeoptNode(g, mut &ec, constStart, ki, int(sNodes[ki]), false))
+        }
+        append(mut &ec.deoptVobjs, js_vm.L2DeoptVobj{
+            shapeId: vo.shapeId,
+            cap7: vo.cap7,
+            fieldBase: fBase,
+            fieldStart: fStart,
+            fieldCount: len(sNodes)
+        })
+    }
+    return fieldCursor
+}
+
+fn buildNestedDeoptDesc(g: &L2Graph, ec: mut &L2EmitCtx, sn: &L2DeoptSnap, reason: int): int {
     var revSnaps: []int = []
     var revFnIds: []int = []
     var revFrameSizes: []int = []
     var revResumePcs: []int = []
-    var curSnapIdx = -1
     var curInlFrame = sn.inlineFrame
     var curBcPc = sn.bcPc
-    // Find snap index of `sn` by walking back from `sn.inlineFrame` (we pass `snIdx` via wrapper below)
     var curGuard = 0
     while curInlFrame >= i32(0) && int(curInlFrame) < len(g.inlineFrames) && curGuard < 8 {
         let ifr = &g.inlineFrames[int(curInlFrame)]
@@ -17558,12 +17628,10 @@ fn emitNestedDeoptStub(g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, sn: &L2D
     var chainFnIds = array(nFrames, 0)
     var chainFrameSizes = array(nFrames, 0)
     var chainResumePcs = array(nFrames, 0)
-    // Root frame [0]
     chainFnIds[0] = g.fnId
     chainFrameSizes[0] = g.frameSize
     chainResumePcs[0] = curBcPc
     chainSnaps[0] = revSnaps[nInl - 1]
-    // Inlined frames [1..nFrames-1]
     for k in 0..nInl {
         let dst = nFrames - 1 - k
         chainFnIds[dst] = revFnIds[k]
@@ -17571,9 +17639,7 @@ fn emitNestedDeoptStub(g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, sn: &L2D
         chainResumePcs[dst] = revResumePcs[k]
         if k > 0 { chainSnaps[dst] = revSnaps[k - 1] }
     }
-    // Note: chainSnaps[nFrames - 1] stays -1 meaning `sn` itself!
 
-    // Compute non-overlapping VM stack layout [0]=root, [1..K]=inlined callees (+8 headroom each)
     var fDescs: []js_vm.NestedDeoptFrameDesc = []
     var fBaseCursor = 0
     var stageCursor = 0
@@ -17598,8 +17664,7 @@ fn emitNestedDeoptStub(g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, sn: &L2D
     let stageBase = ec.callWinBase
     let accStageWord = stageBase + stageCursor
     let totalStageWords = stageCursor + 1
-    let chainIdx = len(ec.nestedChains)
-    let chainId = ec.nestedChainBase + chainIdx
+    let chainId = ec.nestedChainBase + len(ec.nestedChains)
     append(mut &ec.nestedChains, js_vm.NestedDeoptChain{
         stageBase: stageBase,
         totalStageWords: totalStageWords,
@@ -17608,138 +17673,88 @@ fn emitNestedDeoptStub(g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, sn: &L2D
         frames: fDescs
     })
 
-    // Dump all 12 free GPRs to [RSP + reg*8] -> ZERO clobber hazard while reading live regs/params/gcSpills!
-    ec.cb.subImm(x64_v3.RSP, 128)
-    ec.cb.movStore64(x64_v3.RSP, x64_v3.RAX * 8, x64_v3.RAX)
-    ec.cb.movStore64(x64_v3.RSP, x64_v3.RCX * 8, x64_v3.RCX)
-    ec.cb.movStore64(x64_v3.RSP, x64_v3.RDX * 8, x64_v3.RDX)
-    ec.cb.movStore64(x64_v3.RSP, x64_v3.RBP * 8, x64_v3.RBP)
-    ec.cb.movStore64(x64_v3.RSP, x64_v3.RSI * 8, x64_v3.RSI)
-    ec.cb.movStore64(x64_v3.RSP, x64_v3.RDI * 8, x64_v3.RDI)
-    ec.cb.movStore64(x64_v3.RSP, x64_v3.R8  * 8, x64_v3.R8)
-    ec.cb.movStore64(x64_v3.RSP, x64_v3.R9  * 8, x64_v3.R9)
-    ec.cb.movStore64(x64_v3.RSP, x64_v3.R10 * 8, x64_v3.R10)
-    ec.cb.movStore64(x64_v3.RSP, x64_v3.R11 * 8, x64_v3.R11)
-    ec.cb.movStore64(x64_v3.RSP, x64_v3.R12 * 8, x64_v3.R12)
-    ec.cb.movStore64(x64_v3.RSP, x64_v3.R13 * 8, x64_v3.R13)
-
-    let nVobjs = len(sn.vobjs)
-    if nVobjs == 0 {
-        // Stage ALL live vregs across ALL frames into [RBX + (stageBase + stageOff + ei)*8] (zero aliasing!).
-        for fi in 0..nFrames {
-            let fSn = if fi == nFrames - 1 { sn } else { &g.snaps[chainSnaps[fi]] }
-            let sOff = ec.nestedChains[chainIdx].frames[fi].stageOff
-            for ei in 0..len(fSn.entries) {
-                let nid = int(fSn.entries[ei].nodeId)
-                if nid >= 0 {
-                    emitDeoptMaterialize(g, mut &ec.cb, ec.gcSpillBase, nid, x64_v3.R10)
-                } else {
-                    ec.cb.movImm64(x64_v3.R10, js_val.JS_UNDEF)
-                }
-                ec.cb.movStore64(x64_v3.RBX, (stageBase + sOff + ei) * 8, x64_v3.R10)
-            }
+    let localConstStart = len(ec.deoptConsts)
+    let wordStart = ec.deoptWordBase + len(ec.deoptWords)
+    for fi in 0..nFrames {
+        let fSn = if fi == nFrames - 1 { sn } else { &g.snaps[chainSnaps[fi]] }
+        for ei in 0..len(fSn.entries) {
+            let nid = int(fSn.entries[ei].nodeId)
+            append(mut &ec.deoptWords, encodeDeoptNode(g, mut &ec, localConstStart, ei, nid, false))
         }
-        // Stage innermost ACC into RAX
-        if sn.accNode >= i32(0) {
-            emitDeoptMaterialize(g, mut &ec.cb, ec.gcSpillBase, int(sn.accNode), x64_v3.RAX)
-        } else {
-            ec.cb.movImm64(x64_v3.RAX, js_val.JS_UNDEF)
-        }
-        ec.cb.movStore64(x64_v3.RBX, accStageWord * 8, x64_v3.RAX)
-        ec.cb.addImm(x64_v3.RSP, 128)
-    } else {
-        // GC-safe cross-frame VirtualObj materialization:
-        // Shared vobjs across caller/middle/inner frames get the EXACT same materialized JsVal!
-        var fieldCursor = accStageWord + 1
-        var vobjFieldBase = array(nVobjs, 0)
-        for vi in 0..nVobjs {
-            vobjFieldBase[vi] = fieldCursor
-            fieldCursor += len(sn.vobjs[vi].slotNodes)
-        }
-        let totalLiveWords = fieldCursor
-        for vi in 0..nVobjs {
-            let sNodes = &sn.vobjs[vi].slotNodes
-            let fb = vobjFieldBase[vi]
-            for ki in 0..len(sNodes) {
-                let snid = int(sNodes[ki])
-                if snid >= 0 {
-                    emitDeoptMaterialize(g, mut &ec.cb, ec.gcSpillBase, snid, x64_v3.R10)
-                } else {
-                    ec.cb.movImm64(x64_v3.R10, js_val.JS_UNDEF)
-                }
-                ec.cb.movStore64(x64_v3.RBX, (fb + ki) * 8, x64_v3.R10)
-            }
-        }
-        for fi in 0..nFrames {
-            let fSn = if fi == nFrames - 1 { sn } else { &g.snaps[chainSnaps[fi]] }
-            let sOff = ec.nestedChains[chainIdx].frames[fi].stageOff
-            for ei in 0..len(fSn.entries) {
-                let nid = int(fSn.entries[ei].nodeId)
-                if nid >= 0 {
-                    emitDeoptMaterialize(g, mut &ec.cb, ec.gcSpillBase, nid, x64_v3.R10)
-                } else {
-                    ec.cb.movImm64(x64_v3.R10, js_val.JS_UNDEF)
-                }
-                ec.cb.movStore64(x64_v3.RBX, (stageBase + sOff + ei) * 8, x64_v3.R10)
-            }
-        }
-        if sn.accNode >= i32(0) {
-            emitDeoptMaterialize(g, mut &ec.cb, ec.gcSpillBase, int(sn.accNode), x64_v3.R10)
-        } else {
-            ec.cb.movImm64(x64_v3.R10, js_val.JS_UNDEF)
-        }
-        ec.cb.movStore64(x64_v3.RBX, accStageWord * 8, x64_v3.R10)
-        ec.cb.addImm(x64_v3.RSP, 128)
-        for vi in 0..nVobjs {
-            let vo = &sn.vobjs[vi]
-            let shapeArg = int(vo.shapeId) | (if vo.cap7 { 0x80000000 } else { 0 })
-            let packArg = (vobjFieldBase[vi] & 0xFFFFF) | (len(vo.slotNodes) << 20)
-            ec.cb.movImm32(x64_v3.RDX, shapeArg)
-            ec.cb.movImm32(x64_v3.RCX, packArg)
-            ec.cb.movImm32(x64_v3.RAX, totalLiveWords)
-            emitL2BridgeCall(mut &ec.cb, ctx.bridgeAddr, ctx.slowL2MatVobjOp, ec.fnId)
-            let refCode = i32(int(VOBJ_REF_BASE) - vi)
-            if sn.accNode == refCode {
-                ec.cb.movStore64(x64_v3.RBX, accStageWord * 8, x64_v3.RAX)
-            }
-            for fi in 0..nFrames {
-                let fSn = if fi == nFrames - 1 { sn } else { &g.snaps[chainSnaps[fi]] }
-                let sOff = ec.nestedChains[chainIdx].frames[fi].stageOff
-                for ei in 0..len(fSn.entries) {
-                    if fSn.entries[ei].nodeId == refCode {
-                        ec.cb.movStore64(x64_v3.RBX, (stageBase + sOff + ei) * 8, x64_v3.RAX)
-                    }
-                }
-            }
-            for pj in (vi + 1)..nVobjs {
-                let pSlots = &sn.vobjs[pj].slotNodes
-                let pFb = vobjFieldBase[pj]
-                for pk in 0..len(pSlots) {
-                    if pSlots[pk] == refCode {
-                        ec.cb.movStore64(x64_v3.RBX, (pFb + pk) * 8, x64_v3.RAX)
-                    }
-                }
-            }
-        }
-        ec.cb.movLoad64(x64_v3.RAX, x64_v3.RBX, accStageWord * 8)
     }
-
+    let wordCount = stageCursor
+    let accWord = encodeDeoptNode(g, mut &ec, localConstStart, 0, int(sn.accNode), false)
+    var vobjStart = 0
+    var vobjCount = 0
+    let totalLiveWords = emitDeoptVobjsDesc(g, mut &ec, sn, localConstStart, accStageWord + 1, mut &vobjStart, mut &vobjCount)
     let nestedReason = if reason == DEOPT_REASON_L2_SOFT { DEOPT_REASON_L2_SOFT_NESTED } else { DEOPT_REASON_L2_NESTED }
-    ec.cb.movImm32(x64_v3.RDX, sn.bcPc)
-    ec.cb.movImm32(x64_v3.RCX, (chainId << 8) | nestedReason)
-    emitL2BridgeCall(mut &ec.cb, ctx.bridgeAddr, ctx.slowDeoptOp, ec.fnId)
-    emitL2Epilogue(mut &ec.cb, ec.frameBytes, ec.usedCalleeMask)
-    ec.cb.ret()
+    let descId = ec.deoptDescBase + len(ec.deoptDescs)
+    append(mut &ec.deoptDescs, js_vm.L2DeoptDesc{
+        bcPc: sn.bcPc,
+        reason: (chainId << 8) | nestedReason,
+        gcSpillBase: ec.gcSpillBase,
+        accWord: accWord,
+        wordStart: wordStart,
+        wordCount: wordCount,
+        constStart: ec.deoptConstBase + localConstStart,
+        stageBase: stageBase,
+        accStageWord: accStageWord,
+        totalLiveWords: totalLiveWords,
+        vobjStart: vobjStart,
+        vobjCount: vobjCount
+    })
+    return descId
 }
 
-fn emitSingleDeoptStub(g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, sn: &L2DeoptSnap, reason: int) {
+fn buildSingleDeoptDesc(g: &L2Graph, ec: mut &L2EmitCtx, sn: &L2DeoptSnap, reason: int): int {
     if sn.inlineFrame >= i32(0) {
-        emitNestedDeoptStub(g, ctx, mut &ec, sn, reason)
-        return
+        return buildNestedDeoptDesc(g, mut &ec, sn, reason)
     }
-    // Dump all 12 free GPRs to [RSP + reg*8] after `sub rsp, 128` -> ZERO clobber hazard!
-    ec.cb.subImm(x64_v3.RSP, 128)
-    ec.cb.movStore64(x64_v3.RSP, x64_v3.RAX * 8, x64_v3.RAX)
+    let localConstStart = len(ec.deoptConsts)
+    let nVobjs = len(sn.vobjs)
+    let accWord = encodeDeoptNode(g, mut &ec, localConstStart, 0, int(sn.accNode), false)
+    let wordStart = ec.deoptWordBase + len(ec.deoptWords)
+    for ei in 0..len(sn.entries) {
+        let vreg = int(sn.entries[ei].vreg)
+        let nid = int(sn.entries[ei].nodeId)
+        append(mut &ec.deoptWords, encodeDeoptNode(g, mut &ec, localConstStart, vreg, nid, true))
+    }
+    let accStageWord = ec.callWinBase
+    var vobjStart = 0
+    var vobjCount = 0
+    let totalLiveWords = emitDeoptVobjsDesc(g, mut &ec, sn, localConstStart, accStageWord + 1, mut &vobjStart, mut &vobjCount)
+    let descId = ec.deoptDescBase + len(ec.deoptDescs)
+    append(mut &ec.deoptDescs, js_vm.L2DeoptDesc{
+        bcPc: sn.bcPc,
+        reason: reason,
+        gcSpillBase: ec.gcSpillBase,
+        accWord: accWord,
+        wordStart: wordStart,
+        wordCount: len(sn.entries),
+        constStart: ec.deoptConstBase + localConstStart,
+        stageBase: 0,
+        accStageWord: accStageWord,
+        totalLiveWords: if nVobjs > 0 { totalLiveWords } else { 0 },
+        vobjStart: vobjStart,
+        vobjCount: vobjCount
+    })
+    return descId
+}
+
+// 11-byte per-snapshot stub: saves original RAX, passes descId in EAX, jumps to per-function shared trampoline!
+fn emitCompactDeoptStub(g: &L2Graph, ec: mut &L2EmitCtx, sn: &L2DeoptSnap, reason: int, trampPatches: mut &[]int) {
+    let descId = buildSingleDeoptDesc(g, mut &ec, sn, reason)
+    ec.cb.push(x64_v3.RAX)
+    ec.cb.movImm32(x64_v3.RAX, descId)
+    append(mut &trampPatches, ec.cb.jmpRel32())
+}
+
+// Shared per-function cold deopt trampoline (~220B once per function):
+// Entry: [RSP] = saved original RAX, EAX = descId, origRSP = RSP + 8.
+// Allocates 256B save area -> origRSP = savePtr + 264, saves GPR[0..15] + XMM[0..15], calls SLOW_L2_DEOPT_DESC!
+fn emitSharedDeoptTrampoline(ctx: &L2JitCtx, ec: mut &L2EmitCtx): int {
+    let trampPos = ec.cb.pos()
+    ec.cb.subImm(x64_v3.RSP, 256)
     ec.cb.movStore64(x64_v3.RSP, x64_v3.RCX * 8, x64_v3.RCX)
     ec.cb.movStore64(x64_v3.RSP, x64_v3.RDX * 8, x64_v3.RDX)
     ec.cb.movStore64(x64_v3.RSP, x64_v3.RBP * 8, x64_v3.RBP)
@@ -17751,107 +17766,18 @@ fn emitSingleDeoptStub(g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, sn: &L2D
     ec.cb.movStore64(x64_v3.RSP, x64_v3.R11 * 8, x64_v3.R11)
     ec.cb.movStore64(x64_v3.RSP, x64_v3.R12 * 8, x64_v3.R12)
     ec.cb.movStore64(x64_v3.RSP, x64_v3.R13 * 8, x64_v3.R13)
-
-    let nVobjs = len(sn.vobjs)
-    if nVobjs == 0 {
-        // Materialize ACC into RAX FIRST (in case ACC reads a zero-copy param home slot `[RBX + k*8]`!),
-        // then resolve all param-to-vreg moves in parallel (cycle-safe!), then non-param entries!
-        if sn.accNode >= i32(0) {
-            emitDeoptMaterialize(g, mut &ec.cb, ec.gcSpillBase, int(sn.accNode), x64_v3.RAX)
-        } else {
-            ec.cb.movImm64(x64_v3.RAX, js_val.JS_UNDEF)
-        }
-        emitDeoptParamMoves(g, mut &ec.cb, sn)
-        for ei in 0..len(sn.entries) {
-            let vreg = int(sn.entries[ei].vreg)
-            let nid = int(sn.entries[ei].nodeId)
-            if nid < 0 || g.nodes[nid].spillSlot <= i32(-10000) { continue }
-            emitDeoptMaterialize(g, mut &ec.cb, ec.gcSpillBase, nid, x64_v3.R10)
-            ec.cb.movStore64(x64_v3.RBX, vreg * 8, x64_v3.R10)
-        }
-        ec.cb.addImm(x64_v3.RSP, 128)
-    } else {
-        // GC-safe cold VirtualObj materialization:
-        // 1. Stage ALL non-virtual fields of ALL vobjs & acc into [RBX + callWinBase*8 ..] FIRST
-        //    (while all paramSlots & gcSpills are untouched!). Nested/pending refs start as JS_UNDEF.
-        // 2. Materialize normal entries (param moves first, then non-params; virtual entries set to JS_UNDEF).
-        // 3. Restore RSP, then materialize vobjs bottom-up via SLOW_L2_MAT_VOBJ with full GC root coverage!
-        let accStageWord = ec.callWinBase
-        var fieldCursor = ec.callWinBase + 1
-        var vobjFieldBase = array(nVobjs, 0)
-        for vi in 0..nVobjs {
-            vobjFieldBase[vi] = fieldCursor
-            fieldCursor += len(sn.vobjs[vi].slotNodes)
-        }
-        let totalLiveWords = fieldCursor
-        for vi in 0..nVobjs {
-            let sNodes = &sn.vobjs[vi].slotNodes
-            let fb = vobjFieldBase[vi]
-            for ki in 0..len(sNodes) {
-                let snid = int(sNodes[ki])
-                if snid >= 0 {
-                    emitDeoptMaterialize(g, mut &ec.cb, ec.gcSpillBase, snid, x64_v3.R10)
-                } else {
-                    ec.cb.movImm64(x64_v3.R10, js_val.JS_UNDEF)
-                }
-                ec.cb.movStore64(x64_v3.RBX, (fb + ki) * 8, x64_v3.R10)
-            }
-        }
-        if sn.accNode >= i32(0) {
-            emitDeoptMaterialize(g, mut &ec.cb, ec.gcSpillBase, int(sn.accNode), x64_v3.R10)
-        } else {
-            ec.cb.movImm64(x64_v3.R10, js_val.JS_UNDEF)
-        }
-        ec.cb.movStore64(x64_v3.RBX, accStageWord * 8, x64_v3.R10)
-        emitDeoptParamMoves(g, mut &ec.cb, sn)
-        for ei in 0..len(sn.entries) {
-            let vreg = int(sn.entries[ei].vreg)
-            let nid = int(sn.entries[ei].nodeId)
-            if nid <= int(VOBJ_REF_BASE) {
-                ec.cb.movImm64(x64_v3.R10, js_val.JS_UNDEF)
-                ec.cb.movStore64(x64_v3.RBX, vreg * 8, x64_v3.R10)
-                continue
-            }
-            if nid < 0 || g.nodes[nid].spillSlot <= i32(-10000) { continue }
-            emitDeoptMaterialize(g, mut &ec.cb, ec.gcSpillBase, nid, x64_v3.R10)
-            ec.cb.movStore64(x64_v3.RBX, vreg * 8, x64_v3.R10)
-        }
-        ec.cb.addImm(x64_v3.RSP, 128)
-        for vi in 0..nVobjs {
-            let vo = &sn.vobjs[vi]
-            let shapeArg = int(vo.shapeId) | (if vo.cap7 { 0x80000000 } else { 0 })
-            let packArg = (vobjFieldBase[vi] & 0xFFFFF) | (len(vo.slotNodes) << 20)
-            ec.cb.movImm32(x64_v3.RDX, shapeArg)
-            ec.cb.movImm32(x64_v3.RCX, packArg)
-            ec.cb.movImm32(x64_v3.RAX, totalLiveWords)
-            emitL2BridgeCall(mut &ec.cb, ctx.bridgeAddr, ctx.slowL2MatVobjOp, ec.fnId)
-            let refCode = i32(int(VOBJ_REF_BASE) - vi)
-            if sn.accNode == refCode {
-                ec.cb.movStore64(x64_v3.RBX, accStageWord * 8, x64_v3.RAX)
-            }
-            for ei in 0..len(sn.entries) {
-                if sn.entries[ei].nodeId == refCode {
-                    ec.cb.movStore64(x64_v3.RBX, int(sn.entries[ei].vreg) * 8, x64_v3.RAX)
-                }
-            }
-            for pj in (vi + 1)..nVobjs {
-                let pSlots = &sn.vobjs[pj].slotNodes
-                let pFb = vobjFieldBase[pj]
-                for pk in 0..len(pSlots) {
-                    if pSlots[pk] == refCode {
-                        ec.cb.movStore64(x64_v3.RBX, (pFb + pk) * 8, x64_v3.RAX)
-                    }
-                }
-            }
-        }
-        ec.cb.movLoad64(x64_v3.RAX, x64_v3.RBX, accStageWord * 8)
+    ec.cb.movLoad64(x64_v3.RCX, x64_v3.RSP, 256)
+    ec.cb.movStore64(x64_v3.RSP, x64_v3.RAX * 8, x64_v3.RCX)
+    for xr in 0..16 {
+        ec.cb.movsdStoreMem(x64_v3.RSP, 128 + xr * 8, xr)
     }
-
-    ec.cb.movImm32(x64_v3.RDX, sn.bcPc)
-    ec.cb.movImm32(x64_v3.RCX, reason)
-    emitL2BridgeCall(mut &ec.cb, ctx.bridgeAddr, ctx.slowDeoptOp, ec.fnId)
+    ec.cb.movRR(x64_v3.RDX, x64_v3.RSP)
+    ec.cb.movImm32(x64_v3.RCX, 0)
+    emitL2BridgeCall(mut &ec.cb, ctx.bridgeAddr, ctx.slowL2DeoptDescOp, ec.fnId)
+    ec.cb.addImm(x64_v3.RSP, 264)
     emitL2Epilogue(mut &ec.cb, ec.frameBytes, ec.usedCalleeMask)
     ec.cb.ret()
+    return trampPos
 }
 
 fn emitAllDeoptStubs(g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx) {
@@ -17876,16 +17802,24 @@ fn emitAllDeoptStubs(g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx) {
         ec.cb.ret()
     }
 
+    var trampPatches: []int = []
     for si in 0..nSnaps {
         if !needStub[si] { continue }
         stubPos[si] = ec.cb.pos()
-        emitSingleDeoptStub(g, ctx, mut &ec, &g.snaps[si], DEOPT_REASON_L2)
+        emitCompactDeoptStub(g, mut &ec, &g.snaps[si], DEOPT_REASON_L2, mut &trampPatches)
     }
 
     for si in 0..nSnaps {
         if !needSoftStub[si] { continue }
         softStubPos[si] = ec.cb.pos()
-        emitSingleDeoptStub(g, ctx, mut &ec, &g.snaps[si], DEOPT_REASON_L2_SOFT)
+        emitCompactDeoptStub(g, mut &ec, &g.snaps[si], DEOPT_REASON_L2_SOFT, mut &trampPatches)
+    }
+
+    if len(trampPatches) > 0 {
+        let trampPos = emitSharedDeoptTrampoline(ctx, mut &ec)
+        for ti in 0..len(trampPatches) {
+            ec.cb.patchRel32(trampPatches[ti], trampPos)
+        }
     }
 
     for i in 0..len(ec.deoptPatches) {
@@ -17903,71 +17837,6 @@ fn emitAllDeoptStubs(g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx) {
     for i in 0..len(ec.coldSoftDeoptPatches) {
         let tgt = softStubPos[ec.coldSoftDeoptSnapIds[i]]
         ec.cb.patchRel32(ec.coldSoftDeoptPatches[i], tgt)
-    }
-}
-
-// Materialize and box SSA node `nid` into `dstReg` inside a cold deopt stub (RSP shifted by +128, GPR dump at [RSP + r*8]!).
-fn emitDeoptMaterialize(g: &L2Graph, cb: mut &x64_v3.Buf, gcSpillBase: int, nid: int, dstReg: int) {
-    let nd = g.nodes[nid]
-    let rep = nd.rep
-    if rep == REP_F64 {
-        if nd.physReg >= i32(0) {
-            let xr = int(nd.physReg)
-            cb.ucomisd(xr, xr)
-            let pNan = cb.jccRel32(x64_v3.CC_P)
-            cb.movqR64Xmm(dstReg, xr)
-            let pOk = cb.jmpRel32()
-            cb.patchRel32(pNan, cb.pos())
-            cb.movImm64(dstReg, js_val.JS_NAN)
-            cb.patchRel32(pOk, cb.pos())
-        } else if nd.spillSlot >= i32(0) {
-            cb.movsdLoadMem(0, x64_v3.RSP, 128 + int(nd.spillSlot) * 8)
-            cb.ucomisd(0, 0)
-            let pNan = cb.jccRel32(x64_v3.CC_P)
-            cb.movqR64Xmm(dstReg, 0)
-            let pOk = cb.jmpRel32()
-            cb.patchRel32(pNan, cb.pos())
-            cb.movImm64(dstReg, js_val.JS_NAN)
-            cb.patchRel32(pOk, cb.pos())
-        } else if nd.op == L2_CONST_F64 {
-            cb.movImm64(dstReg, nd.imm64)
-        } else {
-            cb.movImm64(dstReg, js_val.JS_UNDEF)
-        }
-        return
-    }
-    // Load raw value into dstReg
-    if nd.physReg >= i32(0) {
-        cb.movLoad64(dstReg, x64_v3.RSP, int(nd.physReg) * 8)
-    } else if nd.spillSlot >= i32(0) {
-        cb.movLoad64(dstReg, x64_v3.RSP, 128 + int(nd.spillSlot) * 8)
-    } else if nd.spillSlot <= i32(-10000) {
-        let paramSlot = -(int(nd.spillSlot) + 10000)
-        cb.movLoad64(dstReg, x64_v3.RBX, paramSlot * 8)
-    } else if nd.spillSlot <= i32(-2) {
-        let gcSlot = -(int(nd.spillSlot) + 2)
-        cb.movLoad64(dstReg, x64_v3.RBX, (gcSpillBase + gcSlot) * 8)
-    } else if nd.op == L2_CONST_I32 || nd.op == L2_CONST_BOOL {
-        cb.movImm32(dstReg, int(nd.a))
-    } else if nd.op == L2_CONST_VAL {
-        cb.movImm64(dstReg, nd.imm64)
-        return
-    } else {
-        cb.movImm64(dstReg, js_val.JS_UNDEF)
-        return
-    }
-    // Box according to rep
-    if rep == REP_I32 {
-        cb.mov32RR(dstReg, dstReg)
-        cb.orRR(dstReg, x64_v3.R15)
-    } else if rep == REP_BOOL {
-        cb.mov32RR(dstReg, dstReg)
-        cb.movImm64(x64_v3.R11, js_val.JS_FALSE)
-        cb.orRR(dstReg, x64_v3.R11)
-    } else if rep == REP_PTR {
-        cb.mov32RR(dstReg, dstReg)
-        cb.movImm64(x64_v3.R11, js_val.TAG_OBJ)
-        cb.orRR(dstReg, x64_v3.R11)
     }
 }
 
@@ -22415,10 +22284,32 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
         ec.cb.callReg(x64_v3.R11)
         ec.cb.test32RR(x64_v3.R10, x64_v3.R10)
         let pGrowStBail = ec.cb.jccRel32(x64_v3.CC_NE)
+        let pGrowStOk = ec.cb.pos()
         ec.cb.pop(x64_v3.R9); ec.cb.pop(x64_v3.R9); ec.cb.pop(x64_v3.R8)
         ec.cb.pop(x64_v3.RDX); ec.cb.pop(x64_v3.RCX); ec.cb.pop(x64_v3.RAX)
         append(mut &ec.hotLinks, L2HotLink{coldPatchAt: ec.cb.jmpRel32(), hotTarget: afterStArr})
         ec.cb.patchRel32(pGrowStBail, ec.cb.pos())
+        if ctx.immixFastRefillAddr != 0 {
+            ec.cb.cmp32Imm(x64_v3.R10, 1)
+            let pNotHoleFull = ec.cb.jccRel32(x64_v3.CC_BE)
+            ec.cb.mov32RR(x64_v3.R11, x64_v3.R10)
+            ec.cb.movImm64(x64_v3.R10, js_val.intBitsToU64(ctx.immixFastRefillAddr))
+            ec.cb.callReg(x64_v3.R10)
+            ec.cb.test32RR(x64_v3.R10, x64_v3.R10)
+            let pRefillFail = ec.cb.jccRel32(x64_v3.CC_E)
+            // Restore ptr (RDX), idx (R9 from XMM0), val (RAX preserved by fastRefill & stElemFast) and retry once!
+            ec.cb.mov32RR(x64_v3.RDX, x64_v3.RDX)
+            ec.cb.movImm64(x64_v3.R11, js_val.TAG_OBJ)
+            ec.cb.orRR(x64_v3.RDX, x64_v3.R11)
+            ec.cb.movqR64Xmm(x64_v3.R9, 0)
+            ec.cb.orRR(x64_v3.R9, x64_v3.R15)
+            ec.cb.movImm64(x64_v3.R11, js_val.intBitsToU64(ctx.stElemFastIntAddr))
+            ec.cb.callReg(x64_v3.R11)
+            ec.cb.test32RR(x64_v3.R10, x64_v3.R10)
+            ec.cb.patchRel32(ec.cb.jccRel32(x64_v3.CC_E), pGrowStOk)
+            ec.cb.patchRel32(pNotHoleFull, ec.cb.pos())
+            ec.cb.patchRel32(pRefillFail, ec.cb.pos())
+        }
         ec.cb.pop(x64_v3.R9); ec.cb.pop(x64_v3.R9); ec.cb.pop(x64_v3.R8)
         ec.cb.pop(x64_v3.RDX); ec.cb.pop(x64_v3.RCX); ec.cb.pop(x64_v3.RAX)
         ec.rspDelta -= 48
@@ -27962,14 +27853,17 @@ pub fn compileL2(vm: &js_vm.Vm, ctx: &L2JitCtx, fnId: int): L2CompileResult {
         fnId: fnId, frameBytes: frameBytes, rspDelta: 0, usedCalleeMask: mask,
         gcSpillBase: g.gcSpillBase, callWinBase: g.callWinBase, coldSaveBase: g.numNativeSpills,
         hb: x64_v3.newBuf(len(g.nodes) * 16 + 128),
-        cb: x64_v3.newBuf(len(g.snaps) * 48 + 128),
+        cb: x64_v3.newBuf(len(g.snaps) * 16 + 256),
         coldLinks: withCapacity(32), hotLinks: withCapacity(16), directCalls: [], switchPatches: [],
         deoptPatches: withCapacity(32), deoptSnapIds: withCapacity(32),
         softDeoptPatches: [], softDeoptSnapIds: [],
         coldDeoptPatches: [], coldDeoptSnapIds: [],
         coldSoftDeoptPatches: [], coldSoftDeoptSnapIds: [], excRetPatches: [],
         osrPcs: [], osrOffs: [], regEntryOff: -1,
-        nestedChainBase: ctx.nestedChainBase, nestedChains: []
+        nestedChainBase: ctx.nestedChainBase, nestedChains: [],
+        deoptDescBase: ctx.deoptDescBase, deoptWordBase: ctx.deoptWordBase,
+        deoptConstBase: ctx.deoptConstBase, deoptVobjBase: ctx.deoptVobjBase,
+        deoptDescs: [], deoptWords: [], deoptConsts: [], deoptVobjs: []
     }
 
     // 1. Dual-Entry (Entry 0: boxedEntry [RBX+k*8] -> Entry 1: regEntry {R8,RDX,RCX,R9,RAX}) + Minimal L2 Prologue
@@ -28504,9 +28398,9 @@ pub fn compileL2(vm: &js_vm.Vm, ctx: &L2JitCtx, fnId: int): L2CompileResult {
                 }
                 ec.hb.cmp32Imm(x64_v3.R10, span)
                 let pDef = ec.hb.jccRel32(x64_v3.CC_AE)
-                let imm64At = ec.hb.pos() + 2
-                ec.hb.movImm64(x64_v3.R11, u64(0))
-                ec.hb.movLoad64Sib(x64_v3.R11, x64_v3.R11, x64_v3.R10, 8, 0)
+                let dispAt = ec.hb.leaRipRel32(x64_v3.R11)
+                ec.hb.movsxdLoad32Sib(x64_v3.R10, x64_v3.R11, x64_v3.R10, 4, 0)
+                ec.hb.addRR(x64_v3.R11, x64_v3.R10)
                 ec.hb.jmpReg(x64_v3.R11)
                 let defHotPos = ec.hb.pos()
                 ec.hb.patchRel32(pDef, defHotPos)
@@ -28535,11 +28429,11 @@ pub fn compileL2(vm: &js_vm.Vm, ctx: &L2JitCtx, fnId: int): L2CompileResult {
                     ec.cb.patchRel32(pDef3, defAt)
                     append(mut &ec.hotLinks, L2HotLink{coldPatchAt: ec.cb.jmpRel32(), hotTarget: defHotPos})
                 }
-                ec.cb.align(8, byte(0xCC))
+                if span >= 16 { ec.cb.align(64, byte(0xCC)) } else { ec.cb.align(4, byte(0xCC)) }
                 let coldTableOff = ec.cb.pos()
-                for _k in 0..span { ec.cb.u64(u64(0)) }
+                for _k in 0..span { ec.cb.i32(0) }
                 append(mut &swEmits, SwEmitInfo{
-                    imm64PatchAt: imm64At, coldTableOff: coldTableOff,
+                    imm64PatchAt: dispAt, coldTableOff: coldTableOff,
                     fromBlk: b, defBlk: defBlk, defHotPos: defHotPos, targets: sw.targets.clone()
                 })
             }
@@ -28626,6 +28520,10 @@ pub fn compileL2(vm: &js_vm.Vm, ctx: &L2JitCtx, fnId: int): L2CompileResult {
         osrOffs: replace(mut &ec.osrOffs, []),
         loopCount: loopCount,
         regEntryOff: ec.regEntryOff,
-        nestedChains: replace(mut &ec.nestedChains, [])
+        nestedChains: replace(mut &ec.nestedChains, []),
+        deoptDescs: replace(mut &ec.deoptDescs, []),
+        deoptWords: replace(mut &ec.deoptWords, []),
+        deoptConsts: replace(mut &ec.deoptConsts, []),
+        deoptVobjs: replace(mut &ec.deoptVobjs, [])
     }
 }
