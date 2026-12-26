@@ -5,6 +5,7 @@ import "./extzone"
 import "./meshring"
 import "./ring"
 import "./txq"
+import "./pace"
 import "./wlm"
 import "./virtio_net"
 import "./acpi"
@@ -740,8 +741,7 @@ pub type SockExt = extern value record {
     pub rxBufSize: u32
     pub txBufSize: u32
     pub highRxt: u32
-    pub pacingRateBps: u64
-    pub nextPaceTick: u64
+    pub spare: [2]u64              // keeps the layout for a live upgrade
     pub dsackLeft: u32
     pub dsackRight: u32
     pub pendingFinSeq: u32
@@ -796,8 +796,7 @@ pub fn emptySockExt(): SockExt {
         rxBufSize: 0,
         txBufSize: 0,
         highRxt: 0,
-        pacingRateBps: 0,
-        nextPaceTick: 0,
+        spare: [0; 2],
         dsackLeft: 0,
         dsackRight: 0,
         pendingFinSeq: 0,
@@ -2118,6 +2117,18 @@ pub fn (net: &CoreNet) getSockNetNs(sIdx: int): u32 {
     return sl[sIdx & 127].netNs
 }
 
+// The two things of a socket's record that pacing asks for each frame: the sender's
+// service slot, and above it whether it speaks LexWire. Without copying the record.
+fn (net: &CoreNet) paceShape(sIdx: int): u32 {
+    if net.sockLwPhys == 0 || sIdx < 0 || sIdx >= net.sockLoopEnd() { return u32(0) }
+    let ch = sIdx >> 7
+    if ch >= 512 { return u32(0) }
+    let dir = arch.virtSliceMut[u64](net.hhdmBase + net.sockLwPhys, 512)
+    if dir[ch] == 0 { return u32(0) }
+    let sl = arch.virtSliceMut[SockLw](net.hhdmBase + dir[ch], SOCK_LW_PER_CHUNK)
+    return u32(sl[sIdx & 127].ownerSvcSlot) | (u32(sl[sIdx & 127].lwEnabled) << 16)
+}
+
 pub fn (net: mut &CoreNet) setSockLw(pool: mut &pmm.FramePool, pm: arch.PhysMapper, sIdx: int, lw: SockLw): bool {
     if sIdx < 0 || sIdx >= net.sockLoopEnd() { return false }
     let ch = sIdx >> 7
@@ -2246,6 +2257,8 @@ pub fn (net: mut &CoreNet) setSendTag(pool: mut &pmm.FramePool, pm: arch.PhysMap
 fn (net: mut &CoreNet) inheritSendTag(pool: mut &pmm.FramePool, pm: arch.PhysMapper, listenIdx: int, childIdx: int) {
     let lw = net.getSockLw(pm, listenIdx)
     if lw.sendClass != 0 { net.setSendTag(pool, pm, childIdx, lw.sendTeam, lw.sendClass - byte(1)) }
+    // What it sends counts against its service's cap.
+    if lw.ownerSvcSlot != 0 { let _ = net.setSockNsAndSlot(pool, pm, childIdx, lw.netNs, lw.ownerSvcSlot) }
 }
 
 pub fn (net: &CoreNet) setSockPolicy(pm: arch.PhysMapper, sIdx: int, kind: byte, word: u16) {
@@ -3562,8 +3575,10 @@ fn (net: mut &CoreNet) initTxq(pool: mut &pmm.FramePool, pm: arch.PhysMapper) {
 
 fn (net: mut &CoreNet) makeTxq(pool: mut &pmm.FramePool, pm: arch.PhysMapper) {
     if net.txqPhys != 0 && !net.hasTxq(pm) {
-        // Left by the kernel before a live upgrade, which had another layout.
-        pool.freeOrder(pm, net.txqPhys, 2)
+        // Left by the kernel before a live upgrade, which had another layout: four bitmaps,
+        // or a State ("TXQ" and its version).
+        let isState = (pm.sliceMut[u64](net.txqPhys, 1)[0] >> 40) == u64(0x545851)
+        pool.freeOrder(pm, net.txqPhys, if isState { txq.ORDER } else { 2 })
         net.txqPhys = 0
     }
     if net.txqPhys != 0 { return }
@@ -3576,12 +3591,12 @@ fn (net: mut &CoreNet) makeTxq(pool: mut &pmm.FramePool, pm: arch.PhysMapper) {
 }
 
 // A socket's slot is about to be free: its next owner must wait in no queue. The state
-// stays once it holds what the grants say.
+// stays once it holds what the grants or the pacing settings say.
 fn (net: mut &CoreNet) txForget(pool: mut &pmm.FramePool, pm: arch.PhysMapper, sockIdx: int) {
     if !net.hasTxq(pm) { return }
     let st = pm.sliceMut[txq.State](net.txqPhys, 1)
     st[0].unlink(sockIdx)
-    if net.activeCount == 0 && st[0].cfgN == 0 {
+    if net.activeCount == 0 && st[0].cfgN == 0 && !st[0].paced {
         pool.freeOrder(pm, net.txqPhys, txq.ORDER)
         net.txqPhys = 0
     }
@@ -3598,6 +3613,59 @@ pub fn (net: mut &CoreNet) setTeamShares(pool: mut &pmm.FramePool, pm: arch.Phys
     if net.txqPhys == 0 { return false }
     pm.sliceMut[txq.State](net.txqPhys, 1)[0].setTeams(cfg)
     return true
+}
+
+// Timed pacing: the node's link speed, 0 for none, and the caps of its services
+// (kernel/pace.lxl). Each replaces what was before.
+pub fn (net: mut &CoreNet) setLinkSpeed(pool: mut &pmm.FramePool, pm: arch.PhysMapper, mbit: u32, tscPerMs: u64, burstUs: u64): bool {
+    if mbit == 0 && !net.hasTxq(pm) { return true }
+    net.makeTxq(pool, pm)
+    if net.txqPhys == 0 { return false }
+    let st = pm.sliceMut[txq.State](net.txqPhys, 1)
+    st[0].settle(net.tick)
+    st[0].pace.setLink(mbit, tscPerMs, burstUs, pace.cycles())
+    net.paceChanged(pm)
+    return true
+}
+
+pub fn (net: mut &CoreNet) setServiceCaps(pool: mut &pmm.FramePool, pm: arch.PhysMapper, rows: &[pace.CapRow], tscPerMs: u64, burstUs: u64): bool {
+    if len(rows) == 0 && !net.hasTxq(pm) { return true }
+    net.makeTxq(pool, pm)
+    if net.txqPhys == 0 { return false }
+    let st = pm.sliceMut[txq.State](net.txqPhys, 1)
+    // Nothing waits for one of the old caps any more.
+    for k in 0..pace.CAPS {
+        while st[0].capQ[k] != 0 {
+            let sock = st[0].capPop(k)
+            let _ = net.toTeamQueue(pm, sock)
+        }
+    }
+    st[0].forgetGiven()
+    st[0].pace.setCaps(rows, tscPerMs, burstUs, pace.cycles())
+    net.paceChanged(pm)
+    return true
+}
+
+// What waited for the settings before goes now, or waits for these: the next look at
+// the queues, which the timer is set for, decides. Nothing is sent from here, which is
+// deep in the kernel's stack.
+fn (net: mut &CoreNet) paceChanged(pm: arch.PhysMapper) {
+    let st = pm.sliceMut[txq.State](net.txqPhys, 1)
+    st[0].paced = st[0].pace.on()
+    st[0].setJoint(st[0].pace.linkMbit != 0)
+    st[0].pace.due = if st[0].paced { pace.cycles() } else { u64(0) }
+}
+
+pub fn (net: &CoreNet) paced(pm: arch.PhysMapper): bool {
+    return net.hasTxq(pm) && pm.sliceMut[txq.State](net.txqPhys, 1)[0].paced
+}
+
+// When core 0 is next to look at what waits for time, as a TSC value; 0: nothing does.
+pub fn (net: &CoreNet) paceDue(pm: arch.PhysMapper): u64 {
+    if !net.paced(pm) { return 0 }
+    let st = pm.sliceMut[txq.State](net.txqPhys, 1)
+    if st[0].queued[0] == 0 && st[0].queued[1] == 0 && st[0].capWaiting == 0 { return 0 }
+    return st[0].pace.due
 }
 
 // Where the next frame goes in the card's ring, or in the bridge's.
@@ -3639,6 +3707,7 @@ fn (net: mut &CoreNet) txAdmit(pm: arch.PhysMapper, sockIdx: int): bool {
     let st = pm.sliceMut[txq.State](net.txqPhys, 1)
     let r = if sealed { 1 } else { 0 }
     let turn = st[0].serving && int(st[0].turnSock) == sockIdx
+    if st[0].paced && !net.paceAdmit(pm, sockIdx, tag.team, tag.cls, r, turn) { return false }
     var urgent = false
     // The team's slot is looked up only where it is needed: most frames are not urgent.
     if tag.cls <= 1 {
@@ -3652,13 +3721,19 @@ fn (net: mut &CoreNet) txAdmit(pm: arch.PhysMapper, sockIdx: int): bool {
         // A turn by the allowance ends with the allowance, not with the turn's bytes.
         go = st[0].turnLeft > 0 && (urgent || !st[0].turnUrgent) && net.txRoom(pm, st[0].turnUrgent, sealed)
     } else if urgent {
-        go = st[0].urgentFlow(r, net.tick) < 0 && net.txRoom(pm, true, sealed)
+        go = st[0].urgentFlow(r, net.tick) < 0 && (!st[0].joint || st[0].urgentFlow(1 - r, net.tick) < 0) &&
+             net.txRoom(pm, true, sealed)
     } else {
-        go = st[0].queued[r] == 0 && net.txRoom(pm, false, sealed)
+        go = st[0].waiting(r) == 0 && net.txRoom(pm, false, sealed)
     }
     if !go {
         let t = st[0].slotOf(tag.team, net.tick)
         st[0].push(t, r, tag.cls, sockIdx, turn && st[0].turnLeft == txq.QUANTUM)
+        // With one order it may wait behind a socket of the other ring while its own has
+        // room: nothing then tells core 0 to look again.
+        if st[0].joint && st[0].queued[1 - r] != 0 && net.txRoom(pm, false, sealed) {
+            st[0].pace.wakeAt(pace.cycles())
+        }
         return false
     }
     if urgent {
@@ -3671,6 +3746,69 @@ fn (net: mut &CoreNet) txAdmit(pm: arch.PhysMapper, sockIdx: int): bool {
     st[0].admSock = sockIdx + 1
     st[0].admWho = int(tag.team) * 4 + tag.cls
     return true
+}
+
+// Do the link speed and the socket's cap let data go now? If not, the socket is noted:
+// for its cap in the cap's queue, so that it holds up nobody, for the link in its team's.
+fn (net: mut &CoreNet) paceAdmit(pm: arch.PhysMapper, sockIdx: int, team: u16, cls: int, r: int, turn: bool): bool {
+    let st = pm.sliceMut[txq.State](net.txqPhys, 1)
+    let now = pace.cycles()
+    let front = turn && st[0].turnLeft == txq.QUANTUM
+    let k = st[0].pace.capIndex(u16(net.paceShape(sockIdx) & 0xffff))
+    if k >= 0 && !(turn && st[0].turnGiven > 0) {      // what it was given is counted
+        // Behind those that wait already, unless this is its turn.
+        if !st[0].pace.caps[k].clock.mayGo(now) || (st[0].capQ[k] != u16(0) && !turn) {
+            st[0].capPush(k, sockIdx, front)
+            let at = st[0].pace.caps[k].clock.nextAt(now)
+            st[0].pace.wakeAt(if at == 0 { now } else { at })
+            return false
+        }
+    }
+    if !st[0].pace.link.mayGo(now) {
+        let t = st[0].slotOf(team, net.tick)
+        st[0].push(t, r, cls, sockIdx, front)
+        st[0].pace.wakeAt(st[0].pace.link.nextAt(now))
+        return false
+    }
+    return true
+}
+
+// Counts a frame against the link speed and the sender's cap, as what goes on the wire:
+// Ethernet's 24 bytes a frame, and what sealing adds.
+fn (net: &CoreNet) paceCharge(pm: arch.PhysMapper, sockIdx: int, bytes: int, sealed: bool, held: bool) {
+    let shape = net.paceShape(sockIdx)
+    let each = if !sealed { 24 } else if (shape >> 16) != 0 { 80 - 24 } else { 80 }
+    let wire = u64(bytes + each * ((bytes + 1513) / 1514))
+    let st = pm.sliceMut[txq.State](net.txqPhys, 1)
+    let now = pace.cycles()
+    st[0].pace.link.charge(wire, now, held)
+    let k = st[0].pace.capIndex(u16(shape & 0xffff))
+    if k < 0 { return }
+    var rest = wire
+    if st[0].serving && int(st[0].turnSock) == sockIdx && st[0].turnGiven > 0 {
+        let had = u64(st[0].turnGiven)
+        let used = if had < wire { had } else { wire }
+        st[0].turnGiven = int(had - used)
+        rest = wire - used
+    }
+    if rest != 0 { st[0].pace.caps[k].clock.charge(rest, now, held) }
+}
+
+// A datagram cannot wait for its time: ahead of the link or the cap it is refused.
+fn (net: mut &CoreNet) paceDgram(pm: arch.PhysMapper, sockIdx: int): bool {
+    let st = pm.sliceMut[txq.State](net.txqPhys, 1)
+    let now = pace.cycles()
+    if !st[0].pace.link.dgramMayGo(now, st[0].queued[0] != 0 || st[0].queued[1] != 0) { return false }
+    let k = st[0].pace.capIndex(u16(net.paceShape(sockIdx) & 0xffff))
+    return k < 0 || st[0].pace.caps[k].clock.dgramMayGo(now, st[0].capQ[k] != u16(0))
+}
+
+// A datagram has gone: what datagrams were given while connections waited is that much less.
+fn (net: mut &CoreNet) paceDgramGone(pm: arch.PhysMapper, sockIdx: int, bytes: int) {
+    let st = pm.sliceMut[txq.State](net.txqPhys, 1)
+    st[0].pace.link.spend(u64(bytes))
+    let k = st[0].pace.capIndex(u16(net.paceShape(sockIdx) & 0xffff))
+    if k >= 0 { st[0].pace.caps[k].clock.spend(u64(bytes)) }
 }
 
 // Team and class of a socket's sender, as team * 4 + class.
@@ -3686,9 +3824,11 @@ fn (net: mut &CoreNet) txCharge(pm: arch.PhysMapper, sockIdx: int, bytes: int, s
     let st = pm.sliceMut[txq.State](net.txqPhys, 1)
     // Admission has just looked up whose the socket's data is.
     var who = st[0].admWho
-    if st[0].admSock != sockIdx + 1 { who = net.sendWho(pm, sockIdx) }
+    let held = st[0].admSock == sockIdx + 1
+    if !held { who = net.sendWho(pm, sockIdx) }
     st[0].admSock = 0
     st[0].owe(u16(who >> 2), if sealed { 1 } else { 0 }, who & 3, u64(bytes), net.tick)
+    if st[0].paced { net.paceCharge(pm, sockIdx, bytes, sealed, held) }
     if st[0].serving && int(st[0].turnSock) == sockIdx { st[0].turnLeft -= bytes }
 }
 
@@ -3704,12 +3844,19 @@ fn (net: mut &CoreNet) txDgramAdmit(pm: arch.PhysMapper, sockIdx: int, sealed: b
     let st = pm.sliceMut[txq.State](net.txqPhys, 1)
     let t = st[0].slotOf(tag.team, net.tick)
     st[0].settle(net.tick)
+    if st[0].paced && !net.paceDgram(pm, sockIdx) { return false }
     return st[0].dgramMayGo(t, if sealed { 1 } else { 0 }, tag.cls, net.tick)
 }
 
 // What became of a datagram of `bytes` on the wire: sent, or no room (-EIO).
 fn (net: mut &CoreNet) txDgramDone(pm: arch.PhysMapper, sockIdx: int, sealed: bool, rc: i32, bytes: int) {
     if rc >= 0 {
+        if net.paced(pm) {              // a datagram could have been held: admitted, to pacing
+            let st = pm.sliceMut[txq.State](net.txqPhys, 1)
+            st[0].admWho = net.sendWho(pm, sockIdx)
+            st[0].admSock = sockIdx + 1
+            net.paceDgramGone(pm, sockIdx, bytes)
+        }
         net.txCharge(pm, sockIdx, bytes, sealed)
     } else if rc == -5 && net.hasTxq(pm) {
         let tag = sendTagOf(&net.getSockLw(pm, sockIdx))
@@ -3723,9 +3870,80 @@ fn (net: mut &CoreNet) txDgramDone(pm: arch.PhysMapper, sockIdx: int, sealed: bo
 pub fn (net: mut &CoreNet) flushHeld(pm: arch.PhysMapper) {
     if !net.hasTxq(pm) { return }
     let st = pm.sliceMut[txq.State](net.txqPhys, 1)
+    if st[0].paced { net.flushPaced(pm); return }
     if st[0].queued[0] == 0 && st[0].queued[1] == 0 { return }
     net.flushRing(pm, 0)
     net.flushRing(pm, 1)
+}
+
+// With a link speed or a cap: a socket whose cap allows it goes on to its team's queue,
+// one for each cap at a time, and the queues are served. What then waits for a time has
+// it noted, for the timer.
+fn (net: mut &CoreNet) flushPaced(pm: arch.PhysMapper) {
+    let st = pm.sliceMut[txq.State](net.txqPhys, 1)
+    var now: u64 = 0
+    while true {
+        now = pace.cycles()
+        let released = net.releaseCaps(pm, now)
+        if st[0].joint {
+            net.flushJoint(pm)
+        } else {
+            net.flushRing(pm, 0)
+            net.flushRing(pm, 1)
+        }
+        if !released { break }
+    }
+    net.paceDeadline(pm, now)           // the time the last look at the caps was taken
+}
+
+fn (net: mut &CoreNet) releaseCaps(pm: arch.PhysMapper, now: u64): bool {
+    let st = pm.sliceMut[txq.State](net.txqPhys, 1)
+    if st[0].capWaiting == 0 { return false }
+    var any = false
+    for k in 0..int(st[0].pace.capN) {
+        if st[0].capQ[k] == u16(0) || !st[0].pace.caps[k].clock.mayGo(now) { continue }
+        let sock = st[0].capPop(k)
+        any = true
+        let flow = net.toTeamQueue(pm, sock)
+        if flow < 0 { continue }
+        // The cap's bytes are counted now, so that what the socket waits for in its
+        // team's queue is not lost to the service. It has a whole turn's where others
+        // wait before it, as they have; else a chunk, so that a cap does not come in
+        // lumps where nothing else waits.
+        let whole = st[0].teams[flow >> 3].flows[flow & 7].n > 1
+        let bytes = if whole { u64(txq.QUANTUM) } else { u64(st[0].pace.caps[k].chunk) }
+        st[0].pace.caps[k].clock.charge(bytes, now, true)
+        st[0].pace.caps[k].clock.grant(bytes)
+        st[0].give(sock, whole)
+    }
+    return any
+}
+
+// A socket that has waited for its cap now waits for room, like any other. Returns the
+// flow it went to, or -1.
+fn (net: mut &CoreNet) toTeamQueue(pm: arch.PhysMapper, sock: int): int {
+    if sock < 0 || sock >= net.sockLoopEnd() { return -1 }
+    let tag = sendTagOf(&net.getSockLw(pm, sock))
+    let st = pm.sliceMut[txq.State](net.txqPhys, 1)
+    let t = st[0].slotOf(tag.team, net.tick)
+    st[0].push(t, if net.isSealedPeer(sock) { 1 } else { 0 }, tag.cls, sock, false)
+    return st[0].waitsIn(sock)
+}
+
+// The next time that something which waits for time may go. A queue that waits for room
+// needs none.
+fn (net: &CoreNet) paceDeadline(pm: arch.PhysMapper, now: u64) {
+    let st = pm.sliceMut[txq.State](net.txqPhys, 1)
+    let linkAt = st[0].pace.link.nextAt(now)
+    var due: u64 = 0
+    if st[0].queued[0] != 0 || st[0].queued[1] != 0 { due = linkAt }
+    for k in 0..int(st[0].pace.capN) {
+        if st[0].capQ[k] == u16(0) { continue }
+        var at = st[0].pace.caps[k].clock.nextAt(now)
+        if at == 0 { at = now }
+        if due == 0 || at < due { due = at }
+    }
+    st[0].pace.due = due
 }
 
 // Urgent data within its team's allowance first, then by share; one socket at a time,
@@ -3738,30 +3956,95 @@ fn (net: mut &CoreNet) flushRing(pm: arch.PhysMapper, r: int) {
         let urgent = flow >= 0
         if !urgent { flow = st[0].fairFlow(r, net.tick) }
         if flow < 0 || !net.txRoom(pm, urgent, r == 1) { return }
-        let s = st[0].take(flow, urgent)
+        let s = net.serveTurn(pm, flow, urgent)
         if s < 0 { return }
-        if s >= net.sockLoopEnd() { continue }
-        // The persist timer armed while it waited is not the age of what is sent now.
-        var idle = false
-        if true {
-            let so = net.sockPtrRo(s)
-            idle = so[0].sndNxt == so[0].sndUna && so[0].peerWnd != 0 && so[0].sockKind == SOCK_KIND_TCP
-        }
-        if idle { net.sockPtr(s)[0].txTimerActive = false }
-        st[0].turnSock = u16(s)
-        st[0].turnLeft = txq.QUANTUM
-        st[0].turnUrgent = urgent
-        st[0].serving = true
-        net.txDrain(pm, s)
-        st[0].serving = false
         if st[0].waitsIn(s) >= 0 && st[0].turnLeft == txq.QUANTUM { return }   // no room
     }
+}
+
+// The same over both rings, which with a link speed are one order.
+fn (net: mut &CoreNet) flushJoint(pm: arch.PhysMapper) {
+    let st = pm.sliceMut[txq.State](net.txqPhys, 1)
+    while st[0].queued[0] != 0 || st[0].queued[1] != 0 {
+        if !st[0].pace.link.mayGo(pace.cycles()) { return }
+        if st[0].contested(0) { st[0].settle(net.tick) }
+        var flow = net.pickJoint(pm, true)
+        let urgent = flow >= 0
+        if !urgent { flow = net.pickJoint(pm, false) }
+        if flow < 0 { return }
+        let s = net.serveTurn(pm, flow, urgent)
+        if s < 0 { return }
+        if st[0].waitsIn(s) >= 0 && st[0].turnLeft == txq.QUANTUM { return }
+    }
+}
+
+// Of the two rings' next flows, the one that goes first, among those whose ring has room.
+fn (net: mut &CoreNet) pickJoint(pm: arch.PhysMapper, urgent: bool): int {
+    let st = pm.sliceMut[txq.State](net.txqPhys, 1)
+    var best = -1
+    for r in 0..2 {
+        if st[0].queued[r] == 0 { continue }
+        let flow = if urgent { st[0].urgentFlow(r, net.tick) } else { st[0].fairFlow(r, net.tick) }
+        if flow < 0 || !net.txRoom(pm, urgent, r == 1) { continue }
+        if best < 0 || st[0].goesBefore(flow, best, net.tick) { best = flow }
+    }
+    return best
+}
+
+// The next socket of a flow sends for its turn. Returns it, or -1 if there was none.
+fn (net: mut &CoreNet) serveTurn(pm: arch.PhysMapper, flow: int, urgent: bool): int {
+    let st = pm.sliceMut[txq.State](net.txqPhys, 1)
+    let s = st[0].take(flow, urgent)
+    if s < 0 || s >= net.sockLoopEnd() { return s }
+    // The persist timer armed while it waited is not the age of what is sent now.
+    var idle = false
+    if true {
+        let so = net.sockPtrRo(s)
+        idle = so[0].sndNxt == so[0].sndUna && so[0].peerWnd != 0 && so[0].sockKind == SOCK_KIND_TCP
+    }
+    if idle { net.sockPtr(s)[0].txTimerActive = false }
+    st[0].turnSock = u16(s)
+    st[0].turnLeft = txq.QUANTUM
+    st[0].turnUrgent = urgent
+    st[0].serving = true
+    if st[0].paced { net.beginGiven(pm, s) }
+    net.txDrain(pm, s)
+    st[0].serving = false
+    if st[0].paced { net.endTurn(pm, s) }
+    return s
+}
+
+fn (net: mut &CoreNet) beginGiven(pm: arch.PhysMapper, sock: int) {
+    let st = pm.sliceMut[txq.State](net.txqPhys, 1)
+    let what = st[0].takeGiven(sock)
+    st[0].turnGiven = 0
+    if what == 0 { return }
+    let k = st[0].pace.capIndex(u16(net.paceShape(sock) & 0xffff))
+    if k < 0 { return }
+    st[0].turnCap = k
+    st[0].turnGiven = if what == 2 { txq.QUANTUM } else { int(st[0].pace.caps[k].chunk) }
+}
+
+// The turn is over: the cap has back what was not used, and datagrams may have as much as
+// the turn sent.
+fn (net: mut &CoreNet) endTurn(pm: arch.PhysMapper, sock: int) {
+    let st = pm.sliceMut[txq.State](net.txqPhys, 1)
+    if st[0].turnGiven > 0 {
+        st[0].pace.caps[st[0].turnCap].clock.refund(u64(st[0].turnGiven), pace.cycles())
+        st[0].turnGiven = 0
+    }
+    st[0].pace.link.grant(u64(txq.QUANTUM - st[0].turnLeft))
 }
 
 // For the idle loop: the card signals no room, so it has to be looked at.
 pub fn (net: mut &CoreNet) heldCanGo(pm: arch.PhysMapper): bool {
     if !net.dev.ready || net.bridge.active || !net.hasTxq(pm) { return false }
     let st = pm.sliceMut[txq.State](net.txqPhys, 1)
+    if st[0].paced {
+        let now = pace.cycles()
+        if net.paceDue(pm) != 0 && now >= st[0].pace.due { return true }
+        if !st[0].pace.link.mayGo(now) { return false }
+    }
     for r in 0..2 {
         if st[0].queued[r] == 0 { continue }
         if net.txRoom(pm, st[0].urgentFlow(r, net.tick) >= 0, r == 1) { return true }

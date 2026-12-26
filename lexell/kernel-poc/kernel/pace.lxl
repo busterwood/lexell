@@ -1,0 +1,177 @@
+// kernel/pace.lxl -- timed pacing (docs/LEXNET_PLAN.md, section 10, step 3): when the next
+// frame may go, for a node with a stated link speed and for a service with a cap. Time is
+// the TSC. The queues of what waits are in kernel/txq.lxl.
+//
+// A clock holds the departure: when what has been counted has left at the clock's speed.
+// Data may go while that is no further ahead of now than a small burst. Frames that are
+// never held (acknowledgements, SYNs, FINs, retransmissions) move it too, but only so
+// far. A second departure counts data alone, at GUARD times its time: data may go on
+// whichever of the two is not ahead, so those frames cannot take more than the rest.
+//
+// A datagram cannot wait, and finds the clock ahead whenever connections wait for it, as
+// they are served the moment it is not. While they do, their turns give datagrams as many
+// bytes, which may then go a little further ahead.
+
+// The TSC, read by the rdtsc instruction: arch.rdtsc reads the MSR, which traps to a
+// hypervisor.
+import "arch"
+pub fn cycles(): u64 { return arch.tscNow() }
+
+pub const CAPS: int = 128             // services of a node with a cap
+pub const SVC_SLOTS: int = 1024       // service slots, see net.SockLw.ownerSvcSlot
+pub const MAX_MBIT: u32 = 1_000_000
+pub const BURST_US: u64 = 100
+pub const TICK_BURST_US: u64 = 1000   // without a TSC-deadline timer the 1 ms tick serves
+pub const AHEAD_BYTES: u64 = 65536    // never-held frames push a departure so far past the burst
+pub const GUARD: u64 = 4              // data gets at least one in so many of the speed
+pub const DGRAM_AHEAD_MS: u64 = 2     // so far ahead may datagrams go on what they were given
+pub const CREDIT_MAX: u64 = 65536
+pub const CHUNK_MIN: u32 = 1538       // of a cap's bytes given to a socket at once: a frame,
+pub const CHUNK_MAX: u32 = 65536      // and at most a turn; else what 10 ms carry
+
+pub type Clock = value record {
+    pub step: u64        // cycles a byte takes, in 1/65536; 0: nothing is limited
+    pub burst: u64       // cycles
+    pub dep: u64         // when what has been counted has left
+    pub frac: u64        // ... its part below a cycle
+    pub data: u64        // the departure of data alone, at GUARD times its time
+    pub ahead: u64       // DGRAM_AHEAD_MS in cycles
+    pub credit: u64      // bytes datagrams may send ahead while connections wait
+}
+
+// The speed of a cap, as the kernel is given it (vippub.lxl).
+pub type CapRow = extern value record {
+    pub slot: u16
+    pub pad: u16
+    pub mbit: u32
+}
+
+pub type Cap = value record {
+    pub slot: u16
+    pub mbit: u32
+    pub chunk: u32            // of the cap's bytes a socket is given when its time comes
+    pub clock: Clock
+}
+
+pub type State = value record {
+    pub linkMbit: u32         // 0: no link speed
+    pub capN: u32
+    pub due: u64              // when something that waits for time may go; 0: nothing does
+    pub link: Clock
+    pub caps: [128]Cap
+    pub capOf: [1024]byte     // by service slot: the cap's index + 1
+}
+
+// A clock at `mbit` from now. One that ran keeps what it is ahead, up to the new burst.
+pub fn (c: mut &Clock) set(mbit: u32, tscPerMs: u64, burstUs: u64, now: u64) {
+    if mbit == 0 {
+        c.step = 0
+        c.dep = 0
+        c.frac = 0
+        c.data = 0
+        c.credit = 0
+        return
+    }
+    let burst = burstUs * tscPerMs / 1000
+    let ahead = c.step != 0 && c.dep > now
+    c.dep = if !ahead { now } else if c.dep > now + burst { now + burst } else { c.dep }
+    c.frac = 0
+    c.step = ((u64(8) * tscPerMs) << 16) / (u64(mbit) * 1000)
+    c.burst = burst
+    c.data = now
+    c.ahead = DGRAM_AHEAD_MS * tscPerMs
+    c.credit = 0
+}
+
+pub fn (c: &Clock) mayGo(now: u64): bool {
+    return c.step == 0 || c.dep <= now + c.burst || c.data <= now + c.burst
+}
+
+// May a datagram go? `waited`: connections wait for this clock.
+pub fn (c: &Clock) dgramMayGo(now: u64, waited: bool): bool {
+    if c.step == 0 { return true }
+    if !waited { return c.mayGo(now) }
+    return c.credit != 0 && c.dep <= now + c.burst + c.ahead
+}
+
+// A connection's turn has sent `bytes` while datagrams may have been refused.
+pub fn (c: mut &Clock) grant(bytes: u64) {
+    c.credit = if c.credit + bytes > CREDIT_MAX { CREDIT_MAX } else { c.credit + bytes }
+}
+
+pub fn (c: mut &Clock) spend(bytes: u64) {
+    c.credit = if c.credit > bytes { c.credit - bytes } else { u64(0) }
+}
+
+// Bytes that were counted and not sent after all.
+pub fn (c: mut &Clock) refund(bytes: u64, now: u64) {
+    if c.step == 0 { return }
+    let cost = (bytes * c.step) >> 16
+    c.dep = if c.dep > now + cost { c.dep - cost } else if c.dep > now { now } else { c.dep }
+    c.data = if c.data > now + GUARD * cost { c.data - GUARD * cost } else if c.data > now { now } else { c.data }
+}
+
+// When data may go again, or 0 if it may now. It is woken when half the burst has drained,
+// so that one interrupt sends more than one frame.
+pub fn (c: &Clock) nextAt(now: u64): u64 {
+    if c.mayGo(now) { return 0 }
+    let first = if c.data < c.dep { c.data } else { c.dep }
+    return first - c.burst / 2
+}
+
+// `bytes` on the wire have been sent. `held`: data, which admission could have held.
+pub fn (c: mut &Clock) charge(bytes: u64, now: u64, held: bool) {
+    if c.step == 0 { return }
+    if c.dep < now {                     // a clock that was idle has saved nothing
+        c.dep = now
+        c.frac = 0
+    }
+    let t = bytes * c.step + c.frac
+    let cost = t >> 16
+    if held {
+        c.dep += cost
+        c.frac = t & 0xffff
+        c.data = (if c.data > now { c.data } else { now }) + GUARD * cost
+    } else {
+        let most = now + c.burst + ((AHEAD_BYTES * c.step) >> 16)
+        if c.dep < most {
+            c.dep = if c.dep + cost < most { c.dep + cost } else { most }
+            c.frac = t & 0xffff
+        }
+    }
+}
+
+pub fn (s: &State) on(): bool { return s.linkMbit != 0 || s.capN != 0 }
+
+// The index of the cap of a service slot, or -1.
+pub fn (s: &State) capIndex(slot: u16): int {
+    if s.capN == 0 || int(slot) >= SVC_SLOTS { return -1 }
+    return int(s.capOf[int(slot)]) - 1
+}
+
+// Something that waits for time may go at `at`.
+pub fn (s: mut &State) wakeAt(at: u64) {
+    if s.due == 0 || at < s.due { s.due = at }
+}
+
+pub fn (s: mut &State) setLink(mbit: u32, tscPerMs: u64, burstUs: u64, now: u64) {
+    s.linkMbit = mbit
+    s.link.set(mbit, tscPerMs, burstUs, now)
+}
+
+// The caps replace those before. The caller has checked the values, and nothing waits
+// for one of the old ones any more.
+pub fn (s: mut &State) setCaps(rows: &[CapRow], tscPerMs: u64, burstUs: u64, now: u64) {
+    for i in 0..SVC_SLOTS { s.capOf[i] = byte(0) }
+    let n = if len(rows) > CAPS { CAPS } else { len(rows) }
+    for k in 0..n {
+        s.caps[k].slot = rows[k].slot
+        s.caps[k].mbit = rows[k].mbit
+        let perTen = u64(rows[k].mbit) * 1250              // bytes 10 ms carry
+        s.caps[k].chunk = if perTen < u64(CHUNK_MIN) { CHUNK_MIN } else if perTen > u64(CHUNK_MAX) { CHUNK_MAX } else { u32(perTen) }
+        s.caps[k].clock.step = 0
+        s.caps[k].clock.set(rows[k].mbit, tscPerMs, burstUs, now)
+        s.capOf[int(rows[k].slot)] = byte(k + 1)
+    }
+    s.capN = u32(n)
+}

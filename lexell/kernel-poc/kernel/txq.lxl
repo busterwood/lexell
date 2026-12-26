@@ -10,14 +10,21 @@
 //
 // Only core 0 sends to the card, so nothing here is locked.
 //
+// With a link speed (kernel/pace.lxl) the two rings are one order: a team and each of its
+// classes then have one virtual time, that of the first ring. A socket of a service that is
+// ahead of its cap waits in the cap's queue, in no team's.
+//
 // Virtual times count bytes over weight. They wrap, so only their differences are looked
 // at, and a flow that comes back after silence is brought to the present: it has earned
 // nothing by being silent.
 
+import "./pace"
+
 pub const TEAMS: int = 64             // teams at a time; slot 0 is the system's
 pub const SOCKS: int = 16384          // net.MAX_SOCKETS_LIMIT
 pub const ORDER: int = 5              // pages for a State
-pub const MAGIC: u64 = 0x5458_5133_7374_6174  // a State of this layout, see net.hasTxq
+pub const MAGIC: u64 = 0x5458_5134_7374_6174  // a State of this layout, see net.hasTxq
+pub const CAP_BASE: int = 1000        // flowOf from here on: waits for a cap, not in a flow
 pub const CFG_MAX: int = 64           // teams whose grant gives a share or an allowance
 
 pub const SYSTEM_SHARE: u16 = 400     // team 0; a team's share is 1..10000
@@ -94,15 +101,100 @@ pub type State = value record {
     pub cfg: [64]Cfg
     pub teams: [64]Team
     pub next: [4][4096]u16            // the next socket in the same queue
-    pub flowOf: [4][4096]u16          // team slot * 8 + ring * 4 + class + 1; 0: not waiting
+    pub flowOf: [4][4096]u16          // team slot * 8 + ring * 4 + class + 1, or CAP_BASE
+                                      // + cap + 1; 0: not waiting
+    pub paced: bool                   // there is a link speed or a cap ...
+    pub joint: bool                   // ... a link speed: one order for both rings
+    pub capHead: [128]u16             // the sockets that wait for each cap ...
+    pub capTail: [128]u16
+    pub capQ: [128]u16                // ... and how many
+    pub capWaiting: u32
+    // A socket that left a cap's queue has the cap's bytes for its turn, counted already:
+    // a chunk of the cap's, or a whole turn where others of its flow wait before it.
+    pub given: [4][64]u64             // by socket: it has been given bytes ...
+    pub givenTurn: [4][64]u64         // ... a turn's
+    pub turnGiven: int                // bytes left of what the socket now served was given
+    pub turnCap: int                  // ... by this cap
+    pub pace: pace.State
 }
 
 pub fn (s: &State) nextOf(sock: int): int { return int(s.next[sock >> 12][sock & 4095]) }
 fn (s: mut &State) setNext(sock: int, to: int) { s.next[sock >> 12][sock & 4095] = u16(to) }
 fn (s: mut &State) setFlowOf(sock: int, flow: int) { s.flowOf[sock >> 12][sock & 4095] = u16(flow + 1) }
 
+// Where a socket waits: a flow, CAP_BASE + a cap, or -1.
+fn (s: &State) place(sock: int): int { return int(s.flowOf[sock >> 12][sock & 4095]) - 1 }
+
+pub fn (s: mut &State) give(sock: int, turn: bool) {
+    let w = sock >> 6
+    let bit = u64(1) << (sock & 63)
+    s.given[w >> 6][w & 63] |= bit
+    if turn { s.givenTurn[w >> 6][w & 63] |= bit }
+}
+
+// What a socket was given: 0 nothing, 1 a chunk, 2 a turn. It has it no more.
+pub fn (s: mut &State) takeGiven(sock: int): int {
+    if sock < 0 || sock >= SOCKS { return 0 }
+    let w = sock >> 6
+    let bit = u64(1) << (sock & 63)
+    if (s.given[w >> 6][w & 63] & bit) == 0 { return 0 }
+    let turn = (s.givenTurn[w >> 6][w & 63] & bit) != 0
+    s.given[w >> 6][w & 63] &= ~bit
+    s.givenTurn[w >> 6][w & 63] &= ~bit
+    return if turn { 2 } else { 1 }
+}
+
+pub fn (s: mut &State) forgetGiven() {
+    for i in 0..4 {
+        for k in 0..64 {
+            s.given[i][k] = 0
+            s.givenTurn[i][k] = 0
+        }
+    }
+    s.turnGiven = 0
+}
+
 // The flow a socket waits in, or -1.
-pub fn (s: &State) waitsIn(sock: int): int { return int(s.flowOf[sock >> 12][sock & 4095]) - 1 }
+pub fn (s: &State) waitsIn(sock: int): int {
+    let p = s.place(sock)
+    return if p < CAP_BASE { p } else { -1 }
+}
+
+// The cap a socket waits for, or -1.
+pub fn (s: &State) capOf(sock: int): int {
+    let p = s.place(sock)
+    return if p >= CAP_BASE { p - CAP_BASE } else { -1 }
+}
+
+// The ring whose virtual times and counts stand for ring r.
+pub fn (s: &State) vr(r: int): int { return if s.joint { 0 } else { r } }
+
+// Sockets waiting for ring r: with one order, for either.
+pub fn (s: &State) waiting(r: int): u32 { return if s.joint { s.queued[0] + s.queued[1] } else { s.queued[r] } }
+fn (s: &State) teamWaits(t: int, r: int): u32 { return if s.joint { s.teams[t].nq[0] + s.teams[t].nq[1] } else { s.teams[t].nq[r] } }
+fn (s: &State) classWaits(t: int, r: int, c: int): int {
+    return if s.joint { int(s.teams[t].flows[c].n) + int(s.teams[t].flows[4 + c].n) } else { int(s.teams[t].flows[r * 4 + c].n) }
+}
+
+// From two orders to one, or back.
+pub fn (s: mut &State) setJoint(on: bool) {
+    if on == s.joint { return }
+    s.joint = on
+    if on {
+        // What the first ring's times knew of each team says nothing of the other's.
+        for t in 0..int(s.used) {
+            s.teams[t].vt[0] = s.present[0]
+            for c in 0..4 { s.teams[t].flows[c].vt = s.teams[t].classV[0] }
+        }
+        return
+    }
+    s.present[1] = s.present[0]
+    for t in 0..int(s.used) {
+        s.teams[t].vt[1] = s.teams[t].vt[0]
+        s.teams[t].classV[1] = s.teams[t].classV[0]
+        for c in 0..4 { s.teams[t].flows[4 + c].vt = s.teams[t].flows[c].vt }
+    }
+}
 
 // Are fewer than `limit` of these frames still in the ring? `tail` is where the next
 // frame goes, `queued` how many are in it, `mask` how far its indices count.
@@ -244,8 +336,9 @@ pub fn (s: &State) within(t: int, r: int, tick: u32): bool {
     let pct = u64(s.teams[t].pct)
     if pct >= 100 { return true }
     let ep = tick >> WINDOW_SHIFT
-    let urg = faded(s.teams[t].urg[r], s.teams[t].urgEpoch[r], ep)
-    return allowed(urg, faded(s.total[r], s.totalEpoch[r], ep), pct)
+    let v = s.vr(r)
+    let urg = faded(s.teams[t].urg[v], s.teams[t].urgEpoch[v], ep)
+    return allowed(urg, faded(s.total[v], s.totalEpoch[v], ep), pct)
 }
 
 fn allowed(urg: u64, all: u64, pct: u64): bool {
@@ -258,33 +351,36 @@ fn (s: mut &State) countUrgent(t: int, r: int, cls: int, bytes: u64, tick: u32):
     if cls > 1 { return cls }
     // As within(), but not by calling it: a frame less on the deepest path of the stack.
     let ep = tick >> WINDOW_SHIFT
-    let urg = faded(s.teams[t].urg[r], s.teams[t].urgEpoch[r], ep)
+    let v = s.vr(r)
+    let urg = faded(s.teams[t].urg[v], s.teams[t].urgEpoch[v], ep)
     let pct = u64(s.teams[t].pct)
-    if pct < 100 && !allowed(urg, faded(s.total[r], s.totalEpoch[r], ep), pct) { return 2 }
-    s.teams[t].urg[r] = urg + bytes
-    s.teams[t].urgEpoch[r] = ep
+    if pct < 100 && !allowed(urg, faded(s.total[v], s.totalEpoch[v], ep), pct) { return 2 }
+    s.teams[t].urg[v] = urg + bytes
+    s.teams[t].urgEpoch[v] = ep
     return cls
 }
 
 fn (s: mut &State) countTeam(t: int, r: int, bytes: u64, tick: u32) {
     let ep = tick >> WINDOW_SHIFT
-    s.total[r] = faded(s.total[r], s.totalEpoch[r], ep) + bytes
-    s.totalEpoch[r] = ep
-    var vt = s.teams[t].vt[r]
-    if s.teams[t].nq[r] == 0 {
-        vt = catchUp(vt, s.present[r])
-        if s.queued[r] == 0 { s.present[r] = vt }
+    let v = s.vr(r)
+    s.total[v] = faded(s.total[v], s.totalEpoch[v], ep) + bytes
+    s.totalEpoch[v] = ep
+    var vt = s.teams[t].vt[v]
+    if s.teamWaits(t, r) == 0 {
+        vt = catchUp(vt, s.present[v])
+        if s.waiting(r) == 0 { s.present[v] = vt }
     }
-    s.teams[t].vt[r] = vt +% (bytes << 16) / u64(s.teams[t].share)
+    s.teams[t].vt[v] = vt +% (bytes << 16) / u64(s.teams[t].share)
     s.teams[t].lastTick = tick
 }
 
 fn (s: mut &State) countClass(t: int, r: int, c: int, bytes: u64) {
-    let f = r * 4 + c
+    let v = s.vr(r)
+    let f = v * 4 + c
     var vt = s.teams[t].flows[f].vt
-    if s.teams[t].flows[f].n == 0 {
-        vt = catchUp(vt, s.teams[t].classV[r])
-        if s.teams[t].nq[r] == 0 { s.teams[t].classV[r] = vt }
+    if s.classWaits(t, r, c) == 0 {
+        vt = catchUp(vt, s.teams[t].classV[v])
+        if s.teamWaits(t, r) == 0 { s.teams[t].classV[v] = vt }
     }
     s.teams[t].flows[f].vt = vt +% bytes * classCost(c)
     s.teams[t].flows[f].bytes = s.teams[t].flows[f].bytes +% bytes
@@ -320,19 +416,23 @@ pub fn (s: mut &State) settle(tick: u32) {
 // ring, and not while all that waits is of the flow that owes and none of it is urgent:
 // there is nobody to choose between.
 pub fn (s: &State) contested(r: int): bool {
-    if s.queued[r] == 0 || s.owed == 0 || ((s.owedKey >> 2) & 1) != r { return false }
-    if s.urgQ[r] != 0 { return true }
-    return s.queued[r] > u32(s.teams[s.owedSlot].flows[s.owedKey & 7].n)
+    let owedRing = (s.owedKey >> 2) & 1
+    if s.waiting(r) == 0 || s.owed == 0 || (owedRing != r && !s.joint) { return false }
+    if s.urgQ[r] != 0 || (s.joint && s.urgQ[1 - r] != 0) { return true }
+    return s.waiting(r) > u32(s.classWaits(s.owedSlot, owedRing, s.owedKey & 3))
 }
 
 // Puts a socket in its flow's queue: at the front if its turn gave it nothing. A socket
 // that waits already stays where it is.
 pub fn (s: mut &State) push(t: int, r: int, cls: int, sock: int, front: bool) {
-    if sock < 0 || sock >= SOCKS || s.waitsIn(sock) >= 0 { return }
-    if s.teams[t].nq[r] == 0 { s.teams[t].vt[r] = catchUp(s.teams[t].vt[r], s.present[r]) }
+    if sock < 0 || sock >= SOCKS || s.place(sock) >= 0 { return }
+    let v = s.vr(r)
+    if s.teamWaits(t, r) == 0 { s.teams[t].vt[v] = catchUp(s.teams[t].vt[v], s.present[v]) }
+    if s.classWaits(t, r, cls) == 0 {
+        s.teams[t].flows[v * 4 + cls].vt = catchUp(s.teams[t].flows[v * 4 + cls].vt, s.teams[t].classV[v])
+    }
     let f = r * 4 + cls
     if s.teams[t].flows[f].n == 0 {
-        s.teams[t].flows[f].vt = catchUp(s.teams[t].flows[f].vt, s.teams[t].classV[r])
         s.teams[t].flows[f].head = u16(sock)
         s.teams[t].flows[f].tail = u16(sock)
     } else if front {
@@ -364,10 +464,65 @@ fn (s: mut &State) left(flow: int) {
     }
 }
 
+// Puts a socket in the queue of cap k: at the front if its turn gave it nothing.
+pub fn (s: mut &State) capPush(k: int, sock: int, front: bool) {
+    if sock < 0 || sock >= SOCKS || s.place(sock) >= 0 { return }
+    if s.capQ[k] == 0 {
+        s.capHead[k] = u16(sock)
+        s.capTail[k] = u16(sock)
+    } else if front {
+        s.setNext(sock, int(s.capHead[k]))
+        s.capHead[k] = u16(sock)
+    } else {
+        s.setNext(int(s.capTail[k]), sock)
+        s.capTail[k] = u16(sock)
+    }
+    s.capQ[k] += u16(1)
+    s.capWaiting += 1
+    s.setFlowOf(sock, CAP_BASE + k)
+}
+
+// The socket that has waited longest for cap k, or -1.
+pub fn (s: mut &State) capPop(k: int): int {
+    if s.capQ[k] == 0 { return -1 }
+    let sock = int(s.capHead[k])
+    s.capHead[k] = u16(s.nextOf(sock))
+    s.capQ[k] -= u16(1)
+    s.capWaiting -= 1
+    s.setFlowOf(sock, -1)
+    return sock
+}
+
+fn (s: mut &State) capUnlink(k: int, sock: int) {
+    var at = int(s.capHead[k])
+    if at == sock {
+        s.capHead[k] = u16(s.nextOf(sock))
+    } else {
+        for _i in 1..int(s.capQ[k]) {
+            let nx = s.nextOf(at)
+            if nx == sock {
+                s.setNext(at, s.nextOf(sock))
+                if int(s.capTail[k]) == sock { s.capTail[k] = u16(at) }
+                break
+            }
+            at = nx
+        }
+    }
+    s.capQ[k] -= u16(1)
+    s.capWaiting -= 1
+    s.setFlowOf(sock, -1)
+}
+
 // Takes a socket out of the queue it is in, wherever in it: before its slot is used again.
 pub fn (s: mut &State) unlink(sock: int) {
     if s.admSock == sock + 1 { s.admSock = 0 }
-    if sock < 0 || sock >= SOCKS || s.waitsIn(sock) < 0 { return }
+    if sock < 0 || sock >= SOCKS { return }
+    let _ = s.takeGiven(sock)
+    if s.place(sock) < 0 { return }
+    if s.capOf(sock) >= 0 {
+        s.capUnlink(s.capOf(sock), sock)
+        return
+    }
     let flow = s.waitsIn(sock)
     let t = flow >> 3
     let f = flow & 7
@@ -394,9 +549,10 @@ pub fn (s: mut &State) unlink(sock: int) {
 pub fn (s: &State) urgentFlow(r: int, tick: u32): int {
     if s.urgQ[r] == 0 { return -1 }
     var best = -1
+    let v = s.vr(r)
     for t in 0..int(s.used) {
         if s.teams[t].urgQ[r] == 0 || !s.within(t, r, tick) { continue }
-        if best < 0 || before(s.teams[t].vt[r], s.teams[best].vt[r]) { best = t }
+        if best < 0 || before(s.teams[t].vt[v], s.teams[best].vt[v]) { best = t }
     }
     if best < 0 { return -1 }
     let c = if s.teams[best].flows[r * 4].n != 0 { 0 } else { 1 }
@@ -408,9 +564,10 @@ pub fn (s: &State) urgentFlow(r: int, tick: u32): int {
 pub fn (s: &State) fairFlow(r: int, tick: u32): int {
     if s.queued[r] == 0 { return -1 }
     var best = -1
+    let v = s.vr(r)
     for t in 0..int(s.used) {
         if s.teams[t].nq[r] == 0 { continue }
-        if best < 0 || before(s.teams[t].vt[r], s.teams[best].vt[r]) { best = t }
+        if best < 0 || before(s.teams[t].vt[v], s.teams[best].vt[v]) { best = t }
     }
     if best < 0 { return -1 }
     let within = s.within(best, r, tick)
@@ -418,13 +575,24 @@ pub fn (s: &State) fairFlow(r: int, tick: u32): int {
     var key: u64 = 0
     for c in 0..4 {
         if s.teams[best].flows[r * 4 + c].n == 0 { continue }
-        let k = s.teams[best].flows[r * 4 + (if c <= 1 && !within { 2 } else { c })].vt
+        let k = s.teams[best].flows[v * 4 + (if c <= 1 && !within { 2 } else { c })].vt
         if pick < 0 || before(k, key) || (k == key && int(s.teams[best].lastClass) == pick) {
             pick = c
             key = k
         }
     }
     return if pick < 0 { -1 } else { best * 8 + r * 4 + pick }
+}
+
+// With one order for both rings: does flow a, of one ring, go before flow b of the other?
+pub fn (s: &State) goesBefore(a: int, b: int, tick: u32): bool {
+    let t = a >> 3
+    if t != (b >> 3) { return before(s.teams[t].vt[0], s.teams[b >> 3].vt[0]) }
+    // Urgent data beyond the allowance is interactive, here as in fairFlow.
+    let over = !s.within(t, 0, tick)
+    let ca = if (a & 3) <= 1 && over { 2 } else { a & 3 }
+    let cb = if (b & 3) <= 1 && over { 2 } else { b & 3 }
+    return before(s.teams[t].flows[ca].vt, s.teams[t].flows[cb].vt)
 }
 
 // The next socket of a flow that urgentFlow or fairFlow named: its turn begins.
@@ -434,8 +602,9 @@ pub fn (s: mut &State) take(flow: int, urgent: bool): int {
     let f = flow & 7
     if s.teams[t].flows[f].n == 0 { return -1 }
     if !urgent {
-        s.present[r] = s.teams[t].vt[r]
-        s.teams[t].classV[r] = s.teams[t].flows[f].vt
+        let v = s.vr(r)
+        s.present[v] = s.teams[t].vt[v]
+        s.teams[t].classV[v] = s.teams[t].flows[v * 4 + (flow & 3)].vt
     }
     s.teams[t].lastClass = byte(flow & 3)
     let sock = int(s.teams[t].flows[f].head)
@@ -448,18 +617,19 @@ pub fn (s: mut &State) take(flow: int, urgent: bool): int {
 // A datagram cannot wait. While others do, it finds no room if its flow is ahead of one
 // of them.
 pub fn (s: &State) dgramMayGo(t: int, r: int, cls: int, tick: u32): bool {
-    if s.queued[r] == 0 && tick -% s.refusedAt[r] >= DGRAM_WAIT { return true }
+    let v = s.vr(r)
+    if s.waiting(r) == 0 && tick -% s.refusedAt[v] >= DGRAM_WAIT { return true }
     if cls <= 1 && s.within(t, r, tick) { return true }
-    let vt = if s.teams[t].nq[r] == 0 { catchUp(s.teams[t].vt[r], s.present[r]) } else { s.teams[t].vt[r] }
+    let vt = if s.teamWaits(t, r) == 0 { catchUp(s.teams[t].vt[v], s.present[v]) } else { s.teams[t].vt[v] }
     for u in 0..int(s.used) {
         if u == t || !s.teams[u].used { continue }
-        if (s.teams[u].nq[r] != 0 || tick -% s.teams[u].refusedTick[r] < DGRAM_WAIT) && before(s.teams[u].vt[r], vt) {
+        if (s.teamWaits(u, r) != 0 || tick -% s.teams[u].refusedTick[v] < DGRAM_WAIT) && before(s.teams[u].vt[v], vt) {
             return false
         }
     }
-    let mine = s.teams[t].flows[r * 4 + cls].vt
+    let mine = s.teams[t].flows[v * 4 + cls].vt
     for c in 0..4 {
-        if c != cls && s.teams[t].flows[r * 4 + c].n != 0 && before(s.teams[t].flows[r * 4 + c].vt, mine) {
+        if c != cls && s.classWaits(t, r, c) != 0 && before(s.teams[t].flows[v * 4 + c].vt, mine) {
             return false
         }
     }
@@ -467,7 +637,7 @@ pub fn (s: &State) dgramMayGo(t: int, r: int, cls: int, tick: u32): bool {
 }
 
 pub fn (s: mut &State) dgramRefused(t: int, r: int, tick: u32) {
-    s.teams[t].refusedTick[r] = tick
-    s.refusedAt[r] = tick
+    s.teams[t].refusedTick[s.vr(r)] = tick
+    s.refusedAt[s.vr(r)] = tick
     s.teams[t].lastTick = tick
 }
