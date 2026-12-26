@@ -918,3 +918,35 @@ way).
 of many connections starts and stops again (1.15 to 1.6 ms over eight restarts on the old
 kernel, p99 3.0 to 4.8 ms; 1.6 to 2.5 ms and 4.3 to 14 ms with the new one while turns
 were 16 KiB). With the sender left running they do not. The cause was not looked for.
+
+**Step 3, design (timed pacing).** A full ring decides who goes next only when the card is
+the slowest place on the way. If the switch or the provider's limit is slower, the queue
+forms there, where nobody knows teams or classes. A stated link speed keeps the queue in the
+kernel.
+
+- *Two settings, both optional.* A node's link speed (node configuration) and a service's cap
+  (deployment, for each instance's node: all replicas on one node share it). Both limit what
+  is sent, not what is received. With neither, no clock is read, nothing is compared but one
+  zero, and nothing is slower.
+- *Before sealing.* The decision is made where a segment is admitted (`txAdmit`, `flushRing`,
+  the datagram path), for the card's ring and the ring to the sealing process alike. What is
+  counted is what goes on the wire: headers, the sealing overhead for sealed frames, and
+  Ethernet's 24 bytes a frame.
+- *Link: one time of departure for the node.* A frame of n bytes moves it by n over the
+  speed. Data may go while it is no further ahead of now than a small burst (100 us of the
+  speed, at least one frame as large as the stack makes). A link that was idle has saved
+  nothing beyond the burst.
+- *One order for both rings.* With a link speed the choice of who goes next is made over
+  sealed and clear traffic together, each team with one virtual time. So shares hold between
+  the two, which without a link speed they do not. Urgent data within its allowance still
+  goes first.
+- *Cap: a time of departure for each capped service.* A socket of a service that is ahead of
+  its cap waits in that service's queue, not in its team's, so it holds up nobody. When its
+  time comes it goes on to its team's queue like any other. A cap gives no right to a share.
+- *Datagrams* ahead of the link or the cap are refused as on a full ring. Retransmissions,
+  acknowledgements, SYNs and FINs are counted, never held.
+- *The timer.* The next departure that somebody waits for is one more deadline of core 0's
+  TSC-deadline timer, in idle and while a thread runs there, beside the interrupt turn's
+  and the scheduler's; none is armed when nobody waits. Without a TSC-deadline timer the
+  1 ms tick serves, with a burst of 1 ms.
+- *Loopback* is not paced and does not count.
