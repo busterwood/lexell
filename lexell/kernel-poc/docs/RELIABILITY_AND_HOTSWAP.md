@@ -72,7 +72,10 @@ That makes live kernel upgrades remarkably simple and deterministic:
 1. Map the newly compiled `kernel_v2.elf` into higher-half memory (`0xffffffff82000000`), visible immediately across every process's shared upper-half PML4.
 2. Validate the `HotSwapHeader` magic (`"LXLHSWAP"`) and confirm `expectedSchemaVersion == core.schemaVersion`.
 3. Send `OP_HOTSWAP_CORE` to Core 1 (and other APs). Each core waits until its stack is empty, updates its `MSR_LSTAR` to `v2`'s `syscall_entry`, sends `OP_HOTSWAP_ACK`, and jumps into `v2`'s `scheduleNext` with the exact same `CoreLocal`.
-4. Core 0 patches the shared IDT timer/VirtIO vectors (`0x20`, `0x30`), updates its own `MSR_LSTAR`, and jumps into `v2` — returning `0` to the calling process with its PID, memory, open files, and active pipes completely untouched.
+4. Core 0 updates its own `MSR_LSTAR` and jumps into `v2` — returning `0` to the calling process with its PID, memory, open files, and active pipes completely untouched.
+5. Every core writes all of the shared IDT from `v2`'s own list of vectors as it enters `v2`, with interrupts off: exceptions, timer, wake-up IPI and device interrupts. No vector is left leading into the old kernel. The writes are the same on every core, and each gate changes by aligned 8-byte stores, so a core that takes an interrupt meanwhile gets the old handler or the new one.
+
+An image that does not write its own vectors says so by the flag it lacks in its header (`+48`). The running kernel refuses it (`-EINVAL`, with the reason on the serial console) before it changes anything. Kernels built before this cannot be swapped or rolled back to.
 
 Verified live on KVM (**Gate 19B**): a running process observed `uname().release` transition from `"0.1.0-shared-nothing"` to `"0.2.0-hotswap-v2"` while a forked child streamed 64 pipe chunks across the upgrade with **0 dropped bytes and 0 leaked user frames**.
 

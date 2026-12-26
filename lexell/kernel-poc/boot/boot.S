@@ -3,20 +3,10 @@
 
 .extern bspMain
 .extern ap1Main
-.extern isr_apic_timer
-.extern isr_ipi_wake
-.extern isr_virtio_blk
-.extern isr_nvme_irq
-.extern isr_vfio_irq
-.extern isr_vfio_irq1
-.extern isr_vfio_irq2
-.extern isr_vfio_irq3
-.extern isr_vfio_irq4
-.extern isr_vfio_irq5
-.extern isr_vfio_irq6
-.extern isr_vfio_irq7
-.extern isr_i8042
 .extern onUserFault
+.extern lxl_install_vectors
+.extern lxl_uart_putc
+.extern lxl_uart_puts_z
 .extern lex_vvar_page
 .extern lex_vdso_page
 
@@ -206,22 +196,6 @@ install_tss:
     mov dword ptr [rsi + 12], 0
     ret
 
-set_idt_gate:
-    shl rdi, 4
-    lea rdx, [rip + idt_table]
-    add rdx, rdi
-    mov rax, rsi
-    mov word ptr  [rdx + 0], ax
-    mov word ptr  [rdx + 2], 0x08       /* Kernel CS */
-    mov byte ptr  [rdx + 4], 0          /* IST = 0 (single per-core stack) */
-    mov byte ptr  [rdx + 5], 0x8e       /* Present, Ring 0, 64-bit Interrupt Gate */
-    shr rax, 16
-    mov word ptr  [rdx + 6], ax
-    shr rax, 16
-    mov dword ptr [rdx + 8], eax
-    mov dword ptr [rdx + 12], 0
-    ret
-
 /* rdi = &gdtr, rsi = &CoreNLocal, rdx = core_stack_top */
 load_cpu_features_and_gs:
     lgdt [rdi]
@@ -370,154 +344,6 @@ load_cpu_features_and_gs:
     wrmsr
     ret
 
-.macro EXC_NOERR vec
-.align 8
-isr_exc_\vec:
-    push 0
-    push \vec
-    jmp isr_exception_common
-.endm
-
-.macro EXC_ERR vec
-.align 8
-isr_exc_\vec:
-    push \vec
-    jmp isr_exception_common
-.endm
-
-EXC_NOERR 0
-EXC_NOERR 1
-EXC_NOERR 2
-EXC_NOERR 3
-EXC_NOERR 4
-EXC_NOERR 5
-EXC_NOERR 6
-EXC_NOERR 7
-EXC_ERR   8
-EXC_NOERR 9
-EXC_ERR   10
-EXC_ERR   11
-EXC_ERR   12
-EXC_ERR   13
-EXC_ERR   14
-EXC_NOERR 15
-EXC_NOERR 16
-EXC_ERR   17
-EXC_NOERR 18
-EXC_NOERR 19
-EXC_NOERR 20
-EXC_ERR   21
-EXC_NOERR 22
-EXC_NOERR 23
-EXC_NOERR 24
-EXC_NOERR 25
-EXC_NOERR 26
-EXC_NOERR 27
-EXC_NOERR 28
-EXC_ERR   29
-EXC_ERR   30
-EXC_NOERR 31
-
-.align 16
-isr_exception_common:
-    cli
-    cld
-    test byte ptr [rsp + 24], 3
-    jnz .Lexc_from_user
-
-    mov r12, qword ptr [rsp + 0]        /* vec */
-    mov r13, qword ptr [rsp + 8]        /* err */
-    mov r14, qword ptr [rsp + 16]       /* rip */
-    mov r15, qword ptr [rsp + 24]       /* cs */
-    mov rbx, qword ptr [rsp + 40]       /* rsp */
-    mov rbp, cr2                        /* cr2 */
-
-    lea rsi, [rip + msg_exc_prefix]
-    call .Luart_puts_z
-    mov rdi, r12
-    mov ecx, 2
-    call .Luart_put_hex_n
-
-    lea rsi, [rip + msg_exc_err]
-    call .Luart_puts_z
-    mov rdi, r13
-    mov ecx, 16
-    call .Luart_put_hex_n
-
-    lea rsi, [rip + msg_exc_rip]
-    call .Luart_puts_z
-    mov rdi, r14
-    mov ecx, 16
-    call .Luart_put_hex_n
-
-    lea rsi, [rip + msg_exc_cr2]
-    call .Luart_puts_z
-    mov rdi, rbp
-    mov ecx, 16
-    call .Luart_put_hex_n
-
-    lea rsi, [rip + msg_exc_cs]
-    call .Luart_puts_z
-    mov rdi, r15
-    mov ecx, 2
-    call .Luart_put_hex_n
-
-    lea rsi, [rip + msg_exc_rsp]
-    call .Luart_puts_z
-    mov rdi, rbx
-    mov ecx, 16
-    call .Luart_put_hex_n
-
-    lea rsi, [rip + msg_exc_end]
-    call .Luart_puts_z
-
-.Lhalt_trap:
-    hlt
-    jmp .Lhalt_trap
-
-.Lexc_from_user:
-    swapgs
-    mov dword ptr gs:[CL_IN_USER_MODE], 0
-    push r15
-    mov r15, qword ptr gs:[CL_ACTIVE_TCB]
-
-    mov qword ptr [r15 + REG_RAX], rax
-    mov qword ptr [r15 + REG_RBX], rbx
-    mov qword ptr [r15 + REG_RCX], rcx
-    mov qword ptr [r15 + REG_RDX], rdx
-    mov qword ptr [r15 + REG_RSI], rsi
-    mov qword ptr [r15 + REG_RDI], rdi
-    mov qword ptr [r15 + REG_RBP], rbp
-    mov qword ptr [r15 + REG_R8],  r8
-    mov qword ptr [r15 + REG_R9],  r9
-    mov qword ptr [r15 + REG_R10], r10
-    mov qword ptr [r15 + REG_R11], r11
-    mov qword ptr [r15 + REG_R12], r12
-    mov qword ptr [r15 + REG_R13], r13
-    mov qword ptr [r15 + REG_R14], r14
-    pop rax
-    mov qword ptr [r15 + REG_R15], rax
-
-    mov rax, qword ptr [rsp + 16]
-    mov qword ptr [r15 + REG_RIP], rax
-    mov rax, qword ptr [rsp + 32]
-    mov qword ptr [r15 + REG_RFLAGS], rax
-    mov rax, qword ptr [rsp + 40]
-    mov qword ptr [r15 + REG_RSP], rax
-    mov byte ptr  [r15 + TCB_ENTRY_MODE], 0 /* MODE_IRET = 0 */
-
-    mov rcx, qword ptr [rsp + 0]        /* arg4: vec */
-    mov r8,  qword ptr [rsp + 8]        /* arg5: err */
-    mov r9,  cr2                        /* arg6: cr2 */
-
-    mov rsp, qword ptr gs:[CL_KERNEL_RSP]
-    and rsp, -16
-
-    rdgsbase rdi                        /* arg1: &CoreLocal */
-    mov rsi, qword ptr [rdi + CL_TX_RING_PTR]
-    mov rdx, qword ptr [rdi + CL_RX_RING_PTR]
-    call onUserFault
-
 /* -------------------------------------------------------------------------
  * CORE 0 ENTRY (_start_bsp)
  * ------------------------------------------------------------------------- */
@@ -547,73 +373,8 @@ _start_bsp:
     mov al, 0xc7
     out dx, al
 
-    /* Populate IDT vectors 0..31 -> exception diagnostics, 0x20 -> APIC timer, 0x30 -> VirtIO-Blk MSI-X */
-    xor ebx, ebx
-    lea r12, [rip + exc_stub_table]
-.Lfill_exc:
-    mov rdi, rbx
-    mov rsi, qword ptr [r12 + rbx * 8]
-    call set_idt_gate
-    inc ebx
-    cmp ebx, 32
-    jl .Lfill_exc
-
-    mov rdi, 0x20
-    lea rsi, [rip + isr_apic_timer]
-    call set_idt_gate
-
-    mov rdi, 0x21
-    lea rsi, [rip + isr_ipi_wake]
-    call set_idt_gate
-
-    mov rdi, 0x30
-    lea rsi, [rip + isr_virtio_blk]
-    call set_idt_gate
-
-    mov rdi, 0x34
-    lea rsi, [rip + isr_nvme_irq]
-    call set_idt_gate
-
-    mov rdi, 0x35
-    lea rsi, [rip + isr_vfio_irq]
-    call set_idt_gate
-
-    mov rdi, 0x36
-    lea rsi, [rip + isr_vfio_irq1]
-    call set_idt_gate
-
-    mov rdi, 0x37
-    lea rsi, [rip + isr_vfio_irq2]
-    call set_idt_gate
-
-    mov rdi, 0x38
-    lea rsi, [rip + isr_vfio_irq3]
-    call set_idt_gate
-
-    /* i8042 PS/2 keyboard (IRQ1) + mouse (IRQ12) -> vectors 0x3a / 0x39 */
-    mov rdi, 0x39
-    lea rsi, [rip + isr_i8042]
-    call set_idt_gate
-
-    mov rdi, 0x3a
-    lea rsi, [rip + isr_i8042]
-    call set_idt_gate
-
-    mov rdi, 0x3b
-    lea rsi, [rip + isr_vfio_irq4]
-    call set_idt_gate
-
-    mov rdi, 0x3c
-    lea rsi, [rip + isr_vfio_irq5]
-    call set_idt_gate
-
-    mov rdi, 0x3d
-    lea rsi, [rip + isr_vfio_irq6]
-    call set_idt_gate
-
-    mov rdi, 0x3e
-    lea rsi, [rip + isr_vfio_irq7]
-    call set_idt_gate
+    lea r8, [rip + idt_table]
+    call lxl_install_vectors
 
     /* Extract Limine responses into KernelBootInfo (+0..+159) */
     lea rbx, [rip + KernelBootInfo]
@@ -1497,58 +1258,6 @@ _start_ap:
 /* =========================================================================
  * 5. FREESTANDING PANIC & GPR-ONLY MEMORY PRIMITIVES (0 SSE/XMM, 0 LOCK)
  * ========================================================================= */
-/* Write byte in AL to COM1 (Core 0 only). Preserves RDI/RSI/RDX/RCX/RBX. */
-.Luart_putc:
-    push rdx
-    push rcx
-    mov cl, al
-    mov dx, 0x3fd
-.Ltx_ready:
-    in al, dx
-    test al, 0x20
-    jz .Ltx_ready
-    mov dx, 0x3f8
-    mov al, cl
-    out dx, al
-    pop rcx
-    pop rdx
-    ret
-
-/* Print NUL-terminated string in RSI on COM1 (Core 0 only). */
-.Luart_puts_z:
-    lodsb
-    test al, al
-    jz .Luart_puts_z_done
-    call .Luart_putc
-    jmp .Luart_puts_z
-.Luart_puts_z_done:
-    ret
-
-/* Print ECX hex nibbles of RDI (MSB first) to COM1. Preserves RBX, RBP, R12..R15. */
-.Luart_put_hex_n:
-    test ecx, ecx
-    jz .Lhex_done
-    mov r8d, ecx
-    shl r8d, 2
-.Lhex_loop:
-    sub r8d, 4
-    mov rax, rdi
-    mov cl, r8b
-    shr rax, cl
-    and al, 0x0f
-    cmp al, 10
-    jb .Lhex_digit
-    add al, ('a' - 10)
-    jmp .Lhex_emit
-.Lhex_digit:
-    add al, '0'
-.Lhex_emit:
-    call .Luart_putc
-    test r8d, r8d
-    jnz .Lhex_loop
-.Lhex_done:
-    ret
-
 /* _Noreturn void rt_kernel_panic(const uint8_t *msg, size_t len, const char *where) */
 .global rt_kernel_panic
 .type rt_kernel_panic, @function
@@ -1599,26 +1308,26 @@ rt_kernel_panic:
 
 .Lbsp_panic:
     lea rsi, [rip + msg_panic_prefix]
-    call .Luart_puts_z
+    call lxl_uart_puts_z
 
     xor ebx, ebx
 .Lpanic_msg_loop:
     cmp rbx, r13
     jae .Lpanic_msg_done
     mov al, byte ptr [r12 + rbx]
-    call .Luart_putc
+    call lxl_uart_putc
     inc rbx
     jmp .Lpanic_msg_loop
 .Lpanic_msg_done:
     test r14, r14
     jz .Lpanic_eol
     lea rsi, [rip + msg_panic_at]
-    call .Luart_puts_z
+    call lxl_uart_puts_z
     mov rsi, r14
-    call .Luart_puts_z
+    call lxl_uart_puts_z
 .Lpanic_eol:
     lea rsi, [rip + msg_crlf]
-    call .Luart_puts_z
+    call lxl_uart_puts_z
 .Lbsp_panic_halt:
     hlt
     jmp .Lbsp_panic_halt
@@ -1675,23 +1384,6 @@ memmove:
 
 .section .rodata
 .align 8
-exc_stub_table:
-    .quad isr_exc_0,  isr_exc_1,  isr_exc_2,  isr_exc_3
-    .quad isr_exc_4,  isr_exc_5,  isr_exc_6,  isr_exc_7
-    .quad isr_exc_8,  isr_exc_9,  isr_exc_10, isr_exc_11
-    .quad isr_exc_12, isr_exc_13, isr_exc_14, isr_exc_15
-    .quad isr_exc_16, isr_exc_17, isr_exc_18, isr_exc_19
-    .quad isr_exc_20, isr_exc_21, isr_exc_22, isr_exc_23
-    .quad isr_exc_24, isr_exc_25, isr_exc_26, isr_exc_27
-    .quad isr_exc_28, isr_exc_29, isr_exc_30, isr_exc_31
-
-msg_exc_prefix:   .asciz "[EXC vec=0x"
-msg_exc_err:      .asciz " err=0x"
-msg_exc_rip:      .asciz " rip=0x"
-msg_exc_cr2:      .asciz " cr2=0x"
-msg_exc_cs:       .asciz " cs=0x"
-msg_exc_rsp:      .asciz " rsp=0x"
-msg_exc_end:      .asciz "]\r\n"
 msg_panic_prefix: .asciz "PANIC: "
 msg_panic_at:     .asciz " at "
 msg_crlf:         .asciz "\r\n"

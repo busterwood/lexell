@@ -5,6 +5,7 @@
 .extern syscall_entry
 .extern isr_apic_timer
 .extern isr_virtio_blk
+.extern lxl_install_vectors
 
 /* CoreLocal prefix offsets (must match kernel/tcb.lxl CoreLocal) */
 .equ CL_KERNEL_RSP,          8
@@ -16,6 +17,10 @@
 .equ CL_SOFT_TRAP_MSG_PTR,   160
 .equ CL_SOFT_TRAP_MSG_LEN,   168
 .equ CL_SOFT_TRAP_WHERE_PTR, 176
+.equ CL_IDT_VADDR,           184
+
+/* Header flags (+48), see kernel/elf.lxl. */
+.equ HOTSWAP_OWN_VECTORS,    1
 
 .section .hotswap_hdr, "a"
 .align 8
@@ -28,7 +33,7 @@ hotswap_header:
     .quad syscall_entry           /* +24: syscallRip */
     .quad isr_apic_timer          /* +32: timerRip */
     .quad isr_virtio_blk          /* +40: blkRip */
-    .quad 0                       /* +48: reserved0 */
+    .quad HOTSWAP_OWN_VECTORS     /* +48: flags */
     .quad 0                       /* +56: reserved1 */
 
 .section .text
@@ -38,10 +43,15 @@ hotswap_header:
 lxl_hotswap_enter:
     cli
     mov rsp, qword ptr [rdi + CL_KERNEL_RSP]
+    and rsp, -16
+    /* This image's vectors, before this core can take one. Every core writes the same
+       gates on its way in, with interrupts off: whoever is first in, no core runs the
+       new kernel while a gate still leads to the old one. rdi, rsi, rdx are kept. */
+    mov r8, qword ptr [rdi + CL_IDT_VADDR]
+    call lxl_install_vectors
     mov rcx, 0xff
     xor r8d, r8d
     xor r9d, r9d
-    and rsp, -16
     call onUserFault
 
 /* _Noreturn void rt_kernel_panic(const uint8_t *msg, size_t len, const char *where) */

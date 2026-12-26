@@ -18,6 +18,8 @@ cluster (scripts/lexplex-dev), from the host:
     restarts, a cap holds what the service sends, and bad values are refused;
   - they and the shares hold after the kernel was upgraded while it ran, and after a rollback,
     also to a kernel that lays its send queues out otherwise; what waited goes on;
+  - after that no interrupt or exception leads into the old kernel, and a kernel that would
+    leave some there is refused;
   - a team's users are its own: a grant that would share them with another team or with
     the system is refused."""
 from __future__ import annotations
@@ -29,6 +31,8 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -611,6 +615,60 @@ def pacing(c: Cluster) -> None:
         raise RuntimeError(f"link_mbit=0 was taken: {r.returncode} {r.stdout}{r.stderr}")
 
 
+def idt_gates(c: Cluster, node: int) -> dict[int, int]:
+    """Vector -> handler of every gate the node's CPUs would take, read by QEMU."""
+    with socket.socket(socket.AF_UNIX) as s:
+        s.settimeout(10)
+        s.connect(str(c.d / f"node{node}" / "monitor.sock"))
+
+        def said() -> str:
+            got = b""
+            while not got.endswith(b"(qemu) "):
+                more = s.recv(65536)
+                if not more:
+                    raise RuntimeError(f"node {node}: the monitor closed")
+                got += more
+            return got.decode(errors="replace")
+
+        def ask(command: str) -> str:
+            s.sendall((command + "\n").encode())
+            return said()
+
+        said()
+        base = int(re.search(r"IDT=\s*([0-9a-f]+)", ask("info registers"))[1], 16)
+        dump = ask(f"x /512gx {base:#x}")
+    words = [int(w, 16) for line in re.findall(r"(?m)^[0-9a-f]{16}:((?: 0x[0-9a-f]{16})+)", dump)
+             for w in line.split()]
+    if len(words) != 512:
+        raise RuntimeError(f"node {node}: {len(words)} of 512 words of its IDT:\n{dump[-500:]}")
+    return {v: lo & 0xffff | (lo >> 48) << 16 | (hi & 0xffffffff) << 32
+            for v, (lo, hi) in enumerate(zip(words[::2], words[1::2])) if lo >> 47 & 1}
+
+
+def vectors_lead_into(c: Cluster, node: int, elf: Path, what: str) -> None:
+    """Every gate of the node leads to a handler of the kernel `elf`."""
+    ours = {int(f[0], 16) for f in (ln.split() for ln in e2e.run_checked(["nm", str(elf)]).stdout.splitlines())
+            if len(f) == 3 and f[2].startswith("isr_")}
+    gates = idt_gates(c, node)
+    other = {v: h for v, h in gates.items() if h not in ours}
+    if len(gates) < 46 or other:      # 32 exceptions and 14 interrupts
+        raise RuntimeError(f"{what}: node {node}: {len(gates)} vectors, {len(other)} of them not into the new kernel: "
+                           + ", ".join(f"{v:#x} -> {h:#x}" for v, h in list(other.items())[:6]))
+
+
+def without_flags(elf: Path, out: Path) -> Path:
+    """The kernel with nothing set in its hot-swap header's flags, as one built before them."""
+    b = bytearray(elf.read_bytes())
+    at, size, n = struct.unpack_from("<Q", b, 32)[0], *struct.unpack_from("<HH", b, 54)
+    for i in range(n):
+        offset, vaddr = struct.unpack_from("<QQ", b, at + i * size + 8)
+        if vaddr == 0xffffffff82000000:
+            struct.pack_into("<Q", b, offset + 48, 0)
+            out.write_bytes(b)
+            return out
+    raise RuntimeError(f"no hot-swap header in {elf}")
+
+
 def upgrade(c: Cluster) -> None:
     """The link speed, the caps and the teams' shares hold after the kernel was upgraded while it
     ran, also to one that lays its send queues out otherwise, and after a rollback."""
@@ -619,6 +677,7 @@ def upgrade(c: Cluster) -> None:
         conf = c.d / "keys" / f"node{i}.conf"
         rest = [ln for ln in conf.read_text().splitlines(True) if not ln.startswith("link_mbit=")]
         conf.write_text("".join(rest) + "link_mbit=100\n")
+    os.environ["LEXPLEX_DEV_MONITOR"] = "1"
     c.dev("start")
     # Kernels to change to: 2 and 4 lay the queues out alike, 3 otherwise again.
     import test_lexplex_3node as three
@@ -665,14 +724,16 @@ def upgrade(c: Cluster) -> None:
         return g[0] * 8 / max(g[1], 1) / 1000
 
     def held(when: str) -> None:
-        capped = mbit(pull("cdst", "csrc", 5_000_000))
+        caps = [pull("cdst", "csrc", 5_000_000) for _ in range(3)]
         link = mbit(pull("udst", "usrc", 12_000_000))
         a, b = done(start(("udst", "usrc", 12_000_000), ("fdst", "fsrc", 12_000_000)))
         ratio = a[1] / max(b[1], 1)     # weights 100 and 300: the slower takes 1.5 times as long
-        print(f"  [Gate 64] {when}: cap 20 -> {capped:.1f}, link 100 -> {link:.1f} Mbit/s, "
+        capped = [mbit(g) for g in caps]
+        print(f"  [Gate 64] {when}: cap 20 -> {', '.join(f'{x:.1f}' for x in capped)} Mbit/s "
+              f"({', '.join(str(g[1]) for g in caps)} ms), link 100 -> {link:.1f} Mbit/s, "
               f"share 300 over 100 -> {ratio:.2f} times as fast", flush=True)
-        if not 14 <= capped <= 21:
-            raise RuntimeError(f"{when}: {capped:.1f} Mbit/s with a cap of 20")
+        if not all(14 <= x <= 19 for x in capped):        # 18.2 when all of it is counted
+            raise RuntimeError(f"{when}: {max(capped):.1f} Mbit/s with a cap of 20")
         if not 60 <= link <= 101:
             raise RuntimeError(f"{when}: {link:.1f} Mbit/s on a link of 100")
         if ratio < 1.25:
@@ -700,6 +761,7 @@ def upgrade(c: Cluster) -> None:
         for i in nodes:
             until(f"node {i} has its settings again after {what}", 10,
                   lambda: all(now > was for now, was in zip(counts(i), before[i])))
+            vectors_lead_into(c, i, elf[2 if more else v], what)     # a rollback is to 2
 
     until("every node's kernel has the settings", 20, lambda: all(all(counts(i)) for i in range(3)))
     held("before")
@@ -709,6 +771,12 @@ def upgrade(c: Cluster) -> None:
     held("after the rollback")
     swap(4, range(3), "upgrade, queues laid out alike")
     held("after the second upgrade")
+    old = without_flags(elf[4], c.d / "kernel_old.elf")
+    out = c.as_operator("admin", "kernel", "rollout", str(old), "--version", "0.2.5-gate64", "--canary", "1")
+    if '"status":"ROLLED_BACK"' not in out or "hot-swap refused: the image does not write its own" not in c.console(1):
+        raise RuntimeError(f"a kernel without its own vectors was not refused: {out}")
+    vectors_lead_into(c, 1, elf[4], "a refused kernel")
+    print("  [Gate 64] a kernel that would leave vectors behind is refused, and node 1 runs as it did", flush=True)
 
 
 def uid_ranges(c: Cluster) -> None:

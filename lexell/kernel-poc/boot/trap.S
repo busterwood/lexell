@@ -954,39 +954,7 @@ lxl_do_hotswap:
     mov ecx, 0xc0000082
     wrmsr
 
-    /* If Core 0 requested IDT update, patch vectors 0x20 (timer) & 0x30 (virtio_blk) */
-    cmp byte ptr [rdi + CL_HOTSWAP_UPDATE_IDT], 0
-    je .Lhs_skip_idt
-    mov r8, qword ptr [rdi + CL_IDT_VADDR]
-    test r8, r8
-    jz .Lhs_skip_idt
-
-    mov rax, qword ptr [rdi + CL_HOTSWAP_TIMER_RIP]
-    lea r9, [r8 + (0x20 * 16)]
-    mov word ptr  [r9 + 0], ax
-    mov word ptr  [r9 + 2], 0x08
-    mov byte ptr  [r9 + 4], 0
-    mov byte ptr  [r9 + 5], 0x8e
-    shr rax, 16
-    mov word ptr  [r9 + 6], ax
-    shr rax, 16
-    mov dword ptr [r9 + 8], eax
-    mov dword ptr [r9 + 12], 0
-
-    mov rax, qword ptr [rdi + CL_HOTSWAP_BLK_RIP]
-    lea r9, [r8 + (0x30 * 16)]
-    mov word ptr  [r9 + 0], ax
-    mov word ptr  [r9 + 2], 0x08
-    mov byte ptr  [r9 + 4], 0
-    mov byte ptr  [r9 + 5], 0x8e
-    shr rax, 16
-    mov word ptr  [r9 + 6], ax
-    shr rax, 16
-    mov dword ptr [r9 + 8], eax
-    mov dword ptr [r9 + 12], 0
-
-    mov byte ptr [rdi + CL_HOTSWAP_UPDATE_IDT], 0
-.Lhs_skip_idt:
+    /* The next kernel writes the vectors itself, on entry. */
     mov rcx, qword ptr [rdi + CL_HOTSWAP_ENTER_RIP]
     mov rsp, qword ptr [rdi + CL_KERNEL_RSP]
     mov rsi, qword ptr [rdi + CL_TX_RING_PTR]
@@ -1107,7 +1075,276 @@ lxl_do_svm_vmrun:
     mov qword ptr [rdi + CL_LAST_TSC], rax
     jmp lxl_recover_to_scheduler
 
+/* -------------------------------------------------------------------------
+ * The interrupt vectors. Both kernel images link this file: boot.S and
+ * lxl_hotswap_enter (hotswap_v2.S) write the IDT from the one list below.
+ * A swap to an image without that is refused (elf.lxl), so a kernel never
+ * runs on vectors of the image before it.
+ * ------------------------------------------------------------------------- */
+
+/* r8 = the IDT. Writes every gate of lxl_vectors; clobbers rax, rcx, r9, r10, r11 only.
+   All cores share the IDT and others may be running, so a gate changes by aligned 8-byte
+   stores: first the upper half (the same for every kernel image, or the gate is not
+   present yet), then the word with the present bit and the rest of the address. A core
+   that takes the vector meanwhile finds the old handler or the new one. */
+.global lxl_install_vectors
+lxl_install_vectors:
+    lea r9, [rip + lxl_vectors]
+    lea r10, [rip + lxl_vectors_end]
+.Lvec_next:
+    mov rcx, qword ptr [r9]             /* vector */
+    shl rcx, 4
+    add rcx, r8                         /* its gate */
+    mov rax, qword ptr [r9 + 8]         /* handler */
+    mov r11, rax
+    shr r11, 32
+    mov qword ptr [rcx + 8], r11
+    mov r11, rax
+    shr r11, 16
+    shl r11, 48                         /* handler bits 16..31 */
+    and eax, 0xffff
+    or  rax, r11
+    mov r11, 0x00008e0000080000         /* present, ring 0 interrupt gate, IST 0, CS 0x08 */
+    or  rax, r11
+    mov qword ptr [rcx], rax
+    add r9, 16
+    cmp r9, r10
+    jb .Lvec_next
+    ret
+
+.macro EXC_NOERR vec
+.align 8
+isr_exc_\vec:
+    push 0
+    push \vec
+    jmp isr_exception_common
+.endm
+
+.macro EXC_ERR vec
+.align 8
+isr_exc_\vec:
+    push \vec
+    jmp isr_exception_common
+.endm
+
+EXC_NOERR 0
+EXC_NOERR 1
+EXC_NOERR 2
+EXC_NOERR 3
+EXC_NOERR 4
+EXC_NOERR 5
+EXC_NOERR 6
+EXC_NOERR 7
+EXC_ERR   8
+EXC_NOERR 9
+EXC_ERR   10
+EXC_ERR   11
+EXC_ERR   12
+EXC_ERR   13
+EXC_ERR   14
+EXC_NOERR 15
+EXC_NOERR 16
+EXC_ERR   17
+EXC_NOERR 18
+EXC_NOERR 19
+EXC_NOERR 20
+EXC_ERR   21
+EXC_NOERR 22
+EXC_NOERR 23
+EXC_NOERR 24
+EXC_NOERR 25
+EXC_NOERR 26
+EXC_NOERR 27
+EXC_NOERR 28
+EXC_ERR   29
+EXC_ERR   30
+EXC_NOERR 31
+
+.align 16
+isr_exception_common:
+    cli
+    cld
+    test byte ptr [rsp + 24], 3
+    jnz .Lexc_from_user
+
+    mov r12, qword ptr [rsp + 0]        /* vec */
+    mov r13, qword ptr [rsp + 8]        /* err */
+    mov r14, qword ptr [rsp + 16]       /* rip */
+    mov r15, qword ptr [rsp + 24]       /* cs */
+    mov rbx, qword ptr [rsp + 40]       /* rsp */
+    mov rbp, cr2                        /* cr2 */
+
+    lea rsi, [rip + msg_exc_prefix]
+    call lxl_uart_puts_z
+    mov rdi, r12
+    mov ecx, 2
+    call lxl_uart_put_hex_n
+
+    lea rsi, [rip + msg_exc_err]
+    call lxl_uart_puts_z
+    mov rdi, r13
+    mov ecx, 16
+    call lxl_uart_put_hex_n
+
+    lea rsi, [rip + msg_exc_rip]
+    call lxl_uart_puts_z
+    mov rdi, r14
+    mov ecx, 16
+    call lxl_uart_put_hex_n
+
+    lea rsi, [rip + msg_exc_cr2]
+    call lxl_uart_puts_z
+    mov rdi, rbp
+    mov ecx, 16
+    call lxl_uart_put_hex_n
+
+    lea rsi, [rip + msg_exc_cs]
+    call lxl_uart_puts_z
+    mov rdi, r15
+    mov ecx, 2
+    call lxl_uart_put_hex_n
+
+    lea rsi, [rip + msg_exc_rsp]
+    call lxl_uart_puts_z
+    mov rdi, rbx
+    mov ecx, 16
+    call lxl_uart_put_hex_n
+
+    lea rsi, [rip + msg_exc_end]
+    call lxl_uart_puts_z
+
+.Lhalt_trap:
+    hlt
+    jmp .Lhalt_trap
+
+.Lexc_from_user:
+    swapgs
+    mov dword ptr gs:[CL_IN_USER_MODE], 0
+    push r15
+    mov r15, qword ptr gs:[CL_ACTIVE_TCB]
+
+    mov qword ptr [r15 + REG_RAX], rax
+    mov qword ptr [r15 + REG_RBX], rbx
+    mov qword ptr [r15 + REG_RCX], rcx
+    mov qword ptr [r15 + REG_RDX], rdx
+    mov qword ptr [r15 + REG_RSI], rsi
+    mov qword ptr [r15 + REG_RDI], rdi
+    mov qword ptr [r15 + REG_RBP], rbp
+    mov qword ptr [r15 + REG_R8],  r8
+    mov qword ptr [r15 + REG_R9],  r9
+    mov qword ptr [r15 + REG_R10], r10
+    mov qword ptr [r15 + REG_R11], r11
+    mov qword ptr [r15 + REG_R12], r12
+    mov qword ptr [r15 + REG_R13], r13
+    mov qword ptr [r15 + REG_R14], r14
+    pop rax
+    mov qword ptr [r15 + REG_R15], rax
+
+    mov rax, qword ptr [rsp + 16]
+    mov qword ptr [r15 + REG_RIP], rax
+    mov rax, qword ptr [rsp + 32]
+    mov qword ptr [r15 + REG_RFLAGS], rax
+    mov rax, qword ptr [rsp + 40]
+    mov qword ptr [r15 + REG_RSP], rax
+    mov byte ptr  [r15 + TCB_ENTRY_MODE], 0 /* MODE_IRET = 0 */
+
+    mov rcx, qword ptr [rsp + 0]        /* arg4: vec */
+    mov r8,  qword ptr [rsp + 8]        /* arg5: err */
+    mov r9,  cr2                        /* arg6: cr2 */
+
+    mov rsp, qword ptr gs:[CL_KERNEL_RSP]
+    and rsp, -16
+
+    rdgsbase rdi                        /* arg1: &CoreLocal */
+    mov rsi, qword ptr [rdi + CL_TX_RING_PTR]
+    mov rdx, qword ptr [rdi + CL_RX_RING_PTR]
+    call onUserFault
+
+/* Write byte in AL to COM1 (Core 0 only). Preserves RDI/RSI/RDX/RCX/RBX. */
+.global lxl_uart_putc
+lxl_uart_putc:
+    push rdx
+    push rcx
+    mov cl, al
+    mov dx, 0x3fd
+.Ltx_ready:
+    in al, dx
+    test al, 0x20
+    jz .Ltx_ready
+    mov dx, 0x3f8
+    mov al, cl
+    out dx, al
+    pop rcx
+    pop rdx
+    ret
+
+/* Print NUL-terminated string in RSI on COM1 (Core 0 only). */
+.global lxl_uart_puts_z
+lxl_uart_puts_z:
+    lodsb
+    test al, al
+    jz .Luart_puts_z_done
+    call lxl_uart_putc
+    jmp lxl_uart_puts_z
+.Luart_puts_z_done:
+    ret
+
+/* Print ECX hex nibbles of RDI (MSB first) to COM1. Preserves RBX, RBP, R12..R15. */
+lxl_uart_put_hex_n:
+    test ecx, ecx
+    jz .Lhex_done
+    mov r8d, ecx
+    shl r8d, 2
+.Lhex_loop:
+    sub r8d, 4
+    mov rax, rdi
+    mov cl, r8b
+    shr rax, cl
+    and al, 0x0f
+    cmp al, 10
+    jb .Lhex_digit
+    add al, ('a' - 10)
+    jmp .Lhex_emit
+.Lhex_digit:
+    add al, '0'
+.Lhex_emit:
+    call lxl_uart_putc
+    test r8d, r8d
+    jnz .Lhex_loop
+.Lhex_done:
+    ret
+
 .section .rodata
+/* (vector, handler): a new vector goes here and nowhere else. */
+.align 8
+lxl_vectors:
+.irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    .quad \n, isr_exc_\n
+.endr
+    .quad 0x20, isr_apic_timer
+    .quad 0x21, isr_ipi_wake
+    .quad 0x30, isr_virtio_blk
+    .quad 0x34, isr_nvme_irq
+    .quad 0x35, isr_vfio_irq
+    .quad 0x36, isr_vfio_irq1
+    .quad 0x37, isr_vfio_irq2
+    .quad 0x38, isr_vfio_irq3
+    .quad 0x39, isr_i8042               /* PS/2 mouse (IRQ12) */
+    .quad 0x3a, isr_i8042               /* PS/2 keyboard (IRQ1) */
+    .quad 0x3b, isr_vfio_irq4
+    .quad 0x3c, isr_vfio_irq5
+    .quad 0x3d, isr_vfio_irq6
+    .quad 0x3e, isr_vfio_irq7
+lxl_vectors_end:
+
+msg_exc_prefix:   .asciz "[EXC vec=0x"
+msg_exc_err:      .asciz " err=0x"
+msg_exc_rip:      .asciz " rip=0x"
+msg_exc_cr2:      .asciz " cr2=0x"
+msg_exc_cs:       .asciz " cs=0x"
+msg_exc_rsp:      .asciz " rsp=0x"
+msg_exc_end:      .asciz "]\r\n"
+
 .align 4
 default_mxcsr:
     .long 0x1f80
