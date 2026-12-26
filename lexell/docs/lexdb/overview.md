@@ -112,5 +112,6 @@ service, libpq's and pgjdbc's `target_session_attrs` / `targetServerType`. See [
   replication to another machine yet.
 - **No parallel query.** One statement runs on one core. Replicas add cores for reads.
 - **Not in memory.** The data lives on disk; the cache (`--cache-mb`) holds what is in use.
-- **Missing subsystems.** No extensions, no full-text search, no partitioning, no triggers, no
+- **No declarative partitioning (by design).** lexdb does not implement `PARTITION BY` or `ATTACH`/`DETACH PARTITION`. Instead, every partitioning workflow is handled without rigid partition keys: zone maps and [skipping indexes](skipping-indexes.md) prune scans, `OP_DELRANGE` plus automatic `FALLOC_FL_PUNCH_HOLE` drop ranges and return disk blocks to the OS, `ARCHIVE TABLE ... WITH (delete = true)` exports and purges any slice to standard ZSTD Apache Parquet atomically, `read_parquet(...)` queries cold archives directly alongside live tables, and `RESTORE TABLE` brings slices back into a live table or a 1 ms fork even after schema evolution. See [Slice archiving & Parquet](archiving.md).
+- **Missing subsystems.** No extensions, no full-text search, no triggers, no
   tablespaces. Collations exist in the SQL Server door only (lexdb's other doors compare text by bytes).

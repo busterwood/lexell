@@ -9,6 +9,17 @@ copy-on-write database fork.
 You get the full cold-tier lifecycle without picking a rigid partition key up front or carrying partitioning
 overhead across the schema, indexes, and planner.
 
+## Why no declarative partitioning — what to use instead
+
+| Classic partition workflow | LexDB equivalent |
+|---|---|
+| Partition pruning on scans | Automatic columnar zone maps & [skipping indexes](skipping-indexes.md) |
+| `DROP TABLE partition` to free disk space | `DELETE ... WHERE <key range>` (`OP_DELRANGE` O(log N) subtree drop) + automatic `FALLOC_FL_PUNCH_HOLE` on `CHECKPOINT` |
+| `DETACH PARTITION` + `pg_dump` / backup | `ARCHIVE TABLE t WHERE ... TO 'slice.parquet' WITH (delete = true)` (or client-side `COPY ... WITH (FORMAT parquet)`) |
+| Querying detached/cold partitions | `SELECT ... FROM read_parquet('slice.parquet')` (column & row-group pruned) + `UNION ALL` with the live table |
+| Re-attaching an old partition after `ALTER TABLE` schema drift | `RESTORE TABLE t FROM 'slice.parquet'` (maps columns by name, fills defaults, ignores dropped cols, coerces widened types, optional `on_conflict = 'nothing'`) |
+| Safe ad-hoc inspection of historical data | `CREATE DATABASE inspect TEMPLATE prod` (1 ms CoW fork) + `RESTORE TABLE` inside the fork |
+
 ## Enabling server-side archives (`--archive-dir`)
 
 Server-side file operations (`ARCHIVE TABLE`, `RESTORE TABLE`, `read_parquet`, and `parquet_metadata`) are

@@ -283,6 +283,35 @@ again, so both take longer than for a plain table.
 
 See [Compressed tables](lexell/docs/lexdb/compression.md).
 
+### 8. Slice archiving & Apache Parquet — instead of declarative partitioning
+
+LexDB deliberately does not ship declarative partitioning (`PARTITION BY`, `ATTACH`/`DETACH PARTITION`). Picking a rigid partition key up front complicates schemas, indexes, and the planner — and every real partitioning job has a cleaner, open-format alternative on ordinary tables:
+
+- **Scan pruning:** automatic columnar zone maps and coarse [skipping indexes](lexell/docs/lexdb/skipping-indexes.md) prune irrelevant blocks without partition routing.
+- **Fast bulk drop + OS space reclamation:** `OP_DELRANGE` drops contiguous primary-key ranges in O(log N), and `FALLOC_FL_PUNCH_HOLE` returns retired freed pages in `data.lxdb` to the OS automatically on `CHECKPOINT` (**−50.4% OS disk blocks in 15.3 ms**).
+- **Archive + drop in one snapshot:** `ARCHIVE TABLE ... WITH (delete = true)` exports any `WHERE` slice to standard ZSTD Apache Parquet and purges it via `OP_DELRANGE` atomically at **1.85M rows/s** (**540.6 ms** for 1M rows at fixed 3.8 GHz) — or stream client-side with zero server config via `COPY ... WITH (FORMAT parquet)`.
+- **Query cold archives without restoring:** `read_parquet(...)` (with column & row-group min/max pruning — **36.4 ms** for a pruned 1-week slice out of 1M rows) and `UNION ALL` combine live and archived rows directly, alongside `parquet_metadata(...)` for footer inspection.
+- **Schema-evolution-safe restore (or 1 ms fork inspection):** `RESTORE TABLE` maps columns by name (filling `DEFAULT`/`NULL` for added columns, skipping dropped columns, coercing widened types, optional `on_conflict = 'nothing'`), and restores 1M rows into an evolved 1 ms copy-on-write fork at **299k rows/s** without touching production.
+
+```sql
+-- Archive + purge in one MVCC snapshot, then return freed OS blocks
+ARCHIVE TABLE metrics WHERE ts < '2025-07-01'
+  TO '2025_h1.parquet' WITH (delete = true);
+CHECKPOINT;
+
+-- Query cold Parquet directly (column & row-group pruned)
+SELECT count(*), avg(temp) FROM read_parquet('2025_h1.parquet')
+  WHERE ts >= '2025-03-01' AND ts < '2025-03-08';
+
+-- Restore into an evolved 1 ms fork without touching production
+CREATE DATABASE inspect_fork TEMPLATE lexdb;
+\c inspect_fork
+ALTER TABLE metrics ADD COLUMN region text DEFAULT 'us-east';
+RESTORE TABLE metrics FROM '2025_h1.parquet' WITH (batch_rows = 200000);
+```
+
+See [Slice archiving & Parquet](lexell/docs/lexdb/archiving.md).
+
 ---
 
 ## Performance out of the box
