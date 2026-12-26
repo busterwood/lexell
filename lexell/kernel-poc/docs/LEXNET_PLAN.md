@@ -1088,3 +1088,68 @@ server's time, and can have other teams' requests refused.
 - *Raw disks* (`/dev/vda`, NVMe, the native rings) are the operator's alone. Their queues are
   per core and stay as they are, with background work limited to 24 of 32 slots.
 - *Nobody else waits*: the same path as today, two additions more.
+
+**Step 4 as built** (`kernel/diskq.lxl`; where it differs from the design above, this holds).
+
+- *Who is next* is chosen as on the network, with the grants' `share` and `urgent_pct`, weighed
+  again when the grants change. The network's scheduler itself is not shared: it works on
+  sockets and bytes, this on requests and time; `catchUp`, `faded` and `classCost` are.
+- *The channel holds one request*, not a few, while others wait. The server asks for more in the
+  call that brings its answers, and the choice is made there, so one keeps it busy. Beside 120
+  hostile threads, team 1's 4 KiB read was 1.2 ms at one, 3.5 ms at two and 20 ms at four.
+  Syncs waiting then go together whatever the number, as they are one write. "Others wait" means:
+  two teams or classes asked within a second. The first request of a second team still waits
+  behind what the server was already given while the first was alone (up to 32).
+- *A long read is cut in 256 KiB pieces* while others wait, and each piece takes its turn; so
+  does each piece of a write longer than 2 MiB. A write is not cut further: one that appends
+  must stay in one piece.
+- *No program is refused for want of a waiting place.* What does not fit the 64 places waits in
+  pages added for it (bounded by the number of tasks); only no memory refuses. The last 8 places
+  are for a team that has none, and a freed place goes to the team that holds fewest.
+- *Lock requests keep their order* (flock, fcntl, the close and exit that release): a close is
+  sent without anybody waiting, and a lock asked for after it must not get there first. Reads,
+  writes and syncs may pass them. A request waiting for a lock is retried at once, as before.
+- *Time* is what `lexfsd` says each request took (ABI version 5: by slot, in the unused part of
+  the channel's first page). A server that says nothing, such as one still running under a
+  kernel swapped live, is charged by sizes. Syncs answered together are one write: its time is
+  divided by what each team had written since it was last all on the device.
+- *Unwritten data:* a team with more than 2 MiB written and not on the device has its next
+  write write it out, while two teams use the server. So another's sync does at most about 2 MiB
+  a team that is not its own.
+- *Live swap:* `LexFsReq` and all that was before in the channel's state are where they were; the
+  new state is at its end, where an old kernel left zeroes. The shared page only gained fields
+  in unused space, so an old server keeps working, and the kernel believes times only from a
+  server that says 5. A swap back to an older kernel while requests wait in the added pages
+  would lose them.
+- *Cost where nobody else asks:* about 0.1 us a request (a cached 4 KiB write 2.55 to 2.64 us,
+  create + close + unlink 6.6 to 6.8 us); nothing measurable where the disk is waited for.
+  The queue does not read the time with `ticksNow()`: that is RDMSR, which KVM traps, and cost
+  1 us a request until replaced.
+- *Not done:* the server's own CPU is not bounded by any of this (step 5), an urgent team's
+  requests are ordered but its program still competes for the CPU as before, and a resource
+  manager's mounts are served in arrival order.
+
+Measured with `benchmarks/disk_shares.py` (QEMU numbers, virtual only: 4 vCPUs, the disk's
+image in memory throttled to 20,000 IOPS and 400 MB/s, lexfsd's cache 4 MiB, shares 1:1, team
+2 with 120 threads; medians of 3 runs, time in us):
+
+| case | p50 before | p50 after | p99 before | p99 after | calls/s before, after | refused before, after |
+|---|---|---|---|---|---|---|
+| read alone | 48 | 48 | 1,082 | 1,085 | 3739, 3738 | 0, 0 |
+| write + fsync alone | 59 | 60 | 1,093 | 1,094 | 6859, 6858 | 0, 0 |
+| 1 MiB stream alone | 2,417 | 2,430 | 5,596 | 5,606 | 394, 394 | 0, 0 |
+| read beside team 2 | 423,882 | 3,450 | 839,020 | 8,371 | 2, 320 | 60,988, 0 |
+| write + fsync beside | 932,349 | 3,587 | 1,089,550 | 10,960 | 1, 253 | 59,665, 0 |
+| stream beside | 739,772 | 4,903 | 838,274 | 15,120 | 2, 189 | 67,950, 0 |
+| read, team 1 urgent | 90,623 | 2,690 | 157,227 | 8,538 | 11, 335 | 8,298, 0 |
+| write + fsync, team 1 urgent | 168,838 | 3,526 | 303,584 | 10,855 | 5, 270 | 14,105, 0 |
+| read, team 2 urgent | 9.8 s | 3,526 | 9.8 s | 9,103 | 0, 281 | 21,487, 0 |
+| write + fsync, team 2 urgent | 22 s | 4,895 | 22 s | 11,747 | 0, 201 | 48,721, 0 |
+| stream, team 2 urgent | 13 s | 5,944 | 15 s | 16,455 | 0, 162 | 37,422, 0 |
+| fsync beside unsynced writes (`--cache-mb 64`) | 232,938 | 15,616 | 923,176 | 17,073 | 3, 66 | 489, 0 |
+
+Team 2 was refused about 550,000 times a second before and never after. It pays for what
+team 1 now gets: beside team 1's stream it moves 181 MB/s where it moved 371. Beside team 1's
+small reads the disk moves 6 to 17 % less in all, as half the server's time goes to reads that
+move little; where team 2 wrote without syncing, its 4.3 GB/s into the cache became the disk's
+400 MB/s.
