@@ -11791,6 +11791,95 @@ pub type NestedDeoptChain = record {
     pub frames: []NestedDeoptFrameDesc
 }
 
+// Unified L2 deopt feedback recorder (shared by root deopt in js_jit.lxl and nested deopt here).
+// Unwraps OP_WIDE, marks sibling x>>>0 ops, tracks IC state/dict/missing/float feedback, and caches flat strings.
+pub fn (vm: mut &Vm) recordDeoptFeedback(fnId: int, baseSlot: int, resumePc: int, deoptAcc: js_val.JsVal, prevDeoptPc: u32) {
+    if fnId < 0 || fnId >= len(vm.functions) || resumePc < 0 || resumePc >= len(vm.functions[fnId].code) { return }
+    let d = js_bc.decodeInst(&vm.functions[fnId].code, resumePc)
+    let dPc = d.instPc
+    let dOp = d.op
+    let dRegA = d.a
+    let dImmBx = d.bx
+    vm.functions[fnId].l2DeoptPc = u32(resumePc)
+    if dOp == js_bc.OP_ADD_R || (dOp >= js_bc.OP_LT_R && dOp <= js_bc.OP_GE_R) || (dOp >= js_bc.OP_JMP_LT_R && dOp <= js_bc.OP_JMP_GE_R) {
+        let lhsV = vm.stkGet(baseSlot + dRegA)
+        if js_val.isNumber(lhsV) && js_val.isNumber(deoptAcc) {
+            js_bc.markFloatPc(mut &vm.functions[fnId], dPc)
+            js_bc.fbMarkDeopt(mut &vm.functions[fnId], dPc, js_bc.FB_DEOPT_OVERFLOW)
+        } else {
+            js_bc.fbMarkDeopt(mut &vm.functions[fnId], dPc, js_bc.FB_DEOPT_SPEC)
+        }
+    } else if dOp == js_bc.OP_USHR_R {
+        js_bc.markFloatPc(mut &vm.functions[fnId], dPc)
+        js_bc.fbMarkDeopt(mut &vm.functions[fnId], dPc, js_bc.FB_DEOPT_OVERFLOW)
+        js_bc.markSiblingUshr0(mut &vm.functions[fnId])
+    } else if dOp == js_bc.OP_SUB_R || dOp == js_bc.OP_MUL_R || dOp == js_bc.OP_MOD_R ||
+              dOp == js_bc.OP_ADD_SMI || dOp == js_bc.OP_SUB_SMI || dOp == js_bc.OP_NEG || dOp == js_bc.OP_INC_R ||
+              dOp == js_bc.OP_DEC_R || dOp == js_bc.OP_LD_PROP_ADD ||
+              dOp == js_bc.OP_JMP_LT_SMI || dOp == js_bc.OP_JMP_EQ_SMI {
+        js_bc.markFloatPc(mut &vm.functions[fnId], dPc)
+        js_bc.fbMarkDeopt(mut &vm.functions[fnId], dPc, js_bc.FB_DEOPT_OVERFLOW)
+    } else if dOp == js_bc.OP_LD_ELEM || dOp == js_bc.OP_ST_ELEM {
+        js_bc.fbMarkDeopt(mut &vm.functions[fnId], dPc, js_bc.FB_DEOPT_ELEM)
+    } else if dOp == js_bc.OP_LD_PROP_IC || dOp == js_bc.OP_LD_THIS_PROP_IC ||
+              dOp == js_bc.OP_ST_PROP_IC || dOp == js_bc.OP_ST_THIS_PROP_IC ||
+              dOp == js_bc.OP_CALL_METH_IC {
+        let icB = vm.functions[fnId].icBaseOff
+        let icI = dImmBx
+        let icSt = vm.ics.getState(icB, icI)
+        let fbSt = if icSt == u16(0) { js_bc.FB_UNINIT }
+                   else if icSt == u16(1) { js_bc.FB_MONO }
+                   else if icSt <= u16(8) { js_bc.FB_POLY }
+                   else { js_bc.FB_MEGA }
+        js_bc.fbObserveState(mut &vm.functions[fnId], dPc, fbSt)
+        let seenBefore = js_bc.fbHasDeopt(&vm.functions[fnId].feedback, dPc, js_bc.FB_DEOPT_SEEN)
+        js_bc.fbMarkDeopt(mut &vm.functions[fnId], dPc, js_bc.FB_DEOPT_SEEN)
+        let nonObjMeth = dOp == js_bc.OP_CALL_METH_IC && !js_val.isObj(vm.stkGet(baseSlot + dRegA))
+        if seenBefore || prevDeoptPc == u32(resumePc) || icSt > u16(1) || nonObjMeth {
+            js_bc.fbMarkDeopt(mut &vm.functions[fnId], dPc, js_bc.FB_DEOPT_SPEC)
+        }
+        let isLoad = dOp == js_bc.OP_LD_PROP_IC || dOp == js_bc.OP_LD_THIS_PROP_IC
+        let isStore = dOp == js_bc.OP_ST_PROP_IC || dOp == js_bc.OP_ST_THIS_PROP_IC
+        if isLoad || isStore {
+            let objR = if dOp == js_bc.OP_LD_THIS_PROP_IC || dOp == js_bc.OP_ST_THIS_PROP_IC { 0 } else { dRegA }
+            let oVal = vm.stkGet(baseSlot + objR)
+            if js_val.isObj(oVal) {
+                let oOff = js_val.asObjOff(oVal)
+                let oSid = vm.h.cellShape(oOff)
+                if icSt == u16(0) && oSid == js_cage.SCHEMA_DICT {
+                    js_bc.fbMarkDeopt(mut &vm.functions[fnId], dPc, js_bc.FB_DEOPT_SPEC)
+                } else if icSt == u16(1) && vm.ics.getFlags(icB, icI) == js_bc.IC_FLAG_OWN {
+                    if isLoad && oSid == vm.ics.getShape(icB, icI, 0) {
+                        let pv = vm.h.readObjSlot(oOff, int(vm.ics.getSlot(icB, icI, 0)))
+                        if js_val.isFloat(pv) { js_bc.markFloatPc(mut &vm.functions[fnId], dPc) }
+                        else if !js_val.isInt(pv) { js_bc.fbMarkDeopt(mut &vm.functions[fnId], dPc, js_bc.FB_DEOPT_SPEC) }
+                    } else if oSid != vm.ics.getShape(icB, icI, 0) && oSid >= js_cage.FIRST_USER_SCHEMA &&
+                              vm.h.lookupSchemaSlot(oSid, vm.ics.getKeySym(icB, icI)) < 0 {
+                        js_bc.fbMarkDeopt(mut &vm.functions[fnId], dPc, js_bc.FB_DEOPT_SPEC)
+                    }
+                }
+            }
+        }
+    } else if dOp == js_bc.OP_JMP_EQ_R || dOp == js_bc.OP_JMP_NE_R ||
+              dOp == js_bc.OP_EQ_LOOSE || dOp == js_bc.OP_NE_LOOSE ||
+              dOp == js_bc.OP_EQ_STRICT || dOp == js_bc.OP_NE_STRICT {
+        let seenEq = js_bc.fbHasDeopt(&vm.functions[fnId].feedback, dPc, js_bc.FB_DEOPT_SEEN)
+        js_bc.fbMarkDeopt(mut &vm.functions[fnId], dPc, js_bc.FB_DEOPT_SEEN)
+        let lvEq = vm.stkGet(baseSlot + dRegA)
+        if js_val.isHeapStr(lvEq) { vm.h.cacheFlatStr(lvEq) }
+        if js_val.isHeapStr(deoptAcc) { vm.h.cacheFlatStr(deoptAcc) }
+        if seenEq || prevDeoptPc == u32(resumePc) || js_val.isStr(lvEq) || js_val.isStr(deoptAcc) || js_val.isObj(lvEq) || js_val.isObj(deoptAcc) {
+            js_bc.fbMarkDeopt(mut &vm.functions[fnId], dPc, js_bc.FB_DEOPT_SPEC)
+        }
+    } else {
+        let seenO = js_bc.fbHasDeopt(&vm.functions[fnId].feedback, dPc, js_bc.FB_DEOPT_SEEN)
+        js_bc.fbMarkDeopt(mut &vm.functions[fnId], dPc, js_bc.FB_DEOPT_SEEN)
+        if seenO || prevDeoptPc == u32(resumePc) || dOp == js_bc.OP_CALL {
+            js_bc.fbMarkDeopt(mut &vm.functions[fnId], dPc, js_bc.FB_DEOPT_SPEC)
+        }
+    }
+}
+
 pub fn (vm: mut &Vm) execNestedDeopt(
     rootFnId: int,
     baseSlot: int,
@@ -11839,32 +11928,9 @@ pub fn (vm: mut &Vm) execNestedDeopt(
     let innerFn = vm.nestedDeoptChains[chainId].frames[nFrames - 1].fnId
     let innerBase = baseSlot + vm.nestedDeoptChains[chainId].frames[nFrames - 1].frameBase
     let innerPc = vm.nestedDeoptChains[chainId].frames[nFrames - 1].resumePc
-    if !isSoft && innerFn >= 0 && innerFn < len(vm.functions) && innerPc >= 0 && innerPc < len(vm.functions[innerFn].code) {
-        let dWord = vm.functions[innerFn].code[innerPc]
-        let dOp = js_bc.opOf(dWord)
+    if !isSoft && innerFn >= 0 && innerFn < len(vm.functions) {
         let prevD = vm.functions[innerFn].l2DeoptPc
-        vm.functions[innerFn].l2DeoptPc = u32(innerPc)
-        if dOp == js_bc.OP_ADD_R || dOp == js_bc.OP_SUB_R || dOp == js_bc.OP_MUL_R || dOp == js_bc.OP_MOD_R ||
-           dOp == js_bc.OP_USHR_R || dOp == js_bc.OP_NEG || dOp == js_bc.OP_INC_R || dOp == js_bc.OP_DEC_R ||
-           dOp == js_bc.OP_ADD_SMI || dOp == js_bc.OP_SUB_SMI || dOp == js_bc.OP_LD_PROP_ADD ||
-           dOp == js_bc.OP_JMP_LT_SMI || dOp == js_bc.OP_JMP_EQ_SMI ||
-           (dOp >= js_bc.OP_LT_R && dOp <= js_bc.OP_GE_R) || (dOp >= js_bc.OP_JMP_LT_R && dOp <= js_bc.OP_JMP_GE_R) {
-            let lhsV = vm.stkGet(innerBase + js_bc.regA(dWord))
-            if js_val.isNumber(lhsV) && js_val.isNumber(startAcc) {
-                js_bc.markFloatPc(mut &vm.functions[innerFn], innerPc)
-                js_bc.fbMarkDeopt(mut &vm.functions[innerFn], innerPc, js_bc.FB_DEOPT_OVERFLOW)
-            } else {
-                js_bc.fbMarkDeopt(mut &vm.functions[innerFn], innerPc, js_bc.FB_DEOPT_SPEC)
-            }
-        } else if dOp == js_bc.OP_LD_ELEM || dOp == js_bc.OP_ST_ELEM {
-            js_bc.fbMarkDeopt(mut &vm.functions[innerFn], innerPc, js_bc.FB_DEOPT_ELEM)
-        } else {
-            let seen = js_bc.fbHasDeopt(&vm.functions[innerFn].feedback, innerPc, js_bc.FB_DEOPT_SEEN)
-            js_bc.fbMarkDeopt(mut &vm.functions[innerFn], innerPc, js_bc.FB_DEOPT_SEEN)
-            if seen || prevD == u32(innerPc) {
-                js_bc.fbMarkDeopt(mut &vm.functions[innerFn], innerPc, js_bc.FB_DEOPT_SPEC)
-            }
-        }
+        vm.recordDeoptFeedback(innerFn, innerBase, innerPc, startAcc, prevD)
     }
     if rootFnId >= 0 && rootFnId < len(vm.functions) && nFrames >= 2 {
         let callPc = vm.nestedDeoptChains[chainId].frames[0].resumePc - 1

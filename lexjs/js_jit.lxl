@@ -7865,10 +7865,7 @@ pub fn (jit: mut &JitEngine) compileFnEx(vm: mut &js_vm.Vm, fnId: int, forceReco
     vm.functions[fnId].tier1SaveRsiRdi = false
     vm.functions[fnId].osrPcs = osrPcs
     vm.functions[fnId].osrAddrs = osrAddrs
-    vm.functions[fnId].codePtrExact = entryAddr
-    vm.functions[fnId].codePtrGeneric = entryAddr
-    vm.functions[fnId].codeHotBytes = hotBytes
-    vm.functions[fnId].codeTotalBytes = hotBytes + coldBytes
+    publishFnCode(mut &vm, fnId, false, entryAddr, u64(0), hotBytes, coldBytes, -1, 0)
     if vm.functions[fnId].forwardCtorSym == js_val.NO_SYM {
         let fsym = detectForwardCtorSym(vm, &vm.functions[fnId])
         if fsym != js_val.NO_SYM { vm.functions[fnId].forwardCtorSym = fsym }
@@ -8252,15 +8249,7 @@ pub fn (jit: mut &JitEngine) compileL2Fn(vm: mut &js_vm.Vm, fnId: int, liveFrame
     vm.functions[fnId].l2OsrPcs = replace(mut &res.osrPcs, [])
     vm.functions[fnId].l2OsrAddrs = l2OsrAddrs
     let regEntryAddr = if res.regEntryOff >= 0 { js_val.intBitsToU64(jit.arenaAddr + hotBase + res.regEntryOff) } else { u64(0) }
-    vm.functions[fnId].l2Compiled = true
-    vm.functions[fnId].srExtraSlots = u16(0)
-    vm.functions[fnId].l2ExtraGcSlots = u16(res.extraGcSlots)
-    vm.functions[fnId].frameSize = u16(baseFrameSz + res.extraGcSlots)
-    vm.functions[fnId].codePtrExact = entryAddr
-    vm.functions[fnId].codePtrGeneric = entryAddr
-    vm.functions[fnId].l2RegEntry = regEntryAddr
-    vm.functions[fnId].codeHotBytes = hotBytes
-    vm.functions[fnId].codeTotalBytes = hotBytes + coldBytes
+    publishFnCode(mut &vm, fnId, true, entryAddr, regEntryAddr, hotBytes, coldBytes, baseFrameSz, res.extraGcSlots)
 
     js_cage.pokeU64(jit.fnTable, fnId * 2, entryAddr)
     if jit.dualWx {
@@ -8554,19 +8543,28 @@ fn decodeL2DeoptDesc(vm: mut &js_vm.Vm, baseSlot: int, descId: int, savePtr: int
     return accVal
 }
 
-// C-ABI Slow-Path Runtime Bridge called from Tier-1 Cold Stubs
-fn markSiblingUshr0(f: mut &js_bc.FunctionHeader) {
-    if len(f.switchTables) == 0 && len(f.code) <= 24000 { return }
-    for spc in 1..len(f.code) {
-        if js_bc.opOf(f.code[spc]) == js_bc.OP_USHR_R {
-            let pIdx = if spc >= 2 && js_bc.opOf(f.code[spc - 1]) == js_bc.OP_WIDE { spc - 2 } else { spc - 1 }
-            let pw = f.code[pIdx]
-            if js_bc.opOf(pw) == js_bc.OP_LDA_SMI && js_bc.immSBx(pw) == 0 {
-                js_bc.markFloatPc(mut &f, spc)
-            }
-        }
+// Single fail-fast publisher for function code pointers (prevents T1 from ever clobbering live L2).
+fn publishFnCode(vm: mut &js_vm.Vm, fnId: int, isL2: bool, entryAddr: u64, regEntryAddr: u64, hotBytes: int, coldBytes: int, baseFrameSz: int, extraGcSlots: int) {
+    if !isL2 && vm.functions[fnId].l2Compiled {
+        eprintln("[LEXJS-INVARIANT] publishFnCode: T1 attempted to clobber live L2 fn#" + intToStr(fnId))
+        return
+    }
+    vm.functions[fnId].l2Compiled = isL2
+    if isL2 || baseFrameSz >= 0 {
+        vm.functions[fnId].srExtraSlots = u16(0)
+        vm.functions[fnId].l2ExtraGcSlots = u16(extraGcSlots)
+        vm.functions[fnId].frameSize = u16(baseFrameSz + extraGcSlots)
+    }
+    vm.functions[fnId].codePtrExact = entryAddr
+    vm.functions[fnId].codePtrGeneric = entryAddr
+    if isL2 { vm.functions[fnId].l2RegEntry = regEntryAddr }
+    if hotBytes >= 0 {
+        vm.functions[fnId].codeHotBytes = hotBytes
+        vm.functions[fnId].codeTotalBytes = hotBytes + coldBytes
     }
 }
+
+// C-ABI Slow-Path Runtime Bridge called from Tier-1 Cold Stubs
 
 fn jitSlowBridge(op: int, fnId: int, arg1: int, arg2: int, accBits: int, rbxAddr: int): int {
     // Fast Zero-Copy In-Place Path: 1 mutex lock, ZERO Vm/JitEngine struct moves (~95% of all bridge calls!)
@@ -9897,104 +9895,8 @@ fn jitSlowBridge(op: int, fnId: int, arg1: int, arg2: int, accBits: int, rbxAddr
         } else if deoptReason == js_l2.DEOPT_REASON_L2 || (deoptReason & 0xFF) == js_l2.DEOPT_REASON_L2_NESTED {
             let prevDeoptPc = if fnId >= 0 && fnId < len(vm.functions) { vm.functions[fnId].l2DeoptPc } else { u32(0xFFFFFFFF) }
             var forcePermDeopt = false
-            if (deoptReason & 0xFF) == js_l2.DEOPT_REASON_L2 && fnId >= 0 && fnId < len(vm.functions) && resumePc >= 0 && resumePc < len(vm.functions[fnId].code) {
-                var dPc = resumePc
-                var dWord = vm.functions[fnId].code[dPc]
-                var dOp = js_bc.opOf(dWord)
-                var dRegA = js_bc.regA(dWord)
-                var dImmBx = js_bc.immBx(dWord)
-                if dOp == js_bc.OP_WIDE && dPc + 1 < len(vm.functions[fnId].code) {
-                    let pw = dWord
-                    dPc += 1
-                    dWord = vm.functions[fnId].code[dPc]
-                    dOp = js_bc.opOf(dWord)
-                    dRegA = (js_bc.regA(pw) << 8) | js_bc.regA(dWord)
-                    dImmBx = (js_bc.immBx(pw) << 16) | js_bc.immBx(dWord)
-                }
-                vm.functions[fnId].l2DeoptPc = u32(resumePc)
-                if dOp == js_bc.OP_ADD_R || (dOp >= js_bc.OP_LT_R && dOp <= js_bc.OP_GE_R) || (dOp >= js_bc.OP_JMP_LT_R && dOp <= js_bc.OP_JMP_GE_R) {
-                    let lhsV = vm.stkGet(baseSlot + dRegA)
-                    if js_val.isNumber(lhsV) && js_val.isNumber(deoptAcc) {
-                        js_bc.markFloatPc(mut &vm.functions[fnId], dPc)
-                        js_bc.fbMarkDeopt(mut &vm.functions[fnId], dPc, js_bc.FB_DEOPT_OVERFLOW)
-                    } else {
-                        js_bc.fbMarkDeopt(mut &vm.functions[fnId], dPc, js_bc.FB_DEOPT_SPEC)
-                    }
-                } else if dOp == js_bc.OP_USHR_R {
-                    js_bc.markFloatPc(mut &vm.functions[fnId], dPc)
-                    js_bc.fbMarkDeopt(mut &vm.functions[fnId], dPc, js_bc.FB_DEOPT_OVERFLOW)
-                    markSiblingUshr0(mut &vm.functions[fnId])
-                } else if dOp == js_bc.OP_SUB_R || dOp == js_bc.OP_MUL_R || dOp == js_bc.OP_MOD_R ||
-                   dOp == js_bc.OP_ADD_SMI || dOp == js_bc.OP_SUB_SMI || dOp == js_bc.OP_NEG || dOp == js_bc.OP_INC_R ||
-                   dOp == js_bc.OP_DEC_R || dOp == js_bc.OP_LD_PROP_ADD ||
-                   dOp == js_bc.OP_JMP_LT_SMI || dOp == js_bc.OP_JMP_EQ_SMI {
-                    js_bc.markFloatPc(mut &vm.functions[fnId], dPc)
-                    js_bc.fbMarkDeopt(mut &vm.functions[fnId], dPc, js_bc.FB_DEOPT_OVERFLOW)
-                } else if dOp == js_bc.OP_LD_ELEM || dOp == js_bc.OP_ST_ELEM {
-                    js_bc.fbMarkDeopt(mut &vm.functions[fnId], dPc, js_bc.FB_DEOPT_ELEM)
-                } else if dOp == js_bc.OP_LD_PROP_IC || dOp == js_bc.OP_LD_THIS_PROP_IC ||
-                          dOp == js_bc.OP_ST_PROP_IC || dOp == js_bc.OP_ST_THIS_PROP_IC ||
-                          dOp == js_bc.OP_CALL_METH_IC {
-                    let icB = vm.functions[fnId].icBaseOff
-                    let icI = dImmBx
-                    let icSt = vm.ics.getState(icB, icI)
-                    let fbSt = if icSt == u16(0) { js_bc.FB_UNINIT }
-                               else if icSt == u16(1) { js_bc.FB_MONO }
-                               else if icSt <= u16(8) { js_bc.FB_POLY }
-                               else { js_bc.FB_MEGA }
-                    js_bc.fbObserveState(mut &vm.functions[fnId], dPc, fbSt)
-                    let seenBefore = js_bc.fbHasDeopt(&vm.functions[fnId].feedback, dPc, js_bc.FB_DEOPT_SEEN)
-                    js_bc.fbMarkDeopt(mut &vm.functions[fnId], dPc, js_bc.FB_DEOPT_SEEN)
-                    let nonObjMeth = dOp == js_bc.OP_CALL_METH_IC && !js_val.isObj(vm.stkGet(baseSlot + dRegA))
-                    if seenBefore || prevDeoptPc == u32(resumePc) || icSt > u16(1) || nonObjMeth {
-                        js_bc.fbMarkDeopt(mut &vm.functions[fnId], dPc, js_bc.FB_DEOPT_SPEC)
-                    }
-                    if dOp == js_bc.OP_LD_PROP_IC || dOp == js_bc.OP_LD_THIS_PROP_IC {
-                        let objR = if dOp == js_bc.OP_LD_THIS_PROP_IC { 0 } else { dRegA }
-                        let oVal = vm.stkGet(baseSlot + objR)
-                        if js_val.isObj(oVal) && icSt == u16(0) &&
-                           vm.h.cellShape(js_val.asObjOff(oVal)) == js_cage.SCHEMA_DICT {
-                            js_bc.fbMarkDeopt(mut &vm.functions[fnId], dPc, js_bc.FB_DEOPT_SPEC)
-                        } else if js_val.isObj(oVal) && icSt == u16(1) && vm.ics.getFlags(icB, icI) == js_bc.IC_FLAG_OWN {
-                            let oOff = js_val.asObjOff(oVal)
-                            let oSid = vm.h.cellShape(oOff)
-                            if oSid == vm.ics.getShape(icB, icI, 0) {
-                                let pv = vm.h.readObjSlot(oOff, int(vm.ics.getSlot(icB, icI, 0)))
-                                if js_val.isFloat(pv) { js_bc.markFloatPc(mut &vm.functions[fnId], dPc) }
-                                else if !js_val.isInt(pv) { js_bc.fbMarkDeopt(mut &vm.functions[fnId], dPc, js_bc.FB_DEOPT_SPEC) }
-                            } else if oSid >= js_cage.FIRST_USER_SCHEMA && vm.h.lookupSchemaSlot(oSid, vm.ics.getKeySym(icB, icI)) < 0 {
-                                js_bc.fbMarkDeopt(mut &vm.functions[fnId], dPc, js_bc.FB_DEOPT_SPEC)
-                            }
-                        }
-                    } else if dOp == js_bc.OP_ST_PROP_IC || dOp == js_bc.OP_ST_THIS_PROP_IC {
-                        let objR = if dOp == js_bc.OP_ST_THIS_PROP_IC { 0 } else { dRegA }
-                        let oVal = vm.stkGet(baseSlot + objR)
-                        if js_val.isObj(oVal) && icSt == u16(1) && vm.ics.getFlags(icB, icI) == js_bc.IC_FLAG_OWN {
-                            let oSid = vm.h.cellShape(js_val.asObjOff(oVal))
-                            if oSid != vm.ics.getShape(icB, icI, 0) && oSid >= js_cage.FIRST_USER_SCHEMA &&
-                               vm.h.lookupSchemaSlot(oSid, vm.ics.getKeySym(icB, icI)) < 0 {
-                                js_bc.fbMarkDeopt(mut &vm.functions[fnId], dPc, js_bc.FB_DEOPT_SPEC)
-                            }
-                        }
-                    }
-                } else if dOp == js_bc.OP_JMP_EQ_R || dOp == js_bc.OP_JMP_NE_R ||
-                          dOp == js_bc.OP_EQ_LOOSE || dOp == js_bc.OP_NE_LOOSE ||
-                          dOp == js_bc.OP_EQ_STRICT || dOp == js_bc.OP_NE_STRICT {
-                    let seenEq = js_bc.fbHasDeopt(&vm.functions[fnId].feedback, dPc, js_bc.FB_DEOPT_SEEN)
-                    js_bc.fbMarkDeopt(mut &vm.functions[fnId], dPc, js_bc.FB_DEOPT_SEEN)
-                    let lvEq = vm.stkGet(baseSlot + dRegA)
-                    if js_val.isHeapStr(lvEq) { vm.h.cacheFlatStr(lvEq) }
-                    if js_val.isHeapStr(deoptAcc) { vm.h.cacheFlatStr(deoptAcc) }
-                    if seenEq || prevDeoptPc == u32(resumePc) || js_val.isStr(lvEq) || js_val.isStr(deoptAcc) || js_val.isObj(lvEq) || js_val.isObj(deoptAcc) {
-                        js_bc.fbMarkDeopt(mut &vm.functions[fnId], dPc, js_bc.FB_DEOPT_SPEC)
-                    }
-                } else {
-                    let seenO = js_bc.fbHasDeopt(&vm.functions[fnId].feedback, dPc, js_bc.FB_DEOPT_SEEN)
-                    js_bc.fbMarkDeopt(mut &vm.functions[fnId], dPc, js_bc.FB_DEOPT_SEEN)
-                    if seenO || prevDeoptPc == u32(resumePc) || dOp == js_bc.OP_CALL {
-                        js_bc.fbMarkDeopt(mut &vm.functions[fnId], dPc, js_bc.FB_DEOPT_SPEC)
-                    }
-                }
+            if (deoptReason & 0xFF) == js_l2.DEOPT_REASON_L2 {
+                vm.recordDeoptFeedback(fnId, baseSlot, resumePc, deoptAcc, prevDeoptPc)
             }
             if fnId >= 0 && fnId < len(vm.functions) && vm.functions[fnId].l2Compiled {
                 vm.functions[fnId].l2Deopts += byte(1)
@@ -10008,11 +9910,7 @@ fn jitSlowBridge(op: int, fnId: int, arg1: int, arg2: int, accBits: int, rbxAddr
                 if t1Ptr != u64(0) {
                     // O(1) restore of existing Tier-1 code (zero recompile overhead, preserves warmed Tier-1 state!)
                     let baseSz = int(vm.functions[fnId].frameSize) - int(vm.functions[fnId].l2ExtraGcSlots)
-                    vm.functions[fnId].l2ExtraGcSlots = u16(0)
-                    vm.functions[fnId].srExtraSlots = u16(0)
-                    vm.functions[fnId].frameSize = u16(baseSz)
-                    vm.functions[fnId].codePtrExact = t1Ptr
-                    vm.functions[fnId].codePtrGeneric = t1Ptr
+                    publishFnCode(mut &vm, fnId, false, t1Ptr, u64(0), -1, 0, baseSz, 0)
                     restoreTier1WithActiveJit(mut &vm, fnId, t1Ptr, permanent)
                 } else {
                     let _ok = compileFnWithActiveJit(mut &vm, fnId, true)
