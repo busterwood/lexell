@@ -14,6 +14,8 @@ cluster (scripts/lexplex-dev), from the host:
   - a program of a service has descriptors 0, 1 and 2 and nothing else of the daemon's,
     also restarted or started by `lexctl exec`, which says when it fails;
   - a grant's share of the link and urgent allowance reach the kernel of every node;
+  - a node's link speed and a service's cap reach the kernel of every node, also one that
+    restarts, a cap holds what the service sends, and bad values are refused;
   - a team's users are its own: a grant that would share them with another team or with
     the system is refused."""
 from __future__ import annotations
@@ -78,14 +80,14 @@ class Cluster:
     def console(self, node: int) -> str:
         return (self.d / f"node{node}" / "console.log").read_text(errors="replace")
 
-    def manifest(self, name: str, node: int, replicas: int, target_port: int, team: str = "dev") -> Path:
+    def manifest(self, name: str, node: int, replicas: int, target_port: int, team: str = "dev", extra: str = "") -> Path:
         root = self.d / "rootfs" / name
         (root / "bin").mkdir(parents=True, exist_ok=True)
         (root / "tmp").mkdir(exist_ok=True)
         shutil.copy2(self.d / "gate64_app", root / "bin" / "app")
         y = self.d / f"{name}.yaml"
         y.write_text(f"team: {team}\nservice: {name}\nrootfs: {root}\nentry: /bin/app\ntarget_node: {node}\n"
-                     f"replicas: {replicas}\nport: 8080\ntarget_port: {target_port}\nmemory: 16M\nexpose_ingress: true\n")
+                     f"replicas: {replicas}\nport: 8080\ntarget_port: {target_port}\nmemory: 16M\nexpose_ingress: true\n" + extra)
         return y
 
 
@@ -544,6 +546,62 @@ def link_shares(c: Cluster) -> None:
         raise RuntimeError(f"a grant with {line!r} was taken")
 
 
+def pacing(c: Cluster) -> None:
+    """A node's link speed and a service's cap reach every node's kernel and hold."""
+    c.dev("stop")
+    for i in range(3):
+        with open(c.d / "keys" / f"node{i}.conf", "a") as f:
+            f.write("link_mbit=400\n")
+    c.dev("start")
+    speed = "sends at most 400 Mbit/s (link_mbit)"
+    until("every node's kernel has the link speed", 20, lambda: all(speed in c.console(n) for n in range(3)))
+
+    def up(name: str, node: int, port: int, extra: str = "") -> str:
+        return c.dev("ctl", "up", "-f", str(c.manifest(name, node, 1, port, extra=extra)), ok=False)
+
+    def rate() -> float:
+        """Mbit/s at which dst on node 2 gets 2.5 MB from src on node 1."""
+        def once():
+            st, body = c.get("dst", f"pull/{vip}/8080/2500000")
+            m = re.match(r"pulled (\d+) ms (\d+)", body)
+            return (int(m[1]), int(m[2])) if st == 200 and m and int(m[1]) > 2500000 else None
+        got, ms = until("the pull", 30, once)
+        return got * 8 / max(ms, 1) / 1000
+
+    vip = re.search(r" vip=([0-9.]+):", up("src", 1, 18090, "cap_mbit: 20\n"))[1]
+    up("dst", 2, 18091)
+    until("src and dst answer", 10, lambda: answers(c, "src") and answers(c, "dst"))
+    capped = "caps of 1 services given to the kernel"
+    until("every node's kernel has the cap", 20, lambda: all(capped in c.console(n) for n in range(3)))
+    held = rate()
+    c.dev("kill", "1")
+    time.sleep(1)
+    c.dev("boot", "1")
+    node_back(c, 1)
+    until("node 1 has its settings again", 30, lambda: speed in c.console(1) and capped in c.console(1))
+    until("src after its node's restart", 30, lambda: answers(c, "src"))
+    again = rate()
+    for what, got in (("capped", held), ("capped, after a restart", again)):
+        if not 14 <= got <= 21:
+            raise RuntimeError(f"{what}: {got:.1f} Mbit/s with a cap of 20")
+    up("src", 1, 18090)
+    until("the cap is gone from every node", 20,
+          lambda: all("caps of 0 services given to the kernel" in c.console(n) for n in range(3)))
+    until("src without its cap", 20, lambda: answers(c, "src"))
+    free = rate()
+    print(f"  [Gate 64] cap 20 Mbit/s: {held:.1f}, after a restart {again:.1f}, without it {free:.1f} Mbit/s", flush=True)
+    if free < 40:
+        raise RuntimeError(f"without its cap src still sends only {free:.1f} Mbit/s")
+    out = up("src", 1, 18090, "cap_mbit: 0\n")
+    if "cap_mbit must be" not in out:
+        raise RuntimeError(f"cap_mbit 0 was taken: {out}")
+    bad = c.d / "bad.conf"
+    bad.write_text((c.d / "keys" / "node0.conf").read_text().replace("link_mbit=400", "link_mbit=0"))
+    r = subprocess.run([str(c.d / "bin" / "lexplex"), "daemon", "--conf", str(bad)], capture_output=True, text=True, timeout=30)
+    if r.returncode == 0 or "link_mbit must be" not in r.stdout + r.stderr:
+        raise RuntimeError(f"link_mbit=0 was taken: {r.returncode} {r.stdout}{r.stderr}")
+
+
 def uid_ranges(c: Cluster) -> None:
     bad: list[str] = []
 
@@ -576,7 +634,7 @@ def uid_ranges(c: Cluster) -> None:
 
 # revoked_team is last: it leaves team qa revoked.
 SECTIONS = [lost_spawn_call, node_restart, crash_and_exit, down_replica, port_takeover, rollback, remove,
-            class_ceiling, descriptors, link_shares, uid_ranges, revoked_team]
+            class_ceiling, descriptors, link_shares, uid_ranges, pacing, revoked_team]
 
 
 def main(only: list[str] | None = None) -> int:

@@ -1,17 +1,56 @@
 /* userspace/gate64_app.c -- the service of tests/test_lexplex_recovery.py: an HTTP
  * responder that can be told how to end.
  *   GET /            "ok port <port> pid <pid> uid <uid> ver <the file /version> tag <argv[2]>"
+ *   GET /bulk/<n>    <n> bytes
+ *   GET /pull/<name>/<port>/<n>  fetches /bulk/<n> of another service: "pulled <bytes> ms <ms>"
  *   GET /exit/<n>    exit with status n
  *   GET /crash       die of SIGSEGV
  *   GET /break       exit with status 1, and again at every start on this port */
 #include <arpa/inet.h>
+#include <netdb.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
+
+static char chunk[65536];
+
+static void bulk(int c, long n) {
+    char h[128];
+    int m = snprintf(h, sizeof(h), "HTTP/1.1 200 OK\r\nContent-Length: %ld\r\nConnection: close\r\n\r\n", n);
+    if (write(c, h, (size_t)m) != m) return;
+    while (n > 0) {
+        long w = write(c, chunk, n < (long)sizeof(chunk) ? (size_t)n : sizeof(chunk));
+        if (w <= 0) return;
+        n -= w;
+    }
+}
+
+static void pull(const char *name, const char *port, long n, char *body, size_t cap) {
+    struct addrinfo hint = { .ai_family = AF_INET, .ai_socktype = SOCK_STREAM }, *ai;
+    if (getaddrinfo(name, port, &hint, &ai)) { snprintf(body, cap, "no address for %s\n", name); return; }
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    struct timeval tv = { .tv_sec = 4 };
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    char q[64];
+    int m = snprintf(q, sizeof(q), "GET /bulk/%ld HTTP/1.1\r\n\r\n", n);
+    if (connect(s, ai->ai_addr, ai->ai_addrlen) || write(s, q, (size_t)m) != m) {
+        snprintf(body, cap, "cannot reach %s\n", name);
+    } else {
+        struct timespec a, b;
+        long got = 0, r;
+        clock_gettime(CLOCK_MONOTONIC, &a);
+        while ((r = read(s, chunk, sizeof(chunk))) > 0) got += r;
+        clock_gettime(CLOCK_MONOTONIC, &b);
+        snprintf(body, cap, "pulled %ld ms %ld\n", got, (b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000);
+    }
+    close(s);
+    freeaddrinfo(ai);
+}
 
 int main(int argc, char **argv) {
     int port = argc > 1 ? atoi(argv[1]) : 8080, one = 1;
@@ -40,6 +79,17 @@ int main(int argc, char **argv) {
         ssize_t len = read(c, q, sizeof(q) - 1);
         if (len <= 0) { close(c); continue; }
         q[len] = 0;
+        long want;
+        char name[32], at[8];
+        if (sscanf(q, "GET /bulk/%ld", &want) == 1) { bulk(c, want); close(c); continue; }
+        if (sscanf(q, "GET /pull/%31[^/]/%7[0-9]/%ld", name, at, &want) == 3) {
+            pull(name, at, want, body, sizeof(body));
+            int m = snprintf(r, sizeof(r), "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+                             "Content-Length: %zu\r\nConnection: close\r\n\r\n%s", strlen(body), body);
+            if (write(c, r, (size_t)m) != m) perror("write");
+            close(c);
+            continue;
+        }
         int n = snprintf(body, sizeof(body), "ok port %d pid %d uid %d ver %s tag %.20s\n",
                          port, (int)getpid(), (int)getuid(), ver, tag);
         int m = snprintf(r, sizeof(r), "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
