@@ -18272,6 +18272,95 @@ fn emitL2CardMarkConservative(b: mut &x64_v3.Buf, objOffReg: int, tmpReg: int) {
     b.movStoreImm8Sib(x64_v3.R14, tmpReg, 1, int(js_cage.CARD_BASE), byte(3))
 }
 
+pub type BumpPlan = record {
+    pub pFull: int
+    pub readyPos: int
+    pub isFollower: bool
+    pub reserveBytes: int
+    pub alignAdd: int
+    pub alignMask: int
+}
+
+pub fn emitBumpAllocFixed(b: mut &x64_v3.Buf, baseReg: int, tmpReg: int, sz: int, align: int): BumpPlan {
+    let alAdd = align - 1
+    let alMask = -align
+    b.movLoad32(baseReg, x64_v3.R14, int(js_cage.CAGE_NURSERY_TOP_OFF))
+    b.add32Imm(baseReg, alAdd); b.and32Imm(baseReg, alMask)
+    b.mov32RR(tmpReg, baseReg); b.add32Imm(tmpReg, sz)
+    b.cmp32Mem(tmpReg, x64_v3.R14, int(js_cage.CAGE_NURSERY_LIM_OFF))
+    let pFull = b.jccRel32(x64_v3.CC_A)
+    let readyPos = b.pos()
+    b.movStore32(x64_v3.R14, int(js_cage.CAGE_NURSERY_TOP_OFF), tmpReg)
+    return BumpPlan{pFull: pFull, readyPos: readyPos, isFollower: false, reserveBytes: sz, alignAdd: alAdd, alignMask: alMask}
+}
+
+pub fn emitInitObjUndefSlots(b: mut &x64_v3.Buf, baseReg: int, nSlots: int, skipMask: int) {
+    let fullMask = (1 << nSlots) - 1
+    if (skipMask & fullMask) == fullMask { return }
+    b.movImm64(x64_v3.R11, js_val.JS_UNDEF)
+    for sk in 0..nSlots {
+        if (skipMask & (1 << sk)) == 0 {
+            b.movStore64Sib(x64_v3.R14, baseReg, 1, 8 + sk * 8, x64_v3.R11)
+        }
+    }
+}
+
+fn emitL2BumpAlloc(ec: mut &L2EmitCtx, cellBytes: int, needAlign64: bool, foldImm: u64): BumpPlan {
+    let isFollower = (foldImm & (u64(1) << 63)) != u64(0)
+    let isLeader = !isFollower && foldImm != u64(0)
+    let reserveBytes = if isLeader { int(foldImm & u64(0xFFFF)) } else { cellBytes }
+    let al = if needAlign64 || (isLeader && ((foldImm >> 16) & u64(1)) != u64(0)) { 64 } else { 32 }
+    if isFollower {
+        ec.hb.movLoad32(x64_v3.R10, x64_v3.R14, int(js_cage.CAGE_NURSERY_TOP_OFF))
+        ec.hb.sub32Imm(x64_v3.R10, int(foldImm & u64(0xFFFF)))
+        return BumpPlan{pFull: -1, readyPos: 0, isFollower: true, reserveBytes: reserveBytes, alignAdd: al - 1, alignMask: -al}
+    }
+    return emitBumpAllocFixed(mut &ec.hb, x64_v3.R10, x64_v3.R11, reserveBytes, al)
+}
+
+fn emitL2BumpColdRefill(ec: mut &L2EmitCtx, ctx: &L2JitCtx, plan: BumpPlan, isSafe: bool, snap: int) {
+    if plan.isFollower { return }
+    append(mut &ec.coldLinks, L2ColdLink{hotPatchAt: plan.pFull, coldTarget: ec.cb.pos()})
+    emitL2FastRefill(ec, ctx, plan.reserveBytes, plan.readyPos)
+    if isSafe {
+        ec.cb.movImm32(x64_v3.RDX, plan.reserveBytes)
+        ec.cb.movImm32(x64_v3.RCX, 0)
+        emitL2BridgeCall(mut &ec.cb, ctx.bridgeAddr, ctx.slowNurseryGcOp, ec.fnId)
+        ec.cb.movLoad32(x64_v3.R10, x64_v3.R14, int(js_cage.CAGE_NURSERY_TOP_OFF))
+        ec.cb.add32Imm(x64_v3.R10, plan.alignAdd); ec.cb.and32Imm(x64_v3.R10, plan.alignMask)
+        ec.cb.mov32RR(x64_v3.R11, x64_v3.R10); ec.cb.add32Imm(x64_v3.R11, plan.reserveBytes)
+        ec.cb.cmp32Mem(x64_v3.R11, x64_v3.R14, int(js_cage.CAGE_NURSERY_LIM_OFF))
+        addColdSoftDeopt(ec, ec.cb.jccRel32(x64_v3.CC_A), snap)
+        append(mut &ec.hotLinks, L2HotLink{coldPatchAt: ec.cb.jmpRel32(), hotTarget: plan.readyPos})
+    } else {
+        addColdSoftDeopt(ec, ec.cb.jmpRel32(), snap)
+    }
+}
+
+fn emitL2BumpInitArrayHdr(hb: mut &x64_v3.Buf, baseReg: int, tmpReg: int, initCap: int, lenVal: u64, flagVal: u64) {
+    hb.movStoreImm32Sib(x64_v3.R14, baseReg, 1, 0, int(js_cage.SCHEMA_ARRAY))
+    if initCap > 0 {
+        hb.mov32RR(tmpReg, baseReg); hb.add32Imm(tmpReg, 32)
+        hb.movStore32Sib(x64_v3.R14, baseReg, 1, 4, tmpReg)
+        hb.movStore32Sib(x64_v3.R14, tmpReg, 1, 0, baseReg)
+        hb.movStoreImm32Sib(x64_v3.R14, tmpReg, 1, 4, initCap)
+    } else {
+        hb.movStoreImm32Sib(x64_v3.R14, baseReg, 1, 4, 0)
+    }
+    if lenVal == js_val.valInt(i32(0)) { hb.movStore64Sib(x64_v3.R14, baseReg, 1, 8, x64_v3.R15) }
+    else { hb.movImm64(tmpReg, lenVal); hb.movStore64Sib(x64_v3.R14, baseReg, 1, 8, tmpReg) }
+    if flagVal == js_val.valInt(i32(0)) { hb.movStore64Sib(x64_v3.R14, baseReg, 1, 16, x64_v3.R15) }
+    else { hb.movImm64(tmpReg, flagVal); hb.movStore64Sib(x64_v3.R14, baseReg, 1, 16, tmpReg) }
+    hb.movStore64Sib(x64_v3.R14, baseReg, 1, 24, x64_v3.R15)
+}
+
+fn emitL2TagObjDst(g: &L2Graph, ec: mut &L2EmitCtx, nid: int, dst: int) {
+    ec.hb.movImm64(x64_v3.R11, js_val.TAG_OBJ)
+    ec.hb.orRR(x64_v3.R10, x64_v3.R11)
+    if dst != x64_v3.R10 { ec.hb.movRR(dst, x64_v3.R10) }
+    if g.nodes[nid].physReg < i32(0) { storeGprToNode(g, ec, nid, dst) }
+}
+
 fn emitL2FastRefill(ec: mut &L2EmitCtx, ctx: &L2JitCtx, needBytes: int, hotTarget: int) {
     if ctx.immixFastRefillAddr == 0 { return }
     if needBytes > 0 { ec.cb.movImm32(x64_v3.R11, needBytes) }
@@ -19976,27 +20065,19 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
         if reIdx >= 0 {
             let patVal = vm.regexes[reIdx].patVal
             let flagsVal = vm.regexes[reIdx].flagsVal
-            ec.hb.movLoad32(x64_v3.RDX, x64_v3.R14, int(js_cage.CAGE_NURSERY_TOP_OFF))
-            ec.hb.add32Imm(x64_v3.RDX, 31)
-            ec.hb.and32Imm(x64_v3.RDX, -32)
-            ec.hb.mov32RR(x64_v3.RCX, x64_v3.RDX)
-            ec.hb.add32Imm(x64_v3.RCX, 32)
-            ec.hb.movLoad32(x64_v3.R8, x64_v3.R14, int(js_cage.CAGE_NURSERY_LIM_OFF))
-            ec.hb.cmp32RR(x64_v3.RCX, x64_v3.R8)
-            let pReFull = ec.hb.jccRel32(x64_v3.CC_A)
-            ec.hb.movStore32(x64_v3.R14, int(js_cage.CAGE_NURSERY_TOP_OFF), x64_v3.RCX)
-            ec.hb.movStoreImm32Sib(x64_v3.R14, x64_v3.RDX, 1, 0, int(js_cage.SCHEMA_REGEXP))
-            ec.hb.movStoreImm32Sib(x64_v3.R14, x64_v3.RDX, 1, 4, reIdx)
-            ec.hb.movImm64(x64_v3.R9, patVal)
-            ec.hb.movStore64Sib(x64_v3.R14, x64_v3.RDX, 1, 8, x64_v3.R9)
-            ec.hb.movImm64(x64_v3.R9, js_val.valInt(i32(0)))
-            ec.hb.movStore64Sib(x64_v3.R14, x64_v3.RDX, 1, 16, x64_v3.R9)
-            ec.hb.movImm64(x64_v3.R9, flagsVal)
-            ec.hb.movStore64Sib(x64_v3.R14, x64_v3.RDX, 1, 24, x64_v3.R9)
+            let plan = emitL2BumpAlloc(ec, 32, false, u64(0))
+            ec.hb.movStoreImm32Sib(x64_v3.R14, x64_v3.R10, 1, 0, int(js_cage.SCHEMA_REGEXP))
+            ec.hb.movStoreImm32Sib(x64_v3.R14, x64_v3.R10, 1, 4, reIdx)
+            ec.hb.movImm64(x64_v3.R11, patVal)
+            ec.hb.movStore64Sib(x64_v3.R14, x64_v3.R10, 1, 8, x64_v3.R11)
+            ec.hb.movStore64Sib(x64_v3.R14, x64_v3.R10, 1, 16, x64_v3.R15)
+            ec.hb.movImm64(x64_v3.R11, flagsVal)
+            ec.hb.movStore64Sib(x64_v3.R14, x64_v3.R10, 1, 24, x64_v3.R11)
             ec.hb.movImm64(x64_v3.RAX, js_val.TAG_OBJ)
-            ec.hb.orRR(x64_v3.RAX, x64_v3.RDX)
+            ec.hb.orRR(x64_v3.RAX, x64_v3.R10)
             let afterRe = ec.hb.pos()
-            append(mut &ec.coldLinks, L2ColdLink{hotPatchAt: pReFull, coldTarget: ec.cb.pos()})
+            append(mut &ec.coldLinks, L2ColdLink{hotPatchAt: plan.pFull, coldTarget: ec.cb.pos()})
+            emitL2FastRefill(ec, ctx, 32, plan.readyPos)
             ec.cb.movImm32(x64_v3.RDX, bx)
             ec.cb.movImm32(x64_v3.RCX, 0)
             emitL2BridgeCall(mut &ec.cb, ctx.bridgeAddr, ctx.slowNewRegexpOp, ec.fnId)
@@ -23437,26 +23518,15 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
         ec.hb.cmp32Imm(x64_v3.R11, int(js_val.TAG16_OBJ))
         addHotDeopt(ec, ec.hb.jccRel32(x64_v3.CC_E), snap)
         // Nursery bump-alloc 32B SCHEMA_ITER cell (fast hole-ring refill, soft-deopt only when ring empty!)
-        ec.hb.movLoad32(x64_v3.R10, x64_v3.R14, int(js_cage.CAGE_NURSERY_TOP_OFF))
-        ec.hb.add32Imm(x64_v3.R10, 31); ec.hb.and32Imm(x64_v3.R10, -32)
-        ec.hb.mov32RR(x64_v3.R11, x64_v3.R10); ec.hb.add32Imm(x64_v3.R11, 32)
-        ec.hb.cmp32Mem(x64_v3.R11, x64_v3.R14, int(js_cage.CAGE_NURSERY_LIM_OFF))
-        let pIterFull = ec.hb.jccRel32(x64_v3.CC_A)
-        let iterReadyPos = ec.hb.pos()
-        ec.hb.movStore32(x64_v3.R14, int(js_cage.CAGE_NURSERY_TOP_OFF), x64_v3.R11)
+        let plan = emitL2BumpAlloc(ec, 32, false, u64(0))
         ec.hb.movStoreImm32Sib(x64_v3.R14, x64_v3.R10, 1, 0, int(js_cage.SCHEMA_ITER))
         ec.hb.movStoreImm32Sib(x64_v3.R14, x64_v3.R10, 1, 4, 0)
         let sR2 = loadGprOrReg(g, ec, srcId, x64_v3.R11)
         ec.hb.movStore64Sib(x64_v3.R14, x64_v3.R10, 1, 8, sR2)
         ec.hb.movStore64Sib(x64_v3.R14, x64_v3.R10, 1, 16, x64_v3.R15)
         ec.hb.movStore64Sib(x64_v3.R14, x64_v3.R10, 1, 24, x64_v3.R15)
-        ec.hb.movImm64(x64_v3.R11, js_val.TAG_OBJ)
-        ec.hb.orRR(x64_v3.R10, x64_v3.R11)
-        if dst != x64_v3.R10 { ec.hb.movRR(dst, x64_v3.R10) }
-        append(mut &ec.coldLinks, L2ColdLink{hotPatchAt: pIterFull, coldTarget: ec.cb.pos()})
-        emitL2FastRefill(ec, ctx, 32, iterReadyPos)
-        addColdSoftDeopt(ec, ec.cb.jmpRel32(), snap)
-        if nd.physReg < i32(0) { storeGprToNode(g, ec, nid, dst) }
+        emitL2BumpColdRefill(ec, ctx, plan, false, snap)
+        emitL2TagObjDst(g, ec, nid, dst)
         return
     }
     if op == L2_ITER_NEXT {
@@ -24808,70 +24878,27 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
     if op == L2_NEW_OBJ {
         let sid = int(nd.a); let cap7 = nd.b != i32(0); let skipMask = int(nd.c)
         let cellBytes = if cap7 { 64 } else { 32 }
-        let foldImm = nd.imm64
-        let isFoldFollower = (foldImm & (u64(1) << 63)) != u64(0)
-        let isFoldLeader = !isFoldFollower && foldImm != u64(0)
-        let reserveBytes = if isFoldLeader { int(foldImm & u64(0xFFFF)) } else { cellBytes }
-        let needAlign64 = cap7 || (isFoldLeader && ((foldImm >> 16) & u64(1)) != u64(0))
-        let alignAdd = if needAlign64 { 63 } else { 31 }
-        let alignMask = if needAlign64 { -64 } else { -32 }
+        let isFoldLeader = ((nd.imm64 & (u64(1) << 63)) == u64(0)) && nd.imm64 != u64(0)
         let dst = if nd.physReg >= i32(0) { int(nd.physReg) } else { x64_v3.R10 }
         let isSafeNew = (nd.flags & NF_SAFEPOINT) != u16(0)
-        var pNurseryFull = -1; var objReadyPos = 0
-        if isFoldFollower {
-            ec.hb.movLoad32(x64_v3.R10, x64_v3.R14, int(js_cage.CAGE_NURSERY_TOP_OFF))
-            ec.hb.sub32Imm(x64_v3.R10, int(foldImm & u64(0xFFFF)))
-        } else {
-            // Inline Nursery bump-pointer alloc (64B-aligned for cap7! Cold SLOW_NEW_OBJ bridge when safepoint!)
-            ec.hb.movLoad32(x64_v3.R10, x64_v3.R14, int(js_cage.CAGE_NURSERY_TOP_OFF))
-            ec.hb.add32Imm(x64_v3.R10, alignAdd)
-            ec.hb.and32Imm(x64_v3.R10, alignMask)
-            ec.hb.mov32RR(x64_v3.R11, x64_v3.R10)
-            ec.hb.add32Imm(x64_v3.R11, reserveBytes)
-            ec.hb.cmp32Mem(x64_v3.R11, x64_v3.R14, int(js_cage.CAGE_NURSERY_LIM_OFF))
-            pNurseryFull = ec.hb.jccRel32(x64_v3.CC_A)
-            objReadyPos = ec.hb.pos()
-            ec.hb.movStore32(x64_v3.R14, int(js_cage.CAGE_NURSERY_TOP_OFF), x64_v3.R11)
-        }
+        let plan = emitL2BumpAlloc(ec, cellBytes, cap7, nd.imm64)
         ec.hb.movStoreImm32Sib(x64_v3.R14, x64_v3.R10, 1, 0, sid)
         ec.hb.movStoreImm32Sib(x64_v3.R14, x64_v3.R10, 1, 4, if cap7 { 1 } else { 0 })
-        let nSlots = if cap7 { 7 } else { 3 }
-        let fullMask = (1 << nSlots) - 1
-        if (skipMask & fullMask) != fullMask {
-            ec.hb.movImm64(x64_v3.R11, js_val.JS_UNDEF)
-            for sk in 0..nSlots {
-                if (skipMask & (1 << sk)) == 0 {
-                    ec.hb.movStore64Sib(x64_v3.R14, x64_v3.R10, 1, 8 + sk * 8, x64_v3.R11)
-                }
-            }
-        }
+        emitInitObjUndefSlots(mut &ec.hb, x64_v3.R10, if cap7 { 7 } else { 3 }, skipMask)
         ec.hb.movImm64(x64_v3.R11, js_val.TAG_OBJ)
         ec.hb.orRR(x64_v3.R10, x64_v3.R11)
         if dst != x64_v3.R10 { ec.hb.movRR(dst, x64_v3.R10) }
         let afterObj = ec.hb.pos()
-        if !isFoldFollower {
-            let coldObj = ec.cb.pos()
-            append(mut &ec.coldLinks, L2ColdLink{hotPatchAt: pNurseryFull, coldTarget: coldObj})
-            emitL2FastRefill(ec, ctx, reserveBytes, objReadyPos)
-            if isFoldLeader && isSafeNew {
-                ec.cb.movImm32(x64_v3.RDX, reserveBytes)
-                ec.cb.movImm32(x64_v3.RCX, 0)
-                emitL2BridgeCall(mut &ec.cb, ctx.bridgeAddr, ctx.slowNurseryGcOp, ec.fnId)
-                ec.cb.movLoad32(x64_v3.R10, x64_v3.R14, int(js_cage.CAGE_NURSERY_TOP_OFF))
-                ec.cb.add32Imm(x64_v3.R10, alignAdd); ec.cb.and32Imm(x64_v3.R10, alignMask)
-                ec.cb.mov32RR(x64_v3.R11, x64_v3.R10); ec.cb.add32Imm(x64_v3.R11, reserveBytes)
-                ec.cb.cmp32Mem(x64_v3.R11, x64_v3.R14, int(js_cage.CAGE_NURSERY_LIM_OFF))
-                addColdSoftDeopt(ec, ec.cb.jccRel32(x64_v3.CC_A), snap)
-                append(mut &ec.hotLinks, L2HotLink{coldPatchAt: ec.cb.jmpRel32(), hotTarget: objReadyPos})
-            } else if isSafeNew {
-                ec.cb.movImm32(x64_v3.RDX, sid)
-                ec.cb.movImm32(x64_v3.RCX, if cap7 { 1 } else { 0 })
-                emitL2BridgeCall(mut &ec.cb, ctx.bridgeAddr, ctx.slowNewObjOp, ec.fnId)
-                if dst != x64_v3.RAX { ec.cb.movRR(dst, x64_v3.RAX) }
-                append(mut &ec.hotLinks, L2HotLink{coldPatchAt: ec.cb.jmpRel32(), hotTarget: afterObj})
-            } else {
-                addColdSoftDeopt(ec, ec.cb.jmpRel32(), snap)
-            }
+        if !plan.isFollower && isSafeNew && !isFoldLeader {
+            append(mut &ec.coldLinks, L2ColdLink{hotPatchAt: plan.pFull, coldTarget: ec.cb.pos()})
+            emitL2FastRefill(ec, ctx, plan.reserveBytes, plan.readyPos)
+            ec.cb.movImm32(x64_v3.RDX, sid)
+            ec.cb.movImm32(x64_v3.RCX, if cap7 { 1 } else { 0 })
+            emitL2BridgeCall(mut &ec.cb, ctx.bridgeAddr, ctx.slowNewObjOp, ec.fnId)
+            if dst != x64_v3.RAX { ec.cb.movRR(dst, x64_v3.RAX) }
+            append(mut &ec.hotLinks, L2HotLink{coldPatchAt: ec.cb.jmpRel32(), hotTarget: afterObj})
+        } else {
+            emitL2BumpColdRefill(ec, ctx, plan, isSafeNew, snap)
         }
         if nd.physReg < i32(0) { storeGprToNode(g, ec, nid, dst) }
         return
@@ -24879,37 +24906,9 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
     if op == L2_NEW_ARR {
         let argStart = int(nd.a); let count = int(nd.b); let initCap = int(nd.c)
         let totalBytes = 32 + (if initCap > 0 { 8 + initCap * 8 } else { 0 })
-        let foldImm = nd.imm64
-        let isFoldFollower = (foldImm & (u64(1) << 63)) != u64(0)
-        let isFoldLeader = !isFoldFollower && foldImm != u64(0)
-        let reserveBytes = if isFoldLeader { int(foldImm & u64(0xFFFF)) } else { totalBytes }
-        let needAlign64 = isFoldLeader && ((foldImm >> 16) & u64(1)) != u64(0)
-        let alignAdd = if needAlign64 { 63 } else { 31 }
-        let alignMask = if needAlign64 { -64 } else { -32 }
         let dst = if nd.physReg >= i32(0) { int(nd.physReg) } else { x64_v3.R10 }
         let isSafeArr = (nd.flags & NF_SAFEPOINT) != u16(0)
-        var pArrFull = -1; var allocReadyPos = 0
-        if isFoldFollower {
-            ec.hb.movLoad32(x64_v3.R10, x64_v3.R14, int(js_cage.CAGE_NURSERY_TOP_OFF))
-            ec.hb.sub32Imm(x64_v3.R10, int(foldImm & u64(0xFFFF)))
-        } else {
-            ec.hb.movLoad32(x64_v3.R10, x64_v3.R14, int(js_cage.CAGE_NURSERY_TOP_OFF))
-            ec.hb.add32Imm(x64_v3.R10, alignAdd); ec.hb.and32Imm(x64_v3.R10, alignMask)
-            ec.hb.mov32RR(x64_v3.R11, x64_v3.R10); ec.hb.add32Imm(x64_v3.R11, reserveBytes)
-            ec.hb.cmp32Mem(x64_v3.R11, x64_v3.R14, int(js_cage.CAGE_NURSERY_LIM_OFF))
-            pArrFull = ec.hb.jccRel32(x64_v3.CC_A)
-            allocReadyPos = ec.hb.pos()
-            ec.hb.movStore32(x64_v3.R14, int(js_cage.CAGE_NURSERY_TOP_OFF), x64_v3.R11)
-        }
-        ec.hb.movStoreImm32Sib(x64_v3.R14, x64_v3.R10, 1, 0, int(js_cage.SCHEMA_ARRAY))
-        if initCap > 0 {
-            ec.hb.mov32RR(x64_v3.R11, x64_v3.R10); ec.hb.add32Imm(x64_v3.R11, 32)
-            ec.hb.movStore32Sib(x64_v3.R14, x64_v3.R10, 1, 4, x64_v3.R11)
-            ec.hb.movStore32Sib(x64_v3.R14, x64_v3.R11, 1, 0, x64_v3.R10)
-            ec.hb.movStoreImm32Sib(x64_v3.R14, x64_v3.R11, 1, 4, initCap)
-        } else {
-            ec.hb.movStoreImm32Sib(x64_v3.R14, x64_v3.R10, 1, 4, 0)
-        }
+        let plan = emitL2BumpAlloc(ec, totalBytes, false, nd.imm64)
         var arrFlags = i32(0)
         var allConst = count > 0
         if count > 0 {
@@ -24931,11 +24930,7 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
             }
             arrFlags = if allI32 { js_cage.ARR_FLAG_PURE_I32 } else if anyRef { js_cage.ARR_FLAG_HAS_REF } else { i32(0) }
         }
-        ec.hb.movImm64(x64_v3.R11, js_val.valInt(i32(count)))
-        ec.hb.movStore64Sib(x64_v3.R14, x64_v3.R10, 1, 8, x64_v3.R11)
-        ec.hb.movImm64(x64_v3.R11, js_val.valInt(arrFlags))
-        ec.hb.movStore64Sib(x64_v3.R14, x64_v3.R10, 1, 16, x64_v3.R11)
-        ec.hb.movStore64Sib(x64_v3.R14, x64_v3.R10, 1, 24, x64_v3.R15)
+        emitL2BumpInitArrayHdr(mut &ec.hb, x64_v3.R10, x64_v3.R11, initCap, js_val.valInt(i32(count)), js_val.valInt(arrFlags))
         if initCap > 0 {
             if allConst {
                 for ei in 0..count {
@@ -24966,28 +24961,8 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
                 ec.hb.pop(x64_v3.R10); ec.rspDelta -= 8
             }
         }
-        ec.hb.movImm64(x64_v3.R11, js_val.TAG_OBJ)
-        ec.hb.orRR(x64_v3.R10, x64_v3.R11)
-        if dst != x64_v3.R10 { ec.hb.movRR(dst, x64_v3.R10) }
-        if !isFoldFollower {
-            let coldArr = ec.cb.pos()
-            append(mut &ec.coldLinks, L2ColdLink{hotPatchAt: pArrFull, coldTarget: coldArr})
-            emitL2FastRefill(ec, ctx, reserveBytes, allocReadyPos)
-            if isSafeArr {
-                ec.cb.movImm32(x64_v3.RDX, reserveBytes)
-                ec.cb.movImm32(x64_v3.RCX, 0)
-                emitL2BridgeCall(mut &ec.cb, ctx.bridgeAddr, ctx.slowNurseryGcOp, ec.fnId)
-                ec.cb.movLoad32(x64_v3.R10, x64_v3.R14, int(js_cage.CAGE_NURSERY_TOP_OFF))
-                ec.cb.add32Imm(x64_v3.R10, alignAdd); ec.cb.and32Imm(x64_v3.R10, alignMask)
-                ec.cb.mov32RR(x64_v3.R11, x64_v3.R10); ec.cb.add32Imm(x64_v3.R11, reserveBytes)
-                ec.cb.cmp32Mem(x64_v3.R11, x64_v3.R14, int(js_cage.CAGE_NURSERY_LIM_OFF))
-                addColdSoftDeopt(ec, ec.cb.jccRel32(x64_v3.CC_A), snap)
-                append(mut &ec.hotLinks, L2HotLink{coldPatchAt: ec.cb.jmpRel32(), hotTarget: allocReadyPos})
-            } else {
-                addColdSoftDeopt(ec, ec.cb.jmpRel32(), snap)
-            }
-        }
-        if nd.physReg < i32(0) { storeGprToNode(g, ec, nid, dst) }
+        emitL2BumpColdRefill(ec, ctx, plan, isSafeArr, snap)
+        emitL2TagObjDst(g, ec, nid, dst)
         return
     }
     if op == L2_NEW_ARR_LEN {
@@ -25009,66 +24984,17 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
         if constLen >= 0 {
             // Compile-time constant small length (0..16, e.g. `new Array(4)` in Storage!) — ZERO loop!
             let totalBytes = 32 + (if constLen > 0 { 8 + constLen * 8 } else { 0 })
-            let foldImm = nd.imm64
-            let isFoldFollower = (foldImm & (u64(1) << 63)) != u64(0)
-            let isFoldLeader = !isFoldFollower && foldImm != u64(0)
-            let reserveBytes = if isFoldLeader { int(foldImm & u64(0xFFFF)) } else { totalBytes }
-            let needAlign64 = isFoldLeader && ((foldImm >> 16) & u64(1)) != u64(0)
-            let alignAdd = if needAlign64 { 63 } else { 31 }
-            let alignMask = if needAlign64 { -64 } else { -32 }
-            var pCLFull = -1; var clReadyPos = 0
-            if isFoldFollower {
-                ec.hb.movLoad32(x64_v3.R10, x64_v3.R14, int(js_cage.CAGE_NURSERY_TOP_OFF))
-                ec.hb.sub32Imm(x64_v3.R10, int(foldImm & u64(0xFFFF)))
-            } else {
-                ec.hb.movLoad32(x64_v3.R10, x64_v3.R14, int(js_cage.CAGE_NURSERY_TOP_OFF))
-                ec.hb.add32Imm(x64_v3.R10, alignAdd); ec.hb.and32Imm(x64_v3.R10, alignMask)
-                ec.hb.mov32RR(x64_v3.R11, x64_v3.R10); ec.hb.add32Imm(x64_v3.R11, reserveBytes)
-                ec.hb.cmp32Mem(x64_v3.R11, x64_v3.R14, int(js_cage.CAGE_NURSERY_LIM_OFF))
-                pCLFull = ec.hb.jccRel32(x64_v3.CC_A)
-                clReadyPos = ec.hb.pos()
-                ec.hb.movStore32(x64_v3.R14, int(js_cage.CAGE_NURSERY_TOP_OFF), x64_v3.R11)
-            }
-            ec.hb.movStoreImm32Sib(x64_v3.R14, x64_v3.R10, 1, 0, int(js_cage.SCHEMA_ARRAY))
-            if constLen > 0 {
-                ec.hb.mov32RR(x64_v3.R11, x64_v3.R10); ec.hb.add32Imm(x64_v3.R11, 32)
-                ec.hb.movStore32Sib(x64_v3.R14, x64_v3.R10, 1, 4, x64_v3.R11)
-                ec.hb.movStore32Sib(x64_v3.R14, x64_v3.R11, 1, 0, x64_v3.R10)
-                ec.hb.movStoreImm32Sib(x64_v3.R14, x64_v3.R11, 1, 4, constLen)
-            } else {
-                ec.hb.movStoreImm32Sib(x64_v3.R14, x64_v3.R10, 1, 4, 0)
-            }
-            ec.hb.movImm64(x64_v3.R11, js_val.valInt(i32(constLen)))
-            ec.hb.movStore64Sib(x64_v3.R14, x64_v3.R10, 1, 8, x64_v3.R11)
-            ec.hb.movStore64Sib(x64_v3.R14, x64_v3.R10, 1, 16, x64_v3.R15)
-            ec.hb.movStore64Sib(x64_v3.R14, x64_v3.R10, 1, 24, x64_v3.R15)
+            let plan = emitL2BumpAlloc(ec, totalBytes, false, nd.imm64)
+            emitL2BumpInitArrayHdr(mut &ec.hb, x64_v3.R10, x64_v3.R11, constLen, js_val.valInt(i32(constLen)), js_val.valInt(i32(0)))
             if constLen > 0 {
                 ec.hb.movImm64(x64_v3.R11, js_val.JS_HOLE)
                 for ei in 0..constLen {
                     ec.hb.movStore64Sib(x64_v3.R14, x64_v3.R10, 1, 40 + ei * 8, x64_v3.R11)
                 }
             }
-            ec.hb.movImm64(x64_v3.R11, js_val.TAG_OBJ)
-            ec.hb.orRR(x64_v3.R10, x64_v3.R11)
-            if dst != x64_v3.R10 { ec.hb.movRR(dst, x64_v3.R10) }
-            if !isFoldFollower {
-                let coldCL = ec.cb.pos()
-                append(mut &ec.coldLinks, L2ColdLink{hotPatchAt: pCLFull, coldTarget: coldCL})
-                emitL2FastRefill(ec, ctx, reserveBytes, clReadyPos)
-                if isSafeArrLen {
-                    ec.cb.movImm32(x64_v3.RDX, reserveBytes)
-                    ec.cb.movImm32(x64_v3.RCX, 0)
-                    emitL2BridgeCall(mut &ec.cb, ctx.bridgeAddr, ctx.slowNurseryGcOp, ec.fnId)
-                    ec.cb.movLoad32(x64_v3.R10, x64_v3.R14, int(js_cage.CAGE_NURSERY_TOP_OFF))
-                    ec.cb.add32Imm(x64_v3.R10, alignAdd); ec.cb.and32Imm(x64_v3.R10, alignMask)
-                    ec.cb.mov32RR(x64_v3.R11, x64_v3.R10); ec.cb.add32Imm(x64_v3.R11, reserveBytes)
-                    ec.cb.cmp32Mem(x64_v3.R11, x64_v3.R14, int(js_cage.CAGE_NURSERY_LIM_OFF))
-                    addColdSoftDeopt(ec, ec.cb.jccRel32(x64_v3.CC_A), snap)
-                    append(mut &ec.hotLinks, L2HotLink{coldPatchAt: ec.cb.jmpRel32(), hotTarget: clReadyPos})
-                } else {
-                    addColdSoftDeopt(ec, ec.cb.jmpRel32(), snap)
-                }
-            }
+            emitL2BumpColdRefill(ec, ctx, plan, isSafeArrLen, snap)
+            emitL2TagObjDst(g, ec, nid, dst)
+            return
         } else {
             // Dynamic length (0 <= len <= 4096 inline in Nursery; > 4096 or Nursery full -> cold GC/Old-Gen bridge or soft-deopt!)
             let lenR = loadGprOrReg(g, ec, lenId, x64_v3.R11)
@@ -25127,14 +25053,8 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
             let pDoneDyn = ec.hb.jmpRel32()
 
             ec.hb.patchRel32(pZeroLen, ec.hb.pos())
-            ec.hb.mov32RR(x64_v3.R11, x64_v3.R10); ec.hb.add32Imm(x64_v3.R11, 32)
-            ec.hb.cmp32Mem(x64_v3.R11, x64_v3.R14, int(js_cage.CAGE_NURSERY_LIM_OFF))
-            let pZFull = ec.hb.jccRel32(x64_v3.CC_A)
-            let zReadyPos = ec.hb.pos()
-            ec.hb.movStore32(x64_v3.R14, int(js_cage.CAGE_NURSERY_TOP_OFF), x64_v3.R11)
-            ec.hb.movStoreImm32Sib(x64_v3.R14, x64_v3.R10, 1, 0, int(js_cage.SCHEMA_ARRAY))
-            ec.hb.movStoreImm32Sib(x64_v3.R14, x64_v3.R10, 1, 4, 0)
-            for sk in 0..3 { ec.hb.movStore64Sib(x64_v3.R14, x64_v3.R10, 1, 8 + sk * 8, x64_v3.R15) }
+            let zPlan = emitBumpAllocFixed(mut &ec.hb, x64_v3.R10, x64_v3.R11, 32, 32)
+            emitL2BumpInitArrayHdr(mut &ec.hb, x64_v3.R10, x64_v3.R11, 0, js_val.valInt(i32(0)), js_val.valInt(i32(0)))
 
             ec.hb.patchRel32(pDoneDyn, ec.hb.pos())
             ec.hb.movImm64(x64_v3.R11, js_val.TAG_OBJ)
@@ -25171,22 +25091,7 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
             } else {
                 addColdSoftDeopt(ec, ec.cb.jmpRel32(), snap)
             }
-            let coldZ = ec.cb.pos()
-            append(mut &ec.coldLinks, L2ColdLink{hotPatchAt: pZFull, coldTarget: coldZ})
-            emitL2FastRefill(ec, ctx, 32, zReadyPos)
-            if isSafeArrLen {
-                ec.cb.movImm32(x64_v3.RDX, 32)
-                ec.cb.movImm32(x64_v3.RCX, 0)
-                emitL2BridgeCall(mut &ec.cb, ctx.bridgeAddr, ctx.slowNurseryGcOp, ec.fnId)
-                ec.cb.movLoad32(x64_v3.R10, x64_v3.R14, int(js_cage.CAGE_NURSERY_TOP_OFF))
-                ec.cb.add32Imm(x64_v3.R10, 31); ec.cb.and32Imm(x64_v3.R10, -32)
-                ec.cb.mov32RR(x64_v3.R11, x64_v3.R10); ec.cb.add32Imm(x64_v3.R11, 32)
-                ec.cb.cmp32Mem(x64_v3.R11, x64_v3.R14, int(js_cage.CAGE_NURSERY_LIM_OFF))
-                addColdSoftDeopt(ec, ec.cb.jccRel32(x64_v3.CC_A), snap)
-                append(mut &ec.hotLinks, L2HotLink{coldPatchAt: ec.cb.jmpRel32(), hotTarget: zReadyPos})
-            } else {
-                addColdSoftDeopt(ec, ec.cb.jmpRel32(), snap)
-            }
+            emitL2BumpColdRefill(ec, ctx, zPlan, isSafeArrLen, snap)
         }
         if nd.physReg < i32(0) { storeGprToNode(g, ec, nid, dst) }
         return
@@ -25196,17 +25101,9 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
         let cap7 = slots + 1 > 3
         let ovSlots = if slots > 6 { slots - 6 } else { 0 }
         let cellBytes = (if cap7 { 64 } else { 32 }) + (if ovSlots > 0 { 8 + ovSlots * 8 } else { 0 })
-        let alignAdd = if cap7 { 63 } else { 31 }
-        let alignMask = if cap7 { -64 } else { -32 }
         let isSafeEnv = (nd.flags & NF_SAFEPOINT) != u16(0)
         let dst = if nd.physReg >= i32(0) { int(nd.physReg) } else { x64_v3.R10 }
-        ec.hb.movLoad32(x64_v3.R10, x64_v3.R14, int(js_cage.CAGE_NURSERY_TOP_OFF))
-        ec.hb.add32Imm(x64_v3.R10, alignAdd); ec.hb.and32Imm(x64_v3.R10, alignMask)
-        ec.hb.mov32RR(x64_v3.R11, x64_v3.R10); ec.hb.add32Imm(x64_v3.R11, cellBytes)
-        ec.hb.cmp32Mem(x64_v3.R11, x64_v3.R14, int(js_cage.CAGE_NURSERY_LIM_OFF))
-        let pEnvFull = ec.hb.jccRel32(x64_v3.CC_A)
-        let envReadyPos = ec.hb.pos()
-        ec.hb.movStore32(x64_v3.R14, int(js_cage.CAGE_NURSERY_TOP_OFF), x64_v3.R11)
+        let plan = emitL2BumpAlloc(ec, cellBytes, cap7, u64(0))
         ec.hb.movStoreImm32Sib(x64_v3.R14, x64_v3.R10, 1, 0, int(js_cage.SCHEMA_ENV))
         if ovSlots > 0 {
             ec.hb.mov32RR(x64_v3.R11, x64_v3.R10)
@@ -25228,26 +25125,8 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
         let nTot = if cap7 { 7 } else { 3 }
         for sk in 1..nTot { ec.hb.movStore64Sib(x64_v3.R14, x64_v3.R10, 1, 8 + sk * 8, x64_v3.R11) }
         for ok in 0..ovSlots { ec.hb.movStore64Sib(x64_v3.R14, x64_v3.R10, 1, 64 + 8 + ok * 8, x64_v3.R11) }
-        ec.hb.movImm64(x64_v3.R11, js_val.TAG_OBJ)
-        ec.hb.orRR(x64_v3.R10, x64_v3.R11)
-        if dst != x64_v3.R10 { ec.hb.movRR(dst, x64_v3.R10) }
-        let coldEnv = ec.cb.pos()
-        append(mut &ec.coldLinks, L2ColdLink{hotPatchAt: pEnvFull, coldTarget: coldEnv})
-        emitL2FastRefill(ec, ctx, cellBytes, envReadyPos)
-        if isSafeEnv {
-            ec.cb.movImm32(x64_v3.RDX, cellBytes)
-            ec.cb.movImm32(x64_v3.RCX, 0)
-            emitL2BridgeCall(mut &ec.cb, ctx.bridgeAddr, ctx.slowNurseryGcOp, ec.fnId)
-            ec.cb.movLoad32(x64_v3.R10, x64_v3.R14, int(js_cage.CAGE_NURSERY_TOP_OFF))
-            ec.cb.add32Imm(x64_v3.R10, alignAdd); ec.cb.and32Imm(x64_v3.R10, alignMask)
-            ec.cb.mov32RR(x64_v3.R11, x64_v3.R10); ec.cb.add32Imm(x64_v3.R11, cellBytes)
-            ec.cb.cmp32Mem(x64_v3.R11, x64_v3.R14, int(js_cage.CAGE_NURSERY_LIM_OFF))
-            addColdSoftDeopt(ec, ec.cb.jccRel32(x64_v3.CC_A), snap)
-            append(mut &ec.hotLinks, L2HotLink{coldPatchAt: ec.cb.jmpRel32(), hotTarget: envReadyPos})
-        } else {
-            addColdSoftDeopt(ec, ec.cb.jmpRel32(), snap)
-        }
-        if nd.physReg < i32(0) { storeGprToNode(g, ec, nid, dst) }
+        emitL2BumpColdRefill(ec, ctx, plan, isSafeEnv, snap)
+        emitL2TagObjDst(g, ec, nid, dst)
         return
     }
     if op == L2_MAKE_CLOSURE {
@@ -25255,13 +25134,7 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
         let targetFn = int(nd.a); let envNode = int(nd.c)
         let isSafeClo = (nd.flags & NF_SAFEPOINT) != u16(0)
         let dst = if nd.physReg >= i32(0) { int(nd.physReg) } else { x64_v3.R10 }
-        ec.hb.movLoad32(x64_v3.R10, x64_v3.R14, int(js_cage.CAGE_NURSERY_TOP_OFF))
-        ec.hb.add32Imm(x64_v3.R10, 31); ec.hb.and32Imm(x64_v3.R10, -32)
-        ec.hb.mov32RR(x64_v3.R11, x64_v3.R10); ec.hb.add32Imm(x64_v3.R11, 32)
-        ec.hb.cmp32Mem(x64_v3.R11, x64_v3.R14, int(js_cage.CAGE_NURSERY_LIM_OFF))
-        let pCloFull = ec.hb.jccRel32(x64_v3.CC_A)
-        let cloReadyPos = ec.hb.pos()
-        ec.hb.movStore32(x64_v3.R14, int(js_cage.CAGE_NURSERY_TOP_OFF), x64_v3.R11)
+        let plan = emitL2BumpAlloc(ec, 32, false, u64(0))
         ec.hb.movStoreImm32Sib(x64_v3.R14, x64_v3.R10, 1, 0, int(js_cage.SCHEMA_CLOSURE))
         ec.hb.movStoreImm32Sib(x64_v3.R14, x64_v3.R10, 1, 4, targetFn)
         if envNode < 0 { ec.hb.movImm64(x64_v3.R11, js_val.JS_NULL) }
@@ -25271,26 +25144,8 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
         ec.hb.movStore64Sib(x64_v3.R14, x64_v3.R10, 1, 16, x64_v3.R11)
         ec.hb.movImm64(x64_v3.R11, js_val.JS_UNDEF)
         ec.hb.movStore64Sib(x64_v3.R14, x64_v3.R10, 1, 24, x64_v3.R11)
-        ec.hb.movImm64(x64_v3.R11, js_val.TAG_OBJ)
-        ec.hb.orRR(x64_v3.R10, x64_v3.R11)
-        if dst != x64_v3.R10 { ec.hb.movRR(dst, x64_v3.R10) }
-        let coldClo = ec.cb.pos()
-        append(mut &ec.coldLinks, L2ColdLink{hotPatchAt: pCloFull, coldTarget: coldClo})
-        emitL2FastRefill(ec, ctx, 32, cloReadyPos)
-        if isSafeClo {
-            ec.cb.movImm32(x64_v3.RDX, 32)
-            ec.cb.movImm32(x64_v3.RCX, 0)
-            emitL2BridgeCall(mut &ec.cb, ctx.bridgeAddr, ctx.slowNurseryGcOp, ec.fnId)
-            ec.cb.movLoad32(x64_v3.R10, x64_v3.R14, int(js_cage.CAGE_NURSERY_TOP_OFF))
-            ec.cb.add32Imm(x64_v3.R10, 31); ec.cb.and32Imm(x64_v3.R10, -32)
-            ec.cb.mov32RR(x64_v3.R11, x64_v3.R10); ec.cb.add32Imm(x64_v3.R11, 32)
-            ec.cb.cmp32Mem(x64_v3.R11, x64_v3.R14, int(js_cage.CAGE_NURSERY_LIM_OFF))
-            addColdSoftDeopt(ec, ec.cb.jccRel32(x64_v3.CC_A), snap)
-            append(mut &ec.hotLinks, L2HotLink{coldPatchAt: ec.cb.jmpRel32(), hotTarget: cloReadyPos})
-        } else {
-            addColdSoftDeopt(ec, ec.cb.jmpRel32(), snap)
-        }
-        if nd.physReg < i32(0) { storeGprToNode(g, ec, nid, dst) }
+        emitL2BumpColdRefill(ec, ctx, plan, isSafeClo, snap)
+        emitL2TagObjDst(g, ec, nid, dst)
         return
     }
     if op == L2_LD_PROP_POLY {
@@ -29102,20 +28957,10 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
             ec.hb.movStore64(x64_v3.RBX, winBytes + k * 8, x64_v3.R10)
         }
         // 2. Inline Nursery bump alloc for new `this` instance (64B-aligned for cap7)!
-        let alignAdd = if cap7 { 63 } else { 31 }
-        let alignMask = if cap7 { -64 } else { -32 }
-        ec.hb.movLoad32(x64_v3.R10, x64_v3.R14, int(js_cage.CAGE_NURSERY_TOP_OFF))
-        ec.hb.add32Imm(x64_v3.R10, alignAdd); ec.hb.and32Imm(x64_v3.R10, alignMask)
-        ec.hb.mov32RR(x64_v3.R11, x64_v3.R10); ec.hb.add32Imm(x64_v3.R11, cellBytes)
-        ec.hb.cmp32Mem(x64_v3.R11, x64_v3.R14, int(js_cage.CAGE_NURSERY_LIM_OFF))
-        let pNurseryFull = ec.hb.jccRel32(x64_v3.CC_A)
-        let newCallReadyPos = ec.hb.pos()
-        ec.hb.movStore32(x64_v3.R14, int(js_cage.CAGE_NURSERY_TOP_OFF), x64_v3.R11)
+        let plan = emitL2BumpAlloc(ec, cellBytes, cap7, u64(0))
         ec.hb.movStoreImm32Sib(x64_v3.R14, x64_v3.R10, 1, 0, ctorSid)
         ec.hb.movStoreImm32Sib(x64_v3.R14, x64_v3.R10, 1, 4, if cap7 { 1 } else { 0 })
-        ec.hb.movImm64(x64_v3.R11, js_val.JS_UNDEF)
-        let nSlots = if cap7 { 7 } else { 3 }
-        for sk in 0..nSlots { ec.hb.movStore64Sib(x64_v3.R14, x64_v3.R10, 1, 8 + sk * 8, x64_v3.R11) }
+        emitInitObjUndefSlots(mut &ec.hb, x64_v3.R10, if cap7 { 7 } else { 3 }, 0)
         ec.hb.movImm64(x64_v3.R11, js_val.TAG_OBJ)
         ec.hb.orRR(x64_v3.R10, x64_v3.R11)
         // Store `this` at winBytes + 0!
@@ -29159,8 +29004,8 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
         ec.hb.patchRel32(pRetObj, ec.hb.pos())
         let afterNewDone = ec.hb.pos()
         let coldNurseryFull = ec.cb.pos()
-        append(mut &ec.coldLinks, L2ColdLink{hotPatchAt: pNurseryFull, coldTarget: coldNurseryFull})
-        emitL2FastRefill(ec, ctx, cellBytes, newCallReadyPos)
+        append(mut &ec.coldLinks, L2ColdLink{hotPatchAt: plan.pFull, coldTarget: coldNurseryFull})
+        emitL2FastRefill(ec, ctx, cellBytes, plan.readyPos)
         ec.cb.addImm(x64_v3.RBX, winBytes)
         ec.cb.movImm32(x64_v3.RDX, passedArgc)
         ec.cb.movImm32(x64_v3.RCX, 0)
@@ -29256,33 +29101,22 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
         let pUncomp = ec.hb.jccRel32(x64_v3.CC_E)
 
         // Bump-allocate `this` in Nursery (32B cap3 or 64B-aligned cap7)
-        ec.hb.movLoad32(x64_v3.RDX, x64_v3.R14, int(js_cage.CAGE_NURSERY_TOP_OFF))
         ec.hb.test32RR(x64_v3.R8, x64_v3.R8)
         let pCap7 = ec.hb.jccRel32(x64_v3.CC_S)
-        ec.hb.add32Imm(x64_v3.RDX, 31); ec.hb.and32Imm(x64_v3.RDX, -32)
-        ec.hb.mov32RR(x64_v3.RCX, x64_v3.RDX); ec.hb.add32Imm(x64_v3.RCX, 32)
-        ec.hb.cmp32Mem(x64_v3.RCX, x64_v3.R14, int(js_cage.CAGE_NURSERY_LIM_OFF))
-        let pFull3 = ec.hb.jccRel32(x64_v3.CC_A)
-        let ready3 = ec.hb.pos()
-        ec.hb.movStore32(x64_v3.R14, int(js_cage.CAGE_NURSERY_TOP_OFF), x64_v3.RCX)
+        let plan3 = emitBumpAllocFixed(mut &ec.hb, x64_v3.RDX, x64_v3.RCX, 32, 32)
         ec.hb.movStore32Sib(x64_v3.R14, x64_v3.RDX, 1, 0, x64_v3.R8)
         ec.hb.movStoreImm32Sib(x64_v3.R14, x64_v3.RDX, 1, 4, 0)
-        ec.hb.movImm64(x64_v3.R9, js_val.JS_UNDEF)
-        for sk in 0..3 { ec.hb.movStore64Sib(x64_v3.R14, x64_v3.RDX, 1, 8 + sk * 8, x64_v3.R9) }
+        emitInitObjUndefSlots(mut &ec.hb, x64_v3.RDX, 3, 0)
         let pAllocDone = ec.hb.jmpRel32()
 
         ec.hb.patchRel32(pCap7, ec.hb.pos())
         ec.hb.and32Imm(x64_v3.R8, 0x7FFFFFFF)
-        ec.hb.add32Imm(x64_v3.RDX, 63); ec.hb.and32Imm(x64_v3.RDX, -64)
-        ec.hb.mov32RR(x64_v3.RCX, x64_v3.RDX); ec.hb.add32Imm(x64_v3.RCX, 64)
-        ec.hb.cmp32Mem(x64_v3.RCX, x64_v3.R14, int(js_cage.CAGE_NURSERY_LIM_OFF))
-        let pFull7 = ec.hb.jccRel32(x64_v3.CC_A)
-        let ready7 = ec.hb.pos()
-        ec.hb.movStore32(x64_v3.R14, int(js_cage.CAGE_NURSERY_TOP_OFF), x64_v3.RCX)
+        let plan7 = emitBumpAllocFixed(mut &ec.hb, x64_v3.RDX, x64_v3.RCX, 64, 64)
         ec.hb.movStore32Sib(x64_v3.R14, x64_v3.RDX, 1, 0, x64_v3.R8)
         ec.hb.movStoreImm32Sib(x64_v3.R14, x64_v3.RDX, 1, 4, 1)
-        ec.hb.movImm64(x64_v3.R9, js_val.JS_UNDEF)
-        for sk in 0..7 { ec.hb.movStore64Sib(x64_v3.R14, x64_v3.RDX, 1, 8 + sk * 8, x64_v3.R9) }
+        emitInitObjUndefSlots(mut &ec.hb, x64_v3.RDX, 7, 0)
+        let pFull3 = plan3.pFull; let ready3 = plan3.readyPos
+        let pFull7 = plan7.pFull; let ready7 = plan7.readyPos
 
         ec.hb.patchRel32(pAllocDone, ec.hb.pos())
         ec.hb.movImm64(x64_v3.R9, js_val.TAG_OBJ)
@@ -29364,29 +29198,17 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
         if argc == 0 {
             ec.cb.cmp32Imm(x64_v3.RDX, int(js_vm.NAT_ARRAY_CTOR))
             let pOth = ec.cb.jccRel32(x64_v3.CC_NE)
-            ec.cb.movLoad32(x64_v3.R8, x64_v3.R14, int(js_cage.CAGE_NURSERY_TOP_OFF))
-            ec.cb.add32Imm(x64_v3.R8, 31); ec.cb.and32Imm(x64_v3.R8, -32)
-            ec.cb.mov32RR(x64_v3.R9, x64_v3.R8); ec.cb.add32Imm(x64_v3.R9, 32)
-            ec.cb.cmp32Mem(x64_v3.R9, x64_v3.R14, int(js_cage.CAGE_NURSERY_LIM_OFF))
-            let pNoR = ec.cb.jccRel32(x64_v3.CC_A)
-            ec.cb.movStore32(x64_v3.R14, int(js_cage.CAGE_NURSERY_TOP_OFF), x64_v3.R9)
-            ec.cb.movStoreImm32Sib(x64_v3.R14, x64_v3.R8, 1, 0, int(js_cage.SCHEMA_ARRAY))
-            ec.cb.movStoreImm32Sib(x64_v3.R14, x64_v3.R8, 1, 4, 0)
-            for sk in 0..3 { ec.cb.movStore64Sib(x64_v3.R14, x64_v3.R8, 1, 8 + sk * 8, x64_v3.R15) }
+            let pArr0 = emitBumpAllocFixed(mut &ec.cb, x64_v3.R8, x64_v3.R9, 32, 32)
+            emitL2BumpInitArrayHdr(mut &ec.cb, x64_v3.R8, x64_v3.R9, 0, js_val.valInt(i32(0)), js_val.valInt(i32(0)))
             ec.cb.movImm64(x64_v3.RAX, js_val.TAG_OBJ)
             ec.cb.orRR(x64_v3.RAX, x64_v3.R8)
             append(mut &ec.hotLinks, L2HotLink{coldPatchAt: ec.cb.jmpRel32(), hotTarget: afterNew})
-            ec.cb.patchRel32(pOth, ec.cb.pos()); ec.cb.patchRel32(pNoR, ec.cb.pos())
+            ec.cb.patchRel32(pOth, ec.cb.pos()); ec.cb.patchRel32(pArr0.pFull, ec.cb.pos())
             if ctx.dateNowAddr != 0 {
                 // Inline Nursery `new Date()` (0 args) — kills 14K SLOW_NEW_CALL in DeltaBlue & 3K in RayTrace!
                 ec.cb.cmp32Imm(x64_v3.RDX, int(js_vm.NAT_DATE_CTOR))
                 let pNotDate = ec.cb.jccRel32(x64_v3.CC_NE)
-                ec.cb.movLoad32(x64_v3.R8, x64_v3.R14, int(js_cage.CAGE_NURSERY_TOP_OFF))
-                ec.cb.add32Imm(x64_v3.R8, 31); ec.cb.and32Imm(x64_v3.R8, -32)
-                ec.cb.mov32RR(x64_v3.R9, x64_v3.R8); ec.cb.add32Imm(x64_v3.R9, 32)
-                ec.cb.cmp32Mem(x64_v3.R9, x64_v3.R14, int(js_cage.CAGE_NURSERY_LIM_OFF))
-                let pNoRD = ec.cb.jccRel32(x64_v3.CC_A)
-                ec.cb.movStore32(x64_v3.R14, int(js_cage.CAGE_NURSERY_TOP_OFF), x64_v3.R9)
+                let pDt = emitBumpAllocFixed(mut &ec.cb, x64_v3.R8, x64_v3.R9, 32, 32)
                 ec.cb.push(x64_v3.R8); ec.cb.push(x64_v3.RBP)
                 ec.cb.movRR(x64_v3.RBP, x64_v3.RSP); ec.cb.andImm(x64_v3.RSP, -16); ec.cb.vzeroupper()
                 ec.cb.movImm64(x64_v3.R10, js_val.intBitsToU64(ctx.dateNowAddr))
@@ -29401,7 +29223,7 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
                 ec.cb.movImm64(x64_v3.RAX, js_val.TAG_OBJ)
                 ec.cb.orRR(x64_v3.RAX, x64_v3.R8)
                 append(mut &ec.hotLinks, L2HotLink{coldPatchAt: ec.cb.jmpRel32(), hotTarget: afterNew})
-                ec.cb.patchRel32(pNotDate, ec.cb.pos()); ec.cb.patchRel32(pNoRD, ec.cb.pos())
+                ec.cb.patchRel32(pNotDate, ec.cb.pos()); ec.cb.patchRel32(pDt.pFull, ec.cb.pos())
             }
         } else if argc == 1 {
             ec.cb.cmp32Imm(x64_v3.RDX, int(js_vm.NAT_ARRAY_CTOR))
@@ -29501,13 +29323,8 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
             }
             ec.cb.patchRel32(pSnHaveStr, ec.cb.pos()); ec.cb.patchRel32(pSnFromInt, ec.cb.pos())
             // Bump-alloc 32B SCHEMA_STRING_OBJ in Nursery: R8 = sv, R10 = len
-            ec.cb.movLoad32(x64_v3.RAX, x64_v3.R14, int(js_cage.CAGE_NURSERY_TOP_OFF))
-            ec.cb.add32Imm(x64_v3.RAX, 31); ec.cb.and32Imm(x64_v3.RAX, -32)
-            ec.cb.mov32RR(x64_v3.R9, x64_v3.RAX); ec.cb.add32Imm(x64_v3.R9, 32)
-            ec.cb.cmp32Mem(x64_v3.R9, x64_v3.R14, int(js_cage.CAGE_NURSERY_LIM_OFF))
-            let pSnFull = ec.cb.jccRel32(x64_v3.CC_A)
-            let snReady = ec.cb.pos()
-            ec.cb.movStore32(x64_v3.R14, int(js_cage.CAGE_NURSERY_TOP_OFF), x64_v3.R9)
+            let pSn = emitBumpAllocFixed(mut &ec.cb, x64_v3.RAX, x64_v3.R9, 32, 32)
+            let pSnFull = pSn.pFull; let snReady = pSn.readyPos
             ec.cb.movStoreImm32Sib(x64_v3.R14, x64_v3.RAX, 1, 0, int(js_cage.SCHEMA_STRING_OBJ))
             ec.cb.movStoreImm32Sib(x64_v3.R14, x64_v3.RAX, 1, 4, 0)
             ec.cb.movStore64Sib(x64_v3.R14, x64_v3.RAX, 1, 8, x64_v3.R8)
