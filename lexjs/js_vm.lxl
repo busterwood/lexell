@@ -390,6 +390,8 @@ pub type Vm = record {
     pub regexCache: FastMap[str, int]
     pub regexPackedCache: FastMap[u64, int]
     pub reJit: js_regex_jit.RegexJitArena
+    pub reScratch: ptr
+    pub reScratchCap: int
     pub arrayBuffers: []JsArrayBuf
     pub evalCache: FastMap[str, u32]
     pub evalIstrCache: FastMap[u64, u32]
@@ -818,6 +820,8 @@ pub fn newVm(): Vm {
         regexCache: newFastMap(),
         regexPackedCache: newFastMap(),
         reJit: js_regex_jit.makeDummyArena(),
+        reScratch: nullPtr(),
+        reScratchCap: 0,
         arrayBuffers: withCapacity(16),
         evalCache: newFastMap(),
         evalIstrCache: newFastMap(),
@@ -1225,6 +1229,7 @@ pub fn (vm: mut &Vm) destroy() {
     }
     vm.ics.destroy()
     vm.reJit.destroy()
+    if !isNull(vm.reScratch) { cFreeVm(vm.reScratch); vm.reScratch = nullPtr(); vm.reScratchCap = 0 }
     vm.h.destroy()
     if !isNull(vm.vmStack) {
         let _r = cMunmapVm(vm.vmStack, VM_STACK_BYTES)
@@ -3702,7 +3707,7 @@ pub fn (vm: mut &Vm) reBuildMatchNoGc(reOff: u32, inputVal: js_val.JsVal, nGroup
     let arrBuf = vm.h.cellAuxOff(arrOff)
     let isIstr = js_val.isInlineStr(inputVal)
     var bufPtr = nullPtr(); var bufOff = 0
-    var baseParent = inputVal; var baseOffS = 0
+    var baseParent = inputVal; var baseOffS = 0; var basePAddr = 0
     if !isIstr && js_val.isHeapStr(inputVal) {
         let isHeap = js_val.hstrIsHeap(inputVal)
         let id = int(js_val.hstrId(inputVal))
@@ -3711,10 +3716,12 @@ pub fn (vm: mut &Vm) reBuildMatchNoGc(reOff: u32, inputVal: js_val.JsVal, nGroup
         if p != 0 {
             bufPtr = vm.h.strDataArena
             bufOff = p - vm.h.strDataAddr
+            basePAddr = p
         }
         if isHeap && (vm.h.heapStrs[id].flags & js_cage.HSTR_SLICE) != byte(0) {
             baseParent = vm.h.heapStrs[id].left
             baseOffS = int(js_val.asInt(vm.h.heapStrs[id].right))
+            basePAddr = if basePAddr != 0 { basePAddr - baseOffS } else { 0 }
         }
     }
     for g in 0..nGroups {
@@ -3734,10 +3741,9 @@ pub fn (vm: mut &Vm) reBuildMatchNoGc(reOff: u32, inputVal: js_val.JsVal, nGroup
                         for bi in 0..lng { pay |= u64(cPeekByteVm(bufPtr, bufOff + gs + bi)) << (bi * 8) }
                     }
                     elem = (js_val.TAG_ISTR_BASE + (u64(lng) << 48)) | pay
-                } else if sLen <= 256 || lng * 2 >= sLen {
-                    elem = vm.h.allocAsciiSliceFast(baseParent, baseOffS + gs, lng)
                 } else {
-                    elem = vm.h.strSliceVal(inputVal, gs, ge)
+                    elem = vm.h.allocAsciiSliceFastNoCheck(baseParent, baseOffS + gs, lng, basePAddr)
+                    if basePAddr != 0 && lng >= 7 && lng <= 64 { vm.h.putReStrCache(elem, basePAddr + baseOffS + gs, lng) }
                 }
             }
         }
@@ -4703,11 +4709,49 @@ pub fn (vm: mut &Vm) natStrReplaceExpress(thisStrVal: js_val.JsVal, patVal: js_v
             while hi > lo && reIsWsByte(cPeekByteVm(bufPtr, bufOff + hi - 1), nbsp) { hi -= 1 }
             vm.h.writeInlineProp(reOff, 1, js_val.valInt(i32(0)))
             if lo == 0 && hi == sLen { return thisStrVal }
-            return vm.h.strSliceVal(thisStrVal, lo, hi)
+            let tLen = hi - lo
+            if tLen <= 0 { return js_val.JS_EMPTY_STR }
+            if tLen <= 6 {
+                var pay = u64(0)
+                for k in 0..tLen { pay |= u64(cPeekByteVm(bufPtr, bufOff + lo + k)) << (k * 8) }
+                return (js_val.TAG_ISTR_BASE + (u64(tLen) << 48)) | pay
+            }
+            var baseParT = thisStrVal; var baseOffT = 0; var baseAddrT = strPtr
+            if js_val.isHeapStr(thisStrVal) && js_val.hstrIsHeap(thisStrVal) {
+                let idT = int(js_val.hstrId(thisStrVal))
+                if (vm.h.heapStrs[idT].flags & js_cage.HSTR_SLICE) != byte(0) {
+                    baseParT = vm.h.heapStrs[idT].left
+                    baseOffT = int(js_val.asInt(vm.h.heapStrs[idT].right))
+                    baseAddrT = if baseAddrT != 0 { baseAddrT - baseOffT } else { 0 }
+                }
+            }
+            return vm.h.allocAsciiSliceFastNoCheck(baseParT, baseOffT + lo, tLen, baseAddrT)
         }
         if fk == js_regex_jit.RE_FAST_FULL_TRIM {
             if isGlobal { vm.h.writeInlineProp(reOff, 1, js_val.valInt(i32(0))) }
             return js_val.JS_EMPTY_STR
+        }
+        if isGlobal && vm.regexes[idx].pattern == "\\s+" {
+            vm.h.writeInlineProp(reOff, 1, js_val.valInt(i32(0)))
+            var firstHit = -1
+            for k in 0..sLen {
+                if reIsWsByte(cPeekByteVm(bufPtr, bufOff + k), false) { firstHit = k; break }
+            }
+            if firstHit < 0 { return thisStrVal }
+            var outB: []byte = withCapacity(sLen)
+            for k in 0..firstHit { append(mut &outB, byte(cPeekByteVm(bufPtr, bufOff + k))) }
+            for k in (firstHit + 1)..sLen {
+                let b = cPeekByteVm(bufPtr, bufOff + k)
+                if !reIsWsByte(b, false) { append(mut &outB, byte(b)) }
+            }
+            let outLen = len(outB)
+            if outLen == 0 { return js_val.JS_EMPTY_STR }
+            if outLen <= 6 {
+                var pay = u64(0)
+                for k in 0..outLen { pay |= u64(outB[k]) << (k * 8) }
+                return (js_val.TAG_ISTR_BASE + (u64(outLen) << 48)) | pay
+            }
+            return vm.h.newAsciiStrOwned(strFromBytes(&outB))
         }
         if fk == js_regex_jit.RE_FAST_CHARCLASS && isGlobal {
             let lut = &vm.regexes[idx].fast.litBytes
@@ -4730,8 +4774,7 @@ pub fn (vm: mut &Vm) natStrReplaceExpress(thisStrVal: js_val.JsVal, patVal: js_v
                 for k in 0..outLen { pay |= u64(outB[k]) << (k * 8) }
                 return (js_val.TAG_ISTR_BASE + (u64(outLen) << 48)) | pay
             }
-            let outS = strFromBytes(&outB)
-            return vm.h.newStrOwned(outS)
+            return vm.h.newAsciiStrOwned(strFromBytes(&outB))
         }
     }
     if !(fk == js_regex_jit.RE_FAST_LIT || fk == js_regex_jit.RE_FAST_ANCHORED_LIT ||
@@ -4743,7 +4786,7 @@ pub fn (vm: mut &Vm) natStrReplaceExpress(thisStrVal: js_val.JsVal, patVal: js_v
     if !replIsEmpty {
         for di in 0..len(replStr) { if strByte(&replStr, di) == byte('$') { return js_val.JS_HOLE } }
     }
-    // Fast single-pass literal delete (1B or multi-byte; no `execRegexFastAscii`, no `spans` vector, no `matchedBytes` pass!)
+    // Fast single-pass literal delete (1B or multi-byte; no `execRegexFastAscii`, no `spans`, no `strDataArena` bloat!)
     if replIsEmpty && isGlobal && fk == js_regex_jit.RE_FAST_LIT && !vm.regexes[idx].ignoreCase && !vm.regexes[idx].fast.litWordBound && len(vm.regexes[idx].fast.litBytes) >= 1 && strPtr != 0 {
         let litB = &vm.regexes[idx].fast.litBytes
         let lLen = len(litB)
@@ -4757,7 +4800,13 @@ pub fn (vm: mut &Vm) natStrReplaceExpress(thisStrVal: js_val.JsVal, patVal: js_v
         }
         vm.h.writeInlineProp(reOff, 1, js_val.valInt(i32(0)))
         if firstHit < 0 { return thisStrVal }
-        let tmpP = cMallocVm(sLen)
+        if vm.reScratchCap < sLen {
+            if !isNull(vm.reScratch) { cFreeVm(vm.reScratch) }
+            let cap = if sLen < 4096 { 4096 } else { sLen }
+            vm.reScratch = cMallocVm(cap)
+            vm.reScratchCap = if isNull(vm.reScratch) { 0 } else { cap }
+        }
+        let tmpP = vm.reScratch
         if !isNull(tmpP) {
             let dstBase = cPtrAddrVm(tmpP)
             var dstOff = firstHit
@@ -4784,17 +4833,15 @@ pub fn (vm: mut &Vm) natStrReplaceExpress(thisStrVal: js_val.JsVal, patVal: js_v
                 }
                 cur = hit + lLen
             }
-            if dstOff <= 0 { cFreeVm(tmpP); return js_val.JS_EMPTY_STR }
+            if dstOff <= 0 { return js_val.JS_EMPTY_STR }
             if dstOff <= 6 {
                 var pay = u64(0)
                 for k in 0..dstOff { pay |= u64(cPeekByteVm(tmpP, k)) << (k * 8) }
-                cFreeVm(tmpP)
                 return (js_val.TAG_ISTR_BASE + (u64(dstOff) << 48)) | pay
             }
             var outB1: []byte = array(dstOff, byte(0))
             cCopyOutVm(mut &outB1, tmpP, 0, dstOff)
-            cFreeVm(tmpP)
-            return vm.h.newStrOwned(strFromBytes(&outB1))
+            return vm.h.newAsciiStrOwned(strFromBytes(&outB1))
         }
     }
     // Fast 1st match probe BEFORE allocating `spans`!
@@ -4880,7 +4927,113 @@ pub fn (vm: mut &Vm) natStrReplaceExpress(thisStrVal: js_val.JsVal, patVal: js_v
     }
     for k in lastEnd..sLen { outB[dstOff] = byte(cPeekByteVm(bufPtr, bufOff + k)); dstOff += 1 }
     let outS = strFromBytes(&outB)
-    return vm.h.newStrOwned(outS)
+    return vm.h.newAsciiStrOwned(outS)
+}
+
+pub fn (vm: mut &Vm) reReplaceEmptyNoGc(thisStrVal: js_val.JsVal, reOff: u32): js_val.JsVal {
+    if vm.h.isHostGcBusy() || vm.h.needMajorGc || vm.h.gcPhase != js_cage.GC_IDLE { return u64(0) }
+    let r = vm.natStrReplaceExpress(thisStrVal, js_val.valObj(reOff), js_val.JS_EMPTY_STR)
+    if r == js_val.JS_HOLE { return u64(0) }
+    return r
+}
+
+pub fn (vm: mut &Vm) strSplitReNoGc(thisSv: js_val.JsVal, reOff: u32): js_val.JsVal {
+    if vm.h.isHostGcBusy() || vm.h.needMajorGc || vm.h.gcPhase != js_cage.GC_IDLE || isNull(vm.reJit.codeBuf) { return u64(0) }
+    if !js_val.isInlineStr(thisSv) && !js_val.isHeapStr(thisSv) { return u64(0) }
+    let idx = int(vm.h.cellAuxRaw(reOff))
+    if idx < 0 || idx >= len(vm.regexes) { return u64(0) }
+    let fkS = vm.regexes[idx].fast.fastKind
+    if fkS != js_regex_jit.RE_FAST_CHARCLASS && fkS != js_regex_jit.RE_FAST_LIT &&
+       fkS != js_regex_jit.RE_FAST_ANCHORED_LIT && vm.regexes[idx].fast.jitCodeAddr == 0 {
+        return u64(0)
+    }
+    if !vm.h.ensureFlatAscii(thisSv) { return u64(0) }
+    var bufPtrS = nullPtr(); var bufOffS = 0; var strPtrS = 0; var sLenS = 0
+    if !vm.getAsciiPtrLen(thisSv, mut &bufPtrS, mut &bufOffS, mut &strPtrS, mut &sLenS) { return u64(0) }
+    var baseParS = thisSv; var baseOffSp = 0; var baseAddrSp = strPtrS
+    if js_val.isHeapStr(thisSv) && js_val.hstrIsHeap(thisSv) {
+        let pidS = int(js_val.hstrId(thisSv))
+        if (vm.h.heapStrs[pidS].flags & js_cage.HSTR_SLICE) != byte(0) {
+            baseParS = vm.h.heapStrs[pidS].left
+            baseOffSp = int(js_val.asInt(vm.h.heapStrs[pidS].right))
+            baseAddrSp = if baseAddrSp != 0 { baseAddrSp - baseOffSp } else { 0 }
+        }
+    }
+    var sp: []int = withCapacity(32)
+    if fkS == js_regex_jit.RE_FAST_CHARCLASS {
+        let lutS = &vm.regexes[idx].fast.litBytes
+        if sLenS == 0 {
+            append(mut &sp, 0); append(mut &sp, 0)
+        } else {
+            var lastEndC = 0
+            for p in 0..sLenS {
+                if lutS[cPeekByteVm(bufPtrS, bufOffS + p)] != byte(0) {
+                    append(mut &sp, lastEndC); append(mut &sp, p)
+                    lastEndC = p + 1
+                }
+            }
+            append(mut &sp, lastEndC); append(mut &sp, sLenS)
+        }
+    } else if sLenS == 0 {
+        var adjE = 0; var m0E = 0; var m1E = 0
+        let fE = vm.execRegexFastAscii(idx, bufPtrS, bufOffS, strPtrS, 0, mut &adjE, mut &m0E, mut &m1E)
+        if fE < 0 { return u64(0) }
+        if fE == 0 { append(mut &sp, 0); append(mut &sp, 0) }
+    } else {
+        let nGrS = if vm.regexes[idx].fast.jitCodeAddr != 0 { 1 + vm.regexes[idx].fast.numGroups } else { 1 }
+        let capsBufS = vm.reJit.capsBuf
+        var posS = 0; var lastEndS = 0
+        while posS < sLenS {
+            var adjS = posS; var msS = 0; var meS = 0
+            let fS = vm.execRegexFastAscii(idx, bufPtrS, bufOffS, strPtrS, sLenS, mut &adjS, mut &msS, mut &meS)
+            if fS < 0 { return u64(0) }
+            if fS == 0 { break }
+            if meS == lastEndS { posS += 1; continue }
+            append(mut &sp, lastEndS); append(mut &sp, msS)
+            if nGrS > 1 {
+                for gi in 1..nGrS {
+                    append(mut &sp, js_val.u64BitsToInt(js_cage.peekU64(capsBufS, gi * 2)))
+                    append(mut &sp, js_val.u64BitsToInt(js_cage.peekU64(capsBufS, gi * 2 + 1)))
+                }
+            }
+            lastEndS = meS
+            posS = meS
+        }
+        append(mut &sp, lastEndS); append(mut &sp, sLenS)
+    }
+    let nPieces = len(sp) / 2
+    vm.h.syncCageNurseryFromMem()
+    let arrOff = (vm.h.nurseryTop + u32(31)) & u32(0xFFFFFFE0)
+    let arrBufOff = arrOff + u32(32)
+    let endOff = arrBufOff + u32(8 + nPieces * 8)
+    if endOff > vm.h.nurseryLimit { return u64(0) }
+    vm.h.nurseryTop = endOff
+    vm.h.writeU32(arrOff, js_cage.SCHEMA_ARRAY)
+    vm.h.writeU32(arrOff + u32(4), arrBufOff)
+    vm.h.writeU64(arrOff + u32(8), js_val.valInt(i32(nPieces)))
+    vm.h.writeU64(arrOff + u32(16), js_val.valInt(i32(1)))
+    vm.h.writeU64(arrOff + u32(24), js_val.JS_UNDEF)
+    vm.h.writeU32(arrBufOff, arrOff)
+    vm.h.writeU32(arrBufOff + u32(4), u32(nPieces))
+    for pi in 0..nPieces {
+        let s0 = sp[pi * 2]; let e0 = sp[pi * 2 + 1]
+        var pv = js_val.JS_UNDEF
+        if s0 >= 0 && e0 >= s0 {
+            let lnP = e0 - s0
+            if lnP == 0 { pv = js_val.JS_EMPTY_STR }
+            else if s0 == 0 && lnP == sLenS { pv = thisSv }
+            else if lnP <= 6 {
+                var pay = u64(0)
+                for bi in 0..lnP { pay |= u64(cPeekByteVm(bufPtrS, bufOffS + s0 + bi)) << (bi * 8) }
+                pv = (js_val.TAG_ISTR_BASE + (u64(lnP) << 48)) | pay
+            } else {
+                pv = vm.h.allocAsciiSliceFastNoCheck(baseParS, baseOffSp + s0, lnP, baseAddrSp)
+            }
+        }
+        vm.h.writeU64(arrBufOff + u32(8 + pi * 8), pv)
+    }
+    vm.h.syncCageNurseryToMem()
+    return js_val.valObj(arrOff)
 }
 
 pub fn (vm: mut &Vm) natStrReplace(thisVal: js_val.JsVal, winBase: int, argc: int): js_val.JsVal {
@@ -8777,6 +8930,8 @@ fn (vm: mut &Vm) compileJsRegex(pat: &str, flags: &str): int {
     if !isNull(vm.jitFnTablePtr) {
         js_cage.pokeU64(vm.jitFnTablePtr, 65536 * 2 - 25, js_val.intBitsToU64(vm.reJit.metaAddr))
         js_cage.pokeU64(vm.jitFnTablePtr, 65536 * 2 - 26, js_val.intBitsToU64(vm.reJit.capsAddr))
+        js_cage.pokeU64(vm.jitFnTablePtr, 65536 * 2 - 28, u64(vm.reMatchBagSchema))
+        js_cage.pokeU64(vm.jitFnTablePtr, 65536 * 2 - 29, js_val.intBitsToU64(vm.h.reStrCacheAddr))
     }
     append(mut &vm.regexes, JsRegex{
         pattern: pat.clone(), flags: flags.clone(),
