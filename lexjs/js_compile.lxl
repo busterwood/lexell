@@ -168,6 +168,8 @@ type FnBuild = record {
     excTable: []js_bc.ExceptionRange
     switchTables: []js_bc.SwitchTable
     locals: []LocalVar
+    localHead: []int
+    localPrev: []int
     scopeDepth: int
     nextReg: int
     localFloor: int
@@ -222,6 +224,7 @@ type Compiler = record {
     lazySrcIdx: int
     reuseFnId: int
     lineStarts: []int
+    lastSpreadPos: int
     err: str
     hasErr: bool
 }
@@ -265,8 +268,11 @@ fn isIdentCont(b: byte): bool { return isIdentStart(b) || isDigit(b) }
 fn isAssignOp(k: byte): bool { return k >= TK_ASSIGN && k <= TK_NULLISH_EQ }
 
 fn keywordKind(s: &str, start: int, n: int): byte {
+    return keywordKindBytes(strBytes(s), start, n)
+}
+
+fn keywordKindBytes(sb: &[byte], start: int, n: int): byte {
     if n < 2 || n > 10 { return TK_IDENT }
-    let sb = strBytes(s)
     let b0 = sb[start]
     if b0 < byte('a') || b0 > byte('w') { return TK_IDENT }
     let b1 = sb[start + 1]
@@ -335,10 +341,34 @@ fn keywordKind(s: &str, start: int, n: int): byte {
         if b0 == byte('d') && b1 == byte('e') && b2 == byte('b') && b3 == byte('u') && b4 == byte('g') && b5 == byte('g') && b6 == byte('e') && b7 == byte('r') { return TK_DEBUGGER }
         return TK_IDENT
     }
-    if n == 10 && b0 == byte('i') && b1 == byte('n') && b2 == byte('s') && b3 == byte('t') && b4 == byte('a') && b5 == byte('n') && b6 == byte('c') && b7 == byte('e') && strByte(s, start + 8) == byte('o') && strByte(s, start + 9) == byte('f') {
+    if n == 10 && b0 == byte('i') && b1 == byte('n') && b2 == byte('s') && b3 == byte('t') && b4 == byte('a') && b5 == byte('n') && b6 == byte('c') && b7 == byte('e') && sb[start + 8] == byte('o') && sb[start + 9] == byte('f') {
         return TK_INSTANCEOF
     }
     return TK_IDENT
+}
+
+fn findLastSpreadPos(src: &str): int {
+    let n = len(src)
+    if n < 3 { return -1 }
+    let sb = strBytes(src)
+    let vDot = vector[byte].splat(byte('.'))
+    var last = -1
+    var i = 0
+    while i + 32 <= n {
+        var m = (vector[byte].load(src, i) == vDot).bitmask()
+        while m != u64(0) {
+            let tz = int(m.trailingZeros())
+            let p = i + tz
+            if p + 2 < n && sb[p + 1] == byte('.') && sb[p + 2] == byte('.') { last = p }
+            m = m & (m - u64(1))
+        }
+        i += 32
+    }
+    while i + 2 < n {
+        if sb[i] == byte('.') && sb[i + 1] == byte('.') && sb[i + 2] == byte('.') { last = i }
+        i += 1
+    }
+    return last
 }
 
 fn buildLineStarts(src: &str): []int {
@@ -402,26 +432,111 @@ fn canPrecedeRegex(prev: byte): bool {
 // Track control-statement parentheses during flat token scans so a regex literal
 // starting a statement (`if (x) /re/.test(y)`, `for (...) /re/.test(x)`) lexes as a regex.
 type CtrlScan = record {
+    mask: u64
+    depth: int
     stack: []bool
     pending: bool
     awaitFor: bool
 }
 
+fn ctrlPush(st: mut &CtrlScan, v: bool) {
+    if st.depth < 63 {
+        st.mask = (st.mask << 1) | (if v { u64(1) } else { u64(0) })
+    } else {
+        append(mut &st.stack, v)
+    }
+    st.depth += 1
+}
+
+fn ctrlPop(st: mut &CtrlScan): bool {
+    if st.depth <= 0 { return false }
+    st.depth -= 1
+    if st.depth < 63 {
+        let was = (st.mask & u64(1)) != u64(0)
+        st.mask = st.mask >> 1
+        return was
+    }
+    return pop(mut &st.stack)
+}
+
+fn spanHash128(sb: &[byte], st: int, ln: int): int {
+    if ln == 1 { return int((u32(2166136261) ^ u32(sb[st])) *% u32(16777619) & u32(127)) }
+    var h = u32(2166136261)
+    for i in 0..ln {
+        h = (h ^ u32(sb[st + i])) *% u32(16777619)
+    }
+    return int(h & u32(127))
+}
+
+fn spanEqStr(sb: &[byte], st: int, ln: int, nm: &str): bool {
+    if len(nm) != ln { return false }
+    if ln == 0 { return true }
+    let nb = strBytes(nm)
+    if nb[0] != sb[st] { return false }
+    for i in 1..ln {
+        if nb[i] != sb[st + i] { return false }
+    }
+    return true
+}
+
+fn (c: mut &Compiler) ensureLocalIdx(fi: int) {
+    let nLoc = len(c.fns[fi].locals)
+    if nLoc < 16 { return }
+    if len(c.fns[fi].localHead) == 0 {
+        var head = array(128, -1)
+        var prev = array(nLoc, -1)
+        for i in 0..nLoc {
+            let nm = &c.fns[fi].locals[i].name
+            let nb = strBytes(nm)
+            let b = spanHash128(nb, 0, len(nb))
+            prev[i] = head[b]
+            head[b] = i
+        }
+        let _h = replace(mut &c.fns[fi].localHead, head)
+        let _p = replace(mut &c.fns[fi].localPrev, prev)
+    }
+}
+
+fn (c: mut &Compiler) indexNewLocal(fi: int, idx: int) {
+    let nLoc = len(c.fns[fi].locals)
+    if len(c.fns[fi].localHead) == 0 {
+        if nLoc >= 16 { c.ensureLocalIdx(fi) }
+        return
+    }
+    let nm = &c.fns[fi].locals[idx].name
+    let nb = strBytes(nm)
+    let b = spanHash128(nb, 0, len(nb))
+    let old = c.fns[fi].localHead[b]
+    while len(c.fns[fi].localPrev) < idx { append(mut &c.fns[fi].localPrev, -1) }
+    if len(c.fns[fi].localPrev) == idx {
+        append(mut &c.fns[fi].localPrev, old)
+    } else {
+        c.fns[fi].localPrev[idx] = old
+    }
+    c.fns[fi].localHead[b] = idx
+}
+
 fn ctrlScanToken(c: mut &Compiler, st: mut &CtrlScan, k: byte) {
     if k == TK_IF || k == TK_WHILE || k == TK_FOR || k == TK_SWITCH || k == TK_CATCH {
         if c.prevTokKind != TK_DOT { st.pending = true; st.awaitFor = k == TK_FOR }
-    } else if k == TK_IDENT && st.pending && st.awaitFor && c.tok.length == 5 && c.tokText() == "await" {
-        st.awaitFor = false
-    } else if k == TK_IDENT && c.tok.length == 4 && c.tokText() == "with" {
-        st.pending = c.prevTokKind != TK_DOT
-        st.awaitFor = false
+    } else if k == TK_IDENT && st.pending && st.awaitFor && c.tok.length == 5 {
+        let sb = strBytes(&c.src)
+        let ts = c.tok.start
+        if sb[ts] == byte('a') && sb[ts + 1] == byte('w') && sb[ts + 2] == byte('a') && sb[ts + 3] == byte('i') && sb[ts + 4] == byte('t') {
+            st.awaitFor = false
+        } else { st.pending = false; st.awaitFor = false }
+    } else if k == TK_IDENT && c.tok.length == 4 {
+        let sb = strBytes(&c.src)
+        let ts = c.tok.start
+        if sb[ts] == byte('w') && sb[ts + 1] == byte('i') && sb[ts + 2] == byte('t') && sb[ts + 3] == byte('h') {
+            st.pending = c.prevTokKind != TK_DOT
+            st.awaitFor = false
+        } else { st.pending = false; st.awaitFor = false }
     } else if k == TK_LPAREN {
-        append(mut &st.stack, st.pending)
+        ctrlPush(mut &st, st.pending)
         st.pending = false; st.awaitFor = false
     } else if k == TK_RPAREN {
-        var wasCtrl = false
-        if len(st.stack) > 0 { wasCtrl = pop(mut &st.stack) }
-        if wasCtrl { c.regexAfterParen = true }
+        if ctrlPop(mut &st) { c.regexAfterParen = true }
         st.pending = false; st.awaitFor = false
     } else {
         st.pending = false; st.awaitFor = false
@@ -561,7 +676,7 @@ fn (c: mut &Compiler) nextTok() {
             }
         }
         let ln = pos - st
-        let k = if hasEsc || ln < 2 || ln > 10 || b < byte('a') || b > byte('w') { TK_IDENT } else { keywordKind(&c.src, st, ln) }
+        let k = if hasEsc || ln < 2 || ln > 10 || b < byte('a') || b > byte('w') { TK_IDENT } else { keywordKindBytes(sb, st, ln) }
         c.pos = pos; c.line = line
         c.tok.kind = k; c.tok.start = st; c.tok.length = ln; c.tok.line = line; c.tok.hadNewline = hadNl
         return
@@ -1055,7 +1170,7 @@ fn (c: mut &Compiler) pushFn(name: &str, nameSym: u32, arity: int, isScript: boo
         isScript: isScript, isStrict: false, isArrow: false, isGenerator: false, isAsync: false, needsLexThis: false, lexThisEnvSlot: -1,
         superVarName: "", isStaticMethod: false, isClassMethod: false, isNonHoisted: false, pendingInstFields: [],
         code: withCapacity(16), consts: [],
-        constMap: newFastMap(), ics: [], excTable: [], switchTables: [], locals: [],
+        constMap: newFastMap(), ics: [], excTable: [], switchTables: [], locals: [], localHead: [], localPrev: [],
         scopeDepth: 0, nextReg: firstLocalReg, localFloor: firstLocalReg, maxReg: firstLocalReg, maxCallWindow: firstLocalReg,
         envReg: -1, reservedEnvReg: resEnv, envSlots: 0, argsReg: -1, restReg: -1, restStart: 0, usesUpvals: false, needsOwnEnv: false, hasDirectEval: false, hasCalls: false, hasLoops: false, hasThrows: false,
         hasWide: false, thisPropCount: 0, loops: [], loopEnvs: [], finFrames: [], withRegs: [], withConstMap: newFastMap(), hoistedLocals: [], hoistedUndefRegs: [], srcLine: 0, srcCol: 0, lastJmpTarget: -1, lastCmpPc: -1, jmpTgts: newFastMap()
@@ -1790,7 +1905,7 @@ fn (c: mut &Compiler) prescanStmtHasClosure(): bool {
     var tmplBraces: []int = []
     let isBlock = c.tok.kind == TK_LBRACE
     var parenIsMethod: []bool = []
-    var cs = CtrlScan{stack: [], pending: false, awaitFor: false}
+    var cs = CtrlScan{mask: u64(0), depth: 0, stack: [], pending: false, awaitFor: false}
     var steps = 0
     while c.tok.kind != TK_EOF && steps < 4000 {
         steps += 1
@@ -1901,11 +2016,19 @@ fn (c: mut &Compiler) addIc(sym: u32, flags: u16): int {
 
 fn (c: mut &Compiler) declareLocalAtSpan(st: int, ln: int, depth: int): int {
     let fi = c.curFn
-    let b0 = if ln > 0 { strByte(&c.src, st) } else { byte(0) }
-    for i in 0..len(c.fns[fi].locals) {
-        if c.fns[fi].locals[i].depth == depth {
-            let nm = &c.fns[fi].locals[i].name
-            if len(nm) == ln && (ln == 0 || strByte(nm, 0) == b0) && nm == c.src[st..(st + ln)] {
+    let sb = strBytes(&c.src)
+    let nLoc = len(c.fns[fi].locals)
+    if len(c.fns[fi].localHead) > 0 && nLoc == len(c.fns[fi].localPrev) {
+        var idx = c.fns[fi].localHead[spanHash128(sb, st, ln)]
+        while idx >= 0 {
+            if c.fns[fi].locals[idx].depth == depth && spanEqStr(sb, st, ln, &c.fns[fi].locals[idx].name) {
+                return c.fns[fi].locals[idx].reg
+            }
+            idx = c.fns[fi].localPrev[idx]
+        }
+    } else {
+        for i in 0..nLoc {
+            if c.fns[fi].locals[i].depth == depth && spanEqStr(sb, st, ln, &c.fns[fi].locals[i].name) {
                 return c.fns[fi].locals[i].reg
             }
         }
@@ -1934,15 +2057,30 @@ fn (c: mut &Compiler) declareLocalAtSpan(st: int, ln: int, depth: int): int {
         }
     }
     let owned = c.src[st..(st + ln)].clone()
+    let newIdx = len(c.fns[fi].locals)
     append(mut &c.fns[fi].locals, LocalVar{name: owned, reg: r, depth: depth, captured: cap, isConst: false, hasConstVal: false, constVal: u64(0), envSlot: es, loopEnvIdx: lIdx, loopEnvReg: lReg})
+    c.indexNewLocal(fi, newIdx)
     return r
 }
 
 fn (c: mut &Compiler) declareLocalAt(name: &str, depth: int): int {
     let fi = c.curFn
-    for i in 0..len(c.fns[fi].locals) {
-        if c.fns[fi].locals[i].name == name && c.fns[fi].locals[i].depth == depth {
-            return c.fns[fi].locals[i].reg
+    let nb = strBytes(name)
+    let ln = len(nb)
+    let nLoc = len(c.fns[fi].locals)
+    if len(c.fns[fi].localHead) > 0 && nLoc == len(c.fns[fi].localPrev) {
+        var idx = c.fns[fi].localHead[spanHash128(nb, 0, ln)]
+        while idx >= 0 {
+            if c.fns[fi].locals[idx].depth == depth && spanEqStr(nb, 0, ln, &c.fns[fi].locals[idx].name) {
+                return c.fns[fi].locals[idx].reg
+            }
+            idx = c.fns[fi].localPrev[idx]
+        }
+    } else {
+        for i in 0..nLoc {
+            if c.fns[fi].locals[i].name == name && c.fns[fi].locals[i].depth == depth {
+                return c.fns[fi].locals[i].reg
+            }
         }
     }
     // Allocate from maxReg so a local variable NEVER aliases an earlier freed temp register!
@@ -1969,7 +2107,9 @@ fn (c: mut &Compiler) declareLocalAt(name: &str, depth: int): int {
             c.fns[fi].envSlots = es + 1
         }
     }
+    let newIdx = len(c.fns[fi].locals)
     append(mut &c.fns[fi].locals, LocalVar{name: name.clone(), reg: r, depth: depth, captured: cap, isConst: false, hasConstVal: false, constVal: u64(0), envSlot: es, loopEnvIdx: lIdx, loopEnvReg: lReg})
+    c.indexNewLocal(fi, newIdx)
     return r
 }
 
@@ -2004,28 +2144,57 @@ fn (c: &Compiler) isConstLocalReg(r: int): bool {
 }
 
 fn (c: &Compiler) findLocalIn(fi: int, name: &str): int {
-    let n = len(name)
-    let b0 = if n > 0 { strByte(name, 0) } else { byte(0) }
-    var i = len(c.fns[fi].locals) - 1
-    while i >= 0 {
-        if c.fns[fi].locals[i].depth >= 0 {
-            let ln = &c.fns[fi].locals[i].name
-            if len(ln) == n && (n == 0 || strByte(ln, 0) == b0) && ln == name { return i }
+    let nb = strBytes(name)
+    let n = len(nb)
+    let nLoc = len(c.fns[fi].locals)
+    if len(c.fns[fi].localHead) > 0 && nLoc == len(c.fns[fi].localPrev) {
+        var idx = c.fns[fi].localHead[spanHash128(nb, 0, n)]
+        while idx >= 0 {
+            if c.fns[fi].locals[idx].depth >= 0 && spanEqStr(nb, 0, n, &c.fns[fi].locals[idx].name) { return idx }
+            idx = c.fns[fi].localPrev[idx]
         }
+        return -1
+    }
+    var i = nLoc - 1
+    while i >= 0 {
+        if c.fns[fi].locals[i].depth >= 0 && spanEqStr(nb, 0, n, &c.fns[fi].locals[i].name) { return i }
         i -= 1
     }
     return -1
 }
 
 fn (c: &Compiler) findLocalInSpan(fi: int, st: int, ln: int): int {
-    let b0 = if ln > 0 { strByte(&c.src, st) } else { byte(0) }
-    let sub = c.src[st..(st + ln)]
-    var i = len(c.fns[fi].locals) - 1
-    while i >= 0 {
-        if c.fns[fi].locals[i].depth >= 0 {
-            let nm = &c.fns[fi].locals[i].name
-            if len(nm) == ln && (ln == 0 || strByte(nm, 0) == b0) && nm == sub { return i }
+    let sb = strBytes(&c.src)
+    let nLoc = len(c.fns[fi].locals)
+    if len(c.fns[fi].localHead) > 0 && nLoc == len(c.fns[fi].localPrev) {
+        var idx = c.fns[fi].localHead[spanHash128(sb, st, ln)]
+        if ln == 1 {
+            let b0 = sb[st]
+            while idx >= 0 {
+                let nm = &c.fns[fi].locals[idx].name
+                if c.fns[fi].locals[idx].depth >= 0 && len(nm) == 1 && strByte(nm, 0) == b0 { return idx }
+                idx = c.fns[fi].localPrev[idx]
+            }
+            return -1
         }
+        while idx >= 0 {
+            if c.fns[fi].locals[idx].depth >= 0 && spanEqStr(sb, st, ln, &c.fns[fi].locals[idx].name) { return idx }
+            idx = c.fns[fi].localPrev[idx]
+        }
+        return -1
+    }
+    var i = nLoc - 1
+    if ln == 1 {
+        let b0 = sb[st]
+        while i >= 0 {
+            let nm = &c.fns[fi].locals[i].name
+            if c.fns[fi].locals[i].depth >= 0 && len(nm) == 1 && strByte(nm, 0) == b0 { return i }
+            i -= 1
+        }
+        return -1
+    }
+    while i >= 0 {
+        if c.fns[fi].locals[i].depth >= 0 && spanEqStr(sb, st, ln, &c.fns[fi].locals[i].name) { return i }
         i -= 1
     }
     return -1
@@ -2455,8 +2624,9 @@ fn kwCanPrecedeRegex(src: &str, st: int, ln: int): bool {
 
 // Fast raw-byte skip of a nested `{ ... }` function body during prescanning.
 // Avoids full nextTok() / keywordKind() / number-scanning overhead on nested functions.
-fn skipNestedFnBody(src: &str, startPos: int, startLine: int, alreadyHasEval: bool): SkipBlockRes {
-    let n = len(src)
+fn skipNestedFnBody(src: &str, tbl: &[]byte, startPos: int, startLine: int, alreadyHasEval: bool, needMeta: bool): SkipBlockRes {
+    let sb = strBytes(src)
+    let n = len(sb)
     var pos = startPos
     var line = startLine
     var depth = 1
@@ -2465,80 +2635,152 @@ fn skipNestedFnBody(src: &str, startPos: int, startLine: int, alreadyHasEval: bo
     var canRegex = true
     var prevDot = false
     var tmplBraces: []int = []
+    var ctrlMask = u64(0)
+    var ctrlDepth = 0
     var ctrlParens: []bool = []
     var ctrlPending = false
     var ctrlAwait = false
     while pos < n && depth > 0 {
-        let b = strByte(src, pos)
-        if b == byte(' ') || b == byte('\t') || b == byte('\r') { pos += 1; continue }
-        if b == byte('\n') { line += 1; pos += 1; continue }
-        if b == byte('{') { depth += 1; canRegex = true; prevDot = false; pos += 1; continue }
-        if b == byte('}') {
-            if len(tmplBraces) > 0 && tmplBraces[len(tmplBraces) - 1] == depth {
-                let _td = pop(mut &tmplBraces)
-                pos += 1
-                while pos < n {
-                    let ch = strByte(src, pos)
-                    if ch == byte('`') { pos += 1; break }
-                    if ch == byte('$') && pos + 1 < n && strByte(src, pos + 1) == byte('{') {
-                        append(mut &tmplBraces, depth)
-                        pos += 2; break
-                    }
-                    if ch == byte('\\') && pos + 1 < n {
-                        if strByte(src, pos + 1) == byte('\n') { line += 1 }
-                        pos += 2; continue
-                    }
-                    if ch == byte('\n') { line += 1 }
-                    pos += 1
-                }
-                canRegex = false; prevDot = false; continue
-            }
-            depth -= 1; canRegex = true; prevDot = false; pos += 1; continue
-        }
-        if b == byte('`') {
+        let b = sb[pos]
+        let tc = tbl[int(b)]
+        if tc == byte(1) { pos += 1; continue }
+        if tc == byte(6) || tc == byte(48) {
+            let st = pos
             pos += 1
-            while pos < n {
-                let ch = strByte(src, pos)
-                if ch == byte('`') { pos += 1; break }
-                if ch == byte('$') && pos + 1 < n && strByte(src, pos + 1) == byte('{') {
-                    append(mut &tmplBraces, depth)
-                    pos += 2; break
+            while pos < n && (tbl[int(sb[pos])] & byte(0x84)) == byte(4) { pos += 1 }
+            let ln = pos - st
+            if needMeta && !prevDot {
+                if !hasEval && ln == 4 && b == byte('e') && sb[st + 1] == byte('v') && sb[st + 2] == byte('a') && sb[st + 3] == byte('l') {
+                    hasEval = true
                 }
-                if ch == byte('\\') && pos + 1 < n {
-                    if strByte(src, pos + 1) == byte('\n') { line += 1 }
-                    pos += 2; continue
+                if !hasArgs && ln == 9 && b == byte('a') && isSpanArgs(src, st, ln) {
+                    hasArgs = true
                 }
-                if ch == byte('\n') { line += 1 }
-                pos += 1
             }
-            canRegex = false; prevDot = false; continue
+            if !prevDot && ln >= 2 && ln <= 10 && b >= byte('a') && b <= byte('w') {
+                if b == byte('i') || b == byte('f') || b == byte('w') || b == byte('s') || b == byte('c') || b == byte('a') {
+                    let isForKw = ln == 3 && b == byte('f') && sb[st + 1] == byte('o') && sb[st + 2] == byte('r')
+                    let isCtrlKw = (ln == 2 && b == byte('i') && sb[st + 1] == byte('f')) ||
+                        isForKw ||
+                        (ln == 5 && ((b == byte('w') && sb[st + 1] == byte('h') && sb[st + 2] == byte('i') && sb[st + 3] == byte('l') && sb[st + 4] == byte('e')) ||
+                                     (b == byte('c') && sb[st + 1] == byte('a') && sb[st + 2] == byte('t') && sb[st + 3] == byte('c') && sb[st + 4] == byte('h')))) ||
+                        (ln == 6 && b == byte('s') && sb[st + 1] == byte('w') && sb[st + 2] == byte('i') && sb[st + 3] == byte('t') && sb[st + 4] == byte('c') && sb[st + 5] == byte('h')) ||
+                        (ln == 4 && b == byte('w') && sb[st + 1] == byte('i') && sb[st + 2] == byte('t') && sb[st + 3] == byte('h'))
+                    if isCtrlKw {
+                        ctrlPending = true; ctrlAwait = isForKw
+                    } else if ctrlPending && ctrlAwait && ln == 5 && b == byte('a') && sb[st + 1] == byte('w') && sb[st + 2] == byte('a') && sb[st + 3] == byte('i') && sb[st + 4] == byte('t') {
+                        ctrlAwait = false
+                    } else {
+                        ctrlPending = false; ctrlAwait = false
+                    }
+                } else {
+                    ctrlPending = false; ctrlAwait = false
+                }
+                canRegex = kwCanPrecedeRegex(src, st, ln)
+            } else {
+                ctrlPending = false; ctrlAwait = false
+                canRegex = false
+            }
+            prevDot = false
+            continue
         }
+        if (tc & byte(0x80)) != byte(0) {
+            pos += 1
+            if b == byte('{') { depth += 1; canRegex = true; prevDot = false; ctrlPending = false; ctrlAwait = false; continue }
+            if b == byte('}') {
+                if len(tmplBraces) > 0 && tmplBraces[len(tmplBraces) - 1] == depth {
+                    let _td = pop(mut &tmplBraces)
+                    while pos < n {
+                        let ch = sb[pos]
+                        if ch == byte('`') { pos += 1; break }
+                        if ch == byte('$') && pos + 1 < n && sb[pos + 1] == byte('{') {
+                            append(mut &tmplBraces, depth)
+                            pos += 2; break
+                        }
+                        if ch == byte('\\') && pos + 1 < n {
+                            if sb[pos + 1] == byte('\n') { line += 1 }
+                            pos += 2; continue
+                        }
+                        if ch == byte('\n') { line += 1 }
+                        pos += 1
+                    }
+                    canRegex = false; prevDot = false; ctrlPending = false; ctrlAwait = false; continue
+                }
+                depth -= 1; canRegex = true; prevDot = false; ctrlPending = false; ctrlAwait = false; continue
+            }
+            if b == byte('(') {
+                if ctrlDepth < 63 {
+                    ctrlMask = (ctrlMask << 1) | (if ctrlPending { u64(1) } else { u64(0) })
+                } else {
+                    append(mut &ctrlParens, ctrlPending)
+                }
+                ctrlDepth += 1
+                ctrlPending = false; ctrlAwait = false
+                canRegex = true; prevDot = false; continue
+            }
+            if b == byte(')') {
+                var wasCtrlParen = false
+                if ctrlDepth > 0 {
+                    ctrlDepth -= 1
+                    if ctrlDepth < 63 {
+                        wasCtrlParen = (ctrlMask & u64(1)) != u64(0)
+                        ctrlMask = ctrlMask >> 1
+                    } else {
+                        wasCtrlParen = pop(mut &ctrlParens)
+                    }
+                }
+                canRegex = wasCtrlParen
+                ctrlPending = false; ctrlAwait = false
+                prevDot = false; continue
+            }
+            canRegex = b != byte(']'); prevDot = false; ctrlPending = false; ctrlAwait = false
+            continue
+        }
+        if b == byte('\n') { line += 1; pos += 1; continue }
         if b == byte('"') || b == byte('\'') {
             let q = b
             pos += 1
             while pos < n {
-                let ch = strByte(src, pos)
+                let ch = sb[pos]
                 if ch == q { pos += 1; break }
                 if ch == byte('\\') && pos + 1 < n { pos += 2; continue }
                 if ch == byte('\n') { line += 1 }
                 pos += 1
             }
-            canRegex = false; prevDot = false; continue
+            canRegex = false; prevDot = false; ctrlPending = false; ctrlAwait = false; continue
+        }
+        if b == byte('`') {
+            pos += 1
+            while pos < n {
+                let ch = sb[pos]
+                if ch == byte('`') { pos += 1; break }
+                if ch == byte('$') && pos + 1 < n && sb[pos + 1] == byte('{') {
+                    append(mut &tmplBraces, depth)
+                    pos += 2; break
+                }
+                if ch == byte('\\') && pos + 1 < n {
+                    if sb[pos + 1] == byte('\n') { line += 1 }
+                    pos += 2; continue
+                }
+                if ch == byte('\n') { line += 1 }
+                pos += 1
+            }
+            canRegex = false; prevDot = false; ctrlPending = false; ctrlAwait = false; continue
         }
         if b == byte('/') {
             if pos + 1 < n {
-                let b1 = strByte(src, pos + 1)
+                let b1 = sb[pos + 1]
                 if b1 == byte('/') {
                     pos += 2
-                    while pos < n && strByte(src, pos) != byte('\n') { pos += 1 }
+                    while pos < n && sb[pos] != byte('\n') { pos += 1 }
                     continue
                 }
                 if b1 == byte('*') {
                     pos += 2
                     while pos + 1 < n {
-                        let cb = strByte(src, pos)
+                        let cb = sb[pos]
                         if cb == byte('\n') { line += 1 }
-                        else if cb == byte('*') && strByte(src, pos + 1) == byte('/') { pos += 2; break }
+                        else if cb == byte('*') && sb[pos + 1] == byte('/') { pos += 2; break }
                         pos += 1
                     }
                     continue
@@ -2548,7 +2790,7 @@ fn skipNestedFnBody(src: &str, startPos: int, startLine: int, alreadyHasEval: bo
                 pos += 1
                 var inClass = false
                 while pos < n {
-                    let ch = strByte(src, pos)
+                    let ch = sb[pos]
                     if ch == byte('\\') && pos + 1 < n { pos += 2; continue }
                     if ch == byte('[') { inClass = true; pos += 1; continue }
                     if ch == byte(']') { inClass = false; pos += 1; continue }
@@ -2556,77 +2798,23 @@ fn skipNestedFnBody(src: &str, startPos: int, startLine: int, alreadyHasEval: bo
                     if ch == byte('\n') { break }
                     pos += 1
                 }
-                while pos < n && isIdentCont(strByte(src, pos)) { pos += 1 }
-                canRegex = false; prevDot = false; continue
+                while pos < n && (tbl[int(sb[pos])] & byte(0x84)) == byte(4) { pos += 1 }
+                canRegex = false; prevDot = false; ctrlPending = false; ctrlAwait = false; continue
             }
-            canRegex = true; prevDot = false; pos += 1; continue
+            canRegex = true; prevDot = false; ctrlPending = false; ctrlAwait = false; pos += 1; continue
         }
-        if (b >= byte('a') && b <= byte('z')) || (b >= byte('A') && b <= byte('Z')) || b == byte('_') || b == byte('$') || b >= byte(128) {
-            let st = pos
+        if tc == byte(12) {
             pos += 1
             while pos < n {
-                let ch = strByte(src, pos)
-                if (ch >= byte('a') && ch <= byte('z')) || (ch >= byte('A') && ch <= byte('Z')) ||
-                   (ch >= byte('0') && ch <= byte('9')) || ch == byte('_') || ch == byte('$') || ch >= byte(128) {
-                    pos += 1
-                } else { break }
+                let ch = sb[pos]
+                if (tbl[int(ch)] & byte(0x84)) == byte(4) || ch == byte('.') { pos += 1 } else { break }
             }
-            let ln = pos - st
-            if !hasEval && !prevDot && ln == 4 && b == byte('e') && strByte(src, st + 1) == byte('v') && strByte(src, st + 2) == byte('a') && strByte(src, st + 3) == byte('l') {
-                hasEval = true
-            }
-            if !hasArgs && !prevDot && ln == 9 && isSpanArgs(src, st, ln) {
-                hasArgs = true
-            }
-            let wasDot = prevDot
-            let isForKw = !wasDot && ln == 3 && strByte(src, st) == byte('f') && strByte(src, st + 1) == byte('o') && strByte(src, st + 2) == byte('r')
-            let isCtrlKw = !wasDot && (
-                (ln == 2 && strByte(src, st) == byte('i') && strByte(src, st + 1) == byte('f')) ||
-                isForKw ||
-                (ln == 5 && strByte(src, st) == byte('w') && strByte(src, st + 1) == byte('h') && strByte(src, st + 2) == byte('i') && strByte(src, st + 3) == byte('l') && strByte(src, st + 4) == byte('e')) ||
-                (ln == 6 && strByte(src, st) == byte('s') && strByte(src, st + 1) == byte('w') && strByte(src, st + 2) == byte('i') && strByte(src, st + 3) == byte('t') && strByte(src, st + 4) == byte('c') && strByte(src, st + 5) == byte('h')) ||
-                (ln == 5 && strByte(src, st) == byte('c') && strByte(src, st + 1) == byte('a') && strByte(src, st + 2) == byte('t') && strByte(src, st + 3) == byte('c') && strByte(src, st + 4) == byte('h')) ||
-                (ln == 4 && strByte(src, st) == byte('w') && strByte(src, st + 1) == byte('i') && strByte(src, st + 2) == byte('t') && strByte(src, st + 3) == byte('h')))
-            if isCtrlKw {
-                ctrlPending = true; ctrlAwait = isForKw
-            } else if !wasDot && ctrlPending && ctrlAwait && ln == 5 && strByte(src, st) == byte('a') && strByte(src, st + 1) == byte('w') && strByte(src, st + 2) == byte('a') && strByte(src, st + 3) == byte('i') && strByte(src, st + 4) == byte('t') {
-                ctrlAwait = false
-            } else if !(ctrlPending && ctrlAwait && ln == 5 && strByte(src, st) == byte('a') && strByte(src, st + 1) == byte('w') && strByte(src, st + 2) == byte('a') && strByte(src, st + 3) == byte('i') && strByte(src, st + 4) == byte('t')) {
-                ctrlPending = false; ctrlAwait = false
-            }
-            canRegex = kwCanPrecedeRegex(src, st, ln)
-            prevDot = false
-            continue
-        }
-        if b >= byte('0') && b <= byte('9') {
-            pos += 1
-            while pos < n {
-                let ch = strByte(src, pos)
-                if (ch >= byte('0') && ch <= byte('9')) || (ch >= byte('a') && ch <= byte('z')) || (ch >= byte('A') && ch <= byte('Z')) || ch == byte('.') {
-                    pos += 1
-                } else { break }
-            }
-            canRegex = false; prevDot = false; continue
-        }
-        if b == byte('(') {
-            append(mut &ctrlParens, ctrlPending)
-            ctrlPending = false; ctrlAwait = false
-            canRegex = true; prevDot = false; pos += 1; continue
-        }
-        if b == byte(')') {
-            var wasCtrlParen = false
-            if len(ctrlParens) > 0 { wasCtrlParen = pop(mut &ctrlParens) }
-            canRegex = wasCtrlParen
-            ctrlPending = false; ctrlAwait = false
-            prevDot = false; pos += 1; continue
-        }
-        if b == byte(']') {
-            canRegex = false; prevDot = false; pos += 1; continue
+            canRegex = false; prevDot = false; ctrlPending = false; ctrlAwait = false; continue
         }
         if b == byte('.') {
-            canRegex = false; prevDot = true; pos += 1; continue
+            canRegex = false; prevDot = true; ctrlPending = false; ctrlAwait = false; pos += 1; continue
         }
-        if (b == byte('+') || b == byte('-')) && pos + 1 < n && strByte(src, pos + 1) == b {
+        if (b == byte('+') || b == byte('-')) && pos + 1 < n && sb[pos + 1] == b {
             canRegex = false; prevDot = false; ctrlPending = false; ctrlAwait = false; pos += 2; continue
         }
         ctrlPending = false; ctrlAwait = false
@@ -2734,10 +2922,15 @@ fn (c: mut &Compiler) prescanFunctionBody(): PrescanRes {
     var hasEval = false
     var hasArgs = false
     var prevWasAsync = false
+    var ppk: byte = TK_EOF
+    var lastK: byte = TK_EOF
     var tmplBraces: []int = []
-    var cs = CtrlScan{stack: [], pending: false, awaitFor: false}
+    var cs = CtrlScan{mask: u64(0), depth: 0, stack: [], pending: false, awaitFor: false}
     while c.tok.kind != TK_EOF && braceDepth > 0 && !c.hasErr {
         let k = c.tok.kind
+        let prevPrevK = ppk
+        ppk = lastK
+        lastK = k
         ctrlScanToken(c, mut &cs, k)
         let wasAsync = prevWasAsync
         prevWasAsync = false
@@ -2746,7 +2939,8 @@ fn (c: mut &Compiler) prescanFunctionBody(): PrescanRes {
             let pk = c.prevTokKind
             let isMethodHead = pk == TK_IDENT || pk == TK_STR || pk == TK_NUM || pk == TK_RBRACK || pk == TK_DEFAULT || pk == TK_IN || pk == TK_HASH_IDENT
             let isCtrl = pk == TK_IF || pk == TK_WHILE || pk == TK_FOR || pk == TK_SWITCH || pk == TK_CATCH || pk == TK_RETURN || pk == TK_THROW || pk == TK_TYPEOF || pk == TK_DELETE || pk == TK_VOID || pk == TK_NEW
-            if isMethodHead && !isCtrl {
+            let ctxOk = pk == TK_RBRACK || (braceDepth > 1 && (prevPrevK == TK_LBRACE || prevPrevK == TK_COMMA || prevPrevK == TK_RBRACE || prevPrevK == TK_SEMI || prevPrevK == TK_STAR || prevPrevK == TK_IDENT))
+            if isMethodHead && !isCtrl && ctxOk {
                 // `name(` is a method head only if a body follows; otherwise it is an
                 // ordinary call, whose arguments must be scanned like any other code.
                 let headPos = c.pos
@@ -2755,9 +2949,9 @@ fn (c: mut &Compiler) prescanFunctionBody(): PrescanRes {
                 let headPrev = c.prevTokKind
                 c.skipBalancedPattern()
                 if c.tok.kind == TK_LBRACE {
-                    if len(cs.stack) > 0 { let _p = pop(mut &cs.stack) } // the skipped `)`
+                    let _p = ctrlPop(mut &cs) // the skipped `)`
                     hasInnerFn = true
-                    let sr = skipNestedFnBody(&c.src, c.pos, c.line, hasEval)
+                    let sr = skipNestedFnBody(&c.src, &c.charTbl, c.pos, c.line, hasEval, true)
                     c.pos = sr.pos
                     c.line = sr.line
                     hasEval = sr.hasEval
@@ -2773,7 +2967,7 @@ fn (c: mut &Compiler) prescanFunctionBody(): PrescanRes {
             hasInnerFn = true
             c.nextTok()
             if c.tok.kind == TK_LBRACE {
-                let sr = skipNestedFnBody(&c.src, c.pos, c.line, hasEval)
+                let sr = skipNestedFnBody(&c.src, &c.charTbl, c.pos, c.line, hasEval, true)
                 c.pos = sr.pos
                 c.line = sr.line
                 hasEval = sr.hasEval
@@ -2808,7 +3002,7 @@ fn (c: mut &Compiler) prescanFunctionBody(): PrescanRes {
                 }
             }
             if c.tok.kind == TK_LBRACE {
-                let sr = skipNestedFnBody(&c.src, c.pos, c.line, hasEval)
+                let sr = skipNestedFnBody(&c.src, &c.charTbl, c.pos, c.line, hasEval, true)
                 c.pos = sr.pos
                 c.line = sr.line
                 hasEval = sr.hasEval
@@ -2843,7 +3037,7 @@ fn (c: mut &Compiler) prescanFunctionBody(): PrescanRes {
                     if c.tok.kind == TK_IDENT {
                         let ast = c.tok.start; let aln = c.tok.length
                         c.nextTok()
-                        if c.tok.kind == TK_IDENT && c.tokText() == "as" {
+                        if c.tok.kind == TK_IDENT && c.tok.length == 2 && strByte(&c.src, c.tok.start) == byte('a') && strByte(&c.src, c.tok.start + 1) == byte('s') {
                             c.nextTok()
                             if c.tok.kind == TK_IDENT {
                                 let _r = c.declareLocalAtSpan(c.tok.start, c.tok.length, 0)
@@ -2887,7 +3081,7 @@ fn (c: mut &Compiler) prescanFunctionBody(): PrescanRes {
                 if c.tok.kind == TK_RPAREN { c.nextTok() }
             }
             if c.tok.kind == TK_LBRACE {
-                let sr = skipNestedFnBody(&c.src, c.pos, c.line, hasEval)
+                let sr = skipNestedFnBody(&c.src, &c.charTbl, c.pos, c.line, hasEval, true)
                 c.pos = sr.pos
                 c.line = sr.line
                 hasEval = sr.hasEval
@@ -2900,7 +3094,12 @@ fn (c: mut &Compiler) prescanFunctionBody(): PrescanRes {
             if c.prevTokKind != TK_DOT {
                 if !hasEval && isSpanEval(&c.src, c.tok.start, c.tok.length) { hasEval = true }
                 else if !hasArgs && isSpanArgs(&c.src, c.tok.start, c.tok.length) { hasArgs = true }
-                if c.tok.length == 5 && c.tokText() == "async" { prevWasAsync = true }
+                if c.tok.length == 5 {
+                    let sb = strBytes(&c.src); let ts = c.tok.start
+                    if sb[ts] == byte('a') && sb[ts + 1] == byte('s') && sb[ts + 2] == byte('y') && sb[ts + 3] == byte('n') && sb[ts + 4] == byte('c') {
+                        prevWasAsync = true
+                    }
+                }
             }
             if inVar && expectVarName {
                 let _r = c.declareLocalAtSpan(c.tok.start, c.tok.length, 0)
@@ -3531,10 +3730,18 @@ fn (c: mut &Compiler) skipClassBraceBlock() {
 }
 
 fn (c: mut &Compiler) skipLazyBraceEnd(): int {
+    if c.tok.kind == TK_LBRACE && !c.hasErr {
+        let sr = skipNestedFnBody(&c.src, &c.charTbl, c.pos, c.line, false, false)
+        c.pos = sr.pos
+        c.line = sr.line
+        c.tok.kind = TK_RBRACE
+        c.nextTok()
+        return sr.pos
+    }
     var depth = 0
     var tmplBraces: []int = []
     var endByte = c.pos
-    var cs = CtrlScan{stack: [], pending: false, awaitFor: false}
+    var cs = CtrlScan{mask: u64(0), depth: 0, stack: [], pending: false, awaitFor: false}
     while c.tok.kind != TK_EOF && !c.hasErr {
         let k = c.tok.kind
         ctrlScanToken(c, mut &cs, k)
@@ -3565,7 +3772,7 @@ fn (c: mut &Compiler) skipClassFieldInit() {
     var depth = 0
     var braceDepth = 0
     var tmplBraces: []int = []
-    var cs = CtrlScan{stack: [], pending: false, awaitFor: false}
+    var cs = CtrlScan{mask: u64(0), depth: 0, stack: [], pending: false, awaitFor: false}
     while c.tok.kind != TK_EOF && !c.hasErr {
         let k = c.tok.kind
         ctrlScanToken(c, mut &cs, k)
@@ -4490,7 +4697,7 @@ fn (c: mut &Compiler) parsePrimary(h: mut &js_cage.Heap, icArena: mut &js_bc.IcA
 }
 
 fn (c: mut &Compiler) hasSpreadInCallArgs(): bool {
-    if c.tok.kind != TK_LPAREN { return false }
+    if c.tok.kind != TK_LPAREN || c.pos > c.lastSpreadPos { return false }
     let sp = c.pos; let sl = c.line; let st = c.tok; let sprev = c.prevTokKind
     let savedErr = c.hasErr
     var depth = 0
@@ -6013,7 +6220,7 @@ fn (c: mut &Compiler) scanBlockFnDecls(): []BlockFnDecl {
         let startPos = c.pos
         let startPrev = c.prevTokKind
         var isAsync = false
-        if atStart && k == TK_IDENT && c.tok.length == 5 && c.tokText() == "async" {
+        if atStart && k == TK_IDENT && c.tok.length == 5 && strByte(&c.src, c.tok.start) == byte('a') && strByte(&c.src, c.tok.start + 1) == byte('s') && strByte(&c.src, c.tok.start + 2) == byte('y') && strByte(&c.src, c.tok.start + 3) == byte('n') && strByte(&c.src, c.tok.start + 4) == byte('c') {
             c.nextTok()
             if c.tok.kind == TK_FUNCTION && !c.tok.hadNewline {
                 isAsync = true
@@ -6083,9 +6290,9 @@ fn (c: mut &Compiler) parseStmtLabeled(h: mut &js_cage.Heap, icArena: mut &js_bc
     // Labeled statement: `ident: stmt` (loops, switches, or labeled blocks!)
     if k == TK_IDENT {
         let sp = c.pos; let sl = c.line; let st = c.tok; let sprev = c.prevTokKind
-        let lblName = c.tokText()
         c.nextTok()
         if c.tok.kind == TK_COLON {
+            let lblName = c.src[st.start..(st.start + st.length)].clone()
             c.nextTok()
             let nk = c.tok.kind
             if nk == TK_WHILE || nk == TK_DO || nk == TK_FOR || nk == TK_SWITCH {
@@ -6928,6 +7135,7 @@ pub fn compileScript(src: &str, h: mut &js_cage.Heap, icArena: mut &js_bc.IcAren
         prevTokKind: TK_EOF,
         regexAfterParen: false,
         lineStarts: buildLineStarts(&src),
+        lastSpreadPos: findLastSpreadPos(&src),
         charTbl: makeCharTbl(),
         fns: [], curFn: -1, outFns: existing,
         namedFns: newFastMap(), hoistedFns: [], precompiledFnStarts: [], assignedIdents: newFastMap(), assignedScanned: false, nextClassId: 0, activeClassId: 0, lazySrcIdx: -1, reuseFnId: -1, err: "", hasErr: false
@@ -6960,6 +7168,7 @@ pub fn compileEval(src: &str, callerEnvNames: &[]str, h: mut &js_cage.Heap, icAr
         prevTokKind: TK_EOF,
         regexAfterParen: false,
         lineStarts: buildLineStarts(&src),
+        lastSpreadPos: findLastSpreadPos(&src),
         charTbl: makeCharTbl(),
         fns: [], curFn: -1, outFns: existing,
         namedFns: newFastMap(), hoistedFns: [], precompiledFnStarts: [], assignedIdents: newFastMap(), assignedScanned: false, nextClassId: 0, activeClassId: 0, lazySrcIdx: -1, reuseFnId: -1, err: "", hasErr: false
@@ -6975,7 +7184,7 @@ pub fn compileEval(src: &str, callerEnvNames: &[]str, h: mut &js_cage.Heap, icAr
             fnId: u32(0), name: "<caller>", nameSym: js_val.NO_SYM, arity: 0,
             isScript: false, isStrict: false, isArrow: false, isGenerator: false, isAsync: false, needsLexThis: false, lexThisEnvSlot: -1,
             superVarName: "", isStaticMethod: false, isClassMethod: false, isNonHoisted: false, pendingInstFields: [], code: [], consts: [],
-            constMap: newFastMap(), ics: [], excTable: [], switchTables: [], locals: fakeLocals,
+            constMap: newFastMap(), ics: [], excTable: [], switchTables: [], locals: fakeLocals, localHead: [], localPrev: [],
             scopeDepth: 0, nextReg: 1, localFloor: 1, maxReg: 1, maxCallWindow: 1,
             envReg: 0, reservedEnvReg: 0, envSlots: len(callerEnvNames), argsReg: -1, restReg: -1, restStart: 0, usesUpvals: false, needsOwnEnv: false, hasDirectEval: false,
             hasCalls: false, hasLoops: false, hasThrows: false, hasWide: false,
@@ -7158,7 +7367,7 @@ fn (c: mut &Compiler) collectPatBindingNames(out: mut &[]str) {
             if c.tok.kind == TK_ASSIGN {
                 c.nextTok()
                 var d = 0
-                var cs = CtrlScan{stack: [], pending: false, awaitFor: false}
+                var cs = CtrlScan{mask: u64(0), depth: 0, stack: [], pending: false, awaitFor: false}
                 while c.tok.kind != TK_EOF {
                     ctrlScanToken(c, mut &cs, c.tok.kind)
                     if d == 0 && (c.tok.kind == TK_COMMA || c.tok.kind == TK_RBRACK) { break }
@@ -7191,7 +7400,7 @@ fn (c: mut &Compiler) collectPatBindingNames(out: mut &[]str) {
                 if c.tok.kind == TK_ASSIGN {
                     c.nextTok()
                     var d = 0
-                    var cs = CtrlScan{stack: [], pending: false, awaitFor: false}
+                    var cs = CtrlScan{mask: u64(0), depth: 0, stack: [], pending: false, awaitFor: false}
                     while c.tok.kind != TK_EOF {
                         ctrlScanToken(c, mut &cs, c.tok.kind)
                         if d == 0 && (c.tok.kind == TK_COMMA || c.tok.kind == TK_RBRACE) { break }
@@ -7368,7 +7577,7 @@ fn (c: mut &Compiler) parseExportStmt(h: mut &js_cage.Heap, icArena: mut &js_bc.
                 c.nextTok()
                 var d = 0
                 var tmplBraces: []int = []
-                var cs = CtrlScan{stack: [], pending: false, awaitFor: false}
+                var cs = CtrlScan{mask: u64(0), depth: 0, stack: [], pending: false, awaitFor: false}
                 while c.tok.kind != TK_EOF {
                     ctrlScanToken(c, mut &cs, c.tok.kind)
                     if c.tok.kind == TK_TMPL_HEAD {
@@ -7408,6 +7617,7 @@ pub fn compileScriptLazy(src: &str, lazySrcIdx: int, h: mut &js_cage.Heap, icAre
         prevTokKind: TK_EOF,
         regexAfterParen: false,
         lineStarts: buildLineStarts(&src),
+        lastSpreadPos: findLastSpreadPos(&src),
         charTbl: makeCharTbl(),
         fns: [], curFn: -1, outFns: existing,
         namedFns: newFastMap(), hoistedFns: [], precompiledFnStarts: [], assignedIdents: newFastMap(), assignedScanned: false, nextClassId: 0, activeClassId: 0, lazySrcIdx: lazySrcIdx, reuseFnId: -1, err: "", hasErr: false
@@ -7437,6 +7647,7 @@ pub fn compileEvalLazy(src: &str, lazySrcIdx: int, callerEnvNames: &[]str, h: mu
         prevTokKind: TK_EOF,
         regexAfterParen: false,
         lineStarts: buildLineStarts(&src),
+        lastSpreadPos: findLastSpreadPos(&src),
         charTbl: makeCharTbl(),
         fns: [], curFn: -1, outFns: existing,
         namedFns: newFastMap(), hoistedFns: [], precompiledFnStarts: [], assignedIdents: newFastMap(), assignedScanned: false, nextClassId: 0, activeClassId: 0, lazySrcIdx: lazySrcIdx, reuseFnId: -1, err: "", hasErr: false
@@ -7451,7 +7662,7 @@ pub fn compileEvalLazy(src: &str, lazySrcIdx: int, callerEnvNames: &[]str, h: mu
             fnId: u32(0), name: "<caller>", nameSym: js_val.NO_SYM, arity: 0,
             isScript: false, isStrict: false, isArrow: false, isGenerator: false, isAsync: false, needsLexThis: false, lexThisEnvSlot: -1,
             superVarName: "", isStaticMethod: false, isClassMethod: false, isNonHoisted: false, pendingInstFields: [], code: [], consts: [],
-            constMap: newFastMap(), ics: [], excTable: [], switchTables: [], locals: fakeLocals,
+            constMap: newFastMap(), ics: [], excTable: [], switchTables: [], locals: fakeLocals, localHead: [], localPrev: [],
             scopeDepth: 0, nextReg: 1, localFloor: 1, maxReg: 1, maxCallWindow: 1,
             envReg: 0, reservedEnvReg: 0, envSlots: len(callerEnvNames), argsReg: -1, restReg: -1, restStart: 0, usesUpvals: false, needsOwnEnv: false, hasDirectEval: false,
             hasCalls: false, hasLoops: false, hasThrows: false, hasWide: false,
@@ -7494,6 +7705,7 @@ pub fn compileLazyFn(sliceSrc: str, targetFnId: int, h: mut &js_cage.Heap, icAre
         prevTokKind: TK_EOF,
         regexAfterParen: false,
         lineStarts: buildLineStarts(&sliceSrc),
+        lastSpreadPos: findLastSpreadPos(&sliceSrc),
         charTbl: makeCharTbl(),
         fns: [], curFn: -1, outFns: existing,
         namedFns: newFastMap(), hoistedFns: [], precompiledFnStarts: [], assignedIdents: newFastMap(), assignedScanned: false, nextClassId: 0, activeClassId: 0, lazySrcIdx: -1, reuseFnId: targetFnId, err: "", hasErr: false
@@ -7527,6 +7739,7 @@ pub fn compileModule(src: &str, h: mut &js_cage.Heap, icArena: mut &js_bc.IcAren
         prevTokKind: TK_EOF,
         regexAfterParen: false,
         lineStarts: buildLineStarts(&src),
+        lastSpreadPos: findLastSpreadPos(&src),
         charTbl: makeCharTbl(),
         fns: [], curFn: -1, outFns: existing,
         namedFns: newFastMap(), hoistedFns: [], precompiledFnStarts: [], assignedIdents: newFastMap(), assignedScanned: false, nextClassId: 0, activeClassId: 0, lazySrcIdx: -1, reuseFnId: -1, err: "", hasErr: false
