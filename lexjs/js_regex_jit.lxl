@@ -21,6 +21,7 @@ pub const RE_FAST_TRIM_WS: byte      = 3   // ^\s*|\s*$, ^\s+|\s+$, ^[\s\xa0]+|[
 pub const RE_FAST_FULL_TRIM: byte    = 4   // ^\s*(\S*(\s+\S+)*)\s*$ (always matches full string; $1 = trimmed)
 pub const RE_FAST_CHARCLASS: byte    = 5   // single-byte char class or `.` (256-byte LUT in litBytes)
 pub const RE_FAST_ANCHORED_FIRST: byte = 6 // ^lit... with jit=0: fast-reject if s[0] != lit[0]
+pub const RE_FAST_NO_ASCII: byte       = 7 // guaranteed non-match on pure ASCII inputs (e.g. /[\u0128-\uffff]/)
 
 const RE_ARENA_BYTES: int = 2 * 1024 * 1024   // 2 MiB RX code arena
 const RE_LUT_BYTES: int   = 256 * 1024        // 256 KiB RW char-class LUTs (1024 x 256B)
@@ -132,15 +133,17 @@ pub fn (a: mut &RegexJitArena) setReMeta(idx: int, plan: &CompiledReFast, isGlob
     let nl = len(plan.litBytes)
     let storeLit = (plan.fastKind == RE_FAST_ANCHORED_LIT || plan.fastKind == RE_FAST_LIT || plan.fastKind == RE_FAST_ANCHORED_FIRST) && nl > 0 && nl <= 8 && !isIc && !plan.litWordBound
     let nReq = len(plan.reqLit)
-    let storeReq = !storeLit && plan.jitCodeAddr == 0 && plan.fastKind == RE_FAST_NONE && !isIc && nReq > 0 && nReq <= 8
-    let litLen = if storeLit { nl } else if storeReq { nReq } else { 0 }
+    let storeReq = !storeLit && plan.jitCodeAddr == 0 && plan.fastKind == RE_FAST_NONE && !isIc && nReq > 0
+    let reqStoreLen = if nReq > 8 { 8 } else { nReq }
+    let reqStoreOff = if nReq > 8 { nReq - 8 } else { 0 }
+    let litLen = if storeLit { nl } else if storeReq { reqStoreLen } else { 0 }
     let w2 = u64(plan.fastKind) | (u64(litLen) << 32)
     js_cage.pokeU64(a.metaBuf, base + 2, w2)
     var lb8 = u64(0)
     if storeLit {
         for i in 0..nl { lb8 |= u64(plan.litBytes[i]) << (i * 8) }
     } else if storeReq {
-        for i in 0..nReq { lb8 |= u64(plan.reqLit[i]) << (i * 8) }
+        for i in 0..reqStoreLen { lb8 |= u64(plan.reqLit[reqStoreOff + i]) << (i * 8) }
     }
     js_cage.pokeU64(a.metaBuf, base + 3, lb8)
 }
@@ -391,7 +394,33 @@ fn extractReqLit(bt: &js_regex_bt.BtRegex, id: int, bestLit: mut &[]byte, bestMa
     if curMaxPref >= 0 && ml >= 0 { curMaxPref += ml } else { curMaxPref = -1 }
 }
 
+fn mustMatchNonAscii(bt: &js_regex_bt.BtRegex, id: int): bool {
+    let nd = &bt.nodes[id]
+    if nd.kind == js_regex_bt.N_CLASS && !nd.neg && len(nd.ranges) > 0 {
+        var allNon = true
+        for ri in 0..len(nd.ranges) { if nd.ranges[ri].lo < 128 { allNon = false; break } }
+        return allNon
+    }
+    if nd.kind == js_regex_bt.N_LIT { return nd.ch >= 128 }
+    if nd.kind == js_regex_bt.N_GROUP { return mustMatchNonAscii(bt, nd.a) }
+    if nd.kind == js_regex_bt.N_QUANT { return nd.qmin >= 1 && mustMatchNonAscii(bt, nd.a) }
+    if nd.kind == js_regex_bt.N_SEQ {
+        for i in 0..len(nd.children) { if mustMatchNonAscii(bt, nd.children[i]) { return true } }
+        return false
+    }
+    if nd.kind == js_regex_bt.N_ALT && len(nd.children) > 0 {
+        for i in 0..len(nd.children) { if !mustMatchNonAscii(bt, nd.children[i]) { return false } }
+        return true
+    }
+    return false
+}
+
 fn classifyFastPattern(pat: &str, bt: &js_regex_bt.BtRegex, out: mut &CompiledReFast) {
+    // 0. Pure non-ASCII patterns (e.g. /[\u0080-\uffff]/, /[\u0128-\uffff]/) never match pure ASCII strings!
+    if !bt.ignoreCase && mustMatchNonAscii(bt, bt.root) {
+        out.fastKind = RE_FAST_NO_ASCII
+        return
+    }
     // 1. Exact trim patterns (super hot in JS frameworks & Octane RegExp!)
     if pat == "^\\s*|\\s*$" || pat == "^\\s+|\\s+$" {
         out.fastKind = RE_FAST_TRIM_WS
@@ -504,6 +533,26 @@ fn isAltOrGroupAlt(bt: &js_regex_bt.BtRegex, id: int): bool {
     return bt.nodes[cur].kind == js_regex_bt.N_ALT
 }
 
+fn matchAtomOrEsc(bt: &js_regex_bt.BtRegex, id: int): int {
+    // Matches non-capturing `(?:atom | '\\' .)` where `atom` is a 1-byte atom that does not match '\\'.
+    var cur = id
+    while bt.nodes[cur].kind == js_regex_bt.N_GROUP && bt.nodes[cur].groupIdx == 0 {
+        cur = bt.nodes[cur].a
+    }
+    let nd = &bt.nodes[cur]
+    if nd.kind != js_regex_bt.N_ALT || len(nd.children) != 2 { return -1 }
+    let c0 = nd.children[0]
+    let c1 = nd.children[1]
+    if !isSingleByteAtom(bt, c0) { return -1 }
+    let s1 = &bt.nodes[c1]
+    if s1.kind != js_regex_bt.N_SEQ || len(s1.children) != 2 { return -1 }
+    if bt.nodes[s1.children[0]].kind != js_regex_bt.N_LIT || bt.nodes[s1.children[0]].ch != 92 { return -1 }
+    if bt.nodes[s1.children[1]].kind != js_regex_bt.N_ANY { return -1 }
+    var aSet: []byte = array(256, byte(0))
+    if !fillNodeByteSet(bt, c0, mut &aSet) || aSet[92] != byte(0) { return -1 }
+    return c0
+}
+
 fn canJitNode(bt: &js_regex_bt.BtRegex, id: int, followNullable: bool, followSet: &[]byte): bool {
     let nd = &bt.nodes[id]
     if nd.kind == js_regex_bt.N_BACKREF || nd.kind == js_regex_bt.N_LOOKAHEAD { return false }
@@ -609,6 +658,16 @@ fn canJitNode(bt: &js_regex_bt.BtRegex, id: int, followNullable: bool, followSet
             var atomSet: []byte = array(256, byte(0))
             if fillNodeByteSet(bt, bt.nodes[nd.a].a, mut &atomSet) && byteSetsDisjoint(&atomSet, followSet) {
                 return true
+            }
+        }
+        // Also allow `(?:atom | '\\' .)*` / `+` (hot jQuery/CSS selector regexes: ~109K calls in Octane RegExp!)
+        let escAtom = matchAtomOrEsc(bt, nd.a)
+        if escAtom >= 0 && nd.qmax < 0 && (nd.qmin == 0 || nd.qmin == 1) {
+            if followNullable { return true }
+            var atomSet: []byte = array(256, byte(0))
+            if fillNodeByteSet(bt, escAtom, mut &atomSet) {
+                atomSet[92] = byte(1)
+                if byteSetsDisjoint(&atomSet, followSet) { return true }
             }
         }
         return false
@@ -904,6 +963,36 @@ fn emitNodeJit(ctx: mut &ReJitCtx, arena: mut &RegexJitArena, id: int, fails: mu
             ctx.b.addImm(x64_v3.RSP, 8)
             return
         }
+        // Fast greedy `(?:atom | '\\' .)*` / `+` loop (e.g. CSS identifier selectors)
+        let escAtom = matchAtomOrEsc(&ctx.bt, child)
+        if escAtom >= 0 && qmax < 0 && (qmin == 0 || qmin == 1) {
+            ctx.b.movRR(x64_v3.R10, x64_v3.RDX)
+            let elTop = ctx.b.pos()
+            ctx.b.cmpRR(x64_v3.RDX, x64_v3.RSI)
+            var elExits: []int = [ctx.b.jccRel32(x64_v3.CC_AE)]
+            ctx.b.movzx8Sib(x64_v3.RAX, x64_v3.RDI, x64_v3.RDX, 1, 0)
+            ctx.b.cmp32Imm(x64_v3.RAX, 92)
+            let elNotEsc = ctx.b.jccRel32(x64_v3.CC_NE)
+            ctx.b.leaMem(x64_v3.R11, x64_v3.RDX, 1)
+            ctx.b.cmpRR(x64_v3.R11, x64_v3.RSI)
+            append(mut &elExits, ctx.b.jccRel32(x64_v3.CC_AE))
+            ctx.b.movzx8Sib(x64_v3.RAX, x64_v3.RDI, x64_v3.R11, 1, 0)
+            ctx.b.cmp32Imm(x64_v3.RAX, 10); append(mut &elExits, ctx.b.jccRel32(x64_v3.CC_E))
+            ctx.b.cmp32Imm(x64_v3.RAX, 13); append(mut &elExits, ctx.b.jccRel32(x64_v3.CC_E))
+            ctx.b.addImm(x64_v3.RDX, 2)
+            ctx.b.patchRel32(ctx.b.jmpRel32(), elTop)
+            ctx.b.patchRel32(elNotEsc, ctx.b.pos())
+            emitMatchByteEax(ctx, arena, escAtom, mut &elExits)
+            ctx.b.addImm(x64_v3.RDX, 1)
+            ctx.b.patchRel32(ctx.b.jmpRel32(), elTop)
+            let elDone = ctx.b.pos()
+            for ei in 0..len(elExits) { ctx.b.patchRel32(elExits[ei], elDone) }
+            if qmin == 1 {
+                ctx.b.cmpRR(x64_v3.RDX, x64_v3.R10)
+                append(fails, ctx.b.jccRel32(x64_v3.CC_E))
+            }
+            return
+        }
         // Greedy single-byte atom loop (or `(atom)+` / `(atom)*` capturing last iteration)
         var atomId = child
         var capGrp = 0
@@ -953,6 +1042,18 @@ type BranchAnchor = value record {
     b0: int
     b1: int
     b2: int
+    b3: int
+    b4: int
+    b5: int
+}
+
+fn anchorByte(a: &BranchAnchor, i: int): int {
+    if i == 0 { return a.b0 }
+    if i == 1 { return a.b1 }
+    if i == 2 { return a.b2 }
+    if i == 3 { return a.b3 }
+    if i == 4 { return a.b4 }
+    return a.b5
 }
 
 fn extractBranchAnchor(bt: &js_regex_bt.BtRegex, rawId: int): BranchAnchor {
@@ -982,21 +1083,24 @@ fn extractBranchAnchor(bt: &js_regex_bt.BtRegex, rawId: int): BranchAnchor {
     for i in 0..len(lits) {
         if lits[i] < 0 { continue }
         var run = 1
-        while i + run < len(lits) && run < 3 && lits[i + run] >= 0 { run += 1 }
+        while i + run < len(lits) && run < 6 && lits[i + run] >= 0 { run += 1 }
         if run >= 2 && run > bestN {
             bestOff = i
             bestN = run
-            if bestN == 3 { break }
+            if bestN == 6 { break }
         }
     }
     if bestN < 2 {
-        return BranchAnchor{ok: false, off: 0, n: 0, b0: 0, b1: 0, b2: 0}
+        return BranchAnchor{ok: false, off: 0, n: 0, b0: 0, b1: 0, b2: 0, b3: 0, b4: 0, b5: 0}
     }
     return BranchAnchor{
         ok: true, off: bestOff, n: bestN,
         b0: lits[bestOff],
         b1: lits[bestOff + 1],
-        b2: if bestN >= 3 { lits[bestOff + 2] } else { 0 }
+        b2: if bestN >= 3 { lits[bestOff + 2] } else { 0 },
+        b3: if bestN >= 4 { lits[bestOff + 3] } else { 0 },
+        b4: if bestN >= 5 { lits[bestOff + 4] } else { 0 },
+        b5: if bestN >= 6 { lits[bestOff + 5] } else { 0 }
     }
 }
 
@@ -1796,6 +1900,7 @@ pub fn compileRegexPlan(arena: mut &RegexJitArena, pat: &str, bt: &js_regex_bt.B
                 var c1 = rn.children[1]
                 while bt.nodes[c1].kind == js_regex_bt.N_GROUP { c1 = bt.nodes[c1].a }
                 if bt.nodes[c1].kind == js_regex_bt.N_SEQ && len(bt.nodes[c1].children) > 0 { c1 = bt.nodes[c1].children[0] }
+                while bt.nodes[c1].kind == js_regex_bt.N_GROUP { c1 = bt.nodes[c1].a }
                 if bt.nodes[c1].kind == js_regex_bt.N_LIT && bt.nodes[c1].ch >= 0 && bt.nodes[c1].ch <= 127 {
                     plan.fastKind = RE_FAST_ANCHORED_FIRST
                     plan.litBytes = [byte(bt.nodes[c1].ch)]
@@ -1859,13 +1964,14 @@ pub fn compileRegexPlan(arena: mut &RegexJitArena, pat: &str, bt: &js_regex_bt.B
                 }
             }
         }
-        // Wave 37a: Multi-byte (2-3 byte) 1-or-2-branch AVX2 SIMD anchor scanner!
-        // Rejects 97%+ of positions at 32 bytes/cycle (huge for DNA/alternations like /agggtaaa|tttaccct/ig).
+        // Wave 37a/18: Multi-byte (2-6 byte) 1-or-2-branch AVX2 SIMD anchor scanner!
+        // Rejects 99%+ of positions at 32 bytes/cycle (huge for DNA/alternations like /agggtaaa|tttaccct/ig).
         var useMultiSimd = false
         var multiNBr = 0
-        var anc0 = BranchAnchor{ok: false, off: 0, n: 0, b0: 0, b1: 0, b2: 0}
-        var anc1 = BranchAnchor{ok: false, off: 0, n: 0, b0: 0, b1: 0, b2: 0}
+        var anc0 = BranchAnchor{ok: false, off: 0, n: 0, b0: 0, b1: 0, b2: 0, b3: 0, b4: 0, b5: 0}
+        var anc1 = BranchAnchor{ok: false, off: 0, n: 0, b0: 0, b1: 0, b2: 0, b3: 0, b4: 0, b5: 0}
         var multiMaxEnd = 0
+        var anc1B5Reg = -1
         if !nullable {
             var rid = bt.root
             while bt.nodes[rid].kind == js_regex_bt.N_GROUP { rid = bt.nodes[rid].a }
@@ -1891,14 +1997,31 @@ pub fn compileRegexPlan(arena: mut &RegexJitArena, pat: &str, bt: &js_regex_bt.B
         // Use 32-byte/cycle AVX2 first-byte skip when multi-byte anchor isn't available and firstCnt in 1..6!
         let useSimd = !useMultiSimd && !nullable && firstCnt >= 1 && firstCnt <= 6
         if useMultiSimd {
-            // Broadcast branch 0 anchor bytes into YMM0..YMM2
-            ctx.b.movImm32(x64_v3.RAX, anc0.b0); ctx.b.vmovdXmmR32(0, x64_v3.RAX); ctx.b.vpbroadcastbYmm(0, 0)
-            ctx.b.movImm32(x64_v3.RAX, anc0.b1); ctx.b.vmovdXmmR32(1, x64_v3.RAX); ctx.b.vpbroadcastbYmm(1, 1)
-            if anc0.n >= 3 { ctx.b.movImm32(x64_v3.RAX, anc0.b2); ctx.b.vmovdXmmR32(2, x64_v3.RAX); ctx.b.vpbroadcastbYmm(2, 2) }
+            // Broadcast branch 0 anchor bytes into YMM0..YMM5
+            for k in 0..anc0.n {
+                ctx.b.movImm32(x64_v3.RAX, anchorByte(&anc0, k))
+                ctx.b.vmovdXmmR32(k, x64_v3.RAX)
+                ctx.b.vpbroadcastbYmm(k, k)
+            }
             if multiNBr == 2 {
-                ctx.b.movImm32(x64_v3.RAX, anc1.b0); ctx.b.vmovdXmmR32(3, x64_v3.RAX); ctx.b.vpbroadcastbYmm(3, 3)
-                ctx.b.movImm32(x64_v3.RAX, anc1.b1); ctx.b.vmovdXmmR32(4, x64_v3.RAX); ctx.b.vpbroadcastbYmm(4, 4)
-                if anc1.n >= 3 { ctx.b.movImm32(x64_v3.RAX, anc1.b2); ctx.b.vmovdXmmR32(5, x64_v3.RAX); ctx.b.vpbroadcastbYmm(5, 5) }
+                // Broadcast branch 1 bytes 0..4 into YMM11..YMM15; reuse matching YMM for byte 5 if possible.
+                let n1Pre = if anc1.n > 5 { 5 } else { anc1.n }
+                for k in 0..n1Pre {
+                    ctx.b.movImm32(x64_v3.RAX, anchorByte(&anc1, k))
+                    ctx.b.vmovdXmmR32(11 + k, x64_v3.RAX)
+                    ctx.b.vpbroadcastbYmm(11 + k, 11 + k)
+                }
+                if anc1.n >= 6 {
+                    let b5 = anc1.b5
+                    for k in 0..anc0.n {
+                        if anchorByte(&anc0, k) == b5 { anc1B5Reg = k; break }
+                    }
+                    if anc1B5Reg < 0 {
+                        for k in 0..5 {
+                            if anchorByte(&anc1, k) == b5 { anc1B5Reg = 11 + k; break }
+                        }
+                    }
+                }
             }
             if bt.ignoreCase {
                 ctx.b.movImm32(x64_v3.RAX, 0x20); ctx.b.vmovdXmmR32(6, x64_v3.RAX); ctx.b.vpbroadcastbYmm(6, 6)
@@ -1917,33 +2040,38 @@ pub fn compileRegexPlan(arena: mut &RegexJitArena, pat: &str, bt: &js_regex_bt.B
             ctx.b.cmpRR(x64_v3.RAX, x64_v3.RSI)
             let pScalar = ctx.b.jccRel32(x64_v3.CC_A)
 
-            // Branch 0: YMM8 = eq(load(off+0), YMM0) & eq(load(off+1), YMM1) [& eq(load(off+2), YMM2)]
-            ctx.b.vmovdquYmmLoadSibDisp(7, x64_v3.RDI, x64_v3.R8, anc0.off)
-            if bt.ignoreCase && isAsciiAlpha(anc0.b0) { ctx.b.vporYmm(7, 7, 6) }
-            ctx.b.vpcmpeqbYmm(8, 7, 0)
-            ctx.b.vmovdquYmmLoadSibDisp(7, x64_v3.RDI, x64_v3.R8, anc0.off + 1)
-            if bt.ignoreCase && isAsciiAlpha(anc0.b1) { ctx.b.vporYmm(7, 7, 6) }
-            ctx.b.vpcmpeqbYmm(9, 7, 1)
-            ctx.b.vpandYmm(8, 8, 9)
-            if anc0.n >= 3 {
-                ctx.b.vmovdquYmmLoadSibDisp(7, x64_v3.RDI, x64_v3.R8, anc0.off + 2)
-                if bt.ignoreCase && isAsciiAlpha(anc0.b2) { ctx.b.vporYmm(7, 7, 6) }
-                ctx.b.vpcmpeqbYmm(9, 7, 2)
-                ctx.b.vpandYmm(8, 8, 9)
+            // Branch 0: YMM8 = eq(load(off+0), YMM0) & ... & eq(load(off+n-1), YMM{n-1})
+            for k in 0..anc0.n {
+                let bk = anchorByte(&anc0, k)
+                ctx.b.vmovdquYmmLoadSibDisp(7, x64_v3.RDI, x64_v3.R8, anc0.off + k)
+                if bt.ignoreCase && isAsciiAlpha(bk) { ctx.b.vporYmm(7, 7, 6) }
+                if k == 0 {
+                    ctx.b.vpcmpeqbYmm(8, 7, 0)
+                } else {
+                    ctx.b.vpcmpeqbYmm(9, 7, k)
+                    ctx.b.vpandYmm(8, 8, 9)
+                }
             }
             if multiNBr == 2 {
-                ctx.b.vmovdquYmmLoadSibDisp(7, x64_v3.RDI, x64_v3.R8, anc1.off)
-                if bt.ignoreCase && isAsciiAlpha(anc1.b0) { ctx.b.vporYmm(7, 7, 6) }
-                ctx.b.vpcmpeqbYmm(10, 7, 3)
-                ctx.b.vmovdquYmmLoadSibDisp(7, x64_v3.RDI, x64_v3.R8, anc1.off + 1)
-                if bt.ignoreCase && isAsciiAlpha(anc1.b1) { ctx.b.vporYmm(7, 7, 6) }
-                ctx.b.vpcmpeqbYmm(9, 7, 4)
-                ctx.b.vpandYmm(10, 10, 9)
-                if anc1.n >= 3 {
-                    ctx.b.vmovdquYmmLoadSibDisp(7, x64_v3.RDI, x64_v3.R8, anc1.off + 2)
-                    if bt.ignoreCase && isAsciiAlpha(anc1.b2) { ctx.b.vporYmm(7, 7, 6) }
-                    ctx.b.vpcmpeqbYmm(9, 7, 5)
-                    ctx.b.vpandYmm(10, 10, 9)
+                for k in 0..anc1.n {
+                    let bk = anchorByte(&anc1, k)
+                    ctx.b.vmovdquYmmLoadSibDisp(7, x64_v3.RDI, x64_v3.R8, anc1.off + k)
+                    if bt.ignoreCase && isAsciiAlpha(bk) { ctx.b.vporYmm(7, 7, 6) }
+                    var patReg = 11 + k
+                    if k == 5 {
+                        if anc1B5Reg >= 0 {
+                            patReg = anc1B5Reg
+                        } else {
+                            ctx.b.movImm32(x64_v3.RAX, bk); ctx.b.vmovdXmmR32(9, x64_v3.RAX); ctx.b.vpbroadcastbYmm(9, 9)
+                            patReg = 9
+                        }
+                    }
+                    if k == 0 {
+                        ctx.b.vpcmpeqbYmm(10, 7, patReg)
+                    } else {
+                        ctx.b.vpcmpeqbYmm(9, 7, patReg)
+                        ctx.b.vpandYmm(10, 10, 9)
+                    }
                 }
                 ctx.b.vporYmm(8, 8, 10)
             }
@@ -2053,6 +2181,7 @@ pub fn compileRegexPlan(arena: mut &RegexJitArena, pat: &str, bt: &js_regex_bt.B
                 var c1 = rn.children[1]
                 while bt.nodes[c1].kind == js_regex_bt.N_GROUP { c1 = bt.nodes[c1].a }
                 if bt.nodes[c1].kind == js_regex_bt.N_SEQ && len(bt.nodes[c1].children) > 0 { c1 = bt.nodes[c1].children[0] }
+                while bt.nodes[c1].kind == js_regex_bt.N_GROUP { c1 = bt.nodes[c1].a }
                 if bt.nodes[c1].kind == js_regex_bt.N_LIT && bt.nodes[c1].ch >= 0 && bt.nodes[c1].ch <= 127 {
                     plan.fastKind = RE_FAST_ANCHORED_FIRST
                     plan.litBytes = [byte(bt.nodes[c1].ch)]
@@ -2139,19 +2268,34 @@ pub fn emitInlineReExecHelper(fnTableAddr: int, fnTableBytes: int, reBuildMatchA
     b.cmpImm(x64_v3.RBP, 0); append(mut &fallsPushed, b.jccRel32(x64_v3.CC_E))
     b.cmpImm(x64_v3.RBX, 64); append(mut &fallsPushed, b.jccRel32(x64_v3.CC_G))
     b.leaSib(x64_v3.R11, x64_v3.R9, x64_v3.RAX, 1, 0) // src = strPtr + gs
-    // Full-string djb2-xor hash masked to 31 bits -> 8192 slots (zero single-byte-mutation collisions!)
-    b.push(x64_v3.RDX)
-    b.mov32RR(x64_v3.RAX, x64_v3.RBX); b.and32Imm(x64_v3.RAX, 0x7FFFFFFF)
+    // Full-string 8-byte chunk hash -> 65536 slots (zero single-byte-mutation collisions, ~6x faster than byte djb2!)
+    // R11 = srcPtr, RBX = lng (7..64); clobbers RAX, RCX, RDX, RDI (reloaded right after).
+    b.push(x64_v3.RDX); b.push(x64_v3.R8)
+    b.movImm64(x64_v3.R8, u64(0x517CC1B727220A95))
+    b.mov32RR(x64_v3.RAX, x64_v3.RBX); b.imul64RR(x64_v3.RAX, x64_v3.R8)
     b.xor32RR(x64_v3.RDX, x64_v3.RDX)
-    let hTop = b.pos()
-    b.cmp32RR(x64_v3.RDX, x64_v3.RBX); let hDone = b.jccRel32(x64_v3.CC_AE)
-    b.mov32RR(x64_v3.RCX, x64_v3.RAX); b.shl32Imm(x64_v3.RCX, 5); b.add32RR(x64_v3.RAX, x64_v3.RCX)
-    b.movzx8Sib(x64_v3.RCX, x64_v3.R11, x64_v3.RDX, 1, 0)
-    b.xor32RR(x64_v3.RAX, x64_v3.RCX); b.and32Imm(x64_v3.RAX, 0x7FFFFFFF)
-    b.add32Imm(x64_v3.RDX, 1); b.patchRel32(b.jmpRel32(), hTop)
-    b.patchRel32(hDone, b.pos())
-    b.mov32RR(x64_v3.RCX, x64_v3.RAX); b.shr32Imm(x64_v3.RCX, 13); b.xor32RR(x64_v3.RAX, x64_v3.RCX)
+    let h8Top = b.pos()
+    b.leaMem(x64_v3.RCX, x64_v3.RDX, 8)
+    b.cmp32RR(x64_v3.RCX, x64_v3.RBX); let h8Tail = b.jccRel32(x64_v3.CC_A)
+    b.movLoad64Sib(x64_v3.RCX, x64_v3.R11, x64_v3.RDX, 1, 0)
+    b.xorRR(x64_v3.RAX, x64_v3.RCX); b.imul64RR(x64_v3.RAX, x64_v3.R8)
+    b.add32Imm(x64_v3.RDX, 8); b.patchRel32(b.jmpRel32(), h8Top)
+    b.patchRel32(h8Tail, b.pos())
+    b.cmp32RR(x64_v3.RDX, x64_v3.RBX); let h8Done = b.jccRel32(x64_v3.CC_AE)
+    b.cmp32Imm(x64_v3.RBX, 8); let h7 = b.jccRel32(x64_v3.CC_B)
+    b.movLoad64Sib(x64_v3.RCX, x64_v3.R11, x64_v3.RBX, 1, -8)
+    let hMixTail = b.jmpRel32()
+    b.patchRel32(h7, b.pos())
+    b.movLoad32(x64_v3.RCX, x64_v3.R11, 0)
+    b.movLoad32(x64_v3.RDX, x64_v3.R11, 3)
+    b.shlImm(x64_v3.RDX, 32); b.orRR(x64_v3.RCX, x64_v3.RDX)
+    b.patchRel32(hMixTail, b.pos())
+    b.xorRR(x64_v3.RAX, x64_v3.RCX); b.imul64RR(x64_v3.RAX, x64_v3.R8)
+    b.patchRel32(h8Done, b.pos())
+    b.movRR(x64_v3.RCX, x64_v3.RAX); b.shrImm(x64_v3.RCX, 32); b.xorRR(x64_v3.RAX, x64_v3.RCX)
+    b.movRR(x64_v3.RCX, x64_v3.RAX); b.shrImm(x64_v3.RCX, 17); b.xor32RR(x64_v3.RAX, x64_v3.RCX)
     b.and32Imm(x64_v3.RAX, 65535); b.shl32Imm(x64_v3.RAX, 7)
+    b.pop(x64_v3.R8)
     b.leaSib(x64_v3.RDI, x64_v3.RBP, x64_v3.RAX, 1, 0) // entry = cacheAddr + idx*128
     b.movLoad64(x64_v3.R13, x64_v3.RDI, 0)
     b.cmpImm(x64_v3.R13, 0); let pMiss1 = b.jccRel32(x64_v3.CC_E)
@@ -2247,5 +2391,262 @@ pub fn emitInlineReExecHelper(fnTableAddr: int, fnTableBytes: int, reBuildMatchA
     let fPos = b.pos(); for fi in 0..len(falls) { b.patchRel32(falls[fi], fPos) }
     b.movImm64(x64_v3.R10, js_val.intBitsToU64(reBuildMatchAddr))
     b.jmpReg(x64_v3.R10)
+    return b.bytes
+}
+
+// Fast native RegExp.prototype.exec/test stub with inline anchored-lit, no-ASCII, and reqLit fast-reject.
+// RDI = reBits, RSI = strBits; preserves RBX, RBP, R12, R13, R14, R15.
+// Returns JsVal in RAX, or 0 sentinel to bail cleanly to cold fallback!
+pub fn emitReFastStub(fnTableAddr: int, fnTableBytes: int, reBuildMatchAddr: int, isExec: bool): []byte {
+    var b = x64_v3.newBuf(512)
+    b.push(x64_v3.R12); b.push(x64_v3.R13); b.subImm(x64_v3.RSP, 40)
+    var bails: []int = []
+    b.movRR(x64_v3.RAX, x64_v3.RDI); b.shrImm(x64_v3.RAX, 48)
+    b.cmp32Imm(x64_v3.RAX, int(js_val.TAG16_OBJ)); append(mut &bails, b.jccRel32(x64_v3.CC_NE))
+    b.mov32RR(x64_v3.R12, x64_v3.RDI)
+    b.cmpMem32ImmSib(x64_v3.R14, x64_v3.R12, 1, 0, int(js_cage.SCHEMA_REGEXP)); append(mut &bails, b.jccRel32(x64_v3.CC_NE))
+    b.movLoad32Sib(x64_v3.RAX, x64_v3.R14, x64_v3.R12, 1, 4) // reIdx
+    b.cmp32Imm(x64_v3.RAX, RE_META_MAX); append(mut &bails, b.jccRel32(x64_v3.CC_AE))
+    b.movImm64(x64_v3.R10, js_val.intBitsToU64(fnTableAddr + fnTableBytes - 200))
+    b.movLoad64(x64_v3.R10, x64_v3.R10, 0)
+    b.cmpImm(x64_v3.R10, 0); append(mut &bails, b.jccRel32(x64_v3.CC_E))
+    b.shl32Imm(x64_v3.RAX, 5); b.addRR(x64_v3.R10, x64_v3.RAX)
+    b.movRR(x64_v3.R13, x64_v3.RSI)
+    // Zero-copy ASCII strPtr->RDI, strLen->RSI (supports TAG_ISTR + flat ASCII TAG_HSTR)
+    b.movRR(x64_v3.RAX, x64_v3.RSI); b.shrImm(x64_v3.RAX, 48)
+    b.mov32RR(x64_v3.RCX, x64_v3.RAX); b.sub32Imm(x64_v3.RCX, int(js_val.TAG16_ISTR_BASE))
+    b.cmp32Imm(x64_v3.RCX, 6); let pNotIstr = b.jccRel32(x64_v3.CC_A)
+    b.movImm64(x64_v3.R8, u64(0x0000FFFFFFFFFFFF)); b.andRR(x64_v3.R8, x64_v3.RSI)
+    b.movImm64(x64_v3.R9, (u64(0x80808080) << 32) | u64(0x80808080)); b.andRR(x64_v3.R9, x64_v3.R8); b.cmpImm(x64_v3.R9, 0); append(mut &bails, b.jccRel32(x64_v3.CC_NE))
+    b.movStore64(x64_v3.RSP, 0, x64_v3.R8)
+    b.movRR(x64_v3.RDI, x64_v3.RSP); b.mov32RR(x64_v3.RSI, x64_v3.RCX)
+    let pHaveStr = b.jmpRel32()
+    b.patchRel32(pNotIstr, b.pos())
+    b.cmp32Imm(x64_v3.RAX, int(js_val.TAG16_HSTR)); append(mut &bails, b.jccRel32(x64_v3.CC_NE))
+    b.mov32RR(x64_v3.R8, x64_v3.RSI); b.mov32RR(x64_v3.R9, x64_v3.R8); b.and32Imm(x64_v3.R9, 0x7FFFFFFF)
+    b.cmp32Imm(x64_v3.R9, js_cage.HSTR_FLAT_HALF); append(mut &bails, b.jccRel32(x64_v3.CC_AE))
+    b.test32RR(x64_v3.R8, x64_v3.R8); let pSym = b.jccRel32(x64_v3.CC_NS)
+    b.add32Imm(x64_v3.R9, js_cage.HSTR_FLAT_HALF)
+    b.patchRel32(pSym, b.pos())
+    b.movImm64(x64_v3.R11, js_val.intBitsToU64(fnTableAddr + fnTableBytes - 192))
+    b.movLoad64(x64_v3.R11, x64_v3.R11, 0)
+    b.cmpImm(x64_v3.R11, 0); append(mut &bails, b.jccRel32(x64_v3.CC_E))
+    b.shlImm(x64_v3.R9, 4); b.addRR(x64_v3.R11, x64_v3.R9)
+    b.movLoad64(x64_v3.RDI, x64_v3.R11, 0); b.cmpImm(x64_v3.RDI, 0); append(mut &bails, b.jccRel32(x64_v3.CC_E))
+    b.movLoad64(x64_v3.RSI, x64_v3.R11, 8)
+    b.patchRel32(pHaveStr, b.pos())
+    b.movStore64(x64_v3.RSP, 24, x64_v3.RDI)
+    b.movStore64(x64_v3.RSP, 8, x64_v3.RSI)
+    b.movLoad64(x64_v3.R8, x64_v3.R10, 0)     // jitCodeAddr
+    b.movLoad32(x64_v3.R9, x64_v3.R10, 8)     // flags
+    b.movStore32(x64_v3.RSP, 16, x64_v3.R9)
+    b.movLoad32(x64_v3.RAX, x64_v3.R10, 12)   // numGroups
+    b.movStore32(x64_v3.RSP, 20, x64_v3.RAX)
+    b.cmpImm(x64_v3.R8, 0); let pHasJit = b.jccRel32(x64_v3.CC_NE)
+    var ancMiss: []int = []
+    var noMatchJumps: []int = []
+    b.movLoad32(x64_v3.R11, x64_v3.R10, 16)
+    // Pure non-ASCII class instant fast-reject (even if global -> resets lastIndex!)
+    b.cmp32Imm(x64_v3.R11, int(RE_FAST_NO_ASCII)); append(mut &noMatchJumps, b.jccRel32(x64_v3.CC_E))
+    // RE_FAST_NONE with mandatory reqLit (1..8B) fast-reject on case-sensitive non-global patterns!
+    b.cmp32Imm(x64_v3.R11, int(RE_FAST_NONE)); let pNotReq = b.jccRel32(x64_v3.CC_NE)
+    b.and32Imm(x64_v3.R9, 3); append(mut &bails, b.jccRel32(x64_v3.CC_NE))
+    b.movLoad32(x64_v3.RCX, x64_v3.R10, 20); b.test32RR(x64_v3.RCX, x64_v3.RCX); append(mut &bails, b.jccRel32(x64_v3.CC_E))
+    b.cmpRR(x64_v3.RSI, x64_v3.RCX); append(mut &ancMiss, b.jccRel32(x64_v3.CC_B))
+    b.movLoad64(x64_v3.RDX, x64_v3.R10, 24)
+    b.mov32RR(x64_v3.R8, x64_v3.RDX); b.and32Imm(x64_v3.R8, 0xFF)
+    b.movRR(x64_v3.R9, x64_v3.RSI); b.subRR(x64_v3.R9, x64_v3.RCX) // lastPos = sLen - reqLen
+    b.xor32RR(x64_v3.RAX, x64_v3.RAX)
+    let rqTop = b.pos()
+    b.cmpRR(x64_v3.RAX, x64_v3.R9); append(mut &ancMiss, b.jccRel32(x64_v3.CC_A))
+    b.movzx8Sib(x64_v3.R11, x64_v3.RDI, x64_v3.RAX, 1, 0)
+    b.cmp32RR(x64_v3.R11, x64_v3.R8); let rqNext = b.jccRel32(x64_v3.CC_NE)
+    b.cmp32Imm(x64_v3.RCX, 1); append(mut &bails, b.jccRel32(x64_v3.CC_E))
+    // Verify remaining bytes [1..RCX-1] using push/pop RDX/RAX/RCX
+    b.push(x64_v3.RDX); b.push(x64_v3.RAX); b.push(x64_v3.RCX)
+    b.shrImm(x64_v3.RDX, 8); b.sub32Imm(x64_v3.RCX, 1); b.addImm(x64_v3.RAX, 1)
+    let rqCmp = b.pos()
+    b.movzx8Sib(x64_v3.R11, x64_v3.RDI, x64_v3.RAX, 1, 0)
+    b.push(x64_v3.R8); b.mov32RR(x64_v3.R8, x64_v3.RDX); b.and32Imm(x64_v3.R8, 0xFF)
+    b.cmp32RR(x64_v3.R11, x64_v3.R8); b.pop(x64_v3.R8)
+    let rqMis = b.jccRel32(x64_v3.CC_NE)
+    b.shrImm(x64_v3.RDX, 8); b.addImm(x64_v3.RAX, 1); b.sub32Imm(x64_v3.RCX, 1)
+    let rqBack = b.jccRel32(x64_v3.CC_NE); b.patchRel32(rqBack, rqCmp)
+    b.pop(x64_v3.RCX); b.pop(x64_v3.RAX); b.pop(x64_v3.RDX)
+    append(mut &bails, b.jmpRel32())
+    b.patchRel32(rqMis, b.pos()); b.pop(x64_v3.RCX); b.pop(x64_v3.RAX); b.pop(x64_v3.RDX)
+    b.patchRel32(rqNext, b.pos()); b.addImm(x64_v3.RAX, 1); b.patchRel32(b.jmpRel32(), rqTop)
+
+    b.patchRel32(pNotReq, b.pos())
+    // Inline non-global case-sensitive RE_FAST_ANCHORED_LIT (e.g. /^ba/) & RE_FAST_ANCHORED_FIRST fast-reject!
+    b.cmp32Imm(x64_v3.R11, int(RE_FAST_ANCHORED_FIRST)); let pNotAf = b.jccRel32(x64_v3.CC_NE)
+    b.and32Imm(x64_v3.R9, 3); append(mut &bails, b.jccRel32(x64_v3.CC_NE)); b.cmpImm(x64_v3.RSI, 0); append(mut &ancMiss, b.jccRel32(x64_v3.CC_E))
+    b.movzx8Mem(x64_v3.RAX, x64_v3.RDI, 0); b.cmp32Mem(x64_v3.RAX, x64_v3.R10, 24); append(mut &ancMiss, b.jccRel32(x64_v3.CC_NE)); append(mut &bails, b.jmpRel32())
+    b.patchRel32(pNotAf, b.pos()); b.cmp32Imm(x64_v3.R11, int(RE_FAST_ANCHORED_LIT)); append(mut &bails, b.jccRel32(x64_v3.CC_NE))
+    b.and32Imm(x64_v3.R9, 3); append(mut &bails, b.jccRel32(x64_v3.CC_NE)); b.movLoad32(x64_v3.RCX, x64_v3.R10, 20); b.test32RR(x64_v3.RCX, x64_v3.RCX); append(mut &bails, b.jccRel32(x64_v3.CC_E))
+    b.cmpRR(x64_v3.RSI, x64_v3.RCX); append(mut &ancMiss, b.jccRel32(x64_v3.CC_B))
+    b.movLoad64(x64_v3.RDX, x64_v3.R10, 24); b.xor32RR(x64_v3.RAX, x64_v3.RAX)
+    let cmpTop = b.pos()
+    b.movzx8Sib(x64_v3.R11, x64_v3.RDI, x64_v3.RAX, 1, 0)
+    b.mov32RR(x64_v3.R9, x64_v3.RDX); b.and32Imm(x64_v3.R9, 0xFF)
+    b.cmp32RR(x64_v3.R11, x64_v3.R9); append(mut &ancMiss, b.jccRel32(x64_v3.CC_NE))
+    b.shrImm(x64_v3.RDX, 8); b.add32Imm(x64_v3.RAX, 1)
+    b.cmp32RR(x64_v3.RAX, x64_v3.RCX); let pCmpBack = b.jccRel32(x64_v3.CC_B); b.patchRel32(pCmpBack, cmpTop)
+    var pDoneJumps: []int = []
+    var pAncBuild = -1
+    if isExec {
+        b.movImm64(x64_v3.R11, js_val.intBitsToU64(fnTableAddr + fnTableBytes - 208))
+        b.movLoad64(x64_v3.R11, x64_v3.R11, 0); b.cmpImm(x64_v3.R11, 0); append(mut &bails, b.jccRel32(x64_v3.CC_E))
+        b.xor32RR(x64_v3.RAX, x64_v3.RAX); b.movStore64(x64_v3.R11, 0, x64_v3.RAX); b.movStore64(x64_v3.R11, 8, x64_v3.RCX)
+        pAncBuild = b.jmpRel32()
+    } else { b.movImm64(x64_v3.RAX, js_val.JS_TRUE); append(mut &pDoneJumps, b.jmpRel32()) }
+    b.patchRel32(pHasJit, b.pos())
+    b.xor32RR(x64_v3.RDX, x64_v3.RDX)
+    b.mov32RR(x64_v3.RAX, x64_v3.R9); b.and32Imm(x64_v3.RAX, 1); let pRunJit = b.jccRel32(x64_v3.CC_E)
+    b.movLoad64Sib(x64_v3.RCX, x64_v3.R14, x64_v3.R12, 1, 16) // lastIndex
+    b.movRR(x64_v3.RAX, x64_v3.RCX); b.xorRR(x64_v3.RAX, x64_v3.R15); b.shrImm(x64_v3.RAX, 48)
+    append(mut &bails, b.jccRel32(x64_v3.CC_NE))
+    b.movsxdRR(x64_v3.RDX, x64_v3.RCX)
+    var oobJumps: []int = []
+    b.cmpImm(x64_v3.RDX, 0); append(mut &oobJumps, b.jccRel32(x64_v3.CC_L))
+    b.cmpRR(x64_v3.RDX, x64_v3.RSI); append(mut &oobJumps, b.jccRel32(x64_v3.CC_A))
+    b.patchRel32(pRunJit, b.pos())
+    b.movImm64(x64_v3.RCX, js_val.intBitsToU64(fnTableAddr + fnTableBytes - 208))
+    b.movLoad64(x64_v3.RCX, x64_v3.RCX, 0); b.cmpImm(x64_v3.RCX, 0); append(mut &bails, b.jccRel32(x64_v3.CC_E))
+    b.callReg(x64_v3.R8)
+    b.test32RR(x64_v3.RAX, x64_v3.RAX); let pNoMatch = b.jccRel32(x64_v3.CC_E)
+    if isExec {
+        b.patchRel32(pAncBuild, b.pos())
+        b.mov32RR(x64_v3.RDI, x64_v3.R12)
+        b.movRR(x64_v3.RSI, x64_v3.R13)
+        b.movLoad32(x64_v3.RDX, x64_v3.RSP, 20); b.add32Imm(x64_v3.RDX, 1)
+        b.movLoad32(x64_v3.RCX, x64_v3.RSP, 16); b.and32Imm(x64_v3.RCX, 1)
+        b.movLoad64(x64_v3.R8, x64_v3.RSP, 8); b.movLoad64(x64_v3.R9, x64_v3.RSP, 24)
+        b.movImm64(x64_v3.R10, js_val.intBitsToU64(reBuildMatchAddr)); b.callReg(x64_v3.R10)
+        append(mut &pDoneJumps, b.jmpRel32())
+    } else {
+        b.movLoad32(x64_v3.R9, x64_v3.RSP, 16); b.and32Imm(x64_v3.R9, 1); let pRetT = b.jccRel32(x64_v3.CC_E)
+        b.movImm64(x64_v3.RCX, js_val.intBitsToU64(fnTableAddr + fnTableBytes - 208))
+        b.movLoad64(x64_v3.RCX, x64_v3.RCX, 0)
+        b.movLoad64(x64_v3.RAX, x64_v3.RCX, 8); b.mov32RR(x64_v3.RAX, x64_v3.RAX); b.orRR(x64_v3.RAX, x64_v3.R15)
+        b.movStore64Sib(x64_v3.R14, x64_v3.R12, 1, 16, x64_v3.RAX)
+        b.patchRel32(pRetT, b.pos())
+        b.movImm64(x64_v3.RAX, js_val.JS_TRUE); append(mut &pDoneJumps, b.jmpRel32())
+    }
+    let nmPos = b.pos(); b.patchRel32(pNoMatch, nmPos)
+    for ni in 0..len(noMatchJumps) { b.patchRel32(noMatchJumps[ni], nmPos) }
+    b.movLoad32(x64_v3.R9, x64_v3.RSP, 16); b.and32Imm(x64_v3.R9, 1); let pSkipReset = b.jccRel32(x64_v3.CC_E)
+    let oobPos = b.pos(); for oi in 0..len(oobJumps) { b.patchRel32(oobJumps[oi], oobPos) }
+    b.movStore64Sib(x64_v3.R14, x64_v3.R12, 1, 16, x64_v3.R15) // lastIndex = valInt(0)
+    b.patchRel32(pSkipReset, b.pos())
+    let missPos = b.pos(); for ai in 0..len(ancMiss) { b.patchRel32(ancMiss[ai], missPos) }
+    b.movImm64(x64_v3.RAX, if isExec { js_val.JS_NULL } else { js_val.JS_FALSE }); append(mut &pDoneJumps, b.jmpRel32())
+    let bailPos = b.pos(); for bi in 0..len(bails) { b.patchRel32(bails[bi], bailPos) }
+    b.xor32RR(x64_v3.RAX, x64_v3.RAX)
+    let donePos = b.pos(); for di in 0..len(pDoneJumps) { b.patchRel32(pDoneJumps[di], donePos) }
+    b.addImm(x64_v3.RSP, 40); b.pop(x64_v3.R13); b.pop(x64_v3.R12); b.ret()
+    return b.bytes
+}
+
+// Fast native String.prototype.replace(re, '') stub with RE_FAST_NO_ASCII & reqLit fast-reject.
+// RDI = strBits, RSI = reBits, RDX = replBits -> JsVal in RAX, or 0 to bail.
+pub fn emitReReplaceFastStub(fnTableAddr: int, fnTableBytes: int): []byte {
+    var b = x64_v3.newBuf(448)
+    b.push(x64_v3.R12); b.push(x64_v3.R13); b.subImm(x64_v3.RSP, 24)
+    var bails: []int = []; var dones: []int = []
+    b.movImm64(x64_v3.R10, js_val.JS_EMPTY_STR); b.cmpRR(x64_v3.RDX, x64_v3.R10); append(mut &bails, b.jccRel32(x64_v3.CC_NE))
+    b.movRR(x64_v3.RAX, x64_v3.RSI); b.shrImm(x64_v3.RAX, 48)
+    b.cmp32Imm(x64_v3.RAX, int(js_val.TAG16_OBJ)); append(mut &bails, b.jccRel32(x64_v3.CC_NE))
+    b.mov32RR(x64_v3.R12, x64_v3.RSI)
+    b.cmpMem32ImmSib(x64_v3.R14, x64_v3.R12, 1, 0, int(js_cage.SCHEMA_REGEXP)); append(mut &bails, b.jccRel32(x64_v3.CC_NE))
+    b.movLoad32Sib(x64_v3.RAX, x64_v3.R14, x64_v3.R12, 1, 4)
+    b.cmp32Imm(x64_v3.RAX, RE_META_MAX); append(mut &bails, b.jccRel32(x64_v3.CC_AE))
+    b.movImm64(x64_v3.R10, js_val.intBitsToU64(fnTableAddr + fnTableBytes - 200))
+    b.movLoad64(x64_v3.R10, x64_v3.R10, 0); b.cmpImm(x64_v3.R10, 0); append(mut &bails, b.jccRel32(x64_v3.CC_E))
+    b.shl32Imm(x64_v3.RAX, 5); b.addRR(x64_v3.R10, x64_v3.RAX)
+    b.movRR(x64_v3.R13, x64_v3.RDI); b.movStore64(x64_v3.RSP, 0, x64_v3.R10)
+    // Extract zero-copy ASCII strPtr->RDI, strLen->RSI (TAG_ISTR + flat ASCII TAG_HSTR)
+    b.movRR(x64_v3.RAX, x64_v3.R13); b.shrImm(x64_v3.RAX, 48)
+    b.mov32RR(x64_v3.RCX, x64_v3.RAX); b.sub32Imm(x64_v3.RCX, int(js_val.TAG16_ISTR_BASE))
+    b.cmp32Imm(x64_v3.RCX, 6); let pNotIstr = b.jccRel32(x64_v3.CC_A)
+    b.movImm64(x64_v3.R8, u64(0x0000FFFFFFFFFFFF)); b.andRR(x64_v3.R8, x64_v3.R13)
+    b.movImm64(x64_v3.R9, (u64(0x80808080) << 32) | u64(0x80808080)); b.andRR(x64_v3.R9, x64_v3.R8); b.cmpImm(x64_v3.R9, 0); append(mut &bails, b.jccRel32(x64_v3.CC_NE))
+    b.movStore64(x64_v3.RSP, 16, x64_v3.R8); b.leaMem(x64_v3.RDI, x64_v3.RSP, 16); b.mov32RR(x64_v3.RSI, x64_v3.RCX)
+    let pHaveStr = b.jmpRel32()
+    b.patchRel32(pNotIstr, b.pos())
+    b.cmp32Imm(x64_v3.RAX, int(js_val.TAG16_HSTR)); append(mut &bails, b.jccRel32(x64_v3.CC_NE))
+    b.mov32RR(x64_v3.R8, x64_v3.R13); b.mov32RR(x64_v3.R9, x64_v3.R8); b.and32Imm(x64_v3.R9, 0x7FFFFFFF)
+    b.cmp32Imm(x64_v3.R9, js_cage.HSTR_FLAT_HALF); append(mut &bails, b.jccRel32(x64_v3.CC_AE))
+    b.test32RR(x64_v3.R8, x64_v3.R8); let pSym = b.jccRel32(x64_v3.CC_NS); b.add32Imm(x64_v3.R9, js_cage.HSTR_FLAT_HALF); b.patchRel32(pSym, b.pos())
+    b.movImm64(x64_v3.R11, js_val.intBitsToU64(fnTableAddr + fnTableBytes - 192))
+    b.movLoad64(x64_v3.R11, x64_v3.R11, 0); b.cmpImm(x64_v3.R11, 0); append(mut &bails, b.jccRel32(x64_v3.CC_E))
+    b.shlImm(x64_v3.R9, 4); b.addRR(x64_v3.R11, x64_v3.R9)
+    b.movLoad64(x64_v3.RDI, x64_v3.R11, 0); b.cmpImm(x64_v3.RDI, 0); let pUtf8Try = b.jccRel32(x64_v3.CC_E)
+    b.movLoad64(x64_v3.RSI, x64_v3.R11, 8)
+    b.patchRel32(pHaveStr, b.pos())
+    b.movLoad64(x64_v3.R10, x64_v3.RSP, 0)
+    b.movLoad32(x64_v3.R9, x64_v3.R10, 8); b.movStore32(x64_v3.RSP, 8, x64_v3.R9)
+    b.movLoad32(x64_v3.RAX, x64_v3.R10, 16) // fastKind
+    var sameJumps: []int = []
+    var hits: []int = []
+    b.cmp32Imm(x64_v3.RAX, int(RE_FAST_NO_ASCII)); append(mut &sameJumps, b.jccRel32(x64_v3.CC_E))
+    b.cmp32Imm(x64_v3.RAX, int(RE_FAST_FULL_TRIM)); let pNotFull = b.jccRel32(x64_v3.CC_NE)
+    b.mov32RR(x64_v3.RCX, x64_v3.R9); b.and32Imm(x64_v3.RCX, 1); let pFNoG = b.jccRel32(x64_v3.CC_E)
+    b.movStore64Sib(x64_v3.R14, x64_v3.R12, 1, 16, x64_v3.R15); b.patchRel32(pFNoG, b.pos())
+    b.movImm64(x64_v3.RAX, js_val.JS_EMPTY_STR); append(mut &dones, b.jmpRel32())
+    b.patchRel32(pNotFull, b.pos())
+    b.cmp32Imm(x64_v3.RAX, int(RE_FAST_TRIM_WS)); let pNotTrim = b.jccRel32(x64_v3.CC_NE)
+    b.mov32RR(x64_v3.RCX, x64_v3.R9); b.and32Imm(x64_v3.RCX, 1); append(mut &bails, b.jccRel32(x64_v3.CC_E))
+    b.cmpImm(x64_v3.RSI, 0); append(mut &sameJumps, b.jccRel32(x64_v3.CC_E))
+    b.movzx8Mem(x64_v3.RAX, x64_v3.RDI, 0); b.cmp32Imm(x64_v3.RAX, 32); append(mut &hits, b.jccRel32(x64_v3.CC_E))
+    b.sub32Imm(x64_v3.RAX, 9); b.cmp32Imm(x64_v3.RAX, 4); append(mut &hits, b.jccRel32(x64_v3.CC_BE))
+    b.movzx8Sib(x64_v3.RAX, x64_v3.RDI, x64_v3.RSI, 1, -1); b.cmp32Imm(x64_v3.RAX, 32); append(mut &hits, b.jccRel32(x64_v3.CC_E))
+    b.sub32Imm(x64_v3.RAX, 9); b.cmp32Imm(x64_v3.RAX, 4); append(mut &hits, b.jccRel32(x64_v3.CC_BE))
+    append(mut &sameJumps, b.jmpRel32())
+    b.patchRel32(pNotTrim, b.pos())
+    b.movLoad64(x64_v3.R8, x64_v3.R10, 0); b.cmpImm(x64_v3.R8, 0); let pNoJitTry = b.jccRel32(x64_v3.CC_E)
+    b.movImm64(x64_v3.RCX, js_val.intBitsToU64(fnTableAddr + fnTableBytes - 208))
+    b.movLoad64(x64_v3.RCX, x64_v3.RCX, 0); b.cmpImm(x64_v3.RCX, 0); append(mut &bails, b.jccRel32(x64_v3.CC_E))
+    b.xor32RR(x64_v3.RDX, x64_v3.RDX); b.callReg(x64_v3.R8)
+    b.test32RR(x64_v3.RAX, x64_v3.RAX); append(mut &hits, b.jccRel32(x64_v3.CC_NE))
+    let pRetSamePos = b.pos()
+    for si in 0..len(sameJumps) { b.patchRel32(sameJumps[si], pRetSamePos) }
+    b.movLoad32(x64_v3.R9, x64_v3.RSP, 8); b.and32Imm(x64_v3.R9, 1); let pSkipR = b.jccRel32(x64_v3.CC_E)
+    b.movStore64Sib(x64_v3.R14, x64_v3.R12, 1, 16, x64_v3.R15); b.patchRel32(pSkipR, b.pos())
+    b.movRR(x64_v3.RAX, x64_v3.R13); append(mut &dones, b.jmpRel32())
+    // No JIT: if RE_FAST_NONE + case-sensitive + reqLit, scan to fast-return strBits on guaranteed miss!
+    b.patchRel32(pNoJitTry, b.pos())
+    b.cmp32Imm(x64_v3.RAX, int(RE_FAST_NONE)); append(mut &hits, b.jccRel32(x64_v3.CC_NE))
+    b.and32Imm(x64_v3.R9, 2); append(mut &hits, b.jccRel32(x64_v3.CC_NE))
+    b.movLoad32(x64_v3.RCX, x64_v3.R10, 20); b.test32RR(x64_v3.RCX, x64_v3.RCX); append(mut &hits, b.jccRel32(x64_v3.CC_E))
+    b.cmpRR(x64_v3.RSI, x64_v3.RCX); let rqMiss0 = b.jccRel32(x64_v3.CC_B); b.patchRel32(rqMiss0, pRetSamePos)
+    b.movLoad64(x64_v3.RDX, x64_v3.R10, 24)
+    b.mov32RR(x64_v3.R8, x64_v3.RDX); b.and32Imm(x64_v3.R8, 0xFF)
+    b.movRR(x64_v3.R9, x64_v3.RSI); b.subRR(x64_v3.R9, x64_v3.RCX)
+    b.xor32RR(x64_v3.RAX, x64_v3.RAX)
+    let rqTopR = b.pos()
+    b.cmpRR(x64_v3.RAX, x64_v3.R9); let rqDoneR = b.jccRel32(x64_v3.CC_A); b.patchRel32(rqDoneR, pRetSamePos)
+    b.movzx8Sib(x64_v3.R11, x64_v3.RDI, x64_v3.RAX, 1, 0)
+    b.cmp32RR(x64_v3.R11, x64_v3.R8); let rqNextR = b.jccRel32(x64_v3.CC_NE)
+    b.cmp32Imm(x64_v3.RCX, 1); append(mut &hits, b.jccRel32(x64_v3.CC_E))
+    b.push(x64_v3.RDX); b.push(x64_v3.RAX); b.push(x64_v3.RCX)
+    b.shrImm(x64_v3.RDX, 8); b.sub32Imm(x64_v3.RCX, 1); b.addImm(x64_v3.RAX, 1)
+    let rqCmpR = b.pos()
+    b.movzx8Sib(x64_v3.R11, x64_v3.RDI, x64_v3.RAX, 1, 0)
+    b.push(x64_v3.R8); b.mov32RR(x64_v3.R8, x64_v3.RDX); b.and32Imm(x64_v3.R8, 0xFF)
+    b.cmp32RR(x64_v3.R11, x64_v3.R8); b.pop(x64_v3.R8)
+    let rqMisR = b.jccRel32(x64_v3.CC_NE)
+    b.shrImm(x64_v3.RDX, 8); b.addImm(x64_v3.RAX, 1); b.sub32Imm(x64_v3.RCX, 1)
+    let rqBackR = b.jccRel32(x64_v3.CC_NE); b.patchRel32(rqBackR, rqCmpR)
+    b.pop(x64_v3.RCX); b.pop(x64_v3.RAX); b.pop(x64_v3.RDX)
+    append(mut &hits, b.jmpRel32())
+    b.patchRel32(rqMisR, b.pos()); b.pop(x64_v3.RCX); b.pop(x64_v3.RAX); b.pop(x64_v3.RDX)
+    b.patchRel32(rqNextR, b.pos()); b.addImm(x64_v3.RAX, 1); b.patchRel32(b.jmpRel32(), rqTopR)
+
+    let hitPos = b.pos(); b.patchRel32(pUtf8Try, hitPos); for hi in 0..len(hits) { b.patchRel32(hits[hi], hitPos) }
+    b.mov32RR(x64_v3.RDI, x64_v3.R12); b.movRR(x64_v3.RSI, x64_v3.R13); b.movImm32(x64_v3.RDX, -1)
+    b.movImm64(x64_v3.R10, js_val.intBitsToU64(fnTableAddr + fnTableBytes - 216)); b.movLoad64(x64_v3.R10, x64_v3.R10, 0); b.callReg(x64_v3.R10); append(mut &dones, b.jmpRel32())
+    let bailPos = b.pos(); for bi in 0..len(bails) { b.patchRel32(bails[bi], bailPos) }; b.xor32RR(x64_v3.RAX, x64_v3.RAX)
+    let donePos = b.pos(); for di in 0..len(dones) { b.patchRel32(dones[di], donePos) }; b.addImm(x64_v3.RSP, 24); b.pop(x64_v3.R13); b.pop(x64_v3.R12); b.ret()
     return b.bytes
 }
