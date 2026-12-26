@@ -23,6 +23,7 @@ import "./lexfs"
 // together whatever this says, as they are one write.
 pub const SHORT: int = 1
 pub const PIECE: int = 64                // pick(): PIECE + c is the next piece of slot c
+const NONE: u32 = 0xffff_ffff            // no candidate here
 // While other teams use the server, one with more than this written and not on the device yet writes it
 // out in its next write, so that no one else's sync has to do it for them.
 pub const UNWRITTEN_MAX: u64 = 2097152
@@ -65,11 +66,18 @@ fn tagOfTask(c: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int): u32 {
     return u32(team) | (cls << lexfs.TAG_CLS_SHIFT)
 }
 
+// Locks are taken and released in the order asked, whoever asks: a lock that a close or an
+// exit releases must not be found still held by one who asked after it. Those two the
+// kernel sends without anybody waiting for them.
+fn ordered(kind: byte): bool {
+    return kind == lexfs.REQ_FLOCK || kind == lexfs.REQ_FCNTL_LK || kind == lexfs.REQ_CLOSE_INODE ||
+           kind == lexfs.REQ_PROC_EXIT
+}
+
 // The team and class of who asks, from its own task: never from anything a program passes.
 fn tagFor(core: &tcb.CoreLocal, pm: arch.PhysMapper, req: &lexfs.LexFsReq, tcbIdx: byte, proxyMeta: u64): u32 {
     let system = u32(wlm.QOS_INTERACTIVE) << lexfs.TAG_CLS_SHIFT
-    // It releases what a process held, so it goes after what the process had asked for.
-    if req.reqKind == lexfs.REQ_PROC_EXIT { return system | lexfs.TAG_KERNEL | lexfs.TAG_BARRIER }
+    if req.reqKind == lexfs.REQ_PROC_EXIT { return system | lexfs.TAG_KERNEL }
     if req.proxyCorePlus1 != 0 {
         let sender = int(req.proxyCorePlus1) - 1
         let slot = int((proxyMeta >> 16) & 0xffff)
@@ -87,7 +95,8 @@ pub fn push(
     core: mut &tcb.CoreLocal, slot: int, pm: arch.PhysMapper,
     req: &lexfs.LexFsReq, tcbIdx: byte, clientGen: u16, proxyMeta: u64
 ): bool {
-    let tag = tagFor(core, pm, req, tcbIdx, proxyMeta)
+    var tag = tagFor(core, pm, req, tcbIdx, proxyMeta)
+    if ordered(req.reqKind) { tag |= lexfs.TAG_ORDERED }
     let fss = arch.virtSliceMut[lexfs.CoreLexFs](core.lexfsSlotVa(slot), 1)
     let fs = mut &fss[0]
     if !fs.pushWaiter(mut &core.pool, pm, req, tcbIdx, clientGen, proxyMeta, tag) { return false }
@@ -246,13 +255,14 @@ fn within(a: &Acct, t: int, now: u64): bool {
 }
 
 // Candidate i of those that can go to the server: first the slots whose next piece waits (it
-// is older than anything in `waiters`), then `waiters`, oldest first. tagOf() gives its tag,
-// or TAG_BARRIER for none.
-fn candidate(cs: &lexfs.LexFsChanState, head: int, i: int): u32 {
+// is older than anything in `waiters`), then `waiters`, oldest first. Its tag, or NONE:
+// of the ordered ones in `waiters` only the oldest, at `first`, can go.
+fn candidate(cs: &lexfs.LexFsChanState, head: int, first: int, i: int): u32 {
     if i >= lexfs.LEXFS_CHAN_SLOTS {
-        return cs.share.ringTag[(head + i - lexfs.LEXFS_CHAN_SLOTS) & (lexfs.LEXFS_CHAN_WAITERS - 1)]
+        let tag = cs.share.ringTag[(head + i - lexfs.LEXFS_CHAN_SLOTS) & (lexfs.LEXFS_CHAN_WAITERS - 1)]
+        return if (tag & lexfs.TAG_ORDERED) != 0 && i != first { NONE } else { tag }
     }
-    return if (cs.share.pieces & (u32(1) << i)) != 0 { cs.share.slotTag[i] } else { lexfs.TAG_BARRIER }
+    return if (cs.share.pieces & (u32(1) << i)) != 0 { cs.share.slotTag[i] } else { NONE }
 }
 
 fn placeOf(i: int): int { return if i >= lexfs.LEXFS_CHAN_SLOTS { i - lexfs.LEXFS_CHAN_SLOTS } else { PIECE + i } }
@@ -265,15 +275,21 @@ pub fn pick(core: mut &tcb.CoreLocal, slot: int, pm: arch.PhysMapper): int {
     let cs = mut &pm.sliceMut[lexfs.LexFsChanState](fs.chanPagesPhys, 1)[0]
     let n = int(fs.waitCount) - int(cs.share.ovCount)
     let head = int(fs.waitHead)
-    if n > 0 && (cs.share.ringTag[head & (lexfs.LEXFS_CHAN_WAITERS - 1)] & lexfs.TAG_BARRIER) != 0 { return 0 }
+    var first = -1
+    for k in 0..n {
+        if (cs.share.ringTag[(head + k) & (lexfs.LEXFS_CHAN_WAITERS - 1)] & lexfs.TAG_ORDERED) != 0 {
+            first = lexfs.LEXFS_CHAN_SLOTS + k
+            break
+        }
+    }
     var oldest = -1
     var many = false
     for i in 0..(lexfs.LEXFS_CHAN_SLOTS + n) {
-        if (candidate(cs, head, i) & lexfs.TAG_BARRIER) != 0 { continue }
+        if candidate(cs, head, first, i) == NONE { continue }
         if oldest < 0 { oldest = i }
         else { many = true }
     }
-    if oldest < 0 { return if n > 0 { 0 } else { -1 } }
+    if oldest < 0 { return -1 }
     if !many { return placeOf(oldest) }
     if cs.share.acctPhys == 0 {
         match core.pool.allocContiguousZeroed(pm, lexfs.LEXFS_ACCT_PAGES) {
@@ -288,8 +304,8 @@ pub fn pick(core: mut &tcb.CoreLocal, slot: int, pm: arch.PhysMapper): int {
     var best = -1            // the team that has had least ...
     var urgent = -1          // ... and of those with urgent requests within their allowance
     for i in 0..(lexfs.LEXFS_CHAN_SLOTS + n) {
-        let tag = candidate(cs, head, i)
-        if (tag & lexfs.TAG_BARRIER) != 0 { continue }
+        let tag = candidate(cs, head, first, i)
+        if tag == NONE { continue }
         let t = slotOf(core, pm, a, u16(tag & 0xffff), now)
         a.teams[t].vt = txq.catchUp(a.teams[t].vt, a.present)
         if best < 0 || txq.before(a.teams[t].vt, a.teams[best].vt) { best = t }
@@ -306,8 +322,8 @@ pub fn pick(core: mut &tcb.CoreLocal, slot: int, pm: arch.PhysMapper): int {
     var pickCls = 4
     var pickKey: u64 = 0
     for i in 0..(lexfs.LEXFS_CHAN_SLOTS + n) {
-        let tag = candidate(cs, head, i)
-        if (tag & lexfs.TAG_BARRIER) != 0 || (tag & 0xffff) != team { continue }
+        let tag = candidate(cs, head, first, i)
+        if tag == NONE || (tag & 0xffff) != team { continue }
         let cls = int((tag >> lexfs.TAG_CLS_SHIFT) & 3)
         if urgent >= 0 {
             // Its urgent classes only, the higher first.
