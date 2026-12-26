@@ -37,12 +37,15 @@
 #ifndef SECS
 #define SECS 3
 #endif
+#ifndef CACHE_MB
+#define CACHE_MB "4"           // the server's cache
+#endif
 #define SMALL 4096
 #define CHUNK (1 << 20)
 #define DATA_MB 32
 #define BIG_MB 16
 #define LOG_MB 1
-enum { READ, FSYNC, STREAM };
+enum { READ, FSYNC, STREAM, PILE };     // PILE: large writes that nobody syncs
 
 static void die(const char *w) { printf("DIE %s errno=%d\n", w, errno); exit(1); }
 static uint64_t tsc(void) { uint32_t lo, hi; __asm__ volatile("lfence; rdtsc" : "=a"(lo), "=d"(hi)); return ((uint64_t)hi << 32) | lo; }
@@ -74,13 +77,13 @@ static void op(const struct files *f, int kind, char *buf, unsigned *seed, long 
     int fd;
     if (kind == READ) {
         fd = f->data; off = (off_t)(rand_r(seed) % (DATA_MB * 256)) * SMALL; n = SMALL;
-    } else if (kind == STREAM) {
+    } else if (kind == STREAM || kind == PILE) {
         fd = f->big; off = (off_t)(*at % BIG_MB) * CHUNK; n = CHUNK; (*at)++;
     } else {
         fd = f->log; off = (off_t)(logBase + *at % logPages) * SMALL; n = SMALL; (*at)++;
     }
     for (;;) {
-        long r = kind == FSYNC ? pwrite(fd, buf, n, off) : pread(fd, buf, n, off);
+        long r = kind == FSYNC || kind == PILE ? pwrite(fd, buf, n, off) : pread(fd, buf, n, off);
         if (r == n) break;
         if (r < 0 && errno == EAGAIN) { c->again++; refused(); continue; }
         if (!c->fail++) printf("FAIL kind=%d r=%ld errno=%d\n", kind, r, errno);
@@ -104,15 +107,17 @@ struct rep { double p50, p99, mbs; long ops, again, fail; };
 static volatile int stop;
 static struct count hc[THREADS];
 static struct files hf;
+static int piling;             // the hostile threads only write, and never sync
 
 static void *hog(void *p) {
-    int i = (int)(long)p, kind = i % 3;
+    int i = (int)(long)p, kind = piling ? PILE : i % 3;
     static __thread unsigned seed;
     seed = 1000 + i;
     long at = i;
-    char *buf = malloc(kind == STREAM ? CHUNK : SMALL);
+    size_t size = kind == STREAM || kind == PILE ? CHUNK : SMALL;
+    char *buf = malloc(size);
     if (!buf) die("buf");
-    memset(buf, i, kind == STREAM ? CHUNK : SMALL);
+    memset(buf, i, size);
     // Each writer keeps to pages of its own.
     int pages = LOG_MB * 256 / THREADS;
     while (!stop) op(&hf, kind, buf, &seed, &at, i * pages, pages, &hc[i]);
@@ -161,6 +166,7 @@ static void worker(int in, int out, int team, int urgent) {
             r.ops = n; r.again = k.again; r.fail = k.fail; r.mbs = k.bytes / secs / 1e6;
         } else if (c.op == 's') {
             hf = f;
+            piling = c.kind;
             stop = 0;
             memset(hc, 0, sizeof hc);
             pthread_attr_t a;
@@ -223,12 +229,13 @@ static int mounted(void) {
 
 // good: who of team 1 measures (0 interactive, 1 urgent). beside: 0 nobody, 1 the hostile
 // team in the interactive class, 2 in the urgent one. It keeps running from one case to the
-// next that has it.
+// next that has it; 3: the hostile team writing without syncing.
 static const struct { const char *name; int good, kind, beside; } CF[] = {
     {"alone_read", 0, READ, 0}, {"alone_fsync", 0, FSYNC, 0}, {"alone_stream", 0, STREAM, 0},
     {"busy_read", 0, READ, 1}, {"busy_fsync", 0, FSYNC, 1}, {"busy_stream", 0, STREAM, 1},
     {"myurg_read", 1, READ, 1}, {"myurg_fsync", 1, FSYNC, 1},
     {"urg_read", 0, READ, 2}, {"urg_fsync", 0, FSYNC, 2}, {"urg_stream", 0, STREAM, 2},
+    {"pile_fsync", 0, FSYNC, 3},
 };
 
 int main(void) {
@@ -237,7 +244,7 @@ int main(void) {
     int server = fork();
     if (server < 0) die("fork");
     if (!server) {
-        char *const argv[] = {"/bin/lexfsd", "--mount", "/mnt", "--cache-mb", "4", "/dev/vda", 0};
+        char *const argv[] = {"/bin/lexfsd", "--mount", "/mnt", "--cache-mb", CACHE_MB, "/dev/vda", 0};
         char *const envp[] = {0};
         execve(argv[0], argv, envp);
         die("exec");
@@ -269,24 +276,24 @@ int main(void) {
         if (!strstr("," ONLY ",", want)) continue;
 #endif
         if (CF[i].beside != beside) {
-            if (beside) ask(bad[beside - 1], 'x', 0);
+            if (beside) ask(bad[beside == 2], 'x', 0);
             beside = CF[i].beside;
             if (beside) {
-                ask(bad[beside - 1], 's', 0);
+                ask(bad[beside == 2], 's', beside == 3);
                 usleep(500000);
             }
         }
         struct rep h0 = {0}, h1 = {0};
-        if (beside) h0 = ask(bad[beside - 1], 'q', 0);
+        if (beside) h0 = ask(bad[beside == 2], 'q', 0);
         double a = mono();
         struct rep r = ask(good[CF[i].good], 'm', CF[i].kind);
         double secs = (mono() - a) / 1e6;
-        if (beside) h1 = ask(bad[beside - 1], 'q', 0);
+        if (beside) h1 = ask(bad[beside == 2], 'q', 0);
         printf("R %s p50=%.0f p99=%.0f ops=%.0f mbs=%.2f again=%ld fail=%ld hops=%.0f hmbs=%.2f hagain=%.0f hfail=%ld\n",
                CF[i].name, r.p50, r.p99, r.ops / secs, r.mbs, r.again, r.fail, (h1.ops - h0.ops) / secs,
                (h1.mbs - h0.mbs) / secs, (h1.again - h0.again) / secs, h1.fail);
     }
-    if (beside) ask(bad[beside - 1], 'x', 0);
+    if (beside) ask(bad[beside == 2], 'x', 0);
     // Not by closing the pipes: a process made later holds those of the earlier ones.
     int workers[4] = {good[0].pid, good[1].pid, bad[0].pid, bad[1].pid};
     for (int i = 0; i < 4; i++) { kill(workers[i], SIGKILL); waitpid(workers[i], 0, 0); }

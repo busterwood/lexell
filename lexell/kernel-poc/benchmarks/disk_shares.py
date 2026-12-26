@@ -12,6 +12,8 @@ fsync, a third reading 1 MiB pieces in a row. Kernels take turns; each comes wit
   busy_...                               beside the hostile team, both interactive
   myurg_read, myurg_fsync                team 1's thread urgent, the hostile team interactive
   urg_...                                the hostile team urgent, team 1 interactive
+  pile_fsync                             the hostile team writing 1 MiB pieces that nobody
+                                         syncs (--cache-mb large enough to hold them)
 
 p50 and p99 in us, a call refused with EAGAIN being made again at once; `ops` and `mbs` are
 team 1's calls and MB a second, `again` how often it was refused in all; `h...` are the
@@ -25,6 +27,7 @@ it is a disk of a known speed. Not a gate. Run it on an idle machine.
   --backoff US        what a refused call sleeps before it is made again (default: it only
                       yields the processor, as a team that wants all it can get would)
   --iops N, --mbps N  the disk's speed, 0 for no limit
+  --cache-mb N        the server's cache
   --rounds N, --smp N (default 4), --cpus A-B (SMP + 1 host CPUs, default from CPU 2 up)
 
 Each run's disk is checked with e2fsck.
@@ -117,6 +120,7 @@ def main() -> None:
     p.add_argument("--backoff", type=int, default=0)
     p.add_argument("--iops", type=int, default=20000)
     p.add_argument("--mbps", type=int, default=400)
+    p.add_argument("--cache-mb", type=int, default=4)
     p.add_argument("--dir", default="/dev/shm")
     args = p.parse_args()
     specs = []
@@ -140,7 +144,7 @@ def main() -> None:
         e2e.run_checked([e2e.MUSL_GCC, "-static", "-O2", "-Wall", "-Wno-unused-result", "-pthread",
                          f"-DSHARE1={int(share1)}", f"-DSHARE2={int(share2)}", f"-DPCT={args.pct}",
                          f"-DTHREADS={args.threads}", f"-DSECS={args.secs}",
-                         f"-DBACKOFF={args.backoff}",
+                         f"-DBACKOFF={args.backoff}", f'-DCACHE_MB="{args.cache_mb}"',
                          *([f'-DONLY="{args.only}"'] if args.only else []),
                          str(BENCH / "disk_shares.c"), "-o", str(probe)])
         isos = {name: guest_iso(tmp, name, kernel, lexfsd, probe) for name, kernel, lexfsd in specs}

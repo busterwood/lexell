@@ -43,6 +43,7 @@
 /* In the first page, after the channel control: by slot, the time its last request took,
  * in units of 1024 TSC ticks. The kernel charges it to who asked. */
 #define LEXFS_COST_OFF        1472
+#define LEXFS_UNWRITTEN_OFF   1600  /* data blocks written by nobody's sync yet */
 #define LEXFS_SHM_PAGES       17
 #define LEXFS_SHM_V3_PAGES    19
 #define LEXFS_SHM_V4_PAGES    7
@@ -56,6 +57,7 @@
 #define LEXFS_PATH_MAX        4096
 #define LEXFS_SLOT_F_BULK_WR  0x80000000U
 #define LEXFS_SLOT_F_BULK_RD  0x40000000U
+#define LEXFS_SLOT_F_WRITE_OUT 0x20000000U /* OP_WRITE: write the unwritten data out too */
 #define LEXFS_READ_F_WANT_PIN 0x00010000U
 #define LEXFS_STATUS_LOCK_PENDING (-1001)
 
@@ -4320,7 +4322,8 @@ static void handle_request_inner(
         uint64_t end_off = 0;
         int w = op_write_ino(hdr->ino, hdr->offset, hdr->length, hdr->flags, src, &end_off, max_len, hdr);
         if (w < 0) hdr->resp_status = w;
-        else if (mark_tx_dirty() != 0) hdr->resp_status = -EIO;
+        else if (mark_tx_dirty() != 0 ||
+                 ((hdr->flags & LEXFS_SLOT_F_WRITE_OUT) && flush_data_blocks() != 0)) hdr->resp_status = -EIO;
         else {
             hdr->resp_status = w;
             hdr->resp_next_cursor = end_off;
@@ -5524,6 +5527,7 @@ int main(int argc, char **argv) {
 
     /* Tells the kernel that the times are written, which it then believes. */
     uint32_t *cost = (uint32_t *)(shm + LEXFS_COST_OFF);
+    uint32_t *unwritten = (uint32_t *)(shm + LEXFS_UNWRITTEN_OFF);
     ctrl->pad = LEXFS_SHM_VERSION_V5;
 
     long rc = syscall(SYS_LEXELL_FS_POLL, handle, 0L);
@@ -5621,6 +5625,7 @@ int main(int argc, char **argv) {
             hdr->cache_misses    = G.cache_misses;
             hdr->pinned_ro_pages = G.pinned_ro_pages;
         }
+        *unwritten = G.dirty_data_count;
         __asm__ volatile("" ::: "memory");
         *(volatile uint32_t *)&ctrl->req_head = head;
         if (got_shutdown || G.dev_stale) break;

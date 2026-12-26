@@ -23,6 +23,9 @@ import "./lexfs"
 // together whatever this says, as they are one write.
 pub const SHORT: int = 1
 pub const PIECE: int = 64                // pick(): PIECE + c is the next piece of slot c
+// While other teams use the server, one with more than this written and not on the device yet writes it
+// out in its next write, so that no one else's sync has to do it for them.
+pub const UNWRITTEN_MAX: u64 = 2097152
 pub const RECENT: u64 = 1000             // ticks two teams or classes count as both there
 pub const URGENT_BURST_US: u64 = 10_000  // of server time, beyond a team's percent
 pub const CUT: u64 = 262144              // the longest piece of a read while others wait
@@ -93,6 +96,7 @@ pub fn push(
         let now = core.ticksNow()
         if cs.share.lastKey != 0 && cs.share.lastKey != key && now -% cs.share.lastKeyTick < RECENT {
             cs.share.contendedTick = now + 1          // 0 says never
+            if ((cs.share.lastKey - 1) & 0xffff) != (tag & 0xffff) { cs.share.teamsTick = now + 1 }
         }
         cs.share.lastKey = key
         cs.share.lastKeyTick = now
@@ -106,6 +110,14 @@ pub fn contended(core: &tcb.CoreLocal, slot: int, pm: arch.PhysMapper): bool {
     let fs = core.lexfsPtrRo(slot)
     if (fs.mountFlags & byte(lexfs.LEXFS_MOUNT_F_RESMGR)) != 0 || fs.chanPagesPhys == 0 { return false }
     let at = pm.sliceMut[lexfs.LexFsChanState](fs.chanPagesPhys, 1)[0].share.contendedTick
+    return at != 0 && core.ticksNow() + 1 -% at < RECENT
+}
+
+// ... and do two teams?
+fn teamsContend(core: &tcb.CoreLocal, slot: int, pm: arch.PhysMapper): bool {
+    let fs = core.lexfsPtrRo(slot)
+    if !contended(core, slot, pm) { return false }
+    let at = pm.sliceMut[lexfs.LexFsChanState](fs.chanPagesPhys, 1)[0].share.teamsTick
     return at != 0 && core.ticksNow() + 1 -% at < RECENT
 }
 
@@ -293,6 +305,31 @@ pub fn nextSync(core: &tcb.CoreLocal, slot: int, pm: arch.PhysMapper): int {
     return -1
 }
 
+// The request in slot c is about to be given to the server.
+pub fn sending(core: &tcb.CoreLocal, slot: int, pm: arch.PhysMapper, c: int) {
+    let fs = core.lexfsPtrRo(slot)
+    let cs = mut &pm.sliceMut[lexfs.LexFsChanState](fs.chanPagesPhys, 1)[0]
+    if cs.share.acctPhys == 0 { return }
+    let pIdx = 1 + (c / 6)
+    let hdr = pm.sliceMut[lexfs.LexFsShmHdr](fs.shmPhys[pIdx] + u64((c % 6) * 640), 1)
+    if hdr[0].op != lexfs.OP_WRITE { return }
+    hdr[0].flags &= ~lexfs.LEXFS_SLOT_F_WRITE_OUT
+    if !serverSays(fs, pm) || !teamsContend(core, slot, pm) { return }
+    let a = mut &pm.sliceMut[Acct](cs.share.acctPhys, 1)[0]
+    let t = slotOf(core, pm, a, u16(cs.share.slotTag[c] & 0xffff), core.ticksNow())
+    if a.teams[t].unwritten + hdr[0].length > UNWRITTEN_MAX { hdr[0].flags |= lexfs.LEXFS_SLOT_F_WRITE_OUT }
+}
+
+// Does the server say what requests take and what it has not written?
+fn serverSays(fs: &lexfs.CoreLexFs, pm: arch.PhysMapper): bool {
+    let ctrl = pm.sliceMut[lexfs.LexFsChanCtrl](fs.shmPhys[0] + 640, 1)
+    return ctrl[0].serverVersion == lexfs.LEXFS_SHM_VERSION
+}
+
+fn allWritten(a: mut &Acct) {
+    for i in 0..64 { a.teams[i].unwritten = 0 }
+}
+
 // The server has answered the request in slot c: its time is its team's. Called before the
 // request is finished or goes on. settle() follows the last answer of a batch.
 pub fn answered(core: &tcb.CoreLocal, slot: int, pm: arch.PhysMapper, c: int) {
@@ -304,8 +341,7 @@ pub fn answered(core: &tcb.CoreLocal, slot: int, pm: arch.PhysMapper, c: int) {
     let hdr = pm.sliceMut[lexfs.LexFsShmHdr](fs.shmPhys[pIdx] + u64((c % 6) * 640), 1)
     let tag = cs.share.slotTag[c]
     var us: u64 = 0
-    let ctrl = pm.sliceMut[lexfs.LexFsChanCtrl](fs.shmPhys[0] + 640, 1)
-    if ctrl[0].serverVersion == lexfs.LEXFS_SHM_VERSION && core.tscPerMs != 0 {
+    if serverSays(fs, pm) && core.tscPerMs != 0 {
         let cost = pm.sliceMut[u32](fs.shmPhys[0] + lexfs.LEXFS_COST_OFF, lexfs.LEXFS_CHAN_SLOTS)
         us = u64(cost[c]) * 1_024_000 / core.tscPerMs
     } else {
@@ -320,8 +356,12 @@ pub fn answered(core: &tcb.CoreLocal, slot: int, pm: arch.PhysMapper, c: int) {
         return
     }
     if hdr[0].op == lexfs.OP_WRITE && hdr[0].respStatus >= 0 {
-        let t = slotOf(core, pm, a, u16(tag & 0xffff), core.ticksNow())
-        a.teams[t].unwritten += hdr[0].length
+        if (hdr[0].flags & lexfs.LEXFS_SLOT_F_WRITE_OUT) != 0 {
+            allWritten(a)
+        } else {
+            let t = slotOf(core, pm, a, u16(tag & 0xffff), core.ticksNow())
+            a.teams[t].unwritten += hdr[0].length
+        }
     }
     charge(core, slot, pm, tag, us)
 }
@@ -334,7 +374,15 @@ pub fn settle(core: &tcb.CoreLocal, slot: int, pm: arch.PhysMapper) {
     let phys = pm.sliceMut[lexfs.LexFsChanState](fs.chanPagesPhys, 1)[0].share.acctPhys
     if phys == 0 { return }
     let a = mut &pm.sliceMut[Acct](phys, 1)[0]
-    if a.asked == 0 { return }
+    var none = false             // does the server have nothing unwritten?
+    if serverSays(fs, pm) {
+        let left = pm.sliceMut[u32](fs.shmPhys[0] + lexfs.LEXFS_UNWRITTEN_OFF, 1)
+        none = left[0] == 0
+    }
+    if a.asked == 0 {
+        if none { allWritten(a) }
+        return
+    }
     var all: u64 = 0
     for i in 0..64 {
         if a.teams[i].used { all += a.teams[i].unwritten }
@@ -350,9 +398,17 @@ pub fn settle(core: &tcb.CoreLocal, slot: int, pm: arch.PhysMapper) {
             for k in 0..int(a.asked) {
                 if (a.askTag[k] & 0xffff) == u32(a.teams[i].id) { cls = a.askTag[k] }
             }
-            let part = a.syncUs * a.teams[i].unwritten / all
-            a.teams[i].unwritten = 0
-            charge(core, slot, pm, cls, part)
+            charge(core, slot, pm, cls, a.syncUs * a.teams[i].unwritten / all)
+        }
+    }
+    if none || !serverSays(fs, pm) {
+        allWritten(a)
+    } else {
+        // It wrote only what those who asked had.
+        for k in 0..int(a.asked) {
+            for i in 0..64 {
+                if a.teams[i].used && u32(a.teams[i].id) == (a.askTag[k] & 0xffff) { a.teams[i].unwritten = 0 }
+            }
         }
     }
     a.asked = 0
