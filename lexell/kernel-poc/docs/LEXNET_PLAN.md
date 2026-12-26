@@ -818,6 +818,13 @@ hundred turns. In its place:
   ACKs, SYNs, FINs, UDP and raw datagrams, with their headers. Retransmissions, ACKs, SYNs
   and FINs are never held back. ARP, NDP, resets, SYN cookies, stale-route notices and echo
   replies are not counted. Loopback does not go to the card.
+- *Counting is done in batches* (`owe` and `settle`). The bytes of a team and class add up
+  while the same one keeps sending; the share arithmetic is done when another sends, after
+  64 KiB, and before a choice or an allowance that they could change. The frame that
+  admission has just let go is counted under the tag admission looked up.
+- *Sealed and clear traffic.* The sealing process's output into the card's ring is not
+  weighed against clear traffic there, so shares hold among sealed and among clear traffic
+  but not between the two.
 - *Datagrams.* One is refused (`EIO`, as with a full ring) while another team waits, or had
   one refused within 8 ms, and is behind, or while the team's own other class waits and is
   behind.
@@ -871,17 +878,41 @@ only:
 
 The default stays 25: 10 is hardly better, and 50 is worse for everybody else.
 
-**Without contention** (`benchmarks/urgent_latency.py`, clear and `--sealed`, three rounds,
-the old kernel run twice as a noise check). Idle round trips, loopback and fork+exit are
-unchanged, within 1.5 %. Bulk throughput: -3 to +2 % in the clear, -6 to +3 % sealed, with
-ranges that overlap. Urgent round trips beside one bulk connection or eight, one way, in the
-clear: p50 0 to 3 % higher (up to 25 us of 440 to 1000), which the noise check does not
-explain. The accounting itself is 13 to 24 ns a frame on the host. The tails of the
-both-ways cases are too noisy to judge. Eight connections both ways in the clear showed p99
-11 to 18 % higher in this run (the old kernel against itself: -5 to +76 %) and not higher
-in an earlier one. One sealed case (eight up, urgent thread on core 0) showed p99 35 %
-higher over three rounds; seven rounds of the same case gave 1.61 ms against 1.74 and
-1.65 ms, so that was chance.
+The first table holds with the counting in batches (below), measured again: the same parts,
+urgent 1.19 / 3.4 ms, interactive 1.16 / 3.2 ms, system 1.79 / 3.6 ms. The other two tables
+are from before that change and were not measured again.
+
+**Without contention** (`benchmarks/urgent_latency.py`, two guests). The first build of this
+step was slower beside bulk traffic: with eight connections sending up, urgent round trips
+had a p50 about 22 us higher (968 to 988 us), with one connection 5 to 9 us. The cause was
+processor time per frame on the sending node, established one change at a time:
+
+- the new kernel on the receiving node only changed nothing (969 us), on the sending node
+  only it showed all of it (986 us);
+- the frames on the wire were the same in size and number, and turns without a limit gave
+  the same time as 64 KiB turns;
+- counting no frame gave 965 us, each frame once 979 us, each frame four times 1004 us (the
+  old kernel in that run: 960 us).
+
+The share arithmetic is now done in batches, the tag is looked up once for a frame, and the
+team's slot only for urgent data. 12 rounds, clear, urgent round trip p50 in us, as before
+this step / with it / before again:
+
+| | off core 0, 1 B | off core 0, 1024 B | on core 0, 1 B | on core 0, 1024 B |
+|---|---|---|---|---|
+| one connection up | 488 / 493 / 488 | 494 / 498 / 492 | 440 / 444 / 441 | 445 / 448 / 444 |
+| eight connections up | 968 / 978 / 968 | 968 / 977 / 969 | 971 / 980 / 970 | 973 / 981 / 970 |
+
+**Still slower:** about 1 % here, 3 to 5 us beside one connection and 8 to 10 us beside
+eight, where the old kernel against itself differs by 0 to 3 us. What is left is the queues
+and a little counting. Two builds of the new kernel that do the same things differed by
+5 us, so the rest was not chased further. p99 and bulk throughput in these runs do not
+differ. Sealed traffic and traffic both ways were measured only before the batching: bulk
+throughput -6 to +3 % with ranges that overlap, and tails too noisy to judge.
+
+Idle round trips are unchanged. On loopback (UDP, connect, TCP) and in fork+exit, 16 rounds
+with the old kernel run twice show no difference beyond the noise (within 3 % either
+way).
 
 **A finding that is older than this step.** Small round trips get longer each time a sender
 of many connections starts and stops again (1.15 to 1.6 ms over eight restarts on the old
