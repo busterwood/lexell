@@ -11664,7 +11664,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                               g.fnId >= 0 && g.fnId < len(vm.functions) &&
                               js_bc.fbHasDeopt(&vm.functions[g.fnId].feedback, int(g.snaps[int(g.nodes[a].aux)].bcPc), js_bc.FB_DEOPT_SPEC)
             var okSlotI32 = false
-            if !ldSpecDeopt && a >= 0 && a < nn && g.nodes[a].op == L2_LD_SLOT && int(g.nodes[a].b) < 7 {
+            if !ldSpecDeopt && a >= 0 && a < nn && g.nodes[a].op == L2_LD_SLOT && int(g.nodes[a].b) < js_cage.SCHEMA_REP_MAX_SLOTS {
                 if nd.b == i32(0) {
                     okSlotI32 = true
                 } else if nd.b == i32(1) {
@@ -11733,7 +11733,29 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
     //     If `(sid, slot)` has only ever held pure `SREP_F64` or `SREP_I32`, emit `L2_CHECK_SLOT_CONTRACT`
     //     (which GVN deduplicates, LICM hoists to preheaders, and coalesces per-schema!) and mark
     //     `L2_LD_SLOT_F64`/`L2_LD_SLOT_I32` with `NF_CONTRACT_PURE` -> 1-instruction `movsd` / `mov r32`!
-    if allowPureArr && vm.h.schemaSlotRepsAddr != 0 {
+    //     Wave 61: selective gating for `L2_LD_SLOT_I32` with `slot >= 7` (only when chunk `(sid, ch)`
+    //     is coalesced across >= 2 loads in the block OR inside a clean hoistable loop!), and per-PC
+    //     `FB_DEOPT_SPEC` gating instead of function-wide `allowPureArr`.
+    if vm.h.schemaSlotRepsAddr != 0 {
+        var blkInCleanLoop = array(nb, false)
+        for lh in 1..nb {
+            if !g.blocks[lh].isLoopHeader || g.blocks[lh].loopEndBlk < lh { continue }
+            let endL = g.blocks[lh].loopEndBlk
+            var cleanL = true
+            for lb in lh..(endL + 1) {
+                for lni in 0..len(g.blocks[lb].nodes) {
+                    let lnd = g.nodes[g.blocks[lb].nodes[lni]]
+                    if (lnd.flags & NF_DEAD) != u16(0) || lnd.op == L2_NOP { continue }
+                    if isCallOp(lnd.op) || (lnd.flags & NF_SAFEPOINT) != u16(0) || lnd.op == L2_ST_SLOT_TRANS || lnd.op == L2_ST_PROP_POLY {
+                        cleanL = false; break
+                    }
+                }
+                if !cleanL { break }
+            }
+            if cleanL {
+                for lb in lh..(endL + 1) { blkInCleanLoop[lb] = true }
+            }
+        }
         var widenedSid: []u32 = []
         var widenedSl: []int = []
         for wi in 0..len(g.nodes) {
@@ -11753,6 +11775,9 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
             }
         }
         for b in 0..nb {
+            var cKeys: []i32 = []
+            var cCnts: []int = []
+            var cForce: []bool = []
             var anyC = false
             for ni in 0..len(g.blocks[b].nodes) {
                 let id = g.blocks[b].nodes[ni]
@@ -11765,9 +11790,24 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                         var isW = false
                         for wk in 0..len(widenedSid) { if widenedSid[wk] == sid && widenedSl[wk] == sl { isW = true; break } }
                         if isW { continue }
+                        if int(nd.aux) < len(g.snaps) && g.snaps[int(nd.aux)].inlineFrame < i32(0) &&
+                           g.fnId >= 0 && g.fnId < len(vm.functions) &&
+                           js_bc.fbHasDeopt(&vm.functions[g.fnId].feedback, int(g.snaps[int(nd.aux)].bcPc), js_bc.FB_DEOPT_SPEC) {
+                            continue
+                        }
                         let rep = vm.h.getSchemaSlotRep(sid, sl)
                         if (nd.op == L2_LD_SLOT_F64 && (rep == js_cage.SREP_F64 || rep == js_cage.SREP_I32)) || (nd.op == L2_LD_SLOT_I32 && rep == js_cage.SREP_I32) {
-                            anyC = true; break
+                            let ckA = i32(js_val.u32BitsToI32(sid | (u32(sl >> 4) << 16)))
+                            let forced = nd.op == L2_LD_SLOT_F64 || sl < 7 || blkInCleanLoop[b]
+                            var ki = -1
+                            for k in 0..len(cKeys) { if cKeys[k] == ckA { ki = k; break } }
+                            if ki < 0 {
+                                append(mut &cKeys, ckA); append(mut &cCnts, 1); append(mut &cForce, forced)
+                            } else {
+                                cCnts[ki] += 1
+                                if forced { cForce[ki] = true }
+                            }
+                            if forced || (ki >= 0 && cCnts[ki] >= 2) { anyC = true }
                         }
                     }
                 }
@@ -11783,19 +11823,33 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                         let sl = int(nd.b)
                         var isW = false
                         for wk in 0..len(widenedSid) { if widenedSid[wk] == sid && widenedSl[wk] == sl { isW = true; break } }
-                        if !isW {
+                        let specBad = !isW && int(nd.aux) < len(g.snaps) && g.snaps[int(nd.aux)].inlineFrame < i32(0) &&
+                                      g.fnId >= 0 && g.fnId < len(vm.functions) &&
+                                      js_bc.fbHasDeopt(&vm.functions[g.fnId].feedback, int(g.snaps[int(nd.aux)].bcPc), js_bc.FB_DEOPT_SPEC)
+                        if !isW && !specBad {
                             let rep = vm.h.getSchemaSlotRep(sid, sl)
                             if (nd.op == L2_LD_SLOT_F64 && (rep == js_cage.SREP_F64 || rep == js_cage.SREP_I32)) || (nd.op == L2_LD_SLOT_I32 && rep == js_cage.SREP_I32) {
                                 let ch = sl >> 4
                                 let sub = sl & 15
-                                let mask = js_val.u32BitsToI32(u32(3) << (sub * 2))
-                                let exp = js_val.u32BitsToI32(u32(rep) << (sub * 2))
                                 let ckA = i32(js_val.u32BitsToI32(sid | (u32(ch) << 16)))
-                                let ck = g.addNode(-1, L2_CHECK_SLOT_CONTRACT, REP_NONE, NF_DEOPT, ckA, mask, exp, nd.aux, u64(0))
-                                append(mut &newNodes, int(ck))
-                                g.nodes[id].flags = g.nodes[id].flags | NF_CONTRACT_PURE
-                                if nd.op == L2_LD_SLOT_F64 && rep == js_cage.SREP_I32 {
-                                    g.nodes[id].imm64 = (u64(1) << 32) | u64(sid)
+                                var useC = nd.op == L2_LD_SLOT_F64 || sl < 7 || blkInCleanLoop[b]
+                                if !useC {
+                                    for k in 0..len(cKeys) {
+                                        if cKeys[k] == ckA {
+                                            if cForce[k] || cCnts[k] >= 2 { useC = true }
+                                            break
+                                        }
+                                    }
+                                }
+                                if useC {
+                                    let mask = js_val.u32BitsToI32(u32(3) << (sub * 2))
+                                    let exp = js_val.u32BitsToI32(u32(rep) << (sub * 2))
+                                    let ck = g.addNode(-1, L2_CHECK_SLOT_CONTRACT, REP_NONE, NF_DEOPT, ckA, mask, exp, nd.aux, u64(0))
+                                    append(mut &newNodes, int(ck))
+                                    g.nodes[id].flags = g.nodes[id].flags | NF_CONTRACT_PURE
+                                    if nd.op == L2_LD_SLOT_F64 && rep == js_cage.SREP_I32 {
+                                        g.nodes[id].imm64 = (u64(1) << 32) | u64(sid)
+                                    }
                                 }
                             }
                         }
