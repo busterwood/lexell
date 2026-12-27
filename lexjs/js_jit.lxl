@@ -7597,8 +7597,13 @@ fn emitBytecodeStream(
                     hb.mov32RR(x64_v3.R10, x64_v3.R10); hb.cmpMem32ImmSib(x64_v3.R14, x64_v3.R10, 1, 0, int(js_cage.SCHEMA_REGEXP))
                     append(mut &rlMiss, hb.jccRel32(x64_v3.CC_NE))
                     hb.push(x64_v3.RSI); hb.push(x64_v3.RDI); hb.push(x64_v3.RBP); hb.movRR(x64_v3.RBP, x64_v3.RSP); hb.andImm(x64_v3.RSP, -16)
-                    hb.mov32RR(x64_v3.RDI, x64_v3.R10); hb.movLoad64(x64_v3.RSI, x64_v3.RBX, winBytes); hb.movImm32(x64_v3.RDX, -3)
-                    hb.movImm64(x64_v3.R10, js_val.intBitsToU64(jit.fnTableAddr + FN_TABLE_BYTES - 216)); hb.movLoad64(x64_v3.R10, x64_v3.R10, 0); hb.callReg(x64_v3.R10)
+                    if jit.reReplaceFastAddr != 0 {
+                        hb.movLoad64(x64_v3.RDI, x64_v3.RBX, winBytes); hb.movLoad64(x64_v3.RSI, x64_v3.RBX, winBytes + 8); hb.xor32RR(x64_v3.RDX, x64_v3.RDX)
+                        hb.movImm64(x64_v3.R10, js_val.intBitsToU64(jit.reReplaceFastAddr)); hb.callReg(x64_v3.R10)
+                    } else {
+                        hb.mov32RR(x64_v3.RDI, x64_v3.R10); hb.movLoad64(x64_v3.RSI, x64_v3.RBX, winBytes); hb.movImm32(x64_v3.RDX, -3)
+                        hb.movImm64(x64_v3.R10, js_val.intBitsToU64(jit.fnTableAddr + FN_TABLE_BYTES - 216)); hb.movLoad64(x64_v3.R10, x64_v3.R10, 0); hb.callReg(x64_v3.R10)
+                    }
                     hb.movRR(x64_v3.RSP, x64_v3.RBP); hb.pop(x64_v3.RBP); hb.pop(x64_v3.RDI); hb.pop(x64_v3.RSI)
                     hb.cmpImm(x64_v3.RAX, 0); append(mut &rlMiss, hb.jccRel32(x64_v3.CC_E))
                     isTarget[pc + 2] = true
@@ -9470,6 +9475,51 @@ fn publishFnCode(vm: mut &js_vm.Vm, fnId: int, isL2: bool, entryAddr: u64, regEn
 
 // C-ABI Slow-Path Runtime Bridge called from Tier-1 Cold Stubs
 
+// Shared `load(path)` script compilation & nested JIT dispatch helper (used by SLOW_CALL_NAT & SLOW_CALL_GEN).
+fn jitLoadScript(vm: mut &js_vm.Vm, baseSlot: int, argc: int, nestedNativeEntry: mut &int, nestedWinBase: mut &int, nestedIcAddr: mut &int, res: mut &js_val.JsVal) {
+    if argc < 1 { return }
+    let path = vm.toStringLex(vm.stkGet(baseSlot + 1))
+    match io.read(&path) {
+        Ok(src) {
+            let prevFnCount = len(vm.functions)
+            var entryFnId: u32 = u32(0)
+            var hoisted: []js_compile.HoistedFn = []
+            var compErr = ""
+            match js_compile.compileScript(&src, mut &vm.h, mut &vm.ics, mut &vm.functions) {
+                Ok(out) { entryFnId = out.entryFnId; hoisted = out.hoistedFns }
+                Err(msg) { compErr = msg }
+            }
+            if len(compErr) > 0 {
+                vm.hasException = true; vm.excVal = vm.h.newStr(&compErr)
+            } else {
+                for i in prevFnCount..len(vm.functions) {
+                    if vm.functions[i].protoObjOff != u32(0) {
+                        append(mut &vm.h.extraRoots, js_val.valObj(vm.functions[i].protoObjOff))
+                    }
+                }
+                for i in 0..len(hoisted) {
+                    let hf = hoisted[i]
+                    let cOff = vm.h.newClosure(hf.fnId, js_val.JS_NULL, vm.functions[int(hf.fnId)].codePtrGeneric, nullPtr(), nullPtr())
+                    vm.initClosureCtor(cOff, hf.fnId)
+                    vm.h.setProp(vm.h.globalOff, hf.sym, js_val.valObj(cOff))
+                }
+                let subBase = baseSlot + argc + 5
+                vm.stkSet(subBase - 3, js_val.JS_UNDEF)
+                vm.stkSet(subBase, js_val.valObj(vm.h.globalOff))
+                let _ok = compileFnWithActiveJit(mut &vm, int(entryFnId), false)
+                if vm.functions[int(entryFnId)].tier1Compiled {
+                    nestedNativeEntry = js_val.u64BitsToInt(vm.functions[int(entryFnId)].codePtrExact)
+                    nestedWinBase = subBase
+                    nestedIcAddr = vm.ics.icAddr(vm.functions[int(entryFnId)].icBaseOff)
+                } else {
+                    res = vm.runTier0Hooked(int(entryFnId), subBase, tier1DispatchFromTier0)
+                }
+            }
+        }
+        Err(_) { vm.hasException = true; vm.excVal = vm.h.newStr("Error: cannot load " + path) }
+    }
+}
+
 fn jitSlowBridge(op: int, fnId: int, arg1: int, arg2: int, accBits: int, rbxAddr: int): int {
     // Fast Zero-Copy In-Place Path: 1 mutex lock, ZERO Vm/JitEngine struct moves (~95% of all bridge calls!)
     var fastHandled = false
@@ -10824,6 +10874,16 @@ fn jitSlowBridge(op: int, fnId: int, arg1: int, arg2: int, accBits: int, rbxAddr
             }
             if fnId >= 0 && fnId < len(vm.functions) && vm.functions[fnId].l2Compiled {
                 vm.functions[fnId].l2Deopts += byte(1)
+                if (deoptReason & 0xFF) == js_l2.DEOPT_REASON_L2 {
+                    var isPropIc = false
+                    if resumePc >= 0 && resumePc < len(vm.functions[fnId].code) {
+                        let dop2 = js_bc.opOf(vm.functions[fnId].code[resumePc])
+                        isPropIc = dop2 == js_bc.OP_LD_PROP_IC || dop2 == js_bc.OP_ST_PROP_IC ||
+                                   dop2 == js_bc.OP_LD_THIS_PROP_IC || dop2 == js_bc.OP_ST_THIS_PROP_IC ||
+                                   dop2 == js_bc.OP_CALL_METH_IC
+                    }
+                    if !isPropIc { vm.functions[fnId].l2NonPropDeopts += byte(1) }
+                }
                 vm.functions[fnId].l2Compiled = false
                 // Allow more cold-site discoveries on large functions (and 1-2 stale recursive frames on the stack!),
                 // while capping repeated deopt loops!
@@ -11044,48 +11104,7 @@ fn jitSlowBridge(op: int, fnId: int, arg1: int, arg2: int, accBits: int, rbxAddr
     }
     else if op == SLOW_CALL_NAT {
         if u32(arg1) == js_vm.NAT_LOAD {
-            if arg2 >= 1 {
-                let path = vm.toStringLex(vm.stkGet(baseSlot + 1))
-                match io.read(&path) {
-                    Ok(src) {
-                        let prevFnCount = len(vm.functions)
-                        var entryFnId: u32 = u32(0)
-                        var hoisted: []js_compile.HoistedFn = []
-                        var compErr = ""
-                        match js_compile.compileScript(&src, mut &vm.h, mut &vm.ics, mut &vm.functions) {
-                            Ok(out) { entryFnId = out.entryFnId; hoisted = out.hoistedFns }
-                            Err(msg) { compErr = msg }
-                        }
-                        if len(compErr) > 0 {
-                            vm.hasException = true; vm.excVal = vm.h.newStr(&compErr)
-                        } else {
-                            for i in prevFnCount..len(vm.functions) {
-                                if vm.functions[i].protoObjOff != u32(0) {
-                                    append(mut &vm.h.extraRoots, js_val.valObj(vm.functions[i].protoObjOff))
-                                }
-                            }
-                            for i in 0..len(hoisted) {
-                                let hf = hoisted[i]
-                                let cOff = vm.h.newClosure(hf.fnId, js_val.JS_NULL, vm.functions[int(hf.fnId)].codePtrGeneric, nullPtr(), nullPtr())
-                                vm.initClosureCtor(cOff, hf.fnId)
-                                vm.h.setProp(vm.h.globalOff, hf.sym, js_val.valObj(cOff))
-                            }
-                            let subBase = baseSlot + arg2 + 5
-                            vm.stkSet(subBase - 3, js_val.JS_UNDEF)
-                            vm.stkSet(subBase, js_val.valObj(vm.h.globalOff))
-                            let _ok = compileFnWithActiveJit(mut &vm, int(entryFnId), false)
-                            if vm.functions[int(entryFnId)].tier1Compiled {
-                                nestedNativeEntry = js_val.u64BitsToInt(vm.functions[int(entryFnId)].codePtrExact)
-                                nestedWinBase = subBase
-                                nestedIcAddr = vm.ics.icAddr(vm.functions[int(entryFnId)].icBaseOff)
-                            } else {
-                                res = vm.runTier0Hooked(int(entryFnId), subBase, tier1DispatchFromTier0)
-                            }
-                        }
-                    }
-                    Err(_) { vm.hasException = true; vm.excVal = vm.h.newStr("Error: cannot load " + path) }
-                }
-            }
+            jitLoadScript(mut &vm, baseSlot, arg2, mut &nestedNativeEntry, mut &nestedWinBase, mut &nestedIcAddr, mut &res)
         } else if u32(arg1) == js_vm.NAT_FN_CALL {
             let targetVal = vm.stkGet(baseSlot)
             if js_val.isObj(targetVal) && vm.h.cellShape(js_val.asObjOff(targetVal)) == js_cage.SCHEMA_CLOSURE {
@@ -11405,48 +11424,7 @@ fn jitSlowBridge(op: int, fnId: int, arg1: int, arg2: int, accBits: int, rbxAddr
             }
         } else if js_val.isObj(calVal) && vm.h.cellShape(js_val.asObjOff(calVal)) == js_cage.SCHEMA_NATIVE_FN &&
                   vm.h.cellAuxRaw(js_val.asObjOff(calVal)) == js_vm.NAT_LOAD {
-            if argc >= 1 {
-                let path = vm.toStringLex(vm.stkGet(baseSlot + 1))
-                match io.read(&path) {
-                    Ok(src) {
-                        let prevFnCount = len(vm.functions)
-                        var entryFnId: u32 = u32(0)
-                        var hoisted: []js_compile.HoistedFn = []
-                        var compErr = ""
-                        match js_compile.compileScript(&src, mut &vm.h, mut &vm.ics, mut &vm.functions) {
-                            Ok(out) { entryFnId = out.entryFnId; hoisted = out.hoistedFns }
-                            Err(msg) { compErr = msg }
-                        }
-                        if len(compErr) > 0 {
-                            vm.hasException = true; vm.excVal = vm.h.newStr(&compErr)
-                        } else {
-                            for i in prevFnCount..len(vm.functions) {
-                                if vm.functions[i].protoObjOff != u32(0) {
-                                    append(mut &vm.h.extraRoots, js_val.valObj(vm.functions[i].protoObjOff))
-                                }
-                            }
-                            for i in 0..len(hoisted) {
-                                let hf = hoisted[i]
-                                let cOff = vm.h.newClosure(hf.fnId, js_val.JS_NULL, vm.functions[int(hf.fnId)].codePtrGeneric, nullPtr(), nullPtr())
-                                vm.initClosureCtor(cOff, hf.fnId)
-                                vm.h.setProp(vm.h.globalOff, hf.sym, js_val.valObj(cOff))
-                            }
-                            let subBase = baseSlot + argc + 5
-                            vm.stkSet(subBase - 3, js_val.JS_UNDEF)
-                            vm.stkSet(subBase, js_val.valObj(vm.h.globalOff))
-                            let _ok = compileFnWithActiveJit(mut &vm, int(entryFnId), false)
-                            if vm.functions[int(entryFnId)].tier1Compiled {
-                                nestedNativeEntry = js_val.u64BitsToInt(vm.functions[int(entryFnId)].codePtrExact)
-                                nestedWinBase = subBase
-                                nestedIcAddr = vm.ics.icAddr(vm.functions[int(entryFnId)].icBaseOff)
-                            } else {
-                                res = vm.runTier0Hooked(int(entryFnId), subBase, tier1DispatchFromTier0)
-                            }
-                        }
-                    }
-                    Err(_) { vm.hasException = true; vm.excVal = vm.h.newStr("Error: cannot load " + path) }
-                }
-            }
+            jitLoadScript(mut &vm, baseSlot, argc, mut &nestedNativeEntry, mut &nestedWinBase, mut &nestedIcAddr, mut &res)
         } else if !js_val.isObj(calVal) {
             vm.hasException = true
             vm.excVal = vm.h.newStr("TypeError: callee is not a function (in " + vm.functions[fnId].name + ")")
