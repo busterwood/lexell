@@ -10770,6 +10770,87 @@ fn runEmitSlotContracts(vm: &js_vm.Vm, g: mut &L2Graph) {
     }
 }
 
+// Shared helper for Pass 4b2: returns overflow slot index (7..255) for eligible slot/poly node, or -1.
+fn ovSlotOfNode(vm: &js_vm.Vm, g: &L2Graph, id: int): int {
+    let nd = g.nodes[id]; let op = nd.op
+    if (nd.flags & NF_DEAD) != u16(0) || nd.a < i32(0) { return -1 }
+    var sl = -1
+    if op == L2_LD_SLOT || op == L2_LD_SLOT_I32 || op == L2_LD_SLOT_F64 || op == L2_ST_SLOT {
+        if (nd.flags & NF_KNOWN_OV) == u16(0) { sl = int(nd.b) }
+    } else if (op == L2_LD_PROP_POLY || op == L2_ST_PROP_POLY) && int(nd.b) >= 0 && int(nd.b) < len(g.polys) {
+        let already = (op == L2_LD_PROP_POLY && (nd.flags & NF_KNOWN_OV) != u16(0) && nd.c > i32(0)) ||
+                      (op == L2_ST_PROP_POLY && (nd.flags & NF_KNOWN_OV) != u16(0) && nd.imm64 != u64(0))
+        if !already {
+            let pp = &g.polys[int(nd.b)]
+            if pp.nLanes >= 2 && pp.slots[0] >= 7 && pp.slots[0] != 0xFFFF {
+                var okS = true
+                if op == L2_ST_PROP_POLY {
+                    okS = polySameSlotKind(vm, g, pp, int(nd.c)) != 0
+                } else {
+                    for li in 0..pp.nLanes { if pp.slots[li] != pp.slots[0] { okS = false; break } }
+                }
+                if okS { sl = pp.slots[0] }
+            }
+        }
+    }
+    return if sl >= 7 && sl < 256 { sl } else { -1 }
+}
+
+// Shared helper: marks all nodeIds referenced in any deopt snapshot (accNode, entries, vobjs).
+fn markSnapNodes(g: &L2Graph, n: int): []bool {
+    var inSnap = array(n, false)
+    for si in 0..len(g.snaps) {
+        let accN = int(g.snaps[si].accNode)
+        if accN >= 0 && accN < n { inSnap[accN] = true }
+        for ei in 0..len(g.snaps[si].entries) {
+            let en = int(g.snaps[si].entries[ei].nodeId)
+            if en >= 0 && en < n { inSnap[en] = true }
+        }
+        for vi in 0..len(g.snaps[si].vobjs) {
+            for ki in 0..len(g.snaps[si].vobjs[vi].slotNodes) {
+                let en = int(g.snaps[si].vobjs[vi].slotNodes[ki])
+                if en >= 0 && en < n { inSnap[en] = true }
+            }
+        }
+    }
+    return inSnap
+}
+
+// Fast single-pass op-presence summary to gate dead optimization sub-passes in runOptimizePass!
+const OPM_LOOP_HDR: u32    = 1
+const OPM_TA_ELEM: u32     = 2
+const OPM_ARR_ELEM: u32    = 4
+const OPM_TA_ARR_DATA: u32 = 8
+const OPM_SLOT7: u32       = 16
+const OPM_CALL_DIR: u32    = 32
+
+fn scanOptMask(g: &L2Graph): u32 {
+    var m = u32(0)
+    for b in 0..len(g.blocks) {
+        if g.blocks[b].isLoopHeader { m |= OPM_LOOP_HDR }
+        let bns = &g.blocks[b].nodes
+        for ni in 0..len(bns) {
+            let nd = g.nodes[bns[ni]]
+            if (nd.flags & NF_DEAD) != u16(0) { continue }
+            let op = nd.op
+            if op == L2_LD_TA_ELEM_I32 || op == L2_LD_TA_ELEM_F64 || op == L2_ST_TA_ELEM_I32 || op == L2_ST_TA_ELEM_F64 {
+                m |= OPM_TA_ELEM | OPM_ARR_ELEM
+            } else if op == L2_LD_ELEM_DENSE || op == L2_LD_ELEM_F64_PURE || op == L2_LD_ELEM_I32_PURE || op == L2_LD_ELEM || op == L2_ST_ELEM {
+                m |= OPM_ARR_ELEM
+            } else if op == L2_LD_TA_DATA || op == L2_LD_ARR_DATA || op == L2_LD_ARR_LEN || op == L2_CHECK_LE_I32 {
+                m |= OPM_TA_ARR_DATA
+            } else if (op == L2_LD_SLOT || op == L2_LD_SLOT_I32 || op == L2_LD_SLOT_F64 || op == L2_ST_SLOT) && int(nd.b) >= 7 {
+                m |= OPM_SLOT7
+            } else if op == L2_LD_PROP_POLY || op == L2_ST_PROP_POLY {
+                m |= OPM_SLOT7
+            } else if op == L2_CALL_DIRECT {
+                m |= OPM_CALL_DIR
+            }
+        }
+    }
+    return m
+}
+
 fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist: bool, allowPureArr: bool, allowTaSpec: bool) {
     let nn = len(g.nodes)
     var repl = array(nn, i32(-1))
@@ -12331,25 +12412,11 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
             // Cached across loop headers to avoid O(loops * (nodes + snaps)) compile time on large functions!
             if arrSnapDirty || len(g.nodes) != snapNn {
                 snapNn = len(g.nodes)
-                inAnySnap = array(snapNn, false)
+                inAnySnap = markSnapNodes(g, snapNn)
                 ldTruncI32Use = array(snapNn, false)
                 ldStrictI32Use = array(snapNn, false)
                 ldF64Use = array(snapNn, false)
                 ldOtherUse = array(snapNn, false)
-                for si in 0..len(g.snaps) {
-                    let accN = int(g.snaps[si].accNode)
-                    if accN >= 0 && accN < snapNn { inAnySnap[accN] = true }
-                    for ei in 0..len(g.snaps[si].entries) {
-                        let en = int(g.snaps[si].entries[ei].nodeId)
-                        if en >= 0 && en < snapNn { inAnySnap[en] = true }
-                    }
-                    for vi in 0..len(g.snaps[si].vobjs) {
-                        for ki in 0..len(g.snaps[si].vobjs[vi].slotNodes) {
-                            let en = int(g.snaps[si].vobjs[vi].slotNodes[ki])
-                            if en >= 0 && en < snapNn { inAnySnap[en] = true }
-                        }
-                    }
-                }
                 for pi in 0..len(g.phiArgs) {
                     let a = int(g.phiArgs[pi]); if a >= 0 && a < snapNn { ldOtherUse[a] = true }
                 }
@@ -13814,25 +13881,11 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
         }
         if hasRemElem {
             let snapNnF = len(g.nodes)
-            var inAnySnapF = array(snapNnF, false)
+            let inAnySnapF = markSnapNodes(g, snapNnF)
             var ldTruncI32F = array(snapNnF, false)
             var ldStrictI32F = array(snapNnF, false)
             var ldF64F = array(snapNnF, false)
             var ldOtherF = array(snapNnF, false)
-            for si in 0..len(g.snaps) {
-                let accN = int(g.snaps[si].accNode)
-                if accN >= 0 && accN < snapNnF { inAnySnapF[accN] = true }
-                for ei in 0..len(g.snaps[si].entries) {
-                    let en = int(g.snaps[si].entries[ei].nodeId)
-                    if en >= 0 && en < snapNnF { inAnySnapF[en] = true }
-                }
-                for vi in 0..len(g.snaps[si].vobjs) {
-                    for ki in 0..len(g.snaps[si].vobjs[vi].slotNodes) {
-                        let en = int(g.snaps[si].vobjs[vi].slotNodes[ki])
-                        if en >= 0 && en < snapNnF { inAnySnapF[en] = true }
-                    }
-                }
-            }
             for pi in 0..len(g.phiArgs) {
                 let a = int(g.phiArgs[pi]); if a >= 0 && a < snapNnF { ldOtherF[a] = true }
             }
@@ -14589,7 +14642,9 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
 
     // 3z. Post-LICM Dominator GVN: deduplicate checks & loads hoisted out of inner loops against outer preheaders
     //     (eliminates redundant CHECK_I32 / CHECK_OBJ / LD_ARR_DATA / LD_ARR_LEN / CHECK_LE_I32 / LD_UPVAL in Sieve, Permute, NavierStokes!)
-    {
+    //     Skip completely on straight-line functions with no loops and no TA/array-data ops!
+    let optMask3z = scanOptMask(g)
+    if (optMask3z & (OPM_LOOP_HDR | OPM_TA_ARR_DATA)) != u32(0) {
         let nn2 = len(g.nodes)
         // Recompute block side effects FRESH after LICM/Dense-Array-Hoisting (L2_ST_ELEM -> L2_ST_ELEM_DENSE no longer mutates arrLen!)
         var bSp2 = array(nb, false); var bSh2 = array(nb, false); var bUpv2 = array(nb, false); var bLen2 = array(nb, false); var bSlot2 = array(nb, false)
@@ -15019,6 +15074,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
 
     // 3b. Same-Block Redundant Array Element Load CSE (e.g. `this_array[i]&0x3fff; this_array[i++]>>14` in Crypto/am3!)
     //     Eliminates duplicate bounds/hole/tag checks and reloads within a basic block before any mutating store/call.
+    if (optMask3z & OPM_ARR_ELEM) != u32(0) {
     var ldRepl = array(len(g.nodes), i32(-1))
     var anyLdRepl = false
     for b in 0..nb {
@@ -15060,9 +15116,10 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
         }
     }
     if anyLdRepl { replaceNodeRefs(g, &ldRepl) }
+    }
 
     // 3b. Post-LICM redundant sign/zero-extend fold on TypedArray loads (kills zlib a6 `v<<24>>24`, `w<<24>>24`, and `0x40(%rsp)` stall!):
-    if len(g.nodes) > 0 {
+    if (optMask3z & OPM_TA_ELEM) != u32(0) {
         var taRepl = array(len(g.nodes), i32(-1))
         var anyTaRepl = false
         for b in 0..nb {
@@ -15095,39 +15152,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                 }
             }
         }
-        if anyTaRepl {
-            for ni2 in 0..len(g.nodes) {
-                let nd2 = g.nodes[ni2]; let op2 = nd2.op
-                if op2 == L2_NOP || (nd2.flags & NF_DEAD) != u16(0) { continue }
-                if op2 == L2_LD_GLOBAL || op2 == L2_CHECK_SLOT_CONTRACT || op2 == L2_CONST_I32 || op2 == L2_CONST_F64 || op2 == L2_CONST_BOOL || op2 == L2_CONST_VAL { continue }
-                let inp2 = opInputs(op2)
-                if (inp2 & IN_A) != byte(0) && nd2.a >= i32(0) { let r = resolveRepl(&taRepl, nd2.a); if r != nd2.a { g.nodes[ni2].a = r } }
-                if (inp2 & IN_B) != byte(0) && nd2.b >= i32(0) && op2 != L2_LD_SLOT && op2 != L2_LD_SLOT_F64 && op2 != L2_LD_SLOT_I32 { let r = resolveRepl(&taRepl, nd2.b); if r != nd2.b { g.nodes[ni2].b = r } }
-                if (inp2 & IN_C) != byte(0) && nd2.c >= i32(0) { let r = resolveRepl(&taRepl, nd2.c); if r != nd2.c { g.nodes[ni2].c = r } }
-            }
-            for si in 0..len(g.snaps) {
-                let accN = g.snaps[si].accNode
-                if accN >= i32(0) { let r = resolveRepl(&taRepl, accN); if r != accN { g.snaps[si].accNode = r } }
-                for ei in 0..len(g.snaps[si].entries) {
-                    let en = g.snaps[si].entries[ei].nodeId
-                    if en >= i32(0) { let r = resolveRepl(&taRepl, en); if r != en { g.snaps[si].entries[ei].nodeId = r } }
-                }
-                for vi in 0..len(g.snaps[si].vobjs) {
-                    for ki in 0..len(g.snaps[si].vobjs[vi].slotNodes) {
-                        let en = g.snaps[si].vobjs[vi].slotNodes[ki]
-                        if en >= i32(0) { let r = resolveRepl(&taRepl, en); if r != en { g.snaps[si].vobjs[vi].slotNodes[ki] = r } }
-                    }
-                }
-            }
-            for pi in 0..len(g.phiArgs) {
-                let a = g.phiArgs[pi]
-                if a >= i32(0) { let r = resolveRepl(&taRepl, a); if r != a { g.phiArgs[pi] = r } }
-            }
-            for ci in 0..len(g.callArgs) {
-                let a = g.callArgs[ci]
-                if a >= i32(0) { let r = resolveRepl(&taRepl, a); if r != a { g.callArgs[ci] = r } }
-            }
-        }
+        if anyTaRepl { replaceNodeRefs(g, &taRepl) }
     }
 
     // 4. Per-Block `cap7` Hoisting + `L2_CHECK_SLOT_CONTRACT` Coalescing:
@@ -15450,13 +15475,20 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                 let op = nd.op
                 if op == L2_CHECK_OBJ {
                     ptrDefBlk[id] = b; ptrDefPos[id] = ni
-                    if nd.a >= i32(0) && g.nodes[int(nd.a)].op == L2_PARAM && g.nodes[int(nd.a)].a == i32(0) {
-                        if b0CheckedThisObj || blkCheckedThisObj {
+                    if nd.a >= i32(0) {
+                        let aOp = g.nodes[int(nd.a)].op
+                        if aOp == L2_NEW_OBJ || aOp == L2_NEW_ARR || aOp == L2_NEW_ARR_LEN || aOp == L2_NEW_CALL || aOp == L2_NEW_ENV || aOp == L2_MAKE_CLOSURE || aOp == L2_NEW_REGEXP || aOp == L2_LD_ARGUMENTS {
                             g.nodes[id].c = i32(1)
-                        } else if b == 0 {
-                            b0CheckedThisObj = true
-                        } else {
-                            blkCheckedThisObj = true
+                            g.nodes[id].flags = g.nodes[id].flags & (~NF_DEOPT)
+                        } else if aOp == L2_PARAM && g.nodes[int(nd.a)].a == i32(0) {
+                            if b0CheckedThisObj || blkCheckedThisObj {
+                                g.nodes[id].c = i32(1)
+                                g.nodes[id].flags = g.nodes[id].flags & (~NF_DEOPT)
+                            } else if b == 0 {
+                                b0CheckedThisObj = true
+                            } else {
+                                blkCheckedThisObj = true
+                            }
                         }
                     }
                 } else if (op == L2_LD_SLOT || op == L2_LD_SLOT_F64 || op == L2_LD_SLOT_I32 || op == L2_ST_SLOT) &&
@@ -15543,6 +15575,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
     //      For each safepoint-free segment inside a basic block, if a `ptr` has >= 2 overflow slot
     //      accesses (`slot >= 7`, mono OR sameSlot `L2_LD/ST_PROP_POLY`), emit ONE `L2_LD_OV_PTR`
     //      with a single `capWords >= maxSlot - 6` check and rewrite to `[R14 + ov + 8 + (sl-7)*8]`!
+    if (optMask3z & OPM_SLOT7) != u32(0) {
     for b in 0..nb {
         var segStart = 0
         while segStart < len(g.blocks[b].nodes) {
@@ -15569,28 +15602,10 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
             var gFirstSnap: []i32 = []
             var gAllCap7: []bool = []
             for ni in segStart..segEnd {
-                let id = g.blocks[b].nodes[ni]; let nd = g.nodes[id]; let op = nd.op
-                if (nd.flags & NF_DEAD) != u16(0) || nd.aux < i32(0) || nd.a < i32(0) { continue }
-                var sl = -1
-                if op == L2_LD_SLOT || op == L2_LD_SLOT_I32 || op == L2_LD_SLOT_F64 || op == L2_ST_SLOT {
-                    if (nd.flags & NF_KNOWN_OV) == u16(0) { sl = int(nd.b) }
-                } else if (op == L2_LD_PROP_POLY || op == L2_ST_PROP_POLY) && int(nd.b) >= 0 && int(nd.b) < len(g.polys) {
-                    let already = (op == L2_LD_PROP_POLY && (nd.flags & NF_KNOWN_OV) != u16(0) && nd.c > i32(0)) ||
-                                  (op == L2_ST_PROP_POLY && (nd.flags & NF_KNOWN_OV) != u16(0) && nd.imm64 != u64(0))
-                    if !already {
-                        let pp = &g.polys[int(nd.b)]
-                        if pp.nLanes >= 2 && pp.slots[0] >= 7 && pp.slots[0] != 0xFFFF {
-                            var okS = true
-                            if op == L2_ST_PROP_POLY {
-                                okS = polySameSlotKind(vm, g, pp, int(nd.c)) != 0
-                            } else {
-                                for li in 0..pp.nLanes { if pp.slots[li] != pp.slots[0] { okS = false; break } }
-                            }
-                            if okS { sl = pp.slots[0] }
-                        }
-                    }
-                }
-                if sl >= 7 && sl < 256 {
+                let id = g.blocks[b].nodes[ni]; let nd = g.nodes[id]
+                if nd.aux < i32(0) { continue }
+                let sl = ovSlotOfNode(vm, g, id)
+                if sl >= 7 {
                     var gi = -1
                     for k in 0..len(gPtr) { if gPtr[k] == nd.a { gi = k; break } }
                     let c7 = (nd.flags & NF_KNOWN_CAP7) != u16(0)
@@ -15623,24 +15638,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                         if gOvId[k] >= i32(0) && gFirstNi[k] == ni { append(mut &newBns, int(gOvId[k])) }
                     }
                     let id = g.blocks[b].nodes[ni]; let nd = g.nodes[id]; let op = nd.op
-                    var sl = -1
-                    if (nd.flags & NF_DEAD) == u16(0) && nd.a >= i32(0) {
-                        if op == L2_LD_SLOT || op == L2_LD_SLOT_I32 || op == L2_LD_SLOT_F64 || op == L2_ST_SLOT {
-                            if (nd.flags & NF_KNOWN_OV) == u16(0) { sl = int(nd.b) }
-                        } else if (op == L2_LD_PROP_POLY || op == L2_ST_PROP_POLY) && int(nd.b) >= 0 && int(nd.b) < len(g.polys) {
-                            let pp = &g.polys[int(nd.b)]
-                            if pp.nLanes >= 2 && pp.slots[0] >= 7 && pp.slots[0] != 0xFFFF {
-                                var okS = true
-                                if op == L2_ST_PROP_POLY {
-                                    okS = polySameSlotKind(vm, g, pp, int(nd.c)) != 0
-                                } else {
-                                    for li in 0..pp.nLanes { if pp.slots[li] != pp.slots[0] { okS = false; break } }
-                                }
-                                if okS { sl = pp.slots[0] }
-                            }
-                        }
-                    }
-                    if sl >= 7 && sl < 256 {
+                    if ovSlotOfNode(vm, g, id) >= 7 {
                         for k in 0..len(gPtr) {
                             if gPtr[k] == nd.a && gOvId[k] >= i32(0) {
                                 g.nodes[id].flags = g.nodes[id].flags | NF_KNOWN_OV
@@ -15665,6 +15663,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
             }
             segStart = segEnd + added + 1
         }
+    }
     }
 
     // 4c. Memory-Operand AVX Float Folding (`L2_ALU_F64_SLOT` & `L2_ALU_F64_ELEM`):
@@ -16273,7 +16272,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
 
     // 4e2. Emscripten TypedArray Struct-Field Disp Folding (`HEAP32[(base + imm) >> k]` -> `baseShr = base >> k; disp = imm`):
     //      Collapses 20+ hoisted `base + imm` / `(base + imm) >> k` live values into ONE shared `base >> k` GPR + x86-64 disp!
-    {
+    if (optMask3z & OPM_TA_ELEM) != u32(0) {
         var taShrCacheBase: []int = []
         var taShrCacheK: []int = []
         var taShrCacheNode: []i32 = []
@@ -16397,6 +16396,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
     // 4f. Function-Wide Mask/Shift/Byte-Range/Const TypedArray BCE (Oracle 2):
     //     When `lenId` is `L2_CONST_I32(taLen)` (guarded by `L2_LD_TA_DATA` expLen), prove `0 <= idx + dispElem < taLen`
     //     and eliminate both the bounds check (`NF_NO_BOUNDS`) and cold deopt stub (`~NF_DEOPT`)!
+    if (optMask3z & OPM_TA_ELEM) != u32(0) {
     for i in 0..tNn {
         let nd = g.nodes[i]; let op = nd.op
         if (nd.flags & (NF_DEAD | NF_NO_BOUNDS)) != u16(0) { continue }
@@ -16470,6 +16470,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
             }
         }
     }
+    }
     if g.trackIrStats {
         var bCnt = 0
         for ni in 0..len(g.nodes) {
@@ -16480,18 +16481,8 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
 
     // 4f3. Hoist pure `LD_GLOBAL -> CHECK_OBJ -> LD_TA_DATA(REP_NONE, c=base)` & `LD_GLOBAL -> CHECK_CLOSURE_FN`
     //      guards out of `L2_CALL*` loops, guarded by `L2_CHECK_EQ_GLOBAL` after each call (100% sound!).
-    if allowArrHoist {
-        var uCnt3 = array(len(g.nodes), 0)
-        for i in 0..len(g.nodes) {
-            let nd = g.nodes[i]
-            if nd.op == L2_NOP || (nd.flags & NF_DEAD) != u16(0) { continue }
-            let inp = opInputs(nd.op)
-            if (inp & IN_A) != byte(0) && nd.a >= i32(0) && int(nd.a) < len(uCnt3) { uCnt3[int(nd.a)] += 1 }
-            if (inp & IN_B) != byte(0) && nd.b >= i32(0) && int(nd.b) < len(uCnt3) { uCnt3[int(nd.b)] += 1 }
-            if (inp & IN_C) != byte(0) && nd.c >= i32(0) && int(nd.c) < len(uCnt3) { uCnt3[int(nd.c)] += 1 }
-        }
-        for pi in 0..len(g.phiArgs) { let a = int(g.phiArgs[pi]); if a >= 0 && a < len(uCnt3) { uCnt3[a] += 1 } }
-        for ci in 0..len(g.callArgs) { let a = int(g.callArgs[ci]); if a >= 0 && a < len(uCnt3) { uCnt3[a] += 1 } }
+    if allowArrHoist && (optMask3z & OPM_LOOP_HDR) != u32(0) {
+        let uCnt3 = countNodeUses(g, 0)
         let nAll = len(uCnt3)
         var hdr3 = nb - 1
         while hdr3 >= 0 {
@@ -16673,7 +16664,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
     //     Eliminates call/ret pairs, RBX frame advancement, post-call exception checks, and prologue GC-spill
     //     overhead when a non-closure `L2_CALL_DIRECT` flows directly into `L2_RET` (either in the same block
     //     or via `L2_JMP` to a pure `[PHI ->] L2_RET` exit block)!
-    if g.fnId > 0 && len(vm.functions[g.fnId].excTable) == 0 {
+    if (optMask3z & OPM_CALL_DIR) != u32(0) && g.fnId > 0 && len(vm.functions[g.fnId].excTable) == 0 {
         for b in 0..nb {
             let ns = &g.blocks[b].nodes
             let nLen = len(ns)
