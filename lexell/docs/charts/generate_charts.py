@@ -1286,7 +1286,7 @@ def make_lexjs_size_chart(theme_name: str) -> str:
         parts.append(text_el(tx, grid_bot + 14, label, size=9.5, fill=t["sub"], anchor="middle"))
 
     loc_rows = [
-        ("LexJS (13 files)", 85_331, 0, t["lex"], True, "85.3K"),
+        ("LexJS (13 files)", 85_340, 0, t["lex"], True, "85.3K"),
         ("QuickJS", 82_256, 133_771, t["peer2"], False, "82.3K / 134K*"),
         ("SpiderMonkey 140", 1_213_011, 1_340_877, t["peer4"], False, "1.21M / 1.34M†"),
         ("V8 (Node.js 26)", 1_334_748, 1_936_216, t["peer3"], False, "1.33M / 1.94M‡"),
@@ -1388,12 +1388,12 @@ def make_lexjs_bench_chart(theme_name: str) -> str:
         292, 84, 256, 168,
         "SunSpider 1.0.2 Total (lower ↓)",
         [
-            ("LexJS", 136.5, t["lex"], True, "136.5 ms"),
+            ("LexJS", 122.2, t["lex"], True, "122.2 ms"),
             ("SpiderMonkey", 82.0, t["peer4"], False, "82.0 ms"),
             ("V8 JIT", 132.3, t["peer3"], False, "132.3 ms"),
         ],
         152.0,
-        "Wins 18/26 tests vs V8 JIT"
+        "1.08× faster than V8 JIT (18/26)"
     )
     draw_mini_panel(
         562, 84, 256, 168,
