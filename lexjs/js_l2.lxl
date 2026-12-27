@@ -10983,6 +10983,71 @@ fn isSafepointPureGvnOp(op: byte): bool {
     return op == L2_CONST_I32 || op == L2_CHECK_I32 || op == L2_CHECK_F64
 }
 
+// Unbox `L2_CMP_VAL_EQ(BOX_I32/F64, BOX_I32/F64)` -> `L2_CMP_I32/F64`, flip `L2_BRANCH(NOT_BOOL(x), T, F)` ->
+// `L2_BRANCH(x, F, T)`, and fuse `L2_BRANCH(L2_CMP_I32/F64)` -> `L2_BRANCH_CMP_I32/F64`.
+fn fuseCmpAndBranch(vm: &js_vm.Vm, g: mut &L2Graph) {
+    let nb = len(g.blocks)
+    for b in 0..nb {
+        let bns = &g.blocks[b].nodes
+        let bnLen = len(bns)
+        for ni in 0..bnLen {
+            let id = bns[ni]
+            let nd = g.nodes[id]
+            if nd.op == L2_CMP_VAL_EQ && (nd.flags & NF_DEAD) == u16(0) && nd.a >= i32(0) && nd.b >= i32(0) {
+                let folded = l2FoldCmpValEq(vm, g, int(nd.a), int(nd.b), int(nd.c))
+                if folded >= 0 {
+                    g.nodes[id].op = L2_CONST_BOOL; g.nodes[id].rep = REP_BOOL; g.nodes[id].flags = NF_PURE | NF_CONST
+                    g.nodes[id].a = i32(folded); g.nodes[id].b = i32(0); g.nodes[id].c = i32(0); g.nodes[id].aux = i32(0); g.nodes[id].imm64 = u64(0)
+                    continue
+                }
+                if (int(nd.c) & 4) != 0 { continue }
+                let lNd = g.nodes[int(nd.a)]; let rNd = g.nodes[int(nd.b)]
+                let ck = if (int(nd.c) & 1) != 0 { CMP_NE } else { CMP_EQ }
+                if lNd.op == L2_BOX_I32 && rNd.op == L2_BOX_I32 {
+                    g.nodes[id].op = L2_CMP_I32; g.nodes[id].flags = NF_PURE
+                    g.nodes[id].a = lNd.a; g.nodes[id].b = rNd.a; g.nodes[id].c = i32(ck); g.nodes[id].aux = 0
+                } else if lNd.op == L2_BOX_F64 && rNd.op == L2_BOX_F64 {
+                    g.nodes[id].op = L2_CMP_F64; g.nodes[id].flags = NF_PURE
+                    g.nodes[id].a = lNd.a; g.nodes[id].b = rNd.a; g.nodes[id].c = i32(ck); g.nodes[id].aux = 0
+                }
+            }
+        }
+        if bnLen >= 1 {
+            let termId = bns[bnLen - 1]
+            let tNd = g.nodes[termId]
+            if tNd.op == L2_BRANCH && tNd.a >= i32(0) {
+                var condId = int(tNd.a)
+                var tBlk = int(tNd.b); var fBlk = int(tNd.c)
+                var flipped = false
+                for _nf in 0..4 {
+                    if condId < 0 || condId >= len(g.nodes) { break }
+                    let nNd = g.nodes[condId]
+                    if nNd.op != L2_NOT_BOOL || (nNd.flags & NF_DEAD) != u16(0) || nNd.a < i32(0) || g.nodes[int(nNd.a)].rep != REP_BOOL { break }
+                    condId = int(nNd.a)
+                    let tmpB = tBlk; tBlk = fBlk; fBlk = tmpB
+                    flipped = true
+                }
+                if flipped {
+                    g.nodes[termId].a = i32(condId); g.nodes[termId].b = i32(tBlk); g.nodes[termId].c = i32(fBlk)
+                    g.blocks[b].succ0 = tBlk; g.blocks[b].succ1 = fBlk
+                }
+                if bnLen >= 2 && tBlk < 4096 && fBlk < 4096 && condId >= 0 && condId < len(g.nodes) {
+                    let cNd = g.nodes[condId]
+                    if (cNd.op == L2_CMP_I32 || cNd.op == L2_CMP_F64) && (cNd.flags & NF_DEAD) == u16(0) {
+                        var inBlk = false
+                        for ni in 0..(bnLen - 1) { if bns[ni] == condId { inBlk = true; break } }
+                        if inBlk {
+                            let pack = i32((int(cNd.c) << 24) | (tBlk << 12) | fBlk)
+                            g.nodes[termId].op = if cNd.op == L2_CMP_I32 { L2_BRANCH_CMP_I32 } else { L2_BRANCH_CMP_F64 }
+                            g.nodes[termId].a = cNd.a; g.nodes[termId].b = cNd.b; g.nodes[termId].c = pack
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist: bool, allowPureArr: bool, allowTaSpec: bool) {
     let nn = len(g.nodes)
     var repl = array(nn, i32(-1))
@@ -12033,81 +12098,8 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
         }
     }
 
-    // 2d. Unbox `L2_CMP_VAL_EQ(BOX_I32/F64, BOX_I32/F64)` -> `L2_CMP_I32/F64` (e.g. after store-to-load forwarding!)
-    //     and fuse `L2_BRANCH(L2_CMP_I32/F64)` -> `L2_BRANCH_CMP_I32/F64`!
-    for b in 0..nb {
-        let bns = &g.blocks[b].nodes
-        let bnLen = len(bns)
-        for ni in 0..bnLen {
-            let id = bns[ni]
-            let nd = g.nodes[id]
-            if nd.op == L2_CMP_VAL_EQ && (nd.flags & NF_DEAD) == u16(0) && nd.a >= i32(0) && nd.b >= i32(0) {
-                let folded = l2FoldCmpValEq(vm, g, int(nd.a), int(nd.b), int(nd.c))
-                if folded >= 0 {
-                    g.nodes[id].op = L2_CONST_BOOL; g.nodes[id].rep = REP_BOOL; g.nodes[id].flags = NF_PURE | NF_CONST
-                    g.nodes[id].a = i32(folded); g.nodes[id].b = i32(0); g.nodes[id].c = i32(0); g.nodes[id].aux = i32(0); g.nodes[id].imm64 = u64(0)
-                    continue
-                }
-                if (int(nd.c) & 4) != 0 { continue }
-                let lNd = g.nodes[int(nd.a)]; let rNd = g.nodes[int(nd.b)]
-                let ck = if (int(nd.c) & 1) != 0 { CMP_NE } else { CMP_EQ }
-                if lNd.op == L2_BOX_I32 && rNd.op == L2_BOX_I32 {
-                    g.nodes[id].op = L2_CMP_I32
-                    g.nodes[id].flags = NF_PURE
-                    g.nodes[id].a = lNd.a
-                    g.nodes[id].b = rNd.a
-                    g.nodes[id].c = i32(ck)
-                    g.nodes[id].aux = 0
-                } else if lNd.op == L2_BOX_F64 && rNd.op == L2_BOX_F64 {
-                    g.nodes[id].op = L2_CMP_F64
-                    g.nodes[id].flags = NF_PURE
-                    g.nodes[id].a = lNd.a
-                    g.nodes[id].b = rNd.a
-                    g.nodes[id].c = i32(ck)
-                    g.nodes[id].aux = 0
-                }
-            }
-        }
-        if bnLen >= 1 {
-            let termId = bns[bnLen - 1]
-            let tNd = g.nodes[termId]
-            if tNd.op == L2_BRANCH && tNd.a >= i32(0) {
-                // Fold `L2_BRANCH(L2_NOT_BOOL(x), T, F)` -> `L2_BRANCH(x, F, T)` (also unlocks CMP fusion on `!(a < b)`!)
-                var condId = int(tNd.a)
-                var tBlk = int(tNd.b); var fBlk = int(tNd.c)
-                var flipped = false
-                for _nf in 0..4 {
-                    if condId < 0 || condId >= len(g.nodes) { break }
-                    let nNd = g.nodes[condId]
-                    if nNd.op != L2_NOT_BOOL || (nNd.flags & NF_DEAD) != u16(0) || nNd.a < i32(0) || g.nodes[int(nNd.a)].rep != REP_BOOL { break }
-                    condId = int(nNd.a)
-                    let tmpB = tBlk; tBlk = fBlk; fBlk = tmpB
-                    flipped = true
-                }
-                if flipped {
-                    g.nodes[termId].a = i32(condId)
-                    g.nodes[termId].b = i32(tBlk)
-                    g.nodes[termId].c = i32(fBlk)
-                    g.blocks[b].succ0 = tBlk
-                    g.blocks[b].succ1 = fBlk
-                }
-                if bnLen >= 2 && tBlk < 4096 && fBlk < 4096 && condId >= 0 && condId < len(g.nodes) {
-                    let cNd = g.nodes[condId]
-                    if (cNd.op == L2_CMP_I32 || cNd.op == L2_CMP_F64) && (cNd.flags & NF_DEAD) == u16(0) {
-                        var inBlk = false
-                        for ni in 0..(bnLen - 1) { if bns[ni] == condId { inBlk = true; break } }
-                        if inBlk {
-                            let pack = i32((int(cNd.c) << 24) | (tBlk << 12) | fBlk)
-                            g.nodes[termId].op = if cNd.op == L2_CMP_I32 { L2_BRANCH_CMP_I32 } else { L2_BRANCH_CMP_F64 }
-                            g.nodes[termId].a = cNd.a
-                            g.nodes[termId].b = cNd.b
-                            g.nodes[termId].c = pack
-                        }
-                    }
-                }
-            }
-        }
-    }
+    // 2d. Unbox `L2_CMP_VAL_EQ(BOX_I32/F64, BOX_I32/F64)` & fuse `L2_BRANCH(NOT_BOOL/CMP)`!
+    fuseCmpAndBranch(vm, g)
 
     // 3. LICM (Loop-Invariant Code Motion) — INNER LOOPS FIRST -> OUTER LOOPS SECOND
     //    so nested loops hoist all the way to the outermost preheader!
@@ -14850,6 +14842,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
         }
         // Wave 88: Consecutive Identical-Condition Diamond Fusion (`D1 -> {T1,F1} -> M1 -> (empty*) -> D2 -> {T2,F2} -> M2`):
         //          Collapses back-to-back `this.input()` + `this.output()` diamonds in DeltaBlue (`fn#93` B28..B36, B45..B54)!
+        if nb >= 8 {
         for d1 in 0..nb {
             let d1Ns = &g.blocks[d1].nodes
             if len(d1Ns) == 0 || len(g.blocks[d1].extraSuccs) > 0 { continue }
@@ -14987,6 +14980,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                 g.blocks[armB].phis = []; g.blocks[armB].nodes = []; g.blocks[armB].preds = []; g.blocks[armB].succ0 = -1; g.blocks[armB].succ1 = -1; idom[armB] = -1
             }
             anyBranchFolded = true; anyThreaded = true
+        }
         }
         if anyThreaded { idom = computeIdom(g) }
         if anyBranchFolded {
@@ -15787,6 +15781,10 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
             chHdr -= 1
         }
     }
+
+    // Wave 90: Re-run `fuseCmpAndBranch` after TypedArray specialization & Pass 3z so newly-boxed
+    //          `L2_CMP_VAL_EQ(BOX_I32, BOX_I32)` (e.g. Mandreel sortMinDown/sortMaxDown B14) unboxes & fuses!
+    if (optMask3z & OPM_TA_ELEM) != u32(0) { fuseCmpAndBranch(vm, g) }
 
     // 4a3. Known-TAG_OBJ / Canonical-Constant Strict `L2_CMP_VAL_EQ` Bitwise Fast Path:
     //      If either operand of strict `===` / `!==` is dominated by `L2_CHECK_OBJ` (or is a known object allocation
@@ -16589,7 +16587,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
         }
     }
     // Wave 89: Interval-Proven Zero-Overflow I32 Arithmetic (kills `jo deopt` on Crypto am3 MUL/ADD & bitops!).
-    if hasRangeCand {
+    if hasRangeCand && (hasBitOp4e || (optMask3z & OPM_TA_ELEM) != u32(0)) {
         for i in 0..tNn {
             let nd = g.nodes[i]; let op = nd.op
             if (nd.flags & (NF_DEAD | NF_TRUNC_I32)) != u16(0) || (nd.flags & NF_DEOPT) == u16(0) { continue }
@@ -16885,6 +16883,19 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
     //      hoist `max(immOff)` onto the leader's guard (`imm64[48..63]` for LD, `imm64[56..63]` for ST_I32)
     //      and mark dominated accesses `NF_NO_BOUNDS` (and `~NF_DEOPT` when `taK != 6` or truncated)!
     if allowArrHoist || allowTaSpec {
+        var taConstCnt = 0
+        for i in 0..len(g.nodes) {
+            let nd = g.nodes[i]; let op = nd.op
+            if (nd.flags & (NF_DEAD | NF_NO_BOUNDS | NF_IDX_MINUS1)) != u16(0) { continue }
+            let isLd = op == L2_LD_TA_ELEM_I32 || op == L2_LD_TA_ELEM_F64
+            let isSt = op == L2_ST_TA_ELEM_I32 || op == L2_ST_TA_ELEM_F64
+            if !isLd && !isSt { continue }
+            let lenId = if isLd { int(nd.a) } else { int(nd.imm64 & u64(0xFFFFFFFF)) }
+            if lenId >= 0 && lenId < len(g.nodes) && g.nodes[lenId].op == L2_CONST_I32 {
+                taConstCnt += 1; if taConstCnt >= 2 { break }
+            }
+        }
+        if taConstCnt >= 2 {
         var bSp4f = array(nb, false)
         for b in 0..nb {
             let ns = &g.blocks[b].nodes
@@ -16972,6 +16983,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                 if noDeopt { g.nodes[id].flags = g.nodes[id].flags & (~NF_DEOPT) }
             }
             pCLen[b] = cLen; pCIdx[b] = cIdx; pCLead[b] = cLead; pCMaxOff[b] = cMaxOff; pCLeadBlk[b] = cLeadBlk
+        }
         }
     }
     }
