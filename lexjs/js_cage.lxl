@@ -108,6 +108,8 @@ pub const CAGE_SB_LEN_OFF: u32           = 0x00010084
 pub const CAGE_SB_CAP_OFF: u32           = 0x00010088
 pub const CAGE_SB_PTR_OFF: u32           = 0x00010090
 pub const CAGE_SB_VAL_OFF: u32           = 0x00010098
+pub const CAGE_F64_SIGN_BIT_OFF: u32     = 0x000100A0 // 16B aligned [SIGN_BIT, SIGN_BIT] for vxorpd
+pub const CAGE_F64_ABS_MASK_OFF: u32     = 0x000100B0 // 16B aligned [MASK_63, MASK_63] for vandpd
 const IMMIX_HOLE_RING_CAP: int           = 256
 const IMMIX_HOLE_RING_SCRATCH_OFF: int   = 2048 // gcScratch[2048..4095] (u32 idx 512..1023)
 pub const JIT_ROPE_CAP: int              = 4096
@@ -663,6 +665,10 @@ pub fn newHeap(): Heap {
     pokeU64(jrp, 2, js_val.intBitsToU64(hInfoAddr))
     pokeU64(jrp, 3, js_val.intBitsToU64(sInfoAddr))
     pokeU64(jrp, 4, js_val.intBitsToU64(hfAddr))
+    pokeU64(jrp, 5, js_val.intBitsToU64(hFlagsAddr))
+    cPokeI32(jrp, 12, 0)
+    cPokeI32(jrp, 13, 0)
+    pokeU64(jrp, 7, js_val.intBitsToU64(sdAddr))
     pokeU64(cage, int(CAGE_ROPE_POOL_OFF >> 3), js_val.intBitsToU64(jrpAddr))
     cPokeI32(cage, int(CAGE_SB_ID_OFF >> 2), -1)
     pokeU64(cage, int(CAGE_SB_VAL_OFF >> 3), u64(0))
@@ -923,6 +929,10 @@ pub fn newHeap(): Heap {
     h.writeU32(CAGE_IMMIX_RING_TAIL_OFF, u32(0))
     h.writeU64(CAGE_IMMIX_RING_PTR_OFF, js_val.intBitsToU64(h.gcScratchAddr + IMMIX_HOLE_RING_SCRATCH_OFF))
     h.writeU64(CAGE_IMMIX_REFILL_FN_OFF, js_val.intBitsToU64(h.gcX64.fastRefillAddr))
+    h.writeU64(CAGE_F64_SIGN_BIT_OFF, js_val.SIGN_BIT)
+    h.writeU64(CAGE_F64_SIGN_BIT_OFF + u32(8), js_val.SIGN_BIT)
+    h.writeU64(CAGE_F64_ABS_MASK_OFF, js_val.MASK_63)
+    h.writeU64(CAGE_F64_ABS_MASK_OFF + u32(8), js_val.MASK_63)
     let _ok = h.immixRefillHole(64)
     h.syncCageNurseryToMem()
     // Symbol 0 is never a property name. The inline property caches key on
@@ -2109,7 +2119,10 @@ pub fn (h: mut &Heap) flushJitRopes(refill: bool) {
     let cap = cPeekI32(h.jitRopePool, 1)
     let flIdx = cPeekI32(h.jitRopePool, 3)
     let wantMark = if h.gcPhase == GC_MARK { 1 } else { 0 }
-    if flIdx == cnt && (if refill { cap - cnt >= 64 } else { cap == 0 }) {
+    let needFlatSlab = refill && h.gcPhase == GC_IDLE && !isNull(h.strDataArena) &&
+                       (cPeekI32(h.jitRopePool, 13) - cPeekI32(h.jitRopePool, 12)) < 4096 &&
+                       ((h.strDataTop + 7) & (~7)) + 262144 <= LAZY_STR_DATA_LIMIT
+    if flIdx == cnt && !needFlatSlab && (if refill { cap - cnt >= 64 } else { cap == 0 }) {
         cPokeI32(h.jitRopePool, 2, wantMark)
         return
     }
@@ -2217,6 +2230,15 @@ pub fn (h: mut &Heap) flushJitRopes(refill: bool) {
         cPokeI32(h.jitRopePool, 3, 0)
     }
     cPokeI32(h.jitRopePool, 2, wantMark)
+    if needFlatSlab {
+        let slab = (h.strDataTop + 7) & (~7)
+        if slab + 262144 <= LAZY_STR_DATA_LIMIT {
+            h.strDataTop = slab + 262144
+            h.strTailId = -1
+            cPokeI32(h.jitRopePool, 12, slab)
+            cPokeI32(h.jitRopePool, 13, slab + 262144)
+        }
+    }
 }
 
 pub fn (h: &Heap) getHstrSym(id: u32): u32 {
@@ -2417,6 +2439,10 @@ pub fn (h: mut &Heap) resetLazyStrDataArena() {
     }
     h.strDataTop = 0
     h.strTailId = -1
+    if !isNull(h.jitRopePool) {
+        cPokeI32(h.jitRopePool, 12, 0)
+        cPokeI32(h.jitRopePool, 13, 0)
+    }
 }
 
 pub fn (h: mut &Heap) tryAllocAsciiArenaBase(maxLen: int): int {
@@ -2926,7 +2952,16 @@ const LAZY_STR_DATA_LIMIT: int = 28 * 1024 * 1024
 
 pub fn (h: mut &Heap) ensureFlatText(id: int) {
     if id < 0 || id >= len(h.heapStrs) { return }
-    let fl = h.heapStrs[id].flags
+    var fl = h.heapStrs[id].flags
+    if (fl & (HSTR_ALIVE | HSTR_ROPE | HSTR_FLAT_CACHED)) != (HSTR_ALIVE | HSTR_FLAT_CACHED) && id < HSTR_INFO_SLOTS && !isNull(h.hstrFlags) {
+        let mfl = byte(cPeekByte(h.hstrFlags, id))
+        if (mfl & (HSTR_ALIVE | HSTR_ROPE | HSTR_FLAT_CACHED)) == (HSTR_ALIVE | HSTR_FLAT_CACHED) {
+            fl = mfl
+            h.heapStrs[id].flags = mfl
+            h.heapStrs[id].byteLen = u32(cPeekI32(h.hstrInfo, id) & 0x3FFFFFFF)
+            if len(h.heapStrs[id].text) != 0 { h.heapStrs[id].text = "" }
+        }
+    }
     if (fl & HSTR_FLAT_CACHED) == byte(0) || len(h.heapStrs[id].text) > 0 || h.heapStrs[id].byteLen == u32(0) { return }
     if id >= HSTR_FLAT_HALF || isNull(h.hstrFlat) || isNull(h.strDataArena) { return }
     let fSlot = id + HSTR_FLAT_HALF
@@ -2953,7 +2988,16 @@ pub fn (h: mut &Heap) ensureFlatText(id: int) {
 
 fn (h: mut &Heap) materializeAllFlatTexts() {
     for ci in 0..len(h.heapStrs) {
-        let fl = h.heapStrs[ci].flags
+        var fl = h.heapStrs[ci].flags
+        if (fl & (HSTR_ALIVE | HSTR_ROPE | HSTR_FLAT_CACHED)) != (HSTR_ALIVE | HSTR_FLAT_CACHED) && ci < HSTR_INFO_SLOTS && !isNull(h.hstrFlags) {
+            let mfl = byte(cPeekByte(h.hstrFlags, ci))
+            if (mfl & (HSTR_ALIVE | HSTR_ROPE | HSTR_FLAT_CACHED)) == (HSTR_ALIVE | HSTR_FLAT_CACHED) {
+                h.heapStrs[ci].flags = mfl
+                h.heapStrs[ci].byteLen = u32(cPeekI32(h.hstrInfo, ci) & 0x3FFFFFFF)
+                if len(h.heapStrs[ci].text) != 0 { h.heapStrs[ci].text = "" }
+                fl = mfl
+            }
+        }
         if (fl & (HSTR_ALIVE | HSTR_FLAT_CACHED)) == (HSTR_ALIVE | HSTR_FLAT_CACHED) && len(h.heapStrs[ci].text) == 0 && h.heapStrs[ci].byteLen > u32(0) {
             h.ensureFlatText(ci)
         }
@@ -3003,8 +3047,20 @@ pub fn (h: mut &Heap) flattenStr(v: js_val.JsVal) {
     }
     let hasMeta = rootId < HSTR_INFO_SLOTS && !isNull(h.hstrFlags)
     let rFl = if hasMeta { byte(cPeekByte(h.hstrFlags, rootId)) } else { h.heapStrs[rootId].flags }
-    if (rFl & HSTR_ROPE) == byte(0) { return }
     let totalLen = if hasMeta { cPeekI32(h.hstrInfo, rootId) & 0x3FFFFFFF } else { int(h.heapStrs[rootId].byteLen) }
+    if (rFl & HSTR_ROPE) == byte(0) {
+        let syncMask = HSTR_ALIVE | HSTR_ROPE | HSTR_FLAT_CACHED | HSTR_SLICE
+        if hasMeta && (rFl & HSTR_ALIVE) != byte(0) && (h.heapStrs[rootId].flags & syncMask) != (rFl & syncMask) {
+            h.heapStrs[rootId].flags = rFl
+            h.heapStrs[rootId].byteLen = u32(totalLen)
+            h.heapStrs[rootId].hash = u32(0)
+            h.heapStrs[rootId].extCap = u32(0)
+            if len(h.heapStrs[rootId].text) != 0 { h.heapStrs[rootId].text = "" }
+            h.heapStrs[rootId].left = js_val.JS_UNDEF
+            h.heapStrs[rootId].right = js_val.JS_UNDEF
+        }
+        return
+    }
     if (rFl & HSTR_SLICE) != byte(0) {
         let pVal = if hasMeta { peekU64(h.hstrLinks, rootId * 2) } else { h.heapStrs[rootId].left }
         let off = int(js_val.asInt(if hasMeta { peekU64(h.hstrLinks, rootId * 2 + 1) } else { h.heapStrs[rootId].right }))
@@ -3166,7 +3222,7 @@ pub fn (h: mut &Heap) flattenStr(v: js_val.JsVal) {
                         cur = rVal
                         continue
                     } else {
-                        let sn = int(h.heapStrs[id].byteLen)
+                        let sn = if fast { cPeekI32(h.hstrInfo, id) & 0x3FFFFFFF } else { int(h.heapStrs[id].byteLen) }
                         w -= sn
                         let _ok = h.writeFlatLeafToArena(cur, w, sn)
                     }
@@ -3258,6 +3314,7 @@ pub fn (h: mut &Heap) flattenStr(v: js_val.JsVal) {
                     cur = rVal
                     continue
                 } else {
+                    if fast && (fl & HSTR_FLAT_CACHED) != byte(0) && (len(h.heapStrs[id].text) == 0 || (h.heapStrs[id].flags & HSTR_ROPE) != byte(0)) { h.ensureFlatText(id) }
                     let s = &h.heapStrs[id].text
                     let sn = len(s)
                     w -= sn
@@ -5487,7 +5544,7 @@ fn (h: mut &Heap) stepMajorSweepStrImpl(budget: int, doFlush: bool) {
             var tk = nTexts - 1
             while tk >= 0 {
                 let id = cPeekI32(h.gcStrMarkBuf, halfCap + tk) & 0x7FFFFFFF
-                let fl = h.heapStrs[id].flags
+                let fl = h.heapStrs[id].flags | byte(cPeekByte(h.hstrFlags, id))
                 h.heapStrs[id].flags = byte(0)
                 h.heapStrs[id].byteLen = u32(0)
                 h.heapStrs[id].hash = u32(0)

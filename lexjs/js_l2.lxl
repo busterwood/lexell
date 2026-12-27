@@ -6790,6 +6790,19 @@ fn lowerFnBlocks(
             }
         }
 
+        // Cold `throw` block sinking: skip lowering blocks that unconditionally end in OP_THROW
+        // and emit a single L2_DEOPT_UNCOND at block entry so hot I-cache & regalloc stay clean.
+        if localOrig > 0 && !lc.g.blocks[bIdx].isLoopHeader && bEnd > bStart &&
+           js_bc.opOf(f.code[bEnd - 1]) == js_bc.OP_THROW {
+            let snap = captureSnap(mut &lc, bStart, &env, acc)
+            let _d = lc.g.addNode(bIdx, L2_DEOPT_UNCOND, REP_NONE, NF_DEOPT | NF_SIDE_EFF, 0, 0, 0, snap, u64(0))
+            lc.g.blocks[bIdx].succ0 = -1; lc.g.blocks[bIdx].succ1 = -1; lc.g.blocks[bIdx].extraSuccs = []
+            lc.blkVisited[bIdx] = true
+            lc.blkEnvOut[bIdx] = env
+            lc.blkAccOut[bIdx] = acc
+            continue
+        }
+
         // Lower instructions in [bStart .. bEnd)
         var terminated = false
         var hadWriteInBlk = false
@@ -11351,6 +11364,209 @@ fn tbaaPolyValid(g: &L2Graph, polyIdx: int): bool {
     return true
 }
 
+fn fnCloSafeToHoist(vm: &js_vm.Vm, fnId: int, forbidDepth0: bool): bool {
+    if fnId < 0 || fnId >= len(vm.functions) { return false }
+    let f = &vm.functions[fnId]
+    var pc = 0
+    while pc < len(f.code) {
+        let d = js_bc.decodeInst(&f.code, pc)
+        if d.op == js_bc.OP_EVAL { return false }
+        if d.op == js_bc.OP_INTRINSIC && d.b == js_bc.INTR_LD_CALLEE {
+            var deadSelf = false
+            if d.nextPc < len(f.code) {
+                let d2 = js_bc.decodeInst(&f.code, d.nextPc)
+                if d2.op == js_bc.OP_STAR {
+                    let selfR = d2.a
+                    var used = false
+                    var q = d2.nextPc
+                    while q < len(f.code) {
+                        let dq = js_bc.decodeInst(&f.code, q)
+                        if dq.op == js_bc.OP_NOP || dq.op == js_bc.OP_JMP || dq.op == js_bc.OP_JMP_TRUE || dq.op == js_bc.OP_JMP_FALSE ||
+                           dq.op == js_bc.OP_JMP_EQ_SMI || dq.op == js_bc.OP_LDA_CONST || dq.op == js_bc.OP_LDA_SMI ||
+                           dq.op == js_bc.OP_LDA_SPEC || dq.op == js_bc.OP_LD_GLOBAL_IC || dq.op == js_bc.OP_ST_GLOBAL_IC ||
+                           dq.op == js_bc.OP_RET || dq.op == js_bc.OP_THROW {
+                            q = dq.nextPc; continue
+                        }
+                        if dq.op == js_bc.OP_LD_UPVAL || dq.op == js_bc.OP_ST_UPVAL {
+                            if dq.a == selfR { used = true; break }
+                        } else if dq.op == js_bc.OP_LD_PROP_IC || dq.op == js_bc.OP_ST_PROP_IC || dq.op == js_bc.OP_LD_PROP_ADD ||
+                                  dq.op == js_bc.OP_LD_CALLEE_ENV || dq.op == js_bc.OP_LDAR || dq.op == js_bc.OP_STAR {
+                            if dq.a == selfR { used = true; break }
+                        } else if dq.op == js_bc.OP_CALL || dq.op == js_bc.OP_NEW_CALL {
+                            if selfR >= dq.a - 3 && selfR <= dq.a + dq.b + 1 { used = true; break }
+                        } else if dq.op == js_bc.OP_CALL_DIRECT || dq.op == js_bc.OP_CALL_METH_IC {
+                            if selfR >= dq.a - 3 && selfR <= dq.a + 8 { used = true; break }
+                        } else if dq.op == js_bc.OP_INTRINSIC {
+                            if selfR >= dq.a && selfR < dq.a + dq.c { used = true; break }
+                        } else if dq.op == js_bc.OP_JMP_LT_R || dq.op == js_bc.OP_JMP_LE_R || dq.op == js_bc.OP_JMP_GT_R ||
+                                  dq.op == js_bc.OP_JMP_GE_R || dq.op == js_bc.OP_JMP_EQ_R || dq.op == js_bc.OP_JMP_NE_R ||
+                                  dq.op == js_bc.OP_LD_ELEM || dq.op == js_bc.OP_ST_ELEM {
+                            if dq.a == selfR || (dq.op == js_bc.OP_ST_ELEM && dq.b == selfR) { used = true; break }
+                        } else if dq.a == selfR || dq.b == selfR || dq.c == selfR {
+                            used = true; break
+                        }
+                        q = dq.nextPc
+                    }
+                    if !used { deadSelf = true; pc = d2.nextPc; continue }
+                }
+            }
+            if !deadSelf { return false }
+        }
+        if forbidDepth0 {
+            if (d.op == js_bc.OP_LD_UPVAL || d.op == js_bc.OP_ST_UPVAL) && d.b == 0 { return false }
+            if d.op == js_bc.OP_MAKE_CLOSURE { return false }
+        }
+        pc = d.nextPc
+    }
+    return true
+}
+
+fn closureOnlyCalled(g: &L2Graph, clId: int): bool {
+    let nn = len(g.nodes)
+    for ni in 0..nn {
+        let nd = g.nodes[ni]
+        let op = nd.op
+        if op == L2_NOP || (nd.flags & NF_DEAD) != u16(0) { continue }
+        if op == L2_CHECK_CLOSURE_FN { continue }
+        if op == L2_PHI {
+            let st = int(nd.a); let cnt = int(nd.b)
+            for k in 0..cnt { if int(g.phiArgs[st + k]) == clId { return false } }
+            continue
+        }
+        if op == L2_CALL_CLOSURE {
+            let st = int(nd.a); let cnt = int(nd.b) + 2
+            for k in 1..cnt { if int(g.callArgs[st + k]) == clId { return false } }
+            continue
+        }
+        if isCallArgsOp(op) {
+            let cs = callArgStart(nd)
+            let cc = callArgCount(nd)
+            for k in 0..cc { if int(g.callArgs[cs + k]) == clId { return false } }
+            continue
+        }
+        let inp = opInputs(op)
+        if (inp & IN_A) != byte(0) && int(nd.a) == clId { return false }
+        if (inp & IN_B) != byte(0) && int(nd.b) == clId { return false }
+        if (inp & IN_C) != byte(0) && int(nd.c) == clId { return false }
+    }
+    return true
+}
+
+fn tryFoldEmptyEnvPhi(vm: &js_vm.Vm, g: mut &L2Graph, hdr: int, preHdr: int, defInLoop: mut &[]bool): bool {
+    if len(g.blocks[hdr].phis) == 0 { return false }
+    var anyEnv = false
+    for pi in 0..len(g.blocks[hdr].phis) {
+        let ep = g.blocks[hdr].phis[pi]
+        let pnd = g.nodes[ep]
+        if pnd.op != L2_PHI || (pnd.flags & NF_DEAD) != u16(0) { continue }
+        for k in 0..int(pnd.b) {
+            let a = int(g.phiArgs[int(pnd.a) + k])
+            if a >= 0 && a < len(g.nodes) && g.nodes[a].op == L2_NEW_ENV { anyEnv = true; break }
+        }
+        if anyEnv { break }
+    }
+    if !anyEnv { return false }
+    var prePredIdx = -1
+    for pi in 0..len(g.blocks[hdr].preds) {
+        if g.blocks[hdr].preds[pi] == preHdr { prePredIdx = pi; break }
+    }
+    if prePredIdx < 0 { return false }
+    var changed = false
+    var envRepl = array(len(g.nodes), i32(-1))
+    var keptPhis: []int = []
+    for pi in 0..len(g.blocks[hdr].phis) {
+        let ep = g.blocks[hdr].phis[pi]
+        let pnd = g.nodes[ep]
+        let pCnt = int(pnd.b)
+        if pnd.op != L2_PHI || (pnd.flags & NF_DEAD) != u16(0) || pCnt < 2 || prePredIdx >= pCnt {
+            append(mut &keptPhis, ep); continue
+        }
+        let pSt = int(pnd.a)
+        let preArg = int(g.phiArgs[pSt + prePredIdx])
+        if preArg < 0 || preArg >= len(defInLoop) || defInLoop[preArg] || g.nodes[preArg].op != L2_NEW_ENV {
+            append(mut &keptPhis, ep); continue
+        }
+        let nSlots = g.nodes[preArg].a; let par = g.nodes[preArg].b
+        if par >= i32(0) && (int(par) >= len(defInLoop) || defInLoop[int(par)]) {
+            append(mut &keptPhis, ep); continue
+        }
+        var ok = true
+        var latchIds: []int = []
+        for k in 0..pCnt {
+            if k == prePredIdx { continue }
+            let la = int(g.phiArgs[pSt + k])
+            if la < 0 || la >= len(defInLoop) || !defInLoop[la] || g.nodes[la].op != L2_NEW_ENV ||
+               g.nodes[la].a != nSlots || g.nodes[la].b != par {
+                ok = false; break
+            }
+            append(mut &latchIds, la)
+        }
+        if !ok || len(latchIds) == 0 { append(mut &keptPhis, ep); continue }
+        for ni in 0..len(g.nodes) {
+            if ni == ep { continue }
+            let nd = g.nodes[ni]; let op = nd.op
+            if op == L2_NOP || (nd.flags & NF_DEAD) != u16(0) { continue }
+            var hits = false
+            if op == L2_MAKE_CLOSURE {
+                let cId = int(nd.c)
+                if cId == ep || cId == preArg { hits = true }
+                else { for li in 0..len(latchIds) { if cId == latchIds[li] { hits = true; break } } }
+                if hits && (!fnCloSafeToHoist(vm, int(nd.a), true) || !closureOnlyCalled(g, ni)) { ok = false; break }
+                continue
+            }
+            if op == L2_PHI {
+                let st = int(nd.a); let cnt = int(nd.b)
+                for k in 0..cnt {
+                    let v = int(g.phiArgs[st + k])
+                    if v == ep || v == preArg { ok = false; break }
+                    for li in 0..len(latchIds) { if v == latchIds[li] { ok = false; break } }
+                    if !ok { break }
+                }
+                if !ok { break }
+                continue
+            }
+            if isCallArgsOp(op) {
+                let cs = callArgStart(nd)
+                let cc = callArgCount(nd)
+                for k in 0..cc {
+                    let v = int(g.callArgs[cs + k])
+                    if v == ep || v == preArg { ok = false; break }
+                    for li in 0..len(latchIds) { if v == latchIds[li] { ok = false; break } }
+                    if !ok { break }
+                }
+                if !ok { break }
+                continue
+            }
+            let inp = opInputs(op)
+            let va = if (inp & IN_A) != byte(0) { int(nd.a) } else { -1 }
+            let vb = if (inp & IN_B) != byte(0) { int(nd.b) } else { -1 }
+            let vc = if (inp & IN_C) != byte(0) { int(nd.c) } else { -1 }
+            if va == ep || va == preArg || vb == ep || vb == preArg || vc == ep || vc == preArg { ok = false; break }
+            for li in 0..len(latchIds) {
+                let la = latchIds[li]
+                if va == la || vb == la || vc == la { ok = false; break }
+            }
+            if !ok { break }
+        }
+        if !ok { append(mut &keptPhis, ep); continue }
+        envRepl[ep] = i32(preArg)
+        g.nodes[ep].op = L2_NOP; g.nodes[ep].flags = NF_DEAD
+        defInLoop[ep] = false
+        for li in 0..len(latchIds) {
+            let la = latchIds[li]
+            envRepl[la] = i32(preArg)
+            g.nodes[la].op = L2_NOP; g.nodes[la].flags = NF_DEAD
+            defInLoop[la] = false
+        }
+        changed = true
+    }
+    if changed {
+        g.blocks[hdr].phis = keptPhis
+        replaceNodeRefs(g, &envRepl)
+    }
+    return changed
+}
+
 fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist: bool, allowPureArr: bool) {
     let nn = len(g.nodes)
     var repl = array(nn, i32(-1))
@@ -12718,6 +12934,9 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                 }
             }
         }
+        // Fold empty loop-invariant L2_NEW_ENV PHIs before building preHdrSnap (unlocks closure hoisting!)
+        let _foldedEnv = tryFoldEmptyEnvPhi(vm, g, hdr, preHdr, mut &defInLoop)
+
         // Synthesize a preheader-safe snapshot from `hdrEntrySnap` by mapping `hdr` PHIs to their `preHdr` incoming edge!
         // Unlocks hoisting `L2_CHECK_OBJ` / `L2_CHECK_SHAPE` / `L2_LD_ARR_DATA` / `L2_LD_ARR_LEN` out of loop bodies
         // even when their original in-body snapshot captured loop induction PHIs (e.g. `am3`, `NBody`, `DeltaBlue`)!
@@ -12856,6 +13075,10 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                     }
                 } else if op == L2_LD_GLOBAL {
                     canHoist = !loopMutGlobal
+                } else if op == L2_MAKE_CLOSURE {
+                    let envN = int(nd.c)
+                    canHoist = (envN < 0 || !defInLoop[envN]) && preHdrSnap >= i32(0) &&
+                               fnCloSafeToHoist(vm, int(nd.a), false) && closureOnlyCalled(g, id)
                 } else if op == L2_LD_UPVAL {
                     canHoist = !loopMutUpval && !loopSafepoint && !defInLoop[int(nd.a)]
                 } else if op == L2_CHECK_NE_PTR {
@@ -12884,7 +13107,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                         var snapOk = hbIdx == hdr && int(nd.aux) >= 0 && int(nd.aux) < len(g.snaps)
                         if snapOk && snapChainHasBool(g, int(nd.aux), &defInLoop, len(defInLoop)) { snapOk = false }
                         if !snapOk {
-                            if preHdrSnap >= i32(0) && (hbIdx == hdr || allowArrHoist) {
+                            if preHdrSnap >= i32(0) && (hbIdx == hdr || allowArrHoist || op == L2_MAKE_CLOSURE) {
                                 useSnap = preHdrSnap
                             } else {
                                 canHoist = false
@@ -18281,6 +18504,9 @@ type L2EmitCtx = record {
     deoptWords: []u32
     deoptConsts: []u64
     deoptVobjs: []js_vm.L2DeoptVobj
+    lastSpillEndPos: int
+    lastSpillNode: int
+    lastSpillReg: int
 }
 
 // Cycle-safe parallel register-to-register move using R10 as scratch cycle-breaker.
@@ -19233,6 +19459,9 @@ fn loadGprInto(g: &L2Graph, ec: mut &L2EmitCtx, nid: int, dstReg: int) {
         return
     }
     if nd.spillSlot >= i32(0) {
+        if ec.hb.pos() == ec.lastSpillEndPos && ec.lastSpillNode == nid && ec.lastSpillReg == dstReg {
+            return
+        }
         ec.hb.movLoad64(dstReg, x64_v3.RSP, ec.rspDelta + int(nd.spillSlot) * 8)
         return
     }
@@ -19272,6 +19501,9 @@ fn storeGprToNode(g: &L2Graph, ec: mut &L2EmitCtx, nid: int, srcReg: int) {
     }
     if nd.spillSlot >= i32(0) {
         ec.hb.movStore64(x64_v3.RSP, ec.rspDelta + int(nd.spillSlot) * 8, srcReg)
+        ec.lastSpillEndPos = ec.hb.pos()
+        ec.lastSpillNode = nid
+        ec.lastSpillReg = srcReg
         return
     }
     if nd.spillSlot <= i32(-10000) {
@@ -21564,10 +21796,7 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
     if op == L2_NEG_F64 {
         let xs = loadXmmOrReg(g, ec, int(nd.a), 0)
         let xd = if nd.physReg >= i32(0) { int(nd.physReg) } else { 0 }
-        if xd != xs { ec.hb.movsdRR(xd, xs) }
-        ec.hb.movImm64(x64_v3.R10, js_val.SIGN_BIT)
-        ec.hb.movqXmmR64(1, x64_v3.R10)
-        ec.hb.xorpdRR(xd, 1)
+        ec.hb.vxorpdXmmMem(xd, xs, x64_v3.R14, int(js_cage.CAGE_F64_SIGN_BIT_OFF))
         if nd.physReg < i32(0) { storeXmmToNode(g, ec, nid, xd) }
         return
     }
@@ -21587,10 +21816,7 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
     if op == L2_ABS_F64 {
         let xs = loadXmmOrReg(g, ec, int(nd.a), 0)
         let xd = if nd.physReg >= i32(0) { int(nd.physReg) } else { 0 }
-        if xd != xs { ec.hb.movsdRR(xd, xs) }
-        ec.hb.movImm64(x64_v3.R10, js_val.MASK_63)
-        ec.hb.movqXmmR64(1, x64_v3.R10)
-        ec.hb.andpdRR(xd, 1)
+        ec.hb.vandpdXmmMem(xd, xs, x64_v3.R14, int(js_cage.CAGE_F64_ABS_MASK_OFF))
         if nd.physReg < i32(0) { storeXmmToNode(g, ec, nid, xd) }
         return
     }
@@ -31081,7 +31307,8 @@ pub fn compileL2(vm: &js_vm.Vm, ctx: &L2JitCtx, fnId: int): L2CompileResult {
         nestedChainBase: ctx.nestedChainBase, nestedChains: [],
         deoptDescBase: ctx.deoptDescBase, deoptWordBase: ctx.deoptWordBase,
         deoptConstBase: ctx.deoptConstBase, deoptVobjBase: ctx.deoptVobjBase,
-        deoptDescs: [], deoptWords: [], deoptConsts: [], deoptVobjs: []
+        deoptDescs: [], deoptWords: [], deoptConsts: [], deoptVobjs: [],
+        lastSpillEndPos: -1, lastSpillNode: -1, lastSpillReg: -1
     }
 
     // 1. Dual-Entry (Entry 0: boxedEntry [RBX+k*8] -> Entry 1: regEntry {R8,RDX,RCX,R9,RAX}) + Minimal L2 Prologue
@@ -31182,6 +31409,7 @@ pub fn compileL2(vm: &js_vm.Vm, ctx: &L2JitCtx, fnId: int): L2CompileResult {
     for b in 0..nb {
         if g.blocks[b].isLoopHeader { ec.hb.align(32, 0x90) }
         blkPos[b] = ec.hb.pos()
+        ec.lastSpillEndPos = -1
         let ns = &g.blocks[b].nodes
         let nLen = len(ns)
         // Check if the final two instructions fuse `L2_TO_BOOL(REP_VAL) + L2_BRANCH` directly!
