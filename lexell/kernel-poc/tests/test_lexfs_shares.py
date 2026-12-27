@@ -9,6 +9,8 @@ behaves; team 2 has 120 threads that never stop asking.
   even    team 1 (16 threads) and team 2 read 4 KiB at random, shares 1:1: about half each
   three   the same, shares 3:1: about three quarters to team 1
   urgent  shares 9:1, team 2 urgent with an allowance of 25 %: team 2 has about that
+  locks   team 1's one thread takes and gives up an fcntl lock, opens and closes, beside team 2
+          of which a quarter use flock: team 1 does not wait behind team 2's backlog
 
 The disk is checked with e2fsck after. LEXFS_KBUILD names a build directory with
 iso_root/boot/kernel.elf and lexfsd.elf to run instead of building.
@@ -41,6 +43,7 @@ PROBE_C = r"""
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -70,18 +73,36 @@ static int done(long r, long want) {
 }
 
 // mixed: 0 reads 4 KiB at random; 1 team 1's turns of a read and a write with fsync;
-// 2 the hostile team's threads, a third each of reads, writes with fsync and a stream.
+// 2 the hostile team's threads, a third each of reads, writes with fsync and a stream;
+// 3 team 1's turns of an fcntl lock and unlock and of an open and close of the file it has
+// locked; 4 as 2, every fourth thread taking flock locks instead.
 static void *worker(void *p) {
     int i = (int)(long)p;
     unsigned seed = 100 + i;
-    int kind = mixed == 2 ? i % 3 : 0;
+    int kind = mixed == 2 ? i % 3 : mixed == 4 ? (i % 4 == 3 ? 3 : i % 3) : mixed == 3 ? 4 : 0;
+    int own = -1;
+    if (kind == 3 && (own = open("/mnt/hlog", O_RDWR)) < 0) die("own");
     size_t size = kind == 2 ? 1 << 20 : 4096;
     char *buf = malloc(size);
     if (!buf) die("buf");
     memset(buf, i, size);
     for (long n = 0; !sh->stop; n++) {
         if (mixed == 1) kind = n & 1;
-        if (kind == 0) {
+        if (mixed == 3) kind = 4 + (n & 1);
+        if (kind == 3) {
+            while (!done(flock(own, LOCK_SH), 0)) {}
+            while (!done(flock(own, LOCK_UN), 0)) {}
+        } else if (kind == 4) {
+            struct flock l = {.l_type = F_WRLCK, .l_whence = SEEK_SET, .l_len = 1};
+            while (!done(fcntl(log_fd, F_SETLKW, &l), 0)) {}
+            l.l_type = F_UNLCK;
+            while (!done(fcntl(log_fd, F_SETLKW, &l), 0)) {}
+        } else if (kind == 5) {
+            int fd;
+            while ((fd = open("/mnt/log", O_RDWR)) < 0 && errno == EAGAIN) {}
+            if (fd < 0) die("open log");
+            while (!done(close(fd), 0)) {}
+        } else if (kind == 0) {
             off_t off = (off_t)(rand_r(&seed) % (DATA_MB * 256)) * 4096;
             while (!done(pread(data_fd, buf, 4096, off), 4096)) {}
         } else if (kind == 1) {
@@ -190,6 +211,8 @@ int main(void) {
     phase("three", 16, 0, 0, 0);
     shares(900, 100, 25);
     phase("urgent", 16, 0, 0, 1);
+    shares(100, 100, 25);
+    phase("locks", 1, 3, 4, 0);
 
     kill(server, SIGTERM);       // it writes out what it holds and unmounts
     int st = 0;
@@ -252,6 +275,9 @@ def main() -> int:
         print(f"  team 1's part of the calls: {part}")
         if got["few"][0] < 100:
             wrong.append(f"few: team 1 made {got['few'][0]} calls in 3 s")
+        # Behind team 2's backlog they would take a tenth of a second each.
+        if got["locks"][0] < 120:
+            wrong.append(f"locks: team 1 made {got['locks'][0]} calls in 3 s")
         for name, low, high in (("even", 38, 62), ("three", 63, 87), ("urgent", 62, 85)):
             if not low <= part[name] <= high:
                 wrong.append(f"{name}: team 1 had {part[name]} % of the calls, wanted {low} to {high}")

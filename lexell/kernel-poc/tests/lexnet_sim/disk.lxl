@@ -23,6 +23,7 @@ type Sim = value record {
     pm: arch.PhysMapper
     seq: u64                      // requests made
     last: [8]u64                  // by team and class: the last one served
+    lastOrdered: u64              // the last lock request or close served
     served: [2]u64                // by team, of 1 and 2
     spent: [2]u64                 // server time by team, us
     cost: [2]u64                  // what a request of team 1 and 2 takes, us
@@ -35,7 +36,7 @@ fn pages(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, n: int): u64 {
 
 fn blank(w: &world.World): Sim {
     return Sim{
-        core: w.base + world.APP_BUF_OFF, chan: 0, shm: 0, pm: world.pmOf(w, 0), seq: 0, last: [0; 8],
+        core: w.base + world.APP_BUF_OFF, chan: 0, shm: 0, pm: world.pmOf(w, 0), seq: 0, last: [0; 8], lastOrdered: 0,
         served: [0; 2], spent: [0; 2], cost: [100; 2], think: [0; 2]
     }
 }
@@ -52,6 +53,7 @@ fn setup(w: mut &world.World, s: mut &Sim) {
     core.serviceCtxPhys = pages(core, s.pm, 16)
     core.tcbCap = 256
     core.tscPerMs = TICKS_PER_US * 1000
+    setTime(w, s, 5_000_000)              // 0 says never
     core.lexfs.chanPagesPhys = pages(core, s.pm, lexfs.LEXFS_CHAN_STATE_PAGES)
     for i in 0..7 { core.lexfs.shmPhys[i] = pages(core, s.pm, 1) }
     core.lexfs.mounted = byte(1)
@@ -114,6 +116,8 @@ fn read(w: mut &world.World, s: mut &Sim, t: int) { ask(w, s, t, lexfs.REQ_READ,
 
 fn setTime(w: &world.World, s: &Sim, us: u64) {
     arch.virtSliceMut[world.Ctl](w.base, 1)[0].tsc = us * TICKS_PER_US
+    // What the kernel reads is the time it was entered, which trap.S stores.
+    arch.virtSliceMut[tcb.CoreLocal](s.core, 1)[0].lastTsc = us * TICKS_PER_US
 }
 
 fn timeUs(w: &world.World): u64 { return arch.virtSliceMut[world.Ctl](w.base, 1)[0].tsc / TICKS_PER_US }
@@ -130,12 +134,15 @@ fn serve(w: mut &world.World, s: mut &Sim): int {
     let team = teamOf(s, t)
     let seq = cs[0].slots[c].offset
     let cls = int((cs[0].share.slotTag[c] >> lexfs.TAG_CLS_SHIFT) & 3)
-    // One team's requests of one class are served in the order they were made. (A lock
-    // request may wait for another team's close; diskLocks looks at those.)
+    // One team's requests of one class are served in the order they were made; lock
+    // requests and closes in the order they were made, whoever made them.
     let key = team * 4 + cls
     if (cs[0].share.slotTag[c] & lexfs.TAG_ORDERED) == 0 {
         if seq < s.last[key] { w.fail("requests of one team and class changed places") }
         s.last[key] = seq
+    } else {
+        if seq < s.lastOrdered { w.fail("lock requests changed places") }
+        s.lastOrdered = seq
     }
 
     let core = mut &arch.virtSliceMut[tcb.CoreLocal](s.core, 1)[0]
@@ -331,6 +338,7 @@ pub fn diskUnwritten(w: mut &world.World) {
     for i in 0..64 {
         if a.teams[i].used && a.teams[i].id == u16(2) { a.teams[i].unwritten = 3 << 20 }
     }
+    a.dirty = true
     var before: [2]u64 = [0; 2]
     for i in 0..64 {
         if a.teams[i].used { before[int(a.teams[i].id) - 1] = a.teams[i].vt }
@@ -385,7 +393,8 @@ pub fn diskUnwritten(w: mut &world.World) {
 }
 
 // A lock a close releases is not asked of the server after one asked for later, however
-// much less the later one's team has had: with the places not full, and with them full.
+// much less the later one's team has had; and neither waits behind the backlog of reads:
+// with the places not full, and with them full.
 pub fn diskLocks(w: mut &world.World) {
     for backlog in 0..2 {
         var s = blank(w)
@@ -400,6 +409,7 @@ pub fn diskLocks(w: mut &world.World) {
         ask(w, mut &s, 150, lexfs.REQ_CLOSE_INODE, lexfs.OP_CLOSE_INODE, 0)
         ask(w, mut &s, 151, lexfs.REQ_FLOCK, lexfs.OP_FLOCK, 0)
         var released = false
+        var reads = 0
         for _ in 0..400 {
             let t = serve(w, mut &s)
             if t < 0 || w.failed { break }
@@ -408,8 +418,82 @@ pub fn diskLocks(w: mut &world.World) {
                 if !released { w.fail("a lock request passed the close that was asked before it") }
                 break
             }
-            if t != 150 { read(w, mut &s, t) }
+            if t != 150 {
+                reads += 1
+                read(w, mut &s, t)
+            }
         }
         if !released { w.fail("the close was not served") }
+        // Those the server had been given while it served one team alone.
+        if reads > 34 { w.fail("a close and a lock request waited behind reads") }
+    }
+}
+
+// Many lock requests of one team, more than the ring holds, and reads beside them: they stay
+// in the order they came, another team's comes after them soon, and the reads go on.
+pub fn diskFlood(w: mut &world.World) {
+    var s = blank(w)
+    setup(w, mut &s)
+    shares(&s, u16(100), u16(100), u16(25))
+    for t in 0..150 { task(&s, t, u16(2), wlm.QOS_INTERACTIVE) }
+    for t in 150..153 { task(&s, t, u16(1), wlm.QOS_INTERACTIVE) }
+    read(w, mut &s, 152)
+    for t in 0..40 { read(w, mut &s, t) }
+    for t in 40..150 { ask(w, mut &s, t, lexfs.REQ_FLOCK, lexfs.OP_FLOCK, 0) }
+    let core = mut &arch.virtSliceMut[tcb.CoreLocal](s.core, 1)[0]
+    if int(core.lexfs.waitCount) <= lexfs.LEXFS_CHAN_WAITERS { w.fail("the case did not fill the places") }
+    ask(w, mut &s, 151, lexfs.REQ_FCNTL_LK, lexfs.OP_FCNTL_LK, 0)
+    read(w, mut &s, 150)
+    var before = 0            // answers until team 1's lock request
+    var mine = -1             // ... and until its read
+    for k in 0..600 {
+        let t = serve(w, mut &s)
+        if t < 0 || w.failed { break }
+        if t == 150 && mine < 0 { mine = k }
+        if t == 151 {
+            before = k
+            continue
+        }
+        if t >= 40 && t < 150 { ask(w, mut &s, t, lexfs.REQ_FLOCK, lexfs.OP_FLOCK, 0) }
+        else { read(w, mut &s, t) }
+    }
+    // The 110 ahead of it, and one read for every few of them.
+    if before < 110 || before > 160 { w.fail("a lock request waited for turns behind another team's") }
+    // Behind what the server already had.
+    if mine < 0 || mine > 60 { w.fail("a read waited behind the lock requests") }
+}
+
+// A team that asks seldom. Once it has been there, another that has the server alone is
+// still given all its short requests at once, but no more than LONE_BYTES of long ones
+// ahead: what comes does not wait behind more.
+pub fn diskAlone(w: mut &world.World) {
+    var s = blank(w)
+    setup(w, mut &s)
+    shares(&s, u16(100), u16(100), u16(25))
+    for t in 0..60 { task(&s, t, u16(2), wlm.QOS_INTERACTIVE) }
+    task(&s, 60, u16(1), wlm.QOS_INTERACTIVE)
+    read(w, mut &s, 0)
+    read(w, mut &s, 60)
+    while serve(w, mut &s) >= 0 {}
+    let ctrl = s.pm.sliceMut[lexfs.LexFsChanCtrl](s.shm + 640, 1)
+    for long in 0..2 {
+        setTime(w, &s, timeUs(w) + 5_000_000)         // it has been gone for a long while
+        let length: u64 = if long == 0 { 4096 } else { 1_048_576 }
+        for t in 0..60 { ask(w, mut &s, t, lexfs.REQ_READ, lexfs.OP_READ, length) }
+        let given = int(ctrl[0].reqTail -% ctrl[0].reqHead)
+        if long == 0 {
+            if given != lexfs.LEXFS_CHAN_SLOTS { w.fail("a team alone was not given its short requests at once") }
+        } else if u64(given) * u64(lexfs.LEXFS_DATA_MAX) > diskq.LONE_BYTES {
+            w.fail("a team alone was given more ahead than the amount")
+        }
+        read(w, mut &s, 60)
+        var before = 0
+        for _ in 0..200 {
+            let t = serve(w, mut &s)
+            if t < 0 || t == 60 || w.failed { break }
+            before += 1
+        }
+        if before > given + 1 { w.fail("the team that came waited behind more than the server had") }
+        while serve(w, mut &s) >= 0 {}
     }
 }

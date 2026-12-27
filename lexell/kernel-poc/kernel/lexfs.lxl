@@ -26,6 +26,7 @@ pub const LEXFS_OV_ENTRIES: int   = 6       // waiting requests a page of the ov
 // What a waiting request carries of who asked (diskq.lxl): team, class, and two marks.
 pub const TAG_CLS_SHIFT: int      = 16
 pub const TAG_ORDERED: u32        = 1 << 18 // takes or releases locks: these go in the order they came
+pub const LEXFS_RING_ORDERED: int = 8       // ordered ones let into a ring that is not open any more
 pub const TAG_KERNEL: u32         = 1 << 19 // the kernel's own request
 pub const LEXFS_SLOT_F_BULK_WR: u32 = 0x8000_0000
 pub const LEXFS_SLOT_F_BULK_RD: u32 = 0x4000_0000
@@ -227,11 +228,13 @@ pub type LexFsShare = value record {
     pub ovTail: u64
     pub ovCount: u32              // requests waiting in them; waitCount counts these too
     pub lastKey: u32              // team and class of the last request, plus 1
-    pub lastKeyTick: u64
-    pub contendedTick: u64        // when two of them last came close together, plus 1
+    pub lastKeyTsc: u64           // times here are of the core's time stamp counter, 0: never
+    pub contendedTsc: u64         // when two of them last came close together
     pub acctPhys: u64             // LEXFS_ACCT_PAGES pages, or 0 (diskq.Acct)
     pub pieces: u32               // slots whose next piece waits its turn for the server
-    pub teamsTick: u64            // contendedTick, when it was two teams
+    pub big: u32                  // slots that last went with a long read or write (diskq.lxl)
+    pub teamsTsc: u64             // contendedTsc, when it was two teams
+    pub ovOrdered: u32            // ordered ones in the overflow
 }
 
 // Requests that found the 64 places taken wait here, so that no program is refused because
@@ -603,9 +606,35 @@ fn overflowHas(pm: arch.PhysMapper, cs: &LexFsChanState, team: u32): bool {
     return false
 }
 
+// The oldest ordered one in the overflow: its page and, in `i`, its entry. 0: there is none.
+fn overflowOrdered(pm: arch.PhysMapper, cs: &LexFsChanState, i: mut &int): u64 {
+    var p = cs.share.ovHead
+    while p != 0 {
+        let pg = pm.sliceMut[LexFsOvPage](p, 1)
+        for k in 0..int(pg[0].used) {
+            if (pg[0].live & (u32(1) << k)) != 0 && (pg[0].ent[k].tag & TAG_ORDERED) != 0 {
+                i = k
+                return p
+            }
+        }
+        p = pg[0].next
+    }
+    return 0
+}
+
+// Ordered ones in `waiters`.
+fn ringOrdered(cs: &LexFsChanState, head: int, n: int): int {
+    var held = 0
+    for k in 0..n {
+        if (cs.share.ringTag[(head + k) & (LEXFS_CHAN_WAITERS - 1)] & TAG_ORDERED) != 0 { held += 1 }
+    }
+    return held
+}
+
 // The queue of requests that wait for a slot is `waiters`, a ring of 64, followed by the
 // overflow. waitCount counts both. The last places of the ring are kept for a team that has
-// none there, so that it is among those chosen from at once.
+// none there, so that it is among those chosen from at once, and for a few ordered ones,
+// which do not wait for a turn.
 pub fn (fs: mut &CoreLexFs) pushWaiter(
     pool: mut &pmm.FramePool, pm: arch.PhysMapper,
     req: &LexFsReq, tcbIdx: byte, clientGen: u16, proxyMeta: u64, tag: u32
@@ -614,8 +643,12 @@ pub fn (fs: mut &CoreLexFs) pushWaiter(
     let cs = mut &pm.sliceMut[LexFsChanState](fs.chanPagesPhys, 1)[0]
     let ringN = int(fs.waitCount) - int(cs.share.ovCount)
     var direct = cs.share.ovCount == 0 && ringN < LEXFS_RING_OPEN
-    if !direct && ringN < LEXFS_CHAN_WAITERS && (tag & TAG_ORDERED) == 0 {
-        direct = ringOfTeam(cs, int(fs.waitHead), ringN, tag & 0xffff) == 0 && !overflowHas(pm, cs, tag & 0xffff)
+    if !direct && ringN < LEXFS_CHAN_WAITERS {
+        if (tag & TAG_ORDERED) == 0 {
+            direct = !inRing(cs, int(fs.waitHead), ringN, tag & 0xffff) && !overflowHas(pm, cs, tag & 0xffff)
+        } else {
+            direct = cs.share.ovOrdered == 0 && ringOrdered(cs, int(fs.waitHead), ringN) < LEXFS_RING_ORDERED
+        }
     }
     if !direct { return fs.pushOverflow(pool, pm, req, tcbIdx, clientGen, proxyMeta, tag) }
     let slot = int(fs.waitTail) & (LEXFS_CHAN_WAITERS - 1)
@@ -651,6 +684,7 @@ fn (fs: mut &CoreLexFs) pushOverflow(
     pg.used += 1
     pg.live |= u32(1) << i
     cs.share.ovCount += 1
+    if (tag & TAG_ORDERED) != 0 { cs.share.ovOrdered += 1 }
     fs.waitCount += 1
     return true
 }
@@ -665,6 +699,7 @@ fn (fs: mut &CoreLexFs) ovLeft(pool: mut &pmm.FramePool, pm: arch.PhysMapper, ph
     pg.ent[i].req.path2PagePhys = 0
     pg.live &= ~(u32(1) << i)
     cs.share.ovCount -= 1
+    if (pg.ent[i].tag & TAG_ORDERED) != 0 { cs.share.ovOrdered -= 1 }
     if pg.live != 0 { return }
     if cs.share.ovHead == phys {
         cs.share.ovHead = pg.next
@@ -684,6 +719,14 @@ pub fn (fs: mut &CoreLexFs) ovDrop(pool: mut &pmm.FramePool, pm: arch.PhysMapper
     fs.waitCount -= 1
 }
 
+// Has the team a place in `waiters`?
+fn inRing(cs: &LexFsChanState, head: int, n: int, team: u32): bool {
+    for k in 0..n {
+        if (cs.share.ringTag[(head + k) & (LEXFS_CHAN_WAITERS - 1)] & 0xffff) == team { return true }
+    }
+    return false
+}
+
 // Places of `waiters` that a team holds.
 fn ringOfTeam(cs: &LexFsChanState, head: int, n: int, team: u32): int {
     var held = 0
@@ -693,47 +736,59 @@ fn ringOfTeam(cs: &LexFsChanState, head: int, n: int, team: u32): int {
     return held
 }
 
-// Fills a place of `waiters` from the overflow: with the oldest request of the team that
-// holds fewest places there, so that every team is soon among those the server's next
-// request is chosen from. An ordered one is taken only when nothing is older.
+// Moves entry i of an overflow page to the end of `waiters`.
+fn (fs: mut &CoreLexFs) fromOverflow(pool: mut &pmm.FramePool, pm: arch.PhysMapper, phys: u64, i: int) {
+    let cs = mut &pm.sliceMut[LexFsChanState](fs.chanPagesPhys, 1)[0]
+    let pg = mut &pm.sliceMut[LexFsOvPage](phys, 1)[0]
+    let slot = int(fs.waitTail) & (LEXFS_CHAN_WAITERS - 1)
+    cs.waiters[slot] = pg.ent[i].req
+    cs.waitersProxy[slot] = pg.ent[i].proxy
+    cs.share.ringTag[slot] = pg.ent[i].tag
+    fs.waitTail = u16((slot + 1) & (LEXFS_CHAN_WAITERS - 1))
+    fs.ovLeft(pool, pm, phys, i)
+}
+
+// Fills places of `waiters` from the overflow: with the oldest ordered one, so that those do
+// not wait behind reads and writes and stay in the order they came; and, while the ring is
+// open, with the oldest of the others of the team that holds fewest places there, so that
+// every team is soon among those the server's next request is chosen from.
 fn (fs: mut &CoreLexFs) refill(pool: mut &pmm.FramePool, pm: arch.PhysMapper) {
     let cs = mut &pm.sliceMut[LexFsChanState](fs.chanPagesPhys, 1)[0]
-    let ringN = int(fs.waitCount) - int(cs.share.ovCount)
-    if cs.share.ovCount == 0 || ringN >= LEXFS_RING_OPEN { return }
+    if cs.share.ovCount == 0 { return }
     let head = int(fs.waitHead)
+    var ringN = int(fs.waitCount) - int(cs.share.ovCount)
+    if cs.share.ovOrdered != 0 && ringN < LEXFS_CHAN_WAITERS && ringOrdered(cs, head, ringN) < LEXFS_RING_ORDERED {
+        var i = 0
+        let p = overflowOrdered(pm, cs, mut &i)
+        if p != 0 {
+            fs.fromOverflow(pool, pm, p, i)
+            ringN += 1
+        }
+    }
+    if ringN >= LEXFS_RING_OPEN { return }
     var bestPage: u64 = 0
     var bestI = 0
     var bestHeld = LEXFS_CHAN_WAITERS + 1
-    var first = true
+    var lastTeam = u32(0x1_0000)         // no team: its places are counted once for a run of its requests
     var p = cs.share.ovHead
     while p != 0 && bestHeld > 0 {
         let pg = mut &pm.sliceMut[LexFsOvPage](p, 1)[0]
         var i = 0
         while i < int(pg.used) && bestHeld > 0 {
-            if (pg.live & (u32(1) << i)) != 0 {
-                let tag = pg.ent[i].tag
-                if (tag & TAG_ORDERED) == 0 || first {
-                    let held = ringOfTeam(cs, head, ringN, tag & 0xffff)
-                    if held < bestHeld {
-                        bestPage = p
-                        bestI = i
-                        bestHeld = held
-                    }
+            if (pg.live & (u32(1) << i)) != 0 && (pg.ent[i].tag & TAG_ORDERED) == 0 && (pg.ent[i].tag & 0xffff) != lastTeam {
+                lastTeam = pg.ent[i].tag & 0xffff
+                let held = ringOfTeam(cs, head, ringN, lastTeam)
+                if held < bestHeld {
+                    bestPage = p
+                    bestI = i
+                    bestHeld = held
                 }
-                first = false
             }
             i += 1
         }
         p = pg.next
     }
-    if bestPage == 0 { return }
-    let pg = mut &pm.sliceMut[LexFsOvPage](bestPage, 1)[0]
-    let slot = int(fs.waitTail) & (LEXFS_CHAN_WAITERS - 1)
-    cs.waiters[slot] = pg.ent[bestI].req
-    cs.waitersProxy[slot] = pg.ent[bestI].proxy
-    cs.share.ringTag[slot] = pg.ent[bestI].tag
-    fs.waitTail = u16((slot + 1) & (LEXFS_CHAN_WAITERS - 1))
-    fs.ovLeft(pool, pm, bestPage, bestI)
+    if bestPage != 0 { fs.fromOverflow(pool, pm, bestPage, bestI) }
 }
 
 pub fn (fs: mut &CoreLexFs) pushWaiterRemote(
