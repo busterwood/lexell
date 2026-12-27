@@ -6357,7 +6357,8 @@ fn lowerFnBlocks(
                 } else {
                     let ptrN = ensureObjPtr(mut &lc.g, bIdx, env[a], snap)
                     let idxN = ensureI32(mut &lc.g, bIdx, acc, snap)
-                    acc = lc.g.addNode(bIdx, L2_LD_ELEM, REP_VAL, NF_DEOPT, ptrN, idxN, 0, snap, u64(0))
+                    let ldFl = NF_DEOPT | (if js_bc.fbHasDeopt(&f.feedback, pc, js_bc.FB_DEOPT_OVERFLOW) { NF_NO_DENSE_ST } else { u16(0) })
+                    acc = lc.g.addNode(bIdx, L2_LD_ELEM, REP_VAL, ldFl, ptrN, idxN, 0, snap, u64(0))
                 }
             } else if op == js_bc.OP_ST_ELEM {
                 let snap = captureSnap(mut &lc, opPc, &env, acc)
@@ -9326,10 +9327,12 @@ fn runScalarReplacementPass(g: mut &L2Graph, promoteEscaping: bool) {
                     append(mut &livePtrs, u)
                 }
             }
+            var rematPtr = array(nn2, false)
+            var anyRematPtr = false
             for b in 0..nb {
                 let blkSafe = blkCanSafeNew[b]
-                // Sink a hoisted `L2_CHECK_OBJ(origVal)` directly before a dynamic `L2_ST_ELEM` when it is the
-                // ONLY live REP_PTR spanning that `L2_ST_ELEM` (kills PdfJS stringToArray 285 soft deopts!).
+                // Sink a hoisted `L2_CHECK_OBJ(origVal)` directly before a dynamic `L2_ST_ELEM` (and re-materialize any
+                // unrelated spanning `L2_CHECK_OBJ(REP_VAL)` at its uses, e.g. PdfJS decrypt `decryptedString[i] = stream[i]`).
                 var sunkAny = false
                 var newBN: []int = []
                 for ni in 0..len(g.blocks[b].nodes) {
@@ -9348,11 +9351,13 @@ fn runScalarReplacementPass(g: mut &L2Graph, promoteEscaping: bool) {
                     let opPos = nPos[id]
                     var spansPtr = false
                     var onlySpan = -1
+                    var spanList: []int = []
                     for pi in 0..len(livePtrs) {
                         let u = livePtrs[pi]
                         if nPos[u] < opPos && (if isDynStElem { ptrLast[u] > opPos } else { ptrLast[u] >= opPos }) {
                             spansPtr = true
-                            if onlySpan == -1 { onlySpan = u } else { onlySpan = -2; break }
+                            if onlySpan == -1 { onlySpan = u } else { onlySpan = -2 }
+                            if isNewArrSt { append(mut &spanList, u) } else if onlySpan == -2 { break }
                         }
                     }
                     if spansPtr && isNewArrSt && onlySpan >= 0 && onlySpan == int(g.nodes[id].a) {
@@ -9365,6 +9370,88 @@ fn runScalarReplacementPass(g: mut &L2Graph, promoteEscaping: bool) {
                             sunkAny = true
                             spansPtr = false
                         }
+                    } else if spansPtr && isNewArrSt && len(spanList) > 0 {
+                        var canAll = true
+                        for si in 0..len(spanList) {
+                            let u = spanList[si]
+                            let uNd = g.nodes[u]
+                            if uNd.op != L2_CHECK_OBJ || uNd.a < i32(0) || g.nodes[int(uNd.a)].rep != REP_VAL || (uNd.flags & NF_DEOPT) == u16(0) {
+                                canAll = false; break
+                            }
+                            if u != int(g.nodes[id].a) || ptrLast[u] > opPos {
+                                // Verify u is only used in simple nd.a REP_PTR consumers (no snaps, phis, callArgs, box, b/c).
+                                for bi in 0..nb {
+                                    for nj in 0..len(g.blocks[bi].nodes) {
+                                        let un = g.nodes[g.blocks[bi].nodes[nj]]
+                                        if un.op == L2_NOP || (un.flags & NF_DEAD) != u16(0) { continue }
+                                        if un.b == i32(u) || un.c == i32(u) { canAll = false; break }
+                                        if un.op == L2_ST_ELEM_DENSE && (un.flags & NF_NO_FLAG_UPDATE) == u16(0) && int(un.imm64 >> 32) == u { canAll = false; break }
+                                        if un.a == i32(u) && un.op != L2_LD_ELEM && un.op != L2_ST_ELEM && un.op != L2_LD_ARR_LEN &&
+                                           un.op != L2_LD_SLOT && un.op != L2_LD_SLOT_F64 && un.op != L2_LD_SLOT_I32 && un.op != L2_ST_SLOT &&
+                                           un.op != L2_ST_SLOT_TRANS && un.op != L2_CHECK_SHAPE && un.op != L2_CHECK_SHAPE_POLY &&
+                                           un.op != L2_CMP_SHAPE_POLY && un.op != L2_CHECK_CAP7 && un.op != L2_LD_ARR_DATA &&
+                                           un.op != L2_LD_TA_DATA && un.op != L2_CLEAR_ARR_FLAGS && un.op != L2_CHECK_ARR_PURE &&
+                                           un.op != L2_LD_PROP_POLY && un.op != L2_ST_PROP_POLY && un.op != L2_LD_PROTO_SLOT &&
+                                           un.op != L2_ARR_PUSH && un.op != L2_ARR_POP && un.op != L2_CHECK_CTOR {
+                                            canAll = false; break
+                                        }
+                                    }
+                                    if !canAll { break }
+                                }
+                                if canAll {
+                                    for pi in 0..len(g.phiArgs) { if g.phiArgs[pi] == i32(u) { canAll = false; break } }
+                                    for ci in 0..len(g.callArgs) { if g.callArgs[ci] == i32(u) { canAll = false; break } }
+                                    for sni in 0..len(g.snaps) {
+                                        let sn = &g.snaps[sni]
+                                        if sn.accNode == i32(u) { canAll = false; break }
+                                        for ei in 0..len(sn.entries) { if sn.entries[ei].nodeId == i32(u) { canAll = false; break } }
+                                        for vi in 0..len(sn.vobjs) {
+                                            let vS = &sn.vobjs[vi].slotNodes
+                                            for ki in 0..len(vS) { if vS[ki] == i32(u) { canAll = false; break } }
+                                            if !canAll { break }
+                                        }
+                                        if !canAll { break }
+                                    }
+                                }
+                            }
+                            if !canAll { break }
+                        }
+                        if canAll {
+                            for si in 0..len(spanList) {
+                                let u = spanList[si]
+                                if u == int(g.nodes[id].a) {
+                                    // Also check if u has any other live use besides id; if so, remat everywhere!
+                                    var otherUse = false
+                                    for bi in 0..nb {
+                                        for nj in 0..len(g.blocks[bi].nodes) {
+                                            let nidU = g.blocks[bi].nodes[nj]
+                                            if nidU == id { continue }
+                                            let un = g.nodes[nidU]
+                                            if un.op == L2_NOP || (un.flags & NF_DEAD) != u16(0) { continue }
+                                            if un.a == i32(u) || un.b == i32(u) || un.c == i32(u) { otherUse = true; break }
+                                        }
+                                        if otherUse { break }
+                                    }
+                                    if otherUse {
+                                        rematPtr[u] = true
+                                        anyRematPtr = true
+                                        ptrLast[u] = -1
+                                    } else {
+                                        let uNd = g.nodes[u]
+                                        let uSnap = if g.nodes[id].aux >= i32(0) { g.nodes[id].aux } else { uNd.aux }
+                                        let ck = g.addNode(-1, L2_CHECK_OBJ, REP_PTR, NF_DEOPT, uNd.a, 0, 0, uSnap, u64(0))
+                                        g.nodes[id].a = ck
+                                        append(mut &newBN, int(ck))
+                                        sunkAny = true
+                                    }
+                                } else {
+                                    rematPtr[u] = true
+                                    anyRematPtr = true
+                                    ptrLast[u] = -1
+                                }
+                            }
+                            spansPtr = false
+                        }
                     }
                     if !spansPtr {
                         g.nodes[id].flags = g.nodes[id].flags | NF_SAFEPOINT
@@ -9373,6 +9460,26 @@ fn runScalarReplacementPass(g: mut &L2Graph, promoteEscaping: bool) {
                     append(mut &newBN, id)
                 }
                 if sunkAny { g.blocks[b].nodes = newBN }
+            }
+            if anyRematPtr {
+                for b in 0..nb {
+                    var changed = false
+                    var outBN: []int = []
+                    for ni in 0..len(g.blocks[b].nodes) {
+                        let nid2 = g.blocks[b].nodes[ni]
+                        let a2 = int(g.nodes[nid2].a)
+                        if a2 >= 0 && a2 < nn2 && rematPtr[a2] && g.nodes[nid2].op != L2_NOP && (g.nodes[nid2].flags & NF_DEAD) == u16(0) {
+                            let uNd = g.nodes[a2]
+                            let uSnap = if g.nodes[nid2].aux >= i32(0) { g.nodes[nid2].aux } else { uNd.aux }
+                            let ck = g.addNode(-1, L2_CHECK_OBJ, REP_PTR, NF_DEOPT, uNd.a, 0, 0, uSnap, u64(0))
+                            g.nodes[nid2].a = ck
+                            append(mut &outBN, int(ck))
+                            changed = true
+                        }
+                        append(mut &outBN, nid2)
+                    }
+                    if changed { g.blocks[b].nodes = outBN }
+                }
             }
         }
     }
@@ -12052,6 +12159,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                     let id = blkNodesCopy[ni]
                     let nd = g.nodes[id]
                     if nd.op != L2_LD_ELEM && nd.op != L2_ST_ELEM { continue }
+                    if (nd.flags & NF_NO_DENSE_ST) != u16(0) { continue }
                     let pId = nd.a
                     if pId < i32(0) || int(pId) >= len(defInLoop) { continue }
                     var keyId = pId
@@ -12076,7 +12184,6 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                         // Never hoist dense-store bounds checks for an initially-empty JS Array (`[]` or `new Array()`):
                         // storing into a 0-length array inside a loop grows it and would ALWAYS deopt `idx < 0`!
                         if taK < 0 && nd.op == L2_ST_ELEM {
-                            if (nd.flags & NF_NO_DENSE_ST) != u16(0) { continue }
                             let arrValId = if needsPreCheckObj { keyId } else if g.nodes[int(pId)].op == L2_CHECK_OBJ { g.nodes[int(pId)].a } else { pId }
                             if arrValId >= i32(0) {
                                 let aop = g.nodes[int(arrValId)].op
@@ -13529,6 +13636,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                     let id = blkCopy[ni]
                     let nd = g.nodes[id]
                     if nd.op != L2_LD_ELEM && nd.op != L2_ST_ELEM { continue }
+                    if (nd.flags & NF_NO_DENSE_ST) != u16(0) { continue }
                     let pId = nd.a
                     if pId < i32(0) || int(pId) >= len(g.nodes) { continue }
                     let ti = inferLiveTaInfo(vm, g, ctx, pId)
