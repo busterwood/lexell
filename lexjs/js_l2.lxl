@@ -11581,7 +11581,7 @@ fn tryFoldEmptyEnvPhi(vm: &js_vm.Vm, g: mut &L2Graph, hdr: int, preHdr: int, def
     return changed
 }
 
-fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist: bool, allowPureArr: bool) {
+fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist: bool, allowPureArr: bool, allowTaSpec: bool) {
     let nn = len(g.nodes)
     var repl = array(nn, i32(-1))
     var anyRepl = false
@@ -14774,7 +14774,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
     //     Specialize all remaining `L2_LD_ELEM` / `L2_ST_ELEM` on known TypedArrays outside call-free loops
     //     (e.g. straight-line physics kernels `integrateTransform`, `quantize`, `proceedToTransform`, and
     //     call-containing loops `sortMinDown`/`sortMaxDown`). `3z` immediately deduplicates `LD_TA_DATA`/`LD_ARR_LEN`!
-    if allowArrHoist {
+    if allowArrHoist || allowTaSpec {
         var hasRemElem = false
         for b in 0..nb {
             for ni in 0..len(g.blocks[b].nodes) {
@@ -14961,6 +14961,72 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                 }
                 if doReplF { replaceNodeRefs(g, &fFoldRepl) }
                 remapSnapsByPairs(g, &fBoxOrigIds, &fBoxInnerIds)
+            }
+            // 3y-phi. Promote post-TA-specialization REP_VAL PHIs whose arms are all BOX_F64/REP_F64
+            //         and whose non-snap uses are all CHECK_F64 (e.g. Mandreel insertleaf Float32 min/max!).
+            {
+                let pNn = len(g.nodes)
+                var badPhi = array(pNn, false)
+                var hasChkF = array(pNn, false)
+                for pi in 0..len(g.phiArgs) {
+                    let a = int(g.phiArgs[pi]); if a >= 0 && a < pNn { badPhi[a] = true }
+                }
+                for ci in 0..len(g.callArgs) {
+                    let a = int(g.callArgs[ci]); if a >= 0 && a < pNn { badPhi[a] = true }
+                }
+                for i in 0..pNn {
+                    let nd = g.nodes[i]; let op = nd.op
+                    if op == L2_NOP || (nd.flags & NF_DEAD) != u16(0) { continue }
+                    if op == L2_CHECK_F64 {
+                        if nd.a >= i32(0) && int(nd.a) < pNn { hasChkF[int(nd.a)] = true }
+                        continue
+                    }
+                    let inp = opInputs(op)
+                    if (inp & IN_A) != byte(0) && nd.a >= i32(0) && int(nd.a) < pNn { badPhi[int(nd.a)] = true }
+                    if (inp & IN_B) != byte(0) && nd.b >= i32(0) && int(nd.b) < pNn { badPhi[int(nd.b)] = true }
+                    if (inp & IN_C) != byte(0) && nd.c >= i32(0) && int(nd.c) < pNn { badPhi[int(nd.c)] = true }
+                }
+                var promPhi = array(pNn, false)
+                var anyProm = false
+                for b in 0..nb {
+                    for pi in 0..len(g.blocks[b].phis) {
+                        let pid = g.blocks[b].phis[pi]
+                        let pnd = g.nodes[pid]
+                        if pnd.op != L2_PHI || (pnd.flags & NF_DEAD) != u16(0) || pnd.rep != REP_VAL || badPhi[pid] || !hasChkF[pid] { continue }
+                        let st = int(pnd.a); let cnt = int(pnd.b)
+                        var okP = cnt >= 2; var hasBox = false
+                        for k in 0..cnt {
+                            let arg = int(g.phiArgs[st + k])
+                            if arg < 0 { okP = false; break }
+                            if arg == pid { continue }
+                            if g.nodes[arg].op == L2_BOX_F64 && g.nodes[arg].a >= i32(0) && g.nodes[int(g.nodes[arg].a)].rep == REP_F64 {
+                                hasBox = true
+                            } else if g.nodes[arg].rep != REP_F64 {
+                                okP = false; break
+                            }
+                        }
+                        if okP && hasBox {
+                            g.nodes[pid].rep = REP_F64
+                            for k in 0..cnt {
+                                let arg = int(g.phiArgs[st + k])
+                                if arg >= 0 && arg != pid && g.nodes[arg].op == L2_BOX_F64 {
+                                    g.phiArgs[st + k] = g.nodes[arg].a
+                                }
+                            }
+                            promPhi[pid] = true; anyProm = true
+                        }
+                    }
+                }
+                if anyProm {
+                    var pRepl = array(pNn, i32(-1))
+                    for i in 0..pNn {
+                        let nd = g.nodes[i]
+                        if nd.op == L2_CHECK_F64 && (nd.flags & NF_DEAD) == u16(0) && nd.a >= i32(0) && int(nd.a) < pNn && promPhi[int(nd.a)] {
+                            pRepl[i] = nd.a; g.nodes[i].op = L2_NOP; g.nodes[i].flags = NF_DEAD
+                        }
+                    }
+                    replaceNodeRefs(g, &pRepl)
+                }
             }
         }
     }
@@ -15223,9 +15289,11 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
         var anyRepl2 = false
         var pSeenOp: [][]byte = []; var pSeenA: [][]i32 = []; var pSeenB: [][]i32 = []; var pSeenId: [][]i32 = []; var pSeenExp: [][]u32 = []
         var pTaAddr: [][]u64 = []; var pTaBase: [][]i32 = []
+        var pTvSrc: [][]i32 = []; var pTvKind: [][]i32 = []; var pTvExp: [][]u32 = []; var pTvBase: [][]i32 = []; var pTvLen: [][]i32 = []; var pTvAddr: [][]u64 = []
         for _b in 0..nb {
             append(mut &pSeenOp, []); append(mut &pSeenA, []); append(mut &pSeenB, []); append(mut &pSeenId, []); append(mut &pSeenExp, [])
             append(mut &pTaAddr, []); append(mut &pTaBase, [])
+            append(mut &pTvSrc, []); append(mut &pTvKind, []); append(mut &pTvExp, []); append(mut &pTvBase, []); append(mut &pTvLen, []); append(mut &pTvAddr, [])
         }
         var zVisStamp = array(nb, 0)
         var zStamp = 0
@@ -15237,12 +15305,17 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
             var sOp: []byte = withCapacity(24); var sA: []i32 = withCapacity(24); var sB: []i32 = withCapacity(24); var sId: []i32 = withCapacity(24); var sExp: []u32 = withCapacity(24)
             var sNext: []int = withCapacity(24)
             var tAddr: []u64 = withCapacity(8); var tBase: []i32 = withCapacity(8)
+            var tvSrc: []i32 = withCapacity(8); var tvKind: []i32 = withCapacity(8); var tvExp: []u32 = withCapacity(8); var tvBase: []i32 = withCapacity(8); var tvLen: []i32 = withCapacity(8); var tvAddr: []u64 = withCapacity(8)
             zHtCur += 1
             if b > 0 && idom[b] >= 0 && idom[b] < b {
                 let dom = idom[b]
-                // Shared TypedArray C-heap base pointers NEVER move on GC -> inherit unconditionally down idom!
+                // Shared TypedArray C-heap base pointers & immutable TA metadata (kind/len/dataPtr) NEVER move/mutate on GC!
                 for ti in 0..len(pTaAddr[dom]) {
                     append(mut &tAddr, pTaAddr[dom][ti]); append(mut &tBase, pTaBase[dom][ti])
+                }
+                for ti in 0..len(pTvSrc[dom]) {
+                    append(mut &tvSrc, pTvSrc[dom][ti]); append(mut &tvKind, pTvKind[dom][ti]); append(mut &tvExp, pTvExp[dom][ti])
+                    append(mut &tvBase, pTvBase[dom][ti]); append(mut &tvLen, pTvLen[dom][ti]); append(mut &tvAddr, pTvAddr[dom][ti])
                 }
                 let isDir = len(g.blocks[b].preds) == 1 && g.blocks[b].preds[0] == dom && !g.blocks[b].isLoopHeader
                 var spB = false; var shB = false; var upvB = false; var lenB = false; var slotB = false
@@ -15333,9 +15406,69 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                         }
                         continue
                     }
+                    if op == L2_LD_TA_DATA && ra >= i32(0) && g.nodes[int(ra)].op == L2_CHECK_OBJ && g.nodes[int(ra)].a >= i32(0) {
+                        let sv = resolveRepl(&repl2, g.nodes[int(ra)].a)
+                        if g.nodes[int(sv)].rep == REP_VAL {
+                            var tvHit = i32(-1)
+                            for ti in 0..len(tvSrc) {
+                                if tvSrc[ti] == sv && tvKind[ti] == rb && (curExp == u32(0) || tvExp[ti] == curExp) {
+                                    tvHit = tvBase[ti]; break
+                                }
+                            }
+                            if tvHit >= i32(0) {
+                                if nd.rep == REP_NONE {
+                                    g.nodes[nid].op = L2_NOP; g.nodes[nid].flags = NF_DEAD
+                                } else {
+                                    repl2[nid] = tvHit; g.nodes[nid].op = L2_NOP; g.nodes[nid].flags = NF_DEAD; anyRepl2 = true
+                                }
+                                continue
+                            }
+                        }
+                    }
+                    if op == L2_LD_ARR_LEN && ra >= i32(0) && g.nodes[int(ra)].op == L2_CHECK_OBJ && g.nodes[int(ra)].a >= i32(0) {
+                        let sv = resolveRepl(&repl2, g.nodes[int(ra)].a)
+                        for ti in 0..len(tvSrc) {
+                            if tvSrc[ti] == sv {
+                                if tvLen[ti] >= i32(0) {
+                                    repl2[nid] = tvLen[ti]; g.nodes[nid].op = L2_NOP; g.nodes[nid].flags = NF_DEAD; anyRepl2 = true
+                                } else {
+                                    tvLen[ti] = i32(nid)
+                                }
+                                break
+                            }
+                        }
+                        if g.nodes[nid].op == L2_NOP { continue }
+                    }
                     if op == L2_LD_TA_DATA && nd.rep == REP_RAW64 {
                         let taAddr = inferLiveTaInfo(vm, g, ctx, ra).addr
+                        let isChkObj = ra >= i32(0) && g.nodes[int(ra)].op == L2_CHECK_OBJ && g.nodes[int(ra)].a >= i32(0)
+                        let sv = if isChkObj { resolveRepl(&repl2, g.nodes[int(ra)].a) } else { i32(-1) }
+                        let hasSv = isChkObj && g.nodes[int(sv)].rep == REP_VAL
+                        // Only rewrite to `hasSameVal` (bit 33) for non-global TA loads (e.g. L2_LD_UPVAL in zlib a1/a8)
+                        // so pass 4f3 continues to hoist L2_LD_GLOBAL TA guards cleanly out of Mandreel call loops!
+                        let allowSameVal = hasSv && g.nodes[int(sv)].op == L2_LD_UPVAL
                         if taAddr != u64(0) {
+                            var valHit = -1
+                            if allowSameVal {
+                                for ti in 0..len(tvAddr) {
+                                    if tvAddr[ti] == taAddr && tvKind[ti] == rb && (curExp == u32(0) || tvExp[ti] == curExp) {
+                                        valHit = ti; break
+                                    }
+                                }
+                            }
+                            if valHit >= 0 {
+                                let baseHit = tvBase[valHit]
+                                g.nodes[nid].rep = REP_NONE
+                                g.nodes[nid].a = sv
+                                g.nodes[nid].c = tvSrc[valHit]
+                                g.nodes[nid].imm64 = u64(curExp) | (u64(1) << 33)
+                                repl2[nid] = baseHit
+                                anyRepl2 = true
+                                let zIdx = len(sOp)
+                                append(mut &sNext, if zHtStamp[zH] == zHtCur { zHtHead[zH] } else { -1 }); zHtHead[zH] = zIdx; zHtStamp[zH] = zHtCur
+                                append(mut &sOp, op); append(mut &sA, ra); append(mut &sB, rb); append(mut &sId, baseHit); append(mut &sExp, curExp)
+                                continue
+                            }
                             var baseHit = i32(-1)
                             for ti in 0..len(tAddr) {
                                 if tAddr[ti] == taAddr { baseHit = tBase[ti]; break }
@@ -15347,12 +15480,20 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                                 g.nodes[nid].imm64 = g.nodes[nid].imm64 | (u64(1) << 32)
                                 repl2[nid] = baseHit
                                 anyRepl2 = true
+                                if hasSv {
+                                    append(mut &tvSrc, sv); append(mut &tvKind, rb); append(mut &tvExp, curExp)
+                                    append(mut &tvBase, baseHit); append(mut &tvLen, i32(-1)); append(mut &tvAddr, taAddr)
+                                }
                                 let zIdx = len(sOp)
                                 append(mut &sNext, if zHtStamp[zH] == zHtCur { zHtHead[zH] } else { -1 }); zHtHead[zH] = zIdx; zHtStamp[zH] = zHtCur
                                 append(mut &sOp, op); append(mut &sA, ra); append(mut &sB, rb); append(mut &sId, baseHit); append(mut &sExp, curExp)
                                 continue
                             }
                             append(mut &tAddr, taAddr); append(mut &tBase, i32(nid))
+                        }
+                        if hasSv {
+                            append(mut &tvSrc, sv); append(mut &tvKind, rb); append(mut &tvExp, curExp)
+                            append(mut &tvBase, i32(nid)); append(mut &tvLen, i32(-1)); append(mut &tvAddr, taAddr)
                         }
                     }
                     let zIdx = len(sOp)
@@ -15362,6 +15503,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
             }
             pSeenOp[b] = sOp; pSeenA[b] = sA; pSeenB[b] = sB; pSeenId[b] = sId; pSeenExp[b] = sExp
             pTaAddr[b] = tAddr; pTaBase[b] = tBase
+            pTvSrc[b] = tvSrc; pTvKind[b] = tvKind; pTvExp[b] = tvExp; pTvBase[b] = tvBase; pTvLen[b] = tvLen; pTvAddr[b] = tvAddr
         }
         if anyRepl2 { replaceNodeRefs(g, &repl2) }
     }
@@ -16823,7 +16965,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
     //      For repeated accesses sharing `(taLen, idxId)` in one block with no intervening call/safepoint,
     //      hoist `max(immOff)` onto the leader's guard (`imm64[48..63]` for LD, `imm64[56..63]` for ST_I32)
     //      and mark dominated accesses `NF_NO_BOUNDS` (and `~NF_DEOPT` when `taK != 6` or truncated)!
-    if allowArrHoist {
+    if allowArrHoist || allowTaSpec {
         var cLen: []int = []; var cIdx: []int = []; var cLead: []int = []; var cMaxOff: []int = []
         for b in 0..nb {
             cLen = []; cIdx = []; cLead = []; cMaxOff = []
@@ -18912,7 +19054,6 @@ fn emitL2SlotLoad(ec: mut &L2EmitCtx, kind: int, dst: int, ptrR: int, sl: int, k
         append(mut &ec.coldLinks, L2ColdLink{hotPatchAt: pOv, coldTarget: ec.cb.pos()})
         ec.cb.movLoad32Sib(x64_v3.R11, x64_v3.R14, ptrR, 1, 4)
         ec.cb.and32Imm(x64_v3.R11, -8)
-        ec.cb.test32RR(x64_v3.R11, x64_v3.R11)
         addColdDeopt(ec, ec.cb.jccRel32(x64_v3.CC_E), snap)
         emitSlotMemLoad(mut &ec.cb, kind, dst, x64_v3.R11, 8 + (sl - 3) * 8)
         append(mut &ec.hotLinks, L2HotLink{coldPatchAt: ec.cb.jmpRel32(), hotTarget: resumePos})
@@ -18920,20 +19061,19 @@ fn emitL2SlotLoad(ec: mut &L2EmitCtx, kind: int, dst: int, ptrR: int, sl: int, k
     }
     var pCap3 = -1
     if !knownCap7 {
-        ec.hb.testMem8ImmSib(x64_v3.R14, ptrR, 1, 4, byte(1))
+        ec.hb.movLoad32Sib(x64_v3.R11, x64_v3.R14, ptrR, 1, 4)
+        ec.hb.test32Imm(x64_v3.R11, 1)
         pCap3 = ec.hb.jccRel32(x64_v3.CC_E)
+    } else {
+        ec.hb.movLoad32Sib(x64_v3.R11, x64_v3.R14, ptrR, 1, 4)
     }
-    ec.hb.movLoad32Sib(x64_v3.R11, x64_v3.R14, ptrR, 1, 4)
     ec.hb.and32Imm(x64_v3.R11, -8)
-    ec.hb.test32RR(x64_v3.R11, x64_v3.R11)
     addHotDeopt(ec, ec.hb.jccRel32(x64_v3.CC_E), snap)
     emitSlotMemLoad(mut &ec.hb, kind, dst, x64_v3.R11, 8 + (sl - 7) * 8)
     if pCap3 >= 0 {
         let resumePos = ec.hb.pos()
         append(mut &ec.coldLinks, L2ColdLink{hotPatchAt: pCap3, coldTarget: ec.cb.pos()})
-        ec.cb.movLoad32Sib(x64_v3.R11, x64_v3.R14, ptrR, 1, 4)
         ec.cb.and32Imm(x64_v3.R11, -8)
-        ec.cb.test32RR(x64_v3.R11, x64_v3.R11)
         addColdDeopt(ec, ec.cb.jccRel32(x64_v3.CC_E), snap)
         emitSlotMemLoad(mut &ec.cb, kind, dst, x64_v3.R11, 8 + (sl - 3) * 8)
         append(mut &ec.hotLinks, L2HotLink{coldPatchAt: ec.cb.jmpRel32(), hotTarget: resumePos})
@@ -23229,38 +23369,23 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
         if slotIdx < 3 {
             ec.hb.movLoad64Sib(dst, x64_v3.R14, x64_v3.R10, 1, 8 + slotIdx * 8)
         } else {
-            // Check cap7 vs overflow
+            // Single header load + cap7 hot path; rare cap3 overflow sunk to cold buffer!
             ec.hb.movLoad32Sib(x64_v3.R11, x64_v3.R14, x64_v3.R10, 1, 4)
+            ec.hb.test32Imm(x64_v3.R11, 1)
+            let pCap3 = ec.hb.jccRel32(x64_v3.CC_E)
             if slotIdx < 7 {
-                ec.hb.test32RR(x64_v3.R11, x64_v3.R11)
-                ec.hb.and32Imm(x64_v3.R11, 1)
-                let pOv = ec.hb.jccRel32(x64_v3.CC_E)
                 ec.hb.movLoad64Sib(dst, x64_v3.R14, x64_v3.R10, 1, 8 + slotIdx * 8)
-                let pDone = ec.hb.jmpRel32()
-                ec.hb.patchRel32(pOv, ec.hb.pos())
-                ec.hb.movLoad32Sib(x64_v3.R11, x64_v3.R14, x64_v3.R10, 1, 4)
-                ec.hb.and32Imm(x64_v3.R11, -8)
-                ec.hb.test32RR(x64_v3.R11, x64_v3.R11)
-                addHotDeopt(ec, ec.hb.jccRel32(x64_v3.CC_E), snap)
-                ec.hb.movLoad64Sib(dst, x64_v3.R14, x64_v3.R11, 1, 8 + (slotIdx - 3) * 8)
-                ec.hb.patchRel32(pDone, ec.hb.pos())
             } else {
-                ec.hb.and32Imm(x64_v3.R11, 1)
-                let pCap7 = ec.hb.jccRel32(x64_v3.CC_NE)
-                ec.hb.movLoad32Sib(x64_v3.R11, x64_v3.R14, x64_v3.R10, 1, 4)
                 ec.hb.and32Imm(x64_v3.R11, -8)
-                ec.hb.test32RR(x64_v3.R11, x64_v3.R11)
-                addHotDeopt(ec, ec.hb.jccRel32(x64_v3.CC_E), snap)
-                ec.hb.movLoad64Sib(dst, x64_v3.R14, x64_v3.R11, 1, 8 + (slotIdx - 3) * 8)
-                let pDone = ec.hb.jmpRel32()
-                ec.hb.patchRel32(pCap7, ec.hb.pos())
-                ec.hb.movLoad32Sib(x64_v3.R11, x64_v3.R14, x64_v3.R10, 1, 4)
-                ec.hb.and32Imm(x64_v3.R11, -8)
-                ec.hb.test32RR(x64_v3.R11, x64_v3.R11)
                 addHotDeopt(ec, ec.hb.jccRel32(x64_v3.CC_E), snap)
                 ec.hb.movLoad64Sib(dst, x64_v3.R14, x64_v3.R11, 1, 8 + (slotIdx - 7) * 8)
-                ec.hb.patchRel32(pDone, ec.hb.pos())
             }
+            let resumePos = ec.hb.pos()
+            append(mut &ec.coldLinks, L2ColdLink{hotPatchAt: pCap3, coldTarget: ec.cb.pos()})
+            ec.cb.and32Imm(x64_v3.R11, -8)
+            addColdDeopt(ec, ec.cb.jccRel32(x64_v3.CC_E), snap)
+            ec.cb.movLoad64Sib(dst, x64_v3.R14, x64_v3.R11, 1, 8 + (slotIdx - 3) * 8)
+            append(mut &ec.hotLinks, L2HotLink{coldPatchAt: ec.cb.jmpRel32(), hotTarget: resumePos})
         }
         if nd.physReg < i32(0) { storeGprToNode(g, ec, nid, dst) }
         return
@@ -23281,14 +23406,12 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
             ec.hb.mov32RR(x64_v3.R10, x64_v3.R10)
         }
         if slotIdx >= 3 {
-            // Check cap7 (and overflow buffer when slotIdx >= 7) BEFORE clobbering anything!
+            // Check cap7 (and overflow buffer when slotIdx >= 7) with a single header load!
             ec.hb.movLoad32Sib(x64_v3.R11, x64_v3.R14, x64_v3.R10, 1, 4)
-            ec.hb.and32Imm(x64_v3.R11, 1)
+            ec.hb.test32Imm(x64_v3.R11, 1)
             addHotDeopt(ec, ec.hb.jccRel32(x64_v3.CC_E), snap)
             if slotIdx >= 7 {
-                ec.hb.movLoad32Sib(x64_v3.R11, x64_v3.R14, x64_v3.R10, 1, 4)
                 ec.hb.and32Imm(x64_v3.R11, -8)
-                ec.hb.test32RR(x64_v3.R11, x64_v3.R11)
                 addHotDeopt(ec, ec.hb.jccRel32(x64_v3.CC_E), snap)
                 ec.hb.cmpMem32ImmSib(x64_v3.R14, x64_v3.R11, 1, 4, slotIdx - 7)
                 addHotDeopt(ec, ec.hb.jccRel32(x64_v3.CC_BE), snap)
@@ -24359,6 +24482,13 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
         return
     }
     if op == L2_LD_TA_DATA {
+        if (nd.imm64 & (u64(1) << 33)) != u64(0) {
+            let vR = loadGprOrReg(g, ec, int(nd.a), x64_v3.R10)
+            let expR = loadGprOrReg(g, ec, int(nd.c), x64_v3.R11)
+            ec.hb.cmpRR(vR, expR)
+            addHotDeopt(ec, ec.hb.jccRel32(x64_v3.CC_NE), snap)
+            return
+        }
         let ptrR = loadGprOrReg(g, ec, int(nd.a), x64_v3.R10)
         let taK = int(nd.b)
         let expLen = int(nd.imm64 & u64(0xFFFFFFFF))
@@ -31329,7 +31459,7 @@ pub fn compileL2(vm: &js_vm.Vm, ctx: &L2JitCtx, fnId: int): L2CompileResult {
     lc.g.trackIrStats = ctx.irStats
 
     lc.g.isRegEntry = isRegEntryEligible(f)
-    runOptimizePass(vm, ctx, mut &lc.g, f.l2Deopts <= byte(3) && len(f.code) <= 24000, f.l2Deopts <= byte(1))
+    runOptimizePass(vm, ctx, mut &lc.g, f.l2Deopts <= byte(3) && len(f.code) <= 24000, f.l2Deopts <= byte(1), f.l2Deopts <= byte(3))
     runStrBuilderPass(ctx, mut &lc.g)
     runAllocOptPass(mut &lc.g)
     if !runBackwardScanRegalloc(mut &lc.g) { return emptyResult("regalloc-safepoint-ptr") }
