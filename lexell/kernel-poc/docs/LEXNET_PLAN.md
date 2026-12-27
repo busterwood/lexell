@@ -1098,17 +1098,28 @@ server's time, and can have other teams' requests refused.
   call that brings its answers, and the choice is made there, so one keeps it busy. Beside 120
   hostile threads, team 1's 4 KiB read was 1.2 ms at one, 3.5 ms at two and 20 ms at four.
   Syncs waiting then go together whatever the number, as they are one write. "Others wait" means:
-  two teams or classes asked within a second. The first request of a second team still waits
-  behind what the server was already given while the first was alone (up to 32).
+  two teams or classes asked within a second.
+- *A team that asks seldom* is not there "within a second". Once two have used a server, one that
+  is alone is given its short requests as before, but at most 512 KiB of long reads and writes
+  ahead, syncs apart. Without this, a team that read 4 KiB or wrote and synced every 2 s waited
+  behind 32 of another's requests, some of 2 MiB: 18 ms in the middle and 35 ms at worst for the
+  read; with it, 4 and 5 ms. The first request of a team never seen before can still find 32
+  there. Keeping the one-request rule on for 60 s instead gave 3 and 5 ms, but that lone team
+  did 7 % fewer calls of a mixed load, and any system process would have switched it on.
 - *A long read is cut in 256 KiB pieces* while others wait, and each piece takes its turn; so
   does each piece of a write longer than 2 MiB. A write is not cut further: one that appends
   must stay in one piece.
 - *No program is refused for want of a waiting place.* What does not fit the 64 places waits in
   pages added for it (bounded by the number of tasks); only no memory refuses. The last 8 places
   are for a team that has none, and a freed place goes to the team that holds fewest.
-- *Lock requests keep their order* (flock, fcntl, the close and exit that release): a close is
-  sent without anybody waiting, and a lock asked for after it must not get there first. Reads,
-  writes and syncs may pass them. A request waiting for a lock is retried at once, as before.
+- *Lock requests do not take turns* (flock, fcntl, the close and exit that release). They keep
+  one order among all teams: a close is sent without anybody waiting, and a lock asked for after
+  it must not get there first. Made to wait for turns in that order, one team's backlog of them
+  held everybody's: beside 120 hostile threads, 30 of them using flock, an fcntl lock and unlock
+  took 170 ms and an open and close of a locked file 86 ms (6 and 4 us alone). The server
+  answers them from memory, so they are given to it as they come, at most 28 at once, ahead of
+  queued reads and writes, and charged to their teams like the rest. They do not stay in the
+  added pages behind reads either. A request waiting for a lock is retried at once, as before.
 - *Time* is what `lexfsd` says each request took (ABI version 5: by slot, in the unused part of
   the channel's first page). A server that says nothing, such as one still running under a
   kernel swapped live, is charged by sizes. Syncs answered together are one write: its time is
@@ -1121,17 +1132,23 @@ server's time, and can have other teams' requests refused.
   in unused space, so an old server keeps working, and the kernel believes times only from a
   server that says 5. A swap back to an older kernel while requests wait in the added pages
   would lose them.
-- *Cost where nobody else asks:* about 0.1 us a request (a cached 4 KiB write 2.55 to 2.64 us,
-  create + close + unlink 6.6 to 6.8 us); nothing measurable where the disk is waited for.
-  The queue does not read the time with `ticksNow()`: that is RDMSR, which KVM traps, and cost
-  1 us a request until replaced.
+- *Cost where nobody else asks* is not zero. A cached 4 KiB write takes 2.67 us instead of 2.55
+  where no second team has used the server, and 2.74 where one has; create + close + unlink 6.8
+  and 7.0 us instead of 6.6 and 6.8. A lock and unlock, or an open and close, that is alone does
+  4 to 7 % fewer a second, and 120 threads of one team reading what is cached 6 % fewer (3 % with
+  60, none with 8). Nothing measurable where the disk is waited for, 1 MiB streams included.
+  Reading no clock for a request (the time trap.S stores at entry will do) and charging nothing
+  while nobody waits did not move the write: what is left is spread over the tag and the queue at
+  submission and the calls at send and answer. `ticksNow()` is not used here: it is RDMSR, which
+  KVM traps, and cost 1 us a request.
 - *Not done:* the server's own CPU is not bounded by any of this (step 5), an urgent team's
   requests are ordered but its program still competes for the CPU as before, and a resource
   manager's mounts are served in arrival order.
 
 Measured with `benchmarks/disk_shares.py` (QEMU numbers, virtual only: 4 vCPUs, the disk's
 image in memory throttled to 20,000 IOPS and 400 MB/s, lexfsd's cache 4 MiB, shares 1:1, team
-2 with 120 threads; medians of 3 runs, time in us):
+2 with 120 threads; medians of 3 runs, time in us; "before" is without step 4; for the calls made
+every 2 s the p99 columns hold the slowest):
 
 | case | p50 before | p50 after | p99 before | p99 after | calls/s before, after | refused before, after |
 |---|---|---|---|---|---|---|
@@ -1147,6 +1164,10 @@ image in memory throttled to 20,000 IOPS and 400 MB/s, lexfsd's cache 4 MiB, sha
 | write + fsync, team 2 urgent | 22 s | 4,895 | 22 s | 11,747 | 0, 201 | 48,721, 0 |
 | stream, team 2 urgent | 13 s | 5,944 | 15 s | 16,455 | 0, 162 | 37,422, 0 |
 | fsync beside unsynced writes (`--cache-mb 64`) | 232,938 | 15,616 | 923,176 | 17,073 | 3, 66 | 489, 0 |
+| fcntl lock + unlock beside team 2, 30 of its threads in flock | 662,439 | 6,671 | 1,428,525 | 33,003 | 1, 113 | 88,914, 0 |
+| open + close of a locked file beside the same | refused | 2,681 | refused | 20,171 | 0, 219 | 101, 0 |
+| 4 KiB read every 2 s beside team 2 | 377,464 | 3,700 | 1,391,886 | 5,309 | - | - |
+| write + fsync every 2 s beside team 2 | 908,063 | 6,010 | 1,593,404 | 8,024 | - | - |
 
 Team 2 was refused about 550,000 times a second before and never after. It pays for what
 team 1 now gets: beside team 1's stream it moves 181 MB/s where it moved 371. Beside team 1's
