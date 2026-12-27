@@ -38,6 +38,7 @@ import "./pty"
 import "./lexvm"
 import "./net"
 import "./vfs"
+import "./diskq"
 
 pub fn bspMain(
     a: &ring.KernelMsg,
@@ -106,7 +107,10 @@ pub fn bspMain(
     c24: &ring.HotswapAckCmd,
     c25: &ring.VfioIrqCmd,
     c26: &ring.FdProxyReqCmd,
-    c27: &ring.FdProxyAckCmd
+    c27: &ring.FdProxyAckCmd,
+    q1: &lexfs.LexFsChanState,
+    q2: &lexfs.LexFsOvPage,
+    q3: &diskq.Acct
 ): u64 {
     let x = match b.tryPop() { Some(msg) { u64(msg.opcode) } None { 0 } }
     return x + u64(a.opcode) + u64(c.hhdmBase) + u64(d.rax) + u64(e.mm.brkBase) + u64(as0.brkBase) +
@@ -131,9 +135,17 @@ pub fn bspMain(
         c12.physAddr + u64(c13.callerTcbIdx) + c14.physAddr2 + u64(c15.tcbIdx) +
         u64(c16.callerSlot) + c17.status + c18.cr3 + c19.cr3 + c20.epoch +
         c21.childRsp + c23.enterRip + u64(c24.coreId) + u64(c25.vec) +
-        c26.cr3 + c27.retRax
+        c26.cr3 + c27.retRax + u64(q1.share.lastKey) + q2.next + q3.present
 }
 """
+
+def lexfs_const(name: str) -> int:
+    src = (KERNEL_POC / "kernel" / "lexfs.lxl").read_text()
+    m = re.search(rf"^pub const {name}: \w+\s*= (\d+)", src, re.MULTILINE)
+    if not m:
+        raise RuntimeError(f"no constant {name} in kernel/lexfs.lxl")
+    return int(m[1])
+
 
 ABI_SPECS = [
     ("EnclaveTag", "wlm_EnclaveTag", 4, None, {
@@ -757,6 +769,10 @@ ABI_SPECS = [
         "f_cacheMisses": 624,
         "f_pinnedRoPages": 632,
     }),
+    # The file server's queue: each in the pages that are allocated for it (kernel/lexfs.lxl).
+    ("LexFsChanState", "lexfs_LexFsChanState", None, lexfs_const("LEXFS_CHAN_STATE_PAGES") * 4096, {}),
+    ("LexFsOvPage", "lexfs_LexFsOvPage", None, 4096, {}),
+    ("DiskqAcct", "diskq_Acct", None, lexfs_const("LEXFS_ACCT_PAGES") * 4096, {}),
 ]
 
 
