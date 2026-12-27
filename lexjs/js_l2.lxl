@@ -206,6 +206,7 @@ pub type L2CompileResult = record {
     pub directCalls: []L2DirectCall
     pub switchPatches: []L2SwitchPatch
     pub extraGcSlots: int
+    pub liveSlots: int
     pub nodeCount: int
     pub regsUsed: int
     pub spillsUsed: int
@@ -233,7 +234,7 @@ fn emptyResult(reason: str): L2CompileResult {
         ok: false, reason: reason,
         hb: x64_v3.newBuf(0), cb: x64_v3.newBuf(0),
         coldLinks: [], hotLinks: [], directCalls: [], switchPatches: [],
-        extraGcSlots: 0, nodeCount: 0, regsUsed: 0, spillsUsed: 0,
+        extraGcSlots: 0, liveSlots: 0, nodeCount: 0, regsUsed: 0, spillsUsed: 0,
         hoisted: 0, bceElim: 0, noBounds: 0, inlined: 0, srKilled: 0,
         foldedGlobalSyms: [], osrPcs: [], osrOffs: [], loopCount: 0, regEntryOff: -1,
         nestedChains: [], deoptDescs: [], deoptWords: [], deoptConsts: [], deoptVobjs: [],
@@ -19870,7 +19871,7 @@ fn buildNestedDeoptDesc(g: &L2Graph, ec: mut &L2EmitCtx, sn: &L2DeoptSnap, reaso
         stageCursor += nVregs
         fBaseCursor += chainFrameSizes[fi] + 8
     }
-    let stageBase = ec.callWinBase
+    let stageBase = if ec.callWinBase > g.frameSize { ec.callWinBase } else { g.frameSize }
     let accStageWord = stageBase + stageCursor
     let totalStageWords = stageCursor + 1
     let chainId = ec.nestedChainBase + len(ec.nestedChains)
@@ -19928,7 +19929,7 @@ fn buildSingleDeoptDesc(g: &L2Graph, ec: mut &L2EmitCtx, sn: &L2DeoptSnap, reaso
         let nid = int(sn.entries[ei].nodeId)
         append(mut &ec.deoptWords, encodeDeoptNode(g, mut &ec, localConstStart, vreg, nid, true))
     }
-    let accStageWord = ec.callWinBase
+    let accStageWord = if ec.callWinBase > g.frameSize { ec.callWinBase } else { g.frameSize }
     var vobjStart = 0
     var vobjCount = 0
     let totalLiveWords = emitDeoptVobjsDesc(g, mut &ec, sn, localConstStart, accStageWord + 1, mut &vobjStart, mut &vobjCount)
@@ -20286,6 +20287,16 @@ fn emitL2SlotRepJoin(vm: &js_vm.Vm, ctx: &L2JitCtx, ec: mut &L2EmitCtx, fromSid:
     ec.cb.pop(x64_v3.R8)
     ec.cb.pop(x64_v3.R10)
     append(mut &ec.hotLinks, L2HotLink{coldPatchAt: ec.cb.jmpRel32(), hotTarget: resP})
+}
+
+fn isKnownStrNode(g: &L2Graph, nid: int, depth: int): bool {
+    if depth <= 0 || nid < 0 || nid >= len(g.nodes) { return false }
+    let nd = g.nodes[nid]
+    if nd.op == L2_CONST_VAL { return int(nd.imm64 >> 48) >= int(js_val.TAG16_ISTR_BASE) }
+    if nd.op == L2_STR_CHAR_AT && nd.c != i32(1) && nd.c != i32(2) { return true }
+    if nd.op == L2_STR_SUB_1CHAR || nd.op == L2_STR_SUBSTRING || nd.op == L2_TYPEOF { return true }
+    if nd.op == L2_ADD_VAL { return isKnownStrNode(g, int(nd.a), depth - 1) || isKnownStrNode(g, int(nd.b), depth - 1) }
+    return false
 }
 
 fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid: int) {
@@ -26537,94 +26548,110 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
             addHotDeopt(ec, ec.hb.jccRel32(x64_v3.CC_B), snap)
         }
 
-        // 1. Fast TAG_INT + TAG_INT (8 ops, 0 calls!)
-        ec.hb.movRR(x64_v3.R10, x64_v3.RDX)
-        ec.hb.xorRR(x64_v3.R10, x64_v3.R15)
-        ec.hb.shrImm(x64_v3.R10, 48)
-        let pNotIntL = ec.hb.jccRel32(x64_v3.CC_NE)
-        ec.hb.movRR(x64_v3.R11, x64_v3.RCX)
-        ec.hb.xorRR(x64_v3.R11, x64_v3.R15)
-        ec.hb.shrImm(x64_v3.R11, 48)
-        let pNotIntR = ec.hb.jccRel32(x64_v3.CC_NE)
-        ec.hb.mov32RR(x64_v3.RAX, x64_v3.RDX)
-        ec.hb.add32RR(x64_v3.RAX, x64_v3.RCX)
-        let pIntOv = ec.hb.jccRel32(x64_v3.CC_O)
-        ec.hb.orRR(x64_v3.RAX, x64_v3.R15)
-        let pAddIntDone = ec.hb.jmpRel32()
+        let lhsKnownStr = isKnownStrNode(g, int(nd.a), 4)
+        let rhsKnownStr = isKnownStrNode(g, int(nd.b), 4)
+        let knownStrAdd = ctx.fastStrAddAddr != 0 && (lhsKnownStr || rhsKnownStr)
 
-        // 2. Fast number + number -> f64 (handles int+f64, f64+int, f64+f64, and int+int overflow!)
-        let tryNumPos = ec.hb.pos()
-        ec.hb.patchRel32(pNotIntL, tryNumPos)
-        ec.hb.patchRel32(pNotIntR, tryNumPos)
-        ec.hb.patchRel32(pIntOv, tryNumPos)
-        ec.hb.movRR(x64_v3.R10, x64_v3.RDX)
-        ec.hb.xorRR(x64_v3.R10, x64_v3.R15)
-        ec.hb.shrImm(x64_v3.R10, 48)
-        let pLNotI = ec.hb.jccRel32(x64_v3.CC_NE)
-        ec.hb.cvtsi2sdXmmR32(0, x64_v3.RDX)
-        let pLNumOk = ec.hb.jmpRel32()
-        ec.hb.patchRel32(pLNotI, ec.hb.pos())
-        ec.hb.movRR(x64_v3.R10, x64_v3.RDX)
-        ec.hb.shrImm(x64_v3.R10, 48)
-        ec.hb.and32Imm(x64_v3.R10, 0x7FFF)
-        ec.hb.cmp32Imm(x64_v3.R10, 0x7FF8)
-        let pLNotNum = ec.hb.jccRel32(x64_v3.CC_AE)
-        ec.hb.movqXmmR64(0, x64_v3.RDX)
-        ec.hb.patchRel32(pLNumOk, ec.hb.pos())
+        var pAddIntDone = -1
+        var pAddFltDone = -1
+        if !knownStrAdd {
+            // 1. Fast TAG_INT + TAG_INT (8 ops, 0 calls!)
+            ec.hb.movRR(x64_v3.R10, x64_v3.RDX)
+            ec.hb.xorRR(x64_v3.R10, x64_v3.R15)
+            ec.hb.shrImm(x64_v3.R10, 48)
+            let pNotIntL = ec.hb.jccRel32(x64_v3.CC_NE)
+            ec.hb.movRR(x64_v3.R11, x64_v3.RCX)
+            ec.hb.xorRR(x64_v3.R11, x64_v3.R15)
+            ec.hb.shrImm(x64_v3.R11, 48)
+            let pNotIntR = ec.hb.jccRel32(x64_v3.CC_NE)
+            ec.hb.mov32RR(x64_v3.RAX, x64_v3.RDX)
+            ec.hb.add32RR(x64_v3.RAX, x64_v3.RCX)
+            let pIntOv = ec.hb.jccRel32(x64_v3.CC_O)
+            ec.hb.orRR(x64_v3.RAX, x64_v3.R15)
+            pAddIntDone = ec.hb.jmpRel32()
 
-        ec.hb.movRR(x64_v3.R11, x64_v3.RCX)
-        ec.hb.xorRR(x64_v3.R11, x64_v3.R15)
-        ec.hb.shrImm(x64_v3.R11, 48)
-        let pRNotI = ec.hb.jccRel32(x64_v3.CC_NE)
-        ec.hb.cvtsi2sdXmmR32(1, x64_v3.RCX)
-        let pRNumOk = ec.hb.jmpRel32()
-        ec.hb.patchRel32(pRNotI, ec.hb.pos())
-        ec.hb.movRR(x64_v3.R11, x64_v3.RCX)
-        ec.hb.shrImm(x64_v3.R11, 48)
-        ec.hb.and32Imm(x64_v3.R11, 0x7FFF)
-        ec.hb.cmp32Imm(x64_v3.R11, 0x7FF8)
-        let pRNotNum = ec.hb.jccRel32(x64_v3.CC_AE)
-        ec.hb.movqXmmR64(1, x64_v3.RCX)
-        ec.hb.patchRel32(pRNumOk, ec.hb.pos())
+            // 2. Fast number + number -> f64 (handles int+f64, f64+int, f64+f64, and int+int overflow!)
+            let tryNumPos = ec.hb.pos()
+            ec.hb.patchRel32(pNotIntL, tryNumPos)
+            ec.hb.patchRel32(pNotIntR, tryNumPos)
+            ec.hb.patchRel32(pIntOv, tryNumPos)
+            ec.hb.movRR(x64_v3.R10, x64_v3.RDX)
+            ec.hb.xorRR(x64_v3.R10, x64_v3.R15)
+            ec.hb.shrImm(x64_v3.R10, 48)
+            let pLNotI = ec.hb.jccRel32(x64_v3.CC_NE)
+            ec.hb.cvtsi2sdXmmR32(0, x64_v3.RDX)
+            let pLNumOk = ec.hb.jmpRel32()
+            ec.hb.patchRel32(pLNotI, ec.hb.pos())
+            ec.hb.movRR(x64_v3.R10, x64_v3.RDX)
+            ec.hb.shrImm(x64_v3.R10, 48)
+            ec.hb.and32Imm(x64_v3.R10, 0x7FFF)
+            ec.hb.cmp32Imm(x64_v3.R10, 0x7FF8)
+            let pLNotNum = ec.hb.jccRel32(x64_v3.CC_AE)
+            ec.hb.movqXmmR64(0, x64_v3.RDX)
+            ec.hb.patchRel32(pLNumOk, ec.hb.pos())
 
-        ec.hb.addsd(0, 1)
-        ec.hb.ucomisd(0, 0)
-        let pSumNan = ec.hb.jccRel32(x64_v3.CC_P)
-        ec.hb.movqR64Xmm(x64_v3.RAX, 0)
-        let pAddFltDone = ec.hb.jmpRel32()
+            ec.hb.movRR(x64_v3.R11, x64_v3.RCX)
+            ec.hb.xorRR(x64_v3.R11, x64_v3.R15)
+            ec.hb.shrImm(x64_v3.R11, 48)
+            let pRNotI = ec.hb.jccRel32(x64_v3.CC_NE)
+            ec.hb.cvtsi2sdXmmR32(1, x64_v3.RCX)
+            let pRNumOk = ec.hb.jmpRel32()
+            ec.hb.patchRel32(pRNotI, ec.hb.pos())
+            ec.hb.movRR(x64_v3.R11, x64_v3.RCX)
+            ec.hb.shrImm(x64_v3.R11, 48)
+            ec.hb.and32Imm(x64_v3.R11, 0x7FFF)
+            ec.hb.cmp32Imm(x64_v3.R11, 0x7FF8)
+            let pRNotNum = ec.hb.jccRel32(x64_v3.CC_AE)
+            ec.hb.movqXmmR64(1, x64_v3.RCX)
+            ec.hb.patchRel32(pRNumOk, ec.hb.pos())
+
+            ec.hb.addsd(0, 1)
+            ec.hb.ucomisd(0, 0)
+            let pSumNan = ec.hb.jccRel32(x64_v3.CC_P)
+            ec.hb.movqR64Xmm(x64_v3.RAX, 0)
+            pAddFltDone = ec.hb.jmpRel32()
+
+            let tryStrPos = ec.hb.pos()
+            ec.hb.patchRel32(pLNotNum, tryStrPos)
+            ec.hb.patchRel32(pRNotNum, tryStrPos)
+            ec.hb.patchRel32(pSumNan, tryStrPos)
+        }
 
         // 3. String / generic `+`: fastStrAddAddr -> cold SLOW_ADD
-        let tryStrPos = ec.hb.pos()
-        ec.hb.patchRel32(pLNotNum, tryStrPos)
-        ec.hb.patchRel32(pRNotNum, tryStrPos)
-        ec.hb.patchRel32(pSumNan, tryStrPos)
         if ctx.fastStrAddAddr != 0 {
-            // Unwrap SCHEMA_STRING_OBJ operands before `fastStrAddAddr` (kills 30K SLOW_ADD in date-format-xparb!)
+            // Unwrap SCHEMA_STRING_OBJ operands before `fastStrAddAddr` (skip any known primitive string operand!)
             ec.hb.push(x64_v3.RDX); ec.hb.push(x64_v3.RCX)
-            ec.hb.cmpMem32Imm(x64_v3.R14, int(js_cage.CAGE_STR_PROTO_DIRTY_OFF), 0)
-            let pSpDirtyL2 = ec.hb.jccRel32(x64_v3.CC_NE)
-            ec.hb.movRR(x64_v3.R8, x64_v3.RDX); ec.hb.shrImm(x64_v3.R8, 48); ec.hb.cmp32Imm(x64_v3.R8, int(js_val.TAG16_OBJ))
-            let pL1L2 = ec.hb.jccRel32(x64_v3.CC_NE); ec.hb.mov32RR(x64_v3.R8, x64_v3.RDX)
-            ec.hb.cmpMem32ImmSib(x64_v3.R14, x64_v3.R8, 1, 0, int(js_cage.SCHEMA_STRING_OBJ))
-            let pL2L2 = ec.hb.jccRel32(x64_v3.CC_NE); ec.hb.movLoad64Sib(x64_v3.RDX, x64_v3.R14, x64_v3.R8, 1, 8)
-            ec.hb.patchRel32(pL1L2, ec.hb.pos()); ec.hb.patchRel32(pL2L2, ec.hb.pos())
-            ec.hb.movRR(x64_v3.R8, x64_v3.RCX); ec.hb.shrImm(x64_v3.R8, 48); ec.hb.cmp32Imm(x64_v3.R8, int(js_val.TAG16_OBJ))
-            let pR1L2 = ec.hb.jccRel32(x64_v3.CC_NE); ec.hb.mov32RR(x64_v3.R8, x64_v3.RCX)
-            ec.hb.cmpMem32ImmSib(x64_v3.R14, x64_v3.R8, 1, 0, int(js_cage.SCHEMA_STRING_OBJ))
-            let pR2L2 = ec.hb.jccRel32(x64_v3.CC_NE); ec.hb.movLoad64Sib(x64_v3.RCX, x64_v3.R14, x64_v3.R8, 1, 8)
-            ec.hb.patchRel32(pR1L2, ec.hb.pos()); ec.hb.patchRel32(pR2L2, ec.hb.pos()); ec.hb.patchRel32(pSpDirtyL2, ec.hb.pos())
+            if !lhsKnownStr || !rhsKnownStr {
+                ec.hb.cmpMem32Imm(x64_v3.R14, int(js_cage.CAGE_STR_PROTO_DIRTY_OFF), 0)
+                let pSpDirtyL2 = ec.hb.jccRel32(x64_v3.CC_NE)
+                if !lhsKnownStr {
+                    ec.hb.movRR(x64_v3.R8, x64_v3.RDX); ec.hb.shrImm(x64_v3.R8, 48); ec.hb.cmp32Imm(x64_v3.R8, int(js_val.TAG16_OBJ))
+                    let pL1L2 = ec.hb.jccRel32(x64_v3.CC_NE); ec.hb.mov32RR(x64_v3.R8, x64_v3.RDX)
+                    ec.hb.cmpMem32ImmSib(x64_v3.R14, x64_v3.R8, 1, 0, int(js_cage.SCHEMA_STRING_OBJ))
+                    let pL2L2 = ec.hb.jccRel32(x64_v3.CC_NE); ec.hb.movLoad64Sib(x64_v3.RDX, x64_v3.R14, x64_v3.R8, 1, 8)
+                    ec.hb.patchRel32(pL1L2, ec.hb.pos()); ec.hb.patchRel32(pL2L2, ec.hb.pos())
+                }
+                if !rhsKnownStr {
+                    ec.hb.movRR(x64_v3.R8, x64_v3.RCX); ec.hb.shrImm(x64_v3.R8, 48); ec.hb.cmp32Imm(x64_v3.R8, int(js_val.TAG16_OBJ))
+                    let pR1L2 = ec.hb.jccRel32(x64_v3.CC_NE); ec.hb.mov32RR(x64_v3.R8, x64_v3.RCX)
+                    ec.hb.cmpMem32ImmSib(x64_v3.R14, x64_v3.R8, 1, 0, int(js_cage.SCHEMA_STRING_OBJ))
+                    let pR2L2 = ec.hb.jccRel32(x64_v3.CC_NE); ec.hb.movLoad64Sib(x64_v3.RCX, x64_v3.R14, x64_v3.R8, 1, 8)
+                    ec.hb.patchRel32(pR1L2, ec.hb.pos()); ec.hb.patchRel32(pR2L2, ec.hb.pos())
+                }
+                ec.hb.patchRel32(pSpDirtyL2, ec.hb.pos())
+            }
             ec.hb.movImm64(x64_v3.R10, js_val.intBitsToU64(ctx.fastStrAddAddr))
             ec.hb.callReg(x64_v3.R10)
             ec.hb.pop(x64_v3.RCX); ec.hb.pop(x64_v3.RDX)
-            ec.hb.cmpImm(x64_v3.RAX, 0)
+            ec.hb.testRR(x64_v3.RAX, x64_v3.RAX)
             let pAddBridge = ec.hb.jccRel32(x64_v3.CC_E)
             let pAddFastDone = ec.hb.jmpRel32()
             let afterBridgeAdd = ec.hb.pos()
             ec.hb.cmpMem32Imm(x64_v3.R14, int(js_cage.CAGE_EXC_FLAG_OFF), 0)
             append(mut &ec.excRetPatches, ec.hb.jccRel32(x64_v3.CC_NE))
             let addDonePos = ec.hb.pos()
-            ec.hb.patchRel32(pAddIntDone, addDonePos)
-            ec.hb.patchRel32(pAddFltDone, addDonePos)
+            if pAddIntDone >= 0 { ec.hb.patchRel32(pAddIntDone, addDonePos) }
+            if pAddFltDone >= 0 { ec.hb.patchRel32(pAddFltDone, addDonePos) }
             ec.hb.patchRel32(pAddFastDone, addDonePos)
             let coldAdd = ec.cb.pos()
             append(mut &ec.coldLinks, L2ColdLink{hotPatchAt: pAddBridge, coldTarget: coldAdd})
@@ -26635,8 +26662,8 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
             ec.hb.cmpMem32Imm(x64_v3.R14, int(js_cage.CAGE_EXC_FLAG_OFF), 0)
             append(mut &ec.excRetPatches, ec.hb.jccRel32(x64_v3.CC_NE))
             let addDonePos = ec.hb.pos()
-            ec.hb.patchRel32(pAddIntDone, addDonePos)
-            ec.hb.patchRel32(pAddFltDone, addDonePos)
+            if pAddIntDone >= 0 { ec.hb.patchRel32(pAddIntDone, addDonePos) }
+            if pAddFltDone >= 0 { ec.hb.patchRel32(pAddFltDone, addDonePos) }
         }
         storeGprToNode(g, ec, nid, x64_v3.RAX)
         return
@@ -30079,12 +30106,6 @@ fn emitOsrEntryStubs(
         if (mask & (u32(1) << x64_v3.RBP)) != u32(0) { ec.cb.push(x64_v3.RBP) }
         if (mask & (u32(1) << x64_v3.R12)) != u32(0) { ec.cb.push(x64_v3.R12) }
         if ec.frameBytes > 0 { ec.cb.subImm(x64_v3.RSP, ec.frameBytes) }
-        if gcInitSlots > 0 {
-            ec.cb.movImm64(x64_v3.R10, js_val.JS_UNDEF)
-            for sk in 0..gcInitSlots {
-                ec.cb.movStore64(x64_v3.RBX, (g.gcSpillBase + sk) * 8, x64_v3.R10)
-            }
-        }
 
         let nSteps = len(plan)
         let savedAccOff = nSteps * 8
@@ -30552,7 +30573,14 @@ fn emitOsrEntryStubs(
             }
         }
 
-        // All guards passed! Copy every live-in value into its exact L2 physical reg / spill slot.
+        // All guards passed! Zero GC spill & dead Tier-1 slots AFTER reading Tier-1 frame, then copy live-ins!
+        let osrClrEnd = if g.gcSpillBase + gcInitSlots > g.frameSize { g.gcSpillBase + gcInitSlots } else { g.frameSize }
+        if osrClrEnd > g.gcSpillBase {
+            ec.cb.movImm64(x64_v3.R10, js_val.JS_UNDEF)
+            for sk in g.gcSpillBase..osrClrEnd {
+                ec.cb.movStore64(x64_v3.RBX, sk * 8, x64_v3.R10)
+            }
+        }
         var nLive = 0
         for k in 0..nSteps {
             let nid = int(plan[k].nid)
@@ -31013,6 +31041,23 @@ pub fn compileL2(vm: &js_vm.Vm, ctx: &L2JitCtx, fnId: int): L2CompileResult {
     runStrBuilderPass(ctx, mut &lc.g)
     runAllocOptPass(mut &lc.g)
     if !runBackwardScanRegalloc(mut &lc.g) { return emptyResult("regalloc-safepoint-ptr") }
+    // Wave 80A: Compact L2 stack frames — eliminate the unused `[arity+1 .. frameSize)` hole whenever
+    // the function doesn't use `arguments` or upvals! Prevents stale GC refs by construction & kills `clearDeadBase`!
+    let hasLdArgsPre = len(f.code) > 0 && js_bc.opOf(f.code[0]) == js_bc.OP_LD_ARGUMENTS
+    if !hasLdArgsPre && !f.usesUpvals && len(lc.g.blocks) > 0 {
+        var compactBase = lc.g.arity + 1
+        let b0n = &lc.g.blocks[0].nodes
+        for ni in 0..len(b0n) {
+            let pnd = lc.g.nodes[b0n[ni]]
+            if pnd.op == L2_PARAM && (pnd.flags & NF_DEAD) == u16(0) && int(pnd.a) + 1 > compactBase {
+                compactBase = int(pnd.a) + 1
+            }
+        }
+        if compactBase < lc.g.frameSize {
+            lc.g.gcSpillBase = compactBase
+            lc.g.callWinBase = compactBase + lc.g.numGcSpills + 3
+        }
+    }
     if ctx.trace && lc.generalInlineCount > 0 {
         println("  [L2-GINL] fn#" + intToStr(fnId) + " " + f.name + " count=" + intToStr(lc.generalInlineCount) + " addedNodes=" + intToStr(lc.inlinedNodesAdded) + " totalNodes=" + intToStr(len(lc.g.nodes)) + " frames=" + intToStr(len(lc.g.inlineFrames)))
     }
@@ -31737,6 +31782,7 @@ pub fn compileL2(vm: &js_vm.Vm, ctx: &L2JitCtx, fnId: int): L2CompileResult {
         coldLinks: replace(mut &ec.coldLinks, []), hotLinks: replace(mut &ec.hotLinks, []), directCalls: replace(mut &ec.directCalls, []),
         switchPatches: replace(mut &ec.switchPatches, []),
         extraGcSlots: g.numGcSpills,
+        liveSlots: g.callWinBase,
         nodeCount: len(g.nodes),
         regsUsed: regsUsed,
         spillsUsed: g.numNativeSpills + g.numGcSpills,
