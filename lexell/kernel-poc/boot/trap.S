@@ -1426,6 +1426,12 @@ lxl_uart_put_hex_n:
 .Lhex_done:
     ret
 
+/* The Lexell code is linked after this. The compiler puts its functions on 64-byte
+   boundaries of its own object, whose .text asks for only 16: without this, where they
+   fall in a cache line follows the size of this file. A change of 32 bytes here made
+   fork 1.6 % slower. */
+.balign 64, 0x90
+
 .section .rodata
 /* (vector, handler): a new vector goes here and nowhere else. */
 .align 8

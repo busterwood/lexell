@@ -1272,6 +1272,16 @@ In gate 19c's swaps the new kernel was handed up to 32 requests with the server,
 ring, 72 in the overflow pages and 49 lock requests waiting. Every one was answered once:
 the data is as written, the counters the locks guard add up, `e2fsck` is clean.
 
+Fork was 1.7 % slower after this (16.84 to 17.12 us a fork and wait, 30 rounds). It executes
+26 more instructions of 86,764, so it was where the code lay: the Lexell code follows
+`trap.S`, and the compiler's object asks for only 16-byte alignment, so a change of size there
+moved every function inside its cache line. 32 bytes added to the old kernel and nothing else
+cost the same. `trap.S` now ends on 64 bytes. With that the no-change shift costs nothing, and
+old and new kernel are equal over four placements of the functions (+0.7 and +0.8 % against
+the old kernel as it was built). Placement still moves fork by up to 1.8 % either way, as
+other shifts of the same source show; the kernel as built is 1.3 % above the old one as built,
+which happens to lie well.
+
 Still open:
 
 - The kernel parks 64 waiting lock requests on a mount and answers `EAGAIN` to the next.
