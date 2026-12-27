@@ -1132,15 +1132,41 @@ server's time, and can have other teams' requests refused.
   in unused space, so an old server keeps working, and the kernel believes times only from a
   server that says 5. A swap back to an older kernel while requests wait in the added pages
   would lose them.
-- *Cost where nobody else asks* is not zero. A cached 4 KiB write takes 2.67 us instead of 2.55
-  where no second team has used the server, and 2.74 where one has; create + close + unlink 6.8
-  and 7.0 us instead of 6.6 and 6.8. A lock and unlock, or an open and close, that is alone does
-  4 to 7 % fewer a second, and 120 threads of one team reading what is cached 6 % fewer (3 % with
-  60, none with 8). Nothing measurable where the disk is waited for, 1 MiB streams included.
-  Reading no clock for a request (the time trap.S stores at entry will do) and charging nothing
-  while nobody waits did not move the write: what is left is spread over the tag and the queue at
-  submission and the calls at send and answer. `ticksNow()` is not used here: it is RDMSR, which
-  KVM traps, and cost 1 us a request.
+- *Cost where nobody else asks.* Step 4 as first built made a team that is alone 2 to 7 %
+  slower. That is paid back by dropping work the request path did before step 4 too: a request
+  is copied from the queue once, into its slot, without an empty one being filled first; of a
+  path only the bytes in use are copied or cleared; and a call on an open file or a path reads
+  the few fields it needs of the mount entry and copies none. Against the kernel before step 4
+  (QEMU/KVM, virtual-only, 2 vCPUs, one team, everything cached, medians of 14, us a call; for
+  the reads over all threads):
+
+  | | before | step 4 | now | before, after a 2nd team | step 4 | now |
+  |---|---|---|---|---|---|---|
+  | 4 KiB write | 2.58 | 2.67 | 2.42 | 2.56 | 2.75 | 2.50 |
+  | create + close + unlink | 6.63 | 6.84 | 6.51 | 6.65 | 6.94 | 6.64 |
+  | fcntl lock + unlock | 5.86 | 6.09 | 5.63 | 5.87 | 6.20 | 5.77 |
+  | open + close | 3.97 | 4.04 | 3.82 | 3.98 | 4.11 | 3.88 |
+  | 4 KiB read, 8 threads | 1.60 | 1.59 | 1.54 | 1.60 | 1.60 | 1.62 |
+  | 60 threads | 2.32 | 2.33 | 2.27 | 2.31 | 2.29 | 2.24 |
+  | 120 threads | 3.13 | 3.16 | 3.09 | 3.13 | 3.15 | 3.09 |
+
+  `disk_shares.py --only lone_read --cache-mb 128` on 4 vCPUs, calls a second before step 4
+  and now: 428,000 and 432,000 with 8 threads, 602,000 and 639,000 with 60, 545,000 and
+  546,000 with 120. Not taken, as nothing was left to gain or too little: putting a request
+  straight into a slot when nothing waits; reading no counter in `lexfsd` while nobody else
+  asks (25 ns of a create + close + unlink, and it needs the server to say that it knows the
+  wish); a spare page for the overflow. `ticksNow()` is not used in any of this: it is RDMSR,
+  which KVM traps, and cost 1 us a request.
+- *Found on the way, not changed:* a core that runs a program is sent an interrupt for each
+  message of another core (`ring.tryPush`, urgent). How often that happens depends on how
+  long the server's core spends in the kernel, so a faster path can lose by it at one number
+  of threads and win at the next: before these changes 4 threads were 10 % slower than before
+  step 4, with only the first of them 8 threads were 20 % slower and 16 were 17 % faster. With
+  that interrupt switched off (not a fix: a program is then not reached until it enters the
+  kernel) cached reads of 8 to 16 threads are 12 to 38 % faster, before step 4 and now. Beside
+  the hostile team it shows too: `open_busy` 302 calls a second against 325 before these
+  changes and `busy_fsync` 235 against 243 (6 rounds); with the interrupt off the two kernels
+  are equal there.
 - *Not done:* the server's own CPU is not bounded by any of this (step 5), an urgent team's
   requests are ordered but its program still competes for the CPU as before, and a resource
   manager's mounts are served in arrival order.
