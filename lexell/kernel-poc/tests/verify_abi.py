@@ -39,6 +39,7 @@ import "./lexvm"
 import "./net"
 import "./vfs"
 import "./diskq"
+import "./hotswap"
 
 pub fn bspMain(
     a: &ring.KernelMsg,
@@ -78,6 +79,7 @@ pub fn bspMain(
     y3: &net.VipRouteEntry,
     y4: &net.SockLw,
     rp0: &tcb.ReusePortEntry,
+    hs0: &hotswap.SwapBlock,
     z2: &vfs.VfsNode,
     sc: &tcb.ServiceCtx,
     ee: &tcb.EevdfEnt,
@@ -104,7 +106,6 @@ pub fn bspMain(
     c20: &ring.TlbAckCmd,
     c21: &ring.CloneThreadReqCmd,
     c23: &ring.HotswapCoreCmd,
-    c24: &ring.HotswapAckCmd,
     c25: &ring.VfioIrqCmd,
     c26: &ring.FdProxyReqCmd,
     c27: &ring.FdProxyAckCmd,
@@ -134,7 +135,7 @@ pub fn bspMain(
         c07.physAddr + c08.physAddr + c09.physAddr1 + u64(c10.tcbIdx) + c11.physAddr2 +
         c12.physAddr + u64(c13.callerTcbIdx) + c14.physAddr2 + u64(c15.tcbIdx) +
         u64(c16.callerSlot) + c17.status + c18.cr3 + c19.cr3 + c20.epoch +
-        c21.childRsp + c23.enterRip + u64(c24.coreId) + u64(c25.vec) +
+        c21.childRsp + u64(c23.seq) + u64(c25.vec) +
         c26.cr3 + c27.retRax + u64(q1.share.lastKey) + q2.next + q3.present
 }
 """
@@ -290,7 +291,6 @@ ABI_SPECS = [
     }),
     ("CloneThreadReqCmd", "ring_CloneThreadReqCmd", None, 48, {}),
     ("HotswapCoreCmd", "ring_HotswapCoreCmd", None, 48, {}),
-    ("HotswapAckCmd", "ring_HotswapAckCmd", None, 48, {}),
     ("VfioIrqCmd", "ring_VfioIrqCmd", None, 48, {
         "f_vec": 0,
     }),
@@ -525,6 +525,7 @@ ABI_SPECS = [
         "f_rxRingPtr": 56,
         "f_lastFpuTcbPtr": 64,
         "f_fpuPoolPtr": 72,
+        "f_coreId": 140,
         "f_activeIdx": 142,
         "f_bootCoreId": 143,
         "f_schemaVersion": 144,
@@ -713,6 +714,12 @@ ABI_SPECS = [
         "f_dataBase": 128,
         "f_refCountCap": 136,
     }),
+    # trap.S's trampoline and hotswap.lxl's waiting loops use these offsets.
+    ("SwapBlock", "hotswap_SwapBlock", 1280, 2048, {
+        "f_seq": 0, "f_cpus": 4, "f_pdVa": 8, "f_newPd": 16, "f_enterRip": 80, "f_syscallRip": 88,
+        "f_idtrLimit": 96, "f_go": 112, "f_abort": 116, "f_switched": 120, "f_oldPd": 128, "f_startTsc": 192,
+        "f_arrived": 256, "f_flushed": 512, "f_held": 768, "f_leaving": 1024,
+    }),
     ("VirtqDesc", "virtio_blk_VirtqDesc", 16, None, {}),
     ("VirtqUsedElem", "virtio_blk_VirtqUsedElem", 8, None, {}),
     ("VirtioBlkReqHdr", "virtio_blk_VirtioBlkReqHdr", 16, None, {}),
@@ -792,7 +799,7 @@ def verify_assembly_constants() -> None:
     expected_trap = {
         "CL_TICKS": 0, "CL_KERNEL_RSP": 8, "CL_ACTIVE_TCB": 16, "CL_SCRATCH_RSP": 24,
         "CL_ACTIVE_CR3": 32, "CL_ACTIVE_FS": 40, "CL_TX_RING_PTR": 48, "CL_RX_RING_PTR": 56,
-        "CL_LAST_FPU_TCB": 64, "CL_FPU_POOL_PTR": 72,
+        "CL_LAST_FPU_TCB": 64, "CL_FPU_POOL_PTR": 72, "CL_CORE_ID": 140,
         "CL_ACTIVE_IDX": 142, "CL_BOOT_CORE_ID": 143, "CL_SCHEMA_VERSION": 144,
         "CL_IN_RECOVERY": 148, "CL_IN_COMMIT_SECTION": 149, "CL_LAST_SYSCALL_NO": 152, "CL_SOFT_TRAP_MSG_PTR": 160,
         "CL_SOFT_TRAP_MSG_LEN": 168, "CL_SOFT_TRAP_WHERE_PTR": 176,

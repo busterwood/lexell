@@ -773,12 +773,32 @@ def upgrade(c: Cluster) -> None:
     held("after the rollback")
     swap(4, range(3), "upgrade, queues laid out alike")
     held("after the second upgrade")
+    def rollout(image: Path, version: str, canary: int) -> str:
+        """What lexctl says, also when it exits with an error."""
+        try:
+            return c.as_operator("admin", "kernel", "rollout", str(image), "--version", version, "--canary", str(canary))
+        except RuntimeError as exc:
+            return str(exc)
+
+    # The canary is not the leader, which answers for it.
+    lead = int(re.search(r"LEADER=node(\d+)", c.as_operator("status"))[1])
+    canary = 2 if lead == 1 else 1
     old = without_flags(elf[4], c.d / "kernel_old.elf")
-    out = c.as_operator("admin", "kernel", "rollout", str(old), "--version", "0.2.5-gate64", "--canary", "1")
-    if '"status":"ROLLED_BACK"' not in out or "hot-swap refused: the image does not write its own" not in c.console(1):
+    out = rollout(old, "0.2.5-gate64", canary)
+    if ('"status":"REFUSED"' not in out or '"rolledBack":false' not in out or "no-own-vectors" not in out
+            or "hot-swap refused: the image does not write its own" not in c.console(canary)):
         raise RuntimeError(f"a kernel without its own vectors was not refused: {out}")
-    vectors_lead_into(c, 1, elf[4], "a refused kernel")
-    print("  [Gate 64] a kernel that would leave vectors behind is refused, and node 1 runs as it did", flush=True)
+    vectors_lead_into(c, canary, elf[4], "a refused kernel")
+    print(f"  [Gate 64] a kernel that would leave vectors behind is refused, and node {canary} runs as it did", flush=True)
+    # A kernel that never comes back: the node is not reported as rolled back, or as anything else.
+    dead = three.build_lexplex_hotswap_kernel(c.d / "kernel6", "0.2.6-gate64", "v6", queues=0xf2, dies=True)
+    out = rollout(dead, "0.2.6-gate64", canary)
+    if '"status":"CANARY_LOST"' not in out or '"rolledBack":false' not in out or "ROLLED_BACK" in out:
+        raise RuntimeError(f"a node that did not come back was reported otherwise: {out}")
+    print(f"  [Gate 64] a kernel that halts: node {canary} is reported lost, not rolled back", flush=True)
+    c.dev("kill", str(canary))
+    c.dev("boot", str(canary))
+    until(f"node {canary} answers again", 60, lambda: re.search(rf"^node {canary} .* up$", c.dev("status"), re.M))
 
 
 def uid_ranges(c: Cluster) -> None:

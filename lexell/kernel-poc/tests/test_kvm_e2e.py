@@ -1673,7 +1673,18 @@ def test_gate17_wlm_and_channel_programs(tmpdir: Path, kbuild: Path) -> None:
     )
 
 
-def build_hotswap_kernel_v2(v2_dir: Path) -> Path:
+def write_state_mark(out_dir: Path, src_dir: Path = KERNEL_POC / "kernel") -> Path:
+    """state_mark.inc for trap.S and hotswap_v2.S, of the kernel whose sources `src_dir` holds."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    inc = out_dir / "state_mark.inc"
+    run_checked([sys.executable, str(KERNEL_POC / "scripts" / "state_mark.py"), "--lxlc", str(LXLC),
+                 "--src", str(src_dir), "--lib", str(KERNEL_POC / "lib"), "-o", str(inc)], env={"LXL_LIB": str(LXL_LIB)})
+    return inc
+
+
+def build_hotswap_kernel_v2(v2_dir: Path, v2_banner: str = '"0.2.0-hotswap-v2"', opt: str = "-O",
+                            env: dict[str, str] | None = None, edit=None) -> Path:
+    """A kernel to swap to. `edit(src_dir)` changes its sources first."""
     src_dir = v2_dir / "src"
     src_dir.mkdir(parents=True, exist_ok=True)
     for src in (KERNEL_POC / "kernel").glob("*.lxl"):
@@ -1682,21 +1693,23 @@ def build_hotswap_kernel_v2(v2_dir: Path) -> Path:
     sched_path = src_dir / "sched.lxl"
     sched_text = sched_path.read_text()
     v1_banner = '"0.1.0-shared-nothing"'
-    v2_banner = '"0.2.0-hotswap-v2"'
     if v1_banner not in sched_text:
         raise RuntimeError(f"Expected {v1_banner} in kernel/sched.lxl for kernel_v2 build")
     sched_path.write_text(sched_text.replace(v1_banner, v2_banner))
+    if edit:
+        edit(src_dir)
 
     v2_o = v2_dir / "lexell_kernel_v2.o"
     run_checked(
-        [str(LXLC), str(src_dir / "boot.lxl"), "--kernel", "--emit-obj", "-O", "-L", str(KERNEL_POC / "lib"), "-o", str(v2_o)],
-        env={"LXL_LIB": str(LXL_LIB)},
+        [str(LXLC), str(src_dir / "boot.lxl"), "--kernel", "--emit-obj", opt, "-L", str(KERNEL_POC / "lib"), "-o", str(v2_o)],
+        env={"LXL_LIB": str(LXL_LIB), **(env or {})},
     )
 
     hs_o = v2_dir / "hotswap_v2.o"
     trap_o = v2_dir / "trap.o"
-    run_checked([CC, "-m64", "-c", str(KERNEL_POC / "boot" / "hotswap_v2.S"), "-o", str(hs_o)])
-    run_checked([CC, "-m64", "-c", str(KERNEL_POC / "boot" / "trap.S"), "-o", str(trap_o)])
+    write_state_mark(v2_dir, src_dir)
+    run_checked([CC, "-m64", f"-Wa,-I,{v2_dir}", "-c", str(KERNEL_POC / "boot" / "hotswap_v2.S"), "-o", str(hs_o)])
+    run_checked([CC, "-m64", f"-Wa,-I,{v2_dir}", "-c", str(KERNEL_POC / "boot" / "trap.S"), "-o", str(trap_o)])
 
     v2_elf = v2_dir / "kernel_v2.elf"
     run_checked([
@@ -1794,6 +1807,141 @@ def test_gate19_hotswap(tmpdir: Path, kbuild: Path) -> None:
         f"  PASS Gate 19B (Live Hot-Swap): QEMU exit=33, ticks={ticks_b}, syscalls={syscalls_b}, "
         f"preempts={preempts_b}, virtio_irqs={virqs_b}, live_pages={live_b} (== 22 + {mapped_v2_pages}), elapsed={elapsed_b:.2f}s"
     )
+
+
+class EchoServer:
+    """What the guest's network threads talk to, at 10.0.2.2."""
+
+    def __init__(self) -> None:
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(16)
+        self.port = self.sock.getsockname()[1]
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self) -> None:
+        def echo(c: socket.socket) -> None:
+            with c:
+                try:
+                    while data := c.recv(65536):
+                        c.sendall(data)
+                except OSError:
+                    pass
+        while True:
+            try:
+                c, _ = self.sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=echo, args=(c,), daemon=True).start()
+
+    def close(self) -> None:
+        self.sock.close()
+
+
+def run_hotswap_chain(g19c_dir: Path, kbuild: Path, images: dict[str, Path], steps: list[str], smp: int,
+                      net: bool = True, quiet: bool = False) -> str:
+    """Boots `kbuild`'s kernel and has userspace/hotswap_chain_test.c take `steps` under load."""
+    iso_root = g19c_dir / "iso_root"
+    boot_dir = iso_root / "boot"
+    boot_dir.mkdir(parents=True, exist_ok=True)
+    for name in ("kernel.elf", "lexfsd.elf"):
+        shutil.copy2(kbuild / "iso_root" / "boot" / name, boot_dir / name)
+    run_checked([MUSL_GCC, "-static", "-O2", "-Wall", "-pthread", str(KERNEL_POC / "userspace" / "hotswap_chain_test.c"),
+                 "-o", str(boot_dir / "hotswap_chain.elf")])
+
+    echo = EchoServer()
+    conf = f"port {echo.port if net else 0}\ncpus {smp}\nquiet {int(quiet)}\n" + "".join(line + "\n" for line in steps)
+    with tarfile.open(boot_dir / "initrd.tar", "w", format=tarfile.USTAR_FORMAT) as tf:
+        add_tar_bytes(tf, "boot/chain.conf", conf.encode(), 0o644)
+        for name, elf in images.items():
+            add_tar_bytes(tf, f"boot/{name}.elf", elf.read_bytes(), 0o755)
+    (boot_dir / "limine.conf").write_text(
+        "timeout: 0\n\n"
+        "/LexellKernel\n"
+        "    protocol: limine\n"
+        "    kernel_path: boot():/boot/kernel.elf\n"
+        "    module_path: boot():/boot/lexfsd.elf\n"
+        "    module_cmdline: lexfsd\n"
+        "    module_path: boot():/boot/hotswap_chain.elf\n"
+        "    module_cmdline: hotswap_chain\n"
+        "    module_path: boot():/boot/initrd.tar\n"
+        "    module_cmdline: initrd\n"
+    )
+    ext2_img = g19c_dir / "ext2.img"
+    ext2_img.write_bytes(b"\0" * (64 * 1024 * 1024))
+    run_checked(["mke2fs", "-q", "-t", "ext2", "-b", "4096", "-F", "-L", "lexell", str(ext2_img)])
+    iso = g19c_dir / "kernel.iso"
+    build_limine_iso(iso_root, iso)
+    try:
+        rc, log = run_qemu_iso(iso, ext2_img, timeout=90, smp=smp, mem="1G",
+                               extra_args=("-netdev", "user,id=n0", "-device", "virtio-net-pci,netdev=n0,disable-legacy=on"))
+    except subprocess.TimeoutExpired as exc:
+        out = exc.stdout or b""
+        raise RuntimeError("the node stopped answering:\n" + out.decode(errors="replace").replace("\r", "")[-3000:])
+    finally:
+        echo.close()
+    if rc != 33 or f"CHAIN_PASS steps={len(steps)}" not in log:
+        raise RuntimeError(f"QEMU exit {rc}:\n{log[-4000:]}")
+    check = subprocess.run(["e2fsck", "-f", "-n", str(ext2_img)], capture_output=True, text=True, check=False)
+    if check.returncode != 0:
+        raise RuntimeError(f"e2fsck after the swaps:\n{check.stdout}")
+    return log
+
+
+def test_gate19c_hotswap_chain(tmpdir: Path, kbuild: Path) -> None:
+    print("[Gate 19C] One live swap after another, under disk and network load...")
+    d = tmpdir / "gate19c_chain"
+    rel = lambda n: f"0.2.{n}-chain"
+    built = lambda n, **kw: build_hotswap_kernel_v2(d / f"build{n}", f'"{rel(n)}"', **kw)
+    # 3 is larger than 2 and lays its code elsewhere; 4 is smaller than both.
+    images = {"k2": built(2), "k3": built(3, env={"LXL_PADB": "40"}), "k4": built(4, opt="-Os")}
+    # Three that are refused: no vectors of its own, no state mark (header version 3), and the
+    # mark of a kernel that lays out the lexfs channel's state otherwise.
+    def otherwise(src_dir: Path) -> None:
+        f = src_dir / "lexfs.lxl"
+        txt = f.read_text()
+        at = "    pub ovOrdered: u32            // ordered ones in the overflow\n"
+        if txt.count(at) != 1:
+            raise RuntimeError("no LexFsShare to change in kernel/lexfs.lxl")
+        f.write_text(txt.replace(at, at + "    pub another: u32\n"))
+
+    images["vec"] = patched_header(images["k2"], d / "vec.elf", 48, 0)
+    images["old"] = patched_header(images["k2"], d / "old.elf", 8, 3)
+    images["layout"] = built(5, edit=otherwise)
+    said = {"vec": "the image does not write its own interrupt vectors", "old": "the image has no state mark",
+            "layout": "lays out the handed-over state differently"}
+    steps = [f"swap /boot/k2.elf {rel(2)}", "refuse /boot/vec.elf", f"swap /boot/k3.elf {rel(3)}",
+             "refuse /boot/layout.elf", "refuse /boot/old.elf", f"swap /boot/k4.elf {rel(4)}"]
+    queued = dict.fromkeys(("ring", "overflow", "locks"), 0)
+    for smp in (1, 4):
+        log = run_hotswap_chain(d / f"run{smp}", kbuild, images, steps, smp)
+        for line in log.splitlines():
+            if line.startswith(("[chain] ", "[core 0] live hot-swap", "[core 0] hot-swap")):
+                print(f"    {smp} cores: {line}")
+        for name, why in said.items():
+            if why not in log:
+                raise RuntimeError(f"{name}.elf was not refused for its own reason ({why}):\n{log[-4000:]}")
+        if log.count("the cores were stopped for") != 3:
+            raise RuntimeError(f"not three swaps:\n{log[-4000:]}")
+        for key in queued:
+            queued[key] += sum(int(n) for n in re.findall(rf"lexfs hands over .*\b{key}=(\d+)", log))
+    # Requests did wait, in all three places, when a kernel was changed.
+    if not all(queued.values()):
+        raise RuntimeError(f"no swap found requests waiting everywhere: {queued}")
+    print("  PASS Gate 19C")
+
+
+def patched_header(elf: Path, out: Path, at_offset: int, value: int) -> Path:
+    """The kernel with 8 bytes (4 at offset 8) of its hot-swap header set to `value`."""
+    b = bytearray(elf.read_bytes())
+    at, size, n = struct.unpack_from("<Q", b, 32)[0], *struct.unpack_from("<HH", b, 54)
+    for i in range(n):
+        offset, vaddr = struct.unpack_from("<QQ", b, at + i * size + 8)
+        if vaddr == 0xffffffff82000000:
+            struct.pack_into("<I" if at_offset == 8 else "<Q", b, offset + at_offset, value)
+            out.write_bytes(b)
+            return out
+    raise RuntimeError(f"no hot-swap header in {elf}")
 
 
 def test_gate20_native_lexell_app(tmpdir: Path, kbuild: Path) -> None:
@@ -1912,7 +2060,8 @@ def test_gate21_native_kernel_emit_obj(tmpdir: Path, kbuild: Path) -> None:
     kernel_elf = g21_dir / "kernel_native.elf"
 
     run_checked(["as", "--64", str(KERNEL_POC / "boot" / "boot.S"), "-o", str(boot_o)])
-    run_checked(["as", "--64", str(KERNEL_POC / "boot" / "trap.S"), "-o", str(trap_o)])
+    write_state_mark(g21_dir)
+    run_checked(["as", "--64", "-I", str(g21_dir), str(KERNEL_POC / "boot" / "trap.S"), "-o", str(trap_o)])
 
     t_compile = time.monotonic()
     run_checked(
@@ -2438,6 +2587,7 @@ def test_gate23_curl_and_self_hotswap(tmpdir: Path, kbuild: Path) -> None:
             add_tar_bytes(tf, f"src/std/{slib.name}", slib.read_bytes(), 0o644)
         for bname in ("trap.S", "hotswap_v2.S", "kernel_v2.ld"):
             add_tar_bytes(tf, f"src/boot/{bname}", (KERNEL_POC / "boot" / bname).read_bytes(), 0o644)
+        add_tar_bytes(tf, "src/boot/state_mark.inc", write_state_mark(g23b_dir).read_bytes(), 0o644)
 
     (boot_dir_b / "limine.conf").write_text(
         "timeout: 0\n\n"
@@ -5947,6 +6097,8 @@ def main() -> int:
             test_gate17_wlm_and_channel_programs(tmpdir, kbuild)
         if want("19"):
             test_gate19_hotswap(tmpdir, kbuild)
+        if want("19", "19c"):
+            test_gate19c_hotswap_chain(tmpdir, kbuild)
         if want("20"):
             test_gate20_native_lexell_app(tmpdir, kbuild)
         if want("21"):

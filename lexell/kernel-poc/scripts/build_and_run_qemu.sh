@@ -83,7 +83,8 @@ fi
 
 echo "[3/6] Assembling x86_64 Limine bootstrap & single-stack trap stubs..."
 "${AS}" --64 boot/boot.S -o "${BUILD_DIR}/boot.o"
-"${AS}" --64 boot/trap.S -o "${BUILD_DIR}/trap.o"
+python3 scripts/state_mark.py --lxlc "${LEXELLC}" -o "${BUILD_DIR}/state_mark.inc"
+"${AS}" --64 -I "${BUILD_DIR}" boot/trap.S -o "${BUILD_DIR}/trap.o"
 
 KERNEL_ENTRY="kernel/boot.lxl"
 if [ "${PROFILE}" = "server" ]; then

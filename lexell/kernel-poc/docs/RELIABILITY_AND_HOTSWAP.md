@@ -64,20 +64,23 @@ Even when the OS survives a task crash via Ring-0 FRR/FFDC, single-host daemons 
 
 ## 3. Top-of-Loop Per-Core Live Kernel Hot-Swap (`SYS_LEXELL_KEXEC_CORE`)
 
-Every time a LexKernel core enters `scheduleNext`, two architectural guarantees hold:
-1. **Its single 16 KiB kernel stack is 100% empty.** No function frames from old kernel code exist anywhere on the core.
-2. **100% of kernel state lives in `CoreLocal` (`45,472 B <= 64 KiB`, `CORE_SCHEMA_V3`) + boot-carved slabs with zero raw function pointers** (verified automatically by `verify_abi.py`) and an explicit `schemaVersion: u32`. Live kernel version, hot-swap counter, and schema are readable via `/proc/lexkernel` (`kernel_ver`, `hotswaps`, `schema`).
+Every time a LexKernel core is at the top of `scheduleNext`, two things hold:
+1. **Its 16 KiB kernel stack is empty.** No frame of the old kernel is on it.
+2. **The kernel's state is in `CoreLocal` and in frames from its pool, with no function pointers and no stored string literals.** A new kernel reads it where it is. `/proc/lexkernel` says the version, the number of swaps, the schema, and why the last swap was refused (`kernel_ver`, `hotswaps`, `schema`, `swap_refused`).
 
-That makes live kernel upgrades remarkably simple and deterministic:
-1. Map the newly compiled `kernel_v2.elf` into higher-half memory (`0xffffffff82000000`), visible immediately across every process's shared upper-half PML4.
-2. Validate the `HotSwapHeader` magic (`"LXLHSWAP"`) and confirm `expectedSchemaVersion == core.schemaVersion`.
-3. Send `OP_HOTSWAP_CORE` to Core 1 (and other APs). Each core waits until its stack is empty, updates its `MSR_LSTAR` to `v2`'s `syscall_entry`, sends `OP_HOTSWAP_ACK`, and jumps into `v2`'s `scheduleNext` with the exact same `CoreLocal`.
-4. Core 0 updates its own `MSR_LSTAR` and jumps into `v2` — returning `0` to the calling process with its PID, memory, open files, and active pipes completely untouched.
-5. Every core writes all of the shared IDT from `v2`'s own list of vectors as it enters `v2`, with interrupts off: exceptions, timer, wake-up IPI and device interrupts. No vector is left leading into the old kernel. The writes are the same on every core, and each gate changes by aligned 8-byte stores, so a core that takes an interrupt meanwhile gets the old handler or the new one.
+So the running kernel can be replaced, any number of times, while programs run:
+1. **Stage.** Core 0 checks the whole image and copies it into frames and page tables of its own. Nothing is copied over the running kernel. A refusal here (`-EINVAL`, or `-ENOMEM`) frees it all, says why on the serial console, and changes nothing.
+2. **Hold.** Each core is asked to stop at the top of its scheduler, where nothing is half done. If not all have stopped within 2 s, they are let go (`-ETIMEDOUT`).
+3. **Switch.** In a trampoline outside every image, with interrupts off, core 0 points the eight page directory entries of `0xffffffff82000000` to `0xffffffff83000000` at the new frames. Every core flushes its whole TLB and enters the new kernel.
+4. **Enter.** Each core writes the vectors and loads the interrupt table. Core 0 frees the old image's frames. The call returns `0` in the new kernel, to a process with its memory, files and pipes as they were.
 
-An image that does not write its own vectors says so by the flag it lacks in its header (`+48`). The running kernel refuses it (`-EINVAL`, with the reason on the serial console) before it changes anything. Kernels built before this cannot be swapped or rolled back to.
+**What is refused.** An image is taken only if its header has version 4, the state mark of the running kernel and the flag that it writes its own interrupt vectors. The mark is a hash, computed when a kernel is built (`scripts/state_mark.py`), of the layouts of everything a kernel reads from memory it did not make. It covers layouts, not meanings: a field that keeps its type and gets another meaning has to be seen by a person. Kernels built before this have no mark, so **going from them to this one needs a reboot**.
 
-Verified live on KVM (**Gate 19B**): a running process observed `uname().release` transition from `"0.1.0-shared-nothing"` to `"0.2.0-hotswap-v2"` while a forked child streamed 64 pipe chunks across the upgrade with **0 dropped bytes and 0 leaked user frames**.
+**No way back after the switch.** The old image's frames are freed. Going back is another upgrade, to the former image.
+
+**What it costs.** While it swaps, the memory of one more image (about 2.7 MiB). From the first swap on, two pages and one page table. In QEMU/KVM (virtual-only numbers), all cores are stopped together for 7 to 100 us, and the calling program is busy for 2 to 4 ms, most of it staging while the other cores run.
+
+`tests/test_kvm_e2e.py --only 19c` takes a kernel through three swaps and three refused images on 1 and 4 cores, with programs computing, forking, writing with `fsync`, holding file locks and talking over TCP; `e2fsck` is clean afterwards.
 
 ---
 

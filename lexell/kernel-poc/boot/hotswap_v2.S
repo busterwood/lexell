@@ -1,6 +1,8 @@
 /* boot/hotswap_v2.S -- Hot-swap header, entry trampoline & GPR-only runtime stubs for kernel_v2.elf */
 .intel_syntax noprefix
 
+.include "state_mark.inc"
+
 .extern onUserFault
 .extern syscall_entry
 .extern isr_apic_timer
@@ -27,14 +29,14 @@
 .global hotswap_header
 hotswap_header:
     .quad 0x4c584c4853574150      /* +0:  "LXLHSWAP" */
-    .long 3                       /* +8:  CORE_SCHEMA_V3 */
+    .long 4                       /* +8:  HOTSWAP_HDR_VERSION; earlier kernels want 3 */
     .long 2                       /* +12: versionTag = 2 */
     .quad lxl_hotswap_enter       /* +16: enterRip */
     .quad syscall_entry           /* +24: syscallRip */
     .quad isr_apic_timer          /* +32: timerRip */
     .quad isr_virtio_blk          /* +40: blkRip */
     .quad HOTSWAP_OWN_VECTORS     /* +48: flags */
-    .quad 0                       /* +56: reserved1 */
+    .quad LXL_STATE_MARK          /* +56: what this kernel reads of the one before it */
 
 .section .text
 
@@ -49,7 +51,13 @@ lxl_hotswap_enter:
        new kernel while a gate still leads to the old one. rdi, rsi, rdx are kept. */
     mov r8, qword ptr [rdi + CL_IDT_VADDR]
     call lxl_install_vectors
-    mov rcx, 0xff
+    /* Back from the trampoline's IDT to the shared one. */
+    sub rsp, 16
+    mov word ptr [rsp], 0xfff
+    mov qword ptr [rsp + 2], r8
+    lidt [rsp]
+    add rsp, 16
+    mov rcx, 0xfd
     xor r8d, r8d
     xor r9d, r9d
     call onUserFault

@@ -1,6 +1,9 @@
 /* boot/trap.S -- Single-stack x86_64 syscall, timer preemption, VirtIO IRQ & TCB resume */
 .intel_syntax noprefix
 
+/* LXL_STATE_MARK, of this kernel's sources (scripts/state_mark.py). */
+.include "state_mark.inc"
+
 .extern onSyscallTrap
 .extern onTimerPreempt
 .extern onVirtioBlkIrq
@@ -18,6 +21,7 @@
 .equ CL_RX_RING_PTR,   56
 .equ CL_LAST_FPU_TCB,        64
 .equ CL_FPU_POOL_PTR,        72
+.equ CL_CORE_ID,             140
 .equ CL_ACTIVE_IDX,          142
 .equ CL_BOOT_CORE_ID,        143
 .equ CL_SCHEMA_VERSION,      144
@@ -85,6 +89,9 @@
 .equ TCB_ENTRY_MODE,   160
 .equ TCB_FPU_USED,     161
 .equ TCB_FPU_PTR,      192
+/* The trampoline of a live swap and its data page (lxl_swap_tramp below). */
+.equ SWAP_CODE_VA, 0xffffffff83000000
+.equ SWAP_DATA_VA, 0xffffffff83001000
 .equ TCB_PCID_VALID,   201
 .equ TCB_PCID,         202
 .equ TCB_GSBASE,       608
@@ -102,6 +109,16 @@
 /* =========================================================================
  * 1. FAST SYSCALL ENTRY (Ring 3 `syscall` -> MSR_LSTAR)
  * ========================================================================= */
+/* What the kernel's own code cannot name: kernel/hotswap.lxl reads these four words from
+   just below syscall_entry. */
+.align 16
+lxl_swap_info:
+    .quad LXL_STATE_MARK
+    .quad lxl_swap_tramp
+    .quad lxl_swap_tramp_end - lxl_swap_tramp
+    .long lxl_swap_tramp_nmi - lxl_swap_tramp
+    .long lxl_swap_tramp_halt - lxl_swap_tramp
+
 .global syscall_entry
 .align 16
 syscall_entry:
@@ -947,20 +964,115 @@ lxl_do_mwait_idle:
 .align 16
 lxl_do_hotswap:
     cli
-    /* Update MSR_LSTAR (0xC0000082) to v2 syscall_entry */
-    mov rax, qword ptr [rdi + CL_HOTSWAP_SYSCALL_RIP]
-    mov rdx, rax
-    shr rdx, 32
-    mov ecx, 0xc0000082
-    wrmsr
-
-    /* The next kernel writes the vectors itself, on entry. */
-    mov rcx, qword ptr [rdi + CL_HOTSWAP_ENTER_RIP]
     mov rsp, qword ptr [rdi + CL_KERNEL_RSP]
     mov rsi, qword ptr [rdi + CL_TX_RING_PTR]
     mov rdx, qword ptr [rdi + CL_RX_RING_PTR]
     and rsp, -16
-    jmp rcx
+    mov rax, SWAP_CODE_VA
+    jmp rax
+
+/* -------------------------------------------------------------------------
+ * The switch to another kernel (kernel/hotswap.lxl, docs/LEXNET_PLAN.md 11).
+ * This code is not run here: it is copied to a page of its own at SWAP_CODE_VA,
+ * outside every kernel image, so it is position independent. Every core comes
+ * here with interrupts off, rdi = its CoreLocal, rsi and rdx = its rings, and
+ * leaves for the new kernel with them. Core 0 rewrites the page directory
+ * entries of the image's addresses while the others wait. Nothing here can fail.
+ * The data page is hotswap.SwapBlock.
+ * ------------------------------------------------------------------------- */
+.equ SW_SEQ,      0
+.equ SW_CPUS,     4
+.equ SW_PD_VA,    8
+.equ SW_NEW_PD,   16
+.equ SW_ENTER,    80
+.equ SW_SYSCALL,  88
+.equ SW_IDTR,     96
+.equ SW_SWITCHED, 120
+.equ SW_ARRIVED,  256
+.equ SW_FLUSHED,  512
+
+.align 16
+lxl_swap_tramp:
+    cli
+    cld
+    mov rbx, SWAP_DATA_VA
+    mov r14, rsi
+    mov r15, rdx
+    movzx r8d, byte ptr [rdi + CL_CORE_ID]
+    mov r9b, byte ptr [rbx + SW_SEQ]      /* this swap's flags are this, never 0 */
+    lidt [rbx + SW_IDTR]                  /* an NMI must not go into an image that is changing */
+    mov byte ptr [rbx + SW_ARRIVED + r8], r9b
+    test r8d, r8d
+    jnz .Lsw_follow
+    mov ecx, 1
+.Lsw_arrivals:
+    cmp ecx, dword ptr [rbx + SW_CPUS]
+    jae .Lsw_switch
+.Lsw_arrival:
+    cmp byte ptr [rbx + SW_ARRIVED + rcx], r9b
+    je .Lsw_arrived
+    pause
+    jmp .Lsw_arrival
+.Lsw_arrived:
+    inc ecx
+    jmp .Lsw_arrivals
+.Lsw_switch:
+    mov rax, qword ptr [rbx + SW_PD_VA]
+    xor ecx, ecx
+.Lsw_entries:
+    mov rdx, qword ptr [rbx + SW_NEW_PD + rcx * 8]
+    mov qword ptr [rax + rcx * 8], rdx
+    inc ecx
+    cmp ecx, 8
+    jb .Lsw_entries
+    mfence
+    mov byte ptr [rbx + SW_SWITCHED], r9b
+    jmp .Lsw_flush
+.Lsw_follow:
+    cmp byte ptr [rbx + SW_SWITCHED], r9b
+    je .Lsw_flush
+    pause
+    jmp .Lsw_follow
+.Lsw_flush:
+    /* Changing CR4.PGE drops every translation, global ones and every PCID's, and
+       serializes, so what is fetched next is the new image. */
+    mov rax, cr4
+    mov rcx, rax
+    xor rcx, 0x80
+    mov cr4, rcx
+    mov cr4, rax
+    mov byte ptr [rbx + SW_FLUSHED + r8], r9b
+    test r8d, r8d
+    jnz .Lsw_enter
+    /* Core 0 frees the old image's frames, which no core may still translate to. */
+    mov ecx, 1
+.Lsw_flushes:
+    cmp ecx, dword ptr [rbx + SW_CPUS]
+    jae .Lsw_enter
+.Lsw_flushed:
+    cmp byte ptr [rbx + SW_FLUSHED + rcx], r9b
+    je .Lsw_next_flush
+    pause
+    jmp .Lsw_flushed
+.Lsw_next_flush:
+    inc ecx
+    jmp .Lsw_flushes
+.Lsw_enter:
+    mov rax, qword ptr [rbx + SW_SYSCALL]
+    mov rdx, rax
+    shr rdx, 32
+    mov ecx, 0xc0000082                   /* MSR_LSTAR */
+    wrmsr
+    mov rsi, r14
+    mov rdx, r15
+    jmp qword ptr [rbx + SW_ENTER]
+lxl_swap_tramp_nmi:
+    iretq
+lxl_swap_tramp_halt:
+    cli
+    hlt
+    jmp lxl_swap_tramp_halt
+lxl_swap_tramp_end:
 
 .global lxl_acpi_poweroff
 .align 16

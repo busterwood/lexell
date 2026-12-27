@@ -19,6 +19,27 @@ const PF_W: u32 = 2
 pub const HOTSWAP_MAGIC: u64     = 0x4c58_4c48_5357_4150
 // Header flags, at +48: the image writes all its interrupt vectors on entry.
 pub const HOTSWAP_OWN_VECTORS: u64 = 1
+// The header's version. Kernels built before the state mark want 3, and refuse these.
+pub const HOTSWAP_HDR_VERSION: u32 = 4
+
+// Why a swap was refused: stageKernelImage returns 1 to 5, and /proc/lexkernel says the word.
+pub const REFUSED_NONE: u32       = 0
+pub const REFUSED_NOT_KERNEL: u32 = 1
+pub const REFUSED_NO_MARK: u32    = 2
+pub const REFUSED_STATE: u32      = 3
+pub const REFUSED_NO_VECTORS: u32 = 4
+pub const REFUSED_NO_MEMORY: u32  = 5
+pub const REFUSED_CORES: u32      = 6
+
+pub fn refusalWord(why: u32): &str {
+    if why == REFUSED_NOT_KERNEL { return "not-a-kernel-image" }
+    if why == REFUSED_NO_MARK { return "no-state-mark" }
+    if why == REFUSED_STATE { return "state-differs" }
+    if why == REFUSED_NO_VECTORS { return "no-own-vectors" }
+    if why == REFUSED_NO_MEMORY { return "no-memory" }
+    if why == REFUSED_CORES { return "cores-did-not-stop" }
+    return "none"
+}
 pub const HOTSWAP_VADDR_MIN: u64 = 0xffff_ffff_8200_0000
 pub const HOTSWAP_VADDR_MAX: u64 = 0xffff_ffff_8300_0000
 
@@ -172,135 +193,113 @@ pub fn extractInterpPath(image: &[byte], outBuf: mut &[byte]): int {
     return 0
 }
 
-pub fn loadKernelHotswapElf(
+// Stages a kernel image (docs/LEXNET_PLAN.md 11): frames and page tables of its own, with
+// the final protections, for the eight page directory entries from HOTSWAP_VADDR_MIN, which
+// `newPd` gets. Returns a hotswap.REFUSED_* code, 0 when staged; `newPd` is to be freed with
+// freeKernelImage in either case when the image is not used.
+pub fn stageKernelImage(
     pool: mut &pmm.FramePool,
     pm: arch.PhysMapper,
-    kernelCr3: u64,
     image: &[byte],
-    expectedSchema: u32,
-    noVectors: mut &bool      // set if that is why the image was refused
-): Result[bool, &str] {
+    mark: u64,                  // the running kernel's state mark
+    newPd: mut &[u64],
+    enterRip: mut &u64,
+    syscallRip: mut &u64,
+    versionTag: mut &u32
+): u32 {
     var eType: u16      = 0
     var eEntry: u64     = 0
     var ePhoff: u64     = 0
     var ePhentsize: u16 = 0
     var ePhnum: u16     = 0
-    let hdrErr = validateElfHeader(image, mut &eType, mut &eEntry, mut &ePhoff, mut &ePhentsize, mut &ePhnum)
-    if hdrErr != 0 {
-        return Err(elfErrMsg(hdrErr))
+    if validateElfHeader(image, mut &eType, mut &eEntry, mut &ePhoff, mut &ePhentsize, mut &ePhnum) != 0 {
+        return 1
     }
 
+    // The whole image is checked before anything is allocated.
     let imgLen = u64(len(image))
     var hasHeader = false
     for i in 0..int(ePhnum) {
         let phOff = int(ePhoff) + i * int(ePhentsize)
-        if phOff < 0 || phOff + 56 > len(image) {
-            return Err("truncated program header")
-        }
-        let pType = readU32LE(image, phOff + 0)
-        if pType != PT_LOAD {
-            continue
-        }
+        if phOff < 0 || phOff + 56 > len(image) { return 1 }
+        if readU32LE(image, phOff + 0) != PT_LOAD { continue }
         let pOffset = readU64LE(image, phOff + 8)
         let pVaddr  = readU64LE(image, phOff + 16)
         let pFilesz = readU64LE(image, phOff + 32)
         let pMemsz  = readU64LE(image, phOff + 40)
-        if pMemsz == 0 {
-            continue
-        }
-        if pFilesz > pMemsz || pOffset > imgLen || pFilesz > imgLen - pOffset {
-            return Err("invalid hotswap segment bounds")
-        }
-        if pVaddr < HOTSWAP_VADDR_MIN || pMemsz > (HOTSWAP_VADDR_MAX - pVaddr) {
-            return Err("hotswap segment outside 0xffffffff82000000..0xffffffff83000000")
-        }
+        if pMemsz == 0 { continue }
+        if pFilesz > pMemsz || pOffset > imgLen || pFilesz > imgLen - pOffset { return 1 }
+        if pVaddr < HOTSWAP_VADDR_MIN || pVaddr >= HOTSWAP_VADDR_MAX || pMemsz > (HOTSWAP_VADDR_MAX - pVaddr) { return 1 }
+        if (pVaddr & 0xfff) != 0 { return 1 }
         if pVaddr == HOTSWAP_VADDR_MIN {
-            if pFilesz < 64 {
-                return Err("truncated hotswap header")
-            }
-            let magic = readU64LE(image, int(pOffset) + 0)
-            let schema = readU32LE(image, int(pOffset) + 8)
-            if magic != HOTSWAP_MAGIC || schema != expectedSchema {
-                return Err("invalid hotswap magic or schema version")
-            }
+            if pFilesz < 64 || readU64LE(image, int(pOffset)) != HOTSWAP_MAGIC { return 1 }
+            if readU32LE(image, int(pOffset) + 8) != HOTSWAP_HDR_VERSION { return 2 }
+            if readU64LE(image, int(pOffset) + 56) != mark { return 3 }
             // Vectors would be left pointing into whatever lies there now.
-            if (readU64LE(image, int(pOffset) + 48) & HOTSWAP_OWN_VECTORS) == 0 {
-                noVectors = true
-                return Err("the image does not write its own interrupt vectors")
-            }
+            if (readU64LE(image, int(pOffset) + 48) & HOTSWAP_OWN_VECTORS) == 0 { return 4 }
+            versionTag = readU32LE(image, int(pOffset) + 12)
+            enterRip = readU64LE(image, int(pOffset) + 16)
+            syscallRip = readU64LE(image, int(pOffset) + 24)
             hasHeader = true
         }
     }
-    if !hasHeader {
-        return Err("missing hotswap header at 0xffffffff82000000")
-    }
+    if !hasHeader { return 1 }
 
+    var enterInText = false
+    var syscallInText = false
     for i in 0..int(ePhnum) {
         let phOff = int(ePhoff) + i * int(ePhentsize)
-        let pType = readU32LE(image, phOff + 0)
-        if pType != PT_LOAD {
-            continue
-        }
+        if readU32LE(image, phOff + 0) != PT_LOAD { continue }
         let pFlags  = readU32LE(image, phOff + 4)
         let pOffset = readU64LE(image, phOff + 8)
         let pVaddr  = readU64LE(image, phOff + 16)
         let pFilesz = readU64LE(image, phOff + 32)
         let pMemsz  = readU64LE(image, phOff + 40)
-        if pMemsz == 0 {
-            continue
+        if pMemsz == 0 { continue }
+        if (pFlags & PF_X) != 0 {
+            if enterRip >= pVaddr && enterRip < pVaddr + pFilesz { enterInText = true }
+            if syscallRip >= pVaddr && syscallRip < pVaddr + pFilesz { syscallInText = true }
         }
-
-        var pteFlags: u64 = 0
+        var pteFlags: u64 = vm.PTE_PRESENT | vm.PTE_GLOBAL
         if (pFlags & PF_W) != 0 { pteFlags |= vm.PTE_WRITABLE }
         if (pFlags & PF_X) == 0 { pteFlags |= vm.PTE_NX }
 
-        let segStartPage = pVaddr & pmm.PAGE_MASK
-        let segEndPage   = (pVaddr + pMemsz + (pmm.PAGE_SIZE - 1)) & pmm.PAGE_MASK
-        var pageVa = segStartPage
-        while pageVa < segEndPage {
-            match vm.lookupKernelPage(pm, kernelCr3, pageVa) {
-                Some(existingPhys) {
-                    let _ = try vm.mapKernelPage(pool, pm, kernelCr3, pageVa, existingPhys, pteFlags | vm.PTE_WRITABLE)
-                }
-                None {
-                    let frame = match pool.allocZeroed(pm) {
-                        Some(f) { f }
-                        None    { return Err("out of physical frames for hotswap image") }
-                    }
-                    match vm.mapKernelPage(pool, pm, kernelCr3, pageVa, frame, pteFlags) {
-                        Ok(_)  {}
-                        Err(_) {
-                            pool.freeFrame(pm, frame)
-                            return Err("hotswap page mapping failed")
-                        }
-                    }
-                }
+        var done: u64 = 0
+        while done < pMemsz {
+            let va = pVaddr + done
+            let chunk = int((va - HOTSWAP_VADDR_MIN) >> 21)
+            if newPd[chunk] == 0 {
+                let pt = match pool.allocZeroed(pm) { Some(f) { f } None { return 5 } }
+                newPd[chunk] = pt | vm.PTE_PRESENT | vm.PTE_WRITABLE
             }
-            pageVa += pmm.PAGE_SIZE
-        }
-
-        var copied: u64 = 0
-        while copied < pFilesz {
-            let dstVa    = pVaddr + copied
-            let pageOff  = int(dstVa & 0xfff)
-            let chunkMax = int(pmm.PAGE_SIZE) - pageOff
-            let rem      = int(pFilesz - copied)
-            let chunk    = if rem < chunkMax { rem } else { chunkMax }
-
-            let physPage = match vm.lookupKernelPage(pm, kernelCr3, dstVa & pmm.PAGE_MASK) {
-                Some(p) { p }
-                None    { return Err("hotswap page lookup failed") }
+            let pt = pm.sliceMut[u64](newPd[chunk] & vm.PTE_ADDR_MASK, 512)
+            let at = int((va >> 12) & 511)
+            if pt[at] != 0 { return 1 }     // two segments in one page
+            let frame = match pool.allocZeroed(pm) { Some(f) { f } None { return 5 } }
+            pt[at] = frame | pteFlags
+            if done < pFilesz {             // what follows the file's bytes stays zero
+                let n = int(if pFilesz - done < pmm.PAGE_SIZE { pFilesz - done } else { pmm.PAGE_SIZE })
+                let dst = pm.sliceMut[byte](frame, 4096)
+                let from = int(pOffset + done)
+                for k in 0..n { dst[k] = image[from + k] }
             }
-            let dstBytes = pm.sliceMut[byte](physPage, 4096)
-            let srcStart = int(pOffset + copied)
-            for b in 0..chunk {
-                dstBytes[pageOff + b] = image[srcStart + b]
-            }
-            copied += u64(chunk)
+            done += pmm.PAGE_SIZE
         }
     }
+    if !enterInText || !syscallInText { return 1 }
+    return 0
+}
 
-    return Ok(true)
+// Gives back the frames and page tables of an image's page directory entries.
+pub fn freeKernelImage(pool: mut &pmm.FramePool, pm: arch.PhysMapper, pdEntries: &[u64]) {
+    for e in pdEntries {
+        if (e & vm.PTE_PRESENT) == 0 || (e & vm.PTE_HUGE) != 0 { continue }
+        let pt = pm.sliceMut[u64](e & vm.PTE_ADDR_MASK, 512)
+        for i in 0..512 {
+            if (pt[i] & vm.PTE_PRESENT) != 0 { pool.freeFrame(pm, pt[i] & vm.PTE_ADDR_MASK) }
+        }
+        pool.freeFrame(pm, e & vm.PTE_ADDR_MASK)
+    }
 }
 
 pub fn mapVdsoPages(

@@ -1,4 +1,9 @@
-// kernel/hotswap.lxl -- SYS_LEXELL_KEXEC_CORE loader, CORE_SCHEMA_V3 validation & hotswapAck handling
+// kernel/hotswap.lxl -- SYS_LEXELL_KEXEC_CORE: swapping the running kernel (docs/LEXNET_PLAN.md 11)
+//
+// The new image is staged in frames and page tables of its own while everything runs. Then
+// every core is held at the top of its scheduler (sched.holdForSwap, sched.coordinateSwap),
+// and in a trampoline outside every image (trap.S, lxl_swap_tramp) core 0 points the page
+// directory at the staged tables. Nothing of the old image is written over.
 import "arch"
 import "./pmm"
 import "./vm"
@@ -6,6 +11,91 @@ import "./tcb"
 import "./ring"
 import "./elf"
 import "./fdops"
+import "./lexfs"
+
+// Outside [elf.HOTSWAP_VADDR_MIN, elf.HOTSWAP_VADDR_MAX): no image is ever there (trap.S).
+pub const SWAP_CODE_VA: u64 = 0xffff_ffff_8300_0000
+pub const SWAP_DATA_VA: u64 = 0xffff_ffff_8300_1000
+
+// Offsets in SwapBlock of what is read while another core writes it.
+const SWAP_HELD: u64    = 768
+const SWAP_LEAVING: u64 = 1024
+const SWAP_IDT: u64     = 2048
+const SWAP_IDT_GATES: int = 19      // the exceptions up to the machine check
+
+// The data page. The new kernel reads what the old one wrote here, and trap.S knows the
+// offsets up to `flushed` (tests/verify_abi.py checks them).
+pub type SwapBlock = extern value record {
+    pub seq: u32                 // +0    this attempt; its low byte, never 0, is its flag
+    pub cpus: u32                // +4
+    pub pdVa: u64                // +8    the page directory entries of the image's addresses
+    pub newPd: [8]u64            // +16
+    pub enterRip: u64            // +80
+    pub syscallRip: u64          // +88
+    pub idtrLimit: u16           // +96   the trampoline's IDT
+    pub idtrBase: [8]byte        // +98
+    pad0: [6]byte
+    pub go: u32                  // +112  = seq: leave for the trampoline
+    pub abort: u32               // +116  = seq: go on as before
+    pub switched: byte           // +120
+    pad1: [7]byte
+    pub oldPd: [8]u64            // +128  what the new kernel frees
+    pub startTsc: u64            // +192  when core 0 asked the others to stop
+    pub versionTag: u32          // +200
+    pad2: [52]byte
+    pub arrived: [256]byte       // +256  trampoline
+    pub flushed: [256]byte       // +512  trampoline
+    pub held: [256]byte          // +768
+    pub leaving: [256]byte       // +1024
+}
+
+fn refusalText(why: u32): &str {
+    if why == elf.REFUSED_NOT_KERNEL { return "not a kernel image to swap to" }
+    if why == elf.REFUSED_NO_MARK { return "the image has no state mark: it was built before kernels had one" }
+    if why == elf.REFUSED_STATE { return "the image lays out the handed-over state differently (its state mark is another)" }
+    if why == elf.REFUSED_NO_VECTORS { return "the image does not write its own interrupt vectors (built before this kernel could swap to it)" }
+    if why == elf.REFUSED_NO_MEMORY { return "out of memory for the image" }
+    if why == elf.REFUSED_CORES { return "not every core stopped in time" }
+    return "?"
+}
+
+// Says why, and returns the errno of the system call. The running kernel is as it was.
+pub fn refuse(core: mut &tcb.CoreLocal, why: u32): u64 {
+    core.swapRefused = why
+    core.serial.writeStr("[core 0] hot-swap refused: ")
+    core.serial.writeStr(refusalText(why))
+    core.serial.writeStr("; the running kernel is unchanged\n")
+    if why == elf.REFUSED_NO_MEMORY { return ~u64(11) }   // -ENOMEM
+    if why == elf.REFUSED_CORES { return ~u64(109) }      // -ETIMEDOUT
+    return ~u64(21)                                   // -EINVAL
+}
+
+// The words trap.S keeps below syscall_entry: the running kernel's state mark, its
+// trampoline and its length, and the offsets in it of its NMI and halt handlers.
+fn swapInfo(): &[u64] {
+    return arch.virtSlice[u64](arch.syscallEntryAddr() - 32, 4)
+}
+
+pub fn flagTag(seq: u32): byte { return byte(seq & 0xff) }
+
+pub fn setHeld(c: int, tag: byte) { arch.mmioWrite8(SWAP_DATA_VA + SWAP_HELD + u64(c), tag) }
+pub fn setLeaving(c: int, tag: byte) { arch.mmioWrite8(SWAP_DATA_VA + SWAP_LEAVING + u64(c), tag) }
+pub fn isHeld(c: int, tag: byte): bool { return arch.mmioRead8(SWAP_DATA_VA + SWAP_HELD + u64(c)) == tag }
+
+// The first core from 1 on that is not held, or 0.
+pub fn notHeld(cpus: int, tag: byte): int {
+    for c in 1..cpus {
+        if !isHeld(c, tag) { return c }
+    }
+    return 0
+}
+
+pub fn notLeaving(cpus: int, tag: byte): int {
+    for c in 1..cpus {
+        if arch.mmioRead8(SWAP_DATA_VA + SWAP_LEAVING + u64(c)) != tag { return c }
+    }
+    return 0
+}
 
 fn pushRingSpin(core: &tcb.CoreLocal, r: mut &ring.SpscRing, msg: ring.KernelMsg) {
     r.pushSpin(msg, core.waitKind, core.ringWaitCycles())
@@ -27,11 +117,18 @@ fn sendHotswapToCore(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, targe
     }
 }
 
-pub fn handleHotswapAckMsg(core: mut &tcb.CoreLocal, msg: ring.KernelMsg) {
-    let cmd = msg.decodeHotswapAck()
-    if cmd.coreId > 0 && int(cmd.coreId) < tcb.MAX_CORES {
-        core.hotswapAckedMask.set(int(cmd.coreId))
+// Asks every other core to stop at its next safe point.
+pub fn askCoresToHold(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, seq: u32) {
+    let msg = ring.KernelMsg.hotswapCore(0, ring.HotswapCoreCmd{seq: seq, pad: 0})
+    for c in 1..tcb.MAX_CORES {
+        if c < int(core.cpuCount) { sendHotswapToCore(core, txPeer, byte(c), msg) }
     }
+}
+
+// A core only notes it: the message may be read in the middle of a system call, and a core
+// stops where nothing is half done.
+pub fn handleHotswapCoreMsg(core: mut &tcb.CoreLocal, msg: ring.KernelMsg) {
+    core.swapHold = msg.decodeHotswapCore().seq
 }
 
 fn markInboundPendingForHotswap(core: mut &tcb.CoreLocal) {
@@ -47,58 +144,83 @@ fn markInboundPendingForHotswap(core: mut &tcb.CoreLocal) {
     }
 }
 
-pub fn handleHotswapCoreMsg(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, msg: ring.KernelMsg) {
-    let cmd = msg.decodeHotswapCore()
-    if cmd.expectedSchema == core.schemaVersion &&
-       cmd.enterRip >= elf.HOTSWAP_VADDR_MIN &&
-       cmd.syscallRip >= elf.HOTSWAP_VADDR_MIN {
-        if core.activeSlot() >= 0 {
-            core.enqueueReadySlot(u16(core.activeSlot()))
-            core.clearActiveSlot()
-            core.activeTcbPtr = 0
-        }
-        if core.kernelCr3 != 0 {
-            core.pendingInvlpgCount = 0
-            if core.hasPcid != 0 {
-                for t in 0..core.tcbLoopEnd() { core.tcbPtr(t)[0].pcidValid = byte(0) }
-            }
-            arch.writeCr3(core.kernelCr3)
-            core.activeCr3 = core.kernelCr3
-        } else {
-            arch.writeCr3(arch.readCr3())
-        }
-        pushRingSpin(core, txPeer, ring.KernelMsg.hotswapAck(core.coreId, cmd.versionTag))
-        core.hotswapEnterRip   = cmd.enterRip
-        core.hotswapSyscallRip = cmd.syscallRip
-        core.hotswapTimerRip   = cmd.timerRip
-        core.hotswapBlkRip     = cmd.blkRip
-        core.kernelVersion     = cmd.versionTag
-        core.hotswapCount     += 1
-        markInboundPendingForHotswap(core)
-        arch.jumpHotswapRaw(arch.addrOf[tcb.CoreLocal](core))
+// Kernel page tables, no thread, no translation left to drop later.
+pub fn parkOnKernelTables(core: mut &tcb.CoreLocal) {
+    if core.activeSlot() >= 0 {
+        core.enqueueReadySlot(u16(core.activeSlot()))
+        core.clearActiveSlot()
+        core.activeTcbPtr = 0
     }
+    if core.kernelCr3 != 0 && core.activeCr3 != core.kernelCr3 {
+        core.pendingInvlpgCount = 0
+        if core.hasPcid != 0 {
+            for t in 0..core.tcbLoopEnd() { core.tcbPtr(t)[0].pcidValid = byte(0) }
+        }
+        arch.writeCr3(core.kernelCr3)
+        core.activeCr3 = core.kernelCr3
+    }
+}
+
+// The last of the old kernel on a core: into the trampoline, and out of it in the new one.
+pub fn leaveForNewKernel(core: mut &tcb.CoreLocal): never {
+    parkOnKernelTables(core)
+    core.swapHold      = 0
+    core.kernelVersion = arch.virtSlice[SwapBlock](SWAP_DATA_VA, 1)[0].versionTag
+    core.hotswapCount += 1
+    markInboundPendingForHotswap(core)
+    arch.jumpHotswapRaw(arch.addrOf[tcb.CoreLocal](core))
 }
 
 pub type HotswapPlan = value record {
-    pub enterRip: u64
-    pub syscallRip: u64
-    pub timerRip: u64
-    pub blkRip: u64
-    pub versionTag: u32
+    pub seq: u32
     pub pad: u32
-    pub expectedMask: tcb.CoreMask
 }
 
 pub fn emptyHotswapPlan(): HotswapPlan {
-    return HotswapPlan{
-        enterRip: 0, syscallRip: 0, timerRip: 0, blkRip: 0,
-        versionTag: 0, pad: 0, expectedMask: tcb.CoreMask.empty()
-    }
+    return HotswapPlan{seq: 0, pad: 0}
 }
 
+fn mapSwapPage(pool: mut &pmm.FramePool, pm: arch.PhysMapper, kernelCr3: u64, va: u64, flags: u64): u64 {
+    match vm.lookupKernelPage(pm, kernelCr3, va) {
+        Some(p) { return p }
+        None {}
+    }
+    let frame = match pool.allocZeroed(pm) { Some(f) { f } None { return 0 } }
+    match vm.mapKernelPage(pool, pm, kernelCr3, va, frame, flags) {
+        Ok(_)  { return frame }
+        Err(_) { pool.freeFrame(pm, frame) }
+    }
+    return 0
+}
+
+// The trampoline's page, its data page, and what takes an NMI or a machine check there.
+fn setUpTrampoline(pool: mut &pmm.FramePool, pm: arch.PhysMapper, kernelCr3: u64): bool {
+    let codePhys = mapSwapPage(pool, pm, kernelCr3, SWAP_CODE_VA, 0)
+    let dataPhys = mapSwapPage(pool, pm, kernelCr3, SWAP_DATA_VA, vm.PTE_WRITABLE | vm.PTE_NX)
+    if codePhys == 0 || dataPhys == 0 { return false }
+    let info = swapInfo()
+    let len = int(info[2])
+    if len <= 0 || len > 4096 { return false }
+    let from = arch.virtBytes(info[1], len)
+    let code = pm.sliceMut[byte](codePhys, 4096)
+    for i in 0..len { code[i] = from[i] }
+
+    let nmi = SWAP_CODE_VA + (info[3] & 0xffff_ffff)
+    let halt = SWAP_CODE_VA + (info[3] >> 32)
+    let idt = arch.virtSliceMut[u64](SWAP_DATA_VA + SWAP_IDT, SWAP_IDT_GATES * 2)
+    for v in 0..SWAP_IDT_GATES {
+        let h = if v == 2 { nmi } else { halt }
+        // present, ring 0 interrupt gate, IST 0, CS 0x08
+        idt[v * 2] = (h & 0xffff) | (u64(0x0008) << 16) | (u64(0x8e00) << 32) | (((h >> 16) & 0xffff) << 48)
+        idt[v * 2 + 1] = h >> 32
+    }
+    return true
+}
+
+// Stages the image at `pathVa` and writes the data page. Nothing of the running kernel has
+// changed; `abortSwap` gives it all back.
 pub fn prepareKexecCore(
     core: mut &tcb.CoreLocal,
-    txPeer: mut &ring.SpscRing,
     pm: arch.PhysMapper,
     idx: int,
     pathVa: u64,
@@ -116,6 +238,9 @@ pub fn prepareKexecCore(
     if vIdx < 0 || core.vfs.nodes()[vIdx].isDir || core.vfs.nodes()[vIdx].size == 0 || core.vfs.nodes()[vIdx].dataAddr == 0 {
         return ~u64(1) // -ENOENT
     }
+    let pdPhys = vm.kernelPdPhys(pm, core.kernelCr3, elf.HOTSWAP_VADDR_MIN)
+    if pdPhys == 0 { return refuse(core, elf.REFUSED_NOT_KERNEL) }
+
     var tmpBufPhys: u64 = 0
     var tmpBufPages = 0
     let kSize = int(core.vfs.nodes()[vIdx].size)
@@ -126,115 +251,141 @@ pub fn prepareKexecCore(
                 tmpBufPhys = tp
                 let _r = core.vfs.readFile(pm, vIdx, 0, pm.sliceMut[byte](tp, kSize))
             }
-            None { return ~u64(11) }
+            None { return refuse(core, elf.REFUSED_NO_MEMORY) }
         }
     }
     let beforePages = core.pool.livePages()
-    var loadOk = false
-    var noVectors = false
+    var newPd: [8]u64 = [0; 8]
+    var enterRip: u64 = 0
+    var syscallRip: u64 = 0
+    var versionTag: u32 = 0
+    var why = elf.REFUSED_NONE
+    let mark = swapInfo()[0]
     if core.vfs.nodes()[vIdx].isInitrd {
-        let elfBytes = arch.bootModuleSlice(core.vfs.nodes()[vIdx].dataAddr, u64(kSize))
-        match elf.loadKernelHotswapElf(mut &core.pool, pm, core.kernelCr3, elfBytes, core.schemaVersion, mut &noVectors) {
-            Ok(_) { loadOk = true }
-            Err(_) {}
-        }
-    } else if tmpBufPhys != 0 {
-        let elfBytes = pm.sliceMut[byte](tmpBufPhys, kSize)
-        match elf.loadKernelHotswapElf(mut &core.pool, pm, core.kernelCr3, elfBytes, core.schemaVersion, mut &noVectors) {
-            Ok(_) { loadOk = true }
-            Err(_) {}
-        }
+        let bytes = arch.bootModuleSlice(core.vfs.nodes()[vIdx].dataAddr, u64(kSize))
+        why = elf.stageKernelImage(mut &core.pool, pm, bytes, mark, mut &newPd, mut &enterRip, mut &syscallRip, mut &versionTag)
     } else {
-        let elfBytes = pm.sliceMut[byte](core.vfs.nodes()[vIdx].dataAddr, kSize)
-        match elf.loadKernelHotswapElf(mut &core.pool, pm, core.kernelCr3, elfBytes, core.schemaVersion, mut &noVectors) {
-            Ok(_) { loadOk = true }
-            Err(_) {}
-        }
+        let at = if tmpBufPhys != 0 { tmpBufPhys } else { core.vfs.nodes()[vIdx].dataAddr }
+        let bytes = pm.sliceMut[byte](at, kSize)
+        why = elf.stageKernelImage(mut &core.pool, pm, bytes, mark, mut &newPd, mut &enterRip, mut &syscallRip, mut &versionTag)
     }
-    let afterPages = core.pool.livePages()
+    if why == elf.REFUSED_NONE && !setUpTrampoline(mut &core.pool, pm, core.kernelCr3) {
+        why = elf.REFUSED_NO_MEMORY
+    }
+    // Counted while the file's buffer is still held: the image stays, the buffer goes.
+    let mapped = core.pool.livePages() - beforePages
     if tmpBufPhys != 0 {
         for p in 0..tmpBufPages { core.pool.freeFrame(pm, tmpBufPhys + u64(p) * pmm.PAGE_SIZE) }
     }
-    if !loadOk {
-        if noVectors {
-            core.serial.writeStr("[core 0] hot-swap refused: the image does not write its own interrupt vectors (built before this kernel could swap to it)\n")
-        }
-        return ~u64(21) // -EINVAL
+    if why != elf.REFUSED_NONE {
+        elf.freeKernelImage(mut &core.pool, pm, &newPd)
+        return refuse(core, why)
     }
-    core.hotswapMappedPages = u32(afterPages - beforePages)
+    core.hotswapMappedPages = u32(mapped)
 
-    if core.activeCr3 != 0 && arch.cr3Phys(core.activeCr3) == arch.cr3Phys(core.tcbPtr(idx)[0].regs.cr3) {
-        arch.writeCr3(core.activeCr3)
-    } else {
-        arch.writeCr3(arch.readCr3())
+    let b = mut &arch.virtSliceMut[SwapBlock](SWAP_DATA_VA, 1)[0]
+    var seq = b.seq +% 1
+    if flagTag(seq) == 0 { seq = seq +% 1 }
+    // No core is in a trampoline now: the flags of earlier swaps go.
+    let flags = arch.virtSliceMut[u64](SWAP_DATA_VA + 256, 128)
+    for i in 0..128 { flags[i] = 0 }
+    b.seq = seq
+    b.cpus = u32(core.cpuCount)
+    let pdVa = core.hhdmBase + pdPhys + u64((elf.HOTSWAP_VADDR_MIN >> 21) & 511) * 8
+    b.pdVa = pdVa
+    let pd = arch.virtSliceMut[u64](pdVa, 8)
+    for i in 0..8 {
+        b.newPd[i] = newPd[i]
+        b.oldPd[i] = pd[i]
     }
-
-    let hdr            = arch.virtBytes(elf.HOTSWAP_VADDR_MIN, 64)
-    let magic          = ring.getU64LE(hdr, 0)
-    let expectedSchema = ring.getU32LE(hdr, 8)
-    let versionTag     = ring.getU32LE(hdr, 12)
-    let enterRip       = ring.getU64LE(hdr, 16)
-    let syscallRip     = ring.getU64LE(hdr, 24)
-    let timerRip       = ring.getU64LE(hdr, 32)
-    let blkRip         = ring.getU64LE(hdr, 40)
-
-    if magic != elf.HOTSWAP_MAGIC || expectedSchema != core.schemaVersion ||
-       enterRip < elf.HOTSWAP_VADDR_MIN || syscallRip < elf.HOTSWAP_VADDR_MIN ||
-       timerRip < elf.HOTSWAP_VADDR_MIN || blkRip < elf.HOTSWAP_VADDR_MIN {
-        return ~u64(21) // -EINVAL
-    }
-
-    var expectedMask = tcb.CoreMask.empty()
-    if core.cpuCount > 1 {
-        core.hotswapAckedMask = tcb.CoreMask.empty()
-        let cmd = ring.HotswapCoreCmd{
-            enterRip: enterRip,
-            syscallRip: syscallRip,
-            timerRip: timerRip,
-            blkRip: blkRip,
-            versionTag: versionTag,
-            expectedSchema: expectedSchema
-        }
-        let msg = ring.KernelMsg.hotswapCore(0, cmd)
-        pushRingSpin(core, txPeer, msg)
-        for c in 2..tcb.MAX_CORES {
-            if c < int(core.cpuCount) {
-                sendHotswapToCore(core, txPeer, byte(c), msg)
-            }
-        }
-        for c in 1..tcb.MAX_CORES {
-            if c < int(core.cpuCount) {
-                expectedMask.set(c)
-            }
-        }
-    }
-    outPlan = HotswapPlan{
-        enterRip: enterRip,
-        syscallRip: syscallRip,
-        timerRip: timerRip,
-        blkRip: blkRip,
-        versionTag: versionTag,
-        pad: 0,
-        expectedMask: expectedMask
-    }
+    b.enterRip = enterRip
+    b.syscallRip = syscallRip
+    b.versionTag = versionTag
+    b.idtrLimit = u16(SWAP_IDT_GATES * 16 - 1)
+    let idtAt = SWAP_DATA_VA + SWAP_IDT
+    for i in 0..8 { b.idtrBase[i] = byte((idtAt >> (i * 8)) & 0xff) }
+    b.switched = byte(0)
+    b.startTsc = arch.rdtsc()
+    outPlan = HotswapPlan{seq: seq, pad: 0}
     return u64(0)
 }
 
-pub fn finishKexecCore(core: mut &tcb.CoreLocal, idx: int, plan: &HotswapPlan): never {
+// The cores that were held go on in the old kernel, and the staged image is given back.
+pub fn abortSwap(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, plan: &HotswapPlan) {
+    let b = mut &arch.virtSliceMut[SwapBlock](SWAP_DATA_VA, 1)[0]
+    arch.storeReleaseU32(mut &b.abort, plan.seq)
+    var staged: [8]u64 = [0; 8]
+    for i in 0..8 { staged[i] = b.newPd[i] }
+    elf.freeKernelImage(mut &core.pool, pm, &staged)
+}
+
+// Core 0, once every other core has left for the trampoline.
+pub fn commitKexecCore(core: mut &tcb.CoreLocal, idx: int): never {
+    // The caller, unless a message ended it while the cores were stopping.
+    var live = false
+    match core.tcbPtrRo(idx)[0].state {
+        tcb.TaskState.Free, tcb.TaskState.Zombie {}
+        else { live = true }
+    }
+    core.clearActiveSlot()
+    core.activeTcbPtr = 0
+    if live {
+        core.tcbPtr(idx)[0].regs.rax = u64(0)
+        core.enqueueReadySlot(u16(idx))
+    }
+    core.swapRefused = elf.REFUSED_NONE
+    leaveForNewKernel(core)
+}
+
+// What the file system's requests look like in the state the new kernel was handed.
+fn sayHandedOver(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
+    for slot in 0..lexfs.MAX_CORE_LEXFS_SLOTS {
+        if slot > 0 && core.extraLexFsSlots[slot - 1] == 0 { continue }
+        let fs = core.lexfsPtrRo(slot)
+        if fs.chanPagesPhys == 0 { continue }
+        let cs = mut &pm.sliceMut[lexfs.LexFsChanState](fs.chanPagesPhys, 1)[0]
+        var busy: u64 = 0
+        for i in 0..lexfs.LEXFS_CHAN_SLOTS {
+            if (fs.activeMask & (u32(1) << i)) != 0 { busy += 1 }
+        }
+        var locks: u64 = 0
+        for i in 0..lexfs.LEXFS_CHAN_LOCK_WAITERS {
+            if cs.lockWaiterTokens[i] != 0 { locks += 1 }
+        }
+        let ov = u64(cs.share.ovCount)
+        core.serial.writeStr("[core 0] live hot-swap: lexfs hands over slots=")
+        core.serial.writeU64(busy)
+        core.serial.writeStr(" ring=")
+        core.serial.writeU64(u64(fs.waitCount) - ov)
+        core.serial.writeStr(" overflow=")
+        core.serial.writeU64(ov)
+        core.serial.writeStr(" locks=")
+        core.serial.writeU64(locks)
+        core.serial.writeStr("\n")
+    }
+}
+
+// First thing of a kernel swapped in (hotswap_v2.S). Core 0 gives back the old image's
+// frames: every core has flushed its translations since they were last used.
+pub fn onSwapEntered(core: mut &tcb.CoreLocal) {
+    core.swapHold = 0
+    if core.coreId != 0 { return }
+    let pm = arch.PhysMapper.newWithInvpcid(core.hhdmBase, core.hasInvpcid != 0)
+    let b = mut &arch.virtSliceMut[SwapBlock](SWAP_DATA_VA, 1)[0]
+    // Read before the frames are given back: the other cores run again by now.
+    let stopped = if core.tscPerUs != 0 { (arch.rdtsc() -% b.startTsc) / core.tscPerUs } else { u64(0) }
+    var old: [8]u64 = [0; 8]
+    for i in 0..8 {
+        old[i] = b.oldPd[i]
+        b.oldPd[i] = 0
+    }
+    elf.freeKernelImage(mut &core.pool, pm, &old)
+    sayHandedOver(core, pm)
+    // Said here, not while the cores are stopped: the console is slow.
     core.serial.writeStr("[core 0] live hot-swap -> kernel v2 (0xffffffff82000000, mapped ")
     core.serial.writeU64(u64(core.hotswapMappedPages))
     core.serial.writeStr(" pages, 0 dropped tasks)\n")
-
-    core.tcbPtr(idx)[0].regs.rax = u64(0)
-    core.enqueueReadySlot(u16(idx))
-    core.clearActiveSlot()
-    core.activeTcbPtr      = 0
-    core.hotswapEnterRip   = plan.enterRip
-    core.hotswapSyscallRip = plan.syscallRip
-    core.hotswapTimerRip   = plan.timerRip
-    core.hotswapBlkRip     = plan.blkRip
-    core.kernelVersion     = plan.versionTag
-    core.hotswapCount     += 1
-    markInboundPendingForHotswap(core)
-    arch.jumpHotswapRaw(arch.addrOf[tcb.CoreLocal](core))
+    core.serial.writeStr("[core 0] live hot-swap: the cores were stopped for ")
+    core.serial.writeU64(stopped)
+    core.serial.writeStr(" us\n")
 }

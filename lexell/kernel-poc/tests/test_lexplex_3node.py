@@ -957,9 +957,11 @@ def test_gate49b_nonstop_failover_and_partition_policies(tmpdir: Path, kbuild: P
     )
 
 
-def build_lexplex_hotswap_kernel(out_dir: Path, version_str: str, label: str, queues: int | None = None) -> Path:
+def build_lexplex_hotswap_kernel(out_dir: Path, version_str: str, label: str, queues: int | None = None,
+                                 dies: bool = False) -> Path:
     """`queues`: another magic number for the send queues' state, as a kernel with another layout of it
-    has; the kernel then drops the state the one before it left."""
+    has; the kernel then drops the state the one before it left.
+    `dies`: the kernel halts as soon as it is entered, as one with a fault early in it."""
     src_dir = out_dir / "src"
     src_dir.mkdir(parents=True, exist_ok=True)
     for src in (e2e.KERNEL_POC / "kernel").glob("*.lxl"):
@@ -990,8 +992,17 @@ def build_lexplex_hotswap_kernel(out_dir: Path, version_str: str, label: str, qu
 
     hs_o = out_dir / "hotswap_v2.o"
     trap_o = out_dir / "trap.o"
-    e2e.run_checked([e2e.CC, "-m64", "-c", str(e2e.KERNEL_POC / "boot" / "hotswap_v2.S"), "-o", str(hs_o)])
-    e2e.run_checked([e2e.CC, "-m64", "-c", str(e2e.KERNEL_POC / "boot" / "trap.S"), "-o", str(trap_o)])
+    e2e.write_state_mark(out_dir, src_dir)
+    entry_s = e2e.KERNEL_POC / "boot" / "hotswap_v2.S"
+    if dies:
+        txt = entry_s.read_text()
+        at = "lxl_hotswap_enter:\n    cli\n"
+        if txt.count(at) != 1:
+            raise RuntimeError("no entry in boot/hotswap_v2.S to halt at")
+        entry_s = out_dir / "hotswap_v2.S"
+        entry_s.write_text(txt.replace(at, at + "1:  hlt\n    jmp 1b\n"))
+    e2e.run_checked([e2e.CC, "-m64", f"-Wa,-I,{out_dir}", "-c", str(entry_s), "-o", str(hs_o)])
+    e2e.run_checked([e2e.CC, "-m64", f"-Wa,-I,{out_dir}", "-c", str(e2e.KERNEL_POC / "boot" / "trap.S"), "-o", str(trap_o)])
 
     elf_path = out_dir / f"kernel_{label}.elf"
     e2e.run_checked([
@@ -1223,7 +1234,9 @@ def test_gate50_signed_canary_hotswap_and_observability(tmpdir: Path, kbuild: Pa
             raise RuntimeError(
                 f"Gate 50 Node {i} expected {expected_kexecs} kexec_core transitions, got {len(mapped_matches)}:\n{full_logs[i]}"
             )
-        total_mapped = sum(int(m) for m in mapped_matches)
+        # An old image's frames are given back: what stays is one image, as large as the first
+        # here, and the pages the first swap made for good, which its count includes.
+        total_mapped = int(mapped_matches[0])
         m_lp = re.search(r"live_pages=(\d+)", full_logs[i])
         if not m_lp:
             raise RuntimeError(f"Gate 50 Node {i} missing live_pages:\n{full_logs[i]}")
@@ -3186,7 +3199,7 @@ def _run_gate61_cluster(
             full_logs[i],
             re.MULTILINE,
         )
-        total_mapped = sum(int(m) for m in mapped_matches)
+        total_mapped = int(mapped_matches[0]) if mapped_matches else 0    # one image stays
         m_lp = re.search(r"live_pages=(\d+)", full_logs[i])
         if not m_lp:
             raise RuntimeError(f"Gate 61 ({tag}) Node {i} missing live_pages:\n{full_logs[i]}")

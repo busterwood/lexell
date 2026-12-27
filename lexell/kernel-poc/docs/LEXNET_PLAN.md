@@ -1174,3 +1174,109 @@ team 1 now gets: beside team 1's stream it moves 181 MB/s where it moved 371. Be
 small reads the disk moves 6 to 17 % less in all, as half the server's time goes to reads that
 move little; where team 2 wrote without syncing, its 4.3 GB/s into the cache became the disk's
 400 MB/s.
+
+## 11. One live kernel upgrade after another
+
+Found 2026-12-27, and also on main: a second live upgrade can kill the node. The new image
+is copied over `0xffffffff82000000` while the running kernel executes there. Reproduced
+with `tests/test_kvm_e2e.py --only 19c` on `b170e68d`: the second swap ends in a corrupted
+panic.
+
+The loader has three more faults on the same path. It reuses the pages that are mapped, so
+`.bss` keeps the old kernel's bytes, a page that was writable stays writable, and the old
+image's tail stays mapped. And a core takes the swap message wherever it reads it, also in
+the middle of a system call, which is then neither finished nor made again.
+
+### The switch
+
+The new image is never copied over anything. It is staged in frames of its own, with page
+tables of its own, and the switch rewrites the eight page directory entries that cover
+`0xffffffff82000000` to `0xffffffff83000000`.
+
+1. **Stage**, on core 0, while everything runs. Check the whole image. Allocate its frames,
+   zeroed, copy the file's bytes, and build its page tables with the final protections.
+   Failure here frees it all and changes nothing.
+2. **Hold**, in the old kernel. Each core is told, and stops at the top of its scheduler,
+   where nothing is half done. A held core still answers TLB shootdowns and reads its
+   inbound rings, and runs no program. If they are not all held within 2 s, core 0 lets
+   them go and gives up. Nothing has been changed.
+3. **Switch**, in a trampoline that lies outside every image, in a page of its own, with
+   interrupts off. It has an IDT of its own, so an NMI does not go into an image that is
+   being replaced, and a machine check halts. All cores arrive, core 0 writes the eight
+   entries, every core flushes all of its TLB, global entries and every PCID included
+   (CR4.PGE off and on, which also serializes), and enters the new kernel. Nothing in here
+   can fail or wait for anything but the other cores in here.
+4. **Enter**. Each core writes the vectors and loads the shared IDT again. Core 0 frees the
+   old image's frames.
+
+The trade against copying into place, which was the first proposal: the rendezvous is the
+same. The cores are stopped for eight stores and a flush, however large the image, and the
+old image is whole until the switch. Two link addresses used in turn would need no
+rendezvous for the copy, but every release would be two images and whoever upgrades would
+have to know which one a node runs. Not taken.
+
+**No way back after the switch.** The old image's frames are freed. Keeping them would cost
+about 2.7 MiB for good, and going back after the new kernel has run would hand the old one
+state it may not read. A failure before the switch leaves the old kernel running. Going
+back to the former version is another upgrade, which LexPlex does.
+
+Memory: during the swap, one image more (about 2.7 MiB). For good: the trampoline's two
+pages and one page table, from the first swap on.
+
+### What is handed over
+
+`CORE_SCHEMA` stayed 3 while the layout of `CoreNet` changed. A number to remember is
+replaced by a mark computed when a kernel is built (`scripts/state_mark.py`): a hash of
+the declarations of every type the kernel reads from memory it did not just make
+(`CoreLocal`, `Tcb`, the ring messages, every typed view of physical memory, and all that
+these contain), of the constants those declarations use, of the message numbers, and of
+the layouts the compiler gives the roots. It is in the image's header and in the running
+kernel. An image with another mark, or none, is refused.
+
+The header's version is 4, so a kernel built before this refuses these images, and these
+refuse its: **upgrading to this needs a reboot.** The mark covers layouts, not meanings: a
+field that keeps its type and means something else still has to be seen by a person.
+
+### What LexPlex says
+
+`ROLLED_BACK` only when the canary said it had swapped back. `REFUSED`, with the reason,
+when its kernel would not take the image and runs what it ran. `ROLLBACK_FAILED` when it
+runs the new kernel and could not go back. `CANARY_LOST` or `NODE_LOST` when a node did
+not answer: what it runs is not known.
+
+### As built
+
+As designed. The loader is `elf.stageKernelImage`, the hold is `sched.holdForSwap` and
+`sched.coordinateSwap`, the trampoline is `lxl_swap_tramp` in `boot/trap.S`, the rest is
+`kernel/hotswap.lxl`. `/proc/lexkernel` has `swap_refused=` with a word for the reason, and
+a kernel swapped in says how long the cores were stopped and how many lexfs requests it was
+handed.
+
+Two smaller things came with it. A swap message is urgent, so that a core busy in a program
+takes it. `OP_HOTSWAP_ACK` is gone: the cores answer in bytes of the trampoline's data page.
+
+Numbers, QEMU/KVM, virtual-only. Quiet machine, one computing thread a core, first swap,
+five runs each, medians:
+
+| | `b170e68d` | now |
+|---|---|---|
+| longest stall a thread saw, 1 core | 3.0 ms | 3.1 ms |
+| longest stall a thread saw, 4 cores | 3.0 ms | 3.1 ms |
+
+The stall is core 0's system call, which stages the image. All cores are stopped together
+for 7 to 18 us on 1 core and 14 to 100 us on 4. Before there was no such time: each core
+went over on its own, which is what let one run the image while another wrote it. Under
+load (gate 19c) a thread waits 10 to 60 ms for its turn with or without a swap.
+
+In gate 19c's swaps the new kernel was handed up to 32 requests with the server, 61 in the
+ring, 72 in the overflow pages and 49 lock requests waiting. Every one was answered once:
+the data is as written, the counters the locks guard add up, `e2fsck` is clean.
+
+Still open:
+
+- The kernel parks 64 waiting lock requests on a mount and answers `EAGAIN` to the next.
+  Older than this, and the same on main.
+- On 4 cores, `waitpid` from a thread said `ECHILD` and `connect` from a thread said
+  `ENETUNREACH` in some runs, without any swap and on `b170e68d` too. Found by the load of
+  gate 19c, which now does both from where it works. Not looked into.
+- Guests of LexVM during a swap are not tested.

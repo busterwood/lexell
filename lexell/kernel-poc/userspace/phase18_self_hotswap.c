@@ -252,13 +252,13 @@ int main(void) {
 
     uint64_t t1 = now_ms();
     char *const as_trap_argv[] = {
-        "/usr/bin/as", "--64", "/src/boot/trap.S", "-o", "/tmp/trap.o", NULL
+        "/usr/bin/as", "--64", "-I", "/src/boot", "/src/boot/trap.S", "-o", "/tmp/trap.o", NULL
     };
     if (run_cmd("as_trap", as_trap_argv, binutils_env) != 0) {
         return 5;
     }
     char *const as_hs_argv[] = {
-        "/usr/bin/as", "--64", "/src/boot/hotswap_v2.S", "-o", "/tmp/hotswap_v2.o", NULL
+        "/usr/bin/as", "--64", "-I", "/src/boot", "/src/boot/hotswap_v2.S", "-o", "/tmp/hotswap_v2.o", NULL
     };
     if (run_cmd("as_hotswap", as_hs_argv, binutils_env) != 0) {
         return 6;

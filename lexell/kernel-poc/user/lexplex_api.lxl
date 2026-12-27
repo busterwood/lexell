@@ -181,6 +181,38 @@ type ApplyRes = value record {
     body: str
 }
 
+// Why the kernel refused the last swap, in its own word, or "".
+fn readSwapRefused(): str {
+    let lk = io.read("/proc/lexkernel").unwrapOr("")
+    let key = "swap_refused="
+    let p = strings.indexOf(&lk, key, 0)
+    if p < 0 { return "" }
+    var e = p + len(key)
+    while e < len(lk) && lk[e] != byte(' ') && lk[e] != byte('\n') { e += 1 }
+    let word = lk[p + len(key)..e].toStr()
+    return if word == "none" { "" } else { word }
+}
+
+// What an apply that did not succeed says happened to the node. An answer that cannot be read
+// says nothing: the node may be dead, or run either kernel. One without a status failed
+// before it swapped anything.
+fn applyFailure(body: &str, lost: &str): str {
+    match json.decode[conf.ApplyResp](body) {
+        Ok(ar) {
+            let st = conf.optStr(&ar.status)
+            return if len(st) > 0 { st } else { "REFUSED" }
+        }
+        Err(_) { return lost.clone() }
+    }
+}
+
+fn proposeRelease(mbox: &task.Shared[rt.Mailbox], ver: &str, val: str) {
+    let ops = [raft.CatalogOp{treeKind: raft.CAT_RELEASES, isDel: false, key: ver.clone(), val: val}]
+    let task.Handoff{promise: p, future: f} = task.promise[Result[u64, str]]()
+    rt.postCmd(mbox, rt.RaftCmd.Propose{ops: ops, done: p})
+    let _w = f.waitFor(2000)
+}
+
 fn applyKernelLocal(
     cfg: &conf.LexPlexConf,
     rtSt: &task.Shared[rt.RuntimeState],
@@ -235,7 +267,14 @@ fn applyKernelLocal(
     let ffdcBefore = readFfdcStats()
     let kexecR = execKernelKexec(elfBytes, "/tmp/kx_next.elf")
     if kexecR.isErr() {
-        return ApplyRes{statusCode: 500, body: "{\"ok\":false,\"error\":\"" + conf.jsonEscape(&kexecR.unwrapErr()) + "\"}\n"}
+        // The system call returned: the kernel that was running is the one that runs.
+        var why = kexecR.unwrapErr()
+        let word = readSwapRefused()
+        if len(word) > 0 { why = why + " (" + word + ")" }
+        sendSyslogEvent(cfg, 131, "KEXEC_REFUSED", &curVer, " reason=\"" + word + "\"",
+                        &("Kernel swap refused, still running " + curVer + ": " + why))
+        return ApplyRes{statusCode: 500, body: "{\"ok\":false,\"status\":\"REFUSED\",\"rolledBack\":false,\"version\":\"" + curVer +
+                        "\",\"error\":\"" + conf.jsonEscape(&why) + "\"}\n"}
     }
     let kexecUs = kexecR.unwrap()
     nz.kernelChanged(cfg, rtSt)
@@ -279,17 +318,32 @@ fn applyKernelLocal(
                 }
             }
         }
+        // Rolled back only if the old kernel is running again. If it is not, the new one is,
+        // with the fault it showed.
+        let back = rbUs >= 0
         rtSt.with(fn(r: mut &rt.RuntimeState) {
-            r.rollbacksTotal += 1
-            r.curKernelVer = verRb.clone()
+            if back {
+                r.rollbacksTotal += 1
+                r.curKernelVer = verRb.clone()
+            } else {
+                r.prevKernelVer = curVer.clone()
+                r.prevManifestHash = curHash.clone()
+                r.prevSigHex = curSig.clone()
+                r.curKernelVer = verRb.clone()
+                r.curManifestHash = mhash.clone()
+                r.curSigHex = sigHex.clone()
+            }
         })
-        sendSyslogEvent(cfg, 131, "KEXEC_CANARY_ROLLBACK", &verRb,
+        let event = if back { "KEXEC_CANARY_ROLLBACK" } else { "KEXEC_ROLLBACK_FAILED" }
+        let said = if back { "rolled back to " } else { "rollback FAILED, still running " }
+        sendSyslogEvent(cfg, 131, event, &verRb,
                         &(" ffdcDelta=\"" + ffdcDelta.toStr() + "\" rollbackUs=\"" + rbUs.toStr() + "\""),
-                        &("Canary FFDC soft-trap detected; rolled back to " + verRb + " | " + ffdcAfter.lastEntry))
+                        &("Canary FFDC soft-trap detected; " + said + verRb + " | " + ffdcAfter.lastEntry))
+        let status = if back { "ROLLED_BACK" } else { "ROLLBACK_FAILED" }
         return ApplyRes{
             statusCode: 200,
-            body: "{\"ok\":false,\"status\":\"ROLLED_BACK\",\"rolledBack\":true,\"version\":\"" + verRb +
-                  "\",\"expectedPrev\":\"" + rbVerExp + "\",\"kexecUs\":" + kexecUs.toStr() +
+            body: "{\"ok\":false,\"status\":\"" + status + "\",\"rolledBack\":" + (if back { "true" } else { "false" }) +
+                  ",\"version\":\"" + verRb + "\",\"expectedPrev\":\"" + rbVerExp + "\",\"kexecUs\":" + kexecUs.toStr() +
                   ",\"rollbackUs\":" + rbUs.toStr() + ",\"ffdcDelta\":" + ffdcDelta.toStr() +
                   ",\"ffdcSummary\":\"" + conf.jsonEscape(&ffdcAfter.lastEntry) + "\"}\n"
         }
@@ -1053,52 +1107,47 @@ fn handleKernelRollout(
     } else {
         let cAddr = canaryIp + ":" + cfg.httpPort.toStr()
         let cR = conf.signedHttpCallFor(&cAddr, "POST", "/kernel/apply", &applyPayload, "peer", cfg.nodeId, &cfg.nodeSigningKey, 10000)
-        if cR.isErr() {
-            conf.httpReply(c, "502 Bad Gateway", &("{\"ok\":false,\"error\":\"canary apply failed: " + conf.jsonEscape(&cR.unwrapErr()) + "\"}\n"))
-            return
+        if cR.isOk() {
+            let cRaw = cR.unwrap()
+            canaryBody = conf.httpBody(&cRaw)
+            if strings.indexOf(&cRaw, "403 Forbidden", 0) >= 0 { canaryCode = 403 }
         }
-        let cRaw = cR.unwrap()
-        canaryBody = conf.httpBody(&cRaw)
-        if strings.indexOf(&cRaw, "403 Forbidden", 0) >= 0 { canaryCode = 403 }
     }
 
     let cParsedOpt = json.decode[conf.ApplyResp](&canaryBody)
-    let cRolledBack = match &cParsedOpt {
-        Ok(ar) { conf.optBool(&ar.rolledBack, false) }
-        Err(_) { false }
-    }
     let cOk = match &cParsedOpt {
         Ok(ar) { conf.optBool(&ar.ok, false) }
         Err(_) { false }
     }
 
-    if canaryCode == 403 || cRolledBack || !cOk {
-        if canaryNode != cfg.nodeId {
+    if canaryCode == 403 || !cOk {
+        // "CANARY_LOST": no answer that says what the canary runs, or that it runs at all.
+        let status = applyFailure(&canaryBody, &"CANARY_LOST")
+        let back = status == "ROLLED_BACK"
+        if back && canaryNode != cfg.nodeId {
             rtSt.with(fn(r: mut &rt.RuntimeState) { r.rollbacksTotal += 1 })
         }
-        let opsRb = [
-            raft.CatalogOp{treeKind: raft.CAT_RELEASES, isDel: false, key: ver.clone(),
-                           val: "hash=" + mhash + ",sig=" + relSigPrefix + ",status=ROLLED_BACK,canary=" + canaryNode.toStr()}
-        ]
-        let task.Handoff{promise: pRb, future: fRb} = task.promise[Result[u64, str]]()
-        rt.postCmd(mbox, rt.RaftCmd.Propose{ops: opsRb, done: pRb})
-        let _frb = fRb.waitFor(2000)
+        proposeRelease(mbox, &ver, "hash=" + mhash + ",sig=" + relSigPrefix + ",status=" + status + ",canary=" + canaryNode.toStr())
 
         var rbUs = -1
         var ffdcDelta = 0
         var cVer = ""
+        var why = "the canary did not answer: whether it runs, and which kernel, is not known"
         match &cParsedOpt {
             Ok(ar) {
                 rbUs = conf.optInt(&ar.rollbackUs, -1)
                 ffdcDelta = conf.optInt(&ar.ffdcDelta, 0)
                 cVer = conf.optStr(&ar.version)
+                why = conf.optStr(&ar.error)
             }
             Err(_) {}
         }
-        conf.httpReply(c, "200 OK", &("{\"ok\":false,\"status\":\"ROLLED_BACK\",\"rolledBack\":true,\"canaryNode\":" +
-                                      canaryNode.toStr() + ",\"canaryVersion\":\"" + conf.jsonEscape(&cVer) + "\",\"rollbackUs\":" +
-                                      rbUs.toStr() + ",\"ffdcDelta\":" + ffdcDelta.toStr() +
-                                      ",\"abortedNodes\":true,\"raftIndex\":" + rIdx.toStr() + "}\n"))
+        let code = if status == "CANARY_LOST" { "502 Bad Gateway" } else { "200 OK" }
+        conf.httpReply(c, code, &("{\"ok\":false,\"status\":\"" + status + "\",\"rolledBack\":" + (if back { "true" } else { "false" }) +
+                                  ",\"canaryNode\":" + canaryNode.toStr() + ",\"canaryVersion\":\"" + conf.jsonEscape(&cVer) +
+                                  "\",\"rollbackUs\":" + rbUs.toStr() + ",\"ffdcDelta\":" + ffdcDelta.toStr() +
+                                  ",\"error\":\"" + conf.jsonEscape(&why) +
+                                  "\",\"abortedNodes\":true,\"raftIndex\":" + rIdx.toStr() + "}\n"))
         return
     }
 
@@ -1128,24 +1177,36 @@ fn handleKernelRollout(
     }
 
     for peer in &order {
+        var failed = ""
+        var said = ""
+        var code = "500 Internal Server Error"
         if peer.id == cfg.nodeId {
             let sRes = applyKernelLocal(cfg, rtSt, &ver, &mhash, &sigHex, &srcIp, &prevVer, &prevHash, &prevSig, false, 10)
             if sRes.statusCode != 200 || strings.indexOf(&sRes.body, "\"ok\":true", 0) < 0 {
-                conf.httpReply(c, "500 Internal Server Error", &sRes.body)
-                return
+                failed = applyFailure(&sRes.body, &"NODE_LOST")
+                said = sRes.body.clone()
             }
         } else {
             let nAddr = peer.ip + ":" + cfg.httpPort.toStr()
             let nR = conf.signedHttpCallFor(&nAddr, "POST", "/kernel/apply", &cleanPayload, "peer", cfg.nodeId, &cfg.nodeSigningKey, 10000)
-            if nR.isErr() {
-                conf.httpReply(c, "502 Bad Gateway", &("{\"ok\":false,\"error\":\"peer " + peer.id.toStr() + " apply failed\"}\n"))
-                return
-            }
-            let nB = conf.httpBody(&nR.unwrap())
+            var nB = ""
+            if nR.isOk() { nB = conf.httpBody(&nR.unwrap()) }
             if strings.indexOf(&nB, "\"ok\":true", 0) < 0 {
-                conf.httpReply(c, "500 Internal Server Error", &nB)
-                return
+                failed = applyFailure(&nB, &"NODE_LOST")
+                if failed == "NODE_LOST" {
+                    code = "502 Bad Gateway"
+                    said = "{\"ok\":false,\"status\":\"NODE_LOST\",\"node\":" + peer.id.toStr() +
+                           ",\"error\":\"the node did not answer: whether it runs, and which kernel, is not known\"}\n"
+                } else {
+                    said = nB.clone()
+                }
             }
+        }
+        if len(failed) > 0 {
+            proposeRelease(mbox, &ver, "hash=" + mhash + ",sig=" + relSigPrefix + ",status=" + failed +
+                                       ",canary=" + canaryNode.toStr() + ",node=" + peer.id.toStr())
+            conf.httpReply(c, code, &said)
+            return
         }
     }
 

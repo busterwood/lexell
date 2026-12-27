@@ -28,6 +28,7 @@ import "./timerfd"
 import "./memfd"
 import "./mm"
 import "./desktop_mod"
+import "./hotswap"
 
 pub const SYS_LEXELL_TTY_INJECT: u64 = 1478
 
@@ -1707,6 +1708,87 @@ pub fn handleTestSoftTrap(core: mut &tcb.CoreLocal, a1: u64, a2: u64): u64 {
     return ~u64(21)
 }
 
+// A core other than 0 stops for a kernel swap. It runs no thread, but still answers TLB
+// shootdowns and reads its inbound rings, so no core that has yet to stop waits for it.
+// Returns if the swap is given up; else goes to the new kernel.
+fn holdForSwap(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, rxPeer: mut &ring.SpscRing, pm: arch.PhysMapper) {
+    let me = int(core.coreId)
+    let b = mut &arch.virtSliceMut[hotswap.SwapBlock](hotswap.SWAP_DATA_VA, 1)[0]
+    while true {
+        let seq = core.swapHold
+        if seq == 0 { return }
+        if b.seq != seq || arch.loadAcquireU32(&b.abort) == seq {
+            core.swapHold = 0
+            return
+        }
+        hotswap.parkOnKernelTables(core)
+        hotswap.setHeld(me, hotswap.flagTag(seq))
+        if arch.loadAcquireU32(&b.go) == seq {
+            hotswap.setLeaving(me, hotswap.flagTag(seq))
+            hotswap.leaveForNewKernel(core)
+        }
+        proc.drainUrgentTlb(core)
+        proc.drainInboundSpsc(core, txPeer, rxPeer, pm)
+        arch.spinHint()
+    }
+}
+
+const SWAP_HOLD_MS: u64 = 2000
+
+// Core 0, with a staged image: stops the others and takes them into the new kernel. Returns
+// the system call's error only when a core did not stop in time and the swap is given up.
+pub fn coordinateSwap(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    rxPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper,
+    idx: int,
+    plan: &hotswap.HotswapPlan
+): u64 {
+    let cpus = int(core.cpuCount)
+    if cpus > 1 {
+        let b = mut &arch.virtSliceMut[hotswap.SwapBlock](hotswap.SWAP_DATA_VA, 1)[0]
+        let tag = hotswap.flagTag(plan.seq)
+        hotswap.askCoresToHold(core, txPeer, plan.seq)
+        let start = arch.rdtsc()
+        var lastKick = start
+        while hotswap.notHeld(cpus, tag) != 0 {
+            proc.drainUrgentTlb(core)
+            proc.drainInboundSpsc(core, txPeer, rxPeer, pm)
+            arch.spinHint()
+            let now = arch.rdtsc()
+            if now -% start > SWAP_HOLD_MS * core.tscPerMs {
+                core.serial.writeStr("[core 0] hot-swap: core ")
+                core.serial.writeU64(u64(hotswap.notHeld(cpus, tag)))
+                core.serial.writeStr(" did not stop\n")
+                hotswap.abortSwap(core, pm, plan)
+                return hotswap.refuse(core, elf.REFUSED_CORES)
+            }
+            // A core that read the message in a system call may be running its program.
+            if now -% lastKick > core.tscPerMs {
+                lastKick = now
+                kickUnheldCores(core, cpus, tag)
+            }
+        }
+        arch.storeReleaseU32(mut &b.go, plan.seq)
+        while hotswap.notLeaving(cpus, tag) != 0 {
+            proc.drainUrgentTlb(core)
+            proc.drainInboundSpsc(core, txPeer, rxPeer, pm)
+            arch.spinHint()
+        }
+    }
+    hotswap.commitKexecCore(core, idx)
+}
+
+fn kickUnheldCores(core: mut &tcb.CoreLocal, cpus: int, tag: byte) {
+    if !core.hasPeers() { return }
+    for c in 1..cpus {
+        if !hotswap.isHeld(c, tag) {
+            arch.sendX2ApicIpi(core.peersRo()[0].apicIds[c], arch.IPI_WAKE_VECTOR)
+        }
+    }
+}
+
 pub fn scheduleNextFromRecovery(
     core: mut &tcb.CoreLocal,
     txPeer: mut &ring.SpscRing,
@@ -2021,6 +2103,10 @@ pub fn onUserFault(
 ): never {
     if vec == 0xff { scheduleNextFromRecovery(core, txPeer, rxPeer) }
     if vec == 0xfe { onKernelSoftTrap(core, txPeer, rxPeer) }
+    if vec == 0xfd {    // this kernel was just swapped in
+        hotswap.onSwapEntered(core)
+        scheduleNextFromRecovery(core, txPeer, rxPeer)
+    }
     if vec == 0x21 { onIpiPreempt(core, txPeer, rxPeer) }
     if vfio.slotForVector(byte(vec)) >= 0 {
         onVfioIrqUserVec(core, txPeer, rxPeer, byte(vec))
@@ -2136,6 +2222,7 @@ fn drainIpiWorkNeedsPreempt(
     serviceEventWaiters(core, txPeer, pm, curTick)
     if core.net.mesh.wakeDue { meshring.wake(mut &core.net.mesh, pm) }
     let wokeFreshTask = lexfsWoken || (core.eevdfReadyCount > readyBefore)
+    if core.swapHold != 0 { return true }
     if aSlot >= 0 && core.activeTcbPtr != 0 && !wokeFreshTask && core.activeSlot() == aSlot && core.pendingExitGroupFlag == 0 {
         var stillRunning = false
         match core.tcbPtrRo(aSlot)[0].state {
@@ -3481,6 +3568,8 @@ pub fn scheduleNext(
         }
         proc.drainUrgentTlb(core)
         proc.drainInboundSpsc(core, txPeer, rxPeer, pm)
+        // No thread is on this core and nothing is half done: here it stops for a kernel swap.
+        if core.swapHold != 0 { holdForSwap(core, txPeer, rxPeer, pm) }
         if core.net.mesh.doneSeen { let _ = syscall_net.pollMeshDone(core, pm) }
         if core.net.mesh.wakeDue { meshring.wake(mut &core.net.mesh, pm) }
         if core.net.mesh.localWake {
