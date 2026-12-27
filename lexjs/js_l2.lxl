@@ -545,6 +545,7 @@ fn isNonRefRep(rep: byte): bool {
 fn isNonRefValNode(g: &L2Graph, valId: int): bool {
     let nd = g.nodes[valId]
     if isNonRefRep(nd.rep) { return true }
+    if nd.op == L2_BOX_I32 || nd.op == L2_BOX_F64 || nd.op == L2_BOX_BOOL { return true }
     if nd.op == L2_CONST_VAL {
         let tag = nd.imm64 >> 48
         return tag != u64(js_val.TAG16_OBJ) && tag != u64(js_val.TAG16_HSTR) && tag != u64(js_val.TAG16_ACCESSOR)
@@ -10403,6 +10404,232 @@ fn tryFoldEmptyEnvPhi(vm: &js_vm.Vm, g: mut &L2Graph, hdr: int, preHdr: int, def
     return changed
 }
 
+// Wave 75: Factored `L2_CHECK_{F64,I32}(L2_LD_SLOT)` -> `L2_LD_SLOT_{F64,I32}` fusion and Schema Typed-Field
+// Contract emission (run both pre-GVN and post-GVN to catch specialized `L2_LD_PROP_POLY -> L2_LD_SLOT`!).
+fn runFuseSlotChecks(vm: &js_vm.Vm, g: mut &L2Graph, allowCrossBlk: bool) {
+    let nb = len(g.blocks)
+    let nn = len(g.nodes)
+    var nodeBlk = array(nn, -1)
+    for b in 0..nb {
+        for ni in 0..len(g.blocks[b].nodes) { nodeBlk[g.blocks[b].nodes[ni]] = b }
+    }
+    let canCross = allowCrossBlk && g.fnId >= 0 && g.fnId < len(vm.functions) && vm.functions[g.fnId].l2Deopts == byte(0)
+    var nonF64Use = array(nn, false)
+    var hasF64Use = array(nn, false)
+    var nonI32Use = array(nn, false)
+    var hasI32Use = array(nn, false)
+    for pi in 0..len(g.phiArgs) {
+        let a = int(g.phiArgs[pi]); if a >= 0 && a < nn { nonF64Use[a] = true; nonI32Use[a] = true }
+    }
+    for ci in 0..len(g.callArgs) {
+        let a = int(g.callArgs[ci]); if a >= 0 && a < nn { nonF64Use[a] = true; nonI32Use[a] = true }
+    }
+    for i in 0..nn {
+        let nd = g.nodes[i]
+        let op = nd.op
+        if op == L2_NOP || (nd.flags & NF_DEAD) != u16(0) { continue }
+        if op == L2_CHECK_F64 {
+            let a = int(nd.a)
+            if a >= 0 && a < nn { nonI32Use[a] = true }
+            if a >= 0 && a < nn && g.nodes[a].op == L2_LD_SLOT && int(g.nodes[a].b) < js_cage.SCHEMA_REP_MAX_SLOTS {
+                let shF = u32(g.nodes[a].imm64 & u64(0xFFFFFFFF))
+                let sameB = nodeBlk[a] == nodeBlk[i]
+                let srF = if shF >= js_cage.FIRST_USER_SCHEMA { vm.h.getSchemaSlotRep(shF, int(g.nodes[a].b)) } else { js_cage.SREP_ANY }
+                let okF = if sameB { int(g.nodes[a].b) < 7 || srF == js_cage.SREP_F64 }
+                          else { canCross && int(g.nodes[a].b) < 7 && g.nodes[a].aux >= i32(0) && srF == js_cage.SREP_F64 }
+                if okF { hasF64Use[a] = true }
+                else { nonF64Use[a] = true }
+            } else if a >= 0 && a < nn {
+                nonF64Use[a] = true
+            }
+            continue
+        }
+        if op == L2_CHECK_I32 {
+            let a = int(nd.a)
+            if a >= 0 && a < nn { nonF64Use[a] = true }
+            let ldSpecDeopt = a >= 0 && a < nn && g.nodes[a].op == L2_LD_SLOT && g.nodes[a].aux >= i32(0) && int(g.nodes[a].aux) < len(g.snaps) &&
+                              g.snaps[int(g.nodes[a].aux)].inlineFrame < i32(0) &&
+                              g.fnId >= 0 && g.fnId < len(vm.functions) &&
+                              js_bc.fbHasDeopt(&vm.functions[g.fnId].feedback, int(g.snaps[int(g.nodes[a].aux)].bcPc), js_bc.FB_DEOPT_SPEC)
+            var okSlotI32 = false
+            if !ldSpecDeopt && a >= 0 && a < nn && g.nodes[a].op == L2_LD_SLOT && int(g.nodes[a].b) < js_cage.SCHEMA_REP_MAX_SLOTS {
+                let shA = u32(g.nodes[a].imm64 & u64(0xFFFFFFFF))
+                let isMonoI32 = shA >= js_cage.FIRST_USER_SCHEMA && vm.h.getSchemaSlotRep(shA, int(g.nodes[a].b)) == js_cage.SREP_I32
+                let sameB = nodeBlk[a] == nodeBlk[i]
+                if sameB {
+                    if nd.b == i32(0) || (nd.b == i32(1) && isMonoI32) { okSlotI32 = true }
+                } else if canCross && int(g.nodes[a].b) < 7 && g.nodes[a].aux >= i32(0) && isMonoI32 && nd.b == i32(0) {
+                    okSlotI32 = true
+                }
+            }
+            if okSlotI32 { hasI32Use[a] = true }
+            else if a >= 0 && a < nn { nonI32Use[a] = true }
+            continue
+        }
+        let inp = opInputs(op)
+        if (inp & IN_A) != byte(0) && nd.a >= i32(0) && int(nd.a) < nn { nonF64Use[int(nd.a)] = true; nonI32Use[int(nd.a)] = true }
+        if (inp & IN_B) != byte(0) && nd.b >= i32(0) && int(nd.b) < nn { nonF64Use[int(nd.b)] = true; nonI32Use[int(nd.b)] = true }
+        if (inp & IN_C) != byte(0) && nd.c >= i32(0) && int(nd.c) < nn { nonF64Use[int(nd.c)] = true; nonI32Use[int(nd.c)] = true }
+    }
+    var fusedSlot = false
+    for i in 0..nn {
+        if hasF64Use[i] && !nonF64Use[i] && g.nodes[i].op == L2_LD_SLOT && int(g.nodes[i].b) < js_cage.SCHEMA_REP_MAX_SLOTS {
+            g.nodes[i].op = L2_LD_SLOT_F64
+            g.nodes[i].rep = REP_F64
+            fusedSlot = true
+        } else if hasI32Use[i] && !nonI32Use[i] && g.nodes[i].op == L2_LD_SLOT && int(g.nodes[i].b) < js_cage.SCHEMA_REP_MAX_SLOTS {
+            g.nodes[i].op = L2_LD_SLOT_I32
+            g.nodes[i].rep = REP_I32
+            fusedSlot = true
+        }
+    }
+    if fusedSlot {
+        var fRepl = array(nn, i32(-1))
+        var anyF = false
+        for i in 0..nn {
+            if g.nodes[i].op == L2_CHECK_F64 {
+                let a = int(g.nodes[i].a)
+                if a >= 0 && a < nn && g.nodes[a].op == L2_LD_SLOT_F64 {
+                    fRepl[i] = i32(a); g.nodes[i].op = L2_NOP; g.nodes[i].flags = NF_DEAD; anyF = true
+                }
+            } else if g.nodes[i].op == L2_CHECK_I32 {
+                let a = int(g.nodes[i].a)
+                if a >= 0 && a < nn && g.nodes[a].op == L2_LD_SLOT_I32 {
+                    fRepl[i] = i32(a); g.nodes[i].op = L2_NOP; g.nodes[i].flags = NF_DEAD; anyF = true
+                }
+            }
+        }
+        if anyF { replaceNodeRefs(g, &fRepl) }
+    }
+}
+
+fn runEmitSlotContracts(vm: &js_vm.Vm, g: mut &L2Graph) {
+    if vm.h.schemaSlotRepsAddr == 0 { return }
+    let nb = len(g.blocks)
+    var blkInCleanLoop = array(nb, false)
+    for lh in 1..nb {
+        if !g.blocks[lh].isLoopHeader || g.blocks[lh].loopEndBlk < lh { continue }
+        let endL = g.blocks[lh].loopEndBlk
+        var cleanL = true
+        for lb in lh..(endL + 1) {
+            for lni in 0..len(g.blocks[lb].nodes) {
+                let lnd = g.nodes[g.blocks[lb].nodes[lni]]
+                if (lnd.flags & NF_DEAD) != u16(0) || lnd.op == L2_NOP { continue }
+                if isCallOp(lnd.op) || (lnd.flags & NF_SAFEPOINT) != u16(0) || lnd.op == L2_ST_SLOT_TRANS || lnd.op == L2_ST_PROP_POLY {
+                    cleanL = false; break
+                }
+            }
+            if !cleanL { break }
+        }
+        if cleanL {
+            for lb in lh..(endL + 1) { blkInCleanLoop[lb] = true }
+        }
+    }
+    var widenedSid: []u32 = []
+    var widenedSl: []int = []
+    for wi in 0..len(g.nodes) {
+        let wnd = g.nodes[wi]
+        if wnd.op == L2_ST_SLOT && (wnd.flags & NF_DEAD) == u16(0) && wnd.c >= i32(0) && int(wnd.b) >= 0 && int(wnd.b) < js_cage.SCHEMA_REP_MAX_SLOTS {
+            let wSid = u32(wnd.imm64 & u64(0xFFFFFFFF))
+            if wSid >= js_cage.FIRST_USER_SCHEMA && int(wSid) < js_cage.SCHEMA_PROTO_SLOTS {
+                let wSl = int(wnd.b)
+                let curR = vm.h.getSchemaSlotRep(wSid, wSl)
+                let stR = g.nodes[int(wnd.c)].rep
+                let willWiden = (curR == js_cage.SREP_I32 && stR != REP_I32) || (curR == js_cage.SREP_F64 && stR != REP_F64 && stR != REP_I32)
+                if willWiden {
+                    append(mut &widenedSid, wSid)
+                    append(mut &widenedSl, wSl)
+                }
+            }
+        }
+    }
+    for b in 0..nb {
+        var cKeys: []i32 = []
+        var cCnts: []int = []
+        var cForce: []bool = []
+        var anyC = false
+        for ni in 0..len(g.blocks[b].nodes) {
+            let id = g.blocks[b].nodes[ni]
+            let nd = g.nodes[id]
+            if (nd.flags & (NF_DEAD | NF_CONTRACT_PURE)) != u16(0) { continue }
+            if (nd.op == L2_LD_SLOT_F64 || nd.op == L2_LD_SLOT_I32) && nd.aux >= i32(0) && int(nd.b) >= 0 && int(nd.b) < js_cage.SCHEMA_REP_MAX_SLOTS {
+                let sid = u32(nd.imm64 & u64(0xFFFFFFFF))
+                if sid >= js_cage.FIRST_USER_SCHEMA && int(sid) < js_cage.SCHEMA_PROTO_SLOTS {
+                    let sl = int(nd.b)
+                    var isW = false
+                    for wk in 0..len(widenedSid) { if widenedSid[wk] == sid && widenedSl[wk] == sl { isW = true; break } }
+                    if isW { continue }
+                    if int(nd.aux) < len(g.snaps) && g.snaps[int(nd.aux)].inlineFrame < i32(0) &&
+                       g.fnId >= 0 && g.fnId < len(vm.functions) &&
+                       js_bc.fbHasDeopt(&vm.functions[g.fnId].feedback, int(g.snaps[int(nd.aux)].bcPc), js_bc.FB_DEOPT_SPEC) {
+                        continue
+                    }
+                    let rep = vm.h.getSchemaSlotRep(sid, sl)
+                    if (nd.op == L2_LD_SLOT_F64 && (rep == js_cage.SREP_F64 || rep == js_cage.SREP_I32)) || (nd.op == L2_LD_SLOT_I32 && rep == js_cage.SREP_I32) {
+                        let ckA = i32(js_val.u32BitsToI32(sid | (u32(sl >> 4) << 16)))
+                        let forced = nd.op == L2_LD_SLOT_F64 || sl < 7 || blkInCleanLoop[b]
+                        var ki = -1
+                        for k in 0..len(cKeys) { if cKeys[k] == ckA { ki = k; break } }
+                        if ki < 0 {
+                            append(mut &cKeys, ckA); append(mut &cCnts, 1); append(mut &cForce, forced)
+                        } else {
+                            cCnts[ki] += 1
+                            if forced { cForce[ki] = true }
+                        }
+                        if forced || (ki >= 0 && cCnts[ki] >= 2) { anyC = true }
+                    }
+                }
+            }
+        }
+        if !anyC { continue }
+        var newNodes: []int = withCapacity(len(g.blocks[b].nodes) + 8)
+        for ni in 0..len(g.blocks[b].nodes) {
+            let id = g.blocks[b].nodes[ni]
+            let nd = g.nodes[id]
+            if (nd.flags & (NF_DEAD | NF_CONTRACT_PURE)) == u16(0) && (nd.op == L2_LD_SLOT_F64 || nd.op == L2_LD_SLOT_I32) && nd.aux >= i32(0) && int(nd.b) >= 0 && int(nd.b) < js_cage.SCHEMA_REP_MAX_SLOTS {
+                let sid = u32(nd.imm64 & u64(0xFFFFFFFF))
+                if sid >= js_cage.FIRST_USER_SCHEMA && int(sid) < js_cage.SCHEMA_PROTO_SLOTS {
+                    let sl = int(nd.b)
+                    var isW = false
+                    for wk in 0..len(widenedSid) { if widenedSid[wk] == sid && widenedSl[wk] == sl { isW = true; break } }
+                    let specBad = !isW && int(nd.aux) < len(g.snaps) && g.snaps[int(nd.aux)].inlineFrame < i32(0) &&
+                                  g.fnId >= 0 && g.fnId < len(vm.functions) &&
+                                  js_bc.fbHasDeopt(&vm.functions[g.fnId].feedback, int(g.snaps[int(nd.aux)].bcPc), js_bc.FB_DEOPT_SPEC)
+                    if !isW && !specBad {
+                        let rep = vm.h.getSchemaSlotRep(sid, sl)
+                        if (nd.op == L2_LD_SLOT_F64 && (rep == js_cage.SREP_F64 || rep == js_cage.SREP_I32)) || (nd.op == L2_LD_SLOT_I32 && rep == js_cage.SREP_I32) {
+                            let ch = sl >> 4
+                            let sub = sl & 15
+                            let ckA = i32(js_val.u32BitsToI32(sid | (u32(ch) << 16)))
+                            var useC = nd.op == L2_LD_SLOT_F64 || sl < 7 || blkInCleanLoop[b]
+                            if !useC {
+                                for k in 0..len(cKeys) {
+                                    if cKeys[k] == ckA {
+                                        if cForce[k] || cCnts[k] >= 2 { useC = true }
+                                        break
+                                    }
+                                }
+                            }
+                            if useC {
+                                let mask = js_val.u32BitsToI32(u32(3) << (sub * 2))
+                                let exp = js_val.u32BitsToI32(u32(rep) << (sub * 2))
+                                let ck = g.addNode(-1, L2_CHECK_SLOT_CONTRACT, REP_NONE, NF_DEOPT, ckA, mask, exp, nd.aux, u64(0))
+                                append(mut &newNodes, int(ck))
+                                g.nodes[id].flags = g.nodes[id].flags | NF_CONTRACT_PURE
+                                if nd.op == L2_LD_SLOT_F64 && rep == js_cage.SREP_I32 {
+                                    g.nodes[id].imm64 = (u64(1) << 32) | u64(sid)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            append(mut &newNodes, id)
+        }
+        g.blocks[b].nodes = newNodes
+    }
+}
+
 fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist: bool, allowPureArr: bool, allowTaSpec: bool) {
     let nn = len(g.nodes)
     var repl = array(nn, i32(-1))
@@ -10443,245 +10670,15 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
         for i in 0..nn { repl[i] = i32(-1) }
     }
 
-    // 1b. Fuse `L2_CHECK_F64(L2_LD_SLOT(ptr, slot < 7))` -> direct memory-to-XMM `L2_LD_SLOT_F64`
-    //     and `L2_CHECK_I32(L2_LD_SLOT(ptr, slot < 7))` -> direct `L2_LD_SLOT_I32`!
-    //     Only promotes `ldId` in-place when ALL non-snap consumers of `ldId` are `L2_CHECK_F64` (or all `L2_CHECK_I32`)
-    //     and `ldId` is in the same block as its check (100% deopt-sound, 0 extra GPRs!).
-    var nodeBlk = array(nn, -1)
-    for b in 0..nb {
-        for ni in 0..len(g.blocks[b].nodes) { nodeBlk[g.blocks[b].nodes[ni]] = b }
-    }
-    var nonF64Use = array(nn, false)
-    var hasF64SameBlk = array(nn, false)
-    var nonI32Use = array(nn, false)
-    var hasI32SameBlk = array(nn, false)
-    for pi in 0..len(g.phiArgs) {
-        let a = int(g.phiArgs[pi]); if a >= 0 && a < nn { nonF64Use[a] = true; nonI32Use[a] = true }
-    }
-    for ci in 0..len(g.callArgs) {
-        let a = int(g.callArgs[ci]); if a >= 0 && a < nn { nonF64Use[a] = true; nonI32Use[a] = true }
-    }
-    for i in 0..nn {
-        let nd = g.nodes[i]
-        let op = nd.op
-        if op == L2_NOP || (nd.flags & NF_DEAD) != u16(0) { continue }
-        if op == L2_CHECK_F64 {
-            let a = int(nd.a)
-            if a >= 0 && a < nn { nonI32Use[a] = true }
-            if a >= 0 && a < nn && g.nodes[a].op == L2_LD_SLOT && int(g.nodes[a].b) < js_cage.SCHEMA_REP_MAX_SLOTS && nodeBlk[a] == nodeBlk[i] {
-                let shF = u32(g.nodes[a].imm64 & u64(0xFFFFFFFF))
-                let srF = if int(g.nodes[a].b) < 7 { js_cage.SREP_F64 } else if shF >= js_cage.FIRST_USER_SCHEMA { vm.h.getSchemaSlotRep(shF, int(g.nodes[a].b)) } else { js_cage.SREP_ANY }
-                if srF == js_cage.SREP_F64 { hasF64SameBlk[a] = true }
-                else { nonF64Use[a] = true }
-            } else if a >= 0 && a < nn {
-                nonF64Use[a] = true
-            }
-            continue
-        }
-        if op == L2_CHECK_I32 {
-            let a = int(nd.a)
-            if a >= 0 && a < nn { nonF64Use[a] = true }
-            let ldSpecDeopt = a >= 0 && a < nn && g.nodes[a].op == L2_LD_SLOT && g.nodes[a].aux >= i32(0) && int(g.nodes[a].aux) < len(g.snaps) &&
-                              g.snaps[int(g.nodes[a].aux)].inlineFrame < i32(0) &&
-                              g.fnId >= 0 && g.fnId < len(vm.functions) &&
-                              js_bc.fbHasDeopt(&vm.functions[g.fnId].feedback, int(g.snaps[int(g.nodes[a].aux)].bcPc), js_bc.FB_DEOPT_SPEC)
-            var okSlotI32 = false
-            if !ldSpecDeopt && a >= 0 && a < nn && g.nodes[a].op == L2_LD_SLOT && int(g.nodes[a].b) < js_cage.SCHEMA_REP_MAX_SLOTS {
-                if nd.b == i32(0) {
-                    okSlotI32 = true
-                } else if nd.b == i32(1) {
-                    let shA = u32(g.nodes[a].imm64 & u64(0xFFFFFFFF))
-                    if shA >= js_cage.FIRST_USER_SCHEMA && vm.h.getSchemaSlotRep(shA, int(g.nodes[a].b)) == js_cage.SREP_I32 {
-                        okSlotI32 = true
-                    }
-                }
-            }
-            if okSlotI32 {
-                if nodeBlk[a] == nodeBlk[i] { hasI32SameBlk[a] = true }
-            } else if a >= 0 && a < nn {
-                nonI32Use[a] = true
-            }
-            continue
-        }
-        let inp = opInputs(op)
-        if (inp & IN_A) != byte(0) && nd.a >= i32(0) && int(nd.a) < nn { nonF64Use[int(nd.a)] = true; nonI32Use[int(nd.a)] = true }
-        if (inp & IN_B) != byte(0) && nd.b >= i32(0) && int(nd.b) < nn { nonF64Use[int(nd.b)] = true; nonI32Use[int(nd.b)] = true }
-        if (inp & IN_C) != byte(0) && nd.c >= i32(0) && int(nd.c) < nn { nonF64Use[int(nd.c)] = true; nonI32Use[int(nd.c)] = true }
-    }
-    var fusedSlot = false
-    for i in 0..nn {
-        if hasF64SameBlk[i] && !nonF64Use[i] && g.nodes[i].op == L2_LD_SLOT && int(g.nodes[i].b) < js_cage.SCHEMA_REP_MAX_SLOTS {
-            g.nodes[i].op = L2_LD_SLOT_F64
-            g.nodes[i].rep = REP_F64
-            fusedSlot = true
-        } else if hasI32SameBlk[i] && !nonI32Use[i] && g.nodes[i].op == L2_LD_SLOT && int(g.nodes[i].b) < js_cage.SCHEMA_REP_MAX_SLOTS {
-            g.nodes[i].op = L2_LD_SLOT_I32
-            g.nodes[i].rep = REP_I32
-            fusedSlot = true
-        }
-    }
-    if fusedSlot {
-        for i in 0..nn {
-            if g.nodes[i].op == L2_CHECK_F64 {
-                let a = int(g.nodes[i].a)
-                if a >= 0 && a < nn && g.nodes[a].op == L2_LD_SLOT_F64 {
-                    repl[i] = i32(a)
-                    g.nodes[i].op = L2_NOP
-                    g.nodes[i].flags = NF_DEAD
-                    anyRepl = true
-                }
-            } else if g.nodes[i].op == L2_CHECK_I32 {
-                let a = int(g.nodes[i].a)
-                if a >= 0 && a < nn && g.nodes[a].op == L2_LD_SLOT_I32 {
-                    repl[i] = i32(a)
-                    g.nodes[i].op = L2_NOP
-                    g.nodes[i].flags = NF_DEAD
-                    anyRepl = true
-                }
-            }
-        }
-        if anyRepl {
-            replaceNodeRefs(g, &repl)
-            for i in 0..nn { repl[i] = i32(-1) }
-            anyRepl = false
-        }
-    }
+    // 1b. Fuse `L2_CHECK_{F64,I32}(L2_LD_SLOT)` -> `L2_LD_SLOT_{F64,I32}`!
+    runFuseSlotChecks(vm, g, true)
 
     // 1c. Escape Analysis & Scalar Replacement (eliminates non-escaping `new Vector2D/Vector3D/Color/b2Vec2`!)
     runScalarReplacementPass(g, false)
     repl = array(len(g.nodes), i32(-1))
 
-    // 1d. Schema Typed-Field Contracts (`schemaSlotReps`):
-    //     If `(sid, slot)` has only ever held pure `SREP_F64` or `SREP_I32`, emit `L2_CHECK_SLOT_CONTRACT`
-    //     (which GVN deduplicates, LICM hoists to preheaders, and coalesces per-schema!) and mark
-    //     `L2_LD_SLOT_F64`/`L2_LD_SLOT_I32` with `NF_CONTRACT_PURE` -> 1-instruction `movsd` / `mov r32`!
-    //     Wave 61: selective gating for `L2_LD_SLOT_I32` with `slot >= 7` (only when chunk `(sid, ch)`
-    //     is coalesced across >= 2 loads in the block OR inside a clean hoistable loop!), and per-PC
-    //     `FB_DEOPT_SPEC` gating instead of function-wide `allowPureArr`.
-    if vm.h.schemaSlotRepsAddr != 0 {
-        var blkInCleanLoop = array(nb, false)
-        for lh in 1..nb {
-            if !g.blocks[lh].isLoopHeader || g.blocks[lh].loopEndBlk < lh { continue }
-            let endL = g.blocks[lh].loopEndBlk
-            var cleanL = true
-            for lb in lh..(endL + 1) {
-                for lni in 0..len(g.blocks[lb].nodes) {
-                    let lnd = g.nodes[g.blocks[lb].nodes[lni]]
-                    if (lnd.flags & NF_DEAD) != u16(0) || lnd.op == L2_NOP { continue }
-                    if isCallOp(lnd.op) || (lnd.flags & NF_SAFEPOINT) != u16(0) || lnd.op == L2_ST_SLOT_TRANS || lnd.op == L2_ST_PROP_POLY {
-                        cleanL = false; break
-                    }
-                }
-                if !cleanL { break }
-            }
-            if cleanL {
-                for lb in lh..(endL + 1) { blkInCleanLoop[lb] = true }
-            }
-        }
-        var widenedSid: []u32 = []
-        var widenedSl: []int = []
-        for wi in 0..len(g.nodes) {
-            let wnd = g.nodes[wi]
-            if wnd.op == L2_ST_SLOT && (wnd.flags & NF_DEAD) == u16(0) && wnd.c >= i32(0) && int(wnd.b) >= 0 && int(wnd.b) < js_cage.SCHEMA_REP_MAX_SLOTS {
-                let wSid = u32(wnd.imm64 & u64(0xFFFFFFFF))
-                if wSid >= js_cage.FIRST_USER_SCHEMA && int(wSid) < js_cage.SCHEMA_PROTO_SLOTS {
-                    let wSl = int(wnd.b)
-                    let curR = vm.h.getSchemaSlotRep(wSid, wSl)
-                    let stR = g.nodes[int(wnd.c)].rep
-                    let willWiden = (curR == js_cage.SREP_I32 && stR != REP_I32) || (curR == js_cage.SREP_F64 && stR != REP_F64 && stR != REP_I32)
-                    if willWiden {
-                        append(mut &widenedSid, wSid)
-                        append(mut &widenedSl, wSl)
-                    }
-                }
-            }
-        }
-        for b in 0..nb {
-            var cKeys: []i32 = []
-            var cCnts: []int = []
-            var cForce: []bool = []
-            var anyC = false
-            for ni in 0..len(g.blocks[b].nodes) {
-                let id = g.blocks[b].nodes[ni]
-                let nd = g.nodes[id]
-                if (nd.flags & (NF_DEAD | NF_CONTRACT_PURE)) != u16(0) { continue }
-                if (nd.op == L2_LD_SLOT_F64 || nd.op == L2_LD_SLOT_I32) && nd.aux >= i32(0) && int(nd.b) >= 0 && int(nd.b) < js_cage.SCHEMA_REP_MAX_SLOTS {
-                    let sid = u32(nd.imm64 & u64(0xFFFFFFFF))
-                    if sid >= js_cage.FIRST_USER_SCHEMA && int(sid) < js_cage.SCHEMA_PROTO_SLOTS {
-                        let sl = int(nd.b)
-                        var isW = false
-                        for wk in 0..len(widenedSid) { if widenedSid[wk] == sid && widenedSl[wk] == sl { isW = true; break } }
-                        if isW { continue }
-                        if int(nd.aux) < len(g.snaps) && g.snaps[int(nd.aux)].inlineFrame < i32(0) &&
-                           g.fnId >= 0 && g.fnId < len(vm.functions) &&
-                           js_bc.fbHasDeopt(&vm.functions[g.fnId].feedback, int(g.snaps[int(nd.aux)].bcPc), js_bc.FB_DEOPT_SPEC) {
-                            continue
-                        }
-                        let rep = vm.h.getSchemaSlotRep(sid, sl)
-                        if (nd.op == L2_LD_SLOT_F64 && (rep == js_cage.SREP_F64 || rep == js_cage.SREP_I32)) || (nd.op == L2_LD_SLOT_I32 && rep == js_cage.SREP_I32) {
-                            let ckA = i32(js_val.u32BitsToI32(sid | (u32(sl >> 4) << 16)))
-                            let forced = nd.op == L2_LD_SLOT_F64 || sl < 7 || blkInCleanLoop[b]
-                            var ki = -1
-                            for k in 0..len(cKeys) { if cKeys[k] == ckA { ki = k; break } }
-                            if ki < 0 {
-                                append(mut &cKeys, ckA); append(mut &cCnts, 1); append(mut &cForce, forced)
-                            } else {
-                                cCnts[ki] += 1
-                                if forced { cForce[ki] = true }
-                            }
-                            if forced || (ki >= 0 && cCnts[ki] >= 2) { anyC = true }
-                        }
-                    }
-                }
-            }
-            if !anyC { continue }
-            var newNodes: []int = withCapacity(len(g.blocks[b].nodes) + 8)
-            for ni in 0..len(g.blocks[b].nodes) {
-                let id = g.blocks[b].nodes[ni]
-                let nd = g.nodes[id]
-                if (nd.flags & (NF_DEAD | NF_CONTRACT_PURE)) == u16(0) && (nd.op == L2_LD_SLOT_F64 || nd.op == L2_LD_SLOT_I32) && nd.aux >= i32(0) && int(nd.b) >= 0 && int(nd.b) < js_cage.SCHEMA_REP_MAX_SLOTS {
-                    let sid = u32(nd.imm64 & u64(0xFFFFFFFF))
-                    if sid >= js_cage.FIRST_USER_SCHEMA && int(sid) < js_cage.SCHEMA_PROTO_SLOTS {
-                        let sl = int(nd.b)
-                        var isW = false
-                        for wk in 0..len(widenedSid) { if widenedSid[wk] == sid && widenedSl[wk] == sl { isW = true; break } }
-                        let specBad = !isW && int(nd.aux) < len(g.snaps) && g.snaps[int(nd.aux)].inlineFrame < i32(0) &&
-                                      g.fnId >= 0 && g.fnId < len(vm.functions) &&
-                                      js_bc.fbHasDeopt(&vm.functions[g.fnId].feedback, int(g.snaps[int(nd.aux)].bcPc), js_bc.FB_DEOPT_SPEC)
-                        if !isW && !specBad {
-                            let rep = vm.h.getSchemaSlotRep(sid, sl)
-                            if (nd.op == L2_LD_SLOT_F64 && (rep == js_cage.SREP_F64 || rep == js_cage.SREP_I32)) || (nd.op == L2_LD_SLOT_I32 && rep == js_cage.SREP_I32) {
-                                let ch = sl >> 4
-                                let sub = sl & 15
-                                let ckA = i32(js_val.u32BitsToI32(sid | (u32(ch) << 16)))
-                                var useC = nd.op == L2_LD_SLOT_F64 || sl < 7 || blkInCleanLoop[b]
-                                if !useC {
-                                    for k in 0..len(cKeys) {
-                                        if cKeys[k] == ckA {
-                                            if cForce[k] || cCnts[k] >= 2 { useC = true }
-                                            break
-                                        }
-                                    }
-                                }
-                                if useC {
-                                    let mask = js_val.u32BitsToI32(u32(3) << (sub * 2))
-                                    let exp = js_val.u32BitsToI32(u32(rep) << (sub * 2))
-                                    let ck = g.addNode(-1, L2_CHECK_SLOT_CONTRACT, REP_NONE, NF_DEOPT, ckA, mask, exp, nd.aux, u64(0))
-                                    append(mut &newNodes, int(ck))
-                                    g.nodes[id].flags = g.nodes[id].flags | NF_CONTRACT_PURE
-                                    if nd.op == L2_LD_SLOT_F64 && rep == js_cage.SREP_I32 {
-                                        g.nodes[id].imm64 = (u64(1) << 32) | u64(sid)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                append(mut &newNodes, id)
-            }
-            g.blocks[b].nodes = newNodes
-        }
-    }
+    // 1d. Schema Typed-Field Contracts (`schemaSlotReps`)!
+    runEmitSlotContracts(vm, g)
 
     // 2. Dominator-Tree GVN + Redundant Check / Load Elimination + Store Forwarding!
     //    Computes exact immediate dominators `idom[b]` (Cooper-Harvey-Kennedy on RPO blocks) so
@@ -11523,6 +11520,10 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
         }
     }
 
+    // 2b-post. Catch post-GVN `L2_LD_PROP_POLY -> L2_LD_SLOT` specializations (e.g. DeltaBlue `EqualityConstraint.direction`)!
+    runFuseSlotChecks(vm, g, true)
+    runEmitSlotContracts(vm, g)
+
     // 2c. Demote Truncated F64 Add/Sub Chains Back to Wrapping I32 (`NF_TRUNC_I32`):
     demoteTruncatedF64Chains(g)
 
@@ -11985,7 +11986,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                 } else if op == L2_LD_ARR_LEN || op == L2_LD_LEN_ANY || op == L2_LD_ARR_DATA {
                     canHoist = !loopMutArrLen && !loopSafepoint && !defInLoop[int(nd.a)]
                 } else if op == L2_CHECK_ARR_PURE {
-                    let okPure = if nd.b != i32(0) { !loopHasNonF64ArrSt } else { !loopHasNonI32ArrSt }
+                    let okPure = if nd.b == i32(2) { true } else if nd.b != i32(0) { !loopHasNonF64ArrSt } else { !loopHasNonI32ArrSt }
                     canHoist = okPure && !loopHasArrGrow && !loopSafepoint && !defInLoop[int(nd.a)]
                 } else if op == L2_LD_TA_DATA {
                     canHoist = !loopSafepoint && !defInLoop[int(nd.a)] && (nd.c < i32(0) || !defInLoop[int(nd.c)])
@@ -13627,6 +13628,33 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                                 }
                             }
                         }
+                    } else if allowPureArr && nOtherLd > 0 && nF64St == 0 && nI32St == 0 && nBoolSt == 0 && nOtherSt == 0 && !loopHasArrGrow && safeSnap >= i32(0) {
+                        // Wave 75: Packed object/mixed read-only array (`MAY_HOLE == 0` guard once in preheader -> zero per-elem JS_HOLE checks!)
+                        // Only for true `0..arr.length` BCE-proven loops (avoids deopting on partial-pool `new Array(N)` like Box2D `m_constraints`!).
+                        var hasHoleChk = false
+                        var allNoBounds = true
+                        for b in hdr..(endB + 1) {
+                            for ni in 0..len(g.blocks[b].nodes) {
+                                let id = g.blocks[b].nodes[ni]
+                                if id < curNn && g.nodes[id].op == L2_LD_ELEM_DENSE && g.nodes[id].b == dId {
+                                    if (g.nodes[id].flags & NF_NO_BOUNDS) == u16(0) { allNoBounds = false; break }
+                                    if g.nodes[id].imm64 != u64(2) { hasHoleChk = true }
+                                }
+                            }
+                            if !allNoBounds { break }
+                        }
+                        if hasHoleChk && allNoBounds {
+                            let ck = g.addNode(-1, L2_CHECK_ARR_PURE, REP_NONE, NF_DEOPT, pId, i32(2), 0, safeSnap, u64(0))
+                            insertBeforeTerm(g, preHdr, int(ck))
+                            for b in hdr..(endB + 1) {
+                                for ni in 0..len(g.blocks[b].nodes) {
+                                    let id = g.blocks[b].nodes[ni]
+                                    if id < curNn && g.nodes[id].op == L2_LD_ELEM_DENSE && g.nodes[id].b == dId {
+                                        g.nodes[id].imm64 = u64(2)
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 if anyPureRepl {
@@ -13984,45 +14012,82 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                 let isTrue = g.nodes[int(tNd.a)].a != i32(0)
                 taken = if isTrue { int(tNd.b) } else { int(tNd.c) }
                 dead = if isTrue { int(tNd.c) } else { int(tNd.b) }
-            } else {
-                if tNd.op != L2_BRANCH_CMP_I32 { continue }
-                let aId = tNd.a; let bId = tNd.b
-                if aId < i32(0) || bId < i32(0) { continue }
-                let aNd = g.nodes[int(aId)]; let bNd = g.nodes[int(bId)]
-                let aIsZero = aNd.op == L2_CONST_I32 && aNd.a == i32(0)
-                let bIsZero = bNd.op == L2_CONST_I32 && bNd.a == i32(0)
-                if !aIsZero && !bIsZero { continue }
-                let vNd = if bIsZero { aNd } else { bNd }
-                var nonNeg = false
-                if vNd.op == L2_LD_TA_ELEM_I32 {
-                    let tk = int(vNd.imm64 & u64(0xFF))
-                    nonNeg = (tk == 1 || tk == 2 || tk == 4) // Uint8, Uint8Clamped, Uint16: [0, 65535]
-                } else if vNd.op == L2_LD_ARR_LEN {
-                    nonNeg = true
-                } else if vNd.op == L2_CONST_I32 && int(vNd.a) >= 0 {
-                    nonNeg = true
-                } else if vNd.op == L2_BIT_AND {
-                    if (vNd.a >= i32(0) && g.nodes[int(vNd.a)].op == L2_CONST_I32 && int(g.nodes[int(vNd.a)].a) >= 0) ||
-                       (vNd.b >= i32(0) && g.nodes[int(vNd.b)].op == L2_CONST_I32 && int(g.nodes[int(vNd.b)].a) >= 0) {
-                        nonNeg = true
-                    }
-                } else if vNd.op == L2_USHR_I32 {
-                    if vNd.b >= i32(0) && g.nodes[int(vNd.b)].op == L2_CONST_I32 && (int(g.nodes[int(vNd.b)].a) & 31) >= 1 {
-                        nonNeg = true
-                    }
-                }
-                if !nonNeg { continue }
+            } else if tNd.op == L2_BRANCH_CMP_I32 || tNd.op == L2_BRANCH_CMP_F64 {
                 let pack = int(tNd.c)
                 let ck = (pack >> 24) & 0xFF
                 let tBlk = (pack >> 12) & 0xFFF
                 let fBlk = pack & 0xFFF
-                if bIsZero {
-                    if ck == CMP_GE { taken = tBlk; dead = fBlk }
-                    else if ck == CMP_LT { taken = fBlk; dead = tBlk }
-                } else {
-                    // `0 op nonNeg`
-                    if ck == CMP_LE { taken = tBlk; dead = fBlk }
-                    else if ck == CMP_GT { taken = fBlk; dead = tBlk }
+                // Wave 75: Fold dominated identical/inverted `L2_BRANCH_CMP_{I32,F64}` (e.g. inlined `this.output()` + `this.input()`!)
+                var curD = b
+                for _hop in 0..6 {
+                    if curD <= 0 || curD >= nb { break }
+                    let pD = idom[curD]
+                    if pD < 0 || pD >= nb || pD == curD { break }
+                    let pNs = &g.blocks[pD].nodes
+                    if len(pNs) > 0 {
+                        let pNd = g.nodes[pNs[len(pNs) - 1]]
+                        if pNd.op == tNd.op {
+                            let pPack = int(pNd.c)
+                            let pCk = (pPack >> 24) & 0xFF
+                            let pT = (pPack >> 12) & 0xFFF
+                            let pF = pPack & 0xFFF
+                            if pT != pF {
+                                var knownEdge = -1
+                                if curD == pT && len(g.blocks[pT].preds) == 1 { knownEdge = 1 }
+                                else if curD == pF && len(g.blocks[pF].preds) == 1 { knownEdge = 0 }
+                                if knownEdge >= 0 {
+                                    if tNd.a == pNd.a && tNd.b == pNd.b {
+                                        if ck == pCk { taken = if knownEdge == 1 { tBlk } else { fBlk } }
+                                        else if tNd.op == L2_BRANCH_CMP_I32 && ck == invertCmpKind(pCk) { taken = if knownEdge == 1 { fBlk } else { tBlk } }
+                                    } else if tNd.a == pNd.b && tNd.b == pNd.a {
+                                        if ck == swapCmpKind(pCk) { taken = if knownEdge == 1 { tBlk } else { fBlk } }
+                                        else if tNd.op == L2_BRANCH_CMP_I32 && ck == invertCmpKind(swapCmpKind(pCk)) { taken = if knownEdge == 1 { fBlk } else { tBlk } }
+                                    }
+                                    if taken >= 0 { dead = if taken == tBlk { fBlk } else { tBlk }; break }
+                                }
+                            }
+                        }
+                    }
+                    curD = pD
+                }
+                if taken < 0 && tNd.op == L2_BRANCH_CMP_I32 {
+                    let aId = tNd.a; let bId = tNd.b
+                    if aId >= i32(0) && bId >= i32(0) {
+                        let aNd = g.nodes[int(aId)]; let bNd = g.nodes[int(bId)]
+                        let aIsZero = aNd.op == L2_CONST_I32 && aNd.a == i32(0)
+                        let bIsZero = bNd.op == L2_CONST_I32 && bNd.a == i32(0)
+                        if aIsZero || bIsZero {
+                            let vNd = if bIsZero { aNd } else { bNd }
+                            var nonNeg = false
+                            if vNd.op == L2_LD_TA_ELEM_I32 {
+                                let tk = int(vNd.imm64 & u64(0xFF))
+                                nonNeg = (tk == 1 || tk == 2 || tk == 4) // Uint8, Uint8Clamped, Uint16: [0, 65535]
+                            } else if vNd.op == L2_LD_ARR_LEN {
+                                nonNeg = true
+                            } else if vNd.op == L2_CONST_I32 && int(vNd.a) >= 0 {
+                                nonNeg = true
+                            } else if vNd.op == L2_BIT_AND {
+                                if (vNd.a >= i32(0) && g.nodes[int(vNd.a)].op == L2_CONST_I32 && int(g.nodes[int(vNd.a)].a) >= 0) ||
+                                   (vNd.b >= i32(0) && g.nodes[int(vNd.b)].op == L2_CONST_I32 && int(g.nodes[int(vNd.b)].a) >= 0) {
+                                    nonNeg = true
+                                }
+                            } else if vNd.op == L2_USHR_I32 {
+                                if vNd.b >= i32(0) && g.nodes[int(vNd.b)].op == L2_CONST_I32 && (int(g.nodes[int(vNd.b)].a) & 31) >= 1 {
+                                    nonNeg = true
+                                }
+                            }
+                            if nonNeg {
+                                if bIsZero {
+                                    if ck == CMP_GE { taken = tBlk; dead = fBlk }
+                                    else if ck == CMP_LT { taken = fBlk; dead = tBlk }
+                                } else {
+                                    // `0 op nonNeg`
+                                    if ck == CMP_LE { taken = tBlk; dead = fBlk }
+                                    else if ck == CMP_GT { taken = fBlk; dead = tBlk }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             if taken < 0 || dead < 0 || dead == taken { continue }
@@ -23789,10 +23854,16 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
     if op == L2_CHECK_ARR_PURE {
         let ptrId = int(nd.a)
         let wantF64 = int(nd.b)
-        let maskByte = if wantF64 != 0 { byte(js_cage.ARR_FLAG_PURE_F64) } else { byte(js_cage.ARR_FLAG_PURE_I32) }
         let ptrR = loadGprOrReg(g, ec, ptrId, x64_v3.R10)
-        ec.hb.testMem8ImmSib(x64_v3.R14, ptrR, 1, 16, maskByte)
-        let pPromote = ec.hb.jccRel32(x64_v3.CC_E)
+        var pPromote = -1
+        if wantF64 == 2 {
+            ec.hb.testMem8ImmSib(x64_v3.R14, ptrR, 1, 17, byte(1))
+            pPromote = ec.hb.jccRel32(x64_v3.CC_NE)
+        } else {
+            let maskByte = if wantF64 != 0 { byte(js_cage.ARR_FLAG_PURE_F64) } else { byte(js_cage.ARR_FLAG_PURE_I32) }
+            ec.hb.testMem8ImmSib(x64_v3.R14, ptrR, 1, 16, maskByte)
+            pPromote = ec.hb.jccRel32(x64_v3.CC_E)
+        }
         let resumePos = ec.hb.pos()
 
         // Cold one-time in-place promotion via zero-alloc `ctx.t2PromoteArrAddr(arrOff, wantF64)`!
@@ -29292,6 +29363,22 @@ fn isNextNonEmptyBlk(g: &L2Graph, b: int, tgt: int): bool {
     return true
 }
 
+fn emitBranchEdge(g: &L2Graph, b: int, jccAt: int, tgtBlk: int, edgeTramps: mut &[]EdgeTramp, blkPatches: mut &[]BlkPatch) {
+    if edgeHasPhiMoves(g, b, tgtBlk) { append(edgeTramps, EdgeTramp{jccPatchAt: jccAt, fromBlk: b, toBlk: tgtBlk}) }
+    else { append(blkPatches, BlkPatch{at: jccAt, targetBlk: tgtBlk}) }
+}
+
+fn emitCondBranchCc(g: &L2Graph, ec: mut &L2EmitCtx, b: int, trueCc: byte, falseCc: byte, tBlk: int, fBlk: int, edgeTramps: mut &[]EdgeTramp, blkPatches: mut &[]BlkPatch) {
+    if isNextNonEmptyBlk(g, b, tBlk) {
+        emitBranchEdge(g, b, ec.hb.jccRel32(falseCc), fBlk, edgeTramps, blkPatches)
+        emitEdgePhiMoves(g, ec, b, tBlk)
+    } else {
+        emitBranchEdge(g, b, ec.hb.jccRel32(trueCc), tBlk, edgeTramps, blkPatches)
+        emitEdgePhiMoves(g, ec, b, fBlk)
+        if !isNextNonEmptyBlk(g, b, fBlk) { append(blkPatches, BlkPatch{at: ec.hb.jmpRel32(), targetBlk: fBlk}) }
+    }
+}
+
 fn emitJccForF64Fused(g: &L2Graph, ec: mut &L2EmitCtx, aId: int, bId: int, ck: int): int {
     // Returns patch offset for jump when `(aId ck bId)` is TRUE! (Fuses spilled 2nd operand of ucomisd.)
     if ck == CMP_LT {
@@ -30002,11 +30089,17 @@ fn emitOsrEntryStubs(
                 }
             } else if op == L2_CHECK_ARR_PURE {
                 let wantF64 = int(nd.b)
-                let maskByte = if wantF64 != 0 { byte(js_cage.ARR_FLAG_PURE_F64) } else { byte(js_cage.ARR_FLAG_PURE_I32) }
                 ec.cb.movLoad64(x64_v3.R10, x64_v3.RSP, ta)
-                ec.cb.testMem8ImmSib(x64_v3.R14, x64_v3.R10, 1, 16, maskByte)
-                let pOk = ec.cb.jccRel32(x64_v3.CC_NE)
-                // One-time zero-alloc array purity promotion via `ctx.t2PromoteArrAddr`!
+                var pOk = -1
+                if wantF64 == 2 {
+                    ec.cb.testMem8ImmSib(x64_v3.R14, x64_v3.R10, 1, 17, byte(1))
+                    pOk = ec.cb.jccRel32(x64_v3.CC_E)
+                } else {
+                    let maskByte = if wantF64 != 0 { byte(js_cage.ARR_FLAG_PURE_F64) } else { byte(js_cage.ARR_FLAG_PURE_I32) }
+                    ec.cb.testMem8ImmSib(x64_v3.R14, x64_v3.R10, 1, 16, maskByte)
+                    pOk = ec.cb.jccRel32(x64_v3.CC_NE)
+                }
+                // One-time zero-alloc array purity/packed promotion via `ctx.t2PromoteArrAddr`!
                 ec.cb.push(x64_v3.RSI); ec.cb.push(x64_v3.RDI); ec.cb.push(x64_v3.RBP)
                 ec.cb.movRR(x64_v3.RBP, x64_v3.RSP)
                 ec.cb.andImm(x64_v3.RSP, -16)
@@ -31160,29 +31253,15 @@ pub fn compileL2(vm: &js_vm.Vm, ctx: &L2JitCtx, fnId: int): L2CompileResult {
                 let tBlk = int(nd.b); let fBlk = int(nd.c)
                 if poly.nLanes == 1 {
                     ec.hb.cmpMem32ImmSib(x64_v3.R14, ptrR, 1, 0, int(js_val.u32BitsToI32(poly.shapes[0])))
-                    if tBlk == b + 1 {
-                        let pF = ec.hb.jccRel32(x64_v3.CC_NE)
-                        if edgeHasPhiMoves(g, b, fBlk) { append(mut &edgeTramps, EdgeTramp{jccPatchAt: pF, fromBlk: b, toBlk: fBlk}) }
-                        else { append(mut &blkPatches, BlkPatch{at: pF, targetBlk: fBlk}) }
-                        emitEdgePhiMoves(g, mut &ec, b, tBlk)
-                    } else {
-                        let pT = ec.hb.jccRel32(x64_v3.CC_E)
-                        if edgeHasPhiMoves(g, b, tBlk) { append(mut &edgeTramps, EdgeTramp{jccPatchAt: pT, fromBlk: b, toBlk: tBlk}) }
-                        else { append(mut &blkPatches, BlkPatch{at: pT, targetBlk: tBlk}) }
-                        emitEdgePhiMoves(g, mut &ec, b, fBlk)
-                        if fBlk != b + 1 { append(mut &blkPatches, BlkPatch{at: ec.hb.jmpRel32(), targetBlk: fBlk}) }
-                    }
+                    emitCondBranchCc(g, mut &ec, b, x64_v3.CC_E, x64_v3.CC_NE, tBlk, fBlk, mut &edgeTramps, mut &blkPatches)
                 } else {
                     ec.hb.movLoad32Sib(x64_v3.R11, x64_v3.R14, ptrR, 1, 0)
-                    let tHasPhi = edgeHasPhiMoves(g, b, tBlk)
                     for li in 0..poly.nLanes {
                         ec.hb.cmp32Imm(x64_v3.R11, int(js_val.u32BitsToI32(poly.shapes[li])))
-                        let pj = ec.hb.jccRel32(x64_v3.CC_E)
-                        if tHasPhi { append(mut &edgeTramps, EdgeTramp{jccPatchAt: pj, fromBlk: b, toBlk: tBlk}) }
-                        else { append(mut &blkPatches, BlkPatch{at: pj, targetBlk: tBlk}) }
+                        emitBranchEdge(g, b, ec.hb.jccRel32(x64_v3.CC_E), tBlk, mut &edgeTramps, mut &blkPatches)
                     }
                     emitEdgePhiMoves(g, mut &ec, b, fBlk)
-                    if fBlk != b + 1 { append(mut &blkPatches, BlkPatch{at: ec.hb.jmpRel32(), targetBlk: fBlk}) }
+                    if !isNextNonEmptyBlk(g, b, fBlk) { append(mut &blkPatches, BlkPatch{at: ec.hb.jmpRel32(), targetBlk: fBlk}) }
                 }
             } else if op == L2_BRANCH && fusedNullIdx >= 0 {
                 // Fused `L2_BRANCH(L2_CMP_VAL_EQ(x, null/undef, loose))`: 4-op zero-deopt null/undef branch!
@@ -31197,18 +31276,7 @@ pub fn compileL2(vm: &js_vm.Vm, ctx: &L2JitCtx, fnId: int): L2CompileResult {
                 ec.hb.andImm(x64_v3.R11, -2)
                 ec.hb.movImm64(x64_v3.R10, js_val.JS_UNDEF)
                 ec.hb.cmpRR(x64_v3.R11, x64_v3.R10)
-                if tBlk == b + 1 {
-                    let pF = ec.hb.jccRel32(if isNe { x64_v3.CC_E } else { x64_v3.CC_NE })
-                    if edgeHasPhiMoves(g, b, fBlk) { append(mut &edgeTramps, EdgeTramp{jccPatchAt: pF, fromBlk: b, toBlk: fBlk}) }
-                    else { append(mut &blkPatches, BlkPatch{at: pF, targetBlk: fBlk}) }
-                    emitEdgePhiMoves(g, mut &ec, b, tBlk)
-                } else {
-                    let pT = ec.hb.jccRel32(if isNe { x64_v3.CC_NE } else { x64_v3.CC_E })
-                    if edgeHasPhiMoves(g, b, tBlk) { append(mut &edgeTramps, EdgeTramp{jccPatchAt: pT, fromBlk: b, toBlk: tBlk}) }
-                    else { append(mut &blkPatches, BlkPatch{at: pT, targetBlk: tBlk}) }
-                    emitEdgePhiMoves(g, mut &ec, b, fBlk)
-                    if fBlk != b + 1 { append(mut &blkPatches, BlkPatch{at: ec.hb.jmpRel32(), targetBlk: fBlk}) }
-                }
+                emitCondBranchCc(g, mut &ec, b, if isNe { x64_v3.CC_NE } else { x64_v3.CC_E }, if isNe { x64_v3.CC_E } else { x64_v3.CC_NE }, tBlk, fBlk, mut &edgeTramps, mut &blkPatches)
             } else if op == L2_BRANCH && fusedBitEqIdx >= 0 {
                 // Fused `L2_BRANCH(L2_CMP_VAL_EQ(x, JS_HOLE/NULL/UNDEF/TRUE/FALSE/ISTR, strict))`!
                 let pNd = g.nodes[int(nd.a)]
@@ -31221,18 +31289,7 @@ pub fn compileL2(vm: &js_vm.Vm, ctx: &L2JitCtx, fnId: int): L2CompileResult {
                 let tBlk = int(nd.b); let fBlk = int(nd.c)
                 ec.hb.movImm64(x64_v3.R10, immV)
                 ec.hb.cmpRR(xR, x64_v3.R10)
-                if tBlk == b + 1 {
-                    let pF = ec.hb.jccRel32(if isNe { x64_v3.CC_E } else { x64_v3.CC_NE })
-                    if edgeHasPhiMoves(g, b, fBlk) { append(mut &edgeTramps, EdgeTramp{jccPatchAt: pF, fromBlk: b, toBlk: fBlk}) }
-                    else { append(mut &blkPatches, BlkPatch{at: pF, targetBlk: fBlk}) }
-                    emitEdgePhiMoves(g, mut &ec, b, tBlk)
-                } else {
-                    let pT = ec.hb.jccRel32(if isNe { x64_v3.CC_NE } else { x64_v3.CC_E })
-                    if edgeHasPhiMoves(g, b, tBlk) { append(mut &edgeTramps, EdgeTramp{jccPatchAt: pT, fromBlk: b, toBlk: tBlk}) }
-                    else { append(mut &blkPatches, BlkPatch{at: pT, targetBlk: tBlk}) }
-                    emitEdgePhiMoves(g, mut &ec, b, fBlk)
-                    if fBlk != b + 1 { append(mut &blkPatches, BlkPatch{at: ec.hb.jmpRel32(), targetBlk: fBlk}) }
-                }
+                emitCondBranchCc(g, mut &ec, b, if isNe { x64_v3.CC_NE } else { x64_v3.CC_E }, if isNe { x64_v3.CC_E } else { x64_v3.CC_NE }, tBlk, fBlk, mut &edgeTramps, mut &blkPatches)
             } else if op == L2_BRANCH && fusedBoxI32EqIdx >= 0 {
                 // Fused `L2_BRANCH(L2_CMP_VAL_EQ(x, BOX_I32(k), strict))`: 0 setcc/movzx/spill/test, 0 deopts!
                 let pNd = g.nodes[int(nd.a)]
@@ -31250,11 +31307,11 @@ pub fn compileL2(vm: &js_vm.Vm, ctx: &L2JitCtx, fnId: int): L2CompileResult {
                 ec.hb.shrImm(x64_v3.R11, 48)
                 let pNotInt = ec.hb.jccRel32(x64_v3.CC_NE)
                 ec.hb.cmp32Imm(oReg, kImm)
-                if tBlk == b + 1 {
+                if isNextNonEmptyBlk(g, b, tBlk) {
                     append(mut &blkPatches, BlkPatch{at: ec.hb.jccRel32(if isNe { x64_v3.CC_E } else { x64_v3.CC_NE }), targetBlk: fBlk})
                 } else {
                     append(mut &blkPatches, BlkPatch{at: ec.hb.jccRel32(if isNe { x64_v3.CC_NE } else { x64_v3.CC_E }), targetBlk: tBlk})
-                    if fBlk != b + 1 { append(mut &blkPatches, BlkPatch{at: ec.hb.jmpRel32(), targetBlk: fBlk}) }
+                    if !isNextNonEmptyBlk(g, b, fBlk) { append(mut &blkPatches, BlkPatch{at: ec.hb.jmpRel32(), targetBlk: fBlk}) }
                 }
                 let coldPos = ec.cb.pos()
                 append(mut &ec.coldLinks, L2ColdLink{hotPatchAt: pNotInt, coldTarget: coldPos})
@@ -31277,18 +31334,7 @@ pub fn compileL2(vm: &js_vm.Vm, ctx: &L2JitCtx, fnId: int): L2CompileResult {
                 let condR = loadGprOrReg(g, mut &ec, int(nd.a), x64_v3.R10)
                 let tBlk = int(nd.b); let fBlk = int(nd.c)
                 ec.hb.test32RR(condR, condR)
-                if isNextNonEmptyBlk(g, b, tBlk) {
-                    let pF = ec.hb.jccRel32(x64_v3.CC_E)
-                    if edgeHasPhiMoves(g, b, fBlk) { append(mut &edgeTramps, EdgeTramp{jccPatchAt: pF, fromBlk: b, toBlk: fBlk}) }
-                    else { append(mut &blkPatches, BlkPatch{at: pF, targetBlk: fBlk}) }
-                    emitEdgePhiMoves(g, mut &ec, b, tBlk)
-                } else {
-                    let pT = ec.hb.jccRel32(x64_v3.CC_NE)
-                    if edgeHasPhiMoves(g, b, tBlk) { append(mut &edgeTramps, EdgeTramp{jccPatchAt: pT, fromBlk: b, toBlk: tBlk}) }
-                    else { append(mut &blkPatches, BlkPatch{at: pT, targetBlk: tBlk}) }
-                    emitEdgePhiMoves(g, mut &ec, b, fBlk)
-                    if !isNextNonEmptyBlk(g, b, fBlk) { append(mut &blkPatches, BlkPatch{at: ec.hb.jmpRel32(), targetBlk: fBlk}) }
-                }
+                emitCondBranchCc(g, mut &ec, b, x64_v3.CC_NE, x64_v3.CC_E, tBlk, fBlk, mut &edgeTramps, mut &blkPatches)
             } else if op == L2_BRANCH_CMP_I32 {
                 let pack = int(nd.c)
                 var ck = (pack >> 24) & 0xFF
@@ -31309,24 +31355,13 @@ pub fn compileL2(vm: &js_vm.Vm, ctx: &L2JitCtx, fnId: int): L2CompileResult {
                     let rr = loadGprOrReg(g, mut &ec, int(nd.b), x64_v3.R11)
                     ec.hb.cmp32RR(lr, rr)
                 }
-                if isNextNonEmptyBlk(g, b, tBlk) {
-                    let pF = ec.hb.jccRel32(cmpKindToCcSigned(invertCmpKind(ck)))
-                    if edgeHasPhiMoves(g, b, fBlk) { append(mut &edgeTramps, EdgeTramp{jccPatchAt: pF, fromBlk: b, toBlk: fBlk}) }
-                    else { append(mut &blkPatches, BlkPatch{at: pF, targetBlk: fBlk}) }
-                    emitEdgePhiMoves(g, mut &ec, b, tBlk)
-                } else if tBlk <= b && edgeHasPhiMoves(g, b, tBlk) {
+                if !isNextNonEmptyBlk(g, b, tBlk) && tBlk <= b && edgeHasPhiMoves(g, b, tBlk) {
                     // Hot do-while loop back-edge with PHI moves: exit on cold inverted jcc, fall through to inline PHI moves + single jmp!
-                    let pF = ec.hb.jccRel32(cmpKindToCcSigned(invertCmpKind(ck)))
-                    if edgeHasPhiMoves(g, b, fBlk) { append(mut &edgeTramps, EdgeTramp{jccPatchAt: pF, fromBlk: b, toBlk: fBlk}) }
-                    else { append(mut &blkPatches, BlkPatch{at: pF, targetBlk: fBlk}) }
+                    emitBranchEdge(g, b, ec.hb.jccRel32(cmpKindToCcSigned(invertCmpKind(ck))), fBlk, mut &edgeTramps, mut &blkPatches)
                     emitEdgePhiMoves(g, mut &ec, b, tBlk)
                     append(mut &blkPatches, BlkPatch{at: ec.hb.jmpRel32(), targetBlk: tBlk})
                 } else {
-                    let pT = ec.hb.jccRel32(cmpKindToCcSigned(ck))
-                    if edgeHasPhiMoves(g, b, tBlk) { append(mut &edgeTramps, EdgeTramp{jccPatchAt: pT, fromBlk: b, toBlk: tBlk}) }
-                    else { append(mut &blkPatches, BlkPatch{at: pT, targetBlk: tBlk}) }
-                    emitEdgePhiMoves(g, mut &ec, b, fBlk)
-                    if !isNextNonEmptyBlk(g, b, fBlk) { append(mut &blkPatches, BlkPatch{at: ec.hb.jmpRel32(), targetBlk: fBlk}) }
+                    emitCondBranchCc(g, mut &ec, b, cmpKindToCcSigned(ck), cmpKindToCcSigned(invertCmpKind(ck)), tBlk, fBlk, mut &edgeTramps, mut &blkPatches)
                 }
             } else if op == L2_BRANCH_CMP_F64 {
                 let pack = int(nd.c)
@@ -31335,15 +31370,11 @@ pub fn compileL2(vm: &js_vm.Vm, ctx: &L2JitCtx, fnId: int): L2CompileResult {
                 let fBlk = pack & 0xFFF
                 if isNextNonEmptyBlk(g, b, tBlk) && ck >= CMP_LT && ck <= CMP_GE {
                     // Invert ordered float branch when tBlk falls straight through (kills `ja next; jmp else`!)
-                    let pF = emitJccFalseForF64Fused(g, mut &ec, int(nd.a), int(nd.b), ck)
-                    if edgeHasPhiMoves(g, b, fBlk) { append(mut &edgeTramps, EdgeTramp{jccPatchAt: pF, fromBlk: b, toBlk: fBlk}) }
-                    else { append(mut &blkPatches, BlkPatch{at: pF, targetBlk: fBlk}) }
+                    emitBranchEdge(g, b, emitJccFalseForF64Fused(g, mut &ec, int(nd.a), int(nd.b), ck), fBlk, mut &edgeTramps, mut &blkPatches)
                     emitEdgePhiMoves(g, mut &ec, b, tBlk)
                 } else {
                     // Jump on true condition (NaN always falls through to fBlk unless ck == CMP_NE!)
-                    let pT = emitJccForF64Fused(g, mut &ec, int(nd.a), int(nd.b), ck)
-                    if edgeHasPhiMoves(g, b, tBlk) { append(mut &edgeTramps, EdgeTramp{jccPatchAt: pT, fromBlk: b, toBlk: tBlk}) }
-                    else { append(mut &blkPatches, BlkPatch{at: pT, targetBlk: tBlk}) }
+                    emitBranchEdge(g, b, emitJccForF64Fused(g, mut &ec, int(nd.a), int(nd.b), ck), tBlk, mut &edgeTramps, mut &blkPatches)
                     emitEdgePhiMoves(g, mut &ec, b, fBlk)
                     if !isNextNonEmptyBlk(g, b, fBlk) { append(mut &blkPatches, BlkPatch{at: ec.hb.jmpRel32(), targetBlk: fBlk}) }
                 }
