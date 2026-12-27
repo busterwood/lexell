@@ -1035,34 +1035,7 @@ fn buildCfg(f: &js_bc.FunctionHeader, g: mut &L2Graph): []int {
     }
 
     // Exact Cooper-Harvey-Kennedy iterative dominators on RPO CFG (soundness check for natural loops!)
-    var idom = array(nb, -1)
-    idom[0] = 0
-    var domChanged = true
-    while domChanged {
-        domChanged = false
-        for b in 1..nb {
-            var newIdom = -1
-            let ps = &g.blocks[b].preds
-            for pi in 0..len(ps) {
-                let p = ps[pi]
-                if idom[p] < 0 { continue }
-                if newIdom < 0 {
-                    newIdom = p
-                } else {
-                    var f1 = p; var f2 = newIdom
-                    while f1 != f2 {
-                        while f1 > f2 { f1 = idom[f1] }
-                        while f2 > f1 { f2 = idom[f2] }
-                    }
-                    newIdom = f1
-                }
-            }
-            if newIdom >= 0 && newIdom != idom[b] {
-                idom[b] = newIdom
-                domChanged = true
-            }
-        }
-    }
+    let idom = computeIdom(g)
 
     // Detect natural loops via dominated backedges (pred >= blk && blk dominates pred); reject irreducible CFGs!
     for i in 0..nb {
@@ -1502,6 +1475,126 @@ fn snapChainHasBool(g: &L2Graph, snapId: int, flags: &[]bool, limit: int): bool 
         guard += 1
     }
     return false
+}
+
+// Exact Cooper-Harvey-Kennedy iterative immediate dominators on an RPO CFG.
+fn computeIdom(g: &L2Graph): []int {
+    let nb = len(g.blocks)
+    var idom = array(nb, -1)
+    if nb == 0 { return idom }
+    idom[0] = 0
+    for _di in 0..32 {
+        var dChanged = false
+        for b in 1..nb {
+            var newId = -1
+            let prs = &g.blocks[b].preds
+            for pi in 0..len(prs) {
+                let p = prs[pi]
+                if p >= 0 && p < nb && idom[p] >= 0 {
+                    if newId < 0 {
+                        newId = p
+                    } else {
+                        var f1 = p; var f2 = newId; var steps = 0
+                        while f1 != f2 && steps < 1024 {
+                            while f1 > f2 && f1 >= 0 && steps < 1024 { f1 = idom[f1]; steps += 1 }
+                            while f2 > f1 && f2 >= 0 && steps < 1024 { f2 = idom[f2]; steps += 1 }
+                        }
+                        newId = if f1 == f2 { f1 } else { 0 }
+                    }
+                }
+            }
+            if newId >= 0 && newId != idom[b] {
+                idom[b] = newId
+                dChanged = true
+            }
+        }
+        if !dChanged { break }
+    }
+    return idom
+}
+
+// Stamped O(N + |snaps|) node use counter across phiArgs, callArgs, live node inputs, and reachable deopt snapshots.
+fn countNodeUses(g: &L2Graph, snapWeight: int): []int {
+    let nn = len(g.nodes)
+    var uses = array(nn, 0)
+    for pi in 0..len(g.phiArgs) {
+        let a = int(g.phiArgs[pi]); if a >= 0 && a < nn { uses[a] += 1 }
+    }
+    for ci in 0..len(g.callArgs) {
+        let a = int(g.callArgs[ci]); if a >= 0 && a < nn { uses[a] += 1 }
+    }
+    var snapVis = if snapWeight > 0 { array(len(g.snaps), false) } else { [] }
+    for i in 0..nn {
+        let nd = g.nodes[i]; let op = nd.op
+        if op == L2_NOP || (nd.flags & NF_DEAD) != u16(0) { continue }
+        if snapWeight > 0 && (nd.flags & NF_DEOPT) != u16(0) && nd.aux >= i32(0) && int(nd.aux) < len(g.snaps) {
+            var curS = int(nd.aux); var guardS = 0
+            while curS >= 0 && curS < len(g.snaps) && guardS < 8 {
+                if snapVis[curS] { break }
+                snapVis[curS] = true
+                let sn = &g.snaps[curS]
+                if sn.accNode >= i32(0) && int(sn.accNode) < nn { uses[int(sn.accNode)] += snapWeight }
+                for ei in 0..len(sn.entries) {
+                    let en = int(sn.entries[ei].nodeId)
+                    if en >= 0 && en < nn { uses[en] += snapWeight }
+                }
+                for vi in 0..len(sn.vobjs) {
+                    for ki in 0..len(sn.vobjs[vi].slotNodes) {
+                        let en = int(sn.vobjs[vi].slotNodes[ki])
+                        if en >= 0 && en < nn { uses[en] += snapWeight }
+                    }
+                }
+                if sn.inlineFrame < i32(0) || int(sn.inlineFrame) >= len(g.inlineFrames) { break }
+                curS = int(g.inlineFrames[int(sn.inlineFrame)].parentSnap); guardS += 1
+            }
+        }
+        let inp = opInputs(op)
+        if (inp & IN_A) != byte(0) && nd.a >= i32(0) && int(nd.a) < nn { uses[int(nd.a)] += 1 }
+        if (inp & IN_B) != byte(0) && nd.b >= i32(0) && int(nd.b) < nn { uses[int(nd.b)] += 1 }
+        if (inp & IN_C) != byte(0) && nd.c >= i32(0) && int(nd.c) < nn { uses[int(nd.c)] += 1 }
+    }
+    return uses
+}
+
+// Canonical box/unbox & I32<->F64 conversion folding pass across the full graph.
+// Returns true if any node was replaced or rewritten in place.
+fn foldConvNodes(g: mut &L2Graph, foldTaI32: bool): bool {
+    let nn = len(g.nodes)
+    var repl = array(nn, i32(-1))
+    var anyRepl = false
+    var anyMut = false
+    for i in 0..nn {
+        let nd = g.nodes[i]
+        if (nd.flags & NF_DEAD) != u16(0) || nd.a < i32(0) || int(nd.a) >= nn { continue }
+        let src = g.nodes[int(nd.a)]
+        if nd.op == L2_CHECK_I32 {
+            if foldTaI32 && src.op == L2_LD_TA_ELEM_I32 {
+                repl[i] = nd.a; g.nodes[i].op = L2_NOP; g.nodes[i].flags = NF_DEAD; anyRepl = true
+            } else if src.op == L2_BOX_I32 {
+                repl[i] = src.a; g.nodes[i].op = L2_NOP; g.nodes[i].flags = NF_DEAD; anyRepl = true
+            } else if src.op == L2_BOX_F64 && nd.b != i32(0) {
+                g.nodes[i].op = L2_F64_TO_I32; g.nodes[i].rep = REP_I32; g.nodes[i].flags = NF_DEOPT
+                g.nodes[i].a = src.a; g.nodes[i].b = i32(0); g.nodes[i].c = i32(0)
+                anyMut = true
+            }
+        } else if nd.op == L2_CHECK_F64 {
+            if src.op == L2_BOX_F64 {
+                repl[i] = src.a; g.nodes[i].op = L2_NOP; g.nodes[i].flags = NF_DEAD; anyRepl = true
+            } else if src.op == L2_BOX_I32 {
+                g.nodes[i].op = L2_I32_TO_F64; g.nodes[i].rep = REP_F64; g.nodes[i].flags = NF_PURE
+                g.nodes[i].a = src.a; g.nodes[i].b = i32(0); g.nodes[i].c = i32(0); g.nodes[i].aux = i32(0)
+                anyMut = true
+            }
+        } else if nd.op == L2_F64_TO_I32 {
+            if src.op == L2_I32_TO_F64 && src.a >= i32(0) && (src.b == i32(0) || nd.b == i32(0)) {
+                repl[i] = src.a; g.nodes[i].op = L2_NOP; g.nodes[i].flags = NF_DEAD; anyRepl = true
+            }
+        } else if nd.op == L2_TO_BOOL && src.op == L2_BOX_BOOL {
+            repl[i] = src.a; g.nodes[i].op = L2_NOP; g.nodes[i].flags = NF_DEAD; anyRepl = true
+        }
+    }
+    if anyRepl { replaceNodeRefs(g, &repl) }
+    return anyRepl || anyMut
 }
 
 fn ensureBoxed(g: mut &L2Graph, blkId: int, v: i32): i32 {
@@ -8873,28 +8966,7 @@ fn runScalarReplacementPass(g: mut &L2Graph, promoteEscaping: bool) {
                 anyChanged = true
             }
             // Fold `CHECK_I32(BOX_I32(x)) -> x`, `CHECK_F64(BOX_F64(x)) -> x`, `CHECK_F64(BOX_I32(x)) -> I32_TO_F64(x)`, `TO_BOOL(BOX_BOOL(x)) -> x`!
-            var repl2 = array(len(g.nodes), i32(-1))
-            var anyR2 = false
-            for i in 0..len(g.nodes) {
-                let nd = g.nodes[i]
-                if (nd.flags & NF_DEAD) != u16(0) || nd.a < i32(0) || int(nd.a) >= len(g.nodes) { continue }
-                let src = g.nodes[int(nd.a)]
-                if nd.op == L2_CHECK_I32 && src.op == L2_BOX_I32 {
-                    repl2[i] = src.a; g.nodes[i].op = L2_NOP; g.nodes[i].flags = NF_DEAD; anyR2 = true
-                } else if nd.op == L2_CHECK_F64 && src.op == L2_BOX_F64 {
-                    repl2[i] = src.a; g.nodes[i].op = L2_NOP; g.nodes[i].flags = NF_DEAD; anyR2 = true
-                } else if nd.op == L2_CHECK_F64 && src.op == L2_BOX_I32 {
-                    g.nodes[i].op = L2_I32_TO_F64; g.nodes[i].rep = REP_F64; g.nodes[i].flags = NF_PURE
-                    g.nodes[i].a = src.a; g.nodes[i].b = i32(0); g.nodes[i].c = i32(0); g.nodes[i].aux = i32(0)
-                    anyChanged = true
-                } else if nd.op == L2_TO_BOOL && src.op == L2_BOX_BOOL {
-                    repl2[i] = src.a; g.nodes[i].op = L2_NOP; g.nodes[i].flags = NF_DEAD; anyR2 = true
-                }
-            }
-            if anyR2 {
-                replaceNodeRefs(g, &repl2)
-                anyChanged = true
-            }
+            if foldConvNodes(g, false) { anyChanged = true }
 
             // Register candidate for VirtualObj DeoptSnap Elimination!
             ownerCand[objId] = cIdx
@@ -10744,37 +10816,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
     //    Computes exact immediate dominators `idom[b]` (Cooper-Harvey-Kennedy on RPO blocks) so
     //    `CHECK_OBJ`, `CHECK_SHAPE`, `CHECK_SLOT_CONTRACT`, `CHECK_CAP7`, `CHECK_I32`, `CHECK_F64`,
     //    `LD_UPVAL`, `LD_GLOBAL`, `LD_SLOT*`, and pure ALU propagate across ALL `if`-diamonds!
-    var idom = array(nb, -1)
-    if nb > 0 {
-        idom[0] = 0
-        for _di in 0..32 {
-            var dChanged = false
-            for b in 1..nb {
-                var newId = -1
-                let prs = &g.blocks[b].preds
-                for pi in 0..len(prs) {
-                    let p = prs[pi]
-                    if p >= 0 && p < nb && idom[p] >= 0 {
-                        if newId < 0 {
-                            newId = p
-                        } else {
-                            var f1 = p; var f2 = newId; var steps = 0
-                            while f1 != f2 && steps < 1024 {
-                                while f1 > f2 && f1 >= 0 && steps < 1024 { f1 = idom[f1]; steps += 1 }
-                                while f2 > f1 && f2 >= 0 && steps < 1024 { f2 = idom[f2]; steps += 1 }
-                            }
-                            newId = if f1 == f2 { f1 } else { 0 }
-                        }
-                    }
-                }
-                if newId >= 0 && newId != idom[b] {
-                    idom[b] = newId
-                    dChanged = true
-                }
-            }
-            if !dChanged { break }
-        }
-    }
+    var idom = computeIdom(g)
     var blkHasSafepoint = array(nb, false)
     var blkMutShape = array(nb, false)
     var blkMutGlobal = array(nb, false)
@@ -12520,32 +12562,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
             // Fold `CHECK_I32(BOX_I32(ta)) -> ta`, `CHECK_F64(BOX_F64(ta)) -> ta`, `CHECK_F64(BOX_I32(ta)) -> I32_TO_F64(ta)`,
             // `CHECK_I32(b=1, BOX_F64(ta)) -> F64_TO_I32(ta)`, and replace BOX wrappers in snapshots with raw TA loads!
             if anyTaFold {
-                let nNow = len(g.nodes)
-                taFoldRepl = array(nNow, i32(-1))
-                var doReplTa = false
-                for i in 0..nNow {
-                    let nd = g.nodes[i]
-                    if (nd.flags & NF_DEAD) != u16(0) || nd.a < i32(0) || int(nd.a) >= nNow { continue }
-                    let src = g.nodes[int(nd.a)]
-                    if nd.op == L2_CHECK_I32 {
-                        if src.op == L2_LD_TA_ELEM_I32 {
-                            taFoldRepl[i] = nd.a; g.nodes[i].op = L2_NOP; g.nodes[i].flags = NF_DEAD; doReplTa = true
-                        } else if src.op == L2_BOX_I32 {
-                            taFoldRepl[i] = src.a; g.nodes[i].op = L2_NOP; g.nodes[i].flags = NF_DEAD; doReplTa = true
-                        } else if src.op == L2_BOX_F64 && nd.b != i32(0) {
-                            g.nodes[i].op = L2_F64_TO_I32; g.nodes[i].rep = REP_I32; g.nodes[i].flags = NF_DEOPT
-                            g.nodes[i].a = src.a; g.nodes[i].b = i32(0); g.nodes[i].c = i32(0)
-                        }
-                    } else if nd.op == L2_CHECK_F64 {
-                        if src.op == L2_BOX_F64 {
-                            taFoldRepl[i] = src.a; g.nodes[i].op = L2_NOP; g.nodes[i].flags = NF_DEAD; doReplTa = true
-                        } else if src.op == L2_BOX_I32 {
-                            g.nodes[i].op = L2_I32_TO_F64; g.nodes[i].rep = REP_F64; g.nodes[i].flags = NF_PURE
-                            g.nodes[i].a = src.a; g.nodes[i].b = i32(0); g.nodes[i].c = i32(0); g.nodes[i].aux = i32(0)
-                        }
-                    }
-                }
-                if doReplTa { replaceNodeRefs(g, &taFoldRepl); arrSnapDirty = true }
+                if foldConvNodes(g, true) { arrSnapDirty = true }
                 // Replace `L2_BOX_I32`/`L2_BOX_F64` wrappers in snapshots with inner unboxed `ta` load so DCE kills unused BOXes!
                 if len(taBoxOrigIds) > 0 { arrSnapDirty = true }
                 remapSnapsByPairs(g, &taBoxOrigIds, &taBoxInnerIds)
@@ -13939,32 +13956,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                 }
             }
             if anyFnTaFold {
-                let nNowF = len(g.nodes)
-                var fFoldRepl = array(nNowF, i32(-1))
-                var doReplF = false
-                for i in 0..nNowF {
-                    let nd = g.nodes[i]
-                    if (nd.flags & NF_DEAD) != u16(0) || nd.a < i32(0) || int(nd.a) >= nNowF { continue }
-                    let src = g.nodes[int(nd.a)]
-                    if nd.op == L2_CHECK_I32 {
-                        if src.op == L2_LD_TA_ELEM_I32 {
-                            fFoldRepl[i] = nd.a; g.nodes[i].op = L2_NOP; g.nodes[i].flags = NF_DEAD; doReplF = true
-                        } else if src.op == L2_BOX_I32 {
-                            fFoldRepl[i] = src.a; g.nodes[i].op = L2_NOP; g.nodes[i].flags = NF_DEAD; doReplF = true
-                        } else if src.op == L2_BOX_F64 && nd.b != i32(0) {
-                            g.nodes[i].op = L2_F64_TO_I32; g.nodes[i].rep = REP_I32; g.nodes[i].flags = NF_DEOPT
-                            g.nodes[i].a = src.a; g.nodes[i].b = i32(0); g.nodes[i].c = i32(0)
-                        }
-                    } else if nd.op == L2_CHECK_F64 {
-                        if src.op == L2_BOX_F64 {
-                            fFoldRepl[i] = src.a; g.nodes[i].op = L2_NOP; g.nodes[i].flags = NF_DEAD; doReplF = true
-                        } else if src.op == L2_BOX_I32 {
-                            g.nodes[i].op = L2_I32_TO_F64; g.nodes[i].rep = REP_F64; g.nodes[i].flags = NF_PURE
-                            g.nodes[i].a = src.a; g.nodes[i].b = i32(0); g.nodes[i].c = i32(0); g.nodes[i].aux = i32(0)
-                        }
-                    }
-                }
-                if doReplF { replaceNodeRefs(g, &fFoldRepl) }
+                let _fc = foldConvNodes(g, true)
                 remapSnapsByPairs(g, &fBoxOrigIds, &fBoxInnerIds)
             }
             // 3y-phi. Promote post-TA-specialization REP_VAL PHIs whose arms are all BOX_F64/REP_F64
@@ -14262,32 +14254,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
         }
         if anyPhiFold {
             replaceNodeRefs(g, &phiFoldRepl)
-            // Collapse newly-exposed `CHECK_F64(BOX_F64(x))` / `CHECK_I32(BOX_I32(x))` / `F64_TO_I32(I32_TO_F64(x))` after dead-branch PHI collapse!
-            var bxRepl = array(len(g.nodes), i32(-1))
-            var anyBx = false
-            for b in 0..nb {
-                for ni in 0..len(g.blocks[b].nodes) {
-                    let id = g.blocks[b].nodes[ni]
-                    let nd = g.nodes[id]
-                    if (nd.flags & NF_DEAD) != u16(0) || nd.a < i32(0) { continue }
-                    if nd.op == L2_CHECK_F64 || nd.op == L2_CHECK_I32 {
-                        let src = g.nodes[int(nd.a)]
-                        if (nd.op == L2_CHECK_F64 && src.op == L2_BOX_F64) || (nd.op == L2_CHECK_I32 && src.op == L2_BOX_I32) {
-                            bxRepl[id] = src.a
-                            g.nodes[id].op = L2_NOP; g.nodes[id].flags = NF_DEAD
-                            anyBx = true
-                        }
-                    } else if nd.op == L2_F64_TO_I32 {
-                        let src = g.nodes[int(nd.a)]
-                        if src.op == L2_I32_TO_F64 && src.a >= i32(0) && (src.b == i32(0) || nd.b == i32(0)) {
-                            bxRepl[id] = src.a
-                            g.nodes[id].op = L2_NOP; g.nodes[id].flags = NF_DEAD
-                            anyBx = true
-                        }
-                    }
-                }
-            }
-            if anyBx { replaceNodeRefs(g, &bxRepl) }
+            let _fc2 = foldConvNodes(g, false)
         }
         // Wave 72B: Collapse branchy F64 min/max diamonds & triangles (`a < b ? a : b`, `a > b ? a : b`,
         // `b2Math.Clamp`) into branchless single-instruction `L2_MINMAX_F64` (`vminsd`/`vmaxsd`, c=2/3)!
@@ -14410,26 +14377,20 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
         // (kills setcc+movzbl+test+je chains in Richards #28, DeltaBlue, Box2D, TS!).
         var anyThreaded = false
         {
-            let jtNn = len(g.nodes)
-            var jtUseCnt = array(jtNn, 0)
-            for pi in 0..len(g.phiArgs) { let a = int(g.phiArgs[pi]); if a >= 0 && a < jtNn { jtUseCnt[a] += 1 } }
-            for ci in 0..len(g.callArgs) { let a = int(g.callArgs[ci]); if a >= 0 && a < jtNn { jtUseCnt[a] += 1 } }
-            for si in 0..len(g.snaps) {
-                let sn = &g.snaps[si]
-                if sn.accNode >= i32(0) && int(sn.accNode) < jtNn { jtUseCnt[int(sn.accNode)] += 2 }
-                for ei in 0..len(sn.entries) { let a = int(sn.entries[ei].nodeId); if a >= 0 && a < jtNn { jtUseCnt[a] += 2 } }
-                for vi in 0..len(sn.vobjs) {
-                    for ki in 0..len(sn.vobjs[vi].slotNodes) { let a = int(sn.vobjs[vi].slotNodes[ki]); if a >= 0 && a < jtNn { jtUseCnt[a] += 2 } }
+            var hasBoolPhi = false
+            for m in 1..nb {
+                let mPhis = &g.blocks[m].phis
+                for pi in 0..len(mPhis) {
+                    let pid = mPhis[pi]
+                    if g.nodes[pid].op == L2_PHI && (g.nodes[pid].flags & NF_DEAD) == u16(0) && g.nodes[pid].rep == REP_BOOL {
+                        hasBoolPhi = true; break
+                    }
                 }
+                if hasBoolPhi { break }
             }
-            for i in 0..jtNn {
-                let nd = g.nodes[i]
-                if nd.op == L2_NOP || (nd.flags & NF_DEAD) != u16(0) { continue }
-                let inp = opInputs(nd.op)
-                if (inp & IN_A) != byte(0) && nd.a >= i32(0) && int(nd.a) < jtNn { jtUseCnt[int(nd.a)] += 1 }
-                if (inp & IN_B) != byte(0) && nd.b >= i32(0) && int(nd.b) < jtNn { jtUseCnt[int(nd.b)] += 1 }
-                if (inp & IN_C) != byte(0) && nd.c >= i32(0) && int(nd.c) < jtNn { jtUseCnt[int(nd.c)] += 1 }
-            }
+            if hasBoolPhi {
+            let jtNn = len(g.nodes)
+            let jtUseCnt = countNodeUses(g, 2)
             for m in 1..nb {
                 let mPhis = &g.blocks[m].phis
                 var livePhi = -1; var livePhiCnt = 0
@@ -14583,34 +14544,9 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                 }
                 anyBranchFolded = true; anyThreaded = true
             }
-        }
-        if anyThreaded && nb > 0 {
-            for bi in 0..nb { idom[bi] = -1 }
-            idom[0] = 0
-            for _di in 0..32 {
-                var dCh = false
-                for b in 1..nb {
-                    var newId = -1
-                    let prs = &g.blocks[b].preds
-                    for pi in 0..len(prs) {
-                        let p = prs[pi]
-                        if p >= 0 && p < nb && idom[p] >= 0 {
-                            if newId < 0 { newId = p }
-                            else {
-                                var f1 = p; var f2 = newId; var steps = 0
-                                while f1 != f2 && steps < 1024 {
-                                    while f1 > f2 && f1 >= 0 && steps < 1024 { f1 = idom[f1]; steps += 1 }
-                                    while f2 > f1 && f2 >= 0 && steps < 1024 { f2 = idom[f2]; steps += 1 }
-                                }
-                                newId = if f1 == f2 { f1 } else { 0 }
-                            }
-                        }
-                    }
-                    if newId >= 0 && newId != idom[b] { idom[b] = newId; dCh = true }
-                }
-                if !dCh { break }
             }
         }
+        if anyThreaded { idom = computeIdom(g) }
         if anyBranchFolded {
             for bi in 0..nb { g.blocks[bi].isLoopHeader = false; g.blocks[bi].loopEndBlk = -1; g.blocks[bi].loopDepth = 0 }
             for bi in 0..nb {
@@ -15704,40 +15640,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
         }
     }
     if hasF64Alu4c {
-    var totalUses = array(foldNn, 0)
-    for pi in 0..len(g.phiArgs) {
-        let a = int(g.phiArgs[pi]); if a >= 0 && a < foldNn { totalUses[a] += 1 }
-    }
-    for ci in 0..len(g.callArgs) {
-        let a = int(g.callArgs[ci]); if a >= 0 && a < foldNn { totalUses[a] += 1 }
-    }
-    for i in 0..foldNn {
-        let nd = g.nodes[i]; let op = nd.op
-        if op == L2_NOP || (nd.flags & NF_DEAD) != u16(0) { continue }
-        if (nd.flags & NF_DEOPT) != u16(0) && nd.aux >= i32(0) && int(nd.aux) < len(g.snaps) {
-            var curS = int(nd.aux); var guardS = 0
-            while curS >= 0 && curS < len(g.snaps) && guardS < 8 {
-                let sn = &g.snaps[curS]
-                if sn.accNode >= i32(0) && int(sn.accNode) < foldNn { totalUses[int(sn.accNode)] += 2 }
-                for ei in 0..len(sn.entries) {
-                    let en = int(sn.entries[ei].nodeId)
-                    if en >= 0 && en < foldNn { totalUses[en] += 2 }
-                }
-                for vi in 0..len(sn.vobjs) {
-                    for ki in 0..len(sn.vobjs[vi].slotNodes) {
-                        let en = int(sn.vobjs[vi].slotNodes[ki])
-                        if en >= 0 && en < foldNn { totalUses[en] += 2 }
-                    }
-                }
-                if sn.inlineFrame < i32(0) || int(sn.inlineFrame) >= len(g.inlineFrames) { break }
-                curS = int(g.inlineFrames[int(sn.inlineFrame)].parentSnap); guardS += 1
-            }
-        }
-        let inp = opInputs(op)
-        if (inp & IN_A) != byte(0) && nd.a >= i32(0) && int(nd.a) < foldNn { totalUses[int(nd.a)] += 1 }
-        if (inp & IN_B) != byte(0) && nd.b >= i32(0) && int(nd.b) < foldNn { totalUses[int(nd.b)] += 1 }
-        if (inp & IN_C) != byte(0) && nd.c >= i32(0) && int(nd.c) < foldNn { totalUses[int(nd.c)] += 1 }
-    }
+    let totalUses = countNodeUses(g, 2)
     var slotLdEpoch = array(foldNn, -1)
     var elemLdEpoch = array(foldNn, -1)
     var ldBlkCheck = array(foldNn, -1)
