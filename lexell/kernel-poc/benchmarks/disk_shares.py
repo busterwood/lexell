@@ -14,6 +14,16 @@ fsync, a third reading 1 MiB pieces in a row. Kernels take turns; each comes wit
   urg_...                                the hostile team urgent, team 1 interactive
   pile_fsync                             the hostile team writing 1 MiB pieces that nobody
                                          syncs (--cache-mb large enough to hold them)
+  lock_alone, lock_busy                  team 1 takes and gives up an fcntl lock on its file
+  open_alone, open_busy                  team 1 opens and closes a file it has locked before;
+                                         busy: a quarter of the hostile threads use flock
+  rare_read, rare_fsync, rare_al...      team 1 asks once every 2 s (--rare-n times), beside
+                                         the hostile team, or (al...) alone
+  lone_read, _fsync, _stream, _mix       the hostile team by itself, all threads doing one
+                                         thing: what one team gets of the server when it has
+                                         it alone (cached: give --cache-mb 128)
+
+max is the slowest call of a case.
 
 p50 and p99 in us, a call refused with EAGAIN being made again at once; `ops` and `mbs` are
 team 1's calls and MB a second, `again` how often it was refused in all; `h...` are the
@@ -21,7 +31,8 @@ hostile team's while team 1 measured, `hagain` its refusals a second. QEMU numbe
 speed of any hardware. The disk's image is in memory (--dir) behind QEMU's throttle, so that
 it is a disk of a known speed. Not a gate. Run it on an idle machine.
 
-  --only busy,urg     only these cases (the part before the first _)
+  --only busy,urg     only these cases (by name, or the part before the first _)
+  --rare-n N          calls in the rare cases (10)
   --shares A:B        the teams' shares (default 100:100); --pct N their urgent allowance
   --threads N         the hostile team's threads; --secs N per case
   --backoff US        what a refused call sleeps before it is made again (default: it only
@@ -118,6 +129,7 @@ def main() -> None:
     p.add_argument("--threads", type=int, default=120)
     p.add_argument("--secs", type=int, default=3)
     p.add_argument("--backoff", type=int, default=0)
+    p.add_argument("--rare-n", type=int, default=10)
     p.add_argument("--iops", type=int, default=20000)
     p.add_argument("--mbps", type=int, default=400)
     p.add_argument("--cache-mb", type=int, default=4)
@@ -145,6 +157,7 @@ def main() -> None:
                          f"-DSHARE1={int(share1)}", f"-DSHARE2={int(share2)}", f"-DPCT={args.pct}",
                          f"-DTHREADS={args.threads}", f"-DSECS={args.secs}",
                          f"-DBACKOFF={args.backoff}", f'-DCACHE_MB="{args.cache_mb}"',
+                         f"-DRARE_N={args.rare_n}",
                          *([f'-DONLY="{args.only}"'] if args.only else []),
                          str(BENCH / "disk_shares.c"), "-o", str(probe)])
         isos = {name: guest_iso(tmp, name, kernel, lexfsd, probe) for name, kernel, lexfsd in specs}
@@ -152,7 +165,7 @@ def main() -> None:
         results: dict = {}
         for i in range(args.rounds):
             for name in (names if i % 2 == 0 else names[::-1]):
-                out = one_run(tmp, isos[name], args, 90 + 40 * args.secs)
+                out = one_run(tmp, isos[name], args, 120 + 40 * args.secs + 8 * args.rare_n)
                 for line in out.splitlines():
                     if line.startswith(("FAIL", "DIE")):
                         print(f"{name}: {line}")
@@ -166,7 +179,7 @@ def main() -> None:
         print(f"== shares {args.shares}, {args.threads} hostile threads, {args.smp} vCPUs, disk "
               f"{args.iops} iops {args.mbps} MB/s, {args.rounds} rounds; QEMU numbers, median (range)")
         for config, by_kernel in results.items():
-            for key in ("p50", "p99", "ops", "mbs", "again", "fail", "hops", "hmbs", "hagain", "hfail"):
+            for key in ("p50", "p99", "max", "ops", "mbs", "again", "fail", "hops", "hmbs", "hagain", "hfail"):
                 cells, any_value = [], False
                 for name in names:
                     v = by_kernel.get(name, {}).get(key)
