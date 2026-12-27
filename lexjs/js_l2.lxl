@@ -644,7 +644,7 @@ const L2_OP_PROPS: []u16 = [
     OPF_WRITES_MEM,
     OPF_CALL | OPF_SAFEPOINT | OPF_DEOPT | OPF_READS_MEM | OPF_ALLOC,
     OPF_DEOPT | OPF_ALLOC,
-    OPF_DEOPT | OPF_READS_MEM,
+    OPF_DEOPT | OPF_READS_MEM | OPF_REMAT,
     OPF_CALL | OPF_SAFEPOINT | OPF_DEOPT | OPF_ALLOC | OPF_READS_MEM
 ]
 
@@ -9673,13 +9673,33 @@ fn resolveLiveValAtVis(vm: &js_vm.Vm, g: &L2Graph, liveFrameBase: int, nid: i32,
         }
         return js_val.JS_HOLE
     }
+    if nd.op == L2_LD_PROP_POLY && nd.b >= i32(0) && int(nd.b) < len(g.polys) {
+        let objVal = resolveLiveValAtVis(vm, g, liveFrameBase, nd.a, depth - 1, mut &vis)
+        if js_val.isObj(objVal) {
+            let off = js_val.asObjOff(objVal)
+            let sh = vm.h.cellShape(off)
+            let poly = &g.polys[int(nd.b)]
+            for li in 0..poly.nLanes {
+                if poly.shapes[li] == sh && poly.slots[li] >= 0 && poly.slots[li] != 0xFFFF {
+                    return vm.h.readObjSlot(off, poly.slots[li])
+                }
+            }
+        }
+        return js_val.JS_HOLE
+    }
     if nd.op == L2_LD_PROP_COLD && g.fnId >= 0 && g.fnId < len(vm.functions) {
         let objVal = resolveLiveValAtVis(vm, g, liveFrameBase, nd.a, depth - 1, mut &vis)
         let icIdx = int(nd.b)
         if js_val.isObj(objVal) && icIdx >= 0 && icIdx < vm.functions[icOwnerOfNode(g, g.fnId, nd.aux)].icCount {
             let ks = vm.ics.getKeySym(vm.functions[icOwnerOfNode(g, g.fnId, nd.aux)].icBaseOff, icIdx)
-            if vm.h.cellShape(js_val.asObjOff(objVal)) == js_cage.SCHEMA_DICT && ks != u32(0) {
-                return vm.h.dictGet(js_val.asObjOff(objVal), ks)
+            if ks != u32(0) {
+                let off = js_val.asObjOff(objVal)
+                let sh = vm.h.cellShape(off)
+                if sh == js_cage.SCHEMA_DICT { return vm.h.dictGet(off, ks) }
+                if sh >= js_cage.FIRST_USER_SCHEMA {
+                    let sl = vm.h.lookupSchemaSlot(sh, ks)
+                    if sl >= 0 { return vm.h.readObjSlot(off, sl) }
+                }
             }
         }
         return js_val.JS_HOLE
@@ -15468,6 +15488,14 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
     //     `Float64Array` (NF_NO_BOUNDS) directly into `vaddsd/vsubsd/vmulsd/vdivsd xmm, xmm, [mem]`!
     //     Saves BOTH an instruction AND an XMM register in every FP inner loop!
     let foldNn = len(g.nodes)
+    var hasF64Alu4c = false
+    for i in 0..foldNn {
+        let op = g.nodes[i].op
+        if (op == L2_ADD_F64 || op == L2_SUB_F64 || op == L2_MUL_F64 || op == L2_DIV_F64) && (g.nodes[i].flags & NF_DEAD) == u16(0) {
+            hasF64Alu4c = true; break
+        }
+    }
+    if hasF64Alu4c {
     var totalUses = array(foldNn, 0)
     for pi in 0..len(g.phiArgs) {
         let a = int(g.phiArgs[pi]); if a >= 0 && a < foldNn { totalUses[a] += 1 }
@@ -15572,6 +15600,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
             }
         }
     }
+    }
 
     // 4d. Specialize remaining unhoisted `L2_LD_ELEM`/`L2_ST_ELEM` on live TypedArrays (`imm64 = (1<<32)|taKind`)!
     //     Replaces 400B 9-way dispatch with a 35B single-kind fast path in call-heavy functions (e.g. zlib a1/a6/a7/be)!
@@ -15609,6 +15638,11 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
     //      Fuses `(x >>> k) | (x << (32-k))` and `(x >>> k) ^ (x << (32-k))` (including multi-term SHA-256 XOR chains
     //      like `m>>>6 ^ m>>>11 ^ m>>>25 ^ m<<26 ^ m<<21 ^ m<<7` -> `ror(m,6) ^ ror(m,11) ^ ror(m,25)`) into 1-op `ror r32, imm8`!
     let rorNn = len(g.nodes)
+    var hasUshr4d = false
+    for i in 0..rorNn {
+        if g.nodes[i].op == L2_USHR_I32 && (g.nodes[i].flags & NF_DEAD) == u16(0) { hasUshr4d = true; break }
+    }
+    if hasUshr4d {
     var xorParent = array(rorNn, -1)
     var xorUseCnt = array(rorNn, 0)
     for b in 0..nb {
@@ -15817,6 +15851,7 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
             }
         }
     }
+    }
 
     // 4d-post. Re-run truncated F64->I32 demotion after TypedArray specialization & CHECK_F64->I32_TO_F64 folding!
     if allowArrHoist { demoteTruncatedF64Chains(g) }
@@ -15837,15 +15872,31 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
     //        whose consumers are ONLY bitwise/truncating ops (or already-marked `NF_TRUNC_I32` adds/subs) and not observed
     //        by any surviving deopt snapshot is 100% ES262 bit-exact with wrapping 32-bit `add`/`sub` (0 overflow deopts!).
     let tNn = len(g.nodes)
+    var hasTruncCand = false
+    var hasTruncCons = false
+    var hasBitOp4e = false
     for i in 0..tNn {
-        let nd = g.nodes[i]
-        if nd.op == L2_USHR_I32 && (nd.flags & NF_DEAD) == u16(0) && nd.b >= i32(0) && int(nd.b) < tNn {
-            let rNd = g.nodes[int(nd.b)]
-            if rNd.op == L2_CONST_I32 && (int(rNd.a) & 31) > 0 {
-                g.nodes[i].flags = g.nodes[i].flags & (~NF_DEOPT)
+        let nd = g.nodes[i]; let op = nd.op
+        if (nd.flags & NF_DEAD) != u16(0) { continue }
+        if op == L2_USHR_I32 {
+            hasTruncCons = true; hasBitOp4e = true
+            if nd.b >= i32(0) && int(nd.b) < tNn {
+                let rNd = g.nodes[int(nd.b)]
+                if rNd.op == L2_CONST_I32 && (int(rNd.a) & 31) > 0 {
+                    g.nodes[i].flags = g.nodes[i].flags & (~NF_DEOPT)
+                }
             }
+        } else if op == L2_ADD_I32 || op == L2_SUB_I32 || op == L2_ADD_I32_IMM {
+            if (nd.flags & NF_TRUNC_I32) == u16(0) { hasTruncCand = true }
+            else { hasTruncCons = true }
+        } else if op == L2_BIT_AND || op == L2_BIT_OR || op == L2_BIT_XOR || op == L2_SHL_I32 || op == L2_SHR_I32 {
+            hasTruncCons = true; hasBitOp4e = true
+        } else if op == L2_BIT_NOT || op == L2_ROR_I32 || (op == L2_CHECK_I32 && nd.b != i32(0)) ||
+                  (op == L2_ST_TA_ELEM_I32 && int((nd.imm64 >> 32) & u64(0xFF)) != 2) {
+            hasTruncCons = true
         }
     }
+    if hasTruncCand && hasTruncCons {
     var sumWeight = array(tNn, 1)
     for b in 0..nb {
         for ni in 0..len(g.blocks[b].nodes) {
@@ -15864,18 +15915,10 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
             }
         }
     }
-    var hasTruncCand = false
-    for i in 0..tNn {
-        let nd = g.nodes[i]; let op = nd.op
-        if (op == L2_ADD_I32 || op == L2_SUB_I32 || op == L2_ADD_I32_IMM) && (nd.flags & (NF_DEAD | NF_TRUNC_I32)) == u16(0) {
-            hasTruncCand = true; break
-        }
-    }
     var eSnapVis = array(len(g.snaps), 0)
     var eSnapStamp = 0
     let maxTp = if tNn > 16000 { 3 } else { 24 }
     for _tp in 0..maxTp {
-        if !hasTruncCand { break }
         eSnapStamp += 1
         var pinned = array(tNn, false)
         var hasTruncUse = array(tNn, false)
@@ -15937,11 +15980,12 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
         }
         if !changedTrunc { break }
     }
+    }
 
     // 4e2. Identity Bitwise Folding on `REP_I32`:
     //      After `NF_TRUNC_I32` has been safely propagated to all truncated add/sub chains,
     //      eliminate redundant asm.js/bitwise no-ops (`x | 0`, `x ^ 0`, `x & -1`, `x << 0`, `x >> 0`, non-deopt `x >>> 0`)!
-    {
+    if hasBitOp4e {
         var bitRepl = array(tNn, i32(-1))
         var anyBitFold = false
         for i in 0..tNn {
@@ -16827,6 +16871,14 @@ fn runBackwardScanRegalloc(g: mut &L2Graph): bool {
     }
 
     // Mark roots & propagate liveness backwards through blocks (fixed-point on isUsed + lastUse!)
+    var hasBackEdge = false
+    for b in 0..nb {
+        let prs = &g.blocks[b].preds
+        for pk in 0..len(prs) {
+            if prs[pk] >= b { hasBackEdge = true; break }
+        }
+        if hasBackEdge { break }
+    }
     var prevUsedCnt = -1
     for _pass in 0..4 {
         var b = nb - 1
@@ -16944,7 +16996,7 @@ fn runBackwardScanRegalloc(g: mut &L2Graph): bool {
                             }
                         }
                     }
-                    if (nd.flags & NF_DEOPT) != u16(0) && nd.aux >= i32(0) {
+                    if _pass == 0 && (nd.flags & NF_DEOPT) != u16(0) && nd.aux >= i32(0) {
                         // Snapshot values (incl. enclosing parentSnap chain!) must survive THROUGH `defPos = useP + 1`
                         // so `nid` never overwrites a register needed by its own cold deopt stub!
                         let snapPos = useP + 1
@@ -16975,6 +17027,7 @@ fn runBackwardScanRegalloc(g: mut &L2Graph): bool {
             }
             b -= 1
         }
+        if !hasBackEdge { break }
         var curUsedCnt = 0
         for ui in 0..nn { if isUsed[ui] { curUsedCnt = curUsedCnt + 2 + lastUse[ui] } }
         if _pass >= 1 && curUsedCnt == prevUsedCnt { break }
@@ -26827,12 +26880,15 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
         ec.hb.movLoad32Sib(x64_v3.R8, x64_v3.R14, x64_v3.R8, 1, 4) // targetFn in R8
         ec.hb.cmp32Imm(x64_v3.R8, ctx.fnTableSlots)
         let pBadFn = ec.hb.jccRel32(x64_v3.CC_AE)
-        ec.hb.mov32RR(x64_v3.R9, x64_v3.R8); ec.hb.shlImm(x64_v3.R9, 4)
+        ec.hb.shlImm(x64_v3.R8, 4)
         ec.hb.movImm64(x64_v3.R10, js_val.intBitsToU64(ctx.fnTableAddr))
-        ec.hb.addRR(x64_v3.R10, x64_v3.R9)
-        ec.hb.movLoad32(x64_v3.R9, x64_v3.R10, 8); ec.hb.and32Imm(x64_v3.R9, 0xFFFF) // arity in R9
-        ec.hb.cmp32Imm(x64_v3.R9, 16)
-        let pBigArity = ec.hb.jccRel32(x64_v3.CC_A)
+        ec.hb.addRR(x64_v3.R10, x64_v3.R8)
+        // Single unsigned check proves fwdBit == 0 && arity <= min(argc, 16) (moves &0xFFFF, <=16, & undef-pad loop to cold!).
+        let arityFastMax = if argc <= 16 { argc } else { 16 }
+        ec.hb.movLoad32(x64_v3.R9, x64_v3.R10, 8)
+        ec.hb.cmp32Imm(x64_v3.R9, arityFastMax)
+        let pPadOrBig = ec.hb.jccRel32(x64_v3.CC_A)
+        let afterArityOk = ec.hb.pos()
         if isFnCall {
             // Coerce null/undefined thisArg -> globalOff (committed past all cold fallbacks!)
             ec.hb.movLoad64(x64_v3.RCX, x64_v3.RBX, winBytes)
@@ -26864,29 +26920,34 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
         } else {
             ec.hb.movStore64(x64_v3.RBX, winBytes - 8, x64_v3.R11)
         }
-        // If argc < arity, pad missing args [argc+1 .. arity] with JS_UNDEF!
-        ec.hb.movImm32(x64_v3.RCX, argc)
-        ec.hb.cmp32RR(x64_v3.RCX, x64_v3.R9)
-        let pNoPad = ec.hb.jccRel32(x64_v3.CC_AE)
-        ec.hb.movImm64(x64_v3.R11, js_val.JS_UNDEF)
-        let padTop = ec.hb.pos()
-        ec.hb.add32Imm(x64_v3.RCX, 1)
-        ec.hb.movStore64Sib(x64_v3.RBX, x64_v3.RCX, 8, winBytes, x64_v3.R11)
-        ec.hb.cmp32RR(x64_v3.RCX, x64_v3.R9)
-        let pPadBack = ec.hb.jccRel32(x64_v3.CC_B)
-        ec.hb.patchRel32(pPadBack, padTop)
-        ec.hb.patchRel32(pNoPad, ec.hb.pos())
         // Call compiled entryAddr or cold bridge SLOW_CALL_METH_FN!
         ec.hb.movLoad64(x64_v3.R10, x64_v3.R10, 0) // entryAddr
-        ec.hb.cmpImm(x64_v3.R10, 0)
+        ec.hb.testRR(x64_v3.R10, x64_v3.R10)
         let pUncomp = ec.hb.jccRel32(x64_v3.CC_E)
         ec.hb.addImm(x64_v3.RBX, winBytes)
         ec.hb.callReg(x64_v3.R10)
         ec.hb.subImm(x64_v3.RBX, winBytes)
         let afterCall = ec.hb.pos()
+        let coldPadOrBig = ec.cb.pos()
+        append(mut &ec.coldLinks, L2ColdLink{hotPatchAt: pPadOrBig, coldTarget: coldPadOrBig})
+        ec.cb.and32Imm(x64_v3.R9, 0xFFFF)
+        ec.cb.cmp32Imm(x64_v3.R9, 16)
+        let pBigArity = ec.cb.jccRel32(x64_v3.CC_A)
+        ec.cb.cmp32Imm(x64_v3.R9, argc)
+        append(mut &ec.hotLinks, L2HotLink{coldPatchAt: ec.cb.jccRel32(x64_v3.CC_BE), hotTarget: afterArityOk})
+        ec.cb.movImm32(x64_v3.RCX, argc)
+        ec.cb.movImm64(x64_v3.R11, js_val.JS_UNDEF)
+        let padTop = ec.cb.pos()
+        ec.cb.add32Imm(x64_v3.RCX, 1)
+        ec.cb.movStore64Sib(x64_v3.RBX, x64_v3.RCX, 8, winBytes, x64_v3.R11)
+        ec.cb.cmp32RR(x64_v3.RCX, x64_v3.R9)
+        let pPadBack = ec.cb.jccRel32(x64_v3.CC_B)
+        ec.cb.patchRel32(pPadBack, padTop)
+        append(mut &ec.hotLinks, L2HotLink{coldPatchAt: ec.cb.jmpRel32(), hotTarget: afterArityOk})
         let coldStub = ec.cb.pos()
         append(mut &ec.coldLinks, L2ColdLink{hotPatchAt: pUncomp, coldTarget: coldStub})
         ec.cb.addImm(x64_v3.RBX, winBytes)
+        ec.cb.shr32Imm(x64_v3.R8, 4)
         ec.cb.mov32RR(x64_v3.RDX, x64_v3.R8)
         ec.cb.movImm32(x64_v3.RCX, argc)
         emitL2BridgeCall(mut &ec.cb, ctx.bridgeAddr, ctx.slowCallMethFnOp, ec.fnId)
@@ -26900,7 +26961,7 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
         for bi in 0..len(bagMiss) { append(mut &ec.coldLinks, L2ColdLink{hotPatchAt: bagMiss[bi], coldTarget: coldGenStub}) }
         append(mut &ec.coldLinks, L2ColdLink{hotPatchAt: pNotClo, coldTarget: coldGenStub})
         append(mut &ec.coldLinks, L2ColdLink{hotPatchAt: pBadFn, coldTarget: coldGenStub})
-        append(mut &ec.coldLinks, L2ColdLink{hotPatchAt: pBigArity, coldTarget: coldGenStub})
+        ec.cb.patchRel32(pBigArity, coldGenStub)
         if isFnCall {
             // Re-pack original OP_CALL_METH_IC layout [0]=fn, [1]=thisArg, [2..]=args and call SLOW_CALL_METH!
             var sk = argc
@@ -29303,6 +29364,11 @@ fn emitOsrEntryStubs(
     let nb = len(g.blocks)
     let nn = len(g.nodes)
     if nn == 0 || nb == 0 { return }
+    var anyOsrLoop = false
+    for b in 0..nb {
+        if g.blocks[b].isLoopHeader && g.blocks[b].loopEndBlk >= b { anyOsrLoop = true; break }
+    }
+    if !anyOsrLoop { return }
 
     var nodeBlk = array(nn, -1)
     for b in 0..nb {
@@ -29818,6 +29884,36 @@ fn emitOsrEntryStubs(
                 ec.cb.movLoad64(x64_v3.R10, x64_v3.RSP, ta)
                 ec.cb.testMem8ImmSib(x64_v3.R14, x64_v3.R10, 1, 4, byte(1))
                 append(mut &pBails, ec.cb.jccRel32(x64_v3.CC_E))
+            } else if op == L2_LD_OV_PTR {
+                ec.cb.movLoad64(x64_v3.R10, x64_v3.RSP, ta)
+                ec.cb.movLoad32Sib(x64_v3.R10, x64_v3.R14, x64_v3.R10, 1, 4)
+                let minCap = int(nd.b)
+                if nd.c == i32(0) {
+                    ec.cb.test32Imm(x64_v3.R10, 1)
+                    let pC7 = ec.cb.jccRel32(x64_v3.CC_NE)
+                    ec.cb.and32Imm(x64_v3.R10, -8)
+                    append(mut &pBails, ec.cb.jccRel32(x64_v3.CC_E))
+                    ec.cb.cmpMem32ImmSib(x64_v3.R14, x64_v3.R10, 1, 4, minCap + 4)
+                    append(mut &pBails, ec.cb.jccRel32(x64_v3.CC_B))
+                    ec.cb.add32Imm(x64_v3.R10, 32)
+                    let pOvDone = ec.cb.jmpRel32()
+                    ec.cb.patchRel32(pC7, ec.cb.pos())
+                    ec.cb.and32Imm(x64_v3.R10, -8)
+                    append(mut &pBails, ec.cb.jccRel32(x64_v3.CC_E))
+                    if minCap > 0 {
+                        ec.cb.cmpMem32ImmSib(x64_v3.R14, x64_v3.R10, 1, 4, minCap)
+                        append(mut &pBails, ec.cb.jccRel32(x64_v3.CC_B))
+                    }
+                    ec.cb.patchRel32(pOvDone, ec.cb.pos())
+                } else {
+                    ec.cb.and32Imm(x64_v3.R10, -8)
+                    append(mut &pBails, ec.cb.jccRel32(x64_v3.CC_E))
+                    if minCap > 0 {
+                        ec.cb.cmpMem32ImmSib(x64_v3.R14, x64_v3.R10, 1, 4, minCap)
+                        append(mut &pBails, ec.cb.jccRel32(x64_v3.CC_B))
+                    }
+                }
+                ec.cb.movStore64(x64_v3.RSP, k * 8, x64_v3.R10)
             } else if op == L2_CHECK_LE_I32 {
                 ec.cb.movLoad64(x64_v3.R10, x64_v3.RSP, ta)
                 ec.cb.movLoad64(x64_v3.R11, x64_v3.RSP, tb)
