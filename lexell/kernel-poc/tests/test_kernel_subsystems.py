@@ -399,10 +399,10 @@ fn runStep17Impl(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
     req.op = lexfs.OP_OPEN_CREATE
     req.pathLen = 8
     copyLit(mut &req.path, 0, "seed.txt")
-    if !core0.lexfs.pushWaiter(mut &fsPool, pm, &req, 3, 1, 0) { return 1704 }
+    if !core0.lexfs.pushWaiter(mut &fsPool, pm, &req, 3, 1, 0, 0) { return 1704 }
     var popped = lexfs.emptyReq()
     var popProxy: u64 = 0
-    if !core0.lexfs.popWaiter(pm, mut &popped, mut &popProxy) { return 1705 }
+    if !core0.lexfs.popWaiter(mut &fsPool, pm, mut &popped, mut &popProxy) { return 1705 }
     let cSlot = core0.lexfs.allocChanSlot()
     if cSlot != 0 { return 1705 }
     let cs = core0.lexfs.chanState(pm)
@@ -3136,7 +3136,7 @@ fn runStep32(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
     remReq.proxyCorePlus1 = byte(2)
     remReq.donorWeight = u16(5096)
     remReq.donorSlice = u16(1)
-    if !core0.lexfs.pushWaiterRemote(mut &core0.pool, pm, &remReq, u16(1), u64(0x10001)) { return 3217 }
+    if !core0.lexfs.pushWaiterRemote(mut &core0.pool, pm, &remReq, u16(1), u64(0x10001), 0) { return 3217 }
 
     // Step b1: remote 5096 wins max
     core0.eevdfSyncLexFsSlot(0, pm)
@@ -3145,7 +3145,7 @@ fn runStep32(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
     // Step b2: pop remote waiter -> drops cleanly to local SLA 4096 (slice=2)
     var popped = lexfs.emptyReq()
     var popMeta: u64 = 0
-    if !core0.lexfs.popWaiter(pm, mut &popped, mut &popMeta) { return 3219 }
+    if !core0.lexfs.popWaiter(mut &core0.pool, pm, mut &popped, mut &popMeta) { return 3219 }
     core0.eevdfSyncLexFsSlot(0, pm)
     if core0.eevdfEntPtrRo(21)[0].donatedWeight != u16(4096 - 128) || core0.eevdfSlotSlice(21) != u16(2) { return 3220 }
 
