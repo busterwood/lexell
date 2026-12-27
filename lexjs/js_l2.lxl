@@ -7858,6 +7858,62 @@ fn remapSnapsByPairs(g: mut &L2Graph, origIds: &[]i32, innerIds: &[]i32) {
     }
 }
 
+// Fold `L2_CMP_VAL_EQ` when operands are constant strings or have statically disjoint types
+// (e.g. boxed/unboxed number vs `undefined`/`null` in default-arg guards like `b2Math.Clamp`).
+// Returns -1 (undecided), 0 (false), or 1 (true).
+fn l2FoldCmpValEq(vm: &js_vm.Vm, g: &L2Graph, aId: int, bId: int, cfl: int): int {
+    let aNd = g.nodes[aId]; let bNd = g.nodes[bId]
+    let isNe = (cfl & 1) != 0
+    let isLoose = (cfl & 2) != 0
+    if aNd.op == L2_CONST_VAL && bNd.op == L2_CONST_VAL {
+        let av = aNd.imm64; let bv = bNd.imm64
+        let aIsI = av >= js_val.TAG_ISTR_BASE && av <= js_val.TAG_ISTR_MAX
+        let bIsI = bv >= js_val.TAG_ISTR_BASE && bv <= js_val.TAG_ISTR_MAX
+        let aIsH = js_val.isHeapStr(av); let bIsH = js_val.isHeapStr(bv)
+        if (aIsI || aIsH) && (bIsI || bIsH) {
+            if av == bv { return if isNe { 0 } else { 1 } }
+            if (aIsI && bIsI) || (aIsH && bIsH && ((av | bv) & u64(js_val.HSTR_HEAP_BIT)) == u64(0)) ||
+               vm.h.strByteLen(av) != vm.h.strByteLen(bv) {
+                return if isNe { 1 } else { 0 }
+            }
+        }
+    }
+    for side in 0..2 {
+        let cNd = if side == 0 { bNd } else { aNd }
+        let vNd = if side == 0 { aNd } else { bNd }
+        if cNd.op != L2_CONST_VAL { continue }
+        let cv = cNd.imm64
+        let vOp = vNd.op
+        let vIsNum = vOp == L2_BOX_F64 || vOp == L2_BOX_I32 || vOp == L2_CONST_F64 || vOp == L2_CONST_I32 || vOp == L2_I32_TO_F64
+        let vIsBool = vOp == L2_BOX_BOOL || vOp == L2_CONST_BOOL
+        let vIsObj = vOp == L2_NEW_OBJ || vOp == L2_NEW_ARR || vOp == L2_NEW_ARR_LEN || vOp == L2_MAKE_CLOSURE
+        if (vIsNum || vIsBool || vIsObj) && (cv == js_val.JS_UNDEF || cv == js_val.JS_NULL) {
+            return if isNe { 1 } else { 0 }
+        }
+        if !isLoose {
+            if (vIsNum && !js_val.isNumber(cv)) || (vIsBool && !js_val.isBool(cv)) || (vIsObj && !js_val.isObj(cv)) {
+                return if isNe { 1 } else { 0 }
+            }
+        }
+    }
+    return -1
+}
+
+fn l2IsEmptyJmpBlock(g: &L2Graph, predBlk: int, blk: int, tgt: int): bool {
+    if blk <= 0 || blk == predBlk || blk == tgt { return false }
+    if len(g.blocks[blk].preds) != 1 || g.blocks[blk].preds[0] != predBlk { return false }
+    if len(g.blocks[blk].phis) != 0 || g.blocks[blk].succ0 != tgt || g.blocks[blk].succ1 >= 0 { return false }
+    let ns = &g.blocks[blk].nodes
+    if len(ns) == 0 { return false }
+    let last = g.nodes[ns[len(ns) - 1]]
+    if last.op != L2_JMP || int(last.a) != tgt { return false }
+    for i in 0..(len(ns) - 1) {
+        let nd = g.nodes[ns[i]]
+        if nd.op != L2_NOP && (nd.flags & NF_DEAD) == u16(0) { return false }
+    }
+    return true
+}
+
 fn replaceNodeRefs(g: mut &L2Graph, repl: &[]i32) {
     let nRepl = len(repl)
     if nRepl == 0 { return }
@@ -11559,7 +11615,14 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
         for ni in 0..bnLen {
             let id = bns[ni]
             let nd = g.nodes[id]
-            if nd.op == L2_CMP_VAL_EQ && (nd.flags & NF_DEAD) == u16(0) && (int(nd.c) & 4) == 0 && nd.a >= i32(0) && nd.b >= i32(0) {
+            if nd.op == L2_CMP_VAL_EQ && (nd.flags & NF_DEAD) == u16(0) && nd.a >= i32(0) && nd.b >= i32(0) {
+                let folded = l2FoldCmpValEq(vm, g, int(nd.a), int(nd.b), int(nd.c))
+                if folded >= 0 {
+                    g.nodes[id].op = L2_CONST_BOOL; g.nodes[id].rep = REP_BOOL; g.nodes[id].flags = NF_PURE | NF_CONST
+                    g.nodes[id].a = i32(folded); g.nodes[id].b = i32(0); g.nodes[id].c = i32(0); g.nodes[id].aux = i32(0); g.nodes[id].imm64 = u64(0)
+                    continue
+                }
+                if (int(nd.c) & 4) != 0 { continue }
                 let lNd = g.nodes[int(nd.a)]; let rNd = g.nodes[int(nd.b)]
                 let ck = if (int(nd.c) & 1) != 0 { CMP_NE } else { CMP_EQ }
                 if lNd.op == L2_BOX_I32 && rNd.op == L2_BOX_I32 {
@@ -13863,26 +13926,10 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                         g.nodes[id].a = i32(0); g.nodes[id].b = i32(0); g.nodes[id].c = i32(0); g.nodes[id].aux = i32(0); g.nodes[id].imm64 = tyVal
                     }
                 } else if nd.op == L2_CMP_VAL_EQ && nd.a >= i32(0) && nd.b >= i32(0) {
-                    let aNd = g.nodes[int(nd.a)]; let bNd = g.nodes[int(nd.b)]
-                    if aNd.op == L2_CONST_VAL && bNd.op == L2_CONST_VAL {
-                        let av = aNd.imm64; let bv = bNd.imm64
-                        let aIsI = av >= js_val.TAG_ISTR_BASE && av <= js_val.TAG_ISTR_MAX
-                        let bIsI = bv >= js_val.TAG_ISTR_BASE && bv <= js_val.TAG_ISTR_MAX
-                        let aIsH = js_val.isHeapStr(av); let bIsH = js_val.isHeapStr(bv)
-                        if (aIsI || aIsH) && (bIsI || bIsH) {
-                            var decided = false; var eq = false
-                            if av == bv { decided = true; eq = true }
-                            else if aIsI && bIsI { decided = true; eq = false }
-                            else if aIsH && bIsH && ((av | bv) & u64(js_val.HSTR_HEAP_BIT)) == u64(0) { decided = true; eq = false }
-                            else if vm.h.strByteLen(av) != vm.h.strByteLen(bv) { decided = true; eq = false }
-                            if decided {
-                                let isNe = (nd.c & i32(1)) != i32(0)
-                                let res = if isNe { !eq } else { eq }
-                                g.nodes[id].op = L2_CONST_BOOL; g.nodes[id].rep = REP_BOOL; g.nodes[id].flags = NF_PURE | NF_CONST
-                                g.nodes[id].a = if res { i32(1) } else { i32(0) }
-                                g.nodes[id].b = i32(0); g.nodes[id].c = i32(0); g.nodes[id].aux = i32(0); g.nodes[id].imm64 = u64(0)
-                            }
-                        }
+                    let folded = l2FoldCmpValEq(vm, g, int(nd.a), int(nd.b), int(nd.c))
+                    if folded >= 0 {
+                        g.nodes[id].op = L2_CONST_BOOL; g.nodes[id].rep = REP_BOOL; g.nodes[id].flags = NF_PURE | NF_CONST
+                        g.nodes[id].a = i32(folded); g.nodes[id].b = i32(0); g.nodes[id].c = i32(0); g.nodes[id].aux = i32(0); g.nodes[id].imm64 = u64(0)
                     }
                 } else if nd.op == L2_TO_BOOL && nd.a >= i32(0) {
                     let sNd = g.nodes[int(nd.a)]
@@ -14035,7 +14082,142 @@ fn runOptimizePass(vm: &js_vm.Vm, ctx: &L2JitCtx, g: mut &L2Graph, allowArrHoist
                 }
             }
         }
-        if anyPhiFold { replaceNodeRefs(g, &phiFoldRepl) }
+        if anyPhiFold {
+            replaceNodeRefs(g, &phiFoldRepl)
+            // Collapse newly-exposed `CHECK_F64(BOX_F64(x))` / `CHECK_I32(BOX_I32(x))` after dead-branch PHI collapse
+            var bxRepl = array(len(g.nodes), i32(-1))
+            var anyBx = false
+            for b in 0..nb {
+                for ni in 0..len(g.blocks[b].nodes) {
+                    let id = g.blocks[b].nodes[ni]
+                    let nd = g.nodes[id]
+                    if (nd.flags & NF_DEAD) != u16(0) || (nd.op != L2_CHECK_F64 && nd.op != L2_CHECK_I32) || nd.a < i32(0) { continue }
+                    let src = g.nodes[int(nd.a)]
+                    if (nd.op == L2_CHECK_F64 && src.op == L2_BOX_F64) || (nd.op == L2_CHECK_I32 && src.op == L2_BOX_I32) {
+                        bxRepl[id] = src.a
+                        g.nodes[id].op = L2_NOP; g.nodes[id].flags = NF_DEAD
+                        anyBx = true
+                    }
+                }
+            }
+            if anyBx { replaceNodeRefs(g, &bxRepl) }
+        }
+        // Wave 72B: Collapse branchy F64 min/max diamonds & triangles (`a < b ? a : b`, `a > b ? a : b`,
+        // `b2Math.Clamp`) into branchless single-instruction `L2_MINMAX_F64` (`vminsd`/`vmaxsd`, c=2/3)!
+        // Exact IEEE-754 parity including NaN and +-0.0 (Intel SDM VMINSD/VMAXSD returns src2 on false/NaN/+-0.0).
+        {
+            var mmRepl = array(len(g.nodes), i32(-1))
+            var anyMm = false
+            for b in 0..nb {
+                let ns = &g.blocks[b].nodes
+                if len(ns) == 0 { continue }
+                let termId = ns[len(ns) - 1]
+                let tNd = g.nodes[termId]
+                var lhs = i32(-1); var rhs = i32(-1); var ck = -1; var tBlk = -1; var fBlk = -1
+                if tNd.op == L2_BRANCH_CMP_F64 {
+                    lhs = tNd.a; rhs = tNd.b
+                    let pack = int(tNd.c)
+                    ck = (pack >> 24) & 0xFF
+                    tBlk = (pack >> 12) & 0xFFF
+                    fBlk = pack & 0xFFF
+                } else if tNd.op == L2_BRANCH && tNd.a >= i32(0) {
+                    let cNd = g.nodes[int(tNd.a)]
+                    if cNd.op == L2_CMP_F64 && (cNd.flags & NF_DEAD) == u16(0) {
+                        lhs = cNd.a; rhs = cNd.b; ck = int(cNd.c)
+                        tBlk = int(tNd.b); fBlk = int(tNd.c)
+                    }
+                }
+                if (ck != CMP_LT && ck != CMP_GT) || lhs < i32(0) || rhs < i32(0) || lhs == rhs { continue }
+                if g.nodes[int(lhs)].rep != REP_F64 || g.nodes[int(rhs)].rep != REP_F64 { continue }
+                if tBlk < 0 || fBlk < 0 || tBlk == fBlk || tBlk >= nb || fBlk >= nb { continue }
+                var merge = -1; var truePred = -1; var falsePred = -1
+                var killT = false; var killF = false
+                if l2IsEmptyJmpBlock(g, b, tBlk, fBlk) {
+                    merge = fBlk; truePred = tBlk; falsePred = b; killT = true
+                } else if l2IsEmptyJmpBlock(g, b, fBlk, tBlk) {
+                    merge = tBlk; truePred = b; falsePred = fBlk; killF = true
+                } else if g.blocks[tBlk].succ0 >= 0 && g.blocks[tBlk].succ0 == g.blocks[fBlk].succ0 &&
+                          l2IsEmptyJmpBlock(g, b, tBlk, g.blocks[tBlk].succ0) &&
+                          l2IsEmptyJmpBlock(g, b, fBlk, g.blocks[fBlk].succ0) {
+                    merge = g.blocks[tBlk].succ0; truePred = tBlk; falsePred = fBlk; killT = true; killF = true
+                }
+                if merge <= 0 || merge == b || len(g.blocks[merge].preds) < 2 || len(g.blocks[merge].phis) == 0 { continue }
+                let mPreds = &g.blocks[merge].preds
+                let mpLen = len(mPreds)
+                var piT = -1; var piF = -1; var bAlready = false
+                for pk in 0..mpLen {
+                    if mPreds[pk] == truePred && piT < 0 { piT = pk }
+                    else if mPreds[pk] == falsePred && piF < 0 { piF = pk }
+                    if mPreds[pk] == b { bAlready = true }
+                }
+                if piT < 0 || piF < 0 { continue }
+                if killT && killF && bAlready { continue }
+                var allOk = true; var matchCnt = 0
+                for pi in 0..len(g.blocks[merge].phis) {
+                    let pid = g.blocks[merge].phis[pi]
+                    let pnd = g.nodes[pid]
+                    if pnd.op != L2_PHI || (pnd.flags & NF_DEAD) != u16(0) { continue }
+                    if int(pnd.b) != mpLen { allOk = false; break }
+                    let pStart = int(pnd.a)
+                    let vT = g.phiArgs[pStart + piT]; let vF = g.phiArgs[pStart + piF]
+                    if vT == vF { continue }
+                    if pnd.rep == REP_F64 && ((vT == lhs && vF == rhs) || (vT == rhs && vF == lhs)) {
+                        matchCnt += 1
+                    } else {
+                        allOk = false; break
+                    }
+                }
+                if !allOk || matchCnt == 0 { continue }
+                let keepIdx = if piT < piF { piT } else { piF }
+                let dropIdx = if piT < piF { piF } else { piT }
+                for pi in 0..len(g.blocks[merge].phis) {
+                    let pid = g.blocks[merge].phis[pi]
+                    let pnd = g.nodes[pid]
+                    if pnd.op != L2_PHI || (pnd.flags & NF_DEAD) != u16(0) { continue }
+                    let pStart = int(pnd.a)
+                    let vT = g.phiArgs[pStart + piT]; let vF = g.phiArgs[pStart + piF]
+                    var replId = vT
+                    if vT != vF {
+                        let s1 = if vT == lhs { lhs } else { rhs }
+                        let s2 = if vT == lhs { rhs } else { lhs }
+                        let isMax = (ck == CMP_GT && vT == lhs) || (ck == CMP_LT && vT == rhs)
+                        let mmC = if isMax { i32(3) } else { i32(2) }
+                        let newId = g.addNode(b, L2_MINMAX_F64, REP_F64, NF_PURE, s1, s2, mmC, 0, u64(0))
+                        let curLen = len(g.blocks[b].nodes)
+                        g.blocks[b].nodes[curLen - 1] = termId
+                        g.blocks[b].nodes[curLen - 2] = int(newId)
+                        replId = newId
+                    }
+                    g.phiArgs[pStart + keepIdx] = replId
+                    for k in dropIdx..(mpLen - 1) { g.phiArgs[pStart + k] = g.phiArgs[pStart + k + 1] }
+                    g.nodes[pid].b = i32(mpLen - 1)
+                    if mpLen == 2 {
+                        if pid < len(mmRepl) { mmRepl[pid] = replId; anyMm = true }
+                        g.nodes[pid].op = L2_NOP; g.nodes[pid].flags = NF_DEAD
+                    }
+                }
+                g.nodes[termId].op = L2_JMP
+                g.nodes[termId].a = i32(merge); g.nodes[termId].b = i32(0); g.nodes[termId].c = i32(0)
+                g.blocks[b].succ0 = merge; g.blocks[b].succ1 = -1
+                var newMPreds: []int = []
+                for pk in 0..mpLen {
+                    if pk == dropIdx { continue }
+                    if pk == keepIdx { append(mut &newMPreds, b) }
+                    else { append(mut &newMPreds, g.blocks[merge].preds[pk]) }
+                }
+                g.blocks[merge].preds = newMPreds
+                if killT {
+                    for ni in 0..len(g.blocks[tBlk].nodes) { let d = g.blocks[tBlk].nodes[ni]; g.nodes[d].op = L2_NOP; g.nodes[d].flags = NF_DEAD }
+                    g.blocks[tBlk].nodes = []; g.blocks[tBlk].preds = []; g.blocks[tBlk].succ0 = -1; g.blocks[tBlk].succ1 = -1; idom[tBlk] = -1
+                }
+                if killF {
+                    for ni in 0..len(g.blocks[fBlk].nodes) { let d = g.blocks[fBlk].nodes[ni]; g.nodes[d].op = L2_NOP; g.nodes[d].flags = NF_DEAD }
+                    g.blocks[fBlk].nodes = []; g.blocks[fBlk].preds = []; g.blocks[fBlk].succ0 = -1; g.blocks[fBlk].succ1 = -1; idom[fBlk] = -1
+                }
+                anyBranchFolded = true
+            }
+            if anyMm { replaceNodeRefs(g, &mmRepl) }
+        }
         if anyBranchFolded {
             for bi in 0..nb { g.blocks[bi].isLoopHeader = false; g.blocks[bi].loopEndBlk = -1; g.blocks[bi].loopDepth = 0 }
             for bi in 0..nb {
@@ -19325,6 +19507,7 @@ fn isProvablyNonNanF64(g: &L2Graph, nid: int): bool {
         }
         if nd.op == L2_I32_TO_F64 || nd.op == L2_LD_ELEM_F64_PURE { return true }
         if nd.op == L2_LD_SLOT_F64 && (nd.flags & NF_CONTRACT_PURE) != u16(0) { return true }
+        if nd.op == L2_MINMAX_F64 && _d == 0 { return isProvablyNonNanF64(g, int(nd.a)) && isProvablyNonNanF64(g, int(nd.b)) }
         if nd.op == L2_NEG_F64 || nd.op == L2_ABS_F64 { cur = int(nd.a); continue }
         return false
     }
@@ -20880,11 +21063,17 @@ fn emitNode(vm: &js_vm.Vm, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, nid:
         return
     }
     if op == L2_MINMAX_F64 {
-        // 100% ES262/IEEE-754 exact Math.min(a, b) / Math.max(a, b) (handles NaN and +0.0 vs -0.0!)
-        let isMax = nd.c != i32(0)
         let xl = loadXmmOrReg(g, ec, int(nd.a), 0)
         let xr = loadXmmOrReg(g, ec, int(nd.b), 1)
         let xd = if nd.physReg >= i32(0) { int(nd.physReg) } else { 0 }
+        if nd.c == i32(2) || nd.c == i32(3) {
+            // Branchless exact ternary min/max (`a < b ? a : b` / `a > b ? a : b`): 1 instruction!
+            if nd.c == i32(2) { ec.hb.vminsd(xd, xl, xr) } else { ec.hb.vmaxsd(xd, xl, xr) }
+            if nd.physReg < i32(0) { storeXmmToNode(g, ec, nid, xd) }
+            return
+        }
+        // 100% ES262/IEEE-754 exact Math.min(a, b) / Math.max(a, b) (handles NaN and +0.0 vs -0.0!)
+        let isMax = nd.c != i32(0)
         ec.hb.ucomisd(xl, xr)
         let pNan = ec.hb.jccRel32(x64_v3.CC_P)
         let pEq = ec.hb.jccRel32(x64_v3.CC_E)
