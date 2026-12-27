@@ -1286,7 +1286,7 @@ def make_lexjs_size_chart(theme_name: str) -> str:
         parts.append(text_el(tx, grid_bot + 14, label, size=9.5, fill=t["sub"], anchor="middle"))
 
     loc_rows = [
-        ("LexJS (13 files)", 86_528, 0, t["lex"], True, "86.5K"),
+        ("LexJS (13 files)", 86_660, 0, t["lex"], True, "86.7K"),
         ("QuickJS", 82_256, 133_771, t["peer2"], False, "82.3K / 134K*"),
         ("SpiderMonkey 140", 1_213_011, 1_340_877, t["peer4"], False, "1.21M / 1.34M†"),
         ("V8 (Node.js 26)", 1_334_748, 1_936_216, t["peer3"], False, "1.33M / 1.94M‡"),
@@ -1377,29 +1377,29 @@ def make_lexjs_bench_chart(theme_name: str) -> str:
         22, 84, 256, 168,
         "Octane 2.0 Geomean (higher ↑)",
         [
-            ("LexJS", 46_637, t["lex"], True, "46,637"),
+            ("LexJS", 47_299, t["lex"], True, "47,299"),
             ("SpiderMonkey", 40_151, t["peer4"], False, "40,151"),
             ("V8 JIT", 75_725, t["peer3"], False, "75,725"),
         ],
         83_000.0,
-        "1.16× SM (10/17) · 62% of V8 JIT"
+        "1.18× SM (11/17) · 62% of V8 JIT"
     )
     draw_mini_panel(
         292, 84, 256, 168,
         "SunSpider 1.0.2 Total (lower ↓)",
         [
-            ("LexJS", 149.4, t["lex"], True, "149.4 ms"),
+            ("LexJS", 145.2, t["lex"], True, "145.2 ms"),
             ("SpiderMonkey", 101.0, t["peer4"], False, "101.0 ms"),
             ("V8 JIT", 151.1, t["peer3"], False, "151.1 ms"),
         ],
         172.0,
-        "Faster than V8 JIT (17/26 wins)"
+        "1.04× faster than V8 JIT (17/26)"
     )
     draw_mini_panel(
         562, 84, 256, 168,
         "AreWeFastYet Geomean (lower ↓)",
         [
-            ("LexJS", 10.59, t["lex"], True, "10.59 ms"),
+            ("LexJS", 10.56, t["lex"], True, "10.56 ms"),
             ("SpiderMonkey", 15.14, t["peer4"], False, "15.1 ms"),
             ("V8 JIT", 6.55, t["peer3"], False, "6.55 ms"),
         ],
