@@ -1201,6 +1201,187 @@ small reads the disk moves 6 to 17 % less in all, as half the server's time goes
 move little; where team 2 wrote without syncing, its 4.3 GB/s into the cache became the disk's
 400 MB/s.
 
+**Step 5, design (CPU shares for each team).** Design only; no kernel code yet.
+
+*What the scheduler does today, and what of it is in the way.*
+
+- Each core schedules its own threads: critical first, then on core 0 the daemons (`lexfsd`),
+  then EEVDF by class weight and nice. There are no groups. A team with 100 threads against a
+  team with one gets 100 parts to 1.
+- CPU time is **sampled**: the thread that runs when the 1 ms timer fires is charged one tick
+  (`eevdfAccountTick`). A thread that runs and sleeps between two ticks pays nothing. Shares
+  cannot stand on that.
+- Nothing knows what other cores run. Threads are placed at clone, processes at exec. Only
+  threads move later (`tryPushMigrateToIdlePeer`), and only from a core with a queue to an idle
+  AP core, at most once in 8 ms. An idle core takes nothing by itself.
+
+*The rule.* Per machine, between teams with runnable threads: CPU time in proportion to the
+grants' `share` (team 100 by default, system, team 0, 400). Then, within a team, the classes as
+today: EEVDF with weights 16384, 4096, 1024, 128 over that team's threads alone. Threads,
+processes and replicas of a team add nothing: they are one team id. A share that a team does
+not use goes to whoever wants it.
+
+*Accounting.* Real time, by `arch.tscNow()`, only while shares are on (below): stamped when a
+thread is picked, charged to its team when the core leaves it (the entry of `scheduleNext`,
+which every switch goes through; a test build checks that no other path changes the thread).
+System calls of the thread are inside that and are charged. The scheduler's own polling and
+housekeeping are not charged.
+
+*How it holds across cores.* Each core keeps one page: for each of 64 teams the time it has
+given the team lately (halved every 64 ms). Only the core itself writes it. A team's use of the
+machine is the sum over the cores, which each core adds up at its own tick and adds its own
+charges to at once. No LOCK: plain 8-byte loads of counters with one writer, each page with its
+halving epoch, by which a reader scales what it reads.
+
+A core picks, among the teams that have a ready thread on it, the one with the least
+use / share; then that team's thread. Time follows the team, not the core, so a moved thread
+needs no state moved.
+
+What this gives is **max-min fairness over where the threads are**. A team that can run on
+fewer cores than its share is the one with the least use there, so it gets those cores whole,
+and the others divide the rest by their shares. What it cannot give: CPU on a core where the
+team has no thread. A service of four processes that were all put on one core can use one core,
+whatever its share; processes do not move, and `pickLeastLoadedCore` starts its search for a
+team's services at `teamId % cores`. That is placement, not sharing, and is left alone here.
+
+*Error bound.* A core decides at least every q = 1 ms, on sums at most d = 1 ms old, and at
+worst all N cores decide on the same old sum. So two teams that compete on a core differ by
+at most N (q + d) of CPU time in use / share. With a memory of about 92 ms (half-life 64 ms)
+that is (q + d) / 92, about **3 points of the machine** between a team's share and what it
+gets, over a second or more, whatever N is. This is a calculation; the simulator has to show
+it (the test asks for 5 points). Urgent precedence (below) and `lexfsd`'s time are on top of
+it. A load that changes is followed within a few 100 ms.
+
+*Silence.* A team that was silent has little use recorded, so it goes first until it has
+caught up: at most about 45 to 90 ms with two equal teams, once. It cannot gain by pausing:
+what it gets back is never more than it left, as the counters only forget (to be tested).
+Catching up must not shut the others out: a team with a ready thread that has had no CPU **on
+any core** for 4 ms x (sum of the shares of the teams ready there / its own) is picked next,
+8 ms with two equal teams. It is asked of the whole machine, so that the rule does not give a
+team that runs elsewhere a part of a core that max-min gives to another. Each page therefore
+also says when its core last ran each team.
+
+*Where it is picked.* In `popReadySlot`, with shares on:
+
+1. critical threads, as today (no tenant has any: its ceiling is urgent);
+2. core 0's daemons, as today;
+3. a team that the rule above says has waited too long;
+4. urgent threads of teams within their allowance, the team with least use / share first;
+5. otherwise the team with least use / share.
+
+Within the team: the eligible thread with the earliest deadline, as today, with the average
+virtual time taken over that team's threads. The continuation of a slice holds only while its
+team is still the one picked, so under contention a core may change teams every 1 ms tick.
+While shares are on, a busy core keeps its 1 ms timer also when nothing else is ready there
+(today it can run for long without one), or its use would reach the others late.
+
+*Urgent allowance.* The grant's `urgent_pct` (`slaDiskSlotBudgetPct`, default 25), the same
+number as for network and disk. A team's urgent threads go ahead of the order while its
+use / share is under 1 + `urgent_pct` / 100 times that of the most starved team ready on the
+core (plus 2 ms). Beyond that they count as interactive across teams: they wait for their
+team's turn, and keep their weight within it. So urgency buys time of arrival, and at most a
+quarter more than the team beside it gets: two equal teams, one all urgent, divide 56 to 44;
+with five, four of them all urgent, the fifth still has 17 % of the machine where its share is
+20. The system's urgent threads have no limit.
+
+This is not how network and disk count it (urgent part of all that was carried). There, what
+goes first is in a queue that drains; here threads can spin, and four teams with 25 % each
+would take the whole CPU.
+
+*System's reserve.* Critical threads and daemons stay ahead of everything, as today. The rest of
+team 0 has share 400: at least 400 / (400 + the active teams' shares).
+
+*`lexfsd`'s time counts against the team it serves.* Otherwise file calls buy CPU outside the
+share. It stays first on core 0 (a delayed server delays everybody), but its CPU time is put
+aside, and when the kernel takes its answers it is split over the teams of the requests
+answered, in proportion to the times `lexfsd` reports, which the disk shares use already. Its
+waiting for the disk is not CPU time and is not split. A server that reports no times is charged
+to the system.
+
+*Not charged to a team:* interrupts and polling (the network stack on core 0 among them), the
+sealing process (its ring mixes all teams' frames; the network shares bound what each puts
+there), and resource managers and other services, which pay with their own team's share for
+what they do for callers. An interrupt during a team's thread is charged to that team.
+
+*No cost while there is nothing to share.*
+
+- A node that deploys no service never makes a service context: one test of that pointer in
+  the picker.
+- With services: nothing is added to the wake path (`enqueueReadySlot`). The picker, only with
+  two or more ready threads, reads each one's team. A core that finds two teams among them
+  publishes that; while any core has done so in the last 100 ms, shares are on. Otherwise no
+  clock is read, nothing is charged and nothing is ordered by team.
+- So with one team runnable the cost is one test, plus one 16-bit load for each ready thread
+  in a list of two or more on a node with services. That is not zero; it is measured.
+- Each core looks at the others' flag at its tick: N reads a millisecond.
+
+*State.* One page a core, made when shares first come on (none on a node without tenants;
+without memory the core schedules as today). The pointer, the flag and the stamps go into bytes
+of `CoreLocal.padHotGs` that nothing uses, through accessor functions, and the page is read as
+words. Then **the state mark does not change**, and a live upgrade works. This is safe only
+because nothing here is handed over: a new kernel frees the page it finds and starts from
+nothing, which costs some 100 ms of exactness, and an older kernel ignores the bytes (and
+loses a page a core at each rollback). The other
+way, named fields and a typed page, changes the mark, and nodes would have to reboot for this
+upgrade. The shares and allowances reach the cores as for disk: from core 0's list of the
+grants, which `lexplex` gives again after a swap.
+
+A team id above 63 (no grant has one) is refused by `SET_SERVICE_CTX`, which today takes it.
+
+*Baseline and measurement.* The reference is `58bf80ae`, on one and four vCPUs.
+
+| what | how |
+|---|---|
+| system call | `getpid` in a loop |
+| switch | two threads, and two processes, `sched_yield` on one core |
+| wake | futex ping-pong on one core and across cores; a timer wake's lateness |
+| fork + exit + wait; thread create + join | loops |
+| network | loopback UDP, TCP, connect; `urgent_latency.py` between two guests |
+| files | 4 KiB write, create + close + unlink, lock, open + close; reads with 8, 60, 120 threads |
+
+Each in three set-ups: no service contexts; two teams deployed, one running; two teams
+contending. The first two must not differ from the baseline; the third is the price of sharing
+and is reported.
+
+Code placement moves these by up to a few percent (the fork finding, section 11). So:
+instructions per operation from a QEMU TCG plugin, which placement cannot change, are the test
+for "no added work"; times are the means over both kernels built at four or more placements
+(`LXL_PADB`), builds alternating, the old kernel run twice as a control. A difference smaller
+than what the old kernel's own placements show is reported as not distinguishable.
+
+*Tests.*
+
+- The sharing logic in its own module (`kernel/cpuq.lxl`), driven in the simulator by N
+  pretended cores and a pretended clock: 1 thread against 100; shares 3:1; a team that fits on
+  one core beside one on all; every thread urgent beside an interactive team; a team that
+  pauses and returns, also timed to the halving and to the tick; 63 teams; the system beside
+  them; threads that move, start and end; grants that change; counters of one core halved and
+  of another not yet; random runs that check the bound and the longest wait after each step.
+- The host test of the scheduler in `test_kernel_subsystems.py` passes unchanged.
+- `benchmarks/cpu_shares.py`, two service contexts as in `disk_shares.py`: a hostile team of 32
+  and 120 urgent threads that spin and wake each other, beside a well-behaved team with 1 and 4
+  threads and a system process. Reported before and after: each team's CPU seconds, the
+  well-behaved team's wake latency p50 / p99 / longest, its throughput, and the same with the
+  hostile threads on file calls (`lexfsd`).
+- Upgrade and rollback under load, to and from this kernel.
+
+*What makes this risky.*
+
+- The picker is one function for all classes, donations and slice continuation, over a single
+  per-core virtual clock. A mistake there starves somebody. With one team it must take exactly
+  today's decisions; the simulator checks that against today's picker on random input.
+- The virtual clock is over all ready threads of all teams. A waking thread is placed by it, so
+  within a team the order can differ a little from what the team alone would have.
+- Sharing rests on every switch passing `scheduleNext`. To be verified path by path.
+- `popReadySlot` already walks the ready list three times; a team with a thousand ready threads
+  makes each pick long, for everybody. Shares do not bound that.
+- The kernel does not preempt itself: one team's long system call (a large fork or exec) holds
+  the core until it returns, whatever the order says.
+- A donation (`lexfsd`, a pipe's peer) raises a thread's weight within its team only. Across
+  teams it can happen over pipes or loopback only towards a server, and no lock in the kernel
+  is held across a switch.
+- SMT: shares count time on a logical CPU. A busy sibling slows the other whoever owns it.
+
 ## 11. One live kernel upgrade after another
 
 Found 2026-12-27, and also on main: a second live upgrade can kill the node. The new image
