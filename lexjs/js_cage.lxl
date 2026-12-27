@@ -1977,39 +1977,55 @@ fn (h: mut &Heap) onNurseryExhausted(minBytes: int, stackBase: ptr, activeRbx: p
     }
 }
 
-// Segregated exact-capWords Old-Gen varSlab free-lists (1..63 words = 16..512 bytes) live in
-// gcScratch[1024..1279] (u32[64] at cPeekI32/cPokeI32 index 256..319) so js_gc_x64 pops in O(1)!
+// Segregated Old-Gen varSlab free-lists live in gcScratch[1024..1359] (u32[84] at index 256..339):
+//   [1..63]  = exact capWords 1..63 (shared with js_gc_x64 O(1) pop!)
+//   [64..83] = exact power-of-2 capWords 2^6 (64) .. 2^25 (33,554,432)
 const OLD_VAR_FREE_MAX: int = 63
+const OLD_VAR_FREE_SLOTS: int = 84
 
-fn (h: &Heap) readVarFree(capWords: int): u32 {
-    return u32(cPeekI32(h.gcScratch, 256 + capWords) & 0xFFFFFFFF)
+fn oldVarFreeBucket(capWords: int): int {
+    if capWords >= 1 && capWords <= OLD_VAR_FREE_MAX { return capWords }
+    if capWords >= 64 && (capWords & (capWords - 1)) == 0 {
+        var k = 0
+        var v = capWords >> 6
+        while v > 1 { v = v >> 1; k += 1 }
+        if k < 20 { return 64 + k }
+    }
+    return -1
 }
 
-fn (h: mut &Heap) writeVarFree(capWords: int, head: u32) {
-    cPokeI32(h.gcScratch, 256 + capWords, int(js_val.u32BitsToI32(head)))
+fn (h: &Heap) readVarFree(bucket: int): u32 {
+    return u32(cPeekI32(h.gcScratch, 256 + bucket) & 0xFFFFFFFF)
+}
+
+fn (h: mut &Heap) writeVarFree(bucket: int, head: u32) {
+    cPokeI32(h.gcScratch, 256 + bucket, int(js_val.u32BitsToI32(head)))
 }
 
 fn (h: mut &Heap) freeOldVarBlock(auxOff: u32, capWords: int) {
-    let head = h.readVarFree(capWords)
+    let b = oldVarFreeBucket(capWords)
+    if b < 0 { h.writeU32(auxOff, u32(0)); return }
+    let head = h.readVarFree(b)
     h.writeU32(auxOff, head)
-    h.writeVarFree(capWords, auxOff)
+    h.writeVarFree(b, auxOff)
     let bytes = 8 + capWords * 8
     h.oldVarFreeBytes += bytes
     if h.oldVarLiveBytes >= bytes { h.oldVarLiveBytes -= bytes } else { h.oldVarLiveBytes = 0 }
 }
 
 fn (h: mut &Heap) clearOldVarFreeLists() {
-    for i in 0..64 { cPokeI32(h.gcScratch, 256 + i, 0) }
+    for i in 0..OLD_VAR_FREE_SLOTS { cPokeI32(h.gcScratch, 256 + i, 0) }
     h.oldVarFreeBytes = 0
 }
 
 // Variable-length slice header: [owner_off: u32 | cap_words: u32 | slots[0..cap_words-1]: u64]
 fn (h: mut &Heap) allocVarSliceOldRaw(ownerOff: u32, capWords: int): u32 {
     let bytes = u32(8 + capWords * 8)
-    if capWords >= 1 && capWords <= OLD_VAR_FREE_MAX {
-        let fl = h.readVarFree(capWords)
+    let b = oldVarFreeBucket(capWords)
+    if b >= 0 {
+        let fl = h.readVarFree(b)
         if fl != u32(0) {
-            h.writeVarFree(capWords, h.readU32(fl))
+            h.writeVarFree(b, h.readU32(fl))
             if h.oldVarFreeBytes >= int(bytes) { h.oldVarFreeBytes -= int(bytes) } else { h.oldVarFreeBytes = 0 }
             h.oldVarLiveBytes += int(bytes)
             h.writeU32(fl, ownerOff)
@@ -4988,7 +5004,7 @@ pub fn (h: mut &Heap) arrayEnsureCap(arrOff: u32, needCap: int): u32 {
         h.fillU64Words(newBuf + u32(8 + copyN * 8), newCap - copyN, js_val.JS_HOLE)
     }
     if buf != u32(0) {
-        if h.readU32(CAGE_GC_MARKING_OFF) == u32(0) && buf >= OLD_VAR_BASE && cap >= 1 && cap <= OLD_VAR_FREE_MAX {
+        if h.readU32(CAGE_GC_MARKING_OFF) == u32(0) && buf >= OLD_VAR_BASE && oldVarFreeBucket(cap) >= 0 {
             h.freeOldVarBlock(buf, cap)
         } else {
             h.writeU32(buf, u32(0))
@@ -5364,6 +5380,63 @@ fn (h: mut &Heap) markValMajor(v: js_val.JsVal) {
     }
 }
 
+fn (h: &Heap) isOldVarOwnerAlive(scan: u32, ownerOff: u32): bool {
+    if isInOldCells(ownerOff) {
+        let pageIdx = int((ownerOff - OLD_CELL_BASE) / OLD_PAGE_BYTES)
+        if pageIdx >= 0 && pageIdx < len(h.oldPages) {
+            let unit = int((ownerOff - h.oldPages[pageIdx].baseOff) >> 5)
+            if (peekU64(h.oldAllocArena, pageIdx * WORDS_PER_PAGE + (unit >> 6)) & (u64(1) << (unit & 63))) != u64(0) {
+                return shapeHasVarAux(h.cellShape(ownerOff)) && h.cellAuxOff(ownerOff) == scan
+            }
+        }
+    } else if isInImmix(ownerOff) {
+        let unit = int((ownerOff - IMMIX_BASE) >> 5)
+        if (peekU64(h.immixObjMark, unit >> 6) & (u64(1) << (unit & 63))) != u64(0) {
+            return shapeHasVarAux(h.cellShape(ownerOff)) && h.cellAuxOff(ownerOff) == scan
+        }
+    }
+    return false
+}
+
+fn (h: mut &Heap) sweepOldVarSlab() {
+    let oldTop = h.oldVarTop
+    if oldTop <= OLD_VAR_BASE { return }
+    var lastLiveEnd = OLD_VAR_BASE
+    var liveBytes = 0
+    var scan = OLD_VAR_BASE
+    while scan < oldTop {
+        let ownerOff = h.readU32(scan)
+        let capWords = int(h.readU32(scan + u32(4)))
+        let bytes = u32(8 + capWords * 8)
+        if h.isOldVarOwnerAlive(scan, ownerOff) {
+            lastLiveEnd = scan + bytes
+            liveBytes += int(bytes)
+        }
+        scan += bytes
+    }
+    h.clearOldVarFreeLists()
+    h.oldVarTop = lastLiveEnd
+    h.oldVarLiveBytes = liveBytes
+    scan = OLD_VAR_BASE
+    while scan < lastLiveEnd {
+        let ownerOff = h.readU32(scan)
+        let capWords = int(h.readU32(scan + u32(4)))
+        let bytes = u32(8 + capWords * 8)
+        if !h.isOldVarOwnerAlive(scan, ownerOff) {
+            let b = oldVarFreeBucket(capWords)
+            if b >= 0 {
+                let head = h.readVarFree(b)
+                h.writeU32(scan, head)
+                h.writeVarFree(b, scan)
+                h.oldVarFreeBytes += int(bytes)
+            } else {
+                h.writeU32(scan, u32(0))
+            }
+        }
+        scan += bytes
+    }
+}
+
 fn (h: mut &Heap) compactOldVarSlab(): int {
     let oldTop = h.oldVarTop
     var scan = OLD_VAR_BASE
@@ -5372,26 +5445,7 @@ fn (h: mut &Heap) compactOldVarSlab(): int {
         let ownerOff = h.readU32(scan)
         let capWords = int(h.readU32(scan + u32(4)))
         let bytes = u32(8 + capWords * 8)
-        var ownerAlive = false
-        if isInOldCells(ownerOff) {
-            let pageIdx = int((ownerOff - OLD_CELL_BASE) / OLD_PAGE_BYTES)
-            if pageIdx >= 0 && pageIdx < len(h.oldPages) {
-                let unit = int((ownerOff - h.oldPages[pageIdx].baseOff) >> 5)
-                if (peekU64(h.oldAllocArena, pageIdx * WORDS_PER_PAGE + (unit >> 6)) & (u64(1) << (unit & 63))) != u64(0) {
-                    if shapeHasVarAux(h.cellShape(ownerOff)) && h.cellAuxOff(ownerOff) == scan {
-                        ownerAlive = true
-                    }
-                }
-            }
-        } else if isInImmix(ownerOff) {
-            let unit = int((ownerOff - IMMIX_BASE) >> 5)
-            if (peekU64(h.immixObjMark, unit >> 6) & (u64(1) << (unit & 63))) != u64(0) {
-                if shapeHasVarAux(h.cellShape(ownerOff)) && h.cellAuxOff(ownerOff) == scan {
-                    ownerAlive = true
-                }
-            }
-        }
-        if ownerAlive {
+        if h.isOldVarOwnerAlive(scan, ownerOff) {
             if dst != scan {
                 h.writeU32(dst, ownerOff)
                 h.writeU32(dst + u32(4), u32(capWords))
@@ -7527,6 +7581,7 @@ fn (h: mut &Heap) finishImmixMajorMark(stackBase: ptr, activeRbx: ptr) {
     h.sweepPageLimit = nOldPages
     h.sweepLiveUnits = 0
     if nOldPages > 0 { h.stepMajorSweepCells(1 << 30) }
+    if h.oldVarTop > OLD_VAR_BASE { h.sweepOldVarSlab() }
     h.sweepStrCursor = 0
     h.sweepStrLimit = len(h.heapStrs)
     h.gcPhase = GC_SWEEP_STR
