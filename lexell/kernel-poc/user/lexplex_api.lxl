@@ -2482,12 +2482,18 @@ fn handlePostTeamsGrant(
         return
     }
     var idCollision = false
+    var crossOrgCollision = false
+    let newOrg = conf.teamOrgName(&g)
     rtSt.with(fn(r: mut &rt.RuntimeState) {
         for k in r.teams.keys() {
-            if k == g.teamName { continue }
             match r.teams.get(&k) {
                 Some(ex) {
-                    if !conf.optBool(&ex.revoked, false) && ex.teamId == g.teamId {
+                    if conf.optBool(&ex.revoked, false) { continue }
+                    if k == g.teamName {
+                        if conf.teamOrgName(&ex) != newOrg { crossOrgCollision = true; break }
+                        continue
+                    }
+                    if ex.teamId == g.teamId {
                         idCollision = true; break
                     }
                 }
@@ -2495,6 +2501,10 @@ fn handlePostTeamsGrant(
             }
         }
     })
+    if crossOrgCollision {
+        conf.httpReply(c, "409 Conflict", "{\"ok\":false,\"error\":\"TEAM_NAME_EXISTS_IN_OTHER_ORG\"}\n")
+        return
+    }
     if idCollision {
         conf.httpReply(c, "409 Conflict", "{\"ok\":false,\"error\":\"teamId already assigned\"}\n")
         return
@@ -2525,11 +2535,13 @@ fn handlePostTeamsGrant(
             match res {
                 Ok(idx) {
                     var wAddr = ""
+                    var wSec = ""
                     rtSt.with(fn(r: mut &rt.RuntimeState) {
                         r.teams.put(g.teamName.clone(), g.clone())
                         wAddr = r.watchAddr.clone()
+                        wSec = r.watchAuthSecret.clone()
                     })
-                    rt.watchNotifyTenant(&wAddr, &g)
+                    rt.watchNotifyTenant(&wAddr, &wSec, &g)
                     rt.recomputeVipMasksAndApply(rtSt, gossipSt)
                     conf.httpReply(c, "200 OK", &("{\"ok\":true,\"teamName\":\"" + conf.jsonEscape(&g.teamName) +
                                                   "\",\"teamId\":" + g.teamId.toStr() + ",\"raftIndex\":" + idx.toStr() + "}\n"))
@@ -2577,11 +2589,13 @@ fn handlePostTeamsRevoke(
             match res {
                 Ok(idx) {
                     var wAddr = ""
+                    var wSec = ""
                     rtSt.with(fn(r: mut &rt.RuntimeState) {
                         r.teams.put(g.teamName.clone(), g.clone())
                         wAddr = r.watchAddr.clone()
+                        wSec = r.watchAuthSecret.clone()
                     })
-                    rt.watchNotifyTenant(&wAddr, &g)
+                    rt.watchNotifyTenantRevoke(&wAddr, &wSec, &g)
                     rt.recomputeVipMasksAndApply(rtSt, gossipSt)
                     conf.httpReply(c, "200 OK", &("{\"ok\":true,\"teamName\":\"" + conf.jsonEscape(&g.teamName) +
                                                   "\",\"revokedGen\":" + g.revokedGen.toStr() + ",\"raftIndex\":" + idx.toStr() + "}\n"))
@@ -2900,25 +2914,30 @@ fn handlePostFfdcCapture(
         return
     }
     var wAddr = ""
-    rtSt.with(fn(r: mut &rt.RuntimeState) { wAddr = r.watchAddr.clone() })
+    var wSec = ""
+    rtSt.with(fn(r: mut &rt.RuntimeState) {
+        wAddr = r.watchAddr.clone()
+        wSec = r.watchAuthSecret.clone()
+    })
     if len(wAddr) > 0 {
-        var fOrg = caller.orgName.clone()
-        var fTeam = caller.teamName.clone()
-        var fSvc = rt.shortServiceName(&svcKey)
-        if fOrg == "*" || len(fOrg) == 0 {
-            let sl = strings.indexOf(&svcKey, "/", 0)
-            if sl > 0 {
-                fTeam = svcKey[0..sl].toStr()
-                rtSt.with(fn(r: mut &rt.RuntimeState) {
-                    match r.teams.get(&fTeam) {
-                        Some(g) { fOrg = conf.teamOrgName(&g) }
-                        None { fOrg = "default" }
-                    }
-                })
-            }
+        var fOrg = "default"
+        var fTeam = "operator"
+        let fSvc = rt.shortServiceName(&svcKey)
+        let sl = strings.indexOf(&svcKey, "/", 0)
+        if sl > 0 {
+            fTeam = svcKey[0..sl].toStr()
+            rtSt.with(fn(r: mut &rt.RuntimeState) {
+                match r.teams.get(&fTeam) {
+                    Some(g) { fOrg = conf.teamOrgName(&g) }
+                    None {}
+                }
+            })
+        } else if caller.role == "team" && len(caller.teamName) > 0 {
+            fOrg = caller.orgName.clone()
+            fTeam = caller.teamName.clone()
         }
-        let fPath = "/ffdc/capture/" + fOrg + "/" + fTeam + "/" + fSvc
-        let _prox = proxyWatchHttp(&wAddr, caller, "POST", &fPath, "{}")
+        let fPath = "/ffdc/capture/" + conf.urlEncodeQuery(&fOrg) + "/" + conf.urlEncodeQuery(&fTeam) + "/" + conf.urlEncodeQuery(&fSvc)
+        let _prox = proxyWatchHttp(&wAddr, &wSec, caller, "POST", &fPath, "{}")
     }
     conf.httpReply(c, "200 OK", &("{\"ok\":true,\"service\":\"" + conf.jsonEscape(&svcKey) + "\",\"ffdcCaptureArmed\":true}\n"))
 }
@@ -2931,13 +2950,14 @@ type WatchProxyResp = record {
 
 fn proxyWatchHttp(
     watchAddr: &str,
+    authSecret: &str,
     caller: &AuthCaller,
     method: &str,
     path: &str,
     body: &str
 ): Option[WatchProxyResp] {
-    if len(watchAddr) == 0 { return None }
-    let conn = match net.dial(watchAddr) {
+    if len(watchAddr) == 0 || !conf.isSafeHttpToken(method) || !conf.isSafeHttpToken(path) { return None }
+    let conn = match net.connectFor(watchAddr, 1500) {
         Ok(c) { c }
         Err(_) { return None }
     }
@@ -2945,7 +2965,11 @@ fn proxyWatchHttp(
                    else if caller.isOrgAdmin { "org_admin" }
                    else if caller.role == "team" { "team" }
                    else { "deny" }
+    let mac = conf.computeWatchAuthMac(authSecret, scopeVal, &caller.orgName, &caller.teamName, caller.teamId, method, path)
+    var authHdr = ""
+    if len(mac) > 0 { authHdr = "X-LexWatch-Auth: " + mac + "\r\n" }
     let req = method + " " + path + " HTTP/1.1\r\nHost: localhost\r\n" +
+              authHdr +
               "X-LexWatch-Scope: " + scopeVal + "\r\n" +
               "X-LexWatch-Org: " + caller.orgName + "\r\n" +
               "X-LexWatch-Team: " + caller.teamName + "\r\n" +
@@ -2955,7 +2979,7 @@ fn proxyWatchHttp(
     var raw: []byte = []
     var buf = array(4096, byte(0))
     while len(raw) < 524288 {
-        match conn.read(mut &buf) {
+        match conn.readFor(mut &buf, 2000) {
             Ok(n) {
                 if n <= 0 { break }
                 for i in 0..n { append(mut &raw, buf[i]) }
@@ -3027,8 +3051,12 @@ fn handleGetWatchTenants(
     caller: &AuthCaller
 ) {
     var wAddr = ""
-    rtSt.with(fn(r: mut &rt.RuntimeState) { wAddr = r.watchAddr.clone() })
-    match proxyWatchHttp(&wAddr, caller, "GET", "/watch/tenants", "") {
+    var wSec = ""
+    rtSt.with(fn(r: mut &rt.RuntimeState) {
+        wAddr = r.watchAddr.clone()
+        wSec = r.watchAuthSecret.clone()
+    })
+    match proxyWatchHttp(&wAddr, &wSec, caller, "GET", "/watch/tenants", "") {
         Some(pr) { replyWatchProxy(c, &pr); return }
         None {}
     }
@@ -3147,10 +3175,22 @@ fn handleGetWatchScoped(
         return
     }
 
-    // Proxy live authorized query directly to local LexWatch daemon when running!
+    var proxyPath = path.clone()
+    if strings.startsWith(&cleanPath, "/watch/triage/") {
+        let rest0 = cleanPath[14..len(cleanPath)].toStr()
+        if rest0 != "_cluster" && strings.indexOf(&rest0, "/", 0) < 0 && caller.role == "team" {
+            let qSuf = if qPos >= 0 { path[qPos..len(path)].toStr() } else { "" }
+            proxyPath = "/watch/triage/" + conf.urlEncodeQuery(&caller.orgName) + "/" +
+                        conf.urlEncodeQuery(&caller.teamName) + "/" + conf.urlEncodeQuery(&rest0) + qSuf
+        }
+    }
     var wAddr = ""
-    rtSt.with(fn(r: mut &rt.RuntimeState) { wAddr = r.watchAddr.clone() })
-    match proxyWatchHttp(&wAddr, caller, "GET", path, "") {
+    var wSec = ""
+    rtSt.with(fn(r: mut &rt.RuntimeState) {
+        wAddr = r.watchAddr.clone()
+        wSec = r.watchAuthSecret.clone()
+    })
+    match proxyWatchHttp(&wAddr, &wSec, caller, "GET", &proxyPath, "") {
         Some(pr) { replyWatchProxy(c, &pr); return }
         None {}
     }

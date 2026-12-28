@@ -37,6 +37,8 @@ pub type BinaryUnwindTable = record {
     pub symbols: []ElfSymbol
     pub cieCount: int
     pub fdeCount: int
+    pub execPhdrVaddr: u64
+    pub execPhdrOffset: u64
 }
 
 // ---- Little-Endian & LEB128 Readers
@@ -383,6 +385,26 @@ pub fn parseElfUnwindTable(moduleName: &str, elfBytes: &[byte]): Result[BinaryUn
     if elfBytes[4] != byte(2) { return Err("only ELF64 supported") }
 
     let totalLen = len(elfBytes)
+    // Parse ELF64 PT_LOAD executable program header for accurate loadBias on non-PIE & split-segment .so binaries!
+    var execPhdrVaddr: u64 = u64(0)
+    var execPhdrOffset: u64 = u64(0)
+    let phoffU = rU64(elfBytes, 32)
+    let phentsize = int(rU16(elfBytes, 54))
+    let phnum = int(rU16(elfBytes, 56))
+    if phoffU > u64(0) && phnum > 0 && phentsize >= 56 && u64RangeOk(phoffU, u64(phnum) *% u64(phentsize), totalLen) {
+        let phoff = int(phoffU)
+        for pi in 0..phnum {
+            let ph = phoff + pi * phentsize
+            let pType = rU32(elfBytes, ph + 0)
+            let pFlags = rU32(elfBytes, ph + 4)
+            if pType == u32(1) && (pFlags & u32(1)) != u32(0) { // PT_LOAD && PF_X
+                execPhdrOffset = rU64(elfBytes, ph + 8)
+                execPhdrVaddr  = rU64(elfBytes, ph + 16)
+                break
+            }
+        }
+    }
+
     let shoffU = rU64(elfBytes, 40)
     let shentsize = int(rU16(elfBytes, 58))
     let shnum = int(rU16(elfBytes, 60))
@@ -589,7 +611,9 @@ pub fn parseElfUnwindTable(moduleName: &str, elfBytes: &[byte]): Result[BinaryUn
         rows: rows,
         symbols: symbols,
         cieCount: cieCount,
-        fdeCount: fdeCount
+        fdeCount: fdeCount,
+        execPhdrVaddr: execPhdrVaddr,
+        execPhdrOffset: execPhdrOffset
     })
 }
 
@@ -785,15 +809,31 @@ pub fn (pm: mut &ProcessSymbolMap) loadProcMapsText(mapsText: &str): int {
         let fileOff = if sp3 > 0 { parseHexU64(&rest2[0..sp3].toStr()).unwrapOr(u64(0)) } else { u64(0) }
         let slash = strings.indexOf(&tr, "/", sp1)
         if slash < 0 { continue }
-        let path = strings.trim(tr[slash..len(tr)])
+        var path = strings.trim(tr[slash..len(tr)])
+        // Strip Linux "(deleted)" suffix for upgraded shared libraries
+        if strings.endsWith(&path, " (deleted)") {
+            path = strings.trim(path[0..(len(path) - 10)])
+        }
         if len(path) == 0 { continue }
         let startVa = startOpt.unwrap()
         let endVa = endOpt.unwrap()
-        let bias = if startVa >= fileOff { startVa - fileOff } else { u64(0) }
+        var alreadyLoaded = false
+        for em in &pm.modules {
+            if em.baseVa == startVa && em.path == path { alreadyLoaded = true; break }
+        }
+        if alreadyLoaded || len(pm.modules) >= 128 { continue }
         match io.read(&path) {
             Ok(rawElf) {
+                if len(rawElf) > 33554432 { continue } // 32 MiB ELF cap
                 match parseElfUnwindTable(&path, rawElf.bytes()) {
                     Ok(tbl) {
+                        // Exact ELF64 loadBias: startVa = loadBias + pageAlign(p_vaddr) + (fileOff - pageAlign(p_offset))
+                        let pageMask: u64 = (u64(0xffff_ffff) << 32) | u64(0xffff_f000)
+                        let pVaPage = tbl.execPhdrVaddr & pageMask
+                        let pOffPage = tbl.execPhdrOffset & pageMask
+                        let segDelta = if fileOff >= pOffPage { fileOff - pOffPage } else { u64(0) }
+                        let expectedVa = pVaPage +% segDelta
+                        let bias = if startVa >= expectedVa { startVa - expectedVa } else { u64(0) }
                         append(mut &pm.modules, MappedModule{
                             baseVa: startVa, endVa: endVa, loadBias: bias, path: path, table: tbl
                         })
@@ -1023,10 +1063,14 @@ fn runSelfTest(elfPath: &str): int {
         return 9
     }
 
-    // Verify dynamic shared-library (.so) /proc/<pid>/maps + V8/JIT /tmp/perf-<pid>.map symbolization!
+    // Verify dynamic shared-library (.so) /proc/<pid>/maps (with real PT_LOAD p_vaddr/p_offset!) + JIT perf-map
     var pmap = newProcessSymbolMap()
     let soBase: u64 = 0x0000_7f10_0000_0000
-    let fakeMaps = "7f1000000000-7f1000200000 r-xp 00000000 08:01 1234 " + elfPath + "\n"
+    let pMask: u64 = (u64(0xffff_ffff) << 32) | u64(0xffff_f000)
+    let execOffHex = toHexU64(tbl.execPhdrOffset & pMask)
+    let mapStart = soBase +% (tbl.execPhdrVaddr & pMask)
+    let mapEnd = mapStart +% u64(0x200000)
+    let fakeMaps = toHexU64(mapStart) + "-" + toHexU64(mapEnd) + " r-xp " + execOffHex + " 08:01 1234 " + elfPath + "\n"
     let modCnt = pmap.loadProcMapsText(&fakeMaps)
     let jitMap = "7f2000100000 400 JS:*handleOrder /app/checkout.js:88\n7f2000100800 200 LazyCompile:*encodeReply /app/http.js:14\n"
     let jitCnt = pmap.loadPerfMapText(&jitMap)

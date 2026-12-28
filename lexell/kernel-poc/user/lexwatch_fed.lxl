@@ -58,6 +58,27 @@ pub type FedFlame = record {
     pub samples: int
 }
 
+pub type FedAlert = record {
+    pub alertType: str
+    pub severity: str
+    pub service: str
+    pub detail: str
+}
+
+pub type FedEnclave = record {
+    pub service: str
+    pub enclaveClass: str
+    pub coupling: str
+    pub assignedShareWeight: int
+    pub assignedSharePct: int
+    pub usedSharePct: int
+    pub urgentBudgetPct: int
+    pub urgentUsedPct: int
+    pub memUsedMb: int
+    pub memQuotaMb: int
+    pub status: str
+}
+
 pub type FedNodeSnapshot = record {
     pub ok: bool
     pub node: str
@@ -75,9 +96,11 @@ pub type FedNodeSnapshot = record {
     pub promRecords: int
     pub edges: []FedEdge
     pub wlm: []FedWlm
+    pub enclaves: []FedEnclave
     pub crashes: []FedCrash
     pub logHits: []FedLogHit
     pub flameRows: []FedFlame
+    pub alerts: []FedAlert
 }
 
 fn u64HexLocal(v: u64): str {
@@ -147,7 +170,7 @@ pub fn exportTenantNodeJson(
                 for sn in &v.dae.snapshots {
                     if sn.symptomHash == b.symptomHash {
                         if len(sn.stderrTail) > 0 { snTxt = strFromBytes(&sn.stderrTail) }
-                        if sn.sigOrExit == 11 { sigNm = "SIGSEGV" }
+                        sigNm = tenant.signalName(sn.sigOrExit)
                     }
                 }
                 append(mut &crashes, FedCrash{
@@ -189,6 +212,49 @@ pub fn exportTenantNodeJson(
     for k in v.flame.counts.keys() {
         append(mut &flames, FedFlame{stack: k, samples: int(v.flame.counts.getOr(&k, u64(0)))})
     }
+    var alerts: []FedAlert = []
+    for a in &v.slo.fired {
+        append(mut &alerts, FedAlert{
+            alertType: a.alertType.clone(), severity: a.severity.clone(),
+            service: a.service.clone(), detail: a.detail.clone()
+        })
+    }
+    var enclaves: []FedEnclave = []
+    var totW = 0
+    for ek in v.enclaves.keys() {
+        match v.enclaves.get(&ek) {
+            Some(en) { totW += if en.assignedShareWeight > 0 { en.assignedShareWeight } else { 100 } }
+            None {}
+        }
+    }
+    if totW <= 0 { totW = 100 }
+    for ek in v.enclaves.keys() {
+        match v.enclaves.get(&ek) {
+            Some(en) {
+                let w = if en.assignedShareWeight > 0 { en.assignedShareWeight } else { 100 }
+                let aPct = (w * 100) / totW
+                var uPct = en.usedSharePct
+                var qPct = 0
+                match v.wlm.get(&ek) {
+                    Some(wr) { qPct = wr.cpuQueuePct; if uPct == 0 { uPct = wr.cpuRunPct + wr.cpuQueuePct } }
+                    None {}
+                }
+                let st = if qPct >= 18 || (aPct > 0 && uPct > aPct + 12) { "THROTTLED" }
+                         else if (aPct > 0 && uPct >= aPct - 6 && uPct <= aPct) || (en.urgentBudgetPct > 0 && en.urgentUsedPct >= en.urgentBudgetPct - 3) { "NEAR CEILING" }
+                         else if aPct > 0 && uPct > aPct { "BORROWING" }
+                         else { "WITHIN SHARE" }
+                append(mut &enclaves, FedEnclave{
+                    service: en.service.clone(),
+                    enclaveClass: tenant.qosClassName(en.qosClass),
+                    coupling: tenant.couplingName(en.coupling),
+                    assignedShareWeight: w, assignedSharePct: aPct, usedSharePct: uPct,
+                    urgentBudgetPct: en.urgentBudgetPct, urgentUsedPct: en.urgentUsedPct,
+                    memUsedMb: en.memUsedMb, memQuotaMb: en.memQuotaMb, status: st
+                })
+            }
+            None {}
+        }
+    }
 
     let snap = FedNodeSnapshot{
         ok: true, node: h.clusterName.clone(), org: org.clone(), team: team.clone(),
@@ -197,13 +263,17 @@ pub fn exportTenantNodeJson(
         logTotalRecords: int(v.logStore.totalIngested),
         flameTier1Samples: int(v.flame.tier1Samples), flameTier2Samples: int(v.flame.tier2Samples),
         otlpRecords: v.otlpRecords, promRecords: v.promRecords,
-        edges: edges, wlm: wlm, crashes: crashes, logHits: hits, flameRows: flames
+        edges: edges, wlm: wlm, enclaves: enclaves, crashes: crashes, logHits: hits, flameRows: flames, alerts: alerts
     }
     return Ok(json.encode(&snap) + "\n")
 }
 
-fn fetchPeerExport(addr: &str, principal: &tenant.WatchPrincipal, org: &str, team: &str, needle: &str): Option[FedNodeSnapshot] {
-    let conn = match net.dial(addr) {
+// Authenticated, CRLF-safe, timeout-bounded peer fetch (fixes C1, C2, C6)!
+pub fn fetchPeerExport(
+    addr: &str, authSecretHex: &str, principal: &tenant.WatchPrincipal, org: &str, team: &str, needle: &str
+): Option[FedNodeSnapshot] {
+    if !conf.isSafeName(org) || !conf.isSafeName(team) { return None }
+    let conn = match net.connectFor(addr, 1200) {
         Ok(c) { c }
         Err(_) { return None }
     }
@@ -211,8 +281,14 @@ fn fetchPeerExport(addr: &str, principal: &tenant.WatchPrincipal, org: &str, tea
                    else if principal.scope == tenant.SCOPE_ORG_ADMIN { "org_admin" }
                    else if principal.scope == tenant.SCOPE_TEAM { "team" }
                    else { "deny" }
-    let path = "/watch/node-export/" + org + "/" + team + "?q=" + needle
+    let path = "/watch/node-export/" + conf.urlEncodeQuery(org) + "/" + conf.urlEncodeQuery(team) +
+               "?q=" + conf.urlEncodeQuery(needle)
+    if !conf.isSafeHttpToken(&path) { return None }
+    let mac = conf.computeWatchAuthMac(authSecretHex, scopeStr, &principal.orgName, &principal.teamName, principal.teamId, "GET", &path)
+    var authHdr = ""
+    if len(mac) > 0 { authHdr = "X-LexWatch-Auth: " + mac + "\r\n" }
     let req = "GET " + path + " HTTP/1.1\r\nHost: " + addr + "\r\n" +
+              authHdr +
               "X-LexWatch-Scope: " + scopeStr + "\r\n" +
               "X-LexWatch-Org: " + principal.orgName + "\r\n" +
               "X-LexWatch-Team: " + principal.teamName + "\r\n" +
@@ -221,8 +297,8 @@ fn fetchPeerExport(addr: &str, principal: &tenant.WatchPrincipal, org: &str, tea
     if conn.writeStr(&req).isErr() { return None }
     var raw: []byte = []
     var buf = array(4096, byte(0))
-    while len(raw) < 262144 {
-        match conn.read(mut &buf) {
+    while len(raw) < 524288 {
+        match conn.readFor(mut &buf, 1500) {
             Ok(n) {
                 if n <= 0 { break }
                 for i in 0..n { append(mut &raw, buf[i]) }
@@ -242,53 +318,32 @@ fn fetchPeerExport(addr: &str, principal: &tenant.WatchPrincipal, org: &str, tea
     }
 }
 
-// Scatter-gather federated triage across local node + up to 15 peer nodes (gracefully tolerating offline peers).
-pub fn renderFederatedTriage(
-    localHub: &tenant.MultiTenantWatchHub,
-    peerAddrs: &[]str,
-    principal: &tenant.WatchPrincipal,
+// Merge local + peer snapshots (called OFF the actor loop after bounded peer fan-out!).
+pub fn mergeFederatedSnapshots(
+    snaps: &[]FedNodeSnapshot,
+    totalNodes: int,
     org: &str,
     team: &str,
     focusSvc: &str,
     view: &str,
     winLabel: &str,
     needle: &str
-): Result[str, str] {
-    if !tenant.authorizeTenant(principal, org, team) {
-        return Err("403 TENANT_FORBIDDEN")
-    }
-    var snaps: []FedNodeSnapshot = []
-    match exportTenantNodeJson(localHub, principal, org, team, needle) {
-        Ok(js) {
-            match json.decode[FedNodeSnapshot](&js) {
-                Ok(sn) { append(mut &snaps, sn) }
-                Err(_) {}
-            }
-        }
-        Err(_) {}
-    }
-    let totalNodes = 1 + len(peerAddrs)
-    for pa in peerAddrs {
-        if len(pa) == 0 { continue }
-        match fetchPeerExport(pa, principal, org, team, needle) {
-            Some(sn) { append(mut &snaps, sn) }
-            None {}
-        }
-    }
+): str {
     let responding = len(snaps)
-
-    // Merge edges (sum counts, conservative max p99), crashes (dedup by SymptomHash!), logs (chronological), flames (sum)
     var edgeMap: FastMap[str, ui.UiEdgeRow] = newFastMap()
+    var p50WeightedNum: FastMap[str, u64] = newFastMap()
     var wlmRows: []ui.UiWlmRow = []
+    var enclaveRows: []ui.UiEnclaveRow = []
     var crashMap: FastMap[str, ui.UiCrashRow] = newFastMap()
     var logHits: []ui.UiLogHit = []
     var flameMap: FastMap[str, u64] = newFastMap()
+    var alertRows: []ui.UiAlertRow = []
     var cTot = 0; var cSkip = 0; var cDec = 0
     var rawB: u64 = u64(0); var compB: u64 = u64(0); var totR: u64 = u64(0)
     var t1: u64 = u64(0); var t2: u64 = u64(0)
     var otlp = 0; var prom = 0
 
-    for sn in &snaps {
+    for sn in snaps {
         cTot += sn.logChunksTotal
         cSkip += sn.logChunksBloomSkipped
         cDec += sn.logChunksDecompressed
@@ -307,13 +362,17 @@ pub fn renderFederatedTriage(
                 None {
                     ui.UiEdgeRow{
                         src: e.src.clone(), dst: e.dst.clone(), port: e.port, proto: e.proto.clone(),
-                        reqs: u64(0), err5xx: u64(0), denies: u64(0), p50Us: u64(e.p50Us), p99Us: u64(0)
+                        reqs: u64(0), err5xx: u64(0), denies: u64(0), p50Us: u64(0), p99Us: u64(0)
                     }
                 }
             }
+            let rW = if e.reqs > 0 { u64(e.reqs) } else { u64(1) }
+            let prevNum = p50WeightedNum.getOr(&ek, u64(0)) +% (u64(e.p50Us) *% rW)
+            p50WeightedNum.put(ek.clone(), prevNum)
             cur.reqs = cur.reqs +% u64(e.reqs)
             cur.err5xx = cur.err5xx +% u64(e.err5xx)
             cur.denies = cur.denies +% u64(e.denies)
+            if cur.reqs > u64(0) { cur.p50Us = prevNum / cur.reqs } else { cur.p50Us = u64(e.p50Us) }
             if u64(e.p99Us) > cur.p99Us { cur.p99Us = u64(e.p99Us) }
             edgeMap.put(ek, cur)
         }
@@ -322,6 +381,15 @@ pub fn renderFederatedTriage(
                 service: sn.node + "/" + w.service, cpuRunPct: w.cpuRunPct, cpuQueuePct: w.cpuQueuePct,
                 netDownPct: w.netDownPct, nvmePct: w.nvmePct, lockPct: w.lockPct,
                 idleSkippedTicks: u64(w.idleSkippedTicks)
+            })
+        }
+        for en in &sn.enclaves {
+            append(mut &enclaveRows, ui.UiEnclaveRow{
+                service: sn.node + "/" + en.service, enclaveClass: en.enclaveClass.clone(),
+                coupling: en.coupling.clone(), assignedShareWeight: en.assignedShareWeight,
+                assignedSharePct: en.assignedSharePct, usedSharePct: en.usedSharePct,
+                urgentBudgetPct: en.urgentBudgetPct, urgentUsedPct: en.urgentUsedPct,
+                memUsedMb: en.memUsedMb, memQuotaMb: en.memQuotaMb, status: en.status.clone()
             })
         }
         for c in &sn.crashes {
@@ -346,9 +414,14 @@ pub fn renderFederatedTriage(
             let prev = flameMap.getOr(&f.stack, u64(0))
             flameMap.put(f.stack.clone(), prev +% u64(f.samples))
         }
+        for a in &sn.alerts {
+            append(mut &alertRows, ui.UiAlertRow{
+                alertType: a.alertType.clone(), severity: a.severity.clone(),
+                service: sn.node + "/" + a.service, detail: a.detail.clone(), status: "200 OK"
+            })
+        }
     }
 
-    // Sort merged logHits chronologically by tsMs
     let nh = len(logHits)
     for i in 1..nh {
         var j = i
@@ -367,17 +440,53 @@ pub fn renderFederatedTriage(
     var flameRows: []ui.UiFlameRow = []
     for k in flameMap.keys() { append(mut &flameRows, ui.UiFlameRow{stack: k, samples: flameMap.getOr(&k, u64(0))}) }
 
+    let partialNote = if responding < totalNodes { " (degraded)" } else { "" }
     let snap = ui.TriageSnapshot{
-        clusterName: org + "/" + team + " · " + responding.toStr() + "/" + totalNodes.toStr() + " nodes federated",
+        clusterName: org + "/" + team + " · " + responding.toStr() + "/" + totalNodes.toStr() + " nodes federated" + partialNote,
         windowLabel: if len(winLabel) > 0 { winLabel.clone() } else { "1h" },
         focusService: focusSvc.clone(),
-        edges: edgeRows, wlm: wlmRows, crashes: crashRows,
+        edges: edgeRows, wlm: wlmRows, enclaves: enclaveRows, crashes: crashRows,
         logQuery: needle.clone(),
         logChunksTotal: cTot, logChunksBloomSkipped: cSkip, logChunksDecompressed: cDec,
         logRawBytes: rawB, logCompBytes: compB, logTotalRecords: totR, logHits: logHits,
         flameTier1Samples: t1, flameTier2Samples: t2, flameCies: 0, flameFdes: 0, flameFlatRows: 0,
-        flameRows: flameRows, alerts: [], otlpRecords: otlp, promRecords: prom, deadManRejected: u64(0),
+        flameRows: flameRows, alerts: alertRows, otlpRecords: otlp, promRecords: prom, deadManRejected: u64(0),
         chartBlocks: [], sparkRows: []
     }
-    return Ok(ui.renderFocusedTriageLexDoc(&snap, view))
+    return ui.renderFocusedTriageLexDoc(&snap, view)
+}
+
+pub fn renderFederatedTriage(
+    localHub: &tenant.MultiTenantWatchHub,
+    peerAddrs: &[]str,
+    authSecretHex: &str,
+    principal: &tenant.WatchPrincipal,
+    org: &str,
+    team: &str,
+    focusSvc: &str,
+    view: &str,
+    winLabel: &str,
+    needle: &str
+): Result[str, str] {
+    if !tenant.authorizeTenant(principal, org, team) {
+        return Err("403 TENANT_FORBIDDEN")
+    }
+    var snaps: []FedNodeSnapshot = []
+    match exportTenantNodeJson(localHub, principal, org, team, needle) {
+        Ok(js) {
+            match json.decode[FedNodeSnapshot](&js) {
+                Ok(sn) { append(mut &snaps, sn) }
+                Err(_) {}
+            }
+        }
+        Err(_) {}
+    }
+    for pa in peerAddrs {
+        if len(pa) == 0 { continue }
+        match fetchPeerExport(pa, authSecretHex, principal, org, team, needle) {
+            Some(sn) { append(mut &snaps, sn) }
+            None {}
+        }
+    }
+    return Ok(mergeFederatedSnapshots(&snaps, 1 + len(peerAddrs), org, team, focusSvc, view, winLabel, needle))
 }

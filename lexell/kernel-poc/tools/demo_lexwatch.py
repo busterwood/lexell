@@ -133,6 +133,7 @@ def capture_screenshots(port: int, out_dir: str):
         ("05-slo-deadman-alerts.png", f"http://127.0.0.1:{port}/lexwatch.html?tenant=acme/payments&service=checkout&view=alerts&window=1h&theme=nordic"),
         ("06-multitenant-isolation.png", f"http://127.0.0.1:{port}/lexwatch.html?tenant=globex/trading&service=match-engine&view=overview&window=1h&theme=obsidian"),
         ("07-trends-baselines.png", f"http://127.0.0.1:{port}/lexwatch.html?tenant=acme/payments&service=checkout&view=trends&window=1h&theme=slate"),
+        ("08-enclave-qos-shares.png", f"http://127.0.0.1:{port}/lexwatch.html?tenant=acme/payments&service=checkout&view=enclaves&window=1h&theme=slate"),
     ]
     for fname, url in shots:
         dst = os.path.join(out_dir, fname)

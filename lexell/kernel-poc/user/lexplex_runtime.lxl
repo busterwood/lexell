@@ -1388,6 +1388,7 @@ pub type RuntimeState = record {
     pub desired: Desired
     pub ffdcCaptureOverrides: FastMap[str, bool] // manual `lexctl ffdc capture <service>` one-shot DAE overrides
     pub watchAddr: str                           // localhost LexWatch daemon addr (e.g., 127.0.0.1:9448; empty = disabled)
+    pub watchAuthSecret: str                     // 64-hex shared HMAC-SHA256 secret between LexPlex and LexWatch
 }
 
 pub fn emptyClusterLease(): ClusterLease {
@@ -2075,23 +2076,47 @@ pub fn closeLogPipes(rt: &task.Shared[RuntimeState], name: &str) {
     })
 }
 
-pub fn watchPost(watchAddr: &str, path: &str, body: &str) {
-    if len(watchAddr) == 0 { return }
-    match net.dial(watchAddr) {
+pub fn watchPost(watchAddr: &str, authSecret: &str, path: &str, body: &str) {
+    if len(watchAddr) == 0 || !conf.isSafeHttpToken(path) { return }
+    // Bounded 300ms connect timeout so a stalled LexWatch never blocks LexPlex supervisor/Raft (C6)!
+    match net.connectFor(watchAddr, 300) {
         Ok(c) {
-            let req = "POST " + path + " HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\nContent-Length: " +
+            let mac = conf.computeWatchAuthMac(authSecret, "internal", "", "", 0, "POST", path)
+            var authHdr = ""
+            if len(mac) > 0 { authHdr = "X-LexWatch-Auth: " + mac + "\r\n" }
+            let req = "POST " + path + " HTTP/1.1\r\nHost: localhost\r\n" + authHdr +
+                      "Content-Type: text/plain\r\nContent-Length: " +
                       len(body).toStr() + "\r\nConnection: close\r\n\r\n" + body
             let _w = c.writeStr(&req)
+            var rbuf = array(256, byte(0))
+            let _r = c.readFor(mut &rbuf, 250)
         }
         Err(_) {}
     }
 }
 
-pub fn watchNotifyTenant(watchAddr: &str, g: &conf.TeamGrant) {
+pub fn watchNotifyTenant(watchAddr: &str, authSecret: &str, g: &conf.TeamGrant) {
     if len(watchAddr) == 0 { return }
     let org = conf.teamOrgName(g)
-    let p = "/internal/register/tenant?org=" + org + "&teamId=" + g.teamId.toStr() + "&team=" + g.teamName
-    watchPost(watchAddr, &p, "")
+    let sh = conf.optInt(&g.share, 100)
+    let p = "/internal/register/tenant?org=" + conf.urlEncodeQuery(&org) +
+            "&teamId=" + g.teamId.toStr() +
+            "&team=" + conf.urlEncodeQuery(&g.teamName) +
+            "&uidBase=" + g.uidBase.toStr() +
+            "&share=" + sh.toStr() +
+            "&urgentPct=" + g.slaDiskSlotBudgetPct.toStr() +
+            "&maxQos=" + g.maxQosClass.toStr() +
+            "&maxMemPages=" + g.maxMemoryPages.toStr() +
+            "&maxReplicas=" + g.maxReplicasTotal.toStr()
+    watchPost(watchAddr, authSecret, &p, "")
+}
+
+pub fn watchNotifyTenantRevoke(watchAddr: &str, authSecret: &str, g: &conf.TeamGrant) {
+    if len(watchAddr) == 0 { return }
+    let org = conf.teamOrgName(g)
+    let p = "/internal/revoke/tenant?org=" + conf.urlEncodeQuery(&org) +
+            "&team=" + conf.urlEncodeQuery(&g.teamName)
+    watchPost(watchAddr, authSecret, &p, "")
 }
 
 pub fn watchNotifyService(
@@ -2100,13 +2125,17 @@ pub fn watchNotifyService(
     svcId: int,
     teamId: int,
     teamName: &str,
-    elfPath: &str
+    elfPath: &str,
+    qosClass: int,
+    coupling: int
 ) {
     var watchAddr = ""
+    var authSecret = ""
     var orgName = "default"
     var effTeam = if len(teamName) > 0 { teamName.clone() } else { "operator" }
     rt.with(fn(r: mut &RuntimeState) {
         watchAddr = r.watchAddr.clone()
+        authSecret = r.watchAuthSecret.clone()
         if len(teamName) > 0 {
             match r.teams.get(teamName) {
                 Some(g) { orgName = conf.teamOrgName(&g) }
@@ -2117,19 +2146,26 @@ pub fn watchNotifyService(
     if len(watchAddr) == 0 { return }
     let shortSvc = shortServiceName(svcName)
     let p = "/internal/register/service?serviceId=" + svcId.toStr() +
-            "&org=" + orgName + "&teamId=" + teamId.toStr() +
-            "&team=" + effTeam + "&svc=" + shortSvc + "&elf=" + elfPath
-    watchPost(&watchAddr, &p, "")
+            "&org=" + conf.urlEncodeQuery(&orgName) +
+            "&teamId=" + teamId.toStr() +
+            "&team=" + conf.urlEncodeQuery(&effTeam) +
+            "&svc=" + conf.urlEncodeQuery(&shortSvc) +
+            "&qos=" + qosClass.toStr() +
+            "&coupling=" + coupling.toStr() +
+            "&elf=" + conf.urlEncodeQuery(elfPath)
+    watchPost(&watchAddr, &authSecret, &p, "")
 }
 
-fn watchForwardServiceChunks(rt: &task.Shared[RuntimeState], svcKey: &str, chunks: &[][]byte) {
+fn watchForwardServiceChunks(rt: &task.Shared[RuntimeState], svcKey: &str, chunks: &[][]byte, isStderr: bool) {
     if len(chunks) == 0 { return }
     var watchAddr = ""
+    var authSecret = ""
     var orgName = "default"
     var teamName = "operator"
     var svcId = 1
     rt.with(fn(r: mut &RuntimeState) {
         watchAddr = r.watchAddr.clone()
+        authSecret = r.watchAuthSecret.clone()
         if len(watchAddr) == 0 { return }
         let sl = strings.indexOf(svcKey, "/", 0)
         if sl > 0 { teamName = svcKey[0..sl].toStr() }
@@ -2149,19 +2185,24 @@ fn watchForwardServiceChunks(rt: &task.Shared[RuntimeState], svcKey: &str, chunk
     var body = ""
     for chb in chunks { body += strFromBytes(chb) }
     let shortSvc = shortServiceName(svcKey)
-    let p = "/internal/ingest/log?org=" + orgName + "&team=" + teamName +
-            "&svc=" + shortSvc + "&serviceId=" + svcId.toStr() + "&stream=stdout"
-    watchPost(&watchAddr, &p, &body)
+    let stNm = if isStderr { "stderr" } else { "stdout" }
+    let p = "/internal/ingest/log?org=" + conf.urlEncodeQuery(&orgName) +
+            "&team=" + conf.urlEncodeQuery(&teamName) +
+            "&svc=" + conf.urlEncodeQuery(&shortSvc) +
+            "&serviceId=" + svcId.toStr() + "&stream=" + stNm
+    watchPost(&watchAddr, &authSecret, &p, &body)
 }
 
-pub fn watchNotifyCrash(rt: &task.Shared[RuntimeState], svcKey: &str, sigOrCode: int) {
+pub fn watchNotifyCrash(rt: &task.Shared[RuntimeState], svcKey: &str, exitSignal: int, exitCode: int) {
     var watchAddr = ""
+    var authSecret = ""
     var orgName = "default"
     var teamName = "operator"
     var svcId = 1
     var tail = ""
     rt.with(fn(r: mut &RuntimeState) {
         watchAddr = r.watchAddr.clone()
+        authSecret = r.watchAuthSecret.clone()
         if len(watchAddr) == 0 { return }
         let sl = strings.indexOf(svcKey, "/", 0)
         if sl > 0 { teamName = svcKey[0..sl].toStr() }
@@ -2186,9 +2227,13 @@ pub fn watchNotifyCrash(rt: &task.Shared[RuntimeState], svcKey: &str, sigOrCode:
     })
     if len(watchAddr) == 0 { return }
     let shortSvc = shortServiceName(svcKey)
-    let p = "/internal/ingest/crash?org=" + orgName + "&team=" + teamName +
-            "&svc=" + shortSvc + "&serviceId=" + svcId.toStr() + "&sig=" + sigOrCode.toStr()
-    watchPost(&watchAddr, &p, &tail)
+    let p = "/internal/ingest/crash?org=" + conf.urlEncodeQuery(&orgName) +
+            "&team=" + conf.urlEncodeQuery(&teamName) +
+            "&svc=" + conf.urlEncodeQuery(&shortSvc) +
+            "&serviceId=" + svcId.toStr() +
+            "&sig=" + exitSignal.toStr() +
+            "&code=" + exitCode.toStr()
+    watchPost(&watchAddr, &authSecret, &p, &tail)
 }
 
 // Synchronously drains every unread byte sitting in a dying service's supervisor pipes
@@ -2224,7 +2269,7 @@ pub fn drainServicePipeToEof(rt: &task.Shared[RuntimeState], name: &str) {
             for chb in &chunks { appendRingBytes(mut &ring, chb) }
             r.serviceLogs.put(name.clone(), ring)
         })
-        watchForwardServiceChunks(rt, name, &chunks)
+        watchForwardServiceChunks(rt, name, &chunks, true)
     }
 }
 
@@ -2262,7 +2307,7 @@ pub fn drainServiceLogs(rt: &task.Shared[RuntimeState]) {
                 for chb in &chunks { appendRingBytes(mut &ring, chb) }
                 r.serviceLogs.put(p.svcKey.clone(), ring)
             })
-            watchForwardServiceChunks(rt, &p.svcKey, &chunks)
+            watchForwardServiceChunks(rt, &p.svcKey, &chunks, false)
         }
         if eof {
             append(mut &eofFds, p.fd)
@@ -2824,7 +2869,7 @@ pub fn spawnLocalService(
             var one = [m]
             rt.with(fn(r: mut &RuntimeState) { append(mut &r.managed, pop(mut &one)) })
             let fullElf = if len(rootDir) > 0 && len(execPath) > 0 { rootDir + execPath } else { execPath.clone() }
-            watchNotifyService(rt, &svcName, svcId, teamId, &teamName, &fullElf)
+            watchNotifyService(rt, &svcName, svcId, teamId, &teamName, &fullElf, qosClass, couplingMode)
         }
     }
     let _sl = task.sleep(2)

@@ -28,6 +28,8 @@ pub const TIER_15M_NS: u64 = 900_000_000_000
 pub const MAX_10S_BUCKETS: int = 360   // 1 hour at 10s
 pub const MAX_1M_BUCKETS: int  = 1440  // 24 hours at 1m
 pub const MAX_15M_BUCKETS: int = 672   // 7 days at 15m
+pub const MAX_SERIES_CAP: int  = 256   // per-tenant cardinality ceiling
+pub const MAX_EVENTS_CAP: int  = 512   // per-tenant event retention ceiling
 
 pub const LWTS_VERSION: u16 = 1
 
@@ -111,6 +113,66 @@ pub fn newTsdbStore(tenantTag: &str, storageDir: &str, encKey32: &[byte]): TsdbS
 
 fn fmax(a: float, b: float): float { if a > b { return a }; return b }
 fn fmin(a: float, b: float): float { if a < b { return a }; return b }
+fn fabs(a: float): float { if a < 0.0f { return 0.0f - a }; return a }
+fn isFiniteVal(v: float): bool { return (v == v) && v <= 1.0e15f && v >= -1.0e15f }
+
+// Strip delimiters/newlines/backticks so .lwts framing and LexDoc ```chart``` blocks can never be injected!
+fn sanitizeTsToken(s: &str): str {
+    let sb = s.bytes()
+    var out = ""
+    let lim = if len(sb) > 96 { 96 } else { len(sb) }
+    for i in 0..lim {
+        let c = sb[i]
+        if c == byte('|') || c == byte('\n') || c == byte('\r') || c == byte('`') {
+            out.addByte(byte(' '))
+        } else if c >= byte(0x20) {
+            out.addByte(c)
+        }
+    }
+    return strings.trim(&out)
+}
+
+fn fmtChartNum(v: float): str {
+    if !isFiniteVal(v) { return "0" }
+    let av = fabs(v)
+    if av > 0.0f && av < 100.0f {
+        // Preserve 3 decimal places for fractional metrics (e.g. cache_hit_ratio = 0.973)
+        let neg = v < 0.0f
+        let m1000 = int(av * 1000.0f + 0.5f)
+        let w = m1000 / 1000
+        let f = m1000 % 1000
+        if f == 0 { return (if neg { "-" } else { "" }) + w.toStr() }
+        var fStr = f.toStr()
+        while len(fStr) < 3 { fStr = "0" + fStr }
+        return (if neg { "-" } else { "" }) + w.toStr() + "." + fStr
+    }
+    return int(v + (if v >= 0.0f { 0.5f } else { -0.5f })).toStr()
+}
+
+fn parseFloatSimple(s: &str): float {
+    let t = strings.trim(s)
+    let bs = t.bytes()
+    var i = 0
+    var neg = false
+    if i < len(bs) && bs[i] == byte('-') { neg = true; i += 1 }
+    var whole: float = 0.0f
+    while i < len(bs) && bs[i] >= byte('0') && bs[i] <= byte('9') {
+        whole = whole * 10.0f + float(int(bs[i]) - 48)
+        i += 1
+    }
+    var frac: float = 0.0f
+    var sc: float = 0.1f
+    if i < len(bs) && bs[i] == byte('.') {
+        i += 1
+        while i < len(bs) && bs[i] >= byte('0') && bs[i] <= byte('9') {
+            frac = frac + float(int(bs[i]) - 48) * sc
+            sc = sc * 0.1f
+            i += 1
+        }
+    }
+    let v = whole + frac
+    return if neg { 0.0f - v } else { v }
+}
 
 fn sqrtApprox(x: float): float {
     if x <= 0.0f { return 0.0f }
@@ -133,6 +195,10 @@ fn fmtOneDec(v: float): str {
 }
 
 fn fmtCompactVal(v: float, unit: &str): str {
+    let av = fabs(v)
+    if av > 0.0f && av < 10.0f {
+        return fmtChartNum(v) + unit
+    }
     let iv = int(v + 0.5f)
     if unit == "us" && iv >= 1000 {
         return fmtOneDec(v / 1000.0f) + "ms"
@@ -199,14 +265,19 @@ fn updateHourBaseline(s: mut &MetricSeries, tsNs: u64, val: float) {
 }
 
 pub fn (st: mut &TsdbStore) ensureSeries(service: &str, metric: &str, unit: &str, sla: float): int {
-    let key = service + ":" + metric
+    let sClean = sanitizeTsToken(service)
+    let mClean = sanitizeTsToken(metric)
+    let uClean = sanitizeTsToken(unit)
+    let key = sClean + ":" + mClean
     let ex = st.seriesIdx.getOr(&key, -1)
     if ex >= 0 && ex < len(st.series) {
-        if sla > 0.0f { st.series[ex].slaThreshold = sla }
+        if sla > 0.0f && isFiniteVal(sla) { st.series[ex].slaThreshold = sla }
         return ex
     }
+    if len(st.series) >= MAX_SERIES_CAP { return -1 }
     let idx = len(st.series)
-    append(mut &st.series, newMetricSeries(&key, service, metric, unit, sla))
+    let safeSla = if isFiniteVal(sla) && sla > 0.0f { sla } else { 0.0f }
+    append(mut &st.series, newMetricSeries(&key, &sClean, &mClean, &uClean, safeSla))
     st.seriesIdx.put(key, idx)
     return idx
 }
@@ -214,17 +285,28 @@ pub fn (st: mut &TsdbStore) ensureSeries(service: &str, metric: &str, unit: &str
 pub fn (st: mut &TsdbStore) recordEvent(tsNs: u64, service: &str, label: &str, kind: &str) {
     append(mut &st.events, TsEvent{
         tsNs: tsNs,
-        service: service.clone(),
-        label: label.clone(),
-        kind: kind.clone()
+        service: sanitizeTsToken(service),
+        label: sanitizeTsToken(label),
+        kind: sanitizeTsToken(kind)
     })
+    while len(st.events) > MAX_EVENTS_CAP {
+        for i in 1..len(st.events) {
+            st.events[i - 1] = TsEvent{
+                tsNs: st.events[i].tsNs, service: st.events[i].service.clone(),
+                label: st.events[i].label.clone(), kind: st.events[i].kind.clone()
+            }
+        }
+        let _ = pop(mut &st.events)
+    }
 }
 
 // Record a single observation at tsNs into the 10s tier and automatically roll up into 1m and 15m tiers + seasonal baselines.
 pub fn (st: mut &TsdbStore) recordSample(
     tsNs: u64, service: &str, metric: &str, unit: &str, sla: float, val: float
 ) {
+    if !isFiniteVal(val) { return }
     let idx = st.ensureSeries(service, metric, unit, sla)
+    if idx < 0 { return }
     st.totalSamples = st.totalSamples +% u64(1)
 
     let b10Ts = (tsNs / TIER_10S_NS) * TIER_10S_NS
@@ -280,7 +362,9 @@ pub fn (st: mut &TsdbStore) recordSample(
 pub fn (st: mut &TsdbStore) recordHistorical1m(
     tsNs: u64, service: &str, metric: &str, unit: &str, sla: float, avgVal: float, maxVal: float, trainBaseline: bool
 ) {
+    if !isFiniteVal(avgVal) || !isFiniteVal(maxVal) { return }
     let idx = st.ensureSeries(service, metric, unit, sla)
+    if idx < 0 { return }
     st.totalSamples = st.totalSamples +% u64(1)
     let b1mTs = (tsNs / TIER_1M_NS) * TIER_1M_NS
     pushCappedBucket(mut &st.series[idx].b1m, MAX_1M_BUCKETS, TsBucket{
@@ -394,14 +478,14 @@ pub fn evaluateBaseline(s: &MetricSeries, nowNs: u64): BaselineEval {
         std = if cnt > 1 { sqrtApprox(m2 / float(cnt - 1)) } else { fmax(1.0f, m * 0.12f) }
     }
 
-    // Enforce sensible minimum band width (8% of mean) so near-constant signals don't false-alarm.
-    let minStd = fmax(1.0f, mean * 0.08f)
+    // Enforce proportional minimum band width (8% of |mean|, floor 0.001 so [0..1] ratios work accurately!)
+    let minStd = fmax(0.001f, fabs(mean) * 0.08f)
     if std < minStd { std = minStd }
 
     let normalLo = fmax(0.0f, mean - 2.0f * std)
     let normalHi = mean + 2.0f * std
     let z = (cur - mean) / std
-    let ratio = cur / fmax(1.0f, mean)
+    let ratio = cur / fmax(0.001f, fabs(mean))
 
     var sev = "ok"
     var verdict = ""
@@ -439,7 +523,6 @@ pub fn queryWindowBins(s: &MetricSeries, win: &str, nowNs: u64, numBins: int): [
     let bins = if numBins < 4 { 4 } else if numBins > 96 { 96 } else { numBins }
     let durNs = windowDurationNs(win)
     let startNs = if nowNs > durNs { nowNs - durNs } else { u64(0) }
-    let binWidth = fmax(1.0f, float(int(durNs / u64(1_000_000))) / float(bins))
 
     // Pick best matching tier for window
     let use10s = (win == "15m" || win == "1h") && len(s.b10s) >= 8
@@ -450,11 +533,12 @@ pub fn queryWindowBins(s: &MetricSeries, win: &str, nowNs: u64, numBins: int): [
     var maxs = array(bins, 0.0f)
     var cnts = array(bins, 0)
 
+    let durSec = if durNs >= u64(1_000_000_000) { durNs / u64(1_000_000_000) } else { u64(1) }
     for i in 0..len(src) {
         let b = src[i]
         if b.tsNs < startNs || b.tsNs > nowNs { continue }
-        let offMs = float(int((b.tsNs - startNs) / u64(1_000_000)))
-        var bi = int(offMs / binWidth)
+        let offSec = (b.tsNs - startNs) / u64(1_000_000_000)
+        var bi = int((offSec *% u64(bins)) / durSec)
         if bi < 0 { bi = 0 }
         if bi >= bins { bi = bins - 1 }
         sums[bi] = sums[bi] + b.avgVal
@@ -496,14 +580,14 @@ pub fn (st: &TsdbStore) renderChartBlock(
     let ax = windowAxisLabels(win)
 
     var out = "```chart\n"
-    out += "title: " + title + " (" + win + ")\n"
-    out += "unit: " + s.unit + "\n"
-    out += "verdict: " + ev.verdict + "\n"
+    out += "title: " + sanitizeTsToken(title) + " (" + sanitizeTsToken(win) + ")\n"
+    out += "unit: " + sanitizeTsToken(&s.unit) + "\n"
+    out += "verdict: " + sanitizeTsToken(&ev.verdict) + "\n"
     out += "severity: " + ev.severity + "\n"
-    out += "baseline_lo: " + int(ev.normalLo + 0.5f).toStr() + "\n"
-    out += "baseline_hi: " + int(ev.normalHi + 0.5f).toStr() + "\n"
+    out += "baseline_lo: " + fmtChartNum(ev.normalLo) + "\n"
+    out += "baseline_hi: " + fmtChartNum(ev.normalHi) + "\n"
     if s.slaThreshold > 0.0f {
-        out += "sla: " + int(s.slaThreshold + 0.5f).toStr() + "\n"
+        out += "sla: " + fmtChartNum(s.slaThreshold) + "\n"
     }
     out += "x_start: " + ax[0] + "\n"
     out += "x_mid: " + ax[1] + "\n"
@@ -511,21 +595,21 @@ pub fn (st: &TsdbStore) renderChartBlock(
 
     let durNs = windowDurationNs(win)
     let startNs = if nowNs > durNs { nowNs - durNs } else { u64(0) }
-    let durMs = fmax(1.0f, float(int(durNs / u64(1_000_000))))
+    let durSec = if durNs >= u64(1_000_000_000) { durNs / u64(1_000_000_000) } else { u64(1) }
     for e in &st.events {
         if len(e.service) > 0 && e.service != s.service { continue }
         if e.tsNs < startNs || e.tsNs > nowNs { continue }
-        let offMs = float(int((e.tsNs - startNs) / u64(1_000_000)))
-        var bIdx = int((offMs / durMs) * float(len(pts)))
+        let offSec = (e.tsNs - startNs) / u64(1_000_000_000)
+        var bIdx = int((offSec *% u64(len(pts))) / durSec)
         if bIdx < 0 { bIdx = 0 }
         if bIdx >= len(pts) { bIdx = len(pts) - 1 }
-        out += "event: " + bIdx.toStr() + "|" + e.label + "\n"
+        out += "event: " + bIdx.toStr() + "|" + sanitizeTsToken(&e.label) + "\n"
     }
 
     out += "values: "
     for i in 0..len(pts) {
         if i > 0 { out += "," }
-        out += int(pts[i] + 0.5f).toStr()
+        out += fmtChartNum(pts[i])
     }
     out += "\n```\n"
     return out
@@ -543,11 +627,11 @@ pub fn (st: &TsdbStore) renderSparkRow(
     var valsStr = ""
     for i in 0..len(pts) {
         if i > 0 { valsStr += "," }
-        valsStr += int(pts[i] + 0.5f).toStr()
+        valsStr += fmtChartNum(pts[i])
     }
-    return displayLabel + "|" + fmtCompactVal(ev.currentVal, &s.unit) + "|" +
-           int(ev.normalLo + 0.5f).toStr() + "|" + int(ev.normalHi + 0.5f).toStr() + "|" +
-           ev.verdict + "|" + ev.severity + "|" + valsStr
+    return sanitizeTsToken(displayLabel) + "|" + fmtCompactVal(ev.currentVal, &s.unit) + "|" +
+           fmtChartNum(ev.normalLo) + "|" + fmtChartNum(ev.normalHi) + "|" +
+           sanitizeTsToken(&ev.verdict) + "|" + ev.severity + "|" + valsStr
 }
 
 // ---- Encrypted Per-Tenant .lwts Persistence (zstd + AES-256-GCM)
@@ -564,27 +648,32 @@ fn readU32LE(b: &[byte], off: int): u32 {
 }
 
 fn serializeTsdbText(st: &TsdbStore): str {
-    var out = "LWTS-TEXT-V1\n"
+    // Store decimal-exact floats + stdDev (instead of raw m2) to prevent integer overflow on large variance!
+    var out = "LWTS-TEXT-V2\n"
     for s in &st.series {
-        out += "S|" + s.service + "|" + s.metric + "|" + s.unit + "|" + int(s.slaThreshold + 0.5f).toStr() + "\n"
+        out += "S|" + sanitizeTsToken(&s.service) + "|" + sanitizeTsToken(&s.metric) + "|" +
+               sanitizeTsToken(&s.unit) + "|" + fmtChartNum(s.slaThreshold) + "\n"
         for h in 0..24 {
             let hb = s.hourly[h]
             if hb.count > u32(0) {
-                out += "H|" + h.toStr() + "|" + hb.count.toStr() + "|" + int(hb.mean * 100.0f).toStr() + "|" + int(hb.m2 * 100.0f).toStr() + "\n"
+                let denom = fmax(1.0f, float(int(hb.count) - 1))
+                let stdVal = sqrtApprox(fmax(0.0f, hb.m2 / denom))
+                out += "H|" + h.toStr() + "|" + hb.count.toStr() + "|" + fmtChartNum(hb.mean) + "|" + fmtChartNum(stdVal) + "\n"
             }
         }
         for b in &s.b10s {
-            out += "B0|" + b.tsNs.toStr() + "|" + int(b.avgVal * 100.0f).toStr() + "|" + int(b.maxVal * 100.0f).toStr() + "|" + b.count.toStr() + "\n"
+            out += "B0|" + b.tsNs.toStr() + "|" + fmtChartNum(b.avgVal) + "|" + fmtChartNum(b.maxVal) + "|" + b.count.toStr() + "\n"
         }
         for b in &s.b1m {
-            out += "B1|" + b.tsNs.toStr() + "|" + int(b.avgVal * 100.0f).toStr() + "|" + int(b.maxVal * 100.0f).toStr() + "|" + b.count.toStr() + "\n"
+            out += "B1|" + b.tsNs.toStr() + "|" + fmtChartNum(b.avgVal) + "|" + fmtChartNum(b.maxVal) + "|" + b.count.toStr() + "\n"
         }
         for b in &s.b15m {
-            out += "B2|" + b.tsNs.toStr() + "|" + int(b.avgVal * 100.0f).toStr() + "|" + int(b.maxVal * 100.0f).toStr() + "|" + b.count.toStr() + "\n"
+            out += "B2|" + b.tsNs.toStr() + "|" + fmtChartNum(b.avgVal) + "|" + fmtChartNum(b.maxVal) + "|" + b.count.toStr() + "\n"
         }
     }
     for e in &st.events {
-        out += "E|" + e.tsNs.toStr() + "|" + e.service + "|" + e.label + "|" + e.kind + "\n"
+        out += "E|" + e.tsNs.toStr() + "|" + sanitizeTsToken(&e.service) + "|" +
+               sanitizeTsToken(&e.label) + "|" + sanitizeTsToken(&e.kind) + "\n"
     }
     return out
 }
@@ -622,7 +711,13 @@ pub fn (st: &TsdbStore) saveEncryptedFile(path: &str): Result[int, str] {
 
     let dir = fs.dirName(path)
     if len(dir) > 0 && dir != "." { let _mk = fs.mkdirAll(&dir) }
-    match io.write(path, &strFromBytes(&out)) {
+    // Crash-safe atomic write via .tmp + rename!
+    let tmpPath = path + ".tmp"
+    match io.write(&tmpPath, &strFromBytes(&out)) {
+        Ok(_) {}
+        Err(e) { return Err(e.toStr()) }
+    }
+    match fs.rename(&tmpPath, path) {
         Ok(_) { return Ok(len(out)) }
         Err(e) { return Err(e.toStr()) }
     }
@@ -655,6 +750,7 @@ pub fn loadEncryptedFile(path: &str, tenantTag: &str, encKey32: &[byte]): Result
 
     var st = newTsdbStore(tenantTag, fs.dirName(path), encKey32)
     let lines = strings.split(&txt, "\n")
+    let isV2 = len(lines) > 0 && lines[0] == "LWTS-TEXT-V2"
     var curIdx = -1
     for i in 1..len(lines) {
         let ln = lines[i]
@@ -663,22 +759,29 @@ pub fn loadEncryptedFile(path: &str, tenantTag: &str, encKey32: &[byte]): Result
         if len(fs2) < 5 { continue }
         let tag = &fs2[0]
         if tag == "S" {
-            let sla = float(strings.parseIntOpt(&fs2[4]).unwrapOr(0))
+            let sla = if isV2 { parseFloatSimple(&fs2[4]) } else { float(strings.parseIntOpt(&fs2[4]).unwrapOr(0)) }
             curIdx = st.ensureSeries(&fs2[1], &fs2[2], &fs2[3], sla)
         } else if tag == "H" && curIdx >= 0 {
             let h = strings.parseIntOpt(&fs2[1]).unwrapOr(0)
             if h >= 0 && h < 24 {
-                st.series[curIdx].hourly[h] = HourBaseline{
-                    count: u32(strings.parseIntOpt(&fs2[2]).unwrapOr(0)),
-                    mean: float(strings.parseIntOpt(&fs2[3]).unwrapOr(0)) / 100.0f,
-                    m2: float(strings.parseIntOpt(&fs2[4]).unwrapOr(0)) / 100.0f
+                let cnt = u32(strings.parseIntOpt(&fs2[2]).unwrapOr(0))
+                let meanV = if isV2 { parseFloatSimple(&fs2[3]) } else { float(strings.parseIntOpt(&fs2[3]).unwrapOr(0)) / 100.0f }
+                var m2V: float = 0.0f
+                if isV2 {
+                    let sd = parseFloatSimple(&fs2[4])
+                    m2V = sd * sd * fmax(1.0f, float(int(cnt) - 1))
+                } else {
+                    m2V = float(strings.parseIntOpt(&fs2[4]).unwrapOr(0)) / 100.0f
                 }
+                st.series[curIdx].hourly[h] = HourBaseline{count: cnt, mean: meanV, m2: m2V}
             }
         } else if (tag == "B0" || tag == "B1" || tag == "B2") && curIdx >= 0 {
+            let avgV = if isV2 { parseFloatSimple(&fs2[2]) } else { float(strings.parseIntOpt(&fs2[2]).unwrapOr(0)) / 100.0f }
+            let maxV = if isV2 { parseFloatSimple(&fs2[3]) } else { float(strings.parseIntOpt(&fs2[3]).unwrapOr(0)) / 100.0f }
             let b = TsBucket{
                 tsNs: parseU64Str(&fs2[1]),
-                avgVal: float(strings.parseIntOpt(&fs2[2]).unwrapOr(0)) / 100.0f,
-                maxVal: float(strings.parseIntOpt(&fs2[3]).unwrapOr(0)) / 100.0f,
+                avgVal: avgV,
+                maxVal: maxV,
                 count: u32(strings.parseIntOpt(&fs2[4]).unwrapOr(1))
             }
             if tag == "B0" { pushCappedBucket(mut &st.series[curIdx].b10s, MAX_10S_BUCKETS, b) }

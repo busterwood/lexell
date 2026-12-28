@@ -18,9 +18,12 @@ unmodified Linux processes and real disk persistence:
      encrypted log & time-series reload across daemon restarts!
 """
 
+import hashlib
+import hmac
 import http.server
 import json
 import os
+import secrets
 import signal
 import socket
 import struct
@@ -84,12 +87,32 @@ def http_call(port: int, method: str, path: str, body: str = "", headers: dict |
         return e.code, e.read().decode("utf-8", errors="replace")
 
 
-def start_daemon(lw_bin: str, port: int, data_dir: str, otlp_sock: str) -> subprocess.Popen:
+def sign_watch(secret_hex: str, scope: str, org: str, team: str, team_id: int, method: str, path: str) -> str:
+    msg = f"LEXWATCH-AUTH-V1:{scope}:{org}:{team}:{team_id}:{method}:{path}".encode("utf-8")
+    return hmac.new(secret_hex.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+
+
+def internal_hdrs(secret_hex: str, method: str, path: str) -> dict:
+    return {"X-LexWatch-Auth": sign_watch(secret_hex, "internal", "*", "*", 0, method, path)}
+
+
+def team_hdrs(secret_hex: str, org: str, team: str, team_id: int, method: str, path: str) -> dict:
+    return {
+        "X-LexWatch-Scope": "team",
+        "X-LexWatch-Org": org,
+        "X-LexWatch-Team": team,
+        "X-LexWatch-TeamId": str(team_id),
+        "X-LexWatch-Auth": sign_watch(secret_hex, "team", org, team, team_id, method, path),
+    }
+
+
+def start_daemon(lw_bin: str, port: int, data_dir: str, otlp_sock: str, auth_file: str) -> subprocess.Popen:
     proc = subprocess.Popen(
         [
             lw_bin,
             "--serve", f"127.0.0.1:{port}",
             "--data-dir", data_dir,
+            "--auth-secret-file", auth_file,
             "--no-kernel",
             "--otlp-sock", otlp_sock,
             "--node=0",
@@ -120,6 +143,11 @@ def main():
     with tempfile.TemporaryDirectory(prefix="lexwatch_live_e2e_") as td:
         data_dir = os.path.join(td, "var_lexwatch")
         otlp_sock = os.path.join(td, "otlp.sock")
+        auth_secret = secrets.token_hex(32)
+        auth_file = os.path.join(td, ".auth.secret")
+        with open(auth_file, "w") as f:
+            f.write(auth_secret + "\n")
+        os.chmod(auth_file, 0o600)
 
         # 1. Build real lexwatch production binary & real crashing C ELF64 binary (-O2 -fomit-frame-pointer)
         lw_bin = os.path.join(td, "lexwatch")
@@ -135,26 +163,49 @@ def main():
             check=True,
         )
 
-        # 2. Start real production lexwatch daemon
+        # 2. Start real production lexwatch daemon with HMAC-SHA256 auth secret
         port = find_free_port()
-        proc = start_daemon(lw_bin, port, data_dir, otlp_sock)
+        proc = start_daemon(lw_bin, port, data_dir, otlp_sock, auth_file)
         try:
-            # 3. Register 2 separate orgs + real service with real compiled ELF64 binary (.eh_frame auto-parsed!)
-            st, _ = http_call(port, "POST", "/internal/register/tenant?org=acme&teamId=1&team=payments&maxChunks=16")
+            # 2B. Verify C1 security gates: unsigned/forged /internal/* -> 403, GET /internal/* -> 405, bad elf -> 400!
+            st_unauth_int, _ = http_call(port, "POST", "/internal/checkpoint")
+            if st_unauth_int != 403:
+                fail(f"unsigned POST /internal/checkpoint MUST return 403, got {st_unauth_int}")
+            st_get_int, _ = http_call(port, "GET", "/internal/checkpoint")
+            if st_get_int != 405:
+                fail(f"GET /internal/checkpoint MUST return 405, got {st_get_int}")
+            st_forged_hdr, _ = http_call(port, "GET", "/watch/triage/acme/payments/live-pay", headers={
+                "X-LexWatch-Scope": "operator", "X-LexWatch-Auth": "0" * 64
+            })
+            if st_forged_hdr != 403:
+                fail(f"forged X-LexWatch-Auth MUST return 403, got {st_forged_hdr}")
+            st_hz, hz_js = http_call(port, "GET", "/healthz")
+            st_mt, mt_txt = http_call(port, "GET", "/metrics")
+            if st_hz != 200 or '"healthy"' not in hz_js or st_mt != 200 or "lexwatch_vaults_total" not in mt_txt:
+                fail(f"/healthz or /metrics failed: {st_hz} {hz_js} / {st_mt}")
+
+            # 3. Register 2 separate orgs (with real UID range for SO_PEERCRED OTLP + Enclave share quotas)
+            my_uid = os.getuid()
+            p_t1 = f"/internal/register/tenant?org=acme&teamId=1&team=payments&maxChunks=16&uidBase={my_uid}&share=600&urgentPct=25&maxQos=1&maxMemPages=65536&maxReplicas=8"
+            st, _ = http_call(port, "POST", p_t1, headers=internal_hdrs(auth_secret, "POST", p_t1))
             if st != 200:
                 fail(f"register acme/payments failed: {st}")
-            st, _ = http_call(port, "POST", "/internal/register/tenant?org=globex&teamId=2&team=trading&maxChunks=16")
+            p_t2 = f"/internal/register/tenant?org=globex&teamId=2&team=trading&maxChunks=16&uidBase={my_uid + 5000}&share=400&urgentPct=20&maxQos=1"
+            st, _ = http_call(port, "POST", p_t2, headers=internal_hdrs(auth_secret, "POST", p_t2))
             if st != 200:
                 fail(f"register globex/trading failed: {st}")
 
+            p_bad_elf = "/internal/register/service?serviceId=101&org=acme&teamId=1&team=payments&svc=live-pay&elf=/tmp/../etc/passwd"
+            st_be, _ = http_call(port, "POST", p_bad_elf, headers=internal_hdrs(auth_secret, "POST", p_bad_elf))
+            if st_be != 400:
+                fail(f"traversal elf path MUST return 400, got {st_be}")
+
             elf_q = urllib.parse.quote(crash_bin, safe="")
-            st, reg_js = http_call(
-                port, "POST",
-                f"/internal/register/service?serviceId=101&org=acme&teamId=1&team=payments&svc=live-pay&elf={elf_q}",
-            )
-            if st != 200 or json.loads(reg_js).get("ehFrameFdes", 0) < 2:
-                fail(f"live .eh_frame parse on service registration failed: {st} {reg_js}")
-            print(f"[1/6] Real production daemon registered acme/payments/live-pay ({reg_js.strip()})")
+            p_svc = f"/internal/register/service?serviceId=101&org=acme&teamId=1&team=payments&svc=live-pay&qos=1&coupling=1&share=600&usedShare=56&urgentPct=25&urgentUsed=23&memUsedMb=184&memQuotaMb=256&elf={elf_q}"
+            st, reg_js = http_call(port, "POST", p_svc, headers=internal_hdrs(auth_secret, "POST", p_svc))
+            if st != 200 or json.loads(reg_js).get("ehFrameFdes", 0) < 2 or json.loads(reg_js).get("enclave") != "LatencySla":
+                fail(f"live .eh_frame + enclave parse on service registration failed: {st} {reg_js}")
+            print(f"[1/6] Real production daemon registered acme/payments/live-pay with HMAC auth ({reg_js.strip()})")
 
             # 4. Run real local HTTP server + real load probe + real crashing C binary + real AF_UNIX OTLP!
             app_port = find_free_port()
@@ -177,10 +228,8 @@ def main():
                         r.read()
                     rtt_us = max(100, int((time.perf_counter() - t0) * 1_000_000))
                     ev = "&event=live+deploy" if i == 8 else ""
-                    st, _ = http_call(
-                        port, "POST",
-                        f"/internal/ingest/metric?org=acme&team=payments&svc=live-pay&metric=p99_us&unit=us&sla=5000&val={rtt_us}{ev}",
-                    )
+                    pm = f"/internal/ingest/metric?org=acme&team=payments&svc=live-pay&serviceId=101&metric=p99_us&unit=us&sla=5000&val={rtt_us}{ev}"
+                    st, _ = http_call(port, "POST", pm, headers=internal_hdrs(auth_secret, "POST", pm))
                     if st != 200:
                         fail(f"metric ingest failed: {st}")
             finally:
@@ -191,31 +240,22 @@ def main():
             exit_sig = -cr.returncode if cr.returncode < 0 else cr.returncode
             if exit_sig != signal.SIGABRT:
                 fail(f"expected real SIGABRT (6) from live_crash, got {cr.returncode}")
-            st, _ = http_call(
-                port, "POST",
-                "/internal/ingest/log?org=acme&team=payments&svc=live-pay&serviceId=101&stream=stdout",
-                body=cr.stdout,
-            )
+            plog = "/internal/ingest/log?org=acme&team=payments&svc=live-pay&serviceId=101&stream=stdout"
+            st, _ = http_call(port, "POST", plog, body=cr.stdout, headers=internal_hdrs(auth_secret, "POST", plog))
             if st != 200:
                 fail(f"log ingest failed: {st}")
-            st, crash_js = http_call(
-                port, "POST",
-                f"/internal/ingest/crash?org=acme&team=payments&svc=live-pay&serviceId=101&sig={exit_sig}",
-                body=cr.stderr,
-            )
+            pcr = f"/internal/ingest/crash?org=acme&team=payments&svc=live-pay&serviceId=101&sig={exit_sig}"
+            st, crash_js = http_call(port, "POST", pcr, body=cr.stderr, headers=internal_hdrs(auth_secret, "POST", pcr))
             if st != 200 or '"capturedFull":true' not in crash_js:
                 fail(f"crash ingest failed: {st} {crash_js}")
 
             # Also ingest a secret log line into globex/trading to prove strict cross-org isolation
-            st, _ = http_call(
-                port, "POST",
-                "/internal/ingest/log?org=globex&team=trading&svc=desk&serviceId=201&stream=stdout",
-                body="INFO desk=zurich secret=GLOBEX-LIVE-SECRET-9901\n",
-            )
+            pglog = "/internal/ingest/log?org=globex&team=trading&svc=desk&serviceId=201&stream=stdout"
+            st, _ = http_call(port, "POST", pglog, body="INFO desk=zurich secret=GLOBEX-LIVE-SECRET-9901\n", headers=internal_hdrs(auth_secret, "POST", pglog))
             if st != 200:
                 fail(f"globex log ingest failed: {st}")
 
-            # Send real OTLP JSON metric over the live AF_UNIX socket!
+            # Send real OTLP JSON metric over the live AF_UNIX socket (routed by SO_PEERCRED UID -> acme/payments!)
             time.sleep(0.1)
             otlp_body = json.dumps({
                 "resourceMetrics": [{
@@ -228,39 +268,47 @@ def main():
                 us.connect(otlp_sock)
                 us.sendall(otlp_body.encode("utf-8"))
             time.sleep(0.15)
-            print(f"[2/6] Captured real HTTP traffic (11 live RTTs), real SIGABRT ELF crash, and real AF_UNIX OTLP metric")
+            print(f"[2/6] Captured real HTTP traffic (11 live RTTs), real SIGABRT ELF crash, and real SO_PEERCRED AF_UNIX OTLP metric")
 
-            # 5. Verify fail-closed principal-header RBAC + live triage + dynamic sidebar JSON!
+            # 5. Verify fail-closed HMAC RBAC + Enclave QoS & Share table + live triage + dynamic sidebar JSON!
             st_noauth, _ = http_call(port, "GET", "/watch/triage/acme/payments/live-pay")
             if st_noauth != 403:
                 fail(f"unauthenticated request MUST return 403, got {st_noauth}")
 
-            acme_hdrs = {
-                "X-LexWatch-Scope": "team",
-                "X-LexWatch-Org": "acme",
-                "X-LexWatch-Team": "payments",
-                "X-LexWatch-TeamId": "1",
-            }
-            st_xorg, _ = http_call(port, "GET", "/watch/triage/globex/trading/desk", headers=acme_hdrs)
+            p_xorg = "/watch/triage/globex/trading/desk"
+            st_xorg, _ = http_call(port, "GET", p_xorg, headers=team_hdrs(auth_secret, "acme", "payments", 1, "GET", p_xorg))
             if st_xorg != 403:
                 fail(f"cross-org request MUST return 403, got {st_xorg}")
 
-            st_own, doc = http_call(port, "GET", "/watch/triage/acme/payments/live-pay?view=overview&window=1h&q=LIVE-ORD-771234", headers=acme_hdrs)
-            if st_own != 200 or "live-pay" not in doc or "LIVE-ORD-771234" not in doc or "```chart" not in doc or "```sparkstrip" not in doc:
-                fail(f"live acme/payments triage missing real data:\n{doc[:600]}")
+            p_own = "/watch/triage/acme/payments/live-pay?view=overview&window=1h&q=LIVE-ORD-771234"
+            st_own, doc = http_call(port, "GET", p_own, headers=team_hdrs(auth_secret, "acme", "payments", 1, "GET", p_own))
+            if (st_own != 200 or "live-pay" not in doc or "LIVE-ORD-771234" not in doc or
+                "```chart" not in doc or "```sparkstrip" not in doc or
+                "Enclave QoS & Share Allocation" not in doc or "LatencySla" not in doc or "NEAR CEILING" not in doc):
+                fail(f"live acme/payments triage missing real data or enclave shares:\n{doc[:1200]}")
             if "GLOBEX-LIVE-SECRET-9901" in doc:
                 fail("SECURITY VIOLATION: globex data leaked into acme triage!")
 
-            st_sb, sb_js = http_call(port, "GET", "/watch/sidebar/acme/payments", headers=acme_hdrs)
+            p_sb = "/watch/sidebar/acme/payments"
+            st_sb, sb_js = http_call(port, "GET", p_sb, headers=team_hdrs(auth_secret, "acme", "payments", 1, "GET", p_sb))
             sb = json.loads(sb_js)
             if st_sb != 200 or not sb.get("encrypted") or len(sb.get("edges", [])) < 1 or len(sb.get("crashes", [])) < 1:
                 fail(f"dynamic sidebar JSON incomplete: {st_sb} {sb_js}")
-            print(f"[3/6] Fail-closed RBAC (403 no-auth & cross-org) + live GPU triage & dynamic sidebar verified")
 
-            # 6. Checkpoint encrypted .lwchunk v2 + .lwts to disk & verify 0 plaintext leaks!
-            st_cp, cp_js = http_call(port, "POST", "/internal/checkpoint")
-            if st_cp != 200:
-                fail(f"checkpoint failed: {st_cp} {cp_js}")
+            # Verify tenant revocation immediately blocks team access (H6)!
+            p_rev = "/internal/revoke/tenant?org=globex&team=trading"
+            st_rev, _ = http_call(port, "POST", p_rev, headers=internal_hdrs(auth_secret, "POST", p_rev))
+            p_g_own = "/watch/triage/globex/trading/desk"
+            st_g_rev, _ = http_call(port, "GET", p_g_own, headers=team_hdrs(auth_secret, "globex", "trading", 2, "GET", p_g_own))
+            if st_rev != 200 or st_g_rev != 403:
+                fail(f"revoked tenant MUST return 403, got rev={st_rev} query={st_g_rev}")
+            print(f"[3/6] HMAC-SHA256 RBAC (403 unsigned/forged/cross-org/revoked) + Enclave QoS/Shares + live GPU triage verified")
+
+            # 6. Verify SIGTERM graceful checkpoint (H3) persists encrypted .lwchunk v2 + .lwts with 0 plaintext leaks!
+            proc.terminate()
+            rc_term = proc.wait(timeout=5)
+            if rc_term != 0:
+                fail(f"expected clean exit code 0 on SIGTERM graceful checkpoint, got {rc_term}")
 
             lwchunks, lwts_files = [], []
             for root, _, files in os.walk(data_dir):
@@ -271,39 +319,37 @@ def main():
                     elif fn.endswith(".lwts"):
                         lwts_files.append(p)
             if len(lwchunks) < 2 or len(lwts_files) < 1:
-                fail(f"expected encrypted disk artifacts, got lwchunks={len(lwchunks)} lwts={len(lwts_files)}")
+                fail(f"expected encrypted disk artifacts on SIGTERM, got lwchunks={len(lwchunks)} lwts={len(lwts_files)}")
             for fpath in lwchunks + lwts_files:
                 raw = open(fpath, "rb").read()
                 for secret in (b"LIVE-ORD-771234", b"GLOBEX-LIVE-SECRET-9901", b"null_card_ctx"):
                     if secret in raw:
                         fail(f"SECURITY VIOLATION: plaintext {secret!r} found on disk in {fpath}!")
-            print(f"[4/6] Persisted {len(lwchunks)} encrypted .lwchunk v2 + {len(lwts_files)} encrypted .lwts files (0 plaintext leaks)")
+            print(f"[4/6] SIGTERM graceful checkpoint persisted {len(lwchunks)} encrypted .lwchunk v2 + {len(lwts_files)} encrypted .lwts files (0 plaintext leaks)")
         finally:
-            stop_daemon(proc)
+            if proc.poll() is None:
+                stop_daemon(proc)
 
         # 7. RESTART lexwatch from scratch against the SAME data_dir and prove encrypted persistence reload!
         port2 = find_free_port()
-        proc2 = start_daemon(lw_bin, port2, data_dir, otlp_sock + ".2")
+        proc2 = start_daemon(lw_bin, port2, data_dir, otlp_sock + ".2", auth_file)
         try:
-            acme_hdrs = {
-                "X-LexWatch-Scope": "team",
-                "X-LexWatch-Org": "acme",
-                "X-LexWatch-Team": "payments",
-                "X-LexWatch-TeamId": "1",
-            }
-            st_r1, log_doc = http_call(port2, "GET", "/watch/logs/search?org=acme&team=payments&q=LIVE-ORD-771234", headers=acme_hdrs)
+            p_r1 = "/watch/logs/search?org=acme&team=payments&q=LIVE-ORD-771234"
+            st_r1, log_doc = http_call(port2, "GET", p_r1, headers=team_hdrs(auth_secret, "acme", "payments", 1, "GET", p_r1))
             if st_r1 != 200 or "LIVE-ORD-771234" not in log_doc:
                 fail(f"restarted daemon failed to reload encrypted .lwchunk logs:\n{log_doc[:500]}")
 
-            st_r2, trend_doc = http_call(port2, "GET", "/watch/triage/acme/payments/live-pay?view=trends&window=1h", headers=acme_hdrs)
+            p_r2 = "/watch/triage/acme/payments/live-pay?view=trends&window=1h"
+            st_r2, trend_doc = http_call(port2, "GET", p_r2, headers=team_hdrs(auth_secret, "acme", "payments", 1, "GET", p_r2))
             if st_r2 != 200 or "```chart" not in trend_doc or "live deploy" not in trend_doc:
                 fail(f"restarted daemon failed to reload encrypted .lwts time-series:\n{trend_doc[:500]}")
 
             # Cross-org still blocked after restart!
-            st_r3, _ = http_call(port2, "GET", "/watch/logs/search?org=globex&team=trading&q=GLOBEX-LIVE-SECRET-9901", headers=acme_hdrs)
+            p_r3 = "/watch/logs/search?org=globex&team=trading&q=GLOBEX-LIVE-SECRET-9901"
+            st_r3, _ = http_call(port2, "GET", p_r3, headers=team_hdrs(auth_secret, "acme", "payments", 1, "GET", p_r3))
             if st_r3 != 403:
                 fail(f"cross-org log search MUST return 403 after restart, got {st_r3}")
-            print("[5/6] Restarted lexwatch from scratch: reloaded encrypted .lwchunk logs + .lwts TSDB + RBAC intact!")
+            print("[5/6] Restarted lexwatch from scratch: reloaded encrypted .lwchunk logs + .lwts TSDB + HMAC RBAC intact!")
         finally:
             stop_daemon(proc2)
 

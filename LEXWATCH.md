@@ -53,7 +53,7 @@ flowchart LR
 ```
 
 - **Ring-0 producers** (`kernel/telemetry.lxl`, `kernel/netwatch.lxl`, `kernel/cold.lxl`) never allocate heap memory, never acquire blocking locks (`0` `LOCK` or memory-operand `XCHG` instructions verified on every test run via `objdump`), never format strings, never parse DWARF, and never stall on a full ring.
-- **User-space `BatchBg` collector daemon** (`user/lexwatch.lxl`) drops immediately to `QOS_BATCH_BG = 3` via `SYS_LEXELL_SET_ENCLAVE`, runs a lock-free single-owner actor loop over `MultiTenantWatchHub` backed by encrypted `/mnt/var/lexwatch/<org>/<team>/` vaults (`.lwchunk` v2 logs + `.lwts` multi-resolution TSDB reloaded automatically across restarts), drains `LifecycleControlRing` with strict priority ahead of `TelemetrySampleRing`, listens on `AF_UNIX` for OTLP, emits periodic AES-256-GCM dead-man's-switch heartbeats, and is auto-supervised and PQC-proxied by `LexPlex` (`lexplex.lxl`, `lexplex_runtime.lxl`, `lexplex_services.lxl`, `lexplex_api.lxl`) with continuous supervisor pipe streaming and live `.eh_frame` registration on service spawn.
+- **User-space `BatchBg` collector daemon** (`user/lexwatch.lxl`) drops immediately to `QOS_BATCH_BG = 3` via `SYS_LEXELL_SET_ENCLAVE`, runs a lock-free single-owner actor loop over `MultiTenantWatchHub` backed by encrypted `/mnt/var/lexwatch/<org>/<team>/` vaults (`.lwchunk` v2 logs with per-tenant keyed trigram Bloom seeds + full header/Bloom AAD, and atomic `.lwts` multi-resolution TSDB reloaded automatically across restarts), authenticates every `/internal/*`, `/watch/*`, and federated peer request with HMAC-SHA256 (`X-LexWatch-Auth` via `0600` `--auth-secret-file`), routes `AF_UNIX` OTLP strictly by kernel `SO_PEERCRED` UID, exposes `/healthz` and `/metrics`, checkpoints gracefully on `SIGTERM`/`SIGINT`, drains `LifecycleControlRing` with strict priority ahead of `TelemetrySampleRing`, emits domain-separated AES-256-GCM dead-man's-switch heartbeats off-actor, and is auto-supervised and PQC-proxied by `LexPlex` (`lexplex.lxl`, `lexplex_runtime.lxl`, `lexplex_services.lxl`, `lexplex_api.lxl`) with continuous supervisor pipe streaming, live Enclave QoS/share sync, and `.eh_frame` registration on service spawn.
 
 ---
 
@@ -77,7 +77,9 @@ LexWatch operates both **standalone on `LexKernel`** (for single-node or bare-me
 |---|---|---|
 | **Signed Org & Team Identity** | Hybrid-PQC `TeamGrant` (`Ed25519 + ML-DSA-87`) signs `orgName` and optional `orgAdmin` into `canonicalTeamGrantPayload` (100% backward-compatible with grants omitting them) | Tampering with `orgName`, `orgAdmin`, or using a revoked/expired grant fails cryptographic verification (`principalFromTeamGrant` returns `None`) |
 | **Fail-Closed Hierarchical RBAC** | `SCOPE_TEAM` (own `org/team` only) · `SCOPE_ORG_ADMIN` (own `org/*` only) · `SCOPE_OPERATOR` (Central IT cluster-wide) | Cross-org, cross-team, same-team-name-in-other-org (`acme/payments` vs `globex/payments`), and path-traversal probes return **`403 Forbidden` before vault lookup** (zero existence leak) |
-| **Physical & Cryptographic Storage Separation** | Dedicated `<baseDir>/<org>/<team>/p_*/chunk_*.lwchunk` v2 files encrypted at rest with **AES-256-GCM** using a unique 32-byte key per `(org, team)` derived via `SHAKE256("LEXWATCH-TENANT-LOGKEY-V1:" \|\| masterKey \|\| org \|\| "/" \|\| team)` | Wrong-org key, wrong-team key, cross-tenant file transplant (AAD `lwchunk-v2:<chunkId>:<org>/<team>`), and plaintext v1 downgrade all fail GCM authentication; **0 plaintext secrets on disk** |
+| **Physical & Cryptographic Storage Separation** | Dedicated `<baseDir>/<org>/<team>/p_*/chunk_*.lwchunk` v2 files encrypted at rest with **AES-256-GCM** using a unique 32-byte key per `(org, team)` derived via `SHAKE256("LEXWATCH-TENANT-LOGKEY-V1:" \|\| masterKey \|\| org \|\| "/" \|\| team)`, keyed per-tenant trigram Bloom seeds (`SHA256("lwbloom-v2:" \|\| encKey32)`), full 52B header + 2 KiB Bloom bound into GCM AAD, and atomic `.tmp` + `rename` writes | Wrong-org key, wrong-team key, offline Bloom dictionary probing, header/Bloom tampering, cross-tenant file transplant, and plaintext v1 downgrade all fail authentication; **0 plaintext secrets on disk** |
+| **Authenticated Control Plane & OTLP Isolation** | Shared `0600` HMAC-SHA256 secret (`X-LexWatch-Auth`) bound to `(scope, org, team, teamId, method, path)` on all `/internal/*`, `/watch/*`, and federated peer calls; kernel `SO_PEERCRED` UID → tenant `[uidBase..uidBase+999]` OTLP routing; instant `/internal/revoke/tenant` enforcement | Localhost processes cannot spoof `X-LexWatch-Scope` headers, forge `/internal/*` control calls, inject OTLP metrics into another tenant's vault, or continue querying after grant revocation |
+| **Enclave QoS & Share Visibility** | `LexPlex` pushes each team's `share`, `urgentPct`, `maxQos`, `maxMemPages` and each service's enclave class (`CriticalSys` / `LatencySla` / `Interactive` / `BatchBg`) & coupling (`PackCache` / `SpreadBw` / `IsolateReactor` / `Auto`) to `LexWatch` | Operators immediately see whether every workload is interactive vs. batch, its assigned share weight & %, live consumed share %, urgent disk/net budget usage, memory quota, and `WITHIN SHARE` / `BORROWING` / `NEAR CEILING` / `THROTTLED` status |
 | **Noisy-Neighbor Quota Isolation** | Per-tenant `maxChunks` retention quota in `ColumnarLogStore` (`evictOldestIfOverQuota`) | Flooding `acme/checkout` evicts and unlinks **only** `acme/checkout`'s oldest chunks; `acme/payments` and `globex/trading` retain 100% of records |
 | **Ring-0 `serviceId` Routing** | `MultiTenantWatchHub.ingestRingEvent` routes every Ring-0 record strictly by `serviceId` to its owning `TenantVault` (unowned kernel events route to operator-only `_system/kernel`) | Zero cross-tenant bleed across interleaved Ring-0 crashes, flows, WLM samples, logs, and SLO alerts |
 
@@ -106,7 +108,13 @@ Persistent top chrome with Tenant Scope Switcher (`acme / payments`, `acme (Org)
 
 ![LexWatch Live Triage Overview rendered in LexView WebGL2](lexell/docs/lexwatch/img/01-triage-overview.png)
 
-### 2. Historical Trends, Shaded Normal Baseline Bands & Event Correlation
+### 2. Enclave QoS Classes, Assigned Shares & Live Consumption
+
+Dedicated **Enclaves** view surfacing every service's LexKernel enclave type (`LatencySla`, `Interactive`, `BatchBg`, `CriticalSys`), cache/reactor coupling (`PackCache`, `SpreadBw`, `IsolateReactor`, `Auto`), **assigned share weight & percentage vs. live consumed share**, urgent NVMe/LexNet SLA budget usage, memory quota, and live scheduler status (`WITHIN SHARE`, `NEAR CEILING`, `THROTTLED`) alongside queue-correlated `WLM` delays:
+
+![LexWatch Enclave QoS and Assigned vs Live Consumed Share Allocation in LexView WebGL2](lexell/docs/lexwatch/img/08-enclave-qos-shares.png)
+
+### 3. Historical Trends, Shaded Normal Baseline Bands & Event Correlation
 
 Dedicated **Trends & Baselines** view rendered natively in WebGL2 quads: multi-signal GPU sparklines against normal envelopes, `checkout` p99 spiking sharply out of its shaded green normal band and across the dashed `SLA 5000us` threshold immediately after `deploy v42` (followed by `new crash #a84f` and `VIP flip`), contrasted directly with `postgres` staying `NORMAL` inside its seasonal baseline:
 
@@ -188,7 +196,7 @@ python3 lexell/kernel-poc/tools/demo_lexwatch.py --port 8099
 # Try clicking services in the topology rail, switching views, typing
 # "10.198.42.207" or "ORD-77319044821" in the Bloom search bar, or clicking "Capture FFDC".
 
-# 3. Re-capture all 7 real WebGL2 screenshots headlessly via Chromium
+# 3. Re-capture all 8 real WebGL2 screenshots headlessly via Chromium
 python3 lexell/kernel-poc/tools/demo_lexwatch.py --screenshots lexell/docs/lexwatch/img
 ```
 

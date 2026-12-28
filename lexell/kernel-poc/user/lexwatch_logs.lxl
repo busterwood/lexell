@@ -134,20 +134,20 @@ fn isCompoundChar(c: byte): bool {
     return isWordChar(c) || c == byte('-') || c == byte('.') || c == byte(':')
 }
 
-pub fn bloomAddToken(bloom: mut &[]byte, tok: &str) {
+pub fn bloomAddTokenSeeded(bloom: mut &[]byte, tok: &str, s1: u64, s2: u64) {
     if len(tok) == 0 { return }
-    let h1 = zstd.xxh64Seed(tok, u64(0x9e37_79b1))
-    let h2 = zstd.xxh64Seed(tok, u64(0x85eb_ca77)) | u64(1)
+    let h1 = zstd.xxh64Seed(tok, s1)
+    let h2 = zstd.xxh64Seed(tok, s2) | u64(1)
     for k in 0..BLOOM_K {
         let bit = int((h1 +% (u64(k) *% h2)) & u64(BLOOM_BITS - 1))
         bloom[bit >> 3] = bloom[bit >> 3] | byte(1 << (bit & 7))
     }
 }
 
-pub fn bloomMayContainToken(bloom: &[byte], tok: &str): bool {
+pub fn bloomMayContainTokenSeeded(bloom: &[byte], tok: &str, s1: u64, s2: u64): bool {
     if len(tok) == 0 { return true }
-    let h1 = zstd.xxh64Seed(tok, u64(0x9e37_79b1))
-    let h2 = zstd.xxh64Seed(tok, u64(0x85eb_ca77)) | u64(1)
+    let h1 = zstd.xxh64Seed(tok, s1)
+    let h2 = zstd.xxh64Seed(tok, s2) | u64(1)
     for k in 0..BLOOM_K {
         let bit = int((h1 +% (u64(k) *% h2)) & u64(BLOOM_BITS - 1))
         if (bloom[bit >> 3] & byte(1 << (bit & 7))) == byte(0) {
@@ -157,15 +157,35 @@ pub fn bloomMayContainToken(bloom: &[byte], tok: &str): bool {
     return true
 }
 
+fn bloomSeedsForKey(encKey32: &[byte]): []u64 {
+    if len(encKey32) == 32 {
+        var inp: []byte = withCapacity(44)
+        let pfx = "lwbloom-v2:"
+        for b in pfx.bytes() { append(mut &inp, b) }
+        for b in encKey32 { append(mut &inp, b) }
+        let dig = chash.sha256(&inp)
+        return [readU64LE(&dig, 0), readU64LE(&dig, 8)]
+    }
+    return [u64(0x9e37_79b1), u64(0x85eb_ca77)]
+}
+
+pub fn bloomAddToken(bloom: mut &[]byte, tok: &str) {
+    bloomAddTokenSeeded(bloom, tok, u64(0x9e37_79b1), u64(0x85eb_ca77))
+}
+
+pub fn bloomMayContainToken(bloom: &[byte], tok: &str): bool {
+    return bloomMayContainTokenSeeded(bloom, tok, u64(0x9e37_79b1), u64(0x85eb_ca77))
+}
+
 // Index ALL lowercase 3-byte trigrams across the ENTIRE message (no truncation cap!).
-// Mathematically guarantees 0% false negatives for ANY arbitrary substring needle of length >= 3:
-//   - "10.244.7.19" inside "peer=10.244.7.19:8080"
-//   - "ORD-9948123" inside "order:ORD-9948123"
-//   - "4bf92f35" (partial TraceID prefix), "timeout" inside "payment_timeout", needles past byte 128!
-pub fn bloomIndexText(bloom: mut &[]byte, text: &str) {
+// Mathematically guarantees 0% false negatives for ANY arbitrary substring needle of length >= 3.
+// When keyed (encrypted tenant store), uses per-tenant keyed seeds to prevent offline trigram probing!
+pub fn bloomIndexTextKeyed(bloom: mut &[]byte, text: &str, encKey32: &[byte]) {
     let tb = text.bytes()
     let n = len(tb)
     if n < 3 { return }
+    let seeds = bloomSeedsForKey(encKey32)
+    let s1 = seeds[0]; let s2 = seeds[1]
 
     var lower = array(n, byte(0))
     for i in 0..n { lower[i] = toLowerAscii(tb[i]) }
@@ -176,15 +196,22 @@ pub fn bloomIndexText(bloom: mut &[]byte, text: &str) {
         tri[1] = lower[p + 1]
         tri[2] = lower[p + 2]
         let ts = strFromBytes(&tri)
-        bloomAddToken(bloom, &ts)
+        bloomAddTokenSeeded(bloom, &ts, s1, s2)
     }
 }
 
-pub fn bloomMayContainQuery(bloom: &[byte], needle: &str): bool {
+pub fn bloomIndexText(bloom: mut &[]byte, text: &str) {
+    let empty: []byte = []
+    bloomIndexTextKeyed(bloom, text, &empty)
+}
+
+pub fn bloomMayContainQueryKeyed(bloom: &[byte], needle: &str, encKey32: &[byte]): bool {
     let nb = needle.bytes()
     let n = len(nb)
     // Needles shorter than 3 bytes cannot be trigram-pruned: return true (0% false negatives).
     if n < 3 { return true }
+    let seeds = bloomSeedsForKey(encKey32)
+    let s1 = seeds[0]; let s2 = seeds[1]
 
     var lower = array(n, byte(0))
     for i in 0..n { lower[i] = toLowerAscii(nb[i]) }
@@ -195,9 +222,14 @@ pub fn bloomMayContainQuery(bloom: &[byte], needle: &str): bool {
         tri[1] = lower[p + 1]
         tri[2] = lower[p + 2]
         let ts = strFromBytes(&tri)
-        if !bloomMayContainToken(bloom, &ts) { return false }
+        if !bloomMayContainTokenSeeded(bloom, &ts, s1, s2) { return false }
     }
     return true
+}
+
+pub fn bloomMayContainQuery(bloom: &[byte], needle: &str): bool {
+    let empty: []byte = []
+    return bloomMayContainQueryKeyed(bloom, needle, &empty)
 }
 
 // ---- Format & Level Auto-Detection (JSON vs Plain vs Native Binary Frame)
@@ -542,31 +574,42 @@ fn unlinkPath(path: &str) {
     let _u = cUnlink(&z)
 }
 
-fn chunkAad(chunkId: u64, tenantTag: &str): str {
-    return "lwchunk-v2:" + chunkId.toStr() + ":" + tenantTag
+fn buildChunkAad(headerAndBloom: &[byte], tenantTag: &str): []byte {
+    // Authenticate the entire 52-byte header (except payloadBytes at 40..44 which isn't known before seal -> zeroed in AAD)
+    // PLUS the entire 2048-byte Bloom filter PLUS tenantTag so tampering with time bounds, service mask, or Bloom fails GCM!
+    let tb = tenantTag.bytes()
+    var aad: []byte = withCapacity(52 + BLOOM_BYTES + 12 + len(tb))
+    let pfx = "lwchunk-v2:"
+    for b in pfx.bytes() { append(mut &aad, b) }
+    for b in tb { append(mut &aad, b) }
+    append(mut &aad, byte(':'))
+    for i in 0..(52 + BLOOM_BYTES) {
+        if i >= 40 && i < 44 { append(mut &aad, byte(0)) }
+        else { append(mut &aad, headerAndBloom[i]) }
+    }
+    return aad
 }
 
 fn writeChunkFile(path: &str, ch: &SealedChunk, encKey32: &[byte], tenantTag: &str): Result[Unit, str] {
-    // Versioned .lwchunk binary container:
-    //   [0..4]   magic "LWCH"
-    //   [4..6]   version (1 = plaintext zstd, 2 = AES-256-GCM(zstd) with 12B nonce prefix)
-    //   [6..8]   bloomBytes (2048)
-    //   [8..16]  chunkId
-    //   [16..24] minTsNs
-    //   [24..32] maxTsNs
-    //   [32..36] recordCount
-    //   [36..40] rawBytes
-    //   [40..44] payloadBytes (compressed or nonce+ciphertext+tag)
-    //   [44..52] svcFilterMask
-    //   [52..2100] bloom[2048]
-    //   [2100..] payload
     var ver = CHUNK_FILE_VERSION
+    var hdr = array(52 + BLOOM_BYTES, byte(0))
+    hdr[0] = byte('L'); hdr[1] = byte('W'); hdr[2] = byte('C'); hdr[3] = byte('H')
+    if len(encKey32) == 32 { ver = CHUNK_FILE_VERSION_ENC }
+    putU16LE(mut &hdr, 4, int(ver))
+    putU16LE(mut &hdr, 6, BLOOM_BYTES)
+    putU64LE(mut &hdr, 8, ch.chunkId)
+    putU64LE(mut &hdr, 16, ch.minTsNs)
+    putU64LE(mut &hdr, 24, ch.maxTsNs)
+    putU32LE(mut &hdr, 32, ch.recordCount)
+    putU32LE(mut &hdr, 36, ch.rawBytes)
+    putU64LE(mut &hdr, 44, ch.svcFilterMask)
+    for i in 0..BLOOM_BYTES { hdr[52 + i] = ch.bloom[i] }
+
     var payloadBytes: []byte = []
     if len(encKey32) == 32 {
-        ver = CHUNK_FILE_VERSION_ENC
         let nonce = try chash.randomBytes(12)
-        let aad = chunkAad(ch.chunkId, tenantTag)
-        let sealed = try sym.aesGcmSeal(encKey32, &nonce, aad.bytes(), ch.zstdPayload.bytes())
+        let aad = buildChunkAad(&hdr, tenantTag)
+        let sealed = try sym.aesGcmSeal(encKey32, &nonce, &aad, ch.zstdPayload.bytes())
         payloadBytes = withCapacity(12 + len(sealed))
         for b in &nonce { append(mut &payloadBytes, b) }
         for b in &sealed { append(mut &payloadBytes, b) }
@@ -575,22 +618,20 @@ fn writeChunkFile(path: &str, ch: &SealedChunk, encKey32: &[byte], tenantTag: &s
         payloadBytes = withCapacity(len(pb))
         for b in pb { append(mut &payloadBytes, b) }
     }
+    putU32LE(mut &hdr, 40, u32(len(payloadBytes)))
+
     var out = array(52 + BLOOM_BYTES + len(payloadBytes), byte(0))
-    out[0] = byte('L'); out[1] = byte('W'); out[2] = byte('C'); out[3] = byte('H')
-    putU16LE(mut &out, 4, int(ver))
-    putU16LE(mut &out, 6, BLOOM_BYTES)
-    putU64LE(mut &out, 8, ch.chunkId)
-    putU64LE(mut &out, 16, ch.minTsNs)
-    putU64LE(mut &out, 24, ch.maxTsNs)
-    putU32LE(mut &out, 32, ch.recordCount)
-    putU32LE(mut &out, 36, ch.rawBytes)
-    putU32LE(mut &out, 40, u32(len(payloadBytes)))
-    putU64LE(mut &out, 44, ch.svcFilterMask)
-    for i in 0..BLOOM_BYTES { out[52 + i] = ch.bloom[i] }
+    for i in 0..(52 + BLOOM_BYTES) { out[i] = hdr[i] }
     for i in 0..len(payloadBytes) { out[52 + BLOOM_BYTES + i] = payloadBytes[i] }
-    match io.write(path, &strFromBytes(&out)) {
-        Ok(_) { return Ok(Unit{}) }
+    // Atomic crash-safe write: write .tmp then rename into place!
+    let tmpPath = path + ".tmp"
+    match io.write(&tmpPath, &strFromBytes(&out)) {
+        Ok(_) {}
         Err(e) { return Err(e.toStr()) }
+    }
+    match fs.rename(&tmpPath, path) {
+        Ok(_) { return Ok(Unit{}) }
+        Err(e) { unlinkPath(&tmpPath); return Err(e.toStr()) }
     }
 }
 
@@ -609,7 +650,6 @@ pub fn readChunkPayloadFromDiskWithKey(path: &str, encKey32: &[byte], tenantTag:
         return Err("lwchunk unsupported version")
     }
     if int(readU16LE(rb, 6)) != BLOOM_BYTES { return Err("lwchunk bad bloom size") }
-    let chunkId = readU64LE(rb, 8)
     let payBytes = int(readU32LE(rb, 40))
     let pOff = 52 + BLOOM_BYTES
     if pOff + payBytes > len(rb) { return Err("lwchunk payload truncated") }
@@ -617,13 +657,13 @@ pub fn readChunkPayloadFromDiskWithKey(path: &str, encKey32: &[byte], tenantTag:
         if len(encKey32) == 32 { return Err("lwchunk plaintext v1 rejected by encrypted store") }
         return Ok(strFromBytes(&rb[pOff..(pOff + payBytes)]))
     }
-    // Version 2: AES-256-GCM encrypted payload (12B nonce + ciphertext + 16B tag).
+    // Version 2: AES-256-GCM encrypted payload with full header + Bloom + tenantTag AAD verification!
     if len(encKey32) != 32 { return Err("lwchunk encrypted v2 requires 32-byte tenant key") }
     if payBytes < 28 { return Err("lwchunk v2 ciphertext truncated") }
     let nonce = rb[pOff..(pOff + 12)]
     let ct = rb[(pOff + 12)..(pOff + payBytes)]
-    let aad = chunkAad(chunkId, tenantTag)
-    let pt = match sym.aesGcmOpen(encKey32, nonce, aad.bytes(), ct) {
+    let aad = buildChunkAad(rb[0..pOff], tenantTag)
+    let pt = match sym.aesGcmOpen(encKey32, nonce, &aad, ct) {
         Ok(p) { p }
         Err(_) { return Err("lwchunk AES-256-GCM authentication failed") }
     }
@@ -692,6 +732,33 @@ pub fn openColumnarLogStore(targetChunkBytes: int, storageDir: &str): Result[Col
             }
         }
     }
+    // Deterministically sort reloaded chunks chronologically by (minTsNs, chunkId) so quota eviction always removes the oldest!
+    let nc = len(st.chunks)
+    for i in 1..nc {
+        var j = i
+        while j > 0 && (st.chunks[j - 1].minTsNs > st.chunks[j].minTsNs ||
+                        (st.chunks[j - 1].minTsNs == st.chunks[j].minTsNs && st.chunks[j - 1].chunkId > st.chunks[j].chunkId)) {
+            let a = &st.chunks[j - 1]
+            let b = &st.chunks[j]
+            var ba = array(len(a.bloom), byte(0))
+            for bi in 0..len(a.bloom) { ba[bi] = a.bloom[bi] }
+            var bb = array(len(b.bloom), byte(0))
+            for bi in 0..len(b.bloom) { bb[bi] = b.bloom[bi] }
+            let ca = SealedChunk{
+                chunkId: a.chunkId, minTsNs: a.minTsNs, maxTsNs: a.maxTsNs,
+                recordCount: a.recordCount, rawBytes: a.rawBytes, compBytes: a.compBytes,
+                bloom: ba, svcFilterMask: a.svcFilterMask, zstdPayload: a.zstdPayload.clone(), diskPath: a.diskPath.clone()
+            }
+            let cb = SealedChunk{
+                chunkId: b.chunkId, minTsNs: b.minTsNs, maxTsNs: b.maxTsNs,
+                recordCount: b.recordCount, rawBytes: b.rawBytes, compBytes: b.compBytes,
+                bloom: bb, svcFilterMask: b.svcFilterMask, zstdPayload: b.zstdPayload.clone(), diskPath: b.diskPath.clone()
+            }
+            st.chunks[j - 1] = cb
+            st.chunks[j] = ca
+            j -= 1
+        }
+    }
     return Ok(st)
 }
 
@@ -700,6 +767,33 @@ pub fn openEncryptedColumnarLogStore(
 ): Result[ColumnarLogStore, str] {
     var st = try openColumnarLogStore(targetChunkBytes, storageDir)
     st.configureTenant(tenantTag, encKey32, maxChunks)
+    // Deterministically sort reloaded chunks chronologically by (minTsNs, chunkId) so quota eviction always removes the oldest!
+    let nc = len(st.chunks)
+    for i in 1..nc {
+        var j = i
+        while j > 0 && (st.chunks[j - 1].minTsNs > st.chunks[j].minTsNs ||
+                        (st.chunks[j - 1].minTsNs == st.chunks[j].minTsNs && st.chunks[j - 1].chunkId > st.chunks[j].chunkId)) {
+            let a = &st.chunks[j - 1]
+            let b = &st.chunks[j]
+            var ba = array(len(a.bloom), byte(0))
+            for bi in 0..len(a.bloom) { ba[bi] = a.bloom[bi] }
+            var bb = array(len(b.bloom), byte(0))
+            for bi in 0..len(b.bloom) { bb[bi] = b.bloom[bi] }
+            let ca = SealedChunk{
+                chunkId: a.chunkId, minTsNs: a.minTsNs, maxTsNs: a.maxTsNs,
+                recordCount: a.recordCount, rawBytes: a.rawBytes, compBytes: a.compBytes,
+                bloom: ba, svcFilterMask: a.svcFilterMask, zstdPayload: a.zstdPayload.clone(), diskPath: a.diskPath.clone()
+            }
+            let cb = SealedChunk{
+                chunkId: b.chunkId, minTsNs: b.minTsNs, maxTsNs: b.maxTsNs,
+                recordCount: b.recordCount, rawBytes: b.rawBytes, compBytes: b.compBytes,
+                bloom: bb, svcFilterMask: b.svcFilterMask, zstdPayload: b.zstdPayload.clone(), diskPath: b.diskPath.clone()
+            }
+            st.chunks[j - 1] = cb
+            st.chunks[j] = ca
+            j -= 1
+        }
+    }
     return Ok(st)
 }
 
@@ -737,7 +831,7 @@ pub fn (st: mut &ColumnarLogStore) sealChunk(): Result[bool, str] {
         if r.tsNs < minTs { minTs = r.tsNs }
         if r.tsNs > maxTs { maxTs = r.tsNs }
         svcMask = svcMask | (u64(1) << int(r.serviceId & u32(63)))
-        bloomIndexText(mut &bloom, &r.msg)
+        bloomIndexTextKeyed(mut &bloom, &r.msg, &st.encKey32)
     }
 
     let colBytes = encodeColumnarBlock(&st.staging)
@@ -778,8 +872,8 @@ pub fn (st: mut &ColumnarLogStore) sealChunk(): Result[bool, str] {
     var memPayload = comp
     if len(st.encKey32) == 32 {
         let nonce = try chash.randomBytes(12)
-        let aad = chunkAad(cid, &st.tenantTag)
-        let sealed = try sym.aesGcmSeal(&st.encKey32, &nonce, aad.bytes(), memPayload.bytes())
+        let aadStr = "lwchunk-mem-v2:" + cid.toStr() + ":" + st.tenantTag
+        let sealed = try sym.aesGcmSeal(&st.encKey32, &nonce, aadStr.bytes(), memPayload.bytes())
         var encBuf: []byte = withCapacity(12 + len(sealed))
         for b in &nonce { append(mut &encBuf, b) }
         for b in &sealed { append(mut &encBuf, b) }
@@ -829,34 +923,40 @@ pub fn (st: &ColumnarLogStore) searchNeedle(
                 continue
             }
         }
-        if !bloomMayContainQuery(&ch.bloom, needle) {
+        if !bloomMayContainQueryKeyed(&ch.bloom, needle, &st.encKey32) {
             stats.chunksBloomSkipped += 1
             continue
         }
 
         // Bloom hit -> load (if on disk), decrypt if tenant-encrypted, and zstd.decompress!
+        // Skip corrupt chunks gracefully rather than aborting healthy chunks.
         var payload = ""
         if len(ch.diskPath) > 0 {
-            payload = try readChunkPayloadFromDiskWithKey(&ch.diskPath, &st.encKey32, &st.tenantTag)
+            match readChunkPayloadFromDiskWithKey(&ch.diskPath, &st.encKey32, &st.tenantTag) {
+                Ok(p) { payload = p }
+                Err(_) { continue }
+            }
         } else if len(st.encKey32) == 32 {
             let eb = ch.zstdPayload.bytes()
-            if len(eb) < 28 { return Err("lwchunk in-memory ciphertext truncated") }
-            let aad = chunkAad(ch.chunkId, &st.tenantTag)
-            let pt = match sym.aesGcmOpen(&st.encKey32, eb[0..12], aad.bytes(), eb[12..len(eb)]) {
-                Ok(p) { p }
-                Err(_) { return Err("lwchunk in-memory AES-256-GCM auth failed") }
+            if len(eb) < 28 { continue }
+            let aadStr = "lwchunk-mem-v2:" + ch.chunkId.toStr() + ":" + st.tenantTag
+            match sym.aesGcmOpen(&st.encKey32, eb[0..12], aadStr.bytes(), eb[12..len(eb)]) {
+                Ok(p) { payload = strFromBytes(&p) }
+                Err(_) { continue }
             }
-            payload = strFromBytes(&pt)
         } else {
             payload = ch.zstdPayload.clone()
         }
         let decomp = match zstd.decompress(&payload) {
             Ok(s) { s }
-            Err(e) { return Err(e.toStr()) }
+            Err(_) { continue }
         }
         stats.chunksDecompressed += 1
 
-        let recs = try decodeColumnarBlock(decomp.bytes())
+        let recs = match decodeColumnarBlock(decomp.bytes()) {
+            Ok(rs) { rs }
+            Err(_) { continue }
+        }
         for r in recs {
             if startTsNs > u64(0) && r.tsNs < startTsNs { continue }
             if endTsNs > u64(0) && r.tsNs > endTsNs { continue }

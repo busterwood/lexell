@@ -14,7 +14,10 @@ storage directories and proves:
      errors and full visibility into node0 + node1!
 """
 
+import hashlib
+import hmac
 import os
+import secrets
 import socket
 import subprocess
 import sys
@@ -53,11 +56,31 @@ def http_call(port: int, method: str, path: str, body: str = "", headers: dict |
         return e.code, e.read().decode("utf-8", errors="replace")
 
 
-def start_node(lw_bin: str, node_id: int, port: int, data_dir: str, peers: list[str]) -> subprocess.Popen:
+def sign_watch(secret_hex: str, scope: str, org: str, team: str, team_id: int, method: str, path: str) -> str:
+    msg = f"LEXWATCH-AUTH-V1:{scope}:{org}:{team}:{team_id}:{method}:{path}".encode("utf-8")
+    return hmac.new(secret_hex.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+
+
+def internal_hdrs(secret_hex: str, method: str, path: str) -> dict:
+    return {"X-LexWatch-Auth": sign_watch(secret_hex, "internal", "*", "*", 0, method, path)}
+
+
+def team_hdrs(secret_hex: str, org: str, team: str, team_id: int, method: str, path: str) -> dict:
+    return {
+        "X-LexWatch-Scope": "team",
+        "X-LexWatch-Org": org,
+        "X-LexWatch-Team": team,
+        "X-LexWatch-TeamId": str(team_id),
+        "X-LexWatch-Auth": sign_watch(secret_hex, "team", org, team, team_id, method, path),
+    }
+
+
+def start_node(lw_bin: str, node_id: int, port: int, data_dir: str, auth_file: str, peers: list[str]) -> subprocess.Popen:
     cmd = [
         lw_bin,
         "--serve", f"127.0.0.1:{port}",
         "--data-dir", data_dir,
+        "--auth-secret-file", auth_file,
         "--no-kernel",
         f"--node={node_id}",
     ]
@@ -89,34 +112,42 @@ def main():
         if cp.returncode != 0:
             fail(f"build lexwatch failed:\n{cp.stdout}\n{cp.stderr}")
 
+        auth_secret = secrets.token_hex(32)
+        auth_file = os.path.join(td, ".cluster.auth")
+        with open(auth_file, "w") as f:
+            f.write(auth_secret + "\n")
+        os.chmod(auth_file, 0o600)
+
         p0, p1, p2 = find_free_port(), find_free_port(), find_free_port()
-        n2 = start_node(lw_bin, 2, p2, os.path.join(td, "n2"), [])
-        n1 = start_node(lw_bin, 1, p1, os.path.join(td, "n1"), [])
-        n0 = start_node(lw_bin, 0, p0, os.path.join(td, "n0"), [f"127.0.0.1:{p1}", f"127.0.0.1:{p2}"])
+        n2 = start_node(lw_bin, 2, p2, os.path.join(td, "n2"), auth_file, [])
+        n1 = start_node(lw_bin, 1, p1, os.path.join(td, "n1"), auth_file, [])
+        n0 = start_node(lw_bin, 0, p0, os.path.join(td, "n0"), auth_file, [f"127.0.0.1:{p1}", f"127.0.0.1:{p2}"])
         try:
-            # Register acme/payments + globex/trading on all 3 nodes and ingest distinct per-node telemetry
+            # Register acme/payments + globex/trading on all 3 nodes with HMAC auth & enclave shares
             latencies = [1800, 4200, 9600]  # max p99 across cluster = 9600 us (on node2)
             for idx, port in enumerate([p0, p1, p2]):
-                http_call(port, "POST", "/internal/register/tenant?org=acme&teamId=1&team=payments")
-                http_call(port, "POST", "/internal/register/tenant?org=globex&teamId=2&team=trading")
-                http_call(port, "POST", f"/internal/ingest/metric?org=acme&team=payments&svc=checkout&metric=p99_us&unit=us&sla=5000&val={latencies[idx]}")
-                http_call(port, "POST", f"/internal/ingest/log?org=acme&team=payments&svc=checkout&serviceId=10&stream=stdout",
-                          body=f"INFO order=FED-ORD-555 node_idx={idx}\n")
-                # Same crash signature on all 3 nodes -> must deduplicate into 1 unified cluster crash with hits=3!
-                http_call(port, "POST", f"/internal/ingest/crash?org=acme&team=payments&svc=checkout&serviceId=10&sig=6&rip=4198400",
-                          body=f"PANIC node={idx} nil pointer\n")
-                # Globex secret on every node -> must NEVER appear in acme federated query!
-                http_call(port, "POST", f"/internal/ingest/log?org=globex&team=trading&svc=desk&serviceId=20&stream=stdout",
-                          body=f"INFO order=FED-ORD-555 secret=GLOBEX-FED-LEAK-{idx}\n")
+                for p, b in [
+                    ("/internal/register/tenant?org=acme&teamId=1&team=payments&share=600&urgentPct=25", ""),
+                    ("/internal/register/tenant?org=globex&teamId=2&team=trading&share=400", ""),
+                    (f"/internal/register/service?serviceId=10&org=acme&teamId=1&team=payments&svc=checkout&qos=1&coupling=1&share=600&usedShare={42 + idx * 5}&urgentPct=25&urgentUsed=18&memUsedMb=160&memQuotaMb=256", ""),
+                    (f"/internal/ingest/metric?org=acme&team=payments&svc=checkout&serviceId=10&metric=p99_us&unit=us&sla=5000&val={latencies[idx]}", ""),
+                    ("/internal/ingest/log?org=acme&team=payments&svc=checkout&serviceId=10&stream=stdout", f"INFO order=FED-ORD-555 node_idx={idx}\n"),
+                    ("/internal/ingest/crash?org=acme&team=payments&svc=checkout&serviceId=10&sig=6&rip=4198400", f"PANIC node={idx} nil pointer\n"),
+                    ("/internal/ingest/log?org=globex&team=trading&svc=desk&serviceId=20&stream=stdout", f"INFO order=FED-ORD-555 secret=GLOBEX-FED-LEAK-{idx}\n"),
+                ]:
+                    st_i, _ = http_call(port, "POST", p, body=b, headers=internal_hdrs(auth_secret, "POST", p))
+                    if st_i != 200:
+                        fail(f"node{idx} internal call {p} failed: {st_i}")
 
-            acme_hdrs = {
-                "X-LexWatch-Scope": "team",
-                "X-LexWatch-Org": "acme",
-                "X-LexWatch-Team": "payments",
-                "X-LexWatch-TeamId": "1",
-            }
-            # 1. Federated 3/3 triage query on node0
-            st, doc = http_call(p0, "GET", "/watch/federated/triage/acme/payments/checkout?view=overview&q=FED-ORD-555", headers=acme_hdrs)
+            # 1. Unsigned federated / node-export request MUST return 403!
+            st_u, _ = http_call(p0, "GET", "/watch/federated/triage/acme/payments/checkout?view=overview", headers={"X-LexWatch-Scope": "operator"})
+            st_ne, _ = http_call(p1, "GET", "/watch/node-export/acme/payments?q=FED-ORD-555", headers={"X-LexWatch-Scope": "operator"})
+            if st_u != 403 or st_ne != 403:
+                fail(f"unsigned federation/node-export MUST return 403, got fed={st_u} export={st_ne}")
+
+            # 2. Signed federated 3/3 triage query on node0 (off-actor peer fan-out!)
+            fp = "/watch/federated/triage/acme/payments/checkout?view=overview&q=FED-ORD-555"
+            st, doc = http_call(p0, "GET", fp, headers=team_hdrs(auth_secret, "acme", "payments", 1, "GET", fp))
             if st != 200:
                 fail(f"federated triage failed: {st} {doc}")
             if "3/3 nodes federated" not in doc:
@@ -125,26 +156,29 @@ def main():
                 fail(f"expected conservative max p99=9600 from node2:\n{doc[:800]}")
             if "| `3` |" not in doc:
                 fail(f"expected deduplicated cluster-wide crash count=3 across 3 nodes:\n{doc}")
+            if "Enclave QoS & Share Allocation" not in doc or "LatencySla" not in doc:
+                fail(f"expected federated Enclave QoS & Share rows:\n{doc[:1200]}")
             for ni in range(3):
                 if f"[lexplex-node-{ni}]" not in doc:
                     fail(f"missing federated log hit from lexplex-node-{ni}")
                 if f"GLOBEX-FED-LEAK-{ni}" in doc:
                     fail("SECURITY VIOLATION: globex log leaked across cluster federation!")
-            print("[1/3] 3/3-node federated merge verified (max p99=9600us, deduped crashes=3, 3-node logs, 0 cross-org leaks)")
+            print("[1/3] Signed 3/3-node federated merge verified (max p99=9600us, deduped crashes=3, enclave shares, 0 leaks)")
 
-            # 2. Fail-closed cross-org federation denial
-            st_x, _ = http_call(p0, "GET", "/watch/federated/triage/globex/trading/desk?view=overview", headers=acme_hdrs)
+            # 3. Fail-closed cross-org federation denial
+            fx = "/watch/federated/triage/globex/trading/desk?view=overview"
+            st_x, _ = http_call(p0, "GET", fx, headers=team_hdrs(auth_secret, "acme", "payments", 1, "GET", fx))
             if st_x != 403:
                 fail(f"cross-org federated query MUST return 403, got {st_x}")
-            print("[2/3] Cross-org federated query rejected with 403 Forbidden")
+            print("[2/3] Unsigned & cross-org federated queries rejected with 403 Forbidden")
 
-            # 3. Graceful peer failure: kill node2 -> must cleanly degrade to 2/3 nodes federated!
+            # 4. Graceful peer failure: kill node2 -> must cleanly degrade to 2/3 nodes federated (degraded)!
             stop_node(n2)
             n2 = None
-            st_deg, doc_deg = http_call(p0, "GET", "/watch/federated/triage/acme/payments/checkout?view=overview&q=FED-ORD-555", headers=acme_hdrs)
-            if st_deg != 200 or "2/3 nodes federated" not in doc_deg or "4200" not in doc_deg:
+            st_deg, doc_deg = http_call(p0, "GET", fp, headers=team_hdrs(auth_secret, "acme", "payments", 1, "GET", fp))
+            if st_deg != 200 or "2/3 nodes federated (degraded)" not in doc_deg or "4200" not in doc_deg:
                 fail(f"graceful degradation on node2 failure failed:\n{doc_deg[:500]}")
-            print("[3/3] Graceful peer outage verified (node2 killed -> 2/3 nodes federated, max p99=4200us)")
+            print("[3/3] Graceful peer outage verified (node2 killed -> 2/3 nodes federated (degraded), max p99=4200us)")
         finally:
             stop_node(n0)
             stop_node(n1)

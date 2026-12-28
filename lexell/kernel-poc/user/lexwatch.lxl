@@ -14,9 +14,11 @@
 
 import "binary"
 import "crypto_hash" as chash
+import "crypto_pq" as pq
 import "ffi"
 import "fs"
 import "io"
+import "json"
 import "net"
 import "os"
 import "strings"
@@ -36,6 +38,10 @@ extern "c" fn cSyscall(n: int, a1: int, a2: int, a3: int, a4: int, a5: int): int
 extern "c" fn cMmap(addr: ptr, length: int, prot: int, flags: int, fd: i32, off: int): ptr as "mmap"
 extern "c" fn cMunmap(addr: ptr, length: int): i32 as "munmap"
 extern "c" fn cSchedSetAffinity(pid: i32, cpusetsize: int, mask: &[u64]): i32 as "sched_setaffinity"
+extern "c" fn cSigprocmask(how: i32, set: &[byte], old: int): i32 as "sigprocmask"
+extern "c" fn cSignalfd(fd: i32, mask: &[byte], flags: i32): i32 as "signalfd"
+extern "c" fn cReadFd(fd: i32, buf: mut &[byte], count: int): int as "read"
+extern "c" fn cCloseFd(fd: i32): i32 as "close"
 
 fn ptrToInt(p: ptr): int {
     var box = ffi.alloc(8)
@@ -413,7 +419,7 @@ pub fn newCollectorState(clusterName: &str, logDir: &str): CollectorState {
         dae: ffdc.newDaeEngine(),
         logStore: logs.newColumnarLogStore(logs.DEFAULT_CHUNK_TARGET_BYTES, logDir),
         flame: prof.newFlameAggregator(),
-        symTbl: prof.BinaryUnwindTable{moduleName: "workload", rows: [], symbols: [], cieCount: 0, fdeCount: 0},
+        symTbl: prof.BinaryUnwindTable{moduleName: "workload", rows: [], symbols: [], cieCount: 0, fdeCount: 0, execPhdrVaddr: u64(0), execPhdrOffset: u64(0)},
         slo: edge.newSloEvaluator(),
         edges: newFastMap(),
         wlm: newFastMap(),
@@ -716,6 +722,7 @@ pub fn (cs: &CollectorState) buildTriageDoc(focusService: &str, view: &str, logQ
         focusService: focusService.clone(),
         edges: edgeRows,
         wlm: wlmRows,
+        enclaves: [],
         crashes: crashRows,
         logQuery: effectiveQuery,
         logChunksTotal: chunksTot,
@@ -991,6 +998,11 @@ fn populateAcmePaymentsVault(cs: mut &tenant.TenantVault, elfPath: &str) {
         service: "worker", cpuRunPct: 44, cpuQueuePct: 22, netDownPct: 12, nvmePct: 18, lockPct: 4, idleSkippedTicks: 9120
     })
 
+    // 1B. Enclave QoS Classes & Assigned vs. Live Consumed Shares
+    cs.setServiceEnclave(u32(10), "checkout", 1, 1, 600, 25, 56, 23, 184, 256)
+    cs.setServiceEnclave(u32(30), "gateway", 2, 2, 250, 15, 17, 7, 96, 192)
+    cs.setServiceEnclave(u32(40), "worker", 3, 0, 150, 0, 29, 0, 118, 128)
+
     // 2. Real DAE/FFDC Crash Deduplication: 1,008 checkout crashes -> 6 full dumps + 10 worker crashes -> 2 dumps
     let buildStr = "gnu-build-id-v1-a84f"
     let frames1: []ffdc.CrashFrame = [
@@ -1208,6 +1220,7 @@ fn populateDemoHub(elfPath: &str): tenant.MultiTenantWatchHub {
     hub.vaults[iAC].wlm.put(u32(61), ui.UiWlmRow{
         service: "cart-api", cpuRunPct: 26, cpuQueuePct: 6, netDownPct: 52, nvmePct: 10, lockPct: 6, idleSkippedTicks: 11200
     })
+    hub.vaults[iAC].setServiceEnclave(u32(61), "cart-api", 2, 2, 100, 15, 64, 8, 82, 192)
     hub.vaults[iAC].logStore.ingestLine(u64(5_000_000_000), u32(61), u32(301), u32(1), logs.STREAM_STDOUT,
         "{\"lvl\":\"info\",\"org\":\"acme\",\"team\":\"checkout\",\"cart_id\":\"ACME-CART-449012\",\"items\":4}")
     let _sac = hub.vaults[iAC].logStore.sealChunk()
@@ -1237,6 +1250,8 @@ fn populateDemoHub(elfPath: &str): tenant.MultiTenantWatchHub {
     hub.vaults[iGT].wlm.put(u32(201), ui.UiWlmRow{
         service: "fix-gw", cpuRunPct: 34, cpuQueuePct: 5, netDownPct: 55, nvmePct: 2, lockPct: 4, idleSkippedTicks: 8400
     })
+    hub.vaults[iGT].setServiceEnclave(u32(202), "match-engine", 1, 3, 700, 40, 68, 37, 210, 256)
+    hub.vaults[iGT].setServiceEnclave(u32(201), "fix-gw", 1, 1, 300, 20, 24, 11, 88, 128)
     let gBid = "globex-me-build-99f2"
     let gFrms: []ffdc.CrashFrame = [
         ffdc.CrashFrame{pc: 0x401000, relOffset: 0x100, symbol: "orderbook::match_limit_order"},
@@ -1387,63 +1402,176 @@ fn runDemoServer(listenAddr: &str, elfPath: &str): int {
     return 0
 }
 
-fn loadOrCreateMasterKey(dataDir: &str, hexOverride: &str): []byte {
-    if len(hexOverride) == 64 {
-        match conf.parseHex(hexOverride) {
-            Ok(kb) { if len(kb) == 32 { return kb } }
-            Err(_) {}
+fn loadOrCreateMasterKey(dataDir: &str, keyFileOverride: &str, hexOverride: &str): Result[[]byte, str] {
+    if len(keyFileOverride) > 0 {
+        let txt = match io.read(keyFileOverride) {
+            Ok(s) { strings.trim(&s) }
+            Err(e) { return Err("failed to read --master-key-file: " + e.toStr()) }
         }
+        let kb = match conf.parseHex(&txt) {
+            Ok(b) { b }
+            Err(e) { return Err("invalid hex in --master-key-file: " + e) }
+        }
+        if len(kb) != 32 { return Err("--master-key-file must contain 32-byte (64-hex) key") }
+        return Ok(kb)
+    }
+    if len(hexOverride) > 0 {
+        if len(hexOverride) != 64 { return Err("--master-key-hex must be 64 hex chars") }
+        let kb = match conf.parseHex(hexOverride) {
+            Ok(b) { b }
+            Err(e) { return Err("invalid --master-key-hex: " + e) }
+        }
+        if len(kb) != 32 { return Err("--master-key-hex must decode to 32 bytes") }
+        return Ok(kb)
     }
     if len(dataDir) > 0 {
         let _mk = fs.mkdirAll(dataDir)
+        let _cd = fs.chmod(dataDir, 448) // 0700
         let keyPath = dataDir + "/.master.key"
         if fs.exists(&keyPath) {
-            match io.read(&keyPath) {
-                Ok(txt) {
-                    let tr = strings.trim(&txt)
-                    match conf.parseHex(&tr) {
-                        Ok(kb) { if len(kb) == 32 { return kb } }
-                        Err(_) {}
-                    }
-                }
-                Err(_) {}
+            let txt = match io.read(&keyPath) {
+                Ok(s) { strings.trim(&s) }
+                Err(e) { return Err("failed to read " + keyPath + ": " + e.toStr()) }
             }
+            let kb = match conf.parseHex(&txt) {
+                Ok(b) { b }
+                Err(e) { return Err("corrupt " + keyPath + ": " + e) }
+            }
+            if len(kb) != 32 { return Err("corrupt " + keyPath + ": wrong key length") }
+            return Ok(kb)
         }
-        let fresh = chash.randomBytes(32).unwrapOr(array(32, byte(0x55)))
-        let _w = io.write(&keyPath, &(conf.toHex(&fresh) + "\n"))
-        let _c = fs.chmod(&keyPath, 384) // 0600
-        return fresh
+        // Fail closed on CSPRNG error — NEVER fall back to a constant key (C5)!
+        let fresh = match chash.randomBytes(32) {
+            Ok(b) { b }
+            Err(e) { return Err("CSPRNG failed generating master key: " + e.toStr()) }
+        }
+        let tmpPath = keyPath + ".tmp"
+        match io.write(&tmpPath, &(conf.toHex(&fresh) + "\n")) {
+            Ok(_) {}
+            Err(e) { return Err("failed to write temp master key: " + e.toStr()) }
+        }
+        let _c = fs.chmod(&tmpPath, 384) // 0600 before atomic publish
+        match fs.rename(&tmpPath, &keyPath) {
+            Ok(_) {}
+            Err(e) { return Err("failed to publish master key: " + e.toStr()) }
+        }
+        return Ok(fresh)
     }
-    return chash.randomBytes(32).unwrapOr(array(32, byte(0x55)))
+    match chash.randomBytes(32) {
+        Ok(b) { return Ok(b) }
+        Err(e) { return Err("CSPRNG failed generating ephemeral master key: " + e.toStr()) }
+    }
 }
 
-fn readFullHttpRequest(conn: &net.Conn): str {
+// Domain-separated Dead-Man's-Switch key derived via SHAKE256 (never reuse raw masterKey32, C5).
+fn deriveDeadManKey(masterKey32: &[byte]): []byte {
+    var sp = pq.newShake256()
+    sp.write("LEXWATCH-DEADMAN-KEY-V1:".bytes())
+    sp.write(masterKey32)
+    var out = array(32, byte(0))
+    sp.read(mut &out)
+    return out
+}
+
+fn loadAuthSecretFile(path: &str): Result[str, str] {
+    if len(path) == 0 { return Ok("") }
+    let txt = match io.read(path) {
+        Ok(s) { strings.trim(&s) }
+        Err(e) { return Err("failed to read --auth-secret-file: " + e.toStr()) }
+    }
+    if len(txt) < 32 { return Err("--auth-secret-file must contain at least 32 hex chars") }
+    return Ok(txt)
+}
+
+fn findHeaderEndBytes(buf: &[byte], startAt: int): int {
+    let n = len(buf)
+    var i = if startAt < 0 { 0 } else { startAt }
+    while i + 3 < n {
+        if buf[i] == byte(13) && buf[i + 1] == byte(10) && buf[i + 2] == byte(13) && buf[i + 3] == byte(10) {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn lowerAsciiStr(s: &str): str {
+    let bs = s.bytes()
+    var out = array(len(bs), byte(0))
+    for i in 0..len(bs) {
+        let c = bs[i]
+        out[i] = if c >= byte('A') && c <= byte('Z') { byte(int(c) + 32) } else { c }
+    }
+    return strFromBytes(&out)
+}
+
+fn parseFloatOpt(s: &str): Option[float] {
+    let t = strings.trim(s)
+    let bs = t.bytes()
+    if len(bs) == 0 { return None }
+    var i = 0
+    var neg = false
+    if bs[i] == byte('-') { neg = true; i += 1 }
+    else if bs[i] == byte('+') { i += 1 }
+    var whole: float = 0.0f
+    var sawDigit = false
+    while i < len(bs) && bs[i] >= byte('0') && bs[i] <= byte('9') {
+        sawDigit = true
+        whole = whole * 10.0f + float(int(bs[i]) - 48)
+        i += 1
+    }
+    var frac: float = 0.0f
+    var scale: float = 0.1f
+    if i < len(bs) && bs[i] == byte('.') {
+        i += 1
+        while i < len(bs) && bs[i] >= byte('0') && bs[i] <= byte('9') {
+            sawDigit = true
+            frac = frac + float(int(bs[i]) - 48) * scale
+            scale = scale * 0.1f
+            i += 1
+        }
+    }
+    if !sawDigit || i != len(bs) { return None }
+    let v = whole + frac
+    return Some(if neg { 0.0f - v } else { v })
+}
+
+// Timeout-bounded, O(N)-scanned, size-capped HTTP request reader (C2 + C6 + M1).
+fn readFullHttpRequest(conn: &net.Conn): Result[str, str] {
     var out: []byte = []
     var buf = array(4096, byte(0))
     var hdrEnd = -1
     var contentLen = 0
+    var scanFrom = 0
     while len(out) < 262144 {
-        match conn.read(mut &buf) {
+        match conn.readFor(mut &buf, 2000) {
             Ok(n) {
                 if n <= 0 { break }
+                let prevLen = len(out)
                 for i in 0..n { append(mut &out, buf[i]) }
                 if hdrEnd < 0 {
-                    let cur = strFromBytes(&out)
-                    let pos = strings.indexOf(&cur, "\r\n\r\n", 0)
+                    let pos = findHeaderEndBytes(&out, scanFrom)
                     if pos >= 0 {
                         hdrEnd = pos + 4
-                        let hdrSlice = cur[0..pos].toStr()
+                        let hdrSlice = strFromBytes(&out[0..pos])
                         let hdrLines = strings.split(&hdrSlice, "\r\n")
                         for hi in 1..len(hdrLines) {
                             let ln = hdrLines[hi]
                             let cp = strings.indexOf(&ln, ":", 0)
                             if cp > 0 {
-                                let k = strings.trim(ln[0..cp])
-                                if k == "Content-Length" || k == "content-length" {
-                                    contentLen = strings.parseIntOpt(&strings.trim(ln[(cp + 1)..len(ln)])).unwrapOr(0)
+                                let k = lowerAsciiStr(&strings.trim(ln[0..cp]))
+                                if k == "content-length" {
+                                    let clOpt = strings.parseIntOpt(&strings.trim(ln[(cp + 1)..len(ln)]))
+                                    if clOpt.isNone() { return Err("400") }
+                                    contentLen = clOpt.unwrap()
+                                    if contentLen < 0 { return Err("400") }
+                                    if contentLen > 245760 { return Err("413") }
                                 }
                             }
                         }
+                    } else {
+                        scanFrom = if prevLen >= 3 { prevLen - 3 } else { 0 }
+                        if len(out) > 16384 { return Err("413") }
                     }
                 }
                 if hdrEnd >= 0 && len(out) >= hdrEnd + contentLen { break }
@@ -1451,12 +1579,24 @@ fn readFullHttpRequest(conn: &net.Conn): str {
             Err(_) { break }
         }
     }
-    return strFromBytes(&out)
+    if len(out) == 0 { return Ok("") }
+    if hdrEnd < 0 { return Err("400") }
+    if len(out) > hdrEnd + contentLen {
+        return Ok(strFromBytes(&out[0..(hdrEnd + contentLen)]))
+    }
+    return Ok(strFromBytes(&out))
 }
 
 fn jsonHttp(status: &str, body: &str): str {
     return "HTTP/1.1 " + status + "\r\nContent-Type: application/json\r\nContent-Length: " +
            len(body).toStr() + "\r\nConnection: close\r\n\r\n" + body
+}
+
+fn isSafeElfPath(p: &str): bool {
+    if len(p) == 0 || len(p) > 256 { return false }
+    if !strings.startsWith(p, "/") { return false }
+    if strings.contains(p, "..") || strings.contains(p, "\r") || strings.contains(p, "\n") { return false }
+    return true
 }
 
 fn handleInternalControl(hub: mut &tenant.MultiTenantWatchHub, path: &str, query: &str, body: &str): str {
@@ -1472,9 +1612,23 @@ fn handleInternalControl(hub: mut &tenant.MultiTenantWatchHub, path: &str, query
     var qUnit = "us"
     var qSla = 5000.0f
     var qVal = 0.0f
+    var hasVal = false
     var qEvent = ""
-    var qSig = 6
+    var qSig = 0
+    var qCode = 0
     var qRip: u64 = u64(0x401000)
+    var qUidBase = 0
+    var qShare = 0
+    var qUrgentPct = -1
+    var qMaxQos = -1
+    var qMaxMemPages = 0
+    var qMaxReplicas = 0
+    var qQos = 2
+    var qCoupling = 0
+    var qUsedShare = 0
+    var qUrgentUsed = 0
+    var qMemUsedMb = 0
+    var qMemQuotaMb = 0
 
     for kv in &strings.split(query, "&") {
         if strings.startsWith(kv, "org=") { qOrg = urlDecodeQuery(&kv[4..len(kv)]) }
@@ -1487,11 +1641,29 @@ fn handleInternalControl(hub: mut &tenant.MultiTenantWatchHub, path: &str, query
         else if strings.startsWith(kv, "stream=") { qStream = urlDecodeQuery(&kv[7..len(kv)]) }
         else if strings.startsWith(kv, "metric=") { qMetric = urlDecodeQuery(&kv[7..len(kv)]) }
         else if strings.startsWith(kv, "unit=") { qUnit = urlDecodeQuery(&kv[5..len(kv)]) }
-        else if strings.startsWith(kv, "sla=") { qSla = float(strings.parseIntOpt(&kv[4..len(kv)]).unwrapOr(0)) }
-        else if strings.startsWith(kv, "val=") { qVal = float(strings.parseIntOpt(&kv[4..len(kv)]).unwrapOr(0)) }
+        else if strings.startsWith(kv, "sla=") { qSla = parseFloatOpt(&urlDecodeQuery(&kv[4..len(kv)])).unwrapOr(0.0f) }
+        else if strings.startsWith(kv, "val=") {
+            match parseFloatOpt(&urlDecodeQuery(&kv[4..len(kv)])) {
+                Some(fv) { qVal = fv; hasVal = true }
+                None {}
+            }
+        }
         else if strings.startsWith(kv, "event=") { qEvent = urlDecodeQuery(&kv[6..len(kv)]) }
-        else if strings.startsWith(kv, "sig=") { qSig = strings.parseIntOpt(&kv[4..len(kv)]).unwrapOr(6) }
+        else if strings.startsWith(kv, "sig=") { qSig = strings.parseIntOpt(&kv[4..len(kv)]).unwrapOr(0) }
+        else if strings.startsWith(kv, "code=") { qCode = strings.parseIntOpt(&kv[5..len(kv)]).unwrapOr(0) }
         else if strings.startsWith(kv, "rip=") { qRip = u64(strings.parseIntOpt(&kv[4..len(kv)]).unwrapOr(0x401000)) }
+        else if strings.startsWith(kv, "uidBase=") { qUidBase = strings.parseIntOpt(&kv[8..len(kv)]).unwrapOr(0) }
+        else if strings.startsWith(kv, "share=") { qShare = strings.parseIntOpt(&kv[6..len(kv)]).unwrapOr(0) }
+        else if strings.startsWith(kv, "urgentPct=") { qUrgentPct = strings.parseIntOpt(&kv[10..len(kv)]).unwrapOr(-1) }
+        else if strings.startsWith(kv, "maxQos=") { qMaxQos = strings.parseIntOpt(&kv[7..len(kv)]).unwrapOr(-1) }
+        else if strings.startsWith(kv, "maxMemPages=") { qMaxMemPages = strings.parseIntOpt(&kv[12..len(kv)]).unwrapOr(0) }
+        else if strings.startsWith(kv, "maxReplicas=") { qMaxReplicas = strings.parseIntOpt(&kv[12..len(kv)]).unwrapOr(0) }
+        else if strings.startsWith(kv, "qos=") { qQos = strings.parseIntOpt(&kv[4..len(kv)]).unwrapOr(2) }
+        else if strings.startsWith(kv, "coupling=") { qCoupling = strings.parseIntOpt(&kv[9..len(kv)]).unwrapOr(0) }
+        else if strings.startsWith(kv, "usedShare=") { qUsedShare = strings.parseIntOpt(&kv[10..len(kv)]).unwrapOr(0) }
+        else if strings.startsWith(kv, "urgentUsed=") { qUrgentUsed = strings.parseIntOpt(&kv[11..len(kv)]).unwrapOr(0) }
+        else if strings.startsWith(kv, "memUsedMb=") { qMemUsedMb = strings.parseIntOpt(&kv[10..len(kv)]).unwrapOr(0) }
+        else if strings.startsWith(kv, "memQuotaMb=") { qMemQuotaMb = strings.parseIntOpt(&kv[11..len(kv)]).unwrapOr(0) }
     }
 
     if path == "/internal/register/tenant" {
@@ -1499,33 +1671,55 @@ fn handleInternalControl(hub: mut &tenant.MultiTenantWatchHub, path: &str, query
             return jsonHttp("400 Bad Request", "{\"ok\":false,\"error\":\"BAD_TENANT_NAME\"}\n")
         }
         hub.registerTenant(&qOrg, qTeamId, &qTeam, qMaxChunks)
+        hub.configureTenantPolicy(&qOrg, &qTeam, qUidBase, qShare, qUrgentPct, qMaxQos, qMaxMemPages, qMaxReplicas)
         return jsonHttp("200 OK", &("{\"ok\":true,\"tenant\":\"" + conf.jsonEscape(&qOrg) + "/" + conf.jsonEscape(&qTeam) + "\"}\n"))
+    }
+    if path == "/internal/revoke/tenant" {
+        if !conf.isSafeName(&qOrg) || !conf.isSafeName(&qTeam) {
+            return jsonHttp("400 Bad Request", "{\"ok\":false,\"error\":\"BAD_TENANT_NAME\"}\n")
+        }
+        hub.revokeTenant(&qOrg, &qTeam)
+        return jsonHttp("200 OK", &("{\"ok\":true,\"revoked\":true,\"tenant\":\"" + conf.jsonEscape(&qOrg) + "/" + conf.jsonEscape(&qTeam) + "\"}\n"))
     }
     if path == "/internal/register/service" {
         if !conf.isSafeName(&qOrg) || !conf.isSafeName(&qTeam) || len(qSvc) == 0 {
             return jsonHttp("400 Bad Request", "{\"ok\":false,\"error\":\"BAD_SERVICE_REG\"}\n")
         }
         hub.registerService(u32(qSvcId), &qOrg, qTeamId, &qTeam, &qSvc)
+        let tk = tenant.tenantKey(&qOrg, &qTeam)
+        let idx = hub.vaultIdx.getOr(&tk, -1)
+        if idx >= 0 && idx < len(hub.vaults) {
+            hub.vaults[idx].setServiceEnclave(
+                u32(qSvcId), &qSvc, qQos, qCoupling,
+                qShare, qUrgentPct, qUsedShare, qUrgentUsed, qMemUsedMb, qMemQuotaMb
+            )
+        }
         var fdesParsed = 0
-        if len(qElf) > 0 && fs.exists(&qElf) {
-            match io.read(&qElf) {
-                Ok(rawElf) {
-                    match prof.parseElfUnwindTable(&qSvc, rawElf.bytes()) {
-                        Ok(tbl) {
-                            fdesParsed = tbl.fdeCount
-                            let tk = tenant.tenantKey(&qOrg, &qTeam)
-                            let idx = hub.vaultIdx.getOr(&tk, -1)
-                            if idx >= 0 && idx < len(hub.vaults) {
-                                hub.vaults[idx].symTbl = tbl
+        if len(qElf) > 0 {
+            if !isSafeElfPath(&qElf) {
+                return jsonHttp("400 Bad Request", "{\"ok\":false,\"error\":\"INVALID_ELF_PATH\"}\n")
+            }
+            if fs.exists(&qElf) {
+                match io.read(&qElf) {
+                    Ok(rawElf) {
+                        if len(rawElf) <= 33554432 {
+                            match prof.parseElfUnwindTable(&qSvc, rawElf.bytes()) {
+                                Ok(tbl) {
+                                    fdesParsed = tbl.fdeCount
+                                    if idx >= 0 && idx < len(hub.vaults) {
+                                        hub.vaults[idx].symTbl = tbl
+                                    }
+                                }
+                                Err(_) {}
                             }
                         }
-                        Err(_) {}
                     }
+                    Err(_) {}
                 }
-                Err(_) {}
             }
         }
-        return jsonHttp("200 OK", &("{\"ok\":true,\"service\":\"" + conf.jsonEscape(&qSvc) + "\",\"ehFrameFdes\":" + fdesParsed.toStr() + "}\n"))
+        return jsonHttp("200 OK", &("{\"ok\":true,\"service\":\"" + conf.jsonEscape(&qSvc) +
+            "\",\"enclave\":\"" + tenant.qosClassName(qQos) + "\",\"ehFrameFdes\":" + fdesParsed.toStr() + "}\n"))
     }
     if path == "/internal/ingest/log" {
         if !conf.isSafeName(&qOrg) || !conf.isSafeName(&qTeam) {
@@ -1563,21 +1757,37 @@ fn handleInternalControl(hub: mut &tenant.MultiTenantWatchHub, path: &str, query
         if len(qEvent) > 0 {
             hub.vaults[idx].tsdb.recordEvent(nowNs, &qSvc, &qEvent, "live")
         }
-        if qVal > 0.0f {
+        if qUsedShare > 0 || qUrgentUsed > 0 || qMemUsedMb > 0 {
+            let sid = u32(qSvcId)
+            match hub.vaults[idx].enclaves.get(&sid) {
+                Some(en) {
+                    var upd = en
+                    if qUsedShare > 0 { upd.usedSharePct = qUsedShare }
+                    if qUrgentUsed > 0 { upd.urgentUsedPct = qUrgentUsed }
+                    if qMemUsedMb > 0 { upd.memUsedMb = qMemUsedMb }
+                    hub.vaults[idx].enclaves.put(sid, upd)
+                }
+                None {
+                    hub.vaults[idx].setServiceEnclave(sid, &qSvc, qQos, qCoupling, qShare, qUrgentPct, qUsedShare, qUrgentUsed, qMemUsedMb, qMemQuotaMb)
+                }
+            }
+        }
+        if hasVal {
             hub.vaults[idx].tsdb.recordSample(nowNs, &qSvc, &qMetric, &qUnit, qSla, qVal)
             hub.vaults[idx].tsdb.flushRollups()
             let eKey = "ingress->" + qSvc + ":8080"
+            let valU64 = if qVal >= 0.0f { u64(int(qVal)) } else { u64(0) }
             var er = match hub.vaults[idx].edges.get(&eKey) {
                 Some(r) { r }
                 None {
                     ui.UiEdgeRow{
                         src: "ingress", dst: qSvc.clone(), port: 8080, proto: "HTTP/1.1",
-                        reqs: u64(0), err5xx: u64(0), denies: u64(0), p50Us: u64(int(qVal)), p99Us: u64(int(qVal))
+                        reqs: u64(0), err5xx: u64(0), denies: u64(0), p50Us: valU64, p99Us: valU64
                     }
                 }
             }
             er.reqs = er.reqs +% u64(1)
-            if u64(int(qVal)) > er.p99Us { er.p99Us = u64(int(qVal)) }
+            if valU64 > er.p99Us { er.p99Us = valU64 }
             hub.vaults[idx].edges.put(eKey, er)
         }
         return jsonHttp("200 OK", "{\"ok\":true,\"ingested\":true}\n")
@@ -1594,15 +1804,18 @@ fn handleInternalControl(hub: mut &tenant.MultiTenantWatchHub, path: &str, query
         if nowNs <= hub.vaults[idx].latestTsNs { nowNs = hub.vaults[idx].latestTsNs +% u64(1000) }
         hub.vaults[idx].latestTsNs = nowNs
         hub.vaults[idx].svcNames.put(u32(qSvcId), qSvc.clone())
-        hub.vaults[idx].flight.recordSignal(nowNs, u32(qSig), qRip)
+        let effSig = if qSig > 0 { qSig } else if qCode != 0 { -qCode } else { 6 }
+        hub.vaults[idx].flight.recordSignal(nowNs, u32(if qSig > 0 { qSig } else { 0 }), qRip)
         hub.vaults[idx].flight.recordStderr(nowNs, body.bytes())
-        let frms: []ffdc.CrashFrame = [ffdc.CrashFrame{pc: qRip, relOffset: qRip & u64(0xffff), symbol: qSvc + "::crash"}]
+        let resolvedSym = prof.resolvePcSymbol(&hub.vaults[idx].symTbl, qRip)
+        let frmSym = if len(resolvedSym) > 0 && !strings.startsWith(&resolvedSym, "0x") { resolvedSym } else { qSvc + "::crash" }
+        let frms: []ffdc.CrashFrame = [ffdc.CrashFrame{pc: qRip, relOffset: qRip & u64(0xffff), symbol: frmSym}]
         let bidStr = qOrg + "/" + qTeam + ":" + qSvc
         let rawStk = array(64, byte(0))
-        let dec = hub.vaults[idx].dae.recordCrash(nowNs, u32(qSvcId), bidStr.bytes(), qSig, &frms, &hub.vaults[idx].flight, &rawStk, body.bytes())
+        let dec = hub.vaults[idx].dae.recordCrash(nowNs, u32(qSvcId), bidStr.bytes(), effSig, &frms, &hub.vaults[idx].flight, &rawStk, body.bytes())
         let _al = hub.vaults[idx].slo.evalCrash(&qSvc, dec.symptomHash, nowNs)
-        hub.vaults[idx].tsdb.recordEvent(nowNs, &qSvc, "crash sig=" + qSig.toStr(), "crash")
-        let logMsg = "FATAL crash svc=" + qSvc + " sig=" + qSig.toStr() + " tail=" + strings.trim(body)
+        hub.vaults[idx].tsdb.recordEvent(nowNs, &qSvc, "crash " + tenant.signalName(effSig), "crash")
+        let logMsg = "FATAL crash svc=" + qSvc + " sig=" + tenant.signalName(effSig) + " tail=" + strings.trim(body)
         hub.vaults[idx].logStore.ingestLine(nowNs, u32(qSvcId), u32(1), u32(0), logs.STREAM_STDERR, &logMsg)
         return jsonHttp("200 OK", &("{\"ok\":true,\"symptom\":\"" + u64Hex(dec.symptomHash) + "\",\"capturedFull\":" + (if dec.capturedFull { "true" } else { "false" }) + "}\n"))
     }
@@ -1613,16 +1826,91 @@ fn handleInternalControl(hub: mut &tenant.MultiTenantWatchHub, path: &str, query
     return jsonHttp("404 Not Found", "{\"ok\":false,\"error\":\"UNKNOWN_INTERNAL_ROUTE\"}\n")
 }
 
+// Apply a live kernel "LWN1" NetWatchSlab snapshot across owning tenant vaults (H2).
+fn applyNetWatchSnapshotToHub(hub: mut &tenant.MultiTenantWatchHub, raw: &[byte]): bool {
+    if len(raw) < 16 { return false }
+    if raw[0] != byte('L') || raw[1] != byte('W') || raw[2] != byte('N') || raw[3] != byte('1') { return false }
+    let edgeCnt = int(rU16(raw, 6))
+    let wlmCnt  = int(rU16(raw, 8))
+    var off = 16
+    for _ in 0..edgeCnt {
+        if off + 48 > len(raw) { break }
+        let srcId = rU32(raw, off + 0)
+        let dstId = rU32(raw, off + 4)
+        let port  = int(rU16(raw, off + 8))
+        let proto = raw[off + 10]
+        let reqs  = u64(rU32(raw, off + 12))
+        let e5xx  = u64(rU32(raw, off + 16))
+        let den   = u64(rU32(raw, off + 20))
+        let p50   = rU64(raw, off + 24)
+        let p99   = rU64(raw, off + 40)
+        let ownerKey = hub.serviceOwner.getOr(&srcId, "_system/kernel")
+        let vIdx = hub.vaultIdx.getOr(&ownerKey, -1)
+        if vIdx >= 0 && vIdx < len(hub.vaults) {
+            let srcNm = hub.vaults[vIdx].svcLabel(srcId)
+            let dstNm = hub.vaults[vIdx].svcLabel(dstId)
+            let pStr = if proto == byte(17) { "UDP" } else if port == 5432 { "PGv3" } else { "HTTP/1.1" }
+            let k = srcNm + "->" + dstNm + ":" + port.toStr()
+            if hub.vaults[vIdx].edges.get(&k).isSome() || hub.vaults[vIdx].edges.size() < 512 {
+                hub.vaults[vIdx].edges.put(k, ui.UiEdgeRow{
+                    src: srcNm, dst: dstNm, port: port, proto: pStr,
+                    reqs: reqs, err5xx: e5xx, denies: den, p50Us: p50, p99Us: p99
+                })
+            }
+        }
+        off += 48
+    }
+    for _ in 0..wlmCnt {
+        if off + 32 > len(raw) { break }
+        let svcId = rU32(raw, off + 0)
+        let cpuR  = rU32(raw, off + 8)
+        let cpuQ  = rU32(raw, off + 12)
+        let netD  = rU32(raw, off + 16)
+        let nvme  = rU32(raw, off + 20)
+        let lockW = rU32(raw, off + 24)
+        let idleS = u64(rU32(raw, off + 28))
+        let tot = cpuR +% cpuQ +% netD +% nvme +% lockW
+        let ownerKey = hub.serviceOwner.getOr(&svcId, "_system/kernel")
+        let vIdx = hub.vaultIdx.getOr(&ownerKey, -1)
+        if vIdx >= 0 && vIdx < len(hub.vaults) {
+            hub.vaults[vIdx].wlm.put(svcId, ui.UiWlmRow{
+                service: hub.vaults[vIdx].svcLabel(svcId),
+                cpuRunPct: pctOf(cpuR, tot), cpuQueuePct: pctOf(cpuQ, tot),
+                netDownPct: pctOf(netD, tot), nvmePct: pctOf(nvme, tot),
+                lockPct: pctOf(lockW, tot), idleSkippedTicks: idleS
+            })
+        }
+        off += 32
+    }
+    return true
+}
+
+const MAX_INBOX_RING: int = 4096
+const MAX_INBOX_OTLP: int = 512
+const MAX_INBOX_HTTP: int = 256
+const MAX_HTTP_CONNS: int = 32
+
 type HttpJob = record {
     rawReq: str
     done: task.Promise[str]
 }
 
+type OtlpMsg = record {
+    payload: str
+    peerUid: i32
+}
+
 type WatchInbox = record {
     ringRecs: []DecodedRecord
-    otlpPayloads: []str
+    netSnaps: [][]byte
+    otlpPayloads: []OtlpMsg
     httpJobs: []HttpJob
+    deadManPackets: [][]byte
+    droppedRingRecs: u64
+    droppedOtlp: u64
+    httpRequests: u64
     needCheckpoint: bool
+    shuttingDown: bool
 }
 
 type RingTaskArg = record {
@@ -1638,8 +1926,15 @@ fn ringCollectorTask(a: RingTaskArg): int {
         eprintln("[lexwatch] kernel ring attach unavailable (running without Ring-0 SMF rings)")
         return 0
     }
+    // 16 KiB buffer for periodic WATCH_CTL_SNAPSHOT_NET polls (H2).
+    let snapBase = cMmap(nullPtr(), 16384, 3, 0x22, i32(-1), 0)
     var idleMs = 1
+    var pollTick = 0
     while true {
+        var stopNow = false
+        a.inbox.with(fn(q: mut &WatchInbox) { stopNow = q.shuttingDown })
+        if stopNow { break }
+
         var batch: []DecodedRecord = []
         for wi in 0..len(wins) {
             var k = 0
@@ -1652,14 +1947,45 @@ fn ringCollectorTask(a: RingTaskArg): int {
         }
         if len(batch) > 0 {
             a.inbox.with(fn(q: mut &WatchInbox) {
-                for r in &batch { append(mut &q.ringRecs, r) }
+                for r in &batch {
+                    if len(q.ringRecs) < MAX_INBOX_RING {
+                        append(mut &q.ringRecs, r)
+                    } else {
+                        q.droppedRingRecs = q.droppedRingRecs +% u64(1)
+                    }
+                }
             })
             idleMs = 1
         } else {
             let _sl = task.sleep(idleMs)
             if idleMs < 20 { idleMs += 1 }
         }
+
+        pollTick += 1
+        if pollTick >= 200 && snapBase != nullPtr() && ptrToInt(snapBase) != -1 {
+            pollTick = 0
+            let nBytes = cSyscall(SYS_LEXELL_WATCH_CTL, WATCH_CTL_SNAPSHOT_NET, ptrToInt(snapBase), 16384, 0, 0)
+            if nBytes >= 16 && nBytes <= 16384 {
+                var snap = array(nBytes, byte(0))
+                let nW = (nBytes + 3) / 4
+                for wi2 in 0..nW {
+                    let w = u32(int(ffi.peekI32(snapBase, wi2)) & 0xffff_ffff)
+                    let base = wi2 * 4
+                    if base < nBytes { snap[base] = byte(w & u32(0xff)) }
+                    if base + 1 < nBytes { snap[base + 1] = byte((w >> 8) & u32(0xff)) }
+                    if base + 2 < nBytes { snap[base + 2] = byte((w >> 16) & u32(0xff)) }
+                    if base + 3 < nBytes { snap[base + 3] = byte((w >> 24) & u32(0xff)) }
+                }
+                a.inbox.with(fn(q: mut &WatchInbox) {
+                    if len(q.netSnaps) < 4 { append(mut &q.netSnaps, snap.clone()) }
+                })
+            }
+        }
     }
+    if snapBase != nullPtr() && ptrToInt(snapBase) != -1 {
+        let _u = cMunmap(snapBase, 16384)
+    }
+    for wi in 0..len(wins) { wins[wi].close() }
     return 0
 }
 
@@ -1675,19 +2001,27 @@ fn otlpUnixTask(a: OtlpTaskArg): int {
         return 0
     }
     let lfd = fdR.unwrap()
-    eprintln("[lexwatch] OTLP AF_UNIX listening on " + a.sockPath)
+    eprintln("[lexwatch] OTLP AF_UNIX listening on " + a.sockPath + " (SO_PEERCRED tenant routing)")
     while true {
-        match edge.acceptAndReadUnix(lfd) {
-            Ok(payload) {
-                if len(payload) > 0 {
+        var stopNow = false
+        a.inbox.with(fn(q: mut &WatchInbox) { stopNow = q.shuttingDown })
+        if stopNow { break }
+        match edge.acceptAndReadUnixWithUid(lfd) {
+            Ok(msg) {
+                if len(msg.payload) > 0 {
                     a.inbox.with(fn(q: mut &WatchInbox) {
-                        append(mut &q.otlpPayloads, payload.clone())
+                        if len(q.otlpPayloads) < MAX_INBOX_OTLP {
+                            append(mut &q.otlpPayloads, OtlpMsg{payload: msg.payload.clone(), peerUid: msg.peerUid})
+                        } else {
+                            q.droppedOtlp = q.droppedOtlp +% u64(1)
+                        }
                     })
                 }
             }
             Err(_) { let _sl = task.sleep(20) }
         }
     }
+    let _cl = cCloseFd(lfd)
     return 0
 }
 
@@ -1698,14 +2032,177 @@ type TickerArg = record {
 fn checkpointTickerTask(a: TickerArg): int {
     while true {
         let _sl = task.sleep(15000)
-        a.inbox.with(fn(q: mut &WatchInbox) { q.needCheckpoint = true })
+        var stopNow = false
+        a.inbox.with(fn(q: mut &WatchInbox) {
+            stopNow = q.shuttingDown
+            if !stopNow { q.needCheckpoint = true }
+        })
+        if stopNow { break }
     }
+    return 0
+}
+
+type DeadManTaskArg = record {
+    inbox: task.Shared[WatchInbox]
+    deadManAddr: str
+}
+
+// Off-actor encrypted Dead-Man's-Switch sender with bounded 1.5s connect timeout (C5 + C6).
+fn deadManSenderTask(a: DeadManTaskArg): int {
+    while true {
+        var pkts: [][]byte = []
+        var stopNow = false
+        a.inbox.with(fn(q: mut &WatchInbox) {
+            stopNow = q.shuttingDown
+            if len(q.deadManPackets) > 0 {
+                pkts = replace(mut &q.deadManPackets, [])
+            }
+        })
+        for pkt in &pkts {
+            match net.connectFor(&a.deadManAddr, 1500) {
+                Ok(c) { let _w = c.writeStr(&strFromBytes(pkt)) }
+                Err(_) {}
+            }
+        }
+        if stopNow { break }
+        let _sl = task.sleep(250)
+    }
+    return 0
+}
+
+type HttpConnArg = record {
+    conn: net.Conn
+    inbox: task.Shared[WatchInbox]
+    activeConns: task.Shared[int]
+    peerAddrs: []str
+    authSecret: str
+}
+
+fn submitActorJob(inbox: &task.Shared[WatchInbox], rawReq: str): str {
+    let task.Handoff{promise: p, future: f} = task.promise[str]()
+    var one = [HttpJob{rawReq: rawReq, done: p}]
+    var accepted = false
+    inbox.with(fn(q: mut &WatchInbox) {
+        if len(q.httpJobs) < MAX_INBOX_HTTP {
+            append(mut &q.httpJobs, pop(mut &one))
+            q.httpRequests = q.httpRequests +% u64(1)
+            accepted = true
+        }
+    })
+    if !accepted {
+        return jsonHttp("503 Service Unavailable", "{\"ok\":false,\"error\":\"WATCH_OVERLOADED\"}\n")
+    }
+    match f.waitFor(10000) {
+        Ok(resp) { return resp }
+        Err(_) { return jsonHttp("504 Gateway Timeout", "{\"ok\":false,\"error\":\"ACTOR_TIMEOUT\"}\n") }
+    }
+}
+
+// Per-connection worker: timeout-bounded read + off-actor federation fan-out (C6).
+fn httpConnTask(a: HttpConnArg): int {
+    let reqR = readFullHttpRequest(&a.conn)
+    if reqR.isErr() {
+        let code = reqR.unwrapErr()
+        if code == "413" {
+            let _w = a.conn.writeStr(&jsonHttp("413 Payload Too Large", "{\"ok\":false,\"error\":\"PAYLOAD_TOO_LARGE\"}\n"))
+        } else {
+            let _w = a.conn.writeStr(&jsonHttp("400 Bad Request", "{\"ok\":false,\"error\":\"BAD_HTTP_REQUEST\"}\n"))
+        }
+        a.activeConns.with(fn(n: mut &int) { if n > 0 { n -= 1 } })
+        return 0
+    }
+    let rawReq = reqR.unwrap()
+    if len(rawReq) == 0 {
+        a.activeConns.with(fn(n: mut &int) { if n > 0 { n -= 1 } })
+        return 0
+    }
+
+    let eol = strings.indexOf(&rawReq, "\r\n", 0)
+    let reqLine = if eol > 0 { rawReq[0..eol].toStr() } else { rawReq.clone() }
+    let parts = strings.split(&reqLine, " ")
+
+    // Off-actor federated triage fan-out (C1 + C6): actor only runs fast local export,
+    // while peer HTTP fan-out runs here without blocking the single-owner actor!
+    if len(parts) >= 2 && parts[0] == "GET" && strings.startsWith(&parts[1], "/watch/federated/triage/") {
+        let fullPath = &parts[1]
+        let qPos = strings.indexOf(fullPath, "?", 0)
+        let path = if qPos >= 0 { fullPath[0..qPos].toStr() } else { fullPath.clone() }
+        let query = if qPos >= 0 { fullPath[(qPos + 1)..len(fullPath)].toStr() } else { "" }
+        let principal = tenant.principalFromHeadersVerified(&rawReq, "GET", fullPath, &a.authSecret)
+        let restF = path[24..len(path)].toStr()
+        let segsF = strings.split(&restF, "/")
+        var qView = "overview"; var qWin = "1h"; var qNeedle = ""
+        for kvF in &strings.split(&query, "&") {
+            if strings.startsWith(kvF, "view=") { qView = urlDecodeQuery(&kvF[5..len(kvF)]) }
+            else if strings.startsWith(kvF, "window=") { qWin = urlDecodeQuery(&kvF[7..len(kvF)]) }
+            else if strings.startsWith(kvF, "q=") { qNeedle = urlDecodeQuery(&kvF[2..len(kvF)]) }
+        }
+        var resp = jsonHttp("400 Bad Request", "{\"ok\":false,\"error\":\"EXPECTED_ORG_TEAM\"}\n")
+        if len(segsF) >= 2 {
+            let org = &segsF[0]
+            let team = &segsF[1]
+            let fSvc = if len(segsF) >= 3 && len(segsF[2]) > 0 { segsF[2].clone() } else { "all" }
+            if !tenant.authorizeTenant(&principal, org, team) {
+                resp = jsonHttp("403 Forbidden", "{\"ok\":false,\"error\":\"TENANT_FORBIDDEN\"}\n")
+            } else {
+                // Step 1: fast local export via actor (signed with local authSecret if enabled).
+                let expPath = "/watch/node-export/" + conf.urlEncodeQuery(org) + "/" + conf.urlEncodeQuery(team) +
+                              "?q=" + conf.urlEncodeQuery(&qNeedle)
+                let scopeStr = if principal.scope == tenant.SCOPE_OPERATOR { "operator" }
+                               else if principal.scope == tenant.SCOPE_ORG_ADMIN { "org_admin" }
+                               else { "team" }
+                let mac = conf.computeWatchAuthMac(&a.authSecret, scopeStr, &principal.orgName, &principal.teamName, principal.teamId, "GET", &expPath)
+                var authH = ""
+                if len(mac) > 0 { authH = "X-LexWatch-Auth: " + mac + "\r\n" }
+                let localReq = "GET " + expPath + " HTTP/1.1\r\n" + authH +
+                               "X-LexWatch-Scope: " + scopeStr + "\r\n" +
+                               "X-LexWatch-Org: " + principal.orgName + "\r\n" +
+                               "X-LexWatch-Team: " + principal.teamName + "\r\n" +
+                               "X-LexWatch-TeamId: " + principal.teamId.toStr() + "\r\n\r\n"
+                let localResp = submitActorJob(&a.inbox, localReq)
+                var snaps: []fed.FedNodeSnapshot = []
+                if strings.startsWith(&localResp, "HTTP/1.1 200") {
+                    let sep = strings.indexOf(&localResp, "\r\n\r\n", 0)
+                    if sep >= 0 {
+                        let js = localResp[(sep + 4)..len(localResp)].toStr()
+                        match json.decode[fed.FedNodeSnapshot](&js) {
+                            Ok(sn) { append(mut &snaps, sn) }
+                            Err(_) {}
+                        }
+                    }
+                }
+                // Step 2: bounded, authenticated peer fan-out completely off-actor!
+                for pa in &a.peerAddrs {
+                    match fed.fetchPeerExport(pa, &a.authSecret, &principal, org, team, &qNeedle) {
+                        Some(psn) { append(mut &snaps, psn) }
+                        None {}
+                    }
+                }
+                if len(snaps) == 0 {
+                    resp = jsonHttp("404 Not Found", "{\"ok\":false,\"error\":\"TENANT_NOT_FOUND\"}\n")
+                } else {
+                    let doc = fed.mergeFederatedSnapshots(&snaps, 1 + len(a.peerAddrs), org, team, &fSvc, &qView, &qWin, &qNeedle)
+                    resp = "HTTP/1.1 200 OK\r\nContent-Type: text/lex-doc; charset=utf-8\r\nContent-Length: " +
+                           len(doc).toStr() + "\r\nConnection: close\r\n\r\n" + doc
+                }
+            }
+        }
+        let _w = a.conn.writeStr(&resp)
+        a.activeConns.with(fn(n: mut &int) { if n > 0 { n -= 1 } })
+        return 0
+    }
+
+    let resp = submitActorJob(&a.inbox, rawReq)
+    let _w = a.conn.writeStr(&resp)
+    a.activeConns.with(fn(n: mut &int) { if n > 0 { n -= 1 } })
     return 0
 }
 
 type HttpServeArg = record {
     serveAddr: str
     inbox: task.Shared[WatchInbox]
+    peerAddrs: []str
+    authSecret: str
 }
 
 fn httpAcceptTask(a: HttpServeArg): int {
@@ -1715,34 +2212,69 @@ fn httpAcceptTask(a: HttpServeArg): int {
         return 1
     }
     let ln = lnR.unwrap()
-    while true {
-        match ln.accept() {
-            Ok(conn) {
-                let rawReq = readFullHttpRequest(&conn)
-                if len(rawReq) > 0 {
-                    let task.Handoff{promise: p, future: f} = task.promise[str]()
-                    var one = [HttpJob{rawReq: rawReq, done: p}]
-                    a.inbox.with(fn(q: mut &WatchInbox) {
-                        append(mut &q.httpJobs, pop(mut &one))
+    let activeConns = task.shared(0)
+    task.scope(fn(sc: mut &task.Scope) {
+        while true {
+            var stopNow = false
+            a.inbox.with(fn(q: mut &WatchInbox) { stopNow = q.shuttingDown })
+            if stopNow { break }
+            match ln.accept() {
+                Ok(conn) {
+                    var allowed = false
+                    activeConns.with(fn(n: mut &int) {
+                        if n < MAX_HTTP_CONNS { n += 1; allowed = true }
                     })
-                    match f.waitFor(10000) {
-                        Ok(resp) { let _w = conn.writeStr(&resp) }
-                        Err(_) { let _w2 = conn.writeStr(&jsonHttp("504 Gateway Timeout", "{\"ok\":false}\n")) }
+                    if !allowed {
+                        let _w = conn.writeStr(&jsonHttp("503 Service Unavailable", "{\"ok\":false,\"error\":\"TOO_MANY_CONNECTIONS\"}\n"))
+                        continue
                     }
+                    var peersCopy: []str = []
+                    for pa in &a.peerAddrs { append(mut &peersCopy, pa.clone()) }
+                    sc.spawn(httpConnTask, HttpConnArg{
+                        conn: conn,
+                        inbox: a.inbox.share(),
+                        activeConns: activeConns.share(),
+                        peerAddrs: peersCopy,
+                        authSecret: a.authSecret.clone()
+                    })
                 }
+                Err(_) { let _sl = task.sleep(10) }
             }
-            Err(_) { let _sl = task.sleep(10) }
         }
-    }
+    })
     return 0
+}
+
+// Block SIGINT (2) and SIGTERM (15) into a non-blocking signalfd for graceful checkpoint shutdown (H3).
+fn setupShutdownSignalFd(): i32 {
+    var mask = array(128, byte(0))
+    mask[0] = byte(1 << 1) // SIGINT (2)
+    mask[1] = byte(1 << 6) // SIGTERM (15)
+    let _pm = cSigprocmask(i32(0), &mask, 0)
+    // SFD_NONBLOCK (0x800) | SFD_CLOEXEC (0x80000) = 526336
+    return cSignalfd(i32(-1), &mask, i32(526336))
 }
 
 fn runProductionDaemon(
     serveAddr: &str, dataDir: &str, nodeId: int, cores: int,
-    masterKeyHex: &str, noKernel: bool, otlpSock: &str, deadManAddr: &str, peersCsv: &str
+    masterKeyFile: &str, masterKeyHex: &str, authSecretFile: &str,
+    noKernel: bool, otlpSock: &str, deadManAddr: &str, peersCsv: &str
 ): int {
     enterBatchBg()
-    let masterKey = loadOrCreateMasterKey(dataDir, masterKeyHex)
+    var masterKey: []byte = []
+    match loadOrCreateMasterKey(dataDir, masterKeyFile, masterKeyHex) {
+        Ok(k) { masterKey = k }
+        Err(e) { eprintln("lexwatch fatal: " + e); return 1 }
+    }
+    var authSecret = ""
+    match loadAuthSecretFile(authSecretFile) {
+        Ok(s) { authSecret = s }
+        Err(e) { eprintln("lexwatch fatal: " + e); return 1 }
+    }
+    let deadManKey = deriveDeadManKey(&masterKey)
+    let sigFd = setupShutdownSignalFd()
+    var sigBuf = array(128, byte(0))
+
     var hub = tenant.newMultiTenantWatchHub(
         &("lexplex-node-" + nodeId.toStr()), dataDir, &masterKey, logs.DEFAULT_CHUNK_TARGET_BYTES, 64
     )
@@ -1754,11 +2286,18 @@ fn runProductionDaemon(
             if len(tr) > 0 { append(mut &peerAddrs, tr) }
         }
     }
-    let inbox = task.shared(WatchInbox{ringRecs: [], otlpPayloads: [], httpJobs: [], needCheckpoint: false})
+    let inbox = task.shared(WatchInbox{
+        ringRecs: [], netSnaps: [], otlpPayloads: [], httpJobs: [], deadManPackets: [],
+        droppedRingRecs: u64(0), droppedOtlp: u64(0), httpRequests: u64(0),
+        needCheckpoint: false, shuttingDown: false
+    })
 
     eprintln("READY lexwatch-daemon http://" + serveAddr + " data_dir=" + dataDir +
-             " reloaded_tenants=" + reloaded.toStr() + " kernel=" + (if noKernel { "off" } else { "on" }))
+             " reloaded_tenants=" + reloaded.toStr() +
+             " auth=" + (if len(authSecret) > 0 { "hmac-sha256" } else { "open-dev" }) +
+             " kernel=" + (if noKernel { "off" } else { "on" }))
 
+    var exitCode = 0
     task.scope(fn(s: mut &task.Scope) {
         if !noKernel {
             s.spawn(ringCollectorTask, RingTaskArg{inbox: inbox.share(), nodeId: nodeId, cores: cores})
@@ -1766,23 +2305,50 @@ fn runProductionDaemon(
         if len(otlpSock) > 0 {
             s.spawn(otlpUnixTask, OtlpTaskArg{inbox: inbox.share(), sockPath: otlpSock.clone()})
         }
+        if len(deadManAddr) > 0 {
+            s.spawn(deadManSenderTask, DeadManTaskArg{inbox: inbox.share(), deadManAddr: deadManAddr.clone()})
+        }
         s.spawn(checkpointTickerTask, TickerArg{inbox: inbox.share()})
-        s.spawn(httpAcceptTask, HttpServeArg{serveAddr: serveAddr.clone(), inbox: inbox.share()})
+        var peersForHttp: []str = []
+        for pa in &peerAddrs { append(mut &peersForHttp, pa.clone()) }
+        s.spawn(httpAcceptTask, HttpServeArg{
+            serveAddr: serveAddr.clone(), inbox: inbox.share(),
+            peerAddrs: peersForHttp, authSecret: authSecret.clone()
+        })
 
-        // Single-owner hub actor loop: ZERO fs/io/net calls inside Shared.with!
+        // Single-owner hub actor loop: ZERO fs/io/net calls inside Shared.with and ZERO blocking peer/deadman I/O!
         var hbSeq: u64 = u64(1)
         let bootEpoch = u64(time.unixSeconds())
         while true {
+            if sigFd >= i32(0) {
+                let sn = cReadFd(sigFd, mut &sigBuf, 128)
+                if sn >= 128 {
+                    eprintln("[lexwatch] SIGTERM/SIGINT received; checkpointing encrypted vaults and detaching rings...")
+                    let _sv = hub.checkpointAllToDisk()
+                    inbox.with(fn(q: mut &WatchInbox) { q.shuttingDown = true })
+                    let _sl = task.sleep(100)
+                    exit(0)
+                }
+            }
+
             var recs: []DecodedRecord = []
-            var otlps: []str = []
+            var netSnaps: [][]byte = []
+            var otlps: []OtlpMsg = []
             var jobs: []HttpJob = []
             var doCp = false
+            var dropRing: u64 = u64(0)
+            var dropOtlp: u64 = u64(0)
+            var totHttp: u64 = u64(0)
             inbox.with(fn(q: mut &WatchInbox) {
                 recs = replace(mut &q.ringRecs, [])
+                netSnaps = replace(mut &q.netSnaps, [])
                 otlps = replace(mut &q.otlpPayloads, [])
                 jobs = replace(mut &q.httpJobs, [])
                 doCp = q.needCheckpoint
                 q.needCheckpoint = false
+                dropRing = q.droppedRingRecs
+                dropOtlp = q.droppedOtlp
+                totHttp = q.httpRequests
             })
 
             var didWork = false
@@ -1790,20 +2356,27 @@ fn runProductionDaemon(
                 didWork = true
                 var pay: []byte = withCapacity(32)
                 for bi in 0..32 { append(mut &pay, rec.payload[bi]) }
-                hub.ingestRingEvent(rec.recType, rec.timestampNs, rec.serviceId, rec.instanceId, rec.nodeId, rec.qosClass, &pay)
+                hub.ingestRingEventWithFlags(
+                    rec.recType, rec.timestampNs, rec.serviceId, rec.instanceId,
+                    rec.nodeId, rec.qosClass, rec.flags, rec.payloadLen, &pay
+                )
             }
 
-            for payload in &otlps {
+            for nsnap in &netSnaps {
+                didWork = true
+                let _ok = applyNetWatchSnapshotToHub(mut &hub, nsnap)
+            }
+
+            for om in &otlps {
                 didWork = true
                 let nowNs = u64(time.unixMillis()) * u64(1_000_000)
-                match edge.ingestOtlpJson(payload, u32(1), nowNs) {
+                match edge.ingestOtlpJson(&om.payload, u32(1), nowNs) {
                     Ok(er) {
                         if len(er) > 0 {
-                            var targetIdx = 0
-                            for ti in 0..len(hub.vaults) {
-                                if hub.vaults[ti].orgName != "_system" { targetIdx = ti; break }
-                            }
-                            if targetIdx < len(hub.vaults) {
+                            // Route strictly by kernel-authenticated SO_PEERCRED UID -> tenant [uidBase..uidBase+999],
+                            // or operator-only _system/kernel if unmapped (C3)!
+                            let targetIdx = hub.findVaultIndexByUid(om.peerUid)
+                            if targetIdx >= 0 && targetIdx < len(hub.vaults) {
                                 hub.vaults[targetIdx].otlpRecords += len(er)
                                 for r in &er {
                                     let fv = float(r.valueScaled) / 1000.0f
@@ -1818,9 +2391,12 @@ fn runProductionDaemon(
                 }
             }
 
-            while len(jobs) > 0 {
+            // Drain HTTP jobs in strict FIFO order (M1): reverse once, then pop!
+            var revJobs: []HttpJob = []
+            while len(jobs) > 0 { append(mut &revJobs, pop(mut &jobs)) }
+            while len(revJobs) > 0 {
                 didWork = true
-                let job = pop(mut &jobs)
+                let job = pop(mut &revJobs)
                 let rawReq = &job.rawReq
                 let eol = strings.indexOf(rawReq, "\r\n", 0)
                 let reqLine = if eol > 0 { rawReq[0..eol].toStr() } else { rawReq.clone() }
@@ -1829,14 +2405,44 @@ fn runProductionDaemon(
                 let parts = strings.split(&reqLine, " ")
                 var resp = jsonHttp("400 Bad Request", "{\"ok\":false,\"error\":\"BAD_REQUEST\"}\n")
                 if len(parts) >= 2 {
+                    let method = &parts[0]
                     let fullPath = &parts[1]
                     let qPos = strings.indexOf(fullPath, "?", 0)
                     let path = if qPos >= 0 { fullPath[0..qPos].toStr() } else { fullPath.clone() }
                     let query = if qPos >= 0 { fullPath[(qPos + 1)..len(fullPath)].toStr() } else { "" }
-                    if strings.startsWith(&path, "/internal/") {
-                        resp = handleInternalControl(mut &hub, &path, &query, &body)
+                    if method == "GET" && path == "/healthz" {
+                        var totIng: u64 = u64(0)
+                        for v in &hub.vaults { totIng = totIng +% v.totalIngested }
+                        resp = jsonHttp("200 OK", &("{\"ok\":true,\"status\":\"healthy\",\"vaults\":" +
+                            len(hub.vaults).toStr() + ",\"ingested\":" + totIng.toStr() + "}\n"))
+                    } else if method == "GET" && path == "/metrics" {
+                        var totIng: u64 = u64(0)
+                        var totCr: u64 = u64(0)
+                        var totCh = 0
+                        for v in &hub.vaults {
+                            totIng = totIng +% v.totalIngested
+                            totCr = totCr +% v.dae.totalCrashes
+                            totCh += len(v.logStore.chunks)
+                        }
+                        let mb = "lexwatch_vaults_total " + len(hub.vaults).toStr() + "\n" +
+                                 "lexwatch_ingested_records_total " + totIng.toStr() + "\n" +
+                                 "lexwatch_crashes_total " + totCr.toStr() + "\n" +
+                                 "lexwatch_log_chunks_total " + totCh.toStr() + "\n" +
+                                 "lexwatch_ring_dropped_total " + dropRing.toStr() + "\n" +
+                                 "lexwatch_otlp_dropped_total " + dropOtlp.toStr() + "\n" +
+                                 "lexwatch_http_requests_total " + totHttp.toStr() + "\n"
+                        resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: " +
+                               len(mb).toStr() + "\r\nConnection: close\r\n\r\n" + mb
+                    } else if strings.startsWith(&path, "/internal/") {
+                        if method != "POST" {
+                            resp = jsonHttp("405 Method Not Allowed", "{\"ok\":false,\"error\":\"POST_REQUIRED\"}\n")
+                        } else if !tenant.verifyInternalAuth(rawReq, method, fullPath, &authSecret) {
+                            resp = jsonHttp("403 Forbidden", "{\"ok\":false,\"error\":\"INTERNAL_AUTH_FAILED\"}\n")
+                        } else {
+                            resp = handleInternalControl(mut &hub, &path, &query, &body)
+                        }
                     } else if strings.startsWith(&path, "/watch/node-export/") {
-                        let principal = tenant.principalFromHeaders(rawReq)
+                        let principal = tenant.principalFromHeadersVerified(rawReq, method, fullPath, &authSecret)
                         let restE = path[19..len(path)].toStr()
                         let segsE = strings.split(&restE, "/")
                         var qNeedle = ""
@@ -1854,33 +2460,8 @@ fn runProductionDaemon(
                         } else {
                             resp = jsonHttp("400 Bad Request", "{\"ok\":false,\"error\":\"EXPECTED_ORG_TEAM\"}\n")
                         }
-                    } else if strings.startsWith(&path, "/watch/federated/triage/") {
-                        let principal = tenant.principalFromHeaders(rawReq)
-                        let restF = path[24..len(path)].toStr()
-                        let segsF = strings.split(&restF, "/")
-                        var qView = "overview"; var qWin = "1h"; var qNeedle = ""
-                        for kvF in &strings.split(&query, "&") {
-                            if strings.startsWith(kvF, "view=") { qView = urlDecodeQuery(&kvF[5..len(kvF)]) }
-                            else if strings.startsWith(kvF, "window=") { qWin = urlDecodeQuery(&kvF[7..len(kvF)]) }
-                            else if strings.startsWith(kvF, "q=") { qNeedle = urlDecodeQuery(&kvF[2..len(kvF)]) }
-                        }
-                        if len(segsF) >= 2 {
-                            let fSvc = if len(segsF) >= 3 && len(segsF[2]) > 0 { segsF[2].clone() } else { "all" }
-                            match fed.renderFederatedTriage(&hub, &peerAddrs, &principal, &segsF[0], &segsF[1], &fSvc, &qView, &qWin, &qNeedle) {
-                                Ok(doc) {
-                                    resp = "HTTP/1.1 200 OK\r\nContent-Type: text/lex-doc; charset=utf-8\r\nContent-Length: " +
-                                           len(doc).toStr() + "\r\nConnection: close\r\n\r\n" + doc
-                                }
-                                Err(e) {
-                                    let st = if strings.startsWith(&e, "403") { "403 Forbidden" } else { "404 Not Found" }
-                                    resp = jsonHttp(st, &("{\"ok\":false,\"error\":\"" + conf.jsonEscape(&e) + "\"}\n"))
-                                }
-                            }
-                        } else {
-                            resp = jsonHttp("400 Bad Request", "{\"ok\":false,\"error\":\"EXPECTED_ORG_TEAM\"}\n")
-                        }
                     } else {
-                        let principal = tenant.principalFromHeaders(rawReq)
+                        let principal = tenant.principalFromHeadersVerified(rawReq, method, fullPath, &authSecret)
                         resp = tenant.handleScopedHttpRequest(mut &hub, &principal, &reqLine)
                     }
                 }
@@ -1890,7 +2471,7 @@ fn runProductionDaemon(
             if doCp {
                 didWork = true
                 let _saved = hub.checkpointAllToDisk()
-                if len(deadManAddr) > 0 && len(hub.masterKey32) == 32 {
+                if len(deadManAddr) > 0 && len(deadManKey) == 32 {
                     var activeSvcs: u32 = u32(0)
                     var firingAlerts: u32 = u32(0)
                     for v in &hub.vaults {
@@ -1903,12 +2484,11 @@ fn runProductionDaemon(
                         healthyNodes: u32(1), activeServices: activeSvcs, firingAlerts: firingAlerts
                     }
                     hbSeq = hbSeq +% u64(1)
-                    match edge.sealEncryptedHeartbeat(&hub.masterKey32, hb) {
+                    match edge.sealEncryptedHeartbeat(&deadManKey, hb) {
                         Ok(pkt) {
-                            match net.dial(deadManAddr) {
-                                Ok(c) { let _w = c.writeStr(&strFromBytes(&pkt)) }
-                                Err(_) {}
-                            }
+                            inbox.with(fn(q: mut &WatchInbox) {
+                                if len(q.deadManPackets) < 4 { append(mut &q.deadManPackets, pkt.clone()) }
+                            })
                         }
                         Err(_) {}
                     }
@@ -1920,7 +2500,8 @@ fn runProductionDaemon(
             }
         }
     })
-    return 0
+    if sigFd >= i32(0) { let _cs = cCloseFd(sigFd) }
+    return exitCode
 }
 
 fn main() {
@@ -1930,7 +2511,9 @@ fn main() {
     var demoAddr = ""
     var serveAddr = ""
     var dataDir = "/mnt/var/lexwatch"
+    var masterKeyFile = ""
     var masterKeyHex = ""
+    var authSecretFile = ""
     var otlpSock = ""
     var deadManAddr = ""
     var peersCsv = ""
@@ -1950,8 +2533,14 @@ fn main() {
         if a == "--data-dir" && i + 1 < len(args) {
             dataDir = args[i + 1].clone()
         }
+        if a == "--master-key-file" && i + 1 < len(args) {
+            masterKeyFile = args[i + 1].clone()
+        }
         if a == "--master-key-hex" && i + 1 < len(args) {
             masterKeyHex = args[i + 1].clone()
+        }
+        if a == "--auth-secret-file" && i + 1 < len(args) {
+            authSecretFile = args[i + 1].clone()
         }
         if a == "--otlp-sock" && i + 1 < len(args) {
             otlpSock = args[i + 1].clone()
@@ -1978,11 +2567,17 @@ fn main() {
             cores = strings.parseIntOpt(&a[8..len(a)]).unwrapOr(1)
         }
     }
+    if len(authSecretFile) == 0 {
+        match os.env("LEXWATCH_AUTH_SECRET_FILE") {
+            Some(ev) { authSecretFile = ev }
+            None {}
+        }
+    }
     if len(demoAddr) > 0 {
         exit(runDemoServer(&demoAddr, &elfPath))
     }
     if len(serveAddr) > 0 {
-        exit(runProductionDaemon(&serveAddr, &dataDir, nodeId, cores, &masterKeyHex, noKernel, &otlpSock, &deadManAddr, &peersCsv))
+        exit(runProductionDaemon(&serveAddr, &dataDir, nodeId, cores, &masterKeyFile, &masterKeyHex, &authSecretFile, noKernel, &otlpSock, &deadManAddr, &peersCsv))
     }
-    exit(runProductionDaemon("127.0.0.1:9448", &dataDir, nodeId, cores, &masterKeyHex, noKernel, &otlpSock, &deadManAddr, &peersCsv))
+    exit(runProductionDaemon("127.0.0.1:9448", &dataDir, nodeId, cores, &masterKeyFile, &masterKeyHex, &authSecretFile, noKernel, &otlpSock, &deadManAddr, &peersCsv))
 }

@@ -39,8 +39,60 @@ const REC_PROCESS_EXIT: u16   = 1
 const REC_CRASH_SIGNAL: u16   = 2
 const REC_POLICY_DENY: u16    = 3
 const REC_VIP_LEASE_FLIP: u16 = 4
+const REC_PROFILE_TICK: u16   = 64
 const REC_FLOW_SAMPLE: u16    = 65
 const REC_WLM_DELAY: u16      = 66
+const REC_PROFILE_STACK: u16  = 67
+const REC_F_TRUNCATED: u16    = 1 << 0
+
+const MAX_VAULT_EDGES: int    = 512
+const MAX_VAULT_FLAMES: int   = 4096
+const MAX_VAULT_PENDING: int  = 2048
+
+pub fn qosClassName(qos: int): str {
+    if qos == 0 { return "CriticalSys" }
+    if qos == 1 { return "LatencySla" }
+    if qos == 2 { return "Interactive" }
+    return "BatchBg"
+}
+
+pub fn couplingName(c: int): str {
+    if c == 1 { return "PackCache" }
+    if c == 2 { return "SpreadBw" }
+    if c == 3 { return "IsolateReactor" }
+    return "Auto"
+}
+
+pub fn signalName(sig: int): str {
+    if sig == 4 { return "SIGILL" }
+    if sig == 6 { return "SIGABRT" }
+    if sig == 7 { return "SIGBUS" }
+    if sig == 8 { return "SIGFPE" }
+    if sig == 9 { return "SIGKILL (OOM)" }
+    if sig == 11 { return "SIGSEGV" }
+    if sig == 15 { return "SIGTERM" }
+    if sig <= 0 { return "EXIT(" + (-sig).toStr() + ")" }
+    return "SIG(" + sig.toStr() + ")"
+}
+
+pub type ServiceEnclave = record {
+    pub service: str
+    pub qosClass: int
+    pub coupling: int
+    pub assignedShareWeight: int
+    pub urgentBudgetPct: int
+    pub usedSharePct: int
+    pub urgentUsedPct: int
+    pub memUsedMb: int
+    pub memQuotaMb: int
+}
+
+type PendingProf = record {
+    sampleId: byte
+    svcId: u32
+    rip: u64
+    pcs: []u64
+}
 
 pub type WatchPrincipal = record {
     pub scope: int
@@ -81,6 +133,9 @@ pub fn principalFromTeamGrant(
 }
 
 pub fn authorizeTenant(p: &WatchPrincipal, targetOrg: &str, targetTeam: &str): bool {
+    if targetOrg == "_system" && targetTeam == "kernel" {
+        return p.scope == SCOPE_OPERATOR
+    }
     if !conf.isSafeName(targetOrg) || !conf.isSafeName(targetTeam) { return false }
     if p.scope == SCOPE_OPERATOR { return true }
     if p.scope == SCOPE_ORG_ADMIN {
@@ -184,7 +239,15 @@ pub type TenantVault = record {
     pub tenantTag: str
     pub storageDir: str
     pub encKey32: []byte
+    pub uidBase: int
+    pub shareWeight: int
+    pub urgentBudgetPct: int
+    pub maxQosClass: int
+    pub maxMemPages: int
+    pub maxReplicas: int
+    pub revoked: bool
     pub svcNames: FastMap[u32, str]
+    pub enclaves: FastMap[u32, ServiceEnclave]
     pub flight: ffdc.FlightRecorder
     pub dae: ffdc.DaeEngine
     pub logStore: logs.ColumnarLogStore
@@ -194,6 +257,7 @@ pub type TenantVault = record {
     pub edges: FastMap[str, ui.UiEdgeRow]
     pub wlm: FastMap[u32, ui.UiWlmRow]
     pub policyDenyCounts: FastMap[u32, u64]
+    pendingProf: FastMap[u64, PendingProf]
     pub otlpRecords: int
     pub promRecords: int
     pub deadManRejected: u64
@@ -260,16 +324,25 @@ pub fn newTenantVault(
         tenantTag: tag,
         storageDir: dir,
         encKey32: key32,
+        uidBase: if teamId > 0 { 20000 + teamId * 1000 } else { 0 },
+        shareWeight: 100,
+        urgentBudgetPct: 25,
+        maxQosClass: 2,
+        maxMemPages: 65536,
+        maxReplicas: 8,
+        revoked: false,
         svcNames: newFastMap(),
+        enclaves: newFastMap(),
         flight: ffdc.newFlightRecorder(),
         dae: ffdc.newDaeEngine(),
         logStore: store,
         flame: prof.newFlameAggregator(),
-        symTbl: prof.BinaryUnwindTable{moduleName: teamName.clone(), rows: [], symbols: [], cieCount: 0, fdeCount: 0},
+        symTbl: prof.BinaryUnwindTable{moduleName: teamName.clone(), rows: [], symbols: [], cieCount: 0, fdeCount: 0, execPhdrVaddr: u64(0), execPhdrOffset: u64(0)},
         slo: edge.newSloEvaluator(),
         edges: newFastMap(),
         wlm: newFastMap(),
         policyDenyCounts: newFastMap(),
+        pendingProf: newFastMap(),
         otlpRecords: 0,
         promRecords: 0,
         deadManRejected: u64(0),
@@ -285,29 +358,77 @@ pub fn (v: &TenantVault) svcLabel(svcId: u32): str {
     return "svc_" + svcId.toStr()
 }
 
+fn pctOfU32(part: u32, tot: u32): int {
+    if tot == u32(0) { return 0 }
+    return int((u64(part) * u64(100)) / u64(tot))
+}
+
+pub fn (v: mut &TenantVault) setServiceEnclave(
+    svcId: u32, svcName: &str, qosClass: int, coupling: int,
+    assignedShareWeight: int, urgentBudgetPct: int,
+    usedSharePct: int, urgentUsedPct: int, memUsedMb: int, memQuotaMb: int
+) {
+    v.svcNames.put(svcId, svcName.clone())
+    v.enclaves.put(svcId, ServiceEnclave{
+        service: svcName.clone(),
+        qosClass: qosClass,
+        coupling: coupling,
+        assignedShareWeight: if assignedShareWeight > 0 { assignedShareWeight } else { v.shareWeight },
+        urgentBudgetPct: if urgentBudgetPct >= 0 { urgentBudgetPct } else { v.urgentBudgetPct },
+        usedSharePct: usedSharePct,
+        urgentUsedPct: urgentUsedPct,
+        memUsedMb: memUsedMb,
+        memQuotaMb: if memQuotaMb > 0 { memQuotaMb } else { (v.maxMemPages * 4) / 1024 }
+    })
+}
+
 pub fn (v: mut &TenantVault) ingestEvent(
     recType: u16, tsNs: u64, svcId: u32, instId: u32, nodeId: u16, qosClass: byte, pay: &[byte]
+) {
+    v.ingestEventWithFlags(recType, tsNs, svcId, instId, nodeId, qosClass, u16(0), byte(32), pay)
+}
+
+pub fn (v: mut &TenantVault) ingestEventWithFlags(
+    recType: u16, tsNs: u64, svcId: u32, instId: u32, nodeId: u16,
+    qosClass: byte, flags: u16, payLen: byte, pay: &[byte]
 ) {
     v.totalIngested = v.totalIngested +% u64(1)
     if tsNs > v.latestTsNs { v.latestTsNs = tsNs }
     let svc = v.svcLabel(svcId)
 
+    // Ensure every observed service has an enclave tracking record stamped with its live Ring-0 qosClass.
+    if v.enclaves.get(&svcId).isNone() && v.enclaves.size() < 256 {
+        v.enclaves.put(svcId, ServiceEnclave{
+            service: svc.clone(),
+            qosClass: int(qosClass),
+            coupling: 0,
+            assignedShareWeight: v.shareWeight,
+            urgentBudgetPct: v.urgentBudgetPct,
+            usedSharePct: 0,
+            urgentUsedPct: 0,
+            memUsedMb: 0,
+            memQuotaMb: (v.maxMemPages * 4) / 1024
+        })
+    }
+
     if recType == REC_CRASH_SIGNAL {
         let sig = int(rU32(pay, 8))
         let rip = rU64(pay, 16)
         v.flight.recordSignal(tsNs, u32(sig), rip)
-        let frms: []ffdc.CrashFrame = [ffdc.CrashFrame{pc: rip, relOffset: rip & u64(0xffff), symbol: svc + "::fault"}]
+        let resolvedSym = prof.resolvePcSymbol(&v.symTbl, rip)
+        let frameSym = if len(resolvedSym) > 0 && !strings.startsWith(&resolvedSym, "0x") { resolvedSym } else { svc + "::fault" }
+        let frms: []ffdc.CrashFrame = [ffdc.CrashFrame{pc: rip, relOffset: rip & u64(0xffff), symbol: frameSym}]
         let bidStr = v.tenantTag + ":" + svc + "-build"
         let bid = bidStr.bytes()
         let rawStk = array(64, byte(0))
-        let tailStr = "CRASH tenant=" + v.tenantTag + " svc=" + svc + " sig=" + sig.toStr()
+        let tailStr = "CRASH tenant=" + v.tenantTag + " svc=" + svc + " sig=" + signalName(sig)
         let tail = tailStr.bytes()
         let dec = v.dae.recordCrash(tsNs, svcId, bid, sig, &frms, &v.flight, &rawStk, tail)
         let _a = v.slo.evalCrash(&svc, dec.symptomHash, tsNs)
         if dec.capturedFull {
-            v.tsdb.recordEvent(tsNs, &svc, "crash sig=" + sig.toStr(), "crash")
+            v.tsdb.recordEvent(tsNs, &svc, "crash " + signalName(sig), "crash")
         }
-        let msg = "FATAL crash tenant=" + v.tenantTag + " svc=" + svc + " sig=" + sig.toStr() + " symptom=" + u64Hex(dec.symptomHash)
+        let msg = "FATAL crash tenant=" + v.tenantTag + " svc=" + svc + " sig=" + signalName(sig) + " symptom=" + u64Hex(dec.symptomHash)
         v.logStore.ingestLine(tsNs, svcId, instId, u32(nodeId), logs.STREAM_STDERR, &msg)
         return
     }
@@ -338,6 +459,7 @@ pub fn (v: mut &TenantVault) ingestEvent(
         let latUs = u64(rU32(pay, 12))
         let dstName = v.svcLabel(dstSvc)
         let key = svc + "->" + dstName + ":" + port.toStr()
+        if v.edges.get(&key).isNone() && v.edges.size() >= MAX_VAULT_EDGES { return }
         var row = match v.edges.get(&key) {
             Some(r) { r }
             None {
@@ -359,6 +481,25 @@ pub fn (v: mut &TenantVault) ingestEvent(
         return
     }
     if recType == REC_WLM_DELAY {
+        // Support real Ring-0 REC_WLM_DELAY ABI (u32 counters at pay[12..32], H2) as well as synthetic single-byte ticks.
+        let cpuR = rU32(pay, 12)
+        let cpuQ = rU32(pay, 16)
+        let netD = rU32(pay, 20)
+        let nvme = rU32(pay, 24)
+        let lockW = rU32(pay, 28)
+        let abiTot = cpuR +% cpuQ +% netD +% nvme +% lockW
+        if pay[0] == byte(0) && abiTot > u32(0) {
+            v.wlm.put(svcId, ui.UiWlmRow{
+                service: svc.clone(),
+                cpuRunPct: pctOfU32(cpuR, abiTot),
+                cpuQueuePct: pctOfU32(cpuQ, abiTot),
+                netDownPct: pctOfU32(netD, abiTot),
+                nvmePct: pctOfU32(nvme, abiTot),
+                lockPct: pctOfU32(lockW, abiTot),
+                idleSkippedTicks: u64(0)
+            })
+            return
+        }
         let state = pay[0]
         var w = match v.wlm.get(&svcId) {
             Some(r) { r }
@@ -376,6 +517,41 @@ pub fn (v: mut &TenantVault) ingestEvent(
         else if state == byte(5) { w.lockPct += 1 }
         else { w.idleSkippedTicks += u64(1) }
         v.wlm.put(svcId, w)
+        return
+    }
+    if recType == REC_PROFILE_TICK {
+        let rip = rU64(pay, 8)
+        let sampleId = byte((flags >> 8) & u16(0xff))
+        let trunc = (flags & REC_F_TRUNCATED) != u16(0)
+        let pKey = (u64(instId) << 8) | u64(sampleId)
+        if v.pendingProf.size() < MAX_VAULT_PENDING {
+            v.pendingProf.put(pKey, PendingProf{sampleId: sampleId, svcId: svcId, rip: rip, pcs: [rip]})
+        }
+        if trunc && v.flame.counts.size() < MAX_VAULT_FLAMES {
+            let single: []u64 = [rip]
+            v.flame.addSample(&v.symTbl, &single, true)
+        }
+        return
+    }
+    if recType == REC_PROFILE_STACK {
+        let sampleId = byte((flags >> 8) & u16(0xff))
+        let pKey = (u64(instId) << 8) | u64(sampleId)
+        let nPcs = int(payLen) / 8
+        var pcs: []u64 = []
+        match v.pendingProf.get(&pKey) {
+            Some(p) { for x in &p.pcs { append(mut &pcs, x) } }
+            None {}
+        }
+        for i in 0..nPcs {
+            if i * 8 + 8 <= len(pay) {
+                let pc = rU64(pay, i * 8)
+                if pc != u64(0) { append(mut &pcs, pc) }
+            }
+        }
+        if len(pcs) > 0 && v.flame.counts.size() < MAX_VAULT_FLAMES {
+            v.flame.addSample(&v.symTbl, &pcs, false)
+            v.pendingProf.remove(&pKey)
+        }
         return
     }
 }
@@ -411,6 +587,58 @@ fn collectVaultIntoSnapshot(
             None {}
         }
     }
+    // Enclave QoS Class + Assigned vs. Live Consumed Shares
+    var totalShareWeight = 0
+    for ek in v.enclaves.keys() {
+        match v.enclaves.get(&ek) {
+            Some(en) { totalShareWeight += if en.assignedShareWeight > 0 { en.assignedShareWeight } else { 100 } }
+            None {}
+        }
+    }
+    if totalShareWeight <= 0 { totalShareWeight = 100 }
+    for ek in v.enclaves.keys() {
+        match v.enclaves.get(&ek) {
+            Some(en) {
+                let w = if en.assignedShareWeight > 0 { en.assignedShareWeight } else { 100 }
+                let assignedPct = (w * 100) / totalShareWeight
+                var usedPct = en.usedSharePct
+                var queuePct = 0
+                match v.wlm.get(&ek) {
+                    Some(wr) {
+                        queuePct = wr.cpuQueuePct
+                        if usedPct == 0 {
+                            usedPct = wr.cpuRunPct + wr.cpuQueuePct
+                        }
+                    }
+                    None {}
+                }
+                var status = "WITHIN SHARE"
+                if queuePct >= 18 || (assignedPct > 0 && usedPct > assignedPct + 12) {
+                    status = "THROTTLED"
+                } else if (assignedPct > 0 && usedPct >= assignedPct - 6 && usedPct <= assignedPct) ||
+                          (en.urgentBudgetPct > 0 && en.urgentUsedPct >= en.urgentBudgetPct - 3) {
+                    status = "NEAR CEILING"
+                } else if assignedPct > 0 && usedPct > assignedPct {
+                    status = "BORROWING"
+                }
+                append(mut &snap.enclaves, ui.UiEnclaveRow{
+                    service: pfx + en.service,
+                    enclaveClass: qosClassName(en.qosClass),
+                    coupling: couplingName(en.coupling),
+                    assignedShareWeight: w,
+                    assignedSharePct: assignedPct,
+                    usedSharePct: usedPct,
+                    urgentBudgetPct: en.urgentBudgetPct,
+                    urgentUsedPct: en.urgentUsedPct,
+                    memUsedMb: en.memUsedMb,
+                    memQuotaMb: en.memQuotaMb,
+                    status: status
+                })
+            }
+            None {}
+        }
+    }
+
     for k in v.dae.buckets.keys() {
         match v.dae.buckets.get(&k) {
             Some(b) {
@@ -420,7 +648,7 @@ fn collectVaultIntoSnapshot(
                 for sn in &v.dae.snapshots {
                     if sn.symptomHash == b.symptomHash {
                         if len(sn.stderrTail) > 0 { tailText = strFromBytes(&sn.stderrTail) }
-                        if sn.sigOrExit == 11 { sigLabel = "SIGSEGV" }
+                        sigLabel = signalName(sn.sigOrExit)
                     }
                 }
                 append(mut &snap.crashes, ui.UiCrashRow{
@@ -564,13 +792,58 @@ pub fn (h: mut &MultiTenantWatchHub) registerService(
     }
 }
 
+pub fn (h: mut &MultiTenantWatchHub) configureTenantPolicy(
+    orgName: &str, teamName: &str, uidBase: int, shareWeight: int, urgentBudgetPct: int,
+    maxQosClass: int, maxMemPages: int, maxReplicas: int
+) {
+    let key = tenantKey(orgName, teamName)
+    let idx = h.vaultIdx.getOr(&key, -1)
+    if idx < 0 || idx >= len(h.vaults) { return }
+    if uidBase > 0 { h.vaults[idx].uidBase = uidBase }
+    if shareWeight > 0 { h.vaults[idx].shareWeight = shareWeight }
+    if urgentBudgetPct >= 0 { h.vaults[idx].urgentBudgetPct = urgentBudgetPct }
+    if maxQosClass >= 0 { h.vaults[idx].maxQosClass = maxQosClass }
+    if maxMemPages > 0 { h.vaults[idx].maxMemPages = maxMemPages }
+    if maxReplicas > 0 { h.vaults[idx].maxReplicas = maxReplicas }
+    h.vaults[idx].revoked = false
+}
+
+pub fn (h: mut &MultiTenantWatchHub) revokeTenant(orgName: &str, teamName: &str) {
+    let key = tenantKey(orgName, teamName)
+    let idx = h.vaultIdx.getOr(&key, -1)
+    if idx >= 0 && idx < len(h.vaults) {
+        h.vaults[idx].revoked = true
+    }
+}
+
+pub fn (h: &MultiTenantWatchHub) findVaultIndexByUid(peerUid: i32): int {
+    if peerUid >= i32(0) {
+        let u = int(peerUid)
+        for i in 0..len(h.vaults) {
+            let v = &h.vaults[i]
+            if v.orgName == "_system" || v.revoked || v.uidBase <= 0 { continue }
+            if u >= v.uidBase && u < v.uidBase + 1000 {
+                return i
+            }
+        }
+    }
+    return h.vaultIdx.getOr("_system/kernel", 0)
+}
+
 pub fn (h: mut &MultiTenantWatchHub) ingestRingEvent(
     recType: u16, tsNs: u64, svcId: u32, instId: u32, nodeId: u16, qosClass: byte, pay: &[byte]
+) {
+    h.ingestRingEventWithFlags(recType, tsNs, svcId, instId, nodeId, qosClass, u16(0), byte(32), pay)
+}
+
+pub fn (h: mut &MultiTenantWatchHub) ingestRingEventWithFlags(
+    recType: u16, tsNs: u64, svcId: u32, instId: u32, nodeId: u16,
+    qosClass: byte, flags: u16, payLen: byte, pay: &[byte]
 ) {
     let ownerKey = h.serviceOwner.getOr(&svcId, "_system/kernel")
     let idx = h.vaultIdx.getOr(&ownerKey, -1)
     if idx >= 0 && idx < len(h.vaults) {
-        h.vaults[idx].ingestEvent(recType, tsNs, svcId, instId, nodeId, qosClass, pay)
+        h.vaults[idx].ingestEventWithFlags(recType, tsNs, svcId, instId, nodeId, qosClass, flags, payLen, pay)
     }
 }
 
@@ -629,13 +902,17 @@ fn lowerAscii(s: &str): str {
 }
 
 // Parse verified principal headers forwarded by LexPlex over localhost (fail-closed SCOPE_DENY if absent/invalid).
-pub fn principalFromHeaders(rawHttp: &str): WatchPrincipal {
+// When authSecretHex is non-empty, requires a valid HMAC-SHA256 X-LexWatch-Auth header bound to (scope, org, team, teamId, method, pathWithQuery) (C1).
+pub fn principalFromHeadersVerified(
+    rawHttp: &str, method: &str, pathWithQuery: &str, authSecretHex: &str
+): WatchPrincipal {
     let hdrEnd = strings.indexOf(rawHttp, "\r\n\r\n", 0)
     let hdrPart = if hdrEnd > 0 { rawHttp[0..hdrEnd].toStr() } else { rawHttp.clone() }
     let lines = strings.split(&hdrPart, "\r\n")
     var scopeStr = ""
     var orgStr = ""
     var teamStr = ""
+    var authMac = ""
     var teamId = 0
     for i in 1..len(lines) {
         let ln = lines[i]
@@ -646,8 +923,14 @@ pub fn principalFromHeaders(rawHttp: &str): WatchPrincipal {
         if k == "x-lexwatch-scope" { scopeStr = v }
         else if k == "x-lexwatch-org" { orgStr = v }
         else if k == "x-lexwatch-team" { teamStr = v }
+        else if k == "x-lexwatch-auth" { authMac = v }
         else if k == "x-lexwatch-teamid" {
             teamId = strings.parseIntOpt(&v).unwrapOr(0)
+        }
+    }
+    if len(authSecretHex) > 0 {
+        if !conf.verifyWatchAuthMac(authSecretHex, &authMac, &scopeStr, &orgStr, &teamStr, teamId, method, pathWithQuery) {
+            return denyPrincipal()
         }
     }
     if scopeStr == "operator" { return operatorPrincipal() }
@@ -658,6 +941,31 @@ pub fn principalFromHeaders(rawHttp: &str): WatchPrincipal {
         return teamPrincipal(&orgStr, teamId, &teamStr, false)
     }
     return denyPrincipal()
+}
+
+pub fn principalFromHeaders(rawHttp: &str): WatchPrincipal {
+    return principalFromHeadersVerified(rawHttp, "", "", "")
+}
+
+pub fn verifyInternalAuth(
+    rawHttp: &str, method: &str, pathWithQuery: &str, authSecretHex: &str
+): bool {
+    if len(authSecretHex) == 0 { return true }
+    let hdrEnd = strings.indexOf(rawHttp, "\r\n\r\n", 0)
+    let hdrPart = if hdrEnd > 0 { rawHttp[0..hdrEnd].toStr() } else { rawHttp.clone() }
+    let lines = strings.split(&hdrPart, "\r\n")
+    var authMac = ""
+    for i in 1..len(lines) {
+        let ln = lines[i]
+        let col = strings.indexOf(&ln, ":", 0)
+        if col <= 0 { continue }
+        let k = lowerAscii(&strings.trim(ln[0..col]))
+        if k == "x-lexwatch-auth" {
+            authMac = strings.trim(ln[(col + 1)..len(ln)])
+            break
+        }
+    }
+    return conf.verifyWatchAuthMac(authSecretHex, &authMac, "internal", "*", "*", 0, method, pathWithQuery)
 }
 
 pub fn (h: &MultiTenantWatchHub) renderScopedTriage(
@@ -676,6 +984,7 @@ pub fn (h: &MultiTenantWatchHub) renderScopedTriage(
         focusService: focusService.clone(),
         edges: [],
         wlm: [],
+        enclaves: [],
         crashes: [],
         logQuery: logQuery.clone(),
         logChunksTotal: 0,
@@ -710,7 +1019,7 @@ pub fn (h: &MultiTenantWatchHub) renderScopedTriage(
 
 fn httpResp(status: &str, ctype: &str, body: &str): str {
     return "HTTP/1.1 " + status + "\r\nContent-Type: " + ctype +
-           "\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: " +
+           "\r\nContent-Length: " +
            len(body).toStr() + "\r\nConnection: close\r\n\r\n" + body
 }
 
@@ -792,6 +1101,9 @@ pub fn handleScopedHttpRequest(
         if idx < 0 || idx >= len(h.vaults) {
             return httpResp("404 Not Found", "application/json", "{\"ok\":false,\"error\":\"TENANT_NOT_FOUND\"}\n")
         }
+        if h.vaults[idx].revoked && principal.scope != SCOPE_OPERATOR {
+            return httpResp("403 Forbidden", "application/json", "{\"ok\":false,\"error\":\"TENANT_REVOKED\"}\n")
+        }
         let v = &h.vaults[idx]
         var js = "{\"ok\":true,\"org\":\"" + conf.jsonEscape(org) + "\",\"team\":\"" + conf.jsonEscape(team) +
                  "\",\"encrypted\":" + (if len(v.encKey32) == 32 { "true" } else { "false" }) +
@@ -869,8 +1181,12 @@ pub fn handleScopedHttpRequest(
                 return httpResp("403 Forbidden", "application/json", "{\"ok\":false,\"error\":\"TENANT_FORBIDDEN\"}\n")
             }
             let tk = tenantKey(org, team)
-            if h.vaultIdx.get(&tk).isNone() {
+            let vIdx = h.vaultIdx.getOr(&tk, -1)
+            if vIdx < 0 || vIdx >= len(h.vaults) {
                 return httpResp("404 Not Found", "application/json", "{\"ok\":false,\"error\":\"TENANT_NOT_FOUND\"}\n")
+            }
+            if h.vaults[vIdx].revoked && principal.scope != SCOPE_OPERATOR {
+                return httpResp("403 Forbidden", "application/json", "{\"ok\":false,\"error\":\"TENANT_REVOKED\"}\n")
             }
             let keys: []str = [tk]
             let scopeTitle = org + " / " + team
@@ -887,8 +1203,12 @@ pub fn handleScopedHttpRequest(
             return httpResp("403 Forbidden", "application/json", "{\"ok\":false,\"error\":\"TENANT_FORBIDDEN\"}\n")
         }
         let tk = tenantKey(&effOrg, &effTeam)
-        if h.vaultIdx.get(&tk).isNone() {
+        let vIdx = h.vaultIdx.getOr(&tk, -1)
+        if vIdx < 0 || vIdx >= len(h.vaults) {
             return httpResp("404 Not Found", "application/json", "{\"ok\":false,\"error\":\"TENANT_NOT_FOUND\"}\n")
+        }
+        if h.vaults[vIdx].revoked && principal.scope != SCOPE_OPERATOR {
+            return httpResp("403 Forbidden", "application/json", "{\"ok\":false,\"error\":\"TENANT_REVOKED\"}\n")
         }
         let keys: []str = [tk]
         let scopeTitle = effOrg + " / " + effTeam
@@ -912,6 +1232,9 @@ pub fn handleScopedHttpRequest(
         let idx = h.vaultIdx.getOr(&tk, -1)
         if idx < 0 || idx >= len(h.vaults) {
             return httpResp("404 Not Found", "application/json", "{\"ok\":false,\"error\":\"TENANT_NOT_FOUND\"}\n")
+        }
+        if h.vaults[idx].revoked && principal.scope != SCOPE_OPERATOR {
+            return httpResp("403 Forbidden", "application/json", "{\"ok\":false,\"error\":\"TENANT_REVOKED\"}\n")
         }
         for sid in h.vaults[idx].svcNames.keys() {
             if h.vaults[idx].svcNames.getOr(&sid, "") == svc {
