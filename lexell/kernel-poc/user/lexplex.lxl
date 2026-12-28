@@ -236,28 +236,45 @@ fn watchSupervisorTask(a: WatchSupArg): int {
     let _mkR = fs.mkdirAll(&runDir)
     let _chR = fs.chmod(&runDir, 493) // 0755
     let otlpSock = runDir + "/otlp.sock"
-    var peersCsv = ""
     let watchPort = a.httpPort + 6
-    a.clusterPeers.with(fn(cp: mut &rt.ClusterPeers) {
-        for p in &cp.peers {
-            if p.id != a.nodeId && len(p.ip) > 0 {
-                if len(peersCsv) > 0 { peersCsv += "," }
-                peersCsv += p.ip + ":" + watchPort.toStr()
-            }
-        }
-    })
     var childPid: i32 = i32(0)
     var activeChildSecret = ""
+    var activePeersCsv = ""
+    var syncedTeamsVer: u64 = u64(0)
+    var needSyncGrants = false
 
     while !conf.isStopping(&a.stopFlag) {
-        // Reload watchAuthSecret in case Raft replicated cluster-shared team_master_key (C2).
-        a.rt.with(fn(r: mut &rt.RuntimeState) { wSec = r.watchAuthSecret.clone() })
-        if childPid > i32(0) && len(wSec) > 0 && wSec != activeChildSecret {
+        // Reload watchAuthSecret, teamsVersion, and dynamic cluster peers off the Raft actor loop (High #1, Low #6)!
+        var curTeamsVer: u64 = u64(0)
+        a.rt.with(fn(r: mut &rt.RuntimeState) {
+            wSec = r.watchAuthSecret.clone()
+            curTeamsVer = r.watchTeamsVersion
+        })
+        var peersCsv = ""
+        a.clusterPeers.with(fn(cp: mut &rt.ClusterPeers) {
+            for p in &cp.peers {
+                if p.id != a.nodeId && len(p.ip) > 0 {
+                    if len(peersCsv) > 0 { peersCsv += "," }
+                    peersCsv += p.ip + ":" + watchPort.toStr()
+                }
+            }
+        })
+        if childPid > i32(0) && ((len(wSec) > 0 && wSec != activeChildSecret) || peersCsv != activePeersCsv) {
+            // Graceful SIGTERM (up to 3s) with guaranteed SIGKILL + reap fallback so old child never orphans (Medium #2)!
             let _kRot = conf.procKill(childPid, i32(15))
-            for _gr in 0..20 {
+            var reaped = false
+            for _gr in 0..60 {
                 var stR: i32 = 0
-                if conf.procWaitpid(childPid, mut &stR, i32(1)) == childPid { break }
+                if conf.procWaitpid(childPid, mut &stR, i32(1)) == childPid { reaped = true; break }
                 let _swr = task.sleep(50)
+            }
+            if !reaped {
+                let _kKill = conf.procKill(childPid, i32(9))
+                for _gk in 0..20 {
+                    var stK: i32 = 0
+                    if conf.procWaitpid(childPid, mut &stK, i32(1)) == childPid { break }
+                    let _swk = task.sleep(25)
+                }
             }
             childPid = i32(0)
         }
@@ -269,6 +286,7 @@ fn watchSupervisorTask(a: WatchSupArg): int {
                 let _rs = fs.rename(&tmpSec, &secFile)
                 activeChildSecret = wSec.clone()
             }
+            activePeersCsv = peersCsv.clone()
             let cBin = conf.cStrBytes(&bin)
             let nodeFlag = "--node=" + a.nodeId.toStr()
             let peersFlag = "--peers=" + peersCsv
@@ -295,6 +313,7 @@ fn watchSupervisorTask(a: WatchSupArg): int {
             }
             if pid > i32(0) {
                 childPid = pid
+                needSyncGrants = true
                 println("[lexplex node " + a.nodeId.toStr() + "] supervised lexwatch pid=" + int(pid).toStr() + " addr=" + wAddr)
                 // Wait up to 2s for LexWatch readiness before syncing active grants + running services (H3)
                 for _w in 0..20 {
@@ -304,15 +323,8 @@ fn watchSupervisorTask(a: WatchSupArg): int {
                         Err(_) {}
                     }
                 }
-                var grants: []conf.TeamGrant = []
                 var svcs: []rt.ManagedSvc = []
                 a.rt.with(fn(r: mut &rt.RuntimeState) {
-                    for k in r.teams.keys() {
-                        match r.teams.get(&k) {
-                            Some(g) { append(mut &grants, g.clone()) }
-                            None {}
-                        }
-                    }
                     for m in &r.managed {
                         if m.pid > i32(0) && len(m.name) > 0 {
                             append(mut &svcs, rt.ManagedSvc{
@@ -335,13 +347,6 @@ fn watchSupervisorTask(a: WatchSupArg): int {
                         }
                     }
                 })
-                for g in &grants {
-                    if conf.optBool(&g.revoked, false) {
-                        rt.watchNotifyTenantRevoke(&wAddr, &wSec, g)
-                    } else {
-                        rt.watchNotifyTenant(&wAddr, &wSec, g)
-                    }
-                }
                 for m in &svcs {
                     let elfP = if len(m.rootDir) > 0 && len(m.launch.execPath) > 0 { m.rootDir + m.launch.execPath } else { m.launch.execPath.clone() }
                     rt.watchNotifyService(&a.rt, &m.name, m.serviceId, m.teamId, &m.teamName, &elfP, m.qosClass, m.coupling, m.memLimitPages)
@@ -357,15 +362,48 @@ fn watchSupervisorTask(a: WatchSupArg): int {
                 continue
             }
         }
+        // Off-actor Raft grant/revocation sync with automatic retry on failure (High #1)!
+        if childPid > i32(0) && (needSyncGrants || curTeamsVer != syncedTeamsVer) {
+            var grants: []conf.TeamGrant = []
+            var targetVer = curTeamsVer
+            a.rt.with(fn(r: mut &rt.RuntimeState) {
+                targetVer = r.watchTeamsVersion
+                for k in r.teams.keys() {
+                    match r.teams.get(&k) {
+                        Some(g) { append(mut &grants, g.clone()) }
+                        None {}
+                    }
+                }
+            })
+            var allOk = true
+            for g in &grants {
+                let ok = if conf.optBool(&g.revoked, false) {
+                    rt.watchNotifyTenantRevokeOk(&wAddr, &activeChildSecret, g)
+                } else {
+                    rt.watchNotifyTenantOk(&wAddr, &activeChildSecret, g)
+                }
+                if !ok { allOk = false }
+            }
+            if allOk {
+                syncedTeamsVer = targetVer
+                needSyncGrants = false
+            }
+        }
         let _sl3 = task.sleep(500)
     }
     if childPid > i32(0) {
-        // Send SIGTERM and wait up to 2s for graceful encrypted checkpoint + kernel detach (H3)
+        // Send SIGTERM (up to 3s) with guaranteed SIGKILL fallback (Medium #2)
         let _k = conf.procKill(childPid, i32(15))
-        for _gt in 0..40 {
+        var reapedEnd = false
+        for _gt in 0..60 {
             var st2: i32 = 0
-            if conf.procWaitpid(childPid, mut &st2, i32(1)) == childPid { break }
+            if conf.procWaitpid(childPid, mut &st2, i32(1)) == childPid { reapedEnd = true; break }
             let _sw = task.sleep(50)
+        }
+        if !reapedEnd {
+            let _kk = conf.procKill(childPid, i32(9))
+            var st3: i32 = 0
+            let _wk = conf.procWaitpid(childPid, mut &st3, i32(0))
         }
     }
     return 0
@@ -485,7 +523,8 @@ fn runDaemon(confPath: &str, sntpServer: &str, cliProfile: Option[hyb.CryptoProf
         desired: rt.newDesired(),
         ffdcCaptureOverrides: newFastMap(),
         watchAddr: os.envOr("LEXWATCH_ADDR", defaultWatchHost + ":" + (cfg.httpPort + 6).toStr()),
-        watchAuthSecret: initWatchSec
+        watchAuthSecret: initWatchSec,
+        watchTeamsVersion: u64(0)
     })
 
     let rootPubHex = conf.toHex(&cfg.operatorRootPub)

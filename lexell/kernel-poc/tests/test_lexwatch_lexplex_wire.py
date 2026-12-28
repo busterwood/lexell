@@ -117,7 +117,23 @@ fn main() {
         exit(4)
     }
 
-    println("PASS lexplex_lexwatch_wire: real rt.watchNotifyTenant/Post/Revoke + HMAC-V2 + 60%/40% node share verified")
+    // Revoke an unregistered org_admin team on a fresh node (Medium #1 tombstone check) -> MUST block targeting acme/payments!
+    let gRevAdmin = conf.TeamGrant{
+        version: 1, teamId: 9, teamName: "revoked-admin", teamPubKey: "00",
+        issuedAtUnix: 1, expiresAtUnix: 9999999999, revokedGen: 1,
+        maxMemoryPages: 32768, maxReplicasTotal: 4, maxTasksPerService: 16, maxQosClass: 2,
+        slaDiskSlotBudgetPct: 10, uidBase: 29000, allowedIngressPorts: [],
+        allowedCrossTeamEgress: [], operatorSig: "", revoked: Some(true),
+        share: Some(100), orgName: Some("acme"), orgAdmin: Some(true)
+    }
+    rt.watchNotifyTenantRevoke(addr, secret, &gRevAdmin)
+    let rRevAdm = httpGetSigned(addr, secret, "org_admin", "acme", "revoked-admin", 9, "/watch/triage/acme/payments/checkout")
+    if !strings.contains(&rRevAdm, "403 Forbidden") {
+        eprintln("FAIL: revoked unregistered org_admin MUST return 403 via tombstone:\n" + rRevAdm)
+        exit(5)
+    }
+
+    println("PASS lexplex_lexwatch_wire: real rt.watchNotifyTenant/Post/Revoke + HMAC-V2 + 60%/40% node share + tombstone verified")
 }
 '''
 
