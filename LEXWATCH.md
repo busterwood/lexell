@@ -6,7 +6,7 @@ Conventional Linux and Kubernetes observability stacks (Datadog, Sentry, Splunk,
 
 Because Lexell controls the syscall boundary ([LexKernel](LEXKERNEL.md)), the identity-aware network fabric (`LexNet`), the process supervisor ([LexPlex](LEXPLEX.md)), and the UI compositor ([LexView](LEXVIEW.md)), **LexWatch** captures APM golden signals, queue-correlated delay attribution, deduplicated crash flight recorders, Bloom-indexed compressed logs, continuous CPU profiles, and dead-man's-switch alerts natively—with **zero hot-path locks, zero Ring-0 allocations, strict `BatchBg` isolation, and zero mandatory guest modification**.
 
-[Architecture](#architecture) · [Multi-Organisation & Multi-Team Separation](#multi-organisation--multi-team-separation) · [Live Screenshots](#live-screenshots-lexview-webgl2) · [Seven Systems Hardening Decisions](#seven-systems-hardening-decisions) · [What It Replaces](#what-lexwatch-replaces) · [Run the Live Demo](#run-the-live-demo--reproduce-screenshots) · [Verification Suite](#deterministic-verification-suite)
+[Architecture](#architecture) · [Multi-Resolution History & Baselines](#multi-resolution-history-baselines--gpu-charts) · [Multi-Organisation & Multi-Team Separation](#multi-organisation--multi-team-separation) · [Live Screenshots](#live-screenshots-lexview-webgl2) · [Seven Systems Hardening Decisions](#seven-systems-hardening-decisions) · [What It Replaces](#what-lexwatch-replaces) · [Run the Live Demo](#run-the-live-demo--reproduce-screenshots) · [Verification Suite](#deterministic-verification-suite)
 
 ---
 
@@ -57,6 +57,18 @@ flowchart LR
 
 ---
 
+## Multi-Resolution History, Baselines & GPU Charts
+
+Point-in-time counters alone cannot tell an operator whether `p99 = 8.5 ms` or `56% CPU` is normal peak traffic or a post-deploy anomaly. LexWatch pairs a per-tenant encrypted time-series & baseline engine ([lexwatch_tsdb.lxl](lexell/kernel-poc/user/lexwatch_tsdb.lxl)) with native WebGL2 GPU charts and sparklines built directly into [LexView](LEXVIEW.md) ([layout.lxl](lexview/engine/layout.lxl)):
+
+- **Multi-Resolution Rollup Tiers:** Every `(service, metric)` automatically rolls up `10s` raw buckets (`1h`) → `1m` (`24h`) → `15m` (`7d`), selectable live via the `15m | 1h | 6h | 24h | 7d` window switcher.
+- **24-Hour Seasonal Baselines ("Normal vs. Unusual"):** Running Welford (`mean ± 2σ`) baselines per hour of day with a spike-dilution guard (`> 1.55×` baseline spikes do not widen the normal envelope) score every signal as `NORMAL`, `ELEVATED (+1.8σ)`, or `UNUSUAL (+3σ / SLA breach)` with exact sigma & multiplier badges.
+- **Timeline Event Correlation:** Deploys (`deploy v42`), new crash signatures (`new crash #a84f`), VIP lease flips (`VIP flip`), and live probes project directly onto chart bucket pins so latency jumps line up visually with their root cause.
+- **Native GPU Charts & Sparklines:** `LexView`'s freestanding `lexview.wasm` renders ```` ```chart ```` (shaded normal band, dashed SLA line, color-coded bars + caps, vertical event pins) and ```` ```sparkstrip ```` (multi-metric GPU sparklines) directly in WebGL2 quads with **0 JavaScript charting libraries** and sub-millisecond layout.
+- **Per-Tenant Encrypted `.lwts` Persistence:** Compressed (`zstd`) and sealed at rest with the tenant's unique SHAKE256 + AES-256-GCM key and AAD (`lwts-v1:<org>/<team>`).
+
+---
+
 ## Multi-Organisation & Multi-Team Separation
 
 LexWatch operates both **standalone on `LexKernel`** (for single-node or bare-metal Linux ELF observability) and **deeply integrated with `LexPlex`'s multi-organisation and multi-team security model** (`user/lexwatch_tenant.lxl`, `user/lexplex_conf.lxl`, `user/lexplex_api.lxl`, `cmd/lexctl.lxl`):
@@ -84,39 +96,47 @@ lexctl --team payments ffdc capture checkout
 
 ## Live Screenshots (`LexView` WebGL2)
 
-All screenshots below are rendered live at **1440×900** by the compiled **`lexview.wasm`** WebGL2 Surface Compositor (`0 ms` layout, zero HTML/DOM layout inside the surface) backed directly by a running native **`lexwatch --demo-serve`** process executing all six subsystems.
+All screenshots below are rendered live at **1440×900** by the compiled **`lexview.wasm`** WebGL2 Surface Compositor (`0 ms` layout, zero HTML/DOM layout or JS charting libraries inside the surface) backed directly by a running native **`lexwatch --demo-serve`** process.
 
-### 1. Live Service Topology, Golden Signals & M:N-Safe WLM Delay Breakdown
+> **Transparency note on demo data vs. live workloads:** In `demo_lexwatch.py`, all observability engines (`zstd` + 2 KiB Bloom search, `.eh_frame` parsing on a real compiled `-O2 -fomit-frame-pointer` ELF64 binary, `DaeEngine`, `TsdbStore` rollups/baselines, `SloEvaluator`, AES-256-GCM dead-man's-switch, `MultiTenantWatchHub`, and `lexview.wasm` GPU chart rendering) execute for real, and the latest `checkout` spike point is measured from a real live local HTTP probe (`POST /watch/ingest/...`). The multi-day seasonal history and service catalog (`gateway`, `checkout`, `postgres`, `match-engine`) are deterministic seeded demo fixtures so the full walkthrough runs on a plain Linux host without booting `LexKernel` in QEMU.
 
-Persistent top triage chrome, Service Topology & DAE Crash Inbox rail, Ring-0 health summary (`0` control drops, `0` hot-path locks, `BatchBg`), L4/L7 edge latency percentiles (`p50`/`p99` from 128-byte HDR histograms), and M:N-safe `WLM` delay attribution with idle Go/Node/Java futex ticks excluded:
+### 1. Live Service Topology, GPU Sparklines, Historical Baseline Chart & WLM Delays
+
+Persistent top chrome with Tenant Scope Switcher (`acme / payments`, `acme (Org)`, `globex / trading`, `Central IT`), View Tabs, Time-Window Switcher (`15m | 1h | 6h | 24h | 7d`), GPU Sparkline Strip (`NORMAL` / `ELEVATED` / `UNUSUAL` vs. baseline), primary GPU baseline chart with `deploy v42` / `new crash` / `VIP flip` markers, L4/L7 topology, and M:N-safe `WLM` breakdown:
 
 ![LexWatch Live Triage Overview rendered in LexView WebGL2](lexell/docs/lexwatch/img/01-triage-overview.png)
 
-### 2. Zero-Scrape Columnar Log Search with Per-Chunk 2 KiB Bloom Filters
+### 2. Historical Trends, Shaded Normal Baseline Bands & Event Correlation
+
+Dedicated **Trends & Baselines** view rendered natively in WebGL2 quads: multi-signal GPU sparklines against normal envelopes, `checkout` p99 spiking sharply out of its shaded green normal band and across the dashed `SLA 5000us` threshold immediately after `deploy v42` (followed by `new crash #a84f` and `VIP flip`), contrasted directly with `postgres` staying `NORMAL` inside its seasonal baseline:
+
+![LexWatch Historical Trends, Normal Baseline Bands and GPU Sparklines in LexView WebGL2](lexell/docs/lexwatch/img/07-trends-baselines.png)
+
+### 3. Zero-Scrape Columnar Log Search with Per-Chunk 2 KiB Bloom Filters
 
 Querying `10.198.42.207` (embedded inside `peer=10.198.42.207:8080`) across **13,549 log records** packed into **25 time-partitioned `zstd` chunks** (`1.37 MB` raw → `52.8 KB` compressed, **`25.9×` ratio**): **24 of 25 chunks (96%) are skipped in RAM** without calling `zstd.decompress`, returning the exact match with **0% false negatives**:
 
 ![LexWatch Bloom-Accelerated Columnar Log Search in LexView WebGL2](lexell/docs/lexwatch/img/02-bloom-log-search.png)
 
-### 3. Hardened Crash Deduplication (`DAE`) & Flight Recorder (`FFDC`)
+### 4. Hardened Crash Deduplication (`DAE`) & Flight Recorder (`FFDC`)
 
 **1,007 recurring `SIGABRT` crashes** collapsed into **6 full dumps** (`#1, #10, #100, #1,000` + hourly virtual-clock re-sample + manual `lexctl ffdc capture`), with runtime panic wrappers (`abort`, `rust_begin_unwind`, `runtime.gopanic`) stripped from `SymptomHash` and the final pre-exit `stderr` panic line preserved via synchronous EOF pipe draining:
 
 ![LexWatch Deduplicated DAE/FFDC Crash Inbox in LexView WebGL2](lexell/docs/lexwatch/img/03-ffdc-crash-inbox.png)
 
-### 4. Tiered Continuous CPU Profiling (Ring-0 `%rbp` + Pre-Parsed `.eh_frame`)
+### 5. Tiered Continuous CPU Profiling (Ring-0 `%rbp` + Pre-Parsed `.eh_frame`)
 
 Combines Tier-1 Ring-0 non-faulting `%rbp` walks (zero 8 KiB stack copies) with Tier-2 user-space `.eh_frame` DWARF CFI parsed **once** from a real `-O2 -fomit-frame-pointer` ELF64 binary (`1 CIE, 6 FDEs → 19 flat sorted PC rows`) into O(log N) binary-searchable call stacks:
 
 ![LexWatch Tiered Continuous CPU Profile and Folded Flamegraph in LexView WebGL2](lexell/docs/lexwatch/img/04-cpu-flamegraph.png)
 
-### 5. OTLP / Prometheus Edge Shim, Declarative SLO Webhooks & AES-256-GCM Dead-Man's-Switch
+### 6. OTLP / Prometheus Edge Shim, Declarative SLO Webhooks & AES-256-GCM Dead-Man's-Switch
 
 Rendered here in LexView's **Nordic** light theme: local `AF_UNIX` OTLP/HTTP ingest (gauge, sum, histogram, spans), local `/metrics` Prometheus scrape (`pg_stat_statements`, quoted `{id}` labels, scientific notation), all 4 declarative SLO webhooks, and the isolated external **AES-256-GCM Dead-Man's-Switch** firing on simulated cluster silence after rejecting 3 spoofed/replayed/stale packets:
 
 ![LexWatch OTLP Edge Shim, SLO Webhooks and Dead-Man's-Switch in LexView Nordic Theme](lexell/docs/lexwatch/img/05-slo-deadman-alerts.png)
 
-### 6. Multi-Organisation & Multi-Team Tenant Isolation (`globex / trading`)
+### 7. Multi-Organisation & Multi-Team Tenant Isolation (`globex / trading`)
 
 Rendered here in LexView's **Obsidian** theme via the live Tenant Scope Switcher: viewing Organisation **`globex`** / Team **`trading`** (`fix-gw -> match-engine:9001`, `match-engine -> risk-db:5432`) in its own AES-256-GCM encrypted vault with zero visibility into Organisation **`acme`**'s services, crashes, or logs:
 
@@ -149,6 +169,7 @@ Rendered here in LexView's **Obsidian** theme via the live Tenant Scope Switcher
 | Continuous profiler & dashboards | Pyroscope / Grafana | Ring-0 `%rbp` + pre-parsed `.eh_frame` flat table + `LexView` `.lexsh`/`.lexd` UI | [lexwatch_prof.lxl](lexell/kernel-poc/user/lexwatch_prof.lxl) · [lexwatch_ui.lxl](lexell/kernel-poc/user/lexwatch_ui.lxl) · [lexwatch.lexsh](lexview/web/demos/lexwatch.lexsh) |
 | Domain metrics & alerting | Custom exporters + Alertmanager | Local `AF_UNIX` OTLP + `/metrics` shim, 4 SLO webhooks, AES-256-GCM dead-man's-switch | [lexwatch_edge.lxl](lexell/kernel-poc/user/lexwatch_edge.lxl) |
 | Multi-org & multi-team isolation | Separate Datadog orgs / Splunk indexes / RBAC proxies | Signed `TeamGrant.orgName`/`orgAdmin`, fail-closed RBAC, per-`(org,team)` SHAKE256 + AES-256-GCM `.lwchunk` v2 vaults & quotas | [lexwatch_tenant.lxl](lexell/kernel-poc/user/lexwatch_tenant.lxl) · [lexplex_api.lxl](lexell/kernel-poc/user/lexplex_api.lxl) |
+| Time-series history, baselines & charts | Prometheus TSDB / Datadog Anomaly Monitors / Grafana | Multi-resolution `10s/1m/15m` encrypted `.lwts` TSDB, 24h seasonal Welford baselines, native `LexView` WebGL2 `chart` & `sparkstrip` | [lexwatch_tsdb.lxl](lexell/kernel-poc/user/lexwatch_tsdb.lxl) · [layout.lxl](lexview/engine/layout.lxl) |
 
 ---
 
@@ -166,7 +187,7 @@ python3 lexell/kernel-poc/tools/demo_lexwatch.py --port 8099
 # Try clicking services in the topology rail, switching views, typing
 # "10.198.42.207" or "ORD-77319044821" in the Bloom search bar, or clicking "Capture FFDC".
 
-# 3. Re-capture all 6 real WebGL2 screenshots headlessly via Chromium
+# 3. Re-capture all 7 real WebGL2 screenshots headlessly via Chromium
 python3 lexell/kernel-poc/tools/demo_lexwatch.py --screenshots lexell/docs/lexwatch/img
 ```
 
@@ -200,6 +221,9 @@ python3 lexell/kernel-poc/tests/test_lexwatch_edge.py
 
 # Multi-Org & Multi-Team Separation: PQC TeamGrant orgName/orgAdmin, 403 RBAC, AES-256-GCM v2 vaults & quotas
 python3 lexell/kernel-poc/tests/test_lexwatch_multitenant.py
+
+# Multi-Resolution TSDB, 24h Seasonal Baselines, Encrypted .lwts & Live HTTP Probe GPU Charts
+python3 lexell/kernel-poc/tests/test_lexwatch_tsdb.py
 
 # Full kernel subsystem regression suite (includes syscall compatibility doc check)
 python3 lexell/kernel-poc/tests/test_kernel_subsystems.py

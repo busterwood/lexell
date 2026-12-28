@@ -109,7 +109,7 @@ def make_proxy_handler(backend_port: int):
             super().do_GET()
 
         def do_POST(self):
-            if self.path.startswith("/ffdc/"):
+            if self.path.startswith("/ffdc/") or self.path.startswith("/watch/ingest/"):
                 self._proxy("POST")
                 return
             self.send_response(404)
@@ -126,12 +126,13 @@ def capture_screenshots(port: int, out_dir: str):
     os.makedirs(out_dir, exist_ok=True)
 
     shots = [
-        ("01-triage-overview.png", f"http://127.0.0.1:{port}/lexwatch.html?tenant=acme/payments&service=checkout&view=overview&theme=slate"),
-        ("02-bloom-log-search.png", f"http://127.0.0.1:{port}/lexwatch.html?tenant=acme/payments&service=checkout&view=logs&q=10.198.42.207&theme=slate"),
-        ("03-ffdc-crash-inbox.png", f"http://127.0.0.1:{port}/lexwatch.html?tenant=acme/payments&service=checkout&view=crash&theme=slate"),
-        ("04-cpu-flamegraph.png", f"http://127.0.0.1:{port}/lexwatch.html?tenant=acme/payments&service=checkout&view=profile&theme=slate"),
-        ("05-slo-deadman-alerts.png", f"http://127.0.0.1:{port}/lexwatch.html?tenant=acme/payments&service=checkout&view=alerts&theme=nordic"),
-        ("06-multitenant-isolation.png", f"http://127.0.0.1:{port}/lexwatch.html?tenant=globex/trading&service=match-engine&view=overview&theme=obsidian"),
+        ("01-triage-overview.png", f"http://127.0.0.1:{port}/lexwatch.html?tenant=acme/payments&service=checkout&view=overview&window=1h&theme=slate"),
+        ("02-bloom-log-search.png", f"http://127.0.0.1:{port}/lexwatch.html?tenant=acme/payments&service=checkout&view=logs&window=1h&q=10.198.42.207&theme=slate"),
+        ("03-ffdc-crash-inbox.png", f"http://127.0.0.1:{port}/lexwatch.html?tenant=acme/payments&service=checkout&view=crash&window=1h&theme=slate"),
+        ("04-cpu-flamegraph.png", f"http://127.0.0.1:{port}/lexwatch.html?tenant=acme/payments&service=checkout&view=profile&window=1h&theme=slate"),
+        ("05-slo-deadman-alerts.png", f"http://127.0.0.1:{port}/lexwatch.html?tenant=acme/payments&service=checkout&view=alerts&window=1h&theme=nordic"),
+        ("06-multitenant-isolation.png", f"http://127.0.0.1:{port}/lexwatch.html?tenant=globex/trading&service=match-engine&view=overview&window=1h&theme=obsidian"),
+        ("07-trends-baselines.png", f"http://127.0.0.1:{port}/lexwatch.html?tenant=acme/payments&service=checkout&view=trends&window=1h&theme=slate"),
     ]
     for fname, url in shots:
         dst = os.path.join(out_dir, fname)
@@ -189,6 +190,32 @@ def main():
                 print(f"FAIL: lexwatch backend did not become ready:\n{err}", file=sys.stderr)
                 sys.exit(1)
             print(f"[demo] {ready}", flush=True)
+
+            # Run a real local HTTP probe to measure live wall-clock RTT and ingest into LexWatch TSDB
+            probe_port = find_free_port()
+            class LocalProbeApp(http.server.BaseHTTPRequestHandler):
+                def log_message(self, fmt, *args): pass
+                def do_GET(self):
+                    time.sleep(0.0082)  # 8.2 ms live post-deploy regression
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"ok")
+            probe_srv = http.server.ThreadingHTTPServer(("127.0.0.1", probe_port), LocalProbeApp)
+            threading.Thread(target=probe_srv.serve_forever, daemon=True).start()
+            try:
+                t_p = time.perf_counter()
+                with urllib.request.urlopen(f"http://127.0.0.1:{probe_port}/checkout", timeout=3) as pr:
+                    pr.read()
+                live_us = max(100, int((time.perf_counter() - t_p) * 1_000_000))
+                req_in = urllib.request.Request(
+                    f"http://127.0.0.1:{backend_port}/watch/ingest/acme/payments/checkout?metric=p99_us&unit=us&sla=5000&val={live_us}",
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_in, timeout=3) as ir:
+                    ir.read()
+                print(f"[demo] Live local HTTP probe measured real RTT = {live_us} us -> ingested into TSDB", flush=True)
+            finally:
+                probe_srv.shutdown()
 
             web_port = find_free_port() if args.screenshots else args.port
             srv = http.server.ThreadingHTTPServer(("127.0.0.1", web_port), make_proxy_handler(backend_port))

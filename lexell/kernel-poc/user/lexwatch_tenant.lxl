@@ -28,6 +28,7 @@ import "./lexwatch_logs" as logs
 import "./lexwatch_prof" as prof
 import "./lexwatch_ui" as ui
 import "./lexwatch_edge" as edge
+import "./lexwatch_tsdb" as tsdb
 
 pub const SCOPE_DENY: int      = 0
 pub const SCOPE_TEAM: int      = 1
@@ -197,6 +198,8 @@ pub type TenantVault = record {
     pub promRecords: int
     pub deadManRejected: u64
     pub totalIngested: u64
+    pub tsdb: tsdb.TsdbStore
+    pub latestTsNs: u64
 }
 
 pub fn newTenantVault(
@@ -241,7 +244,9 @@ pub fn newTenantVault(
         otlpRecords: 0,
         promRecords: 0,
         deadManRejected: u64(0),
-        totalIngested: u64(0)
+        totalIngested: u64(0),
+        tsdb: tsdb.newTsdbStore(&tag, &dir, &key32),
+        latestTsNs: u64(0)
     }
 }
 
@@ -255,6 +260,7 @@ pub fn (v: mut &TenantVault) ingestEvent(
     recType: u16, tsNs: u64, svcId: u32, instId: u32, nodeId: u16, qosClass: byte, pay: &[byte]
 ) {
     v.totalIngested = v.totalIngested +% u64(1)
+    if tsNs > v.latestTsNs { v.latestTsNs = tsNs }
     let svc = v.svcLabel(svcId)
 
     if recType == REC_CRASH_SIGNAL {
@@ -269,6 +275,9 @@ pub fn (v: mut &TenantVault) ingestEvent(
         let tail = tailStr.bytes()
         let dec = v.dae.recordCrash(tsNs, svcId, bid, sig, &frms, &v.flight, &rawStk, tail)
         let _a = v.slo.evalCrash(&svc, dec.symptomHash, tsNs)
+        if dec.capturedFull {
+            v.tsdb.recordEvent(tsNs, &svc, "crash sig=" + sig.toStr(), "crash")
+        }
         let msg = "FATAL crash tenant=" + v.tenantTag + " svc=" + svc + " sig=" + sig.toStr() + " symptom=" + u64Hex(dec.symptomHash)
         v.logStore.ingestLine(tsNs, svcId, instId, u32(nodeId), logs.STREAM_STDERR, &msg)
         return
@@ -283,6 +292,7 @@ pub fn (v: mut &TenantVault) ingestEvent(
     }
     if recType == REC_VIP_LEASE_FLIP {
         let _a = v.slo.evalVipLeaseLoss(&svc, rU32(pay, 0), "vip_lease_flip", tsNs)
+        v.tsdb.recordEvent(tsNs, &svc, "VIP flip", "vip")
         let msg = "WARN vip_lease_flip tenant=" + v.tenantTag + " svc=" + svc
         v.logStore.ingestLine(tsNs, svcId, instId, u32(nodeId), logs.STREAM_STDERR, &msg)
         return
@@ -312,6 +322,10 @@ pub fn (v: mut &TenantVault) ingestEvent(
         if l7Status >= 500 { row.err5xx += u64(1) }
         if latUs > row.p99Us { row.p99Us = latUs }
         v.edges.put(key, row)
+        v.tsdb.recordSample(tsNs, &svc, "p99_us", "us", 5000.0f, float(int(latUs)))
+        if l7Status >= 500 {
+            v.tsdb.recordSample(tsNs, &svc, "err5xx", "/m", 5.0f, 1.0f)
+        }
         let _a = v.slo.evalLatencySla(&svc, qosClass, latUs, tsNs)
         return
     }
@@ -340,6 +354,7 @@ pub fn (v: mut &TenantVault) ingestEvent(
 fn collectVaultIntoSnapshot(
     v: &TenantVault,
     logQuery: &str,
+    winLabel: &str,
     snap: mut &ui.TriageSnapshot,
     prefixTenant: bool
 ) {
@@ -436,6 +451,22 @@ fn collectVaultIntoSnapshot(
     snap.otlpRecords += v.otlpRecords
     snap.promRecords += v.promRecords
     snap.deadManRejected = snap.deadManRejected +% v.deadManRejected
+
+    // Append GPU sparkline rows & historical baseline charts from this tenant's isolated TSDB
+    let evalNow = if v.latestTsNs > u64(0) { v.latestTsNs } else { u64(6) * u64(86400) * u64(1_000_000_000) }
+    for si in 0..len(v.tsdb.series) {
+        let s = &v.tsdb.series[si]
+        let disp = pfx + s.service + " " + s.metric
+        let srow = v.tsdb.renderSparkRow(&s.key, &disp, winLabel, evalNow)
+        if len(srow) > 0 && len(snap.sparkRows) < 8 {
+            append(mut &snap.sparkRows, srow)
+        }
+        if len(snap.chartBlocks) < 4 {
+            let cTitle = pfx + s.service + " · " + s.metric + " (" + s.unit + ")"
+            let cblk = v.tsdb.renderChartBlock(&s.key, &cTitle, winLabel, evalNow, 36)
+            if len(cblk) > 0 { append(mut &snap.chartBlocks, cblk) }
+        }
+    }
 }
 
 // ---- Multi-Tenant Watch Hub (Organisations + Teams + Operator Isolation)
@@ -518,13 +549,15 @@ pub fn (h: &MultiTenantWatchHub) renderScopedTriage(
     titleScope: &str,
     focusService: &str,
     view: &str,
+    winLabel: &str,
     logQuery: &str,
     vaultKeys: &[]str,
     prefixTenant: bool
 ): str {
+    let effWin = if len(winLabel) > 0 { winLabel.clone() } else { "1h" }
     var snap = ui.TriageSnapshot{
         clusterName: h.clusterName + " [" + titleScope + "]",
-        windowLabel: "15m",
+        windowLabel: effWin.clone(),
         focusService: focusService.clone(),
         edges: [],
         wlm: [],
@@ -546,13 +579,15 @@ pub fn (h: &MultiTenantWatchHub) renderScopedTriage(
         alerts: [],
         otlpRecords: 0,
         promRecords: 0,
-        deadManRejected: u64(0)
+        deadManRejected: u64(0),
+        chartBlocks: [],
+        sparkRows: []
     }
 
     for k in vaultKeys {
         let idx = h.vaultIdx.getOr(k, -1)
         if idx >= 0 && idx < len(h.vaults) {
-            collectVaultIntoSnapshot(&h.vaults[idx], logQuery, mut &snap, prefixTenant)
+            collectVaultIntoSnapshot(&h.vaults[idx], logQuery, &effWin, mut &snap, prefixTenant)
         }
     }
     return ui.renderFocusedTriageLexDoc(&snap, view)
@@ -590,11 +625,13 @@ pub fn handleScopedHttpRequest(
     let query = if qPos >= 0 { fullPath[(qPos + 1)..len(fullPath)].toStr() } else { "" }
 
     var view = "overview"
+    var winLabel = "1h"
     var needle = ""
     var qOrg = ""
     var qTeam = ""
     for kv in &strings.split(&query, "&") {
         if strings.startsWith(kv, "view=") { view = urlDecode(&kv[5..len(kv)]) }
+        else if strings.startsWith(kv, "window=") { winLabel = urlDecode(&kv[7..len(kv)]) }
         else if strings.startsWith(kv, "q=") { needle = urlDecode(&kv[2..len(kv)]) }
         else if strings.startsWith(kv, "org=") { qOrg = urlDecode(&kv[4..len(kv)]) }
         else if strings.startsWith(kv, "team=") { qTeam = urlDecode(&kv[5..len(kv)]) }
@@ -634,7 +671,7 @@ pub fn handleScopedHttpRequest(
             for tk in &h.tenantOrder {
                 if tk != "_system/kernel" { append(mut &keys, tk.clone()) }
             }
-            let doc = h.renderScopedTriage("Central IT / All Orgs", "all", &view, &needle, &keys, true)
+            let doc = h.renderScopedTriage("Central IT / All Orgs", "all", &view, &winLabel, &needle, &keys, true)
             return httpResp("200 OK", "text/lex-doc; charset=utf-8", &doc)
         }
         let segs = strings.split(&rest, "/")
@@ -651,7 +688,7 @@ pub fn handleScopedHttpRequest(
                 }
             }
             let scopeTitle = "org:" + org + " / All Teams"
-            let doc = h.renderScopedTriage(&scopeTitle, "all", &view, &needle, &keys, true)
+            let doc = h.renderScopedTriage(&scopeTitle, "all", &view, &winLabel, &needle, &keys, true)
             return httpResp("200 OK", "text/lex-doc; charset=utf-8", &doc)
         }
         if len(segs) >= 2 {
@@ -668,7 +705,7 @@ pub fn handleScopedHttpRequest(
             }
             let keys: []str = [tk]
             let scopeTitle = org + " / " + team
-            let doc = h.renderScopedTriage(&scopeTitle, &svc, &view, &needle, &keys, false)
+            let doc = h.renderScopedTriage(&scopeTitle, &svc, &view, &winLabel, &needle, &keys, false)
             return httpResp("200 OK", "text/lex-doc; charset=utf-8", &doc)
         }
         return httpResp("400 Bad Request", "application/json", "{\"ok\":false,\"error\":\"EXPECTED_ORG_TEAM_PATH\"}\n")
@@ -686,7 +723,7 @@ pub fn handleScopedHttpRequest(
         }
         let keys: []str = [tk]
         let scopeTitle = effOrg + " / " + effTeam
-        let doc = h.renderScopedTriage(&scopeTitle, "all", "logs", &needle, &keys, false)
+        let doc = h.renderScopedTriage(&scopeTitle, "all", "logs", &winLabel, &needle, &keys, false)
         return httpResp("200 OK", "text/lex-doc; charset=utf-8", &doc)
     }
 
