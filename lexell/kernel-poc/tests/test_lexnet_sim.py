@@ -96,6 +96,12 @@ def main() -> int:
                 if res.returncode != 0:
                     raise RuntimeError(f"sealing: {res.stdout}{res.stderr}")
             print("  " + res.stdout.strip())
+            record = Path(td) / "lexplex_record"  # sealed control requests and answers
+            for cmd in ([LXLC, str(KERNEL_POC / "user" / "lexplex_record_test.lxl"), "-O", "-o", str(record)], [str(record)]):
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+                if res.returncode != 0:
+                    raise RuntimeError(f"records: {res.stdout}{res.stderr}")
+            print("  " + res.stdout.strip())
             plan = Path(td) / "lexmesh_plan"  # who changes keys when, and who seals
             for cmd in ([LXLC, str(KERNEL_POC / "user" / "lexmesh_plan_test.lxl"), "-O", "-o", str(plan)], [str(plan)]):
                 res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)

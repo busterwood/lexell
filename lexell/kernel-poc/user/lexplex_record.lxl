@@ -1,0 +1,179 @@
+// lexplex_record.lxl -- seals and opens control requests and their answers
+// (docs/LEXPLEX_CONTROL_ENCRYPTION.md section 5). No I/O here. Keys, counters and the
+// replay window are lexmesh's: a Mesh holds them, with peerSlot(node id) as the address.
+//
+// A message is a header and records of at most 16 KiB of plaintext, each with its tag:
+//     "LXC1" | type | 0 | sender 2 | key number 4 | counter 8 | plaintext length 4
+// The nonce is the counter and the record's number. Every record authenticates the header
+// and the receiver, and an answer also the request it answers.
+//
+// The sender takes a message from request() or response() and calls seal() for each
+// next() bytes. The receiver takes one from openRequest() or openResponse() for the
+// header, reads nextSealed() bytes at a time into open(), and must not act on anything
+// before complete(): only then is the message whole, genuine and new.
+
+import "binary"
+import "crypto_sym" as sym
+import "./lexmesh" as mesh
+
+pub const HEADER: int       = 24
+pub const RECORD: int       = 16384
+pub const TAG: int          = 16
+pub const MAX_PLAIN: int    = 4 * 1024 * 1024  // a request body is at most 2 MiB
+pub const CLIENT: int       = 0xffff           // the sender id of a client's session
+pub const REQUEST: int      = 1
+pub const RESPONSE: int     = 2
+
+// The key store wants an address that is not 0, which a node's id may be.
+pub fn peerSlot(id: int): int { return id + 1 }
+
+pub type Msg = record {
+    pub from: int
+    pub to: int
+    pub kind: int
+    pub keyId: int
+    pub counter: int
+    pub length: int             // of the plaintext
+    pub done: int               // of it sealed or opened
+    pub header: []byte
+    pub dead: bool              // a record was refused: nothing more
+    gcm: sym.AesGcm
+    index: int                  // of the next record
+    nonce: []byte
+    aad: []byte
+    tag: []byte
+}
+
+// The plaintext of the next record, 0 when all are through.
+pub fn (s: &Msg) next(): int {
+    let left = s.length - s.done
+    return if s.dead { 0 } else if left > RECORD { RECORD } else { left }
+}
+
+// What the next record is on the wire.
+pub fn (s: &Msg) nextSealed(): int {
+    let n = s.next()
+    return if n == 0 { 0 } else { n + TAG }
+}
+
+pub fn (s: &Msg) complete(): bool { return !s.dead && s.done == s.length }
+
+// A whole message on the wire.
+pub fn sealedSize(length: int): int { return HEADER + length + (length + RECORD - 1) / RECORD * TAG }
+
+// `answers`: empty for a request, the request's sender, key number and counter for a response.
+fn newMsg(from: int, to: int, kind: int, t: mesh.Ticket, length: int, answers: &[byte]): Msg {
+    var header = array(HEADER, byte(0))
+    header[0] = byte('L')
+    header[1] = byte('X')
+    header[2] = byte('C')
+    header[3] = byte('1')
+    header[4] = byte(kind)
+    binary.setU16BE(mut &header, 6, from)
+    binary.setU32BE(mut &header, 8, t.id)
+    binary.setU64BE(mut &header, 12, t.counter)
+    binary.setU32BE(mut &header, 20, length)
+    var aad = array(HEADER + 2 + len(answers), byte(0))
+    for i in 0..HEADER { aad[i] = header[i] }
+    binary.setU16BE(mut &aad, HEADER, to)
+    for i in 0..len(answers) { aad[HEADER + 2 + i] = answers[i] }
+    var nonce = array(12, byte(0))
+    binary.setU64BE(mut &nonce, 0, t.counter)
+    let mesh.Ticket{gcm: gcm, id: id, counter: counter} = move(t)
+    return Msg{
+        from: from, to: to, kind: kind, keyId: id, counter: counter, length: length, done: 0,
+        header: header, dead: false, gcm: gcm, index: 0, nonce: nonce, aad: aad, tag: array(TAG, byte(0))
+    }
+}
+
+fn nameOf(req: &Msg): []byte {
+    var out = array(14, byte(0))
+    binary.setU16BE(mut &out, 0, req.from)
+    binary.setU32BE(mut &out, 2, req.keyId)
+    binary.setU64BE(mut &out, 6, req.counter)
+    return out
+}
+
+fn start(keys: mut &mesh.Mesh, from: int, to: int, kind: int, length: int, answers: &[byte]): Result[Msg, str] {
+    if length < 1 || length > MAX_PLAIN { return Err("a message of " + length.toStr() + " bytes") }
+    return match keys.sendTicket(peerSlot(to)) {
+        Some(t) { Ok(newMsg(from, to, kind, t, length, answers)) }
+        None { Err("no key for " + to.toStr()) }
+    }
+}
+
+pub fn request(keys: mut &mesh.Mesh, me: int, to: int, length: int): Result[Msg, str] {
+    let none: []byte = []
+    return start(keys, me, to, REQUEST, length, &none)
+}
+
+// The answer to a request that was opened here and is complete.
+pub fn response(keys: mut &mesh.Mesh, req: &Msg, length: int): Result[Msg, str] {
+    if req.kind != REQUEST || !req.complete() { return Err("not a whole request") }
+    return start(keys, req.to, req.from, RESPONSE, length, &nameOf(req))
+}
+
+// Seals the next record: `plain` holds exactly next() bytes, `out` gets nextSealed().
+pub fn (s: mut &Msg) seal(plain: &[byte], out: mut &[]byte): Result[int, str] {
+    let n = s.next()
+    if n == 0 || len(plain) != n || len(out) < n + TAG { return Err("not the next record") }
+    binary.setU32BE(mut &s.nonce, 8, s.index)
+    let r = s.gcm.seal(&s.nonce, &s.aad, plain, mut &out[0..n], mut &s.tag)
+    if r.isErr() {
+        s.dead = true
+        return Err("seal failed")
+    }
+    for i in 0..TAG { out[n + i] = s.tag[i] }
+    s.index += 1
+    s.done += n
+    return Ok(n + TAG)
+}
+
+fn accept(keys: mut &mesh.Mesh, me: int, header: &[byte], kind: int, answers: &[byte]): Result[Msg, str] {
+    if len(header) != HEADER || header[0] != byte('L') || header[1] != byte('X') || header[2] != byte('C') ||
+       header[3] != byte('1') || header[4] != byte(kind) || header[5] != byte(0) {
+        return Err("not such a message")
+    }
+    let from = binary.readU16BE(header, 6)
+    let id = binary.readU32BE(header, 8)
+    let counter = binary.readI64BE(header, 12)
+    let length = binary.readU32BE(header, 20)
+    if length < 1 || length > MAX_PLAIN { return Err("a message of " + length.toStr() + " bytes") }
+    return match keys.recvTicket(peerSlot(from), id, counter) {
+        Some(t) { Ok(newMsg(from, me, kind, t, length, answers)) }
+        None { Err("unknown key or used counter from " + from.toStr()) }
+    }
+}
+
+pub fn openRequest(keys: mut &mesh.Mesh, me: int, header: &[byte]): Result[Msg, str] {
+    let none: []byte = []
+    return accept(keys, me, header, REQUEST, &none)
+}
+
+// The answer to `sent`, from the one it was sent to.
+pub fn openResponse(keys: mut &mesh.Mesh, sent: &Msg, header: &[byte]): Result[Msg, str] {
+    if sent.kind != REQUEST || !sent.complete() { return Err("no request to answer") }
+    let got = try accept(keys, sent.from, header, RESPONSE, &nameOf(sent))
+    if got.from != sent.to { return Err("an answer from another node") }
+    return Ok(got)
+}
+
+// Opens the next record of nextSealed() bytes into `out`, and returns its plaintext's
+// length. The last one uses up the message's counter.
+pub fn (s: mut &Msg) open(keys: mut &mesh.Mesh, sealed: &[byte], out: mut &[]byte): Result[int, str] {
+    let n = s.next()
+    if n == 0 || len(sealed) != n + TAG || len(out) < n { return Err("not the next record") }
+    binary.setU32BE(mut &s.nonce, 8, s.index)
+    if !s.gcm.open(&s.nonce, &s.aad, &sealed[0..n], &sealed[n..(n + TAG)], mut &out[0..n]) {
+        s.dead = true
+        keys.forged += 1
+        return Err("a record that is not genuine")
+    }
+    if s.done + n == s.length && !keys.spend(peerSlot(s.from), s.keyId, s.counter) {
+        s.dead = true
+        return Err("a message already taken, or its key removed")
+    }
+    s.index += 1
+    s.done += n
+    return Ok(n)
+}

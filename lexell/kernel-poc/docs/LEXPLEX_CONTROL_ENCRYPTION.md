@@ -1,6 +1,7 @@
 # LexPlex: encrypting control traffic
 
-Step 1 of section 9 is built; the rest is design. Section 1 is the state read from the code
+Steps 1 and 2 of section 9 are built (2's `user/lexplex_record.lxl` is used by nothing yet);
+the rest is design. Section 1 is the state read from the code
 on 2026-12-28, before step 1 (branch `feat/lexnet`, 8a433949). "Sealed" means LexMesh ([LEXNET_MESH.md](LEXNET_MESH.md)); it protects data
 between nodes, when `mesh/<node>` is `1` at both ends.
 
@@ -81,7 +82,7 @@ holds `team_master_key` in clear).
 **Node to node.** Each ordered pair has a random 32-byte AES-256-GCM key with a 4-byte key
 number. They are made and handed over in a 9444 session, as mesh data keys are (receiver
 makes it, sender takes it, says `live`), under a new message kind, and stay in `lexplex`'s
-memory. New key every hour or after 2^40 records; the old receive key goes 30 s after the
+memory. New key every hour or after 2^40 messages; the old receive key goes 30 s after the
 sender has left it. A restarted `lexplex` has no keys, so no counter is reused. Removing a
 member drops its keys at once, and rotates the gossip key (today it stays up to 1 h).
 
