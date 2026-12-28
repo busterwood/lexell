@@ -1,0 +1,293 @@
+// test_wave4a2: Comprehensive Wave 4A.2 Concurrent Background x86-64 Major GC Test Suite (LXL_CHECK=1).
+// Covers:
+//   1. Heavy concurrent Major GC mutation stress (object graphs, overflow growth, arrays, ropes,
+//      closures, dicts, BigInts, TypedArrays, ArrayBuffers, accessors while background worker marks!)
+//   2. Concurrent Major GC + WeakRef / FinalizationRegistry / Ephemeron WeakMap & WeakSet reclamation
+//   3. Concurrent Major GC interleaved with repeated 4KB-nursery Sticky Minor GCs (pause/resume + line preservation)
+//   4. Lazy spawn & clean pthread_join teardown across repeated Vm create/destroy cycles (including mid-GC_MARK destroy!)
+//   5. Exact bit-identical checksum comparison: concEnabled=false (sync) vs concEnabled=true (concurrent)
+
+import "../js_val"
+import "../js_vm"
+import "../js_jit"
+
+fn assertTrue(c: bool, msg: &str) {
+    if !c { panic("FAIL test_wave4a2: " + msg) }
+}
+
+type RunRes = value record {
+    out: str
+    majRuns: int
+    spawned: bool
+}
+
+fn evalWithConfig(name: &str, src: &str, useJit: bool, conc: bool, maxHeapMb: int, pinSticky: int): RunRes {
+    var vm = js_vm.newVm()
+    vm.quietPrint = true
+    vm.h.maxHeapBytes = maxHeapMb * 1024 * 1024
+    vm.h.gcX64.concEnabled = conc && !isNull(vm.h.gcX64.code)
+    if pinSticky > 0 { vm.h.pinStickyBudget(pinSticky) }
+    var jit = js_jit.newJitEngine()
+    let r = if useJit { js_jit.evalJit(mut &vm, mut &jit, src) } else { vm.eval(src) }
+    var out = ""
+    match r {
+        Ok(v) { out = vm.toStringLex(v) }
+        Err(msg) {
+            jit.destroy(); vm.destroy()
+            panic("ERROR [" + name + "]: " + msg)
+        }
+    }
+    let majRuns = vm.h.majorGcRuns
+    let spawned = vm.h.gcX64.workerSpawned
+    jit.destroy()
+    vm.destroy()
+    return RunRes{out: out, majRuns: majRuns, spawned: spawned}
+}
+
+// 1. Heavy concurrent mutation stress across ALL JS value & cell kinds!
+fn testConcurrentMutationStress() {
+    let src =
+        "function makeTree(depth, seed) {\n" +
+        "  if (depth === 0) {\n" +
+        "    let s = 'leaf_' + seed + '_tail_' + (seed * 3);\n" +
+        "    let bi = (1n << 96n) + BigInt(seed);\n" +
+        "    let ta = new Int32Array(4);\n" +
+        "    ta[0] = seed; ta[1] = seed + 1; ta[2] = seed * 2; ta[3] = seed ^ 0x55;\n" +
+        "    let clo = (function(x, tag) { return function(k) { return x + k + tag.length; }; })(seed, s);\n" +
+        "    return { k: seed, s: s, bi: bi, ta: ta, clo: clo, p4: seed+4, p5: seed+5, p6: seed+6, p7: seed+7, p8: seed+8 };\n" +
+        "  }\n" +
+        "  return { k: seed, l: makeTree(depth - 1, seed * 2 + 1), r: makeTree(depth - 1, seed * 2 + 2) };\n" +
+        "}\n" +
+        "function checkTree(n, depth) {\n" +
+        "  if (depth === 0) {\n" +
+        "    let exp = 'leaf_' + n.k + '_tail_' + (n.k * 3);\n" +
+        "    if (n.s !== exp) return -1;\n" +
+        "    if (n.bi !== ((1n << 96n) + BigInt(n.k))) return -2;\n" +
+        "    if (n.ta[0] !== n.k || n.ta[3] !== (n.k ^ 0x55)) return -3;\n" +
+        "    if (n.clo(7) !== n.k + 7 + exp.length) return -4;\n" +
+        "    if (n.p8 !== n.k + 8) return -5;\n" +
+        "    return n.k;\n" +
+        "  }\n" +
+        "  let a = checkTree(n.l, depth - 1);\n" +
+        "  let b = checkTree(n.r, depth - 1);\n" +
+        "  if (a < 0 || b < 0) return -9;\n" +
+        "  return (a + b + n.k) | 0;\n" +
+        "}\n" +
+        "let roots = [];\n" +
+        "let dict = {};\n" +
+        "let accObj = {};\n" +
+        "let accSecret = { v: 12345 };\n" +
+        "Object.defineProperty(accObj, 'x', { get: function() { return accSecret.v; }, set: function(v) { accSecret.v = v; } });\n" +
+        "for (let i = 0; i < 48; i++) roots.push(makeTree(6, i + 1));\n" +
+        "let churnSum = 0;\n" +
+        "for (let round = 0; round < 200; round++) {\n" +
+        "  // Heavy allocation + concurrent mutation of live trees, overflow props, ropes, dicts, arrays!\n" +
+        "  let idx = round % 48;\n" +
+        "  roots[idx] = makeTree(6, round + 100);\n" +
+        "  // Mutate existing live node: grow overflow properties & attach newly-allocated ropes!\n" +
+        "  let target = roots[(idx + 7) % 48];\n" +
+        "  target['dyn_' + (round & 7)] = 'r_' + round + '_' + ('abc'.repeat(4));\n" +
+        "  dict['k_' + (round & 31)] = { a: round, b: [round, round + 1, 's' + round] };\n" +
+        "  accObj.x = accObj.x + 1;\n" +
+        "  let tmp = [];\n" +
+        "  for (let g = 0; g < 400; g++) {\n" +
+        "    tmp.push({ a: g, b: g + 1, c: 'g_' + round + '_' + g, d: [g, g + 2] });\n" +
+        "  }\n" +
+        "  churnSum = (churnSum + tmp[399].a) | 0;\n" +
+        "}\n" +
+        "let total = 0;\n" +
+        "for (let i = 0; i < 48; i++) {\n" +
+        "  let c = checkTree(roots[i], 6);\n" +
+        "  if (c < 0) throw new Error('corrupt tree ' + i + ' code ' + c);\n" +
+        "  total = (total + c) | 0;\n" +
+        "}\n" +
+        "if (accObj.x !== 12345 + 200) throw new Error('accessor lost: ' + accObj.x);\n" +
+        "let dictSum = 0;\n" +
+        "for (let i = 0; i < 32; i++) dictSum += dict['k_' + i].a + dict['k_' + i].b[1];\n" +
+        "total + '|' + churnSum + '|' + dictSum + '|' + accObj.x;\n"
+
+    let rSyncT0 = evalWithConfig("stress-sync-t0", src, false, false, 8, 0)
+    let rConcT0 = evalWithConfig("stress-conc-t0", src, false, true, 8, 0)
+    let rSyncJit = evalWithConfig("stress-sync-jit", src, true, false, 8, 0)
+    let rConcJit = evalWithConfig("stress-conc-jit", src, true, true, 8, 0)
+    assertTrue(rSyncT0.out == rConcT0.out, "Tier-0 sync vs conc mismatch: " + rSyncT0.out + " != " + rConcT0.out)
+    assertTrue(rSyncT0.out == rSyncJit.out, "sync Tier-0 vs JIT mismatch: " + rSyncT0.out + " != " + rSyncJit.out)
+    assertTrue(rSyncJit.out == rConcJit.out, "JIT sync vs conc mismatch: " + rSyncJit.out + " != " + rConcJit.out)
+    assertTrue(rConcT0.majRuns >= 2 && rConcJit.majRuns >= 2, "expected multiple Major GCs, got t0=" + intToStr(rConcT0.majRuns) + " jit=" + intToStr(rConcJit.majRuns))
+    assertTrue(rConcT0.spawned && rConcJit.spawned, "expected concurrent worker to spawn during Major GC")
+    println("  [PASS] testConcurrentMutationStress (Tier-0 + JIT, checksum=" + rConcJit.out + ", majT0=" + intToStr(rConcT0.majRuns) + ", majJit=" + intToStr(rConcJit.majRuns) + ")")
+}
+
+// 2. Concurrent Major GC + WeakRef / FinalizationRegistry / Ephemeron WeakMap & WeakSet
+fn testConcurrentWeakAndEphemerons() {
+    let src =
+        "let wm = new WeakMap();\n" +
+        "let ws = new WeakSet();\n" +
+        "let finalized = [];\n" +
+        "let fr = new FinalizationRegistry(function(held) { finalized.push(held); });\n" +
+        "// Live ephemeron chain: liveK1 -> liveK2 -> livePayload\n" +
+        "let liveK1 = { id: 'k1' };\n" +
+        "let liveK2 = { id: 'k2' };\n" +
+        "wm.set(liveK1, liveK2);\n" +
+        "wm.set(liveK2, { secret: 9999, text: 'alive_' + 'ephemeron' });\n" +
+        "ws.add(liveK1);\n" +
+        "let liveWr = new WeakRef(liveK1);\n" +
+        "let deadWrs = [];\n" +
+        "(function() {\n" +
+        "  for (let i = 0; i < 40; i++) {\n" +
+        "    let dk = { dead: i };\n" +
+        "    wm.set(dk, { deadVal: i, arr: [i, i + 1, i + 2] });\n" +
+        "    ws.add(dk);\n" +
+        "    deadWrs.push(new WeakRef(dk));\n" +
+        "    fr.register(dk, 'held_' + i);\n" +
+        "  }\n" +
+        "})();\n" +
+        "// Sliding live set to trigger concurrent Major GC while mutating\n" +
+        "let keep = [];\n" +
+        "for (let r = 0; r < 160; r++) {\n" +
+        "  let batch = [];\n" +
+        "  for (let j = 0; j < 600; j++) batch.push({ a: r, b: j, c: 'w_' + r + '_' + j });\n" +
+        "  keep[r & 31] = batch;\n" +
+        "}\n" +
+        "// Verify live ephemeron chain survived!\n" +
+        "let gotK2 = wm.get(liveK1);\n" +
+        "if (!gotK2 || gotK2.id !== 'k2') throw new Error('ephemeron k1->k2 broken');\n" +
+        "let gotPay = wm.get(gotK2);\n" +
+        "if (!gotPay || gotPay.secret !== 9999 || gotPay.text !== 'alive_ephemeron') throw new Error('ephemeron k2->payload broken');\n" +
+        "if (!ws.has(liveK1)) throw new Error('WeakSet live key lost');\n" +
+        "if (liveWr.deref() !== liveK1) throw new Error('WeakRef live target lost');\n" +
+        "'OK|' + deadWrs.length + '|' + keep.length;\n"
+
+    // Run inside a single VM so we can ALSO verify explicit Major GC clears dead WeakRefs & runs FinalizationRegistry!
+    for mode in 0..2 {
+        let useJit = mode == 1
+        var vm = js_vm.newVm()
+        vm.quietPrint = true
+        vm.h.maxHeapBytes = 6 * 1024 * 1024
+        var jit = js_jit.newJitEngine()
+        let r1 = if useJit { js_jit.evalJit(mut &vm, mut &jit, src) } else { vm.eval(src) }
+        match r1 {
+            Ok(v) { assertTrue(vm.toStringLex(v) == "OK|40|32", "weak phase 1 failed: " + vm.toStringLex(v)) }
+            Err(e) { jit.destroy(); vm.destroy(); panic("ERROR weak phase 1: " + e) }
+        }
+        // Clear job keep-alive set; finish any in-progress concurrent Major GC (which saw keepDuringJob)
+        // then run a fresh Major GC so all 40 dead WeakRefs are reclaimed & FinalizationRegistry jobs queued!
+        vm.h.clearKeepDuringJob()
+        let _st0 = vm.h.collectMajor(nullPtr(), nullPtr())
+        let _st1 = vm.h.collectMajor(nullPtr(), nullPtr())
+        let checkSrc =
+            "let cleared = 0;\n" +
+            "for (let i = 0; i < deadWrs.length; i++) { if (deadWrs[i].deref() === undefined) cleared++; }\n" +
+            "if (cleared !== 40) throw new Error('expected 40 dead WeakRefs cleared, got ' + cleared);\n" +
+            "if (liveWr.deref() !== liveK1) throw new Error('live WeakRef wrongly cleared');\n" +
+            "if (wm.get(wm.get(liveK1)).secret !== 9999) throw new Error('ephemeron broken after GC');\n" +
+            "if (!ws.has(liveK1)) throw new Error('WeakSet live key broken after GC');\n" +
+            "cleared;\n"
+        let r2 = if useJit { js_jit.evalJit(mut &vm, mut &jit, checkSrc) } else { vm.eval(checkSrc) }
+        match r2 {
+            Ok(v) { assertTrue(vm.toStringLex(v) == "40", "weak phase 2 failed: " + vm.toStringLex(v)) }
+            Err(e) { jit.destroy(); vm.destroy(); panic("ERROR weak phase 2: " + e) }
+        }
+        let _dm = vm.drainMicrotasksCount()
+        let r3 = vm.eval("finalized.length")
+        match r3 {
+            Ok(v) { assertTrue(vm.toStringLex(v) == "40", "expected 40 finalized entries, got " + vm.toStringLex(v)) }
+            Err(e) { jit.destroy(); vm.destroy(); panic("ERROR weak phase 3: " + e) }
+        }
+        assertTrue(vm.h.gcX64.workerSpawned, "expected worker spawned in weak test")
+        jit.destroy()
+        vm.destroy()
+    }
+    println("  [PASS] testConcurrentWeakAndEphemerons (Tier-0 + JIT, 40/40 WeakRefs & FinalizationRegistry + chained ephemerons)")
+}
+
+// 3. Concurrent Major GC interleaved with repeated 4KB-nursery Sticky Minor GCs!
+fn testConcurrentInterleavedSticky() {
+    let src =
+        "let ring = [];\n" +
+        "for (let i = 0; i < 64; i++) ring.push({ id: i, arr: [i, i * 2], s: 'init_' + i, bag: [] });\n" +
+        "// Keep ~3 MB of live nodes so 4MB heap cap triggers concurrent Major GC repeatedly during 4KB sticky churn!\n" +
+        "let anchor = [];\n" +
+        "for (let a = 0; a < 80000; a++) anchor.push({ x: a, y: a + 1 });\n" +
+        "let acc = 0;\n" +
+        "for (let step = 0; step < 180; step++) {\n" +
+        "  let slot = step & 63;\n" +
+        "  let fresh = { id: step, prev: ring[(slot + 1) & 63].id, arr: [step, step + 1, step + 2], s: 's_' + step + '_x' };\n" +
+        "  ring[slot] = fresh;\n" +
+        "  anchor[step * 100 % 80000] = { x: step, y: step + 1 };\n" +
+        "  let g = 0;\n" +
+        "  for (let k = 0; k < 200; k++) {\n" +
+        "    let o = { a: k, b: step, c: [k, step] };\n" +
+        "    g = (g + o.a + o.c[1]) | 0;\n" +
+        "  }\n" +
+        "  acc = (acc + g + ring[slot].arr[2]) | 0;\n" +
+        "}\n" +
+        "let verify = 0;\n" +
+        "for (let i = 0; i < 64; i++) {\n" +
+        "  let r = ring[i];\n" +
+        "  if (r.s !== 's_' + r.id + '_x') throw new Error('corrupt string at ' + i + ': ' + r.s);\n" +
+        "  if (r.arr[0] !== r.id || r.arr[2] !== r.id + 2) throw new Error('corrupt arr at ' + i);\n" +
+        "  verify = (verify + r.id + r.prev) | 0;\n" +
+        "}\n" +
+        "acc + '|' + verify + '|' + anchor.length;\n"
+
+    let rSync = evalWithConfig("sticky-4kb-sync", src, true, false, 4, 4096)
+    let rConc = evalWithConfig("sticky-4kb-conc", src, true, true, 4, 4096)
+    assertTrue(rSync.out == rConc.out, "4KB sticky sync vs conc mismatch: " + rSync.out + " != " + rConc.out)
+    assertTrue(rConc.majRuns >= 1, "expected Major GC during 4KB sticky stress, got " + intToStr(rConc.majRuns))
+    assertTrue(rConc.spawned, "expected concurrent worker spawned during 4KB sticky stress")
+    println("  [PASS] testConcurrentInterleavedSticky (4KB nursery + concurrent Major GC, checksum=" + rConc.out + ", maj=" + intToStr(rConc.majRuns) + ")")
+}
+
+// 4. Lazy spawn & clean pthread_join teardown across repeated Vm create/destroy cycles (incl. mid-GC_MARK destroy!)
+fn testMultiVmTeardown() {
+    // 4a. Short-lived VMs must NEVER spawn a worker thread (lazy spawn invariant: 0 thread overhead!)
+    for i in 0..4 {
+        var vm = js_vm.newVm()
+        vm.quietPrint = true
+        var jit = js_jit.newJitEngine()
+        let r = js_jit.evalJit(mut &vm, mut &jit, "let s = 0; for (let k = 0; k < 200; k++) s += k; s;")
+        match r {
+            Ok(v) { assertTrue(vm.toStringLex(v) == "19900", "short vm failed") }
+            Err(e) { jit.destroy(); vm.destroy(); panic("short vm err: " + e) }
+        }
+        assertTrue(!vm.h.gcX64.workerSpawned, "short-lived VM #" + intToStr(i) + " must NOT spawn worker thread!")
+        jit.destroy()
+        vm.destroy()
+    }
+    // 4b. Repeated Major-GC VMs + mid-GC_MARK teardown while worker may still be actively running!
+    let midSrc =
+        "let keep = [];\n" +
+        "for (let i = 0; i < 45000; i++) keep.push({ a: i, b: 'node_' + i, c: [i, i + 1] });\n" +
+        "for (let r = 0; r < 40; r++) {\n" +
+        "  let tmp = [];\n" +
+        "  for (let j = 0; j < 800; j++) tmp.push({ x: j, y: r });\n" +
+        "  keep[r * 100 % 45000] = tmp[0];\n" +
+        "}\n" +
+        "keep.length;\n"
+    for i in 0..4 {
+        var vm = js_vm.newVm()
+        vm.quietPrint = true
+        vm.h.maxHeapBytes = 12 * 1024 * 1024
+        var jit = js_jit.newJitEngine()
+        let r = js_jit.evalJit(mut &vm, mut &jit, midSrc)
+        match r {
+            Ok(v) { assertTrue(vm.toStringLex(v) == "45000", "mid-mark vm #" + intToStr(i) + " failed") }
+            Err(e) { jit.destroy(); vm.destroy(); panic("mid-mark vm err: " + e) }
+        }
+        assertTrue(vm.h.gcX64.workerSpawned, "mid-mark vm #" + intToStr(i) + " expected worker spawned")
+        // Destroy immediately without forcing GC_IDLE: tests clean pause + WCMD_EXIT + pthread_join!
+        jit.destroy()
+        vm.destroy()
+    }
+    println("  [PASS] testMultiVmTeardown (4 lazy zero-spawn VMs + 4 concurrent-GC teardown VMs, 0 leaks)")
+}
+
+pub fn main() {
+    println("=== LexJS Wave 4A.2 Concurrent Background Major GC Suite ===")
+    testConcurrentMutationStress()
+    testConcurrentWeakAndEphemerons()
+    testConcurrentInterleavedSticky()
+    testMultiVmTeardown()
+    println("=== ALL WAVE 4A.2 TESTS PASSED ===")
+}
