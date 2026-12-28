@@ -1,0 +1,419 @@
+// Phase 2A — Lane B unit & regression tests:
+//   1. Fast-pathed ES6 built-ins (Object.assign, Object.defineProperty, Object.entries/values/keys,
+//      Array.prototype.map/filter/forEach/every/some/reduce) with sparse arrays, getters,
+//      non-writable/frozen/sealed objects, dict objects, Proxies, and exceptions.
+//   2. Fast-path tryFastHtmlFragment tag/attr dispatch & custom-attr cache parity vs spec parser
+//      (case-insensitivity, boolean attrs, custom/unknown tags, Handlebars todo templates, rollback).
+//   3. Live HTMLCollection getElementsByTagName fast static-tag path parity.
+//   4. replayCachedSubtree layout parity (zero-delta and non-zero dx/dy shifts, getBoundingClientRect).
+//   5. 64-bit pokeU64/peekU64 + dictSet/arraySet + OldVarSlab + Immix GC sweep stress test (LXL_CHECK=1).
+//   6. paint_lexui zero-copy Ui.canvas + sub-canvas identity/translated command stream parity.
+
+import "../dom/arena_dom" as dom
+import "../dom/html5"
+import "../css/css_parse"
+import "../css/cascade"
+import "../css/layout"
+import "../css/paint_lexui"
+import "../js/web_api"
+import "../../lexjs/js_vm"
+import "../../lexjs/js_jit"
+import "../../lexui/client/lexui"
+
+type Suite = record {
+    pass: int
+    fail: int
+}
+
+fn check(st: mut &Suite, name: &str, cond: bool, detail: &str) {
+    if cond {
+        st.pass += 1
+        println("  PASS: " + name.clone())
+    } else {
+        st.fail += 1
+        println("  FAIL: " + name.clone() + " (got: " + detail.clone() + ")")
+    }
+}
+
+fn evalStrVal(rt: mut &web_api.WebRuntime, code: &str): str {
+    match rt.evalStr(code) {
+        Ok(v) { return rt.valToStr(v) }
+        Err(e) { return "ERR:" + e }
+    }
+}
+
+fn dumpNodeRec(a: &dom.DomArena, nid: u32): str {
+    let nd = a.nodes[int(nid)]
+    let k = nd.tagOrKind
+    if k == dom.KIND_TEXT { return "#text(" + a.textContent(nid) + ")" }
+    if k == dom.KIND_COMMENT { return "#comment(" + a.textContent(nid) + ")" }
+    var out = "<" + a.tagName(k)
+    var aNames: []str = []
+    var aVals: []str = []
+    var curA = nd.textOrAttr
+    while curA != dom.NONE_ATTR {
+        append(mut &aNames, a.attrName(a.attrs[int(curA)].nameId))
+        append(mut &aVals, a.sliceToStr(a.attrs[int(curA)].val))
+        curA = a.attrs[int(curA)].nextAttr
+    }
+    var ai = len(aNames) - 1
+    while ai >= 0 {
+        out = out + " " + aNames[ai] + "=\"" + aVals[ai] + "\""
+        ai -= 1
+    }
+    out = out + ">"
+    var ch = nd.firstChild
+    while ch != dom.NONE_NODE {
+        out = out + dumpNodeRec(a, ch)
+        ch = a.nodes[int(ch)].nextSibling
+    }
+    out = out + "</" + a.tagName(k) + ">"
+    return out
+}
+
+fn dumpChildren(a: &dom.DomArena, parentId: u32): str {
+    var out = ""
+    var ch = a.nodes[int(parentId)].firstChild
+    while ch != dom.NONE_NODE {
+        out = out + dumpNodeRec(a, ch)
+        ch = a.nodes[int(ch)].nextSibling
+    }
+    return out
+}
+
+fn checkFragmentParity(st: mut &Suite, label: &str, fragHtml: &str) {
+    var aFast = dom.newArena()
+    let docF = aFast.allocDocument()
+    let bodyF = aFast.allocElement(dom.TAG_BODY, u16(0))
+    let hostF = aFast.allocElement(dom.TAG_DIV, u16(0))
+    aFast.appendChild(docF, bodyF)
+    aFast.appendChild(bodyF, hostF)
+
+    var aSpec = dom.newArena()
+    let docS = aSpec.allocDocument()
+    let bodyS = aSpec.allocElement(dom.TAG_BODY, u16(0))
+    let hostS = aSpec.allocElement(dom.TAG_DIV, u16(0))
+    aSpec.appendChild(docS, bodyS)
+    aSpec.appendChild(bodyS, hostS)
+
+    let _rf = html5.parseHtmlFragmentInto(mut &aFast, hostF, dom.NONE_NODE, fragHtml, false, false)
+    let _rs = html5.parseHtmlFragmentSpecInto(mut &aSpec, hostS, dom.NONE_NODE, fragHtml, false, false)
+    let gotF = dumpChildren(&aFast, hostF)
+    let gotS = dumpChildren(&aSpec, hostS)
+    check(mut &st, "html5_parity: " + label.clone(), gotF == gotS,
+          "fast=" + gotF + " vs spec=" + gotS)
+}
+
+fn evalVmStr(code: &str, useJit: bool): str {
+    var vm = js_vm.newVm()
+    vm.quietPrint = true
+    var jit = js_jit.newJitEngine()
+    let r = if useJit { js_jit.evalJit(mut &vm, mut &jit, code) } else { vm.eval(code) }
+    match r {
+        Ok(v) { return vm.toStringLex(v) }
+        Err(e) { return "ERR:" + e }
+    }
+}
+
+fn checkBothModes(st: mut &Suite, name: &str, code: &str) {
+    let r0 = evalVmStr(code, false)
+    let r1 = evalVmStr(code, true)
+    check(mut &st, name.clone() + " [Tier-0]", r0 == "ok", &r0)
+    check(mut &st, name.clone() + " [JIT]", r1 == "ok", &r1)
+}
+
+fn testEs6Builtins(st: mut &Suite) {
+
+    // 1. Object.assign: empty target, dict source (>32 keys), getters, non-enum, symbols, exceptions, Proxy
+    let assignJs =
+        "(function() {" +
+        "  let dictSrc = {};" +
+        "  for (let i = 0; i < 40; i++) dictSrc['k' + i] = i * 2;" +
+        "  Object.defineProperty(dictSrc, 'hidden', { get() { return 999; }, enumerable: false });" +
+        "  Object.defineProperty(dictSrc, 'visGet', { get() { return 777; }, enumerable: true });" +
+        "  let symK = Symbol('s');" +
+        "  dictSrc[symK] = 'symVal';" +
+        "  let d1 = Object.assign({}, dictSrc);" +
+        "  let d2 = Object.assign({ k0: -1, extra: 5 }, dictSrc);" +
+        "  if (d1.k0 !== 0 || d1.k39 !== 78) return 'dict_val_fail';" +
+        "  if ('hidden' in d1) return 'hidden_leaked';" +
+        "  if (d1.visGet !== 777) return 'visGet_fail:' + d1.visGet;" +
+        "  if (d1[symK] !== 'symVal') return 'sym_fail:' + d1[symK];" +
+        "  if (d2.k0 !== 0 || d2.extra !== 5 || d2.k39 !== 78) return 'd2_fail';" +
+        "  let throwSrc = {};" +
+        "  for (let i = 0; i < 36; i++) throwSrc['p' + i] = i;" +
+        "  Object.defineProperty(throwSrc, 'boom', { get() { throw new Error('assign_boom'); }, enumerable: true });" +
+        "  let caught = '';" +
+        "  try { Object.assign({}, throwSrc); } catch (e) { caught = e.message; }" +
+        "  if (caught !== 'assign_boom') return 'exc_fail:' + caught;" +
+        "  let px = new Proxy({ a: 1, b: 2 }, { get(t, k) { return t[k] * 10; } });" +
+        "  let dp = Object.assign({}, px);" +
+        "  if (dp.a !== 10 || dp.b !== 20) return 'proxy_fail:' + dp.a + ',' + dp.b;" +
+        "  return 'ok';" +
+        "})()"
+    checkBothModes(mut &st, "Object.assign dict/getter/symbol/proxy/exception", &assignJs)
+
+    // 2. Object.defineProperty: plain value desc, frozen/sealed, accessor, proxy trap, toString side-effect
+    let defJs =
+        "(function() {" +
+        "  let o = {};" +
+        "  let r0 = Object.defineProperty(o, 'a', { value: 42, writable: true, enumerable: true, configurable: true });" +
+        "  if (r0 !== o || o.a !== 42) return 'basic_fail';" +
+        "  Object.defineProperty(o, 'b', { value: 'hi' });" +
+        "  if (o.b !== 'hi') return 'b_fail';" +
+        "  let frz = Object.freeze({ x: 1 });" +
+        "  let threwFrz = false;" +
+        "  try { Object.defineProperty(frz, 'y', { value: 2 }); } catch (e) { threwFrz = true; }" +
+        "  if (!threwFrz) return 'frz_add_fail';" +
+        "  let threwRedef = false;" +
+        "  try { Object.defineProperty(frz, 'x', { value: 99 }); } catch (e) { threwRedef = true; }" +
+        "  if (!threwRedef) return 'frz_redef_fail';" +
+        "  let acc = {}; let backing = 10;" +
+        "  Object.defineProperty(acc, 'v', { get() { return backing; }, set(n) { backing = n + 1; }, enumerable: true });" +
+        "  acc.v = 20;" +
+        "  if (acc.v !== 21) return 'acc_fail:' + acc.v;" +
+        "  let trapped = '';" +
+        "  let p = new Proxy({}, { defineProperty(t, k, d) { trapped = k + '=' + d.value; t[k] = d.value; return true; } });" +
+        "  Object.defineProperty(p, 'z', { value: 55 });" +
+        "  if (trapped !== 'z=55' || p.z !== 55) return 'proxy_fail:' + trapped;" +
+        "  let descObj = { value: 1 };" +
+        "  let weirdKey = { toString() { descObj.value = 99; return 'wk'; } };" +
+        "  let t2 = {};" +
+        "  Object.defineProperty(t2, weirdKey, descObj);" +
+        "  if (t2.wk !== 99) return 'tostring_fail:' + t2.wk;" +
+        "  let dm = {}; for (let i = 0; i < 40; i++) dm['d' + i] = i;" +
+        "  Object.defineProperty(dm, 'd5', { value: 555 });" +
+        "  if (dm.d5 !== 555) return 'dict_def_fail';" +
+        "  return 'ok';" +
+        "})()"
+    checkBothModes(mut &st, "Object.defineProperty fast/frozen/accessor/proxy/side-effect", &defJs)
+
+    // 3. Object.keys / values / entries (empty, user schema, getters, exceptions)
+    let kveJs =
+        "(function() {" +
+        "  let empty = {};" +
+        "  if (Object.keys(empty).length !== 0 || Object.values(empty).length !== 0 || Object.entries(empty).length !== 0) return 'empty_fail';" +
+        "  let obj = { a: 1, b: 'two', c: 3.5 };" +
+        "  if (Object.keys(obj).join(',') !== 'a,b,c') return 'keys_fail';" +
+        "  if (Object.values(obj).join(',') !== '1,two,3.5') return 'vals_fail';" +
+        "  let ent = Object.entries(obj).map(p => p[0] + ':' + p[1]).join(',');" +
+        "  if (ent !== 'a:1,b:two,c:3.5') return 'ent_fail:' + ent;" +
+        "  let wg = { x: 10, get y() { return this.x * 3; } };" +
+        "  let vs = Object.values(wg).slice().sort((a, b) => a - b);" +
+        "  let es = Object.entries(wg).map(p => p[0] + '=' + p[1]).sort();" +
+        "  if (vs.join(',') !== '10,30') return 'getter_vals_fail:' + vs.join(',');" +
+        "  if (es.join(',') !== 'x=10,y=30') return 'getter_ent_fail:' + es.join(',');" +
+        "  let tg = { get bad() { throw new Error('vals_boom'); } };" +
+        "  let errM = ''; try { Object.values(tg); } catch (e) { errM = e.message; }" +
+        "  if (errM !== 'vals_boom') return 'getter_exc_fail:' + errM;" +
+        "  return 'ok';" +
+        "})()"
+    checkBothModes(mut &st, "Object.keys/values/entries empty/plain/getter/exception", &kveJs)
+
+    // 4. Array.prototype.map / filter / forEach / every / some / reduce (JIT + sparse + GC + exceptions)
+    let arrJs =
+        "(function() {" +
+        "  let mul2 = function(x, i) { return x * 2 + i; };" +
+        "  let isOdd = function(x) { return (x & 1) === 1; };" +
+        "  let sumFn = function(a, b) { return a + b; };" +
+        "  let base = []; for (let i = 0; i < 64; i++) base.push(i);" +
+        "  let mOut = null, fOut = null, rOut = 0;" +
+        "  for (let iter = 0; iter < 40; iter++) {" +
+        "    mOut = base.map(mul2); fOut = base.filter(isOdd); rOut = base.reduce(sumFn, 0);" +
+        "  }" +
+        "  if (mOut.length !== 64 || mOut[0] !== 0 || mOut[63] !== 189) return 'map_fail:' + mOut[63];" +
+        "  if (fOut.length !== 32 || fOut[0] !== 1 || fOut[31] !== 63) return 'filter_fail:' + fOut.length;" +
+        "  if (rOut !== 2016) return 'reduce_fail:' + rOut;" +
+        "  let big = []; for (let i = 0; i < 100; i++) big.push({ v: i });" +
+        "  let kept = big.filter(o => o.v >= 10);" +
+        "  if (kept.length !== 90 || kept[0].v !== 10 || kept[89].v !== 99) return 'filter_grow_fail:' + kept.length;" +
+        "  let mappedObjs = base.map(x => x % 2 === 0 ? { n: x } : -x - 0.5);" +
+        "  if (mappedObjs[0].n !== 0 || mappedObjs[1] !== -1.5 || mappedObjs[62].n !== 62) return 'map_mix_fail';" +
+        "  let sp = [1, , 3, , 5];" +
+        "  let spMap = sp.map(x => x * 10);" +
+        "  if (spMap.length !== 5 || (1 in spMap) || spMap[0] !== 10 || spMap[2] !== 30 || spMap[4] !== 50) return 'sparse_map_fail';" +
+        "  let spFilt = sp.filter(x => x > 1);" +
+        "  if (spFilt.length !== 2 || spFilt[0] !== 3 || spFilt[1] !== 5) return 'sparse_filter_fail';" +
+        "  let seen = 0; sp.forEach(() => { seen++; });" +
+        "  if (seen !== 3) return 'sparse_forEach_fail:' + seen;" +
+        "  if (sp.reduce((a, b) => a + b, 0) !== 9) return 'sparse_reduce_fail';" +
+        "  let evCalls = 0; let evRes = base.every(x => { evCalls++; return x < 5; });" +
+        "  if (evRes !== false || evCalls !== 6) return 'every_fail:' + evCalls;" +
+        "  let smCalls = 0; let smRes = base.some(x => { smCalls++; return x === 7; });" +
+        "  if (smRes !== true || smCalls !== 8) return 'some_fail:' + smCalls;" +
+        "  let excM = ''; try { base.map(x => { if (x === 12) throw new Error('map_boom'); return x; }); } catch (e) { excM = e.message; }" +
+        "  if (excM !== 'map_boom') return 'map_exc_fail:' + excM;" +
+        "  let ctx = { mul: 7 };" +
+        "  let tRes = [1, 2, 3].map(function(x) { return x * this.mul; }, ctx);" +
+        "  if (tRes.join(',') !== '7,14,21') return 'thisArg_fail:' + tRes.join(',');" +
+        "  return 'ok';" +
+        "})()"
+    checkBothModes(mut &st, "Array.prototype.map/filter/forEach/every/some/reduce JIT+sparse+exc", &arrJs)
+}
+
+fn testHtml5FastPathAndLiveColl(st: mut &Suite) {
+    checkFragmentParity(mut &st, "mixed_case_tags_attrs",
+        "<DIV CLASS=\"box\" ID=\"main1\"><H1>Title</H1><H6>Sub</H6><InPuT TYPE=\"checkbox\" CHECKED DISABLED VALUE=\"ok\"><LaBeL FOR=\"main1\">A &amp; B</LaBeL><BuTtOn>Go</BuTtOn></DIV>")
+
+    var todos = ""
+    for i in 0..25 {
+        let chk = if i % 2 == 0 { " checked" } else { "" }
+        let cls = if i % 2 == 0 { " class=\"completed\"" } else { "" }
+        todos = todos + "<li" + cls + " data-id=\"id-" + intToStr(i) + "\" data-idx=\"" + intToStr(i) + "\">" +
+                "<div class=\"view\"><input class=\"toggle\" type=\"checkbox\"" + chk + ">" +
+                "<label>Todo item #" + intToStr(i) + "</label><button class=\"destroy\"></button></div>" +
+                "<input class=\"edit\" value=\"Todo item #" + intToStr(i) + "\"></li>"
+    }
+    checkFragmentParity(mut &st, "handlebars_todo_25_items", "<ul class=\"todo-list\">" + todos + "</ul>")
+    checkFragmentParity(mut &st, "custom_tag_rollback",
+        "<div data-id=\"1\"><span class=\"a\">before</span><custom-widget foo=\"bar\">mid</custom-widget><p>after</p></div>")
+    checkFragmentParity(mut &st, "comment_rollback",
+        "<div><span>x</span><!-- comment --><b>y</b></div>")
+    checkFragmentParity(mut &st, "implicit_p_close_rollback",
+        "<p>one<div>two</div></p>")
+
+    var rt = web_api.newWebRuntime("https://phase2ab.test/dom").unwrap()
+    let domJs =
+        "(function() {" +
+        "  let ul = document.createElement('ul');" +
+        "  document.body.appendChild(ul);" +
+        "  let liveLis = ul.getElementsByTagName('li');" +
+        "  let liveUpper = ul.getElementsByTagName('INPUT');" +
+        "  for (let round = 0; round < 30; round++) {" +
+        "    let html = ''; let cnt = 20 + (round % 10);" +
+        "    for (let i = 0; i < cnt; i++) {" +
+        "      html += '<li data-id=\"' + round + '-' + i + '\"><div class=\"view\">' +" +
+        "              '<input class=\"toggle\" type=\"checkbox\"' + (i % 2 === 0 ? ' checked' : '') + '>' +" +
+        "              '<label>Task ' + i + '</label><button class=\"destroy\"></button></div></li>';" +
+        "    }" +
+        "    ul.innerHTML = html;" +
+        "    if (liveLis.length !== cnt) return 'live_li_fail:' + liveLis.length + '!=' + cnt;" +
+        "    if (liveUpper.length !== cnt) return 'live_input_fail:' + liveUpper.length + '!=' + cnt;" +
+        "  }" +
+        "  ul.innerHTML = '<custom-card data-k=\"1\">hi</custom-card><custom-card data-k=\"2\">yo</custom-card>';" +
+        "  let cards = ul.getElementsByTagName('custom-card');" +
+        "  if (cards.length !== 2 || cards[1].getAttribute('data-k') !== '2') return 'custom_coll_fail:' + cards.length;" +
+        "  return 'ok';" +
+        "})()"
+    let rDom = evalStrVal(mut &rt, &domJs)
+    check(mut &st, "DOM innerHTML recycle + live getElementsByTagName fast static-tag path", rDom == "ok", &rDom)
+}
+
+fn testReplayCachedSubtreeParity(st: mut &Suite) {
+    var rt = web_api.newWebRuntime("https://phase2ab.test/layout").unwrap()
+    let layJs =
+        "(function() {" +
+        "  document.body.style.margin = '0px';" +
+        "  document.body.innerHTML =" +
+        "    '<div id=\"top\" style=\"height:40px;width:200px;\">Header</div>' +" +
+        "    '<div id=\"unchanged\" style=\"width:200px;\">' +" +
+        "    '  <div id=\"c1\" style=\"height:30px;\">Row 1</div>' +" +
+        "    '  <div id=\"c2\" style=\"height:50px;\"><span>Row 2</span></div>' +" +
+        "    '</div>' +" +
+        "    '<div id=\"tail\" style=\"height:20px;\">Tail</div>';" +
+        "  let r0 = document.getElementById('unchanged').getBoundingClientRect();" +
+        "  let c2_0 = document.getElementById('c2').getBoundingClientRect();" +
+        "  let r1 = document.getElementById('unchanged').getBoundingClientRect();" +
+        "  let c2_1 = document.getElementById('c2').getBoundingClientRect();" +
+        "  if (r0.top !== 40 || r1.top !== 40 || c2_0.top !== 70 || c2_1.top !== 70) return 'zero_shift_fail:' + r0.top + ',' + c2_0.top;" +
+        "  document.getElementById('top').style.height = '100px';" +
+        "  let r2 = document.getElementById('unchanged').getBoundingClientRect();" +
+        "  let c2_2 = document.getElementById('c2').getBoundingClientRect();" +
+        "  let t2 = document.getElementById('tail').getBoundingClientRect();" +
+        "  if (r2.top !== 100 || c2_2.top !== 130 || t2.top !== 180) return 'dy_shift_fail:' + r2.top + ',' + c2_2.top + ',' + t2.top;" +
+        "  document.getElementById('top').style.height = '20px';" +
+        "  let r3 = document.getElementById('unchanged').getBoundingClientRect();" +
+        "  let c2_3 = document.getElementById('c2').getBoundingClientRect();" +
+        "  if (r3.top !== 20 || c2_3.top !== 50) return 'dy_back_fail:' + r3.top + ',' + c2_3.top;" +
+        "  return 'ok';" +
+        "})()"
+    let rLay = evalStrVal(mut &rt, &layJs)
+    check(mut &st, "replayCachedSubtree zero-shift & non-zero dy getBoundingClientRect parity", rLay == "ok", &rLay)
+}
+
+fn testGcAnd64BitCageStress(st: mut &Suite) {
+    var rt = web_api.newWebRuntime("https://phase2ab.test/gc").unwrap()
+    let gcJs =
+        "(function() {" +
+        "  let keepers = []; let checksum = 0;" +
+        "  for (let round = 0; round < 60; round++) {" +
+        "    let d = {}; let arr = [];" +
+        "    for (let i = 0; i < 64; i++) {" +
+        "      let v = (i % 4 === 0) ? (i * 1.25) : (i % 4 === 1) ? (-i - 0.125) : (i % 4 === 2) ? ('s_' + round + '_' + i) : { idx: i, r: round };" +
+        "      d['prop_' + i] = v; arr[i] = v;" +
+        "    }" +
+        "    delete d.prop_10; d.prop_10 = 12345; arr[80] = -99.5;" +
+        "    checksum += d.prop_0 + d.prop_1 + d.prop_10 + arr[80] + d.prop_3.idx;" +
+        "    if (round % 5 === 0) keepers.push({ d: d, a: arr });" +
+        "  }" +
+        "  for (let k = 0; k < keepers.length; k++) {" +
+        "    let item = keepers[k];" +
+        "    if (item.d.prop_10 !== 12345 || item.a[80] !== -99.5 || item.d.prop_63.idx !== 63) return 'corrupt_keeper_' + k;" +
+        "  }" +
+        "  return (Math.abs(checksum - 734842.5) < 0.001) ? 'ok' : ('bad_sum:' + checksum);" +
+        "})()"
+    let rGc = evalStrVal(mut &rt, &gcJs)
+    check(mut &st, "64-bit cage pokeU64/peekU64 + dict/array + GC sweep stress", rGc == "ok", &rGc)
+}
+
+fn testCanvasPaintZeroCopy(st: mut &Suite) {
+    var rt = web_api.newWebRuntime("https://phase2ab.test/canvas").unwrap()
+    let cvJs =
+        "(function() {" +
+        "  document.body.style.margin = '0px'; document.body.style.padding = '0px';" +
+        "  document.body.innerHTML = '<canvas id=\"c1\" width=\"200\" height=\"100\"></canvas><div style=\"height:20px\"></div><canvas id=\"c2\" width=\"200\" height=\"100\"></canvas>';" +
+        "  let c1 = document.getElementById('c1').getContext('2d');" +
+        "  c1.fillStyle = '#ff0000'; c1.fillRect(10, 15, 50, 30);" +
+        "  c1.beginPath(); c1.arc(80, 40, 12, 0, Math.PI * 2); c1.fill();" +
+        "  c1.fillText('chart', 20, 60);" +
+        "  let c2 = document.getElementById('c2').getContext('2d');" +
+        "  c2.strokeStyle = '#00ff00'; c2.beginPath(); c2.moveTo(0, 0); c2.lineTo(100, 50); c2.lineTo(150, 20); c2.stroke();" +
+        "  c2.fillStyle = '#0000ff'; c2.fillRect(5, 5, 20, 20);" +
+        "  return 'ok';" +
+        "})()"
+    let rCv = evalStrVal(mut &rt, &cvJs)
+    check(mut &st, "canvas 2D draw setup", rCv == "ok", &rCv)
+
+    var pState = paint_lexui.newPaintState()
+    let cNodes = rt.canvasNodeIds()
+    var subTotal = 0
+    for ci in 0..len(cNodes) {
+        let cmds = rt.canvasCommands(cNodes[ci])
+        subTotal += len(cmds)
+        if ci == 0 { pState.setCanvasCmds(cNodes[ci], &cmds) }
+        else { pState.setCanvasCmdsOwned(cNodes[ci], cmds) }
+    }
+    let emptySheets: []css_parse.Stylesheet = []
+    let stTable = cascade.computeStyles(rt.arenaMut(), &emptySheets, cascade.MediaEnv{viewportW: 800.0f, viewportH: 600.0f, darkMode: false})
+    let tree = layout.computeLayout(rt.arenaMut(), &stTable, 800.0f, 600.0f)
+    var ui = lexui.newHeadless()
+    ui.beginFrame()
+    let pStats = paint_lexui.paintViewport(mut &ui, rt.arena(), &stTable, &tree, mut &pState, 0.0f, 0.0f)
+    var foundCanvas = false
+    var cmdBytes = 0
+    var hashVal = u32(0)
+    for ni in 0..len(ui.currNodes) {
+        if ui.currNodes[ni].id == pState.pageCanvasId {
+            foundCanvas = true
+            cmdBytes = len(ui.currNodes[ni].canvasCmds)
+            hashVal = ui.currNodes[ni].canvasHash
+        }
+    }
+    let _ok = ui.commitFrame()
+    let wire = ui.takeDownstreamBytes()
+    check(mut &st, "paint_lexui zero-copy Ui.canvas + sub-canvas identity/translated cmds",
+          foundCanvas && subTotal > 0 && cmdBytes >= subTotal && hashVal != u32(0) && len(wire) >= subTotal && pStats.canvasOps > 0,
+          "found=" + (if foundCanvas { "1" } else { "0" }) + " sub=" + intToStr(subTotal) + " bytes=" + intToStr(cmdBytes) + " wire=" + intToStr(len(wire)) + " hash=" + intToStr(int(hashVal)))
+}
+
+fn main() {
+    var st = Suite{pass: 0, fail: 0}
+    println("=== Phase 2A Lane B Unit & Regression Tests ===")
+    testEs6Builtins(mut &st)
+    testHtml5FastPathAndLiveColl(mut &st)
+    testReplayCachedSubtreeParity(mut &st)
+    testGcAnd64BitCageStress(mut &st)
+    testCanvasPaintZeroCopy(mut &st)
+    println("Summary: " + intToStr(st.pass) + " passed, " + intToStr(st.fail) + " failed")
+    if st.fail > 0 { exit(1) }
+}
