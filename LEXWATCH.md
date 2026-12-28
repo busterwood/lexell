@@ -6,7 +6,7 @@ Conventional Linux and Kubernetes observability stacks (Datadog, Sentry, Splunk,
 
 Because Lexell controls the syscall boundary ([LexKernel](LEXKERNEL.md)), the identity-aware network fabric (`LexNet`), the process supervisor ([LexPlex](LEXPLEX.md)), and the UI compositor ([LexView](LEXVIEW.md)), **LexWatch** captures APM golden signals, queue-correlated delay attribution, deduplicated crash flight recorders, Bloom-indexed compressed logs, continuous CPU profiles, and dead-man's-switch alerts natively—with **zero hot-path locks, zero Ring-0 allocations, strict `BatchBg` isolation, and zero mandatory guest modification**.
 
-[Architecture](#architecture) · [Live Screenshots](#live-screenshots-lexview-webgl2) · [Seven Systems Hardening Decisions](#seven-systems-hardening-decisions) · [What It Replaces](#what-lexwatch-replaces) · [Run the Live Demo](#run-the-live-demo--reproduce-screenshots) · [Verification Suite](#deterministic-verification-suite)
+[Architecture](#architecture) · [Multi-Organisation & Multi-Team Separation](#multi-organisation--multi-team-separation) · [Live Screenshots](#live-screenshots-lexview-webgl2) · [Seven Systems Hardening Decisions](#seven-systems-hardening-decisions) · [What It Replaces](#what-lexwatch-replaces) · [Run the Live Demo](#run-the-live-demo--reproduce-screenshots) · [Verification Suite](#deterministic-verification-suite)
 
 ---
 
@@ -57,6 +57,31 @@ flowchart LR
 
 ---
 
+## Multi-Organisation & Multi-Team Separation
+
+LexWatch operates both **standalone on `LexKernel`** (for single-node or bare-metal Linux ELF observability) and **deeply integrated with `LexPlex`'s multi-organisation and multi-team security model** (`user/lexwatch_tenant.lxl`, `user/lexplex_conf.lxl`, `user/lexplex_api.lxl`, `cmd/lexctl.lxl`):
+
+| Isolation Boundary | Enforcement Mechanism | Security Guarantee |
+|---|---|---|
+| **Signed Org & Team Identity** | Hybrid-PQC `TeamGrant` (`Ed25519 + ML-DSA-87`) signs `orgName` and optional `orgAdmin` into `canonicalTeamGrantPayload` (100% backward-compatible with grants omitting them) | Tampering with `orgName`, `orgAdmin`, or using a revoked/expired grant fails cryptographic verification (`principalFromTeamGrant` returns `None`) |
+| **Fail-Closed Hierarchical RBAC** | `SCOPE_TEAM` (own `org/team` only) · `SCOPE_ORG_ADMIN` (own `org/*` only) · `SCOPE_OPERATOR` (Central IT cluster-wide) | Cross-org, cross-team, same-team-name-in-other-org (`acme/payments` vs `globex/payments`), and path-traversal probes return **`403 Forbidden` before vault lookup** (zero existence leak) |
+| **Physical & Cryptographic Storage Separation** | Dedicated `<baseDir>/<org>/<team>/p_*/chunk_*.lwchunk` v2 files encrypted at rest with **AES-256-GCM** using a unique 32-byte key per `(org, team)` derived via `SHAKE256("LEXWATCH-TENANT-LOGKEY-V1:" \|\| masterKey \|\| org \|\| "/" \|\| team)` | Wrong-org key, wrong-team key, cross-tenant file transplant (AAD `lwchunk-v2:<chunkId>:<org>/<team>`), and plaintext v1 downgrade all fail GCM authentication; **0 plaintext secrets on disk** |
+| **Noisy-Neighbor Quota Isolation** | Per-tenant `maxChunks` retention quota in `ColumnarLogStore` (`evictOldestIfOverQuota`) | Flooding `acme/checkout` evicts and unlinks **only** `acme/checkout`'s oldest chunks; `acme/payments` and `globex/trading` retain 100% of records |
+| **Ring-0 `serviceId` Routing** | `MultiTenantWatchHub.ingestRingEvent` routes every Ring-0 record strictly by `serviceId` to its owning `TenantVault` (unowned kernel events route to operator-only `_system/kernel`) | Zero cross-tenant bleed across interleaved Ring-0 crashes, flows, WLM samples, logs, and SLO alerts |
+
+```bash
+# Issue an org-scoped hybrid-PQC TeamGrant (grant.yaml includes org: acme, org_admin: false)
+lexctl admin grant issue -f grant.yaml
+
+# Query tenant-scoped observability via LexPlex PQC-authenticated API
+lexctl --team payments watch tenants
+lexctl --team payments watch triage acme/payments/checkout
+lexctl --team payments watch logs ORD-9948123
+lexctl --team payments ffdc capture checkout
+```
+
+---
+
 ## Live Screenshots (`LexView` WebGL2)
 
 All screenshots below are rendered live at **1440×900** by the compiled **`lexview.wasm`** WebGL2 Surface Compositor (`0 ms` layout, zero HTML/DOM layout inside the surface) backed directly by a running native **`lexwatch --demo-serve`** process executing all six subsystems.
@@ -91,6 +116,12 @@ Rendered here in LexView's **Nordic** light theme: local `AF_UNIX` OTLP/HTTP ing
 
 ![LexWatch OTLP Edge Shim, SLO Webhooks and Dead-Man's-Switch in LexView Nordic Theme](lexell/docs/lexwatch/img/05-slo-deadman-alerts.png)
 
+### 6. Multi-Organisation & Multi-Team Tenant Isolation (`globex / trading`)
+
+Rendered here in LexView's **Obsidian** theme via the live Tenant Scope Switcher: viewing Organisation **`globex`** / Team **`trading`** (`fix-gw -> match-engine:9001`, `match-engine -> risk-db:5432`) in its own AES-256-GCM encrypted vault with zero visibility into Organisation **`acme`**'s services, crashes, or logs:
+
+![LexWatch Multi-Organisation and Multi-Team Isolation in LexView Obsidian Theme](lexell/docs/lexwatch/img/06-multitenant-isolation.png)
+
 ---
 
 ## Seven Systems Hardening Decisions
@@ -117,6 +148,7 @@ Rendered here in LexView's **Nordic** light theme: local `AF_UNIX` OTLP/HTTP ing
 | Log aggregation & search | Splunk / Datadog Logs / Loki | Zero-scrape pipe + binary capture, columnar `zstd` `.lwchunk` store + 2 KiB Bloom | [lexwatch_logs.lxl](lexell/kernel-poc/user/lexwatch_logs.lxl) |
 | Continuous profiler & dashboards | Pyroscope / Grafana | Ring-0 `%rbp` + pre-parsed `.eh_frame` flat table + `LexView` `.lexsh`/`.lexd` UI | [lexwatch_prof.lxl](lexell/kernel-poc/user/lexwatch_prof.lxl) · [lexwatch_ui.lxl](lexell/kernel-poc/user/lexwatch_ui.lxl) · [lexwatch.lexsh](lexview/web/demos/lexwatch.lexsh) |
 | Domain metrics & alerting | Custom exporters + Alertmanager | Local `AF_UNIX` OTLP + `/metrics` shim, 4 SLO webhooks, AES-256-GCM dead-man's-switch | [lexwatch_edge.lxl](lexell/kernel-poc/user/lexwatch_edge.lxl) |
+| Multi-org & multi-team isolation | Separate Datadog orgs / Splunk indexes / RBAC proxies | Signed `TeamGrant.orgName`/`orgAdmin`, fail-closed RBAC, per-`(org,team)` SHAKE256 + AES-256-GCM `.lwchunk` v2 vaults & quotas | [lexwatch_tenant.lxl](lexell/kernel-poc/user/lexwatch_tenant.lxl) · [lexplex_api.lxl](lexell/kernel-poc/user/lexplex_api.lxl) |
 
 ---
 
@@ -134,7 +166,7 @@ python3 lexell/kernel-poc/tools/demo_lexwatch.py --port 8099
 # Try clicking services in the topology rail, switching views, typing
 # "10.198.42.207" or "ORD-77319044821" in the Bloom search bar, or clicking "Capture FFDC".
 
-# 3. Re-capture all 5 real WebGL2 screenshots headlessly via Chromium
+# 3. Re-capture all 6 real WebGL2 screenshots headlessly via Chromium
 python3 lexell/kernel-poc/tools/demo_lexwatch.py --screenshots lexell/docs/lexwatch/img
 ```
 
@@ -165,6 +197,9 @@ python3 lexell/kernel-poc/tests/test_lexwatch_prof_ui.py
 
 # Phase 6: AF_UNIX OTLP/HTTP, /metrics scrape, 4 SLO webhooks & AES-256-GCM CSPRNG dead-man's-switch
 python3 lexell/kernel-poc/tests/test_lexwatch_edge.py
+
+# Multi-Org & Multi-Team Separation: PQC TeamGrant orgName/orgAdmin, 403 RBAC, AES-256-GCM v2 vaults & quotas
+python3 lexell/kernel-poc/tests/test_lexwatch_multitenant.py
 
 # Full kernel subsystem regression suite (includes syscall compatibility doc check)
 python3 lexell/kernel-poc/tests/test_kernel_subsystems.py

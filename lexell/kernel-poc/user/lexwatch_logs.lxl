@@ -12,19 +12,22 @@
 //   - Time-partitioned on-disk chunk persistence with versioned binary headers (LexDB-compatible).
 
 import "binary"
+import "crypto_hash" as chash
+import "crypto_sym" as sym
 import "fs"
 import "io"
 import "os"
 import "strings"
 import "zstd"
 
-extern "c" fn cPipe(fds: mut &[]i32): i32 as "pipe"
+extern "c" fn cPipe(fds: mut &[i32]): i32 as "pipe"
 extern "c" fn cFork(): i32 as "fork"
 extern "c" fn cDup2(oldfd: i32, newfd: i32): i32 as "dup2"
 extern "c" fn cClose(fd: i32): i32 as "close"
-extern "c" fn cRead(fd: i32, buf: mut &[]byte, count: int): int as "read"
+extern "c" fn cRead(fd: i32, buf: mut &[byte], count: int): int as "read"
 extern "c" fn cWrite(fd: i32, buf: &[byte], count: int): int as "write"
 extern "c" fn cWaitpid(pid: i32, status: mut &i32, opts: i32): i32 as "waitpid"
+extern "c" fn cUnlink(path: &[byte]): i32 as "unlink"
 extern "c" fn cExit(code: i32): never as "_exit"
 
 pub const STREAM_STDOUT: byte     = 1
@@ -47,7 +50,8 @@ pub const BLOOM_BYTES: int                = 2048    // 2 KiB per-chunk Bloom fil
 pub const BLOOM_BITS: int                 = 16384   // 2048 * 8
 pub const BLOOM_K: int                    = 4       // 4 hash probes (optimal for full-record trigrams)
 
-pub const CHUNK_FILE_VERSION: u16 = 1
+pub const CHUNK_FILE_VERSION: u16     = 1
+pub const CHUNK_FILE_VERSION_ENC: u16 = 2
 pub const COL_PAYLOAD_VERSION: u16 = 1
 pub const NATIVE_FRAME_VERSION: byte = 1
 
@@ -422,6 +426,10 @@ pub type ColumnarLogStore = record {
     pub totalIngested: u64
     pub totalRawBytes: u64
     pub totalCompBytes: u64
+    pub encKey32: []byte        // optional 32-byte per-tenant AES-256-GCM key (v2 encrypted chunks)
+    pub tenantTag: str          // optional "org/team" bound into GCM AAD to prevent cross-tenant transplant
+    pub maxChunks: int          // optional per-tenant retention quota (0 = unlimited)
+    pub evictedChunks: u64
 }
 
 pub fn newColumnarLogStore(targetChunkBytes: int, storageDir: &str): ColumnarLogStore {
@@ -438,8 +446,20 @@ pub fn newColumnarLogStore(targetChunkBytes: int, storageDir: &str): ColumnarLog
         chunks: [],
         totalIngested: u64(0),
         totalRawBytes: u64(0),
-        totalCompBytes: u64(0)
+        totalCompBytes: u64(0),
+        encKey32: [],
+        tenantTag: "",
+        maxChunks: 0,
+        evictedChunks: u64(0)
     }
+}
+
+pub fn (st: mut &ColumnarLogStore) configureTenant(tenantTag: &str, encKey32: &[byte], maxChunks: int) {
+    st.tenantTag = tenantTag.clone()
+    var kc: []byte = []
+    for b in encKey32 { append(mut &kc, b) }
+    st.encKey32 = kc
+    st.maxChunks = if maxChunks < 0 { 0 } else { maxChunks }
 }
 
 pub fn (st: mut &ColumnarLogStore) ingestRecord(rec: LogRecord) {
@@ -514,41 +534,67 @@ pub fn (st: mut &ColumnarLogStore) ingestFromPipeFd(
     return linesIngested
 }
 
-fn writeChunkFile(path: &str, ch: &SealedChunk): Result[Unit, str] {
+fn unlinkPath(path: &str) {
+    if len(path) == 0 { return }
+    let pb = path.bytes()
+    var z = array(len(pb) + 1, byte(0))
+    for i in 0..len(pb) { z[i] = pb[i] }
+    let _u = cUnlink(&z)
+}
+
+fn chunkAad(chunkId: u64, tenantTag: &str): str {
+    return "lwchunk-v2:" + chunkId.toStr() + ":" + tenantTag
+}
+
+fn writeChunkFile(path: &str, ch: &SealedChunk, encKey32: &[byte], tenantTag: &str): Result[Unit, str] {
     // Versioned .lwchunk binary container:
     //   [0..4]   magic "LWCH"
-    //   [4..6]   version (1)
+    //   [4..6]   version (1 = plaintext zstd, 2 = AES-256-GCM(zstd) with 12B nonce prefix)
     //   [6..8]   bloomBytes (2048)
     //   [8..16]  chunkId
     //   [16..24] minTsNs
     //   [24..32] maxTsNs
     //   [32..36] recordCount
     //   [36..40] rawBytes
-    //   [40..44] compBytes
+    //   [40..44] payloadBytes (compressed or nonce+ciphertext+tag)
     //   [44..52] svcFilterMask
     //   [52..2100] bloom[2048]
-    //   [2100..] zstdPayload
-    let pb = ch.zstdPayload.bytes()
-    var out = array(52 + BLOOM_BYTES + len(pb), byte(0))
+    //   [2100..] payload
+    var ver = CHUNK_FILE_VERSION
+    var payloadBytes: []byte = []
+    if len(encKey32) == 32 {
+        ver = CHUNK_FILE_VERSION_ENC
+        let nonce = try chash.randomBytes(12)
+        let aad = chunkAad(ch.chunkId, tenantTag)
+        let sealed = try sym.aesGcmSeal(encKey32, &nonce, aad.bytes(), ch.zstdPayload.bytes())
+        payloadBytes = withCapacity(12 + len(sealed))
+        for b in &nonce { append(mut &payloadBytes, b) }
+        for b in &sealed { append(mut &payloadBytes, b) }
+    } else {
+        let pb = ch.zstdPayload.bytes()
+        payloadBytes = withCapacity(len(pb))
+        for b in pb { append(mut &payloadBytes, b) }
+    }
+    var out = array(52 + BLOOM_BYTES + len(payloadBytes), byte(0))
     out[0] = byte('L'); out[1] = byte('W'); out[2] = byte('C'); out[3] = byte('H')
-    putU16LE(mut &out, 4, int(CHUNK_FILE_VERSION))
+    putU16LE(mut &out, 4, int(ver))
     putU16LE(mut &out, 6, BLOOM_BYTES)
     putU64LE(mut &out, 8, ch.chunkId)
     putU64LE(mut &out, 16, ch.minTsNs)
     putU64LE(mut &out, 24, ch.maxTsNs)
     putU32LE(mut &out, 32, ch.recordCount)
     putU32LE(mut &out, 36, ch.rawBytes)
-    putU32LE(mut &out, 40, ch.compBytes)
+    putU32LE(mut &out, 40, u32(len(payloadBytes)))
     putU64LE(mut &out, 44, ch.svcFilterMask)
     for i in 0..BLOOM_BYTES { out[52 + i] = ch.bloom[i] }
-    for i in 0..len(pb) { out[52 + BLOOM_BYTES + i] = pb[i] }
+    for i in 0..len(payloadBytes) { out[52 + BLOOM_BYTES + i] = payloadBytes[i] }
     match io.write(path, &strFromBytes(&out)) {
         Ok(_) { return Ok(Unit{}) }
         Err(e) { return Err(e.toStr()) }
     }
 }
 
-fn readChunkPayloadFromDisk(path: &str): Result[str, str] {
+pub fn readChunkPayloadFromDiskWithKey(path: &str, encKey32: &[byte], tenantTag: &str): Result[str, str] {
     let raw = match io.read(path) {
         Ok(s) { s }
         Err(e) { return Err(e.toStr()) }
@@ -558,12 +604,30 @@ fn readChunkPayloadFromDisk(path: &str): Result[str, str] {
     if rb[0] != byte('L') || rb[1] != byte('W') || rb[2] != byte('C') || rb[3] != byte('H') {
         return Err("lwchunk bad magic")
     }
-    if readU16LE(rb, 4) != CHUNK_FILE_VERSION { return Err("lwchunk unsupported version") }
+    let ver = readU16LE(rb, 4)
+    if ver != CHUNK_FILE_VERSION && ver != CHUNK_FILE_VERSION_ENC {
+        return Err("lwchunk unsupported version")
+    }
     if int(readU16LE(rb, 6)) != BLOOM_BYTES { return Err("lwchunk bad bloom size") }
-    let compBytes = int(readU32LE(rb, 40))
+    let chunkId = readU64LE(rb, 8)
+    let payBytes = int(readU32LE(rb, 40))
     let pOff = 52 + BLOOM_BYTES
-    if pOff + compBytes > len(rb) { return Err("lwchunk payload truncated") }
-    return Ok(strFromBytes(&rb[pOff..(pOff + compBytes)]))
+    if pOff + payBytes > len(rb) { return Err("lwchunk payload truncated") }
+    if ver == CHUNK_FILE_VERSION {
+        if len(encKey32) == 32 { return Err("lwchunk plaintext v1 rejected by encrypted store") }
+        return Ok(strFromBytes(&rb[pOff..(pOff + payBytes)]))
+    }
+    // Version 2: AES-256-GCM encrypted payload (12B nonce + ciphertext + 16B tag).
+    if len(encKey32) != 32 { return Err("lwchunk encrypted v2 requires 32-byte tenant key") }
+    if payBytes < 28 { return Err("lwchunk v2 ciphertext truncated") }
+    let nonce = rb[pOff..(pOff + 12)]
+    let ct = rb[(pOff + 12)..(pOff + payBytes)]
+    let aad = chunkAad(chunkId, tenantTag)
+    let pt = match sym.aesGcmOpen(encKey32, nonce, aad.bytes(), ct) {
+        Ok(p) { p }
+        Err(_) { return Err("lwchunk AES-256-GCM authentication failed") }
+    }
+    return Ok(strFromBytes(&pt))
 }
 
 fn loadChunkHeaderFromDisk(path: &str): Result[SealedChunk, str] {
@@ -576,7 +640,10 @@ fn loadChunkHeaderFromDisk(path: &str): Result[SealedChunk, str] {
     if rb[0] != byte('L') || rb[1] != byte('W') || rb[2] != byte('C') || rb[3] != byte('H') {
         return Err("lwchunk bad magic")
     }
-    if readU16LE(rb, 4) != CHUNK_FILE_VERSION { return Err("lwchunk unsupported version") }
+    let ver = readU16LE(rb, 4)
+    if ver != CHUNK_FILE_VERSION && ver != CHUNK_FILE_VERSION_ENC {
+        return Err("lwchunk unsupported version")
+    }
     if int(readU16LE(rb, 6)) != BLOOM_BYTES { return Err("lwchunk bad bloom size") }
     var bloom = array(BLOOM_BYTES, byte(0))
     for i in 0..BLOOM_BYTES { bloom[i] = rb[52 + i] }
@@ -628,6 +695,37 @@ pub fn openColumnarLogStore(targetChunkBytes: int, storageDir: &str): Result[Col
     return Ok(st)
 }
 
+pub fn openEncryptedColumnarLogStore(
+    targetChunkBytes: int, storageDir: &str, tenantTag: &str, encKey32: &[byte], maxChunks: int
+): Result[ColumnarLogStore, str] {
+    var st = try openColumnarLogStore(targetChunkBytes, storageDir)
+    st.configureTenant(tenantTag, encKey32, maxChunks)
+    return Ok(st)
+}
+
+fn (st: mut &ColumnarLogStore) evictOldestIfOverQuota() {
+    if st.maxChunks <= 0 { return }
+    while len(st.chunks) > st.maxChunks {
+        if len(st.chunks[0].diskPath) > 0 {
+            unlinkPath(&st.chunks[0].diskPath)
+        }
+        var kept: []SealedChunk = withCapacity(len(st.chunks) - 1)
+        for i in 1..len(st.chunks) {
+            let old = &st.chunks[i]
+            var bc = array(len(old.bloom), byte(0))
+            for bi in 0..len(old.bloom) { bc[bi] = old.bloom[bi] }
+            append(mut &kept, SealedChunk{
+                chunkId: old.chunkId, minTsNs: old.minTsNs, maxTsNs: old.maxTsNs,
+                recordCount: old.recordCount, rawBytes: old.rawBytes, compBytes: old.compBytes,
+                bloom: bc, svcFilterMask: old.svcFilterMask,
+                zstdPayload: old.zstdPayload.clone(), diskPath: old.diskPath.clone()
+            })
+        }
+        st.chunks = kept
+        st.evictedChunks = st.evictedChunks +% u64(1)
+    }
+}
+
 pub fn (st: mut &ColumnarLogStore) sealChunk(): Result[bool, str] {
     if len(st.staging) == 0 { return Ok(false) }
 
@@ -665,7 +763,7 @@ pub fn (st: mut &ColumnarLogStore) sealChunk(): Result[bool, str] {
             bloom: bloom, svcFilterMask: svcMask, zstdPayload: comp, diskPath: diskPath
         }
         // Only clear st.staging AFTER disk persistence succeeds (zero log loss on disk-full/IO errors!).
-        try writeChunkFile(&tmpChunk.diskPath, &tmpChunk)
+        try writeChunkFile(&tmpChunk.diskPath, &tmpChunk, &st.encKey32, &st.tenantTag)
         tmpChunk.zstdPayload = ""
         st.nextChunkId = cid +% u64(1)
         st.totalRawBytes = st.totalRawBytes +% u64(rawLen)
@@ -673,7 +771,19 @@ pub fn (st: mut &ColumnarLogStore) sealChunk(): Result[bool, str] {
         st.staging = []
         st.stagingBytes = 0
         append(mut &st.chunks, tmpChunk)
+        st.evictOldestIfOverQuota()
         return Ok(true)
+    }
+
+    var memPayload = comp
+    if len(st.encKey32) == 32 {
+        let nonce = try chash.randomBytes(12)
+        let aad = chunkAad(cid, &st.tenantTag)
+        let sealed = try sym.aesGcmSeal(&st.encKey32, &nonce, aad.bytes(), memPayload.bytes())
+        var encBuf: []byte = withCapacity(12 + len(sealed))
+        for b in &nonce { append(mut &encBuf, b) }
+        for b in &sealed { append(mut &encBuf, b) }
+        memPayload = strFromBytes(&encBuf)
     }
 
     st.nextChunkId = cid +% u64(1)
@@ -684,8 +794,9 @@ pub fn (st: mut &ColumnarLogStore) sealChunk(): Result[bool, str] {
     append(mut &st.chunks, SealedChunk{
         chunkId: cid, minTsNs: minTs, maxTsNs: maxTs,
         recordCount: recCnt, rawBytes: rawLen, compBytes: compLen,
-        bloom: bloom, svcFilterMask: svcMask, zstdPayload: comp, diskPath: ""
+        bloom: bloom, svcFilterMask: svcMask, zstdPayload: memPayload, diskPath: ""
     })
+    st.evictOldestIfOverQuota()
     return Ok(true)
 }
 
@@ -723,11 +834,21 @@ pub fn (st: &ColumnarLogStore) searchNeedle(
             continue
         }
 
-        // Bloom hit -> load (if on disk) and zstd.decompress this chunk!
-        let payload = if len(ch.diskPath) > 0 {
-            try readChunkPayloadFromDisk(&ch.diskPath)
+        // Bloom hit -> load (if on disk), decrypt if tenant-encrypted, and zstd.decompress!
+        var payload = ""
+        if len(ch.diskPath) > 0 {
+            payload = try readChunkPayloadFromDiskWithKey(&ch.diskPath, &st.encKey32, &st.tenantTag)
+        } else if len(st.encKey32) == 32 {
+            let eb = ch.zstdPayload.bytes()
+            if len(eb) < 28 { return Err("lwchunk in-memory ciphertext truncated") }
+            let aad = chunkAad(ch.chunkId, &st.tenantTag)
+            let pt = match sym.aesGcmOpen(&st.encKey32, eb[0..12], aad.bytes(), eb[12..len(eb)]) {
+                Ok(p) { p }
+                Err(_) { return Err("lwchunk in-memory AES-256-GCM auth failed") }
+            }
+            payload = strFromBytes(&pt)
         } else {
-            ch.zstdPayload.clone()
+            payload = ch.zstdPayload.clone()
         }
         let decomp = match zstd.decompress(&payload) {
             Ok(s) { s }
