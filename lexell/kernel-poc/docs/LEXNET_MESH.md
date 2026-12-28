@@ -24,7 +24,7 @@ Not sealed:
 | Traffic | Why |
 |---|---|
 | Ports 9440 (Raft), 9441 (gossip), 9444 (keys, new) | Encrypted already, and the keys depend on them |
-| Ports 9442 (API) and 9443 (HTTP ingress) | The nodes must be able to talk when sealing is down. Requests on 9442 are signed, not secret: service logs and deployment specs cross it in clear, as today |
+| Ports 9442 (API) and 9443 (HTTP ingress) | The nodes must be able to talk when sealing is down. Requests on 9442 are signed; `lexplex` seals its own calls between nodes itself ([LEXPLEX_CONTROL_ENCRYPTION.md](LEXPLEX_CONTROL_ENCRYPTION.md)), without the sealing process. A client without a session is in clear |
 | ARP, ICMP, IPv6 | Nodes know each other by IPv4 address only |
 
 The exemption goes by port number alone, so no tenant may use one of these ports on the
@@ -196,7 +196,8 @@ included, does not. None of this happens without sealing:
   was killed, TCP's retransmission included).
 
 **Failover does not depend on sealed traffic.** Leases, fencing and the leader's view of
-who is alive use gossip (9441) and the API (9442), which are not sealed, so a restart of
+who is alive use gossip (9441) and the API (9442), which the mesh does not seal (`lexplex`'s
+calls there are sealed with keys of its own), so a restart of
 the sealing process cannot start a failover. This holds for the default ports: a
 `gossip_port` or `http_port` set outside 9440..9444 is sealed, and a restart longer than
 the lease (250 ms; a node counts as gone after 120 ms without gossip) would then count.

@@ -1,7 +1,8 @@
 # LexPlex: encrypting control traffic
 
-Steps 1 to 4 of section 9 are built (3: client sessions, `user/lexplex_session.lxl`; 4: the
-pair keys, in `user/lexplex_mesh.lxl`, made and changed but not yet used); the rest is design. Section 1 is the state read from the code
+Steps 1 to 5 of section 9 are built (3: client sessions, `user/lexplex_session.lxl`; 4: the
+pair keys, in `user/lexplex_mesh.lxl`; 5: calls between nodes sealed with them,
+`user/lexplex_peer.lxl`); the rest is design. Section 1 is the state read from the code
 on 2026-12-28, before step 1 (branch `feat/lexnet`, 8a433949). "Sealed" means LexMesh ([LEXNET_MESH.md](LEXNET_MESH.md)); it protects data
 between nodes, when `mesh/<node>` is `1` at both ends.
 
@@ -143,6 +144,36 @@ time), counter | sealed: today's fields and the send time | tag. A receiver take
 incarnation, or the same with a higher counter, and drops a send time more than 60 s off.
 Left open: a receiver that has itself just restarted can be fed a recording under 60 s old.
 
+As built (step 5). Every call of one node's `lexplex` to another's on 9442 goes through
+`lexplex_peer.lxl`: `/local/spawn`, `/local/remove`, `/vip/sync`, `/lease/init`,
+`/lease/renew`, `/logs`, `/exec`, `/rules`, `/svc/down`, `/svc/promoted`, `/kernel/apply`,
+and the LexCAS fetch of manifests and chunks. One connection a call. The node that is
+called takes a signed request only if it is signed as the node whose key sealed it
+(`X-Lex-Auth-Node`), with role `peer`. The leader writes `ctl/<node>` = `1` one second after
+that node has said, at the end of a pair key exchange, that it takes sealed calls (a
+`lexplex` from before closes instead); the second lets the other nodes make their keys
+with it. It writes over no entry and deletes those of nodes that are no members.
+`/status` has `sealedCallPeers`; `/metrics` `lexplex_sealed_call_peers`,
+`lexplex_sealed_calls_total`, `lexplex_sealed_calls_no_key_total`,
+`lexplex_sealed_requests_total`, `lexplex_sealed_requests_dropped_total` and
+`lexplex_clear_peer_requests_total` (another node's signed requests that came in clear).
+
+Still in clear between nodes after step 5:
+
+| What | Why |
+|---|---|
+| A call to a node with no `ctl/` entry: an older version; a new or just upgraded node for about a second; every node while the leader is older | The upgrade needs it (section 6). Step 7 refuses it |
+| Gossip, UDP 9441 (not encrypted, can be replayed) | Step 6 |
+| `POST /promote` to a standby's replication port, the witness, syslog, service replication, LexWatch | The mesh's job (section 2): sealed when `mesh/` is `1` at both ends, clear when it is off |
+| Tenant traffic (HTTP ingress 9443, services) | Likewise; not control traffic |
+
+A node's calls to its own address (a leader reporting to itself) are plain HTTP that does
+not leave the node.
+
+**Rolling a node back** to step 4 or older: it cannot open sealed calls, and until step 7's
+`control off` nothing takes its entry away. Remove it from the cluster (`lexplex ctl
+node-remove`), roll it back, and add it again.
+
 ## 6. Upgrade without an outage, then require
 
 1. Roll the new version over the nodes. Each accepts clear and sealed on 9442, and `WLM2`
@@ -193,6 +224,8 @@ committed flag from its store before it opens 9442. A new or wiped node needs
   is 80 KiB, which each open session would have held.)
 - Measured with step 4: gate 47, three runs, 16,916 to 16,964 KiB. A development cluster
   that replaced its pair keys every 200 ms for three minutes stayed at 16.9 MiB.
+- Measured with step 5: gate 47, three runs, 16,944 to 16,948 KiB (and 16,984 once during the
+  work).
 
 ## 9. Steps (lines include tests; rough)
 

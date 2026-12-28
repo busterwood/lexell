@@ -4819,11 +4819,13 @@ GATE63_IPS = ["10.42.0.11", "10.42.0.12", "10.42.0.13"]
 
 class Gate63Switch(L2VirtualSwitch):
     """The virtual switch, watching what goes from node to node. `sealed` holds the pairs
-    that must not show anything by now; `block_keys` loses what is sent for new keys."""
+    that must not show anything by now; `block_keys` loses what is sent for new keys.
+    With `no_http`, lexplex's calls between nodes must not be readable."""
 
     def __init__(self) -> None:
         self.sealed: set[frozenset[int]] = set()
         self.block_keys = False
+        self.no_http = False
         self.no_raft: bytes | None = None   # the MAC of a node that gets no Raft
         self.listless: bytes | None = None  # and of one that may not have its list yet
         self.shown: list[str] = []          # what must not have been seen
@@ -4866,6 +4868,8 @@ class Gate63Switch(L2VirtualSwitch):
         elif 9440 <= dport <= 9444 or (f[23] == 6 and 9440 <= sport <= 9444):
             if self.block_keys and 9444 in (sport, dport) and f[23] == 6:
                 return False
+            if self.no_http and f[23] == 6 and 9442 in (sport, dport) and b"HTTP/1.1" in l4:
+                self.shown.append(f"an HTTP call in clear from node {src} to node {dst}: ports {sport} {dport}")
         else:
             self.clear[pair] = self.clear.get(pair, 0) + 1
             # A node with no list cannot know to seal: it turns down, in clear, what still
@@ -5039,6 +5043,36 @@ def run_gate_63(tmpdir: Path, kbuild: Path) -> None:
     def paired(what: str, peers: list[int]) -> None:
         until(f"{what}: pair keys {peers}", 20, lambda: [pair_keys(i)[0] for i in range(len(peers))] == peers)
 
+    def calls(i: int) -> dict[str, int]:
+        """Node i's counts of lexplex's calls, sealed and clear."""
+        with urllib.request.urlopen(f"http://127.0.0.1:{fwd[i][9442]}/metrics", timeout=3) as r:
+            return {k: int(v) for k, v in (line.split() for line in r.read().decode().splitlines()
+                                           if line.startswith(("lexplex_sealed_", "lexplex_clear_")))}
+
+    def sealed_calls() -> None:
+        """A deploy to another node and its logs, asked of the leader: no call between nodes in clear."""
+        until("calls go sealed", 20, lambda: [calls(i)["lexplex_sealed_call_peers"] for i in range(3)] == [2, 2, 2])
+        sw.no_http = True
+        was = [calls(i) for i in range(3)]
+        root = gate / "rootfs" / "extra"
+        (root / "bin").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(tools["gate63_app"], root / "bin" / "app")
+        (root / "tag").write_text("an image that node 2 has to fetch\n")
+        y = gate / "extra.yaml"
+        y.write_text(f"team: dev\nservice: extra\nrootfs: {root}\nentry: /bin/app\ntarget_node: 2\nreplicas: 1\n"
+                     "port: 8080\ntarget_port: 18086\nmemory: 32M\n")
+        until("deploying extra", 30, lambda: ctl("up", "-f", str(y)))
+        ctl("logs", "dev/extra")
+        ctl("remove", "dev/extra")
+        now = [calls(i) for i in range(3)]
+        grew = lambda key: [now[i][key] - was[i][key] for i in range(3)]
+        clear, sent, served = (grew(f"lexplex_{k}_total") for k in
+                               ("clear_peer_requests", "sealed_calls", "sealed_requests"))
+        if any(clear) or sent[0] < 3 or served[2] < 3 or grew("lexplex_sealed_calls_no_key_total") != [0, 0, 0]:
+            raise RuntimeError(f"calls between nodes: sent {sent}, served {served}, clear {clear}")
+        clean("calls between nodes")
+        print(f"  [Gate 63] deploy, logs and remove on another node: sealed calls {sent}, served {served}, none in clear")
+
     def stats() -> list[dict]:
         rows = []
         for line in app("stats").splitlines():
@@ -5145,6 +5179,7 @@ def run_gate_63(tmpdir: Path, kbuild: Path) -> None:
         moving("to the upgraded node")
         clean("upgraded")
         paired("upgraded", [2, 2, 2])
+        sealed_calls()
         print(f"  [Gate 63] upgraded: all sealed, source slots required; longest pause during it {max(gaps)} ms")
 
         # 3. New keys every 2 s under load.
@@ -5241,6 +5276,7 @@ def run_gate_63(tmpdir: Path, kbuild: Path) -> None:
         app("stop")
         halt(2)
         new_disk(2)
+        sw.no_http = False      # with no state it has no ctl/ entry to go by
         sw.no_raft = sw.listless = mac_str_to_bytes(NODE_MACS[2])
         boot(2)
         time.sleep(3)
