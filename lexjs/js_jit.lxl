@@ -1845,6 +1845,8 @@ fn emitStElemFastHelper(): HelperBytes {
 // Shared helper for emitStPropSlowHelper: joins slotReps[oldSid] -> slotReps[newSid], stores newSid, leaves newSid in R11d.
 fn emitStPropSlotRepJoinAndCommit(b: mut &x64_v3.Buf, saveR9: bool, slotRepJoinAddr: int) {
     b.movLoad32Sib(x64_v3.R10, x64_v3.R14, x64_v3.RDX, 1, 0)
+    b.cmp32Imm(x64_v3.R10, int(js_cage.FIRST_USER_SCHEMA))
+    let pSkipJoin = b.jccRel32(x64_v3.CC_B)
     b.push(x64_v3.R8)
     if saveR9 { b.push(x64_v3.R9) }
     b.push(x64_v3.R11)
@@ -1852,18 +1854,42 @@ fn emitStPropSlotRepJoinAndCommit(b: mut &x64_v3.Buf, saveR9: bool, slotRepJoinA
     b.pop(x64_v3.R11)
     if saveR9 { b.pop(x64_v3.R9) }
     b.pop(x64_v3.R8)
+    b.patchRel32(pSkipJoin, b.pos())
     b.movStore32Sib(x64_v3.R14, x64_v3.RDX, 1, 0, x64_v3.R11)
 }
 
 // Shared helper for emitStPropSlowHelper: updates slotRep for (sid, slot) with value in RAX (preserved via R10).
 // If slotImm >= 0, uses constant slotImm; otherwise uses R8d. If sidInR11 is true, reuses R11d without reloading [R14+RDX].
 fn emitStPropSlotRepUpdate(b: mut &x64_v3.Buf, slotImm: int, saveR9: bool, sidInR11: bool, slotRepUpdAddr: int) {
-    if saveR9 { b.push(x64_v3.R9) }
     if sidInR11 {
         b.mov32RR(x64_v3.R10, x64_v3.R11)
     } else {
         b.movLoad32Sib(x64_v3.R10, x64_v3.R14, x64_v3.RDX, 1, 0)
     }
+    // Fast inline absorbing check: skip call completely when sid is non-user or slot < 16 is already notNum (SREP_ANY && notNum)!
+    b.cmp32Imm(x64_v3.R10, int(js_cage.FIRST_USER_SCHEMA))
+    let pSkipLow = b.jccRel32(x64_v3.CC_B)
+    b.cmp32Imm(x64_v3.R10, js_cage.SCHEMA_PROTO_SLOTS)
+    let pSkipHi = b.jccRel32(x64_v3.CC_AE)
+    var pSkipSat = -1
+    var pDoCall = -1
+    if slotImm >= 0 && slotImm < 16 {
+        b.movLoad32Sib(x64_v3.R11, x64_v3.R14, x64_v3.R10, 4, int(js_cage.CAGE_SCHEMA_NOT_NUM_OFF))
+        b.test32Imm(x64_v3.R11, 1 << slotImm)
+        pSkipSat = b.jccRel32(x64_v3.CC_NE)
+    } else if slotImm < 0 {
+        b.cmp32Imm(x64_v3.R8, 16)
+        pDoCall = b.jccRel32(x64_v3.CC_AE)
+        b.movLoad32Sib(x64_v3.R11, x64_v3.R14, x64_v3.R10, 4, int(js_cage.CAGE_SCHEMA_NOT_NUM_OFF))
+        b.push(x64_v3.RCX)
+        b.mov32RR(x64_v3.RCX, x64_v3.R8)
+        b.shr32Cl(x64_v3.R11)
+        b.pop(x64_v3.RCX)
+        b.test32Imm(x64_v3.R11, 1)
+        pSkipSat = b.jccRel32(x64_v3.CC_NE)
+    }
+    if pDoCall >= 0 { b.patchRel32(pDoCall, b.pos()) }
+    if saveR9 { b.push(x64_v3.R9) }
     if slotImm >= 0 {
         b.movImm64(x64_v3.R11, u64(slotImm) << 32)
     } else {
@@ -1874,6 +1900,10 @@ fn emitStPropSlotRepUpdate(b: mut &x64_v3.Buf, slotImm: int, saveR9: bool, sidIn
     b.movImm64(x64_v3.RAX, js_val.intBitsToU64(slotRepUpdAddr)); b.callReg(x64_v3.RAX)
     b.movRR(x64_v3.RAX, x64_v3.R10)
     if saveR9 { b.pop(x64_v3.R9) }
+    let skipDone = b.pos()
+    b.patchRel32(pSkipLow, skipDone)
+    b.patchRel32(pSkipHi, skipDone)
+    if pSkipSat >= 0 { b.patchRel32(pSkipSat, skipDone) }
 }
 
 // Shared helper for emitStPropSlowHelper: bump-allocates a fresh 8-slot (72B) Nursery overflow slab for cap7 slot 7.
@@ -9436,6 +9466,45 @@ pub fn (jit: mut &JitEngine) compileL2Fn(vm: mut &js_vm.Vm, fnId: int, liveFrame
         return false
     }
 
+    // Materialize lazy child closures (e.g. `this.bodies.forEach(body => ...)` when OSR triggers before 1st forEach)
+    // so `tryInlineTailForEach` / `tryInlineSomeLike` can inline them on the very first L2 compile!
+    for mpc in 0..len(vm.functions[fnId].code) {
+        let mw = vm.functions[fnId].code[mpc]
+        if js_bc.opOf(mw) == js_bc.OP_MAKE_CLOSURE {
+            let cbx = js_bc.immBx(mw)
+            if cbx < len(vm.functions) && vm.functions[cbx].isLazy { vm.materializeLazyFn(cbx) }
+        }
+    }
+
+    // On-demand SREP_F64 promotion: if any warmed IC in this function touches a mixed-numeric
+    // (SREP_ANY && !notNum) schema slot (e.g. NBody `Body.{x,y,z,vx,vy,vz}` with 0 minor GCs, or CD `Vector2D/3D`),
+    // promote eligible fields to SREP_F64 BEFORE lowering L2!
+    if vm.h.gcPhase == js_cage.GC_IDLE && vm.h.f64PromoteRuns < 8 && vm.h.immixLiveBlocks < 256 {
+        let icB = vm.functions[fnId].icBaseOff
+        let icN = vm.functions[fnId].icCount
+        var needF64Prom = false
+        for ici in 0..icN {
+            let st = int(vm.ics.getState(icB, ici))
+            let fl = vm.ics.getFlags(icB, ici)
+            if st >= 1 && st <= 8 && fl == js_bc.IC_FLAG_OWN {
+                for li in 0..st {
+                    let sh = vm.ics.getShape(icB, ici, li)
+                    let sl = int(vm.ics.getSlot(icB, ici, li))
+                    if sh >= js_cage.FIRST_USER_SCHEMA && int(sh) < js_cage.SCHEMA_PROTO_SLOTS && sl >= 0 && sl < js_cage.SCHEMA_REP_MAX_SLOTS {
+                        if vm.h.getSchemaSlotRep(sh, sl) == js_cage.SREP_ANY && !vm.h.isSchemaSlotNotNum(sh, sl) {
+                            needF64Prom = true
+                            break
+                        }
+                    }
+                }
+            }
+            if needF64Prom { break }
+        }
+        if needF64Prom {
+            vm.h.tryPromoteF64OnDemand(nullPtr(), nullPtr())
+        }
+    }
+
     // Restore base frameSize (without Tier-1 srExtraSlots or previous l2ExtraGcSlots) before L2 lowering!
     let prevSr = int(vm.functions[fnId].srExtraSlots)
     let prevL2 = int(vm.functions[fnId].l2ExtraGcSlots)
@@ -9911,9 +9980,19 @@ fn decodeL2DeoptDesc(vm: mut &js_vm.Vm, baseSlot: int, descId: int, savePtr: int
             let cap7 = vm.l2DeoptVobjs[vobjStart + vi].cap7
             let fBase = vm.l2DeoptVobjs[vobjStart + vi].fieldBase
             let fCount = vm.l2DeoptVobjs[vobjStart + vi].fieldCount
-            let objOff = vm.h.allocCell(shapeId, cap7, nullPtr(), nullPtr())
-            for ki in 0..fCount {
-                vm.h.writeObjSlot(objOff, ki, vm.stkGet(baseSlot + fBase + ki))
+            var objOff = u32(0)
+            if shapeId == js_cage.SCHEMA_ENV && fCount >= 1 {
+                let nEnvSlots = fCount - 1
+                let parentVal = vm.stkGet(baseSlot + fBase)
+                objOff = vm.h.newEnv(nEnvSlots, parentVal, nullPtr(), nullPtr())
+                for ki in 0..nEnvSlots {
+                    vm.h.envSet(objOff, 0, ki, vm.stkGet(baseSlot + fBase + 1 + ki))
+                }
+            } else {
+                objOff = vm.h.allocCell(shapeId, cap7, nullPtr(), nullPtr())
+                for ki in 0..fCount {
+                    vm.h.writeObjSlot(objOff, ki, vm.stkGet(baseSlot + fBase + ki))
+                }
             }
             let objVal = js_val.valObj(objOff)
             if ((accWord >> 15) & u32(0xF)) == u32(7) && int((accWord >> 19) & u32(0x1FFF)) == vi {
@@ -10368,7 +10447,7 @@ fn jitSlowBridgeFast(
                                 let n = vm.h.arrayLen(aOff)
                                 let buf = vm.h.cellAuxOff(aOff)
                                 let cap = if buf != u32(0) { int(vm.h.readU32(buf + u32(4))) } else { 0 }
-                                if n == 0 || (buf != u32(0) && cap >= n) {
+                                if (js_val.asInt(vm.h.readInlineProp(aOff, 1)) & js_cage.ARR_FLAG_FROZEN) == i32(0) && (n == 0 || (buf != u32(0) && cap >= n)) {
                                     // Populate Method IC so subsequent calls hit inline x86-64 NAT_ARR_FILL with 0 bridges!
                                     let icBaseF = vm.functions[fnId].icBaseOff
                                     let stF = int(vm.ics.getState(icBaseF, arg1))
@@ -11452,7 +11531,7 @@ fn jitSlowBridgeBody(vm: mut &js_vm.Vm, op: int, fnId: int, arg1: int, arg2: int
             println("  [DEOPT] fn#" + intToStr(fnId) + " " + vm.functions[fnId].name + " pc=" + intToStr(resumePc) + " bcOp=" + intToStr(bcOp) + " reason=" + intToStr(deoptReason) + extra)
         }
         if deoptReason == js_l2.DEOPT_REASON_L2_OSR_BAIL {
-            // OSR entry guard failed before modifying frame state: disable this OSR header so it never bail-loops!
+            // OSR entry guard failed before modifying frame state: disable ONLY this OSR header so function-entry L2 still runs!
             if fnId >= 0 && fnId < len(vm.functions) {
                 let pcs = &vm.functions[fnId].l2OsrPcs
                 var hasOther = false
@@ -11460,8 +11539,14 @@ fn jitSlowBridgeBody(vm: mut &js_vm.Vm, op: int, fnId: int, arg1: int, arg2: int
                     if pcs[oi] == resumePc { vm.functions[fnId].l2OsrAddrs[oi] = 0 }
                     else if vm.functions[fnId].l2OsrAddrs[oi] != 0 { hasOther = true }
                 }
-                if hasOther { armL2OsrRetryWithActiveJit(fnId, 8192) }
-                else { armL2OsrRetryWithActiveJit(fnId, 0x7FFFFFFF) }
+                if !vm.functions[fnId].l2Compiled {
+                    vm.functions[fnId].l2Attempted = false
+                    armL2OsrRetryWithActiveJit(fnId, 64)
+                } else if hasOther {
+                    armL2OsrRetryWithActiveJit(fnId, 8192)
+                } else {
+                    armL2OsrRetryWithActiveJit(fnId, 0x7FFFFFFF)
+                }
             }
         } else if deoptReason == js_l2.DEOPT_REASON_L2_SOFT || (deoptReason & 0xFF) == js_l2.DEOPT_REASON_L2_SOFT_NESTED {
             // Soft deopt (Nursery full / array grow): execute current op in Tier-0 WITHOUT invalidating L2!
@@ -11519,12 +11604,23 @@ fn jitSlowBridgeBody(vm: mut &js_vm.Vm, op: int, fnId: int, arg1: int, arg2: int
         }
         if js_xray.explainOrIrOn() && fnId >= 0 && fnId < len(vm.functions) {
             let f = &vm.functions[fnId]
-            let isDis = (deoptReason == js_l2.DEOPT_REASON_L2_OSR_BAIL) || (f.l2Attempted && !f.l2Compiled)
+            let isDis = f.l2Attempted && !f.l2Compiled
             let rCnt = if deoptReason == js_l2.DEOPT_REASON_L2 || (deoptReason & 0xFF) == js_l2.DEOPT_REASON_L2_NESTED { int(f.l2Deopts) } else { int(f.tier1Recompiles) }
             js_xray.recordDeopt(fnId, &f.name, resumePc, &js_l2.deoptReasonName(deoptReason), rCnt, isDis)
         }
-        if (deoptReason & 0xFF) == js_l2.DEOPT_REASON_L2_NESTED || (deoptReason & 0xFF) == js_l2.DEOPT_REASON_L2_SOFT_NESTED { res = vm.execNestedDeopt(fnId, baseSlot, deoptReason >> 8, deoptAcc, tier1DispatchFromTier0) }
-        else { vm.genEntryIp = resumePc; vm.genEntryAcc = deoptAcc; res = vm.runTier0Hooked(fnId, baseSlot, tier1DispatchFromTier0) }
+        if (deoptReason & 0xFF) == js_l2.DEOPT_REASON_L2_NESTED || (deoptReason & 0xFF) == js_l2.DEOPT_REASON_L2_SOFT_NESTED {
+            res = vm.execNestedDeopt(fnId, baseSlot, deoptReason >> 8, deoptAcc, tier1DispatchFromTier0)
+        } else if vm.hasException {
+            let hpc = vm.catchExceptionInFrame(fnId, baseSlot, resumePc)
+            if hpc >= 0 {
+                vm.genEntryIp = hpc
+                res = vm.runTier0Hooked(fnId, baseSlot, tier1DispatchFromTier0)
+            } else {
+                res = js_val.JS_UNDEF
+            }
+        } else {
+            vm.genEntryIp = resumePc; vm.genEntryAcc = deoptAcc; res = vm.runTier0Hooked(fnId, baseSlot, tier1DispatchFromTier0)
+        }
     }
     else if op == SLOW_L2_TIERUP {
         let okL2 = compileL2WithActiveJit(mut &vm, arg1, baseSlot)
