@@ -131,7 +131,7 @@ Yet today's standard cluster stack — Docker, Kubernetes, `etcd`, virtual netwo
   <img alt="Developer workflow from local Linux/macOS build through lex.yaml and lexctl up SHA-384 delta push to live 4 ms deploys and team-scoped status, top, logs, exec, and secrets" src="lexell/docs/charts/lexkernel-plex-devflow-light.svg">
 </picture>
 
-- **Fail-closed kernel isolation:** Every team service gets scoped DNS (`ledger-db.payments.lex`, `authorizer.payments.lex`) and Ring-0 O(1) bitmask checks. Another team cannot connect until the service's owner lets it in (`visibility` plus the caller's `TeamGrant`, or `allow_from`); until then the call fails immediately in the kernel with `-EACCES` — with **zero sidecars and zero firewall rules**.
+- **Fail-closed kernel isolation:** Every team service gets scoped DNS (`ledger-db.payments.lex`, `authorizer.payments.lex`) and Ring-0 O(1) bitmask checks. Another team cannot connect until the service's owner lets it in (`visibility` or `allow_from`) and the caller's `TeamGrant` allows it; until then the call fails immediately in the kernel with `-EACCES` — with **zero sidecars and zero firewall rules**.
 - **Shared RAM, private secrets:** Teams still share read-only runtime libraries in RAM (**`444 KB`** incremental RAM per extra container across teams) while per-team secrets stay AES-256-GCM encrypted in Raft and mounted read-only (`0400`) exclusively into the owning team's containers.
 - **Native developer SDK & CLI:** `lexctl` provides `up`, `import oci`, `status`, `top`, `logs`, `exec`, `secret`, `rollback`, `quota`, and `admin` workflows, while `lexrun` and `import "lexkernel"` unlock WLM enclaves, verified chained I/O, and zero-copy grants with automatic POSIX fallback on developer laptops.
 
@@ -151,7 +151,7 @@ Yet today's standard cluster stack — Docker, Kubernetes, `etcd`, virtual netwo
 
 **How LexPlex solves it:** Rules are a few lines in `lex.yaml` and the `TeamGrant`, and each server's kernel enforces them:
 
-- **Private by default:** each service has its own `127.0.0.1`, and other teams cannot connect until they are let in (`visibility`, `allow_from`).
+- **Private by default:** each service has its own `127.0.0.1`, and other teams cannot connect until the owner (`visibility`, `allow_from`) and their `TeamGrant` both let them.
 - **Rules by address:** `egress` limits what a service may reach outside the cluster, `ingress_port` and `ingress_from` say who may come in. The operator names address ranges once, in a zone list. There are no rules by DNS name or HTTP path.
 - **Encrypted between servers:** IPv4 TCP and UDP traffic between nodes is sealed. The exceptions include gossip (signed only) and the API port (signed, not encrypted).
 - **Shares between teams:** a team's `share` decides who goes first for CPU, disk and network when teams compete, and priority classes order the work within a team. A share is not a speed limit, and it is per server.

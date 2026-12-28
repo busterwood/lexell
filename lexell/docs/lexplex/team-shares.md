@@ -50,7 +50,7 @@ cluster's catalog; services do not have to be deployed again.
 | `max_qos` | `latency-sla`, `interactive`, `batch` | `latency-sla` | The highest class the team's services may be deployed with. |
 
 Mind `ttl_sec`: **a grant with no `ttl_sec` expires after one hour.** After that the team cannot
-deploy, and other teams that were let in by `visibility` lose that access
+deploy, and the access to other teams' services that its grant allowed ends
 (see [Networking](networking-and-lexwire.md#3-who-may-connect-to-a-service)).
 
 ## 2. What the system gets

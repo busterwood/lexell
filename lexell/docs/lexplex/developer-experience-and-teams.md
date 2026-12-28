@@ -180,8 +180,8 @@ Suppose the **`checkout`** team deploys a Node.js v26 web service (`checkout-web
   - Any tenant attempting raw non-VIP east-west traffic to the nodes' own ports (`9440..9445`) or to a node's underlay ports (`30000..39999`) is likewise blocked in Ring 0 with **`-EACCES`**. The second range is closed only towards cluster nodes, the node itself and loopback (and the local subnet while the node list is not known): a server outside the cluster may be called on any such port.
 - **More rules:** who may connect (`visibility`, `allow_from`), what a service may connect to
   outside (`egress`) and who may come in from outside are in
-  **[Networking](networking-and-lexwire.md)**. Note that `allow_from` replaces `visibility` and
-  the grant's cross-team list.
+  **[Networking](networking-and-lexwire.md)**. Another team gets in
+  only if central IT's grant for it allows that, with either setting.
 - **Shared RAM, isolated secrets:** Both teams still share read-only `glibc`, Go, PostgreSQL, and Node.js pages in physical RAM via `LexCAS SHARE_RO` (**`444 KiB`** incremental RAM per extra container across teams), while `/run/team-secrets/` is decrypted only for the owning team (`mode 0400`, `uid = uidBase + svcIdx`).
 - **Audited policy rejections:** Any team attempting `qos: critical`, exceeding `max_memory`, reading another team's logs/secrets, or deploying into another team's namespace is rejected with **`403 Forbidden`** and emits a structured RFC 5424 `AUTH_REJECT` Syslog alert.
 

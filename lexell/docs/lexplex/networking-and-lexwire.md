@@ -107,12 +107,21 @@ them). A name without a team is a service of your own team.
     allow_from: [authorizer, reporting/exporter]
 ```
 
+```yaml
+# TeamGrant of team reporting, for the exporter to be let in
+allowed_cross_team_egress: ["ledger-db.payments.lex"]
+```
+
 `allow_from: []` admits only the service itself and those node processes.
 
 Know this before you use it:
 
-- **`allow_from` replaces `visibility` and the grant's cross-team list.** A named service of
-  another team is admitted whether or not central IT's grant for that team lists yours.
+- **Another team's service gets in only if its own grant allows it**, as with `visibility`: its
+  team's `TeamGrant` must be active and list the target in `allowed_cross_team_egress`. Until
+  then it is refused like anyone else, whatever `allow_from` says. Taking the permission back, or
+  the grant expiring, shuts it out again, open connections included. This does not apply to an
+  operator's service, whose `allow_from` is taken as written.
+- `allow_from` takes the place of `visibility`; you do not need both.
 - A team cannot name an operator's service in it: a bare name always means your own team.
 - A service deployed by an older version, and not since, is in no `allow_from`: deploy it again.
 
