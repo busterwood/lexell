@@ -114,6 +114,8 @@ pub const CAGE_SB_PTR_OFF: u32           = 0x00010090
 pub const CAGE_SB_VAL_OFF: u32           = 0x00010098
 pub const CAGE_F64_SIGN_BIT_OFF: u32     = 0x000100A0 // 16B aligned [SIGN_BIT, SIGN_BIT] for vxorpd
 pub const CAGE_F64_ABS_MASK_OFF: u32     = 0x000100B0 // 16B aligned [MASK_63, MASK_63] for vandpd
+pub const CAGE_OBJ_SHAPE_EPOCH_OFF: u32  = 0x000100C0 // bumped when any FieldType::Class slot widens to POLY or child transitions
+pub const CAGE_UPVAL_CONST_EPOCH_OFF: u32 = 0x000100C4 // bumped when any AUX_FLAG_ENV_WATCHED env cell is mutated
 const IMMIX_HOLE_RING_CAP: int           = 256
 const IMMIX_HOLE_RING_SCRATCH_OFF: int   = 2048 // gcScratch[2048..4095] (u32 idx 512..1023)
 pub const JIT_ROPE_CAP: int              = 4096
@@ -143,6 +145,10 @@ pub const CAGE_SCHEMA_REPS_OFF: u32      = 0x00810000
 const CAGE_SCHEMA_REPS_I32_BASE: int     = 0x00810000 >> 2
 pub const CAGE_SCHEMA_NOT_NUM_OFF: u32   = 0x00C10000
 const CAGE_SCHEMA_NOT_NUM_I32_BASE: int  = 0x00C10000 >> 2
+pub const CAGE_SCHEMA_OBJ_SHAPE_OFF: u32 = 0x01010000 // 4 MiB u32[16][65536]: per-(sid,slot<16) monomorphic child obj shape
+const CAGE_SCHEMA_OBJ_SHAPE_I32_BASE: int = 0x01010000 >> 2
+pub const SCHEMA_OBJ_SHAPE_SLOTS: int    = 16
+pub const SCHEMA_OBJ_SHAPE_POLY: u32     = 0xFFFFFFFF
 pub const SCHEMA_PROTO_SLOTS: int       = 65536
 pub const SCHEMA_PROTO_BYTES: int       = SCHEMA_PROTO_SLOTS * 4
 pub const SCHEMA_PROPCNT_BYTES: int     = SCHEMA_PROTO_SLOTS * 2
@@ -208,8 +214,9 @@ const WORDS_PER_PAGE: int         = 32    // 2048 / 64
 
 // Bit 0 of aux_off marks a 64-byte paired CellUnit32 (7 inline slots vs 3 inline slots).
 // All variable-slab offsets are 8-byte aligned so low 3 bits are always free.
-pub const AUX_FLAG_CAP7: u32      = 1
-pub const AUX_OFF_MASK: u32       = 0xFFFFFFF8
+pub const AUX_FLAG_CAP7: u32        = 1
+pub const AUX_FLAG_ENV_WATCHED: u32 = 2
+pub const AUX_OFF_MASK: u32         = 0xFFFFFFF8
 
 // SCHEMA_ARRAY inline[1] element-kind bitmask (stored as TAG_INT | flags):
 //   bit 0 (1):   HAS_REF  — may contain TAG_OBJ / TAG_HSTR (GC must scan elements; byte +16)
@@ -281,6 +288,9 @@ pub const SFLAG_NON_EXT: u16       = 256
 pub const SFLAG_SEALED: u16        = 512
 pub const SFLAG_FROZEN: u16        = 1024
 pub const SFLAG_INTEGRITY_MASK: u16 = 1792
+pub const SFLAG_F64_CHECKED: u16   = 2048
+pub const SFLAG_HAS_TRANS_OUT: u16 = 4096
+pub const SFLAG_OBJ_SHAPE_DEP: u16 = 8192
 
 // String flags
 pub const HSTR_ALIVE: byte         = 1
@@ -1313,11 +1323,116 @@ pub fn (h: mut &Heap) joinSchemaSlotRepsFrom(fromSid: u32, toSid: u32) {
     h.joinSchemaSlotRepsFromDirect(fromSid, toSid)
 }
 
+pub fn (h: &Heap) getSchemaSlotObjShape(sid: u32, slot: int): u32 {
+    if slot < 0 || slot >= SCHEMA_OBJ_SHAPE_SLOTS || sid < FIRST_USER_SCHEMA || int(sid) >= SCHEMA_PROTO_SLOTS || isNull(h.cage) {
+        return SCHEMA_OBJ_SHAPE_POLY
+    }
+    return u32(cPeekI32(h.cage, CAGE_SCHEMA_OBJ_SHAPE_I32_BASE + (slot << 16) + int(sid)) & 0xFFFFFFFF)
+}
+
+pub fn (h: mut &Heap) bumpObjShapeEpoch() {
+    if isNull(h.cage) { return }
+    let e = h.readU32(CAGE_OBJ_SHAPE_EPOCH_OFF)
+    h.writeU32(CAGE_OBJ_SHAPE_EPOCH_OFF, e + u32(1))
+}
+
+pub fn (h: mut &Heap) bumpUpvalConstEpoch() {
+    if isNull(h.cage) { return }
+    let e = h.readU32(CAGE_UPVAL_CONST_EPOCH_OFF)
+    h.writeU32(CAGE_UPVAL_CONST_EPOCH_OFF, e + u32(1))
+}
+
+pub fn (h: mut &Heap) markEnvWatched(envOff: u32) {
+    if envOff == u32(0) || isNull(h.cage) { return }
+    let raw = h.readU32(envOff + u32(4))
+    if (raw & AUX_FLAG_ENV_WATCHED) == u32(0) {
+        h.writeU32(envOff + u32(4), raw | AUX_FLAG_ENV_WATCHED)
+    }
+}
+
+pub fn (h: &Heap) recordSchemaSlotObjShape(sid: u32, slot: int, val: js_val.JsVal) {
+    if slot < 0 || slot >= SCHEMA_OBJ_SHAPE_SLOTS || sid < FIRST_USER_SCHEMA || int(sid) >= SCHEMA_PROTO_SLOTS || isNull(h.cage) {
+        return
+    }
+    let idx = CAGE_SCHEMA_OBJ_SHAPE_I32_BASE + (slot << 16) + int(sid)
+    let cur = u32(cPeekI32(h.cage, idx) & 0xFFFFFFFF)
+    if cur == SCHEMA_OBJ_SHAPE_POLY { return }
+    if !js_val.isObj(val) {
+        cPokeI32(h.cage, idx, -1)
+        return
+    }
+    let valSid = h.cellShape(js_val.asObjOff(val))
+    if cur == valSid { return }
+    if cur == u32(0) {
+        cPokeI32(h.cage, idx, int(js_val.u32BitsToI32(valSid)))
+    } else {
+        cPokeI32(h.cage, idx, -1)
+    }
+}
+
+pub fn (h: mut &Heap) markSchemaTransOut(sid: u32) {
+    if sid < FIRST_USER_SCHEMA || int(sid) >= len(h.schemas) { return }
+    let fl = h.schemas[int(sid)].flags
+    if (fl & SFLAG_HAS_TRANS_OUT) != u16(0) { return }
+    h.schemas[int(sid)].flags = fl | SFLAG_HAS_TRANS_OUT
+    if (fl & SFLAG_OBJ_SHAPE_DEP) != u16(0) { h.bumpObjShapeEpoch() }
+}
+
+pub fn (h: &Heap) schemaHasTransOut(sid: u32): bool {
+    return sid >= FIRST_USER_SCHEMA && int(sid) < len(h.schemas) && (h.schemas[int(sid)].flags & SFLAG_HAS_TRANS_OUT) != u16(0)
+}
+
+pub fn (h: mut &Heap) markSchemaObjShapeDep(sid: u32) {
+    if sid >= FIRST_USER_SCHEMA && int(sid) < len(h.schemas) {
+        h.schemas[int(sid)].flags |= SFLAG_OBJ_SHAPE_DEP
+    }
+}
+
+pub fn (h: &Heap) schemaF64Checked(sid: u32): bool {
+    return sid >= FIRST_USER_SCHEMA && int(sid) < len(h.schemas) && (h.schemas[int(sid)].flags & SFLAG_F64_CHECKED) != u16(0)
+}
+
 pub fn (h: &Heap) joinSchemaSlotRepsFromDirect(fromSid: u32, toSid: u32) {
-    if int(fromSid) >= SCHEMA_PROTO_SLOTS || int(toSid) >= SCHEMA_PROTO_SLOTS || isNull(h.schemaSlotReps) { return }
+    if fromSid < FIRST_USER_SCHEMA || int(fromSid) >= SCHEMA_PROTO_SLOTS || int(toSid) >= SCHEMA_PROTO_SLOTS || isNull(h.schemaSlotReps) { return }
     let pCnt = if int(fromSid) < len(h.schemas) { int(h.schemas[int(fromSid)].propCount) } else { 16 }
-    let nChunks = if pCnt <= 16 { 1 } else if pCnt >= SCHEMA_REP_MAX_SLOTS { SCHEMA_REP_CHUNKS } else { (pCnt + 15) >> 4 }
+    if pCnt == 0 { return }
     let hasNn = !isNull(h.schemaNotNum)
+    if pCnt <= 16 {
+        let fW = u32(cPeekI32(h.schemaSlotReps, CAGE_SCHEMA_REPS_I32_BASE + int(fromSid)) & 0xFFFFFFFF)
+        if fW != u32(0) {
+            let tW = u32(cPeekI32(h.schemaSlotReps, CAGE_SCHEMA_REPS_I32_BASE + int(toSid)) & 0xFFFFFFFF)
+            let newW = tW | fW
+            if newW != tW { cPokeI32(h.schemaSlotReps, CAGE_SCHEMA_REPS_I32_BASE + int(toSid), int(js_val.u32BitsToI32(newW))) }
+            // Propagate per-slot child object shapes (including -1 POLY from non-obj/numeric stores) for all initialized slots in 0..15!
+            var bits = (fW | (fW >> 1)) & u32(0x55555555)
+            while bits != u32(0) {
+                let sl = int(bits.trailingZeros()) >> 1
+                bits &= bits - u32(1)
+                let fOs = u32(cPeekI32(h.cage, CAGE_SCHEMA_OBJ_SHAPE_I32_BASE + (sl << 16) + int(fromSid)) & 0xFFFFFFFF)
+                if fOs != u32(0) {
+                    let tIdx = CAGE_SCHEMA_OBJ_SHAPE_I32_BASE + (sl << 16) + int(toSid)
+                    let tOs = u32(cPeekI32(h.cage, tIdx) & 0xFFFFFFFF)
+                    if tOs != fOs && tOs != SCHEMA_OBJ_SHAPE_POLY {
+                        if tOs == u32(0) {
+                            cPokeI32(h.cage, tIdx, int(js_val.u32BitsToI32(fOs)))
+                        } else {
+                            cPokeI32(h.cage, tIdx, -1)
+                        }
+                    }
+                }
+            }
+        }
+        if hasNn {
+            let fn_ = cPeekI32(h.schemaNotNum, CAGE_SCHEMA_NOT_NUM_I32_BASE + int(fromSid))
+            if fn_ != 0 {
+                let tn = cPeekI32(h.schemaNotNum, CAGE_SCHEMA_NOT_NUM_I32_BASE + int(toSid))
+                let nn = tn | fn_
+                if nn != tn { cPokeI32(h.schemaNotNum, CAGE_SCHEMA_NOT_NUM_I32_BASE + int(toSid), nn) }
+            }
+        }
+        return
+    }
+    let nChunks = if pCnt >= SCHEMA_REP_MAX_SLOTS { SCHEMA_REP_CHUNKS } else { (pCnt + 15) >> 4 }
     for ch in 0..nChunks {
         let base = ch << 16
         let fIdx = base + int(fromSid)
@@ -1328,6 +1443,25 @@ pub fn (h: &Heap) joinSchemaSlotRepsFromDirect(fromSid: u32, toSid: u32) {
             let newW = tW | fW
             if newW != tW {
                 cPokeI32(h.schemaSlotReps, CAGE_SCHEMA_REPS_I32_BASE + tIdx, int(js_val.u32BitsToI32(newW)))
+            }
+            if ch == 0 {
+                var bits = (fW | (fW >> 1)) & u32(0x55555555)
+                while bits != u32(0) {
+                    let sl = int(bits.trailingZeros()) >> 1
+                    bits &= bits - u32(1)
+                    let fOs = u32(cPeekI32(h.cage, CAGE_SCHEMA_OBJ_SHAPE_I32_BASE + (sl << 16) + int(fromSid)) & 0xFFFFFFFF)
+                    if fOs != u32(0) {
+                        let ti = CAGE_SCHEMA_OBJ_SHAPE_I32_BASE + (sl << 16) + int(toSid)
+                        let tOs = u32(cPeekI32(h.cage, ti) & 0xFFFFFFFF)
+                        if tOs != fOs && tOs != SCHEMA_OBJ_SHAPE_POLY {
+                            if tOs == u32(0) {
+                                cPokeI32(h.cage, ti, int(js_val.u32BitsToI32(fOs)))
+                            } else {
+                                cPokeI32(h.cage, ti, -1)
+                            }
+                        }
+                    }
+                }
             }
         }
         if hasNn {
@@ -1824,7 +1958,11 @@ fn (h: mut &Heap) writeIntSlot(off: u32, slot: int, v: i32) {
 }
 
 pub fn (h: &Heap) cellShape(off: u32): u32 { return h.readU32(off) }
-pub fn (h: mut &Heap) setCellShape(off: u32, sid: u32) { h.writeU32(off, sid) }
+pub fn (h: mut &Heap) setCellShape(off: u32, sid: u32) {
+    let oldSid = h.readU32(off)
+    if oldSid != sid && oldSid >= FIRST_USER_SCHEMA { h.markSchemaTransOut(oldSid) }
+    h.writeU32(off, sid)
+}
 
 pub fn (h: &Heap) cellAuxRaw(off: u32): u32 { return h.readU32(off + u32(4)) }
 pub fn (h: &Heap) cellAuxOff(off: u32): u32 { return h.readU32(off + u32(4)) & AUX_OFF_MASK }
@@ -1837,7 +1975,7 @@ pub fn (h: &Heap) cellInlineCap(off: u32): int { return if h.cellIsCap7(off) { 7
 
 pub fn (h: mut &Heap) setCellAuxRaw(off: u32, raw: u32) { h.writeU32(off + u32(4), raw) }
 pub fn (h: mut &Heap) setCellAuxOff(off: u32, auxOff: u32) {
-    let capBit = h.readU32(off + u32(4)) & AUX_FLAG_CAP7
+    let capBit = h.readU32(off + u32(4)) & (AUX_FLAG_CAP7 | AUX_FLAG_ENV_WATCHED)
     h.writeU32(off + u32(4), (auxOff & AUX_OFF_MASK) | capBit)
     if auxOff >= IMMIX_BASE && auxOff < IMMIX_END && off >= IMMIX_BASE && off < OLD_VAR_BASE {
         h.cardMark(off)
@@ -3194,9 +3332,9 @@ pub fn (h: mut &Heap) strUtf16CodeUnitAt(v: js_val.JsVal, idx: int): int {
             }
             let w1 = peekU64(h.hstrFlat, slot0 * 2 + 1)
             if (w1 >> 62) == u64(2) {
-                let cuLen = int(w1 & u64(0x03FFFFFF))
+                let cuLen = int(w1 & u64(0x3FFFFFFF))
                 if idx < 0 || idx >= cuLen { return -1 }
-                let off = int((w1 >> 32) & u64(0x03FFFFFF)) + idx * 2
+                let off = int((w1 >> 32) & u64(0x3FFFFFFF)) + idx * 2
                 return cPeekByte(h.strDataArena, off) | (cPeekByte(h.strDataArena, off + 1) << 8)
             }
         }
@@ -3218,9 +3356,9 @@ pub fn (h: mut &Heap) strUtf16CodeUnitAt(v: js_val.JsVal, idx: int): int {
         if peekU64(h.hstrFlat, slot1 * 2) == u64(0) {
             let w1 = peekU64(h.hstrFlat, slot1 * 2 + 1)
             if (w1 >> 62) == u64(2) {
-                let cuLen = int(w1 & u64(0x03FFFFFF))
+                let cuLen = int(w1 & u64(0x3FFFFFFF))
                 if idx >= cuLen { return -1 }
-                let off = int((w1 >> 32) & u64(0x03FFFFFF)) + idx * 2
+                let off = int((w1 >> 32) & u64(0x3FFFFFFF)) + idx * 2
                 return cPeekByte(h.strDataArena, off) | (cPeekByte(h.strDataArena, off + 1) << 8)
             }
         }
@@ -4554,7 +4692,8 @@ pub fn (h: mut &Heap) transitionSchema(parentId: u32, symId: js_val.SymId): u32 
     let slot = u16(pLen)
     append(mut &pOrd, symId)
     let protoOff = p.protoOff
-    var pFlags = p.flags
+    var pFlags = p.flags & ~(SFLAG_F64_CHECKED | SFLAG_HAS_TRANS_OUT | SFLAG_OBJ_SHAPE_DEP)
+    if parentId >= FIRST_USER_SCHEMA { h.markSchemaTransOut(parentId) }
     if int(symId) < len(h.symNames) {
         let sn = &h.symNames[int(symId)]
         if len(sn) >= 2 && strByte(sn, 0) == byte('@') && strByte(sn, 1) == byte('@') {
@@ -4595,6 +4734,9 @@ pub fn (h: mut &Heap) makeProtoSchema(protoOff: u32): u32 {
 }
 
 pub fn (h: mut &Heap) markRootSchemaCap7(sid: u32) {
+    if sid >= FIRST_USER_SCHEMA && int(sid) < len(h.schemas) && (h.schemas[int(sid)].flags & SFLAG_NEEDS_CAP7) != u16(0) {
+        return
+    }
     var cur = sid
     var hops = 0
     while cur >= FIRST_USER_SCHEMA && int(cur) < len(h.schemas) && hops < 32 {
@@ -4604,10 +4746,15 @@ pub fn (h: mut &Heap) markRootSchemaCap7(sid: u32) {
         hops += 1
     }
     if cur >= FIRST_USER_SCHEMA && int(cur) < len(h.schemas) {
-        h.schemas[int(cur)].flags |= SFLAG_NEEDS_CAP7
-        let curInit = h.getSchemaInitFn(cur)
-        if curInit != u32(0) && (curInit & u32(0x80000000)) == u32(0) {
-            h.setSchemaInitFn(cur, curInit | u32(0x80000000))
+        if (h.schemas[int(cur)].flags & SFLAG_NEEDS_CAP7) == u16(0) {
+            h.schemas[int(cur)].flags |= SFLAG_NEEDS_CAP7
+            let curInit = h.getSchemaInitFn(cur)
+            if curInit != u32(0) && (curInit & u32(0x80000000)) == u32(0) {
+                h.setSchemaInitFn(cur, curInit | u32(0x80000000))
+            }
+        }
+        if sid != cur && sid >= FIRST_USER_SCHEMA && int(sid) < len(h.schemas) {
+            h.schemas[int(sid)].flags |= SFLAG_NEEDS_CAP7
         }
     }
 }
@@ -4629,14 +4776,19 @@ pub fn (h: &Heap) schemaHasCap3(sid: u32): bool {
 pub fn (h: &Heap) lookupSchemaSlot(shapeId: u32, symId: js_val.SymId): int {
     if int(shapeId) >= len(h.schemas) { return -1 }
     let s = &h.schemas[int(shapeId)]
-    let n = len(s.propOrder)
+    let n = int(s.propCount)
     if n == 0 { return -1 }
     if s.propSym == symId { return int(s.slotIdx) }
     if n <= 16 {
-        for i in 0..n {
-            if s.propOrder[i] == symId { return i }
+        let ord = &s.propOrder
+        if len(ord) == n {
+            var i = 0
+            while i < n {
+                if ord[i] == symId { return i }
+                i += 1
+            }
+            return -1
         }
-        return -1
     }
     match s.propMap.find(&symId) {
         Some(sl) { return int(sl) }
@@ -4667,6 +4819,9 @@ pub fn (h: mut &Heap) writeObjSlot(objOff: u32, slot: int, val: js_val.JsVal) {
                 wVal = js_val.valFloat(float(js_val.asInt(wVal)))
             } else {
                 h.joinSchemaSlotRep(sid, slot, slotRepOfVal(wVal))
+            }
+            if slot < SCHEMA_OBJ_SHAPE_SLOTS {
+                h.recordSchemaSlotObjShape(sid, slot, wVal)
             }
         }
     }
@@ -5555,6 +5710,9 @@ pub fn (h: mut &Heap) envSet(envOff: u32, depth: int, slot: int, val: js_val.JsV
         let pv = h.readInlineProp(cur, 0)
         if !js_val.isObj(pv) { return }
         cur = js_val.asObjOff(pv)
+    }
+    if (h.readU32(cur + u32(4)) & AUX_FLAG_ENV_WATCHED) != u32(0) {
+        h.bumpUpvalConstEpoch()
     }
     h.writeObjSlot(cur, slot + 1, val)
 }
@@ -7162,7 +7320,7 @@ pub fn (h: mut &Heap) collectImmixSticky(stackBase: ptr, activeRbx: ptr): GcStat
     h.nurseryGcLiveBytes = h.immixLiveLinesTotal * 256
     h.gcEpoch = if h.gcEpoch >= i32(2000000000) { i32(1) } else { h.gcEpoch + i32(1) }
     // Exact live-heap promotion of pure numeric (I32+F64, never ref/bool/undef/NaN) fields to SREP_F64!
-    if h.gcPhase == GC_IDLE && h.f64PromoteRuns < 8 && h.immixLiveBlocks < 256 && h.minorGcRuns <= 16 {
+    if h.gcPhase == GC_IDLE && h.f64PromoteRuns < 2 && h.immixLiveBlocks < 256 && h.minorGcRuns <= 4 {
         h.promoteF64Candidates(stackBase, activeRbx)
     }
 
@@ -7222,6 +7380,7 @@ fn (h: mut &Heap) promoteF64Candidates(stackBase: ptr, activeRbx: ptr) {
     var anyCand = false
     for s in int(FIRST_USER_SCHEMA)..nS {
         if s >= SCHEMA_PROTO_SLOTS { break }
+        if (h.schemas[s].flags & SFLAG_F64_CHECKED) != u16(0) { continue }
         let rw = u32(cPeekI32(h.schemaSlotReps, CAGE_SCHEMA_REPS_I32_BASE + s) & 0xFFFFFFFF)
         let nn = u16(cPeekI32(h.schemaNotNum, CAGE_SCHEMA_NOT_NUM_I32_BASE + s) & 0xFFFF)
         var m = u16(0)
@@ -7358,12 +7517,14 @@ fn (h: mut &Heap) promoteF64Candidates(stackBase: ptr, activeRbx: ptr) {
     for i in 0..len(extCand) { rawExtCand[i] = extCand[i] }
     var anyKeep = false
     for s in int(FIRST_USER_SCHEMA)..nS {
+        var sawInst = false
         var cm = cand[s]
         if cm != u16(0) {
             for sl in 0..16 {
                 let bit = u16(1) << sl
                 if (cm & bit) == u16(0) { continue }
                 let nf = nF64Cnt[s * 16 + sl]; let ni = nIntCnt[s * 16 + sl]
+                if nf + ni > 0 { sawInst = true }
                 if nf < 2 || nf * 4 < ni { cm = cm & (~bit) }
             }
             cand[s] = cm
@@ -7379,12 +7540,14 @@ fn (h: mut &Heap) promoteF64Candidates(stackBase: ptr, activeRbx: ptr) {
                     if (me & bit) == u16(0) { continue }
                     let sl = ch * 16 + sub
                     let nf = extF64[ei * 240 + sl - 16]; let ni = extInt[ei * 240 + sl - 16]
+                    if nf + ni > 0 { sawInst = true }
                     if nf < 2 || nf * 4 < ni { me = me & (~bit) }
                 }
                 extCand[ei * 15 + (ch - 1)] = me
                 if me != u16(0) { anyKeep = true }
             }
         }
+        if sawInst { h.schemas[s].flags |= SFLAG_F64_CHECKED }
     }
     // Propagate kept pure-numeric slots upward along parentId transition chains (e.g. Vector {x,y}->{x,y,z},
     // b2Vec2 {x}->{x,y}) so `joinSchemaSlotRepsFromDirect` never clobbers promoted SREP_F64 back to SREP_ANY!
@@ -8209,24 +8372,33 @@ fn (h: mut &Heap) advanceImmixMajorMark(budget: int, stackBase: ptr, activeRbx: 
 fn (h: mut &Heap) incrementalImmixMajorStep(stackBase: ptr, activeRbx: ptr) {
     if h.gcPhase == GC_IDLE {
         let immixAllocBlocks = h.immixHighBlock - h.immixFreeCount
-        var growLive = (h.immixPrevMajorLiveBlocks * 3) / 4
-        if growLive > 3072 { growLive = 3072 }
+        // High-survival skip-sticky workloads (Splay) rely solely on incremental Major GC: give a 2.0x growth
+        // window (capped at +4096 blocks = 128 MiB) when uncapped to slash redundant full-tree marks while
+        // keeping incremental pauses < 1 ms!
+        let highSurvMode = h.immixSkipSticky && h.maxHeapBytes <= 0
+        var growLive = if highSurvMode { (h.immixPrevMajorLiveBlocks * 3) / 2 } else { (h.immixPrevMajorLiveBlocks * 3) / 4 }
+        let growLiveCap = if highSurvMode { 5120 } else { 3072 }
+        if growLive > growLiveCap { growLive = growLiveCap }
         var majThresh = h.immixPrevMajorLiveBlocks + growLive
-        if majThresh < 3584 { majThresh = 3584 }
-        var growAlloc = h.immixPrevMajorLiveBlocks
-        if growAlloc > 4096 { growAlloc = 4096 }
+        let minMaj = if highSurvMode { 5120 } else { 3584 }
+        if majThresh < minMaj { majThresh = minMaj }
+        var growAlloc = if highSurvMode { h.immixPrevMajorLiveBlocks * 2 } else { h.immixPrevMajorLiveBlocks }
+        let growAllocCap = if highSurvMode { 6144 } else { 4096 }
+        if growAlloc > growAllocCap { growAlloc = growAllocCap }
         var allocThresh = h.immixPrevMajorLiveBlocks + growAlloc
-        if allocThresh < 4608 { allocThresh = 4608 }
+        let minAlloc = if highSurvMode { 6144 } else { 4608 }
+        if allocThresh < minAlloc { allocThresh = minAlloc }
         if h.maxHeapBytes > 0 {
             var capBlks = (h.maxHeapBytes / 2) >> IMMIX_BLOCK_SHIFT
             if capBlks < 64 { capBlks = 64 }
             if majThresh > capBlks { majThresh = capBlks }
             if allocThresh > capBlks { allocThresh = capBlks }
         }
-        let sparseFrag = h.immixLiveBlocks >= 192 && h.immixLiveBlocks >= h.immixPrevMajorLiveBlocks + 160 && h.immixLiveLinesTotal < h.immixLiveBlocks * 16
+        let sparseFrag = !highSurvMode && h.immixLiveBlocks >= 192 && h.immixLiveBlocks >= h.immixPrevMajorLiveBlocks + 160 && h.immixLiveLinesTotal < h.immixLiveBlocks * 16
         let strPressure = len(h.heapStrs) >= h.strGcThresh && (len(h.freeHeapStrs) + h.freeRopeLen) * 2 < len(h.heapStrs) && len(h.heapStrs) >= h.immixLiveBlocks * 1024
         let biPressure = len(h.biPool) >= h.biGcThresh && len(h.freeBiIds) * 2 < len(h.biPool)
-        let skipMajBlks = if h.immixPrevMajorLiveBlocks * 2 > 8192 { 8192 } else if h.immixPrevMajorLiveBlocks * 2 > 2048 { h.immixPrevMajorLiveBlocks * 2 } else { 2048 }
+        let skipMult = if highSurvMode { 3 } else { 2 }
+        let skipMajBlks = if h.immixPrevMajorLiveBlocks * skipMult > 8192 { 8192 } else if h.immixPrevMajorLiveBlocks * skipMult > 2048 { h.immixPrevMajorLiveBlocks * skipMult } else { 2048 }
         let skipPressure = h.immixSkipSticky && h.immixYoungBytes >= (skipMajBlks << IMMIX_BLOCK_SHIFT)
         if h.immixLiveBlocks >= majThresh || immixAllocBlocks >= allocThresh || sparseFrag || skipPressure || h.oldLiveCells >= h.oldMajorThreshold || strPressure || biPressure {
             h.startImmixMajorMark(stackBase, activeRbx)

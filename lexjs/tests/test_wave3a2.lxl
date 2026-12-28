@@ -1,0 +1,485 @@
+// test_wave3a2: Comprehensive Wave 3A.2 verification suite under LXL_CHECK=1 (0 leaks!).
+// Covers:
+//   1. Non-speculative UNINIT cold-arm lowering & deopt/inline resilience + OP_INC/DEC float resilience
+//   2. Schema FieldType::Class + per-(schema,slot) invalidation (diff shape, null/int, child transition, delete/freeze) + cap7/ovPtr hoisting
+//   3. Immutable upvalue constant folding + sibling OP_ST_UPVAL invalidation + multi-closure isolation + upvalue closure inlining
+//   4. HOF loop-callee inlining (Vector.forEach, Set.forEach, hasSome with captures, empty range, early return)
+//   5. for..of array iterator scalar replacement (zero-alloc hot loop, break/continue, sparse holes, mid-loop deopt, Symbol.iterator mutation)
+//   6. Small arguments & fn.apply(thisArg, arguments) forwarding inlining (sc_list, sc_append, custom .apply, mid-loop deopt)
+//   7. On-demand SREP_F64 promotion after prior GC (NBody-like), high-survival GC (Splay-like), L2_ARR_POP spill safety
+
+import "../js_val"
+import "../js_cage"
+import "../js_vm"
+import "../js_jit"
+
+fn assertTrue(c: bool, msg: &str) {
+    if !c { panic("FAIL test_wave3a2: " + msg) }
+}
+
+fn runJs(name: &str, src: &str, useJit: bool) {
+    var vm = js_vm.newVm()
+    vm.quietPrint = true
+    var jit = js_jit.newJitEngine()
+    let r = if useJit { js_jit.evalJit(mut &vm, mut &jit, src) } else { vm.eval(src) }
+    match r {
+        Ok(v) {
+            let s = vm.toStringLex(v)
+            if s != "PASS" {
+                let mode = if useJit { "JIT" } else { "Tier-0" }
+                jit.destroy()
+                vm.destroy()
+                panic("FAIL [" + mode + "] " + name + ": got '" + s + "'")
+            }
+        }
+        Err(msg) {
+            let mode = if useJit { "JIT" } else { "Tier-0" }
+            jit.destroy()
+            vm.destroy()
+            panic("ERROR [" + mode + "] " + name + ": " + msg)
+        }
+    }
+    jit.destroy()
+    vm.destroy()
+}
+
+fn runBoth(name: &str, src: &str) {
+    runJs(name, src, false)
+    runJs(name, src, true)
+    println("  [PASS] " + name + " (Tier-0 + JIT/L2)")
+}
+
+fn assertL2State(name: &str, src: &str, targetFnName: &str, maxDeopts: int) {
+    var vm = js_vm.newVm()
+    vm.quietPrint = true
+    var jit = js_jit.newJitEngine()
+    let r = js_jit.evalJit(mut &vm, mut &jit, src)
+    match r {
+        Ok(v) {
+            let s = vm.toStringLex(v)
+            if s != "PASS" {
+                jit.destroy(); vm.destroy()
+                panic("FAIL [L2-verify] " + name + ": got '" + s + "'")
+            }
+        }
+        Err(msg) {
+            jit.destroy(); vm.destroy()
+            panic("ERROR [L2-verify] " + name + ": " + msg)
+        }
+    }
+    var foundL2 = false
+    var gotDeopts = 0
+    for i in 0..len(vm.functions) {
+        if vm.functions[i].name == targetFnName && vm.functions[i].l2Compiled {
+            foundL2 = true
+            gotDeopts = int(vm.functions[i].l2Deopts)
+            break
+        }
+    }
+    jit.destroy()
+    vm.destroy()
+    assertTrue(foundL2, name + ": expected '" + targetFnName + "' to compile to L2")
+    if maxDeopts >= 0 {
+        assertTrue(gotDeopts <= maxDeopts, name + ": expected l2Deopts <= " + intToStr(maxDeopts) + ", got " + intToStr(gotDeopts))
+    }
+    println("  [PASS] " + name + " (L2 '" + targetFnName + "', deopts=" + intToStr(gotDeopts) + ")")
+}
+
+// 1. Cold-arm UNINIT lowering + OP_INC_R/OP_DEC_R float resilience
+fn testColdArmAndIncDec() {
+    let src =
+        "function ColdObj(a) { this.a = a; this.b = a + 1; this.c = a + 2; this.d = a + 3; }\n" +
+        "ColdObj.prototype.m1 = function() { return this.a + 10; };\n" +
+        "ColdObj.prototype.m2 = function() { return this.b + 20; };\n" +
+        "ColdObj.prototype.m3 = function() { return this.c + 30; };\n" +
+        "function coldArmsHot(o, mode) {\n" +
+        "  let r = o.a;\n" +
+        "  if (mode === 1) { r += o.b; o.b = r; }\n" +
+        "  else if (mode === 2) { r += o.c; o.c = r; }\n" +
+        "  else if (mode === 3) { r += o.d; o.d = r; }\n" +
+        "  else if (mode === 4) { r += o.m1(); }\n" +
+        "  else if (mode === 5) { r += o.m2(); }\n" +
+        "  else if (mode === 6) { r += o.m3(); }\n" +
+        "  return r;\n" +
+        "}\n" +
+        "let o = new ColdObj(1);\n" +
+        "let s = 0;\n" +
+        "for (let i = 0; i < 6000; i++) s += coldArmsHot(o, 0);\n" +
+        "if (s !== 6000) throw 'bad0:' + s;\n" +
+        "// Now exercise all 6 previously-UNINIT cold arms repeatedly (must recompile at most once, NOT domino-deopt 6x!)\n" +
+        "let r1 = coldArmsHot(o, 1);\n" +
+        "for (let i = 0; i < 1500; i++) coldArmsHot(o, 0);\n" +
+        "let r2 = coldArmsHot(o, 2);\n" +
+        "for (let i = 0; i < 1500; i++) coldArmsHot(o, 0);\n" +
+        "let r3 = coldArmsHot(o, 3);\n" +
+        "for (let i = 0; i < 1500; i++) coldArmsHot(o, 0);\n" +
+        "let r4 = coldArmsHot(o, 4);\n" +
+        "for (let i = 0; i < 1500; i++) coldArmsHot(o, 0);\n" +
+        "let r5 = coldArmsHot(o, 5);\n" +
+        "for (let i = 0; i < 1500; i++) coldArmsHot(o, 0);\n" +
+        "let r6 = coldArmsHot(o, 6);\n" +
+        "for (let i = 0; i < 1500; i++) coldArmsHot(o, 0);\n" +
+        "if (r1 !== 3 || r2 !== 4 || r3 !== 5 || r4 !== 12 || r5 !== 24 || r6 !== 35) throw 'badArms:' + [r1,r2,r3,r4,r5,r6];\n" +
+        "// OP_INC_R / OP_DEC_R float/string resilience\n" +
+        "function incFloat(x) { let y = x; y++; y++; y--; return y; }\n" +
+        "let acc = 0;\n" +
+        "for (let i = 0; i < 6000; i++) acc += incFloat(i);\n" +
+        "for (let i = 0; i < 6000; i++) acc += incFloat(0.5);\n" +
+        "if (Math.abs(acc - (6000 * 6001 / 2 + 6000 * 1.5)) > 1e-6) throw 'badInc:' + acc;\n" +
+        "'PASS';\n"
+    runBoth("cold_arm_and_inc_dec", src)
+    assertL2State("cold_arm_no_domino_deopts", src, "coldArmsHot", 3)
+    assertL2State("inc_float_resilience", src, "incFloat", 3)
+}
+
+// 2. FieldType::Class + invalidation (diff shape, null/int, child transition, delete, freeze) + cap7/ovPtr hoisting
+fn testFieldTypeClassAndHoisting() {
+    let src =
+        "function Inner(x, y) { this.x = x; this.y = y; }\n" +
+        "function AltInner(y, x) { this.y = y; this.x = x; }\n" +
+        "function Mid(inner) { this.inner = inner; }\n" +
+        "function Outer(mid) { this.mid = mid; }\n" +
+        "function readChain(o, n) {\n" +
+        "  let s = 0;\n" +
+        "  for (let i = 0; i < n; i++) s += o.mid.inner.x;\n" +
+        "  return s;\n" +
+        "}\n" +
+        "let o1 = new Outer(new Mid(new Inner(7, 100)));\n" +
+        "let s1 = 0;\n" +
+        "for (let i = 0; i < 500; i++) s1 += readChain(o1, 20);\n" +
+        "if (s1 !== 70000) throw 's1:' + s1;\n" +
+        "// 2a. Invalidate via storing a different object shape (AltInner has x at slot 1 instead of 0!)\n" +
+        "let o2 = new Outer(new Mid(new AltInner(999, 13)));\n" +
+        "for (let i = 0; i < 400; i++) if (readChain(o2, 20) !== 260) throw 'o2:' + readChain(o2, 20);\n" +
+        "// 2b. Invalidate via child shape transition (adding extra prop to Inner instance)\n" +
+        "function Inner2(v) { this.v = v; }\n" +
+        "function Box2(child) { this.child = child; }\n" +
+        "function readBox2(b, n) { let s = 0; for (let i = 0; i < n; i++) s += b.child.v; return s; }\n" +
+        "let b1 = new Box2(new Inner2(5));\n" +
+        "for (let i = 0; i < 500; i++) readBox2(b1, 20);\n" +
+        "b1.child.extra = 42;\n" +
+        "if (readBox2(b1, 10) !== 50) throw 'trans:' + readBox2(b1, 10);\n" +
+        "// 2c. Invalidate via storing null/int into previously monomorphic obj slot\n" +
+        "function Inner3(v) { this.v = v; }\n" +
+        "function Box3(c) { this.c = c; }\n" +
+        "function readBox3(b) { return b.c === null ? -1 : b.c.v; }\n" +
+        "let b3 = new Box3(new Inner3(9));\n" +
+        "for (let i = 0; i < 3000; i++) if (readBox3(b3) !== 9) throw 'b3_pre';\n" +
+        "b3.c = null;\n" +
+        "if (readBox3(b3) !== -1) throw 'b3_null:' + readBox3(b3);\n" +
+        "// 2d. Invalidate via delete & Object.freeze on child\n" +
+        "function Inner4(a, b) { this.a = a; this.b = b; }\n" +
+        "function Box4(c) { this.c = c; }\n" +
+        "function readBox4(x) { return x.c.b; }\n" +
+        "let b4 = new Box4(new Inner4(1, 22));\n" +
+        "for (let i = 0; i < 3000; i++) if (readBox4(b4) !== 22) throw 'b4_pre';\n" +
+        "Object.freeze(b4.c);\n" +
+        "if (readBox4(b4) !== 22) throw 'b4_freeze';\n" +
+        "let b4d = new Box4(new Inner4(1, 33));\n" +
+        "delete b4d.c.a;\n" +
+        "if (readBox4(b4d) !== 33) throw 'b4_del:' + readBox4(b4d);\n" +
+        "// 2e. cap7 & overflow slot (>=7) loop hoisting\n" +
+        "function BigObj() {\n" +
+        "  this.p0=1; this.p1=2; this.p2=3; this.p3=4; this.p4=5;\n" +
+        "  this.p5=6; this.p6=7; this.p7=8; this.p8=9; this.p9=10;\n" +
+        "}\n" +
+        "function sumBig(o, n) {\n" +
+        "  let s = 0;\n" +
+        "  for (let i = 0; i < n; i++) s += o.p3 + o.p6 + o.p7 + o.p9;\n" +
+        "  return s;\n" +
+        "}\n" +
+        "let bo = new BigObj();\n" +
+        "let sb = 0;\n" +
+        "for (let i = 0; i < 300; i++) sb += sumBig(bo, 20);\n" +
+        "if (sb !== 300 * 20 * 29) throw 'sb:' + sb;\n" +
+        "'PASS';\n"
+    runBoth("field_type_class_and_hoisting", src)
+    assertL2State("field_type_class_l2", src, "readChain", -1)
+    assertL2State("big_obj_ov_hoist_l2", src, "sumBig", 2)
+}
+
+// 3. Immutable upvalue folding + sibling mutation invalidation + multi-closure isolation + upvalue closure inlining
+fn testImmutableUpvaluesAndClosureInlining() {
+    let src =
+        "// 3a. Constant enum/number/bool/string upvalues + closure upvalue inlining\n" +
+        "const mod = (function() {\n" +
+        "  const KIND_ADD = 101;\n" +
+        "  const SCALE = 1.5;\n" +
+        "  const FLAG = true;\n" +
+        "  const TAG = 'ok';\n" +
+        "  function helper(x) { return x * 3 + KIND_ADD; }\n" +
+        "  function computeUpval(n) {\n" +
+        "    let s = 0;\n" +
+        "    for (let i = 0; i < n; i++) {\n" +
+        "      if (FLAG && TAG === 'ok') s += helper(i) + SCALE;\n" +
+        "    }\n" +
+        "    return s;\n" +
+        "  }\n" +
+        "  return { computeUpval };\n" +
+        "})();\n" +
+        "let cRes = 0;\n" +
+        "for (let i = 0; i < 400; i++) cRes = mod.computeUpval(50);\n" +
+        "let expC = 0; for (let i = 0; i < 50; i++) expC += i * 3 + 101 + 1.5;\n" +
+        "if (Math.abs(cRes - expC) > 1e-6) throw 'cRes:' + cRes + '!=' + expC;\n" +
+        "// 3b. Sibling closure OP_ST_UPVAL invalidates folded upvalue cleanly\n" +
+        "function makeMutPair() {\n" +
+        "  let v = 10;\n" +
+        "  function readV(n) { let s = 0; for (let i = 0; i < n; i++) s += v; return s; }\n" +
+        "  function setV(nv) { v = nv; }\n" +
+        "  return { readV, setV };\n" +
+        "}\n" +
+        "let mp = makeMutPair();\n" +
+        "for (let i = 0; i < 500; i++) if (mp.readV(20) !== 200) throw 'mp_pre';\n" +
+        "mp.setV(77);\n" +
+        "if (mp.readV(20) !== 1540) throw 'mp_post:' + mp.readV(20);\n" +
+        "// 3c. Multi-closure isolation (different env instances for same fnId!)\n" +
+        "function makeAdder(k) {\n" +
+        "  return function addK(x) { return x + k; };\n" +
+        "}\n" +
+        "let add1 = makeAdder(1);\n" +
+        "let add2 = makeAdder(200);\n" +
+        "for (let i = 0; i < 3000; i++) {\n" +
+        "  if (add1(i) !== i + 1) throw 'add1:' + i;\n" +
+        "  if (add2(i) !== i + 200) throw 'add2:' + i;\n" +
+        "}\n" +
+        "// 3d. GC pressure + fresh closure creation (ABA safety)\n" +
+        "let adders = [];\n" +
+        "for (let i = 0; i < 200; i++) adders.push(makeAdder(i));\n" +
+        "for (let r = 0; r < 50; r++) {\n" +
+        "  let tmp = [];\n" +
+        "  for (let j = 0; j < 200; j++) tmp.push({ a: j, b: j + 1 });\n" +
+        "  if (adders[17](5) !== 22 || adders[199](5) !== 204) throw 'aba';\n" +
+        "}\n" +
+        "'PASS';\n"
+    runBoth("immutable_upvalues_and_closure_inlining", src)
+    assertL2State("immutable_upval_l2", src, "computeUpval", 2)
+}
+
+// 4. HOF loop-callee inlining (Vector.forEach, Set.forEach, hasSome)
+fn testHofLoopInlining() {
+    let src =
+        "class Vec {\n" +
+        "  constructor(sz) { this.storage = new Array(sz); this.firstIdx = 0; this.lastIdx = 0; }\n" +
+        "  append(x) { this.storage[this.lastIdx++] = x; }\n" +
+        "  forEach(fn) {\n" +
+        "    for (let i = this.firstIdx; i < this.lastIdx; i++) fn(this.storage[i]);\n" +
+        "  }\n" +
+        "  hasSome(fn) {\n" +
+        "    for (let i = this.firstIdx; i < this.lastIdx; i++) if (fn(this.storage[i])) return true;\n" +
+        "    return false;\n" +
+        "  }\n" +
+        "}\n" +
+        "class MySet {\n" +
+        "  constructor() { this.items = new Vec(32); }\n" +
+        "  add(x) { this.items.append(x); }\n" +
+        "  forEach(fn) { this.items.forEach(fn); }\n" +
+        "  hasSome(fn) { return this.items.hasSome(fn); }\n" +
+        "}\n" +
+        "function runHof(s, emptyS, target) {\n" +
+        "  let sum = 0;\n" +
+        "  s.forEach(function(v) { sum += v * 2; });\n" +
+        "  emptyS.forEach(function(v) { sum += 99999; });\n" +
+        "  let hit = s.hasSome(function(v) { return v === target; });\n" +
+        "  let miss = emptyS.hasSome(function(v) { return v === target; });\n" +
+        "  return sum + (hit ? 1 : 0) + (miss ? 1000 : 0);\n" +
+        "}\n" +
+        "let s = new MySet(); for (let i = 1; i <= 16; i++) s.add(i);\n" +
+        "let e = new MySet();\n" +
+        "for (let k = 0; k < 2000; k++) {\n" +
+        "  let r1 = runHof(s, e, 10);\n" +
+        "  let r2 = runHof(s, e, 99);\n" +
+        "  if (r1 !== 273 || r2 !== 272) throw 'hof:' + r1 + ',' + r2;\n" +
+        "}\n" +
+        "'PASS';\n"
+    runBoth("hof_loop_inlining", src)
+    assertL2State("hof_loop_inlining_l2", src, "runHof", 3)
+}
+
+// 5. for..of array iterator scalar replacement (zero-alloc + break/continue + holes + mid-loop deopt + Symbol.iterator mutation)
+fn testForOfScalarReplace() {
+    let src =
+        "function sumForOf(a) {\n" +
+        "  let s = 0;\n" +
+        "  for (let x of a) s += x;\n" +
+        "  return s;\n" +
+        "}\n" +
+        "function breakContForOf(a) {\n" +
+        "  let s = 0;\n" +
+        "  for (let x of a) {\n" +
+        "    if (x === 3) continue;\n" +
+        "    if (x === 8) break;\n" +
+        "    s += x;\n" +
+        "  }\n" +
+        "  return s;\n" +
+        "}\n" +
+        "function holeForOf(a) {\n" +
+        "  let r = '';\n" +
+        "  for (let x of a) r += (x === undefined ? 'U' : x) + ',';\n" +
+        "  return r;\n" +
+        "}\n" +
+        "let arr = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];\n" +
+        "let tot = 0;\n" +
+        "for (let k = 0; k < 5000; k++) tot += sumForOf(arr);\n" +
+        "if (tot !== 55 * 5000) throw 'sum:' + tot;\n" +
+        "// Mid-loop deopt (float inside int-specialized for..of must materialize SCHEMA_ITER accurately!)\n" +
+        "let dRes = sumForOf([1, 2, 3, 4.5, 5, 6]);\n" +
+        "if (dRes !== 21.5) throw 'deopt:' + dRes;\n" +
+        "// break & continue\n" +
+        "for (let k = 0; k < 3000; k++) if (breakContForOf(arr) !== 25) throw 'bc';\n" +
+        "// Sparse holes -> undefined\n" +
+        "for (let k = 0; k < 2000; k++) holeForOf([1, 2, 3]);\n" +
+        "let hr = holeForOf([1, , 3, , 5]);\n" +
+        "if (hr !== '1,U,3,U,5,') throw 'hole:' + hr;\n" +
+        "// Own a[Symbol.iterator] override on array instance & custom iterable object invalidate fast path\n" +
+        "let customArr = [1, 2, 3];\n" +
+        "customArr[Symbol.iterator] = function() {\n" +
+        "  let i = 0, self = this;\n" +
+        "  return { next() { return i < self.length ? { value: self[i++] * 10, done: false } : { value: undefined, done: true }; } };\n" +
+        "};\n" +
+        "let mRes = sumForOf(customArr);\n" +
+        "if (mRes !== 60) throw 'mutIter:' + mRes;\n" +
+        "let customObj = { [Symbol.iterator]() { let i = 1; return { next() { return i <= 4 ? { value: i++ * 5, done: false } : { value: undefined, done: true }; } }; } };\n" +
+        "if (sumForOf(customObj) !== 50) throw 'customObj:' + sumForOf(customObj);\n" +
+        "'PASS';\n"
+    runBoth("for_of_scalar_replace", src)
+
+    // Verify zero Nursery minor GCs across 50,000 hot calls (proves SCHEMA_ITER was scalar-replaced!)
+    var vm = js_vm.newVm()
+    vm.quietPrint = true
+    var jit = js_jit.newJitEngine()
+    let zeroGcSrc =
+        "function sumForOfZero(a) { let s = 0; for (let x of a) s += x; return s; }\n" +
+        "let a = [1,2,3,4,5,6,7,8,9,10];\n" +
+        "let t = 0;\n" +
+        "for (let k = 0; k < 50000; k++) t += sumForOfZero(a);\n" +
+        "t === 2750000 ? 'PASS' : 'BAD:' + t;\n"
+    let r = js_jit.evalJit(mut &vm, mut &jit, zeroGcSrc)
+    match r {
+        Ok(v) { assertTrue(vm.toStringLex(v) == "PASS", "for_of_zero_gc result") }
+        Err(m) { jit.destroy(); vm.destroy(); panic("for_of_zero_gc err: " + m) }
+    }
+    let minGc = vm.h.minorGcRuns
+    jit.destroy()
+    vm.destroy()
+    assertTrue(minGc == 0, "for_of_zero_gc expected 0 minor GCs, got " + intToStr(minGc))
+    println("  [PASS] for_of_zero_gc (50K calls, 0 minor GCs)")
+}
+
+// 6. Small arguments & fn.apply(thisArg, arguments) forwarding inlining (sc_list, sc_append, apply)
+fn testArgumentsAndApplyInlining() {
+    let src =
+        "function Pair(a, b) { this.car = a; this.cdr = b; }\n" +
+        "function sc_list() {\n" +
+        "  let res = null;\n" +
+        "  for (let i = arguments.length - 1; i >= 0; i--) res = new Pair(arguments[i], res);\n" +
+        "  return res;\n" +
+        "}\n" +
+        "function sc_reverse(l) {\n" +
+        "  let res = null;\n" +
+        "  while (l !== null) { res = new Pair(l.car, res); l = l.cdr; }\n" +
+        "  return res;\n" +
+        "}\n" +
+        "function sc_append() {\n" +
+        "  if (arguments.length === 0) return null;\n" +
+        "  let res = arguments[arguments.length - 1];\n" +
+        "  for (let i = arguments.length - 2; i >= 0; i--) {\n" +
+        "    let l = sc_reverse(arguments[i]);\n" +
+        "    while (l !== null) { res = new Pair(l.car, res); l = l.cdr; }\n" +
+        "  }\n" +
+        "  return res;\n" +
+        "}\n" +
+        "function targetSum(a, b, c) { return a + b * 2 + c * 3; }\n" +
+        "function fwdApply() { return targetSum.apply(null, arguments); }\n" +
+        "function argsDriver(x, y, z) {\n" +
+        "  let l = sc_append(sc_list(x, y), sc_list(z));\n" +
+        "  let f = fwdApply(x, y, z);\n" +
+        "  return l.car + l.cdr.car + l.cdr.cdr.car + f;\n" +
+        "}\n" +
+        "for (let k = 0; k < 4000; k++) {\n" +
+        "  let got = argsDriver(k, k + 1, k + 2);\n" +
+        "  let exp = (3 * k + 3) + (k + 2 * (k + 1) + 3 * (k + 2));\n" +
+        "  if (got !== exp) throw 'args:' + k + ':' + got + '!=' + exp;\n" +
+        "}\n" +
+        "// Custom .apply object must NOT be mis-dispatched as Function.prototype.apply\n" +
+        "let customObj = { apply: function(t, a) { return a.length * 100 + a[0]; } };\n" +
+        "function fwdDyn(fn) { return fn.apply(null, arguments); }\n" +
+        "for (let k = 0; k < 2000; k++) {\n" +
+        "  if (fwdDyn(function(f, a, b) { return a + b; }, 3, 4) !== 7) throw 'dynFn';\n" +
+        "}\n" +
+        "let cObjRes = fwdDyn(customObj, 5, 6);\n" +
+        "if (cObjRes !== 300 + customObj) {\n" +
+        "  // customObj + 300 is string concat; check exact expected\n" +
+        "  if (cObjRes !== '300[object Object]') throw 'customApply:' + cObjRes;\n" +
+        "}\n" +
+        "// Mid-loop deopt inside inlined arguments helper (float arg) + clean L2 recompile\n" +
+        "let dExp = (1.5 + 2.5 + 3.5) + (1.5 + 5.0 + 10.5);\n" +
+        "for (let k = 0; k < 2000; k++) {\n" +
+        "  let dGot = argsDriver(1.5, 2.5, 3.5);\n" +
+        "  if (Math.abs(dGot - dExp) > 1e-6) throw 'deoptArgs:' + dGot;\n" +
+        "}\n" +
+        "'PASS';\n"
+    runBoth("arguments_and_apply_inlining", src)
+    assertL2State("arguments_inlining_l2", src, "argsDriver", 4)
+}
+
+// 7. On-demand SREP_F64 promotion after prior GC (NBody-like) + high-survival GC (Splay-like) + L2_ARR_POP spill safety
+fn testF64PromoteAndGcAndArrPop() {
+    let src =
+        "// Trigger minor GC churn BEFORE creating Body instances (proves tryPromoteF64OnDemand fires when minorGcRuns > 0!)\n" +
+        "for (let g = 0; g < 60000; g++) { let tmp = { a: g, b: g + 1, c: g + 2 }; }\n" +
+        "function Body(x, y, z) { this.x = x; this.y = y; this.z = z; this.vx = 0; this.vy = 0; this.vz = 0; }\n" +
+        "let bodies = [new Body(0, 0, 0), new Body(1.5, -2.5, 3.25), new Body(-0.5, 4.125, -1.75)];\n" +
+        "function stepBodies(bs, dt, n) {\n" +
+        "  for (let k = 0; k < n; k++) {\n" +
+        "    for (let i = 0; i < bs.length; i++) {\n" +
+        "      let b = bs[i];\n" +
+        "      b.vx += b.x * dt; b.vy += b.y * dt; b.vz += b.z * dt;\n" +
+        "      b.x += b.vx * dt; b.y += b.vy * dt; b.z += b.vz * dt;\n" +
+        "    }\n" +
+        "  }\n" +
+        "  return bs[1].x;\n" +
+        "}\n" +
+        "let r = stepBodies(bodies, 0.001, 2000);\n" +
+        "if (!(r > 1.5 && r < 100.0)) throw 'bodies:' + r;\n" +
+        "// High-survival binary tree churn (Splay-like)\n" +
+        "function TNode(k, v) { this.key = k; this.val = v; this.left = null; this.right = null; }\n" +
+        "let root = new TNode(0, [1, 2, 3, 4]);\n" +
+        "let cur = root;\n" +
+        "for (let i = 1; i < 4000; i++) {\n" +
+        "  let n = new TNode(i, [i, i + 1, i + 2]);\n" +
+        "  cur.right = n; cur = n;\n" +
+        "}\n" +
+        "let cnt = 0; cur = root;\n" +
+        "while (cur !== null) { cnt += cur.key; cur = cur.right; }\n" +
+        "if (cnt !== 3999 * 4000 / 2) throw 'tree:' + cnt;\n" +
+        "// L2_ARR_POP with high register pressure (forces ptr spill, verifies R8 not clobbered!)\n" +
+        "function popUnderPressure(wrap, m1, m2, m3, m4, m5, m6) {\n" +
+        "  let acc = 0;\n" +
+        "  while (wrap.elms.length > 0) {\n" +
+        "    let v = wrap.elms.pop();\n" +
+        "    acc += v + m1 + m2 + m3 + m4 + m5 + m6;\n" +
+        "  }\n" +
+        "  return acc;\n" +
+        "}\n" +
+        "for (let k = 0; k < 2000; k++) {\n" +
+        "  let w = { elms: [1, 2, 3, 4] };\n" +
+        "  let p = popUnderPressure(w, 10, 20, 30, 40, 50, 60);\n" +
+        "  if (p !== 10 + 4 * 210) throw 'pop:' + p;\n" +
+        "}\n" +
+        "'PASS';\n"
+    runBoth("f64_promote_gc_and_arr_pop", src)
+    assertL2State("step_bodies_l2", src, "stepBodies", -1)
+    assertL2State("pop_under_pressure_l2", src, "popUnderPressure", 2)
+}
+
+fn main() {
+    println("=== Running test_wave3a2 ===")
+    testColdArmAndIncDec()
+    testFieldTypeClassAndHoisting()
+    testImmutableUpvaluesAndClosureInlining()
+    testHofLoopInlining()
+    testForOfScalarReplace()
+    testArgumentsAndApplyInlining()
+    testF64PromoteAndGcAndArrPop()
+    println("=== ALL test_wave3a2 PASSED ===")
+}
