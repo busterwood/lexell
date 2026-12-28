@@ -307,8 +307,11 @@ pub type Schema = record {
     pub slotIdx: u16
     pub propCount: u16
     pub flags: u16
-    // Property map (symId -> slotIdx) populated for fast lookup
-    pub propMap: FastMap[u32, u16]
+    pub k0: u32
+    pub k1: u32
+    pub k2: u32
+    // Flat open-addressed hash table for propCount > 4: entry = (symId << 16) | (slot + 1)
+    pub slotHash: []u64
     pub propOrder: []u32
 }
 
@@ -660,7 +663,8 @@ fn makeReservedSchema(id: u32, flags: u16, protoOff: u32): Schema {
     return Schema{
         id: id, parentId: js_val.NO_SHAPE, protoOff: protoOff,
         propSym: js_val.NO_SYM, slotIdx: u16(0), propCount: u16(0),
-        flags: flags, propMap: newFastMap(), propOrder: []
+        flags: flags, k0: js_val.NO_SYM, k1: js_val.NO_SYM, k2: js_val.NO_SYM,
+        slotHash: [], propOrder: []
     }
 }
 
@@ -1862,11 +1866,11 @@ pub fn (h: &Heap) readU32(off: u32): u32 {
 }
 
 pub fn (h: mut &Heap) writeU32(off: u32, v: u32) {
-    cPokeI32(h.cage, int(off >> 2), int(js_val.u32BitsToI32(v)))
+    cPokeI32(h.cage, int(off >> 2), int(v))
 }
 
 pub fn (h: &Heap) readU64(off: u32): u64 {
-    return peekU64(h.cage, int(off >> 3))
+    return js_val.intBitsToU64(cPtrAddr(cPeekPtr(h.cage, int(off >> 3))))
 }
 
 pub fn (h: mut &Heap) writeU64(off: u32, v: u64) {
@@ -2340,13 +2344,27 @@ fn (h: mut &Heap) allocVarSliceOldRaw(ownerOff: u32, capWords: int): u32 {
 
 fn (h: mut &Heap) fillU64Words(byteOff: u32, nWords: int, val: js_val.JsVal) {
     if nWords <= 0 { return }
-    if nWords <= 8 {
-        for i in 0..nWords { h.writeU64(byteOff + u32(i * 8), val) }
+    let baseAddr = h.cageAddr + int(byteOff)
+    if val == u64(0) {
+        cBzeroAddr(baseAddr, nWords * 8)
         return
     }
-    let baseAddr = h.cageAddr + int(byteOff)
-    for i in 0..8 { h.writeU64(byteOff + u32(i * 8), val) }
-    var filled = 8
+    let cage = h.cage
+    let lo = int(val & u64(0xFFFFFFFF))
+    let hi = int(val >> 32)
+    let w0 = int(byteOff >> 2)
+    if nWords <= 4 {
+        for i in 0..nWords {
+            cPokeI32(cage, w0 + (i << 1), lo)
+            cPokeI32(cage, w0 + (i << 1) + 1, hi)
+        }
+        return
+    }
+    cPokeI32(cage, w0, lo); cPokeI32(cage, w0 + 1, hi)
+    cPokeI32(cage, w0 + 2, lo); cPokeI32(cage, w0 + 3, hi)
+    cPokeI32(cage, w0 + 4, lo); cPokeI32(cage, w0 + 5, hi)
+    cPokeI32(cage, w0 + 6, lo); cPokeI32(cage, w0 + 7, hi)
+    var filled = 4
     while filled < nWords {
         var chunk = filled
         if filled + chunk > nWords { chunk = nWords - filled }
@@ -4591,6 +4609,23 @@ pub fn (h: &Heap) isTruthy(v: js_val.JsVal): bool {
 
 // ---------------------------------------------------------------- Hidden Classes (Schemas) & Properties
 
+fn buildSlotHash(ord: &[u32]): []u64 {
+    let n = len(ord)
+    if n <= 4 { return [] }
+    var cap = 16
+    while cap < n * 2 { cap = cap << 1 }
+    var tbl: []u64 = withCapacity(cap)
+    for _i in 0..cap { append(mut &tbl, u64(0)) }
+    let mask = cap - 1
+    for i in 0..n {
+        let sym = ord[i]
+        var idx = int((u64(sym) *% u64(2654435761)) >> 16) & mask
+        while tbl[idx] != u64(0) { idx = (idx + 1) & mask }
+        tbl[idx] = (u64(sym) << 16) | u64(i + 1)
+    }
+    return tbl
+}
+
 pub fn (h: mut &Heap) transitionSchema(parentId: u32, symId: js_val.SymId): u32 {
     let key = (u64(parentId) << 32) | u64(symId)
     match h.transitions.find(&key) {
@@ -4601,22 +4636,27 @@ pub fn (h: mut &Heap) transitionSchema(parentId: u32, symId: js_val.SymId): u32 
     let p = &h.schemas[int(parentId)]
     let pLen = len(p.propOrder)
     let newLen = pLen + 1
-    var pMap: FastMap[u32, u16] = newFastMap()
     var pOrd: []u32 = withCapacity(newLen)
-    if newLen > 16 {
-        for i in 0..pLen {
-            let s = p.propOrder[i]
-            pMap.put(s, u16(i))
-            append(mut &pOrd, s)
-        }
-        pMap.put(symId, u16(pLen))
-    } else {
-        for i in 0..pLen {
-            append(mut &pOrd, p.propOrder[i])
-        }
+    for i in 0..pLen {
+        append(mut &pOrd, p.propOrder[i])
     }
     let slot = u16(pLen)
     append(mut &pOrd, symId)
+    var sHash: []u64 = []
+    if newLen > 4 {
+        if len(p.slotHash) > 0 && newLen * 2 <= len(p.slotHash) {
+            sHash = p.slotHash.clone()
+            let mask = len(sHash) - 1
+            var idx = int((u64(symId) *% u64(2654435761)) >> 16) & mask
+            while sHash[idx] != u64(0) { idx = (idx + 1) & mask }
+            sHash[idx] = (u64(symId) << 16) | u64(pLen + 1)
+        } else {
+            sHash = buildSlotHash(&pOrd)
+        }
+    }
+    let k0 = pOrd[0]
+    let k1 = if newLen >= 2 { pOrd[1] } else { js_val.NO_SYM }
+    let k2 = if newLen >= 3 { pOrd[2] } else { js_val.NO_SYM }
     let protoOff = p.protoOff
     var pFlags = p.flags & ~(SFLAG_F64_CHECKED | SFLAG_HAS_TRANS_OUT)
     if parentId >= FIRST_USER_SCHEMA { h.markSchemaTransOut(parentId) }
@@ -4629,7 +4669,7 @@ pub fn (h: mut &Heap) transitionSchema(parentId: u32, symId: js_val.SymId): u32 
     append(mut &h.schemas, Schema{
         id: nextId, parentId: parentId, protoOff: protoOff,
         propSym: symId, slotIdx: slot, propCount: u16(newLen),
-        flags: pFlags, propMap: pMap, propOrder: pOrd
+        flags: pFlags, k0: k0, k1: k1, k2: k2, slotHash: sHash, propOrder: pOrd
     })
     h.setSchemaProto(nextId, protoOff)
     h.setSchemaPropCnt(nextId, newLen)
@@ -4653,7 +4693,8 @@ pub fn (h: mut &Heap) makeProtoSchema(protoOff: u32): u32 {
     append(mut &h.schemas, Schema{
         id: nextId, parentId: js_val.NO_SHAPE, protoOff: protoOff,
         propSym: js_val.NO_SYM, slotIdx: u16(0), propCount: u16(0),
-        flags: SFLAG_NONE, propMap: newFastMap(), propOrder: []
+        flags: SFLAG_NONE, k0: js_val.NO_SYM, k1: js_val.NO_SYM, k2: js_val.NO_SYM,
+        slotHash: [], propOrder: []
     })
     h.setSchemaProto(nextId, protoOff)
     return nextId
@@ -4705,35 +4746,50 @@ pub fn (h: &Heap) lookupSchemaSlot(shapeId: u32, symId: js_val.SymId): int {
     let n = int(s.propCount)
     if n == 0 { return -1 }
     if s.propSym == symId { return int(s.slotIdx) }
-    if n <= 16 {
-        let ord = &s.propOrder
-        if len(ord) == n {
-            var i = 0
-            while i < n {
-                if ord[i] == symId { return i }
-                i += 1
-            }
-            return -1
+    if n == 1 { return -1 }
+    if n <= 4 {
+        if s.k0 == symId { return 0 }
+        if n >= 3 && s.k1 == symId { return 1 }
+        if n == 4 && s.k2 == symId { return 2 }
+        return -1
+    }
+    let tbl = &s.slotHash
+    let tlen = len(tbl)
+    if tlen > 0 {
+        let mask = tlen - 1
+        var idx = int((u64(symId) *% u64(2654435761)) >> 16) & mask
+        while true {
+            let e = tbl[idx]
+            if e == u64(0) { return -1 }
+            if u32(e >> 16) == symId { return int(e & u64(0xFFFF)) - 1 }
+            idx = (idx + 1) & mask
         }
     }
-    match s.propMap.find(&symId) {
-        Some(sl) { return int(sl) }
-        None { return -1 }
-    }
+    return -1
 }
 
 // Read property slot `slot` from a non-dict object cell (inline 0..cap-1 or overflow aux_off)
 pub fn (h: &Heap) readObjSlot(objOff: u32, slot: int): js_val.JsVal {
-    let icap = h.cellInlineCap(objOff)
-    if slot < icap {
-        return h.readInlineProp(objOff, slot)
+    let cage = h.cage
+    if slot < 3 {
+        return js_val.intBitsToU64(cPtrAddr(cPeekPtr(cage, int(objOff >> 3) + 1 + slot)))
     }
-    let auxOff = h.cellAuxOff(objOff)
+    let w = int(objOff >> 2)
+    let rawAux = u32(cPeekI32(cage, w + 1) & 0xFFFFFFFF)
+    var icap = 3
+    if (rawAux & AUX_FLAG_CAP7) != u32(0) {
+        let sid = u32(cPeekI32(cage, w) & 0xFFFFFFFF)
+        if shapeHasVarAux(sid) || sid == SCHEMA_TYPED_ARRAY { icap = 7 }
+    }
+    if slot < icap {
+        return js_val.intBitsToU64(cPtrAddr(cPeekPtr(cage, int(objOff >> 3) + 1 + slot)))
+    }
+    let auxOff = rawAux & AUX_OFF_MASK
     if auxOff == u32(0) { return js_val.JS_UNDEF }
     let ovIdx = slot - icap
-    let cap = int(h.readU32(auxOff + u32(4)))
+    let cap = cPeekI32(cage, int((auxOff + u32(4)) >> 2))
     if ovIdx >= cap { return js_val.JS_UNDEF }
-    return h.readU64(auxOff + u32(8 + ovIdx * 8))
+    return js_val.intBitsToU64(cPtrAddr(cPeekPtr(cage, int(auxOff >> 3) + 1 + ovIdx)))
 }
 
 pub fn (h: mut &Heap) writeObjSlot(objOff: u32, slot: int, val: js_val.JsVal) {
@@ -4784,35 +4840,50 @@ pub fn enumerableDictKey(key: js_val.JsVal): bool {
 }
 
 pub fn (h: &Heap) dictKeyAddr(objOff: u32, symId: js_val.SymId): u32 {
-    let auxOff = h.cellAuxOff(objOff)
+    let cage = h.cage
+    let auxOff = u32(cPeekI32(cage, int(objOff >> 2) + 1) & 0xFFFFFFF8)
     if auxOff == u32(0) { return u32(0) }
-    let capWords = int(h.readU32(auxOff + u32(4)))
-    let buckets = capWords / 2
-    if buckets == 0 { return u32(0) }
+    let buckets = cPeekI32(cage, int(auxOff >> 2) + 1) >> 1
+    if buckets <= 0 { return u32(0) }
     let mask = buckets - 1
-    let keyVal = js_val.valSymStr(symId)
+    let symInt = int(symId & (~js_val.HSTR_HEAP_BIT))
+    let baseW = int(auxOff >> 2) + 2
     var idx = int((u64(symId) *% u64(2654435761)) >> 16) & mask
     for _step in 0..buckets {
-        let ek = h.readU64(auxOff + u32(8 + idx * 16))
-        if (ek & ~DICT_HIDDEN) == keyVal { return auxOff + u32(8 + idx * 16) }
-        if ek == js_val.JS_HOLE { return u32(0) }
+        let w = baseW + (idx << 2)
+        let lo = cPeekI32(cage, w)
+        if lo == symInt {
+            let hi = cPeekI32(cage, w + 1)
+            if (hi & ~1) == -65536 { return auxOff + u32(8 + (idx << 4)) }
+            if lo == 5 && hi == 0x7FFB0000 { return u32(0) }
+        } else if lo == 5 {
+            if cPeekI32(cage, w + 1) == 0x7FFB0000 { return u32(0) }
+        }
         idx = (idx + 1) & mask
     }
     return u32(0)
 }
 
 pub fn (h: &Heap) dictEntryIdx(objOff: u32, symId: js_val.SymId): int {
-    let auxOff = h.cellAuxOff(objOff)
+    let cage = h.cage
+    let auxOff = u32(cPeekI32(cage, int(objOff >> 2) + 1) & 0xFFFFFFF8)
     if auxOff == u32(0) { return -1 }
-    let buckets = int(h.readU32(auxOff + u32(4))) / 2
-    if buckets == 0 { return -1 }
+    let buckets = cPeekI32(cage, int(auxOff >> 2) + 1) >> 1
+    if buckets <= 0 { return -1 }
     let mask = buckets - 1
-    let keyVal = js_val.valSymStr(symId)
+    let symInt = int(symId & (~js_val.HSTR_HEAP_BIT))
+    let baseW = int(auxOff >> 2) + 2
     var idx = int((u64(symId) *% u64(2654435761)) >> 16) & mask
     for _step in 0..buckets {
-        let ek = h.readU64(auxOff + u32(8 + idx * 16))
-        if (ek & ~DICT_HIDDEN) == keyVal { return idx }
-        if ek == js_val.JS_HOLE { return -1 }
+        let w = baseW + (idx << 2)
+        let lo = cPeekI32(cage, w)
+        if lo == symInt {
+            let hi = cPeekI32(cage, w + 1)
+            if (hi & ~1) == -65536 { return idx }
+            if lo == 5 && hi == 0x7FFB0000 { return -1 }
+        } else if lo == 5 {
+            if cPeekI32(cage, w + 1) == 0x7FFB0000 { return -1 }
+        }
         idx = (idx + 1) & mask
     }
     return -1
@@ -4820,7 +4891,7 @@ pub fn (h: &Heap) dictEntryIdx(objOff: u32, symId: js_val.SymId): int {
 
 pub fn (h: &Heap) dictGet(objOff: u32, symId: js_val.SymId): js_val.JsVal {
     let addr = h.dictKeyAddr(objOff, symId)
-    return if addr == u32(0) { js_val.JS_HOLE } else { h.readU64(addr + u32(8)) }
+    return if addr == u32(0) { js_val.JS_HOLE } else { js_val.intBitsToU64(cPtrAddr(cPeekPtr(h.cage, int(addr >> 3) + 1))) }
 }
 
 pub fn (h: mut &Heap) dictEnumerable(objOff: u32, symId: js_val.SymId): bool {
@@ -4971,7 +5042,7 @@ pub fn (h: mut &Heap) setObjProto(objOff: u32, newProtoOff: u32) {
 }
 
 pub fn (h: mut &Heap) getOwnProp(objOff: u32, symId: js_val.SymId): js_val.JsVal {
-    let sid = h.cellShape(objOff)
+    let sid = u32(cPeekI32(h.cage, int(objOff >> 2)) & 0xFFFFFFFF)
     if sid == SCHEMA_DICT { return h.dictGet(objOff, symId) }
     let sl = h.lookupSchemaSlot(sid, symId)
     if sl < 0 { return js_val.JS_HOLE }
@@ -5074,9 +5145,24 @@ pub fn (h: mut &Heap) setPropRetSlot(objOff: u32, symId: js_val.SymId, val: js_v
     // Existing slot offsets never change unless `delete` transitions globalOff to SCHEMA_DICT.
     if objOff == h.globalOff && len(h.schemas[int(sid)].propOrder) < 65000 {
         let newSlot = len(h.schemas[int(sid)].propOrder)
-        h.schemas[int(sid)].propMap.put(symId, u16(newSlot))
         append(mut &h.schemas[int(sid)].propOrder, symId)
-        h.schemas[int(sid)].propCount = u16(newSlot + 1)
+        let sMut = mut &h.schemas[int(sid)]
+        sMut.propSym = symId
+        sMut.slotIdx = u16(newSlot)
+        sMut.propCount = u16(newSlot + 1)
+        if newSlot == 0 { sMut.k0 = symId }
+        else if newSlot == 1 { sMut.k1 = symId }
+        else if newSlot == 2 { sMut.k2 = symId }
+        if newSlot + 1 > 4 {
+            if len(sMut.slotHash) == 0 || (newSlot + 1) * 2 > len(sMut.slotHash) {
+                sMut.slotHash = buildSlotHash(&sMut.propOrder)
+            } else {
+                let mask = len(sMut.slotHash) - 1
+                var idx = int((u64(symId) *% u64(2654435761)) >> 16) & mask
+                while sMut.slotHash[idx] != u64(0) { idx = (idx + 1) & mask }
+                sMut.slotHash[idx] = (u64(symId) << 16) | u64(newSlot + 1)
+            }
+        }
         if int(symId) < len(h.symNames) {
             let sn = &h.symNames[int(symId)]
             if len(sn) >= 2 && strByte(sn, 0) == byte('@') && strByte(sn, 1) == byte('@') {
@@ -5235,25 +5321,33 @@ pub fn (h: mut &Heap) arrSliceNoGc(arrBits: js_val.JsVal, argc: int, startVal: j
 // Returns 0 on nursery exhaustion, capacity grow, or exotic/sparse layout so caller falls back cleanly to SLOW_CALL_METH.
 fn (h: mut &Heap) fillHoles(baseOff: u32, count: int) {
     if count <= 0 { return }
-    let baseAddr = h.cageAddr + int(baseOff)
+    let cage = h.cage
+    let w0 = int(baseOff >> 2)
+    if count == 1 { cPokeI32(cage, w0, 5); cPokeI32(cage, w0 + 1, 0x7FFB0000); return }
     var done = if count < 4 { count } else { 4 }
     for i in 0..done {
-        let hw = int((baseOff + u32(i * 8)) >> 2)
-        cPokeI32(h.cage, hw, 5)
-        cPokeI32(h.cage, hw + 1, 0x7FFB0000)
+        cPokeI32(cage, w0 + (i << 1), 5)
+        cPokeI32(cage, w0 + (i << 1) + 1, 0x7FFB0000)
     }
-    while done < count {
-        let chunk = if count - done < done { count - done } else { done }
-        let _cp = cMemcpyAddr(baseAddr + done * 8, baseAddr, chunk * 8)
-        done += chunk
+    if done < count {
+        let baseAddr = h.cageAddr + int(baseOff)
+        while done < count {
+            let chunk = if count - done < done { count - done } else { done }
+            let _cp = cMemcpyAddr(baseAddr + done * 8, baseAddr, chunk * 8)
+            done += chunk
+        }
     }
 }
 
 pub fn (h: mut &Heap) arrSplice2NoGc(arrBits: js_val.JsVal, startIn: int, delIn: int, insCount: int, insAddr: int): js_val.JsVal {
     if !js_val.isObj(arrBits) || insCount < 0 || insCount > 3 { return u64(0) }
+    let cage = h.cage
+    let cageAddr = h.cageAddr
     let ao = js_val.asObjOff(arrBits)
-    if h.cellShape(ao) != SCHEMA_ARRAY || (h.readU32(ao + u32(28)) >> 16) == js_val.TAG16_OBJ { return u64(0) }
-    let n = cPeekI32(h.cage, int((ao + u32(8)) >> 2))
+    let aoW = int(ao >> 2)
+    if u32(cPeekI32(cage, aoW) & 0xFFFFFFFF) != SCHEMA_ARRAY ||
+       (u32(cPeekI32(cage, aoW + 7) & 0xFFFFFFFF) >> 16) == js_val.TAG16_OBJ { return u64(0) }
+    let n = cPeekI32(cage, aoW + 2)
     var start = startIn
     if start < 0 { start = n + start; if start < 0 { start = 0 } }
     if start > n { start = n }
@@ -5261,8 +5355,9 @@ pub fn (h: mut &Heap) arrSplice2NoGc(arrBits: js_val.JsVal, startIn: int, delIn:
     if del < 0 { del = 0 }
     if start + del > n { del = n - start }
     let newLen = n - del + insCount
-    let srcBuf = h.cellAuxOff(ao)
-    let srcCap = if srcBuf != u32(0) { int(h.readU32(srcBuf + u32(4))) } else { 0 }
+    let aoAuxRaw = u32(cPeekI32(cage, aoW + 1) & 0xFFFFFFFF)
+    let srcBuf = aoAuxRaw & AUX_OFF_MASK
+    let srcCap = if srcBuf != u32(0) { cPeekI32(cage, int(srcBuf >> 2) + 1) } else { 0 }
     if del > 0 && (srcBuf == u32(0) || start + del > srcCap) { return u64(0) }
     let needGrow = insCount > 0 && newLen > srcCap
     var growCap = 0
@@ -5272,7 +5367,7 @@ pub fn (h: mut &Heap) arrSplice2NoGc(arrBits: js_val.JsVal, startIn: int, delIn:
         if growCap < 8 { growCap = 8 }
         if growCap > 4096 { return u64(0) }
     }
-    let liveTop = h.readU32(CAGE_NURSERY_TOP_OFF)
+    let liveTop = u32(cPeekI32(cage, int(CAGE_NURSERY_TOP_OFF >> 2)) & 0xFFFFFFFF)
     if liveTop < h.nurseryBase || liveTop > h.nurseryLimit { return u64(0) }
     let remOff = (liveTop + u32(31)) & u32(0xFFFFFFE0)
     var bufOff = u32(0)
@@ -5288,46 +5383,48 @@ pub fn (h: mut &Heap) arrSplice2NoGc(arrBits: js_val.JsVal, startIn: int, delIn:
     }
     if newTop > h.nurseryLimit || newTop < remOff { return u64(0) }
     h.nurseryTop = newTop
-    h.writeU32(CAGE_NURSERY_TOP_OFF, newTop)
-    let oldFl = cPeekI32(h.cage, int((ao + u32(16)) >> 2))
-    h.writeU32(remOff, SCHEMA_ARRAY)
-    h.writeU32(remOff + u32(4), bufOff)
-    h.writeIntSlot(remOff, 0, i32(del))
-    h.writeIntSlot(remOff, 1, i32(if del > 0 { oldFl & (7 | int(ARR_FLAG_MAY_HOLE)) } else { 0 }))
-    h.writeIntSlot(remOff, 2, i32(0))
+    cPokeI32(cage, int(CAGE_NURSERY_TOP_OFF >> 2), int(newTop))
+    let oldFl = cPeekI32(cage, aoW + 4)
+    let remW = int(remOff >> 2)
+    cPokeI32(cage, remW, int(SCHEMA_ARRAY))
+    cPokeI32(cage, remW + 1, int(bufOff))
+    cPokeI32(cage, remW + 2, del); cPokeI32(cage, remW + 3, 0x7FF90000)
+    cPokeI32(cage, remW + 4, if del > 0 { oldFl & (7 | int(ARR_FLAG_MAY_HOLE)) } else { 0 }); cPokeI32(cage, remW + 5, 0x7FF90000)
+    cPokeI32(cage, remW + 6, 0); cPokeI32(cage, remW + 7, 0x7FF90000)
     if del > 0 {
-        h.writeU32(bufOff, remOff)
-        h.writeU32(bufOff + u32(4), u32(del))
-        if del == 1 {
-            h.writeU64(bufOff + u32(8), h.readU64(srcBuf + u32(8 + start * 8)))
-        } else {
-            let _cp = cMemcpyAddr(h.cageAddr + int(bufOff) + 8, h.cageAddr + int(srcBuf) + 8 + start * 8, del * 8)
-        }
+        let bufW = int(bufOff >> 2)
+        cPokeI32(cage, bufW, int(remOff))
+        cPokeI32(cage, bufW + 1, del)
+        let _cp = cMemcpyAddr(cageAddr + int(bufOff) + 8, cageAddr + int(srcBuf) + 8 + start * 8, del * 8)
     }
     if needGrow {
         let tail = n - (start + del)
-        h.writeU32(growBufOff, ao)
-        h.writeU32(growBufOff + u32(4), u32(growCap))
+        let gW = int(growBufOff >> 2)
+        cPokeI32(cage, gW, int(ao))
+        cPokeI32(cage, gW + 1, growCap)
         if start > 0 && srcBuf != u32(0) {
-            let _cp0 = cMemcpyAddr(h.cageAddr + int(growBufOff) + 8, h.cageAddr + int(srcBuf) + 8, start * 8)
+            let _cp0 = cMemcpyAddr(cageAddr + int(growBufOff) + 8, cageAddr + int(srcBuf) + 8, start * 8)
         }
-        let _cpIns = cMemcpyAddr(h.cageAddr + int(growBufOff) + 8 + start * 8, insAddr, insCount * 8)
+        let _cpIns = cMemcpyAddr(cageAddr + int(growBufOff) + 8 + start * 8, insAddr, insCount * 8)
         if tail > 0 && srcBuf != u32(0) {
-            let _cp1 = cMemcpyAddr(h.cageAddr + int(growBufOff) + 8 + (start + insCount) * 8, h.cageAddr + int(srcBuf) + 8 + (start + del) * 8, tail * 8)
+            let _cp1 = cMemcpyAddr(cageAddr + int(growBufOff) + 8 + (start + insCount) * 8, cageAddr + int(srcBuf) + 8 + (start + del) * 8, tail * 8)
         }
-        h.fillHoles(growBufOff + u32(8 + newLen * 8), growCap - newLen)
+        if growCap > newLen {
+            h.fillHoles(growBufOff + u32(8 + newLen * 8), growCap - newLen)
+        }
         var newFl = oldFl & (1 | int(ARR_FLAG_MAY_HOLE))
+        let gQ = int(growBufOff >> 3) + 1 + start
         for k in 0..insCount {
-            let iv = h.readU64(growBufOff + u32(8 + (start + k) * 8))
+            let iv = js_val.intBitsToU64(cPtrAddr(cPeekPtr(cage, gQ + k)))
             if js_val.isObj(iv) || js_val.isHeapStr(iv) { newFl = newFl | 1 }
         }
-        h.writeIntSlot(ao, 1, i32(newFl))
-        h.setCellAuxOff(ao, growBufOff)
+        cPokeI32(cage, aoW + 4, newFl)
+        let capBit = aoAuxRaw & (AUX_FLAG_CAP7 | AUX_FLAG_ENV_WATCHED)
+        cPokeI32(cage, aoW + 1, int((growBufOff & AUX_OFF_MASK) | capBit))
         if ao >= IMMIX_BASE {
-            let cOff = CARD_BASE + (ao >> CARD_SHIFT)
-            h.writeU8(cOff, h.readU8(cOff) | (if h.gcPhase == GC_MARK { byte(3) } else { byte(1) }))
+            cPokeByte(cage, int(CARD_BASE + (ao >> CARD_SHIFT)), 3)
         }
-        h.writeIntSlot(ao, 0, i32(newLen))
+        cPokeI32(cage, aoW + 2, newLen)
         return js_val.valObj(remOff)
     }
     if del > 0 || insCount > 0 {
@@ -5336,39 +5433,43 @@ pub fn (h: mut &Heap) arrSplice2NoGc(arrBits: js_val.JsVal, startIn: int, delIn:
         if insCount != del && tail > 0 && start + del < srcCap {
             let remSrc = srcCap - (start + del)
             movedTail = if remSrc < tail { remSrc } else { tail }
-            if movedTail == 1 {
-                h.writeU64(srcBuf + u32(8 + (start + insCount) * 8), h.readU64(srcBuf + u32(8 + (start + del) * 8)))
-            } else if movedTail > 1 {
-                let _mv = cMemmoveAddr(h.cageAddr + int(srcBuf) + 8 + (start + insCount) * 8, h.cageAddr + int(srcBuf) + 8 + (start + del) * 8, movedTail * 8)
+            if movedTail > 0 {
+                let _mv = cMemmoveAddr(cageAddr + int(srcBuf) + 8 + (start + insCount) * 8, cageAddr + int(srcBuf) + 8 + (start + del) * 8, movedTail * 8)
             }
         }
         if insCount > 0 {
-            let _cpIns = cMemcpyAddr(h.cageAddr + int(srcBuf) + 8 + start * 8, insAddr, insCount * 8)
+            let _cpIns = cMemcpyAddr(cageAddr + int(srcBuf) + 8 + start * 8, insAddr, insCount * 8)
             var dirtyCard = false
             var newFl = oldFl & (1 | int(ARR_FLAG_MAY_HOLE))
+            let sQ = int(srcBuf >> 3) + 1 + start
             for k in 0..insCount {
-                let iv = h.readU64(srcBuf + u32(8 + (start + k) * 8))
+                let iv = js_val.intBitsToU64(cPtrAddr(cPeekPtr(cage, sQ + k)))
                 if js_val.isObj(iv) {
                     newFl = newFl | 1
-                    let ivOff = js_val.asObjOff(iv)
-                    if isInImmix(ivOff) { dirtyCard = true }
+                    if isInImmix(js_val.asObjOff(iv)) { dirtyCard = true }
                 } else if js_val.isHeapStr(iv) {
                     newFl = newFl | 1
                     if h.gcPhase == GC_MARK { dirtyCard = true }
                 }
             }
-            if newFl != oldFl { h.writeIntSlot(ao, 1, i32(newFl)) }
+            if newFl != oldFl { cPokeI32(cage, aoW + 4, newFl) }
             if dirtyCard && ao >= IMMIX_BASE {
-                let cOff = CARD_BASE + (ao >> CARD_SHIFT)
-                h.writeU8(cOff, h.readU8(cOff) | (if h.gcPhase == GC_MARK { byte(3) } else { byte(1) }))
+                let cOff = int(CARD_BASE + (ao >> CARD_SHIFT))
+                cPokeByte(cage, cOff, cPeekByte(cage, cOff) | (if h.gcPhase == GC_MARK { 3 } else { 1 }))
             }
         }
         if newLen < n {
             let holeEnd = if n < srcCap { n } else { srcCap }
             let holeStart = if insCount == del || newLen < start + insCount + movedTail { newLen } else { start + insCount + movedTail }
-            h.fillHoles(srcBuf + u32(8 + holeStart * 8), holeEnd - holeStart)
+            let holeCnt = holeEnd - holeStart
+            if holeCnt == 1 {
+                let hw = int(srcBuf >> 2) + 2 + (holeStart << 1)
+                cPokeI32(cage, hw, 5); cPokeI32(cage, hw + 1, 0x7FFB0000)
+            } else if holeCnt > 1 {
+                h.fillHoles(srcBuf + u32(8 + holeStart * 8), holeCnt)
+            }
         }
-        h.writeIntSlot(ao, 0, i32(newLen))
+        cPokeI32(cage, aoW + 2, newLen)
     }
     return js_val.valObj(remOff)
 }
@@ -5388,13 +5489,14 @@ pub fn (h: &Heap) arrayHas(arrOff: u32, idx: int): bool {
 }
 
 pub fn (h: &Heap) arrayGetRaw(arrOff: u32, idx: int): js_val.JsVal {
-    let n = h.arrayLen(arrOff)
+    let cage = h.cage
+    let n = cPeekI32(cage, int(arrOff >> 2) + 2)
     if idx < 0 || idx >= n { return js_val.JS_HOLE }
-    let buf = h.cellAuxOff(arrOff)
+    let buf = u32(cPeekI32(cage, int(arrOff >> 2) + 1) & 0xFFFFFFF8)
     if buf == u32(0) { return js_val.JS_HOLE }
-    let cap = int(h.readU32(buf + u32(4)))
+    let cap = cPeekI32(cage, int(buf >> 2) + 1)
     if idx >= cap { return js_val.JS_HOLE }
-    return h.readU64(buf + u32(8 + idx * 8))
+    return js_val.intBitsToU64(cPtrAddr(cPeekPtr(cage, int(buf >> 3) + 1 + idx)))
 }
 
 pub fn (h: &Heap) arrayGet(arrOff: u32, idx: int): js_val.JsVal {
@@ -6457,6 +6559,18 @@ fn (h: mut &Heap) immixNextHoleRaw(needLines: int, maxSpanBlks: int, budgetLim: 
             let w0 = peekU64(h.immixLineMark, blk * 2)
             let w1 = peekU64(h.immixLineMark, blk * 2 + 1)
             var cur = h.immixCurLineCursor
+            if cur == 0 && (w0 | w1) == u64(0) && needLines <= IMMIX_LINES_PER_BLK {
+                if len(h.immixProf) >= 8 { h.immixProf[6] += 1 }
+                let blkBase = IMMIX_BASE + u32(blk << IMMIX_BLOCK_SHIFT)
+                let holeEnd = blkBase + IMMIX_BLOCK_BYTES
+                h.immixCurBlk = -1
+                h.immixYoungBytes += int(IMMIX_BLOCK_BYTES)
+                if h.immixBlockState[blk] != IMMIX_BLK_YOUNG {
+                    h.immixBlockState[blk] = IMMIX_BLK_YOUNG
+                    append(mut &h.immixYoungBlocks, blk)
+                }
+                return (u64(holeEnd) << 32) | u64(blkBase)
+            }
             while cur < IMMIX_LINES_PER_BLK {
                 var s = cur
                 if s < 64 {
@@ -8761,12 +8875,15 @@ pub fn (h: mut &Heap) getIntegritySchema(sid: u32, addFlags: u16): u32 {
     let oSlot = h.schemas[int(sid)].slotIdx
     let oCount = h.schemas[int(sid)].propCount
     let ord = h.schemas[int(sid)].propOrder.clone()
-    var clonedMap = newFastMap[u32, u16]()
-    for i in 0..len(ord) { clonedMap.put(ord[i], u16(i)) }
+    let oK0 = h.schemas[int(sid)].k0
+    let oK1 = h.schemas[int(sid)].k1
+    let oK2 = h.schemas[int(sid)].k2
+    let clonedHash = h.schemas[int(sid)].slotHash.clone()
     append(mut &h.schemas, Schema{
         id: newId, parentId: oParent, protoOff: oProto,
         propSym: oSym, slotIdx: oSlot, propCount: oCount,
-        flags: targetFlags, propMap: clonedMap, propOrder: ord
+        flags: targetFlags, k0: oK0, k1: oK1, k2: oK2,
+        slotHash: clonedHash, propOrder: ord
     })
     h.setSchemaPropCnt(newId, int(oCount))
     h.setSchemaProto(newId, oProto)
