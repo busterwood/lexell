@@ -248,9 +248,9 @@ fn pushCappedBucket(arr: mut &[]TsBucket, maxCap: int, b: TsBucket) {
 fn updateHourBaseline(s: mut &MetricSeries, tsNs: u64, val: float) {
     let hour = int((tsNs / u64(3_600_000_000_000)) % u64(24))
     var hb = s.hourly[hour]
-    // Guard seasonal baseline against sudden anomalies (>1.55x existing baseline once warmed up)
-    // so an ongoing outage or ramp-up doesn't widen the normal envelope.
-    if hb.count >= u32(6) && hb.mean > 1.0f && val > hb.mean * 1.55f {
+    // Guard seasonal baseline against sudden spikes OR sudden drops-to-zero once warmed up (M6)
+    // so an ongoing outage or ramp-up doesn't dilute the normal envelope.
+    if hb.count >= u32(6) && hb.mean > 0.001f && (val > hb.mean * 1.55f || val < hb.mean * 0.45f) {
         return
     }
     let nextCnt = hb.count +% u32(1)
@@ -491,15 +491,17 @@ pub fn evaluateBaseline(s: &MetricSeries, nowNs: u64): BaselineEval {
     var verdict = ""
     let baseTxt = fmtCompactVal(mean, &s.unit)
 
-    let zDisp = if z > 9.9f { ">9.9" } else { fmtOneDec(z) }
-    if (s.slaThreshold > 0.0f && cur > s.slaThreshold) || z >= 3.0f {
+    let absZ = fabs(z)
+    let zDisp = if absZ > 9.9f { ">9.9" } else { fmtOneDec(absZ) }
+    let zSign = if z >= 0.0f { "+" } else { "-" }
+    if (s.slaThreshold > 0.0f && cur > s.slaThreshold) || absZ >= 3.0f {
         sev = "danger"
-        verdict = "UNUSUAL +" + zDisp + "σ (" + fmtOneDec(ratio) + "× vs " + baseTxt + ")"
-    } else if z >= 1.8f {
+        verdict = "UNUSUAL " + zSign + zDisp + "σ (" + fmtOneDec(ratio) + "× vs " + baseTxt + ")"
+    } else if absZ >= 1.8f {
         sev = "warn"
-        verdict = "ELEVATED +" + zDisp + "σ (" + fmtOneDec(ratio) + "× vs " + baseTxt + ")"
+        verdict = "ELEVATED " + zSign + zDisp + "σ (" + fmtOneDec(ratio) + "× vs " + baseTxt + ")"
     } else {
-        let pct = int(((cur - mean) / fmax(1.0f, mean)) * 100.0f)
+        let pct = int(((cur - mean) / fmax(0.001f, fabs(mean))) * 100.0f)
         let sign = if pct >= 0 { "+" } else { "" }
         verdict = "NORMAL (" + sign + pct.toStr() + "% vs " + baseTxt + ")"
     }
@@ -689,6 +691,17 @@ fn parseU64Str(s: &str): u64 {
     return v
 }
 
+fn buildLwtsAadV2(hdr12: &[byte], tenantTag: &str): []byte {
+    let tb = tenantTag.bytes()
+    var aad: []byte = withCapacity(24 + len(tb))
+    let pfx = "lwts-v2:"
+    for b in pfx.bytes() { append(mut &aad, b) }
+    for b in tb { append(mut &aad, b) }
+    append(mut &aad, byte(':'))
+    for i in 0..8 { append(mut &aad, hdr12[i]) } // magic(4) + ver(2) + flags(2)
+    return aad
+}
+
 pub fn (st: &TsdbStore) saveEncryptedFile(path: &str): Result[int, str] {
     if len(st.encKey32) != 32 { return Err("lwts requires 32-byte per-tenant AES-256-GCM key") }
     let txt = serializeTsdbText(st)
@@ -697,26 +710,29 @@ pub fn (st: &TsdbStore) saveEncryptedFile(path: &str): Result[int, str] {
         Err(e) { return Err(e.toStr()) }
     }
     let nonce = try chash.randomBytes(12)
-    let aad = "lwts-v1:" + st.tenantTag
-    let sealed = try sym.aesGcmSeal(&st.encKey32, &nonce, aad.bytes(), comp.bytes())
+    var hdr = array(12, byte(0))
+    hdr[0] = byte('L'); hdr[1] = byte('W'); hdr[2] = byte('T'); hdr[3] = byte('S')
+    putU16LE(mut &hdr, 4, int(LWTS_VERSION))
+    putU16LE(mut &hdr, 6, 2) // encrypted v2 (header-bound AAD)
+    let aad = buildLwtsAadV2(&hdr, &st.tenantTag)
+    let sealed = try sym.aesGcmSeal(&st.encKey32, &nonce, &aad, comp.bytes())
+    putU32LE(mut &hdr, 8, u32(12 + len(sealed)))
 
     // Container: magic "LWTS"(4) + ver(2) + flags(2) + payLen(4) + nonce(12) + ciphertext+tag
     var out = array(12 + 12 + len(sealed), byte(0))
-    out[0] = byte('L'); out[1] = byte('W'); out[2] = byte('T'); out[3] = byte('S')
-    putU16LE(mut &out, 4, int(LWTS_VERSION))
-    putU16LE(mut &out, 6, 1) // encrypted v1
-    putU32LE(mut &out, 8, u32(12 + len(sealed)))
+    for i in 0..12 { out[i] = hdr[i] }
     for i in 0..12 { out[12 + i] = nonce[i] }
     for i in 0..len(sealed) { out[24 + i] = sealed[i] }
 
     let dir = fs.dirName(path)
     if len(dir) > 0 && dir != "." { let _mk = fs.mkdirAll(&dir) }
-    // Crash-safe atomic write via .tmp + rename!
+    // Crash-safe atomic 0600 write via .tmp + chmod + rename (M6)!
     let tmpPath = path + ".tmp"
     match io.write(&tmpPath, &strFromBytes(&out)) {
         Ok(_) {}
         Err(e) { return Err(e.toStr()) }
     }
+    let _cm = fs.chmod(&tmpPath, 384)
     match fs.rename(&tmpPath, path) {
         Ok(_) { return Ok(len(out)) }
         Err(e) { return Err(e.toStr()) }
@@ -735,10 +751,17 @@ pub fn loadEncryptedFile(path: &str, tenantTag: &str, encKey32: &[byte]): Result
         return Err("lwts bad magic")
     }
     if readU16LE(rb, 4) != LWTS_VERSION { return Err("lwts unsupported version") }
+    let flags = readU16LE(rb, 6)
     let payLen = int(readU32LE(rb, 8))
     if 12 + payLen > len(rb) || payLen < 28 { return Err("lwts payload truncated") }
-    let aad = "lwts-v1:" + tenantTag
-    let pt = match sym.aesGcmOpen(encKey32, rb[12..24], aad.bytes(), rb[24..(12 + payLen)]) {
+    var aadBytes: []byte = []
+    if flags == u16(2) {
+        aadBytes = buildLwtsAadV2(rb[0..12], tenantTag)
+    } else {
+        let aadLegacy = "lwts-v1:" + tenantTag
+        for b in aadLegacy.bytes() { append(mut &aadBytes, b) }
+    }
+    let pt = match sym.aesGcmOpen(encKey32, rb[12..24], &aadBytes, rb[24..(12 + payLen)]) {
         Ok(p) { p }
         Err(_) { return Err("lwts AES-256-GCM authentication failed") }
     }

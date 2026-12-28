@@ -18,7 +18,7 @@ between nodes, when `mesh/<node>` is `1` at both ends.
 | 9442 public GETs | `/health`, `/metrics`, `/cas/manifest`, `/cas/chunk` (team images, to anyone who has the hash) | None |
 | Failover `POST /promote` to a standby's replication port | a generation number | **None.** Sealed with the mesh; otherwise only the kernel's LexNet rules |
 | 9446 witness; 5140 syslog (UDP); service replication | digests; events; database pages | None of their own; sealed with the mesh. The syslog collector takes any datagram |
-| 9448 LexWatch | tenant logs, metrics, profiles | Listens on 127.0.0.1. Federation to other nodes cannot work as LexPlex starts it (loopback, and a random secret per node). If made routable: plain HTTP, an HMAC with no time or nonce |
+| 9448 LexWatch | tenant logs, metrics, profiles | In a cluster of several nodes it listens on the node's address (since f7e400a5): **plain HTTP**, an HMAC over a timestamp. Federation needs one shared secret file (`LEXWATCH_AUTH_SECRET_FILE`); without it each node makes its own secret |
 | 9443 HTTP ingress, DNS :53, SNTP, alert webhooks | tenant data, names, time, alerts | Not control traffic between nodes. SNTP (optional) and DNS are unauthenticated |
 
 The worst of it:

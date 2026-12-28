@@ -228,15 +228,13 @@ fn watchSupervisorTask(a: WatchSupArg): int {
     if len(wAddr) == 0 { return 0 }
     let dataDir = os.envOr("LEXWATCH_DATA_DIR", "/mnt/var/lexwatch")
     let _mkD = fs.mkdirAll(&dataDir)
-    let _chD = fs.chmod(&dataDir, 448) // 0700
+    let _chD = fs.chmod(&dataDir, 448) // 0700 (holds .master.key & .auth.secret)
     let secFile = dataDir + "/.auth.secret"
-    if len(wSec) > 0 {
-        let tmpSec = secFile + ".tmp"
-        let _ws = io.write(&tmpSec, &(wSec + "\n"))
-        let _cs = fs.chmod(&tmpSec, 384) // 0600 before atomic rename
-        let _rs = fs.rename(&tmpSec, &secFile)
-    }
-    let otlpSock = dataDir + "/otlp.sock"
+    // Separate 0755 runtime directory for otlp.sock so non-root tenant UIDs can connect for SO_PEERCRED OTLP (C4)!
+    let runDir = os.envOr("LEXWATCH_RUN_DIR", dataDir + ".run")
+    let _mkR = fs.mkdirAll(&runDir)
+    let _chR = fs.chmod(&runDir, 493) // 0755
+    let otlpSock = runDir + "/otlp.sock"
     var peersCsv = ""
     let watchPort = a.httpPort + 6
     a.clusterPeers.with(fn(cp: mut &rt.ClusterPeers) {
@@ -248,9 +246,28 @@ fn watchSupervisorTask(a: WatchSupArg): int {
         }
     })
     var childPid: i32 = i32(0)
+    var activeChildSecret = ""
 
     while !conf.isStopping(&a.stopFlag) {
+        // Reload watchAuthSecret in case Raft replicated cluster-shared team_master_key (C2).
+        a.rt.with(fn(r: mut &rt.RuntimeState) { wSec = r.watchAuthSecret.clone() })
+        if childPid > i32(0) && len(wSec) > 0 && wSec != activeChildSecret {
+            let _kRot = conf.procKill(childPid, i32(15))
+            for _gr in 0..20 {
+                var stR: i32 = 0
+                if conf.procWaitpid(childPid, mut &stR, i32(1)) == childPid { break }
+                let _swr = task.sleep(50)
+            }
+            childPid = i32(0)
+        }
         if childPid <= i32(0) {
+            if len(wSec) > 0 {
+                let tmpSec = secFile + ".tmp"
+                let _ws = io.write(&tmpSec, &(wSec + "\n"))
+                let _cs = fs.chmod(&tmpSec, 384) // 0600 before atomic rename
+                let _rs = fs.rename(&tmpSec, &secFile)
+                activeChildSecret = wSec.clone()
+            }
             let cBin = conf.cStrBytes(&bin)
             let nodeFlag = "--node=" + a.nodeId.toStr()
             let peersFlag = "--peers=" + peersCsv
@@ -291,7 +308,7 @@ fn watchSupervisorTask(a: WatchSupArg): int {
                 a.rt.with(fn(r: mut &rt.RuntimeState) {
                     for k in r.teams.keys() {
                         match r.teams.get(&k) {
-                            Some(g) { if !conf.optBool(&g.revoked, false) { append(mut &grants, g.clone()) } }
+                            Some(g) { append(mut &grants, g.clone()) }
                             None {}
                         }
                     }
@@ -317,10 +334,16 @@ fn watchSupervisorTask(a: WatchSupArg): int {
                         }
                     }
                 })
-                for g in &grants { rt.watchNotifyTenant(&wAddr, &wSec, g) }
+                for g in &grants {
+                    if conf.optBool(&g.revoked, false) {
+                        rt.watchNotifyTenantRevoke(&wAddr, &wSec, g)
+                    } else {
+                        rt.watchNotifyTenant(&wAddr, &wSec, g)
+                    }
+                }
                 for m in &svcs {
                     let elfP = if len(m.rootDir) > 0 && len(m.launch.execPath) > 0 { m.rootDir + m.launch.execPath } else { m.launch.execPath.clone() }
-                    rt.watchNotifyService(&a.rt, &m.name, m.serviceId, m.teamId, &m.teamName, &elfP, m.qosClass, m.coupling)
+                    rt.watchNotifyService(&a.rt, &m.name, m.serviceId, m.teamId, &m.teamName, &elfP, m.qosClass, m.coupling, m.memLimitPages)
                 }
             }
         } else {
@@ -415,6 +438,31 @@ fn runDaemon(confPath: &str, sntpServer: &str, cliProfile: Option[hyb.CryptoProf
     let initRel = api.readKernelRelease()
     var initReplay = array(64, rt.NonceSlot{lo: u64(0), hi: u64(0)})
     let meshSt = task.shared(meshnet.newState(cfg.nodeId, &cfg.ip, cfg.meshRekeyMs))
+    var sessionKey: []byte = []
+    match ch.randomBytes(32) {
+        Ok(kb) { sessionKey = kb }
+        Err(e) { eprintln("lexplex fatal: CSPRNG failed for sessionHmacKey: " + e.toStr()); return 1 }
+    }
+    var initWatchSec = ""
+    let watchSecPath = os.envOr("LEXWATCH_AUTH_SECRET_FILE", "/run/secrets/lexwatch_auth.key")
+    if len(watchSecPath) > 0 && fs.exists(&watchSecPath) {
+        match io.read(&watchSecPath) {
+            Ok(txt) {
+                let tr = strings.trim(&txt)
+                if len(tr) >= 32 { initWatchSec = tr }
+            }
+            Err(_) {}
+        }
+    }
+    if len(initWatchSec) == 0 {
+        match ch.randomBytes(32) {
+            Ok(kb) { initWatchSec = conf.toHex(&kb) }
+            Err(e) { eprintln("lexplex fatal: CSPRNG failed for watchAuthSecret: " + e.toStr()); return 1 }
+        }
+    }
+    // In multi-node clusters bind LexWatch on cfg.ip:<httpPort+6> so peer LAN federation reaches it (C2);
+    // on single-node keep loopback 127.0.0.1:<httpPort+6>.
+    let defaultWatchHost = if len(cfg.peers) > 1 && len(cfg.ip) > 0 { cfg.ip.clone() } else { "127.0.0.1" }
     let rtSt = task.shared(rt.RuntimeState{
         svcPid: i32(0), vipRoutes: [], vipSvcNames: newFastMap(), nextVipHost: 10,
         managed: initManaged, clusterLease: rt.emptyClusterLease(), witnessCount: 0,
@@ -427,7 +475,7 @@ fn runDaemon(confPath: &str, sntpServer: &str, cliProfile: Option[hyb.CryptoProf
         syslogEvents: [],
         manifestHistory: [],
         casGcRunsTotal: 0, casGcRootsRemovedTotal: 0, casGcChunksRemovedTotal: 0, casGcBytesFreedTotal: 0,
-        sessionHmacKey: conf.mustRandom(32),
+        sessionHmacKey: sessionKey,
         nodeIp: cfg.ip.clone(), teams: newFastMap(), teamMasterKey: [], teamSecrets: newFastMap(),
         vipAclMeta: newFastMap(), serviceLogs: newFastMap(), logPipes: [], drainedNodes: newFastMap(), failedOver: newFastMap(),
         svcSlots: newFastMap(), requireSrcSlot: false, nodeWeights: [], aclRefused: "", vipPublishing: false, l4Ports: [], l4Fds: [],
@@ -435,8 +483,8 @@ fn runDaemon(confPath: &str, sntpServer: &str, cliProfile: Option[hyb.CryptoProf
         zones: zones.emptyDb(), nodesNamed: false, shareRows: "", sharesGiven: false, kernelSwaps: 0, ingressTerms: newFastMap(), openPorts: [], mesh: meshSt.share(),
         desired: rt.newDesired(),
         ffdcCaptureOverrides: newFastMap(),
-        watchAddr: os.envOr("LEXWATCH_ADDR", "127.0.0.1:" + (cfg.httpPort + 6).toStr()),
-        watchAuthSecret: conf.toHex(&conf.mustRandom(32))
+        watchAddr: os.envOr("LEXWATCH_ADDR", defaultWatchHost + ":" + (cfg.httpPort + 6).toStr()),
+        watchAuthSecret: initWatchSec
     })
 
     let rootPubHex = conf.toHex(&cfg.operatorRootPub)

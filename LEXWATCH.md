@@ -240,6 +240,9 @@ python3 lexell/kernel-poc/tests/test_lexwatch_live_e2e.py
 # 3-Node Multi-Tenant Cluster Federation (3 live daemons, deduped cross-node SymptomHash, 403 cross-org, graceful node outage)
 python3 lexell/kernel-poc/tests/test_lexwatch_federation.py
 
+# Real LexPlex <-> LexWatch Wire Integration (actual lexplex_runtime.watchNotifyTenant/Post/Revoke + HMAC-V2 + node-wide shares)
+python3 lexell/kernel-poc/tests/test_lexwatch_lexplex_wire.py
+
 # Real Live QEMU/KVM Boot Gate on LexKernel (SYS_LEXELL_WATCH_ATTACH/CTL, hardware SIGSEGV, 14 APIC timer ticks, zero leaked pages)
 python3 lexell/kernel-poc/tests/test_lexwatch_qemu.py
 

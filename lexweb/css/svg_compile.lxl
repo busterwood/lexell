@@ -1312,9 +1312,74 @@ fn elemFillNone(a: &dom.DomArena, nid: u32, inheritedFillNone: bool): bool {
     return fnVal
 }
 
+type SubpathBox = value record {
+    minX: float
+    minY: float
+    maxX: float
+    maxY: float
+}
+
+/// Returns true iff `subs` has >= 2 non-degenerate (>= 3 vertex, positive area) subpaths whose
+/// bounding boxes overlap (so winding/even-odd hole subtraction can actually affect pixels).
+/// Disjoint subpaths (e.g. candlestick bars, histogram bars, line ticks) render identically via direct GPU vector ops.
+fn subpathsNeedWindingRaster(subs: &[][]float): bool {
+    let nSubs = len(subs)
+    if nSubs < 2 { return false }
+    var boxes: []SubpathBox = withCapacity(if nSubs < 64 { nSubs } else { 64 })
+    for si in 0..nSubs {
+        let sp = &subs[si]
+        let nf = len(sp)
+        if nf < 6 { continue }
+        var x0 = sp[0]; var x1 = x0
+        var y0 = sp[1]; var y1 = y0
+        var k = 2
+        while k + 1 < nf {
+            let x = sp[k]; let y = sp[k + 1]
+            if x < x0 { x0 = x } else if x > x1 { x1 = x }
+            if y < y0 { y0 = y } else if y > y1 { y1 = y }
+            k += 2
+        }
+        if x1 > x0 && y1 > y0 {
+            append(mut &boxes, SubpathBox{minX: x0, minY: y0, maxX: x1, maxY: y1})
+        }
+    }
+    let nb = len(boxes)
+    if nb < 2 { return false }
+    // Insertion sort by minX (O(N) for monotonic chart bars/candlesticks)
+    for i in 1..nb {
+        let cur = boxes[i]
+        var j = i - 1
+        while j >= 0 && boxes[j].minX > cur.minX {
+            boxes[j + 1] = boxes[j]
+            j -= 1
+        }
+        boxes[j + 1] = cur
+    }
+    // Sweep-line overlap check
+    for i in 0..nb {
+        let bi = boxes[i]
+        var j = i + 1
+        while j < nb && boxes[j].minX < bi.maxX {
+            if bi.minY < boxes[j].maxY && boxes[j].minY < bi.maxY { return true }
+            j += 1
+        }
+    }
+    return false
+}
+
+fn pathSliceNeedsWindingRaster(a: &dom.DomArena, dSl: dom.StrSlice, cache: mut &SvgCache): bool {
+    if !pathSliceHasMultipleSubpaths(a, dSl) { return false }
+    let slot = ensureCachedPathSlot(a, dSl, matIdent(), mut &cache)
+    if slot >= 0 { return subpathsNeedWindingRaster(&cache.pathData[slot].subs) }
+    let dStr = a.sliceToStr(dSl)
+    let parsed = parsePathSubpaths(&dStr, matIdent())
+    return subpathsNeedWindingRaster(&parsed.subs)
+}
+
 fn nodeHasCompoundPathRec(
     a: &dom.DomArena, nid: u32, idMap: &FastMap[str, u32],
-    sprites: &[ExternalSprite], depth: int, allowSymbol: bool, parentFillNone: bool
+    sprites: &[ExternalSprite], depth: int, allowSymbol: bool, parentFillNone: bool,
+    cache: mut &SvgCache
 ): bool {
     if depth > 12 || nid == dom.NONE_NODE { return false }
     let tag = a.nodes[int(nid)].tagOrKind
@@ -1325,7 +1390,7 @@ fn nodeHasCompoundPathRec(
         if fillNone { return false }
         match a.getAttr(nid, dom.ATTR_D) {
             Some(dSl) {
-                if pathSliceHasMultipleSubpaths(a, dSl) { return true }
+                if pathSliceNeedsWindingRaster(a, dSl, mut &cache) { return true }
             }
             None {}
         }
@@ -1335,29 +1400,34 @@ fn nodeHasCompoundPathRec(
         let t = resolveUseTargetEx(a, nid, idMap, sprites)
         if t.nodeId == dom.NONE_NODE { return false }
         if t.spriteIdx >= 0 && t.spriteIdx < len(sprites) {
-            return nodeHasCompoundPathRec(&sprites[t.spriteIdx].arena, t.nodeId, &sprites[t.spriteIdx].idMap, sprites, depth + 1, true, fillNone)
+            return nodeHasCompoundPathRec(&sprites[t.spriteIdx].arena, t.nodeId, &sprites[t.spriteIdx].idMap, sprites, depth + 1, true, fillNone, mut &cache)
         }
-        return nodeHasCompoundPathRec(a, t.nodeId, idMap, sprites, depth + 1, true, fillNone)
+        return nodeHasCompoundPathRec(a, t.nodeId, idMap, sprites, depth + 1, true, fillNone, mut &cache)
     }
     var ch = a.nodes[int(nid)].firstChild
     while ch != dom.NONE_NODE {
-        if nodeHasCompoundPathRec(a, ch, idMap, sprites, depth + 1, false, fillNone) { return true }
+        if nodeHasCompoundPathRec(a, ch, idMap, sprites, depth + 1, false, fillNone, mut &cache) { return true }
         ch = a.nodes[int(ch)].nextSibling
     }
     return false
 }
 
-/// Returns true if `<svg>` contains any filled compound multi-subpath `<path d="M... M...">` requiring winding/even-odd holes.
-pub fn svgHasCompoundPathWithSprites(a: &dom.DomArena, svgNodeId: u32, sprites: &[ExternalSprite]): bool {
+/// Returns true if `<svg>` contains any filled overlapping multi-subpath `<path d="M... M...">` requiring winding/even-odd holes.
+pub fn svgHasCompoundPathWithSpritesCached(a: &dom.DomArena, svgNodeId: u32, sprites: &[ExternalSprite], cache: mut &SvgCache): bool {
     var idMap: FastMap[str, u32] = newFastMap()
     if svgHasUseNodeRec(a, svgNodeId, 0) { indexSvgIds(a, svgNodeId, mut &idMap) }
     let rootFillNone = elemFillNone(a, svgNodeId, false)
     var ch = a.nodes[int(svgNodeId)].firstChild
     while ch != dom.NONE_NODE {
-        if nodeHasCompoundPathRec(a, ch, &idMap, sprites, 0, false, rootFillNone) { return true }
+        if nodeHasCompoundPathRec(a, ch, &idMap, sprites, 0, false, rootFillNone, mut &cache) { return true }
         ch = a.nodes[int(ch)].nextSibling
     }
     return false
+}
+
+pub fn svgHasCompoundPathWithSprites(a: &dom.DomArena, svgNodeId: u32, sprites: &[ExternalSprite]): bool {
+    var localCache = newSvgCache()
+    return svgHasCompoundPathWithSpritesCached(a, svgNodeId, sprites, mut &localCache)
 }
 
 pub fn svgHasCompoundPath(a: &dom.DomArena, svgNodeId: u32): bool {

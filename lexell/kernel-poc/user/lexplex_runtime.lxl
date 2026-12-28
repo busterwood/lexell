@@ -5,6 +5,7 @@ import "task"
 import "net"
 import "io"
 import "fs"
+import "os"
 import "strings"
 import "binary"
 import "time"
@@ -697,8 +698,30 @@ fn syncClusterCatalogToRuntime(node: &raft.RaftNode, rtSt: &task.Shared[RuntimeS
     let teamRows = node.listCatalog(raft.CAT_TEAMS).unwrapOr([])
     let decodedTeams = decodeTeamsFromCatalog(&teamRows)
     let secRows = node.listCatalog(raft.CAT_SECRETS).unwrapOr([])
+    var syncWatchAddr = ""
+    var syncWatchSec = ""
+    var teamsChanged = false
     rtSt.with(fn(r: mut &RuntimeState) {
-        if len(masterKey) == 32 { r.teamMasterKey = conf.cloneBytes(&masterKey) }
+        if len(masterKey) == 32 {
+            r.teamMasterKey = conf.cloneBytes(&masterKey)
+            // Adopt cluster-shared LexWatch auth secret derived from Raft team_master_key unless pinned by file (C2).
+            if len(os.envOr("LEXWATCH_AUTH_SECRET_FILE", "")) == 0 {
+                let derived = conf.deriveClusterWatchAuthSecret(&masterKey)
+                if len(derived) == 64 { r.watchAuthSecret = derived }
+            }
+        }
+        if len(decodedTeams) != r.teams.size() { teamsChanged = true }
+        for g in &decodedTeams {
+            match r.teams.get(&g.teamName) {
+                Some(ex) {
+                    if conf.optBool(&ex.revoked, false) != conf.optBool(&g.revoked, false) ||
+                       conf.optInt(&ex.share, 100) != conf.optInt(&g.share, 100) {
+                        teamsChanged = true
+                    }
+                }
+                None { teamsChanged = true }
+            }
+        }
         r.teams = newFastMap()
         for g in &decodedTeams {
             r.teams.put(g.teamName.clone(), g.clone())
@@ -707,7 +730,19 @@ fn syncClusterCatalogToRuntime(node: &raft.RaftNode, rtSt: &task.Shared[RuntimeS
         for kv in &secRows {
             r.teamSecrets.put(kv.key.clone(), kv.val.clone())
         }
+        syncWatchAddr = r.watchAddr.clone()
+        syncWatchSec = r.watchAuthSecret.clone()
     })
+    // Push Raft-replicated grants AND revocations to local LexWatch on follower nodes too (C3)!
+    if teamsChanged && len(syncWatchAddr) > 0 {
+        for g in &decodedTeams {
+            if conf.optBool(&g.revoked, false) {
+                watchNotifyTenantRevoke(&syncWatchAddr, &syncWatchSec, g)
+            } else {
+                watchNotifyTenant(&syncWatchAddr, &syncWatchSec, g)
+            }
+        }
+    }
     let reqSrcSlot = match node.getCatalog(raft.CAT_META, "lexnet_require_src_slot") {
         Some(v) { strings.trim(&v) == "1" }
         None { false }
@@ -2153,15 +2188,31 @@ pub fn watchPost(watchAddr: &str, authSecret: &str, path: &str, body: &str) {
     // Bounded 300ms connect timeout so a stalled LexWatch never blocks LexPlex supervisor/Raft (C6)!
     match net.connectFor(watchAddr, 300) {
         Ok(c) {
-            let mac = conf.computeWatchAuthMac(authSecret, "internal", "", "", 0, "POST", path)
+            let tsSec = int(time.unixSeconds())
+            // Fixed C1 + H2: sign with ("internal", "*", "*", 0, "POST", path, tsSec, body)!
+            let mac = conf.computeWatchAuthMacV2(authSecret, "internal", "*", "*", 0, "POST", path, tsSec, body)
             var authHdr = ""
-            if len(mac) > 0 { authHdr = "X-LexWatch-Auth: " + mac + "\r\n" }
+            if len(mac) > 0 {
+                authHdr = "X-LexWatch-Ts: " + tsSec.toStr() + "\r\nX-LexWatch-Auth: " + mac + "\r\n"
+            }
             let req = "POST " + path + " HTTP/1.1\r\nHost: localhost\r\n" + authHdr +
                       "Content-Type: text/plain\r\nContent-Length: " +
                       len(body).toStr() + "\r\nConnection: close\r\n\r\n" + body
             let _w = c.writeStr(&req)
             var rbuf = array(256, byte(0))
-            let _r = c.readFor(mut &rbuf, 250)
+            match c.readFor(mut &rbuf, 250) {
+                Ok(n) {
+                    if n > 0 {
+                        let resp = strFromBytes(&rbuf[0..n])
+                        if !strings.startsWith(&resp, "HTTP/1.1 200") {
+                            let eol = strings.indexOf(&resp, "\r\n", 0)
+                            let st = if eol > 0 { resp[0..eol].toStr() } else { resp }
+                            eprintln("[lexplex] watchPost " + path + " non-200: " + st)
+                        }
+                    }
+                }
+                Err(_) {}
+            }
         }
         Err(_) {}
     }
@@ -2199,7 +2250,8 @@ pub fn watchNotifyService(
     teamName: &str,
     elfPath: &str,
     qosClass: int,
-    coupling: int
+    coupling: int,
+    memLimitPages: int
 ) {
     var watchAddr = ""
     var authSecret = ""
@@ -2217,6 +2269,7 @@ pub fn watchNotifyService(
     })
     if len(watchAddr) == 0 { return }
     let shortSvc = shortServiceName(svcName)
+    let memQuotaMb = if memLimitPages > 0 { (memLimitPages * 4) / 1024 } else { 0 }
     let p = "/internal/register/service?serviceId=" + svcId.toStr() +
             "&org=" + conf.urlEncodeQuery(&orgName) +
             "&teamId=" + teamId.toStr() +
@@ -2224,6 +2277,7 @@ pub fn watchNotifyService(
             "&svc=" + conf.urlEncodeQuery(&shortSvc) +
             "&qos=" + qosClass.toStr() +
             "&coupling=" + coupling.toStr() +
+            "&memQuotaMb=" + memQuotaMb.toStr() +
             "&elf=" + conf.urlEncodeQuery(elfPath)
     watchPost(&watchAddr, &authSecret, &p, "")
 }
@@ -2941,7 +2995,7 @@ pub fn spawnLocalService(
             var one = [m]
             rt.with(fn(r: mut &RuntimeState) { append(mut &r.managed, pop(mut &one)) })
             let fullElf = if len(rootDir) > 0 && len(execPath) > 0 { rootDir + execPath } else { execPath.clone() }
-            watchNotifyService(rt, &svcName, svcId, teamId, &teamName, &fullElf, qosClass, couplingMode)
+            watchNotifyService(rt, &svcName, svcId, teamId, &teamName, &fullElf, qosClass, couplingMode, memLimit)
         }
     }
     let _sl = task.sleep(2)

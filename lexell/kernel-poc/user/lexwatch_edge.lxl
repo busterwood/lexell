@@ -17,10 +17,13 @@
 import "binary"
 import "crypto_hash" as ch
 import "crypto_sym" as sym
+import "fs"
 import "json"
 import "net"
 import "os"
 import "strings"
+import "task"
+import "time"
 import "zstd"
 
 extern "c" fn cSocket(dom: i32, typ: i32, proto: i32): i32 as "socket"
@@ -29,17 +32,19 @@ extern "c" fn cListen(fd: i32, backlog: i32): i32 as "listen"
 extern "c" fn cAccept(fd: i32, addr: mut &[]byte, alen: mut &u32): i32 as "accept"
 extern "c" fn cConnect(fd: i32, addr: &[byte], alen: u32): i32 as "connect"
 extern "c" fn cRead(fd: i32, buf: mut &[byte], count: int): int as "read"
+extern "c" fn cRecv(fd: i32, buf: mut &[byte], count: int, flags: i32): int as "recv"
 extern "c" fn cWrite(fd: i32, buf: &[byte], count: int): int as "write"
 extern "c" fn cClose(fd: i32): i32 as "close"
 extern "c" fn cUnlink(path: &[byte]): i32 as "unlink"
 extern "c" fn cSetsockopt(fd: i32, level: i32, optname: i32, optval: &[byte], optlen: u32): i32 as "setsockopt"
 extern "c" fn cGetsockopt(fd: i32, level: i32, optname: i32, optval: mut &[byte], optlen: mut &u32): i32 as "getsockopt"
 
-const AF_UNIX: i32     = 1
-const SOCK_STREAM: i32 = 1
-const SOL_SOCKET: i32  = 1
-const SO_PEERCRED: i32 = 17
-const SO_RCVTIMEO: i32 = 20
+const AF_UNIX: i32      = 1
+const SOCK_STREAM: i32  = 1
+const SOL_SOCKET: i32   = 1
+const SO_PEERCRED: i32  = 17
+const SO_RCVTIMEO: i32  = 20
+const MSG_DONTWAIT: i32 = 64
 
 pub const TELEMETRY_VER: u16   = 1
 pub const REC_OTLP_METRIC: u16 = 128
@@ -430,7 +435,9 @@ pub fn bindUnixSocket(path: &str): Result[i32, str] {
         let _c = cClose(fd)
         return Err("bind(AF_UNIX) failed")
     }
-    if cListen(fd, i32(8)) != i32(0) {
+    // Make OTLP socket connect-accessible to non-root tenant UIDs; SO_PEERCRED identifies the caller (C4).
+    let _cm = fs.chmod(path, 438) // 0666
+    if cListen(fd, i32(16)) != i32(0) {
         let _c = cClose(fd)
         return Err("listen(AF_UNIX) failed")
     }
@@ -450,7 +457,9 @@ pub fn bindUnixSocketNonBlock(path: &str): Result[i32, str] {
         let _c = cClose(fd)
         return Err("bind(AF_UNIX) failed")
     }
-    if cListen(fd, i32(8)) != i32(0) {
+    // Make OTLP socket connect-accessible to non-root tenant UIDs; SO_PEERCRED identifies the caller (C4).
+    let _cm = fs.chmod(path, 438) // 0666
+    if cListen(fd, i32(16)) != i32(0) {
         let _c = cClose(fd)
         return Err("listen(AF_UNIX) failed")
     }
@@ -486,17 +495,14 @@ pub type UnixPeerPayload = record {
     pub peerGid: i32
 }
 
-// Accept one AF_UNIX client with a strict 1s SO_RCVTIMEO (preventing slow-client stalls, C6)
-// and extract kernel-authenticated SO_PEERCRED UID for strict per-tenant OTLP routing (C3).
+// Accept one AF_UNIX client with non-blocking MSG_DONTWAIT + a hard 2s total deadline
+// (preventing slow-loris / cooperative worker thread blocking, H4) and extract kernel-authenticated
+// SO_PEERCRED UID for strict per-tenant OTLP routing (C3).
 pub fn acceptAndReadUnixWithUid(listenFd: i32): Result[UnixPeerPayload, str] {
     var peerSa = array(110, byte(0))
     var peerLen: u32 = u32(len(peerSa))
     let cfd = cAccept(listenFd, mut &peerSa, mut &peerLen)
     if cfd < i32(0) { return Err("accept(AF_UNIX) failed") }
-    // struct timeval { int64_t tv_sec = 1; int64_t tv_usec = 0; }
-    var tv = array(16, byte(0))
-    tv[0] = byte(1)
-    let _st = cSetsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, u32(16))
     // struct ucred { pid_t pid; uid_t uid; gid_t gid; } (12 bytes)
     var cred = array(12, byte(0))
     var credLen: u32 = u32(12)
@@ -510,10 +516,20 @@ pub fn acceptAndReadUnixWithUid(listenFd: i32): Result[UnixPeerPayload, str] {
     }
     var out: []byte = []
     var buf = array(4096, byte(0))
+    let deadlineMs = time.unixMillis() + 2000
+    var idleSpins = 0
     while len(out) < 262144 {
-        let nr = cRead(cfd, mut &buf, len(buf))
-        if nr <= 0 { break }
-        for i in 0..nr { append(mut &out, buf[i]) }
+        let nr = cRecv(cfd, mut &buf, len(buf), MSG_DONTWAIT)
+        if nr > 0 {
+            for i in 0..nr { append(mut &out, buf[i]) }
+            idleSpins = 0
+            continue
+        }
+        if nr == 0 { break }
+        if time.unixMillis() >= deadlineMs { break }
+        // Non-blocking EAGAIN: yield cooperatively in short slices (never pin OS worker thread!).
+        idleSpins += 1
+        let _sl = task.sleep(if idleSpins < 10 { 2 } else { 10 })
     }
     let _c = cClose(cfd)
     var full = strFromBytes(&out)
@@ -573,8 +589,23 @@ pub fn (ev: mut &SloEvaluator) addRule(rule: SloAlertRule) {
     ev.rules.put(rule.service.clone(), rule)
 }
 
+const MAX_SLO_FIRED: int = 256
+const MAX_SLO_KEYS: int  = 4096
+
+fn (ev: mut &SloEvaluator) recordFiredAlert(a: FiredAlert) {
+    append(mut &ev.fired, a)
+    while len(ev.fired) > MAX_SLO_FIRED {
+        for i in 1..len(ev.fired) {
+            ev.fired[i - 1] = ev.fired[i].clone()
+        }
+        let _ = pop(mut &ev.fired)
+    }
+}
+
 pub fn (ev: mut &SloEvaluator) recordBaselineCrashForService(service: &str, symptomHash: u64) {
-    ev.knownSymptomHashes.put(service.clone() + ":" + symptomHash.toStr(), true)
+    if ev.knownSymptomHashes.size() < MAX_SLO_KEYS {
+        ev.knownSymptomHashes.put(service.clone() + ":" + symptomHash.toStr(), true)
+    }
 }
 
 pub fn (ev: mut &SloEvaluator) recordDeploy(service: &str, deployTsNs: u64) {
@@ -591,7 +622,9 @@ fn (ev: mut &SloEvaluator) checkAndArmCooldown(service: &str, alertType: &str, c
             None {}
         }
     }
-    ev.lastFiredNs.put(k, nowNs)
+    if ev.lastFiredNs.get(&k).isSome() || ev.lastFiredNs.size() < MAX_SLO_KEYS {
+        ev.lastFiredNs.put(k, nowNs)
+    }
     return true
 }
 
@@ -599,7 +632,9 @@ fn (ev: mut &SloEvaluator) checkAndArmCooldown(service: &str, alertType: &str, c
 pub fn (ev: mut &SloEvaluator) evalCrash(service: &str, symptomHash: u64, nowNs: u64): Option[FiredAlert] {
     let key = service.clone() + ":" + symptomHash.toStr()
     let seen = ev.knownSymptomHashes.getOr(&key, false)
-    ev.knownSymptomHashes.put(key, true)
+    if !seen && ev.knownSymptomHashes.size() < MAX_SLO_KEYS {
+        ev.knownSymptomHashes.put(key, true)
+    }
     if seen { return None }
     let deployTs = ev.lastDeployNs.getOr(service, u64(0))
     if deployTs == u64(0) || nowNs < deployTs { return None }
@@ -613,7 +648,7 @@ pub fn (ev: mut &SloEvaluator) evalCrash(service: &str, symptomHash: u64, nowNs:
                 detail: "new symptomHash=" + symptomHash.toStr() + " after deploy@" + deployTs.toStr(),
                 tsNs: nowNs
             }
-            append(mut &ev.fired, a.clone())
+            ev.recordFiredAlert(a.clone())
             return Some(a)
         }
         None { return None }
@@ -635,7 +670,7 @@ pub fn (ev: mut &SloEvaluator) evalLatencySla(service: &str, qosClass: byte, p99
             detail: "p99=" + p99Us.toStr() + "us exceeded SLA=" + r.maxLatencySlaP99Us.toStr() + "us",
             tsNs: nowNs
         }
-        append(mut &ev.fired, a.clone())
+        ev.recordFiredAlert(a.clone())
         return Some(a)
     }
     return None
@@ -655,7 +690,7 @@ pub fn (ev: mut &SloEvaluator) evalPolicyDenies(service: &str, deniesInWindow: u
             detail: "policy_denies=" + deniesInWindow.toStr() + " >= threshold=" + r.maxPolicyDeniesPerWindow.toStr(),
             tsNs: nowNs
         }
-        append(mut &ev.fired, a.clone())
+        ev.recordFiredAlert(a.clone())
         return Some(a)
     }
     return None
@@ -675,7 +710,7 @@ pub fn (ev: mut &SloEvaluator) evalVipLeaseLoss(service: &str, epoch: u32, reaso
         detail: "vip lease loss epoch=" + epoch.toStr() + " reason=" + reason,
         tsNs: nowNs
     }
-    append(mut &ev.fired, a.clone())
+    ev.recordFiredAlert(a.clone())
     return Some(a)
 }
 
@@ -710,7 +745,7 @@ pub fn dispatchAlertWebhook(hostPort: &str, path: &str, a: &FiredAlert): Result[
     if !isSafeHttpToken(hostPort) || !isSafeHttpToken(path) {
         return Err("invalid webhook hostPort or path")
     }
-    let c = match net.connect(hostPort) {
+    let c = match net.connectFor(hostPort, 1500) {
         Ok(conn) { conn }
         Err(e) { return Err("webhook connect failed: " + e.toStr()) }
     }
@@ -724,7 +759,7 @@ pub fn dispatchAlertWebhook(hostPort: &str, path: &str, a: &FiredAlert): Result[
     }
     var buf = array(512, byte(0))
     var n = 0
-    match c.read(mut &buf) { Ok(k) { n = k } Err(_) {} }
+    match c.readFor(mut &buf, 1500) { Ok(k) { n = k } Err(_) {} }
     if n < 12 { return Err("webhook empty HTTP response") }
     let head = strFromBytes(&buf[0..n])
     let code = parseHttpStatusCode(&head)
