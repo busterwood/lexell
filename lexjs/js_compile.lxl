@@ -3457,6 +3457,63 @@ fn (c: mut &Compiler) prescanDeclPattern() {
 // Fast AVX2 32-byte structural skip past a balanced openB..closeB pair starting at `startPos`
 // (immediately after `openB`). Returns the index right after matching `closeB`, or -1 on
 // regex/template ambiguity so callers fall back cleanly to token-exact `skipBalancedPattern()`.
+fn isUnambiguousDivBefore(sb: &[byte], startPos: int, slashPos: int): bool {
+    var k = slashPos - 1
+    while k >= startPos && (sb[k] == byte(' ') || sb[k] == byte('\t')) { k -= 1 }
+    if k < startPos { return false }
+    let pb = sb[k]
+    return (pb >= byte('0') && pb <= byte('9')) || pb == byte(')') || pb == byte(']')
+}
+
+fn simdCallNoSpread(src: &str, startPos: int): bool {
+    let sb = strBytes(src); let n = len(sb); var pos = startPos; var depth = 1
+    let vOp = vector[byte].splat(byte('(')); let vCl = vector[byte].splat(byte(')'))
+    let vDot = vector[byte].splat(byte('.')); let vDq = vector[byte].splat(byte('"'))
+    let vSq = vector[byte].splat(byte('\'')); let vTk = vector[byte].splat(byte('`')); let vSl = vector[byte].splat(byte('/'))
+    while pos < n && depth > 0 {
+        if pos + 32 <= n {
+            let v = vector[byte].load(src, pos)
+            var m = ((v == vOp) | (v == vCl) | (v == vDot) | (v == vDq) | (v == vSq) | (v == vTk) | (v == vSl)).bitmask()
+            if m == u64(0) { pos += 32; continue }
+            var broke = false
+            while m != u64(0) && depth > 0 {
+                let p = pos + int(m.trailingZeros()); let b = sb[p]
+                if b == byte('.') { if depth == 1 && p + 2 < n && sb[p + 1] == byte('.') && sb[p + 2] == byte('.') { return false }; m &= m - u64(1); continue }
+                if b == byte('(') { depth += 1; m &= m - u64(1); continue }
+                if b == byte(')') { depth -= 1; if depth == 0 { return true }; m &= m - u64(1); continue }
+                if b == byte('"') || b == byte('\'') {
+                    pos = p + 1
+                    while pos < n {
+                        pos = simdScanStrStop(src, sb, pos, n, b); if pos >= n { return false }
+                        let ch = sb[pos]; if ch == b { pos += 1; break }
+                        if ch == byte('\\') && pos + 1 < n { pos += 2 } else { pos += 1 }
+                    }
+                    broke = true; break
+                }
+                if b == byte('`') { return false }
+                if p + 1 < n && sb[p + 1] == byte('/') { pos = simdFindNewline(src, sb, p + 2, n); broke = true; break }
+                if isUnambiguousDivBefore(sb, startPos, p) { m &= m - u64(1); continue }
+                return false
+            }
+            if !broke { pos += 32 }
+            continue
+        }
+        let b = sb[pos]
+        if b == byte('.') { if depth == 1 && pos + 2 < n && sb[pos + 1] == byte('.') && sb[pos + 2] == byte('.') { return false }; pos += 1 }
+        else if b == byte('(') { depth += 1; pos += 1 }
+        else if b == byte(')') { depth -= 1; pos += 1; if depth == 0 { return true } }
+        else if b == byte('"') || b == byte('\'') {
+            pos += 1
+            while pos < n {
+                let ch = sb[pos]; if ch == b { pos += 1; break }
+                if ch == byte('\\') && pos + 1 < n { pos += 2 } else { pos += 1 }
+            }
+        } else if b == byte('`') || (b == byte('/') && !isUnambiguousDivBefore(sb, startPos, pos)) { return false }
+        else { pos += 1 }
+    }
+    return false
+}
+
 fn simdSkipBalancedAfter(src: &str, startPos: int, openB: byte, closeB: byte): int {
     let sb = strBytes(src)
     let n = len(sb)
@@ -3513,6 +3570,7 @@ fn simdSkipBalancedAfter(src: &str, startPos: int, openB: byte, closeB: byte): i
                         broke = true; break
                     }
                 }
+                if isUnambiguousDivBefore(sb, startPos, p) { m = m & (m - u64(1)); continue }
                 return -1
             }
             if !broke { pos += 32 }
@@ -3541,7 +3599,8 @@ fn simdSkipBalancedAfter(src: &str, startPos: int, openB: byte, closeB: byte): i
                 while pos + 1 < n && !(sb[pos] == byte('*') && sb[pos + 1] == byte('/')) { pos += 1 }
                 if pos + 1 >= n { return -1 }
                 pos += 2
-            } else { return -1 }
+            } else if isUnambiguousDivBefore(sb, startPos, pos) { pos += 1 }
+            else { return -1 }
         } else { pos += 1 }
     }
     return -1
@@ -5445,6 +5504,7 @@ fn (c: mut &Compiler) parsePrimary(h: mut &js_cage.Heap, icArena: mut &js_bc.IcA
 
 fn (c: mut &Compiler) hasSpreadInCallArgs(): bool {
     if c.tok.kind != TK_LPAREN || c.pos > c.lastSpreadPos { return false }
+    if simdCallNoSpread(&c.src, c.pos) { return false }
     let sp = c.pos; let sl = c.line; let st = c.tok; let sprev = c.prevTokKind
     let savedErr = c.hasErr
     var depth = 0
@@ -7913,6 +7973,17 @@ pub type CompileOutput = record {
 }
 
 pub fn compileScript(src: &str, h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena, outFns: mut &[]js_bc.FunctionHeader): Result[CompileOutput, str] {
+    if js_bc.isActiveScriptCacheEnabled() {
+        let kh = js_bc.hashScriptKey(src, js_bc.CS_MODE_SCRIPT_EAGER, "")
+        match tryInstantiateActiveCache(kh, src, js_bc.CS_MODE_SCRIPT_EAGER, "", -1, h, icArena, outFns) { Some(co) { return Ok(co) } None {} }
+        let baseFnId = len(outFns); let res = compileScriptRaw(src, h, icArena, outFns)
+        match &res { Ok(co) { storeActiveCache(kh, src, js_bc.CS_MODE_SCRIPT_EAGER, "", baseFnId, co, h, icArena, outFns) } Err(_) {} }
+        return res
+    }
+    return compileScriptRaw(src, h, icArena, outFns)
+}
+
+fn compileScriptRaw(src: &str, h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena, outFns: mut &[]js_bc.FunctionHeader): Result[CompileOutput, str] {
     let existing = replace(outFns, [])
     var c = Compiler{
         src: src.clone(), pos: 0, line: 1,
@@ -7949,6 +8020,17 @@ pub fn compileScript(src: &str, h: mut &js_cage.Heap, icArena: mut &js_bc.IcAren
 
 // Compile code for `eval(code)`, optionally binding a caller function's lexical Env names!
 pub fn compileEval(src: &str, callerEnvNames: &[]str, h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena, outFns: mut &[]js_bc.FunctionHeader): Result[CompileOutput, str] {
+    if len(callerEnvNames) == 0 && js_bc.isActiveScriptCacheEnabled() {
+        let kh = js_bc.hashScriptKey(src, js_bc.CS_MODE_EVAL_EAGER, "")
+        match tryInstantiateActiveCache(kh, src, js_bc.CS_MODE_EVAL_EAGER, "", -1, h, icArena, outFns) { Some(co) { return Ok(co) } None {} }
+        let baseFnId = len(outFns); let res = compileEvalRaw(src, callerEnvNames, h, icArena, outFns)
+        match &res { Ok(co) { storeActiveCache(kh, src, js_bc.CS_MODE_EVAL_EAGER, "", baseFnId, co, h, icArena, outFns) } Err(_) {} }
+        return res
+    }
+    return compileEvalRaw(src, callerEnvNames, h, icArena, outFns)
+}
+
+fn compileEvalRaw(src: &str, callerEnvNames: &[]str, h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena, outFns: mut &[]js_bc.FunctionHeader): Result[CompileOutput, str] {
     let existing = replace(outFns, [])
     var c = Compiler{
         src: src.clone(), pos: 0, line: 1,
@@ -8404,6 +8486,17 @@ fn (c: mut &Compiler) parseExportStmt(h: mut &js_cage.Heap, icArena: mut &js_bc.
 }
 
 pub fn compileScriptLazy(src: &str, lazySrcIdx: int, h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena, outFns: mut &[]js_bc.FunctionHeader): Result[CompileOutput, str] {
+    if js_bc.isActiveScriptCacheEnabled() {
+        let kh = js_bc.hashScriptKey(src, js_bc.CS_MODE_SCRIPT_LAZY, "")
+        match tryInstantiateActiveCache(kh, src, js_bc.CS_MODE_SCRIPT_LAZY, "", lazySrcIdx, h, icArena, outFns) { Some(co) { return Ok(co) } None {} }
+        let baseFnId = len(outFns); let res = compileScriptLazyRaw(src, lazySrcIdx, h, icArena, outFns)
+        match &res { Ok(co) { storeActiveCache(kh, src, js_bc.CS_MODE_SCRIPT_LAZY, "", baseFnId, co, h, icArena, outFns) } Err(_) {} }
+        return res
+    }
+    return compileScriptLazyRaw(src, lazySrcIdx, h, icArena, outFns)
+}
+
+fn compileScriptLazyRaw(src: &str, lazySrcIdx: int, h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena, outFns: mut &[]js_bc.FunctionHeader): Result[CompileOutput, str] {
     let existing = replace(outFns, [])
     var c = Compiler{
         src: src.clone(), pos: 0, line: 1,
@@ -8437,6 +8530,17 @@ pub fn compileScriptLazy(src: &str, lazySrcIdx: int, h: mut &js_cage.Heap, icAre
 }
 
 pub fn compileEvalLazy(src: &str, lazySrcIdx: int, callerEnvNames: &[]str, h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena, outFns: mut &[]js_bc.FunctionHeader): Result[CompileOutput, str] {
+    if len(callerEnvNames) == 0 && js_bc.isActiveScriptCacheEnabled() {
+        let kh = js_bc.hashScriptKey(src, js_bc.CS_MODE_EVAL_LAZY, "")
+        match tryInstantiateActiveCache(kh, src, js_bc.CS_MODE_EVAL_LAZY, "", lazySrcIdx, h, icArena, outFns) { Some(co) { return Ok(co) } None {} }
+        let baseFnId = len(outFns); let res = compileEvalLazyRaw(src, lazySrcIdx, callerEnvNames, h, icArena, outFns)
+        match &res { Ok(co) { storeActiveCache(kh, src, js_bc.CS_MODE_EVAL_LAZY, "", baseFnId, co, h, icArena, outFns) } Err(_) {} }
+        return res
+    }
+    return compileEvalLazyRaw(src, lazySrcIdx, callerEnvNames, h, icArena, outFns)
+}
+
+fn compileEvalLazyRaw(src: &str, lazySrcIdx: int, callerEnvNames: &[]str, h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena, outFns: mut &[]js_bc.FunctionHeader): Result[CompileOutput, str] {
     let existing = replace(outFns, [])
     var c = Compiler{
         src: src.clone(), pos: 0, line: 1,
@@ -8487,6 +8591,25 @@ pub fn compileEvalLazy(src: &str, lazySrcIdx: int, callerEnvNames: &[]str, h: mu
 }
 
 pub fn compileLazyFn(sliceSrc: str, targetFnId: int, h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena, outFns: mut &[]js_bc.FunctionHeader): Result[bool, str] {
+    if js_bc.isActiveScriptCacheEnabled() {
+        let fnName = outFns[targetFnId].name.clone()
+        let extraTag = fnName + (if outFns[targetFnId].nameSym != js_val.NO_SYM { "\x011" } else { "\x010" })
+        let kh = js_bc.hashScriptKey(&sliceSrc, js_bc.CS_MODE_LAZY_FN, &extraTag)
+        if tryInstantiateActiveLazyCache(kh, &sliceSrc, &extraTag, targetFnId, h, icArena, outFns) {
+            return Ok(true)
+        }
+        let oldLen = len(outFns)
+        let res = compileLazyFnRaw(sliceSrc.clone(), targetFnId, h, icArena, outFns)
+        match &res {
+            Ok(_) { storeActiveLazyCache(kh, &sliceSrc, &extraTag, targetFnId, oldLen, h, icArena, outFns) }
+            Err(_) {}
+        }
+        return res
+    }
+    return compileLazyFnRaw(sliceSrc, targetFnId, h, icArena, outFns)
+}
+
+fn compileLazyFnRaw(sliceSrc: str, targetFnId: int, h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena, outFns: mut &[]js_bc.FunctionHeader): Result[bool, str] {
     let existing = replace(outFns, [])
     let prevProto = existing[targetFnId].protoObjOff
     let prevCtorSid = existing[targetFnId].ctorSchemaId
@@ -8534,6 +8657,17 @@ pub fn compileLazyFn(sliceSrc: str, targetFnId: int, h: mut &js_cage.Heap, icAre
 
 // Compile an ES Module with isolated module-local lexical scope!
 pub fn compileModule(src: &str, h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena, outFns: mut &[]js_bc.FunctionHeader): Result[CompileOutput, str] {
+    if js_bc.isActiveScriptCacheEnabled() {
+        let kh = js_bc.hashScriptKey(src, js_bc.CS_MODE_MODULE, "")
+        match tryInstantiateActiveCache(kh, src, js_bc.CS_MODE_MODULE, "", -1, h, icArena, outFns) { Some(co) { return Ok(co) } None {} }
+        let baseFnId = len(outFns); let res = compileModuleRaw(src, h, icArena, outFns)
+        match &res { Ok(co) { storeActiveCache(kh, src, js_bc.CS_MODE_MODULE, "", baseFnId, co, h, icArena, outFns) } Err(_) {} }
+        return res
+    }
+    return compileModuleRaw(src, h, icArena, outFns)
+}
+
+fn compileModuleRaw(src: &str, h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena, outFns: mut &[]js_bc.FunctionHeader): Result[CompileOutput, str] {
     let existing = replace(outFns, [])
     var c = Compiler{
         src: src.clone(), pos: 0, line: 1,
@@ -8569,4 +8703,308 @@ pub fn compileModule(src: &str, h: mut &js_cage.Heap, icArena: mut &js_bc.IcAren
     let _old = replace(outFns, replace(mut &c.outFns, []))
     if c.hasErr { return Err(c.err.clone()) }
     return Ok(CompileOutput{entryFnId: modId, hoistedFns: replace(mut &c.hoistedFns, [])})
+}
+
+// ---------------------------------------------------------------- CompiledScript Capture & Instantiation
+
+fn csInternLocalSym(sym: u32, h: &js_cage.Heap, symMap: mut &FastMap[u32, int], symNames: mut &[]str): int {
+    if sym == js_val.NO_SYM { return -1 }
+    match symMap.get(&sym) {
+        Some(idx) { return idx }
+        None { let idx = len(symNames); append(mut &symNames, h.symName(sym).clone()); symMap.put(sym, idx); return idx }
+    }
+}
+
+fn csHasNonAscii(s: &str): bool {
+    let bs = strBytes(s)
+    for i in 0..len(bs) { if bs[i] >= byte(128) { return true } }
+    return false
+}
+
+fn csCloneSwitchTables(src: &[js_bc.SwitchTable]): []js_bc.SwitchTable {
+    var out: []js_bc.SwitchTable = withCapacity(len(src))
+    for i in 0..len(src) { append(mut &out, js_bc.SwitchTable{minVal: src[i].minVal, defaultPc: src[i].defaultPc, targets: src[i].targets.clone()}) }
+    return out
+}
+
+fn csPackFnFlags(f: &js_bc.FunctionHeader): u16 {
+    var fl = u16(0)
+    if f.isStrict { fl |= js_bc.CS_FN_STRICT }; if f.isGenerator { fl |= js_bc.CS_FN_GENERATOR }
+    if f.isAsync { fl |= js_bc.CS_FN_ASYNC }; if f.isClassMethod { fl |= js_bc.CS_FN_CLASS_METH }
+    if f.isLeaf { fl |= js_bc.CS_FN_LEAF }; if f.hasLoops { fl |= js_bc.CS_FN_HAS_LOOPS }
+    if f.needsEnv { fl |= js_bc.CS_FN_NEEDS_ENV }; if f.usesUpvals { fl |= js_bc.CS_FN_USES_UPVAL }
+    if f.noLoopPin { fl |= js_bc.CS_FN_NO_LP_PIN }; if f.needsCallMeta { fl |= js_bc.CS_FN_CALL_META }
+    if f.ctorCap7 { fl |= js_bc.CS_FN_CTOR_CAP7 }; if f.isLazy { fl |= js_bc.CS_FN_IS_LAZY }
+    return fl
+}
+
+fn csCaptureOneFn(
+    f: &js_bc.FunctionHeader, baseFnId: int, lazyTargetFnId: int,
+    h: mut &js_cage.Heap, icArena: &js_bc.IcArena, symMap: mut &FastMap[u32, int], symNames: mut &[]str
+): Option[js_bc.CompiledFnTemplate] {
+    let nCode = len(f.code)
+    var relCode: []u32 = withCapacity(nCode)
+    var defAccConst: []bool = array(len(f.consts), false)
+    var pc = 0
+    while pc < nCode {
+        let w0 = f.code[pc]
+        if js_bc.opOf(w0) == js_bc.OP_WIDE && pc + 1 < nCode {
+            let w1 = f.code[pc + 1]; let op = js_bc.opOf(w1); let bx = (js_bc.immBx(w0) << 16) | js_bc.immBx(w1)
+            if op == js_bc.OP_DEF_GETTER || op == js_bc.OP_DEF_SETTER {
+                if bx >= 0 && bx < len(defAccConst) { defAccConst[bx] = true }
+                append(mut &relCode, w0); append(mut &relCode, w1)
+            } else if op == js_bc.OP_MAKE_CLOSURE || op == js_bc.OP_CALL_DIRECT {
+                let rel = if lazyTargetFnId >= 0 { if bx == lazyTargetFnId { 0 } else if bx >= baseFnId { 1 + (bx - baseFnId) } else { -1 } } else if bx >= baseFnId { bx - baseFnId } else { -1 }
+                if rel < 0 { return None }
+                append(mut &relCode, js_bc.packABx(js_bc.OP_WIDE, byte(js_bc.regA(w0)), u16((rel >> 16) & 0xFFFF)))
+                append(mut &relCode, js_bc.packABx(op, byte(js_bc.regA(w1)), u16(rel & 0xFFFF)))
+            } else { append(mut &relCode, w0); append(mut &relCode, w1) }
+            pc += 2; continue
+        }
+        let op = js_bc.opOf(w0)
+        if op == js_bc.OP_DEF_GETTER || op == js_bc.OP_DEF_SETTER {
+            let bx = js_bc.immBx(w0); if bx >= 0 && bx < len(defAccConst) { defAccConst[bx] = true }; append(mut &relCode, w0)
+        } else if op == js_bc.OP_MAKE_CLOSURE || op == js_bc.OP_CALL_DIRECT {
+            let bx = js_bc.immBx(w0)
+            let rel = if lazyTargetFnId >= 0 { if bx == lazyTargetFnId { 0 } else if bx >= baseFnId { 1 + (bx - baseFnId) } else { -1 } } else if bx >= baseFnId { bx - baseFnId } else { -1 }
+            if rel < 0 || rel > 65535 { return None }
+            append(mut &relCode, js_bc.packABx(op, byte(js_bc.regA(w0)), u16(rel)))
+        } else { append(mut &relCode, w0) }
+        pc += 1
+    }
+    let nConsts = len(f.consts)
+    var cKinds: []byte = withCapacity(nConsts); var cRaw: []u64 = withCapacity(nConsts)
+    var cStrs: []str = withCapacity(nConsts); var cSyms: []int = withCapacity(nConsts)
+    let gVal = js_val.valObj(h.globalOff)
+    for ci in 0..nConsts {
+        let v = f.consts[ci]
+        if defAccConst[ci] && js_val.isInt(v) {
+            append(mut &cKinds, js_bc.CS_CONST_SYM_INT); append(mut &cRaw, u64(0)); append(mut &cStrs, ""); append(mut &cSyms, csInternLocalSym(u32(js_val.asInt(v)), h, symMap, symNames))
+        } else if v == gVal {
+            append(mut &cKinds, js_bc.CS_CONST_GLOBAL_OBJ); append(mut &cRaw, u64(0)); append(mut &cStrs, ""); append(mut &cSyms, -1)
+        } else if js_val.isHeapStr(v) {
+            let s = h.strToLex(v)
+            append(mut &cKinds, if csHasNonAscii(&s) { js_bc.CS_CONST_UTF8_STR } else { js_bc.CS_CONST_STR }); append(mut &cRaw, u64(0)); append(mut &cStrs, s); append(mut &cSyms, -1)
+        } else if js_val.isObj(v) || js_val.isBigInt(v) || js_val.isSymbol(v) || js_val.isDomNode(v) || js_val.isAccessor(v) {
+            return None
+        } else {
+            append(mut &cKinds, js_bc.CS_CONST_RAW); append(mut &cRaw, v); append(mut &cStrs, ""); append(mut &cSyms, -1)
+        }
+    }
+    var icSyms: []int = withCapacity(f.icCount); var icFlags: []u16 = withCapacity(f.icCount)
+    for ii in 0..f.icCount { append(mut &icSyms, csInternLocalSym(icArena.getKeySym(f.icBaseOff, ii), h, symMap, symNames)); append(mut &icFlags, icArena.getFlags(f.icBaseOff, ii)) }
+    var stGSyms: []int = withCapacity(len(f.stGlobalSyms))
+    for gi in 0..len(f.stGlobalSyms) { append(mut &stGSyms, csInternLocalSym(f.stGlobalSyms[gi], h, symMap, symNames)) }
+    return Some(js_bc.CompiledFnTemplate{
+        name: f.name.clone(), nameSymIdx: csInternLocalSym(f.nameSym, h, symMap, symNames),
+        arity: f.arity, localCount: f.localCount, frameSize: f.frameSize, envSlots: f.envSlots,
+        flags: csPackFnFlags(f), forwardCtorSymIdx: csInternLocalSym(f.forwardCtorSym, h, symMap, symNames),
+        envVarNames: f.envVarNames.clone(), stGlobalSymIdxs: stGSyms, code: relCode,
+        constKinds: cKinds, constRaw: cRaw, constStrs: cStrs, constSymIdxs: cSyms,
+        icSymIdxs: icSyms, icInitFlags: icFlags, excTable: f.excTable.clone(), switchTables: csCloneSwitchTables(&f.switchTables),
+        srcUrl: f.srcUrl.clone(), srcLine: f.srcLine, srcCol: f.srcCol, lazyStart: f.lazyStart, lazyEnd: f.lazyEnd
+    })
+}
+
+fn csInstantiateOneFn(
+    t: &js_bc.CompiledFnTemplate, outFnId: u32, baseFnId: int, lazyTargetFnId: int, lazySrcIdx: int,
+    symRemap: &[u32], h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena
+): Option[js_bc.FunctionHeader] {
+    let nCode = len(t.code); var absCode: []u32 = withCapacity(nCode); var pc = 0
+    while pc < nCode {
+        let w0 = t.code[pc]
+        if js_bc.opOf(w0) == js_bc.OP_WIDE && pc + 1 < nCode {
+            let w1 = t.code[pc + 1]; let op = js_bc.opOf(w1)
+            if op == js_bc.OP_MAKE_CLOSURE || op == js_bc.OP_CALL_DIRECT {
+                let rel = (js_bc.immBx(w0) << 16) | js_bc.immBx(w1)
+                let absId = if lazyTargetFnId >= 0 { if rel == 0 { lazyTargetFnId } else { baseFnId + (rel - 1) } } else { baseFnId + rel }
+                append(mut &absCode, js_bc.packABx(js_bc.OP_WIDE, byte(js_bc.regA(w0)), u16((absId >> 16) & 0xFFFF)))
+                append(mut &absCode, js_bc.packABx(op, byte(js_bc.regA(w1)), u16(absId & 0xFFFF)))
+            } else { append(mut &absCode, w0); append(mut &absCode, w1) }
+            pc += 2; continue
+        }
+        let op = js_bc.opOf(w0)
+        if op == js_bc.OP_MAKE_CLOSURE || op == js_bc.OP_CALL_DIRECT {
+            let rel = js_bc.immBx(w0)
+            let absId = if lazyTargetFnId >= 0 { if rel == 0 { lazyTargetFnId } else { baseFnId + (rel - 1) } } else { baseFnId + rel }
+            if absId > 65535 { return None }
+            append(mut &absCode, js_bc.packABx(op, byte(js_bc.regA(w0)), u16(absId)))
+        } else { append(mut &absCode, w0) }
+        pc += 1
+    }
+    let nameSym = if t.nameSymIdx >= 0 { symRemap[t.nameSymIdx] } else { js_val.NO_SYM }
+    var fh = js_bc.makeFunctionHeader(outFnId, t.name.clone(), nameSym, t.arity, t.localCount, t.frameSize)
+    let fl = t.flags
+    fh.isStrict = (fl & js_bc.CS_FN_STRICT) != u16(0); fh.isGenerator = (fl & js_bc.CS_FN_GENERATOR) != u16(0)
+    fh.isAsync = (fl & js_bc.CS_FN_ASYNC) != u16(0); fh.isClassMethod = (fl & js_bc.CS_FN_CLASS_METH) != u16(0)
+    fh.isLeaf = (fl & js_bc.CS_FN_LEAF) != u16(0); fh.hasLoops = (fl & js_bc.CS_FN_HAS_LOOPS) != u16(0)
+    fh.needsEnv = (fl & js_bc.CS_FN_NEEDS_ENV) != u16(0); fh.usesUpvals = (fl & js_bc.CS_FN_USES_UPVAL) != u16(0)
+    fh.noLoopPin = (fl & js_bc.CS_FN_NO_LP_PIN) != u16(0); fh.needsCallMeta = (fl & js_bc.CS_FN_CALL_META) != u16(0)
+    fh.ctorCap7 = (fl & js_bc.CS_FN_CTOR_CAP7) != u16(0); fh.isLazy = (fl & js_bc.CS_FN_IS_LAZY) != u16(0)
+    fh.envSlots = t.envSlots; fh.envVarNames = t.envVarNames.clone()
+    fh.forwardCtorSym = if t.forwardCtorSymIdx >= 0 { symRemap[t.forwardCtorSymIdx] } else { js_val.NO_SYM }
+    var stGSyms: []u32 = withCapacity(len(t.stGlobalSymIdxs))
+    for gi in 0..len(t.stGlobalSymIdxs) { if t.stGlobalSymIdxs[gi] >= 0 { append(mut &stGSyms, symRemap[t.stGlobalSymIdxs[gi]]) } }
+    fh.stGlobalSyms = stGSyms; fh.code = absCode
+    let nConsts = len(t.constKinds); var consts: []js_val.JsVal = withCapacity(nConsts); let gVal = js_val.valObj(h.globalOff)
+    for ci in 0..nConsts {
+        let ck = t.constKinds[ci]
+        if ck == js_bc.CS_CONST_RAW { append(mut &consts, t.constRaw[ci]) }
+        else if ck == js_bc.CS_CONST_STR { append(mut &consts, h.newStrInterned(&t.constStrs[ci])) }
+        else if ck == js_bc.CS_CONST_UTF8_STR { append(mut &consts, h.newUtf8StrInterned(&t.constStrs[ci])) }
+        else if ck == js_bc.CS_CONST_GLOBAL_OBJ { append(mut &consts, gVal) }
+        else { append(mut &consts, js_val.valInt(i32(if t.constSymIdxs[ci] >= 0 { symRemap[t.constSymIdxs[ci]] } else { js_val.NO_SYM }))) }
+    }
+    fh.consts = consts; let icCnt = len(t.icSymIdxs); fh.icCount = icCnt
+    if icCnt > 0 {
+        let icBase = icArena.allocIcs(icCnt); fh.icBaseOff = icBase
+        for ii in 0..icCnt {
+            icArena.setKeySym(icBase, ii, if t.icSymIdxs[ii] >= 0 { symRemap[t.icSymIdxs[ii]] } else { js_val.NO_SYM })
+            icArena.setStateFlags(icBase, ii, u16(0), t.icInitFlags[ii]); icArena.setMonoPtr(icBase, ii, u64(0))
+        }
+    }
+    fh.excTable = t.excTable.clone(); fh.switchTables = csCloneSwitchTables(&t.switchTables)
+    fh.srcUrl = t.srcUrl.clone(); fh.srcLine = t.srcLine; fh.srcCol = t.srcCol
+    if fh.isLazy { fh.lazySrcIdx = lazySrcIdx; fh.lazyStart = t.lazyStart; fh.lazyEnd = t.lazyEnd }
+    return Some(fh)
+}
+
+pub fn captureCompiledScript(
+    keyHash: u64, src: &str, mode: byte, extraTag: &str, baseFnId: int,
+    co: &CompileOutput, h: mut &js_cage.Heap, icArena: &js_bc.IcArena, outFns: &[js_bc.FunctionHeader]
+): Option[js_bc.CompiledScript] {
+    if int(co.entryFnId) < baseFnId || baseFnId > len(outFns) { return None }
+    var symMap: FastMap[u32, int] = newFastMap(); var symNames: []str = withCapacity(32)
+    var fns: []js_bc.CompiledFnTemplate = withCapacity(len(outFns) - baseFnId); var hasLazy = false
+    for fi in baseFnId..len(outFns) {
+        if outFns[fi].isLazy { hasLazy = true }
+        match csCaptureOneFn(&outFns[fi], baseFnId, -1, h, icArena, mut &symMap, mut &symNames) { Some(ft) { append(mut &fns, ft) } None { return None } }
+    }
+    var hoisted: []js_bc.CompiledHoistedFn = withCapacity(len(co.hoistedFns))
+    for hi in 0..len(co.hoistedFns) {
+        let hf = co.hoistedFns[hi]; if int(hf.fnId) < baseFnId { return None }
+        append(mut &hoisted, js_bc.CompiledHoistedFn{ symIdx: csInternLocalSym(hf.sym, h, mut &symMap, mut &symNames), relFnId: int(hf.fnId) - baseFnId })
+    }
+    return Some(js_bc.CompiledScript{
+        keyHash: keyHash, mode: mode, srcText: src.clone(), extraTag: extraTag.clone(),
+        symNames: symNames, fns: fns, entryRelFnId: int(co.entryFnId) - baseFnId, hoisted: hoisted, hasLazyFns: hasLazy
+    })
+}
+
+pub fn instantiateCompiledScript(
+    cs: &js_bc.CompiledScript, lazySrcIdx: int, h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena, outFns: mut &[]js_bc.FunctionHeader
+): Option[CompileOutput] {
+    let baseFnId = len(outFns); var symRemap: []u32 = withCapacity(len(cs.symNames))
+    for si in 0..len(cs.symNames) { append(mut &symRemap, h.internSym(&cs.symNames[si])) }
+    var built: []js_bc.FunctionHeader = withCapacity(len(cs.fns))
+    for i in 0..len(cs.fns) {
+        match csInstantiateOneFn(&cs.fns[i], u32(baseFnId + i), baseFnId, -1, lazySrcIdx, &symRemap, h, icArena) { Some(fh) { append(mut &built, fh) } None { return None } }
+    }
+    for i in 0..len(built) { append(mut &outFns, replace(mut &built[i], js_bc.makeFunctionHeader(u32(0), "", js_val.NO_SYM, u16(0), u16(0), u16(0)))) }
+    var hoisted: []HoistedFn = withCapacity(len(cs.hoisted))
+    for hi in 0..len(cs.hoisted) {
+        let ch = cs.hoisted[hi]
+        append(mut &hoisted, HoistedFn{ sym: if ch.symIdx >= 0 { symRemap[ch.symIdx] } else { js_val.NO_SYM }, fnId: u32(baseFnId + ch.relFnId) })
+    }
+    return Some(CompileOutput{entryFnId: u32(baseFnId + cs.entryRelFnId), hoistedFns: hoisted})
+}
+
+fn tryInstantiateActiveCache(
+    kh: u64, src: &str, mode: byte, extraTag: &str, lazySrcIdx: int,
+    h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena, outFns: mut &[]js_bc.FunctionHeader
+): Option[CompileOutput] {
+    var box = js_bc.takeActiveScriptCache(); if len(box) == 0 { return None }
+    let idx = box[0].findIdx(kh, src, mode, extraTag)
+    if idx < 0 { js_bc.putActiveScriptCache(box); return None }
+    let res = instantiateCompiledScript(&box[0].entries[idx], lazySrcIdx, h, icArena, outFns)
+    if res.isSome() { box[0].hits += 1 }
+    js_bc.putActiveScriptCache(box); return res
+}
+
+fn storeActiveCache(
+    kh: u64, src: &str, mode: byte, extraTag: &str, baseFnId: int, co: &CompileOutput,
+    h: mut &js_cage.Heap, icArena: &js_bc.IcArena, outFns: &[js_bc.FunctionHeader]
+) {
+    var box = js_bc.takeActiveScriptCache(); if len(box) == 0 { return }
+    box[0].misses += 1
+    if box[0].findIdx(kh, src, mode, extraTag) < 0 {
+        match captureCompiledScript(kh, src, mode, extraTag, baseFnId, co, h, icArena, outFns) { Some(cs) { box[0].insert(cs) } None {} }
+    }
+    js_bc.putActiveScriptCache(box)
+}
+
+fn instantiateLazyFromScript(
+    cs: &js_bc.CompiledScript, targetFnId: int, h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena, outFns: mut &[]js_bc.FunctionHeader
+): bool {
+    if len(cs.fns) == 0 { return false }
+    let oldLen = len(outFns); var symRemap: []u32 = withCapacity(len(cs.symNames))
+    for si in 0..len(cs.symNames) { append(mut &symRemap, h.internSym(&cs.symNames[si])) }
+    var built: []js_bc.FunctionHeader = withCapacity(len(cs.fns))
+    for i in 0..len(cs.fns) {
+        let fid = if i == 0 { u32(targetFnId) } else { u32(oldLen + (i - 1)) }
+        match csInstantiateOneFn(&cs.fns[i], fid, oldLen, targetFnId, -1, &symRemap, h, icArena) { Some(fh) { append(mut &built, fh) } None { return false } }
+    }
+    var fh0 = replace(mut &built[0], js_bc.makeFunctionHeader(u32(0), "", js_val.NO_SYM, u16(0), u16(0), u16(0)))
+    let prev = &outFns[targetFnId]
+    fh0.protoObjOff = prev.protoObjOff; fh0.ctorSchemaId = prev.ctorSchemaId
+    fh0.srcUrl = prev.srcUrl.clone(); fh0.srcLine = prev.srcLine; fh0.srcCol = prev.srcCol
+    fh0.directCallPatchOffs = prev.directCallPatchOffs.clone(); fh0.directCallColdAddrs = prev.directCallColdAddrs.clone()
+    fh0.directRegCallPatchOffs = prev.directRegCallPatchOffs.clone(); fh0.directRegCallColdAddrs = prev.directRegCallColdAddrs.clone()
+    fh0.isLazy = false; outFns[targetFnId] = fh0
+    for i in 1..len(built) { append(mut &outFns, replace(mut &built[i], js_bc.makeFunctionHeader(u32(0), "", js_val.NO_SYM, u16(0), u16(0), u16(0)))) }
+    return true
+}
+
+fn tryInstantiateActiveLazyCache(
+    kh: u64, sliceSrc: &str, extraTag: &str, targetFnId: int,
+    h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena, outFns: mut &[]js_bc.FunctionHeader
+): bool {
+    var box = js_bc.takeActiveScriptCache(); if len(box) == 0 { return false }
+    let idx = box[0].findIdx(kh, sliceSrc, js_bc.CS_MODE_LAZY_FN, extraTag)
+    if idx < 0 { js_bc.putActiveScriptCache(box); return false }
+    let ok = instantiateLazyFromScript(&box[0].entries[idx], targetFnId, h, icArena, outFns)
+    if ok { box[0].hits += 1 }
+    js_bc.putActiveScriptCache(box); return ok
+}
+
+fn storeActiveLazyCache(
+    kh: u64, sliceSrc: &str, extraTag: &str, targetFnId: int, oldLen: int,
+    h: mut &js_cage.Heap, icArena: &js_bc.IcArena, outFns: &[js_bc.FunctionHeader]
+) {
+    var box = js_bc.takeActiveScriptCache(); if len(box) == 0 { return }
+    box[0].misses += 1
+    if box[0].findIdx(kh, sliceSrc, js_bc.CS_MODE_LAZY_FN, extraTag) < 0 {
+        var symMap: FastMap[u32, int] = newFastMap(); var symNames: []str = withCapacity(16)
+        var fns: []js_bc.CompiledFnTemplate = withCapacity(1 + (len(outFns) - oldLen)); var ok = true
+        match csCaptureOneFn(&outFns[targetFnId], oldLen, targetFnId, h, icArena, mut &symMap, mut &symNames) { Some(ft) { append(mut &fns, ft) } None { ok = false } }
+        if ok {
+            for fi in oldLen..len(outFns) {
+                match csCaptureOneFn(&outFns[fi], oldLen, targetFnId, h, icArena, mut &symMap, mut &symNames) { Some(ft) { append(mut &fns, ft) } None { ok = false; break } }
+            }
+        }
+        if ok {
+            box[0].insert(js_bc.CompiledScript{
+                keyHash: kh, mode: js_bc.CS_MODE_LAZY_FN, srcText: sliceSrc.clone(), extraTag: extraTag.clone(),
+                symNames: symNames, fns: fns, entryRelFnId: 0, hoisted: [], hasLazyFns: false
+            })
+        }
+    }
+    js_bc.putActiveScriptCache(box)
+}
+
+pub fn compileScriptCached(
+    cache: mut &js_bc.ScriptCache, src: &str, h: mut &js_cage.Heap,
+    icArena: mut &js_bc.IcArena, outFns: mut &[]js_bc.FunctionHeader
+): Result[CompileOutput, str] {
+    let kh = js_bc.hashScriptKey(src, js_bc.CS_MODE_SCRIPT_EAGER, "")
+    let idx = cache.findIdx(kh, src, js_bc.CS_MODE_SCRIPT_EAGER, "")
+    if idx >= 0 {
+        match instantiateCompiledScript(&cache.entries[idx], -1, h, icArena, outFns) { Some(co) { cache.hits += 1; return Ok(co) } None {} }
+    }
+    let baseFnId = len(outFns); let res = compileScriptRaw(src, h, icArena, outFns)
+    match &res {
+        Ok(co) { cache.misses += 1; match captureCompiledScript(kh, src, js_bc.CS_MODE_SCRIPT_EAGER, "", baseFnId, co, h, icArena, outFns) { Some(cs) { cache.insert(cs) } None {} } }
+        Err(_) {}
+    }
+    return res
 }

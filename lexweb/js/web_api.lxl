@@ -30,6 +30,7 @@ import "../net/security"
 import "../net/storage"
 import "../net/whatwg_url"
 import "../net/ws"
+import "../../lexjs/js_bc"
 import "./js_bridge"
 import "./web_canvas"
 import "./web_crypto"
@@ -522,6 +523,8 @@ type WebEnv = record {
     expandoPropBloom2: u64
     callbackSlots: []js_bridge.JsVal
     domPropKinds: []u16
+    elemProtoMissBits: []u64
+    elemProtoMissSig: u64
     symCookie: js_bridge.PropId
     symPrototype: js_bridge.PropId
     symNodeType: js_bridge.PropId
@@ -2607,6 +2610,50 @@ fn makeAttrObj(vm: mut &js_bridge.Vm, nameStr: &str, valStr: &str, ownerVal: js_
     return js_bridge.valObj(ao)
 }
 
+fn domElemProtoSig(vm: &js_bridge.Vm, env: &WebEnv): u64 {
+    var s = u64(vm.h.protoEpoch) +% u64(1)
+    let ep = env.elemProtoIdx
+    if ep != js_bridge.NO_IDX {
+        s = (s *% u64(1099511628211)) ^ u64(vm.h.cellShape(ep)) ^ (u64(vm.h.cellAuxOff(ep)) << 16) ^ vm.h.readInlineProp(ep, 0) ^ vm.h.readInlineProp(ep, 2)
+    }
+    let np = env.nodeProtoIdx
+    if np != js_bridge.NO_IDX {
+        s = (s *% u64(1099511628211)) ^ u64(vm.h.cellShape(np)) ^ (u64(vm.h.cellAuxOff(np)) << 16) ^ vm.h.readInlineProp(np, 0) ^ vm.h.readInlineProp(np, 2)
+    }
+    let tp = env.eventTargetProtoIdx
+    if tp != js_bridge.NO_IDX {
+        s = (s *% u64(1099511628211)) ^ u64(vm.h.cellShape(tp)) ^ (u64(vm.h.cellAuxOff(tp)) << 16) ^ vm.h.readInlineProp(tp, 0) ^ vm.h.readInlineProp(tp, 2)
+    }
+    let op = vm.h.objectProtoOff
+    if op != u32(0) {
+        s = (s *% u64(1099511628211)) ^ u64(vm.h.cellShape(op)) ^ vm.h.readInlineProp(op, 0) ^ vm.h.readInlineProp(op, 2)
+    }
+    return s
+}
+
+fn checkElemProtoMiss(vm: &js_bridge.Vm, env: mut &WebEnv, propId: js_bridge.PropId): bool {
+    let sig = domElemProtoSig(vm, env)
+    if sig != env.elemProtoMissSig {
+        for i in 0..len(env.elemProtoMissBits) { env.elemProtoMissBits[i] = u64(0) }
+        env.elemProtoMissSig = sig
+        return false
+    }
+    let wi = int(propId) >> 6
+    if wi >= len(env.elemProtoMissBits) { return false }
+    return (env.elemProtoMissBits[wi] & (u64(1) << (int(propId) & 63))) != u64(0)
+}
+
+fn markElemProtoMiss(vm: &js_bridge.Vm, env: mut &WebEnv, propId: js_bridge.PropId) {
+    let sig = domElemProtoSig(vm, env)
+    if sig != env.elemProtoMissSig {
+        for i in 0..len(env.elemProtoMissBits) { env.elemProtoMissBits[i] = u64(0) }
+        env.elemProtoMissSig = sig
+    }
+    let wi = int(propId) >> 6
+    while len(env.elemProtoMissBits) <= wi { append(mut &env.elemProtoMissBits, u64(0)) }
+    env.elemProtoMissBits[wi] |= u64(1) << (int(propId) & 63)
+}
+
 fn domNodePropGet(vm: mut &js_bridge.Vm, env: mut &WebEnv, nodeId: u32, propId: js_bridge.PropId, raw: u16): Result[js_bridge.JsVal, js_bridge.JsVal] {
     if nodeId == dom.NONE_NODE || int(nodeId) >= len(env.arena.nodes) { return Ok(js_bridge.JS_UNDEF) }
     let kind = env.arena.nodes[int(nodeId)].tagOrKind
@@ -2614,6 +2661,13 @@ fn domNodePropGet(vm: mut &js_bridge.Vm, env: mut &WebEnv, nodeId: u32, propId: 
     let isElem = kind >= dom.TAG_FIRST
     let isShadow = kind == dom.KIND_SHADOW_ROOT
     let isFrag = kind == dom.KIND_DOC_FRAGMENT || (env.arena.nodeExtFlags[int(nodeId)] & dom.EXT_FLAG_IS_FRAG) != byte(0)
+    // Ultra-fast negative cache for unknown expando/framework properties (jQuery, React fiber, Vue, Preact) on Elements!
+    if raw == u16(0) && isElem && !isFrag && kind != dom.TAG_A && kind != dom.TAG_AREA &&
+       (len(env.ce) == 0 || (env.arena.nodeExtFlags[int(nodeId)] & dom.EXT_FLAG_IS_CUSTOM_ELEMENT) == byte(0)) {
+        if env.elemProtoIdx != js_bridge.NO_IDX && checkElemProtoMiss(vm, env, propId) {
+            return Ok(js_bridge.JS_UNDEF)
+        }
+    }
     let dp = raw & DP_ID_MASK
     // Fast-path: known DOM method valid for this node interface -> return JS_HOLE so js_vm routes to domMethodHook (O(1), 0 allocs).
     // If JS monkey-patched EventTarget.prototype.{addEventListener,removeEventListener,dispatchEvent} (e.g., Zone.js), honor the patched method!
@@ -3151,6 +3205,9 @@ fn domNodePropGet(vm: mut &js_bridge.Vm, env: mut &WebEnv, nodeId: u32, propId: 
     if ifaceProto != js_bridge.NO_IDX {
         let pv = js_bridge.getProp(vm, ifaceProto, propId)
         if pv != js_bridge.JS_UNDEF { return Ok(pv) }
+        if raw == u16(0) && isElem && !isFrag && kind != dom.TAG_A && kind != dom.TAG_AREA && ifaceProto == env.elemProtoIdx {
+            markElemProtoMiss(vm, env, propId)
+        }
     }
     return Ok(js_bridge.JS_UNDEF)
 }
@@ -4147,18 +4204,25 @@ fn domNodeMethodCallInner(vm: mut &js_bridge.Vm, env: mut &WebEnv, nodeId: u32, 
                 let aid = env.arena.resolveAttrIdForNode(nodeId, &aname)
                 let oldOpt = env.arena.getAttr(nodeId, aid)
                 let oldSl = match oldOpt { Some(v) { v } None { dom.emptySlice() } }
-                let oldStr = if oldOpt.isSome() { env.arena.sliceToStr(oldSl) } else { "" }
-                env.arena.setAttrStr(nodeId, &aname, &aval)
+                let isCe = len(env.ce) > 0 && (env.arena.nodeExtFlags[int(nodeId)] & dom.EXT_FLAG_IS_CUSTOM_ELEMENT) != byte(0)
+                let isSlotAttr = aname == "slot"
+                let oldStr = if oldOpt.isSome() && (isCe || isSlotAttr) { env.arena.sliceToStr(oldSl) } else { "" }
+                let unchanged = oldOpt.isSome() && env.arena.sliceEqStr(oldSl, &aval)
+                if !unchanged {
+                    env.arena.setAttrStr(nodeId, &aname, &aval)
+                    if aid == dom.ATTR_ID || aid == dom.ATTR_CLASS { env.arena.propagateBloom(nodeId) }
+                }
                 if len(aname) > 2 && env.domExpandos.size() > 0 {
-                    let loA = strings.toLowerAscii(&aname)
-                    if strings.startsWith(&loA, "on") {
+                    let b0 = strByte(&aname, 0)
+                    let b1 = strByte(&aname, 1)
+                    if (b0 == byte('o') || b0 == byte('O')) && (b1 == byte('n') || b1 == byte('N')) {
+                        let loA = strings.toLowerAscii(&aname)
                         let onPid = js_bridge.internProp(vm, &loA)
                         let ek = (u64(nodeId) << 32) | u64(onPid)
                         let _rem = env.domExpandos.remove(&ek)
                     }
                 }
-                if aid == dom.ATTR_ID || aid == dom.ATTR_CLASS { env.arena.propagateBloom(nodeId) }
-                if aname == "slot" {
+                if isSlotAttr && !unchanged {
                     let par = env.arena.nodes[int(nodeId)].parent
                     if par != dom.NONE_NODE {
                         let sr = env.arena.getShadowRoot(par)
@@ -4171,7 +4235,7 @@ fn domNodeMethodCallInner(vm: mut &js_bridge.Vm, env: mut &WebEnv, nodeId: u32, 
                     }
                 }
                 recordAttrMut(env, nodeId, aid, oldSl)
-                enqueueCeAttr(env, nodeId, &aname, &oldStr, &aval, oldOpt.isSome(), true)
+                if isCe { enqueueCeAttr(env, nodeId, &aname, &oldStr, &aval, oldOpt.isSome(), true) }
                 return Ok(js_bridge.JS_UNDEF)
             }
             if dp == DP_M_REM_ATTR || dp == DP_M_REM_ATTR_NS {
@@ -10085,6 +10149,8 @@ fn newWebRuntimeCore(net: net_client.NetClient, pageUrl: &str): WebRuntime {
         expandoPropBloom: u64(0),
         expandoPropBloom2: u64(0),
         domPropKinds: domPropKinds,
+        elemProtoMissBits: withCapacity(16),
+        elemProtoMissSig: u64(0),
         symCookie: symCookie,
         symPrototype: symPrototype,
         symNodeType: symNodeType,
@@ -11445,3 +11511,9 @@ pub fn (rt: mut &WebRuntime) trimForBackground(): js_bridge.GcStats {
     leaveEnv(rt)
     return st
 }
+
+// Persistent CompiledScript bytecode cache controls (for warm tabs / same-origin reloads)
+pub fn enableScriptCache() { js_bc.enableActiveScriptCache() }
+pub fn clearScriptCache() { js_bc.clearActiveScriptCache() }
+pub fn scriptCacheHits(): int { return js_bc.activeScriptCacheHits() }
+pub fn scriptCacheMisses(): int { return js_bc.activeScriptCacheMisses() }
