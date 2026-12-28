@@ -1,7 +1,7 @@
 # LexPlex: encrypting control traffic
 
-Steps 1 and 2 of section 9 are built (2's `user/lexplex_record.lxl` is used by nothing yet);
-the rest is design. Section 1 is the state read from the code
+Steps 1 to 3 of section 9 are built (3: client sessions, `user/lexplex_session.lxl`); the
+rest is design. Section 1 is the state read from the code
 on 2026-12-28, before step 1 (branch `feat/lexnet`, 8a433949). "Sealed" means LexMesh ([LEXNET_MESH.md](LEXNET_MESH.md)); it protects data
 between nodes, when `mesh/<node>` is `1` at both ends.
 
@@ -96,6 +96,15 @@ the certificate against `cluster_pub`, which it must have pinned (`~/.lex/cluste
 signs each request, and the signed payload includes the transcript hash, so the request
 is good on this session only. Node identity keys and certificates are not rotated here.
 
+As built, `lexctl` takes the pin from the first of: `--cluster-pub FILE` or
+`$LEX_CLUSTER_PUB`; `cluster.pub` beside the signing key; `~/.lex/cluster.pub`;
+`cluster_pub` in a node's own `lexplex.conf`; and, for an operator only, the public half of
+the operator's key, which is the cluster root when `admin keygen` made the cluster.
+`lexplex ctl` takes `--cluster-pub`, its conf, then the operator's key. None of these comes
+from the node that is being checked. `admin keygen` writes `cluster.pub`, and `admin keygen
+--team` writes it beside the team key, from `--cluster-pub`, the cluster's keys in the same
+directory, or `~/.lex/cluster.pub`.
+
 ## 5. Framing
 
 **API, node to node** (port 9442 as before; the first 4 bytes tell it from HTTP):
@@ -113,7 +122,10 @@ extra round trip. Signatures stay.
 
 **API, client.** After the handshake, the same records on the connection, one counter per
 direction, several requests per session. An unauthenticated hello costs the node a KEM
-operation and a signature, so at most 4 handshakes run at once.
+operation and a signature. A node does one at a time: the computation never parks its task,
+so no counter is needed (at most 4 at once was proposed). The hello is read before it, so a
+client that sends half a hello holds nobody up. The node drops a session that is idle for
+10 s, or that sends anything that is not its next request.
 
 **Gossip**, `WLM3`, about 100 bytes: magic, sender, epoch, boot salt, incarnation (start
 time), counter | sealed: today's fields and the send time | tag. A receiver takes a higher
@@ -129,7 +141,8 @@ Left open: a receiver that has itself just restarted can be fed a recording unde
    `WLM3`. From level 1 peers send to it **sealed only**; from level 2 they ignore its
    `WLM2`. There is no fallback: blocking 9444 cannot get a request sent in clear.
 3. Upgrade the clients; give team users `cluster.pub`. An old cluster is reached with an
-   explicit `--clear`; without it, `lexctl` never sends in clear.
+   explicit `--clear`; without it, `lexctl` never sends in clear. Upgrade every node before
+   the clients: while one node is old, a new client needs `--clear`.
 4. `lexctl admin control require` (operator only, over a sealed session). Refused unless
    every member is at level 2. Commits `control_required=1`.
 
@@ -154,11 +167,19 @@ committed flag from its store before it opens 9442. A new or wiped node needs
 - CPU: AES-256-GCM, 0.12 us for 60 B and 0.33 us for 1,396 B (QEMU, virtual-only), so
   about 0.5 ms for a 2 MiB deploy body. Gossip is 100 packets/s per node: negligible.
 - Latency: none added between nodes beyond sealing. A client session costs one round trip,
-  one KEM and one hybrid signature and check: not measured yet, step 3 measures it.
+  one KEM and one hybrid signature and check: 1.4 to 1.5 ms of CPU for both ends on one
+  machine (hosted, native); on the 3-node KVM cluster a `/status` on a new session took
+  3.3 to 4.0 ms against 1.2 to 1.9 ms in clear (virtual-only). `lexctl` uses a session again
+  for requests that follow within 5 s.
 - Memory: gate 47 allows 17,000 KiB, `lexplex` was 16.4 MiB with the mesh, and the heap
   grows in 2 MiB chunks. Expected (unmeasured): under 100 KiB resident for keys, windows
   and code, plus two 16 KiB buffers per open connection. Records exist so that no second
   2 MiB buffer is ever needed. Every step runs gate 47.
+- Measured with step 3: gate 47, which sends in clear, 16,916 KiB (16,908 before). A node
+  holds about 2.2 MiB more once it has had 12 connections open at once, in clear, before
+  step 3 as after it; sessions add some 0.3 MiB at most to that. Gate 47 does not load a
+  node that way. (The node signs with its key under the lock: a clone of an `ML-DSA-87` key
+  is 80 KiB, which each open session would have held.)
 
 ## 9. Steps (lines include tests; rough)
 

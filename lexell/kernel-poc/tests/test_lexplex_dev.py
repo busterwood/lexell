@@ -8,6 +8,7 @@ import json
 import os
 import random
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -18,6 +19,8 @@ import urllib.error
 import urllib.request
 
 DEV = Path(__file__).resolve().parent.parent / "scripts" / "lexplex-dev"
+
+import test_kvm_e2e as e2e  # noqa: E402
 
 
 def free_ports(n: int) -> int:
@@ -222,14 +225,18 @@ def drain(d: Path, dev, port: int) -> None:
     shown("false", "undrained")
 
 
+def node_ways(d: Path) -> list:
+    with socket.socket(socket.AF_UNIX) as s:
+        s.connect(str(d / "control.sock"))
+        s.sendall(b'{"cmd": "info"}')
+        return json.loads(b"".join(iter(lambda: s.recv(65536), b"")))["nodes"]
+
+
 def uploads(d: Path) -> None:
     """An upload is signed request by request: the cluster takes it, and no token crosses.
     What lexctl sends is recorded on the way and sent again: an image chunk is taken again,
     as it changes nothing, and any other request is refused."""
-    with socket.socket(socket.AF_UNIX) as s:
-        s.connect(str(d / "control.sock"))
-        s.sendall(b'{"cmd": "info"}')
-        nodes = json.loads(b"".join(iter(lambda: s.recv(65536), b"")))["nodes"]
+    nodes = node_ways(d)
     seen: list[tuple[int, bytes, bytes]] = []          # node's port, request, answer
 
     def whole(sock: socket.socket) -> bytes:
@@ -270,7 +277,7 @@ def uploads(d: Path) -> None:
     data.write_bytes(os.urandom(200_000))              # no zone list: applying it fails
     env = dict(os.environ, LEX_SERVER=f"{nodes[0]['ip']}:9442", LEX_NODE_MAP=",".join(ways),
                LEX_OPERATOR_KEY=str(d / "keys" / "operator_root.key"))
-    r = subprocess.run([str(d / "bin" / "lexctl"), "admin", "zones", "apply", str(data)],
+    r = subprocess.run([str(d / "bin" / "lexctl"), "--clear", "admin", "zones", "apply", str(data)],
                        env=env, capture_output=True, text=True, errors="replace", timeout=120)
     data.unlink()
     for ln in listeners:
@@ -288,6 +295,40 @@ def uploads(d: Path) -> None:
     answer = send(api, request)
     if b"REPLAY_NONCE" not in answer:
         raise RuntimeError(f"a request sent again was answered: {answer[:300]!r}")
+
+
+def sessions(d: Path, port: int) -> None:
+    """Encrypted sessions: an upload on one, a wrong cluster key, and requests moved about."""
+    data = d / "upload.bin"
+    data.write_bytes(os.urandom(200_000))
+    ways = ",".join(f"{n['id']}={n['ip']}=127.0.0.1:{n['api']}" for n in node_ways(d))
+    env = dict(os.environ, LEX_SERVER=f"127.0.0.1:{port}", LEX_NODE_MAP=ways,
+               LEX_OPERATOR_KEY=str(d / "keys" / "operator_root.key"))
+
+    def lexctl(*args: str) -> tuple[int, str]:
+        r = subprocess.run([str(d / "bin" / "lexctl"), *args], env=env, capture_output=True, text=True,
+                           errors="replace", timeout=120)
+        return r.returncode, r.stdout + r.stderr
+    code, out = lexctl("admin", "zones", "apply", str(data))   # not a zone list: it is uploaded, then refused
+    data.unlink()
+    if code == 0 or "uploading the list failed" in out or "lexctl admin zones:" in out:
+        raise RuntimeError(f"an upload on a session: {out}")
+    other = d / "other"
+    lexctl("admin", "keygen", "--team", "other", "--out", str(other))
+    code, out = lexctl("--cluster-pub", str(other / "other.pub"), "admin", "nodes")
+    shutil.rmtree(other)
+    if code == 0 or "not a node of this cluster" not in out:
+        raise RuntimeError(f"a node under another cluster key: {out}")
+    test = d / "session_test"
+    kpoc = DEV.parent.parent
+    subprocess.run([str(e2e.LXLC), str(kpoc / "user" / "lexplex_session_test.lxl"), "-L", str(kpoc.parent / "lib"),
+                    "-O", "-o", str(test)], check=True, capture_output=True, timeout=300)
+    r = subprocess.run([str(test), "node", f"127.0.0.1:{port}", str(d / "keys" / "operator_root.key")],
+                       capture_output=True, text=True, timeout=120)
+    test.unlink()
+    if r.returncode != 0:
+        raise RuntimeError(f"sessions against a node: {r.stdout}{r.stderr}")
+    print(r.stdout.strip())
 
 
 def main() -> int:
@@ -329,6 +370,7 @@ def main() -> int:
             allow_from(Path(tmp), dev, port)
             drain(Path(tmp), dev, port)
             uploads(Path(tmp))
+            sessions(Path(tmp), port)
             dev("kill", "0")
             end = time.monotonic() + 3
             n = 0

@@ -37,6 +37,8 @@ urgent_pct: 25                 # Optional: how far its urgent work may go ahead 
 ```bash
 # Generate a post-quantum team keypair (HYBRID_DSA87 default, or --profile cnsa2-strict)
 lexctl admin keygen --team payments --out ./keys
+# Give the team payments.key and cluster.pub (beside it, or in ~/.lex/): lexctl sends
+# nothing to a node that it cannot check against it.
 
 # Sign and commit the TeamGrant into Raft in one command
 lexctl admin grant issue -f payments-grant.yaml

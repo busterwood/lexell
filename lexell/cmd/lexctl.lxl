@@ -17,9 +17,11 @@ import "os"
 import "strings"
 import "time"
 import "task"
+import "collections"
 import "zlib"
 import "crypto_hash" as ch
 import "crypto_hybrid" as hyb
+import "../kernel-poc/user/lexplex_session" as sess
 
 const CHUNK_SIZE = 65536
 const DEFAULT_PORT = 9442
@@ -205,6 +207,53 @@ type ClientCfg = record {
     team: str
     keyPath: str
     profile: hyb.CryptoProfile
+    link: task.Shared[Link]
+}
+
+// How requests travel: on an encrypted session with a node checked against the pinned
+// cluster key, or in clear when --clear says so.
+type Link = record {
+    clear: bool
+    pinFile: str                // --cluster-pub or $LEX_CLUSTER_PUB
+    addr: str                   // of the session held
+    usedMs: int
+    held: []sess.Session        // at most one, used again while it is fresh
+}
+
+const SESSION_REUSE_MS: int = 5000      // the node drops one that is idle for twice this
+
+fn readPin(path: &str): Result[[]byte, str] {
+    let txt = match io.read(path) {
+        Ok(t) { t }
+        Err(e) { return Err("read " + path + ": " + e.toStr()) }
+    }
+    return hyb.decodeBase64OrHex(&strings.trim(&txt))
+}
+
+// The cluster root that a node's certificate must be signed by: never one that the node
+// sends. An operator's own key is that root in a cluster made by `admin keygen`.
+fn pinnedRoot(cfg: &ClientCfg, pinFile: &str, isAdmin: bool, key: &hyb.HybridSigningKey): Result[[]byte, str] {
+    if len(pinFile) > 0 { return readPin(pinFile) }
+    let keyPath = resolveKeyPath(&cfg.keyPath, &cfg.team, isAdmin)
+    let beside = fs.dirName(&keyPath) + "/cluster.pub"
+    if fs.exists(&beside) { return readPin(&beside) }
+    let home = expandHome("~/.lex/cluster.pub")
+    if fs.exists(&home) { return readPin(&home) }
+    // On a node's console the node's own conf names it.
+    for conf in ["/mnt/etc/lexplex.conf", "/etc/lexplex.conf"] {
+        match io.read(conf) {
+            Ok(txt) {
+                for rawLine in io.splitLines(&txt) {
+                    let line = strings.trim(&rawLine)
+                    if strings.startsWith(&line, "cluster_pub=") { return hyb.decodeBase64OrHex(&line[12..len(line)].toStr()) }
+                }
+            }
+            Err(_) {}
+        }
+    }
+    if isAdmin { return Ok(key.pkBytes()) }
+    return Err("no pinned cluster key, so nothing was sent: copy cluster.pub from your operator to ~/.lex/cluster.pub " +
+               "(or give --cluster-pub FILE); a cluster from before encrypted sessions needs --clear")
 }
 
 type HttpResp = record {
@@ -363,14 +412,19 @@ fn sendRawHttp(addr: &str, hdr: &str, body: &[byte], timeoutMs: int): Result[Htt
         }
     }
     if hdrEnd < 0 { return Err("malformed HTTP response from " + addr) }
+    return Ok(httpResp(&raw, hdrEnd, clen))
+}
+
+fn httpResp(raw: &[byte], hdrEnd: int, clen: int): HttpResp {
     let headStr = strFromBytes(&raw[0..hdrEnd])
     let st = parseHttpStatus(&headStr)
     let endIdx = if clen >= 0 && hdrEnd + clen <= len(raw) { hdrEnd + clen } else { len(raw) }
     let bStr = strFromBytes(&raw[hdrEnd..endIdx])
-    return Ok(HttpResp{status: st, body: bStr})
+    return HttpResp{status: st, body: bStr}
 }
 
 fn signedCallBytes(
+    cfg: &ClientCfg,
     addr: &str,
     method: &str,
     path: &str,
@@ -383,7 +437,27 @@ fn signedCallBytes(
 ): Result[HttpResp, str] {
     let tsStr = time.unixMillis().toStr()
     let nonce = makeNonce()
-    let pay = canonicalSignPayload(method, path, &tsStr, &nonce, body)
+    var clear = false
+    var pinFile = ""
+    var held: []sess.Session = []
+    cfg.link.with(fn(l: mut &Link) {
+        clear = l.clear
+        pinFile = l.pinFile.clone()
+        if len(l.held) > 0 {
+            let s = collections.removeAt(mut &l.held, 0)
+            if l.addr == addr && time.monotonicNs() / 1000000 - l.usedMs < SESSION_REUSE_MS { append(mut &held, s) }
+        }
+    })
+    var bind = ""
+    if !clear {
+        if len(held) == 0 {
+            let pin = try pinnedRoot(cfg, &pinFile, role == "operator", key)
+            append(mut &held, try sess.connect(&reachableAddr(addr), cfg.profile, &pin, timeoutMs))
+        }
+        bind = held[0].bind.clone()
+    }
+    var pay = canonicalSignPayload(method, path, &tsStr, &nonce, body)
+    if len(bind) > 0 { pay += "\n" + bind }
     let sigBytes = try key.sign(pay.bytes(), hyb.CTX_API)
     var hdr = method + " " + path + " HTTP/1.1\r\n" +
               "Host: " + addr + "\r\n" +
@@ -398,7 +472,21 @@ fn signedCallBytes(
         hdr += "Content-Type: " + contentType + "\r\nContent-Length: " + len(body).toStr() + "\r\n"
     }
     hdr += "Connection: close\r\n\r\n"
-    return sendRawHttp(addr, &hdr, body, timeoutMs)
+    if clear { return sendRawHttp(addr, &hdr, body, timeoutMs) }
+
+    var request: []byte = withCapacity(len(hdr) + len(body))
+    for b in hdr.bytes() { append(mut &request, b) }
+    for b in body { append(mut &request, b) }
+    let raw = try held[0].call(&request, timeoutMs)
+    cfg.link.with(fn(l: mut &Link) {
+        l.addr = addr.clone()
+        l.usedMs = time.monotonicNs() / 1000000
+        append(mut &l.held, collections.removeAt(mut &held, 0))
+    })
+    let text = strFromBytes(&raw)
+    let pos = strings.indexOf(&text, "\r\n\r\n", 0)
+    if pos < 0 { return Err("malformed HTTP response from " + addr) }
+    return Ok(httpResp(&raw, pos + 4, -1))
 }
 
 type StatusLeaderResp = record {
@@ -436,13 +524,14 @@ type ClusterNodeInfo = record {
 }
 
 fn findLeaderAddr(
+    cfg: &ClientCfg,
     startAddr: &str,
     role: &str,
     teamName: &str,
     key: &hyb.HybridSigningKey
 ): str {
     var knownLid = -1
-    let stR = signedCallBytes(startAddr, "GET", "/status", "".bytes(), role, teamName, key, "application/json", 2000)
+    let stR = signedCallBytes(cfg, startAddr, "GET", "/status", "".bytes(), role, teamName, key, "application/json", 2000)
     match stR {
         Ok(st) {
             if st.status == 200 {
@@ -460,7 +549,7 @@ fn findLeaderAddr(
     }
 
     if knownLid >= 0 && role == "operator" {
-        match signedCallBytes(startAddr, "GET", "/nodes", "".bytes(), role, teamName, key, "application/json", 2000) {
+        match signedCallBytes(cfg, startAddr, "GET", "/nodes", "".bytes(), role, teamName, key, "application/json", 2000) {
             Ok(nr) {
                 if nr.status == 200 {
                     match json.decode[ClusterNodesResp](&nr.body) {
@@ -514,7 +603,7 @@ fn findLeaderAddr(
                 for pip in &peerAddrs {
                     let cand = pip + ":" + httpPort.toStr()
                     if cand == startAddr { continue }
-                    match signedCallBytes(&cand, "GET", "/status", "".bytes(), role, teamName, key, "application/json", 1500) {
+                    match signedCallBytes(cfg, &cand, "GET", "/status", "".bytes(), role, teamName, key, "application/json", 1500) {
                         Ok(pst) {
                             if pst.status == 200 {
                                 match json.parse(&pst.body) {
@@ -560,14 +649,14 @@ fn callApi(
     if !isAdmin && len(tName) == 0 {
         return Err("missing --team or $LEX_TEAM")
     }
-    var res = try signedCallBytes(&cfg.server, method, path, body, role, &tName, &key, "application/json", timeoutMs)
+    var res = try signedCallBytes(cfg, &cfg.server, method, path, body, role, &tName, &key, "application/json", timeoutMs)
     // An election takes a few hundred milliseconds, and until it ends no node knows the
     // leader.
     for i in 0..30 {
         if !nothingDone(&res) { break }
         if i > 0 { let _sl = task.sleep(100) }
-        let ldr = findLeaderAddr(&cfg.server, role, &tName, &key)
-        res = try signedCallBytes(&ldr, method, path, body, role, &tName, &key, "application/json", timeoutMs)
+        let ldr = findLeaderAddr(cfg, &cfg.server, role, &tName, &key)
+        res = try signedCallBytes(cfg, &ldr, method, path, body, role, &tName, &key, "application/json", timeoutMs)
     }
     return Ok(res)
 }
@@ -840,6 +929,7 @@ type UploadResult = record {
 }
 
 fn uploadCasSha384(
+    cfg: &ClientCfg,
     addr: &str,
     role: &str,
     teamName: &str,
@@ -862,7 +952,7 @@ fn uploadCasSha384(
             reqJs += "\"" + pack.uniqueHashes[i] + "\""
         }
         reqJs += "]}"
-        let mr = try signedCallBytes(addr, "POST", "/cas/missing", reqJs.bytes(), role, teamName, key, "application/json", 10000)
+        let mr = try signedCallBytes(cfg, addr, "POST", "/cas/missing", reqJs.bytes(), role, teamName, key, "application/json", 10000)
         if mr.status != 200 {
             return Err("POST /cas/missing HTTP " + mr.status.toStr() + ": " + mr.body)
         }
@@ -887,7 +977,7 @@ fn uploadCasSha384(
             None { return Err("internal error: missing chunk ref " + mh) }
         }
         let chunkBytes = try readChunkAt(&cr)
-        let ur = try signedCallBytes(addr, "POST", &("/cas/chunk/" + mh), &chunkBytes, role, teamName, key, "application/octet-stream", 15000)
+        let ur = try signedCallBytes(cfg, addr, "POST", &("/cas/chunk/" + mh), &chunkBytes, role, teamName, key, "application/octet-stream", 15000)
         if ur.status != 200 {
             return Err("POST /cas/chunk/" + mh + " HTTP " + ur.status.toStr() + ": " + ur.body)
         }
@@ -897,7 +987,7 @@ fn uploadCasSha384(
     let effEntry = if len(entryHint) > 0 { entryHint.clone() } else { "/bin/app" }
     let manJson = formatManifestJson(&pack, &effEntry)
     let manHash = sha384Hex(manJson.bytes())
-    let mResp = try signedCallBytes(addr, "POST", &("/cas/manifest/" + manHash), manJson.bytes(), role, teamName, key, "application/json", 15000)
+    let mResp = try signedCallBytes(cfg, addr, "POST", &("/cas/manifest/" + manHash), manJson.bytes(), role, teamName, key, "application/json", 15000)
     if mResp.status != 200 {
         return Err("POST /cas/manifest HTTP " + mResp.status.toStr() + ": " + mResp.body)
     }
@@ -1425,7 +1515,8 @@ fn deployOneYamlService(
         server: cfg.server.clone(),
         team: if len(cfg.team) > 0 { cfg.team.clone() } else { yamlTeam.clone() },
         keyPath: cfg.keyPath.clone(),
-        profile: cfg.profile
+        profile: cfg.profile,
+        link: cfg.link.share()
     }
     if len(yamlTeam) > 0 && strings.indexOf(&svcName, "/", 0) < 0 && strings.indexOf(&svcName, ".lex", 0) < 0 {
         svcName = yamlTeam + "/" + svcName
@@ -1503,12 +1594,12 @@ fn deployOneYamlService(
     if !isAdmin && len(authTeam) == 0 {
         return Err("missing --team / $LEX_TEAM / team in lex.yaml")
     }
-    var leaderAddr = findLeaderAddr(&effCfg.server, role, &authTeam, &key)
+    var leaderAddr = findLeaderAddr(&effCfg, &effCfg.server, role, &authTeam, &key)
     var dResp = HttpResp{status: 0, body: ""}
     var up = UploadResult{manifestHash: "", totalBytes: 0, uploadedBytes: 0, dedupSavedBytes: 0, chunksTotal: 0, chunksUploaded: 0}
     var rolloutMs = 0
     for attempt in 0..3 {
-        up = try uploadCasSha384(&leaderAddr, role, &authTeam, &key, &srcPath, &entry)
+        up = try uploadCasSha384(&effCfg, &leaderAddr, role, &authTeam, &key, &srcPath, &entry)
         let col = strings.indexOf(&leaderAddr, ":", 0)
         let srcIp = if col > 0 { leaderAddr[0..col].toStr() } else { leaderAddr.clone() }
         let depReq = DeploySvcReq{
@@ -1543,18 +1634,18 @@ fn deployOneYamlService(
         // A leader older than these rules drops them from a deploy and says nothing.
         if m.get("allow_from").isSome() || egress.isSome() || m.get("ingress_from").isSome() {
             let none: []byte = []
-            let can = try signedCallBytes(&leaderAddr, "GET", "/rules", &none, role, &authTeam, &key, "application/json", 5000)
+            let can = try signedCallBytes(&effCfg, &leaderAddr, "GET", "/rules", &none, role, &authTeam, &key, "application/json", 5000)
             if can.status != 200 || strings.indexOf(&can.body, "\"enforces\":true", 0) < 0 {
                 return Err("the leader (" + leaderAddr + ") cannot enforce allow_from, egress and ingress_from (an older " +
                            "LexPlex or kernel): upgrade it first; " + svcName + " was not deployed")
             }
         }
         let t0 = time.monotonicNs()
-        dResp = try signedCallBytes(&leaderAddr, "POST", "/deploy", depBody.bytes(), role, &authTeam, &key, "application/json", 30000)
+        dResp = try signedCallBytes(&effCfg, &leaderAddr, "POST", "/deploy", depBody.bytes(), role, &authTeam, &key, "application/json", 30000)
         rolloutMs = (time.monotonicNs() - t0) / 1000000
         if nothingDone(&dResp) && attempt + 1 < 3 {
             let _sl = task.sleep(80)
-            leaderAddr = findLeaderAddr(&effCfg.server, role, &authTeam, &key)
+            leaderAddr = findLeaderAddr(&effCfg, &effCfg.server, role, &authTeam, &key)
             continue
         }
         break
@@ -2154,11 +2245,7 @@ fn parseIpv4(s: &str): Option[[]byte] {
 }
 
 fn makeNodeCert(rootKey: &hyb.HybridSigningKey, nodeId: int, nodePub: &[byte]): Result[[]byte, str] {
-    var m: []byte = []
-    let pfx = "LEXPLEX-NODE:" + nodeId.toStr() + ":"
-    for i in 0..len(pfx) { append(mut &m, pfx[i]) }
-    for b in nodePub { append(mut &m, b) }
-    return rootKey.sign(&m, hyb.CTX_NODECERT)
+    return rootKey.sign(&sess.certMsg(nodeId, nodePub), hyb.CTX_NODECERT)
 }
 
 fn cmdAdminKeygen(cfg: &ClientCfg, args: &[]str): int {
@@ -2215,6 +2302,21 @@ fn cmdAdminKeygen(cfg: &ClientCfg, args: &[]str): int {
         if io.write(&pubPath, &(toHex(&pubBytes) + "\n")).isErr() {
             eprintln("lexctl admin keygen: failed writing " + pubPath); return 1
         }
+        // The team also needs the cluster key that the nodes are checked against.
+        let pinPath = outDir + "/cluster.pub"
+        var pinFile = ""
+        cfg.link.with(fn(l: mut &Link) { pinFile = l.pinFile.clone() })
+        if len(pinFile) > 0 || !fs.exists(&pinPath) {
+            var root = ""
+            for from in [pinFile.clone(), outDir + "/operator_root.pub", expandHome("~/.lex/cluster.pub")] {
+                if len(root) == 0 && len(from) > 0 { root = io.read(&from).unwrapOr("") }
+            }
+            if len(root) == 0 {
+                eprintln("note: no cluster key found (--cluster-pub FILE names it); hand the team cluster.pub with its key")
+            } else if io.write(&pinPath, &root).isErr() {
+                eprintln("lexctl admin keygen: failed writing " + pinPath); return 1
+            }
+        }
         println("{\"ok\":true,\"team\":\"" + jsonEscape(&teamName) + "\",\"suite\":\"" +
                 hyb.suiteName(suite) + "\",\"keyPath\":\"" + jsonEscape(&keyPath) +
                 "\",\"pubPath\":\"" + jsonEscape(&pubPath) + "\",\"pubLen\":" + len(pubBytes).toStr() + "}")
@@ -2238,6 +2340,7 @@ fn cmdAdminKeygen(cfg: &ClientCfg, args: &[]str): int {
     let _w0 = io.write(&(outDir + "/operator_root.seed"), &(toHex(&rootSeed) + "\n"))
     let _w1 = io.write(&(outDir + "/operator_root.key"), &(toHex(&rootSeed) + "\n"))
     let _w2 = io.write(&(outDir + "/operator_root.pub"), &(toHex(&rootPub) + "\n"))
+    let _w3 = io.write(&(outDir + "/cluster.pub"), &(toHex(&rootPub) + "\n"))
     let _c0 = fs.chmod(&(outDir + "/operator_root.seed"), 384)
     let _c1 = fs.chmod(&(outDir + "/operator_root.key"), 384)
 
@@ -2540,8 +2643,8 @@ fn cmdAdminZones(cfg: &ClientCfg, args: &[]str): int {
         Ok(k) { k }
         Err(e) { return errInt(&("lexctl admin zones: " + e), 1) }
     }
-    let leaderAddr = findLeaderAddr(&cfg.server, "operator", "", &opKey)
-    let up = match uploadCasSha384(&leaderAddr, "operator", "", &opKey, &args[1], "zones.txt") {
+    let leaderAddr = findLeaderAddr(cfg, &cfg.server, "operator", "", &opKey)
+    let up = match uploadCasSha384(cfg, &leaderAddr, "operator", "", &opKey, &args[1], "zones.txt") {
         Ok(u) { u }
         Err(e) { return errInt(&("uploading the list failed: " + e), 1) }
     }
@@ -2624,8 +2727,8 @@ fn cmdAdminKernel(cfg: &ClientCfg, args: &[]str): int {
             Ok(s) { s }
             Err(e) { return errInt(&("sign failed: " + e), 1) }
         }
-        let leaderAddr = findLeaderAddr(&cfg.server, "operator", "", &opKey)
-        let up = match uploadCasSha384(&leaderAddr, "operator", "", &opKey, &elfPath, "kernel.elf") {
+        let leaderAddr = findLeaderAddr(cfg, &cfg.server, "operator", "", &opKey)
+        let up = match uploadCasSha384(cfg, &leaderAddr, "operator", "", &opKey, &elfPath, "kernel.elf") {
             Ok(u) { u }
             Err(e) { return errInt(&("kernel CAS upload failed: " + e), 1) }
         }
@@ -2637,7 +2740,7 @@ fn cmdAdminKernel(cfg: &ClientCfg, args: &[]str): int {
             injectFaultTest: Some(injectFault), canaryNode: Some(canary)
         }
         let body = json.encode(&req)
-        let resp = match signedCallBytes(&leaderAddr, "POST", "/kernel/rollout", body.bytes(), "operator", "", &opKey, "application/json", 30000) {
+        let resp = match signedCallBytes(cfg, &leaderAddr, "POST", "/kernel/rollout", body.bytes(), "operator", "", &opKey, "application/json", 30000) {
             Ok(r) { r }
             Err(e) { return errInt(&("POST /kernel/rollout: " + e), 1) }
         }
@@ -2670,7 +2773,10 @@ fn cmdAdmin(cfg: &ClientCfg, args: &[]str): int {
 // ---- Main Entrypoint & Global Flag Extraction
 
 fn printUsage() {
-    println("lexctl [--server host:port] [--team name] [--key path] [--profile hybrid-pqc|cnsa2-strict] <command>")
+    println("lexctl [--server host:port] [--team name] [--key path] [--profile hybrid-pqc|cnsa2-strict]")
+    println("       [--cluster-pub file | --clear] <command>")
+    println("Requests are encrypted to nodes checked against cluster.pub (beside the key, or ~/.lex);")
+    println("--clear sends in clear, to a cluster from before that.")
     println("App Team Commands:")
     println("  up [-f lex.yaml]")
     println("  import oci <image-dir-or-tar> -o ./rootfs/<name>")
@@ -2692,6 +2798,8 @@ fn main() {
     var cliServer = ""
     var cliTeam = ""
     var cliKey = ""
+    var clear = false
+    var pinFile = os.envOr("LEX_CLUSTER_PUB", "")
     var profStr = os.envOr("LEX_CRYPTO_PROFILE", "hybrid-pqc")
     var rest: []str = []
     var i = 0
@@ -2709,7 +2817,11 @@ fn main() {
             i += 1
             continue
         }
-        if (a == "--server" || a == "--addr" || a == "-s") && i + 1 < len(raw) {
+        if a == "--clear" {
+            clear = true; i += 1
+        } else if a == "--cluster-pub" && i + 1 < len(raw) {
+            pinFile = raw[i + 1].clone(); i += 2
+        } else if (a == "--server" || a == "--addr" || a == "-s") && i + 1 < len(raw) {
             cliServer = raw[i + 1].clone(); i += 2
         } else if strings.startsWith(a, "--server=") {
             cliServer = a[9..len(a)].toStr(); i += 1
@@ -2770,7 +2882,8 @@ fn main() {
         server: resolveServer(&cliServer),
         team: team,
         keyPath: cliKey,
-        profile: profile
+        profile: profile,
+        link: task.shared(Link{clear: clear, pinFile: pinFile, addr: "", usedMs: 0, held: []})
     }
 
     let cmd = &rest[0]

@@ -3844,7 +3844,8 @@ def test_gate62b_lexctl_polyglot_teams(tmpdir: Path, kbuild: Path) -> None:
         e2e.REPO_ROOT / "lexell" / "cmd" / "lexctl.lxl",
         "lexctl",
         bins_dir / "lexctl",
-        [e2e.REPO_ROOT / "lexell" / "cmd" / "lexctl.lxl", e2e.REPO_ROOT / "lexell" / "lib" / "crypto_hybrid.lxl", e2e.LXLC],
+        [e2e.REPO_ROOT / "lexell" / "cmd" / "lexctl.lxl", e2e.REPO_ROOT / "lexell" / "lib" / "crypto_hybrid.lxl",
+         *(e2e.KERNEL_POC / "user" / f for f in ("lexplex_session.lxl", "lexplex_record.lxl", "lexmesh.lxl")), e2e.LXLC],
     )
     lexrun_bin = e2e._compile_cached_lxl_bin(
         e2e.REPO_ROOT / "lexell" / "cmd" / "lexrun.lxl",
@@ -4899,7 +4900,8 @@ def run_gate_63(tmpdir: Path, kbuild: Path) -> None:
     lexplex_bin, _ = compile_lexplex_bins(gate / "bins")
     lexctl = e2e._compile_cached_lxl_bin(
         e2e.REPO_ROOT / "lexell" / "cmd" / "lexctl.lxl", "lexctl", gate / "lexctl",
-        [e2e.REPO_ROOT / "lexell" / "cmd" / "lexctl.lxl", e2e.REPO_ROOT / "lexell" / "lib" / "crypto_hybrid.lxl", e2e.LXLC],
+        [e2e.REPO_ROOT / "lexell" / "cmd" / "lexctl.lxl", e2e.REPO_ROOT / "lexell" / "lib" / "crypto_hybrid.lxl",
+         *(e2e.KERNEL_POC / "user" / f for f in ("lexplex_session.lxl", "lexplex_record.lxl", "lexmesh.lxl")), e2e.LXLC],
     )
     old_kernel, old_lexplex = _gate63_old_build(gate)
     new_kernel = kbuild / "iso_root" / "boot" / "kernel.elf"
@@ -4914,6 +4916,7 @@ def run_gate_63(tmpdir: Path, kbuild: Path) -> None:
     e2e.run_checked([str(lexctl), "admin", "keygen", "--team", "dev", "--out", str(keys)])
 
     sw = Gate63Switch()
+    old_node = [2]          # emptied when the last old node has been replaced
     socks = [socket.socket() for _ in range(9)]
     for s in socks:
         s.bind(("127.0.0.1", 0))
@@ -4988,7 +4991,8 @@ def run_gate_63(tmpdir: Path, kbuild: Path) -> None:
         env = dict(os.environ, LEX_SERVER=f"{GATE63_IPS[0]}:9442",
                    LEX_NODE_MAP=",".join(f"{i}={GATE63_IPS[i]}=127.0.0.1:{fwd[i][9442]}" for i in range(3)),
                    LEX_TEAM="dev", LEX_TEAM_KEY=str(keys / "dev.key"), LEX_OPERATOR_KEY=str(keys / "operator_root.key"))
-        r = subprocess.run([str(lexctl), *args], env=env, capture_output=True, text=True, timeout=60)
+        way = ["--clear"] if old_node else []       # it has no encrypted sessions
+        r = subprocess.run([str(lexctl), *way, *args], env=env, capture_output=True, text=True, timeout=60)
         if ok and r.returncode != 0:
             raise RuntimeError(f"lexctl {' '.join(args)}: {r.stdout}{r.stderr}")
         return r.stdout + r.stderr if r.returncode == 0 else ""
@@ -5121,6 +5125,7 @@ def run_gate_63(tmpdir: Path, kbuild: Path) -> None:
         halt(2)
         image(2, new_kernel, lexplex_bin)
         boot(2)
+        old_node.clear()
         until("all sealed", 40, lambda: meshes() == ["sealed", "sealed", "sealed", "true"])
         time.sleep(1)
         sealed_pairs(*everyone)

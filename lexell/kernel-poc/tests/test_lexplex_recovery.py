@@ -184,7 +184,8 @@ def second_team(c: Cluster) -> list[str]:
     """Grants team qa, and returns the lexctl arguments that act as it."""
     keys = c.d / "qa"
     if not keys.exists():
-        e2e.run_checked([str(c.d / "bin" / "lexctl"), "admin", "keygen", "--team", "qa", "--out", str(keys)])
+        e2e.run_checked([str(c.d / "bin" / "lexctl"), "admin", "keygen", "--team", "qa", "--out", str(keys),
+                         "--cluster-pub", str(c.d / "keys" / "cluster.pub")])
         grant = keys / "grant.yaml"
         grant.write_text(f"team: qa\nteam_id: 2\npub_key_file: {keys / 'qa.pub'}\nmax_memory: 512M\n"
                          "max_replicas: 16\nmax_tasks: 64\nmax_qos: latency-sla\nttl_sec: 31536000\n"
@@ -302,7 +303,8 @@ def class_team(c: Cluster, name: str, team_id: int, lines: str) -> list[str]:
     """Grants a team, and returns the lexctl arguments that act as it."""
     keys = c.d / name
     if not keys.exists():
-        e2e.run_checked([str(c.d / "bin" / "lexctl"), "admin", "keygen", "--team", name, "--out", str(keys)])
+        e2e.run_checked([str(c.d / "bin" / "lexctl"), "admin", "keygen", "--team", name, "--out", str(keys),
+                         "--cluster-pub", str(c.d / "keys" / "cluster.pub")])
         grant = keys / "grant.yaml"
         grant.write_text(f"team: {name}\nteam_id: {team_id}\npub_key_file: {keys / (name + '.pub')}\n"
                          f"max_memory: 512M\nmax_replicas: 16\nmax_tasks: 64\nttl_sec: 31536000\n{lines}")
