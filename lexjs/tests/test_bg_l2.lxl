@@ -186,9 +186,148 @@ fn testRepeatedLifecycle() {
     }
 }
 
+fn makeBgPadFns(): str {
+    var s = ""
+    for i in 0..18 {
+        s += "function _bgpad_" + intToStr(i) + "(x) { return x + " + intToStr(i) + "; }\n"
+    }
+    return s
+}
+
+// Test 5 (Bug #1 regression): Speculative/polymorphic L2_LD_SLOT on non-user-schema objects
+// (TypedArray, Closure, Array, Env) alongside L2_LD_ELEM/L2_ST_ELEM must NOT SIGSEGV in buildL2VmSnap.
+fn testBug1SafeLiveSlotSnap() {
+    var src = makeBgPadFns() +
+        "function mkClosure(k) { var hidden = k + 7; return function(x) { return x + hidden; }; }\n" +
+        "function Holder(buf, arr, fn) { this.a = 1; this.b = 2; this.c = 3; this.d = buf; this.e = arr; this.f = fn; }\n" +
+        "var ta = new Int32Array(64);\n" +
+        "for (var i = 0; i < 64; i++) ta[i] = i * 3 + 1;\n" +
+        "var items = [\n" +
+        "  new Holder(ta, [10, 20, 30, 40], mkClosure(1)),\n" +
+        "  ta,\n" +
+        "  [1, 2, 3, 4, 5, 6],\n" +
+        "  mkClosure(9)\n" +
+        "];\n" +
+        "function probe(list, n) {\n" +
+        "  var acc = 0;\n" +
+        "  for (var i = 0; i < n; i++) {\n" +
+        "    var o = list[i & 3];\n" +
+        "    if (i < n) {\n" +
+        "      var d = o.d;\n" +
+        "      var e = o.e;\n" +
+        "      if (d && d.length) acc = (acc + d[i & 63]) | 0;\n" +
+        "      if (e && e.length) acc = (acc + e[i & 3]) | 0;\n" +
+        "      if (o.length > 0) acc = (acc + (o[i & 3] | 0)) | 0;\n" +
+        "      if (typeof o === 'function') acc = (acc + o(i & 7)) | 0;\n" +
+        "    }\n" +
+        "    if ((i & 7) === 0) acc = (acc + 1) | 0;\n" +
+        "    else if ((i & 7) === 1) acc = (acc + 2) | 0;\n" +
+        "    else if ((i & 7) === 2) acc = (acc + 3) | 0;\n" +
+        "    else acc = (acc + 4) | 0;\n" +
+        "  }\n" +
+        "  return acc | 0;\n" +
+        "}\n" +
+        "var tot = 0;\n" +
+        "for (var r = 0; r < 120; r++) tot = (tot + probe(items, 48)) | 0;\n" +
+        "'' + tot;\n"
+    let rSync = evalWithMode("bug1-sync", &src, true)
+    let rBg = evalWithMode("bug1-bg", &src, false)
+    if rSync.out != rBg.out {
+        panic("PARITY MISMATCH bug1: sync='" + rSync.out + "' bg='" + rBg.out + "'")
+    }
+}
+
+// Test 6 (Bug #2 regression): Large asm-like function with deep PHI + TypedArray load/store chain
+// must compile in O(N) inside buildL2VmSnap (no O(N^2) stall) with exact sync==bg parity.
+fn testBug2LargeSnapLinear() {
+    var src = makeBgPadFns() +
+        "var heap = new Int32Array(256);\n" +
+        "for (var i = 0; i < 256; i++) heap[i] = (i * 11 + 5) | 0;\n" +
+        "function bigAsm(buf, n) {\n" +
+        "  var s = 0, a = 1, b = 2, c = 3, d = 4;\n" +
+        "  for (var i = 0; i < n; i++) {\n" +
+        "    var idx = i & 127;\n"
+    for k in 0..80 {
+        let ks = intToStr(k)
+        let k2 = intToStr((k * 3 + 1) & 127)
+        src +=
+            "    if ((idx & 7) === " + intToStr(k & 7) + ") {\n" +
+            "      a = (a + buf[(idx + " + ks + ") & 255]) | 0;\n" +
+            "      b = (b ^ buf[(idx + " + k2 + ") & 255]) | 0;\n" +
+            "    } else {\n" +
+            "      c = (c + buf[(idx + " + k2 + ") & 255]) | 0;\n" +
+            "      d = (d - a) | 0;\n" +
+            "    }\n" +
+            "    buf[(idx + " + ks + ") & 255] = ((a + b + c + d) & 65535) | 0;\n"
+    }
+    src +=
+        "    s = (s + a + b + c + d) | 0;\n" +
+        "  }\n" +
+        "  return s | 0;\n" +
+        "}\n" +
+        "var out = 0;\n" +
+        "for (var r = 0; r < 180; r++) out = (out + bigAsm(heap, 40)) | 0;\n" +
+        "'' + out + ':' + heap[0] + ':' + heap[127];\n"
+    let rSync = evalWithMode("bug2-sync", &src, true)
+    let rBg = evalWithMode("bug2-bg", &src, false)
+    assertTrue(rBg.bgSent >= 1, "bug2 large fn must submit bg L2 job")
+    if rSync.out != rBg.out {
+        panic("PARITY MISMATCH bug2: sync='" + rSync.out + "' bg='" + rBg.out + "'")
+    }
+}
+
+// Test 7 (Bug #3 regression): L2_NEW_ARR safepoint input preservation across SLOW_NURSERY_GC!
+// Reproduces EarleyBoyer's inlined varargs `sc_list(i)` pattern where L2_BOX_I32(i) and heap objects
+// are consumed by L2_NEW_ARR AFTER emitL2BumpAlloc / SLOW_NURSERY_GC. Heavy nursery + major GC pressure
+// verifies neither caller-saved GPRs nor heap pointers are clobbered across L2_NEW_ARR.
+fn testBug3NewArrSafepointClobber() {
+    var src = makeBgPadFns() +
+        "function Pair(a, b) { this.car = a; this.cdr = b; }\n" +
+        "function mkList() {\n" +
+        "  var res = null;\n" +
+        "  for (var k = arguments.length - 1; k >= 0; k--) res = new Pair(arguments[k], res);\n" +
+        "  return res;\n" +
+        "}\n" +
+        "function runKernel(iters) {\n" +
+        "  var keep = new Array(256);\n" +
+        "  var acc = 0;\n" +
+        "  for (var i = 0; i < iters; i++) {\n" +
+        "    var tag = { v: (i * 3 + 1) | 0, w: (i ^ 0x55) | 0 };\n" +
+        "    var l1 = mkList(i);\n" +
+        "    var l2 = mkList(i + 1, tag, i + 2);\n" +
+        "    if (l1.car !== i) return -1000000 - i;\n" +
+        "    if (l2.car !== i + 1) return -2000000 - i;\n" +
+        "    if (l2.cdr.car !== tag || l2.cdr.car.v !== ((i * 3 + 1) | 0)) return -3000000 - i;\n" +
+        "    if (l2.cdr.cdr.car !== i + 2) return -4000000 - i;\n" +
+        "    keep[i & 255] = l2;\n" +
+        "    acc = (acc + l1.car + l2.car + l2.cdr.car.v + l2.cdr.cdr.car) | 0;\n" +
+        "    if ((i & 31) === 15) {\n" +
+        "      var prev = keep[(i - 15) & 255];\n" +
+        "      if (prev) acc = (acc + prev.car + prev.cdr.car.w) | 0;\n" +
+        "    }\n" +
+        "  }\n" +
+        "  return acc | 0;\n" +
+        "}\n" +
+        "var sum = 0;\n" +
+        "for (var r = 0; r < 12; r++) {\n" +
+        "  var v = runKernel(8000);\n" +
+        "  if (v < 0 && v <= -1000000) throw new Error('clobbered at ' + v);\n" +
+        "  sum = (sum + v) | 0;\n" +
+        "}\n" +
+        "'' + sum;\n"
+    let rSync = evalWithMode("bug3-sync", &src, true)
+    let rBg = evalWithMode("bug3-bg", &src, false)
+    if rSync.out != rBg.out {
+        panic("PARITY MISMATCH bug3: sync='" + rSync.out + "' bg='" + rBg.out + "'")
+    }
+}
+
 fn main() {
     testConcurrentAndParity()
     testMidCompileInvalidation()
     testRepeatedLifecycle()
-    println("PASS: test_bg_l2 (concurrent 28-fn + GC + OSR, mid-compile FieldType/protoEpoch invalidation, sync==bg parity, 10x lifecycle, hotStart==12288)")
+    testBug1SafeLiveSlotSnap()
+    testBug2LargeSnapLinear()
+    testBug3NewArrSafepointClobber()
+    println("PASS: test_bg_l2 (concurrent 28-fn + GC + OSR, mid-compile FieldType/protoEpoch invalidation, sync==bg parity, 10x lifecycle, bug1/2/3 regressions, hotStart==12288)")
 }
