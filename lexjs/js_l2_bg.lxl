@@ -1,0 +1,239 @@
+// js_l2_bg.lxl — Concurrent Background L2 Compiler Cell Pool (Pillar 3).
+//
+// Runs the pure snapshot-based L2 optimization, register allocation, and x86-64 code
+// emission pipeline (`js_l2.compileL2Backend`) on up to 2 dedicated Lexell Cell OS
+// threads communicating with the main JS thread over non-blocking SPSC `cell.channel` rings.
+// Worker 0 starts lazily on the first background-eligible L2 compile; Worker 1 starts
+// lazily only when Worker 0 has >= 2 queued jobs (zero wasted thread on tiny scripts).
+//
+// Invariants:
+// - Pure owned byte buffers transferred back to main thread (strict W^X dual-mapping only).
+// - Workers NEVER touch main-thread VM/heap/cage memory; all heap reads come from
+//   `L2VmSnap` and all side effects return in `L2BgResult.muts` for atomic main-thread
+//   validation + application.
+// - Deadlock-free teardown: `shutdown()` drops BOTH `jobTx` AND `resRx` BEFORE joining
+//   each worker handle so a worker blocked on `rx.recv()` or `tx.send()` always exits
+//   cleanly with zero memory leaks under `LXL_CHECK=1`.
+
+import "cell"
+import "./js_l2"
+
+const BG_QUEUE_CAP = 32
+
+type BgLane = record {
+    active: bool
+    jobTx: Option[cell.Tx[js_l2.L2BgJob]]
+    resRx: Option[cell.Rx[js_l2.L2BgResult]]
+    handle: Option[cell.Handle[int]]
+    inFlight: int
+}
+
+pub type L2BgWorker = record {
+    w0: BgLane
+    w1: BgLane
+    pub inFlight: int
+    pub bgSent: int
+    pub bgCompleted: int
+    pub bgDiscarded: int
+    pub bgDiscReasons: []int
+    pub bgTimeNs: int
+}
+
+fn newBgLane(): BgLane {
+    return BgLane{active: false, jobTx: None, resRx: None, handle: None, inFlight: 0}
+}
+
+pub fn newL2BgWorker(): L2BgWorker {
+    return L2BgWorker{
+        w0: newBgLane(),
+        w1: newBgLane(),
+        inFlight: 0,
+        bgSent: 0,
+        bgCompleted: 0,
+        bgDiscarded: 0,
+        bgDiscReasons: array(16, 0),
+        bgTimeNs: 0
+    }
+}
+
+fn l2BgWorkerLoop(ports0: cell.Ports[js_l2.L2BgJob, js_l2.L2BgResult]): int {
+    let cell.Ports{rx: rx0, tx: tx0} = move(ports0)
+    var rx = rx0
+    var tx = tx0
+    var count = 0
+    while true {
+        match rx.recv() {
+            Ok(job) {
+                let res = js_l2.compileL2Backend(job)
+                match tx.send(res) {
+                    Ok(_) { count += 1 }
+                    Err(_) { break }
+                }
+            }
+            Err(_) { break }
+        }
+    }
+    return count
+}
+
+fn (l: mut &BgLane) ensureStarted(): bool {
+    if l.active { return true }
+    let cell.Pipe{tx: jtx, rx: jrx} = cell.channel[js_l2.L2BgJob](BG_QUEUE_CAP)
+    let cell.Pipe{tx: rtx, rx: rrx} = cell.channel[js_l2.L2BgResult](BG_QUEUE_CAP)
+    match cell.spawn(l2BgWorkerLoop, cell.Ports[js_l2.L2BgJob, js_l2.L2BgResult]{rx: jrx, tx: rtx}) {
+        Ok(h) {
+            l.jobTx = Some(jtx)
+            l.resRx = Some(rrx)
+            l.handle = Some(h)
+            l.active = true
+            return true
+        }
+        Err(_) {
+            return false
+        }
+    }
+}
+
+fn (l: mut &BgLane) trySubmit(job: js_l2.L2BgJob): Option[js_l2.L2BgJob] {
+    if !l.ensureStarted() { return Some(job) }
+    match replace(mut &l.jobTx, None) {
+        Some(tx0) {
+            var tx = tx0
+            match tx.trySend(job) {
+                Ok(_) {
+                    l.jobTx = Some(tx)
+                    l.inFlight += 1
+                    return None
+                }
+                Err(e) {
+                    l.jobTx = Some(tx)
+                    match e {
+                        cell.SendError.Full(j) { return Some(j) }
+                        cell.SendError.Closed(j) { return Some(j) }
+                        cell.SendError.Cancelled(j) { return Some(j) }
+                        cell.SendError.Timeout(j) { return Some(j) }
+                    }
+                }
+            }
+        }
+        None { return Some(job) }
+    }
+}
+
+fn (l: mut &BgLane) tryPoll(): Option[js_l2.L2BgResult] {
+    if !l.active || l.inFlight <= 0 { return None }
+    match replace(mut &l.resRx, None) {
+        Some(rx0) {
+            var rx = rx0
+            match rx.tryRecv() {
+                Ok(opt) {
+                    l.resRx = Some(rx)
+                    match opt {
+                        Some(res) {
+                            if l.inFlight > 0 { l.inFlight -= 1 }
+                            return Some(res)
+                        }
+                        None { return None }
+                    }
+                }
+                Err(_) {
+                    l.resRx = Some(rx)
+                    return None
+                }
+            }
+        }
+        None { return None }
+    }
+}
+
+fn (l: mut &BgLane) shutdown() {
+    if !l.active { return }
+    l.active = false
+    l.jobTx = None
+    l.resRx = None
+    match replace(mut &l.handle, None) {
+        Some(h) {
+            let _ = h.join()
+        }
+        None {}
+    }
+    l.inFlight = 0
+}
+
+// Non-blocking job submission to the least-loaded worker cell.
+// Returns None on success, or Some(job) if all queues are full / spawn failed.
+pub fn (w: mut &L2BgWorker) trySubmit(job: js_l2.L2BgJob): Option[js_l2.L2BgJob] {
+    let pick1 = w.w1.active && w.w1.inFlight < w.w0.inFlight
+    let spawn1 = !w.w1.active && w.w0.active && w.w0.inFlight >= 2
+    if pick1 || spawn1 {
+        match w.w1.trySubmit(job) {
+            None {
+                w.inFlight += 1
+                w.bgSent += 1
+                return None
+            }
+            Some(j) {
+                match w.w0.trySubmit(j) {
+                    None {
+                        w.inFlight += 1
+                        w.bgSent += 1
+                        return None
+                    }
+                    Some(j2) { return Some(j2) }
+                }
+            }
+        }
+    }
+    match w.w0.trySubmit(job) {
+        None {
+            w.inFlight += 1
+            w.bgSent += 1
+            return None
+        }
+        Some(j) {
+            match w.w1.trySubmit(j) {
+                None {
+                    w.inFlight += 1
+                    w.bgSent += 1
+                    return None
+                }
+                Some(j2) { return Some(j2) }
+            }
+        }
+    }
+}
+
+// Non-blocking result poll across active worker lanes.
+pub fn (w: mut &L2BgWorker) tryPoll(): Option[js_l2.L2BgResult] {
+    if w.inFlight <= 0 { return None }
+    match w.w0.tryPoll() {
+        Some(res) {
+            if w.inFlight > 0 { w.inFlight -= 1 }
+            w.bgCompleted += 1
+            w.bgTimeNs += res.compileNs
+            return Some(res)
+        }
+        None {}
+    }
+    match w.w1.tryPoll() {
+        Some(res) {
+            if w.inFlight > 0 { w.inFlight -= 1 }
+            w.bgCompleted += 1
+            w.bgTimeNs += res.compileNs
+            return Some(res)
+        }
+        None {}
+    }
+    return None
+}
+
+// Clean deadlock-free shutdown of all active worker lanes.
+pub fn (w: mut &L2BgWorker) shutdown() {
+    w.w0.shutdown()
+    w.w1.shutdown()
+    w.inFlight = 0
+}
+
+pub fn (w: mut &L2BgWorker) drop() {
+    w.shutdown()
+}
