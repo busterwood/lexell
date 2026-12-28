@@ -261,6 +261,7 @@ pub const SFLAG_DICT: u16          = 8
 pub const SFLAG_IS_PROTO: u16      = 16
 pub const SFLAG_NEEDS_CAP7: u16    = 32
 pub const SFLAG_HAS_CAP3: u16      = 64
+pub const SFLAG_HAS_SYM_KEY: u16   = 128
 
 // String flags
 pub const HSTR_ALIVE: byte         = 1
@@ -432,6 +433,9 @@ pub type Heap = record {
     pub mathOff: u32
     pub forInCacheShape: u32
     pub forInCacheArrVal: js_val.JsVal
+    pub schemaEnumCache: ptr
+    pub schemaEnumCacheAddr: int
+    pub enumCachedSids: []u32
 
     // Pitfall #3: Unconditional 4-slot temp root pins for host/runtime helpers
     pub tempPins: []js_val.JsVal
@@ -621,6 +625,9 @@ pub fn newHeap(): Heap {
     let spcTable = cMmap(nullPtr(), SCHEMA_PROPCNT_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)
     let spcAddr = cPtrAddr(spcTable)
     if spcAddr == 0 || spcAddr == -1 { panic("js_cage: schemaPropCnt mmap failed") }
+    let secTable = cMmap(nullPtr(), SCHEMA_PROTO_BYTES * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)
+    let secAddr = cPtrAddr(secTable)
+    if secAddr == 0 || secAddr == -1 { panic("js_cage: schemaEnumCache mmap failed") }
     let oaArena = cMmap(nullPtr(), OLD_ALLOC_ARENA_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)
     let oaAddr = cPtrAddr(oaArena)
     if oaAddr == 0 || oaAddr == -1 { panic("js_cage: oldAllocArena mmap failed") }
@@ -783,6 +790,9 @@ pub fn newHeap(): Heap {
         mathOff: u32(0),
         forInCacheShape: js_val.NO_SHAPE,
         forInCacheArrVal: js_val.JS_UNDEF,
+        schemaEnumCache: secTable,
+        schemaEnumCacheAddr: secAddr,
+        enumCachedSids: withCapacity(32),
         tempPins: array(4, js_val.JS_UNDEF),
         extraRoots: withCapacity(64),
         stackBase: nullPtr(),
@@ -1252,7 +1262,51 @@ pub fn (h: mut &Heap) clearSchemaInitFns() {
     }
 }
 
+pub fn (h: &Heap) getSchemaEnumCache(sid: u32): js_val.JsVal {
+    let idx = int(sid)
+    if idx < int(FIRST_USER_SCHEMA) || idx >= SCHEMA_PROTO_SLOTS || isNull(h.schemaEnumCache) { return u64(0) }
+    return peekU64(h.schemaEnumCache, idx)
+}
+
+pub fn (h: mut &Heap) setSchemaEnumCache(sid: u32, arrVal: js_val.JsVal) {
+    let idx = int(sid)
+    if idx < int(FIRST_USER_SCHEMA) || idx >= SCHEMA_PROTO_SLOTS || isNull(h.schemaEnumCache) { return }
+    if peekU64(h.schemaEnumCache, idx) == u64(0) {
+        append(mut &h.enumCachedSids, sid)
+        // Mark the entire prototype chain of `sid` with SFLAG_IS_PROTO so ANY mutation invalidates enumCache!
+        if idx < len(h.schemas) {
+            var cur = h.schemas[idx].protoOff
+            var d = 0
+            while cur != u32(0) && d < 32 {
+                let csid = int(h.cellShape(cur))
+                if csid < len(h.schemas) {
+                    h.schemas[csid].flags = h.schemas[csid].flags | SFLAG_IS_PROTO
+                }
+                cur = h.objProtoOff(cur)
+                d += 1
+            }
+        }
+    }
+    pokeU64(h.schemaEnumCache, idx, arrVal)
+}
+
+pub fn (h: mut &Heap) clearEnumCache() {
+    if len(h.enumCachedSids) > 0 && !isNull(h.schemaEnumCache) {
+        for i in 0..len(h.enumCachedSids) {
+            let idx = int(h.enumCachedSids[i])
+            if idx >= 0 && idx < SCHEMA_PROTO_SLOTS {
+                pokeU64(h.schemaEnumCache, idx, u64(0))
+            }
+        }
+        h.enumCachedSids = []
+    }
+    h.forInCacheShape = js_val.NO_SHAPE
+    h.forInCacheArrVal = js_val.JS_UNDEF
+    if !isNull(h.cage) { h.writeU32(CAGE_FORIN_SHAPE_OFF, js_val.NO_SHAPE) }
+}
+
 pub fn (h: mut &Heap) clearMegaCaches() {
+    h.clearEnumCache()
     if !h.megaDirty { return }
     h.megaDirty = false
     h.megaProtoDirty = false
@@ -1443,6 +1497,11 @@ pub fn (h: mut &Heap) destroy() {
         let _rt = cMunmap(h.megaTrans, MEGA_CACHE_BYTES)
         h.megaTrans = nullPtr()
         h.megaTransAddr = 0
+    }
+    if !isNull(h.schemaEnumCache) {
+        let _rsec = cMunmap(h.schemaEnumCache, SCHEMA_PROTO_BYTES * 2)
+        h.schemaEnumCache = nullPtr()
+        h.schemaEnumCacheAddr = 0
     }
     if !isNull(h.megaMeth) {
         let _r4 = cMunmap(h.megaMeth, MEGA_CACHE_BYTES)
@@ -4184,7 +4243,13 @@ pub fn (h: mut &Heap) transitionSchema(parentId: u32, symId: js_val.SymId): u32 
     let slot = u16(pLen)
     append(mut &pOrd, symId)
     let protoOff = p.protoOff
-    let pFlags = p.flags
+    var pFlags = p.flags
+    if int(symId) < len(h.symNames) {
+        let sn = &h.symNames[int(symId)]
+        if len(sn) >= 2 && strByte(sn, 0) == byte('@') && strByte(sn, 1) == byte('@') {
+            pFlags = pFlags | SFLAG_HAS_SYM_KEY
+        }
+    }
     append(mut &h.schemas, Schema{
         id: nextId, parentId: parentId, protoOff: protoOff,
         propSym: symId, slotIdx: slot, propCount: u16(newLen),
@@ -4595,7 +4660,7 @@ pub fn (h: mut &Heap) setPropRetSlot(objOff: u32, symId: js_val.SymId, val: js_v
     if sid == SCHEMA_DICT {
         h.markBuiltinProtoDirty(objOff, symId, false)
         h.dictSet(objOff, symId, val)
-        if h.megaProtoDirty && h.readInlineProp(objOff, 2) == js_val.JS_TRUE {
+        if (h.megaProtoDirty || len(h.enumCachedSids) > 0) && h.readInlineProp(objOff, 2) == js_val.JS_TRUE {
             h.clearSchemaInitFns()
             h.clearMegaCaches()
         }
@@ -4618,6 +4683,12 @@ pub fn (h: mut &Heap) setPropRetSlot(objOff: u32, symId: js_val.SymId, val: js_v
         h.schemas[int(sid)].propMap.put(symId, u16(newSlot))
         append(mut &h.schemas[int(sid)].propOrder, symId)
         h.schemas[int(sid)].propCount = u16(newSlot + 1)
+        if int(symId) < len(h.symNames) {
+            let sn = &h.symNames[int(symId)]
+            if len(sn) >= 2 && strByte(sn, 0) == byte('@') && strByte(sn, 1) == byte('@') {
+                h.schemas[int(sid)].flags = h.schemas[int(sid)].flags | SFLAG_HAS_SYM_KEY
+            }
+        }
         h.setSchemaPropCnt(sid, newSlot + 1)
         h.writeObjSlot(objOff, newSlot, val)
         if h.megaDirty {
@@ -4650,7 +4721,7 @@ pub fn (h: mut &Heap) setPropRetSlot(objOff: u32, symId: js_val.SymId, val: js_v
     h.joinSchemaSlotRepsFrom(sid, nextSid)
     h.setCellShape(objOff, nextSid)
     h.writeObjSlot(objOff, newSlot, val)
-    if (h.megaProtoDirty || len(h.fwdSchemaIds) > 0) && int(sid) < len(h.schemas) && (h.schemas[int(sid)].flags & SFLAG_IS_PROTO) != u16(0) {
+    if (h.megaProtoDirty || len(h.fwdSchemaIds) > 0 || len(h.enumCachedSids) > 0) && int(sid) < len(h.schemas) && (h.schemas[int(sid)].flags & SFLAG_IS_PROTO) != u16(0) {
         h.clearSchemaInitFns()
         h.clearMegaCaches()
     }
@@ -4684,7 +4755,7 @@ pub fn (h: mut &Heap) deleteProp(objOff: u32, symId: js_val.SymId): bool {
             h.writeU64(auxOff + u32(8 + idx * 16 + 8), js_val.JS_UNDEF)
             let prev = int(js_val.asInt(h.readInlineProp(objOff, 0)))
             if prev > 0 { h.writeInlineProp(objOff, 0, js_val.valInt(i32(prev - 1))) }
-            if h.megaProtoDirty && h.readInlineProp(objOff, 2) == js_val.JS_TRUE {
+            if (h.megaProtoDirty || len(h.enumCachedSids) > 0) && h.readInlineProp(objOff, 2) == js_val.JS_TRUE {
                 h.clearSchemaInitFns()
                 h.clearMegaCaches()
             }
@@ -5014,27 +5085,42 @@ pub fn (h: mut &Heap) arrayEnsureCap(arrOff: u32, needCap: int): u32 {
 
 pub fn (h: mut &Heap) arrayFillRange(arrOff: u32, st: int, en: int, val: js_val.JsVal) {
     if st >= en || st < 0 { return }
+    let curLen = h.arrayLen(arrOff)
     let buf = h.arrayEnsureCap(arrOff, en)
     h.fillU64Words(buf + u32(8 + st * 8), en - st, val)
     let oldFl = js_val.asInt(h.readInlineProp(arrOff, 1))
-    var newFl = oldFl
-    if st > h.arrayLen(arrOff) { newFl = (newFl & i32(1)) | ARR_FLAG_MAY_HOLE }
     let vTag = val >> 48
-    if vTag == u64(js_val.TAG16_INT) {
-        newFl = newFl & (i32(5) | ARR_FLAG_MAY_HOLE)
-    } else if vTag == u64(js_val.TAG16_OBJ) || vTag == u64(js_val.TAG16_HSTR) || vTag == u64(js_val.TAG16_ACCESSOR) {
-        newFl = (newFl & ARR_FLAG_MAY_HOLE) | i32(1)
-    } else if js_val.isFloat(val) && val != js_val.JS_NAN {
-        let fv = js_val.asFloat(val)
-        if fv == fv { newFl = newFl & (i32(3) | ARR_FLAG_MAY_HOLE) }
-        else { newFl = newFl & (i32(1) | ARR_FLAG_MAY_HOLE) }
-    } else if val == js_val.JS_HOLE {
-        newFl = (newFl & i32(1)) | ARR_FLAG_MAY_HOLE
+    var newFl = oldFl
+    if st == 0 && en >= curLen && val != js_val.JS_HOLE {
+        // Full overwrite with a non-hole value: clear ARR_FLAG_MAY_HOLE and set exact purity flags!
+        if vTag == u64(js_val.TAG16_INT) {
+            newFl = ARR_FLAG_PURE_I32
+        } else if vTag == u64(js_val.TAG16_OBJ) || vTag == u64(js_val.TAG16_HSTR) || vTag == u64(js_val.TAG16_ACCESSOR) {
+            newFl = ARR_FLAG_HAS_REF
+        } else if js_val.isFloat(val) && val != js_val.JS_NAN {
+            let fv = js_val.asFloat(val)
+            newFl = if fv == fv { ARR_FLAG_PURE_F64 } else { i32(0) }
+        } else {
+            newFl = i32(0)
+        }
     } else {
-        newFl = newFl & (i32(1) | ARR_FLAG_MAY_HOLE)
+        if st > curLen { newFl = (newFl & i32(1)) | ARR_FLAG_MAY_HOLE }
+        if vTag == u64(js_val.TAG16_INT) {
+            newFl = newFl & (i32(5) | ARR_FLAG_MAY_HOLE)
+        } else if vTag == u64(js_val.TAG16_OBJ) || vTag == u64(js_val.TAG16_HSTR) || vTag == u64(js_val.TAG16_ACCESSOR) {
+            newFl = (newFl & ARR_FLAG_MAY_HOLE) | i32(1)
+        } else if js_val.isFloat(val) && val != js_val.JS_NAN {
+            let fv = js_val.asFloat(val)
+            if fv == fv { newFl = newFl & (i32(3) | ARR_FLAG_MAY_HOLE) }
+            else { newFl = newFl & (i32(1) | ARR_FLAG_MAY_HOLE) }
+        } else if val == js_val.JS_HOLE {
+            newFl = (newFl & i32(1)) | ARR_FLAG_MAY_HOLE
+        } else {
+            newFl = newFl & (i32(1) | ARR_FLAG_MAY_HOLE)
+        }
     }
     if newFl != oldFl { h.writeInlineProp(arrOff, 1, js_val.valInt(newFl)) }
-    if en > h.arrayLen(arrOff) {
+    if en > curLen {
         h.writeInlineProp(arrOff, 0, js_val.valInt(i32(en)))
     }
     h.cardMarkIfOld(arrOff, val)
@@ -6279,6 +6365,10 @@ pub fn (h: mut &Heap) collectImmixSticky(stackBase: ptr, activeRbx: ptr): GcStat
     for i in 0..len(h.extraRoots) { h.markImmixStickyVal(h.extraRoots[i]) }
     for i in 0..len(h.tempRoots) { h.markImmixStickyVal(h.tempRoots[i]) }
     h.markImmixStickyVal(h.forInCacheArrVal)
+    for i in 0..len(h.enumCachedSids) {
+        let ev = h.getSchemaEnumCache(h.enumCachedSids[i])
+        if ev != u64(0) { h.markImmixStickyVal(ev) }
+    }
     match h.hostGcVisitHook {
         Some(cb) { cb(h, true) }
         None {}
@@ -7163,6 +7253,10 @@ fn (h: mut &Heap) markImmixMajorRoots(stackBase: ptr, activeRbx: ptr) {
         None {}
     }
     h.markImmixMajorVal(h.forInCacheArrVal)
+    for i in 0..len(h.enumCachedSids) {
+        let ev = h.getSchemaEnumCache(h.enumCachedSids[i])
+        if ev != u64(0) { h.markImmixMajorVal(ev) }
+    }
     var mt = h.microtaskHead
     while mt != h.microtaskTail {
         h.markImmixMajorVal(h.microtaskQueue[mt])
