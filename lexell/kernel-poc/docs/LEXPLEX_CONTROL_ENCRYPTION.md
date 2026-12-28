@@ -1,0 +1,190 @@
+# LexPlex: encrypting control traffic
+
+Design only; nothing here is built. Read from the code on 2026-12-28 (branch `feat/lexnet`,
+8a433949). "Sealed" means LexMesh ([LEXNET_MESH.md](LEXNET_MESH.md)); it protects data
+between nodes, when `mesh/<node>` is `1` at both ends.
+
+## 1. What is on the wire today
+
+| Channel | Carries | Protection today |
+|---|---|---|
+| 9440 Raft, node to node | the catalog: grants, sealed secrets, `team_master_key`, gossip key, specs | Mutual certificates, hybrid ML-KEM and X25519, AES-256-GCM, sequence numbers. Good |
+| 9444 mesh key exchange | data keys | The same handshake. Good |
+| 9445 sealed data | all other traffic between sealed nodes | AES-256-GCM, replay window |
+| 9441 gossip, UDP broadcast | role, term, leader, load, liveness | HMAC-SHA-384 with one group key (rotated hourly). Not encrypted. **No replay protection**. Any node can speak as any other |
+| 9442 API, node to node | `/local/spawn` (arguments, uid, net rules), `/exec` commands and output, `/logs`, `/vip/sync`, `/lease/*`, `/kernel/apply`, `/svc/*` | Request signed (hybrid). **Clear**. Responses not authenticated |
+| 9442 API, client to node | **secret values** both ways, **session tokens**, deploy specs, exec output, logs, images | Signature or bearer token. **Clear**. The client does not authenticate the node |
+| 9442 public GETs | `/health`, `/metrics`, `/cas/manifest`, `/cas/chunk` (team images, to anyone who has the hash) | None |
+| Failover `POST /promote` to a standby's replication port | a generation number | **None.** Sealed with the mesh; otherwise only the kernel's LexNet rules |
+| 9446 witness; 5140 syslog (UDP); service replication | digests; events; database pages | None of their own; sealed with the mesh. The syslog collector takes any datagram |
+| 9448 LexWatch | tenant logs, metrics, profiles | Listens on 127.0.0.1. Federation to other nodes cannot work as LexPlex starts it (loopback, and a random secret per node). If made routable: plain HTTP, an HMAC with no time or nonce |
+| 9443 HTTP ingress, DNS :53, SNTP, alert webhooks | tenant data, names, time, alerts | Not control traffic between nodes. SNTP (optional) and DNS are unauthenticated |
+
+The worst of it:
+
+1. **A session token is a 300 s master key in clear.** `lexctl` mints one for every image
+   upload. Whoever reads it has the caller's full rights on that node: for an operator,
+   read any secret, `exec` in any service, deploy, remove, `mesh off`, shut down.
+2. **Secret values cross in clear** (`POST /secrets`, `GET /secrets/<team>/<key>`).
+3. **A signature does not name its destination.** A captured request works once on every
+   other node for 60 s, `/auth/session` included (that yields a new token). The nonce
+   cache has 4,096 entries per node; above about 68 signed requests a second, or after
+   a restart, a request can also be replayed to the same node.
+4. **Replayed gossip keeps a dead node alive**, which stops failover.
+5. **A forged `"ok":true` to `/lease/renew`** keeps a cut-off primary unfenced.
+6. If the RNG fails, the session key becomes 32 bytes of `0x5a`. It should stop instead.
+
+Already there to reuse: a node key pair (Ed25519 + ML-DSA) with a certificate signed by
+the cluster root (`cluster_pub`); `authClientAs`/`authServerAs` (handshake under a protocol
+name) and AES-GCM framing in `lexdb_repl_net`; `lexplex_mesh`/`lexmesh_plan` (who dials,
+key hand-over, rekey, retry); the replay window of `lexmesh.lxl`; the Raft-held gossip key.
+`lib/tls.lxl` has TLS 1.3 with X25519MLKEM768, but only X.509 with classical signatures.
+
+## 2. Recommendation
+
+**`lexplex` seals its own control traffic in user space, with the mesh's handshake, AEAD
+and replay window. No kernel change, no new port, no new primitive.**
+
+- Gossip and the API must not depend on the sealing process: it restarts in hundreds of ms,
+  a node counts as gone after 120 ms without gossip, and a lease lasts 250 ms.
+- Ports other than 9441 and 9442 stay the mesh's job (syslog, witness, `/promote`,
+  replication, LexWatch). Nothing new is built for them.
+
+Alternatives, not chosen:
+
+- Remove the mesh's exemption for 9441/9442: a few kernel lines, but failover then hangs
+  on the sealing process, clients stay clear, and the host dev cluster gets nothing.
+- TLS from `lib/tls`: standard clients work, but it needs a second PKI, its certificates
+  are not post-quantum, and it is more code in a process that is short of memory.
+- Sign everything harder and encrypt nothing: stops replay, leaves secrets readable.
+
+## 3. Threat model
+
+Protected against someone who can read, inject, change, replay, reorder or drop packets
+between nodes or between a client and a node: reading control traffic; forging or replaying
+requests, responses and gossip; impersonating a node to a client.
+
+Not protected against: a compromised node or root on one; a stolen operator or team key;
+blocking traffic (it fails closed); sizes and timing; what lies on disk (the Raft store
+holds `team_master_key` in clear).
+
+## 4. Keys
+
+**Node to node.** Each ordered pair has a random 32-byte AES-256-GCM key with a 4-byte key
+number. They are made and handed over in a 9444 session, as mesh data keys are (receiver
+makes it, sender takes it, says `live`), under a new message kind, and stay in `lexplex`'s
+memory. New key every hour or after 2^40 records; the old receive key goes 30 s after the
+sender has left it. A restarted `lexplex` has no keys, so no counter is reused. Removing a
+member drops its keys at once, and rotates the gossip key (today it stays up to 1 h).
+
+**Gossip** keeps the Raft-held group key and broadcast. Each sender derives its own key:
+SHAKE256("LEXPLEX-GOSSIP-V3", group key, sender id, random 8-byte boot salt).
+
+**Clients** have no node certificate. A session starts with a server-only form of the Raft
+handshake: the client sends nonce and hybrid KEM public key; the node answers with its id,
+public key, certificate, ciphertext and a signature over the transcript. The client checks
+the certificate against `cluster_pub`, which it must have pinned (`~/.lex/cluster.pub`;
+`lexctl team create` writes it beside the team key). No trust on first use. The client still
+signs each request, and the signed payload includes the transcript hash, so the request
+is good on this session only. Node identity keys and certificates are not rotated here.
+
+## 5. Framing
+
+**API, node to node** (port 9442 as before; the first 4 bytes tell it from HTTP):
+
+```
+"LXC1" | type | 0 | sender id u16 | key number u32 | counter u64 | length u32
+records of at most 16 KiB of plaintext, each followed by a 16-byte tag
+```
+
+The plaintext is the HTTP request as today. Nonce = counter and record index. AAD = the
+header, the receiver's id and "request". The response uses the responder's key, and its AAD
+also holds the request's sender, key number and counter, so it answers that request only.
+The counter goes into the 2,048-wide window only after every tag has been checked. No
+extra round trip. Signatures stay.
+
+**API, client.** After the handshake, the same records on the connection, one counter per
+direction, several requests per session. An unauthenticated hello costs the node a KEM
+operation and a signature, so at most 4 handshakes run at once.
+
+**Gossip**, `WLM3`, about 100 bytes: magic, sender, epoch, boot salt, incarnation (start
+time), counter | sealed: today's fields and the send time | tag. A receiver takes a higher
+incarnation, or the same with a higher counter, and drops a send time more than 60 s off.
+Left open: a receiver that has itself just restarted can be fed a recording under 60 s old.
+
+## 6. Upgrade without an outage, then require
+
+1. Roll the new version over the nodes. Each accepts clear and sealed on 9442, and `WLM2`
+   and `WLM3`. While any member is old, a new node sends both gossip formats.
+2. Once the leader's exchange with a node has succeeded, it writes `ctl/<node>` (as for
+   `mesh/<node>`), with the level that node offers: 1 takes sealed API calls, 2 also sends
+   `WLM3`. From level 1 peers send to it **sealed only**; from level 2 they ignore its
+   `WLM2`. There is no fallback: blocking 9444 cannot get a request sent in clear.
+3. Upgrade the clients; give team users `cluster.pub`. An old cluster is reached with an
+   explicit `--clear`; without it, `lexctl` never sends in clear.
+4. `lexctl admin control require` (operator only, over a sealed session). Refused unless
+   every member is at level 2. Commits `control_required=1`.
+
+Before a single node is rolled back: `lexctl admin control off <node>`. A node reads the
+committed flag from its store before it opens 9442. A new or wiped node needs
+`control=required` in its configuration (new clusters get it from `keygen`).
+
+## 7. What fails closed
+
+- No key for a peer with a `ctl` level: nothing is sent; counted and logged.
+- Unknown key, bad tag, replayed counter, truncated records: dropped and counted.
+- Required: a clear request is refused and closed, except `GET /health` and `/metrics`
+  (so `curl` and old clients no longer work); `WLM2` is dropped.
+- A client that cannot verify the node sends nothing.
+- A pair without keys cannot renew leases, so the primary is fenced, as in a partition.
+  So exchanges start as soon as peers are known. Keys in use outlive a blocked 9444.
+- Way back: `lexctl` on a node's console uses a client session, which needs no pair keys,
+  and `control allow-clear` needs only Raft.
+
+## 8. Cost
+
+- CPU: AES-256-GCM, 0.12 us for 60 B and 0.33 us for 1,396 B (QEMU, virtual-only), so
+  about 0.5 ms for a 2 MiB deploy body. Gossip is 100 packets/s per node: negligible.
+- Latency: none added between nodes beyond sealing. A client session costs one round trip,
+  one KEM and one hybrid signature and check: not measured yet, step 3 measures it.
+- Memory: gate 47 allows 17,000 KiB, `lexplex` was 16.4 MiB with the mesh, and the heap
+  grows in 2 MiB chunks. Expected (unmeasured): under 100 KiB resident for keys, windows
+  and code, plus two 16 KiB buffers per open connection. Records exist so that no second
+  2 MiB buffer is ever needed. Every step runs gate 47.
+
+## 9. Steps (lines include tests; rough)
+
+| | Step | Shippable result | Lines |
+|---|---|---|---|
+| 1 | `lexctl` signs uploads instead of using tokens (a signature per chunk); an RNG failure stops the node | Findings 1 (our client) and 6, no format change | 60 |
+| 2 | Record layer module, no I/O: seal, open, window, both directions | Unit tested; used by nothing | 350 |
+| 3 | Client sessions: node side, `lexctl` and `lexplex ctl`, `cluster.pub` | Secrets and operator traffic can be encrypted | 500 |
+| 4 | Pair keys over 9444, metrics | Keys exist and rotate; not yet used | 300 |
+| 5 | Peer calls sealed (`httpCallFor`, `lexcas` fetch, API accept and reply), `ctl/<node>` | Node-to-node API encrypted | 350 |
+| 6 | Gossip `WLM3`; new gossip key on member removal; fix the 9441 claim in LEXNET_MESH.md | Gossip sealed, replay stopped | 250 |
+| 7 | `control require`, `off`, `allow-clear`; config line; refuse tokens in clear; docs | No silent downgrade | 250 |
+
+Step 3 comes before the peer steps because the client side carries the secrets.
+Finding 3 closes with steps 3 and 5 (the request is bound to a session or a receiver).
+Until step 7, an attacker can still use clear HTTP and `WLM2` against a node.
+
+## 10. Testing
+
+- Unit (with `tests/test_lexnet_sim.py`, as `lexmesh_test`): every byte altered, replayed,
+  reordered, truncated, reflected, moved to another node or request, wrong certificate or
+  root, old key after rekey, window edges, a response swapped between requests.
+- Dev cluster on the host: mixed versions and roll, `require`, clear and old clients
+  refused, wiped node, 9444 blocked (keys stay; a restarted node is fenced), recovery.
+- Three KVM nodes (as gate 63, which has a hostile switch): a known secret, token and log
+  line never appear on the switch; recorded gossip replayed after the primary is killed and
+  failover still happens; recorded requests replayed to each node; forged `ok` to a lease
+  renewal; failover times with sealing against without; gate 47 memory.
+
+## 11. To decide
+
+1. `require` also shuts out clear clients (`curl`, scripts, old `lexctl`). Or require it
+   between nodes only. Proposed: both, with `/health` and `/metrics` open.
+2. Team users must be handed `cluster.pub` once. Proposed: yes, no trust on first use.
+3. Should `require` also insist that the mesh is on everywhere (it covers syslog,
+   `/promote`, witness, replication)? Proposed: yes.
+4. If gate 47 fails: raise the budget, or hold the feature until memory is trimmed.
