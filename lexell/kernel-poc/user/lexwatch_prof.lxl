@@ -7,6 +7,7 @@
 //   tables ONCE into a compact, PC-sorted flat unwind lookup table (Parca/Alloy style),
 //   supporting O(log N) binary-search PC unwinding and folded-stack flamegraph aggregation.
 
+import "fs"
 import "io"
 import "os"
 import "strings"
@@ -375,7 +376,33 @@ fn sortUnwindRows(rows: mut &[]FlatUnwindRow) {
     }
 }
 
-// Pre-parse ELF64 .eh_frame + .symtab ONCE at binary load into a flat PC-sorted lookup table.
+fn matchExecPhdrForFileOff(elfBytes: &[byte], fileOff: u64, defVaddr: u64, defOff: u64): []u64 {
+    let totalLen = len(elfBytes)
+    if totalLen < 64 { return [defVaddr, defOff] }
+    let phoffU = rU64(elfBytes, 32)
+    let phentsize = int(rU16(elfBytes, 54))
+    let phnum = int(rU16(elfBytes, 56))
+    if phoffU == u64(0) || phnum <= 0 || phentsize < 56 || !u64RangeOk(phoffU, u64(phnum) *% u64(phentsize), totalLen) {
+        return [defVaddr, defOff]
+    }
+    let pageMask: u64 = (u64(0xffff_ffff) << 32) | u64(0xffff_f000)
+    let phoff = int(phoffU)
+    for pi in 0..phnum {
+        let ph = phoff + pi * phentsize
+        let pType = rU32(elfBytes, ph + 0)
+        let pFlags = rU32(elfBytes, ph + 4)
+        if pType == u32(1) && (pFlags & u32(1)) != u32(0) {
+            let pOff = rU64(elfBytes, ph + 8)
+            let pVa = rU64(elfBytes, ph + 16)
+            let pFilesz = rU64(elfBytes, ph + 32)
+            let pOffPage = pOff & pageMask
+            if fileOff >= pOffPage && fileOff < (pOff +% pFilesz +% u64(4096)) {
+                return [pVa, pOff]
+            }
+        }
+    }
+    return [defVaddr, defOff]
+}
 pub fn parseElfUnwindTable(moduleName: &str, elfBytes: &[byte]): Result[BinaryUnwindTable, str] {
     if len(elfBytes) < 64 { return Err("elf too short") }
     if elfBytes[0] != byte(0x7f) || elfBytes[1] != byte('E') ||
@@ -822,15 +849,18 @@ pub fn (pm: mut &ProcessSymbolMap) loadProcMapsText(mapsText: &str): int {
             if em.baseVa == startVa && em.path == path { alreadyLoaded = true; break }
         }
         if alreadyLoaded || len(pm.modules) >= 128 { continue }
+        if !fs.isFile(&path) { continue }
         match io.read(&path) {
             Ok(rawElf) {
                 if len(rawElf) > 33554432 { continue } // 32 MiB ELF cap
                 match parseElfUnwindTable(&path, rawElf.bytes()) {
                     Ok(tbl) {
-                        // Exact ELF64 loadBias: startVa = loadBias + pageAlign(p_vaddr) + (fileOff - pageAlign(p_offset))
+                        // Exact ELF64 loadBias across multi-PT_LOAD segments (M1):
+                        // startVa = loadBias + pageAlign(p_vaddr) + (fileOff - pageAlign(p_offset))
+                        let matched = matchExecPhdrForFileOff(rawElf.bytes(), fileOff, tbl.execPhdrVaddr, tbl.execPhdrOffset)
                         let pageMask: u64 = (u64(0xffff_ffff) << 32) | u64(0xffff_f000)
-                        let pVaPage = tbl.execPhdrVaddr & pageMask
-                        let pOffPage = tbl.execPhdrOffset & pageMask
+                        let pVaPage = matched[0] & pageMask
+                        let pOffPage = matched[1] & pageMask
                         let segDelta = if fileOff >= pOffPage { fileOff - pOffPage } else { u64(0) }
                         let expectedVa = pVaPage +% segDelta
                         let bias = if startVa >= expectedVa { startVa - expectedVa } else { u64(0) }
@@ -929,14 +959,16 @@ pub fn newFlameAggregator(): FlameAggregator {
     }
 }
 
-// Add a stack sample (leaf-first PCs -> reversed to root-first "a;b;c" folded stack).
-pub fn (fa: mut &FlameAggregator) addSample(tbl: &BinaryUnwindTable, pcsLeafFirst: &[]u64, isTier2: bool) {
+// Add a stack sample with explicit PIE/ASLR loadBias (leaf-first PCs -> root-first "a;b;c" folded stack, M1).
+pub fn (fa: mut &FlameAggregator) addSampleWithBias(
+    tbl: &BinaryUnwindTable, pcsLeafFirst: &[]u64, isTier2: bool, loadBias: u64
+) {
     if len(pcsLeafFirst) == 0 { return }
     var folded = ""
     let n = len(pcsLeafFirst)
     for i in 0..n {
         let pc = pcsLeafFirst[n - 1 - i]
-        let nm = resolvePcSymbol(tbl, pc)
+        let nm = resolvePcSymbolBias(tbl, pc, loadBias)
         if i > 0 { folded += ";" }
         folded += nm
     }
@@ -945,6 +977,11 @@ pub fn (fa: mut &FlameAggregator) addSample(tbl: &BinaryUnwindTable, pcsLeafFirs
     fa.totalSamples = fa.totalSamples +% u64(1)
     if isTier2 { fa.tier2Samples = fa.tier2Samples +% u64(1) }
     else { fa.tier1Samples = fa.tier1Samples +% u64(1) }
+}
+
+// Add a stack sample (leaf-first PCs -> reversed to root-first "a;b;c" folded stack).
+pub fn (fa: mut &FlameAggregator) addSample(tbl: &BinaryUnwindTable, pcsLeafFirst: &[]u64, isTier2: bool) {
+    fa.addSampleWithBias(tbl, pcsLeafFirst, isTier2, u64(0))
 }
 
 pub fn (fa: &FlameAggregator) toFoldedText(): str {

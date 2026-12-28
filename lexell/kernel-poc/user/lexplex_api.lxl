@@ -2511,34 +2511,6 @@ fn handlePostTeamsGrant(
         conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"TEAM_GRANT_SIG_INVALID\"}\n")
         return
     }
-    var idCollision = false
-    var crossOrgCollision = false
-    let newOrg = conf.teamOrgName(&g)
-    rtSt.with(fn(r: mut &rt.RuntimeState) {
-        for k in r.teams.keys() {
-            match r.teams.get(&k) {
-                Some(ex) {
-                    if conf.optBool(&ex.revoked, false) { continue }
-                    if k == g.teamName {
-                        if conf.teamOrgName(&ex) != newOrg { crossOrgCollision = true; break }
-                        continue
-                    }
-                    if ex.teamId == g.teamId {
-                        idCollision = true; break
-                    }
-                }
-                None {}
-            }
-        }
-    })
-    if crossOrgCollision {
-        conf.httpReply(c, "409 Conflict", "{\"ok\":false,\"error\":\"TEAM_NAME_EXISTS_IN_OTHER_ORG\"}\n")
-        return
-    }
-    if idCollision {
-        conf.httpReply(c, "409 Conflict", "{\"ok\":false,\"error\":\"teamId already assigned\"}\n")
-        return
-    }
     let task.Handoff{promise: pg, future: fg} = task.promise[[]raft.CatalogKV]()
     rt.postCmd(mbox, rt.RaftCmd.GetCatalog{kind: raft.CAT_TEAMS, done: pg})
     var stored: []conf.TeamGrant = []
@@ -2548,6 +2520,28 @@ fn handlePostTeamsGrant(
             conf.httpReply(c, "503 Service Unavailable", "{\"ok\":false,\"error\":\"team catalog unavailable\"}\n")
             return
         }
+    }
+    // Check cross-org teamName collision against ALL authoritative Raft grants including revoked teams (H3)
+    // so a different org can never hijack a revoked team's CAT_SECRETS / CAT_SERVICES namespace!
+    var idCollision = false
+    var crossOrgCollision = false
+    let newOrg = conf.teamOrgName(&g)
+    for ex in &stored {
+        if ex.teamName == g.teamName {
+            if conf.teamOrgName(ex) != newOrg { crossOrgCollision = true; break }
+            continue
+        }
+        if !conf.optBool(&ex.revoked, false) && ex.teamId == g.teamId {
+            idCollision = true; break
+        }
+    }
+    if crossOrgCollision {
+        conf.httpReply(c, "409 Conflict", "{\"ok\":false,\"error\":\"TEAM_NAME_EXISTS_IN_OTHER_ORG\"}\n")
+        return
+    }
+    if idCollision {
+        conf.httpReply(c, "409 Conflict", "{\"ok\":false,\"error\":\"teamId already assigned\"}\n")
+        return
     }
     match uidRangeRefusal(&g, &stored) {
         Some(why) {
@@ -2995,9 +2989,12 @@ fn proxyWatchHttp(
                    else if caller.isOrgAdmin { "org_admin" }
                    else if caller.role == "team" { "team" }
                    else { "deny" }
-    let mac = conf.computeWatchAuthMac(authSecret, scopeVal, &caller.orgName, &caller.teamName, caller.teamId, method, path)
+    let tsSec = int(time.unixSeconds())
+    let mac = conf.computeWatchAuthMacV2(authSecret, scopeVal, &caller.orgName, &caller.teamName, caller.teamId, method, path, tsSec, body)
     var authHdr = ""
-    if len(mac) > 0 { authHdr = "X-LexWatch-Auth: " + mac + "\r\n" }
+    if len(mac) > 0 {
+        authHdr = "X-LexWatch-Ts: " + tsSec.toStr() + "\r\nX-LexWatch-Auth: " + mac + "\r\n"
+    }
     let req = method + " " + path + " HTTP/1.1\r\nHost: localhost\r\n" +
               authHdr +
               "X-LexWatch-Scope: " + scopeVal + "\r\n" +
@@ -3008,7 +3005,9 @@ fn proxyWatchHttp(
     if conn.writeStr(&req).isErr() { return None }
     var raw: []byte = []
     var buf = array(4096, byte(0))
+    let deadlineMs = time.unixMillis() + 4000
     while len(raw) < 524288 {
+        if time.unixMillis() >= deadlineMs { break }
         match conn.readFor(mut &buf, 2000) {
             Ok(n) {
                 if n <= 0 { break }
@@ -3099,6 +3098,7 @@ fn handleGetWatchTenants(
         for tk in r.teams.keys() {
             match r.teams.get(&tk) {
                 Some(g) {
+                    if conf.optBool(&g.revoked, false) { continue }
                     let gOrg = conf.teamOrgName(&g)
                     let visible = caller.role == "operator" ||
                                   (caller.role == "team" && gOrg == caller.orgName &&
@@ -3208,10 +3208,34 @@ fn handleGetWatchScoped(
     var proxyPath = path.clone()
     if strings.startsWith(&cleanPath, "/watch/triage/") {
         let rest0 = cleanPath[14..len(cleanPath)].toStr()
-        if rest0 != "_cluster" && strings.indexOf(&rest0, "/", 0) < 0 && caller.role == "team" {
+        if rest0 != "_cluster" && strings.indexOf(&rest0, "/", 0) < 0 {
             let qSuf = if qPos >= 0 { path[qPos..len(path)].toStr() } else { "" }
-            proxyPath = "/watch/triage/" + conf.urlEncodeQuery(&caller.orgName) + "/" +
-                        conf.urlEncodeQuery(&caller.teamName) + "/" + conf.urlEncodeQuery(&rest0) + qSuf
+            if caller.role == "team" {
+                proxyPath = "/watch/triage/" + conf.urlEncodeQuery(&caller.orgName) + "/" +
+                            conf.urlEncodeQuery(&caller.teamName) + "/" + conf.urlEncodeQuery(&rest0) + qSuf
+            } else if caller.role == "operator" {
+                // Resolve operator single-segment /watch/triage/<svc> to owning org/team/svc or _cluster (M7)
+                var foundOrg = ""
+                var foundTeam = ""
+                rtSt.with(fn(r: mut &rt.RuntimeState) {
+                    for m in &r.managed {
+                        if (m.name == rest0 || m.service == rest0 || rt.shortServiceName(&m.name) == rest0) && len(m.teamName) > 0 {
+                            foundTeam = m.teamName.clone()
+                            match r.teams.get(&foundTeam) {
+                                Some(g) { foundOrg = conf.teamOrgName(&g) }
+                                None {}
+                            }
+                            break
+                        }
+                    }
+                })
+                if len(foundOrg) > 0 && len(foundTeam) > 0 {
+                    proxyPath = "/watch/triage/" + conf.urlEncodeQuery(&foundOrg) + "/" +
+                                conf.urlEncodeQuery(&foundTeam) + "/" + conf.urlEncodeQuery(&rest0) + qSuf
+                } else {
+                    proxyPath = "/watch/triage/_cluster" + qSuf
+                }
+            }
         }
     }
     var wAddr = ""
@@ -3231,6 +3255,7 @@ fn handleGetWatchScoped(
         for tk in r.teams.keys() {
             match r.teams.get(&tk) {
                 Some(g) {
+                    if conf.optBool(&g.revoked, false) { continue }
                     let gOrg = conf.teamOrgName(&g)
                     let orgMatch = reqOrg == "*" || gOrg == reqOrg
                     let teamMatch = reqTeam == "*" || g.teamName == reqTeam
@@ -3248,6 +3273,12 @@ fn handleGetWatchScoped(
     match f.waitFor(2000) {
         Ok(rows) {
             for kv in &rows {
+                // Skip internal Raft control-plane metadata keys in operator fallback (M7).
+                if strings.startsWith(&kv.key, "vip/") || strings.startsWith(&kv.key, "deploy/") ||
+                   strings.startsWith(&kv.key, "lease/") || strings.startsWith(&kv.key, "slot/") ||
+                   strings.startsWith(&kv.key, "net/") {
+                    continue
+                }
                 let sl = strings.indexOf(&kv.key, "/", 0)
                 let svcTeam = if sl > 0 { kv.key[0..sl].toStr() } else { "" }
                 let allowed = (reqOrg == "*" && reqTeam == "*") ||

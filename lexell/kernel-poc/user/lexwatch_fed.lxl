@@ -11,6 +11,7 @@
 import "json"
 import "net"
 import "strings"
+import "time"
 import "./lexplex_conf" as conf
 import "./lexwatch_tenant" as tenant
 import "./lexwatch_ui" as ui
@@ -101,6 +102,7 @@ pub type FedNodeSnapshot = record {
     pub logHits: []FedLogHit
     pub flameRows: []FedFlame
     pub alerts: []FedAlert
+    pub sparkRows: []str
 }
 
 fn u64HexLocal(v: u64): str {
@@ -127,6 +129,9 @@ pub fn exportTenantNodeJson(
 ): Result[str, str] {
     if !tenant.authorizeTenant(principal, org, team) {
         return Err("403 TENANT_FORBIDDEN")
+    }
+    if !h.isCallerAndTargetActive(principal, org, team) {
+        return Err("403 TENANT_REVOKED")
     }
     let tk = tenant.tenantKey(org, team)
     let idx = h.vaultIdx.getOr(&tk, -1)
@@ -220,40 +225,29 @@ pub fn exportTenantNodeJson(
         })
     }
     var enclaves: []FedEnclave = []
-    var totW = 0
-    for ek in v.enclaves.keys() {
-        match v.enclaves.get(&ek) {
-            Some(en) { totW += if en.assignedShareWeight > 0 { en.assignedShareWeight } else { 100 } }
-            None {}
-        }
+    for er in &h.buildEnclaveRowsForVault(idx, "") {
+        append(mut &enclaves, FedEnclave{
+            service: er.service.clone(),
+            enclaveClass: er.enclaveClass.clone(),
+            coupling: er.coupling.clone(),
+            assignedShareWeight: er.assignedShareWeight,
+            assignedSharePct: er.assignedSharePct,
+            usedSharePct: er.usedSharePct,
+            urgentBudgetPct: er.urgentBudgetPct,
+            urgentUsedPct: er.urgentUsedPct,
+            memUsedMb: er.memUsedMb,
+            memQuotaMb: er.memQuotaMb,
+            status: er.status.clone()
+        })
     }
-    if totW <= 0 { totW = 100 }
-    for ek in v.enclaves.keys() {
-        match v.enclaves.get(&ek) {
-            Some(en) {
-                let w = if en.assignedShareWeight > 0 { en.assignedShareWeight } else { 100 }
-                let aPct = (w * 100) / totW
-                var uPct = en.usedSharePct
-                var qPct = 0
-                match v.wlm.get(&ek) {
-                    Some(wr) { qPct = wr.cpuQueuePct; if uPct == 0 { uPct = wr.cpuRunPct + wr.cpuQueuePct } }
-                    None {}
-                }
-                let st = if qPct >= 18 || (aPct > 0 && uPct > aPct + 12) { "THROTTLED" }
-                         else if (aPct > 0 && uPct >= aPct - 6 && uPct <= aPct) || (en.urgentBudgetPct > 0 && en.urgentUsedPct >= en.urgentBudgetPct - 3) { "NEAR CEILING" }
-                         else if aPct > 0 && uPct > aPct { "BORROWING" }
-                         else { "WITHIN SHARE" }
-                append(mut &enclaves, FedEnclave{
-                    service: en.service.clone(),
-                    enclaveClass: tenant.qosClassName(en.qosClass),
-                    coupling: tenant.couplingName(en.coupling),
-                    assignedShareWeight: w, assignedSharePct: aPct, usedSharePct: uPct,
-                    urgentBudgetPct: en.urgentBudgetPct, urgentUsedPct: en.urgentUsedPct,
-                    memUsedMb: en.memUsedMb, memQuotaMb: en.memQuotaMb, status: st
-                })
-            }
-            None {}
-        }
+    var sparkRows: []str = []
+    let evalNow = if v.latestTsNs > u64(0) { v.latestTsNs } else { u64(time.unixMillis()) * u64(1_000_000) }
+    for si in 0..len(v.tsdb.series) {
+        if len(sparkRows) >= 4 { break }
+        let s = &v.tsdb.series[si]
+        let disp = h.clusterName + "/" + s.service + " " + s.metric
+        let sr = v.tsdb.renderSparkRow(&s.key, &disp, "1h", evalNow)
+        if len(sr) > 0 { append(mut &sparkRows, sr) }
     }
 
     let snap = FedNodeSnapshot{
@@ -263,16 +257,18 @@ pub fn exportTenantNodeJson(
         logTotalRecords: int(v.logStore.totalIngested),
         flameTier1Samples: int(v.flame.tier1Samples), flameTier2Samples: int(v.flame.tier2Samples),
         otlpRecords: v.otlpRecords, promRecords: v.promRecords,
-        edges: edges, wlm: wlm, enclaves: enclaves, crashes: crashes, logHits: hits, flameRows: flames, alerts: alerts
+        edges: edges, wlm: wlm, enclaves: enclaves, crashes: crashes, logHits: hits,
+        flameRows: flames, alerts: alerts, sparkRows: sparkRows
     }
     return Ok(json.encode(&snap) + "\n")
 }
 
-// Authenticated, CRLF-safe, timeout-bounded peer fetch (fixes C1, C2, C6)!
+// Authenticated HMAC-V2, CRLF-safe, total-deadline-bounded peer fetch (C1, C2, H2, H4)!
 pub fn fetchPeerExport(
     addr: &str, authSecretHex: &str, principal: &tenant.WatchPrincipal, org: &str, team: &str, needle: &str
 ): Option[FedNodeSnapshot] {
     if !conf.isSafeName(org) || !conf.isSafeName(team) { return None }
+    let deadlineMs = time.unixMillis() + 2500
     let conn = match net.connectFor(addr, 1200) {
         Ok(c) { c }
         Err(_) { return None }
@@ -284,9 +280,12 @@ pub fn fetchPeerExport(
     let path = "/watch/node-export/" + conf.urlEncodeQuery(org) + "/" + conf.urlEncodeQuery(team) +
                "?q=" + conf.urlEncodeQuery(needle)
     if !conf.isSafeHttpToken(&path) { return None }
-    let mac = conf.computeWatchAuthMac(authSecretHex, scopeStr, &principal.orgName, &principal.teamName, principal.teamId, "GET", &path)
+    let tsSec = int(time.unixSeconds())
+    let mac = conf.computeWatchAuthMacV2(authSecretHex, scopeStr, &principal.orgName, &principal.teamName, principal.teamId, "GET", &path, tsSec, "")
     var authHdr = ""
-    if len(mac) > 0 { authHdr = "X-LexWatch-Auth: " + mac + "\r\n" }
+    if len(mac) > 0 {
+        authHdr = "X-LexWatch-Ts: " + tsSec.toStr() + "\r\nX-LexWatch-Auth: " + mac + "\r\n"
+    }
     let req = "GET " + path + " HTTP/1.1\r\nHost: " + addr + "\r\n" +
               authHdr +
               "X-LexWatch-Scope: " + scopeStr + "\r\n" +
@@ -298,7 +297,8 @@ pub fn fetchPeerExport(
     var raw: []byte = []
     var buf = array(4096, byte(0))
     while len(raw) < 524288 {
-        match conn.readFor(mut &buf, 1500) {
+        if time.unixMillis() >= deadlineMs { break }
+        match conn.readFor(mut &buf, 1200) {
             Ok(n) {
                 if n <= 0 { break }
                 for i in 0..n { append(mut &raw, buf[i]) }
@@ -338,6 +338,7 @@ pub fn mergeFederatedSnapshots(
     var logHits: []ui.UiLogHit = []
     var flameMap: FastMap[str, u64] = newFastMap()
     var alertRows: []ui.UiAlertRow = []
+    var sparkRows: []str = []
     var cTot = 0; var cSkip = 0; var cDec = 0
     var rawB: u64 = u64(0); var compB: u64 = u64(0); var totR: u64 = u64(0)
     var t1: u64 = u64(0); var t2: u64 = u64(0)
@@ -420,6 +421,9 @@ pub fn mergeFederatedSnapshots(
                 service: sn.node + "/" + a.service, detail: a.detail.clone(), status: "200 OK"
             })
         }
+        for sr in &sn.sparkRows {
+            if len(sparkRows) < 8 { append(mut &sparkRows, sr.clone()) }
+        }
     }
 
     let nh = len(logHits)
@@ -451,7 +455,7 @@ pub fn mergeFederatedSnapshots(
         logRawBytes: rawB, logCompBytes: compB, logTotalRecords: totR, logHits: logHits,
         flameTier1Samples: t1, flameTier2Samples: t2, flameCies: 0, flameFdes: 0, flameFlatRows: 0,
         flameRows: flameRows, alerts: alertRows, otlpRecords: otlp, promRecords: prom, deadManRejected: u64(0),
-        chartBlocks: [], sparkRows: []
+        chartBlocks: [], sparkRows: sparkRows
     }
     return ui.renderFocusedTriageLexDoc(&snap, view)
 }

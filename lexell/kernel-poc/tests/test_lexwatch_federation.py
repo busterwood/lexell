@@ -56,22 +56,29 @@ def http_call(port: int, method: str, path: str, body: str = "", headers: dict |
         return e.code, e.read().decode("utf-8", errors="replace")
 
 
-def sign_watch(secret_hex: str, scope: str, org: str, team: str, team_id: int, method: str, path: str) -> str:
-    msg = f"LEXWATCH-AUTH-V1:{scope}:{org}:{team}:{team_id}:{method}:{path}".encode("utf-8")
+def sign_watch_v2(secret_hex: str, scope: str, org: str, team: str, team_id: int, method: str, path: str, ts_sec: int, body: str = "") -> str:
+    body_sha = hashlib.sha256(body.encode("utf-8")).hexdigest()
+    msg = f"LEXWATCH-AUTH-V2\n{scope}\n{org}\n{team}\n{team_id}\n{method}\n{path}\n{ts_sec}\n{body_sha}".encode("utf-8")
     return hmac.new(secret_hex.encode("utf-8"), msg, hashlib.sha256).hexdigest()
 
 
-def internal_hdrs(secret_hex: str, method: str, path: str) -> dict:
-    return {"X-LexWatch-Auth": sign_watch(secret_hex, "internal", "*", "*", 0, method, path)}
+def internal_hdrs(secret_hex: str, method: str, path: str, body: str = "") -> dict:
+    ts = int(time.time())
+    return {
+        "X-LexWatch-Ts": str(ts),
+        "X-LexWatch-Auth": sign_watch_v2(secret_hex, "internal", "*", "*", 0, method, path, ts, body),
+    }
 
 
-def team_hdrs(secret_hex: str, org: str, team: str, team_id: int, method: str, path: str) -> dict:
+def team_hdrs(secret_hex: str, org: str, team: str, team_id: int, method: str, path: str, body: str = "") -> dict:
+    ts = int(time.time())
     return {
         "X-LexWatch-Scope": "team",
         "X-LexWatch-Org": org,
         "X-LexWatch-Team": team,
         "X-LexWatch-TeamId": str(team_id),
-        "X-LexWatch-Auth": sign_watch(secret_hex, "team", org, team, team_id, method, path),
+        "X-LexWatch-Ts": str(ts),
+        "X-LexWatch-Auth": sign_watch_v2(secret_hex, "team", org, team, team_id, method, path, ts, body),
     }
 
 
@@ -135,7 +142,7 @@ def main():
                     ("/internal/ingest/crash?org=acme&team=payments&svc=checkout&serviceId=10&sig=6&rip=4198400", f"PANIC node={idx} nil pointer\n"),
                     ("/internal/ingest/log?org=globex&team=trading&svc=desk&serviceId=20&stream=stdout", f"INFO order=FED-ORD-555 secret=GLOBEX-FED-LEAK-{idx}\n"),
                 ]:
-                    st_i, _ = http_call(port, "POST", p, body=b, headers=internal_hdrs(auth_secret, "POST", p))
+                    st_i, _ = http_call(port, "POST", p, body=b, headers=internal_hdrs(auth_secret, "POST", p, body=b))
                     if st_i != 200:
                         fail(f"node{idx} internal call {p} failed: {st_i}")
 
