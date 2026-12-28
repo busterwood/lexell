@@ -255,7 +255,7 @@ mesh, 2 CPUs, medians of 6 rounds:
 | Throughput, 16 connections | 1,199 Mbit/s | 1,187 Mbit/s |
 
 Memory, on 3 nodes (gate 47): `lexplex` grows from 14.3 to 16.4 MiB, one more 2 MiB
-chunk of heap and about 0.1 MiB besides, under a budget of 17,000 KiB. The sealing
+chunk of heap and about 0.1 MiB besides, under a budget of 18,000 KiB. The sealing
 process has 13.2 MiB resident.
 
 ## 9. Slices

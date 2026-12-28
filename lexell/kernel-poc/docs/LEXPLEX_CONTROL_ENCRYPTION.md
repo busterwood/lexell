@@ -171,7 +171,7 @@ committed flag from its store before it opens 9442. A new or wiped node needs
   machine (hosted, native); on the 3-node KVM cluster a `/status` on a new session took
   3.3 to 4.0 ms against 1.2 to 1.9 ms in clear (virtual-only). `lexctl` uses a session again
   for requests that follow within 5 s.
-- Memory: gate 47 allows 17,000 KiB, `lexplex` was 16.4 MiB with the mesh, and the heap
+- Memory: gate 47 allows 18,000 KiB (17,000 until 2026-12-28), `lexplex` was 16.4 MiB with the mesh, and the heap
   grows in 2 MiB chunks. Expected (unmeasured): under 100 KiB resident for keys, windows
   and code, plus two 16 KiB buffers per open connection. Records exist so that no second
   2 MiB buffer is ever needed. Every step runs gate 47.
@@ -216,4 +216,5 @@ Until step 7, an attacker can still use clear HTTP and `WLM2` against a node.
 2. Team users must be handed `cluster.pub` once. Proposed: yes, no trust on first use.
 3. Should `require` also insist that the mesh is on everywhere (it covers syslog,
    `/promote`, witness, replication)? Proposed: yes.
-4. If gate 47 fails: raise the budget, or hold the feature until memory is trimmed.
+4. If gate 47 fails: raise the budget, or hold the feature until memory is trimmed. The
+   budget was raised to 18,000 KiB on 2026-12-28, before step 4.

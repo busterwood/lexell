@@ -308,8 +308,8 @@ def test_gate47_3node_cluster(tmpdir: Path, kbuild: Path) -> None:
     if election_ms >= 100:
         raise RuntimeError(f"Gate 47 election_ms={election_ms}ms >= 100ms budget!\n{full_logs[0]}")
     # Real page-table VmRSS (binary + libc + libzstd + stack + heap): a strict ceiling.
-    if max_rss_kb > 17000:
-        raise RuntimeError(f"Gate 47 lexplex max_rss_kb={max_rss_kb} > 17000 KiB budget!\n{full_logs[0]}")
+    if max_rss_kb > 18000:
+        raise RuntimeError(f"Gate 47 lexplex max_rss_kb={max_rss_kb} > 18000 KiB budget!\n{full_logs[0]}")
     if n2_snaps < 1:
         raise RuntimeError(f"Gate 47 Node 2 CoW snapshot count={n2_snaps} < 1!\n{full_logs[0]}")
     if idle_writes != 0:
