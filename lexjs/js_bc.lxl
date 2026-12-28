@@ -208,6 +208,7 @@ pub const IC_FLAG_GLOBAL: u16        = 8
 pub const IC_FLAG_CLOSURE_BAG: u16   = 16
 pub const IC_FLAG_METH_CLOSURE: u16  = 32
 pub const IC_FLAG_METH_OWN: u16      = 64
+pub const IC_FLAG_METH_HOST: u16     = 96
 pub const IC_FLAG_GETTER: u16        = 128
 pub const IC_FLAG_SETTER: u16        = 256
 pub const IC_FLAG_MISSING: u16       = 512
@@ -240,6 +241,7 @@ pub const CIR_FLAG_SEEN_DICT: u64     = 1 << 7
 pub const CIR_FLAG_SEEN_MISSING: u64  = 1 << 8
 pub const CIR_FLAG_SEEN_DICT_NEW: u64 = 1 << 9
 pub const CIR_FLAG_SEEN_PRIM: u64     = 1 << 10
+pub const CIR_FLAG_SEEN_TRANS: u64    = 1 << 11
 
 pub const IC_ARENA_SIZE: int    = 512 * 1024 * 1024 // 512 MiB = 8.38M cache-line ICs (MAP_NORESERVE)
 
@@ -248,6 +250,7 @@ pub type IcArena = record {
     pub memAddr: int
     pub usedBytes: int
     pub warmSyms: []u64
+    pub warmAccSyms: []u64
     pub cacheIr: []u64
 }
 
@@ -255,7 +258,7 @@ pub fn newIcArena(): IcArena {
     let p = cMmapBc(nullPtr(), IC_ARENA_SIZE, 3, 0x4022, -1, 0) // RW, PRIVATE|ANON|NORESERVE
     let addr = cPtrAddrBc(p)
     if addr == 0 || addr == -1 { panic("js_bc: IC arena mmap failed") }
-    return IcArena{mem: p, memAddr: addr, usedBytes: 0, warmSyms: [], cacheIr: []}
+    return IcArena{mem: p, memAddr: addr, usedBytes: 0, warmSyms: [], warmAccSyms: [], cacheIr: []}
 }
 
 pub fn (a: mut &IcArena) markSymWarm(sym: u32) {
@@ -268,6 +271,25 @@ pub fn (a: &IcArena) isSymWarm(sym: u32): bool {
     let wi = int(sym >> 6)
     if wi >= len(a.warmSyms) { return false }
     return (a.warmSyms[wi] & (u64(1) << int(sym & u32(63)))) != u64(0)
+}
+
+pub fn (a: mut &IcArena) markAccSymWarm(sym: u32) {
+    let wi = int(sym >> 6)
+    while len(a.warmAccSyms) <= wi { append(mut &a.warmAccSyms, u64(0)) }
+    a.warmAccSyms[wi] = a.warmAccSyms[wi] | (u64(1) << int(sym & u32(63)))
+}
+
+pub fn (a: &IcArena) isAccSymWarm(sym: u32): bool {
+    let wi = int(sym >> 6)
+    if wi >= len(a.warmAccSyms) { return false }
+    return (a.warmAccSyms[wi] & (u64(1) << int(sym & u32(63)))) != u64(0)
+}
+
+pub fn (a: mut &IcArena) clearAccSymWarm(sym: u32) {
+    let wi = int(sym >> 6)
+    if wi < len(a.warmAccSyms) {
+        a.warmAccSyms[wi] = a.warmAccSyms[wi] & (~(u64(1) << int(sym & u32(63))))
+    }
 }
 
 pub fn (a: mut &IcArena) destroy() {
@@ -379,11 +401,18 @@ pub fn (a: &IcArena) getFlags(icBaseOff: int, icIdx: int): u16 {
 
 pub fn (a: mut &IcArena) setStateFlags(icBaseOff: int, icIdx: int, st: u16, fl: u16) {
     let byteOff = icBaseOff + icIdx * IC_BYTES + IC_OFF_STATE
+    let oldSt = u16(u32(cPeekI32Bc(a.mem, byteOff >> 2) & 0xFFFFFFFF) & u32(0xFFFF))
+    if st < oldSt {
+        for lane in int(st)..8 { a.setShape(icBaseOff, icIdx, lane, js_val.NO_SHAPE) }
+    }
     let nw = u32(st) | (u32(fl) << 16)
     cPokeI32Bc(a.mem, byteOff >> 2, int(js_val.u32BitsToI32(nw)))
     if st > u16(0) {
         let sym = a.getKeySym(icBaseOff, icIdx)
-        if sym != js_val.NO_SYM { a.markSymWarm(sym) }
+        if sym != js_val.NO_SYM {
+            a.markSymWarm(sym)
+            if fl == IC_FLAG_GETTER || fl == IC_FLAG_SETTER { a.markAccSymWarm(sym) }
+        }
     }
 }
 
@@ -498,8 +527,10 @@ pub type FunctionHeader = record {
     pub l2Compiled: bool
     pub l2Attempted: bool
     pub l2Deopts: byte
+    pub l2NonPropDeopts: byte
     pub l2DeoptPc: u32
     pub l2ExtraGcSlots: u16
+    pub l2LiveSlots: u16
     pub l2F64DepSids: []u32
     pub l2F64DepOverflow: bool
     pub tier1CodePtr: u64
@@ -513,6 +544,39 @@ pub type FunctionHeader = record {
     pub lazySrcIdx: int
     pub lazyStart: int
     pub lazyEnd: int
+}
+
+pub fn makeFunctionHeader(
+    fnId: u32,
+    name: str,
+    nameSym: js_val.SymId,
+    arity: u16,
+    localCount: u16,
+    frameSize: u16
+): FunctionHeader {
+    return FunctionHeader{
+        fnId: fnId, name: name, nameSym: nameSym, arity: arity,
+        localCount: localCount, frameSize: frameSize, isStrict: false,
+        isGenerator: false, isAsync: false, isClassMethod: false, isLeaf: false, hasLoops: false,
+        needsEnv: false, usesUpvals: false, envSlots: u16(0), envVarNames: [], stGlobalSyms: [],
+        code: [], consts: [], icBaseOff: 0, icCount: 0, excTable: [], switchTables: [],
+        floatMask: [], execMask: [], lbbvPcAddr: [], lbbvStubOff: [], lbbvMergeMask: [],
+        lbbvSitePc: [], lbbvSiteOff: [], lbbvSiteKind: [],
+        hotness: u32(0), tier1Compiled: false, tier1UsesR13: false, tier1SaveRsiRdi: false,
+        tier1Recompiles: byte(0), noLoopPin: false, needsCallMeta: true,
+        osrPcs: [], osrAddrs: [], l2OsrPcs: [], l2OsrAddrs: [],
+        directCallPatchOffs: [], directCallColdAddrs: [],
+        directRegCallPatchOffs: [], directRegCallColdAddrs: [],
+        codePtrGeneric: u64(0), codePtrExact: u64(0), l2RegEntry: u64(0),
+        codeHotBytes: 0, codeTotalBytes: 0,
+        protoObjOff: u32(0), ctorSchemaId: u32(0), ctorCap7: false,
+        forwardCtorSym: js_val.NO_SYM, newSites: [], srExtraSlots: u16(0),
+        l2Compiled: false, l2Attempted: false, l2Deopts: byte(0), l2NonPropDeopts: byte(0), l2DeoptPc: u32(0xFFFFFFFF),
+        l2ExtraGcSlots: u16(0), l2LiveSlots: u16(0), l2F64DepSids: [], l2F64DepOverflow: false,
+        tier1CodePtr: u64(0), feedback: emptyFeedback(),
+        srcUrl: "", srcLine: 0, srcCol: 0,
+        isLazy: false, lazySrcIdx: -1, lazyStart: 0, lazyEnd: 0
+    }
 }
 
 // Unified monotonic per-function FeedbackVector (Stage 1B):
