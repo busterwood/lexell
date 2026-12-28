@@ -1,0 +1,430 @@
+// user/lexwatch.lxl -- BatchBg user-space telemetry ring consumer (Phase 1 SMF collector)
+//
+// Attaches a 25-page (100 KiB) MAP_SHARED window per core via SYS_LEXELL_WATCH_ATTACH,
+// drops to QOS_BATCH_BG via SYS_LEXELL_SET_ENCLAVE, and drains LifecycleControlRing
+// with strict priority ahead of TelemetrySampleRing.
+
+import "binary"
+import "os"
+import "strings"
+import "time"
+
+extern "c" fn cSyscall(n: int, a1: int, a2: int, a3: int, a4: int, a5: int, a6: int): int as "syscall"
+extern "c" fn cCopyIn(dst: mut &[byte], src: int, n: int): int as "memmove"
+extern "c" fn cCopyOut(dst: int, src: &[byte], n: int): int as "mempcpy"
+
+const SYS_MMAP: int                = 9
+const SYS_MUNMAP: int              = 11
+const SYS_LEXELL_SET_ENCLAVE: int  = 1452
+const SYS_LEXELL_WATCH_ATTACH: int = 1483
+const SYS_LEXELL_WATCH_CTL: int    = 1484
+
+const WATCH_CTL_DETACH: int = 1
+const WATCH_CTL_STATUS: int = 2
+
+const QOS_BATCH_BG: int = 3
+
+pub const TELEMETRY_MAGIC: u32 = 0x4c57_5431 // "LWT1"
+pub const TELEMETRY_VER: u16   = 1
+
+pub const RING_CH_SAMPLE: byte  = 0
+pub const RING_CH_CONTROL: byte = 1
+
+pub const REC_PROCESS_EXIT: u16   = 1
+pub const REC_CRASH_SIGNAL: u16   = 2
+pub const REC_POLICY_DENY: u16    = 3
+pub const REC_VIP_LEASE_FLIP: u16 = 4
+pub const REC_PROFILE_TICK: u16   = 64
+pub const REC_FLOW_SAMPLE: u16    = 65
+pub const REC_WLM_DELAY: u16      = 66
+
+pub const PAGE_BYTES: int         = 4096
+pub const RECORD_BYTES: int       = 64
+pub const SAMPLE_PAGES: int       = 16
+pub const SAMPLE_SLOTS: int       = 1024
+pub const SAMPLE_MASK: int        = 1023
+pub const CONTROL_PAGES: int      = 8
+pub const CONTROL_SLOTS: int      = 512
+pub const CONTROL_MASK: int       = 511
+pub const TOTAL_WINDOW_PAGES: int = 25
+pub const WINDOW_BYTES: int       = TOTAL_WINDOW_PAGES * PAGE_BYTES
+
+// Control page cache-line offsets (must match kernel/telemetry.lxl TelemetryCtrlPage)
+const OFF_MAGIC: int               = 0
+const OFF_SCHEMA_VER: int          = 4
+const OFF_CORE_ID: int             = 6
+const OFF_NODE_ID: int             = 8
+const OFF_SAMPLE_CAP: int          = 12
+const OFF_CONTROL_CAP: int         = 16
+const OFF_RECORD_BYTES: int        = 20
+const OFF_SAMPLE_WRITE_SEQ: int    = 64
+const OFF_SAMPLE_DROPPED_PROD: int = 72
+const OFF_SAMPLE_EMITTED: int      = 80
+const OFF_SAMPLE_READ_SEQ: int     = 128
+const OFF_SAMPLE_DROPPED_CONS: int = 136
+const OFF_CONTROL_WRITE_IDX: int   = 192
+const OFF_CONTROL_DROPPED: int     = 200
+const OFF_CONTROL_EMITTED: int     = 208
+const OFF_CONTROL_READ_IDX: int    = 256
+
+const SAMPLE_BASE_OFF: int  = PAGE_BYTES
+const CONTROL_BASE_OFF: int = (1 + SAMPLE_PAGES) * PAGE_BYTES
+
+pub type DecodedRecord = value record {
+    pub timestampNs: u64
+    pub serviceId: u32
+    pub instanceId: u32
+    pub seq: u32
+    pub nodeId: u16
+    pub recType: u16
+    pub schemaVer: u16
+    pub coreId: byte
+    pub qosClass: byte
+    pub channel: byte
+    pub payloadLen: byte
+    pub flags: u16
+    pub payload: [32]byte
+}
+
+pub type RingStats = value record {
+    pub sampleEmitted: u64
+    pub sampleDroppedProd: u64
+    pub sampleDroppedCons: u64
+    pub sampleDrained: u64
+    pub controlEmitted: u64
+    pub controlDropped: u64
+    pub controlDrained: u64
+}
+
+pub type WatchWindow = record {
+    pub baseAddr: int
+    pub mappedByKernel: bool
+    pub sampleCap: int
+    pub controlCap: int
+    pub sampleDrained: u64
+    pub controlDrained: u64
+    wordBuf: []byte
+    slotBuf: []byte
+}
+
+fn (w: mut &WatchWindow) loadU32(off: int): u32 {
+    let _r = cCopyIn(mut &w.wordBuf, w.baseAddr + off, 4)
+    return u32(binary.readU32LE(&w.wordBuf, 0))
+}
+
+fn (w: mut &WatchWindow) loadU64(off: int): u64 {
+    let _r = cCopyIn(mut &w.wordBuf, w.baseAddr + off, 8)
+    return binary.readU64LE(&w.wordBuf, 0)
+}
+
+fn (w: mut &WatchWindow) storeU32(off: int, val: u32) {
+    binary.setU32LE(mut &w.wordBuf, 0, int(val))
+    let _r = cCopyOut(w.baseAddr + off, &w.wordBuf[0..4], 4)
+}
+
+fn putU64LE(buf: mut &[]byte, at: int, val: u64) {
+    binary.setU32LE(mut &buf, at, int(val & u64(0xffff_ffff)))
+    binary.setU32LE(mut &buf, at + 4, int((val >> 32) & u64(0xffff_ffff)))
+}
+
+fn (w: mut &WatchWindow) storeU64(off: int, val: u64) {
+    putU64LE(mut &w.wordBuf, 0, val)
+    let _r = cCopyOut(w.baseAddr + off, &w.wordBuf[0..8], 8)
+}
+
+fn decodeSlotBytes(buf: &[byte], seqOverride: u32): DecodedRecord {
+    var payload: [32]byte = [0; 32]
+    for i in 0..32 { payload[i] = buf[32 + i] }
+    return DecodedRecord{
+        timestampNs: binary.readU64LE(buf, 0),
+        serviceId: u32(binary.readU32LE(buf, 8)),
+        instanceId: u32(binary.readU32LE(buf, 12)),
+        seq: seqOverride,
+        nodeId: u16(binary.readU16LE(buf, 20)),
+        recType: u16(binary.readU16LE(buf, 22)),
+        schemaVer: u16(binary.readU16LE(buf, 24)),
+        coreId: buf[26],
+        qosClass: buf[27],
+        channel: buf[28],
+        payloadLen: buf[29],
+        flags: u16(binary.readU16LE(buf, 30)),
+        payload: payload
+    }
+}
+
+pub fn enterBatchBg() {
+    let _ = cSyscall(SYS_LEXELL_SET_ENCLAVE, QOS_BATCH_BG, 0, 0, 0, 0, 0)
+}
+
+pub fn attachKernelWindow(nodeId: int): Result[WatchWindow, str] {
+    // PROT_READ | PROT_WRITE (3), MAP_SHARED | MAP_ANONYMOUS (0x21)
+    let base = cSyscall(SYS_MMAP, 0, WINDOW_BYTES, 3, 0x21, -1, 0)
+    if base <= 0 { return Err("mmap MAP_SHARED failed") }
+    let zeroPage = array(PAGE_BYTES, byte(0))
+    for p in 0..TOTAL_WINDOW_PAGES {
+        let _w = cCopyOut(base + p * PAGE_BYTES, &zeroPage, PAGE_BYTES)
+    }
+    let rc = cSyscall(SYS_LEXELL_WATCH_ATTACH, base, nodeId & 0xffff, 0, 0, 0, 0)
+    if rc != 0 {
+        let _u = cSyscall(SYS_MUNMAP, base, WINDOW_BYTES, 0, 0, 0, 0)
+        return Err("SYS_LEXELL_WATCH_ATTACH failed: " + rc.toStr())
+    }
+    var win = WatchWindow{
+        baseAddr: base,
+        mappedByKernel: true,
+        sampleCap: SAMPLE_SLOTS,
+        controlCap: CONTROL_SLOTS,
+        sampleDrained: 0,
+        controlDrained: 0,
+        wordBuf: array(8, byte(0)),
+        slotBuf: array(RECORD_BYTES, byte(0))
+    }
+    let magic = win.loadU32(OFF_MAGIC)
+    if magic != TELEMETRY_MAGIC {
+        win.close()
+        return Err("telemetry ctrl page magic mismatch")
+    }
+    return Ok(win)
+}
+
+pub fn (w: mut &WatchWindow) close() {
+    if w.baseAddr == 0 { return }
+    if w.mappedByKernel {
+        let _d = cSyscall(SYS_LEXELL_WATCH_CTL, WATCH_CTL_DETACH, 0, 0, 0, 0, 0)
+    }
+    let _u = cSyscall(SYS_MUNMAP, w.baseAddr, WINDOW_BYTES, 0, 0, 0, 0)
+    w.baseAddr = 0
+    w.mappedByKernel = false
+}
+
+pub fn (w: mut &WatchWindow) popControl(): Option[DecodedRecord] {
+    let r = w.loadU32(OFF_CONTROL_READ_IDX)
+    let wr = w.loadU32(OFF_CONTROL_WRITE_IDX)
+    if r == wr { return None }
+    let slotIdx = int(r) & CONTROL_MASK
+    let slotOff = CONTROL_BASE_OFF + slotIdx * RECORD_BYTES
+    let _c = cCopyIn(mut &w.slotBuf, w.baseAddr + slotOff, RECORD_BYTES)
+    let seq = u32(binary.readU32LE(&w.slotBuf, 16))
+    let rec = decodeSlotBytes(&w.slotBuf, seq)
+    w.storeU32(OFF_CONTROL_READ_IDX, r +% u32(1))
+    w.controlDrained = w.controlDrained +% u64(1)
+    return Some(rec)
+}
+
+pub fn (w: mut &WatchWindow) popSample(): Option[DecodedRecord] {
+    let cap = u32(w.sampleCap)
+    for _attempt in 0..8 {
+        let wSeq = w.loadU32(OFF_SAMPLE_WRITE_SEQ)
+        var rSeq = w.loadU32(OFF_SAMPLE_READ_SEQ)
+        if rSeq == wSeq { return None }
+        let avail = wSeq -% rSeq
+        if avail > cap {
+            let skip = avail - cap
+            let prevDrop = w.loadU64(OFF_SAMPLE_DROPPED_CONS)
+            w.storeU64(OFF_SAMPLE_DROPPED_CONS, prevDrop +% u64(skip))
+            rSeq = wSeq -% cap
+            w.storeU32(OFF_SAMPLE_READ_SEQ, rSeq)
+        }
+        let wantSeq = rSeq +% u32(1)
+        let wantEven = wantSeq << 1
+        let slotIdx = int(wantSeq -% u32(1)) & SAMPLE_MASK
+        let slotOff = SAMPLE_BASE_OFF + slotIdx * RECORD_BYTES
+        let s1 = w.loadU32(slotOff + 16)
+        if (s1 & u32(1)) != u32(0) || s1 != wantEven {
+            let w2 = w.loadU32(OFF_SAMPLE_WRITE_SEQ)
+            let newR = if (w2 -% rSeq) > cap { w2 -% cap } else { wantSeq }
+            let prevDrop = w.loadU64(OFF_SAMPLE_DROPPED_CONS)
+            w.storeU64(OFF_SAMPLE_DROPPED_CONS, prevDrop +% u64(newR -% rSeq))
+            w.storeU32(OFF_SAMPLE_READ_SEQ, newR)
+            continue
+        }
+        let _c = cCopyIn(mut &w.slotBuf, w.baseAddr + slotOff, RECORD_BYTES)
+        let s2 = w.loadU32(slotOff + 16)
+        if s2 != s1 {
+            let w2 = w.loadU32(OFF_SAMPLE_WRITE_SEQ)
+            let newR = if (w2 -% rSeq) > cap { w2 -% cap } else { wantSeq }
+            let prevDrop = w.loadU64(OFF_SAMPLE_DROPPED_CONS)
+            w.storeU64(OFF_SAMPLE_DROPPED_CONS, prevDrop +% u64(newR -% rSeq))
+            w.storeU32(OFF_SAMPLE_READ_SEQ, newR)
+            continue
+        }
+        let rec = decodeSlotBytes(&w.slotBuf, wantSeq)
+        w.storeU32(OFF_SAMPLE_READ_SEQ, wantSeq)
+        w.sampleDrained = w.sampleDrained +% u64(1)
+        return Some(rec)
+    }
+    return None
+}
+
+// Strict-priority drain: drains LifecycleControlRing before TelemetrySampleRing.
+pub fn (w: mut &WatchWindow) popNextPriority(): Option[DecodedRecord] {
+    match w.popControl() {
+        Some(rec) { return Some(rec) }
+        None { return w.popSample() }
+    }
+}
+
+pub fn (w: mut &WatchWindow) stats(): RingStats {
+    return RingStats{
+        sampleEmitted: w.loadU64(OFF_SAMPLE_EMITTED),
+        sampleDroppedProd: w.loadU64(OFF_SAMPLE_DROPPED_PROD),
+        sampleDroppedCons: w.loadU64(OFF_SAMPLE_DROPPED_CONS),
+        sampleDrained: w.sampleDrained,
+        controlEmitted: w.loadU64(OFF_CONTROL_EMITTED),
+        controlDropped: w.loadU64(OFF_CONTROL_DROPPED),
+        controlDrained: w.controlDrained
+    }
+}
+
+// ---- Local self-test (no LexKernel required; exercises exact ABI & priority drain)
+
+fn simWriteSample(w: mut &WatchWindow, seq: u32, tsNs: u64, svcId: u32, qos: byte) {
+    let slotIdx = int(seq -% u32(1)) & SAMPLE_MASK
+    let slotOff = SAMPLE_BASE_OFF + slotIdx * RECORD_BYTES
+    var buf = array(RECORD_BYTES, byte(0))
+    putU64LE(mut &buf, 0, tsNs)
+    binary.setU32LE(mut &buf, 8, int(svcId))
+    binary.setU32LE(mut &buf, 12, int(seq))
+    binary.setU32LE(mut &buf, 16, int(seq << 1))
+    binary.setU16LE(mut &buf, 20, 7)
+    binary.setU16LE(mut &buf, 22, int(REC_PROFILE_TICK))
+    binary.setU16LE(mut &buf, 24, int(TELEMETRY_VER))
+    buf[26] = byte(0)
+    buf[27] = qos
+    buf[28] = RING_CH_SAMPLE
+    buf[29] = byte(8)
+    let _c = cCopyOut(w.baseAddr + slotOff, &buf, RECORD_BYTES)
+    let prevEm = w.loadU64(OFF_SAMPLE_EMITTED)
+    w.storeU64(OFF_SAMPLE_EMITTED, prevEm +% u64(1))
+    w.storeU32(OFF_SAMPLE_WRITE_SEQ, seq)
+}
+
+fn simWriteControl(w: mut &WatchWindow, idx: u32, tsNs: u64, svcId: u32, recType: u16) {
+    let slotIdx = int(idx) & CONTROL_MASK
+    let slotOff = CONTROL_BASE_OFF + slotIdx * RECORD_BYTES
+    var buf = array(RECORD_BYTES, byte(0))
+    putU64LE(mut &buf, 0, tsNs)
+    binary.setU32LE(mut &buf, 8, int(svcId))
+    binary.setU32LE(mut &buf, 12, int(idx +% u32(1)))
+    binary.setU32LE(mut &buf, 16, int(idx +% u32(1)))
+    binary.setU16LE(mut &buf, 20, 7)
+    binary.setU16LE(mut &buf, 22, int(recType))
+    binary.setU16LE(mut &buf, 24, int(TELEMETRY_VER))
+    buf[26] = byte(0)
+    buf[27] = byte(1)
+    buf[28] = RING_CH_CONTROL
+    buf[29] = byte(16)
+    let _c = cCopyOut(w.baseAddr + slotOff, &buf, RECORD_BYTES)
+    let prevEm = w.loadU64(OFF_CONTROL_EMITTED)
+    w.storeU64(OFF_CONTROL_EMITTED, prevEm +% u64(1))
+    w.storeU32(OFF_CONTROL_WRITE_IDX, idx +% u32(1))
+}
+
+fn runSelfTest(): int {
+    let base = cSyscall(SYS_MMAP, 0, WINDOW_BYTES, 3, 0x22, -1, 0)
+    if base <= 0 {
+        eprintln("lexwatch selftest: mmap failed")
+        return 1
+    }
+    var win = WatchWindow{
+        baseAddr: base,
+        mappedByKernel: false,
+        sampleCap: SAMPLE_SLOTS,
+        controlCap: CONTROL_SLOTS,
+        sampleDrained: 0,
+        controlDrained: 0,
+        wordBuf: array(8, byte(0)),
+        slotBuf: array(RECORD_BYTES, byte(0))
+    }
+    win.storeU32(OFF_MAGIC, TELEMETRY_MAGIC)
+    win.storeU32(OFF_SAMPLE_CAP, u32(SAMPLE_SLOTS))
+    win.storeU32(OFF_CONTROL_CAP, u32(CONTROL_SLOTS))
+    win.storeU32(OFF_RECORD_BYTES, u32(RECORD_BYTES))
+
+    // Flood 5,000 samples interleaved with 16 lifecycle control events while consumer sleeps.
+    var ctlCount: u32 = 0
+    for i in 1..5001 {
+        simWriteSample(mut &win, u32(i), u64(i) * u64(1000), u32(101), byte(2))
+        if (i % 300) == 0 {
+            simWriteControl(mut &win, ctlCount, u64(i) * u64(1000), u32(202), REC_POLICY_DENY)
+            ctlCount = ctlCount +% u32(1)
+        }
+    }
+
+    // Drain via popNextPriority: all 16 control records MUST arrive first, then 1,024 latest samples.
+    var sawCtl: u32 = 0
+    var sawSample: u32 = 0
+    var firstSampleSeq: u32 = 0
+    var lastSampleSeq: u32 = 0
+    while true {
+        match win.popNextPriority() {
+            Some(rec) {
+                if rec.channel == RING_CH_CONTROL {
+                    if sawSample != u32(0) {
+                        eprintln("lexwatch selftest: sample drained before control!")
+                        win.close()
+                        return 2
+                    }
+                    sawCtl = sawCtl +% u32(1)
+                } else {
+                    if firstSampleSeq == u32(0) { firstSampleSeq = rec.seq }
+                    lastSampleSeq = rec.seq
+                    sawSample = sawSample +% u32(1)
+                }
+            }
+            None { break }
+        }
+    }
+    let st = win.stats()
+    win.close()
+    if sawCtl != ctlCount || sawSample != u32(SAMPLE_SLOTS) ||
+       firstSampleSeq != u32(5000 - SAMPLE_SLOTS + 1) || lastSampleSeq != u32(5000) ||
+       st.sampleDroppedCons != u64(5000 - SAMPLE_SLOTS) || st.controlDropped != u64(0) {
+        eprintln("lexwatch selftest: mismatch ctl=" + sawCtl.toStr() + " smp=" + sawSample.toStr() +
+                 " drop=" + st.sampleDroppedCons.toStr())
+        return 3
+    }
+    println("PASS lexwatch selftest: control=" + sawCtl.toStr() + "/" + ctlCount.toStr() +
+            " (0 drops), samples=" + sawSample.toStr() + " (dropped=" + st.sampleDroppedCons.toStr() +
+            ", seq=" + firstSampleSeq.toStr() + ".." + lastSampleSeq.toStr() + ")")
+    return 0
+}
+
+fn main() {
+    let args = os.arguments()
+    var nodeId = 0
+    for a in &args {
+        if a == "--selftest" {
+            exit(runSelfTest())
+        }
+        if strings.startsWith(a, "--node=") {
+            nodeId = strings.parseIntOpt(&a[7..len(a)]).unwrapOr(0)
+        }
+    }
+    enterBatchBg()
+    match attachKernelWindow(nodeId) {
+        Ok(winInit) {
+            var win = winInit
+            var idleMs = 1
+            while true {
+                var drained = 0
+                while drained < 256 {
+                    match win.popNextPriority() {
+                        Some(_) { drained += 1 }
+                        None { break }
+                    }
+                }
+                if drained == 0 {
+                    time.sleepMs(idleMs)
+                    if idleMs < 20 { idleMs += 1 }
+                } else {
+                    idleMs = 1
+                }
+            }
+        }
+        Err(e) {
+            eprintln("lexwatch: " + e)
+            exit(1)
+        }
+    }
+}

@@ -40,6 +40,7 @@ import "./net"
 import "./vfs"
 import "./diskq"
 import "./hotswap"
+import "./telemetry"
 
 pub fn bspMain(
     a: &ring.KernelMsg,
@@ -111,7 +112,11 @@ pub fn bspMain(
     c27: &ring.FdProxyAckCmd,
     q1: &lexfs.LexFsChanState,
     q2: &lexfs.LexFsOvPage,
-    q3: &diskq.Acct
+    q3: &diskq.Acct,
+    th0: &telemetry.TelemetryHdr,
+    tr0: &telemetry.TelemetryRecord,
+    tc0: &telemetry.TelemetryCtrlPage,
+    ct0: &telemetry.CoreTelemetry
 ): u64 {
     let x = match b.tryPop() { Some(msg) { u64(msg.opcode) } None { 0 } }
     return x + u64(a.opcode) + u64(c.hhdmBase) + u64(d.rax) + u64(e.mm.brkBase) + u64(as0.brkBase) +
@@ -136,7 +141,8 @@ pub fn bspMain(
         c12.physAddr + u64(c13.callerTcbIdx) + c14.physAddr2 + u64(c15.tcbIdx) +
         u64(c16.callerSlot) + c17.status + c18.cr3 + c19.cr3 + c20.epoch +
         c21.childRsp + u64(c23.seq) + u64(c25.vec) +
-        c26.cr3 + c27.retRax + u64(q1.share.lastKey) + q2.next + q3.present
+        c26.cr3 + c27.retRax + u64(q1.share.lastKey) + q2.next + q3.present +
+        th0.timestampNs + u64(tr0.hdr.recType) + u64(tc0.magic) + u64(ct0.active)
 }
 """
 
@@ -780,6 +786,60 @@ ABI_SPECS = [
     ("LexFsChanState", "lexfs_LexFsChanState", None, lexfs_const("LEXFS_CHAN_STATE_PAGES") * 4096, {}),
     ("LexFsOvPage", "lexfs_LexFsOvPage", None, 4096, {}),
     ("DiskqAcct", "diskq_Acct", None, lexfs_const("LEXFS_ACCT_PAGES") * 4096, {}),
+    ("TelemetryHdr", "telemetry_TelemetryHdr", 32, 32, {
+        "f_timestampNs": 0,
+        "f_serviceId": 8,
+        "f_instanceId": 12,
+        "f_seq": 16,
+        "f_nodeId": 20,
+        "f_recType": 22,
+        "f_schemaVer": 24,
+        "f_coreId": 26,
+        "f_qosClass": 27,
+        "f_channel": 28,
+        "f_payloadLen": 29,
+        "f_flags": 30,
+    }),
+    ("TelemetryRecord", "telemetry_TelemetryRecord", 64, 64, {
+        "f_hdr": 0,
+        "f_payload": 32,
+    }),
+    ("TelemetryCtrlPage", "telemetry_TelemetryCtrlPage", 320, 4096, {
+        "f_magic": 0,
+        "f_schemaVer": 4,
+        "f_coreId": 6,
+        "f_nodeId": 8,
+        "f_sampleCap": 12,
+        "f_controlCap": 16,
+        "f_recordBytes": 20,
+        "f_sampleWriteSeq": 64,
+        "f_sampleDroppedProd": 72,
+        "f_sampleEmitted": 80,
+        "f_sampleReadSeq": 128,
+        "f_sampleDroppedCons": 136,
+        "f_controlWriteIdx": 192,
+        "f_controlDropped": 200,
+        "f_controlEmitted": 208,
+        "f_controlReadIdx": 256,
+        "f_wakeNeeded": 260,
+    }),
+    ("CoreTelemetry", "telemetry_CoreTelemetry", 72, 72, {
+        "f_active": 0,
+        "f_coreId": 1,
+        "f_nodeId": 2,
+        "f_sampleMask": 4,
+        "f_controlMask": 8,
+        "f_sampleSeq": 12,
+        "f_controlWriteIdx": 16,
+        "f_sampleDropApprox": 24,
+        "f_controlDropped": 32,
+        "f_cr3": 40,
+        "f_ctrlPhys": 48,
+        "f_dirPhys": 56,
+        "f_totalPages": 64,
+        "f_samplePages": 68,
+        "f_controlPages": 70,
+    }),
 ]
 
 
@@ -912,7 +972,7 @@ def verify_import_graph() -> None:
     lower_tier = {
         "pmm", "vm", "vm_ept", "uart", "wlm", "ffdc", "ring", "acpi",
         "iommu", "vfio", "nvme", "virtio_blk", "virtio_net", "net",
-        "pipe", "vfs", "lexfs", "lexring", "elf", "uaccess", "shmpin", "netpol",
+        "pipe", "vfs", "lexfs", "lexring", "elf", "uaccess", "shmpin", "netpol", "telemetry",
     }
     upper_tier = {
         "tcb", "cold", "proc", "sched", "syscall", "syscall_net",

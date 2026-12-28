@@ -1,0 +1,547 @@
+// kernel/telemetry.lxl -- Split-channel lock-free binary telemetry rings (SMF spine)
+//
+// Two strictly isolated per-core SPSC shared-memory rings between Ring 0 (sole producer)
+// and user-space BatchBg LexWatch (sole consumer):
+//   1. TelemetrySampleRing  (1024 x 64 B = 64 KiB): loss-tolerant overwrite-oldest ring
+//      for high-frequency profiling/flow/WLM samples. Uses odd/even sequence fencing per
+//      slot so the consumer detects overwrites with zero LOCK instructions and zero stalls.
+//   2. LifecycleControlRing (512 x 64 B = 32 KiB): dedicated non-evicting FIFO ring for
+//      low-rate, high-value lifecycle events (ProcessExit, CrashSignal, PolicyDeny,
+//      VipLeaseFlip) so sample bursts can never evict security/crash records.
+//
+// Hard invariants:
+//   - Zero heap allocation, zero blocking loops, zero LOCK instructions in hot-path emit.
+//   - Every producer and consumer index sits on its own 64-byte cache line (0 false sharing).
+//   - Shared pages are validated and ref-counted via shmpin.pinSharedPages; detach unpins all.
+import "arch"
+import "./pmm"
+import "./wlm"
+import "./ring"
+import "./shmpin"
+
+pub const SYS_LEXELL_WATCH_ATTACH: u64 = 1483
+pub const SYS_LEXELL_WATCH_CTL: u64    = 1484
+
+pub const WATCH_CTL_DETACH: u64 = 1
+pub const WATCH_CTL_STATUS: u64 = 2
+
+pub const TELEMETRY_MAGIC: u32 = 0x4c57_5431 // "LWT1"
+pub const TELEMETRY_VER: u16   = 1
+
+pub const RING_CH_SAMPLE: byte  = 0 // TelemetrySampleRing (loss-tolerant overwrite)
+pub const RING_CH_CONTROL: byte = 1 // LifecycleControlRing (high-priority non-evicting FIFO)
+
+// LifecycleControlRing record types (1..63)
+pub const REC_PROCESS_EXIT: u16   = 1
+pub const REC_CRASH_SIGNAL: u16   = 2
+pub const REC_POLICY_DENY: u16    = 3
+pub const REC_VIP_LEASE_FLIP: u16 = 4
+
+// TelemetrySampleRing record types (64..127)
+pub const REC_PROFILE_TICK: u16   = 64
+pub const REC_FLOW_SAMPLE: u16    = 65
+pub const REC_WLM_DELAY: u16      = 66
+
+pub const REC_F_TRUNCATED: u16 = 1 << 0
+pub const REC_F_WRAP_MARK: u16 = 1 << 1
+pub const REC_F_OOM_KILL: u16  = 1 << 2
+
+pub const RECORD_BYTES: u32       = 64
+pub const RECORDS_PER_PAGE: u32   = 64
+pub const SAMPLE_PAGES: int       = 16
+pub const SAMPLE_SLOTS: u32       = 1024
+pub const SAMPLE_MASK: u32        = 1023
+pub const CONTROL_PAGES: int      = 8
+pub const CONTROL_SLOTS: u32      = 512
+pub const CONTROL_MASK: u32       = 511
+pub const DATA_PAGES: int         = 24   // 16 sample + 8 control
+pub const TOTAL_WINDOW_PAGES: int = 25   // 1 ctrl + 16 sample + 8 control (<= 32 shmpin limit)
+
+// Exact 32-byte versioned binary record header (0 implicit padding bytes).
+pub type TelemetryHdr = extern value record {
+    pub timestampNs: u64  // +0  : monotonic virtual/TSC nanoseconds
+    pub serviceId: u32    // +8  : ServiceCtx.serviceId (0 = host/system)
+    pub instanceId: u32   // +12 : (serviceGen << 16) | tgid
+    pub seq: u32          // +16 : per-core, per-channel sequence (sample slot: LSB=1 while writing)
+    pub nodeId: u16       // +20 : cluster node ID
+    pub recType: u16      // +22 : REC_* discriminant
+    pub schemaVer: u16    // +24 : TELEMETRY_VER (1)
+    pub coreId: byte      // +26 : producing CPU core ID
+    pub qosClass: byte    // +27 : wlm.QOS_* (0..3)
+    pub channel: byte     // +28 : RING_CH_SAMPLE or RING_CH_CONTROL
+    pub payloadLen: byte  // +29 : valid bytes in payload[0..32]
+    pub flags: u16        // +30 : REC_F_*
+}
+
+// Exact 64-byte (1 cache line) fixed ring slot; 64 records per 4 KiB page.
+pub type TelemetryRecord = extern value record {
+    pub hdr: TelemetryHdr // +0..31
+    pub payload: [32]byte // +32..63
+}
+
+// Exact 320-byte (5 cache lines) shared control page; each writer owns its own cache line.
+pub type TelemetryCtrlPage = extern value record {
+    // CL 0 (+0..63): immutable schema & ring geometry (written once at attach)
+    pub magic: u32            // +0
+    pub schemaVer: u16        // +4
+    pub coreId: byte          // +6
+    pub padHdr0: byte         // +7
+    pub nodeId: u16           // +8
+    pub padHdr1: u16          // +10
+    pub sampleCap: u32        // +12
+    pub controlCap: u32       // +16
+    pub recordBytes: u32      // +20
+    pub flags: u32            // +24
+    pub padCL0: [36]byte      // +28..63
+
+    // CL 1 (+64..127): TelemetrySampleRing producer state (Kernel Core k only)
+    pub sampleWriteSeq: u32   // +64
+    pub padCL1a: u32          // +68
+    pub sampleDroppedProd: u64 // +72
+    pub sampleEmitted: u64    // +80
+    pub padCL1b: [40]byte     // +88..127
+
+    // CL 2 (+128..191): TelemetrySampleRing consumer state (User-space LexWatch only)
+    pub sampleReadSeq: u32    // +128
+    pub padCL2a: u32          // +132
+    pub sampleDroppedCons: u64 // +136
+    pub padCL2b: [48]byte     // +144..191
+
+    // CL 3 (+192..255): LifecycleControlRing producer state (Kernel Core k only)
+    pub controlWriteIdx: u32  // +192
+    pub padCL3a: u32          // +196
+    pub controlDropped: u64   // +200
+    pub controlEmitted: u64   // +208
+    pub padCL3b: [40]byte     // +216..255
+
+    // CL 4 (+256..319): LifecycleControlRing consumer state (User-space LexWatch only)
+    pub controlReadIdx: u32   // +256
+    pub wakeNeeded: u32       // +260
+    pub padCL4: [56]byte      // +264..319
+}
+
+// Exact 72-byte per-core telemetry attachment handle (embedded in CoreColdState).
+pub type CoreTelemetry = extern value record {
+    pub active: byte           // +0
+    pub coreId: byte           // +1
+    pub nodeId: u16            // +2
+    pub sampleMask: u32        // +4
+    pub controlMask: u32       // +8
+    pub sampleSeq: u32         // +12
+    pub controlWriteIdx: u32   // +16
+    pub pad0: u32              // +20
+    pub sampleDropApprox: u64  // +24
+    pub controlDropped: u64    // +32
+    pub cr3: u64               // +40
+    pub ctrlPhys: u64          // +48
+    pub dirPhys: u64           // +56
+    pub totalPages: u32        // +64
+    pub samplePages: u16       // +68
+    pub controlPages: u16      // +70
+}
+
+pub fn (TelemetryHdr) empty(): TelemetryHdr {
+    return TelemetryHdr{
+        timestampNs: 0, serviceId: 0, instanceId: 0, seq: 0,
+        nodeId: 0, recType: 0, schemaVer: TELEMETRY_VER,
+        coreId: 0, qosClass: wlm.QOS_INTERACTIVE, channel: 0, payloadLen: 0, flags: 0
+    }
+}
+
+pub fn (TelemetryRecord) empty(): TelemetryRecord {
+    return TelemetryRecord{hdr: TelemetryHdr.empty(), payload: [0; 32]}
+}
+
+pub fn (CoreTelemetry) empty(): CoreTelemetry {
+    return CoreTelemetry{
+        active: 0, coreId: 0, nodeId: 0,
+        sampleMask: SAMPLE_MASK, controlMask: CONTROL_MASK,
+        sampleSeq: 0, controlWriteIdx: 0, pad0: 0,
+        sampleDropApprox: 0, controlDropped: 0,
+        cr3: 0, ctrlPhys: 0, dirPhys: 0,
+        totalPages: 0, samplePages: 0, controlPages: 0
+    }
+}
+
+pub fn (t: mut &CoreTelemetry) reset() {
+    t.active = 0
+    t.coreId = 0
+    t.nodeId = 0
+    t.sampleMask = SAMPLE_MASK
+    t.controlMask = CONTROL_MASK
+    t.sampleSeq = 0
+    t.controlWriteIdx = 0
+    t.pad0 = 0
+    t.sampleDropApprox = 0
+    t.controlDropped = 0
+    t.cr3 = 0
+    t.ctrlPhys = 0
+    t.dirPhys = 0
+    t.totalPages = 0
+    t.samplePages = 0
+    t.controlPages = 0
+}
+
+pub fn makeInstanceId(serviceGen: u32, pid: u32): u32 {
+    return ((serviceGen & 0xffff) << 16) | (pid & 0xffff)
+}
+
+// ---- Typed payload encoders (zero-alloc, little-endian, <= 32 bytes)
+
+pub fn encodeProcessExit(pid: u32, tid: u32, exitCode: u32, termSig: u32, utimeTicks: u32, memPages: u32): [32]byte {
+    var p: [32]byte = [0; 32]
+    ring.putU32LE(mut &p, 0, pid)
+    ring.putU32LE(mut &p, 4, tid)
+    ring.putU32LE(mut &p, 8, exitCode)
+    ring.putU32LE(mut &p, 12, termSig)
+    ring.putU32LE(mut &p, 16, utimeTicks)
+    ring.putU32LE(mut &p, 20, memPages)
+    return p
+}
+
+pub fn encodeCrashSignal(pid: u32, tid: u32, sig: u32, faultCode: i32, rip: u64, cr2: u64): [32]byte {
+    var p: [32]byte = [0; 32]
+    ring.putU32LE(mut &p, 0, pid)
+    ring.putU32LE(mut &p, 4, tid)
+    ring.putU32LE(mut &p, 8, sig)
+    ring.putI32LE(mut &p, 12, faultCode)
+    ring.putU64LE(mut &p, 16, rip)
+    ring.putU64LE(mut &p, 24, cr2)
+    return p
+}
+
+pub fn encodePolicyDeny(
+    srcTeam: u16, srcSvcSlot: u16, proto: byte, isVip: byte, dstPort: u16,
+    dstIp: u32, dstServiceId: u32, errnoVal: u32
+): [32]byte {
+    var p: [32]byte = [0; 32]
+    ring.putU16LE(mut &p, 0, srcTeam)
+    ring.putU16LE(mut &p, 2, srcSvcSlot)
+    p[4] = proto
+    p[5] = isVip
+    ring.putU16LE(mut &p, 6, dstPort)
+    ring.putU32LE(mut &p, 8, dstIp)
+    ring.putU32LE(mut &p, 12, dstServiceId)
+    ring.putU32LE(mut &p, 16, errnoVal)
+    return p
+}
+
+pub fn encodeVipLeaseFlip(epoch: u32, count: u32, isExt: u32, callerCore: u32): [32]byte {
+    var p: [32]byte = [0; 32]
+    ring.putU32LE(mut &p, 0, epoch)
+    ring.putU32LE(mut &p, 4, count)
+    ring.putU32LE(mut &p, 8, isExt)
+    ring.putU32LE(mut &p, 12, callerCore)
+    return p
+}
+
+pub fn encodeProfileTick(pid: u32, tid: u32, rip: u64, rsp: u64, rbp: u64): [32]byte {
+    var p: [32]byte = [0; 32]
+    ring.putU32LE(mut &p, 0, pid)
+    ring.putU32LE(mut &p, 4, tid)
+    ring.putU64LE(mut &p, 8, rip)
+    ring.putU64LE(mut &p, 16, rsp)
+    ring.putU64LE(mut &p, 24, rbp)
+    return p
+}
+
+// ---- Lifecycle: attach / detach (privileged control-plane path, never hot path)
+
+fn initCtrlPage(pm: arch.PhysMapper, ctrlPhys: u64, coreId: byte, nodeId: u16) {
+    let raw = pm.sliceMut[u64](ctrlPhys, 512)
+    for i in 0..512 { raw[i] = 0 }
+    let ctrl = pm.sliceMut[TelemetryCtrlPage](ctrlPhys, 1)
+    ctrl[0].magic       = TELEMETRY_MAGIC
+    ctrl[0].schemaVer   = TELEMETRY_VER
+    ctrl[0].coreId      = coreId
+    ctrl[0].nodeId      = nodeId
+    ctrl[0].sampleCap   = SAMPLE_SLOTS
+    ctrl[0].controlCap  = CONTROL_SLOTS
+    ctrl[0].recordBytes = RECORD_BYTES
+    ctrl[0].flags       = 0
+}
+
+fn zeroDataPages(pm: arch.PhysMapper, dirPhys: u64, nPages: int) {
+    let dir = pm.sliceMut[u64](dirPhys, nPages)
+    for p in 0..nPages {
+        let words = pm.sliceMut[u64](dir[p], 512)
+        for w in 0..512 { words[w] = 0 }
+    }
+}
+
+// Attach using pre-pinned physical pages (page 0 = ctrl, pages 1..16 = sample, 17..24 = control).
+// Transfers ownership of one reference on every page to CoreTelemetry (released by detach).
+pub fn attachPinned(
+    t: mut &CoreTelemetry,
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    cr3: u64,
+    pinnedPages: &[u64],
+    coreId: byte,
+    nodeId: u16
+): bool {
+    if t.active != 0 || len(pinnedPages) < TOTAL_WINDOW_PAGES { return false }
+    let dirPhys = match pool.allocZeroed(pm) {
+        Some(p) { p }
+        None    { return false }
+    }
+    let dir = pm.sliceMut[u64](dirPhys, DATA_PAGES)
+    for i in 0..DATA_PAGES {
+        dir[i] = pinnedPages[1 + i]
+    }
+    initCtrlPage(pm, pinnedPages[0], coreId, nodeId)
+    zeroDataPages(pm, dirPhys, DATA_PAGES)
+
+    t.coreId           = coreId
+    t.nodeId           = nodeId
+    t.sampleMask       = SAMPLE_MASK
+    t.controlMask      = CONTROL_MASK
+    t.sampleSeq        = 0
+    t.controlWriteIdx  = 0
+    t.sampleDropApprox = 0
+    t.controlDropped   = 0
+    t.cr3              = arch.cr3Phys(cr3)
+    t.ctrlPhys         = pinnedPages[0]
+    t.dirPhys          = dirPhys
+    t.totalPages       = u32(TOTAL_WINDOW_PAGES)
+    t.samplePages      = u16(SAMPLE_PAGES)
+    t.controlPages     = u16(CONTROL_PAGES)
+    arch.mfence()
+    t.active           = 1
+    return true
+}
+
+// Pin a 25-page MAP_SHARED user window (1 ctrl + 16 sample + 8 control) via shmpin.
+// Rejects private, read-only, huge, MMIO, or aliased pages with zero leaks.
+pub fn attachFromUser(
+    t: mut &CoreTelemetry,
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    cr3: u64,
+    userWinVa: u64,
+    coreId: byte,
+    nodeId: u16
+): bool {
+    if t.active != 0 { return false }
+    var pinned: [25]u64 = [0; 25]
+    if !shmpin.pinSharedPages(pool, pm, cr3, userWinVa, TOTAL_WINDOW_PAGES, mut &pinned) {
+        return false
+    }
+    if !attachPinned(t, pool, pm, cr3, &pinned, coreId, nodeId) {
+        shmpin.unpinSharedPages(pool, pm, mut &pinned, TOTAL_WINDOW_PAGES)
+        return false
+    }
+    return true
+}
+
+// Unpin all shared pages and free the kernel directory frame (zero leaks).
+pub fn detach(t: mut &CoreTelemetry, pool: mut &pmm.FramePool, pm: arch.PhysMapper) {
+    if t.active == 0 { return }
+    t.active = 0
+    arch.mfence()
+    if t.dirPhys != 0 {
+        let nData = int(t.samplePages) + int(t.controlPages)
+        let lim = if nData > DATA_PAGES { DATA_PAGES } else { nData }
+        let dir = pm.sliceMut[u64](t.dirPhys, DATA_PAGES)
+        for i in 0..lim {
+            if dir[i] != 0 {
+                pool.freeFrame(pm, dir[i])
+                dir[i] = 0
+            }
+        }
+        pool.freeFrame(pm, t.dirPhys)
+    }
+    if t.ctrlPhys != 0 {
+        pool.freeFrame(pm, t.ctrlPhys)
+    }
+    t.reset()
+}
+
+// ---- Hot-path Ring-0 producers (0 alloc, 0 lock, 0 blocking)
+
+fn sampleSlotPhys(t: &CoreTelemetry, pm: arch.PhysMapper, slotIdx: u32): u64 {
+    let dir = pm.sliceMut[u64](t.dirPhys, DATA_PAGES)
+    let pageIdx = int(slotIdx >> 6)
+    let inPage  = u64(slotIdx & 63)
+    return dir[pageIdx] + inPage * u64(RECORD_BYTES)
+}
+
+fn controlSlotPhys(t: &CoreTelemetry, pm: arch.PhysMapper, slotIdx: u32): u64 {
+    let dir = pm.sliceMut[u64](t.dirPhys, DATA_PAGES)
+    let pageIdx = SAMPLE_PAGES + int(slotIdx >> 6)
+    let inPage  = u64(slotIdx & 63)
+    return dir[pageIdx] + inPage * u64(RECORD_BYTES)
+}
+
+// Loss-tolerant overwrite-oldest producer for TelemetrySampleRing.
+// Never blocks, never allocates, never touches the consumer's cache line for writes.
+pub fn (t: mut &CoreTelemetry) emitSample(
+    pm: arch.PhysMapper,
+    tsNs: u64,
+    serviceId: u32,
+    instanceId: u32,
+    qosClass: byte,
+    recType: u16,
+    flags: u16,
+    payloadLen: byte,
+    payload: [32]byte
+): bool {
+    if t.active == 0 { return false }
+    let ctrl = pm.sliceMut[TelemetryCtrlPage](t.ctrlPhys, 1)
+    let cap  = t.sampleMask +% 1
+    let rSeq = arch.loadAcquireU32(&ctrl[0].sampleReadSeq)
+    if (t.sampleSeq -% rSeq) >= cap {
+        t.sampleDropApprox = t.sampleDropApprox +% 1
+        ctrl[0].sampleDroppedProd = t.sampleDropApprox
+    }
+    let nextSeq     = t.sampleSeq +% 1
+    let slotIdx     = (nextSeq -% 1) & t.sampleMask
+    let slotPhys    = sampleSlotPhys(t, pm, slotIdx)
+    let slot        = pm.sliceMut[TelemetryRecord](slotPhys, 1)
+    let inFlightSeq = (nextSeq << 1) | u32(1)
+    let doneSeq     = nextSeq << 1
+
+    // Odd sequence marks an active overwrite so a lagging consumer detects torn reads.
+    arch.storeReleaseU32(mut &slot[0].hdr.seq, inFlightSeq)
+    slot[0].hdr.timestampNs = tsNs
+    slot[0].hdr.serviceId   = serviceId
+    slot[0].hdr.instanceId  = instanceId
+    slot[0].hdr.nodeId      = t.nodeId
+    slot[0].hdr.recType     = recType
+    slot[0].hdr.schemaVer   = TELEMETRY_VER
+    slot[0].hdr.coreId      = t.coreId
+    slot[0].hdr.qosClass    = qosClass
+    slot[0].hdr.channel     = RING_CH_SAMPLE
+    slot[0].hdr.payloadLen  = if payloadLen > 32 { byte(32) } else { payloadLen }
+    slot[0].hdr.flags       = flags
+    slot[0].payload         = payload
+
+    arch.storeReleaseU32(mut &slot[0].hdr.seq, doneSeq)
+    t.sampleSeq = nextSeq
+    ctrl[0].sampleEmitted = ctrl[0].sampleEmitted +% 1
+    arch.storeReleaseU32(mut &ctrl[0].sampleWriteSeq, nextSeq)
+    return true
+}
+
+// High-priority non-evicting FIFO producer for LifecycleControlRing.
+// Sample bursts on TelemetrySampleRing cannot evict entries here.
+// Returns false (and bumps controlDropped) only if the control ring itself is full.
+pub fn (t: mut &CoreTelemetry) emitControl(
+    pm: arch.PhysMapper,
+    tsNs: u64,
+    serviceId: u32,
+    instanceId: u32,
+    qosClass: byte,
+    recType: u16,
+    flags: u16,
+    payloadLen: byte,
+    payload: [32]byte
+): bool {
+    if t.active == 0 { return false }
+    let ctrl = pm.sliceMut[TelemetryCtrlPage](t.ctrlPhys, 1)
+    let cap  = t.controlMask +% 1
+    let w    = t.controlWriteIdx
+    let r    = arch.loadAcquireU32(&ctrl[0].controlReadIdx)
+    if (w -% r) >= cap {
+        t.controlDropped = t.controlDropped +% 1
+        ctrl[0].controlDropped = t.controlDropped
+        return false
+    }
+    let slotIdx  = w & t.controlMask
+    let slotPhys = controlSlotPhys(t, pm, slotIdx)
+    let slot     = pm.sliceMut[TelemetryRecord](slotPhys, 1)
+    let nextW    = w +% 1
+
+    slot[0] = TelemetryRecord{
+        hdr: TelemetryHdr{
+            timestampNs: tsNs,
+            serviceId: serviceId,
+            instanceId: instanceId,
+            seq: nextW,
+            nodeId: t.nodeId,
+            recType: recType,
+            schemaVer: TELEMETRY_VER,
+            coreId: t.coreId,
+            qosClass: qosClass,
+            channel: RING_CH_CONTROL,
+            payloadLen: if payloadLen > 32 { byte(32) } else { payloadLen },
+            flags: flags
+        },
+        payload: payload
+    }
+
+    t.controlWriteIdx = nextW
+    ctrl[0].controlEmitted = ctrl[0].controlEmitted +% 1
+    arch.storeReleaseU32(mut &ctrl[0].controlWriteIdx, nextW)
+    return true
+}
+
+// ---- Lock-free consumer drain helpers (mirroring user-space LexWatch BatchBg drain)
+
+pub fn (t: &CoreTelemetry) popControl(pm: arch.PhysMapper, outRec: mut &TelemetryRecord): bool {
+    if t.active == 0 { return false }
+    let ctrl = pm.sliceMut[TelemetryCtrlPage](t.ctrlPhys, 1)
+    let r    = ctrl[0].controlReadIdx
+    let w    = arch.loadAcquireU32(&ctrl[0].controlWriteIdx)
+    if r == w { return false }
+    let slotIdx  = r & t.controlMask
+    let slotPhys = controlSlotPhys(t, pm, slotIdx)
+    let slot     = pm.sliceMut[TelemetryRecord](slotPhys, 1)
+    outRec = slot[0]
+    arch.storeReleaseU32(mut &ctrl[0].controlReadIdx, r +% 1)
+    return true
+}
+
+pub fn (t: &CoreTelemetry) popSample(pm: arch.PhysMapper, outRec: mut &TelemetryRecord): bool {
+    if t.active == 0 { return false }
+    let ctrl = pm.sliceMut[TelemetryCtrlPage](t.ctrlPhys, 1)
+    let cap  = t.sampleMask +% 1
+    for _attempt in 0..8 {
+        let wSeq = arch.loadAcquireU32(&ctrl[0].sampleWriteSeq)
+        var rSeq = ctrl[0].sampleReadSeq
+        if rSeq == wSeq { return false }
+        let avail = wSeq -% rSeq
+        if avail > cap {
+            let skip = avail - cap
+            ctrl[0].sampleDroppedCons = ctrl[0].sampleDroppedCons +% u64(skip)
+            rSeq = wSeq -% cap
+            arch.storeReleaseU32(mut &ctrl[0].sampleReadSeq, rSeq)
+        }
+        let wantSeq  = rSeq +% 1
+        let wantEven = wantSeq << 1
+        let slotIdx  = (wantSeq -% 1) & t.sampleMask
+        let slotPhys = sampleSlotPhys(t, pm, slotIdx)
+        let slot     = pm.sliceMut[TelemetryRecord](slotPhys, 1)
+
+        let s1 = arch.loadAcquireU32(&slot[0].hdr.seq)
+        if (s1 & 1) != 0 || s1 != wantEven {
+            let w2 = arch.loadAcquireU32(&ctrl[0].sampleWriteSeq)
+            let newR = if (w2 -% rSeq) > cap { w2 -% cap } else { wantSeq }
+            let skipped = newR -% rSeq
+            ctrl[0].sampleDroppedCons = ctrl[0].sampleDroppedCons +% u64(skipped)
+            arch.storeReleaseU32(mut &ctrl[0].sampleReadSeq, newR)
+            continue
+        }
+        var copy = slot[0]
+        let s2 = arch.loadAcquireU32(&slot[0].hdr.seq)
+        if s2 != s1 {
+            let w2 = arch.loadAcquireU32(&ctrl[0].sampleWriteSeq)
+            let newR = if (w2 -% rSeq) > cap { w2 -% cap } else { wantSeq }
+            let skipped = newR -% rSeq
+            ctrl[0].sampleDroppedCons = ctrl[0].sampleDroppedCons +% u64(skipped)
+            arch.storeReleaseU32(mut &ctrl[0].sampleReadSeq, newR)
+            continue
+        }
+        copy.hdr.seq = wantSeq
+        outRec = copy
+        arch.storeReleaseU32(mut &ctrl[0].sampleReadSeq, wantSeq)
+        return true
+    }
+    return false
+}
+
+// Strict-priority drain: always returns LifecycleControlRing records before samples.
+pub fn (t: &CoreTelemetry) popNextPriority(pm: arch.PhysMapper, outRec: mut &TelemetryRecord): bool {
+    if t.popControl(pm, mut &outRec) { return true }
+    return t.popSample(pm, mut &outRec)
+}
