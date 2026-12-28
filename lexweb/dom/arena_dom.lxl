@@ -93,6 +93,7 @@ pub const EXT_FLAG_HAS_IS_ATTR:       byte = 4
 pub const EXT_FLAG_IS_FRAG:           byte = 8
 pub const EXT_FLAG_JS_EXPOSED:        byte = 16
 pub const EXT_FLAG_DETACHED_PENDING:  byte = 32
+pub const EXT_FLAG_INERT_DOC:         byte = 64
 
 pub const SLICE_FLAG_DECODED: u16 = 1
 
@@ -389,9 +390,16 @@ pub type DomArena = record {
     fastCap:             int
     fastDocId:           u32
     fastExpandoMask:     u32
-    // Detached subtrees blocked only by EXT_FLAG_JS_EXPOSED (soundly reclaimed after JS-liveness sweep)
+    // Detached subtrees blocked only by JS/expando/listener/style refs (soundly reclaimed after JS-liveness sweep)
     detachedExposedRoots:   []u32
+    detachedExposedEsts:    []int
     pub detachedExposedEst: int
+    pub reclaimedExpandoCount:  int
+    pub reclaimedListenerNodes: []u32
+    pub reclaimedStyleNodes:    []u32
+    // Reusable scratch stacks for fast HTML fragment parsing (zero per-call heap alloc)
+    pub fastHtmlStackIds:   []u32
+    pub fastHtmlStackTags:  []u16
     // Lazy incremental subtree-summary Bloom filter for O(depth) querySelector/querySelectorAll pruning
     pub qsBloomBuilt:       bool
     pub qsSelfBloom:        []u64
@@ -603,7 +611,13 @@ pub fn newArenaWithCap(nodeCap: int, attrCap: int, textCap: int): DomArena {
         fastDocId: NONE_NODE,
         fastExpandoMask: u32(0),
         detachedExposedRoots: [],
+        detachedExposedEsts: [],
         detachedExposedEst: 0,
+        reclaimedExpandoCount: 0,
+        reclaimedListenerNodes: [],
+        reclaimedStyleNodes: [],
+        fastHtmlStackIds: [],
+        fastHtmlStackTags: [],
         qsBloomBuilt: false,
         qsSelfBloom: [],
         qsSubBloom: [],
@@ -2097,6 +2111,16 @@ fn (a: mut &DomArena) setSubtreeScope(rootId: u32, scopeId: u16) {
     while len(stack) > 0 {
         let cur = pop(mut &stack)
         a.nodes[int(cur)].treeScopeId = scopeId
+        let tk = a.nodes[int(cur)].tagOrKind
+        if tk == TAG_STYLE {
+            a.shadowChanged = true
+            a.styleContentGen = a.styleContentGen +% u32(1)
+        } else if scopeId == u16(0) && tk >= TAG_FIRST {
+            match a.idSlice(cur) {
+                Some(sl) { if sl.len > u32(0) { a.indexIdIfDoc(cur, sl) } }
+                None {}
+            }
+        }
         var ch = a.nodes[int(cur)].firstChild
         while ch != NONE_NODE {
             if a.nodes[int(ch)].tagOrKind != KIND_DOC_FRAGMENT {
@@ -2222,9 +2246,7 @@ pub fn (a: mut &DomArena) appendChild(parentId: u32, childId: u32) {
         a.styleContentGen = a.styleContentGen +% u32(1)
         if pk == TAG_STYLE && ck >= TAG_FIRST { a.styleHasNestedElem = true }
     }
-    if ck == TAG_STYLE || pk == TAG_STYLE || (a.nodes[int(parentId)].flags & FLAG_HAS_SHADOW) != u16(0) {
-        a.styleInvalidFull = true
-    }
+    a.markStyleOrShadowHostInvalid(parentId, ck == TAG_STYLE || pk == TAG_STYLE)
     a.nodes[int(childId)].flags |= (FLAG_DIRTY_STYLE | FLAG_DIRTY_STYLE_DESC | FLAG_DIRTY_BLOOM)
     a.dirtyFlags[int(childId)] |= (DIRTY_STYLE_SELF | DIRTY_STYLE_SUBTREE)
     a.markDirtyLayout(parentId)
@@ -2264,10 +2286,8 @@ pub fn (a: mut &DomArena) appendChildParsed(parentId: u32, childId: u32) {
     if ck == TAG_STYLE || pk == TAG_STYLE {
         a.styleContentGen = a.styleContentGen +% u32(1)
         if pk == TAG_STYLE && ck >= TAG_FIRST { a.styleHasNestedElem = true }
-        a.styleInvalidFull = true
-    } else if (a.nodes[int(parentId)].flags & FLAG_HAS_SHADOW) != u16(0) {
-        a.styleInvalidFull = true
     }
+    a.markStyleOrShadowHostInvalid(parentId, ck == TAG_STYLE || pk == TAG_STYLE)
     a.nodes[int(childId)].flags |= (FLAG_DIRTY_STYLE | FLAG_DIRTY_STYLE_DESC | FLAG_DIRTY_BLOOM | FLAG_DIRTY_LAYOUT)
     a.dirtyFlags[int(childId)] |= (DIRTY_STYLE_SELF | DIRTY_STYLE_SUBTREE | DIRTY_LAYOUT_SELF)
     a.nodes[int(parentId)].flags |= (FLAG_DIRTY_LAYOUT | FLAG_DIRTY_STYLE_SUBTREE)
@@ -2275,13 +2295,44 @@ pub fn (a: mut &DomArena) appendChildParsed(parentId: u32, childId: u32) {
     if a.qsBloomBuilt { a.markDirtyQsUp(parentId) }
 }
 
+fn (a: mut &DomArena) markStyleOrShadowHostInvalid(parentId: u32, isStyleMut: bool) {
+    let pScope = a.nodes[int(parentId)].treeScopeId
+    if isStyleMut {
+        if pScope != u16(0) {
+            a.shadowChanged = true
+        } else {
+            a.styleInvalidFull = true
+        }
+    }
+    if (a.nodes[int(parentId)].flags & FLAG_HAS_SHADOW) != u16(0) {
+        a.nodes[int(parentId)].flags |= (FLAG_DIRTY_STYLE | FLAG_DIRTY_STYLE_DESC)
+        let sr = a.getShadowRoot(parentId)
+        if sr != NONE_NODE && int(sr) < len(a.nodes) {
+            a.nodes[int(sr)].flags |= (FLAG_DIRTY_STYLE | FLAG_DIRTY_STYLE_DESC)
+        }
+        a.shadowChanged = true
+    }
+}
+
+pub fn (a: mut &DomArena) markDirtyBloomUp(nid: u32) {
+    a.bloomDirty = true
+    let limit = len(a.nodes)
+    var cur = nid
+    while cur != NONE_NODE && int(cur) < limit {
+        let fl = a.nodes[int(cur)].flags
+        if (fl & FLAG_DIRTY_BLOOM) != u16(0) { break }
+        a.nodes[int(cur)].flags = fl | FLAG_DIRTY_BLOOM
+        cur = a.nodes[int(cur)].parent
+    }
+}
+
 pub fn (a: mut &DomArena) finishParsedFragment(targetParent: u32) {
-    if (a.nodes[int(targetParent)].flags & FLAG_HAS_SHADOW) != u16(0) { a.styleInvalidFull = true }
+    a.markStyleOrShadowHostInvalid(targetParent, false)
     a.markDirtyLayout(targetParent)
     a.markDirtyStyleSubtreeUp(targetParent, true)
     a.recordDirtyChildParent(targetParent)
     if a.qsBloomBuilt { a.markDirtyQsUp(targetParent) }
-    a.propagateBloom(targetParent)
+    a.markDirtyBloomUp(targetParent)
 }
 
 pub fn (a: mut &DomArena) insertBefore(parentId: u32, newChildId: u32, refChildId: u32) {
@@ -2331,9 +2382,7 @@ pub fn (a: mut &DomArena) insertBefore(parentId: u32, newChildId: u32, refChildI
         a.styleContentGen = a.styleContentGen +% u32(1)
         if pk == TAG_STYLE && ck >= TAG_FIRST { a.styleHasNestedElem = true }
     }
-    if ck == TAG_STYLE || pk == TAG_STYLE || (a.nodes[int(parentId)].flags & FLAG_HAS_SHADOW) != u16(0) {
-        a.styleInvalidFull = true
-    }
+    a.markStyleOrShadowHostInvalid(parentId, ck == TAG_STYLE || pk == TAG_STYLE)
     a.nodes[int(newChildId)].flags |= (FLAG_DIRTY_STYLE | FLAG_DIRTY_STYLE_DESC | FLAG_DIRTY_BLOOM)
     a.dirtyFlags[int(newChildId)] |= (DIRTY_STYLE_SELF | DIRTY_STYLE_SUBTREE)
     a.markDirtyLayout(parentId)
@@ -2343,32 +2392,41 @@ pub fn (a: mut &DomArena) insertBefore(parentId: u32, newChildId: u32, refChildI
     if a.qsBloomBuilt { a.markDirtyQsUp(parentId) }
 }
 
-fn (a: &DomArena) isNodeSoftRecyclableEx(id: u32, allowDeadStyle: bool): bool {
-    if id == NONE_NODE || int(id) >= len(a.nodes) { return false }
-    if id == a.focusedNodeId { return false }
+fn (a: &DomArena) isNodeSweepRecyclable(id: u32, allowInertDoc: bool): bool {
+    if id == NONE_NODE || int(id) >= len(a.nodes) || id == a.focusedNodeId { return false }
     let ext = a.nodeExtFlags[int(id)]
-    if (ext & (EXT_FLAG_HAS_EXPANDO | EXT_FLAG_IS_CUSTOM_ELEMENT | EXT_FLAG_HAS_IS_ATTR | EXT_FLAG_IS_FRAG)) != byte(0) {
+    if (ext & (EXT_FLAG_IS_CUSTOM_ELEMENT | EXT_FLAG_HAS_IS_ATTR | EXT_FLAG_IS_FRAG)) != byte(0) {
         return false
     }
     let nd = a.nodes[int(id)]
-    if (nd.flags & (FLAG_HAS_LISTENERS | FLAG_HAS_SHADOW | FLAG_IS_CUSTOM | FLAG_CE_DEFINED)) != u16(0) {
+    if (nd.flags & (FLAG_HAS_SHADOW | FLAG_IS_CUSTOM | FLAG_CE_DEFINED)) != u16(0) {
         return false
     }
     let k = nd.tagOrKind
-    if k == KIND_TEXT { return true }
-    if k == TAG_LI || k == TAG_DIV || k == TAG_SPAN || k == TAG_INPUT ||
-       k == TAG_LABEL || k == TAG_BUTTON || k == TAG_A || k == TAG_P || k == TAG_UL {
+    if k == KIND_TEXT || k == KIND_COMMENT { return true }
+    if k >= TAG_FIRST {
+        if k == TAG_LI || k == TAG_DIV || k == TAG_SPAN || k == TAG_INPUT ||
+           k == TAG_LABEL || k == TAG_BUTTON || k == TAG_A || k == TAG_P || k == TAG_UL ||
+           k == TAG_IMG || k == TAG_STYLE {
+            return true
+        }
+        if k == TAG_HTML || k == TAG_HEAD || k == TAG_BODY { return allowInertDoc }
+        if k == TAG_LINK || k == TAG_SCRIPT || k == TAG_IFRAME ||
+           k == TAG_CANVAS || k == TAG_VIDEO || k == TAG_AUDIO ||
+           k == TAG_TEMPLATE {
+            return false
+        }
         return true
     }
-    if k == KIND_NONE || k == KIND_DOCUMENT || k == KIND_SHADOW_ROOT || k == KIND_DOCTYPE || k == KIND_DOC_FRAGMENT {
-        return false
-    }
-    if k == TAG_STYLE { return allowDeadStyle }
-    if k == TAG_LINK || k == TAG_SCRIPT || k == TAG_IFRAME ||
-       k == TAG_CANVAS || k == TAG_VIDEO || k == TAG_AUDIO || k == TAG_IMG ||
-       k == TAG_TEMPLATE || k == TAG_HTML || k == TAG_HEAD || k == TAG_BODY {
-        return false
-    }
+    if allowInertDoc && (k == KIND_DOCUMENT || k == KIND_DOCTYPE) { return true }
+    return false
+}
+
+fn (a: &DomArena) isNodeSoftRecyclableEx(id: u32, allowDeadStyle: bool): bool {
+    if !a.isNodeSweepRecyclable(id, false) { return false }
+    if !allowDeadStyle && a.nodes[int(id)].tagOrKind == TAG_STYLE { return false }
+    if (a.nodeExtFlags[int(id)] & EXT_FLAG_HAS_EXPANDO) != byte(0) { return false }
+    if (a.nodes[int(id)].flags & FLAG_HAS_LISTENERS) != u16(0) { return false }
     return true
 }
 
@@ -2385,26 +2443,47 @@ fn (a: &DomArena) isNodeRecyclable(id: u32): bool {
 fn (a: mut &DomArena) recycleNodeSlot(id: u32) {
     let ii = int(id)
     let nd = a.nodes[ii]
+    let ext = a.nodeExtFlags[ii]
     let k = nd.tagOrKind
-    if k >= TAG_FIRST {
+    if (ext & EXT_FLAG_HAS_EXPANDO) != byte(0) { a.reclaimedExpandoCount += 1 }
+    if (nd.flags & FLAG_HAS_LISTENERS) != u16(0) { append(mut &a.reclaimedListenerNodes, id) }
+    if k == KIND_TEXT {
+        if nd.textOrAttr != NONE_TEXT {
+            a.texts[int(nd.textOrAttr)] = emptySlice()
+            append(mut &a.freeTexts, nd.textOrAttr)
+        }
+    } else if k >= TAG_FIRST {
         let head = nd.textOrAttr
         if head != NONE_ATTR {
+            let nxt0 = a.attrs[int(head)].nextAttr
             let hasIds = a.idMap.size() > 0 && nd.treeScopeId == u16(0)
-            var cur = head
-            var tail = head
-            while cur != NONE_ATTR {
-                tail = cur
-                if hasIds && a.attrs[int(cur)].nameId == ATTR_ID && a.attrs[int(cur)].val.len > u32(0) {
-                    let idStr = a.sliceToStr(a.attrs[int(cur)].val)
+            if nxt0 == NONE_ATTR {
+                if hasIds && a.attrs[int(head)].nameId == ATTR_ID && a.attrs[int(head)].val.len > u32(0) {
+                    let idStr = a.sliceToStr(a.attrs[int(head)].val)
                     match a.idMap.get(&idStr) {
                         Some(ex) { if ex == id { let _rm = a.idMap.remove(&idStr) } }
                         None {}
                     }
                 }
-                cur = a.attrs[int(cur)].nextAttr
+                a.attrs[int(head)].nextAttr = a.freeAttrHead
+                a.freeAttrHead = head
+            } else {
+                var cur = head
+                var tail = head
+                while cur != NONE_ATTR {
+                    tail = cur
+                    if hasIds && a.attrs[int(cur)].nameId == ATTR_ID && a.attrs[int(cur)].val.len > u32(0) {
+                        let idStr = a.sliceToStr(a.attrs[int(cur)].val)
+                        match a.idMap.get(&idStr) {
+                            Some(ex) { if ex == id { let _rm = a.idMap.remove(&idStr) } }
+                            None {}
+                        }
+                    }
+                    cur = a.attrs[int(cur)].nextAttr
+                }
+                a.attrs[int(tail)].nextAttr = a.freeAttrHead
+                a.freeAttrHead = head
             }
-            a.attrs[int(tail)].nextAttr = a.freeAttrHead
-            a.freeAttrHead = head
         }
         if (k == TAG_INPUT || k == TAG_TEXTAREA || k == TAG_SELECT || k == TAG_OPTION) && a.formValues.size() > 0 && a.formValues.has(&id) {
             let _rf = a.formValues.remove(&id)
@@ -2413,12 +2492,17 @@ fn (a: mut &DomArena) recycleNodeSlot(id: u32) {
             let _ri = a.imgSizes.remove(&id)
         }
         if k == TAG_SVG || (nd.flags & FLAG_SVG_NS) != u16(0) { a.svgMutGen = a.svgMutGen +% u32(1) }
-        if k == TAG_STYLE { a.styleOrderDirty = true; a.styleContentGen = a.styleContentGen +% u32(1) }
-    } else if (k == KIND_TEXT || k == KIND_COMMENT || k == KIND_DOCTYPE) && nd.textOrAttr != NONE_TEXT {
+        if k == TAG_STYLE {
+            a.styleOrderDirty = true
+            a.styleContentGen = a.styleContentGen +% u32(1)
+            append(mut &a.reclaimedStyleNodes, id)
+        }
+    } else if (k == KIND_COMMENT || k == KIND_DOCTYPE) && nd.textOrAttr != NONE_TEXT {
         a.texts[int(nd.textOrAttr)] = emptySlice()
         append(mut &a.freeTexts, nd.textOrAttr)
     }
     a.nodes[ii].tagOrKind = KIND_NONE
+    a.nodes[ii].flags = u16(0)
     a.nodes[ii].parent = NONE_NODE
     a.nodes[ii].firstChild = NONE_NODE
     a.nodes[ii].textOrAttr = NONE_ATTR
@@ -2452,23 +2536,47 @@ pub fn (a: mut &DomArena) rollbackUnexposedChildren(parentId: u32, topIds: &[u32
     }
 }
 
+/// Zero-alloc rollback: detaches and recycles all children of `parentId` appended after `prevLast`.
+pub fn (a: mut &DomArena) rollbackChildrenAfter(parentId: u32, prevLast: u32) {
+    if parentId == NONE_NODE || int(parentId) >= len(a.nodes) { return }
+    var cur = a.lastChild[int(parentId)]
+    while cur != NONE_NODE && cur != prevLast {
+        let prev = a.nodes[int(cur)].prevSibling
+        a.detachNode(cur)
+        a.tryRecycleDetachedSubtree(cur)
+        cur = prev
+    }
+}
+
 /// Soundly recycles a detached top-level child subtree IF AND ONLY IF no node anywhere in the
 /// subtree has been exposed to JS (or has listeners, expandos, shadow roots, custom elements, etc.).
-/// If the ONLY blocker is EXT_FLAG_JS_EXPOSED, queues `rootId` for sound JS-liveness reclamation.
+/// If blocked only by JS/expando/listener/style references, queues `rootId` for sound JS-liveness reclamation.
 fn (a: mut &DomArena) tryRecycleDetachedSubtree(rootId: u32) {
-    if !a.isNodeSoftRecyclableEx(rootId, true) { return }
-    var sawExposed = (a.getExtFlags(rootId) & EXT_FLAG_JS_EXPOSED) != byte(0) || a.nodes[int(rootId)].tagOrKind == TAG_STYLE
+    if rootId == NONE_NODE || int(rootId) >= len(a.nodes) { return }
+    let rExt = a.nodeExtFlags[int(rootId)]
+    let rNd = a.nodes[int(rootId)]
+    let rk = rNd.tagOrKind
+    let rFastOk = rootId != a.focusedNodeId &&
+        (rExt & (EXT_FLAG_IS_CUSTOM_ELEMENT | EXT_FLAG_HAS_IS_ATTR | EXT_FLAG_IS_FRAG)) == byte(0) &&
+        (rNd.flags & (FLAG_HAS_SHADOW | FLAG_IS_CUSTOM | FLAG_CE_DEFINED)) == u16(0) &&
+        (rk == KIND_TEXT || rk == TAG_LI || rk == TAG_DIV || rk == TAG_SPAN || rk == TAG_INPUT ||
+         rk == TAG_LABEL || rk == TAG_BUTTON || rk == TAG_A || rk == TAG_P || rk == TAG_UL)
+    if !rFastOk && !a.isNodeSweepRecyclable(rootId, false) { return }
+    var sawExposed = (rExt & (EXT_FLAG_JS_EXPOSED | EXT_FLAG_HAS_EXPANDO)) != byte(0) ||
+                     (rNd.flags & FLAG_HAS_LISTENERS) != u16(0) || rk == TAG_STYLE
     // Fast path for leaf nodes (e.g. text nodes, <input>, <button>, empty elements)
-    if a.nodes[int(rootId)].firstChild == NONE_NODE {
+    if rNd.firstChild == NONE_NODE {
         if !sawExposed {
             a.recycleNodeSlot(rootId)
-        } else if (a.nodeExtFlags[int(rootId)] & EXT_FLAG_DETACHED_PENDING) == byte(0) {
-            a.nodeExtFlags[int(rootId)] |= EXT_FLAG_DETACHED_PENDING
+        } else if (rExt & EXT_FLAG_DETACHED_PENDING) == byte(0) {
+            a.nodeExtFlags[int(rootId)] = rExt | EXT_FLAG_DETACHED_PENDING
             append(mut &a.detachedExposedRoots, rootId)
+            append(mut &a.detachedExposedEsts, 1)
             a.detachedExposedEst += 1
         }
         return
     }
+    let focId = a.focusedNodeId
     while len(a.recycleScratch) > 0 { let _p = pop(mut &a.recycleScratch) }
     append(mut &a.recycleScratch, rootId)
     var scanIdx = 0
@@ -2477,13 +2585,24 @@ fn (a: mut &DomArena) tryRecycleDetachedSubtree(rootId: u32) {
         scanIdx += 1
         var ch = a.nodes[int(cur)].firstChild
         while ch != NONE_NODE {
-            if !a.isNodeSoftRecyclableEx(ch, true) {
+            let cExt = a.nodeExtFlags[int(ch)]
+            let cNd = a.nodes[int(ch)]
+            let ck = cNd.tagOrKind
+            let cFastOk = ch != focId &&
+                (cExt & (EXT_FLAG_IS_CUSTOM_ELEMENT | EXT_FLAG_HAS_IS_ATTR | EXT_FLAG_IS_FRAG)) == byte(0) &&
+                (cNd.flags & (FLAG_HAS_SHADOW | FLAG_IS_CUSTOM | FLAG_CE_DEFINED)) == u16(0) &&
+                (ck == KIND_TEXT || ck == TAG_LI || ck == TAG_DIV || ck == TAG_SPAN || ck == TAG_INPUT ||
+                 ck == TAG_LABEL || ck == TAG_BUTTON || ck == TAG_A || ck == TAG_P || ck == TAG_UL)
+            if !cFastOk && !a.isNodeSweepRecyclable(ch, false) {
                 while len(a.recycleScratch) > 0 { let _p = pop(mut &a.recycleScratch) }
                 return
             }
-            if (a.getExtFlags(ch) & EXT_FLAG_JS_EXPOSED) != byte(0) || a.nodes[int(ch)].tagOrKind == TAG_STYLE { sawExposed = true }
+            if (cExt & (EXT_FLAG_JS_EXPOSED | EXT_FLAG_HAS_EXPANDO)) != byte(0) ||
+               (cNd.flags & FLAG_HAS_LISTENERS) != u16(0) || ck == TAG_STYLE {
+                sawExposed = true
+            }
             append(mut &a.recycleScratch, ch)
-            ch = a.nodes[int(ch)].nextSibling
+            ch = cNd.nextSibling
         }
     }
     if sawExposed {
@@ -2492,6 +2611,7 @@ fn (a: mut &DomArena) tryRecycleDetachedSubtree(rootId: u32) {
         if (a.nodeExtFlags[int(rootId)] & EXT_FLAG_DETACHED_PENDING) == byte(0) {
             a.nodeExtFlags[int(rootId)] |= EXT_FLAG_DETACHED_PENDING
             append(mut &a.detachedExposedRoots, rootId)
+            append(mut &a.detachedExposedEsts, subSz)
             a.detachedExposedEst += subSz
         }
         return
@@ -2507,6 +2627,9 @@ fn (a: mut &DomArena) tryRecycleDetachedSubtree(rootId: u32) {
 /// Retains still-referenced roots in `detachedExposedRoots` so they are reclaimed after the next JS GC!
 /// Caller guarantees `liveBits` has bit `nid` set for every `valDomNode(nid)` reachable from JS/WebEnv.
 pub fn (a: mut &DomArena) reclaimDeadDetached(liveBits: &[byte]): int {
+    a.reclaimedExpandoCount = 0
+    while len(a.reclaimedListenerNodes) > 0 { let _pl = pop(mut &a.reclaimedListenerNodes) }
+    while len(a.reclaimedStyleNodes) > 0 { let _ps = pop(mut &a.reclaimedStyleNodes) }
     let nRoots = len(a.detachedExposedRoots)
     if nRoots == 0 {
         a.detachedExposedEst = 0
@@ -2514,29 +2637,41 @@ pub fn (a: mut &DomArena) reclaimDeadDetached(liveBits: &[byte]): int {
     }
     let nNodes = len(a.nodes)
     let bitBytes = len(liveBits)
+    let focId = a.focusedNodeId
     var reclaimed = 0
     var kept = 0
     var keptEst = 0
     for i in 0..nRoots {
         let rootId = a.detachedExposedRoots[i]
+        let rootEst = if i < len(a.detachedExposedEsts) { a.detachedExposedEsts[i] } else { 4 }
         if rootId == NONE_NODE || int(rootId) >= nNodes { continue }
+        let rExt = a.nodeExtFlags[int(rootId)]
+        let rNd = a.nodes[int(rootId)]
+        let allowInert = (rExt & EXT_FLAG_INERT_DOC) != byte(0)
         let rb = int(rootId) >> 3
         if rb < bitBytes && (liveBits[rb] & byte(1 << int(rootId & u32(7)))) != byte(0) {
-            if a.nodes[int(rootId)].parent != NONE_NODE {
-                a.nodeExtFlags[int(rootId)] &= byte(255) ^ EXT_FLAG_DETACHED_PENDING
+            if rNd.parent != NONE_NODE {
+                a.nodeExtFlags[int(rootId)] = rExt & (byte(255) ^ EXT_FLAG_DETACHED_PENDING)
                 continue
             }
             a.detachedExposedRoots[kept] = rootId
+            if kept < len(a.detachedExposedEsts) { a.detachedExposedEsts[kept] = rootEst }
             kept += 1
-            keptEst += if a.nodes[int(rootId)].firstChild == NONE_NODE { 1 } else { 4 }
+            keptEst += rootEst
             continue
         }
-        if a.nodes[int(rootId)].parent != NONE_NODE || !a.isNodeSoftRecyclableEx(rootId, true) {
-            a.nodeExtFlags[int(rootId)] &= byte(255) ^ EXT_FLAG_DETACHED_PENDING
+        let rk = rNd.tagOrKind
+        let rFastOk = rootId != focId &&
+            (rExt & (EXT_FLAG_IS_CUSTOM_ELEMENT | EXT_FLAG_HAS_IS_ATTR | EXT_FLAG_IS_FRAG)) == byte(0) &&
+            (rNd.flags & (FLAG_HAS_SHADOW | FLAG_IS_CUSTOM | FLAG_CE_DEFINED)) == u16(0) &&
+            (rk == KIND_TEXT || rk == TAG_LI || rk == TAG_DIV || rk == TAG_SPAN || rk == TAG_INPUT ||
+             rk == TAG_LABEL || rk == TAG_BUTTON || rk == TAG_A || rk == TAG_P || rk == TAG_UL)
+        if rNd.parent != NONE_NODE || (!rFastOk && !a.isNodeSweepRecyclable(rootId, allowInert)) {
+            a.nodeExtFlags[int(rootId)] = rExt & (byte(255) ^ EXT_FLAG_DETACHED_PENDING)
             continue
         }
-        if a.nodes[int(rootId)].firstChild == NONE_NODE {
-            a.nodeExtFlags[int(rootId)] &= byte(255) ^ EXT_FLAG_DETACHED_PENDING
+        if rNd.firstChild == NONE_NODE {
+            a.nodeExtFlags[int(rootId)] = rExt & (byte(255) ^ EXT_FLAG_DETACHED_PENDING)
             a.recycleNodeSlot(rootId)
             reclaimed += 1
             continue
@@ -2556,12 +2691,20 @@ pub fn (a: mut &DomArena) reclaimDeadDetached(liveBits: &[byte]): int {
                     blockedLive = true
                     break
                 }
-                if !a.isNodeSoftRecyclableEx(ch, true) {
+                let cExt = a.nodeExtFlags[int(ch)]
+                let cNd = a.nodes[int(ch)]
+                let ck = cNd.tagOrKind
+                let cFastOk = ch != focId &&
+                    (cExt & (EXT_FLAG_IS_CUSTOM_ELEMENT | EXT_FLAG_HAS_IS_ATTR | EXT_FLAG_IS_FRAG)) == byte(0) &&
+                    (cNd.flags & (FLAG_HAS_SHADOW | FLAG_IS_CUSTOM | FLAG_CE_DEFINED)) == u16(0) &&
+                    (ck == KIND_TEXT || ck == TAG_LI || ck == TAG_DIV || ck == TAG_SPAN || ck == TAG_INPUT ||
+                     ck == TAG_LABEL || ck == TAG_BUTTON || ck == TAG_A || ck == TAG_P || ck == TAG_UL)
+                if !cFastOk && !a.isNodeSweepRecyclable(ch, allowInert) {
                     blockedPerm = true
                     break
                 }
                 append(mut &a.recycleScratch, ch)
-                ch = a.nodes[int(ch)].nextSibling
+                ch = cNd.nextSibling
             }
             if blockedPerm || blockedLive { break }
         }
@@ -2573,18 +2716,20 @@ pub fn (a: mut &DomArena) reclaimDeadDetached(liveBits: &[byte]): int {
                 reclaimed += 1
             }
         } else {
-            let subEst = len(a.recycleScratch)
+            let subEst = max(rootEst, len(a.recycleScratch))
             while len(a.recycleScratch) > 0 { let _p = pop(mut &a.recycleScratch) }
             if blockedPerm {
                 a.nodeExtFlags[int(rootId)] &= byte(255) ^ EXT_FLAG_DETACHED_PENDING
             } else {
                 a.detachedExposedRoots[kept] = rootId
+                if kept < len(a.detachedExposedEsts) { a.detachedExposedEsts[kept] = subEst }
                 kept += 1
                 keptEst += subEst
             }
         }
     }
     while len(a.detachedExposedRoots) > kept { let _d = pop(mut &a.detachedExposedRoots) }
+    while len(a.detachedExposedEsts) > kept { let _de = pop(mut &a.detachedExposedEsts) }
     a.detachedExposedEst = keptEst
     return reclaimed
 }
@@ -2638,9 +2783,7 @@ pub fn (a: mut &DomArena) clearChildrenRecycle(parentId: u32, preserveTemplateFr
     if ch == NONE_NODE { return false }
     let pk = a.nodes[int(parentId)].tagOrKind
     if pk == TAG_STYLE { a.styleContentGen = a.styleContentGen +% u32(1) }
-    if pk == TAG_STYLE || (a.nodes[int(parentId)].flags & FLAG_HAS_SHADOW) != u16(0) {
-        a.styleInvalidFull = true
-    }
+    a.markStyleOrShadowHostInvalid(parentId, pk == TAG_STYLE)
     var keptFirst = NONE_NODE
     var keptLast = NONE_NODE
     var removedAny = false
@@ -2661,7 +2804,7 @@ pub fn (a: mut &DomArena) clearChildrenRecycle(parentId: u32, preserveTemplateFr
         }
         removedAny = true
         if a.nodes[int(ch)].tagOrKind == TAG_STYLE {
-            a.styleInvalidFull = true
+            a.markStyleOrShadowHostInvalid(parentId, true)
             a.styleContentGen = a.styleContentGen +% u32(1)
         }
         a.nodes[int(ch)].parent = NONE_NODE
@@ -2691,13 +2834,11 @@ pub fn (a: mut &DomArena) clearChildren(parentId: u32): bool {
     if ch == NONE_NODE { return false }
     let pk = a.nodes[int(parentId)].tagOrKind
     if pk == TAG_STYLE { a.styleContentGen = a.styleContentGen +% u32(1) }
-    if pk == TAG_STYLE || (a.nodes[int(parentId)].flags & FLAG_HAS_SHADOW) != u16(0) {
-        a.styleInvalidFull = true
-    }
+    a.markStyleOrShadowHostInvalid(parentId, pk == TAG_STYLE)
     while ch != NONE_NODE {
         let nxt = a.nodes[int(ch)].nextSibling
         if a.nodes[int(ch)].tagOrKind == TAG_STYLE {
-            a.styleInvalidFull = true
+            a.markStyleOrShadowHostInvalid(parentId, true)
             a.styleContentGen = a.styleContentGen +% u32(1)
         }
         a.nodes[int(ch)].parent = NONE_NODE
@@ -2727,9 +2868,7 @@ pub fn (a: mut &DomArena) removeChild(parentId: u32, childId: u32): bool {
     if ck == TAG_STYLE || pk == TAG_STYLE {
         a.styleContentGen = a.styleContentGen +% u32(1)
     }
-    if ck == TAG_STYLE || pk == TAG_STYLE || (a.nodes[int(parentId)].flags & FLAG_HAS_SHADOW) != u16(0) {
-        a.styleInvalidFull = true
-    }
+    a.markStyleOrShadowHostInvalid(parentId, ck == TAG_STYLE || pk == TAG_STYLE)
     let nextSib = a.nodes[int(childId)].nextSibling
     a.detachNode(childId)
     a.queueDetachedRoot(childId)
@@ -2747,11 +2886,12 @@ pub fn (a: mut &DomArena) removeChild(parentId: u32, childId: u32): bool {
 /// Queues a detached root for sound JS-liveness reclamation (used by removeChild / remove
 /// where JS still holds a reference during the call, so immediate synchronous recycle is unsafe).
 pub fn (a: mut &DomArena) queueDetachedRoot(rootId: u32) {
-    if !a.isNodeSoftRecyclableEx(rootId, true) { return }
+    if !a.isNodeSweepRecyclable(rootId, false) { return }
     if (a.nodeExtFlags[int(rootId)] & EXT_FLAG_DETACHED_PENDING) != byte(0) { return }
     a.nodeExtFlags[int(rootId)] |= EXT_FLAG_DETACHED_PENDING
     append(mut &a.detachedExposedRoots, rootId)
     if a.nodes[int(rootId)].firstChild == NONE_NODE {
+        append(mut &a.detachedExposedEsts, 1)
         a.detachedExposedEst += 1
         return
     }
@@ -2770,7 +2910,19 @@ pub fn (a: mut &DomArena) queueDetachedRoot(rootId: u32) {
     }
     let est = if len(a.recycleScratch) >= 256 { 4096 } else { len(a.recycleScratch) }
     while len(a.recycleScratch) > 0 { let _p = pop(mut &a.recycleScratch) }
+    append(mut &a.detachedExposedEsts, est)
     a.detachedExposedEst += est
+}
+
+/// Marks a newly allocated inert document (e.g., from DOMParser.parseFromString) so that
+/// once JS drops all references to it and its subtree, it is soundly reclaimed.
+pub fn (a: mut &DomArena) queueDetachedInertDoc(docId: u32) {
+    if docId == NONE_NODE || int(docId) >= len(a.nodes) { return }
+    if a.nodes[int(docId)].tagOrKind != KIND_DOCUMENT { return }
+    a.nodeExtFlags[int(docId)] |= (EXT_FLAG_INERT_DOC | EXT_FLAG_DETACHED_PENDING)
+    append(mut &a.detachedExposedRoots, docId)
+    append(mut &a.detachedExposedEsts, 16)
+    a.detachedExposedEst += 16
 }
 
 pub fn (a: mut &DomArena) setTextContent(nodeId: u32, text: &str) {
@@ -2790,7 +2942,7 @@ pub fn (a: mut &DomArena) setTextContent(nodeId: u32, text: &str) {
         let par = a.nodes[int(nodeId)].parent
         if par != NONE_NODE {
             if a.nodes[int(par)].tagOrKind == TAG_STYLE {
-                a.styleInvalidFull = true
+                a.markStyleOrShadowHostInvalid(par, true)
                 a.styleContentGen = a.styleContentGen +% u32(1)
             }
             a.recordDirtyChildParent(par)
@@ -2800,7 +2952,7 @@ pub fn (a: mut &DomArena) setTextContent(nodeId: u32, text: &str) {
         return
     }
     if kind == TAG_STYLE {
-        a.styleInvalidFull = true
+        a.markStyleOrShadowHostInvalid(nodeId, true)
         a.styleContentGen = a.styleContentGen +% u32(1)
     }
     // Clear existing children (preserving <template>'s inert KIND_DOC_FRAGMENT content)
@@ -3531,6 +3683,36 @@ pub fn (a: &DomArena) queryByIdFastDoc(id: &str): u32 {
     return NONE_NODE
 }
 
+/// Fast subtree-scoped ID lookup (zero string allocation; walks ONLY `rootId`'s descendants,
+/// NOT the entire DomArena!). Used by ShadowRoot/DocumentFragment/inert-Document `getElementById`.
+pub fn (a: &DomArena) queryByIdUnder(rootId: u32, id: &str): u32 {
+    if len(id) == 0 || rootId == NONE_NODE || int(rootId) >= len(a.nodes) { return NONE_NODE }
+    let wantScope = a.nodes[int(rootId)].treeScopeId
+    var cur = a.nodes[int(rootId)].firstChild
+    while cur != NONE_NODE {
+        let nd = a.nodes[int(cur)]
+        if nd.tagOrKind >= TAG_FIRST && nd.treeScopeId == wantScope && nd.textOrAttr != NONE_ATTR {
+            var attr = nd.textOrAttr
+            while attr != NONE_ATTR {
+                if a.attrs[int(attr)].nameId == ATTR_ID {
+                    if a.sliceEqStr(a.attrs[int(attr)].val, id) { return cur }
+                    break
+                }
+                attr = a.attrs[int(attr)].nextAttr
+            }
+        }
+        let fc = if nd.tagOrKind != KIND_DOC_FRAGMENT && nd.tagOrKind != KIND_SHADOW_ROOT { nd.firstChild } else { NONE_NODE }
+        if fc != NONE_NODE { cur = fc; continue }
+        while cur != rootId {
+            let ns = a.nodes[int(cur)].nextSibling
+            if ns != NONE_NODE { cur = ns; break }
+            cur = a.nodes[int(cur)].parent
+        }
+        if cur == rootId { break }
+    }
+    return NONE_NODE
+}
+
 // ---------------------------------------------------------------- Dirty tracking & memory accounting
 
 pub fn (a: mut &DomArena) markDirtyStyleSubtreeUp(nodeId: u32, dirtyBloom: bool) {
@@ -4000,7 +4182,7 @@ fn (a: &DomArena) computeNodeSelfQsBloom(nid: u32): u64 {
 pub fn (a: mut &DomArena) ensureQsBloom(rootId: u32) {
     let nNodes = len(a.nodes)
     if rootId == NONE_NODE || int(rootId) >= nNodes { return }
-    if !a.qsBloomBuilt && nNodes < 256 { return }
+    if !a.qsBloomBuilt && (nNodes - len(a.freeNodes)) < 256 { return }
     if len(a.qsSelfBloom) < nNodes {
         while len(a.qsSelfBloom) < nNodes {
             append(mut &a.qsSelfBloom, u64(0))

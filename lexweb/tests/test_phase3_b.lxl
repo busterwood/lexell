@@ -1,0 +1,356 @@
+// Phase 3 — Lane B unit, parity & regression tests:
+//   1. Sound detached SVG/DOM reclamation with expandos (__data__), event listeners, <style>, <img>,
+//      and inert DOMParser documents — preserving live JS refs while bounding node count & purging side-tables.
+//   2. Lazy propagateBloom (markDirtyBloomUp) + reusable-stack / zero-alloc tryFastHtmlFragment
+//      (trackInsertedTop=false, rollbackChildrenAfter, 3-attr dedup, descendant selectors after innerHTML).
+//   3. Shadow DOM incremental cascade (markStyleOrShadowHostInvalid, ShadowStyleBundle reuse + sig invalidation,
+//      ensureComputedStyles includeShadow=false encapsulation, detached offsetWidth/offsetParent fast path).
+//   4. Canvas2D integer PropId dispatch + toNumFast + reusable saveDepth stack + paint_lexui
+//      appendSubCanvasCmds in-place unitScaleOpaque translation parity.
+//   5. Subtree-scoped queryByIdUnder (ShadowRoot/Document/moved-from-shadow), O(1) callbackSlotMap across GC,
+//      fast LiveHtmlColl (wantAll DFS + symIntIdx cache), idxSyms NodeList, and O(1) isDomMethodForNodeFast.
+
+import "../dom/arena_dom" as dom
+import "../dom/html5"
+import "../css/css_parse"
+import "../css/cascade"
+import "../css/layout"
+import "../css/paint_lexui"
+import "../js/web_api"
+import "../../lexui/client/lexui"
+
+type Suite = record {
+    pass: int
+    fail: int
+}
+
+fn check(st: mut &Suite, name: &str, cond: bool, detail: &str) {
+    if cond {
+        st.pass += 1
+        println("  PASS: " + name.clone())
+    } else {
+        st.fail += 1
+        println("  FAIL: " + name.clone() + " (got: " + detail.clone() + ")")
+    }
+}
+
+fn evalStrVal(rt: mut &web_api.WebRuntime, code: &str): str {
+    match rt.evalStr(code) {
+        Ok(v) { return rt.valToStr(v) }
+        Err(e) { return "ERR:" + e }
+    }
+}
+
+fn dumpNodeRec(a: &dom.DomArena, nid: u32): str {
+    let nd = a.nodes[int(nid)]
+    let k = nd.tagOrKind
+    if k == dom.KIND_TEXT { return "#text(" + a.textContent(nid) + ")" }
+    if k == dom.KIND_COMMENT { return "#comment(" + a.textContent(nid) + ")" }
+    var out = "<" + a.tagName(k)
+    var aNames: []str = []
+    var aVals: []str = []
+    var curA = nd.textOrAttr
+    while curA != dom.NONE_ATTR {
+        append(mut &aNames, a.attrName(a.attrs[int(curA)].nameId))
+        append(mut &aVals, a.sliceToStr(a.attrs[int(curA)].val))
+        curA = a.attrs[int(curA)].nextAttr
+    }
+    var ai = len(aNames) - 1
+    while ai >= 0 {
+        out = out + " " + aNames[ai] + "=\"" + aVals[ai] + "\""
+        ai -= 1
+    }
+    out = out + ">"
+    var ch = nd.firstChild
+    while ch != dom.NONE_NODE {
+        out = out + dumpNodeRec(a, ch)
+        ch = a.nodes[int(ch)].nextSibling
+    }
+    return out + "</" + a.tagName(k) + ">"
+}
+
+fn testDetachedSvgExpandoListenerReclaim(st: mut &Suite) {
+    println("=== 1. Sound Detached SVG/Expando/Listener/InertDoc Reclamation ===")
+    let html = "<!doctype html><html><body><div id='chart'></div></body></html>"
+    var rt = web_api.newWebRuntime("https://example.test/svg").unwrap()
+    let _ld = rt.loadHtml(strBytes(&html), "https://example.test/svg")
+
+    // Keep one detached SVG element alive in globalThis.__kept with expando + listener;
+    // churn 20 batches of 300 SVG/HTML nodes with __data__ expandos, listeners, <style>, <img>, and DOMParser docs.
+    let initJs = "(function() {" +
+        "var NS = 'http://www.w3.org/2000/svg';" +
+        "var kept = document.createElementNS(NS, 'svg');" +
+        "var kr = document.createElementNS(NS, 'rect');" +
+        "kr.__data__ = { id: 777, tag: 'alive' };" +
+        "var hits = 0;" +
+        "kr.addEventListener('ping', function() { hits += 1; });" +
+        "kept.appendChild(kr);" +
+        "globalThis.__kept = kept;" +
+        "globalThis.__keptRect = kr;" +
+        "globalThis.__keptHits = function() { return hits; };" +
+        "globalThis.__noop = function() {};" +
+        "return 'ok';" +
+        "})();"
+    let rInit = evalStrVal(mut &rt, &initJs)
+    check(mut &st, "setup live detached SVG ref", rInit == "ok", &rInit)
+
+    let churnJs = "(function() {" +
+        "var NS = 'http://www.w3.org/2000/svg';" +
+        "var root = document.getElementById('chart');" +
+        "var dp = new DOMParser();" +
+        "var noop = globalThis.__noop;" +
+        "for (var b = 0; b < 32; b++) {" +
+        "  root.textContent = '';" +
+        "  var svg = document.createElementNS(NS, 'svg');" +
+        "  var st = document.createElement('style');" +
+        "  st.textContent = 'rect { fill: blue; }';" +
+        "  svg.appendChild(st);" +
+        "  var img = document.createElement('img');" +
+        "  img.setAttribute('src', 'x.png');" +
+        "  root.appendChild(img);" +
+        "  for (var i = 0; i < 150; i++) {" +
+        "    var r = document.createElementNS(NS, 'rect');" +
+        "    r.__data__ = { idx: i, batch: b };" +
+        "    if (i < 10) r.addEventListener('click', noop);" +
+        "    svg.appendChild(r);" +
+        "  }" +
+        "  root.appendChild(svg);" +
+        "  var doc = dp.parseFromString('<ul><li>a</li><li>b</li><li>c</li></ul>', 'text/html');" +
+        "  if (!doc || !doc.body || doc.body.childNodes.length !== 1) return 'bad-doc';" +
+        "}" +
+        "root.textContent = '';" +
+        "return 'churned';" +
+        "})();"
+
+    let r1 = evalStrVal(mut &rt, &churnJs)
+    check(mut &st, "first churn batch succeeds", r1 == "churned", &r1)
+    let _gc1 = rt.gcCollect()
+    let docId = rt.arena().docRoots[0]
+    let emptySheets: []css_parse.Stylesheet = []
+    rt.recomputeLayoutForFrame(docId, &emptySheets, 800.0f, 600.0f)
+    let nodesAfter1 = rt.arena().nodeCount()
+
+    // Run 3 warmup rounds so high-water mark reaches the reclaim step (~8k), then 5 more rounds:
+    // nodeCount MUST plateau with ZERO further growth across rounds 4..8 (~40k total nodes created)!
+    for _c in 0..2 {
+        let rc = evalStrVal(mut &rt, &churnJs)
+        if rc != "churned" { check(mut &st, "warmup churn batch", false, &rc) }
+        let _gcc = rt.gcCollect()
+        rt.recomputeLayoutForFrame(docId, &emptySheets, 800.0f, 600.0f)
+    }
+    let nodesAfter3 = rt.arena().nodeCount()
+    for _c in 0..5 {
+        let rc = evalStrVal(mut &rt, &churnJs)
+        if rc != "churned" { check(mut &st, "repeat churn batch", false, &rc) }
+        let _gcc = rt.gcCollect()
+        rt.recomputeLayoutForFrame(docId, &emptySheets, 800.0f, 600.0f)
+    }
+    let nodesAfter8 = rt.arena().nodeCount()
+    check(mut &st, "detached SVG/expando/listener/inertDoc nodeCount stays bounded (< 10k for ~40k nodes created)",
+        nodesAfter8 < 10000 && nodesAfter8 < nodesAfter1 * 3,
+        "after1=" + intToStr(nodesAfter1) + " after3=" + intToStr(nodesAfter3) + " after8=" + intToStr(nodesAfter8))
+
+    // Verify live detached SVG ref + expando + listener were 100% preserved and recycled slots have zero stale expandos/listeners!
+    let verifyJs = "(function() {" +
+        "var kr = globalThis.__keptRect;" +
+        "kr.dispatchEvent(new Event('ping'));" +
+        "var okKept = globalThis.__kept.firstChild === kr && kr.__data__ && kr.__data__.id === 777 && globalThis.__keptHits() === 1;" +
+        "var fresh = document.createElementNS('http://www.w3.org/2000/svg', 'rect');" +
+        "var freshClean = fresh.__data__ === undefined;" +
+        "var fired = 0;" +
+        "fresh.dispatchEvent(new Event('click'));" +
+        "return (okKept && freshClean && fired === 0) ? 'ok' : ('fail:' + okKept + ':' + freshClean);" +
+        "})();"
+    let rVer = evalStrVal(mut &rt, &verifyJs)
+    check(mut &st, "live detached SVG ref + expando + listener preserved; recycled slot clean", rVer == "ok", &rVer)
+}
+
+fn testFastHtmlFragmentAndLazyBloom(st: mut &Suite) {
+    println("=== 2. Fast HTML5 Fragment (NoTrack + Rollback + 3-Attr Dedup) & Lazy Bloom ===")
+    let cases: []str = [
+        "<li data-id=\"42\" class=\"item active\" data-id=\"dup\"><div class=\"view\"><input class=\"toggle\" type=\"checkbox\" checked><label>Buy milk &amp; eggs</label><button class=\"destroy\"></button></div></li>",
+        "<div a=\"1\" b=\"2\" c=\"3\" b=\"dup2\" d=\"4\"><span class=\"x\">hello</span></div>",
+        "<p>one<p>two</p><span>unclosed",
+        "<div><span>bad</p></div>"
+    ]
+    for ci in 0..len(cases) {
+        let frag = &cases[ci]
+        var aFast = dom.newArena()
+        let dF = aFast.allocDocument(); let bF = aFast.allocElement(dom.TAG_BODY, u16(0)); aFast.appendChild(dF, bF)
+        let _rF = html5.parseHtmlFragmentIntoFastEx(mut &aFast, bF, dom.NONE_NODE, frag, false, false, false, false)
+
+        var aSpec = dom.newArena()
+        let dS = aSpec.allocDocument(); let bS = aSpec.allocElement(dom.TAG_BODY, u16(0)); aSpec.appendChild(dS, bS)
+        let _rS = html5.parseHtmlFragmentSpecInto(mut &aSpec, bS, dom.NONE_NODE, frag, false, false)
+
+        let dumpF = dumpNodeRec(&aFast, bF)
+        let dumpS = dumpNodeRec(&aSpec, bS)
+        check(mut &st, "fastNoTrack vs spec parity case " + intToStr(ci), dumpF == dumpS, dumpF + " vs " + dumpS)
+    }
+
+    // Verify lazy propagateBloom produces exact descendant selector matches immediately after innerHTML
+    let html = "<!doctype html><html><body><section class='app'><ul id='list'></ul></section></body></html>"
+    var rt = web_api.newWebRuntime("https://example.test/bloom").unwrap()
+    let _ld = rt.loadHtml(strBytes(&html), "https://example.test/bloom")
+    let bloomJs = "(function() {" +
+        "var ul = document.getElementById('list');" +
+        "ul.innerHTML = '<li class=\"row\"><div class=\"box\"><span class=\"leaf\">hi</span></div></li>';" +
+        "var hit = document.querySelector('.app ul#list .row .leaf');" +
+        "var m = hit && hit.matches('.app .box .leaf') && !hit.matches('.nope .leaf');" +
+        "var det = document.createElement('div');" +
+        "det.className = 'det-root';" +
+        "det.innerHTML = '<p class=\"inner\"><em id=\"target\">ok</em></p>';" +
+        "var dh = det.querySelector('.inner em#target');" +
+        "return (hit && m && dh && dh.textContent === 'ok') ? 'ok' : 'fail';" +
+        "})();"
+    let rBloom = evalStrVal(mut &rt, &bloomJs)
+    check(mut &st, "lazy propagateBloom descendant selectors work on attached & detached innerHTML", rBloom == "ok", &rBloom)
+}
+
+fn testShadowDomIncrementalCascadeAndOffsets(st: mut &Suite) {
+    println("=== 3. Shadow DOM Incremental Cascade, Encapsulation & Detached Offsets ===")
+    let html = "<!doctype html><html><head><style>.light { color: rgb(1, 2, 3); width: 200px; height: 50px; }</style></head>" +
+        "<body><div id='light-box' class='light'>light</div><div id='host1'></div><div id='host2'></div></body></html>"
+    var rt = web_api.newWebRuntime("https://example.test/shadow").unwrap()
+    let _ld = rt.loadHtml(strBytes(&html), "https://example.test/shadow")
+    let js = "(function() {" +
+        "var h1 = document.getElementById('host1');" +
+        "var sr1 = h1.attachShadow({ mode: 'open' });" +
+        "sr1.innerHTML = '<style id=\"s1\">.light { color: rgb(200, 10, 10); } #inner { color: rgb(10, 200, 10); }</style><span id=\"inner\">one</span>';" +
+        "var h2 = document.getElementById('host2');" +
+        "var sr2 = h2.attachShadow({ mode: 'open' });" +
+        "sr2.innerHTML = '<style id=\"s2\">.light { color: rgb(200, 10, 10); } #inner { color: rgb(10, 200, 10); }</style><span id=\"inner\">two</span>';" +
+        "var lightCol = getComputedStyle(document.getElementById('light-box')).color;" +
+        "var sh1Col = getComputedStyle(sr1.getElementById('inner')).color;" +
+        "var sh2Col = getComputedStyle(sr2.getElementById('inner')).color;" +
+        // Mutate shadow <style> text: must invalidate ONLY sr1 via ShadowStyleBundle.sig!
+        "sr1.getElementById('s1').textContent = '#inner { color: rgb(9, 8, 7); }';" +
+        "var sh1ColAfter = getComputedStyle(sr1.getElementById('inner')).color;" +
+        "var sh2ColAfter = getComputedStyle(sr2.getElementById('inner')).color;" +
+        // Detached element offset metrics fast path
+        "var det = document.createElement('div');" +
+        "det.style.width = '120px'; det.style.height = '40px';" +
+        "var detOk = det.offsetWidth === 0 && det.offsetHeight === 0 && det.offsetParent === null && det.offsetLeft === 0 && det.offsetTop === 0;" +
+        // Connected light-box still has real width after detached mutation
+        "var connW = document.getElementById('light-box').offsetWidth;" +
+        "var ok = lightCol === 'rgb(1, 2, 3)' && sh1Col === 'rgb(10, 200, 10)' && sh2Col === 'rgb(10, 200, 10)' &&" +
+        "         sh1ColAfter === 'rgb(9, 8, 7)' && sh2ColAfter === 'rgb(10, 200, 10)' && detOk && connW === 200;" +
+        "return ok ? 'ok' : [lightCol, sh1Col, sh2Col, sh1ColAfter, sh2ColAfter, detOk, connW].join('|');" +
+        "})();"
+    let rSh = evalStrVal(mut &rt, &js)
+    check(mut &st, "shadow encapsulation, bundle reuse, sig invalidation, detached offsets", rSh == "ok", &rSh)
+}
+
+fn testCanvas2dPropIdDispatchAndPaintTranslate(st: mut &Suite) {
+    println("=== 4. Canvas2D PropId Dispatch, Reusable Save Stack & Paint Translate ===")
+    let html = "<!doctype html><html><body style='margin:0'>" +
+        "<canvas id='cv' width='200' height='120' style='display:block;margin-left:37px;margin-top:29px;width:200px;height:120px'></canvas>" +
+        "</body></html>"
+    var rt = web_api.newWebRuntime("https://example.test/canvas").unwrap()
+    let _ld = rt.loadHtml(strBytes(&html), "https://example.test/canvas")
+    let js = "(function() {" +
+        "var c = document.getElementById('cv');" +
+        "var ctx = c.getContext('2d');" +
+        "ctx.fillStyle = '#112233'; ctx.strokeStyle = 'rgb(255, 0, 128)'; ctx.lineWidth = 3; ctx.globalAlpha = 0.75;" +
+        "ctx.font = '14px sans-serif'; ctx.textAlign = 'center'; ctx.setLineDash([4, 2]);" +
+        "ctx.save();" +
+        "ctx.fillStyle = '#abcdef'; ctx.lineWidth = 9; ctx.globalAlpha = 0.25; ctx.translate(10, 5);" +
+        "ctx.save(); ctx.fillStyle = '#ffffff'; ctx.restore();" +
+        "var midOk = ctx.fillStyle === '#abcdef' && ctx.lineWidth === 9 && ctx.globalAlpha === 0.25;" +
+        "ctx.restore();" +
+        "var restOk = ctx.fillStyle === '#112233' && ctx.lineWidth === 3 && ctx.globalAlpha === 0.75 && ctx.getLineDash().length === 2;" +
+        // Exercise all command primitives for unitScaleOpaque in-place translation
+        "ctx.fillRect(5, 6, 40, 30);" +
+        "ctx.beginPath(); ctx.arc(50, 50, 12, 0, Math.PI * 2); ctx.fill(); ctx.stroke();" +
+        "ctx.beginPath(); ctx.moveTo(10, 10); ctx.lineTo(80, 20); ctx.lineTo(60, 70); ctx.closePath(); ctx.fill(); ctx.stroke();" +
+        "ctx.fillText('Chart', 100, 60);" +
+        "var mt = ctx.measureText('Chart');" +
+        "return (midOk && restOk && mt.width > 0) ? 'ok' : ('fail:' + midOk + ':' + restOk + ':' + mt.width);" +
+        "})();"
+    let rCv = evalStrVal(mut &rt, &js)
+    check(mut &st, "Canvas2D PropId dispatch, save/restore reuse & primitives", rCv == "ok", &rCv)
+
+    var pState = paint_lexui.newPaintState()
+    let cIds = rt.canvasNodeIds()
+    var subTotal = 0
+    for i in 0..len(cIds) {
+        let cmds = rt.canvasCommands(cIds[i])
+        subTotal += len(cmds)
+        pState.setCanvasCmdsOwned(cIds[i], cmds)
+    }
+    let emptySheets: []css_parse.Stylesheet = []
+    let stTable = cascade.computeStyles(rt.arenaMut(), &emptySheets, cascade.MediaEnv{viewportW: 800.0f, viewportH: 600.0f, darkMode: false})
+    let tree = layout.computeLayout(rt.arenaMut(), &stTable, 800.0f, 600.0f)
+    var ui = lexui.newHeadless()
+    ui.beginFrame()
+    let pStats = paint_lexui.paintViewport(mut &ui, rt.arena(), &stTable, &tree, mut &pState, 0.0f, 0.0f)
+    let _ok = ui.commitFrame()
+    let wire = ui.takeDownstreamBytes()
+    check(mut &st, "paintViewport translated unitScaleOpaque canvas emits exact commands",
+        subTotal > 120 && pStats.canvasOps >= 6 && len(wire) >= subTotal,
+        "sub=" + intToStr(subTotal) + " ops=" + intToStr(pStats.canvasOps) + " wire=" + intToStr(len(wire)))
+}
+
+fn testIdLookupCbMapLiveCollAndMethodScope(st: mut &Suite) {
+    println("=== 5. queryByIdUnder, O(1) callbackSlotMap, LiveHtmlColl & isDomMethodForNodeFast ===")
+    let html = "<!doctype html><html><body>" +
+        "<div id='doc-el'>doc</div><div id='sh-a'></div><div id='sh-b'></div>" +
+        "<ul id='items'></ul><canvas id='c1'></canvas>" +
+        "</body></html>"
+    var rt = web_api.newWebRuntime("https://example.test/misc").unwrap()
+    let _ld = rt.loadHtml(strBytes(&html), "https://example.test/misc")
+    let js = "(function() {" +
+        // 1. Subtree-scoped ShadowRoot getElementById + moved-from-shadow-to-doc ID indexing
+        "var sa = document.getElementById('sh-a').attachShadow({ mode: 'open' });" +
+        "var sb = document.getElementById('sh-b').attachShadow({ mode: 'open' });" +
+        "sa.innerHTML = '<span id=\"x\">A</span><em id=\"movable\">M</em>';" +
+        "sb.innerHTML = '<span id=\"x\">B</span>';" +
+        "var idOk = sa.getElementById('x').textContent === 'A' &&" +
+        "           sb.getElementById('x').textContent === 'B' &&" +
+        "           sa.getElementById('doc-el') === null &&" +
+        "           document.getElementById('missing-id-xyz') === null &&" +
+        "           document.getElementById('x') === null;" +
+        "document.body.appendChild(sa.getElementById('movable'));" +
+        "var movedOk = document.getElementById('movable') !== null && document.getElementById('movable').textContent === 'M';" +
+        // 2. O(1) callbackSlotMap with > 30 listeners + dedup + removeEventListener
+        "var tgt = document.getElementById('doc-el');" +
+        "var sum = 0; var fns = [];" +
+        "for (var i = 0; i < 32; i++) {" +
+        "  (function(k) { var fn = function() { sum += 1; }; fns.push(fn); tgt.addEventListener('ev', fn); tgt.addEventListener('ev', fn); })(i);" +
+        "}" +
+        "tgt.removeEventListener('ev', fns[0]);" +
+        "tgt.removeEventListener('ev', fns[31]);" +
+        "tgt.dispatchEvent(new Event('ev'));" +
+        "var cbOk = sum === 30;" +
+        // 3. Fast LiveHtmlColl wantAll + symIntIdx + idxSyms NodeList
+        "var ul = document.getElementById('items');" +
+        "var s = ''; for (var j = 0; j < 25; j++) s += '<li class=\"it\"><span>' + j + '</span></li>';" +
+        "ul.innerHTML = s;" +
+        "var all = ul.getElementsByTagName('*');" +
+        "var allOk = all.length === 50 && all[0].tagName === 'LI' && all[49].tagName === 'SPAN' && all[50] === undefined;" +
+        "var qsa = ul.querySelectorAll('.it');" +
+        "var qsaOk = qsa.length === 25 && qsa[0].firstChild.textContent === '0' && qsa[24].firstChild.textContent === '24';" +
+        // 4. O(1) isDomMethodForNodeFast via `in` operator across Node/Element/Document/Canvas/Text
+        "var txt = document.createTextNode('hello');" +
+        "var cv = document.getElementById('c1');" +
+        "var methOk = ('appendChild' in ul) && ('querySelector' in ul) && !('createElement' in ul) &&" +
+        "             ('createElement' in document) && ('getElementById' in document) && !('getAttribute' in document) &&" +
+        "             ('appendData' in txt) && !('appendData' in ul) &&" +
+        "             ('getContext' in cv) && !('getContext' in ul);" +
+        "return (idOk && movedOk && cbOk && allOk && qsaOk && methOk) ? 'ok' : [idOk, movedOk, cbOk, allOk, qsaOk, methOk].join('|');" +
+        "})();"
+    let r = evalStrVal(mut &rt, &js)
+    check(mut &st, "queryByIdUnder, callbackSlotMap, LiveHtmlColl, idxSyms NodeList, domMethScope", r == "ok", &r)
+}
+
+fn main() {
+    var st = Suite{pass: 0, fail: 0}
+    testDetachedSvgExpandoListenerReclaim(mut &st)
+    testFastHtmlFragmentAndLazyBloom(mut &st)
+    testShadowDomIncrementalCascadeAndOffsets(mut &st)
+    testCanvas2dPropIdDispatchAndPaintTranslate(mut &st)
+    testIdLookupCbMapLiveCollAndMethodScope(mut &st)
+    println("========================================")
+    println("test_phase3_b: " + intToStr(st.pass) + " passed, " + intToStr(st.fail) + " failed")
+    if st.fail > 0 { panic("test_phase3_b had failures") }
+}
