@@ -133,3 +133,4 @@ python3 -m http.server 8080 --directory lexview/web
 - [Rethinking the Web Beyond HTML, CSS, and the DOM](lexview/docs/rethinking-the-web/rethinking-the-web.md) — full architectural essay with SVG diagrams
 - [LexView Architectural Principles & Red Lines](lexview/docs/rethinking-the-web/core-principles.md) — the 7 non-negotiable red lines and the 30,000-line kernel litmus test
 - [Milestone 1 Protocol & Compositor Scheduling Spec](lexview/docs/protocol-spec.md) — HTTP `Content-Type` registry, TLV opcodes (`0x23`/`0x24`/`0x25`/`0x39`), Frustum Scheduler, SSE-style live `GET` push, and parent-bound `WebTransport` `.lexw` channels
+- **[LexWatch Live Triage Console](LEXWATCH.md)** — real operational observability workspace built on [lexwatch.lexsh](lexview/web/demos/lexwatch.lexsh), [lexwatch.html](lexview/web/lexwatch.html), and live `.lexd` triage streams served by the native `lexwatch` collector

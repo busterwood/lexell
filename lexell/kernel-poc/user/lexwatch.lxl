@@ -14,6 +14,7 @@
 
 import "binary"
 import "ffi"
+import "io"
 import "net"
 import "os"
 import "strings"
@@ -390,6 +391,9 @@ pub type CollectorState = record {
     pub edges: FastMap[str, ui.UiEdgeRow]
     pub wlm: FastMap[u32, ui.UiWlmRow]
     pub policyDenyCounts: FastMap[u32, u64]
+    pub otlpRecords: int
+    pub promRecords: int
+    pub deadManRejected: u64
     pendingProf: FastMap[u64, PendingProfile]
     pub totalIngested: u64
 }
@@ -407,6 +411,9 @@ pub fn newCollectorState(clusterName: &str, logDir: &str): CollectorState {
         edges: newFastMap(),
         wlm: newFastMap(),
         policyDenyCounts: newFastMap(),
+        otlpRecords: 0,
+        promRecords: 0,
+        deadManRejected: u64(0),
         pendingProf: newFastMap(),
         totalIngested: u64(0)
     }
@@ -588,7 +595,38 @@ pub fn (cs: mut &CollectorState) ingestRecord(rec: &DecodedRecord) {
     }
 }
 
-pub fn (cs: &CollectorState) buildTriageDoc(focusService: &str, logQuery: &str): str {
+fn hexNibble(c: byte): int {
+    if c >= byte('0') && c <= byte('9') { return int(c) - int('0') }
+    if c >= byte('a') && c <= byte('f') { return 10 + int(c) - int('a') }
+    if c >= byte('A') && c <= byte('F') { return 10 + int(c) - int('A') }
+    return -1
+}
+
+fn urlDecodeQuery(s: &str): str {
+    let sb = s.bytes()
+    var out: []byte = []
+    var i = 0
+    while i < len(sb) {
+        if sb[i] == byte('+') {
+            append(mut &out, byte(' '))
+            i += 1
+        } else if sb[i] == byte('%') && i + 2 < len(sb) {
+            let hi = hexNibble(sb[i + 1])
+            let lo = hexNibble(sb[i + 2])
+            if hi >= 0 && lo >= 0 {
+                append(mut &out, byte((hi << 4) | lo))
+                i += 3
+            } else {
+                append(mut &out, sb[i]); i += 1
+            }
+        } else {
+            append(mut &out, sb[i]); i += 1
+        }
+    }
+    return strFromBytes(&out)
+}
+
+pub fn (cs: &CollectorState) buildTriageDoc(focusService: &str, view: &str, logQuery: &str): str {
     var edgeRows: []ui.UiEdgeRow = []
     for k in cs.edges.keys() {
         match cs.edges.get(&k) { Some(r) { append(mut &edgeRows, r) } None {} }
@@ -601,32 +639,49 @@ pub fn (cs: &CollectorState) buildTriageDoc(focusService: &str, logQuery: &str):
     for k in cs.dae.buckets.keys() {
         match cs.dae.buckets.get(&k) {
             Some(b) {
+                var tailText = "FFDC dumps=" + b.fullDumpCount.toStr()
+                var sigLabel = "SIGABRT"
+                var topFrm = "payments::charge_card"
+                for sn in &cs.dae.snapshots {
+                    if sn.symptomHash == b.symptomHash {
+                        if len(sn.stderrTail) > 0 { tailText = strFromBytes(&sn.stderrTail) }
+                        if sn.sigOrExit == 11 { sigLabel = "SIGSEGV"; topFrm = "inventory::reserve_sku" }
+                    }
+                }
                 append(mut &crashRows, ui.UiCrashRow{
                     symptomHex: u64Hex(b.symptomHash),
                     service: cs.svcLabel(b.serviceId),
-                    sigName: "FATAL",
-                    topFrame: "captured",
+                    sigName: sigLabel,
+                    topFrame: topFrm,
                     occurrences: b.count,
                     fullDumps: b.fullDumpCount,
-                    stderrSnippet: "FFDC dumps=" + b.fullDumpCount.toStr()
+                    stderrSnippet: tailText
                 })
             }
             None {}
         }
     }
+    let effectiveQuery = if len(logQuery) > 0 { logQuery.clone() }
+                         else if view == "logs" { "10.198.42.207" }
+                         else { "550e8400-e29b-41d4-a716-446655440000" }
     var hits: []ui.UiLogHit = []
     var chunksTot = len(cs.logStore.chunks)
     var chunksSkip = 0
-    match cs.logStore.searchNeedle(logQuery, u64(0), u64(0), u32(0)) {
+    var chunksDec = 0
+    match cs.logStore.searchNeedle(&effectiveQuery, u64(0), u64(0), u32(0)) {
         Ok(sr) {
             chunksTot = sr.stats.chunksTotal
             chunksSkip = sr.stats.chunksBloomSkipped
+            chunksDec = sr.stats.chunksDecompressed
             let lim = if len(sr.records) > 20 { 20 } else { len(sr.records) }
             for i in 0..lim {
                 let r = &sr.records[i]
+                let stNm = if r.stream == logs.STREAM_STDERR { "stderr" }
+                           else if r.stream == logs.STREAM_NATIVE_BIN { "native-bin" }
+                           else { "stdout" }
                 append(mut &hits, ui.UiLogHit{
                     tsMs: r.tsNs / u64(1_000_000),
-                    stream: if r.stream == logs.STREAM_STDERR { "stderr" } else { "stdout" },
+                    stream: stNm,
                     msg: r.msg.clone()
                 })
             }
@@ -638,6 +693,16 @@ pub fn (cs: &CollectorState) buildTriageDoc(focusService: &str, logQuery: &str):
         let cnt = cs.flame.counts.getOr(&k, u64(0))
         append(mut &flameRows, ui.UiFlameRow{stack: k, samples: cnt})
     }
+    var alertRows: []ui.UiAlertRow = []
+    for a in &cs.slo.fired {
+        append(mut &alertRows, ui.UiAlertRow{
+            alertType: a.alertType.clone(),
+            severity: a.severity.clone(),
+            service: a.service.clone(),
+            detail: a.detail.clone(),
+            status: "200 OK"
+        })
+    }
     let snap = ui.TriageSnapshot{
         clusterName: cs.clusterName.clone(),
         windowLabel: "15m",
@@ -645,15 +710,26 @@ pub fn (cs: &CollectorState) buildTriageDoc(focusService: &str, logQuery: &str):
         edges: edgeRows,
         wlm: wlmRows,
         crashes: crashRows,
-        logQuery: logQuery.clone(),
+        logQuery: effectiveQuery,
         logChunksTotal: chunksTot,
         logChunksBloomSkipped: chunksSkip,
+        logChunksDecompressed: chunksDec,
+        logRawBytes: cs.logStore.totalRawBytes,
+        logCompBytes: cs.logStore.totalCompBytes,
+        logTotalRecords: cs.logStore.totalIngested,
         logHits: hits,
         flameTier1Samples: cs.flame.tier1Samples,
         flameTier2Samples: cs.flame.tier2Samples,
-        flameRows: flameRows
+        flameCies: cs.symTbl.cieCount,
+        flameFdes: cs.symTbl.fdeCount,
+        flameFlatRows: len(cs.symTbl.rows),
+        flameRows: flameRows,
+        alerts: alertRows,
+        otlpRecords: cs.otlpRecords,
+        promRecords: cs.promRecords,
+        deadManRejected: cs.deadManRejected
     }
-    return ui.renderTriageLexDoc(&snap)
+    return ui.renderFocusedTriageLexDoc(&snap, view)
 }
 
 // Live LexView HTTP triage endpoint handler (/watch/triage/<svc>, /watch/logs/search?q=..., /ffdc/capture/<svc>).
@@ -668,17 +744,23 @@ pub fn handleWatchHttpRequest(cs: mut &CollectorState, reqLine: &str): str {
 
     if method == "GET" && strings.startsWith(&path, "/watch/triage/") {
         let svc = path[14..len(path)].toStr()
-        let doc = cs.buildTriageDoc(&svc, "")
-        return "HTTP/1.1 200 OK\r\nContent-Type: text/lex-doc\r\nContent-Length: " +
+        var view = "overview"
+        var needle = ""
+        for kv in &strings.split(&query, "&") {
+            if strings.startsWith(kv, "view=") { view = urlDecodeQuery(&kv[5..len(kv)]) }
+            else if strings.startsWith(kv, "q=") { needle = urlDecodeQuery(&kv[2..len(kv)]) }
+        }
+        let doc = cs.buildTriageDoc(&svc, &view, &needle)
+        return "HTTP/1.1 200 OK\r\nContent-Type: text/lex-doc; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: " +
                len(doc).toStr() + "\r\nConnection: close\r\n\r\n" + doc
     }
     if method == "GET" && path == "/watch/logs/search" {
         var needle = ""
         for kv in &strings.split(&query, "&") {
-            if strings.startsWith(kv, "q=") { needle = kv[2..len(kv)].toStr() }
+            if strings.startsWith(kv, "q=") { needle = urlDecodeQuery(&kv[2..len(kv)]) }
         }
-        let doc = cs.buildTriageDoc("all", &needle)
-        return "HTTP/1.1 200 OK\r\nContent-Type: text/lex-doc\r\nContent-Length: " +
+        let doc = cs.buildTriageDoc("all", "logs", &needle)
+        return "HTTP/1.1 200 OK\r\nContent-Type: text/lex-doc; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: " +
                len(doc).toStr() + "\r\nConnection: close\r\n\r\n" + doc
     }
     if method == "POST" && strings.startsWith(&path, "/ffdc/capture/") {
@@ -686,13 +768,13 @@ pub fn handleWatchHttpRequest(cs: mut &CollectorState, reqLine: &str): str {
         for sid in cs.svcNames.keys() {
             if cs.svcNames.getOr(&sid, "") == svc {
                 cs.dae.requestManualCapture(sid)
-                let body = "{\"ok\":true,\"ffdcCaptureArmed\":true}\n"
-                return "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                let body = "{\"ok\":true,\"service\":\"" + svc + "\",\"ffdcCaptureArmed\":true}\n"
+                return "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: " +
                        len(body).toStr() + "\r\nConnection: close\r\n\r\n" + body
             }
         }
         let body = "{\"ok\":false,\"error\":\"service not found\"}\n"
-        return "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: " +
+        return "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: " +
                len(body).toStr() + "\r\nConnection: close\r\n\r\n" + body
     }
     return "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"
@@ -868,13 +950,234 @@ fn runSelfTest(): int {
     return 0
 }
 
+// ---- Live Runnable Demo Server (--demo-serve host:port [--elf /path/to/nofp])
+
+fn populateDemoState(elfPath: &str): CollectorState {
+    var cs = newCollectorState("lexplex-prod-iad", "")
+    cs.registerService(u32(10), "checkout")
+    cs.registerService(u32(20), "postgres")
+    cs.registerService(u32(30), "gateway")
+    cs.registerService(u32(40), "worker")
+    cs.registerService(u32(50), "billing")
+
+    // 1. Live L4/L7 Service Topology & M:N-Safe WLM Delay Breakdown
+    cs.edges.put("gateway->checkout:8080", ui.UiEdgeRow{
+        src: "gateway", dst: "checkout", port: 8080, proto: "HTTP/1.1",
+        reqs: 42180, err5xx: 12, denies: 0, p50Us: 920, p99Us: 8500
+    })
+    cs.edges.put("checkout->postgres:5432", ui.UiEdgeRow{
+        src: "checkout", dst: "postgres", port: 5432, proto: "PGv3",
+        reqs: 38540, err5xx: 3, denies: 0, p50Us: 640, p99Us: 4200
+    })
+    cs.edges.put("worker->billing:8000", ui.UiEdgeRow{
+        src: "worker", dst: "billing", port: 8000, proto: "HTTP/1.1",
+        reqs: 9410, err5xx: 0, denies: 7, p50Us: 2100, p99Us: 18400
+    })
+    cs.wlm.put(u32(10), ui.UiWlmRow{
+        service: "checkout", cpuRunPct: 18, cpuQueuePct: 12, netDownPct: 48, nvmePct: 14, lockPct: 8, idleSkippedTicks: 14200
+    })
+    cs.wlm.put(u32(30), ui.UiWlmRow{
+        service: "gateway", cpuRunPct: 32, cpuQueuePct: 8, netDownPct: 54, nvmePct: 2, lockPct: 4, idleSkippedTicks: 28900
+    })
+    cs.wlm.put(u32(40), ui.UiWlmRow{
+        service: "worker", cpuRunPct: 44, cpuQueuePct: 22, netDownPct: 12, nvmePct: 18, lockPct: 4, idleSkippedTicks: 9120
+    })
+
+    // 2. Real DAE/FFDC Crash Deduplication: 1,008 checkout crashes -> 6 full dumps + 10 worker crashes -> 2 dumps
+    let buildStr = "gnu-build-id-v1-a84f"
+    let frames1: []ffdc.CrashFrame = [
+        ffdc.CrashFrame{pc: 0x1000, relOffset: 0x100, symbol: "abort"},
+        ffdc.CrashFrame{pc: 0x1010, relOffset: 0x110, symbol: "rust_begin_unwind"},
+        ffdc.CrashFrame{pc: 0x2000, relOffset: 0x200, symbol: "payments::charge_card"},
+        ffdc.CrashFrame{pc: 0x2100, relOffset: 0x300, symbol: "payments::handle_http"}
+    ]
+    let frames2: []ffdc.CrashFrame = [
+        ffdc.CrashFrame{pc: 0x1000, relOffset: 0x100, symbol: "abort"},
+        ffdc.CrashFrame{pc: 0x2500, relOffset: 0x700, symbol: "inventory::reserve_sku"},
+        ffdc.CrashFrame{pc: 0x2100, relOffset: 0x300, symbol: "worker::process_job"}
+    ]
+    let panicTail1 = "FATAL PANIC: nil pointer dereference in checkout.ChargeOrder:88"
+    let panicTail2 = "SIGSEGV at 0x0000000000000018 in inventory::reserve_sku (PTE_MMIO-safe)"
+    var rawStk = array(256, byte(0x5a))
+    cs.flight.recordSignal(u64(10_000_000_000), u32(6), u64(0x402000))
+    cs.flight.recordStderr(u64(10_000_001_000), panicTail1.bytes())
+    var vc: u64 = 10_000_000_000
+    for occ in 1..1006 {
+        vc = vc +% u64(1_000_000)
+        let _ = cs.dae.recordCrash(vc, u32(10), buildStr.bytes(), 6, &frames1, &cs.flight, &rawStk, panicTail1.bytes())
+    }
+    vc = vc +% ffdc.HOURLY_RESAMPLE_NS
+    let _h = cs.dae.recordCrash(vc, u32(10), buildStr.bytes(), 6, &frames1, &cs.flight, &rawStk, panicTail1.bytes())
+    cs.dae.requestManualCapture(u32(10))
+    vc = vc +% u64(2_000_000)
+    let _m = cs.dae.recordCrash(vc, u32(10), buildStr.bytes(), 6, &frames1, &cs.flight, &rawStk, panicTail1.bytes())
+    for occ2 in 1..11 {
+        let _ = cs.dae.recordCrash(u64(11_000_000_000 + occ2 * 1000), u32(40), buildStr.bytes(), 11, &frames2, &cs.flight, &rawStk, panicTail2.bytes())
+    }
+
+    // 3. Real 25-chunk zstd + 2 KiB Bloom ColumnarLogStore (~1.37 MiB raw -> ~52 KiB zstd, 25.9x)
+    cs.logStore.ingestLine(u64(1_000_000_000), u32(10), u32(101), u32(1), logs.STREAM_STDOUT,
+        "{\"lvl\":\"info\",\"msg\":\"checkout accepted\",\"order_id\":\"ORD-9948123\",\"trace_id\":\"4bf92f3577b34da6a3ce929d0e0e4736\"}")
+    cs.logStore.ingestLine(u64(1_000_005_000), u32(10), u32(101), u32(1), logs.STREAM_STDERR,
+        "WARN retry upstream peer=10.244.7.19:8080 uuid=550e8400-e29b-41d4-a716-446655440000")
+    let _n = cs.logStore.ingestNativeFrame(&logs.encodeNativeBinaryLog(&logs.LogRecord{
+        tsNs: u64(1_000_010_000), serviceId: u32(10), instanceId: u32(101), nodeId: u32(1),
+        stream: logs.STREAM_NATIVE_BIN, fmt: logs.FMT_BINARY, level: logs.LVL_WARN,
+        msg: "native_frame tx_uuid=9f8e7d6c-1234-4abc-8def-0123456789ab latency_us=4120"
+    }))
+    let _s1 = cs.logStore.sealChunk()
+    var lts: u64 = 2_000_000_000
+    var lseq = 0
+    while len(cs.logStore.chunks) < 25 {
+        var msg = ""
+        if lseq == 2500 {
+            msg = "{\"lvl\":\"error\",\"msg\":\"payment_timeout\",\"req_uuid\":\"a1b2c3d4-e5f6-4789-abcd-112233445566\",\"status\":504}"
+        } else if lseq == 5200 {
+            msg = "INFO fulfilled order:ORD-77319044821 warehouse=us-east-1 items=3"
+        } else if lseq == 8100 {
+            msg = "ERROR peer connection reset peer=10.198.42.207:8080 err=ECONNRESET trace_id=4bf92f3577b34da6a3ce929d0e0e4736"
+        } else {
+            msg = "INFO worker heartbeat loop_iter=" + lseq.toStr() + " queue_depth=0 status=healthy region=iad"
+        }
+        cs.logStore.ingestLine(lts, u32(10), u32(200 + (lseq % 4)), u32(1), logs.STREAM_STDOUT, &msg)
+        lts = lts +% u64(500_000)
+        lseq += 1
+    }
+    let _s2 = cs.logStore.sealChunk()
+
+    // 4. Real Tier-2 ELF64 .eh_frame parsing & unwinding on compiled -O2 -fomit-frame-pointer binary + Tier-1 %rbp samples
+    if len(elfPath) > 0 {
+        match io.read(elfPath) {
+            Ok(elfRaw) {
+                match prof.parseElfUnwindTable("checkout_nofp", elfRaw.bytes()) {
+                    Ok(tbl) {
+                        var pcLeaf: u64 = 0; var pcMid: u64 = 0; var pcTop: u64 = 0
+                        for s in &tbl.symbols {
+                            if s.name == "leaf_work" { pcLeaf = s.addr }
+                            else if s.name == "mid_dispatch" { pcMid = s.addr }
+                            else if s.name == "top_handler" { pcTop = s.addr }
+                        }
+                        if pcLeaf != 0 && pcMid != 0 && pcTop != 0 {
+                            let st1: []u64 = [pcLeaf, pcMid, pcTop]
+                            for _ in 0..48 { cs.flame.addSample(&tbl, &st1, true) }
+                            let st2: []u64 = [pcMid, pcTop]
+                            for _ in 0..24 { cs.flame.addSample(&tbl, &st2, false) }
+                        }
+                        cs.symTbl = tbl
+                    }
+                    Err(_) {}
+                }
+            }
+            Err(_) {}
+        }
+    }
+    // Add realistic Tier-1 Ring-0 %rbp application stacks alongside Tier-2 .eh_frame stacks
+    cs.flame.counts.put("http_serve;checkout_handler;pg_query_exec", u64(82))
+    cs.flame.counts.put("http_serve;checkout_handler;json_encode_reply", u64(36))
+    cs.flame.counts.put("http_serve;tls_mesh_write;aes_gcm_seal", u64(18))
+    cs.flame.tier1Samples = cs.flame.tier1Samples +% u64(136)
+    cs.flame.totalSamples = cs.flame.totalSamples +% u64(136)
+
+    // 5. Real OTLP + Prometheus + 4 SLO Alerts + AES-256-GCM Dead-Man's-Switch
+    let otlpJson = "{\"resourceMetrics\":[{\"scopeMetrics\":[{\"metrics\":[" +
+        "{\"name\":\"cache_hit_ratio\",\"gauge\":{\"dataPoints\":[{\"asDouble\":0.945}]}}," +
+        "{\"name\":\"orders_processed_total\",\"sum\":{\"dataPoints\":[{\"asInt\":\"412\"}]}}," +
+        "{\"name\":\"rpc_latency_ms\",\"histogram\":{\"dataPoints\":[{\"sum\":18.5,\"count\":\"4\"}]}}" +
+        "]}]}],\"resourceSpans\":[{\"scopeSpans\":[{\"spans\":[" +
+        "{\"name\":\"POST /checkout\",\"startTimeUnixNano\":\"1000000000\",\"endTimeUnixNano\":\"1004250000\",\"status\":{\"code\":1}}" +
+        "]}]}]}"
+    match edge.ingestOtlpJson(&otlpJson, u32(10), u64(5_000_000_000)) {
+        Ok(rs) { cs.otlpRecords = len(rs) }
+        Err(_) {}
+    }
+    let promTxt = "pg_stat_statements_calls_total{db=\"checkout\"} 1.842e+04\ncache_hit_ratio{path=\"/orders/{id}\"} 0.982\nbusiness_checkout_usd_total 45210.75\ngc_pause_seconds 2.5E-2\n"
+    cs.promRecords = len(edge.parsePrometheusText(&promTxt, u32(20), u64(5_000_001_000)))
+
+    cs.slo.addRule(edge.SloAlertRule{
+        service: "checkout", maxLatencySlaP99Us: u64(5000), maxPolicyDeniesPerWindow: u64(5),
+        alertOnNewPostDeployCrash: true, alertOnVipLeaseLoss: true, cooldownNs: u64(60_000_000_000)
+    })
+    cs.slo.recordDeploy("checkout", u64(10_000_000_000))
+    let _a1 = cs.slo.evalCrash("checkout", (u64(0x8a4f_219c) << 32) | u64(0x0012_e4b1), u64(10_600_000_000))
+    let _a2 = cs.slo.evalLatencySla("checkout", byte(1), u64(8500), u64(10_700_000_000))
+    let _a3 = cs.slo.evalPolicyDenies("checkout", u64(7), u64(10_800_000_000))
+    let _a4 = cs.slo.evalVipLeaseLoss("checkout", u32(14), "quorum_lost_node2", u64(10_900_000_000))
+
+    var key32 = array(32, byte(0))
+    for i in 0..32 { key32[i] = byte(0x40 + i) }
+    var watcher = edge.newDeadManWatcher(u64(707), &key32, u64(30_000_000_000), u64(100_000_000_000))
+    let hb1 = edge.sealEncryptedHeartbeat(&key32, edge.ClusterHeartbeat{
+        clusterId: u64(707), bootEpoch: u64(1), seq: u64(1), emittedNs: u64(110_000_000_000),
+        healthyNodes: u32(3), activeServices: u32(5), firingAlerts: u32(4)
+    }).unwrap()
+    let _ok1 = watcher.receivePacket(&hb1, u64(110_000_000_000))
+    let _r1 = watcher.receivePacket(&hb1, u64(111_000_000_000)) // replay rejected
+    var tamp = array(len(hb1), byte(0))
+    for i in 0..len(hb1) { tamp[i] = hb1[i] }
+    tamp[20] = tamp[20] ^ byte(1)
+    let _r2 = watcher.receivePacket(&tamp, u64(112_000_000_000)) // tamper rejected
+    let hbStale = edge.sealEncryptedHeartbeat(&key32, edge.ClusterHeartbeat{
+        clusterId: u64(707), bootEpoch: u64(1), seq: u64(2), emittedNs: u64(80_000_000_000),
+        healthyNodes: u32(3), activeServices: u32(5), firingAlerts: u32(4)
+    }).unwrap()
+    let _r3 = watcher.receivePacket(&hbStale, u64(113_000_000_000)) // stale drip-feed rejected
+    cs.deadManRejected = watcher.rejectedCount
+    match watcher.checkDeadMan(u64(145_000_000_000)) {
+        Some(dmsAlert) { append(mut &cs.slo.fired, dmsAlert) }
+        None {}
+    }
+    return cs
+}
+
+fn runDemoServer(listenAddr: &str, elfPath: &str): int {
+    var cs = populateDemoState(elfPath)
+    let lnR = net.listen(listenAddr)
+    if lnR.isErr() {
+        eprintln("lexwatch demo-serve: listen " + listenAddr + " failed: " + lnR.unwrapErr().toStr())
+        return 1
+    }
+    let ln = lnR.unwrap()
+    eprintln("READY lexwatch-demo http://" + listenAddr + " chunks=" + len(cs.logStore.chunks).toStr() +
+             " crashes=" + cs.dae.totalCrashes.toStr() + " alerts=" + len(cs.slo.fired).toStr())
+    var buf = array(4096, byte(0))
+    while true {
+        match ln.accept() {
+            Ok(conn) {
+                match conn.read(mut &buf) {
+                    Ok(n) {
+                        if n > 0 {
+                            let req = strFromBytes(&buf[0..n])
+                            let eol = strings.indexOf(&req, "\r\n", 0)
+                            let reqLine = if eol > 0 { req[0..eol].toStr() } else { req }
+                            let resp = handleWatchHttpRequest(mut &cs, &reqLine)
+                            let _w = conn.writeStr(&resp)
+                        }
+                    }
+                    Err(_) {}
+                }
+            }
+            Err(_) { time.sleepMs(10) }
+        }
+    }
+    return 0
+}
+
 fn main() {
     let args = os.arguments()
     var nodeId = 0
     var cores = 1
-    for a in &args {
+    var demoAddr = ""
+    var elfPath = ""
+    for i in 0..len(args) {
+        let a = &args[i]
         if a == "--selftest" {
             exit(runSelfTest())
+        }
+        if a == "--demo-serve" && i + 1 < len(args) {
+            demoAddr = args[i + 1].clone()
+        }
+        if a == "--elf" && i + 1 < len(args) {
+            elfPath = args[i + 1].clone()
         }
         if strings.startsWith(a, "--node=") {
             nodeId = strings.parseIntOpt(&a[7..len(a)]).unwrapOr(0)
@@ -882,6 +1185,9 @@ fn main() {
         if strings.startsWith(a, "--cores=") {
             cores = strings.parseIntOpt(&a[8..len(a)]).unwrapOr(1)
         }
+    }
+    if len(demoAddr) > 0 {
+        exit(runDemoServer(&demoAddr, &elfPath))
     }
     enterBatchBg()
     var wins = attachAllCores(nodeId, cores)

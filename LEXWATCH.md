@@ -1,0 +1,179 @@
+# LexWatch
+
+**Hardened zero-agent observability for unmodified Linux ELF binaries and native Lexell workloads — built directly into [LexKernel](LEXKERNEL.md), [LexPlex](LEXPLEX.md), and [LexView](LEXVIEW.md).**
+
+Conventional Linux and Kubernetes observability stacks (Datadog, Sentry, Splunk, Loki, Pyroscope, Alertmanager) impose a heavy licensing, CPU, and memory tax because the OS treats running services as opaque boxes—forcing operators to deploy per-container sidecars, language SDKs, fragile user-space `uprobes`, and log-scraping agents.
+
+Because Lexell controls the syscall boundary ([LexKernel](LEXKERNEL.md)), the identity-aware network fabric (`LexNet`), the process supervisor ([LexPlex](LEXPLEX.md)), and the UI compositor ([LexView](LEXVIEW.md)), **LexWatch** captures APM golden signals, queue-correlated delay attribution, deduplicated crash flight recorders, Bloom-indexed compressed logs, continuous CPU profiles, and dead-man's-switch alerts natively—with **zero hot-path locks, zero Ring-0 allocations, strict `BatchBg` isolation, and zero mandatory guest modification**.
+
+[Architecture](#architecture) · [Live Screenshots](#live-screenshots-lexview-webgl2) · [Seven Systems Hardening Decisions](#seven-systems-hardening-decisions) · [What It Replaces](#what-lexwatch-replaces) · [Run the Live Demo](#run-the-live-demo--reproduce-screenshots) · [Verification Suite](#deterministic-verification-suite)
+
+---
+
+## Architecture
+
+LexWatch is inspired by mainframe `SMF` / `FFDC` / `DAE` / `WLM` telemetry and split strictly across two isolated planes:
+
+```mermaid
+flowchart LR
+    subgraph r0["Ring-0 Kernel Producers (0 LOCK, 0 alloc, 0 blocking)"]
+        sysc["syscall / proc / vippub<br/>ProcessExit · CrashSignal · PolicyDeny · VipLeaseFlip"]
+        netw["LexNet / netwatch.lxl<br/>L4/L7 Golden Signals · HDR Histograms · M:N-Safe WLM"]
+        prof0["Timer Tick (cold.emitProfileTick)<br/>Safe Non-Faulting %rbp Walk (rejects PTE_MMIO)"]
+    end
+
+    subgraph rings["Per-Core 25-Page Pinned MAP_SHARED SMF Rings"]
+        ctl[("LifecycleControlRing<br/>512 slots · Non-Evicting FIFO")]
+        smp[("TelemetrySampleRing<br/>1,024 slots · Loss-Tolerant Overwrite")]
+        slab[("NetWatchSlab (32 KiB)<br/>LWN1 Snapshot Export")]
+    end
+
+    subgraph bg["User-Space BatchBg Collector (lexwatch.lxl · QOS_BATCH_BG=3)"]
+        ffdc["FFDC + DAE Engine<br/>64 KiB FlightRecorder · Smart SymptomHash"]
+        logs["Columnar Log Store<br/>zstd (25.9x) + 2 KiB Trigram Bloom"]
+        prof2["Tier-2 .eh_frame Unwinder<br/>One-Time Flat PC Table + Flamegraph"]
+        edge["OTLP AF_UNIX + /metrics Shim<br/>SLO Webhooks · AES-256-GCM Dead-Man"]
+        ui["Live LexView HTTP Triage<br/>/watch/triage · /watch/logs/search · /ffdc/capture"]
+    end
+
+    sysc --> ctl
+    netw --> smp
+    netw --> slab
+    prof0 --> smp
+    ctl -->|"strict priority"| ffdc
+    ctl --> logs
+    ctl --> edge
+    smp --> prof2
+    smp --> ui
+    slab --> ui
+    ffdc --> ui
+    logs --> ui
+    prof2 --> ui
+    edge --> ui
+```
+
+- **Ring-0 producers** (`kernel/telemetry.lxl`, `kernel/netwatch.lxl`, `kernel/cold.lxl`) never allocate heap memory, never acquire blocking locks (`0` `LOCK` or memory-operand `XCHG` instructions verified on every test run via `objdump`), never format strings, never parse DWARF, and never stall on a full ring.
+- **User-space `BatchBg` collector** (`user/lexwatch.lxl`) drops immediately to `QOS_BATCH_BG = 3` via `SYS_LEXELL_SET_ENCLAVE`, pins across cores via `sched_setaffinity`, drains `LifecycleControlRing` with strict priority ahead of `TelemetrySampleRing`, and isolates all `zstd` compression, Bloom hashing, `.eh_frame` parsing, and webhook delivery so telemetry bursts cannot degrade `LatencySla` tail latency.
+
+---
+
+## Live Screenshots (`LexView` WebGL2)
+
+All screenshots below are rendered live at **1440×900** by the compiled **`lexview.wasm`** WebGL2 Surface Compositor (`0 ms` layout, zero HTML/DOM layout inside the surface) backed directly by a running native **`lexwatch --demo-serve`** process executing all six subsystems.
+
+### 1. Live Service Topology, Golden Signals & M:N-Safe WLM Delay Breakdown
+
+Persistent top triage chrome, Service Topology & DAE Crash Inbox rail, Ring-0 health summary (`0` control drops, `0` hot-path locks, `BatchBg`), L4/L7 edge latency percentiles (`p50`/`p99` from 128-byte HDR histograms), and M:N-safe `WLM` delay attribution with idle Go/Node/Java futex ticks excluded:
+
+![LexWatch Live Triage Overview rendered in LexView WebGL2](lexell/docs/lexwatch/img/01-triage-overview.png)
+
+### 2. Zero-Scrape Columnar Log Search with Per-Chunk 2 KiB Bloom Filters
+
+Querying `10.198.42.207` (embedded inside `peer=10.198.42.207:8080`) across **13,549 log records** packed into **25 time-partitioned `zstd` chunks** (`1.37 MB` raw → `52.8 KB` compressed, **`25.9×` ratio**): **24 of 25 chunks (96%) are skipped in RAM** without calling `zstd.decompress`, returning the exact match with **0% false negatives**:
+
+![LexWatch Bloom-Accelerated Columnar Log Search in LexView WebGL2](lexell/docs/lexwatch/img/02-bloom-log-search.png)
+
+### 3. Hardened Crash Deduplication (`DAE`) & Flight Recorder (`FFDC`)
+
+**1,007 recurring `SIGABRT` crashes** collapsed into **6 full dumps** (`#1, #10, #100, #1,000` + hourly virtual-clock re-sample + manual `lexctl ffdc capture`), with runtime panic wrappers (`abort`, `rust_begin_unwind`, `runtime.gopanic`) stripped from `SymptomHash` and the final pre-exit `stderr` panic line preserved via synchronous EOF pipe draining:
+
+![LexWatch Deduplicated DAE/FFDC Crash Inbox in LexView WebGL2](lexell/docs/lexwatch/img/03-ffdc-crash-inbox.png)
+
+### 4. Tiered Continuous CPU Profiling (Ring-0 `%rbp` + Pre-Parsed `.eh_frame`)
+
+Combines Tier-1 Ring-0 non-faulting `%rbp` walks (zero 8 KiB stack copies) with Tier-2 user-space `.eh_frame` DWARF CFI parsed **once** from a real `-O2 -fomit-frame-pointer` ELF64 binary (`1 CIE, 6 FDEs → 19 flat sorted PC rows`) into O(log N) binary-searchable call stacks:
+
+![LexWatch Tiered Continuous CPU Profile and Folded Flamegraph in LexView WebGL2](lexell/docs/lexwatch/img/04-cpu-flamegraph.png)
+
+### 5. OTLP / Prometheus Edge Shim, Declarative SLO Webhooks & AES-256-GCM Dead-Man's-Switch
+
+Rendered here in LexView's **Nordic** light theme: local `AF_UNIX` OTLP/HTTP ingest (gauge, sum, histogram, spans), local `/metrics` Prometheus scrape (`pg_stat_statements`, quoted `{id}` labels, scientific notation), all 4 declarative SLO webhooks, and the isolated external **AES-256-GCM Dead-Man's-Switch** firing on simulated cluster silence after rejecting 3 spoofed/replayed/stale packets:
+
+![LexWatch OTLP Edge Shim, SLO Webhooks and Dead-Man's-Switch in LexView Nordic Theme](lexell/docs/lexwatch/img/05-slo-deadman-alerts.png)
+
+---
+
+## Seven Systems Hardening Decisions
+
+| # | Hardening | Failure Mode Prevented | Verified Local Proof |
+|---|---|---|---|
+| 1 | **Split SMF Rings by Loss Tolerance** | Noisy 99 Hz profiling bursts evicting crash signals, policy denials, or VIP lease flips | `100,000`-sample flood → `98,976` sample drops, **`0` `LifecycleControlRing` drops** across 200 interleaved events (`0 LOCK`/memory-`XCHG`) |
+| 2 | **Plaintext Intra-Cluster L7 over Host Tunnels** | Fragile OpenSSL/Go/Node TLS `uprobes` breaking across library upgrades | Opt-in Ring-0 HTTP/1.x (`4xx`/`5xx` + 128-bit W3C `traceparent`) and PostgreSQL v3 (`SQLSTATE`) inspection via `PTE_MMIO`-safe `copyFromUserRamNoAlloc` |
+| 3 | **M:N Green-Thread Safe `WLM` Attribution** | Idle Go/Node/Java worker pools parked in `futex`/`epoll_wait` misread as lock contention | Gated strictly by `inflightInbound > 0` (`60/60` idle futex ticks skipped; exact `20 NetDownstream`, `15 NVMe`, `12 CpuQueue`, `8 CpuRun`, `10 Lock` attribution) |
+| 4 | **Synchronous Pipe Flush + Smart `SymptomHash` + Exponential `DAE`** | Lost final panic lines on `exit()`, distinct bugs colliding on `abort`/`gopanic`, or permanent silencing of recurring bugs | Synchronous `drainServicePipeToEof` before FD teardown + wrapper-stripped `SymptomHash` + full 64 KiB `FlightRecorder` & 16 KiB stack dumps on `#1, #10, #100, #1000`, hourly, and `lexctl ffdc capture <service>` |
+| 5 | **Per-Chunk 2 KiB Full-Record Trigram Bloom Filters** | Elasticsearch inverted-index RAM bloat vs. slow brute-force `zstd` scans across gigabytes of logs | Pure-Lexell RFC 8878 `zstd` (`25.9×` compression) + 16,384-bit (`k=4`) full-record trigram Bloom: **`96%` chunk skip rate**, `0/25` absent decompressed, **`0%` false negatives** on `IP:port`, colon prefixes, partial TraceIDs, and needles past byte 200 |
+| 6 | **Tiered Stack Unwinding (No 8 KiB Timer Copies)** | Unwind failures on `-fomit-frame-pointer`/stripped binaries or cache-thrashing 8 KiB stack copies at 99 Hz | Ring-0 `%rbp` fast path sets `REC_F_TRUNCATED` on omitted-FP/MMIO; user-space parses `.eh_frame` **once** into a sorted flat table with `SHT_DYNSYM` and PIE/ASLR `loadBias` support |
+| 7 | **OTLP / `/metrics` Edge Shim + Encrypted External Dead-Man's-Switch** | Walled-garden lock-in for domain metrics & shared-fate blindness on total cluster power/ingress failure | Local `AF_UNIX` OTLP/HTTP + `/metrics` scrape into 64-byte binary records + AES-256-GCM heartbeats with fresh 96-bit CSPRNG nonces and `bootEpoch` restart recovery |
+
+---
+
+## What LexWatch Replaces
+
+| Operational Job | Conventional External Stack | LexWatch Native Primitive | Source |
+|---|---|---|---|
+| Telemetry plumbing & agent | OpenTelemetry Collector, FluentBit, Datadog Agent | Split 25-page pinned `MAP_SHARED` SMF rings + `BatchBg` collector | [telemetry.lxl](lexell/kernel-poc/kernel/telemetry.lxl) · [lexwatch.lxl](lexell/kernel-poc/user/lexwatch.lxl) |
+| APM service maps & network metrics | Datadog APM / Infrastructure | Per-edge `NetWatchSlab` HDR histograms, L7 HTTP/PGv3 & M:N-safe `WLM` | [netwatch.lxl](lexell/kernel-poc/kernel/netwatch.lxl) · [cold.lxl](lexell/kernel-poc/kernel/cold.lxl) |
+| Crash grouping & flight recorder | Sentry / Rollbar | `PT_NOTE` BuildID, `FlightRecorder`, Smart `SymptomHash`, exponential `DAE`, `lexctl ffdc capture` | [lexwatch_ffdc.lxl](lexell/kernel-poc/user/lexwatch_ffdc.lxl) · [elf.lxl](lexell/kernel-poc/kernel/elf.lxl) |
+| Log aggregation & search | Splunk / Datadog Logs / Loki | Zero-scrape pipe + binary capture, columnar `zstd` `.lwchunk` store + 2 KiB Bloom | [lexwatch_logs.lxl](lexell/kernel-poc/user/lexwatch_logs.lxl) |
+| Continuous profiler & dashboards | Pyroscope / Grafana | Ring-0 `%rbp` + pre-parsed `.eh_frame` flat table + `LexView` `.lexsh`/`.lexd` UI | [lexwatch_prof.lxl](lexell/kernel-poc/user/lexwatch_prof.lxl) · [lexwatch_ui.lxl](lexell/kernel-poc/user/lexwatch_ui.lxl) · [lexwatch.lexsh](lexview/web/demos/lexwatch.lexsh) |
+| Domain metrics & alerting | Custom exporters + Alertmanager | Local `AF_UNIX` OTLP + `/metrics` shim, 4 SLO webhooks, AES-256-GCM dead-man's-switch | [lexwatch_edge.lxl](lexell/kernel-poc/user/lexwatch_edge.lxl) |
+
+---
+
+## Run the Live Demo & Reproduce Screenshots
+
+Everything runs locally on a single Linux workstation with zero root privileges and zero external services:
+
+```bash
+# 1. Build lxlc if not already built
+lexell/compiler/build.sh
+
+# 2. Launch the interactive live LexWatch + LexView WebGL2 triage UI
+python3 lexell/kernel-poc/tools/demo_lexwatch.py --port 8099
+# Open http://127.0.0.1:8099/lexwatch.html
+# Try clicking services in the topology rail, switching views, typing
+# "10.198.42.207" or "ORD-77319044821" in the Bloom search bar, or clicking "Capture FFDC".
+
+# 3. Re-capture all 5 real WebGL2 screenshots headlessly via Chromium
+python3 lexell/kernel-poc/tools/demo_lexwatch.py --screenshots lexell/docs/lexwatch/img
+```
+
+---
+
+## Deterministic Verification Suite
+
+Every phase has an independent, deterministic single-machine test suite (injectable virtual clocks, real compiled `-O2 -fomit-frame-pointer` ELF fixtures, zero-lock `objdump` gates, and real `LexView` engine validation):
+
+```bash
+# Kernel ABI, 718 _Static_asserts & module DAG tier verification
+python3 lexell/kernel-poc/tests/verify_abi.py
+
+# Phase 1: Split SMF rings, 100k flood isolation, 0 LOCK/XCHG & unified collector pipeline
+python3 lexell/kernel-poc/tests/test_lexwatch_ring.py
+
+# Phase 2: L4/L7 HTTP+PGv3, HDR histograms, sIdx>=512, M:N WLM & LWN1 slab export
+python3 lexell/kernel-poc/tests/test_lexwatch_net_wlm.py
+
+# Phase 3: ELF BuildID, PTE_MMIO-safe copyFromUserRamNoAlloc, pipe tail peek & DAE/FFDC
+python3 lexell/kernel-poc/tests/test_lexwatch_ffdc.py
+
+# Phase 4: Zero-scrape pipes, 25.9x zstd columnar chunks, 2 KiB Bloom (0% FN, 96% skip) & disk reload
+python3 lexell/kernel-poc/tests/test_lexwatch_logs.py
+
+# Phase 5: Ring-0 %rbp walk, .eh_frame flat table on -O2 -fomit-frame-pointer & PIE, LexView parse gate
+python3 lexell/kernel-poc/tests/test_lexwatch_prof_ui.py
+
+# Phase 6: AF_UNIX OTLP/HTTP, /metrics scrape, 4 SLO webhooks & AES-256-GCM CSPRNG dead-man's-switch
+python3 lexell/kernel-poc/tests/test_lexwatch_edge.py
+
+# Full kernel subsystem regression suite (includes syscall compatibility doc check)
+python3 lexell/kernel-poc/tests/test_kernel_subsystems.py
+```
+
+---
+
+## Related Documentation
+
+- **[LexKernel](LEXKERNEL.md)** — shared-nothing x86-64 kernel, `CoreColdState`, `uaccess`, `LexRing`, and [syscall compatibility map](lexell/docs/lexkernel/syscall-compatibility.md) (`SYS_LEXELL_WATCH_ATTACH`, `SYS_LEXELL_WATCH_CTL`)
+- **[LexPlex](LEXPLEX.md)** — cluster supervisor, `lexctl ffdc capture <service>`, and [fleet operations](lexell/docs/lexplex/fleet-upgrades-and-ops.md)
+- **[LexView](LEXVIEW.md)** — WebAssembly + WebGL2 surface compositor rendering [lexwatch.lexsh](lexview/web/demos/lexwatch.lexsh) and live `.lexd` triage streams

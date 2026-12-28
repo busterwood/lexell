@@ -156,7 +156,7 @@ Yet today's standard cluster stack — Docker, Kubernetes, `etcd`, virtual netwo
 | **Service discovery & routing** | Extra DNS pods, virtual networks & proxies | **Built-in `~1.7 ms` DNS (`*.lex`)** & direct priority routing |
 | **Control-plane memory per server** | ~1.2 – 1.5 GB before running any apps | **Under 1 MB (`652 KB`)** |
 | **Idle background SSD wear** | Continuous heartbeat writes to disk | **Zero idle disk writes** |
-| **Monitoring & security audit logs** | Extra exporter & log-shipping agents | **Built-in Prometheus `/metrics` & Syslog** (`0` extra agents) |
+| **Monitoring, APM, crashes & logs** | Datadog / Sentry / Loki sidecars & log-scraping agents | **Built-in [LexWatch](LEXWATCH.md)** (zero-agent SMF rings, L4/L7 golden signals, `DAE`/`FFDC`, `zstd`+Bloom logs, Prometheus `/metrics` & OTLP) |
 | **Multi-team isolation & PQC** | RBAC + `iptables` + Vault + classical TLS | **Fail-closed Ring-0 VIP ACLs & mandatory Hybrid PQC (`ML-DSA-87` + `ML-KEM-1024`, CNSA 2.0 ready)** |
 | **Existing Linux applications** | Native | **Unmodified Linux binaries** (Go, PostgreSQL, Node.js, Python) |
 
@@ -191,3 +191,4 @@ For systems and infrastructure engineers who want wire layouts, consensus invari
 6. **[Blast-Radius Cluster Sizing & Horizontal Multi-Cluster Scaling](lexell/docs/lexplex/blast-radius-clusters.md)**
 7. **[Developer Experience, `lexctl` & Multi-Team Enclaves](lexell/docs/lexplex/developer-experience-and-teams.md)** · *[Engineering Spec](lexell/kernel-poc/docs/LEXPLEX_PQC_TEAMS_DX.md)*
 8. **[LexKernel Overview](LEXKERNEL.md)** & **[Full Verification Matrix (Gates 0–62)](lexell/docs/lexkernel/verification-and-gates.md)**
+9. **[LexWatch: Zero-Agent Observability for Linux & Lexell Workloads](LEXWATCH.md)** — split SMF rings, M:N-safe WLM delay attribution, `DAE`/`FFDC` crash deduplication (`lexctl ffdc capture`), Bloom-indexed `zstd` logs, `.eh_frame` profiling, and live `LexView` triage UI.
