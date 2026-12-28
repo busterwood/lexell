@@ -698,51 +698,50 @@ fn syncClusterCatalogToRuntime(node: &raft.RaftNode, rtSt: &task.Shared[RuntimeS
     let teamRows = node.listCatalog(raft.CAT_TEAMS).unwrapOr([])
     let decodedTeams = decodeTeamsFromCatalog(&teamRows)
     let secRows = node.listCatalog(raft.CAT_SECRETS).unwrapOr([])
-    var syncWatchAddr = ""
-    var syncWatchSec = ""
-    var teamsChanged = false
+    let pinnedAuthFile = len(os.envOr("LEXWATCH_AUTH_SECRET_FILE", "")) > 0 || fs.exists("/run/secrets/lexwatch_auth.key")
     rtSt.with(fn(r: mut &RuntimeState) {
         if len(masterKey) == 32 {
             r.teamMasterKey = conf.cloneBytes(&masterKey)
-            // Adopt cluster-shared LexWatch auth secret derived from Raft team_master_key unless pinned by file (C2).
-            if len(os.envOr("LEXWATCH_AUTH_SECRET_FILE", "")) == 0 {
+            // Adopt cluster-shared LexWatch auth secret derived from Raft team_master_key unless pinned by file (C2 + L4).
+            if !pinnedAuthFile {
                 let derived = conf.deriveClusterWatchAuthSecret(&masterKey)
                 if len(derived) == 64 { r.watchAuthSecret = derived }
             }
         }
-        if len(decodedTeams) != r.teams.size() { teamsChanged = true }
-        for g in &decodedTeams {
-            match r.teams.get(&g.teamName) {
-                Some(ex) {
-                    if conf.optBool(&ex.revoked, false) != conf.optBool(&g.revoked, false) ||
-                       conf.optInt(&ex.share, 100) != conf.optInt(&g.share, 100) {
-                        teamsChanged = true
+        var teamsChanged = len(decodedTeams) != r.teams.size()
+        if !teamsChanged {
+            for g in &decodedTeams {
+                match r.teams.get(&g.teamName) {
+                    Some(ex) {
+                        if conf.optBool(&ex.revoked, false) != conf.optBool(&g.revoked, false) ||
+                           conf.optInt(&ex.share, 100) != conf.optInt(&g.share, 100) ||
+                           ex.uidBase != g.uidBase ||
+                           ex.slaDiskSlotBudgetPct != g.slaDiskSlotBudgetPct ||
+                           ex.maxQosClass != g.maxQosClass ||
+                           ex.maxMemoryPages != g.maxMemoryPages ||
+                           ex.maxReplicasTotal != g.maxReplicasTotal ||
+                           conf.teamOrgName(&ex) != conf.teamOrgName(g) {
+                            teamsChanged = true
+                            break
+                        }
                     }
+                    None { teamsChanged = true; break }
                 }
-                None { teamsChanged = true }
             }
         }
         r.teams = newFastMap()
         for g in &decodedTeams {
             r.teams.put(g.teamName.clone(), g.clone())
         }
+        if teamsChanged {
+            // Signal off-actor watchSupervisorTask to push updates cleanly without blocking raftActorLoop (High #1)!
+            r.watchTeamsVersion = r.watchTeamsVersion +% u64(1)
+        }
         r.teamSecrets = newFastMap()
         for kv in &secRows {
             r.teamSecrets.put(kv.key.clone(), kv.val.clone())
         }
-        syncWatchAddr = r.watchAddr.clone()
-        syncWatchSec = r.watchAuthSecret.clone()
     })
-    // Push Raft-replicated grants AND revocations to local LexWatch on follower nodes too (C3)!
-    if teamsChanged && len(syncWatchAddr) > 0 {
-        for g in &decodedTeams {
-            if conf.optBool(&g.revoked, false) {
-                watchNotifyTenantRevoke(&syncWatchAddr, &syncWatchSec, g)
-            } else {
-                watchNotifyTenant(&syncWatchAddr, &syncWatchSec, g)
-            }
-        }
-    }
     let reqSrcSlot = match node.getCatalog(raft.CAT_META, "lexnet_require_src_slot") {
         Some(v) { strings.trim(&v) == "1" }
         None { false }
@@ -1482,6 +1481,7 @@ pub type RuntimeState = record {
     pub ffdcCaptureOverrides: FastMap[str, bool] // manual `lexctl ffdc capture <service>` one-shot DAE overrides
     pub watchAddr: str                           // localhost LexWatch daemon addr (e.g., 127.0.0.1:9448; empty = disabled)
     pub watchAuthSecret: str                     // 64-hex shared HMAC-SHA256 secret between LexPlex and LexWatch
+    pub watchTeamsVersion: u64                   // bumped on Raft team/revocation/share change for off-actor sync
 }
 
 pub fn emptyClusterLease(): ClusterLease {
@@ -2183,13 +2183,12 @@ pub fn closeLogPipes(rt: &task.Shared[RuntimeState], name: &str) {
     })
 }
 
-pub fn watchPost(watchAddr: &str, authSecret: &str, path: &str, body: &str) {
-    if len(watchAddr) == 0 || !conf.isSafeHttpToken(path) { return }
-    // Bounded 300ms connect timeout so a stalled LexWatch never blocks LexPlex supervisor/Raft (C6)!
+pub fn watchPostOk(watchAddr: &str, authSecret: &str, path: &str, body: &str): bool {
+    if len(watchAddr) == 0 || !conf.isSafeHttpToken(path) { return false }
+    // Bounded 300ms connect timeout so a stalled LexWatch never blocks LexPlex supervisor (C6)!
     match net.connectFor(watchAddr, 300) {
         Ok(c) {
             let tsSec = int(time.unixSeconds())
-            // Fixed C1 + H2: sign with ("internal", "*", "*", 0, "POST", path, tsSec, body)!
             let mac = conf.computeWatchAuthMacV2(authSecret, "internal", "*", "*", 0, "POST", path, tsSec, body)
             var authHdr = ""
             if len(mac) > 0 {
@@ -2198,28 +2197,33 @@ pub fn watchPost(watchAddr: &str, authSecret: &str, path: &str, body: &str) {
             let req = "POST " + path + " HTTP/1.1\r\nHost: localhost\r\n" + authHdr +
                       "Content-Type: text/plain\r\nContent-Length: " +
                       len(body).toStr() + "\r\nConnection: close\r\n\r\n" + body
-            let _w = c.writeStr(&req)
+            if c.writeStr(&req).isErr() { return false }
             var rbuf = array(256, byte(0))
             match c.readFor(mut &rbuf, 250) {
                 Ok(n) {
                     if n > 0 {
                         let resp = strFromBytes(&rbuf[0..n])
-                        if !strings.startsWith(&resp, "HTTP/1.1 200") {
-                            let eol = strings.indexOf(&resp, "\r\n", 0)
-                            let st = if eol > 0 { resp[0..eol].toStr() } else { resp }
-                            eprintln("[lexplex] watchPost " + path + " non-200: " + st)
-                        }
+                        if strings.startsWith(&resp, "HTTP/1.1 200") { return true }
+                        let eol = strings.indexOf(&resp, "\r\n", 0)
+                        let st = if eol > 0 { resp[0..eol].toStr() } else { resp }
+                        eprintln("[lexplex] watchPost " + path + " non-200: " + st)
+                        return false
                     }
+                    return false
                 }
-                Err(_) {}
+                Err(_) { return false }
             }
         }
-        Err(_) {}
+        Err(_) { return false }
     }
 }
 
-pub fn watchNotifyTenant(watchAddr: &str, authSecret: &str, g: &conf.TeamGrant) {
-    if len(watchAddr) == 0 { return }
+pub fn watchPost(watchAddr: &str, authSecret: &str, path: &str, body: &str) {
+    let _ok = watchPostOk(watchAddr, authSecret, path, body)
+}
+
+pub fn watchNotifyTenantOk(watchAddr: &str, authSecret: &str, g: &conf.TeamGrant): bool {
+    if len(watchAddr) == 0 { return false }
     let org = conf.teamOrgName(g)
     let sh = conf.optInt(&g.share, 100)
     let p = "/internal/register/tenant?org=" + conf.urlEncodeQuery(&org) +
@@ -2231,15 +2235,23 @@ pub fn watchNotifyTenant(watchAddr: &str, authSecret: &str, g: &conf.TeamGrant) 
             "&maxQos=" + g.maxQosClass.toStr() +
             "&maxMemPages=" + g.maxMemoryPages.toStr() +
             "&maxReplicas=" + g.maxReplicasTotal.toStr()
-    watchPost(watchAddr, authSecret, &p, "")
+    return watchPostOk(watchAddr, authSecret, &p, "")
 }
 
-pub fn watchNotifyTenantRevoke(watchAddr: &str, authSecret: &str, g: &conf.TeamGrant) {
-    if len(watchAddr) == 0 { return }
+pub fn watchNotifyTenant(watchAddr: &str, authSecret: &str, g: &conf.TeamGrant) {
+    let _ok = watchNotifyTenantOk(watchAddr, authSecret, g)
+}
+
+pub fn watchNotifyTenantRevokeOk(watchAddr: &str, authSecret: &str, g: &conf.TeamGrant): bool {
+    if len(watchAddr) == 0 { return false }
     let org = conf.teamOrgName(g)
     let p = "/internal/revoke/tenant?org=" + conf.urlEncodeQuery(&org) +
             "&team=" + conf.urlEncodeQuery(&g.teamName)
-    watchPost(watchAddr, authSecret, &p, "")
+    return watchPostOk(watchAddr, authSecret, &p, "")
+}
+
+pub fn watchNotifyTenantRevoke(watchAddr: &str, authSecret: &str, g: &conf.TeamGrant) {
+    let _ok = watchNotifyTenantRevokeOk(watchAddr, authSecret, g)
 }
 
 pub fn watchNotifyService(
