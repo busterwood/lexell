@@ -76,38 +76,37 @@ LexWeb passes all **20/20** unmodified **Speedometer 3.1** workloads (`800×600`
 
 | Browser | Passing | Mode | Geomean (lower is better) | Score (higher is better) |
 |---|---:|---|---:|---:|
-| **LexWeb (LexJS JIT)** | **20/20** | Cold subprocess per iteration | **154.84 ms** | **6.46** |
-| Chromium 159 (V8 full JIT) | 20/20 | Warm multi-iteration tab | 37.32 ms | 27.06 |
+| **LexWeb (LexJS JIT)** | **20/20** | Fresh VM per iteration | **150.38 ms** | **6.65** |
+| Chromium 159 (V8 full JIT) | 20/20 | Warm multi-iteration tab | 37.36 ms | 27.13 |
 
-*(With turbo boost enabled, the same cold-per-iteration LexWeb run scores **8.40** / `119.02 ms` geomean.)*
-
-LexWeb's current harness spawns a brand-new cold worker process per iteration (empty JIT code cache on every iteration), whereas Chromium keeps V8 warm across iterations (`2.20×–2.46×` behind Chromium on `TodoMVC-WebComponents`, `TodoMVC-Preact-Complex-DOM`, `TodoMVC-Svelte-Complex-DOM`, and `NewsSite-Next`, and `2.93×–3.21×` on `TodoMVC-jQuery`, `Charts-chartjs`, and `TodoMVC-JavaScript-ES5`).
+> [!NOTE]
+> **Fixed 3.8 GHz clock (`cpu-boost off`):** Both LexWeb and Chromium 159 are measured with turbo boost disabled at a fixed 3.8 GHz (~25% below this CPU's ~5.1 GHz boost clock) for thermal repeatability. LexWeb also creates a fresh JS VM/JIT on every iteration (`--warm` keeps one warm worker process with fresh realms per iteration), whereas Chromium retains V8's per-isolate JIT compilation cache across iterations (`2.31×–2.62×` behind Chromium on `NewsSite-Next`, `TodoMVC-Svelte-Complex-DOM`, `TodoMVC-jQuery`, `TodoMVC-WebComponents`, and `TodoMVC-Preact-Complex-DOM`, and `2.98×` on `Charts-chartjs`).
 
 <details>
 <summary>Full 20-suite Speedometer 3.1 breakdown (fixed 3.8 GHz)</summary>
 
-| Suite | LexWeb Sync | LexWeb Async | LexWeb Total (cold) | Chromium V8 JIT (med) | Chromium V8 (iter 0) | Ratio vs Chromium |
+| Suite | LexWeb Sync | LexWeb Async | LexWeb Total | Chromium V8 JIT (med) | Chromium V8 (iter 0) | Ratio vs Chromium |
 |---|---:|---:|---:|---:|---:|---:|
-| `TodoMVC-JavaScript-ES5` | 89.8 ms | 6.1 ms | **95.9 ms** | 29.9 ms | 47.1 ms | 3.21× |
-| `TodoMVC-JavaScript-ES6-Webpack-Complex-DOM` | 117.0 ms | 15.1 ms | **132.1 ms** | 35.6 ms | 36.9 ms | 3.71× |
-| `TodoMVC-WebComponents` | 35.0 ms | 5.9 ms | **40.9 ms** | 18.6 ms | 19.2 ms | 2.20× |
-| `TodoMVC-React-Complex-DOM` | 283.9 ms | 11.1 ms | **295.0 ms** | 32.0 ms | 42.5 ms | 9.22× |
-| `TodoMVC-React-Redux` | 377.0 ms | 3.8 ms | **380.8 ms** | 33.3 ms | 45.9 ms | 11.44× |
-| `TodoMVC-Backbone` | 106.6 ms | 12.4 ms | **119.1 ms** | 23.2 ms | 32.4 ms | 5.13× |
-| `TodoMVC-Angular-Complex-DOM` | 200.6 ms | 10.9 ms | **211.4 ms** | 32.4 ms | 41.9 ms | 6.53× |
-| `TodoMVC-Vue` | 129.5 ms | 3.3 ms | **132.8 ms** | 19.7 ms | 24.8 ms | 6.74× |
-| `TodoMVC-jQuery` | 279.2 ms | 9.9 ms | **289.1 ms** | 98.8 ms | 119.8 ms | 2.93× |
-| `TodoMVC-Preact-Complex-DOM` | 19.0 ms | 9.0 ms | **28.0 ms** | 11.9 ms | 11.9 ms | 2.35× |
-| `TodoMVC-Svelte-Complex-DOM` | 17.6 ms | 8.9 ms | **26.5 ms** | 11.0 ms | 12.1 ms | 2.41× |
-| `TodoMVC-Lit-Complex-DOM` | 81.6 ms | 13.8 ms | **95.4 ms** | 16.6 ms | 17.6 ms | 5.75× |
-| `NewsSite-Next` | 211.3 ms | 13.6 ms | **224.9 ms** | 91.4 ms | 91.4 ms | 2.46× |
-| `NewsSite-Nuxt` | 286.9 ms | 18.0 ms | **304.9 ms** | 68.8 ms | 68.8 ms | 4.43× |
-| `Editor-CodeMirror` | 122.9 ms | 28.2 ms | **151.0 ms** | 22.6 ms | 37.8 ms | 6.68× |
-| `Editor-TipTap` | 251.2 ms | 6.4 ms | **257.7 ms** | 56.7 ms | 73.9 ms | 4.54× |
-| `Charts-observable-plot` | 184.0 ms | 4.4 ms | **188.3 ms** | 43.3 ms | 53.4 ms | 4.35× |
-| `Charts-chartjs` | 262.8 ms | 1.9 ms | **264.8 ms** | 85.8 ms | 106.5 ms | 3.09× |
-| `React-Stockcharts-SVG` | 366.9 ms | 135.1 ms | **501.9 ms** | 80.2 ms | 95.0 ms | 6.26× |
-| `Perf-Dashboard` | 230.9 ms | 4.8 ms | **235.6 ms** | 62.8 ms | 66.3 ms | 3.75× |
+| `TodoMVC-JavaScript-ES5` | 91.3 ms | 6.1 ms | **97.4 ms** | 29.3 ms | 47.2 ms | 3.33× |
+| `TodoMVC-JavaScript-ES6-Webpack-Complex-DOM` | 119.9 ms | 15.2 ms | **135.1 ms** | 29.4 ms | 36.7 ms | 4.60× |
+| `TodoMVC-WebComponents` | 35.8 ms | 6.0 ms | **41.7 ms** | 15.9 ms | 19.1 ms | 2.62× |
+| `TodoMVC-React-Complex-DOM` | 215.2 ms | 11.3 ms | **226.6 ms** | 33.8 ms | 43.5 ms | 6.70× |
+| `TodoMVC-React-Redux` | 290.1 ms | 3.8 ms | **293.9 ms** | 34.8 ms | 47.6 ms | 8.45× |
+| `TodoMVC-Backbone` | 105.9 ms | 12.5 ms | **118.4 ms** | 23.6 ms | 31.8 ms | 5.02× |
+| `TodoMVC-Angular-Complex-DOM` | 197.6 ms | 10.9 ms | **208.4 ms** | 29.9 ms | 44.3 ms | 6.97× |
+| `TodoMVC-Vue` | 130.2 ms | 3.3 ms | **133.5 ms** | 19.4 ms | 27.1 ms | 6.88× |
+| `TodoMVC-jQuery` | 262.0 ms | 9.9 ms | **271.9 ms** | 107.0 ms | 120.7 ms | 2.54× |
+| `TodoMVC-Preact-Complex-DOM` | 19.3 ms | 9.0 ms | **28.3 ms** | 10.8 ms | 12.2 ms | 2.62× |
+| `TodoMVC-Svelte-Complex-DOM` | 18.0 ms | 8.9 ms | **26.8 ms** | 10.7 ms | 11.5 ms | 2.51× |
+| `TodoMVC-Lit-Complex-DOM` | 81.7 ms | 13.8 ms | **95.5 ms** | 16.1 ms | 17.7 ms | 5.93× |
+| `NewsSite-Next` | 199.2 ms | 13.5 ms | **212.7 ms** | 92.1 ms | 92.1 ms | 2.31× |
+| `NewsSite-Nuxt` | 288.6 ms | 18.5 ms | **307.1 ms** | 67.9 ms | 67.9 ms | 4.52× |
+| `Editor-CodeMirror` | 131.7 ms | 29.7 ms | **161.4 ms** | 24.0 ms | 37.1 ms | 6.72× |
+| `Editor-TipTap` | 250.4 ms | 6.4 ms | **256.8 ms** | 65.2 ms | 76.4 ms | 3.94× |
+| `Charts-observable-plot` | 190.3 ms | 4.4 ms | **194.7 ms** | 44.6 ms | 56.7 ms | 4.37× |
+| `Charts-chartjs` | 259.9 ms | 2.0 ms | **261.9 ms** | 87.8 ms | 108.2 ms | 2.98× |
+| `React-Stockcharts-SVG` | 325.9 ms | 117.3 ms | **443.3 ms** | 74.4 ms | 101.7 ms | 5.96× |
+| `Perf-Dashboard` | 235.2 ms | 4.9 ms | **240.0 ms** | 61.8 ms | 70.9 ms | 3.88× |
 
 </details>
 
