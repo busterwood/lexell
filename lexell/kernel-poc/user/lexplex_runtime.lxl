@@ -1386,6 +1386,7 @@ pub type RuntimeState = record {
     pub l4Fds: []int            // sockets of relayed connections
     pub mesh: task.Shared[meshnet.State]    // sealing of traffic between nodes
     pub desired: Desired
+    pub ffdcCaptureOverrides: FastMap[str, bool] // manual `lexctl ffdc capture <service>` one-shot DAE overrides
 }
 
 pub fn emptyClusterLease(): ClusterLease {
@@ -2073,13 +2074,52 @@ pub fn closeLogPipes(rt: &task.Shared[RuntimeState], name: &str) {
     })
 }
 
+// Synchronously drains every unread byte sitting in a dying service's supervisor pipes
+// until EOF/EAGAIN (256 KiB cap per FD) before FD teardown / FFDC sealing.
+pub fn drainServicePipeToEof(rt: &task.Shared[RuntimeState], name: &str) {
+    var fds: []i32 = []
+    rt.with(fn(r: mut &RuntimeState) {
+        for lp in &r.logPipes {
+            if lp.svcKey == name { append(mut &fds, lp.fd) }
+        }
+    })
+    if len(fds) == 0 { return }
+    var buf = array(4096, byte(0))
+    var chunks: [][]byte = []
+    for fd in fds {
+        var fdRead = 0
+        while fdRead < 262144 {
+            let nr = conf.fdRead(fd, mut &buf, len(buf))
+            if nr > 0 {
+                append(mut &chunks, conf.cloneBytes(&buf[0..nr]))
+                fdRead += nr
+            } else {
+                break
+            }
+        }
+    }
+    if len(chunks) > 0 {
+        rt.with(fn(r: mut &RuntimeState) {
+            var ring = match r.serviceLogs.get(name) {
+                Some(x) { x }
+                None { ServiceLogRing{buf: [], head: 0, totalBytes: 0} }
+            }
+            for chb in &chunks { appendRingBytes(mut &ring, chb) }
+            r.serviceLogs.put(name.clone(), ring)
+        })
+    }
+}
+
 pub fn drainServiceLogs(rt: &task.Shared[RuntimeState]) {
+    // Snapshot pipes WITHOUT emptying r.logPipes so concurrent reap/drainServicePipeToEof never misses FDs!
     var pipes: []ServiceLogPipe = []
     rt.with(fn(r: mut &RuntimeState) {
-        pipes = replace(mut &r.logPipes, [])
+        for lp in &r.logPipes {
+            append(mut &pipes, ServiceLogPipe{svcKey: lp.svcKey.clone(), fd: lp.fd, pid: lp.pid})
+        }
     })
     if len(pipes) == 0 { return }
-    var keep: []ServiceLogPipe = []
+    var eofFds: []i32 = []
     var buf = array(4096, byte(0))
     for p in &pipes {
         var eof = false
@@ -2106,14 +2146,22 @@ pub fn drainServiceLogs(rt: &task.Shared[RuntimeState]) {
             })
         }
         if eof {
-            let _cl = conf.fdClose(p.fd)
-        } else {
-            append(mut &keep, ServiceLogPipe{svcKey: p.svcKey.clone(), fd: p.fd, pid: p.pid})
+            append(mut &eofFds, p.fd)
         }
     }
-    if len(keep) > 0 {
+    if len(eofFds) > 0 {
         rt.with(fn(r: mut &RuntimeState) {
-            for k in &keep { append(mut &r.logPipes, ServiceLogPipe{svcKey: k.svcKey.clone(), fd: k.fd, pid: k.pid}) }
+            var keep: []ServiceLogPipe = []
+            for lp in &r.logPipes {
+                var isDead = false
+                for df in &eofFds { if df == lp.fd { isDead = true; break } }
+                if isDead {
+                    let _cl = conf.fdClose(lp.fd)
+                } else {
+                    append(mut &keep, ServiceLogPipe{svcKey: lp.svcKey.clone(), fd: lp.fd, pid: lp.pid})
+                }
+            }
+            r.logPipes = keep
         })
     }
 }

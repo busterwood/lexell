@@ -1,0 +1,958 @@
+// user/lexwatch_logs.lxl -- Phase 4 Zero-Scrape stdout/stderr Capture & Bloom-Indexed Columnar Log Store
+//
+// Features:
+//   - Zero-scrape capture directly from supervisor stdout/stderr pipes (auto-detecting
+//     JSON lines vs. plain text) plus native Lexell binary structured log frames ("LXLG").
+//   - Stamps every record with (Timestamp, ServiceID, InstanceID, NodeID, Stream, Format, Level).
+//   - Columnar batch compression (64 KiB - 256 KiB target chunks) via pure-Lexell RFC 8878 zstd
+//     (delta-encoded timestamps, packed service/instance/node/meta columns, message length & blob).
+//   - Per-chunk 2 KiB (16,384-bit, k=5) token + trigram Bloom filter computed at seal time and
+//     stored in the chunk header so needle-in-a-haystack queries (UUIDs, order_id, TraceID, IPs)
+//     skip non-matching chunks in RAM without decompressing zstd.
+//   - Time-partitioned on-disk chunk persistence with versioned binary headers (LexDB-compatible).
+
+import "binary"
+import "fs"
+import "io"
+import "os"
+import "strings"
+import "zstd"
+
+extern "c" fn cPipe(fds: mut &[]i32): i32 as "pipe"
+extern "c" fn cFork(): i32 as "fork"
+extern "c" fn cDup2(oldfd: i32, newfd: i32): i32 as "dup2"
+extern "c" fn cClose(fd: i32): i32 as "close"
+extern "c" fn cRead(fd: i32, buf: mut &[]byte, count: int): int as "read"
+extern "c" fn cWrite(fd: i32, buf: &[byte], count: int): int as "write"
+extern "c" fn cWaitpid(pid: i32, status: mut &i32, opts: i32): i32 as "waitpid"
+extern "c" fn cExit(code: i32): never as "_exit"
+
+pub const STREAM_STDOUT: byte     = 1
+pub const STREAM_STDERR: byte     = 2
+pub const STREAM_NATIVE_BIN: byte = 3
+
+pub const FMT_PLAIN: byte  = 1
+pub const FMT_JSON: byte   = 2
+pub const FMT_BINARY: byte = 3
+
+pub const LVL_DEBUG: byte = 1
+pub const LVL_INFO: byte  = 2
+pub const LVL_WARN: byte  = 3
+pub const LVL_ERROR: byte = 4
+pub const LVL_FATAL: byte = 5
+
+pub const DEFAULT_CHUNK_TARGET_BYTES: int = 65536   // 64 KiB uncompressed target
+pub const MAX_CHUNK_TARGET_BYTES: int     = 262144  // 256 KiB ceiling
+pub const BLOOM_BYTES: int                = 2048    // 2 KiB per-chunk Bloom filter
+pub const BLOOM_BITS: int                 = 16384   // 2048 * 8
+pub const BLOOM_K: int                    = 4       // 4 hash probes (optimal for full-record trigrams)
+
+pub const CHUNK_FILE_VERSION: u16 = 1
+pub const COL_PAYLOAD_VERSION: u16 = 1
+pub const NATIVE_FRAME_VERSION: byte = 1
+
+pub type LogRecord = record {
+    pub tsNs: u64
+    pub serviceId: u32
+    pub instanceId: u32
+    pub nodeId: u32
+    pub stream: byte
+    pub fmt: byte
+    pub level: byte
+    pub msg: str
+}
+
+// ---- Little-Endian Helpers
+
+fn putU16LE(buf: mut &[]byte, off: int, v: int) {
+    binary.setU16LE(mut &buf, off, v)
+}
+
+fn putU32LE(buf: mut &[]byte, off: int, v: u32) {
+    binary.setU32LE(mut &buf, off, int(v))
+}
+
+fn putU64LE(buf: mut &[]byte, off: int, v: u64) {
+    binary.setU32LE(mut &buf, off, int(v & u64(0xffff_ffff)))
+    binary.setU32LE(mut &buf, off + 4, int((v >> 32) & u64(0xffff_ffff)))
+}
+
+fn appendU32LE(out: mut &[]byte, v: u32) {
+    let base = len(out)
+    append(mut &out, byte(v & u32(0xff)))
+    append(mut &out, byte((v >> 8) & u32(0xff)))
+    append(mut &out, byte((v >> 16) & u32(0xff)))
+    append(mut &out, byte((v >> 24) & u32(0xff)))
+    let _ = base
+}
+
+fn appendU64LE(out: mut &[]byte, v: u64) {
+    appendU32LE(mut &out, u32(v & u64(0xffff_ffff)))
+    appendU32LE(mut &out, u32((v >> 32) & u64(0xffff_ffff)))
+}
+
+fn readU16LE(b: &[byte], off: int): u16 {
+    return u16(b[off]) | (u16(b[off + 1]) << 8)
+}
+
+fn readU32LE(b: &[byte], off: int): u32 {
+    return u32(b[off]) | (u32(b[off + 1]) << 8) | (u32(b[off + 2]) << 16) | (u32(b[off + 3]) << 24)
+}
+
+fn readU64LE(b: &[byte], off: int): u64 {
+    let lo = u64(readU32LE(b, off))
+    let hi = u64(readU32LE(b, off + 4))
+    return lo | (hi << 32)
+}
+
+// ---- Per-Chunk 2 KiB Token + Trigram Bloom Filter
+
+fn toLowerAscii(c: byte): byte {
+    if c >= byte('A') && c <= byte('Z') { return byte(int(c) + 32) }
+    return c
+}
+
+fn asciiLower(s: &str): str {
+    let sb = s.bytes()
+    var out = array(len(sb), byte(0))
+    for i in 0..len(sb) { out[i] = toLowerAscii(sb[i]) }
+    return strFromBytes(&out)
+}
+
+fn isWordChar(c: byte): bool {
+    return (c >= byte('a') && c <= byte('z')) ||
+           (c >= byte('A') && c <= byte('Z')) ||
+           (c >= byte('0') && c <= byte('9')) ||
+           c == byte('_')
+}
+
+fn isCompoundChar(c: byte): bool {
+    return isWordChar(c) || c == byte('-') || c == byte('.') || c == byte(':')
+}
+
+pub fn bloomAddToken(bloom: mut &[]byte, tok: &str) {
+    if len(tok) == 0 { return }
+    let h1 = zstd.xxh64Seed(tok, u64(0x9e37_79b1))
+    let h2 = zstd.xxh64Seed(tok, u64(0x85eb_ca77)) | u64(1)
+    for k in 0..BLOOM_K {
+        let bit = int((h1 +% (u64(k) *% h2)) & u64(BLOOM_BITS - 1))
+        bloom[bit >> 3] = bloom[bit >> 3] | byte(1 << (bit & 7))
+    }
+}
+
+pub fn bloomMayContainToken(bloom: &[byte], tok: &str): bool {
+    if len(tok) == 0 { return true }
+    let h1 = zstd.xxh64Seed(tok, u64(0x9e37_79b1))
+    let h2 = zstd.xxh64Seed(tok, u64(0x85eb_ca77)) | u64(1)
+    for k in 0..BLOOM_K {
+        let bit = int((h1 +% (u64(k) *% h2)) & u64(BLOOM_BITS - 1))
+        if (bloom[bit >> 3] & byte(1 << (bit & 7))) == byte(0) {
+            return false
+        }
+    }
+    return true
+}
+
+// Index ALL lowercase 3-byte trigrams across the ENTIRE message (no truncation cap!).
+// Mathematically guarantees 0% false negatives for ANY arbitrary substring needle of length >= 3:
+//   - "10.244.7.19" inside "peer=10.244.7.19:8080"
+//   - "ORD-9948123" inside "order:ORD-9948123"
+//   - "4bf92f35" (partial TraceID prefix), "timeout" inside "payment_timeout", needles past byte 128!
+pub fn bloomIndexText(bloom: mut &[]byte, text: &str) {
+    let tb = text.bytes()
+    let n = len(tb)
+    if n < 3 { return }
+
+    var lower = array(n, byte(0))
+    for i in 0..n { lower[i] = toLowerAscii(tb[i]) }
+
+    var tri = array(3, byte(0))
+    for p in 0..(n - 2) {
+        tri[0] = lower[p]
+        tri[1] = lower[p + 1]
+        tri[2] = lower[p + 2]
+        let ts = strFromBytes(&tri)
+        bloomAddToken(bloom, &ts)
+    }
+}
+
+pub fn bloomMayContainQuery(bloom: &[byte], needle: &str): bool {
+    let nb = needle.bytes()
+    let n = len(nb)
+    // Needles shorter than 3 bytes cannot be trigram-pruned: return true (0% false negatives).
+    if n < 3 { return true }
+
+    var lower = array(n, byte(0))
+    for i in 0..n { lower[i] = toLowerAscii(nb[i]) }
+
+    var tri = array(3, byte(0))
+    for p in 0..(n - 2) {
+        tri[0] = lower[p]
+        tri[1] = lower[p + 1]
+        tri[2] = lower[p + 2]
+        let ts = strFromBytes(&tri)
+        if !bloomMayContainToken(bloom, &ts) { return false }
+    }
+    return true
+}
+
+// ---- Format & Level Auto-Detection (JSON vs Plain vs Native Binary Frame)
+
+fn containsCaseInsensitive(hay: &str, needleLower: &str): bool {
+    let hb = hay.bytes()
+    let nb = needleLower.bytes()
+    if len(nb) == 0 || len(nb) > len(hb) { return false }
+    for i in 0..(len(hb) - len(nb) + 1) {
+        var ok = true
+        for j in 0..len(nb) {
+            if toLowerAscii(hb[i + j]) != nb[j] { ok = false; break }
+        }
+        if ok { return true }
+    }
+    return false
+}
+
+pub fn detectLogFormat(line: &str): byte {
+    let tr = strings.trim(line)
+    if len(tr) >= 2 && tr[0] == byte('{') && tr[len(tr) - 1] == byte('}') {
+        return FMT_JSON
+    }
+    return FMT_PLAIN
+}
+
+pub fn detectLogLevel(line: &str, stream: byte): byte {
+    if containsCaseInsensitive(line, "fatal") || containsCaseInsensitive(line, "panic") {
+        return LVL_FATAL
+    }
+    if containsCaseInsensitive(line, "error") || containsCaseInsensitive(line, "\"lvl\":\"err\"") {
+        return LVL_ERROR
+    }
+    if containsCaseInsensitive(line, "warn") { return LVL_WARN }
+    if containsCaseInsensitive(line, "debug") { return LVL_DEBUG }
+    if stream == STREAM_STDERR { return LVL_ERROR }
+    return LVL_INFO
+}
+
+// Encode a native Lexell binary structured log frame ("LXLG"):
+//   [0..4]   magic "LXLG"
+//   [4]      version (1)
+//   [5]      level
+//   [6]      stream
+//   [7]      flags (0)
+//   [8..16]  tsNs (u64 LE)
+//   [16..20] serviceId (u32 LE)
+//   [20..24] instanceId (u32 LE)
+//   [24..28] nodeId (u32 LE)
+//   [28..32] msgLen (u32 LE)
+//   [32..]   msg bytes
+pub fn encodeNativeBinaryLog(rec: &LogRecord): []byte {
+    let mb = rec.msg.bytes()
+    var out = array(32 + len(mb), byte(0))
+    out[0] = byte('L'); out[1] = byte('X'); out[2] = byte('L'); out[3] = byte('G')
+    out[4] = NATIVE_FRAME_VERSION
+    out[5] = rec.level
+    out[6] = rec.stream
+    out[7] = byte(0)
+    putU64LE(mut &out, 8, rec.tsNs)
+    putU32LE(mut &out, 16, rec.serviceId)
+    putU32LE(mut &out, 20, rec.instanceId)
+    putU32LE(mut &out, 24, rec.nodeId)
+    putU32LE(mut &out, 28, u32(len(mb)))
+    for i in 0..len(mb) { out[32 + i] = mb[i] }
+    return out
+}
+
+pub fn decodeNativeBinaryLog(frame: &[byte]): Option[LogRecord] {
+    if len(frame) < 32 { return None }
+    if frame[0] != byte('L') || frame[1] != byte('X') || frame[2] != byte('L') || frame[3] != byte('G') {
+        return None
+    }
+    if frame[4] != NATIVE_FRAME_VERSION { return None }
+    let msgLen = int(readU32LE(frame, 28))
+    if 32 + msgLen > len(frame) { return None }
+    let msg = strFromBytes(&frame[32..(32 + msgLen)])
+    return Some(LogRecord{
+        tsNs: readU64LE(frame, 8),
+        serviceId: readU32LE(frame, 16),
+        instanceId: readU32LE(frame, 20),
+        nodeId: readU32LE(frame, 24),
+        stream: frame[6],
+        fmt: FMT_BINARY,
+        level: frame[5],
+        msg: msg
+    })
+}
+
+// ---- Columnar Encoding & Decoding (before/after zstd)
+
+pub fn encodeColumnarBlock(records: &[]LogRecord): []byte {
+    let n = len(records)
+    var minTs: u64 = if n > 0 { records[0].tsNs } else { u64(0) }
+    var maxTs: u64 = minTs
+    for r in records {
+        if r.tsNs < minTs { minTs = r.tsNs }
+        if r.tsNs > maxTs { maxTs = r.tsNs }
+    }
+
+    var out: []byte = withCapacity(64 + n * 48)
+    // Header (26 bytes): magic "LWLC" + ver(2) + count(4) + minTs(8) + maxTs(8)
+    append(mut &out, byte('L')); append(mut &out, byte('W'))
+    append(mut &out, byte('L')); append(mut &out, byte('C'))
+    append(mut &out, byte(COL_PAYLOAD_VERSION & u16(0xff)))
+    append(mut &out, byte((COL_PAYLOAD_VERSION >> 8) & u16(0xff)))
+    appendU32LE(mut &out, u32(n))
+    appendU64LE(mut &out, minTs)
+    appendU64LE(mut &out, maxTs)
+
+    // Col 1: delta-encoded timestamps (tsNs - prevTsNs)
+    var prevTs: u64 = 0
+    for r in records {
+        let delta = r.tsNs -% prevTs
+        appendU64LE(mut &out, delta)
+        prevTs = r.tsNs
+    }
+    // Col 2: serviceId
+    for r in records { appendU32LE(mut &out, r.serviceId) }
+    // Col 3: instanceId
+    for r in records { appendU32LE(mut &out, r.instanceId) }
+    // Col 4: nodeId
+    for r in records { appendU32LE(mut &out, r.nodeId) }
+    // Col 5: packed meta byte ((stream<<5) | (fmt<<3) | (level & 7))
+    for r in records {
+        let meta = ((r.stream & byte(7)) << 5) | ((r.fmt & byte(3)) << 3) | (r.level & byte(7))
+        append(mut &out, meta)
+    }
+    // Col 6: message lengths
+    for r in records { appendU32LE(mut &out, u32(len(r.msg))) }
+    // Col 7: concatenated message blob
+    for r in records {
+        let mb = r.msg.bytes()
+        for b in mb { append(mut &out, b) }
+    }
+    return out
+}
+
+pub fn decodeColumnarBlock(raw: &[byte]): Result[[]LogRecord, str] {
+    if len(raw) < 26 { return Err("columnar block truncated") }
+    if raw[0] != byte('L') || raw[1] != byte('W') || raw[2] != byte('L') || raw[3] != byte('C') {
+        return Err("columnar block bad magic")
+    }
+    if readU16LE(raw, 4) != COL_PAYLOAD_VERSION { return Err("unsupported columnar version") }
+    let n = int(readU32LE(raw, 6))
+    let fixedNeed = 26 + n * (8 + 4 + 4 + 4 + 1 + 4)
+    if fixedNeed > len(raw) { return Err("columnar columns truncated") }
+
+    var off = 26
+    var tsArr = array(n, u64(0))
+    var prevTs: u64 = 0
+    for i in 0..n {
+        prevTs = prevTs +% readU64LE(raw, off)
+        tsArr[i] = prevTs
+        off += 8
+    }
+    var svcArr = array(n, u32(0))
+    for i in 0..n { svcArr[i] = readU32LE(raw, off); off += 4 }
+    var instArr = array(n, u32(0))
+    for i in 0..n { instArr[i] = readU32LE(raw, off); off += 4 }
+    var nodeArr = array(n, u32(0))
+    for i in 0..n { nodeArr[i] = readU32LE(raw, off); off += 4 }
+    var metaArr = array(n, byte(0))
+    for i in 0..n { metaArr[i] = raw[off]; off += 1 }
+    var lenArr = array(n, 0)
+    for i in 0..n { lenArr[i] = int(readU32LE(raw, off)); off += 4 }
+
+    var out: []LogRecord = withCapacity(n)
+    for i in 0..n {
+        let mlen = lenArr[i]
+        if off + mlen > len(raw) { return Err("columnar msg blob truncated") }
+        let msg = strFromBytes(&raw[off..(off + mlen)])
+        off += mlen
+        let meta = metaArr[i]
+        append(mut &out, LogRecord{
+            tsNs: tsArr[i],
+            serviceId: svcArr[i],
+            instanceId: instArr[i],
+            nodeId: nodeArr[i],
+            stream: (meta >> 5) & byte(7),
+            fmt: (meta >> 3) & byte(3),
+            level: meta & byte(7),
+            msg: msg
+        })
+    }
+    return Ok(out)
+}
+
+// ---- Bloom-Indexed Compressed Columnar Log Store
+
+pub type SealedChunk = record {
+    pub chunkId: u64
+    pub minTsNs: u64
+    pub maxTsNs: u64
+    pub recordCount: u32
+    pub rawBytes: u32
+    pub compBytes: u32
+    pub bloom: []byte           // 2048 bytes (16,384 bits)
+    pub svcFilterMask: u64      // fast 64-bit bitset of (serviceId & 63) present in chunk
+    pub zstdPayload: str        // compressed columnar bytes (kept in RAM or spilled to diskPath)
+    pub diskPath: str           // optional time-partitioned .lwchunk path on disk
+}
+
+pub type QueryStats = value record {
+    pub chunksTotal: int
+    pub chunksTimePruned: int
+    pub chunksSvcPruned: int
+    pub chunksBloomSkipped: int
+    pub chunksDecompressed: int
+    pub matchedRecords: int
+}
+
+pub type SearchResult = record {
+    pub records: []LogRecord
+    pub stats: QueryStats
+}
+
+pub type ColumnarLogStore = record {
+    pub targetChunkBytes: int
+    pub zstdLevel: int
+    pub storageDir: str         // if non-empty, persists sealed chunks to time-partitioned files
+    pub nextChunkId: u64
+    pub staging: []LogRecord
+    pub stagingBytes: int
+    pub chunks: []SealedChunk
+    pub totalIngested: u64
+    pub totalRawBytes: u64
+    pub totalCompBytes: u64
+}
+
+pub fn newColumnarLogStore(targetChunkBytes: int, storageDir: &str): ColumnarLogStore {
+    var tgt = targetChunkBytes
+    if tgt < 4096 { tgt = 4096 }
+    if tgt > MAX_CHUNK_TARGET_BYTES { tgt = MAX_CHUNK_TARGET_BYTES }
+    return ColumnarLogStore{
+        targetChunkBytes: tgt,
+        zstdLevel: 3,
+        storageDir: storageDir.clone(),
+        nextChunkId: u64(1),
+        staging: [],
+        stagingBytes: 0,
+        chunks: [],
+        totalIngested: u64(0),
+        totalRawBytes: u64(0),
+        totalCompBytes: u64(0)
+    }
+}
+
+pub fn (st: mut &ColumnarLogStore) ingestRecord(rec: LogRecord) {
+    let approx = 40 + len(rec.msg)
+    append(mut &st.staging, rec)
+    st.stagingBytes += approx
+    st.totalIngested = st.totalIngested +% u64(1)
+    if st.stagingBytes >= st.targetChunkBytes {
+        let _ = st.sealChunk()
+    }
+}
+
+pub fn (st: mut &ColumnarLogStore) ingestLine(
+    tsNs: u64, serviceId: u32, instanceId: u32, nodeId: u32, stream: byte, line: &str
+) {
+    let trimmed = strings.trimRight(line)
+    if len(trimmed) == 0 { return }
+    let fmt = detectLogFormat(&trimmed)
+    let lvl = detectLogLevel(&trimmed, stream)
+    st.ingestRecord(LogRecord{
+        tsNs: tsNs,
+        serviceId: serviceId,
+        instanceId: instanceId,
+        nodeId: nodeId,
+        stream: stream,
+        fmt: fmt,
+        level: lvl,
+        msg: trimmed
+    })
+}
+
+pub fn (st: mut &ColumnarLogStore) ingestNativeFrame(frame: &[byte]): bool {
+    match decodeNativeBinaryLog(frame) {
+        Some(rec) {
+            st.ingestRecord(rec)
+            return true
+        }
+        None { return false }
+    }
+}
+
+// Drain supervisor pipe FD directly into the log store (splitting on '\n').
+pub fn (st: mut &ColumnarLogStore) ingestFromPipeFd(
+    readFd: i32, baseTsNs: u64, serviceId: u32, instanceId: u32, nodeId: u32, stream: byte
+): int {
+    var raw: []byte = []
+    var buf = array(4096, byte(0))
+    while len(raw) < 262144 {
+        let nr = cRead(readFd, mut &buf, len(buf))
+        if nr <= 0 { break }
+        for i in 0..nr { append(mut &raw, buf[i]) }
+    }
+    var linesIngested = 0
+    var start = 0
+    var ts = baseTsNs
+    for i in 0..len(raw) {
+        if raw[i] == byte('\n') {
+            if i > start {
+                let line = strFromBytes(&raw[start..i])
+                st.ingestLine(ts, serviceId, instanceId, nodeId, stream, &line)
+                linesIngested += 1
+                ts = ts +% u64(1000)
+            }
+            start = i + 1
+        }
+    }
+    if start < len(raw) {
+        let line = strFromBytes(&raw[start..len(raw)])
+        st.ingestLine(ts, serviceId, instanceId, nodeId, stream, &line)
+        linesIngested += 1
+    }
+    return linesIngested
+}
+
+fn writeChunkFile(path: &str, ch: &SealedChunk): Result[Unit, str] {
+    // Versioned .lwchunk binary container:
+    //   [0..4]   magic "LWCH"
+    //   [4..6]   version (1)
+    //   [6..8]   bloomBytes (2048)
+    //   [8..16]  chunkId
+    //   [16..24] minTsNs
+    //   [24..32] maxTsNs
+    //   [32..36] recordCount
+    //   [36..40] rawBytes
+    //   [40..44] compBytes
+    //   [44..52] svcFilterMask
+    //   [52..2100] bloom[2048]
+    //   [2100..] zstdPayload
+    let pb = ch.zstdPayload.bytes()
+    var out = array(52 + BLOOM_BYTES + len(pb), byte(0))
+    out[0] = byte('L'); out[1] = byte('W'); out[2] = byte('C'); out[3] = byte('H')
+    putU16LE(mut &out, 4, int(CHUNK_FILE_VERSION))
+    putU16LE(mut &out, 6, BLOOM_BYTES)
+    putU64LE(mut &out, 8, ch.chunkId)
+    putU64LE(mut &out, 16, ch.minTsNs)
+    putU64LE(mut &out, 24, ch.maxTsNs)
+    putU32LE(mut &out, 32, ch.recordCount)
+    putU32LE(mut &out, 36, ch.rawBytes)
+    putU32LE(mut &out, 40, ch.compBytes)
+    putU64LE(mut &out, 44, ch.svcFilterMask)
+    for i in 0..BLOOM_BYTES { out[52 + i] = ch.bloom[i] }
+    for i in 0..len(pb) { out[52 + BLOOM_BYTES + i] = pb[i] }
+    match io.write(path, &strFromBytes(&out)) {
+        Ok(_) { return Ok(Unit{}) }
+        Err(e) { return Err(e.toStr()) }
+    }
+}
+
+fn readChunkPayloadFromDisk(path: &str): Result[str, str] {
+    let raw = match io.read(path) {
+        Ok(s) { s }
+        Err(e) { return Err(e.toStr()) }
+    }
+    let rb = raw.bytes()
+    if len(rb) < 52 + BLOOM_BYTES { return Err("lwchunk file truncated") }
+    if rb[0] != byte('L') || rb[1] != byte('W') || rb[2] != byte('C') || rb[3] != byte('H') {
+        return Err("lwchunk bad magic")
+    }
+    if readU16LE(rb, 4) != CHUNK_FILE_VERSION { return Err("lwchunk unsupported version") }
+    if int(readU16LE(rb, 6)) != BLOOM_BYTES { return Err("lwchunk bad bloom size") }
+    let compBytes = int(readU32LE(rb, 40))
+    let pOff = 52 + BLOOM_BYTES
+    if pOff + compBytes > len(rb) { return Err("lwchunk payload truncated") }
+    return Ok(strFromBytes(&rb[pOff..(pOff + compBytes)]))
+}
+
+fn loadChunkHeaderFromDisk(path: &str): Result[SealedChunk, str] {
+    let raw = match io.read(path) {
+        Ok(s) { s }
+        Err(e) { return Err(e.toStr()) }
+    }
+    let rb = raw.bytes()
+    if len(rb) < 52 + BLOOM_BYTES { return Err("lwchunk file truncated") }
+    if rb[0] != byte('L') || rb[1] != byte('W') || rb[2] != byte('C') || rb[3] != byte('H') {
+        return Err("lwchunk bad magic")
+    }
+    if readU16LE(rb, 4) != CHUNK_FILE_VERSION { return Err("lwchunk unsupported version") }
+    if int(readU16LE(rb, 6)) != BLOOM_BYTES { return Err("lwchunk bad bloom size") }
+    var bloom = array(BLOOM_BYTES, byte(0))
+    for i in 0..BLOOM_BYTES { bloom[i] = rb[52 + i] }
+    return Ok(SealedChunk{
+        chunkId: readU64LE(rb, 8),
+        minTsNs: readU64LE(rb, 16),
+        maxTsNs: readU64LE(rb, 24),
+        recordCount: readU32LE(rb, 32),
+        rawBytes: readU32LE(rb, 36),
+        compBytes: readU32LE(rb, 40),
+        bloom: bloom,
+        svcFilterMask: readU64LE(rb, 44),
+        zstdPayload: "",
+        diskPath: path.clone()
+    })
+}
+
+// Re-open an existing disk-backed time-partitioned store by loading only 2 KiB Bloom chunk headers into RAM.
+pub fn openColumnarLogStore(targetChunkBytes: int, storageDir: &str): Result[ColumnarLogStore, str] {
+    var st = newColumnarLogStore(targetChunkBytes, storageDir)
+    if len(storageDir) == 0 || !fs.isDir(storageDir) { return Ok(st) }
+    let parts = match fs.listNames(storageDir) {
+        Ok(xs) { xs }
+        Err(e) { return Err(e.toStr()) }
+    }
+    for pName in &parts {
+        if !strings.startsWith(pName, "p_") { continue }
+        let pDir = storageDir + "/" + pName
+        if !fs.isDir(&pDir) { continue }
+        let files = match fs.listNames(&pDir) {
+            Ok(fs2) { fs2 }
+            Err(_) { continue }
+        }
+        for fName in &files {
+            if !strings.endsWith(fName, ".lwchunk") { continue }
+            let fullPath = pDir + "/" + fName
+            match loadChunkHeaderFromDisk(&fullPath) {
+                Ok(ch) {
+                    if ch.chunkId >= st.nextChunkId { st.nextChunkId = ch.chunkId +% u64(1) }
+                    st.totalIngested = st.totalIngested +% u64(ch.recordCount)
+                    st.totalRawBytes = st.totalRawBytes +% u64(ch.rawBytes)
+                    st.totalCompBytes = st.totalCompBytes +% u64(ch.compBytes)
+                    append(mut &st.chunks, ch)
+                }
+                Err(_) {}
+            }
+        }
+    }
+    return Ok(st)
+}
+
+pub fn (st: mut &ColumnarLogStore) sealChunk(): Result[bool, str] {
+    if len(st.staging) == 0 { return Ok(false) }
+
+    var minTs = st.staging[0].tsNs
+    var maxTs = minTs
+    var bloom = array(BLOOM_BYTES, byte(0))
+    var svcMask: u64 = 0
+    for r in &st.staging {
+        if r.tsNs < minTs { minTs = r.tsNs }
+        if r.tsNs > maxTs { maxTs = r.tsNs }
+        svcMask = svcMask | (u64(1) << int(r.serviceId & u32(63)))
+        bloomIndexText(mut &bloom, &r.msg)
+    }
+
+    let colBytes = encodeColumnarBlock(&st.staging)
+    let colStr = strFromBytes(&colBytes)
+    let comp = match zstd.compressLevel(&colStr, st.zstdLevel) {
+        Ok(c) { c }
+        Err(e) { return Err(e.toStr()) }
+    }
+
+    let cid = st.nextChunkId
+    let rawLen = u32(len(colBytes))
+    let compLen = u32(len(comp))
+    let recCnt = u32(len(st.staging))
+
+    if len(st.storageDir) > 0 {
+        let partHour = minTs / u64(3_600_000_000_000)
+        let partDir = st.storageDir + "/p_" + partHour.toStr()
+        let _mk = fs.mkdirAll(&partDir)
+        let diskPath = partDir + "/chunk_" + cid.toStr() + ".lwchunk"
+        var tmpChunk = SealedChunk{
+            chunkId: cid, minTsNs: minTs, maxTsNs: maxTs,
+            recordCount: recCnt, rawBytes: rawLen, compBytes: compLen,
+            bloom: bloom, svcFilterMask: svcMask, zstdPayload: comp, diskPath: diskPath
+        }
+        // Only clear st.staging AFTER disk persistence succeeds (zero log loss on disk-full/IO errors!).
+        try writeChunkFile(&tmpChunk.diskPath, &tmpChunk)
+        tmpChunk.zstdPayload = ""
+        st.nextChunkId = cid +% u64(1)
+        st.totalRawBytes = st.totalRawBytes +% u64(rawLen)
+        st.totalCompBytes = st.totalCompBytes +% u64(compLen)
+        st.staging = []
+        st.stagingBytes = 0
+        append(mut &st.chunks, tmpChunk)
+        return Ok(true)
+    }
+
+    st.nextChunkId = cid +% u64(1)
+    st.totalRawBytes = st.totalRawBytes +% u64(rawLen)
+    st.totalCompBytes = st.totalCompBytes +% u64(compLen)
+    st.staging = []
+    st.stagingBytes = 0
+    append(mut &st.chunks, SealedChunk{
+        chunkId: cid, minTsNs: minTs, maxTsNs: maxTs,
+        recordCount: recCnt, rawBytes: rawLen, compBytes: compLen,
+        bloom: bloom, svcFilterMask: svcMask, zstdPayload: comp, diskPath: ""
+    })
+    return Ok(true)
+}
+
+// Search needle across sealed chunks (RAM-resident time bounds + service bitset + 2 KiB Bloom filter)
+// AND live unsealed staging records so recent logs are always immediately searchable.
+pub fn (st: &ColumnarLogStore) searchNeedle(
+    needle: &str, startTsNs: u64, endTsNs: u64, filterSvcId: u32
+): Result[SearchResult, str] {
+    var stats = QueryStats{
+        chunksTotal: len(st.chunks),
+        chunksTimePruned: 0,
+        chunksSvcPruned: 0,
+        chunksBloomSkipped: 0,
+        chunksDecompressed: 0,
+        matchedRecords: 0
+    }
+    var matches: []LogRecord = []
+    let needleLower = asciiLower(needle)
+
+    for ch in &st.chunks {
+        if (startTsNs > u64(0) && ch.maxTsNs < startTsNs) ||
+           (endTsNs > u64(0) && ch.minTsNs > endTsNs) {
+            stats.chunksTimePruned += 1
+            continue
+        }
+        if filterSvcId != u32(0) {
+            let bit = u64(1) << int(filterSvcId & u32(63))
+            if (ch.svcFilterMask & bit) == u64(0) {
+                stats.chunksSvcPruned += 1
+                continue
+            }
+        }
+        if !bloomMayContainQuery(&ch.bloom, needle) {
+            stats.chunksBloomSkipped += 1
+            continue
+        }
+
+        // Bloom hit -> load (if on disk) and zstd.decompress this chunk!
+        let payload = if len(ch.diskPath) > 0 {
+            try readChunkPayloadFromDisk(&ch.diskPath)
+        } else {
+            ch.zstdPayload.clone()
+        }
+        let decomp = match zstd.decompress(&payload) {
+            Ok(s) { s }
+            Err(e) { return Err(e.toStr()) }
+        }
+        stats.chunksDecompressed += 1
+
+        let recs = try decodeColumnarBlock(decomp.bytes())
+        for r in recs {
+            if startTsNs > u64(0) && r.tsNs < startTsNs { continue }
+            if endTsNs > u64(0) && r.tsNs > endTsNs { continue }
+            if filterSvcId != u32(0) && r.serviceId != filterSvcId { continue }
+            if len(needleLower) == 0 || containsCaseInsensitive(&r.msg, &needleLower) {
+                append(mut &matches, r)
+                stats.matchedRecords += 1
+            }
+        }
+    }
+
+    // Also include matching live unsealed records currently in st.staging!
+    for r in &st.staging {
+        if startTsNs > u64(0) && r.tsNs < startTsNs { continue }
+        if endTsNs > u64(0) && r.tsNs > endTsNs { continue }
+        if filterSvcId != u32(0) && r.serviceId != filterSvcId { continue }
+        if len(needleLower) == 0 || containsCaseInsensitive(&r.msg, &needleLower) {
+            append(mut &matches, LogRecord{
+                tsNs: r.tsNs, serviceId: r.serviceId, instanceId: r.instanceId, nodeId: r.nodeId,
+                stream: r.stream, fmt: r.fmt, level: r.level, msg: r.msg.clone()
+            })
+            stats.matchedRecords += 1
+        }
+    }
+    return Ok(SearchResult{records: matches, stats: stats})
+}
+
+// ---- Deterministic Local Self-Test
+
+fn runSelfTest(tmpDir: &str): int {
+    var store = newColumnarLogStore(DEFAULT_CHUNK_TARGET_BYTES, tmpDir)
+
+    // 1. Real zero-scrape dual-pipe stdout/stderr capture from a child process.
+    var outPipe = array(2, i32(-1))
+    var errPipe = array(2, i32(-1))
+    if cPipe(mut &outPipe) != i32(0) || cPipe(mut &errPipe) != i32(0) {
+        eprintln("logs selftest: pipe failed"); return 1
+    }
+    let pid = cFork()
+    if pid < i32(0) { eprintln("logs selftest: fork failed"); return 2 }
+    if pid == i32(0) {
+        let _c0 = cClose(outPipe[0]); let _c1 = cClose(errPipe[0])
+        let _d1 = cDup2(outPipe[1], i32(1)); let _d2 = cDup2(errPipe[1], i32(2))
+        let _c2 = cClose(outPipe[1]); let _c3 = cClose(errPipe[1])
+        let j1 = "{\"ts\":1,\"lvl\":\"info\",\"msg\":\"checkout accepted\",\"order_id\":\"ORD-9948123\",\"trace_id\":\"4bf92f3577b34da6a3ce929d0e0e4736\"}\n"
+        let e1 = "WARN retry upstream 10.244.7.19 uuid=550e8400-e29b-41d4-a716-446655440000\n"
+        let _w1 = cWrite(i32(1), j1.bytes(), len(j1))
+        let _w2 = cWrite(i32(2), e1.bytes(), len(e1))
+        cExit(i32(0))
+    }
+    let _cw1 = cClose(outPipe[1]); let _cw2 = cClose(errPipe[1])
+    var stCode: i32 = 0
+    let _wp = cWaitpid(pid, mut &stCode, i32(0))
+
+    let nOut = store.ingestFromPipeFd(outPipe[0], u64(1_000_000_000), u32(10), u32(101), u32(1), STREAM_STDOUT)
+    let nErr = store.ingestFromPipeFd(errPipe[0], u64(1_000_005_000), u32(10), u32(101), u32(1), STREAM_STDERR)
+    let _cr1 = cClose(outPipe[0]); let _cr2 = cClose(errPipe[0])
+    if nOut != 1 || nErr != 1 {
+        eprintln("logs selftest: expected 1 stdout + 1 stderr line, got " + nOut.toStr() + "/" + nErr.toStr())
+        return 3
+    }
+
+    // 2. Native Lexell binary structured log frame ingest.
+    let nativeRec = LogRecord{
+        tsNs: u64(1_000_010_000), serviceId: u32(10), instanceId: u32(101), nodeId: u32(1),
+        stream: STREAM_NATIVE_BIN, fmt: FMT_BINARY, level: LVL_WARN,
+        msg: "native_frame tx_uuid=9f8e7d6c-1234-4abc-8def-0123456789ab latency_us=4120"
+    }
+    let binFrame = encodeNativeBinaryLog(&nativeRec)
+    if !store.ingestNativeFrame(&binFrame) {
+        eprintln("logs selftest: failed to ingest native binary log frame")
+        return 4
+    }
+
+    // Seal chunk #1 containing our 3 real-captured records.
+    match store.sealChunk() {
+        Ok(sealed) { if !sealed { eprintln("logs selftest: chunk 1 empty"); return 5 } }
+        Err(e) { eprintln("logs selftest: failed sealing chunk 1: " + e); return 5 }
+    }
+
+    // 3. Ingest 24 full 64 KiB haystack chunks (~1.6 MiB raw logs) with planted high-cardinality needles
+    //    AND adversarial substring/colon/past-128-byte needles (regression for C4 + M3)!
+    var ts: u64 = 2_000_000_000
+    var plantedNeedles: []str = [
+        "550e8400-e29b-41d4-a716-446655440000",   // chunk 1 (stderr pipe)
+        "4bf92f3577b34da6a3ce929d0e0e4736",       // chunk 1 (stdout JSON pipe)
+        "4bf92f35",                               // C4: partial TraceID prefix
+        "9f8e7d6c-1234-4abc-8def-0123456789ab",   // chunk 1 (native binary frame)
+        "a1b2c3d4-e5f6-4789-abcd-112233445566",   // planted mid-haystack
+        "timeout",                                // C4: infix substring inside "payment_timeout"
+        "ORD-77319044821",                        // C4: colon-prefixed "order:ORD-77319044821"
+        "10.198.42.207",                          // C4: IP inside "peer=10.198.42.207:8080"
+        "TAIL-NEEDLE-PAST-BYTE-200"               // C4: needle past byte 200 of a long line
+    ]
+    var seq = 0
+    while len(store.chunks) < 25 {
+        let svc: u32 = if (seq % 2) == 0 { u32(20) } else { u32(30) }
+        var msg = ""
+        if seq == 2500 {
+            msg = "{\"lvl\":\"error\",\"msg\":\"payment_timeout\",\"req_uuid\":\"a1b2c3d4-e5f6-4789-abcd-112233445566\",\"status\":504}"
+        } else if seq == 5200 {
+            msg = "INFO fulfilled order:ORD-77319044821 warehouse=us-east-1 items=3"
+        } else if seq == 8100 {
+            msg = "ERROR peer connection reset peer=10.198.42.207:8080 err=ECONNRESET"
+        } else if seq == 9000 {
+            msg = "INFO long_payload padding_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa TAIL-NEEDLE-PAST-BYTE-200 end"
+        } else {
+            msg = "INFO worker heartbeat loop_iter=" + seq.toStr() + " queue_depth=0 status=healthy region=iad"
+        }
+        store.ingestLine(ts, svc, u32(200 + (seq % 4)), u32(1), STREAM_STDOUT, &msg)
+        ts = ts +% u64(500_000)
+        seq += 1
+    }
+    let _ = store.sealChunk()
+
+    // M3: Verify live unsealed staging record is searchable BEFORE sealing!
+    store.ingestLine(ts +% u64(1000), u32(20), u32(201), u32(1), STREAM_STDOUT, "INFO live_staging_needle=LIVE-STG-9988")
+    let rStg = store.searchNeedle("LIVE-STG-9988", u64(0), u64(0), u32(0)).unwrap()
+    if rStg.stats.matchedRecords != 1 {
+        eprintln("logs selftest: live unsealed staging record not searchable!")
+        return 16
+    }
+
+    // M3: If disk-backed, verify cold restart via openColumnarLogStore reloads all headers & finds needles!
+    if len(tmpDir) > 0 {
+        let reopenedR = openColumnarLogStore(DEFAULT_CHUNK_TARGET_BYTES, tmpDir)
+        if reopenedR.isErr() { eprintln("logs selftest: openColumnarLogStore failed"); return 17 }
+        let reopened = reopenedR.unwrap()
+        let rr = reopened.searchNeedle("TAIL-NEEDLE-PAST-BYTE-200", u64(0), u64(0), u32(0)).unwrap()
+        if rr.stats.matchedRecords != 1 || len(reopened.chunks) < 25 {
+            eprintln("logs selftest: cold disk reload failed to find needle")
+            return 18
+        }
+    }
+
+    let totalChunks = len(store.chunks)
+    if totalChunks < 25 {
+        eprintln("logs selftest: expected >= 25 sealed chunks, got " + totalChunks.toStr())
+        return 6
+    }
+
+    // Verify zstd compression ratio (raw / comp should be > 3x on structured logs).
+    if store.totalCompBytes == u64(0) || store.totalRawBytes < store.totalCompBytes * u64(3) {
+        eprintln("logs selftest: poor zstd compression ratio raw=" + store.totalRawBytes.toStr() +
+                 " comp=" + store.totalCompBytes.toStr())
+        return 7
+    }
+
+    // 4. Verify 0% false negatives on all 6 high-cardinality needles AND verify Bloom skips >90% of chunks!
+    var totalSkipped = 0
+    var totalScanned = 0
+    for needle in &plantedNeedles {
+        let resOpt = store.searchNeedle(needle, u64(0), u64(0), u32(0))
+        if resOpt.isErr() {
+            eprintln("logs selftest: search error: " + resOpt.unwrapErr())
+            return 8
+        }
+        let res = resOpt.unwrap()
+        if res.stats.matchedRecords != 1 {
+            eprintln("logs selftest: false negative or dup for needle " + needle +
+                     " matched=" + res.stats.matchedRecords.toStr())
+            return 9
+        }
+        totalSkipped += res.stats.chunksBloomSkipped
+        totalScanned += res.stats.chunksTotal
+    }
+
+    // Verify format & stream preservation on chunk #1 records.
+    let rJson = store.searchNeedle("ORD-9948123", u64(0), u64(0), u32(10)).unwrap()
+    if len(rJson.records) != 1 || rJson.records[0].fmt != FMT_JSON || rJson.records[0].stream != STREAM_STDOUT {
+        eprintln("logs selftest: JSON/stdout metadata mismatch")
+        return 10
+    }
+    let rPlain = store.searchNeedle("550e8400-e29b-41d4-a716-446655440000", u64(0), u64(0), u32(10)).unwrap()
+    if len(rPlain.records) != 1 || rPlain.records[0].fmt != FMT_PLAIN || rPlain.records[0].stream != STREAM_STDERR {
+        eprintln("logs selftest: Plain/stderr metadata mismatch")
+        return 11
+    }
+    let rBin = store.searchNeedle("9f8e7d6c-1234-4abc-8def-0123456789ab", u64(0), u64(0), u32(10)).unwrap()
+    if len(rBin.records) != 1 || rBin.records[0].fmt != FMT_BINARY || rBin.records[0].stream != STREAM_NATIVE_BIN {
+        eprintln("logs selftest: Binary/native metadata mismatch")
+        return 12
+    }
+
+    // 5. Non-existent UUID needle should skip almost all chunks (target: >= 95% skipped without decompression!).
+    let rMiss = store.searchNeedle("deadbeef-0000-4000-8000-999999999999", u64(0), u64(0), u32(0)).unwrap()
+    if rMiss.stats.matchedRecords != 0 {
+        eprintln("logs selftest: unexpected match for absent UUID")
+        return 13
+    }
+    let skipPct = (totalSkipped * 100) / totalScanned
+    if skipPct < 90 {
+        eprintln("logs selftest: Bloom skip rate too low: " + skipPct.toStr() + "%")
+        return 14
+    }
+    if rMiss.stats.chunksBloomSkipped * 100 / rMiss.stats.chunksTotal < 90 {
+        eprintln("logs selftest: absent-needle Bloom skip rate too low")
+        return 15
+    }
+
+    let ratioX10 = (store.totalRawBytes * u64(10)) / store.totalCompBytes
+    println("PASS lexwatch_logs selftest: chunks=" + totalChunks.toStr() +
+            " records=" + store.totalIngested.toStr() +
+            " raw=" + store.totalRawBytes.toStr() + "B comp=" + store.totalCompBytes.toStr() +
+            "B (" + (ratioX10 / u64(10)).toStr() + "." + (ratioX10 % u64(10)).toStr() + "x)" +
+            " bloom_skip=" + skipPct.toStr() + "% absent_decomp=" + rMiss.stats.chunksDecompressed.toStr() +
+            "/" + rMiss.stats.chunksTotal.toStr())
+    return 0
+}
+
+fn main() {
+    let args = os.arguments()
+    var dir = ""
+    for i in 0..len(args) {
+        if args[i] == "--dir" && i + 1 < len(args) {
+            dir = args[i + 1].clone()
+        }
+    }
+    exit(runSelfTest(&dir))
+}
