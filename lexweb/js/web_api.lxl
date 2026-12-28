@@ -440,12 +440,19 @@ type CeReaction = value record {
 // Lazy cold-subsystem sub-records (zero allocation on Tier-1 pages until first use)
 type CeSub = record {
     defs: SecureMap[str, u32]
+    defsByTag: FastMap[u32, u32]
     extends: SecureMap[str, str]
     observedAttrs: SecureMap[str, str]
     upgradedNodes: FastMap[u32, bool]
     reactions: []CeReaction
     reactionDepth: int
     whenDefinedPending: []DeferredPromise
+}
+
+type CachedInlineMeta = value record {
+    nodeId:   u32
+    textHash: u64
+    textLen:  int
 }
 
 type AuxSub = record {
@@ -512,9 +519,45 @@ type WebEnv = record {
     expandoPropBloom2: u64
     callbackSlots: []js_bridge.JsVal
     domPropKinds: []u16
+    symCookie: js_bridge.PropId
+    symPrototype: js_bridge.PropId
+    symNodeType: js_bridge.PropId
+    symFirstChild: js_bridge.PropId
+    symNextSibling: js_bridge.PropId
+    symPreviousSibling: js_bridge.PropId
+    symParentNode: js_bridge.PropId
+    symParentElement: js_bridge.PropId
+    symLastChild: js_bridge.PropId
+    symChildNodes: js_bridge.PropId
+    symClassName: js_bridge.PropId
+    symId: js_bridge.PropId
+    symValue: js_bridge.PropId
+    symChecked: js_bridge.PropId
+    symTextContent: js_bridge.PropId
+    symStyle: js_bridge.PropId
+    symOwnerDocument: js_bridge.PropId
+    symTagName: js_bridge.PropId
+    symNodeName: js_bridge.PropId
+    symDataset: js_bridge.PropId
+    symClassList: js_bridge.PropId
+    symChildren: js_bridge.PropId
+    symLength: js_bridge.PropId
+    symData: js_bridge.PropId
+    symNodeValue: js_bridge.PropId
     styleSheets: FastMap[u32, u32]
     constructedSheetCss: FastMap[u32, str]
+    constructedSheetSlot: FastMap[u32, int]
+    constructedParsed: []css_parse.Stylesheet
+    constructedDirty: []bool
+    constructedHasCss: []bool
     adoptedSheets: FastMap[u32, u32]
+    adoptedRefScratch: []cascade.ScopedSheetRef
+    cachedInlineSheets: []css_parse.Stylesheet
+    cachedInlineMeta: []CachedInlineMeta
+    cachedInlineNodeIds: []u32
+    cachedInlineGen: u32
+    cachedInlineDoc: u32
+    cachedInlineShadow: bool
     sheetProtoIdx: u32
     domImplObj: js_bridge.JsVal
     pendingCtorNodeId: u32
@@ -653,7 +696,8 @@ fn ensureIdb(env: mut &WebEnv): mut &web_idb.IdbSub {
 fn ensureCe(env: mut &WebEnv): mut &CeSub {
     if len(env.ce) == 0 {
         append(mut &env.ce, CeSub{
-            defs: newSecureMap[str, u32](), extends: newSecureMap[str, str](),
+            defs: newSecureMap[str, u32](), defsByTag: newFastMap[u32, u32](),
+            extends: newSecureMap[str, str](),
             observedAttrs: newSecureMap[str, str](), upgradedNodes: newFastMap[u32, bool](),
             reactions: [], reactionDepth: 0, whenDefinedPending: []
         })
@@ -722,24 +766,14 @@ pub fn (rt: &WebRuntime) isQuotaExceeded(): bool {
     return rt.vm.isQuotaExceeded()
 }
 
-type ActiveEnvState = value record {
-    withDepth: int
-    takenOut: bool
-}
-
 // Module-private active environment slots (empty outside JS execution -> 0 leaks under LXL_CHECK=1).
-fn envStateWith(f: &fn(mut &ActiveEnvState)) {
-    percell.with[ActiveEnvState](percell_keys.WEB_ACTIVE_ENV_STATE,
-        fn(): ActiveEnvState { return ActiveEnvState{withDepth: 0, takenOut: false} },
-        f)
-}
-
+// WEB_ACTIVE_ENV_STATE is packed in an integer percell slot: bit 0 = takenOut, bits 1..62 = withDepth * 2.
 fn withActiveEnv(f: &fn(mut &[]WebEnv)) {
-    envStateWith(fn(st: mut &ActiveEnvState) { st.withDepth += 1 })
+    let _a = percell.iAdd(percell_keys.WEB_ACTIVE_ENV_STATE, 2)
     percell.with[[]WebEnv](percell_keys.WEB_ACTIVE_ENV,
         fn(): []WebEnv { return [] },
         f)
-    envStateWith(fn(st: mut &ActiveEnvState) { st.withDepth -= 1 })
+    let _b = percell.iAdd(percell_keys.WEB_ACTIVE_ENV_STATE, -2)
 }
 
 fn takeActiveEnv(): []WebEnv {
@@ -749,7 +783,7 @@ fn takeActiveEnv(): []WebEnv {
         out = replace(slot, empty)
     })
     if len(out) > 0 {
-        envStateWith(fn(st: mut &ActiveEnvState) { st.takenOut = true })
+        percell.iSet(percell_keys.WEB_ACTIVE_ENV_STATE, percell.iGet(percell_keys.WEB_ACTIVE_ENV_STATE) | 1)
     }
     return out
 }
@@ -762,7 +796,7 @@ fn putActiveEnv(e: []WebEnv) {
         let _old = replace(slot, replace(mut &moved, empty))
     })
     if hasEnv {
-        envStateWith(fn(st: mut &ActiveEnvState) { st.takenOut = false })
+        percell.iSet(percell_keys.WEB_ACTIVE_ENV_STATE, percell.iGet(percell_keys.WEB_ACTIVE_ENV_STATE) & (~1))
     }
 }
 
@@ -773,7 +807,7 @@ fn enterEnv(rt: mut &WebRuntime) {
 
 fn leaveEnv(rt: mut &WebRuntime) {
     rt.env = takeActiveEnv()
-    envStateWith(fn(st: mut &ActiveEnvState) { st.takenOut = false })
+    percell.iSet(percell_keys.WEB_ACTIVE_ENV_STATE, percell.iGet(percell_keys.WEB_ACTIVE_ENV_STATE) & (~1))
 }
 
 // ---------------------------------------------------------------- String, URL & Conversion Helpers
@@ -1110,25 +1144,36 @@ fn isNodeConnected(a: &dom.DomArena, docId: u32, nodeId: u32): bool {
 }
 
 fn findCustomNameForNode(env: &WebEnv, nodeId: u32): str {
-    if len(env.ce) == 0 || !env.arena.isElement(nodeId) { return "" }
+    if len(env.ce) == 0 || nodeId == dom.NONE_NODE || int(nodeId) >= len(env.arena.nodeExtFlags) { return "" }
+    let extFl = env.arena.nodeExtFlags[int(nodeId)]
+    if (extFl & dom.EXT_FLAG_IS_CUSTOM_ELEMENT) == byte(0) || !env.arena.isElement(nodeId) { return "" }
     let ce = &env.ce[0]
     let tn = env.arena.tagName(env.arena.nodes[int(nodeId)].tagOrKind)
     if ce.defs.has(&tn) && !ce.extends.has(&tn) { return tn }
-    match env.arena.getAttrByName(nodeId, "is") {
-        Some(isVal) {
-            let isLo = strings.toLowerAscii(&isVal)
-            match ce.extends.get(&isLo) {
-                Some(extTag) { if extTag == tn && ce.defs.has(&isLo) { return isLo } }
-                None {}
+    if (extFl & dom.EXT_FLAG_HAS_IS_ATTR) != byte(0) {
+        match env.arena.getAttr(nodeId, dom.ATTR_IS) {
+            Some(isSl) {
+                let isVal = env.arena.sliceToStr(isSl)
+                let isLo = strings.toLowerAscii(&isVal)
+                match ce.extends.get(&isLo) {
+                    Some(extTag) { if extTag == tn && ce.defs.has(&isLo) { return isLo } }
+                    None {}
+                }
             }
+            None {}
         }
-        None {}
     }
     return ""
 }
 
 fn findCustomDefForNode(env: &WebEnv, nodeId: u32): Option[js_bridge.JsVal] {
-    if len(env.ce) == 0 { return None }
+    if len(env.ce) == 0 || nodeId == dom.NONE_NODE || int(nodeId) >= len(env.arena.nodeExtFlags) { return None }
+    let extFl = env.arena.nodeExtFlags[int(nodeId)]
+    if (extFl & dom.EXT_FLAG_IS_CUSTOM_ELEMENT) == byte(0) { return None }
+    if (extFl & dom.EXT_FLAG_HAS_IS_ATTR) == byte(0) {
+        let tag = u32(env.arena.nodes[int(nodeId)].tagOrKind)
+        return match env.ce[0].defsByTag.get(&tag) { Some(ci) { Some(js_bridge.valObj(ci)) } None { None } }
+    }
     let nm = findCustomNameForNode(env, nodeId)
     if len(nm) == 0 { return None }
     return match env.ce[0].defs.get(&nm) { Some(ci) { Some(js_bridge.valObj(ci)) } None { None } }
@@ -1307,7 +1352,8 @@ fn upgradeNodesList(vm: mut &js_bridge.Vm, nodes: &[u32]) {
 
 // ---------------------------------------------------------------- Dense PropId -> u16 Dispatch Table
 
-const DP_ID_MASK: u16         = 0x0FFF
+const DP_ID_MASK: u16         = 0x07FF
+const DP_FLAG_HOT_GET: u16    = 0x0800
 const DP_FLAG_DOM_METHOD: u16 = 0x1000
 const DP_FLAG_BOOTSTRAP: u16  = 0x2000
 const DP_FLAG_OFFSET: u16     = 0x4000
@@ -1438,6 +1484,16 @@ fn initDomPropKinds(vm: mut &js_bridge.Vm): []u16 {
     registerDomPropRange(vm, mut &tbl, DP_CORE_NAMES, DP_CORE_FIRST, u16(0))
     registerDomPropRange(vm, mut &tbl, DOM_METHODS_PIPE, DP_METH_FIRST, DP_FLAG_DOM_METHOD)
     registerDomPropRange(vm, mut &tbl, "getSelection", DP_GET_SELECTION, DP_FLAG_BOOTSTRAP)
+    let hotNames: []str = [
+        "nodeType", "firstChild", "nextSibling", "previousSibling", "parentNode", "parentElement",
+        "lastChild", "childNodes", "className", "id", "value", "checked", "textContent", "style",
+        "ownerDocument", "tagName", "nodeName", "dataset", "classList", "children", "length",
+        "data", "nodeValue"
+    ]
+    for hi in 0..len(hotNames) {
+        let pid = int(js_bridge.internProp(vm, &hotNames[hi]))
+        if pid < len(tbl) { tbl[pid] |= DP_FLAG_HOT_GET }
+    }
     return tbl
 }
 
@@ -1494,7 +1550,7 @@ fn findCustomProtoAccessor(vm: mut &js_bridge.Vm, env: &WebEnv, nodeId: u32, pid
     match findCustomDefForNode(env, nodeId) {
         Some(ctorVal) {
             if js_bridge.isObj(ctorVal) {
-                let pVal = js_bridge.getProp(vm, js_bridge.asIdx(ctorVal), js_bridge.internProp(vm, "prototype"))
+                let pVal = js_bridge.getProp(vm, js_bridge.asIdx(ctorVal), env.symPrototype)
                 if js_bridge.isObj(pVal) {
                     return js_bridge.getAccessorInChain(vm, js_bridge.asIdx(pVal), env.elemProtoIdx, env.nodeProtoIdx, env.eventTargetProtoIdx, pid, wantSetter)
                 }
@@ -1509,7 +1565,7 @@ fn findCustomProtoProp(vm: mut &js_bridge.Vm, env: &WebEnv, nodeId: u32, pid: js
     match findCustomDefForNode(env, nodeId) {
         Some(ctorVal) {
             if js_bridge.isObj(ctorVal) {
-                let pVal = js_bridge.getProp(vm, js_bridge.asIdx(ctorVal), js_bridge.internProp(vm, "prototype"))
+                let pVal = js_bridge.getProp(vm, js_bridge.asIdx(ctorVal), env.symPrototype)
                 if js_bridge.isObj(pVal) {
                     return js_bridge.getPropInChainStop(vm, js_bridge.asIdx(pVal), env.elemProtoIdx, env.nodeProtoIdx, env.eventTargetProtoIdx, pid)
                 }
@@ -1612,7 +1668,163 @@ fn syncOwnerStyleFromCssRules(vm: mut &js_bridge.Vm, env: mut &WebEnv, sheetVal:
         }
     } else if env.constructedSheetCss.has(&sheetOi) {
         env.constructedSheetCss.put(sheetOi, sb)
+        markConstructedSheetDirty(env, sheetOi)
     }
+}
+
+fn emptyCssStylesheet(): css_parse.Stylesheet {
+    return css_parse.Stylesheet{
+        origin: css_parse.ORIGIN_AUTHOR, scopeId: u16(0), contentHash: u64(0),
+        rules: [], mediaQueries: [], fontFaces: [], propRegs: [], layers: [],
+        pool: css_parse.newDeclPool()
+    }
+}
+
+fn markConstructedSheetDirty(env: mut &WebEnv, sheetOi: u32) {
+    match env.constructedSheetSlot.get(&sheetOi) {
+        Some(slot) {
+            if slot >= 0 && slot < len(env.constructedDirty) {
+                env.constructedDirty[slot] = true
+            }
+        }
+        None {}
+    }
+}
+
+fn ensureConstructedSheetSlot(env: mut &WebEnv, soi: u32): int {
+    var slot = -1
+    match env.constructedSheetSlot.get(&soi) {
+        Some(s) { slot = s }
+        None {
+            if !env.constructedSheetCss.has(&soi) { return -1 }
+            slot = len(env.constructedParsed)
+            append(mut &env.constructedParsed, emptyCssStylesheet())
+            append(mut &env.constructedDirty, true)
+            append(mut &env.constructedHasCss, false)
+            env.constructedSheetSlot.put(soi, slot)
+        }
+    }
+    if env.constructedDirty[slot] {
+        match env.constructedSheetCss.get(&soi) {
+            Some(txt) {
+                if len(&txt) > 0 {
+                    env.constructedParsed[slot] = css_parse.parseStylesheet(&txt, css_parse.ORIGIN_AUTHOR)
+                    env.constructedHasCss[slot] = true
+                } else {
+                    env.constructedParsed[slot] = emptyCssStylesheet()
+                    env.constructedHasCss[slot] = false
+                }
+            }
+            None {
+                env.constructedHasCss[slot] = false
+            }
+        }
+        env.constructedDirty[slot] = false
+    }
+    return slot
+}
+
+fn prepareAdoptedRefsFromEnv(vm: &js_bridge.Vm, env: mut &WebEnv) {
+    env.adoptedRefScratch = []
+    if env.adoptedSheets.size() == 0 { return }
+    for ai in 0..env.adoptedSheets.size() {
+        let rootId = u32(env.adoptedSheets.keyAt(ai))
+        let arrIdx = u32(env.adoptedSheets.valAt(ai))
+        if !isValidNode(env, rootId) || arrIdx == js_bridge.NO_IDX { continue }
+        let rk = env.arena.nodes[int(rootId)].tagOrKind
+        if rk == dom.KIND_SHADOW_ROOT {
+            let host = env.arena.nodes[int(rootId)].parent
+            if !isNodeConnected(&env.arena, env.docId, host) { continue }
+        }
+        let scope = env.arena.nodes[int(rootId)].treeScopeId
+        let nEls = js_bridge.arrLen(vm, arrIdx)
+        for ei in 0..nEls {
+            let sv = js_bridge.arrGet(vm, arrIdx, ei)
+            if js_bridge.isObj(sv) {
+                let soi = js_bridge.asIdx(sv)
+                let slot = ensureConstructedSheetSlot(env, soi)
+                if slot >= 0 && env.constructedHasCss[slot] {
+                    append(mut &env.adoptedRefScratch, cascade.ScopedSheetRef{sheetIdx: i32(slot), scopeId: scope})
+                }
+            }
+        }
+    }
+}
+
+fn refreshInlineStyleCache(env: mut &WebEnv, docId: u32, includeShadow: bool) {
+    let effIncludeShadow = includeShadow && env.arena.shadowRootCount() > 0
+    var styleNodes: []u32 = []
+    web_cssom.collectDocStyleNodesRec(&env.arena, docId, effIncludeShadow, mut &styleNodes)
+    let nSt = len(styleNodes)
+    if !env.arena.styleHasNestedElem &&
+       env.cachedInlineDoc == docId &&
+       env.cachedInlineShadow == effIncludeShadow &&
+       env.cachedInlineGen == env.arena.styleContentGen &&
+       nSt == len(env.cachedInlineNodeIds) {
+        var same = true
+        for i in 0..nSt {
+            if styleNodes[i] != env.cachedInlineNodeIds[i] { same = false; break }
+        }
+        if same { return }
+    }
+    var oldSheets = replace(mut &env.cachedInlineSheets, [])
+    let oldMeta = replace(mut &env.cachedInlineMeta, [])
+    var oldByNode: FastMap[u32, int] = newFastMap()
+    for oi in 0..len(oldMeta) { oldByNode.put(oldMeta[oi].nodeId, oi) }
+
+    var seenStyleHash: FastMap[u64, bool] = newFastMap()
+    var revNodeIds: []u32 = []
+    var revHashes: []u64 = []
+    var revLens: []int = []
+    var revTexts: []str = []
+    var revReuseIdx: []int = []
+    var j = nSt - 1
+    while j >= 0 {
+        let sn = styleNodes[j]
+        let txt = env.arena.textContent(sn)
+        let tl = len(&txt)
+        if tl > 0 {
+            var h = u64(1469598103934665603) ^ (u64(tl) << 32)
+            for bi in 0..tl { h = (h ^ u64(strByte(&txt, bi))) *% u64(1099511628211) }
+            if !seenStyleHash.has(&h) {
+                seenStyleHash.put(h, true)
+                var reuseIdx = -1
+                match oldByNode.get(&sn) {
+                    Some(oi) {
+                        if oldMeta[oi].textHash == h && oldMeta[oi].textLen == tl {
+                            reuseIdx = oi
+                        }
+                    }
+                    None {}
+                }
+                append(mut &revNodeIds, sn)
+                append(mut &revHashes, h)
+                append(mut &revLens, tl)
+                append(mut &revReuseIdx, reuseIdx)
+                append(mut &revTexts, if reuseIdx >= 0 { "" } else { txt })
+            }
+        }
+        j -= 1
+    }
+    var newSheets: []css_parse.Stylesheet = withCapacity(len(revNodeIds))
+    var newMeta: []CachedInlineMeta = withCapacity(len(revNodeIds))
+    var k = len(revNodeIds) - 1
+    while k >= 0 {
+        let ri = revReuseIdx[k]
+        if ri >= 0 {
+            append(mut &newSheets, replace(mut &oldSheets[ri], emptyCssStylesheet()))
+        } else {
+            append(mut &newSheets, css_parse.parseStylesheet(&revTexts[k], css_parse.ORIGIN_AUTHOR))
+        }
+        append(mut &newMeta, CachedInlineMeta{nodeId: revNodeIds[k], textHash: revHashes[k], textLen: revLens[k]})
+        k -= 1
+    }
+    env.cachedInlineSheets = newSheets
+    env.cachedInlineMeta = newMeta
+    env.cachedInlineNodeIds = styleNodes
+    env.cachedInlineGen = env.arena.styleContentGen
+    env.cachedInlineDoc = docId
+    env.cachedInlineShadow = effIncludeShadow
 }
 
 fn replaceConstructedSheet(vm: mut &js_bridge.Vm, env: mut &WebEnv, thisVal: js_bridge.JsVal, cssText: &str): Result[bool, js_bridge.JsVal] {
@@ -1641,6 +1853,7 @@ fn replaceConstructedSheet(vm: mut &js_bridge.Vm, env: mut &WebEnv, thisVal: js_
     js_bridge.arrClearAndFill(vm, liveR, &nextEls)
     js_bridge.popTempRootsTo(vm, rMark)
     env.constructedSheetCss.put(sheetOi, cssText.clone())
+    markConstructedSheetDirty(env, sheetOi)
     env.stylesDirty = true
     return Ok(true)
 }
@@ -1649,8 +1862,8 @@ fn appendAdoptedSheetsFromEnv(vm: &js_bridge.Vm, env: &WebEnv, out: mut &[]css_p
     if env.adoptedSheets.size() == 0 { return }
     var parsedBySoi: FastMap[u32, int] = newFastMap()
     for ai in 0..env.adoptedSheets.size() {
-        let rootId = env.adoptedSheets.keyAt(ai)
-        let arrIdx = env.adoptedSheets.valAt(ai)
+        let rootId = u32(env.adoptedSheets.keyAt(ai))
+        let arrIdx = u32(env.adoptedSheets.valAt(ai))
         if !isValidNode(env, rootId) || arrIdx == js_bridge.NO_IDX { continue }
         let rk = env.arena.nodes[int(rootId)].tagOrKind
         if rk == dom.KIND_SHADOW_ROOT {
@@ -2155,13 +2368,14 @@ fn isSvgTextContentElem(env: &WebEnv, nodeId: u32): bool {
 
 fn domNodeHasProp(vm: mut &js_bridge.Vm, env: mut &WebEnv, nodeId: u32, propId: js_bridge.PropId): bool {
     if nodeId == dom.NONE_NODE || int(nodeId) >= len(env.arena.nodes) { return false }
-    if env.mayHaveExpandoProp(propId) {
+    let extFl = env.arena.nodeExtFlags[int(nodeId)]
+    if (extFl & dom.EXT_FLAG_HAS_EXPANDO) != byte(0) && env.mayHaveExpandoProp(propId) {
         let ek = (u64(nodeId) << 32) | u64(propId)
         if env.domExpandos.has(&ek) { return true }
     }
     let kind = env.arena.nodes[int(nodeId)].tagOrKind
     let isDoc = kind == dom.KIND_DOCUMENT
-    let isFrag = kind == dom.KIND_DOC_FRAGMENT || (env.fragNodes.size() > 0 && env.fragNodes.has(&nodeId))
+    let isFrag = kind == dom.KIND_DOC_FRAGMENT || (extFl & dom.EXT_FLAG_IS_FRAG) != byte(0)
     let isElem = kind >= dom.TAG_FIRST && !isFrag
     let raw = env.domPropRaw(propId)
     let dp = raw & DP_ID_MASK
@@ -2171,18 +2385,196 @@ fn domNodeHasProp(vm: mut &js_bridge.Vm, env: mut &WebEnv, nodeId: u32, propId: 
     } else if raw != u16(0) {
         if isDomCorePropForNode(kind, isFrag, raw) { return true }
     }
-    match findCustomDefForNode(env, nodeId) {
-        Some(cv) {
-            if js_bridge.isObj(cv) {
-                let pv = js_bridge.getProp(vm, js_bridge.asIdx(cv), js_bridge.internProp(vm, "prototype"))
-                if js_bridge.isObj(pv) && js_bridge.hasPropInChain(vm, js_bridge.asIdx(pv), propId) { return true }
+    if len(env.ce) > 0 && (extFl & dom.EXT_FLAG_IS_CUSTOM_ELEMENT) != byte(0) {
+        match findCustomDefForNode(env, nodeId) {
+            Some(cv) {
+                if js_bridge.isObj(cv) {
+                    let pv = js_bridge.getProp(vm, js_bridge.asIdx(cv), env.symPrototype)
+                    if js_bridge.isObj(pv) && js_bridge.hasPropInChain(vm, js_bridge.asIdx(pv), propId) { return true }
+                }
             }
+            None {}
         }
-        None {}
     }
     let ifaceProto = if isDoc { env.docProtoIdx } else if isElem { env.elemProtoIdx } else { env.nodeProtoIdx }
     if ifaceProto != js_bridge.NO_IDX && js_bridge.hasPropInChain(vm, ifaceProto, propId) { return true }
     return false
+}
+
+fn domNodePropGetHot(vm: mut &js_bridge.Vm, env: &WebEnv, nodeId: u32, propId: js_bridge.PropId, extFl: byte): Option[js_bridge.JsVal] {
+    let kind = env.arena.nodes[int(nodeId)].tagOrKind
+    let isFrag = kind == dom.KIND_DOC_FRAGMENT || (extFl & dom.EXT_FLAG_IS_FRAG) != byte(0)
+    let isElem = kind >= dom.TAG_FIRST && !isFrag
+    if propId == env.symNodeType {
+        let nt = if isFrag || kind == dom.KIND_SHADOW_ROOT { 11 }
+                 else if kind == dom.KIND_DOCUMENT { 9 }
+                 else if kind == dom.KIND_TEXT { 3 }
+                 else if kind == dom.KIND_COMMENT { 8 }
+                 else if kind == dom.KIND_DOCTYPE { 10 }
+                 else { 1 }
+        return Some(js_bridge.valInt(i32(nt)))
+    }
+    if propId == env.symFirstChild {
+        var c = env.arena.nodes[int(nodeId)].firstChild
+        if kind == dom.TAG_TEMPLATE {
+            while isHiddenTemplateFrag(&env.arena, nodeId, c) { c = env.arena.nodes[int(c)].nextSibling }
+        }
+        return Some(nodeOrNull(c))
+    }
+    if propId == env.symNextSibling {
+        var s = env.arena.nodes[int(nodeId)].nextSibling
+        if s != dom.NONE_NODE {
+            let p = env.arena.nodes[int(nodeId)].parent
+            if p != dom.NONE_NODE && env.arena.nodes[int(p)].tagOrKind == dom.TAG_TEMPLATE {
+                while isHiddenTemplateFrag(&env.arena, p, s) { s = env.arena.nodes[int(s)].nextSibling }
+            }
+        }
+        return Some(nodeOrNull(s))
+    }
+    if propId == env.symParentNode {
+        return Some(if kind == dom.KIND_SHADOW_ROOT { js_bridge.JS_NULL } else { nodeOrNull(env.arena.nodes[int(nodeId)].parent) })
+    }
+    if propId == env.symLastChild {
+        var c = env.arena.lastChild[int(nodeId)]
+        if kind == dom.TAG_TEMPLATE {
+            while isHiddenTemplateFrag(&env.arena, nodeId, c) { c = env.arena.nodes[int(c)].prevSibling }
+        }
+        return Some(nodeOrNull(c))
+    }
+    if propId == env.symPreviousSibling {
+        var s = env.arena.nodes[int(nodeId)].prevSibling
+        if s != dom.NONE_NODE {
+            let p = env.arena.nodes[int(nodeId)].parent
+            if p != dom.NONE_NODE && env.arena.nodes[int(p)].tagOrKind == dom.TAG_TEMPLATE {
+                while isHiddenTemplateFrag(&env.arena, p, s) { s = env.arena.nodes[int(s)].prevSibling }
+            }
+        }
+        return Some(nodeOrNull(s))
+    }
+    if propId == env.symParentElement {
+        let p = if kind == dom.KIND_SHADOW_ROOT { dom.NONE_NODE } else { env.arena.nodes[int(nodeId)].parent }
+        return Some(if p != dom.NONE_NODE && env.arena.isElement(p) { js_bridge.valDomNode(p) } else { js_bridge.JS_NULL })
+    }
+    if propId == env.symOwnerDocument {
+        if kind == dom.KIND_DOCUMENT { return Some(js_bridge.JS_NULL) }
+        if len(env.arena.docRoots) <= 1 { return Some(js_bridge.valDomNode(env.docId)) }
+        let rd = dom.rootOfNode(&env.arena, nodeId)
+        if rd != dom.NONE_NODE && env.arena.nodes[int(rd)].tagOrKind == dom.KIND_DOCUMENT {
+            return Some(js_bridge.valDomNode(rd))
+        }
+        return Some(js_bridge.valDomNode(env.docId))
+    }
+    if propId == env.symClassName {
+        if !isElem { return None }
+        match env.arena.getAttr(nodeId, dom.ATTR_CLASS) {
+            Some(sl) { let s = env.arena.sliceToStr(sl); return Some(js_bridge.newStr(vm, &s)) }
+            None { return Some(js_bridge.newStr(vm, "")) }
+        }
+    }
+    if propId == env.symId {
+        if !isElem { return None }
+        match env.arena.getAttr(nodeId, dom.ATTR_ID) {
+            Some(sl) { let s = env.arena.sliceToStr(sl); return Some(js_bridge.newStr(vm, &s)) }
+            None { return Some(js_bridge.newStr(vm, "")) }
+        }
+    }
+    if propId == env.symTextContent {
+        let t = env.arena.textContent(nodeId)
+        return Some(js_bridge.newStr(vm, &t))
+    }
+    if propId == env.symValue {
+        if !isElem { return None }
+        let s = env.arena.controlValue(nodeId)
+        return Some(js_bridge.newStr(vm, &s))
+    }
+    if propId == env.symChecked {
+        if !isElem { return None }
+        return Some(js_bridge.valBool(env.arena.isControlChecked(nodeId)))
+    }
+    if propId == env.symStyle {
+        if !isElem { return None }
+        return Some(allocHostObjEnv(vm, env, HOST_STYLE, int(nodeId)))
+    }
+    if propId == env.symClassList {
+        if !isElem { return None }
+        return Some(allocHostObjEnv(vm, env, HOST_CLASSLIST, int(nodeId)))
+    }
+    if propId == env.symDataset {
+        if !isElem { return None }
+        return Some(allocHostObjEnv(vm, env, HOST_DATASET, int(nodeId)))
+    }
+    if propId == env.symTagName {
+        if !isElem { return Some(js_bridge.JS_UNDEF) }
+        if len(env.aux) == 0 {
+            let idx = int(kind) - int(dom.TAG_FIRST)
+            if idx >= 0 && idx < len(dom.STATIC_TAG_NAMES_UPPER) {
+                return Some(js_bridge.newStr(vm, &dom.STATIC_TAG_NAMES_UPPER[idx]))
+            }
+            let tn = env.arena.tagName(kind)
+            let up = strings.toUpperAscii(&tn)
+            return Some(js_bridge.newStr(vm, &up))
+        }
+        return None
+    }
+    if propId == env.symNodeName {
+        if isFrag || kind == dom.KIND_SHADOW_ROOT { return Some(js_bridge.newStr(vm, "#document-fragment")) }
+        if kind == dom.KIND_DOCUMENT { return Some(js_bridge.newStr(vm, "#document")) }
+        if kind == dom.KIND_TEXT { return Some(js_bridge.newStr(vm, "#text")) }
+        if kind == dom.KIND_COMMENT { return Some(js_bridge.newStr(vm, "#comment")) }
+        if kind == dom.KIND_DOCTYPE { return None }
+        if len(env.aux) == 0 {
+            let idx = int(kind) - int(dom.TAG_FIRST)
+            if idx >= 0 && idx < len(dom.STATIC_TAG_NAMES_UPPER) {
+                return Some(js_bridge.newStr(vm, &dom.STATIC_TAG_NAMES_UPPER[idx]))
+            }
+            let tn = env.arena.tagName(kind)
+            let up = strings.toUpperAscii(&tn)
+            return Some(js_bridge.newStr(vm, &up))
+        }
+        return None
+    }
+    if propId == env.symChildNodes {
+        var ids: []u32 = []
+        var c = env.arena.nodes[int(nodeId)].firstChild
+        if kind == dom.TAG_TEMPLATE {
+            while c != dom.NONE_NODE {
+                if !isHiddenTemplateFrag(&env.arena, nodeId, c) { append(mut &ids, c) }
+                c = env.arena.nodes[int(c)].nextSibling
+            }
+        } else {
+            while c != dom.NONE_NODE {
+                append(mut &ids, c)
+                c = env.arena.nodes[int(c)].nextSibling
+            }
+        }
+        return Some(js_bridge.valObj(buildNodeListObj(vm, env, &ids)))
+    }
+    if propId == env.symChildren {
+        var ids: []u32 = []
+        var c = env.arena.nodes[int(nodeId)].firstChild
+        while c != dom.NONE_NODE {
+            if env.arena.isElement(c) && (env.arena.nodeExtFlags[int(c)] & dom.EXT_FLAG_IS_FRAG) == byte(0) {
+                append(mut &ids, c)
+            }
+            c = env.arena.nodes[int(c)].nextSibling
+        }
+        return Some(js_bridge.valObj(buildHtmlCollObj(vm, env, &ids, false)))
+    }
+    if propId == env.symLength {
+        if kind == dom.KIND_TEXT || kind == dom.KIND_COMMENT {
+            return Some(js_bridge.valInt(i32(env.arena.textSlice(nodeId).len)))
+        }
+        return None
+    }
+    if propId == env.symData || propId == env.symNodeValue {
+        if kind == dom.KIND_TEXT || kind == dom.KIND_COMMENT {
+            let t = env.arena.textContent(nodeId)
+            return Some(js_bridge.newStr(vm, &t))
+        }
+        if propId == env.symNodeValue { return Some(js_bridge.JS_NULL) }
+        return None
+    }
+    return None
 }
 
 fn makeAttrObj(vm: mut &js_bridge.Vm, nameStr: &str, valStr: &str, ownerVal: js_bridge.JsVal): js_bridge.JsVal {
@@ -2201,13 +2593,24 @@ fn domNodePropGet(vm: mut &js_bridge.Vm, env: mut &WebEnv, nodeId: u32, propId: 
     let isDoc = kind == dom.KIND_DOCUMENT
     let isElem = kind >= dom.TAG_FIRST
     let isShadow = kind == dom.KIND_SHADOW_ROOT
-    let isFrag = kind == dom.KIND_DOC_FRAGMENT || (env.fragNodes.size() > 0 && env.fragNodes.has(&nodeId))
+    let isFrag = kind == dom.KIND_DOC_FRAGMENT || (env.arena.nodeExtFlags[int(nodeId)] & dom.EXT_FLAG_IS_FRAG) != byte(0)
     let dp = raw & DP_ID_MASK
-    if kind == dom.TAG_A || kind == dom.TAG_AREA {
+    // Fast-path: known DOM method valid for this node interface -> return JS_HOLE so js_vm routes to domMethodHook (O(1), 0 allocs).
+    // If JS monkey-patched EventTarget.prototype.{addEventListener,removeEventListener,dispatchEvent} (e.g., Zone.js), honor the patched method!
+    if (raw & DP_FLAG_DOM_METHOD) != u16(0) && (isDomMethodForNode(kind, isFrag, dp) || (dp == DP_M_GET_NUM_CHARS && isElem && !isFrag && isSvgTextContentElem(env, nodeId))) {
+        if dp >= DP_M_ADD_LISTENER && dp <= DP_M_DISPATCH_EVENT && env.eventTargetProtoIdx != js_bridge.NO_IDX {
+            let etFn = js_bridge.getProp(vm, env.eventTargetProtoIdx, propId)
+            if js_bridge.isObj(etFn) && !js_bridge.isNativeFn(vm, etFn) {
+                return Ok(etFn)
+            }
+        }
+        return Ok(js_bridge.JS_HOLE)
+    }
+    if (kind == dom.TAG_A || kind == dom.TAG_AREA) && (dp == u16(0) || dp == DP_HREF || dp == DP_HOST) {
         let pn = js_bridge.propName(vm, propId)
         if pn == "href" || pn == "origin" || pn == "protocol" || pn == "host" || pn == "hostname" ||
            pn == "port" || pn == "pathname" || pn == "search" || pn == "hash" || pn == "username" || pn == "password" {
-            let rawHref = match env.arena.getAttrByName(nodeId, "href") { Some(v) { v } None { "" } }
+            let rawHref = match env.arena.getAttr(nodeId, dom.ATTR_HREF) { Some(sl) { env.arena.sliceToStr(sl) } None { "" } }
             if len(rawHref) == 0 { return Ok(js_bridge.newStr(vm, "")) }
             match parseUrlParts(&rawHref, &env.currentUrl) {
                 Ok(u) {
@@ -2226,17 +2629,6 @@ fn domNodePropGet(vm: mut &js_bridge.Vm, env: mut &WebEnv, nodeId: u32, propId: 
                 Err(_) { return Ok(js_bridge.newStr(vm, "")) }
             }
         }
-    }
-    // Fast-path: known DOM method valid for this node interface -> return JS_HOLE so js_vm routes to domMethodHook (O(1), 0 allocs).
-    // If JS monkey-patched EventTarget.prototype.{addEventListener,removeEventListener,dispatchEvent} (e.g., Zone.js), honor the patched method!
-    if (raw & DP_FLAG_DOM_METHOD) != u16(0) && (isDomMethodForNode(kind, isFrag, dp) || (dp == DP_M_GET_NUM_CHARS && isElem && !isFrag && isSvgTextContentElem(env, nodeId))) {
-        if dp >= DP_M_ADD_LISTENER && dp <= DP_M_DISPATCH_EVENT && env.eventTargetProtoIdx != js_bridge.NO_IDX {
-            let etFn = js_bridge.getProp(vm, env.eventTargetProtoIdx, propId)
-            if js_bridge.isObj(etFn) && !js_bridge.isNativeFn(vm, etFn) {
-                return Ok(etFn)
-            }
-        }
-        return Ok(js_bridge.JS_HOLE)
     }
 
     if dp != u16(0) {
@@ -2342,10 +2734,12 @@ fn domNodePropGet(vm: mut &js_bridge.Vm, env: mut &WebEnv, nodeId: u32, propId: 
             return Ok(domNodePropGetOffset(vm, env, nodeId, int(dp - DP_OFFSET_FIRST)))
         }
         if (dp == DP_SCROLL_LEFT || dp == DP_SCROLL_TOP) && isElem && !isFrag {
-            let ek = (u64(nodeId) << 32) | u64(propId)
-            match env.domExpandos.find(&ek) {
-                Some(v) { if js_bridge.isNumber(v) { return Ok(v) } }
-                None {}
+            if (env.arena.nodeExtFlags[int(nodeId)] & dom.EXT_FLAG_HAS_EXPANDO) != byte(0) {
+                let ek = (u64(nodeId) << 32) | u64(propId)
+                match env.domExpandos.find(&ek) {
+                    Some(v) { if js_bridge.isNumber(v) { return Ok(v) } }
+                    None {}
+                }
             }
             if nodeId == env.htmlId || nodeId == env.bodyId {
                 return Ok(js_bridge.valNum(if dp == DP_SCROLL_LEFT { env.scrollX } else { env.scrollY }))
@@ -2353,14 +2747,16 @@ fn domNodePropGet(vm: mut &js_bridge.Vm, env: mut &WebEnv, nodeId: u32, propId: 
             return Ok(js_bridge.valInt(i32(0)))
         }
         if dp == DP_PROTO {
-            match findCustomDefForNode(env, nodeId) {
-                Some(cv) {
-                    if js_bridge.isObj(cv) {
-                        let pv = js_bridge.getProp(vm, js_bridge.asIdx(cv), js_bridge.internProp(vm, "prototype"))
-                        if js_bridge.isObj(pv) { return Ok(pv) }
+            if len(env.ce) > 0 && (env.arena.nodeExtFlags[int(nodeId)] & dom.EXT_FLAG_IS_CUSTOM_ELEMENT) != byte(0) {
+                match findCustomDefForNode(env, nodeId) {
+                    Some(cv) {
+                        if js_bridge.isObj(cv) {
+                            let pv = js_bridge.getProp(vm, js_bridge.asIdx(cv), env.symPrototype)
+                            if js_bridge.isObj(pv) { return Ok(pv) }
+                        }
                     }
+                    None {}
                 }
-                None {}
             }
             let ip = if isDoc { env.docProtoIdx } else if isElem && !isFrag { env.elemProtoIdx } else { env.nodeProtoIdx }
             return Ok(if ip != js_bridge.NO_IDX { js_bridge.valObj(ip) } else { js_bridge.valObj(js_bridge.objectProtoOff(vm)) })
@@ -2724,9 +3120,11 @@ fn domNodePropGet(vm: mut &js_bridge.Vm, env: mut &WebEnv, nodeId: u32, propId: 
     }
 
     // Custom Element prototype methods/properties
-    match findCustomProtoProp(vm, env, nodeId, propId) {
-        Some(pv) { return Ok(pv) }
-        None {}
+    if len(env.ce) > 0 && (env.arena.nodeExtFlags[int(nodeId)] & dom.EXT_FLAG_IS_CUSTOM_ELEMENT) != byte(0) {
+        match findCustomProtoProp(vm, env, nodeId, propId) {
+            Some(pv) { return Ok(pv) }
+            None {}
+        }
     }
     // Interface prototype chain fallback (Node constants, Document/Element prototype properties & methods)
     let ifaceProto = if isDoc { env.docProtoIdx } else if isElem && !isFrag { env.elemProtoIdx } else { env.nodeProtoIdx }
@@ -2996,6 +3394,7 @@ fn domNodePropSetInner(vm: mut &js_bridge.Vm, env: mut &WebEnv, nodeId: u32, pro
     let ek = (u64(nodeId) << 32) | u64(propId)
     env.domExpandos.put(ek, val)
     env.noteExpandoProp(propId)
+    env.arena.nodeExtFlags[int(nodeId)] |= dom.EXT_FLAG_HAS_EXPANDO
     return Ok(true)
 }
 
@@ -3159,7 +3558,7 @@ fn dispatchJsEventOnNode(vm: mut &js_bridge.Vm, targetNodeId: u32, evObjVal: js_
                     let onPid = js_bridge.internProp(vm, &onProp)
                     let ek = (u64(curNode) << 32) | u64(onPid)
                     var hasExpando = false
-                    if env.domExpandos.size() > 0 {
+                    if (env.arena.nodeExtFlags[int(curNode)] & dom.EXT_FLAG_HAS_EXPANDO) != byte(0) && env.domExpandos.size() > 0 {
                         match env.domExpandos.find(&ek) {
                             Some(evFn) {
                                 hasExpando = true
@@ -4384,7 +4783,7 @@ fn domNodeMethodCallInner(vm: mut &js_bridge.Vm, env: mut &WebEnv, nodeId: u32, 
                             insParent = env.arena.nodes[int(env.currentScriptNodeId)].parent
                             insRef = env.arena.nodes[int(env.currentScriptNodeId)].nextSibling
                         }
-                        if insParent == dom.NONE_NODE && env.domExpandos.size() > 0 {
+                        if insParent == dom.NONE_NODE && (env.arena.nodeExtFlags[int(nodeId)] & dom.EXT_FLAG_HAS_EXPANDO) != byte(0) && env.domExpandos.size() > 0 {
                             let csPid = js_bridge.internProp(vm, "currentScript")
                             let csEk = (u64(nodeId) << 32) | u64(csPid)
                             match env.domExpandos.find(&csEk) {
@@ -4570,31 +4969,8 @@ fn domNodeMethodCallInner(vm: mut &js_bridge.Vm, env: mut &WebEnv, nodeId: u32, 
 
 fn ensureComputedStyles(vm: &js_bridge.Vm, env: mut &WebEnv) {
     if !env.stylesDirty && env.computedStyles.isSome() && env.lastStyledDoc == env.docId { return }
-    var styleNodes: []u32 = []
-    web_cssom.collectDocStyleNodesRec(&env.arena, env.docId, true, mut &styleNodes)
-    var sheets: []css_parse.Stylesheet = withCapacity(len(env.externalSheets) + len(styleNodes))
-    for ei in 0..len(env.externalSheets) { append(mut &sheets, env.externalSheets[ei].clone()) }
-    var seenStyleHash: FastMap[u64, bool] = newFastMap()
-    var styleTexts: []str = []
-    var j = len(styleNodes) - 1
-    while j >= 0 {
-        let txt = env.arena.textContent(styleNodes[j])
-        if len(&txt) > 0 {
-            var h = u64(1469598103934665603) ^ (u64(len(&txt)) << 32)
-            for bi in 0..len(&txt) { h = (h ^ u64(strByte(&txt, bi))) *% u64(1099511628211) }
-            if !seenStyleHash.has(&h) {
-                seenStyleHash.put(h, true)
-                append(mut &styleTexts, txt)
-            }
-        }
-        j -= 1
-    }
-    var k = len(styleTexts) - 1
-    while k >= 0 {
-        append(mut &sheets, css_parse.parseStylesheet(&styleTexts[k], css_parse.ORIGIN_AUTHOR))
-        k -= 1
-    }
-    appendAdoptedSheetsFromEnv(vm, env, mut &sheets)
+    refreshInlineStyleCache(env, env.docId, true)
+    prepareAdoptedRefsFromEnv(vm, env)
     var vpW = 1280.0f
     var vpH = 800.0f
     match &env.layoutTree {
@@ -4602,8 +4978,16 @@ fn ensureComputedStyles(vm: &js_bridge.Vm, env: mut &WebEnv) {
         None {}
     }
     env.arena.propagateBloom(env.docId)
-    let stbl = cascade.computeStyles(mut &env.arena, &sheets, cascade.MediaEnv{viewportW: vpW, viewportH: vpH, darkMode: false})
-    env.computedStyles = Some(stbl)
+    if env.lastStyledDoc != env.docId { env.computedStyles = None }
+    cascade.computeStylesReuse(
+        mut &env.arena,
+        &env.externalSheets,
+        &env.cachedInlineSheets,
+        &env.constructedParsed,
+        &env.adoptedRefScratch,
+        cascade.MediaEnv{viewportW: vpW, viewportH: vpH, darkMode: false},
+        mut &env.computedStyles
+    )
     env.lastStyledDoc = env.docId
     env.stylesDirty = false
     env.layoutDirty = true
@@ -5787,17 +6171,18 @@ fn domPropGetStageB(vm: mut &js_bridge.Vm, env: mut &WebEnv, tag: u32, id: int, 
 fn domPropGetHook(vm: mut &js_bridge.Vm, auxIdx: u32, propId: js_bridge.PropId): Result[js_bridge.JsVal, js_bridge.JsVal] {
     let tag = auxIdx & HOST_MASK
     let isNode = tag == HOST_DOM_NODE
-    if tag == HOST_STORAGE || (isNode && js_bridge.propName(vm, propId) == "cookie") {
+    if tag == HOST_STORAGE {
         var envBoxIo = takeActiveEnv()
         var resIo: Result[js_bridge.JsVal, js_bridge.JsVal] = Ok(js_bridge.JS_UNDEF)
         if len(envBoxIo) > 0 {
             let env = mut &envBoxIo[0]
             let raw = env.domPropRaw(propId)
-            resIo = if isNode { domNodePropGet(vm, env, auxIdx, propId, raw) } else { domPropGetInner(vm, env, auxIdx, propId, raw) }
+            resIo = domPropGetInner(vm, env, auxIdx, propId, raw)
         }
         putActiveEnv(envBoxIo)
         return resIo
     }
+    var needCookieIo = false
     var needBootstrap = false
     var docP = js_bridge.NO_IDX
     var tblP = js_bridge.NO_IDX
@@ -5806,37 +6191,65 @@ fn domPropGetHook(vm: mut &js_bridge.Vm, auxIdx: u32, propId: js_bridge.PropId):
     withActiveEnv(fn(slot: mut &[]WebEnv) {
         if len(slot) > 0 {
             let env = mut &slot[0]
-            let raw = env.domPropRaw(propId)
             if isNode {
-                if !env.traversalInstalled && (raw & DP_FLAG_BOOTSTRAP) != u16(0) && int(auxIdx) < len(env.arena.nodes) {
-                    let k0 = env.arena.nodes[int(auxIdx)].tagOrKind
-                    let dp = raw & DP_ID_MASK
-                    let isDocM = dp == DP_CREATE_NODE_ITER || dp == DP_CREATE_TREE_WALKER || dp == DP_CREATE_RANGE || dp == DP_GET_SELECTION
-                    if (k0 == dom.KIND_DOCUMENT && isDocM) || isTableMethodForKindDp(k0, dp) {
-                        needBootstrap = true
-                        docP = env.docProtoIdx
-                        tblP = env.tableMethodsObjIdx
+                if auxIdx == dom.NONE_NODE || int(auxIdx) >= len(env.arena.nodes) { return }
+                if propId == env.symCookie && env.arena.nodes[int(auxIdx)].tagOrKind == dom.KIND_DOCUMENT {
+                    needCookieIo = true
+                    return
+                }
+                let extFl = env.arena.nodeExtFlags[int(auxIdx)]
+                var hasExpando = false
+                if (extFl & dom.EXT_FLAG_HAS_EXPANDO) != byte(0) && env.mayHaveExpandoProp(propId) {
+                    let ek = (u64(auxIdx) << 32) | u64(propId)
+                    match env.domExpandos.find(&ek) {
+                        Some(v) { res = Ok(v); hasExpando = true }
+                        None {}
                     }
                 }
-                if !needBootstrap {
-                    var hasExpando = false
-                    if env.mayHaveExpandoProp(propId) {
-                        let ek = (u64(auxIdx) << 32) | u64(propId)
-                        match env.domExpandos.find(&ek) {
-                            Some(v) { res = Ok(v); hasExpando = true }
-                            None {}
-                        }
+                if !hasExpando {
+                    if len(env.ce) > 0 && (extFl & dom.EXT_FLAG_IS_CUSTOM_ELEMENT) != byte(0) {
+                        ceAcc = findCustomProtoAccessor(vm, env, auxIdx, propId, false)
                     }
-                    if !hasExpando {
-                        if len(env.ce) > 0 { ceAcc = findCustomProtoAccessor(vm, env, auxIdx, propId, false) }
-                        if ceAcc.isNone() { res = domNodePropGet(vm, env, auxIdx, propId, raw) }
+                    if ceAcc.isNone() {
+                        let raw = env.domPropRaw(propId)
+                        if (raw & DP_FLAG_HOT_GET) != u16(0) {
+                            match domNodePropGetHot(vm, env, auxIdx, propId, extFl) {
+                                Some(hv) { res = Ok(hv); return }
+                                None {}
+                            }
+                        }
+                        if !env.traversalInstalled && (raw & DP_FLAG_BOOTSTRAP) != u16(0) {
+                            let k0 = env.arena.nodes[int(auxIdx)].tagOrKind
+                            let dp = raw & DP_ID_MASK
+                            let isDocM = dp == DP_CREATE_NODE_ITER || dp == DP_CREATE_TREE_WALKER || dp == DP_CREATE_RANGE || dp == DP_GET_SELECTION
+                            if (k0 == dom.KIND_DOCUMENT && isDocM) || isTableMethodForKindDp(k0, dp) {
+                                needBootstrap = true
+                                docP = env.docProtoIdx
+                                tblP = env.tableMethodsObjIdx
+                            }
+                        }
+                        if !needBootstrap {
+                            res = domNodePropGet(vm, env, auxIdx, propId, raw)
+                        }
                     }
                 }
             } else {
+                let raw = env.domPropRaw(propId)
                 res = domPropGetInner(vm, env, auxIdx, propId, raw)
             }
         }
     })
+    if needCookieIo {
+        var envBoxCk = takeActiveEnv()
+        var resCk: Result[js_bridge.JsVal, js_bridge.JsVal] = Ok(js_bridge.JS_UNDEF)
+        if len(envBoxCk) > 0 {
+            let env = mut &envBoxCk[0]
+            let raw = env.domPropRaw(propId)
+            resCk = domNodePropGet(vm, env, auxIdx, propId, raw)
+        }
+        putActiveEnv(envBoxCk)
+        return resCk
+    }
     if needBootstrap && docP != js_bridge.NO_IDX && tblP != js_bridge.NO_IDX && !vmQuotaHit(vm) {
         let rmFn = web_traversal.installTraversalAndRange(vm, docP, tblP)
         withActiveEnv(fn(slot: mut &[]WebEnv) {
@@ -5941,18 +6354,18 @@ fn domPropSetInner(vm: mut &js_bridge.Vm, env: mut &WebEnv, auxIdx: u32, propId:
 fn domPropSetHook(vm: mut &js_bridge.Vm, auxIdx: u32, propId: js_bridge.PropId, val: js_bridge.JsVal): Result[bool, js_bridge.JsVal] {
     let tag = auxIdx & HOST_MASK
     let isNode = tag == HOST_DOM_NODE
-    if tag == HOST_STORAGE || (isNode && js_bridge.propName(vm, propId) == "cookie") {
-        var pendingIo: []u32 = []
+    if tag == HOST_STORAGE {
         var envBoxIo = takeActiveEnv()
         var resIo: Result[bool, js_bridge.JsVal] = Ok(false)
         if len(envBoxIo) > 0 {
             let env = mut &envBoxIo[0]
             let raw = env.domPropRaw(propId)
-            resIo = if isNode { domNodePropSetInner(vm, env, auxIdx, propId, raw, val, mut &pendingIo) } else { domPropSetInner(vm, env, auxIdx, propId, raw, val) }
+            resIo = domPropSetInner(vm, env, auxIdx, propId, raw, val)
         }
         putActiveEnv(envBoxIo)
         return resIo
     }
+    var needCookieIo = false
     var ceAcc: Option[js_bridge.JsVal] = None
     var pendingUpgrades: []u32 = []
     var res: Result[bool, js_bridge.JsVal] = Ok(false)
@@ -5961,17 +6374,36 @@ fn domPropSetHook(vm: mut &js_bridge.Vm, auxIdx: u32, propId: js_bridge.PropId, 
     withActiveEnv(fn(slot: mut &[]WebEnv) {
         if len(slot) > 0 {
             let env = mut &slot[0]
-            let raw = env.domPropRaw(propId)
             if isNode {
-                ceAcc = findCustomProtoAccessor(vm, env, auxIdx, propId, true)
+                if propId == env.symCookie && int(auxIdx) < len(env.arena.nodes) && env.arena.nodes[int(auxIdx)].tagOrKind == dom.KIND_DOCUMENT {
+                    needCookieIo = true
+                    return
+                }
+                let raw = env.domPropRaw(propId)
+                if len(env.ce) > 0 && int(auxIdx) < len(env.arena.nodeExtFlags) && (env.arena.nodeExtFlags[int(auxIdx)] & dom.EXT_FLAG_IS_CUSTOM_ELEMENT) != byte(0) {
+                    ceAcc = findCustomProtoAccessor(vm, env, auxIdx, propId, true)
+                }
                 if ceAcc.isNone() { res = domNodePropSetInner(vm, env, auxIdx, propId, raw, val, mut &pendingUpgrades) }
             } else {
+                let raw = env.domPropRaw(propId)
                 res = domPropSetInner(vm, env, auxIdx, propId, raw, val)
             }
             hasCe = len(env.ce) > 0 && len(env.ce[0].reactions) > 0
             hasRm = len(env.pendingDomRemovals) > 0
         }
     })
+    if needCookieIo {
+        var pendingCk: []u32 = []
+        var envBoxCk = takeActiveEnv()
+        var resCk: Result[bool, js_bridge.JsVal] = Ok(false)
+        if len(envBoxCk) > 0 {
+            let env = mut &envBoxCk[0]
+            let raw = env.domPropRaw(propId)
+            resCk = domNodePropSetInner(vm, env, auxIdx, propId, raw, val, mut &pendingCk)
+        }
+        putActiveEnv(envBoxCk)
+        return resCk
+    }
     match ceAcc {
         Some(s) { if js_bridge.isObj(s) { let _sr = try js_bridge.callValRaw(vm, s, js_bridge.valDomNode(auxIdx), &[val]) }; return Ok(true) }
         None {}
@@ -6140,6 +6572,7 @@ fn domMethodHook(vm: mut &js_bridge.Vm, auxIdx: u32, propId: js_bridge.PropId, a
             withActiveEnv(fn(slot: mut &[]WebEnv) {
                 if len(slot) > 0 {
                     let env = mut &slot[0]
+                    let rawTagId = if len(extTag) == 0 { u32(env.arena.internTag(&rawName)) } else { u32(0) }
                     let ce = ensureCe(env)
                     if ce.defs.has(&rawName) {
                         dupErr = "the name \"" + rawName.clone() + "\" has already been used"
@@ -6153,8 +6586,13 @@ fn domMethodHook(vm: mut &js_bridge.Vm, auxIdx: u32, propId: js_bridge.PropId, a
                         }
                     }
                     if len(dupErr) == 0 {
-                        ce.defs.put(rawName.clone(), js_bridge.asIdx(ctor))
-                        if len(extTag) > 0 { ce.extends.put(rawName.clone(), extTag.clone()) }
+                        let ctorIdx = js_bridge.asIdx(ctor)
+                        ce.defs.put(rawName.clone(), ctorIdx)
+                        if len(extTag) > 0 {
+                            ce.extends.put(rawName.clone(), extTag.clone())
+                        } else {
+                            ce.defsByTag.put(rawTagId, ctorIdx)
+                        }
                         if len(obsPacked) > 0 { ce.observedAttrs.put(rawName.clone(), obsPacked.clone()) }
                         for wi in 0..len(ce.whenDefinedPending) {
                             if ce.whenDefinedPending[wi].name == rawName {
@@ -8734,9 +9172,10 @@ fn domHasOwnPropHookV3(vm: mut &js_bridge.Vm, auxIdx: u32, propId: u32): bool {
         if len(slot) > 0 {
             let tag = auxIdx & HOST_MASK
             if tag == HOST_DOM_NODE {
-                if slot[0].mayHaveExpandoProp(propId) {
+                let env = &slot[0]
+                if int(auxIdx) < len(env.arena.nodeExtFlags) && (env.arena.nodeExtFlags[int(auxIdx)] & dom.EXT_FLAG_HAS_EXPANDO) != byte(0) && env.mayHaveExpandoProp(propId) {
                     let ek = (u64(auxIdx) << 32) | u64(propId)
-                    found = slot[0].domExpandos.has(&ek)
+                    found = env.domExpandos.has(&ek)
                 }
             }
         }
@@ -9548,6 +9987,31 @@ fn newWebRuntimeCore(net: net_client.NetClient, pageUrl: &str): WebRuntime {
     let tableMethodsObj = js_bridge.newOldPlainObj(mut &vm)
 
     let domPropKinds = initDomPropKinds(mut &vm)
+    let symCookie = js_bridge.internProp(mut &vm, "cookie")
+    let symPrototype = js_bridge.internProp(mut &vm, "prototype")
+    let symNodeType = js_bridge.internProp(mut &vm, "nodeType")
+    let symFirstChild = js_bridge.internProp(mut &vm, "firstChild")
+    let symNextSibling = js_bridge.internProp(mut &vm, "nextSibling")
+    let symPreviousSibling = js_bridge.internProp(mut &vm, "previousSibling")
+    let symParentNode = js_bridge.internProp(mut &vm, "parentNode")
+    let symParentElement = js_bridge.internProp(mut &vm, "parentElement")
+    let symLastChild = js_bridge.internProp(mut &vm, "lastChild")
+    let symChildNodes = js_bridge.internProp(mut &vm, "childNodes")
+    let symClassName = js_bridge.internProp(mut &vm, "className")
+    let symId = js_bridge.internProp(mut &vm, "id")
+    let symValue = js_bridge.internProp(mut &vm, "value")
+    let symChecked = js_bridge.internProp(mut &vm, "checked")
+    let symTextContent = js_bridge.internProp(mut &vm, "textContent")
+    let symStyle = js_bridge.internProp(mut &vm, "style")
+    let symOwnerDocument = js_bridge.internProp(mut &vm, "ownerDocument")
+    let symTagName = js_bridge.internProp(mut &vm, "tagName")
+    let symNodeName = js_bridge.internProp(mut &vm, "nodeName")
+    let symDataset = js_bridge.internProp(mut &vm, "dataset")
+    let symClassList = js_bridge.internProp(mut &vm, "classList")
+    let symChildren = js_bridge.internProp(mut &vm, "children")
+    let symLength = js_bridge.internProp(mut &vm, "length")
+    let symData = js_bridge.internProp(mut &vm, "data")
+    let symNodeValue = js_bridge.internProp(mut &vm, "nodeValue")
 
     let env = WebEnv{
         arena: arena, events: events.newEventRegistry(), net: net,
@@ -9563,9 +10027,45 @@ fn newWebRuntimeCore(net: net_client.NetClient, pageUrl: &str): WebRuntime {
         expandoPropBloom: u64(0),
         expandoPropBloom2: u64(0),
         domPropKinds: domPropKinds,
+        symCookie: symCookie,
+        symPrototype: symPrototype,
+        symNodeType: symNodeType,
+        symFirstChild: symFirstChild,
+        symNextSibling: symNextSibling,
+        symPreviousSibling: symPreviousSibling,
+        symParentNode: symParentNode,
+        symParentElement: symParentElement,
+        symLastChild: symLastChild,
+        symChildNodes: symChildNodes,
+        symClassName: symClassName,
+        symId: symId,
+        symValue: symValue,
+        symChecked: symChecked,
+        symTextContent: symTextContent,
+        symStyle: symStyle,
+        symOwnerDocument: symOwnerDocument,
+        symTagName: symTagName,
+        symNodeName: symNodeName,
+        symDataset: symDataset,
+        symClassList: symClassList,
+        symChildren: symChildren,
+        symLength: symLength,
+        symData: symData,
+        symNodeValue: symNodeValue,
         styleSheets: newFastMap[u32, u32](),
         constructedSheetCss: newFastMap[u32, str](),
+        constructedSheetSlot: newFastMap[u32, int](),
+        constructedParsed: [],
+        constructedDirty: [],
+        constructedHasCss: [],
         adoptedSheets: newFastMap[u32, u32](),
+        adoptedRefScratch: [],
+        cachedInlineSheets: [],
+        cachedInlineMeta: [],
+        cachedInlineNodeIds: [],
+        cachedInlineGen: u32(0),
+        cachedInlineDoc: dom.NONE_NODE,
+        cachedInlineShadow: false,
         sheetProtoIdx: sheetProto,
         domImplObj: js_bridge.valObj(domImpl),
         pendingCtorNodeId: dom.NONE_NODE,
@@ -9641,6 +10141,31 @@ pub fn (rt: mut &WebRuntime) setStyleTable(tbl: cascade.StyleTable) {
     rt.env[0].lastStyledDoc = rt.env[0].docId
     rt.env[0].stylesDirty = false
 }
+pub fn (rt: mut &WebRuntime) takeStyleTable(): cascade.StyleTable {
+    let noneSt: Option[cascade.StyleTable] = None
+    return match replace(mut &rt.env[0].computedStyles, noneSt) {
+        Some(t) { t }
+        None { cascade.newStyleTable() }
+    }
+}
+pub fn (rt: mut &WebRuntime) recomputeStylesForFrame(docId: u32, extSheets: &[css_parse.Stylesheet], vpW: float, vpH: float) {
+    refreshInlineStyleCache(mut &rt.env[0], docId, false)
+    prepareAdoptedRefsFromEnv(&rt.vm, mut &rt.env[0])
+    let env = mut &rt.env[0]
+    env.arena.propagateBloom(docId)
+    if env.lastStyledDoc != docId { env.computedStyles = None }
+    cascade.computeStylesReuse(
+        mut &env.arena,
+        extSheets,
+        &env.cachedInlineSheets,
+        &env.constructedParsed,
+        &env.adoptedRefScratch,
+        cascade.MediaEnv{viewportW: vpW, viewportH: vpH, darkMode: false},
+        mut &env.computedStyles
+    )
+    env.lastStyledDoc = docId
+    env.stylesDirty = false
+}
 pub fn (rt: mut &WebRuntime) setExternalSheets(sheets: []css_parse.Stylesheet) {
     rt.env[0].externalSheets = sheets
     rt.env[0].stylesDirty = true
@@ -9708,6 +10233,14 @@ pub fn (rt: mut &WebRuntime) attachParsedDom(
     e.aux = []
     if len(e.ce) > 0 {
         e.ce[0].upgradedNodes.clear()
+        e.ce[0].defsByTag.clear()
+        for ci in 0..e.ce[0].defs.size() {
+            let nm = e.ce[0].defs.keyAt(ci).clone()
+            if !e.ce[0].extends.has(&nm) {
+                let tagId = u32(e.arena.internTag(&nm))
+                e.ce[0].defsByTag.put(tagId, e.ce[0].defs.valAt(ci))
+            }
+        }
         e.ce[0].reactions = []; e.ce[0].reactionDepth = 0
     }
     e.traversalInstalled = false; e.onDomRemoveFn = js_bridge.JS_UNDEF; e.pendingDomRemovals = []
@@ -9718,7 +10251,18 @@ pub fn (rt: mut &WebRuntime) attachParsedDom(
     e.abortSignals = []
     e.styleSheets = newFastMap[u32, u32]()
     e.constructedSheetCss = newFastMap[u32, str]()
+    e.constructedSheetSlot = newFastMap[u32, int]()
+    e.constructedParsed = []
+    e.constructedDirty = []
+    e.constructedHasCss = []
     e.adoptedSheets = newFastMap[u32, u32]()
+    e.adoptedRefScratch = []
+    e.cachedInlineSheets = []
+    e.cachedInlineMeta = []
+    e.cachedInlineNodeIds = []
+    e.cachedInlineGen = u32(0)
+    e.cachedInlineDoc = dom.NONE_NODE
+    e.cachedInlineShadow = false
     e.computedStyles = None
     e.stylesDirty = true
     e.layoutTree = None
@@ -10682,6 +11226,10 @@ fn visitEnvGcRoots(e: mut &WebEnv, h: mut &js_bridge.Heap, isMinor: bool) {
             let noff = visitObjOff(h, ce.defs.valAt(i), isMinor)
             let _old = replace(ce.defs.valAtMut(i), noff)
         }
+        for i in 0..ce.defsByTag.size() {
+            let noff = visitObjOff(h, ce.defsByTag.valAt(i), isMinor)
+            let _old = replace(ce.defsByTag.valAtMut(i), noff)
+        }
         for i in 0..len(ce.whenDefinedPending) {
             if isMinor || len(ce.whenDefinedPending[i].name) > 0 {
                 ce.whenDefinedPending[i].promiseVal = h.visitRootVal(ce.whenDefinedPending[i].promiseVal, isMinor)
@@ -10722,9 +11270,7 @@ fn webHostGcVisit(h: mut &js_bridge.Heap, isMinor: bool) {
 }
 
 fn webHostGcBusy(): bool {
-    var busy = false
-    envStateWith(fn(st: mut &ActiveEnvState) { busy = st.withDepth > 0 || st.takenOut })
-    return busy
+    return percell.iGet(percell_keys.WEB_ACTIVE_ENV_STATE) != 0
 }
 
 pub fn (rt: &WebRuntime) retainedFetchBytes(): int {
@@ -10791,6 +11337,16 @@ pub fn (rt: mut &WebRuntime) trimForBackground(): js_bridge.GcStats {
     e.arena.adviseDontNeed()
     if len(e.aux) > 0 { e.aux[0].wasmModules = [] }
     e.externalSheets = []
+    e.cachedInlineSheets = []
+    e.cachedInlineMeta = []
+    e.cachedInlineNodeIds = []
+    e.cachedInlineGen = u32(0)
+    e.cachedInlineDoc = dom.NONE_NODE
+    e.constructedSheetSlot = newFastMap[u32, int]()
+    e.constructedParsed = []
+    e.constructedDirty = []
+    e.constructedHasCss = []
+    e.adoptedRefScratch = []
     if len(e.ce) > 0 { e.ce[0].reactions = [] }
     e.namedWindowProps = []
     e.layoutTree = None
