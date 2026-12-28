@@ -1,7 +1,7 @@
 # LexPlex: encrypting control traffic
 
-Steps 1 to 3 of section 9 are built (3: client sessions, `user/lexplex_session.lxl`); the
-rest is design. Section 1 is the state read from the code
+Steps 1 to 4 of section 9 are built (3: client sessions, `user/lexplex_session.lxl`; 4: the
+pair keys, in `user/lexplex_mesh.lxl`, made and changed but not yet used); the rest is design. Section 1 is the state read from the code
 on 2026-12-28, before step 1 (branch `feat/lexnet`, 8a433949). "Sealed" means LexMesh ([LEXNET_MESH.md](LEXNET_MESH.md)); it protects data
 between nodes, when `mesh/<node>` is `1` at both ends.
 
@@ -84,6 +84,17 @@ makes it, sender takes it, says `live`), under a new message kind, and stay in `
 memory. New key every hour or after 2^40 messages; the old receive key goes 30 s after the
 sender has left it. A restarted `lexplex` has no keys, so no counter is reused. Removing a
 member drops its keys at once, and rotates the gossip key (today it stays up to 1 h).
+
+As built (step 4): message kinds 3 (exchange) and 4 (ask) beside the mesh's 1 and 2, in the
+same kind of session, kept in a `lexmesh` store under `rec.peerSlot(node id)`. They need no
+sealing process and `mesh off` does not touch them. The interval is `mesh_rekey_ms`. A node
+opens one such session at a time, and none while one for the sealing process is under way,
+so that handshakes do not add up in memory. A new member that does not dial waits 100 ms
+before it asks. A node that closes on such a session has an older `lexplex`: it is tried
+again after 30 s, and dials or asks itself once upgraded. The older node logs each try.
+`/status` has `pairKeyPeers` and `pairKeyExchanges`, `/metrics` `lexplex_pair_key_peers`,
+`lexplex_pair_key_exchanges_total` and `lexplex_pair_key_failures_total`. The gossip key
+on removal is step 6.
 
 **Gossip** keeps the Raft-held group key and broadcast. Each sender derives its own key:
 SHAKE256("LEXPLEX-GOSSIP-V3", group key, sender id, random 8-byte boot salt).
@@ -180,6 +191,8 @@ committed flag from its store before it opens 9442. A new or wiped node needs
   step 3 as after it; sessions add some 0.3 MiB at most to that. Gate 47 does not load a
   node that way. (The node signs with its key under the lock: a clone of an `ML-DSA-87` key
   is 80 KiB, which each open session would have held.)
+- Measured with step 4: gate 47, three runs, 16,916 to 16,964 KiB. A development cluster
+  that replaced its pair keys every 200 ms for three minutes stayed at 16.9 MiB.
 
 ## 9. Steps (lines include tests; rough)
 

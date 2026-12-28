@@ -118,6 +118,9 @@ core 0 (owns the NIC)                      lexplex mesh's worker
 ## 5. Keys
 
 `user/lexplex_mesh.lxl` does the sessions, `user/lexmesh_plan.lxl` decides who and when.
+Sessions of two more kinds give each pair the keys for `lexplex`'s own calls
+([LEXPLEX_CONTROL_ENCRYPTION.md](LEXPLEX_CONTROL_ENCRYPTION.md), section 4); those keys are
+not the process's.
 
 - One session per exchange, on port 9444, with the handshake that Raft uses (hybrid
   ML-KEM and X25519, both certificates checked) under names of its own

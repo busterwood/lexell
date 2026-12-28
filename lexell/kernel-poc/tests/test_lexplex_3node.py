@@ -5030,6 +5030,15 @@ def run_gate_63(tmpdir: Path, kbuild: Path) -> None:
             s.sendall(word.encode() + b"\n")
             return int(s.recv(64) or b"0")
 
+    def pair_keys(i: int) -> tuple[int, int]:
+        """The nodes that node i has keys for lexplex's calls with, and the exchanges it made."""
+        with urllib.request.urlopen(f"http://127.0.0.1:{fwd[i][9442]}/metrics", timeout=3) as r:
+            m = dict(line.split() for line in r.read().decode().splitlines() if line.startswith("lexplex_pair_"))
+        return int(m["lexplex_pair_key_peers"]), int(m["lexplex_pair_key_exchanges_total"])
+
+    def paired(what: str, peers: list[int]) -> None:
+        until(f"{what}: pair keys {peers}", 20, lambda: [pair_keys(i)[0] for i in range(len(peers))] == peers)
+
     def stats() -> list[dict]:
         rows = []
         for line in app("stats").splitlines():
@@ -5115,6 +5124,7 @@ def run_gate_63(tmpdir: Path, kbuild: Path) -> None:
         if not sw.clear.get(frozenset((0, 2))) or not sw.sealed_frames.get(frozenset((0, 1))):
             raise RuntimeError(f"mixed cluster: clear to the old node {sw.clear}, sealed between the new {sw.sealed_frames}")
         clean("mixed cluster")
+        paired("mixed cluster", [1, 1])
         print("  [Gate 63] mixed: nodes 0 and 1 sealed, the old node 2 works in clear")
 
         # 2. The old node is replaced. Traffic between the others goes on.
@@ -5134,17 +5144,22 @@ def run_gate_63(tmpdir: Path, kbuild: Path) -> None:
         app(f"start/{targets[2]}")
         moving("to the upgraded node")
         clean("upgraded")
+        paired("upgraded", [2, 2, 2])
         print(f"  [Gate 63] upgraded: all sealed, source slots required; longest pause during it {max(gaps)} ms")
 
         # 3. New keys every 2 s under load.
         had = {d: len(v) for d, v in sw.key_ids.items()}
+        made = [pair_keys(i)[1] for i in range(3)]
         time.sleep(7)
         moving("rekey")
         new = {d: len(v) - had.get(d, 0) for d, v in sw.key_ids.items() if 0 in d}
         if min(new.get((0, 1), 0), new.get((1, 0), 0)) < 2:
             raise RuntimeError(f"rekey: new keys seen in 7 s: {new}")
         clean("rekey")
-        print(f"  [Gate 63] rekey under load: new key numbers in 7 s {new}, nothing broken")
+        more = [pair_keys(i)[1] - made[i] for i in range(3)]
+        if min(more) < 2:
+            raise RuntimeError(f"rekey: pair key exchanges in 7 s: {more}")
+        print(f"  [Gate 63] rekey under load: new key numbers in 7 s {new}, pair key exchanges {more}, nothing broken")
 
         # 4. The sealing process is killed, on the server's node and the client's.
         for i in (1, 0, 1, 0):
@@ -5172,6 +5187,7 @@ def run_gate_63(tmpdir: Path, kbuild: Path) -> None:
                 raise RuntimeError(f"traffic went on without keys: {a} then {b}")
             if "10.42.0.13" in a["to"] and b["rounds"] <= a["rounds"]:
                 raise RuntimeError(f"traffic with another node stopped: {a} then {b}")
+        paired("no new keys to be had", [2, 2, 2])       # those in use stay
         time.sleep(14)
         clean("outage")
         app(f"once/{targets[1]}")
@@ -5217,6 +5233,7 @@ def run_gate_63(tmpdir: Path, kbuild: Path) -> None:
             app(f"start/{t}")
         moving("after the reboot")
         clean("reboot")
+        paired("after the reboot", [2, 2, 2])            # node 2 dials no one: it asked
         print("  [Gate 63] a rebooted node is sealed again; nothing in clear")
 
         # 8. A node that has lost its state and gets no Raft has no list of nodes to seal
