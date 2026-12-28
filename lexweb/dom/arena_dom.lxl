@@ -3,10 +3,46 @@
 // tags and attributes, Shadow DOM v1 treeScopeId encapsulation, and 64-bit ancestor
 // bloom filters for AVX2-accelerated CSS selector rejection.
 
+import "ffi"
 import "strings"
 import "percell"
 import "percell_keys" as pk
 import "../ipc/shm"
+
+extern "c" fn cPeekByteDom(p: ptr, i: int): int as "lxllib_peek"
+extern "c" fn cPokeByteDom(p: ptr, i: int, v: int) as "lxllib_poke"
+extern "c" fn cPeekI32Dom(p: ptr, i: int): int as "lxllib_peek_i32"
+extern "c" fn cPokeI32Dom(p: ptr, i: int, v: int) as "lxllib_poke_i32"
+extern "c" fn cPokePtrDom(p: ptr, i: int, v: ptr) as "lxllib_poke_ptr"
+extern "c" fn cPtrAddrDom(p: ptr): int as "lxllib_ptr_addr"
+
+// Fixed C-layout DomFastHeader ABI (96 bytes, stable address per DomArena):
+//   +0  i32[0]  : nodeCount (u32)
+//   +4  i32[1]  : docId | (hasMultiDocs << 31)
+//   +8  ptr[1]  : parentPtr (*u32)
+//   +16 ptr[2]  : firstChildPtr (*u32)
+//   +24 ptr[3]  : lastChildPtr (*u32)     (aliases DomArena.lastChild)
+//   +32 ptr[4]  : nextSibPtr (*u32)
+//   +40 ptr[5]  : prevSibPtr (*u32)
+//   +48 ptr[6]  : nodeTypePtr (*byte)
+//   +56 ptr[7]  : extFlagsPtr (*byte)     (aliases DomArena.nodeExtFlags)
+//   +64 ptr[8]  : tagIdPtr (*u32)
+//   +72 i32[18] : expandoMask (u32, bitmask of fast DOM props that ever received an expando)
+//   +76 i32[19] : fastFlags (u32, reserved)
+pub const DOM_FAST_HDR_BYTES: int = 96
+pub const DOM_FAST_EXP_PARENT_NODE: u32    = 1
+pub const DOM_FAST_EXP_FIRST_CHILD: u32    = 2
+pub const DOM_FAST_EXP_LAST_CHILD: u32     = 4
+pub const DOM_FAST_EXP_NEXT_SIB: u32       = 8
+pub const DOM_FAST_EXP_PREV_SIB: u32       = 16
+pub const DOM_FAST_EXP_NODE_TYPE: u32      = 32
+pub const DOM_FAST_EXP_OWNER_DOC: u32      = 64
+pub const DOM_FAST_EXP_IS_CONNECTED: u32   = 128
+pub const DOM_FAST_EXP_PARENT_ELEM: u32    = 256
+pub const DOM_FAST_EXP_FIRST_ELEM: u32     = 512
+pub const DOM_FAST_EXP_LAST_ELEM: u32      = 1024
+pub const DOM_FAST_EXP_NEXT_ELEM: u32      = 2048
+pub const DOM_FAST_EXP_PREV_ELEM: u32      = 4096
 
 // ---------------------------------------------------------------- Sentinel & flag constants
 
@@ -45,6 +81,7 @@ pub const EXT_FLAG_IS_CUSTOM_ELEMENT: byte = 2
 pub const EXT_FLAG_HAS_IS_ATTR:       byte = 4
 pub const EXT_FLAG_IS_FRAG:           byte = 8
 pub const EXT_FLAG_JS_EXPOSED:        byte = 16
+pub const EXT_FLAG_DETACHED_PENDING:  byte = 32
 
 pub const SLICE_FLAG_DECODED: u16 = 1
 
@@ -325,6 +362,22 @@ pub type DomArena = record {
     freeAttrHead:        u32
     freeTexts:           []u32
     recycleScratch:      []u32
+    // Flat C-layout DomFastTable parallel ffi.Mem slabs + stable 96-byte header
+    fastHdr:             ffi.Mem
+    fastParent:          ffi.Mem
+    fastFirstChild:      ffi.Mem
+    fastLastChild:       ffi.Mem
+    fastNextSib:         ffi.Mem
+    fastPrevSib:         ffi.Mem
+    fastNodeType:        ffi.Mem
+    fastExtFlags:        ffi.Mem
+    fastTagId:           ffi.Mem
+    fastCap:             int
+    fastDocId:           u32
+    fastExpandoMask:     u32
+    // Detached subtrees blocked only by EXT_FLAG_JS_EXPOSED (soundly reclaimed after JS-liveness sweep)
+    detachedExposedRoots:   []u32
+    pub detachedExposedEst: int
 }
 
 fn slotIntToU64(v: int): u64 {
@@ -366,18 +419,113 @@ pub fn (a: mut &DomArena) setImgIntrinsicSize(nodeId: u32, w: int, h: int) {
     }
 }
 
+fn nodeTypeForKind(tagOrKind: u16, isFrag: bool): byte {
+    if tagOrKind == KIND_NONE { return byte(0) }
+    if isFrag || tagOrKind == KIND_DOC_FRAGMENT || tagOrKind == KIND_SHADOW_ROOT { return byte(11) }
+    if tagOrKind == KIND_DOCUMENT { return byte(9) }
+    if tagOrKind == KIND_TEXT { return byte(3) }
+    if tagOrKind == KIND_COMMENT { return byte(8) }
+    if tagOrKind == KIND_DOCTYPE { return byte(10) }
+    return byte(1)
+}
+
+fn growMemU32(old: mut &ffi.Mem, oldCount: int, newCap: int) {
+    let nw = ffi.alloc(newCap * 4)
+    let op = old.ptr()
+    let np = nw.ptr()
+    for i in 0..oldCount { cPokeI32Dom(np, i, cPeekI32Dom(op, i)) }
+    let _old = replace(old, nw)
+}
+
+fn growMemByte(old: mut &ffi.Mem, oldCount: int, newCap: int) {
+    let nw = ffi.alloc(newCap)
+    let op = old.ptr()
+    let np = nw.ptr()
+    for i in 0..oldCount { cPokeByteDom(np, i, cPeekByteDom(op, i)) }
+    let _old = replace(old, nw)
+}
+
+pub fn (a: mut &DomArena) syncFastHeader() {
+    let hdr = a.fastHdr.ptr()
+    cPokeI32Dom(hdr, 0, len(a.nodes))
+    let docWord = int(a.fastDocId & u32(0x7FFFFFFF)) | (if a.hasMultiDocs { -2147483648 } else { 0 })
+    cPokeI32Dom(hdr, 1, docWord)
+    cPokePtrDom(hdr, 1, a.fastParent.ptr())
+    cPokePtrDom(hdr, 2, a.fastFirstChild.ptr())
+    cPokePtrDom(hdr, 3, a.fastLastChild.ptr())
+    cPokePtrDom(hdr, 4, a.fastNextSib.ptr())
+    cPokePtrDom(hdr, 5, a.fastPrevSib.ptr())
+    cPokePtrDom(hdr, 6, a.fastNodeType.ptr())
+    cPokePtrDom(hdr, 7, a.fastExtFlags.ptr())
+    cPokePtrDom(hdr, 8, a.fastTagId.ptr())
+    cPokeI32Dom(hdr, 18, int(a.fastExpandoMask))
+    cPokeI32Dom(hdr, 19, 0)
+}
+
+fn (a: mut &DomArena) ensureFastCap(need: int) {
+    if need <= a.fastCap { return }
+    var newCap = if a.fastCap > 0 { a.fastCap * 2 } else { 128 }
+    while newCap < need { newCap = newCap * 2 }
+    let nOld = if len(a.nodes) < a.fastCap { len(a.nodes) } else { a.fastCap }
+    growMemU32(mut &a.fastParent, nOld, newCap)
+    growMemU32(mut &a.fastFirstChild, nOld, newCap)
+    growMemU32(mut &a.fastLastChild, nOld, newCap)
+    growMemU32(mut &a.fastNextSib, nOld, newCap)
+    growMemU32(mut &a.fastPrevSib, nOld, newCap)
+    growMemU32(mut &a.fastTagId, nOld, newCap)
+    growMemByte(mut &a.fastNodeType, nOld, newCap)
+    growMemByte(mut &a.fastExtFlags, nOld, newCap)
+    a.fastCap = newCap
+    a.syncFastHeader()
+}
+
+pub fn (a: &DomArena) domFastHeaderPtr(): ptr {
+    return a.fastHdr.ptr()
+}
+
+pub fn (a: &DomArena) domFastHeaderAddr(): int {
+    return cPtrAddrDom(a.fastHdr.ptr())
+}
+
+pub fn (a: mut &DomArena) setFastDocId(docId: u32) {
+    a.fastDocId = docId
+    a.syncFastHeader()
+}
+
+pub fn (a: mut &DomArena) orExtFlag(id: u32, mask: byte) {
+    let ii = int(id)
+    if ii <= 0 || ii >= len(a.nodeExtFlags) { return }
+    a.nodeExtFlags[ii] |= mask
+    let p = a.fastExtFlags.ptr()
+    cPokeByteDom(p, ii, cPeekByteDom(p, ii) | int(mask))
+}
+
+pub fn (a: &DomArena) getExtFlags(id: u32): byte {
+    let ii = int(id)
+    if ii <= 0 || ii >= len(a.nodeExtFlags) { return byte(0) }
+    return a.nodeExtFlags[ii] | byte(cPeekByteDom(a.fastExtFlags.ptr(), ii))
+}
+
+pub fn (a: mut &DomArena) markFastExpandoBit(bit: u32) {
+    if (a.fastExpandoMask & bit) == u32(0) {
+        a.fastExpandoMask |= bit
+        cPokeI32Dom(a.fastHdr.ptr(), 18, int(a.fastExpandoMask))
+    }
+}
+
 pub fn newArenaWithCap(nodeCap: int, attrCap: int, textCap: int): DomArena {
-    var nodes: []DomNode = withCapacity(nodeCap + 1)
+    let initCap = if nodeCap + 1 > 64 { nodeCap + 1 } else { 64 }
+    var nodes: []DomNode = withCapacity(initCap)
     append(mut &nodes, sentinelNode())
-    var lastChild: []u32 = withCapacity(nodeCap + 1)
+    var lastChild: []u32 = withCapacity(initCap)
     append(mut &lastChild, NONE_NODE)
-    var nodeExtFlags: []byte = withCapacity(nodeCap + 1)
+    var nodeExtFlags: []byte = withCapacity(initCap)
     append(mut &nodeExtFlags, byte(0))
     var attrs: []DomAttr = withCapacity(attrCap + 1)
     append(mut &attrs, DomAttr{nameId: ATTR_NONE, flags: u16(0), nextAttr: NONE_ATTR, val: emptySlice()})
     var texts: []StrSlice = withCapacity(textCap + 1)
     append(mut &texts, emptySlice())
-    return DomArena{
+    var a = DomArena{
         nodes: nodes,
         lastChild: lastChild,
         nodeExtFlags: nodeExtFlags,
@@ -415,8 +563,24 @@ pub fn newArenaWithCap(nodeCap: int, attrCap: int, textCap: int): DomArena {
         freeNodes: [],
         freeAttrHead: NONE_ATTR,
         freeTexts: [],
-        recycleScratch: []
+        recycleScratch: [],
+        fastHdr: ffi.alloc(DOM_FAST_HDR_BYTES),
+        fastParent: ffi.alloc(initCap * 4),
+        fastFirstChild: ffi.alloc(initCap * 4),
+        fastLastChild: ffi.alloc(initCap * 4),
+        fastNextSib: ffi.alloc(initCap * 4),
+        fastPrevSib: ffi.alloc(initCap * 4),
+        fastNodeType: ffi.alloc(initCap),
+        fastExtFlags: ffi.alloc(initCap),
+        fastTagId: ffi.alloc(initCap * 4),
+        fastCap: initCap,
+        fastDocId: NONE_NODE,
+        fastExpandoMask: u32(0),
+        detachedExposedRoots: [],
+        detachedExposedEst: 0
     }
+    a.syncFastHeader()
+    return a
 }
 
 // ---------------------------------------------------------------- ASCII helpers & static interning
@@ -1549,9 +1713,11 @@ pub fn (a: &DomArena) sliceRangeEqStrAsciiLower(sl: StrSlice, start: int, endIdx
 // ---------------------------------------------------------------- Node allocation
 
 pub fn (a: mut &DomArena) allocNode(tagOrKind: u16, flags: u16, textOrAttr: u32): u32 {
+    let nt = nodeTypeForKind(tagOrKind, false)
     if len(a.freeNodes) > 0 {
         let id = pop(mut &a.freeNodes)
-        a.nodes[int(id)] = DomNode{
+        let ii = int(id)
+        a.nodes[ii] = DomNode{
             parent: NONE_NODE,
             firstChild: NONE_NODE,
             nextSibling: NONE_NODE,
@@ -1564,11 +1730,20 @@ pub fn (a: mut &DomArena) allocNode(tagOrKind: u16, flags: u16, textOrAttr: u32)
             layoutBoxId: u32(0),
             bloom64: u64(0)
         }
-        a.lastChild[int(id)] = NONE_NODE
-        a.nodeExtFlags[int(id)] = byte(0)
+        a.lastChild[ii] = NONE_NODE
+        a.nodeExtFlags[ii] = byte(0)
+        cPokeI32Dom(a.fastParent.ptr(), ii, 0)
+        cPokeI32Dom(a.fastFirstChild.ptr(), ii, 0)
+        cPokeI32Dom(a.fastLastChild.ptr(), ii, 0)
+        cPokeI32Dom(a.fastNextSib.ptr(), ii, 0)
+        cPokeI32Dom(a.fastPrevSib.ptr(), ii, 0)
+        cPokeByteDom(a.fastNodeType.ptr(), ii, int(nt))
+        cPokeByteDom(a.fastExtFlags.ptr(), ii, 0)
+        cPokeI32Dom(a.fastTagId.ptr(), ii, int(tagOrKind))
         return id
     }
     let id = u32(len(a.nodes))
+    let ii = int(id)
     append(mut &a.nodes, DomNode{
         parent: NONE_NODE,
         firstChild: NONE_NODE,
@@ -1584,13 +1759,19 @@ pub fn (a: mut &DomArena) allocNode(tagOrKind: u16, flags: u16, textOrAttr: u32)
     })
     append(mut &a.lastChild, NONE_NODE)
     append(mut &a.nodeExtFlags, byte(0))
+    if ii >= a.fastCap { a.ensureFastCap(ii + 1) }
+    cPokeByteDom(a.fastNodeType.ptr(), ii, int(nt))
+    cPokeI32Dom(a.fastTagId.ptr(), ii, int(tagOrKind))
+    cPokeI32Dom(a.fastHdr.ptr(), 0, len(a.nodes))
     return id
 }
 
 pub fn (a: mut &DomArena) allocDocument(): u32 {
     let id = a.allocNode(KIND_DOCUMENT, FLAG_DIRTY_STYLE | FLAG_DIRTY_LAYOUT | FLAG_DIRTY_BLOOM, u32(0))
     append(mut &a.docRoots, id)
+    if a.fastDocId == NONE_NODE { a.fastDocId = id }
     if len(a.docRoots) > 1 { a.hasMultiDocs = true }
+    a.syncFastHeader()
     a.styleInvalidFull = true
     return id
 }
@@ -1599,7 +1780,9 @@ pub fn (a: mut &DomArena) allocDocument(): u32 {
 /// that is NOT part of the active page's rendered docRoots, so it never invalidates main-document CSS cascade.
 pub fn (a: mut &DomArena) allocInertDocument(): u32 {
     a.hasMultiDocs = true
-    return a.allocNode(KIND_DOCUMENT, FLAG_DIRTY_STYLE | FLAG_DIRTY_LAYOUT | FLAG_DIRTY_BLOOM, u32(0))
+    let id = a.allocNode(KIND_DOCUMENT, FLAG_DIRTY_STYLE | FLAG_DIRTY_LAYOUT | FLAG_DIRTY_BLOOM, u32(0))
+    a.syncFastHeader()
+    return id
 }
 
 pub fn (a: &DomArena) shadowRootCount(): int { return a.shadowRoots.size() }
@@ -1610,7 +1793,7 @@ pub fn (a: mut &DomArena) allocElement(tag: u16, extraFlags: u16): u32 {
     let id = a.allocNode(tag, FLAG_DIRTY_STYLE | FLAG_DIRTY_LAYOUT | FLAG_DIRTY_BLOOM | extraFlags, NONE_ATTR)
     if (extraFlags & FLAG_IS_CUSTOM) != u16(0) ||
        (tag >= TAG_CUSTOM && int(tag - TAG_CUSTOM) < len(a.customTags) && strings.contains(&a.customTags[int(tag - TAG_CUSTOM)], "-")) {
-        a.nodeExtFlags[int(id)] |= EXT_FLAG_IS_CUSTOM_ELEMENT
+        a.orExtFlag(id, EXT_FLAG_IS_CUSTOM_ELEMENT)
     }
     if tag == TAG_STYLE {
         append(mut &a.styleNodes, id)
@@ -1698,7 +1881,8 @@ pub fn (a: mut &DomArena) allocTreeScopeId(): u16 {
 
 pub fn (a: mut &DomArena) allocDocFragment(): u32 {
     let id = a.allocNode(KIND_DOC_FRAGMENT, u16(0), u32(0))
-    a.nodeExtFlags[int(id)] |= EXT_FLAG_IS_FRAG
+    a.orExtFlag(id, EXT_FLAG_IS_FRAG)
+    cPokeByteDom(a.fastNodeType.ptr(), int(id), 11)
     return id
 }
 
@@ -1754,23 +1938,31 @@ fn (a: mut &DomArena) setSubtreeScope(rootId: u32, scopeId: u16) {
 }
 
 fn (a: mut &DomArena) detachNode(childId: u32) {
-    let p = a.nodes[int(childId)].parent
+    let ci = int(childId)
+    let p = a.nodes[ci].parent
     if p == NONE_NODE { return }
-    let prev = a.nodes[int(childId)].prevSibling
-    let next = a.nodes[int(childId)].nextSibling
+    let prev = a.nodes[ci].prevSibling
+    let next = a.nodes[ci].nextSibling
     if prev != NONE_NODE {
         a.nodes[int(prev)].nextSibling = next
+        cPokeI32Dom(a.fastNextSib.ptr(), int(prev), int(next))
     } else {
         a.nodes[int(p)].firstChild = next
+        cPokeI32Dom(a.fastFirstChild.ptr(), int(p), int(next))
     }
     if next != NONE_NODE {
         a.nodes[int(next)].prevSibling = prev
+        cPokeI32Dom(a.fastPrevSib.ptr(), int(next), int(prev))
     } else {
         a.lastChild[int(p)] = prev
+        cPokeI32Dom(a.fastLastChild.ptr(), int(p), int(prev))
     }
-    a.nodes[int(childId)].parent = NONE_NODE
-    a.nodes[int(childId)].prevSibling = NONE_NODE
-    a.nodes[int(childId)].nextSibling = NONE_NODE
+    a.nodes[ci].parent = NONE_NODE
+    a.nodes[ci].prevSibling = NONE_NODE
+    a.nodes[ci].nextSibling = NONE_NODE
+    cPokeI32Dom(a.fastParent.ptr(), ci, 0)
+    cPokeI32Dom(a.fastPrevSib.ptr(), ci, 0)
+    cPokeI32Dom(a.fastNextSib.ptr(), ci, 0)
 }
 
 pub fn (a: &DomArena) isInclusiveAncestor(ancestorId: u32, nodeId: u32): bool {
@@ -1831,12 +2023,18 @@ pub fn (a: mut &DomArena) appendChild(parentId: u32, childId: u32) {
     a.nodes[int(childId)].parent = parentId
     a.nodes[int(childId)].prevSibling = last
     a.nodes[int(childId)].nextSibling = NONE_NODE
+    cPokeI32Dom(a.fastParent.ptr(), int(childId), int(parentId))
+    cPokeI32Dom(a.fastPrevSib.ptr(), int(childId), int(last))
+    cPokeI32Dom(a.fastNextSib.ptr(), int(childId), 0)
     if last != NONE_NODE {
         a.nodes[int(last)].nextSibling = childId
+        cPokeI32Dom(a.fastNextSib.ptr(), int(last), int(childId))
     } else {
         a.nodes[int(parentId)].firstChild = childId
+        cPokeI32Dom(a.fastFirstChild.ptr(), int(parentId), int(childId))
     }
     a.lastChild[int(parentId)] = childId
+    cPokeI32Dom(a.fastLastChild.ptr(), int(parentId), int(childId))
     let pScope = a.nodes[int(parentId)].treeScopeId
     if a.nodes[int(childId)].treeScopeId != pScope {
         a.setSubtreeScope(childId, pScope)
@@ -1871,12 +2069,18 @@ pub fn (a: mut &DomArena) appendChildParsed(parentId: u32, childId: u32) {
     a.nodes[int(childId)].parent = parentId
     a.nodes[int(childId)].prevSibling = last
     a.nodes[int(childId)].nextSibling = NONE_NODE
+    cPokeI32Dom(a.fastParent.ptr(), int(childId), int(parentId))
+    cPokeI32Dom(a.fastPrevSib.ptr(), int(childId), int(last))
+    cPokeI32Dom(a.fastNextSib.ptr(), int(childId), 0)
     if last != NONE_NODE {
         a.nodes[int(last)].nextSibling = childId
+        cPokeI32Dom(a.fastNextSib.ptr(), int(last), int(childId))
     } else {
         a.nodes[int(parentId)].firstChild = childId
+        cPokeI32Dom(a.fastFirstChild.ptr(), int(parentId), int(childId))
     }
     a.lastChild[int(parentId)] = childId
+    cPokeI32Dom(a.fastLastChild.ptr(), int(parentId), int(childId))
     let pScope = a.nodes[int(parentId)].treeScopeId
     a.nodes[int(childId)].treeScopeId = pScope
     let ck = a.nodes[int(childId)].tagOrKind
@@ -1924,10 +2128,16 @@ pub fn (a: mut &DomArena) insertBefore(parentId: u32, newChildId: u32, refChildI
     a.nodes[int(newChildId)].prevSibling = prev
     a.nodes[int(newChildId)].nextSibling = refChildId
     a.nodes[int(refChildId)].prevSibling = newChildId
+    cPokeI32Dom(a.fastParent.ptr(), int(newChildId), int(parentId))
+    cPokeI32Dom(a.fastPrevSib.ptr(), int(newChildId), int(prev))
+    cPokeI32Dom(a.fastNextSib.ptr(), int(newChildId), int(refChildId))
+    cPokeI32Dom(a.fastPrevSib.ptr(), int(refChildId), int(newChildId))
     if prev != NONE_NODE {
         a.nodes[int(prev)].nextSibling = newChildId
+        cPokeI32Dom(a.fastNextSib.ptr(), int(prev), int(newChildId))
     } else {
         a.nodes[int(parentId)].firstChild = newChildId
+        cPokeI32Dom(a.fastFirstChild.ptr(), int(parentId), int(newChildId))
     }
     let pScope = a.nodes[int(parentId)].treeScopeId
     if a.nodes[int(newChildId)].treeScopeId != pScope {
@@ -1950,11 +2160,11 @@ pub fn (a: mut &DomArena) insertBefore(parentId: u32, newChildId: u32, refChildI
     a.recordDirtySibAfter(newChildId)
 }
 
-fn (a: &DomArena) isNodeRecyclable(id: u32): bool {
+fn (a: &DomArena) isNodeSoftRecyclable(id: u32): bool {
     if id == NONE_NODE || int(id) >= len(a.nodes) { return false }
     if id == a.focusedNodeId { return false }
     let ext = a.nodeExtFlags[int(id)]
-    if (ext & (EXT_FLAG_JS_EXPOSED | EXT_FLAG_HAS_EXPANDO | EXT_FLAG_IS_CUSTOM_ELEMENT | EXT_FLAG_HAS_IS_ATTR | EXT_FLAG_IS_FRAG)) != byte(0) {
+    if (ext & (EXT_FLAG_HAS_EXPANDO | EXT_FLAG_IS_CUSTOM_ELEMENT | EXT_FLAG_HAS_IS_ATTR | EXT_FLAG_IS_FRAG)) != byte(0) {
         return false
     }
     let nd = a.nodes[int(id)]
@@ -1973,8 +2183,15 @@ fn (a: &DomArena) isNodeRecyclable(id: u32): bool {
     return true
 }
 
+fn (a: &DomArena) isNodeRecyclable(id: u32): bool {
+    if id == NONE_NODE || int(id) >= len(a.nodes) { return false }
+    if (a.getExtFlags(id) & EXT_FLAG_JS_EXPOSED) != byte(0) { return false }
+    return a.isNodeSoftRecyclable(id)
+}
+
 fn (a: mut &DomArena) recycleNodeSlot(id: u32) {
-    let nd = a.nodes[int(id)]
+    let ii = int(id)
+    let nd = a.nodes[ii]
     let k = nd.tagOrKind
     if k >= TAG_FIRST {
         var cur = nd.textOrAttr
@@ -1997,9 +2214,11 @@ fn (a: mut &DomArena) recycleNodeSlot(id: u32) {
         a.texts[int(nd.textOrAttr)] = emptySlice()
         append(mut &a.freeTexts, nd.textOrAttr)
     }
-    a.nodes[int(id)] = sentinelNode()
-    a.lastChild[int(id)] = NONE_NODE
-    a.nodeExtFlags[int(id)] = byte(0)
+    a.nodes[ii] = sentinelNode()
+    a.lastChild[ii] = NONE_NODE
+    a.nodeExtFlags[ii] = byte(0)
+    cPokeByteDom(a.fastNodeType.ptr(), ii, 0)
+    cPokeByteDom(a.fastExtFlags.ptr(), ii, 0)
     append(mut &a.freeNodes, id)
 }
 
@@ -2014,11 +2233,19 @@ pub fn (a: mut &DomArena) recycleInternalTempNode(id: u32) {
 
 /// Soundly recycles a detached top-level child subtree IF AND ONLY IF no node anywhere in the
 /// subtree has been exposed to JS (or has listeners, expandos, shadow roots, custom elements, etc.).
+/// If the ONLY blocker is EXT_FLAG_JS_EXPOSED, queues `rootId` for sound JS-liveness reclamation.
 fn (a: mut &DomArena) tryRecycleDetachedSubtree(rootId: u32) {
-    if !a.isNodeRecyclable(rootId) { return }
+    if !a.isNodeSoftRecyclable(rootId) { return }
+    var sawExposed = (a.getExtFlags(rootId) & EXT_FLAG_JS_EXPOSED) != byte(0)
     // Fast path for leaf nodes (e.g. text nodes, <input>, <button>, empty elements)
     if a.nodes[int(rootId)].firstChild == NONE_NODE {
-        a.recycleNodeSlot(rootId)
+        if !sawExposed {
+            a.recycleNodeSlot(rootId)
+        } else if (a.nodeExtFlags[int(rootId)] & EXT_FLAG_DETACHED_PENDING) == byte(0) {
+            a.nodeExtFlags[int(rootId)] |= EXT_FLAG_DETACHED_PENDING
+            append(mut &a.detachedExposedRoots, rootId)
+            a.detachedExposedEst += 1
+        }
         return
     }
     while len(a.recycleScratch) > 0 { let _p = pop(mut &a.recycleScratch) }
@@ -2029,19 +2256,155 @@ fn (a: mut &DomArena) tryRecycleDetachedSubtree(rootId: u32) {
         scanIdx += 1
         var ch = a.nodes[int(cur)].firstChild
         while ch != NONE_NODE {
-            if !a.isNodeRecyclable(ch) {
+            if !a.isNodeSoftRecyclable(ch) {
                 while len(a.recycleScratch) > 0 { let _p = pop(mut &a.recycleScratch) }
                 return
             }
+            if (a.getExtFlags(ch) & EXT_FLAG_JS_EXPOSED) != byte(0) { sawExposed = true }
             append(mut &a.recycleScratch, ch)
             ch = a.nodes[int(ch)].nextSibling
         }
+    }
+    if sawExposed {
+        let subSz = len(a.recycleScratch)
+        while len(a.recycleScratch) > 0 { let _p = pop(mut &a.recycleScratch) }
+        if (a.nodeExtFlags[int(rootId)] & EXT_FLAG_DETACHED_PENDING) == byte(0) {
+            a.nodeExtFlags[int(rootId)] |= EXT_FLAG_DETACHED_PENDING
+            append(mut &a.detachedExposedRoots, rootId)
+            a.detachedExposedEst += subSz
+        }
+        return
     }
     // Every node in rootId's subtree is 100% provably unreachable from JS: recycle all of them!
     while len(a.recycleScratch) > 0 {
         let nid = pop(mut &a.recycleScratch)
         a.recycleNodeSlot(nid)
     }
+}
+
+/// Soundly reclaims queued detached subtrees whose nodes have ZERO live JS references in `liveBits`.
+/// Retains still-referenced roots in `detachedExposedRoots` so they are reclaimed after the next JS GC!
+/// Caller guarantees `liveBits` has bit `nid` set for every `valDomNode(nid)` reachable from JS/WebEnv.
+pub fn (a: mut &DomArena) reclaimDeadDetached(liveBits: &[byte]): int {
+    let nRoots = len(a.detachedExposedRoots)
+    if nRoots == 0 {
+        a.detachedExposedEst = 0
+        return 0
+    }
+    let nNodes = len(a.nodes)
+    let bitBytes = len(liveBits)
+    var reclaimed = 0
+    var kept = 0
+    var keptEst = 0
+    for i in 0..nRoots {
+        let rootId = a.detachedExposedRoots[i]
+        if rootId == NONE_NODE || int(rootId) >= nNodes { continue }
+        if a.nodes[int(rootId)].parent != NONE_NODE || !a.isNodeSoftRecyclable(rootId) {
+            a.nodeExtFlags[int(rootId)] &= byte(255) ^ EXT_FLAG_DETACHED_PENDING
+            continue
+        }
+        let rb = int(rootId) >> 3
+        if rb < bitBytes && (liveBits[rb] & byte(1 << int(rootId & u32(7)))) != byte(0) {
+            a.detachedExposedRoots[kept] = rootId
+            kept += 1
+            keptEst += if a.nodes[int(rootId)].firstChild == NONE_NODE { 1 } else { 4 }
+            continue
+        }
+        if a.nodes[int(rootId)].firstChild == NONE_NODE {
+            a.nodeExtFlags[int(rootId)] &= byte(255) ^ EXT_FLAG_DETACHED_PENDING
+            a.recycleNodeSlot(rootId)
+            reclaimed += 1
+            continue
+        }
+        while len(a.recycleScratch) > 0 { let _p = pop(mut &a.recycleScratch) }
+        append(mut &a.recycleScratch, rootId)
+        var scanIdx = 0
+        var blockedPerm = false
+        var blockedLive = false
+        while scanIdx < len(a.recycleScratch) {
+            let cur = a.recycleScratch[scanIdx]
+            scanIdx += 1
+            var ch = a.nodes[int(cur)].firstChild
+            while ch != NONE_NODE {
+                if !a.isNodeSoftRecyclable(ch) {
+                    blockedPerm = true
+                    break
+                }
+                let cb = int(ch) >> 3
+                if cb < bitBytes && (liveBits[cb] & byte(1 << int(ch & u32(7)))) != byte(0) {
+                    blockedLive = true
+                    break
+                }
+                append(mut &a.recycleScratch, ch)
+                ch = a.nodes[int(ch)].nextSibling
+            }
+            if blockedPerm || blockedLive { break }
+        }
+        if !blockedPerm && !blockedLive {
+            a.nodeExtFlags[int(rootId)] &= byte(255) ^ EXT_FLAG_DETACHED_PENDING
+            while len(a.recycleScratch) > 0 {
+                let nid = pop(mut &a.recycleScratch)
+                a.recycleNodeSlot(nid)
+                reclaimed += 1
+            }
+        } else {
+            let subEst = len(a.recycleScratch)
+            while len(a.recycleScratch) > 0 { let _p = pop(mut &a.recycleScratch) }
+            if blockedPerm {
+                a.nodeExtFlags[int(rootId)] &= byte(255) ^ EXT_FLAG_DETACHED_PENDING
+            } else {
+                a.detachedExposedRoots[kept] = rootId
+                kept += 1
+                keptEst += subEst
+            }
+        }
+    }
+    while len(a.detachedExposedRoots) > kept { let _d = pop(mut &a.detachedExposedRoots) }
+    a.detachedExposedEst = keptEst
+    return reclaimed
+}
+
+/// Compacts `mutPool` when it exceeds 1 MiB and no MutationObservers hold StrSlice snapshots.
+pub fn (a: mut &DomArena) compactMutPoolIfLarge() {
+    if len(a.mutPool) <= 1048576 { return }
+    var newPool: []byte = withCapacity(65536)
+    let nNodes = len(a.nodes)
+    for ni in 1..nNodes {
+        let nd = a.nodes[ni]
+        let k = nd.tagOrKind
+        if k == KIND_NONE { continue }
+        if k >= TAG_FIRST {
+            var cur = nd.textOrAttr
+            while cur != NONE_ATTR {
+                let sl = a.attrs[int(cur)].val
+                if sl.bufId == u16(0) && sl.len > u32(0) {
+                    let srcOff = int(sl.off)
+                    let n = int(sl.len)
+                    if srcOff >= 0 && srcOff + n <= len(a.mutPool) {
+                        let dstOff = bytesGrow(mut &newPool, n)
+                        for j in 0..n { newPool[dstOff + j] = a.mutPool[srcOff + j] }
+                        a.attrs[int(cur)].val = StrSlice{bufId: u16(0), flags: sl.flags, off: u32(dstOff), len: sl.len}
+                    }
+                }
+                cur = a.attrs[int(cur)].nextAttr
+            }
+        } else if (k == KIND_TEXT || k == KIND_COMMENT || k == KIND_DOCTYPE) && nd.textOrAttr != NONE_TEXT {
+            let tid = int(nd.textOrAttr)
+            if tid > 0 && tid < len(a.texts) {
+                let sl = a.texts[tid]
+                if sl.bufId == u16(0) && sl.len > u32(0) {
+                    let srcOff = int(sl.off)
+                    let n = int(sl.len)
+                    if srcOff >= 0 && srcOff + n <= len(a.mutPool) {
+                        let dstOff = bytesGrow(mut &newPool, n)
+                        for j in 0..n { newPool[dstOff + j] = a.mutPool[srcOff + j] }
+                        a.texts[tid] = StrSlice{bufId: u16(0), flags: sl.flags, off: u32(dstOff), len: sl.len}
+                    }
+                }
+            }
+        }
+    }
+    a.mutPool = newPool
 }
 
 pub fn (a: mut &DomArena) clearChildrenRecycle(parentId: u32, preserveTemplateFrag: bool): bool {
@@ -2061,7 +2424,12 @@ pub fn (a: mut &DomArena) clearChildrenRecycle(parentId: u32, preserveTemplateFr
         if preserveTemplateFrag && pk == TAG_TEMPLATE && a.nodes[int(ch)].tagOrKind == KIND_DOC_FRAGMENT {
             a.nodes[int(ch)].prevSibling = keptLast
             a.nodes[int(ch)].nextSibling = NONE_NODE
-            if keptLast != NONE_NODE { a.nodes[int(keptLast)].nextSibling = ch } else { keptFirst = ch }
+            cPokeI32Dom(a.fastPrevSib.ptr(), int(ch), int(keptLast))
+            cPokeI32Dom(a.fastNextSib.ptr(), int(ch), 0)
+            if keptLast != NONE_NODE {
+                a.nodes[int(keptLast)].nextSibling = ch
+                cPokeI32Dom(a.fastNextSib.ptr(), int(keptLast), int(ch))
+            } else { keptFirst = ch }
             keptLast = ch
             ch = nxt
             continue
@@ -2074,11 +2442,16 @@ pub fn (a: mut &DomArena) clearChildrenRecycle(parentId: u32, preserveTemplateFr
         a.nodes[int(ch)].parent = NONE_NODE
         a.nodes[int(ch)].prevSibling = NONE_NODE
         a.nodes[int(ch)].nextSibling = NONE_NODE
+        cPokeI32Dom(a.fastParent.ptr(), int(ch), 0)
+        cPokeI32Dom(a.fastPrevSib.ptr(), int(ch), 0)
+        cPokeI32Dom(a.fastNextSib.ptr(), int(ch), 0)
         a.tryRecycleDetachedSubtree(ch)
         ch = nxt
     }
     a.nodes[int(parentId)].firstChild = keptFirst
+    cPokeI32Dom(a.fastFirstChild.ptr(), int(parentId), int(keptFirst))
     a.lastChild[int(parentId)] = keptLast
+    cPokeI32Dom(a.fastLastChild.ptr(), int(parentId), int(keptLast))
     if !removedAny { return false }
     a.markDirtyLayout(parentId)
     a.markDirtyStyleSubtreeUp(parentId, false)
@@ -2104,10 +2477,15 @@ pub fn (a: mut &DomArena) clearChildren(parentId: u32): bool {
         a.nodes[int(ch)].parent = NONE_NODE
         a.nodes[int(ch)].prevSibling = NONE_NODE
         a.nodes[int(ch)].nextSibling = NONE_NODE
+        cPokeI32Dom(a.fastParent.ptr(), int(ch), 0)
+        cPokeI32Dom(a.fastPrevSib.ptr(), int(ch), 0)
+        cPokeI32Dom(a.fastNextSib.ptr(), int(ch), 0)
         ch = nxt
     }
     a.nodes[int(parentId)].firstChild = NONE_NODE
+    cPokeI32Dom(a.fastFirstChild.ptr(), int(parentId), 0)
     a.lastChild[int(parentId)] = NONE_NODE
+    cPokeI32Dom(a.fastLastChild.ptr(), int(parentId), 0)
     a.markDirtyLayout(parentId)
     a.markDirtyStyleSubtreeUp(parentId, false)
     a.recordDirtyChildParent(parentId)
@@ -2655,6 +3033,7 @@ pub fn (a: mut &DomArena) attachShadow(hostId: u32, open: bool): u32 {
     let srFlags = if open { FLAG_SHADOW_OPEN | FLAG_DIRTY_STYLE | FLAG_DIRTY_LAYOUT } else { FLAG_DIRTY_STYLE | FLAG_DIRTY_LAYOUT }
     let srId = a.allocNode(KIND_SHADOW_ROOT, srFlags, u32(0))
     a.nodes[int(srId)].parent = hostId
+    cPokeI32Dom(a.fastParent.ptr(), int(srId), int(hostId))
     a.nodes[int(srId)].treeScopeId = scopeId
     a.nodes[int(hostId)].flags |= FLAG_HAS_SHADOW
     if open {

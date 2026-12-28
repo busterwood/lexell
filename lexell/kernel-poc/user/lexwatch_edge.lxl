@@ -1,0 +1,1087 @@
+// user/lexwatch_edge.lxl -- Phase 6 Thin OTLP / Prometheus Edge Shim, Declarative SLO Alerting
+// & Encrypted External Dead-Man's-Switch Cluster Heartbeat
+//
+// Features:
+//   - Local AF_UNIX socket OTLP/HTTP JSON ingest (metrics & spans) + local HTTP /metrics
+//     Prometheus text scraper -> converts directly into versioned LexWatch binary records.
+//   - Declarative SLO alert evaluator:
+//       1) New SymptomHash after deploy
+//       2) LatencySla tail-latency p99 breach
+//       3) Policy-deny spike
+//       4) VIP lease loss / flip
+//     dispatched as JSON POST webhooks.
+//   - Encrypted periodic cluster heartbeat (AES-256-GCM via crypto_sym) + isolated
+//     external DeadManWatcher that fires an alert when cluster heartbeats stop
+//     (avoiding shared-fate blindness on total cluster power/ingress failure).
+
+import "binary"
+import "crypto_hash" as ch
+import "crypto_sym" as sym
+import "json"
+import "net"
+import "os"
+import "strings"
+import "zstd"
+
+extern "c" fn cSocket(dom: i32, typ: i32, proto: i32): i32 as "socket"
+extern "c" fn cBind(fd: i32, addr: &[byte], alen: u32): i32 as "bind"
+extern "c" fn cListen(fd: i32, backlog: i32): i32 as "listen"
+extern "c" fn cAccept(fd: i32, addr: mut &[]byte, alen: mut &u32): i32 as "accept"
+extern "c" fn cConnect(fd: i32, addr: &[byte], alen: u32): i32 as "connect"
+extern "c" fn cRead(fd: i32, buf: mut &[byte], count: int): int as "read"
+extern "c" fn cWrite(fd: i32, buf: &[byte], count: int): int as "write"
+extern "c" fn cClose(fd: i32): i32 as "close"
+extern "c" fn cUnlink(path: &[byte]): i32 as "unlink"
+extern "c" fn cSetsockopt(fd: i32, level: i32, optname: i32, optval: &[byte], optlen: u32): i32 as "setsockopt"
+extern "c" fn cGetsockopt(fd: i32, level: i32, optname: i32, optval: mut &[byte], optlen: mut &u32): i32 as "getsockopt"
+
+const AF_UNIX: i32     = 1
+const SOCK_STREAM: i32 = 1
+const SOL_SOCKET: i32  = 1
+const SO_PEERCRED: i32 = 17
+const SO_RCVTIMEO: i32 = 20
+
+pub const TELEMETRY_VER: u16   = 1
+pub const REC_OTLP_METRIC: u16 = 128
+pub const REC_OTLP_SPAN: u16   = 129
+pub const REC_PROM_METRIC: u16 = 130
+
+pub const ALERT_NEW_CRASH_POST_DEPLOY: str = "NEW_SYMPTOM_HASH_POST_DEPLOY"
+pub const ALERT_LATENCY_SLA_BREACH: str    = "LATENCY_SLA_P99_BREACH"
+pub const ALERT_POLICY_DENY_SPIKE: str     = "POLICY_DENY_SPIKE"
+pub const ALERT_VIP_LEASE_LOSS: str        = "VIP_LEASE_LOSS"
+pub const ALERT_DEAD_MAN_SILENCE: str      = "DEAD_MAN_CLUSTER_HEARTBEAT_LOST"
+
+// Versioned 64-byte LexWatch binary record produced by the OTLP / Prometheus edge shim.
+pub type EdgeBinaryRecord = record {
+    pub tsNs: u64
+    pub serviceId: u32
+    pub recType: u16
+    pub schemaVer: u16
+    pub metricHash: u64
+    pub valueScaled: int   // value * 1000 (fixed-point milli-units) or durationNs for spans
+    pub statusCode: u32    // span status or sample kind
+    pub name: str
+    pub raw64: []byte      // exact 64-byte wire-compatible binary record
+}
+
+fn putU16LE(b: mut &[]byte, off: int, v: int) {
+    binary.setU16LE(mut &b, off, v)
+}
+
+fn putU32LE(b: mut &[]byte, off: int, v: u32) {
+    binary.setU32LE(mut &b, off, int(v))
+}
+
+fn putU64LE(b: mut &[]byte, off: int, v: u64) {
+    binary.setU32LE(mut &b, off, int(v & u64(0xffff_ffff)))
+    binary.setU32LE(mut &b, off + 4, int((v >> 32) & u64(0xffff_ffff)))
+}
+
+fn rU32(b: &[byte], off: int): u32 {
+    return u32(b[off]) | (u32(b[off + 1]) << 8) | (u32(b[off + 2]) << 16) | (u32(b[off + 3]) << 24)
+}
+
+fn rU64(b: &[byte], off: int): u64 {
+    return u64(rU32(b, off)) | (u64(rU32(b, off + 4)) << 32)
+}
+
+fn packEdgeRecord64(
+    tsNs: u64, svcId: u32, recType: u16, metricHash: u64, valU64: u64, statusCode: u32
+): []byte {
+    var b = array(64, byte(0))
+    // 32-byte TelemetryHdr-aligned prefix
+    putU64LE(mut &b, 0, tsNs)
+    putU32LE(mut &b, 8, svcId)
+    putU16LE(mut &b, 22, int(recType))
+    putU16LE(mut &b, 24, int(TELEMETRY_VER))
+    b[29] = byte(24) // payloadLen
+    // 32-byte payload: [metricHash:8][valU64:8][statusCode:4]
+    putU64LE(mut &b, 32, metricHash)
+    putU64LE(mut &b, 40, valU64)
+    putU32LE(mut &b, 48, statusCode)
+    return b
+}
+
+fn toMilliInt(f: float): int {
+    return int(f * 1000.0f)
+}
+
+fn signedToU64(v: int): u64 {
+    if v >= 0 { return u64(v) }
+    return u64(0) -% u64(-v)
+}
+
+// ---- 1A. OTLP JSON Metrics & Spans Ingest -> LexWatch Binary Records
+
+pub fn ingestOtlpJson(body: &str, defaultSvcId: u32, nowNs: u64): Result[[]EdgeBinaryRecord, str] {
+    let parsed = match json.parse(body) {
+        Ok(j) { j }
+        Err(e) { return Err("otlp json parse error: " + e.toStr()) }
+    }
+    var out: []EdgeBinaryRecord = []
+
+    // OTLP Metrics: resourceMetrics[].scopeMetrics[].metrics[]
+    for rm in &parsed.field("resourceMetrics").items() {
+        for sm in &rm.field("scopeMetrics").items() {
+            for m in &sm.field("metrics").items() {
+                let mName = m.field("name").asStr().unwrapOr("")
+                if len(mName) == 0 { continue }
+                let mHash = zstd.xxh64(&mName)
+                let gPts = m.field("gauge").field("dataPoints")
+                let sPts = m.field("sum").field("dataPoints")
+                let hPts = m.field("histogram").field("dataPoints")
+                let pts = if gPts.isArray() { gPts.items() }
+                          else if sPts.isArray() { sPts.items() }
+                          else { hPts.items() }
+                for dp in &pts {
+                    var valScaled = 0
+                    match dp.field("asDouble").asFloat() {
+                        Some(fv) { valScaled = toMilliInt(fv) }
+                        None {
+                            match dp.field("asInt").asInt() {
+                                Some(iv) { valScaled = iv * 1000 }
+                                None {
+                                    match dp.field("asInt").asStr() {
+                                        Some(sv) { valScaled = strings.parseIntOpt(&sv).unwrapOr(0) * 1000 }
+                                        None {
+                                            match dp.field("sum").asFloat() {
+                                                Some(hs) { valScaled = toMilliInt(hs) }
+                                                None {
+                                                    match dp.field("count").asInt() {
+                                                        Some(hc) { valScaled = hc * 1000 }
+                                                        None {
+                                                            match dp.field("count").asStr() {
+                                                                Some(hcs) { valScaled = strings.parseIntOpt(&hcs).unwrapOr(0) * 1000 }
+                                                                None {}
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let raw = packEdgeRecord64(nowNs, defaultSvcId, REC_OTLP_METRIC, mHash, signedToU64(valScaled), u32(0))
+                    append(mut &out, EdgeBinaryRecord{
+                        tsNs: nowNs, serviceId: defaultSvcId, recType: REC_OTLP_METRIC,
+                        schemaVer: TELEMETRY_VER, metricHash: mHash,
+                        valueScaled: valScaled, statusCode: u32(0),
+                        name: mName.clone(), raw64: raw
+                    })
+                }
+            }
+        }
+    }
+
+    // OTLP Traces: resourceSpans[].scopeSpans[].spans[]
+    for rs in &parsed.field("resourceSpans").items() {
+        for ss in &rs.field("scopeSpans").items() {
+            for sp in &ss.field("spans").items() {
+                let spName = sp.field("name").asStr().unwrapOr("")
+                if len(spName) == 0 { continue }
+                let sNs = strings.parseIntOpt(&sp.field("startTimeUnixNano").asStr().unwrapOr("0")).unwrapOr(0)
+                let eNs = strings.parseIntOpt(&sp.field("endTimeUnixNano").asStr().unwrapOr("0")).unwrapOr(0)
+                let durNs = if eNs > sNs { eNs - sNs } else { 0 }
+                let stCode = u32(sp.field("status").field("code").asInt().unwrapOr(0))
+                let mHash = zstd.xxh64(&spName)
+                let raw = packEdgeRecord64(nowNs, defaultSvcId, REC_OTLP_SPAN, mHash, u64(durNs), stCode)
+                append(mut &out, EdgeBinaryRecord{
+                    tsNs: nowNs, serviceId: defaultSvcId, recType: REC_OTLP_SPAN,
+                    schemaVer: TELEMETRY_VER, metricHash: mHash,
+                    valueScaled: durNs, statusCode: stCode,
+                    name: spName.clone(), raw64: raw
+                })
+            }
+        }
+    }
+
+    return Ok(out)
+}
+
+// ---- 1B. Local Prometheus /metrics Text Exposition Parser & HTTP Scraper
+
+// Parse Prometheus numeric values including decimals, scientific notation (1.5e+06, 2.5E-2), +Inf/-Inf/NaN.
+fn parseFloatMilli(tok: &str): Option[int] {
+    let s = strings.trim(tok)
+    if len(s) == 0 { return None }
+    if s == "NaN" || s == "nan" || s == "+Inf" || s == "Inf" || s == "-Inf" {
+        return None
+    }
+    var neg = false
+    var i = 0
+    if s[0] == byte('-') { neg = true; i = 1 }
+    else if s[0] == byte('+') { i = 1 }
+    var mantissa: float = 0.0f
+    var fracScale: float = 0.1f
+    var inFrac = false
+    var sawDigit = false
+    var expVal = 0
+    var expNeg = false
+    while i < len(s) {
+        let c = s[i]
+        if c >= byte('0') && c <= byte('9') {
+            sawDigit = true
+            let d = float(int(c) - int('0'))
+            if !inFrac {
+                mantissa = mantissa * 10.0f + d
+            } else {
+                mantissa = mantissa + d * fracScale
+                fracScale = fracScale * 0.1f
+            }
+        } else if c == byte('.') && !inFrac {
+            inFrac = true
+        } else if (c == byte('e') || c == byte('E')) && sawDigit {
+            i += 1
+            if i < len(s) && s[i] == byte('-') { expNeg = true; i += 1 }
+            else if i < len(s) && s[i] == byte('+') { i += 1 }
+            var sawExp = false
+            while i < len(s) && s[i] >= byte('0') && s[i] <= byte('9') {
+                sawExp = true
+                expVal = expVal * 10 + (int(s[i]) - int('0'))
+                i += 1
+            }
+            if !sawExp || i != len(s) { return None }
+            break
+        } else {
+            return None
+        }
+        i += 1
+    }
+    if !sawDigit { return None }
+    if expVal > 12 { expVal = 12 }
+    var v = mantissa * 1000.0f
+    for _ in 0..expVal {
+        v = if expNeg { v / 10.0f } else { v * 10.0f }
+    }
+    let res = int(v + 0.5f)
+    return Some(if neg { -res } else { res })
+}
+
+pub fn parsePrometheusText(body: &str, svcId: u32, nowNs: u64): []EdgeBinaryRecord {
+    var out: []EdgeBinaryRecord = []
+    let lines = strings.split(body, "\n")
+    for rawLine in &lines {
+        let line = strings.trim(rawLine)
+        if len(line) == 0 || line[0] == byte('#') { continue }
+        // Split metric+labels from value while respecting quoted label values (e.g. path="/orders/{id}")!
+        var braceDepth = 0
+        var inQuote = false
+        var escaped = false
+        var splitIdx = -1
+        for i in 0..len(line) {
+            let c = line[i]
+            if inQuote {
+                if escaped { escaped = false }
+                else if c == byte('\\') { escaped = true }
+                else if c == byte('"') { inQuote = false }
+                continue
+            }
+            if c == byte('"') { inQuote = true }
+            else if c == byte('{') { braceDepth += 1 }
+            else if c == byte('}') && braceDepth > 0 { braceDepth -= 1 }
+            else if (c == byte(' ') || c == byte('\t')) && braceDepth == 0 {
+                splitIdx = i
+                break
+            }
+        }
+        if splitIdx <= 0 { continue }
+        let metricKey = line[0..splitIdx].toStr()
+        let rest = strings.trim(&line[splitIdx..len(line)])
+        var valEnd = len(rest)
+        for i in 0..len(rest) {
+            if rest[i] == byte(' ') || rest[i] == byte('\t') { valEnd = i; break }
+        }
+        let valTok = rest[0..valEnd].toStr()
+        match parseFloatMilli(&valTok) {
+            Some(milli) {
+                let mHash = zstd.xxh64(&metricKey)
+                let raw = packEdgeRecord64(nowNs, svcId, REC_PROM_METRIC, mHash, signedToU64(milli), u32(0))
+                append(mut &out, EdgeBinaryRecord{
+                    tsNs: nowNs, serviceId: svcId, recType: REC_PROM_METRIC,
+                    schemaVer: TELEMETRY_VER, metricHash: mHash,
+                    valueScaled: milli, statusCode: u32(0),
+                    name: metricKey, raw64: raw
+                })
+            }
+            None {}
+        }
+    }
+    return out
+}
+
+fn isSafeHttpToken(s: &str): bool {
+    if len(s) == 0 { return false }
+    let sb = s.bytes()
+    for c in sb {
+        if c <= byte(0x20) || c >= byte(0x7f) { return false }
+    }
+    return true
+}
+
+// Strictly parse HTTP/1.x NNN status code from the first response line only.
+pub fn parseHttpStatusCode(resp: &str): int {
+    let eol = strings.indexOf(resp, "\n", 0)
+    let firstLine = if eol >= 0 { resp[0..eol].toStr() } else { resp.clone() }
+    if !strings.startsWith(&firstLine, "HTTP/1.") { return -1 }
+    let sp = strings.indexOf(&firstLine, " ", 0)
+    if sp < 0 || sp + 4 > len(firstLine) { return -1 }
+    let codeStr = firstLine[(sp + 1)..(sp + 4)].toStr()
+    return strings.parseIntOpt(&codeStr).unwrapOr(-1)
+}
+
+fn hexDigitVal(c: byte): int {
+    if c >= byte('0') && c <= byte('9') { return int(c) - int('0') }
+    if c >= byte('a') && c <= byte('f') { return 10 + int(c) - int('a') }
+    if c >= byte('A') && c <= byte('F') { return 10 + int(c) - int('A') }
+    return -1
+}
+
+fn decodeChunkedBody(raw: &str): str {
+    var out: []byte = []
+    let rb = raw.bytes()
+    var pos = 0
+    while pos < len(rb) {
+        var sz = 0
+        var sawHex = false
+        while pos < len(rb) && rb[pos] != byte('\r') && rb[pos] != byte('\n') && rb[pos] != byte(';') {
+            let hv = hexDigitVal(rb[pos])
+            if hv < 0 { break }
+            sawHex = true
+            sz = sz * 16 + hv
+            pos += 1
+        }
+        while pos < len(rb) && rb[pos] != byte('\n') { pos += 1 }
+        if pos < len(rb) && rb[pos] == byte('\n') { pos += 1 }
+        if !sawHex || sz == 0 { break }
+        if pos + sz > len(rb) { break }
+        for k in 0..sz { append(mut &out, rb[pos + k]) }
+        pos += sz
+        if pos < len(rb) && rb[pos] == byte('\r') { pos += 1 }
+        if pos < len(rb) && rb[pos] == byte('\n') { pos += 1 }
+    }
+    return strFromBytes(&out)
+}
+
+// Local HTTP GET /metrics scraper over loopback TCP (CRLF-safe, status-checked, chunked-aware).
+pub fn scrapeLocalPrometheus(hostPort: &str, path: &str, svcId: u32, nowNs: u64): Result[[]EdgeBinaryRecord, str] {
+    if !isSafeHttpToken(hostPort) || !isSafeHttpToken(path) {
+        return Err("invalid http target or path")
+    }
+    let c = match net.connectFor(hostPort, 1500) {
+        Ok(conn) { conn }
+        Err(e) { return Err("scrape connect failed: " + e.toStr()) }
+    }
+    let req = "GET " + path + " HTTP/1.1\r\nHost: " + hostPort + "\r\nConnection: close\r\n\r\n"
+    match c.writeStr(&req) {
+        Ok(_) {}
+        Err(e) { return Err("scrape write failed: " + e.toStr()) }
+    }
+    var resp: []byte = []
+    var buf = array(4096, byte(0))
+    while len(resp) < 1048576 {
+        match c.readFor(mut &buf, 2000) {
+            Ok(n) {
+                if n <= 0 { break }
+                for i in 0..n { append(mut &resp, buf[i]) }
+            }
+            Err(_) { break }
+        }
+    }
+    let full = strFromBytes(&resp)
+    let status = parseHttpStatusCode(&full)
+    if status < 200 || status >= 300 {
+        return Err("scrape non-2xx HTTP status: " + status.toStr())
+    }
+    let hdrEnd = strings.indexOf(&full, "\r\n\r\n", 0)
+    if hdrEnd < 0 { return Err("malformed HTTP response (missing header terminator)") }
+    let hdrs = full[0..hdrEnd].toStr()
+    var body = full[(hdrEnd + 4)..len(full)].toStr()
+    if strings.contains(&hdrs, "chunked") || strings.contains(&hdrs, "Chunked") {
+        body = decodeChunkedBody(&body)
+    }
+    return Ok(parsePrometheusText(&body, svcId, nowNs))
+}
+
+// ---- 1C. Local AF_UNIX Socket Transport Helper (OTLP Edge Socket)
+
+fn makeSockaddrUn(path: &str): []byte {
+    // Linux struct sockaddr_un: [sun_family:2 = AF_UNIX(1)][sun_path:108]
+    var sa = array(110, byte(0))
+    sa[0] = byte(1); sa[1] = byte(0)
+    let pb = path.bytes()
+    let lim = if len(pb) > 107 { 107 } else { len(pb) }
+    for i in 0..lim { sa[2 + i] = pb[i] }
+    return sa
+}
+
+pub fn bindUnixSocket(path: &str): Result[i32, str] {
+    var pathZ = array(len(path) + 1, byte(0))
+    let pb = path.bytes()
+    for i in 0..len(pb) { pathZ[i] = pb[i] }
+    let _u = cUnlink(&pathZ)
+    let fd = cSocket(AF_UNIX, SOCK_STREAM, i32(0))
+    if fd < i32(0) { return Err("socket(AF_UNIX) failed") }
+    let sa = makeSockaddrUn(path)
+    if cBind(fd, &sa, u32(len(sa))) != i32(0) {
+        let _c = cClose(fd)
+        return Err("bind(AF_UNIX) failed")
+    }
+    if cListen(fd, i32(8)) != i32(0) {
+        let _c = cClose(fd)
+        return Err("listen(AF_UNIX) failed")
+    }
+    return Ok(fd)
+}
+
+// Non-blocking AF_UNIX listener (SOCK_NONBLOCK = 0x800 on Linux) safe inside cooperative task.scope!
+pub fn bindUnixSocketNonBlock(path: &str): Result[i32, str] {
+    var pathZ = array(len(path) + 1, byte(0))
+    let pb = path.bytes()
+    for i in 0..len(pb) { pathZ[i] = pb[i] }
+    let _u = cUnlink(&pathZ)
+    let fd = cSocket(AF_UNIX, i32(1 | 2048), i32(0))
+    if fd < i32(0) { return Err("socket(AF_UNIX, SOCK_NONBLOCK) failed") }
+    let sa = makeSockaddrUn(path)
+    if cBind(fd, &sa, u32(len(sa))) != i32(0) {
+        let _c = cClose(fd)
+        return Err("bind(AF_UNIX) failed")
+    }
+    if cListen(fd, i32(8)) != i32(0) {
+        let _c = cClose(fd)
+        return Err("listen(AF_UNIX) failed")
+    }
+    return Ok(fd)
+}
+
+pub fn sendUnixPayload(path: &str, data: &[byte]): Result[Unit, str] {
+    let fd = cSocket(AF_UNIX, SOCK_STREAM, i32(0))
+    if fd < i32(0) { return Err("connect socket(AF_UNIX) failed") }
+    let sa = makeSockaddrUn(path)
+    if cConnect(fd, &sa, u32(len(sa))) != i32(0) {
+        let _c = cClose(fd)
+        return Err("connect(AF_UNIX) failed")
+    }
+    // Loop until full payload is written (handles short writes).
+    var sent = 0
+    while sent < len(data) {
+        let nw = cWrite(fd, &data[sent..len(data)], len(data) - sent)
+        if nw <= 0 {
+            let _c = cClose(fd)
+            return Err("write(AF_UNIX) short write failed")
+        }
+        sent += nw
+    }
+    let _c = cClose(fd)
+    return Ok(Unit{})
+}
+
+pub type UnixPeerPayload = record {
+    pub payload: str
+    pub peerPid: i32
+    pub peerUid: i32
+    pub peerGid: i32
+}
+
+// Accept one AF_UNIX client with a strict 1s SO_RCVTIMEO (preventing slow-client stalls, C6)
+// and extract kernel-authenticated SO_PEERCRED UID for strict per-tenant OTLP routing (C3).
+pub fn acceptAndReadUnixWithUid(listenFd: i32): Result[UnixPeerPayload, str] {
+    var peerSa = array(110, byte(0))
+    var peerLen: u32 = u32(len(peerSa))
+    let cfd = cAccept(listenFd, mut &peerSa, mut &peerLen)
+    if cfd < i32(0) { return Err("accept(AF_UNIX) failed") }
+    // struct timeval { int64_t tv_sec = 1; int64_t tv_usec = 0; }
+    var tv = array(16, byte(0))
+    tv[0] = byte(1)
+    let _st = cSetsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, u32(16))
+    // struct ucred { pid_t pid; uid_t uid; gid_t gid; } (12 bytes)
+    var cred = array(12, byte(0))
+    var credLen: u32 = u32(12)
+    var pPid: i32 = i32(-1)
+    var pUid: i32 = i32(-1)
+    var pGid: i32 = i32(-1)
+    if cGetsockopt(cfd, SOL_SOCKET, SO_PEERCRED, mut &cred, mut &credLen) == i32(0) && credLen >= u32(12) {
+        pPid = i32(rU32(&cred, 0))
+        pUid = i32(rU32(&cred, 4))
+        pGid = i32(rU32(&cred, 8))
+    }
+    var out: []byte = []
+    var buf = array(4096, byte(0))
+    while len(out) < 262144 {
+        let nr = cRead(cfd, mut &buf, len(buf))
+        if nr <= 0 { break }
+        for i in 0..nr { append(mut &out, buf[i]) }
+    }
+    let _c = cClose(cfd)
+    var full = strFromBytes(&out)
+    // Support both raw OTLP JSON and OTLP/HTTP-over-Unix ("POST /v1/... HTTP/1.1\r\n...\r\n\r\n{...}").
+    if strings.startsWith(&full, "POST ") || strings.startsWith(&full, "PUT ") {
+        let sep = strings.indexOf(&full, "\r\n\r\n", 0)
+        if sep >= 0 { full = full[(sep + 4)..len(full)].toStr() }
+    }
+    return Ok(UnixPeerPayload{payload: full, peerPid: pPid, peerUid: pUid, peerGid: pGid})
+}
+
+pub fn acceptAndReadUnix(listenFd: i32): Result[str, str] {
+    match acceptAndReadUnixWithUid(listenFd) {
+        Ok(p) { return Ok(p.payload) }
+        Err(e) { return Err(e) }
+    }
+}
+
+// ---- 2. Declarative SLO Alert Evaluator & Outbound Webhook Dispatcher
+
+pub type SloAlertRule = record {
+    pub service: str
+    pub maxLatencySlaP99Us: u64
+    pub maxPolicyDeniesPerWindow: u64
+    pub alertOnNewPostDeployCrash: bool
+    pub alertOnVipLeaseLoss: bool
+    pub cooldownNs: u64         // per-(service, alertType) suppression cooldown (0 = no cooldown)
+}
+
+pub type FiredAlert = record {
+    pub alertType: str
+    pub severity: str
+    pub service: str
+    pub detail: str
+    pub tsNs: u64
+}
+
+pub type SloEvaluator = record {
+    pub rules: FastMap[str, SloAlertRule]
+    pub knownSymptomHashes: FastMap[str, bool] // keyed by "<service>:<symptomHash>" (isolated per service!)
+    pub lastDeployNs: FastMap[str, u64]
+    pub lastFiredNs: FastMap[str, u64]         // keyed by "<service>:<alertType>"
+    pub fired: []FiredAlert
+}
+
+pub fn newSloEvaluator(): SloEvaluator {
+    return SloEvaluator{
+        rules: newFastMap(),
+        knownSymptomHashes: newFastMap(),
+        lastDeployNs: newFastMap(),
+        lastFiredNs: newFastMap(),
+        fired: []
+    }
+}
+
+pub fn (ev: mut &SloEvaluator) addRule(rule: SloAlertRule) {
+    ev.rules.put(rule.service.clone(), rule)
+}
+
+pub fn (ev: mut &SloEvaluator) recordBaselineCrashForService(service: &str, symptomHash: u64) {
+    ev.knownSymptomHashes.put(service.clone() + ":" + symptomHash.toStr(), true)
+}
+
+pub fn (ev: mut &SloEvaluator) recordDeploy(service: &str, deployTsNs: u64) {
+    ev.lastDeployNs.put(service.clone(), deployTsNs)
+}
+
+fn (ev: mut &SloEvaluator) checkAndArmCooldown(service: &str, alertType: &str, cooldownNs: u64, nowNs: u64): bool {
+    let k = service.clone() + ":" + alertType
+    if cooldownNs > u64(0) {
+        match ev.lastFiredNs.get(&k) {
+            Some(prev) {
+                if nowNs >= prev && (nowNs - prev) < cooldownNs { return false }
+            }
+            None {}
+        }
+    }
+    ev.lastFiredNs.put(k, nowNs)
+    return true
+}
+
+// Trigger 1: New SymptomHash observed after deploy (scoped per service so shared binaries don't mask crashes!).
+pub fn (ev: mut &SloEvaluator) evalCrash(service: &str, symptomHash: u64, nowNs: u64): Option[FiredAlert] {
+    let key = service.clone() + ":" + symptomHash.toStr()
+    let seen = ev.knownSymptomHashes.getOr(&key, false)
+    ev.knownSymptomHashes.put(key, true)
+    if seen { return None }
+    let deployTs = ev.lastDeployNs.getOr(service, u64(0))
+    if deployTs == u64(0) || nowNs < deployTs { return None }
+    match ev.rules.get(service) {
+        Some(r) {
+            if !r.alertOnNewPostDeployCrash { return None }
+            let a = FiredAlert{
+                alertType: ALERT_NEW_CRASH_POST_DEPLOY,
+                severity: "critical",
+                service: service.clone(),
+                detail: "new symptomHash=" + symptomHash.toStr() + " after deploy@" + deployTs.toStr(),
+                tsNs: nowNs
+            }
+            append(mut &ev.fired, a.clone())
+            return Some(a)
+        }
+        None { return None }
+    }
+}
+
+// Trigger 2: LatencySla tail-latency p99 breach (with cooldown).
+pub fn (ev: mut &SloEvaluator) evalLatencySla(service: &str, qosClass: byte, p99Us: u64, nowNs: u64): Option[FiredAlert] {
+    if qosClass != byte(1) { return None } // QOS_LATENCY_SLA == 1
+    let rOpt = ev.rules.get(service)
+    if rOpt.isNone() { return None }
+    let r = rOpt.unwrap()
+    if r.maxLatencySlaP99Us > u64(0) && p99Us > r.maxLatencySlaP99Us {
+        if !ev.checkAndArmCooldown(service, &ALERT_LATENCY_SLA_BREACH, r.cooldownNs, nowNs) { return None }
+        let a = FiredAlert{
+            alertType: ALERT_LATENCY_SLA_BREACH,
+            severity: "critical",
+            service: service.clone(),
+            detail: "p99=" + p99Us.toStr() + "us exceeded SLA=" + r.maxLatencySlaP99Us.toStr() + "us",
+            tsNs: nowNs
+        }
+        append(mut &ev.fired, a.clone())
+        return Some(a)
+    }
+    return None
+}
+
+// Trigger 3: Policy-deny spike (with cooldown).
+pub fn (ev: mut &SloEvaluator) evalPolicyDenies(service: &str, deniesInWindow: u64, nowNs: u64): Option[FiredAlert] {
+    let rOpt = ev.rules.get(service)
+    if rOpt.isNone() { return None }
+    let r = rOpt.unwrap()
+    if r.maxPolicyDeniesPerWindow > u64(0) && deniesInWindow >= r.maxPolicyDeniesPerWindow {
+        if !ev.checkAndArmCooldown(service, &ALERT_POLICY_DENY_SPIKE, r.cooldownNs, nowNs) { return None }
+        let a = FiredAlert{
+            alertType: ALERT_POLICY_DENY_SPIKE,
+            severity: "high",
+            service: service.clone(),
+            detail: "policy_denies=" + deniesInWindow.toStr() + " >= threshold=" + r.maxPolicyDeniesPerWindow.toStr(),
+            tsNs: nowNs
+        }
+        append(mut &ev.fired, a.clone())
+        return Some(a)
+    }
+    return None
+}
+
+// Trigger 4: VIP lease loss / unexpected flip (with cooldown).
+pub fn (ev: mut &SloEvaluator) evalVipLeaseLoss(service: &str, epoch: u32, reason: &str, nowNs: u64): Option[FiredAlert] {
+    let rOpt = ev.rules.get(service)
+    if rOpt.isNone() { return None }
+    let r = rOpt.unwrap()
+    if !r.alertOnVipLeaseLoss { return None }
+    if !ev.checkAndArmCooldown(service, &ALERT_VIP_LEASE_LOSS, r.cooldownNs, nowNs) { return None }
+    let a = FiredAlert{
+        alertType: ALERT_VIP_LEASE_LOSS,
+        severity: "critical",
+        service: service.clone(),
+        detail: "vip lease loss epoch=" + epoch.toStr() + " reason=" + reason,
+        tsNs: nowNs
+    }
+    append(mut &ev.fired, a.clone())
+    return Some(a)
+}
+
+fn jsonEsc(s: &str): str {
+    let hex = "0123456789abcdef"
+    var out = ""
+    for i in 0..len(s) {
+        let c = s[i]
+        if c == byte('"') { out += "\\\"" }
+        else if c == byte('\\') { out += "\\\\" }
+        else if c == byte('\n') { out += "\\n" }
+        else if c == byte('\r') { out += "\\r" }
+        else if c == byte('\t') { out += "\\t" }
+        else if c < byte(0x20) {
+            out += "\\u00"
+            out.addByte(hex[int(c) / 16])
+            out.addByte(hex[int(c) % 16])
+        } else { out.addByte(c) }
+    }
+    return out
+}
+
+pub fn formatAlertWebhookJson(a: &FiredAlert): str {
+    return "{\"alertType\":\"" + jsonEsc(&a.alertType) +
+           "\",\"severity\":\"" + jsonEsc(&a.severity) +
+           "\",\"service\":\"" + jsonEsc(&a.service) +
+           "\",\"detail\":\"" + jsonEsc(&a.detail) +
+           "\",\"tsNs\":" + a.tsNs.toStr() + "}\n"
+}
+
+pub fn dispatchAlertWebhook(hostPort: &str, path: &str, a: &FiredAlert): Result[int, str] {
+    if !isSafeHttpToken(hostPort) || !isSafeHttpToken(path) {
+        return Err("invalid webhook hostPort or path")
+    }
+    let c = match net.connect(hostPort) {
+        Ok(conn) { conn }
+        Err(e) { return Err("webhook connect failed: " + e.toStr()) }
+    }
+    let body = formatAlertWebhookJson(a)
+    let req = "POST " + path + " HTTP/1.1\r\nHost: " + hostPort +
+              "\r\nContent-Type: application/json\r\nContent-Length: " + len(body).toStr() +
+              "\r\nConnection: close\r\n\r\n" + body
+    match c.writeStr(&req) {
+        Ok(_) {}
+        Err(e) { return Err("webhook write failed: " + e.toStr()) }
+    }
+    var buf = array(512, byte(0))
+    var n = 0
+    match c.read(mut &buf) { Ok(k) { n = k } Err(_) {} }
+    if n < 12 { return Err("webhook empty HTTP response") }
+    let head = strFromBytes(&buf[0..n])
+    let code = parseHttpStatusCode(&head)
+    if code < 0 { return Err("webhook invalid HTTP status line") }
+    return Ok(code)
+}
+
+// ---- 3. Encrypted Periodic Cluster Heartbeat & External Dead-Man's-Switch Watcher
+
+const HB_AAD_PREFIX: str = "lexwatch-dms-v1:"
+const HB_VERSION: u32    = 1
+
+pub type ClusterHeartbeat = value record {
+    pub clusterId: u64
+    pub bootEpoch: u64          // monotonic/random collector boot generation (allows safe restart!)
+    pub seq: u64
+    pub emittedNs: u64
+    pub healthyNodes: u32
+    pub activeServices: u32
+    pub firingAlerts: u32
+}
+
+fn buildHeartbeatAad(clusterId: u64): []byte {
+    let s = HB_AAD_PREFIX + clusterId.toStr()
+    let sb = s.bytes()
+    var out = array(len(sb), byte(0))
+    for i in 0..len(sb) { out[i] = sb[i] }
+    return out
+}
+
+// Build AES-256-GCM encrypted heartbeat packet with a fresh 96-bit CSPRNG nonce per packet
+// (eliminates GCM nonce reuse across restarts/failovers/split-brain!).
+// Packet layout: [nonce:12][ciphertext:48 + gcmTag:16] = 76 bytes.
+pub fn sealEncryptedHeartbeat(key32: &[byte], hb: ClusterHeartbeat): Result[[]byte, str] {
+    var pt = array(48, byte(0))
+    pt[0] = byte('L'); pt[1] = byte('W'); pt[2] = byte('H'); pt[3] = byte('B')
+    putU32LE(mut &pt, 4, HB_VERSION)
+    putU64LE(mut &pt, 8, hb.clusterId)
+    putU64LE(mut &pt, 16, hb.bootEpoch)
+    putU64LE(mut &pt, 24, hb.seq)
+    putU64LE(mut &pt, 32, hb.emittedNs)
+    putU32LE(mut &pt, 40, hb.healthyNodes)
+    putU32LE(mut &pt, 44, (hb.activeServices & u32(0xffff)) | ((hb.firingAlerts & u32(0xffff)) << 16))
+
+    let nonce = match ch.randomBytes(12) {
+        Ok(r) { r }
+        Err(e) { return Err("csprng nonce failed: " + e.toStr()) }
+    }
+    let aad = buildHeartbeatAad(hb.clusterId)
+    let sealed = try sym.aesGcmSeal(key32, &nonce, &aad, &pt)
+    var pkt = array(12 + len(sealed), byte(0))
+    for i in 0..12 { pkt[i] = nonce[i] }
+    for i in 0..len(sealed) { pkt[12 + i] = sealed[i] }
+    return Ok(pkt)
+}
+
+pub fn openEncryptedHeartbeat(key32: &[byte], expectedClusterId: u64, pkt: &[byte]): Result[ClusterHeartbeat, str] {
+    if len(pkt) != 12 + 48 + 16 { return Err("heartbeat packet invalid length") }
+    let nonce = &pkt[0..12]
+    let sealed = &pkt[12..len(pkt)]
+    let aad = buildHeartbeatAad(expectedClusterId)
+    let pt = try sym.aesGcmOpen(key32, nonce, &aad, sealed)
+    if len(pt) != 48 || pt[0] != byte('L') || pt[1] != byte('W') || pt[2] != byte('H') || pt[3] != byte('B') {
+        return Err("heartbeat bad magic")
+    }
+    if rU32(&pt, 4) != HB_VERSION { return Err("heartbeat unsupported version") }
+    let packed = rU32(&pt, 44)
+    return Ok(ClusterHeartbeat{
+        clusterId: rU64(&pt, 8),
+        bootEpoch: rU64(&pt, 16),
+        seq: rU64(&pt, 24),
+        emittedNs: rU64(&pt, 32),
+        healthyNodes: rU32(&pt, 40),
+        activeServices: packed & u32(0xffff),
+        firingAlerts: (packed >> 16) & u32(0xffff)
+    })
+}
+
+pub type DeadManWatcher = record {
+    pub expectedClusterId: u64
+    pub key32: []byte
+    pub maxSilenceNs: u64
+    pub maxClockSkewNs: u64
+    pub lastBootEpoch: u64
+    pub lastSeq: u64
+    pub lastValidRxNs: u64
+    pub alarmActive: bool
+    pub validCount: u64
+    pub rejectedCount: u64
+}
+
+pub fn newDeadManWatcher(clusterId: u64, key32: &[byte], maxSilenceNs: u64, startNs: u64): DeadManWatcher {
+    var k = array(len(key32), byte(0))
+    for i in 0..len(key32) { k[i] = key32[i] }
+    return DeadManWatcher{
+        expectedClusterId: clusterId,
+        key32: k,
+        maxSilenceNs: maxSilenceNs,
+        maxClockSkewNs: u64(15_000_000_000), // reject heartbeats older/newer than 15s (drip-feed protection)
+        lastBootEpoch: u64(0),
+        lastSeq: u64(0),
+        lastValidRxNs: startNs,
+        alarmActive: false,
+        validCount: u64(0),
+        rejectedCount: u64(0)
+    }
+}
+
+pub fn (w: mut &DeadManWatcher) receivePacket(pkt: &[byte], rxNowNs: u64): bool {
+    match openEncryptedHeartbeat(&w.key32, w.expectedClusterId, pkt) {
+        Ok(hb) {
+            if hb.clusterId != w.expectedClusterId {
+                w.rejectedCount = w.rejectedCount +% u64(1)
+                return false
+            }
+            // Enforce monotonic (bootEpoch, seq): new bootEpoch allows safe collector restart with seq=1.
+            let freshOrder = (hb.bootEpoch > w.lastBootEpoch) ||
+                             (hb.bootEpoch == w.lastBootEpoch && hb.seq > w.lastSeq)
+            if !freshOrder {
+                w.rejectedCount = w.rejectedCount +% u64(1)
+                return false
+            }
+            // Enforce emittedNs freshness window against delayed drip-feed replay attacks.
+            let diff = if rxNowNs >= hb.emittedNs { rxNowNs - hb.emittedNs } else { hb.emittedNs - rxNowNs }
+            if diff > w.maxClockSkewNs {
+                w.rejectedCount = w.rejectedCount +% u64(1)
+                return false
+            }
+            w.lastBootEpoch = hb.bootEpoch
+            w.lastSeq = hb.seq
+            w.lastValidRxNs = rxNowNs
+            w.alarmActive = false
+            w.validCount = w.validCount +% u64(1)
+            return true
+        }
+        Err(_) {
+            w.rejectedCount = w.rejectedCount +% u64(1)
+            return false
+        }
+    }
+}
+
+// Evaluate dead-man's-switch liveness on injectable virtual clock.
+// Fires once when silence exceeds maxSilenceNs (even on total cluster power/ingress loss!).
+pub fn (w: mut &DeadManWatcher) checkDeadMan(nowNs: u64): Option[FiredAlert] {
+    if nowNs >= w.lastValidRxNs && (nowNs - w.lastValidRxNs) > w.maxSilenceNs {
+        if !w.alarmActive {
+            w.alarmActive = true
+            let silenceMs = (nowNs - w.lastValidRxNs) / u64(1_000_000)
+            return Some(FiredAlert{
+                alertType: ALERT_DEAD_MAN_SILENCE,
+                severity: "critical",
+                service: "cluster-" + w.expectedClusterId.toStr(),
+                detail: "no authenticated heartbeat for " + silenceMs.toStr() + "ms (lastSeq=" + w.lastSeq.toStr() + ")",
+                tsNs: nowNs
+            })
+        }
+    }
+    return None
+}
+
+// ---- Deterministic Local Self-Test
+
+fn runSelfTest(promAddr: &str, webhookAddr: &str, unixSockPath: &str): int {
+    // 1. Real AF_UNIX local socket OTLP/HTTP JSON ingest (strips HTTP headers + metrics/histogram/spans).
+    let lfdR = bindUnixSocket(unixSockPath)
+    if lfdR.isErr() { eprintln("edge selftest: " + lfdR.unwrapErr()); return 1 }
+    let lfd = lfdR.unwrap()
+
+    let otlpJson = "{\"resourceMetrics\":[{\"scopeMetrics\":[{\"metrics\":[" +
+        "{\"name\":\"cache_hit_ratio\",\"gauge\":{\"dataPoints\":[{\"asDouble\":0.945}]}}," +
+        "{\"name\":\"orders_processed_total\",\"sum\":{\"dataPoints\":[{\"asInt\":\"412\"}]}}," +
+        "{\"name\":\"rpc_latency_ms\",\"histogram\":{\"dataPoints\":[{\"sum\":18.5,\"count\":\"4\"}]}}" +
+        "]}]}],\"resourceSpans\":[{\"scopeSpans\":[{\"spans\":[" +
+        "{\"name\":\"POST /checkout\",\"startTimeUnixNano\":\"1000000000\",\"endTimeUnixNano\":\"1004250000\",\"status\":{\"code\":1}}" +
+        "]}]}]}"
+    let otlpHttp = "POST /v1/metrics HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\r\n" + otlpJson
+    let sndR = sendUnixPayload(unixSockPath, otlpHttp.bytes())
+    if sndR.isErr() { let _c = cClose(lfd); eprintln("edge selftest: " + sndR.unwrapErr()); return 2 }
+    let rxR = acceptAndReadUnix(lfd)
+    let _cl = cClose(lfd)
+    if rxR.isErr() { eprintln("edge selftest: " + rxR.unwrapErr()); return 3 }
+
+    let otlpRecsR = ingestOtlpJson(&rxR.unwrap(), u32(10), u64(5_000_000_000))
+    if otlpRecsR.isErr() { eprintln("edge selftest: " + otlpRecsR.unwrapErr()); return 4 }
+    let otlpRecs = otlpRecsR.unwrap()
+    if len(otlpRecs) != 4 {
+        eprintln("edge selftest: expected 4 OTLP records, got " + len(otlpRecs).toStr())
+        return 5
+    }
+    if otlpRecs[0].valueScaled != 945 || otlpRecs[1].valueScaled != 412000 ||
+       otlpRecs[2].valueScaled != 18500 || otlpRecs[3].valueScaled != 4250000 {
+        eprintln("edge selftest: OTLP values mismatch")
+        return 6
+    }
+
+    // 2. Real local HTTP /metrics Prometheus text scrape (with scientific notation, quoted '{id}' label & +Inf).
+    let promRecsR = scrapeLocalPrometheus(promAddr, "/metrics", u32(20), u64(5_000_001_000))
+    if promRecsR.isErr() { eprintln("edge selftest: " + promRecsR.unwrapErr()); return 7 }
+    let promRecs = promRecsR.unwrap()
+    if len(promRecs) != 4 {
+        eprintln("edge selftest: expected 4 Prometheus records, got " + len(promRecs).toStr())
+        return 8
+    }
+    // Verify CRLF injection is rejected on both scrape and webhook.
+    if scrapeLocalPrometheus(promAddr, "/metrics\r\nX-Injected: 1", u32(20), u64(5_000_001_000)).isOk() {
+        eprintln("edge selftest: CRLF injection not rejected in scrapeLocalPrometheus")
+        return 81
+    }
+    // Verify 404 scrape error is rejected (not silently parsed).
+    if scrapeLocalPrometheus(promAddr, "/missing", u32(20), u64(5_000_001_000)).isOk() {
+        eprintln("edge selftest: 404 status not rejected in scrapeLocalPrometheus")
+        return 82
+    }
+
+    // 3. Declarative SLO alert evaluation (all 4 triggers + per-service crash isolation + cooldown)!
+    var ev = newSloEvaluator()
+    ev.addRule(SloAlertRule{
+        service: "checkout",
+        maxLatencySlaP99Us: u64(5000),
+        maxPolicyDeniesPerWindow: u64(5),
+        alertOnNewPostDeployCrash: true,
+        alertOnVipLeaseLoss: true,
+        cooldownNs: u64(60_000_000_000)
+    })
+    ev.addRule(SloAlertRule{
+        service: "billing",
+        maxLatencySlaP99Us: u64(5000),
+        maxPolicyDeniesPerWindow: u64(5),
+        alertOnNewPostDeployCrash: true,
+        alertOnVipLeaseLoss: true,
+        cooldownNs: u64(60_000_000_000)
+    })
+    // Known pre-deploy crash in checkout must NOT suppress a brand-new post-deploy crash with same hash in billing!
+    ev.recordBaselineCrashForService("checkout", u64(0x1111_2222))
+    ev.recordDeploy("checkout", u64(10_000_000_000))
+    ev.recordDeploy("billing", u64(10_000_000_000))
+    if ev.evalCrash("checkout", u64(0x1111_2222), u64(10_500_000_000)).isSome() {
+        eprintln("edge selftest: baseline crash falsely fired post-deploy alert")
+        return 9
+    }
+    if ev.evalCrash("billing", u64(0x1111_2222), u64(10_500_000_000)).isNone() {
+        eprintln("edge selftest: cross-service SymptomHash isolation broken!")
+        return 91
+    }
+    // New SymptomHash after deploy -> MUST fire!
+    let a1 = ev.evalCrash("checkout", u64(0x9999_8888), u64(10_600_000_000))
+    if a1.isNone() { eprintln("edge selftest: new post-deploy SymptomHash did not fire"); return 10 }
+    // LatencySla p99 breach (8200us > 5000us) -> MUST fire; immediate repeat suppressed by cooldown!
+    if ev.evalLatencySla("checkout", byte(3), u64(99000), u64(10_600_000_000)).isSome() {
+        eprintln("edge selftest: BatchBg falsely fired LatencySla alert")
+        return 11
+    }
+    let a2 = ev.evalLatencySla("checkout", byte(1), u64(8200), u64(10_700_000_000))
+    if a2.isNone() { eprintln("edge selftest: LatencySla breach did not fire"); return 12 }
+    if ev.evalLatencySla("checkout", byte(1), u64(8500), u64(10_705_000_000)).isSome() {
+        eprintln("edge selftest: cooldown did not suppress duplicate alert storm")
+        return 121
+    }
+    // Policy deny spike (7 >= 5) -> MUST fire!
+    let a3 = ev.evalPolicyDenies("checkout", u64(7), u64(10_800_000_000))
+    if a3.isNone() { eprintln("edge selftest: policy deny spike did not fire"); return 13 }
+    // VIP lease loss (with embedded newline/tab to verify RFC 8259 jsonEsc!) -> MUST fire!
+    let a4 = ev.evalVipLeaseLoss("checkout", u32(14), "quorum_lost\nnode=2\tok", u64(10_900_000_000))
+    if a4.isNone() { eprintln("edge selftest: VIP lease loss did not fire"); return 14 }
+
+    // 4. Encrypted AES-256-GCM Dead-Man's-Switch Cluster Heartbeat:
+    //    CSPRNG 96-bit nonces (never reused even across restart with seq=1!), bootEpoch recovery,
+    //    replay/tamper/drip-feed rejection & silence alarm!
+    var key32 = array(32, byte(0))
+    for i in 0..32 { key32[i] = byte(0x40 + i) }
+    var vClock: u64 = 100_000_000_000
+    var watcher = newDeadManWatcher(u64(707), &key32, u64(30_000_000_000), vClock)
+
+    vClock = vClock +% u64(10_000_000_000)
+    let hb1 = sealEncryptedHeartbeat(&key32, ClusterHeartbeat{
+        clusterId: u64(707), bootEpoch: u64(1), seq: u64(1), emittedNs: vClock,
+        healthyNodes: u32(3), activeServices: u32(12), firingAlerts: u32(0)
+    }).unwrap()
+    // Seal another packet with identical (clusterId, seq=1) -> CSPRNG nonce MUST differ!
+    let hbRestart = sealEncryptedHeartbeat(&key32, ClusterHeartbeat{
+        clusterId: u64(707), bootEpoch: u64(2), seq: u64(1), emittedNs: vClock +% u64(5_000_000_000),
+        healthyNodes: u32(3), activeServices: u32(12), firingAlerts: u32(0)
+    }).unwrap()
+    var nonceSame = true
+    for ni in 0..12 { if hb1[ni] != hbRestart[ni] { nonceSame = false; break } }
+    if nonceSame { eprintln("edge selftest: CSPRNG GCM nonce collision!"); return 145 }
+
+    if !watcher.receivePacket(&hb1, vClock) { eprintln("edge selftest: valid hb1 rejected"); return 15 }
+    if watcher.checkDeadMan(vClock).isSome() { eprintln("edge selftest: premature dead-man alarm"); return 16 }
+
+    // Replay of hb1 -> MUST be rejected!
+    if watcher.receivePacket(&hb1, vClock +% u64(1_000_000_000)) {
+        eprintln("edge selftest: replayed heartbeat accepted!")
+        return 17
+    }
+    // Tampered ciphertext -> MUST fail AES-256-GCM authentication!
+    var tampered = array(len(hb1), byte(0))
+    for i in 0..len(hb1) { tampered[i] = hb1[i] }
+    tampered[20] = tampered[20] ^ byte(0x01)
+    if watcher.receivePacket(&tampered, vClock +% u64(2_000_000_000)) {
+        eprintln("edge selftest: tampered heartbeat passed GCM auth!")
+        return 18
+    }
+    // Stale drip-feed packet (emitted 25s earlier, > 15s maxClockSkewNs) -> MUST be rejected!
+    let hbStale = sealEncryptedHeartbeat(&key32, ClusterHeartbeat{
+        clusterId: u64(707), bootEpoch: u64(1), seq: u64(2), emittedNs: vClock -% u64(25_000_000_000),
+        healthyNodes: u32(3), activeServices: u32(12), firingAlerts: u32(0)
+    }).unwrap()
+    if watcher.receivePacket(&hbStale, vClock +% u64(3_000_000_000)) {
+        eprintln("edge selftest: stale drip-feed heartbeat accepted!")
+        return 185
+    }
+    // Legitimate collector restart with bootEpoch=2, seq=1 -> MUST be accepted!
+    vClock = vClock +% u64(5_000_000_000)
+    if !watcher.receivePacket(&hbRestart, vClock) {
+        eprintln("edge selftest: post-restart bootEpoch=2 seq=1 heartbeat rejected!")
+        return 186
+    }
+
+    // Simulate total cluster power/ingress failure: advance virtual clock +35s with zero heartbeats!
+    vClock = vClock +% u64(35_000_000_000)
+    let a5 = watcher.checkDeadMan(vClock)
+    if a5.isNone() { eprintln("edge selftest: dead-man's-switch did NOT fire after 35s silence!"); return 19 }
+
+    // Dispatch all 5 alerts (4 SLO + 1 Dead-Man's-Switch) to the live local webhook receiver!
+    var allAlerts: []FiredAlert = [a1.unwrap(), a2.unwrap(), a3.unwrap(), a4.unwrap(), a5.unwrap()]
+    for al in &allAlerts {
+        let rc = dispatchAlertWebhook(webhookAddr, "/webhook/alerts", al)
+        if rc.isErr() {
+            eprintln("edge selftest: webhook dispatch error for " + al.alertType)
+            return 20
+        }
+        let statusCode = rc.unwrap()
+        if statusCode < 200 || statusCode >= 300 {
+            eprintln("edge selftest: webhook non-2xx (" + statusCode.toStr() + ") for " + al.alertType)
+            return 20
+        }
+    }
+
+    println("PASS lexwatch_edge selftest: OTLP_http_unix=4 Prom_scrape=4 SLO_alerts=4+cooldown+iso AES256GCM_csprng_deadman=fired(rejected=3,restart_ok=1) webhooks=5/5")
+    return 0
+}
+
+fn main() {
+    let args = os.arguments()
+    var promAddr = ""
+    var webhookAddr = ""
+    var unixSock = ""
+    for i in 0..len(args) {
+        if args[i] == "--prom" && i + 1 < len(args) { promAddr = args[i + 1].clone() }
+        else if args[i] == "--webhook" && i + 1 < len(args) { webhookAddr = args[i + 1].clone() }
+        else if args[i] == "--unix" && i + 1 < len(args) { unixSock = args[i + 1].clone() }
+    }
+    if len(promAddr) == 0 || len(webhookAddr) == 0 || len(unixSock) == 0 {
+        eprintln("usage: lexwatch_edge --prom host:port --webhook host:port --unix /path/otlp.sock")
+        exit(2)
+    }
+    exit(runSelfTest(&promAddr, &webhookAddr, &unixSock))
+}

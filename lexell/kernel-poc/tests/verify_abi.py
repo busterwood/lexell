@@ -40,6 +40,8 @@ import "./net"
 import "./vfs"
 import "./diskq"
 import "./hotswap"
+import "./telemetry"
+import "./netwatch"
 
 pub fn bspMain(
     a: &ring.KernelMsg,
@@ -111,7 +113,17 @@ pub fn bspMain(
     c27: &ring.FdProxyAckCmd,
     q1: &lexfs.LexFsChanState,
     q2: &lexfs.LexFsOvPage,
-    q3: &diskq.Acct
+    q3: &diskq.Acct,
+    th0: &telemetry.TelemetryHdr,
+    tr0: &telemetry.TelemetryRecord,
+    tc0: &telemetry.TelemetryCtrlPage,
+    ct0: &telemetry.CoreTelemetry,
+    lh0: &netwatch.LatencyHist,
+    fe0: &netwatch.FlowEdgeEntry,
+    sw0: &netwatch.SockWatchSlot,
+    ws0: &netwatch.WlmSvcSlot,
+    ns0: &netwatch.NetWatchSlab,
+    cn0: &netwatch.CoreNetWatch
 ): u64 {
     let x = match b.tryPop() { Some(msg) { u64(msg.opcode) } None { 0 } }
     return x + u64(a.opcode) + u64(c.hhdmBase) + u64(d.rax) + u64(e.mm.brkBase) + u64(as0.brkBase) +
@@ -136,7 +148,10 @@ pub fn bspMain(
         c12.physAddr + u64(c13.callerTcbIdx) + c14.physAddr2 + u64(c15.tcbIdx) +
         u64(c16.callerSlot) + c17.status + c18.cr3 + c19.cr3 + c20.epoch +
         c21.childRsp + u64(c23.seq) + u64(c25.vec) +
-        c26.cr3 + c27.retRax + u64(q1.share.lastKey) + q2.next + q3.present
+        c26.cr3 + c27.retRax + u64(q1.share.lastKey) + q2.next + q3.present +
+        th0.timestampNs + u64(tr0.hdr.recType) + u64(tc0.magic) + u64(ct0.active) +
+        u64(lh0.buckets[0]) + fe0.connsTotal + sw0.startNs + u64(ws0.inflightInbound) +
+        u64(ns0.edgeCount) + u64(cn0.active)
 }
 """
 
@@ -780,6 +795,116 @@ ABI_SPECS = [
     ("LexFsChanState", "lexfs_LexFsChanState", None, lexfs_const("LEXFS_CHAN_STATE_PAGES") * 4096, {}),
     ("LexFsOvPage", "lexfs_LexFsOvPage", None, 4096, {}),
     ("DiskqAcct", "diskq_Acct", None, lexfs_const("LEXFS_ACCT_PAGES") * 4096, {}),
+    ("TelemetryHdr", "telemetry_TelemetryHdr", 32, 32, {
+        "f_timestampNs": 0,
+        "f_serviceId": 8,
+        "f_instanceId": 12,
+        "f_seq": 16,
+        "f_nodeId": 20,
+        "f_recType": 22,
+        "f_schemaVer": 24,
+        "f_coreId": 26,
+        "f_qosClass": 27,
+        "f_channel": 28,
+        "f_payloadLen": 29,
+        "f_flags": 30,
+    }),
+    ("TelemetryRecord", "telemetry_TelemetryRecord", 64, 64, {
+        "f_hdr": 0,
+        "f_payload": 32,
+    }),
+    ("TelemetryCtrlPage", "telemetry_TelemetryCtrlPage", 320, 4096, {
+        "f_magic": 0,
+        "f_schemaVer": 4,
+        "f_coreId": 6,
+        "f_nodeId": 8,
+        "f_sampleCap": 12,
+        "f_controlCap": 16,
+        "f_recordBytes": 20,
+        "f_sampleWriteSeq": 64,
+        "f_sampleDroppedProd": 72,
+        "f_sampleEmitted": 80,
+        "f_sampleReadSeq": 128,
+        "f_sampleDroppedCons": 136,
+        "f_controlWriteIdx": 192,
+        "f_controlDropped": 200,
+        "f_controlEmitted": 208,
+        "f_controlReadIdx": 256,
+        "f_wakeNeeded": 260,
+    }),
+    ("CoreTelemetry", "telemetry_CoreTelemetry", 72, 72, {
+        "f_active": 0,
+        "f_coreId": 1,
+        "f_nodeId": 2,
+        "f_sampleMask": 4,
+        "f_controlMask": 8,
+        "f_sampleSeq": 12,
+        "f_controlWriteIdx": 16,
+        "f_sampleDropApprox": 24,
+        "f_controlDropped": 32,
+        "f_cr3": 40,
+        "f_ctrlPhys": 48,
+        "f_dirPhys": 56,
+        "f_totalPages": 64,
+        "f_samplePages": 68,
+        "f_controlPages": 70,
+    }),
+    ("LatencyHist", "netwatch_LatencyHist", 128, 128, {
+        "f_buckets": 0,
+    }),
+    ("FlowEdgeEntry", "netwatch_FlowEdgeEntry", 256, 256, {
+        "f_srcServiceId": 0,
+        "f_dstServiceId": 4,
+        "f_dstPort": 8,
+        "f_connsTotal": 16,
+        "f_bytesTx": 24,
+        "f_bytesRx": 32,
+        "f_drops": 40,
+        "f_policyDenies": 48,
+        "f_l7ReqCount": 56,
+        "f_l7Err4xx": 64,
+        "f_l7Err5xx": 72,
+        "f_l7SqlErrs": 80,
+        "f_lastTraceHi": 104,
+        "f_lastTraceLo": 112,
+        "f_hist": 128,
+    }),
+    ("SockWatchSlot", "netwatch_SockWatchSlot", 40, 40, {
+        "f_startNs": 0,
+        "f_traceHi": 8,
+        "f_traceLo": 16,
+        "f_srcServiceId": 24,
+        "f_dstServiceId": 28,
+        "f_port": 32,
+        "f_dir": 34,
+        "f_flags": 35,
+        "f_l7Proto": 36,
+    }),
+    ("WlmSvcSlot", "netwatch_WlmSvcSlot", 64, 64, {
+        "f_serviceId": 0,
+        "f_inflightInbound": 8,
+        "f_inflightOutbound": 12,
+        "f_inflightNvme": 16,
+        "f_cpuRunTicks": 24,
+        "f_cpuQueueTicks": 28,
+        "f_netDownstreamTicks": 32,
+        "f_nvmeTicks": 36,
+        "f_lockTicks": 40,
+        "f_idleSkippedTicks": 44,
+    }),
+    ("NetWatchSlab", "netwatch_NetWatchSlab", 31872, 32768, {
+        "f_edgeCount": 0,
+        "f_l7Ports": 32,
+        "f_edges": 128,
+        "f_wlmSvcs": 8320,
+        "f_socks": 11392,
+    }),
+    ("CoreNetWatch", "netwatch_CoreNetWatch", 24, 24, {
+        "f_active": 0,
+        "f_coreId": 1,
+        "f_slabPhys": 8,
+        "f_cr3": 16,
+    }),
 ]
 
 
@@ -912,7 +1037,7 @@ def verify_import_graph() -> None:
     lower_tier = {
         "pmm", "vm", "vm_ept", "uart", "wlm", "ffdc", "ring", "acpi",
         "iommu", "vfio", "nvme", "virtio_blk", "virtio_net", "net",
-        "pipe", "vfs", "lexfs", "lexring", "elf", "uaccess", "shmpin", "netpol",
+        "pipe", "vfs", "lexfs", "lexring", "elf", "uaccess", "shmpin", "netpol", "telemetry", "netwatch",
     }
     upper_tier = {
         "tcb", "cold", "proc", "sched", "syscall", "syscall_net",

@@ -31,6 +31,8 @@ import "./procfs"
 import "./mm"
 import "./desktop_mod"
 import "./seccomp"
+import "./telemetry"
+import "./netwatch"
 
 // Linux x86_64 Syscall ABI numbers
 const SYS_READ: u64            = 0
@@ -5129,6 +5131,62 @@ fn handleSysWritevReadv(
     core.tcbPtr(idx)[0].regs.rax = total; proc.resumeActiveSlot(core, idx)
 }
 
+fn handleWatchAttach(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, userWinVa: u64, nodeIdU64: u64): u64 {
+    if core.tcbPtrRo(idx)[0].euid != 0 && (core.tcbPtrRo(idx)[0].caps & tcb.CAP_WLM_ADMIN) == 0 {
+        return ~u64(0) // -EPERM
+    }
+    if core.coldVa == 0 { return ~u64(37) } // -ENOSYS
+    if userWinVa == 0 || (userWinVa & 0xfff) != 0 { return ~u64(21) } // -EINVAL
+    let cd = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)
+    if cd[0].telemetry.active != 0 { return ~u64(15) } // -EBUSY
+    let cr3 = core.tcbPtrRo(idx)[0].regs.cr3
+    if !telemetry.attachFromUser(mut &cd[0].telemetry, mut &core.pool, pm, cr3, userWinVa, core.coreId, u16(nodeIdU64 & 0xffff)) {
+        return ~u64(13) // -EFAULT
+    }
+    if !netwatch.initSlab(mut &cd[0].netwatch, mut &core.pool, pm, core.coreId, cr3) {
+        telemetry.detach(mut &cd[0].telemetry, mut &core.pool, pm)
+        return ~u64(11) // -ENOMEM
+    }
+    return u64(0)
+}
+
+fn handleWatchCtl(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, op: u64, arg1: u64): u64 {
+    if core.tcbPtrRo(idx)[0].euid != 0 && (core.tcbPtrRo(idx)[0].caps & tcb.CAP_WLM_ADMIN) == 0 {
+        return ~u64(0) // -EPERM
+    }
+    if core.coldVa == 0 { return ~u64(37) } // -ENOSYS
+    let cd = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)
+    if op == telemetry.WATCH_CTL_STATUS {
+        return u64(cd[0].telemetry.active)
+    }
+    if op == telemetry.WATCH_CTL_DETACH {
+        if cd[0].telemetry.active == 0 { return u64(0) }
+        let cr3 = arch.cr3Phys(core.tcbPtrRo(idx)[0].regs.cr3)
+        if cd[0].telemetry.cr3 != cr3 && core.tcbPtrRo(idx)[0].euid != 0 {
+            return ~u64(0) // -EPERM
+        }
+        telemetry.detach(mut &cd[0].telemetry, mut &core.pool, pm)
+        netwatch.freeSlab(mut &cd[0].netwatch, mut &core.pool, pm)
+        return u64(0)
+    }
+    if op == telemetry.WATCH_CTL_L7_PORT {
+        let port = u16(arg1 & 0xffff)
+        let proto = byte((arg1 >> 16) & 0xff)
+        if proto > netwatch.L7_PROTO_PG { return ~u64(21) } // -EINVAL
+        return if cd[0].netwatch.setL7Port(pm, port, proto) { u64(0) } else { ~u64(21) }
+    }
+    if op == telemetry.WATCH_CTL_SNAPSHOT_NET {
+        if cd[0].netwatch.active == 0 || arg1 == 0 { return ~u64(21) } // -EINVAL
+        var snapBuf: [3072]byte = [0; 3072]
+        let n = netwatch.snapshotSummaryBytes(&cd[0].netwatch, pm, mut &snapBuf)
+        if n <= 0 { return u64(0) }
+        let cr3 = core.tcbPtrRo(idx)[0].regs.cr3
+        if !uaccess.copyToUser(mut &core.pool, pm, cr3, arg1, &snapBuf[0..n]) { return ~u64(13) } // -EFAULT
+        return u64(n)
+    }
+    return ~u64(21) // -EINVAL
+}
+
 // For the sealing process (meshring.lxl): tells core 0 that slots have come back, and,
 // if timeoutMs is not 0, sleeps until there is more than the process has seen.
 fn handleMeshWait(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, outSeen: u64, inSeen: u64, timeoutMs: u64): Option[u64] {
@@ -5473,7 +5531,8 @@ fn isBlockedBySandbox(mask: byte, sysno: u64, a1: u64): bool {
         if sysno == SYS_REBOOT || sysno == SYS_CHROOT || sysno == SYS_SETHOSTNAME ||
            sysno == SYS_CLOCK_SETTIME || sysno == SYS_LEXELL_KEXEC_CORE ||
            sysno == lexfs.SYS_LEXELL_FS_MOUNT || sysno == SYS_LEXELL_SET_VIP_TABLE ||
-           sysno == SYS_LEXELL_SET_SERVICE_CTX || sysno == SYS_LEXELL_MESH_WAIT || sysno == SYS_LEXELL_TEST_SOFT_TRAP {
+           sysno == SYS_LEXELL_SET_SERVICE_CTX || sysno == SYS_LEXELL_MESH_WAIT || sysno == SYS_LEXELL_TEST_SOFT_TRAP ||
+           sysno == telemetry.SYS_LEXELL_WATCH_ATTACH || sysno == telemetry.SYS_LEXELL_WATCH_CTL {
             return true
         }
         if sysno == SYS_LEXELL_SET_ENCLAVE && a1 <= 1 {
@@ -6188,6 +6247,14 @@ fn dispatchLexellSyscall(
         }
         SYS_LEXELL_GET_SANDBOX {
             core.tcbPtr(idx)[0].regs.rax = u64(core.tcbPtrRo(idx)[0].sandboxMask)
+            proc.resumeActiveSlot(core, idx)
+        }
+        telemetry.SYS_LEXELL_WATCH_ATTACH {
+            core.tcbPtr(idx)[0].regs.rax = handleWatchAttach(core, pm, idx, a1, a2)
+            proc.resumeActiveSlot(core, idx)
+        }
+        telemetry.SYS_LEXELL_WATCH_CTL {
+            core.tcbPtr(idx)[0].regs.rax = handleWatchCtl(core, pm, idx, a1, a2)
             proc.resumeActiveSlot(core, idx)
         }
         else {

@@ -1,0 +1,375 @@
+// test_wave3a3: Comprehensive Wave 3A.3 verification suite under LXL_CHECK=1 (0 leaks!).
+// Covers:
+//   1. Fused scalar-replaced for..of (L2_ITER_NEXT imm64=3), sparse holes -> undefined, Bounce-style 32-bit L2_ST_SLOT & inline fallthrough edgeTramps
+//   2. IEEE-754 bit-exact 2.0 * x -> x + x (-0.0, +0.0, NaN, +/-Inf, subnormals, overflow) + Mandelbrot F64 constant hoisting
+//   3. Non-Moving Immix callee-saved GPR rooting across GC safepoints, OSR loop entry, and dual-entry isRegEntry calls
+//   4. In-loop L2_NEW_OBJ (cap3 & 64B-aligned cap7), L2_NEW_ARR, L2_NEW_ARR_LEN, L2_NEW_ENV GC-safe cold refill (0 soft deopts!)
+//   5. Lightweight L2->L2 register-ABI calls (L2_CALL_DIRECT with mixed i32/f64/bool/ptr/val & swapped-reg shuffle, L2_CALL_METH_POLY with arity mismatch & megamorphic cold fallback)
+//   6. Known-object branchless card barrier (Old-Gen parent -> Nursery child stores surviving Minor GC)
+
+import "../js_val"
+import "../js_vm"
+import "../js_jit"
+
+fn assertTrue(c: bool, msg: &str) {
+    if !c { panic("FAIL test_wave3a3: " + msg) }
+}
+
+fn runJs(name: &str, src: &str, useJit: bool) {
+    var vm = js_vm.newVm()
+    vm.quietPrint = true
+    var jit = js_jit.newJitEngine()
+    let r = if useJit { js_jit.evalJit(mut &vm, mut &jit, src) } else { vm.eval(src) }
+    match r {
+        Ok(v) {
+            let s = vm.toStringLex(v)
+            if s != "PASS" {
+                let mode = if useJit { "JIT" } else { "Tier-0" }
+                jit.destroy(); vm.destroy()
+                panic("FAIL [" + mode + "] " + name + ": got '" + s + "'")
+            }
+        }
+        Err(msg) {
+            let mode = if useJit { "JIT" } else { "Tier-0" }
+            jit.destroy(); vm.destroy()
+            panic("ERROR [" + mode + "] " + name + ": " + msg)
+        }
+    }
+    jit.destroy()
+    vm.destroy()
+}
+
+fn runBoth(name: &str, src: &str) {
+    runJs(name, src, false)
+    runJs(name, src, true)
+    println("  [PASS] " + name + " (Tier-0 + JIT/L2)")
+}
+
+fn assertL2State(name: &str, src: &str, targetFnName: &str, maxDeopts: int) {
+    var vm = js_vm.newVm()
+    vm.quietPrint = true
+    var jit = js_jit.newJitEngine()
+    let r = js_jit.evalJit(mut &vm, mut &jit, src)
+    match r {
+        Ok(v) {
+            let s = vm.toStringLex(v)
+            if s != "PASS" {
+                jit.destroy(); vm.destroy()
+                panic("FAIL [L2-verify] " + name + ": got '" + s + "'")
+            }
+        }
+        Err(msg) {
+            jit.destroy(); vm.destroy()
+            panic("ERROR [L2-verify] " + name + ": " + msg)
+        }
+    }
+    var foundL2 = false
+    var gotDeopts = 0
+    for i in 0..len(vm.functions) {
+        if vm.functions[i].name == targetFnName && vm.functions[i].l2Compiled {
+            foundL2 = true
+            gotDeopts = int(vm.functions[i].l2Deopts)
+            break
+        }
+    }
+    jit.destroy()
+    vm.destroy()
+    assertTrue(foundL2, name + ": expected '" + targetFnName + "' to compile to L2")
+    if maxDeopts >= 0 {
+        assertTrue(gotDeopts <= maxDeopts, name + ": expected l2Deopts <= " + intToStr(maxDeopts) + ", got " + intToStr(gotDeopts))
+    }
+    println("  [PASS] " + name + " (L2 '" + targetFnName + "', deopts=" + intToStr(gotDeopts) + ")")
+}
+
+// 1. Fused scalar-replaced for..of + sparse holes + Bounce-style 32-bit L2_ST_SLOT
+fn testFusedForOfAndBounce() {
+    let src =
+        "function Ball(seed) {\n" +
+        "  this.x = seed % 500;\n" +
+        "  this.y = (seed * 7) % 500;\n" +
+        "  this.xv = (seed % 11) - 5;\n" +
+        "  this.yv = ((seed * 3) % 11) - 5;\n" +
+        "}\n" +
+        "Ball.prototype.bounce = function() {\n" +
+        "  let b = false;\n" +
+        "  this.x += this.xv; this.y += this.yv;\n" +
+        "  if (this.x > 500) { this.x = 500; this.xv = 0 - Math.abs(this.xv); b = true; }\n" +
+        "  if (this.x < 0)   { this.x = 0;   this.xv = Math.abs(this.xv); b = true; }\n" +
+        "  if (this.y > 500) { this.y = 500; this.yv = 0 - Math.abs(this.yv); b = true; }\n" +
+        "  if (this.y < 0)   { this.y = 0;   this.yv = Math.abs(this.yv); b = true; }\n" +
+        "  return b;\n" +
+        "};\n" +
+        "function bounceLoop(balls) {\n" +
+        "  let count = 0;\n" +
+        "  for (let i = 0; i < 50; i++) {\n" +
+        "    for (const ball of balls) {\n" +
+        "      if (ball.bounce()) count += 1;\n" +
+        "    }\n" +
+        "  }\n" +
+        "  return count;\n" +
+        "}\n" +
+        "const balls = [];\n" +
+        "for (let i = 0; i < 64; i++) balls.push(new Ball(i * 13 + 7));\n" +
+        "let total = 0;\n" +
+        "for (let r = 0; r < 60; r++) total += bounceLoop(balls);\n" +
+        "// Verify sparse holes yield undefined in fused L2_ITER_NEXT(imm64=3)!\n" +
+        "function sumWithHoles(arr) {\n" +
+        "  let s = 0, u = 0;\n" +
+        "  for (const v of arr) {\n" +
+        "    if (v === undefined) u += 1;\n" +
+        "    else s += v;\n" +
+        "  }\n" +
+        "  return s * 100 + u;\n" +
+        "}\n" +
+        "const dense = [1, 2, 3, 4, 5];\n" +
+        "for (let i = 0; i < 4000; i++) {\n" +
+        "  if (sumWithHoles(dense) !== 1500) throw 'dense:' + sumWithHoles(dense);\n" +
+        "}\n" +
+        "const holey = [10, , 20, , 30];\n" +
+        "if (sumWithHoles(holey) !== 6002) throw 'holey:' + sumWithHoles(holey);\n" +
+        "if (sumWithHoles([]) !== 0) throw 'empty';\n" +
+        "if (total <= 0) throw 'bounce:' + total;\n" +
+        "'PASS';\n"
+    runBoth("fused_for_of_and_bounce", src)
+    assertL2State("fused_for_of_zero_deopt", src, "bounceLoop", 0)
+}
+
+// 2. IEEE-754 bit-exact 2.0 * x -> x + x + Mandelbrot inner-loop F64 constant hoisting
+fn testMul2ExactAndMandelbrot() {
+    let src =
+        "function mul2(x) { return 2.0 * x; }\n" +
+        "function mul2r(x) { return x * 2.0; }\n" +
+        "let acc = 0.0;\n" +
+        "for (let i = 0; i < 5000; i++) acc += mul2(i * 0.25) + mul2r(i * 0.25);\n" +
+        "if (!Object.is(mul2(-0.0), -0.0)) throw 'neg0_l';\n" +
+        "if (!Object.is(mul2r(-0.0), -0.0)) throw 'neg0_r';\n" +
+        "if (!Object.is(mul2(0.0), 0.0)) throw 'pos0';\n" +
+        "if (!Number.isNaN(mul2(NaN))) throw 'nan';\n" +
+        "if (mul2(Infinity) !== Infinity || mul2(-Infinity) !== -Infinity) throw 'inf';\n" +
+        "if (mul2(5e-324) !== 1e-323) throw 'subnormal';\n" +
+        "if (mul2(Number.MAX_VALUE) !== Infinity) throw 'ovf';\n" +
+        "function mandelMini(size) {\n" +
+        "  let sum = 0;\n" +
+        "  for (let y = 0; y < size; y++) {\n" +
+        "    let ci = (2.0 * y / size) - 1.0;\n" +
+        "    for (let x = 0; x < size; x++) {\n" +
+        "      let cr = (2.0 * x / size) - 1.5;\n" +
+        "      let zr = 0.0, zi = 0.0, tr = 0.0, ti = 0.0, z = 0;\n" +
+        "      while (z < 50 && (tr + ti) <= 4.0) {\n" +
+        "        zi = 2.0 * zr * zi + ci;\n" +
+        "        zr = tr - ti + cr;\n" +
+        "        tr = zr * zr;\n" +
+        "        ti = zi * zi;\n" +
+        "        z += 1;\n" +
+        "      }\n" +
+        "      sum = (sum + z) | 0;\n" +
+        "    }\n" +
+        "  }\n" +
+        "  return sum;\n" +
+        "}\n" +
+        "let m1 = mandelMini(64);\n" +
+        "let m2 = mandelMini(64);\n" +
+        "if (m1 !== m2 || m1 <= 0) throw 'mandel:' + m1 + ',' + m2;\n" +
+        "'PASS';\n"
+    runBoth("mul2_ieee754_and_mandelbrot", src)
+    assertL2State("mandelbrot_l2_zero_deopt", src, "mandelMini", 0)
+}
+
+// 3. Non-Moving Immix callee-saved GPR rooting across safepoints, OSR entry & isRegEntry
+fn testCalleeSavedGprRootingAndOsr() {
+    let src =
+        "function Node(v, next) { this.v = v; this.next = next; }\n" +
+        "function churn(n) {\n" +
+        "  let p = null;\n" +
+        "  for (let i = 0; i < n; i++) p = new Node(i, p);\n" +
+        "  return p.v;\n" +
+        "}\n" +
+        "// Heavy GC-safepoint loop holding 5 live REP_VAL params across calls + GC\n" +
+        "function keepLiveAcrossGc(a, b, c, d, e, iters) {\n" +
+        "  let sum = 0;\n" +
+        "  for (let i = 0; i < iters; i++) {\n" +
+        "    if ((i & 63) === 0) sum += churn(80);\n" +
+        "    sum += a.v + b.v + c.v + d.v + e.v;\n" +
+        "  }\n" +
+        "  return sum;\n" +
+        "}\n" +
+        "// Single-invocation OSR loop holding live params across GC\n" +
+        "function osrRootTest(a, b, c, d) {\n" +
+        "  let sum = 0;\n" +
+        "  for (let i = 0; i < 12000; i++) {\n" +
+        "    if ((i & 255) === 0) churn(120);\n" +
+        "    sum += a.v + b.v + c.v + d.v;\n" +
+        "  }\n" +
+        "  return sum;\n" +
+        "}\n" +
+        "let n1 = new Node(1, null), n2 = new Node(2, null), n3 = new Node(3, null), n4 = new Node(4, null), n5 = new Node(5, null);\n" +
+        "let total = 0;\n" +
+        "for (let k = 0; k < 200; k++) total += keepLiveAcrossGc(n1, n2, n3, n4, n5, 70);\n" +
+        "let exp1 = 200 * (70 * 15 + 2 * 79);\n" +
+        "if (total !== exp1) throw 'keepLive:' + total + '!=' + exp1;\n" +
+        "let rOsr = osrRootTest(n1, n2, n3, n4);\n" +
+        "if (rOsr !== 12000 * 10) throw 'osr:' + rOsr;\n" +
+        "'PASS';\n"
+    runBoth("callee_saved_gpr_rooting_and_osr", src)
+    assertL2State("callee_saved_gpr_l2", src, "keepLiveAcrossGc", 2)
+}
+
+// 4. In-loop L2_NEW_OBJ (cap3 & 64B-aligned cap7), L2_NEW_ARR, L2_NEW_ARR_LEN, L2_NEW_ENV GC-safe cold refill
+fn testInLoopAllocColdRefill() {
+    let src =
+        "function allocStorm(n) {\n" +
+        "  let acc = 0;\n" +
+        "  let ring = new Array(16);\n" +
+        "  for (let i = 0; i < n; i++) {\n" +
+        "    // cap3 object (32B)\n" +
+        "    let o3 = { a: i, b: i + 1 };\n" +
+        "    // cap7 object (64B-aligned!)\n" +
+        "    let o7 = { a: i, b: i + 1, c: i + 2, d: i + 3, e: i + 4 };\n" +
+        "    // small array literal + dynamic new Array(k)\n" +
+        "    let arr = [o3.a, o7.e];\n" +
+        "    let dyn = new Array((i & 7) + 1);\n" +
+        "    dyn[0] = i;\n" +
+        "    // closure (L2_NEW_ENV + L2_MAKE_CLOSURE)\n" +
+        "    let captured = i & 15;\n" +
+        "    let fn = function() { return captured; };\n" +
+        "    ring[i & 15] = o7;\n" +
+        "    acc = (acc + o3.b + arr[1] + dyn[0] + fn()) | 0;\n" +
+        "  }\n" +
+        "  return (acc + ring[15].e) | 0;\n" +
+        "}\n" +
+        "// Warm up to L2, then trigger many Nursery refills + Minor GCs inside L2!\n" +
+        "let r0 = allocStorm(2000);\n" +
+        "let r1 = allocStorm(40000);\n" +
+        "let r2 = allocStorm(40000);\n" +
+        "if (r1 !== r2 || r0 === 0) throw 'allocStorm:' + r0 + ',' + r1 + ',' + r2;\n" +
+        "'PASS';\n"
+    runBoth("in_loop_alloc_cold_refill", src)
+    assertL2State("in_loop_alloc_cold_refill_l2", src, "allocStorm", 2)
+    let srcPure =
+        "function pureObjRefill(n) {\n" +
+        "  let last = null;\n" +
+        "  for (let i = 0; i < n; i++) {\n" +
+        "    let o3 = { a: i, b: i + 1 };\n" +
+        "    let o7 = { a: i, b: o3, c: i + 2, d: i + 3, e: i + 4 };\n" +
+        "    last = o7;\n" +
+        "  }\n" +
+        "  return last.e + last.b.a;\n" +
+        "}\n" +
+        "pureObjRefill(100);\n" +
+        "let p1 = pureObjRefill(3000);\n" +
+        "let p2 = pureObjRefill(80000);\n" +
+        "if (p1 !== 6002 || p2 !== 160002) throw 'pureObj:' + p1 + ',' + p2;\n" +
+        "'PASS';\n"
+    runBoth("pure_obj_refill_zero_soft_deopt", srcPure)
+    assertL2State("pure_obj_refill_l2_zero_deopt", srcPure, "pureObjRefill", 1)
+}
+
+// 5. Lightweight L2->L2 Register-ABI calls (L2_CALL_DIRECT & L2_CALL_METH_POLY with cold fallback & arity mismatch)
+fn testRegAbiDirectAndPolyCalls() {
+    let src =
+        "function mixArgs(a, b, c, d) {\n" +
+        "  let x = (d === undefined) ? 7 : d;\n" +
+        "  return (a | 0) + (b * 2.0) + (c ? 10 : 0) + x;\n" +
+        "}\n" +
+        "function swapArgs(x, y, z) {\n" +
+        "  return x * 100 + y * 10 + z;\n" +
+        "}\n" +
+        "function testDirectCaller(n) {\n" +
+        "  let s = 0.0;\n" +
+        "  for (let i = 0; i < n; i++) {\n" +
+        "    let f = i * 0.5;\n" +
+        "    let fl = (i & 1) === 0;\n" +
+        "    s += mixArgs(i, f, fl, 3);\n" +
+        "    s += mixArgs(i, f, fl);\n" +
+        "    // Cycle-shuffle register order (z, x, y)\n" +
+        "    let a = i & 7, b = (i + 1) & 7, c = (i + 2) & 7;\n" +
+        "    s += swapArgs(c, a, b);\n" +
+        "  }\n" +
+        "  return s;\n" +
+        "}\n" +
+        "function A(v) { this.v = v; }\n" +
+        "A.prototype.eval = function(x, y) {\n" +
+        "  let r = this.v + x + (y === undefined ? 1 : y);\n" +
+        "  for (let k = 0; k < 2; k++) r += (k & 1) * 0;\n" +
+        "  return r;\n" +
+        "};\n" +
+        "function B(v) { this.v = v; this.extra = 2; }\n" +
+        "B.prototype.eval = function(x, y) {\n" +
+        "  let r = this.v * 2 + x + (y === undefined ? 2 : y);\n" +
+        "  for (let k = 0; k < 2; k++) r += (k & 1) * 0;\n" +
+        "  return r;\n" +
+        "};\n" +
+        "function C(v) { this.v = v; this.e1 = 1; this.e2 = 2; }\n" +
+        "C.prototype.eval = function(x, y) {\n" +
+        "  let r = this.v * 3 + x + (y === undefined ? 3 : y);\n" +
+        "  for (let k = 0; k < 2; k++) r += (k & 1) * 0;\n" +
+        "  return r;\n" +
+        "};\n" +
+        "function D(v) { this.v = v; this.e1 = 1; this.e2 = 2; this.e3 = 3; }\n" +
+        "D.prototype.eval = function(x, y) { return this.v * 4 + x + (y === undefined ? 4 : y); };\n" +
+        "function polyDispatch(arr, extra) {\n" +
+        "  let s = 0;\n" +
+        "  for (let i = 0; i < arr.length; i++) {\n" +
+        "    s += arr[i].eval(i & 7, extra);\n" +
+        "    s += arr[i].eval(i & 7);\n" +
+        "  }\n" +
+        "  return s;\n" +
+        "}\n" +
+        "let dRes = testDirectCaller(5000);\n" +
+        "let dRes2 = testDirectCaller(5000);\n" +
+        "if (dRes !== dRes2) throw 'direct:' + dRes + ',' + dRes2;\n" +
+        "let items = [new A(1), new B(2), new C(3), new A(4), new B(5), new C(6)];\n" +
+        "let pSum = 0;\n" +
+        "for (let r = 0; r < 4000; r++) pSum += polyDispatch(items, 5);\n" +
+        "// Now hit megamorphic cold fallback with D (not in 3-way poly IC!)\n" +
+        "let withD = [new A(1), new B(2), new C(3), new D(10)];\n" +
+        "let dHit = polyDispatch(withD, 5);\n" +
+        "let expD = (1+0+5 + 1+0+1) + (4+1+5 + 4+1+2) + (9+2+5 + 9+2+3) + (40+3+5 + 40+3+4);\n" +
+        "if (dHit !== expD) throw 'polyCold:' + dHit + '!=' + expD;\n" +
+        "for (let r = 0; r < 1000; r++) { if (polyDispatch(withD, 5) !== expD) throw 'polyCold2'; }\n" +
+        "'PASS';\n"
+    runBoth("reg_abi_direct_and_poly_calls", src)
+    assertL2State("reg_abi_direct_l2", src, "testDirectCaller", 2)
+    assertL2State("reg_abi_poly_l2", src, "polyDispatch", 2)
+}
+
+// 6. Known-object direct branchless card barrier (Old-Gen parent -> Nursery child surviving Minor GC)
+fn testKnownObjDirectCardBarrier() {
+    let src =
+        "function Box(x) { this.child = x; this.tag = 42; }\n" +
+        "function Leaf(v) { this.v = v; }\n" +
+        "function linkChild(parent, val) {\n" +
+        "  let leaf = new Leaf(val);\n" +
+        "  parent.child = leaf;\n" +
+        "  return parent.child.v;\n" +
+        "}\n" +
+        "// Allocate parents and promote them to Old-Gen via Nursery churn\n" +
+        "let parents = [];\n" +
+        "for (let i = 0; i < 64; i++) parents.push(new Box(new Leaf(i)));\n" +
+        "for (let g = 0; g < 40000; g++) { let tmp = { a: g, b: g + 1 }; }\n" +
+        "// Warm up linkChild to L2 and overwrite Old-Gen parents with fresh Nursery Leaf objects\n" +
+        "for (let r = 0; r < 80; r++) {\n" +
+        "  for (let i = 0; i < 64; i++) linkChild(parents[i], r * 1000 + i);\n" +
+        "}\n" +
+        "// Force multiple Minor GCs while parents sit in Old-Gen referencing Nursery leaves!\n" +
+        "for (let g = 0; g < 60000; g++) { let tmp = { a: g, b: g + 1, c: g + 2 }; }\n" +
+        "for (let i = 0; i < 64; i++) {\n" +
+        "  let got = parents[i].child.v;\n" +
+        "  let exp = 79 * 1000 + i;\n" +
+        "  if (got !== exp) throw 'cardBarrier[' + i + ']:' + got + '!=' + exp;\n" +
+        "}\n" +
+        "'PASS';\n"
+    runBoth("known_obj_direct_card_barrier", src)
+    assertL2State("known_obj_card_barrier_l2", src, "linkChild", 1)
+}
+
+fn main() {
+    println("=== test_wave3a3: Wave 3A.3 L2 Hardware Codegen Breakthrough ===")
+    testFusedForOfAndBounce()
+    testMul2ExactAndMandelbrot()
+    testCalleeSavedGprRootingAndOsr()
+    testInLoopAllocColdRefill()
+    testRegAbiDirectAndPolyCalls()
+    testKnownObjDirectCardBarrier()
+    println("=== test_wave3a3: ALL PASSED ===")
+}

@@ -1,0 +1,347 @@
+// test_wave4a3: Comprehensive Wave 4A.3 JIT & L2 Optimization Regression & Soundness Suite (LXL_CHECK=1).
+// Covers:
+//   1. hasOwnProperty fast path (64KB direct-mapped x86-64 hasOwnCache + megaProp fallback + monkey-patch invalidation)
+//   2. L2_INSTANCEOF immutable global constructor folding + branch fusion + global reassignment deopt
+//   3. schemaNotNum numeric-only L2_LD_SLOT -> L2_ST_SLOT zero-write-barrier contract + young-object widening GC soundness
+//   4. Schema-guaranteed L2_LD_OV_PTR (28+ props, cap7 & cap3) + delete->SCHEMA_DICT deopt soundness
+//   5. Strict === / !== fast path + NF_NO_BOUNDS branch fusion + backward L2_NOP skip before L2_BRANCH
+//   6. Chained polymorphic shape dispatch (cachedShapePtr across consecutive fallthrough blocks)
+//   7. L2_MOD_I32 magic-multiply + cold negative / -0 fallback
+//   8. Vectorized SSE2 arrPushGrow + inline chunk-0 stPropSlow slotRepJoin + GC spill-reload peephole
+//   9. Mandatory invariant check: JitEngine.hotStart == 12288
+
+import "../js_val"
+import "../js_vm"
+import "../js_jit"
+
+fn assertTrue(c: bool, msg: &str) {
+    if !c { panic("FAIL test_wave4a3: " + msg) }
+}
+
+fn evalBoth(name: &str, src: &str, pinSticky: int): str {
+    var vmNo = js_vm.newVm()
+    vmNo.quietPrint = true
+    if pinSticky > 0 { vmNo.h.pinStickyBudget(pinSticky) }
+    let rNo = vmNo.eval(src)
+    var outNo = ""
+    match rNo {
+        Ok(v) { outNo = vmNo.toStringLex(v) }
+        Err(msg) { vmNo.destroy(); panic("NO-JIT ERR [" + name + "]: " + msg) }
+    }
+    vmNo.destroy()
+
+    var vmJit = js_vm.newVm()
+    vmJit.quietPrint = true
+    if pinSticky > 0 { vmJit.h.pinStickyBudget(pinSticky) }
+    var jit = js_jit.newJitEngine()
+    assertTrue(jit.hotCursor == 12288, "hotStart (initial hotCursor) must be 12288")
+    let rJit = js_jit.evalJit(mut &vmJit, mut &jit, src)
+    var outJit = ""
+    match rJit {
+        Ok(v) { outJit = vmJit.toStringLex(v) }
+        Err(msg) { jit.destroy(); vmJit.destroy(); panic("JIT ERR [" + name + "]: " + msg) }
+    }
+    jit.destroy()
+    vmJit.destroy()
+
+    if outNo != outJit {
+        panic("MISMATCH [" + name + "]: no-jit='" + outNo + "' jit='" + outJit + "'")
+    }
+    return outJit
+}
+
+// 1. hasOwnProperty fast path (hasOwnCache hits/misses, ISTR/HSTR/INT/DICT/shadow/monkey-patch)
+fn testHasOwnPropFastCache() {
+    let src =
+        "const hop = Object.prototype.hasOwnProperty;\n" +
+        "const emptyObj = {};\n" +
+        "const userObj = { a: 1, id: 2, abcdef: 3, longPropName: 4, 0: 5, 7: 6 };\n" +
+        "const dictObj = { a: 1, b: 2, longPropName: 9 };\n" +
+        "delete dictObj.b;\n" +
+        "const nullProto = Object.create(null);\n" +
+        "nullProto.a = 10; nullProto.longPropName = 20;\n" +
+        "const shadowObj = { a: 1, hasOwnProperty: function(k) { return k === 'magic'; } };\n" +
+        "const dynKeyHit = 'long' + 'PropName';\n" +
+        "const dynKeyMiss = 'miss' + 'PropName';\n" +
+        "function runCall(o, k) { return hop.call(o, k); }\n" +
+        "function runMethod(o, k) { return o.hasOwnProperty(k); }\n" +
+        "let acc = 0;\n" +
+        "for (let i = 0; i < 3000; i++) {\n" +
+        "  if (runCall(emptyObj, 'a')) acc += 100000;\n" +
+        "  if (runCall(emptyObj, 'toString')) acc += 100000;\n" +
+        "  if (runCall(userObj, 'a')) acc += 1;\n" +
+        "  if (runCall(userObj, 'abcdef')) acc += 1;\n" +
+        "  if (runCall(userObj, 'longPropName')) acc += 1;\n" +
+        "  if (runCall(userObj, dynKeyHit)) acc += 1;\n" +
+        "  if (runCall(userObj, dynKeyMiss)) acc += 100000;\n" +
+        "  if (runCall(userObj, 'toString')) acc += 100000;\n" +
+        "  if (runCall(userObj, 0)) acc += 1;\n" +
+        "  if (runCall(userObj, 7)) acc += 1;\n" +
+        "  if (runCall(userObj, 99)) acc += 100000;\n" +
+        "  if (runCall(dictObj, 'a')) acc += 1;\n" +
+        "  if (runCall(dictObj, 'b')) acc += 100000;\n" +
+        "  if (runCall(dictObj, 'longPropName')) acc += 1;\n" +
+        "  if (runCall(nullProto, 'a')) acc += 1;\n" +
+        "  if (runCall(nullProto, 'longPropName')) acc += 1;\n" +
+        "  if (runCall(nullProto, 'toString')) acc += 100000;\n" +
+        "  if (runMethod(userObj, 'id')) acc += 1;\n" +
+        "  if (runMethod(userObj, 'longPropName')) acc += 1;\n" +
+        "  if (runMethod(userObj, 'toString')) acc += 100000;\n" +
+        "  if (runMethod(emptyObj, 'id')) acc += 100000;\n" +
+        "  if (runMethod(shadowObj, 'magic')) acc += 1;\n" +
+        "  if (runMethod(shadowObj, 'a')) acc += 100000;\n" +
+        "  if (runCall(shadowObj, 'a')) acc += 1;\n" +
+        "}\n" +
+        "const customProto = { hasOwnProperty: function(k) { return k === 'custom'; } };\n" +
+        "const customObj = Object.create(customProto);\n" +
+        "customObj.id = 1;\n" +
+        "let extra = 0;\n" +
+        "for (let i = 0; i < 500; i++) {\n" +
+        "  if (runMethod(customObj, 'custom')) extra += 1;\n" +
+        "  if (runMethod(customObj, 'id')) extra += 10000;\n" +
+        "  if (runCall(customObj, 'id')) extra += 1;\n" +
+        "  if (runCall(customObj, 'custom')) extra += 10000;\n" +
+        "}\n" +
+        "Object.prototype.extraProtoProp = 777;\n" +
+        "for (let i = 0; i < 100; i++) {\n" +
+        "  if (runMethod(userObj, 'extraProtoProp')) extra += 10000;\n" +
+        "  if (runCall(userObj, 'extraProtoProp')) extra += 10000;\n" +
+        "  if (userObj.extraProtoProp === 777) extra += 1;\n" +
+        "}\n" +
+        "delete Object.prototype.extraProtoProp;\n" +
+        "acc + ':' + extra;\n"
+    let out = evalBoth("hasOwnPropFastCache", src, 0)
+    assertTrue(out == "42000:1100", "expected 42000:1100, got " + out)
+}
+
+// 2. L2_INSTANCEOF immutable global folding + branch fusion + reassignment deopt
+fn testInstanceofGlobalFoldingAndDeopt() {
+    let src =
+        "function Base(x) { this.x = x; }\n" +
+        "function Sub(x) { this.x = x; }\n" +
+        "Sub.prototype = Object.create(Base.prototype);\n" +
+        "Sub.prototype.constructor = Sub;\n" +
+        "function Other(x) { this.x = x; }\n" +
+        "function checkFused(o) {\n" +
+        "  if (o instanceof Base) return o.x + 1;\n" +
+        "  if (o instanceof Other) return o.x + 2;\n" +
+        "  return -1;\n" +
+        "}\n" +
+        "function checkVal(o) { return (o instanceof Base) ? 10 : 0; }\n" +
+        "const b = new Base(5), s = new Sub(7), ot = new Other(9), plain = { x: 1 };\n" +
+        "let sum = 0;\n" +
+        "for (let i = 0; i < 3000; i++) {\n" +
+        "  sum += checkFused(b) + checkFused(s) + checkFused(ot) + checkFused(plain);\n" +
+        "  sum += checkFused(null) + checkFused(42) + checkFused('hi');\n" +
+        "  sum += checkVal(b) + checkVal(s) + checkVal(ot) + checkVal(undefined);\n" +
+        "}\n" +
+        "// Reassign global constructor -> must invalidate CAGE_GLOBAL_CONST_EPOCH and deopt!\n" +
+        "Base = Other;\n" +
+        "let after = checkFused(b) + ',' + checkFused(ot) + ',' + checkVal(b) + ',' + checkVal(ot);\n" +
+        "sum + '|' + after;\n"
+    let out = evalBoth("instanceofGlobalFolding", src, 0)
+    assertTrue(out == "123000|-1,10,0,10", "expected 123000|-1,10,0,10, got " + out)
+}
+
+// 3. schemaNotNum numeric-only L2_LD_SLOT -> L2_ST_SLOT zero-write-barrier + GC soundness on widening
+fn testSchemaNotNumContractAndGcSoundness() {
+    let src =
+        "function Variable(v) { this.value = v; this.mark = 0; }\n" +
+        "function copyVal(src, dst) { dst.value = src.value; }\n" +
+        "const srcs = [], dsts = [];\n" +
+        "for (let i = 0; i < 64; i++) { srcs.push(new Variable(i)); dsts.push(new Variable(0)); }\n" +
+        "// Warm L2 with strictly numeric slots (triggers NF_CONTRACT_PURE + schemaNotNum contract)\n" +
+        "for (let r = 0; r < 150; r++) {\n" +
+        "  for (let i = 0; i < 64; i++) copyVal(srcs[i], dsts[i]);\n" +
+        "}\n" +
+        "let numSum = 0;\n" +
+        "for (let i = 0; i < 64; i++) numSum += dsts[i].value;\n" +
+        "// Now widen src.value to fresh young objects & heap strings across GC pressure!\n" +
+        "for (let i = 0; i < 64; i++) {\n" +
+        "  srcs[i].value = { id: i, text: 'payload_' + i + '_widened' };\n" +
+        "  copyVal(srcs[i], dsts[i]);\n" +
+        "  // Allocate garbage to force sticky Minor GCs\n" +
+        "  for (let g = 0; g < 80; g++) { let tmp = { a: g, b: 'garb_' + g }; }\n" +
+        "}\n" +
+        "let ok = 0;\n" +
+        "for (let i = 0; i < 64; i++) {\n" +
+        "  let v = dsts[i].value;\n" +
+        "  if (v && v.id === i && v.text === 'payload_' + i + '_widened') ok++;\n" +
+        "}\n" +
+        "numSum + ':' + ok;\n"
+    let out = evalBoth("schemaNotNumContractGc", src, 65536)
+    assertTrue(out == "2016:64", "expected 2016:64, got " + out)
+}
+
+// 4. Schema-guaranteed L2_LD_OV_PTR (28 props, cap7 + cap3) + delete->SCHEMA_DICT deopt
+fn testSchemaGuaranteedOvPtrAndDeleteDeopt() {
+    let src =
+        "function BigObj(base) {\n" +
+        "  this.p0 = base; this.p1 = base+1; this.p2 = base+2; this.p3 = base+3;\n" +
+        "  this.p4 = base+4; this.p5 = base+5; this.p6 = base+6; this.p7 = base+7;\n" +
+        "  this.p8 = base+8; this.p9 = base+9; this.p10 = base+10; this.p11 = base+11;\n" +
+        "  this.p12 = base+12; this.p13 = base+13; this.p14 = base+14; this.p15 = base+15;\n" +
+        "  this.p16 = base+16; this.p17 = base+17; this.p18 = base+18; this.p19 = base+19;\n" +
+        "  this.p20 = base+20; this.p21 = base+21; this.p22 = base+22; this.p23 = base+23;\n" +
+        "  this.p24 = base+24; this.p25 = base+25; this.p26 = base+26; this.p27 = base+27;\n" +
+        "}\n" +
+        "function sumBig(o) {\n" +
+        "  return o.p0 + o.p7 + o.p15 + o.p20 + o.p24 + o.p27;\n" +
+        "}\n" +
+        "function bumpBig(o, d) {\n" +
+        "  o.p8 += d; o.p19 += d; o.p27 += d;\n" +
+        "  return o.p8 + o.p19 + o.p27;\n" +
+        "}\n" +
+        "const a = new BigObj(10);\n" +
+        "const c3 = {};\n" +
+        "for (let k = 0; k < 28; k++) c3['p' + k] = 100 + k;\n" +
+        "let acc = 0;\n" +
+        "for (let i = 0; i < 3000; i++) {\n" +
+        "  acc += sumBig(a);\n" +
+        "  acc += bumpBig(a, 1);\n" +
+        "}\n" +
+        "// Transition copy to SCHEMA_DICT via delete -> must deopt cleanly\n" +
+        "const dObj = new BigObj(5);\n" +
+        "delete dObj.p26;\n" +
+        "let dictRes = sumBig(dObj) + ':' + sumBig(c3);\n" +
+        "acc + '|' + dictRes;\n"
+    let out = evalBoth("schemaGuaranteedOvPtr", src, 0)
+    assertTrue(out == "18714000|123:693", "expected 18714000|123:693, got " + out)
+}
+
+// 5. Strict === / !== fast path + NF_NO_BOUNDS branch fusion + dead-NOP skip before L2_BRANCH
+fn testStrictEqAndBranchFusion() {
+    let src =
+        "function Node(v) { this.v = v; this.left = null; this.right = null; this.parent = null; }\n" +
+        "function isLeftChild(x, p) {\n" +
+        "  let dead = x.v + 1;\n" +
+        "  if (x === p.left) return 1;\n" +
+        "  if (x !== p.right) return 0;\n" +
+        "  return 2;\n" +
+        "}\n" +
+        "function cmpAll(a, b) {\n" +
+        "  let r = 0;\n" +
+        "  if (a === b) r += 1;\n" +
+        "  if (a !== b) r += 2;\n" +
+        "  return r + ((a === b) ? 10 : 20);\n" +
+        "}\n" +
+        "const p = new Node(0), l = new Node(1), r = new Node(2), u = new Node(3);\n" +
+        "p.left = l; p.right = r; l.parent = p; r.parent = p;\n" +
+        "const hs1 = 'long_heap_' + 'string_val';\n" +
+        "const hs2 = 'long_' + 'heap_string_val';\n" +
+        "const bi1 = (1n << 80n) + 7n;\n" +
+        "const bi2 = (1n << 80n) + 7n;\n" +
+        "let total = 0;\n" +
+        "for (let i = 0; i < 2500; i++) {\n" +
+        "  total += isLeftChild(l, p) + isLeftChild(r, p) + isLeftChild(u, p);\n" +
+        "  total += cmpAll(1, 1.0) + cmpAll(-0, 0) + cmpAll(NaN, NaN);\n" +
+        "  total += cmpAll('abc', 'a' + 'bc') + cmpAll(hs1, hs2) + cmpAll(hs1, 'other_heap_str');\n" +
+        "  total += cmpAll(l, l) + cmpAll(l, r) + cmpAll(l, null) + cmpAll(null, undefined);\n" +
+        "  total += cmpAll(1n, 1n) + cmpAll(bi1, bi2) + cmpAll(1n, 1);\n" +
+        "}\n" +
+        "String(total);\n"
+    let out = evalBoth("strictEqAndBranchFusion", src, 0)
+    assertTrue(out == "530000", "expected 530000, got " + out)
+}
+
+// 6. Chained polymorphic shape dispatch (L2_CMP_SHAPE_POLY fallthrough caching)
+fn testChainedPolyShapeDispatch() {
+    let src =
+        "function A(x) { this.x = x; }\n" +
+        "A.prototype.eval = function(k) { return this.x + k; };\n" +
+        "function B(x) { this.a = 1; this.x = x; }\n" +
+        "B.prototype.eval = function(k) { return this.x * 2 + k; };\n" +
+        "function C(x) { this.a = 1; this.b = 2; this.x = x; }\n" +
+        "C.prototype.eval = function(k) { return this.x * 3 + k; };\n" +
+        "function D(x) { this.a = 1; this.b = 2; this.c = 3; this.x = x; }\n" +
+        "D.prototype.eval = function(k) { return this.x * 4 + k; };\n" +
+        "function E(x) { this.a = 1; this.b = 2; this.c = 3; this.d = 4; this.x = x; }\n" +
+        "E.prototype.eval = function(k) { return this.x * 5 + k; };\n" +
+        "function dispatch(o, k) { return o.eval(k); }\n" +
+        "const list = [new A(3), new B(4), new C(5), new D(6)];\n" +
+        "let sum = 0;\n" +
+        "for (let i = 0; i < 3000; i++) {\n" +
+        "  sum += dispatch(list[i & 3], i & 7);\n" +
+        "}\n" +
+        "// 5th unseen shape hits fallback cleanly\n" +
+        "sum += dispatch(new E(10), 2);\n" +
+        "String(sum);\n"
+    let out = evalBoth("chainedPolyShapeDispatch", src, 0)
+    assertTrue(out == "48052", "expected 48052, got " + out)
+}
+
+// 7. L2_MOD_I32 magic-multiply + cold negative / -0 fallback
+fn testModI32MagicMulAndNegativeZero() {
+    let src =
+        "function mod1000(x) { return (x | 0) % 1000; }\n" +
+        "function mod7(x) { return (x | 0) % 7; }\n" +
+        "function umod1000(x) { return (x >>> 0) % 1000; }\n" +
+        "let sum = 0;\n" +
+        "for (let i = 0; i < 3000; i++) {\n" +
+        "  sum += mod1000(i * 13 + 7);\n" +
+        "  sum += mod7(i - 1500);\n" +
+        "  sum += umod1000(i * 17);\n" +
+        "}\n" +
+        "const zeroOk = (mod1000(-1000) === 0) && (mod7(-14) === 0) && (mod1000(0) === 0);\n" +
+        "const negRemOk = (mod1000(-1007) === -7) && (mod1000(-1) === -1) && (mod7(-15) === -1);\n" +
+        "sum + ':' + zeroOk + ':' + negRemOk;\n"
+    let out = evalBoth("modI32MagicMul", src, 0)
+    assertTrue(out == "2996998:true:true", "expected 2996998:true:true, got " + out)
+}
+
+// 8. Vectorized SSE2 arrPushGrow + inline chunk-0 stPropSlow slotRepJoin + GC spill-reload peephole
+fn testArrPushGrowSlotRepJoinAndSpillPeephole() {
+    let src =
+        "function makePoly(mode, v) {\n" +
+        "  let o = {};\n" +
+        "  o.a = mode === 0 ? v : (mode === 1 ? v + 0.5 : { inner: v });\n" +
+        "  o.b = v * 2;\n" +
+        "  o.c = mode === 2 ? ('s_' + v) : v;\n" +
+        "  return o;\n" +
+        "}\n" +
+        "function helper(a, b, c, d) {\n" +
+        "  return a.a + b.b + c.b + d.b;\n" +
+        "}\n" +
+        "function highPressure(n) {\n" +
+        "  let arr = [];\n" +
+        "  let total = 0;\n" +
+        "  for (let i = 0; i < n; i++) {\n" +
+        "    let o1 = makePoly(0, i);\n" +
+        "    let o2 = makePoly(1, i);\n" +
+        "    let o3 = makePoly(2, i);\n" +
+        "    let o4 = makePoly(0, i + 1);\n" +
+        "    arr.push(o3);\n" +
+        "    total += helper(o1, o2, o3, o4);\n" +
+        "  }\n" +
+        "  let verified = 0;\n" +
+        "  for (let i = 0; i < arr.length; i++) {\n" +
+        "    if (arr[i].a.inner === i && arr[i].c === 's_' + i) verified++;\n" +
+        "  }\n" +
+        "  return total + ':' + arr.length + ':' + verified;\n" +
+        "}\n" +
+        "let out = '';\n" +
+        "for (let r = 0; r < 12; r++) out = highPressure(300);\n" +
+        "out;\n"
+    let out = evalBoth("arrPushGrowSlotRepJoinSpill", src, 65536)
+    assertTrue(out == "314550:300:300", "expected 314550:300:300, got " + out)
+}
+
+fn main() {
+    testHasOwnPropFastCache()
+    println("  [PASS] 1. hasOwnPropFastCache")
+    testInstanceofGlobalFoldingAndDeopt()
+    println("  [PASS] 2. instanceofGlobalFoldingAndDeopt")
+    testSchemaNotNumContractAndGcSoundness()
+    println("  [PASS] 3. schemaNotNumContractAndGcSoundness")
+    testSchemaGuaranteedOvPtrAndDeleteDeopt()
+    println("  [PASS] 4. schemaGuaranteedOvPtrAndDeleteDeopt")
+    testStrictEqAndBranchFusion()
+    println("  [PASS] 5. strictEqAndBranchFusion")
+    testChainedPolyShapeDispatch()
+    println("  [PASS] 6. chainedPolyShapeDispatch")
+    testModI32MagicMulAndNegativeZero()
+    println("  [PASS] 7. modI32MagicMulAndNegativeZero")
+    testArrPushGrowSlotRepJoinAndSpillPeephole()
+    println("  [PASS] 8. arrPushGrowSlotRepJoinAndSpillPeephole")
+    println("PASS test_wave4a3 (8/8)")
+}

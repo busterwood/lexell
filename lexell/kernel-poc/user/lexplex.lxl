@@ -2,7 +2,9 @@
 // Subcommands: daemon (default), keygen, sign, ctl.
 
 import "task"
+import "net"
 import "udp"
+import "ffi"
 import "io"
 import "os"
 import "fs"
@@ -199,6 +201,153 @@ fn runCtl(args: &[]str): int {
     return 1
 }
 
+type WatchSupArg = record {
+    nodeId: int
+    httpPort: int
+    clusterPeers: task.Shared[rt.ClusterPeers]
+    rt: task.Shared[rt.RuntimeState]
+    stopFlag: task.Shared[conf.StopBox]
+}
+
+fn findLexWatchBin(): str {
+    let envBin = os.envOr("LEXWATCH_BIN", "")
+    if len(envBin) > 0 && fs.exists(&envBin) { return envBin }
+    if fs.exists("/usr/bin/lexwatch") { return "/usr/bin/lexwatch" }
+    if fs.exists("/bin/lexwatch") { return "/bin/lexwatch" }
+    return ""
+}
+
+fn watchSupervisorTask(a: WatchSupArg): int {
+    let bin = findLexWatchBin()
+    if len(bin) == 0 { return 0 }
+    var wAddr = ""
+    var wSec = ""
+    a.rt.with(fn(r: mut &rt.RuntimeState) {
+        wAddr = r.watchAddr.clone()
+        wSec = r.watchAuthSecret.clone()
+    })
+    if len(wAddr) == 0 { return 0 }
+    let dataDir = os.envOr("LEXWATCH_DATA_DIR", "/mnt/var/lexwatch")
+    let _mkD = fs.mkdirAll(&dataDir)
+    let _chD = fs.chmod(&dataDir, 448) // 0700
+    let secFile = dataDir + "/.auth.secret"
+    if len(wSec) > 0 {
+        let tmpSec = secFile + ".tmp"
+        let _ws = io.write(&tmpSec, &(wSec + "\n"))
+        let _cs = fs.chmod(&tmpSec, 384) // 0600 before atomic rename
+        let _rs = fs.rename(&tmpSec, &secFile)
+    }
+    let otlpSock = dataDir + "/otlp.sock"
+    var peersCsv = ""
+    let watchPort = a.httpPort + 6
+    a.clusterPeers.with(fn(cp: mut &rt.ClusterPeers) {
+        for p in &cp.peers {
+            if p.id != a.nodeId && len(p.ip) > 0 {
+                if len(peersCsv) > 0 { peersCsv += "," }
+                peersCsv += p.ip + ":" + watchPort.toStr()
+            }
+        }
+    })
+    var childPid: i32 = i32(0)
+
+    while !conf.isStopping(&a.stopFlag) {
+        if childPid <= i32(0) {
+            let cBin = conf.cStrBytes(&bin)
+            let nodeFlag = "--node=" + a.nodeId.toStr()
+            let peersFlag = "--peers=" + peersCsv
+            let pid = conf.procFork()
+            if pid == i32(0) {
+                // Close inherited LexPlex Raft/secret/socket FDs before exec (H3)!
+                for fd in 3..128 { let _cf = conf.fdClose(i32(fd)) }
+                let m0 = ffi.cstr(&bin)
+                let m1 = ffi.cstr("--serve"); let m2 = ffi.cstr(&wAddr)
+                let m3 = ffi.cstr("--data-dir"); let m4 = ffi.cstr(&dataDir)
+                let m5 = ffi.cstr(&nodeFlag)
+                let m6 = ffi.cstr("--cores=2")
+                let m7 = ffi.cstr("--auth-secret-file"); let m8 = ffi.cstr(&secFile)
+                let m9 = ffi.cstr("--otlp-sock"); let m10 = ffi.cstr(&otlpSock)
+                let m11 = ffi.cstr(&peersFlag)
+                let mNull = ffi.alloc(8)
+                let argv: []ptr = [
+                    m0.ptr(), m1.ptr(), m2.ptr(), m3.ptr(), m4.ptr(), m5.ptr(),
+                    m6.ptr(), m7.ptr(), m8.ptr(), m9.ptr(), m10.ptr(), m11.ptr(),
+                    mNull.getPtr(0)
+                ]
+                let _ex = conf.procExecv(&cBin, &argv)
+                conf.procExit(i32(127))
+            }
+            if pid > i32(0) {
+                childPid = pid
+                println("[lexplex node " + a.nodeId.toStr() + "] supervised lexwatch pid=" + int(pid).toStr() + " addr=" + wAddr)
+                // Wait up to 2s for LexWatch readiness before syncing active grants + running services (H3)
+                for _w in 0..20 {
+                    let _sl = task.sleep(100)
+                    match net.connectFor(&wAddr, 100) {
+                        Ok(_) { break }
+                        Err(_) {}
+                    }
+                }
+                var grants: []conf.TeamGrant = []
+                var svcs: []rt.ManagedSvc = []
+                a.rt.with(fn(r: mut &rt.RuntimeState) {
+                    for k in r.teams.keys() {
+                        match r.teams.get(&k) {
+                            Some(g) { if !conf.optBool(&g.revoked, false) { append(mut &grants, g.clone()) } }
+                            None {}
+                        }
+                    }
+                    for m in &r.managed {
+                        if m.pid > i32(0) && len(m.name) > 0 {
+                            append(mut &svcs, rt.ManagedSvc{
+                                name: m.name.clone(), pid: m.pid, serviceId: m.serviceId, generation: m.generation,
+                                svcSlot: m.svcSlot, teamId: m.teamId, teamName: m.teamName.clone(), rootDir: m.rootDir.clone(),
+                                uid: m.uid, gid: m.gid, capsMask: m.capsMask, memLimitPages: m.memLimitPages,
+                                maxTasks: m.maxTasks, isolationFlags: m.isolationFlags, logicalPort: m.logicalPort,
+                                vipU32: m.vipU32, vipIp: m.vipIp.clone(), vipPort: m.vipPort,
+                                targetNode: m.targetNode, targetPort: m.targetPort, standbyNode: m.standbyNode,
+                                standbyReplPort: m.standbyReplPort, witnessNode: m.witnessNode,
+                                qosClass: m.qosClass, coupling: m.coupling, partitionPolicy: m.partitionPolicy,
+                                deterministicPair: m.deterministicPair, role: m.role.clone(), fenced: m.fenced,
+                                leaseExpiryMs: m.leaseExpiryMs, lastRenewMs: m.lastRenewMs,
+                                surviveKeptAlive: m.surviveKeptAlive, surviveVerified: m.surviveVerified,
+                                service: m.service.clone(), spawnId: m.spawnId.clone(), result: "",
+                                launch: rt.Launch{execPath: m.launch.execPath.clone(), args: [], auxPort: m.launch.auxPort},
+                                startedMs: m.startedMs, backoffMs: m.backoffMs, restartAtMs: m.restartAtMs,
+                                probeUntilMs: m.probeUntilMs, asPrimary: m.asPrimary, primaryGen: m.primaryGen
+                            })
+                        }
+                    }
+                })
+                for g in &grants { rt.watchNotifyTenant(&wAddr, &wSec, g) }
+                for m in &svcs {
+                    let elfP = if len(m.rootDir) > 0 && len(m.launch.execPath) > 0 { m.rootDir + m.launch.execPath } else { m.launch.execPath.clone() }
+                    rt.watchNotifyService(&a.rt, &m.name, m.serviceId, m.teamId, &m.teamName, &elfP, m.qosClass, m.coupling)
+                }
+            }
+        } else {
+            var st: i32 = 0
+            let w = conf.procWaitpid(childPid, mut &st, i32(1))
+            if w == childPid {
+                childPid = i32(0)
+                eprintln("[lexplex node " + a.nodeId.toStr() + "] lexwatch exited; restarting in 1s")
+                let _sl2 = task.sleep(1000)
+                continue
+            }
+        }
+        let _sl3 = task.sleep(500)
+    }
+    if childPid > i32(0) {
+        // Send SIGTERM and wait up to 2s for graceful encrypted checkpoint + kernel detach (H3)
+        let _k = conf.procKill(childPid, i32(15))
+        for _gt in 0..40 {
+            var st2: i32 = 0
+            if conf.procWaitpid(childPid, mut &st2, i32(1)) == childPid { break }
+            let _sw = task.sleep(50)
+        }
+    }
+    return 0
+}
+
 fn runDaemon(confPath: &str, sntpServer: &str, cliProfile: Option[hyb.CryptoProfile]): int {
     let cfgR = conf.loadConf(confPath, cliProfile)
     if cfgR.isErr() { eprintln("lexplex: " + cfgR.unwrapErr()); return 1 }
@@ -285,7 +434,10 @@ fn runDaemon(confPath: &str, sntpServer: &str, cliProfile: Option[hyb.CryptoProf
         svcSlots: newFastMap(), requireSrcSlot: false, nodeWeights: [], aclRefused: "", vipPublishing: false, l4Ports: [], l4Fds: [],
         netRules: newFastMap(), zonesHash: "", netVersion: 0, netApplied: newFastMap(),
         zones: zones.emptyDb(), nodesNamed: false, shareRows: "", sharesGiven: false, kernelSwaps: 0, ingressTerms: newFastMap(), openPorts: [], mesh: meshSt.share(),
-        desired: rt.newDesired()
+        desired: rt.newDesired(),
+        ffdcCaptureOverrides: newFastMap(),
+        watchAddr: os.envOr("LEXWATCH_ADDR", "127.0.0.1:" + (cfg.httpPort + 6).toStr()),
+        watchAuthSecret: conf.toHex(&ch.randomBytes(32).unwrapOr(array(32, byte(0x3a))))
     })
 
     let rootPubHex = conf.toHex(&cfg.operatorRootPub)
@@ -383,6 +535,10 @@ fn runDaemon(confPath: &str, sntpServer: &str, cliProfile: Option[hyb.CryptoProf
         s.spawn(services.superviseTask, services.ManagerArg{
             cfg: cfg.clone(), clusterPeers: clusterPeers.share(), gossip: gossipSt.share(),
             dns: dnsSt.share(), stopFlag: stopFlag.share(), rt: rtSt.share()
+        })
+        s.spawn(watchSupervisorTask, WatchSupArg{
+            nodeId: cfg.nodeId, httpPort: cfg.httpPort, clusterPeers: clusterPeers.share(),
+            rt: rtSt.share(), stopFlag: stopFlag.share()
         })
         if cfg.nodeId == 0 {
             s.spawn(api.syslogCollectorTask, api.SyslogArg{

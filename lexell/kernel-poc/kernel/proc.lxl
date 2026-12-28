@@ -929,7 +929,10 @@ pub fn wakeNativeRingOwnerIfParked(core: mut &tcb.CoreLocal) {
     match core.tcbPtr(oIdx)[0].state {
         tcb.TaskState.Waiting {
             match core.tcbPtr(oIdx)[0].cont {
-                tcb.SyscallCont.None { core.enqueueReadySlot(u16(core.nativeRing.ownerTcbIdx)) }
+                tcb.SyscallCont.None {
+                    cold.watchNvmeComplete(core, arch.PhysMapper.new(core.hhdmBase), oIdx)
+                    core.enqueueReadySlot(u16(core.nativeRing.ownerTcbIdx))
+                }
                 else {}
             }
         }
@@ -7456,6 +7459,7 @@ fn handleMigrateExecAck(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm
     freeDynFpuIfNeeded(core, pm, stubSlot)
     let oldCr3 = core.tcbPtrRo(stubSlot)[0].regs.cr3
     if oldCr3 != 0 && oldCr3 != core.kernelCr3 {
+        detachTelemetryEverywhere(core, pm, oldCr3)
         cold.of(core)[0].clearSharedFileMapsForCr3(oldCr3)
         flushLocalCr3(core, oldCr3)
         if arch.cr3Phys(core.activeCr3) == oldCr3 && core.kernelCr3 != 0 {
@@ -7521,6 +7525,10 @@ fn handleInboundMsgExt(
             if core.net.mesh.active && !core.net.mesh.busy && core.net.mesh.attachId == ring.getU32LE(&msg.payload, 0) {
                 meshring.detach(mut &core.net.mesh, mut &core.pool, pm)
             }
+        }
+        ring.OP_WATCH_DETACH     {
+            let cr3Phys = ring.getU64LE(&msg.payload, 0)
+            cold.detachTelemetryForCr3(core, pm, cr3Phys)
         }
         ring.OP_NETPOL_ACK       {
             var done = cold.ofRo(core)[0].vipPublish
@@ -10156,6 +10164,26 @@ fn cleanupExecvePreCr3(
     return core.tcbPtr(idx)[0].regs.cr3
 }
 
+fn detachTelemetryEverywhere(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, cr3: u64) {
+    if cr3 == 0 || cr3 == core.kernelCr3 { return }
+    cold.detachTelemetryForCr3(core, pm, cr3)
+    if core.cpuCount > 1 && core.dynArenaBase != 0 {
+        let physCr3 = arch.cr3Phys(cr3)
+        var p: [48]byte = [0; 48]
+        ring.putU64LE(mut &p, 0, physCr3)
+        for c in 0..int(core.cpuCount) {
+            if byte(c) == core.coreId { continue }
+            let rcVa = core.remoteCoreRo(c)[0].coldVa
+            if rcVa == 0 { continue }
+            let rcd = arch.virtSlice[cold.CoreColdState](rcVa, 1)
+            if (rcd[0].telemetry.active != 0 && rcd[0].telemetry.cr3 == physCr3) ||
+               (rcd[0].netwatch.active != 0 && rcd[0].netwatch.cr3 == physCr3) {
+                let _ = core.pushPeerMsg(byte(c), ring.msgWithPayloadUrgent(ring.OP_WATCH_DETACH, core.coreId, byte(8), p))
+            }
+        }
+    }
+}
+
 fn finishExecveSwapCommit(
     core: mut &tcb.CoreLocal,
     pm: arch.PhysMapper,
@@ -10165,6 +10193,7 @@ fn finishExecveSwapCommit(
     normSlice: &[byte]
 ) {
     if oldCr3 != 0 && oldCr3 != core.kernelCr3 {
+        detachTelemetryEverywhere(core, pm, oldCr3)
         cold.of(core)[0].clearSharedFileMapsForCr3(oldCr3)
         flushLocalCr3(core, oldCr3)
         if arch.cr3Phys(core.activeCr3) == oldCr3 && core.kernelCr3 != 0 {
@@ -10841,6 +10870,7 @@ pub fn terminateTask(
     exitCode: u64,
     termSig: u64
 ) {
+    cold.emitProcessExit(core, pm, idx, exitCode, termSig)
     core.eevdfRemoveSlot(u16(idx))
     if core.nativeRing.active && core.nativeRing.ownerTcbIdx == byte(idx) {
         core.nativeRing.reset()
@@ -10876,6 +10906,9 @@ pub fn terminateTask(
     }
 
     let taskCr3 = core.tcbPtr(idx)[0].regs.cr3
+    if !wasThread {
+        detachTelemetryEverywhere(core, pm, taskCr3)
+    }
     exitRobustList(core, txPeer, pm, idx)
     if taskCr3 != 0 && taskCr3 != core.kernelCr3 {
         cold.of(core)[0].clearSharedFileMapsForCr3(taskCr3)
@@ -11709,7 +11742,7 @@ pub fn captureUserCrashIfFatal(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, id
 
     if cr3 != 0 && rsp >= 0x1000 && rsp < vm.USER_CANONICAL_LIMIT - 16 {
         var stackBuf: [16]byte = [0; 16]
-        if uaccess.copyFromUser(pm, cr3, rsp, mut &stackBuf) {
+        if uaccess.copyFromUserRamNoAlloc(pm, cr3, rsp, mut &stackBuf) {
             for k in 0..16 {
                 rec.stackTop[k] = stackBuf[k]
             }
@@ -11724,7 +11757,7 @@ pub fn captureUserCrashIfFatal(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, id
             if curRbp < 0x1000 || curRbp >= vm.USER_CANONICAL_LIMIT - 16 || (curRbp & 7) != 0 {
                 break
             }
-            if !uaccess.copyFromUser(pm, cr3, curRbp, mut &pairBuf) {
+            if !uaccess.copyFromUserRamNoAlloc(pm, cr3, curRbp, mut &pairBuf) {
                 break
             }
             let nextRbp = ring.getU64LE(&pairBuf, 0)
@@ -11741,7 +11774,10 @@ pub fn captureUserCrashIfFatal(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, id
         }
     }
     rec.frameCount = byte(fc)
+    let crashFaultCode = rec.faultCode
+    let crashCr2 = rec.cr2
     arch.storeReleaseU32(mut &cd[0].userCrashes.writeSeq, seq +% 1)
+    cold.emitCrashSignal(core, pm, idx, termSig, crashFaultCode, crashCr2, false)
 }
 
 pub fn exitGroupOnly(
@@ -11881,6 +11917,8 @@ fn recordOomFfdc(core: mut &tcb.CoreLocal, victimIdx: int, requesterIdx: int) {
         whereStr.bytes(),
         msgStr.bytes()
     )
+    let pmOom = arch.PhysMapper.newWithInvpcid(core.hhdmBase, core.hasInvpcid != 0)
+    cold.emitCrashSignal(core, pmOom, victimIdx, u64(9), i32(0), u64(0), true)
 }
 
 pub fn tryOomReclaim(
@@ -12006,6 +12044,7 @@ pub fn killAndCleanupFaultedTcb(
         }
         takeCallerAway(core, idx)
         if !core.tcbPtr(idx)[0].isThread {
+            detachTelemetryEverywhere(core, pm, taskCr3)
             cold.of(core)[0].clearSharedFileMapsForCr3(taskCr3)
             if awaitCallerMemory(core, taskCr3) {
                 let _freed = vm.freeUserAddressSpace(mut &core.pool, pm, taskCr3)

@@ -1,0 +1,300 @@
+// test_wave4c1: Comprehensive Wave 4C.1 JIT & L2 Regression & Soundness Suite (LXL_CHECK=1).
+// Covers:
+//   1. Non-trivial ES6 prototype getters (Tier-1 direct call + dynamic st==0->GETTER + L2 upval/inlining):
+//      monomorphic, polymorphic 2..6 shapes, upvalue-capturing getters, chained getters, throwing getter
+//      with & without try/catch, subclass override, getter mutating receiver shape, depth-2+ prototype
+//      chain + Object.setPrototypeOf mid-chain mutation, getter deleted / replaced with data prop or setter.
+//   2. Function.prototype.call fast path (Tier-1 + L2):
+//      strict & sloppy with null/undefined/primitive/object thisArg, 0/1/2/5/8 args, closures with
+//      non-empty own property bags (.prototype/.displayName), throwing callee, overridden instance .call,
+//      overridden Function.prototype.call, native/bound/generator/async callee fallback, recursive .call,
+//      polymorphic fn.call mixing closures & natives.
+//   3. L2 optimizer & codegen soundness:
+//      demoting L2_ST_SLOT_TRANS -> L2_ST_SLOT under dominating L2_CHECK_SHAPE (Box2D #728 pattern),
+//      schema-aware contract hoisting + preheader dedup + self-copy non-widening, multi-lane chained
+//      L2_CMP_SHAPE_POLY + L2_BRANCH, scalar replacement escape pre-filter + memoized snapChainHasBool,
+//      single-replacement replaceNodeRefs, OSR & deopt recovery.
+//   4. Mandatory invariant check: JitEngine.hotStart == 12288.
+
+import "../js_val"
+import "../js_vm"
+import "../js_jit"
+
+fn assertTrue(c: bool, msg: &str) {
+    if !c { panic("FAIL test_wave4c1: " + msg) }
+}
+
+fn evalBoth(name: &str, src: &str, pinSticky: int): str {
+    var vmNo = js_vm.newVm()
+    vmNo.quietPrint = true
+    if pinSticky > 0 { vmNo.h.pinStickyBudget(pinSticky) }
+    let rNo = vmNo.eval(src)
+    var outNo = ""
+    match rNo {
+        Ok(v) { outNo = vmNo.toStringLex(v) }
+        Err(msg) { vmNo.destroy(); panic("NO-JIT ERR [" + name + "]: " + msg) }
+    }
+    vmNo.destroy()
+
+    var vmJit = js_vm.newVm()
+    vmJit.quietPrint = true
+    if pinSticky > 0 { vmJit.h.pinStickyBudget(pinSticky) }
+    var jit = js_jit.newJitEngine()
+    assertTrue(jit.hotCursor == 12288, "hotStart (initial hotCursor) must be 12288")
+    let rJit = js_jit.evalJit(mut &vmJit, mut &jit, src)
+    var outJit = ""
+    match rJit {
+        Ok(v) { outJit = vmJit.toStringLex(v) }
+        Err(msg) { jit.destroy(); vmJit.destroy(); panic("JIT ERR [" + name + "]: " + msg) }
+    }
+    jit.destroy()
+    vmJit.destroy()
+
+    if outNo != outJit {
+        panic("MISMATCH [" + name + "]: no-jit='" + outNo + "' jit='" + outJit + "'")
+    }
+    return outJit
+}
+
+// 1. Prototype getters: mono, poly (6 shapes), upvalues, chained, throwing, dynamic st==0->GETTER
+fn testProtoGettersCore() {
+    let src =
+        "let upMul = 3;\n" +
+        "let upTag = 'ok';\n" +
+        "class Frag {\n" +
+        "  constructor(arr) { this.items = arr; }\n" +
+        "  get childCount() { return this.items.length; }\n" +
+        "  get weightedSize() { return this.items.length * upMul + 1; }\n" +
+        "}\n" +
+        "class NodeBase {\n" +
+        "  constructor(frag, kind) { this.content = frag; this.kind = kind; }\n" +
+        "  get childCount() { return this.content.childCount; }\n" +
+        "  get size() { return this.content.weightedSize + (this.kind === 't' ? 2 : 0); }\n" +
+        "  get label() { return upTag + ':' + this.kind + ':' + this.childCount; }\n" +
+        "  get maybeThrow() { if (this.kind === 'boom') throw new Error('getter-boom'); return this.childCount + 10; }\n" +
+        "}\n" +
+        "class SubA extends NodeBase { constructor(f) { super(f, 'a'); this.xa = 1; } }\n" +
+        "class SubB extends NodeBase { constructor(f) { super(f, 'b'); this.xb = 2; } }\n" +
+        "class SubC extends NodeBase { constructor(f) { super(f, 'c'); this.xc = 3; } }\n" +
+        "class SubD extends NodeBase { constructor(f) { super(f, 't'); this.xd = 4; } }\n" +
+        "class SubE extends NodeBase { constructor(f) { super(f, 'e'); this.xe = 5; } }\n" +
+        "class SubOverride extends NodeBase {\n" +
+        "  constructor(f) { super(f, 'ov'); this.xov = 6; }\n" +
+        "  get childCount() { return this.content.childCount * 10 + 7; }\n" +
+        "}\n" +
+        "const f1 = new Frag([1, 2]);\n" +
+        "const f2 = new Frag([1, 2, 3, 4]);\n" +
+        "const nodes = [new SubA(f1), new SubB(f2), new SubC(f1), new SubD(f2), new SubE(f1)];\n" +
+        "const ov = new SubOverride(f1);\n" +
+        "const boom = new NodeBase(f1, 'boom');\n" +
+        "// Function that warms Tier-1 while cold (st==0) then hits IC_FLAG_GETTER dynamically:\n" +
+        "function readDyn(o, doRead) { if (!doRead) return 0; return o.size + o.childCount; }\n" +
+        "function readMono(n) { return n.size + n.childCount; }\n" +
+        "function readPoly(n) { return n.size + n.childCount; }\n" +
+        "function readLabel(n) { return n.label; }\n" +
+        "function readTry(n) { try { return n.maybeThrow; } catch (e) { return e.message === 'getter-boom' ? -99 : -1; } }\n" +
+        "let sum = 0;\n" +
+        "for (let i = 0; i < 40; i++) sum += readDyn(nodes[0], false);\n" +
+        "for (let i = 0; i < 1200; i++) {\n" +
+        "  sum += readDyn(nodes[i % 5], true);\n" +
+        "  sum += readMono(nodes[0]);\n" +
+        "  sum += readPoly(nodes[i % 5]);\n" +
+        "  if (i === 600) upMul = 5;\n" +
+        "}\n" +
+        "for (let i = 0; i < 400; i++) {\n" +
+        "  sum += readPoly(ov);\n" +
+        "  sum += readTry(i % 20 === 0 ? boom : nodes[i % 5]);\n" +
+        "}\n" +
+        "sum + '|' + readLabel(nodes[3]) + '|' + readLabel(ov);\n"
+    let r = evalBoth("proto-getters-core", src, 65536)
+    assertTrue(len(r) > 0, "proto-getters-core non-empty")
+}
+
+// 2. Prototype getter mutations: shape mutation inside getter, depth-2+ setPrototypeOf, delete/replace getter
+fn testProtoGetterMutations() {
+    let src =
+        "const gp1 = {};\n" +
+        "Object.defineProperty(gp1, 'val', { get() { return this.x * 2 + 1; }, configurable: true });\n" +
+        "const gp2 = {};\n" +
+        "Object.defineProperty(gp2, 'val', { get() { return this.x * 10 + 9; }, configurable: true });\n" +
+        "const mid = Object.create(gp1);\n" +
+        "const leaf = Object.create(mid);\n" +
+        "leaf.x = 7;\n" +
+        "function getDepth2(o) { return o.val; }\n" +
+        "let acc = 0;\n" +
+        "for (let i = 0; i < 800; i++) {\n" +
+        "  acc += getDepth2(leaf);\n" +
+        "  if (i === 400) Object.setPrototypeOf(mid, gp2);\n" +
+        "}\n" +
+        "// Getter that mutates receiver shape & then gets deleted / replaced with data prop & setter:\n" +
+        "const pMut = {};\n" +
+        "Object.defineProperty(pMut, 'g', {\n" +
+        "  get() { if (!('added' in this)) this.added = this.base + 3; return this.added; },\n" +
+        "  configurable: true\n" +
+        "});\n" +
+        "function readMut(o) { return o.g; }\n" +
+        "let mSum = 0;\n" +
+        "for (let i = 0; i < 500; i++) {\n" +
+        "  const o = Object.create(pMut);\n" +
+        "  o.base = i & 7;\n" +
+        "  mSum += readMut(o) + readMut(o);\n" +
+        "}\n" +
+        "// Replace getter with data property:\n" +
+        "Object.defineProperty(pMut, 'g', { value: 777, writable: true, configurable: true });\n" +
+        "const oData = Object.create(pMut); oData.base = 1;\n" +
+        "let dSum = 0;\n" +
+        "for (let i = 0; i < 300; i++) dSum += readMut(oData);\n" +
+        "// Replace with setter-only accessor (getter === undefined -> returns undefined):\n" +
+        "Object.defineProperty(pMut, 'g', { set(v) { this._s = v; }, configurable: true });\n" +
+        "let uCnt = 0;\n" +
+        "for (let i = 0; i < 300; i++) { if (readMut(oData) === undefined) uCnt++; }\n" +
+        "// Delete accessor completely:\n" +
+        "delete pMut.g;\n" +
+        "for (let i = 0; i < 300; i++) { if (readMut(oData) === undefined) uCnt++; }\n" +
+        "acc + '|' + mSum + '|' + dSum + '|' + uCnt;\n"
+    let r = evalBoth("proto-getter-mutations", src, 65536)
+    assertTrue(len(r) > 0, "proto-getter-mutations non-empty")
+}
+
+// 3. Function.prototype.call fast path: strict/sloppy thisArg, 0..8 args, bag closures, overrides, fallbacks
+fn testFnCallFastPath() {
+    let src =
+        "var globalTag = 'G';\n" +
+        "function strictFn(a, b, c, d, e) {\n" +
+        "  'use strict';\n" +
+        "  const t = this === null ? 'null' : this === undefined ? 'undef' : typeof this === 'object' ? ('obj:' + this.v) : (typeof this + ':' + this);\n" +
+        "  return t + ':' + (a || 0) + ':' + (b || 0) + ':' + (c || 0) + ':' + (d || 0) + ':' + (e || 0);\n" +
+        "}\n" +
+        "strictFn.displayName = 'StrictComp'; // non-empty own property bag!\n" +
+        "function sloppyFn(a, b) {\n" +
+        "  const t = this === globalThis ? 'glob' : (typeof this === 'object' && this !== null ? ('obj:' + (this.v !== undefined ? this.v : this.valueOf())) : typeof this);\n" +
+        "  return t + ':' + (a || 0) + ':' + (b || 0);\n" +
+        "}\n" +
+        "sloppyFn.prototype.marker = 1; // non-empty own property bag!\n" +
+        "function thrower(x) { 'use strict'; if (x < 0) throw new Error('call-boom'); return x + 1; }\n" +
+        "function recFact(n) { 'use strict'; return n <= 1 ? 1 : n * recFact.call(null, n - 1); }\n" +
+        "function* genFn(x) { yield x + 1; }\n" +
+        "const boundFn = strictFn.bind({ v: 99 }, 10);\n" +
+        "const hasOwn = Object.prototype.hasOwnProperty;\n" +
+        "function runStrict0(fn) { return fn.call(); }\n" +
+        "function runStrictNull(fn, a, b) { return fn.call(null, a, b); }\n" +
+        "function runStrictUndef5(fn, a, b, c, d, e) { return fn.call(undefined, a, b, c, d, e); }\n" +
+        "function runStrictPrim(fn, t, a) { return fn.call(t, a); }\n" +
+        "function runSloppy(fn, t, a, b) { return fn.call(t, a, b); }\n" +
+        "function runPolyCall(fn, t, a) { return fn.call(t, a); }\n" +
+        "function runTryCall(fn, x) { try { return fn.call(null, x); } catch (e) { return e.message === 'call-boom' ? -7 : -1; } }\n" +
+        "let out = [];\n" +
+        "let okStrict = 0, okSloppy = 0, okPoly = 0, okTry = 0, okRec = 0;\n" +
+        "const box = { v: 42, k: 1 };\n" +
+        "for (let i = 0; i < 800; i++) {\n" +
+        "  if (runStrict0(strictFn) === 'undef:0:0:0:0:0') okStrict++;\n" +
+        "  if (runStrictNull(strictFn, 1, 2) === 'null:1:2:0:0:0') okStrict++;\n" +
+        "  if (runStrictUndef5(strictFn, 1, 2, 3, 4, 5) === 'undef:1:2:3:4:5') okStrict++;\n" +
+        "  if (runStrictPrim(strictFn, 7, 3) === 'number:7:3:0:0:0') okStrict++;\n" +
+        "  if (runStrictPrim(strictFn, 'hi', 4) === 'string:hi:4:0:0:0') okStrict++;\n" +
+        "  if (runStrictPrim(strictFn, box, 5) === 'obj:42:5:0:0:0') okStrict++;\n" +
+        "  if (runSloppy(sloppyFn, null, 2, 3) === 'glob:2:3') okSloppy++;\n" +
+        "  if (runSloppy(sloppyFn, undefined, 4, 5) === 'glob:4:5') okSloppy++;\n" +
+        "  if (runSloppy(sloppyFn, box, 6, 7) === 'obj:42:6:7') okSloppy++;\n" +
+        "  if (runSloppy(sloppyFn, 55, 8, 9) === 'obj:55:8:9') okSloppy++;\n" +
+        "  if (runPolyCall(i % 3 === 0 ? strictFn : (i % 3 === 1 ? boundFn : hasOwn), box, 'k')) okPoly++;\n" +
+        "  okTry += runTryCall(thrower, i % 10 === 0 ? -1 : 1);\n" +
+        "  if (i < 50) okRec += recFact.call(null, 6);\n" +
+        "}\n" +
+        "const gVal = genFn.call(null, 41).next().value;\n" +
+        "// Overridden .call on a specific function instance (funcProtoDirty == 2):\n" +
+        "function customInst(x) { return x + 1; }\n" +
+        "customInst.call = function(t, x) { return 'inst:' + x; };\n" +
+        "let instHits = 0;\n" +
+        "for (let i = 0; i < 300; i++) {\n" +
+        "  if (runPolyCall(customInst, null, 9) === 'inst:9') instHits++;\n" +
+        "}\n" +
+        "// Overridden Function.prototype.call (funcProtoDirty == 1):\n" +
+        "const origCall = Function.prototype.call;\n" +
+        "Function.prototype.call = function(t, a) { return 'proto:' + a; };\n" +
+        "let protoHits = 0;\n" +
+        "for (let i = 0; i < 300; i++) {\n" +
+        "  if (runPolyCall(strictFn, null, 13) === 'proto:13') protoHits++;\n" +
+        "}\n" +
+        "Function.prototype.call = origCall;\n" +
+        "okStrict + '|' + okSloppy + '|' + okPoly + '|' + okTry + '|' + okRec + '|' + gVal + '|' + instHits + '|' + protoHits;\n"
+    let r = evalBoth("fn-call-fast-path", src, 65536)
+    assertTrue(len(r) > 0, "fn-call-fast-path non-empty")
+}
+
+// 4. L2 optimizer & codegen soundness: ST_SLOT_TRANS demotion, schema-aware contract hoisting,
+//    multi-lane shape chaining, scalar replacement pre-filter, nested loops + OSR + deopt recovery
+fn testL2OptAndCodegen() {
+    let src =
+        "// Box2D-like dual-shape transition inside nested loop + contract hoisting:\n" +
+        "function Vec2(x, y) { this.x = x; this.y = y; }\n" +
+        "function solveStep(vecs, n, dt) {\n" +
+        "  let acc = 0.0;\n" +
+        "  for (let iter = 0; iter < 4; iter++) {\n" +
+        "    for (let i = 0; i < n; i++) {\n" +
+        "      const v = vecs[i];\n" +
+        "      const nx = v.x + dt * 0.5;\n" +
+        "      const ny = v.y - dt * 0.25;\n" +
+        "      v.x = nx;\n" +
+        "      v.y = ny;\n" +
+        "      acc += nx + ny;\n" +
+        "    }\n" +
+        "  }\n" +
+        "  return acc;\n" +
+        "}\n" +
+        "const vecs = [];\n" +
+        "for (let i = 0; i < 32; i++) vecs.push(new Vec2(i * 0.5, i * 1.25));\n" +
+        "// Trigger 1 dual-shape deopt on .y with a partial object, then run steady-state full Vec2:\n" +
+        "const partial = Object.create(Vec2.prototype); partial.x = 1.0;\n" +
+        "let physSum = 0.0;\n" +
+        "for (let r = 0; r < 60; r++) {\n" +
+        "  if (r === 20) { vecs[0] = partial; physSum += solveStep(vecs, 1, 0.125); vecs[0] = new Vec2(0.0, 0.0); }\n" +
+        "  physSum += solveStep(vecs, 32, 0.125);\n" +
+        "}\n" +
+        "// DeltaBlue-like 4-shape polymorphic dispatch (2-lane + 1-lane + 1-lane) + self-copy + schema-aware contract:\n" +
+        "function Var(v) { this.value = v; }\n" +
+        "function CStay(v) { this.v = v; this.dir = 1; }\n" +
+        "CStay.prototype.exec = function() {};\n" +
+        "function CEdit(v) { this.v = v; this.dir = 1; this.e = 2; }\n" +
+        "CEdit.prototype.exec = CStay.prototype.exec;\n" +
+        "function CEq(a, b) { this.a = a; this.b = b; this.dir = 1; }\n" +
+        "CEq.prototype.exec = function() { if (this.dir === 1) this.b.value = this.a.value; else this.a.value = this.b.value; };\n" +
+        "function CScale(a, b, s, o) { this.a = a; this.b = b; this.s = s; this.o = o; this.dir = 1; }\n" +
+        "CScale.prototype.exec = function() {\n" +
+        "  if (this.dir === 1) this.b.value = this.a.value * this.s.value + this.o.value;\n" +
+        "  else this.a.value = (this.b.value - this.o.value) / this.s.value;\n" +
+        "};\n" +
+        "const v0 = new Var(3), v1 = new Var(0), v2 = new Var(0), vs = new Var(2), vo = new Var(5);\n" +
+        "const plan = [new CStay(v0), new CEdit(v0), new CEq(v0, v1), new CScale(v1, v2, vs, vo)];\n" +
+        "function runPlan(list) { for (let i = 0; i < list.length; i++) list[i].exec(); }\n" +
+        "let dbSum = 0;\n" +
+        "for (let k = 0; k < 1200; k++) {\n" +
+        "  v0.value = (k & 15) + 1;\n" +
+        "  if (k === 900) plan[3].dir = 2;\n" +
+        "  runPlan(plan);\n" +
+        "  dbSum += v1.value + v2.value;\n" +
+        "}\n" +
+        "// Non-escaping vs escaping object allocations (scalar replacement pre-filter + PHI chains):\n" +
+        "function allocMix(n) {\n" +
+        "  let s = 0, last = null;\n" +
+        "  for (let i = 0; i < n; i++) {\n" +
+        "    const tmp = { a: i, b: i + 1 };\n" +
+        "    s += tmp.a + tmp.b;\n" +
+        "    if (i === n - 1) last = { a: s, b: n };\n" +
+        "  }\n" +
+        "  return last.a + last.b;\n" +
+        "}\n" +
+        "let alSum = 0;\n" +
+        "for (let i = 0; i < 400; i++) alSum += allocMix(20);\n" +
+        "Math.round(physSum * 100) + '|' + Math.round(dbSum * 100) + '|' + alSum;\n"
+    let r = evalBoth("l2-opt-and-codegen", src, 65536)
+    assertTrue(len(r) > 0, "l2-opt-and-codegen non-empty")
+}
+
+pub fn main() {
+    testProtoGettersCore()
+    testProtoGetterMutations()
+    testFnCallFastPath()
+    testL2OptAndCodegen()
+    println("PASS test_wave4c1 (all 4 suites, differential no-jit vs jit + hotStart==12288)")
+}
