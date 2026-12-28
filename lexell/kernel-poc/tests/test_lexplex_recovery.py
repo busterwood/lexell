@@ -197,7 +197,8 @@ def port_takeover(c: Cluster) -> None:
     deploy(c, "owner", 1, 2, 18092)
     qa = second_team(c)
     before = until("owner answers", 10, lambda: answers(c, "owner"))
-    pids = lambda: {answers(c, "owner") for _ in range(8)}
+    # Enough answers that both replicas are always among them: with 8 one was sometimes missed.
+    pids = lambda: {answers(c, "owner") for _ in range(40)}
     owned = pids()
     # Its second replica's port, so the range and not the first port decides.
     out = c.dev(*qa, "up", "-f", str(c.manifest("squat", 1, 1, 18093, team="qa")), ok=False)
