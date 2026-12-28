@@ -53,7 +53,7 @@ flowchart LR
 ```
 
 - **Ring-0 producers** (`kernel/telemetry.lxl`, `kernel/netwatch.lxl`, `kernel/cold.lxl`) never allocate heap memory, never acquire blocking locks (`0` `LOCK` or memory-operand `XCHG` instructions verified on every test run via `objdump`), never format strings, never parse DWARF, and never stall on a full ring.
-- **User-space `BatchBg` collector** (`user/lexwatch.lxl`) drops immediately to `QOS_BATCH_BG = 3` via `SYS_LEXELL_SET_ENCLAVE`, pins across cores via `sched_setaffinity`, drains `LifecycleControlRing` with strict priority ahead of `TelemetrySampleRing`, and isolates all `zstd` compression, Bloom hashing, `.eh_frame` parsing, and webhook delivery so telemetry bursts cannot degrade `LatencySla` tail latency.
+- **User-space `BatchBg` collector daemon** (`user/lexwatch.lxl`) drops immediately to `QOS_BATCH_BG = 3` via `SYS_LEXELL_SET_ENCLAVE`, runs a lock-free single-owner actor loop over `MultiTenantWatchHub` backed by encrypted `/mnt/var/lexwatch/<org>/<team>/` vaults (`.lwchunk` v2 logs + `.lwts` multi-resolution TSDB reloaded automatically across restarts), drains `LifecycleControlRing` with strict priority ahead of `TelemetrySampleRing`, listens on `AF_UNIX` for OTLP, emits periodic AES-256-GCM dead-man's-switch heartbeats, and is auto-supervised and PQC-proxied by `LexPlex` (`lexplex.lxl`, `lexplex_runtime.lxl`, `lexplex_services.lxl`, `lexplex_api.lxl`) with continuous supervisor pipe streaming and live `.eh_frame` registration on service spawn.
 
 ---
 
@@ -224,6 +224,9 @@ python3 lexell/kernel-poc/tests/test_lexwatch_multitenant.py
 
 # Multi-Resolution TSDB, 24h Seasonal Baselines, Encrypted .lwts & Live HTTP Probe GPU Charts
 python3 lexell/kernel-poc/tests/test_lexwatch_tsdb.py
+
+# 100% Real Production Daemon E2E (zero synthetic fixtures: live HTTP + real SIGABRT ELF + OTLP AF_UNIX + cold restart reload)
+python3 lexell/kernel-poc/tests/test_lexwatch_live_e2e.py
 
 # Full kernel subsystem regression suite (includes syscall compatibility doc check)
 python3 lexell/kernel-poc/tests/test_kernel_subsystems.py

@@ -221,8 +221,37 @@ pub fn newTenantVault(
         key32 = deriveTenantLogKey(masterKey32, orgName, teamName)
     }
     var store = logs.newColumnarLogStore(chunkTargetBytes, &dir)
-    if len(key32) == 32 || maxChunks > 0 {
+    if len(dir) > 0 && len(key32) == 32 {
+        match logs.openEncryptedColumnarLogStore(chunkTargetBytes, &dir, &tag, &key32, maxChunks) {
+            Ok(opened) { store = opened }
+            Err(_) { store.configureTenant(&tag, &key32, maxChunks) }
+        }
+    } else if len(key32) == 32 || maxChunks > 0 {
         store.configureTenant(&tag, &key32, maxChunks)
+    }
+    var tsStore = tsdb.newTsdbStore(&tag, &dir, &key32)
+    var latestTs: u64 = u64(0)
+    if len(dir) > 0 && len(key32) == 32 {
+        let tsPath = dir + "/metrics.lwts"
+        if fs.exists(&tsPath) {
+            match tsdb.loadEncryptedFile(&tsPath, &tag, &key32) {
+                Ok(loadedTs) {
+                    for s in &loadedTs.series {
+                        if len(s.b10s) > 0 && s.b10s[len(s.b10s) - 1].tsNs > latestTs {
+                            latestTs = s.b10s[len(s.b10s) - 1].tsNs
+                        }
+                        if len(s.b1m) > 0 && s.b1m[len(s.b1m) - 1].tsNs > latestTs {
+                            latestTs = s.b1m[len(s.b1m) - 1].tsNs
+                        }
+                    }
+                    for ev in &loadedTs.events {
+                        if ev.tsNs > latestTs { latestTs = ev.tsNs }
+                    }
+                    tsStore = loadedTs
+                }
+                Err(_) {}
+            }
+        }
     }
     return TenantVault{
         orgName: orgName.clone(),
@@ -245,8 +274,8 @@ pub fn newTenantVault(
         promRecords: 0,
         deadManRejected: u64(0),
         totalIngested: u64(0),
-        tsdb: tsdb.newTsdbStore(&tag, &dir, &key32),
-        latestTsNs: u64(0)
+        tsdb: tsStore,
+        latestTsNs: latestTs
     }
 }
 
@@ -545,6 +574,92 @@ pub fn (h: mut &MultiTenantWatchHub) ingestRingEvent(
     }
 }
 
+// Persist all open log staging chunks and encrypted .lwts time-series files to disk.
+pub fn (h: mut &MultiTenantWatchHub) checkpointAllToDisk(): int {
+    var saved = 0
+    for i in 0..len(h.vaults) {
+        if len(h.vaults[i].storageDir) == 0 { continue }
+        let _sl = h.vaults[i].logStore.sealChunk()
+        h.vaults[i].tsdb.flushRollups()
+        if len(h.vaults[i].encKey32) == 32 && (len(h.vaults[i].tsdb.series) > 0 || len(h.vaults[i].tsdb.events) > 0) {
+            let tsPath = h.vaults[i].storageDir + "/metrics.lwts"
+            if h.vaults[i].tsdb.saveEncryptedFile(&tsPath).isOk() {
+                saved += 1
+            }
+        }
+    }
+    return saved
+}
+
+// Discover & reopen existing <storageBaseDir>/<org>/<team> encrypted vaults on daemon restart.
+pub fn (h: mut &MultiTenantWatchHub) loadExistingTenantsFromDisk(): int {
+    if len(h.storageBaseDir) == 0 || !fs.isDir(&h.storageBaseDir) { return 0 }
+    var loaded = 0
+    let orgs = match fs.listNames(&h.storageBaseDir) {
+        Ok(xs) { xs }
+        Err(_) { return 0 }
+    }
+    for org in &orgs {
+        if !conf.isSafeName(org) || org == "_system" { continue }
+        let orgDir = h.storageBaseDir + "/" + org
+        if !fs.isDir(&orgDir) { continue }
+        let teams = match fs.listNames(&orgDir) {
+            Ok(ts) { ts }
+            Err(_) { continue }
+        }
+        for team in &teams {
+            if !conf.isSafeName(team) { continue }
+            let tDir = orgDir + "/" + team
+            if !fs.isDir(&tDir) { continue }
+            h.registerTenant(org, loaded + 1, team, h.defaultMaxChunks)
+            loaded += 1
+        }
+    }
+    return loaded
+}
+
+fn lowerAscii(s: &str): str {
+    let bs = s.bytes()
+    var out = array(len(bs), byte(0))
+    for i in 0..len(bs) {
+        let c = bs[i]
+        out[i] = if c >= byte('A') && c <= byte('Z') { byte(int(c) + 32) } else { c }
+    }
+    return strFromBytes(&out)
+}
+
+// Parse verified principal headers forwarded by LexPlex over localhost (fail-closed SCOPE_DENY if absent/invalid).
+pub fn principalFromHeaders(rawHttp: &str): WatchPrincipal {
+    let hdrEnd = strings.indexOf(rawHttp, "\r\n\r\n", 0)
+    let hdrPart = if hdrEnd > 0 { rawHttp[0..hdrEnd].toStr() } else { rawHttp.clone() }
+    let lines = strings.split(&hdrPart, "\r\n")
+    var scopeStr = ""
+    var orgStr = ""
+    var teamStr = ""
+    var teamId = 0
+    for i in 1..len(lines) {
+        let ln = lines[i]
+        let col = strings.indexOf(&ln, ":", 0)
+        if col <= 0 { continue }
+        let k = lowerAscii(&strings.trim(ln[0..col]))
+        let v = strings.trim(ln[(col + 1)..len(ln)])
+        if k == "x-lexwatch-scope" { scopeStr = v }
+        else if k == "x-lexwatch-org" { orgStr = v }
+        else if k == "x-lexwatch-team" { teamStr = v }
+        else if k == "x-lexwatch-teamid" {
+            teamId = strings.parseIntOpt(&v).unwrapOr(0)
+        }
+    }
+    if scopeStr == "operator" { return operatorPrincipal() }
+    if scopeStr == "org_admin" && conf.isSafeName(&orgStr) {
+        return teamPrincipal(&orgStr, teamId, &teamStr, true)
+    }
+    if scopeStr == "team" && conf.isSafeName(&orgStr) && conf.isSafeName(&teamStr) {
+        return teamPrincipal(&orgStr, teamId, &teamStr, false)
+    }
+    return denyPrincipal()
+}
+
 pub fn (h: &MultiTenantWatchHub) renderScopedTriage(
     titleScope: &str,
     focusService: &str,
@@ -655,6 +770,60 @@ pub fn handleScopedHttpRequest(
                       ",\"crashes\":" + v.dae.totalCrashes.toStr() +
                       ",\"alerts\":" + len(v.slo.fired).toStr() +
                       ",\"encrypted\":" + (if len(v.encKey32) == 32 { "true" } else { "false" }) + "}"
+            }
+        }
+        js += "]}\n"
+        return httpResp("200 OK", "application/json", &js)
+    }
+
+    if method == "GET" && strings.startsWith(&path, "/watch/sidebar/") {
+        let rest = path[15..len(path)].toStr()
+        let segs = strings.split(&rest, "/")
+        if len(segs) < 2 {
+            return httpResp("400 Bad Request", "application/json", "{\"ok\":false,\"error\":\"EXPECTED_ORG_TEAM\"}\n")
+        }
+        let org = &segs[0]
+        let team = &segs[1]
+        if !authorizeTenant(principal, org, team) {
+            return httpResp("403 Forbidden", "application/json", "{\"ok\":false,\"error\":\"TENANT_FORBIDDEN\"}\n")
+        }
+        let tk = tenantKey(org, team)
+        let idx = h.vaultIdx.getOr(&tk, -1)
+        if idx < 0 || idx >= len(h.vaults) {
+            return httpResp("404 Not Found", "application/json", "{\"ok\":false,\"error\":\"TENANT_NOT_FOUND\"}\n")
+        }
+        let v = &h.vaults[idx]
+        var js = "{\"ok\":true,\"org\":\"" + conf.jsonEscape(org) + "\",\"team\":\"" + conf.jsonEscape(team) +
+                 "\",\"encrypted\":" + (if len(v.encKey32) == 32 { "true" } else { "false" }) +
+                 ",\"chunks\":" + len(v.logStore.chunks).toStr() +
+                 ",\"tsSeries\":" + len(v.tsdb.series).toStr() +
+                 ",\"edges\":["
+        var fE = true
+        for ek in v.edges.keys() {
+            match v.edges.get(&ek) {
+                Some(e) {
+                    if !fE { js += "," }
+                    fE = false
+                    js += "{\"src\":\"" + conf.jsonEscape(&e.src) + "\",\"dst\":\"" + conf.jsonEscape(&e.dst) +
+                          "\",\"port\":" + e.port.toStr() + ",\"proto\":\"" + conf.jsonEscape(&e.proto) +
+                          "\",\"p99Us\":" + e.p99Us.toStr() + ",\"err5xx\":" + e.err5xx.toStr() +
+                          ",\"denies\":" + e.denies.toStr() + "}"
+                }
+                None {}
+            }
+        }
+        js += "],\"crashes\":["
+        var fC = true
+        for ck in v.dae.buckets.keys() {
+            match v.dae.buckets.get(&ck) {
+                Some(b) {
+                    if !fC { js += "," }
+                    fC = false
+                    js += "{\"symptom\":\"" + u64Hex(b.symptomHash) + "\",\"service\":\"" +
+                          conf.jsonEscape(&v.svcLabel(b.serviceId)) + "\",\"hits\":" + b.count.toStr() +
+                          ",\"dumps\":" + b.fullDumpCount.toStr() + "}"
+                }
+                None {}
             }
         }
         js += "]}\n"

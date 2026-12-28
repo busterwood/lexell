@@ -13,12 +13,16 @@
 //   - Phase 6: Declarative SLO alert evaluation (post-deploy crash, LatencySla, policy deny, VIP flip).
 
 import "binary"
+import "crypto_hash" as chash
 import "ffi"
+import "fs"
 import "io"
 import "net"
 import "os"
 import "strings"
+import "task"
 import "time"
+import "./lexplex_conf" as conf
 import "./lexwatch_ffdc" as ffdc
 import "./lexwatch_logs" as logs
 import "./lexwatch_prof" as prof
@@ -1382,11 +1386,502 @@ fn runDemoServer(listenAddr: &str, elfPath: &str): int {
     return 0
 }
 
+fn loadOrCreateMasterKey(dataDir: &str, hexOverride: &str): []byte {
+    if len(hexOverride) == 64 {
+        match conf.parseHex(hexOverride) {
+            Ok(kb) { if len(kb) == 32 { return kb } }
+            Err(_) {}
+        }
+    }
+    if len(dataDir) > 0 {
+        let _mk = fs.mkdirAll(dataDir)
+        let keyPath = dataDir + "/.master.key"
+        if fs.exists(&keyPath) {
+            match io.read(&keyPath) {
+                Ok(txt) {
+                    let tr = strings.trim(&txt)
+                    match conf.parseHex(&tr) {
+                        Ok(kb) { if len(kb) == 32 { return kb } }
+                        Err(_) {}
+                    }
+                }
+                Err(_) {}
+            }
+        }
+        let fresh = chash.randomBytes(32).unwrapOr(array(32, byte(0x55)))
+        let _w = io.write(&keyPath, &(conf.toHex(&fresh) + "\n"))
+        let _c = fs.chmod(&keyPath, 384) // 0600
+        return fresh
+    }
+    return chash.randomBytes(32).unwrapOr(array(32, byte(0x55)))
+}
+
+fn readFullHttpRequest(conn: &net.Conn): str {
+    var out: []byte = []
+    var buf = array(4096, byte(0))
+    var hdrEnd = -1
+    var contentLen = 0
+    while len(out) < 262144 {
+        match conn.read(mut &buf) {
+            Ok(n) {
+                if n <= 0 { break }
+                for i in 0..n { append(mut &out, buf[i]) }
+                if hdrEnd < 0 {
+                    let cur = strFromBytes(&out)
+                    let pos = strings.indexOf(&cur, "\r\n\r\n", 0)
+                    if pos >= 0 {
+                        hdrEnd = pos + 4
+                        let hdrSlice = cur[0..pos].toStr()
+                        let hdrLines = strings.split(&hdrSlice, "\r\n")
+                        for hi in 1..len(hdrLines) {
+                            let ln = hdrLines[hi]
+                            let cp = strings.indexOf(&ln, ":", 0)
+                            if cp > 0 {
+                                let k = strings.trim(ln[0..cp])
+                                if k == "Content-Length" || k == "content-length" {
+                                    contentLen = strings.parseIntOpt(&strings.trim(ln[(cp + 1)..len(ln)])).unwrapOr(0)
+                                }
+                            }
+                        }
+                    }
+                }
+                if hdrEnd >= 0 && len(out) >= hdrEnd + contentLen { break }
+            }
+            Err(_) { break }
+        }
+    }
+    return strFromBytes(&out)
+}
+
+fn jsonHttp(status: &str, body: &str): str {
+    return "HTTP/1.1 " + status + "\r\nContent-Type: application/json\r\nContent-Length: " +
+           len(body).toStr() + "\r\nConnection: close\r\n\r\n" + body
+}
+
+fn handleInternalControl(hub: mut &tenant.MultiTenantWatchHub, path: &str, query: &str, body: &str): str {
+    var qOrg = ""
+    var qTeam = ""
+    var qTeamId = 1
+    var qSvc = ""
+    var qSvcId = 1
+    var qMaxChunks = 64
+    var qElf = ""
+    var qStream = "stdout"
+    var qMetric = "p99_us"
+    var qUnit = "us"
+    var qSla = 5000.0f
+    var qVal = 0.0f
+    var qEvent = ""
+    var qSig = 6
+    var qRip: u64 = u64(0x401000)
+
+    for kv in &strings.split(query, "&") {
+        if strings.startsWith(kv, "org=") { qOrg = urlDecodeQuery(&kv[4..len(kv)]) }
+        else if strings.startsWith(kv, "team=") { qTeam = urlDecodeQuery(&kv[5..len(kv)]) }
+        else if strings.startsWith(kv, "teamId=") { qTeamId = strings.parseIntOpt(&kv[7..len(kv)]).unwrapOr(1) }
+        else if strings.startsWith(kv, "svc=") { qSvc = urlDecodeQuery(&kv[4..len(kv)]) }
+        else if strings.startsWith(kv, "serviceId=") { qSvcId = strings.parseIntOpt(&kv[10..len(kv)]).unwrapOr(1) }
+        else if strings.startsWith(kv, "maxChunks=") { qMaxChunks = strings.parseIntOpt(&kv[10..len(kv)]).unwrapOr(64) }
+        else if strings.startsWith(kv, "elf=") { qElf = urlDecodeQuery(&kv[4..len(kv)]) }
+        else if strings.startsWith(kv, "stream=") { qStream = urlDecodeQuery(&kv[7..len(kv)]) }
+        else if strings.startsWith(kv, "metric=") { qMetric = urlDecodeQuery(&kv[7..len(kv)]) }
+        else if strings.startsWith(kv, "unit=") { qUnit = urlDecodeQuery(&kv[5..len(kv)]) }
+        else if strings.startsWith(kv, "sla=") { qSla = float(strings.parseIntOpt(&kv[4..len(kv)]).unwrapOr(0)) }
+        else if strings.startsWith(kv, "val=") { qVal = float(strings.parseIntOpt(&kv[4..len(kv)]).unwrapOr(0)) }
+        else if strings.startsWith(kv, "event=") { qEvent = urlDecodeQuery(&kv[6..len(kv)]) }
+        else if strings.startsWith(kv, "sig=") { qSig = strings.parseIntOpt(&kv[4..len(kv)]).unwrapOr(6) }
+        else if strings.startsWith(kv, "rip=") { qRip = u64(strings.parseIntOpt(&kv[4..len(kv)]).unwrapOr(0x401000)) }
+    }
+
+    if path == "/internal/register/tenant" {
+        if !conf.isSafeName(&qOrg) || !conf.isSafeName(&qTeam) {
+            return jsonHttp("400 Bad Request", "{\"ok\":false,\"error\":\"BAD_TENANT_NAME\"}\n")
+        }
+        hub.registerTenant(&qOrg, qTeamId, &qTeam, qMaxChunks)
+        return jsonHttp("200 OK", &("{\"ok\":true,\"tenant\":\"" + conf.jsonEscape(&qOrg) + "/" + conf.jsonEscape(&qTeam) + "\"}\n"))
+    }
+    if path == "/internal/register/service" {
+        if !conf.isSafeName(&qOrg) || !conf.isSafeName(&qTeam) || len(qSvc) == 0 {
+            return jsonHttp("400 Bad Request", "{\"ok\":false,\"error\":\"BAD_SERVICE_REG\"}\n")
+        }
+        hub.registerService(u32(qSvcId), &qOrg, qTeamId, &qTeam, &qSvc)
+        var fdesParsed = 0
+        if len(qElf) > 0 && fs.exists(&qElf) {
+            match io.read(&qElf) {
+                Ok(rawElf) {
+                    match prof.parseElfUnwindTable(&qSvc, rawElf.bytes()) {
+                        Ok(tbl) {
+                            fdesParsed = tbl.fdeCount
+                            let tk = tenant.tenantKey(&qOrg, &qTeam)
+                            let idx = hub.vaultIdx.getOr(&tk, -1)
+                            if idx >= 0 && idx < len(hub.vaults) {
+                                hub.vaults[idx].symTbl = tbl
+                            }
+                        }
+                        Err(_) {}
+                    }
+                }
+                Err(_) {}
+            }
+        }
+        return jsonHttp("200 OK", &("{\"ok\":true,\"service\":\"" + conf.jsonEscape(&qSvc) + "\",\"ehFrameFdes\":" + fdesParsed.toStr() + "}\n"))
+    }
+    if path == "/internal/ingest/log" {
+        if !conf.isSafeName(&qOrg) || !conf.isSafeName(&qTeam) {
+            return jsonHttp("400 Bad Request", "{\"ok\":false,\"error\":\"BAD_TENANT\"}\n")
+        }
+        let tk = tenant.tenantKey(&qOrg, &qTeam)
+        if hub.vaultIdx.get(&tk).isNone() { hub.registerTenant(&qOrg, qTeamId, &qTeam, qMaxChunks) }
+        let idx = hub.vaultIdx.getOr(&tk, -1)
+        if idx < 0 || idx >= len(hub.vaults) { return jsonHttp("404 Not Found", "{\"ok\":false}\n") }
+        let stByte = if qStream == "stderr" { logs.STREAM_STDERR } else { logs.STREAM_STDOUT }
+        var baseTs = u64(time.unixMillis()) * u64(1_000_000)
+        if baseTs <= hub.vaults[idx].latestTsNs { baseTs = hub.vaults[idx].latestTsNs +% u64(1000) }
+        var nLines = 0
+        for ln in &strings.split(body, "\n") {
+            let tr = strings.trim(ln)
+            if len(tr) == 0 { continue }
+            hub.vaults[idx].logStore.ingestLine(baseTs, u32(qSvcId), u32(1), u32(0), stByte, &tr)
+            baseTs = baseTs +% u64(1000)
+            nLines += 1
+        }
+        hub.vaults[idx].latestTsNs = baseTs
+        return jsonHttp("200 OK", &("{\"ok\":true,\"lines\":" + nLines.toStr() + "}\n"))
+    }
+    if path == "/internal/ingest/metric" {
+        if !conf.isSafeName(&qOrg) || !conf.isSafeName(&qTeam) || len(qSvc) == 0 {
+            return jsonHttp("400 Bad Request", "{\"ok\":false,\"error\":\"BAD_METRIC_REQ\"}\n")
+        }
+        let tk = tenant.tenantKey(&qOrg, &qTeam)
+        if hub.vaultIdx.get(&tk).isNone() { hub.registerTenant(&qOrg, qTeamId, &qTeam, qMaxChunks) }
+        let idx = hub.vaultIdx.getOr(&tk, -1)
+        if idx < 0 || idx >= len(hub.vaults) { return jsonHttp("404 Not Found", "{\"ok\":false}\n") }
+        var nowNs = u64(time.unixMillis()) * u64(1_000_000)
+        if nowNs <= hub.vaults[idx].latestTsNs { nowNs = hub.vaults[idx].latestTsNs +% tsdb.TIER_10S_NS }
+        hub.vaults[idx].latestTsNs = nowNs
+        if len(qEvent) > 0 {
+            hub.vaults[idx].tsdb.recordEvent(nowNs, &qSvc, &qEvent, "live")
+        }
+        if qVal > 0.0f {
+            hub.vaults[idx].tsdb.recordSample(nowNs, &qSvc, &qMetric, &qUnit, qSla, qVal)
+            hub.vaults[idx].tsdb.flushRollups()
+            let eKey = "ingress->" + qSvc + ":8080"
+            var er = match hub.vaults[idx].edges.get(&eKey) {
+                Some(r) { r }
+                None {
+                    ui.UiEdgeRow{
+                        src: "ingress", dst: qSvc.clone(), port: 8080, proto: "HTTP/1.1",
+                        reqs: u64(0), err5xx: u64(0), denies: u64(0), p50Us: u64(int(qVal)), p99Us: u64(int(qVal))
+                    }
+                }
+            }
+            er.reqs = er.reqs +% u64(1)
+            if u64(int(qVal)) > er.p99Us { er.p99Us = u64(int(qVal)) }
+            hub.vaults[idx].edges.put(eKey, er)
+        }
+        return jsonHttp("200 OK", "{\"ok\":true,\"ingested\":true}\n")
+    }
+    if path == "/internal/ingest/crash" {
+        if !conf.isSafeName(&qOrg) || !conf.isSafeName(&qTeam) || len(qSvc) == 0 {
+            return jsonHttp("400 Bad Request", "{\"ok\":false,\"error\":\"BAD_CRASH_REQ\"}\n")
+        }
+        let tk = tenant.tenantKey(&qOrg, &qTeam)
+        if hub.vaultIdx.get(&tk).isNone() { hub.registerTenant(&qOrg, qTeamId, &qTeam, qMaxChunks) }
+        let idx = hub.vaultIdx.getOr(&tk, -1)
+        if idx < 0 || idx >= len(hub.vaults) { return jsonHttp("404 Not Found", "{\"ok\":false}\n") }
+        var nowNs = u64(time.unixMillis()) * u64(1_000_000)
+        if nowNs <= hub.vaults[idx].latestTsNs { nowNs = hub.vaults[idx].latestTsNs +% u64(1000) }
+        hub.vaults[idx].latestTsNs = nowNs
+        hub.vaults[idx].svcNames.put(u32(qSvcId), qSvc.clone())
+        hub.vaults[idx].flight.recordSignal(nowNs, u32(qSig), qRip)
+        hub.vaults[idx].flight.recordStderr(nowNs, body.bytes())
+        let frms: []ffdc.CrashFrame = [ffdc.CrashFrame{pc: qRip, relOffset: qRip & u64(0xffff), symbol: qSvc + "::crash"}]
+        let bidStr = qOrg + "/" + qTeam + ":" + qSvc
+        let rawStk = array(64, byte(0))
+        let dec = hub.vaults[idx].dae.recordCrash(nowNs, u32(qSvcId), bidStr.bytes(), qSig, &frms, &hub.vaults[idx].flight, &rawStk, body.bytes())
+        let _al = hub.vaults[idx].slo.evalCrash(&qSvc, dec.symptomHash, nowNs)
+        hub.vaults[idx].tsdb.recordEvent(nowNs, &qSvc, "crash sig=" + qSig.toStr(), "crash")
+        let logMsg = "FATAL crash svc=" + qSvc + " sig=" + qSig.toStr() + " tail=" + strings.trim(body)
+        hub.vaults[idx].logStore.ingestLine(nowNs, u32(qSvcId), u32(1), u32(0), logs.STREAM_STDERR, &logMsg)
+        return jsonHttp("200 OK", &("{\"ok\":true,\"symptom\":\"" + u64Hex(dec.symptomHash) + "\",\"capturedFull\":" + (if dec.capturedFull { "true" } else { "false" }) + "}\n"))
+    }
+    if path == "/internal/checkpoint" {
+        let saved = hub.checkpointAllToDisk()
+        return jsonHttp("200 OK", &("{\"ok\":true,\"tsdbSaved\":" + saved.toStr() + "}\n"))
+    }
+    return jsonHttp("404 Not Found", "{\"ok\":false,\"error\":\"UNKNOWN_INTERNAL_ROUTE\"}\n")
+}
+
+type HttpJob = record {
+    rawReq: str
+    done: task.Promise[str]
+}
+
+type WatchInbox = record {
+    ringRecs: []DecodedRecord
+    otlpPayloads: []str
+    httpJobs: []HttpJob
+    needCheckpoint: bool
+}
+
+type RingTaskArg = record {
+    inbox: task.Shared[WatchInbox]
+    nodeId: int
+    cores: int
+}
+
+fn ringCollectorTask(a: RingTaskArg): int {
+    enterBatchBg()
+    var wins = attachAllCores(a.nodeId, a.cores)
+    if len(wins) == 0 {
+        eprintln("[lexwatch] kernel ring attach unavailable (running without Ring-0 SMF rings)")
+        return 0
+    }
+    var idleMs = 1
+    while true {
+        var batch: []DecodedRecord = []
+        for wi in 0..len(wins) {
+            var k = 0
+            while k < 256 {
+                match wins[wi].popNextPriority() {
+                    Some(rec) { append(mut &batch, rec); k += 1 }
+                    None { break }
+                }
+            }
+        }
+        if len(batch) > 0 {
+            a.inbox.with(fn(q: mut &WatchInbox) {
+                for r in &batch { append(mut &q.ringRecs, r) }
+            })
+            idleMs = 1
+        } else {
+            let _sl = task.sleep(idleMs)
+            if idleMs < 20 { idleMs += 1 }
+        }
+    }
+    return 0
+}
+
+type OtlpTaskArg = record {
+    inbox: task.Shared[WatchInbox]
+    sockPath: str
+}
+
+fn otlpUnixTask(a: OtlpTaskArg): int {
+    let fdR = edge.bindUnixSocketNonBlock(&a.sockPath)
+    if fdR.isErr() {
+        eprintln("[lexwatch] OTLP AF_UNIX listen failed on " + a.sockPath + ": " + fdR.unwrapErr())
+        return 0
+    }
+    let lfd = fdR.unwrap()
+    eprintln("[lexwatch] OTLP AF_UNIX listening on " + a.sockPath)
+    while true {
+        match edge.acceptAndReadUnix(lfd) {
+            Ok(payload) {
+                if len(payload) > 0 {
+                    a.inbox.with(fn(q: mut &WatchInbox) {
+                        append(mut &q.otlpPayloads, payload.clone())
+                    })
+                }
+            }
+            Err(_) { let _sl = task.sleep(20) }
+        }
+    }
+    return 0
+}
+
+type TickerArg = record {
+    inbox: task.Shared[WatchInbox]
+}
+
+fn checkpointTickerTask(a: TickerArg): int {
+    while true {
+        let _sl = task.sleep(15000)
+        a.inbox.with(fn(q: mut &WatchInbox) { q.needCheckpoint = true })
+    }
+    return 0
+}
+
+type HttpServeArg = record {
+    serveAddr: str
+    inbox: task.Shared[WatchInbox]
+}
+
+fn httpAcceptTask(a: HttpServeArg): int {
+    let lnR = net.listen(&a.serveAddr)
+    if lnR.isErr() {
+        eprintln("lexwatch: listen " + a.serveAddr + " failed: " + lnR.unwrapErr().toStr())
+        return 1
+    }
+    let ln = lnR.unwrap()
+    while true {
+        match ln.accept() {
+            Ok(conn) {
+                let rawReq = readFullHttpRequest(&conn)
+                if len(rawReq) > 0 {
+                    let task.Handoff{promise: p, future: f} = task.promise[str]()
+                    var one = [HttpJob{rawReq: rawReq, done: p}]
+                    a.inbox.with(fn(q: mut &WatchInbox) {
+                        append(mut &q.httpJobs, pop(mut &one))
+                    })
+                    match f.waitFor(10000) {
+                        Ok(resp) { let _w = conn.writeStr(&resp) }
+                        Err(_) { let _w2 = conn.writeStr(&jsonHttp("504 Gateway Timeout", "{\"ok\":false}\n")) }
+                    }
+                }
+            }
+            Err(_) { let _sl = task.sleep(10) }
+        }
+    }
+    return 0
+}
+
+fn runProductionDaemon(
+    serveAddr: &str, dataDir: &str, nodeId: int, cores: int,
+    masterKeyHex: &str, noKernel: bool, otlpSock: &str, deadManAddr: &str
+): int {
+    enterBatchBg()
+    let masterKey = loadOrCreateMasterKey(dataDir, masterKeyHex)
+    var hub = tenant.newMultiTenantWatchHub(
+        &("lexplex-node-" + nodeId.toStr()), dataDir, &masterKey, logs.DEFAULT_CHUNK_TARGET_BYTES, 64
+    )
+    let reloaded = hub.loadExistingTenantsFromDisk()
+    let inbox = task.shared(WatchInbox{ringRecs: [], otlpPayloads: [], httpJobs: [], needCheckpoint: false})
+
+    eprintln("READY lexwatch-daemon http://" + serveAddr + " data_dir=" + dataDir +
+             " reloaded_tenants=" + reloaded.toStr() + " kernel=" + (if noKernel { "off" } else { "on" }))
+
+    task.scope(fn(s: mut &task.Scope) {
+        if !noKernel {
+            s.spawn(ringCollectorTask, RingTaskArg{inbox: inbox.share(), nodeId: nodeId, cores: cores})
+        }
+        if len(otlpSock) > 0 {
+            s.spawn(otlpUnixTask, OtlpTaskArg{inbox: inbox.share(), sockPath: otlpSock.clone()})
+        }
+        s.spawn(checkpointTickerTask, TickerArg{inbox: inbox.share()})
+        s.spawn(httpAcceptTask, HttpServeArg{serveAddr: serveAddr.clone(), inbox: inbox.share()})
+
+        // Single-owner hub actor loop: ZERO fs/io/net calls inside Shared.with!
+        var hbSeq: u64 = u64(1)
+        let bootEpoch = u64(time.unixSeconds())
+        while true {
+            var recs: []DecodedRecord = []
+            var otlps: []str = []
+            var jobs: []HttpJob = []
+            var doCp = false
+            inbox.with(fn(q: mut &WatchInbox) {
+                recs = replace(mut &q.ringRecs, [])
+                otlps = replace(mut &q.otlpPayloads, [])
+                jobs = replace(mut &q.httpJobs, [])
+                doCp = q.needCheckpoint
+                q.needCheckpoint = false
+            })
+
+            var didWork = false
+            for rec in &recs {
+                didWork = true
+                var pay: []byte = withCapacity(32)
+                for bi in 0..32 { append(mut &pay, rec.payload[bi]) }
+                hub.ingestRingEvent(rec.recType, rec.timestampNs, rec.serviceId, rec.instanceId, rec.nodeId, rec.qosClass, &pay)
+            }
+
+            for payload in &otlps {
+                didWork = true
+                let nowNs = u64(time.unixMillis()) * u64(1_000_000)
+                match edge.ingestOtlpJson(payload, u32(1), nowNs) {
+                    Ok(er) {
+                        if len(er) > 0 {
+                            var targetIdx = 0
+                            for ti in 0..len(hub.vaults) {
+                                if hub.vaults[ti].orgName != "_system" { targetIdx = ti; break }
+                            }
+                            if targetIdx < len(hub.vaults) {
+                                hub.vaults[targetIdx].otlpRecords += len(er)
+                                for r in &er {
+                                    let fv = float(r.valueScaled) / 1000.0f
+                                    hub.vaults[targetIdx].tsdb.recordSample(nowNs, "otlp", &r.name, "u", 0.0f, fv)
+                                }
+                                hub.vaults[targetIdx].tsdb.flushRollups()
+                                if nowNs > hub.vaults[targetIdx].latestTsNs { hub.vaults[targetIdx].latestTsNs = nowNs }
+                            }
+                        }
+                    }
+                    Err(_) {}
+                }
+            }
+
+            while len(jobs) > 0 {
+                didWork = true
+                let job = pop(mut &jobs)
+                let rawReq = &job.rawReq
+                let eol = strings.indexOf(rawReq, "\r\n", 0)
+                let reqLine = if eol > 0 { rawReq[0..eol].toStr() } else { rawReq.clone() }
+                let hdrEnd = strings.indexOf(rawReq, "\r\n\r\n", 0)
+                let body = if hdrEnd >= 0 { rawReq[(hdrEnd + 4)..len(rawReq)].toStr() } else { "" }
+                let parts = strings.split(&reqLine, " ")
+                var resp = jsonHttp("400 Bad Request", "{\"ok\":false,\"error\":\"BAD_REQUEST\"}\n")
+                if len(parts) >= 2 {
+                    let fullPath = &parts[1]
+                    let qPos = strings.indexOf(fullPath, "?", 0)
+                    let path = if qPos >= 0 { fullPath[0..qPos].toStr() } else { fullPath.clone() }
+                    let query = if qPos >= 0 { fullPath[(qPos + 1)..len(fullPath)].toStr() } else { "" }
+                    if strings.startsWith(&path, "/internal/") {
+                        resp = handleInternalControl(mut &hub, &path, &query, &body)
+                    } else {
+                        let principal = tenant.principalFromHeaders(rawReq)
+                        resp = tenant.handleScopedHttpRequest(mut &hub, &principal, &reqLine)
+                    }
+                }
+                job.done.complete(resp)
+            }
+
+            if doCp {
+                didWork = true
+                let _saved = hub.checkpointAllToDisk()
+                if len(deadManAddr) > 0 && len(hub.masterKey32) == 32 {
+                    var activeSvcs: u32 = u32(0)
+                    var firingAlerts: u32 = u32(0)
+                    for v in &hub.vaults {
+                        activeSvcs = activeSvcs +% u32(v.svcNames.size())
+                        firingAlerts = firingAlerts +% u32(len(v.slo.fired))
+                    }
+                    let hb = edge.ClusterHeartbeat{
+                        clusterId: u64(nodeId + 1), bootEpoch: bootEpoch, seq: hbSeq,
+                        emittedNs: u64(time.unixMillis()) * u64(1_000_000),
+                        healthyNodes: u32(1), activeServices: activeSvcs, firingAlerts: firingAlerts
+                    }
+                    hbSeq = hbSeq +% u64(1)
+                    match edge.sealEncryptedHeartbeat(&hub.masterKey32, hb) {
+                        Ok(pkt) {
+                            match net.dial(deadManAddr) {
+                                Ok(c) { let _w = c.writeStr(&strFromBytes(&pkt)) }
+                                Err(_) {}
+                            }
+                        }
+                        Err(_) {}
+                    }
+                }
+            }
+
+            if !didWork {
+                let _sl = task.sleep(5)
+            }
+        }
+    })
+    return 0
+}
+
 fn main() {
     let args = os.arguments()
     var nodeId = 0
     var cores = 1
     var demoAddr = ""
+    var serveAddr = ""
+    var dataDir = "/mnt/var/lexwatch"
+    var masterKeyHex = ""
+    var otlpSock = ""
+    var deadManAddr = ""
+    var noKernel = false
     var elfPath = ""
     for i in 0..len(args) {
         let a = &args[i]
@@ -1395,6 +1890,24 @@ fn main() {
         }
         if a == "--demo-serve" && i + 1 < len(args) {
             demoAddr = args[i + 1].clone()
+        }
+        if a == "--serve" && i + 1 < len(args) {
+            serveAddr = args[i + 1].clone()
+        }
+        if a == "--data-dir" && i + 1 < len(args) {
+            dataDir = args[i + 1].clone()
+        }
+        if a == "--master-key-hex" && i + 1 < len(args) {
+            masterKeyHex = args[i + 1].clone()
+        }
+        if a == "--otlp-sock" && i + 1 < len(args) {
+            otlpSock = args[i + 1].clone()
+        }
+        if a == "--deadman-addr" && i + 1 < len(args) {
+            deadManAddr = args[i + 1].clone()
+        }
+        if a == "--no-kernel" {
+            noKernel = true
         }
         if a == "--elf" && i + 1 < len(args) {
             elfPath = args[i + 1].clone()
@@ -1409,30 +1922,8 @@ fn main() {
     if len(demoAddr) > 0 {
         exit(runDemoServer(&demoAddr, &elfPath))
     }
-    enterBatchBg()
-    var wins = attachAllCores(nodeId, cores)
-    if len(wins) == 0 {
-        eprintln("lexwatch: failed to attach to any core")
-        exit(1)
+    if len(serveAddr) > 0 {
+        exit(runProductionDaemon(&serveAddr, &dataDir, nodeId, cores, &masterKeyHex, noKernel, &otlpSock, &deadManAddr))
     }
-    var cs = newCollectorState("lexplex-node-" + nodeId.toStr(), "")
-    var idleMs = 1
-    while true {
-        var drained = 0
-        for wi in 0..len(wins) {
-            var k = 0
-            while k < 256 {
-                match wins[wi].popNextPriority() {
-                    Some(rec) { cs.ingestRecord(&rec); drained += 1; k += 1 }
-                    None { break }
-                }
-            }
-        }
-        if drained == 0 {
-            time.sleepMs(idleMs)
-            if idleMs < 20 { idleMs += 1 }
-        } else {
-            idleMs = 1
-        }
-    }
+    exit(runProductionDaemon("127.0.0.1:9448", &dataDir, nodeId, cores, &masterKeyHex, noKernel, &otlpSock, &deadManAddr))
 }

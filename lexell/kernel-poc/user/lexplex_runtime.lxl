@@ -1387,6 +1387,7 @@ pub type RuntimeState = record {
     pub mesh: task.Shared[meshnet.State]    // sealing of traffic between nodes
     pub desired: Desired
     pub ffdcCaptureOverrides: FastMap[str, bool] // manual `lexctl ffdc capture <service>` one-shot DAE overrides
+    pub watchAddr: str                           // localhost LexWatch daemon addr (e.g., 127.0.0.1:9448; empty = disabled)
 }
 
 pub fn emptyClusterLease(): ClusterLease {
@@ -2074,6 +2075,122 @@ pub fn closeLogPipes(rt: &task.Shared[RuntimeState], name: &str) {
     })
 }
 
+pub fn watchPost(watchAddr: &str, path: &str, body: &str) {
+    if len(watchAddr) == 0 { return }
+    match net.dial(watchAddr) {
+        Ok(c) {
+            let req = "POST " + path + " HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\nContent-Length: " +
+                      len(body).toStr() + "\r\nConnection: close\r\n\r\n" + body
+            let _w = c.writeStr(&req)
+        }
+        Err(_) {}
+    }
+}
+
+pub fn watchNotifyTenant(watchAddr: &str, g: &conf.TeamGrant) {
+    if len(watchAddr) == 0 { return }
+    let org = conf.teamOrgName(g)
+    let p = "/internal/register/tenant?org=" + org + "&teamId=" + g.teamId.toStr() + "&team=" + g.teamName
+    watchPost(watchAddr, &p, "")
+}
+
+pub fn watchNotifyService(
+    rt: &task.Shared[RuntimeState],
+    svcName: &str,
+    svcId: int,
+    teamId: int,
+    teamName: &str,
+    elfPath: &str
+) {
+    var watchAddr = ""
+    var orgName = "default"
+    var effTeam = if len(teamName) > 0 { teamName.clone() } else { "operator" }
+    rt.with(fn(r: mut &RuntimeState) {
+        watchAddr = r.watchAddr.clone()
+        if len(teamName) > 0 {
+            match r.teams.get(teamName) {
+                Some(g) { orgName = conf.teamOrgName(&g) }
+                None {}
+            }
+        }
+    })
+    if len(watchAddr) == 0 { return }
+    let shortSvc = shortServiceName(svcName)
+    let p = "/internal/register/service?serviceId=" + svcId.toStr() +
+            "&org=" + orgName + "&teamId=" + teamId.toStr() +
+            "&team=" + effTeam + "&svc=" + shortSvc + "&elf=" + elfPath
+    watchPost(&watchAddr, &p, "")
+}
+
+fn watchForwardServiceChunks(rt: &task.Shared[RuntimeState], svcKey: &str, chunks: &[][]byte) {
+    if len(chunks) == 0 { return }
+    var watchAddr = ""
+    var orgName = "default"
+    var teamName = "operator"
+    var svcId = 1
+    rt.with(fn(r: mut &RuntimeState) {
+        watchAddr = r.watchAddr.clone()
+        if len(watchAddr) == 0 { return }
+        let sl = strings.indexOf(svcKey, "/", 0)
+        if sl > 0 { teamName = svcKey[0..sl].toStr() }
+        for m in &r.managed {
+            if m.name == svcKey || m.service == svcKey {
+                svcId = m.serviceId
+                if len(m.teamName) > 0 { teamName = m.teamName.clone() }
+                break
+            }
+        }
+        match r.teams.get(&teamName) {
+            Some(g) { orgName = conf.teamOrgName(&g) }
+            None {}
+        }
+    })
+    if len(watchAddr) == 0 { return }
+    var body = ""
+    for chb in chunks { body += strFromBytes(chb) }
+    let shortSvc = shortServiceName(svcKey)
+    let p = "/internal/ingest/log?org=" + orgName + "&team=" + teamName +
+            "&svc=" + shortSvc + "&serviceId=" + svcId.toStr() + "&stream=stdout"
+    watchPost(&watchAddr, &p, &body)
+}
+
+pub fn watchNotifyCrash(rt: &task.Shared[RuntimeState], svcKey: &str, sigOrCode: int) {
+    var watchAddr = ""
+    var orgName = "default"
+    var teamName = "operator"
+    var svcId = 1
+    var tail = ""
+    rt.with(fn(r: mut &RuntimeState) {
+        watchAddr = r.watchAddr.clone()
+        if len(watchAddr) == 0 { return }
+        let sl = strings.indexOf(svcKey, "/", 0)
+        if sl > 0 { teamName = svcKey[0..sl].toStr() }
+        for m in &r.managed {
+            if m.name == svcKey || m.service == svcKey {
+                svcId = m.serviceId
+                if len(m.teamName) > 0 { teamName = m.teamName.clone() }
+                break
+            }
+        }
+        match r.teams.get(&teamName) {
+            Some(g) { orgName = conf.teamOrgName(&g) }
+            None {}
+        }
+        match r.serviceLogs.get(svcKey) {
+            Some(ring) {
+                let s = readRingString(&ring)
+                tail = if len(s) > 4096 { s[(len(s) - 4096)..len(s)].toStr() } else { s }
+            }
+            None {}
+        }
+    })
+    if len(watchAddr) == 0 { return }
+    let shortSvc = shortServiceName(svcKey)
+    let p = "/internal/ingest/crash?org=" + orgName + "&team=" + teamName +
+            "&svc=" + shortSvc + "&serviceId=" + svcId.toStr() + "&sig=" + sigOrCode.toStr()
+    watchPost(&watchAddr, &p, &tail)
+}
+
 // Synchronously drains every unread byte sitting in a dying service's supervisor pipes
 // until EOF/EAGAIN (256 KiB cap per FD) before FD teardown / FFDC sealing.
 pub fn drainServicePipeToEof(rt: &task.Shared[RuntimeState], name: &str) {
@@ -2107,6 +2224,7 @@ pub fn drainServicePipeToEof(rt: &task.Shared[RuntimeState], name: &str) {
             for chb in &chunks { appendRingBytes(mut &ring, chb) }
             r.serviceLogs.put(name.clone(), ring)
         })
+        watchForwardServiceChunks(rt, name, &chunks)
     }
 }
 
@@ -2144,6 +2262,7 @@ pub fn drainServiceLogs(rt: &task.Shared[RuntimeState]) {
                 for chb in &chunks { appendRingBytes(mut &ring, chb) }
                 r.serviceLogs.put(p.svcKey.clone(), ring)
             })
+            watchForwardServiceChunks(rt, &p.svcKey, &chunks)
         }
         if eof {
             append(mut &eofFds, p.fd)
@@ -2704,6 +2823,8 @@ pub fn spawnLocalService(
             m.pid = pid
             var one = [m]
             rt.with(fn(r: mut &RuntimeState) { append(mut &r.managed, pop(mut &one)) })
+            let fullElf = if len(rootDir) > 0 && len(execPath) > 0 { rootDir + execPath } else { execPath.clone() }
+            watchNotifyService(rt, &svcName, svcId, teamId, &teamName, &fullElf)
         }
     }
     let _sl = task.sleep(2)
