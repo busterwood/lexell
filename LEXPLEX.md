@@ -206,4 +206,4 @@ For systems and infrastructure engineers who want wire layouts, consensus invari
 6. **[Blast-Radius Cluster Sizing & Horizontal Multi-Cluster Scaling](lexell/docs/lexplex/blast-radius-clusters.md)**
 7. **[Developer Experience, `lexctl` & Multi-Team Enclaves](lexell/docs/lexplex/developer-experience-and-teams.md)** · *[Engineering Spec](lexell/kernel-poc/docs/LEXPLEX_PQC_TEAMS_DX.md)*
 8. **[LexKernel Overview](LEXKERNEL.md)** & **[Full Verification Matrix (Gates 0–62)](lexell/docs/lexkernel/verification-and-gates.md)**
-9. **[LexWatch: Zero-Agent Observability for Linux & Lexell Workloads](LEXWATCH.md)** — split SMF rings, M:N-safe WLM delay attribution, `DAE`/`FFDC` crash deduplication (`lexctl ffdc capture`), Bloom-indexed `zstd` logs, `.eh_frame` profiling, and live `LexView` triage UI.
+9. **[LexWatch: Zero-Agent Observability for Linux & Lexell Workloads](LEXWATCH.md)** — split SMF rings, M:N-safe WLM delay attribution, `DAE`/`FFDC` crash deduplication (`lexctl ffdc capture`), Bloom-indexed `zstd` logs, `.eh_frame` profiling, multi-organisation & multi-team encrypted vaults (`lexctl watch`), and live `LexView` triage UI.

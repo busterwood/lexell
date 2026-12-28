@@ -1,0 +1,969 @@
+// user/lexwatch_tenant.lxl -- Multi-Organisation & Multi-Team Separation for LexWatch
+//
+// Enforces hard tenant isolation across organisations (`orgName`) and teams (`teamId`, `teamName`):
+//   1. Cryptographic storage separation: every `(org, team)` vault gets its own physical
+//      directory `<baseDir>/<org>/<team>/` and its own 32-byte AES-256-GCM key derived via
+//      SHAKE256("LEXWATCH-TENANT-LOGKEY-V1:" || masterKey || org || "/" || team) with AAD
+//      binding (`lwchunk-v2:<chunkId>:<org>/<team>`).
+//   2. Per-tenant retention quotas: noisy-neighbor log bursts evict ONLY the offending
+//      tenant's oldest chunks; other teams and orgs keep 100% of their records.
+//   3. Strict Ring-0 `serviceId` routing: every kernel record routes strictly to the vault
+//      owning `rec.serviceId` (unknown services go to operator-only `_system/kernel`).
+//   4. Fail-closed hierarchical RBAC (`WatchPrincipal`):
+//        - SCOPE_TEAM:      ONLY `(principal.orgName == org && principal.teamName == team)`
+//        - SCOPE_ORG_ADMIN: ONLY `principal.orgName == org` (any team in own org, never cross-org)
+//        - SCOPE_OPERATOR:  Central IT cluster-wide access across all orgs & teams
+//      Unauthorized queries return `403 Forbidden` before vault lookup (zero existence leak).
+
+import "binary"
+import "crypto_hybrid" as hyb
+import "crypto_pq" as pq
+import "fs"
+import "os"
+import "strings"
+import "time"
+import "./lexplex_conf" as conf
+import "./lexwatch_ffdc" as ffdc
+import "./lexwatch_logs" as logs
+import "./lexwatch_prof" as prof
+import "./lexwatch_ui" as ui
+import "./lexwatch_edge" as edge
+
+pub const SCOPE_DENY: int      = 0
+pub const SCOPE_TEAM: int      = 1
+pub const SCOPE_ORG_ADMIN: int = 2
+pub const SCOPE_OPERATOR: int  = 3
+
+const REC_PROCESS_EXIT: u16   = 1
+const REC_CRASH_SIGNAL: u16   = 2
+const REC_POLICY_DENY: u16    = 3
+const REC_VIP_LEASE_FLIP: u16 = 4
+const REC_FLOW_SAMPLE: u16    = 65
+const REC_WLM_DELAY: u16      = 66
+
+pub type WatchPrincipal = record {
+    pub scope: int
+    pub orgName: str
+    pub teamId: int
+    pub teamName: str
+}
+
+pub fn denyPrincipal(): WatchPrincipal {
+    return WatchPrincipal{scope: SCOPE_DENY, orgName: "", teamId: 0, teamName: ""}
+}
+
+pub fn operatorPrincipal(): WatchPrincipal {
+    return WatchPrincipal{scope: SCOPE_OPERATOR, orgName: "*", teamId: 0, teamName: "*"}
+}
+
+pub fn teamPrincipal(orgName: &str, teamId: int, teamName: &str, isOrgAdmin: bool): WatchPrincipal {
+    return WatchPrincipal{
+        scope: if isOrgAdmin { SCOPE_ORG_ADMIN } else { SCOPE_TEAM },
+        orgName: orgName.clone(),
+        teamId: teamId,
+        teamName: teamName.clone()
+    }
+}
+
+// Cryptographically verify a LexPlex hybrid-PQC TeamGrant and derive its WatchPrincipal.
+pub fn principalFromTeamGrant(
+    profile: hyb.CryptoProfile,
+    opRootPub: &[byte],
+    grant: &conf.TeamGrant,
+    nowSec: int
+): Option[WatchPrincipal] {
+    if !conf.verifyTeamGrantSig(profile, opRootPub, grant) { return None }
+    if !conf.isTeamGrantActive(grant, nowSec) { return None }
+    let org = conf.teamOrgName(grant)
+    let isAdm = conf.isTeamOrgAdmin(grant)
+    return Some(teamPrincipal(&org, grant.teamId, &grant.teamName, isAdm))
+}
+
+pub fn authorizeTenant(p: &WatchPrincipal, targetOrg: &str, targetTeam: &str): bool {
+    if !conf.isSafeName(targetOrg) || !conf.isSafeName(targetTeam) { return false }
+    if p.scope == SCOPE_OPERATOR { return true }
+    if p.scope == SCOPE_ORG_ADMIN {
+        return len(p.orgName) > 0 && p.orgName == targetOrg
+    }
+    if p.scope == SCOPE_TEAM {
+        return len(p.orgName) > 0 && p.orgName == targetOrg &&
+               len(p.teamName) > 0 && p.teamName == targetTeam
+    }
+    return false
+}
+
+pub fn authorizeOrg(p: &WatchPrincipal, targetOrg: &str): bool {
+    if !conf.isSafeName(targetOrg) { return false }
+    if p.scope == SCOPE_OPERATOR { return true }
+    if p.scope == SCOPE_ORG_ADMIN {
+        return len(p.orgName) > 0 && p.orgName == targetOrg
+    }
+    return false
+}
+
+pub fn deriveTenantLogKey(masterKey32: &[byte], orgName: &str, teamName: &str): []byte {
+    var sp = pq.newShake256()
+    sp.write("LEXWATCH-TENANT-LOGKEY-V1:".bytes())
+    sp.write(masterKey32)
+    sp.write(orgName.bytes())
+    sp.write("/".bytes())
+    sp.write(teamName.bytes())
+    var out = array(32, byte(0))
+    sp.read(mut &out)
+    return out
+}
+
+pub fn tenantKey(orgName: &str, teamName: &str): str {
+    return orgName + "/" + teamName
+}
+
+fn rU16(b: &[byte], off: int): u16 {
+    return u16(b[off]) | (u16(b[off + 1]) << 8)
+}
+
+fn rU32(b: &[byte], off: int): u32 {
+    return u32(b[off]) | (u32(b[off + 1]) << 8) | (u32(b[off + 2]) << 16) | (u32(b[off + 3]) << 24)
+}
+
+fn rU64(b: &[byte], off: int): u64 {
+    return u64(rU32(b, off)) | (u64(rU32(b, off + 4)) << 32)
+}
+
+fn u64Hex(v: u64): str {
+    let hexStr = "0123456789abcdef"
+    let hex = hexStr.bytes()
+    var out = array(16, byte(0))
+    var cur = v
+    var i = 15
+    while i >= 0 {
+        out[i] = hex[int(cur & u64(0xf))]
+        cur = cur >> 4
+        i -= 1
+    }
+    return strFromBytes(&out)
+}
+
+fn hexNibble(c: byte): int {
+    if c >= byte('0') && c <= byte('9') { return int(c) - int('0') }
+    if c >= byte('a') && c <= byte('f') { return 10 + int(c) - int('a') }
+    if c >= byte('A') && c <= byte('F') { return 10 + int(c) - int('A') }
+    return -1
+}
+
+fn urlDecode(s: &str): str {
+    let sb = s.bytes()
+    var out: []byte = []
+    var i = 0
+    while i < len(sb) {
+        if sb[i] == byte('+') {
+            append(mut &out, byte(' '))
+            i += 1
+        } else if sb[i] == byte('%') && i + 2 < len(sb) {
+            let hi = hexNibble(sb[i + 1])
+            let lo = hexNibble(sb[i + 2])
+            if hi >= 0 && lo >= 0 {
+                append(mut &out, byte((hi << 4) | lo))
+                i += 3
+            } else {
+                append(mut &out, sb[i]); i += 1
+            }
+        } else {
+            append(mut &out, sb[i]); i += 1
+        }
+    }
+    return strFromBytes(&out)
+}
+
+// ---- Isolated Per-(Org, Team) Telemetry Vault
+
+pub type TenantVault = record {
+    pub orgName: str
+    pub teamId: int
+    pub teamName: str
+    pub tenantTag: str
+    pub storageDir: str
+    pub encKey32: []byte
+    pub svcNames: FastMap[u32, str]
+    pub flight: ffdc.FlightRecorder
+    pub dae: ffdc.DaeEngine
+    pub logStore: logs.ColumnarLogStore
+    pub flame: prof.FlameAggregator
+    pub symTbl: prof.BinaryUnwindTable
+    pub slo: edge.SloEvaluator
+    pub edges: FastMap[str, ui.UiEdgeRow]
+    pub wlm: FastMap[u32, ui.UiWlmRow]
+    pub policyDenyCounts: FastMap[u32, u64]
+    pub otlpRecords: int
+    pub promRecords: int
+    pub deadManRejected: u64
+    pub totalIngested: u64
+}
+
+pub fn newTenantVault(
+    orgName: &str,
+    teamId: int,
+    teamName: &str,
+    storageBaseDir: &str,
+    masterKey32: &[byte],
+    chunkTargetBytes: int,
+    maxChunks: int
+): TenantVault {
+    let tag = tenantKey(orgName, teamName)
+    let dir = if len(storageBaseDir) > 0 { storageBaseDir + "/" + orgName + "/" + teamName } else { "" }
+    if len(dir) > 0 {
+        let _mk = fs.mkdirAll(&dir)
+    }
+    var key32: []byte = []
+    if len(masterKey32) == 32 {
+        key32 = deriveTenantLogKey(masterKey32, orgName, teamName)
+    }
+    var store = logs.newColumnarLogStore(chunkTargetBytes, &dir)
+    if len(key32) == 32 || maxChunks > 0 {
+        store.configureTenant(&tag, &key32, maxChunks)
+    }
+    return TenantVault{
+        orgName: orgName.clone(),
+        teamId: teamId,
+        teamName: teamName.clone(),
+        tenantTag: tag,
+        storageDir: dir,
+        encKey32: key32,
+        svcNames: newFastMap(),
+        flight: ffdc.newFlightRecorder(),
+        dae: ffdc.newDaeEngine(),
+        logStore: store,
+        flame: prof.newFlameAggregator(),
+        symTbl: prof.BinaryUnwindTable{moduleName: teamName.clone(), rows: [], symbols: [], cieCount: 0, fdeCount: 0},
+        slo: edge.newSloEvaluator(),
+        edges: newFastMap(),
+        wlm: newFastMap(),
+        policyDenyCounts: newFastMap(),
+        otlpRecords: 0,
+        promRecords: 0,
+        deadManRejected: u64(0),
+        totalIngested: u64(0)
+    }
+}
+
+pub fn (v: &TenantVault) svcLabel(svcId: u32): str {
+    let n = v.svcNames.getOr(&svcId, "")
+    if len(n) > 0 { return n }
+    return "svc_" + svcId.toStr()
+}
+
+pub fn (v: mut &TenantVault) ingestEvent(
+    recType: u16, tsNs: u64, svcId: u32, instId: u32, nodeId: u16, qosClass: byte, pay: &[byte]
+) {
+    v.totalIngested = v.totalIngested +% u64(1)
+    let svc = v.svcLabel(svcId)
+
+    if recType == REC_CRASH_SIGNAL {
+        let sig = int(rU32(pay, 8))
+        let rip = rU64(pay, 16)
+        v.flight.recordSignal(tsNs, u32(sig), rip)
+        let frms: []ffdc.CrashFrame = [ffdc.CrashFrame{pc: rip, relOffset: rip & u64(0xffff), symbol: svc + "::fault"}]
+        let bidStr = v.tenantTag + ":" + svc + "-build"
+        let bid = bidStr.bytes()
+        let rawStk = array(64, byte(0))
+        let tailStr = "CRASH tenant=" + v.tenantTag + " svc=" + svc + " sig=" + sig.toStr()
+        let tail = tailStr.bytes()
+        let dec = v.dae.recordCrash(tsNs, svcId, bid, sig, &frms, &v.flight, &rawStk, tail)
+        let _a = v.slo.evalCrash(&svc, dec.symptomHash, tsNs)
+        let msg = "FATAL crash tenant=" + v.tenantTag + " svc=" + svc + " sig=" + sig.toStr() + " symptom=" + u64Hex(dec.symptomHash)
+        v.logStore.ingestLine(tsNs, svcId, instId, u32(nodeId), logs.STREAM_STDERR, &msg)
+        return
+    }
+    if recType == REC_POLICY_DENY {
+        let prev = v.policyDenyCounts.getOr(&svcId, u64(0)) + u64(1)
+        v.policyDenyCounts.put(svcId, prev)
+        let _a = v.slo.evalPolicyDenies(&svc, prev, tsNs)
+        let msg = "WARN policy_deny tenant=" + v.tenantTag + " svc=" + svc + " count=" + prev.toStr()
+        v.logStore.ingestLine(tsNs, svcId, instId, u32(nodeId), logs.STREAM_STDERR, &msg)
+        return
+    }
+    if recType == REC_VIP_LEASE_FLIP {
+        let _a = v.slo.evalVipLeaseLoss(&svc, rU32(pay, 0), "vip_lease_flip", tsNs)
+        let msg = "WARN vip_lease_flip tenant=" + v.tenantTag + " svc=" + svc
+        v.logStore.ingestLine(tsNs, svcId, instId, u32(nodeId), logs.STREAM_STDERR, &msg)
+        return
+    }
+    if recType == REC_PROCESS_EXIT {
+        let msg = "INFO process_exit tenant=" + v.tenantTag + " svc=" + svc + " inst=" + instId.toStr()
+        v.logStore.ingestLine(tsNs, svcId, instId, u32(nodeId), logs.STREAM_STDOUT, &msg)
+        return
+    }
+    if recType == REC_FLOW_SAMPLE {
+        let dstSvc = rU32(pay, 0)
+        let port = int(rU16(pay, 4))
+        let l7Status = int(rU16(pay, 8))
+        let latUs = u64(rU32(pay, 12))
+        let dstName = v.svcLabel(dstSvc)
+        let key = svc + "->" + dstName + ":" + port.toStr()
+        var row = match v.edges.get(&key) {
+            Some(r) { r }
+            None {
+                ui.UiEdgeRow{
+                    src: svc.clone(), dst: dstName, port: port, proto: "L4/L7",
+                    reqs: 0, err5xx: 0, denies: 0, p50Us: latUs, p99Us: latUs
+                }
+            }
+        }
+        row.reqs += u64(1)
+        if l7Status >= 500 { row.err5xx += u64(1) }
+        if latUs > row.p99Us { row.p99Us = latUs }
+        v.edges.put(key, row)
+        let _a = v.slo.evalLatencySla(&svc, qosClass, latUs, tsNs)
+        return
+    }
+    if recType == REC_WLM_DELAY {
+        let state = pay[0]
+        var w = match v.wlm.get(&svcId) {
+            Some(r) { r }
+            None {
+                ui.UiWlmRow{
+                    service: svc.clone(), cpuRunPct: 0, cpuQueuePct: 0,
+                    netDownPct: 0, nvmePct: 0, lockPct: 0, idleSkippedTicks: 0
+                }
+            }
+        }
+        if state == byte(1) { w.cpuRunPct += 1 }
+        else if state == byte(2) { w.cpuQueuePct += 1 }
+        else if state == byte(3) { w.netDownPct += 1 }
+        else if state == byte(4) { w.nvmePct += 1 }
+        else if state == byte(5) { w.lockPct += 1 }
+        else { w.idleSkippedTicks += u64(1) }
+        v.wlm.put(svcId, w)
+        return
+    }
+}
+
+fn collectVaultIntoSnapshot(
+    v: &TenantVault,
+    logQuery: &str,
+    snap: mut &ui.TriageSnapshot,
+    prefixTenant: bool
+) {
+    let pfx = if prefixTenant { v.tenantTag + "/" } else { "" }
+    for k in v.edges.keys() {
+        match v.edges.get(&k) {
+            Some(r) {
+                append(mut &snap.edges, ui.UiEdgeRow{
+                    src: pfx + r.src, dst: r.dst.clone(), port: r.port, proto: r.proto.clone(),
+                    reqs: r.reqs, err5xx: r.err5xx, denies: r.denies, p50Us: r.p50Us, p99Us: r.p99Us
+                })
+            }
+            None {}
+        }
+    }
+    for k in v.wlm.keys() {
+        match v.wlm.get(&k) {
+            Some(r) {
+                append(mut &snap.wlm, ui.UiWlmRow{
+                    service: pfx + r.service, cpuRunPct: r.cpuRunPct, cpuQueuePct: r.cpuQueuePct,
+                    netDownPct: r.netDownPct, nvmePct: r.nvmePct, lockPct: r.lockPct,
+                    idleSkippedTicks: r.idleSkippedTicks
+                })
+            }
+            None {}
+        }
+    }
+    for k in v.dae.buckets.keys() {
+        match v.dae.buckets.get(&k) {
+            Some(b) {
+                var tailText = "FFDC dumps=" + b.fullDumpCount.toStr()
+                var sigLabel = "SIGABRT"
+                var topFrm = v.svcLabel(b.serviceId) + "::fault"
+                for sn in &v.dae.snapshots {
+                    if sn.symptomHash == b.symptomHash {
+                        if len(sn.stderrTail) > 0 { tailText = strFromBytes(&sn.stderrTail) }
+                        if sn.sigOrExit == 11 { sigLabel = "SIGSEGV" }
+                    }
+                }
+                append(mut &snap.crashes, ui.UiCrashRow{
+                    symptomHex: u64Hex(b.symptomHash),
+                    service: pfx + v.svcLabel(b.serviceId),
+                    sigName: sigLabel,
+                    topFrame: topFrm,
+                    occurrences: b.count,
+                    fullDumps: b.fullDumpCount,
+                    stderrSnippet: tailText
+                })
+            }
+            None {}
+        }
+    }
+    match v.logStore.searchNeedle(logQuery, u64(0), u64(0), u32(0)) {
+        Ok(sr) {
+            snap.logChunksTotal += sr.stats.chunksTotal
+            snap.logChunksBloomSkipped += sr.stats.chunksBloomSkipped
+            snap.logChunksDecompressed += sr.stats.chunksDecompressed
+            for i in 0..len(sr.records) {
+                if len(snap.logHits) >= 24 { break }
+                let r = &sr.records[i]
+                let stNm = if r.stream == logs.STREAM_STDERR { "stderr" }
+                           else if r.stream == logs.STREAM_NATIVE_BIN { "native-bin" }
+                           else { "stdout" }
+                append(mut &snap.logHits, ui.UiLogHit{
+                    tsMs: r.tsNs / u64(1_000_000),
+                    stream: stNm,
+                    msg: pfx + r.msg
+                })
+            }
+        }
+        Err(_) {}
+    }
+    for k in v.flame.counts.keys() {
+        let cnt = v.flame.counts.getOr(&k, u64(0))
+        append(mut &snap.flameRows, ui.UiFlameRow{stack: pfx + k, samples: cnt})
+    }
+    for a in &v.slo.fired {
+        append(mut &snap.alerts, ui.UiAlertRow{
+            alertType: a.alertType.clone(),
+            severity: a.severity.clone(),
+            service: pfx + a.service,
+            detail: a.detail.clone(),
+            status: "200 OK"
+        })
+    }
+    snap.logRawBytes = snap.logRawBytes +% v.logStore.totalRawBytes
+    snap.logCompBytes = snap.logCompBytes +% v.logStore.totalCompBytes
+    snap.logTotalRecords = snap.logTotalRecords +% v.logStore.totalIngested
+    snap.flameTier1Samples = snap.flameTier1Samples +% v.flame.tier1Samples
+    snap.flameTier2Samples = snap.flameTier2Samples +% v.flame.tier2Samples
+    snap.flameCies += v.symTbl.cieCount
+    snap.flameFdes += v.symTbl.fdeCount
+    snap.flameFlatRows += len(v.symTbl.rows)
+    snap.otlpRecords += v.otlpRecords
+    snap.promRecords += v.promRecords
+    snap.deadManRejected = snap.deadManRejected +% v.deadManRejected
+}
+
+// ---- Multi-Tenant Watch Hub (Organisations + Teams + Operator Isolation)
+
+pub type MultiTenantWatchHub = record {
+    pub clusterName: str
+    pub storageBaseDir: str
+    pub masterKey32: []byte
+    pub chunkTargetBytes: int
+    pub defaultMaxChunks: int
+    pub vaults: []TenantVault
+    pub vaultIdx: FastMap[str, int]
+    pub serviceOwner: FastMap[u32, str]
+    pub tenantOrder: []str
+}
+
+pub fn newMultiTenantWatchHub(
+    clusterName: &str,
+    storageBaseDir: &str,
+    masterKey32: &[byte],
+    chunkTargetBytes: int,
+    defaultMaxChunks: int
+): MultiTenantWatchHub {
+    var mk: []byte = []
+    for b in masterKey32 { append(mut &mk, b) }
+    var hub = MultiTenantWatchHub{
+        clusterName: clusterName.clone(),
+        storageBaseDir: storageBaseDir.clone(),
+        masterKey32: mk,
+        chunkTargetBytes: chunkTargetBytes,
+        defaultMaxChunks: defaultMaxChunks,
+        vaults: [],
+        vaultIdx: newFastMap(),
+        serviceOwner: newFastMap(),
+        tenantOrder: []
+    }
+    // Dedicated operator-only system vault for unowned/kernel-level events.
+    hub.registerTenant("_system", 0, "kernel", defaultMaxChunks)
+    return hub
+}
+
+pub fn (h: mut &MultiTenantWatchHub) registerTenant(
+    orgName: &str, teamId: int, teamName: &str, maxChunks: int
+) {
+    let key = tenantKey(orgName, teamName)
+    if h.vaultIdx.get(&key).isSome() { return }
+    let lim = if maxChunks > 0 { maxChunks } else { h.defaultMaxChunks }
+    let v = newTenantVault(orgName, teamId, teamName, &h.storageBaseDir, &h.masterKey32, h.chunkTargetBytes, lim)
+    let idx = len(h.vaults)
+    append(mut &h.vaults, v)
+    h.vaultIdx.put(key.clone(), idx)
+    append(mut &h.tenantOrder, key)
+}
+
+pub fn (h: mut &MultiTenantWatchHub) registerService(
+    serviceId: u32, orgName: &str, teamId: int, teamName: &str, svcName: &str
+) {
+    let key = tenantKey(orgName, teamName)
+    if h.vaultIdx.get(&key).isNone() {
+        h.registerTenant(orgName, teamId, teamName, h.defaultMaxChunks)
+    }
+    h.serviceOwner.put(serviceId, key.clone())
+    let idx = h.vaultIdx.getOr(&key, -1)
+    if idx >= 0 && idx < len(h.vaults) {
+        h.vaults[idx].svcNames.put(serviceId, svcName.clone())
+    }
+}
+
+pub fn (h: mut &MultiTenantWatchHub) ingestRingEvent(
+    recType: u16, tsNs: u64, svcId: u32, instId: u32, nodeId: u16, qosClass: byte, pay: &[byte]
+) {
+    let ownerKey = h.serviceOwner.getOr(&svcId, "_system/kernel")
+    let idx = h.vaultIdx.getOr(&ownerKey, -1)
+    if idx >= 0 && idx < len(h.vaults) {
+        h.vaults[idx].ingestEvent(recType, tsNs, svcId, instId, nodeId, qosClass, pay)
+    }
+}
+
+pub fn (h: &MultiTenantWatchHub) renderScopedTriage(
+    titleScope: &str,
+    focusService: &str,
+    view: &str,
+    logQuery: &str,
+    vaultKeys: &[]str,
+    prefixTenant: bool
+): str {
+    var snap = ui.TriageSnapshot{
+        clusterName: h.clusterName + " [" + titleScope + "]",
+        windowLabel: "15m",
+        focusService: focusService.clone(),
+        edges: [],
+        wlm: [],
+        crashes: [],
+        logQuery: logQuery.clone(),
+        logChunksTotal: 0,
+        logChunksBloomSkipped: 0,
+        logChunksDecompressed: 0,
+        logRawBytes: u64(0),
+        logCompBytes: u64(0),
+        logTotalRecords: u64(0),
+        logHits: [],
+        flameTier1Samples: u64(0),
+        flameTier2Samples: u64(0),
+        flameCies: 0,
+        flameFdes: 0,
+        flameFlatRows: 0,
+        flameRows: [],
+        alerts: [],
+        otlpRecords: 0,
+        promRecords: 0,
+        deadManRejected: u64(0)
+    }
+
+    for k in vaultKeys {
+        let idx = h.vaultIdx.getOr(k, -1)
+        if idx >= 0 && idx < len(h.vaults) {
+            collectVaultIntoSnapshot(&h.vaults[idx], logQuery, mut &snap, prefixTenant)
+        }
+    }
+    return ui.renderFocusedTriageLexDoc(&snap, view)
+}
+
+fn httpResp(status: &str, ctype: &str, body: &str): str {
+    return "HTTP/1.1 " + status + "\r\nContent-Type: " + ctype +
+           "\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: " +
+           len(body).toStr() + "\r\nConnection: close\r\n\r\n" + body
+}
+
+// Fail-closed, multi-organisation & multi-team HTTP handler:
+//   - GET /watch/tenants
+//   - GET /watch/triage/_cluster?view=...&q=...              (SCOPE_OPERATOR only)
+//   - GET /watch/triage/<org>/_org?view=...&q=...            (SCOPE_ORG_ADMIN of <org> or OPERATOR)
+//   - GET /watch/triage/<org>/<team>/<svc>?view=...&q=...    (strict tenant RBAC)
+//   - GET /watch/logs/search?org=<o>&team=<t>&q=<needle>     (strict tenant RBAC)
+//   - POST /ffdc/capture/<org>/<team>/<service>              (strict tenant RBAC)
+pub fn handleScopedHttpRequest(
+    h: mut &MultiTenantWatchHub,
+    principal: &WatchPrincipal,
+    reqLine: &str
+): str {
+    if principal.scope == SCOPE_DENY {
+        return httpResp("403 Forbidden", "application/json", "{\"ok\":false,\"error\":\"UNAUTHENTICATED\"}\n")
+    }
+    let parts = strings.split(reqLine, " ")
+    if len(parts) < 2 {
+        return httpResp("400 Bad Request", "application/json", "{\"ok\":false,\"error\":\"BAD_REQUEST\"}\n")
+    }
+    let method = &parts[0]
+    let fullPath = &parts[1]
+    let qPos = strings.indexOf(fullPath, "?", 0)
+    let path = if qPos >= 0 { fullPath[0..qPos].toStr() } else { fullPath.clone() }
+    let query = if qPos >= 0 { fullPath[(qPos + 1)..len(fullPath)].toStr() } else { "" }
+
+    var view = "overview"
+    var needle = ""
+    var qOrg = ""
+    var qTeam = ""
+    for kv in &strings.split(&query, "&") {
+        if strings.startsWith(kv, "view=") { view = urlDecode(&kv[5..len(kv)]) }
+        else if strings.startsWith(kv, "q=") { needle = urlDecode(&kv[2..len(kv)]) }
+        else if strings.startsWith(kv, "org=") { qOrg = urlDecode(&kv[4..len(kv)]) }
+        else if strings.startsWith(kv, "team=") { qTeam = urlDecode(&kv[5..len(kv)]) }
+    }
+
+    if method == "GET" && path == "/watch/tenants" {
+        var js = "{\"ok\":true,\"scope\":" + principal.scope.toStr() + ",\"org\":\"" +
+                 conf.jsonEscape(&principal.orgName) + "\",\"tenants\":["
+        var first = true
+        for tk in &h.tenantOrder {
+            if tk == "_system/kernel" && principal.scope != SCOPE_OPERATOR { continue }
+            let idx = h.vaultIdx.getOr(tk, -1)
+            if idx >= 0 && idx < len(h.vaults) {
+                let v = &h.vaults[idx]
+                if !authorizeTenant(principal, &v.orgName, &v.teamName) { continue }
+                if !first { js += "," }
+                first = false
+                js += "{\"org\":\"" + conf.jsonEscape(&v.orgName) + "\",\"team\":\"" +
+                      conf.jsonEscape(&v.teamName) + "\",\"teamId\":" + v.teamId.toStr() +
+                      ",\"chunks\":" + len(v.logStore.chunks).toStr() +
+                      ",\"crashes\":" + v.dae.totalCrashes.toStr() +
+                      ",\"alerts\":" + len(v.slo.fired).toStr() +
+                      ",\"encrypted\":" + (if len(v.encKey32) == 32 { "true" } else { "false" }) + "}"
+            }
+        }
+        js += "]}\n"
+        return httpResp("200 OK", "application/json", &js)
+    }
+
+    if method == "GET" && strings.startsWith(&path, "/watch/triage/") {
+        let rest = path[14..len(path)].toStr()
+        if rest == "_cluster" || rest == "_cluster/all" {
+            if principal.scope != SCOPE_OPERATOR {
+                return httpResp("403 Forbidden", "application/json", "{\"ok\":false,\"error\":\"OPERATOR_ONLY\"}\n")
+            }
+            var keys: []str = []
+            for tk in &h.tenantOrder {
+                if tk != "_system/kernel" { append(mut &keys, tk.clone()) }
+            }
+            let doc = h.renderScopedTriage("Central IT / All Orgs", "all", &view, &needle, &keys, true)
+            return httpResp("200 OK", "text/lex-doc; charset=utf-8", &doc)
+        }
+        let segs = strings.split(&rest, "/")
+        if len(segs) == 2 && segs[1] == "_org" {
+            let org = &segs[0]
+            if !authorizeOrg(principal, org) {
+                return httpResp("403 Forbidden", "application/json", "{\"ok\":false,\"error\":\"CROSS_ORG_FORBIDDEN\"}\n")
+            }
+            var keys: []str = []
+            for tk in &h.tenantOrder {
+                let idx = h.vaultIdx.getOr(tk, -1)
+                if idx >= 0 && idx < len(h.vaults) && h.vaults[idx].orgName == org {
+                    append(mut &keys, tk.clone())
+                }
+            }
+            let scopeTitle = "org:" + org + " / All Teams"
+            let doc = h.renderScopedTriage(&scopeTitle, "all", &view, &needle, &keys, true)
+            return httpResp("200 OK", "text/lex-doc; charset=utf-8", &doc)
+        }
+        if len(segs) >= 2 {
+            let org = &segs[0]
+            let team = &segs[1]
+            let svc = if len(segs) >= 3 && len(segs[2]) > 0 { segs[2].clone() } else { "all" }
+            // Check authorization BEFORE existence to avoid tenant enumeration side-channels!
+            if !authorizeTenant(principal, org, team) {
+                return httpResp("403 Forbidden", "application/json", "{\"ok\":false,\"error\":\"TENANT_FORBIDDEN\"}\n")
+            }
+            let tk = tenantKey(org, team)
+            if h.vaultIdx.get(&tk).isNone() {
+                return httpResp("404 Not Found", "application/json", "{\"ok\":false,\"error\":\"TENANT_NOT_FOUND\"}\n")
+            }
+            let keys: []str = [tk]
+            let scopeTitle = org + " / " + team
+            let doc = h.renderScopedTriage(&scopeTitle, &svc, &view, &needle, &keys, false)
+            return httpResp("200 OK", "text/lex-doc; charset=utf-8", &doc)
+        }
+        return httpResp("400 Bad Request", "application/json", "{\"ok\":false,\"error\":\"EXPECTED_ORG_TEAM_PATH\"}\n")
+    }
+
+    if method == "GET" && path == "/watch/logs/search" {
+        let effOrg = if len(qOrg) > 0 { qOrg.clone() } else { principal.orgName.clone() }
+        let effTeam = if len(qTeam) > 0 { qTeam.clone() } else { principal.teamName.clone() }
+        if !authorizeTenant(principal, &effOrg, &effTeam) {
+            return httpResp("403 Forbidden", "application/json", "{\"ok\":false,\"error\":\"TENANT_FORBIDDEN\"}\n")
+        }
+        let tk = tenantKey(&effOrg, &effTeam)
+        if h.vaultIdx.get(&tk).isNone() {
+            return httpResp("404 Not Found", "application/json", "{\"ok\":false,\"error\":\"TENANT_NOT_FOUND\"}\n")
+        }
+        let keys: []str = [tk]
+        let scopeTitle = effOrg + " / " + effTeam
+        let doc = h.renderScopedTriage(&scopeTitle, "all", "logs", &needle, &keys, false)
+        return httpResp("200 OK", "text/lex-doc; charset=utf-8", &doc)
+    }
+
+    if method == "POST" && strings.startsWith(&path, "/ffdc/capture/") {
+        let rest = path[14..len(path)].toStr()
+        let segs = strings.split(&rest, "/")
+        if len(segs) != 3 {
+            return httpResp("400 Bad Request", "application/json", "{\"ok\":false,\"error\":\"EXPECTED_ORG_TEAM_SVC\"}\n")
+        }
+        let org = &segs[0]
+        let team = &segs[1]
+        let svc = &segs[2]
+        if !authorizeTenant(principal, org, team) {
+            return httpResp("403 Forbidden", "application/json", "{\"ok\":false,\"error\":\"TENANT_FORBIDDEN\"}\n")
+        }
+        let tk = tenantKey(org, team)
+        let idx = h.vaultIdx.getOr(&tk, -1)
+        if idx < 0 || idx >= len(h.vaults) {
+            return httpResp("404 Not Found", "application/json", "{\"ok\":false,\"error\":\"TENANT_NOT_FOUND\"}\n")
+        }
+        for sid in h.vaults[idx].svcNames.keys() {
+            if h.vaults[idx].svcNames.getOr(&sid, "") == svc {
+                h.vaults[idx].dae.requestManualCapture(sid)
+                let body = "{\"ok\":true,\"org\":\"" + conf.jsonEscape(org) + "\",\"team\":\"" +
+                           conf.jsonEscape(team) + "\",\"service\":\"" + conf.jsonEscape(svc) +
+                           "\",\"ffdcCaptureArmed\":true}\n"
+                return httpResp("200 OK", "application/json", &body)
+            }
+        }
+        return httpResp("404 Not Found", "application/json", "{\"ok\":false,\"error\":\"SERVICE_NOT_FOUND\"}\n")
+    }
+
+    return httpResp("404 Not Found", "application/json", "{\"ok\":false,\"error\":\"NOT_FOUND\"}\n")
+}
+
+// ---- Deterministic Multi-Org & Multi-Team Separation Self-Test
+
+fn makeSignedGrant(
+    opKey: &hyb.HybridSigningKey,
+    teamPubHex: &str,
+    teamId: int,
+    teamName: &str,
+    orgName: &str,
+    orgAdmin: bool,
+    nowSec: int
+): conf.TeamGrant {
+    var g = conf.TeamGrant{
+        version: 1, teamId: teamId, teamName: teamName.clone(), teamPubKey: teamPubHex.clone(),
+        issuedAtUnix: nowSec - 60, expiresAtUnix: nowSec + 3600, revokedGen: 0,
+        maxMemoryPages: 65536, maxReplicasTotal: 8, maxTasksPerService: 32, maxQosClass: 2,
+        slaDiskSlotBudgetPct: 25, uidBase: 20000 + teamId * 1000,
+        allowedIngressPorts: [8080], allowedCrossTeamEgress: [],
+        operatorSig: "", revoked: None, share: Some(100),
+        orgName: Some(orgName.clone()),
+        orgAdmin: if orgAdmin { Some(true) } else { None }
+    }
+    g.operatorSig = conf.signTeamGrant(opKey, &g).unwrap()
+    return g
+}
+
+fn runTenantSelfTest(baseDir: &str): int {
+    let profile = hyb.parseCryptoProfile("hybrid-pqc").unwrap()
+    let opSeed = array(64, byte(0x11))
+    let opKey = hyb.hybridKeygenFromSeed(profile.sigSuite(), &opSeed).unwrap()
+    let opPub = opKey.pkBytes()
+    let tSeed = array(64, byte(0x22))
+    let tKey = hyb.hybridKeygenFromSeed(profile.sigSuite(), &tSeed).unwrap()
+    let tPubHex = conf.toHex(&tKey.pkBytes())
+    let nowSec = 1750000000
+
+    // 1. PQC-signed org-scoped TeamGrants + tamper/revocation rejection
+    let gAcmePay = makeSignedGrant(&opKey, &tPubHex, 1, "payments", "acme", false, nowSec)
+    let gAcmeAdm = makeSignedGrant(&opKey, &tPubHex, 2, "platform", "acme", true, nowSec)
+    let gGlobexTrd = makeSignedGrant(&opKey, &tPubHex, 3, "trading", "globex", false, nowSec)
+    let gGlobexPay = makeSignedGrant(&opKey, &tPubHex, 4, "payments", "globex", false, nowSec)
+
+    let pAcmePayO = principalFromTeamGrant(profile, &opPub, &gAcmePay, nowSec)
+    if pAcmePayO.isNone() { eprintln("FAIL: gAcmePay rejected"); return 1 }
+    let pAcmePay = pAcmePayO.unwrap()
+    let pAcmeAdmO = principalFromTeamGrant(profile, &opPub, &gAcmeAdm, nowSec)
+    if pAcmeAdmO.isNone() { eprintln("FAIL: gAcmeAdm rejected"); return 1 }
+    let pAcmeAdm = pAcmeAdmO.unwrap()
+    let pGlobexTrdO = principalFromTeamGrant(profile, &opPub, &gGlobexTrd, nowSec)
+    if pGlobexTrdO.isNone() { eprintln("FAIL: gGlobexTrd rejected"); return 1 }
+    let pGlobexTrd = pGlobexTrdO.unwrap()
+    let pGlobexPayO = principalFromTeamGrant(profile, &opPub, &gGlobexPay, nowSec)
+    if pGlobexPayO.isNone() { eprintln("FAIL: gGlobexPay rejected"); return 1 }
+    let pGlobexPay = pGlobexPayO.unwrap()
+    let pOp = operatorPrincipal()
+
+    var forgedOrg = gAcmePay.clone()
+    forgedOrg.orgName = Some("globex")
+    if principalFromTeamGrant(profile, &opPub, &forgedOrg, nowSec).isSome() {
+        eprintln("FAIL: forged orgName accepted"); return 2
+    }
+    var forgedAdm = gAcmePay.clone()
+    forgedAdm.orgAdmin = Some(true)
+    if principalFromTeamGrant(profile, &opPub, &forgedAdm, nowSec).isSome() {
+        eprintln("FAIL: forged orgAdmin accepted"); return 2
+    }
+    var revG = gAcmePay.clone()
+    revG.revoked = Some(true)
+    if principalFromTeamGrant(profile, &opPub, &revG, nowSec).isSome() {
+        eprintln("FAIL: revoked grant accepted"); return 2
+    }
+
+    // 2. Build MultiTenantWatchHub with unique SHAKE256 keys & isolated disk dirs
+    var masterKey = array(32, byte(0))
+    for i in 0..32 { masterKey[i] = byte(0x70 + i) }
+    var hub = newMultiTenantWatchHub("lexplex-mt-prod", baseDir, &masterKey, 4096, 8)
+    hub.registerTenant("acme", 1, "payments", 8)
+    hub.registerTenant("acme", 2, "checkout", 2) // tight quota = 2 chunks for noisy-neighbor test
+    hub.registerTenant("globex", 3, "trading", 8)
+    hub.registerTenant("globex", 4, "payments", 8) // same team name in different org!
+
+    hub.registerService(u32(101), "acme", 1, "payments", "card-auth")
+    hub.registerService(u32(102), "acme", 2, "checkout", "cart-api")
+    hub.registerService(u32(201), "globex", 3, "trading", "order-book")
+    hub.registerService(u32(202), "globex", 4, "payments", "wire-settle")
+
+    // Verify keys are distinct even when teamName == "payments" in two different orgs!
+    let kAcmePay = deriveTenantLogKey(&masterKey, "acme", "payments")
+    let kGlobexPay = deriveTenantLogKey(&masterKey, "globex", "payments")
+    var sameKey = true
+    for i in 0..32 { if kAcmePay[i] != kGlobexPay[i] { sameKey = false; break } }
+    if sameKey { eprintln("FAIL: acme/payments and globex/payments derived identical key!"); return 3 }
+
+    // 3. Interleaved Ring-0 routing isolation (including unknown svcId 9999 -> _system/kernel)
+    var crashPay = array(32, byte(0))
+    binary.setU32LE(mut &crashPay, 8, 11)
+    binary.setU32LE(mut &crashPay, 16, 0x401234)
+    hub.ingestRingEvent(REC_CRASH_SIGNAL, u64(10_000_000_000), u32(101), u32(1), u16(1), byte(1), &crashPay)
+    hub.ingestRingEvent(REC_CRASH_SIGNAL, u64(10_000_001_000), u32(201), u32(2), u16(1), byte(1), &crashPay)
+    hub.ingestRingEvent(REC_POLICY_DENY, u64(10_000_002_000), u32(9999), u32(9), u16(1), byte(0), &crashPay)
+
+    // Inject unique secret needles into each tenant's encrypted columnar log store and seal to disk
+    let idxAP = hub.vaultIdx.getOr("acme/payments", -1)
+    let idxAC = hub.vaultIdx.getOr("acme/checkout", -1)
+    let idxGT = hub.vaultIdx.getOr("globex/trading", -1)
+    let idxGP = hub.vaultIdx.getOr("globex/payments", -1)
+    let idxSys = hub.vaultIdx.getOr("_system/kernel", -1)
+
+    hub.vaults[idxAP].logStore.ingestLine(u64(20_000_000_000), u32(101), u32(1), u32(1), logs.STREAM_STDOUT,
+        "INFO acme-pay-secret=ACME-CARD-884120 card_bin=411111")
+    let _s1 = hub.vaults[idxAP].logStore.sealChunk()
+
+    hub.vaults[idxGT].logStore.ingestLine(u64(20_000_000_000), u32(201), u32(2), u32(1), logs.STREAM_STDOUT,
+        "INFO globex-alpha-secret=GLOBEX-BOOK-991042 desk=london")
+    let _s2 = hub.vaults[idxGT].logStore.sealChunk()
+
+    hub.vaults[idxGP].logStore.ingestLine(u64(20_000_000_000), u32(202), u32(3), u32(1), logs.STREAM_STDOUT,
+        "INFO globex-wire-secret=GLOBEX-SWIFT-552100 iban=GB82")
+    let _s3 = hub.vaults[idxGP].logStore.sealChunk()
+
+    // Verify _system/kernel received svc 9999 and no tenant vault did
+    if hub.vaults[idxSys].totalIngested != u64(1) || hub.vaults[idxAP].dae.totalCrashes != u64(1) ||
+       hub.vaults[idxGT].dae.totalCrashes != u64(1) || hub.vaults[idxAC].dae.totalCrashes != u64(0) {
+        eprintln("FAIL: ring routing isolation mismatch"); return 4
+    }
+
+    // 4. Fail-Closed RBAC Matrix (cross-org, cross-team, same-team-name-other-org, path traversal, existence hiding)
+    let rOwn = handleScopedHttpRequest(mut &hub, &pAcmePay, "GET /watch/triage/acme/payments/card-auth HTTP/1.1")
+    let rCrossTeam = handleScopedHttpRequest(mut &hub, &pAcmePay, "GET /watch/triage/acme/checkout/cart-api HTTP/1.1")
+    let rCrossOrg = handleScopedHttpRequest(mut &hub, &pAcmePay, "GET /watch/triage/globex/trading/order-book HTTP/1.1")
+    let rSameTeamOtherOrg = handleScopedHttpRequest(mut &hub, &pAcmePay, "GET /watch/triage/globex/payments/wire-settle HTTP/1.1")
+    let rNonExistOtherOrg = handleScopedHttpRequest(mut &hub, &pAcmePay, "GET /watch/triage/globex/ghost/svc HTTP/1.1")
+    let rTraversal = handleScopedHttpRequest(mut &hub, &pAcmePay, "GET /watch/triage/../globex/trading HTTP/1.1")
+    let rLogCrossOrg = handleScopedHttpRequest(mut &hub, &pAcmePay, "GET /watch/logs/search?org=globex&team=trading&q=GLOBEX-BOOK-991042 HTTP/1.1")
+    let rLogOwn = handleScopedHttpRequest(mut &hub, &pAcmePay, "GET /watch/logs/search?org=acme&team=payments&q=ACME-CARD-884120 HTTP/1.1")
+    let rFfdcCross = handleScopedHttpRequest(mut &hub, &pAcmePay, "POST /ffdc/capture/globex/trading/order-book HTTP/1.1")
+    let rFfdcOwn = handleScopedHttpRequest(mut &hub, &pAcmePay, "POST /ffdc/capture/acme/payments/card-auth HTTP/1.1")
+
+    if !strings.contains(&rOwn, "200 OK") || !strings.contains(&rOwn, "card-auth") || strings.contains(&rOwn, "order-book") {
+        eprintln("FAIL: acme/payments own triage broken or leaked"); return 5
+    }
+    if !strings.contains(&rCrossTeam, "403 Forbidden") || !strings.contains(&rCrossOrg, "403 Forbidden") ||
+       !strings.contains(&rSameTeamOtherOrg, "403 Forbidden") || !strings.contains(&rNonExistOtherOrg, "403 Forbidden") ||
+       !strings.contains(&rTraversal, "403 Forbidden") || !strings.contains(&rLogCrossOrg, "403 Forbidden") ||
+       !strings.contains(&rFfdcCross, "403 Forbidden") {
+        eprintln("FAIL: RBAC failed to return 403 on unauthorized access"); return 6
+    }
+    if !strings.contains(&rLogOwn, "ACME-CARD-884120") || strings.contains(&rLogOwn, "GLOBEX-") ||
+       !strings.contains(&rFfdcOwn, "200 OK") {
+        eprintln("FAIL: acme/payments own log search or FFDC failed"); return 7
+    }
+
+    // 5. Org-Admin Boundary (acme org-admin sees acme/* only, 403 on globex/* and _cluster)
+    let rAdmOrg = handleScopedHttpRequest(mut &hub, &pAcmeAdm, "GET /watch/triage/acme/_org HTTP/1.1")
+    let rAdmPay = handleScopedHttpRequest(mut &hub, &pAcmeAdm, "GET /watch/triage/acme/payments/all HTTP/1.1")
+    let rAdmGlobex = handleScopedHttpRequest(mut &hub, &pAcmeAdm, "GET /watch/triage/globex/_org HTTP/1.1")
+    let rAdmCluster = handleScopedHttpRequest(mut &hub, &pAcmeAdm, "GET /watch/triage/_cluster HTTP/1.1")
+    let rAdmTenants = handleScopedHttpRequest(mut &hub, &pAcmeAdm, "GET /watch/tenants HTTP/1.1")
+    let rPayTenants = handleScopedHttpRequest(mut &hub, &pAcmePay, "GET /watch/tenants HTTP/1.1")
+    let rOpCluster = handleScopedHttpRequest(mut &hub, &pOp, "GET /watch/triage/_cluster HTTP/1.1")
+    let rOpTenants = handleScopedHttpRequest(mut &hub, &pOp, "GET /watch/tenants HTTP/1.1")
+
+    if !strings.contains(&rAdmOrg, "200 OK") || !strings.contains(&rAdmPay, "200 OK") ||
+       strings.contains(&rAdmOrg, "globex") || !strings.contains(&rAdmGlobex, "403 Forbidden") ||
+       !strings.contains(&rAdmCluster, "403 Forbidden") {
+        eprintln("FAIL: org-admin boundary violated"); return 8
+    }
+    if !strings.contains(&rAdmTenants, "payments") || !strings.contains(&rAdmTenants, "checkout") ||
+       strings.contains(&rAdmTenants, "globex") || strings.contains(&rPayTenants, "checkout") ||
+       !strings.contains(&rOpCluster, "200 OK") || !strings.contains(&rOpTenants, "globex") ||
+       !strings.contains(&rOpTenants, "_system") {
+        eprintln("FAIL: /watch/tenants scoping mismatch"); return 9
+    }
+
+    // 6. Cryptographic At-Rest Isolation (AES-256-GCM wrong-key & AAD transplant rejection)
+    if len(hub.vaults[idxGT].logStore.chunks) == 0 || len(hub.vaults[idxGP].logStore.chunks) == 0 {
+        eprintln("FAIL: globex chunks missing on disk"); return 10
+    }
+    let gtPath = hub.vaults[idxGT].logStore.chunks[0].diskPath.clone()
+    let gpPath = hub.vaults[idxGP].logStore.chunks[0].diskPath.clone()
+    // Wrong key (acme/payments key on globex/trading chunk) MUST fail GCM auth
+    if logs.readChunkPayloadFromDiskWithKey(&gtPath, &hub.vaults[idxAP].encKey32, "globex/trading").isOk() {
+        eprintln("FAIL: wrong tenant key decrypted globex/trading chunk!"); return 11
+    }
+    // Same team name ("payments"), different org key MUST fail GCM auth
+    if logs.readChunkPayloadFromDiskWithKey(&gpPath, &hub.vaults[idxAP].encKey32, "globex/payments").isOk() {
+        eprintln("FAIL: acme/payments key decrypted globex/payments chunk!"); return 12
+    }
+    // Right key, wrong tenantTag AAD (cross-tenant file transplant) MUST fail GCM auth
+    if logs.readChunkPayloadFromDiskWithKey(&gtPath, &hub.vaults[idxGT].encKey32, "acme/payments").isOk() {
+        eprintln("FAIL: wrong AAD tenantTag accepted!"); return 13
+    }
+    // Plaintext downgrade (empty key on v2 chunk) MUST fail
+    let emptyKey: []byte = []
+    if logs.readChunkPayloadFromDiskWithKey(&gtPath, &emptyKey, "globex/trading").isOk() {
+        eprintln("FAIL: empty key read encrypted v2 chunk!"); return 14
+    }
+    // Re-open encrypted store from disk with right key & verify needle search succeeds!
+    let reopenedR = logs.openEncryptedColumnarLogStore(4096, &hub.vaults[idxGT].storageDir, "globex/trading", &hub.vaults[idxGT].encKey32, 8)
+    if reopenedR.isErr() { eprintln("FAIL: reopen encrypted store: " + reopenedR.unwrapErr()); return 15 }
+    let reopened = reopenedR.unwrap()
+    let srR = reopened.searchNeedle("GLOBEX-BOOK-991042", u64(0), u64(0), u32(0))
+    if srR.isErr() { eprintln("FAIL: search reopened encrypted store: " + srR.unwrapErr()); return 16 }
+    let sr = srR.unwrap()
+    if sr.stats.matchedRecords != 1 {
+        eprintln("FAIL: reopened encrypted store needle count=" + sr.stats.matchedRecords.toStr()); return 17
+    }
+
+    // 7. Noisy-Neighbor Quota Isolation (flood acme/checkout past maxChunks=2)
+    for b in 0..6 {
+        for j in 0..80 {
+            let line = "WARN noisy_checkout_burst batch=" + b.toStr() + " seq=" + j.toStr() + " payload=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            hub.vaults[idxAC].logStore.ingestLine(u64(30_000_000_000 + b * 1_000_000 + j * 1000), u32(102), u32(5), u32(1), logs.STREAM_STDOUT, &line)
+        }
+        let _sc = hub.vaults[idxAC].logStore.sealChunk()
+    }
+    if len(hub.vaults[idxAC].logStore.chunks) != 2 || hub.vaults[idxAC].logStore.evictedChunks < u64(4) {
+        eprintln("FAIL: acme/checkout quota not enforced chunks=" + len(hub.vaults[idxAC].logStore.chunks).toStr() +
+                 " evicted=" + hub.vaults[idxAC].logStore.evictedChunks.toStr()); return 18
+    }
+    if len(hub.vaults[idxAP].logStore.chunks) != 1 || hub.vaults[idxAP].logStore.evictedChunks != u64(0) ||
+       len(hub.vaults[idxGT].logStore.chunks) != 1 || hub.vaults[idxGT].logStore.evictedChunks != u64(0) {
+        eprintln("FAIL: noisy neighbor evicted another tenant's chunks!"); return 19
+    }
+
+    let _unusedGPay = pGlobexPay
+    println("PASS lexwatch_tenant selftest: orgs=2(acme,globex) teams=4 pqc_tamper_rejected=3 " +
+            "rbac_403_verified=7 gcm_wrongkey_aad_rejected=4 quota_evicted=" +
+            hub.vaults[idxAC].logStore.evictedChunks.toStr() + " other_tenants_preserved=100%")
+    return 0
+}
+
+fn main() {
+    let args = os.arguments()
+    var baseDir = ""
+    var selfTest = false
+    for i in 0..len(args) {
+        if args[i] == "--selftest" {
+            selfTest = true
+            if i + 1 < len(args) { baseDir = args[i + 1].clone() }
+        }
+    }
+    if selfTest {
+        exit(runTenantSelfTest(&baseDir))
+    }
+}

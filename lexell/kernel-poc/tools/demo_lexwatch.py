@@ -126,11 +126,12 @@ def capture_screenshots(port: int, out_dir: str):
     os.makedirs(out_dir, exist_ok=True)
 
     shots = [
-        ("01-triage-overview.png", f"http://127.0.0.1:{port}/lexwatch.html?service=checkout&view=overview&theme=slate"),
-        ("02-bloom-log-search.png", f"http://127.0.0.1:{port}/lexwatch.html?service=checkout&view=logs&q=10.198.42.207&theme=slate"),
-        ("03-ffdc-crash-inbox.png", f"http://127.0.0.1:{port}/lexwatch.html?service=checkout&view=crash&theme=slate"),
-        ("04-cpu-flamegraph.png", f"http://127.0.0.1:{port}/lexwatch.html?service=checkout&view=profile&theme=slate"),
-        ("05-slo-deadman-alerts.png", f"http://127.0.0.1:{port}/lexwatch.html?service=checkout&view=alerts&theme=nordic"),
+        ("01-triage-overview.png", f"http://127.0.0.1:{port}/lexwatch.html?tenant=acme/payments&service=checkout&view=overview&theme=slate"),
+        ("02-bloom-log-search.png", f"http://127.0.0.1:{port}/lexwatch.html?tenant=acme/payments&service=checkout&view=logs&q=10.198.42.207&theme=slate"),
+        ("03-ffdc-crash-inbox.png", f"http://127.0.0.1:{port}/lexwatch.html?tenant=acme/payments&service=checkout&view=crash&theme=slate"),
+        ("04-cpu-flamegraph.png", f"http://127.0.0.1:{port}/lexwatch.html?tenant=acme/payments&service=checkout&view=profile&theme=slate"),
+        ("05-slo-deadman-alerts.png", f"http://127.0.0.1:{port}/lexwatch.html?tenant=acme/payments&service=checkout&view=alerts&theme=nordic"),
+        ("06-multitenant-isolation.png", f"http://127.0.0.1:{port}/lexwatch.html?tenant=globex/trading&service=match-engine&view=overview&theme=obsidian"),
     ]
     for fname, url in shots:
         dst = os.path.join(out_dir, fname)

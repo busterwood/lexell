@@ -656,13 +656,15 @@ fn handlePostCasMissing(
 type AuthCaller = record {
     ok: bool
     role: str
+    orgName: str
+    isOrgAdmin: bool
     teamName: str
     teamId: int
     grant: Option[conf.TeamGrant]
 }
 
 fn emptyCaller(): AuthCaller {
-    return AuthCaller{ok: false, role: "", teamName: "", teamId: 0, grant: None}
+    return AuthCaller{ok: false, role: "", orgName: "", isOrgAdmin: false, teamName: "", teamId: 0, grant: None}
 }
 
 fn syncVipRoutesToNode(cfg: &conf.LexPlexConf, rtSt: &task.Shared[rt.RuntimeState], peerIp: &str, httpPort: int) {
@@ -2086,12 +2088,17 @@ fn verifySessionToken(
         })
         match foundGrant {
             Some(g) {
-                return AuthCaller{ok: true, role: "team", teamName: g.teamName.clone(), teamId: g.teamId, grant: Some(g)}
+                return AuthCaller{
+                    ok: true, role: "team",
+                    orgName: conf.teamOrgName(&g), isOrgAdmin: conf.isTeamOrgAdmin(&g),
+                    teamName: g.teamName.clone(), teamId: g.teamId, grant: Some(g)
+                }
             }
             None { return emptyCaller() }
         }
     }
-    return AuthCaller{ok: true, role: sRole, teamName: "", teamId: 0, grant: None}
+    let opOrg = if sRole == "operator" { "*" } else { "" }
+    return AuthCaller{ok: true, role: sRole, orgName: opOrg, isOrgAdmin: sRole == "operator", teamName: "", teamId: 0, grant: None}
 }
 
 fn verifyControlAuth(
@@ -2125,7 +2132,11 @@ fn verifyControlAuth(
     var teamGrantOpt: Option[conf.TeamGrant] = None
     var callerTeamId = 0
     var callerTeamName = ""
+    var callerOrgName = ""
+    var callerIsOrgAdmin = false
     if req.authRole == "operator" {
+        callerOrgName = "*"
+        callerIsOrgAdmin = true
         rtSt.with(fn(r: mut &rt.RuntimeState) {
             pubKey = conf.cloneBytes(&r.operatorRootPub)
         })
@@ -2192,6 +2203,8 @@ fn verifyControlAuth(
         }
         callerTeamId = g.teamId
         callerTeamName = g.teamName.clone()
+        callerOrgName = conf.teamOrgName(&g)
+        callerIsOrgAdmin = conf.isTeamOrgAdmin(&g)
         teamGrantOpt = Some(g)
     } else {
         recordAuthRejection(cfg, rtSt, "BAD_ROLE", &req.method, &req.path)
@@ -2278,8 +2291,8 @@ fn verifyControlAuth(
         return emptyCaller()
     }
     return AuthCaller{
-        ok: true, role: req.authRole.clone(), teamName: callerTeamName,
-        teamId: callerTeamId, grant: teamGrantOpt
+        ok: true, role: req.authRole.clone(), orgName: callerOrgName, isOrgAdmin: callerIsOrgAdmin,
+        teamName: callerTeamName, teamId: callerTeamId, grant: teamGrantOpt
     }
 }
 
@@ -2357,15 +2370,29 @@ fn resolveTeamScopedSvcKey(
             let pTeam = tail[0..sl].toStr()
             let pSvc = tail[(sl + 1)..len(tail)].toStr()
             if pTeam != caller.teamName {
-                recordAuthRejection(cfg, rtSt, "CROSS_TEAM_ACCESS", method, path)
-                conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"CROSS_TEAM_ACCESS\"}\n")
-                return None
+                var sameOrg = false
+                if caller.isOrgAdmin {
+                    rtSt.with(fn(r: mut &rt.RuntimeState) {
+                        match r.teams.get(&pTeam) {
+                            Some(tg) {
+                                if conf.teamOrgName(&tg) == caller.orgName { sameOrg = true }
+                            }
+                            None {}
+                        }
+                    })
+                }
+                if !sameOrg {
+                    let errCode = if caller.isOrgAdmin { "CROSS_ORG_ACCESS" } else { "CROSS_TEAM_ACCESS" }
+                    recordAuthRejection(cfg, rtSt, errCode, method, path)
+                    conf.httpReply(c, "403 Forbidden", &("{\"ok\":false,\"error\":\"" + errCode + "\"}\n"))
+                    return None
+                }
             }
             if len(pSvc) == 0 {
                 conf.httpReply(c, "400 Bad Request", "{\"ok\":false,\"error\":\"missing service name\"}\n")
                 return None
             }
-            return Some(caller.teamName + "/" + pSvc)
+            return Some(pTeam + "/" + pSvc)
         }
         return Some(caller.teamName + "/" + tail)
     }
@@ -2845,6 +2872,176 @@ fn handlePostFfdcCapture(
     conf.httpReply(c, "200 OK", &("{\"ok\":true,\"service\":\"" + conf.jsonEscape(&svcKey) + "\",\"ffdcCaptureArmed\":true}\n"))
 }
 
+fn authorizeWatchOrgTeam(
+    c: &net.Conn,
+    cfg: &conf.LexPlexConf,
+    rtSt: &task.Shared[rt.RuntimeState],
+    caller: &AuthCaller,
+    method: &str,
+    path: &str,
+    targetOrg: &str,
+    targetTeam: &str
+): bool {
+    if caller.role == "operator" { return true }
+    if caller.role != "team" {
+        recordAuthRejection(cfg, rtSt, "WATCH_FORBIDDEN", method, path)
+        conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"WATCH_FORBIDDEN\"}\n")
+        return false
+    }
+    if targetOrg != caller.orgName {
+        recordAuthRejection(cfg, rtSt, "CROSS_ORG_ACCESS", method, path)
+        conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"CROSS_ORG_ACCESS\"}\n")
+        return false
+    }
+    if !caller.isOrgAdmin && targetTeam != caller.teamName {
+        recordAuthRejection(cfg, rtSt, "CROSS_TEAM_ACCESS", method, path)
+        conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"CROSS_TEAM_ACCESS\"}\n")
+        return false
+    }
+    return true
+}
+
+fn handleGetWatchTenants(
+    c: &net.Conn,
+    rtSt: &task.Shared[rt.RuntimeState],
+    caller: &AuthCaller
+) {
+    var out = "{\"ok\":true,\"role\":\"" + conf.jsonEscape(&caller.role) +
+              "\",\"org\":\"" + conf.jsonEscape(&caller.orgName) +
+              "\",\"orgAdmin\":" + (if caller.isOrgAdmin { "true" } else { "false" }) +
+              ",\"tenants\":["
+    var first = true
+    rtSt.with(fn(r: mut &rt.RuntimeState) {
+        for tk in r.teams.keys() {
+            match r.teams.get(&tk) {
+                Some(g) {
+                    let gOrg = conf.teamOrgName(&g)
+                    let visible = caller.role == "operator" ||
+                                  (caller.role == "team" && gOrg == caller.orgName &&
+                                   (caller.isOrgAdmin || g.teamName == caller.teamName))
+                    if !visible { continue }
+                    if !first { out += "," }
+                    first = false
+                    out += "{\"org\":\"" + conf.jsonEscape(&gOrg) +
+                           "\",\"team\":\"" + conf.jsonEscape(&g.teamName) +
+                           "\",\"teamId\":" + g.teamId.toStr() +
+                           ",\"orgAdmin\":" + (if conf.isTeamOrgAdmin(&g) { "true" } else { "false" }) + "}"
+                }
+                None {}
+            }
+        }
+    })
+    out += "]}\n"
+    conf.httpReply(c, "200 OK", &out)
+}
+
+fn handleGetWatchScoped(
+    c: &net.Conn,
+    cfg: &conf.LexPlexConf,
+    mbox: &task.Shared[rt.Mailbox],
+    rtSt: &task.Shared[rt.RuntimeState],
+    caller: &AuthCaller,
+    path: &str
+) {
+    let qPos = strings.indexOf(path, "?", 0)
+    let cleanPath = if qPos >= 0 { path[0..qPos].toStr() } else { path.clone() }
+    let query = if qPos >= 0 { path[(qPos + 1)..len(path)].toStr() } else { "" }
+
+    var reqOrg = caller.orgName.clone()
+    var reqTeam = caller.teamName.clone()
+    var reqSvc = "all"
+    var mode = "triage"
+
+    if cleanPath == "/watch/logs/search" {
+        mode = "logs"
+        for kv in &strings.split(&query, "&") {
+            if strings.startsWith(kv, "org=") { reqOrg = kv[4..len(kv)].toStr() }
+            else if strings.startsWith(kv, "team=") { reqTeam = kv[5..len(kv)].toStr() }
+        }
+        if !authorizeWatchOrgTeam(c, cfg, rtSt, caller, "GET", path, &reqOrg, &reqTeam) { return }
+    } else if strings.startsWith(&cleanPath, "/watch/triage/") {
+        let rest = cleanPath[14..len(cleanPath)].toStr()
+        if rest == "_cluster" || rest == "_cluster/all" {
+            if caller.role != "operator" {
+                recordAuthRejection(cfg, rtSt, "OPERATOR_ONLY", "GET", path)
+                conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"OPERATOR_ONLY\"}\n")
+                return
+            }
+            reqOrg = "*"
+            reqTeam = "*"
+        } else {
+            let segs = strings.split(&rest, "/")
+            if len(segs) >= 2 && segs[1] == "_org" {
+                reqOrg = segs[0].clone()
+                if caller.role != "operator" && !(caller.role == "team" && caller.isOrgAdmin && caller.orgName == reqOrg) {
+                    recordAuthRejection(cfg, rtSt, "CROSS_ORG_ACCESS", "GET", path)
+                    conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"CROSS_ORG_ACCESS\"}\n")
+                    return
+                }
+                reqTeam = "*"
+            } else if len(segs) >= 2 {
+                reqOrg = segs[0].clone()
+                reqTeam = segs[1].clone()
+                if len(segs) >= 3 && len(segs[2]) > 0 { reqSvc = segs[2].clone() }
+                if !authorizeWatchOrgTeam(c, cfg, rtSt, caller, "GET", path, &reqOrg, &reqTeam) { return }
+            } else {
+                reqSvc = if len(rest) > 0 { rest } else { "all" }
+                if caller.role == "team" {
+                    if !authorizeWatchOrgTeam(c, cfg, rtSt, caller, "GET", path, &caller.orgName, &caller.teamName) { return }
+                }
+            }
+        }
+    } else {
+        conf.httpReply(c, "404 Not Found", "{\"ok\":false,\"error\":\"NOT_FOUND\"}\n")
+        return
+    }
+
+    // Enumerate ONLY authorized services belonging to the verified (org, team) scope.
+    var allowedTeams: FastMap[str, bool] = newFastMap()
+    rtSt.with(fn(r: mut &rt.RuntimeState) {
+        for tk in r.teams.keys() {
+            match r.teams.get(&tk) {
+                Some(g) {
+                    let gOrg = conf.teamOrgName(&g)
+                    let orgMatch = reqOrg == "*" || gOrg == reqOrg
+                    let teamMatch = reqTeam == "*" || g.teamName == reqTeam
+                    if orgMatch && teamMatch { allowedTeams.put(g.teamName.clone(), true) }
+                }
+                None {}
+            }
+        }
+    })
+
+    var svcsJson = "["
+    var firstSvc = true
+    let task.Handoff{promise: p, future: f} = task.promise[[]raft.CatalogKV]()
+    rt.postCmd(mbox, rt.RaftCmd.GetServices{done: p})
+    match f.waitFor(2000) {
+        Ok(rows) {
+            for kv in &rows {
+                let sl = strings.indexOf(&kv.key, "/", 0)
+                let svcTeam = if sl > 0 { kv.key[0..sl].toStr() } else { "" }
+                let allowed = (reqOrg == "*" && reqTeam == "*") ||
+                              (len(svcTeam) > 0 && allowedTeams.getOr(&svcTeam, false))
+                if !allowed { continue }
+                if !firstSvc { svcsJson += "," }
+                firstSvc = false
+                svcsJson += "\"" + conf.jsonEscape(&kv.key) + "\""
+            }
+        }
+        Err(_) {}
+    }
+    svcsJson += "]"
+
+    let body = "{\"ok\":true,\"mode\":\"" + mode +
+               "\",\"org\":\"" + conf.jsonEscape(&reqOrg) +
+               "\",\"team\":\"" + conf.jsonEscape(&reqTeam) +
+               "\",\"service\":\"" + conf.jsonEscape(&reqSvc) +
+               "\",\"vaultPath\":\"/mnt/var/lexwatch/" + conf.jsonEscape(&reqOrg) + "/" + conf.jsonEscape(&reqTeam) +
+               "\",\"encrypted\":true,\"services\":" + svcsJson + "}\n"
+    conf.httpReply(c, "200 OK", &body)
+}
+
 fn handlePostRollback(
     c: &net.Conn,
     cfg: &conf.LexPlexConf,
@@ -3009,7 +3206,11 @@ fn handlePostRollback(
         conf.httpReply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"TEAM_REVOKED\"}\n")
         return
     }
-    let asTeam = AuthCaller{ok: true, role: "team", teamName: teamName.clone(), teamId: teamId, grant: grant}
+    let gRef = grant.unwrap()
+    let asTeam = AuthCaller{
+        ok: true, role: "team", orgName: conf.teamOrgName(&gRef), isOrgAdmin: conf.isTeamOrgAdmin(&gRef),
+        teamName: teamName.clone(), teamId: teamId, grant: Some(gRef)
+    }
     handleDeploy(c, cfg, cp, mbox, dnsSt, rtSt, &asTeam, &depBody)
 }
 
@@ -3128,7 +3329,7 @@ fn handleHttpClient(arg: HttpConnArg): int {
         strings.startsWith(&path, "/cas/manifest/") ||
         strings.startsWith(&path, "/cas/chunk/")
     )
-    var caller = AuthCaller{ok: true, role: "public", teamName: "", teamId: 0, grant: None}
+    var caller = AuthCaller{ok: true, role: "public", orgName: "", isOrgAdmin: false, teamName: "", teamId: 0, grant: None}
     if !isPublic {
         caller = verifyControlAuth(&c, &cfg, &auth, &rtSt, &req)
         if !caller.ok { return 0 }
@@ -3207,6 +3408,14 @@ fn handleHttpClient(arg: HttpConnArg): int {
     }
     if method == "POST" && strings.startsWith(&path, "/ffdc/capture/") {
         handlePostFfdcCapture(&c, &cfg, &mbox, &rtSt, &caller, &path)
+        return 0
+    }
+    if method == "GET" && path == "/watch/tenants" {
+        handleGetWatchTenants(&c, &rtSt, &caller)
+        return 0
+    }
+    if method == "GET" && (strings.startsWith(&path, "/watch/triage/") || strings.startsWith(&path, "/watch/logs/search")) {
+        handleGetWatchScoped(&c, &cfg, &mbox, &rtSt, &caller, &path)
         return 0
     }
     if method == "POST" && strings.startsWith(&path, "/remove/") {
