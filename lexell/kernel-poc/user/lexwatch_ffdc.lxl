@@ -1,0 +1,496 @@
+// user/lexwatch_ffdc.lxl -- Phase 3 Hardened Crash Deduplication (DAE) & Flight Recorder (FFDC)
+//
+// Features:
+//   - 64 KiB circular per-process/per-Cell FlightRecorder capturing recent syscalls,
+//     socket/I/O errors, signal deliveries, and stderr chunks (with synchronous pipe
+//     flush before snapshot sealing so final pre-exit panic bytes are never lost).
+//   - Smart SymptomHash stripping common runtime/abort wrapper frames (abort,
+//     __libc_start_main, rust_begin_unwind, runtime.gopanic, ...) and hashing
+//     (BuildID, SignalOrExitCode, TopApplicationFrames[0..10]).
+//   - Exponential DAE re-sampling: full FFDC + 16 KiB raw stack capture on occurrences
+//     #1, #10, #100, #1,000 (powers of 10), hourly periodic re-sample while active,
+//     and manual `lexctl ffdc capture <service>` override; intermediate repeats only
+//     increment an atomic/fast counter.
+
+import "binary"
+import "os"
+import "strings"
+
+extern "c" fn cPipe(fds: mut &[]i32): i32 as "pipe"
+extern "c" fn cFork(): i32 as "fork"
+extern "c" fn cDup2(oldfd: i32, newfd: i32): i32 as "dup2"
+extern "c" fn cClose(fd: i32): i32 as "close"
+extern "c" fn cRead(fd: i32, buf: mut &[]byte, count: int): int as "read"
+extern "c" fn cWrite(fd: i32, buf: &[byte], count: int): int as "write"
+extern "c" fn cWaitpid(pid: i32, status: mut &i32, opts: i32): i32 as "waitpid"
+extern "c" fn cExit(code: i32): never as "_exit"
+
+pub const FLIGHT_RING_CAP: int    = 65536     // 64 KiB circular flight-recorder buffer
+pub const MAX_STACK_DUMP: int     = 16384     // 16 KiB raw top-of-stack dump
+pub const MAX_APP_FRAMES: int     = 10        // TopApplicationFrames[0..10]
+pub const HOURLY_RESAMPLE_NS: u64 = 3_600_000_000_000 // 1 hour in ns
+
+pub const FFDC_EV_SYSCALL: byte = 1
+pub const FFDC_EV_IO_ERR: byte  = 2
+pub const FFDC_EV_SIGNAL: byte  = 3
+pub const FFDC_EV_STDERR: byte  = 4
+
+pub type CrashFrame = record {
+    pub pc: u64
+    pub relOffset: u64
+    pub symbol: str
+}
+
+pub type FlightRecorder = record {
+    pub buf: []byte
+    pub head: int
+    pub totalWritten: int
+    pub eventCount: u64
+}
+
+pub fn newFlightRecorder(): FlightRecorder {
+    return FlightRecorder{
+        buf: array(FLIGHT_RING_CAP, byte(0)),
+        head: 0,
+        totalWritten: 0,
+        eventCount: 0
+    }
+}
+
+fn (fr: mut &FlightRecorder) appendBytes(data: &[byte]) {
+    let n = len(data)
+    if n == 0 { return }
+    for i in 0..n {
+        fr.buf[fr.head] = data[i]
+        fr.head = (fr.head + 1) & (FLIGHT_RING_CAP - 1)
+    }
+    fr.totalWritten += n
+}
+
+fn putU64LE(buf: mut &[]byte, off: int, v: u64) {
+    binary.setU32LE(mut &buf, off, int(v & u64(0xffff_ffff)))
+    binary.setU32LE(mut &buf, off + 4, int((v >> 32) & u64(0xffff_ffff)))
+}
+
+// Append a compact binary breadcrumb: [kind:1][len:2 LE][tsNs:8 LE][arg0:4 LE][payload...]
+pub fn (fr: mut &FlightRecorder) recordEvent(kind: byte, tsNs: u64, arg0: u32, detail: &[byte]) {
+    let dlen = if len(detail) > 2048 { 2048 } else { len(detail) }
+    var hdr = array(15, byte(0))
+    hdr[0] = kind
+    binary.setU16LE(mut &hdr, 1, dlen)
+    putU64LE(mut &hdr, 3, tsNs)
+    binary.setU32LE(mut &hdr, 11, int(arg0))
+    fr.appendBytes(&hdr)
+    if dlen > 0 {
+        fr.appendBytes(&detail[0..dlen])
+    }
+    fr.eventCount = fr.eventCount +% u64(1)
+}
+
+pub fn (fr: mut &FlightRecorder) recordSyscall(tsNs: u64, sysno: u32, retCode: i32) {
+    var b = array(4, byte(0))
+    binary.setU32LE(mut &b, 0, int(retCode))
+    fr.recordEvent(FFDC_EV_SYSCALL, tsNs, sysno, &b)
+}
+
+pub fn (fr: mut &FlightRecorder) recordIoError(tsNs: u64, fd: u32, errnoVal: i32) {
+    var b = array(4, byte(0))
+    binary.setU32LE(mut &b, 0, int(errnoVal))
+    fr.recordEvent(FFDC_EV_IO_ERR, tsNs, fd, &b)
+}
+
+pub fn (fr: mut &FlightRecorder) recordSignal(tsNs: u64, sig: u32, rip: u64) {
+    var b = array(8, byte(0))
+    putU64LE(mut &b, 0, rip)
+    fr.recordEvent(FFDC_EV_SIGNAL, tsNs, sig, &b)
+}
+
+pub fn (fr: mut &FlightRecorder) recordStderr(tsNs: u64, chunk: &[byte]) {
+    fr.recordEvent(FFDC_EV_STDERR, tsNs, u32(len(chunk)), chunk)
+}
+
+// Chronological snapshot of the 64 KiB circular ring.
+pub fn (fr: &FlightRecorder) snapshotBytes(): []byte {
+    let avail = if fr.totalWritten < FLIGHT_RING_CAP { fr.totalWritten } else { FLIGHT_RING_CAP }
+    var out = array(avail, byte(0))
+    if avail == 0 { return out }
+    let start = if fr.totalWritten < FLIGHT_RING_CAP { 0 } else { fr.head }
+    for i in 0..avail {
+        out[i] = fr.buf[(start + i) & (FLIGHT_RING_CAP - 1)]
+    }
+    return out
+}
+
+// Synchronous supervisor pipe flush before FFDC sealing: drains ALL unread bytes until EOF.
+pub fn flushPipeToFlightRecorder(readFd: i32, tsNs: u64, fr: mut &FlightRecorder): []byte {
+    var all: []byte = []
+    var chunk = array(4096, byte(0))
+    while len(all) < 262144 {
+        let nr = cRead(readFd, mut &chunk, len(chunk))
+        if nr <= 0 { break }
+        fr.recordStderr(tsNs, &chunk[0..nr])
+        for i in 0..nr { append(mut &all, chunk[i]) }
+    }
+    return all
+}
+
+// ---- Smart SymptomHash (wrapper-frame stripping + BuildID + Signal + TopApplicationFrames[0..10])
+
+pub fn isRuntimeAbortWrapper(sym: &str): bool {
+    if len(sym) == 0 { return false }
+    if sym == "abort" || sym == "__GI_abort" || sym == "raise" || sym == "__GI_raise" ||
+       sym == "gsignal" || sym == "__GI_gsignal" || sym == "__assert_fail" ||
+       sym == "__libc_start_main" || sym == "__libc_start_call_main" || sym == "_start" ||
+       sym == "_exit" || sym == "exit" || sym == "panic" ||
+       sym == "rust_begin_unwind" || sym == "rust_panic" ||
+       sym == "runtime.gopanic" || sym == "runtime.fatalthrow" || sym == "runtime.throw" ||
+       sym == "runtime.sigpanic" || sym == "runtime.goexit" {
+        return true
+    }
+    if strings.startsWith(sym, "std::panicking::") ||
+       strings.startsWith(sym, "core::panicking::") ||
+       strings.startsWith(sym, "runtime.panic") {
+        return true
+    }
+    return false
+}
+
+fn fnvMixByte(h: u64, b: byte): u64 {
+    return (h ^ u64(b)) *% u64(0x0000_0100_0000_01b3)
+}
+
+fn fnvMixU64(var h: u64, v: u64): u64 {
+    for k in 0..8 {
+        h = fnvMixByte(h, byte((v >> (k * 8)) & u64(0xff)))
+    }
+    return h
+}
+
+fn fnvMixBytes(var h: u64, data: &[byte]): u64 {
+    h = fnvMixU64(h, u64(len(data)))
+    for b in data { h = fnvMixByte(h, b) }
+    return h
+}
+
+pub fn computeSymptomHash(buildId: &[byte], sigOrExit: int, frames: &[]CrashFrame): u64 {
+    var h: u64 = (u64(0xcbf2_9ce4) << 32) | u64(0x8422_2325)
+    h = fnvMixBytes(h, buildId)
+    h = fnvMixU64(h, u64(sigOrExit))
+
+    var appCount = 0
+    for f in frames {
+        if appCount >= MAX_APP_FRAMES { break }
+        if isRuntimeAbortWrapper(&f.symbol) { continue }
+        if len(f.symbol) > 0 {
+            h = fnvMixBytes(h, f.symbol.bytes())
+        } else {
+            // Stripped binary fallback: hash module-relative offset (or raw PC if non-PIE).
+            let addr = if f.relOffset != 0 { f.relOffset } else { f.pc }
+            h = fnvMixU64(h, addr)
+        }
+        appCount += 1
+    }
+    // If every single frame was a wrapper (degenerate stack), fall back to top raw PCs.
+    if appCount == 0 {
+        let lim = if len(frames) > MAX_APP_FRAMES { MAX_APP_FRAMES } else { len(frames) }
+        for i in 0..lim {
+            let addr = if frames[i].relOffset != 0 { frames[i].relOffset } else { frames[i].pc }
+            h = fnvMixU64(h, addr)
+        }
+    }
+    return h
+}
+
+// ---- Exponential DAE Re-Sampling & Manual Override Engine
+
+pub fn isExponentialSampleCount(n: u64): bool {
+    if n == u64(1) || n == u64(10) || n == u64(100) || n == u64(1000) ||
+       n == u64(10000) || n == u64(100000) || n == u64(1000000) {
+        return true
+    }
+    return false
+}
+
+pub type FfdcSnapshot = record {
+    pub symptomHash: u64
+    pub serviceId: u32
+    pub occurrence: u64
+    pub capturedAtNs: u64
+    pub sigOrExit: int
+    pub reason: str             // "exp", "hourly", "manual"
+    pub flightBytes: []byte     // up to 64 KiB
+    pub stackTopBytes: []byte   // up to 16 KiB
+    pub stderrTail: []byte
+}
+
+pub type DaeBucket = record {
+    pub symptomHash: u64
+    pub serviceId: u32
+    pub count: u64
+    pub firstSeenNs: u64
+    pub lastSeenNs: u64
+    pub lastFullDumpNs: u64
+    pub fullDumpCount: u64
+}
+
+pub type DaeDecision = value record {
+    pub symptomHash: u64
+    pub occurrence: u64
+    pub capturedFull: bool
+    pub reasonCode: byte        // 0=dedup_only, 1=exp, 2=hourly, 3=manual
+}
+
+pub type DaeEngine = record {
+    pub buckets: FastMap[u64, DaeBucket]
+    pub snapshots: []FfdcSnapshot
+    pub manualOverrides: FastMap[u32, bool]
+    pub totalCrashes: u64
+    pub totalFullDumps: u64
+}
+
+pub fn newDaeEngine(): DaeEngine {
+    return DaeEngine{
+        buckets: newFastMap(),
+        snapshots: [],
+        manualOverrides: newFastMap(),
+        totalCrashes: 0,
+        totalFullDumps: 0
+    }
+}
+
+// Implements `lexctl ffdc capture <service>` one-shot override.
+pub fn (dae: mut &DaeEngine) requestManualCapture(serviceId: u32) {
+    dae.manualOverrides.put(serviceId, true)
+}
+
+fn cloneSliceCapped(src: &[byte], cap: int): []byte {
+    let n = if len(src) > cap { cap } else { len(src) }
+    var out = array(n, byte(0))
+    for i in 0..n { out[i] = src[i] }
+    return out
+}
+
+pub fn (dae: mut &DaeEngine) recordCrash(
+    nowNs: u64,
+    serviceId: u32,
+    buildId: &[byte],
+    sigOrExit: int,
+    frames: &[]CrashFrame,
+    fr: &FlightRecorder,
+    stackTopRaw: &[byte],
+    stderrTail: &[byte]
+): DaeDecision {
+    let sh = computeSymptomHash(buildId, sigOrExit, frames)
+    dae.totalCrashes = dae.totalCrashes +% u64(1)
+
+    var bucket = match dae.buckets.get(&sh) {
+        Some(b) { b }
+        None {
+            DaeBucket{
+                symptomHash: sh, serviceId: serviceId, count: 0,
+                firstSeenNs: nowNs, lastSeenNs: nowNs, lastFullDumpNs: 0, fullDumpCount: 0
+            }
+        }
+    }
+    bucket.count = bucket.count +% u64(1)
+    bucket.lastSeenNs = nowNs
+
+    let manual = dae.manualOverrides.getOr(&serviceId, false)
+    let isExp = isExponentialSampleCount(bucket.count)
+    let isHourly = bucket.fullDumpCount > u64(0) &&
+                   nowNs >= bucket.lastFullDumpNs &&
+                   (nowNs - bucket.lastFullDumpNs) >= HOURLY_RESAMPLE_NS
+
+    var reasonCode: byte = 0
+    var reasonStr = ""
+    if manual {
+        reasonCode = byte(3)
+        reasonStr = "manual"
+        dae.manualOverrides.remove(&serviceId)
+    } else if isExp {
+        reasonCode = byte(1)
+        reasonStr = "exp"
+    } else if isHourly {
+        reasonCode = byte(2)
+        reasonStr = "hourly"
+    }
+
+    if reasonCode != byte(0) {
+        bucket.lastFullDumpNs = nowNs
+        bucket.fullDumpCount = bucket.fullDumpCount +% u64(1)
+        dae.totalFullDumps = dae.totalFullDumps +% u64(1)
+        append(mut &dae.snapshots, FfdcSnapshot{
+            symptomHash: sh,
+            serviceId: serviceId,
+            occurrence: bucket.count,
+            capturedAtNs: nowNs,
+            sigOrExit: sigOrExit,
+            reason: reasonStr,
+            flightBytes: fr.snapshotBytes(),
+            stackTopBytes: cloneSliceCapped(stackTopRaw, MAX_STACK_DUMP),
+            stderrTail: cloneSliceCapped(stderrTail, 65536)
+        })
+    }
+
+    let occ = bucket.count
+    dae.buckets.put(sh, bucket)
+    return DaeDecision{
+        symptomHash: sh,
+        occurrence: occ,
+        capturedFull: reasonCode != byte(0),
+        reasonCode: reasonCode
+    }
+}
+
+// ---- Deterministic Local Self-Test (real pipe+fork crash + DAE + Smart SymptomHash)
+
+fn bytesContainsAscii(hay: &[byte], needle: &str): bool {
+    let nb = needle.bytes()
+    if len(nb) == 0 || len(nb) > len(hay) { return false }
+    for i in 0..(len(hay) - len(nb) + 1) {
+        var ok = true
+        for j in 0..len(nb) {
+            if hay[i + j] != nb[j] { ok = false; break }
+        }
+        if ok { return true }
+    }
+    return false
+}
+
+fn runSelfTest(): int {
+    // 1. FlightRecorder 64 KiB wraparound + real crashing child synchronous stderr pipe flush.
+    var fr = newFlightRecorder()
+    for i in 0..2000 {
+        fr.recordSyscall(u64(i * 1000), u32(i & 255), i32(0))
+        if (i % 50) == 0 { fr.recordIoError(u64(i * 1000 + 10), u32(4), i32(-11)) }
+    }
+    fr.recordSignal(u64(3_000_000), u32(6), u64(0x401234))
+
+    // Spawn a real child that writes a final panic message to stderr microseconds before _exit(134).
+    var pfds = array(2, i32(-1))
+    if cPipe(mut &pfds) != i32(0) { eprintln("ffdc selftest: pipe failed"); return 1 }
+    let pid = cFork()
+    if pid < i32(0) { eprintln("ffdc selftest: fork failed"); return 2 }
+    if pid == i32(0) {
+        let _c0 = cClose(pfds[0])
+        let _d2 = cDup2(pfds[1], i32(2))
+        let _c1 = cClose(pfds[1])
+        let msg = "FATAL PANIC: nil pointer dereference in checkout.ChargeOrder:88\n"
+        let _w = cWrite(i32(2), msg.bytes(), len(msg))
+        cExit(i32(134))
+    }
+    let _c1 = cClose(pfds[1])
+    var st: i32 = 0
+    let _wp = cWaitpid(pid, mut &st, i32(0))
+    // Synchronously drain unread pipe bytes BEFORE sealing FFDC snapshot!
+    let flushed = flushPipeToFlightRecorder(pfds[0], u64(3_000_050), mut &fr)
+    let _c0 = cClose(pfds[0])
+    if !bytesContainsAscii(&flushed, "FATAL PANIC: nil pointer dereference in checkout.ChargeOrder:88") {
+        eprintln("ffdc selftest: final stderr panic line lost!")
+        return 3
+    }
+    let snap = fr.snapshotBytes()
+    if len(snap) > FLIGHT_RING_CAP || !bytesContainsAscii(&snap, "checkout.ChargeOrder:88") {
+        eprintln("ffdc selftest: flight recorder missing flushed stderr panic!")
+        return 4
+    }
+
+    // 2. Smart SymptomHash: distinct bugs sharing panic wrappers MUST NOT collide!
+    let buildAStr = "build-id-v1-aaaa"
+    let buildBStr = "build-id-v2-bbbb"
+    let buildA = buildAStr.bytes()
+    let buildB = buildBStr.bytes()
+    let bug1Frames: []CrashFrame = [
+        CrashFrame{pc: 0x1000, relOffset: 0x100, symbol: "abort"},
+        CrashFrame{pc: 0x1010, relOffset: 0x110, symbol: "rust_begin_unwind"},
+        CrashFrame{pc: 0x1020, relOffset: 0x120, symbol: "core::panicking::panic_fmt"},
+        CrashFrame{pc: 0x2000, relOffset: 0x200, symbol: "payments::charge_card"},
+        CrashFrame{pc: 0x2100, relOffset: 0x300, symbol: "payments::handle_http"}
+    ]
+    let bug2Frames: []CrashFrame = [
+        CrashFrame{pc: 0x1000, relOffset: 0x100, symbol: "abort"},
+        CrashFrame{pc: 0x1010, relOffset: 0x110, symbol: "rust_begin_unwind"},
+        CrashFrame{pc: 0x1020, relOffset: 0x120, symbol: "core::panicking::panic_fmt"},
+        CrashFrame{pc: 0x2500, relOffset: 0x700, symbol: "inventory::reserve_sku"},
+        CrashFrame{pc: 0x2100, relOffset: 0x300, symbol: "payments::handle_http"}
+    ]
+    let goBug1: []CrashFrame = [
+        CrashFrame{pc: 0x3000, relOffset: 0x10, symbol: "runtime.gopanic"},
+        CrashFrame{pc: 0x4000, relOffset: 0x40, symbol: "payments::charge_card"},
+        CrashFrame{pc: 0x4100, relOffset: 0x50, symbol: "payments::handle_http"}
+    ]
+    let hBug1 = computeSymptomHash(buildA, 6, &bug1Frames)
+    let hBug2 = computeSymptomHash(buildA, 6, &bug2Frames)
+    let hBug1GoWrapper = computeSymptomHash(buildA, 6, &goBug1)
+    let hBug1NewBuild = computeSymptomHash(buildB, 6, &bug1Frames)
+    if hBug1 == hBug2 {
+        eprintln("ffdc selftest: distinct bugs sharing panic wrapper collided!")
+        return 5
+    }
+    if hBug1 != hBug1GoWrapper {
+        eprintln("ffdc selftest: wrapper stripping did not normalize identical app frames!")
+        return 6
+    }
+    if hBug1 == hBug1NewBuild {
+        eprintln("ffdc selftest: distinct BuildIDs produced identical SymptomHash!")
+        return 7
+    }
+
+    // 3. Exponential DAE re-sampling (#1, #10, #100, #1000) + hourly virtual clock + manual override.
+    var dae = newDaeEngine()
+    var rawStack = array(MAX_STACK_DUMP, byte(0x5a))
+    var vClockNs: u64 = 10_000_000_000
+    for occ in 1..1006 {
+        vClockNs = vClockNs +% u64(1_000_000) // +1 ms per crash
+        let dec = dae.recordCrash(vClockNs, u32(42), buildA, 6, &bug1Frames, &fr, &rawStack, &flushed)
+        let expectFull = (occ == 1 || occ == 10 || occ == 100 || occ == 1000)
+        if dec.capturedFull != expectFull {
+            eprintln("ffdc selftest: bad exponential decision at occ=" + occ.toStr())
+            return 8
+        }
+    }
+    if dae.totalCrashes != u64(1005) || dae.totalFullDumps != u64(4) {
+        eprintln("ffdc selftest: expected 4 exponential dumps, got " + dae.totalFullDumps.toStr())
+        return 9
+    }
+
+    // Advance virtual clock by +1 hour -> triggers hourly re-sample (5th dump)!
+    vClockNs = vClockNs +% HOURLY_RESAMPLE_NS
+    let decHourly = dae.recordCrash(vClockNs, u32(42), buildA, 6, &bug1Frames, &fr, &rawStack, &flushed)
+    if !decHourly.capturedFull || decHourly.reasonCode != byte(2) || dae.totalFullDumps != u64(5) {
+        eprintln("ffdc selftest: hourly periodic re-sample did not trigger!")
+        return 10
+    }
+
+    // Next crash 1 ms later -> deduplicated (no dump).
+    vClockNs = vClockNs +% u64(1_000_000)
+    let decDedup = dae.recordCrash(vClockNs, u32(42), buildA, 6, &bug1Frames, &fr, &rawStack, &flushed)
+    if decDedup.capturedFull { eprintln("ffdc selftest: unexpected dump right after hourly"); return 11 }
+
+    // Manual override (`lexctl ffdc capture <service>`) -> captures immediately (6th dump)!
+    dae.requestManualCapture(u32(42))
+    vClockNs = vClockNs +% u64(1_000_000)
+    let decManual = dae.recordCrash(vClockNs, u32(42), buildA, 6, &bug1Frames, &fr, &rawStack, &flushed)
+    if !decManual.capturedFull || decManual.reasonCode != byte(3) || dae.totalFullDumps != u64(6) {
+        eprintln("ffdc selftest: manual override failed!")
+        return 12
+    }
+    // Verify 16 KiB raw stack dump preserved in snapshot.
+    if len(dae.snapshots[0].stackTopBytes) != MAX_STACK_DUMP {
+        eprintln("ffdc selftest: 16 KiB raw stack dump size mismatch!")
+        return 13
+    }
+
+    println("PASS lexwatch_ffdc selftest: sync stderr flush preserved, smart SymptomHash wrapper-stripped, DAE dumps=6/1008 (#1,#10,#100,#1000 + hourly + manual)")
+    return 0
+}
+
+fn main() {
+    let args = os.arguments()
+    for a in &args {
+        if a == "--selftest" {
+            exit(runSelfTest())
+        }
+    }
+    exit(runSelfTest())
+}
