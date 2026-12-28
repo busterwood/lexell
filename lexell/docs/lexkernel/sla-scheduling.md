@@ -2,6 +2,10 @@
 
 *[← Back to LexKernel Overview](../../../LEXKERNEL.md) · [LexPlex Overview](../../../LEXPLEX.md)*
 
+This page is about priority **classes** and where threads run. When several teams share a
+machine, the choice between teams comes first: see
+**[Team Shares: CPU, Disk and Network](../lexplex/team-shares.md)**.
+
 Mixed production servers often suffer foreground tail-latency spikes well before hardware is exhausted: once a background backup, log compaction, or bulk analytics scan floods the NVMe/VirtIO hardware submission queue, urgent foreground queries can stall behind bulk I/O (**hardware priority inversion**) unless carefully throttled. Likewise, in microkernel-style systems with user-space filesystems and drivers, a high-priority request can stall if the Ring-3 server handling it runs at a lower priority (**IPC priority inversion**) or shares a core's L1/L2 caches with noisy background compute.
 
 Inspired by IBM z/OS Workload Manager (`WLM`) and work-conserving core-borrowing OS research, LexKernel combines a **lock-free per-core EEVDF scheduler**, **IPC weight donation** for Ring-3 servers, an **Elastic ("Borrowable") Service Core with hardware topology awareness**, and **permanently reserved hardware SSD slots** — all driven by a unified 4-byte `EnclaveTag`.
@@ -16,7 +20,9 @@ Inspired by IBM z/OS Workload Manager (`WLM`) and work-conserving core-borrowing
 
 ## 1. Per-Core Lock-Free EEVDF & WLM Service Classes (`EnclaveTag`)
 
-Every task carries a 4-byte `EnclaveTag` (`qosClass` + relative deadline) and a compact **`32 B` `EevdfEnt` sidecar** (`sizeof(EevdfEnt) == 32 B`), inherited automatically across `fork()`, `execve()`, cross-core SPSC messages, `LexRing` submissions, and **across servers via [LexWire's 16-byte packet header](../lexplex/networking-and-lexwire.md)**. Standard Linux `setpriority`/`getpriority` (`nice`) and `ioprio_set`/`ioprio_get` map cleanly into the same `EnclaveTag` weights and deadlines so unmodified Linux software participates automatically:
+Every task carries a 4-byte `EnclaveTag` (`qosClass` + relative deadline) and a compact **`32 B` `EevdfEnt` sidecar** (`sizeof(EevdfEnt) == 32 B`), inherited automatically across `fork()`, `execve()`, cross-core SPSC messages and `LexRing` submissions. Between servers, a connection to a service is handled in that service's class ([`LexWire`](../lexplex/networking-and-lexwire.md#11-cross-node-routing-and-lexwire)). Standard Linux `setpriority`/`getpriority` (`nice`) and `ioprio_set`/`ioprio_get` map cleanly into the same `EnclaveTag` weights and deadlines so unmodified Linux software participates automatically.
+
+A deployed service has a class **ceiling**, the one it was deployed with (`interactive` if it names none): its programs may go below it and come back, never above it. Teams are never `critical`.
 
 | Class | Typical Workloads | EEVDF CPU Scheduling | Elastic Service Core & Topology | Hardware Disk Queue Access (32 slots/core) |
 |---|---|---|---|---|
@@ -29,11 +35,12 @@ Every task carries a 4-byte `EnclaveTag` (`qosClass` + relative deadline) and a 
 
 ## 2. Lock-Free EEVDF, IPC Weight Donation & Reserved Hardware Headroom
 
-1. **Lock-Free Per-Core EEVDF (Pure `u64` Integer Math):** Each core schedules its own runnable tasks with Earliest Eligible Virtual Deadline First (`EEVDF`) using pure `u64` integer arithmetic (`0` floating-point/SIMD registers, `0` cross-core runqueue locks). Higher-weight SLA tasks receive proportionally larger CPU shares and tighter virtual deadlines while lag-based eligibility prevents background starvation.
+1. **Lock-Free Per-Core EEVDF (Pure `u64` Integer Math):** Each core schedules its own runnable tasks with Earliest Eligible Virtual Deadline First (`EEVDF`) using pure `u64` integer arithmetic (`0` floating-point/SIMD registers, `0` cross-core runqueue locks). Higher-weight SLA tasks receive proportionally larger CPU shares and tighter virtual deadlines while lag-based eligibility prevents background starvation. While threads of more than one team wait, the team is chosen first, by its share over the whole machine, and `EEVDF` then picks among that team's threads; `critical` threads and the system daemons of Core 0 go before both.
 2. **IPC Weight & Enclave Donation (No Ring-3 Priority Inversion):** When a high-priority client blocks waiting on a Ring-3 server, LexKernel temporarily elevates the server's effective EEVDF weight:
    - **`LexFs` & Ring-3 Resource Manager servers (`lexfsd`, `xhci_drv`, `/dev/*`):** Exact max-active-donor recomputation across all in-flight requests so a `QOS_LATENCY_SLA` read immediately boosts the server and drops back cleanly the instant the request completes.
    - **Local UNIX/loopback sockets & local pipes:** Bounded-lease weight donation transfers the blocked caller's priority to the peer reader/writer without risking permanent elevation.
-3. **25% Permanently Reserved SSD DMA Slots:** Out of 32 hardware VirtIO-Blk / per-core NVMe descriptor slots, `QOS_BATCH_BG` admissions pause whenever `inFlight >= 24`. **Eight hardware DMA slots remain permanently open** so a `QOS_LATENCY_SLA` B+tree read dispatches straight to flash silicon in microseconds — even while background workers saturate the disk at 100%.
+3. **25% of SSD DMA slots kept from batch work:** Out of 32 hardware VirtIO-Blk / per-core NVMe descriptor slots, `QOS_BATCH_BG` admissions pause whenever `inFlight >= 24`. **Eight slots stay open to the other classes**, so a `QOS_LATENCY_SLA` B+tree read is not queued behind background writes.
+   Requests to the file server (`lexfsd`) are also ordered between teams and classes ([Team Shares](../lexplex/team-shares.md#5-disk)).
 4. **Optional Bare-Metal L3 Cache Partitioning (`CAT` / `PQoS`):** On physical x86-64 CPUs advertising Intel RDT / AMD PQoS (`CPUID 0x10`), LexKernel maps `EnclaveTag` classes onto hardware L3 cache ways so bulk batch scans cannot evict hot OLTP working sets.
 
 ---
@@ -76,7 +83,7 @@ All four modes strictly preserve `QOS_BATCH_BG` exclusion from Core 0 (and its S
 
 Operators and diagnostics inspect live EEVDF, WLM, Elastic Service Core, and hardware topology state directly through `/proc`:
 
-- **`/proc/<pid>/enclave`**: `qos`, `weight`, `base_weight`, `donated`, `slice`, `vruntime`, `vdeadline`, `placement=auto|packed|spread|reactor`
+- **`/proc/<pid>/enclave`**: `qos`, `ceiling` (in a service), `weight`, `base_weight`, `donated`, `slice`, `vruntime`, `vdeadline`, `placement=auto|packed|spread|reactor`
 - **`/proc/<pid>/status`**: includes `Enclave:` and `Placement:` summary lines for every task
 - **`/proc/lexkernel`**: exports `wlm_*`, `eevdf_picks`, `eevdf_preempts`, `eevdf_vclock`, `eevdf_donations`, `service_core_borrows`, `service_core_reclaims`, `service_core_poll_hits`, `service_core_poll_spins`, and `service_core_poll_misses`
 - **`/proc/cores`**: exports per-core `apic=`, `numa=`, `l3=`, `l2=`, `phys=`, `smt=`, and (on hybrid CPUs) `type=P|E`
@@ -93,7 +100,7 @@ Operators and diagnostics inspect live EEVDF, WLM, Elastic Service Core, and har
 ## 5. Trade-Offs & Boundaries
 
 - **Single-batch peak queue depth:** When *only* a `QOS_BATCH_BG` job is running on an otherwise idle server, capping its per-core queue depth at `24` (instead of `32`) trades a tiny fraction of peak synthetic `QD=32` queue depth on one core so an arriving `QOS_LATENCY_SLA` request never waits behind 32 in-flight bulk writes. (Across multiple cores, 24 slots/core easily saturates modern NVMe bandwidth.)
-- **Shared-nothing pinned threads:** Because LexKernel threads stay pinned to their spawn core (no cross-core runqueue stealing), elastic borrowing happens at spawn/`execve` granularity and relies on microsecond EEVDF/`MSG_F_URGENT` preemption to reclaim Core 0 whenever an OS service wakes — keeping zero cross-core lock contention at all times.
+- **Threads mostly stay where they started:** No core takes work from another. With more than two cores, an overloaded core may hand a waiting thread to an idle one; otherwise elastic borrowing happens at spawn/`execve` granularity and relies on microsecond EEVDF/`MSG_F_URGENT` preemption to reclaim Core 0 whenever an OS service wakes. A team therefore gets CPU only on cores where it has threads.
 
 ### Future Multi-Chiplet & Big-Iron Extensions (`16–255` Cores)
 

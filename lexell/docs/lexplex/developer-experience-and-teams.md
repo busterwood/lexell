@@ -23,14 +23,15 @@ Central IT owns the physical servers, Ring-0 kernel rollouts, and cluster capaci
 team: payments
 team_id: 1
 pub_key_file: ./keys/payments.pub
+ttl_sec: 31536000              # How long the grant holds. Left out: 3600, one hour
 max_memory: 384M
 max_replicas: 8
 max_tasks: 32
 max_qos: latency-sla           # Teams can never claim critical kernel QoS (0)
 uid_base: 20000                # Deterministic non-root UIDs 20000..20999
 allowed_ingress_ports: [8080]
-share: 100                     # Optional: the team's weight on a busy network link (1..10000)
-urgent_pct: 25                 # Optional: how much of the link its urgent data may take first
+share: 100                     # Optional: the team's weight for CPU, disk and network (1..10000)
+urgent_pct: 25                 # Optional: how far its urgent work may go ahead of other teams
 ```
 
 ```bash
@@ -67,7 +68,7 @@ services:
     port: 8080
     qos: latency-sla
     memory: 128M
-    visibility: [checkout]     # Explicitly exposed to the checkout team
+    visibility: [checkout]     # Offered to checkout; checkout's grant must allow it too
 ```
 
 ```bash
@@ -124,106 +125,12 @@ A deployed service is kept running until you remove it.
   operator's services count as another team, in both directions. Your own team's deploy on the same
   port replaces your service, as before.
 
-### Priority classes
+### Sharing the machine with other teams
 
-A service runs in one of four classes: `critical` (the system's), `latency-sla` (urgent),
-`interactive` or `batch`. `qos:` in `lex.yaml` names it.
-
-- **A service that names no class is `interactive`**, a team's and the operator's alike. If the
-  team's grant allows no higher than `batch`, it is `batch`. Before, a team's service got the
-  highest class that its grant allowed: **such a service becomes interactive at its next
-  deploy**. Name `qos: latency-sla` to keep it urgent. An operator's service that was deployed
-  without a class stays as it was until it is deployed again.
-- **The class deployed is a ceiling.** A program may lower its class and come back up to it,
-  never above: not with `setpriority` or `ioprio_set` (which succeed where they would on Linux,
-  and give at most the ceiling), not with `lexkernel`'s `setEnclave` or a native-ring request,
-  and not in a child, a thread, a program it `exec`s or one that `lexctl exec` starts in the
-  service. `getpriority` and `ioprio_get` still answer what was asked for. A service deployed
-  `latency-sla` returns to it with `setEnclave(lk.QoS.LatencySla, ...)`; `setpriority` with a
-  negative nice and `IOPRIO_CLASS_RT` are refused to a team's program, as before.
-- **Urgent traffic** raises the receiver only if it belongs to no service. A service has its own
-  class already.
-- **A team is never `critical`.** A grant with `max_qos: critical` counts as `latency-sla`, as
-  does an operator's `qos: critical`.
-- A service reaches no other service's priority, as it reaches none of its signals.
-
-`/proc/<pid>/enclave` shows the class (`qos`) and, in a service, the ceiling (`ceiling`).
-
-### The network link
-
-When teams have more to send than a node's network card takes, the card is shared by team,
-not by connection: a team with a hundred connections gets no more than a team with one.
-
-- **`share`** (1..10000, 100 if the grant does not say) is the team's weight. Of two teams
-  that both wait, one with `share: 300` sends three times as much as one with 100. The
-  operator's services and the system (the cluster's own traffic among it) count as one team
-  with weight 400.
-- **`urgent_pct`** (0..100, 25 if the grant does not say) is the part of the link's recent
-  bytes, plus 64 KiB, that the team's urgent data (`latency-sla`) may take ahead of other
-  teams. Beyond it, the data is sent like the team's interactive data, out of the team's own
-  share: calling everything urgent gets a team nothing more. It is the same setting as
-  `sla_disk_pct`; name one of them.
-- Within a team the classes are weighted as the scheduler weighs them: `latency-sla` 4 times
-  `interactive`, `interactive` 8 times `batch`. A connection's class is that of the service
-  it goes to; a program that is `batch` stays `batch`.
-- A datagram cannot wait. One of a team that is ahead of its share while others wait is
-  refused, as when the card's queue is full (`EIO`).
-- **A share is not a speed limit.** A team that is alone gets the whole link, and one that was
-  silent has saved nothing. The two speed limits are the settings below.
-- **The share is of what each node sends.** It is not a share of what a node receives: other
-  nodes' senders are not slowed for it. It is also no share of a queue outside the node: what
-  is already on its way, at the switch or at the receiver, is served as it comes, and one
-  connection still sends no more than its window in each round trip.
-- A node older than this refuses a grant that names `share` (`TEAM_GRANT_SIG_INVALID`).
-  Grants without it are as before.
-
-### A slower network behind the card, and speed limits
-
-Shares decide who goes next where the node's own network card is the slowest place on the
-way. If the switch or the provider's limit is slower, the queue forms there, where nobody
-knows teams or classes. Two optional settings keep the traffic within a speed. **Both limit
-what a node sends, not what it receives.**
-
-- **`link_mbit`**, a line in the node's `lexplex.conf`: what the node may send, in Mbit/s
-  (1..1000000).
-
-  ```
-  link_mbit=940
-  ```
-
-  Set it **a little below the real speed**, some 5 %: only then does the queue form in the
-  node, where shares and priorities hold, and not behind it. With it, shares also hold
-  between sealed and unsealed traffic. It takes effect when `lexplex` starts.
-- **`cap_mbit`**, a field of a service in `lex.yaml` (`capMbit` in a deploy request): what
-  the service may send from each node, in Mbit/s (1..1000000). All its replicas on one node
-  share it.
-
-  ```yaml
-    - service: exporter
-      rootfs: ./rootfs/exporter
-      entry: /bin/app
-      cap_mbit: 200
-  ```
-
-  Deploy the service again to change the cap, or without the field to remove it.
-  `lexctl rollback` keeps it. A node takes caps for at most 128 services, and a deploy of one
-  more is refused.
-- A cap gives no right to a share, and a capped service holds up no other.
-- Counted is what goes on the wire: headers, sealing and Ethernet's framing included, and
-  also retransmissions and acknowledgements, which are never held back. A program sees some
-  4 % less than the setting as its data.
-- A datagram ahead of its time is refused, as when the card's queue is full (`EIO`). The node's
-  link speed never refuses the operator's and the system's datagrams, or a team's urgent ones
-  within its allowance. A team's flood of datagrams takes the team's share, and may leave the
-  same team's own connections very little of it.
-- Traffic within a node (loopback) is neither limited nor counted. So are ARP, ping answers
-  and the few frames of LexWire's own handshake.
-- A cap is on what the service's own sockets send. What a client outside gets through an
-  ingress port or the HTTP ingress is sent by `lexplex`, which the cap does not limit.
-- **Older nodes** ignore both settings. A node whose kernel is older than its `lexplex` says so
-  in its log and runs without them. After a kernel upgrade or rollback while the node runs,
-  `lexplex` gives the new kernel the link speed, the caps and the teams' shares again. While the
-  leader is older, a deploy drops `cap_mbit`: deploy the service again after the upgrade.
+`qos:` in `lex.yaml` names a service's priority class (`latency-sla`, `interactive`, the
+default, or `batch`), and `share` and `urgent_pct` in the grant say how the CPU, the disk and
+the network are divided when teams want them at once. All of it, with `link_mbit` and
+`cap_mbit`, is in **[Team Shares](team-shares.md)**.
 
 ### A team's users
 
@@ -271,6 +178,10 @@ Suppose the **`checkout`** team deploys a Node.js v26 web service (`checkout-web
   - `authorizer.payments.lex` declared `visibility: [checkout]` **and** `checkout`'s `TeamGrant` allows `authorizer.payments.lex` → Ring 0 sets bit `2` in `VipRouteEntry.allowedTeamsMask` → `checkout-web` gets **`200 OK`**.
   - `ledger-db.payments.lex` is `visibility: private` → bit `2` is clear → `checkout-web` calling `connect("ledger-db.payments.lex:5432")` fails immediately inside Ring 0 with **`-EACCES` (`errno = 13`)**.
   - Any tenant attempting raw non-VIP east-west traffic to the nodes' own ports (`9440..9445`) or to a node's underlay ports (`30000..39999`) is likewise blocked in Ring 0 with **`-EACCES`**. The second range is closed only towards cluster nodes, the node itself and loopback (and the local subnet while the node list is not known): a server outside the cluster may be called on any such port.
+- **More rules:** who may connect (`visibility`, `allow_from`), what a service may connect to
+  outside (`egress`) and who may come in from outside are in
+  **[Networking](networking-and-lexwire.md)**. Note that `allow_from` replaces `visibility` and
+  the grant's cross-team list.
 - **Shared RAM, isolated secrets:** Both teams still share read-only `glibc`, Go, PostgreSQL, and Node.js pages in physical RAM via `LexCAS SHARE_RO` (**`444 KiB`** incremental RAM per extra container across teams), while `/run/team-secrets/` is decrypted only for the owning team (`mode 0400`, `uid = uidBase + svcIdx`).
 - **Audited policy rejections:** Any team attempting `qos: critical`, exceeding `max_memory`, reading another team's logs/secrets, or deploying into another team's namespace is rejected with **`403 Forbidden`** and emits a structured RFC 5424 `AUTH_REJECT` Syslog alert.
 

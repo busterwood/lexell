@@ -93,4 +93,4 @@ Running without Docker or Linux namespaces does **not** mean running unsandboxed
 python3 lexell/kernel-poc/tests/test_lexplex_3node.py
 ```
 
-*Next: [Built-In DNS, Zero-Overlay Routing & Cross-Server Priority (`LexWire`) →](networking-and-lexwire.md)*
+*Next: [Networking: Who Can Reach What, DNS, Encryption and `LexWire` →](networking-and-lexwire.md)*

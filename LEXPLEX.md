@@ -75,15 +75,15 @@ Yet today's standard cluster stack — Docker, Kubernetes, `etcd`, virtual netwo
 
 **The problem today:** Letting one microservice talk to another in Kubernetes drags in extra DNS clusters, virtual network overlays, thousands of firewall rules, and "sidecar" proxy servers attached to every app. Worse, when an urgent customer checkout call lands on a server that is busy running a background batch report, the urgent request gets stuck waiting in line.
 
-**How LexPlex solves it:** Service discovery and routing are built straight in. Deploy a service named `payments`, and every app in the cluster can immediately connect to **`payments.lex`** using standard network code — resolved locally in **~1.7 milliseconds** with **zero proxy sidecars or virtual network layers**. LexPlex automatically steers each connection to the healthiest, least-busy server and tags network packets with their **priority level**, so urgent user requests jump ahead of background batch work even across different machines.
+**How LexPlex solves it:** Service discovery and routing are built straight in. Deploy a service named `payments`, and every app in the cluster can immediately connect to **`payments.lex`** using standard network code — resolved locally in **~1.7 milliseconds** with **zero proxy sidecars or virtual network layers**. LexPlex spreads new connections over the replicas on servers that are up, preferring one on the caller's own server, and tags network packets with their **priority level**, so urgent user requests jump ahead of background batch work even across different machines.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexkernel-plex-lexwire-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexkernel-plex-lexwire-light.svg">
-  <img alt="Web Frontend on Server 2 calling payments.lex on Server 1: built-in DNS, automatic least-loaded routing, and cross-server priority preservation" src="lexell/docs/charts/lexkernel-plex-lexwire-light.svg">
+  <img alt="Web Frontend on Server 2 calling payments.lex on Server 1: built-in DNS, routing to a running replica, and cross-server priority preservation" src="lexell/docs/charts/lexkernel-plex-lexwire-light.svg">
 </picture>
 
-→ *How it works under the hood:* **[Built-In DNS, Zero-Overlay Routing & Cross-Server Priority (`LexWire`)](lexell/docs/lexplex/networking-and-lexwire.md)**
+→ *How it works under the hood:* **[Networking: Who Can Reach What, DNS, Encryption and `LexWire`](lexell/docs/lexplex/networking-and-lexwire.md)**
 
 ---
 
@@ -131,7 +131,7 @@ Yet today's standard cluster stack — Docker, Kubernetes, `etcd`, virtual netwo
   <img alt="Developer workflow from local Linux/macOS build through lex.yaml and lexctl up SHA-384 delta push to live 4 ms deploys and team-scoped status, top, logs, exec, and secrets" src="lexell/docs/charts/lexkernel-plex-devflow-light.svg">
 </picture>
 
-- **Fail-closed kernel isolation:** Every team service gets scoped DNS (`ledger-db.payments.lex`, `authorizer.payments.lex`) and Ring-0 O(1) bitmask checks. Unless both teams explicitly allow the connection, cross-team traffic fails immediately in the kernel with `-EACCES` — with **zero sidecars and zero firewall rules**.
+- **Fail-closed kernel isolation:** Every team service gets scoped DNS (`ledger-db.payments.lex`, `authorizer.payments.lex`) and Ring-0 O(1) bitmask checks. Another team cannot connect until the service's owner lets it in (`visibility` plus the caller's `TeamGrant`, or `allow_from`); until then the call fails immediately in the kernel with `-EACCES` — with **zero sidecars and zero firewall rules**.
 - **Shared RAM, private secrets:** Teams still share read-only runtime libraries in RAM (**`444 KB`** incremental RAM per extra container across teams) while per-team secrets stay AES-256-GCM encrypted in Raft and mounted read-only (`0400`) exclusively into the owning team's containers.
 - **Native developer SDK & CLI:** `lexctl` provides `up`, `import oci`, `status`, `top`, `logs`, `exec`, `secret`, `rollback`, `quota`, and `admin` workflows, while `lexrun` and `import "lexkernel"` unlock WLM enclaves, verified chained I/O, and zero-copy grants with automatic POSIX fallback on developer laptops.
 
@@ -142,6 +142,21 @@ Yet today's standard cluster stack — Docker, Kubernetes, `etcd`, virtual netwo
 </picture>
 
 → *Full developer walkthrough & examples:* **[Developer Experience, `lexctl` & Multi-Team Enclaves](lexell/docs/lexplex/developer-experience-and-teams.md)**
+
+---
+
+## 8. A network defined in software, and fair shares between teams
+
+**The problem today:** Network rules live in a separate stack of overlays, firewalls and proxies, and one busy team can take the CPU, disk and network from the others unless somebody tunes limits for every container.
+
+**How LexPlex solves it:** Rules are a few lines in `lex.yaml` and the `TeamGrant`, and each server's kernel enforces them:
+
+- **Private by default:** each service has its own `127.0.0.1`, and other teams cannot connect until they are let in (`visibility`, `allow_from`).
+- **Rules by address:** `egress` limits what a service may reach outside the cluster, `ingress_port` and `ingress_from` say who may come in. The operator names address ranges once, in a zone list. There are no rules by DNS name or HTTP path.
+- **Encrypted between servers:** IPv4 TCP and UDP traffic between nodes is sealed. The exceptions include gossip (signed only) and the API port (signed, not encrypted).
+- **Shares between teams:** a team's `share` decides who goes first for CPU, disk and network when teams compete, and priority classes order the work within a team. A share is not a speed limit, and it is per server.
+
+→ *How it works under the hood:* **[Networking: Who Can Reach What](lexell/docs/lexplex/networking-and-lexwire.md)** · **[Team Shares: CPU, Disk and Network](lexell/docs/lexplex/team-shares.md)**
 
 ---
 
@@ -186,7 +201,7 @@ For systems and infrastructure engineers who want wire layouts, consensus invari
 1. **[Millisecond Failover, Safety Leases & Network Split Policies](lexell/docs/lexplex/failover-and-partitions.md)**
 2. **[Zero-Reboot Canary OS Rollouts, CLI & Agentless Monitoring](lexell/docs/lexplex/fleet-upgrades-and-ops.md)**
 3. **[Deduplicated Linux Containers, Memory Sharing & Multi-Tenant Isolation (`LexCAS`)](lexell/docs/lexplex/containers-and-lexcas.md)**
-4. **[Built-In DNS, Zero-Overlay Routing & Cross-Server Priority (`LexWire`)](lexell/docs/lexplex/networking-and-lexwire.md)**
+4. **[Networking: Who Can Reach What, DNS, Encryption and `LexWire`](lexell/docs/lexplex/networking-and-lexwire.md)** · **[Team Shares: CPU, Disk and Network](lexell/docs/lexplex/team-shares.md)**
 5. **[Embedded Raft Control Plane, Dynamic 3..16 Scaling & Post-Quantum Security](lexell/docs/lexplex/control-plane-and-security.md)**
 6. **[Blast-Radius Cluster Sizing & Horizontal Multi-Cluster Scaling](lexell/docs/lexplex/blast-radius-clusters.md)**
 7. **[Developer Experience, `lexctl` & Multi-Team Enclaves](lexell/docs/lexplex/developer-experience-and-teams.md)** · *[Engineering Spec](lexell/kernel-poc/docs/LEXPLEX_PQC_TEAMS_DX.md)*
