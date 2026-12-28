@@ -1,0 +1,220 @@
+// test_wave4a1: Comprehensive Wave 4A.1 verification suite under LXL_CHECK=1 (0 leaks!).
+// Covers:
+//   1. Regression for TodoMVC-Vue Proxy bound-method IC bug (SCHEMA_PROXY must never be cached in CALL_METH_IC)
+//   2. Regression for Editor-CodeMirror Stage-9 trivial prototype getter on overflow slots >= 7 (R8 clobber fix)
+//   3. Polymorphic 2..4-way method inlining + empty-method no-op arms + mixed cap3/cap7 subclass hierarchy (no unsafe cap7 hoist across CMP_SHAPE_POLY!)
+//   4. Polymorphic Vector/Plan subclass HOF range-iterator specialization (`Plan extends Vector` + `this.forEach(c => c.execute())`)
+//   5. Multi-loop OSR entry with idom-based dominance & snapshot deduplication + sibling IC bloom filter + regalloc hole-fill
+
+import "../js_val"
+import "../js_vm"
+import "../js_jit"
+
+fn assertTrue(c: bool, msg: &str) {
+    if !c { panic("FAIL test_wave4a1: " + msg) }
+}
+
+fn runJs(name: &str, src: &str, useJit: bool) {
+    var vm = js_vm.newVm()
+    vm.quietPrint = true
+    var jit = js_jit.newJitEngine()
+    let r = if useJit { js_jit.evalJit(mut &vm, mut &jit, src) } else { vm.eval(src) }
+    match r {
+        Ok(v) {
+            let s = vm.toStringLex(v)
+            if s != "PASS" {
+                let mode = if useJit { "JIT" } else { "Tier-0" }
+                jit.destroy(); vm.destroy()
+                panic("FAIL [" + mode + "] " + name + ": got '" + s + "'")
+            }
+        }
+        Err(msg) {
+            let mode = if useJit { "JIT" } else { "Tier-0" }
+            jit.destroy(); vm.destroy()
+            panic("ERROR [" + mode + "] " + name + ": " + msg)
+        }
+    }
+    jit.destroy()
+    vm.destroy()
+}
+
+fn runBoth(name: &str, src: &str) {
+    runJs(name, src, false)
+    runJs(name, src, true)
+    println("  [PASS] " + name + " (Tier-0 + JIT/L2)")
+}
+
+fn testProxyMethodIcSoundness() {
+    // Reproduces Vue 3 TodoItem.deleteTodo: `this.$emit("delete-todo", this.todo)` where `this` is a Proxy
+    // returning a distinct per-instance bound function (`NAT_BOUND_CALL`)!
+    let srcBound =
+        "let deleted = [];\n" +
+        "function makeComp(id) {\n" +
+        "  const inst = { id: id, emit: function(ev, payload) { deleted.push(this.id + ':' + ev + ':' + payload); } };\n" +
+        "  const boundEmit = inst.emit.bind(inst);\n" +
+        "  return new Proxy({ todo: id * 10 }, {\n" +
+        "    get(target, prop) {\n" +
+        "      if (prop === '$emit') return boundEmit;\n" +
+        "      return target[prop];\n" +
+        "    }\n" +
+        "  });\n" +
+        "}\n" +
+        "function deleteTodo() { this.$emit('del', this.todo); }\n" +
+        "const comps = [];\n" +
+        "for (let i = 0; i < 120; i++) comps.push(makeComp(i));\n" +
+        "for (let r = 0; r < 3; r++) {\n" +
+        "  deleted = [];\n" +
+        "  for (let i = 0; i < comps.length; i++) deleteTodo.call(comps[i]);\n" +
+        "  if (deleted.length !== 120) throw new Error('len ' + deleted.length);\n" +
+        "  for (let i = 0; i < comps.length; i++) {\n" +
+        "    if (deleted[i] !== (i + ':del:' + (i * 10))) throw new Error('bound mismatch at ' + i + ': ' + deleted[i]);\n" +
+        "  }\n" +
+        "}\n" +
+        "'PASS';\n"
+    runBoth("Proxy bound-method IC soundness (Vue deleteTodo)", &srcBound)
+
+    // Also verify JIT/L2 never caches SCHEMA_PROXY for per-instance closure methods either:
+    let srcClo =
+        "let deleted = [];\n" +
+        "function makeComp(id) {\n" +
+        "  const cloEmit = (ev, payload) => { deleted.push('c' + id + ':' + ev + ':' + payload); };\n" +
+        "  return new Proxy({ todo: id * 10 }, {\n" +
+        "    get(target, prop) { return prop === '$clo' ? cloEmit : target[prop]; }\n" +
+        "  });\n" +
+        "}\n" +
+        "function deleteTodoClo() { this.$clo('del', this.todo); }\n" +
+        "const comps = [];\n" +
+        "for (let i = 0; i < 120; i++) comps.push(makeComp(i));\n" +
+        "for (let r = 0; r < 3; r++) {\n" +
+        "  deleted = [];\n" +
+        "  for (let i = 0; i < comps.length; i++) deleteTodoClo.call(comps[i]);\n" +
+        "  if (r >= 1) {\n" +
+        "    if (deleted.length !== 120) throw new Error('len ' + deleted.length);\n" +
+        "    for (let i = 0; i < comps.length; i++) {\n" +
+        "      if (deleted[i] !== ('c' + i + ':del:' + (i * 10))) throw new Error('clo mismatch at ' + i + ': ' + deleted[i]);\n" +
+        "    }\n" +
+        "  }\n" +
+        "}\n" +
+        "'PASS';\n"
+    runJs("Proxy closure-method IC scrub in JIT/L2", &srcClo, true)
+    println("  [PASS] Proxy closure-method IC scrub in JIT/L2")
+}
+
+fn testTrivialGetterOverflowSlot() {
+    // Reproduces CodeMirror EditorView.prototype `get root() { return this._root; }` where `_root` is at slot >= 7!
+    let src =
+        "class FakeDoc { getSelection() { return 'SEL:' + this.tag; } }\n" +
+        "class FakeView {\n" +
+        "  constructor(tag) {\n" +
+        "    this.f0 = 1; this.f1 = 2; this.f2 = 3; this.f3 = 4;\n" +
+        "    this.f4 = 5; this.f5 = 6; this.f6 = 7; this.f7 = 8;\n" +
+        "    this.f8 = 9; this._root = new FakeDoc(); this._root.tag = tag;\n" +
+        "  }\n" +
+        "  get root() { return this._root; }\n" +
+        "}\n" +
+        "function getSel(r) { return r.getSelection(); }\n" +
+        "function readSelectionRange(v) { return getSel(v.root); }\n" +
+        "const views = [];\n" +
+        "for (let i = 0; i < 10; i++) views.push(new FakeView('doc' + i));\n" +
+        "for (let iter = 0; iter < 500; iter++) {\n" +
+        "  const v = views[iter % 10];\n" +
+        "  const s = readSelectionRange(v);\n" +
+        "  if (s !== 'SEL:doc' + (iter % 10)) throw new Error('bad root at ' + iter + ': ' + s);\n" +
+        "}\n" +
+        "'PASS';\n"
+    runBoth("Trivial prototype getter on overflow slot >= 7 (CodeMirror readSelectionRange)", &src)
+}
+
+fn testPolyMethodInlineCap3Cap7AndPlanHof() {
+    // Exercises DeltaBlue-style mixed cap3 (Stay/Edit) & cap7 (Equality/Scale) polymorphic method inlining,
+    // empty no-op execute() arms, and `class Plan extends Vector` HOF `forEach((c) => c.execute())`!
+    let src =
+        "class Vec {\n" +
+        "  constructor(sz) { this.storage = new Array(sz || 8); this.firstIdx = 0; this.lastIdx = 0; }\n" +
+        "  append(x) { this.storage[this.lastIdx] = x; this.lastIdx += 1; }\n" +
+        "  forEach(fn) { for (let i = this.firstIdx; i < this.lastIdx; i += 1) { fn(this.storage[i]); } }\n" +
+        "}\n" +
+        "class Plan extends Vec {\n" +
+        "  constructor() { super(16); }\n" +
+        "  execute() { this.forEach((c) => c.execute()); }\n" +
+        "}\n" +
+        "class Var { constructor(v) { this.value = v; } }\n" +
+        "class StayC { constructor(v) { this.v = v; this.ok = true; } execute() {} isSat() { return this.ok; } }\n" +
+        "class EditC { constructor(v) { this.v = v; this.ok = true; } execute() {} isSat() { return this.ok; } }\n" +
+        "class EqC {\n" +
+        "  constructor(a, b) { this.a = a; this.b = b; this.d = 1; this.x = 0; this.y = 0; }\n" +
+        "  execute() { this.b.value = this.a.value; }\n" +
+        "  isSat() { return this.d !== 0; }\n" +
+        "}\n" +
+        "class ScaleC {\n" +
+        "  constructor(a, b, sc, off) { this.a = a; this.b = b; this.sc = sc; this.off = off; this.d = 1; }\n" +
+        "  execute() { this.b.value = this.a.value * this.sc + this.off; }\n" +
+        "  isSat() { return this.d !== 0; }\n" +
+        "}\n" +
+        "const plan = new Plan();\n" +
+        "const v0 = new Var(3), v1 = new Var(0), v2 = new Var(0);\n" +
+        "plan.append(new StayC(v0));\n" +
+        "plan.append(new EditC(v0));\n" +
+        "plan.append(new EqC(v0, v1));\n" +
+        "plan.append(new ScaleC(v1, v2, 10, 1000));\n" +
+        "let satSum = 0;\n" +
+        "function countSat(vec) {\n" +
+        "  let c = 0;\n" +
+        "  vec.forEach((x) => { if (x.isSat()) c += 1; });\n" +
+        "  return c;\n" +
+        "}\n" +
+        "for (let r = 0; r < 600; r++) {\n" +
+        "  v0.value = (r & 1) ? r * 1.5 : r;\n" +
+        "  plan.execute();\n" +
+        "  satSum += countSat(plan);\n" +
+        "  const exp = v0.value * 10 + 1000;\n" +
+        "  if (v2.value !== exp) throw new Error('bad scale at ' + r + ': ' + v2.value + ' vs ' + exp);\n" +
+        "}\n" +
+        "if (satSum !== 2400) throw new Error('satSum=' + satSum);\n" +
+        "'PASS';\n"
+    runBoth("Poly 4-way method inline + empty no-op arm + cap3/cap7 + Plan extends Vector HOF", &src)
+}
+
+fn testOsrAndSiblingIcBloomAndRegalloc() {
+    // Exercises multi-loop OSR entry, idom dominance, sibling IC bloom filter on cold branches,
+    // and GC-rooted callee-saved register hole-fill with mixed weights.
+    let src =
+        "class Node {\n" +
+        "  constructor(k, v) { this.k = k; this.v = v; this.a = 1; this.b = 2; this.c = 3; this.d = 4; }\n" +
+        "}\n" +
+        "function compute(arr, coldFlag) {\n" +
+        "  let acc = 0.0;\n" +
+        "  for (let i = 0; i < arr.length; i++) {\n" +
+        "    const n = arr[i];\n" +
+        "    let s = n.k + n.v * 0.5;\n" +
+        "    if (coldFlag && i === arr.length - 1) {\n" +
+        "      s += n.a + n.b + n.c + n.d;\n" +
+        "    }\n" +
+        "    acc += s;\n" +
+        "  }\n" +
+        "  for (let j = 0; j < arr.length; j++) {\n" +
+        "    acc -= arr[j].k;\n" +
+        "  }\n" +
+        "  return acc;\n" +
+        "}\n" +
+        "const arr = [];\n" +
+        "for (let i = 0; i < 400; i++) arr.push(new Node(i, i * 2));\n" +
+        "let total = 0;\n" +
+        "for (let r = 0; r < 60; r++) {\n" +
+        "  total += compute(arr, r >= 55);\n" +
+        "}\n" +
+        "// Each call without coldFlag: sum_{i=0..399} (i*2*0.5) = 399*400/2 = 79800; 5 calls add +10 = +50.\n" +
+        "const expected = 60 * 79800 + 5 * 10;\n" +
+        "if (total !== expected) throw new Error('total=' + total + ' expected=' + expected);\n" +
+        "'PASS';\n"
+    runBoth("Multi-loop OSR + sibling IC bloom + regalloc hole-fill", &src)
+}
+
+fn main() {
+    println("=== Wave 4A.1 Verification Suite ===")
+    testProxyMethodIcSoundness()
+    testTrivialGetterOverflowSlot()
+    testPolyMethodInlineCap3Cap7AndPlanHof()
+    testOsrAndSiblingIcBloomAndRegalloc()
+    println("=== Wave 4A.1 ALL PASS ===")
+}
