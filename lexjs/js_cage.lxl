@@ -120,6 +120,7 @@ pub const CAGE_SB_VAL_OFF: u32           = 0x00010098
 pub const CAGE_F64_SIGN_BIT_OFF: u32     = 0x000100A0 // 16B aligned [SIGN_BIT, SIGN_BIT] for vxorpd
 pub const CAGE_F64_ABS_MASK_OFF: u32     = 0x000100B0 // 16B aligned [MASK_63, MASK_63] for vandpd
 pub const CAGE_UPVAL_CONST_EPOCH_OFF: u32 = 0x000100C4 // bumped when any AUX_FLAG_ENV_WATCHED env cell is mutated
+pub const CAGE_FIELD_TYPE_EPOCH_OFF: u32  = 0x000100C8 // bumped when any watched FieldType (shape or slotRep) widens/invalidates
 const IMMIX_HOLE_RING_CAP: int           = 256
 const IMMIX_HOLE_RING_SCRATCH_OFF: int   = 2048 // gcScratch[2048..4095] (u32 idx 512..1023)
 pub const JIT_ROPE_CAP: int              = 4096
@@ -145,10 +146,27 @@ pub const ISTR_SYM_MASK: int             = 2047
 pub const CAGE_INT_SYM_OFF: u32          = 0x00018800
 // 512 x u8 own-property presence table for Object.prototype symIds 0..511 [0x00018C00..0x00018E00)
 pub const CAGE_OBJ_PROTO_BITS_OFF: u32   = 0x00018C00
+// 256 x u32 hashed per-schema FieldType epoch table (sid & 255) [0x00018E00..0x00019200)
+pub const CAGE_FIELD_EPOCH_TAB_OFF: u32  = 0x00018E00
+const CAGE_FIELD_EPOCH_TAB_I32_BASE: int = 0x00018E00 >> 2
 pub const CAGE_SCHEMA_REPS_OFF: u32      = 0x00810000
 const CAGE_SCHEMA_REPS_I32_BASE: int     = 0x00810000 >> 2
 pub const CAGE_SCHEMA_NOT_NUM_OFF: u32   = 0x00C10000
 const CAGE_SCHEMA_NOT_NUM_I32_BASE: int  = 0x00C10000 >> 2
+// Cache-line-packed Schema FieldType Table inside unused [0x0101_0000..0x0141_0000) (4 MiB MAP_NORESERVE):
+// 16 u32 slots per schema (64B = 1 single cache line/schema, idx = (sid << 4) | slot):
+//   bits  0..15: 0 = UNINIT, 1..0xFFFE = monomorphic TAG_OBJ targetSid, 0xFFFF = ANY
+//   bit  28:     FS_WATCH_ANCESTOR (strict ancestor watched -> bump CAGE_FIELD_TYPE_EPOCH_OFF)
+//   bit  29:     FS_TARGET_WATCHED (on slot 0 of targetSid: markSchemaTransOut bumps bucket[targetSid&255])
+//   bit  31:     FS_WATCH_SHAPE    (L2 depends on fieldShape[sid, slot] == targetSid via bucket[sid&255])
+pub const CAGE_FIELD_SHAPE_OFF: u32      = 0x01010000
+const CAGE_FIELD_SHAPE_I32_BASE: int     = 0x01010000 >> 2
+pub const SCHEMA_FS_SLOTS: int           = 16
+pub const FS_SHAPE_MASK: u32             = 0x0000FFFF
+pub const FS_ANY: u32                    = 0x0000FFFF
+pub const FS_WATCH_ANCESTOR: u32         = 0x10000000
+pub const FS_TARGET_WATCHED: u32         = 0x20000000
+pub const FS_WATCH_SHAPE: u32            = 0x80000000
 pub const SCHEMA_PROTO_SLOTS: int       = 65536
 pub const SCHEMA_PROTO_BYTES: int       = SCHEMA_PROTO_SLOTS * 4
 pub const SCHEMA_PROPCNT_BYTES: int     = SCHEMA_PROTO_SLOTS * 2
@@ -291,6 +309,7 @@ pub const SFLAG_FROZEN: u16        = 1024
 pub const SFLAG_INTEGRITY_MASK: u16 = 1792
 pub const SFLAG_F64_CHECKED: u16   = 2048
 pub const SFLAG_HAS_TRANS_OUT: u16 = 4096
+pub const SFLAG_WATCHED_TARGET: u16 = 8192
 
 // String flags
 pub const HSTR_ALIVE: byte         = 1
@@ -1048,6 +1067,8 @@ pub fn newHeap(): Heap {
     h.oldMajorThreshold = h.majorThresholdFloor()
     h.writeU32(CAGE_GLOBAL_CONST_EPOCH_OFF, u32(1))
     h.writeU32(CAGE_PROTO_EPOCH_OFF, u32(1))
+    h.writeU32(CAGE_FIELD_TYPE_EPOCH_OFF, u32(1))
+    for ii in 0..256 { cPokeI32(cage, CAGE_FIELD_EPOCH_TAB_I32_BASE + ii, 1) }
     // Allocate core Old-Gen prototypes & global object (non-moving)
     // Object.prototype has null [[Prototype]] (protoOff = 0) so prototype walks terminate cleanly!
     let objProtoSchema = h.makeProtoSchema(u32(0))
@@ -1322,8 +1343,70 @@ pub fn (h: &Heap) joinSchemaSlotRepDirect(sid: u32, slot: int, rep: u32) {
     let sh = (slot & 15) * 2
     let oldW = u32(cPeekI32(h.schemaSlotReps, CAGE_SCHEMA_REPS_I32_BASE + idx) & 0xFFFFFFFF)
     let newW = oldW | (rep << sh)
-    if newW != oldW { cPokeI32(h.schemaSlotReps, CAGE_SCHEMA_REPS_I32_BASE + idx, int(js_val.u32BitsToI32(newW))) }
+    if newW != oldW {
+        cPokeI32(h.schemaSlotReps, CAGE_SCHEMA_REPS_I32_BASE + idx, int(js_val.u32BitsToI32(newW)))
+        if rep == SREP_I32 || rep == SREP_F64 { h.widenFieldShapeToAny(sid, slot) }
+    }
     if rep == SREP_ANY { h.markSchemaSlotNotNumDirect(sid, slot) }
+}
+
+fn (h: &Heap) bumpCageEpochAt(wi: int) {
+    if isNull(h.cage) { return }
+    let e = u32(cPeekI32(h.cage, wi) & 0xFFFFFFFF)
+    cPokeI32(h.cage, wi, int(js_val.u32BitsToI32(if e >= u32(2000000000) { u32(1) } else { e + u32(1) })))
+}
+pub fn (h: &Heap) bumpFieldTypeEpoch() { h.bumpCageEpochAt(int(CAGE_FIELD_TYPE_EPOCH_OFF >> 2)) }
+pub fn (h: &Heap) bumpFieldBucketEpoch(sid: u32) { h.bumpCageEpochAt(CAGE_FIELD_EPOCH_TAB_I32_BASE + (int(sid) & 255)) }
+pub fn (h: &Heap) readFieldBucketEpoch(sid: u32): u32 {
+    return if isNull(h.cage) { u32(1) } else { u32(cPeekI32(h.cage, CAGE_FIELD_EPOCH_TAB_I32_BASE + (int(sid) & 255)) & 0xFFFFFFFF) }
+}
+pub fn (h: &Heap) getFieldShapeRaw(sid: u32, slot: int): u32 {
+    if slot < 0 || slot >= SCHEMA_FS_SLOTS || sid < FIRST_USER_SCHEMA || int(sid) >= SCHEMA_PROTO_SLOTS || isNull(h.cage) { return FS_ANY }
+    return u32(cPeekI32(h.cage, CAGE_FIELD_SHAPE_I32_BASE + (int(sid) << 4) + slot) & 0xFFFFFFFF)
+}
+pub fn (h: &Heap) updateFieldShapeSid(sid: u32, slot: int, newSh: u32) {
+    if slot < 0 || slot >= SCHEMA_FS_SLOTS || sid < FIRST_USER_SCHEMA || int(sid) >= SCHEMA_PROTO_SLOTS || isNull(h.cage) { return }
+    let fIdx = CAGE_FIELD_SHAPE_I32_BASE + (int(sid) << 4) + slot
+    let raw = u32(cPeekI32(h.cage, fIdx) & 0xFFFFFFFF); let curSh = raw & FS_SHAPE_MASK
+    let normNew = if newSh >= u32(1) && newSh < FS_ANY { newSh } else { FS_ANY }
+    if curSh == normNew || curSh == FS_ANY { return }
+    if curSh == u32(0) { cPokeI32(h.cage, fIdx, int(js_val.u32BitsToI32((raw & ~FS_SHAPE_MASK) | normNew))); return }
+    cPokeI32(h.cage, fIdx, int(js_val.u32BitsToI32((raw & FS_TARGET_WATCHED) | FS_ANY)))
+    if (raw & FS_WATCH_SHAPE) != u32(0) { h.bumpFieldBucketEpoch(sid) }
+    if (raw & FS_WATCH_ANCESTOR) != u32(0) { h.bumpFieldTypeEpoch() }
+}
+pub fn (h: &Heap) updateFieldShapeVal(sid: u32, slot: int, v: js_val.JsVal) {
+    h.updateFieldShapeSid(sid, slot, if js_val.isObj(v) { h.cellShape(js_val.asObjOff(v)) } else { FS_ANY })
+}
+pub fn (h: &Heap) widenFieldShapeToAny(sid: u32, slot: int) { h.updateFieldShapeSid(sid, slot, FS_ANY) }
+pub fn (h: &Heap) getEffectiveFieldShape(sid: u32, slot: int): u32 {
+    if slot < 0 || slot >= SCHEMA_FS_SLOTS || sid < FIRST_USER_SCHEMA || int(sid) >= len(h.schemas) || isNull(h.cage) || h.getSchemaSlotRep(sid, slot) != SREP_ANY { return u32(0) }
+    var found = u32(0); var cur = sid; var depth = 0
+    while cur >= FIRST_USER_SCHEMA && int(cur) < len(h.schemas) && slot < int(h.schemas[int(cur)].propCount) && depth < 64 {
+        let cs = h.getFieldShapeRaw(cur, slot) & FS_SHAPE_MASK
+        if cs == FS_ANY { return u32(0) }
+        if cs != u32(0) { if found == u32(0) { found = cs } else if found != cs { return u32(0) } }
+        let par = h.schemas[int(cur)].parentId; if par == cur { break }; cur = par; depth += 1
+    }
+    if found == SCHEMA_ARRAY { return SCHEMA_ARRAY }
+    if found >= FIRST_USER_SCHEMA && int(found) < len(h.schemas) && (h.schemas[int(found)].flags & (SFLAG_HAS_TRANS_OUT | SFLAG_DICT | SFLAG_EXOTIC | SFLAG_HOST_DOM)) == u16(0) { return found }
+    return u32(0)
+}
+pub fn (h: &Heap) watchFieldShape(sid: u32, slot: int, targetSid: u32) {
+    if slot < 0 || slot >= SCHEMA_FS_SLOTS || sid < FIRST_USER_SCHEMA || int(sid) >= len(h.schemas) || isNull(h.cage) { return }
+    var cur = sid; var depth = 0
+    while cur >= FIRST_USER_SCHEMA && int(cur) < len(h.schemas) && slot < int(h.schemas[int(cur)].propCount) && depth < 64 {
+        let fIdx = CAGE_FIELD_SHAPE_I32_BASE + (int(cur) << 4) + slot
+        let raw = u32(cPeekI32(h.cage, fIdx) & 0xFFFFFFFF)
+        let nw = (raw & (FS_TARGET_WATCHED | FS_WATCH_SHAPE | FS_WATCH_ANCESTOR)) | targetSid | (if cur == sid { FS_WATCH_SHAPE } else { FS_WATCH_ANCESTOR })
+        if nw != raw { cPokeI32(h.cage, fIdx, int(js_val.u32BitsToI32(nw))) }
+        let par = h.schemas[int(cur)].parentId; if par == cur { break }; cur = par; depth += 1
+    }
+    if targetSid >= FIRST_USER_SCHEMA && int(targetSid) < SCHEMA_PROTO_SLOTS {
+        let tIdx = CAGE_FIELD_SHAPE_I32_BASE + (int(targetSid) << 4)
+        let tRaw = u32(cPeekI32(h.cage, tIdx) & 0xFFFFFFFF)
+        if (tRaw & FS_TARGET_WATCHED) == u32(0) { cPokeI32(h.cage, tIdx, int(js_val.u32BitsToI32(tRaw | FS_TARGET_WATCHED))) }
+    }
 }
 
 pub fn (h: &Heap) getSchemaSlotRepWord(sid: u32): u32 {
@@ -1351,6 +1434,16 @@ pub fn (h: mut &Heap) markEnvWatched(envOff: u32) {
 
 pub fn (h: mut &Heap) markSchemaTransOut(sid: u32) {
     if sid < FIRST_USER_SCHEMA || int(sid) >= len(h.schemas) { return }
+    if int(sid) < SCHEMA_PROTO_SLOTS && !isNull(h.cage) {
+        let tIdx = CAGE_FIELD_SHAPE_I32_BASE + (int(sid) << 4)
+        let tRaw = u32(cPeekI32(h.cage, tIdx) & 0xFFFFFFFF)
+        if (tRaw & FS_TARGET_WATCHED) != u32(0) {
+            cPokeI32(h.cage, tIdx, int(js_val.u32BitsToI32(tRaw & ~FS_TARGET_WATCHED)))
+            h.schemas[int(sid)].flags = h.schemas[int(sid)].flags | SFLAG_HAS_TRANS_OUT
+            h.bumpFieldBucketEpoch(sid)
+            return
+        }
+    }
     let fl = h.schemas[int(sid)].flags
     if (fl & SFLAG_HAS_TRANS_OUT) != u16(0) { return }
     h.schemas[int(sid)].flags = fl | SFLAG_HAS_TRANS_OUT
@@ -1374,7 +1467,9 @@ pub fn (h: &Heap) joinSchemaSlotRepsFromDirect(fromSid: u32, toSid: u32) {
         if fW != u32(0) {
             let tW = u32(cPeekI32(h.schemaSlotReps, CAGE_SCHEMA_REPS_I32_BASE + int(toSid)) & 0xFFFFFFFF)
             let newW = tW | fW
-            if newW != tW { cPokeI32(h.schemaSlotReps, CAGE_SCHEMA_REPS_I32_BASE + int(toSid), int(js_val.u32BitsToI32(newW))) }
+            if newW != tW {
+                cPokeI32(h.schemaSlotReps, CAGE_SCHEMA_REPS_I32_BASE + int(toSid), int(js_val.u32BitsToI32(newW)))
+            }
         }
         if hasNn {
             let fn_ = cPeekI32(h.schemaNotNum, CAGE_SCHEMA_NOT_NUM_I32_BASE + int(fromSid))
@@ -4721,7 +4816,7 @@ pub fn (h: mut &Heap) transitionSchema(parentId: u32, symId: js_val.SymId): u32 
     return nextId
 }
 
-pub fn (h: mut &Heap) findTransition(parentId: u32, symId: js_val.SymId): u32 {
+pub fn (h: &Heap) findTransition(parentId: u32, symId: js_val.SymId): u32 {
     let key = (u64(parentId) << 32) | u64(symId)
     match h.transitions.find(&key) {
         Some(nextId) { return nextId }
@@ -4846,6 +4941,7 @@ pub fn (h: mut &Heap) writeObjSlot(objOff: u32, slot: int, val: js_val.JsVal) {
             } else {
                 h.joinSchemaSlotRep(sid, slot, slotRepOfVal(wVal))
             }
+            if slot < SCHEMA_FS_SLOTS { h.updateFieldShapeVal(sid, slot, wVal) }
         }
     }
     let icap = h.cellInlineCap(objOff)
@@ -5058,6 +5154,7 @@ pub fn (h: mut &Heap) dictSet(objOff: u32, symId: js_val.SymId, val: js_val.JsVa
 pub fn (h: mut &Heap) transitionToDict(objOff: u32) {
     let sid = h.cellShape(objOff)
     if sid == SCHEMA_DICT { return }
+    h.markSchemaTransOut(sid)
     let protoOff = if int(sid) < len(h.schemas) { h.schemas[int(sid)].protoOff } else { h.objectProtoOff }
     let ord = h.schemas[int(sid)].propOrder.clone()
     var vals: []js_val.JsVal = withCapacity(len(ord))
@@ -5127,7 +5224,15 @@ pub fn (h: mut &Heap) setObjProto(objOff: u32, newProtoOff: u32) {
         let ord = h.schemas[int(sid)].propOrder.clone()
         var ns = h.makeProtoSchema(newProtoOff)
         for i in 0..len(ord) { ns = h.transitionSchema(ns, ord[i]) }
+        if ns != sid { h.markSchemaTransOut(sid) }
         h.setCellShape(objOff, ns)
+        if ns >= FIRST_USER_SCHEMA {
+            for i in 0..len(ord) {
+                let sv = h.readObjSlot(objOff, i)
+                h.joinSchemaSlotRep(ns, i, slotRepOfVal(sv))
+                if i < SCHEMA_FS_SLOTS { h.updateFieldShapeVal(ns, i, sv) }
+            }
+        }
         h.protoEpoch += u32(1)
         h.writeU32(CAGE_PROTO_EPOCH_OFF, h.protoEpoch)
         h.clearSchemaInitFns()
@@ -9053,6 +9158,13 @@ pub fn (h: mut &Heap) getIntegritySchema(sid: u32, addFlags: u16): u32 {
         cPokeI32(h.schemaSlotReps, CAGE_SCHEMA_REPS_I32_BASE + int(newId), rw)
         let nn = cPeekI32(h.schemaNotNum, CAGE_SCHEMA_NOT_NUM_I32_BASE + int(sid))
         cPokeI32(h.schemaNotNum, CAGE_SCHEMA_NOT_NUM_I32_BASE + int(newId), nn)
+        let nFs = if int(oCount) < SCHEMA_FS_SLOTS { int(oCount) } else { SCHEMA_FS_SLOTS }
+        for fsi in 0..nFs {
+            let fv = h.getFieldShapeRaw(sid, fsi) & FS_SHAPE_MASK
+            if fv != u32(0) {
+                cPokeI32(h.cage, CAGE_FIELD_SHAPE_I32_BASE + (int(newId) << 4) + fsi, int(js_val.u32BitsToI32(fv)))
+            }
+        }
     }
     h.integritySchemaCache.put(cacheKey, newId)
     return newId
@@ -9065,6 +9177,7 @@ pub fn (h: mut &Heap) setObjIntegrity(objOff: u32, addFlags: u16) {
     let sid = h.cellShape(objOff)
     if sid == SCHEMA_EMPTY || sid == SCHEMA_PROTO_EMPTY || sid >= FIRST_USER_SCHEMA {
         let newSid = h.getIntegritySchema(sid, normFlags)
+        if newSid != sid { h.markSchemaTransOut(sid) }
         if newSid != sid { h.setCellShape(objOff, newSid) }
         return
     }
