@@ -12,8 +12,9 @@ seed with `lexell/compiler/build.sh`; a `.py` path is run with python3, anything
 else is executed directly).
 
 `compiler/` holds the compiler tests: compiler choices and runtime limits
-rather than the spec (`run/`, `error/`, and `unit/`, run tests built with
-`// cflags:` such as `-DRT_STR_MAX=64`). They were the reference compiler's own
+rather than the spec (`run/`, `error/`, `unit/`, run tests built with
+`// cflags:` such as `-DRT_STR_MAX=64`, and `opt/`, run tests built `-O`, natively and
+through C, with the inliner on and off). They were the reference compiler's own
 tests until ref was retired (2026-11-02, `../../archive/obx-ref/`), and use the
 same format; `--conformance` runs this suite as well. Compile timeout 20 s,
 run timeout 10 s; a test may raise the run timeout with `// timeout: SECONDS`.

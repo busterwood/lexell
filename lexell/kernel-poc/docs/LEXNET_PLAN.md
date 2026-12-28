@@ -1414,8 +1414,11 @@ kept the 25 % lead that its urgent allowance gave it (with both interactive, 50 
 a team's urgent threads may lead by `urgent_pct` / 5 percent (`URGENT_LEAD_DIV`; network and
 disk count it as before): 5 % at the default, and the other team gets about 49 %.
 
-A compiler fault was met: at `-O`, `var left = p.pot`, counted down in a loop that also reads
-`p.pot`, is read in its place. `cpuq.serverSettle` avoids it; the compiler is not fixed.
+A compiler fault was met and is fixed: at `-O` the native backend could drop a load that the
+loop pass had hoisted and read its initializer at each use, after common subexpressions had put
+there a `var` that changes in the loop (`x64gen.lxl`, `rereadable`;
+`tests/compiler/opt/reread_counted_field.lxl`). The kernel built by the old and the new
+compiler is the same.
 
 ## 11. One live kernel upgrade after another
 

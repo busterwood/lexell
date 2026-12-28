@@ -24,6 +24,39 @@ runner = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(runner)
 
 
+def optimised():
+    """opt/*.lxl: built -O natively and through C, with the inliner as it is and off (a callee
+    that stays a call changes what the loop passes and the registers meet); each build must
+    print the expected lines."""
+    odir = os.path.join(HERE, 'opt')
+    bad, n = [], 0
+    for f in sorted(os.listdir(odir)):
+        if not f.endswith('.lxl') or (args and not any(a in 'opt/' + f for a in args)):
+            continue
+        n += 1
+        path = os.path.join(odir, f)
+        want = ''.join(l + '\n' for l in runner.parse_directives(path)['expect'])
+        with tempfile.TemporaryDirectory(prefix='lxlopt_') as tmp:
+            exe = os.path.join(tmp, 'p')
+            for flags, inline in [(['-O'], None), (['-O'], '0'), (['--c', '-O'], None), (['--c', '-O'], '0')]:
+                env = dict(os.environ, LXL_NOCACHE='1')
+                env.pop('LXL_INLINE', None)
+                if inline is not None:
+                    env['LXL_INLINE'] = inline
+                how = f"{' '.join(flags)}{' LXL_INLINE=0' if inline else ''}"
+                r = subprocess.run([cbuild.LXLC, path, *flags, '-o', exe], capture_output=True, text=True, env=env)
+                if r.returncode:
+                    bad.append(f"{f} ({how}): build failed: {r.stderr.strip()[:300]}")
+                    continue
+                r = subprocess.run([exe], capture_output=True, text=True, timeout=10, env=dict(env, LXL_CHECK='1'))
+                if r.stdout != want or r.returncode:
+                    bad.append(f"{f} ({how}): exit {r.returncode}, stdout {r.stdout!r} (want {want!r})")
+    for m in bad:
+        print(f"FAIL opt/{m}")
+    print(f"== tests/compiler/opt: {n - len({m.split()[0] for m in bad})} passed, {len({m.split()[0] for m in bad})} failed")
+    return bad
+
+
 def unit(path):
     if runner.missing_lib(path):
         return None
@@ -442,6 +475,7 @@ bad_os = opt_size()
 for m in bad_os:
     print(f"FAIL opt_size {m}")
 print(f"== tests/compiler/opt_size: {1 - len(bad_os)} passed, {len(bad_os)} failed")
+bad_opt = optimised()
 bad_cells = cells()
 if bad_cells is None:
     print("== tests/compiler/cells: skipped (Linux x64 only)")
@@ -449,4 +483,4 @@ else:
     for m in bad_cells:
         print(f"FAIL cells {m}")
     print(f"== tests/compiler/cells: {0 if bad_cells else 1} passed, {len(bad_cells)} failed")
-sys.exit(status or (1 if bad or bad_cli or bad_os or bad_cells or bad_abi or bad_fixed_abi or bad_mask or bad_ast else 0))
+sys.exit(status or (1 if bad or bad_cli or bad_os or bad_cells or bad_abi or bad_fixed_abi or bad_mask or bad_ast or bad_opt else 0))
