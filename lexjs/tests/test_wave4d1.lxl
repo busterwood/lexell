@@ -1,0 +1,238 @@
+// test_wave4d1: Comprehensive Wave 4D.1 JIT & L2 Regression & Soundness Suite (LXL_CHECK=1).
+// Covers:
+//   1. Tier-1 OSR mid-GC regression (both disableT2=true and full JIT, plus recursive Tier-1 frame after L2 compile).
+//   2. Map.{get,has,set} and Set.{has,add} direct JIT fast paths (Tier-1 & L2):
+//      all key types (int32, float, -0/+0, NaN, inline & heap/UTF-16 strings, objects, undefined/null/bool, BigInt),
+//      growth & rehash, GC epoch rebuild on object keys, chaining (.set().set(), .add().add()),
+//      own-property shadowing, Map.prototype/Set.prototype override & delete, subclass, non-Map receiver fallback.
+//   3. String.prototype.slice direct JIT fast paths (Tier-1 & L2):
+//      ASCII (<=6 & >6), UTF-16/emoji, negative indices, OOB, start>=end, 1-arg vs 2-arg, undefined args,
+//      overridden String.prototype.slice, polymorphic Array.prototype.slice fallback.
+//   4. Polymorphic 2..4-way method inlining soundness:
+//      deopt on 5th unseen shape, subclass override, throwing inlined branch, this/arg aliasing, recursive guard.
+//   5. L2 overflow numeric F64 slot fusion + zero-safepoint snapshot-alias deopt soundness + Pass 3z2 alloc safepoints.
+//   6. Mandatory invariant check: JitEngine.hotStart == 12288.
+
+import "../js_val"
+import "../js_vm"
+import "../js_jit"
+
+fn assertTrue(c: bool, msg: &str) {
+    if !c { panic("FAIL test_wave4d1: " + msg) }
+}
+
+fn evalMode(name: &str, src: &str, mode: int): str {
+    var vm = js_vm.newVm()
+    vm.quietPrint = true
+    var out = ""
+    if mode == 0 {
+        match vm.eval(src) {
+            Ok(v) { out = vm.toStringLex(v) }
+            Err(msg) { vm.destroy(); panic("NO-JIT ERR [" + name + "]: " + msg) }
+        }
+    } else {
+        var jit = js_jit.newJitEngine()
+        assertTrue(jit.hotCursor == 12288, "hotStart must be 12288")
+        if mode == 1 { jit.disableT2 = true }
+        match js_jit.evalJit(mut &vm, mut &jit, src) {
+            Ok(v) { out = vm.toStringLex(v) }
+            Err(msg) { jit.destroy(); vm.destroy(); panic("JIT(mode=" + intToStr(mode) + ") ERR [" + name + "]: " + msg) }
+        }
+        jit.destroy()
+    }
+    vm.destroy()
+    return out
+}
+
+fn evalAll3(name: &str, src: &str): str {
+    let r0 = evalMode(name, src, 0)
+    let r1 = evalMode(name, src, 1)
+    let r2 = evalMode(name, src, 2)
+    if r0 != r1 { panic("MISMATCH T1 [" + name + "]: no-jit='" + r0 + "' t1='" + r1 + "'") }
+    if r0 != r2 { panic("MISMATCH L2 [" + name + "]: no-jit='" + r0 + "' l2='" + r2 + "'") }
+    return r0
+}
+
+// 1. Tier-1 OSR mid-GC NaN regression (outer/inner nested loop + live `last` obj + recursive Tier-1 after L2 compile)
+fn testTier1OsrMidGc() {
+    let s1 = evalAll3("osr_mid_gc_exact", "(function() { var sink = 0; for (var r = 0; r < 40; r++) { for (var i = 0; i < 4000; i++) { var o = { x: i, y: i + 1, z: r }; sink += o.x; } } return sink; })()")
+    assertTrue(s1 == "319920000", "osr_mid_gc_exact got " + s1)
+
+    let s2 = evalAll3("osr_mid_gc_last_live", "(function() { var sink = 0; var last = null; for (var r = 0; r < 40; r++) { for (var i = 0; i < 4000; i++) { var o = { x: i, y: i + 1, z: r }; sink += o.x; last = o; } } return sink + ':' + last.x + ':' + last.y + ':' + last.z; })()")
+    assertTrue(s2 == "319920000:3999:4000:39", "osr_mid_gc_last_live got " + s2)
+
+    let s3 = evalAll3("recursive_t1_after_l2_gc", "function rec(depth) { var a = { v: depth }, b = { v: depth + 1 }, c = { v: depth + 2 }, d = { v: depth + 3 }; var sum = 0; if (depth > 0) { sum += rec(depth - 1); } for (var k = 0; k < 2000; k++) { var t = { p: k, q: depth }; sum += t.p; } return sum + a.v + b.v + c.v + d.v; } rec(80);")
+    assertTrue(len(s3) > 0 && s3 != "NaN", "recursive_t1_after_l2_gc got " + s3)
+}
+
+// 2. Map.get / Map.has / Map.set & Set.has / Set.add fast paths (all key types, growth, GC, overrides, subclasses)
+fn testMapSetFastPaths() {
+    let src1 =
+        "function runAll() {" +
+        "  var m = new Map(); var s = new Set(); var o1 = { id: 1 }, o2 = { id: 2 };" +
+        "  var chainM = m.set(0, 'zero').set(-0, 'negzero').set(1, 100).set(3.5, 'flt').set(NaN, 'nan')" +
+        "    .set('ab', 'istr').set('long_heap_string_key_12345', 'hstr').set('héllo🚀', 'utf16')" +
+        "    .set(o1, 'obj1').set(undefined, 'u').set(null, 'n').set(true, 'bt').set(false, 'bf')" +
+        "    .set(12345678901234567890n, 'bi');" +
+        "  var chainS = s.add(0).add(-0).add(1).add(3.5).add(NaN).add('ab').add('long_heap_string_key_12345')" +
+        "    .add('héllo🚀').add(o1).add(undefined).add(null).add(true).add(false).add(12345678901234567890n);" +
+        "  if (chainM !== m || chainS !== s) return 'CHAIN_FAIL';" +
+        "  for (var i = 0; i < 120; i++) { m.set(i + 1000, i * 3); s.add(i + 1000); }" +
+        "  var hits = 0;" +
+        "  for (var r = 0; r < 60; r++) {" +
+        "    if (m.get(0) === 'negzero' && m.get(-0) === 'negzero') hits++;" +
+        "    if (m.get(NaN) === 'nan' && m.has(NaN)) hits++;" +
+        "    if (m.get(3.5) === 'flt' && m.get('ab') === 'istr') hits++;" +
+        "    if (m.get('long_heap_string_key_12345') === 'hstr' && m.get('héllo🚀') === 'utf16') hits++;" +
+        "    if (m.get(o1) === 'obj1' && !m.has(o2) && m.get(o2) === undefined) hits++;" +
+        "    if (m.get(undefined) === 'u' && m.get(null) === 'n' && m.get(true) === 'bt' && m.get(false) === 'bf') hits++;" +
+        "    if (m.get(12345678901234567890n) === 'bi') hits++;" +
+        "    if (s.has(-0) && s.has(0) && s.has(NaN) && s.has(3.5) && s.has('héllo🚀') && s.has(o1) && !s.has(o2) && s.has(undefined) && s.has(null) && s.has(12345678901234567890n)) hits++;" +
+        "    if (m.get(1050) === 150 && m.has(1119) && s.has(1119) && !s.has(9999)) hits++;" +
+        "    m.set(1, r); s.add(1);" +
+        "  }" +
+        "  return hits + ':' + m.get(1) + ':' + m.size + ':' + s.size;" +
+        "} runAll();"
+    let s1 = evalAll3("map_set_key_types_and_growth", &src1)
+    assertTrue(s1 == "540:59:133:133", "map_set_key_types_and_growth got " + s1)
+
+    let src2 =
+        "function runGcMap() {" +
+        "  var m = new Map(); var s = new Set(); var objs = [];" +
+        "  for (var i = 0; i < 40; i++) { var o = { k: i }; objs.push(o); m.set(o, i * 10); s.add(o); }" +
+        "  for (var c = 0; c < 40000; c++) { var tmp = { a: c, b: c + 1 }; }" +
+        "  var sum = 0;" +
+        "  for (var r = 0; r < 50; r++) {" +
+        "    for (var i = 0; i < 40; i++) { if (m.has(objs[i]) && s.has(objs[i])) sum += m.get(objs[i]); }" +
+        "  }" +
+        "  return sum;" +
+        "} runGcMap();"
+    let s2 = evalAll3("map_set_obj_gc_epoch_rebuild", &src2)
+    assertTrue(s2 == "390000", "map_set_obj_gc_epoch_rebuild got " + s2)
+
+    let src3 =
+        "function getM(x, k) { return x.get(k); }" +
+        "function hasS(x, k) { return x.has(k); }" +
+        "function setM(x, k, v) { return x.set(k, v); }" +
+        "function addS(x, k) { return x.add(k); }" +
+        "var m = new Map(); m.set('a', 10);" +
+        "var s = new Set(); s.add('a');" +
+        "for (var i = 0; i < 300; i++) { getM(m, 'a'); hasS(s, 'a'); setM(m, 'a', 10); addS(s, 'a'); }" +
+        "var plain = { get: function(k) { return 'plain:' + k; }, has: function(k) { return k === 'ok'; }, set: function(k, v) { return k + '=' + v; }, add: function(k) { return 'add:' + k; } };" +
+        "var rPlain = getM(plain, 'x') + '|' + hasS(plain, 'ok') + '|' + setM(plain, 'k', 7) + '|' + addS(plain, 'z');" +
+        "var mOwn = new Map(); mOwn.set('a', 10); mOwn.get = function(k) { return 999; };" +
+        "var sOwn = new Set(); sOwn.add('a'); sOwn.has = function(k) { return false; };" +
+        "var rOwn = getM(mOwn, 'a') + '|' + hasS(sOwn, 'a');" +
+        "class SubMap extends Map {} class SubSet extends Set {}" +
+        "var sm = new SubMap(); sm.set('k', 42);" +
+        "var ss = new SubSet(); ss.add('k');" +
+        "var rSub = getM(sm, 'k') + '|' + hasS(ss, 'k');" +
+        "rPlain + ';' + rOwn + ';' + rSub;"
+    let s3 = evalAll3("map_set_shadow_subclass_fallback", &src3)
+    assertTrue(s3 == "plain:x|true|k=7|add:z;999|false;42|true", "map_set_shadow_subclass got " + s3)
+
+    let src4 =
+        "function getM2(x, k) { return x.get(k); }" +
+        "function hasS2(x, k) { return x.has(k); }" +
+        "var m = new Map(); m.set('a', 10); var s = new Set(); s.add('a');" +
+        "for (var i = 0; i < 300; i++) { getM2(m, 'a'); hasS2(s, 'a'); }" +
+        "var origGet = Map.prototype.get; var origHas = Set.prototype.has;" +
+        "Map.prototype.get = function(k) { return 777; };" +
+        "Set.prototype.has = function(k) { return 'overridden'; };" +
+        "var rProto = getM2(m, 'a') + '|' + hasS2(s, 'a');" +
+        "Map.prototype.get = origGet; Set.prototype.has = origHas;" +
+        "rProto + '|' + getM2(m, 'a') + '|' + hasS2(s, 'a');"
+    assertTrue(evalMode("map_set_proto_override_t1", &src4, 1) == "777|overridden|10|true", "proto override T1")
+    assertTrue(evalMode("map_set_proto_override_l2", &src4, 2) == "777|overridden|10|true", "proto override L2")
+}
+
+// 3. String.prototype.slice fast path (ASCII, UTF-16, negative, OOB, 1-arg vs 2-arg, undefined, override, Array.slice)
+fn testStringSliceFastPath() {
+    let src1 =
+        "function sl1(x, a) { return x.slice(a); }" +
+        "function sl2(x, a, b) { return x.slice(a, b); }" +
+        "var ascii = 'Speedometer-Observable-Plot';" +
+        "var shortS = 'abcdef';" +
+        "var utf16 = 'αβγδε🚀xyz';" +
+        "var out = '';" +
+        "for (var i = 0; i < 400; i++) {" +
+        "  var a = sl2(ascii, 0, 5); var b = sl2(ascii, 12, 22); var c = sl1(ascii, -4);" +
+        "  var d = sl2(ascii, -15, -5); var e = sl2(ascii, 5, 2); var f = sl2(ascii, -100, 100);" +
+        "  var g = sl2(ascii, 1, undefined); var h = sl2(shortS, 1, 4);" +
+        "  var u = sl2(utf16, 1, 4); var u2 = sl1(utf16, -3);" +
+        "  if (i === 399) out = [a, b, c, d, e, f.length, g.length, h, u, u2].join('|');" +
+        "}" +
+        "var arrRes = sl2([10, 20, 30, 40], 1, 3).join(',');" +
+        "var origSlice = String.prototype.slice;" +
+        "String.prototype.slice = function(a, b) { return 'OVR:' + a + ':' + b; };" +
+        "var ovrRes = sl2(ascii, 2, 5);" +
+        "String.prototype.slice = origSlice;" +
+        "out + ';' + arrRes + ';' + ovrRes;"
+    let s1 = evalAll3("str_slice_all_cases", &src1)
+    assertTrue(s1 == "Speed|Observable|Plot|Observable||27|26|bcd|βγδ|xyz;20,30;OVR:2:5", "str_slice_all_cases got " + s1)
+}
+
+// 4. Polymorphic 2..4-way method inlining soundness (5th shape deopt, subclass override, throw, aliasing, recursion)
+fn testPolyInlineSoundness() {
+    let src1 =
+        "function A(v) { this.v = v; } A.prototype.compute = function(x) { return this.v + x; };" +
+        "function B(v) { this.a = 1; this.v = v; } B.prototype.compute = function(x) { return this.v * 2 + x; };" +
+        "function C(v) { this.a = 1; this.b = 2; this.v = v; } C.prototype.compute = function(x) { if (x < 0) throw new Error('neg'); return this.v - x; };" +
+        "function D(v) { this.a = 1; this.b = 2; this.c = 3; this.v = v; } D.prototype.compute = function(x) { return this.v + x + 10; };" +
+        "function E(v) { this.a = 1; this.b = 2; this.c = 3; this.d = 4; this.v = v; } E.prototype.compute = function(x) { return this.v * 3 + x; };" +
+        "function dispatch(arr, x) { var s = 0; for (var i = 0; i < arr.length; i++) { s += arr[i].compute(x); } return s; }" +
+        "var four = [new A(1), new B(2), new C(10), new D(3)];" +
+        "var warm = 0; for (var r = 0; r < 400; r++) warm += dispatch(four, 2);" +
+        "var five = [new A(1), new B(2), new C(10), new D(3), new E(5)];" +
+        "var after5 = dispatch(five, 2);" +
+        "function SubA(v) { A.call(this, v); this.sub = 1; }" +
+        "SubA.prototype = Object.create(A.prototype); SubA.prototype.compute = function(x) { return this.v * 10 + x; };" +
+        "var subRes = dispatch([new A(1), new SubA(4)], 2);" +
+        "var caught = 'none'; try { dispatch([new C(10)], -1); } catch (e) { caught = e.message; }" +
+        "function R1(v) { this.v = v; } R1.prototype.rec = function(n, other) { return n <= 0 ? this.v : other.rec(n - 1, this) + 1; };" +
+        "function R2(v) { this.pad = 0; this.v = v; } R2.prototype.rec = function(n, other) { return n <= 0 ? this.v * 2 : other.rec(n - 1, this) + 2; };" +
+        "var r1 = new R1(3), r2 = new R2(4); var recSum = 0;" +
+        "for (var k = 0; k < 200; k++) recSum += r1.rec(6, r2) + r2.rec(6, r1);" +
+        "warm + '|' + after5 + '|' + subRes + '|' + caught + '|' + recSum;"
+    let s1 = evalAll3("poly_inline_soundness", &src1)
+    assertTrue(s1 == "12800|49|45|neg|5800", "poly_inline_soundness got " + s1)
+}
+
+// 5. Box2D-style overflow numeric slots (slot >= 16, mixed int32 0 + f64) & snapshot-alias deopt recovery
+fn testOverflowNumSlotAndSnapDeopt() {
+    let src1 =
+        "function Body(invM, invI) {" +
+        "  this.p0=0; this.p1=0; this.p2=0; this.p3=0; this.p4=0;" +
+        "  this.p5=0; this.p6=0; this.p7=0; this.p8=0; this.p9=0;" +
+        "  this.p10=0; this.p11=0; this.p12=0.5; this.p13=0; this.p14=0;" +
+        "  this.p15=0; this.p16=0; this.p17=0; this.p18=0;" +
+        "  this.invMass = invM; this.p20=0; this.invI = invI;" +
+        "}" +
+        "function solve(bodies, nIter, triggerDeopt) {" +
+        "  var acc = 0.0;" +
+        "  for (var it = 0; it < nIter; it++) {" +
+        "    for (var i = 0; i < bodies.length; i++) {" +
+        "      var b = bodies[i]; var m = b.invMass; var invI = b.invI;" +
+        "      for (var j = 0; j < 2; j++) { acc += m * (j + 1.5) + invI * (j + 0.25); }" +
+        "      if (triggerDeopt && it === nIter - 1 && i === 1) { acc += b.extraVal; }" +
+        "    }" +
+        "  }" +
+        "  return Math.round(acc * 1000);" +
+        "}" +
+        "var bodies = [new Body(0, 0), new Body(0.25, 0.125), new Body(0, 0.5), new Body(1.5, 0)];" +
+        "var r1 = solve(bodies, 300, false);" +
+        "bodies[1].extraVal = 10.5;" +
+        "var r2 = solve(bodies, 5, true);" +
+        "r1 + '|' + r2;"
+    let s1 = evalAll3("overflow_num_f64_and_deopt", &src1)
+    assertTrue(len(s1) > 0 && s1 != "NaN|NaN", "overflow_num_f64_and_deopt got " + s1)
+}
+
+pub fn main() {
+    testTier1OsrMidGc()
+    testMapSetFastPaths()
+    testStringSliceFastPath()
+    testPolyInlineSoundness()
+    testOverflowNumSlotAndSnapDeopt()
+    println("PASS test_wave4d1")
+}
