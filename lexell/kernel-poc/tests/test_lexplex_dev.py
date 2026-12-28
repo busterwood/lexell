@@ -114,6 +114,48 @@ def zones(d: Path, dev, port: int) -> None:
         feed.unlink()
 
 
+def allow_from(d: Path, dev, port: int) -> None:
+    """Another team's service that allow_from names gets in only while its grant allows that."""
+    keys = d / "keys"
+    base = (keys / "dev_grant.yaml").read_text()
+
+    def grant_dev(extra: str) -> None:
+        (keys / "dev_grant.yaml").write_text(base + extra)
+        dev("ctl", "admin", "grant", "issue", "-f", str(keys / "dev_grant.yaml"))
+
+    def expect(what: str, errno: int) -> None:
+        url = f"http://127.0.0.1:{port + 1}/ingress/dev/demo/tcp/100.64.0.200/8080"
+        end = time.monotonic() + 15
+        while (got := urllib.request.urlopen(url, timeout=8).read().decode()) != f"errno={errno}\n":
+            if time.monotonic() > end:
+                raise RuntimeError(f"{what}: {got!r}, not errno={errno}")
+            time.sleep(0.2)
+
+    dev("ctl", "admin", "keygen", "--team", "other", "--out", str(keys))
+    other = keys / "other_grant.yaml"
+    other.write_text("team: other\nteam_id: 2\npub_key_file: other.pub\nmax_qos: latency-sla\nttl_sec: 3600\n")
+    dev("ctl", "admin", "grant", "issue", "-f", str(other))
+    y = d / "peer.yaml"
+    y.write_text(f"team: other\nservice: peer\nrootfs: {d / 'rootfs' / 'demo'}\nentry: /bin/app\ntarget_node: 1\n"
+                 "port: 8080\ntarget_port: 18090\nvip: 100.64.0.200\nmemory: 16M\nallow_from: [dev/demo]\n")
+    dev("ctl", "--team", "other", "--key", str(keys / "other.key"), "up", "-f", str(y))
+    permit = 'allowed_cross_team_egress: ["peer.other.lex"]\n'
+    expect("named but not granted", 13)
+    grant_dev(permit)
+    expect("named and granted", 0)
+    grant_dev("")
+    expect("the permission taken back", 13)
+    grant_dev(permit)
+    expect("granted again", 0)
+    # The grant runs out, with nothing else changing.
+    (keys / "dev_grant.yaml").write_text(base.replace("ttl_sec: 31536000", "ttl_sec: 6") + permit)
+    dev("ctl", "admin", "grant", "issue", "-f", str(keys / "dev_grant.yaml"))
+    expect("granted for 6 s", 0)
+    expect("the grant expired", 13)
+    grant_dev("")
+    y.unlink()
+
+
 def main() -> int:
     port = free_ports(4)
     with tempfile.TemporaryDirectory(prefix="lxdev-") as tmp:
@@ -150,6 +192,7 @@ def main() -> int:
                 if s.recv(1) not in (b"N", b"S"):
                     raise RuntimeError("no PostgreSQL server behind the TCP ingress")
             zones(Path(tmp), dev, port)
+            allow_from(Path(tmp), dev, port)
             dev("kill", "0")
             end = time.monotonic() + 3
             n = 0

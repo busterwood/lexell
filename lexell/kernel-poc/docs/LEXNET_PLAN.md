@@ -124,7 +124,9 @@ one waits until the first is acknowledged.
   Raft. Slot 0 is the system. The struct does not grow.
 - Each route owns a 2,048-bit row of allowed source slots: 256 KiB for 1,024
   routes. `lexplex` compiles rows from `visibility` plus a new optional
-  `allow_from: [service]`. Without it, today's team rules apply unchanged.
+  `allow_from: [service]`. Without it, today's team rules apply unchanged. With
+  it, the named services replace the team rules, and another team's service is
+  still admitted only while its grant is active and permits the target.
 - The reserved 16 bits at LexWire offset 6 carry the source slot, so the
   receiver repeats the check at SYN. Until Phase 2 authenticates the header this
   guards against stale tables, not against a hostile machine on the network.

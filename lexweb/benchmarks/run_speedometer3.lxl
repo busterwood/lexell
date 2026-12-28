@@ -40,6 +40,30 @@ const DEFAULT_TIMEOUT_SEC: int = 30
 
 // Global root for the disk-backed ES module loader hook (set inside worker before eval).
 var gS3RootDir: str = ""
+var gWarmFileCache: FastMap[str, str] = newFastMap()
+
+fn readFileCached(path: &str, useCache: bool): Result[str, str] {
+    if useCache {
+        var hit = false
+        var cached = ""
+        gWarmFileCache.with(fn(m: mut &FastMap[str, str]) {
+            match m.get(path) {
+                Some(s) { hit = true; cached = s.clone() }
+                None {}
+            }
+        })
+        if hit { return Ok(cached) }
+    }
+    match io.read(path) {
+        Ok(s) {
+            if useCache {
+                gWarmFileCache.with(fn(m: mut &FastMap[str, str]) { m.put(path.clone(), s.clone()) })
+            }
+            return Ok(s)
+        }
+        Err(e) { return Err(e.toStr()) }
+    }
+}
 
 // ================================================================ Data Types
 
@@ -250,9 +274,9 @@ fn s3ModuleLoader(resolvedUrl: &str): Result[str, str] {
     if !fs.isFile(&diskPath) {
         return Err("s3ModuleLoader: file not found: " + rel)
     }
-    match io.read(&diskPath) {
+    match readFileCached(&diskPath, true) {
         Ok(src) { return Ok(src) }
-        Err(e) { return Err("s3ModuleLoader: read error (" + rel + "): " + e.toStr()) }
+        Err(e) { return Err("s3ModuleLoader: read error (" + rel + "): " + e) }
     }
 }
 
@@ -800,6 +824,8 @@ fn firstConsoleHint(rt: &web_api.WebRuntime): str {
 
 fn runSuiteIterOnRt(
     rt: mut &web_api.WebRuntime,
+    ui: mut &lexui.Ui,
+    pState: mut &paint.PaintState,
     rootDir: &str,
     htmlRelPath: &str,
     htmlStr: &str,
@@ -833,11 +859,8 @@ fn runSuiteIterOnRt(
     collectExternalStylesheetsRec(rt.arena(), docId, rootDir, htmlRelPath, mut &extSheets)
     rt.setExternalSheets(extSheets.clone())
 
-    var ui = lexui.newHeadless()
-    var pState = paint.newPaintState()
-
     // Initial CSS cascade + layout (800x600)
-    let _initFs = runCascadeLayoutAndPaint(rt, docId, &extSheets, mut &ui, mut &pState, false)
+    let _initFs = runCascadeLayoutAndPaint(rt, docId, &extSheets, ui, pState, false)
 
     // Inject minimal runner environment shims (event option forwarding, WheelEvent, screenX/Y, elementFromPoint)
     match rt.evalStr(&runnerEnvShimJs()) {
@@ -879,10 +902,10 @@ fn runSuiteIterOnRt(
                     if len(firstScriptErr) == 0 { firstScriptErr = "missing external script: " + sc.src.clone() }
                     continue
                 }
-                match io.read(&sp) {
+                match readFileCached(&sp, true) {
                     Ok(txt) { codeStr = txt }
                     Err(e) {
-                        if len(firstScriptErr) == 0 { firstScriptErr = "read script(" + sc.src.clone() + "): " + e.toStr() }
+                        if len(firstScriptErr) == 0 { firstScriptErr = "read script(" + sc.src.clone() + "): " + e }
                         continue
                     }
                 }
@@ -975,9 +998,9 @@ fn runSuiteIterOnRt(
     // Load Speedometer 3.1's OWN unmodified resources/tests.mjs (imports ./translations.mjs & synthetic ./benchmark-runner.mjs)
     let testsMjsPath = fs.join(rootDir, "resources/tests.mjs")
     var testsMjsSrc = ""
-    match io.read(&testsMjsPath) {
+    match readFileCached(&testsMjsPath, true) {
         Ok(s) { testsMjsSrc = s }
-        Err(e) { out.errorMsg = "read resources/tests.mjs failed: " + e.toStr(); paint.purgePaintCaches(mut &ui, mut &pState); return out }
+        Err(e) { out.errorMsg = "read resources/tests.mjs failed: " + e; paint.purgePaintCaches(mut &ui, mut &pState); return out }
     }
     let testsMjsUrl = ORIGIN_URL + "/resources/tests.mjs"
     let testsBs = strToBytes(&testsMjsSrc)
@@ -1215,7 +1238,11 @@ fn runSuiteOnce(s3Dir: &str, spec: &SuiteSpec): IterOutcome {
     rt.vm.h.maxHeapBytes = DEFAULT_MAX_HEAP_BYTES
     rt.setModuleLoader(s3ModuleLoader)
     if spec.name == "Perf-Dashboard" { preloadPerfDashboardWarc(mut &rt, &rootDir) }
-    return runSuiteIterOnRt(mut &rt, &rootDir, &htmlRelPath, &htmlStr, &pageUrl, spec)
+    var ui = lexui.newHeadless()
+    var pState = paint.newPaintState()
+    let res = runSuiteIterOnRt(mut &rt, mut &ui, mut &pState, &rootDir, &htmlRelPath, &htmlStr, &pageUrl, spec)
+    gWarmFileCache.with(fn(m: mut &FastMap[str, str]) { m = newFastMap() })
+    return res
 }
 
 fn runSuiteWarm(s3Dir: &str, spec: &SuiteSpec, iters: int): []IterOutcome {
@@ -1241,11 +1268,20 @@ fn runSuiteWarm(s3Dir: &str, spec: &SuiteSpec, iters: int): []IterOutcome {
         Err(e) { fail.errorMsg = "read HTML failed: " + e.toStr(); append(mut &results, fail); return results }
     }
     let pageUrl = ORIGIN_URL + "/resources/" + spec.url.clone()
+    web_api.enableScriptCache()
+    var ui = lexui.newHeadless()
+    var pState = paint.newPaintState()
     for it in 0..iters {
         let rtRes = web_api.newWebRuntime(&pageUrl)
         if rtRes.isErr() {
-            fail.errorMsg = "newWebRuntime failed: " + rtRes.unwrapErr()
-            append(mut &results, fail); return results
+            append(mut &results, IterOutcome{
+                suiteName: spec.name.clone(), passed: false, status: "FAIL",
+                syncMs: 0.0f, asyncMs: 0.0f, totalMs: 0.0f,
+                domNodesInit: 0, domNodesPeak: 0, domNodesEnd: 0,
+                layoutBoxesEnd: 0, wireBytesEnd: 0, scriptsRun: 0,
+                verifyDetail: "", errorMsg: "newWebRuntime failed: " + rtRes.unwrapErr(), steps: []
+            })
+            break
         }
         var rt = rtRes.unwrap()
         if os.envOr("LEXJS_NO_JIT", "") == "1" { rt.vm.jitThreshold = u32(0xFFFFFFFF) }
@@ -1253,11 +1289,13 @@ fn runSuiteWarm(s3Dir: &str, spec: &SuiteSpec, iters: int): []IterOutcome {
         rt.vm.h.maxHeapBytes = DEFAULT_MAX_HEAP_BYTES
         rt.setModuleLoader(s3ModuleLoader)
         if spec.name == "Perf-Dashboard" { preloadPerfDashboardWarc(mut &rt, &rootDir) }
-        let o = runSuiteIterOnRt(mut &rt, &rootDir, &htmlRelPath, &htmlStr, &pageUrl, spec)
+        let o = runSuiteIterOnRt(mut &rt, mut &ui, mut &pState, &rootDir, &htmlRelPath, &htmlStr, &pageUrl, spec)
         let ok = o.passed
         append(mut &results, o)
         if !ok { break }
     }
+    web_api.clearScriptCache()
+    gWarmFileCache.with(fn(m: mut &FastMap[str, str]) { m = newFastMap() })
     return results
 }
 

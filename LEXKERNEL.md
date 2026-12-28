@@ -76,7 +76,7 @@ sequenceDiagram
 - **Fair, priority-aware scheduling:** Every workload gets a clear service tier (*Critical*, *Latency-Sensitive*, *Interactive*, or *Background*) — giving urgent customer requests fast response times without ever starving background jobs.
 - **Automatic priority hand-off across services:** When an urgent request calls into a user-space filesystem or driver, its priority travels with the request automatically so background traffic can never cause stalls inside shared OS services.
 - **Borrowable OS service core & workload placement:** Instead of letting noisy background jobs crowd out system services, LexKernel keeps a protected home core for OS services — yet lets foreground apps **borrow** its spare capacity whenever the server is busy, and reclaims it in microseconds the moment system I/O arrives. Teams can also tag apps with a simple placement preference (*packed* for tightly shared databases, *spread* for stateless web services, or *isolated* for event loops) so the OS matches each service to the CPU's cache layout with zero code changes.
-- **Reserved hardware SSD headroom:** Out of every storage queue, **25% of hardware slots stay permanently reserved** for urgent requests — keeping foreground response times flat even while background jobs saturate disk and CPU at 100%.
+- **Reserved hardware SSD headroom:** Out of every storage queue, **25% of hardware slots are kept from background (`batch`) work** — keeping foreground response times flat even while background jobs saturate disk and CPU at 100%.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexkernel-wlm-dma-dark.svg">
@@ -130,6 +130,20 @@ Head-to-head on identical KVM hardware against Linux 7.3.6, **all 8 of 8 unmodif
 - **Optional built-in virtualization:** Hosts isolated hardware virtual machines with memory-speed guest-to-host communication (and compiles out completely in headless server builds).
 
 → *Technical deep dive:* **[Tickless Idle, Sub-Millisecond Cloud Boot, Server Profile & Built-In `LexVM`](lexell/docs/lexkernel/power-cloud-and-vm.md)**
+
+---
+
+## 7. A network and fair shares that the kernel enforces
+
+**The problem today:** Network rules usually live in a separate stack of overlays, firewalls and proxies, and one busy tenant can take the CPU, disk and network from the others unless somebody tunes limits for every container.
+
+**How LexKernel solves it:** The kernel holds the rules and the shares itself. [LexPlex](LEXPLEX.md) sets them for the services it deploys:
+
+- **A private network by default:** each team service has its own `127.0.0.1`, and another team cannot connect to it until it is let in.
+- **Rules by address:** which services may connect, what a service may reach outside the cluster, and who may come in from outside. Open TCP connections that a new rule forbids are ended.
+- **Shares between teams:** when teams compete, the CPU, the file server and each node's network link are divided by team weight, then by priority class. A share is not a speed limit, and it is per machine.
+
+→ *Technical deep dives:* **[Networking: Who Can Reach What](lexell/docs/lexplex/networking-and-lexwire.md)** · **[Team Shares: CPU, Disk and Network](lexell/docs/lexplex/team-shares.md)**
 
 ---
 
@@ -210,4 +224,5 @@ python3 lexell/kernel-poc/tests/test_lexdesk_lexinit.py
 8. **[Full Verification & Live KVM Gate Matrix](lexell/docs/lexkernel/verification-and-gates.md)** · **[LexPlex Multi-Server Platform](LEXPLEX.md)** · **[Developer Experience, `lexctl` & Multi-Team Enclaves](lexell/docs/lexplex/developer-experience-and-teams.md)**
 9. **[LexDesk & LexOS: Native Desktop on LexellKernel](LEXDESK.md)** — bootable UEFI/GPT image, pure-Lexell `lexinit` supervisor, `lexpkg`/LexCAS, user-space input & multi-head display ([technical reference](lexell/kernel-poc/docs/LEXDESK.md)).
 10. **[Security Model, Threat Boundaries & Known Limits](lexell/docs/lexkernel/security-and-limits.md)** — verified CPU mitigations (`SMEP`/`UMIP`/`PCID`/`NXE`, HHDM `uaccess`, `seccomp-bpf`, `LexVFIO` IOMMU), mandatory post-quantum signing, threat scope, and honest compatibility matrix.
-11. **[LexWatch: Hardened Zero-Agent Observability](LEXWATCH.md)** — Ring-0 split SMF telemetry rings (`SYS_LEXELL_WATCH_ATTACH`/`CTL`), zero-lock L4/L7 golden signals & M:N-safe `WLM` attribution, `PTE_MMIO`-safe `%rbp` walks, `DAE`/`FFDC` crash deduplication, and `BatchBg` triage console.
+11. **[Networking: Who Can Reach What, DNS, Encryption and `LexWire`](lexell/docs/lexplex/networking-and-lexwire.md)** · **[Team Shares: CPU, Disk and Network](lexell/docs/lexplex/team-shares.md)**
+12. **[LexWatch: Hardened Zero-Agent Observability](LEXWATCH.md)** — Ring-0 split SMF telemetry rings (`SYS_LEXELL_WATCH_ATTACH`/`CTL`), zero-lock L4/L7 golden signals & M:N-safe `WLM` attribution, `PTE_MMIO`-safe `%rbp` walks, `DAE`/`FFDC` crash deduplication, and `BatchBg` triage console.

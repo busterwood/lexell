@@ -1369,6 +1369,7 @@ pub type RuntimeState = record {
     pub svcSlots: FastMap[str, int]
     pub requireSrcSlot: bool
     pub nodeWeights: []int      // as in the published VIP table
+    pub aclRefused: str         // refusedAllowFrom, likewise
     pub vipPublishing: bool
     pub l4Ports: []int          // ingress ports with a listening task
     pub netRules: FastMap[str, str]     // each service's conf.NetRules in Raft, as JSON
@@ -1478,6 +1479,51 @@ pub fn computeAllowedTeamsMask(
     return mask
 }
 
+// Whether a name in a service's allow_from counts now. Another team's service does only while
+// that team's grant is active and permits the target, as with visibility: the owner of a
+// service cannot let in a team that central IT has not.
+pub fn allowFromAdmits(teams: &FastMap[str, conf.TeamGrant], meta: &VipAclMeta, name: &str, nowSec: int): bool {
+    let sl = strings.indexOf(name, "/", 0)
+    if meta.ownerTeamId == 0 || sl < 0 { return true }
+    let team = name[0..sl].toStr()
+    if team == meta.ownerTeamName { return true }
+    match teams.get(&team) {
+        Some(g) { return conf.isTeamGrantActive(&g, nowSec) && egressPermitsService(&g.allowedCrossTeamEgress, &meta.shortSvcName, &meta.ownerTeamName) }
+        None { return false }
+    }
+}
+
+// The service slots that the policy row of a route admits.
+pub fn policyRowSlots(teams: &FastMap[str, conf.TeamGrant], meta: &VipAclMeta, svcSlot: int,
+                      slots: &FastMap[str, int], nowSec: int): []int {
+    var out: []int = [0]                                    // the system
+    if svcSlot >= 1 && svcSlot <= 1023 { append(mut &out, svcSlot) }   // itself
+    for name in &meta.allowFrom {
+        if !allowFromAdmits(teams, meta, name, nowSec) { continue }
+        let slot = lookupSvcSlot(slots, &meta.ownerTeamName, name)
+        if slot >= 1 && slot <= 1023 { append(mut &out, slot) }
+    }
+    return out
+}
+
+// The names in allow_from lists that the grants do not admit now. When this is no longer what
+// the table was built with, the table is built again.
+pub fn refusedAllowFrom(teams: &FastMap[str, conf.TeamGrant], routes: &[]VipEntry,
+                        acl: &FastMap[str, VipAclMeta], nowSec: int): str {
+    var s = ""
+    for x in routes {
+        match acl.get(&x.serviceId.toStr()) {
+            Some(m) {
+                for name in &m.allowFrom {
+                    if !allowFromAdmits(teams, &m, name, nowSec) { s += x.serviceId.toStr() + ":" + name + ";" }
+                }
+            }
+            None {}
+        }
+    }
+    return s
+}
+
 // What the grants say of the teams' shares of a link, as the kernel takes it (vippub.lxl,
 // TEAM_SHARES): eight bytes a team, u16 team, weight, urgent percent and 0, in the order
 // of the ids. A team whose grant says nothing but the defaults is left out, and so is a
@@ -1568,6 +1614,7 @@ pub fn recomputeVipMasksAndApply(rt: &task.Shared[RuntimeState], gossipSt: &task
                 None {}
             }
         }
+        if refusedAllowFrom(&r.teams, &r.vipRoutes, &r.vipAclMeta, time.unixSeconds()) != r.aclRefused { changed = true }
     })
     if changed { let _ = applyVipTable(rt, gossipSt) }
 }
@@ -1689,15 +1736,13 @@ fn publishVipTable(rt: &task.Shared[RuntimeState], gossipSt: &task.Shared[gossip
 fn buildAndSetVipTable(rt: &task.Shared[RuntimeState], gossipSt: &task.Shared[gossip.GossipState], announce: bool): int {
     let nodeW = gossipNodeWeights(gossipSt)
     var routes: []VipEntry = []
-    var metas: []Option[VipAclMeta] = []
-    var slotsSnap: FastMap[str, int] = newFastMap()
+    var admitted: []Option[[]int] = []      // the slots of each route's policy row, if it has one
     var reqSrc = false
     rt.with(fn(r: mut &RuntimeState) {
         reqSrc = r.requireSrcSlot
-        for k in r.svcSlots.keys() {
-            slotsSnap.put(k.clone(), r.svcSlots.getOr(&k, 0))
-        }
         r.nodeWeights = nodeW.clone()
+        let nowSec = time.unixSeconds()
+        r.aclRefused = refusedAllowFrom(&r.teams, &r.vipRoutes, &r.vipAclMeta, nowSec)
         var downRows: FastMap[str, str] = newFastMap()     // by service id
         for name in &r.desired.down.keys() {
             downRows.put(r.vipSvcNames.getOr(name, -1).toStr(), r.desired.down.getOr(name, ""))
@@ -1713,20 +1758,14 @@ fn buildAndSetVipTable(rt: &task.Shared[RuntimeState], gossipSt: &task.Shared[go
             x.targetPort = u16(int(x0.targetPort) + rep)
             append(mut &routes, x)
             let k = x.serviceId.toStr()
+            var row: Option[[]int] = None
             match r.vipAclMeta.get(&k) {
                 Some(m) {
-                    var vc: []str = []
-                    for v in &m.visibility { append(mut &vc, v.clone()) }
-                    var afc: []str = []
-                    for a in &m.allowFrom { append(mut &afc, a.clone()) }
-                    append(mut &metas, Some(VipAclMeta{
-                        serviceId: m.serviceId, ownerTeamId: m.ownerTeamId,
-                        ownerTeamName: m.ownerTeamName.clone(), shortSvcName: m.shortSvcName.clone(),
-                        visibility: vc, allowFrom: afc, exposeIngress: m.exposeIngress
-                    }))
+                    if len(m.allowFrom) > 0 { row = Some(policyRowSlots(&r.teams, &m, x.svcSlot, &r.svcSlots, nowSec)) }
                 }
-                None { append(mut &metas, None) }
+                None {}
             }
+            append(mut &admitted, row)
         } }
     })
     let n = len(routes)
@@ -1734,12 +1773,7 @@ fn buildAndSetVipTable(rt: &task.Shared[RuntimeState], gossipSt: &task.Shared[go
         return setVipTable(0, 0, 0, 0)
     }
     var anyPolicyRow = false
-    for mOpt in &metas {
-        match mOpt {
-            Some(m) { if len(m.allowFrom) > 0 { anyPolicyRow = true; break } }
-            None {}
-        }
-    }
+    for row in &admitted { if row.isSome() { anyPolicyRow = true; break } }
     var policyBuf: []byte = if anyPolicyRow { array(n * POLICY_ROW_BYTES, byte(0)) } else { [] }
     var buf = array(n * 40, byte(0))
     for i in 0..n {
@@ -1747,23 +1781,12 @@ fn buildAndSetVipTable(rt: &task.Shared[RuntimeState], gossipSt: &task.Shared[go
         let off = i * 40
         var rFlags = 0
         var rRsv = 0
-        match &metas[i] {
-            Some(m) {
-                if len(m.allowFrom) > 0 {
-                    rFlags = VIP_F_HAS_POLICY_ROW
-                    if reqSrc { rFlags = rFlags | VIP_F_REQUIRE_SRC_SLOT }
-                    rRsv = i
-                    setPolicyRowBit(mut &policyBuf, i, 0) // system
-                    if r.svcSlot >= 1 && r.svcSlot <= 1023 {
-                        setPolicyRowBit(mut &policyBuf, i, r.svcSlot) // self
-                    }
-                    for aName in &m.allowFrom {
-                        let aSlot = lookupSvcSlot(&slotsSnap, &m.ownerTeamName, aName)
-                        if aSlot >= 1 && aSlot <= 1023 {
-                            setPolicyRowBit(mut &policyBuf, i, aSlot)
-                        }
-                    }
-                }
+        match &admitted[i] {
+            Some(row) {
+                rFlags = VIP_F_HAS_POLICY_ROW
+                if reqSrc { rFlags = rFlags | VIP_F_REQUIRE_SRC_SLOT }
+                rRsv = i
+                for slot in row { setPolicyRowBit(mut &policyBuf, i, slot) }
             }
             None {}
         }

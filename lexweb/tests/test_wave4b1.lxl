@@ -1,0 +1,269 @@
+// Wave 4B.1 unit & regression tests:
+//   1. Object.keys EnumCache + Object.values/entries/assign + stPropColdFast/setPropSlow with DOM accessors
+//   2. CompiledScript bytecode cache (explicit ScriptCache + active WebRuntime cache + isolation + lazy fns)
+//   3. HTML5 parser fast paths (whitespace/NUL, tag close, DSD template, fragment dirty marking, allocMutBytes)
+//   4. DOM Element prototype negative-miss cache + invalidation + setAttribute + SVG mutation correctness
+
+import "../../lexjs/js_bc"
+import "../../lexjs/js_compile"
+import "../../lexjs/js_val"
+import "../../lexjs/js_vm"
+import "../dom/arena_dom" as dom
+import "../dom/html5"
+import "../js/web_api"
+
+type Suite = record {
+    pass: int
+    fail: int
+}
+
+fn check(st: mut &Suite, name: &str, cond: bool, detail: &str) {
+    if cond {
+        st.pass += 1
+        println("  PASS: " + name.clone())
+    } else {
+        st.fail += 1
+        println("  FAIL: " + name.clone() + " (got: " + detail.clone() + ")")
+    }
+}
+
+fn evalStrVal(rt: mut &web_api.WebRuntime, code: &str): str {
+    match rt.evalStr(code) {
+        Ok(v) { return rt.valToStr(v) }
+        Err(e) { return "ERR:" + e }
+    }
+}
+
+fn testObjectFastPaths(st: mut &Suite) {
+    println("[1] Object.keys EnumCache, Object.assign/values/entries, and accessor-safe prop stores")
+    var rt = web_api.newWebRuntime("https://wave4b1.test/obj").unwrap()
+    let _pr = rt.loadHtmlStr("<!DOCTYPE html><html><body><div id='d'></div></body></html>", "https://wave4b1.test/obj")
+
+    let js1 = `
+        (function() {
+            var a = { x: 1, y: 2, width: 100, height: 200, type: "bar" };
+            var k1 = Object.keys(a);
+            k1.push("MUTATED");
+            var k2 = Object.keys(a);
+            var fi = [];
+            for (var k in a) fi.push(k);
+            var vals = Object.values(a);
+            var ents = Object.entries(a).map(function(p) { return p[0] + "=" + p[1]; });
+            var clone = Object.assign({}, a);
+            clone.width = 300;
+            var merged = Object.assign({ z: 9 }, a);
+            // Prototype setter on custom proto MUST still fire!
+            var setterHit = 0;
+            var proto = {};
+            Object.defineProperty(proto, "width", { set: function(v) { setterHit += v; }, get: function() { return setterHit; } });
+            var child = Object.create(proto);
+            child.width = 42;
+            // Symbol keys must be filtered from Object.keys/values/entries
+            var s = Symbol("hid");
+            var withSym = { a: 10, b: 20 };
+            withSym[s] = 99;
+            var symKeys = Object.keys(withSym).join(",");
+            var symVals = Object.values(withSym).join(",");
+            // Error hidden 'cause' must not leak into Object.keys/values
+            var err = new Error("boom", { cause: "root" });
+            var errNoCause = Object.keys(err).indexOf("cause") < 0;
+            return [
+                k2.join(","),
+                fi.join(","),
+                vals.join(","),
+                ents.join(";"),
+                clone.x + "," + clone.width + "," + a.width,
+                merged.z + "," + merged.type,
+                setterHit,
+                symKeys,
+                symVals,
+                errNoCause
+            ].join("|");
+        })()
+    `
+    let r1 = evalStrVal(mut &rt, &js1)
+    check(st, "Object.keys/values/entries/assign + proto setter",
+          r1 == "x,y,width,height,type|x,y,width,height,type|1,2,100,200,bar|x=1;y=2;width=100;height=200;type=bar|1,300,100|9,bar|42|a,b|10,20|true", &r1)
+
+    // Verify defining an accessor on Object.prototype invalidates fast paths soundly!
+    let js2 = `
+        (function() {
+            var hits = 0;
+            Object.defineProperty(Object.prototype, "__w4b1_acc__", {
+                set: function(v) { hits += v; },
+                get: function() { return hits; },
+                configurable: true
+            });
+            var o = {};
+            o.__w4b1_acc__ = 7;
+            var dst = Object.assign({}, { __w4b1_acc__: 5 });
+            delete Object.prototype.__w4b1_acc__;
+            return hits + "|" + (dst.__w4b1_acc__ === undefined);
+        })()
+    `
+    let r2 = evalStrVal(mut &rt, &js2)
+    check(st, "Object.prototype accessor invalidates plain fast path soundly", r2 == "12|true", &r2)
+}
+
+fn testCompiledScriptCache(st: mut &Suite) {
+    println("[2] CompiledScript bytecode cache (explicit ScriptCache + active WebRuntime cache)")
+    var cache = js_bc.newScriptCache()
+    let src = `
+        function makeCounter(base) {
+            var n = base;
+            return function(step) { n += step; return n; };
+        }
+        var o = { get v() { return 77; } };
+        var c = makeCounter(10);
+        c(5) + c(3) + o.v + " café".length;
+    `
+    // Instantiate into VM 1 (cache miss -> capture)
+    var vm1 = js_vm.newVm()
+    let r1 = js_compile.compileScriptCached(mut &cache, &src, mut &vm1.h, mut &vm1.ics, mut &vm1.functions)
+    check(st, "compileScriptCached miss #1 ok", r1.isOk() && cache.misses == 1 && cache.hits == 0,
+          "misses=" + intToStr(cache.misses) + " hits=" + intToStr(cache.hits))
+    var out1 = ""
+    match r1 {
+        Ok(co) {
+            for hi in 0..len(co.hoistedFns) {
+                let hf = co.hoistedFns[hi]
+                let cl = vm1.h.newClosure(hf.fnId, js_val.JS_NULL, u64(0), nullPtr(), nullPtr())
+                vm1.h.setProp(vm1.h.globalOff, hf.sym, js_val.valObj(cl))
+            }
+            let rv = vm1.runTier0(int(co.entryFnId), 8)
+            out1 = vm1.toStringLex(rv)
+        }
+        Err(e) { out1 = "ERR:" + e }
+    }
+    check(st, "VM 1 cached script result == 115", out1 == "115", &out1)
+
+    // Instantiate into independent VM 2 (cache hit -> zero parse, isolated realm!)
+    var vm2 = js_vm.newVm()
+    // Pre-intern a different symbol first so VM2 symbol IDs differ from VM1!
+    let _diffSym = vm2.h.internSym("__offset_sym_id_vm2__")
+    let r2 = js_compile.compileScriptCached(mut &cache, &src, mut &vm2.h, mut &vm2.ics, mut &vm2.functions)
+    check(st, "compileScriptCached hit #1 ok", r2.isOk() && cache.misses == 1 && cache.hits == 1,
+          "misses=" + intToStr(cache.misses) + " hits=" + intToStr(cache.hits))
+    var out2 = ""
+    match r2 {
+        Ok(co) {
+            for hi in 0..len(co.hoistedFns) {
+                let hf = co.hoistedFns[hi]
+                let cl = vm2.h.newClosure(hf.fnId, js_val.JS_NULL, u64(0), nullPtr(), nullPtr())
+                vm2.h.setProp(vm2.h.globalOff, hf.sym, js_val.valObj(cl))
+            }
+            let rv = vm2.runTier0(int(co.entryFnId), 8)
+            out2 = vm2.toStringLex(rv)
+        }
+        Err(e) { out2 = "ERR:" + e }
+    }
+    check(st, "VM 2 cached script result == 115 with remapped symbols", out2 == "115", &out2)
+    cache.clear()
+    vm1.destroy()
+    vm2.destroy()
+
+    // Active WebRuntime ScriptCache across two fresh WebRuntimes (scripts + lazy functions)
+    web_api.clearScriptCache()
+    web_api.enableScriptCache()
+    let bigLazyScript = `
+        globalThis.computeLazy = function(x) {
+            var acc = 0;
+            for (var i = 0; i < 20; i++) { acc += (x + i); }
+            var helper = function(k) { return k * 2 + 1; };
+            return helper(acc);
+        };
+        globalThis.val = computeLazy(3);
+    `
+    let bs = strToBytes(&bigLazyScript)
+    var rt1 = web_api.newWebRuntime("https://wave4b1.test/s1").unwrap()
+    let _p1 = rt1.loadHtmlStr("<!DOCTYPE html><html><body></body></html>", "https://wave4b1.test/s1")
+    let _e1 = rt1.evalScript(&bs, u16(0), false)
+    let v1 = evalStrVal(mut &rt1, "String(globalThis.val)")
+    let missesAfter1 = web_api.scriptCacheMisses()
+
+    var rt2 = web_api.newWebRuntime("https://wave4b1.test/s2").unwrap()
+    let _p2 = rt2.loadHtmlStr("<!DOCTYPE html><html><body></body></html>", "https://wave4b1.test/s2")
+    let _e2 = rt2.evalScript(&bs, u16(0), false)
+    let v2 = evalStrVal(mut &rt2, "String(globalThis.val)")
+    let hitsAfter2 = web_api.scriptCacheHits()
+    check(st, "Active ScriptCache hits across isolated WebRuntimes",
+          v1 == "501" && v2 == "501" && missesAfter1 >= 1 && hitsAfter2 >= 1,
+          "v1=" + v1 + " v2=" + v2 + " misses=" + intToStr(missesAfter1) + " hits=" + intToStr(hitsAfter2))
+    web_api.clearScriptCache()
+}
+
+fn testHtml5AndDomFastPaths(st: mut &Suite) {
+    println("[3] HTML5 parser & DomArena fast paths")
+    var arena = dom.newArena()
+    let pr = html5.parseHtmlStr(mut &arena, "<!DOCTYPE html><html><body><ul id='list'></ul></body></html>")
+    let ul = arena.queryById("list")
+    check(st, "Found #list element", ul != dom.NONE_NODE, "ul=" + intToStr(int(ul)))
+    // Clear dirty layout flag on body/ul to verify finishParsedFragment marks ancestors dirty!
+    arena.nodes[int(pr.bodyId)].flags &= ~dom.FLAG_DIRTY_LAYOUT
+    arena.nodes[int(ul)].flags &= ~dom.FLAG_DIRTY_LAYOUT
+
+    let fragHtml = "\n  <li class='item' data-id='1'><div><input class='toggle' type='checkbox'><label>Buy milk &amp; eggs</label><button class='destroy'></button></div></li>\n  <li class='item'><span>Second</span></li>\n"
+    let fr = html5.parseHtmlFragmentInto(mut &arena, ul, dom.NONE_NODE, &fragHtml, true, false)
+    let bodyDirty = (arena.nodes[int(pr.bodyId)].flags & dom.FLAG_DIRTY_LAYOUT) != u16(0)
+    let ulDirty = (arena.nodes[int(ul)].flags & dom.FLAG_DIRTY_LAYOUT) != u16(0)
+    let ser = html5.serializeChildrenHtml(&arena, ul)
+    check(st, "parseHtmlFragmentInto marks ancestors dirty & preserves text/attrs",
+          bodyDirty && ulDirty && len(fr.createdElements) == 7 &&
+          ser == "\n  <li class=\"item\" data-id=\"1\"><div><input class=\"toggle\" type=\"checkbox\"><label>Buy milk & eggs</label><button class=\"destroy\"></button></div></li>\n  <li class=\"item\"><span>Second</span></li>\n",
+          "bodyDirty=" + (if bodyDirty { "1" } else { "0" }) + " elems=" + intToStr(len(fr.createdElements)) + " ser=" + ser)
+
+    // Unclosed tag at EOF must not produce a bogus element (scanTagAttrs returns -1)
+    let divId = arena.allocElement(dom.TAG_DIV, u16(0))
+    arena.appendChild(pr.bodyId, divId)
+    let _fr2 = html5.parseHtmlFragmentInto(mut &arena, divId, dom.NONE_NODE, "<span>ok</span><broken attr=\"unclosed", false, false)
+    let ser2 = html5.serializeChildrenHtml(&arena, divId)
+    check(st, "Unclosed start tag at EOF cleanly discarded", ser2 == "<span>ok</span>", &ser2)
+
+    // Declarative Shadow DOM with flat dsdNodes/dsdVals (zero HashMap alloc)
+    let hostId = arena.allocElement(dom.TAG_DIV, u16(0))
+    arena.appendChild(pr.bodyId, hostId)
+    let _fr3 = html5.parseHtmlFragmentInto(mut &arena, hostId, dom.NONE_NODE, "<template shadowrootmode='open'><p>shadow</p></template>", true, true)
+    let sr = arena.getShadowRootOpen(hostId)
+    check(st, "DSD open shadow root attached without HashMap",
+          sr != dom.NONE_NODE && arena.textContent(sr) == "shadow",
+          "sr=" + intToStr(int(sr)))
+}
+
+fn testDomMissCacheAndSvgAttrs(st: mut &Suite) {
+    println("[4] DOM Element prototype negative-miss cache & SVG setAttribute fast paths")
+    var rt = web_api.newWebRuntime("https://wave4b1.test/dom").unwrap()
+    let _pr = rt.loadHtmlStr("<!DOCTYPE html><html><body><div id='box'></div><svg id='chart' width='200' height='100'><path id='p1' d='M0 0 L10 10' stroke='blue'/></svg></body></html>", "https://wave4b1.test/dom")
+
+    let js = `
+        (function() {
+            var box = document.getElementById("box");
+            var miss1 = box.__reactFiber$xyz === undefined;
+            var miss2 = box.__reactFiber$xyz === undefined;
+            Element.prototype.__reactFiber$xyz = 12345;
+            var hitAfterProtoAdd = box.__reactFiber$xyz;
+            delete Element.prototype.__reactFiber$xyz;
+            var missAfterDelete = box.__reactFiber$xyz === undefined;
+
+            var p1 = document.getElementById("p1");
+            // Unchanged attribute set + changed attribute set
+            p1.setAttribute("stroke", "blue");
+            p1.setAttribute("d", "M0 0 L50 50 L100 10");
+            var dVal = p1.getAttribute("d");
+            var sVal = p1.getAttribute("stroke");
+            return [miss1, miss2, hitAfterProtoAdd, missAfterDelete, dVal, sVal].join("|");
+        })()
+    `
+    let r = evalStrVal(mut &rt, &js)
+    check(st, "DOM Element miss cache + proto invalidation + SVG setAttribute",
+          r == "true|true|12345|true|M0 0 L50 50 L100 10|blue", &r)
+}
+
+fn main() {
+    var st = Suite{pass: 0, fail: 0}
+    testObjectFastPaths(mut &st)
+    testCompiledScriptCache(mut &st)
+    testHtml5AndDomFastPaths(mut &st)
+    testDomMissCacheAndSvgAttrs(mut &st)
+    println("Wave 4B.1 tests: " + intToStr(st.pass) + " passed, " + intToStr(st.fail) + " failed")
+    if st.fail > 0 { panic("test_wave4b1 failed") }
+}

@@ -108,6 +108,12 @@ def main() -> int:
                 if res.returncode != 0:
                     raise RuntimeError(f"services: {res.stdout}{res.stderr}")
             print("  " + res.stdout.strip())
+            proxy = Path(td) / "ingress"  # the HTTP ingress, over loopback: each caller its own reply
+            for cmd in ([LXLC, str(KERNEL_POC / "user" / "lexplex_ingress_test.lxl"), "-O", "-o", str(proxy)], [str(proxy)]):
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=200)
+                if res.returncode != 0:
+                    raise RuntimeError(f"HTTP ingress: {res.stdout}{res.stderr}")
+            print("  " + res.stdout.strip())
             caughtup = Path(td) / "lexraft_caughtup"  # until then lexplex publishes no route
             for cmd in ([LXLC, str(KERNEL_POC / "user" / "lexraft_caughtup_test.lxl"), "-O", "-o", str(caughtup)], [str(caughtup)]):
                 res = subprocess.run(cmd, capture_output=True, text=True, timeout=200)
