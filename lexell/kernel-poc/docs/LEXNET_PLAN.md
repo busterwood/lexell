@@ -664,7 +664,9 @@ with rules keep their rule, and get this one as well.
   cannot mistake a new service for the old one.
 - A service that exited with 0 is started again when its node restarts: it is still
   deployed. An instance started by `/local/spawn` alone is waited for but not restarted.
-- Draining a node means what it did before; the manager does not look at it.
+- Draining a node takes its routes out of every node's VIP table and stops deploys and
+  failovers to it (the row `drain/<node>` in `CAT_META`; `lexctl admin undrain` deletes it).
+  The manager does not look at it: what runs there keeps running and is restarted.
 - `/rollback` repeats the deploy that the spawn entry holds, with the previous manifest and
   the next generation; who may reach the service stays as it now is. The operator rolling
   back a team's service deploys as that team, under its limits. A service with a lease or a

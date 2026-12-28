@@ -37,7 +37,8 @@ lexctl admin keygen --team payments --out ./keys
 # Central IT — grant a team enclave & inspect/drain cluster nodes
 lexctl admin grant issue -f payments-grant.yaml
 lexctl admin nodes
-lexctl admin drain 2
+lexctl admin drain 2            # no new connections to what runs on node 2
+lexctl admin undrain 2
 
 # Central IT — sign & canary hot-swap a new LexKernel ELF across the cluster
 lexctl admin kernel sign kernel_v2.elf
@@ -49,6 +50,23 @@ lexctl status && lexctl top
 lexctl logs authorizer -f
 lexctl exec authorizer -- /bin/sh
 ```
+
+**Draining a node** is kept in Raft, so it holds on every node and through leader changes and
+restarts until `undrain`. `lexctl admin nodes` shows it as `drained=true`. While a node is
+drained:
+
+- Its services get **no new connections**, by name, VIP or ingress. Connections that are open
+  stay. Nothing is stopped or moved, and all replicas of a service run on one node, so **those
+  services are unavailable** until you deploy them to another node or undrain.
+- A deploy or rollback to the node is refused.
+- A leased service does not fail over to a standby on it. It does once the node is undrained,
+  if the primary is still gone.
+
+Nodes that run an older LexPlex ignore this: their own callers and HTTP ingress still reach
+the drained node. While the leader is older, deploys to it and failovers onto it go ahead. A
+`drain` that an older node handles (because it was asked, or led) is kept in its memory only,
+though the answer looks the same, and it has no `undrain`. Upgrade all nodes before you rely
+on it.
 
 → *Full app-team walkthrough:* **[Developer Experience, `lexctl` & Multi-Team Enclaves](developer-experience-and-teams.md)**
 

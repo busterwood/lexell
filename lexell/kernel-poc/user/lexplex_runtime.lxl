@@ -678,6 +678,22 @@ fn syncClusterCatalogToRuntime(node: &raft.RaftNode, rtSt: &task.Shared[RuntimeS
         }
         None {}
     }
+    // Before the routes: none of a drained node's gets into the table first.
+    var drainChanged = false
+    match node.listCatalog(raft.CAT_META) {
+        Ok(meta) {
+            let drained = drainedIn(&meta)
+            rtSt.with(fn(r: mut &RuntimeState) {
+                var same = len(drained.keys()) == len(r.drainedNodes.keys())
+                for id in &drained.keys() { if !r.drainedNodes.has(id) { same = false } }
+                if !same {
+                    r.drainedNodes = drained.clone()
+                    drainChanged = true
+                }
+            })
+        }
+        Err(_) {}
+    }
     let teamRows = node.listCatalog(raft.CAT_TEAMS).unwrapOr([])
     let decodedTeams = decodeTeamsFromCatalog(&teamRows)
     let secRows = node.listCatalog(raft.CAT_SECRETS).unwrapOr([])
@@ -758,7 +774,7 @@ fn syncClusterCatalogToRuntime(node: &raft.RaftNode, rtSt: &task.Shared[RuntimeS
             }
         }
     }
-    if vipChanged || slotsChanged || reqSrcChanged { let _ = applyVipTable(rtSt, gossipSt) }
+    if vipChanged || slotsChanged || reqSrcChanged || drainChanged { let _ = applyVipTable(rtSt, gossipSt) }
     recomputeVipMasksAndApply(rtSt, gossipSt)
     var leases: FastMap[str, str] = newFastMap()
     for kv in &svcRows {
@@ -776,6 +792,20 @@ fn syncClusterCatalogToRuntime(node: &raft.RaftNode, rtSt: &task.Shared[RuntimeS
         }
     }
     syncDesired(node, rtSt, gossipSt)
+}
+
+// A drained node is a row "drain/<node>" in CAT_META: every node leaves its routes out of
+// the VIP table, and no deploy or failover goes to it.
+pub const DRAIN_PREFIX: str = "drain/"
+
+pub fn drainedIn(meta: &[]raft.CatalogKV): FastMap[int, bool] {
+    var out: FastMap[int, bool] = newFastMap()
+    for kv in meta {
+        if !strings.startsWith(&kv.key, DRAIN_PREFIX) { continue }
+        let id = strings.parseIntOpt(&kv.key[len(DRAIN_PREFIX)..len(kv.key)].toStr()).unwrapOr(-1)
+        if id >= 0 { out.put(id, true) }
+    }
+    return out
 }
 
 // Takes away what this node has of the services whose route row is gone since the last
@@ -1133,6 +1163,7 @@ pub fn raftActorLoop(arg: ActorArg): int {
 
 pub const VIP_F_HAS_POLICY_ROW: int   = 0x0001
 pub const VIP_F_REQUIRE_SRC_SLOT: int = 0x0002
+const PARKED_VIP: u32 = 1           // outside the VIP range: the kernel never looks it up
 pub const POLICY_ROW_BYTES: int       = 256
 const VIP_MAX_ROUTES: int             = 1024 // the kernel's limit
 const PUB_TEAM_SHARES: int            = 7 << 8  // nor is this a table (vippub.lxl, TEAM_SHARES)
@@ -1760,7 +1791,6 @@ fn buildAndSetVipTable(rt: &task.Shared[RuntimeState], gossipSt: &task.Shared[go
             if len(routes) >= VIP_MAX_ROUTES || int(x0.targetPort) + rep > 65535 { break }
             var x = x0
             x.targetPort = u16(int(x0.targetPort) + rep)
-            append(mut &routes, x)
             let k = x.serviceId.toStr()
             var row: Option[[]int] = None
             match r.vipAclMeta.get(&k) {
@@ -1769,6 +1799,14 @@ fn buildAndSetVipTable(rt: &task.Shared[RuntimeState], gossipSt: &task.Shared[go
                 }
                 None {}
             }
+            // A drained node's service gets no connections, so its routes are left out. One
+            // with allow_from stays, under an address that nothing connects to: a node that
+            // receives a call finds who may make it by the service's route.
+            if r.drainedNodes.has(&x.targetNode) {
+                if row.isNone() { continue }
+                x.vipIp = PARKED_VIP
+            }
+            append(mut &routes, x)
             append(mut &admitted, row)
         } }
     })
@@ -1823,7 +1861,11 @@ fn buildAndSetVipTable(rt: &task.Shared[RuntimeState], gossipSt: &task.Shared[go
     }
     let _rc = setVipTable(ptrInt, n, policyPtr, 0)
     if announce && _rc == 0 {
-        conf.emitGarp(&conf.formatIpv4U32(routes[0].vipIp))
+        for r in &routes {
+            if r.vipIp == PARKED_VIP { continue }
+            conf.emitGarp(&conf.formatIpv4U32(r.vipIp))
+            break
+        }
     }
     return _rc
 }
@@ -2777,6 +2819,7 @@ fn promotionBasis(
 
 pub fn leaseAndFailoverTask(arg: LeaseTaskArg): int {
     let LeaseTaskArg{cfg: cfg, clusterPeers: cp, mbox: mbox, gossip: gossipSt, dns: dnsSt, stopFlag: stopFlag, rt: rt} = move(arg)
+    var heldFor = ""        // the failover said to be waiting for an undrain
     while !conf.isStopping(&stopFlag) {
         let nowMs = time.monotonicNs() / 1000000
         var myRole = 0
@@ -2948,8 +2991,22 @@ pub fn leaseAndFailoverTask(arg: LeaseTaskArg): int {
             }
         }
 
-        if leaseActive && !leasePromoted && myRole == raft.ROLE_LEADER && aliveCount >= 2 &&
-           !priAlive && nowMs > leaseExpMs + guardMs && stbNode >= 0 {
+        var overdue = leaseActive && !leasePromoted && myRole == raft.ROLE_LEADER && aliveCount >= 2 &&
+                      !priAlive && nowMs > leaseExpMs + guardMs && stbNode >= 0
+        if overdue {
+            var drained = false
+            rt.with(fn(r: mut &RuntimeState) { drained = r.drainedNodes.has(&stbNode) })
+            if drained {
+                if heldFor != svcName {
+                    println("[lexplex node " + cfg.nodeId.toStr() + "] no failover of " + svcName + " while its standby's node " +
+                            stbNode.toStr() + " is drained")
+                    let _fl = io.flushStdout()
+                    heldFor = svcName.clone()
+                }
+                overdue = false
+            }
+        }
+        if overdue {
             let tPromoStartNs = time.monotonicNs()
             var decided = promotionBasis(&mbox, &rt, &svcName, gen, leasePrimary, stbNode, stbReplPort)
             let stbAt = if decided.isSome() { findClusterPeerIp(&cp, stbNode) } else { None }

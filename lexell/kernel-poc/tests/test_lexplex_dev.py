@@ -156,6 +156,68 @@ def allow_from(d: Path, dev, port: int) -> None:
     y.unlink()
 
 
+def drain(d: Path, dev, port: int) -> None:
+    """A drained node gets no connections, whichever node is asked, whatever changes in the
+    catalog and whichever node restarts, until it is undrained. db is on node 1."""
+    def db_answers() -> bool:
+        try:
+            with socket.create_connection(("127.0.0.1", port + 2), 3) as s:
+                s.settimeout(3)
+                s.sendall(b"\0\0\0\x08\x04\xd2\x16\x2f")
+                return s.recv(1) in (b"N", b"S")
+        except OSError:
+            return False
+
+    def all_nodes(want: bool, what: str) -> None:
+        """Six in a row: the host's connections and requests go to the nodes in turn."""
+        end = time.monotonic() + 15
+        while [db_answers() for _ in range(6)] != [want] * 6:
+            if time.monotonic() > end:
+                raise RuntimeError(f"{what}: db {'does not answer' if want else 'still answers'}")
+            time.sleep(0.2)
+
+    def shown(want: str, what: str) -> None:
+        for _ in range(3):
+            out = dev("ctl", "admin", "nodes")
+            line = next((x for x in out.splitlines() if x.startswith("node1 ")), "")
+            if f"drained={want}" not in line:
+                raise RuntimeError(f"{what}: {line!r}, not drained={want}")
+
+    def all_up() -> None:
+        end = time.monotonic() + 40
+        while dev("status").count("  up") != 3:
+            if time.monotonic() > end:
+                raise RuntimeError(dev("status"))
+            time.sleep(0.3)
+
+    def change_catalog() -> None:
+        dev("ctl", "admin", "grant", "issue", "-f", str(d / "keys" / "dev_grant.yaml"))
+        time.sleep(1.5)
+
+    all_nodes(True, "before the drain")
+    dev("ctl", "admin", "drain", "1")
+    all_nodes(False, "drained")
+    change_catalog()
+    all_nodes(False, "after a catalog change")
+    shown("true", "after a catalog change")
+    r = subprocess.run([str(DEV), "--dir", str(d), "ctl", "up", "-f", str(d / "db.yaml")], capture_output=True, text=True, timeout=120)
+    if r.returncode == 0 or "node 1 is drained" not in r.stdout + r.stderr:
+        raise RuntimeError(f"a deploy to a drained node: {r.stdout}{r.stderr}")
+    # One at a time, so that there is always a leader; it changes on the way, and the
+    # drained node restarts too.
+    for i in range(3):
+        dev("kill", str(i))
+        time.sleep(1)
+        dev("boot", str(i))
+        all_up()
+    change_catalog()
+    shown("true", "after every node has restarted")
+    all_nodes(False, "after every node has restarted")
+    dev("ctl", "admin", "undrain", "1")
+    all_nodes(True, "undrained")
+    shown("false", "undrained")
+
+
 def main() -> int:
     port = free_ports(4)
     with tempfile.TemporaryDirectory(prefix="lxdev-") as tmp:
@@ -193,6 +255,7 @@ def main() -> int:
                     raise RuntimeError("no PostgreSQL server behind the TCP ingress")
             zones(Path(tmp), dev, port)
             allow_from(Path(tmp), dev, port)
+            drain(Path(tmp), dev, port)
             dev("kill", "0")
             end = time.monotonic() + 3
             n = 0

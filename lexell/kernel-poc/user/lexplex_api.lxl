@@ -563,13 +563,16 @@ fn handleGetNodes(
     conf.httpReply(c, "200 OK", &js)
 }
 
+// Draining is a row in Raft (rt.DRAIN_PREFIX), so every node leaves the node's routes out
+// and no deploy goes to it, until it is undrained. Nothing on the node is stopped or moved.
 fn handlePostNodesDrain(
     c: &net.Conn,
     cfg: &conf.LexPlexConf,
     cp: &task.Shared[rt.ClusterPeers],
-    gossipSt: &task.Shared[gossip.GossipState],
+    mbox: &task.Shared[rt.Mailbox],
     rtSt: &task.Shared[rt.RuntimeState],
-    bodyStr: &str
+    bodyStr: &str,
+    drain: bool
 ) {
     let reqOpt = decodeBody[conf.NodeDrainReq](c, bodyStr)
     if reqOpt.isNone() { return }
@@ -578,20 +581,38 @@ fn handlePostNodesDrain(
         Some(v) { v }
         None { conf.optInt(&req.node, -1) }
     }
-    if nid < 0 || rt.findClusterPeerIp(cp, nid).isNone() {
+    // A node that is gone from the cluster may still be undrained.
+    if nid < 0 || (drain && rt.findClusterPeerIp(cp, nid).isNone()) {
         conf.httpReply(c, "404 Not Found", "{\"ok\":false,\"error\":\"node not found\"}\n")
+        return
+    }
+    let ops = [raft.CatalogOp{treeKind: raft.CAT_META, isDel: !drain, key: rt.DRAIN_PREFIX + nid.toStr(),
+                              val: if drain { "1" } else { "" }}]
+    let task.Handoff{promise: p, future: f} = task.promise[Result[u64, str]]()
+    rt.postCmd(mbox, rt.RaftCmd.Propose{ops: ops, done: p})
+    var failed = ""
+    match f.waitFor(5000) {
+        Ok(r) { match r { Ok(_) {} Err(e) { failed = e.clone() } } }
+        Err(_) {
+            conf.httpReply(c, "504 Gateway Timeout", "{\"ok\":false,\"error\":\"raft timeout\"}\n")
+            return
+        }
+    }
+    // lexctl looks for the leader on "not leader".
+    if len(failed) > 0 {
+        conf.httpReply(c, "503 Service Unavailable", &("{\"ok\":false,\"error\":\"" + conf.jsonEscape(&failed) + "\"}\n"))
         return
     }
     var curVer = ""
     rtSt.with(fn(r: mut &rt.RuntimeState) {
-        r.drainedNodes.put(nid, true)
         curVer = if len(r.curKernelVer) > 0 { r.curKernelVer.clone() } else { readKernelRelease() }
     })
-    rt.removeVipRoutesForNode(rtSt, gossipSt, nid)
-    sendSyslogEvent(cfg, 134, "NODE_DRAINED", &curVer,
+    let done = if drain { "Drained" } else { "Undrained" }
+    sendSyslogEvent(cfg, 134, if drain { "NODE_DRAINED" } else { "NODE_UNDRAINED" }, &curVer,
                     &(" drainedNode=\"" + nid.toStr() + "\""),
-                    &("Drained cluster node " + nid.toStr()))
-    conf.httpReply(c, "200 OK", &("{\"ok\":true,\"nodeId\":" + nid.toStr() + ",\"drained\":true}\n"))
+                    &(done + " cluster node " + nid.toStr()))
+    conf.httpReply(c, "200 OK", &("{\"ok\":true,\"nodeId\":" + nid.toStr() + ",\"drained\":" +
+                                  (if drain { "true" } else { "false" }) + "}\n"))
 }
 
 // `mesh off` keeps a node's traffic in clear, and the leader does not undo it; `mesh on`
@@ -1703,6 +1724,13 @@ fn handleDeploy(
     }
     // An empty list lets nobody else in; without a list the team rules apply.
     if req.allowFrom.isSome() && len(allowFromList) == 0 { append(mut &allowFromList, name.clone()) }
+
+    var drained = false
+    rtSt.with(fn(r: mut &rt.RuntimeState) { drained = r.drainedNodes.has(&tgtNode) })
+    if drained {
+        conf.httpReply(c, "409 Conflict", &("{\"ok\":false,\"error\":\"" + services.drainedWhy(tgtNode) + "\"}\n"))
+        return
+    }
 
     // Before anything is written: rules must not be committed for a node that drops them.
     if req.allowFrom.isSome() || req.egress.isSome() || req.ingressFrom.isSome() {
@@ -3123,7 +3151,7 @@ fn handleHttpClient(arg: HttpConnArg): int {
     let isTeam = caller.role == "team"
     let isOp = caller.role == "operator"
     let isAdminRoute = (path == "/teams/grant" || path == "/teams/revoke" || path == "/teams" ||
-                        path == "/cluster/nodes" || path == "/nodes" || path == "/nodes/drain" || path == "/nodes/mesh" ||
+                        path == "/cluster/nodes" || path == "/nodes" || path == "/nodes/drain" || path == "/nodes/undrain" || path == "/nodes/mesh" ||
                         path == "/kernel/apply" || path == "/kernel/rollout" ||
                         path == "/compact" || path == "/cas/gc" || path == "/containers/stop" ||
                         path == "/shutdown" || path == "/local/spawn" || path == "/local/remove" || path == "/svc/down" || path == "/svc/promoted" || path == "/vip/sync" || path == "/vips" ||
@@ -3206,8 +3234,8 @@ fn handleHttpClient(arg: HttpConnArg): int {
         handleGetNodes(&c, &cfg, &cp, &gossipSt, &rtSt)
         return 0
     }
-    if method == "POST" && path == "/nodes/drain" {
-        handlePostNodesDrain(&c, &cfg, &cp, &gossipSt, &rtSt, &bodyStr)
+    if method == "POST" && (path == "/nodes/drain" || path == "/nodes/undrain") {
+        handlePostNodesDrain(&c, &cfg, &cp, &mbox, &rtSt, &bodyStr, path == "/nodes/drain")
         return 0
     }
     if method == "POST" && path == "/nodes/mesh" {

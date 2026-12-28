@@ -125,7 +125,7 @@ Native Lexell CLI using `lib/cli.lxl`, `lib/yaml.lxl`, `lib/tui.lxl`, `lib/crypt
 * **Central IT Admin Commands (signed with `operator_root.key`):**
   * `lexctl admin keygen --profile hybrid-pqc|cnsa2-strict`
   * `lexctl admin grant issue -f <grant.yaml>` / `lexctl admin grant revoke <team>`
-  * `lexctl admin nodes` / `lexctl admin drain <node>`
+  * `lexctl admin nodes` / `lexctl admin drain <node>` / `lexctl admin undrain <node>`
   * `lexctl admin kernel sign <elf>` & `lexctl admin kernel rollout <elf>`
 
 ---
