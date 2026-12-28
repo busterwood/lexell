@@ -72,41 +72,42 @@ renderer Cell's mapped heap as `Tab` and the browser process RSS as `Total`.
 
 ## Web benchmarks (Speedometer 3.1)
 
-LexWeb passes all **20/20** unmodified **Speedometer 3.1** workloads (`800×600` viewport, real HTML5 parse → incremental CSS cascade → cached subtree layout → LexUI display-list emit + [LexJS](LEXJS.md) v3 two-tier JIT, 3-iteration median on AMD Ryzen 7 8745HS Linux `x86_64`, turbo boost enabled across all three browsers):
+LexWeb passes all **20/20** unmodified **Speedometer 3.1** workloads (`800×600` viewport, real HTML5 parse → incremental CSS cascade → cached subtree layout → LexUI display-list emit + [LexJS](LEXJS.md) two-tier JIT, 3-iteration median on AMD Ryzen 7 8745HS Linux `x86_64` at a **fixed 3.8 GHz clock (`cpu-boost off`)**, measured back-to-back against Chromium `159.0.8154.112` headless):
 
-| Browser | Passing | Geomean (lower is better) | Score (higher is better) |
-|---|---:|---:|---:|
-| **LexWeb (LexJS v3 JIT)** | **20/20** | **106.74 ms** | **9.37** |
-| Chromium (V8 `--jitless`) | 20/20 | 51.16 ms | 19.64 |
-| Chromium (V8 full JIT) | 20/20 | 33.25 ms | 30.31 |
+| Browser | Passing | Mode | Geomean (lower is better) | Score (higher is better) |
+|---|---:|---|---:|---:|
+| **LexWeb (LexJS JIT)** | **20/20** | Cold subprocess per iteration | **154.84 ms** | **6.46** |
+| Chromium 159 (V8 full JIT) | 20/20 | Warm multi-iteration tab | 37.32 ms | 27.06 |
 
-LexWeb runs at **2.09×** of Chromium with V8 `--jitless` overall (reaching **1.14×** on `Perf-Dashboard`, **1.43×** on `Charts-chartjs`, **1.44×** on `NewsSite-Next`, **1.63×** on `TodoMVC-jQuery`, and **1.84×** on `TodoMVC-Preact-Complex-DOM` and `Charts-observable-plot`).
+*(With turbo boost enabled, the same cold-per-iteration LexWeb run scores **8.40** / `119.02 ms` geomean.)*
+
+LexWeb's current harness spawns a brand-new cold worker process per iteration (empty JIT code cache on every iteration), whereas Chromium keeps V8 warm across iterations (`2.20×–2.46×` behind Chromium on `TodoMVC-WebComponents`, `TodoMVC-Preact-Complex-DOM`, `TodoMVC-Svelte-Complex-DOM`, and `NewsSite-Next`, and `2.93×–3.21×` on `TodoMVC-jQuery`, `Charts-chartjs`, and `TodoMVC-JavaScript-ES5`).
 
 <details>
-<summary>Full 20-suite Speedometer 3.1 breakdown</summary>
+<summary>Full 20-suite Speedometer 3.1 breakdown (fixed 3.8 GHz)</summary>
 
-| Suite | LexWeb Sync | LexWeb Async | LexWeb Total | Chromium V8 `--jitless` | Ratio vs `--jitless` | Chromium V8 JIT |
+| Suite | LexWeb Sync | LexWeb Async | LexWeb Total (cold) | Chromium V8 JIT (med) | Chromium V8 (iter 0) | Ratio vs Chromium |
 |---|---:|---:|---:|---:|---:|---:|
-| `TodoMVC-JavaScript-ES5` | 72.2 ms | 3.2 ms | **75.3 ms** | 32.8 ms | 2.30× | 27.4 ms |
-| `TodoMVC-JavaScript-ES6-Webpack-Complex-DOM` | 89.7 ms | 12.6 ms | **102.3 ms** | 31.3 ms | 3.27× | 27.1 ms |
-| `TodoMVC-WebComponents` | 26.1 ms | 4.7 ms | **30.8 ms** | 14.3 ms | 2.16× | 17.0 ms |
-| `TodoMVC-React-Complex-DOM` | 152.1 ms | 11.4 ms | **163.5 ms** | 81.5 ms | 2.01× | 31.6 ms |
-| `TodoMVC-React-Redux` | 198.3 ms | 3.0 ms | **201.2 ms** | 99.5 ms | 2.02× | 30.6 ms |
-| `TodoMVC-Backbone` | 75.2 ms | 8.6 ms | **83.8 ms** | 28.2 ms | 2.97× | 23.3 ms |
-| `TodoMVC-Angular-Complex-DOM` | 146.4 ms | 12.1 ms | **158.5 ms** | 80.0 ms | 1.98× | 27.3 ms |
-| `TodoMVC-Vue` | 84.4 ms | 2.7 ms | **87.0 ms** | 29.3 ms | 2.97× | 19.0 ms |
-| `TodoMVC-jQuery` | 218.3 ms | 7.4 ms | **225.7 ms** | 138.4 ms | 1.63× | 93.7 ms |
-| `TodoMVC-Preact-Complex-DOM` | 13.9 ms | 7.2 ms | **21.1 ms** | 11.5 ms | 1.84× | 11.8 ms |
-| `TodoMVC-Svelte-Complex-DOM` | 11.6 ms | 7.2 ms | **18.8 ms** | 9.7 ms | 1.94× | 10.0 ms |
-| `TodoMVC-Lit-Complex-DOM` | 58.9 ms | 10.9 ms | **69.8 ms** | 15.2 ms | 4.59× | 14.4 ms |
-| `NewsSite-Next` | 151.2 ms | 11.4 ms | **162.5 ms** | 113.1 ms | 1.44× | 81.4 ms |
-| `NewsSite-Nuxt` | 218.3 ms | 14.4 ms | **232.7 ms** | 85.9 ms | 2.71× | 62.1 ms |
-| `Editor-CodeMirror` | 61.8 ms | 13.2 ms | **75.0 ms** | 37.0 ms | 2.03× | 18.6 ms |
-| `Editor-TipTap` | 192.0 ms | 5.4 ms | **197.3 ms** | 71.0 ms | 2.78× | 49.4 ms |
-| `Charts-observable-plot` | 129.3 ms | 3.8 ms | **133.0 ms** | 72.2 ms | 1.84× | 41.4 ms |
-| `Charts-chartjs` | 164.2 ms | 1.0 ms | **165.2 ms** | 115.7 ms | 1.43× | 75.0 ms |
-| `React-Stockcharts-SVG` | 248.5 ms | 77.6 ms | **326.1 ms** | 154.1 ms | 2.12× | 70.9 ms |
-| `Perf-Dashboard` | 158.8 ms | 3.3 ms | **162.1 ms** | 142.4 ms | 1.14× | 54.0 ms |
+| `TodoMVC-JavaScript-ES5` | 89.8 ms | 6.1 ms | **95.9 ms** | 29.9 ms | 47.1 ms | 3.21× |
+| `TodoMVC-JavaScript-ES6-Webpack-Complex-DOM` | 117.0 ms | 15.1 ms | **132.1 ms** | 35.6 ms | 36.9 ms | 3.71× |
+| `TodoMVC-WebComponents` | 35.0 ms | 5.9 ms | **40.9 ms** | 18.6 ms | 19.2 ms | 2.20× |
+| `TodoMVC-React-Complex-DOM` | 283.9 ms | 11.1 ms | **295.0 ms** | 32.0 ms | 42.5 ms | 9.22× |
+| `TodoMVC-React-Redux` | 377.0 ms | 3.8 ms | **380.8 ms** | 33.3 ms | 45.9 ms | 11.44× |
+| `TodoMVC-Backbone` | 106.6 ms | 12.4 ms | **119.1 ms** | 23.2 ms | 32.4 ms | 5.13× |
+| `TodoMVC-Angular-Complex-DOM` | 200.6 ms | 10.9 ms | **211.4 ms** | 32.4 ms | 41.9 ms | 6.53× |
+| `TodoMVC-Vue` | 129.5 ms | 3.3 ms | **132.8 ms** | 19.7 ms | 24.8 ms | 6.74× |
+| `TodoMVC-jQuery` | 279.2 ms | 9.9 ms | **289.1 ms** | 98.8 ms | 119.8 ms | 2.93× |
+| `TodoMVC-Preact-Complex-DOM` | 19.0 ms | 9.0 ms | **28.0 ms** | 11.9 ms | 11.9 ms | 2.35× |
+| `TodoMVC-Svelte-Complex-DOM` | 17.6 ms | 8.9 ms | **26.5 ms** | 11.0 ms | 12.1 ms | 2.41× |
+| `TodoMVC-Lit-Complex-DOM` | 81.6 ms | 13.8 ms | **95.4 ms** | 16.6 ms | 17.6 ms | 5.75× |
+| `NewsSite-Next` | 211.3 ms | 13.6 ms | **224.9 ms** | 91.4 ms | 91.4 ms | 2.46× |
+| `NewsSite-Nuxt` | 286.9 ms | 18.0 ms | **304.9 ms** | 68.8 ms | 68.8 ms | 4.43× |
+| `Editor-CodeMirror` | 122.9 ms | 28.2 ms | **151.0 ms** | 22.6 ms | 37.8 ms | 6.68× |
+| `Editor-TipTap` | 251.2 ms | 6.4 ms | **257.7 ms** | 56.7 ms | 73.9 ms | 4.54× |
+| `Charts-observable-plot` | 184.0 ms | 4.4 ms | **188.3 ms** | 43.3 ms | 53.4 ms | 4.35× |
+| `Charts-chartjs` | 262.8 ms | 1.9 ms | **264.8 ms** | 85.8 ms | 106.5 ms | 3.09× |
+| `React-Stockcharts-SVG` | 366.9 ms | 135.1 ms | **501.9 ms** | 80.2 ms | 95.0 ms | 6.26× |
+| `Perf-Dashboard` | 230.9 ms | 4.8 ms | **235.6 ms** | 62.8 ms | 66.3 ms | 3.75× |
 
 </details>
 
