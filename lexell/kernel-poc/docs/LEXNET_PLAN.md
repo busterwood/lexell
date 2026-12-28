@@ -132,9 +132,9 @@ one waits until the first is acknowledged.
   guards against stale tables, not against a hostile machine on the network.
 - Bit 15 at offset 6 says that a slot is present, so slot 0 (the system) of an
   upgraded node differs from the 0 that old nodes send. Slot 2047 is a tenant that
-  has none (deployed before the upgrade); no row admits it. Receivers accept a header
-  without the bit until the Raft key `lexnet_require_src_slot` in `CAT_META` is 1.
-  Nothing sets that key yet: Phase 2 decides it with its own version negotiation.
+  has none (deployed before the upgrade); no row admits it. A receiver drops a SYN
+  without the bit for a service that has `allow_from`: only a node older than
+  `allow_from` sends one, and it has not checked its caller.
 - A slot belongs to a service name for good (`slot/<name>` in Raft), since `lexplex`
   has no way to delete a service. So 1,023 different names is the limit. If deletion
   is added, a freed slot must not be reused until every node has acknowledged a table
