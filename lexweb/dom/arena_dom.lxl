@@ -83,6 +83,8 @@ pub const DIRTY_STYLE_SUBTREE: byte = 4
 pub const DIRTY_LAYOUT_SELF:   byte = 8
 pub const DIRTY_LAYOUT_CHILD:  byte = 16
 pub const DIRTY_SVG_GEOM:      byte = 32
+pub const DIRTY_QS_BLOOM:      byte = 64
+pub const DIRTY_QS_SELF:       byte = 128
 
 // Per-node extended flags (compact 1-byte parallel array DomArena.nodeExtFlags, keeps DomNode 40 bytes)
 pub const EXT_FLAG_HAS_EXPANDO:       byte = 1
@@ -342,7 +344,7 @@ pub type DomArena = record {
     sources:             []SourceBuf
     customTags:          []str
     customTagHt:         []u16
-    hasExactCustomTag:   bool
+    pub hasExactCustomTag: bool
     customAttrs:         []str
     customAttrHt:        []u16
     pub hasExactCustomAttr: bool
@@ -390,6 +392,13 @@ pub type DomArena = record {
     // Detached subtrees blocked only by EXT_FLAG_JS_EXPOSED (soundly reclaimed after JS-liveness sweep)
     detachedExposedRoots:   []u32
     pub detachedExposedEst: int
+    // Lazy incremental subtree-summary Bloom filter for O(depth) querySelector/querySelectorAll pruning
+    pub qsBloomBuilt:       bool
+    pub qsSelfBloom:        []u64
+    pub qsSubBloom:         []u64
+    pub qsSubTagBloom:      []u64
+    qsScratchStack:         []u32
+    qsScratchOrder:         []u32
 }
 
 fn slotIntToU64(v: int): u64 {
@@ -594,7 +603,13 @@ pub fn newArenaWithCap(nodeCap: int, attrCap: int, textCap: int): DomArena {
         fastDocId: NONE_NODE,
         fastExpandoMask: u32(0),
         detachedExposedRoots: [],
-        detachedExposedEst: 0
+        detachedExposedEst: 0,
+        qsBloomBuilt: false,
+        qsSelfBloom: [],
+        qsSubBloom: [],
+        qsSubTagBloom: [],
+        qsScratchStack: [],
+        qsScratchOrder: []
     }
     a.syncFastHeader()
     return a
@@ -1067,6 +1082,14 @@ pub fn (a: mut &DomArena) allocMutStr(s: &str): StrSlice {
     let off = len(a.mutPool)
     appendStr(mut &a.mutPool, s)
     return StrSlice{bufId: u16(0), flags: SLICE_FLAG_DECODED, off: u32(off), len: u32(n)}
+}
+
+pub fn (a: mut &DomArena) allocMutStrRaw(s: &str): StrSlice {
+    let n = len(s)
+    if n == 0 { return emptySlice() }
+    let off = len(a.mutPool)
+    appendStr(mut &a.mutPool, s)
+    return StrSlice{bufId: u16(0), flags: u16(0), off: u32(off), len: u32(n)}
 }
 
 pub fn (a: mut &DomArena) allocMutBytes(bs: &[byte], start: int, n: int): StrSlice {
@@ -1765,7 +1788,7 @@ pub fn (a: mut &DomArena) allocNode(tagOrKind: u16, flags: u16, textOrAttr: u32)
         }
         a.lastChild[ii] = NONE_NODE
         a.nodeExtFlags[ii] = byte(0)
-        a.dirtyFlags[ii] = DIRTY_STYLE_SELF | DIRTY_LAYOUT_SELF
+        a.dirtyFlags[ii] = DIRTY_STYLE_SELF | DIRTY_LAYOUT_SELF | DIRTY_QS_BLOOM | DIRTY_QS_SELF
         cPokeI32Dom(a.fastParent.ptr(), ii, 0)
         cPokeI32Dom(a.fastFirstChild.ptr(), ii, 0)
         cPokeI32Dom(a.fastLastChild.ptr(), ii, 0)
@@ -1794,7 +1817,8 @@ pub fn (a: mut &DomArena) allocNode(tagOrKind: u16, flags: u16, textOrAttr: u32)
     append(mut &a.lastChild, NONE_NODE)
     append(mut &a.nodeExtFlags, byte(0))
     let df0 = (if (flags & FLAG_DIRTY_STYLE) != u16(0) { DIRTY_STYLE_SELF } else { byte(0) }) |
-              (if (flags & FLAG_DIRTY_LAYOUT) != u16(0) { DIRTY_LAYOUT_SELF } else { byte(0) })
+              (if (flags & FLAG_DIRTY_LAYOUT) != u16(0) { DIRTY_LAYOUT_SELF } else { byte(0) }) |
+              DIRTY_QS_BLOOM | DIRTY_QS_SELF
     append(mut &a.dirtyFlags, df0)
     if ii >= a.fastCap { a.ensureFastCap(ii + 1) }
     cPokeByteDom(a.fastNodeType.ptr(), ii, int(nt))
@@ -1890,8 +1914,8 @@ pub fn (a: mut &DomArena) allocAndAppendParsedElement(parentId: u32, tag: u16): 
     let pi = int(parentId)
     let last = a.lastChild[pi]
     let pScope = a.nodes[pi].treeScopeId
-    let fl = FLAG_DIRTY_STYLE | FLAG_DIRTY_STYLE_DESC | FLAG_DIRTY_LAYOUT | FLAG_DIRTY_BLOOM
-    let df = DIRTY_STYLE_SELF | DIRTY_STYLE_SUBTREE | DIRTY_LAYOUT_SELF
+    let fl = FLAG_DIRTY_STYLE | FLAG_DIRTY_STYLE_DESC | FLAG_DIRTY_LAYOUT | FLAG_DIRTY_BLOOM | FLAG_DIRTY_STYLE_SUBTREE
+    let df = DIRTY_STYLE_SELF | DIRTY_STYLE_SUBTREE | DIRTY_LAYOUT_SELF | DIRTY_QS_BLOOM | DIRTY_QS_SELF
     var id = NONE_NODE
     if len(a.freeNodes) > 0 {
         id = pop(mut &a.freeNodes)
@@ -1907,7 +1931,6 @@ pub fn (a: mut &DomArena) allocAndAppendParsedElement(parentId: u32, tag: u16): 
         cPokeI32Dom(a.fastFirstChild.ptr(), ii, 0)
         cPokeI32Dom(a.fastLastChild.ptr(), ii, 0)
         cPokeI32Dom(a.fastNextSib.ptr(), ii, 0)
-        cPokeByteDom(a.fastExtFlags.ptr(), ii, 0)
     } else {
         id = u32(len(a.nodes))
         let ii = int(id)
@@ -1936,9 +1959,6 @@ pub fn (a: mut &DomArena) allocAndAppendParsedElement(parentId: u32, tag: u16): 
     }
     a.lastChild[pi] = id
     cPokeI32Dom(a.fastLastChild.ptr(), pi, ii)
-    if (a.nodes[pi].flags & FLAG_HAS_SHADOW) != u16(0) { a.styleInvalidFull = true }
-    a.nodes[pi].flags |= (FLAG_DIRTY_LAYOUT | FLAG_DIRTY_STYLE_SUBTREE)
-    a.dirtyFlags[pi] |= (DIRTY_LAYOUT_SELF | DIRTY_LAYOUT_CHILD | DIRTY_STYLE_CHILD)
     return id
 }
 
@@ -1950,7 +1970,7 @@ pub fn (a: mut &DomArena) allocAndAppendParsedText(parentId: u32, slice: StrSlic
     let pScope = a.nodes[pi].treeScopeId
     let mutFl = if slice.bufId == u16(0) && slice.len > u32(0) { FLAG_IS_MUTATED_STR } else { u16(0) }
     let fl = FLAG_DIRTY_STYLE | FLAG_DIRTY_STYLE_DESC | FLAG_DIRTY_BLOOM | FLAG_DIRTY_LAYOUT | mutFl
-    let df = DIRTY_STYLE_SELF | DIRTY_STYLE_SUBTREE | DIRTY_LAYOUT_SELF
+    let df = DIRTY_STYLE_SELF | DIRTY_STYLE_SUBTREE | DIRTY_LAYOUT_SELF | DIRTY_QS_BLOOM | DIRTY_QS_SELF
     var id = NONE_NODE
     if len(a.freeNodes) > 0 {
         id = pop(mut &a.freeNodes)
@@ -1966,7 +1986,6 @@ pub fn (a: mut &DomArena) allocAndAppendParsedText(parentId: u32, slice: StrSlic
         cPokeI32Dom(a.fastFirstChild.ptr(), ii, 0)
         cPokeI32Dom(a.fastLastChild.ptr(), ii, 0)
         cPokeI32Dom(a.fastNextSib.ptr(), ii, 0)
-        cPokeByteDom(a.fastExtFlags.ptr(), ii, 0)
     } else {
         id = u32(len(a.nodes))
         let ii = int(id)
@@ -1995,9 +2014,6 @@ pub fn (a: mut &DomArena) allocAndAppendParsedText(parentId: u32, slice: StrSlic
     }
     a.lastChild[pi] = id
     cPokeI32Dom(a.fastLastChild.ptr(), pi, ii)
-    if (a.nodes[pi].flags & FLAG_HAS_SHADOW) != u16(0) { a.styleInvalidFull = true }
-    a.nodes[pi].flags |= (FLAG_DIRTY_LAYOUT | FLAG_DIRTY_STYLE_SUBTREE)
-    a.dirtyFlags[pi] |= (DIRTY_LAYOUT_SELF | DIRTY_LAYOUT_CHILD | DIRTY_STYLE_CHILD)
     return id
 }
 
@@ -2117,6 +2133,7 @@ fn (a: mut &DomArena) detachNode(childId: u32) {
     cPokeI32Dom(a.fastParent.ptr(), ci, 0)
     cPokeI32Dom(a.fastPrevSib.ptr(), ci, 0)
     cPokeI32Dom(a.fastNextSib.ptr(), ci, 0)
+    if a.qsBloomBuilt { a.markDirtyQsUp(p) }
 }
 
 pub fn (a: &DomArena) isInclusiveAncestor(ancestorId: u32, nodeId: u32): bool {
@@ -2213,6 +2230,7 @@ pub fn (a: mut &DomArena) appendChild(parentId: u32, childId: u32) {
     a.markDirtyLayout(parentId)
     a.markDirtyStyleSubtreeUp(parentId, true)
     a.recordDirtyChildParent(parentId)
+    if a.qsBloomBuilt { a.markDirtyQsUp(parentId) }
 }
 
 /// Fast HTML5 parser append for freshly allocated unattached nodes (skips per-node ancestor walks;
@@ -2254,12 +2272,15 @@ pub fn (a: mut &DomArena) appendChildParsed(parentId: u32, childId: u32) {
     a.dirtyFlags[int(childId)] |= (DIRTY_STYLE_SELF | DIRTY_STYLE_SUBTREE | DIRTY_LAYOUT_SELF)
     a.nodes[int(parentId)].flags |= (FLAG_DIRTY_LAYOUT | FLAG_DIRTY_STYLE_SUBTREE)
     a.dirtyFlags[int(parentId)] |= (DIRTY_LAYOUT_SELF | DIRTY_LAYOUT_CHILD | DIRTY_STYLE_CHILD)
+    if a.qsBloomBuilt { a.markDirtyQsUp(parentId) }
 }
 
 pub fn (a: mut &DomArena) finishParsedFragment(targetParent: u32) {
+    if (a.nodes[int(targetParent)].flags & FLAG_HAS_SHADOW) != u16(0) { a.styleInvalidFull = true }
     a.markDirtyLayout(targetParent)
     a.markDirtyStyleSubtreeUp(targetParent, true)
     a.recordDirtyChildParent(targetParent)
+    if a.qsBloomBuilt { a.markDirtyQsUp(targetParent) }
     a.propagateBloom(targetParent)
 }
 
@@ -2319,9 +2340,10 @@ pub fn (a: mut &DomArena) insertBefore(parentId: u32, newChildId: u32, refChildI
     a.markDirtyStyleSubtreeUp(parentId, true)
     a.recordDirtyChildParent(parentId)
     a.recordDirtySibAfter(newChildId)
+    if a.qsBloomBuilt { a.markDirtyQsUp(parentId) }
 }
 
-fn (a: &DomArena) isNodeSoftRecyclable(id: u32): bool {
+fn (a: &DomArena) isNodeSoftRecyclableEx(id: u32, allowDeadStyle: bool): bool {
     if id == NONE_NODE || int(id) >= len(a.nodes) { return false }
     if id == a.focusedNodeId { return false }
     let ext = a.nodeExtFlags[int(id)]
@@ -2341,12 +2363,17 @@ fn (a: &DomArena) isNodeSoftRecyclable(id: u32): bool {
     if k == KIND_NONE || k == KIND_DOCUMENT || k == KIND_SHADOW_ROOT || k == KIND_DOCTYPE || k == KIND_DOC_FRAGMENT {
         return false
     }
-    if k == TAG_STYLE || k == TAG_LINK || k == TAG_SCRIPT || k == TAG_IFRAME ||
+    if k == TAG_STYLE { return allowDeadStyle }
+    if k == TAG_LINK || k == TAG_SCRIPT || k == TAG_IFRAME ||
        k == TAG_CANVAS || k == TAG_VIDEO || k == TAG_AUDIO || k == TAG_IMG ||
        k == TAG_TEMPLATE || k == TAG_HTML || k == TAG_HEAD || k == TAG_BODY {
         return false
     }
     return true
+}
+
+fn (a: &DomArena) isNodeSoftRecyclable(id: u32): bool {
+    return a.isNodeSoftRecyclableEx(id, false)
 }
 
 fn (a: &DomArena) isNodeRecyclable(id: u32): bool {
@@ -2360,20 +2387,24 @@ fn (a: mut &DomArena) recycleNodeSlot(id: u32) {
     let nd = a.nodes[ii]
     let k = nd.tagOrKind
     if k >= TAG_FIRST {
-        var cur = nd.textOrAttr
-        let hasIds = a.idMap.size() > 0 && nd.treeScopeId == u16(0)
-        while cur != NONE_ATTR {
-            let nxt = a.attrs[int(cur)].nextAttr
-            if hasIds && a.attrs[int(cur)].nameId == ATTR_ID && a.attrs[int(cur)].val.len > u32(0) {
-                let idStr = a.sliceToStr(a.attrs[int(cur)].val)
-                match a.idMap.get(&idStr) {
-                    Some(ex) { if ex == id { let _rm = a.idMap.remove(&idStr) } }
-                    None {}
+        let head = nd.textOrAttr
+        if head != NONE_ATTR {
+            let hasIds = a.idMap.size() > 0 && nd.treeScopeId == u16(0)
+            var cur = head
+            var tail = head
+            while cur != NONE_ATTR {
+                tail = cur
+                if hasIds && a.attrs[int(cur)].nameId == ATTR_ID && a.attrs[int(cur)].val.len > u32(0) {
+                    let idStr = a.sliceToStr(a.attrs[int(cur)].val)
+                    match a.idMap.get(&idStr) {
+                        Some(ex) { if ex == id { let _rm = a.idMap.remove(&idStr) } }
+                        None {}
+                    }
                 }
+                cur = a.attrs[int(cur)].nextAttr
             }
-            a.attrs[int(cur)] = DomAttr{nameId: ATTR_NONE, flags: u16(0), nextAttr: a.freeAttrHead, val: emptySlice()}
-            a.freeAttrHead = cur
-            cur = nxt
+            a.attrs[int(tail)].nextAttr = a.freeAttrHead
+            a.freeAttrHead = head
         }
         if (k == TAG_INPUT || k == TAG_TEXTAREA || k == TAG_SELECT || k == TAG_OPTION) && a.formValues.size() > 0 && a.formValues.has(&id) {
             let _rf = a.formValues.remove(&id)
@@ -2382,11 +2413,15 @@ fn (a: mut &DomArena) recycleNodeSlot(id: u32) {
             let _ri = a.imgSizes.remove(&id)
         }
         if k == TAG_SVG || (nd.flags & FLAG_SVG_NS) != u16(0) { a.svgMutGen = a.svgMutGen +% u32(1) }
+        if k == TAG_STYLE { a.styleOrderDirty = true; a.styleContentGen = a.styleContentGen +% u32(1) }
     } else if (k == KIND_TEXT || k == KIND_COMMENT || k == KIND_DOCTYPE) && nd.textOrAttr != NONE_TEXT {
         a.texts[int(nd.textOrAttr)] = emptySlice()
         append(mut &a.freeTexts, nd.textOrAttr)
     }
-    a.nodes[ii] = sentinelNode()
+    a.nodes[ii].tagOrKind = KIND_NONE
+    a.nodes[ii].parent = NONE_NODE
+    a.nodes[ii].firstChild = NONE_NODE
+    a.nodes[ii].textOrAttr = NONE_ATTR
     a.lastChild[ii] = NONE_NODE
     a.nodeExtFlags[ii] = byte(0)
     a.dirtyFlags[ii] = byte(0)
@@ -2421,8 +2456,8 @@ pub fn (a: mut &DomArena) rollbackUnexposedChildren(parentId: u32, topIds: &[u32
 /// subtree has been exposed to JS (or has listeners, expandos, shadow roots, custom elements, etc.).
 /// If the ONLY blocker is EXT_FLAG_JS_EXPOSED, queues `rootId` for sound JS-liveness reclamation.
 fn (a: mut &DomArena) tryRecycleDetachedSubtree(rootId: u32) {
-    if !a.isNodeSoftRecyclable(rootId) { return }
-    var sawExposed = (a.getExtFlags(rootId) & EXT_FLAG_JS_EXPOSED) != byte(0)
+    if !a.isNodeSoftRecyclableEx(rootId, true) { return }
+    var sawExposed = (a.getExtFlags(rootId) & EXT_FLAG_JS_EXPOSED) != byte(0) || a.nodes[int(rootId)].tagOrKind == TAG_STYLE
     // Fast path for leaf nodes (e.g. text nodes, <input>, <button>, empty elements)
     if a.nodes[int(rootId)].firstChild == NONE_NODE {
         if !sawExposed {
@@ -2442,11 +2477,11 @@ fn (a: mut &DomArena) tryRecycleDetachedSubtree(rootId: u32) {
         scanIdx += 1
         var ch = a.nodes[int(cur)].firstChild
         while ch != NONE_NODE {
-            if !a.isNodeSoftRecyclable(ch) {
+            if !a.isNodeSoftRecyclableEx(ch, true) {
                 while len(a.recycleScratch) > 0 { let _p = pop(mut &a.recycleScratch) }
                 return
             }
-            if (a.getExtFlags(ch) & EXT_FLAG_JS_EXPOSED) != byte(0) { sawExposed = true }
+            if (a.getExtFlags(ch) & EXT_FLAG_JS_EXPOSED) != byte(0) || a.nodes[int(ch)].tagOrKind == TAG_STYLE { sawExposed = true }
             append(mut &a.recycleScratch, ch)
             ch = a.nodes[int(ch)].nextSibling
         }
@@ -2485,15 +2520,19 @@ pub fn (a: mut &DomArena) reclaimDeadDetached(liveBits: &[byte]): int {
     for i in 0..nRoots {
         let rootId = a.detachedExposedRoots[i]
         if rootId == NONE_NODE || int(rootId) >= nNodes { continue }
-        if a.nodes[int(rootId)].parent != NONE_NODE || !a.isNodeSoftRecyclable(rootId) {
-            a.nodeExtFlags[int(rootId)] &= byte(255) ^ EXT_FLAG_DETACHED_PENDING
-            continue
-        }
         let rb = int(rootId) >> 3
         if rb < bitBytes && (liveBits[rb] & byte(1 << int(rootId & u32(7)))) != byte(0) {
+            if a.nodes[int(rootId)].parent != NONE_NODE {
+                a.nodeExtFlags[int(rootId)] &= byte(255) ^ EXT_FLAG_DETACHED_PENDING
+                continue
+            }
             a.detachedExposedRoots[kept] = rootId
             kept += 1
             keptEst += if a.nodes[int(rootId)].firstChild == NONE_NODE { 1 } else { 4 }
+            continue
+        }
+        if a.nodes[int(rootId)].parent != NONE_NODE || !a.isNodeSoftRecyclableEx(rootId, true) {
+            a.nodeExtFlags[int(rootId)] &= byte(255) ^ EXT_FLAG_DETACHED_PENDING
             continue
         }
         if a.nodes[int(rootId)].firstChild == NONE_NODE {
@@ -2512,13 +2551,13 @@ pub fn (a: mut &DomArena) reclaimDeadDetached(liveBits: &[byte]): int {
             scanIdx += 1
             var ch = a.nodes[int(cur)].firstChild
             while ch != NONE_NODE {
-                if !a.isNodeSoftRecyclable(ch) {
-                    blockedPerm = true
-                    break
-                }
                 let cb = int(ch) >> 3
                 if cb < bitBytes && (liveBits[cb] & byte(1 << int(ch & u32(7)))) != byte(0) {
                     blockedLive = true
+                    break
+                }
+                if !a.isNodeSoftRecyclableEx(ch, true) {
+                    blockedPerm = true
                     break
                 }
                 append(mut &a.recycleScratch, ch)
@@ -2642,6 +2681,7 @@ pub fn (a: mut &DomArena) clearChildrenRecycle(parentId: u32, preserveTemplateFr
     a.markDirtyLayout(parentId)
     a.markDirtyStyleSubtreeUp(parentId, false)
     a.recordDirtyChildParent(parentId)
+    if a.qsBloomBuilt { a.markDirtyQsUp(parentId) }
     return true
 }
 
@@ -2675,6 +2715,7 @@ pub fn (a: mut &DomArena) clearChildren(parentId: u32): bool {
     a.markDirtyLayout(parentId)
     a.markDirtyStyleSubtreeUp(parentId, false)
     a.recordDirtyChildParent(parentId)
+    if a.qsBloomBuilt { a.markDirtyQsUp(parentId) }
     return true
 }
 
@@ -2706,7 +2747,7 @@ pub fn (a: mut &DomArena) removeChild(parentId: u32, childId: u32): bool {
 /// Queues a detached root for sound JS-liveness reclamation (used by removeChild / remove
 /// where JS still holds a reference during the call, so immediate synchronous recycle is unsafe).
 pub fn (a: mut &DomArena) queueDetachedRoot(rootId: u32) {
-    if !a.isNodeSoftRecyclable(rootId) { return }
+    if !a.isNodeSoftRecyclableEx(rootId, true) { return }
     if (a.nodeExtFlags[int(rootId)] & EXT_FLAG_DETACHED_PENDING) != byte(0) { return }
     a.nodeExtFlags[int(rootId)] |= EXT_FLAG_DETACHED_PENDING
     append(mut &a.detachedExposedRoots, rootId)
@@ -2834,6 +2875,7 @@ pub fn (a: mut &DomArena) addAttrParsed(nodeId: u32, nameId: u16, val: StrSlice)
 /// Fast parser path: appends an attribute directly without scanning for duplicates.
 pub fn (a: mut &DomArena) addAttrFast(nodeId: u32, nameId: u16, val: StrSlice) {
     a.linkAttrRaw(nodeId, nameId, val)
+    if a.qsBloomBuilt { a.markDirtyQsSelf(nodeId) }
     if (a.nodes[int(nodeId)].flags & FLAG_DIRTY_BLOOM) == u16(0) {
         a.nodes[int(nodeId)].flags |= (FLAG_DIRTY_STYLE | FLAG_DIRTY_STYLE_DESC | FLAG_DIRTY_BLOOM)
         a.dirtyFlags[int(nodeId)] |= (DIRTY_STYLE_SELF | DIRTY_STYLE_SUBTREE)
@@ -2989,6 +3031,7 @@ pub fn (a: mut &DomArena) setAttrSvgGeomFast(nodeId: u32, nameId: u16, val: StrS
     }
     a.dirtyFlags[int(nodeId)] |= DIRTY_SVG_GEOM
     a.svgMutGen = a.svgMutGen +% u32(1)
+    if a.qsBloomBuilt { a.markDirtyQsSelf(nodeId) }
 }
 
 pub fn (a: mut &DomArena) removeAttrSvgGeomFast(nodeId: u32, nameId: u16): bool {
@@ -3007,6 +3050,7 @@ pub fn (a: mut &DomArena) removeAttrSvgGeomFast(nodeId: u32, nameId: u16): bool 
             a.freeAttrHead = cur
             a.dirtyFlags[int(nodeId)] |= DIRTY_SVG_GEOM
             a.svgMutGen = a.svgMutGen +% u32(1)
+            if a.qsBloomBuilt { a.markDirtyQsSelf(nodeId) }
             return true
         }
         prev = cur
@@ -3051,6 +3095,7 @@ pub fn (a: mut &DomArena) setAttrScoped(
     if val.bufId == u16(0) && val.len > u32(0) {
         a.nodes[int(nodeId)].flags |= FLAG_IS_MUTATED_STR
     }
+    if a.qsBloomBuilt { a.markDirtyQsSelf(nodeId) }
     if nameId == ATTR_ID && a.nodes[int(nodeId)].treeScopeId == u16(0) && val.len > u32(0) {
         let idS = a.sliceToStr(val)
         match a.idMap.get(&idS) {
@@ -3159,6 +3204,7 @@ pub fn (a: mut &DomArena) removeAttrScoped(
             }
             a.attrs[int(cur)] = DomAttr{nameId: ATTR_NONE, flags: u16(0), nextAttr: a.freeAttrHead, val: emptySlice()}
             a.freeAttrHead = cur
+            if a.qsBloomBuilt { a.markDirtyQsSelf(nodeId) }
             let nd = a.nodes[int(nodeId)]
             if nameId == ATTR_ID || nameId == ATTR_CLASS {
                 a.nodes[int(nodeId)].bloom64 = u64(0)
@@ -3863,6 +3909,146 @@ pub fn (a: mut &DomArena) propagateBloom(rootId: u32) {
         if cur == rootId { break }
     }
     if rootTk == KIND_DOCUMENT { a.bloomDirty = false }
+}
+
+// ---------------------------------------------------------------- Subtree-Summary QuerySelector Bloom
+
+const QS_ATTR_SEED: u64 = 0x9e3779b97f4a7c15
+
+pub fn qsTagBit(tag: u16): u64 {
+    if tag < TAG_FIRST { return u64(0) }
+    if tag < TAG_CUSTOM {
+        return u64(1) << int((tag - TAG_FIRST) & u16(63))
+    }
+    let h = u64(tag) *% BLOOM_MIX1
+    return bloomBits(h ^ (h >> 33))
+}
+
+pub fn qsAttrMask(nameId: u16): u64 {
+    if nameId == ATTR_NONE { return u64(0) }
+    var h = (QS_ATTR_SEED ^ u64(nameId)) *% BLOOM_FNV_PRIME
+    h ^= h >> 33
+    h = h *% BLOOM_MIX1
+    h ^= h >> 33
+    return bloomBits(h)
+}
+
+pub fn qsClassMaskBytes(bs: &[byte], off: int, n: int): u64 {
+    return bloomHashClassRange(bs, off, n)
+}
+
+pub fn qsClassMaskStr(s: &str): u64 {
+    let bs = strBytes(s)
+    return bloomHashClassRange(bs, 0, len(bs))
+}
+
+pub fn qsIdMaskStr(s: &str): u64 {
+    let bs = strBytes(s)
+    return bloomHashIdRange(bs, 0, len(bs))
+}
+
+fn (a: mut &DomArena) markDirtyQsUp(nid: u32) {
+    if !a.qsBloomBuilt || nid == NONE_NODE { return }
+    let limit = len(a.dirtyFlags)
+    var cur = nid
+    while cur != NONE_NODE && int(cur) < limit {
+        let df = a.dirtyFlags[int(cur)]
+        if (df & DIRTY_QS_BLOOM) != byte(0) { break }
+        a.dirtyFlags[int(cur)] = df | DIRTY_QS_BLOOM
+        cur = a.nodes[int(cur)].parent
+    }
+}
+
+fn (a: mut &DomArena) markDirtyQsSelf(nid: u32) {
+    if !a.qsBloomBuilt || nid == NONE_NODE || int(nid) >= len(a.dirtyFlags) { return }
+    a.dirtyFlags[int(nid)] |= DIRTY_QS_SELF
+    a.markDirtyQsUp(nid)
+}
+
+fn (a: &DomArena) computeNodeSelfQsBloom(nid: u32): u64 {
+    let nd = a.nodes[int(nid)]
+    if nd.tagOrKind < TAG_FIRST || nd.textOrAttr == NONE_ATTR { return u64(0) }
+    var mask = u64(0)
+    var cur = nd.textOrAttr
+    while cur != NONE_ATTR {
+        let aid = a.attrs[int(cur)].nameId
+        let sl = a.attrs[int(cur)].val
+        mask |= qsAttrMask(aid)
+        if aid == ATTR_CLASS && sl.len > u32(0) {
+            if sl.bufId == u16(0) || (sl.flags & SLICE_FLAG_DECODED) != u16(0) {
+                mask |= a.bloomHashClassSlice(sl)
+            } else {
+                let s = a.sliceToStr(sl)
+                let bs = strBytes(&s)
+                mask |= bloomHashClassBytes(bs, 0, len(bs))
+            }
+        } else if aid == ATTR_ID && sl.len > u32(0) {
+            if sl.bufId == u16(0) || (sl.flags & SLICE_FLAG_DECODED) != u16(0) {
+                mask |= a.bloomHashSliceToken(BLOOM_ID_SEED, sl, 0, int(sl.len))
+            } else {
+                let s = a.sliceToStr(sl)
+                mask |= qsIdMaskStr(&s)
+            }
+        }
+        cur = a.attrs[int(cur)].nextAttr
+    }
+    return mask
+}
+
+/// Lazily builds or incrementally refreshes subtree-summary Bloom filters under `rootId`.
+/// O(1) when clean; O(dirty subtree + depth) after localized mutations.
+pub fn (a: mut &DomArena) ensureQsBloom(rootId: u32) {
+    let nNodes = len(a.nodes)
+    if rootId == NONE_NODE || int(rootId) >= nNodes { return }
+    if !a.qsBloomBuilt && nNodes < 256 { return }
+    if len(a.qsSelfBloom) < nNodes {
+        while len(a.qsSelfBloom) < nNodes {
+            append(mut &a.qsSelfBloom, u64(0))
+            append(mut &a.qsSubBloom, u64(0))
+            append(mut &a.qsSubTagBloom, u64(0))
+        }
+    }
+    if a.qsBloomBuilt && (a.dirtyFlags[int(rootId)] & DIRTY_QS_BLOOM) == byte(0) { return }
+
+    while len(a.qsScratchStack) > 0 { let _p = pop(mut &a.qsScratchStack) }
+    while len(a.qsScratchOrder) > 0 { let _p = pop(mut &a.qsScratchOrder) }
+    append(mut &a.qsScratchStack, rootId)
+    while len(a.qsScratchStack) > 0 {
+        let cur = pop(mut &a.qsScratchStack)
+        append(mut &a.qsScratchOrder, cur)
+        var ch = a.nodes[int(cur)].firstChild
+        while ch != NONE_NODE {
+            if (a.dirtyFlags[int(ch)] & DIRTY_QS_BLOOM) != byte(0) {
+                append(mut &a.qsScratchStack, ch)
+            }
+            ch = a.nodes[int(ch)].nextSibling
+        }
+    }
+    var oi = len(a.qsScratchOrder) - 1
+    while oi >= 0 {
+        let nid = a.qsScratchOrder[oi]
+        oi -= 1
+        let ii = int(nid)
+        let df = a.dirtyFlags[ii]
+        var sb = u64(0)
+        if (df & DIRTY_QS_SELF) != byte(0) {
+            sb = a.computeNodeSelfQsBloom(nid)
+            a.qsSelfBloom[ii] = sb
+        } else {
+            sb = a.qsSelfBloom[ii]
+        }
+        var tb = qsTagBit(a.nodes[ii].tagOrKind)
+        var ch = a.nodes[ii].firstChild
+        while ch != NONE_NODE {
+            sb |= a.qsSubBloom[int(ch)]
+            tb |= a.qsSubTagBloom[int(ch)]
+            ch = a.nodes[int(ch)].nextSibling
+        }
+        a.qsSubBloom[ii] = sb
+        a.qsSubTagBloom[ii] = tb
+        a.dirtyFlags[ii] = df & (byte(255) ^ (DIRTY_QS_BLOOM | DIRTY_QS_SELF))
+    }
+    a.qsBloomBuilt = true
 }
 
 // ---------------------------------------------------------------- Single-Source Form Control State

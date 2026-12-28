@@ -599,7 +599,10 @@ type WebEnv = record {
     liveHtmlColls: []LiveHtmlColl
     domReclaimBits: []byte
     lastDomReclaimGcEpoch: i32
+    lastDomReclaimMajorGc: int
     domReclaimNextEst: int
+    cachedLocUrl: str
+    cachedLocParts: []UrlState
     styleSheets: FastMap[u32, u32]
     constructedSheetCss: FastMap[u32, str]
     constructedSheetSlot: FastMap[u32, int]
@@ -771,15 +774,39 @@ fn refreshLiveHtmlColl(env: mut &WebEnv, cid: int) {
         let tb = strBytes(&env.liveHtmlColls[cid].target)
         fastTagId = dom.lookupStaticTag(tb, 0, len(tb))
     }
+    var useQsBloom = false
+    var wantClsMask = u64(0)
+    var wantTagMask = u64(0)
+    if !wantAll && (isCls || fastTagId >= dom.TAG_FIRST) {
+        env.arena.ensureQsBloom(rootId)
+        useQsBloom = env.arena.qsBloomBuilt && len(env.arena.qsSubBloom) >= len(env.arena.nodes) &&
+                     (env.arena.dirtyFlags[int(rootId)] & dom.DIRTY_QS_BLOOM) == byte(0)
+        if useQsBloom {
+            if isCls { wantClsMask = dom.qsClassMaskStr(&env.liveHtmlColls[cid].target) }
+            else { wantTagMask = dom.qsTagBit(fastTagId) }
+        }
+    }
     let hasFrags = env.fragNodes.size() > 0
     let scope = env.arena.nodes[int(rootId)].treeScopeId
     var cur = env.arena.nodes[int(rootId)].firstChild
     while cur != dom.NONE_NODE {
+        if useQsBloom {
+            if (isCls && (env.arena.qsSubBloom[int(cur)] & wantClsMask) != wantClsMask) ||
+               (!isCls && (env.arena.qsSubTagBloom[int(cur)] & wantTagMask) != wantTagMask) {
+                while cur != rootId {
+                    let ns = env.arena.nodes[int(cur)].nextSibling
+                    if ns != dom.NONE_NODE { cur = ns; break }
+                    cur = env.arena.nodes[int(cur)].parent
+                }
+                if cur == rootId { break }
+                continue
+            }
+        }
         let ck = env.arena.nodes[int(cur)].tagOrKind
         if ck >= dom.TAG_FIRST && env.arena.nodes[int(cur)].treeScopeId == scope &&
            (!hasFrags || !env.fragNodes.has(&cur)) {
             let matched = if wantAll { true }
-                          else if isCls { env.arena.hasClass(cur, &env.liveHtmlColls[cid].target) }
+                          else if isCls { (!useQsBloom || (env.arena.qsSelfBloom[int(cur)] & wantClsMask) == wantClsMask) && env.arena.hasClass(cur, &env.liveHtmlColls[cid].target) }
                           else if fastTagId >= dom.TAG_FIRST && ck < dom.TAG_CUSTOM { ck == fastTagId }
                           else { strings.toLowerAscii(&env.arena.tagName(ck)) == env.liveHtmlColls[cid].target }
             if matched { append(mut &env.liveHtmlColls[cid].cachedIds, cur) }
@@ -843,8 +870,8 @@ fn markJsValDomBitEnv(bits: mut &[]byte, maxNid: u32, v: js_bridge.JsVal) {
 fn maybeReclaimDeadDomNodes(vm: &js_bridge.Vm, env: mut &WebEnv) {
     let curEst = env.arena.detachedExposedEst
     if curEst < 4096 { return }
-    let gcChanged = vm.h.gcEpoch != env.lastDomReclaimGcEpoch
-    if !gcChanged && curEst < env.domReclaimNextEst { return }
+    let majorChanged = vm.h.majorGcRuns != env.lastDomReclaimMajorGc
+    if !majorChanged && curEst < env.domReclaimNextEst { return }
     let maxNid = u32(len(env.arena.nodes))
     let needBytes = (int(maxNid) + 7) >> 3
     if len(env.domReclaimBits) < needBytes {
@@ -861,6 +888,9 @@ fn maybeReclaimDeadDomNodes(vm: &js_bridge.Vm, env: mut &WebEnv) {
     markDomBitEnv(mut &env.domReclaimBits, maxNid, env.focusedNodeId)
     markDomBitEnv(mut &env.domReclaimBits, maxNid, env.currentScriptNodeId)
     markDomBitEnv(mut &env.domReclaimBits, maxNid, env.pendingCtorNodeId)
+    for i in 0..env.styleSheets.size() {
+        markDomBitEnv(mut &env.domReclaimBits, maxNid, env.styleSheets.keyAt(i))
+    }
     for i in 0..len(env.liveHtmlColls) {
         markDomBitEnv(mut &env.domReclaimBits, maxNid, env.liveHtmlColls[i].rootId)
         // Clear any stale cachedIds so detached nodes aren't lingering in stale cache slices
@@ -898,9 +928,10 @@ fn maybeReclaimDeadDomNodes(vm: &js_bridge.Vm, env: mut &WebEnv) {
     // 3. Reclaim provably dead detached DOM subtrees & compact large mutPool if no MutationObservers
     let rec = env.arena.reclaimDeadDetached(&env.domReclaimBits)
     env.lastDomReclaimGcEpoch = vm.h.gcEpoch
+    env.lastDomReclaimMajorGc = vm.h.majorGcRuns
     var step = vm.h.immixHighBlock * 32
-    if step < 4096 { step = 4096 } else if step > 32768 { step = 32768 }
-    if rec * 4 < curEst { step = step * 2 }
+    if step < 8192 { step = 8192 } else if step > 32768 { step = 32768 }
+    if rec * 4 < curEst { step = min(32768, step * 2) }
     env.domReclaimNextEst = env.arena.detachedExposedEst + step
     if len(env.events.mutObservers) == 0 {
         env.arena.compactMutPoolIfLarge()
@@ -1233,11 +1264,14 @@ fn parseHtmlFragmentInto(
     allowDsd: bool, pendingUpgrades: mut &[]u32, copyBodyShadow: bool
 ) {
     if len(htmlStr) == 0 { return }
-    let res = html5.parseHtmlFragmentInto(mut &env.arena, targetParent, refNode, htmlStr, allowDsd, copyBodyShadow)
-    for i in 0..len(res.insertedTop) {
-        recordChildListMut(env, targetParent, res.insertedTop[i], dom.NONE_NODE)
+    let trackCe = len(env.ce) > 0
+    let res = html5.parseHtmlFragmentIntoFast(mut &env.arena, targetParent, refNode, htmlStr, allowDsd, copyBodyShadow, trackCe)
+    if len(env.events.mutObservers) > 0 || env.arena.shadowRootCount() > 0 {
+        for i in 0..len(res.insertedTop) {
+            recordChildListMut(env, targetParent, res.insertedTop[i], dom.NONE_NODE)
+        }
     }
-    collectUpgradesFromList(env, &res.createdElements, pendingUpgrades)
+    if trackCe { collectUpgradesFromList(env, &res.createdElements, pendingUpgrades) }
     env.stylesDirty = true
 }
 
@@ -4584,6 +4618,20 @@ fn domNodeMethodCallInner(vm: mut &js_bridge.Vm, env: mut &WebEnv, nodeId: u32, 
             }
             if dp == DP_M_QS || dp == DP_M_QSA {
                 let sel = js_bridge.valToStr(vm, argAt(args, 0))
+                env.arena.ensureQsBloom(nodeId)
+                if dp == DP_M_QS {
+                    var dummyOut: []u32 = []
+                    let fastHit = cascade.tryQuerySelectorSimpleFast(&env.arena, nodeId, &sel, true, mut &dummyOut)
+                    if fastHit >= 0 {
+                        return Ok(if fastHit > 0 { exposeDomNode(mut &env.arena, u32(fastHit)) } else { js_bridge.JS_NULL })
+                    }
+                } else {
+                    var fastHits: []u32 = []
+                    let fastHit = cascade.tryQuerySelectorSimpleFast(&env.arena, nodeId, &sel, false, mut &fastHits)
+                    if fastHit >= 0 {
+                        return Ok(js_bridge.valObj(buildNodeListObj(vm, env, &fastHits)))
+                    }
+                }
                 let sels = cascade.parseSelectorListStrictCached(&sel)
                 if len(sels) == 0 {
                     let mn = if dp == DP_M_QS { "querySelector" } else { "querySelectorAll" }
@@ -6233,24 +6281,30 @@ fn storageMethodCall(vm: mut &js_bridge.Vm, env: mut &WebEnv, isSession: bool, m
     return js_bridge.JS_UNDEF
 }
 
-fn locationPropGet(vm: mut &js_bridge.Vm, env: &WebEnv, pname: &str): js_bridge.JsVal {
-    match parseUrlParts(&env.currentUrl, "") {
-        Ok(u) {
-            if pname == "href" { return js_bridge.newStr(vm, &u.raw) }
-            if pname == "origin" { return js_bridge.newStr(vm, &u.origin) }
-            if pname == "protocol" { return js_bridge.newStr(vm, &u.protocol) }
-            if pname == "host" { return js_bridge.newStr(vm, &u.host) }
-            if pname == "hostname" { return js_bridge.newStr(vm, &u.hostname) }
-            if pname == "port" { return js_bridge.newStr(vm, &u.port) }
-            if pname == "pathname" { return js_bridge.newStr(vm, &u.pathname) }
-            if pname == "search" { return js_bridge.newStr(vm, &u.search) }
-            if pname == "hash" { return js_bridge.newStr(vm, &u.hash) }
-        }
-        Err(_) {
-            if pname == "href" { return js_bridge.newStr(vm, &env.currentUrl) }
-            if pname == "origin" { return js_bridge.newStr(vm, &env.origin) }
+fn locationPropGet(vm: mut &js_bridge.Vm, env: mut &WebEnv, pname: &str): js_bridge.JsVal {
+    if len(env.cachedLocParts) == 0 || env.cachedLocUrl != env.currentUrl {
+        env.cachedLocUrl = env.currentUrl.clone()
+        while len(env.cachedLocParts) > 0 { let _p = pop(mut &env.cachedLocParts) }
+        match parseUrlParts(&env.currentUrl, "") {
+            Ok(u) { append(mut &env.cachedLocParts, u) }
+            Err(_) {}
         }
     }
+    if len(env.cachedLocParts) > 0 {
+        let u = &env.cachedLocParts[0]
+        if pname == "href" { return js_bridge.newStr(vm, &u.raw) }
+        if pname == "origin" { return js_bridge.newStr(vm, &u.origin) }
+        if pname == "protocol" { return js_bridge.newStr(vm, &u.protocol) }
+        if pname == "host" { return js_bridge.newStr(vm, &u.host) }
+        if pname == "hostname" { return js_bridge.newStr(vm, &u.hostname) }
+        if pname == "port" { return js_bridge.newStr(vm, &u.port) }
+        if pname == "pathname" { return js_bridge.newStr(vm, &u.pathname) }
+        if pname == "search" { return js_bridge.newStr(vm, &u.search) }
+        if pname == "hash" { return js_bridge.newStr(vm, &u.hash) }
+        return js_bridge.JS_UNDEF
+    }
+    if pname == "href" { return js_bridge.newStr(vm, &env.currentUrl) }
+    if pname == "origin" { return js_bridge.newStr(vm, &env.origin) }
     return js_bridge.JS_UNDEF
 }
 
@@ -10961,7 +11015,10 @@ fn newWebRuntimeCore(net: net_client.NetClient, pageUrl: &str): WebRuntime {
         liveHtmlColls: [],
         domReclaimBits: [],
         lastDomReclaimGcEpoch: i32(-1),
+        lastDomReclaimMajorGc: -1,
         domReclaimNextEst: 4096,
+        cachedLocUrl: "",
+        cachedLocParts: [],
         styleSheets: newFastMap[u32, u32](),
         constructedSheetCss: newFastMap[u32, str](),
         constructedSheetSlot: newFastMap[u32, int](),
