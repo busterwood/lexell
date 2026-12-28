@@ -63,12 +63,249 @@ fn handleWitnessClient(arg: IngressConnArg): int {
     return 0
 }
 
+// ---- one reply of a service, passed to the client
+
+const HEAD_MS: int = 1500              // the longest wait for more of a reply's head
+const STALL_MS: int = 10000            // and for more of its body, or for the other side to take it
+const HEAD_MAX: int = 32768
+
+// How the body of a reply ends.
+const BODY_NONE: int = 0               // there is none
+const BODY_LENGTH: int = 1
+const BODY_CHUNKED: int = 2
+const BODY_CLOSE: int = 3              // when the service closes
+
+type ReplyHead = record {
+    status: int
+    body: int
+    length: int
+    keep: bool                          // the service leaves the connection open
+}
+
+type Relayed = record {
+    sent: bool                          // some of the reply went to the client
+    reusable: bool                      // one whole reply was read and nothing after it
+    error: str
+}
+
+// Where a chunked body is: it has to be followed to know where the reply ends.
+const CH_SIZE: int = 0
+const CH_SIZE_LF: int = 1
+const CH_DATA: int = 2
+const CH_DATA_CR: int = 3
+const CH_DATA_LF: int = 4
+const CH_TRAILER: int = 5
+const CH_TRAILER_LF: int = 6
+const CH_DONE: int = 7
+const CH_BAD: int = 8
+
+type Chunks = record {
+    state: int
+    left: int
+    digits: int
+    line: int
+    ext: bool
+}
+
+fn hexDigit(b: byte): int {
+    if b >= byte('0') && b <= byte('9') { return int(b) - int(byte('0')) }
+    if b >= byte('a') && b <= byte('f') { return int(b) - int(byte('a')) + 10 }
+    if b >= byte('A') && b <= byte('F') { return int(b) - int(byte('A')) + 10 }
+    return -1
+}
+
+// How many bytes of data belong to the body; the state is CH_DONE once it has ended.
+fn (k: mut &Chunks) take(data: &[byte]): int {
+    var i = 0
+    while i < len(data) && k.state != CH_DONE && k.state != CH_BAD {
+        if k.state == CH_DATA {
+            let n = if k.left < len(data) - i { k.left } else { len(data) - i }
+            i += n
+            k.left -= n
+            if k.left == 0 { k.state = CH_DATA_CR }
+            continue
+        }
+        let b = data[i]
+        i += 1
+        if k.state == CH_SIZE {
+            let d = hexDigit(b)
+            if b == byte('\r') {
+                k.state = if k.digits == 0 { CH_BAD } else { CH_SIZE_LF }
+            } else if b == byte('\n') {
+                k.state = CH_BAD
+            } else if !k.ext && d >= 0 {
+                k.left = k.left * 16 + d
+                k.digits += 1
+                if k.digits > 12 { k.state = CH_BAD }
+            } else if k.digits > 0 && (k.ext || b == byte(';')) {
+                k.ext = true
+            } else {
+                k.state = CH_BAD
+            }
+        } else if k.state == CH_SIZE_LF {
+            k.state = if b != byte('\n') { CH_BAD } else if k.left == 0 { CH_TRAILER } else { CH_DATA }
+        } else if k.state == CH_DATA_CR {
+            k.state = if b == byte('\r') { CH_DATA_LF } else { CH_BAD }
+        } else if k.state == CH_DATA_LF {
+            k.state = if b == byte('\n') { CH_SIZE } else { CH_BAD }
+            k.digits = 0
+            k.ext = false
+        } else if k.state == CH_TRAILER {
+            if b == byte('\r') { k.state = CH_TRAILER_LF }
+            else if b == byte('\n') { k.state = CH_BAD }
+            else { k.line += 1 }
+        } else {
+            k.state = if b != byte('\n') { CH_BAD } else if k.line == 0 { CH_DONE } else { CH_TRAILER }
+            k.line = 0
+        }
+    }
+    return i
+}
+
+fn digitsOnly(s: &str): bool {
+    if len(s) == 0 || len(s) > 15 { return false }
+    for i in 0..len(s) { if s[i] < byte('0') || s[i] > byte('9') { return false } }
+    return true
+}
+
+// None: not a head that says for sure where the reply ends and can be passed on.
+fn parseReplyHead(head: &str, method: &str): Option[ReplyHead] {
+    var out = ReplyHead{status: 0, body: BODY_CLOSE, length: -1, keep: false}
+    var first = true
+    var encoding = ""
+    var closing = false
+    for line in io.splitLines(head) {
+        if first {
+            first = false
+            if len(&line) < 12 || !strings.startsWith(&line, "HTTP/1.") || !digitsOnly(&line[9..12].toStr()) { return None }
+            out.keep = line[7] == byte('1')
+            out.status = strings.parseIntOpt(&line[9..12].toStr()).unwrapOr(0)
+            continue
+        }
+        let colon = strings.indexOf(&line, ":", 0)
+        if colon <= 0 { continue }
+        let name = conf.asciiLower(&line[0..colon].toStr())
+        let value = strings.trim(&line[(colon + 1)..len(&line)].toStr())
+        if name == "content-length" {
+            if !digitsOnly(&value) { return None }
+            let n = strings.parseIntOpt(&value).unwrapOr(-1)
+            if n < 0 || (out.length >= 0 && out.length != n) { return None }
+            out.length = n
+        } else if name == "transfer-encoding" {
+            encoding += conf.asciiLower(&value) + ","
+        } else if name == "connection" {
+            if strings.indexOf(&conf.asciiLower(&value), "close", 0) >= 0 { closing = true }
+        }
+    }
+    if out.status < 100 || (len(encoding) > 0 && out.length >= 0) { return None }
+    if closing { out.keep = false }
+    out.body = if method == "HEAD" || out.status == 204 || out.status == 304 { BODY_NONE }
+        else if encoding == "chunked," { BODY_CHUNKED }
+        else if len(encoding) == 0 && out.length >= 0 { BODY_LENGTH }
+        else { BODY_CLOSE }
+    return Some(out)
+}
+
+fn headEnd(b: &[byte]): int {
+    var i = 3
+    while i < len(b) {
+        if b[i] == byte('\n') && b[i - 1] == byte('\r') && b[i - 2] == byte('\n') && b[i - 3] == byte('\r') { return i + 1 }
+        i += 1
+    }
+    return -1
+}
+
+// Reads one reply from vc and writes it to the client as it comes.
+fn relayReply(c: &net.Conn, vc: &net.Conn, method: &str): Relayed {
+    var buf: []byte = []
+    var chunk = array(16384, byte(0))
+    var end = -1
+    var head = ReplyHead{status: 0, body: BODY_CLOSE, length: -1, keep: false}
+    while true {
+        end = headEnd(&buf)
+        if end >= 0 {
+            match parseReplyHead(&strFromBytes(&buf[0..end]), method) {
+                Some(h) { head = h }
+                None { return Relayed{sent: false, reusable: false, error: "bad backend response"} }
+            }
+            if head.status >= 200 { break }
+            if head.status == 101 { return Relayed{sent: false, reusable: false, error: "bad backend response"} }
+            // An interim reply: the one that counts follows.
+            var rest: []byte = []
+            for i in end..len(buf) { append(mut &rest, buf[i]) }
+            buf = rest
+            continue
+        }
+        if len(buf) >= HEAD_MAX { return Relayed{sent: false, reusable: false, error: "backend response head too long"} }
+        let rr = vc.readFor(mut &chunk, HEAD_MS)
+        if rr.isErr() { return Relayed{sent: false, reusable: false, error: "no backend response"} }
+        let n = rr.unwrap()
+        if n == 0 { return Relayed{sent: false, reusable: false, error: "empty backend response"} }
+        for i in 0..n { append(mut &buf, chunk[i]) }
+    }
+    if c.writeStalled(&buf[0..end], STALL_MS).isErr() { return Relayed{sent: true, reusable: false, error: ""} }
+
+    var scan = Chunks{state: CH_SIZE, left: 0, digits: 0, line: 0, ext: false}
+    var left = if head.body == BODY_LENGTH { head.length } else { 0 }
+    var extra = false                       // bytes after the reply
+    var done = head.body == BODY_NONE || (head.body == BODY_LENGTH && left == 0)
+    var n = len(buf) - end
+    var first = true
+    while true {
+        if !first {
+            if done { break }
+            let rr = vc.readFor(mut &chunk, STALL_MS)
+            if rr.isErr() { break }
+            n = rr.unwrap()
+            if n == 0 { break }
+        }
+        var data: []byte = []
+        if first { for i in end..len(buf) { append(mut &data, buf[i]) } }
+        else { for i in 0..n { append(mut &data, chunk[i]) } }
+        first = false
+        var use = len(data)
+        if done {
+            use = 0
+        } else if head.body == BODY_LENGTH {
+            if use > left { use = left }
+            left -= use
+            done = left == 0
+        } else if head.body == BODY_CHUNKED {
+            use = scan.take(&data)
+            done = scan.state == CH_DONE
+        }
+        if use < len(data) { extra = true }
+        if use > 0 && c.writeStalled(&data[0..use], STALL_MS).isErr() { return Relayed{sent: true, reusable: false, error: ""} }
+        if scan.state == CH_BAD { break }
+    }
+    // HEAD, 204 and 304 have no body, but a service that sends one all the same may do so
+    // later: its connection is not used again.
+    let whole = done && !extra && head.body != BODY_NONE
+    return Relayed{sent: true, reusable: whole && head.keep, error: ""}
+}
+
+// A method or path that can go into a request line as it is.
+fn plainToken(s: &str): bool {
+    for i in 0..len(s) { if s[i] <= byte(' ') || s[i] == byte(127) { return false } }
+    return len(s) > 0
+}
+
+// May be sent a second time.
+fn repeatable(method: &str): bool {
+    return method == "GET" || method == "HEAD" || method == "OPTIONS" || method == "PUT" || method == "DELETE" || method == "TRACE"
+}
+
 fn handleIngressClient(arg: IngressConnArg): int {
     let IngressConnArg{c: c, gossip: gossipSt, rt: rtSt, nodeIps: nodeIps} = move(arg)
     var method = ""
     var fullPath = ""
     var bodyStr = ""
     if !conf.readHttpRequest(&c, mut &method, mut &fullPath, mut &bodyStr) { return 0 }
+    // Both go into the request that the service gets: a line break in one would add to it.
+    if !plainToken(&method) || !plainToken(&fullPath) {
+        conf.httpReply(&c, "400 Bad Request", "{\"error\":\"bad request\"}\n")
+        return 0
+    }
 
     if !strings.startsWith(&fullPath, "/ingress/") {
         conf.httpReply(&c, "404 Not Found", "{\"error\":\"unknown ingress path\"}\n")
@@ -179,8 +416,10 @@ fn handleIngressClient(arg: IngressConnArg): int {
     let fwdReq = method + " " + subPath + " HTTP/1.1\r\nHost: " + vipAddr +
                  "\r\nContent-Length: " + len(bodyStr).toStr() +
                  "\r\nConnection: keep-alive\r\n\r\n" + bodyStr
-    var sentOk = false
-    var finalResp = ""
+    // A connection is kept for the next request only after one that a service cannot have
+    // left half read: no body, and short.
+    let mayPool = len(bodyStr) == 0 && len(fwdReq) <= 4096
+    let reqBytes = strToBytes(&fwdReq)
     var lastErr = ""
     for attempt in 0..2 {
         var vcList: []net.Conn = []
@@ -188,8 +427,11 @@ fn handleIngressClient(arg: IngressConnArg): int {
             conf.emitGarp("")
         }
         if attempt == 0 && len(reused) > 0 {
-            append(mut &vcList, pop(mut &reused))
-        } else {
+            let old = pop(mut &reused)
+            // Closed meanwhile, or with bytes that no request asked for: not used.
+            if old.quiet() { append(mut &vcList, old) }
+        }
+        if len(vcList) == 0 {
             match net.connectFor(&vipAddr, conf.DIAL_MS) {
                 Ok(nc) {
                     let _nd = nc.setNoDelay(true)
@@ -199,53 +441,26 @@ fn handleIngressClient(arg: IngressConnArg): int {
             }
         }
         let vc = pop(mut &vcList)
-        if vc.writeStr(&fwdReq).isErr() {
+        if vc.writeStalled(&reqBytes, STALL_MS).isErr() {
             lastErr = "write failed"
+            if !repeatable(&method) { break }
             continue
         }
-        var rbuf = array(4096, byte(0))
-        var rtot = 0
-        var rhEnd = -1
-        var rclen = -1
-        while rtot < len(rbuf) {
-            let rr = vc.readFor(mut &rbuf[rtot..len(rbuf)], 1500)
-            if rr.isErr() { break }
-            let rn = rr.unwrap()
-            if rn == 0 { break }
-            rtot += rn
-            if rhEnd < 0 {
-                let rcur = strFromBytes(&rbuf[0..rtot])
-                let rpos = strings.indexOf(&rcur, "\r\n\r\n", 0)
-                if rpos >= 0 {
-                    rhEnd = rpos + 4
-                    let rhStr = strFromBytes(&rbuf[0..rhEnd])
-                    for rhl in io.splitLines(&rhStr) {
-                        let rlow = conf.asciiLower(&rhl)
-                        if strings.startsWith(&rlow, "content-length:") {
-                            rclen = strings.parseIntOpt(&strings.trim(&rhl[15..len(rhl)])).unwrapOr(-1)
-                        }
-                    }
-                }
+        let got = relayReply(&c, &vc, &method)
+        if got.sent {
+            if got.reusable && mayPool && vc.quiet() {
+                var backConn: []net.Conn = [vc]
+                rtSt.with(fn(r: mut &rt.RuntimeState) {
+                    append(mut &r.vipPool, rt.CachedVipConn{vipAddr: vipAddr.clone(), gen: vipGen, conn: pop(mut &backConn)})
+                })
             }
-            if rhEnd >= 0 && rclen >= 0 && (rtot - rhEnd) >= rclen { break }
+            return 0
         }
-        if rhEnd >= 0 {
-            finalResp = strFromBytes(&rbuf[0..rtot])
-            sentOk = true
-            var backConn: []net.Conn = [vc]
-            rtSt.with(fn(r: mut &rt.RuntimeState) {
-                append(mut &r.vipPool, rt.CachedVipConn{vipAddr: vipAddr.clone(), gen: vipGen, conn: pop(mut &backConn)})
-            })
-            break
-        } else {
-            lastErr = "empty backend response"
-        }
+        lastErr = got.error.clone()
+        // The service may have acted on the request.
+        if !repeatable(&method) { break }
     }
-    if sentOk && len(finalResp) > 0 {
-        let _w = c.writeStr(&finalResp)
-    } else {
-        conf.httpReply(&c, "502 Bad Gateway", &("{\"error\":\"" + lastErr + "\"}\n"))
-    }
+    conf.httpReply(&c, "502 Bad Gateway", &("{\"error\":\"" + conf.jsonEscape(&lastErr) + "\"}\n"))
     return 0
 }
 

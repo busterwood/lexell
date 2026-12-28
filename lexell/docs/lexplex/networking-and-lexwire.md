@@ -202,7 +202,7 @@ allowed_ingress_ports: [8443, 8080]
 ```
 
 **A plain TCP port on every node** (`ingress_port`). Use this for anything with TLS or another
-protocol, or with large replies.
+protocol, or that needs its headers.
 
 ```yaml
   - service: web
@@ -216,7 +216,7 @@ protocol, or with large replies.
 One service per port, at most 1024 relayed connections per node, and not the ports from
 `raft_port` to `raft_port`+9, nor 5140. The service sees the node's address, not the client's.
 
-**The HTTP ingress** (`expose_ingress`), for small requests and replies:
+**The HTTP ingress** (`expose_ingress`), for plain HTTP requests:
 
 ```yaml
   - service: api
@@ -229,14 +229,19 @@ One service per port, at most 1024 relayed connections per node, and not the por
 curl http://<node>:9443/ingress/payments/api/health
 ```
 
-The port is `http_port`+1 (9443 by default). It is a very simple proxy:
+The port is `http_port`+1 (9443 by default). It is a simple proxy:
 
 - It forwards the method, the path and the body. **The client's headers are dropped**, cookies
-  and `Authorization` included.
-- **A reply must fit 4096 bytes, headers included.** A longer one is cut off there without an
-  error, and what is left over stays on the connection that the next request uses. Do not use the
-  HTTP ingress for a service that can answer with more.
-- Send `Content-Length`; without it the proxy waits for 1.5 s of silence before it answers.
+  and `Authorization` included. A request body needs `Content-Length` (at most 2 MiB); a chunked
+  request body is not read.
+- One request for each client connection.
+- The reply is passed on as it arrives, whatever its length. It should say where it ends, with
+  `Content-Length` or chunked encoding; otherwise the service has to close the connection.
+- A service has 1.5 s to start answering (502 otherwise), and may not pause for more than 10 s
+  within a reply.
+- A request is sent a second time only if its method is safe to repeat (`GET`, `HEAD`, `PUT`,
+  `DELETE`, `OPTIONS`, `TRACE`) and nothing of a reply has reached the client. A `POST` or `PATCH`
+  that gets no reply is answered 502.
 - No TLS.
 
 **`ingress_from`** limits who may use either door, by zone terms. On `ingress_port` the kernel

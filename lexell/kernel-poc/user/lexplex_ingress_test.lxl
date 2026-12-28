@@ -1,0 +1,262 @@
+// lexplex_ingress_test.lxl -- the HTTP ingress against a made-up service on 127.0.0.1: each
+// caller gets its own reply, whole, whatever came before it on a connection that is reused.
+import "strings"
+import "task"
+import "net"
+import "io"
+import "./lexplex_ingress" as ingress
+import "./lexplex_runtime" as rt
+import "./lexplex_conf" as conf
+import "./lexplex_gossip" as gossip
+import "./lexplex_zones" as nz
+import "./lexnet_zones" as zones
+import "./lexplex_mesh" as meshnet
+
+const SERVICE_PORT: int = 47611
+const INGRESS_PORT: int = 47612
+const MID: int = 5000
+const BIG: int = 100000
+
+fn check(ok: bool, what: &str) { if !ok { panic("FAIL " + what) } }
+
+type Seen = record {
+    conns: int
+    posts: int                  // POSTs to /drop
+}
+
+fn fill(ch: str, n: int): str {
+    var s = ""
+    var block = ""
+    for _ in 0..1000 { block += ch }
+    while len(s) < n { s += block }
+    return s[0..n].toStr()
+}
+
+fn reply(body: &str): str {
+    return "HTTP/1.1 200 OK\r\nContent-Length: " + len(body).toStr() + "\r\n\r\n" + body
+}
+
+fn hex(n: int): str {
+    let digits = "0123456789abcdef"
+    var v = n
+    var s = ""
+    while v > 0 || len(s) == 0 {
+        s = digits[(v & 15)..((v & 15) + 1)].toStr() + s
+        v = v >> 4
+    }
+    return s
+}
+
+type ServeArg = record {
+    c: net.Conn
+    id: int
+    seen: task.Shared[Seen]
+    stop: task.Shared[conf.StopBox]
+}
+
+// One connection of the service: keep-alive, one request after the other.
+fn serve(a: ServeArg): int {
+    let ServeArg{c: c, id: id, seen: seen, stop: stop} = move(a)
+    var chunk = array(4096, byte(0))
+    var got = ""
+    while !conf.isStopping(&stop) {
+        let end = strings.indexOf(&got, "\r\n\r\n", 0)
+        if end < 0 {
+            match c.readFor(mut &chunk, 100) {
+                Ok(n) { if n == 0 { return 0 }; got += strFromBytes(&chunk[0..n]) }
+                Err(e) { if e.errno != 110 { return 0 } }
+            }
+            continue
+        }
+        let head = got[0..end].toStr()
+        let lineEnd = strings.indexOf(&head, "\r\n", 0)
+        let line = if lineEnd < 0 { head.clone() } else { head[0..lineEnd].toStr() }
+        var bodyLen = 0
+        for h in io.splitLines(&head) {
+            if strings.startsWith(&h, "Content-Length: ") { bodyLen = strings.parseIntOpt(&strings.trim(&h[16..len(&h)].toStr())).unwrapOr(0) }
+        }
+        if len(got) < end + 4 + bodyLen {
+            match c.readFor(mut &chunk, 100) {
+                Ok(n) { if n == 0 { return 0 }; got += strFromBytes(&chunk[0..n]) }
+                Err(e) { if e.errno != 110 { return 0 } }
+            }
+            continue
+        }
+        got = got[(end + 4 + bodyLen)..len(got)].toStr()
+        var out = ""
+        var closeAfter = false
+        if strings.startsWith(&line, "GET /mid/") {
+            out = reply(&fill(line[9..10].toStr(), MID))
+        } else if strings.startsWith(&line, "GET /big/") {
+            out = reply(&fill(line[9..10].toStr(), BIG))
+        } else if strings.startsWith(&line, "GET /who ") || strings.startsWith(&line, "POST /who ") {
+            out = reply(&("conn=" + id.toStr()))
+        } else if strings.startsWith(&line, "GET /chunked ") {
+            out = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+            for i in 0..5 {
+                let part = fill("abcde"[i..(i + 1)].toStr(), 3000 + i)
+                out += hex(len(&part)) + "\r\n" + part + "\r\n"
+            }
+            out += "0\r\nX-Sum: 1\r\n\r\n"
+        } else if strings.startsWith(&line, "GET /close ") {
+            out = "HTTP/1.1 200 OK\r\n\r\n" + fill("z", BIG)
+            closeAfter = true
+        } else if strings.startsWith(&line, "GET /extra ") {
+            out = reply(&"mine") + reply(&"STALE")
+        } else if strings.startsWith(&line, "HEAD /head ") {
+            out = "HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n"
+        } else if strings.startsWith(&line, "GET /204 ") {
+            out = "HTTP/1.1 204 No Content\r\n\r\n"
+        } else if strings.startsWith(&line, "GET /interim ") {
+            out = "HTTP/1.1 100 Continue\r\n\r\n" + reply(&"after")
+        } else if strings.startsWith(&line, "POST /drop ") {
+            seen.with(fn(s: mut &Seen) { s.posts += 1 })
+            return 0
+        } else {
+            out = reply(&"small")
+        }
+        if c.writeStalled(out.bytes(), 2000).isErr() { return 0 }
+        if closeAfter { return 0 }
+    }
+    return 0
+}
+
+type BackArg = record {
+    seen: task.Shared[Seen]
+    stop: task.Shared[conf.StopBox]
+}
+
+fn backend(a: BackArg): int {
+    let BackArg{seen: seen, stop: stop} = move(a)
+    let ln = net.listen(&("127.0.0.1:" + SERVICE_PORT.toStr())).unwrap()
+    task.scope(fn(s: mut &task.Scope) {
+        while !conf.isStopping(&stop) {
+            let ac = task.within(100, fn(): Result[net.Conn, io.IoError] { return ln.accept() })
+            match ac {
+                Ok(c) {
+                    var id = 0
+                    seen.with(fn(x: mut &Seen) { x.conns += 1; id = x.conns })
+                    s.spawn(serve, ServeArg{c: c, id: id, seen: seen.share(), stop: stop.share()})
+                }
+                Err(_) {}
+            }
+        }
+    })
+    return 0
+}
+
+// What the client of the ingress is sent, to the end.
+fn send(request: &str): str {
+    let c = net.connectFor(&("127.0.0.1:" + INGRESS_PORT.toStr()), 2000).unwrap()
+    check(c.writeStalled(request.bytes(), 2000).isOk(), "the request was not taken")
+    var chunk = array(8192, byte(0))
+    var got = ""
+    while true {
+        match c.readFor(mut &chunk, 15000) {
+            Ok(n) { if n == 0 { break }; got += strFromBytes(&chunk[0..n]) }
+            Err(e) { panic("FAIL no end of the reply: " + e.toStr()) }
+        }
+    }
+    return got
+}
+
+fn get(path: &str): str { return send(&("GET /ingress/t/s" + path + " HTTP/1.1\r\n\r\n")) }
+
+fn post(path: &str, body: &str): str {
+    return send(&("POST /ingress/t/s" + path + " HTTP/1.1\r\nContent-Length: " + len(body).toStr() + "\r\n\r\n" + body))
+}
+
+fn bodyOf(r: &str): str {
+    let end = strings.indexOf(r, "\r\n\r\n", 0)
+    check(end >= 0, &("no head: " + r))
+    return r[(end + 4)..len(r)].toStr()
+}
+
+fn callers(seen: &task.Shared[Seen]) {
+    let _ = task.sleep(200)
+    // A reply longer than one read of the proxy, then the next caller: neither gets any of
+    // the other's.
+    let long = get("/mid/M")
+    let next = get("/small")
+    check(strings.indexOf(&next, "MMMM", 0) < 0 && bodyOf(&next) == "small", "the next caller got another's data")
+    check(bodyOf(&long) == fill("M", MID), "a long reply was not whole")
+    check(bodyOf(&get("/big/A")) == fill("A", BIG), "a reply longer than several reads was not whole")
+    check(bodyOf(&get("/big/B")) == fill("B", BIG), "the second long reply was not its own")
+
+    let chunked = get("/chunked")
+    check(strings.endsWith(&chunked, "0\r\nX-Sum: 1\r\n\r\n") && strings.indexOf(&chunked, "eeee", 0) > 0, "a chunked reply was not whole")
+    check(bodyOf(&get("/small")) == "small", "after a chunked reply")
+    check(bodyOf(&get("/close")) == fill("z", BIG), "a reply that ends with the connection")
+    check(bodyOf(&get("/extra")) == "mine", "bytes after a reply went to its caller")
+    check(bodyOf(&get("/small")) == "small", "bytes after a reply went to the next caller")
+    let head = send(&"HEAD /ingress/t/s/head HTTP/1.1\r\n\r\n")
+    check(strings.indexOf(&head, "Content-Length: 500", 0) > 0 && bodyOf(&head) == "", "HEAD")
+    check(strings.startsWith(&get("/204"), "HTTP/1.1 204"), "204")
+    check(bodyOf(&get("/interim")) == "after", "an interim reply")
+
+    // A connection is reused after a whole reply to a request without a body, and only then.
+    let first = bodyOf(&get("/who"))
+    check(bodyOf(&get("/who")) == first, "a connection was not reused")
+    let posted = bodyOf(&post("/who", "data"))
+    check(posted == first, "the POST did not use the pooled connection")
+    check(bodyOf(&get("/who")) != first, "a connection was reused after a request with a body")
+
+    // A request that may have been acted on is not sent again.
+    check(strings.startsWith(&post("/drop", "x"), "HTTP/1.1 502"), "a POST without a reply")
+    var posts = 0
+    seen.with(fn(s: mut &Seen) { posts = s.posts })
+    check(posts == 1, "a POST was sent " + posts.toStr() + " times")
+
+    // A line break in the path would add to the request that the service gets.
+    let bad = send(&"GET /ingress/t/s/small\r\nContent-Length:100\r\nX: y\r\n\r\n")
+    check(strings.startsWith(&bad, "HTTP/1.1 400"), "a line break in the path was passed on")
+}
+
+fn main() {
+    let seen = task.shared(Seen{conns: 0, posts: 0})
+    let stop = task.shared(conf.StopBox{stop: false})
+    let gossipSt = task.shared(gossip.GossipState{
+        gossipCount: 0, peers: [], myRole: 0, myTerm: 0, myLeaderId: -1, myCommitIdx: 0, myRemoved: false,
+        stop: false, keyEpoch: u32(0), macKey: [], prevKeyEpoch: u32(0), prevMacKey: [], authFailuresTotal: 0
+    })
+    let meshSt = task.shared(meshnet.newState(0, &"127.0.0.1", 3600000))
+    var routes: []rt.VipEntry = []
+    append(mut &routes, rt.VipEntry{
+        vipIp: u32(0x7f000001), vipPort: u16(SERVICE_PORT), targetNode: 0, targetIp: u32(0x7f000001),
+        targetPort: u16(SERVICE_PORT), replicas: 1, qosClass: 1, enclaveId: 0, serviceId: 5, generation: 1,
+        svcSlot: 1, ownerTeamId: u16(1), allowedTeamsMask: u64(3), exposeIngress: true, ingressPort: 0
+    })
+    var names: FastMap[str, int] = newFastMap()
+    names.put("t/s", 5)
+    let rtSt = task.shared(rt.RuntimeState{
+        svcPid: i32(0), vipRoutes: routes, vipSvcNames: names, nextVipHost: 10,
+        managed: [], clusterLease: rt.emptyClusterLease(), witnessCount: 0,
+        lastWitnessDigest: "", fencedCount: 0, vipPool: [],
+        operatorRootPub: [], curKernelVer: "", curManifestHash: "", curSigHex: "",
+        prevKernelVer: "", prevManifestHash: "", prevSigHex: "",
+        rolloutsTotal: 0, rollbacksTotal: 0, casHits: 0,
+        authFailuresTotal: 0, replayRing: [], replayCount: 0, replayHead: 0,
+        syslogEvents: [],
+        manifestHistory: [],
+        casGcRunsTotal: 0, casGcRootsRemovedTotal: 0, casGcChunksRemovedTotal: 0, casGcBytesFreedTotal: 0,
+        sessionHmacKey: [],
+        nodeIp: "127.0.0.1", teams: newFastMap(), teamMasterKey: [], teamSecrets: newFastMap(),
+        vipAclMeta: newFastMap(), serviceLogs: newFastMap(), logPipes: [], drainedNodes: newFastMap(),
+        svcSlots: newFastMap(), requireSrcSlot: false, nodeWeights: [], vipPublishing: false, l4Ports: [], l4Fds: [],
+        netRules: newFastMap(), zonesHash: "", netVersion: 0, netApplied: newFastMap(),
+        zones: zones.emptyDb(), nodesNamed: false, shareRows: "", sharesGiven: false, kernelSwaps: 0, ingressTerms: newFastMap(), openPorts: [], mesh: meshSt.share(),
+        desired: rt.newDesired()
+    })
+    let peers = task.shared(rt.ClusterPeers{peers: [], targetVoters: 0, confVersion: u64(1)})
+
+    task.scope(fn(s: mut &task.Scope) {
+        s.spawn(backend, BackArg{seen: seen.share(), stop: stop.share()})
+        s.spawn(ingress.ingressListenTask, ingress.IngressListenArg{
+            clusterPeers: peers.share(), port: INGRESS_PORT, witness: false, gossip: gossipSt.share(),
+            stopFlag: stop.share(), rt: rtSt.share()
+        })
+        callers(&seen)
+        stop.with(fn(f: mut &conf.StopBox) { f.stop = true })
+    })
+    println("HTTP ingress: each caller got its own reply, whole")
+}
