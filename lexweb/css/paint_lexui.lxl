@@ -8,6 +8,7 @@
 import "base64"
 import "io"
 import "math"
+import "os"
 import "strings"
 import "time"
 import "percell"
@@ -129,6 +130,47 @@ type FormOverlayItem = value record {
     transparent: bool
 }
 
+type CachedPaintStyle = value record {
+    valid:       bool
+    isInvisible: bool
+    hasBg:       bool
+    hasBorder:   bool
+    hasGrad:     bool
+    hasMask:     bool
+    hasXform:    bool
+    clipsOvf:    bool
+    bgLexRgba:   u32
+    fgLexRgba:   u32
+    bT:          byte
+    bR:          byte
+    bB:          byte
+    bL:          byte
+    cT:          u32
+    cR:          u32
+    cB:          u32
+    cL:          u32
+    borderRad:   float
+    grad0:       u32
+    grad1:       u32
+    gradAngle:   i32
+    fontId:      i32
+    fontFlags:   byte
+    fontSizePt:  byte
+    approxFontH: float
+}
+
+fn emptyCachedPaintStyle(): CachedPaintStyle {
+    return CachedPaintStyle{
+        valid: false, isInvisible: false, hasBg: false, hasBorder: false, hasGrad: false,
+        hasMask: false, hasXform: false, clipsOvf: false,
+        bgLexRgba: u32(0), fgLexRgba: u32(0),
+        bT: byte(0), bR: byte(0), bB: byte(0), bL: byte(0),
+        cT: u32(0), cR: u32(0), cB: u32(0), cL: u32(0),
+        borderRad: 0.0f, grad0: u32(0), grad1: u32(0), gradAngle: i32(0),
+        fontId: i32(0), fontFlags: byte(0), fontSizePt: byte(14), approxFontH: 16.8f
+    }
+}
+
 pub type PaintState = record {
     pub instanceId: u32
     pub frameGen: u64
@@ -173,6 +215,17 @@ pub type PaintState = record {
     pub openSelectNodeId: u32
     pub openSelectAnchorId: u32
     pub selectOverlayId: u32
+    pub svgCache: svg_compile.SvgCache
+    pub styleCacheHits: int
+    pub styleCacheMisses: int
+    pub textDirectOps: int
+    styleCacheGen: u64
+    styleCacheFontMapSz: int
+    styleCacheWebSans: int
+    styleCache: []CachedPaintStyle
+    textScratch: []byte
+    cullStackBuf: []u32
+    diagEnabled: bool
     cmdsBuf: []byte
     overlaysBuf: []FormOverlayItem
     fixedRootsBuf: []u32
@@ -191,6 +244,7 @@ pub type PaintStats = value record {
 }
 
 pub fn newPaintState(): PaintState {
+    let diagOn = match os.env("LEXWEB_WAVE3B2_STATS") { Some(v) { len(&v) > 0 && v != "0" } None { false } }
     return PaintState{
         instanceId: allocGlobalPaintStateId(),
         frameGen: u64(0), styleBase: -1, formStylesReady: false, rootStyleId: 0,
@@ -209,6 +263,11 @@ pub fn newPaintState(): PaintState {
         maskImgCache: newFastMap[str, u32](), canvasCmds: newFastMap[u32, []byte](),
         formWidgets: newFastMap[u32, u32](),
         openSelectNodeId: dom.NONE_NODE, openSelectAnchorId: u32(0), selectOverlayId: u32(0),
+        svgCache: svg_compile.newSvgCache(),
+        styleCacheHits: 0, styleCacheMisses: 0, textDirectOps: 0,
+        styleCacheGen: u64(0), styleCacheFontMapSz: -1, styleCacheWebSans: -1,
+        styleCache: [], textScratch: withCapacity(256), cullStackBuf: withCapacity(64),
+        diagEnabled: diagOn,
         cmdsBuf: [], overlaysBuf: [], fixedRootsBuf: [], fCmdsBuf: [], fOverlaysBuf: []
     }
 }
@@ -456,6 +515,84 @@ fn ensurePaintFontCache(styles: &cascade.StyleTable, state: mut &PaintState) {
     state.fontCacheMapSize = state.fontMap.size()
 }
 
+fn ensurePaintStyleCache(styles: &cascade.StyleTable, state: mut &PaintState) {
+    let ns = len(styles.styles)
+    let wsKey = state.webSansRegId | (state.webSansBoldId << 8) | (state.webSansItalId << 16)
+    if state.styleCacheGen != styles.styleGen || state.styleCacheFontMapSz != state.fontMap.size() ||
+       state.styleCacheWebSans != wsKey || len(state.styleCache) > ns {
+        state.styleCache = array(ns, emptyCachedPaintStyle())
+        state.styleCacheGen = styles.styleGen
+        state.styleCacheFontMapSz = state.fontMap.size()
+        state.styleCacheWebSans = wsKey
+        return
+    }
+    while len(state.styleCache) < ns {
+        append(mut &state.styleCache, emptyCachedPaintStyle())
+    }
+}
+
+fn getCachedPaintStyle(styles: &cascade.StyleTable, cssStyleId: u16, state: mut &PaintState): CachedPaintStyle {
+    let idx = int(cssStyleId)
+    if idx >= 0 && idx < len(state.styleCache) && state.styleCache[idx].valid {
+        state.styleCacheHits += 1
+        return state.styleCache[idx]
+    }
+    state.styleCacheMisses += 1
+    let st = &styles.styles[idx]
+    let hasRare = st.rareIdx != u16(0)
+    let r = styles.rare(st)
+    let hasMask = hasRare && r.maskImageIdx != u16(0)
+    let bgRgba = if hasMask { u32(0) } else { cssRgbaToLexui(st.bgRgba, st.opacity) }
+    let hasBg = (bgRgba >> 24) != u32(0)
+    var fgRgba = cssRgbaToLexui(st.colorRgba, st.opacity)
+    if fgRgba == u32(0) { fgRgba = lex_arena.rgbaColor(17, 17, 17, 255) }
+    let bT = clampBorderPt(st.borderT); let bR = clampBorderPt(st.borderR)
+    let bB = clampBorderPt(st.borderB); let bL = clampBorderPt(st.borderL)
+    let cT = if bT > 0 { cssRgbaToLexui(if st.borderTopRgba != u32(0) { st.borderTopRgba } else { st.borderRgba }, st.opacity) } else { u32(0) }
+    let cR = if bR > 0 { cssRgbaToLexui(if st.borderRightRgba != u32(0) { st.borderRightRgba } else { st.borderRgba }, st.opacity) } else { u32(0) }
+    let cB = if bB > 0 { cssRgbaToLexui(if st.borderBottomRgba != u32(0) { st.borderBottomRgba } else { st.borderRgba }, st.opacity) } else { u32(0) }
+    let cL = if bL > 0 { cssRgbaToLexui(if st.borderLeftRgba != u32(0) { st.borderLeftRgba } else { st.borderRgba }, st.opacity) } else { u32(0) }
+    let hasBorder = (bT > 0 && (cT >> 24) != u32(0)) || (bR > 0 && (cR >> 24) != u32(0)) ||
+                    (bB > 0 && (cB >> 24) != u32(0)) || (bL > 0 && (cL >> 24) != u32(0))
+    let hasGrad = hasRare && (r.gradColor0 != u32(0) || r.gradColor1 != u32(0))
+    let g0 = if hasGrad { cssRgbaToLexui(r.gradColor0, st.opacity) } else { u32(0) }
+    let g1 = if hasGrad { cssRgbaToLexui(r.gradColor1, st.opacity) } else { u32(0) }
+    let cs = CachedPaintStyle{
+        valid: true,
+        isInvisible: (hasRare && r.isClippedHidden) || st.opacity <= 0.005f,
+        hasBg: hasBg, hasBorder: hasBorder, hasGrad: hasGrad, hasMask: hasMask,
+        hasXform: hasRare && (r.translateX != 0.0f || r.translateXPct != 0.0f || r.translateY != 0.0f || r.translateYPct != 0.0f ||
+                              r.scaleX != 1.0f || r.scaleY != 1.0f || r.rotateDeg != 0.0f),
+        clipsOvf: st.overflowX == css.OVF_AUTO || st.overflowY == css.OVF_AUTO,
+        bgLexRgba: bgRgba, fgLexRgba: fgRgba,
+        bT: byte(bT), bR: byte(bR), bB: byte(bB), bL: byte(bL),
+        cT: cT, cR: cR, cB: cB, cL: cL,
+        borderRad: if hasRare { max(0.0f, min(255.0f, r.borderRadius)) } else { 0.0f },
+        grad0: g0, grad1: g1, gradAngle: if hasGrad { r.gradAngleDeg } else { i32(0) },
+        fontId: i32(resolveFontId(styles, cssStyleId, st, state)),
+        fontFlags: byte(textFontFlags(st)),
+        fontSizePt: byte(clampFontSizePt(st.fontSizePx)),
+        approxFontH: st.fontSizePx * 1.2f
+    }
+    if idx >= 0 && idx < len(state.styleCache) { state.styleCache[idx] = cs }
+    return cs
+}
+
+fn wrCanvasTextRunBytes(
+    cmds: mut &[]byte, x: float, y: float, fontId: int, fontFlags: int,
+    sizePt: int, rgba: u32, textBytes: &[byte]
+) {
+    let n = min(65535, len(textBytes))
+    wrU8(cmds, lex_arena.CANVAS_CMD_DRAW_TEXT_RUN)
+    wrF32(cmds, x); wrF32(cmds, y)
+    wrU16(cmds, fontId)
+    wrU8(cmds, fontFlags & 0xFF)
+    wrU16(cmds, sizePt)
+    wrU32(cmds, rgba)
+    wrU16(cmds, n)
+    for i in 0..n { append(cmds, textBytes[i]) }
+}
+
 fn textFontFlags(st: &cascade.ComputedStyle): int {
     var fl = 0
     if st.fontWeight >= u16(600) { fl = fl | lex_arena.STYLE_BOLD }
@@ -610,6 +747,7 @@ fn appendSubCanvasCmds(
         by0 = oy + (dstH - logH * fitSc) * 0.5f
     }
     let sMin = if sx < sy { sx } else { sy }
+    let unitScaleOpaque = (sx - 1.0f).abs() < 1.0e-5f && (sy - 1.0f).abs() < 1.0e-5f && opacity >= 0.999f
 
     lexui.canvasPushClip(dst, ox, oy, dstW, dstH)
     cmdCount += 1
@@ -619,49 +757,86 @@ fn appendSubCanvasCmds(
         if op < 0 { break }
         if op == lex_arena.CANVAS_CMD_STROKE_POLYLINE {
             if p + 10 > len(src) { break }
-            let rgba = modAlphaLexui(rdU32(src, mut &p), opacity); let wid = rdF32(src, mut &p) * sMin; let cnt = rdU16(src, mut &p)
+            let rawC = rdU32(src, mut &p); let rawW = rdF32(src, mut &p); let cnt = rdU16(src, mut &p)
             if cnt < 2 || p + cnt * 8 > len(src) { break }
-            wrU8(dst, op); wrU32(dst, rgba); wrF32(dst, wid); wrU16(dst, cnt)
-            for _i in 0..cnt { wrF32(dst, bx0 + rdF32(src, mut &p) * sx); wrF32(dst, by0 + rdF32(src, mut &p) * sy) }
+            if unitScaleOpaque {
+                wrU8(dst, op); wrU32(dst, rawC); wrF32(dst, rawW); wrU16(dst, cnt)
+                for _i in 0..cnt { wrF32(dst, bx0 + rdF32(src, mut &p)); wrF32(dst, by0 + rdF32(src, mut &p)) }
+            } else {
+                wrU8(dst, op); wrU32(dst, modAlphaLexui(rawC, opacity)); wrF32(dst, rawW * sMin); wrU16(dst, cnt)
+                for _i in 0..cnt { wrF32(dst, bx0 + rdF32(src, mut &p) * sx); wrF32(dst, by0 + rdF32(src, mut &p) * sy) }
+            }
         } else if op == lex_arena.CANVAS_CMD_FILL_RECTS {
             let cnt = rdU16(src, mut &p)
             if cnt < 0 || p + cnt * 24 > len(src) { break }
             wrU8(dst, op); wrU16(dst, cnt)
-            for _i in 0..cnt {
-                wrF32(dst, bx0 + rdF32(src, mut &p) * sx); wrF32(dst, by0 + rdF32(src, mut &p) * sy)
-                wrF32(dst, rdF32(src, mut &p) * sx); wrF32(dst, rdF32(src, mut &p) * sy)
-                wrF32(dst, rdF32(src, mut &p) * sMin); wrU32(dst, modAlphaLexui(rdU32(src, mut &p), opacity))
+            if unitScaleOpaque {
+                for _i in 0..cnt {
+                    wrF32(dst, bx0 + rdF32(src, mut &p)); wrF32(dst, by0 + rdF32(src, mut &p))
+                    wrF32(dst, rdF32(src, mut &p)); wrF32(dst, rdF32(src, mut &p))
+                    wrF32(dst, rdF32(src, mut &p)); wrU32(dst, rdU32(src, mut &p))
+                }
+            } else {
+                for _i in 0..cnt {
+                    wrF32(dst, bx0 + rdF32(src, mut &p) * sx); wrF32(dst, by0 + rdF32(src, mut &p) * sy)
+                    wrF32(dst, rdF32(src, mut &p) * sx); wrF32(dst, rdF32(src, mut &p) * sy)
+                    wrF32(dst, rdF32(src, mut &p) * sMin); wrU32(dst, modAlphaLexui(rdU32(src, mut &p), opacity))
+                }
             }
         } else if op == lex_arena.CANVAS_CMD_STROKE_SEGMENTS {
             if p + 10 > len(src) { break }
-            let rgba = modAlphaLexui(rdU32(src, mut &p), opacity); let wid = rdF32(src, mut &p) * sMin; let cnt = rdU16(src, mut &p)
+            let rawC = rdU32(src, mut &p); let rawW = rdF32(src, mut &p); let cnt = rdU16(src, mut &p)
             if cnt < 0 || p + cnt * 16 > len(src) { break }
-            wrU8(dst, op); wrU32(dst, rgba); wrF32(dst, wid); wrU16(dst, cnt)
-            for _i in 0..cnt {
-                wrF32(dst, bx0 + rdF32(src, mut &p) * sx); wrF32(dst, by0 + rdF32(src, mut &p) * sy)
-                wrF32(dst, bx0 + rdF32(src, mut &p) * sx); wrF32(dst, by0 + rdF32(src, mut &p) * sy)
+            if unitScaleOpaque {
+                wrU8(dst, op); wrU32(dst, rawC); wrF32(dst, rawW); wrU16(dst, cnt)
+                for _i in 0..cnt {
+                    wrF32(dst, bx0 + rdF32(src, mut &p)); wrF32(dst, by0 + rdF32(src, mut &p))
+                    wrF32(dst, bx0 + rdF32(src, mut &p)); wrF32(dst, by0 + rdF32(src, mut &p))
+                }
+            } else {
+                wrU8(dst, op); wrU32(dst, modAlphaLexui(rawC, opacity)); wrF32(dst, rawW * sMin); wrU16(dst, cnt)
+                for _i in 0..cnt {
+                    wrF32(dst, bx0 + rdF32(src, mut &p) * sx); wrF32(dst, by0 + rdF32(src, mut &p) * sy)
+                    wrF32(dst, bx0 + rdF32(src, mut &p) * sx); wrF32(dst, by0 + rdF32(src, mut &p) * sy)
+                }
             }
         } else if op == lex_arena.CANVAS_CMD_FILL_POLYGON {
             if p + 6 > len(src) { break }
-            let rgba = modAlphaLexui(rdU32(src, mut &p), opacity); let cnt = rdU16(src, mut &p)
+            let rawC = rdU32(src, mut &p); let cnt = rdU16(src, mut &p)
             if cnt < 0 || p + cnt * 8 > len(src) { break }
-            wrU8(dst, op); wrU32(dst, rgba); wrU16(dst, cnt)
-            for _i in 0..cnt { wrF32(dst, bx0 + rdF32(src, mut &p) * sx); wrF32(dst, by0 + rdF32(src, mut &p) * sy) }
+            if unitScaleOpaque {
+                wrU8(dst, op); wrU32(dst, rawC); wrU16(dst, cnt)
+                for _i in 0..cnt { wrF32(dst, bx0 + rdF32(src, mut &p)); wrF32(dst, by0 + rdF32(src, mut &p)) }
+            } else {
+                wrU8(dst, op); wrU32(dst, modAlphaLexui(rawC, opacity)); wrU16(dst, cnt)
+                for _i in 0..cnt { wrF32(dst, bx0 + rdF32(src, mut &p) * sx); wrF32(dst, by0 + rdF32(src, mut &p) * sy) }
+            }
         } else if op == lex_arena.CANVAS_CMD_DRAW_CIRCLES {
             let cnt = rdU16(src, mut &p)
             if cnt < 0 || p + cnt * 24 > len(src) { break }
             wrU8(dst, op); wrU16(dst, cnt)
-            for _i in 0..cnt {
-                wrF32(dst, bx0 + rdF32(src, mut &p) * sx); wrF32(dst, by0 + rdF32(src, mut &p) * sy)
-                wrF32(dst, rdF32(src, mut &p) * sMin); wrF32(dst, rdF32(src, mut &p) * sMin)
-                wrU32(dst, modAlphaLexui(rdU32(src, mut &p), opacity)); wrU32(dst, modAlphaLexui(rdU32(src, mut &p), opacity))
+            if unitScaleOpaque {
+                for _i in 0..cnt {
+                    wrF32(dst, bx0 + rdF32(src, mut &p)); wrF32(dst, by0 + rdF32(src, mut &p))
+                    wrF32(dst, rdF32(src, mut &p)); wrF32(dst, rdF32(src, mut &p))
+                    wrU32(dst, rdU32(src, mut &p)); wrU32(dst, rdU32(src, mut &p))
+                }
+            } else {
+                for _i in 0..cnt {
+                    wrF32(dst, bx0 + rdF32(src, mut &p) * sx); wrF32(dst, by0 + rdF32(src, mut &p) * sy)
+                    wrF32(dst, rdF32(src, mut &p) * sMin); wrF32(dst, rdF32(src, mut &p) * sMin)
+                    wrU32(dst, modAlphaLexui(rdU32(src, mut &p), opacity)); wrU32(dst, modAlphaLexui(rdU32(src, mut &p), opacity))
+                }
             }
         } else if op == lex_arena.CANVAS_CMD_DRAW_TEXT {
             if p + 16 > len(src) { break }
             let tx = bx0 + rdF32(src, mut &p) * sx; let ty = by0 + rdF32(src, mut &p) * sy
             let alignB = rdU8(src, mut &p)
-            let szPt = max(6, min(255, int(float(max(1, rdU8(src, mut &p))) * sMin + 0.5f)))
-            let rgba = modAlphaLexui(rdU32(src, mut &p), opacity); let nlen = rdU16(src, mut &p)
+            let rawSz = max(1, rdU8(src, mut &p))
+            let szPt = if unitScaleOpaque { max(6, min(255, rawSz)) } else { max(6, min(255, int(float(rawSz) * sMin + 0.5f))) }
+            let rawC = rdU32(src, mut &p)
+            let rgba = if unitScaleOpaque { rawC } else { modAlphaLexui(rawC, opacity) }
+            let nlen = rdU16(src, mut &p)
             if nlen < 0 || p + nlen > len(src) { break }
             wrU8(dst, op); wrF32(dst, tx); wrF32(dst, ty); wrU8(dst, alignB); wrU8(dst, szPt); wrU32(dst, rgba); wrU16(dst, nlen)
             for k in 0..nlen { append(dst, src[p + k]) }
@@ -786,35 +961,39 @@ fn applyTextTransform(s: &str, tt: byte): str {
     return strFromBytes(&out)
 }
 
-fn countSubtreeBoxes(tree: &layout.LayoutTree, boxId: u32): int {
+fn countSubtreeBoxes(tree: &layout.LayoutTree, boxId: u32, stack: mut &[]u32): int {
+    let base = len(stack)
+    append(stack, boxId)
     var cnt = 0
-    var stack: []u32 = [boxId]
-    while len(stack) > 0 {
-        let cur = pop(mut &stack)
+    while len(stack) > base {
+        let cur = pop(stack)
         cnt += 1
         var ch = tree.boxes[int(cur)].firstChild
-        while ch != layout.BOX_NONE { append(mut &stack, ch); ch = tree.boxes[int(ch)].nextSibling }
+        while ch != layout.BOX_NONE { append(stack, ch); ch = tree.boxes[int(ch)].nextSibling }
     }
     return cnt
 }
 
-fn subtreeAllOffscreen(tree: &layout.LayoutTree, boxId: u32, vpW: float, checkRight: bool, clipsNonFixed: bool): bool {
-    var stack: []u32 = [boxId]
+fn subtreeAllOffscreen(tree: &layout.LayoutTree, boxId: u32, vpW: float, checkRight: bool, clipsNonFixed: bool, stack: mut &[]u32): bool {
+    let base = len(stack)
+    append(stack, boxId)
     var visited = 0
-    while len(stack) > 0 {
-        if visited >= 512 { return false }
+    var allOff = true
+    while len(stack) > base {
+        if visited >= 512 { allOff = false; break }
         visited += 1
-        let cur = pop(mut &stack)
+        let cur = pop(stack)
         let b = tree.boxes[int(cur)]
         let checkBox = cur == boxId || !clipsNonFixed || (b.flags & layout.BF_FIXED) != byte(0)
         if checkBox && (b.w > 0.0f || b.h > 0.0f) {
             let off = b.x + b.w <= 0.0f || b.y + b.h <= 0.0f || (checkRight && b.x >= vpW)
-            if !off { return false }
+            if !off { allOff = false; break }
         }
         var ch = b.firstChild
-        while ch != layout.BOX_NONE { append(mut &stack, ch); ch = tree.boxes[int(ch)].nextSibling }
+        while ch != layout.BOX_NONE { append(stack, ch); ch = tree.boxes[int(ch)].nextSibling }
     }
-    return true
+    while len(stack) > base { let _p = pop(stack) }
+    return allOff
 }
 
 fn ancestorDomLinkHref(a: &dom.DomArena, nodeId: u32): str {
@@ -832,6 +1011,31 @@ fn ancestorDomLinkHref(a: &dom.DomArena, nodeId: u32): str {
 }
 
 // ---------------------------------------------------------------- Single-Canvas 2D Display-List Builder
+
+fn emitBoxSurfaceCached(
+    cmds: mut &[]byte, bx: layout.LayoutBox, cs: CachedPaintStyle,
+    cmdCount: mut &int, stats: mut &PaintStats
+) {
+    if (bx.flags & (layout.BF_HAS_BG | layout.BF_HAS_BORDER)) == byte(0) || bx.w <= 0.0f || bx.h <= 0.0f || cmdCount >= MAX_CANVAS_CMDS { return }
+    if !cs.hasBg && !cs.hasBorder && !cs.hasGrad { return }
+    if cs.hasGrad {
+        if cs.hasBg && cmdCount < MAX_CANVAS_CMDS {
+            lexui.canvasPushBorderRect(cmds, bx.x, bx.y, bx.w, bx.h, cs.borderRad, cs.bgLexRgba, 0, 0, 0, 0, u32(0), u32(0), u32(0), u32(0))
+            cmdCount += 1; stats.canvasOps += 1
+        }
+        if (cs.grad0 != u32(0) || cs.grad1 != u32(0)) && cmdCount < MAX_CANVAS_CMDS {
+            lexui.canvasPushGradient(cmds, bx.x, bx.y, bx.w, bx.h, cs.borderRad, cs.grad0, cs.grad1, int(cs.gradAngle))
+            cmdCount += 1; stats.canvasOps += 1
+        }
+        if cs.hasBorder && cmdCount < MAX_CANVAS_CMDS {
+            lexui.canvasPushBorderRect(cmds, bx.x, bx.y, bx.w, bx.h, cs.borderRad, u32(0), int(cs.bT), int(cs.bR), int(cs.bB), int(cs.bL), cs.cT, cs.cR, cs.cB, cs.cL)
+            cmdCount += 1; stats.canvasOps += 1
+        }
+    } else {
+        lexui.canvasPushBorderRect(cmds, bx.x, bx.y, bx.w, bx.h, cs.borderRad, cs.bgLexRgba, int(cs.bT), int(cs.bR), int(cs.bB), int(cs.bL), cs.cT, cs.cR, cs.cB, cs.cL)
+        cmdCount += 1; stats.canvasOps += 1
+    }
+}
 
 fn emitBoxSurface(
     cmds: mut &[]byte, bx: layout.LayoutBox, st: &cascade.ComputedStyle, r: &cascade.RareStyle,
@@ -1142,7 +1346,7 @@ fn emitSvgOnCanvas(
         if svg_compile.svgHasCompoundPathWithSprites(a, bx.nodeId, &state.svgSprites) {
             var imgId = u32(0)
             let svgDpi = if bx.w * bx.h > 65536.0f { 1 } else { 2 }
-            match svg_compile.rasterizeSvgSubtreeWithSprites(a, bx.nodeId, st.colorRgba, st.opacity, bx.w, bx.h, svgDpi, &state.svgSprites) {
+            match svg_compile.rasterizeSvgSubtreeCached(a, bx.nodeId, st.colorRgba, st.opacity, bx.w, bx.h, svgDpi, &state.svgSprites, mut &state.svgCache) {
                 Some(img) {
                     let prevB = if isSmallIcon { 0 } else { state.svgRasterNodeBytes.getOr(&bx.nodeId, 0) }
                     let newB = img.w * img.h * 4
@@ -1155,7 +1359,7 @@ fn emitSvgOnCanvas(
                         }
                         ui.defineImage(eid, img.w, img.h, &img.rgba)
                         state.svgRasterBytes = state.svgRasterBytes - prevB + newB
-                        let txtOv = svg_compile.compileSvgTextOnlyWithSprites(a, bx.nodeId, st.colorRgba, st.opacity, bx.w, bx.h, &state.svgSprites)
+                        let txtOv = svg_compile.compileSvgTextOnlyCached(a, bx.nodeId, st.colorRgba, st.opacity, bx.w, bx.h, &state.svgSprites, mut &state.svgCache)
                         if isSmallIcon && state.svgRasterByKey.size() < 512 {
                             state.svgRasterByKey.put(wantKey, eid)
                             if txtOv.ops > 0 { state.svgTextByKey.put(wantKey, txtOv) }
@@ -1185,7 +1389,7 @@ fn emitSvgOnCanvas(
             }
         }
         if !drew {
-            let compiled = svg_compile.compileSvgSubtreeWithSprites(a, bx.nodeId, st.colorRgba, st.opacity, bx.w, bx.h, &state.svgSprites)
+            let compiled = svg_compile.compileSvgSubtreeCached(a, bx.nodeId, st.colorRgba, st.opacity, bx.w, bx.h, &state.svgSprites, mut &state.svgCache)
             stats.canvasOps += appendSubCanvasCmds(cmds, &compiled.cmds, bx.x, bx.y, bx.w, bx.h, compiled.logicalW, compiled.logicalH, lexui.IMG_FIT_CONTAIN, 1.0f, cmdCount)
             if state.svgVecByKey.size() < 512 { state.svgVecByKey.put(wantKey, compiled) }
         }
@@ -1198,44 +1402,39 @@ fn emitSvgOnCanvas(
 
 fn emitTextBoxOnCanvas(
     ui: mut &lexui.Ui, a: &dom.DomArena, styles: &cascade.StyleTable, tree: &layout.LayoutTree,
-    state: mut &PaintState, cmds: mut &[]byte, bx: layout.LayoutBox, st: &cascade.ComputedStyle,
+    state: mut &PaintState, cmds: mut &[]byte, bx: layout.LayoutBox, st: &cascade.ComputedStyle, cs: CachedPaintStyle,
     inheritedLinkId: u64, offX: float, offY: float, cmdCount: mut &int, stats: mut &PaintStats
 ) {
     let sl = a.textSlice(bx.nodeId)
     let preserveWs = st.whiteSpace == css.WS_PRE || st.whiteSpace == css.WS_PRE_WRAP
-    var fg = cssRgbaToLexui(st.colorRgba, st.opacity)
-    if fg == u32(0) { fg = lex_arena.rgbaColor(17, 17, 17, 255) }
-    let fid = resolveFontId(styles, bx.styleId, st, state)
-    let ff = textFontFlags(st)
-    let szPt = clampFontSizePt(st.fontSizePx)
+    let fg = cs.fgLexRgba
+    let fid = int(cs.fontId)
+    let ff = int(cs.fontFlags)
+    let szPt = int(cs.fontSizePt)
+    let approxFontH = cs.approxFontH
 
     var effLink = inheritedLinkId
     if effLink == u64(0) && (bx.flags & (layout.BF_ABS | layout.BF_FIXED)) != byte(0) {
         let ancHref = ancestorDomLinkHref(a, bx.nodeId)
         if len(ancHref) > 0 { effLink = allocLinkId(ui, state, &ancHref, stats) }
     }
-    let approxFontH = st.fontSizePx * 1.2f
     let lc = int(bx.lineCount)
     if lc > 0 && int(bx.lineStart) + lc <= len(tree.lines) {
         for li in 0..lc {
             if cmdCount >= MAX_CANVAS_CMDS { break }
             let ln = tree.lines[int(bx.lineStart) + li]
             if ln.textLen == u32(0) { continue }
-            let raw = a.sliceToStr(dom.StrSlice{bufId: sl.bufId, off: sl.off + ln.textOff, len: ln.textLen, flags: sl.flags})
-            let clean = if preserveWs { raw } else { collapseWs(&raw) }
-            if len(clean) == 0 { continue }
+            while len(state.textScratch) > 0 { let _p = pop(mut &state.textScratch) }
+            a.appendTextRunBytes(sl, int(ln.textOff), int(ln.textLen), preserveWs, st.textTransform, mut &state.textScratch)
+            let cleanLen = len(state.textScratch)
+            if cleanLen == 0 { continue }
             let halfLead = if ln.h > approxFontH + 1.0f { (ln.h - approxFontH) * 0.5f } else { 0.0f }
             let lx = ln.x + offX
             let ly = ln.y + offY
-            if st.textTransform == css.TT_NONE {
-                lexui.canvasPushTextRun(cmds, lx, ly + halfLead, fid, ff, szPt, fg, &clean)
-            } else {
-                let xformed = applyTextTransform(&clean, st.textTransform)
-                lexui.canvasPushTextRun(cmds, lx, ly + halfLead, fid, ff, szPt, fg, &xformed)
-            }
-            cmdCount += 1; stats.canvasOps += 1
+            wrCanvasTextRunBytes(cmds, lx, ly + halfLead, fid, ff, szPt, fg, &state.textScratch)
+            cmdCount += 1; stats.canvasOps += 1; state.textDirectOps += 1
             if effLink != u64(0) && cmdCount < MAX_CANVAS_CMDS {
-                let hw = if ln.w > 0.0f { ln.w } else { max(8.0f, float(len(clean)) * float(szPt) * 0.55f) }
+                let hw = if ln.w > 0.0f { ln.w } else { max(8.0f, float(cleanLen) * float(szPt) * 0.55f) }
                 let hh = if ln.h > 0.0f { ln.h } else { float(szPt) * 1.25f }
                 lexui.canvasPushHitRegion(cmds, lx, ly, hw, hh, lex_arena.CANVAS_CURSOR_POINTER, lex_arena.CANVAS_HIT_LINK, effLink)
                 cmdCount += 1
@@ -1243,14 +1442,14 @@ fn emitTextBoxOnCanvas(
         }
         return
     }
-    let rawTxt = a.sliceToStr(sl)
-    let cleanTxt = if preserveWs { rawTxt } else { collapseWs(&rawTxt) }
-    if len(cleanTxt) > 0 && cmdCount < MAX_CANVAS_CMDS {
-        let xformed = applyTextTransform(&cleanTxt, st.textTransform)
-        lexui.canvasPushTextRun(cmds, bx.x, bx.y, fid, ff, szPt, fg, &xformed)
-        cmdCount += 1; stats.canvasOps += 1
+    while len(state.textScratch) > 0 { let _p = pop(mut &state.textScratch) }
+    a.appendTextRunBytes(sl, 0, int(sl.len), preserveWs, st.textTransform, mut &state.textScratch)
+    let cleanLen = len(state.textScratch)
+    if cleanLen > 0 && cmdCount < MAX_CANVAS_CMDS {
+        wrCanvasTextRunBytes(cmds, bx.x, bx.y, fid, ff, szPt, fg, &state.textScratch)
+        cmdCount += 1; stats.canvasOps += 1; state.textDirectOps += 1
         if effLink != u64(0) && cmdCount < MAX_CANVAS_CMDS {
-            let hw = if bx.w > 0.0f { bx.w } else { max(8.0f, float(len(xformed)) * float(szPt) * 0.55f) }
+            let hw = if bx.w > 0.0f { bx.w } else { max(8.0f, float(cleanLen) * float(szPt) * 0.55f) }
             let hh = if bx.h > 0.0f { bx.h } else { float(szPt) * 1.25f }
             lexui.canvasPushHitRegion(cmds, bx.x, bx.y, hw, hh, lex_arena.CANVAS_CURSOR_POINTER, lex_arena.CANVAS_HIT_LINK, effLink)
             cmdCount += 1
@@ -1316,30 +1515,28 @@ fn paintBoxToCanvas(
     if boxId == layout.BOX_NONE || int(boxId) >= len(tree.boxes) || cmdCount >= MAX_CANVAS_CMDS { return }
     let origBx = tree.boxes[int(boxId)]
     let st = &styles.styles[int(origBx.styleId)]
-    let r = styles.rare(st)
+    let cs = getCachedPaintStyle(styles, origBx.styleId, mut &state)
 
-    let hasRare = st.rareIdx != u16(0)
-    if (hasRare && r.isClippedHidden) || st.opacity <= 0.005f {
-        let cnt = countSubtreeBoxes(tree, boxId)
+    if cs.isInvisible {
+        let cnt = countSubtreeBoxes(tree, boxId, mut &state.cullStackBuf)
         stats.boxesTotal += cnt; stats.boxesCulled += cnt
         return
     }
     let tag = if origBx.nodeId != dom.NONE_NODE && int(origBx.nodeId) < len(a.nodes) { a.nodes[int(origBx.nodeId)].tagOrKind } else { dom.KIND_NONE }
     if !isRoot && !inFixedPass {
-        let hasXform = hasRare && (r.translateX != 0.0f || r.translateXPct != 0.0f || r.translateY != 0.0f || r.translateYPct != 0.0f ||
-                       r.scaleX != 1.0f || r.scaleY != 1.0f || r.rotateDeg != 0.0f)
         let offLT = (origBx.w > 0.0f && origBx.x + origBx.w <= 0.0f) || (origBx.h > 0.0f && origBx.y + origBx.h <= 0.0f)
-        let offR = hasXform && origBx.w > 0.0f && origBx.x >= tree.viewportW
+        let offR = cs.hasXform && origBx.w > 0.0f && origBx.x >= tree.viewportW
         if offLT || offR {
-            let clipsSelf = ((origBx.flags & layout.BF_CLIP) != byte(0) || st.overflowX == css.OVF_AUTO || st.overflowY == css.OVF_AUTO) &&
-                            tag != dom.TAG_HTML && tag != dom.TAG_BODY && (origBx.boxKind != layout.BOX_INLINE || (hasRare && r.isClippedHidden))
-            if subtreeAllOffscreen(tree, boxId, tree.viewportW, offR, clipsSelf) {
-                let cnt = countSubtreeBoxes(tree, boxId)
+            let clipsSelf = ((origBx.flags & layout.BF_CLIP) != byte(0) || cs.clipsOvf) &&
+                            tag != dom.TAG_HTML && tag != dom.TAG_BODY && origBx.boxKind != layout.BOX_INLINE
+            if subtreeAllOffscreen(tree, boxId, tree.viewportW, offR, clipsSelf, mut &state.cullStackBuf) {
+                let cnt = countSubtreeBoxes(tree, boxId, mut &state.cullStackBuf)
                 stats.boxesTotal += cnt; stats.boxesCulled += cnt
                 return
             }
         }
     }
+    let r = styles.rare(st)
     if !inFixedPass && !isRoot && (origBx.flags & layout.BF_FIXED) != byte(0) {
         append(fixedRoots, boxId)
         return
@@ -1474,7 +1671,7 @@ fn paintBoxToCanvas(
         return
     }
     if bx.boxKind == layout.BOX_TEXT {
-        if !visHidden { emitTextBoxOnCanvas(ui, a, styles, tree, state, cmds, bx, st, inheritedLinkId, offX, curOffY, cmdCount, stats) }
+        if !visHidden { emitTextBoxOnCanvas(ui, a, styles, tree, state, cmds, bx, st, cs, inheritedLinkId, offX, curOffY, cmdCount, stats) }
         return
     }
     if bx.boxKind == layout.BOX_PSEUDO_TEXT {
@@ -1510,11 +1707,10 @@ fn paintBoxToCanvas(
 
     let isRichBtn = tag == dom.TAG_BUTTON && bx.firstChild != layout.BOX_NONE
     if !visHidden {
-        if !isRoot || r.gradColor0 != u32(0) || r.gradColor1 != u32(0) ||
-           st.borderT > 0.0f || st.borderR > 0.0f || st.borderB > 0.0f || st.borderL > 0.0f {
-            emitBoxSurface(cmds, bx, st, r, cmdCount, stats)
+        if !isRoot || cs.hasGrad || cs.hasBorder {
+            emitBoxSurfaceCached(cmds, bx, cs, cmdCount, stats)
         }
-        if !isRoot && r.maskImageIdx != u16(0) {
+        if !isRoot && cs.hasMask {
             emitMaskImageOnCanvas(ui, styles, state, cmds, bx, st, r, cmdCount, stats)
         }
         if !isRoot && st.display == css.DISP_LIST_ITEM && st.listStyleType != css.LIST_NONE && cmdCount < MAX_CANVAS_CMDS {
@@ -1576,9 +1772,15 @@ fn paintBoxToCanvas(
 
     var needsZSort = false
     var zc = bx.firstChild
-    while zc != layout.BOX_NONE {
-        if tree.boxes[int(zc)].zIndex != i32(0) { needsZSort = true; break }
+    if zc != layout.BOX_NONE {
+        var prevZ = tree.boxes[int(zc)].zIndex
         zc = tree.boxes[int(zc)].nextSibling
+        while zc != layout.BOX_NONE {
+            let curZ = tree.boxes[int(zc)].zIndex
+            if curZ < prevZ { needsZSort = true; break }
+            prevZ = curZ
+            zc = tree.boxes[int(zc)].nextSibling
+        }
     }
     if !needsZSort {
         var ch = bx.firstChild
@@ -1667,6 +1869,7 @@ pub fn paintViewport(
     if justResetScroll { state.resetScrollPending = false }
     let rootLexSty = resolveCanvasStyle(mut &ui, a, styles, tree, mut &state)
     ensurePaintFontCache(styles, mut &state)
+    ensurePaintStyleCache(styles, mut &state)
     let z = if state.zoom > 0.0f { max(0.5f, min(3.0f, state.zoom)) } else { 1.0f }
 
     // Clamp to the content: a restored/reloaded page can be shorter than the saved scroll
@@ -1752,7 +1955,7 @@ pub fn paintViewport(
             let fx1 = min(baseW, fb.x1); let fy1 = min(max(1.0f, tree.viewportH), fb.y1)
             let fw = fx1 - fx0; let fh = fy1 - fy0
             if fw < 0.5f || fh < 0.5f {
-                let cnt = countSubtreeBoxes(tree, fBoxId)
+                let cnt = countSubtreeBoxes(tree, fBoxId, mut &state.cullStackBuf)
                 stats.boxesTotal += cnt; stats.boxesCulled += cnt
                 continue
             }
@@ -1788,6 +1991,19 @@ pub fn paintViewport(
     state.overlaysBuf = overlays
     state.fixedRootsBuf = fixedRoots
     stats.paintNs = time.monotonicNs() - t0
+    if state.diagEnabled {
+        let ld = layout.getLayoutDiagStats()
+        eprintln("[wave3b2] frame=" + intToStr(int(state.frameGen)) +
+                 " layoutCalls=" + intToStr(ld.layoutCalls) + " rootSkips=" + intToStr(ld.rootSkips) +
+                 " subReplays=" + intToStr(ld.subtreeReplays) + " replayedBoxes=" + intToStr(ld.subtreeReplayedBoxes) +
+                 " subFull=" + intToStr(ld.subtreeFull) +
+                 " txtHits=" + intToStr(ld.textCacheHits) + " txtMiss=" + intToStr(ld.textCacheMisses) +
+                 " txt1Line=" + intToStr(ld.textSingleLineFastHits) +
+                 " paintStyHits=" + intToStr(state.styleCacheHits) + " paintStyMiss=" + intToStr(state.styleCacheMisses) +
+                 " txtDirect=" + intToStr(state.textDirectOps) +
+                 " svgPathHits=" + intToStr(state.svgCache.pathHits) + " svgPathMiss=" + intToStr(state.svgCache.pathMisses) +
+                 " svgXformHits=" + intToStr(state.svgCache.xformHits) + " svgXformMiss=" + intToStr(state.svgCache.xformMisses))
+    }
     return stats
 }
 
@@ -1830,6 +2046,9 @@ pub fn purgePaintCaches(ui: mut &lexui.Ui, state: mut &PaintState) {
     state.linkMap = newFastMap[str, u64]()
     state.formWidgets = newFastMap[u32, u32]()
     state.openSelectNodeId = dom.NONE_NODE; state.openSelectAnchorId = u32(0); state.selectOverlayId = u32(0)
+    state.svgCache.clear()
+    state.styleCache = []; state.styleCacheGen = u64(0); state.styleCacheFontMapSz = -1; state.styleCacheWebSans = -1
+    state.textScratch = []; state.cullStackBuf = []
     state.cmdsBuf = []; state.overlaysBuf = []; state.fixedRootsBuf = []
     state.fCmdsBuf = []; state.fOverlaysBuf = []
 }
