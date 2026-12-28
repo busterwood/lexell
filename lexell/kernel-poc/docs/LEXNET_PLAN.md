@@ -1406,6 +1406,12 @@ at p99 and 4.7 ms at worst, and it had at least 13.9 ms of CPU in every 10 ms (o
 *Open, simulator only:* beside a team that sleeps 90 ms and bursts 30 ms, the longest wait is
 about 30 ms, the burst's length, and not under 10 ms: the team is owed what it did not use.
 
+*Checked on the kernel 2026-12-28* (same test, one round, old kernel beside new, virtual-only).
+Sleep-then-burst is the same as before shares: p99 about 30 ms when the waiting team also has
+busy threads (0.7 to 1.6 ms when it only has sleepers). Beside a hostile team that marks all
+its threads urgent, the other team gets about 44 % of the machine, not 50 %: the hostile one
+keeps the 25 % lead that its urgent allowance gives it (with both interactive, 50 %).
+
 A compiler fault was met: at `-O`, `var left = p.pot`, counted down in a loop that also reads
 `p.pot`, is read in its place. `cpuq.serverSettle` avoids it; the compiler is not fixed.
 
