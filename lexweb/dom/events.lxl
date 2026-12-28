@@ -186,6 +186,11 @@ pub type IntersectionObserverEntry = record {
 
 pub type EventRegistry = record {
     pub listeners:         []EventListener
+    pub listenerNextForNode: []i32
+    pub nodeListenerHead:  FastMap[u32, i32]
+    nodeListenerTail:      FastMap[u32, i32]
+    pub nodeEventMask:     FastMap[u32, u64]
+    pub captureListenerCount: int
     customEvents:          []str
     customEventMap:        SecureMap[str, u16]
     pub mutObservers:      []MutationObserverEntry
@@ -197,6 +202,11 @@ pub type EventRegistry = record {
 pub fn newEventRegistry(): EventRegistry {
     return EventRegistry{
         listeners: [],
+        listenerNextForNode: [],
+        nodeListenerHead: newFastMap[u32, i32](),
+        nodeListenerTail: newFastMap[u32, i32](),
+        nodeEventMask: newFastMap[u32, u64](),
+        captureListenerCount: 0,
         customEvents: [],
         customEventMap: newSecureMap[str, u16](),
         mutObservers: [],
@@ -251,25 +261,44 @@ pub fn (e: mut &EventRegistry) internEventType(name: &str): u16 {
 
 // ---------------------------------------------------------------- Listeners & Dispatch
 
+pub fn evTypeBit(eventTypeId: u16): u64 {
+    return u64(1) << int(eventTypeId & u16(63))
+}
+
 /// Registers a listener on any EventTarget handle (DOM nodeId or host handle >= HOST_TARGET_BASE).
 pub fn (e: mut &EventRegistry) addTargetListener(targetId: u32, eventTypeId: u16, flags: u16, jsFnSlot: u32) {
     if targetId == dom.NONE_NODE { return }
     let captureBit = flags & LISTENER_CAPTURE
-    // Deduplicate identical (targetId, eventTypeId, capture, jsFnSlot) per DOM spec
-    for i in 0..len(e.listeners) {
-        let l = e.listeners[i]
+    // Deduplicate identical (targetId, eventTypeId, capture, jsFnSlot) per DOM spec using O(target-listeners) chain
+    var cur = e.nodeListenerHead.getOr(&targetId, i32(-1))
+    while cur >= i32(0) {
+        let l = e.listeners[int(cur)]
         if (l.flags & LISTENER_REMOVED) == u16(0) &&
-           l.nodeId == targetId && l.eventTypeId == eventTypeId &&
+           l.eventTypeId == eventTypeId &&
            (l.flags & LISTENER_CAPTURE) == captureBit && l.jsFnSlot == jsFnSlot {
             return
         }
+        cur = e.listenerNextForNode[int(cur)]
     }
+    let idx = i32(len(e.listeners))
+    let cleanFlags = flags & (~LISTENER_REMOVED)
     append(mut &e.listeners, EventListener{
         nodeId: targetId,
         eventTypeId: eventTypeId,
-        flags: flags & (~LISTENER_REMOVED),
+        flags: cleanFlags,
         jsFnSlot: jsFnSlot
     })
+    append(mut &e.listenerNextForNode, i32(-1))
+    let prevTail = e.nodeListenerTail.getOr(&targetId, i32(-1))
+    if prevTail >= i32(0) {
+        e.listenerNextForNode[int(prevTail)] = idx
+    } else {
+        e.nodeListenerHead.put(targetId, idx)
+    }
+    e.nodeListenerTail.put(targetId, idx)
+    let prevMask = e.nodeEventMask.getOr(&targetId, u64(0))
+    e.nodeEventMask.put(targetId, prevMask | evTypeBit(eventTypeId))
+    if captureBit != u16(0) { e.captureListenerCount += 1 }
 }
 
 pub fn (e: mut &EventRegistry) addListener(arena: mut &dom.DomArena, nodeId: u32, eventTypeId: u16, flags: u16, jsFnSlot: u32) {
@@ -278,22 +307,42 @@ pub fn (e: mut &EventRegistry) addListener(arena: mut &dom.DomArena, nodeId: u32
     arena.nodes[int(nodeId)].flags |= dom.FLAG_HAS_LISTENERS
 }
 
-pub fn (e: mut &EventRegistry) clearTargetListeners(targetId: u32) {
-    for i in 0..len(e.listeners) {
-        if e.listeners[i].nodeId == targetId {
-            e.listeners[i].flags |= LISTENER_REMOVED
-        }
+pub fn (e: mut &EventRegistry) markListenerRemoved(li: int) {
+    if li < 0 || li >= len(e.listeners) { return }
+    let fl = e.listeners[li].flags
+    if (fl & LISTENER_REMOVED) != u16(0) { return }
+    e.listeners[li].flags = fl | LISTENER_REMOVED
+    if (fl & LISTENER_CAPTURE) != u16(0) && e.captureListenerCount > 0 {
+        e.captureListenerCount -= 1
     }
+}
+
+pub fn (e: mut &EventRegistry) clearTargetListeners(targetId: u32) {
+    var cur = e.nodeListenerHead.getOr(&targetId, i32(-1))
+    while cur >= i32(0) {
+        let fl = e.listeners[int(cur)].flags
+        if (fl & LISTENER_REMOVED) == u16(0) {
+            e.listeners[int(cur)].flags = fl | LISTENER_REMOVED
+            if (fl & LISTENER_CAPTURE) != u16(0) && e.captureListenerCount > 0 {
+                e.captureListenerCount -= 1
+            }
+        }
+        cur = e.listenerNextForNode[int(cur)]
+    }
+    let _rmM = e.nodeEventMask.remove(&targetId)
 }
 
 /// Returns active listener indices in `e.listeners` matching `(targetId, eventTypeId)`.
 pub fn (e: &EventRegistry) snapshotTargetListeners(targetId: u32, eventTypeId: u16): []int {
     var out: []int = []
-    for i in 0..len(e.listeners) {
-        let l = e.listeners[i]
-        if (l.flags & LISTENER_REMOVED) == u16(0) && l.nodeId == targetId && l.eventTypeId == eventTypeId {
-            append(mut &out, i)
+    if (e.nodeEventMask.getOr(&targetId, u64(0)) & evTypeBit(eventTypeId)) == u64(0) { return out }
+    var cur = e.nodeListenerHead.getOr(&targetId, i32(-1))
+    while cur >= i32(0) {
+        let l = e.listeners[int(cur)]
+        if (l.flags & LISTENER_REMOVED) == u16(0) && l.eventTypeId == eventTypeId {
+            append(mut &out, int(cur))
         }
+        cur = e.listenerNextForNode[int(cur)]
     }
     return out
 }
@@ -301,25 +350,32 @@ pub fn (e: &EventRegistry) snapshotTargetListeners(targetId: u32, eventTypeId: u
 /// Returns active listener `jsFnSlot`s matching `(targetId, eventTypeId)`.
 pub fn (e: &EventRegistry) snapshotTargetFnSlots(targetId: u32, eventTypeId: u16): []u32 {
     var out: []u32 = []
-    for i in 0..len(e.listeners) {
-        let l = e.listeners[i]
-        if (l.flags & LISTENER_REMOVED) == u16(0) && l.nodeId == targetId && l.eventTypeId == eventTypeId {
+    if (e.nodeEventMask.getOr(&targetId, u64(0)) & evTypeBit(eventTypeId)) == u64(0) { return out }
+    var cur = e.nodeListenerHead.getOr(&targetId, i32(-1))
+    while cur >= i32(0) {
+        let l = e.listeners[int(cur)]
+        if (l.flags & LISTENER_REMOVED) == u16(0) && l.eventTypeId == eventTypeId {
             append(mut &out, l.jsFnSlot)
         }
+        cur = e.listenerNextForNode[int(cur)]
     }
     return out
 }
 
 pub fn (e: mut &EventRegistry) removeListener(nodeId: u32, eventTypeId: u16, capture: bool, jsFnSlot: u32): bool {
+    if (e.nodeEventMask.getOr(&nodeId, u64(0)) & evTypeBit(eventTypeId)) == u64(0) { return false }
     let captureBit = if capture { LISTENER_CAPTURE } else { u16(0) }
-    for i in 0..len(e.listeners) {
-        let l = e.listeners[i]
+    var cur = e.nodeListenerHead.getOr(&nodeId, i32(-1))
+    while cur >= i32(0) {
+        let l = e.listeners[int(cur)]
         if (l.flags & LISTENER_REMOVED) == u16(0) &&
-           l.nodeId == nodeId && l.eventTypeId == eventTypeId &&
+           l.eventTypeId == eventTypeId &&
            (l.flags & LISTENER_CAPTURE) == captureBit && l.jsFnSlot == jsFnSlot {
-            e.listeners[i].flags |= LISTENER_REMOVED
+            e.listeners[int(cur)].flags |= LISTENER_REMOVED
+            if capture && e.captureListenerCount > 0 { e.captureListenerCount -= 1 }
             return true
         }
+        cur = e.listenerNextForNode[int(cur)]
     }
     return false
 }
