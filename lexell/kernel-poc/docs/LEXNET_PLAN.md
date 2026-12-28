@@ -1410,7 +1410,9 @@ about 30 ms, the burst's length, and not under 10 ms: the team is owed what it d
 Sleep-then-burst is the same as before shares: p99 about 30 ms when the waiting team also has
 busy threads (0.7 to 1.6 ms when it only has sleepers). Beside a hostile team that marks all
 its threads urgent, the other team gets about 44 % of the machine, not 50 %: the hostile one
-keeps the 25 % lead that its urgent allowance gives it (with both interactive, 50 %).
+kept the 25 % lead that its urgent allowance gave it (with both interactive, 50 %). Since then
+a team's urgent threads may lead by `urgent_pct` / 5 percent (`URGENT_LEAD_DIV`; network and
+disk count it as before): 5 % at the default, and the other team gets about 49 %.
 
 A compiler fault was met: at `-O`, `var left = p.pot`, counted down in a loop that also reads
 `p.pot`, is read in its place. `cpuq.serverSettle` avoids it; the compiler is not fixed.
