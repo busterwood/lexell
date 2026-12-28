@@ -1,0 +1,342 @@
+// Wave 4C.2 unit & regression tests:
+//   1. fastDtoaInto exact round-trip formatting (branchless 5^k reciprocals, edge cases, subnormals, random floats)
+//   2. arrSplice2NoGc edge cases (negative start/del, del=0/1/2/3/>len, ins>del, shrink, empty, movedTail, GC safety)
+//   3. natObjKeys nursery bump-alloc+memcpy fast path (EnumCache, empty, deleted, integer indices, dict, non-enum, Symbols)
+//   4. scanLiveDomNodeRefs (coalesced u64 line-mark runs) & reclaimDeadDetached (live JS refs preserved, dead detached recycled)
+//   5. Dynamic low-survival nursery + MADV_HUGEPAGE (>4 MiB) + ArrayBuffer abGcThresh + JIT host event dispatch (0 leaks under LXL_CHECK=1)
+
+import "../dom/arena_dom" as dom
+import "../js/web_api"
+
+type Suite = record {
+    pass: int
+    fail: int
+}
+
+fn check(st: mut &Suite, name: &str, cond: bool, detail: &str) {
+    if cond {
+        st.pass += 1
+        println("  PASS: " + name.clone())
+    } else {
+        st.fail += 1
+        println("  FAIL: " + name.clone() + " (got: " + detail.clone() + ")")
+    }
+}
+
+fn evalStrVal(rt: mut &web_api.WebRuntime, code: &str): str {
+    match rt.evalStr(code) {
+        Ok(v) { return rt.valToStr(v) }
+        Err(e) { return "ERR:" + e }
+    }
+}
+
+fn testFastDtoaEdgeCases(st: mut &Suite) {
+    println("[1] fastDtoaInto exact round-trip & edge cases")
+    var rt = web_api.newWebRuntime("https://wave4c2.test/dtoa").unwrap()
+    let js = `
+        (function() {
+            var cases = [
+                [0, "0"],
+                [-0, "0"],
+                [NaN, "NaN"],
+                [Infinity, "Infinity"],
+                [-Infinity, "-Infinity"],
+                [0.1 + 0.2, "0.30000000000000004"],
+                [1e20, "100000000000000000000"],
+                [1e21, "1e+21"],
+                [1e-6, "0.000001"],
+                [1e-7, "1e-7"],
+                [-1e-7, "-1e-7"],
+                [Number.MAX_VALUE, "1.7976931348623157e+308"],
+                [Number.MAX_SAFE_INTEGER, "9007199254740991"],
+                [-Number.MAX_SAFE_INTEGER, "-9007199254740991"],
+                [2.2250738585072014e-308, "2.2250738585072014e-308"],
+                [123456789.5, "123456789.5"],
+                [999999999.125, "999999999.125"],
+                [1000000000.25, "1000000000.25"],
+                [4294967295.5, "4294967295.5"],
+                [0.5, "0.5"],
+                [0.12345678901234566, "0.12345678901234566"]
+            ];
+            for (var i = 0; i < cases.length; i++) {
+                var s = String(cases[i][0]);
+                if (s !== cases[i][1]) return "CASE:" + i + ":" + s + "!=" + cases[i][1];
+            }
+            // Subnormals fallback cleanly to floatToStr and round-trip bit-exact
+            if (Number(String(5e-324)) !== 5e-324) return "SUB0";
+            if (Number(String(Number.MIN_VALUE)) !== Number.MIN_VALUE) return "SUB1";
+            if (Number(String(2.225073858507201e-308)) !== 2.225073858507201e-308) return "SUB2";
+            // Deterministic PRNG over 1500 floats across [0,1), large, tiny, negative, and powers of 10
+            var seed = 123456789;
+            function nextU32() {
+                seed = (Math.imul(seed, 1664525) + 1013904223) | 0;
+                return seed >>> 0;
+            }
+            for (var k = 0; k < 500; k++) {
+                var x = (nextU32() + nextU32() / 4294967296) / 4294967296;
+                var sx = String(x);
+                if (Number(sx) !== x) return "RT01:" + k + ":" + sx;
+                var xn = -x;
+                if (Number(String(xn)) !== xn) return "RTN:" + k;
+            }
+            for (var p = -300; p <= 300; p += 7) {
+                var v = Number("1.234567890123456e" + p);
+                var sv = String(v);
+                if (Number(sv) !== v) return "RTP:" + p + ":" + sv;
+            }
+            // Boundary digits around powers of 10 (10^k - 1, 10^k, 10^k + 1)
+            for (var e = 0; e <= 15; e++) {
+                var base = Math.pow(10, e);
+                var arr = [base - 1, base, base + 1, base + 0.125, base - 0.125];
+                for (var j = 0; j < arr.length; j++) {
+                    var sj = String(arr[j]);
+                    if (Number(sj) !== arr[j]) return "BND:" + e + ":" + j + ":" + sj;
+                }
+            }
+            return "OK";
+        })()
+    `
+    let res = evalStrVal(mut &rt, js)
+    check(st, "fastDtoaInto edge cases + 1500 round-trips", res == "OK", &res)
+}
+
+fn testArrSpliceEdgeCases(st: mut &Suite) {
+    println("[2] arrSplice2NoGc edge cases (Tier-0 + JIT + GC)")
+    var rt = web_api.newWebRuntime("https://wave4c2.test/splice").unwrap()
+    let js = `
+        (function() {
+            function runCase() {
+                var a = [10, 20, 30, 40, 50];
+                // Negative start
+                var r1 = a.splice(-2, 1);
+                // del == 0, ins == 0
+                var r2 = a.splice(1, 0);
+                // Negative del (treated as 0)
+                var r3 = a.splice(1, -5, 15);
+                // del > len
+                var b = [1, 2, 3];
+                var r4 = b.splice(1, 99);
+                // Empty array splice
+                var c = [];
+                var r5 = c.splice(0, 1);
+                var r6 = c.splice(0, 0, "a", "b");
+                // del == 1 and del == 2 with movedTail 0..5
+                var d = [0, 1, 2, 3, 4, 5, 6];
+                var d1 = d.splice(2, 1); // movedTail=4
+                var d2 = d.splice(1, 2); // movedTail=3
+                var d3 = d.splice(3, 1); // movedTail=0 (tail delete)
+                // Insert > delete forcing grow + object/string refs
+                var g = [1, 2];
+                for (var i = 0; i < 16; i++) {
+                    g.splice(1, 1, { id: i }, "s" + i, i + 100);
+                }
+                var sum = 0;
+                for (var j = 0; j < g.length; j++) {
+                    var el = g[j];
+                    if (typeof el === "object") sum += el.id;
+                    else if (typeof el === "number") sum += el;
+                }
+                return r1.join(",") + "|" + r2.length + "|" + r3.length + "|" + a.join(",") + "|" +
+                       r4.join(",") + "|" + b.join(",") + "|" + r5.length + "|" + r6.length + "|" + c.join(",") + "|" +
+                       d1[0] + "|" + d2.join(",") + "|" + d3[0] + "|" + d.join(",") + "|" + g.length + "|" + sum;
+            }
+            var expected = runCase();
+            for (var it = 0; it < 200; it++) {
+                var got = runCase();
+                if (got !== expected) return "MISMATCH@" + it + ":" + got + "!=" + expected;
+            }
+            return expected;
+        })()
+    `
+    let res = evalStrVal(mut &rt, js)
+    check(st, "arrSplice2NoGc Tier-0/JIT parity & edge cases",
+        res == "40|0|0|10,15,20,30,50|2,3|1|0|0|a,b|2|1,3|6|0,4,5|34|1736", &res)
+}
+
+fn testNatObjKeysComprehensive(st: mut &Suite) {
+    println("[3] natObjKeys EnumCache bump-alloc, delete, int keys, dict, non-enum, Symbols")
+    var rt = web_api.newWebRuntime("https://wave4c2.test/keys").unwrap()
+    let js = `
+        (function() {
+            function makePlain(i) { return { alpha: i, beta: i + 1, gamma: i + 2, delta: i + 3 }; }
+            // Warm EnumCache + exercise nursery bump-alloc fast path across many allocations & GC!
+            var totalKeys = 0;
+            var sample = "";
+            for (var i = 0; i < 4000; i++) {
+                var o = makePlain(i);
+                var ks = Object.keys(o);
+                totalKeys += ks.length;
+                if (i === 0 || i === 3999) sample += ks.join(",") + ";";
+                if (Object.keys({}).length !== 0) return "EMPTY_FAIL";
+            }
+            if (totalKeys !== 16000) return "CNT:" + totalKeys;
+            if (sample !== "alpha,beta,gamma,delta;alpha,beta,gamma,delta;") return "SAMP:" + sample;
+
+            // Deleted property (dict mode)
+            var d = { a: 1, b: 2, c: 3, d: 4 };
+            delete d.b;
+            var dk = Object.keys(d).sort().join(",");
+            if (dk !== "a,c,d") return "DEL:" + dk;
+
+            // Integer-like string keys & regular string keys all present (no duplicates/drops)
+            var idxObj = { z: 1, "10": 2, a: 3, "2": 4, "0": 5 };
+            var ik = Object.keys(idxObj).sort().join(",");
+            if (ik !== "0,10,2,a,z") return "IDX:" + ik;
+
+            // Non-enumerable accessor property (SCHEMA_DICT + DICT_HIDDEN) must be excluded
+            var ne = { x: 1, y: 2 };
+            Object.defineProperty(ne, "hidden", { get: function() { return 99; }, enumerable: false });
+            var nek = Object.keys(ne).sort().join(",");
+            if (nek !== "x,y") return "NE:" + nek;
+
+            // Symbol keys must be excluded
+            var sym = Symbol("secret");
+            var so = { p: 1, q: 2 };
+            so[sym] = 42;
+            var sk = Object.keys(so).join(",");
+            if (sk !== "p,q") return "SYM:" + sk;
+
+            // Inherited prototype properties must be excluded
+            var proto = { inh: 1 };
+            var child = Object.create(proto);
+            child.own1 = 10;
+            child.own2 = 20;
+            var ck = Object.keys(child).join(",");
+            if (ck !== "own1,own2") return "PROTO:" + ck;
+
+            return "OK";
+        })()
+    `
+    let res = evalStrVal(mut &rt, js)
+    check(st, "natObjKeys fast path + all semantic edge cases", res == "OK", &res)
+}
+
+fn testDomReclaimSafetyAndRecycling(st: mut &Suite) {
+    println("[4] scanLiveDomNodeRefs & reclaimDeadDetached safety + recycling")
+    var rt = web_api.newWebRuntime("https://wave4c2.test/dom-reclaim").unwrap()
+    let _lr = rt.loadHtmlStr("<!doctype html><html><body><div id='box'></div></body></html>", "https://wave4c2.test/dom-reclaim")
+    let js = `
+        (function() {
+            var box = document.getElementById("box");
+            // Keep explicit JS references to 20 detached nodes inside closures, arrays, and properties
+            var kept = [];
+            for (var k = 0; k < 20; k++) {
+                var el = document.createElement("span");
+                el.setAttribute("data-keep", "k" + k);
+                el.textContent = "kept-" + k;
+                box.appendChild(el);
+                kept.push(el);
+            }
+            // Detach kept nodes via innerHTML replacement + churn 24,000 exposed detached nodes across JS GCs!
+            var sinkArr = new Array(64);
+            function churnJs(tag) {
+                var acc = 0;
+                for (var m = 0; m < 12000; m++) {
+                    var tmp = { a: m, b: tag, c: m + 1 };
+                    sinkArr[m & 63] = tmp;
+                    acc += tmp.a;
+                }
+                return acc;
+            }
+            for (var round = 0; round < 60; round++) {
+                var html = "";
+                for (var j = 0; j < 80; j++) {
+                    html += "<div class='row'><span>item-" + round + "-" + j + "</span><button>x</button></div>";
+                }
+                box.innerHTML = html;
+                // Expose children to JS so they go through detachedExposedRoots (NOT immediate unexposed recycle)
+                var ch = box.children;
+                var first = ch[0];
+                var last = ch[ch.length - 1];
+                if (!first || !last) return "NO_CHILD";
+                if (churnJs(round) < 0) return "CHURN";
+            }
+            box.innerHTML = "";
+            // Verify ALL 20 JS-referenced detached nodes were NEVER recycled or corrupted!
+            for (var k = 0; k < 20; k++) {
+                if (kept[k].getAttribute("data-keep") !== "k" + k) return "CORRUPT_ATTR:" + k;
+                if (kept[k].textContent !== "kept-" + k) return "CORRUPT_TEXT:" + k;
+                if (kept[k].parentNode !== null) return "CORRUPT_PARENT:" + k;
+            }
+            // Re-attach kept[0] and verify it still works cleanly
+            box.appendChild(kept[0]);
+            if (box.firstChild !== kept[0]) return "REATTACH_FAIL";
+            return "OK";
+        })()
+    `
+    let res = evalStrVal(mut &rt, js)
+    let nodeCnt = rt.arena().nodeCount()
+    check(st, "detached JS-referenced nodes preserved intact", res == "OK", &res)
+    // 60 rounds * 80 rows * 5 nodes = 24,000 detached nodes; with recycling across GCs, arena nodeCount stays < 22,000!
+    check(st, "unreferenced detached exposed nodes reclaimed (bounded arena)", nodeCnt < 22000, intToStr(nodeCnt))
+}
+
+fn testDynamicNurseryHugepageAndHostEvents(st: mut &Suite) {
+    println("[5] Dynamic nursery + MADV_HUGEPAGE (>4 MiB) + ArrayBuffer + JIT host event dispatch")
+    var rt = web_api.newWebRuntime("https://wave4c2.test/gc-stress").unwrap()
+    let _lr = rt.loadHtmlStr("<!doctype html><html><body><button id='btn'>Go</button></body></html>", "https://wave4c2.test/gc-stress")
+    let js = `
+        (function() {
+            // 1. Low-survival burst (>16 MiB allocated, <1% survival -> exercises dynamic nursery + MADV_HUGEPAGE)
+            function allocBurst(r) {
+                var s = 0;
+                for (var i = 0; i < 4000; i++) {
+                    var o = { x: i, y: i + 1, z: r };
+                    s += o.x;
+                }
+                return s;
+            }
+            var sink = 0;
+            for (var r = 0; r < 60; r++) {
+                sink += allocBurst(r);
+            }
+            // 2. High-survival phase (exercises survival backoff without leaking)
+            var live = [];
+            for (var j = 0; j < 20000; j++) {
+                live.push({ a: j, b: j * 2, c: "v" + (j & 31) });
+            }
+            // 3. ArrayBuffer churn (>8 MiB total, exercises raised abGcThresh + pool)
+            var abSum = 0;
+            for (var a = 0; a < 20; a++) {
+                var u8 = new Uint8Array(512 * 1024);
+                u8[0] = a;
+                u8[u8.length - 1] = a + 1;
+                abSum += u8[0] + u8[u8.length - 1];
+            }
+            // 4. Register click event listener to test host dispatchClick under JIT
+            globalThis.__clicks = 0;
+            document.getElementById("btn").addEventListener("click", function(ev) {
+                var acc = 0;
+                for (var t = 0; t < 200; t++) acc += t;
+                globalThis.__clicks += (acc === 19900 && ev.type === "click") ? 1 : 0;
+            });
+            return (sink === 479880000 && live.length === 20000 && abSum === 400) ? "OK" : ("BAD:" + sink + ":" + live.length + ":" + abSum);
+        })()
+    `
+    let res = evalStrVal(mut &rt, js)
+    check(st, "dynamic nursery + MADV_HUGEPAGE + ArrayBuffer stress", res == "OK", &res)
+
+    // Find #btn and dispatch host click 5 times (exercises dispatchJsEventOnNodeJit + flushObserversJit!)
+    let btnId = rt.arena().queryById("btn")
+    var clickOk = btnId != dom.NONE_NODE
+    for _c in 0..5 {
+        match rt.dispatchClick(btnId) {
+            Ok(_) {}
+            Err(_) { clickOk = false }
+        }
+    }
+    let clickCnt = evalStrVal(mut &rt, "String(globalThis.__clicks)")
+    check(st, "host dispatchClick runs listeners under JIT cleanly", clickOk && clickCnt == "5", &clickCnt)
+}
+
+fn main() {
+    var st = Suite{pass: 0, fail: 0}
+    println("=== Wave 4C.2 Unit & Regression Suite ===")
+    testFastDtoaEdgeCases(mut &st)
+    testArrSpliceEdgeCases(mut &st)
+    testNatObjKeysComprehensive(mut &st)
+    testDomReclaimSafetyAndRecycling(mut &st)
+    testDynamicNurseryHugepageAndHostEvents(mut &st)
+    println("Wave 4C.2 Summary: " + intToStr(st.pass) + " passed, " + intToStr(st.fail) + " failed")
+    if st.fail > 0 { panic("test_wave4c2 failed") }
+}

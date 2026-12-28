@@ -43,6 +43,9 @@ extern "c" fn cCallocCage(nmemb: int, size: int): ptr as "calloc"
 extern "c" fn cFreeCage(p: ptr) as "free"
 
 const MADV_DONTNEED: int = 4
+const MADV_HUGEPAGE: int = 14
+const GC_SCRATCH_LOW_SURV_IDX: int = 384 // gcScratch u32[384]: consecutive low-survival minor GC streak
+const GC_SCRATCH_HUGE_IDX: int     = 385 // gcScratch u32[385]: count of 2 MiB Immix chunks already MADV_HUGEPAGE'd
 
 pub fn peekI32(p: ptr, i: int): int { return cPeekI32(p, i) }
 
@@ -196,6 +199,7 @@ pub const IMMIX_BLK_YOUNG: byte       = 3
 pub const IMMIX_STICKY_BUDGET_MIN: int = 4 * 1024 * 1024
 pub const IMMIX_STICKY_BUDGET_MAX: int = 8 * 1024 * 1024
 const IMMIX_STICKY_BUDGET_LARGE_MAX: int = 16 * 1024 * 1024
+const IMMIX_STICKY_BUDGET_LOW_SURV_MAX: int = 32 * 1024 * 1024
 pub const IMMIX_HIGH_SURV_PCT: int     = 35
 pub const IMMIX_HIGH_SURV_STREAK: int  = 2
 pub const IMMIX_SKIP_WINDOW_BYTES: int = 8 * 1024 * 1024
@@ -984,7 +988,7 @@ pub fn newHeap(): Heap {
         freeArrayBufs: withCapacity(16),
         abPool: withCapacity(16),
         abPoolBytes: 0,
-        abGcThresh: 4 * 1024 * 1024,
+        abGcThresh: 16 * 1024 * 1024,
         abLiveBytes: 0,
         sweptArrayBufs: 0,
         biPool: withCapacity(16),
@@ -2860,11 +2864,6 @@ pub fn (h: mut &Heap) commitAsciiArenaStr(base: int, outLen: int): js_val.JsVal 
     h.strDataTop = (base + outLen + 7) & (~7)
     let id = h.takeHeapStrSlot()
     h.heapStrs[id].byteLen = u32(outLen)
-    h.heapStrs[id].hash = u32(0)
-    h.heapStrs[id].extCap = u32(0)
-    if len(&h.heapStrs[id].text) != 0 { h.heapStrs[id].text = "" }
-    h.heapStrs[id].left = js_val.JS_UNDEF
-    h.heapStrs[id].right = js_val.JS_UNDEF
     let isBlack = h.gcPhase == GC_MARK || (h.gcPhase == GC_SWEEP_STR && id >= h.sweepStrCursor && id < h.sweepStrLimit)
     if id < HSTR_FLAT_HALF {
         var fl = HSTR_ALIVE | HSTR_ASCII | HSTR_FLAT_CACHED
@@ -5385,17 +5384,24 @@ pub fn (h: mut &Heap) arrSplice2NoGc(arrBits: js_val.JsVal, startIn: int, delIn:
     h.nurseryTop = newTop
     cPokeI32(cage, int(CAGE_NURSERY_TOP_OFF >> 2), int(newTop))
     let oldFl = cPeekI32(cage, aoW + 4)
-    let remW = int(remOff >> 2)
-    cPokeI32(cage, remW, int(SCHEMA_ARRAY))
-    cPokeI32(cage, remW + 1, int(bufOff))
-    cPokeI32(cage, remW + 2, del); cPokeI32(cage, remW + 3, 0x7FF90000)
-    cPokeI32(cage, remW + 4, if del > 0 { oldFl & (7 | int(ARR_FLAG_MAY_HOLE)) } else { 0 }); cPokeI32(cage, remW + 5, 0x7FF90000)
-    cPokeI32(cage, remW + 6, 0); cPokeI32(cage, remW + 7, 0x7FF90000)
+    let remQ = int(remOff >> 3)
+    pokeU64(cage, remQ, (u64(bufOff) << 32) | u64(SCHEMA_ARRAY))
+    pokeU64(cage, remQ + 1, u64(0x7FF9000000000000) | u64(u32(del)))
+    let remFl = if del > 0 { oldFl & (7 | int(ARR_FLAG_MAY_HOLE)) } else { 0 }
+    pokeU64(cage, remQ + 2, u64(0x7FF9000000000000) | u64(u32(remFl)))
+    pokeU64(cage, remQ + 3, u64(0x7FF9000000000000))
     if del > 0 {
-        let bufW = int(bufOff >> 2)
-        cPokeI32(cage, bufW, int(remOff))
-        cPokeI32(cage, bufW + 1, del)
-        let _cp = cMemcpyAddr(cageAddr + int(bufOff) + 8, cageAddr + int(srcBuf) + 8 + start * 8, del * 8)
+        pokeU64(cage, int(bufOff >> 3), (u64(u32(del)) << 32) | u64(remOff))
+        if del == 1 {
+            pokeU64(cage, int(bufOff >> 3) + 1, peekU64(cage, int(srcBuf >> 3) + 1 + start))
+        } else if del == 2 {
+            let bQ = int(bufOff >> 3) + 1
+            let sQ0 = int(srcBuf >> 3) + 1 + start
+            pokeU64(cage, bQ, peekU64(cage, sQ0))
+            pokeU64(cage, bQ + 1, peekU64(cage, sQ0 + 1))
+        } else {
+            let _cp = cMemcpyAddr(cageAddr + int(bufOff) + 8, cageAddr + int(srcBuf) + 8 + start * 8, del * 8)
+        }
     }
     if needGrow {
         let tail = n - (start + del)
@@ -5434,7 +5440,14 @@ pub fn (h: mut &Heap) arrSplice2NoGc(arrBits: js_val.JsVal, startIn: int, delIn:
             let remSrc = srcCap - (start + del)
             movedTail = if remSrc < tail { remSrc } else { tail }
             if movedTail > 0 {
-                let _mv = cMemmoveAddr(cageAddr + int(srcBuf) + 8 + (start + insCount) * 8, cageAddr + int(srcBuf) + 8 + (start + del) * 8, movedTail * 8)
+                if movedTail <= 4 && insCount < del {
+                    let sBase = int(srcBuf >> 3) + 1 + start
+                    for mi in 0..movedTail {
+                        pokeU64(cage, sBase + insCount + mi, peekU64(cage, sBase + del + mi))
+                    }
+                } else {
+                    let _mv = cMemmoveAddr(cageAddr + int(srcBuf) + 8 + (start + insCount) * 8, cageAddr + int(srcBuf) + 8 + (start + del) * 8, movedTail * 8)
+                }
             }
         }
         if insCount > 0 {
@@ -5463,8 +5476,7 @@ pub fn (h: mut &Heap) arrSplice2NoGc(arrBits: js_val.JsVal, startIn: int, delIn:
             let holeStart = if insCount == del || newLen < start + insCount + movedTail { newLen } else { start + insCount + movedTail }
             let holeCnt = holeEnd - holeStart
             if holeCnt == 1 {
-                let hw = int(srcBuf >> 2) + 2 + (holeStart << 1)
-                cPokeI32(cage, hw, 5); cPokeI32(cage, hw + 1, 0x7FFB0000)
+                pokeU64(cage, int(srcBuf >> 3) + 1 + holeStart, js_val.JS_HOLE)
             } else if holeCnt > 1 {
                 h.fillHoles(srcBuf + u32(8 + holeStart * 8), holeCnt)
             }
@@ -6666,6 +6678,18 @@ fn (h: mut &Heap) immixNextHoleRaw(needLines: int, maxSpanBlks: int, budgetLim: 
                 append(mut &h.immixBlockLiveLines, byte(0))
             }
             if h.immixHighBlock > h.immixMaxHighBlock { h.immixMaxHighBlock = h.immixHighBlock }
+            // Selective MADV_HUGEPAGE (14) per 2 MiB aligned chunk above 4 MiB BEFORE first touch!
+            if h.immixHighBlock >= 128 && !isNull(h.gcScratch) {
+                let firstChunk = (h.cageAddr + int(IMMIX_BASE) + 4 * 1024 * 1024 + 0x1FFFFF) & (~0x1FFFFF)
+                let curTopAddr = h.cageAddr + int(IMMIX_BASE) + (h.immixHighBlock << IMMIX_BLOCK_SHIFT)
+                let immixEndAddr = h.cageAddr + int(IMMIX_END)
+                var adv = cPeekI32(h.gcScratch, GC_SCRATCH_HUGE_IDX)
+                while firstChunk + adv * 2097152 < curTopAddr + 2097152 && firstChunk + (adv + 1) * 2097152 <= immixEndAddr {
+                    let _mh = cMadviseAddr(firstChunk + adv * 2097152, 2097152, MADV_HUGEPAGE)
+                    adv += 1
+                }
+                cPokeI32(h.gcScratch, GC_SCRATCH_HUGE_IDX, adv)
+            }
         }
         let blkBase = IMMIX_BASE + u32(blk << IMMIX_BLOCK_SHIFT)
         let spanBytes = u32(nBlks << IMMIX_BLOCK_SHIFT)
@@ -7330,28 +7354,49 @@ pub fn (h: mut &Heap) collectImmixSticky(stackBase: ptr, activeRbx: ptr): GcStat
     h.immixCurBlk = -1
     h.immixCurLineCursor = 0
 
-    // Adaptive sticky budget: 4..8 MiB inside L3 cache for small heaps, up to 16 MiB for large old-gen heaps (Havlak).
+    // Adaptive sticky budget: 4..8 MiB inside L3 cache for small heaps, dynamically up to 24 MiB on
+    // sustained low-survival (<12%) alloc bursts (EarleyBoyer), up to 16 MiB for large old-gen heaps (Havlak).
     if h.immixStickyBudget >= IMMIX_STICKY_BUDGET_MIN {
         let survBytes = markedCount * 32
         let survPct = if prevYoungBytes > 0 { survBytes * 100 / prevYoungBytes } else { 0 }
         let liveBytes = h.immixLiveLinesTotal * 256
         var newBud = IMMIX_STICKY_BUDGET_MIN
-        if prevYoungBytes > 0 && survPct < 25 {
+        if prevYoungBytes > 0 && survPct < 12 {
+            var streak = if !isNull(h.gcScratch) { cPeekI32(h.gcScratch, GC_SCRATCH_LOW_SURV_IDX) } else { 0 }
+            if prevYoungBytes >= IMMIX_STICKY_BUDGET_MAX { streak += 1 }
+            if streak > 16 { streak = 16 }
+            if !isNull(h.gcScratch) { cPokeI32(h.gcScratch, GC_SCRATCH_LOW_SURV_IDX, streak) }
             newBud = IMMIX_STICKY_BUDGET_MAX
+            let capBud = if survPct < 8 { IMMIX_STICKY_BUDGET_LOW_SURV_MAX } else { 24 * 1024 * 1024 }
+            if streak >= 4 {
+                let grown = if survPct < 8 { h.immixStickyBudget << 1 } else { h.immixStickyBudget + (h.immixStickyBudget >> 1) }
+                if grown > newBud { newBud = grown }
+                if newBud > capBud { newBud = capBud }
+            }
             if h.immixLiveBlocks >= 512 {
                 let scaled = liveBytes / 6
                 if scaled > newBud { newBud = scaled }
-                if newBud > IMMIX_STICKY_BUDGET_LARGE_MAX { newBud = IMMIX_STICKY_BUDGET_LARGE_MAX }
+                if newBud > capBud { newBud = capBud }
             }
-        } else if h.immixLiveBlocks >= 512 && prevYoungBytes > 0 && survPct < 45 {
-            newBud = liveBytes / 6
-            if newBud < 6 * 1024 * 1024 { newBud = 6 * 1024 * 1024 }
-            if newBud > IMMIX_STICKY_BUDGET_LARGE_MAX { newBud = IMMIX_STICKY_BUDGET_LARGE_MAX }
-        } else if h.immixLiveBlocks >= 512 {
-            // Keep high-survival sticky pauses <= 1-2ms for SplayLatency while amortizing dirty-card scans!
-            newBud = liveBytes / 10
-            if newBud < 4 * 1024 * 1024 { newBud = 4 * 1024 * 1024 }
-            if newBud > 6 * 1024 * 1024 { newBud = 6 * 1024 * 1024 }
+        } else {
+            if !isNull(h.gcScratch) { cPokeI32(h.gcScratch, GC_SCRATCH_LOW_SURV_IDX, 0) }
+            if prevYoungBytes > 0 && survPct < 25 {
+                newBud = IMMIX_STICKY_BUDGET_MAX
+                if h.immixLiveBlocks >= 512 {
+                    let scaled = liveBytes / 6
+                    if scaled > newBud { newBud = scaled }
+                    if newBud > IMMIX_STICKY_BUDGET_LARGE_MAX { newBud = IMMIX_STICKY_BUDGET_LARGE_MAX }
+                }
+            } else if h.immixLiveBlocks >= 512 && prevYoungBytes > 0 && survPct < 45 {
+                newBud = liveBytes / 6
+                if newBud < 6 * 1024 * 1024 { newBud = 6 * 1024 * 1024 }
+                if newBud > IMMIX_STICKY_BUDGET_LARGE_MAX { newBud = IMMIX_STICKY_BUDGET_LARGE_MAX }
+            } else if h.immixLiveBlocks >= 512 {
+                // Keep high-survival sticky pauses <= 1-2ms for SplayLatency while amortizing dirty-card scans!
+                newBud = liveBytes / 10
+                if newBud < 4 * 1024 * 1024 { newBud = 4 * 1024 * 1024 }
+                if newBud > 6 * 1024 * 1024 { newBud = 6 * 1024 * 1024 }
+            }
         }
         if h.maxHeapBytes > 0 && newBud > h.maxHeapBytes / 8 {
             newBud = h.maxHeapBytes / 8
@@ -8303,8 +8348,13 @@ fn (h: mut &Heap) finishImmixMajorMark(stackBase: ptr, activeRbx: ptr) {
             }
         }
     }
+    let abFloor = if h.maxHeapBytes > 0 && h.maxHeapBytes / 8 < 16 * 1024 * 1024 {
+        if h.maxHeapBytes / 8 > 4 * 1024 * 1024 { h.maxHeapBytes / 8 } else { 4 * 1024 * 1024 }
+    } else {
+        16 * 1024 * 1024
+    }
     let nextAbT = h.abLiveBytes * 2
-    h.abGcThresh = if nextAbT > 4 * 1024 * 1024 { nextAbT } else { 4 * 1024 * 1024 }
+    h.abGcThresh = if nextAbT > abFloor { nextAbT } else { abFloor }
 
     // 3b. Sweep off-cage Heap BigInt pool (Major-GC-only)
     if len(h.biPool) > 0 {
