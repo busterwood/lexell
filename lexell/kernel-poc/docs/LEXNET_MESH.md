@@ -217,7 +217,8 @@ waits, and a promotion that falls into that time is tried again.
   `admin nodes` and `/status` show each node's state.
 - When all members have `1`, the leader sets `lexnet_require_src_slot`: the source slot
   can be trusted then, because it arrives sealed. A member without `1` (off, or a new or
-  older one) lifts it.
+  older one) lifts it. The key changes nothing that is refused: a route with `allow_from`
+  always requires the slot, so that a node older than `allow_from` cannot call it over TCP.
 
 ## 8. Cost
 

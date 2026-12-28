@@ -334,9 +334,23 @@ fragmentation. A connection to `node:port`, or to an address outside, has no suc
 
 - Moving from a kernel without these features **needs a reboot**. A live upgrade is refused,
   and LexPlex reports it. Reboot the nodes one at a time.
-- **Upgrade every node before you rely on rules.** An older node knows nothing of `allow_from`,
-  `egress` or `ingress_from` and runs the service without them. While the leader is older,
-  rules in a deploy are dropped: deploy again after the upgrade.
+- **Rules need every node upgraded.** A deploy or a rollback of a service with `allow_from`,
+  `egress` or `ingress_from` is refused while any node runs an older LexPlex or kernel, and the
+  error names the node. All nodes count, because callers and HTTP ingress are on any of them.
+  A node that is down is not asked, unless the service would run on it. Services without rules
+  deploy and run as usual, so a rolling upgrade goes on.
+- **What older software does on its own cannot be changed by the newer nodes:**
+  - An older leader drops the rules from a deploy or a rollback and says nothing. The new
+    `lexctl` asks the leader before a deploy and refuses. A rollback and your own API client do
+    not ask, and an older `lexctl` does not send the rules at all. After the upgrade, deploy
+    such services again.
+  - An older node added to a cluster, or put back on one, while services have rules does not
+    enforce them for what it does itself. Upgraded nodes refuse its TCP calls to a service that
+    has `allow_from`. Its UDP to such a service gets through, and its HTTP ingress lets in
+    clients that `ingress_from` keeps out. **Do not add or downgrade a node to an older version
+    while services have rules.**
+- A LexPlex on an older kernel is not a supported pair. It answers that it cannot enforce
+  rules, and does not start a service that has them.
 - A service deployed before the upgrade has no identity of its own in the rules until it is
   deployed again (see section 3).
 - A node that cannot seal stays as before, and so does traffic with it. Once a node has sealing
