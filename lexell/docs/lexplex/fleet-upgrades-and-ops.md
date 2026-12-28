@@ -59,11 +59,13 @@ drained:
   stay. Nothing is stopped or moved, and all replicas of a service run on one node, so **those
   services are unavailable** until you deploy them to another node or undrain.
 - A deploy or rollback to the node is refused.
-- A leased service does not fail over to a standby on it. It does once the node is undrained,
-  if the primary is still gone.
+- **Failover still happens.** If a leased service's primary is gone and its standby is on the
+  drained node, the standby takes over, gets connections there, and the node's console says so.
+  A drain never turns a dead primary into an outage. A service that has failed over stays
+  reachable on a drained node until it is deployed again.
 
 Nodes that run an older LexPlex ignore this: their own callers and HTTP ingress still reach
-the drained node. While the leader is older, deploys to it and failovers onto it go ahead. A
+the drained node. While the leader is older, deploys to it go ahead. A
 `drain` that an older node handles (because it was asked, or led) is kept in its memory only,
 though the answer looks the same, and it has no `undrain`. Upgrade all nodes before you rely
 on it.

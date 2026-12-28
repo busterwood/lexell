@@ -761,6 +761,17 @@ fn syncClusterCatalogToRuntime(node: &raft.RaftNode, rtSt: &task.Shared[RuntimeS
         }
     })
     var vipChanged = haveRows && forgetRemovedRoutes(&svcRows, rtSt, dnsSt)
+    // An older leader's failover does not mark its route, but its lease says promoted.
+    for kv in &svcRows {
+        if !strings.startsWith(&kv.key, "lease/") { continue }
+        match json.decode[conf.LeaseInitReq](&kv.val) {
+            Ok(l) {
+                if !conf.optBool(&l.promoted, false) { continue }
+                rtSt.with(fn(r: mut &RuntimeState) { if noteFailedOver(r, l.serviceId, l.generation) { vipChanged = true } })
+            }
+            Err(_) {}
+        }
+    }
     for kv in &svcRows {
         if strings.startsWith(&kv.key, "vip/route/") {
             match json.decode[conf.VipSyncReq](&kv.val) {
@@ -795,7 +806,19 @@ fn syncClusterCatalogToRuntime(node: &raft.RaftNode, rtSt: &task.Shared[RuntimeS
 }
 
 // A drained node is a row "drain/<node>" in CAT_META: every node leaves its routes out of
-// the VIP table, and no deploy or failover goes to it.
+// the VIP table, and no deploy goes to it. A failover does: a drain must not turn a dead
+// primary into an outage, so the route a failover makes stays. It is known by its
+// generation, so that the service's next deploy makes an ordinary route again.
+pub fn noteFailedOver(r: mut &RuntimeState, serviceId: int, generation: int): bool {
+    if r.failedOver.getOr(&serviceId, -1) == generation { return false }
+    r.failedOver.put(serviceId, generation)
+    return true
+}
+
+// Whether a drain takes this route out.
+pub fn drainedRoute(r: &RuntimeState, x: &VipEntry): bool {
+    return r.drainedNodes.has(&x.targetNode) && r.failedOver.getOr(&x.serviceId, -1) != x.generation
+}
 pub const DRAIN_PREFIX: str = "drain/"
 
 pub fn drainedIn(meta: &[]raft.CatalogKV): FastMap[int, bool] {
@@ -839,7 +862,10 @@ fn forgetRemovedRoutes(
                 append(mut &keep, x)
             }
             r.vipRoutes = keep
-            if !idUsed { r.vipAclMeta.remove(&k.serviceId.toStr()) }
+            if !idUsed {
+                r.vipAclMeta.remove(&k.serviceId.toStr())
+                r.failedOver.remove(&k.serviceId)
+            }
             r.vipSvcNames.remove(name)
             if r.clusterLease.svcName == name { r.clusterLease = emptyClusterLease() }
             var history: []ManifestTrack = []
@@ -1397,6 +1423,7 @@ pub type RuntimeState = record {
     pub serviceLogs: FastMap[str, ServiceLogRing]
     pub logPipes: []ServiceLogPipe
     pub drainedNodes: FastMap[int, bool]
+    pub failedOver: FastMap[int, int]   // by service id, the generation a failover gave its route
     pub svcSlots: FastMap[str, int]
     pub requireSrcSlot: bool
     pub nodeWeights: []int      // as in the published VIP table
@@ -1805,7 +1832,7 @@ fn buildAndSetVipTable(rt: &task.Shared[RuntimeState], gossipSt: &task.Shared[go
             // A drained node's service gets no connections, so its routes are left out. One
             // with allow_from stays, under an address that nothing connects to: a node that
             // receives a call finds who may make it by the service's route.
-            if r.drainedNodes.has(&x.targetNode) {
+            if drainedRoute(r, &x) {
                 if row.isNone() { continue }
                 x.vipIp = PARKED_VIP
             }
@@ -1939,6 +1966,8 @@ pub fn applyVipSyncReq(
     var skipStale = false
     var sameRoute = false
     var sameSvcName = len(svcName) == 0
+    let failover = conf.optBool(&vReq.failover, false)
+    var newFailover = false
     var entry = VipEntry{
         vipIp: vipIpU32, vipPort: u16(vReq.vipPort),
         targetNode: vReq.targetNode, targetIp: tgtIpU32, targetPort: u16(vReq.targetPort),
@@ -1949,6 +1978,7 @@ pub fn applyVipSyncReq(
         exposeIngress: exposeIng, ingressPort: conf.optInt(&vReq.ingressPort, 0)
     }
     rtSt.with(fn(r: mut &RuntimeState) {
+        if failover { newFailover = noteFailedOver(r, svcIdVal, genVal) }
         if ownerTid > 0 && len(r.teams.keys()) > 0 {
             allowedMask = computeAllowedTeamsMask(&r.teams, ownerTid, &ownerTName, &shortN, &visCopy)
         }
@@ -1999,7 +2029,7 @@ pub fn applyVipSyncReq(
     if skipStale {
         return Ok(VipSyncResult{changed: false, rc: 0})
     }
-    if !applyNow && sameRoute && sameSvcName {
+    if !applyNow && sameRoute && sameSvcName && !newFailover {
         var sameDns = true
         if len(svcName) > 0 && entry.vipIp != u32(0) {
             let dnsKey = dns.svcKeyToDnsKey(&svcName)
@@ -3033,7 +3063,6 @@ fn promotionBasis(
 
 pub fn leaseAndFailoverTask(arg: LeaseTaskArg): int {
     let LeaseTaskArg{cfg: cfg, clusterPeers: cp, mbox: mbox, gossip: gossipSt, dns: dnsSt, stopFlag: stopFlag, rt: rt} = move(arg)
-    var heldFor = ""        // the failover said to be waiting for an undrain
     while !conf.isStopping(&stopFlag) {
         let nowMs = time.monotonicNs() / 1000000
         var myRole = 0
@@ -3205,22 +3234,8 @@ pub fn leaseAndFailoverTask(arg: LeaseTaskArg): int {
             }
         }
 
-        var overdue = leaseActive && !leasePromoted && myRole == raft.ROLE_LEADER && aliveCount >= 2 &&
-                      !priAlive && nowMs > leaseExpMs + guardMs && stbNode >= 0
-        if overdue {
-            var drained = false
-            rt.with(fn(r: mut &RuntimeState) { drained = r.drainedNodes.has(&stbNode) })
-            if drained {
-                if heldFor != svcName {
-                    println("[lexplex node " + cfg.nodeId.toStr() + "] no failover of " + svcName + " while its standby's node " +
-                            stbNode.toStr() + " is drained")
-                    let _fl = io.flushStdout()
-                    heldFor = svcName.clone()
-                }
-                overdue = false
-            }
-        }
-        if overdue {
+        if leaseActive && !leasePromoted && myRole == raft.ROLE_LEADER && aliveCount >= 2 &&
+           !priAlive && nowMs > leaseExpMs + guardMs && stbNode >= 0 {
             let tPromoStartNs = time.monotonicNs()
             var decided = promotionBasis(&mbox, &rt, &svcName, gen, leasePrimary, stbNode, stbReplPort)
             let stbAt = if decided.isSome() { findClusterPeerIp(&cp, stbNode) } else { None }
@@ -3246,7 +3261,10 @@ pub fn leaseAndFailoverTask(arg: LeaseTaskArg): int {
                         var ingPort = 0
                         var existingMask: u64 = u64(1)
                         var haveExistingMask = false
+                        var onDrained = false
                         rt.with(fn(r: mut &RuntimeState) {
+                            let _new = noteFailedOver(r, svcId, newGen)
+                            onDrained = r.drainedNodes.has(&stbNode)
                             match r.vipAclMeta.get(&svcId.toStr()) {
                                 Some(m) {
                                     ownerTid = m.ownerTeamId
@@ -3276,6 +3294,12 @@ pub fn leaseAndFailoverTask(arg: LeaseTaskArg): int {
                                 haveExistingMask = true
                             }
                         })
+                        if onDrained {
+                            println("[lexplex node " + cfg.nodeId.toStr() + "] failing over " + svcName + " onto node " +
+                                    stbNode.toStr() + " although it is DRAINED: its primary is gone. The service is routed there " +
+                                    "until it is deployed again")
+                            let _fd = io.flushStdout()
+                        }
                         let allowedMask = if haveExistingMask { existingMask } else { u64(1) }
                         let vReqObj = conf.VipSyncReq{
                             name: Some(svcName.clone()),
@@ -3296,7 +3320,8 @@ pub fn leaseAndFailoverTask(arg: LeaseTaskArg): int {
                             allowFrom: if len(allowFromCopy) > 0 { Some(allowFromCopy) } else { None },
                             allowedTeamsMaskHex: Some(conf.u64ToHex(allowedMask)),
                             exposeIngress: Some(exposeIng),
-                            ingressPort: Some(ingPort)
+                            ingressPort: Some(ingPort),
+                            failover: Some(true)
                         }
                         let vBody = json.encode(&vReqObj)
                         let peers = snapshotClusterPeers(&cp)

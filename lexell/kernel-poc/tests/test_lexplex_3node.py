@@ -903,6 +903,8 @@ def test_gate49b_nonstop_failover_and_partition_policies(tmpdir: Path, kbuild: P
         if "GATE49_NODE_CLEAN_EXIT" not in full_logs[i]:
             raise RuntimeError(f"Gate 49B surviving Node {i} missing GATE49_NODE_CLEAN_EXIT\n{full_logs[i]}")
 
+    if not any("although it is DRAINED" in log for log in full_logs):
+        raise RuntimeError("Gate 49B: no node said that it failed over onto a drained node")
     if "GATE49_SURVIVE_PARTITION_PASS" not in full_logs[2]:
         raise RuntimeError(f"Gate 49B Node 2 missing GATE49_SURVIVE_PARTITION_PASS:\n{full_logs[2]}")
     if "GATE49_STEP2_WRITES_PASS" not in full_logs[0] or "GATE49_PROBE_PASS" not in full_logs[0]:
