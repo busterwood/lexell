@@ -17,6 +17,7 @@ import "math"
 import "strings"
 import "time"
 import "./js_val"
+import "./js_bigint"
 import "./js_gc_x64"
 import "./js_xray"
 
@@ -256,6 +257,7 @@ pub const SCHEMA_WEAKSET: u32      = 24
 pub const SCHEMA_PROXY: u32        = 25
 pub const SCHEMA_GENERATOR: u32    = 26
 pub const SCHEMA_DATAVIEW: u32     = 27
+pub const SCHEMA_BIGINT: u32       = 28
 pub const FIRST_USER_SCHEMA: u32   = 32
 pub const SHAPE_FORWARDED: u32     = 0xFFFFFFFF
 
@@ -336,6 +338,13 @@ pub type PooledAbSlab = value record {
     pub data: ptr
     pub addr: int
     pub capBytes: int
+}
+
+pub type BigIntSlot = value record {
+    pub data: js_bigint.BigIntData
+    pub hash: u32
+    pub alive: bool
+    pub marked: bool
 }
 
 pub type Heap = record {
@@ -447,6 +456,7 @@ pub type Heap = record {
     pub weakSetProtoOff: u32
     pub genProtoOff: u32
     pub dataViewProtoOff: u32
+    pub bigIntProtoOff: u32
     pub mathOff: u32
     pub forInCacheShape: u32
     pub forInCacheArrVal: js_val.JsVal
@@ -528,6 +538,10 @@ pub type Heap = record {
     pub abGcThresh: int
     pub abLiveBytes: int
     pub sweptArrayBufs: int
+    pub biPool: []BigIntSlot
+    pub freeBiIds: []u32
+    pub biGcThresh: int
+    pub sweptBigInts: int
     // Sticky-Immix Non-Copying Collector
     pub immixObjMark: ptr
     pub immixObjMarkAddr: int
@@ -810,6 +824,7 @@ pub fn newHeap(): Heap {
         weakSetProtoOff: u32(0),
         genProtoOff: u32(0),
         dataViewProtoOff: u32(0),
+        bigIntProtoOff: u32(0),
         mathOff: u32(0),
         forInCacheShape: js_val.NO_SHAPE,
         forInCacheArrVal: js_val.JS_UNDEF,
@@ -884,6 +899,10 @@ pub fn newHeap(): Heap {
         abGcThresh: 4 * 1024 * 1024,
         abLiveBytes: 0,
         sweptArrayBufs: 0,
+        biPool: withCapacity(16),
+        freeBiIds: withCapacity(16),
+        biGcThresh: 65536,
+        sweptBigInts: 0,
         immixObjMark: iom,
         immixObjMarkAddr: iomAddr,
         immixLineMark: ilm,
@@ -946,6 +965,7 @@ pub fn newHeap(): Heap {
     h.weakSetProtoOff = h.allocOldCell(SCHEMA_PROTO_EMPTY, true)
     h.genProtoOff = h.allocOldCell(h.makeProtoSchema(h.iterProtoOff), true)
     h.dataViewProtoOff = h.allocOldCell(SCHEMA_PROTO_EMPTY, true)
+    h.bigIntProtoOff = h.allocOldCell(SCHEMA_PROTO_EMPTY, true)
     let globalSchema = h.makeProtoSchema(h.objectProtoOff)
     h.globalOff = h.allocOldCell(globalSchema, true)
     h.setSchemaProto(SCHEMA_ARRAY, h.arrayProtoOff)
@@ -965,6 +985,7 @@ pub fn newHeap(): Heap {
     h.setSchemaProto(SCHEMA_WEAKSET, h.weakSetProtoOff)
     h.setSchemaProto(SCHEMA_GENERATOR, h.genProtoOff)
     h.setSchemaProto(SCHEMA_DATAVIEW, h.dataViewProtoOff)
+    h.setSchemaProto(SCHEMA_BIGINT, h.bigIntProtoOff)
     h.writeU64(CAGE_STACK_LIM_OFF, u64(0x7FFFFFFFFFFFFFFF))
     h.writeU32(CAGE_OP_BUDGET_OFF, u32(0xFFFFFFFF))
     h.writeU32(CAGE_QUOTA_FLAG_OFF, u32(0))
@@ -1513,6 +1534,8 @@ pub fn (h: mut &Heap) destroy() {
     }
     h.abPoolBytes = 0
     h.abLiveBytes = 0
+    while len(h.biPool) > 0 { let _dbi = pop(mut &h.biPool) }
+    while len(h.freeBiIds) > 0 { let _dfi = pop(mut &h.freeBiIds) }
     if !isNull(h.strDataArena) {
         let _r6 = cMunmap(h.strDataArena, STR_DATA_BYTES)
         h.strDataArena = nullPtr()
@@ -1758,7 +1781,7 @@ pub fn (h: mut &Heap) cardMarkIfOld(objOff: u32, val: js_val.JsVal) {
                 let cOff = CARD_BASE + (objOff >> CARD_SHIFT)
                 h.writeU8(cOff, h.readU8(cOff) | byte(2))
             }
-        } else if js_val.isHeapStr(val) {
+        } else if js_val.isHeapStr(val) || js_val.isHeapBigInt(val) {
             if h.gcPhase == GC_MARK {
                 let cOff = CARD_BASE + (objOff >> CARD_SHIFT)
                 h.writeU8(cOff, h.readU8(cOff) | byte(2))
@@ -5218,7 +5241,7 @@ pub fn (h: mut &Heap) arraySet(arrOff: u32, idx: int, val: js_val.JsVal) {
     let vTag = val >> 48
     if vTag == u64(js_val.TAG16_INT) {
         newFl = newFl & (i32(5) | ARR_FLAG_MAY_HOLE)
-    } else if vTag == u64(js_val.TAG16_OBJ) || vTag == u64(js_val.TAG16_HSTR) || vTag == u64(js_val.TAG16_ACCESSOR) {
+    } else if vTag == u64(js_val.TAG16_OBJ) || vTag == u64(js_val.TAG16_HSTR) || vTag == u64(js_val.TAG16_ACCESSOR) || js_val.isHeapBigInt(val) {
         newFl = (newFl & ARR_FLAG_MAY_HOLE) | i32(1)
     } else if js_val.isFloat(val) && val != js_val.JS_NAN {
         let fv = js_val.asFloat(val)
@@ -5291,7 +5314,7 @@ pub fn (h: mut &Heap) arrayFillRange(arrOff: u32, st: int, en: int, val: js_val.
         // Full overwrite with a non-hole value: clear ARR_FLAG_MAY_HOLE and set exact purity flags!
         if vTag == u64(js_val.TAG16_INT) {
             newFl = ARR_FLAG_PURE_I32
-        } else if vTag == u64(js_val.TAG16_OBJ) || vTag == u64(js_val.TAG16_HSTR) || vTag == u64(js_val.TAG16_ACCESSOR) {
+        } else if vTag == u64(js_val.TAG16_OBJ) || vTag == u64(js_val.TAG16_HSTR) || vTag == u64(js_val.TAG16_ACCESSOR) || js_val.isHeapBigInt(val) {
             newFl = ARR_FLAG_HAS_REF
         } else if js_val.isFloat(val) && val != js_val.JS_NAN {
             let fv = js_val.asFloat(val)
@@ -5303,7 +5326,7 @@ pub fn (h: mut &Heap) arrayFillRange(arrOff: u32, st: int, en: int, val: js_val.
         if st > curLen { newFl = (newFl & i32(1)) | ARR_FLAG_MAY_HOLE }
         if vTag == u64(js_val.TAG16_INT) {
             newFl = newFl & (i32(5) | ARR_FLAG_MAY_HOLE)
-        } else if vTag == u64(js_val.TAG16_OBJ) || vTag == u64(js_val.TAG16_HSTR) || vTag == u64(js_val.TAG16_ACCESSOR) {
+        } else if vTag == u64(js_val.TAG16_OBJ) || vTag == u64(js_val.TAG16_HSTR) || vTag == u64(js_val.TAG16_ACCESSOR) || js_val.isHeapBigInt(val) {
             newFl = (newFl & ARR_FLAG_MAY_HOLE) | i32(1)
         } else if js_val.isFloat(val) && val != js_val.JS_NAN {
             let fv = js_val.asFloat(val)
@@ -7416,6 +7439,13 @@ fn (h: mut &Heap) markImmixMajorVal(v: js_val.JsVal) {
         h.markImmixMajorOff(u32(v & u64(0xFFFFFFFF)))
     } else if tag == u64(js_val.TAG16_HSTR) {
         h.markHeapStrCore(v)
+    } else if tag == u64(js_val.TAG16_BIGINT) {
+        if js_val.isHeapBigInt(v) {
+            let id = int(js_val.asHeapBigIntId(v))
+            if id >= 0 && id < len(h.biPool) && h.biPool[id].alive {
+                h.biPool[id].marked = true
+            }
+        }
     } else if tag == u64(js_val.TAG16_ACCESSOR) {
         let g = h.accGetterOff(v)
         let s = h.accSetterOff(v)
@@ -7494,7 +7524,7 @@ fn (h: mut &Heap) markImmixMajorRoots(stackBase: ptr, activeRbx: ptr) {
         h.globalOff, h.objectProtoOff, h.arrayProtoOff, h.funcProtoOff, h.promiseProtoOff,
         h.numberProtoOff, h.stringProtoOff, h.booleanProtoOff, h.dateProtoOff, h.regexpProtoOff,
         h.typedArrayProtoOff, h.iterProtoOff, h.symbolProtoOff, h.mapProtoOff, h.setProtoOff,
-        h.weakMapProtoOff, h.weakSetProtoOff, h.genProtoOff, h.dataViewProtoOff, h.mathOff
+        h.weakMapProtoOff, h.weakSetProtoOff, h.genProtoOff, h.dataViewProtoOff, h.bigIntProtoOff, h.mathOff
     ]
     for bi in 0..len(builtIns) {
         if builtIns[bi] != u32(0) { h.markImmixMajorOff(builtIns[bi]) }
@@ -7594,6 +7624,9 @@ fn (h: mut &Heap) startImmixMajorMark(stackBase: ptr, activeRbx: ptr) {
         }
     }
 
+    if len(h.biPool) > 0 {
+        for bi in 0..len(h.biPool) { h.biPool[bi].marked = false }
+    }
     h.gcPhase = GC_MARK
     h.clearReStrCache()
     h.writeU32(CAGE_GC_MARKING_OFF, u32(1))
@@ -7870,6 +7903,25 @@ fn (h: mut &Heap) finishImmixMajorMark(stackBase: ptr, activeRbx: ptr) {
     let nextAbT = h.abLiveBytes * 2
     h.abGcThresh = if nextAbT > 4 * 1024 * 1024 { nextAbT } else { 4 * 1024 * 1024 }
 
+    // 3b. Sweep off-cage Heap BigInt pool (Major-GC-only)
+    if len(h.biPool) > 0 {
+        var liveBi = 0
+        for bi in 0..len(h.biPool) {
+            if h.biPool[bi].alive {
+                if h.biPool[bi].marked {
+                    h.biPool[bi].marked = false
+                    liveBi += 1
+                } else {
+                    h.biPool[bi] = BigIntSlot{data: js_bigint.zeroData(), hash: u32(0), alive: false, marked: false}
+                    append(mut &h.freeBiIds, u32(bi))
+                    h.sweptBigInts += 1
+                }
+            }
+        }
+        let nextBiT = liveBi * 2
+        h.biGcThresh = if nextBiT > 65536 { nextBiT } else { 65536 }
+    }
+
     // 4. Sweep ALL Immix blocks [0 .. immixHighBlock), trim trailing free blocks & coalesce runs!
     while len(h.immixFreeBlocks) > 0 { let _d = pop(mut &h.immixFreeBlocks) }
     while len(h.immixRecycleBlocks) > 0 { let _d = pop(mut &h.immixRecycleBlocks) }
@@ -8004,9 +8056,10 @@ fn (h: mut &Heap) incrementalImmixMajorStep(stackBase: ptr, activeRbx: ptr) {
         }
         let sparseFrag = h.immixLiveBlocks >= 192 && h.immixLiveBlocks >= h.immixPrevMajorLiveBlocks + 160 && h.immixLiveLinesTotal < h.immixLiveBlocks * 16
         let strPressure = len(h.heapStrs) >= h.strGcThresh && (len(h.freeHeapStrs) + h.freeRopeLen) * 2 < len(h.heapStrs) && len(h.heapStrs) >= h.immixLiveBlocks * 1024
+        let biPressure = len(h.biPool) >= h.biGcThresh && len(h.freeBiIds) * 2 < len(h.biPool)
         let skipMajBlks = if h.immixPrevMajorLiveBlocks * 2 > 8192 { 8192 } else if h.immixPrevMajorLiveBlocks * 2 > 2048 { h.immixPrevMajorLiveBlocks * 2 } else { 2048 }
         let skipPressure = h.immixSkipSticky && h.immixYoungBytes >= (skipMajBlks << IMMIX_BLOCK_SHIFT)
-        if h.immixLiveBlocks >= majThresh || immixAllocBlocks >= allocThresh || sparseFrag || skipPressure || h.oldLiveCells >= h.oldMajorThreshold || strPressure {
+        if h.immixLiveBlocks >= majThresh || immixAllocBlocks >= allocThresh || sparseFrag || skipPressure || h.oldLiveCells >= h.oldMajorThreshold || strPressure || biPressure {
             h.startImmixMajorMark(stackBase, activeRbx)
             h.advanceImmixMajorMark(24576, stackBase, activeRbx)
         }
@@ -8058,4 +8111,155 @@ pub fn (h: mut &Heap) collectImmixMajor(stackBase: ptr, activeRbx: ptr): GcStats
         promotedCells: 0, sweptCells: h.lastMajorSweptCells, sweptStrings: h.lastMajorSweptStrs,
         compactedVarBytes: reclaimedVar, pauseNs: gcDt
     }
+}
+
+// ---------------------------------------------------------------- Off-Cage Major-GC BigInt Pool
+
+pub fn (h: mut &Heap) allocBigInt(d: js_bigint.BigIntData): js_val.JsVal {
+    if js_bigint.fitsInline(&d) {
+        return js_bigint.toInlineVal(&d)
+    }
+    let slot = BigIntSlot{data: d, hash: u32(0), alive: true, marked: h.gcPhase == GC_MARK}
+    if len(h.freeBiIds) > 0 {
+        let id = pop(mut &h.freeBiIds)
+        h.biPool[int(id)] = slot
+        return js_val.valHeapBigInt(id)
+    }
+    let id = u32(len(h.biPool))
+    append(mut &h.biPool, slot)
+    if len(h.biPool) >= h.biGcThresh {
+        h.needMajorGc = true
+    }
+    return js_val.valHeapBigInt(id)
+}
+
+pub fn (h: mut &Heap) bigIntFromInt(n: int): js_val.JsVal {
+    if js_val.bigIntFitsInline(n) {
+        return js_val.valSmallBigInt(n)
+    }
+    return h.allocBigInt(js_bigint.fromInt(n))
+}
+
+pub fn (h: mut &Heap) bigIntFromU64(n: u64): js_val.JsVal {
+    if n <= u64(js_val.BIGINT_INLINE_MAX) {
+        return js_val.TAG_BIGINT | n
+    }
+    return h.allocBigInt(js_bigint.fromU64(n))
+}
+
+pub fn (h: mut &Heap) bigIntFromI64Bits(bits: u64): js_val.JsVal {
+    let n = js_val.u64BitsToInt(bits)
+    if js_val.bigIntFitsInline(n) {
+        return js_val.valSmallBigInt(n)
+    }
+    return h.allocBigInt(js_bigint.fromI64Bits(bits))
+}
+
+pub fn (h: &Heap) bigIntData(v: js_val.JsVal): js_bigint.BigIntData {
+    if js_val.isInlineBigInt(v) {
+        return js_bigint.fromInt(js_val.asSmallBigInt(v))
+    }
+    let id = int(js_val.asHeapBigIntId(v))
+    if id >= 0 && id < len(h.biPool) && h.biPool[id].alive {
+        return js_bigint.cloneData(&h.biPool[id].data)
+    }
+    return js_bigint.zeroData()
+}
+
+pub fn (h: &Heap) bigIntToI64Bits(v: js_val.JsVal): u64 {
+    if js_val.isInlineBigInt(v) {
+        return js_val.intBitsToU64(js_val.asSmallBigInt(v))
+    }
+    let id = int(js_val.asHeapBigIntId(v))
+    if id >= 0 && id < len(h.biPool) && h.biPool[id].alive {
+        return js_bigint.toI64Bits(&h.biPool[id].data)
+    }
+    return u64(0)
+}
+
+pub fn (h: mut &Heap) bigIntHash(v: js_val.JsVal): u32 {
+    if js_val.isInlineBigInt(v) {
+        return js_bigint.smallHash(js_val.asSmallBigInt(v))
+    }
+    let id = int(js_val.asHeapBigIntId(v))
+    if id >= 0 && id < len(h.biPool) && h.biPool[id].alive {
+        if h.biPool[id].hash == u32(0) {
+            h.biPool[id].hash = js_bigint.valHash(&h.biPool[id].data)
+        }
+        return h.biPool[id].hash
+    }
+    return u32(1)
+}
+
+pub fn (h: &Heap) bigIntEq(a: js_val.JsVal, b: js_val.JsVal): bool {
+    if a == b { return true }
+    if !js_val.isHeapBigInt(a) || !js_val.isHeapBigInt(b) { return false }
+    let idA = int(js_val.asHeapBigIntId(a))
+    let idB = int(js_val.asHeapBigIntId(b))
+    if idA < 0 || idA >= len(h.biPool) || idB < 0 || idB >= len(h.biPool) { return false }
+    return js_bigint.eq(&h.biPool[idA].data, &h.biPool[idB].data)
+}
+
+pub fn (h: &Heap) bigIntCmp(a: js_val.JsVal, b: js_val.JsVal): int {
+    if a == b { return 0 }
+    if js_val.isInlineBigInt(a) && js_val.isInlineBigInt(b) {
+        let ia = js_val.asSmallBigInt(a)
+        let ib = js_val.asSmallBigInt(b)
+        return if ia < ib { -1 } else if ia > ib { 1 } else { 0 }
+    }
+    if js_val.isHeapBigInt(a) && js_val.isHeapBigInt(b) {
+        let idA = int(js_val.asHeapBigIntId(a))
+        let idB = int(js_val.asHeapBigIntId(b))
+        if idA >= 0 && idA < len(h.biPool) && idB >= 0 && idB < len(h.biPool) {
+            return js_bigint.cmp(&h.biPool[idA].data, &h.biPool[idB].data)
+        }
+    }
+    let da = h.bigIntData(a)
+    let db = h.bigIntData(b)
+    return js_bigint.cmp(&da, &db)
+}
+
+pub fn (h: &Heap) bigIntCmpFloat(a: js_val.JsVal, f: float): int {
+    if js_val.isHeapBigInt(a) {
+        let id = int(js_val.asHeapBigIntId(a))
+        if id >= 0 && id < len(h.biPool) && h.biPool[id].alive {
+            return js_bigint.cmpFloat(&h.biPool[id].data, f)
+        }
+        return 2
+    }
+    let da = js_bigint.fromInt(js_val.asSmallBigInt(a))
+    return js_bigint.cmpFloat(&da, f)
+}
+
+pub fn (h: &Heap) bigIntToFloat(v: js_val.JsVal): float {
+    if js_val.isInlineBigInt(v) {
+        return float(js_val.asSmallBigInt(v))
+    }
+    let id = int(js_val.asHeapBigIntId(v))
+    if id >= 0 && id < len(h.biPool) && h.biPool[id].alive {
+        return js_bigint.toFloat(&h.biPool[id].data)
+    }
+    return 0.0f
+}
+
+pub fn (h: &Heap) bigIntToStr(v: js_val.JsVal, radix: int): str {
+    if js_val.isInlineBigInt(v) {
+        let n = js_val.asSmallBigInt(v)
+        if radix == 10 { return intToStr(n) }
+        let d = js_bigint.fromInt(n)
+        return js_bigint.toStringRadix(&d, radix)
+    }
+    let id = int(js_val.asHeapBigIntId(v))
+    if id >= 0 && id < len(h.biPool) && h.biPool[id].alive {
+        return js_bigint.toStringRadix(&h.biPool[id].data, radix)
+    }
+    return "0"
+}
+
+pub fn (h: &Heap) liveBigIntCount(): int {
+    var cnt = 0
+    for i in 0..len(h.biPool) {
+        if h.biPool[i].alive { cnt += 1 }
+    }
+    return cnt
 }
