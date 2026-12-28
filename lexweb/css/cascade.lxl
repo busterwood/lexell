@@ -4,6 +4,7 @@
 // built-in HTML5 User-Agent stylesheet, and hash-consed StyleTable deduplication.
 
 import "math"
+import "os"
 import "strings"
 import "task"
 import "percell"
@@ -90,7 +91,7 @@ pub type PseudoText = record {
     pub text: str; pub opacity: float; pub padL: float; pub padR: float; pub widthPx: float; pub heightPx: float
     pub color: u32; pub hasCol: bool; pub isFloat: bool
 }
-pub type BloomStats = value record { pub tested: int; pub rejected: int; pub fullChecks: int; pub matchedRules: int }
+pub type BloomStats = value record { pub tested: int; pub rejected: int; pub fullChecks: int; pub matchedRules: int; pub shareChecked: int; pub shareHits: int }
 
 pub type StyleTable = record {
     pub styleGen: u64
@@ -321,7 +322,7 @@ pub fn newStyleTable(): StyleTable {
         nodeVarScopes: [],
         beforeTexts: newFastMap[u32, PseudoText](),
         afterTexts: newFastMap[u32, PseudoText](),
-        stats: BloomStats{tested: 0, rejected: 0, fullChecks: 0, matchedRules: 0},
+        stats: BloomStats{tested: 0, rejected: 0, fullChecks: 0, matchedRules: 0, shareChecked: 0, shareHits: 0},
         dedupMap: newFastMap[u64, []u16](),
         rareDedupMap: newFastMap[u64, []u16](),
         fontFamMap: newFastMap[str, u32](),
@@ -1543,20 +1544,34 @@ const STATIC_TAG_BUCKET_COUNT: int = dom.STATIC_TAG_END
 
 const UNLAYERED_LAYER_RANK: u16 = 4095
 
+const FAST_NONE:              byte = 0
+const FAST_TAG:               byte = 1
+const FAST_CLASS:             byte = 2
+const FAST_ID:                byte = 3
+const FAST_TAG_CLASS:         byte = 4
+const FAST_DESC_CLASS_TAG:    byte = 5
+const FAST_CHILD_CLASS_TAG:   byte = 6
+const FAST_DESC_CLASS_CLASS:  byte = 7
+const FAST_CHILD_CLASS_CLASS: byte = 8
+const FAST_DESC_TAG_TAG:      byte = 9
+const FAST_CHILD_TAG_TAG:     byte = 10
+
 type IndexedRule = value record {
     sheetIdx:      i32  // -1 = built-in UA sheet, -2 = cached user sheet, >= 0 = sheets[sheetIdx]
     ruleIdx:       u32
     selIdx:        u32
     origin:        byte
+    fastKind:      byte
     scopeId:       u16
     layerRank:     u16
+    keyTag:        u16
+    ancTag:        u16
     spec:          u32
     order:         u32
     ancToken:      u32
     ancBloom2:     u64
     reqAttrMask:   u64
-    isTrivialTag:  bool
-    isTrivialClass:bool
+    requiresHost:  bool
     hasCustom:     bool
     hasVar:        bool
     hasImp:        bool
@@ -1659,11 +1674,12 @@ fn resolveSheetLayerKey(rawLayer: &str, sheetAnonPrefix: &str): str {
 type RuleBucket = record {
     simpleRules: []u32
     descRules:   []u32
-    descBlooms:  []int // 64-bit ancestorBloom bit-reinterpreted into int for 4-wide vector[int] AVX2!
+    descBlooms:  []int // word 0: 64-bit 2-bit ancestorBloom for 4-wide vector[int] AVX2
+    descBlooms2: []int // word 1: 64-bit orthogonal 1-bit ancestorBloom2 for 128-bit AVX2!
 }
 
 fn newRuleBucket(): RuleBucket {
-    return RuleBucket{simpleRules: [], descRules: [], descBlooms: []}
+    return RuleBucket{simpleRules: [], descRules: [], descBlooms: [], descBlooms2: []}
 }
 
 /// Lossless branchless bit-reinterpretation u64 -> int for vector[int] AVX2 operations.
@@ -1673,10 +1689,18 @@ fn u64BitsToInt(u: u64): int {
 }
 
 /// Secondary 1-bit-per-token 64-bit bloom hash (orthogonal to DomArena's 2-bit bloom64).
-/// Keeps bit density low even when <html>/<body> carry 25+ classes.
+/// Covers ancestor tags, classes, and IDs to form a true 128-bit ancestor bloom filter.
 fn bloom2Bit(h: u32): u64 {
     let mix = (h ^ (h >> 16)) *% u32(0x85ebca6b)
     return u64(1) << int((mix >> 26) & u32(63))
+}
+
+fn bloom2TagBit(tag: u16): u64 {
+    return bloom2Bit((u32(tag) *% u32(0x9e3779b1)) ^ u32(0x517cc1b7))
+}
+
+fn bloom2CustomTagBit(lowerHash: u32): u64 {
+    return bloom2Bit(lowerHash ^ u32(0xa5a5a5a5))
 }
 
 fn selectorHasUnmatchablePseudo(sel: &css.Selector, _hasFocus: bool): bool {
@@ -1822,8 +1846,15 @@ fn computeSelectorAncBloom2(sel: &css.Selector, token: mut &u32): u64 {
             for si in sStart..sEnd {
                 let sp = sel.simples[si]
                 if sp.kind == css.SEL_CLASS || sp.kind == css.SEL_ID {
-                    token = sel.strHashes[int(sp.valIdx)]
-                    mask |= bloom2Bit(token)
+                    let h = sel.strHashes[int(sp.valIdx)]
+                    if h != u32(0) { token = h }
+                    mask |= bloom2Bit(h)
+                } else if sp.kind == css.SEL_TAG {
+                    if sp.tagOrCode != dom.KIND_NONE {
+                        mask |= bloom2TagBit(sp.tagOrCode)
+                    } else {
+                        mask |= bloom2CustomTagBit(sel.strHashes[int(sp.valIdx)])
+                    }
                 }
             }
         }
@@ -1832,10 +1863,58 @@ fn computeSelectorAncBloom2(sel: &css.Selector, token: mut &u32): u64 {
     return mask
 }
 
-// Static attribute ids use bits 1..42. Hash other names into the upper
+fn classifyFastSelector(sel: &css.Selector, isHostOrSlotted: bool, ancTagOut: mut &u16, reqHostOut: mut &bool): byte {
+    let nC = len(sel.compounds)
+    if nC == 0 { return FAST_NONE }
+    for ci in 0..(nC - 1) {
+        if compoundHasKind(sel, ci, css.SEL_HOST) { reqHostOut = true; break }
+    }
+    if isHostOrSlotted { return FAST_NONE }
+    if nC == 1 {
+        let c0 = sel.compounds[0]
+        if c0.count == u16(1) {
+            let s0 = sel.simples[int(c0.start)]
+            if s0.kind == css.SEL_TAG && s0.tagOrCode != dom.KIND_NONE { return FAST_TAG }
+            if s0.kind == css.SEL_CLASS { return FAST_CLASS }
+            if s0.kind == css.SEL_ID { return FAST_ID }
+        } else if c0.count == u16(2) && c0.staticTag != u16(0) {
+            let s0 = sel.simples[int(c0.start)]; let s1 = sel.simples[int(c0.start) + 1]
+            if (s0.kind == css.SEL_TAG && s1.kind == css.SEL_CLASS) ||
+               (s0.kind == css.SEL_CLASS && s1.kind == css.SEL_TAG) {
+                return FAST_TAG_CLASS
+            }
+        }
+        return FAST_NONE
+    }
+    if nC == 2 {
+        let c0 = sel.compounds[0]; let c1 = sel.compounds[1]; let cb = c0.comb
+        if (cb == css.COMB_DESC || cb == css.COMB_CHILD) && c0.count == u16(1) && c1.count == u16(1) {
+            let a0 = sel.simples[int(c0.start)]; let t0 = sel.simples[int(c1.start)]
+            if a0.kind == css.SEL_CLASS && t0.kind == css.SEL_TAG && t0.tagOrCode != dom.KIND_NONE {
+                return if cb == css.COMB_DESC { FAST_DESC_CLASS_TAG } else { FAST_CHILD_CLASS_TAG }
+            }
+            if a0.kind == css.SEL_CLASS && t0.kind == css.SEL_CLASS {
+                return if cb == css.COMB_DESC { FAST_DESC_CLASS_CLASS } else { FAST_CHILD_CLASS_CLASS }
+            }
+            if a0.kind == css.SEL_TAG && a0.tagOrCode != dom.KIND_NONE && t0.kind == css.SEL_TAG && t0.tagOrCode != dom.KIND_NONE {
+                ancTagOut = a0.tagOrCode
+                return if cb == css.COMB_DESC { FAST_DESC_TAG_TAG } else { FAST_CHILD_TAG_TAG }
+            }
+        }
+    }
+    return FAST_NONE
+}
+
+// Static attribute ids use bits 1..43. Hash other names into the upper
 // bits; collisions only admit extra candidates to the exact matcher.
 fn customAttrBit(hash: u32): u64 {
     return u64(1) << (48 + int(hash & u32(15)))
+}
+
+fn simpleAttrBit(sel: &css.Selector, sp: css.SimpleSel): u64 {
+    if sp.tagOrCode == dom.ATTR_NONE { return customAttrBit(sel.strHashes[int(sp.nameIdx)]) }
+    if sp.tagOrCode < u16(64) { return u64(1) << int(sp.tagOrCode) }
+    return u64(0)
 }
 
 fn computeSelectorReqAttrMask(sel: &css.Selector): u64 {
@@ -1844,11 +1923,288 @@ fn computeSelectorReqAttrMask(sel: &css.Selector): u64 {
     for i in s0..s1 {
         let sp = sel.simples[i]
         if (sp.kind >= css.SEL_ATTR_HAS && sp.kind <= css.SEL_ATTR_SUB) || sp.kind == css.SEL_ATTR_DASH {
-            if sp.tagOrCode == dom.ATTR_NONE { m |= customAttrBit(sel.strHashes[int(sp.nameIdx)]) }
-            else if sp.tagOrCode < u16(64) { m |= u64(1) << int(sp.tagOrCode) }
+            m |= simpleAttrBit(sel, sp)
         }
     }
     return m
+}
+
+type PosBloomPair = value record {
+    b1: u64
+    b2: u64
+}
+
+fn posBloomsMatch(pairs: &[PosBloomPair], pBloom: u64, pBloom2: u64): bool {
+    if pBloom == u64(0) { return false }
+    for i in 0..len(pairs) {
+        let pr = pairs[i]
+        if (pBloom & pr.b1) == pr.b1 && (pBloom2 & pr.b2) == pr.b2 { return true }
+    }
+    return false
+}
+
+fn appendPosBloomDedup(dst: mut &[]PosBloomPair, b1: u64, b2: u64) {
+    for i in 0..len(dst) {
+        if dst[i].b1 == b1 && dst[i].b2 == b2 { return }
+    }
+    append(mut &dst, PosBloomPair{b1: b1, b2: b2})
+}
+
+fn computePrefixAncBloom(sel: &css.Selector, stopCi: int, b1Out: mut &u64, b2Out: mut &u64) {
+    var b1 = u64(0); var b2 = u64(0)
+    var ci = stopCi - 1
+    while ci >= 0 {
+        let cb = sel.compounds[ci].comb
+        if cb == css.COMB_DESC || cb == css.COMB_CHILD {
+            let s0 = int(sel.compounds[ci].start); let s1 = s0 + int(sel.compounds[ci].count)
+            for si in s0..s1 {
+                let sp = sel.simples[si]
+                if sp.kind == css.SEL_TAG {
+                    if sp.tagOrCode != dom.KIND_NONE {
+                        b1 |= dom.bloomHashTag(sp.tagOrCode)
+                        b2 |= bloom2TagBit(sp.tagOrCode)
+                    } else {
+                        let tbs = strToBytes(&sel.strs[int(sp.valIdx)])
+                        b1 |= dom.bloomHashCustomTag(&tbs)
+                        b2 |= bloom2CustomTagBit(sel.strHashes[int(sp.valIdx)])
+                    }
+                } else if sp.kind == css.SEL_CLASS {
+                    let cbs = strToBytes(&sel.strs[int(sp.valIdx)])
+                    b1 |= dom.bloomHashClass(&cbs)
+                    b2 |= bloom2Bit(sel.strHashes[int(sp.valIdx)])
+                } else if sp.kind == css.SEL_ID {
+                    let ibs = strToBytes(&sel.strs[int(sp.valIdx)])
+                    b1 |= dom.bloomHashId(&ibs)
+                    b2 |= bloom2Bit(sel.strHashes[int(sp.valIdx)])
+                }
+            }
+        }
+        ci -= 1
+    }
+    b1Out = b1; b2Out = b2
+}
+
+/// Fine-grained per-RuleIndex soundness metadata for Blink/WebKit-style Sibling & Twin Style Sharing.
+type ShareRuleMeta = record {
+    referencedIds:        FastMap[u32, bool]
+    usedAttrPresenceMask: u64
+    usedAttrValueMask:    u64
+    hasFirstLastChild:    bool
+    hasEmptyPseudo:       bool
+    tagPosOrSib:          []bool
+    tagPosBlooms:         FastMap[u32, []PosBloomPair]
+    customTagPosOrSib:    FastMap[u32, bool]
+    classPosOrSib:        FastMap[u32, bool]
+    univPosOrSib:         bool
+    univPosBlooms:        []PosBloomPair
+    ancTagPosOrSib:       []bool
+    ancTagPosBlooms:      FastMap[u32, []PosBloomPair]
+    ancCustomTagPosOrSib: FastMap[u32, bool]
+    ancClassPosOrSib:     FastMap[u32, bool]
+    ancUnivPosOrSib:      bool
+    ancUnivPosBlooms:     []PosBloomPair
+    hostPosOrSib:         bool
+    hostHasFirstLast:     bool
+    hostUsedAttrPresence: u64
+    hostUsedAttrValue:    u64
+    hostReferencedIds:    FastMap[u32, bool]
+}
+
+fn newShareRuleMeta(): ShareRuleMeta {
+    return ShareRuleMeta{
+        referencedIds: newFastMap[u32, bool](),
+        usedAttrPresenceMask: u64(0),
+        usedAttrValueMask: u64(0),
+        hasFirstLastChild: false,
+        hasEmptyPseudo: false,
+        tagPosOrSib: array(STATIC_TAG_BUCKET_COUNT, false),
+        tagPosBlooms: newFastMap[u32, []PosBloomPair](),
+        customTagPosOrSib: newFastMap[u32, bool](),
+        classPosOrSib: newFastMap[u32, bool](),
+        univPosOrSib: false,
+        univPosBlooms: [],
+        ancTagPosOrSib: array(STATIC_TAG_BUCKET_COUNT, false),
+        ancTagPosBlooms: newFastMap[u32, []PosBloomPair](),
+        ancCustomTagPosOrSib: newFastMap[u32, bool](),
+        ancClassPosOrSib: newFastMap[u32, bool](),
+        ancUnivPosOrSib: false,
+        ancUnivPosBlooms: [],
+        hostPosOrSib: false,
+        hostHasFirstLast: false,
+        hostUsedAttrPresence: u64(0),
+        hostUsedAttrValue: u64(0),
+        hostReferencedIds: newFastMap[u32, bool]()
+    }
+}
+
+fn scanSimpleForShare(m: mut &ShareRuleMeta, sel: &css.Selector, sp: css.SimpleSel, inHost: bool, hasFl: mut &bool, hasCatB: mut &bool) {
+    let k = sp.kind
+    if k == css.SEL_ID {
+        let h = sel.strHashes[int(sp.valIdx)]
+        m.referencedIds.put(h, true)
+        if inHost { m.hostReferencedIds.put(h, true) }
+    } else if k == css.SEL_ATTR_HAS {
+        let bit = simpleAttrBit(sel, sp)
+        m.usedAttrPresenceMask |= bit
+        if inHost { m.hostUsedAttrPresence |= bit }
+    } else if (k >= css.SEL_ATTR_EQ && k <= css.SEL_ATTR_SUB) || k == css.SEL_ATTR_DASH {
+        let bit = simpleAttrBit(sel, sp)
+        m.usedAttrValueMask |= bit
+        if inHost { m.hostUsedAttrValue |= bit }
+    } else if k == css.SEL_HAS {
+        hasCatB = true
+        if inHost { m.hostPosOrSib = true }
+        let s0 = int(sp.valIdx); let sc = int(sp.nthA)
+        for i in s0..(s0 + sc) {
+            var dummyFl = false; var dummyB = false
+            scanSelectorSubForShare(mut &m, &sel.subSels[i], inHost, mut &dummyFl, mut &dummyB)
+        }
+    } else if k == css.SEL_HOST {
+        if sp.attrFlags != byte(0) {
+            let s0 = int(sp.valIdx); let sc = int(sp.nthA)
+            var hFl = false; var hB = false
+            for i in s0..(s0 + sc) {
+                scanSelectorSubForShare(mut &m, &sel.subSels[i], true, mut &hFl, mut &hB)
+            }
+            if hFl { m.hostHasFirstLast = true; m.hasFirstLastChild = true }
+            if hB { m.hostPosOrSib = true }
+        }
+    } else if k == css.SEL_SLOTTED {
+        let s0 = int(sp.valIdx); let sc = int(sp.nthA)
+        for i in s0..(s0 + sc) {
+            var dummyFl = false; var dummyB = false
+            scanSelectorSubForShare(mut &m, &sel.subSels[i], false, mut &dummyFl, mut &dummyB)
+        }
+    } else if k == css.SEL_NOT || k == css.SEL_IS || k == css.SEL_WHERE {
+        let s0 = int(sp.valIdx); let sc = int(sp.nthA)
+        for i in s0..(s0 + sc) {
+            let sub = &sel.subSels[i]
+            for ci in 0..(len(sub.compounds) - 1) {
+                let cb = sub.compounds[ci].comb
+                if cb == css.COMB_ADJ || cb == css.COMB_SIB { hasCatB = true; if inHost { m.hostPosOrSib = true } }
+            }
+            scanSelectorSubForShare(mut &m, sub, inHost, mut &hasFl, mut &hasCatB)
+        }
+    } else if k == css.SEL_PSEUDO {
+        let c = sp.tagOrCode
+        if c == css.PSEUDO_FIRST_CHILD || c == css.PSEUDO_LAST_CHILD || c == css.PSEUDO_ONLY_CHILD {
+            hasFl = true
+            if inHost { m.hostHasFirstLast = true }
+        } else if c == css.PSEUDO_EMPTY {
+            m.hasEmptyPseudo = true
+            if inHost { m.hostPosOrSib = true }
+        } else if c == css.PSEUDO_FIRST_OF_TYPE || c == css.PSEUDO_LAST_OF_TYPE || c == css.PSEUDO_ONLY_OF_TYPE ||
+                  c == css.PSEUDO_NTH_CHILD || c == css.PSEUDO_NTH_LAST_CHILD ||
+                  c == css.PSEUDO_NTH_OF_TYPE || c == css.PSEUDO_NTH_LAST_TYPE {
+            hasCatB = true
+            if inHost { m.hostPosOrSib = true }
+        } else if c == css.PSEUDO_LINK {
+            let bit = u64(1) << int(dom.ATTR_HREF)
+            m.usedAttrPresenceMask |= bit
+            if inHost { m.hostUsedAttrPresence |= bit }
+        } else if c == css.PSEUDO_DISABLED || c == css.PSEUDO_ENABLED {
+            let bit = u64(1) << int(dom.ATTR_DISABLED)
+            m.usedAttrPresenceMask |= bit
+            if inHost { m.hostUsedAttrPresence |= bit }
+        } else if c == css.PSEUDO_LANG {
+            let bit = u64(1) << int(dom.ATTR_LANG)
+            m.usedAttrValueMask |= bit
+            if inHost { m.hostUsedAttrValue |= bit }
+        } else if c == css.PSEUDO_CHECKED {
+            let bit = (u64(1) << int(dom.ATTR_TYPE)) | (u64(1) << int(dom.ATTR_CHECKED))
+            m.usedAttrValueMask |= bit
+            if inHost { m.hostUsedAttrValue |= bit }
+        }
+    }
+}
+
+fn scanSelectorSubForShare(m: mut &ShareRuleMeta, sel: &css.Selector, inHost: bool, hasFl: mut &bool, hasCatB: mut &bool) {
+    for si in 0..len(sel.simples) {
+        scanSimpleForShare(mut &m, sel, sel.simples[si], inHost, mut &hasFl, mut &hasCatB)
+    }
+}
+
+fn markCompoundAncPosOrSib(m: mut &ShareRuleMeta, sel: &css.Selector, compIdx: int) {
+    let comp = sel.compounds[compIdx]; let s0 = int(comp.start); let s1 = s0 + int(comp.count)
+    var hasHost = false; var hasId = false; var clsHash = u32(0); var hasCls = false
+    var tagId = u16(0); var customTagH = u32(0); var hasTag = false
+    for si in s0..s1 {
+        let sp = sel.simples[si]
+        if sp.kind == css.SEL_HOST { hasHost = true }
+        else if sp.kind == css.SEL_ID { hasId = true }
+        else if sp.kind == css.SEL_CLASS && !hasCls { clsHash = sel.strHashes[int(sp.valIdx)]; hasCls = true }
+        else if sp.kind == css.SEL_TAG && !hasTag {
+            hasTag = true
+            if sp.tagOrCode != dom.KIND_NONE { tagId = sp.tagOrCode }
+            else { customTagH = sel.strHashes[int(sp.valIdx)] }
+        }
+    }
+    if hasHost { m.hostPosOrSib = true; return }
+    if hasId { return }
+    if hasCls { m.ancClassPosOrSib.put(clsHash, true); return }
+    var b1 = u64(0); var b2 = u64(0)
+    computePrefixAncBloom(sel, compIdx, mut &b1, mut &b2)
+    if hasTag {
+        if tagId != u16(0) && int(tagId) < STATIC_TAG_BUCKET_COUNT {
+            if b1 == u64(0) { m.ancTagPosOrSib[int(tagId)] = true }
+            else {
+                let lst = m.ancTagPosBlooms.atOrPut(u32(tagId), [])
+                appendPosBloomDedup(mut &lst, b1, b2)
+            }
+        } else {
+            m.ancCustomTagPosOrSib.put(customTagH, true)
+        }
+        return
+    }
+    if b1 == u64(0) { m.ancUnivPosOrSib = true }
+    else { appendPosBloomDedup(mut &m.ancUnivPosBlooms, b1, b2) }
+}
+
+fn recordSelectorShareMeta(m: mut &ShareRuleMeta, sel: &css.Selector) {
+    let nC = len(sel.compounds)
+    if nC == 0 { return }
+    for ci in 0..nC {
+        let comp = sel.compounds[ci]; let s0 = int(comp.start); let s1 = s0 + int(comp.count)
+        var cFl = false; var cCatB = false
+        for si in s0..s1 {
+            scanSimpleForShare(mut &m, sel, sel.simples[si], false, mut &cFl, mut &cCatB)
+        }
+        if ci > 0 {
+            let prevComb = sel.compounds[ci - 1].comb
+            if prevComb == css.COMB_ADJ || prevComb == css.COMB_SIB { cCatB = true }
+        }
+        if cFl { m.hasFirstLastChild = true }
+        if cCatB {
+            if ci == nC - 1 {
+                if !compoundHasKind(sel, ci, css.SEL_HOST) {
+                    let kk = sel.keyKind
+                    if kk == css.KEY_CLASS { m.classPosOrSib.put(sel.keyHash, true) }
+                    else if kk == css.KEY_TAG {
+                        if sel.keyTagId != u16(0) && int(sel.keyTagId) < STATIC_TAG_BUCKET_COUNT {
+                            if sel.ancestorBloom == u64(0) {
+                                m.tagPosOrSib[int(sel.keyTagId)] = true
+                            } else {
+                                var tok = u32(0); let ab2 = computeSelectorAncBloom2(sel, mut &tok)
+                                let lst = m.tagPosBlooms.atOrPut(u32(sel.keyTagId), [])
+                                appendPosBloomDedup(mut &lst, sel.ancestorBloom, ab2)
+                            }
+                        } else {
+                            m.customTagPosOrSib.put(sel.keyHash, true)
+                        }
+                    } else if kk != css.KEY_ID {
+                        if sel.ancestorBloom == u64(0) {
+                            m.univPosOrSib = true
+                        } else {
+                            var tok = u32(0); let ab2 = computeSelectorAncBloom2(sel, mut &tok)
+                            appendPosBloomDedup(mut &m.univPosBlooms, sel.ancestorBloom, ab2)
+                        }
+                    }
+                }
+            } else {
+                markCompoundAncPosOrSib(mut &m, sel, ci)
+            }
+        }
+    }
 }
 
 type RuleIndex = record {
@@ -1859,12 +2215,16 @@ type RuleIndex = record {
     idBuckets:             FastMap[u32, RuleBucket]
     parentClassBuckets:    FastMap[u32, RuleBucket]
     singleParentClassHash: u32
+    attrBucket:            RuleBucket
+    attrBucketMask:        u64
     univBucket:            RuleBucket
     pseudoAspectRules:     []PseudoAspectRule
     pseudoTextRules:       []PseudoTextRule
     hasSiblingComb:        bool
     hasStructuralPseudo:   bool
     hasHasPseudo:          bool
+    shareMeta:             ShareRuleMeta
+    scopeAllShareMeta:     ShareRuleMeta
 }
 
 fn scanSelectorDynFlags(sel: &css.Selector, hasSib: mut &bool, hasStruct: mut &bool, hasHas: mut &bool) {
@@ -1890,10 +2250,11 @@ fn scanSelectorDynFlags(sel: &css.Selector, hasSib: mut &bool, hasStruct: mut &b
     }
 }
 
-fn addRuleToBucket(b: mut &RuleBucket, idx: u32, ancBloom: u64) {
+fn addRuleToBucket(b: mut &RuleBucket, idx: u32, ancBloom: u64, ancBloom2: u64) {
     if ancBloom == u64(0) { append(mut &b.simpleRules, idx) } else {
         append(mut &b.descRules, idx)
         append(mut &b.descBlooms, u64BitsToInt(ancBloom))
+        append(mut &b.descBlooms2, u64BitsToInt(ancBloom2))
     }
 }
 
@@ -1908,29 +2269,33 @@ fn newEmptyRuleIndex(): RuleIndex {
         idBuckets: newFastMap[u32, RuleBucket](),
         parentClassBuckets: newFastMap[u32, RuleBucket](),
         singleParentClassHash: u32(0),
+        attrBucket: newRuleBucket(),
+        attrBucketMask: u64(0),
         univBucket: newRuleBucket(),
         pseudoAspectRules: [],
         pseudoTextRules: [],
         hasSiblingComb: false,
         hasStructuralPseudo: false,
-        hasHasPseudo: false
+        hasHasPseudo: false,
+        shareMeta: newShareRuleMeta(),
+        scopeAllShareMeta: newShareRuleMeta()
     }
 }
 
-fn indexRuleIntoBuckets(ix: mut &RuleIndex, sel: &css.Selector, idx: u32) {
+fn indexRuleIntoBuckets(ix: mut &RuleIndex, sel: &css.Selector, idx: u32, reqAttrMask: u64, ancBloom2: u64) {
     let kk = sel.keyKind
     if kk == css.KEY_ID {
         let b = ix.idBuckets.atOrPut(sel.keyHash, newRuleBucket())
-        addRuleToBucket(mut &b, idx, sel.ancestorBloom)
+        addRuleToBucket(mut &b, idx, sel.ancestorBloom, ancBloom2)
     } else if kk == css.KEY_CLASS {
         let b = ix.classBuckets.atOrPut(sel.keyHash, newRuleBucket())
-        addRuleToBucket(mut &b, idx, sel.ancestorBloom)
+        addRuleToBucket(mut &b, idx, sel.ancestorBloom, ancBloom2)
     } else if kk == css.KEY_TAG {
         if sel.keyTagId != u16(0) && int(sel.keyTagId) < STATIC_TAG_BUCKET_COUNT {
-            addRuleToBucket(mut &ix.tagBuckets[int(sel.keyTagId)], idx, sel.ancestorBloom)
+            addRuleToBucket(mut &ix.tagBuckets[int(sel.keyTagId)], idx, sel.ancestorBloom, ancBloom2)
         } else {
             let b = ix.customTagBuckets.atOrPut(sel.keyHash, newRuleBucket())
-            addRuleToBucket(mut &b, idx, sel.ancestorBloom)
+            addRuleToBucket(mut &b, idx, sel.ancestorBloom, ancBloom2)
         }
     } else {
         // Bucket `.parent > *` / `.parent > :nth-of-type(...)` by immediate parent class!
@@ -1947,10 +2312,13 @@ fn indexRuleIntoBuckets(ix: mut &RuleIndex, sel: &css.Selector, idx: u32) {
         }
         if hasParentCls {
             let b = ix.parentClassBuckets.atOrPut(parentClsHash, newRuleBucket())
-            addRuleToBucket(mut &b, idx, sel.ancestorBloom)
+            addRuleToBucket(mut &b, idx, sel.ancestorBloom, ancBloom2)
             ix.singleParentClassHash = parentClsHash
+        } else if reqAttrMask != u64(0) {
+            ix.attrBucketMask |= reqAttrMask
+            addRuleToBucket(mut &ix.attrBucket, idx, sel.ancestorBloom, ancBloom2)
         } else {
-            addRuleToBucket(mut &ix.univBucket, idx, sel.ancestorBloom)
+            addRuleToBucket(mut &ix.univBucket, idx, sel.ancestorBloom, ancBloom2)
         }
     }
 }
@@ -1973,6 +2341,8 @@ fn indexSheetRules(ix: mut &RuleIndex, sheet: &css.Stylesheet, sheetIdx: i32, fo
             if selectorHasOnlyBeforeAfterPseudo(sel, hasFocus) {
                 scanSelectorDynFlags(sel, mut &ix.hasSiblingComb, mut &ix.hasStructuralPseudo, mut &ix.hasHasPseudo)
                 if pseudoAr > 0.0f {
+                    recordSelectorShareMeta(mut &ix.shareMeta, sel)
+                    if scopeId == SCOPE_ALL { recordSelectorShareMeta(mut &ix.scopeAllShareMeta, sel) }
                     append(mut &ix.pseudoAspectRules, PseudoAspectRule{
                         sheetIdx: sheetIdx, ruleIdx: u32(ri), selIdx: u32(si),
                         scopeId: scopeId, aspectRatio: pseudoAr
@@ -1981,7 +2351,11 @@ fn indexSheetRules(ix: mut &RuleIndex, sheet: &css.Stylesheet, sheetIdx: i32, fo
                     let peKind = selectorPseudoElemKind(sel)
                     if peKind > 0 {
                         match extractPseudoTextRule(sheet, sheetIdx, u32(ri), u32(si), scopeId, peKind == 2, &r.decls) {
-                            Some(ptr) { append(mut &ix.pseudoTextRules, ptr) }
+                            Some(ptr) {
+                                recordSelectorShareMeta(mut &ix.shareMeta, sel)
+                                if scopeId == SCOPE_ALL { recordSelectorShareMeta(mut &ix.scopeAllShareMeta, sel) }
+                                append(mut &ix.pseudoTextRules, ptr)
+                            }
                             None { }
                         }
                     }
@@ -1990,19 +2364,22 @@ fn indexSheetRules(ix: mut &RuleIndex, sheet: &css.Stylesheet, sheetIdx: i32, fo
             }
             if selectorHasUnmatchablePseudo(sel, hasFocus) { continue }
             scanSelectorDynFlags(sel, mut &ix.hasSiblingComb, mut &ix.hasStructuralPseudo, mut &ix.hasHasPseudo)
-            let idx = u32(len(ix.rules)); let trivTag = len(sel.compounds) == 1 && len(sel.simples) == 1 &&
-                          sel.keyKind == css.KEY_TAG && sel.keyTagId != u16(0)
-            let trivCls = len(sel.compounds) == 1 && len(sel.simples) == 1 &&
-                          sel.keyKind == css.KEY_CLASS
+            recordSelectorShareMeta(mut &ix.shareMeta, sel)
+            if scopeId == SCOPE_ALL { recordSelectorShareMeta(mut &ix.scopeAllShareMeta, sel) }
+            let idx = u32(len(ix.rules))
+            let keyTag = if len(sel.compounds) > 0 { sel.compounds[len(sel.compounds) - 1].staticTag } else { u16(0) }
+            var ancTag = u16(0); var reqHost = false
+            let fk = classifyFastSelector(sel, false, mut &ancTag, mut &reqHost)
             var token = u32(0); let ab2 = computeSelectorAncBloom2(sel, mut &token); let reqAttr = computeSelectorReqAttrMask(sel)
             append(mut &ix.rules, IndexedRule{
                 sheetIdx: sheetIdx, ruleIdx: u32(ri), selIdx: u32(si),
-                origin: sheet.origin, scopeId: scopeId, layerRank: lRank, spec: sel.specificity,
-                order: ord, ancToken: token, ancBloom2: ab2, reqAttrMask: reqAttr, isTrivialTag: trivTag, isTrivialClass: trivCls,
-                hasCustom: r.hasCustom, hasVar: r.hasVar,
+                origin: sheet.origin, fastKind: fk, scopeId: scopeId, layerRank: lRank,
+                keyTag: keyTag, ancTag: ancTag, spec: sel.specificity,
+                order: ord, ancToken: token, ancBloom2: ab2, reqAttrMask: reqAttr,
+                requiresHost: reqHost, hasCustom: r.hasCustom, hasVar: r.hasVar,
                 hasImp: r.hasImp, hasFontSize: r.hasFontSize
             })
-            indexRuleIntoBuckets(mut &ix, sel, idx)
+            indexRuleIntoBuckets(mut &ix, sel, idx, reqAttr, ab2)
         }
     }
 }
@@ -2164,18 +2541,19 @@ fn buildShadowBundle(cssText: &str, env: MediaEnv, hasFocus: bool): ShadowStyleB
             let sel = &r.selectors[si]
             if len(sel.compounds) == 0 || selectorHasUnmatchablePseudo(sel, hasFocus) { continue }
             scanSelectorDynFlags(sel, mut &innerIx.hasSiblingComb, mut &innerIx.hasStructuralPseudo, mut &innerIx.hasHasPseudo)
+            recordSelectorShareMeta(mut &innerIx.shareMeta, sel)
             let lastComp = len(sel.compounds) - 1; let isHostTarget = len(sel.compounds) == 1 && compoundHasKind(sel, 0, css.SEL_HOST)
             let isSlottedTarget = compoundHasKind(sel, lastComp, css.SEL_SLOTTED); let idx = u32(len(innerIx.rules))
-            let trivTag = !isHostTarget && !isSlottedTarget && len(sel.compounds) == 1 && len(sel.simples) == 1 &&
-                          sel.keyKind == css.KEY_TAG && sel.keyTagId != u16(0)
-            let trivCls = !isHostTarget && !isSlottedTarget && len(sel.compounds) == 1 && len(sel.simples) == 1 &&
-                          sel.keyKind == css.KEY_CLASS
+            let keyTag = sel.compounds[lastComp].staticTag
+            var ancTag = u16(0); var reqHost = false
+            let fk = classifyFastSelector(sel, isHostTarget || isSlottedTarget, mut &ancTag, mut &reqHost)
             var token = u32(0); let ab2 = computeSelectorAncBloom2(sel, mut &token); let reqAttr = computeSelectorReqAttrMask(sel)
             append(mut &innerIx.rules, IndexedRule{
                 sheetIdx: i32(0), ruleIdx: u32(ri), selIdx: u32(si),
-                origin: css.ORIGIN_AUTHOR, scopeId: SCOPE_ALL, layerRank: lRank, spec: sel.specificity,
-                order: curOrd, ancToken: token, ancBloom2: ab2, reqAttrMask: reqAttr, isTrivialTag: trivTag, isTrivialClass: trivCls,
-                hasCustom: r.hasCustom, hasVar: r.hasVar,
+                origin: css.ORIGIN_AUTHOR, fastKind: fk, scopeId: SCOPE_ALL, layerRank: lRank,
+                keyTag: keyTag, ancTag: ancTag, spec: sel.specificity,
+                order: curOrd, ancToken: token, ancBloom2: ab2, reqAttrMask: reqAttr,
+                requiresHost: reqHost, hasCustom: r.hasCustom, hasVar: r.hasVar,
                 hasImp: r.hasImp, hasFontSize: r.hasFontSize
             })
             if isHostTarget {
@@ -2183,7 +2561,7 @@ fn buildShadowBundle(cssText: &str, env: MediaEnv, hasFocus: bool): ShadowStyleB
             } else if isSlottedTarget {
                 append(mut &slottedRules, idx)
             } else {
-                indexRuleIntoBuckets(mut &innerIx, sel, idx)
+                indexRuleIntoBuckets(mut &innerIx, sel, idx, reqAttr, ab2)
             }
         }
     }
@@ -2552,35 +2930,144 @@ fn matchesSlottedSelector(a: &dom.DomArena, cache: mut &CascadeCache, slottedId:
     return false
 }
 
-/// Tests a RuleBucket against nodeId using 4-wide AVX2 vector[int] bloom64 batch rejection.
+fn matchDescCandidate(
+    a: &dom.DomArena, cache: mut &CascadeCache, nodeId: u32, tag: u16, pId: u32, nodeScope: u16, attrMask: u64,
+    rIdx: u32, ir: IndexedRule, uaSheet: &css.Stylesheet, userSheet: &css.Stylesheet,
+    sheets: &[css.Stylesheet], extraSheets: &[css.Stylesheet], adoptedPool: &[css.Stylesheet],
+    bundleIdx: i32, optShadowSheet: &css.Stylesheet, hostId: u32,
+    matched: mut &[]MatchedRule, matchedLen: mut &int, stats: mut &BloomStats
+) {
+    if ir.scopeId != SCOPE_ALL && ir.scopeId != nodeScope { return }
+    if ir.keyTag != u16(0) && ir.keyTag != tag { return }
+    if ir.requiresHost && hostId == dom.NONE_NODE { return }
+    if (attrMask & ir.reqAttrMask) != ir.reqAttrMask { return }
+    if ir.ancToken != u32(0) {
+        let h = ir.ancToken
+        if (cache.ancTokens[pathWord(pId, h)] & pathBit(h)) == u64(0) {
+            stats.rejected += 1
+            return
+        }
+    }
+    let fk = ir.fastKind
+    if fk == FAST_CHILD_TAG_TAG {
+        if a.nodes[int(pId)].tagOrKind == ir.ancTag && a.nodes[int(pId)].treeScopeId == nodeScope {
+            stats.matchedRules += 1
+            pushMatched(mut &matched, mut &matchedLen, ir, rIdx, bundleIdx, false)
+        }
+        return
+    }
+    if fk == FAST_DESC_TAG_TAG {
+        var p = pId
+        while p != dom.NONE_NODE {
+            let pk = a.nodes[int(p)].tagOrKind
+            if pk == dom.KIND_SHADOW_ROOT || a.nodes[int(p)].treeScopeId != nodeScope { return }
+            if pk == ir.ancTag {
+                stats.matchedRules += 1
+                pushMatched(mut &matched, mut &matchedLen, ir, rIdx, bundleIdx, false)
+                return
+            }
+            p = a.nodes[int(p)].parent
+        }
+        return
+    }
+    let sel = if bundleIdx >= i32(0) {
+        &optShadowSheet.rules[int(ir.ruleIdx)].selectors[int(ir.selIdx)]
+    } else {
+        getIndexedSelector(uaSheet, userSheet, sheets, extraSheets, adoptedPool, ir)
+    }
+    if fk == FAST_CHILD_CLASS_TAG {
+        if a.nodes[int(pId)].tagOrKind >= dom.TAG_FIRST && a.nodes[int(pId)].treeScopeId == nodeScope {
+            let vi = int(sel.simples[0].valIdx)
+            if cacheHasClass(a, cache, pId, sel.strHashes[vi], &sel.strs[vi]) {
+                stats.matchedRules += 1
+                pushMatched(mut &matched, mut &matchedLen, ir, rIdx, bundleIdx, false)
+            }
+        }
+        return
+    }
+    if fk == FAST_DESC_CLASS_TAG {
+        let vi = int(sel.simples[0].valIdx); let ah = sel.strHashes[vi]; let ancStr = &sel.strs[vi]
+        var p = pId
+        while p != dom.NONE_NODE {
+            let pk = a.nodes[int(p)].tagOrKind
+            if pk == dom.KIND_SHADOW_ROOT || a.nodes[int(p)].treeScopeId != nodeScope { return }
+            if pk >= dom.TAG_FIRST && cacheHasClass(a, cache, p, ah, ancStr) {
+                stats.matchedRules += 1
+                pushMatched(mut &matched, mut &matchedLen, ir, rIdx, bundleIdx, false)
+                return
+            }
+            p = a.nodes[int(p)].parent
+        }
+        return
+    }
+    if fk == FAST_CHILD_CLASS_CLASS {
+        if !cacheHasClass(a, cache, nodeId, sel.keyHash, &sel.keyStr) { return }
+        if a.nodes[int(pId)].tagOrKind >= dom.TAG_FIRST && a.nodes[int(pId)].treeScopeId == nodeScope {
+            let vi = int(sel.simples[0].valIdx)
+            if cacheHasClass(a, cache, pId, sel.strHashes[vi], &sel.strs[vi]) {
+                stats.matchedRules += 1
+                pushMatched(mut &matched, mut &matchedLen, ir, rIdx, bundleIdx, false)
+            }
+        }
+        return
+    }
+    if fk == FAST_DESC_CLASS_CLASS {
+        if !cacheHasClass(a, cache, nodeId, sel.keyHash, &sel.keyStr) { return }
+        let vi = int(sel.simples[0].valIdx); let ah = sel.strHashes[vi]; let ancStr = &sel.strs[vi]
+        var p = pId
+        while p != dom.NONE_NODE {
+            let pk = a.nodes[int(p)].tagOrKind
+            if pk == dom.KIND_SHADOW_ROOT || a.nodes[int(p)].treeScopeId != nodeScope { return }
+            if pk >= dom.TAG_FIRST && cacheHasClass(a, cache, p, ah, ancStr) {
+                stats.matchedRules += 1
+                pushMatched(mut &matched, mut &matchedLen, ir, rIdx, bundleIdx, false)
+                return
+            }
+            p = a.nodes[int(p)].parent
+        }
+        return
+    }
+    stats.fullChecks += 1
+    if matchesFromCompoundCached(a, cache, nodeId, sel, len(sel.compounds) - 1, hostId) {
+        stats.matchedRules += 1
+        pushMatched(mut &matched, mut &matchedLen, ir, rIdx, bundleIdx, false)
+    }
+}
+
+/// Tests a RuleBucket against nodeId using 4-wide AVX2 128-bit (2x64-bit) ancestor bloom rejection.
 fn matchBucketAvx2(
-    a: &dom.DomArena, cache: mut &CascadeCache, nodeId: u32, nodeScope: u16, pBloomInt: int, pBloom2: u64, attrMask: u64,
+    a: &dom.DomArena, cache: mut &CascadeCache, nodeId: u32, tag: u16, pId: u32, nodeScope: u16, pBloomInt: int, pBloom2Int: int, attrMask: u64,
     bucket: &RuleBucket, ix: &RuleIndex, uaSheet: &css.Stylesheet, userSheet: &css.Stylesheet, sheets: &[css.Stylesheet], extraSheets: &[css.Stylesheet], adoptedPool: &[css.Stylesheet],
     bundleIdx: i32, optShadowSheet: &css.Stylesheet, hostId: u32,
     matched: mut &[]MatchedRule, matchedLen: mut &int, stats: mut &BloomStats
 ) {
-    // 1. Direct rules (no ancestor requirements)
+    // 1. Direct rules (no ancestor bloom requirements)
     for i in 0..len(bucket.simpleRules) {
         let rIdx = bucket.simpleRules[i]; let ir = ix.rules[int(rIdx)]
         if ir.scopeId != SCOPE_ALL && ir.scopeId != nodeScope { continue }
+        if ir.keyTag != u16(0) && ir.keyTag != tag { continue }
+        if ir.requiresHost && hostId == dom.NONE_NODE { continue }
         if (attrMask & ir.reqAttrMask) != ir.reqAttrMask { continue }
-        if ir.isTrivialTag { stats.matchedRules += 1; pushMatched(mut &matched, mut &matchedLen, ir, rIdx, bundleIdx, false); continue }
-        if ir.isTrivialClass {
-            let sel = if bundleIdx >= i32(0) {
-                &optShadowSheet.rules[int(ir.ruleIdx)].selectors[int(ir.selIdx)]
-            } else {
-                getIndexedSelector(uaSheet, userSheet, sheets, extraSheets, adoptedPool, ir)
-            }
-            if cacheHasClass(a, cache, nodeId, sel.keyHash, &sel.strs[0]) {
+        let fk = ir.fastKind
+        if fk == FAST_TAG { stats.matchedRules += 1; pushMatched(mut &matched, mut &matchedLen, ir, rIdx, bundleIdx, false); continue }
+        let sel = if bundleIdx >= i32(0) {
+            &optShadowSheet.rules[int(ir.ruleIdx)].selectors[int(ir.selIdx)]
+        } else {
+            getIndexedSelector(uaSheet, userSheet, sheets, extraSheets, adoptedPool, ir)
+        }
+        if fk == FAST_CLASS || fk == FAST_TAG_CLASS {
+            if cacheHasClass(a, cache, nodeId, sel.keyHash, &sel.keyStr) {
                 stats.matchedRules += 1
                 pushMatched(mut &matched, mut &matchedLen, ir, rIdx, bundleIdx, false)
             }
             continue
         }
-        let sel = if bundleIdx >= i32(0) {
-            &optShadowSheet.rules[int(ir.ruleIdx)].selectors[int(ir.selIdx)]
-        } else {
-            getIndexedSelector(uaSheet, userSheet, sheets, extraSheets, adoptedPool, ir)
+        if fk == FAST_ID {
+            if cacheHasId(a, cache, nodeId, sel.keyHash, &sel.keyStr) {
+                stats.matchedRules += 1
+                pushMatched(mut &matched, mut &matchedLen, ir, rIdx, bundleIdx, false)
+            }
+            continue
         }
         stats.fullChecks += 1
         if matchesFromCompoundCached(a, cache, nodeId, sel, len(sel.compounds) - 1, hostId) {
@@ -2589,13 +3076,19 @@ fn matchBucketAvx2(
         }
     }
 
-    // 2. Descendant/ancestor rules: 4-wide AVX2 vector[int] bloom64 batch rejection + secondary bloom2!
+    // 2. Descendant/ancestor rules: 4-wide AVX2 128-bit bloom batch rejection!
     let dn = len(bucket.descBlooms)
     if dn == 0 { return }
-    let vBloom = VI.splat(pBloomInt); var bi = 0
+    if pBloomInt == 0 {
+        stats.tested += dn
+        stats.rejected += dn
+        return
+    }
+    let vBloom = VI.splat(pBloomInt); let vBloom2 = VI.splat(pBloom2Int); var bi = 0
     for vReq in VI.chunks(&bucket.descBlooms, mut &bi) {
         stats.tested += 4
-        let hitMask = ((vBloom & vReq) == vReq).bitmask()
+        let vReq2 = VI.load(&bucket.descBlooms2, bi)
+        let hitMask = (((vBloom & vReq) == vReq) & ((vBloom2 & vReq2) == vReq2)).bitmask()
         if hitMask == u64(0) { stats.rejected += 4; continue }
         stats.rejected += 4 - hitMask.countOnes()
         var hm = hitMask
@@ -2603,63 +3096,29 @@ fn matchBucketAvx2(
             let lane = hm.trailingZeros()
             hm = hm & (hm -% u64(1))
             let rIdx = bucket.descRules[bi + lane]; let ir = ix.rules[int(rIdx)]
-            if ir.scopeId != SCOPE_ALL && ir.scopeId != nodeScope { continue }
-            if (attrMask & ir.reqAttrMask) != ir.reqAttrMask { continue }
-            if ir.ancBloom2 != u64(0) {
-                let h = ir.ancToken
-                if (pBloom2 & ir.ancBloom2) != ir.ancBloom2 ||
-                   (cache.ancTokens[pathWord(nodeId, h)] & pathBit(h)) == u64(0) {
-                    stats.rejected += 1; continue
-                }
-            }
-            let sel = if bundleIdx >= i32(0) {
-                &optShadowSheet.rules[int(ir.ruleIdx)].selectors[int(ir.selIdx)]
-            } else {
-                getIndexedSelector(uaSheet, userSheet, sheets, extraSheets, adoptedPool, ir)
-            }
-            stats.fullChecks += 1
-            if matchesFromCompoundCached(a, cache, nodeId, sel, len(sel.compounds) - 1, hostId) {
-                stats.matchedRules += 1
-                pushMatched(mut &matched, mut &matchedLen, ir, rIdx, bundleIdx, false)
-            }
+            matchDescCandidate(a, cache, nodeId, tag, pId, nodeScope, attrMask, rIdx, ir, uaSheet, userSheet, sheets, extraSheets, adoptedPool, bundleIdx, optShadowSheet, hostId, mut &matched, mut &matchedLen, mut &stats)
         }
     }
     if bi < dn {
         let rem = dn - bi
         stats.tested += rem
-        let vReq = VI.loadPartial(&bucket.descBlooms, bi, -1); let hitMask = ((vBloom & vReq) == vReq).bitmask() & VI.tailMask(rem)
+        let vReq = VI.loadPartial(&bucket.descBlooms, bi, -1)
+        let vReq2 = VI.loadPartial(&bucket.descBlooms2, bi, -1)
+        let hitMask = (((vBloom & vReq) == vReq) & ((vBloom2 & vReq2) == vReq2)).bitmask() & VI.tailMask(rem)
         stats.rejected += rem - hitMask.countOnes()
         var hm = hitMask
         while hm != u64(0) {
             let lane = hm.trailingZeros()
             hm = hm & (hm -% u64(1))
             let rIdx = bucket.descRules[bi + lane]; let ir = ix.rules[int(rIdx)]
-            if ir.scopeId != SCOPE_ALL && ir.scopeId != nodeScope { continue }
-            if (attrMask & ir.reqAttrMask) != ir.reqAttrMask { continue }
-            if ir.ancBloom2 != u64(0) {
-                let h = ir.ancToken
-                if (pBloom2 & ir.ancBloom2) != ir.ancBloom2 ||
-                   (cache.ancTokens[pathWord(nodeId, h)] & pathBit(h)) == u64(0) {
-                    stats.rejected += 1; continue
-                }
-            }
-            let sel = if bundleIdx >= i32(0) {
-                &optShadowSheet.rules[int(ir.ruleIdx)].selectors[int(ir.selIdx)]
-            } else {
-                getIndexedSelector(uaSheet, userSheet, sheets, extraSheets, adoptedPool, ir)
-            }
-            stats.fullChecks += 1
-            if matchesFromCompoundCached(a, cache, nodeId, sel, len(sel.compounds) - 1, hostId) {
-                stats.matchedRules += 1
-                pushMatched(mut &matched, mut &matchedLen, ir, rIdx, bundleIdx, false)
-            }
+            matchDescCandidate(a, cache, nodeId, tag, pId, nodeScope, attrMask, rIdx, ir, uaSheet, userSheet, sheets, extraSheets, adoptedPool, bundleIdx, optShadowSheet, hostId, mut &matched, mut &matchedLen, mut &stats)
         }
     }
 }
 
 fn matchIndexBuckets(
     a: &dom.DomArena, cache: mut &CascadeCache, nid: u32, tag: u16, pId: u32, nodeScope: u16,
-    pBloomInt: int, pBloom2: u64, attrMask: u64, hasId: bool, nodeIdH: u32,
+    pBloomInt: int, pBloom2Int: int, attrMask: u64, hasId: bool, nodeIdH: u32,
     ix: &RuleIndex, uaSheet: &css.Stylesheet, userSheet: &css.Stylesheet, sheets: &[css.Stylesheet], extraSheets: &[css.Stylesheet], adoptedPool: &[css.Stylesheet],
     bundleIdx: i32, optShadowSheet: &css.Stylesheet, hostId: u32,
     matched: mut &[]MatchedRule, matchedLen: mut &int, stats: mut &BloomStats
@@ -2667,18 +3126,18 @@ fn matchIndexBuckets(
     if int(tag) < STATIC_TAG_BUCKET_COUNT {
         let tb = &ix.tagBuckets[int(tag)]
         if len(tb.simpleRules) > 0 || len(tb.descBlooms) > 0 {
-            matchBucketAvx2(a, cache, nid, nodeScope, pBloomInt, pBloom2, attrMask, tb, ix, uaSheet, userSheet, sheets, extraSheets, adoptedPool, bundleIdx, optShadowSheet, hostId, mut &matched, mut &matchedLen, mut &stats)
+            matchBucketAvx2(a, cache, nid, tag, pId, nodeScope, pBloomInt, pBloom2Int, attrMask, tb, ix, uaSheet, userSheet, sheets, extraSheets, adoptedPool, bundleIdx, optShadowSheet, hostId, mut &matched, mut &matchedLen, mut &stats)
         }
     } else if ix.customTagBuckets.size() > 0 {
-        let tn = strings.toLowerAscii(&a.tagName(tag)); let th = css.hashStr32(&tn)
+        let th = a.customTagHash32(tag)
         match ix.customTagBuckets.find(&th) {
-            Some(b) { matchBucketAvx2(a, cache, nid, nodeScope, pBloomInt, pBloom2, attrMask, b, ix, uaSheet, userSheet, sheets, extraSheets, adoptedPool, bundleIdx, optShadowSheet, hostId, mut &matched, mut &matchedLen, mut &stats) }
+            Some(b) { matchBucketAvx2(a, cache, nid, tag, pId, nodeScope, pBloomInt, pBloom2Int, attrMask, b, ix, uaSheet, userSheet, sheets, extraSheets, adoptedPool, bundleIdx, optShadowSheet, hostId, mut &matched, mut &matchedLen, mut &stats) }
             None { }
         }
     }
     if hasId && ix.idBuckets.size() > 0 {
         match ix.idBuckets.find(&nodeIdH) {
-            Some(b) { matchBucketAvx2(a, cache, nid, nodeScope, pBloomInt, pBloom2, attrMask, b, ix, uaSheet, userSheet, sheets, extraSheets, adoptedPool, bundleIdx, optShadowSheet, hostId, mut &matched, mut &matchedLen, mut &stats) }
+            Some(b) { matchBucketAvx2(a, cache, nid, tag, pId, nodeScope, pBloomInt, pBloom2Int, attrMask, b, ix, uaSheet, userSheet, sheets, extraSheets, adoptedPool, bundleIdx, optShadowSheet, hostId, mut &matched, mut &matchedLen, mut &stats) }
             None { }
         }
     }
@@ -2692,7 +3151,7 @@ fn matchIndexBuckets(
             }
             if !dup {
                 match ix.classBuckets.find(&chHash) {
-                    Some(b) { matchBucketAvx2(a, cache, nid, nodeScope, pBloomInt, pBloom2, attrMask, b, ix, uaSheet, userSheet, sheets, extraSheets, adoptedPool, bundleIdx, optShadowSheet, hostId, mut &matched, mut &matchedLen, mut &stats) }
+                    Some(b) { matchBucketAvx2(a, cache, nid, tag, pId, nodeScope, pBloomInt, pBloom2Int, attrMask, b, ix, uaSheet, userSheet, sheets, extraSheets, adoptedPool, bundleIdx, optShadowSheet, hostId, mut &matched, mut &matchedLen, mut &stats) }
                     None { }
                 }
             }
@@ -2712,15 +3171,18 @@ fn matchIndexBuckets(
                 }
                 if !pDup {
                     match ix.parentClassBuckets.find(&pHash) {
-                        Some(b) { matchBucketAvx2(a, cache, nid, nodeScope, pBloomInt, pBloom2, attrMask, b, ix, uaSheet, userSheet, sheets, extraSheets, adoptedPool, bundleIdx, optShadowSheet, hostId, mut &matched, mut &matchedLen, mut &stats) }
+                        Some(b) { matchBucketAvx2(a, cache, nid, tag, pId, nodeScope, pBloomInt, pBloom2Int, attrMask, b, ix, uaSheet, userSheet, sheets, extraSheets, adoptedPool, bundleIdx, optShadowSheet, hostId, mut &matched, mut &matchedLen, mut &stats) }
                         None { }
                     }
                 }
             }
         }
     }
+    if (attrMask & ix.attrBucketMask) != u64(0) {
+        matchBucketAvx2(a, cache, nid, tag, pId, nodeScope, pBloomInt, pBloom2Int, attrMask, &ix.attrBucket, ix, uaSheet, userSheet, sheets, extraSheets, adoptedPool, bundleIdx, optShadowSheet, hostId, mut &matched, mut &matchedLen, mut &stats)
+    }
     if len(ix.univBucket.simpleRules) > 0 || len(ix.univBucket.descRules) > 0 {
-        matchBucketAvx2(a, cache, nid, nodeScope, pBloomInt, pBloom2, attrMask, &ix.univBucket, ix, uaSheet, userSheet, sheets, extraSheets, adoptedPool, bundleIdx, optShadowSheet, hostId, mut &matched, mut &matchedLen, mut &stats)
+        matchBucketAvx2(a, cache, nid, tag, pId, nodeScope, pBloomInt, pBloom2Int, attrMask, &ix.univBucket, ix, uaSheet, userSheet, sheets, extraSheets, adoptedPool, bundleIdx, optShadowSheet, hostId, mut &matched, mut &matchedLen, mut &stats)
     }
 }
 
@@ -3684,6 +4146,153 @@ type WalkItem = value record {
     forceDesc:    bool
 }
 
+const SIB_CACHE_BUCKETS: int = 128
+const SIB_BUCKET_WAYS:   int = 8
+const SIB_CACHE_SIZE:    int = 1024
+
+type SibShareEntry = value record {
+    gen:                 u32
+    sibNodeId:           u32
+    outTwinGroup:        u32
+    tag:                 u16
+    parentSty:           u16
+    outStyleId:          u16
+    parentVarScope:      i32
+    outVarScope:         i32
+    tableCellPadBits:    i32
+    outChildCellPadBits: i32
+    classHash:           u32
+    valAttrHash:         u32
+    classSl:             dom.StrSlice
+    parentTwin:          u64
+    stateBits:           u64
+    relAttrMask:         u64
+    hasValAttrs:         bool
+    hasBeforeText:       bool
+    hasAfterText:        bool
+}
+
+fn emptySibShareEntry(): SibShareEntry {
+    return SibShareEntry{
+        gen: u32(0), sibNodeId: dom.NONE_NODE, outTwinGroup: u32(0),
+        tag: u16(0), parentSty: u16(0), outStyleId: u16(0),
+        parentVarScope: i32(0), outVarScope: i32(0),
+        tableCellPadBits: i32(0), outChildCellPadBits: i32(0),
+        classHash: u32(0), valAttrHash: u32(0), classSl: dom.emptySlice(),
+        parentTwin: u64(0), stateBits: u64(0), relAttrMask: u64(0),
+        hasValAttrs: false, hasBeforeText: false, hasAfterText: false
+    }
+}
+
+fn emptyMpcEntry(): MpcEntry {
+    return MpcEntry{
+        gen: u32(0), hash: u64(0), parentSty: u16(0), parentVarScope: i32(0),
+        inlineId: i32(-1), dimWSl: dom.emptySlice(), dimHSl: dom.emptySlice(),
+        outStyleId: u16(0), outVarScope: i32(0), ruleOff: u32(0), ruleLen: u16(0)
+    }
+}
+
+fn attrBitOf(aid: u16, customHashes: &[u32]): u64 {
+    if aid < u16(64) { return u64(1) << int(aid) }
+    if aid >= dom.ATTR_CUSTOM && int(aid - dom.ATTR_CUSTOM) < len(customHashes) {
+        return customAttrBit(customHashes[int(aid - dom.ATTR_CUSTOM)])
+    }
+    return u64(0)
+}
+
+fn hashSensitiveAttrs(a: &dom.DomArena, nid: u32, checkMask: u64, customHashes: &[u32]): u32 {
+    var h = u32(2166136261)
+    var at = a.nodes[int(nid)].textOrAttr
+    while at != dom.NONE_ATTR {
+        let aid = a.attrs[int(at)].nameId
+        if (attrBitOf(aid, customHashes) & checkMask) != u64(0) {
+            h = (h ^ u32(aid)) *% u32(16777619)
+            let sl = a.attrs[int(at)].val
+            h = (h ^ a.hashSliceFnv32(sl) ^ sl.len) *% u32(16777619)
+        }
+        at = a.attrs[int(at)].nextAttr
+    }
+    return h
+}
+
+fn sameSensitiveAttrs(a: &dom.DomArena, nid: u32, sib: u32, checkMask: u64, customHashes: &[u32]): bool {
+    var a1 = a.nodes[int(nid)].textOrAttr
+    var a2 = a.nodes[int(sib)].textOrAttr
+    while true {
+        while a1 != dom.NONE_ATTR && (attrBitOf(a.attrs[int(a1)].nameId, customHashes) & checkMask) == u64(0) {
+            a1 = a.attrs[int(a1)].nextAttr
+        }
+        while a2 != dom.NONE_ATTR && (attrBitOf(a.attrs[int(a2)].nameId, customHashes) & checkMask) == u64(0) {
+            a2 = a.attrs[int(a2)].nextAttr
+        }
+        if a1 == dom.NONE_ATTR || a2 == dom.NONE_ATTR { return a1 == a2 }
+        if a.attrs[int(a1)].nameId != a.attrs[int(a2)].nameId { return false }
+        if !a.sliceEq(a.attrs[int(a1)].val, a.attrs[int(a2)].val) { return false }
+        a1 = a.attrs[int(a1)].nextAttr
+        a2 = a.attrs[int(a2)].nextAttr
+    }
+    return true
+}
+
+fn isElemEmpty(a: &dom.DomArena, nid: u32): bool {
+    var ch = a.nodes[int(nid)].firstChild
+    while ch != dom.NONE_NODE {
+        let ck = a.nodes[int(ch)].tagOrKind
+        if ck >= dom.TAG_FIRST { return false }
+        if ck == dom.KIND_TEXT && a.textSlice(ch).len > u32(0) { return false }
+        ch = a.nodes[int(ch)].nextSibling
+    }
+    return true
+}
+
+fn isMetaSelfPosBlocked(m: &ShareRuleMeta, tag: u16, customTagH: u32, pBloom: u64, pBloom2: u64, cache: &CascadeCache, nid: u32): bool {
+    if m.univPosOrSib { return true }
+    if len(m.univPosBlooms) > 0 && posBloomsMatch(&m.univPosBlooms, pBloom, pBloom2) { return true }
+    if int(tag) < STATIC_TAG_BUCKET_COUNT {
+        if m.tagPosOrSib[int(tag)] { return true }
+        if m.tagPosBlooms.size() > 0 {
+            let tk = u32(tag)
+            match m.tagPosBlooms.find(&tk) { Some(ps) { if posBloomsMatch(ps, pBloom, pBloom2) { return true } } None {} }
+        }
+    } else if m.customTagPosOrSib.size() > 0 && m.customTagPosOrSib.has(&customTagH) {
+        return true
+    }
+    if m.classPosOrSib.size() > 0 {
+        let cnt = int(cache.classCnt[int(nid)])
+        if cnt > 0 {
+            let off = int(cache.classOff[int(nid)])
+            for k in off..(off + cnt) {
+                if m.classPosOrSib.has(&cache.classHashes[k]) { return true }
+            }
+        }
+    }
+    return false
+}
+
+fn isMetaAncPosBlocked(m: &ShareRuleMeta, tag: u16, customTagH: u32, pBloom: u64, pBloom2: u64, cache: &CascadeCache, nid: u32): bool {
+    if m.ancUnivPosOrSib { return true }
+    if len(m.ancUnivPosBlooms) > 0 && posBloomsMatch(&m.ancUnivPosBlooms, pBloom, pBloom2) { return true }
+    if int(tag) < STATIC_TAG_BUCKET_COUNT {
+        if m.ancTagPosOrSib[int(tag)] { return true }
+        if m.ancTagPosBlooms.size() > 0 {
+            let tk = u32(tag)
+            match m.ancTagPosBlooms.find(&tk) { Some(ps) { if posBloomsMatch(ps, pBloom, pBloom2) { return true } } None {} }
+        }
+    } else if m.ancCustomTagPosOrSib.size() > 0 && m.ancCustomTagPosOrSib.has(&customTagH) {
+        return true
+    }
+    if m.ancClassPosOrSib.size() > 0 {
+        let cnt = int(cache.classCnt[int(nid)])
+        if cnt > 0 {
+            let off = int(cache.classOff[int(nid)])
+            for k in off..(off + cnt) {
+                if m.ancClassPosOrSib.has(&cache.classHashes[k]) { return true }
+            }
+        }
+    }
+    return false
+}
+
 const CASCADE_CACHE_SLOTS: int = 1
 
 type CascadeSession = record {
@@ -3718,6 +4327,16 @@ type CascadeSession = record {
     nodeOutVarScope:     []i32
     nodeTableCellPad:    []float
     nodeChildCellPad:    []float
+    sibCache:            []SibShareEntry
+    sibCacheNextWay:     []byte
+    sibCacheGen:         u32
+    twinGroup:           []u32
+    twinGroupGen:        []u32
+    nodeParentTwinKey:   []u64
+    mpcTable:            []MpcEntry
+    mpcGen:              u32
+    scratchMatched:      []MatchedRule
+    scratchStack:        []WalkItem
 }
 
 type CascadeState = record {
@@ -3726,10 +4345,11 @@ type CascadeState = record {
     tick:           u64
     uaSheet:        Option[css.Stylesheet]
     emptyUserSheet: Option[css.Stylesheet]
+    statsEnabled:   i32
 }
 
 fn initCascadeState(): CascadeState {
-    return CascadeState{querySelCache: [], cascadeCache: [], tick: u64(1), uaSheet: None, emptyUserSheet: None}
+    return CascadeState{querySelCache: [], cascadeCache: [], tick: u64(1), uaSheet: None, emptyUserSheet: None, statsEnabled: i32(-1)}
 }
 
 fn takeCascadeSession(cache: mut &[]CascadeSession, arenaId: u64): Option[CascadeSession] {
@@ -3807,8 +4427,10 @@ fn emptyCascadeSession(): CascadeSession {
             rules: [], tagBuckets: [], customTagBuckets: newFastMap[u32, RuleBucket](),
             classBuckets: newFastMap[u32, RuleBucket](), idBuckets: newFastMap[u32, RuleBucket](),
             parentClassBuckets: newFastMap[u32, RuleBucket](), singleParentClassHash: u32(0),
+            attrBucket: newRuleBucket(), attrBucketMask: u64(0),
             univBucket: newRuleBucket(), pseudoAspectRules: [], pseudoTextRules: [],
-            hasSiblingComb: false, hasStructuralPseudo: false, hasHasPseudo: false
+            hasSiblingComb: false, hasStructuralPseudo: false, hasHasPseudo: false,
+            shareMeta: newShareRuleMeta(), scopeAllShareMeta: newShareRuleMeta()
         },
         adoptedBundles: [], adoptedScopeToBundle: newFastMap[u32, int](),
         shadowBundles: [], shadowScopeToBundle: newFastMap[u32, int](),
@@ -3822,7 +4444,11 @@ fn emptyCascadeSession(): CascadeSession {
         },
         nodeComputed: [], nodeStyleId: [], nodeParentSty: [],
         nodeParentVarScope: [], nodeOutVarScope: [],
-        nodeTableCellPad: [], nodeChildCellPad: []
+        nodeTableCellPad: [], nodeChildCellPad: [],
+        sibCache: [], sibCacheNextWay: [], sibCacheGen: u32(0),
+        twinGroup: [], twinGroupGen: [], nodeParentTwinKey: [],
+        mpcTable: [], mpcGen: u32(0),
+        scratchMatched: [], scratchStack: []
     }
 }
 
@@ -3901,6 +4527,9 @@ fn extendSessionArrays(sess: mut &CascadeSession, nNodes: int) {
         append(mut &sess.nodeComputed, false)
         append(mut &sess.nodeStyleId, u16(0))
         append(mut &sess.nodeParentSty, u16(0))
+        append(mut &sess.twinGroup, u32(0))
+        append(mut &sess.twinGroupGen, u32(0))
+        append(mut &sess.nodeParentTwinKey, u64(0))
         if trackVars {
             append(mut &sess.nodeParentVarScope, i32(0))
             append(mut &sess.nodeOutVarScope, i32(0))
@@ -4001,6 +4630,7 @@ fn pseudoRuleSheet(uaSheet: &css.Stylesheet, userSheet: &css.Stylesheet, sheets:
 const MPC_SLOTS: int = 2048
 
 type MpcEntry = value record {
+    gen:            u32
     hash:           u64
     parentSty:      u16
     parentVarScope: i32
@@ -4371,7 +5001,17 @@ fn computeStylesBody(
             nodeComputed: array(nNodes, false), nodeStyleId: array(nNodes, u16(0)),
             nodeParentSty: array(nNodes, u16(0)), nodeParentVarScope: [],
             nodeOutVarScope: [], nodeTableCellPad: [],
-            nodeChildCellPad: []
+            nodeChildCellPad: [],
+            sibCache: array(SIB_CACHE_SIZE, emptySibShareEntry()),
+            sibCacheNextWay: array(SIB_CACHE_BUCKETS, byte(0)),
+            sibCacheGen: u32(0),
+            twinGroup: array(nNodes, u32(0)),
+            twinGroupGen: array(nNodes, u32(0)),
+            nodeParentTwinKey: array(nNodes, u64(0)),
+            mpcTable: [],
+            mpcGen: u32(0),
+            scratchMatched: withCapacity(32),
+            scratchStack: withCapacity(128)
         }
     }
 
@@ -4379,6 +5019,10 @@ fn computeStylesBody(
     a.dirtySibAfter = []
 
     var tbl = replace(mut &sess.tbl, newStyleTable())
+    let prevStatsTested = tbl.stats.tested
+    let prevStatsRejected = tbl.stats.rejected
+    let prevStatsShareChecked = tbl.stats.shareChecked
+    let prevStatsShareHits = tbl.stats.shareHits
     var varScopes = replace(mut &tbl.varScopes, [])
     var nodeVarScopes = replace(mut &tbl.nodeVarScopes, [])
     if len(varScopes) == 0 {
@@ -4388,8 +5032,10 @@ fn computeStylesBody(
         rules: [], tagBuckets: [], customTagBuckets: newFastMap[u32, RuleBucket](),
         classBuckets: newFastMap[u32, RuleBucket](), idBuckets: newFastMap[u32, RuleBucket](),
         parentClassBuckets: newFastMap[u32, RuleBucket](), singleParentClassHash: u32(0),
+        attrBucket: newRuleBucket(), attrBucketMask: u64(0),
         univBucket: newRuleBucket(), pseudoAspectRules: [], pseudoTextRules: [],
-        hasSiblingComb: false, hasStructuralPseudo: false, hasHasPseudo: false
+        hasSiblingComb: false, hasStructuralPseudo: false, hasHasPseudo: false,
+        shareMeta: newShareRuleMeta(), scopeAllShareMeta: newShareRuleMeta()
     })
     var adoptedBundles = replace(mut &sess.adoptedBundles, [])
     var adoptedScopeToBundle = replace(mut &sess.adoptedScopeToBundle, newFastMap[u32, int]())
@@ -4405,18 +5051,52 @@ fn computeStylesBody(
     })
     let trackAncDir = sess.trackAncDir
 
+    var sibCache = replace(mut &sess.sibCache, [])
+    if len(sibCache) < SIB_CACHE_SIZE { sibCache = array(SIB_CACHE_SIZE, emptySibShareEntry()) }
+    var sibCacheNextWay = replace(mut &sess.sibCacheNextWay, [])
+    if len(sibCacheNextWay) < SIB_CACHE_BUCKETS { sibCacheNextWay = array(SIB_CACHE_BUCKETS, byte(0)) }
+    var twinGroup = replace(mut &sess.twinGroup, [])
+    var twinGroupGen = replace(mut &sess.twinGroupGen, [])
+    var nodeParentTwinKey = replace(mut &sess.nodeParentTwinKey, [])
+    if len(twinGroup) < nNodes {
+        for _i in len(twinGroup)..nNodes {
+            append(mut &twinGroup, u32(0))
+            append(mut &twinGroupGen, u32(0))
+            append(mut &nodeParentTwinKey, u64(0))
+        }
+    }
+    var curShareGen = sess.sibCacheGen +% u32(1)
+    if curShareGen == u32(0) {
+        curShareGen = u32(1)
+        for si in 0..len(sibCache) { sibCache[si].gen = u32(0) }
+        for ti in 0..len(twinGroupGen) { twinGroupGen[ti] = u32(0); twinGroup[ti] = u32(0); nodeParentTwinKey[ti] = u64(0) }
+    }
+    sess.sibCacheGen = curShareGen
+    var shadowRootTwinMap: FastMap[u64, u32] = newFastMap()
+
+    var mpcTable = replace(mut &sess.mpcTable, [])
+    let wantMpcSlots = if nNodes < 128 { 0 } else if nNodes < 1024 { 256 } else { MPC_SLOTS }
+    if wantMpcSlots > 0 && len(mpcTable) < wantMpcSlots {
+        mpcTable = array(wantMpcSlots, emptyMpcEntry())
+    }
+    var curMpcGen = sess.mpcGen +% u32(1)
+    if curMpcGen == u32(0) {
+        curMpcGen = u32(1)
+        for mi in 0..len(mpcTable) { mpcTable[mi].gen = u32(0) }
+    }
+    sess.mpcGen = curMpcGen
+    let effMpcSlots = len(mpcTable)
+    var mpcRules: []u64 = withCapacity(if effMpcSlots > 0 { 256 } else { 0 })
+
     var varCache = newVarExpandCache()
     var varScopeMap: FastMap[u64, VarScopeRuleEntry] = newFastMap(); var varScopeRuleBuf: []u64 = withCapacity(256)
-    let mpcSlots = if nNodes < 128 { 0 } else if nNodes < 1024 { 256 } else { MPC_SLOTS }
-    var mpcTable: []MpcEntry = if mpcSlots > 0 && !canIncremental { array(mpcSlots, MpcEntry{hash: u64(0), parentSty: u16(0), parentVarScope: i32(0), inlineId: i32(-1), dimWSl: dom.emptySlice(), dimHSl: dom.emptySlice(), outStyleId: u16(0), outVarScope: i32(0), ruleOff: u32(0), ruleLen: u16(0)}) } else { [] }
-    let effMpcSlots = len(mpcTable)
-    var mpcRules: []u64 = withCapacity(if effMpcSlots > 0 { 512 } else { 0 })
     var inlinePool: []InlineCacheEntry = []; var inlineHashMap: FastMap[u64, int] = newFastMap()
     let customHashes = a.customAttrHashes()
     let attrBgcolor = a.findCustomAttrId(&"bgcolor"); let attrColor = a.findCustomAttrId(&"color")
     let attrAlign = a.findCustomAttrId(&"align"); let attrCellpad = a.findCustomAttrId(&"cellpadding")
-    var matched: []MatchedRule = withCapacity(32)
-    var stack: []WalkItem = withCapacity(128)
+    var matched = replace(mut &sess.scratchMatched, [])
+    var stack = replace(mut &sess.scratchStack, [])
+    while len(stack) > 0 { let _ = pop(mut &stack) }
 
     // Find top-level roots: only connected KIND_DOCUMENT roots when present (skips detached dead nodes!)
     if len(a.docRoots) > 0 {
@@ -4437,6 +5117,9 @@ fn computeStylesBody(
     }
 
     var rootFontPx = sess.rootFontPx; var seenRootElem = false
+    let noClassAttrMask = ~(u64(1) << int(dom.ATTR_CLASS))
+    let idAttrBit = u64(1) << int(dom.ATTR_ID)
+    let typeAttrBit = u64(1) << int(dom.ATTR_TYPE)
 
     while len(stack) > 0 {
         let item = pop(mut &stack); let nid = item.nodeId; let tag = a.nodes[int(nid)].tagOrKind
@@ -4449,6 +5132,29 @@ fn computeStylesBody(
             if canIncremental && prevSid != item.parentSty { a.markDirtyLayout(nid) }
             a.nodes[int(nid)].flags = a.nodes[int(nid)].flags & (~(dom.FLAG_DIRTY_STYLE | dom.FLAG_DIRTY_STYLE_SUBTREE | dom.FLAG_DIRTY_STYLE_DESC))
             if tag == dom.KIND_DOCUMENT || tag == dom.KIND_SHADOW_ROOT {
+                if tag == dom.KIND_SHADOW_ROOT {
+                    let hId = a.nodes[int(nid)].parent
+                    if hId != dom.NONE_NODE {
+                        let hTwinKey = if twinGroup[int(hId)] != u32(0) && twinGroupGen[int(hId)] != u32(0) {
+                            (u64(twinGroupGen[int(hId)]) << 32) | u64(twinGroup[int(hId)])
+                        } else {
+                            u64(hId)
+                        }
+                        if twinGroupGen[int(hId)] == curShareGen && twinGroup[int(hId)] != u32(0) {
+                            let srSc = u32(a.nodes[int(nid)].treeScopeId)
+                            let srAb = if len(adoptedBundles) > 0 { adoptedScopeToBundle.getOr(&srSc, -1) } else { -1 }
+                            let srSb = if len(shadowBundles) > 0 { shadowScopeToBundle.getOr(&srSc, -1) } else { -1 }
+                            let srKey = (u64(twinGroup[int(hId)]) << 32) | (u64(srSb + 1) << 16) | u64(srAb + 1)
+                            match shadowRootTwinMap.get(&srKey) {
+                                Some(exSr) { twinGroup[int(nid)] = exSr; twinGroupGen[int(nid)] = curShareGen }
+                                None { shadowRootTwinMap.put(srKey, nid); twinGroup[int(nid)] = nid; twinGroupGen[int(nid)] = curShareGen }
+                            }
+                            nodeParentTwinKey[int(nid)] = hTwinKey
+                        } else if !canIncremental || needRefreshScoped || nodeParentTwinKey[int(nid)] != hTwinKey || twinGroup[int(nid)] == u32(0) || twinGroupGen[int(nid)] == u32(0) {
+                            twinGroup[int(nid)] = u32(0); twinGroupGen[int(nid)] = u32(0); nodeParentTwinKey[int(nid)] = u64(0)
+                        }
+                    }
+                }
                 let prevPvs = if len(sess.nodeParentVarScope) > 0 { sess.nodeParentVarScope[int(nid)] } else { i32(0) }
                 if canIncremental && !item.forceDesc && sess.nodeComputed[int(nid)] &&
                    sess.nodeParentSty[int(nid)] == item.parentSty &&
@@ -4504,6 +5210,17 @@ fn computeStylesBody(
                 if (ndFlags & dom.FLAG_DIRTY_STYLE_SUBTREE) == u16(0) {
                     continue
                 }
+                // Validate persistent twinGroup across clean-skip before descending into dirty children
+                if twinGroup[int(nid)] != u32(0) && twinGroupGen[int(nid)] != u32(0) {
+                    let pTk = if pId != dom.NONE_NODE && twinGroup[int(pId)] != u32(0) && twinGroupGen[int(pId)] != u32(0) {
+                        (u64(twinGroupGen[int(pId)]) << 32) | u64(twinGroup[int(pId)])
+                    } else {
+                        u64(pId)
+                    }
+                    if needRefreshScoped || nid == a.focusedNodeId || cache.focusWithin.has(&nid) || nodeParentTwinKey[int(nid)] != pTk {
+                        twinGroup[int(nid)] = u32(0); twinGroupGen[int(nid)] = u32(0); nodeParentTwinKey[int(nid)] = u64(0)
+                    }
+                }
                 a.nodes[int(nid)].flags = ndFlags & (~dom.FLAG_DIRTY_STYLE_SUBTREE)
                 var ch = a.lastChild[int(nid)]
                 while ch != dom.NONE_NODE {
@@ -4518,39 +5235,41 @@ fn computeStylesBody(
                 }
                 continue
             }
-            // Clear stale cached class/id/pseudo entries before recomputing this node
+            // Clear stale cached class/id/pseudo/twin entries before recomputing this node
             cache.classCnt[int(nid)] = u16(0)
             cache.idHash[int(nid)] = u32(0)
+            twinGroup[int(nid)] = u32(0)
+            twinGroupGen[int(nid)] = u32(0)
+            nodeParentTwinKey[int(nid)] = u64(0)
             if tbl.beforeTexts.has(&nid) { let _rb = tbl.beforeTexts.remove(&nid); a.markDirtyLayout(nid) }
             if tbl.afterTexts.has(&nid) { let _ra = tbl.afterTexts.remove(&nid); a.markDirtyLayout(nid) }
         }
 
-        // Ensure bloom64 is populated lazily if caller skipped propagateBloom
         let pBloom = if pId != dom.NONE_NODE && a.nodes[int(pId)].tagOrKind != dom.KIND_SHADOW_ROOT {
             a.nodes[int(pId)].bloom64
         } else {
             u64(0)
         }
-        if a.nodes[int(nid)].bloom64 == u64(0) { a.nodes[int(nid)].bloom64 = pBloom | a.selfBloom(nid) }
         let pBloomInt = u64BitsToInt(pBloom); let nodeScope = a.nodes[int(nid)].treeScopeId
-
         let pBloom2 = if pId != dom.NONE_NODE && a.nodes[int(pId)].tagOrKind != dom.KIND_SHADOW_ROOT {
             cache.ancBloom2[int(pId)]
         } else {
             u64(0)
         }
+        let pBloom2Int = u64BitsToInt(pBloom2)
         let pAncDir = if trackAncDir && pId != dom.NONE_NODE && a.nodes[int(pId)].tagOrKind != dom.KIND_SHADOW_ROOT {
             cache.ancDirNode[int(pId)]
         } else {
             dom.NONE_NODE
         }
-        var selfBloom2 = u64(0); var hasDirAttr = false
 
-        // Single pass over attributes: populate CascadeCache (zero-alloc id + class slices),
-        // static attribute bitmask, and inline style / presentational hints BEFORE selector matching!
-        var hasId = false; var nodeIdH = u32(0); var attrMask = u64(0); var hasInlineStyle = false
-        var inlineStyleSlice = dom.emptySlice(); var hasPresAttr = false; var hasDimPres = false; var dimWSl = dom.emptySlice()
-        var dimHSl = dom.emptySlice()
+        // Single pass over attributes: collect id, class slice, attribute bitmask,
+        // inline style & presentational hints BEFORE style-sharing lookup or selector matching!
+        var hasId = false; var nodeIdH = u32(0); var idSlice = dom.emptySlice()
+        var hasClassAttr = false; var classSl = dom.emptySlice()
+        var attrMask = u64(0); var hasInlineStyle = false; var inlineStyleSlice = dom.emptySlice()
+        var hasPresAttr = false; var hasDimPres = false; var dimWSl = dom.emptySlice(); var dimHSl = dom.emptySlice()
+        var hasDirAttr = false
         var childCellPad = if tag == dom.TAG_TABLE { -1.0f } else { item.tableCellPad }
         var attr = a.nodes[int(nid)].textOrAttr
         while attr != dom.NONE_ATTR {
@@ -4563,22 +5282,13 @@ fn computeStylesBody(
                 let sl = a.attrs[int(attr)].val
                 if sl.len > u32(0) {
                     nodeIdH = a.hashSliceFnv32(sl)
-                    cache.idHash[int(nid)] = nodeIdH
-                    cache.idSlices.put(nid, sl)
-                    selfBloom2 |= bloom2Bit(nodeIdH)
+                    idSlice = sl
                     hasId = true
                 }
             } else if aid == dom.ATTR_CLASS {
+                hasClassAttr = true
                 let sl = a.attrs[int(attr)].val
-                if sl.len > u32(0) {
-                    let cStart = u32(len(cache.classHashes))
-                    selfBloom2 |= a.extractClassTokens(sl, mut &cache.classHashes, mut &cache.classSlices)
-                    let cCnt = len(cache.classHashes) - int(cStart)
-                    if cCnt > 0 {
-                        cache.classOff[int(nid)] = cStart
-                        cache.classCnt[int(nid)] = u16(if cCnt > 65535 { 65535 } else { cCnt })
-                    }
-                }
+                if sl.len > u32(0) { classSl = sl }
             } else if aid == dom.ATTR_STYLE {
                 let sl = a.attrs[int(attr)].val
                 if sl.len > u32(0) { hasInlineStyle = true; inlineStyleSlice = sl }
@@ -4602,6 +5312,202 @@ fn computeStylesBody(
             }
             attr = a.attrs[int(attr)].nextAttr
         }
+
+        // Resolve active shadow/adopted bundles once (used by both Style-Sharing Cache and selector matching)
+        let nodeScope32 = u32(nodeScope)
+        let adoptedBundleIdx = if nodeScope > u16(0) && len(adoptedBundles) > 0 { adoptedScopeToBundle.getOr(&nodeScope32, -1) } else { -1 }
+        let shadowBundleIdx = if nodeScope > u16(0) && len(shadowBundles) > 0 { shadowScopeToBundle.getOr(&nodeScope32, -1) } else { -1 }
+        var hostShadowBundleIdx = -1; var hostAdoptedBundleIdx = -1
+        if (ndFlags & dom.FLAG_HAS_SHADOW) != u16(0) {
+            if len(shadowBundles) > 0 { hostShadowBundleIdx = shadowHostToBundle.getOr(&nid, -1) }
+            if len(adoptedBundles) > 0 {
+                let srId = a.getShadowRoot(nid)
+                if srId != dom.NONE_NODE {
+                    let srs = u32(a.nodes[int(srId)].treeScopeId)
+                    hostAdoptedBundleIdx = adoptedScopeToBundle.getOr(&srs, -1)
+                }
+            }
+        }
+
+        // ---------------- Blink/WebKit-Style Sibling & Safe-Twin Style-Sharing Cache ----------------
+        tbl.stats.shareChecked += 1
+        var shareHit = false
+        var canTryShare = !isRootElem && seenRootElem && pId != dom.NONE_NODE &&
+                          a.nodes[int(pId)].tagOrKind != dom.KIND_DOCUMENT &&
+                          !hasInlineStyle && !hasPresAttr && !hasDimPres && tag != dom.TAG_TABLE &&
+                          nid != a.focusedNodeId && !cache.focusWithin.has(&nid)
+        if canTryShare && (a.nodes[int(pId)].flags & dom.FLAG_HAS_SHADOW) != u16(0) && len(shadowBundles) > 0 {
+            match shadowHostToBundle.get(&pId) {
+                Some(pb) { if len(shadowBundles[pb].slottedRules) > 0 { canTryShare = false } }
+                None {}
+            }
+        }
+        var shareSetBase = 0; var shareParentTwin = u64(0); var shareClassHash = u32(0); var shareValAttrHash = u32(0)
+        var shareStateBits = u64(0); var shareRelAttrMask = u64(0); var shareHasValAttrs = false
+        var shareValCheckMask = u64(0); var shareTablePadBits = f32Bits(item.tableCellPad)
+        var sid = u16(0); var curVarScope = item.varScopeId; var rootFontChanged = false
+
+        let docMeta = if nodeScope == u16(0) { &ix.shareMeta } else { &ix.scopeAllShareMeta }
+        if canTryShare {
+            var actAttrPres = docMeta.usedAttrPresenceMask
+            var actAttrVal = docMeta.usedAttrValueMask
+            var actHasFl = docMeta.hasFirstLastChild
+            var actHasEmpty = docMeta.hasEmptyPseudo
+            var actUnivPos = docMeta.univPosOrSib || (len(docMeta.univPosBlooms) > 0 && posBloomsMatch(&docMeta.univPosBlooms, pBloom, pBloom2))
+            if adoptedBundleIdx >= 0 {
+                let am = &adoptedBundles[adoptedBundleIdx].innerIx.shareMeta
+                actAttrPres |= am.usedAttrPresenceMask; actAttrVal |= am.usedAttrValueMask
+                if am.hasFirstLastChild { actHasFl = true }
+                if am.hasEmptyPseudo { actHasEmpty = true }
+                if am.univPosOrSib || (len(am.univPosBlooms) > 0 && posBloomsMatch(&am.univPosBlooms, pBloom, pBloom2)) { actUnivPos = true }
+            }
+            if shadowBundleIdx >= 0 {
+                let sm = &shadowBundles[shadowBundleIdx].innerIx.shareMeta
+                actAttrPres |= sm.usedAttrPresenceMask; actAttrVal |= sm.usedAttrValueMask
+                if sm.hasFirstLastChild { actHasFl = true }
+                if sm.hasEmptyPseudo { actHasEmpty = true }
+                if sm.univPosOrSib || (len(sm.univPosBlooms) > 0 && posBloomsMatch(&sm.univPosBlooms, pBloom, pBloom2)) { actUnivPos = true }
+            }
+            if hostShadowBundleIdx >= 0 {
+                let hm = &shadowBundles[hostShadowBundleIdx].innerIx.shareMeta
+                actAttrPres |= hm.hostUsedAttrPresence; actAttrVal |= hm.hostUsedAttrValue
+                if hm.hostHasFirstLast { actHasFl = true }
+                if hm.hostPosOrSib { actUnivPos = true }
+            }
+            if hostAdoptedBundleIdx >= 0 {
+                let hm = &adoptedBundles[hostAdoptedBundleIdx].innerIx.shareMeta
+                actAttrPres |= hm.hostUsedAttrPresence; actAttrVal |= hm.hostUsedAttrValue
+                if hm.hostHasFirstLast { actHasFl = true }
+                if hm.hostPosOrSib { actUnivPos = true }
+            }
+            if tag == dom.TAG_INPUT { actAttrVal |= typeAttrBit }
+            if actUnivPos { canTryShare = false }
+            if canTryShare && hasId {
+                if ((actAttrPres | actAttrVal) & idAttrBit) != u64(0) ||
+                   docMeta.referencedIds.has(&nodeIdH) ||
+                   (adoptedBundleIdx >= 0 && adoptedBundles[adoptedBundleIdx].innerIx.shareMeta.referencedIds.has(&nodeIdH)) ||
+                   (shadowBundleIdx >= 0 && shadowBundles[shadowBundleIdx].innerIx.shareMeta.referencedIds.has(&nodeIdH)) ||
+                   (hostShadowBundleIdx >= 0 && shadowBundles[hostShadowBundleIdx].innerIx.shareMeta.hostReferencedIds.has(&nodeIdH)) ||
+                   (hostAdoptedBundleIdx >= 0 && adoptedBundles[hostAdoptedBundleIdx].innerIx.shareMeta.hostReferencedIds.has(&nodeIdH)) {
+                    canTryShare = false
+                }
+            }
+            if canTryShare {
+                shareParentTwin = if twinGroup[int(pId)] != u32(0) && twinGroupGen[int(pId)] != u32(0) {
+                    (u64(twinGroupGen[int(pId)]) << 32) | u64(twinGroup[int(pId)])
+                } else {
+                    u64(pId)
+                }
+                shareClassHash = if classSl.len > u32(0) { a.hashSliceFnv32(classSl) } else { u32(0) }
+                let isChk = (tag == dom.TAG_INPUT || tag == dom.TAG_OPTION) && a.isControlChecked(nid)
+                let isFirst = actHasFl && prevElemSibling(a, nid) == dom.NONE_NODE
+                let isLast = actHasFl && nextElemSibling(a, nid) == dom.NONE_NODE
+                let isEmp = actHasEmpty && isElemEmpty(a, nid)
+                shareStateBits =
+                    (if (ndFlags & dom.FLAG_IS_CUSTOM) != u16(0) { u64(1) } else { u64(0) }) |
+                    (if (ndFlags & dom.FLAG_CE_DEFINED) != u16(0) { u64(2) } else { u64(0) }) |
+                    (if (ndFlags & dom.FLAG_SVG_NS) != u16(0) { u64(4) } else { u64(0) }) |
+                    (if (ndFlags & dom.FLAG_MATHML_NS) != u16(0) { u64(8) } else { u64(0) }) |
+                    (if (ndFlags & dom.FLAG_HAS_SHADOW) != u16(0) { u64(16) } else { u64(0) }) |
+                    (if nodeScope > u16(0) { u64(32) } else { u64(0) }) |
+                    (if isChk { u64(64) } else { u64(0) }) |
+                    (if isFirst { u64(128) } else { u64(0) }) |
+                    (if isLast { u64(256) } else { u64(0) }) |
+                    (if isEmp { u64(512) } else { u64(0) }) |
+                    (if hasClassAttr { u64(1024) } else { u64(0) }) |
+                    (u64(adoptedBundleIdx + 1) << 16) |
+                    (u64(shadowBundleIdx + 1) << 28) |
+                    (u64(hostShadowBundleIdx + 1) << 40) |
+                    (u64(hostAdoptedBundleIdx + 1) << 52)
+                let sensMask = (actAttrPres | actAttrVal) & noClassAttrMask
+                shareValCheckMask = (actAttrVal | (actAttrPres & (u64(0xffff) << 48))) & noClassAttrMask
+                shareRelAttrMask = attrMask & sensMask
+                shareHasValAttrs = (attrMask & shareValCheckMask) != u64(0)
+                shareValAttrHash = if shareHasValAttrs { hashSensitiveAttrs(a, nid, shareValCheckMask, &customHashes) } else { u32(0) }
+
+                let ptMix = u32(shareParentTwin & u64(0xffffffff)) ^ (u32(shareParentTwin >> 32) *% u32(2246822519))
+                var sh = (ptMix *% u32(2654435761)) ^ (u32(tag) *% u32(2246822519)) ^ shareClassHash ^ shareValAttrHash ^ u32(shareStateBits & u64(0xffffffff)) ^ u32(shareStateBits >> 32)
+                sh = (sh ^ (sh >> 16)) *% u32(0x85ebca6b)
+                let setIdx = int((sh >> 16) & u32(SIB_CACHE_BUCKETS - 1))
+                shareSetBase = setIdx * SIB_BUCKET_WAYS
+                for wi in 0..SIB_BUCKET_WAYS {
+                    let e = sibCache[shareSetBase + wi]
+                    if e.gen == curShareGen && e.parentTwin == shareParentTwin && e.tag == tag &&
+                       e.classHash == shareClassHash && e.valAttrHash == shareValAttrHash &&
+                       e.stateBits == shareStateBits &&
+                       e.parentSty == item.parentSty && e.parentVarScope == item.varScopeId &&
+                       e.tableCellPadBits == shareTablePadBits && e.relAttrMask == shareRelAttrMask &&
+                       e.hasValAttrs == shareHasValAttrs &&
+                       e.classSl.len == classSl.len &&
+                       (classSl.len == u32(0) || a.sliceEq(e.classSl, classSl)) &&
+                       (!shareHasValAttrs || sameSensitiveAttrs(a, nid, e.sibNodeId, shareValCheckMask, &customHashes)) {
+                        // O(1) Sibling/Twin Style-Sharing HIT!
+                        shareHit = true
+                        tbl.stats.shareHits += 1
+                        sid = e.outStyleId
+                        curVarScope = e.outVarScope
+                        childCellPad = if e.outChildCellPadBits == i32(0) { 0.0f } else { math.fromBits32(e.outChildCellPadBits) }
+                        let sibId = e.sibNodeId
+                        var nb64 = a.nodes[int(sibId)].bloom64
+                        var nb2 = cache.ancBloom2[int(sibId)]
+                        cache.classOff[int(nid)] = cache.classOff[int(sibId)]
+                        cache.classCnt[int(nid)] = cache.classCnt[int(sibId)]
+                        let base = int(nid) * PATH_WORDS; let sibBase = int(sibId) * PATH_WORDS
+                        for j in 0..PATH_WORDS { cache.ancTokens[base + j] = cache.ancTokens[sibBase + j] }
+                        if hasId {
+                            cache.idHash[int(nid)] = nodeIdH
+                            cache.idSlices.put(nid, idSlice)
+                            nb64 |= a.bloomHashIdSlice(idSlice)
+                            nb2 |= bloom2Bit(nodeIdH)
+                            cache.ancTokens[pathWord(nid, nodeIdH)] |= pathBit(nodeIdH)
+                        }
+                        a.nodes[int(nid)].bloom64 = nb64
+                        cache.ancBloom2[int(nid)] = nb2
+                        if trackAncDir { cache.ancDirNode[int(nid)] = if hasDirAttr { nid } else { pAncDir } }
+                        if e.hasBeforeText {
+                            let btOpt = match tbl.beforeTexts.find(&sibId) { Some(pt) { Some(pt.clone()) } None { None } }
+                            match btOpt { Some(pt) { tbl.beforeTexts.put(nid, pt) } None {} }
+                        }
+                        if e.hasAfterText {
+                            let atOpt = match tbl.afterTexts.find(&sibId) { Some(pt) { Some(pt.clone()) } None { None } }
+                            match atOpt { Some(pt) { tbl.afterTexts.put(nid, pt) } None {} }
+                        }
+                        if !hasId && e.outTwinGroup != u32(0) {
+                            twinGroup[int(nid)] = e.outTwinGroup
+                            twinGroupGen[int(nid)] = curShareGen
+                            nodeParentTwinKey[int(nid)] = shareParentTwin
+                        }
+                        break
+                    }
+                }
+            }
+        }
+
+        if !shareHit {
+        // Populate CascadeCache (id + class tokens), fused selfBloom64 + bloom2 (128-bit ancestor bloom!)
+        let needBloom64 = a.nodes[int(nid)].bloom64 == u64(0)
+        var selfBloom64 = if needBloom64 { a.bloomHashAnyTag(tag) } else { u64(0) }
+        var selfBloom2 = if int(tag) < STATIC_TAG_BUCKET_COUNT { bloom2TagBit(tag) } else { bloom2CustomTagBit(a.customTagHash32(tag)) }
+        if hasId {
+            cache.idHash[int(nid)] = nodeIdH
+            cache.idSlices.put(nid, idSlice)
+            selfBloom2 |= bloom2Bit(nodeIdH)
+            if needBloom64 { selfBloom64 |= a.bloomHashIdSlice(idSlice) }
+        }
+        if classSl.len > u32(0) {
+            let cStart = u32(len(cache.classHashes))
+            if needBloom64 {
+                selfBloom2 |= a.extractClassTokensAndBloom(classSl, mut &cache.classHashes, mut &cache.classSlices, mut &selfBloom64)
+            } else {
+                selfBloom2 |= a.extractClassTokens(classSl, mut &cache.classHashes, mut &cache.classSlices)
+            }
+            let cCnt = len(cache.classHashes) - int(cStart)
+            if cCnt > 0 {
+                cache.classOff[int(nid)] = cStart
+                cache.classCnt[int(nid)] = u16(if cCnt > 65535 { 65535 } else { cCnt })
+            }
+        }
+        if needBloom64 { a.nodes[int(nid)].bloom64 = pBloom | selfBloom64 }
         // A single 64-bit mask saturates on deeply nested or class-heavy pages.
         // Probe the outermost required ancestor token in a larger sparse filter.
         let base = int(nid) * PATH_WORDS
@@ -4617,53 +5523,36 @@ fn computeStylesBody(
         cache.ancBloom2[int(nid)] = pBloom2 | selfBloom2
         if trackAncDir { cache.ancDirNode[int(nid)] = if hasDirAttr { nid } else { pAncDir } }
 
-        // Collect candidate rules from tag, id, class, parent-class-child, and universal buckets
+        // Collect candidate rules from tag, id, class, parent-class-child, attribute, and universal buckets
         cache.relational = false
-        var matchedLen = 0; let nodeScope32 = u32(nodeScope)
+        var matchedLen = 0
         let srHostForNode = if nodeScope > u16(0) { shadowScopeToHost.getOr(&nodeScope32, dom.NONE_NODE) } else { dom.NONE_NODE }
-        matchIndexBuckets(a, mut &cache, nid, tag, pId, nodeScope, pBloomInt, pBloom2, attrMask, hasId, nodeIdH,
+        matchIndexBuckets(a, mut &cache, nid, tag, pId, nodeScope, pBloomInt, pBloom2Int, attrMask, hasId, nodeIdH,
                           &ix, uaSheet, userSheet, sheets, extraSheets, adoptedPool, i32(-1), uaSheet, srHostForNode, mut &matched, mut &matchedLen, mut &tbl.stats)
 
         // Adopted/scoped author stylesheets (deduplicated per unique CSS set!)
-        var adoptedBundleIdx = -1
-        if nodeScope > u16(0) && len(adoptedBundles) > 0 {
-            match adoptedScopeToBundle.get(&nodeScope32) {
-                Some(abIdx) {
-                    adoptedBundleIdx = abIdx
-                    let ab = &adoptedBundles[abIdx]
-                    matchIndexBuckets(a, mut &cache, nid, tag, pId, nodeScope, pBloomInt, pBloom2, attrMask, hasId, nodeIdH,
-                                      &ab.innerIx, uaSheet, userSheet, sheets, extraSheets, adoptedPool, i32(-2 - abIdx), uaSheet, srHostForNode, mut &matched, mut &matchedLen, mut &tbl.stats)
-                }
-                None { }
-            }
+        if adoptedBundleIdx >= 0 {
+            let ab = &adoptedBundles[adoptedBundleIdx]
+            matchIndexBuckets(a, mut &cache, nid, tag, pId, nodeScope, pBloomInt, pBloom2Int, attrMask, hasId, nodeIdH,
+                              &ab.innerIx, uaSheet, userSheet, sheets, extraSheets, adoptedPool, i32(-2 - adoptedBundleIdx), uaSheet, srHostForNode, mut &matched, mut &matchedLen, mut &tbl.stats)
         }
 
         // Shadow-scoped author rules for elements inside a ShadowRoot
-        if nodeScope > u16(0) && len(shadowBundles) > 0 {
-            match shadowScopeToBundle.get(&nodeScope32) {
-                Some(bIdx) {
-                    let sb = &shadowBundles[bIdx]
-                    matchIndexBuckets(a, mut &cache, nid, tag, pId, nodeScope, pBloomInt, pBloom2, attrMask, hasId, nodeIdH,
-                                      &sb.innerIx, uaSheet, userSheet, sheets, extraSheets, adoptedPool, i32(bIdx), &sb.sheet, srHostForNode, mut &matched, mut &matchedLen, mut &tbl.stats)
-                }
-                None { }
-            }
+        if shadowBundleIdx >= 0 {
+            let sb = &shadowBundles[shadowBundleIdx]
+            matchIndexBuckets(a, mut &cache, nid, tag, pId, nodeScope, pBloomInt, pBloom2Int, attrMask, hasId, nodeIdH,
+                              &sb.innerIx, uaSheet, userSheet, sheets, extraSheets, adoptedPool, i32(shadowBundleIdx), &sb.sheet, srHostForNode, mut &matched, mut &matchedLen, mut &tbl.stats)
         }
 
         // Shadow :host / :host(...) rules targeting this shadow host
-        if (a.nodes[int(nid)].flags & dom.FLAG_HAS_SHADOW) != u16(0) && len(shadowBundles) > 0 {
-            match shadowHostToBundle.get(&nid) {
-                Some(bIdx) {
-                    let sb = &shadowBundles[bIdx]
-                    for hi in 0..len(sb.hostRules) {
-                        let rIdx = sb.hostRules[hi]; let ir = sb.innerIx.rules[int(rIdx)]
-                        let sel = &sb.sheet.rules[int(ir.ruleIdx)].selectors[int(ir.selIdx)]
-                        if matchesFromCompoundCached(a, mut &cache, nid, sel, 0, nid) {
-                            pushMatched(mut &matched, mut &matchedLen, ir, rIdx, i32(bIdx), true)
-                        }
-                    }
+        if hostShadowBundleIdx >= 0 {
+            let sb = &shadowBundles[hostShadowBundleIdx]
+            for hi in 0..len(sb.hostRules) {
+                let rIdx = sb.hostRules[hi]; let ir = sb.innerIx.rules[int(rIdx)]
+                let sel = &sb.sheet.rules[int(ir.ruleIdx)].selectors[int(ir.selIdx)]
+                if matchesFromCompoundCached(a, mut &cache, nid, sel, 0, nid) {
+                    pushMatched(mut &matched, mut &matchedLen, ir, rIdx, i32(hostShadowBundleIdx), true)
                 }
-                None { }
             }
         }
 
@@ -4719,7 +5608,7 @@ fn computeStylesBody(
 
         let canUseMpc = effMpcSlots > 0 && !needComplexPres && seenRootElem && !hasAnyPseudoAsp && matchedLen < 256
 
-        var mpcHit = false; var mpcHash = u64(0); var mpcSlot = 0; var sid = u16(0); var curVarScope = item.varScopeId
+        var mpcHit = false; var mpcHash = u64(0); var mpcSlot = 0
         if canUseMpc {
             mpcHash = (u64(1469598103934665603) ^ u64(item.parentSty) ^ (u64(item.varScopeId) << 20) ^ (u64(inlineId + i32(1)) << 40)) *% u64(1099511628211)
             if hasDimPres {
@@ -4729,7 +5618,7 @@ fn computeStylesBody(
             if mpcHash == u64(0) { mpcHash = u64(1) }
             mpcSlot = int(mpcHash & u64(effMpcSlots - 1))
             let me = mpcTable[mpcSlot]
-            if me.hash == mpcHash && me.parentSty == item.parentSty && me.parentVarScope == item.varScopeId &&
+            if me.gen == curMpcGen && me.hash == mpcHash && me.parentSty == item.parentSty && me.parentVarScope == item.varScopeId &&
                me.inlineId == inlineId && int(me.ruleLen) == matchedLen &&
                a.sliceEq(me.dimWSl, dimWSl) && a.sliceEq(me.dimHSl, dimHSl) {
                 var allEq = true; let roff = int(me.ruleOff)
@@ -4740,7 +5629,6 @@ fn computeStylesBody(
             }
         }
 
-        var rootFontChanged = false
         if !mpcHit {
         let inlineHasCustom = inlineId >= i32(0) && inlinePool[int(inlineId)].hasCustom
         let inlineHasImp = inlineId >= i32(0) && inlinePool[int(inlineId)].hasImp
@@ -4971,7 +5859,7 @@ fn computeStylesBody(
             let roff = u32(len(mpcRules))
             for mi in 0..matchedLen { append(mut &mpcRules, packMatchedKey(matched[mi])) }
             mpcTable[mpcSlot] = MpcEntry{
-                hash: mpcHash, parentSty: item.parentSty, parentVarScope: item.varScopeId,
+                gen: curMpcGen, hash: mpcHash, parentSty: item.parentSty, parentVarScope: item.varScopeId,
                 inlineId: inlineId, dimWSl: dimWSl, dimHSl: dimHSl,
                 outStyleId: sid, outVarScope: curVarScope, ruleOff: roff, ruleLen: u16(matchedLen)
             }
@@ -4988,6 +5876,47 @@ fn computeStylesBody(
             }
         }
         if cache.relational { append(mut &sess.relationalTargets, nid) }
+
+        // Populate Sibling & Safe-Twin Style-Sharing Cache when sound
+        if canTryShare && !cache.relational {
+            let customTagH = if int(tag) >= STATIC_TAG_BUCKET_COUNT { a.customTagHash32(tag) } else { u32(0) }
+            var selfBlocked = isMetaSelfPosBlocked(docMeta, tag, customTagH, pBloom, pBloom2, &cache, nid)
+            if !selfBlocked && adoptedBundleIdx >= 0 {
+                selfBlocked = isMetaSelfPosBlocked(&adoptedBundles[adoptedBundleIdx].innerIx.shareMeta, tag, customTagH, pBloom, pBloom2, &cache, nid)
+            }
+            if !selfBlocked && shadowBundleIdx >= 0 {
+                selfBlocked = isMetaSelfPosBlocked(&shadowBundles[shadowBundleIdx].innerIx.shareMeta, tag, customTagH, pBloom, pBloom2, &cache, nid)
+            }
+            if !selfBlocked {
+                var ancBlocked = hasId || isMetaAncPosBlocked(docMeta, tag, customTagH, pBloom, pBloom2, &cache, nid)
+                if !ancBlocked && adoptedBundleIdx >= 0 {
+                    ancBlocked = isMetaAncPosBlocked(&adoptedBundles[adoptedBundleIdx].innerIx.shareMeta, tag, customTagH, pBloom, pBloom2, &cache, nid)
+                }
+                if !ancBlocked && shadowBundleIdx >= 0 {
+                    ancBlocked = isMetaAncPosBlocked(&shadowBundles[shadowBundleIdx].innerIx.shareMeta, tag, customTagH, pBloom, pBloom2, &cache, nid)
+                }
+                let outTwin = if !ancBlocked { nid } else { u32(0) }
+                if outTwin != u32(0) {
+                    twinGroup[int(nid)] = outTwin
+                    twinGroupGen[int(nid)] = curShareGen
+                    nodeParentTwinKey[int(nid)] = shareParentTwin
+                }
+                let setIdx = shareSetBase / SIB_BUCKET_WAYS
+                let way = int(sibCacheNextWay[setIdx])
+                sibCacheNextWay[setIdx] = byte((way + 1) & (SIB_BUCKET_WAYS - 1))
+                sibCache[shareSetBase + way] = SibShareEntry{
+                    gen: curShareGen, sibNodeId: nid, outTwinGroup: outTwin,
+                    tag: tag, parentSty: item.parentSty, outStyleId: sid,
+                    parentVarScope: item.varScopeId, outVarScope: curVarScope,
+                    tableCellPadBits: shareTablePadBits, outChildCellPadBits: f32Bits(childCellPad),
+                    classHash: shareClassHash, valAttrHash: shareValAttrHash, classSl: classSl,
+                    parentTwin: shareParentTwin, stateBits: shareStateBits, relAttrMask: shareRelAttrMask,
+                    hasValAttrs: shareHasValAttrs,
+                    hasBeforeText: tbl.beforeTexts.has(&nid), hasAfterText: tbl.afterTexts.has(&nid)
+                }
+            }
+        }
+        }
         let prevSid = a.nodes[int(nid)].styleId
         a.nodes[int(nid)].styleId = sid
         if canIncremental && (prevSid != sid || !sess.nodeComputed[int(nid)] || tbl.beforeTexts.has(&nid) || tbl.afterTexts.has(&nid)) {
@@ -5046,6 +5975,20 @@ fn computeStylesBody(
     a.styleInvalidFull = false
     a.shadowChanged = false
 
+    if cst.statsEnabled < i32(0) {
+        cst.statsEnabled = if os.envOr("LEXWEB_CSS_STATS", "") == "1" { i32(1) } else { i32(0) }
+    }
+    if cst.statsEnabled == i32(1) {
+        let dT = tbl.stats.tested - prevStatsTested
+        let dR = tbl.stats.rejected - prevStatsRejected
+        let dSC = tbl.stats.shareChecked - prevStatsShareChecked
+        let dSH = tbl.stats.shareHits - prevStatsShareHits
+        if dT > 0 || dSC > 0 {
+            eprintln("LEXWEB_CSS_STATS tested=" + intToStr(dT) + " rejected=" + intToStr(dR) +
+                     " shareChecked=" + intToStr(dSC) + " shareHits=" + intToStr(dSH))
+        }
+    }
+
     if !moveOutTbl && nNodes < 128 {
         return tbl
     }
@@ -5057,6 +6000,14 @@ fn computeStylesBody(
     sess.shadowScopeToHost = shadowScopeToHost
     sess.shadowHostToBundle = shadowHostToBundle
     sess.cache = cache
+    sess.sibCache = sibCache
+    sess.sibCacheNextWay = sibCacheNextWay
+    sess.twinGroup = twinGroup
+    sess.twinGroupGen = twinGroupGen
+    sess.nodeParentTwinKey = nodeParentTwinKey
+    sess.mpcTable = mpcTable
+    sess.scratchMatched = matched
+    sess.scratchStack = stack
     cst.tick = cst.tick +% u64(1)
     sess.useTick = cst.tick
     if moveOutTbl {
