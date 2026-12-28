@@ -1,0 +1,1366 @@
+// icu_ffi: Dynamic dlopen/dlsym FFI bridge to system ICU (libicui18n + libicuuc)
+// with a strict W^X dual-mapped (memfd_create) SysV x86-64 C-ABI
+// trampoline and a bounded percell LRU handle cache with automatic drop() cleanup.
+
+import "ffi"
+import "math"
+import "os"
+import "percell"
+import "strings"
+
+extern "c" fn cMmapIntl(addr: ptr, length: int, prot: int, flags: int, fd: int, off: int): ptr as "mmap"
+extern "c" fn cMunmapIntl(addr: ptr, length: int): int as "munmap"
+extern "c" fn cMemfdCreateIntl(name: &str, flags: i32): i32 as "memfd_create"
+extern "c" fn cFtruncateIntl(fd: i32, length: int): i32 as "ftruncate"
+extern "c" fn cCloseFdIntl(fd: i32): i32 as "close"
+extern "c" fn cDlopenIntl(name: &str, flags: i32): ptr as "dlopen"
+extern "c" fn cDlsymIntl(handle: ptr, sym: &str): int as "dlsym"
+extern "c" fn cPtrAddrIntl(p: ptr): int as "lxllib_ptr_addr"
+extern "c" fn cPokeByteIntl(p: ptr, i: int, v: int) as "lxllib_poke"
+extern "c" fn cCallIntl4(code: ptr, a0: int, a1: int, a2: int, a3: int): int as "lxllib_call_jit4"
+
+const PERCELL_INTL_ICU: int = 55
+const PROT_READ: int        = 1
+const PROT_WRITE: int       = 2
+const PROT_EXEC: int        = 4
+const MAP_SHARED: int       = 1
+const MFD_CLOEXEC: int      = 1
+const TRAMP_PAGE: int       = 4096
+const RTLD_LAZY: i32        = 1
+const ICU_CACHE_MAX: int    = 48
+
+// Cached ICU handle kinds (for exact destructor dispatch on eviction / drop)
+const HK_NUMF: int   = 1
+const HK_DAT: int    = 2
+const HK_COL: int    = 3
+const HK_PLUR: int   = 4
+const HK_LIST: int   = 5
+const HK_REL: int    = 6
+const HK_DTITV: int  = 7
+const HK_BRK: int    = 8
+
+// ICU UNumberFormatFields
+const UNUM_INTEGER_FIELD: int            = 0
+const UNUM_FRACTION_FIELD: int           = 1
+const UNUM_DECIMAL_SEPARATOR_FIELD: int  = 2
+const UNUM_EXPONENT_SYMBOL_FIELD: int    = 3
+const UNUM_EXPONENT_SIGN_FIELD: int      = 4
+const UNUM_EXPONENT_FIELD: int           = 5
+const UNUM_GROUPING_SEPARATOR_FIELD: int = 6
+const UNUM_CURRENCY_FIELD: int           = 7
+const UNUM_PERCENT_FIELD: int            = 8
+const UNUM_SIGN_FIELD: int               = 10
+const UNUM_MEASURE_UNIT_FIELD: int       = 11
+const UNUM_COMPACT_FIELD: int            = 12
+
+// ICU UFieldCategory
+const UFIELD_CAT_NUMBER: int = 2
+const UFIELD_CAT_LIST: int   = 3
+const UFIELD_CAT_REL: int    = 4
+
+// ICU UColAttribute & UColAttributeValue
+const UCOL_ALTERNATE_HANDLING: int = 1
+const UCOL_CASE_FIRST: int         = 2
+const UCOL_CASE_LEVEL: int         = 3
+const UCOL_STRENGTH: int           = 5
+const UCOL_NUMERIC_COLLATION: int  = 7
+const UCOL_PRIMARY: int            = 0
+const UCOL_SECONDARY: int          = 1
+const UCOL_TERTIARY: int           = 2
+const UCOL_OFF: int                = 16
+const UCOL_ON: int                 = 17
+const UCOL_SHIFTED: int            = 20
+const UCOL_LOWER_FIRST: int        = 24
+const UCOL_UPPER_FIRST: int        = 25
+
+// ICU UDisplayContext: UDISPCTX_CAPITALIZATION_NONE = (1 << 8) + 0
+const UDISPCTX_CAP_NONE: int = 256
+
+pub type IntlPart = value record {
+    pub kind: str
+    pub value: str
+    pub unit: str
+}
+
+pub type IntlSeg = value record {
+    pub segment: str
+    pub index: int
+    pub isWordLike: bool
+}
+
+type IcuState = record {
+    probed: bool
+    available: bool
+    verSuffix: str
+    libI18n: ptr
+    libUc: ptr
+    trampRx: ptr
+    trampRw: ptr
+    trampFd: i32
+    gBuf: ffi.Mem
+    fBuf: ffi.Mem
+    // Resolved ICU function pointers (0 = unavailable)
+    fnUnumfOpen: int
+    fnUnumfClose: int
+    fnUnumfOpenRes: int
+    fnUnumfCloseRes: int
+    fnUnumfFormatDbl: int
+    fnUnumfResToStr: int
+    fnUnumfResAsVal: int
+    fnUdatOpen: int
+    fnUdatClose: int
+    fnUdatFormat: int
+    fnUdatFormatFields: int
+    fnUdatpgOpen: int
+    fnUdatpgClose: int
+    fnUdatpgBestPat: int
+    fnUdtitvOpen: int
+    fnUdtitvClose: int
+    fnUdtitvFormat: int
+    fnUcolOpen: int
+    fnUcolClose: int
+    fnUcolStrcollUtf8: int
+    fnUcolSetAttr: int
+    fnUplrulesOpenType: int
+    fnUplrulesClose: int
+    fnUplrulesSelect: int
+    fnUlistOpenType: int
+    fnUlistClose: int
+    fnUlistFormat: int
+    fnUlistOpenRes: int
+    fnUlistCloseRes: int
+    fnUlistFormatRes: int
+    fnUlistResAsVal: int
+    fnUrelOpen: int
+    fnUrelClose: int
+    fnUrelFormat: int
+    fnUrelFormatNum: int
+    fnUrelOpenRes: int
+    fnUrelCloseRes: int
+    fnUrelFormatRes: int
+    fnUrelFormatNumRes: int
+    fnUrelResAsVal: int
+    fnUbrkOpen: int
+    fnUbrkClose: int
+    fnUbrkSetText: int
+    fnUbrkFirst: int
+    fnUbrkNext: int
+    fnUbrkRuleStatus: int
+    fnUlocCanon: int
+    fnUlocForTag: int
+    fnUlocToTag: int
+    fnUlocMaximize: int
+    fnUlocMinimize: int
+    fnUfmtvalGetStr: int
+    fnUfmtvalNextPos: int
+    fnUcfposOpen: int
+    fnUcfposClose: int
+    fnUcfposGetCat: int
+    fnUcfposGetField: int
+    fnUcfposGetIdx: int
+    fnUfposIterOpen: int
+    fnUfposIterClose: int
+    fnUfposIterNext: int
+    // Bounded LRU cache of open ICU formatter handles
+    cacheKeys: []str
+    cacheKinds: []int
+    cacheHandles: []int
+}
+
+fn newEmptyState(): IcuState {
+    return IcuState{
+        probed: false, available: false, verSuffix: "",
+        libI18n: nullPtr(), libUc: nullPtr(),
+        trampRx: nullPtr(), trampRw: nullPtr(), trampFd: i32(-1),
+        gBuf: ffi.alloc(80), fBuf: ffi.alloc(16),
+        fnUnumfOpen: 0, fnUnumfClose: 0, fnUnumfOpenRes: 0, fnUnumfCloseRes: 0,
+        fnUnumfFormatDbl: 0, fnUnumfResToStr: 0, fnUnumfResAsVal: 0,
+        fnUdatOpen: 0, fnUdatClose: 0, fnUdatFormat: 0, fnUdatFormatFields: 0,
+        fnUdatpgOpen: 0, fnUdatpgClose: 0, fnUdatpgBestPat: 0,
+        fnUdtitvOpen: 0, fnUdtitvClose: 0, fnUdtitvFormat: 0,
+        fnUcolOpen: 0, fnUcolClose: 0, fnUcolStrcollUtf8: 0, fnUcolSetAttr: 0,
+        fnUplrulesOpenType: 0, fnUplrulesClose: 0, fnUplrulesSelect: 0,
+        fnUlistOpenType: 0, fnUlistClose: 0, fnUlistFormat: 0,
+        fnUlistOpenRes: 0, fnUlistCloseRes: 0, fnUlistFormatRes: 0, fnUlistResAsVal: 0,
+        fnUrelOpen: 0, fnUrelClose: 0, fnUrelFormat: 0, fnUrelFormatNum: 0,
+        fnUrelOpenRes: 0, fnUrelCloseRes: 0, fnUrelFormatRes: 0, fnUrelFormatNumRes: 0, fnUrelResAsVal: 0,
+        fnUbrkOpen: 0, fnUbrkClose: 0, fnUbrkSetText: 0, fnUbrkFirst: 0, fnUbrkNext: 0, fnUbrkRuleStatus: 0,
+        fnUlocCanon: 0, fnUlocForTag: 0, fnUlocToTag: 0, fnUlocMaximize: 0, fnUlocMinimize: 0,
+        fnUfmtvalGetStr: 0, fnUfmtvalNextPos: 0,
+        fnUcfposOpen: 0, fnUcfposClose: 0, fnUcfposGetCat: 0, fnUcfposGetField: 0, fnUcfposGetIdx: 0,
+        fnUfposIterOpen: 0, fnUfposIterClose: 0, fnUfposIterNext: 0,
+        cacheKeys: [], cacheKinds: [], cacheHandles: []
+    }
+}
+
+fn (st: mut &IcuState) closeHandle(kind: int, handle: int) {
+    if handle == 0 || isNull(st.trampRx) { return }
+    var fnAddr = 0
+    if kind == HK_NUMF { fnAddr = st.fnUnumfClose }
+    else if kind == HK_DAT { fnAddr = st.fnUdatClose }
+    else if kind == HK_COL { fnAddr = st.fnUcolClose }
+    else if kind == HK_PLUR { fnAddr = st.fnUplrulesClose }
+    else if kind == HK_LIST { fnAddr = st.fnUlistClose }
+    else if kind == HK_REL { fnAddr = st.fnUrelClose }
+    else if kind == HK_DTITV { fnAddr = st.fnUdtitvClose }
+    else if kind == HK_BRK { fnAddr = st.fnUbrkClose }
+    if fnAddr != 0 {
+        let _r = st.call1(fnAddr, handle)
+    }
+}
+
+pub fn (st: mut &IcuState) drop() {
+    for i in 0..len(st.cacheHandles) {
+        st.closeHandle(st.cacheKinds[i], st.cacheHandles[i])
+    }
+    st.cacheKeys = []
+    st.cacheKinds = []
+    st.cacheHandles = []
+    if !isNull(st.trampRx) {
+        let _u1 = cMunmapIntl(st.trampRx, TRAMP_PAGE)
+        st.trampRx = nullPtr()
+    }
+    if !isNull(st.trampRw) {
+        let _u2 = cMunmapIntl(st.trampRw, TRAMP_PAGE)
+        st.trampRw = nullPtr()
+    }
+    if st.trampFd >= i32(0) {
+        let _cl = cCloseFdIntl(st.trampFd)
+        st.trampFd = i32(-1)
+    }
+}
+
+// ---------------------------------------------------------------- W^X SysV x86-64 Trampoline
+
+fn sext32(v: int): int {
+    let lo = v & 0xFFFFFFFF
+    return if lo >= 0x80000000 { lo - 0x100000000 } else { lo }
+}
+
+fn putI64Mem(m: mut &ffi.Mem, idx: int, v: int) {
+    let base = idx * 8
+    m.set(base + 0, byte(v & 0xFF))
+    m.set(base + 1, byte((v >> 8) & 0xFF))
+    m.set(base + 2, byte((v >> 16) & 0xFF))
+    m.set(base + 3, byte((v >> 24) & 0xFF))
+    m.set(base + 4, byte((v >> 32) & 0xFF))
+    m.set(base + 5, byte((v >> 40) & 0xFF))
+    m.set(base + 6, byte((v >> 48) & 0xFF))
+    m.set(base + 7, byte((v >> 56) & 0xFF))
+}
+
+fn putF64Mem(m: mut &ffi.Mem, idx: int, x: float) {
+    putI64Mem(m, idx, math.bitsOf(x))
+}
+
+fn (st: mut &IcuState) initTrampoline(): bool {
+    if !isNull(st.trampRx) { return true }
+    let fd = cMemfdCreateIntl("lexjs-intl-tramp", i32(MFD_CLOEXEC))
+    if fd < i32(0) { return false }
+    if cFtruncateIntl(fd, TRAMP_PAGE) != i32(0) {
+        let _c = cCloseFdIntl(fd)
+        return false
+    }
+    let rw = cMmapIntl(nullPtr(), TRAMP_PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, int(fd), 0)
+    if isNull(rw) || cPtrAddrIntl(rw) == -1 {
+        let _c = cCloseFdIntl(fd)
+        return false
+    }
+    let rx = cMmapIntl(nullPtr(), TRAMP_PAGE, PROT_READ | PROT_EXEC, MAP_SHARED, int(fd), 0)
+    if isNull(rx) || cPtrAddrIntl(rx) == -1 {
+        let _u = cMunmapIntl(rw, TRAMP_PAGE)
+        let _c = cCloseFdIntl(fd)
+        return false
+    }
+    // Universal SysV x86-64 trampoline:
+    // entry: rdi=fnAddr, rsi=gBuf[10], rdx=fBuf[2]; loads xmm0..1, rdi..r9, stack[0..3], calls r10.
+    let code: []int = [
+        0x53,                               // push rbx
+        0x48, 0x83, 0xec, 0x20,             // sub rsp, 32
+        0x49, 0x89, 0xfa,                   // mov r10, rdi
+        0x49, 0x89, 0xf3,                   // mov r11, rsi
+        0xf2, 0x0f, 0x10, 0x02,             // movsd xmm0, [rdx]
+        0xf2, 0x0f, 0x10, 0x4a, 0x08,       // movsd xmm1, [rdx+8]
+        0x49, 0x8b, 0x43, 0x30,             // mov rax, [r11+48]
+        0x48, 0x89, 0x04, 0x24,             // mov [rsp], rax
+        0x49, 0x8b, 0x43, 0x38,             // mov rax, [r11+56]
+        0x48, 0x89, 0x44, 0x24, 0x08,       // mov [rsp+8], rax
+        0x49, 0x8b, 0x43, 0x40,             // mov rax, [r11+64]
+        0x48, 0x89, 0x44, 0x24, 0x10,       // mov [rsp+16], rax
+        0x49, 0x8b, 0x43, 0x48,             // mov rax, [r11+72]
+        0x48, 0x89, 0x44, 0x24, 0x18,       // mov [rsp+24], rax
+        0x49, 0x8b, 0x3b,                   // mov rdi, [r11]
+        0x49, 0x8b, 0x73, 0x08,             // mov rsi, [r11+8]
+        0x49, 0x8b, 0x53, 0x10,             // mov rdx, [r11+16]
+        0x49, 0x8b, 0x4b, 0x18,             // mov rcx, [r11+24]
+        0x4d, 0x8b, 0x43, 0x20,             // mov r8,  [r11+32]
+        0x4d, 0x8b, 0x4b, 0x28,             // mov r9,  [r11+40]
+        0x31, 0xc0,                         // xor eax, eax
+        0x41, 0xff, 0xd2,                   // call r10
+        0x48, 0x83, 0xc4, 0x20,             // add rsp, 32
+        0x5b,                               // pop rbx
+        0xc3                                // ret
+    ]
+    for i in 0..len(code) {
+        cPokeByteIntl(rw, i, code[i])
+    }
+    st.trampFd = fd
+    st.trampRw = rw
+    st.trampRx = rx
+    return true
+}
+
+fn (st: mut &IcuState) invoke(fnAddr: int): int {
+    return cCallIntl4(st.trampRx, fnAddr, cPtrAddrIntl(st.gBuf.ptr()), cPtrAddrIntl(st.fBuf.ptr()), 0)
+}
+
+fn (st: mut &IcuState) call1(fnAddr: int, a0: int): int {
+    putI64Mem(mut &st.gBuf, 0, a0)
+    return st.invoke(fnAddr)
+}
+
+fn (st: mut &IcuState) call2(fnAddr: int, a0: int, a1: int): int {
+    putI64Mem(mut &st.gBuf, 0, a0); putI64Mem(mut &st.gBuf, 1, a1)
+    return st.invoke(fnAddr)
+}
+
+fn (st: mut &IcuState) call3(fnAddr: int, a0: int, a1: int, a2: int): int {
+    putI64Mem(mut &st.gBuf, 0, a0); putI64Mem(mut &st.gBuf, 1, a1); putI64Mem(mut &st.gBuf, 2, a2)
+    return st.invoke(fnAddr)
+}
+
+fn (st: mut &IcuState) call4(fnAddr: int, a0: int, a1: int, a2: int, a3: int): int {
+    putI64Mem(mut &st.gBuf, 0, a0); putI64Mem(mut &st.gBuf, 1, a1)
+    putI64Mem(mut &st.gBuf, 2, a2); putI64Mem(mut &st.gBuf, 3, a3)
+    return st.invoke(fnAddr)
+}
+
+fn (st: mut &IcuState) call5(fnAddr: int, a0: int, a1: int, a2: int, a3: int, a4: int): int {
+    putI64Mem(mut &st.gBuf, 0, a0); putI64Mem(mut &st.gBuf, 1, a1); putI64Mem(mut &st.gBuf, 2, a2)
+    putI64Mem(mut &st.gBuf, 3, a3); putI64Mem(mut &st.gBuf, 4, a4)
+    return st.invoke(fnAddr)
+}
+
+fn (st: mut &IcuState) call6(fnAddr: int, a0: int, a1: int, a2: int, a3: int, a4: int, a5: int): int {
+    putI64Mem(mut &st.gBuf, 0, a0); putI64Mem(mut &st.gBuf, 1, a1); putI64Mem(mut &st.gBuf, 2, a2)
+    putI64Mem(mut &st.gBuf, 3, a3); putI64Mem(mut &st.gBuf, 4, a4); putI64Mem(mut &st.gBuf, 5, a5)
+    return st.invoke(fnAddr)
+}
+
+fn (st: mut &IcuState) call7(fnAddr: int, a0: int, a1: int, a2: int, a3: int, a4: int, a5: int, a6: int): int {
+    putI64Mem(mut &st.gBuf, 0, a0); putI64Mem(mut &st.gBuf, 1, a1); putI64Mem(mut &st.gBuf, 2, a2)
+    putI64Mem(mut &st.gBuf, 3, a3); putI64Mem(mut &st.gBuf, 4, a4); putI64Mem(mut &st.gBuf, 5, a5)
+    putI64Mem(mut &st.gBuf, 6, a6)
+    return st.invoke(fnAddr)
+}
+
+fn (st: mut &IcuState) call8(fnAddr: int, a0: int, a1: int, a2: int, a3: int, a4: int, a5: int, a6: int, a7: int): int {
+    putI64Mem(mut &st.gBuf, 0, a0); putI64Mem(mut &st.gBuf, 1, a1); putI64Mem(mut &st.gBuf, 2, a2)
+    putI64Mem(mut &st.gBuf, 3, a3); putI64Mem(mut &st.gBuf, 4, a4); putI64Mem(mut &st.gBuf, 5, a5)
+    putI64Mem(mut &st.gBuf, 6, a6); putI64Mem(mut &st.gBuf, 7, a7)
+    return st.invoke(fnAddr)
+}
+
+fn (st: mut &IcuState) call3f1(fnAddr: int, a0: int, a1: int, a2: int, d0: float): int {
+    putI64Mem(mut &st.gBuf, 0, a0); putI64Mem(mut &st.gBuf, 1, a1); putI64Mem(mut &st.gBuf, 2, a2)
+    putF64Mem(mut &st.fBuf, 0, d0)
+    return st.invoke(fnAddr)
+}
+
+fn (st: mut &IcuState) call4f1(fnAddr: int, a0: int, a1: int, a2: int, a3: int, d0: float): int {
+    putI64Mem(mut &st.gBuf, 0, a0); putI64Mem(mut &st.gBuf, 1, a1)
+    putI64Mem(mut &st.gBuf, 2, a2); putI64Mem(mut &st.gBuf, 3, a3)
+    putF64Mem(mut &st.fBuf, 0, d0)
+    return st.invoke(fnAddr)
+}
+
+fn (st: mut &IcuState) call5f1(fnAddr: int, a0: int, a1: int, a2: int, a3: int, a4: int, d0: float): int {
+    putI64Mem(mut &st.gBuf, 0, a0); putI64Mem(mut &st.gBuf, 1, a1); putI64Mem(mut &st.gBuf, 2, a2)
+    putI64Mem(mut &st.gBuf, 3, a3); putI64Mem(mut &st.gBuf, 4, a4)
+    putF64Mem(mut &st.fBuf, 0, d0)
+    return st.invoke(fnAddr)
+}
+
+fn (st: mut &IcuState) call5f2(fnAddr: int, a0: int, a1: int, a2: int, a3: int, a4: int, d0: float, d1: float): int {
+    putI64Mem(mut &st.gBuf, 0, a0); putI64Mem(mut &st.gBuf, 1, a1); putI64Mem(mut &st.gBuf, 2, a2)
+    putI64Mem(mut &st.gBuf, 3, a3); putI64Mem(mut &st.gBuf, 4, a4)
+    putF64Mem(mut &st.fBuf, 0, d0); putF64Mem(mut &st.fBuf, 1, d1)
+    return st.invoke(fnAddr)
+}
+
+// ---------------------------------------------------------------- Dynamic ICU Loader & Probe
+
+fn resolveSym(libA: ptr, libB: ptr, base: &str, suffix: &str): int {
+    let full = base + suffix
+    if !isNull(libA) {
+        let a = cDlsymIntl(libA, &full)
+        if a != 0 { return a }
+    }
+    if !isNull(libB) {
+        let b = cDlsymIntl(libB, &full)
+        if b != 0 { return b }
+    }
+    return 0
+}
+
+fn (st: mut &IcuState) ensureLoaded(): bool {
+    match os.env("LEXJS_INTL_NO_ICU") {
+        Some(v) { if v == "1" || v == "true" { return false } }
+        None {}
+    }
+    if st.probed { return st.available }
+    st.probed = true
+    if !st.initTrampoline() { return false }
+
+    // Try unversioned libicui18n.so first, then versioned 85 down to 70
+    var hI18n = cDlopenIntl("libicui18n.so", RTLD_LAZY)
+    var hUc = cDlopenIntl("libicuuc.so", RTLD_LAZY)
+    var foundVer = -1
+    if isNull(hI18n) {
+        var v = 85
+        while v >= 70 {
+            let n1 = "libicui18n.so." + intToStr(v)
+            hI18n = cDlopenIntl(&n1, RTLD_LAZY)
+            if !isNull(hI18n) {
+                let n2 = "libicuuc.so." + intToStr(v)
+                hUc = cDlopenIntl(&n2, RTLD_LAZY)
+                foundVer = v
+                break
+            }
+            v -= 1
+        }
+    }
+    if isNull(hI18n) { return false }
+    if isNull(hUc) { hUc = hI18n }
+    st.libI18n = hI18n
+    st.libUc = hUc
+
+    // Detect active ICU C symbol suffix ("_78", ..., or "")
+    var suffix = ""
+    if foundVer >= 70 {
+        let cand = "_" + intToStr(foundVer)
+        if resolveSym(hI18n, hUc, "unumf_openForSkeletonAndLocale", &cand) != 0 {
+            suffix = cand
+        }
+    }
+    if suffix == "" {
+        if resolveSym(hI18n, hUc, "unumf_openForSkeletonAndLocale", "") == 0 {
+            var v = 85
+            while v >= 70 {
+                let cand = "_" + intToStr(v)
+                if resolveSym(hI18n, hUc, "unumf_openForSkeletonAndLocale", &cand) != 0 {
+                    suffix = cand
+                    break
+                }
+                v -= 1
+            }
+        }
+    }
+    st.verSuffix = suffix.clone()
+
+    st.fnUnumfOpen      = resolveSym(hI18n, hUc, "unumf_openForSkeletonAndLocale", &suffix)
+    st.fnUnumfClose     = resolveSym(hI18n, hUc, "unumf_close", &suffix)
+    st.fnUnumfOpenRes   = resolveSym(hI18n, hUc, "unumf_openResult", &suffix)
+    st.fnUnumfCloseRes  = resolveSym(hI18n, hUc, "unumf_closeResult", &suffix)
+    st.fnUnumfFormatDbl = resolveSym(hI18n, hUc, "unumf_formatDouble", &suffix)
+    st.fnUnumfResToStr  = resolveSym(hI18n, hUc, "unumf_resultToString", &suffix)
+    st.fnUnumfResAsVal  = resolveSym(hI18n, hUc, "unumf_resultAsValue", &suffix)
+
+    st.fnUdatOpen         = resolveSym(hI18n, hUc, "udat_open", &suffix)
+    st.fnUdatClose        = resolveSym(hI18n, hUc, "udat_close", &suffix)
+    st.fnUdatFormat       = resolveSym(hI18n, hUc, "udat_format", &suffix)
+    st.fnUdatFormatFields = resolveSym(hI18n, hUc, "udat_formatForFields", &suffix)
+    st.fnUdatpgOpen       = resolveSym(hI18n, hUc, "udatpg_open", &suffix)
+    st.fnUdatpgClose      = resolveSym(hI18n, hUc, "udatpg_close", &suffix)
+    st.fnUdatpgBestPat    = resolveSym(hI18n, hUc, "udatpg_getBestPattern", &suffix)
+    st.fnUdtitvOpen       = resolveSym(hI18n, hUc, "udtitvfmt_open", &suffix)
+    st.fnUdtitvClose      = resolveSym(hI18n, hUc, "udtitvfmt_close", &suffix)
+    st.fnUdtitvFormat     = resolveSym(hI18n, hUc, "udtitvfmt_format", &suffix)
+
+    st.fnUcolOpen        = resolveSym(hI18n, hUc, "ucol_open", &suffix)
+    st.fnUcolClose       = resolveSym(hI18n, hUc, "ucol_close", &suffix)
+    st.fnUcolStrcollUtf8 = resolveSym(hI18n, hUc, "ucol_strcollUTF8", &suffix)
+    st.fnUcolSetAttr     = resolveSym(hI18n, hUc, "ucol_setAttribute", &suffix)
+
+    st.fnUplrulesOpenType = resolveSym(hI18n, hUc, "uplrules_openForType", &suffix)
+    st.fnUplrulesClose    = resolveSym(hI18n, hUc, "uplrules_close", &suffix)
+    st.fnUplrulesSelect   = resolveSym(hI18n, hUc, "uplrules_select", &suffix)
+
+    st.fnUlistOpenType  = resolveSym(hI18n, hUc, "ulistfmt_openForType", &suffix)
+    st.fnUlistClose     = resolveSym(hI18n, hUc, "ulistfmt_close", &suffix)
+    st.fnUlistFormat    = resolveSym(hI18n, hUc, "ulistfmt_format", &suffix)
+    st.fnUlistOpenRes   = resolveSym(hI18n, hUc, "ulistfmt_openResult", &suffix)
+    st.fnUlistCloseRes  = resolveSym(hI18n, hUc, "ulistfmt_closeResult", &suffix)
+    st.fnUlistFormatRes = resolveSym(hI18n, hUc, "ulistfmt_formatStringsToResult", &suffix)
+    st.fnUlistResAsVal  = resolveSym(hI18n, hUc, "ulistfmt_resultAsValue", &suffix)
+
+    st.fnUrelOpen         = resolveSym(hI18n, hUc, "ureldatefmt_open", &suffix)
+    st.fnUrelClose        = resolveSym(hI18n, hUc, "ureldatefmt_close", &suffix)
+    st.fnUrelFormat       = resolveSym(hI18n, hUc, "ureldatefmt_format", &suffix)
+    st.fnUrelFormatNum    = resolveSym(hI18n, hUc, "ureldatefmt_formatNumeric", &suffix)
+    st.fnUrelOpenRes      = resolveSym(hI18n, hUc, "ureldatefmt_openResult", &suffix)
+    st.fnUrelCloseRes     = resolveSym(hI18n, hUc, "ureldatefmt_closeResult", &suffix)
+    st.fnUrelFormatRes    = resolveSym(hI18n, hUc, "ureldatefmt_formatToResult", &suffix)
+    st.fnUrelFormatNumRes = resolveSym(hI18n, hUc, "ureldatefmt_formatNumericToResult", &suffix)
+    st.fnUrelResAsVal     = resolveSym(hI18n, hUc, "ureldatefmt_resultAsValue", &suffix)
+
+    st.fnUbrkOpen       = resolveSym(hUc, hI18n, "ubrk_open", &suffix)
+    st.fnUbrkClose      = resolveSym(hUc, hI18n, "ubrk_close", &suffix)
+    st.fnUbrkSetText    = resolveSym(hUc, hI18n, "ubrk_setText", &suffix)
+    st.fnUbrkFirst      = resolveSym(hUc, hI18n, "ubrk_first", &suffix)
+    st.fnUbrkNext       = resolveSym(hUc, hI18n, "ubrk_next", &suffix)
+    st.fnUbrkRuleStatus = resolveSym(hUc, hI18n, "ubrk_getRuleStatus", &suffix)
+
+    st.fnUlocCanon    = resolveSym(hUc, hI18n, "uloc_canonicalize", &suffix)
+    st.fnUlocForTag   = resolveSym(hUc, hI18n, "uloc_forLanguageTag", &suffix)
+    st.fnUlocToTag    = resolveSym(hUc, hI18n, "uloc_toLanguageTag", &suffix)
+    st.fnUlocMaximize = resolveSym(hUc, hI18n, "uloc_addLikelySubtags", &suffix)
+    st.fnUlocMinimize = resolveSym(hUc, hI18n, "uloc_minimizeSubtags", &suffix)
+
+    st.fnUfmtvalGetStr  = resolveSym(hI18n, hUc, "ufmtval_getString", &suffix)
+    st.fnUfmtvalNextPos = resolveSym(hI18n, hUc, "ufmtval_nextPosition", &suffix)
+    st.fnUcfposOpen     = resolveSym(hI18n, hUc, "ucfpos_open", &suffix)
+    st.fnUcfposClose    = resolveSym(hI18n, hUc, "ucfpos_close", &suffix)
+    st.fnUcfposGetCat   = resolveSym(hI18n, hUc, "ucfpos_getCategory", &suffix)
+    st.fnUcfposGetField = resolveSym(hI18n, hUc, "ucfpos_getField", &suffix)
+    st.fnUcfposGetIdx   = resolveSym(hI18n, hUc, "ucfpos_getIndexes", &suffix)
+
+    st.fnUfposIterOpen  = resolveSym(hI18n, hUc, "ufieldpositer_open", &suffix)
+    st.fnUfposIterClose = resolveSym(hI18n, hUc, "ufieldpositer_close", &suffix)
+    st.fnUfposIterNext  = resolveSym(hI18n, hUc, "ufieldpositer_next", &suffix)
+
+    st.available = st.fnUnumfOpen != 0 && st.fnUdatOpen != 0 && st.fnUcolOpen != 0
+    return st.available
+}
+
+// ---------------------------------------------------------------- Bounded LRU Handle Cache
+
+fn (st: mut &IcuState) cacheGet(key: &str): int {
+    let n = len(st.cacheKeys)
+    for i in 0..n {
+        if st.cacheKeys[i] == key {
+            let h = st.cacheHandles[i]
+            if i + 1 < n {
+                let k = st.cacheKeys[i].clone()
+                let kd = st.cacheKinds[i]
+                for j in i..(n - 1) {
+                    st.cacheKeys[j] = st.cacheKeys[j + 1].clone()
+                    st.cacheKinds[j] = st.cacheKinds[j + 1]
+                    st.cacheHandles[j] = st.cacheHandles[j + 1]
+                }
+                st.cacheKeys[n - 1] = k
+                st.cacheKinds[n - 1] = kd
+                st.cacheHandles[n - 1] = h
+            }
+            return h
+        }
+    }
+    return 0
+}
+
+fn (st: mut &IcuState) cachePut(key: &str, kind: int, handle: int) {
+    if handle == 0 { return }
+    let n = len(st.cacheKeys)
+    if n >= ICU_CACHE_MAX {
+        st.closeHandle(st.cacheKinds[0], st.cacheHandles[0])
+        for j in 0..(n - 1) {
+            st.cacheKeys[j] = st.cacheKeys[j + 1].clone()
+            st.cacheKinds[j] = st.cacheKinds[j + 1]
+            st.cacheHandles[j] = st.cacheHandles[j + 1]
+        }
+        st.cacheKeys[n - 1] = key.clone()
+        st.cacheKinds[n - 1] = kind
+        st.cacheHandles[n - 1] = handle
+    } else {
+        append(mut &st.cacheKeys, key.clone())
+        append(mut &st.cacheKinds, kind)
+        append(mut &st.cacheHandles, handle)
+    }
+}
+
+// ---------------------------------------------------------------- UTF-8 <-> UTF-16 Helpers
+
+pub fn utf8ToU16Units(s: &str): []int {
+    var out: []int = withCapacity(len(s))
+    let n = len(s)
+    var i = 0
+    while i < n {
+        let b0 = int(strByte(s, i))
+        var cp = b0
+        if b0 < 0x80 {
+            i += 1
+        } else if (b0 & 0xE0) == 0xC0 && i + 1 < n {
+            cp = ((b0 & 0x1F) << 6) | (int(strByte(s, i + 1)) & 0x3F)
+            i += 2
+        } else if (b0 & 0xF0) == 0xE0 && i + 2 < n {
+            cp = ((b0 & 0x0F) << 12) | ((int(strByte(s, i + 1)) & 0x3F) << 6) | (int(strByte(s, i + 2)) & 0x3F)
+            i += 3
+        } else if (b0 & 0xF8) == 0xF0 && i + 3 < n {
+            cp = ((b0 & 0x07) << 18) | ((int(strByte(s, i + 1)) & 0x3F) << 12) | ((int(strByte(s, i + 2)) & 0x3F) << 6) | (int(strByte(s, i + 3)) & 0x3F)
+            i += 4
+        } else {
+            i += 1
+        }
+        if cp <= 0xFFFF {
+            append(mut &out, cp)
+        } else {
+            let u = cp - 0x10000
+            append(mut &out, 0xD800 + (u >> 10))
+            append(mut &out, 0xDC00 + (u & 0x3FF))
+        }
+    }
+    return out
+}
+
+fn allocU16Mem(s: &str): ffi.Mem {
+    let units = utf8ToU16Units(s)
+    var m = ffi.alloc((len(units) + 1) * 2)
+    for i in 0..len(units) {
+        let u = units[i]
+        m.set(i * 2, byte(u & 0xFF))
+        m.set(i * 2 + 1, byte((u >> 8) & 0xFF))
+    }
+    return m
+}
+
+fn u16UnitsToUtf8(units: &[]int, start: int, end: int): str {
+    var b: []byte = withCapacity((end - start) * 2)
+    var i = start
+    while i < end {
+        let u = units[i]
+        var cp = u
+        if u >= 0xD800 && u <= 0xDBFF && i + 1 < end {
+            let u2 = units[i + 1]
+            if u2 >= 0xDC00 && u2 <= 0xDFFF {
+                cp = 0x10000 + ((u - 0xD800) << 10) + (u2 - 0xDC00)
+                i += 1
+            }
+        }
+        if cp < 0x80 {
+            append(mut &b, byte(cp))
+        } else if cp < 0x800 {
+            append(mut &b, byte(0xC0 | (cp >> 6)))
+            append(mut &b, byte(0x80 | (cp & 0x3F)))
+        } else if cp < 0x10000 {
+            append(mut &b, byte(0xE0 | (cp >> 12)))
+            append(mut &b, byte(0x80 | ((cp >> 6) & 0x3F)))
+            append(mut &b, byte(0x80 | (cp & 0x3F)))
+        } else {
+            append(mut &b, byte(0xF0 | (cp >> 18)))
+            append(mut &b, byte(0x80 | ((cp >> 12) & 0x3F)))
+            append(mut &b, byte(0x80 | ((cp >> 6) & 0x3F)))
+            append(mut &b, byte(0x80 | (cp & 0x3F)))
+        }
+        i += 1
+    }
+    return strFromBytes(&b)
+}
+
+fn readU16Mem(m: &ffi.Mem, count: int): []int {
+    var out: []int = withCapacity(count)
+    for i in 0..count {
+        let lo = int(m.get(i * 2))
+        let hi = int(m.get(i * 2 + 1))
+        append(mut &out, lo | (hi << 8))
+    }
+    return out
+}
+
+fn readU16Ptr(p: ptr, count: int): []int {
+    var out: []int = withCapacity(count)
+    for i in 0..count {
+        let lo = int(ffi.peek(p, i * 2))
+        let hi = int(ffi.peek(p, i * 2 + 1))
+        append(mut &out, lo | (hi << 8))
+    }
+    return out
+}
+
+fn readCStrMem(m: &ffi.Mem, maxLen: int): str {
+    var n = 0
+    while n < maxLen && m.get(n) != byte(0) { n += 1 }
+    if n == 0 { return "" }
+    return ffi.bytes(m.ptr(), n)
+}
+
+// ---------------------------------------------------------------- Public ICU Wrappers
+
+pub fn icuIsAvailable(): bool {
+    var ok = false
+    percell.with[IcuState](PERCELL_INTL_ICU, newEmptyState, fn(st: mut &IcuState) {
+        ok = st.ensureLoaded()
+    })
+    return ok
+}
+
+// ---- Locale (uloc_*) ----
+
+pub fn icuTransformLocale(tag: &str, mode: int): Option[str] {
+    // mode: 0 = canonicalize (BCP-47), 1 = maximize, 2 = minimize
+    var out: Option[str] = None
+    percell.with[IcuState](PERCELL_INTL_ICU, newEmptyState, fn(st: mut &IcuState) {
+        if !st.ensureLoaded() || st.fnUlocForTag == 0 || st.fnUlocToTag == 0 { return }
+        let tagC = ffi.cstr(tag)
+        var locBuf = ffi.alloc(256)
+        var ec = ffi.alloc(4)
+        let n1 = st.call5(st.fnUlocForTag, cPtrAddrIntl(tagC.ptr()), cPtrAddrIntl(locBuf.ptr()), 255, 0, cPtrAddrIntl(ec.ptr()))
+        if ec.getI32(0) > i32(0) || n1 <= 0 { return }
+        var curBuf = ffi.alloc(256)
+        if mode == 1 && st.fnUlocMaximize != 0 {
+            ec.setI32(0, i32(0))
+            let n2 = st.call4(st.fnUlocMaximize, cPtrAddrIntl(locBuf.ptr()), cPtrAddrIntl(curBuf.ptr()), 255, cPtrAddrIntl(ec.ptr()))
+            if ec.getI32(0) > i32(0) || n2 <= 0 { return }
+        } else if mode == 2 && st.fnUlocMinimize != 0 {
+            ec.setI32(0, i32(0))
+            let n2 = st.call4(st.fnUlocMinimize, cPtrAddrIntl(locBuf.ptr()), cPtrAddrIntl(curBuf.ptr()), 255, cPtrAddrIntl(ec.ptr()))
+            if ec.getI32(0) > i32(0) || n2 <= 0 { return }
+        } else if st.fnUlocCanon != 0 {
+            ec.setI32(0, i32(0))
+            let n2 = st.call4(st.fnUlocCanon, cPtrAddrIntl(locBuf.ptr()), cPtrAddrIntl(curBuf.ptr()), 255, cPtrAddrIntl(ec.ptr()))
+            if ec.getI32(0) > i32(0) || n2 <= 0 { return }
+        } else {
+            curBuf = locBuf
+        }
+        var outBuf = ffi.alloc(256)
+        ec.setI32(0, i32(0))
+        let n3 = st.call5(st.fnUlocToTag, cPtrAddrIntl(curBuf.ptr()), cPtrAddrIntl(outBuf.ptr()), 255, 0, cPtrAddrIntl(ec.ptr()))
+        if ec.getI32(0) <= i32(0) && n3 > 0 {
+            out = Some(readCStrMem(&outBuf, n3))
+        }
+    })
+    return out
+}
+
+// ---- NumberFormat (unumf_*) ----
+
+fn numFieldKind(field: int, val: float): str {
+    if field == UNUM_INTEGER_FIELD {
+        if val.isNaN() { return "nan" }
+        if !val.isFinite() { return "infinity" }
+        return "integer"
+    }
+    if field == UNUM_FRACTION_FIELD { return "fraction" }
+    if field == UNUM_DECIMAL_SEPARATOR_FIELD { return "decimal" }
+    if field == UNUM_EXPONENT_SYMBOL_FIELD { return "exponentSeparator" }
+    if field == UNUM_EXPONENT_SIGN_FIELD { return "exponentMinusSign" }
+    if field == UNUM_EXPONENT_FIELD { return "exponentInteger" }
+    if field == UNUM_GROUPING_SEPARATOR_FIELD { return "group" }
+    if field == UNUM_CURRENCY_FIELD { return "currency" }
+    if field == UNUM_PERCENT_FIELD { return "percentSign" }
+    if field == UNUM_SIGN_FIELD { return if val < 0.0f { "minusSign" } else { "plusSign" } }
+    if field == UNUM_MEASURE_UNIT_FIELD { return "unit" }
+    if field == UNUM_COMPACT_FIELD { return "compact" }
+    return "literal"
+}
+
+fn (st: mut &IcuState) getNumFormatter(locale: &str, skeleton: &str): int {
+    let key = "N|" + locale + "|" + skeleton
+    let cached = st.cacheGet(&key)
+    if cached != 0 { return cached }
+    let skelU16 = allocU16Mem(skeleton)
+    let skelLen = len(utf8ToU16Units(skeleton))
+    let locC = ffi.cstr(locale)
+    var ec = ffi.alloc(4)
+    let nf = st.call4(st.fnUnumfOpen, cPtrAddrIntl(skelU16.ptr()), skelLen, cPtrAddrIntl(locC.ptr()), cPtrAddrIntl(ec.ptr()))
+    if ec.getI32(0) > i32(0) || nf == 0 {
+        if nf != 0 { let _c = st.call1(st.fnUnumfClose, nf) }
+        return 0
+    }
+    st.cachePut(&key, HK_NUMF, nf)
+    return nf
+}
+
+pub fn icuFormatNumber(locale: &str, skeleton: &str, val: float): Option[str] {
+    var out: Option[str] = None
+    percell.with[IcuState](PERCELL_INTL_ICU, newEmptyState, fn(st: mut &IcuState) {
+        if !st.ensureLoaded() || st.fnUnumfOpen == 0 { return }
+        let nf = st.getNumFormatter(locale, skeleton)
+        if nf == 0 { return }
+        var ec = ffi.alloc(4)
+        let res = st.call1(st.fnUnumfOpenRes, cPtrAddrIntl(ec.ptr()))
+        if ec.getI32(0) > i32(0) || res == 0 { return }
+        let _f = st.call3f1(st.fnUnumfFormatDbl, nf, res, cPtrAddrIntl(ec.ptr()), val)
+        if ec.getI32(0) <= i32(0) {
+            var buf = ffi.alloc(512)
+            let n = st.call4(st.fnUnumfResToStr, res, cPtrAddrIntl(buf.ptr()), 255, cPtrAddrIntl(ec.ptr()))
+            if ec.getI32(0) <= i32(0) && n >= 0 {
+                let units = readU16Mem(&buf, n)
+                out = Some(u16UnitsToUtf8(&units, 0, n))
+            }
+        }
+        let _cl = st.call1(st.fnUnumfCloseRes, res)
+    })
+    return out
+}
+
+pub fn icuFormatNumberParts(locale: &str, skeleton: &str, val: float): Option[[]IntlPart] {
+    var out: Option[[]IntlPart] = None
+    percell.with[IcuState](PERCELL_INTL_ICU, newEmptyState, fn(st: mut &IcuState) {
+        if !st.ensureLoaded() || st.fnUnumfOpen == 0 || st.fnUfmtvalNextPos == 0 || st.fnUcfposOpen == 0 { return }
+        let nf = st.getNumFormatter(locale, skeleton)
+        if nf == 0 { return }
+        var ec = ffi.alloc(4)
+        let res = st.call1(st.fnUnumfOpenRes, cPtrAddrIntl(ec.ptr()))
+        if ec.getI32(0) > i32(0) || res == 0 { return }
+        let _f = st.call3f1(st.fnUnumfFormatDbl, nf, res, cPtrAddrIntl(ec.ptr()), val)
+        if ec.getI32(0) <= i32(0) {
+            let fval = st.call2(st.fnUnumfResAsVal, res, cPtrAddrIntl(ec.ptr()))
+            if ec.getI32(0) <= i32(0) && fval != 0 {
+                var lenMem = ffi.alloc(4)
+                let strPtrAddr = st.call3(st.fnUfmtvalGetStr, fval, cPtrAddrIntl(lenMem.ptr()), cPtrAddrIntl(ec.ptr()))
+                let totalLen = int(lenMem.getI32(0))
+                if ec.getI32(0) <= i32(0) && strPtrAddr != 0 && totalLen >= 0 {
+                    var strBuf = ffi.alloc((totalLen + 2) * 2)
+                    let n = st.call4(st.fnUnumfResToStr, res, cPtrAddrIntl(strBuf.ptr()), totalLen + 1, cPtrAddrIntl(ec.ptr()))
+                    let units = readU16Mem(&strBuf, n)
+                    let cfpos = st.call1(st.fnUcfposOpen, cPtrAddrIntl(ec.ptr()))
+                    if cfpos != 0 {
+                        var kinds: []str = []
+                        var starts: []int = []
+                        var ends: []int = []
+                        var sMem = ffi.alloc(4)
+                        var eMem = ffi.alloc(4)
+                        while true {
+                            ec.setI32(0, i32(0))
+                            let has = st.call3(st.fnUfmtvalNextPos, fval, cfpos, cPtrAddrIntl(ec.ptr()))
+                            if (has & 0xFF) == 0 || ec.getI32(0) > i32(0) { break }
+                            let cat = sext32(st.call2(st.fnUcfposGetCat, cfpos, cPtrAddrIntl(ec.ptr())))
+                            let fld = sext32(st.call2(st.fnUcfposGetField, cfpos, cPtrAddrIntl(ec.ptr())))
+                            let _gi = st.call4(st.fnUcfposGetIdx, cfpos, cPtrAddrIntl(sMem.ptr()), cPtrAddrIntl(eMem.ptr()), cPtrAddrIntl(ec.ptr()))
+                            let s0 = int(sMem.getI32(0))
+                            let e0 = int(eMem.getI32(0))
+                            if cat == UFIELD_CAT_NUMBER && s0 < e0 {
+                                append(mut &kinds, numFieldKind(fld, val))
+                                append(mut &starts, s0)
+                                append(mut &ends, e0)
+                            }
+                        }
+                        let _cf = st.call1(st.fnUcfposClose, cfpos)
+                        out = Some(buildPartsFromSpans(&units, n, &kinds, &starts, &ends))
+                    }
+                }
+            }
+        }
+        let _cl = st.call1(st.fnUnumfCloseRes, res)
+    })
+    return out
+}
+
+fn buildPartsFromSpans(units: &[]int, totalLen: int, kinds: &[]str, starts: &[]int, ends: &[]int): []IntlPart {
+    // Assign each UTF-16 code unit its most-specific (shortest) span kind, defaulting to "literal"
+    var cellKind = array(totalLen, "literal")
+    var cellLen = array(totalLen, totalLen + 1)
+    for i in 0..len(kinds) {
+        let s = starts[i]
+        let e = ends[i]
+        let span = e - s
+        var pos = s
+        while pos < e && pos < totalLen {
+            if span <= cellLen[pos] {
+                cellKind[pos] = kinds[i].clone()
+                cellLen[pos] = span
+            }
+            pos += 1
+        }
+    }
+    var parts: []IntlPart = []
+    var i = 0
+    while i < totalLen {
+        let k = cellKind[i].clone()
+        var j = i + 1
+        while j < totalLen && cellKind[j] == k { j += 1 }
+        append(mut &parts, IntlPart{kind: k, value: u16UnitsToUtf8(units, i, j), unit: ""})
+        i = j
+    }
+    return parts
+}
+
+// ---- DateTimeFormat (udat_* + udatpg_* + udtitvfmt_*) ----
+
+fn dateFieldKind(fld: int): str {
+    if fld == 0 { return "era" }
+    if fld == 1 || fld == 18 || fld == 20 { return "year" }
+    if fld == 2 || fld == 26 { return "month" }
+    if fld == 3 { return "day" }
+    if fld == 4 || fld == 5 || fld == 15 || fld == 16 { return "hour" }
+    if fld == 6 { return "minute" }
+    if fld == 7 { return "second" }
+    if fld == 8 { return "fractionalSecond" }
+    if fld == 9 || fld == 19 || fld == 25 { return "weekday" }
+    if fld == 14 || fld == 35 || fld == 36 { return "dayPeriod" }
+    if fld == 17 || fld == 23 || fld == 24 || fld == 29 || fld == 31 || fld == 32 || fld == 33 { return "timeZoneName" }
+    return "literal"
+}
+
+fn (st: mut &IcuState) getDateFormatter(locale: &str, tz: &str, dateStyle: int, timeStyle: int, skeleton: &str): int {
+    let key = "D|" + locale + "|" + tz + "|" + intToStr(dateStyle) + "|" + intToStr(timeStyle) + "|" + skeleton
+    let cached = st.cacheGet(&key)
+    if cached != 0 { return cached }
+    let locC = ffi.cstr(locale)
+    let tzU16 = allocU16Mem(tz)
+    let tzLen = len(utf8ToU16Units(tz))
+    var ec = ffi.alloc(4)
+    var fmt = 0
+    if len(skeleton) > 0 && st.fnUdatpgOpen != 0 && st.fnUdatpgBestPat != 0 {
+        let pg = st.call2(st.fnUdatpgOpen, cPtrAddrIntl(locC.ptr()), cPtrAddrIntl(ec.ptr()))
+        if ec.getI32(0) <= i32(0) && pg != 0 {
+            let skelU16 = allocU16Mem(skeleton)
+            let skelLen = len(utf8ToU16Units(skeleton))
+            var patBuf = ffi.alloc(512)
+            ec.setI32(0, i32(0))
+            let patLen = st.call6(st.fnUdatpgBestPat, pg, cPtrAddrIntl(skelU16.ptr()), skelLen, cPtrAddrIntl(patBuf.ptr()), 255, cPtrAddrIntl(ec.ptr()))
+            let _cp = st.call1(st.fnUdatpgClose, pg)
+            if ec.getI32(0) <= i32(0) && patLen > 0 {
+                ec.setI32(0, i32(0))
+                // UDAT_PATTERN = -2
+                fmt = st.call8(st.fnUdatOpen, -2, -2, cPtrAddrIntl(locC.ptr()), cPtrAddrIntl(tzU16.ptr()), tzLen, cPtrAddrIntl(patBuf.ptr()), patLen, cPtrAddrIntl(ec.ptr()))
+            }
+        }
+    } else {
+        fmt = st.call8(st.fnUdatOpen, timeStyle, dateStyle, cPtrAddrIntl(locC.ptr()), cPtrAddrIntl(tzU16.ptr()), tzLen, 0, 0, cPtrAddrIntl(ec.ptr()))
+    }
+    if ec.getI32(0) > i32(0) || fmt == 0 {
+        if fmt != 0 { let _c = st.call1(st.fnUdatClose, fmt) }
+        return 0
+    }
+    st.cachePut(&key, HK_DAT, fmt)
+    return fmt
+}
+
+pub fn icuFormatDate(locale: &str, tz: &str, dateStyle: int, timeStyle: int, skeleton: &str, ms: float): Option[str] {
+    var out: Option[str] = None
+    percell.with[IcuState](PERCELL_INTL_ICU, newEmptyState, fn(st: mut &IcuState) {
+        if !st.ensureLoaded() || st.fnUdatOpen == 0 { return }
+        let fmt = st.getDateFormatter(locale, tz, dateStyle, timeStyle, skeleton)
+        if fmt == 0 { return }
+        var buf = ffi.alloc(512)
+        var ec = ffi.alloc(4)
+        // udat_format(format, double dateToFormat, result, resultLength, pos=0, status)
+        let n = st.call5f1(st.fnUdatFormat, fmt, cPtrAddrIntl(buf.ptr()), 255, 0, cPtrAddrIntl(ec.ptr()), ms)
+        if ec.getI32(0) <= i32(0) && n >= 0 {
+            let units = readU16Mem(&buf, n)
+            out = Some(u16UnitsToUtf8(&units, 0, n))
+        }
+    })
+    return out
+}
+
+pub fn icuFormatDateParts(locale: &str, tz: &str, dateStyle: int, timeStyle: int, skeleton: &str, ms: float): Option[[]IntlPart] {
+    var out: Option[[]IntlPart] = None
+    percell.with[IcuState](PERCELL_INTL_ICU, newEmptyState, fn(st: mut &IcuState) {
+        if !st.ensureLoaded() || st.fnUdatFormatFields == 0 || st.fnUfposIterOpen == 0 { return }
+        let fmt = st.getDateFormatter(locale, tz, dateStyle, timeStyle, skeleton)
+        if fmt == 0 { return }
+        var ec = ffi.alloc(4)
+        let iter = st.call1(st.fnUfposIterOpen, cPtrAddrIntl(ec.ptr()))
+        if ec.getI32(0) > i32(0) || iter == 0 { return }
+        var buf = ffi.alloc(512)
+        let n = st.call5f1(st.fnUdatFormatFields, fmt, cPtrAddrIntl(buf.ptr()), 255, iter, cPtrAddrIntl(ec.ptr()), ms)
+        if ec.getI32(0) <= i32(0) && n >= 0 {
+            let units = readU16Mem(&buf, n)
+            var kinds: []str = []
+            var starts: []int = []
+            var ends: []int = []
+            var bMem = ffi.alloc(4)
+            var eMem = ffi.alloc(4)
+            while true {
+                let fld = sext32(st.call3(st.fnUfposIterNext, iter, cPtrAddrIntl(bMem.ptr()), cPtrAddrIntl(eMem.ptr())))
+                if fld < 0 { break }
+                let s0 = int(bMem.getI32(0))
+                let e0 = int(eMem.getI32(0))
+                if s0 < e0 {
+                    append(mut &kinds, dateFieldKind(fld))
+                    append(mut &starts, s0)
+                    append(mut &ends, e0)
+                }
+            }
+            out = Some(buildPartsFromSpans(&units, n, &kinds, &starts, &ends))
+        }
+        let _cl = st.call1(st.fnUfposIterClose, iter)
+    })
+    return out
+}
+
+pub fn icuFormatDateRange(locale: &str, tz: &str, skeleton: &str, ms1: float, ms2: float): Option[str] {
+    var out: Option[str] = None
+    percell.with[IcuState](PERCELL_INTL_ICU, newEmptyState, fn(st: mut &IcuState) {
+        if !st.ensureLoaded() || st.fnUdtitvOpen == 0 { return }
+        let key = "DR|" + locale + "|" + tz + "|" + skeleton
+        var fmt = st.cacheGet(&key)
+        if fmt == 0 {
+            let locC = ffi.cstr(locale)
+            let skelU16 = allocU16Mem(skeleton)
+            let skelLen = len(utf8ToU16Units(skeleton))
+            let tzU16 = allocU16Mem(tz)
+            let tzLen = len(utf8ToU16Units(tz))
+            var ec = ffi.alloc(4)
+            fmt = st.call6(st.fnUdtitvOpen, cPtrAddrIntl(locC.ptr()), cPtrAddrIntl(skelU16.ptr()), skelLen, cPtrAddrIntl(tzU16.ptr()), tzLen, cPtrAddrIntl(ec.ptr()))
+            if ec.getI32(0) > i32(0) || fmt == 0 {
+                if fmt != 0 { let _c = st.call1(st.fnUdtitvClose, fmt) }
+                return
+            }
+            st.cachePut(&key, HK_DTITV, fmt)
+        }
+        var buf = ffi.alloc(512)
+        var ec = ffi.alloc(4)
+        let n = st.call5f2(st.fnUdtitvFormat, fmt, cPtrAddrIntl(buf.ptr()), 255, 0, cPtrAddrIntl(ec.ptr()), ms1, ms2)
+        if ec.getI32(0) <= i32(0) && n >= 0 {
+            let units = readU16Mem(&buf, n)
+            out = Some(u16UnitsToUtf8(&units, 0, n))
+        }
+    })
+    return out
+}
+
+// ---- Collator (ucol_*) ----
+
+pub fn icuCollate(locale: &str, usage: &str, sensitivity: &str, ignorePunct: bool, numeric: bool, caseFirst: &str, a: &str, b: &str): Option[int] {
+    var out: Option[int] = None
+    percell.with[IcuState](PERCELL_INTL_ICU, newEmptyState, fn(st: mut &IcuState) {
+        if !st.ensureLoaded() || st.fnUcolOpen == 0 || st.fnUcolStrcollUtf8 == 0 { return }
+        let effLoc = if usage == "search" { locale + "-u-co-search" } else { locale.clone() }
+        let key = "C|" + effLoc + "|" + sensitivity + "|" + (if ignorePunct { "1" } else { "0" }) + "|" + (if numeric { "1" } else { "0" }) + "|" + caseFirst
+        var col = st.cacheGet(&key)
+        if col == 0 {
+            let locC = ffi.cstr(&effLoc)
+            var ec = ffi.alloc(4)
+            col = st.call2(st.fnUcolOpen, cPtrAddrIntl(locC.ptr()), cPtrAddrIntl(ec.ptr()))
+            if ec.getI32(0) > i32(0) || col == 0 {
+                if col != 0 { let _c = st.call1(st.fnUcolClose, col) }
+                return
+            }
+            if st.fnUcolSetAttr != 0 {
+                if sensitivity == "base" {
+                    let _s = st.call4(st.fnUcolSetAttr, col, UCOL_STRENGTH, UCOL_PRIMARY, cPtrAddrIntl(ec.ptr()))
+                } else if sensitivity == "accent" {
+                    let _s = st.call4(st.fnUcolSetAttr, col, UCOL_STRENGTH, UCOL_SECONDARY, cPtrAddrIntl(ec.ptr()))
+                } else if sensitivity == "case" {
+                    let _s = st.call4(st.fnUcolSetAttr, col, UCOL_STRENGTH, UCOL_PRIMARY, cPtrAddrIntl(ec.ptr()))
+                    let _cl = st.call4(st.fnUcolSetAttr, col, UCOL_CASE_LEVEL, UCOL_ON, cPtrAddrIntl(ec.ptr()))
+                } else {
+                    let _s = st.call4(st.fnUcolSetAttr, col, UCOL_STRENGTH, UCOL_TERTIARY, cPtrAddrIntl(ec.ptr()))
+                }
+                if ignorePunct {
+                    let _p = st.call4(st.fnUcolSetAttr, col, UCOL_ALTERNATE_HANDLING, UCOL_SHIFTED, cPtrAddrIntl(ec.ptr()))
+                }
+                if numeric {
+                    let _n = st.call4(st.fnUcolSetAttr, col, UCOL_NUMERIC_COLLATION, UCOL_ON, cPtrAddrIntl(ec.ptr()))
+                }
+                if caseFirst == "upper" {
+                    let _cf = st.call4(st.fnUcolSetAttr, col, UCOL_CASE_FIRST, UCOL_UPPER_FIRST, cPtrAddrIntl(ec.ptr()))
+                } else if caseFirst == "lower" {
+                    let _cf = st.call4(st.fnUcolSetAttr, col, UCOL_CASE_FIRST, UCOL_LOWER_FIRST, cPtrAddrIntl(ec.ptr()))
+                }
+            }
+            st.cachePut(&key, HK_COL, col)
+        }
+        let aMem = ffi.cstr(a)
+        let bMem = ffi.cstr(b)
+        var ec = ffi.alloc(4)
+        let r = sext32(st.call6(st.fnUcolStrcollUtf8, col, cPtrAddrIntl(aMem.ptr()), len(a), cPtrAddrIntl(bMem.ptr()), len(b), cPtrAddrIntl(ec.ptr())))
+        if ec.getI32(0) <= i32(0) {
+            out = Some(if r < 0 { -1 } else if r > 0 { 1 } else { 0 })
+        }
+    })
+    return out
+}
+
+// ---- PluralRules (uplrules_*) ----
+
+pub fn icuPluralSelect(locale: &str, isOrdinal: bool, val: float): Option[str] {
+    var out: Option[str] = None
+    percell.with[IcuState](PERCELL_INTL_ICU, newEmptyState, fn(st: mut &IcuState) {
+        if !st.ensureLoaded() || st.fnUplrulesOpenType == 0 || st.fnUplrulesSelect == 0 { return }
+        let pType = if isOrdinal { 1 } else { 0 }
+        let key = "P|" + locale + "|" + intToStr(pType)
+        var pr = st.cacheGet(&key)
+        if pr == 0 {
+            let locC = ffi.cstr(locale)
+            var ec = ffi.alloc(4)
+            pr = st.call3(st.fnUplrulesOpenType, cPtrAddrIntl(locC.ptr()), pType, cPtrAddrIntl(ec.ptr()))
+            if ec.getI32(0) > i32(0) || pr == 0 {
+                if pr != 0 { let _c = st.call1(st.fnUplrulesClose, pr) }
+                return
+            }
+            st.cachePut(&key, HK_PLUR, pr)
+        }
+        var buf = ffi.alloc(64)
+        var ec = ffi.alloc(4)
+        let n = st.call4f1(st.fnUplrulesSelect, pr, cPtrAddrIntl(buf.ptr()), 31, cPtrAddrIntl(ec.ptr()), val)
+        if ec.getI32(0) <= i32(0) && n > 0 {
+            let units = readU16Mem(&buf, n)
+            out = Some(u16UnitsToUtf8(&units, 0, n))
+        }
+    })
+    return out
+}
+
+// ---- ListFormat (ulistfmt_*) ----
+
+fn (st: mut &IcuState) getListFormatter(locale: &str, listType: int, width: int): int {
+    let key = "L|" + locale + "|" + intToStr(listType) + "|" + intToStr(width)
+    let cached = st.cacheGet(&key)
+    if cached != 0 { return cached }
+    let locC = ffi.cstr(locale)
+    var ec = ffi.alloc(4)
+    let lf = st.call4(st.fnUlistOpenType, cPtrAddrIntl(locC.ptr()), listType, width, cPtrAddrIntl(ec.ptr()))
+    if ec.getI32(0) > i32(0) || lf == 0 {
+        if lf != 0 { let _c = st.call1(st.fnUlistClose, lf) }
+        return 0
+    }
+    st.cachePut(&key, HK_LIST, lf)
+    return lf
+}
+
+pub fn icuFormatList(locale: &str, listType: int, width: int, items: &[]str): Option[str] {
+    if len(items) == 0 { return Some("") }
+    if len(items) == 1 { return Some(items[0].clone()) }
+    var out: Option[str] = None
+    percell.with[IcuState](PERCELL_INTL_ICU, newEmptyState, fn(st: mut &IcuState) {
+        if !st.ensureLoaded() || st.fnUlistOpenType == 0 || st.fnUlistFormat == 0 { return }
+        let lf = st.getListFormatter(locale, listType, width)
+        if lf == 0 { return }
+        let nItems = len(items)
+        var mems: []ffi.Mem = withCapacity(nItems)
+        var ptrArr = ffi.alloc(nItems * 8)
+        var lenArr = ffi.alloc(nItems * 4)
+        var estChars = 64
+        for i in 0..nItems {
+            let uLen = len(utf8ToU16Units(&items[i]))
+            let m = allocU16Mem(&items[i])
+            ptrArr.setPtr(i, m.ptr())
+            lenArr.setI32(i, i32(uLen))
+            append(mut &mems, m)
+            estChars += uLen + 8
+        }
+        var buf = ffi.alloc((estChars + 64) * 2)
+        var ec = ffi.alloc(4)
+        let n = st.call7(st.fnUlistFormat, lf, cPtrAddrIntl(ptrArr.ptr()), cPtrAddrIntl(lenArr.ptr()), nItems, cPtrAddrIntl(buf.ptr()), estChars + 63, cPtrAddrIntl(ec.ptr()))
+        if ec.getI32(0) <= i32(0) && n >= 0 {
+            let units = readU16Mem(&buf, n)
+            out = Some(u16UnitsToUtf8(&units, 0, n))
+        }
+    })
+    return out
+}
+
+pub fn icuFormatListParts(locale: &str, listType: int, width: int, items: &[]str): Option[[]IntlPart] {
+    if len(items) == 0 { return Some([]) }
+    if len(items) == 1 { return Some([IntlPart{kind: "element", value: items[0].clone(), unit: ""}]) }
+    var out: Option[[]IntlPart] = None
+    percell.with[IcuState](PERCELL_INTL_ICU, newEmptyState, fn(st: mut &IcuState) {
+        if !st.ensureLoaded() || st.fnUlistOpenRes == 0 || st.fnUlistFormatRes == 0 || st.fnUfmtvalNextPos == 0 { return }
+        let lf = st.getListFormatter(locale, listType, width)
+        if lf == 0 { return }
+        let nItems = len(items)
+        var mems: []ffi.Mem = withCapacity(nItems)
+        var ptrArr = ffi.alloc(nItems * 8)
+        var lenArr = ffi.alloc(nItems * 4)
+        for i in 0..nItems {
+            let uLen = len(utf8ToU16Units(&items[i]))
+            let m = allocU16Mem(&items[i])
+            ptrArr.setPtr(i, m.ptr())
+            lenArr.setI32(i, i32(uLen))
+            append(mut &mems, m)
+        }
+        var ec = ffi.alloc(4)
+        let res = st.call1(st.fnUlistOpenRes, cPtrAddrIntl(ec.ptr()))
+        if ec.getI32(0) > i32(0) || res == 0 { return }
+        let _fr = st.call6(st.fnUlistFormatRes, lf, cPtrAddrIntl(ptrArr.ptr()), cPtrAddrIntl(lenArr.ptr()), nItems, res, cPtrAddrIntl(ec.ptr()))
+        if ec.getI32(0) <= i32(0) {
+            let fval = st.call2(st.fnUlistResAsVal, res, cPtrAddrIntl(ec.ptr()))
+            if ec.getI32(0) <= i32(0) && fval != 0 {
+                var lenMem = ffi.alloc(4)
+                let strAddr = st.call3(st.fnUfmtvalGetStr, fval, cPtrAddrIntl(lenMem.ptr()), cPtrAddrIntl(ec.ptr()))
+                let totalLen = int(lenMem.getI32(0))
+                if ec.getI32(0) <= i32(0) && strAddr != 0 && totalLen >= 0 {
+                    // Format again to get a safe local UTF-16 copy
+                    var buf = ffi.alloc((totalLen + 4) * 2)
+                    let n = st.call7(st.fnUlistFormat, lf, cPtrAddrIntl(ptrArr.ptr()), cPtrAddrIntl(lenArr.ptr()), nItems, cPtrAddrIntl(buf.ptr()), totalLen + 2, cPtrAddrIntl(ec.ptr()))
+                    let units = readU16Mem(&buf, n)
+                    let cfpos = st.call1(st.fnUcfposOpen, cPtrAddrIntl(ec.ptr()))
+                    if cfpos != 0 {
+                        var kinds: []str = []
+                        var starts: []int = []
+                        var ends: []int = []
+                        var sMem = ffi.alloc(4)
+                        var eMem = ffi.alloc(4)
+                        while true {
+                            ec.setI32(0, i32(0))
+                            let has = st.call3(st.fnUfmtvalNextPos, fval, cfpos, cPtrAddrIntl(ec.ptr()))
+                            if (has & 0xFF) == 0 || ec.getI32(0) > i32(0) { break }
+                            let cat = sext32(st.call2(st.fnUcfposGetCat, cfpos, cPtrAddrIntl(ec.ptr())))
+                            let fld = sext32(st.call2(st.fnUcfposGetField, cfpos, cPtrAddrIntl(ec.ptr())))
+                            let _gi = st.call4(st.fnUcfposGetIdx, cfpos, cPtrAddrIntl(sMem.ptr()), cPtrAddrIntl(eMem.ptr()), cPtrAddrIntl(ec.ptr()))
+                            let s0 = int(sMem.getI32(0))
+                            let e0 = int(eMem.getI32(0))
+                            if cat == UFIELD_CAT_LIST && fld == 1 && s0 < e0 {
+                                append(mut &kinds, "element")
+                                append(mut &starts, s0)
+                                append(mut &ends, e0)
+                            }
+                        }
+                        let _cf = st.call1(st.fnUcfposClose, cfpos)
+                        out = Some(buildPartsFromSpans(&units, n, &kinds, &starts, &ends))
+                    }
+                }
+            }
+        }
+        let _cl = st.call1(st.fnUlistCloseRes, res)
+    })
+    return out
+}
+
+// ---- RelativeTimeFormat (ureldatefmt_*) ----
+
+fn (st: mut &IcuState) getRelFormatter(locale: &str, style: int): int {
+    let key = "R|" + locale + "|" + intToStr(style)
+    let cached = st.cacheGet(&key)
+    if cached != 0 { return cached }
+    let locC = ffi.cstr(locale)
+    var ec = ffi.alloc(4)
+    let rf = st.call5(st.fnUrelOpen, cPtrAddrIntl(locC.ptr()), 0, style, UDISPCTX_CAP_NONE, cPtrAddrIntl(ec.ptr()))
+    if ec.getI32(0) > i32(0) || rf == 0 {
+        if rf != 0 { let _c = st.call1(st.fnUrelClose, rf) }
+        return 0
+    }
+    st.cachePut(&key, HK_REL, rf)
+    return rf
+}
+
+pub fn icuFormatRelativeTime(locale: &str, style: int, numericAuto: bool, val: float, unitIdx: int): Option[str] {
+    var out: Option[str] = None
+    percell.with[IcuState](PERCELL_INTL_ICU, newEmptyState, fn(st: mut &IcuState) {
+        if !st.ensureLoaded() || st.fnUrelOpen == 0 { return }
+        let rf = st.getRelFormatter(locale, style)
+        if rf == 0 { return }
+        let fnFmt = if numericAuto { st.fnUrelFormat } else { st.fnUrelFormatNum }
+        if fnFmt == 0 { return }
+        var buf = ffi.alloc(256)
+        var ec = ffi.alloc(4)
+        // ureldatefmt_format(rf, double offset, int unit, result, cap, status)
+        let n = st.call5f1(fnFmt, rf, unitIdx, cPtrAddrIntl(buf.ptr()), 127, cPtrAddrIntl(ec.ptr()), val)
+        if ec.getI32(0) <= i32(0) && n >= 0 {
+            let units = readU16Mem(&buf, n)
+            out = Some(u16UnitsToUtf8(&units, 0, n))
+        }
+    })
+    return out
+}
+
+pub fn icuFormatRelativeTimeParts(locale: &str, style: int, numericAuto: bool, val: float, unitIdx: int, unitName: &str): Option[[]IntlPart] {
+    var out: Option[[]IntlPart] = None
+    percell.with[IcuState](PERCELL_INTL_ICU, newEmptyState, fn(st: mut &IcuState) {
+        if !st.ensureLoaded() || st.fnUrelOpenRes == 0 || st.fnUfmtvalNextPos == 0 { return }
+        let rf = st.getRelFormatter(locale, style)
+        if rf == 0 { return }
+        let fnFmtRes = if numericAuto { st.fnUrelFormatRes } else { st.fnUrelFormatNumRes }
+        let fnFmtStr = if numericAuto { st.fnUrelFormat } else { st.fnUrelFormatNum }
+        if fnFmtRes == 0 || fnFmtStr == 0 { return }
+        var ec = ffi.alloc(4)
+        let res = st.call1(st.fnUrelOpenRes, cPtrAddrIntl(ec.ptr()))
+        if ec.getI32(0) > i32(0) || res == 0 { return }
+        // ureldatefmt_formatToResult(rf, double offset, int unit, res, status)
+        let _fr = st.call4f1(fnFmtRes, rf, unitIdx, res, cPtrAddrIntl(ec.ptr()), val)
+        if ec.getI32(0) <= i32(0) {
+            let fval = st.call2(st.fnUrelResAsVal, res, cPtrAddrIntl(ec.ptr()))
+            if ec.getI32(0) <= i32(0) && fval != 0 {
+                var buf = ffi.alloc(256)
+                let n = st.call5f1(fnFmtStr, rf, unitIdx, cPtrAddrIntl(buf.ptr()), 127, cPtrAddrIntl(ec.ptr()), val)
+                if ec.getI32(0) <= i32(0) && n >= 0 {
+                    let units = readU16Mem(&buf, n)
+                    let cfpos = st.call1(st.fnUcfposOpen, cPtrAddrIntl(ec.ptr()))
+                    if cfpos != 0 {
+                        var kinds: []str = []
+                        var starts: []int = []
+                        var ends: []int = []
+                        var numStart = -1
+                        var numEnd = -1
+                        var sMem = ffi.alloc(4)
+                        var eMem = ffi.alloc(4)
+                        while true {
+                            ec.setI32(0, i32(0))
+                            let has = st.call3(st.fnUfmtvalNextPos, fval, cfpos, cPtrAddrIntl(ec.ptr()))
+                            if (has & 0xFF) == 0 || ec.getI32(0) > i32(0) { break }
+                            let cat = sext32(st.call2(st.fnUcfposGetCat, cfpos, cPtrAddrIntl(ec.ptr())))
+                            let fld = sext32(st.call2(st.fnUcfposGetField, cfpos, cPtrAddrIntl(ec.ptr())))
+                            let _gi = st.call4(st.fnUcfposGetIdx, cfpos, cPtrAddrIntl(sMem.ptr()), cPtrAddrIntl(eMem.ptr()), cPtrAddrIntl(ec.ptr()))
+                            let s0 = int(sMem.getI32(0))
+                            let e0 = int(eMem.getI32(0))
+                            if cat == UFIELD_CAT_REL && fld == 1 {
+                                numStart = s0; numEnd = e0
+                            } else if cat == UFIELD_CAT_NUMBER && s0 < e0 {
+                                append(mut &kinds, numFieldKind(fld, if val < 0.0f { -val } else { val }))
+                                append(mut &starts, s0)
+                                append(mut &ends, e0)
+                            }
+                        }
+                        let _cf = st.call1(st.fnUcfposClose, cfpos)
+                        var parts = buildPartsFromSpans(&units, n, &kinds, &starts, &ends)
+                        if numStart >= 0 && numEnd > numStart {
+                            // Tag number-derived parts with the relative unit name
+                            for pi in 0..len(parts) {
+                                if parts[pi].kind != "literal" {
+                                    parts[pi].unit = unitName.clone()
+                                }
+                            }
+                        }
+                        out = Some(parts)
+                    }
+                }
+            }
+        }
+        let _cl = st.call1(st.fnUrelCloseRes, res)
+    })
+    return out
+}
+
+// ---- Segmenter (ubrk_*) ----
+
+pub fn icuSegment(locale: &str, gran: int, text: &str): Option[[]IntlSeg] {
+    // gran: 0 = grapheme (UBRK_CHARACTER=0), 1 = word (UBRK_WORD=1), 2 = sentence (UBRK_SENTENCE=3)
+    var out: Option[[]IntlSeg] = None
+    percell.with[IcuState](PERCELL_INTL_ICU, newEmptyState, fn(st: mut &IcuState) {
+        if !st.ensureLoaded() || st.fnUbrkOpen == 0 || st.fnUbrkSetText == 0 { return }
+        let brkType = if gran == 0 { 0 } else if gran == 1 { 1 } else { 3 }
+        let key = "B|" + locale + "|" + intToStr(brkType)
+        var bi = st.cacheGet(&key)
+        if bi == 0 {
+            let locC = ffi.cstr(locale)
+            var ec = ffi.alloc(4)
+            bi = st.call5(st.fnUbrkOpen, brkType, cPtrAddrIntl(locC.ptr()), 0, 0, cPtrAddrIntl(ec.ptr()))
+            if ec.getI32(0) > i32(0) || bi == 0 {
+                if bi != 0 { let _c = st.call1(st.fnUbrkClose, bi) }
+                return
+            }
+            st.cachePut(&key, HK_BRK, bi)
+        }
+        let units = utf8ToU16Units(text)
+        let uLen = len(units)
+        if uLen == 0 {
+            out = Some([])
+            return
+        }
+        let txtMem = allocU16Mem(text)
+        var ec = ffi.alloc(4)
+        let _st = st.call4(st.fnUbrkSetText, bi, cPtrAddrIntl(txtMem.ptr()), uLen, cPtrAddrIntl(ec.ptr()))
+        if ec.getI32(0) > i32(0) { return }
+        var segs: []IntlSeg = []
+        var prev = sext32(st.call1(st.fnUbrkFirst, bi))
+        while true {
+            let cur = sext32(st.call1(st.fnUbrkNext, bi))
+            if cur < 0 { break }
+            let wordLike = if gran == 1 && st.fnUbrkRuleStatus != 0 {
+                sext32(st.call1(st.fnUbrkRuleStatus, bi)) >= 100
+            } else { false }
+            append(mut &segs, IntlSeg{
+                segment: u16UnitsToUtf8(&units, prev, cur),
+                index: prev,
+                isWordLike: wordLike
+            })
+            prev = cur
+        }
+        out = Some(segs)
+    })
+    return out
+}
