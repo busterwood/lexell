@@ -693,6 +693,179 @@ pub fn unwindWithFlatTable(
     return unwindWithFlatTableBias(tbl, u64(0), startRip, startRsp, startRbp, stackBaseVa, stackMem, maxDepth)
 }
 
+// ---- Dynamic Shared-Library (.so / /proc/<pid>/maps) & JIT (/tmp/perf-<pid>.map) Symbolizer
+
+pub type MappedModule = record {
+    pub baseVa: u64
+    pub endVa: u64
+    pub loadBias: u64
+    pub path: str
+    pub table: BinaryUnwindTable
+}
+
+pub type JitSymbol = record {
+    pub addr: u64
+    pub size: u64
+    pub name: str
+}
+
+pub type ProcessSymbolMap = record {
+    pub modules: []MappedModule
+    pub jitSyms: []JitSymbol
+}
+
+pub fn newProcessSymbolMap(): ProcessSymbolMap {
+    return ProcessSymbolMap{modules: [], jitSyms: []}
+}
+
+fn parseHexU64(s: &str): Option[u64] {
+    let t = strings.trim(s)
+    let bs = t.bytes()
+    if len(bs) == 0 { return None }
+    var i = 0
+    if len(bs) >= 2 && bs[0] == byte('0') && (bs[1] == byte('x') || bs[1] == byte('X')) { i = 2 }
+    if i >= len(bs) { return None }
+    var v: u64 = u64(0)
+    while i < len(bs) {
+        let c = bs[i]
+        var d = -1
+        if c >= byte('0') && c <= byte('9') { d = int(c) - 48 }
+        else if c >= byte('a') && c <= byte('f') { d = 10 + int(c) - 97 }
+        else if c >= byte('A') && c <= byte('F') { d = 10 + int(c) - 65 }
+        else { return None }
+        v = (v << 4) | u64(d)
+        i += 1
+    }
+    return Some(v)
+}
+
+// Parse standard Linux/V8/JVM `/tmp/perf-<pid>.map` format: `<hex_addr> <hex_size> <symbol_name>`
+pub fn (pm: mut &ProcessSymbolMap) loadPerfMapText(text: &str): int {
+    var added = 0
+    for ln in &strings.split(text, "\n") {
+        let tr = strings.trim(ln)
+        if len(tr) == 0 || tr[0] == byte('#') { continue }
+        let sp1 = strings.indexOf(&tr, " ", 0)
+        if sp1 <= 0 { continue }
+        let rest1 = strings.trim(tr[(sp1 + 1)..len(tr)])
+        let sp2 = strings.indexOf(&rest1, " ", 0)
+        if sp2 <= 0 { continue }
+        let addrOpt = parseHexU64(&tr[0..sp1].toStr())
+        let szOpt = parseHexU64(&rest1[0..sp2].toStr())
+        let symName = strings.trim(rest1[(sp2 + 1)..len(rest1)])
+        if addrOpt.isSome() && szOpt.isSome() && len(symName) > 0 {
+            append(mut &pm.jitSyms, JitSymbol{addr: addrOpt.unwrap(), size: szOpt.unwrap(), name: symName})
+            added += 1
+        }
+    }
+    return added
+}
+
+// Parse Linux `/proc/<pid>/maps` lines (e.g. `7f1a00000000-7f1a00028000 r-xp 00001000 08:01 123 /lib/libfoo.so`)
+// and pre-parse each executable ELF64 `.so` / PIE module's `.eh_frame` + `.dynsym`/`.symtab` ONCE.
+pub fn (pm: mut &ProcessSymbolMap) loadProcMapsText(mapsText: &str): int {
+    var loaded = 0
+    for ln in &strings.split(mapsText, "\n") {
+        let tr = strings.trim(ln)
+        if len(tr) == 0 { continue }
+        let dash = strings.indexOf(&tr, "-", 0)
+        let sp1 = strings.indexOf(&tr, " ", 0)
+        if dash <= 0 || sp1 <= dash { continue }
+        let startOpt = parseHexU64(&tr[0..dash].toStr())
+        let endOpt = parseHexU64(&tr[(dash + 1)..sp1].toStr())
+        if startOpt.isNone() || endOpt.isNone() { continue }
+        let rest1 = strings.trim(tr[(sp1 + 1)..len(tr)])
+        // Only executable mappings (`r-xp` / `--xp`) carry instruction PCs
+        if len(rest1) < 4 || rest1[2] != byte('x') { continue }
+        // Extract file offset (3rd field) and path (first `/` in remainder)
+        let sp2 = strings.indexOf(&rest1, " ", 0)
+        if sp2 <= 0 { continue }
+        let rest2 = strings.trim(rest1[(sp2 + 1)..len(rest1)])
+        let sp3 = strings.indexOf(&rest2, " ", 0)
+        let fileOff = if sp3 > 0 { parseHexU64(&rest2[0..sp3].toStr()).unwrapOr(u64(0)) } else { u64(0) }
+        let slash = strings.indexOf(&tr, "/", sp1)
+        if slash < 0 { continue }
+        let path = strings.trim(tr[slash..len(tr)])
+        if len(path) == 0 { continue }
+        let startVa = startOpt.unwrap()
+        let endVa = endOpt.unwrap()
+        let bias = if startVa >= fileOff { startVa - fileOff } else { u64(0) }
+        match io.read(&path) {
+            Ok(rawElf) {
+                match parseElfUnwindTable(&path, rawElf.bytes()) {
+                    Ok(tbl) {
+                        append(mut &pm.modules, MappedModule{
+                            baseVa: startVa, endVa: endVa, loadBias: bias, path: path, table: tbl
+                        })
+                        loaded += 1
+                    }
+                    Err(_) {}
+                }
+            }
+            Err(_) {}
+        }
+    }
+    return loaded
+}
+
+pub fn (pm: &ProcessSymbolMap) resolvePc(runtimePc: u64): str {
+    // 1. Check loaded ELF64 executables & shared libraries (.so)
+    for m in &pm.modules {
+        if runtimePc >= m.baseVa && runtimePc < m.endVa {
+            return resolvePcSymbolBias(&m.table, runtimePc, m.loadBias)
+        }
+    }
+    // 2. Check V8 / JVM / Node.js JIT perf-map symbols
+    for j in &pm.jitSyms {
+        if runtimePc >= j.addr && runtimePc < j.addr +% j.size {
+            return j.name.clone()
+        }
+    }
+    return "0x" + toHexU64(runtimePc)
+}
+
+// Cross-module Tier-2 stack unwinding across main PIE executable AND dynamically loaded `.so` libraries!
+pub fn (pm: &ProcessSymbolMap) unwindCrossModule(
+    startRip: u64, startRsp: u64, startRbp: u64,
+    stackBaseVa: u64, stackMem: &[byte],
+    maxDepth: int
+): []u64 {
+    var pcs: []u64 = [startRip]
+    var rip = startRip
+    var rsp = startRsp
+    var rbp = startRbp
+    for _step in 0..maxDepth {
+        var found = false
+        var row = FlatUnwindRow{pcStart: 0, pcEnd: 0, cfaReg: REG_RSP, cfaOffset: 8, rbpOffset: OFF_UNUSED, raOffset: -8}
+        for m in &pm.modules {
+            if rip >= m.baseVa && rip < m.endVa {
+                match lookupUnwindRowBias(&m.table, rip, m.loadBias) {
+                    Some(r) { row = r; found = true; break }
+                    None {}
+                }
+            }
+        }
+        if !found { break }
+        if row.cfaReg != REG_RSP && row.cfaReg != REG_RBP { break }
+        let baseReg = if row.cfaReg == REG_RBP { rbp } else { rsp }
+        let cfa = addSignedOff(baseReg, int(row.cfaOffset))
+        let raAddr = addSignedOff(cfa, int(row.raOffset))
+        if raAddr < stackBaseVa || (raAddr - stackBaseVa) + u64(8) > u64(len(stackMem)) { break }
+        let retRip = rU64(stackMem, int(raAddr - stackBaseVa))
+        if retRip == 0 { break }
+        if row.rbpOffset != OFF_UNUSED {
+            let rbpAddr = addSignedOff(cfa, int(row.rbpOffset))
+            if rbpAddr >= stackBaseVa && (rbpAddr - stackBaseVa) + u64(8) <= u64(len(stackMem)) {
+                rbp = rU64(stackMem, int(rbpAddr - stackBaseVa))
+            }
+        }
+        rsp = cfa
+        rip = retRip -% u64(1)
+        append(mut &pcs, rip)
+    }
+    return pcs
+}
+
 // ---- Folded-Stack Flamegraph Aggregator
 
 pub type FlameEntry = record {
@@ -850,9 +1023,23 @@ fn runSelfTest(elfPath: &str): int {
         return 9
     }
 
+    // Verify dynamic shared-library (.so) /proc/<pid>/maps + V8/JIT /tmp/perf-<pid>.map symbolization!
+    var pmap = newProcessSymbolMap()
+    let soBase: u64 = 0x0000_7f10_0000_0000
+    let fakeMaps = "7f1000000000-7f1000200000 r-xp 00000000 08:01 1234 " + elfPath + "\n"
+    let modCnt = pmap.loadProcMapsText(&fakeMaps)
+    let jitMap = "7f2000100000 400 JS:*handleOrder /app/checkout.js:88\n7f2000100800 200 LazyCompile:*encodeReply /app/http.js:14\n"
+    let jitCnt = pmap.loadPerfMapText(&jitMap)
+    if modCnt != 1 || jitCnt != 2 ||
+       pmap.resolvePc(soBase +% pcLeaf) != "leaf_work" ||
+       pmap.resolvePc(u64(0x0000_7f20_0010_0040)) != "JS:*handleOrder /app/checkout.js:88" {
+        eprintln("prof selftest: .so / JIT perf-map symbolization failed!")
+        return 10
+    }
+
     println("PASS lexwatch_prof selftest: parsed .eh_frame (cies=" + tbl.cieCount.toStr() +
             " fdes=" + tbl.fdeCount.toStr() + " flat_rows=" + len(tbl.rows).toStr() +
-            "), unwound -fomit-frame-pointer stack (top_handler;mid_dispatch;leaf_work=40, tier1=10)")
+            "), unwound -fomit-frame-pointer stack (top_handler;mid_dispatch;leaf_work=40, tier1=10, so_mods=1, jit_syms=2)")
     return 0
 }
 

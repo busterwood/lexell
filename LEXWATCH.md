@@ -170,6 +170,7 @@ Rendered here in LexView's **Obsidian** theme via the live Tenant Scope Switcher
 | Domain metrics & alerting | Custom exporters + Alertmanager | Local `AF_UNIX` OTLP + `/metrics` shim, 4 SLO webhooks, AES-256-GCM dead-man's-switch | [lexwatch_edge.lxl](lexell/kernel-poc/user/lexwatch_edge.lxl) |
 | Multi-org & multi-team isolation | Separate Datadog orgs / Splunk indexes / RBAC proxies | Signed `TeamGrant.orgName`/`orgAdmin`, fail-closed RBAC, per-`(org,team)` SHAKE256 + AES-256-GCM `.lwchunk` v2 vaults & quotas | [lexwatch_tenant.lxl](lexell/kernel-poc/user/lexwatch_tenant.lxl) · [lexplex_api.lxl](lexell/kernel-poc/user/lexplex_api.lxl) |
 | Time-series history, baselines & charts | Prometheus TSDB / Datadog Anomaly Monitors / Grafana | Multi-resolution `10s/1m/15m` encrypted `.lwts` TSDB, 24h seasonal Welford baselines, native `LexView` WebGL2 `chart` & `sparkstrip` | [lexwatch_tsdb.lxl](lexell/kernel-poc/user/lexwatch_tsdb.lxl) · [layout.lxl](lexview/engine/layout.lxl) |
+| Multi-node federation & `.so`/JIT symbols | Thanos / VictoriaMetrics cluster + Parca symbolizer | 3–16 node scatter-gather peer federation (`/watch/federated/triage/...`), `/proc/<pid>/maps` `.so` + `/tmp/perf-<pid>.map` JIT symbolizer | [lexwatch_fed.lxl](lexell/kernel-poc/user/lexwatch_fed.lxl) · [lexwatch_prof.lxl](lexell/kernel-poc/user/lexwatch_prof.lxl) |
 
 ---
 
@@ -227,6 +228,12 @@ python3 lexell/kernel-poc/tests/test_lexwatch_tsdb.py
 
 # 100% Real Production Daemon E2E (zero synthetic fixtures: live HTTP + real SIGABRT ELF + OTLP AF_UNIX + cold restart reload)
 python3 lexell/kernel-poc/tests/test_lexwatch_live_e2e.py
+
+# 3-Node Multi-Tenant Cluster Federation (3 live daemons, deduped cross-node SymptomHash, 403 cross-org, graceful node outage)
+python3 lexell/kernel-poc/tests/test_lexwatch_federation.py
+
+# Real Live QEMU/KVM Boot Gate on LexKernel (SYS_LEXELL_WATCH_ATTACH/CTL, hardware SIGSEGV, 14 APIC timer ticks, zero leaked pages)
+python3 lexell/kernel-poc/tests/test_lexwatch_qemu.py
 
 # Full kernel subsystem regression suite (includes syscall compatibility doc check)
 python3 lexell/kernel-poc/tests/test_kernel_subsystems.py
