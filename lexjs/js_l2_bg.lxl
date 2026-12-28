@@ -19,6 +19,7 @@ import "cell"
 import "./js_l2"
 
 const BG_QUEUE_CAP = 32
+const BG_MAX_LANES = 4
 
 type BgLane = record {
     active: bool
@@ -29,8 +30,8 @@ type BgLane = record {
 }
 
 pub type L2BgWorker = record {
-    w0: BgLane
-    w1: BgLane
+    lanes: []BgLane
+    pollCur: int
     pub inFlight: int
     pub bgSent: int
     pub bgCompleted: int
@@ -44,9 +45,11 @@ fn newBgLane(): BgLane {
 }
 
 pub fn newL2BgWorker(): L2BgWorker {
+    var ls: []BgLane = withCapacity(BG_MAX_LANES)
+    for _i in 0..BG_MAX_LANES { append(mut &ls, newBgLane()) }
     return L2BgWorker{
-        w0: newBgLane(),
-        w1: newBgLane(),
+        lanes: ls,
+        pollCur: 0,
         inFlight: 0,
         bgSent: 0,
         bgCompleted: 0,
@@ -146,91 +149,73 @@ fn (l: mut &BgLane) tryPoll(): Option[js_l2.L2BgResult] {
     }
 }
 
-fn (l: mut &BgLane) shutdown() {
-    if !l.active { return }
-    l.active = false
-    l.jobTx = None
-    l.resRx = None
-    match replace(mut &l.handle, None) {
-        Some(h) {
-            let _ = h.join()
-        }
-        None {}
-    }
-    l.inFlight = 0
-}
-
-// Non-blocking job submission to the least-loaded worker cell.
+// Non-blocking job submission to the least-loaded worker cell (spawns up to BG_MAX_LANES lazily).
 // Returns None on success, or Some(job) if all queues are full / spawn failed.
-pub fn (w: mut &L2BgWorker) trySubmit(job: js_l2.L2BgJob): Option[js_l2.L2BgJob] {
-    let pick1 = w.w1.active && w.w1.inFlight < w.w0.inFlight
-    let spawn1 = !w.w1.active && w.w0.active && w.w0.inFlight >= 2
-    if pick1 || spawn1 {
-        match w.w1.trySubmit(job) {
+pub fn (w: mut &L2BgWorker) trySubmit(job0: js_l2.L2BgJob): Option[js_l2.L2BgJob] {
+    var best = -1
+    var bestLoad = 0x7FFFFFFF
+    var inactiveIdx = -1
+    for i in 0..len(w.lanes) {
+        if w.lanes[i].active {
+            if w.lanes[i].inFlight < bestLoad { bestLoad = w.lanes[i].inFlight; best = i }
+        } else if inactiveIdx < 0 {
+            inactiveIdx = i
+        }
+    }
+    let pick = if best < 0 { 0 } else if bestLoad >= 2 && inactiveIdx >= 0 { inactiveIdx } else { best }
+    var cur = job0
+    for off in 0..len(w.lanes) {
+        let idx = (pick + off) % len(w.lanes)
+        if off > 0 && !w.lanes[idx].active && bestLoad < 2 { continue }
+        match w.lanes[idx].trySubmit(cur) {
             None {
                 w.inFlight += 1
                 w.bgSent += 1
                 return None
             }
-            Some(j) {
-                match w.w0.trySubmit(j) {
-                    None {
-                        w.inFlight += 1
-                        w.bgSent += 1
-                        return None
-                    }
-                    Some(j2) { return Some(j2) }
-                }
-            }
+            Some(j) { cur = j }
         }
     }
-    match w.w0.trySubmit(job) {
-        None {
-            w.inFlight += 1
-            w.bgSent += 1
-            return None
-        }
-        Some(j) {
-            match w.w1.trySubmit(j) {
-                None {
-                    w.inFlight += 1
-                    w.bgSent += 1
-                    return None
-                }
-                Some(j2) { return Some(j2) }
-            }
-        }
-    }
+    return Some(cur)
 }
 
 // Non-blocking result poll across active worker lanes.
 pub fn (w: mut &L2BgWorker) tryPoll(): Option[js_l2.L2BgResult] {
     if w.inFlight <= 0 { return None }
-    match w.w0.tryPoll() {
-        Some(res) {
-            if w.inFlight > 0 { w.inFlight -= 1 }
-            w.bgCompleted += 1
-            w.bgTimeNs += res.compileNs
-            return Some(res)
+    let n = len(w.lanes)
+    let start = w.pollCur
+    for off in 0..n {
+        let idx = (start + off) % n
+        match w.lanes[idx].tryPoll() {
+            Some(res) {
+                w.pollCur = (idx + 1) % n
+                if w.inFlight > 0 { w.inFlight -= 1 }
+                w.bgCompleted += 1
+                w.bgTimeNs += res.compileNs
+                return Some(res)
+            }
+            None {}
         }
-        None {}
-    }
-    match w.w1.tryPoll() {
-        Some(res) {
-            if w.inFlight > 0 { w.inFlight -= 1 }
-            w.bgCompleted += 1
-            w.bgTimeNs += res.compileNs
-            return Some(res)
-        }
-        None {}
     }
     return None
 }
 
-// Clean deadlock-free shutdown of all active worker lanes.
+// Clean deadlock-free shutdown of all active worker lanes (drop channels first, then join!).
 pub fn (w: mut &L2BgWorker) shutdown() {
-    w.w0.shutdown()
-    w.w1.shutdown()
+    for i in 0..len(w.lanes) {
+        if w.lanes[i].active {
+            w.lanes[i].active = false
+            w.lanes[i].jobTx = None
+            w.lanes[i].resRx = None
+        }
+    }
+    for i in 0..len(w.lanes) {
+        match replace(mut &w.lanes[i].handle, None) {
+            Some(h) { let _ = h.join() }
+            None {}
+        }
+        w.lanes[i].inFlight = 0
+    }
     w.inFlight = 0
 }
 
