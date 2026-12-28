@@ -1,4 +1,4 @@
-# LexJS & LexWeb: Plan to 90% of V8 Performance + Full ES2025 Completeness
+# LexJS & LexWeb: Plan to Match/Beat V8 (100%+) + Full ES2025 Completeness
 
 **Created:** 2026-12-28
 **Scope:** LexJS (`lexjs/`, `lexjs/intl/`) and LexWeb (`lexweb/`)
@@ -13,11 +13,15 @@
 
 ## 1. Targets & Baseline (Fixed 3.8 GHz)
 
-| Suite | Metric | Baseline | V8 / Chrome 159 | Current % | Milestone 1 (80%) | **Final Target (90%)** |
-|---|---|---:|---:|---:|---:|---:|
-| **Octane 2.0** (17/17) | Geomean score (↑) | **50,166** | 75,725 | 66.2% | ≥ 60,580 (+21%) | **≥ 68,153 (+36%)** |
-| **AreWeFastYet** (14/14) | Geomean ms (↓) | **10.53 ms** | 6.55 ms | 62.2% | ≤ 8.19 ms (1.29×) | **≤ 7.28 ms (1.45×)** |
-| **Speedometer 3.1** (20/20) | Score (↑) / Geomean (↓) | **6.65** (`150.38 ms`) | **27.13** (`37.36 ms`) | 24.5% | ≥ 21.7 (`≤ 46.7 ms`) | **≥ 24.4 (`≤ 41.5 ms`)** |
+| Suite | Metric | Baseline | V8 / Chrome 159 (100%) | Current % | Milestone 1 (80%) | Milestone 2 (90%) | **North Star (≥ 100%)** |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **Octane 2.0** (17/17) | Geomean score (↑) | **50,166** | 75,725 | 66.2% | ≥ 60,580 | ≥ 68,153 | **≥ 76,000 (100%+)** |
+| **AreWeFastYet** (14/14) | Geomean ms (↓) | **10.53 ms** | 6.55 ms | 62.2% | ≤ 8.19 ms | ≤ 7.28 ms | **≤ 6.50 ms (100%+)** |
+| **Speedometer 3.1** (20/20) | Score (↑) / Geomean (↓) | **6.65** (`150.38 ms`) | **27.13** (`37.36 ms`) | 24.5% | ≥ 21.7 (`≤ 46.7 ms`) | ≥ 24.4 (`≤ 41.5 ms`) | **≥ 27.5 (`≤ 36.4 ms`, 100%+)** |
+
+### Why Matching/Beating V8 (100%+) Is Structurally Possible
+- **Octane & AWFY:** LexJS already beats V8 on `RegExp` (109%) and `MandreelLatency` (109%), executes **0.43×** V8's instructions on `Sieve` and **0.62×** on `NavierStokes`, and uses **0.70×** V8's cycles on `Splay` when V8 runs single-threaded. A clean CFG-SSA L2 + 4 GB 32-bit cage + single-pass parser + copying nursery + concurrent L2/GC has *less* runtime complexity overhead than V8's 1.3M-line stack.
+- **Speedometer 3.1:** LexWeb's entire unoptimized non-JS time (DOM + CSS + Layout + Paint + Bindings) is currently only **`~19.6 ms` geomean** (`24.07 ms` across the 12 heaviest suites). Cutting LexWeb by 3× (`→ ~6.5–8 ms`) and LexJS by 5×–6× (`130 ms → ~22–26 ms`) yields **`~30–34 ms` (Score 29–33, >100% of Chromium 159)**. LexWeb also holds a unique structural edge over Chromium's V8↔Blink C++ Oilpan wrapper boundary: `TAG_DOM_NODE (0x7FFD)` is an immediate NaN-boxed `nodeId` that LexJS JIT can dereference straight out of `DomArena`'s flat arrays in ~5 instructions with zero wrapper allocation.
 
 *SunSpider 1.0.2 is deprioritized (already 102% of V8 at `148.3 ms` vs `151.1 ms`); sanity-checked only.*
 
@@ -193,14 +197,15 @@ flowchart LR
 
 ---
 
-### Stage 4 — JSC `VM`/`Realm` Split (Cross-Iteration Code Cache) + Concurrent L2 & Concurrent GC
-**Projected after Stage 4:** **Octane ≥ 68,200 (90% V8)**, **AWFY ≤ 7.28 ms (90% V8)**, **Speedometer ≥ 24.4 / ≤ 41.5 ms (90% Chrome)**.
-**Core LOC:** `~85K + ~2.2K = ~87.2K` (**~12.8K under the 100K cap!**).
+### Stage 4 — JSC `VM`/`Realm` Split + Concurrent L2 & GC + 100%-of-V8 Boosters
+**Projected after Stage 4:** **Octane ≥ 76,000 (100%+ V8)**, **AWFY ≤ 6.50 ms (100%+ V8)**, **Speedometer ≥ 27.5 / ≤ 36.4 ms (100%+ Chrome)**.
+**Core LOC:** `~85K + ~4.5K = ~89.5K` (**>10K under the 100K target, >20K under the 110K ceiling!**).
 
 #### Execution Ordering for Stage 4 (Maintaining Strict Zero-Conflict Parallelism)
 - **Wave 4A.1 (Lane A — `lexjs/l2_*.lxl`, `lexjs/js_jit.lxl`):** **Background Worker-Thread L2 Compilation** — serialize immutable bytecode + IC feedback + schema snapshot to a worker thread, emit machine code into a dedicated code buffer, and publish entrypoint atomically at safepoints (eliminates synchronous L2 compile latency on `Typescript`, `PdfJS`, `Box2D`, `Gameboy`, and Speedometer).
 - **Wave 4B.1 (Lane B — `lexjs/js_compile.lxl`, `lexjs/js_bc.lxl`, `lexweb/js/web_api.lxl`, `lexweb/benchmarks/run_speedometer3.lxl`):** **JSC `VM` / `JSGlobalObject` (Engine vs Realm) Split & Cross-Reload Script/Code Cache** — decouple immutable `CompiledScript`/`FunctionTemplate` bytecode and persistent `memfd` W^X code arena from per-page `Realm` (`globalOff`, prototypes, DOM window) so LexWeb reuses compiled scripts across reloads & Speedometer iterations (legitimately matching Chromium's per-isolate cache; note: Coordinator lands the small `Engine` struct header first before 4A.1 + 4B.1 run concurrently).
-- **Wave 4A.2 (Lane A — `lexjs/js_cage.lxl`, `lexjs/js_gc_x64.lxl`):** **Concurrent Major GC Marking & Sweeping (+ Copying Nursery Evaluation)** — run Major mark/sweep on a background helper thread with SATB write-barrier buffer & fast safepoint remark (matching V8's multi-threaded GC on `Splay`, `SplayLatency`, `Havlak`, `Typescript`, `PdfJS`). If `Havlak`/`EarleyBoyer`/`Splay` minor-GC still exceeds 3% of runtime, add a compact 2–4 MB bump-pointer copying nursery where dead young objects cost zero to collect.
+- **Wave 4A.2 (Lane A — `lexjs/js_cage.lxl`, `lexjs/js_gc_x64.lxl`):** **Concurrent Major GC Marking & Sweeping + Fast Copying Semi-Space Nursery (Scavenger)** — run Major mark/sweep on a background helper thread with SATB write-barrier buffer & fast safepoint remark, AND add a compact 2–4 MB bump-pointer copying nursery so dead short-lived objects cost **zero** to collect (`Splay`, `SplayLatency`, `Havlak`, `EarleyBoyer`, `Typescript`, `PdfJS`, `Speedometer`).
+- **Wave 4B.2 (Lane B — `lexweb/dom/arena_dom.lxl`, `lexweb/js/web_api.lxl`, `lexjs/l2_x64.lxl` [after 4A.1]):** **Direct `TAG_DOM_NODE` Zero-Wrapper JIT Fast Paths + Stage-4 Numeric Codegen Polish** — expose flat `DomArena` parent/firstChild/nextSibling/nodeType tables at a fixed pointer so LexJS JIT reads hot DOM links in ~5 instructions with zero wrapper or bridge call (beating V8↔Blink), plus `x86-64-v3` **FMA (`vfmadd213sd`)**, loop unrolling/peeling + range-analysis BCE, and register-passed unboxed self-recursion ABI (`Box2D`, `Mandreel`, `zlib`, `Permute`, `Queens`, `NBody`, `CD`).
 
 ---
 
@@ -223,7 +228,7 @@ flowchart LR
 | **Stage 1** (Runtime/PICs/Arena + LexWeb 2×) | `~89,500` | `0` | `~57,000` (75%) | `~8.7 ms` (75%) | `~15.5` / `~64 ms` (57%) |
 | **Stage 2** (BigInt + ES2025 + `Intl` + RegExp) | `~94,300` | `~3,200` | `~57,000` (75%) | `~8.7 ms` (75%) | `~15.5` / `~64 ms` (57%) |
 | **Stage 3** (CFG-SSA L2 Cutover + LexWeb 3×) | **`~85,000`** *(−10K!)* | `~3,200` | `~65,000` (86%) | `~7.5 ms` (87%) | `~22.5` / `~44.5 ms` (83%) |
-| **Stage 4** (VM/Realm Cache + Concurrent L2/GC) | **`~87,200`** ✓ | `~3,200` | **`≥ 68,500` (90%+)** ✓ | **`≤ 7.20 ms` (91%+)** ✓ | **`≥ 24.5` / `≤ 40.8 ms` (90%+)** ✓ |
+| **Stage 4** (VM/Realm Cache + Concurrent L2/GC + Copying Nursery + Direct DOM JIT + FMA/Unroll) | **`~89,500`** ✓ | `~3,200` | **`≥ 76,000` (100%+)** ✓ | **`≤ 6.50 ms` (100%+)** ✓ | **`≥ 27.5` / `≤ 36.4 ms` (100%+)** ✓ |
 
 ---
 
