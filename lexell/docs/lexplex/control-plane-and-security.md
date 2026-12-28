@@ -4,12 +4,12 @@
 
 A standard Kubernetes control plane (`kube-apiserver`, `etcd`, `kube-controller-manager`, `kube-scheduler`, `kubelet`) consumes **1.2–1.5 GiB of RAM** and writes continuous lease/heartbeat WAL churn to SSDs even when nothing in your cluster has changed. Lighter alternatives like K3s or Nomad still burn `300–500 MiB` and take seconds to elect a new leader on failure.
 
-LexPlex embeds its entire Raft consensus engine, gossip scheduler, DNS server, `LexCAS` distributor, and post-quantum signed HTTP control API inside **7 modular Lexell files running in `652 KiB` max RSS** — with **`0` idle disk writes** and **`7–8 ms` leader elections**.
+LexPlex embeds its entire Raft consensus engine, gossip scheduler, DNS server, `LexCAS` distributor, LexWatch PQC proxy, and post-quantum signed HTTP control API inside **12 modular Lexell runtime files compiling to a `2.4 MB` binary (`16.5 MiB` live KVM max RSS)** — with **`0` idle disk writes** and **`4–8 ms` leader elections**.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../charts/lexkernel-plex-raft-compare-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="../charts/lexkernel-plex-raft-compare-light.svg">
-  <img alt="Contrasting Kubernetes + etcd (~1.2-1.5 GiB RAM, 1,000-3,000 ms elections) and K3s/Nomad (~300-500 MiB) against LexPlex's embedded Raft control plane (652 KiB RAM, 7-8 ms election, 0 idle disk writes)" src="../charts/lexkernel-plex-raft-compare-light.svg">
+  <img alt="Contrasting Kubernetes + etcd (~1.2-1.5 GiB RAM, 1,000-3,000 ms elections) and K3s/Nomad (~300-500 MiB) against LexPlex's embedded Raft control plane (16.5 MiB live KVM RSS, 4-8 ms election, 0 idle disk writes)" src="../charts/lexkernel-plex-raft-compare-light.svg">
 </picture>
 
 ---
@@ -63,8 +63,8 @@ LexPlex enforces post-quantum security **by default with zero legacy opt-in**:
 
 ## 5. Verified Live Telemetry (Gates 47, 56, 57 & 61)
 
-- **`1,000`-run `SimNet` + `Fs.Sim` fuzz verification (Gate 47):** Randomized leader kills, asymmetric network partitions, packet drops, and torn-sector disk crashes produced **`0` split-brain commits** and **`0` B+tree CRC errors** across `1,798` CoW snapshot transfers; 3-VM live KVM election completed in **`7–8 ms`** at **`652 KiB` max RSS**.
-- **Dynamic 4-VM online scaling (Gate 56):** Modular 7-file `lexplex` (`0` borrow warnings, `652 KiB` RSS) dynamically joined Learner Node 3 online and evicted Voter Node 2 with automatic Learner→Voter promotion in **`73–95 ms`** (`0` lost commits).
+- **`1,000`-run `SimNet` + `Fs.Sim` fuzz verification (Gate 47):** Randomized leader kills, asymmetric network partitions, packet drops, and torn-sector disk crashes produced **`0` split-brain commits** and **`0` B+tree CRC errors** across `1,798` CoW snapshot transfers; 3-VM live KVM election completed in **`4–8 ms`** at **`16.5 MiB` (`16,860 KiB`) live page-table max RSS** (incl. binary, `libc`, `libzstd`, PQC, and control-plane sealing).
+- **Dynamic 4-VM online scaling (Gate 56):** Modular `lexplex` (`0` borrow warnings, `16.5 MiB` live KVM RSS) dynamically joined Learner Node 3 online and evicted Voter Node 2 with automatic Learner→Voter promotion in **`73–95 ms`** (`0` lost commits).
 - **Mandatory Hybrid PQC, CNSA 2.0 & Ring-0 fencing audit (Gates 57 & 61):** Verified 20/20 official NIST ACVP FIPS 204 `ML-DSA-65`/`87` KATs (`LXL_CHECK=1`, `0` leaks), live 3-VM encrypted Raft (`0` plaintext frames), `84 B` `HMAC-SHA-384` gossip dropping forged packets, `POST /auth/session`, tampering either `Ed25519` or `ML-DSA-87` rejected (`403` + `AUTH_REJECT`), `0x01` legacy rejected in both profiles, `cnsa2-strict` enforcing `ML-DSA-87` + `ML-KEM-1024` + `SHA-384` `LexCAS`, and Ring-0 `-EACCES` fencing on `9440..9442` & `30000..39999`.
 
 ```bash

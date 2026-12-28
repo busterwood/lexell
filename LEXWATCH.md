@@ -6,7 +6,7 @@ Conventional Linux and Kubernetes observability stacks (Datadog, Sentry, Splunk,
 
 Because Lexell controls the syscall boundary ([LexKernel](LEXKERNEL.md)), the identity-aware network fabric (`LexNet`), the process supervisor ([LexPlex](LEXPLEX.md)), and the UI compositor ([LexView](LEXVIEW.md)), **LexWatch** captures APM golden signals, queue-correlated delay attribution, deduplicated crash flight recorders, Bloom-indexed compressed logs, continuous CPU profiles, and dead-man's-switch alerts natively—with **zero hot-path locks, zero Ring-0 allocations, strict `BatchBg` isolation, and zero mandatory guest modification**.
 
-[Architecture](#architecture) · [Multi-Resolution History & Baselines](#multi-resolution-history-baselines--gpu-charts) · [Multi-Organisation & Multi-Team Separation](#multi-organisation--multi-team-separation) · [Live Screenshots](#live-screenshots-lexview-webgl2) · [Seven Systems Hardening Decisions](#seven-systems-hardening-decisions) · [What It Replaces](#what-lexwatch-replaces) · [Run the Live Demo](#run-the-live-demo--reproduce-screenshots) · [Verification Suite](#deterministic-verification-suite)
+[Architecture](#architecture) · [Footprint & Binary Size](#footprint--binary-size) · [Multi-Resolution History & Baselines](#multi-resolution-history-baselines--gpu-charts) · [Multi-Organisation & Multi-Team Separation](#multi-organisation--multi-team-separation) · [Live Screenshots](#live-screenshots-lexview-webgl2) · [Seven Systems Hardening Decisions](#seven-systems-hardening-decisions) · [What It Replaces](#what-lexwatch-replaces) · [Run the Live Demo](#run-the-live-demo--reproduce-screenshots) · [Verification Suite](#deterministic-verification-suite)
 
 ---
 
@@ -54,6 +54,17 @@ flowchart LR
 
 - **Ring-0 producers** (`kernel/telemetry.lxl`, `kernel/netwatch.lxl`, `kernel/cold.lxl`) never allocate heap memory, never acquire blocking locks (`0` `LOCK` or memory-operand `XCHG` instructions verified on every test run via `objdump`), never format strings, never parse DWARF, and never stall on a full ring.
 - **User-space `BatchBg` collector daemon** (`user/lexwatch.lxl`) drops immediately to `QOS_BATCH_BG = 3` via `SYS_LEXELL_SET_ENCLAVE`, runs a lock-free single-owner actor loop over `MultiTenantWatchHub` backed by encrypted `/mnt/var/lexwatch/<org>/<team>/` vaults (`.lwchunk` v2 logs with per-tenant keyed trigram Bloom seeds + full header/Bloom AAD, and atomic `.lwts` multi-resolution TSDB reloaded automatically across restarts), authenticates every `/internal/*`, `/watch/*`, and federated peer request with HMAC-SHA256 (`X-LexWatch-Auth` via `0600` `--auth-secret-file`), routes `AF_UNIX` OTLP strictly by kernel `SO_PEERCRED` UID, exposes `/healthz` and `/metrics`, checkpoints gracefully on `SIGTERM`/`SIGINT`, drains `LifecycleControlRing` with strict priority ahead of `TelemetrySampleRing`, emits domain-separated AES-256-GCM dead-man's-switch heartbeats off-actor, and is auto-supervised and PQC-proxied by `LexPlex` (`lexplex.lxl`, `lexplex_runtime.lxl`, `lexplex_services.lxl`, `lexplex_api.lxl`) with continuous supervisor pipe streaming, live Enclave QoS/share sync, and `.eh_frame` registration on service spawn.
+
+---
+
+## Footprint & Binary Size
+
+| Component | LexWatch Addition | Measured Footprint |
+|---|---|---|
+| **Ring-0 Kernel (`kernel.elf`)** | `+2,320` net LOC (`telemetry.lxl`, `netwatch.lxl`, hooks in `proc`/`cold`/`syscall`) · **`+40.9 KiB`** `.text` · **`+96 B`** in `CoreLocal` (`CoreTelemetry` 72 B + `CoreNetWatch` 24 B; `NetWatchSlab` 31,872 B out-of-band) | `CoreLocal` stays under 20 KiB (`20,296 B <= 20,480 B`); `0` `LOCK`, `0` mem-`xchg`, `0` hot-path allocations |
+| **LexPlex Integration (`lexplex`)** | `+1,155` net LOC · **`+33.6 KiB`** `.text` (`lexwatch` supervision, `/watch/*` PQC proxy, tenant/share sync) | Zero extra sidecars per container |
+| **Standalone Collector (`lexwatch`)** | `9` Lexell modules (`9,429` code LOC / `10,528` total lines) | **`729 KB`** (`-Os --strip`, `745,600 B`) / **`863 KB`** (`-O`, `883,208 B`); idle host **`VmRSS` `2.1 MB`** (`384 KB` anon heap) |
+| **WebGL2 UI (`lexview.wasm`)** | Native GPU ```` ```chart ```` & ```` ```sparkstrip ```` rendering | **`217.1 KiB`** raw / **`82.3 KiB`** gzip (`0` JS charting libraries) |
 
 ---
 

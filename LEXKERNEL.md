@@ -116,7 +116,7 @@ Head-to-head on identical KVM hardware against Linux 7.3.6, **all 8 of 8 unmodif
   <img alt="Head-to-head KVM benchmark chart showing all 8 unmodified Linux runtimes running faster on LexKernel than Linux 7.3.6: .NET 10 1.75x, OpenJDK 21 1.43x, Go 1.27 1.12x, Node.js 26 1.07x, Python 3.14 1.05x, PostgreSQL 18.7 1.03x, Ruby 3.4 YJIT 1.03x, and Rust tokio 1.00x" src="lexell/docs/charts/lexkernel-runtimes-8of8-light.svg">
 </picture>
 
-→ *Technical deep dives:* **[Linux Binary Compatibility (217 Syscalls) & Full Benchmarks vs. Linux 7.3.6](lexell/docs/lexkernel/linux-compatibility.md)** · **[Full Syscall Compatibility Map](lexell/docs/lexkernel/syscall-compatibility.md)**
+→ *Technical deep dives:* **[Linux Binary Compatibility (211 Syscalls) & Full Benchmarks vs. Linux 7.3.6](lexell/docs/lexkernel/linux-compatibility.md)** · **[Full Syscall Compatibility Map](lexell/docs/lexkernel/syscall-compatibility.md)**
 
 ---
 
@@ -149,7 +149,7 @@ Head-to-head on identical KVM hardware against Linux 7.3.6, **all 8 of 8 unmodif
 
 ## Running more than one server? Meet LexPlex
 
-When you scale from a single machine to a rack of **3 to 16 servers**, **[LexPlex](LEXPLEX.md)** builds directly on LexKernel to replace Kubernetes, Docker, `etcd`, CoreDNS, and Envoy in a single **`652 KB` daemon** — adding **2–4 ms automatic server failover**, **zero-reboot post-quantum signed canary OS rollouts**, **4 ms deduplicated Linux container deployments**, **mandatory post-quantum cryptography**, and **built-in `*.lex` DNS with cross-server priority routing**.
+When you scale from a single machine to a rack of **3 to 16 servers**, **[LexPlex](LEXPLEX.md)** builds directly on LexKernel to replace Kubernetes, Docker, `etcd`, CoreDNS, and Envoy in a single **`2.4 MB` binary (`16.5 MiB` live KVM RSS)** — adding **2–4 ms automatic server failover**, **zero-reboot post-quantum signed canary OS rollouts**, **4 ms deduplicated Linux container deployments**, **mandatory post-quantum cryptography**, and **built-in `*.lex` DNS with cross-server priority routing**.
 
 → **[Explore LexPlex (Top-Level Cluster Overview)](LEXPLEX.md)**
 
@@ -161,7 +161,7 @@ When you scale from a single machine to a rack of **3 to 16 servers**, **[LexPle
 |---|---|---|
 | **OS kernel security updates** | Drain traffic & reboot (or fragile livepatch) | **~1 ms post-quantum signed live update** (`0` dropped requests, `0` reboot) |
 | **OS or driver bug blast radius** | Whole server panics & drops all users | **1 task stopped**; user-space drivers & `ext4` restart in milliseconds |
-| **Driver & filesystem architecture** | 30M+ lines of privileged kernel code | **Pluggable user-space drivers** above a **compact ~64K-line core** (~0.2% of Linux) |
+| **Driver & filesystem architecture** | 30M+ lines of privileged kernel code | **Pluggable user-space drivers** above a **compact ~75K-line core** (~0.25% of Linux) |
 | **Service health & recovery** | External tools; crashed kernel drivers need reboot | **Self-healing user-space watchdog & guardian** recover stalled services in ms |
 | **Tail latency under background load** | Requires careful tuning to avoid queue stalls | **Bounded P99 under saturation** via priority scheduling, borrowable OS core & 25% reserved SSD slots |
 | **Multi-core internal locks** | Thousands of contended spinlocks & mutexes | **Zero locks** (hardware-aware scaling up to `255` cores, verified every build) |
@@ -219,7 +219,7 @@ python3 lexell/kernel-poc/tests/test_lexdesk_lexinit.py
 3. **[End-to-End WLM EEVDF Scheduling, Elastic Service Core, Topology & Reserved SSD Headroom](lexell/docs/lexkernel/sla-scheduling.md)**
 4. **[Zero-Lock 255-Core NUMA Scaling, Zero-Copy Sharing & `LexRing` I/O](lexell/docs/lexkernel/zero-lock-io.md)**
 5. **[Hardware-Fenced User-Space Drivers (`LexVFIO`), Generic Resource Manager & Crash-Safe `ext4`](lexell/docs/lexkernel/userspace-drivers-and-storage.md)**
-6. **[Linux Binary Compatibility (217 Syscalls) & Runtime Benchmarks](lexell/docs/lexkernel/linux-compatibility.md)** · **[Syscall Compatibility Map](lexell/docs/lexkernel/syscall-compatibility.md)**
+6. **[Linux Binary Compatibility (211 Syscalls) & Runtime Benchmarks](lexell/docs/lexkernel/linux-compatibility.md)** · **[Syscall Compatibility Map](lexell/docs/lexkernel/syscall-compatibility.md)**
 7. **[Tickless Idle, Sub-Millisecond Cloud Boot, Modular Server Profile & Built-In `LexVM`](lexell/docs/lexkernel/power-cloud-and-vm.md)**
 8. **[Full Verification & Live KVM Gate Matrix](lexell/docs/lexkernel/verification-and-gates.md)** · **[LexPlex Multi-Server Platform](LEXPLEX.md)** · **[Developer Experience, `lexctl` & Multi-Team Enclaves](lexell/docs/lexplex/developer-experience-and-teams.md)**
 9. **[LexDesk & LexOS: Native Desktop on LexellKernel](LEXDESK.md)** — bootable UEFI/GPT image, pure-Lexell `lexinit` supervisor, `lexpkg`/LexCAS, user-space input & multi-head display ([technical reference](lexell/kernel-poc/docs/LEXDESK.md)).
