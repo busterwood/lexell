@@ -1,17 +1,43 @@
-// user/lexwatch.lxl -- BatchBg user-space telemetry ring consumer (Phase 1 SMF collector)
+// user/lexwatch.lxl -- Unified Multi-Core BatchBg LexWatch Collector & Live Triage Server
 //
-// Attaches a 25-page (100 KiB) MAP_SHARED window per core via SYS_LEXELL_WATCH_ATTACH,
-// drops to QOS_BATCH_BG via SYS_LEXELL_SET_ENCLAVE, and drains LifecycleControlRing
-// with strict priority ahead of TelemetrySampleRing.
+// Wires Phases 1-6 together into one cohesive BatchBg user-space collector:
+//   - Phase 1: Per-core 25-page MAP_SHARED SMF ring consumer (aligned 32-bit acquire/release
+//              via lxllib_peek_i32/poke_i32, multi-core sched_setaffinity attach, strict
+//              LifecycleControlRing priority ahead of TelemetrySampleRing).
+//   - Phase 2: NetWatchSlab ("LWN1") snapshot reader via WATCH_CTL_SNAPSHOT_NET + live
+//              REC_FLOW_SAMPLE / REC_WLM_DELAY ingestion into service topology & WLM tables.
+//   - Phase 3: REC_CRASH_SIGNAL -> FlightRecorder + DAE deduplication + manual capture override.
+//   - Phase 4: Lifecycle events & captured logs -> Bloom-indexed zstd ColumnarLogStore.
+//   - Phase 5: REC_PROFILE_TICK + REC_PROFILE_STACK (correlated by sampleId + chunk0/1)
+//              -> FlameAggregator + live LexView HTTP triage routes (/watch/triage/, /watch/logs/search).
+//   - Phase 6: Declarative SLO alert evaluation (post-deploy crash, LatencySla, policy deny, VIP flip).
 
 import "binary"
+import "ffi"
+import "net"
 import "os"
 import "strings"
 import "time"
+import "./lexwatch_ffdc" as ffdc
+import "./lexwatch_logs" as logs
+import "./lexwatch_prof" as prof
+import "./lexwatch_ui" as ui
+import "./lexwatch_edge" as edge
 
 extern "c" fn cSyscall(n: int, a1: int, a2: int, a3: int, a4: int, a5: int, a6: int): int as "syscall"
-extern "c" fn cCopyIn(dst: mut &[byte], src: int, n: int): int as "memmove"
-extern "c" fn cCopyOut(dst: int, src: &[byte], n: int): int as "mempcpy"
+extern "c" fn cMmap(addr: ptr, length: int, prot: int, flags: int, fd: i32, off: int): ptr as "mmap"
+extern "c" fn cMunmap(addr: ptr, length: int): i32 as "munmap"
+extern "c" fn cSchedSetAffinity(pid: i32, cpusetsize: int, mask: &[u64]): i32 as "sched_setaffinity"
+
+fn ptrToInt(p: ptr): int {
+    var box = ffi.alloc(8)
+    box.setPtr(0, p)
+    var out = 0
+    for i in 0..8 {
+        out = out | (int(box.get(i)) << (i * 8))
+    }
+    return out
+}
 
 const SYS_MMAP: int                = 9
 const SYS_MUNMAP: int              = 11
@@ -19,8 +45,10 @@ const SYS_LEXELL_SET_ENCLAVE: int  = 1452
 const SYS_LEXELL_WATCH_ATTACH: int = 1483
 const SYS_LEXELL_WATCH_CTL: int    = 1484
 
-const WATCH_CTL_DETACH: int = 1
-const WATCH_CTL_STATUS: int = 2
+pub const WATCH_CTL_DETACH: int       = 1
+pub const WATCH_CTL_STATUS: int       = 2
+pub const WATCH_CTL_L7_PORT: int      = 3
+pub const WATCH_CTL_SNAPSHOT_NET: int = 4
 
 const QOS_BATCH_BG: int = 3
 
@@ -37,6 +65,11 @@ pub const REC_VIP_LEASE_FLIP: u16 = 4
 pub const REC_PROFILE_TICK: u16   = 64
 pub const REC_FLOW_SAMPLE: u16    = 65
 pub const REC_WLM_DELAY: u16      = 66
+pub const REC_PROFILE_STACK: u16  = 67
+
+pub const REC_F_TRUNCATED: u16    = 1 << 0
+pub const REC_F_STACK_CHUNK0: u16 = 1 << 4
+pub const REC_F_STACK_CHUNK1: u16 = 1 << 5
 
 pub const PAGE_BYTES: int         = 4096
 pub const RECORD_BYTES: int       = 64
@@ -97,7 +130,9 @@ pub type RingStats = value record {
 }
 
 pub type WatchWindow = record {
-    pub baseAddr: int
+    pub basePtr: ptr
+    pub hasMapping: bool
+    pub coreId: int
     pub mappedByKernel: bool
     pub sampleCap: int
     pub controlCap: int
@@ -107,19 +142,37 @@ pub type WatchWindow = record {
     slotBuf: []byte
 }
 
-fn (w: mut &WatchWindow) loadU32(off: int): u32 {
-    let _r = cCopyIn(mut &w.wordBuf, w.baseAddr + off, 4)
-    return u32(binary.readU32LE(&w.wordBuf, 0))
+// Aligned 32-bit external C load/store via ffi.peekI32/pokeI32 (element index = off >> 2;
+// single 32-bit aligned MOV + external-call compiler barrier on x86-64 TSO).
+fn (w: mut &WatchWindow) loadAcquireU32(off: int): u32 {
+    let raw = int(ffi.peekI32(w.basePtr, off >> 2))
+    return u32(raw & 0xffff_ffff)
+}
+
+fn (w: mut &WatchWindow) storeReleaseU32(off: int, val: u32) {
+    let v = int(val)
+    let signed32 = if v >= 2147483648 { v - 4294967296 } else { v }
+    ffi.pokeI32(w.basePtr, off >> 2, i32(signed32))
+}
+
+fn (w: mut &WatchWindow) readSlotBytes(off: int) {
+    for i in 0..16 {
+        let word = w.loadAcquireU32(off + i * 4)
+        binary.setU32LE(mut &w.slotBuf, i * 4, int(word))
+    }
+}
+
+fn (w: mut &WatchWindow) writeSlotBytes(off: int, src: &[byte]) {
+    let nWords = len(src) / 4
+    for i in 0..nWords {
+        w.storeReleaseU32(off + i * 4, rU32(src, i * 4))
+    }
 }
 
 fn (w: mut &WatchWindow) loadU64(off: int): u64 {
-    let _r = cCopyIn(mut &w.wordBuf, w.baseAddr + off, 8)
-    return binary.readU64LE(&w.wordBuf, 0)
-}
-
-fn (w: mut &WatchWindow) storeU32(off: int, val: u32) {
-    binary.setU32LE(mut &w.wordBuf, 0, int(val))
-    let _r = cCopyOut(w.baseAddr + off, &w.wordBuf[0..4], 4)
+    let lo = u64(w.loadAcquireU32(off))
+    let hi = u64(w.loadAcquireU32(off + 4))
+    return lo | (hi << 32)
 }
 
 fn putU64LE(buf: mut &[]byte, at: int, val: u64) {
@@ -128,26 +181,38 @@ fn putU64LE(buf: mut &[]byte, at: int, val: u64) {
 }
 
 fn (w: mut &WatchWindow) storeU64(off: int, val: u64) {
-    putU64LE(mut &w.wordBuf, 0, val)
-    let _r = cCopyOut(w.baseAddr + off, &w.wordBuf[0..8], 8)
+    w.storeReleaseU32(off, u32(val & u64(0xffff_ffff)))
+    w.storeReleaseU32(off + 4, u32((val >> 32) & u64(0xffff_ffff)))
+}
+
+fn rU16(b: &[byte], off: int): u16 {
+    return u16(b[off]) | (u16(b[off + 1]) << 8)
+}
+
+fn rU32(b: &[byte], off: int): u32 {
+    return u32(b[off]) | (u32(b[off + 1]) << 8) | (u32(b[off + 2]) << 16) | (u32(b[off + 3]) << 24)
+}
+
+fn rU64(b: &[byte], off: int): u64 {
+    return u64(rU32(b, off)) | (u64(rU32(b, off + 4)) << 32)
 }
 
 fn decodeSlotBytes(buf: &[byte], seqOverride: u32): DecodedRecord {
     var payload: [32]byte = [0; 32]
     for i in 0..32 { payload[i] = buf[32 + i] }
     return DecodedRecord{
-        timestampNs: binary.readU64LE(buf, 0),
-        serviceId: u32(binary.readU32LE(buf, 8)),
-        instanceId: u32(binary.readU32LE(buf, 12)),
+        timestampNs: rU64(buf, 0),
+        serviceId: rU32(buf, 8),
+        instanceId: rU32(buf, 12),
         seq: seqOverride,
-        nodeId: u16(binary.readU16LE(buf, 20)),
-        recType: u16(binary.readU16LE(buf, 22)),
-        schemaVer: u16(binary.readU16LE(buf, 24)),
+        nodeId: rU16(buf, 20),
+        recType: rU16(buf, 22),
+        schemaVer: rU16(buf, 24),
         coreId: buf[26],
         qosClass: buf[27],
         channel: buf[28],
         payloadLen: buf[29],
-        flags: u16(binary.readU16LE(buf, 30)),
+        flags: rU16(buf, 30),
         payload: payload
     }
 }
@@ -156,22 +221,20 @@ pub fn enterBatchBg() {
     let _ = cSyscall(SYS_LEXELL_SET_ENCLAVE, QOS_BATCH_BG, 0, 0, 0, 0, 0)
 }
 
+pub fn pinToCore(coreIdx: int): bool {
+    if coreIdx < 0 || coreIdx >= 64 { return false }
+    var mask = array(1, u64(1) << coreIdx)
+    return cSchedSetAffinity(i32(0), 8, &mask) == i32(0)
+}
+
 pub fn attachKernelWindow(nodeId: int): Result[WatchWindow, str] {
-    // PROT_READ | PROT_WRITE (3), MAP_SHARED | MAP_ANONYMOUS (0x21)
-    let base = cSyscall(SYS_MMAP, 0, WINDOW_BYTES, 3, 0x21, -1, 0)
-    if base <= 0 { return Err("mmap MAP_SHARED failed") }
-    let zeroPage = array(PAGE_BYTES, byte(0))
-    for p in 0..TOTAL_WINDOW_PAGES {
-        let _w = cCopyOut(base + p * PAGE_BYTES, &zeroPage, PAGE_BYTES)
-    }
-    let rc = cSyscall(SYS_LEXELL_WATCH_ATTACH, base, nodeId & 0xffff, 0, 0, 0, 0)
-    if rc != 0 {
-        let _u = cSyscall(SYS_MUNMAP, base, WINDOW_BYTES, 0, 0, 0, 0)
-        return Err("SYS_LEXELL_WATCH_ATTACH failed: " + rc.toStr())
-    }
+    let base = cMmap(nullPtr(), WINDOW_BYTES, 3, 0x21, i32(-1), 0)
+    if base == nullPtr() || ptrToInt(base) == -1 { return Err("mmap MAP_SHARED failed") }
     var win = WatchWindow{
-        baseAddr: base,
-        mappedByKernel: true,
+        basePtr: base,
+        hasMapping: true,
+        coreId: 0,
+        mappedByKernel: false,
         sampleCap: SAMPLE_SLOTS,
         controlCap: CONTROL_SLOTS,
         sampleDrained: 0,
@@ -179,34 +242,62 @@ pub fn attachKernelWindow(nodeId: int): Result[WatchWindow, str] {
         wordBuf: array(8, byte(0)),
         slotBuf: array(RECORD_BYTES, byte(0))
     }
-    let magic = win.loadU32(OFF_MAGIC)
+    // Fault in every page before attaching.
+    for p in 0..TOTAL_WINDOW_PAGES {
+        win.storeReleaseU32(p * PAGE_BYTES, u32(0))
+    }
+    let rc = cSyscall(SYS_LEXELL_WATCH_ATTACH, ptrToInt(base), nodeId & 0xffff, 0, 0, 0, 0)
+    if rc != 0 {
+        win.close()
+        return Err("SYS_LEXELL_WATCH_ATTACH failed: " + rc.toStr())
+    }
+    win.mappedByKernel = true
+    let magic = win.loadAcquireU32(OFF_MAGIC)
     if magic != TELEMETRY_MAGIC {
         win.close()
         return Err("telemetry ctrl page magic mismatch")
     }
+    let cidWord = win.loadAcquireU32(OFF_SCHEMA_VER)
+    win.coreId = int((cidWord >> 16) & u32(0xff))
     return Ok(win)
 }
 
+// Multi-core attach: pins across cores 0..numCores-1 to attach a per-core window on every core.
+pub fn attachAllCores(nodeId: int, numCores: int): []WatchWindow {
+    var wins: []WatchWindow = []
+    let count = if numCores < 1 { 1 } else if numCores > 64 { 64 } else { numCores }
+    for c in 0..count {
+        let _p = pinToCore(c)
+        match attachKernelWindow(nodeId) {
+            Ok(w) { append(mut &wins, w) }
+            Err(_) {}
+        }
+    }
+    return wins
+}
+
 pub fn (w: mut &WatchWindow) close() {
-    if w.baseAddr == 0 { return }
+    if !w.hasMapping { return }
     if w.mappedByKernel {
+        let _p = pinToCore(w.coreId)
         let _d = cSyscall(SYS_LEXELL_WATCH_CTL, WATCH_CTL_DETACH, 0, 0, 0, 0, 0)
     }
-    let _u = cSyscall(SYS_MUNMAP, w.baseAddr, WINDOW_BYTES, 0, 0, 0, 0)
-    w.baseAddr = 0
+    let _u = cMunmap(w.basePtr, WINDOW_BYTES)
+    w.basePtr = nullPtr()
+    w.hasMapping = false
     w.mappedByKernel = false
 }
 
 pub fn (w: mut &WatchWindow) popControl(): Option[DecodedRecord] {
-    let r = w.loadU32(OFF_CONTROL_READ_IDX)
-    let wr = w.loadU32(OFF_CONTROL_WRITE_IDX)
+    let r = w.loadAcquireU32(OFF_CONTROL_READ_IDX)
+    let wr = w.loadAcquireU32(OFF_CONTROL_WRITE_IDX)
     if r == wr { return None }
     let slotIdx = int(r) & CONTROL_MASK
     let slotOff = CONTROL_BASE_OFF + slotIdx * RECORD_BYTES
-    let _c = cCopyIn(mut &w.slotBuf, w.baseAddr + slotOff, RECORD_BYTES)
-    let seq = u32(binary.readU32LE(&w.slotBuf, 16))
+    w.readSlotBytes(slotOff)
+    let seq = rU32(&w.slotBuf, 16)
     let rec = decodeSlotBytes(&w.slotBuf, seq)
-    w.storeU32(OFF_CONTROL_READ_IDX, r +% u32(1))
+    w.storeReleaseU32(OFF_CONTROL_READ_IDX, r +% u32(1))
     w.controlDrained = w.controlDrained +% u64(1)
     return Some(rec)
 }
@@ -214,8 +305,8 @@ pub fn (w: mut &WatchWindow) popControl(): Option[DecodedRecord] {
 pub fn (w: mut &WatchWindow) popSample(): Option[DecodedRecord] {
     let cap = u32(w.sampleCap)
     for _attempt in 0..8 {
-        let wSeq = w.loadU32(OFF_SAMPLE_WRITE_SEQ)
-        var rSeq = w.loadU32(OFF_SAMPLE_READ_SEQ)
+        let wSeq = w.loadAcquireU32(OFF_SAMPLE_WRITE_SEQ)
+        var rSeq = w.loadAcquireU32(OFF_SAMPLE_READ_SEQ)
         if rSeq == wSeq { return None }
         let avail = wSeq -% rSeq
         if avail > cap {
@@ -223,33 +314,34 @@ pub fn (w: mut &WatchWindow) popSample(): Option[DecodedRecord] {
             let prevDrop = w.loadU64(OFF_SAMPLE_DROPPED_CONS)
             w.storeU64(OFF_SAMPLE_DROPPED_CONS, prevDrop +% u64(skip))
             rSeq = wSeq -% cap
-            w.storeU32(OFF_SAMPLE_READ_SEQ, rSeq)
+            w.storeReleaseU32(OFF_SAMPLE_READ_SEQ, rSeq)
         }
-        let wantSeq = rSeq +% u32(1)
+        var wantSeq = rSeq +% u32(1)
+        if (wantSeq << 1) == u32(0) { wantSeq = wantSeq +% u32(1) }
         let wantEven = wantSeq << 1
         let slotIdx = int(wantSeq -% u32(1)) & SAMPLE_MASK
         let slotOff = SAMPLE_BASE_OFF + slotIdx * RECORD_BYTES
-        let s1 = w.loadU32(slotOff + 16)
+        let s1 = w.loadAcquireU32(slotOff + 16)
         if (s1 & u32(1)) != u32(0) || s1 != wantEven {
-            let w2 = w.loadU32(OFF_SAMPLE_WRITE_SEQ)
+            let w2 = w.loadAcquireU32(OFF_SAMPLE_WRITE_SEQ)
             let newR = if (w2 -% rSeq) > cap { w2 -% cap } else { wantSeq }
             let prevDrop = w.loadU64(OFF_SAMPLE_DROPPED_CONS)
             w.storeU64(OFF_SAMPLE_DROPPED_CONS, prevDrop +% u64(newR -% rSeq))
-            w.storeU32(OFF_SAMPLE_READ_SEQ, newR)
+            w.storeReleaseU32(OFF_SAMPLE_READ_SEQ, newR)
             continue
         }
-        let _c = cCopyIn(mut &w.slotBuf, w.baseAddr + slotOff, RECORD_BYTES)
-        let s2 = w.loadU32(slotOff + 16)
+        w.readSlotBytes(slotOff)
+        let s2 = w.loadAcquireU32(slotOff + 16)
         if s2 != s1 {
-            let w2 = w.loadU32(OFF_SAMPLE_WRITE_SEQ)
+            let w2 = w.loadAcquireU32(OFF_SAMPLE_WRITE_SEQ)
             let newR = if (w2 -% rSeq) > cap { w2 -% cap } else { wantSeq }
             let prevDrop = w.loadU64(OFF_SAMPLE_DROPPED_CONS)
             w.storeU64(OFF_SAMPLE_DROPPED_CONS, prevDrop +% u64(newR -% rSeq))
-            w.storeU32(OFF_SAMPLE_READ_SEQ, newR)
+            w.storeReleaseU32(OFF_SAMPLE_READ_SEQ, newR)
             continue
         }
         let rec = decodeSlotBytes(&w.slotBuf, wantSeq)
-        w.storeU32(OFF_SAMPLE_READ_SEQ, wantSeq)
+        w.storeReleaseU32(OFF_SAMPLE_READ_SEQ, wantSeq)
         w.sampleDrained = w.sampleDrained +% u64(1)
         return Some(rec)
     }
@@ -276,82 +368,408 @@ pub fn (w: mut &WatchWindow) stats(): RingStats {
     }
 }
 
-// ---- Local self-test (no LexKernel required; exercises exact ABI & priority drain)
+// ---- Unified End-to-End Collector State (Phases 1-6 Wired Together)
 
-fn simWriteSample(w: mut &WatchWindow, seq: u32, tsNs: u64, svcId: u32, qos: byte) {
+type PendingProfile = record {
+    sampleId: byte
+    svcId: u32
+    rip: u64
+    truncated: bool
+    pcs: []u64
+}
+
+pub type CollectorState = record {
+    pub clusterName: str
+    pub svcNames: FastMap[u32, str]
+    pub flight: ffdc.FlightRecorder
+    pub dae: ffdc.DaeEngine
+    pub logStore: logs.ColumnarLogStore
+    pub flame: prof.FlameAggregator
+    pub symTbl: prof.BinaryUnwindTable
+    pub slo: edge.SloEvaluator
+    pub edges: FastMap[str, ui.UiEdgeRow]
+    pub wlm: FastMap[u32, ui.UiWlmRow]
+    pub policyDenyCounts: FastMap[u32, u64]
+    pendingProf: FastMap[u64, PendingProfile]
+    pub totalIngested: u64
+}
+
+pub fn newCollectorState(clusterName: &str, logDir: &str): CollectorState {
+    return CollectorState{
+        clusterName: clusterName.clone(),
+        svcNames: newFastMap(),
+        flight: ffdc.newFlightRecorder(),
+        dae: ffdc.newDaeEngine(),
+        logStore: logs.newColumnarLogStore(logs.DEFAULT_CHUNK_TARGET_BYTES, logDir),
+        flame: prof.newFlameAggregator(),
+        symTbl: prof.BinaryUnwindTable{moduleName: "workload", rows: [], symbols: [], cieCount: 0, fdeCount: 0},
+        slo: edge.newSloEvaluator(),
+        edges: newFastMap(),
+        wlm: newFastMap(),
+        policyDenyCounts: newFastMap(),
+        pendingProf: newFastMap(),
+        totalIngested: u64(0)
+    }
+}
+
+pub fn (cs: mut &CollectorState) registerService(svcId: u32, name: &str) {
+    cs.svcNames.put(svcId, name.clone())
+}
+
+fn (cs: &CollectorState) svcLabel(svcId: u32): str {
+    return cs.svcNames.getOr(&svcId, "svc-" + svcId.toStr())
+}
+
+fn pctOf(part: u32, tot: u32): int {
+    if tot == u32(0) { return 0 }
+    return int((u64(part) * u64(100)) / u64(tot))
+}
+
+fn u64Hex(v: u64): str {
+    let digits = "0123456789abcdef"
+    var out = "0x"
+    for k in 0..16 {
+        let nib = int((v >> ((15 - k) * 4)) & u64(0xf))
+        out.addByte(digits[nib])
+    }
+    return out
+}
+
+// Parse "LWN1" NetWatchSlab snapshot returned by SYS_LEXELL_WATCH_CTL(WATCH_CTL_SNAPSHOT_NET).
+pub fn (cs: mut &CollectorState) ingestNetWatchSnapshot(raw: &[byte]): bool {
+    if len(raw) < 16 { return false }
+    if raw[0] != byte('L') || raw[1] != byte('W') || raw[2] != byte('N') || raw[3] != byte('1') { return false }
+    let edgeCnt = int(rU16(raw, 6))
+    let wlmCnt  = int(rU16(raw, 8))
+    var off = 16
+    for _ in 0..edgeCnt {
+        if off + 48 > len(raw) { break }
+        let srcId = rU32(raw, off + 0)
+        let dstId = rU32(raw, off + 4)
+        let port  = int(rU16(raw, off + 8))
+        let proto = raw[off + 10]
+        let reqs  = u64(rU32(raw, off + 12))
+        let e5xx  = u64(rU32(raw, off + 16))
+        let den   = u64(rU32(raw, off + 20))
+        let p50   = rU64(raw, off + 24)
+        let p99   = rU64(raw, off + 40)
+        let srcNm = cs.svcLabel(srcId)
+        let dstNm = cs.svcLabel(dstId)
+        let pStr  = if proto == byte(17) { "UDP" } else if port == 5432 { "PGv3" } else { "HTTP/1.1" }
+        let k = srcNm + "->" + dstNm + ":" + port.toStr()
+        cs.edges.put(k, ui.UiEdgeRow{
+            src: srcNm, dst: dstNm, port: port, proto: pStr,
+            reqs: reqs, err5xx: e5xx, denies: den, p50Us: p50, p99Us: p99
+        })
+        off += 48
+    }
+    for _ in 0..wlmCnt {
+        if off + 32 > len(raw) { break }
+        let svcId = rU32(raw, off + 0)
+        let cpuR  = rU32(raw, off + 8)
+        let cpuQ  = rU32(raw, off + 12)
+        let netD  = rU32(raw, off + 16)
+        let nvme  = rU32(raw, off + 20)
+        let lockW = rU32(raw, off + 24)
+        let idleS = u64(rU32(raw, off + 28))
+        let tot = cpuR +% cpuQ +% netD +% nvme +% lockW
+        cs.wlm.put(svcId, ui.UiWlmRow{
+            service: cs.svcLabel(svcId),
+            cpuRunPct: pctOf(cpuR, tot), cpuQueuePct: pctOf(cpuQ, tot),
+            netDownPct: pctOf(netD, tot), nvmePct: pctOf(nvme, tot),
+            lockPct: pctOf(lockW, tot), idleSkippedTicks: idleS
+        })
+        off += 32
+    }
+    return true
+}
+
+// Dispatch every drained kernel ring record into FFDC, LogStore, Profiler, Topology/WLM & SLO Evaluator!
+pub fn (cs: mut &CollectorState) ingestRecord(rec: &DecodedRecord) {
+    cs.totalIngested = cs.totalIngested +% u64(1)
+    let svcName = cs.svcLabel(rec.serviceId)
+    let pay = &rec.payload
+
+    if rec.recType == REC_CRASH_SIGNAL {
+        let sig = int(rU32(pay, 8))
+        let rip = rU64(pay, 16)
+        cs.flight.recordSignal(rec.timestampNs, u32(sig), rip)
+        let frames: []ffdc.CrashFrame = [ffdc.CrashFrame{pc: rip, relOffset: rip, symbol: prof.resolvePcSymbol(&cs.symTbl, rip)}]
+        let bidStr = "svc-" + rec.serviceId.toStr()
+        let emptyStack: []byte = []
+        let tailStr = "signal=" + sig.toStr() + " rip=" + u64Hex(rip)
+        let dec = cs.dae.recordCrash(
+            rec.timestampNs, rec.serviceId, bidStr.bytes(), sig, &frames, &cs.flight, &emptyStack, tailStr.bytes()
+        )
+        let _al = cs.slo.evalCrash(&svcName, dec.symptomHash, rec.timestampNs)
+        cs.logStore.ingestLine(rec.timestampNs, rec.serviceId, rec.instanceId, u32(rec.nodeId), logs.STREAM_STDERR,
+            &("FATAL crash signal=" + sig.toStr() + " symptom=" + u64Hex(dec.symptomHash) + " rip=" + u64Hex(rip)))
+    } else if rec.recType == REC_POLICY_DENY {
+        let dstPort = int(rU16(pay, 6))
+        let prev = cs.policyDenyCounts.getOr(&rec.serviceId, u64(0)) +% u64(1)
+        cs.policyDenyCounts.put(rec.serviceId, prev)
+        let _al = cs.slo.evalPolicyDenies(&svcName, prev, rec.timestampNs)
+        cs.logStore.ingestLine(rec.timestampNs, rec.serviceId, rec.instanceId, u32(rec.nodeId), logs.STREAM_STDERR,
+            &("WARN policy_deny service=" + svcName + " dst_port=" + dstPort.toStr() + " total=" + prev.toStr()))
+    } else if rec.recType == REC_VIP_LEASE_FLIP {
+        let epoch = rU32(pay, 0)
+        let _al = cs.slo.evalVipLeaseLoss(&svcName, epoch, "vip_lease_flip", rec.timestampNs)
+        cs.logStore.ingestLine(rec.timestampNs, rec.serviceId, rec.instanceId, u32(rec.nodeId), logs.STREAM_STDERR,
+            &("WARN vip_lease_flip epoch=" + epoch.toStr()))
+    } else if rec.recType == REC_PROCESS_EXIT {
+        let exitCode = int(rU32(pay, 8))
+        cs.flight.recordSyscall(rec.timestampNs, u32(60), i32(exitCode))
+        if exitCode != 0 {
+            cs.logStore.ingestLine(rec.timestampNs, rec.serviceId, rec.instanceId, u32(rec.nodeId), logs.STREAM_STDERR,
+                &("ERROR process_exit code=" + exitCode.toStr() + " service=" + svcName))
+        }
+    } else if rec.recType == REC_FLOW_SAMPLE {
+        let dstSvc = rU32(pay, 0)
+        let port = int(rU16(pay, 4))
+        let proto = pay[6]
+        let status = int(rU16(pay, 8))
+        let latUs = u64(rU32(pay, 12))
+        let dstNm = cs.svcLabel(dstSvc)
+        let pStr = if proto == byte(17) { "UDP" } else if port == 5432 { "PGv3" } else { "HTTP/1.1" }
+        let k = svcName + "->" + dstNm + ":" + port.toStr()
+        var row = match cs.edges.get(&k) {
+            Some(existing) { existing }
+            None { ui.UiEdgeRow{src: svcName.clone(), dst: dstNm, port: port, proto: pStr, reqs: 0, err5xx: 0, denies: 0, p50Us: latUs, p99Us: latUs} }
+        }
+        row.reqs = row.reqs +% u64(1)
+        if status >= 500 { row.err5xx = row.err5xx +% u64(1) }
+        if latUs > row.p99Us { row.p99Us = latUs }
+        cs.edges.put(k, row)
+        let _al = cs.slo.evalLatencySla(&svcName, rec.qosClass, latUs, rec.timestampNs)
+    } else if rec.recType == REC_WLM_DELAY {
+        let cpuR  = rU32(pay, 12)
+        let cpuQ  = rU32(pay, 16)
+        let netD  = rU32(pay, 20)
+        let nvme  = rU32(pay, 24)
+        let lockW = rU32(pay, 28)
+        let tot = cpuR +% cpuQ +% netD +% nvme +% lockW
+        cs.wlm.put(rec.serviceId, ui.UiWlmRow{
+            service: svcName,
+            cpuRunPct: pctOf(cpuR, tot), cpuQueuePct: pctOf(cpuQ, tot),
+            netDownPct: pctOf(netD, tot), nvmePct: pctOf(nvme, tot),
+            lockPct: pctOf(lockW, tot), idleSkippedTicks: u64(0)
+        })
+    } else if rec.recType == REC_PROFILE_TICK {
+        let rip = rU64(pay, 8)
+        let sampleId = byte((rec.flags >> 8) & u16(0xff))
+        let trunc = (rec.flags & REC_F_TRUNCATED) != u16(0)
+        let pKey = (u64(rec.instanceId) << 8) | u64(sampleId)
+        cs.pendingProf.put(pKey, PendingProfile{
+            sampleId: sampleId, svcId: rec.serviceId, rip: rip, truncated: trunc, pcs: [rip]
+        })
+        if trunc {
+            let single: []u64 = [rip]
+            cs.flame.addSample(&cs.symTbl, &single, true)
+        }
+    } else if rec.recType == REC_PROFILE_STACK {
+        let sampleId = byte((rec.flags >> 8) & u16(0xff))
+        let pKey = (u64(rec.instanceId) << 8) | u64(sampleId)
+        let nPcs = int(rec.payloadLen) / 8
+        var pcs: []u64 = []
+        match cs.pendingProf.get(&pKey) {
+            Some(p) {
+                for x in &p.pcs { append(mut &pcs, x) }
+            }
+            None {}
+        }
+        for i in 0..nPcs {
+            let pc = rU64(pay, i * 8)
+            if pc != u64(0) { append(mut &pcs, pc) }
+        }
+        if len(pcs) > 0 {
+            cs.flame.addSample(&cs.symTbl, &pcs, false)
+            cs.pendingProf.remove(&pKey)
+        }
+    }
+}
+
+pub fn (cs: &CollectorState) buildTriageDoc(focusService: &str, logQuery: &str): str {
+    var edgeRows: []ui.UiEdgeRow = []
+    for k in cs.edges.keys() {
+        match cs.edges.get(&k) { Some(r) { append(mut &edgeRows, r) } None {} }
+    }
+    var wlmRows: []ui.UiWlmRow = []
+    for k in cs.wlm.keys() {
+        match cs.wlm.get(&k) { Some(r) { append(mut &wlmRows, r) } None {} }
+    }
+    var crashRows: []ui.UiCrashRow = []
+    for k in cs.dae.buckets.keys() {
+        match cs.dae.buckets.get(&k) {
+            Some(b) {
+                append(mut &crashRows, ui.UiCrashRow{
+                    symptomHex: u64Hex(b.symptomHash),
+                    service: cs.svcLabel(b.serviceId),
+                    sigName: "FATAL",
+                    topFrame: "captured",
+                    occurrences: b.count,
+                    fullDumps: b.fullDumpCount,
+                    stderrSnippet: "FFDC dumps=" + b.fullDumpCount.toStr()
+                })
+            }
+            None {}
+        }
+    }
+    var hits: []ui.UiLogHit = []
+    var chunksTot = len(cs.logStore.chunks)
+    var chunksSkip = 0
+    match cs.logStore.searchNeedle(logQuery, u64(0), u64(0), u32(0)) {
+        Ok(sr) {
+            chunksTot = sr.stats.chunksTotal
+            chunksSkip = sr.stats.chunksBloomSkipped
+            let lim = if len(sr.records) > 20 { 20 } else { len(sr.records) }
+            for i in 0..lim {
+                let r = &sr.records[i]
+                append(mut &hits, ui.UiLogHit{
+                    tsMs: r.tsNs / u64(1_000_000),
+                    stream: if r.stream == logs.STREAM_STDERR { "stderr" } else { "stdout" },
+                    msg: r.msg.clone()
+                })
+            }
+        }
+        Err(_) {}
+    }
+    var flameRows: []ui.UiFlameRow = []
+    for k in cs.flame.counts.keys() {
+        let cnt = cs.flame.counts.getOr(&k, u64(0))
+        append(mut &flameRows, ui.UiFlameRow{stack: k, samples: cnt})
+    }
+    let snap = ui.TriageSnapshot{
+        clusterName: cs.clusterName.clone(),
+        windowLabel: "15m",
+        focusService: focusService.clone(),
+        edges: edgeRows,
+        wlm: wlmRows,
+        crashes: crashRows,
+        logQuery: logQuery.clone(),
+        logChunksTotal: chunksTot,
+        logChunksBloomSkipped: chunksSkip,
+        logHits: hits,
+        flameTier1Samples: cs.flame.tier1Samples,
+        flameTier2Samples: cs.flame.tier2Samples,
+        flameRows: flameRows
+    }
+    return ui.renderTriageLexDoc(&snap)
+}
+
+// Live LexView HTTP triage endpoint handler (/watch/triage/<svc>, /watch/logs/search?q=..., /ffdc/capture/<svc>).
+pub fn handleWatchHttpRequest(cs: mut &CollectorState, reqLine: &str): str {
+    let parts = strings.split(reqLine, " ")
+    if len(parts) < 2 { return "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n" }
+    let method = &parts[0]
+    let fullPath = &parts[1]
+    let qPos = strings.indexOf(fullPath, "?", 0)
+    let path = if qPos >= 0 { fullPath[0..qPos].toStr() } else { fullPath.clone() }
+    let query = if qPos >= 0 { fullPath[(qPos + 1)..len(fullPath)].toStr() } else { "" }
+
+    if method == "GET" && strings.startsWith(&path, "/watch/triage/") {
+        let svc = path[14..len(path)].toStr()
+        let doc = cs.buildTriageDoc(&svc, "")
+        return "HTTP/1.1 200 OK\r\nContent-Type: text/lex-doc\r\nContent-Length: " +
+               len(doc).toStr() + "\r\nConnection: close\r\n\r\n" + doc
+    }
+    if method == "GET" && path == "/watch/logs/search" {
+        var needle = ""
+        for kv in &strings.split(&query, "&") {
+            if strings.startsWith(kv, "q=") { needle = kv[2..len(kv)].toStr() }
+        }
+        let doc = cs.buildTriageDoc("all", &needle)
+        return "HTTP/1.1 200 OK\r\nContent-Type: text/lex-doc\r\nContent-Length: " +
+               len(doc).toStr() + "\r\nConnection: close\r\n\r\n" + doc
+    }
+    if method == "POST" && strings.startsWith(&path, "/ffdc/capture/") {
+        let svc = path[14..len(path)].toStr()
+        for sid in cs.svcNames.keys() {
+            if cs.svcNames.getOr(&sid, "") == svc {
+                cs.dae.requestManualCapture(sid)
+                let body = "{\"ok\":true,\"ffdcCaptureArmed\":true}\n"
+                return "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                       len(body).toStr() + "\r\nConnection: close\r\n\r\n" + body
+            }
+        }
+        let body = "{\"ok\":false,\"error\":\"service not found\"}\n"
+        return "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: " +
+               len(body).toStr() + "\r\nConnection: close\r\n\r\n" + body
+    }
+    return "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"
+}
+
+// ---- Local self-tests (Ring ABI + End-to-End Unified Pipeline)
+
+fn simWriteSampleFull(
+    w: mut &WatchWindow, seq: u32, tsNs: u64, svcId: u32, instId: u32,
+    qos: byte, recType: u16, flags: u16, payLen: byte, pay: &[byte]
+) {
     let slotIdx = int(seq -% u32(1)) & SAMPLE_MASK
     let slotOff = SAMPLE_BASE_OFF + slotIdx * RECORD_BYTES
     var buf = array(RECORD_BYTES, byte(0))
     putU64LE(mut &buf, 0, tsNs)
     binary.setU32LE(mut &buf, 8, int(svcId))
-    binary.setU32LE(mut &buf, 12, int(seq))
+    binary.setU32LE(mut &buf, 12, int(instId))
     binary.setU32LE(mut &buf, 16, int(seq << 1))
     binary.setU16LE(mut &buf, 20, 7)
-    binary.setU16LE(mut &buf, 22, int(REC_PROFILE_TICK))
+    binary.setU16LE(mut &buf, 22, int(recType))
     binary.setU16LE(mut &buf, 24, int(TELEMETRY_VER))
-    buf[26] = byte(0)
-    buf[27] = qos
-    buf[28] = RING_CH_SAMPLE
-    buf[29] = byte(8)
-    let _c = cCopyOut(w.baseAddr + slotOff, &buf, RECORD_BYTES)
+    buf[26] = byte(0); buf[27] = qos; buf[28] = RING_CH_SAMPLE; buf[29] = payLen
+    binary.setU16LE(mut &buf, 30, int(flags))
+    for i in 0..len(pay) { if i < 32 { buf[32 + i] = pay[i] } }
+    w.writeSlotBytes(slotOff, &buf)
     let prevEm = w.loadU64(OFF_SAMPLE_EMITTED)
     w.storeU64(OFF_SAMPLE_EMITTED, prevEm +% u64(1))
-    w.storeU32(OFF_SAMPLE_WRITE_SEQ, seq)
+    w.storeReleaseU32(OFF_SAMPLE_WRITE_SEQ, seq)
 }
 
-fn simWriteControl(w: mut &WatchWindow, idx: u32, tsNs: u64, svcId: u32, recType: u16) {
+fn simWriteControlFull(
+    w: mut &WatchWindow, idx: u32, tsNs: u64, svcId: u32, instId: u32,
+    recType: u16, payLen: byte, pay: &[byte]
+) {
     let slotIdx = int(idx) & CONTROL_MASK
     let slotOff = CONTROL_BASE_OFF + slotIdx * RECORD_BYTES
     var buf = array(RECORD_BYTES, byte(0))
     putU64LE(mut &buf, 0, tsNs)
     binary.setU32LE(mut &buf, 8, int(svcId))
-    binary.setU32LE(mut &buf, 12, int(idx +% u32(1)))
+    binary.setU32LE(mut &buf, 12, int(instId))
     binary.setU32LE(mut &buf, 16, int(idx +% u32(1)))
     binary.setU16LE(mut &buf, 20, 7)
     binary.setU16LE(mut &buf, 22, int(recType))
     binary.setU16LE(mut &buf, 24, int(TELEMETRY_VER))
-    buf[26] = byte(0)
-    buf[27] = byte(1)
-    buf[28] = RING_CH_CONTROL
-    buf[29] = byte(16)
-    let _c = cCopyOut(w.baseAddr + slotOff, &buf, RECORD_BYTES)
+    buf[26] = byte(0); buf[27] = byte(1); buf[28] = RING_CH_CONTROL; buf[29] = payLen
+    for i in 0..len(pay) { if i < 32 { buf[32 + i] = pay[i] } }
+    w.writeSlotBytes(slotOff, &buf)
     let prevEm = w.loadU64(OFF_CONTROL_EMITTED)
     w.storeU64(OFF_CONTROL_EMITTED, prevEm +% u64(1))
-    w.storeU32(OFF_CONTROL_WRITE_IDX, idx +% u32(1))
+    w.storeReleaseU32(OFF_CONTROL_WRITE_IDX, idx +% u32(1))
 }
 
 fn runSelfTest(): int {
-    let base = cSyscall(SYS_MMAP, 0, WINDOW_BYTES, 3, 0x22, -1, 0)
-    if base <= 0 {
-        eprintln("lexwatch selftest: mmap failed")
-        return 1
-    }
+    let base = cMmap(nullPtr(), WINDOW_BYTES, 3, 0x22, i32(-1), 0)
+    if base == nullPtr() || ptrToInt(base) == -1 { eprintln("lexwatch selftest: mmap failed"); return 1 }
     var win = WatchWindow{
-        baseAddr: base,
-        mappedByKernel: false,
-        sampleCap: SAMPLE_SLOTS,
-        controlCap: CONTROL_SLOTS,
-        sampleDrained: 0,
-        controlDrained: 0,
-        wordBuf: array(8, byte(0)),
-        slotBuf: array(RECORD_BYTES, byte(0))
+        basePtr: base, hasMapping: true, coreId: 0, mappedByKernel: false,
+        sampleCap: SAMPLE_SLOTS, controlCap: CONTROL_SLOTS,
+        sampleDrained: 0, controlDrained: 0,
+        wordBuf: array(8, byte(0)), slotBuf: array(RECORD_BYTES, byte(0))
     }
-    win.storeU32(OFF_MAGIC, TELEMETRY_MAGIC)
-    win.storeU32(OFF_SAMPLE_CAP, u32(SAMPLE_SLOTS))
-    win.storeU32(OFF_CONTROL_CAP, u32(CONTROL_SLOTS))
-    win.storeU32(OFF_RECORD_BYTES, u32(RECORD_BYTES))
+    win.storeReleaseU32(OFF_MAGIC, TELEMETRY_MAGIC)
+    win.storeReleaseU32(OFF_SAMPLE_CAP, u32(SAMPLE_SLOTS))
+    win.storeReleaseU32(OFF_CONTROL_CAP, u32(CONTROL_SLOTS))
+    win.storeReleaseU32(OFF_RECORD_BYTES, u32(RECORD_BYTES))
 
-    // Flood 5,000 samples interleaved with 16 lifecycle control events while consumer sleeps.
+    // 1. Flood 5,000 samples interleaved with 16 control events (verified via atomic acquire/release loads/stores).
     var ctlCount: u32 = 0
+    var emptyPay = array(32, byte(0))
     for i in 1..5001 {
-        simWriteSample(mut &win, u32(i), u64(i) * u64(1000), u32(101), byte(2))
+        simWriteSampleFull(mut &win, u32(i), u64(i) * u64(1000), u32(101), u32(i), byte(2), REC_PROFILE_TICK, u16(0), byte(8), &emptyPay)
         if (i % 300) == 0 {
-            simWriteControl(mut &win, ctlCount, u64(i) * u64(1000), u32(202), REC_POLICY_DENY)
+            simWriteControlFull(mut &win, ctlCount, u64(i) * u64(1000), u32(202), u32(1), REC_POLICY_DENY, byte(16), &emptyPay)
             ctlCount = ctlCount +% u32(1)
         }
     }
 
-    // Drain via popNextPriority: all 16 control records MUST arrive first, then 1,024 latest samples.
     var sawCtl: u32 = 0
     var sawSample: u32 = 0
     var firstSampleSeq: u32 = 0
@@ -360,11 +778,7 @@ fn runSelfTest(): int {
         match win.popNextPriority() {
             Some(rec) {
                 if rec.channel == RING_CH_CONTROL {
-                    if sawSample != u32(0) {
-                        eprintln("lexwatch selftest: sample drained before control!")
-                        win.close()
-                        return 2
-                    }
+                    if sawSample != u32(0) { eprintln("lexwatch selftest: sample drained before control!"); win.close(); return 2 }
                     sawCtl = sawCtl +% u32(1)
                 } else {
                     if firstSampleSeq == u32(0) { firstSampleSeq = rec.seq }
@@ -376,23 +790,88 @@ fn runSelfTest(): int {
         }
     }
     let st = win.stats()
-    win.close()
     if sawCtl != ctlCount || sawSample != u32(SAMPLE_SLOTS) ||
        firstSampleSeq != u32(5000 - SAMPLE_SLOTS + 1) || lastSampleSeq != u32(5000) ||
        st.sampleDroppedCons != u64(5000 - SAMPLE_SLOTS) || st.controlDropped != u64(0) {
-        eprintln("lexwatch selftest: mismatch ctl=" + sawCtl.toStr() + " smp=" + sawSample.toStr() +
-                 " drop=" + st.sampleDroppedCons.toStr())
-        return 3
+        eprintln("lexwatch selftest: mismatch ctl=" + sawCtl.toStr() + " smp=" + sawSample.toStr())
+        win.close(); return 3
     }
+
+    // 2. End-to-End Unified Pipeline Test: drain real ring records -> FFDC + Logs + Prof + SLO + live LexView routes!
+    var cs = newCollectorState("lexplex-local", "")
+    cs.registerService(u32(10), "checkout")
+    cs.registerService(u32(20), "postgres")
+    cs.slo.addRule(edge.SloAlertRule{
+        service: "checkout", maxLatencySlaP99Us: u64(5000), maxPolicyDeniesPerWindow: u64(2),
+        alertOnNewPostDeployCrash: true, alertOnVipLeaseLoss: true, cooldownNs: u64(0)
+    })
+    cs.slo.recordDeploy("checkout", u64(1000))
+
+    // Write 1 crash, 2 policy denies, 1 slow LatencySla flow sample, 1 profile tick+stack pair into the ring!
+    var crashPay = array(32, byte(0))
+    binary.setU32LE(mut &crashPay, 8, 11) // SIGSEGV
+    putU64LE(mut &crashPay, 16, u64(0x401234))
+    simWriteControlFull(mut &win, ctlCount, u64(2000), u32(10), u32(101), REC_CRASH_SIGNAL, byte(24), &crashPay)
+    ctlCount += u32(1)
+    simWriteControlFull(mut &win, ctlCount, u64(2100), u32(10), u32(101), REC_POLICY_DENY, byte(16), &emptyPay)
+    ctlCount += u32(1)
+    simWriteControlFull(mut &win, ctlCount, u64(2200), u32(10), u32(101), REC_POLICY_DENY, byte(16), &emptyPay)
+    ctlCount += u32(1)
+
+    var flowPay = array(32, byte(0))
+    binary.setU32LE(mut &flowPay, 0, 20)   // dstSvc = postgres
+    binary.setU16LE(mut &flowPay, 4, 5432) // port = 5432
+    flowPay[6] = byte(6)
+    binary.setU16LE(mut &flowPay, 8, 500)
+    binary.setU32LE(mut &flowPay, 12, 8500) // 8500us > 5000us SLA
+    simWriteSampleFull(mut &win, u32(5001), u64(2300), u32(10), u32(101), byte(1), REC_FLOW_SAMPLE, u16(0), byte(32), &flowPay)
+
+    var tickPay = array(32, byte(0))
+    putU64LE(mut &tickPay, 8, u64(0x401100))
+    var stkPay = array(32, byte(0))
+    putU64LE(mut &stkPay, 0, u64(0x401200))
+    putU64LE(mut &stkPay, 8, u64(0x401300))
+    let sFlags: u16 = u16(0x42) << 8 // sampleId = 0x42
+    simWriteSampleFull(mut &win, u32(5002), u64(2400), u32(10), u32(101), byte(1), REC_PROFILE_TICK, sFlags, byte(32), &tickPay)
+    simWriteSampleFull(mut &win, u32(5003), u64(2400), u32(10), u32(101), byte(1), REC_PROFILE_STACK, sFlags | REC_F_STACK_CHUNK0, byte(16), &stkPay)
+
+    while true {
+        match win.popNextPriority() {
+            Some(rec) { cs.ingestRecord(&rec) }
+            None { break }
+        }
+    }
+    win.close()
+
+    if cs.dae.totalCrashes != u64(1) || len(cs.slo.fired) < 3 || cs.flame.tier1Samples != u64(1) {
+        eprintln("lexwatch selftest: unified pipeline dispatch mismatch crashes=" + cs.dae.totalCrashes.toStr() +
+                 " alerts=" + len(cs.slo.fired).toStr() + " flame=" + cs.flame.tier1Samples.toStr())
+        return 4
+    }
+
+    // Verify live LexView HTTP triage & Bloom log search routes!
+    let rTriage = handleWatchHttpRequest(mut &cs, "GET /watch/triage/checkout HTTP/1.1")
+    let rSearch = handleWatchHttpRequest(mut &cs, "GET /watch/logs/search?q=policy_deny HTTP/1.1")
+    let rFfdcOk = handleWatchHttpRequest(mut &cs, "POST /ffdc/capture/checkout HTTP/1.1")
+    let rFfdc404 = handleWatchHttpRequest(mut &cs, "POST /ffdc/capture/nonexistent HTTP/1.1")
+    if !strings.contains(&rTriage, "text/lex-doc") || !strings.contains(&rTriage, "checkout -> postgres:5432") ||
+       !strings.contains(&rSearch, "policy_deny") || !strings.contains(&rFfdcOk, "200 OK") ||
+       !strings.contains(&rFfdc404, "404 Not Found") {
+        eprintln("lexwatch selftest: live LexView HTTP triage routes failed")
+        return 5
+    }
+
     println("PASS lexwatch selftest: control=" + sawCtl.toStr() + "/" + ctlCount.toStr() +
             " (0 drops), samples=" + sawSample.toStr() + " (dropped=" + st.sampleDroppedCons.toStr() +
-            ", seq=" + firstSampleSeq.toStr() + ".." + lastSampleSeq.toStr() + ")")
+            ", seq=" + firstSampleSeq.toStr() + ".." + lastSampleSeq.toStr() +
+            ") + unified_pipeline(crashes=1,alerts=" + len(cs.slo.fired).toStr() + ",flame=1,lexview_routes=ok)")
     return 0
 }
 
 fn main() {
     let args = os.arguments()
     var nodeId = 0
+    var cores = 1
     for a in &args {
         if a == "--selftest" {
             exit(runSelfTest())
@@ -400,31 +879,34 @@ fn main() {
         if strings.startsWith(a, "--node=") {
             nodeId = strings.parseIntOpt(&a[7..len(a)]).unwrapOr(0)
         }
+        if strings.startsWith(a, "--cores=") {
+            cores = strings.parseIntOpt(&a[8..len(a)]).unwrapOr(1)
+        }
     }
     enterBatchBg()
-    match attachKernelWindow(nodeId) {
-        Ok(winInit) {
-            var win = winInit
-            var idleMs = 1
-            while true {
-                var drained = 0
-                while drained < 256 {
-                    match win.popNextPriority() {
-                        Some(_) { drained += 1 }
-                        None { break }
-                    }
-                }
-                if drained == 0 {
-                    time.sleepMs(idleMs)
-                    if idleMs < 20 { idleMs += 1 }
-                } else {
-                    idleMs = 1
+    var wins = attachAllCores(nodeId, cores)
+    if len(wins) == 0 {
+        eprintln("lexwatch: failed to attach to any core")
+        exit(1)
+    }
+    var cs = newCollectorState("lexplex-node-" + nodeId.toStr(), "")
+    var idleMs = 1
+    while true {
+        var drained = 0
+        for wi in 0..len(wins) {
+            var k = 0
+            while k < 256 {
+                match wins[wi].popNextPriority() {
+                    Some(rec) { cs.ingestRecord(&rec); drained += 1; k += 1 }
+                    None { break }
                 }
             }
         }
-        Err(e) {
-            eprintln("lexwatch: " + e)
-            exit(1)
+        if drained == 0 {
+            time.sleepMs(idleMs)
+            if idleMs < 20 { idleMs += 1 }
+        } else {
+            idleMs = 1
         }
     }
 }

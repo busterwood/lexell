@@ -93,6 +93,12 @@ fn readSleb128(b: &[byte], pos: mut &int, limit: int): int {
     return result
 }
 
+fn u64RangeOk(off: u64, sz: u64, total: int): bool {
+    if total < 0 { return false }
+    let t = u64(total)
+    return off <= t && sz <= t - off
+}
+
 fn readEncodedPtr(
     b: &[byte], pos: mut &int, limit: int, enc: byte, secBaseVa: u64, secOff: int
 ): Option[u64] {
@@ -100,6 +106,8 @@ fn readEncodedPtr(
     let fieldVa = secBaseVa +% u64(pos - secOff)
     let fmt = enc & byte(0x0f)
     let rel = enc & byte(0x70)
+    // Indirect pointers (0x80) dereference runtime memory not present in static ELF bytes.
+    if (enc & byte(0x80)) != byte(0) { return None }
 
     var rawSigned: int = 0
     var rawUnsigned: u64 = 0
@@ -188,6 +196,7 @@ fn execCfiProgram(
     b: &[byte], start: int, end: int,
     codeAlign: u64, dataAlign: int, raReg: byte,
     pcInit: u64, pcLimit: u64,
+    initSt: CfiState,
     st: mut &CfiState,
     emitRows: bool,
     outRows: mut &[]FlatUnwindRow
@@ -218,7 +227,8 @@ fn execCfiProgram(
             if lo == REG_RBP { st.rbpOffset = off }
             else if lo == raReg { st.raOffset = off }
         } else if hi == byte(0xc0) { // DW_CFA_restore
-            if lo == REG_RBP { st.rbpOffset = OFF_UNUSED }
+            if lo == REG_RBP { st.rbpOffset = initSt.rbpOffset }
+            else if lo == raReg { st.raOffset = initSt.raOffset }
         } else if op == byte(0x00) { // DW_CFA_nop
         } else if op == byte(0x01) { // DW_CFA_set_loc
             if pos + 8 <= end { curPc = rU64(b, pos); pos += 8 } else { break }
@@ -264,16 +274,23 @@ fn execCfiProgram(
             let off = i32(int(fact) * dataAlign)
             if reg == REG_RBP { st.rbpOffset = off }
             else if reg == raReg { st.raOffset = off }
-        } else if op == byte(0x06) || op == byte(0x07) || op == byte(0x08) { // restore_ext / undef / same_val
-            let _u0 = readUleb128(b, mut &pos, end)
+        } else if op == byte(0x06) { // DW_CFA_restore_extended
+            let reg = byte(readUleb128(b, mut &pos, end))
+            if reg == REG_RBP { st.rbpOffset = initSt.rbpOffset }
+            else if reg == raReg { st.raOffset = initSt.raOffset }
+        } else if op == byte(0x07) || op == byte(0x08) { // DW_CFA_undefined / DW_CFA_same_value
+            let reg = byte(readUleb128(b, mut &pos, end))
+            if reg == REG_RBP { st.rbpOffset = OFF_UNUSED }
         } else if op == byte(0x09) { // DW_CFA_register
             let _r1 = readUleb128(b, mut &pos, end)
             let _r2 = readUleb128(b, mut &pos, end)
         } else if op == byte(0x0a) { // DW_CFA_remember_state
-            append(mut &savedStack, CfiState{
-                cfaReg: st.cfaReg, cfaOffset: st.cfaOffset,
-                rbpOffset: st.rbpOffset, raOffset: st.raOffset
-            })
+            if len(savedStack) < 64 {
+                append(mut &savedStack, CfiState{
+                    cfaReg: st.cfaReg, cfaOffset: st.cfaOffset,
+                    rbpOffset: st.rbpOffset, raOffset: st.raOffset
+                })
+            }
         } else if op == byte(0x0b) { // DW_CFA_restore_state
             if len(savedStack) > 0 {
                 let top = pop(mut &savedStack)
@@ -289,8 +306,9 @@ fn execCfiProgram(
             st.cfaOffset = i32(readUleb128(b, mut &pos, end))
         } else if op == byte(0x0f) || op == byte(0x10) || op == byte(0x16) { // expression variants
             if op == byte(0x10) || op == byte(0x16) { let _e1 = readUleb128(b, mut &pos, end) }
-            let exprLen = int(readUleb128(b, mut &pos, end))
-            pos += exprLen
+            let exprLenU = readUleb128(b, mut &pos, end)
+            if exprLenU > u64(end - pos) { break } // bounds-safe: prevents negative-int rewind infinite loop!
+            pos += int(exprLenU)
         } else if op == byte(0x11) { // DW_CFA_offset_extended_sf
             let reg = byte(readUleb128(b, mut &pos, end))
             let fact = readSleb128(b, mut &pos, end)
@@ -302,8 +320,20 @@ fn execCfiProgram(
             st.cfaOffset = i32(readSleb128(b, mut &pos, end) * dataAlign)
         } else if op == byte(0x13) { // DW_CFA_def_cfa_offset_sf
             st.cfaOffset = i32(readSleb128(b, mut &pos, end) * dataAlign)
+        } else if op == byte(0x14) { // DW_CFA_val_offset
+            let _vo1 = readUleb128(b, mut &pos, end)
+            let _vo2 = readUleb128(b, mut &pos, end)
+        } else if op == byte(0x15) { // DW_CFA_val_offset_sf
+            let _vs1 = readUleb128(b, mut &pos, end)
+            let _vs2 = readSleb128(b, mut &pos, end)
         } else if op == byte(0x2e) { // DW_CFA_GNU_args_size
             let _g1 = readUleb128(b, mut &pos, end)
+        } else if op == byte(0x2f) { // DW_CFA_GNU_negative_offset_extended
+            let reg = byte(readUleb128(b, mut &pos, end))
+            let fact = readUleb128(b, mut &pos, end)
+            let off = i32(-int(fact) * dataAlign)
+            if reg == REG_RBP { st.rbpOffset = off }
+            else if reg == raReg { st.raOffset = off }
         } else {
             break
         }
@@ -352,55 +382,80 @@ pub fn parseElfUnwindTable(moduleName: &str, elfBytes: &[byte]): Result[BinaryUn
     }
     if elfBytes[4] != byte(2) { return Err("only ELF64 supported") }
 
-    let shoff = int(rU64(elfBytes, 40))
+    let totalLen = len(elfBytes)
+    let shoffU = rU64(elfBytes, 40)
     let shentsize = int(rU16(elfBytes, 58))
     let shnum = int(rU16(elfBytes, 60))
     let shstrndx = int(rU16(elfBytes, 62))
-    if shoff == 0 || shnum == 0 || shentsize < 64 || shstrndx >= shnum {
+    if shoffU == u64(0) || shnum == 0 || shentsize < 64 || shstrndx >= shnum {
         return Err("missing ELF section headers")
     }
-    if shoff + shnum * shentsize > len(elfBytes) { return Err("ELF section table truncated") }
+    if !u64RangeOk(shoffU, u64(shnum) *% u64(shentsize), totalLen) {
+        return Err("ELF section table truncated")
+    }
+    let shoff = int(shoffU)
 
     let shstrHdr = shoff + shstrndx * shentsize
-    let shstrOff = int(rU64(elfBytes, shstrHdr + 24))
-    let shstrSz  = int(rU64(elfBytes, shstrHdr + 32))
-    if shstrOff + shstrSz > len(elfBytes) { return Err("shstrtab truncated") }
+    let shstrOffU = rU64(elfBytes, shstrHdr + 24)
+    let shstrSzU  = rU64(elfBytes, shstrHdr + 32)
+    if !u64RangeOk(shstrOffU, shstrSzU, totalLen) { return Err("shstrtab truncated") }
+    let shstrOff = int(shstrOffU)
+    let shstrSz  = int(shstrSzU)
 
     var ehOff = -1; var ehSz = 0; var ehAddr: u64 = 0
     var symOff = -1; var symSz = 0; var symEnt = 24; var symLink = -1
+    var dynOff = -1; var dynSz = 0; var dynEnt = 24; var dynLink = -1
 
     for i in 0..shnum {
         let h = shoff + i * shentsize
-        let nameIdx = int(rU32(elfBytes, h + 0))
+        let nameIdxU = u64(rU32(elfBytes, h + 0))
+        if nameIdxU >= shstrSzU { continue }
         let shType = rU32(elfBytes, h + 4)
-        let sName = readCString(elfBytes, shstrOff + nameIdx, shstrOff + shstrSz)
+        let sName = readCString(elfBytes, shstrOff + int(nameIdxU), shstrOff + shstrSz)
+        let sOffU = rU64(elfBytes, h + 24)
+        let sSzU  = rU64(elfBytes, h + 32)
+        if !u64RangeOk(sOffU, sSzU, totalLen) { continue }
         if sName == ".eh_frame" {
             ehAddr = rU64(elfBytes, h + 16)
-            ehOff  = int(rU64(elfBytes, h + 24))
-            ehSz   = int(rU64(elfBytes, h + 32))
+            ehOff  = int(sOffU)
+            ehSz   = int(sSzU)
         } else if shType == u32(2) { // SHT_SYMTAB
-            symOff  = int(rU64(elfBytes, h + 24))
-            symSz   = int(rU64(elfBytes, h + 32))
+            symOff  = int(sOffU)
+            symSz   = int(sSzU)
             symLink = int(rU32(elfBytes, h + 40))
-            symEnt  = int(rU64(elfBytes, h + 56))
+            let entU = rU64(elfBytes, h + 56)
+            symEnt  = if entU >= u64(24) && entU <= u64(256) { int(entU) } else { 24 }
+        } else if shType == u32(11) { // SHT_DYNSYM (stripped binary fallback)
+            dynOff  = int(sOffU)
+            dynSz   = int(sSzU)
+            dynLink = int(rU32(elfBytes, h + 40))
+            let entU = rU64(elfBytes, h + 56)
+            dynEnt  = if entU >= u64(24) && entU <= u64(256) { int(entU) } else { 24 }
         }
+    }
+
+    // Prefer SHT_SYMTAB; fall back to SHT_DYNSYM for stripped ELF binaries!
+    if symOff < 0 && dynOff >= 0 {
+        symOff = dynOff; symSz = dynSz; symEnt = dynEnt; symLink = dynLink
     }
 
     var symbols: []ElfSymbol = []
     if symOff >= 0 && symLink >= 0 && symLink < shnum && symEnt >= 24 {
         let strH = shoff + symLink * shentsize
-        let strOff = int(rU64(elfBytes, strH + 24))
-        let strSz  = int(rU64(elfBytes, strH + 32))
-        if symOff + symSz <= len(elfBytes) && strOff + strSz <= len(elfBytes) {
+        let strOffU = rU64(elfBytes, strH + 24)
+        let strSzU  = rU64(elfBytes, strH + 32)
+        if u64RangeOk(strOffU, strSzU, totalLen) {
+            let strOff = int(strOffU)
+            let strSz  = int(strSzU)
             var p = symOff
             while p + symEnt <= symOff + symSz {
-                let stName = int(rU32(elfBytes, p + 0))
+                let stNameU = u64(rU32(elfBytes, p + 0))
                 let stInfo = elfBytes[p + 4]
                 let stType = stInfo & byte(0x0f)
                 let stVal  = rU64(elfBytes, p + 8)
                 let stSize = rU64(elfBytes, p + 16)
-                if stType == byte(2) && stVal != 0 && stSize > 0 { // STT_FUNC
-                    let nm = readCString(elfBytes, strOff + stName, strOff + strSz)
+                if stType == byte(2) && stVal != 0 && stSize > 0 && stNameU < strSzU { // STT_FUNC
+                    let nm = readCString(elfBytes, strOff + int(stNameU), strOff + strSz)
                     if len(nm) > 0 {
                         append(mut &symbols, ElfSymbol{addr: stVal, size: stSize, name: nm})
                     }
@@ -415,16 +470,24 @@ pub fn parseElfUnwindTable(moduleName: &str, elfBytes: &[byte]): Result[BinaryUn
     var cieCount = 0
     var fdeCount = 0
 
-    if ehOff >= 0 && ehSz > 0 && ehOff + ehSz <= len(elfBytes) {
+    if ehOff >= 0 && ehSz > 0 && ehOff + ehSz <= totalLen {
         let ehEnd = ehOff + ehSz
         var pos = ehOff
         while pos + 4 <= ehEnd {
             let recStart = pos
-            let recLen = int(rU32(elfBytes, pos))
+            let rawLen = rU32(elfBytes, pos)
             pos += 4
-            if recLen == 0 { break }
-            let recEnd = pos + recLen
-            if recEnd > ehEnd { break }
+            if rawLen == u32(0) { break }
+            var recLenU = u64(rawLen)
+            if rawLen == u32(0xffff_ffff) {
+                // 64-bit DWARF extended length
+                if pos + 8 > ehEnd { break }
+                recLenU = rU64(elfBytes, pos)
+                pos += 8
+            }
+            if recLenU > u64(ehEnd - pos) { break }
+            let recEnd = pos + int(recLenU)
+            if pos + 4 > recEnd { break }
 
             let ciePtrOff = pos
             let cieId = rU32(elfBytes, pos)
@@ -432,15 +495,17 @@ pub fn parseElfUnwindTable(moduleName: &str, elfBytes: &[byte]): Result[BinaryUn
 
             if cieId == u32(0) {
                 // CIE record
+                if pos >= recEnd { pos = recEnd; continue }
                 cieCount += 1
                 let ver = elfBytes[pos]; pos += 1
                 let augStart = pos
                 while pos < recEnd && elfBytes[pos] != byte(0) { pos += 1 }
                 let aug = strFromBytes(&elfBytes[augStart..pos])
-                if pos < recEnd { pos += 1 } // skip NUL
+                if pos < recEnd { pos += 1 } else { pos = recEnd; continue }
 
                 let codeAlign = readUleb128(elfBytes, mut &pos, recEnd)
                 let dataAlign = readSleb128(elfBytes, mut &pos, recEnd)
+                if pos >= recEnd { pos = recEnd; continue }
                 var raReg: byte = byte(16)
                 if ver >= byte(3) {
                     raReg = byte(readUleb128(elfBytes, mut &pos, recEnd))
@@ -454,8 +519,9 @@ pub fn parseElfUnwindTable(moduleName: &str, elfBytes: &[byte]): Result[BinaryUn
                 var hasAugData = false
                 if strings.startsWith(&aug, "z") {
                     hasAugData = true
-                    let augLen = int(readUleb128(elfBytes, mut &pos, recEnd))
-                    let augEnd = pos + augLen
+                    let augLenU = readUleb128(elfBytes, mut &pos, recEnd)
+                    if augLenU > u64(recEnd - pos) { pos = recEnd; continue }
+                    let augEnd = pos + int(augLenU)
                     let ab = aug.bytes()
                     for ai in 1..len(ab) {
                         if pos >= augEnd { break }
@@ -468,7 +534,7 @@ pub fn parseElfUnwindTable(moduleName: &str, elfBytes: &[byte]): Result[BinaryUn
                             let pEnc = elfBytes[pos]; pos += 1
                             let _ = readEncodedPtr(elfBytes, mut &pos, augEnd, pEnc, ehAddr, ehOff)
                         } else if ch == byte('S') {
-                            // Signal frame flag, no payload bytes
+                            // Signal frame flag
                         }
                     }
                     pos = augEnd
@@ -478,7 +544,7 @@ pub fn parseElfUnwindTable(moduleName: &str, elfBytes: &[byte]): Result[BinaryUn
                 var dummy: []FlatUnwindRow = []
                 execCfiProgram(
                     elfBytes, pos, recEnd, codeAlign, dataAlign, raReg,
-                    u64(0), u64(0), mut &initSt, false, mut &dummy
+                    u64(0), u64(0), initSt, mut &initSt, false, mut &dummy
                 )
                 cies.put(recStart, CieInfo{
                     cieStart: recStart, codeAlign: codeAlign, dataAlign: dataAlign,
@@ -487,7 +553,9 @@ pub fn parseElfUnwindTable(moduleName: &str, elfBytes: &[byte]): Result[BinaryUn
                 })
             } else {
                 // FDE record: cieStart = ciePtrOff - cieId
-                let cieStart = ciePtrOff - int(cieId)
+                let cieIdU = u64(cieId)
+                if cieIdU > u64(ciePtrOff) { pos = recEnd; continue }
+                let cieStart = ciePtrOff - int(cieIdU)
                 match cies.get(&cieStart) {
                     Some(cie) {
                         fdeCount += 1
@@ -495,13 +563,14 @@ pub fn parseElfUnwindTable(moduleName: &str, elfBytes: &[byte]): Result[BinaryUn
                             Some(pcStart) {
                                 let pcRange = readEncodedRangeLen(elfBytes, mut &pos, recEnd, cie.fdeEnc)
                                 if cie.hasAugData {
-                                    let fdeAugLen = int(readUleb128(elfBytes, mut &pos, recEnd))
-                                    pos += fdeAugLen
+                                    let fdeAugLenU = readUleb128(elfBytes, mut &pos, recEnd)
+                                    if fdeAugLenU > u64(recEnd - pos) { pos = recEnd; continue }
+                                    pos += int(fdeAugLenU)
                                 }
                                 var st = cie.initState
                                 execCfiProgram(
                                     elfBytes, pos, recEnd, cie.codeAlign, cie.dataAlign, cie.raReg,
-                                    pcStart, pcStart +% pcRange, mut &st, true, mut &rows
+                                    pcStart, pcStart +% pcRange, cie.initState, mut &st, true, mut &rows
                                 )
                             }
                             None {}
@@ -524,8 +593,10 @@ pub fn parseElfUnwindTable(moduleName: &str, elfBytes: &[byte]): Result[BinaryUn
     })
 }
 
-// O(log N) binary search over pre-parsed flat PC-range table.
-pub fn lookupUnwindRow(tbl: &BinaryUnwindTable, pc: u64): Option[FlatUnwindRow] {
+// O(log N) binary search over pre-parsed flat PC-range table (with PIE/ASLR loadBias subtraction).
+pub fn lookupUnwindRowBias(tbl: &BinaryUnwindTable, runtimePc: u64, loadBias: u64): Option[FlatUnwindRow] {
+    if runtimePc < loadBias { return None }
+    let pc = runtimePc - loadBias
     var lo = 0
     var hi = len(tbl.rows)
     while lo < hi {
@@ -542,13 +613,22 @@ pub fn lookupUnwindRow(tbl: &BinaryUnwindTable, pc: u64): Option[FlatUnwindRow] 
     return None
 }
 
-pub fn resolvePcSymbol(tbl: &BinaryUnwindTable, pc: u64): str {
+pub fn lookupUnwindRow(tbl: &BinaryUnwindTable, pc: u64): Option[FlatUnwindRow] {
+    return lookupUnwindRowBias(tbl, pc, u64(0))
+}
+
+pub fn resolvePcSymbolBias(tbl: &BinaryUnwindTable, runtimePc: u64, loadBias: u64): str {
+    let pc = if runtimePc >= loadBias { runtimePc - loadBias } else { runtimePc }
     for s in &tbl.symbols {
         if pc >= s.addr && pc < s.addr +% s.size {
             return s.name.clone()
         }
     }
     return tbl.moduleName + "+0x" + toHexU64(pc)
+}
+
+pub fn resolvePcSymbol(tbl: &BinaryUnwindTable, pc: u64): str {
+    return resolvePcSymbolBias(tbl, pc, u64(0))
 }
 
 fn toHexU64(v: u64): str {
@@ -565,9 +645,10 @@ fn toHexU64(v: u64): str {
     return strFromBytes(&out)
 }
 
-// Tier-2 unwind using pre-parsed flat .eh_frame table against a synthetic/captured stack window.
-pub fn unwindWithFlatTable(
+// Tier-2 unwind using pre-parsed flat .eh_frame table with PIE/ASLR loadBias support.
+pub fn unwindWithFlatTableBias(
     tbl: &BinaryUnwindTable,
+    loadBias: u64,
     startRip: u64, startRsp: u64, startRbp: u64,
     stackBaseVa: u64, stackMem: &[byte],
     maxDepth: int
@@ -577,9 +658,11 @@ pub fn unwindWithFlatTable(
     var rsp = startRsp
     var rbp = startRbp
     for _step in 0..maxDepth {
-        let rowOpt = lookupUnwindRow(tbl, rip)
+        let rowOpt = lookupUnwindRowBias(tbl, rip, loadBias)
         if rowOpt.isNone() { break }
         let row = rowOpt.unwrap()
+        // Bail cleanly if CFA uses an uncaptured register (e.g., AVX stack realignment via %r10).
+        if row.cfaReg != REG_RSP && row.cfaReg != REG_RBP { break }
         let baseReg = if row.cfaReg == REG_RBP { rbp } else { rsp }
         let cfa = addSignedOff(baseReg, int(row.cfaOffset))
         let raAddr = addSignedOff(cfa, int(row.raOffset))
@@ -593,10 +676,21 @@ pub fn unwindWithFlatTable(
             }
         }
         rsp = cfa
-        rip = retRip -% u64(1) // call-site address for next lookup
-        append(mut &pcs, retRip)
+        let callSite = retRip -% u64(1)
+        rip = callSite
+        // Record call-site address (retRip - 1) so noreturn tail calls resolve to caller, not next symbol.
+        append(mut &pcs, callSite)
     }
     return pcs
+}
+
+pub fn unwindWithFlatTable(
+    tbl: &BinaryUnwindTable,
+    startRip: u64, startRsp: u64, startRbp: u64,
+    stackBaseVa: u64, stackMem: &[byte],
+    maxDepth: int
+): []u64 {
+    return unwindWithFlatTableBias(tbl, u64(0), startRip, startRsp, startRbp, stackBaseVa, stackMem, maxDepth)
 }
 
 // ---- Folded-Stack Flamegraph Aggregator
@@ -722,6 +816,28 @@ fn runSelfTest(elfPath: &str): int {
                  resolvePcSymbol(&tbl, unwound[2]))
         return 8
     }
+
+    // Test PIE/ASLR loadBias unwinding & symbolization (H3)!
+    let pieBias: u64 = 0x0000_5555_0000_0000
+    var pieStack = array(256, byte(0))
+    let pRetMid = pieBias +% retToMid
+    let pRetTop = pieBias +% retToTop
+    for k in 0..8 { pieStack[ra0Off + k] = byte((pRetMid >> (k * 8)) & u64(0xff)) }
+    for k in 0..8 { pieStack[ra1Off + k] = byte((pRetTop >> (k * 8)) & u64(0xff)) }
+    let pieUnwound = unwindWithFlatTableBias(&tbl, pieBias, pieBias +% pcLeaf, rsp0, u64(0xdeadbeef), stackBase, &pieStack, 8)
+    if len(pieUnwound) < 3 ||
+       resolvePcSymbolBias(&tbl, pieUnwound[0], pieBias) != "leaf_work" ||
+       resolvePcSymbolBias(&tbl, pieUnwound[1], pieBias) != "mid_dispatch" ||
+       resolvePcSymbolBias(&tbl, pieUnwound[2], pieBias) != "top_handler" {
+        eprintln("prof selftest: PIE loadBias unwind failed!")
+        return 81
+    }
+
+    // H3 fuzz/regression: malformed CFI with huge ULEB128 exprLen must terminate cleanly (no OOB or infinite loop)!
+    var badCfi: []byte = [byte(0x0f), byte(0xff), byte(0xff), byte(0xff), byte(0xff), byte(0xff), byte(0xff), byte(0xff), byte(0xff), byte(0x7f)]
+    var dummySt = CfiState{cfaReg: REG_RSP, cfaOffset: 8, rbpOffset: OFF_UNUSED, raOffset: -8}
+    var dummyRows: []FlatUnwindRow = []
+    execCfiProgram(&badCfi, 0, len(badCfi), u64(1), -8, REG_RA, u64(0x1000), u64(0x1100), dummySt, mut &dummySt, true, mut &dummyRows)
 
     // Aggregate into FlameAggregator (Tier-1 + Tier-2) and verify folded stack output.
     var fa = newFlameAggregator()

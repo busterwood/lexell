@@ -351,6 +351,23 @@ fn testWlmGreenThreadAttribution(core: mut &tcb.CoreLocal, coldPtr: mut &cold.Co
         return 313
     }
 
+    // H1 regression: sIdx >= 512 (600) + async connect + write + close must return inflightOutbound to exact 0!
+    let reqStr: &str = "GET /health HTTP/1.1\r\nHost: svc\r\n\r\n"
+    let reqB = reqStr.bytes()
+    netwatch.onConnectStart(&coldPtr.netwatch, pm, nowNs, 600, svcId, u32(55), u16(8080), byte(6), qos, false)
+    netwatch.onSockWrite(&coldPtr.netwatch, mut &coldPtr.telemetry, pm, nowNs + u64(500), 600, u64(len(reqB)), reqB)
+    netwatch.onSockClose(&coldPtr.netwatch, pm, 600, false)
+    let wsAfterClose = slab[0].wlmSvcs[wIdx]
+    if wsAfterClose.inflightOutbound != u32(0) { return 316 }
+
+    // C5 regression: snapshotSummaryBytes exports valid "LWN1" NetWatchSlab summary!
+    var snapOut: [1024]byte = [0; 1024]
+    let snapLen = netwatch.snapshotSummaryBytes(&coldPtr.netwatch, pm, mut &snapOut)
+    if snapLen < 16 || snapOut[0] != byte('L') || snapOut[1] != byte('W') ||
+       snapOut[2] != byte('N') || snapOut[3] != byte('1') {
+        return 317
+    }
+
     if core.pool.livePages() != liveAfterAttach { return 314 }
     cold.detachTelemetryForCr3(core, pm, cr3)
     let _f = vm.freeUserAddressSpace(mut &core.pool, pm, cr3)

@@ -404,43 +404,57 @@ pub fn emitProfileTick(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int) 
     if cr3 != 0 && startRbp >= u64(0x1000) && (startRbp & u64(7)) == u64(0) {
         var rbp = startRbp
         var pair: [16]byte = [0; 16]
+        var endedClean = false
         for _step in 0..8 {
             if !uaccess.copyFromUserRamNoAlloc(pm, cr3, rbp, mut &pair) {
                 truncated = true
+                endedClean = true
                 break
             }
             let nextRbp = readLeU64(&pair, 0)
             let retRip  = readLeU64(&pair, 8)
             if retRip == 0 || retRip >= u64(0x0000_8000_0000_0000) {
                 truncated = true
+                endedClean = true
                 break
             }
             pcs[depth] = retRip
             depth += 1
-            if nextRbp == 0 { break }
+            if nextRbp == 0 {
+                endedClean = true
+                break
+            }
             if nextRbp <= rbp || (nextRbp - rbp) > u64(65536) || (nextRbp & u64(7)) != u64(0) {
                 truncated = true
+                endedClean = true
                 break
             }
             rbp = nextRbp
         }
-    } else if cr3 != 0 {
-        // Non-zero CR3 with invalid/omitted %rbp -> signal Tier-2 .eh_frame fallback needed.
+        if !endedClean {
+            // Reached 8-frame cap with non-zero nextRbp -> explicitly mark truncated!
+            truncated = true
+        }
+    } else if cr3 != 0 && startRbp != 0 {
+        // Non-zero CR3 with invalid/omitted %rbp (startRbp == 0 is clean _start root!) -> signal Tier-2 .eh_frame fallback.
         truncated = true
     }
 
-    let tickFlags: u16 = if truncated { telemetry.REC_F_TRUNCATED } else { u16(0) }
+    // Stamp rolling 8-bit sampleId in flags[8..15] + chunk index bit so consumers correlate
+    // REC_PROFILE_TICK with its REC_PROFILE_STACK chunks even under coarse ticks or wraparound.
+    let sampleIdBits: u16 = u16(((tsNs >> 8) ^ u64(tid)) & u64(0xff)) << 8
+    let baseFlags: u16 = sampleIdBits | (if truncated { telemetry.REC_F_TRUNCATED } else { u16(0) })
     let payload = telemetry.encodeProfileTick(pid, tid, rip, rsp, startRbp)
     let _t = cd[0].telemetry.emitSample(
         pm, tsNs, sctx.serviceId, instId, qos,
-        telemetry.REC_PROFILE_TICK, tickFlags, byte(32), payload
+        telemetry.REC_PROFILE_TICK, baseFlags, byte(32), payload
     )
     if depth > 0 {
         let p0 = telemetry.encodeProfileStack4(pcs[0], pcs[1], pcs[2], pcs[3])
         let n0 = if depth > 4 { 4 } else { depth }
         let _s0 = cd[0].telemetry.emitSample(
             pm, tsNs, sctx.serviceId, instId, qos,
-            telemetry.REC_PROFILE_STACK, tickFlags, byte(n0 * 8), p0
+            telemetry.REC_PROFILE_STACK, baseFlags | telemetry.REC_F_STACK_CHUNK0, byte(n0 * 8), p0
         )
     }
     if depth > 4 {
@@ -448,7 +462,7 @@ pub fn emitProfileTick(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int) 
         let n1 = depth - 4
         let _s1 = cd[0].telemetry.emitSample(
             pm, tsNs, sctx.serviceId, instId, qos,
-            telemetry.REC_PROFILE_STACK, tickFlags, byte(n1 * 8), p1
+            telemetry.REC_PROFILE_STACK, baseFlags | telemetry.REC_F_STACK_CHUNK1, byte(n1 * 8), p1
         )
     }
 }
@@ -475,20 +489,27 @@ pub fn watchSockAccept(
     netwatch.onAcceptInbound(&cd[0].netwatch, pm, telemetryNowNs(core), sIdx, dstSvc, srcSvc, listenPort, qosClass)
 }
 
+pub fn watchSockConnectComplete(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: int, ok: bool) {
+    if core.coldVa == 0 { return }
+    let cd = arch.virtSliceMut[CoreColdState](core.coldVa, 1)
+    if cd[0].netwatch.active == 0 { return }
+    netwatch.onConnectComplete(&cd[0].netwatch, mut &cd[0].telemetry, pm, telemetryNowNs(core), sIdx, ok)
+}
+
 pub fn watchSockWrite(
     core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: int,
     cr3: u64, userVa: u64, bytesWritten: u64
 ) {
     if core.coldVa == 0 || bytesWritten == 0 { return }
     let cd = arch.virtSliceMut[CoreColdState](core.coldVa, 1)
-    if cd[0].netwatch.active == 0 || sIdx < 0 || sIdx >= netwatch.MAX_SOCK_SLOTS { return }
-    let slab = pm.sliceMut[netwatch.NetWatchSlab](cd[0].netwatch.slabPhys, 1)
-    let l7 = slab[0].socks[sIdx].l7Proto
+    if cd[0].netwatch.active == 0 || sIdx < 0 { return }
+    let l7 = netwatch.sockL7Proto(&cd[0].netwatch, pm, sIdx)
     var sampleBuf: [256]byte = [0; 256]
     var sampleLen = 0
     if l7 != netwatch.L7_PROTO_NONE && cr3 != 0 && userVa != 0 {
         let take = if bytesWritten > u64(256) { 256 } else { int(bytesWritten) }
-        if uaccess.copyFromUser(pm, cr3, userVa, mut &sampleBuf[0..take]) {
+        // Use copyFromUserRamNoAlloc: strictly rejects PTE_MMIO BARs & PTE_DEMAND pages!
+        if uaccess.copyFromUserRamNoAlloc(pm, cr3, userVa, mut &sampleBuf[0..take]) {
             sampleLen = take
         }
     }
@@ -501,14 +522,14 @@ pub fn watchSockRead(
 ) {
     if core.coldVa == 0 || bytesRead == 0 { return }
     let cd = arch.virtSliceMut[CoreColdState](core.coldVa, 1)
-    if cd[0].netwatch.active == 0 || sIdx < 0 || sIdx >= netwatch.MAX_SOCK_SLOTS { return }
-    let slab = pm.sliceMut[netwatch.NetWatchSlab](cd[0].netwatch.slabPhys, 1)
-    let l7 = slab[0].socks[sIdx].l7Proto
+    if cd[0].netwatch.active == 0 || sIdx < 0 { return }
+    let l7 = netwatch.sockL7Proto(&cd[0].netwatch, pm, sIdx)
     var sampleBuf: [256]byte = [0; 256]
     var sampleLen = 0
     if l7 != netwatch.L7_PROTO_NONE && cr3 != 0 && userVa != 0 {
         let take = if bytesRead > u64(256) { 256 } else { int(bytesRead) }
-        if uaccess.copyFromUser(pm, cr3, userVa, mut &sampleBuf[0..take]) {
+        // Use copyFromUserRamNoAlloc: strictly rejects PTE_MMIO BARs & PTE_DEMAND pages!
+        if uaccess.copyFromUserRamNoAlloc(pm, cr3, userVa, mut &sampleBuf[0..take]) {
             sampleLen = take
         }
     }
@@ -539,6 +560,7 @@ pub fn watchNvmeComplete(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int
 }
 
 // Per-tick M:N-safe queue-correlated WLM delay attribution for active services on this core.
+// Single O(tcbLoopEnd) pass over TCBs (no O(MAX_WLM_SVCS * tcbLoopEnd) nested scan!).
 pub fn watchSampleWlmTick(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
     if core.coldVa == 0 { return }
     let cd = arch.virtSliceMut[CoreColdState](core.coldVa, 1)
@@ -546,42 +568,57 @@ pub fn watchSampleWlmTick(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
     let slab = pm.sliceMut[netwatch.NetWatchSlab](cd[0].netwatch.slabPhys, 1)
     let nSvc = if int(slab[0].wlmSvcCount) > netwatch.MAX_WLM_SVCS { netwatch.MAX_WLM_SVCS } else { int(slab[0].wlmSvcCount) }
     if nSvc == 0 { return }
+
+    var anyInflight = false
+    for w in 0..nSvc {
+        if slab[0].wlmSvcs[w].used != 0 && slab[0].wlmSvcs[w].inflightInbound > u32(0) {
+            anyInflight = true
+            break
+        }
+    }
+
+    var runCnt: [48]u32  = [0; 48]
+    var rqCnt: [48]u32   = [0; 48]
+    var lockCnt: [48]u32 = [0; 48]
+    if anyInflight {
+        let activeSlot = core.activeSlot()
+        let loopEnd = core.tcbLoopEnd()
+        for i in 0..loopEnd {
+            let t = core.tcbPtrRo(i)
+            var kind: byte = 0 // 1=running, 2=runnable, 3=lockWait
+            match t[0].state {
+                tcb.TaskState.Free, tcb.TaskState.Zombie { continue }
+                tcb.TaskState.Ready { kind = if i == activeSlot { byte(1) } else { byte(2) } }
+                tcb.TaskState.Running { kind = byte(1) }
+                tcb.TaskState.Waiting {
+                    match t[0].cont {
+                        tcb.SyscallCont.WaitFutex(_, _, _, _) { kind = byte(3) }
+                        else { continue }
+                    }
+                }
+                else { continue }
+            }
+            if i == activeSlot { kind = byte(1) }
+            let sid = core.getServiceCtx(pm, i).serviceId
+            for w in 0..nSvc {
+                if slab[0].wlmSvcs[w].used != 0 && slab[0].wlmSvcs[w].serviceId == sid {
+                    if kind == byte(1) { runCnt[w] += u32(1) }
+                    else if kind == byte(2) { rqCnt[w] += u32(1) }
+                    else if kind == byte(3) { lockCnt[w] += u32(1) }
+                    break
+                }
+            }
+        }
+    }
+
     let nowNs = telemetryNowNs(core)
-    let activeSlot = core.activeSlot()
-    let loopEnd = core.tcbLoopEnd()
     for w in 0..nSvc {
         if slab[0].wlmSvcs[w].used == 0 { continue }
         let svcId = slab[0].wlmSvcs[w].serviceId
         let qos   = slab[0].wlmSvcs[w].qosClass
-        if slab[0].wlmSvcs[w].inflightInbound == u32(0) {
-            let _ = netwatch.sampleWlmServiceTick(&cd[0].netwatch, mut &cd[0].telemetry, pm, nowNs, svcId, qos, u32(0), u32(0), u32(0), false)
-            continue
-        }
-        var running: u32  = 0
-        var runnable: u32 = 0
-        var lockWait: u32 = 0
-        for i in 0..loopEnd {
-            let t = core.tcbPtrRo(i)
-            match t[0].state {
-                tcb.TaskState.Free, tcb.TaskState.Zombie { continue }
-                else {}
-            }
-            if core.getServiceCtx(pm, i).serviceId != svcId { continue }
-            if i == activeSlot {
-                running += u32(1)
-            } else {
-                match t[0].state {
-                    tcb.TaskState.Ready { runnable += u32(1) }
-                    tcb.TaskState.Waiting {
-                        match t[0].cont {
-                            tcb.SyscallCont.WaitFutex(_, _, _, _) { lockWait += u32(1) }
-                            else {}
-                        }
-                    }
-                    else {}
-                }
-            }
-        }
-        let _ = netwatch.sampleWlmServiceTick(&cd[0].netwatch, mut &cd[0].telemetry, pm, nowNs, svcId, qos, running, runnable, lockWait, false)
+        let _ = netwatch.sampleWlmServiceTick(
+            &cd[0].netwatch, mut &cd[0].telemetry, pm, nowNs, svcId, qos,
+            runCnt[w], rqCnt[w], lockCnt[w], false
+        )
     }
 }

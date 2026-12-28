@@ -8,6 +8,7 @@
 
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -260,26 +261,24 @@ fn main() {
 
 def main():
     with tempfile.TemporaryDirectory(prefix="lexwatch_p5_") as td:
-        # 1. Kernel Tier-1 Ring-0 %rbp walk + Zero-Lock Gate
-        harness_lxl = os.path.join(KDIR, "watch_p5_tests.lxl")
+        # 1. Kernel Tier-1 Ring-0 %rbp walk + Zero-Lock Gate (isolated copy in td — never dirty tracked dirs!)
+        kcopy = os.path.join(td, "kernel")
+        shutil.copytree(KDIR, kcopy)
+        harness_lxl = os.path.join(kcopy, "watch_p5_tests.lxl")
         c_gen = os.path.join(td, "watch_p5.c")
         obj_p = os.path.join(td, "watch_p5.o")
         drv_c = os.path.join(td, "drv.c")
         exe_k = os.path.join(td, "watch_p5_k")
-        try:
-            with open(harness_lxl, "w") as f:
-                f.write(HARNESS_LXL)
-            cp = subprocess.run([LXLC, harness_lxl, "--kernel", "--emit-c",
-                                 "-L", os.path.join(ROOT, "lexell", "kernel-poc", "lib")],
-                                capture_output=True, text=True)
-            if cp.returncode != 0:
-                print("FAIL: lxlc --kernel failed:\n" + cp.stdout + cp.stderr)
-                sys.exit(1)
-            with open(c_gen, "w") as f:
-                f.write(cp.stdout)
-        finally:
-            if os.path.exists(harness_lxl):
-                os.unlink(harness_lxl)
+        with open(harness_lxl, "w") as f:
+            f.write(HARNESS_LXL)
+        cp = subprocess.run([LXLC, harness_lxl, "--kernel", "--emit-c",
+                             "-L", os.path.join(ROOT, "lexell", "kernel-poc", "lib")],
+                            capture_output=True, text=True)
+        if cp.returncode != 0:
+            print("FAIL: lxlc --kernel failed:\n" + cp.stdout + cp.stderr)
+            sys.exit(1)
+        with open(c_gen, "w") as f:
+            f.write(cp.stdout)
 
         cc = subprocess.run(["gcc", "-O2", "-c", "-o", obj_p, c_gen], capture_output=True, text=True)
         if cc.returncode != 0:
@@ -317,13 +316,13 @@ def main():
             sys.exit(1)
         print(rk.stdout.strip())
 
-        # 2. Tier-2 User-Space .eh_frame flat table on real -O2 -fomit-frame-pointer ELF
+        # 2. Tier-2 User-Space .eh_frame flat table on real -O2 -fomit-frame-pointer ELF (default async unwind tables!)
         nofp_c = os.path.join(td, "fixture_nofp.c")
         nofp_bin = os.path.join(td, "fixture_nofp")
         with open(nofp_c, "w") as f:
             f.write(FIXTURE_NOFP_C)
-        cf = subprocess.run(["gcc", "-O2", "-fomit-frame-pointer", "-fno-asynchronous-unwind-tables",
-                             "-funwind-tables", "-o", nofp_bin, nofp_c], capture_output=True, text=True)
+        cf = subprocess.run(["gcc", "-O2", "-fomit-frame-pointer", "-fasynchronous-unwind-tables",
+                             "-o", nofp_bin, nofp_c], capture_output=True, text=True)
         if cf.returncode != 0:
             print("FAIL: compile fixture_nofp.c:\n" + cf.stderr)
             sys.exit(1)
@@ -353,18 +352,16 @@ def main():
         with open(triage_doc_path, "w") as f:
             f.write(ru.stdout)
 
-        val_lxl = os.path.join(LEXVIEW_ENGINE, "_lexwatch_ui_val.lxl")
+        lv_copy = os.path.join(td, "lexview_engine")
+        shutil.copytree(LEXVIEW_ENGINE, lv_copy)
+        val_lxl = os.path.join(lv_copy, "_lexwatch_ui_val.lxl")
         val_bin = os.path.join(td, "lexview_validator")
-        try:
-            with open(val_lxl, "w") as f:
-                f.write(LEXVIEW_VALIDATOR_LXL)
-            bv = subprocess.run([LXLC, "-O", "-o", val_bin, val_lxl], capture_output=True, text=True)
-            if bv.returncode != 0:
-                print("FAIL: building LexView validator:\n" + bv.stdout + bv.stderr)
-                sys.exit(1)
-        finally:
-            if os.path.exists(val_lxl):
-                os.unlink(val_lxl)
+        with open(val_lxl, "w") as f:
+            f.write(LEXVIEW_VALIDATOR_LXL)
+        bv = subprocess.run([LXLC, "-O", "-o", val_bin, val_lxl], capture_output=True, text=True)
+        if bv.returncode != 0:
+            print("FAIL: building LexView validator:\n" + bv.stdout + bv.stderr)
+            sys.exit(1)
 
         rv = subprocess.run([val_bin, LEXWATCH_LEXSH, triage_doc_path], capture_output=True, text=True)
         if rv.returncode != 0:

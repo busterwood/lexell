@@ -22,11 +22,13 @@ EDGE_LXL = os.path.join(ROOT, "lexell", "kernel-poc", "user", "lexwatch_edge.lxl
 
 PROM_BODY = """# HELP pg_stat_statements_calls_total Total SQL calls
 # TYPE pg_stat_statements_calls_total counter
-pg_stat_statements_calls_total{db="checkout",op="select"} 18420
+pg_stat_statements_calls_total{db="checkout",op="select"} 1.842e+04
 # HELP cache_hit_ratio L1 cache hit ratio
 # TYPE cache_hit_ratio gauge
-cache_hit_ratio{pool="orders"} 0.982
+cache_hit_ratio{pool="orders",path="/orders/{id}"} 0.982
 business_checkout_usd_total{region="iad"} 45210.75
+http_duration_bucket{le="+Inf"} +Inf
+gc_pause_seconds{gen="young"} 2.5E-2
 """
 
 

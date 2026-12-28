@@ -25,10 +25,12 @@ extern "c" fn cWrite(fd: i32, buf: &[byte], count: int): int as "write"
 extern "c" fn cWaitpid(pid: i32, status: mut &i32, opts: i32): i32 as "waitpid"
 extern "c" fn cExit(code: i32): never as "_exit"
 
-pub const FLIGHT_RING_CAP: int    = 65536     // 64 KiB circular flight-recorder buffer
-pub const MAX_STACK_DUMP: int     = 16384     // 16 KiB raw top-of-stack dump
-pub const MAX_APP_FRAMES: int     = 10        // TopApplicationFrames[0..10]
-pub const HOURLY_RESAMPLE_NS: u64 = 3_600_000_000_000 // 1 hour in ns
+pub const FLIGHT_RING_CAP: int      = 65536     // 64 KiB circular flight-recorder buffer
+pub const MAX_STACK_DUMP: int       = 16384     // 16 KiB raw top-of-stack dump
+pub const MAX_APP_FRAMES: int       = 10        // TopApplicationFrames[0..10]
+pub const MAX_STORED_SNAPSHOTS: int = 256       // bounded FFDC snapshot ring
+pub const MAX_DAE_BUCKETS: int      = 4096      // bounded DAE signature table
+pub const HOURLY_RESAMPLE_NS: u64   = 3_600_000_000_000 // 1 hour in ns
 
 pub const FFDC_EV_SYSCALL: byte = 1
 pub const FFDC_EV_IO_ERR: byte  = 2
@@ -44,6 +46,8 @@ pub type CrashFrame = record {
 pub type FlightRecorder = record {
     pub buf: []byte
     pub head: int
+    pub tail: int           // always points to the start of the oldest INTACT binary record!
+    pub usedBytes: int      // intact bytes in [tail..head)
     pub totalWritten: int
     pub eventCount: u64
 }
@@ -52,8 +56,31 @@ pub fn newFlightRecorder(): FlightRecorder {
     return FlightRecorder{
         buf: array(FLIGHT_RING_CAP, byte(0)),
         head: 0,
+        tail: 0,
+        usedBytes: 0,
         totalWritten: 0,
         eventCount: 0
+    }
+}
+
+fn (fr: &FlightRecorder) ringU16LE(pos: int): int {
+    let lo = int(fr.buf[pos & (FLIGHT_RING_CAP - 1)])
+    let hi = int(fr.buf[(pos + 1) & (FLIGHT_RING_CAP - 1)])
+    return lo | (hi << 8)
+}
+
+fn (fr: mut &FlightRecorder) evictOldestFor(need: int) {
+    while fr.usedBytes + need > FLIGHT_RING_CAP && fr.usedBytes >= 15 {
+        let dlen = fr.ringU16LE(fr.tail + 1)
+        let recSz = 15 + dlen
+        if recSz <= 0 || recSz > fr.usedBytes {
+            // Corrupted framing safety fallback: reset ring cleanly.
+            fr.tail = fr.head
+            fr.usedBytes = 0
+            break
+        }
+        fr.tail = (fr.tail + recSz) & (FLIGHT_RING_CAP - 1)
+        fr.usedBytes -= recSz
     }
 }
 
@@ -64,6 +91,7 @@ fn (fr: mut &FlightRecorder) appendBytes(data: &[byte]) {
         fr.buf[fr.head] = data[i]
         fr.head = (fr.head + 1) & (FLIGHT_RING_CAP - 1)
     }
+    fr.usedBytes += n
     fr.totalWritten += n
 }
 
@@ -73,8 +101,11 @@ fn putU64LE(buf: mut &[]byte, off: int, v: u64) {
 }
 
 // Append a compact binary breadcrumb: [kind:1][len:2 LE][tsNs:8 LE][arg0:4 LE][payload...]
+// Advances fr.tail across whole oldest records before overwriting so snapshotBytes() is ALWAYS frame-aligned!
 pub fn (fr: mut &FlightRecorder) recordEvent(kind: byte, tsNs: u64, arg0: u32, detail: &[byte]) {
     let dlen = if len(detail) > 2048 { 2048 } else { len(detail) }
+    let recSz = 15 + dlen
+    fr.evictOldestFor(recSz)
     var hdr = array(15, byte(0))
     hdr[0] = kind
     binary.setU16LE(mut &hdr, 1, dlen)
@@ -109,16 +140,31 @@ pub fn (fr: mut &FlightRecorder) recordStderr(tsNs: u64, chunk: &[byte]) {
     fr.recordEvent(FFDC_EV_STDERR, tsNs, u32(len(chunk)), chunk)
 }
 
-// Chronological snapshot of the 64 KiB circular ring.
+// Chronological, record-boundary-aligned snapshot of the 64 KiB circular ring.
 pub fn (fr: &FlightRecorder) snapshotBytes(): []byte {
-    let avail = if fr.totalWritten < FLIGHT_RING_CAP { fr.totalWritten } else { FLIGHT_RING_CAP }
+    let avail = fr.usedBytes
     var out = array(avail, byte(0))
     if avail == 0 { return out }
-    let start = if fr.totalWritten < FLIGHT_RING_CAP { 0 } else { fr.head }
     for i in 0..avail {
-        out[i] = fr.buf[(start + i) & (FLIGHT_RING_CAP - 1)]
+        out[i] = fr.buf[(fr.tail + i) & (FLIGHT_RING_CAP - 1)]
     }
     return out
+}
+
+// Validate & count intact binary records in a FlightRecorder snapshot (-1 if framing is broken).
+pub fn countFramedFlightRecords(snap: &[byte]): int {
+    var pos = 0
+    var count = 0
+    while pos < len(snap) {
+        if pos + 15 > len(snap) { return -1 }
+        let kind = snap[pos]
+        if kind < FFDC_EV_SYSCALL || kind > FFDC_EV_STDERR { return -1 }
+        let dlen = int(snap[pos + 1]) | (int(snap[pos + 2]) << 8)
+        if pos + 15 + dlen > len(snap) { return -1 }
+        pos += 15 + dlen
+        count += 1
+    }
+    return count
 }
 
 // Synchronous supervisor pipe flush before FFDC sealing: drains ALL unread bytes until EOF.
@@ -204,11 +250,12 @@ pub fn computeSymptomHash(buildId: &[byte], sigOrExit: int, frames: &[]CrashFram
 // ---- Exponential DAE Re-Sampling & Manual Override Engine
 
 pub fn isExponentialSampleCount(n: u64): bool {
-    if n == u64(1) || n == u64(10) || n == u64(100) || n == u64(1000) ||
-       n == u64(10000) || n == u64(100000) || n == u64(1000000) {
-        return true
+    if n == u64(0) { return false }
+    var p: u64 = 1
+    while p < n && p <= u64(1_000_000_000_000_000_000) {
+        p = p * u64(10)
     }
-    return false
+    return p == n
 }
 
 pub type FfdcSnapshot = record {
@@ -303,23 +350,24 @@ pub fn (dae: mut &DaeEngine) recordCrash(
 
     var reasonCode: byte = 0
     var reasonStr = ""
-    if manual {
-        reasonCode = byte(3)
-        reasonStr = "manual"
-        dae.manualOverrides.remove(&serviceId)
-    } else if isExp {
+    if isExp {
         reasonCode = byte(1)
         reasonStr = "exp"
     } else if isHourly {
         reasonCode = byte(2)
         reasonStr = "hourly"
+    } else if manual {
+        // Only consume one-shot manual override when exp/hourly would not have captured already!
+        reasonCode = byte(3)
+        reasonStr = "manual"
+        dae.manualOverrides.remove(&serviceId)
     }
 
     if reasonCode != byte(0) {
         bucket.lastFullDumpNs = nowNs
         bucket.fullDumpCount = bucket.fullDumpCount +% u64(1)
         dae.totalFullDumps = dae.totalFullDumps +% u64(1)
-        append(mut &dae.snapshots, FfdcSnapshot{
+        let snapRec = FfdcSnapshot{
             symptomHash: sh,
             serviceId: serviceId,
             occurrence: bucket.count,
@@ -329,11 +377,20 @@ pub fn (dae: mut &DaeEngine) recordCrash(
             flightBytes: fr.snapshotBytes(),
             stackTopBytes: cloneSliceCapped(stackTopRaw, MAX_STACK_DUMP),
             stderrTail: cloneSliceCapped(stderrTail, 65536)
-        })
+        }
+        if len(dae.snapshots) >= MAX_STORED_SNAPSHOTS {
+            // Bounded ring eviction of oldest snapshot.
+            let slot = int((dae.totalFullDumps -% u64(1)) % u64(MAX_STORED_SNAPSHOTS))
+            dae.snapshots[slot] = snapRec
+        } else {
+            append(mut &dae.snapshots, snapRec)
+        }
     }
 
     let occ = bucket.count
-    dae.buckets.put(sh, bucket)
+    if dae.buckets.size() < MAX_DAE_BUCKETS || dae.buckets.get(&sh).isSome() {
+        dae.buckets.put(sh, bucket)
+    }
     return DaeDecision{
         symptomHash: sh,
         occurrence: occ,
@@ -393,6 +450,16 @@ fn runSelfTest(): int {
     if len(snap) > FLIGHT_RING_CAP || !bytesContainsAscii(&snap, "checkout.ChargeOrder:88") {
         eprintln("ffdc selftest: flight recorder missing flushed stderr panic!")
         return 4
+    }
+    // M4: Wrap FlightRecorder past 64 KiB and verify binary record framing stays 100% intact!
+    for w in 0..4000 {
+        fr.recordSyscall(u64(4_000_000 + w * 10), u32(w & 255), i32(0))
+    }
+    let wrappedSnap = fr.snapshotBytes()
+    let framedCnt = countFramedFlightRecords(&wrappedSnap)
+    if framedCnt <= 0 {
+        eprintln("ffdc selftest: wrapped FlightRecorder binary framing broken!")
+        return 41
     }
 
     // 2. Smart SymptomHash: distinct bugs sharing panic wrappers MUST NOT collide!
