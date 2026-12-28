@@ -368,6 +368,19 @@ pub fn emitVipLeaseFlip(
     )
 }
 
+fn readLeU64(b: &[byte], off: int): u64 {
+    var v: u64 = 0
+    for i in 0..8 {
+        v = v | (u64(b[off + i]) << (i * 8))
+    }
+    return v
+}
+
+// Phase 5 Tier-1 Ring-0 Fast Path: safe, non-faulting %rbp frame-pointer walk.
+// Walks at most 8 frames (2 x REC_PROFILE_STACK records, 4 PCs each — zero 8 KiB stack copies)
+// using uaccess.copyFromUserRamNoAlloc (rejects PTE_MMIO, PTE_DEMAND, unmapped & non-canonical).
+// Sets REC_F_TRUNCATED on REC_PROFILE_TICK if the frame chain stops early (e.g. -fomit-frame-pointer)
+// so user-space LexWatch engages Tier-2 pre-parsed .eh_frame/.sframe flat unwind tables.
 pub fn emitProfileTick(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int) {
     if core.coldVa == 0 || idx < 0 || idx >= core.tcbLoopEnd() { return }
     let cd = arch.virtSliceMut[CoreColdState](core.coldVa, 1)
@@ -375,12 +388,69 @@ pub fn emitProfileTick(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int) 
     let t = core.tcbPtrRo(idx)
     let tid = u32(t[0].id)
     let pid = if t[0].tgid != 0 { u32(t[0].tgid) } else { tid }
+    let rip = t[0].regs.rip
+    let rsp = t[0].regs.rsp
+    let startRbp = t[0].regs.rbp
+    let cr3 = arch.cr3Phys(t[0].regs.cr3)
+    let qos = t[0].enclave.qosClass
     let sctx = core.getServiceCtx(pm, idx)
-    let payload = telemetry.encodeProfileTick(pid, tid, t[0].regs.rip, t[0].regs.rsp, t[0].regs.rbp)
-    let _ = cd[0].telemetry.emitSample(
-        pm, telemetryNowNs(core), sctx.serviceId, telemetry.makeInstanceId(sctx.serviceGen, pid),
-        t[0].enclave.qosClass, telemetry.REC_PROFILE_TICK, u16(0), byte(32), payload
+    let tsNs = telemetryNowNs(core)
+    let instId = telemetry.makeInstanceId(sctx.serviceGen, pid)
+
+    // Safe non-faulting %rbp walk (up to 8 caller PCs).
+    var pcs: [8]u64 = [0; 8]
+    var depth: int = 0
+    var truncated: bool = false
+    if cr3 != 0 && startRbp >= u64(0x1000) && (startRbp & u64(7)) == u64(0) {
+        var rbp = startRbp
+        var pair: [16]byte = [0; 16]
+        for _step in 0..8 {
+            if !uaccess.copyFromUserRamNoAlloc(pm, cr3, rbp, mut &pair) {
+                truncated = true
+                break
+            }
+            let nextRbp = readLeU64(&pair, 0)
+            let retRip  = readLeU64(&pair, 8)
+            if retRip == 0 || retRip >= u64(0x0000_8000_0000_0000) {
+                truncated = true
+                break
+            }
+            pcs[depth] = retRip
+            depth += 1
+            if nextRbp == 0 { break }
+            if nextRbp <= rbp || (nextRbp - rbp) > u64(65536) || (nextRbp & u64(7)) != u64(0) {
+                truncated = true
+                break
+            }
+            rbp = nextRbp
+        }
+    } else if cr3 != 0 {
+        // Non-zero CR3 with invalid/omitted %rbp -> signal Tier-2 .eh_frame fallback needed.
+        truncated = true
+    }
+
+    let tickFlags: u16 = if truncated { telemetry.REC_F_TRUNCATED } else { u16(0) }
+    let payload = telemetry.encodeProfileTick(pid, tid, rip, rsp, startRbp)
+    let _t = cd[0].telemetry.emitSample(
+        pm, tsNs, sctx.serviceId, instId, qos,
+        telemetry.REC_PROFILE_TICK, tickFlags, byte(32), payload
     )
+    if depth > 0 {
+        let p0 = telemetry.encodeProfileStack4(pcs[0], pcs[1], pcs[2], pcs[3])
+        let n0 = if depth > 4 { 4 } else { depth }
+        let _s0 = cd[0].telemetry.emitSample(
+            pm, tsNs, sctx.serviceId, instId, qos,
+            telemetry.REC_PROFILE_STACK, tickFlags, byte(n0 * 8), p0
+        )
+    }
+    if depth > 4 {
+        let p1 = telemetry.encodeProfileStack4(pcs[4], pcs[5], pcs[6], pcs[7])
+        let n1 = depth - 4
+        let _s1 = cd[0].telemetry.emitSample(
+            pm, tsNs, sctx.serviceId, instId, qos,
+            telemetry.REC_PROFILE_STACK, tickFlags, byte(n1 * 8), p1
+        )
+    }
 }
 
 // ---- Phase 2: LexNet L4/L7 Golden Signals & M:N-Safe WLM Delay Hooks
