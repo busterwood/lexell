@@ -75,7 +75,7 @@ Yet today's standard cluster stack — Docker, Kubernetes, `etcd`, virtual netwo
 
 **The problem today:** Letting one microservice talk to another in Kubernetes drags in extra DNS clusters, virtual network overlays, thousands of firewall rules, and "sidecar" proxy servers attached to every app. Worse, when an urgent customer checkout call lands on a server that is busy running a background batch report, the urgent request gets stuck waiting in line.
 
-**How LexPlex solves it:** Service discovery and routing are built straight in. Deploy a service named `payments`, and every app in the cluster can immediately connect to **`payments.lex`** using standard network code — resolved locally in **~1.7 milliseconds** with **zero proxy sidecars or virtual network layers**. LexPlex spreads new connections over the replicas on servers that are up, preferring one on the caller's own server, and tags network packets with their **priority level**, so urgent user requests jump ahead of background batch work even across different machines.
+**How LexPlex solves it:** Service discovery and routing are built straight in. Deploy a service named `payments`, and every app in the cluster can immediately connect to **`payments.lex`** using standard network code — resolved locally in **~1.7 milliseconds** with **zero proxy sidecars or virtual network layers**. LexPlex spreads new connections over a service's replicas and tags network packets with their **priority level**, so urgent user requests jump ahead of background batch work even across different machines.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexkernel-plex-lexwire-dark.svg">

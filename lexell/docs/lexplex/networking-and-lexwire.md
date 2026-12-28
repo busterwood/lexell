@@ -53,9 +53,10 @@ services:
 
 Only IPv4 addresses are answered. A name resolving says nothing about whether you may connect.
 
-With several replicas (`replicas:`), each new connection goes to one of those on a node that is
-up, and to one on the caller's own node when the choice is between equals. The choice does not
-follow how busy a node is.
+`replicas:` runs that many copies on the service's one node (`target_node`), on consecutive
+ports, and each new connection goes to one of them at random. A replica whose port does not listen
+gets none. LexPlex does not spread a service's replicas over nodes, and does not choose by how
+busy a node is.
 
 ## 2. Private localhost and ports
 
@@ -376,6 +377,7 @@ python3 lexell/kernel-poc/tests/test_lexnet_sim.py --seed 7 --case <name> --trac
   HTTP path, and no L7 routing or rewriting. If you need that, run an HTTP router as a service.
 - No fetching of cloud providers' or countries' address lists.
 - No UDP or QUIC ingress. No outside-first UDP server as a service.
+- All replicas of a service run on one node, so they add no resilience to losing that node.
 - Ordinary services do not move to another node when theirs fails; they start again when it
   does. Only a service deployed with a lease and a standby (`partitionPolicy` and `standbyNode`
   in a deploy request; `lex.yaml` has no field for them) fails over.
