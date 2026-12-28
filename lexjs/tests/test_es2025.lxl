@@ -1,0 +1,482 @@
+// test_es2025: Comprehensive Wave 2A.2 ES2023-2025 verification suite under LXL_CHECK=1 (0 leaks!).
+// Covers:
+//   1. WeakRef (deref, KeepDuringJob, Major GC clearing)
+//   2. FinalizationRegistry (register, unregister, Major GC cleanup microtask)
+//   3. True Ephemeron WeakMap & WeakSet (dead-key reclamation + ephemeron chain fixpoint)
+//   4. async function* (AsyncGenerator: next/return/throw, concurrent queue, await+yield+yield*) & for await..of
+//   5. Proxy 13/13 traps (incl. setPrototypeOf, isExtensible, preventExtensions) + Reflect
+//   6. Object.freeze / seal / preventExtensions / isFrozen / isSealed / isExtensible (strict, sloppy, dict, arrays, JIT/L2)
+//   7. Error.cause, AggregateError, Promise.any rejecting with real AggregateError
+//   8. ArrayBuffer.prototype (slice, resize, transfer, transferToFixedLength, detached, resizable, maxByteLength) + JIT safety
+//   9. Object.groupBy, Map.groupBy, Promise.try, Array.fromAsync
+//  10. Set.prototype (union, intersection, difference, symmetricDifference, isSubsetOf, isSupersetOf, isDisjointFrom)
+//  11. String.prototype (isWellFormed, toWellFormed)
+//  12. TypedArray.prototype (all 17 new methods incl. BigInt64Array/BigUint64Array)
+//  13. Well-Known Symbols (toPrimitive, isConcatSpreadable, unscopables, species, asyncIterator, matchAll)
+
+import "../js_val"
+import "../js_cage"
+import "../js_vm"
+import "../js_jit"
+
+fn assertTrue(c: bool, msg: &str) {
+    if !c { panic("FAIL test_es2025: " + msg) }
+}
+
+fn runJs(name: &str, src: &str, useJit: bool) {
+    var vm = js_vm.newVm()
+    vm.quietPrint = true
+    var jit = js_jit.newJitEngine()
+    let r = if useJit { js_jit.evalJit(mut &vm, mut &jit, src) } else { vm.eval(src) }
+    match r {
+        Ok(v) {
+            let s = vm.toStringLex(v)
+            if s != "PASS" {
+                let mode = if useJit { "JIT" } else { "Tier-0" }
+                jit.destroy()
+                vm.destroy()
+                panic("FAIL [" + mode + "] " + name + ": got '" + s + "'")
+            }
+        }
+        Err(msg) {
+            let mode = if useJit { "JIT" } else { "Tier-0" }
+            jit.destroy()
+            vm.destroy()
+            panic("ERROR [" + mode + "] " + name + ": " + msg)
+        }
+    }
+    jit.destroy()
+    vm.destroy()
+}
+
+fn runBoth(name: &str, src: &str) {
+    runJs(name, src, false)
+    runJs(name, src, true)
+    println("  [PASS] " + name + " (Tier-0 + JIT/L2)")
+}
+
+fn testWeakRefAndKeepDuringJob() {
+    var vm = js_vm.newVm()
+    vm.quietPrint = true
+    var jit = js_jit.newJitEngine()
+
+    let setup =
+        "var wrDead, wrLive;\n" +
+        "var keep = { tag: 'alive' };\n" +
+        "wrLive = new WeakRef(keep);\n" +
+        "(function() { let tmp = { tag: 'ephemeral' }; wrDead = new WeakRef(tmp); })();\n" +
+        "// During the same turn before microtask checkpoint, KeepDuringJob keeps wrDead target alive!\n" +
+        "(wrDead.deref() && wrDead.deref().tag === 'ephemeral' && wrLive.deref() === keep) ? 'OK' : 'BAD';\n"
+    let r1 = js_jit.evalJit(mut &vm, mut &jit, &setup)
+    match r1 {
+        Ok(v) { assertTrue(vm.toStringLex(v) == "OK", "WeakRef KeepDuringJob check failed: " + vm.toStringLex(v)) }
+        Err(e) { jit.destroy(); vm.destroy(); panic("WeakRef setup err: " + e) }
+    }
+
+    // Even if Major GC runs BEFORE draining microtasks, KeepDuringJob still holds tmp alive (if keepDuringJob not yet cleared)!
+    // evalJit drains microtasks at end of script, so keepDuringJob is now cleared — Major GC MUST reclaim tmp!
+    let _st1 = vm.h.collectImmixMajor(nullPtr(), nullPtr())
+    let _st2 = vm.h.collectImmixMajor(nullPtr(), nullPtr())
+
+    let checkAfter =
+        "if (wrDead.deref() !== undefined) 'FAIL:wrDead-still-alive';\n" +
+        "else if (wrLive.deref() !== keep) 'FAIL:wrLive-lost';\n" +
+        "else 'PASS';\n"
+    let r2 = js_jit.evalJit(mut &vm, mut &jit, &checkAfter)
+    match r2 {
+        Ok(v) { assertTrue(vm.toStringLex(v) == "PASS", "WeakRef Major GC check: " + vm.toStringLex(v)) }
+        Err(e) { jit.destroy(); vm.destroy(); panic("WeakRef verify err: " + e) }
+    }
+    jit.destroy()
+    vm.destroy()
+    println("  [PASS] WeakRef deref, KeepDuringJob, & Major GC clearing")
+}
+
+fn testFinalizationRegistryGc() {
+    var vm = js_vm.newVm()
+    vm.quietPrint = true
+    var jit = js_jit.newJitEngine()
+
+    let setup =
+        "var cleaned = [];\n" +
+        "var reg = new FinalizationRegistry(function(held) { cleaned.push(held); });\n" +
+        "var stayAlive = { k: 1 };\n" +
+        "var unregTok = {};\n" +
+        "reg.register(stayAlive, 'stay');\n" +
+        "(function() {\n" +
+        "  let gone1 = { k: 2 };\n" +
+        "  let gone2 = { k: 3 };\n" +
+        "  let gone3 = { k: 4 };\n" +
+        "  reg.register(gone1, 'held-1');\n" +
+        "  reg.register(gone2, 'held-2', unregTok);\n" +
+        "  reg.register(gone3, 'held-3');\n" +
+        "})();\n" +
+        "var u1 = reg.unregister(unregTok);\n" +
+        "var u2 = reg.unregister(unregTok);\n" +
+        "(u1 === true && u2 === false && cleaned.length === 0) ? 'OK' : 'BAD';\n"
+    let r1 = js_jit.evalJit(mut &vm, mut &jit, &setup)
+    match r1 {
+        Ok(v) { assertTrue(vm.toStringLex(v) == "OK", "FinalizationRegistry setup: " + vm.toStringLex(v)) }
+        Err(e) { jit.destroy(); vm.destroy(); panic("FR setup err: " + e) }
+    }
+
+    // Major GC detects gone1 and gone3 are dead and enqueues cleanup microtasks!
+    let _st = vm.h.collectImmixMajor(nullPtr(), nullPtr())
+    assertTrue(len(vm.h.pendingFinJobs) == 2, "expected 2 pending finalization jobs, got " + intToStr(len(vm.h.pendingFinJobs)))
+    vm.drainMicrotasks()
+    assertTrue(len(vm.h.pendingFinJobs) == 0, "pendingFinJobs must be empty after drainMicrotasks")
+
+    let verify =
+        "cleaned.sort().join(',') === 'held-1,held-3' ? 'PASS' : 'FAIL:' + cleaned.join(',');\n"
+    let r2 = js_jit.evalJit(mut &vm, mut &jit, &verify)
+    match r2 {
+        Ok(v) { assertTrue(vm.toStringLex(v) == "PASS", "FinalizationRegistry verify: " + vm.toStringLex(v)) }
+        Err(e) { jit.destroy(); vm.destroy(); panic("FR verify err: " + e) }
+    }
+    jit.destroy()
+    vm.destroy()
+    println("  [PASS] FinalizationRegistry register/unregister & Major GC cleanup microtask")
+}
+
+fn testEphemeronWeakMapWeakSet() {
+    var vm = js_vm.newVm()
+    vm.quietPrint = true
+    var jit = js_jit.newJitEngine()
+
+    // Test 1: Dead keys reclaimed on Major GC + Ephemeron chain k1 -> k2 -> { payload } survives while k1 is live!
+    let setup =
+        "var wm = new WeakMap();\n" +
+        "var ws = new WeakSet();\n" +
+        "var rootKey = { id: 'root' };\n" +
+        "(function() {\n" +
+        "  let midKey = { id: 'mid' };\n" +
+        "  let leafVal = { payload: 777 };\n" +
+        "  wm.set(rootKey, midKey);\n" +
+        "  wm.set(midKey, leafVal);\n" +
+        "  ws.add(rootKey);\n" +
+        "  ws.add(midKey);\n" +
+        "  // Add 200 unreachable keys + self-referential cycle keys\n" +
+        "  for (let i = 0; i < 200; i++) {\n" +
+        "    let dk = { n: i };\n" +
+        "    wm.set(dk, { self: dk, big: 'dead-' + i });\n" +
+        "    ws.add(dk);\n" +
+        "  }\n" +
+        "})();\n" +
+        "'OK';\n"
+    let r1 = js_jit.evalJit(mut &vm, mut &jit, &setup)
+    match r1 {
+        Ok(_) {}
+        Err(e) { jit.destroy(); vm.destroy(); panic("Ephemeron setup err: " + e) }
+    }
+
+    assertTrue(len(vm.h.weakMaps) >= 1, "weakMap pool allocated")
+    let wmIdx = len(vm.h.weakMaps) - 1
+    let wsIdx = len(vm.h.weakSets) - 1
+    assertTrue(len(vm.h.weakMaps[wmIdx].keys) == 202, "expected 202 keys before GC")
+    assertTrue(len(vm.h.weakSets[wsIdx].keys) == 202, "expected 202 WeakSet keys before GC")
+
+    // Major GC: ephemeron fixpoint must keep rootKey -> midKey -> leafVal alive, and reclaim all 200 dead keys!
+    let _st1 = vm.h.collectImmixMajor(nullPtr(), nullPtr())
+    assertTrue(vm.h.weakMaps[wmIdx].keyIdx.size() == 2, "expected exactly 2 live keys after Major GC, got " + intToStr(vm.h.weakMaps[wmIdx].keyIdx.size()))
+    assertTrue(vm.h.weakSets[wsIdx].keyIdx.size() == 2, "expected exactly 2 live WeakSet keys after Major GC, got " + intToStr(vm.h.weakSets[wsIdx].keyIdx.size()))
+
+    let checkChain =
+        "var m = wm.get(rootKey);\n" +
+        "var ok = (m && m.id === 'mid' && wm.get(m).payload === 777 && ws.has(rootKey) && ws.has(m));\n" +
+        "m = null; rootKey = null;\n" +
+        "ok ? 'OK' : 'BAD';\n"
+    let r2 = js_jit.evalJit(mut &vm, mut &jit, &checkChain)
+    match r2 {
+        Ok(v) { assertTrue(vm.toStringLex(v) == "OK", "Ephemeron chain check: " + vm.toStringLex(v)) }
+        Err(e) { jit.destroy(); vm.destroy(); panic("Ephemeron chain err: " + e) }
+    }
+
+    // Now rootKey is dropped -> Major GC MUST reclaim the entire chain (0 keys left)!
+    let _st2 = vm.h.collectImmixMajor(nullPtr(), nullPtr())
+    assertTrue(vm.h.weakMaps[wmIdx].keyIdx.size() == 0, "expected 0 WeakMap keys after dropping rootKey, got " + intToStr(vm.h.weakMaps[wmIdx].keyIdx.size()))
+    assertTrue(vm.h.weakSets[wsIdx].keyIdx.size() == 0, "expected 0 WeakSet keys after dropping rootKey, got " + intToStr(vm.h.weakSets[wsIdx].keyIdx.size()))
+
+    jit.destroy()
+    vm.destroy()
+    println("  [PASS] True Ephemeron WeakMap & WeakSet (202 -> 2 -> 0 keys across Major GC)")
+}
+
+fn testAsyncGeneratorsAndForAwait() {
+    let src =
+        "var out = '';\n" +
+        "async function* inner() {\n" +
+        "  yield await Promise.resolve(10);\n" +
+        "  yield 20;\n" +
+        "  return 99;\n" +
+        "}\n" +
+        "async function* outer() {\n" +
+        "  yield 1;\n" +
+        "  let r = yield* inner();\n" +
+        "  yield r;\n" +
+        "}\n" +
+        "(async () => {\n" +
+        "  let vals = [];\n" +
+        "  for await (const x of outer()) vals.push(x);\n" +
+        "  // Sync iterable of Promises\n" +
+        "  let syncVals = [];\n" +
+        "  for await (const x of [Promise.resolve('a'), 'b', Promise.resolve('c')]) syncVals.push(x);\n" +
+        "  // Concurrent next() queueing + return() + throw()\n" +
+        "  async function* seq() {\n" +
+        "    try {\n" +
+        "      yield await Promise.resolve(1);\n" +
+        "      yield await Promise.resolve(2);\n" +
+        "      yield 3;\n" +
+        "    } catch (e) {\n" +
+        "      yield 'caught:' + e;\n" +
+        "    }\n" +
+        "  }\n" +
+        "  let g = seq();\n" +
+        "  if (g[Symbol.asyncIterator]() !== g) { out = 'FAIL:sym'; return; }\n" +
+        "  let p1 = g.next();\n" +
+        "  let p2 = g.next();\n" +
+        "  let p3 = g.throw('boom');\n" +
+        "  let p4 = g.return('doneVal');\n" +
+        "  let rs = await Promise.all([p1, p2, p3, p4]);\n" +
+        "  let s = vals.join(',') + '|' + syncVals.join(',') + '|' + rs.map(r => r.value + ':' + r.done).join(',');\n" +
+        "  out = (s === '1,10,20,99|a,b,c|1:false,2:false,caught:boom:false,doneVal:true') ? 'PASS' : 'FAIL:' + s;\n" +
+        "})();\n"
+    // Run and inspect global `out` after drainMicrotasks
+    for mode in 0..2 {
+        var vm = js_vm.newVm()
+        vm.quietPrint = true
+        var jit = js_jit.newJitEngine()
+        let useJit = mode == 1
+        let r1 = if useJit { js_jit.evalJit(mut &vm, mut &jit, &src) } else { vm.eval(&src) }
+        match r1 {
+            Ok(_) {}
+            Err(e) { jit.destroy(); vm.destroy(); panic("async gen err: " + e) }
+        }
+        vm.drainMicrotasks()
+        let r2 = vm.eval("out")
+        match r2 {
+            Ok(v) { assertTrue(vm.toStringLex(v) == "PASS", "async gen check: " + vm.toStringLex(v)) }
+            Err(e) { jit.destroy(); vm.destroy(); panic("async gen read err: " + e) }
+        }
+        jit.destroy()
+        vm.destroy()
+    }
+    println("  [PASS] async function* (next/return/throw/yield*/queue) & for await..of (Tier-0 + JIT/L2)")
+}
+
+fn testProxy13AndIntegrity() {
+    runBoth("Proxy 13/13 traps + Reflect",
+        "var log = [];\n" +
+        "var target = function(a) { this.a = a; return a * 2; };\n" +
+        "target.x = 1;\n" +
+        "var p = new Proxy(target, {\n" +
+        "  get(t, k, r) { log.push('get:' + String(k)); return Reflect.get(t, k, r); },\n" +
+        "  set(t, k, v, r) { log.push('set:' + String(k)); return Reflect.set(t, k, v, r); },\n" +
+        "  has(t, k) { log.push('has:' + String(k)); return Reflect.has(t, k); },\n" +
+        "  deleteProperty(t, k) { log.push('del:' + String(k)); return Reflect.deleteProperty(t, k); },\n" +
+        "  ownKeys(t) { log.push('keys'); return Reflect.ownKeys(t); },\n" +
+        "  getOwnPropertyDescriptor(t, k) { log.push('gopd:' + String(k)); return Reflect.getOwnPropertyDescriptor(t, k); },\n" +
+        "  defineProperty(t, k, d) { log.push('def:' + String(k)); return Reflect.defineProperty(t, k, d); },\n" +
+        "  getPrototypeOf(t) { log.push('gpo'); return Reflect.getPrototypeOf(t); },\n" +
+        "  setPrototypeOf(t, pr) { log.push('spo'); return Reflect.setPrototypeOf(t, pr); },\n" +
+        "  isExtensible(t) { log.push('isExt'); return Reflect.isExtensible(t); },\n" +
+        "  preventExtensions(t) { log.push('prevExt'); return Reflect.preventExtensions(t); },\n" +
+        "  apply(t, th, args) { log.push('apply'); return Reflect.apply(t, th, args); },\n" +
+        "  construct(t, args, nt) { log.push('construct'); return Reflect.construct(t, args, nt); },\n" +
+        "});\n" +
+        "let v1 = p.x;\n" +
+        "p.y = 2;\n" +
+        "let h1 = 'x' in p;\n" +
+        "delete p.y;\n" +
+        "Object.keys(p);\n" +
+        "Object.getOwnPropertyDescriptor(p, 'x');\n" +
+        "Object.defineProperty(p, 'z', { value: 3, configurable: true });\n" +
+        "Object.getPrototypeOf(p);\n" +
+        "let np = { tag: 1 };\n" +
+        "Reflect.setPrototypeOf(p, np);\n" +
+        "let e1 = Reflect.isExtensible(p);\n" +
+        "let pe = Reflect.preventExtensions(p);\n" +
+        "let e2 = Object.isExtensible(p);\n" +
+        "let r1 = p(21);\n" +
+        "let r2 = new p(7);\n" +
+        "let traps = ['get:x','set:y','has:x','del:y','keys','gopd:x','def:z','gpo','spo','isExt','prevExt','isExt','apply','construct'];\n" +
+        "let allHit = traps.every(t => log.indexOf(t) >= 0);\n" +
+        "(allHit && v1 === 1 && h1 === true && e1 === true && pe === true && e2 === false && r1 === 42 && r2.a === 7) ? 'PASS' : 'FAIL:' + log.join(',');\n"
+    )
+
+    runBoth("Object.freeze/seal/preventExtensions (strict, sloppy, dict, arrays, hot JIT/L2)",
+        "var o1 = Object.preventExtensions({ a: 1 });\n" +
+        "o1.b = 2; o1.a = 10;\n" +
+        "var ok1 = (o1.a === 10 && !('b' in o1) && !Object.isExtensible(o1) && !Object.isSealed(o1) && !Object.isFrozen(o1));\n" +
+        "var o2 = Object.seal({ a: 1, b: 2 });\n" +
+        "o2.c = 3; o2.a = 20; delete o2.b;\n" +
+        "var ok2 = (o2.a === 20 && o2.b === 2 && !('c' in o2) && Object.isSealed(o2) && !Object.isFrozen(o2));\n" +
+        "var o3 = Object.freeze({ a: 1, b: 2 });\n" +
+        "o3.a = 99; o3.c = 3; delete o3.b;\n" +
+        "var ok3 = (o3.a === 1 && o3.b === 2 && !('c' in o3) && Object.isSealed(o3) && Object.isFrozen(o3));\n" +
+        "// Strict mode (lexically inherited by nested arrows) throws TypeError\n" +
+        "var ok4 = (function() { 'use strict'; function throws(fn) { try { fn(); return false; } catch (e) { return true; } } return throws(() => { o3.a = 5; }) && throws(() => { o3.newP = 1; }) && throws(() => { delete o2.a; }); })();\n" +
+        "// Hot JIT/L2 loop writing into frozen object & frozen array must NEVER mutate!\n" +
+        "function hotWriteObj(o) { for (let i = 0; i < 600; i++) o.a = i; return o.a; }\n" +
+        "function hotWriteArr(a) { for (let i = 0; i < 600; i++) a[0] = i; return a[0]; }\n" +
+        "var mutO = { a: 0 }; hotWriteObj(mutO);\n" +
+        "var frzO = Object.freeze({ a: 42 });\n" +
+        "var ok5 = (hotWriteObj(frzO) === 42 && frzO.a === 42);\n" +
+        "var mutA = [1, 2, 3]; hotWriteArr(mutA);\n" +
+        "var frzA = Object.freeze([10, 20, 30]);\n" +
+        "var ok6 = (hotWriteArr(frzA) === 10 && frzA[0] === 10 && frzA.length === 3);\n" +
+        "var pushThrew = false; try { frzA.push(40); } catch (e) { pushThrew = true; }\n" +
+        "(ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && pushThrew && frzA.length === 3) ? 'PASS' : 'FAIL:' + [ok1,ok2,ok3,ok4,ok5,ok6,pushThrew].join(',');\n"
+    )
+}
+
+fn testErrorsAndArrayBuffer() {
+    runBoth("Error.cause, AggregateError, & Promise.any",
+        "var root = new TypeError('bad input');\n" +
+        "var e1 = new Error('wrap', { cause: root });\n" +
+        "var ae = new AggregateError([new Error('e1'), new RangeError('e2')], 'all failed', { cause: 'net' });\n" +
+        "var ok1 = (e1.cause === root && Object.keys(e1).indexOf('cause') === -1);\n" +
+        "var ok2 = (ae instanceof AggregateError && ae instanceof Error && ae.name === 'AggregateError' && ae.message === 'all failed' && ae.errors.length === 2 && ae.cause === 'net' && Object.keys(ae).indexOf('errors') === -1);\n" +
+        "(ok1 && ok2) ? 'PASS' : 'FAIL:' + ok1 + ',' + ok2;\n"
+    )
+
+    // Promise.any rejects with real AggregateError
+    for mode in 0..2 {
+        var vm = js_vm.newVm()
+        vm.quietPrint = true
+        var jit = js_jit.newJitEngine()
+        let src =
+            "var res = '';\n" +
+            "Promise.any([Promise.reject('r1'), Promise.reject(42)]).catch(e => {\n" +
+            "  res = (e instanceof AggregateError && e.name === 'AggregateError' && e.errors.length === 2 && e.errors[0] === 'r1' && e.errors[1] === 42) ? 'PASS' : 'FAIL:' + e;\n" +
+            "});\n"
+        let r1 = if mode == 1 { js_jit.evalJit(mut &vm, mut &jit, &src) } else { vm.eval(&src) }
+        match r1 { Ok(_) {} Err(e) { jit.destroy(); vm.destroy(); panic(e) } }
+        vm.drainMicrotasks()
+        let r2 = vm.eval("res")
+        match r2 {
+            Ok(v) { assertTrue(vm.toStringLex(v) == "PASS", "Promise.any AggregateError: " + vm.toStringLex(v)) }
+            Err(e) { jit.destroy(); vm.destroy(); panic(e) }
+        }
+        jit.destroy()
+        vm.destroy()
+    }
+    println("  [PASS] Promise.any rejects with real AggregateError (Tier-0 + JIT/L2)")
+
+    runBoth("ArrayBuffer.prototype.{slice,resize,transfer,transferToFixedLength,detached,resizable,maxByteLength}",
+        "var ab = new ArrayBuffer(8, { maxByteLength: 32 });\n" +
+        "var u8 = new Uint8Array(ab);\n" +
+        "for (let i = 0; i < 8; i++) u8[i] = i + 10;\n" +
+        "var ok1 = (ab.byteLength === 8 && ab.maxByteLength === 32 && ab.resizable === true && ab.detached === false);\n" +
+        "var sl = new Uint8Array(ab.slice(2, 5));\n" +
+        "var ok2 = (sl.length === 3 && sl[0] === 12 && sl[2] === 14);\n" +
+        "ab.resize(16);\n" +
+        "var ok3 = (ab.byteLength === 16 && u8.length === 16 && u8[0] === 10 && u8[15] === 0);\n" +
+        "ab.resize(4);\n" +
+        "var ok4 = (ab.byteLength === 4 && u8.length === 4 && u8[3] === 13);\n" +
+        "var ab2 = ab.transfer(10);\n" +
+        "var ok5 = (ab.detached === true && ab.byteLength === 0 && u8.length === 0 && ab2.detached === false && ab2.byteLength === 10 && ab2.resizable === true && ab2.maxByteLength === 32);\n" +
+        "var v2 = new Uint8Array(ab2);\n" +
+        "var ok6 = (v2[0] === 10 && v2[3] === 13 && v2[9] === 0);\n" +
+        "// Hot JIT read on detached view must safely return undefined\n" +
+        "function readDetached(v) { let bad = 0; for (let i = 0; i < 400; i++) if (v[0] !== undefined) bad++; return bad; }\n" +
+        "var ok7 = (readDetached(u8) === 0);\n" +
+        "var ab3 = ab2.transferToFixedLength(6);\n" +
+        "var ok8 = (ab2.detached === true && ab3.resizable === false && ab3.byteLength === 6 && ab3.maxByteLength === 6 && new Uint8Array(ab3)[2] === 12);\n" +
+        "(ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8) ? 'PASS' : 'FAIL:' + [ok1,ok2,ok3,ok4,ok5,ok6,ok7,ok8].join(',');\n"
+    )
+}
+
+fn testEs2023To2025StdlibAndSymbols() {
+    runBoth("Object.groupBy, Map.groupBy, Promise.try, Set algebra, String well-formed",
+        "var g = Object.groupBy([1, 2, 3, 4, 5], x => x % 2 ? 'odd' : 'even');\n" +
+        "var mg = Map.groupBy(['aa', 'b', 'cc', 'd'], s => s.length);\n" +
+        "var ok1 = (Object.getPrototypeOf(g) === null && g.odd.join(',') === '1,3,5' && g.even.join(',') === '2,4' && mg.get(2).join(',') === 'aa,cc' && mg.get(1).join(',') === 'b,d');\n" +
+        "var s1 = new Set([1, 2, 3]);\n" +
+        "var s2 = new Set([2, 3, 4]);\n" +
+        "var setLike = { size: 2, has: x => x === 3 || x === 5, keys: () => [3, 5][Symbol.iterator]() };\n" +
+        "var ok2 = ([...s1.union(s2)].join(',') === '1,2,3,4' &&\n" +
+        "           [...s1.intersection(s2)].join(',') === '2,3' &&\n" +
+        "           [...s1.difference(s2)].join(',') === '1' &&\n" +
+        "           [...s1.symmetricDifference(s2)].join(',') === '1,4' &&\n" +
+        "           new Set([1, 2]).isSubsetOf(s1) === true &&\n" +
+        "           s1.isSupersetOf(new Set([2, 3])) === true &&\n" +
+        "           new Set([1, 2]).isDisjointFrom(new Set([3, 4])) === true &&\n" +
+        "           [...s1.intersection(setLike)].join(',') === '3');\n" +
+        "var ok3 = ('hello'.isWellFormed() === true && 'a\\uD800b'.isWellFormed() === false && 'a\\uD800b'.toWellFormed() === 'a\\uFFFDb' && '\\uD83D\\uDE00'.isWellFormed() === true && '\\uDC00'.toWellFormed() === '\\uFFFD');\n" +
+        "(ok1 && ok2 && ok3) ? 'PASS' : 'FAIL:' + [ok1,ok2,ok3].join(',');\n"
+    )
+
+    // Promise.try + Array.fromAsync (async)
+    for mode in 0..2 {
+        var vm = js_vm.newVm()
+        vm.quietPrint = true
+        var jit = js_jit.newJitEngine()
+        let src =
+            "var res = '';\n" +
+            "(async () => {\n" +
+            "  let a = await Promise.try((x, y) => x + y, 19, 23);\n" +
+            "  let caught = '';\n" +
+            "  try { await Promise.try(() => { throw new Error('sync-boom'); }); } catch (e) { caught = e.message; }\n" +
+            "  async function* ag() { yield 1; yield 2; yield 3; }\n" +
+            "  let fa1 = await Array.fromAsync(ag(), x => x * 10);\n" +
+            "  let fa2 = await Array.fromAsync([Promise.resolve(5), 6]);\n" +
+            "  res = (a === 42 && caught === 'sync-boom' && fa1.join(',') === '10,20,30' && fa2.join(',') === '5,6') ? 'PASS' : 'FAIL';\n" +
+            "})();\n"
+        let r1 = if mode == 1 { js_jit.evalJit(mut &vm, mut &jit, &src) } else { vm.eval(&src) }
+        match r1 { Ok(_) {} Err(e) { jit.destroy(); vm.destroy(); panic(e) } }
+        vm.drainMicrotasks()
+        let r2 = vm.eval("res")
+        match r2 {
+            Ok(v) { assertTrue(vm.toStringLex(v) == "PASS", "Promise.try/Array.fromAsync: " + vm.toStringLex(v)) }
+            Err(e) { jit.destroy(); vm.destroy(); panic(e) }
+        }
+        jit.destroy()
+        vm.destroy()
+    }
+    println("  [PASS] Promise.try & Array.fromAsync (Tier-0 + JIT/L2)")
+
+    runBoth("TypedArray 17 new methods (incl. BigInt64Array)",
+        "var ta = new Int32Array([10, 20, 30, 20, 40]);\n" +
+        "var ok1 = (ta.at(-1) === 40 && ta.at(0) === 10 && ta.find(x => x > 15) === 20 && ta.findIndex(x => x > 25) === 2 && ta.findLast(x => x === 20) === 20 && ta.findLastIndex(x => x === 20) === 3);\n" +
+        "var ok2 = (ta.every(x => x >= 10) === true && ta.some(x => x === 30) === true && ta.reduce((a, b) => a + b, 0) === 120 && ta.reduceRight((a, b) => a + '-' + b, '') === '-40-20-30-20-10' && ta.lastIndexOf(20) === 3);\n" +
+        "var cw = new Int32Array([1, 2, 3, 4, 5]); cw.copyWithin(0, 3, 5);\n" +
+        "var ok3 = (cw.join(',') === '4,5,3,4,5');\n" +
+        "var ok4 = ([...ta.keys()].join(',') === '0,1,2,3,4' && [...ta.values()].join(',') === '10,20,30,20,40' && [...ta.entries()].map(e => e[0] + ':' + e[1]).join(',') === '0:10,1:20,2:30,3:20,4:40');\n" +
+        "var rev = ta.toReversed(); var srt = ta.toSorted((a, b) => b - a); var wth = ta.with(-2, 99);\n" +
+        "var ok5 = (rev.join(',') === '40,20,30,20,10' && srt.join(',') === '40,30,20,20,10' && wth.join(',') === '10,20,30,99,40' && ta[3] === 20);\n" +
+        "var bi = new BigInt64Array([3n, 1n, 2n]);\n" +
+        "var ok6 = (bi.at(-1) === 2n && bi.with(0, 9n).toReversed().join(',') === '2,1,9' && bi.toSorted().join(',') === '1,2,3');\n" +
+        "(ok1 && ok2 && ok3 && ok4 && ok5 && ok6) ? 'PASS' : 'FAIL:' + [ok1,ok2,ok3,ok4,ok5,ok6].join(',');\n"
+    )
+
+    runBoth("Well-Known Symbols (toPrimitive, isConcatSpreadable, unscopables, species, asyncIterator, matchAll)",
+        "var tp = { [Symbol.toPrimitive](hint) { return hint === 'number' ? 42 : hint === 'string' ? 'STR' : 'DEF'; } };\n" +
+        "var ok1 = (+tp === 42 && String(tp) === 'STR' && (tp + '!') === 'DEF!');\n" +
+        "var al = { 0: 'a', 1: 'b', length: 2, [Symbol.isConcatSpreadable]: true };\n" +
+        "var ns = [7, 8]; ns[Symbol.isConcatSpreadable] = false;\n" +
+        "var c = [0].concat(al, ns);\n" +
+        "var ok2 = (c.length === 4 && c[1] === 'a' && c[2] === 'b' && Array.isArray(c[3]) && c[3][0] === 7);\n" +
+        "var x = 'outer', y = 'outerY';\n" +
+        "var env = { x: 'inner', y: 'innerY', [Symbol.unscopables]: { x: true } };\n" +
+        "var ux = '', uy = '';\n" +
+        "with (env) { ux = x; uy = y; }\n" +
+        "var ok3 = (ux === 'outer' && uy === 'innerY');\n" +
+        "class MyArr extends Array { static get [Symbol.species]() { return Array; } }\n" +
+        "var ma = new MyArr(1, 2, 3); var mapped = ma.map(v => v * 2);\n" +
+        "var ok4 = (Array[Symbol.species] === Array && Promise[Symbol.species] === Promise && Uint8Array[Symbol.species] === Uint8Array && !(mapped instanceof MyArr) && mapped instanceof Array && mapped.join(',') === '2,4,6');\n" +
+        "var ok5 = (typeof Symbol.asyncIterator === 'symbol' && typeof Symbol.matchAll === 'symbol' && typeof Symbol.species === 'symbol' && typeof Symbol.unscopables === 'symbol' && typeof Symbol.toPrimitive === 'symbol' && typeof Symbol.isConcatSpreadable === 'symbol');\n" +
+        "(ok1 && ok2 && ok3 && ok4 && ok5) ? 'PASS' : 'FAIL:' + [ok1,ok2,ok3,ok4,ok5].join(',');\n"
+    )
+}
+
+fn main() {
+    println("=== LexJS Wave 2A.2 ES2023-2025 Comprehensive Test Suite ===")
+    testWeakRefAndKeepDuringJob()
+    testFinalizationRegistryGc()
+    testEphemeronWeakMapWeakSet()
+    testAsyncGeneratorsAndForAwait()
+    testProxy13AndIntegrity()
+    testErrorsAndArrayBuffer()
+    testEs2023To2025StdlibAndSymbols()
+    println("ALL test_es2025 PASSED!")
+}
