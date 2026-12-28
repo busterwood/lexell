@@ -1,0 +1,638 @@
+// test_pillar1: Architectural Phase 1 (Pillar 1) Comprehensive Soundness & Regression Suite (LXL_CHECK=1).
+// Covers:
+//   1. Direct Uniform DOM Get/Set/Method Fast Trampolines (TAG_DOM_NODE & SCHEMA_DOM_ELEMENT) in Tier-1 & L2:
+//      - Property get/set/method across argc 0..9 (stack buf <= 8 & overflow > 8)
+//      - Exceptions thrown from DOM get/set/method hooks
+//      - GC firing mid-DOM-call with live caller objects in registers & VM stack
+//      - Re-entrant JS event listeners invoked from dispatchEvent (including nested DOM calls)
+//      - Polymorphic receiver fallback (TAG_DOM_NODE / SCHEMA_DOM_ELEMENT / plain JS object)
+//      - DOM expando property shadowing native DOM method (callable & non-callable TypeError)
+//      - SCHEMA_DOM_ELEMENT prototype native/host methods + own-bag shadowing
+//   2. Uniform Direct Native & Host-Function Call ABI (jitDirectNatCall) in Tier-1 & L2:
+//      - Object.{keys,assign,create,is,hasOwn}, Array.{isArray,prototype.{map,forEach,filter,slice,join,sort}}
+//      - String.prototype.{slice,indexOf,replace,split,match,trim,toUpperCase}
+//      - Throwing natives, recursive re-entrant callbacks with GC pressure
+//      - Polymorphic native <-> jsFn transitions (OP_CALL and OP_CALL_METH)
+//      - Overridden prototype & static methods (Array.prototype.slice, Object.keys, String.prototype.trim)
+//      - Direct NAT_HOST_BASE host functions (standalone & methods, throwing, GC, re-entrant JS callback)
+//   3. Unified Inline Megamorphic Property Load Cache (megaProp / emitLdPropColdHelper) in Tier-1 & L2:
+//      - 10+ shapes: own inline (0..2), cap7 (3..6), overflow (slot >= 7), proto data, proto getter, missing
+//      - Property added/deleted after cache warm; prototype mutated invalidating protoEpoch
+//      - String-keyed element load o[k] across megamorphic shapes
+//      - SCHEMA_DICT (Object.create(null), non-enumerable keys, clean & dirty Object.prototype)
+//      - SCHEMA_SET / SCHEMA_MAP own-bag props vs prototype methods
+//      - ES6 derived-class closure bag superProto hops (zero cross-subclass aliasing)
+//   4. Mandatory invariant check: JitEngine.hotCursor == 12288.
+
+import "../js_val"
+import "../js_cage"
+import "../js_vm"
+import "../js_jit"
+
+fn assertTrue(c: bool, msg: &str) {
+    if !c { panic("FAIL test_pillar1: " + msg) }
+}
+
+// ---- Mock DOM & Host environment for Pillar 1 tests ----
+// Node IDs 1..16 have per-node state stored in a global JS object `__domStore` (allocated inside the VM),
+// or simple deterministic hook logic using vm.h/vm APIs (no global mutable Lexell state needed, 100% leak-free!).
+
+fn raiseMockErr(vm: mut &js_vm.Vm, msg: &str) {
+    let eOff = vm.h.allocCell(js_cage.SCHEMA_EMPTY, false, nullPtr(), nullPtr())
+    let pin = vm.h.pushTempRoot(js_val.valObj(eOff))
+    let msgV = vm.h.newStr(msg)
+    vm.h.setProp(js_val.asObjOff(vm.h.tempRoots[pin]), vm.h.internSym("message"), msgV)
+    vm.excVal = vm.h.tempRoots[pin]
+    vm.h.popTempRootsTo(pin)
+    vm.hasException = true
+}
+
+fn mockDomGet(vm: mut &js_vm.Vm, nodeId: u32, symId: u32): js_val.JsVal {
+    if nodeId == u32(7) { return js_val.JS_TOMBSTONE }
+    let nm = vm.h.symName(symId).clone()
+    if nm == "tagName" {
+        return vm.h.newStr("DIV")
+    }
+    if nm == "className" {
+        let storeV = vm.h.getProp(vm.h.globalOff, vm.h.internSym("__domCls"))
+        if js_val.isObj(storeV) {
+            let v = vm.h.arrayGet(js_val.asObjOff(storeV), int(nodeId))
+            if v != js_val.JS_HOLE { return v }
+        }
+        return vm.h.newStr("cls_" + intToStr(int(nodeId)))
+    }
+    if nm == "nodeId" {
+        return js_val.valInt(i32(nodeId))
+    }
+    if nm == "length" {
+        return js_val.valInt(i32(nodeId * u32(10)))
+    }
+    if nm == "throwGet" {
+        raiseMockErr(mut &vm, "mock dom get boom")
+        return js_val.JS_UNDEF
+    }
+    if nm == "gcGet" {
+        // Allocate many nursery objects to force minor GC mid-DOM-get!
+        for _i in 0..800 {
+            let _o = vm.h.allocCell(js_cage.SCHEMA_EMPTY, false, nullPtr(), nullPtr())
+        }
+        return vm.h.newStr("after_gc_" + intToStr(int(nodeId)))
+    }
+    if nm == "expandoFn" {
+        let fV = vm.h.getProp(vm.h.globalOff, vm.h.internSym("__domExpFn"))
+        if fV != js_val.JS_HOLE { return fV }
+        return js_val.JS_HOLE
+    }
+    if nm == "expandoNonFn" {
+        return js_val.valInt(i32(42))
+    }
+    return js_val.JS_HOLE
+}
+
+fn mockDomSet(vm: mut &js_vm.Vm, nodeId: u32, symId: u32, val: js_val.JsVal): bool {
+    let nm = vm.h.symName(symId).clone()
+    if nm == "className" {
+        let pin = vm.h.pushTempRoot(val)
+        let storeV = vm.h.getProp(vm.h.globalOff, vm.h.internSym("__domCls"))
+        if js_val.isObj(storeV) {
+            vm.h.arraySet(js_val.asObjOff(storeV), int(nodeId), vm.h.tempRoots[pin])
+        }
+        vm.h.popTempRootsTo(pin)
+        return true
+    }
+    if nm == "gcSet" {
+        let pin = vm.h.pushTempRoot(val)
+        for _i in 0..800 {
+            let _o = vm.h.allocCell(js_cage.SCHEMA_EMPTY, false, nullPtr(), nullPtr())
+        }
+        let storeV = vm.h.getProp(vm.h.globalOff, vm.h.internSym("__domCls"))
+        if js_val.isObj(storeV) {
+            vm.h.arraySet(js_val.asObjOff(storeV), int(nodeId), vm.h.tempRoots[pin])
+        }
+        vm.h.popTempRootsTo(pin)
+        return true
+    }
+    if nm == "throwSet" {
+        raiseMockErr(mut &vm, "mock dom set boom")
+        return true
+    }
+    return false
+}
+
+fn mockDomMeth(vm: mut &js_vm.Vm, nodeId: u32, symId: u32, args: &[js_val.JsVal]): js_val.JsVal {
+    let nm = vm.h.symName(symId).clone()
+    if nm == "appendChild" {
+        var sum = int(nodeId)
+        for i in 0..len(args) {
+            if js_val.isInt(args[i]) { sum += int(js_val.asInt(args[i])) }
+            else if js_val.isDomNode(args[i]) { sum += int(js_val.asDomNode(args[i])) * 100 }
+        }
+        return js_val.valInt(i32(sum))
+    }
+    if nm == "sumArgs" {
+        var total = int(nodeId) * 1000
+        for i in 0..len(args) {
+            total += int(vm.toInt32(args[i]))
+        }
+        return js_val.valInt(i32(total))
+    }
+    if nm == "throwMeth" {
+        raiseMockErr(mut &vm, "mock dom meth boom")
+        return js_val.JS_UNDEF
+    }
+    if nm == "gcMeth" {
+        var a0 = if len(args) > 0 { args[0] } else { js_val.JS_UNDEF }
+        let pin = vm.h.pushTempRoot(a0)
+        for _i in 0..1000 {
+            let _o = vm.h.allocCell(js_cage.SCHEMA_EMPTY, false, nullPtr(), nullPtr())
+        }
+        let live = vm.h.tempRoots[pin]
+        vm.h.popTempRootsTo(pin)
+        return live
+    }
+    if nm == "dispatchEvent" {
+        if len(args) >= 1 {
+            let cb = args[0]
+            var cbArgs: []js_val.JsVal = []
+            for i in 1..len(args) { append(mut &cbArgs, args[i]) }
+            let recv = js_val.valDomNode(nodeId)
+            match vm.callFn(cb, recv, &cbArgs) {
+                Ok(v) { return v }
+                Err(_) { return js_val.JS_UNDEF }
+            }
+        }
+        return js_val.JS_UNDEF
+    }
+    if nm == "lineTo" {
+        // Canvas-like method on SCHEMA_DOM_ELEMENT
+        let x = if len(args) >= 1 { int(vm.toInt32(args[0])) } else { 0 }
+        let y = if len(args) >= 2 { int(vm.toInt32(args[1])) } else { 0 }
+        return js_val.valInt(i32(int(nodeId) + x * 3 + y * 7))
+    }
+    return js_val.JS_UNDEF
+}
+
+fn mockHostDisp(vm: mut &js_vm.Vm, hostId: int, thisVal: js_val.JsVal, args: &[js_val.JsVal]): js_val.JsVal {
+    if hostId == 1 {
+        // hostSum: sum all int args (+ this.bias if obj)
+        var s = 0
+        if js_val.isObj(thisVal) {
+            let bv = vm.getPropSlow(thisVal, vm.h.internSym("bias"))
+            if js_val.isInt(bv) { s += int(js_val.asInt(bv)) }
+        }
+        for i in 0..len(args) { s += int(vm.toInt32(args[i])) }
+        return js_val.valInt(i32(s))
+    }
+    if hostId == 2 {
+        raiseMockErr(mut &vm, "host boom")
+        return js_val.JS_UNDEF
+    }
+    if hostId == 3 {
+        let a0 = if len(args) > 0 { args[0] } else { js_val.JS_UNDEF }
+        let pin = vm.h.pushTempRoot(a0)
+        for _i in 0..1000 {
+            let _o = vm.h.allocCell(js_cage.SCHEMA_EMPTY, false, nullPtr(), nullPtr())
+        }
+        let out = vm.h.tempRoots[pin]
+        vm.h.popTempRootsTo(pin)
+        return out
+    }
+    if hostId == 4 {
+        // Re-entrant JS callback host function
+        if len(args) >= 1 {
+            let cb = args[0]
+            var cbArgs: []js_val.JsVal = []
+            for i in 1..len(args) { append(mut &cbArgs, args[i]) }
+            match vm.callFn(cb, thisVal, &cbArgs) {
+                Ok(v) { return v }
+                Err(_) { return js_val.JS_UNDEF }
+            }
+        }
+        return js_val.JS_UNDEF
+    }
+    if hostId == 5 {
+        // Canvas-like host method on SCHEMA_DOM_ELEMENT
+        let x = if len(args) >= 1 { int(vm.toInt32(args[0])) } else { 0 }
+        let y = if len(args) >= 2 { int(vm.toInt32(args[1])) } else { 0 }
+        return js_val.valInt(i32(x * 11 + y * 13))
+    }
+    return js_val.JS_UNDEF
+}
+
+fn installMockEnv(vm: mut &js_vm.Vm) {
+    vm.setDomHooks(Some(mockDomGet), Some(mockDomSet), Some(mockDomMeth))
+    vm.setHostDispatcher(mockHostDisp)
+    let clsArr = vm.h.newArray(16, nullPtr(), nullPtr())
+    vm.h.setProp(vm.h.globalOff, vm.h.internSym("__domCls"), js_val.valObj(clsArr))
+    vm.h.setProp(vm.h.globalOff, vm.h.internSym("dom1"), js_val.valDomNode(u32(1)))
+    vm.h.setProp(vm.h.globalOff, vm.h.internSym("dom2"), js_val.valDomNode(u32(2)))
+
+    // Create a SCHEMA_DOM_ELEMENT object (like CanvasRenderingContext2D) with prototype methods
+    let ctxProtoOff = vm.h.allocCell(js_cage.SCHEMA_EMPTY, true, nullPtr(), nullPtr())
+    let symLineTo = vm.h.internSym("lineTo")
+    let symMoveTo = vm.h.internSym("moveTo")
+    vm.h.setProp(ctxProtoOff, symLineTo, vm.domMethodValByProp(symLineTo))
+    vm.h.setProp(ctxProtoOff, symMoveTo, vm.makeHostNativeFn(5))
+    let ctxOff = vm.h.newHostObj(ctxProtoOff, u32(7))
+    vm.h.setProp(vm.h.globalOff, vm.h.internSym("mockCtx"), js_val.valObj(ctxOff))
+    vm.h.setProp(vm.h.globalOff, vm.h.internSym("mockCtxProto"), js_val.valObj(ctxProtoOff))
+
+    // Register host native functions
+    let _h1 = vm.registerNativeFn("hostSum", 1)
+    let _h2 = vm.registerNativeFn("hostThrow", 2)
+    let _h3 = vm.registerNativeFn("hostGc", 3)
+    let _h4 = vm.registerNativeFn("hostCall", 4)
+}
+
+fn evalMode(name: &str, src: &str, mode: int, withDom: bool): str {
+    var vm = js_vm.newVm()
+    vm.quietPrint = true
+    if withDom { installMockEnv(mut &vm) }
+    var out = ""
+    if mode == 0 {
+        match vm.eval(src) {
+            Ok(v) { out = vm.toStringLex(v) }
+            Err(msg) { vm.destroy(); panic("NO-JIT ERR [" + name + "]: " + msg) }
+        }
+    } else {
+        var jit = js_jit.newJitEngine()
+        assertTrue(jit.hotCursor == 12288, "hotStart must be 12288")
+        if mode == 1 { jit.disableT2 = true }
+        match js_jit.evalJit(mut &vm, mut &jit, src) {
+            Ok(v) { out = vm.toStringLex(v) }
+            Err(msg) { jit.destroy(); vm.destroy(); panic("JIT(mode=" + intToStr(mode) + ") ERR [" + name + "]: " + msg) }
+        }
+        jit.destroy()
+    }
+    vm.destroy()
+    return out
+}
+
+fn evalAll3(name: &str, src: &str, withDom: bool): str {
+    let r0 = evalMode(name, src, 0, withDom)
+    let r1 = evalMode(name, src, 1, withDom)
+    let r2 = evalMode(name, src, 2, withDom)
+    if r0 != r1 { panic("MISMATCH T1 [" + name + "]: no-jit='" + r0 + "' t1='" + r1 + "'") }
+    if r0 != r2 { panic("MISMATCH L2 [" + name + "]: no-jit='" + r0 + "' l2='" + r2 + "'") }
+    return r0
+}
+
+// 1. Direct DOM Get / Set / Method Fast Paths (TAG_DOM_NODE & SCHEMA_DOM_ELEMENT)
+fn testDirectDomTrampolines() {
+    // 1a. Hot DOM get/set/method across argc 0..9 + .length
+    let srcBasic =
+        "function domHot(n1, n2) {" +
+        "  var sum = 0;" +
+        "  for (var i = 0; i < 600; i++) {" +
+        "    n1.className = 'c' + (i & 7);" +
+        "    var tn = n1.tagName;" +
+        "    var cn = n1.className;" +
+        "    var ln = n1.length;" +
+        "    sum += ln + n2.nodeId + tn.length + cn.length;" +
+        "    sum += n1.sumArgs();" +
+        "    sum += n1.sumArgs(1);" +
+        "    sum += n1.sumArgs(1, 2);" +
+        "    sum += n1.sumArgs(1, 2, 3);" +
+        "    sum += n1.sumArgs(1, 2, 3, 4);" +
+        "    sum += n1.sumArgs(1, 2, 3, 4, 5);" +
+        "    sum += n1.sumArgs(1, 2, 3, 4, 5, 6);" +
+        "    sum += n1.sumArgs(1, 2, 3, 4, 5, 6, 7, 8, 9);" +
+        "    sum += n1.appendChild(n2, i & 3);" +
+        "  }" +
+        "  return sum + ':' + n1.className;" +
+        "}" +
+        "domHot(dom1, dom2);"
+    let rBasic = evalAll3("dom_basic_argc0_9", &srcBasic, true)
+    assertTrue(rBasic == "4992300:c7", "dom_basic_argc0_9 got " + rBasic)
+
+    // 1b. Exceptions thrown from DOM get / set / method hooks (Tier-1 & L2)
+    let srcExc =
+        "function domExc(n) {" +
+        "  var gErr = 0, sErr = 0, mErr = 0;" +
+        "  for (var i = 0; i < 500; i++) {" +
+        "    try { var x = n.throwGet; } catch (e) { if (e.message === 'mock dom get boom') gErr++; }" +
+        "    try { n.throwSet = i; } catch (e) { if (e.message === 'mock dom set boom') sErr++; }" +
+        "    try { n.throwMeth(i, i + 1); } catch (e) { if (e.message === 'mock dom meth boom') mErr++; }" +
+        "  }" +
+        "  return gErr + ':' + sErr + ':' + mErr;" +
+        "}" +
+        "domExc(dom1);"
+    let rExc = evalAll3("dom_exceptions", &srcExc, true)
+    assertTrue(rExc == "500:500:500", "dom_exceptions got " + rExc)
+
+    // 1c. GC firing mid-DOM-get / mid-DOM-set / mid-DOM-method with live caller objects in registers & stack!
+    let srcGc =
+        "function domGc(n) {" +
+        "  var total = 0;" +
+        "  for (var i = 0; i < 120; i++) {" +
+        "    var a = { v: i * 2 + 1 };" +
+        "    var b = { v: i * 3 + 2 };" +
+        "    var c = { v: i * 5 + 3 };" +
+        "    var s = n.gcGet;" +
+        "    var assigned = (n.gcSet = a);" +
+        "    var ret = n.gcMeth(b);" +
+        "    total += a.v + b.v + c.v + assigned.v + ret.v + s.length;" +
+        "  }" +
+        "  return total;" +
+        "}" +
+        "domGc(dom1);"
+    let rGc = evalAll3("dom_mid_gc_live_roots", &srcGc, true)
+    assertTrue(rGc == "109380", "dom_mid_gc_live_roots got " + rGc)
+
+    // 1d. Re-entrant JS event listeners invoked from dispatchEvent (including nested DOM calls & GC)
+    let srcReent =
+        "function domReent(n1, n2) {" +
+        "  var acc = 0;" +
+        "  function listener(x, y) {" +
+        "    var tmp = { p: x + y };" +
+        "    var sub = n2.appendChild(tmp.p);" +
+        "    return sub + this.nodeId;" +
+        "  }" +
+        "  for (var i = 0; i < 400; i++) {" +
+        "    var keep = { k: i };" +
+        "    var r = n1.dispatchEvent(listener, i, 7);" +
+        "    acc += r + keep.k;" +
+        "  }" +
+        "  return acc;" +
+        "}" +
+        "domReent(dom1, dom2);"
+    let rReent = evalAll3("dom_reentrant_dispatchEvent", &srcReent, true)
+    assertTrue(rReent == "163600", "dom_reentrant_dispatchEvent got " + rReent)
+
+    // 1e. Polymorphic receiver fallback (TAG_DOM_NODE / plain JS obj / SCHEMA_DOM_ELEMENT) + expando override
+    let srcPoly =
+        "var __domExpFn = function(a, b) { return this.nodeId * 10 + a + b; };" +
+        "function polyCall(r, x) { return r.appendChild(x); }" +
+        "function polyGet(r) { return r.className; }" +
+        "function polySet(r, v) { r.className = v; return r.className; }" +
+        "function runPoly() {" +
+        "  var plain = { className: 'p', appendChild: function(x) { return x * 5; } };" +
+        "  var sum = 0, expSum = 0, nonFnErr = 0, ctxSum = 0;" +
+        "  for (var i = 0; i < 500; i++) {" +
+        "    var recv = (i & 1) === 0 ? dom1 : plain;" +
+        "    sum += polyCall(recv, i & 7);" +
+        "    var s = polySet(recv, 'v' + (i & 3));" +
+        "    if (polyGet(recv) === s) sum++;" +
+        "    expSum += dom2.expandoFn(1, 2);" +
+        "    ctxSum += mockCtx.lineTo(i & 3, 2) + mockCtx.moveTo(2, i & 3);" +
+        "  }" +
+        "  try { dom1.expandoNonFn(); } catch (e) { if (e instanceof TypeError) nonFnErr++; }" +
+        "  mockCtx.lineTo = function(x, y) { return 999 + x + y; };" +
+        "  var shadowed = mockCtx.lineTo(1, 2);" +
+        "  return sum + ':' + expSum + ':' + nonFnErr + ':' + ctxSum + ':' + shadowed;" +
+        "}" +
+        "runPoly();"
+    let rPoly = evalAll3("dom_poly_and_schema_dom_element", &srcPoly, true)
+    assertTrue(rPoly == "6476:11500:1:33500:1002", "dom_poly_and_schema_dom_element got " + rPoly)
+}
+
+// 2. Direct Native & Host-Function Call ABI (jitDirectNatCall)
+fn testDirectNativeAndHostAbi() {
+    // 2a. Object.keys / assign / create / is / hasOwn + Array.prototype.* + String.prototype.*
+    let srcStd =
+        "function stdHot() {" +
+        "  var sum = 0;" +
+        "  var base = { a: 1, b: 2, c: 3 };" +
+        "  var arr = [4, 1, 3, 2];" +
+        "  for (var i = 0; i < 400; i++) {" +
+        "    var ks = Object.keys(base);" +
+        "    var dst = Object.assign({}, base, { d: i });" +
+        "    var o2 = Object.create(base);" +
+        "    if (Object.is(dst.d, i) && Object.hasOwn(dst, 'd') && Array.isArray(ks)) sum++;" +
+        "    sum += ks.length + o2.a;" +
+        "    var mapped = arr.map(function(x) { return x + (i & 3); });" +
+        "    var filt = mapped.filter(function(x) { return x >= 3; });" +
+        "    var sl = mapped.slice(1, 3);" +
+        "    var jn = sl.join('-');" +
+        "    sum += filt.length + jn.length;" +
+        "    var cp = [3, 1, 4, 2];" +
+        "    cp.sort(function(a, b) { return b - a; });" +
+        "    sum += cp[0] * 10 + cp[3];" +
+        "    var st = '  hello-world  '.trim().toUpperCase().slice(0, 5);" +
+        "    sum += st.indexOf('L') + st.replace('L', 'X').split('X').length;" +
+        "  }" +
+        "  return sum;" +
+        "}" +
+        "stdHot();"
+    let rStd = evalAll3("native_abi_std_hot", &srcStd, false)
+    assertTrue(rStd == "22500", "native_abi_std_hot got " + rStd)
+
+    // 2b. Throwing natives + recursive re-entrant callbacks with GC pressure
+    let srcThrowReent =
+        "function runThrowReent() {" +
+        "  var errs = 0, sum = 0;" +
+        "  var outer = [1, 2, 3];" +
+        "  for (var i = 0; i < 300; i++) {" +
+        "    try { [1].map(123); } catch (e) { errs++; }" +
+        "    try { JSON.parse('{bad'); } catch (e) { errs++; }" +
+        "    var live = { tag: i };" +
+        "    var res = outer.map(function(x) {" +
+        "      var inner = [x, x + 1];" +
+        "      return inner.map(function(y) { var t = { z: y }; return t.z + 1; }).reduce(function(a, b) { return a + b; }, 0);" +
+        "    });" +
+        "    sum += res[0] + res[1] + res[2] + live.tag;" +
+        "  }" +
+        "  return errs + ':' + sum;" +
+        "}" +
+        "runThrowReent();"
+    let rTR = evalAll3("native_throw_and_reentrant_map", &srcThrowReent, false)
+    assertTrue(rTR == "600:51150", "native_throw_and_reentrant_map got " + rTR)
+
+    // 2c. Polymorphic native <-> jsFn transitions (OP_CALL and OP_CALL_METH) + prototype/static override invalidation
+    let srcPolyNat =
+        "function callDirect(fn, x) { return fn(x); }" +
+        "function callTrim(s) { return s.trim(); }" +
+        "function callKeys(O, x) { return O.keys(x); }" +
+        "function runPolyNat() {" +
+        "  var jsDouble = function(x) { return x * 2; };" +
+        "  var sum = 0;" +
+        "  for (var i = 0; i < 400; i++) {" +
+        "    var fn = (i & 1) === 0 ? Math.abs : jsDouble;" +
+        "    sum += callDirect(fn, -5);" +
+        "    if (i === 200) {" +
+        "      String.prototype.trim = function() { return 'OVERRIDDEN'; };" +
+        "      Object.keys = function() { return [1, 2, 3, 4, 5]; };" +
+        "    }" +
+        "    sum += callTrim('  hi  ').length;" +
+        "    sum += callKeys(Object, { a: 1, b: 2 }).length;" +
+        "  }" +
+        "  return sum;" +
+        "}" +
+        "runPolyNat();"
+    let rPN = evalAll3("native_poly_and_override_invalidation", &srcPolyNat, false)
+    assertTrue(rPN == "2800", "native_poly_and_override_invalidation got " + rPN)
+
+    // Array.prototype.slice override invalidation in both Tier-1 and L2 (warmed beyond Tier-1 threshold first)
+    let srcArrOv =
+        "function callSlice(a) { return a.slice(1)[0]; }" +
+        "var pre = 0, post = 0;" +
+        "for (var i = 0; i < 400; i++) { pre += callSlice([10, 20, 30]); }" +
+        "Array.prototype.slice = function() { return [77]; };" +
+        "for (var j = 0; j < 200; j++) { post += callSlice([10, 20, 30]); }" +
+        "pre + ':' + post;"
+    assertTrue(evalMode("arr_proto_override_t1", &srcArrOv, 1, false) == "8000:15400", "arr_proto_override_t1")
+    assertTrue(evalMode("arr_proto_override_l2", &srcArrOv, 2, false) == "8000:15400", "arr_proto_override_l2")
+
+    // 2d. Direct NAT_HOST_BASE host functions (standalone, method, throwing, GC, re-entrant JS callback)
+    let srcHost =
+        "function runHost() {" +
+        "  var holder = { bias: 100, add: hostSum, boom: hostThrow, gc: hostGc, cb: hostCall };" +
+        "  var sum = 0, errs = 0;" +
+        "  for (var i = 0; i < 300; i++) {" +
+        "    var keep = { v: i };" +
+        "    sum += hostSum(1, 2, 3);" +
+        "    sum += holder.add(4, 5);" +
+        "    try { hostThrow(); } catch (e) { if (e.message === 'host boom') errs++; }" +
+        "    try { holder.boom(); } catch (e) { if (e.message === 'host boom') errs++; }" +
+        "    var r1 = hostGc(keep);" +
+        "    var r2 = holder.gc(keep);" +
+        "    var r3 = holder.cb(function(a, b) { return this.bias + a + b; }, 7, 8);" +
+        "    sum += r1.v + r2.v + r3;" +
+        "  }" +
+        "  return sum + ':' + errs;" +
+        "}" +
+        "runHost();"
+    let rHost = evalAll3("host_fn_direct_abi", &srcHost, true)
+    assertTrue(rHost == "158700:600", "host_fn_direct_abi got " + rHost)
+}
+
+// 3. Unified Inline Megamorphic Property Load Cache (megaProp / emitLdPropColdHelper)
+fn testMegaPropUnified() {
+    // 3a. 10+ shapes: own inline (0..2), cap7 (3..6), overflow (slot >= 7), proto data, proto getter, missing
+    let srcMega10 =
+        "function readP(o) { return o.p; }" +
+        "function readK(o, k) { return o[k]; }" +
+        "function runMega10() {" +
+        "  var getterCalls = 0;" +
+        "  var protoData = { p: 100 };" +
+        "  var protoData2 = Object.create(protoData);" +
+        "  var protoGetter = {};" +
+        "  Object.defineProperty(protoGetter, 'p', { get: function() { getterCalls++; return (this.base || 0) + 50; } });" +
+        "  var objs = [" +
+        "    { p: 1 }," +
+        "    { a: 0, p: 2 }," +
+        "    { a: 0, b: 0, p: 3 }," +
+        "    { a: 0, b: 0, c: 0, p: 4 }," +
+        "    { a: 0, b: 0, c: 0, d: 0, e: 0, p: 5 }," +
+        "    { a:0, b:0, c:0, d:0, e:0, f:0, g:0, h:0, i:0, j:0, p: 6 }," +
+        "    Object.create(protoData)," +
+        "    Object.create(protoData2)," +
+        "    Object.assign(Object.create(protoGetter), { base: 7 })," +
+        "    { z: 99 }" +
+        "  ];" +
+        "  var sum = 0, undefs = 0;" +
+        "  for (var iter = 0; iter < 500; iter++) {" +
+        "    for (var j = 0; j < objs.length; j++) {" +
+        "      var v1 = readP(objs[j]);" +
+        "      var v2 = readK(objs[j], 'p');" +
+        "      if (v1 !== v2) return 'DIFF_' + j;" +
+        "      if (v1 === undefined) undefs++; else sum += v1;" +
+        "    }" +
+        "  }" +
+        "  protoData.p = 200;" +
+        "  delete objs[0].p;" +
+        "  objs[9].p = 11;" +
+        "  var afterSum = 0;" +
+        "  for (var j = 0; j < objs.length; j++) {" +
+        "    var v = readP(objs[j]);" +
+        "    if (v !== undefined) afterSum += v;" +
+        "  }" +
+        "  Object.prototype.p = 777;" +
+        "  var dirtyV = readP({ q: 1 });" +
+        "  delete Object.prototype.p;" +
+        "  var cleanAgain = readP({ q: 1 });" +
+        "  return sum + ':' + undefs + ':' + getterCalls + ':' + afterSum + ':' + dirtyV + ':' + (cleanAgain === undefined);" +
+        "}" +
+        "runMega10();"
+    let rM10 = evalAll3("mega_prop_10_shapes_and_invalidation", &srcMega10, false)
+    assertTrue(rM10 == "139000:500:1001:488:777:true", "mega_prop_10_shapes_and_invalidation got " + rM10)
+
+    // 3b. SCHEMA_DICT (Object.create(null), non-enumerable keys, deleted-prop dict, clean & dirty Object.prototype)
+    let srcDict =
+        "function getX(o) { return o.x; }" +
+        "function runDict() {" +
+        "  var dNull = Object.create(null); dNull.a = 1; dNull.x = 10;" +
+        "  var dNullMiss = Object.create(null); dNullMiss.a = 1;" +
+        "  var dNonEnum = Object.create(null); Object.defineProperty(dNonEnum, 'x', { value: 20, enumerable: false, configurable: true });" +
+        "  var dPlain = { a: 1, b: 2, x: 30 }; delete dPlain.a;" +
+        "  var dPlainMiss = { a: 1, b: 2 }; delete dPlainMiss.a;" +
+        "  var arr = [dNull, dNullMiss, dNonEnum, dPlain, dPlainMiss, { x: 1 }, { a: 1, x: 2 }, { a: 1, b: 2, x: 3 }, { a: 1, b: 2, c: 3, x: 4 }];" +
+        "  var sum = 0, ucnt = 0;" +
+        "  for (var i = 0; i < 400; i++) {" +
+        "    for (var j = 0; j < arr.length; j++) {" +
+        "      var v = getX(arr[j]);" +
+        "      if (v === undefined) ucnt++; else sum += v;" +
+        "    }" +
+        "  }" +
+        "  Object.prototype.x = 99;" +
+        "  var nullAfterDirty = getX(dNullMiss);" +
+        "  var plainAfterDirty = getX(dPlainMiss);" +
+        "  delete Object.prototype.x;" +
+        "  return sum + ':' + ucnt + ':' + (nullAfterDirty === undefined) + ':' + plainAfterDirty;" +
+        "}" +
+        "runDict();"
+    let rDict = evalAll3("mega_prop_dict_and_non_enum", &srcDict, false)
+    assertTrue(rDict == "28000:800:true:99", "mega_prop_dict_and_non_enum got " + rDict)
+
+    // 3c. SCHEMA_SET / SCHEMA_MAP own-bag properties (Vue 3 dep.w / dep.n) vs prototype methods
+    let srcSetMap =
+        "function readW(o) { return o.w; }" +
+        "function runSetMap() {" +
+        "  var s1 = new Set(); s1.w = 11; s1.n = 22;" +
+        "  var s2 = new Set(); s2.n = 33;" +
+        "  var m1 = new Map(); m1.w = 44;" +
+        "  var m2 = new Map();" +
+        "  var items = [s1, s2, m1, m2, { w: 1 }, { a: 1, w: 2 }, { a: 1, b: 2, w: 3 }, { a: 1, b: 2, c: 3, w: 4 }, { q: 9 }];" +
+        "  var sum = 0, ucnt = 0;" +
+        "  for (var i = 0; i < 400; i++) {" +
+        "    for (var j = 0; j < items.length; j++) {" +
+        "      var v = readW(items[j]);" +
+        "      if (v === undefined) ucnt++; else sum += v;" +
+        "    }" +
+        "  }" +
+        "  s1.add(5); m1.set('k', 9);" +
+        "  return sum + ':' + ucnt + ':' + s1.has(5) + ':' + m1.get('k');" +
+        "}" +
+        "runSetMap();"
+    let rSM = evalAll3("mega_prop_set_map_own_bag", &srcSetMap, false)
+    assertTrue(rSM == "26000:1200:true:9", "mega_prop_set_map_own_bag got " + rSM)
+
+    // 3d. ES6 derived-class closure bag superProto hops (zero cross-subclass aliasing!)
+    let srcDerived =
+        "class Base1 {}" +
+        "Base1.foo = 111;" +
+        "class Base2 {}" +
+        "class Base3 {}" +
+        "Base3.foo = 333;" +
+        "class SubA extends Base1 {}" +
+        "class SubB extends Base2 {}" +
+        "class SubC extends Base3 {}" +
+        "class SubD extends Base1 {}" +
+        "SubD.foo = 444;" +
+        "class SubE extends Base2 {}" +
+        "function readFoo(c) { return c.foo; }" +
+        "function runDerived() {" +
+        "  var list = [SubA, SubB, SubC, SubD, SubE, Base1, Base2, Base3, { foo: 1 }, { a: 1, foo: 2 }];" +
+        "  var sum = 0, ucnt = 0;" +
+        "  for (var i = 0; i < 400; i++) {" +
+        "    for (var j = 0; j < list.length; j++) {" +
+        "      var v = readFoo(list[j]);" +
+        "      if (v === undefined) ucnt++; else sum += v;" +
+        "    }" +
+        "  }" +
+        "  Base2.foo = 222;" +
+        "  var afterB = readFoo(SubB);" +
+        "  var afterE = readFoo(SubE);" +
+        "  return sum + ':' + ucnt + ':' + afterB + ':' + afterE;" +
+        "}" +
+        "runDerived();"
+    let rDer = evalAll3("mega_prop_es6_derived_super_hop", &srcDerived, false)
+    assertTrue(rDer == "534000:1200:222:222", "mega_prop_es6_derived_super_hop got " + rDer)
+}
+
+pub fn main() {
+    testDirectDomTrampolines()
+    testDirectNativeAndHostAbi()
+    testMegaPropUnified()
+    println("test_pillar1: ALL PASSED")
+}
