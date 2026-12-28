@@ -176,6 +176,268 @@ fn parseFloatList(s: &str): []float {
     return out
 }
 
+// ---------------------------------------------------------------- Persistent SVG Path & Transform Cache
+
+const SVG_XFORM_CACHE_SLOTS: int = 256
+const SVG_XFORM_CACHE_MASK: u32 = 255
+const SVG_XFORM_MAX_BYTES: int = 64
+
+const SVG_PATH_CACHE_SETS: int = 256
+const SVG_PATH_CACHE_MASK: u32 = 255
+const SVG_PATH_CACHE_SLOTS: int = 512
+const SVG_PATH_CACHE_MAX_LEN: int = 16384
+
+type ParsedSubpaths = record {
+    subs:      [][]float
+    subClosed: []bool
+}
+
+pub type SvgCache = record {
+    xformKeys:   []u32
+    xformMats:   []Mat2D
+    xformSlab:   []byte
+    pathHashes:  []u64
+    pathKeys:    []str
+    pathData:    []ParsedSubpaths
+    pathLru:     []byte
+    pub pathHits:    int
+    pub pathMisses:  int
+    pub xformHits:   int
+    pub xformMisses: int
+}
+
+pub fn newSvgCache(): SvgCache {
+    return SvgCache{
+        xformKeys: [], xformMats: [], xformSlab: [],
+        pathHashes: [], pathKeys: [], pathData: [], pathLru: [],
+        pathHits: 0, pathMisses: 0, xformHits: 0, xformMisses: 0
+    }
+}
+
+pub fn (c: mut &SvgCache) clear() {
+    c.xformKeys = []
+    c.xformMats = []
+    c.xformSlab = []
+    c.pathHashes = []
+    c.pathKeys = []
+    c.pathData = []
+    c.pathLru = []
+    c.pathHits = 0
+    c.pathMisses = 0
+    c.xformHits = 0
+    c.xformMisses = 0
+}
+
+fn ensureSvgXformCache(c: mut &SvgCache) {
+    if len(c.xformKeys) == SVG_XFORM_CACHE_SLOTS { return }
+    c.xformKeys = array(SVG_XFORM_CACHE_SLOTS, u32(0))
+    c.xformMats = array(SVG_XFORM_CACHE_SLOTS, matIdent())
+    c.xformSlab = array(SVG_XFORM_CACHE_SLOTS * SVG_XFORM_MAX_BYTES, byte(0))
+}
+
+fn ensureSvgPathCache(c: mut &SvgCache) {
+    if len(c.pathHashes) == SVG_PATH_CACHE_SLOTS { return }
+    c.pathHashes = array(SVG_PATH_CACHE_SLOTS, u64(0))
+    c.pathLru = array(SVG_PATH_CACHE_SETS, byte(0))
+    c.pathKeys = withCapacity(SVG_PATH_CACHE_SLOTS)
+    c.pathData = withCapacity(SVG_PATH_CACHE_SLOTS)
+    for _i in 0..SVG_PATH_CACHE_SLOTS {
+        append(mut &c.pathKeys, "")
+        append(mut &c.pathData, ParsedSubpaths{subs: [], subClosed: []})
+    }
+}
+
+fn matIsIdent(m: Mat2D): bool {
+    return m.a == 1.0f && m.b == 0.0f && m.c == 0.0f && m.d == 1.0f && m.e == 0.0f && m.f == 0.0f
+}
+
+fn matIsTranslateOnly(m: Mat2D): bool {
+    return m.a == 1.0f && m.b == 0.0f && m.c == 0.0f && m.d == 1.0f
+}
+
+fn parseFloatSliceAt(a: &dom.DomArena, sl: dom.StrSlice, i: mut &int, n: int): Option[float] {
+    while i < n && isSep(a.sliceByteAt(sl, i)) { i += 1 }
+    if i >= n { return None }
+    let start = int(i)
+    var neg = false
+    let c0 = a.sliceByteAt(sl, i)
+    if c0 == '-' { neg = true; i += 1 }
+    else if c0 == '+' { i += 1 }
+    var acc = 0.0f; var hasDigit = false
+    while i < n {
+        let b = a.sliceByteAt(sl, i)
+        if b < '0' || b > '9' { break }
+        acc = acc * 10.0f + float(int(b) - 48); hasDigit = true; i += 1
+    }
+    if i < n && a.sliceByteAt(sl, i) == '.' {
+        i += 1; var sc = 0.1f
+        while i < n {
+            let b = a.sliceByteAt(sl, i)
+            if b < '0' || b > '9' { break }
+            acc += float(int(b) - 48) * sc; sc *= 0.1f; hasDigit = true; i += 1
+        }
+    }
+    if !hasDigit { i = start; return None }
+    if i < n && (a.sliceByteAt(sl, i) == 'e' || a.sliceByteAt(sl, i) == 'E') {
+        let expStart = int(i); i += 1
+        var expNeg = false
+        if i < n && a.sliceByteAt(sl, i) == '-' { expNeg = true; i += 1 }
+        else if i < n && a.sliceByteAt(sl, i) == '+' { i += 1 }
+        var expVal = 0; var hasExp = false
+        while i < n {
+            let b = a.sliceByteAt(sl, i)
+            if b < '0' || b > '9' { break }
+            if expVal < 300 { expVal = expVal * 10 + (int(b) - 48) }
+            hasExp = true; i += 1
+        }
+        if hasExp { acc = acc * (10.0f).pow(float(if expNeg { -expVal } else { expVal })) }
+        else { i = expStart }
+    }
+    return Some(if neg { -acc } else { acc })
+}
+
+/// Zero-allocation SVG `transform="..."` parser operating directly on `DomArena` `StrSlice`.
+fn parseTransformSlice(a: &dom.DomArena, sl: dom.StrSlice): Mat2D {
+    let n = int(sl.len)
+    if n == 0 { return matIdent() }
+    var cur = matIdent(); var i = 0
+    while i < n {
+        while i < n {
+            let b = a.sliceByteAt(sl, i)
+            if !isSep(b) && b != ';' { break }
+            i += 1
+        }
+        if i >= n { break }
+        let ns = i
+        while i < n && isAlpha(a.sliceByteAt(sl, i)) { i += 1 }
+        let ne = i
+        if ne == ns { i += 1; continue }
+        while i < n && isSep(a.sliceByteAt(sl, i)) { i += 1 }
+        if i >= n || a.sliceByteAt(sl, i) != '(' { continue }
+        i += 1
+        let aStart = i
+        while i < n && a.sliceByteAt(sl, i) != ')' { i += 1 }
+        let aEnd = i
+        if i < n && a.sliceByteAt(sl, i) == ')' { i += 1 }
+
+        var a0 = 0.0f; var a1 = 0.0f; var a2 = 0.0f; var a3 = 0.0f; var a4 = 0.0f; var a5 = 0.0f
+        var argc = 0; var p = aStart
+        while p < aEnd && argc < 6 {
+            while p < aEnd && isSep(a.sliceByteAt(sl, p)) { p += 1 }
+            if p >= aEnd { break }
+            match parseFloatSliceAt(a, sl, mut &p, aEnd) {
+                Some(v) {
+                    if argc == 0 { a0 = v } else if argc == 1 { a1 = v }
+                    else if argc == 2 { a2 = v } else if argc == 3 { a3 = v }
+                    else if argc == 4 { a4 = v } else { a5 = v }
+                    argc += 1
+                }
+                None { p += 1 }
+            }
+        }
+        if argc == 0 { continue }
+        let nameLen = ne - ns
+        if nameLen == 9 && a.sliceRangeEqStrAsciiLower(sl, ns, ne, "translate") {
+            let ty = if argc >= 2 { a1 } else { 0.0f }
+            if matIsIdent(cur) { cur = matTranslate(a0, ty) } else { cur = matMul(cur, matTranslate(a0, ty)) }
+        } else if nameLen == 5 && a.sliceRangeEqStrAsciiLower(sl, ns, ne, "scale") {
+            let sy = if argc >= 2 { a1 } else { a0 }
+            cur = matMul(cur, matScale(a0, sy))
+        } else if nameLen == 6 && a.sliceRangeEqStrAsciiLower(sl, ns, ne, "rotate") {
+            if argc >= 3 {
+                cur = matMul(matMul(matMul(cur, matTranslate(a1, a2)), matRotate(a0)), matTranslate(-a1, -a2))
+            } else {
+                cur = matMul(cur, matRotate(a0))
+            }
+        } else if nameLen == 5 && a.sliceRangeEqStrAsciiLower(sl, ns, ne, "skewx") {
+            let t = (a0 * math.PI / 180.0f).tan()
+            cur = matMul(cur, Mat2D{a: 1.0f, b: 0.0f, c: t, d: 1.0f, e: 0.0f, f: 0.0f})
+        } else if nameLen == 5 && a.sliceRangeEqStrAsciiLower(sl, ns, ne, "skewy") {
+            let t = (a0 * math.PI / 180.0f).tan()
+            cur = matMul(cur, Mat2D{a: 1.0f, b: t, c: 0.0f, d: 1.0f, e: 0.0f, f: 0.0f})
+        } else if nameLen == 6 && argc >= 6 && a.sliceRangeEqStrAsciiLower(sl, ns, ne, "matrix") {
+            cur = matMul(cur, Mat2D{a: a0, b: a1, c: a2, d: a3, e: a4, f: a5})
+        }
+    }
+    return cur
+}
+
+fn parseTransformCached(a: &dom.DomArena, sl: dom.StrSlice, cache: mut &SvgCache): Mat2D {
+    let n = int(sl.len)
+    if n == 0 { return matIdent() }
+    if n <= SVG_XFORM_MAX_BYTES {
+        ensureSvgXformCache(mut &cache)
+        let h32 = a.sliceRangeHash32(sl, 0, n)
+        let slot = int((h32 ^ (h32 >> 8)) & SVG_XFORM_CACHE_MASK)
+        let tag = (u32(n) << 24) | (h32 & u32(0xFFFFFF))
+        if tag != u32(0) && cache.xformKeys[slot] == tag && a.sliceRangeEqSlab(sl, 0, n, &cache.xformSlab, slot * SVG_XFORM_MAX_BYTES) {
+            cache.xformHits += 1
+            return cache.xformMats[slot]
+        }
+        cache.xformMisses += 1
+        let m = parseTransformSlice(a, sl)
+        cache.xformKeys[slot] = if tag != u32(0) { tag } else { u32(1) }
+        cache.xformMats[slot] = m
+        a.copySliceRangeToSlab(sl, 0, n, mut &cache.xformSlab, slot * SVG_XFORM_MAX_BYTES)
+        return m
+    }
+    cache.xformMisses += 1
+    return parseTransformSlice(a, sl)
+}
+
+fn parseHexDigitFast(b: byte): int {
+    if b >= '0' && b <= '9' { return int(b) - 48 }
+    if b >= 'a' && b <= 'f' { return int(b) - 87 }
+    if b >= 'A' && b <= 'F' { return int(b) - 55 }
+    return -1
+}
+
+/// Fast zero-alloc parser for common SVG fill/stroke attribute slices (none, transparent, currentColor, black, white, #RGB/#RRGGBB/#RRGGBBAA).
+/// Returns: 0 = fallback to full css.parseColor; 1 = none/transparent; 2 = currentColor; 3 = parsed CSS RGBA in `outCol`; 4 = inherit/empty (no-op).
+fn tryParseSvgColorSliceFast(a: &dom.DomArena, sl: dom.StrSlice, outCol: mut &u32): int {
+    let bounds = a.sliceTrimWsBounds(sl)
+    let s = int(bounds >> 32); let e = int(bounds & u64(0xFFFFFFFF))
+    let n = e - s
+    if n <= 0 { return 4 }
+    let b0 = a.sliceByteAt(sl, s)
+    if b0 == '#' {
+        if n == 7 {
+            let r1 = parseHexDigitFast(a.sliceByteAt(sl, s + 1)); let r2 = parseHexDigitFast(a.sliceByteAt(sl, s + 2))
+            let g1 = parseHexDigitFast(a.sliceByteAt(sl, s + 3)); let g2 = parseHexDigitFast(a.sliceByteAt(sl, s + 4))
+            let b1 = parseHexDigitFast(a.sliceByteAt(sl, s + 5)); let b2 = parseHexDigitFast(a.sliceByteAt(sl, s + 6))
+            if (r1 | r2 | g1 | g2 | b1 | b2) >= 0 {
+                outCol = (u32(r1 * 16 + r2) << 24) | (u32(g1 * 16 + g2) << 16) | (u32(b1 * 16 + b2) << 8) | u32(0xFF)
+                return 3
+            }
+        } else if n == 4 {
+            let r = parseHexDigitFast(a.sliceByteAt(sl, s + 1))
+            let g = parseHexDigitFast(a.sliceByteAt(sl, s + 2))
+            let b = parseHexDigitFast(a.sliceByteAt(sl, s + 3))
+            if (r | g | b) >= 0 {
+                outCol = (u32(r * 17) << 24) | (u32(g * 17) << 16) | (u32(b * 17) << 8) | u32(0xFF)
+                return 3
+            }
+        } else if n == 9 {
+            let r1 = parseHexDigitFast(a.sliceByteAt(sl, s + 1)); let r2 = parseHexDigitFast(a.sliceByteAt(sl, s + 2))
+            let g1 = parseHexDigitFast(a.sliceByteAt(sl, s + 3)); let g2 = parseHexDigitFast(a.sliceByteAt(sl, s + 4))
+            let b1 = parseHexDigitFast(a.sliceByteAt(sl, s + 5)); let b2 = parseHexDigitFast(a.sliceByteAt(sl, s + 6))
+            let a1 = parseHexDigitFast(a.sliceByteAt(sl, s + 7)); let a2 = parseHexDigitFast(a.sliceByteAt(sl, s + 8))
+            if (r1 | r2 | g1 | g2 | b1 | b2 | a1 | a2) >= 0 {
+                outCol = (u32(r1 * 16 + r2) << 24) | (u32(g1 * 16 + g2) << 16) | (u32(b1 * 16 + b2) << 8) | u32(a1 * 16 + a2)
+                return 3
+            }
+        }
+        return 0
+    }
+    if n == 4 && a.sliceRangeEqStrAsciiLower(sl, s, e, "none") { return 1 }
+    if n == 5 && a.sliceRangeEqStrAsciiLower(sl, s, e, "black") { outCol = u32(0x000000FF); return 3 }
+    if n == 5 && a.sliceRangeEqStrAsciiLower(sl, s, e, "white") { outCol = u32(0xFFFFFFFF); return 3 }
+    if n == 7 && a.sliceRangeEqStrAsciiLower(sl, s, e, "inherit") { return 4 }
+    if n == 11 && a.sliceRangeEqStrAsciiLower(sl, s, e, "transparent") { return 1 }
+    if n == 12 && a.sliceRangeEqStrAsciiLower(sl, s, e, "currentcolor") { return 2 }
+    return 0
+}
+
 fn parseTransformAttr(s: &str): Mat2D {
     let bs = strToBytes(s); let n = len(bs)
     var cur = matIdent(); var i = 0
@@ -311,8 +573,22 @@ fn resolveElemStyle(a: &dom.DomArena, nid: u32, parent: SvgStyle): SvgStyle {
         }
         attr = a.attrs[int(attr)].nextAttr
     }
-    if hasFill { let v = a.sliceToStr(fillSl); applyPaintProp(mut &st, "fill", &v) }
-    if hasStroke { let v = a.sliceToStr(strokeSl); applyPaintProp(mut &st, "stroke", &v) }
+    if hasFill {
+        var c = u32(0)
+        let k = tryParseSvgColorSliceFast(a, fillSl, mut &c)
+        if k == 1 { st.fillNone = true; st.fillCssRgba = u32(0) }
+        else if k == 2 { st.fillNone = false; st.fillCssRgba = st.currentCssRgba }
+        else if k == 3 { st.fillNone = false; st.fillCssRgba = c }
+        else if k == 0 { let v = a.sliceToStr(fillSl); applyPaintProp(mut &st, "fill", &v) }
+    }
+    if hasStroke {
+        var c = u32(0)
+        let k = tryParseSvgColorSliceFast(a, strokeSl, mut &c)
+        if k == 1 { st.strokeNone = true; st.strokeCssRgba = u32(0) }
+        else if k == 2 { st.strokeNone = false; st.strokeCssRgba = st.currentCssRgba }
+        else if k == 3 { st.strokeNone = false; st.strokeCssRgba = c }
+        else if k == 0 { let v = a.sliceToStr(strokeSl); applyPaintProp(mut &st, "stroke", &v) }
+    }
     if hasStyle && styleSl.len > u32(0) {
         let sStr = a.sliceToStr(styleSl)
         let parts = strings.split(&sStr, ";")
@@ -492,14 +768,66 @@ fn flushSubpath(subPts: mut &[]float, isClosed: bool, fillRgba: u32, strokeRgba:
     return ops
 }
 
-type ParsedSubpaths = record {
-    subs:      [][]float
-    subClosed: []bool
+fn emitSubpathTransformed(subPts: &[float], isClosed: bool, m: Mat2D, fillRgba: u32, strokeRgba: u32, strokeW: float, cmds: mut &[]byte): int {
+    let nf = len(subPts)
+    if nf < 4 { return 0 }
+    var ops = 0
+    let nPts = min(65535, nf / 2)
+    let isIdent = matIsIdent(m)
+    let isTrans = !isIdent && matIsTranslateOnly(m)
+    if nPts >= 3 && fillRgba != u32(0) {
+        pushU8(mut &cmds, lex_arena.CANVAS_CMD_FILL_POLYGON)
+        pushU32(mut &cmds, fillRgba); pushU16(mut &cmds, nPts)
+        if isIdent {
+            for k in 0..nPts { pushF32(mut &cmds, subPts[k * 2]); pushF32(mut &cmds, subPts[k * 2 + 1]) }
+        } else if isTrans {
+            let tx = m.e; let ty = m.f
+            for k in 0..nPts { pushF32(mut &cmds, subPts[k * 2] + tx); pushF32(mut &cmds, subPts[k * 2 + 1] + ty) }
+        } else {
+            for k in 0..nPts {
+                let x = subPts[k * 2]; let y = subPts[k * 2 + 1]
+                pushF32(mut &cmds, matX(m, x, y)); pushF32(mut &cmds, matY(m, x, y))
+            }
+        }
+        ops += 1
+    }
+    if nPts >= 2 && strokeRgba != u32(0) && strokeW > 0.0f {
+        let needClose = isClosed && ((subPts[nf - 2] - subPts[0]).abs() > 1.0e-4f || (subPts[nf - 1] - subPts[1]).abs() > 1.0e-4f)
+        let outPts = if needClose && nPts < 65535 { nPts + 1 } else { nPts }
+        pushU8(mut &cmds, lex_arena.CANVAS_CMD_STROKE_POLYLINE)
+        pushU32(mut &cmds, strokeRgba); pushF32(mut &cmds, strokeW); pushU16(mut &cmds, outPts)
+        if isIdent {
+            for k in 0..nPts { pushF32(mut &cmds, subPts[k * 2]); pushF32(mut &cmds, subPts[k * 2 + 1]) }
+            if outPts > nPts { pushF32(mut &cmds, subPts[0]); pushF32(mut &cmds, subPts[1]) }
+        } else if isTrans {
+            let tx = m.e; let ty = m.f
+            for k in 0..nPts { pushF32(mut &cmds, subPts[k * 2] + tx); pushF32(mut &cmds, subPts[k * 2 + 1] + ty) }
+            if outPts > nPts { pushF32(mut &cmds, subPts[0] + tx); pushF32(mut &cmds, subPts[1] + ty) }
+        } else {
+            for k in 0..nPts {
+                let x = subPts[k * 2]; let y = subPts[k * 2 + 1]
+                pushF32(mut &cmds, matX(m, x, y)); pushF32(mut &cmds, matY(m, x, y))
+            }
+            if outPts > nPts { pushF32(mut &cmds, matX(m, subPts[0], subPts[1])); pushF32(mut &cmds, matY(m, subPts[0], subPts[1])) }
+        }
+        ops += 1
+    }
+    return ops
 }
 
-fn parsePathSubpaths(dStr: &str, m: Mat2D): ParsedSubpaths {
+fn pathSliceHasCurves(a: &dom.DomArena, sl: dom.StrSlice): bool {
+    let n = int(sl.len)
+    for i in 0..n {
+        let b = a.sliceByteAt(sl, i)
+        if b == 'C' || b == 'c' || b == 'S' || b == 's' || b == 'Q' || b == 'q' || b == 'T' || b == 't' || b == 'A' || b == 'a' {
+            return true
+        }
+    }
+    return false
+}
+
+fn parsePathSubpathsWithTol(dStr: &str, m: Mat2D, localTol: float): ParsedSubpaths {
     let bs = strToBytes(dStr); let n = len(bs)
-    let localTol = fmax(0.03f, fmin(0.25f, 0.22f / fmax(0.15f, matScaleAvg(m))))
     var i = 0
     var curX = 0.0f; var curY = 0.0f; var startX = 0.0f; var startY = 0.0f
     var lastCtrlX = 0.0f; var lastCtrlY = 0.0f
@@ -617,6 +945,92 @@ fn parsePathSubpaths(dStr: &str, m: Mat2D): ParsedSubpaths {
         append(mut &subClosed, false)
     }
     return ParsedSubpaths{subs: subs, subClosed: subClosed}
+}
+
+fn parsePathSubpaths(dStr: &str, m: Mat2D): ParsedSubpaths {
+    let localTol = fmax(0.03f, fmin(0.25f, 0.22f / fmax(0.15f, matScaleAvg(m))))
+    return parsePathSubpathsWithTol(dStr, m, localTol)
+}
+
+fn ensureCachedPathSlot(a: &dom.DomArena, dSl: dom.StrSlice, m: Mat2D, cache: mut &SvgCache): int {
+    let n = int(dSl.len)
+    if n == 0 || n > SVG_PATH_CACHE_MAX_LEN { return -1 }
+    ensureSvgPathCache(mut &cache)
+    let hasCurves = pathSliceHasCurves(a, dSl)
+    var localTol = 0.22f
+    var tolBucket = 0
+    if hasCurves {
+        localTol = fmax(0.03f, fmin(0.25f, 0.22f / fmax(0.15f, matScaleAvg(m))))
+        tolBucket = max(1, min(63, int(localTol * 200.0f + 0.5f)))
+    }
+    let h32 = a.sliceRangeHash32(dSl, 0, n)
+    let rawTag = (u64(tolBucket) << 56) | (u64(n) << 32) | u64(h32)
+    let tag = if rawTag != u64(0) { rawTag } else { u64(1) }
+    let setIdx = int((h32 ^ (h32 >> 8) ^ u32(tolBucket * 31)) & SVG_PATH_CACHE_MASK)
+    let s0 = setIdx * 2
+    if cache.pathHashes[s0] == tag && a.sliceEqStr(dSl, &cache.pathKeys[s0]) {
+        cache.pathLru[setIdx] = byte(1)
+        cache.pathHits += 1
+        return s0
+    }
+    let s1 = s0 + 1
+    if cache.pathHashes[s1] == tag && a.sliceEqStr(dSl, &cache.pathKeys[s1]) {
+        cache.pathLru[setIdx] = byte(0)
+        cache.pathHits += 1
+        return s1
+    }
+    cache.pathMisses += 1
+    let way = if cache.pathHashes[s0] == u64(0) { 0 } else if cache.pathHashes[s1] == u64(0) { 1 } else { int(cache.pathLru[setIdx]) }
+    let slot = s0 + way
+    let dStr = a.sliceToStr(dSl)
+    let parsed = parsePathSubpathsWithTol(&dStr, matIdent(), localTol)
+    cache.pathHashes[slot] = tag
+    cache.pathKeys[slot] = dStr
+    cache.pathData[slot] = parsed
+    cache.pathLru[setIdx] = byte(1 - way)
+    return slot
+}
+
+fn compilePathDSliceCached(a: &dom.DomArena, dSl: dom.StrSlice, m: Mat2D, fillRgba: u32, strokeRgba: u32, strokeW: float, cmds: mut &[]byte, cache: mut &SvgCache): int {
+    let slot = ensureCachedPathSlot(a, dSl, m, mut &cache)
+    if slot >= 0 {
+        let pd = &cache.pathData[slot]
+        var ops = 0
+        for si in 0..len(pd.subs) {
+            ops += emitSubpathTransformed(&pd.subs[si], pd.subClosed[si], m, fillRgba, strokeRgba, strokeW, mut &cmds)
+        }
+        return ops
+    }
+    let dStr = a.sliceToStr(dSl)
+    return compilePathD(&dStr, m, fillRgba, strokeRgba, strokeW, mut &cmds)
+}
+
+fn transformParsedSubpaths(pd: &ParsedSubpaths, m: Mat2D): ParsedSubpaths {
+    let nSubs = len(pd.subs)
+    var outSubs: [][]float = withCapacity(nSubs)
+    var outClosed: []bool = withCapacity(nSubs)
+    let isIdent = matIsIdent(m)
+    let isTrans = !isIdent && matIsTranslateOnly(m)
+    for si in 0..nSubs {
+        let src = &pd.subs[si]
+        let nf = len(src)
+        var dst: []float = withCapacity(nf)
+        if isIdent {
+            for k in 0..nf { append(mut &dst, src[k]) }
+        } else if isTrans {
+            let tx = m.e; let ty = m.f; let np = nf / 2
+            for k in 0..np { append(mut &dst, src[k * 2] + tx); append(mut &dst, src[k * 2 + 1] + ty) }
+        } else {
+            let np = nf / 2
+            for k in 0..np {
+                let x = src[k * 2]; let y = src[k * 2 + 1]
+                append(mut &dst, matX(m, x, y)); append(mut &dst, matY(m, x, y))
+            }
+        }
+        append(mut &outSubs, dst)
+        append(mut &outClosed, pd.subClosed[si])
+    }
+    return ParsedSubpaths{subs: outSubs, subClosed: outClosed}
 }
 
 fn compilePathD(dStr: &str, m: Mat2D, fillRgba: u32, strokeRgba: u32, strokeW: float, cmds: mut &[]byte): int {
@@ -778,11 +1192,12 @@ pub fn svgIntrinsicSize(a: &dom.DomArena, svgNodeId: u32): SvgSize {
 
 // ---------------------------------------------------------------- Compound-Path Detection & Transparent 4x-AA RGBA Rasterizer
 
-fn pathDHasMultipleSubpaths(dStr: &str): bool {
-    let bs = strToBytes(dStr)
+fn pathSliceHasMultipleSubpaths(a: &dom.DomArena, sl: dom.StrSlice): bool {
+    let n = int(sl.len)
     var moveCount = 0
-    for i in 0..len(bs) {
-        if bs[i] == 'M' || bs[i] == 'm' {
+    for i in 0..n {
+        let b = a.sliceByteAt(sl, i)
+        if b == 'M' || b == 'm' {
             moveCount += 1
             if moveCount >= 2 { return true }
         }
@@ -859,26 +1274,34 @@ fn elemFillNone(a: &dom.DomArena, nid: u32, inheritedFillNone: bool): bool {
     var fnVal = inheritedFillNone
     match a.getAttr(nid, dom.ATTR_FILL) {
         Some(sl) {
-            let low = strings.toLowerAscii(&strings.trim(&a.sliceToStr(sl)))
-            if low == "none" || low == "transparent" { fnVal = true }
-            else if len(low) > 0 && low != "inherit" { fnVal = false }
+            var dummy = u32(0)
+            let k = tryParseSvgColorSliceFast(a, sl, mut &dummy)
+            if k == 1 { fnVal = true }
+            else if k == 2 || k == 3 { fnVal = false }
+            else if k == 0 {
+                let low = strings.toLowerAscii(&strings.trim(&a.sliceToStr(sl)))
+                if low == "none" || low == "transparent" { fnVal = true }
+                else if len(low) > 0 && low != "inherit" { fnVal = false }
+            }
         }
         None {}
     }
     match a.getAttr(nid, dom.ATTR_STYLE) {
         Some(sl) {
-            let sStr = a.sliceToStr(sl)
-            if strings.contains(&sStr, "fill") || strings.contains(&sStr, "FILL") {
-                let parts = strings.split(&sStr, ";")
-                for i in 0..len(parts) {
-                    let part = strings.trim(parts[i])
-                    let col = strings.indexOfByte(&part, byte(':'), 0)
-                    if col > 0 {
-                        let k = strings.toLowerAscii(&strings.trim(part[0..col]))
-                        if k == "fill" {
-                            let v = strings.toLowerAscii(&strings.trim(part[col + 1..len(part)]))
-                            if v == "none" || v == "transparent" { fnVal = true }
-                            else if len(v) > 0 && v != "inherit" { fnVal = false }
+            if sl.len >= u32(4) {
+                let sStr = a.sliceToStr(sl)
+                if strings.contains(&sStr, "fill") || strings.contains(&sStr, "FILL") {
+                    let parts = strings.split(&sStr, ";")
+                    for i in 0..len(parts) {
+                        let part = strings.trim(parts[i])
+                        let col = strings.indexOfByte(&part, byte(':'), 0)
+                        if col > 0 {
+                            let k = strings.toLowerAscii(&strings.trim(part[0..col]))
+                            if k == "fill" {
+                                let v = strings.toLowerAscii(&strings.trim(part[col + 1..len(part)]))
+                                if v == "none" || v == "transparent" { fnVal = true }
+                                else if len(v) > 0 && v != "inherit" { fnVal = false }
+                            }
                         }
                     }
                 }
@@ -902,8 +1325,7 @@ fn nodeHasCompoundPathRec(
         if fillNone { return false }
         match a.getAttr(nid, dom.ATTR_D) {
             Some(dSl) {
-                let dStr = a.sliceToStr(dSl)
-                if pathDHasMultipleSubpaths(&dStr) { return true }
+                if pathSliceHasMultipleSubpaths(a, dSl) { return true }
             }
             None {}
         }
@@ -1407,7 +1829,7 @@ fn walkSvgNodeRec(
     a: &dom.DomArena, nid: u32, idMap: &FastMap[str, u32], sprites: &[ExternalSprite],
     parentMat: Mat2D, parentStyle: SvgStyle, depth: int, allowSymbol: bool,
     symBoxW: float, symBoxH: float,
-    ctx: mut &SvgWalkCtx
+    ctx: mut &SvgWalkCtx, cache: mut &SvgCache
 ): int {
     let isRaster = ctx.mode == SINK_RASTER
     if depth > 12 || nid == dom.NONE_NODE { return 0 }
@@ -1422,7 +1844,10 @@ fn walkSvgNodeRec(
     if st.displayNone { return 0 }
 
     var mat = parentMat
-    match a.getAttrByName(nid, "transform") { Some(t) { mat = matMul(mat, parseTransformAttr(&t)) } None {} }
+    match a.getAttrSliceByName(nid, "transform") {
+        Some(tsl) { mat = matMul(mat, parseTransformCached(a, tsl, mut &cache)) }
+        None {}
+    }
 
     let isSym = allowSymbol && customLower == "symbol"
     if tag == dom.TAG_G || tag == dom.TAG_A || tag == dom.TAG_SVG || isSym {
@@ -1460,7 +1885,7 @@ fn walkSvgNodeRec(
         var ops = 0
         var ch = a.nodes[int(nid)].firstChild
         while ch != dom.NONE_NODE && (isRaster || (ctx.budget > 0 && ctx.totalOps < MAX_SVG_COMPILE_OPS)) {
-            ops += walkSvgNodeRec(a, ch, idMap, sprites, mat, st, depth + 1, false, 0.0f, 0.0f, ctx)
+            ops += walkSvgNodeRec(a, ch, idMap, sprites, mat, st, depth + 1, false, 0.0f, 0.0f, ctx, cache)
             ch = a.nodes[int(ch)].nextSibling
         }
         return ops
@@ -1474,9 +1899,9 @@ fn walkSvgNodeRec(
         let uw = attrDimNoPct(a, nid, "width", ctx.viewportW)
         let uh = attrDimNoPct(a, nid, "height", ctx.viewportH)
         if t.spriteIdx >= 0 && t.spriteIdx < len(sprites) {
-            return walkSvgNodeRec(&sprites[t.spriteIdx].arena, t.nodeId, &sprites[t.spriteIdx].idMap, sprites, useMat, st, depth + 1, true, uw, uh, ctx)
+            return walkSvgNodeRec(&sprites[t.spriteIdx].arena, t.nodeId, &sprites[t.spriteIdx].idMap, sprites, useMat, st, depth + 1, true, uw, uh, ctx, cache)
         }
-        return walkSvgNodeRec(a, t.nodeId, idMap, sprites, useMat, st, depth + 1, true, uw, uh, ctx)
+        return walkSvgNodeRec(a, t.nodeId, idMap, sprites, useMat, st, depth + 1, true, uw, uh, ctx, cache)
     }
 
     if st.hidden { return 0 }
@@ -1628,9 +2053,15 @@ fn walkSvgNodeRec(
         match a.getAttr(nid, dom.ATTR_D) {
             None { return 0 }
             Some(dSl) {
-                let dStr = a.sliceToStr(dSl)
                 if isRaster {
-                    let parsed = parsePathSubpaths(&dStr, mat)
+                    let slot = ensureCachedPathSlot(a, dSl, mat, mut &cache)
+                    var parsed = ParsedSubpaths{subs: [], subClosed: []}
+                    if slot >= 0 {
+                        parsed = transformParsedSubpaths(&cache.pathData[slot], mat)
+                    } else {
+                        let dStr = a.sliceToStr(dSl)
+                        parsed = parsePathSubpaths(&dStr, mat)
+                    }
                     if len(parsed.subs) == 0 { return 0 }
                     if !st.fillNone && st.fillCssRgba != u32(0) {
                         rasterFillSubpaths(mut &ctx.img, &parsed.subs, st.fillCssRgba, fillOp, st.fillEvenOdd)
@@ -1640,7 +2071,7 @@ fn walkSvgNodeRec(
                     }
                     return 1
                 }
-                let pOps = compilePathD(&dStr, mat, fillCol, strokeCol, scaledStrokeW, mut &ctx.cmds)
+                let pOps = compilePathDSliceCached(a, dSl, mat, fillCol, strokeCol, scaledStrokeW, mut &ctx.cmds, mut &cache)
                 ctx.totalOps += pOps
                 return pOps
             }
@@ -1652,7 +2083,7 @@ fn walkSvgNodeRec(
 fn compileSvgSubtreeCore(
     a: &dom.DomArena, svgNodeId: u32, cssColorRgba: u32,
     baseOpacity: float, boxW: float, boxH: float, mode: int,
-    sprites: &[ExternalSprite]
+    sprites: &[ExternalSprite], cache: mut &SvgCache
 ): SvgCompiled {
     var logW = attrDimNoPct(a, svgNodeId, "width", if boxW > 0.0f { boxW } else { 100.0f })
     var logH = attrDimNoPct(a, svgNodeId, "height", if boxH > 0.0f { boxH } else { 100.0f })
@@ -1675,38 +2106,50 @@ fn compileSvgSubtreeCore(
     if !rootSt.displayNone {
         var ch = a.nodes[int(svgNodeId)].firstChild
         while ch != dom.NONE_NODE && ctx.budget > 0 && ctx.totalOps < MAX_SVG_COMPILE_OPS {
-            ops += walkSvgNodeRec(a, ch, &idMap, sprites, rootMat, rootSt, 0, false, 0.0f, 0.0f, mut &ctx)
+            ops += walkSvgNodeRec(a, ch, &idMap, sprites, rootMat, rootSt, 0, false, 0.0f, 0.0f, mut &ctx, mut &cache)
             ch = a.nodes[int(ch)].nextSibling
         }
     }
     return SvgCompiled{logicalW: logW, logicalH: logH, cmds: ctx.cmds, ops: ops}
 }
 
+pub fn compileSvgSubtreeCached(a: &dom.DomArena, svgNodeId: u32, cssColorRgba: u32, baseOpacity: float, boxW: float, boxH: float, sprites: &[ExternalSprite], cache: mut &SvgCache): SvgCompiled {
+    return compileSvgSubtreeCore(a, svgNodeId, cssColorRgba, baseOpacity, boxW, boxH, SINK_VECTOR, sprites, cache)
+}
+
 pub fn compileSvgSubtreeWithSprites(a: &dom.DomArena, svgNodeId: u32, cssColorRgba: u32, baseOpacity: float, boxW: float, boxH: float, sprites: &[ExternalSprite]): SvgCompiled {
-    return compileSvgSubtreeCore(a, svgNodeId, cssColorRgba, baseOpacity, boxW, boxH, SINK_VECTOR, sprites)
+    var localCache = newSvgCache()
+    return compileSvgSubtreeCore(a, svgNodeId, cssColorRgba, baseOpacity, boxW, boxH, SINK_VECTOR, sprites, mut &localCache)
 }
 
 pub fn compileSvgSubtree(a: &dom.DomArena, svgNodeId: u32, cssColorRgba: u32, baseOpacity: float, boxW: float, boxH: float): SvgCompiled {
     let empty: []ExternalSprite = []
-    return compileSvgSubtreeCore(a, svgNodeId, cssColorRgba, baseOpacity, boxW, boxH, SINK_VECTOR, &empty)
+    var localCache = newSvgCache()
+    return compileSvgSubtreeCore(a, svgNodeId, cssColorRgba, baseOpacity, boxW, boxH, SINK_VECTOR, &empty, mut &localCache)
 }
 
 /// Compiles only `<text>` elements from an `<svg>` subtree (used to overlay crisp TTF labels atop rasterized compound paths).
+pub fn compileSvgTextOnlyCached(a: &dom.DomArena, svgNodeId: u32, cssColorRgba: u32, baseOpacity: float, boxW: float, boxH: float, sprites: &[ExternalSprite], cache: mut &SvgCache): SvgCompiled {
+    return compileSvgSubtreeCore(a, svgNodeId, cssColorRgba, baseOpacity, boxW, boxH, SINK_TEXT_ONLY, sprites, cache)
+}
+
 pub fn compileSvgTextOnlyWithSprites(a: &dom.DomArena, svgNodeId: u32, cssColorRgba: u32, baseOpacity: float, boxW: float, boxH: float, sprites: &[ExternalSprite]): SvgCompiled {
-    return compileSvgSubtreeCore(a, svgNodeId, cssColorRgba, baseOpacity, boxW, boxH, SINK_TEXT_ONLY, sprites)
+    var localCache = newSvgCache()
+    return compileSvgSubtreeCore(a, svgNodeId, cssColorRgba, baseOpacity, boxW, boxH, SINK_TEXT_ONLY, sprites, mut &localCache)
 }
 
 pub fn compileSvgTextOnly(a: &dom.DomArena, svgNodeId: u32, cssColorRgba: u32, baseOpacity: float, boxW: float, boxH: float): SvgCompiled {
     let empty: []ExternalSprite = []
-    return compileSvgSubtreeCore(a, svgNodeId, cssColorRgba, baseOpacity, boxW, boxH, SINK_TEXT_ONLY, &empty)
+    var localCache = newSvgCache()
+    return compileSvgSubtreeCore(a, svgNodeId, cssColorRgba, baseOpacity, boxW, boxH, SINK_TEXT_ONLY, &empty, mut &localCache)
 }
 
 /// Rasterizes an inline `<svg>` DOM subtree into a transparent-background HiDPI RGBA8888 `tui_gfx.Image`
 /// with exact 4x-AA even-odd and non-zero winding compound-path hole subtraction.
-pub fn rasterizeSvgSubtreeWithSprites(
+pub fn rasterizeSvgSubtreeCached(
     a: &dom.DomArena, svgNodeId: u32, cssColorRgba: u32,
     baseOpacity: float, boxW: float, boxH: float, dpiScale: int,
-    sprites: &[ExternalSprite]
+    sprites: &[ExternalSprite], cache: mut &SvgCache
 ): Option[tui_gfx.Image] {
     var logW = attrDimNoPct(a, svgNodeId, "width", if boxW > 0.0f { boxW } else { 100.0f })
     var logH = attrDimNoPct(a, svgNodeId, "height", if boxH > 0.0f { boxH } else { 100.0f })
@@ -1751,11 +2194,20 @@ pub fn rasterizeSvgSubtreeWithSprites(
     var ops = 0
     var ch = a.nodes[int(svgNodeId)].firstChild
     while ch != dom.NONE_NODE {
-        ops += walkSvgNodeRec(a, ch, &idMap, sprites, rootMat, rootSt, 0, false, 0.0f, 0.0f, mut &ctx)
+        ops += walkSvgNodeRec(a, ch, &idMap, sprites, rootMat, rootSt, 0, false, 0.0f, 0.0f, mut &ctx, mut &cache)
         ch = a.nodes[int(ch)].nextSibling
     }
     if ops == 0 { return None }
     return Some(ctx.img)
+}
+
+pub fn rasterizeSvgSubtreeWithSprites(
+    a: &dom.DomArena, svgNodeId: u32, cssColorRgba: u32,
+    baseOpacity: float, boxW: float, boxH: float, dpiScale: int,
+    sprites: &[ExternalSprite]
+): Option[tui_gfx.Image] {
+    var localCache = newSvgCache()
+    return rasterizeSvgSubtreeCached(a, svgNodeId, cssColorRgba, baseOpacity, boxW, boxH, dpiScale, sprites, mut &localCache)
 }
 
 pub fn rasterizeSvgSubtree(
@@ -1763,5 +2215,6 @@ pub fn rasterizeSvgSubtree(
     baseOpacity: float, boxW: float, boxH: float, dpiScale: int
 ): Option[tui_gfx.Image] {
     let empty: []ExternalSprite = []
-    return rasterizeSvgSubtreeWithSprites(a, svgNodeId, cssColorRgba, baseOpacity, boxW, boxH, dpiScale, &empty)
+    var localCache = newSvgCache()
+    return rasterizeSvgSubtreeCached(a, svgNodeId, cssColorRgba, baseOpacity, boxW, boxH, dpiScale, &empty, mut &localCache)
 }
