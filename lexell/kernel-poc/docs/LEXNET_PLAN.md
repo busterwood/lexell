@@ -1201,7 +1201,8 @@ small reads the disk moves 6 to 17 % less in all, as half the server's time goes
 move little; where team 2 wrote without syncing, its 4.3 GB/s into the cache became the disk's
 400 MB/s.
 
-**Step 5, design (CPU shares for each team).** Design only; no kernel code yet.
+**Step 5, design (CPU shares for each team).** Written before the code. What came out
+differently is under "Step 5 as built".
 
 *What the scheduler does today, and what of it is in the way.*
 
@@ -1222,8 +1223,8 @@ processes and replicas of a team add nothing: they are one team id. A share that
 not use goes to whoever wants it.
 
 *Accounting.* Real time, by `arch.tscNow()`, only while shares are on (below): stamped when a
-thread is picked, charged to its team when the core leaves it (the entry of `scheduleNext`,
-which every switch goes through; a test build checks that no other path changes the thread).
+thread is picked, charged to its team when the core leaves it (the entry of `scheduleNext`
+and the two direct handoffs between `lexfsd` and a client, which do not go through it).
 System calls of the thread are inside that and are charged. The scheduler's own polling and
 housekeeping are not charged.
 
@@ -1326,7 +1327,9 @@ way, named fields and a typed page, changes the mark, and nodes would have to re
 upgrade. The shares and allowances reach the cores as for disk: from core 0's list of the
 grants, which `lexplex` gives again after a swap.
 
-A team id above 63 (no grant has one) is refused by `SET_SERVICE_CTX`, which today takes it.
+A team id above 63 is already refused: by `SET_SERVICE_CTX` with `-EINVAL`, by `lexctl` and
+by LexPlex when the grant is made ("grant.yaml requires team and team_id (1..63)"), and only
+1..63 is published to the kernel.
 
 *Baseline and measurement.* The reference is `58bf80ae`, on one and four vCPUs.
 
@@ -1372,7 +1375,7 @@ than what the old kernel's own placements show is reported as not distinguishabl
   today's decisions; the simulator checks that against today's picker on random input.
 - The virtual clock is over all ready threads of all teams. A waking thread is placed by it, so
   within a team the order can differ a little from what the team alone would have.
-- Sharing rests on every switch passing `scheduleNext`. To be verified path by path.
+- Sharing rests on every change of thread being seen. To be verified path by path.
 - `popReadySlot` already walks the ready list three times; a team with a thousand ready threads
   makes each pick long, for everybody. Shares do not bound that.
 - The kernel does not preempt itself: one team's long system call (a large fork or exec) holds
@@ -1381,6 +1384,30 @@ than what the old kernel's own placements show is reported as not distinguishabl
   teams it can happen over pipes or loopback only towards a server, and no lock in the kernel
   is held across a switch.
 - SMT: shares count time on a logical CPU. A busy sibling slows the other whoever owns it.
+
+**Step 5 as built** (`kernel/cpuq.lxl`, `popReadySlotAmong` in `kernel/tcb.lxl`). Where it
+differs from the design:
+
+- Named fields in `CoreLocal` and a typed page, so **the state mark changes**
+  (`7afc869766ef1230` to `8bd90c96ca834000`): upgrading from a kernel before this needs a
+  reboot.
+- Three places change the thread: `scheduleNext` and the two direct handoffs between a file
+  server and its client. All pick by `sched.nextReady`.
+- Each counter is one word, halving epoch above and amount below, so no reader sees it torn.
+- With shares on a busy core keeps its 1 ms timer; with services and shares off it looks up
+  every 10 ms.
+- A LexVM guest's time is charged to its thread, as the way out of a guest ends in
+  `scheduleNext` (read in the code, not measured).
+
+*Measured* (`benchmarks/cpu_shares.py`, QEMU/KVM, virtual-only, 4 vCPUs, one round): beside a
+team of 32 or 120 spinning urgent threads, the other team's sleepers woke at most 3.6 ms late
+at p99 and 4.7 ms at worst, and it had at least 13.9 ms of CPU in every 10 ms (of 40).
+
+*Open, simulator only:* beside a team that sleeps 90 ms and bursts 30 ms, the longest wait is
+about 30 ms, the burst's length, and not under 10 ms: the team is owed what it did not use.
+
+A compiler fault was met: at `-O`, `var left = p.pot`, counted down in a loop that also reads
+`p.pot`, is read in its place. `cpuq.serverSettle` avoids it; the compiler is not fixed.
 
 ## 11. One live kernel upgrade after another
 

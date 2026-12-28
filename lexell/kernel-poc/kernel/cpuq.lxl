@@ -1,0 +1,323 @@
+// cpuq.lxl -- CPU shares for each team (docs/LEXNET_PLAN.md section 10, step 5).
+//
+// Between teams with ready threads the CPU goes to the one that has had least for its share,
+// on the machine as a whole; within a team the scheduler's picker chooses as it always has
+// (tcb.popReadySlot, over that team's threads alone). Time is read from the TSC when a thread
+// is picked and when the core leaves it.
+//
+// Each core keeps one page. What it has given each team lately is one word a team, halved
+// every HALF_MS: the halving epoch in the upper half, the amount in the lower, so that
+// another core never reads one without the other. Only the core itself writes its page; the
+// others read `used` and `ran`, and no LOCK is needed.
+//
+// Shares are on only while some core has lately had two teams waiting for it. Otherwise no
+// clock is read here and nothing is charged.
+
+import "arch"
+import "./tcb"
+import "./wlm"
+import "./lexfs"
+import "./diskq"
+import "./txq"
+
+pub const TEAMS: int = 64
+pub const HALF_MS: u64 = 64          // what a team has used counts half after this long
+pub const ON_MS: u64 = 100           // shares stay on this long after two teams last met
+pub const LEARN_MS: u64 = 10         // a busy core with services looks this often for them
+pub const FLOOR_MS: u64 = 4          // times shares ready / own share: no team waits longer
+pub const BURST_MS: u64 = 2          // urgent time a team may have beyond its allowance
+const UNIT_SHIFT: int = 10           // amounts count 1024 cycles
+pub const POT: u16 = 64              // a file server's time, until it is divided
+const NO_TEAM: u16 = 0xffff
+const LOW: u64 = 0xffff_ffff
+pub const URGENT_ONLY: u32 = 0x100   // choose(): only the team's urgent threads
+
+pub type Page = extern value record {
+    pub used: [64]u64                // by this core: epoch << 32 | amount; other cores read it
+    pub ran: [64]u64                 // TSC when this core last ran the team; other cores read it
+    pub sum: [64]u64                 // of all cores, as `used`; this core's alone from here on
+    pub last: [64]u64                // the latest `ran` of any core
+    pub waitAt: [64]u64              // since when a ready thread of the team has waited here
+    pub share: [64]u16
+    pub pct: [64]u16                 // urgent allowance
+    pub cost: [64]u64                // of the file server's answers not divided yet, by team
+    pub costAll: u64
+    pub pot: u64                     // the file server's time to divide
+    pub waiting: u64                 // the teams with waitAt set
+    pub cfgSig: u64                  // of the grants the shares were read from, 0 = none
+}
+
+fn cpus(core: &tcb.CoreLocal): int {
+    return if int(core.cpuCount) > tcb.MAX_CORES { tcb.MAX_CORES } else { int(core.cpuCount) }
+}
+
+// The halving epoch of a time.
+pub fn epochOf(core: &tcb.CoreLocal, now: u64): u64 { return now / (HALF_MS * core.tscPerMs) }
+
+// What an entry is worth at epoch `ep`.
+pub fn valueAt(entry: u64, ep: u64): u64 {
+    let was = entry >> 32
+    let age = if ep > was { ep - was } else { u64(0) }
+    return if age >= 32 { u64(0) } else { (entry & LOW) >> int(age) }
+}
+
+fn pack(ep: u64, v: u64): u64 { return (ep << 32) | (if v > LOW { LOW } else { v }) }
+
+// The entry with `units` added at epoch `ep`. An epoch never goes back.
+fn added(entry: u64, ep: u64, units: u64): u64 {
+    let was = entry >> 32
+    let at = if ep > was { ep } else { was }
+    return pack(at, valueAt(entry, at) + units)
+}
+
+// Is `at` less than ON_MS ago? One a little ahead of `now` is another core's clock.
+fn fresh(core: &tcb.CoreLocal, at: u64, now: u64): bool {
+    return at != 0 && (at > now || now - at < ON_MS * core.tscPerMs)
+}
+
+// Amounts of one team: by this core to `used` and to its own sum.
+fn charge(p: mut &Page, team: int, ep: u64, units: u64, now: u64) {
+    p.used[team] = added(p.used[team], ep, units)
+    p.sum[team] = added(p.sum[team], ep, units)
+    p.ran[team] = now
+    p.last[team] = now
+}
+
+// The thread in `slot` is about to run here.
+pub fn start(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, slot: int) {
+    let server = core.coreId == 0 && core.cpuCount > 1 && core.tcbPtrRo(slot)[0].isDaemon
+    let team = if server { POT } else { core.teamOfSlot(slot) }
+    let now = arch.tscNow()
+    core.cpuRunTeam = team
+    core.cpuRunStart = now
+    if int(team) < TEAMS {
+        let p = mut &pm.sliceMut[Page](core.cpuPagePhys, 1)[0]
+        p.waiting &= ~(u64(1) << int(team))
+        p.ran[int(team)] = now
+        p.last[int(team)] = now
+    }
+}
+
+// The core leaves the thread it was running: its team is charged.
+pub fn stop(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
+    if core.cpuRunStart == 0 { return }
+    let now = arch.tscNow()
+    let since = if now > core.cpuRunStart { now - core.cpuRunStart } else { u64(0) }
+    let units = (since + (u64(1) << UNIT_SHIFT) - 1) >> UNIT_SHIFT
+    core.cpuRunStart = 0
+    let p = mut &pm.sliceMut[Page](core.cpuPagePhys, 1)[0]
+    if core.cpuRunTeam == POT {
+        p.pot += units
+        return
+    }
+    charge(p, int(core.cpuRunTeam), epochOf(core, now), units, now)
+}
+
+// The shares and allowances of the grants; team 0 is the system (diskq.weigh).
+fn weigh(core: &tcb.CoreLocal, pm: arch.PhysMapper, p: mut &Page) {
+    let sig = diskq.grantsSig(core, pm)
+    if sig == p.cfgSig { return }
+    p.cfgSig = sig
+    for t in 0..TEAMS {
+        var share: u16 = txq.DEFAULT_SHARE
+        var pct: u16 = txq.DEFAULT_URGENT_PCT
+        diskq.weigh(core, pm, u16(t), mut &share, mut &pct)
+        p.share[t] = share
+        p.pct[t] = pct
+    }
+}
+
+// Adds up what every core has given each team.
+fn refresh(core: &tcb.CoreLocal, pm: arch.PhysMapper, now: u64) {
+    let p = mut &pm.sliceMut[Page](core.cpuPagePhys, 1)[0]
+    let ep = epochOf(core, now)
+    for t in 0..TEAMS {
+        p.sum[t] = valueAt(p.used[t], ep)
+        p.last[t] = p.ran[t]
+    }
+    if core.dynArenaBase != 0 {
+        for c in 0..cpus(core) {
+            if c == int(core.coreId) { continue }
+            let phys = core.remoteCoreRo(c)[0].cpuPagePhys
+            if phys == 0 { continue }
+            let other = &pm.sliceMut[Page](phys, 1)[0]
+            for t in 0..TEAMS {
+                p.sum[t] += valueAt(other.used[t], ep)
+                if other.ran[t] > p.last[t] { p.last[t] = other.ran[t] }
+            }
+        }
+    }
+    for t in 0..TEAMS { p.sum[t] = pack(ep, p.sum[t]) }
+    weigh(core, pm, p)
+}
+
+// Turns shares on here, or refreshes what this core knows. Not without a page.
+fn enable(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, now: u64) {
+    if core.cpuPagePhys == 0 {
+        match core.pool.allocZeroed(pm) {
+            Some(phys) { arch.storeReleaseU64(mut &core.cpuPagePhys, phys) }
+            None { return }
+        }
+    }
+    if core.cpuOn == 0 {
+        let p = mut &pm.sliceMut[Page](core.cpuPagePhys, 1)[0]
+        p.waiting = 0
+        p.pot = 0
+        p.costAll = 0
+        for t in 0..TEAMS { p.cost[t] = 0 }
+    }
+    refresh(core, pm, now)
+    core.cpuOn = byte(1)
+}
+
+// Once a tick: are shares on anywhere, and what have the others given?
+pub fn tick(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
+    if core.tscPerMs == 0 { return }
+    let now = arch.tscNow()
+    var on = fresh(core, core.cpuMixedTsc, now)
+    if !on && core.dynArenaBase != 0 {
+        for c in 0..cpus(core) {
+            if c != int(core.coreId) && fresh(core, arch.loadAcquireU64(&core.remoteCoreRo(c)[0].cpuMixedTsc), now) {
+                on = true
+                break
+            }
+        }
+    }
+    if on {
+        enable(core, pm, now)
+    } else if core.cpuOn != 0 {
+        core.cpuOn = byte(0)
+        core.cpuRunStart = 0
+    }
+}
+
+// Which team's thread runs next, among those of `mask` (bit: team with a ready thread), and
+// with URGENT_ONLY only its urgent ones. `urgent`: the teams with a ready urgent thread.
+pub fn choose(core: &tcb.CoreLocal, pm: arch.PhysMapper, mask: u64, urgent: u64, now: u64): u32 {
+    let p = mut &pm.sliceMut[Page](core.cpuPagePhys, 1)[0]
+    let ep = epochOf(core, now)
+    var sumShares: u64 = 0
+    var minTeam = 0
+    var minUse: u64 = 0
+    var minShare: u64 = 0
+    var m = mask
+    while m != 0 {
+        let t = int(m.trailingZeros())
+        m &= m -% 1
+        let share = u64(p.share[t])
+        let amount = valueAt(p.sum[t], ep)
+        sumShares += share
+        if minShare == 0 || amount * minShare < minUse * share {
+            minTeam = t
+            minUse = amount
+            minShare = share
+        }
+    }
+    // A team that has waited too long, and that no core has run meanwhile: the latest of them.
+    var late: u64 = 0
+    var lateTeam = -1
+    m = mask
+    while m != 0 {
+        let t = int(m.trailingZeros())
+        m &= m -% 1
+        if (p.waiting & (u64(1) << t)) == 0 { continue }
+        let limit = FLOOR_MS * core.tscPerMs * sumShares / u64(p.share[t])
+        let waited = if now > p.waitAt[t] { now - p.waitAt[t] } else { u64(0) }
+        let idle = if now > p.last[t] { now - p.last[t] } else { u64(0) }
+        if waited >= limit && idle >= limit && waited - limit >= late {
+            late = waited - limit
+            lateTeam = t
+        }
+    }
+    if lateTeam >= 0 { return u32(lateTeam) }
+    // Urgent threads go first while their team is not too far ahead of the one with least.
+    let burst = BURST_MS * core.tscPerMs >> UNIT_SHIFT
+    var urgTeam = -1
+    var urgUse: u64 = 0
+    var urgShare: u64 = 1
+    m = mask & urgent
+    while m != 0 {
+        let t = int(m.trailingZeros())
+        m &= m -% 1
+        let share = u64(p.share[t])
+        let amount = valueAt(p.sum[t], ep)
+        let beyond = if amount > burst { amount - burst } else { u64(0) }
+        if t != 0 && beyond * minShare * 100 > minUse * share * (100 + u64(p.pct[t])) { continue }
+        if urgTeam < 0 || amount * urgShare < urgUse * share {
+            urgTeam = t
+            urgUse = amount
+            urgShare = share
+        }
+    }
+    if urgTeam >= 0 { return u32(urgTeam) | URGENT_ONLY }
+    return u32(minTeam)
+}
+
+// tcb.popReadySlot, with shares. For a core that runs services or has shares on.
+pub fn pick(core: mut &tcb.CoreLocal, pm: arch.PhysMapper): Option[u16] {
+    // With shares off and at most one thread ready there is nothing to look at.
+    if core.cpuOn == 0 && core.eevdfReadyCount < 2 { return core.popReadySlot() }
+    var mask: u64 = 0
+    var urgent: u64 = 0
+    core.readyTeams(mut &mask, mut &urgent)
+    let two = (mask & (mask -% 1)) != 0
+    if two && core.tscPerMs != 0 {
+        let now = arch.tscNow()
+        arch.storeReleaseU64(mut &core.cpuMixedTsc, now)
+        if core.cpuOn == 0 { enable(core, pm, now) }
+    }
+    if core.cpuOn == 0 { return core.popReadySlot() }
+    // Who waits, and since when: a team with no ready thread here waits for nothing.
+    let p = mut &pm.sliceMut[Page](core.cpuPagePhys, 1)[0]
+    let now = arch.tscNow()
+    var newly = mask & ~p.waiting
+    while newly != 0 {
+        p.waitAt[int(newly.trailingZeros())] = now
+        newly &= newly -% 1
+    }
+    p.waiting = mask
+    if !two { return core.popReadySlot() }
+    let who = choose(core, pm, mask, urgent, now)
+    return core.popReadySlotAmong(u16(who & 0xff), (who & URGENT_ONLY) != 0)
+}
+
+// The file server has answered the request in channel slot `c`: what it reported taking is
+// remembered for its team. One that reports nothing is charged to the system.
+pub fn serverAnswered(core: &tcb.CoreLocal, slot: int, pm: arch.PhysMapper, c: int) {
+    let fs = core.lexfsPtrRo(slot)
+    if fs.chanPagesPhys == 0 || (fs.activeMask & (u32(1) << c)) == 0 { return }
+    if !diskq.serverSays(fs, pm) { return }
+    let cs = &pm.sliceMut[lexfs.LexFsChanState](fs.chanPagesPhys, 1)[0]
+    let team = int(cs.share.slotTag[c] & 0xffff)
+    if team >= TEAMS { return }
+    let cost = u64(pm.sliceMut[u32](fs.shmPhys[0] + lexfs.LEXFS_COST_OFF, lexfs.LEXFS_CHAN_SLOTS)[c])
+    let p = mut &pm.sliceMut[Page](core.cpuPagePhys, 1)[0]
+    p.cost[team] += cost
+    p.costAll += cost
+}
+
+// Divides the file server's time since the last division among the teams it answered, by
+// what it reported for them. The server is the running thread.
+pub fn serverSettle(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
+    if core.cpuRunStart == 0 || core.cpuRunTeam != POT { return }
+    stop(core, pm)
+    let now = arch.tscNow()
+    core.cpuRunStart = now
+    let p = mut &pm.sliceMut[Page](core.cpuPagePhys, 1)[0]
+    let ep = epochOf(core, now)
+    // (`pot` is a `let`, and not a `var` counted down: the compiler's -O has that wrong.)
+    let pot = p.pot
+    var given: u64 = 0
+    if p.costAll != 0 {
+        for t in 0..TEAMS {
+            if p.cost[t] == 0 { continue }
+            let part = pot * p.cost[t] / p.costAll
+            charge(p, t, ep, part, now)
+            given += part
+            p.cost[t] = 0
+        }
+    }
+    if pot != given { charge(p, 0, ep, pot - given, now) }
+    p.pot = 0
+    p.costAll = 0
+}

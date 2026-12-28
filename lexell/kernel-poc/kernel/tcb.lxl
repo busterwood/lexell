@@ -965,7 +965,13 @@ pub type CoreLocal = extern value record {
     pub padHot: [5]byte            // +635..639
     pub activeGsBase: u64          // +640..647 : CL_ACTIVE_GS (cached user MSR_KERNEL_GS_BASE)
     pub resumeTsc: u64             // +648 : CL_RESUME_TSC, when a thread was last given the CPU
-    pub padHotGs: [48]byte         // +656..703 (aligns fsCache to 64B boundary +704)
+    // CPU shares for each team (kernel/cpuq.lxl). Other cores read the first two.
+    pub cpuPagePhys: u64           // +656 : this core's cpuq.Page, or 0
+    pub cpuMixedTsc: u64           // +664 : when two teams last waited for this core
+    pub cpuRunStart: u64           // +672 : since when the running thread is charged, 0 = not
+    pub cpuRunTeam: u16            // +680 : ... and to whom
+    pub cpuOn: byte                // +682 : shares are on
+    pub padHotGs: [21]byte         // +683..703 (aligns fsCache to 64B boundary +704)
     pub fsCache: lexfs.CoreLexFsCache // +704..1023 (320 B = 5 x 64B cache lines)
     pub eevdfVclock: u64           // +960
     pub eevdfTotalWeight: u64      // +968
@@ -2604,6 +2610,116 @@ pub fn (c: mut &CoreLocal) popReadySlot(): Option[u16] {
         c.lastBatchRunTick = c.ticks
     }
     return Some(pickSlot)
+}
+
+// The team of the task in a slot, 0 for the system's. Read in place: no context is copied.
+pub fn (c: &CoreLocal) teamOfSlot(slot: int): u16 {
+    var at: u64 = 0
+    if slot < BOOT_TCBS {
+        if c.serviceCtxPhys == 0 { return u16(0) }
+        at = c.serviceCtxPhys
+    } else {
+        if c.extraSvcDirPhys == 0 { return u16(0) }
+        at = arch.virtSlice[u64](c.hhdmBase + c.extraSvcDirPhys, 128)[slot >> 5]
+        if at == 0 { return u16(0) }
+    }
+    let sl = arch.virtSlice[ServiceCtx](c.hhdmBase + at, BOOT_TCBS)
+    let team = sl[if slot < BOOT_TCBS { slot } else { slot & 31 }].teamId
+    return if team > 63 { u16(0) } else { team }
+}
+
+// Critical tasks, and on the service core the daemons, go before any team's share.
+fn (c: &CoreLocal) beforeShares(slot: int): bool {
+    return c.tcbPtrRo(slot)[0].enclave.qosClass == wlm.QOS_CRITICAL_SYS ||
+        (c.coreId == 0 && c.cpuCount > 1 && c.tcbPtrRo(slot)[0].isDaemon)
+}
+
+// The teams that have a ready task here, and those that have a ready urgent one (bit: team).
+pub fn (c: &CoreLocal) readyTeams(mask: mut &u64, urgent: mut &u64) {
+    for i in 0..int(c.eevdfReadyCount) {
+        let s = int(c.readySlotGet(i))
+        match c.tcbPtrRo(s)[0].state {
+            TaskState.Ready {}
+            else { continue }
+        }
+        if c.beforeShares(s) { continue }
+        let bit = u64(1) << int(c.teamOfSlot(s))
+        mask |= bit
+        if c.tcbPtrRo(s)[0].enclave.qosClass == wlm.QOS_LATENCY_SLA { urgent |= bit }
+    }
+}
+
+// popReadySlot's first step: tasks that are not Ready any more leave the list.
+fn (c: mut &CoreLocal) pruneReady() {
+    var i = 0
+    while i < int(c.eevdfReadyCount) {
+        let s = int(c.readySlotGet(i))
+        var isR = false
+        match c.tcbPtrRo(s)[0].state {
+            TaskState.Ready { isR = true }
+            else {}
+        }
+        if !isR {
+            c.eevdfRemoveReadyAt(i)
+        } else {
+            i += 1
+        }
+    }
+}
+
+fn (c: mut &CoreLocal) readyPlace(pos: int, slot: u16) {
+    c.readySlotSet(pos, slot)
+    c.eevdfEntPtr(int(slot))[0].readyPos = u16(pos)
+}
+
+// The weighted average virtual time of the ready tasks, as popReadySlot reckons it.
+fn (c: &CoreLocal) eevdfReadyAverage(): u64 {
+    let cnt = int(c.eevdfReadyCount)
+    var minV = c.eevdfMinReadyVruntime()
+    var sumW: u64 = 0
+    var sumWdiff: u64 = 0
+    for k in 0..cnt {
+        let er = c.eevdfEntPtrRo(int(c.readySlotGet(k)))[0]
+        let ew = wlm.effWeightOf(er.baseWeight, er.donatedWeight)
+        let diff = er.vruntime - minV
+        sumW += ew
+        sumWdiff += ew * (if diff > 0x0000_0100_0000_0000 { u64(0x0000_0100_0000_0000) } else { diff })
+    }
+    return if sumW > 0 { minV + (sumWdiff / sumW) } else { minV }
+}
+
+// popReadySlot as if the only tasks were those of `team` (its urgent ones with urgentOnly)
+// and those that go before shares. The core's virtual clock stays that of all ready tasks.
+pub fn (c: mut &CoreLocal) popReadySlotAmong(team: u16, urgentOnly: bool): Option[u16] {
+    c.pruneReady()
+    let all = int(c.eevdfReadyCount)
+    if all == 0 { return c.popReadySlot() }
+    let average = c.eevdfReadyAverage()
+    // Those to pick from are moved to the front, and the list ends there for the picker.
+    var k = 0
+    for i in 0..all {
+        let s = c.readySlotGet(i)
+        let keep = c.beforeShares(int(s)) || (c.teamOfSlot(int(s)) == team &&
+            (!urgentOnly || c.tcbPtrRo(int(s))[0].enclave.qosClass == wlm.QOS_LATENCY_SLA))
+        if !keep { continue }
+        if i != k {
+            let other = c.readySlotGet(k)
+            c.readyPlace(k, s)
+            c.readyPlace(i, other)
+        }
+        k += 1
+    }
+    if k == 0 { return c.popReadySlot() }
+    c.eevdfReadyCount = u32(k)
+    let picked = c.popReadySlot()
+    // The picker moved the last of its part into the place it took from: the hole is there.
+    let left = int(c.eevdfReadyCount)
+    if all > k {
+        if left < k && left < all - 1 { c.readyPlace(left, c.readySlotGet(all - 1)) }
+        c.eevdfReadyCount = u32(all - (k - left))
+    }
+    c.eevdfVclock = average
+    return picked
 }
 
 pub fn (c: mut &CoreLocal) popReady(): Option[byte] {

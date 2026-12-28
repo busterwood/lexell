@@ -1,0 +1,783 @@
+// cpu.lxl -- CPU shares for each team (kernel/cpuq.lxl) on pretended cores. The picker, the
+// pick by team, the accounting and the sums run as compiled; threads, ticks, wakes and the
+// clock are made up here, one step of 20 us at a time.
+import "arch"
+import "./world"
+import "../../kernel/tcb"
+import "../../kernel/cpuq"
+import "../../kernel/sched"
+import "../../kernel/lexfs"
+import "../../kernel/txq"
+import "../../kernel/pmm"
+import "../../kernel/wlm"
+
+const CORES: int = 8              // at most
+const SLOTS: int = 128            // threads a core
+const TEAMS: int = 64
+const STEP: u64 = 20              // us
+const TICK: u64 = 1000
+const NS: u64 = 1000              // the simulated TSC counts nanoseconds
+const CORE_OFF: u64 = 0x40_0000   // 8 CoreLocals, CORE_ARENA_STRIDE apart
+const SIM_OFF: u64 = 0x70_0000    // the threads ...
+const FIG_OFF: u64 = 0x72_0000    // ... and the figures
+const POOL_OFF: u64 = 0x10_0000
+const POOL_SPAN: u64 = 0x38_0000  // a core's part of the node's memory
+const WINDOW: u64 = 10_000
+const WINDOWS: int = 512
+const LATS: int = 4096
+
+const SPIN: byte = 1              // always wants the CPU
+const PERIODIC: byte = 2          // runs `work`, sleeps `pause`
+const PULSE: byte = 3             // spins `work`, then nobody of its kind for `pause`: all at once
+
+type Thr = extern value record {
+    pub kind: byte                // 0 = none
+    pub byIpi: byte               // wakes at once, not at the next tick
+    pub measured: byte            // its waits are reported
+    pub pad: byte
+    pub team: u16
+    pub pad2: u16
+    pub work: u64
+    pub pause: u64
+    pub left: u64
+    pub wakeAt: u64               // 0 = not asleep
+    pub readyAt: u64              // 0 = not waiting for a CPU
+}
+
+type Figures = extern value record {
+    pub used: [64]u64             // CPU us by team, while measuring
+    pub window: [512]u64          // of the watched team, by 10 ms window
+    pub lat: [4096]u32            // waits of the measured threads, us
+    pub lats: u64
+    pub longest: u64              // of the watched team's measured and spinning threads
+}
+
+type Sim = value record {
+    base: u64                     // of node 0
+    pm: arch.PhysMapper
+    cores: int
+    now: u64                      // us
+    cur: [8]int                   // the running slot, or -1
+    nextTick: [8]u64
+    lastMs: [8]u64
+    measureFrom: u64
+    watch: int                    // the team whose windows and waits are looked at
+}
+
+fn coreAt(base: u64, c: int): u64 { return base + CORE_OFF + u64(c) * tcb.CORE_ARENA_STRIDE }
+
+
+
+fn pages(c: mut &tcb.CoreLocal, pm: arch.PhysMapper, n: int): u64 {
+    return match c.pool.allocContiguousZeroed(pm, n) { Some(p) { p } None { 0 } }
+}
+
+fn clock(w: &world.World, s: &Sim) {
+    arch.virtSliceMut[world.Ctl](w.base, 1)[0].tsc = s.now * NS
+}
+
+fn setup(w: mut &world.World, s: mut &Sim, cores: int) {
+    s.base = world.nodeBase(w, 0)
+    s.pm = world.pmOf(w, 0)
+    s.cores = cores
+    s.now = 5_000_000
+    let wipe = arch.virtSliceMut[u64](s.base + CORE_OFF, int((SIM_OFF + 0x4_0000 - CORE_OFF) >> 3))
+    for i in 0..len(wipe) { wipe[i] = 0 }
+    for c in 0..cores {
+        let cl = mut &arch.virtSliceMut[tcb.CoreLocal](coreAt(s.base, c), 1)[0]
+        let start = POOL_OFF + u64(c) * POOL_SPAN + (if c >= 1 { u64(0x40_0000) } else { u64(0) }) * 1
+        cl.pool = pmm.FramePool.init(if c == 0 { POOL_OFF } else { start }, if c == 0 { POOL_OFF + POOL_SPAN } else { start + POOL_SPAN })
+        cl.hhdmBase = s.pm.hhdmBase
+        cl.dynArenaBase = coreAt(s.base, 0)
+        cl.coreId = byte(c)
+        cl.cpuCount = byte(cores)
+        cl.tcbsPhys = pages(cl, s.pm, 512)
+        cl.serviceCtxPhys = pages(cl, s.pm, 16)
+        cl.tcbCap = 256
+        cl.tscPerMs = TICK * NS
+        if cl.tcbsPhys == 0 || cl.serviceCtxPhys == 0 { w.fail("no memory for a core") }
+        s.cur[c] = -1
+        s.nextTick[c] = s.now + u64(c) * 120
+        s.lastMs[c] = 0
+    }
+    let c0 = mut &arch.virtSliceMut[tcb.CoreLocal](coreAt(s.base, 0), 1)[0]
+    c0.net.txqPhys = pages(c0, s.pm, 1 << txq.ORDER)
+    if c0.net.txqPhys == 0 { w.fail("no memory for the grants") }
+    clock(w, s)
+}
+
+// What the grants say of a team.
+fn grant(s: &Sim, team: u16, share: u16, pct: u16) {
+    let st = s.pm.sliceMut[txq.State](arch.virtSliceMut[tcb.CoreLocal](coreAt(s.base, 0), 1)[0].net.txqPhys, 1)
+    st[0].magic = txq.MAGIC
+    var k = 0
+    while k < int(st[0].cfgN) && st[0].cfg[k].team != team { k += 1 }
+    st[0].cfg[k].team = team
+    st[0].cfg[k].share = share
+    st[0].cfg[k].pct = pct
+    if k == int(st[0].cfgN) { st[0].cfgN = st[0].cfgN + 1 }
+}
+
+// A thread of `team` on core `c`, in the first free slot.
+fn add(w: mut &world.World, s: &Sim, c: int, team: u16, qos: byte, kind: byte, work: u64, pause: u64): int {
+    let t = arch.virtSliceMut[Thr](s.base + SIM_OFF, CORES * SLOTS)
+    var slot = 1
+    while slot < SLOTS && t[c * SLOTS + slot].kind != 0 { slot += 1 }
+    if slot == SLOTS { w.fail("too many threads on a core"); return 0 }
+    let cl = mut &arch.virtSliceMut[tcb.CoreLocal](coreAt(s.base, c), 1)[0]
+    cl.eevdfResetSlot(u16(slot))
+    cl.tcbPtr(slot)[0].enclave = wlm.EnclaveTag{qosClass: qos, flags: byte(0), deadlineTicks: u16(0)}
+    cl.tcbPtr(slot)[0].niceVal = i32(0)
+    cl.tcbPtr(slot)[0].isDaemon = false
+    cl.tcbPtr(slot)[0].state = tcb.TaskState.Waiting
+    s.pm.sliceMut[tcb.ServiceCtx](cl.serviceCtxPhys, tcb.BOOT_TCBS)[slot].teamId = team
+    t[c * SLOTS + slot] = Thr{
+        kind: kind, byIpi: byte(0), measured: byte(0), pad: byte(0), team: team, pad2: u16(0),
+        work: work, pause: pause, left: work, wakeAt: s.now, readyAt: 0
+    }
+    return slot
+}
+
+fn pulseOn(th: &Thr, now: u64): bool { return now % (th.work + th.pause) >= th.pause }
+
+fn wake(w: &world.World, s: &Sim, c: int, slot: int) {
+    let t = arch.virtSliceMut[Thr](s.base + SIM_OFF, CORES * SLOTS)
+    let cl = mut &arch.virtSliceMut[tcb.CoreLocal](coreAt(s.base, c), 1)[0]
+    t[c * SLOTS + slot].wakeAt = 0
+    t[c * SLOTS + slot].readyAt = s.now
+    t[c * SLOTS + slot].left = t[c * SLOTS + slot].work
+    cl.enqueueReadySlot(u16(slot))
+}
+
+fn waited(w: &world.World, s: &Sim, th: &Thr) {
+    if th.readyAt == 0 || int(th.team) != s.watch || s.now < s.measureFrom { return }
+    let d = s.now - th.readyAt
+    let f = arch.virtSliceMut[Figures](s.base + FIG_OFF, 1)
+    if d > f[0].longest { f[0].longest = d }
+    if th.measured != 0 && f[0].lats < u64(LATS) {
+        f[0].lat[int(f[0].lats)] = u32(d)
+        f[0].lats += 1
+    }
+}
+
+// The order of sched.scheduleNext: charge, tick, pick, start.
+fn schedule(w: &world.World, s: mut &Sim, c: int) {
+    let cl = mut &arch.virtSliceMut[tcb.CoreLocal](coreAt(s.base, c), 1)[0]
+    if cl.cpuRunStart != 0 { cpuq.stop(cl, s.pm) }
+    let ms = s.now / TICK
+    if ms != s.lastMs[c] {
+        s.lastMs[c] = ms
+        cpuq.tick(cl, s.pm)
+    }
+    match sched.nextReady(cl, s.pm) {
+        Some(n) {
+            let slot = int(n)
+            let t = arch.virtSliceMut[Thr](s.base + SIM_OFF, CORES * SLOTS)
+            cl.tcbPtr(slot)[0].state = tcb.TaskState.Running
+            waited(w, s, &t[c * SLOTS + slot])
+            t[c * SLOTS + slot].readyAt = 0
+            if cl.cpuOn != 0 { cpuq.start(cl, s.pm, slot) }
+            s.cur[c] = slot
+        }
+        None { s.cur[c] = -1 }
+    }
+}
+
+fn step(w: &world.World, s: mut &Sim) {
+    s.now += STEP
+    clock(w, s)
+    let t = arch.virtSliceMut[Thr](s.base + SIM_OFF, CORES * SLOTS)
+    let f = arch.virtSliceMut[Figures](s.base + FIG_OFF, 1)
+    for c in 0..s.cores {
+        let cl = mut &arch.virtSliceMut[tcb.CoreLocal](coreAt(s.base, c), 1)[0]
+        cl.lastTsc = s.now * NS
+        var again = false
+        let run = s.cur[c]
+        if run >= 0 {
+            let at = c * SLOTS + run
+            let team = int(t[at].team)
+            if s.now > s.measureFrom {
+                f[0].used[team] += STEP
+                if team == s.watch {
+                    let k = int((s.now - s.measureFrom - 1) / WINDOW)
+                    if k < WINDOWS { f[0].window[k] += STEP }
+                }
+            }
+            var block: u64 = 0
+            if t[at].kind == PERIODIC {
+                t[at].left = if t[at].left > STEP { t[at].left - STEP } else { u64(0) }
+                if t[at].left == 0 { block = s.now + t[at].pause }
+            } else if t[at].kind == PULSE && !pulseOn(&t[at], s.now) {
+                block = s.now + t[at].pause - s.now % (t[at].work + t[at].pause)
+            }
+            if block != 0 {
+                cl.tcbPtr(run)[0].state = tcb.TaskState.Waiting
+                t[at].wakeAt = block
+                s.cur[c] = -1
+                again = true
+            }
+        }
+        // A pulse that ends takes its waiting threads with it.
+        for slot in 1..SLOTS {
+            let at = c * SLOTS + slot
+            if t[at].kind != PULSE || t[at].wakeAt != 0 || slot == s.cur[c] || pulseOn(&t[at], s.now) { continue }
+            cl.eevdfRemoveSlot(u16(slot))
+            cl.tcbPtr(slot)[0].state = tcb.TaskState.Waiting
+            t[at].wakeAt = s.now + t[at].pause - s.now % (t[at].work + t[at].pause)
+            t[at].readyAt = 0
+        }
+        let tick = s.now >= s.nextTick[c]
+        if tick { s.nextTick[c] += TICK }
+        var ipi = false
+        for slot in 1..SLOTS {
+            let at = c * SLOTS + slot
+            if t[at].kind == 0 || t[at].wakeAt == 0 || t[at].wakeAt > s.now { continue }
+            if t[at].byIpi != 0 { ipi = true } else if !tick { continue }
+            wake(w, s, c, slot)
+        }
+        let now = s.cur[c]
+        if now >= 0 && (tick || ipi) {
+            if tick { cl.eevdfAccountTick(u16(now), 1) }
+            cl.enqueueReadySlot(u16(now))
+            t[c * SLOTS + now].readyAt = s.now
+            s.cur[c] = -1
+            again = true
+        }
+        if again || (s.cur[c] < 0 && cl.hasAnyReady()) { schedule(w, s, c) }
+    }
+}
+
+fn runFor(w: &world.World, s: mut &Sim, ms: u64) {
+    let until = s.now + ms * 1000
+    while s.now < until { step(w, s) }
+}
+
+// Runs `warm` ms, then measures for `ms`.
+fn measure(w: &world.World, s: mut &Sim, warm: u64, ms: u64) {
+    s.measureFrom = 0xffff_ffff_ffff
+    runFor(w, s, warm)
+    let f = arch.virtSliceMut[Figures](s.base + FIG_OFF, 1)
+    for t in 0..TEAMS { f[0].used[t] = 0 }
+    for k in 0..WINDOWS { f[0].window[k] = 0 }
+    f[0].lats = 0
+    f[0].longest = 0
+    s.measureFrom = s.now
+    runFor(w, s, ms)
+}
+
+// The team's part of all the CPU time of the machine while measured, in thousandths.
+fn part(s: &Sim, team: int, ms: u64): u64 {
+    return arch.virtSliceMut[Figures](s.base + FIG_OFF, 1)[0].used[team] / (ms * u64(s.cores))
+}
+
+// ---- reports -----------------------------------------------------------------
+
+fn say(w: &world.World, text: &str) {
+    let c = arch.virtSliceMut[world.Ctl](w.base, 1)
+    let b = text.bytes()
+    for i in 0..len(b) {
+        if c[0].msgLen < 159 {
+            c[0].msg[int(c[0].msgLen)] = b[i]
+            c[0].msgLen += 1
+        }
+    }
+}
+
+fn num(w: &world.World, v: u64) {
+    var digits: [20]byte = [0; 20]
+    var n = 0
+    var x = v
+    while true {
+        digits[n] = byte(48 + x % 10)
+        n += 1
+        x /= 10
+        if x == 0 { break }
+    }
+    let c = arch.virtSliceMut[world.Ctl](w.base, 1)
+    for i in 0..n {
+        if c[0].msgLen < 159 {
+            c[0].msg[int(c[0].msgLen)] = digits[n - 1 - i]
+            c[0].msgLen += 1
+        }
+    }
+}
+
+// Fails with a figure unless it lies in [low, high].
+fn within(w: mut &world.World, what: &str, v: u64, low: u64, high: u64) {
+    if w.failed || (v >= low && v <= high) { return }
+    let c = arch.virtSliceMut[world.Ctl](w.base, 1)
+    c[0].msgLen = 0
+    say(w, what)
+    say(w, ": ")
+    num(w, v)
+    say(w, ", not in ")
+    num(w, low)
+    say(w, "..")
+    num(w, high)
+    w.failed = true
+}
+
+// p in thousandths, of the waits reported.
+fn quantile(s: &Sim, p: u64): u64 {
+    let f = arch.virtSliceMut[Figures](s.base + FIG_OFF, 1)
+    let n = int(f[0].lats)
+    if n == 0 { return 0 }
+    // The smallest wait that at least this part of them does not pass.
+    var low: u64 = 0
+    var high: u64 = 0xffff_ffff
+    while low < high {
+        let mid = (low + high) / 2
+        var below = 0
+        for i in 0..n {
+            if u64(f[0].lat[i]) <= mid { below += 1 }
+        }
+        if u64(below) * 1000 >= u64(n) * p { high = mid } else { low = mid + 1 }
+    }
+    return low
+}
+
+fn leastWindow(s: &Sim, ms: u64): u64 {
+    let f = arch.virtSliceMut[Figures](s.base + FIG_OFF, 1)
+    var least: u64 = 0xffff_ffff
+    let n = int(ms * 1000 / WINDOW)
+    for k in 0..(if n > WINDOWS { WINDOWS } else { n }) {
+        if f[0].window[k] < least { least = f[0].window[k] }
+    }
+    return least
+}
+
+// ---- cases -------------------------------------------------------------------
+
+fn blank(): Sim {
+    return Sim{
+        base: 0, pm: arch.PhysMapper.new(0), cores: 0, now: 0, cur: [-1; 8], nextTick: [0; 8],
+        lastMs: [0; 8], measureFrom: 0, watch: -1
+    }
+}
+
+fn spinners(w: mut &world.World, s: &Sim, cores: int, team: u16, qos: byte, n: int) {
+    for k in 0..n { let _ = add(w, s, k % cores, team, qos, SPIN, 0, 0) }
+}
+
+const INTER: byte = 2
+const URGENT: byte = 1
+const BATCH: byte = 3
+
+// One thread of a team against a hundred of another: the team gets what it can use, up to half.
+pub fn cpuThreads(w: mut &world.World) {
+    var s = blank()
+    setup(w, mut &s, 1)
+    spinners(w, &s, 1, u16(1), INTER, 1)
+    spinners(w, &s, 1, u16(2), INTER, 100)
+    measure(w, mut &s, 300, 1000)
+    within(w, "1 against 100 threads, one core, team 1 in 1000", part(&s, 1, 1000), 470, 530)
+
+    setup(w, mut &s, 4)
+    spinners(w, &s, 4, u16(1), INTER, 8)
+    spinners(w, &s, 4, u16(2), INTER, 100)
+    measure(w, mut &s, 300, 1000)
+    within(w, "8 against 100 threads, four cores, team 1 in 1000", part(&s, 1, 1000), 470, 530)
+
+    // Classes within a team stay the scheduler's.
+    setup(w, mut &s, 1)
+    spinners(w, &s, 1, u16(1), INTER, 2)
+    spinners(w, &s, 1, u16(2), BATCH, 50)
+    measure(w, mut &s, 300, 1000)
+    within(w, "a background team beside an interactive one, in 1000", part(&s, 2, 1000), 470, 530)
+}
+
+// Shares of the grants, and that they change under way.
+pub fn cpuWeights(w: mut &world.World) {
+    var s = blank()
+    setup(w, mut &s, 4)
+    grant(&s, u16(1), u16(300), u16(25))
+    spinners(w, &s, 4, u16(1), INTER, 8)
+    spinners(w, &s, 4, u16(2), INTER, 8)
+    measure(w, mut &s, 300, 1000)
+    within(w, "shares 3:1, team 1 in 1000", part(&s, 1, 1000), 720, 780)
+    grant(&s, u16(1), u16(100), u16(25))
+    grant(&s, u16(2), u16(400), u16(25))
+    measure(w, mut &s, 400, 1000)
+    within(w, "shares then 1:4, team 1 in 1000", part(&s, 1, 1000), 170, 230)
+}
+
+// A team that can use less than its share gets all that; the others divide the rest.
+pub fn cpuMaxMin(w: mut &world.World) {
+    var s = blank()
+    setup(w, mut &s, 4)
+    spinners(w, &s, 4, u16(1), INTER, 1)
+    spinners(w, &s, 4, u16(2), INTER, 16)
+    measure(w, mut &s, 300, 1000)
+    within(w, "one thread beside a team on four cores, in 1000", part(&s, 1, 1000), 225, 251)
+
+    setup(w, mut &s, 2)
+    let _a = add(w, &s, 0, u16(1), INTER, SPIN, 0, 0)
+    spinners(w, &s, 2, u16(2), INTER, 8)
+    measure(w, mut &s, 300, 1000)
+    within(w, "A on one core of two, B on both: A in 1000", part(&s, 1, 1000), 460, 501)
+
+    // Three teams, one of which fits on a core: it has 1/4, the others 3/8 each.
+    setup(w, mut &s, 4)
+    spinners(w, &s, 4, u16(1), INTER, 1)
+    spinners(w, &s, 4, u16(2), INTER, 16)
+    spinners(w, &s, 4, u16(3), INTER, 16)
+    measure(w, mut &s, 300, 1000)
+    within(w, "three teams, the small one in 1000", part(&s, 1, 1000), 220, 251)
+    within(w, "three teams, a large one in 1000", part(&s, 2, 1000), 340, 410)
+    within(w, "three teams, the other large one in 1000", part(&s, 3, 1000), 340, 410)
+}
+
+// The system's own threads have four teams' share; no team's count matters.
+pub fn cpuSystem(w: mut &world.World) {
+    var s = blank()
+    setup(w, mut &s, 4)
+    spinners(w, &s, 4, u16(0), INTER, 4)
+    spinners(w, &s, 4, u16(1), INTER, 40)
+    spinners(w, &s, 4, u16(2), INTER, 4)
+    measure(w, mut &s, 300, 1000)
+    within(w, "system beside two teams, in 1000", part(&s, 0, 1000), 630, 700)
+    within(w, "team 1 beside the system, in 1000", part(&s, 1, 1000), 140, 200)
+}
+
+// Every team that a grant can name.
+pub fn cpuMany(w: mut &world.World) {
+    var s = blank()
+    setup(w, mut &s, 4)
+    for t in 1..64 { spinners(w, &s, 4, u16(t), INTER, if t == 1 { 40 } else { 4 }) }
+    measure(w, mut &s, 600, 2000)
+    var least: u64 = 1000
+    var most: u64 = 0
+    for t in 1..64 {
+        let p = part(&s, t, 2000)
+        if p < least { least = p }
+        if p > most { most = p }
+    }
+    within(w, "63 teams, the least, in 1000", least, 11, 16)
+    within(w, "63 teams, the most, in 1000", most, 16, 24)
+}
+
+// A figure in the case's report: the longest a thread of the watched team waited, in us,
+// and the least CPU the team had in a 10 ms window.
+fn waits(w: &world.World, s: &Sim, name: &str, ms: u64) {
+    say(w, name)
+    say(w, " ")
+    num(w, arch.virtSliceMut[Figures](s.base + FIG_OFF, 1)[0].longest)
+    say(w, " w")
+    num(w, leastWindow(s, ms))
+    say(w, "; ")
+}
+
+// A team cannot gain by pausing, and one that pauses does not shut the others out. A team
+// that returns is owed what it missed, and takes it at once: the others can wait about as
+// long as it bursts (docs/LEXNET_PLAN.md section 10, "Step 5 as built").
+pub fn cpuPause(w: mut &world.World) {
+    var s = blank()
+    setup(w, mut &s, 4)
+    spinners(w, &s, 4, u16(1), INTER, 4)
+    for k in 0..16 { let _ = add(w, &s, k % 4, u16(2), INTER, PULSE, 90_000, 40_000) }
+    s.watch = 1
+    measure(w, mut &s, 520, 2600)
+    within(w, "beside a team that pauses 40 ms of 130, in 1000", part(&s, 1, 2600), 500, 670)
+    within(w, "its longest wait, us", arch.virtSliceMut[Figures](s.base + FIG_OFF, 1)[0].longest, 0, 45_000)
+    waits(w, &s, "pause40", 2600)
+    // Timed to the halving of the counters.
+    setup(w, mut &s, 4)
+    spinners(w, &s, 4, u16(1), INTER, 4)
+    for k in 0..16 { let _ = add(w, &s, k % 4, u16(2), INTER, PULSE, 64_000, 64_000) }
+    s.watch = 1
+    measure(w, mut &s, 512, 2560)
+    within(w, "beside pulses of 64 ms, in 1000", part(&s, 1, 2560), 500, 800)
+    within(w, "its longest wait beside them, us", arch.virtSliceMut[Figures](s.base + FIG_OFF, 1)[0].longest, 0, 45_000)
+    waits(w, &s, "pulse64", 2560)
+    // Timed to the tick.
+    setup(w, mut &s, 4)
+    spinners(w, &s, 4, u16(1), INTER, 4)
+    for k in 0..16 { let _ = add(w, &s, k % 4, u16(2), INTER, PERIODIC, 900, 100) }
+    s.watch = 1
+    measure(w, mut &s, 300, 1000)
+    within(w, "beside threads that sleep before each tick, in 1000", part(&s, 1, 1000), 460, 560)
+    waits(w, &s, "tick", 1000)
+}
+
+// A team that says everything is urgent gets at most a quarter more than the team beside it.
+pub fn cpuUrgent(w: mut &world.World) {
+    var s = blank()
+    setup(w, mut &s, 4)
+    spinners(w, &s, 4, u16(1), INTER, 4)
+    spinners(w, &s, 4, u16(2), URGENT, 40)
+    s.watch = 1
+    measure(w, mut &s, 300, 1000)
+    within(w, "beside an all-urgent team, in 1000", part(&s, 1, 1000), 420, 480)
+    within(w, "its longest wait, us", arch.virtSliceMut[Figures](s.base + FIG_OFF, 1)[0].longest, 0, 10_000)
+
+    // Four of five urgent: the fifth keeps at least four fifths of its share.
+    setup(w, mut &s, 4)
+    spinners(w, &s, 4, u16(1), INTER, 8)
+    for t in 2..6 { spinners(w, &s, 4, u16(t), URGENT, 8) }
+    measure(w, mut &s, 300, 1000)
+    within(w, "beside four all-urgent teams, in 1000", part(&s, 1, 1000), 150, 205)
+
+    // No allowance: urgent teams wait their turn like others.
+    setup(w, mut &s, 4)
+    grant(&s, u16(2), u16(100), u16(0))
+    spinners(w, &s, 4, u16(1), INTER, 4)
+    spinners(w, &s, 4, u16(2), URGENT, 40)
+    measure(w, mut &s, 300, 1000)
+    within(w, "beside an all-urgent team with no allowance, in 1000", part(&s, 1, 1000), 470, 530)
+}
+
+// Threads that move from core to core take nothing with them and lose nothing.
+pub fn cpuMove(w: mut &world.World) {
+    var s = blank()
+    setup(w, mut &s, 4)
+    spinners(w, &s, 4, u16(1), INTER, 4)
+    spinners(w, &s, 4, u16(2), INTER, 12)
+    s.measureFrom = 0xffff_ffff_ffff
+    runFor(w, mut &s, 200)
+    let f = arch.virtSliceMut[Figures](s.base + FIG_OFF, 1)
+    for t in 0..TEAMS { f[0].used[t] = 0 }
+    s.measureFrom = s.now
+    let t = arch.virtSliceMut[Thr](s.base + SIM_OFF, CORES * SLOTS)
+    for round in 0..200 {
+        // One thread of the small team goes to another core.
+        var from = -1
+        var slot = 0
+        let want = round % 4
+        for c in 0..4 {
+            for k in 1..SLOTS {
+                let at = ((want + c) % 4) * SLOTS + k
+                if from < 0 && t[at].kind != 0 && t[at].team == u16(1) { from = (want + c) % 4; slot = k }
+            }
+        }
+        if from < 0 { w.fail("no thread to move"); return }
+        let cl = mut &arch.virtSliceMut[tcb.CoreLocal](coreAt(s.base, from), 1)[0]
+        if s.cur[from] == slot {
+            if cl.cpuRunStart != 0 { cpuq.stop(cl, s.pm) }
+            s.cur[from] = -1
+        }
+        cl.eevdfRemoveSlot(u16(slot))
+        cl.tcbPtr(slot)[0].state = tcb.TaskState.Free
+        t[from * SLOTS + slot].kind = byte(0)
+        let dest = (from + 1 + round % 3) % 4
+        let _ = add(w, &s, dest, u16(1), INTER, SPIN, 0, 0)
+        runFor(w, mut &s, 7)
+    }
+    let ms = (s.now - s.measureFrom) / 1000
+    within(w, "a team whose threads move all the time, in 1000", part(&s, 1, ms), 400, 510)
+}
+
+// Shares on and off again: nothing is charged while no two teams meet.
+pub fn cpuOff(w: mut &world.World) {
+    var s = blank()
+    setup(w, mut &s, 2)
+    spinners(w, &s, 2, u16(1), INTER, 4)
+    measure(w, mut &s, 100, 200)
+    if arch.virtSliceMut[tcb.CoreLocal](coreAt(s.base, 0), 1)[0].cpuOn != 0 || arch.virtSliceMut[tcb.CoreLocal](coreAt(s.base, 0), 1)[0].cpuPagePhys != 0 || arch.virtSliceMut[tcb.CoreLocal](coreAt(s.base, 1), 1)[0].cpuPagePhys != 0 {
+        w.fail("shares came on for one team")
+        return
+    }
+    let b = add(w, &s, 0, u16(2), INTER, SPIN, 0, 0)
+    runFor(w, mut &s, 20)
+    if arch.virtSliceMut[tcb.CoreLocal](coreAt(s.base, 0), 1)[0].cpuOn == 0 || arch.virtSliceMut[tcb.CoreLocal](coreAt(s.base, 1), 1)[0].cpuOn == 0 { w.fail("shares did not come on") ; return }
+    let cl = mut &arch.virtSliceMut[tcb.CoreLocal](coreAt(s.base, 0), 1)[0]
+    if s.cur[0] == b {
+        if cl.cpuRunStart != 0 { cpuq.stop(cl, s.pm) }
+        s.cur[0] = -1
+    }
+    cl.eevdfRemoveSlot(u16(b))
+    cl.tcbPtr(b)[0].state = tcb.TaskState.Free
+    arch.virtSliceMut[Thr](s.base + SIM_OFF, CORES * SLOTS)[b].kind = byte(0)
+    runFor(w, mut &s, 200)
+    if arch.virtSliceMut[tcb.CoreLocal](coreAt(s.base, 0), 1)[0].cpuOn != 0 || arch.virtSliceMut[tcb.CoreLocal](coreAt(s.base, 1), 1)[0].cpuOn != 0 || arch.virtSliceMut[tcb.CoreLocal](coreAt(s.base, 1), 1)[0].cpuRunStart != 0 {
+        w.fail("shares stayed on")
+    }
+}
+
+// What another core has given is read at its halving epoch, whether this core's clock has
+// reached that epoch, is in it or is past it.
+pub fn cpuCounters(w: mut &world.World) {
+    var s = blank()
+    setup(w, mut &s, 2)
+    let epochUs: u64 = cpuq.HALF_MS * 1000
+    s.now = epochUs * 1000 + epochUs / 2
+    clock(w, &s)
+    let c0 = mut &arch.virtSliceMut[tcb.CoreLocal](coreAt(s.base, 0), 1)[0]
+    let c1 = mut &arch.virtSliceMut[tcb.CoreLocal](coreAt(s.base, 1), 1)[0]
+    c0.cpuMixedTsc = s.now * NS
+    c1.cpuMixedTsc = s.now * NS
+    cpuq.tick(c0, s.pm)
+    cpuq.tick(c1, s.pm)
+    if c0.cpuPagePhys == 0 || c1.cpuPagePhys == 0 { w.fail("no page"); return }
+    let ep = cpuq.epochOf(c0, s.now * NS)
+    let other = s.pm.sliceMut[cpuq.Page](c1.cpuPagePhys, 1)
+    let mine = s.pm.sliceMut[cpuq.Page](c0.cpuPagePhys, 1)
+    other[0].used[1] = (ep << 32) | 1000            // this epoch
+    other[0].used[2] = ((ep - 1) << 32) | 1000      // not halved yet: the writer's is older
+    other[0].used[3] = ((ep + 1) << 32) | 1000      // halved by a core already past the turn
+    other[0].used[4] = ((ep - 40) << 32) | 1000     // long ago
+    mine[0].used[1] = ((ep - 2) << 32) | 4000
+    cpuq.tick(c0, s.pm)
+    within(w, "this epoch", cpuq.valueAt(mine[0].sum[1], ep), 2000, 2000)
+    within(w, "an epoch behind", cpuq.valueAt(mine[0].sum[2], ep), 500, 500)
+    within(w, "an epoch ahead", cpuq.valueAt(mine[0].sum[3], ep), 1000, 1000)
+    within(w, "forty epochs ago", cpuq.valueAt(mine[0].sum[4], ep), 0, 0)
+}
+
+// The file server's time goes to the teams it answered, by what it says each took.
+pub fn cpuServer(w: mut &world.World) {
+    var s = blank()
+    setup(w, mut &s, 2)
+    let c0 = mut &arch.virtSliceMut[tcb.CoreLocal](coreAt(s.base, 0), 1)[0]
+    let server = add(w, &s, 0, u16(0), INTER, SPIN, 0, 0)
+    c0.tcbPtr(server)[0].isDaemon = true
+    c0.lexfs.chanPagesPhys = pages(c0, s.pm, lexfs.LEXFS_CHAN_STATE_PAGES)
+    for i in 0..7 { c0.lexfs.shmPhys[i] = pages(c0, s.pm, 1) }
+    c0.lexfs.mounted = byte(1)
+    if c0.lexfs.chanPagesPhys == 0 { w.fail("no channel"); return }
+    let ctrl = s.pm.sliceMut[lexfs.LexFsChanCtrl](c0.lexfs.shmPhys[0] + 640, 1)
+    let cs = s.pm.sliceMut[lexfs.LexFsChanState](c0.lexfs.chanPagesPhys, 1)
+    let cost = s.pm.sliceMut[u32](c0.lexfs.shmPhys[0] + lexfs.LEXFS_COST_OFF, lexfs.LEXFS_CHAN_SLOTS)
+    c0.cpuMixedTsc = s.now * NS
+    cpuq.tick(c0, s.pm)
+    let page = s.pm.sliceMut[cpuq.Page](c0.cpuPagePhys, 1)
+    for says in 0..2 {
+        ctrl[0].serverVersion = if says == 0 { lexfs.LEXFS_SHM_VERSION } else { u32(0) }
+        for t in 0..4 { page[0].used[t] = 0 }
+        cpuq.start(c0, s.pm, server)
+        s.now += 4096
+        clock(w, &s)
+        c0.lexfs.activeMask = u32(3)
+        cs[0].share.slotTag[0] = u32(1)
+        cs[0].share.slotTag[1] = u32(2)
+        cost[0] = u32(3000)
+        cost[1] = u32(1000)
+        cpuq.serverAnswered(c0, 0, s.pm, 0)
+        cpuq.serverAnswered(c0, 0, s.pm, 1)
+        cpuq.serverSettle(c0, s.pm)
+        cpuq.stop(c0, s.pm)
+        let ep = cpuq.epochOf(c0, s.now * NS)
+        // 4096 us are 4_000_000 cycles of this clock in units of 1024.
+        within(w, "the server's time to team 1", cpuq.valueAt(page[0].used[1], ep), if says == 0 { 2999 } else { 0 }, if says == 0 { 3001 } else { 0 })
+        within(w, "the server's time to team 2", cpuq.valueAt(page[0].used[2], ep), if says == 0 { 999 } else { 0 }, if says == 0 { 1001 } else { 0 })
+        within(w, "the server's time to the system", cpuq.valueAt(page[0].used[0], ep), if says == 0 { 0 } else { 3999 }, if says == 0 { 2 } else { 4003 })
+    }
+}
+
+// With the list cut down to one team, the picker takes what it would take of a list that
+// held that team alone, and leaves the rest of the list as it was.
+pub fn cpuAmong(w: mut &world.World) {
+    var s = blank()
+    setup(w, mut &s, 2)
+    let all = mut &arch.virtSliceMut[tcb.CoreLocal](coreAt(s.base, 0), 1)[0]
+    let alone = mut &arch.virtSliceMut[tcb.CoreLocal](coreAt(s.base, 1), 1)[0]
+    for round in 0..3000 {
+        if w.failed { return }
+        let n = 2 + int(w.below(20))
+        for slot in 1..24 {
+            all.eevdfResetSlot(u16(slot))
+            alone.eevdfResetSlot(u16(slot))
+            all.tcbPtr(slot)[0].state = tcb.TaskState.Free
+            alone.tcbPtr(slot)[0].state = tcb.TaskState.Free
+        }
+        all.eevdfReadyCount = 0
+        alone.eevdfReadyCount = 0
+        all.eevdfTotalWeight = 0
+        alone.eevdfTotalWeight = 0
+        for k in 0..3 { all.eevdfTierReady[k] = 0; alone.eevdfTierReady[k] = 0 }
+        all.eevdfContinueSlotPlus1 = 0
+        alone.eevdfContinueSlotPlus1 = 0
+        let team = u16(1 + w.below(2))
+        let urgentOnly = w.below(4) == 0
+        var mine = 0
+        for slot in 1..(n + 1) {
+            let of = u16(1 + w.below(2))
+            let tag = wlm.EnclaveTag{qosClass: byte(1 + w.below(3)), flags: byte(0), deadlineTicks: u16(0)}
+            let vr = u64(w.below(100000))
+            all.tcbPtr(slot)[0].enclave = tag
+            alone.tcbPtr(slot)[0].enclave = tag
+            s.pm.sliceMut[tcb.ServiceCtx](all.serviceCtxPhys, tcb.BOOT_TCBS)[slot].teamId = of
+            all.enqueueReadySlot(u16(slot))
+            all.eevdfEntPtr(slot)[0].vruntime = vr
+            all.eevdfEntPtr(slot)[0].vdeadline = vr + 1000
+            if of != team || (urgentOnly && tag.qosClass != wlm.QOS_LATENCY_SLA) { continue }
+            mine += 1
+            alone.enqueueReadySlot(u16(slot))
+            alone.eevdfEntPtr(slot)[0].vruntime = vr
+            alone.eevdfEntPtr(slot)[0].vdeadline = vr + 1000
+        }
+        if mine == 0 { continue }
+        let before = all.eevdfTotalWeight
+        let got = match all.popReadySlotAmong(team, urgentOnly) { Some(x) { int(x) } None { -1 } }
+        let want = match alone.popReadySlot() { Some(x) { int(x) } None { -1 } }
+        if got != want { w.fail("another pick than from the team alone"); return }
+        if int(all.eevdfReadyCount) != n - 1 { w.fail("the list lost or gained an entry"); return }
+        var weight: u64 = 0
+        var seen: u64 = 0
+        for k in 0..(n - 1) {
+            let slot = int(all.eevdfReadySlots[k])
+            let er = all.eevdfEntPtrRo(slot)[0]
+            if er.inReady == 0 || int(er.readyPos) != k || (seen & (u64(1) << slot)) != 0 || slot == got {
+                w.fail("the list is not in order")
+                return
+            }
+            seen |= u64(1) << slot
+            weight += wlm.effWeightOf(er.baseWeight, er.donatedWeight)
+        }
+        if weight != all.eevdfTotalWeight || all.eevdfTotalWeight >= before { w.fail("the weight of the list is wrong") }
+    }
+}
+
+// The on/off case: a team of 32 urgent threads that bursts and sleeps, beside a team with
+// short periodic work (woken by timer, and by another core) and one spinner a core.
+fn onOff(w: mut &world.World, s: mut &Sim, burst: u64, sleep: u64, spins: bool, byIpi: bool) {
+    setup(w, s, 4)
+    for k in 0..32 { let _ = add(w, s, k % 4, u16(2), URGENT, PULSE, burst, sleep) }
+    if spins {
+        spinners(w, s, 4, u16(1), INTER, 4)
+    }
+    for k in 0..4 {
+        // 0.3 ms of work every 7.3 ms or so, at its own times.
+        let slot = add(w, s, k, u16(1), INTER, PERIODIC, 300, 7000 + u64(k) * 170)
+        let t = arch.virtSliceMut[Thr](s.base + SIM_OFF, CORES * SLOTS)
+        t[k * SLOTS + slot].measured = byte(1)
+        t[k * SLOTS + slot].byIpi = if byIpi { byte(1) } else { byte(0) }
+    }
+    s.watch = 1
+    measure(w, s, 500, 5000)
+}
+
+// Wake latency p50/p99/longest of the periodic threads in us, the least CPU of the team in
+// a 10 ms window, and the longest any of its threads waited.
+fn onOffReport(w: &world.World, s: &Sim, name: &str) {
+    say(w, name)
+    say(w, " ")
+    num(w, quantile(s, 500))
+    say(w, "/")
+    num(w, quantile(s, 990))
+    say(w, "/")
+    num(w, quantile(s, 1000))
+    say(w, " w")
+    num(w, leastWindow(s, 5000))
+    say(w, " ")
+    num(w, arch.virtSliceMut[Figures](s.base + FIG_OFF, 1)[0].longest)
+    say(w, "; ")
+}
+
+// The bounds are what the design does, not what is wished: after the hostile team's sleep
+// the others wait about as long as it bursts.
+pub fn cpuOnOff(w: mut &world.World) {
+    var s = blank()
+    onOff(w, mut &s, 30_000, 90_000, true, false)
+    within(w, "90 ms asleep, longest wake", quantile(&s, 1000), 0, 32_000)
+    within(w, "90 ms asleep, least window", leastWindow(&s, 5000), 250, 40_000)
+    onOffReport(w, &s, "90")
+    onOff(w, mut &s, 30_000, 90_000, true, true)
+    within(w, "90 ms asleep, woken by others, longest wake", quantile(&s, 1000), 0, 32_000)
+    onOffReport(w, &s, "ipi")
+    onOff(w, mut &s, 30_000, 150_000, true, false)
+    within(w, "150 ms asleep, longest wake", quantile(&s, 1000), 0, 32_000)
+    onOffReport(w, &s, "150")
+    onOff(w, mut &s, 30_000, 90_000, false, false)
+    within(w, "periodic alone, longest wake", quantile(&s, 1000), 0, 10_000)
+    onOffReport(w, &s, "nospin")
+}
