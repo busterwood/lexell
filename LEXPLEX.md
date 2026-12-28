@@ -11,12 +11,12 @@ Yet today's standard cluster stack — Docker, Kubernetes, `etcd`, virtual netwo
 - **The management stack eats your servers** — burning **1.5 GB or more of memory on every machine** and wearing out solid-state drives with constant heartbeat writes before you run a single line of business code.
 - **One bad cluster update can take down everything** — putting hundreds of servers under one giant cluster control plane means a single bad configuration push can trigger a company-wide outage.
 
-**LexPlex** replaces that entire stack with **one tiny program using under 1 MB of memory** (`652 KB`), built to pair with [LexKernel](LEXKERNEL.md). Inspired by five decades of fault-tolerant mainframe engineering, it delivers **2-to-4-millisecond failover when a server loses power**, **zero-reboot post-quantum signed OS security updates across your fleet**, **4-millisecond app deployments**, and **mandatory post-quantum cryptography (`Ed25519 + ML-DSA-87`, `X25519 + ML-KEM-1024`, CNSA 2.0 ready)** out of the box — while running your existing Linux software (Go, PostgreSQL, Node.js, Python, C/C++) unchanged.
+**LexPlex** replaces that entire stack with **one small binary (`2.4 MB` `-Os --strip`, `16.5 MiB` live KVM RSS — ~75–90× smaller than Kubernetes + `etcd`)**, built to pair with [LexKernel](LEXKERNEL.md). Inspired by five decades of fault-tolerant mainframe engineering, it delivers **2-to-4-millisecond failover when a server loses power**, **zero-reboot post-quantum signed OS security updates across your fleet**, **4-millisecond app deployments**, and **mandatory post-quantum cryptography (`Ed25519 + ML-DSA-87`, `X25519 + ML-KEM-1024`, CNSA 2.0 ready)** out of the box — while running your existing Linux software (Go, PostgreSQL, Node.js, Python, C/C++) unchanged.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexkernel-plex-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexkernel-plex-light.svg">
-  <img alt="LexPlex cluster overview: 2-4 ms zero-loss failover, 1.7 ms zero-reboot OS updates, 4 ms deduplicated deploys, built-in DNS and priority routing, in a 652 KB control plane" src="lexell/docs/charts/lexkernel-plex-light.svg">
+  <img alt="LexPlex cluster overview: 2-4 ms zero-loss failover, 1.7 ms zero-reboot OS updates, 4 ms deduplicated deploys, built-in DNS and priority routing, in a single 2.4 MB / 16.5 MiB RSS control plane" src="lexell/docs/charts/lexkernel-plex-light.svg">
 </picture>
 
 ---
@@ -87,7 +87,7 @@ Yet today's standard cluster stack — Docker, Kubernetes, `etcd`, virtual netwo
 
 ---
 
-## 5. Under 1 MB of cluster overhead — and zero background disk wear
+## 5. ~16.5 MiB of cluster overhead — and zero background disk wear
 
 **The problem today:** Cluster databases like `etcd` and Kubernetes agents consume over a gigabyte of RAM per machine and constantly write "I'm still alive" heartbeats to your solid-state drives — wearing out hardware and taking full seconds to elect a new leader when a node drops.
 
@@ -96,7 +96,7 @@ Yet today's standard cluster stack — Docker, Kubernetes, `etcd`, virtual netwo
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexkernel-plex-raft-compare-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexkernel-plex-raft-compare-light.svg">
-  <img alt="Comparing Kubernetes + etcd (1.2-1.5 GB RAM, 1-3 second elections) against LexPlex (652 KB RAM, 7-8 ms election, zero idle disk writes)" src="lexell/docs/charts/lexkernel-plex-raft-compare-light.svg">
+  <img alt="Comparing Kubernetes + etcd (1.2-1.5 GB RAM, 1-3 second elections) against LexPlex (16.5 MiB live KVM RSS, 4-8 ms election, zero idle disk writes)" src="lexell/docs/charts/lexkernel-plex-raft-compare-light.svg">
 </picture>
 
 → *How it works under the hood:* **[Embedded Raft Control Plane, Dynamic 3..16 Scaling & Post-Quantum Security](lexell/docs/lexplex/control-plane-and-security.md)**
@@ -169,7 +169,7 @@ Yet today's standard cluster stack — Docker, Kubernetes, `etcd`, virtual netwo
 | **Deploying a service update** | Multi-second tarball pull & unpack | **4 milliseconds** (`99.5%` shared-library deduplication) |
 | **Extra memory per Linux container** | Tens of MBs of duplicated library RAM | **`636 KB` per extra running container** |
 | **Service discovery & routing** | Extra DNS pods, virtual networks & proxies | **Built-in `~1.7 ms` DNS (`*.lex`)** & direct priority routing |
-| **Control-plane memory per server** | ~1.2 – 1.5 GB before running any apps | **Under 1 MB (`652 KB`)** |
+| **Control-plane memory per server** | ~1.2 – 1.5 GB before running any apps | **`16.5 MiB` live KVM RSS** (`2.4 MB` binary, ~75–90× smaller) |
 | **Idle background SSD wear** | Continuous heartbeat writes to disk | **Zero idle disk writes** |
 | **Monitoring, APM, crashes & logs** | Datadog / Sentry / Loki sidecars & log-scraping agents | **Built-in [LexWatch](LEXWATCH.md)** (zero-agent SMF rings, L4/L7 golden signals, `DAE`/`FFDC`, `zstd`+Bloom logs, Prometheus `/metrics` & OTLP) |
 | **Multi-team isolation & PQC** | RBAC + `iptables` + Vault + classical TLS | **Fail-closed Ring-0 VIP ACLs & mandatory Hybrid PQC (`ML-DSA-87` + `ML-KEM-1024`, CNSA 2.0 ready)** |

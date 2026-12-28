@@ -66,8 +66,8 @@ To enable immediate adoption in Chrome, Safari, and Firefox at the exact same `h
 
 ```mermaid
 flowchart LR
-    lxl["LexView Engine (.lxl)<br/>lexsh · lexd · layout · tlv · scheduler"] -->|"lxlc --wasm --emit-c<br/>+ clang --target=wasm32 -Oz"| wasm["lexview.wasm<br/>(149.8 KiB raw / 58.1 KiB gz)"]
-    wasm -->|"Zero-copy linear memory<br/>SDF Quads + Text Runs + SlotRects"| host["Thin WebGL2 Host (7.3 KiB gz)<br/>Instanced SDF + Pixel-Snapped Atlas + IME"]
+    lxl["LexView Engine (.lxl)<br/>lexsh · lexd · layout · tlv · scheduler"] -->|"lxlc --wasm --emit-c<br/>+ clang --target=wasm32 -Oz"| wasm["lexview.wasm<br/>(217.1 KiB raw / 82.3 KiB gz)"]
+    wasm -->|"Zero-copy linear memory<br/>SDF Quads + Text Runs + SlotRects"| host["Thin WebGL2 Host (11.5 KiB gz)<br/>Instanced SDF + Pixel-Snapped Atlas + IME"]
     wsrc["cap_partition.lxl"] -->|"lxlc --wasm"| lexw["cap-partition.lexw.wasm<br/>(18.1 KiB raw / 7.3 KiB gz)<br/>2 imports only: trap + measure_text"]
     lexw -->|"Fenced aspect-locked SlotRect"| host
 ```
@@ -83,11 +83,11 @@ Measured from `lexview/tools/build_wasm.sh` (`clang --target=wasm32 -nostdlib -O
 
 | Artifact | Raw | `gzip -9` | Role |
 |---|---:|---:|---|
-| `lexview.wasm` | 163,064 B (159.2 KiB) | **62,317 B (60.9 KiB)** | Full `LexShell` + `LexDoc` + `O(N)` layout + RTL + Keyboard Nav + TLV + Frustum Scheduler |
-| `lexview-host.js` | 26,150 B (25.5 KiB) | **7,718 B (7.5 KiB)** | WebGL2 SDF quad pass, pixel-snapped text atlas, IME, keyboard & slot compositor |
-| `lexw-runner.js` | 8,280 B (8.1 KiB) | **3,042 B (3.0 KiB)** | Zero-network `.lexw` sandbox runner |
+| `lexview.wasm` | 222,308 B (217.1 KiB) | **84,295 B (82.3 KiB)** | Full `LexShell` + `LexDoc` + `O(N)` layout + GPU Charts/Sparklines + RTL + Keyboard Nav + TLV + Frustum Scheduler |
+| `lexview-host.js` | 42,760 B (41.8 KiB) | **11,779 B (11.5 KiB)** | WebGL2 SDF quad pass, pixel-snapped text atlas, IME, keyboard & slot compositor |
+| `lexw-runner.js` | 83,985 B (82.0 KiB) | **22,860 B (22.3 KiB)** | Zero-network `.lexw` sandbox runner |
 | `cap-partition.lexw.wasm` | 18,505 B (18.1 KiB) | **7,485 B (7.3 KiB)** | Standalone Lexell `.lexw` CAP Partition Simulator (2 imports only) |
-| **Core Runtime Total** (`wasm` + `host` + `runner`) | **192.9 KiB** | **71.4 KiB** | Well under the ~150 KB adoption-bridge target |
+| **Core Runtime Total** (`wasm` + `host` + `runner`) | **340.9 KiB** | **116.1 KiB** | Well under the ~150 KB gzip adoption-bridge target |
 
 ---
 

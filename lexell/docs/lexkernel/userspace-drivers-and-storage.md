@@ -4,7 +4,7 @@
 
 Over 70% of the Linux kernel source tree — **more than 30 million lines of privileged C** — consists of vendor device drivers and complex filesystem parsers running in Ring 0 with unrestricted access to all physical RAM. A single memory corruption bug in a NIC driver or malformed `ext4` metadata block panics the whole host, while Linux's unbounded global page cache can silently consume server memory and trigger background reclaim stalls.
 
-LexKernel keeps its Ring-0 core compact (**`48,217` code LOC** full / **`46,698` code LOC** headless `--profile server`, `50,815` total lines) by targeting clean ring-buffer standards (VirtIO 1.1+, per-core NVMe 1.4+, UEFI GOP) and running vendor PCIe drivers, USB storage & HID, input decoding, and persistent `ext4` filesystems as **isolated, restartable Ring-3 user-space processes**.
+LexKernel keeps its Ring-0 core compact (**`74,860` code LOC** full / **`73,149` code LOC** headless `--profile server`, `80,263` total lines) by targeting clean ring-buffer standards (VirtIO 1.1+, per-core NVMe 1.4+, UEFI GOP) and running vendor PCIe drivers, USB storage & HID, input decoding, and persistent `ext4` filesystems as **isolated, restartable Ring-3 user-space processes**.
 
 ---
 
@@ -53,7 +53,7 @@ Rather than adding bespoke Ring-0 device bridges for every peripheral class, Lex
 
 ## 4. Modular Server Profile & Trade-Offs
 
-- **Headless `--profile server` build:** Clean `virt_mod.lxl` (`lexvm`/`vm_ept`) and `desktop_mod.lxl` (`fb`/`lpar`/`ps2`) module boundaries allow compiling a headless server kernel (`46,698` code LOC, `0` excluded virt/desktop functions in `kernel.elf`) with the exact same `CoreLocal`/`BootInfo` ABI.
+- **Headless `--profile server` build:** Clean `virt_mod.lxl` (`lexvm`/`vm_ept`) and `desktop_mod.lxl` (`fb`/`lpar`/`ps2`) module boundaries allow compiling a headless server kernel (`73,149` code LOC, `0` excluded virt/desktop functions in `kernel.elf`) with the exact same `CoreLocal`/`BootInfo` ABI.
 - **x86-64-v3 + UEFI modern baseline:** By intentionally dropping 1980s/1990s legacy PC baggage (16-bit BIOS, ISA bus, 8259 PIC, INTx shared IRQ lines, legacy IDE), LexKernel eliminates 85% of legacy driver complexity while supporting modern cloud VMs (KVM, OpenStack, Proxmox) and PCIe Gen3+ bare-metal servers.
 
 ---

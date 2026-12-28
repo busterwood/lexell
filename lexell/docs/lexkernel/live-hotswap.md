@@ -19,7 +19,7 @@ LexKernel eliminates sleeping kernel stacks completely, allowing the **entire ru
 Every time any CPU core in LexKernel reaches the top of `scheduleNext`:
 
 1. **Its single 16 KiB kernel stack is 100% empty.** Because LexKernel has **zero background kernel threads** and non-blocking state-machine completions, zero call frames from the old kernel binary exist anywhere on the core.
-2. **100% of persistent kernel state lives in `CoreLocal` (`45,472` bytes `<= 64 KiB`, `CORE_SCHEMA_V3`) + boot-carved slabs (`CorePeerTable = 21,032 B`, `Tcb = 2,048 B`, `EevdfEnt = 32 B`, `LexFsShmHdr = 640 B`) — with zero raw function pointers.** Automated ABI checks (`verify_abi.py`) guarantee that no stale code addresses are cached inside `CoreLocal`, `Tcb`, `TcpSocket`, or `VfsNode` tables. Live kernel version, hot-swap count, and ABI schema are exposed directly via `/proc/lexkernel` (`kernel_ver`, `hotswaps`, `schema`).
+2. **100% of persistent kernel state lives in `CoreLocal` (`20,296` bytes `<= 20 KiB`, `CORE_SCHEMA_V3`) + boot-carved slabs (`CoreColdState = 29,968 B <= 32 KiB`, `CorePeerTable = 24,576 B`, `Tcb = 2,048 B`, `EevdfEnt = 32 B`, `LexFsShmHdr = 640 B`) — with zero raw function pointers.** Automated ABI checks (`verify_abi.py`) guarantee that no stale code addresses are cached inside `CoreLocal`, `Tcb`, `TcpSocket`, or `VfsNode` tables. Live kernel version, hot-swap count, and ABI schema are exposed directly via `/proc/lexkernel` (`kernel_ver`, `hotswaps`, `schema`).
 
 ---
 

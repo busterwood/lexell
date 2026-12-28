@@ -20,7 +20,7 @@ Modern x86-64 servers are vastly denser than the 4-core cloud VMs Kubernetes was
 
 - **Compute & RAM in one 16-node rack:** Sixteen modern 1- or 2-socket x86-64 blades (`64–256` cores and `512 GiB – 2 TiB` RAM each) pack **1,024 to 4,096 CPU cores** and **8 to 32 TiB of RAM** in a single top-of-rack switch domain.
 - **2× effective utilization multiplier:** Because [LexKernel](../lexkernel/sla-scheduling.md) enforces end-to-end WLM SLA priority all the way to 25% reserved NVMe slots and has zero internal spinlocks, nodes can run safely at **80–90% utilization** without tail-latency collapse — doing the work of a 30-to-40-node Linux fleet that has to autoscale at 50%.
-- **Bounded O(1) data structures:** Keeping $N \le 16$ lets `lexplex` maintain fixed, lock-free memory tables (`652 KiB` total daemon RSS), 10 ms authenticated full-mesh gossip (`15` tiny `84 B` `HMAC-SHA-384` UDP peers = `< 130 KB/s` wire traffic), `7–8 ms` Raft elections, and `< 4 ms` cross-node container chunk distribution.
+- **Bounded O(1) data structures:** Keeping $N \le 16$ lets `lexplex` maintain fixed, lock-free memory tables (`16.5 MiB` live KVM daemon RSS incl. PQC & control-plane sealing), 10 ms authenticated full-mesh gossip (`15` tiny `84 B` `HMAC-SHA-384` UDP peers = `< 130 KB/s` wire traffic), `4–8 ms` Raft elections, and `< 4 ms` cross-node container chunk distribution.
 
 ---
 
