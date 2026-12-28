@@ -84,7 +84,7 @@ lexctl up -f lex.yaml
 
 ### Everyday Team Operations (Strictly Scoped to Your Team)
 
-Every `lexctl` command authenticates with the team's `HYBRID_DSA87` key (or a fast 5-minute `HMAC-SHA-384` `POST /auth/session` token) and sees **only** that team's services, logs, secrets, and quota:
+Every `lexctl` command signs each of its requests with the team's `HYBRID_DSA87` key, an image upload's too, and sees **only** that team's services, logs, secrets, and quota:
 
 ```bash
 lexctl status                          # Team services, assigned VIPs & health

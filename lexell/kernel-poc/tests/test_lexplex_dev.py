@@ -4,11 +4,15 @@ the plain TCP ingress and a database through the latter, and killing a node that
 from __future__ import annotations
 
 from pathlib import Path
+import json
+import os
 import random
+import re
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -218,6 +222,74 @@ def drain(d: Path, dev, port: int) -> None:
     shown("false", "undrained")
 
 
+def uploads(d: Path) -> None:
+    """An upload is signed request by request: the cluster takes it, and no token crosses.
+    What lexctl sends is recorded on the way and sent again: an image chunk is taken again,
+    as it changes nothing, and any other request is refused."""
+    with socket.socket(socket.AF_UNIX) as s:
+        s.connect(str(d / "control.sock"))
+        s.sendall(b'{"cmd": "info"}')
+        nodes = json.loads(b"".join(iter(lambda: s.recv(65536), b"")))["nodes"]
+    seen: list[tuple[int, bytes, bytes]] = []          # node's port, request, answer
+
+    def whole(sock: socket.socket) -> bytes:
+        got = b""
+        while chunk := sock.recv(65536):
+            got += chunk
+            head, sep, body = got.partition(b"\r\n\r\n")
+            length = re.search(rb"(?i)content-length: *(\d+)", head)
+            if sep and len(body) >= int(length[1] if length else 0):   # a GET names no length
+                break
+        return got
+
+    def send(api: int, request: bytes) -> bytes:
+        with socket.create_connection(("127.0.0.1", api), 15) as up:
+            up.sendall(request)
+            return whole(up)
+
+    def relay(ln: socket.socket, api: int) -> None:
+        while True:
+            try:
+                c, _ = ln.accept()
+                with c:
+                    request = whole(c)
+                    answer = send(api, request)
+                    seen.append((api, request, answer))
+                    c.sendall(answer)
+            except OSError:
+                if ln.fileno() < 0:
+                    return
+
+    listeners, ways = [], []
+    for n in nodes:
+        ln = socket.create_server(("127.0.0.1", 0))
+        listeners.append(ln)
+        ways.append(f"{n['id']}={n['ip']}=127.0.0.1:{ln.getsockname()[1]}")
+        threading.Thread(target=relay, args=(ln, n["api"]), daemon=True).start()
+    data = d / "upload.bin"
+    data.write_bytes(os.urandom(200_000))              # no zone list: applying it fails
+    env = dict(os.environ, LEX_SERVER=f"{nodes[0]['ip']}:9442", LEX_NODE_MAP=",".join(ways),
+               LEX_OPERATOR_KEY=str(d / "keys" / "operator_root.key"))
+    r = subprocess.run([str(d / "bin" / "lexctl"), "admin", "zones", "apply", str(data)],
+                       env=env, capture_output=True, text=True, errors="replace", timeout=120)
+    data.unlink()
+    for ln in listeners:
+        ln.close()
+    chunks = [x for x in seen if x[1].startswith(b"POST /cas/chunk/")]
+    status = [x for x in seen if x[1].startswith(b"GET /status ")]
+    if len(chunks) != 4 or not all(b" 200 " in a.split(b"\r\n")[0] for _, _, a in chunks):
+        raise RuntimeError(f"upload: {r.stdout}{r.stderr} {[a[:200] for _, _, a in chunks]}")
+    if any(b"X-Lex-Session" in q or b"/auth/session" in q for _, q, _ in seen):
+        raise RuntimeError("lexctl used a session token")
+    for api, request, _ in chunks:
+        if b" 200 " not in send(api, request).split(b"\r\n")[0]:
+            raise RuntimeError("an image chunk sent again was refused")
+    api, request, _ = status[-1]
+    answer = send(api, request)
+    if b"REPLAY_NONCE" not in answer:
+        raise RuntimeError(f"a request sent again was answered: {answer[:300]!r}")
+
+
 def main() -> int:
     port = free_ports(4)
     with tempfile.TemporaryDirectory(prefix="lxdev-") as tmp:
@@ -256,6 +328,7 @@ def main() -> int:
             zones(Path(tmp), dev, port)
             allow_from(Path(tmp), dev, port)
             drain(Path(tmp), dev, port)
+            uploads(Path(tmp))
             dev("kill", "0")
             end = time.monotonic() + 3
             n = 0

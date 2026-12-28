@@ -1,7 +1,7 @@
 # LexPlex: encrypting control traffic
 
-Design only; nothing here is built. Read from the code on 2026-12-28 (branch `feat/lexnet`,
-8a433949). "Sealed" means LexMesh ([LEXNET_MESH.md](LEXNET_MESH.md)); it protects data
+Step 1 of section 9 is built; the rest is design. Section 1 is the state read from the code
+on 2026-12-28, before step 1 (branch `feat/lexnet`, 8a433949). "Sealed" means LexMesh ([LEXNET_MESH.md](LEXNET_MESH.md)); it protects data
 between nodes, when `mesh/<node>` is `1` at both ends.
 
 ## 1. What is on the wire today
@@ -39,6 +39,14 @@ the cluster root (`cluster_pub`); `authClientAs`/`authServerAs` (handshake under
 name) and AES-GCM framing in `lexdb_repl_net`; `lexplex_mesh`/`lexmesh_plan` (who dials,
 key hand-over, rekey, retry); the replay window of `lexmesh.lxl`; the Raft-held gossip key.
 `lib/tls.lxl` has TLS 1.3 with X25519MLKEM768, but only X.509 with classical signatures.
+
+**Before any of this counts, LexKernel's `getrandom` needs a real generator.** It is
+SplitMix64 (`kernel/uaccess.lxl`, `fillRandomBytes`): seeded well at boot, but its output can
+be run back to its 64-bit state. The mix adds only the tick count and 16 bits of the buffer's
+address. So 16 bytes seen in clear, a handshake nonce for one, give the keys drawn after
+them: Raft's, the mesh's and everything in this design. Seen in a model of the code, not tried
+on a running kernel. It needs a cryptographic generator (ChaCha20 or AES-CTR based, reseeded
+and overwritten as it goes).
 
 ## 2. Recommendation
 
