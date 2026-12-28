@@ -1222,26 +1222,61 @@ pub fn readConfHttpAddr(path: &str): Result[str, str] {
     return Ok(ip + ":" + port.toStr())
 }
 
+fn replyText(status: &str, ctype: &str, length: int): str {
+    return "HTTP/1.1 " + status + "\r\nContent-Type: " + ctype + "\r\nContent-Length: " +
+           length.toStr() + "\r\nConnection: close\r\n\r\n"
+}
+
 pub fn httpReply(c: &net.Conn, status: &str, body: &str) {
-    let hdr = "HTTP/1.1 " + status + "\r\nContent-Type: application/json\r\nContent-Length: " +
-              len(body).toStr() + "\r\nConnection: close\r\n\r\n" + body
+    let hdr = replyText(status, "application/json", len(body)) + body
     let _w = c.writeStr(&hdr)
 }
 
-pub fn httpReplyProm(c: &net.Conn, body: &str) {
-    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: " +
-              len(body).toStr() + "\r\nConnection: close\r\n\r\n" + body
-    let _w = c.writeStr(&hdr)
+// Where an API handler's answer goes: to a client in clear, or into a buffer that its
+// session then seals (lexplex_session).
+pub type HeldReply = record {
+    pub bytes: []byte
 }
 
-pub fn httpReplyBytes(c: &net.Conn, data: &[byte]) {
-    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: " +
-              len(data).toStr() + "\r\nConnection: close\r\n\r\n"
-    if c.writeStr(&hdr).isOk() && len(data) > 0 {
-        if c.write(data).isOk() && len(data) > 8192 {
-            var eofBuf = array(16, byte(0))
-            let _r = c.readFor(mut &eofBuf, 500)
+pub type Out = closed {
+    Clear(net.Conn)
+    Held(task.Shared[HeldReply])
+}
+
+pub fn replyRaw(o: &Out, data: &[byte]) {
+    match o {
+        Out.Clear(c) { let _w = c.write(data) }
+        Out.Held(h) {
+            h.with(fn(r: mut &HeldReply) {
+                for b in data { append(mut &r.bytes, b) }
+            })
         }
+    }
+}
+
+pub fn reply(o: &Out, status: &str, body: &str) {
+    let text = replyText(status, "application/json", len(body)) + body
+    replyRaw(o, text.bytes())
+}
+
+pub fn replyProm(o: &Out, body: &str) {
+    let text = replyText("200 OK", "text/plain; version=0.0.4", len(body)) + body
+    replyRaw(o, text.bytes())
+}
+
+pub fn replyBytes(o: &Out, data: &[byte]) {
+    let hdr = replyText("200 OK", "application/octet-stream", len(data))
+    replyRaw(o, hdr.bytes())
+    if len(data) > 0 { replyRaw(o, data) }
+    // A large answer to a clear client is not closed on until the client has read it.
+    match o {
+        Out.Clear(c) {
+            if len(data) > 8192 {
+                var eofBuf = array(16, byte(0))
+                let _r = c.readFor(mut &eofBuf, 500)
+            }
+        }
+        Out.Held(_) {}
     }
 }
 
@@ -1287,6 +1322,23 @@ pub fn postJson(addr: &str, path: &str, body: &str): Result[str, str] {
 
 pub fn canonicalSignPayload(method: &str, path: &str, tsStr: &str, nonce: &str, body: &str): str {
     return method + "\n" + path + "\n" + tsStr + "\n" + nonce + "\n" + cas.sha384Hex(body.bytes())
+}
+
+// Inside a session the signature also names the session, so the request is good on it only.
+pub fn boundPayload(payload: str, bind: &str): str {
+    return if len(bind) == 0 { payload } else { payload + "\n" + bind }
+}
+
+// A request to send on a session (`lexplex ctl`).
+pub fn sessionRequest(addr: &str, method: &str, path: &str, body: &str, role: &str, key: &hyb.HybridSigningKey, bind: &str): Result[str, str] {
+    let tsStr = time.unixMillis().toStr()
+    let nonce = makeNonce()
+    let payload = boundPayload(canonicalSignPayload(method, path, &tsStr, &nonce, body), bind)
+    let sig = try key.sign(payload.bytes(), hyb.CTX_API)
+    var req = method + " " + path + " HTTP/1.1\r\nHost: " + addr + "\r\nX-Lex-Auth-Role: " + role +
+              "\r\nX-Lex-Timestamp: " + tsStr + "\r\nX-Lex-Nonce: " + nonce + "\r\nX-Lex-Signature: " + toHex(&sig) + "\r\n"
+    req += "Content-Length: " + len(body).toStr() + "\r\n\r\n" + body
+    return Ok(req)
 }
 
 // Random bytes, or the process stops: a key, token or id made without them could be guessed.
@@ -1429,11 +1481,104 @@ pub type HttpRequest = record {
     pub authNonce: str
     pub authSignature: str
     pub authSession: str
+    pub bind: str           // of the session it came on, "" in clear: never from a header
+}
+
+// A request without its body, and how long the body says it is.
+type Head = record {
+    request: HttpRequest
+    clen: int
+}
+
+fn parseHead(headStr: &str): Result[Head, str] {
+    var clen = 0
+    var authRole = ""
+    var authNode = ""
+    var authTeam = ""
+    var authTs = ""
+    var authNonce = ""
+    var authSig = ""
+    var authSession = ""
+    for hl in io.splitLines(headStr) {
+        let colon = strings.indexOf(&hl, ":", 0)
+        if colon <= 0 { continue }
+        let hname = asciiLower(&strings.trim(&hl[0..colon]))
+        let hval = strings.trim(&hl[colon + 1..len(hl)])
+        if hname == "content-length" {
+            match strings.parseIntOpt(&hval) {
+                Some(v) {
+                    if v < 0 || v > 2097152 { return Err("bad content-length") }
+                    clen = v
+                }
+                None { return Err("bad content-length") }
+            }
+        } else if hname == "x-lex-auth-role" { authRole = hval }
+        else if hname == "x-lex-auth-node" { authNode = hval }
+        else if hname == "x-lex-auth-team" { authTeam = hval }
+        else if hname == "x-lex-timestamp" { authTs = hval }
+        else if hname == "x-lex-nonce" { authNonce = hval }
+        else if hname == "x-lex-signature" { authSig = hval }
+        else if hname == "x-lex-session" { authSession = hval }
+    }
+
+    // Strictly parse ONLY the first request line (0..firstCRLF) to prevent CRLF header smuggling (C2)!
+    let lineEnd = strings.indexOf(headStr, "\r\n", 0)
+    let reqLine = if lineEnd > 0 { headStr[0..lineEnd].toStr() } else { headStr.clone() }
+    let sp1 = strings.indexOf(&reqLine, " ", 0)
+    let sp2 = if sp1 > 0 { strings.indexOf(&reqLine, " ", sp1 + 1) } else { -1 }
+    if sp1 <= 0 || sp2 <= sp1 {
+        return Err("bad req line")
+    }
+    let reqMethod = reqLine[0..sp1].toStr()
+    let reqPath = reqLine[sp1 + 1..sp2].toStr()
+    if !isSafeHttpToken(&reqMethod) || !isSafeHttpToken(&reqPath) {
+        return Err("invalid request target")
+    }
+    return Ok(Head{clen: clen, request: HttpRequest{
+        method: reqMethod,
+        path: reqPath,
+        body: "",
+        authRole: authRole,
+        authNode: authNode,
+        authTeam: authTeam,
+        authTimestamp: authTs,
+        authNonce: authNonce,
+        authSignature: authSig,
+        authSession: authSession,
+        bind: ""
+    }})
+}
+
+// A whole request held in memory, as a session delivers it. None when it is not one.
+pub fn parseHttpRequest(raw: &[byte]): Option[HttpRequest] {
+    var hdrEnd = -1
+    for i in 3..len(raw) {
+        if raw[i] == byte('\n') && raw[i - 1] == byte('\r') && raw[i - 2] == byte('\n') && raw[i - 3] == byte('\r') {
+            hdrEnd = i + 1
+            break
+        }
+    }
+    if hdrEnd < 0 || hdrEnd > 32768 { return None }
+    let headStr = strFromBytes(&raw[0..hdrEnd])
+    let parsed = parseHead(&headStr)
+    if parsed.isErr() { return None }
+    var req = parsed.unwrap()
+    if req.clen != len(raw) - hdrEnd { return None }
+    req.request.body = strFromBytes(&raw[hdrEnd..len(raw)])
+    let Head{request: request, clen: _} = move(req)
+    return Some(request)
 }
 
 pub fn readHttpRequestEx(c: &net.Conn): Option[HttpRequest] {
+    let none: []byte = []
+    return readHttpRequestAfter(c, &none)
+}
+
+// The request on a clear connection of which `first` has been read already.
+pub fn readHttpRequestAfter(c: &net.Conn, first: &[byte]): Option[HttpRequest] {
     var sbuf = array(4096, byte(0))
-    var total = 0
+    var total = len(first)
+    for i in 0..total { sbuf[i] = first[i] }
     var hdrEnd = -1
     var overflow: []byte = []
     var useOverflow = false
@@ -1469,41 +1614,13 @@ pub fn readHttpRequestEx(c: &net.Conn): Option[HttpRequest] {
         return None
     }
     let headStr = if useOverflow { strFromBytes(&overflow[0..hdrEnd]) } else { strFromBytes(&sbuf[0..hdrEnd]) }
-    var clen = 0
-    var authRole = ""
-    var authNode = ""
-    var authTeam = ""
-    var authTs = ""
-    var authNonce = ""
-    var authSig = ""
-    var authSession = ""
-    for hl in io.splitLines(&headStr) {
-        let colon = strings.indexOf(&hl, ":", 0)
-        if colon <= 0 { continue }
-        let hname = asciiLower(&strings.trim(&hl[0..colon]))
-        let hval = strings.trim(&hl[colon + 1..len(hl)])
-        if hname == "content-length" {
-            match strings.parseIntOpt(&hval) {
-                Some(v) {
-                    if v < 0 || v > 2097152 {
-                        httpReply(c, "400 Bad Request", "{\"error\":\"bad content-length\"}\n")
-                        return None
-                    }
-                    clen = v
-                }
-                None {
-                    httpReply(c, "400 Bad Request", "{\"error\":\"bad content-length\"}\n")
-                    return None
-                }
-            }
-        } else if hname == "x-lex-auth-role" { authRole = hval }
-        else if hname == "x-lex-auth-node" { authNode = hval }
-        else if hname == "x-lex-auth-team" { authTeam = hval }
-        else if hname == "x-lex-timestamp" { authTs = hval }
-        else if hname == "x-lex-nonce" { authNonce = hval }
-        else if hname == "x-lex-signature" { authSig = hval }
-        else if hname == "x-lex-session" { authSession = hval }
+    let parsed = parseHead(&headStr)
+    if parsed.isErr() {
+        httpReply(c, "400 Bad Request", &("{\"error\":\"" + parsed.unwrapErr() + "\"}\n"))
+        return None
     }
+    var head = parsed.unwrap()
+    let clen = head.clen
 
     var bodyStr = ""
     if !useOverflow && (hdrEnd + clen) <= len(sbuf) {
@@ -1538,33 +1655,9 @@ pub fn readHttpRequestEx(c: &net.Conn): Option[HttpRequest] {
         bodyStr = strFromBytes(&overflow[hdrEnd..(hdrEnd + clen)])
     }
 
-    // Strictly parse ONLY the first request line (0..firstCRLF) to prevent CRLF header smuggling (C2)!
-    let lineEnd = strings.indexOf(&headStr, "\r\n", 0)
-    let reqLine = if lineEnd > 0 { headStr[0..lineEnd].toStr() } else { headStr.clone() }
-    let sp1 = strings.indexOf(&reqLine, " ", 0)
-    let sp2 = if sp1 > 0 { strings.indexOf(&reqLine, " ", sp1 + 1) } else { -1 }
-    if sp1 <= 0 || sp2 <= sp1 {
-        httpReply(c, "400 Bad Request", "{\"error\":\"bad req line\"}\n")
-        return None
-    }
-    let reqMethod = reqLine[0..sp1].toStr()
-    let reqPath = reqLine[sp1 + 1..sp2].toStr()
-    if !isSafeHttpToken(&reqMethod) || !isSafeHttpToken(&reqPath) {
-        httpReply(c, "400 Bad Request", "{\"error\":\"invalid request target\"}\n")
-        return None
-    }
-    return Some(HttpRequest{
-        method: reqMethod,
-        path: reqPath,
-        body: bodyStr,
-        authRole: authRole,
-        authNode: authNode,
-        authTeam: authTeam,
-        authTimestamp: authTs,
-        authNonce: authNonce,
-        authSignature: authSig,
-        authSession: authSession
-    })
+    head.request.body = bodyStr
+    let Head{request: request, clen: _} = move(head)
+    return Some(request)
 }
 
 pub fn readHttpRequest(c: &net.Conn, methodOut: mut &str, pathOut: mut &str, bodyOut: mut &str): bool {

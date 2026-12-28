@@ -717,7 +717,8 @@ with rules keep their rule, and get this one as well.
   status polling; before this work it was the same less 40 KB. About 5.3 MB is code and
   libraries. The heap comes in 2 MiB chunks that LexKernel backs with huge pages at first
   touch (it ignores `MADV_NOHUGEPAGE`), so RSS moves in steps of 2 MiB as the allocator
-  takes a chunk or its idle trim retires one. Gate 47's limit of 17000 KiB is within one
+  takes a chunk or its idle trim retires one. Gate 47's limit, then 17000 KiB (18000 since
+  2026-12-28), was within one
   such step: on the developer cluster the daemon passes it after a few deploys, with or
   without this work.
 

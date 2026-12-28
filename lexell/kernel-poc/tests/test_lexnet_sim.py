@@ -102,6 +102,18 @@ def main() -> int:
                 if res.returncode != 0:
                     raise RuntimeError(f"records: {res.stdout}{res.stderr}")
             print("  " + res.stdout.strip())
+            sessions = Path(td) / "lexplex_session"  # a client's session: who the node is
+            for cmd in ([LXLC, str(KERNEL_POC / "user" / "lexplex_session_test.lxl"), "-L", str(KERNEL_POC.parent / "lib"), "-O", "-o", str(sessions)], [str(sessions)]):
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+                if res.returncode != 0:
+                    raise RuntimeError(f"sessions: {res.stdout}{res.stderr}")
+            print("  " + res.stdout.strip())
+            pairs = Path(td) / "lexplex_pairkey"  # two nodes make keys for lexplex's calls
+            for cmd in ([LXLC, str(KERNEL_POC / "user" / "lexplex_pairkey_test.lxl"), "-L", str(KERNEL_POC.parent / "lib"), "-O", "-o", str(pairs)], [str(pairs)]):
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+                if res.returncode != 0:
+                    raise RuntimeError(f"pair keys: {res.stdout}{res.stderr}")
+            print("  " + res.stdout.strip())
             plan = Path(td) / "lexmesh_plan"  # who changes keys when, and who seals
             for cmd in ([LXLC, str(KERNEL_POC / "user" / "lexmesh_plan_test.lxl"), "-O", "-o", str(plan)], [str(plan)]):
                 res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)

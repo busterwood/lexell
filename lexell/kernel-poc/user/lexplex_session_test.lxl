@@ -1,0 +1,429 @@
+// lexplex_session_test.lxl -- client sessions.
+//
+//   lexplex_session_test                    both ends and a man in the middle, on loopback
+//   lexplex_session_test node ADDR SEEDFILE  the binding of requests, against a running node
+
+import "collections"
+import "io"
+import "net"
+import "os"
+import "strings"
+import "task"
+import "time"
+import "crypto_hybrid" as hyb
+import "./lexplex_conf" as conf
+import "./lexplex_record" as rec
+import "./lexplex_session" as sess
+
+const NODE: int = 2
+
+fn check(ok: bool, what: &str) { if !ok { panic("FAIL " + what) } }
+
+fn suite(): byte {
+    let p = hyb.CryptoProfile.HybridPqc
+    return p.sigSuite()
+}
+
+fn keyOf(x: int): hyb.HybridSigningKey {
+    var seed = array(64, byte(0))
+    for i in 0..64 { seed[i] = byte((x * 11 + i) & 255) }
+    return hyb.hybridKeygenFromSeed(suite(), &seed).unwrap()
+}
+
+type Node = record {
+    id: int
+    pubKey: []byte
+    cert: []byte
+    key: hyb.HybridSigningKey
+}
+
+// A node that the root has certified as `certId`; it says that it is `id`, and signs with `signer`.
+fn nodeOf(id: int, certId: int, signer: int): Node {
+    let root = keyOf(1)
+    let pubKey = keyOf(2).pkBytes()
+    let cert = root.sign(&sess.certMsg(certId, &pubKey), hyb.CTX_NODECERT).unwrap()
+    return Node{id: id, pubKey: pubKey, cert: cert, key: keyOf(signer)}
+}
+
+fn listenLocal(): net.Listener {
+    return net.listen("127.0.0.1:0").unwrap()
+}
+
+// Answers each request of one session with "ok:" and the request.
+fn serveOne(c: net.Conn, node: &Node): int {
+    var first = array(4, byte(0))
+    if !sess.readFull(&c, mut &first, time.monotonicNs() / 1000000 + 5000) || !sess.isHello(&first) { return 0 }
+    let hello = sess.readHello(&c)
+    if hello.isErr() { return 0 }
+    let answered = sess.answerHello(&hello.unwrap(), hyb.CryptoProfile.HybridPqc, node.id, &node.pubKey, &node.cert, &node.key)
+    if answered.isErr() { return 0 }
+    let opened = sess.open(c, node.id, &answered.unwrap())
+    if opened.isErr() { return 0 }
+    var s = opened.unwrap()
+    var served = 0
+    while true {
+        let next = s.next(200000, 3000)
+        if next.isNone() { break }
+        let sess.Request{msg: msg, plain: plain} = next.unwrap()
+        var reply: []byte = []
+        for b in "ok:".bytes() { append(mut &reply, b) }
+        for b in &plain { append(mut &reply, b) }
+        if s.answer(&msg, &reply).isErr() { break }
+        served += 1
+    }
+    return served
+}
+
+type ServeArg = record {
+    l: net.Listener
+    conns: int
+    node: Node
+}
+
+type ConnArg = record {
+    c: net.Conn
+    node: Node
+}
+
+fn connTask(a: ConnArg): int {
+    let ConnArg{c: c, node: node} = move(a)
+    return serveOne(c, &node)
+}
+
+fn copyOf(b: &[byte]): []byte {
+    var out: []byte = []
+    for x in b { append(mut &out, x) }
+    return out
+}
+
+// Serves `conns` sessions at once. The number of requests served.
+fn serveTask(a: ServeArg): int {
+    var served = 0
+    task.scope(fn(s: mut &task.Scope) {
+        var tasks: []task.Future[int] = []
+        for _k in 0..a.conns {
+            let c = a.l.accept().unwrap()
+            let node = Node{id: a.node.id, pubKey: copyOf(&a.node.pubKey), cert: copyOf(&a.node.cert), key: a.node.key.clone()}
+            append(mut &tasks, s.start(connTask, ConnArg{c: c, node: node}))
+        }
+        for t in task.all(move(tasks)).unwrap() { served += t }
+    })
+    return served
+}
+
+// What the man in the middle does to the one connection that he carries.
+type Attack = record {
+    answerAt: int           // flip this byte of the node's answer, -1 none
+    helloAt: int            // flip this byte of the client's hello, -1 none
+    requestAt: int          // flip this byte of the request on the wire, -1 none
+    responseAt: int         // flip this byte of the response on the wire, -1 none
+    replayRequest: bool     // send the request to the node twice
+    reflect: bool           // send the client's request back as its answer
+    answer: []byte          // send this instead of the node's answer
+}
+
+fn honest(): Attack {
+    return Attack{answerAt: -1, helloAt: -1, requestAt: -1, responseAt: -1, replayRequest: false, reflect: false, answer: []}
+}
+
+type Seen = record {
+    answer: []byte          // the node's answer to the hello
+    afterAnswer: int        // bytes that the client sent after it
+}
+
+fn untilMs(): int { return time.monotonicNs() / 1000000 + 3000 }
+
+fn take(c: &net.Conn, n: int): Option[[]byte] {
+    var b = array(n, byte(0))
+    if !sess.readFull(c, mut &b, untilMs()) { return None }
+    return Some(b)
+}
+
+// magic, length and body of one handshake block
+fn takeBlock(c: &net.Conn): Option[[]byte] {
+    let hdr = take(c, 8)
+    if hdr.isNone() { return None }
+    var block = hdr.unwrap()
+    let n = int(block[4]) * 16777216 + int(block[5]) * 65536 + int(block[6]) * 256 + int(block[7])
+    let body = take(c, n)
+    if body.isNone() { return None }
+    for b in &body.unwrap() { append(mut &block, b) }
+    return Some(block)
+}
+
+fn flip(b: mut &[]byte, at: int) {
+    if at >= 0 && at < len(b) { b[at] = byte(int(b[at]) ^ 1) }
+}
+
+type MiddleArg = record {
+    l: net.Listener
+    node: str
+    attack: Attack
+    requestLen: int
+    seen: task.Shared[Seen]
+}
+
+fn middleTask(a: MiddleArg): int {
+    let client = a.l.accept().unwrap()
+    let node = net.connect(&a.node).unwrap()
+    let hello = takeBlock(&client)
+    if hello.isNone() { return 0 }
+    var h = hello.unwrap()
+    flip(mut &h, a.attack.helloAt)
+    let _w1 = node.write(&h)
+    let ans = takeBlock(&node)
+    if ans.isNone() { return 0 }
+    var an = ans.unwrap()
+    a.seen.with(fn(s: mut &Seen) {
+        s.answer = []
+        for b in &an { append(mut &s.answer, b) }
+    })
+    if len(a.attack.answer) > 0 {
+        let _w2 = client.write(&a.attack.answer)
+    } else {
+        flip(mut &an, a.attack.answerAt)
+        let _w3 = client.write(&an)
+    }
+    let req = take(&client, rec.sealedSize(a.requestLen))
+    if req.isNone() { return 0 }
+    var r = req.unwrap()
+    a.seen.with(fn(s: mut &Seen) { s.afterAnswer = len(r) })
+    if a.attack.reflect {
+        let _w4 = client.write(&r)
+        return 0
+    }
+    flip(mut &r, a.attack.requestAt)
+    let _w5 = node.write(&r)
+    if a.attack.replayRequest { let _w6 = node.write(&r) }
+    let resp = take(&node, rec.sealedSize(a.requestLen + 3))
+    if resp.isNone() { return 0 }
+    var p = resp.unwrap()
+    flip(mut &p, a.attack.responseAt)
+    let _w7 = client.write(&p)
+    return 0
+}
+
+// One client, one request, through the man in the middle. Returns the client's answer or
+// error, and the number of requests that the node served.
+type Outcome = record {
+    out: str
+    served: int
+}
+
+fn carried(node: Node, pin: &[byte], attack: Attack, seen: &task.Shared[Seen]): Outcome {
+    let request = "GET /status"
+    var out = ""
+    var served = 0
+    var nodes: []Node = [node]
+    var plans: []Attack = [attack]
+    task.scope(fn(s: mut &task.Scope) {
+        let ln = listenLocal()
+        let lm = listenLocal()
+        let nodeAddr = ln.localAddr()
+        let midAddr = lm.localAddr()
+        let server = s.start(serveTask, ServeArg{l: ln, conns: 1, node: collections.removeAt(mut &nodes, 0)})
+        let mid = s.start(middleTask, MiddleArg{l: lm, node: nodeAddr, attack: collections.removeAt(mut &plans, 0), requestLen: len(request), seen: seen.share()})
+        match sess.connect(&midAddr, hyb.CryptoProfile.HybridPqc, pin, 3000) {
+            Ok(c) {
+                var client = c
+                match client.call(request.bytes(), 3000) {
+                    Ok(reply) { out = strFromBytes(&reply) }
+                    Err(e) { out = "call: " + e }
+                }
+            }
+            Err(e) { out = "connect: " + e }
+        }
+        let _m = mid.wait()
+        served = server.wait().unwrap()
+    })
+    return Outcome{out: out, served: served}
+}
+
+fn refused(out: &str): bool { return strings.startsWith(out, "connect: ") }
+
+fn failed(out: &str): bool { return strings.startsWith(out, "call: ") }
+
+fn manyRequests(addr: &str, pin: &[byte], big: &[byte]) {
+    var client = sess.connect(addr, hyb.CryptoProfile.HybridPqc, pin, 3000).unwrap()
+    for k in 0..3 {
+        let reply = client.call(big, 3000).unwrap()
+        check(len(reply) == len(big) + 3 && reply[3 + k * 40000] == byte(7), "a long request")
+    }
+}
+
+fn attacks() {
+    let pin = keyOf(1).pkBytes()
+    let seen = task.shared(Seen{answer: [], afterAnswer: 0})
+    let none = fn(s: &task.Shared[Seen]): int {
+        var n = 0
+        s.with(fn(x: mut &Seen) { n = x.afterAnswer; x.afterAnswer = 0 })
+        return n
+    }
+
+    var r = carried(nodeOf(NODE, NODE, 2), &pin, honest(), &seen)
+    check(r.out == "ok:GET /status" && r.served == 1, &("honest: " + r.out))
+    var first: []byte = []
+    seen.with(fn(x: mut &Seen) { for b in &x.answer { append(mut &first, b) } })
+    let _n = none(&seen)
+
+    // who the node is: nothing is sent to one that cannot show it
+    let other = keyOf(9).pkBytes()
+    r = carried(nodeOf(NODE, NODE, 2), &other, honest(), &seen)
+    check(refused(&r.out) && none(&seen) == 0, &("another root: " + r.out))
+    r = carried(nodeOf(3, NODE, 2), &pin, honest(), &seen)
+    check(refused(&r.out) && none(&seen) == 0, &("another node's certificate: " + r.out))
+    r = carried(nodeOf(NODE, NODE, 5), &pin, honest(), &seen)
+    check(refused(&r.out) && none(&seen) == 0, &("signed without the certified key: " + r.out))
+
+    var replay = honest()
+    for b in &first { append(mut &replay.answer, b) }
+    r = carried(nodeOf(NODE, NODE, 2), &pin, replay, &seen)
+    check(refused(&r.out) && none(&seen) == 0, &("an old answer replayed: " + r.out))
+
+    var http = honest()
+    for b in "HTTP/1.1 400 Bad Request\r\n\r\n".bytes() { append(mut &http.answer, b) }
+    r = carried(nodeOf(NODE, NODE, 2), &pin, http, &seen)
+    check(refused(&r.out) && strings.indexOf(&r.out, "--clear", 0) > 0 && none(&seen) == 0, &("a node that only speaks HTTP: " + r.out))
+
+    // the answer altered: every 97th byte and both ends
+    var tried = 0
+    var pos = 0
+    while pos < len(first) {
+        var a = honest()
+        a.answerAt = pos
+        r = carried(nodeOf(NODE, NODE, 2), &pin, a, &seen)
+        check(refused(&r.out) && none(&seen) == 0 && r.served == 0, &("answer byte " + pos.toStr() + ": " + r.out))
+        tried += 1
+        pos = if pos < len(first) - 1 && pos + 97 >= len(first) { len(first) - 1 } else { pos + 97 }
+    }
+    // the hello altered: the nonce, then the KEM key
+    for h in [8, 39, 40, 200] {
+        var a = honest()
+        a.helloAt = h
+        r = carried(nodeOf(NODE, NODE, 2), &pin, a, &seen)
+        check(r.served == 0 && refused(&r.out) && none(&seen) == 0, &("hello byte " + h.toStr() + ": " + r.out))
+    }
+
+    // records on the wire
+    for at in [0, 4, 8, 12, 16, 23, 24, 30, 24 + 11 + 15] {
+        var a = honest()
+        a.requestAt = at
+        r = carried(nodeOf(NODE, NODE, 2), &pin, a, &seen)
+        check(failed(&r.out) && r.served == 0, &("request byte " + at.toStr() + ": " + r.out))
+        var b = honest()
+        b.responseAt = at
+        r = carried(nodeOf(NODE, NODE, 2), &pin, b, &seen)
+        check(failed(&r.out), &("response byte " + at.toStr() + ": " + r.out))
+    }
+    var twice = honest()
+    twice.replayRequest = true
+    r = carried(nodeOf(NODE, NODE, 2), &pin, twice, &seen)
+    check(r.served == 1, &("a request sent twice was served " + r.served.toStr() + " times"))
+    var back = honest()
+    back.reflect = true
+    r = carried(nodeOf(NODE, NODE, 2), &pin, back, &seen)
+    check(failed(&r.out) && r.served == 0, &("a request reflected: " + r.out))
+
+    // several requests, of several records, on one session, and what a handshake costs
+    let big = array(100000, byte(7))
+    var cost = 0
+    task.scope(fn(s: mut &task.Scope) {
+        let l = listenLocal()
+        let addr = l.localAddr()
+        let server = s.start(serveTask, ServeArg{l: l, conns: 21, node: nodeOf(NODE, NODE, 2)})
+        manyRequests(&addr, &pin, &big)
+        let t0 = time.monotonicNs()
+        for _k in 0..20 {
+            let _c = sess.connect(&addr, hyb.CryptoProfile.HybridPqc, &pin, 3000).unwrap()
+        }
+        cost = (time.monotonicNs() - t0) / 20 / 1000
+        let _served = server.wait()
+    })
+    println("sessions: PASS (" + tried.toStr() + " altered answers; a handshake, both ends on one machine: " +
+            cost.toStr() + " us)")
+}
+
+// ---- Against a running node
+
+fn clearSend(addr: &str, req: &str): str {
+    return conf.httpCallFor(addr, req, 5000).unwrapOr("")
+}
+
+fn status(reply: &str): str {
+    return if len(reply) > 12 { reply[9..12].toStr() } else { "" }
+}
+
+fn denied(code: str): bool { return code == "401" || code == "403" }
+
+fn onSession(s: mut &sess.Session, req: &str): str {
+    return match s.call(req.bytes(), 5000) {
+        Ok(r) { status(&strFromBytes(&r)) }
+        Err(_) { "closed" }
+    }
+}
+
+fn againstNode(addr: &str, seedPath: &str) {
+    let seed = conf.readSecretKey(seedPath).unwrap()
+    let key = hyb.hybridKeygenFromSeed(suite(), &seed).unwrap()
+    let pin = key.pkBytes()
+    var a = sess.connect(addr, hyb.CryptoProfile.HybridPqc, &pin, 5000).unwrap()
+    var b = sess.connect(addr, hyb.CryptoProfile.HybridPqc, &pin, 5000).unwrap()
+    check(a.bind != b.bind, "two sessions have one name")
+    let ask = fn(k: &hyb.HybridSigningKey, at: &str, bind: &str): str {
+        return conf.sessionRequest(at, "GET", "/status", "", "operator", k, bind).unwrap()
+    }
+    let good = ask(&key, addr, &a.bind)
+    check(onSession(mut &a, &good) == "200", "a request signed for its session")
+    check(denied(onSession(mut &a, &good)), "the same request again")
+    check(denied(onSession(mut &a, &ask(&key, addr, &b.bind))), "a request signed for another session")
+    check(denied(onSession(mut &a, &ask(&key, addr, ""))), "a request signed for clear, on a session")
+    check(denied(status(&clearSend(addr, &ask(&key, addr, &b.bind)))), "a session's request sent in clear")
+    check(status(&clearSend(addr, &ask(&key, addr, ""))) == "200", "clear is still served")
+    check(onSession(mut &b, &ask(&key, addr, &b.bind)) == "200", "the other session")
+    // many at once, beside a hello that never finishes
+    let stuck = net.connect(addr).unwrap()
+    let _w = stuck.writeStr("LXH1")
+    var ok = 0
+    task.scope(fn(s: mut &task.Scope) {
+        var tasks: []task.Future[int] = []
+        for _k in 0..12 { append(mut &tasks, s.start(oneSession, addr.clone() + " " + seedPath.clone())) }
+        for t in task.all(move(tasks)).unwrap() { ok += t }
+    })
+    check(ok == 12, &("12 sessions at once: " + ok.toStr()))
+    let t0 = time.monotonicNs()
+    for _k in 0..10 {
+        var s = sess.connect(addr, hyb.CryptoProfile.HybridPqc, &pin, 5000).unwrap()
+        check(onSession(mut &s, &ask(&key, addr, &s.bind)) == "200", "a new session")
+    }
+    let inSessions = (time.monotonicNs() - t0) / 10 / 1000
+    let t1 = time.monotonicNs()
+    for _k in 0..10 { check(status(&clearSend(addr, &ask(&key, addr, ""))) == "200", "clear") }
+    let inClear = (time.monotonicNs() - t1) / 10 / 1000
+    println("node sessions: PASS (one request on a new session " + inSessions.toStr() + " us, in clear " +
+            inClear.toStr() + " us)")
+}
+
+fn oneSession(arg: str): int {
+    let sp = strings.indexOf(&arg, " ", 0)
+    let addr = arg[0..sp].toStr()
+    let seed = conf.readSecretKey(&arg[sp + 1..len(arg)]).unwrap()
+    let pin = hyb.hybridKeygenFromSeed(suite(), &seed).unwrap().pkBytes()
+    return match sess.connect(&addr, hyb.CryptoProfile.HybridPqc, &pin, 5000) {
+        Ok(_) { 1 }
+        Err(e) { complain(&e) }
+    }
+}
+
+fn complain(e: &str): int {
+    eprintln(e)
+    return 0
+}
+
+fn main() {
+    let args = os.arguments()
+    if len(args) >= 3 && args[0] == "node" {
+        againstNode(&args[1], &args[2])
+        return
+    }
+    attacks()
+}

@@ -1,0 +1,183 @@
+// lexplex_peer.lxl -- lexplex's calls from one node to another, sealed with the pair keys
+// (docs/LEXPLEX_CONTROL_ENCRYPTION.md sections 5 to 7). A node that Raft has under ctl/
+// is sent to sealed or not at all; any other, in clear as before. A request and its answer
+// are lexplex_record messages on a connection of their own to the API's port: the plain
+// text is the HTTP request and the HTTP answer. lexplex_mesh makes the keys.
+
+import "net"
+import "strings"
+import "task"
+import "time"
+import "crypto_hybrid" as hyb
+import "./lexplex_conf" as conf
+import "./lexplex_mesh" as meshnet
+import "./lexplex_record" as rec
+import "./lexplex_session" as sess
+
+const HEADER_MS: int = 2000
+const BODY_MS: int   = 10000
+const CAS_MS: int    = 2000           // as lexcas waits in clear
+
+fn nowMs(): int { return time.monotonicNs() / 1_000_000 }
+
+// The records after a header. The keys are under the lock that lexplex_mesh shares, and
+// that is taken for one record at a time, never while reading.
+fn records(st: &task.Shared[meshnet.State], c: &net.Conn, msg: mut &rec.Msg, until: int): Result[[]byte, str] {
+    var out = array(rec.RECORD, byte(0))
+    var plain: []byte = withCapacity(msg.length)        // never a second, half-filled buffer
+    while msg.nextSealed() > 0 {
+        var sealed = array(msg.nextSealed(), byte(0))
+        if !sess.readFull(c, mut &sealed, until) { return Err("a message cut short") }
+        var got: []Result[int, str] = []
+        st.with(fn(s: mut &meshnet.State) { append(mut &got, msg.open(mut &s.pairKeys, &sealed, mut &out)) })
+        let n = try pop(mut &got)
+        for i in 0..n { append(mut &plain, out[i]) }
+    }
+    if !msg.complete() { return Err("a message cut short") }
+    return Ok(plain)
+}
+
+// ---- the caller
+
+fn exchange(st: &task.Shared[meshnet.State], sent: mut &rec.Msg, addr: &str, req: &str, ms: int): Result[str, str] {
+    let c = match net.connectFor(addr, if ms < conf.DIAL_MS { ms } else { conf.DIAL_MS }) {
+        Ok(x) { x }
+        Err(e) { return Err(e.toStr()) }
+    }
+    let _nd = c.setNoDelay(true)
+    try sess.send(&c, sent, req.bytes())
+    let until = nowMs() + ms
+    var header = array(rec.HEADER, byte(0))
+    if !sess.readFull(&c, mut &header, until) { return Err("no answer") }
+    var got: []rec.Msg = []
+    st.with(fn(s: mut &meshnet.State) {
+        match rec.openResponse(mut &s.pairKeys, sent, &header) { Ok(m) { append(mut &got, m) } Err(_) {} }
+    })
+    if len(got) == 0 { return Err("an answer that is not one to this request") }
+    var msg = pop(mut &got)
+    let plain = try records(st, &c, mut &msg, until)
+    st.with(fn(s: mut &meshnet.State) { s.callsSealed += 1 })
+    return Ok(strFromBytes(&plain))
+}
+
+// The answer of the node at `addr`, if it is one that is sent to sealed only; None if it
+// is not, and then the caller sends in clear. Nothing goes in clear to one that is.
+pub fn ifSealed(st: &task.Shared[meshnet.State], addr: &str, req: &str, ms: int): Option[Result[str, str]] {
+    let colon = strings.indexOf(addr, ":", 0)
+    if colon <= 0 { return None }
+    let peer = match meshnet.sealedPeer(st, int(conf.parseIpv4U32(&addr[0..colon]))) {
+        Some(id) { id }
+        None { return None }
+    }
+    let me = meshnet.myIdOf(st)
+    var made: []rec.Msg = []
+    var said = false
+    st.with(fn(s: mut &meshnet.State) {
+        match rec.request(mut &s.pairKeys, me, peer, len(req)) {
+            Ok(m) {
+                append(mut &made, m)
+                s.saidNoKey[peer] = false
+            }
+            Err(_) {
+                s.callsNoKey += 1
+                said = s.saidNoKey[peer]
+                s.saidNoKey[peer] = true
+            }
+        }
+    })
+    if len(made) == 0 {
+        let why = "no pair keys with node " + peer.toStr()
+        if !said { meshnet.log(st, &(why + ": nothing is sent to it")) }
+        return Some(Err(why))
+    }
+    var sent = pop(mut &made)
+    return Some(exchange(st, mut &sent, addr, req, ms))
+}
+
+// A request to another node, sealed or in clear as that node is to have it.
+pub fn call(st: &task.Shared[meshnet.State], addr: &str, req: &str, ms: int): Result[str, str] {
+    return match ifSealed(st, addr, req, ms) {
+        Some(r) { r }
+        None { conf.httpCallFor(addr, req, ms) }
+    }
+}
+
+// The same, signed with this node's key.
+pub fn signed(st: &task.Shared[meshnet.State], addr: &str, method: &str, path: &str, body: &str,
+              key: &hyb.HybridSigningKey, ms: int): Result[str, str] {
+    let nonce = conf.makeNonce()
+    let req = try conf.buildSignedHttpRequest(addr, method, path, body, "peer", meshnet.myIdOf(st), key,
+                                              time.unixMillis(), &nonce)
+    return call(st, addr, &req, ms)
+}
+
+// ---- the node that is called
+
+pub type Taken = record {
+    pub msg: rec.Msg
+    pub plain: []byte
+}
+
+// The first 4 bytes of a connection tell such a request from HTTP and from a session.
+pub fn isSealed(first: &[byte]): bool {
+    return len(first) == 4 && first[0] == byte('L') && first[1] == byte('X') && first[2] == byte('C') && first[3] == byte('1')
+}
+
+fn drop(st: &task.Shared[meshnet.State]) {
+    st.with(fn(s: mut &meshnet.State) { s.dropped += 1 })
+}
+
+// Whether a request that node `from` sealed may carry these headers: what is signed is
+// signed as that node.
+pub fn mayCarry(r: &conf.HttpRequest, from: int): bool {
+    return len(r.authSession) == 0 && (len(r.authRole) == 0 || (r.authRole == "peer" && r.authNode == from.toStr()))
+}
+
+// The rest of a request of at most `max` bytes, after isSealed. None for one that is not
+// whole, genuine and new: the caller closes, and says nothing.
+pub fn take(st: &task.Shared[meshnet.State], c: &net.Conn, first: &[byte], max: int): Option[Taken] {
+    var header = array(rec.HEADER, byte(0))
+    for i in 0..len(first) { header[i] = first[i] }
+    if !sess.readFull(c, mut &header[len(first)..rec.HEADER], nowMs() + HEADER_MS) { drop(st); return None }
+    let me = meshnet.myIdOf(st)
+    var got: []rec.Msg = []
+    st.with(fn(s: mut &meshnet.State) {
+        match rec.openRequest(mut &s.pairKeys, me, &header) { Ok(m) { append(mut &got, m) } Err(_) {} }
+    })
+    if len(got) == 0 { drop(st); return None }
+    var msg = pop(mut &got)
+    if msg.length > max { drop(st); return None }
+    match records(st, c, mut &msg, nowMs() + BODY_MS) {
+        Ok(plain) {
+            st.with(fn(s: mut &meshnet.State) { s.servedSealed += 1 })
+            return Some(Taken{msg: msg, plain: plain})
+        }
+        Err(_) { drop(st); return None }
+    }
+}
+
+// The answer to a request that take() returned.
+pub fn answer(st: &task.Shared[meshnet.State], c: &net.Conn, req: &rec.Msg, reply: &[byte]) {
+    var made: []rec.Msg = []
+    st.with(fn(s: mut &meshnet.State) {
+        match rec.response(mut &s.pairKeys, req, len(reply)) { Ok(m) { append(mut &made, m) } Err(_) {} }
+    })
+    if len(made) == 0 { return }
+    var msg = pop(mut &made)
+    if sess.send(c, mut &msg, reply).isErr() { return }
+    // A large answer is not closed on until the caller has had it.
+    if len(reply) > 8192 {
+        var eof = array(16, byte(0))
+        let _r = c.readFor(mut &eof, 500)
+    }
+}
+
+// For lexcas's fetch from other nodes (materialize's `via`).
+pub fn casAsk(st: &task.Shared[meshnet.State], addr: &str, req: &str): Option[Result[str, str]] {
+    return ifSealed(st, addr, req, CAS_MS)
+}
+
+// A request of another node's that came in clear.
+pub fn cameClear(st: &task.Shared[meshnet.State]) {
+    st.with(fn(s: mut &meshnet.State) { s.servedClear += 1 })
+}

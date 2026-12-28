@@ -45,7 +45,7 @@ def run(lexctl: Path, key: Path, reason: str, refusals: int) -> tuple[int, int]:
     server = ThreadingHTTPServer(("127.0.0.1", 0), Api)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        r = subprocess.run([str(lexctl), "--server", f"127.0.0.1:{server.server_port}", "--key", str(key),
+        r = subprocess.run([str(lexctl), "--clear", "--server", f"127.0.0.1:{server.server_port}", "--key", str(key),
                             "secret", "set", "K", "v"], capture_output=True, text=True, timeout=60)
     finally:
         server.shutdown()
@@ -58,7 +58,7 @@ def main() -> int:
         tmp = Path(td)
         lexctl = tmp / "lexctl"
         lib = e2e.REPO_ROOT / "lexell"
-        srcs = list((lib / "lib").glob("*.lxl")) + list((lib / "cmd").glob("lex*.lxl")) + [e2e.LXLC]
+        srcs = list((lib / "lib").glob("*.lxl")) + list((lib / "cmd").glob("lex*.lxl")) + list((lib / "kernel-poc" / "user").glob("*.lxl")) + [e2e.LXLC]
         e2e._compile_cached_lxl_bin(lib / "cmd" / "lexctl.lxl", "lexctl", lexctl, srcs)
         e2e.run_checked([str(lexctl), "admin", "keygen", "--team", "dev", "--out", str(tmp)])
         os.environ.pop("LEX_TEAM", None)

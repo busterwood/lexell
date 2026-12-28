@@ -1,0 +1,301 @@
+// lexplex_session.lxl -- a client's encrypted session with a node
+// (docs/LEXPLEX_CONTROL_ENCRYPTION.md sections 4 and 5). Used by the node, lexctl and
+// `lexplex ctl`.
+//
+// The node proves who it is: it signs the handshake with its node key, whose certificate the
+// cluster root signed, and the client checks that against the root it has pinned. The client
+// proves itself request by request, as in clear, with a signature that also names this session
+// (`bind`). Requests and answers are lexplex_record messages, one after another.
+//
+//     client: "LXH1" | length 4 | nonce 32 | KEM public key
+//     node:   "LXH2" | length 4 | node id 2 | node key | certificate | nonce 32 | KEM ciphertext |
+//             signature                                      (each field after the id: length 2)
+
+import "binary"
+import "net"
+import "time"
+import "crypto_hash" as ch
+import "crypto_pq" as pq
+import "crypto_hybrid" as hyb
+import "./lexmesh" as mesh
+import "./lexplex_record" as rec
+
+const KEY_ID: int      = 1
+const MAX_HELLO: int   = 4096
+const MAX_ANSWER: int  = 32 * 1024
+const HANDSHAKE_MS: int = 5000
+const BODY_MS: int      = 10000         // for the rest of a request once its header is in
+
+pub type Session = record {
+    conn: net.Conn
+    keys: mesh.Mesh
+    me: int                 // rec.CLIENT, or the node's id
+    peer: int
+    pub bind: str           // names this session in what the client signs
+}
+
+pub type Request = record {
+    pub msg: rec.Msg
+    pub plain: []byte
+}
+
+// What a node certificate signs.
+pub fn certMsg(nodeId: int, nodePub: &[byte]): []byte {
+    var m: []byte = []
+    let pfx = "LEXPLEX-NODE:" + nodeId.toStr() + ":"
+    for b in pfx.bytes() { append(mut &m, b) }
+    for b in nodePub { append(mut &m, b) }
+    return m
+}
+
+// The first 4 bytes of a connection tell a session from HTTP.
+pub fn isHello(first: &[byte]): bool {
+    return len(first) == 4 && first[0] == byte('L') && first[1] == byte('X') && first[2] == byte('H') && first[3] == byte('1')
+}
+
+fn nowMs(): int { return time.monotonicNs() / 1_000_000 }
+
+// All of dst, or false: the connection ended, or `untilMs` passed.
+pub fn readFull(c: &net.Conn, dst: mut &[byte], untilMs: int): bool {
+    var off = 0
+    while off < len(dst) {
+        let left = untilMs - nowMs()
+        if left <= 0 { return false }
+        match c.readFor(mut &dst[off..len(dst)], left) {
+            Ok(n) {
+                if n == 0 { return false }
+                off += n
+            }
+            Err(_) { return false }
+        }
+    }
+    return true
+}
+
+fn readBlock(c: &net.Conn, max: int, untilMs: int): Result[[]byte, str] {
+    var hdr = array(4, byte(0))
+    if !readFull(c, mut &hdr, untilMs) { return Err("no answer") }
+    let n = binary.readU32BE(&hdr, 0)
+    if n < 1 || n > max { return Err("a handshake block of " + n.toStr() + " bytes") }
+    var body = array(n, byte(0))
+    if !readFull(c, mut &body, untilMs) { return Err("cut short") }
+    return Ok(body)
+}
+
+fn writeBlock(c: &net.Conn, magic: &str, body: &[byte]): Result[Unit, str] {
+    var out: []byte = withCapacity(8 + len(body))
+    for b in magic.bytes() { append(mut &out, b) }
+    binary.appendU32BE(mut &out, len(body))
+    for b in body { append(mut &out, b) }
+    if c.writeStalled(&out, 3000).isErr() { return Err("write failed") }
+    return Ok(Unit{})
+}
+
+fn appendField(out: mut &[]byte, f: &[byte]) {
+    binary.appendU16BE(out, len(f))
+    for b in f { append(out, b) }
+}
+
+fn field(b: &[byte], off: mut &int): Result[[]byte, str] {
+    if off + 2 > len(b) { return Err("cut short") }
+    let n = binary.readU16BE(b, off)
+    off += 2
+    if off + n > len(b) { return Err("cut short") }
+    var out = array(n, byte(0))
+    for i in 0..n { out[i] = b[off + i] }
+    off += n
+    return Ok(out)
+}
+
+fn transcript(nodeId: int, nonceA: &[byte], nonceB: &[byte], ek: &[byte], ct: &[byte], nodePub: &[byte]): []byte {
+    var m: []byte = []
+    let pfx = "LEXPLEX-CLIENT-V1:" + nodeId.toStr() + ":"
+    for b in pfx.bytes() { append(mut &m, b) }
+    for b in nonceA { append(mut &m, b) }
+    for b in nonceB { append(mut &m, b) }
+    for part in [ch.sha384(ek), ch.sha384(ct), ch.sha384(nodePub)] {
+        for b in &part { append(mut &m, b) }
+    }
+    return m
+}
+
+fn streamKey(label: &str, secret: &[byte], tx: &[byte]): []byte {
+    var sp = pq.newShake256()
+    sp.write(label.bytes())
+    sp.write(secret)
+    sp.write(&ch.sha384(tx))
+    var out = array(32, byte(0))
+    sp.read(mut &out)
+    return out
+}
+
+fn hexOf(b: &[byte]): str {
+    let digits = "0123456789abcdef"
+    var s = ""
+    for x in b {
+        s.addByte(digits[int(x >> 4)])
+        s.addByte(digits[int(x & 15)])
+    }
+    return s
+}
+
+fn newSession(conn: net.Conn, me: int, peer: int, secret: &[byte], tx: &[byte], isClient: bool): Result[Session, str] {
+    let c2s = streamKey("LEXPLEX-CLIENT-C2S-V1", secret, tx)
+    let s2c = streamKey("LEXPLEX-CLIENT-S2C-V1", secret, tx)
+    var keys = mesh.newMesh(0)
+    let sendKey = if isClient { &c2s } else { &s2c }
+    let recvKey = if isClient { &s2c } else { &c2s }
+    try keys.setSendKey(rec.peerSlot(peer), KEY_ID, sendKey)
+    try keys.addRecvKey(rec.peerSlot(peer), KEY_ID, recvKey)
+    return Ok(Session{conn: conn, keys: keys, me: me, peer: peer, bind: hexOf(&ch.sha384(tx))})
+}
+
+// Connects to a node and checks it against the pinned cluster root. Nothing is sent to a
+// node that fails the check.
+pub fn connect(addr: &str, profile: hyb.CryptoProfile, clusterPub: &[byte], timeoutMs: int): Result[Session, str] {
+    let conn = match net.connectFor(addr, timeoutMs) {
+        Ok(c) { c }
+        Err(e) { return Err("connect " + addr + ": " + e.toStr()) }
+    }
+    let _nd = conn.setNoDelay(true)
+    let nonceA = try ch.randomBytes(32)
+    let kem = try hyb.hybridKemKeygen(profile.kemSuite())
+    let ek = kem.pkBytes()
+    var hello: []byte = []
+    for b in &nonceA { append(mut &hello, b) }
+    for b in &ek { append(mut &hello, b) }
+    try writeBlock(&conn, "LXH1", &hello)
+
+    let until = nowMs() + HANDSHAKE_MS
+    let noSession = "no secure session with " + addr + " (a cluster from before encrypted sessions needs --clear)"
+    var magic = array(4, byte(0))
+    if !readFull(&conn, mut &magic, until) || magic[0] != byte('L') || magic[1] != byte('X') || magic[2] != byte('H') ||
+       magic[3] != byte('2') {
+        return Err(noSession)
+    }
+    let a = try readBlock(&conn, MAX_ANSWER, until)
+    if len(a) < 2 { return Err(noSession) }
+    let nodeId = binary.readU16BE(&a, 0)
+    var off = 2
+    let nodePub = try field(&a, mut &off)
+    let cert = try field(&a, mut &off)
+    let nonceB = try field(&a, mut &off)
+    let ct = try field(&a, mut &off)
+    let sig = try field(&a, mut &off)
+    if off != len(a) || len(nonceB) != 32 { return Err("a malformed answer from " + addr) }
+    if len(nodePub) < 1 || !profile.allowsSigSuite(nodePub[0]) || len(nodePub) != hyb.expectedPkSize(nodePub[0]) ||
+       !hyb.hybridVerify(profile, clusterPub, &certMsg(nodeId, &nodePub), &cert, hyb.CTX_NODECERT) {
+        return Err(addr + " is not a node of this cluster: its certificate is not signed by the pinned root (cluster.pub)")
+    }
+    let tx = transcript(nodeId, &nonceA, &nonceB, &ek, &ct, &nodePub)
+    if !hyb.hybridVerify(profile, &nodePub, &tx, &sig, hyb.CTX_NODECERT) {
+        return Err(addr + " did not sign this handshake with the certified key")
+    }
+    let secret = try kem.decapsulate(profile, &ct)
+    return newSession(conn, rec.CLIENT, nodeId, &secret, &tx, true)
+}
+
+// The node's side, after isHello: the rest of the hello.
+pub fn readHello(c: &net.Conn): Result[[]byte, str] {
+    return readBlock(c, MAX_HELLO, nowMs() + HANDSHAKE_MS)
+}
+
+pub type Answered = record {
+    block: []byte
+    secret: []byte
+    tx: []byte
+}
+
+// The node's answer to a hello. It computes and nothing else: a task never stops inside
+// it, so a node does one at a time.
+pub fn answerHello(hello: &[byte], profile: hyb.CryptoProfile, nodeId: int, nodePub: &[byte], cert: &[byte],
+                   key: &hyb.HybridSigningKey): Result[Answered, str] {
+    if len(hello) <= 32 { return Err("a short hello") }
+    var nonceA = array(32, byte(0))
+    for i in 0..32 { nonceA[i] = hello[i] }
+    var ek = array(len(hello) - 32, byte(0))
+    for i in 0..len(ek) { ek[i] = hello[32 + i] }
+    let enc = try hyb.hybridKemEncaps(profile, &ek)
+    let nonceB = try ch.randomBytes(32)
+    let tx = transcript(nodeId, &nonceA, &nonceB, &ek, &enc.ciphertext, nodePub)
+    let sig = try key.sign(&tx, hyb.CTX_NODECERT)
+    var a: []byte = []
+    binary.appendU16BE(mut &a, nodeId)
+    appendField(mut &a, nodePub)
+    appendField(mut &a, cert)
+    appendField(mut &a, &nonceB)
+    appendField(mut &a, &enc.ciphertext)
+    appendField(mut &a, &sig)
+    var secret = array(len(enc.sharedKey), byte(0))
+    for i in 0..len(secret) { secret[i] = enc.sharedKey[i] }
+    return Ok(Answered{block: a, secret: secret, tx: tx})
+}
+
+// Sends the answer; the session is open.
+pub fn open(conn: net.Conn, nodeId: int, a: &Answered): Result[Session, str] {
+    let _nd = conn.setNoDelay(true)
+    try writeBlock(&conn, "LXH2", &a.block)
+    return newSession(conn, nodeId, rec.CLIENT, &a.secret, &a.tx, false)
+}
+
+// Seals and writes one message, a record at a time.
+pub fn send(c: &net.Conn, msg: mut &rec.Msg, plain: &[byte]): Result[Unit, str] {
+    var out = array(rec.RECORD + rec.TAG, byte(0))
+    var at = 0
+    while msg.next() > 0 {
+        let n = msg.next()
+        let w = try msg.seal(&plain[at..(at + n)], mut &out)
+        var wire: []byte = withCapacity(rec.HEADER + w)
+        if at == 0 { for b in &msg.header { append(mut &wire, b) } }
+        for i in 0..w { append(mut &wire, out[i]) }
+        if c.writeStalled(&wire, 3000).isErr() { return Err("write failed") }
+        at += n
+    }
+    return Ok(Unit{})
+}
+
+// The records after a header. Nothing is returned unless all of them are genuine and new.
+fn body(c: &net.Conn, keys: mut &mesh.Mesh, msg: mut &rec.Msg, until: int): Result[[]byte, str] {
+    var out = array(rec.RECORD, byte(0))
+    var plain: []byte = withCapacity(msg.length)        // never a second, half-filled buffer
+    while msg.nextSealed() > 0 {
+        var sealed = array(msg.nextSealed(), byte(0))
+        if !readFull(c, mut &sealed, until) { return Err("a message cut short") }
+        let n = try msg.open(keys, &sealed, mut &out)
+        for i in 0..n { append(mut &plain, out[i]) }
+    }
+    if !msg.complete() { return Err("a message cut short") }
+    return Ok(plain)
+}
+
+// Client: sends one request and returns its answer.
+pub fn (s: mut &Session) call(request: &[byte], timeoutMs: int): Result[[]byte, str] {
+    var sent = try rec.request(mut &s.keys, s.me, s.peer, len(request))
+    try send(&s.conn, mut &sent, request)
+    let until = nowMs() + timeoutMs
+    var header = array(rec.HEADER, byte(0))
+    if !readFull(&s.conn, mut &header, until) { return Err("no answer") }
+    var got = try rec.openResponse(mut &s.keys, &sent, &header)
+    return body(&s.conn, mut &s.keys, mut &got, until)
+}
+
+// Node: the next request of at most `max` bytes; None when the client has gone, was silent
+// for `idleMs`, or sent something that is not a request of this session.
+pub fn (s: mut &Session) next(max: int, idleMs: int): Option[Request] {
+    var header = array(rec.HEADER, byte(0))
+    if !readFull(&s.conn, mut &header, nowMs() + idleMs) { return None }
+    let opened = rec.openRequest(mut &s.keys, s.me, &header)
+    if opened.isErr() { return None }
+    var msg = opened.unwrap()
+    if msg.from != s.peer || msg.length > max { return None }
+    match body(&s.conn, mut &s.keys, mut &msg, nowMs() + BODY_MS) {
+        Ok(plain) { return Some(Request{msg: msg, plain: plain}) }
+        Err(_) { return None }
+    }
+}
+
+// Node: the answer to a request that next() returned.
+pub fn (s: mut &Session) answer(req: &rec.Msg, reply: &[byte]): Result[Unit, str] {
+    var msg = try rec.response(mut &s.keys, req, len(reply))
+    return send(&s.conn, mut &msg, reply)
+}

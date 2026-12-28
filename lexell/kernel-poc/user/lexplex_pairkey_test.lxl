@@ -1,0 +1,371 @@
+// lexplex_pairkey_test.lxl -- two nodes on this machine make their keys for lexplex's own
+// calls over port 9444 (127.0.0.1 and 127.0.0.2), change them, and drop a removed member's.
+// Then A's calls to B go sealed (lexplex_peer), through a tap that records and alters them.
+// No sealing process runs: these keys do not need one.
+
+import "net"
+import "binary"
+import "io"
+import "strings"
+import "task"
+import "time"
+import "crypto_hybrid" as hyb
+import "./lexdb_repl_net" as raft
+import "./lexmesh_plan" as plan
+import "./lexplex_conf" as conf
+import "./lexplex_mesh" as meshnet
+import "./lexplex_peer" as peercall
+import "./lexplex_record" as rec
+import "./lexplex_session" as sess
+
+const A: int = 0                // ids; A has the lower address and dials
+const B: int = 1
+const REKEY_MS: int = 400
+const SERVER: int = 27961       // B's API, and the tap before it
+const TAP: int = 27962
+const PLAIN: int = 2000000
+
+fn check(ok: bool, what: &str) { if !ok { panic("FAIL " + what) } }
+
+fn keyOf(x: int): hyb.HybridSigningKey {
+    var seed = array(64, byte(0))
+    for i in 0..64 { seed[i] = byte((x * 11 + i) & 255) }
+    let p = hyb.CryptoProfile.HybridPqc
+    return hyb.hybridKeygenFromSeed(p.sigSuite(), &seed).unwrap()
+}
+
+fn authOf(id: int): raft.AuthConfig {
+    let root = keyOf(9)
+    let mine = keyOf(id)
+    let pubKey = mine.pkBytes()
+    let cert = root.sign(&sess.certMsg(id, &pubKey), hyb.CTX_NODECERT).unwrap()
+    var peers: [][]byte = []
+    append(mut &peers, keyOf(A).pkBytes())
+    append(mut &peers, keyOf(B).pkBytes())
+    return raft.AuthConfig{
+        profile: hyb.CryptoProfile.HybridPqc, nodeId: id, clusterPub: root.pkBytes(),
+        nodeSigningKey: mine, nodePub: pubKey, nodeCert: cert, peerPubs: peers
+    }
+}
+
+fn members(both: bool): []plan.Member {
+    var m: []plan.Member = [plan.Member{id: A, ip: int(conf.parseIpv4U32("127.0.0.1"))}]
+    if both { append(mut &m, plan.Member{id: B, ip: int(conf.parseIpv4U32("127.0.0.2"))}) }
+    return m
+}
+
+fn follow(st: &task.Shared[meshnet.State], both: bool) {
+    let none: []int = []
+    meshnet.follow(st, &members(both), &none, &none)
+}
+
+type Count = value record {
+    peers: int
+    made: int
+}
+
+fn count(st: &task.Shared[meshnet.State]): Count {
+    var c = Count{peers: 0, made: 0}
+    st.with(fn(s: mut &meshnet.State) { c = Count{peers: s.pairKeys.keyedPeers(), made: s.pairExchanges} })
+    return c
+}
+
+// Waits until both nodes have keys and have made `n` exchanges.
+fn settle(a: &task.Shared[meshnet.State], b: &task.Shared[meshnet.State], n: int, what: &str) {
+    let end = time.monotonicNs() + 10_000_000_000
+    while true {
+        let x = count(a)
+        let y = count(b)
+        if x.peers == 1 && y.peers == 1 && x.made >= n && y.made >= n { return }
+        check(time.monotonicNs() < end, &(what + ": " + x.peers.toStr() + "/" + x.made.toStr() + " and " +
+                                          y.peers.toStr() + "/" + y.made.toStr()))
+        let _s = task.sleep(10)
+    }
+}
+
+type Sealed = record {
+    header: []byte
+    body: []byte
+    keyId: int
+}
+
+// A request of node `from` to node `to`, sealed with the keys that `from` has now.
+fn sealWith(st: &task.Shared[meshnet.State], from: int, to: int): Option[Sealed] {
+    var out: []Sealed = []
+    st.with(fn(s: mut &meshnet.State) {
+        match rec.request(mut &s.pairKeys, from, to, 5) {
+            Ok(r) {
+                var msg = r
+                var body = array(rec.RECORD + rec.TAG, byte(0))
+                let n = msg.seal("hello".bytes(), mut &body).unwrap()
+                var header: []byte = []
+                for x in &msg.header { append(mut &header, x) }
+                var sealed: []byte = []
+                for i in 0..n { append(mut &sealed, body[i]) }
+                append(mut &out, Sealed{header: header, body: sealed, keyId: msg.keyId})
+            }
+            Err(_) {}
+        }
+    })
+    return if len(out) == 0 { None } else { Some(pop(mut &out)) }
+}
+
+fn opens(st: &task.Shared[meshnet.State], me: int, m: &Sealed): bool {
+    var yes = false
+    st.with(fn(s: mut &meshnet.State) {
+        match rec.openRequest(mut &s.pairKeys, me, &m.header) {
+            Ok(r) {
+                var msg = r
+                var plain = array(rec.RECORD, byte(0))
+                let got = msg.open(mut &s.pairKeys, &m.body, mut &plain)
+                yes = got.isOk() && msg.complete() && strFromBytes(&plain[0..5]) == "hello"
+            }
+            Err(_) {}
+        }
+    })
+    return yes
+}
+
+// ---- the calls
+
+type Tap = record {
+    request: []byte         // the last one, as it went by
+    reply: []byte
+    flip: int               // 0 nothing, 1 alter the request, 2 alter the reply
+}
+
+fn number(port: int): str { return "127.0.0.2:" + port.toStr() }
+
+// B's API: a sealed request is answered with itself, any other with "clear".
+type Server = record {
+    st: task.Shared[meshnet.State]
+    stop: task.Shared[conf.StopBox]
+}
+
+fn server(arg: Server): int {
+    let Server{st: st, stop: stop} = move(arg)
+    let ln = net.listen(&number(SERVER)).unwrap()
+    while !conf.isStopping(&stop) {
+        let got = task.within(100, fn(): Result[net.Conn, io.IoError] { return ln.accept() })
+        if got.isErr() { continue }
+        let c = got.unwrap()
+        var first = array(4, byte(0))
+        if !sess.readFull(&c, mut &first, nowMs() + 2000) { continue }
+        if !peercall.isSealed(&first) {
+            var rest = array(4096, byte(0))
+            let _r = c.readFor(mut &rest, 500)
+            let _w = c.writeStr("clear")
+            continue
+        }
+        match peercall.take(&st, &c, &first, PLAIN) {
+            Some(t) {
+                let peercall.Taken{msg: msg, plain: plain} = move(t)
+                let reply = "echo " + msg.from.toStr() + ":" + strFromBytes(&plain)
+                peercall.answer(&st, &c, &msg, reply.bytes())
+            }
+            None {}
+        }
+    }
+    return 0
+}
+
+fn nowMs(): int { return time.monotonicNs() / 1_000_000 }
+
+// One whole message of lexplex_record's from `c`, or nothing.
+fn message(c: &net.Conn): []byte {
+    var header = array(rec.HEADER, byte(0))
+    if !sess.readFull(c, mut &header, nowMs() + 2000) { return [] }
+    let size = rec.sealedSize(binary.readU32BE(&header, 20))
+    var all = array(size, byte(0))
+    for i in 0..rec.HEADER { all[i] = header[i] }
+    if !sess.readFull(c, mut &all[rec.HEADER..size], nowMs() + 2000) { return [] }
+    return all
+}
+
+type Tapping = record {
+    seen: task.Shared[Tap]
+    stop: task.Shared[conf.StopBox]
+}
+
+fn tap(arg: Tapping): int {
+    let Tapping{seen: seen, stop: stop} = move(arg)
+    let ln = net.listen(&number(TAP)).unwrap()
+    while !conf.isStopping(&stop) {
+        let got = task.within(100, fn(): Result[net.Conn, io.IoError] { return ln.accept() })
+        if got.isErr() { continue }
+        let c = got.unwrap()
+        var req = message(&c)
+        if len(req) == 0 { continue }
+        var flip = 0
+        seen.with(fn(t: mut &Tap) {
+            flip = t.flip
+            t.request = conf.cloneBytes(&req)
+        })
+        if flip == 1 { req[rec.HEADER + 3] = req[rec.HEADER + 3] ^ byte(1) }
+        let up = net.connectFor(&number(SERVER), 500).unwrap()
+        let _w = up.write(&req)
+        var reply = message(&up)
+        if len(reply) == 0 { continue }
+        seen.with(fn(t: mut &Tap) { t.reply = conf.cloneBytes(&reply) })
+        if flip == 2 { reply[rec.HEADER + 3] = reply[rec.HEADER + 3] ^ byte(1) }
+        let _b = c.write(&reply)
+        var eof = array(16, byte(0))
+        let _e = c.readFor(mut &eof, 500)
+    }
+    return 0
+}
+
+type Counted = value record {
+    sealed: int
+    noKey: int
+    served: int
+    dropped: int
+}
+
+fn counted(st: &task.Shared[meshnet.State]): Counted {
+    var c = Counted{sealed: 0, noKey: 0, served: 0, dropped: 0}
+    st.with(fn(s: mut &meshnet.State) {
+        c = Counted{sealed: s.callsSealed, noKey: s.callsNoKey, served: s.servedSealed, dropped: s.dropped}
+    })
+    return c
+}
+
+fn shows(wire: &[]byte, what: &str): bool { return strings.indexOf(&strFromBytes(wire), what, 0) >= 0 }
+
+fn setFlip(seen: &task.Shared[Tap], n: int) { seen.with(fn(t: mut &Tap) { t.flip = n }) }
+
+fn ask(st: &task.Shared[meshnet.State], req: &str): Result[str, str] {
+    return peercall.call(st, &number(TAP), req, 3000)
+}
+
+// The entries under ctl/ that the leader would write now.
+fn ctlWrites(st: &task.Shared[meshnet.State]): str {
+    var out = ""
+    for c in &meshnet.leaderChanges(st, "") {
+        if strings.startsWith(&c.key, plan.CTL_KEY) { out += c.key + "=" + c.val + " " }
+    }
+    return out
+}
+
+fn headers(role: &str, node: &str, session: &str): conf.HttpRequest {
+    var r = conf.parseHttpRequest("GET /rules HTTP/1.1\r\nHost: x\r\n\r\n".bytes()).unwrap()
+    r.authRole = role.clone()
+    r.authNode = node.clone()
+    r.authSession = session.clone()
+    return r
+}
+
+fn callChecks(a: &task.Shared[meshnet.State], seen: &task.Shared[Tap], b: &task.Shared[meshnet.State]) {
+    // Not under ctl/ yet: in clear, as before.
+    check(peercall.call(a, &number(SERVER), "GET /rules HTTP/1.1\r\n\r\n", 2000) == Ok("clear"), "before ctl/")
+
+    // Each said in the exchange that it takes sealed calls; the leader writes it a second on.
+    let end = nowMs() + 5000
+    while ctlWrites(a) != "ctl/0=1 ctl/1=1 " {
+        check(nowMs() < end, &("ctl/ is not written: " + ctlWrites(a)))
+        let _s = task.sleep(50)
+    }
+    let both: []int = [A, B]
+    meshnet.followCtl(a, &both, &both)
+    check(ctlWrites(a) == "", "an entry written twice")
+
+    let got = ask(a, "secret-request")
+    check(got == Ok("echo 0:secret-request"), &("a sealed call: " + got.unwrapOr("no answer")))
+    var wire = Tap{request: [], reply: [], flip: 0}
+    seen.with(fn(t: mut &Tap) { wire = Tap{request: conf.cloneBytes(&t.request), reply: conf.cloneBytes(&t.reply), flip: 0} })
+    check(len(wire.request) > rec.HEADER && len(wire.reply) > rec.HEADER, "nothing on the wire")
+    check(!shows(&wire.request, "secret") && !shows(&wire.reply, "secret") && !shows(&wire.reply, "echo"), "plain text on the wire")
+
+    var big = ""
+    for i in 0..5000 { big += "0123456789" }
+    check(ask(a, &big) == Ok("echo 0:" + big), "a call of several records")
+
+    var was = counted(b)
+    setFlip(seen, 1)
+    check(ask(a, "altered").isErr(), "an altered request was answered")
+    check(counted(b).dropped == was.dropped + 1 && counted(b).served == was.served, "an altered request was taken")
+    setFlip(seen, 2)
+    check(ask(a, "altered").isErr(), "an altered answer was taken")
+    setFlip(seen, 0)
+
+    // The first request again, straight to B.
+    was = counted(b)
+    let c = net.connectFor(&number(SERVER), 500).unwrap()
+    let _w = c.write(&wire.request)
+    check(len(message(&c)) == 0, "a replayed request was answered")
+    check(counted(b).dropped == was.dropped + 1 && counted(b).served == was.served, "a replayed request was taken")
+
+    // Nothing but members that have an entry, and never oneself.
+    check(peercall.ifSealed(a, &"127.0.0.3:1", "x", 100).isNone(), "an unknown address")
+    check(peercall.ifSealed(a, &"127.0.0.1:1", "x", 100).isNone(), "this node itself")
+
+    // An entry and no keys: nothing is sent.
+    let lone = task.shared(meshnet.newState(A, "127.0.0.1", REKEY_MS))
+    follow(&lone, true)
+    meshnet.followCtl(&lone, &both, &both)
+    seen.with(fn(t: mut &Tap) { t.request = [] })
+    check(ask(&lone, "unsent").isErr() && counted(&lone).noKey == 1, "a call without keys")
+    var sent = 0
+    let _s = task.sleep(200)
+    seen.with(fn(t: mut &Tap) { sent = len(t.request) })
+    check(sent == 0, "a call without keys was sent")
+
+    check(peercall.mayCarry(&headers("peer", "0", ""), 0) && peercall.mayCarry(&headers("", "", ""), 0), "a node's own headers")
+    check(!peercall.mayCarry(&headers("peer", "1", ""), 0) && !peercall.mayCarry(&headers("operator", "", ""), 0) &&
+          !peercall.mayCarry(&headers("", "", "token"), 0), "another's headers")
+    println("sealed calls: PASS")
+}
+
+fn checks(a: &task.Shared[meshnet.State], b: &task.Shared[meshnet.State]) {
+    let there = sealWith(a, A, B).unwrap()
+    let back = sealWith(b, B, A).unwrap()
+    check(opens(b, B, &there), "A's key to B")
+    check(opens(a, A, &back), "B's key to A")
+    check(!opens(b, B, &there), "the same message again")
+
+    // New keys, and a message that was under way with the old one still opens.
+    let late = sealWith(a, A, B).unwrap()
+    settle(a, b, count(a).made + 2, "new keys")
+    let fresh = sealWith(a, A, B).unwrap()
+    check(fresh.keyId != late.keyId, "the key did not change")
+    check(opens(b, B, &late), "the old key while it is being left")
+    check(opens(b, B, &fresh), "the new key")
+
+    // A member that is removed: nothing more to it, and nothing from it.
+    let last = sealWith(b, B, A).unwrap()
+    follow(a, false)
+    check(count(a).peers == 0 && sealWith(a, A, B).isNone(), "a key to a removed member")
+    check(!opens(a, A, &last), "a key from a removed member")
+    let made = count(a).made
+    let _s = task.sleep(3 * REKEY_MS)
+    check(count(a).peers == 0 && count(a).made == made, "an exchange with a removed member")
+
+    follow(a, true)
+    settle(a, b, made + 1, "a member again")
+    let again = sealWith(b, B, A).unwrap()
+    check(opens(a, A, &again), "keys after a return")
+    println("pair keys: PASS (" + count(a).made.toStr() + " exchanges)")
+}
+
+fn main() {
+    let a = task.shared(meshnet.newState(A, "127.0.0.1", REKEY_MS))
+    let b = task.shared(meshnet.newState(B, "127.0.0.2", REKEY_MS))
+    let authA = task.shared(authOf(A))
+    let authB = task.shared(authOf(B))
+    let stop = task.shared(conf.StopBox{stop: false})
+    task.scope(fn(tasks: mut &task.Scope) {
+        tasks.spawn(meshnet.listenTask, meshnet.RunArg{st: a.share(), auth: authA.share(), stopFlag: stop.share()})
+        tasks.spawn(meshnet.listenTask, meshnet.RunArg{st: b.share(), auth: authB.share(), stopFlag: stop.share()})
+        tasks.spawn(meshnet.planTask, meshnet.RunArg{st: a.share(), auth: authA.share(), stopFlag: stop.share()})
+        tasks.spawn(meshnet.planTask, meshnet.RunArg{st: b.share(), auth: authB.share(), stopFlag: stop.share()})
+        let seen = task.shared(Tap{request: [], reply: [], flip: 0})
+        tasks.spawn(server, Server{st: b.share(), stop: stop.share()})
+        tasks.spawn(tap, Tapping{seen: seen.share(), stop: stop.share()})
+        follow(&a, true)
+        follow(&b, true)
+        settle(&a, &b, 1, "the first keys")
+        callChecks(&a, &seen, &b)
+        checks(&a, &b)
+        stop.with(fn(f: mut &conf.StopBox) { f.stop = true })
+    })
+}

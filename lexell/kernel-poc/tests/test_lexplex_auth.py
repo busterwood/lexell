@@ -49,7 +49,7 @@ def run(cmd: list, broken: bool = False) -> subprocess.CompletedProcess:
                           preexec_fn=no_getrandom if broken else None)
 
 
-def upload(lexctl: Path, key: Path, data: Path, broken: bool = False):
+def upload(lexctl: Path, key: Path, data: Path, broken: bool = False, clear: bool = True):
     """`admin zones apply` uploads a file as a deploy does; what the stand-in got, per request."""
     got: list[tuple[str, str, dict, int]] = []
 
@@ -82,8 +82,9 @@ def upload(lexctl: Path, key: Path, data: Path, broken: bool = False):
     server = ThreadingHTTPServer(("127.0.0.1", 0), Api)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        r = run([lexctl, "--server", f"127.0.0.1:{server.server_port}", "--key", key,
-                 "admin", "zones", "apply", data], broken)
+        r = run([lexctl, *(["--clear"] if clear else []), "--server", f"127.0.0.1:{server.server_port}", "--key", key,
+                 "--team", "dev", "status" if not clear else "admin", *([] if not clear else ["zones", "apply", data])],
+                broken)
     finally:
         server.shutdown()
         server.server_close()
@@ -97,7 +98,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="lexplex-auth-") as td:
         tmp = Path(td)
         lexctl, rng = tmp / "lexctl", tmp / "rng"
-        srcs = list((ROOT / "lib").glob("*.lxl")) + list((ROOT / "cmd").glob("lex*.lxl")) + [e2e.LXLC]
+        srcs = list((ROOT / "lib").glob("*.lxl")) + list((ROOT / "cmd").glob("lex*.lxl")) + list(USER.glob("*.lxl")) + [e2e.LXLC]
         e2e._compile_cached_lxl_bin(ROOT / "cmd" / "lexctl.lxl", "lexctl", lexctl, srcs)
         e2e.run_checked([str(e2e.LXLC), str(USER / "lexplex_rng_test.lxl"), "-O", "-o", str(rng)])
         e2e.run_checked([str(lexctl), "admin", "keygen", "--team", "dev", "--out", str(tmp)])
@@ -117,6 +118,12 @@ def main() -> int:
         nonces = [h["x-lex-nonce"] for _, h in sent]
         assert len(set(nonces)) == len(nonces), "a nonce was used twice"
         print(f"PASS upload: {len(sent)} requests, each signed, no token")
+
+        # Without --clear and without a pinned cluster key, a team's lexctl sends nothing.
+        os.environ["HOME"] = str(tmp)
+        r, got = upload(lexctl, tmp / "dev.key", data, clear=False)
+        assert r.returncode != 0 and "cluster.pub" in r.stdout + r.stderr and not got, f"{r.stdout}{r.stderr} {got}"
+        print("PASS no pinned cluster key: nothing sent")
 
         for what in ("key", "nonce", "spawn-id"):
             ok = run([rng, what])

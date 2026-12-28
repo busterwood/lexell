@@ -5,6 +5,11 @@
 //
 // A key is made for one session, given to one run of the sealing process at each end, and
 // kept nowhere else: not logged, not stored, not on a command line.
+//
+// The same sessions, under kinds of their own, give each pair of nodes the keys for
+// lexplex's own calls (docs/LEXPLEX_CONTROL_ENCRYPTION.md). Those keys stay in this
+// process and do not depend on the sealing process. The calls themselves are
+// lexplex_peer.lxl's.
 
 import "binary"
 import "collections"
@@ -17,7 +22,9 @@ import "proc"
 import "strings"
 import "task"
 import "time"
+import "./lexmesh" as keys
 import "./lexmesh_plan" as plan
+import "./lexplex_record" as rec
 import "./lexplex_conf" as conf
 import "./lexdb_repl_net" as raft
 
@@ -29,6 +36,17 @@ const NODES: int          = raft.MAX_CLUSTER_NODES
 const MESH_NODES: int     = 5 << 8              // SYS_LEXELL_SET_VIP_TABLE's operation
 const K_EXCHANGE: byte    = 1
 const K_ASK: byte         = 2
+const K_PAIR: byte        = 3               // keys for lexplex's own calls,
+const K_PAIR_ASK: byte    = 4
+const LEXPLEX_RUN: int    = 1               // which belong to this run of lexplex (plan.Link)
+const PAIR_ASK_WAIT: int  = 100             // ms the other node has to dial before we ask
+// A node that closes on a pair session has an older lexplex, and logs it: seldom tried
+// again. Once upgraded it starts anew, and dials or asks at once.
+const OLD_PEER_WAIT: int  = 30000
+const LEVEL: byte         = 1               // what this lexplex takes: sealed calls
+const LEVEL_MS: int       = 500             // the longest to wait for the other to say
+const CTL_SETTLE_MS: int  = 1000            // before the leader writes it, so that the others have keys too
+const NO_PAIR_KEYS: str   = "it takes no pair keys (an older lexplex?)"
 const SESSION_MS: int     = 3000                // the longest a session may take
 const TELL_MS: int        = 1000                // the longest the process may take to answer
 const MAX_SESSIONS: int   = 8                   // accepted at a time,
@@ -58,27 +76,50 @@ pub type State = record {
     since: []int            // the leader: since when a member has had no entry in Raft
     serving: []int          // sessions accepted, by node id
     pub exchanges: int      // that came through, either way
+    pub pairKeys: keys.Mesh // the keys for lexplex's calls, by rec.peerSlot(node id)
+    pair: []plan.Link       // by node id, as links
+    pairDialing: bool       // one such session of ours at a time
+    pub pairExchanges: int
+    pub pairFailures: int
+    pub ctl: []int          // nodes that Raft says to send sealed calls only
+    ctlHave: []int          // and those with any entry at all
+    takes: []int            // by node id: since when it has said that it takes them, 0: not
+    pub saidNoKey: []bool   // by node id: that there is none, since the last call that had one
+    pub callsSealed: int    // calls sent sealed and answered
+    pub callsNoKey: int     // not sent for want of a key
+    pub servedSealed: int   // requests taken sealed
+    pub servedClear: int    // requests of other nodes that came in clear
+    pub dropped: int        // sealed requests that were not whole, genuine and new
 }
 
 pub fn newState(myId: int, myIp: &str, rekeyMs: int): State {
     var links: []plan.Link = []
+    var pair: []plan.Link = []
     var since: []int = []
     var serving: []int = []
+    var takes: []int = []
+    var said: []bool = []
     for _ in 0..NODES {
+        append(mut &takes, 0)
+        append(mut &said, false)
         append(mut &links, plan.newLink())
+        append(mut &pair, plan.newLink())
         append(mut &since, 0)
         append(mut &serving, 0)
     }
     return State{
         myId: myId, myIp: myIp.clone(), rekeyMs: rekeyMs, gen: 0, started: 0, listed: -1, refused: false, current: false, members: [], on: [], off: [],
         lines: [], wake: [],
-        waits: [], links: links, since: since, serving: serving, exchanges: 0
+        waits: [], links: links, since: since, serving: serving, exchanges: 0,
+        pairKeys: keys.newMesh(0), pair: pair, pairDialing: false, pairExchanges: 0, pairFailures: 0,
+        ctl: [], ctlHave: [], takes: takes, saidNoKey: said, callsSealed: 0, callsNoKey: 0, servedSealed: 0,
+        servedClear: 0, dropped: 0
     }
 }
 
 fn nowMs(): int { return time.monotonicNs() / 1000000 }
 
-fn log(st: &task.Shared[State], what: &str) {
+pub fn log(st: &task.Shared[State], what: &str) {
     var id = 0
     st.with(fn(s: mut &State) { id = s.myId })
     eprintln("[lexplex node " + id.toStr() + "] mesh: " + what)
@@ -345,15 +386,57 @@ fn (c: mut &Chan) takeKey(): Result[Key, str] {
     return Ok(Key{id: id, key: k})
 }
 
+// After a pair exchange each side says what it takes. A lexplex from before closes
+// instead, which is no failure: it said nothing, 0.
+fn (c: mut &Chan) level(dialer: bool): int {
+    let mine = [LEVEL]
+    if dialer && c.put(&mine).isErr() { return 0 }
+    let inDir = byte(3) - c.outDir
+    var theirs = 0
+    match raft.readEncryptedFrameIdle(&c.r, mut &c.recv, inDir, LEVEL_MS) {
+        Ok(got) {
+            match got {
+                Some(m) { if len(m) == 1 { theirs = int(m[0]) } }
+                None {}
+            }
+        }
+        Err(_) {}
+    }
+    if !dialer && theirs > 0 && c.put(&mine).isErr() { return 0 }
+    return theirs
+}
+
+fn noteLevel(st: &task.Shared[State], peer: int, level: int) {
+    st.with(fn(s: mut &State) {
+        if level < 1 { s.takes[peer] = 0 } else if s.takes[peer] == 0 { s.takes[peer] = nowMs() }
+    })
+}
+
 // What one session is about, on this side.
 type Ctx = value record {
     peer: int           // node id
     ip: int             // the peer's, as the sealing process takes it
     gen: int            // the run of our process that the keys are for
     seq: int
+    pair: bool          // keys for lexplex's calls, not for the sealing process
+}
+
+// A pair key goes into this process's own store, unless a newer session has begun.
+fn keep(st: &task.Shared[State], x: Ctx, verb: &str, k: &Key): Result[Unit, str] {
+    var done = false
+    st.with(fn(s: mut &State) {
+        if !s.pair[x.peer].current(x.seq) { return }
+        let slot = rec.peerSlot(x.peer)
+        done = if verb == "recv" { s.pairKeys.addRecvKey(slot, k.id, &k.key).isOk() }
+               else if verb == "send" { s.pairKeys.setSendKey(slot, k.id, &k.key).isOk() }
+               else { s.pairKeys.recvKeyInUse(slot, k.id) }
+    })
+    if !done { return Err("a key for lexplex's calls was not kept") }
+    return Ok(Unit{})
 }
 
 fn give(st: &task.Shared[State], x: Ctx, verb: &str, k: &Key): Result[Unit, str] {
+    if x.pair { return keep(st, x, verb, k) }
     let key = verb + " " + x.ip.toStr() + " " + k.id.toStr()
     let line = key + " " + conf.toHex(&k.key)
     if !tell(st, x.gen, x.peer, x.seq, line, key) { return Err("the sealing process did not take a key") }
@@ -361,6 +444,7 @@ fn give(st: &task.Shared[State], x: Ctx, verb: &str, k: &Key): Result[Unit, str]
 }
 
 fn confirm(st: &task.Shared[State], x: Ctx, k: &Key): Result[Unit, str] {
+    if x.pair { return keep(st, x, "live", k) }
     let key = "live " + x.ip.toStr() + " " + k.id.toStr()
     if !tell(st, x.gen, x.peer, x.seq, key.clone(), key) { return Err("the sealing process lost a key") }
     return Ok(Unit{})
@@ -399,7 +483,7 @@ fn cloneAuth(auth: &task.Shared[raft.AuthConfig]): raft.AuthConfig {
     return pop(mut &out)
 }
 
-fn myIdOf(st: &task.Shared[State]): int {
+pub fn myIdOf(st: &task.Shared[State]): int {
     var id = 0
     st.with(fn(s: mut &State) { id = s.myId })
     return id
@@ -414,12 +498,24 @@ fn dialSession(st: &task.Shared[State], auth: &task.Shared[raft.AuthConfig], x: 
     let sess = try raft.authClientAs(PROTO, &cfg, x.peer, &r, &w)
     let raft.PeerSession{peerId: _, send: send, recv: recv} = move(sess)
     var c = Chan{r: r, w: w, send: send, recv: recv, outDir: byte(1)}
-    let what = if kind == plan.ASK { K_ASK } else { K_EXCHANGE }
+    let what = if x.pair { if kind == plan.ASK { K_PAIR_ASK } else { K_PAIR } }
+               else if kind == plan.ASK { K_ASK } else { K_EXCHANGE }
     try c.hello(cfg.nodeId, what)
-    let back = try c.peerHello(x.peer)
+    let answered = c.peerHello(x.peer)
+    if answered.isErr() && x.pair { return Err(NO_PAIR_KEYS) }
+    let back = try answered
     if back != what { return Err("unexpected kind") }
     if kind == plan.ASK { return Ok(Unit{}) }
-    return offer(st, x, mut &c)
+    try offer(st, x, mut &c)
+    if x.pair { noteLevel(st, x.peer, c.level(true)) }
+    return Ok(Unit{})
+}
+
+// A node with an older lexplex has no pair keys, and every try at it fails: said once.
+fn saidAlready(st: &task.Shared[State], x: Ctx): bool {
+    var said = false
+    st.with(fn(s: mut &State) { said = x.pair && s.pair[x.peer].failing() })
+    return said
 }
 
 type Dial = record {
@@ -433,12 +529,20 @@ fn dialTask(arg: Dial): int {
     let Dial{st: st, auth: auth, x: x, kind: kind} = move(arg)
     let res = task.within(SESSION_MS, fn(): Result[Unit, str] { return dialSession(&st, &auth, x, kind) })
     let ok = res.isOk()
+    var older = false
     if !ok {
         let e = res.unwrapErr()
-        if len(e) > 0 { log(&st, &("session with node " + x.peer.toStr() + ": " + e)) }
+        older = e == NO_PAIR_KEYS
+        if len(e) > 0 && !saidAlready(&st, x) { log(&st, &("session with node " + x.peer.toStr() + ": " + e)) }
     }
     st.with(fn(s: mut &State) {
-        if kind == plan.ASK {
+        if x.pair {
+            s.pairDialing = false
+            if !ok { s.pairFailures += 1 }
+            if kind == plan.ASK { s.pair[x.peer].askEnded(x.seq, nowMs()) }
+            else { pairEnded(s, x, ok) }
+            if older && s.pair[x.peer].current(x.seq) { s.pair[x.peer].notBefore(nowMs() + OLD_PEER_WAIT) }
+        } else if kind == plan.ASK {
             s.links[x.peer].askEnded(x.seq, nowMs())
         } else {
             s.links[x.peer].end(x.seq, ok, x.gen, s.gen, nowMs())
@@ -446,6 +550,11 @@ fn dialTask(arg: Dial): int {
         }
     })
     return 0
+}
+
+fn pairEnded(s: mut &State, x: Ctx, ok: bool) {
+    s.pair[x.peer].end(x.seq, ok, LEXPLEX_RUN, LEXPLEX_RUN, nowMs())
+    if ok { s.pairExchanges += 1 }
 }
 
 // A session that another node opened. `peer` is the node that has the address it came from.
@@ -459,13 +568,30 @@ fn serveSession(st: &task.Shared[State], auth: &task.Shared[raft.AuthConfig], pe
     let kind = try c.peerHello(peer)
     var myIp = 0
     st.with(fn(s: mut &State) { myIp = ipNum(&s.myIp) })
-    if kind == K_ASK {
+    if kind == K_ASK || kind == K_PAIR_ASK {
         if !plan.dials(myIp, peerIp) { return Err("asked by the node that dials") }
-        st.with(fn(s: mut &State) { s.links[peer].wantKeys() })
+        st.with(fn(s: mut &State) {
+            if kind == K_ASK { s.links[peer].wantKeys() } else { s.pair[peer].wantKeys() }
+        })
         return c.hello(cfg.nodeId, kind)
     }
-    if kind != K_EXCHANGE || !plan.dials(peerIp, myIp) { return Err("an exchange from the node that does not dial") }
-    var x = Ctx{peer: peer, ip: peerIp, gen: 0, seq: 0}
+    if (kind != K_EXCHANGE && kind != K_PAIR) || !plan.dials(peerIp, myIp) {
+        return Err("an exchange from the node that does not dial")
+    }
+    if kind == K_PAIR {
+        var p = Ctx{peer: peer, ip: peerIp, gen: LEXPLEX_RUN, seq: 0, pair: true}
+        st.with(fn(s: mut &State) { p.seq = s.pair[peer].begin() })
+        var made = c.hello(cfg.nodeId, kind)
+        if made.isOk() { made = answerOffer(st, p, mut &c) }
+        let came = made.isOk()
+        if came { noteLevel(st, peer, c.level(false)) }
+        st.with(fn(s: mut &State) {
+            if !came { s.pairFailures += 1 }
+            pairEnded(s, p, came)
+        })
+        return made
+    }
+    var x = Ctx{peer: peer, ip: peerIp, gen: 0, seq: 0, pair: false}
     st.with(fn(s: mut &State) {
         x.gen = s.gen
         if s.gen != 0 { x.seq = s.links[peer].begin() }
@@ -539,6 +665,24 @@ pub fn listenTask(arg: RunArg): int {
     return 0
 }
 
+// At most one pair session of ours, and none while one for the sealing process is under
+// way: each handshake takes memory, and those come first.
+fn duePair(s: mut &State, now: int, myIp: int, todo: mut &[]Ctx, kinds: mut &[]int) {
+    if s.pairDialing { return }
+    for l in &s.links { if l.inFlight() { return } }
+    for n in &s.serving { if n > 0 { return } }
+    for m in &s.members {
+        if m.id == s.myId { continue }
+        let kind = s.pair[m.id].due(plan.dials(myIp, m.ip), LEXPLEX_RUN, now, s.rekeyMs)
+        if kind == plan.NONE { continue }
+        let seq = s.pair[m.id].begin()
+        s.pairDialing = true
+        append(todo, Ctx{peer: m.id, ip: m.ip, gen: LEXPLEX_RUN, seq: seq, pair: true})
+        append(kinds, kind)
+        return
+    }
+}
+
 // Starts the sessions that are due.
 pub fn planTask(arg: RunArg): int {
     let RunArg{st: st, auth: auth, stopFlag: stopFlag} = move(arg)
@@ -555,10 +699,14 @@ pub fn planTask(arg: RunArg): int {
                     let kind = s.links[m.id].due(plan.dials(myIp, m.ip), s.gen, now, s.rekeyMs)
                     if kind != plan.NONE {
                         let seq = s.links[m.id].begin()
-                        append(mut &todo, Ctx{peer: m.id, ip: m.ip, gen: s.gen, seq: seq})
+                        append(mut &todo, Ctx{peer: m.id, ip: m.ip, gen: s.gen, seq: seq, pair: false})
                         append(mut &kinds, kind)
                     }
                 }
+                duePair(s, now, myIp, mut &todo, mut &kinds)
+                s.pairKeys.expire(now)
+                let worn = s.pairKeys.takeWorn()
+                if worn > 0 { s.pair[worn - 1].wantKeys() }
             })
             for i in 0..len(todo) {
                 tasks.spawn(dialTask, Dial{st: st.share(), auth: auth.share(), x: todo[i], kind: kinds[i]})
@@ -583,15 +731,51 @@ pub fn stateOf(st: &task.Shared[State], id: int): str {
     return r
 }
 
+fn sealedPeers(s: &State): int {
+    var n = 0
+    for m in &s.members { if m.id != s.myId && has(&s.ctl, m.id) { n += 1 } }
+    return n
+}
+
 // For /status: the run of the sealing process (0: none), the key exchanges that have come
 // through, and the nodes that the kernel seals with.
 pub fn statusJson(st: &task.Shared[State]): str {
     var j = ""
     st.with(fn(s: mut &State) {
         j = "\"meshGen\":" + s.gen.toStr() + ",\"meshExchanges\":" + s.exchanges.toStr() +
-            ",\"meshSealedWith\":" + (if s.listed < 0 { 0 } else { s.listed }).toStr()
+            ",\"meshSealedWith\":" + (if s.listed < 0 { 0 } else { s.listed }).toStr() +
+            ",\"pairKeyPeers\":" + s.pairKeys.keyedPeers().toStr() + ",\"pairKeyExchanges\":" + s.pairExchanges.toStr() +
+            ",\"sealedCallPeers\":" + sealedPeers(s).toStr()
     })
     return j
+}
+
+pub fn metrics(st: &task.Shared[State]): str {
+    var m = ""
+    st.with(fn(s: mut &State) {
+        m = "# HELP lexplex_pair_key_peers Nodes that lexplex has keys for its calls with, both ways\n" +
+            "# TYPE lexplex_pair_key_peers gauge\n" +
+            "lexplex_pair_key_peers " + s.pairKeys.keyedPeers().toStr() + "\n" +
+            "# TYPE lexplex_pair_key_exchanges_total counter\n" +
+            "lexplex_pair_key_exchanges_total " + s.pairExchanges.toStr() + "\n" +
+            "# TYPE lexplex_pair_key_failures_total counter\n" +
+            "lexplex_pair_key_failures_total " + s.pairFailures.toStr() + "\n" +
+            "# HELP lexplex_sealed_call_peers Nodes that lexplex's calls go to sealed only\n" +
+            "# TYPE lexplex_sealed_call_peers gauge\n" +
+            "lexplex_sealed_call_peers " + sealedPeers(s).toStr() + "\n" +
+            "# TYPE lexplex_sealed_calls_total counter\n" +
+            "lexplex_sealed_calls_total " + s.callsSealed.toStr() + "\n" +
+            "# TYPE lexplex_sealed_calls_no_key_total counter\n" +
+            "lexplex_sealed_calls_no_key_total " + s.callsNoKey.toStr() + "\n" +
+            "# TYPE lexplex_sealed_requests_total counter\n" +
+            "lexplex_sealed_requests_total " + s.servedSealed.toStr() + "\n" +
+            "# TYPE lexplex_sealed_requests_dropped_total counter\n" +
+            "lexplex_sealed_requests_dropped_total " + s.dropped.toStr() + "\n" +
+            "# HELP lexplex_clear_peer_requests_total Requests of other nodes that came in clear\n" +
+            "# TYPE lexplex_clear_peer_requests_total counter\n" +
+            "lexplex_clear_peer_requests_total " + s.servedClear.toStr() + "\n"
+    })
+    return m
 }
 
 // ---- Raft's side: the list for the kernel, and what the leader writes
@@ -664,16 +848,56 @@ pub fn waitMayServe(st: &task.Shared[State], ms: int): bool {
     return true
 }
 
+// A removed member's keys go at once. A new one that dials us gets a moment to do it
+// before we ask.
+fn followPairs(s: mut &State, had: &[]int) {
+    var now: []int = []
+    for m in &s.members { append(mut &now, m.id) }
+    for id in had {
+        if !has(&now, id) {
+            s.pairKeys.removePeer(rec.peerSlot(id))
+            s.pair[id].forget()
+            s.takes[id] = 0
+        }
+    }
+    let myIp = ipNum(&s.myIp)
+    for m in &s.members {
+        if !has(had, m.id) && !plan.dials(myIp, m.ip) { s.pair[m.id].notBefore(nowMs() + PAIR_ASK_WAIT) }
+    }
+}
+
 pub fn follow(st: &task.Shared[State], members: &[]plan.Member, on: &[]int, off: &[]int) {
     st.with(fn(s: mut &State) {
+        var had: []int = []
+        for m in &s.members { append(mut &had, m.id) }
         s.members = []
         for m in members { if m.id >= 0 && m.id < NODES { append(mut &s.members, m) } }
+        followPairs(s, &had)
         s.on = []
         for id in on { append(mut &s.on, id) }
         s.off = []
         for id in off { append(mut &s.off, id) }
     })
     apply(st)
+}
+
+// The nodes under Raft's ctl/: those that say sealed, and all that say anything.
+pub fn followCtl(st: &task.Shared[State], sealed: &[]int, have: &[]int) {
+    st.with(fn(s: mut &State) {
+        s.ctl = []
+        for id in sealed { append(mut &s.ctl, id) }
+        s.ctlHave = []
+        for id in have { append(mut &s.ctlHave, id) }
+    })
+}
+
+// The node at this address, if it is another member that is sent sealed calls only.
+pub fn sealedPeer(st: &task.Shared[State], ip: int): Option[int] {
+    var id = -1
+    st.with(fn(s: mut &State) {
+        for m in &s.members { if m.ip == ip && m.id != s.myId && has(&s.ctl, m.id) { id = m.id } }
+    })
+    return if id < 0 { None } else { Some(id) }
 }
 
 fn has(xs: &[]int, x: int): bool {
@@ -702,6 +926,14 @@ pub fn leaderChanges(st: &task.Shared[State], srcNow: &str): []plan.Change {
             if ok { append(mut &proven, m.id) }
         }
         out = plan.leaderChanges(&s.members, &s.on, &s.off, &proven, srcNow)
+        var ready: []int = []
+        for m in &s.members {
+            if m.id == s.myId && s.takes[m.id] == 0 { s.takes[m.id] = now }
+            if s.takes[m.id] > 0 && now - s.takes[m.id] >= CTL_SETTLE_MS { append(mut &ready, m.id) }
+        }
+        for c in &plan.ctlChanges(&s.members, &s.ctlHave, &ready) {
+            append(mut &out, plan.Change{key: c.key.clone(), val: c.val.clone(), del: c.del})
+        }
     })
     return out
 }

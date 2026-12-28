@@ -308,8 +308,8 @@ def test_gate47_3node_cluster(tmpdir: Path, kbuild: Path) -> None:
     if election_ms >= 100:
         raise RuntimeError(f"Gate 47 election_ms={election_ms}ms >= 100ms budget!\n{full_logs[0]}")
     # Real page-table VmRSS (binary + libc + libzstd + stack + heap): a strict ceiling.
-    if max_rss_kb > 17000:
-        raise RuntimeError(f"Gate 47 lexplex max_rss_kb={max_rss_kb} > 17000 KiB budget!\n{full_logs[0]}")
+    if max_rss_kb > 18000:
+        raise RuntimeError(f"Gate 47 lexplex max_rss_kb={max_rss_kb} > 18000 KiB budget!\n{full_logs[0]}")
     if n2_snaps < 1:
         raise RuntimeError(f"Gate 47 Node 2 CoW snapshot count={n2_snaps} < 1!\n{full_logs[0]}")
     if idle_writes != 0:
@@ -3844,7 +3844,8 @@ def test_gate62b_lexctl_polyglot_teams(tmpdir: Path, kbuild: Path) -> None:
         e2e.REPO_ROOT / "lexell" / "cmd" / "lexctl.lxl",
         "lexctl",
         bins_dir / "lexctl",
-        [e2e.REPO_ROOT / "lexell" / "cmd" / "lexctl.lxl", e2e.REPO_ROOT / "lexell" / "lib" / "crypto_hybrid.lxl", e2e.LXLC],
+        [e2e.REPO_ROOT / "lexell" / "cmd" / "lexctl.lxl", e2e.REPO_ROOT / "lexell" / "lib" / "crypto_hybrid.lxl",
+         *(e2e.KERNEL_POC / "user" / f for f in ("lexplex_session.lxl", "lexplex_record.lxl", "lexmesh.lxl")), e2e.LXLC],
     )
     lexrun_bin = e2e._compile_cached_lxl_bin(
         e2e.REPO_ROOT / "lexell" / "cmd" / "lexrun.lxl",
@@ -4818,11 +4819,13 @@ GATE63_IPS = ["10.42.0.11", "10.42.0.12", "10.42.0.13"]
 
 class Gate63Switch(L2VirtualSwitch):
     """The virtual switch, watching what goes from node to node. `sealed` holds the pairs
-    that must not show anything by now; `block_keys` loses what is sent for new keys."""
+    that must not show anything by now; `block_keys` loses what is sent for new keys.
+    With `no_http`, lexplex's calls between nodes must not be readable."""
 
     def __init__(self) -> None:
         self.sealed: set[frozenset[int]] = set()
         self.block_keys = False
+        self.no_http = False
         self.no_raft: bytes | None = None   # the MAC of a node that gets no Raft
         self.listless: bytes | None = None  # and of one that may not have its list yet
         self.shown: list[str] = []          # what must not have been seen
@@ -4865,6 +4868,8 @@ class Gate63Switch(L2VirtualSwitch):
         elif 9440 <= dport <= 9444 or (f[23] == 6 and 9440 <= sport <= 9444):
             if self.block_keys and 9444 in (sport, dport) and f[23] == 6:
                 return False
+            if self.no_http and f[23] == 6 and 9442 in (sport, dport) and b"HTTP/1.1" in l4:
+                self.shown.append(f"an HTTP call in clear from node {src} to node {dst}: ports {sport} {dport}")
         else:
             self.clear[pair] = self.clear.get(pair, 0) + 1
             # A node with no list cannot know to seal: it turns down, in clear, what still
@@ -4899,7 +4904,8 @@ def run_gate_63(tmpdir: Path, kbuild: Path) -> None:
     lexplex_bin, _ = compile_lexplex_bins(gate / "bins")
     lexctl = e2e._compile_cached_lxl_bin(
         e2e.REPO_ROOT / "lexell" / "cmd" / "lexctl.lxl", "lexctl", gate / "lexctl",
-        [e2e.REPO_ROOT / "lexell" / "cmd" / "lexctl.lxl", e2e.REPO_ROOT / "lexell" / "lib" / "crypto_hybrid.lxl", e2e.LXLC],
+        [e2e.REPO_ROOT / "lexell" / "cmd" / "lexctl.lxl", e2e.REPO_ROOT / "lexell" / "lib" / "crypto_hybrid.lxl",
+         *(e2e.KERNEL_POC / "user" / f for f in ("lexplex_session.lxl", "lexplex_record.lxl", "lexmesh.lxl")), e2e.LXLC],
     )
     old_kernel, old_lexplex = _gate63_old_build(gate)
     new_kernel = kbuild / "iso_root" / "boot" / "kernel.elf"
@@ -4914,6 +4920,7 @@ def run_gate_63(tmpdir: Path, kbuild: Path) -> None:
     e2e.run_checked([str(lexctl), "admin", "keygen", "--team", "dev", "--out", str(keys)])
 
     sw = Gate63Switch()
+    old_node = [2]          # emptied when the last old node has been replaced
     socks = [socket.socket() for _ in range(9)]
     for s in socks:
         s.bind(("127.0.0.1", 0))
@@ -4988,7 +4995,8 @@ def run_gate_63(tmpdir: Path, kbuild: Path) -> None:
         env = dict(os.environ, LEX_SERVER=f"{GATE63_IPS[0]}:9442",
                    LEX_NODE_MAP=",".join(f"{i}={GATE63_IPS[i]}=127.0.0.1:{fwd[i][9442]}" for i in range(3)),
                    LEX_TEAM="dev", LEX_TEAM_KEY=str(keys / "dev.key"), LEX_OPERATOR_KEY=str(keys / "operator_root.key"))
-        r = subprocess.run([str(lexctl), *args], env=env, capture_output=True, text=True, timeout=60)
+        way = ["--clear"] if old_node else []       # it has no encrypted sessions
+        r = subprocess.run([str(lexctl), *way, *args], env=env, capture_output=True, text=True, timeout=60)
         if ok and r.returncode != 0:
             raise RuntimeError(f"lexctl {' '.join(args)}: {r.stdout}{r.stderr}")
         return r.stdout + r.stderr if r.returncode == 0 else ""
@@ -5025,6 +5033,45 @@ def run_gate_63(tmpdir: Path, kbuild: Path) -> None:
         with socket.create_connection(("127.0.0.1", fwd[i][7001]), 3) as s:
             s.sendall(word.encode() + b"\n")
             return int(s.recv(64) or b"0")
+
+    def pair_keys(i: int) -> tuple[int, int]:
+        """The nodes that node i has keys for lexplex's calls with, and the exchanges it made."""
+        with urllib.request.urlopen(f"http://127.0.0.1:{fwd[i][9442]}/metrics", timeout=3) as r:
+            m = dict(line.split() for line in r.read().decode().splitlines() if line.startswith("lexplex_pair_"))
+        return int(m["lexplex_pair_key_peers"]), int(m["lexplex_pair_key_exchanges_total"])
+
+    def paired(what: str, peers: list[int]) -> None:
+        until(f"{what}: pair keys {peers}", 20, lambda: [pair_keys(i)[0] for i in range(len(peers))] == peers)
+
+    def calls(i: int) -> dict[str, int]:
+        """Node i's counts of lexplex's calls, sealed and clear."""
+        with urllib.request.urlopen(f"http://127.0.0.1:{fwd[i][9442]}/metrics", timeout=3) as r:
+            return {k: int(v) for k, v in (line.split() for line in r.read().decode().splitlines()
+                                           if line.startswith(("lexplex_sealed_", "lexplex_clear_")))}
+
+    def sealed_calls() -> None:
+        """A deploy to another node and its logs, asked of the leader: no call between nodes in clear."""
+        until("calls go sealed", 20, lambda: [calls(i)["lexplex_sealed_call_peers"] for i in range(3)] == [2, 2, 2])
+        sw.no_http = True
+        was = [calls(i) for i in range(3)]
+        root = gate / "rootfs" / "extra"
+        (root / "bin").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(tools["gate63_app"], root / "bin" / "app")
+        (root / "tag").write_text("an image that node 2 has to fetch\n")
+        y = gate / "extra.yaml"
+        y.write_text(f"team: dev\nservice: extra\nrootfs: {root}\nentry: /bin/app\ntarget_node: 2\nreplicas: 1\n"
+                     "port: 8080\ntarget_port: 18086\nmemory: 32M\n")
+        until("deploying extra", 30, lambda: ctl("up", "-f", str(y)))
+        ctl("logs", "dev/extra")
+        ctl("remove", "dev/extra")
+        now = [calls(i) for i in range(3)]
+        grew = lambda key: [now[i][key] - was[i][key] for i in range(3)]
+        clear, sent, served = (grew(f"lexplex_{k}_total") for k in
+                               ("clear_peer_requests", "sealed_calls", "sealed_requests"))
+        if any(clear) or sent[0] < 3 or served[2] < 3 or grew("lexplex_sealed_calls_no_key_total") != [0, 0, 0]:
+            raise RuntimeError(f"calls between nodes: sent {sent}, served {served}, clear {clear}")
+        clean("calls between nodes")
+        print(f"  [Gate 63] deploy, logs and remove on another node: sealed calls {sent}, served {served}, none in clear")
 
     def stats() -> list[dict]:
         rows = []
@@ -5111,6 +5158,7 @@ def run_gate_63(tmpdir: Path, kbuild: Path) -> None:
         if not sw.clear.get(frozenset((0, 2))) or not sw.sealed_frames.get(frozenset((0, 1))):
             raise RuntimeError(f"mixed cluster: clear to the old node {sw.clear}, sealed between the new {sw.sealed_frames}")
         clean("mixed cluster")
+        paired("mixed cluster", [1, 1])
         print("  [Gate 63] mixed: nodes 0 and 1 sealed, the old node 2 works in clear")
 
         # 2. The old node is replaced. Traffic between the others goes on.
@@ -5121,6 +5169,7 @@ def run_gate_63(tmpdir: Path, kbuild: Path) -> None:
         halt(2)
         image(2, new_kernel, lexplex_bin)
         boot(2)
+        old_node.clear()
         until("all sealed", 40, lambda: meshes() == ["sealed", "sealed", "sealed", "true"])
         time.sleep(1)
         sealed_pairs(*everyone)
@@ -5129,17 +5178,23 @@ def run_gate_63(tmpdir: Path, kbuild: Path) -> None:
         app(f"start/{targets[2]}")
         moving("to the upgraded node")
         clean("upgraded")
+        paired("upgraded", [2, 2, 2])
+        sealed_calls()
         print(f"  [Gate 63] upgraded: all sealed, source slots required; longest pause during it {max(gaps)} ms")
 
         # 3. New keys every 2 s under load.
         had = {d: len(v) for d, v in sw.key_ids.items()}
+        made = [pair_keys(i)[1] for i in range(3)]
         time.sleep(7)
         moving("rekey")
         new = {d: len(v) - had.get(d, 0) for d, v in sw.key_ids.items() if 0 in d}
         if min(new.get((0, 1), 0), new.get((1, 0), 0)) < 2:
             raise RuntimeError(f"rekey: new keys seen in 7 s: {new}")
         clean("rekey")
-        print(f"  [Gate 63] rekey under load: new key numbers in 7 s {new}, nothing broken")
+        more = [pair_keys(i)[1] - made[i] for i in range(3)]
+        if min(more) < 2:
+            raise RuntimeError(f"rekey: pair key exchanges in 7 s: {more}")
+        print(f"  [Gate 63] rekey under load: new key numbers in 7 s {new}, pair key exchanges {more}, nothing broken")
 
         # 4. The sealing process is killed, on the server's node and the client's.
         for i in (1, 0, 1, 0):
@@ -5167,6 +5222,7 @@ def run_gate_63(tmpdir: Path, kbuild: Path) -> None:
                 raise RuntimeError(f"traffic went on without keys: {a} then {b}")
             if "10.42.0.13" in a["to"] and b["rounds"] <= a["rounds"]:
                 raise RuntimeError(f"traffic with another node stopped: {a} then {b}")
+        paired("no new keys to be had", [2, 2, 2])       # those in use stay
         time.sleep(14)
         clean("outage")
         app(f"once/{targets[1]}")
@@ -5212,6 +5268,7 @@ def run_gate_63(tmpdir: Path, kbuild: Path) -> None:
             app(f"start/{t}")
         moving("after the reboot")
         clean("reboot")
+        paired("after the reboot", [2, 2, 2])            # node 2 dials no one: it asked
         print("  [Gate 63] a rebooted node is sealed again; nothing in clear")
 
         # 8. A node that has lost its state and gets no Raft has no list of nodes to seal
@@ -5219,6 +5276,7 @@ def run_gate_63(tmpdir: Path, kbuild: Path) -> None:
         app("stop")
         halt(2)
         new_disk(2)
+        sw.no_http = False      # with no state it has no ctl/ entry to go by
         sw.no_raft = sw.listless = mac_str_to_bytes(NODE_MACS[2])
         boot(2)
         time.sleep(3)

@@ -4,7 +4,7 @@
 
 Even if applications deploy in milliseconds, operating-system kernel CVEs still force traditional Linux + Kubernetes fleets into rolling node drains, reboots, cold page caches, and multi-hour maintenance windows — plus a tangle of DaemonSet agents just to scrape metrics and ship audit logs.
 
-Paired with [LexKernel's top-of-loop live hot-swap](../lexkernel/live-hotswap.md), LexPlex turns fleet-wide OS patching into a **post-quantum cryptographically signed (`Ed25519 + ML-DSA-87` / CNSA 2.0 `ML-DSA-87` over `SHA-384`), zero-reboot canary rollout with automatic millisecond rollback**, and ships native Prometheus and RFC 5424 Syslog telemetry out of the single `652 KB` `lexplex` binary.
+Paired with [LexKernel's top-of-loop live hot-swap](../lexkernel/live-hotswap.md), LexPlex turns fleet-wide OS patching into a **post-quantum cryptographically signed (`Ed25519 + ML-DSA-87` / CNSA 2.0 `ML-DSA-87` over `SHA-384`), zero-reboot canary rollout with automatic millisecond rollback**, and ships native Prometheus, RFC 5424 Syslog, and [LexWatch](../../../LEXWATCH.md) telemetry out of the single `2.4 MB` `lexplex` binary (`16.5 MiB` live KVM RSS).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../charts/lexkernel-plex-canary-dark.svg">
@@ -19,7 +19,7 @@ Paired with [LexKernel's top-of-loop live hot-swap](../lexkernel/live-hotswap.md
 Every fleet kernel upgrade (`POST /kernel/rollout` / `lexplex ctl rollout`) executes a strict 4-stage safety protocol:
 
 1. **RAM-only root keys & mandatory Hybrid PQC (`HYBRID_DSA87`) verification:** Operator public/private keys live strictly in volatile `tmpfs` (`/run/secrets`, `0` secret bytes ever written to `ext4`). Every candidate `kernel_v2.elf` carries a `HYBRID_DSA87` (`Ed25519 + ML-DSA-87`, or `CNSA2_MLDSA87` under `cnsa2-strict`) signature over `SHA-384(kernel_v2.elf)` (`ctx = "lexplex.kernel.v1"`). Tampering with either signature half or sending legacy `0x01` Ed25519 is rejected immediately with `403 Forbidden`, increments `lexplex_auth_failures_total`, and emits a Syslog `AUTH_REJECT` alert.
-2. **Stage 1 — Canary live hot-swap (`~1.7 ms`, `0` dropped sockets):** `lexplex` records Canary Node 1's baseline `/proc/ffdc` fault sequence counter (`writeSeq`), validates `HotSwapHeader` (`CORE_SCHEMA_V2` ABI compatibility), and triggers `SYS_LEXELL_KEXEC_CORE`. All cores on Node 1 roll onto `kernel_v2.elf` at an empty stack boundary in **`~1.7 ms`** while active TCP sockets, open files, and container PIDs remain untouched.
+2. **Stage 1 — Canary live hot-swap (`~1.7 ms`, `0` dropped sockets):** `lexplex` records Canary Node 1's baseline `/proc/ffdc` fault sequence counter (`writeSeq`), validates `HotSwapHeader` (`CORE_SCHEMA_V3` ABI compatibility), and triggers `SYS_LEXELL_KEXEC_CORE`. All cores on Node 1 roll onto `kernel_v2.elf` at an empty stack boundary in **`~1.7 ms`** while active TCP sockets, open files, and container PIDs remain untouched.
 3. **Stage 2 — Live `FFDC` soak gate (`~1.6 ms` auto-rollback on fault):** During the canary observation window under real traffic, `lexplex` watches `/proc/ffdc`. If the new kernel trips **even one** isolated Functional Recovery (`FRR`) task trap (`ffdc.writeSeq > baseline`), Canary Node 1 **automatically hot-swaps back to the known-good previous kernel in `~1.6 ms`**, emits a critical Syslog rollback alert, and aborts the cluster rollout — leaving Nodes 0 and 2 completely untouched.
 4. **Stage 3 — Sequential fleet completion:** Only after Canary Node 1 passes with `0` FFDC faults does the leader roll `kernel_v2.elf` across the remaining cluster servers one at a time.
 
@@ -90,7 +90,7 @@ on it.
 
 ## 4. Trade-Offs & Boundaries
 
-- **ABI-compatible live swaps vs. cross-schema upgrades:** Millisecond `kexec_core` live hot-swaps require matching `CoreLocal` `schemaVersion` (`CORE_SCHEMA_V2`), covering security patches, syscall fixes, and driver/protocol updates. Rare changes that alter the binary layout of `CoreLocal` bump `schemaVersion` and use a fast rolling node drain instead of risking memory misinterpretation.
+- **ABI-compatible live swaps vs. cross-schema upgrades:** Millisecond `kexec_core` live hot-swaps require matching `CoreLocal` `schemaVersion` (`CORE_SCHEMA_V3`), covering security patches, syscall fixes, and driver/protocol updates. Rare changes that alter the binary layout of `CoreLocal` bump `schemaVersion` and use a fast rolling node drain instead of risking memory misinterpretation.
 
 ---
 

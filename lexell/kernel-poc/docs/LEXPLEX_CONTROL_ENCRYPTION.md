@@ -1,7 +1,8 @@
 # LexPlex: encrypting control traffic
 
-Steps 1 and 2 of section 9 are built (2's `user/lexplex_record.lxl` is used by nothing yet);
-the rest is design. Section 1 is the state read from the code
+Steps 1 to 5 of section 9 are built (3: client sessions, `user/lexplex_session.lxl`; 4: the
+pair keys, in `user/lexplex_mesh.lxl`; 5: calls between nodes sealed with them,
+`user/lexplex_peer.lxl`); the rest is design. Section 1 is the state read from the code
 on 2026-12-28, before step 1 (branch `feat/lexnet`, 8a433949). "Sealed" means LexMesh ([LEXNET_MESH.md](LEXNET_MESH.md)); it protects data
 between nodes, when `mesh/<node>` is `1` at both ends.
 
@@ -85,6 +86,17 @@ memory. New key every hour or after 2^40 messages; the old receive key goes 30 s
 sender has left it. A restarted `lexplex` has no keys, so no counter is reused. Removing a
 member drops its keys at once, and rotates the gossip key (today it stays up to 1 h).
 
+As built (step 4): message kinds 3 (exchange) and 4 (ask) beside the mesh's 1 and 2, in the
+same kind of session, kept in a `lexmesh` store under `rec.peerSlot(node id)`. They need no
+sealing process and `mesh off` does not touch them. The interval is `mesh_rekey_ms`. A node
+opens one such session at a time, and none while one for the sealing process is under way,
+so that handshakes do not add up in memory. A new member that does not dial waits 100 ms
+before it asks. A node that closes on such a session has an older `lexplex`: it is tried
+again after 30 s, and dials or asks itself once upgraded. The older node logs each try.
+`/status` has `pairKeyPeers` and `pairKeyExchanges`, `/metrics` `lexplex_pair_key_peers`,
+`lexplex_pair_key_exchanges_total` and `lexplex_pair_key_failures_total`. The gossip key
+on removal is step 6.
+
 **Gossip** keeps the Raft-held group key and broadcast. Each sender derives its own key:
 SHAKE256("LEXPLEX-GOSSIP-V3", group key, sender id, random 8-byte boot salt).
 
@@ -95,6 +107,15 @@ the certificate against `cluster_pub`, which it must have pinned (`~/.lex/cluste
 `lexctl team create` writes it beside the team key). No trust on first use. The client still
 signs each request, and the signed payload includes the transcript hash, so the request
 is good on this session only. Node identity keys and certificates are not rotated here.
+
+As built, `lexctl` takes the pin from the first of: `--cluster-pub FILE` or
+`$LEX_CLUSTER_PUB`; `cluster.pub` beside the signing key; `~/.lex/cluster.pub`;
+`cluster_pub` in a node's own `lexplex.conf`; and, for an operator only, the public half of
+the operator's key, which is the cluster root when `admin keygen` made the cluster.
+`lexplex ctl` takes `--cluster-pub`, its conf, then the operator's key. None of these comes
+from the node that is being checked. `admin keygen` writes `cluster.pub`, and `admin keygen
+--team` writes it beside the team key, from `--cluster-pub`, the cluster's keys in the same
+directory, or `~/.lex/cluster.pub`.
 
 ## 5. Framing
 
@@ -113,12 +134,45 @@ extra round trip. Signatures stay.
 
 **API, client.** After the handshake, the same records on the connection, one counter per
 direction, several requests per session. An unauthenticated hello costs the node a KEM
-operation and a signature, so at most 4 handshakes run at once.
+operation and a signature. A node does one at a time: the computation never parks its task,
+so no counter is needed (at most 4 at once was proposed). The hello is read before it, so a
+client that sends half a hello holds nobody up. The node drops a session that is idle for
+10 s, or that sends anything that is not its next request.
 
 **Gossip**, `WLM3`, about 100 bytes: magic, sender, epoch, boot salt, incarnation (start
 time), counter | sealed: today's fields and the send time | tag. A receiver takes a higher
 incarnation, or the same with a higher counter, and drops a send time more than 60 s off.
 Left open: a receiver that has itself just restarted can be fed a recording under 60 s old.
+
+As built (step 5). Every call of one node's `lexplex` to another's on 9442 goes through
+`lexplex_peer.lxl`: `/local/spawn`, `/local/remove`, `/vip/sync`, `/lease/init`,
+`/lease/renew`, `/logs`, `/exec`, `/rules`, `/svc/down`, `/svc/promoted`, `/kernel/apply`,
+and the LexCAS fetch of manifests and chunks. One connection a call. The node that is
+called takes a signed request only if it is signed as the node whose key sealed it
+(`X-Lex-Auth-Node`), with role `peer`. The leader writes `ctl/<node>` = `1` one second after
+that node has said, at the end of a pair key exchange, that it takes sealed calls (a
+`lexplex` from before closes instead); the second lets the other nodes make their keys
+with it. It writes over no entry and deletes those of nodes that are no members.
+`/status` has `sealedCallPeers`; `/metrics` `lexplex_sealed_call_peers`,
+`lexplex_sealed_calls_total`, `lexplex_sealed_calls_no_key_total`,
+`lexplex_sealed_requests_total`, `lexplex_sealed_requests_dropped_total` and
+`lexplex_clear_peer_requests_total` (another node's signed requests that came in clear).
+
+Still in clear between nodes after step 5:
+
+| What | Why |
+|---|---|
+| A call to a node with no `ctl/` entry: an older version; a new or just upgraded node for about a second; every node while the leader is older | The upgrade needs it (section 6). Step 7 refuses it |
+| Gossip, UDP 9441 (not encrypted, can be replayed) | Step 6 |
+| `POST /promote` to a standby's replication port, the witness, syslog, service replication, LexWatch | The mesh's job (section 2): sealed when `mesh/` is `1` at both ends, clear when it is off |
+| Tenant traffic (HTTP ingress 9443, services) | Likewise; not control traffic |
+
+A node's calls to its own address (a leader reporting to itself) are plain HTTP that does
+not leave the node.
+
+**Rolling a node back** to step 4 or older: it cannot open sealed calls, and until step 7's
+`control off` nothing takes its entry away. Remove it from the cluster (`lexplex ctl
+node-remove`), roll it back, and add it again.
 
 ## 6. Upgrade without an outage, then require
 
@@ -129,7 +183,8 @@ Left open: a receiver that has itself just restarted can be fed a recording unde
    `WLM3`. From level 1 peers send to it **sealed only**; from level 2 they ignore its
    `WLM2`. There is no fallback: blocking 9444 cannot get a request sent in clear.
 3. Upgrade the clients; give team users `cluster.pub`. An old cluster is reached with an
-   explicit `--clear`; without it, `lexctl` never sends in clear.
+   explicit `--clear`; without it, `lexctl` never sends in clear. Upgrade every node before
+   the clients: while one node is old, a new client needs `--clear`.
 4. `lexctl admin control require` (operator only, over a sealed session). Refused unless
    every member is at level 2. Commits `control_required=1`.
 
@@ -154,11 +209,23 @@ committed flag from its store before it opens 9442. A new or wiped node needs
 - CPU: AES-256-GCM, 0.12 us for 60 B and 0.33 us for 1,396 B (QEMU, virtual-only), so
   about 0.5 ms for a 2 MiB deploy body. Gossip is 100 packets/s per node: negligible.
 - Latency: none added between nodes beyond sealing. A client session costs one round trip,
-  one KEM and one hybrid signature and check: not measured yet, step 3 measures it.
-- Memory: gate 47 allows 17,000 KiB, `lexplex` was 16.4 MiB with the mesh, and the heap
+  one KEM and one hybrid signature and check: 1.4 to 1.5 ms of CPU for both ends on one
+  machine (hosted, native); on the 3-node KVM cluster a `/status` on a new session took
+  3.3 to 4.0 ms against 1.2 to 1.9 ms in clear (virtual-only). `lexctl` uses a session again
+  for requests that follow within 5 s.
+- Memory: gate 47 allows 18,000 KiB (17,000 until 2026-12-28), `lexplex` was 16.4 MiB with the mesh, and the heap
   grows in 2 MiB chunks. Expected (unmeasured): under 100 KiB resident for keys, windows
   and code, plus two 16 KiB buffers per open connection. Records exist so that no second
   2 MiB buffer is ever needed. Every step runs gate 47.
+- Measured with step 3: gate 47, which sends in clear, 16,916 KiB (16,908 before). A node
+  holds about 2.2 MiB more once it has had 12 connections open at once, in clear, before
+  step 3 as after it; sessions add some 0.3 MiB at most to that. Gate 47 does not load a
+  node that way. (The node signs with its key under the lock: a clone of an `ML-DSA-87` key
+  is 80 KiB, which each open session would have held.)
+- Measured with step 4: gate 47, three runs, 16,916 to 16,964 KiB. A development cluster
+  that replaced its pair keys every 200 ms for three minutes stayed at 16.9 MiB.
+- Measured with step 5: gate 47, three runs, 16,944 to 16,948 KiB (and 16,984 once during the
+  work).
 
 ## 9. Steps (lines include tests; rough)
 
@@ -195,4 +262,5 @@ Until step 7, an attacker can still use clear HTTP and `WLM2` against a node.
 2. Team users must be handed `cluster.pub` once. Proposed: yes, no trust on first use.
 3. Should `require` also insist that the mesh is on everywhere (it covers syslog,
    `/promote`, witness, replication)? Proposed: yes.
-4. If gate 47 fails: raise the budget, or hold the feature until memory is trimmed.
+4. If gate 47 fails: raise the budget, or hold the feature until memory is trimmed. The
+   budget was raised to 18,000 KiB on 2026-12-28, before step 4.
