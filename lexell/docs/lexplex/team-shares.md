@@ -110,15 +110,16 @@ which one team at a time wants the CPU schedules as if there were no shares.
 - **Urgent work** (`latency-sla`) may run ahead of the team's share by `urgent_pct` / 5 percent
   (5 % with the default, 20 % at most), plus 2 ms of burst. Beyond that it waits for the team's
   turn like the rest.
-- **No team is starved.** A team with a ready thread waits no longer than 4 ms × (sum of the
-  shares of the waiting teams ÷ its own share). For two equal teams that is 8 ms.
+- **No team is starved.** A team with a waiting thread that no core has run for 4 ms × (sum of
+  the shares of the waiting teams ÷ its own share) goes next. For two equal teams that is 8 ms.
+  This is about the team getting some CPU, not about how soon each of its threads runs.
 - The file server's time is charged to the team it serves.
 - **Not counted:** interrupts and polling, and the process that encrypts traffic between nodes.
   A logical CPU counts as one, also when it shares a physical core with another. A long system
   call is not interrupted.
 
-**Limit:** a team that sleeps and then bursts can make a busy neighbour wait about as long as
-the burst, about **30 ms**.
+**Limit:** a team that sleeps and then bursts can delay a thread of a busy neighbour about as
+long as the burst, about **30 ms**, although the neighbour as a team still gets some CPU.
 
 ## 5. Disk
 
