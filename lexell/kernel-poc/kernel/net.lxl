@@ -4,6 +4,7 @@ import "./pmm"
 import "./extzone"
 import "./meshring"
 import "./ring"
+import "./rng"
 import "./txq"
 import "./pace"
 import "./wlm"
@@ -812,7 +813,7 @@ pub type CoreNet = value record {
     pub activeCount: u16
     pub tick: u32
     pub lastRetransTick: u32
-    pub isnSeed: u64
+    pub secretK0: u64             // SipHash key of this core's TCP numbers: setSecrets
     pub mac: [6]byte
     pub gatewayMac: [6]byte
     pub vipCount: u16
@@ -859,7 +860,8 @@ pub type CoreNet = value record {
     pub synCookiesForce: bool
     pub synCookieThreshold: u16
     pub orphanCount: u16
-    pub synCookieSecret: u64
+    pub secretK1: u64
+    pub isnCount: u64             // sequence numbers given out
     pub epollNotifySocks: [32]i32
     pub txqPhys: u64          // txq.State: who waits for room to send
     pub sockTimesPhys: u64    // sockTimes(); 0 until a socket has a time set
@@ -1327,7 +1329,6 @@ pub fn (net: mut &CoreNet) initOnBsp(
     net.synCookiesForce   = false
     net.txqPhys           = 0
     net.synCookieThreshold = SYN_COOKIE_THRESHOLD
-    net.synCookieSecret   = (net.isnSeed ^ 0x6a09_e667_f3bc_c908) | 1
     net.initIpv6Defaults()
     net.dev               = virtio_net.CoreNetDev.empty()
     net.bridge            = NetBridge.empty()
@@ -1700,13 +1701,25 @@ pub fn (net: mut &CoreNet) reclaimEthTx(pm: arch.PhysMapper) {
     }
 }
 
+// The key of this core's TCP sequence numbers and SYN cookies, from its generator. Every
+// core sets its own at boot, whether or not it has the card.
+pub fn (net: mut &CoreNet) setSecrets(k0: u64, k1: u64) {
+    net.secretK0 = k0
+    net.secretK1 = k1
+    net.isnCount = 0
+}
+
+// What a hash is for: the first word of its message.
+const HASH_ISN: u64 = 1
+const HASH_COOKIE4: u64 = 2
+const HASH_COOKIE6: u64 = 3
+
 pub fn (net: mut &CoreNet) nextTcpIsn(): u32 {
-    net.isnSeed = (net.isnSeed +% 0x9e37_79b9_7f4a_7c15) ^ (u64(net.tick) << 17) ^ (net.isnSeed >> 23)
-    var z = net.isnSeed
-    z = (z ^ (z >> 30)) *% 0xbf58_476d_1ce4_e5b9
-    z = (z ^ (z >> 27)) *% 0x94d0_49bb_1331_11eb
-    z = z ^ (z >> 31)
-    return u32(z & 0xffff_ffff) | 1
+    net.isnCount = net.isnCount +% 1
+    var msg: [2]u64 = [0; 2]
+    msg[0] = HASH_ISN | (net.isnCount << 8)
+    msg[1] = u64(net.tick)
+    return u32(rng.sipHash(net.secretK0, net.secretK1, &msg) & 0xffff_ffff) | 1
 }
 
 pub fn (net: &CoreNet) rxRingPhys(sockIdx: int): u64 {
@@ -6377,20 +6390,6 @@ fn (net: mut &CoreNet) applySynAckOpts(sockIdx: int, opts: ParsedTcpOpts, isV6: 
     ext[0].tsLastAckSent  = rcvNxt
 }
 
-fn synCookieMix64(hIn: u64, v: u64): u64 {
-    var z = (hIn ^ v) +% 0x9e37_79b9_7f4a_7c15
-    z = (z ^ (z >> 30)) *% 0xbf58_476d_1ce4_e5b9
-    z = (z ^ (z >> 27)) *% 0x94d0_49bb_1331_11eb
-    return z ^ (z >> 31)
-}
-
-fn (net: mut &CoreNet) synCookieSecretVal(): u64 {
-    if net.synCookieSecret == 0 {
-        net.synCookieSecret = synCookieMix64(net.isnSeed ^ 0x6a09_e667_f3bc_c908, u64(net.tick) | 1) | 1
-    }
-    return net.synCookieSecret
-}
-
 fn synCookieMssForIdx(idx: u32): u16 {
     let i = idx & 7
     if i == 0 { return 536 }
@@ -6415,60 +6414,58 @@ fn encodeSynCookieMss(mss: u16, isV6: bool): u32 {
     return 0
 }
 
-fn synCookieHash24V4(secret: u64, bucket: u32, srcIp: u32, dstIp: u32, srcPort: u16, dstPort: u16, clientSeq: u32): u32 {
-    var h = synCookieMix64(secret, u64(bucket) | (u64(0x4) << 32))
-    h = synCookieMix64(h, (u64(srcIp) << 32) | u64(dstIp))
-    h = synCookieMix64(h, (u64(srcPort) << 48) | (u64(dstPort) << 32) | u64(clientSeq))
-    return u32(h & 0x00ff_ffff)
+fn (net: &CoreNet) synCookieHash24V4(bucket: u32, srcIp: u32, dstIp: u32, srcPort: u16, dstPort: u16, clientSeq: u32): u32 {
+    var msg: [3]u64 = [0; 3]
+    msg[0] = HASH_COOKIE4 | (u64(bucket) << 8)
+    msg[1] = (u64(srcIp) << 32) | u64(dstIp)
+    msg[2] = (u64(srcPort) << 48) | (u64(dstPort) << 32) | u64(clientSeq)
+    return u32(rng.sipHash(net.secretK0, net.secretK1, &msg) & 0x00ff_ffff)
 }
 
-fn synCookieHash24V6(secret: u64, bucket: u32, srcIp6: Ipv6Addr, dstIp6: Ipv6Addr, srcPort: u16, dstPort: u16, clientSeq: u32): u32 {
-    var h = synCookieMix64(secret, u64(bucket) | (u64(0x6) << 32))
-    h = synCookieMix64(h, ipv6Hi(srcIp6))
-    h = synCookieMix64(h, ipv6Lo(srcIp6))
-    h = synCookieMix64(h, ipv6Hi(dstIp6))
-    h = synCookieMix64(h, ipv6Lo(dstIp6))
-    h = synCookieMix64(h, (u64(srcPort) << 48) | (u64(dstPort) << 32) | u64(clientSeq))
-    return u32(h & 0x00ff_ffff)
+fn (net: &CoreNet) synCookieHash24V6(bucket: u32, srcIp6: Ipv6Addr, dstIp6: Ipv6Addr, srcPort: u16, dstPort: u16, clientSeq: u32): u32 {
+    var msg: [6]u64 = [0; 6]
+    msg[0] = HASH_COOKIE6 | (u64(bucket) << 8)
+    msg[1] = ipv6Hi(srcIp6)
+    msg[2] = ipv6Lo(srcIp6)
+    msg[3] = ipv6Hi(dstIp6)
+    msg[4] = ipv6Lo(dstIp6)
+    msg[5] = (u64(srcPort) << 48) | (u64(dstPort) << 32) | u64(clientSeq)
+    return u32(rng.sipHash(net.secretK0, net.secretK1, &msg) & 0x00ff_ffff)
 }
 
 fn (net: mut &CoreNet) makeSynCookie4(srcIp: u32, dstIp: u32, srcPort: u16, dstPort: u16, clientSeq: u32, peerMss: u16): u32 {
-    let sec    = net.synCookieSecretVal()
     let bucket = (net.tick >> 10) & 0x1f
     let mssIdx = encodeSynCookieMss(peerMss, false)
-    let tag    = synCookieHash24V4(sec, bucket, srcIp, dstIp, srcPort, dstPort, clientSeq)
+    let tag    = net.synCookieHash24V4(bucket, srcIp, dstIp, srcPort, dstPort, clientSeq)
     return (bucket << 27) | (mssIdx << 24) | tag
 }
 
 fn (net: mut &CoreNet) verifySynCookie4(srcIp: u32, dstIp: u32, srcPort: u16, dstPort: u16, clientSeq: u32, cookie: u32, outMss: mut &u16): bool {
-    let sec       = net.synCookieSecretVal()
     let curBucket = (net.tick >> 10) & 0x1f
     let bucket    = (cookie >> 27) & 0x1f
     let age       = (curBucket -% bucket) & 0x1f
     if age > 2 { return false }
     let tag = cookie & 0x00ff_ffff
-    let exp = synCookieHash24V4(sec, bucket, srcIp, dstIp, srcPort, dstPort, clientSeq)
+    let exp = net.synCookieHash24V4(bucket, srcIp, dstIp, srcPort, dstPort, clientSeq)
     if tag != exp { return false }
     outMss = synCookieMssForIdx((cookie >> 24) & 7)
     return true
 }
 
 fn (net: mut &CoreNet) makeSynCookie6(srcIp6: Ipv6Addr, dstIp6: Ipv6Addr, srcPort: u16, dstPort: u16, clientSeq: u32, peerMss: u16): u32 {
-    let sec    = net.synCookieSecretVal()
     let bucket = (net.tick >> 10) & 0x1f
     let mssIdx = encodeSynCookieMss(peerMss, true)
-    let tag    = synCookieHash24V6(sec, bucket, srcIp6, dstIp6, srcPort, dstPort, clientSeq)
+    let tag    = net.synCookieHash24V6(bucket, srcIp6, dstIp6, srcPort, dstPort, clientSeq)
     return (bucket << 27) | (mssIdx << 24) | tag
 }
 
 fn (net: mut &CoreNet) verifySynCookie6(srcIp6: Ipv6Addr, dstIp6: Ipv6Addr, srcPort: u16, dstPort: u16, clientSeq: u32, cookie: u32, outMss: mut &u16): bool {
-    let sec       = net.synCookieSecretVal()
     let curBucket = (net.tick >> 10) & 0x1f
     let bucket    = (cookie >> 27) & 0x1f
     let age       = (curBucket -% bucket) & 0x1f
     if age > 2 { return false }
     let tag = cookie & 0x00ff_ffff
-    let exp = synCookieHash24V6(sec, bucket, srcIp6, dstIp6, srcPort, dstPort, clientSeq)
+    let exp = net.synCookieHash24V6(bucket, srcIp6, dstIp6, srcPort, dstPort, clientSeq)
     if tag != exp { return false }
     outMss = synCookieMssForIdx((cookie >> 24) & 7)
     return true

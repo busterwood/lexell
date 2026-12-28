@@ -3,6 +3,7 @@ import "arch"
 import "./pmm"
 import "./vm"
 import "./ring"
+import "./rng"
 
 pub const USER_MMAP_BASE: u64      = 0x0000_2000_0000_0000
 pub const USER_STACK_TOP: u64      = 0x0000_7fff_ffff_0000
@@ -540,20 +541,58 @@ pub fn ensureUserStackPages(
     return true
 }
 
-pub fn nextRand64(state: mut &u64, tsc: u64): u64 {
-    let s: u64 = (state +% 0x9e37_79b9_7f4a_7c15) ^ (tsc & 0xffff_ffff_ffff_fffe)
-    state = s
-    var z: u64 = s
-    z = (z ^ (z >> 30)) *% 0xbf58_476d_1ce4_e5b9
-    z = (z ^ (z >> 27)) *% 0x94d0_49bb_1331_11eb
-    return z ^ (z >> 31)
+// Random numbers. The generator is rng.lxl; this is where it meets the machine.
+
+// A word from the CPU: RDSEED, else RDRAND. 0 when it gave none. All ones is what a broken
+// RDRAND returns (some AMD parts after a sleep), so that is taken as none too.
+fn cpuRandom(cpu: byte): u64 {
+    if (cpu & rng.CPU_RDSEED) != 0 {
+        for _ in 0..16 {
+            let v = arch.rdseed()
+            if v != 0 && v != ~u64(0) { return v }
+            arch.spinHint()
+        }
+    }
+    if (cpu & rng.CPU_RDRAND) != 0 {
+        for _ in 0..16 {
+            let v = arch.rdrand()
+            if v != 0 && v != ~u64(0) { return v }
+        }
+    }
+    return 0
+}
+
+// Four words from the CPU into the key, the TSC in the place of any it did not give.
+pub fn reseedRandom(r: mut &rng.CoreRng) {
+    var w: [4]u64 = [0; 4]
+    var got = 0
+    for i in 0..4 {
+        w[i] = cpuRandom(r.cpu)
+        if w[i] != 0 { got += 1 } else { w[i] = arch.tscNow() }
+    }
+    rng.reseed(r, &w, if got == 4 { rng.SRC_CPU } else { byte(0) }, arch.tscNow())
+}
+
+// Starts a draw from this core's generator. Close the stream when done.
+pub fn openRandom(r: mut &rng.CoreRng): rng.Stream {
+    let now = arch.tscNow()
+    if rng.due(r, now) { reseedRandom(r) }
+    return rng.open(r, now)
+}
+
+// Two words: a key, or the 16 bytes of AT_RANDOM.
+pub fn random128(r: mut &rng.CoreRng): [2]u64 {
+    var s = openRandom(r)
+    var v: [2]u64 = [0; 2]
+    v[0] = s.next64()
+    v[1] = s.next64()
+    s.close()
+    return v
 }
 
 pub fn fillRandomBytes(
     pool: mut &pmm.FramePool,
-    rngState: mut &u64,
-    ticks: u64,
-    coreId: byte,
+    r: mut &rng.CoreRng,
     pm: arch.PhysMapper,
     cr3: u64,
     userVa: u64,
@@ -562,40 +601,23 @@ pub fn fillRandomBytes(
     if total <= 0 {
         return 0
     }
-    let mixed: u64 = rngState ^ ticks ^ (u64(coreId) << 32) ^ (userVa & 0xffff)
-    rngState = mixed
+    var stream = openRandom(r)
     var chunkBuf: [64]byte = [0; 64]
     var done = 0
-    while done < total {
+    var fault = false
+    while done < total && !fault {
         let rem  = total - done
         let step = if rem > 64 { 64 } else { rem }
-        var pos = 0
-        while pos + 8 <= step {
-            let z = nextRand64(rngState, ticks ^ (u64(done + pos) *% 0x9e37_79b9_7f4a_7c15))
-            chunkBuf[pos + 0] = byte(z & 0xff)
-            chunkBuf[pos + 1] = byte((z >> 8) & 0xff)
-            chunkBuf[pos + 2] = byte((z >> 16) & 0xff)
-            chunkBuf[pos + 3] = byte((z >> 24) & 0xff)
-            chunkBuf[pos + 4] = byte((z >> 32) & 0xff)
-            chunkBuf[pos + 5] = byte((z >> 40) & 0xff)
-            chunkBuf[pos + 6] = byte((z >> 48) & 0xff)
-            chunkBuf[pos + 7] = byte((z >> 56) & 0xff)
-            pos += 8
+        stream.read(mut &chunkBuf[0..step])
+        if copyToUser(pool, pm, cr3, userVa + u64(done), &chunkBuf[0..step]) {
+            done += step
+        } else {
+            fault = true
         }
-        if pos < step {
-            var z = nextRand64(rngState, ticks ^ (u64(done + pos) *% 0x9e37_79b9_7f4a_7c15))
-            while pos < step {
-                chunkBuf[pos] = byte(z & 0xff)
-                z = z >> 8
-                pos += 1
-            }
-        }
-        if !copyToUser(pool, pm, cr3, userVa + u64(done), &chunkBuf[0..step]) {
-            if done > 0 { return u64(done) }
-            return ~u64(13) // -EFAULT
-        }
-        done += step
     }
+    stream.close()
+    for i in 0..64 { chunkBuf[i] = 0 }
+    if fault && done == 0 { return ~u64(13) } // -EFAULT
     return u64(done)
 }
 

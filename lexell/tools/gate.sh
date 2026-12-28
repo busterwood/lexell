@@ -72,6 +72,7 @@ else
   if [ "$(uname -sm)" = "Linux x86_64" ]; then
     steps+=("kernel stage 1|python3 lexell/tests/kernel_stage1/run.py --compiler lexell/compiler/out/lxlc")
     steps+=("kernel lexnet sim|python3 lexell/kernel-poc/tests/test_lexnet_sim.py")
+    steps+=("kernel rng|python3 lexell/kernel-poc/tests/test_kernel_rng.py")
   else
     echo "SKIP: Stage 1 kernel smoke requires Linux x86_64"
   fi

@@ -30,7 +30,7 @@ Cloud images often spend **10 to 30 seconds** booting a heavyweight Python `clou
 - **0.62 ms zero-Python OpenStack `config-2` provisioning:** Reads the attached ISO9660 `config-2` metadata drive (`/dev/vdb`) directly in C, applies the instance hostname (`sethostname`), seeds `/dev/urandom`, and persists `/mnt/etc/cloud_provisioned.txt` in **0.62 milliseconds** (verified live in **Gate 44**).
 - **Drift-free KVM `pvclock`:** Discovers the hypervisor via `CPUID 0x40000000` and reads host-synchronized monotonic and wall-clock time straight from the lock-free KVM paravirtualized clock page — zero backward jumps even under host load or VM migration.
 - **Multi-queue VirtIO networking (`VIRTIO_NET_F_MQ`):** Negotiates per-core RX/TX queue pairs with MSI-X steering so network interrupts scale horizontally across CPU cores without locks.
-- **Hardware entropy (`virtio-rng` + `RDSEED`/`RDRAND`):** Seeds per-core randomness at boot from both CPU hardware RNG instructions and hypervisor `virtio-rng-pci`.
+- **Hardware entropy (`virtio-rng` + `RDSEED`/`RDRAND`):** Seeds each core's ChaCha20 generator from the CPU's RNG instructions and, on core 0, `virtio-rng-pci`. With neither, the kernel warns that its keys are guessable ([Security Model](../../docs/lexkernel/security-and-limits.md)).
 - **Graceful cloud shutdown (`system_powerdown`):** Listens for the virtual ACPI power button, signals PID 1 (`SIGTERM`), waits for `lexfsd` to cleanly flush the `ext4` journal to disk, and powers off cleanly via ACPI `S5` (verified with `QEMU rc=0` and `e2fsck -fn` exit `0`).
 
 ---

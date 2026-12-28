@@ -1,0 +1,217 @@
+// kernel/rng.lxl -- the kernel's random numbers.
+//
+// ChaCha20 (RFC 8439) with fast key erasure. A draw runs the block function on the core's key,
+// takes the first 32 bytes as the next key and gives out the rest. The key of a draw is gone
+// from the core's state when the draw starts, so what is in memory does not tell what was
+// given out before, and what was given out does not tell the key.
+//
+// One state per core (cold.CoreColdState.rng), so no locks. Nothing here touches the machine:
+// uaccess.lxl reads RDSEED, RDRAND and the TSC and hands the words in, so that
+// tests/rng_test.lxl can check this file on the host.
+
+// Where the key's secrecy comes from.
+pub const SRC_CPU: byte  = 1     // RDSEED or RDRAND words have gone into the key
+pub const SRC_HOST: byte = 2     // virtio-rng bytes have
+
+// What the CPU has.
+pub const CPU_RDRAND: byte = 1
+pub const CPU_RDSEED: byte = 2
+
+pub const RESEED_DRAWS: u64 = 1024
+pub const RESEED_TSC: u64   = 0x40_0000_0000   // 2^38 ticks: a minute or two
+
+// Nonce word 0: the three uses of the block function never share an input.
+const USE_DRAW: u32 = 1
+const USE_MIX: u32  = 2
+
+pub type CoreRng = extern value record {
+    pub key: [8]u32
+    pub draws: u64          // since the last reseed
+    pub reseedTsc: u64
+    pub published: u64      // core 0 only: 1 once its boot seeding is over
+    pub sources: byte       // SRC_*; 0: the key is no more secret than the boot time
+    pub cpu: byte           // CPU_*
+    pub pad: [6]byte
+}
+
+// One draw: a key of its own, which the core no longer has.
+pub type Stream = value record {
+    pub key: [8]u32
+    pub buf: [16]u32
+    pub n1: u32
+    pub n2: u32
+    pub counter: u32
+    pub pos: int            // the next byte of buf to give out
+}
+
+fn rotl(x: u32, n: int): u32 { return (x << n) | (x >> (32 - n)) }
+
+// The ChaCha20 block function of RFC 8439 2.3, its output as words.
+pub fn block(key: &[8]u32, counter: u32, n0: u32, n1: u32, n2: u32, out: mut &[16]u32) {
+    var s0: u32 = 0x6170_7865
+    var s1: u32 = 0x3320_646e
+    var s2: u32 = 0x7962_2d32
+    var s3: u32 = 0x6b20_6574
+    var s4 = key[0]
+    var s5 = key[1]
+    var s6 = key[2]
+    var s7 = key[3]
+    var s8 = key[4]
+    var s9 = key[5]
+    var s10 = key[6]
+    var s11 = key[7]
+    var s12 = counter
+    var s13 = n0
+    var s14 = n1
+    var s15 = n2
+    for _ in 0..10 {
+        // Columns
+        s0 = s0 +% s4; s12 = rotl(s12 ^ s0, 16); s8 = s8 +% s12; s4 = rotl(s4 ^ s8, 12)
+        s0 = s0 +% s4; s12 = rotl(s12 ^ s0, 8);  s8 = s8 +% s12; s4 = rotl(s4 ^ s8, 7)
+        s1 = s1 +% s5; s13 = rotl(s13 ^ s1, 16); s9 = s9 +% s13; s5 = rotl(s5 ^ s9, 12)
+        s1 = s1 +% s5; s13 = rotl(s13 ^ s1, 8);  s9 = s9 +% s13; s5 = rotl(s5 ^ s9, 7)
+        s2 = s2 +% s6; s14 = rotl(s14 ^ s2, 16); s10 = s10 +% s14; s6 = rotl(s6 ^ s10, 12)
+        s2 = s2 +% s6; s14 = rotl(s14 ^ s2, 8);  s10 = s10 +% s14; s6 = rotl(s6 ^ s10, 7)
+        s3 = s3 +% s7; s15 = rotl(s15 ^ s3, 16); s11 = s11 +% s15; s7 = rotl(s7 ^ s11, 12)
+        s3 = s3 +% s7; s15 = rotl(s15 ^ s3, 8);  s11 = s11 +% s15; s7 = rotl(s7 ^ s11, 7)
+        // Diagonals
+        s0 = s0 +% s5; s15 = rotl(s15 ^ s0, 16); s10 = s10 +% s15; s5 = rotl(s5 ^ s10, 12)
+        s0 = s0 +% s5; s15 = rotl(s15 ^ s0, 8);  s10 = s10 +% s15; s5 = rotl(s5 ^ s10, 7)
+        s1 = s1 +% s6; s12 = rotl(s12 ^ s1, 16); s11 = s11 +% s12; s6 = rotl(s6 ^ s11, 12)
+        s1 = s1 +% s6; s12 = rotl(s12 ^ s1, 8);  s11 = s11 +% s12; s6 = rotl(s6 ^ s11, 7)
+        s2 = s2 +% s7; s13 = rotl(s13 ^ s2, 16); s8 = s8 +% s13; s7 = rotl(s7 ^ s8, 12)
+        s2 = s2 +% s7; s13 = rotl(s13 ^ s2, 8);  s8 = s8 +% s13; s7 = rotl(s7 ^ s8, 7)
+        s3 = s3 +% s4; s14 = rotl(s14 ^ s3, 16); s9 = s9 +% s14; s4 = rotl(s4 ^ s9, 12)
+        s3 = s3 +% s4; s14 = rotl(s14 ^ s3, 8);  s9 = s9 +% s14; s4 = rotl(s4 ^ s9, 7)
+    }
+    out[0] = s0 +% 0x6170_7865
+    out[1] = s1 +% 0x3320_646e
+    out[2] = s2 +% 0x7962_2d32
+    out[3] = s3 +% 0x6b20_6574
+    out[4] = s4 +% key[0]
+    out[5] = s5 +% key[1]
+    out[6] = s6 +% key[2]
+    out[7] = s7 +% key[3]
+    out[8] = s8 +% key[4]
+    out[9] = s9 +% key[5]
+    out[10] = s10 +% key[6]
+    out[11] = s11 +% key[7]
+    out[12] = s12 +% counter
+    out[13] = s13 +% n0
+    out[14] = s14 +% n1
+    out[15] = s15 +% n2
+}
+
+// Starts a draw. `now`, the TSC, goes into the nonce: two copies of one machine's memory
+// (a VM restored twice) then draw different bytes. Close the stream when done.
+pub fn open(r: mut &CoreRng, now: u64): Stream {
+    r.draws = r.draws +% 1
+    var s = Stream{key: r.key, buf: [0; 16], n1: u32(now & 0xffff_ffff), n2: u32(now >> 32), counter: 1, pos: 32}
+    block(&s.key, 0, USE_DRAW, s.n1, s.n2, mut &s.buf)
+    for i in 0..8 {
+        r.key[i] = s.buf[i]
+        s.buf[i] = 0
+    }
+    return s
+}
+
+pub fn (s: mut &Stream) read(out: mut &[byte]) {
+    for i in 0..len(out) {
+        if s.pos == 64 {
+            block(&s.key, s.counter, USE_DRAW, s.n1, s.n2, mut &s.buf)
+            s.counter += 1
+            s.pos = 0
+        }
+        out[i] = byte((s.buf[s.pos >> 2] >> ((s.pos & 3) * 8)) & 0xff)
+        s.pos += 1
+    }
+}
+
+pub fn (s: mut &Stream) next64(): u64 {
+    var b: [8]byte = [0; 8]
+    s.read(mut &b)
+    var v: u64 = 0
+    for i in 0..8 { v = v | (u64(b[i]) << (8 * i)) }
+    return v
+}
+
+pub fn (s: mut &Stream) close() {
+    for i in 0..8 { s.key[i] = 0 }
+    for i in 0..16 { s.buf[i] = 0 }
+}
+
+// Adds words to the key. A caller who chooses them cannot steer the result without knowing
+// the key, and secret words make the result secret whatever the key was.
+pub fn mix(r: mut &CoreRng, words: &[u64]) {
+    var out: [16]u32 = [0; 16]
+    var i = 0
+    while i < len(words) {
+        for k in 0..4 {
+            if i + k < len(words) {
+                let w = words[i + k]
+                r.key[2 * k] = r.key[2 * k] ^ u32(w & 0xffff_ffff)
+                r.key[2 * k + 1] = r.key[2 * k + 1] ^ u32(w >> 32)
+            }
+        }
+        block(&r.key, 0, USE_MIX, 0, 0, mut &out)
+        for k in 0..8 { r.key[k] = out[k] }
+        i += 4
+    }
+    for k in 0..16 { out[k] = 0 }
+}
+
+// Whether it is time to take new words from the CPU.
+pub fn due(r: &CoreRng, now: u64): bool {
+    return r.cpu != 0 && (r.draws >= RESEED_DRAWS || now -% r.reseedTsc >= RESEED_TSC)
+}
+
+// New words from a hardware source; `source` is 0 when they are not all from one.
+pub fn reseed(r: mut &CoreRng, words: &[u64], source: byte, now: u64) {
+    mix(r, words)
+    r.sources = r.sources | source
+    r.draws = 0
+    r.reseedTsc = now
+}
+
+pub fn secure(r: &CoreRng): bool { return r.sources != 0 }
+
+// SipHash-2-4 of a message of whole words: a keyed hash for what must be recomputed from a
+// secret (TCP sequence numbers and SYN cookies, net.lxl).
+pub fn sipHash(k0: u64, k1: u64, words: &[u64]): u64 {
+    var v: [4]u64 = [0; 4]
+    v[0] = k0 ^ 0x736f_6d65_7073_6575
+    v[1] = k1 ^ 0x646f_7261_6e64_6f6d
+    v[2] = k0 ^ 0x6c79_6765_6e65_7261
+    v[3] = k1 ^ 0x7465_6462_7974_6573
+    for i in 0..len(words) {
+        v[3] = v[3] ^ words[i]
+        sipRounds(mut &v, 2)
+        v[0] = v[0] ^ words[i]
+    }
+    let last = u64((len(words) * 8) & 0xff) << 56
+    v[3] = v[3] ^ last
+    sipRounds(mut &v, 2)
+    v[0] = v[0] ^ last
+    v[2] = v[2] ^ 0xff
+    sipRounds(mut &v, 4)
+    return v[0] ^ v[1] ^ v[2] ^ v[3]
+}
+
+fn rotl64(x: u64, n: int): u64 { return (x << n) | (x >> (64 - n)) }
+
+fn sipRounds(v: mut &[4]u64, n: int) {
+    var a = v[0]
+    var b = v[1]
+    var c = v[2]
+    var d = v[3]
+    for _ in 0..n {
+        a = a +% b; b = rotl64(b, 13); b = b ^ a; a = rotl64(a, 32)
+        c = c +% d; d = rotl64(d, 16); d = d ^ c
+        a = a +% d; d = rotl64(d, 21); d = d ^ a
+        c = c +% b; b = rotl64(b, 17); b = b ^ c; c = rotl64(c, 32)
+    }
+    v[0] = a
+    v[1] = b
+    v[2] = c
+    v[3] = d
+}

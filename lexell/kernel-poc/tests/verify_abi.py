@@ -607,14 +607,14 @@ ABI_SPECS = [
         "f_lockedInoBloom": 1128,
         "f_coldVa": 1160,
         "f_waits": 1216,
-        "f_curCos": 10014,
-        "f_hasInvpcid": 20192,
-        "f_hasPdpe1gb": 20193,
-        "f_hasLbrV2": 20194,
-        "f_lbrV2StackSize": 20195,
-        "f_lbrPmcFreeze": 20196,
-        "f_lbrV2Enabled": 20197,
-        "f_padEnd": 20198,
+        "f_curCos": 10022,
+        "f_hasInvpcid": 20200,
+        "f_hasPdpe1gb": 20201,
+        "f_hasLbrV2": 20202,
+        "f_lbrV2StackSize": 20203,
+        "f_lbrPmcFreeze": 20204,
+        "f_lbrV2Enabled": 20205,
+        "f_padEnd": 20206,
     }),
     ("CoreColdState", "cold_CoreColdState", None, 32768, {
         "f_ffdc": 0,
@@ -1037,7 +1037,7 @@ def verify_import_graph() -> None:
     lower_tier = {
         "pmm", "vm", "vm_ept", "uart", "wlm", "ffdc", "ring", "acpi",
         "iommu", "vfio", "nvme", "virtio_blk", "virtio_net", "net",
-        "pipe", "vfs", "lexfs", "lexring", "elf", "uaccess", "shmpin", "netpol", "telemetry", "netwatch",
+        "pipe", "vfs", "lexfs", "lexring", "elf", "uaccess", "shmpin", "netpol", "telemetry", "netwatch", "rng",
     }
     upper_tier = {
         "tcb", "cold", "proc", "sched", "syscall", "syscall_net",

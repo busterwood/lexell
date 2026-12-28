@@ -41,13 +41,12 @@ name) and AES-GCM framing in `lexdb_repl_net`; `lexplex_mesh`/`lexmesh_plan` (wh
 key hand-over, rekey, retry); the replay window of `lexmesh.lxl`; the Raft-held gossip key.
 `lib/tls.lxl` has TLS 1.3 with X25519MLKEM768, but only X.509 with classical signatures.
 
-**Before any of this counts, LexKernel's `getrandom` needs a real generator.** It is
-SplitMix64 (`kernel/uaccess.lxl`, `fillRandomBytes`): seeded well at boot, but its output can
-be run back to its 64-bit state. The mix adds only the tick count and 16 bits of the buffer's
-address. So 16 bytes seen in clear, a handshake nonce for one, give the keys drawn after
-them: Raft's, the mesh's and everything in this design. Seen in a model of the code, not tried
-on a running kernel. It needs a cryptographic generator (ChaCha20 or AES-CTR based, reseeded
-and overwritten as it goes).
+**LexKernel's `getrandom` is a real generator now.** It was SplitMix64, whose output can be
+run back to its state, so a handshake nonce seen in clear gave the keys drawn after it. It is
+now ChaCha20 with fast key erasure, one state per core (`kernel/rng.lxl`). One condition stays:
+a machine with no `RDSEED`, `RDRAND` or `virtio-rng` has guessable keys, and everything here
+rests on them. Such a node says so (`rng_secure=0` in `/proc/lexkernel`); do not count its
+traffic as protected.
 
 ## 2. Recommendation
 

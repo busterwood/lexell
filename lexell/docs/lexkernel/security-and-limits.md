@@ -26,14 +26,23 @@ The table below reflects the exact control-register and MSR setup in [`boot/boot
 | Per-task sandbox mask | **Implemented** | `SYS_LEXELL_GET_SANDBOX` (`1481`) exposes active sandbox restriction bits (including `SANDBOX_NO_PTRACE` and blocking privileged Lexell-native syscalls). |
 | Hardware DMA fencing (`LexVFIO`) | **Implemented** | [`kernel/iommu.lxl`](../../kernel-poc/kernel/iommu.lxl) + [`kernel/vfio.lxl`](../../kernel-poc/kernel/vfio.lxl) program Intel VT-d (SLPT) and AMD-Vi (v1 DTE) translation tables across PCIe buses `0..255` (preserving firmware `DMAR RMRR` / `IVRS IVMD` regions), restricting device DMA strictly to each Ring-3 driver's pinned DMA arena. Driver crashes trigger PCIe Function-Level Reset (`FLR`) and IOMMU teardown. |
 
-### 1.2 Ring-0 Memory Safety, Concurrency & Fault Containment
+### 1.2 Random Numbers
+- **Generator (`kernel/rng.lxl`):** one ChaCha20 (RFC 8439) state per core, with fast key erasure: each draw takes its core's next key from the first block, so memory does not tell what was given out before and output does not tell the key. No locks, no pages of its own.
+- **What draws from it:** `getrandom`, `/dev/urandom` and `/dev/random`, `AT_RANDOM`, and each core's key for TCP sequence numbers and SYN cookies (SipHash-2-4).
+- **Seeding:** the words `boot.S` gathers, the core number and the TSC, then fresh `RDSEED`/`RDRAND`; core 0 also mixes in 64 bytes from `virtio-rng`. New CPU words every 1,024 draws or 2^38 TSC ticks. `virtio-rng` is read once, at boot.
+- **With no hardware source** (no `RDSEED`, `RDRAND` or `virtio-rng`): **the keys are not secret.** The kernel still serves `getrandom` (it neither blocks nor fails), but what it gives can be guessed from the boot time. It says so: a `WARNING` line at boot and `rng_secure=0` in `/proc/lexkernel` (for the core that answers the read). With `virtio-rng` but no CPU instruction, the other cores take from core 0.
+- A write to `/dev/urandom` mixes its first 64 bytes into the writing core's key. It does not turn `rng_secure` on.
+- **No ASLR:** mapping base and stack top are fixed, and TCP ephemeral ports are given in order.
+- Checked by `tests/test_kernel_rng.py` (known answers, key erasure).
+
+### 1.3 Ring-0 Memory Safety, Concurrency & Fault Containment
 
 - **Memory-safe Ring-0 core:** Written in Lexell with bounds-checked slices and checked integer arithmetic (verified active in host fuzzing: `rt_kernel_panic` fires on out-of-bounds access).
 - **Zero locks, zero kernel threads, single stack per core:** Every core owns disjoint physical frames (`FramePool`), sockets, VFS tables, and a single `16 KiB` stack (`IST = 0`). Cross-core mutations travel exclusively through `SpscRing`/`CoreRpc` (park-and-yield, never spin-lock). Verified on every build for `0` `LOCK` prefixes, `0` memory-operand `xchg`, and `0` Ring-0 `XMM/YMM/ZMM` instructions.
 - **Task-only fault containment (`FRR` / `FFDC`):** Outside narrow `inCommitSection == 1` fences, Ring-0 checked traps kill only the faulting task (`SIGABRT`, clean FD/page teardown, `0` leaked frames), log exact file:line/syscall/RIP metadata into the pre-allocated per-core `FfdcRing` (`/proc/ffdc`), and resume all sibling tasks. Mid-commit traps flush FFDC and fence that core (`[FFDC TAINTED]`) rather than risking silent corruption. See [Fault Isolation (`FRR` / `FFDC`)](fault-isolation.md).
 - **WAN packet-parser fuzzing:** `kernel/net.lxl` is continuously exercised by a host-side native `lxlc` fuzzer ([`tests/test_net_packet_fuzz.py`](../../kernel-poc/tests/test_net_packet_fuzz.py)) feeding **63,971+ deterministic and PRNG-mutated Ethernet frames** (truncated/oversized frames, malformed ARP, IPv4 IHL/length/fragmentation & LexWire, IPv6 cyclic/deep extension headers, ICMPv4/ICMPv6/NDP zero-length option traps, UDP/DNS, TCPv4/TCPv6 options/SYN-cookies/PAWS/OOO/SACK against closed, `LISTEN`, `SYN_RCVD`, `SYN_SENT`, `ESTABLISHED`, `UDP`, and `RAW` sockets) with bounds checks active (`0` panics, `0` loops, `0` leaked frames; also clean under ASan+UBSan).
 
-### 1.3 Mandatory Post-Quantum Cryptography
+### 1.4 Mandatory Post-Quantum Cryptography
 
 LexKernel rejects legacy Ed25519-only (`0x01`) signatures unconditionally across its cryptographic envelope ([`lib/crypto_hybrid.lxl`](../../lib/crypto_hybrid.lxl)). Only two profiles are accepted:
 
