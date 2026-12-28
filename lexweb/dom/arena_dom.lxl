@@ -15,6 +15,7 @@ extern "c" fn cPeekI32Dom(p: ptr, i: int): int as "lxllib_peek_i32"
 extern "c" fn cPokeI32Dom(p: ptr, i: int, v: int) as "lxllib_poke_i32"
 extern "c" fn cPokePtrDom(p: ptr, i: int, v: ptr) as "lxllib_poke_ptr"
 extern "c" fn cPtrAddrDom(p: ptr): int as "lxllib_ptr_addr"
+extern "c" fn cBcopyDom(src: &[byte], dst: mut &[byte], n: int) as "bcopy"
 
 // Fixed C-layout DomFastHeader ABI (96 bytes, stable address per DomArena):
 //   +0  i32[0]  : nodeCount (u32)
@@ -1071,8 +1072,10 @@ pub fn (a: mut &DomArena) allocMutStr(s: &str): StrSlice {
 pub fn (a: mut &DomArena) allocMutBytes(bs: &[byte], start: int, n: int): StrSlice {
     if n <= 0 { return emptySlice() }
     let off = bytesGrow(mut &a.mutPool, n)
-    for i in 0..n {
-        a.mutPool[off + i] = bs[start + i]
+    if n <= 16 {
+        for i in 0..n { a.mutPool[off + i] = bs[start + i] }
+    } else {
+        cBcopyDom(&bs[start..(start + n)], mut &a.mutPool[off..(off + n)], n)
     }
     return StrSlice{bufId: u16(0), flags: u16(0), off: u32(off), len: u32(n)}
 }
@@ -1881,6 +1884,123 @@ pub fn (a: mut &DomArena) allocText(slice: StrSlice): u32 {
     return a.allocNode(KIND_TEXT, fl, tid)
 }
 
+/// Fused fast-path allocator + parser append for clean standard HTML elements (non-style, non-svg, non-custom).
+/// Writes node fields and C-layout fast arrays ONCE (eliminates zero-then-overwrite in allocNode + appendChildParsed).
+pub fn (a: mut &DomArena) allocAndAppendParsedElement(parentId: u32, tag: u16): u32 {
+    let pi = int(parentId)
+    let last = a.lastChild[pi]
+    let pScope = a.nodes[pi].treeScopeId
+    let fl = FLAG_DIRTY_STYLE | FLAG_DIRTY_STYLE_DESC | FLAG_DIRTY_LAYOUT | FLAG_DIRTY_BLOOM
+    let df = DIRTY_STYLE_SELF | DIRTY_STYLE_SUBTREE | DIRTY_LAYOUT_SELF
+    var id = NONE_NODE
+    if len(a.freeNodes) > 0 {
+        id = pop(mut &a.freeNodes)
+        let ii = int(id)
+        a.nodes[ii] = DomNode{
+            parent: parentId, firstChild: NONE_NODE, nextSibling: NONE_NODE, prevSibling: last,
+            tagOrKind: tag, treeScopeId: pScope, styleId: u16(0), flags: fl,
+            textOrAttr: NONE_ATTR, layoutBoxId: u32(0), bloom64: u64(0)
+        }
+        a.lastChild[ii] = NONE_NODE
+        a.nodeExtFlags[ii] = byte(0)
+        a.dirtyFlags[ii] = df
+        cPokeI32Dom(a.fastFirstChild.ptr(), ii, 0)
+        cPokeI32Dom(a.fastLastChild.ptr(), ii, 0)
+        cPokeI32Dom(a.fastNextSib.ptr(), ii, 0)
+        cPokeByteDom(a.fastExtFlags.ptr(), ii, 0)
+    } else {
+        id = u32(len(a.nodes))
+        let ii = int(id)
+        append(mut &a.nodes, DomNode{
+            parent: parentId, firstChild: NONE_NODE, nextSibling: NONE_NODE, prevSibling: last,
+            tagOrKind: tag, treeScopeId: pScope, styleId: u16(0), flags: fl,
+            textOrAttr: NONE_ATTR, layoutBoxId: u32(0), bloom64: u64(0)
+        })
+        append(mut &a.lastChild, NONE_NODE)
+        append(mut &a.nodeExtFlags, byte(0))
+        append(mut &a.dirtyFlags, df)
+        if ii >= a.fastCap { a.ensureFastCap(ii + 1) }
+        cPokeI32Dom(a.fastHdr.ptr(), 0, len(a.nodes))
+    }
+    let ii = int(id)
+    cPokeI32Dom(a.fastParent.ptr(), ii, pi)
+    cPokeI32Dom(a.fastPrevSib.ptr(), ii, int(last))
+    cPokeByteDom(a.fastNodeType.ptr(), ii, 1)
+    cPokeI32Dom(a.fastTagId.ptr(), ii, int(tag))
+    if last != NONE_NODE {
+        a.nodes[int(last)].nextSibling = id
+        cPokeI32Dom(a.fastNextSib.ptr(), int(last), ii)
+    } else {
+        a.nodes[pi].firstChild = id
+        cPokeI32Dom(a.fastFirstChild.ptr(), pi, ii)
+    }
+    a.lastChild[pi] = id
+    cPokeI32Dom(a.fastLastChild.ptr(), pi, ii)
+    if (a.nodes[pi].flags & FLAG_HAS_SHADOW) != u16(0) { a.styleInvalidFull = true }
+    a.nodes[pi].flags |= (FLAG_DIRTY_LAYOUT | FLAG_DIRTY_STYLE_SUBTREE)
+    a.dirtyFlags[pi] |= (DIRTY_LAYOUT_SELF | DIRTY_LAYOUT_CHILD | DIRTY_STYLE_CHILD)
+    return id
+}
+
+/// Fused fast-path allocator + parser append for freshly parsed text nodes.
+pub fn (a: mut &DomArena) allocAndAppendParsedText(parentId: u32, slice: StrSlice): u32 {
+    let tid = a.allocTextSlot(slice)
+    let pi = int(parentId)
+    let last = a.lastChild[pi]
+    let pScope = a.nodes[pi].treeScopeId
+    let mutFl = if slice.bufId == u16(0) && slice.len > u32(0) { FLAG_IS_MUTATED_STR } else { u16(0) }
+    let fl = FLAG_DIRTY_STYLE | FLAG_DIRTY_STYLE_DESC | FLAG_DIRTY_BLOOM | FLAG_DIRTY_LAYOUT | mutFl
+    let df = DIRTY_STYLE_SELF | DIRTY_STYLE_SUBTREE | DIRTY_LAYOUT_SELF
+    var id = NONE_NODE
+    if len(a.freeNodes) > 0 {
+        id = pop(mut &a.freeNodes)
+        let ii = int(id)
+        a.nodes[ii] = DomNode{
+            parent: parentId, firstChild: NONE_NODE, nextSibling: NONE_NODE, prevSibling: last,
+            tagOrKind: KIND_TEXT, treeScopeId: pScope, styleId: u16(0), flags: fl,
+            textOrAttr: tid, layoutBoxId: u32(0), bloom64: u64(0)
+        }
+        a.lastChild[ii] = NONE_NODE
+        a.nodeExtFlags[ii] = byte(0)
+        a.dirtyFlags[ii] = df
+        cPokeI32Dom(a.fastFirstChild.ptr(), ii, 0)
+        cPokeI32Dom(a.fastLastChild.ptr(), ii, 0)
+        cPokeI32Dom(a.fastNextSib.ptr(), ii, 0)
+        cPokeByteDom(a.fastExtFlags.ptr(), ii, 0)
+    } else {
+        id = u32(len(a.nodes))
+        let ii = int(id)
+        append(mut &a.nodes, DomNode{
+            parent: parentId, firstChild: NONE_NODE, nextSibling: NONE_NODE, prevSibling: last,
+            tagOrKind: KIND_TEXT, treeScopeId: pScope, styleId: u16(0), flags: fl,
+            textOrAttr: tid, layoutBoxId: u32(0), bloom64: u64(0)
+        })
+        append(mut &a.lastChild, NONE_NODE)
+        append(mut &a.nodeExtFlags, byte(0))
+        append(mut &a.dirtyFlags, df)
+        if ii >= a.fastCap { a.ensureFastCap(ii + 1) }
+        cPokeI32Dom(a.fastHdr.ptr(), 0, len(a.nodes))
+    }
+    let ii = int(id)
+    cPokeI32Dom(a.fastParent.ptr(), ii, pi)
+    cPokeI32Dom(a.fastPrevSib.ptr(), ii, int(last))
+    cPokeByteDom(a.fastNodeType.ptr(), ii, 3)
+    cPokeI32Dom(a.fastTagId.ptr(), ii, int(KIND_TEXT))
+    if last != NONE_NODE {
+        a.nodes[int(last)].nextSibling = id
+        cPokeI32Dom(a.fastNextSib.ptr(), int(last), ii)
+    } else {
+        a.nodes[pi].firstChild = id
+        cPokeI32Dom(a.fastFirstChild.ptr(), pi, ii)
+    }
+    a.lastChild[pi] = id
+    cPokeI32Dom(a.fastLastChild.ptr(), pi, ii)
+    if (a.nodes[pi].flags & FLAG_HAS_SHADOW) != u16(0) { a.styleInvalidFull = true }
+    a.nodes[pi].flags |= (FLAG_DIRTY_LAYOUT | FLAG_DIRTY_STYLE_SUBTREE)
+    a.dirtyFlags[pi] |= (DIRTY_LAYOUT_SELF | DIRTY_LAYOUT_CHILD | DIRTY_STYLE_CHILD)
+    return id
+}
+
 pub fn (a: mut &DomArena) allocComment(slice: StrSlice): u32 {
     let tid = a.allocTextSlot(slice)
     return a.allocNode(KIND_COMMENT, u16(0), tid)
@@ -2213,6 +2333,11 @@ fn (a: &DomArena) isNodeSoftRecyclable(id: u32): bool {
         return false
     }
     let k = nd.tagOrKind
+    if k == KIND_TEXT { return true }
+    if k == TAG_LI || k == TAG_DIV || k == TAG_SPAN || k == TAG_INPUT ||
+       k == TAG_LABEL || k == TAG_BUTTON || k == TAG_A || k == TAG_P || k == TAG_UL {
+        return true
+    }
     if k == KIND_NONE || k == KIND_DOCUMENT || k == KIND_SHADOW_ROOT || k == KIND_DOCTYPE || k == KIND_DOC_FRAGMENT {
         return false
     }
@@ -2236,9 +2361,10 @@ fn (a: mut &DomArena) recycleNodeSlot(id: u32) {
     let k = nd.tagOrKind
     if k >= TAG_FIRST {
         var cur = nd.textOrAttr
+        let hasIds = a.idMap.size() > 0 && nd.treeScopeId == u16(0)
         while cur != NONE_ATTR {
             let nxt = a.attrs[int(cur)].nextAttr
-            if a.attrs[int(cur)].nameId == ATTR_ID && nd.treeScopeId == u16(0) && a.attrs[int(cur)].val.len > u32(0) {
+            if hasIds && a.attrs[int(cur)].nameId == ATTR_ID && a.attrs[int(cur)].val.len > u32(0) {
                 let idStr = a.sliceToStr(a.attrs[int(cur)].val)
                 match a.idMap.get(&idStr) {
                     Some(ex) { if ex == id { let _rm = a.idMap.remove(&idStr) } }
@@ -2249,8 +2375,12 @@ fn (a: mut &DomArena) recycleNodeSlot(id: u32) {
             a.freeAttrHead = cur
             cur = nxt
         }
-        if a.formValues.size() > 0 && a.formValues.has(&id) { let _rf = a.formValues.remove(&id) }
-        if a.imgSizes.size() > 0 && a.imgSizes.has(&id) { let _ri = a.imgSizes.remove(&id) }
+        if (k == TAG_INPUT || k == TAG_TEXTAREA || k == TAG_SELECT || k == TAG_OPTION) && a.formValues.size() > 0 && a.formValues.has(&id) {
+            let _rf = a.formValues.remove(&id)
+        }
+        if k == TAG_IMG && a.imgSizes.size() > 0 && a.imgSizes.has(&id) {
+            let _ri = a.imgSizes.remove(&id)
+        }
         if k == TAG_SVG || (nd.flags & FLAG_SVG_NS) != u16(0) { a.svgMutGen = a.svgMutGen +% u32(1) }
     } else if (k == KIND_TEXT || k == KIND_COMMENT || k == KIND_DOCTYPE) && nd.textOrAttr != NONE_TEXT {
         a.texts[int(nd.textOrAttr)] = emptySlice()
@@ -2694,6 +2824,11 @@ fn (a: mut &DomArena) linkAttrRaw(nodeId: u32, nameId: u16, val: StrSlice) {
     if nameId == ATTR_IS {
         a.nodeExtFlags[int(nodeId)] |= (EXT_FLAG_IS_CUSTOM_ELEMENT | EXT_FLAG_HAS_IS_ATTR)
     }
+}
+
+/// Fast parser path for freshly allocated nodes (FLAG_DIRTY_BLOOM already set).
+pub fn (a: mut &DomArena) addAttrParsed(nodeId: u32, nameId: u16, val: StrSlice) {
+    a.linkAttrRaw(nodeId, nameId, val)
 }
 
 /// Fast parser path: appends an attribute directly without scanning for duplicates.
