@@ -15,6 +15,7 @@ extern "c" fn cMunmapBc(addr: ptr, length: int): int as "munmap"
 extern "c" fn cPeekI32Bc(p: ptr, i: int): int as "lxllib_peek_i32"
 extern "c" fn cPokeI32Bc(p: ptr, i: int, v: int) as "lxllib_poke_i32"
 extern "c" fn cPtrAddrBc(p: ptr): int as "lxllib_ptr_addr"
+extern "c" fn cMemcpyBc(dst: int, src: int, n: int): int as "memcpy"
 
 // ---------------------------------------------------------------- Accumulator Bytecode Opcodes
 
@@ -252,14 +253,17 @@ pub type IcArena = record {
     pub usedBytes: int
     pub warmSyms: []u64
     pub warmAccSyms: []u64
-    pub cacheIr: []u64
+    pub cacheIr: ptr
 }
 
 pub fn newIcArena(): IcArena {
     let p = cMmapBc(nullPtr(), IC_ARENA_SIZE, 3, 0x4022, -1, 0) // RW, PRIVATE|ANON|NORESERVE
     let addr = cPtrAddrBc(p)
     if addr == 0 || addr == -1 { panic("js_bc: IC arena mmap failed") }
-    return IcArena{mem: p, memAddr: addr, usedBytes: 0, warmSyms: [], warmAccSyms: [], cacheIr: []}
+    // Bytes 0..31 hold an immutable 0xFF template for fast 1-call IC shape init; usedBytes starts at IC_BYTES.
+    for i in 0..8 { cPokeI32Bc(p, i, -1) }
+    let cir = cMmapBc(nullPtr(), IC_ARENA_SIZE >> 4, 3, 0x4022, -1, 0)
+    return IcArena{mem: p, memAddr: addr, usedBytes: IC_BYTES, warmSyms: [], warmAccSyms: [], cacheIr: cir}
 }
 
 pub fn (a: mut &IcArena) markSymWarm(sym: u32) {
@@ -299,6 +303,10 @@ pub fn (a: mut &IcArena) destroy() {
         a.mem = nullPtr()
         a.memAddr = 0
     }
+    if !isNull(a.cacheIr) {
+        let _r2 = cMunmapBc(a.cacheIr, IC_ARENA_SIZE >> 4)
+        a.cacheIr = nullPtr()
+    }
 }
 
 pub fn (a: mut &IcArena) allocIcs(count: int): int {
@@ -306,27 +314,17 @@ pub fn (a: mut &IcArena) allocIcs(count: int): int {
     let need = count * IC_BYTES
     if baseOff + need > IC_ARENA_SIZE { panic("js_bc: IC arena exhausted") }
     a.usedBytes += need
-    // Sentinel shapes[0..7] to 0xFFFFFFFF (SCHEMA_EMPTY == 0!); bytes 32..63 are already kernel-zeroed!
+    // Sentinel shapes[0..7] to 0xFFFFFFFF (SCHEMA_EMPTY == 0!); bytes 32..63 & cacheIr are kernel-zeroed!
     for k in 0..count {
-        let w = (baseOff + k * IC_BYTES) >> 2
-        cPokeI32Bc(a.mem, w + 0, -1)
-        cPokeI32Bc(a.mem, w + 1, -1)
-        cPokeI32Bc(a.mem, w + 2, -1)
-        cPokeI32Bc(a.mem, w + 3, -1)
-        cPokeI32Bc(a.mem, w + 4, -1)
-        cPokeI32Bc(a.mem, w + 5, -1)
-        cPokeI32Bc(a.mem, w + 6, -1)
-        cPokeI32Bc(a.mem, w + 7, -1)
+        let _m = cMemcpyBc(a.memAddr + baseOff + k * IC_BYTES, a.memAddr, 32)
     }
-    let needSlots = a.usedBytes >> 6
-    while len(a.cacheIr) < needSlots { append(mut &a.cacheIr, u64(0)) }
     return baseOff
 }
 
 pub fn (a: &IcArena) getCacheIr(icBaseOff: int, icIdx: int): u64 {
     let si = (icBaseOff >> 6) + icIdx
-    if si < 0 || si >= len(a.cacheIr) { return u64(0) }
-    return a.cacheIr[si]
+    if si < 0 || si >= (a.usedBytes >> 6) || isNull(a.cacheIr) { return u64(0) }
+    return u64(cPeekI32Bc(a.cacheIr, si) & 0xFFFFFFFF)
 }
 
 pub fn (a: &IcArena) hasCacheIrFlag(icBaseOff: int, icIdx: int, flag: u64): bool {
@@ -335,16 +333,16 @@ pub fn (a: &IcArena) hasCacheIrFlag(icBaseOff: int, icIdx: int, flag: u64): bool
 
 pub fn (a: mut &IcArena) orCacheIrFlags(icBaseOff: int, icIdx: int, flags: u64) {
     let si = (icBaseOff >> 6) + icIdx
-    if si >= 0 && si < len(a.cacheIr) {
-        a.cacheIr[si] = a.cacheIr[si] | flags
+    if si >= 0 && si < (a.usedBytes >> 6) && !isNull(a.cacheIr) {
+        cPokeI32Bc(a.cacheIr, si, cPeekI32Bc(a.cacheIr, si) | int(flags))
     }
 }
 
 pub fn (a: mut &IcArena) recordCacheIr(icBaseOff: int, icIdx: int, recipe: u64, flags: u64) {
     let si = (icBaseOff >> 6) + icIdx
-    if si >= 0 && si < len(a.cacheIr) {
-        let sticky = a.cacheIr[si] & (~CIR_OP_MASK)
-        a.cacheIr[si] = (sticky | flags) | (recipe & CIR_OP_MASK)
+    if si >= 0 && si < (a.usedBytes >> 6) && !isNull(a.cacheIr) {
+        let sticky = u64(cPeekI32Bc(a.cacheIr, si) & 0xFFFFFFFF) & (~CIR_OP_MASK)
+        cPokeI32Bc(a.cacheIr, si, int((sticky | flags) | (recipe & CIR_OP_MASK)))
     }
 }
 
@@ -404,7 +402,7 @@ pub fn (a: mut &IcArena) setStateFlags(icBaseOff: int, icIdx: int, st: u16, fl: 
     let byteOff = icBaseOff + icIdx * IC_BYTES + IC_OFF_STATE
     let oldSt = u16(u32(cPeekI32Bc(a.mem, byteOff >> 2) & 0xFFFFFFFF) & u32(0xFFFF))
     if st < oldSt {
-        for lane in int(st)..8 { a.setShape(icBaseOff, icIdx, lane, js_val.NO_SHAPE) }
+        let _m = cMemcpyBc(a.memAddr + icBaseOff + icIdx * IC_BYTES + int(st) * 4, a.memAddr, (8 - int(st)) * 4)
     }
     let nw = u32(st) | (u32(fl) << 16)
     cPokeI32Bc(a.mem, byteOff >> 2, int(js_val.u32BitsToI32(nw)))
