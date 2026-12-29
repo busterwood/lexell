@@ -132,6 +132,9 @@ SUPPORTED_NOTES = {
     "tee": "Handled by the Linux ABI dispatcher (non-destructive pipe→pipe byte duplication with `SPLICE_F_NONBLOCK` and `SIGPIPE`/`-EPIPE`).",
     "vmsplice": "Handled by the Linux ABI dispatcher (userspace `iovec` scatter/gather into/from pipe with `UIO_MAXIOV` and `SPLICE_F_NONBLOCK`).",
     "openat2": "Handled by the Linux ABI dispatcher (extensible `struct open_how` ABI, `RESOLVE_NO_XDEV`, `RESOLVE_NO_MAGICLINKS`, `RESOLVE_NO_SYMLINKS`, `RESOLVE_BENEATH`, `RESOLVE_IN_ROOT`, `RESOLVE_CACHED`, `O_EMPTYPATH`, `OPENAT2_REGULAR`).",
+    "mknod": "Handled by the Linux ABI dispatcher (`S_IFIFO` named FIFOs, `S_IFREG` regular files, `CAP_MKNOD`-gated `S_IFCHR`/`S_IFBLK` metadata nodes without arbitrary kernel device access, and `S_IFSOCK` on VFS `/` and `/mnt`).",
+    "mknodat": "Handled by the Linux ABI dispatcher (relative/dirfd `mknod(2)` for named FIFOs `S_IFIFO`, regular files `S_IFREG`, and `CAP_MKNOD`-gated device node metadata).",
+    "mseal": "Handled by the Linux ABI dispatcher (seals mapped PTE ranges against `munmap`, `mprotect`, `mremap`, `MAP_FIXED` overwrites, and `madvise(MADV_DONTNEED|MADV_FREE|MADV_REMOVE)` on read-only private anonymous mappings).",
     "setpriority": "Handled by the Linux ABI dispatcher; maps Linux nice values (`-20..19`) directly to WLM `EnclaveTag` QoS (`<0` → `QOS_LATENCY_SLA`, `0..9` → `QOS_INTERACTIVE`, `>=10` → `QOS_BATCH_BG`).",
     "ioprio_set": "Handled by the Linux ABI dispatcher; maps `IOPRIO_CLASS_RT`/`BE`/`IDLE` directly to WLM `EnclaveTag` QoS (`RT` → `QOS_LATENCY_SLA`, `BE 6..7`/`IDLE` → `QOS_BATCH_BG`).",
 }

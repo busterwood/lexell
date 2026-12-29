@@ -1024,7 +1024,7 @@ static void test_adversarial_regressions(pid_t parent_pid) {
  * ========================================================================= */
 static void test_syscall_abi_decollision(void) {
     /* Linux x86-64 numbers formerly shadowed by Lexell-native syscalls must return -ENOSYS */
-    const long linux_nums[] = {450, 451, 459, 462 /* mseal */, 465, 468};
+    const long linux_nums[] = {450, 451, 459, 463 /* setxattrat */, 465, 468};
     for (size_t i = 0; i < sizeof(linux_nums) / sizeof(linux_nums[0]); i++) {
         CHECK_ERR(syscall(linux_nums[i], 0L, 0L, 0L, 0L, 0L, 0L), ENOSYS,
                   "former native slot returns ENOSYS");

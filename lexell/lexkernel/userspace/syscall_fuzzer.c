@@ -116,6 +116,15 @@
 #ifndef __NR_openat2
 #define __NR_openat2 437
 #endif
+#ifndef __NR_mknod
+#define __NR_mknod 133
+#endif
+#ifndef __NR_mknodat
+#define __NR_mknodat 259
+#endif
+#ifndef __NR_mseal
+#define __NR_mseal 462
+#endif
 
 /* Lexell-native syscalls (1450..1481) */
 #define SYS_LEXELL_SETUP_RINGS      1450
@@ -791,7 +800,7 @@ static void run_phase2(void) {
 
     /* 2g. Unknown / unimplemented syscall numbers MUST return -ENOSYS (-38) */
     const uint64_t unimpl[] = {
-        450ULL, 451ULL, 453ULL, 454ULL, 455ULL, 458ULL, 462ULL, 464ULL, 465ULL, 468ULL,
+        450ULL, 451ULL, 453ULL, 454ULL, 455ULL, 458ULL, 463ULL, 464ULL, 465ULL, 468ULL,
         476ULL, 477ULL, 479ULL,
         1453ULL, 1454ULL, 1455ULL, 1458ULL, 1464ULL, 1476ULL, 1477ULL, 1479ULL,
         999ULL, 0xffffffffULL, 0xffffffffffffffffULL
@@ -829,6 +838,27 @@ static void run_phase2(void) {
             close(pfd[0]);
             close(pfd[1]);
         }
+    }
+
+    /* 2i. Bundle 8 (mknod / mknodat / mseal) adversarial rejection */
+    {
+        for (int i = 0; i < g_num_bad_addrs; i++) {
+            uint64_t p = g_bad_addrs[i].addr;
+            assert_kernel_never_ok("mknod(bad_path)", p, sc3(__NR_mknod, p, 0010644, 0));
+            assert_kernel_never_ok("mknodat(bad_path)", p, sc4(__NR_mknodat, (uint64_t)AT_FDCWD, p, 0010644, 0));
+            if (p == 0 || (p & 0xfffULL) != 0 || p >= 0x00007ffffffff000ULL) {
+                assert_kernel_never_ok("mseal(bad_addr)", p, sc3(__NR_mseal, p, 4096, 0));
+            }
+        }
+        assert_kernel_never_ok("mseal(kernel_base)", 0, sc3(__NR_mseal, 0xffff800000000000ULL, 4096, 0));
+        assert_kernel_never_ok("mseal(noncanonical)", 0, sc3(__NR_mseal, 0x0000800000000000ULL, 4096, 0));
+        assert_kernel_never_ok("mknodat(bad_dirfd)", 0, sc4(__NR_mknodat, 999999ULL, (uint64_t)(uintptr_t)"x", 0010644, 0));
+        assert_kernel_never_ok("mknodat(S_IFDIR)", 0, sc4(__NR_mknodat, (uint64_t)AT_FDCWD, (uint64_t)(uintptr_t)"/tmp/fuzz_mknod_dir", 0040755, 0));
+        assert_kernel_never_ok("mknod(trailing_slash)", 0, sc3(__NR_mknod, (uint64_t)(uintptr_t)"/tmp/fuzz_mknod_slash/", 0010644, 0));
+        assert_kernel_never_ok("mseal(unaligned)", 0, sc3(__NR_mseal, 0x1001, 4096, 0));
+        assert_kernel_never_ok("mseal(bad_flags)", 0, sc3(__NR_mseal, 0x100000ULL, 4096, 1));
+        assert_kernel_never_ok("mseal(wrap_len)", 0, sc3(__NR_mseal, 0x100000ULL, 0xfffffffffffff001ULL, 0));
+        assert_kernel_never_ok("mseal(unmapped)", 0, sc3(__NR_mseal, 0x00003f00deadb000ULL, 4096, 0));
     }
 
     check_ro_canary("phase2_end");

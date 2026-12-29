@@ -116,7 +116,7 @@ CASES: tuple[KselftestCase, ...] = (
         compiler="gcc",
         cflags=("-Imemfd",),
         gate=False,
-        note="test_create() passes; aborts in test_basic() because /proc/self/fd/<fd> is absent",
+        note="test_basic passes (/proc/self/fd); aborts in SEAL-EXEC because anon_inode mode is 00644 instead of 00777",
     ),
     KselftestCase(
         name="mm_map_fixed_noreplace",
@@ -125,6 +125,15 @@ CASES: tuple[KselftestCase, ...] = (
         cflags=(),
         gate=True,
         note="9/9 MAP_FIXED_NOREPLACE overlap (-EEXIST) and exact placement tests pass",
+    ),
+    KselftestCase(
+        name="mm_mseal",
+        sources=("mm/mseal_test.c",),
+        compiler="gcc",
+        cflags=("-Imm",),
+        timeout=90.0,
+        gate=True,
+        note="85 pass, 2 skip (pkey_alloc -ENOSYS 330), 0 fail (upstream torvalds/linux mm/mseal_test)",
     ),
     KselftestCase(
         name="futex_wait_timeout",
@@ -276,7 +285,7 @@ CASES: tuple[KselftestCase, ...] = (
         cwd="/mnt/exec_env",
         stage_execveat_env=True,
         gate=False,
-        note="37/54 pass; fails on mknodat (-ENOSYS 259), missing /bin/bash scripts & /proc/self/comm",
+        note="38/54 pass (mkfifo('pipe') passes); remaining fails need /bin/bash scripts & /proc/self/comm",
     ),
     KselftestCase(
         name="exec_non_regular",
@@ -284,7 +293,7 @@ CASES: tuple[KselftestCase, ...] = (
         compiler="gcc",
         cflags=("-D_GNU_SOURCE",),
         gate=False,
-        note="2/6 pass (S_IFDIR, S_IFSOCK -> EACCES); S_IFLNK lacks /bin/true and S_IFBLK/CHR/IFO hit mknodat (-ENOSYS 259)",
+        note="5/6 pass (S_IFDIR, S_IFBLK, S_IFCHR, S_IFIFO, S_IFSOCK -> EACCES); S_IFLNK lacks /bin/true",
     ),
     KselftestCase(
         name="exec_execve_basic",

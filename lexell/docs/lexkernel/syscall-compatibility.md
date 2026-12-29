@@ -8,8 +8,8 @@
 ## Summary
 
 - **Linux x86-64 ABI calls in table:** `386` (syscall numbers `0–472`; snapshot of Linux `asm/unistd_64.h`).
-- **Supported:** `254` (65.8%) — a matching dispatch arm exists in `kernel/syscall.lxl`.
-- **Not supported:** `132` (34.2%) — no Linux ABI handler.
+- **Supported:** `257` (66.6%) — a matching dispatch arm exists in `kernel/syscall.lxl`.
+- **Not supported:** `129` (33.4%) — no Linux ABI handler.
 - **Lexell-native syscalls:** `28` (listed [below](#lexell-native-syscalls-not-linux-abi); these are not Linux ABI calls).
 - **Linux numbers shadowed by Lexell-native syscalls:** `0`.
 
@@ -21,7 +21,7 @@
 - **Number collisions:** None. Lexell-native syscalls occupy numbers `1450–1485`, completely disjoint from the Linux x86-64 ABI (`0–472`). All unsupported Linux numbers return `-ENOSYS`.
 - Linux 32-bit `ia32` emulation is not implemented; this map covers the x86-64 ABI (`asm/unistd_64.h`) only. There is no Linux `ebpf`/netlink/netfilter stack; `setsockopt` implements only the socket options used by supported network software.
 
-## Supported Linux ABI calls (254)
+## Supported Linux ABI calls (257)
 
 The dispatched Linux syscalls in number order. The full table below maps every Linux x86-64 ABI number, including unsupported calls and their behavior.
 
@@ -37,7 +37,7 @@ symlink, readlink, chmod, fchmod, chown, fchown, lchown, umask, gettimeofday, ge
 sysinfo, times, getuid, getgid, setuid, setgid, geteuid, getegid, setpgid, getppid, getpgrp, setsid,
 setreuid, setregid, getgroups, setgroups, setresuid, getresuid, setresgid, getresgid, getpgid,
 setfsuid, setfsgid, getsid, capget, capset, rt_sigpending, rt_sigtimedwait, rt_sigqueueinfo,
-rt_sigsuspend, sigaltstack, utime, statfs, fstatfs, getpriority, setpriority, sched_setparam,
+rt_sigsuspend, sigaltstack, utime, mknod, statfs, fstatfs, getpriority, setpriority, sched_setparam,
 sched_getparam, sched_setscheduler, sched_getscheduler, sched_get_priority_max,
 sched_get_priority_min, sched_rr_get_interval, mlock, munlock, mlockall, munlockall, prctl,
 arch_prctl, setrlimit, chroot, sync, settimeofday, reboot, sethostname, gettid, readahead, setxattr,
@@ -46,14 +46,14 @@ removexattr, lremovexattr, fremovexattr, tkill, time, futex, sched_setaffinity, 
 epoll_create, getdents64, set_tid_address, fadvise64, timer_create, timer_settime, timer_gettime,
 timer_getoverrun, timer_delete, clock_settime, clock_gettime, clock_getres, clock_nanosleep,
 exit_group, epoll_wait, epoll_ctl, tgkill, utimes, waitid, ioprio_set, ioprio_get, inotify_init,
-inotify_add_watch, inotify_rm_watch, openat, mkdirat, fchownat, futimesat, newfstatat, unlinkat,
-renameat, linkat, symlinkat, readlinkat, fchmodat, faccessat, pselect6, ppoll, set_robust_list,
-get_robust_list, splice, tee, sync_file_range, vmsplice, utimensat, epoll_pwait, signalfd,
-timerfd_create, eventfd, fallocate, timerfd_settime, timerfd_gettime, accept4, signalfd4, eventfd2,
-epoll_create1, dup3, pipe2, inotify_init1, preadv, pwritev, rt_tgsigqueueinfo, recvmmsg, prlimit64,
-syncfs, sendmmsg, getcpu, renameat2, seccomp, getrandom, memfd_create, execveat, membarrier, mlock2,
-copy_file_range, preadv2, pwritev2, statx, rseq, pidfd_send_signal, pidfd_open, clone3, close_range,
-openat2, pidfd_getfd, faccessat2, epoll_pwait2, fchmodat2, fchroot
+inotify_add_watch, inotify_rm_watch, openat, mkdirat, mknodat, fchownat, futimesat, newfstatat,
+unlinkat, renameat, linkat, symlinkat, readlinkat, fchmodat, faccessat, pselect6, ppoll,
+set_robust_list, get_robust_list, splice, tee, sync_file_range, vmsplice, utimensat, epoll_pwait,
+signalfd, timerfd_create, eventfd, fallocate, timerfd_settime, timerfd_gettime, accept4, signalfd4,
+eventfd2, epoll_create1, dup3, pipe2, inotify_init1, preadv, pwritev, rt_tgsigqueueinfo, recvmmsg,
+prlimit64, syncfs, sendmmsg, getcpu, renameat2, seccomp, getrandom, memfd_create, execveat,
+membarrier, mlock2, copy_file_range, preadv2, pwritev2, statx, rseq, pidfd_send_signal, pidfd_open,
+clone3, close_range, openat2, pidfd_getfd, faccessat2, epoll_pwait2, fchmodat2, mseal, fchroot
 ```
 
 ## Full Linux x86-64 syscall table
@@ -163,7 +163,7 @@ openat2, pidfd_getfd, faccessat2, epoll_pwait2, fchmodat2, fchroot
 | 98 | `getrusage` | Supported | Handled by the Linux ABI dispatcher. |
 | 99 | `sysinfo` | Supported | Handled by the Linux ABI dispatcher. |
 
-### Syscalls 100–199 (68/100 supported)
+### Syscalls 100–199 (69/100 supported)
 
 | # | Linux syscall | LexKernel status | If called / LexKernel alternative |
 |---:|---|---|---|
@@ -200,7 +200,7 @@ openat2, pidfd_getfd, faccessat2, epoll_pwait2, fchmodat2, fchroot
 | 130 | `rt_sigsuspend` | Supported | Handled by the Linux ABI dispatcher. |
 | 131 | `sigaltstack` | Supported | Handled by the Linux ABI dispatcher. |
 | 132 | `utime` | Supported | Handled by the Linux ABI dispatcher. |
-| 133 | `mknod` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=133`. |
+| 133 | `mknod` | Supported | Handled by the Linux ABI dispatcher (`S_IFIFO` named FIFOs, `S_IFREG` regular files, `CAP_MKNOD`-gated `S_IFCHR`/`S_IFBLK` metadata nodes without arbitrary kernel device access, and `S_IFSOCK` on VFS `/` and `/mnt`). |
 | 134 | `uselib` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=134`. |
 | 135 | `personality` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=135`. |
 | 136 | `ustat` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=136`. |
@@ -268,7 +268,7 @@ openat2, pidfd_getfd, faccessat2, epoll_pwait2, fchmodat2, fchroot
 | 198 | `lremovexattr` | Supported | Handled by the Linux ABI dispatcher. |
 | 199 | `fremovexattr` | Supported | Handled by the Linux ABI dispatcher. |
 
-### Syscalls 200–299 (68/100 supported)
+### Syscalls 200–299 (69/100 supported)
 
 | # | Linux syscall | LexKernel status | If called / LexKernel alternative |
 |---:|---|---|---|
@@ -331,7 +331,7 @@ openat2, pidfd_getfd, faccessat2, epoll_pwait2, fchmodat2, fchroot
 | 256 | `migrate_pages` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=256`. No NUMA policy ABI is implemented. |
 | 257 | `openat` | Supported | Handled by the Linux ABI dispatcher. |
 | 258 | `mkdirat` | Supported | Handled by the Linux ABI dispatcher. |
-| 259 | `mknodat` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=259`. |
+| 259 | `mknodat` | Supported | Handled by the Linux ABI dispatcher (relative/dirfd `mknod(2)` for named FIFOs `S_IFIFO`, regular files `S_IFREG`, and `CAP_MKNOD`-gated device node metadata). |
 | 260 | `fchownat` | Supported | Handled by the Linux ABI dispatcher. |
 | 261 | `futimesat` | Supported | Handled by the Linux ABI dispatcher. |
 | 262 | `newfstatat` | Supported | Handled by the Linux ABI dispatcher. |
@@ -415,7 +415,7 @@ openat2, pidfd_getfd, faccessat2, epoll_pwait2, fchmodat2, fchroot
 | 335 | `uretprobe` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=335`. |
 | 336 | `uprobe` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=336`. |
 
-### Syscalls 400–472 (10/49 supported)
+### Syscalls 400–472 (11/49 supported)
 
 | # | Linux syscall | LexKernel status | If called / LexKernel alternative |
 |---:|---|---|---|
@@ -457,7 +457,7 @@ openat2, pidfd_getfd, faccessat2, epoll_pwait2, fchmodat2, fchroot
 | 459 | `lsm_get_self_attr` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=459`. |
 | 460 | `lsm_set_self_attr` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=460`. |
 | 461 | `lsm_list_modules` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=461`. |
-| 462 | `mseal` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=462`. |
+| 462 | `mseal` | Supported | Handled by the Linux ABI dispatcher (seals mapped PTE ranges against `munmap`, `mprotect`, `mremap`, `MAP_FIXED` overwrites, and `madvise(MADV_DONTNEED|MADV_FREE|MADV_REMOVE)` on read-only private anonymous mappings). |
 | 463 | `setxattrat` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=463`. No extended-attribute ABI is implemented. |
 | 464 | `getxattrat` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=464`. No extended-attribute ABI is implemented. |
 | 465 | `listxattrat` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=465`. No extended-attribute ABI is implemented. |

@@ -811,6 +811,10 @@ pub fn addResourceRefByKindWithFlags(core: mut &tcb.CoreLocal, kind: byte, targe
     } else if kind == tcb.FD_PIPE_WRITE {
         let pIdx = int(targetIdx) & pipe.PIPE_MASK
         core.pipes[pIdx].writers += 1
+    } else if kind == tcb.FD_PIPE_RDWR {
+        let pIdx = int(targetIdx) & pipe.PIPE_MASK
+        core.pipes[pIdx].readers += 1
+        core.pipes[pIdx].writers += 1
     } else if kind == tcb.FD_SOCKET {
         let sIdx = int(targetIdx)
         if sIdx >= 0 && sIdx < core.net.sockLoopEnd() && core.net.sockPtrRo(sIdx)[0].state == net.SOCK_MIGRATED {
@@ -895,11 +899,17 @@ pub fn duplicateTargetFdIntoCaller(
     return u64(newFd)
 }
 
+pub fn isPipeWriteClosed(core: &tcb.CoreLocal, pIdx: int): bool {
+    let pi = pIdx & pipe.PIPE_MASK
+    let isFifo = core.coldVa != 0 && arch.virtSlice[cold.CoreColdState](core.coldVa, 1)[0].fifoMeta[pi].kind != 0
+    return core.pipes[pi].writeEndClosed || (!isFifo && core.pipes[pi].isLocal && core.pipes[pi].writers == 0)
+}
+
 pub fn pipeIsEmpty(core: &tcb.CoreLocal, targetIdx: u16): i32 {
     let pIdx = int(targetIdx) & pipe.PIPE_MASK
     if !core.pipes[pIdx].allocated { return -1 }
     if core.pipes[pIdx].bufferedBytes() > 0 { return 0 }
-    return if core.pipes[pIdx].writers == 0 { 2 } else { 1 }
+    return if isPipeWriteClosed(core, pIdx) { 2 } else { 1 }
 }
 
 pub fn pipeWriteKernel(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, targetIdx: u16, bufPhys: u64, wLen: u32): u64 {
@@ -1059,7 +1069,7 @@ pub fn retryBlockedPipeReaders(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, pI
         }
         if !matched { continue }
         let avail = core.pipes[pi].bufferedBytes()
-        if avail > 0 || core.pipes[pi].writeEndClosed || core.pipes[pi].writers == 0 {
+        if avail > 0 || isPipeWriteClosed(core, pi) {
             match core.pipes[pi].reader {
                 pipe.PipeReader.ParkedPosix(rIdx, _, _) {
                     if rIdx == u16(t) { core.pipes[pi].reader = pipe.PipeReader.None }
@@ -1275,56 +1285,137 @@ pub fn removeFdFromAllEpolls(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, fd: 
     }
 }
 
+pub fn maybeDestroyUnusedFifoPipe(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, pIdx: int) {
+    if pIdx <= 0 || pIdx >= pipe.MAX_PIPES || !core.pipes[pIdx].allocated { return }
+    let hasWaiters = core.coldVa != 0 && arch.virtSlice[cold.CoreColdState](core.coldVa, 1)[0].fifoMeta[pIdx].openWaiters != 0
+    if !hasWaiters && core.pipes[pIdx].readers == 0 && core.pipes[pIdx].writers == 0 {
+        var wh = core.pipes[pIdx].waitHead
+        core.waitHeadUnlinkAll(pm, mut &wh, ring.WH_OBJ_PIPE, u16(pIdx))
+        core.pipes[pIdx].waitHead = wh
+        core.pipes[pIdx].destroy(mut &core.pool, pm)
+        freePipePktMode(core, pm, pIdx)
+        cold.clearFifoMeta(core, pIdx)
+    }
+}
+
+pub fn cancelFifoOpenWaiter(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, slot: int) {
+    match core.tcbPtrRo(slot)[0].cont {
+        tcb.SyscallCont.WaitReplay(cat, subKind, objId) {
+            if cat == byte(tcb.WAIT_CAT_PIPE) && subKind == tcb.REPLAY_FIFO_OPEN {
+                let pIdx = int(objId) & pipe.PIPE_MASK
+                let acc = (objId >> 8) & 3
+                if core.pipes[pIdx].allocated {
+                    if acc == 0 && core.pipes[pIdx].readers > 0 { core.pipes[pIdx].readers -= 1 }
+                    if acc == 1 && core.pipes[pIdx].writers > 0 { core.pipes[pIdx].writers -= 1 }
+                    if core.coldVa != 0 {
+                        let cd = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)
+                        if cd[0].fifoMeta[pIdx].openWaiters > 0 { cd[0].fifoMeta[pIdx].openWaiters -= 1 }
+                    }
+                    maybeDestroyUnusedFifoPipe(core, pm, pIdx)
+                }
+            }
+        }
+        else {}
+    }
+}
+
+pub fn cancelFifoOpenWaiterByObj(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, pIdx: int, acc: u32) {
+    let pi = pIdx & pipe.PIPE_MASK
+    if core.pipes[pi].allocated {
+        if acc == 0 && core.pipes[pi].readers > 0 { core.pipes[pi].readers -= 1 }
+        if acc == 1 && core.pipes[pi].writers > 0 { core.pipes[pi].writers -= 1 }
+        if core.coldVa != 0 {
+            let cd = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)
+            if cd[0].fifoMeta[pi].openWaiters > 0 { cd[0].fifoMeta[pi].openWaiters -= 1 }
+        }
+        maybeDestroyUnusedFifoPipe(core, pm, pi)
+    }
+}
+
+pub fn wakeFifoOpenWaiters(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, pIdx: int) {
+    if core.hasWaiters(tcb.WAIT_CAT_PIPE) {
+        var nextT = core.nextWaitingSlot(0)
+        while nextT >= 0 {
+            let t = nextT
+            nextT = core.nextWaitingSlot(t + 1)
+            var matched = false
+            var acc: u32 = 0
+            match core.tcbPtrRo(t)[0].state {
+                tcb.TaskState.Waiting {
+                    match core.tcbPtrRo(t)[0].cont {
+                        tcb.SyscallCont.WaitReplay(cat, subKind, objId) {
+                            if cat == byte(tcb.WAIT_CAT_PIPE) && subKind == tcb.REPLAY_FIFO_OPEN &&
+                               (int(objId) & pipe.PIPE_MASK) == pIdx {
+                                acc = (objId >> 8) & 3
+                                matched = true
+                            }
+                        }
+                        else {}
+                    }
+                }
+                else {}
+            }
+            if !matched { continue }
+            let ready = (acc == 0 && core.pipes[pIdx].writers > 0) || (acc == 1 && core.pipes[pIdx].readers > 0)
+            if !ready { continue }
+            if core.coldVa != 0 {
+                let cd = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)
+                if cd[0].fifoMeta[pIdx].openWaiters > 0 { cd[0].fifoMeta[pIdx].openWaiters -= 1 }
+            }
+            let meta = core.tcbPtrRo(t)[0].proxyAux
+            let fdFlags = byte((meta >> 16) & 0xff)
+            let extFlagsU = (meta >> 32) & F_GETFL_EXT_MASK
+            let kind = if acc == 0 { tcb.FD_PIPE_READ } else { tcb.FD_PIPE_WRITE }
+            let newFd = allocAndSetFd(core, pm, t, 0, tcb.FdEntry{kind: kind, flags: fdFlags, targetIdx: u16(pIdx), offset: 0})
+            if newFd < 0 {
+                if acc == 0 && core.pipes[pIdx].readers > 0 { core.pipes[pIdx].readers -= 1 }
+                if acc == 1 && core.pipes[pIdx].writers > 0 { core.pipes[pIdx].writers -= 1 }
+                maybeDestroyUnusedFifoPipe(core, pm, pIdx)
+                core.wakeTask(t, 0 -% u64(-newFd))
+            } else {
+                if extFlagsU != 0 { attachOpenExtFlags(core, pm, t, newFd, extFlagsU) }
+                core.wakeTask(t, u64(newFd))
+            }
+        }
+    }
+    if core.proxyWaiterCount > 0 { core.proxyRescan = 1 }
+}
+
+fn closePipeEndpoint(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, kind: byte, targetIdx: u16) {
+    let pIdx = int(targetIdx) & pipe.PIPE_MASK
+    if !core.pipes[pIdx].allocated { return }
+    let decRead = kind == tcb.FD_PIPE_READ || kind == tcb.FD_PIPE_RDWR
+    let decWrite = kind == tcb.FD_PIPE_WRITE || kind == tcb.FD_PIPE_RDWR
+    if decRead && core.pipes[pIdx].readers > 0 { core.pipes[pIdx].readers -= 1 }
+    if decWrite && core.pipes[pIdx].writers > 0 { core.pipes[pIdx].writers -= 1 }
+    if core.pipes[pIdx].isLocal {
+        if decRead && core.pipes[pIdx].readers == 0 {
+            core.pipes[pIdx].readEndClosed = true
+            retryBlockedPipeWriters(core, pm, pIdx)
+        }
+        if decWrite && core.pipes[pIdx].writers == 0 {
+            match core.pipes[pIdx].onRemoteCloseWrite() {
+                Some(readerTcbIdx) {
+                    let slot = int(readerTcbIdx)
+                    core.clearCont(slot)
+                    core.tcbPtr(slot)[0].regs.rax = u64(0)
+                    core.enqueueReadySlot(readerTcbIdx)
+                }
+                None {}
+            }
+            let _ = retryBlockedPipeReaders(core, pm, pIdx)
+        }
+        maybeDestroyUnusedFifoPipe(core, pm, pIdx)
+    }
+    notifyPipeEpoll(core, pm, pIdx)
+}
+
 pub fn closeResourceByKindWithFlags(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, kind0: byte, targetIdx0: u16, fdFlags0: byte) {
     var kind = kind0; var targetIdx = targetIdx0; var fdFlags = fdFlags0
     var auxQ: [4]u64 = [0; 4]; var qh = 0; var qt = 0; var curB = 0; var curK = 0
     while true {
-    if kind == tcb.FD_PIPE_READ {
-        let pIdx = int(targetIdx) & pipe.PIPE_MASK
-        if core.pipes[pIdx].allocated {
-            if core.pipes[pIdx].readers > 0 {
-                core.pipes[pIdx].readers -= 1
-            }
-            if core.pipes[pIdx].isLocal && core.pipes[pIdx].readers == 0 {
-                core.pipes[pIdx].readEndClosed = true
-                retryBlockedPipeWriters(core, pm, pIdx)
-                if core.pipes[pIdx].writers == 0 {
-                    var wh = core.pipes[pIdx].waitHead
-                    core.waitHeadUnlinkAll(pm, mut &wh, ring.WH_OBJ_PIPE, u16(pIdx))
-                    core.pipes[pIdx].waitHead = wh
-                    core.pipes[pIdx].destroy(mut &core.pool, pm)
-                    freePipePktMode(core, pm, pIdx)
-                }
-            }
-            notifyPipeEpoll(core, pm, pIdx)
-        }
-    } else if kind == tcb.FD_PIPE_WRITE {
-        let pIdx = int(targetIdx) & pipe.PIPE_MASK
-        if core.pipes[pIdx].allocated {
-            if core.pipes[pIdx].writers > 0 {
-                core.pipes[pIdx].writers -= 1
-            }
-            if core.pipes[pIdx].isLocal && core.pipes[pIdx].writers == 0 {
-                match core.pipes[pIdx].onRemoteCloseWrite() {
-                    Some(readerTcbIdx) {
-                        let slot = int(readerTcbIdx)
-                        core.clearCont(slot)
-                        core.tcbPtr(slot)[0].regs.rax = u64(0)
-                        core.enqueueReadySlot(readerTcbIdx)
-                    }
-                    None {}
-                }
-                let _ = retryBlockedPipeReaders(core, pm, pIdx)
-                if core.pipes[pIdx].readers == 0 {
-                    var wh = core.pipes[pIdx].waitHead
-                    core.waitHeadUnlinkAll(pm, mut &wh, ring.WH_OBJ_PIPE, u16(pIdx))
-                    core.pipes[pIdx].waitHead = wh
-                    core.pipes[pIdx].destroy(mut &core.pool, pm)
-                    freePipePktMode(core, pm, pIdx)
-                }
-            }
-            notifyPipeEpoll(core, pm, pIdx)
-        }
+    if kind == tcb.FD_PIPE_READ || kind == tcb.FD_PIPE_WRITE || kind == tcb.FD_PIPE_RDWR {
+        closePipeEndpoint(core, pm, kind, targetIdx)
     } else if kind == tcb.FD_SOCKET {
         closeSocketResource(core, pm, int(targetIdx), mut &auxQ, mut &qt)
     } else if kind == tcb.FD_EPOLL {
@@ -1904,6 +1995,25 @@ pub fn fdPollEventsByRes(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, ki
     return fdPollEventsNonEpoll(core, pm, idx, kind, targetIdx, offset)
 }
 
+fn pipePollEventsNonEpoll(core: &tcb.CoreLocal, kind: byte, targetIdx: u16): u32 {
+    let pIdx = int(targetIdx) & pipe.PIPE_MASK
+    if !core.pipes[pIdx].allocated { return POLLERR }
+    if kind == tcb.FD_PIPE_WRITE {
+        if core.pipes[pIdx].readEndClosed || core.pipes[pIdx].readers == 0 { return POLLERR | POLLHUP }
+        return if core.pipes[pIdx].freeSpace() > 0 { POLLOUT } else { 0 }
+    }
+    var ev: u32 = 0
+    if core.pipes[pIdx].bufferedBytes() > 0 { ev |= POLLIN }
+    if kind == tcb.FD_PIPE_RDWR {
+        if core.pipes[pIdx].freeSpace() > 0 { ev |= POLLOUT }
+        return ev
+    }
+    if isPipeWriteClosed(core, pIdx) {
+        ev |= POLLHUP
+    }
+    return ev
+}
+
 fn fdPollEventsNonEpoll(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, kind: byte, targetIdx: u16, offset: u32): u32 {
     if kind == tcb.FD_NONE {
         return POLLNVAL
@@ -1915,29 +2025,8 @@ fn fdPollEventsNonEpoll(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, kin
         }
         return ev
     }
-    if kind == tcb.FD_PIPE_READ {
-        let pIdx = int(targetIdx) & pipe.PIPE_MASK
-        if !core.pipes[pIdx].allocated {
-            return POLLERR
-        }
-        var ev: u32 = 0
-        if core.pipes[pIdx].bufferedBytes() > 0 {
-            ev |= POLLIN
-        }
-        if core.pipes[pIdx].writeEndClosed || (core.pipes[pIdx].isLocal && core.pipes[pIdx].writers == 0) {
-            ev |= POLLHUP
-        }
-        return ev
-    }
-    if kind == tcb.FD_PIPE_WRITE {
-        let pIdx = int(targetIdx) & pipe.PIPE_MASK
-        if !core.pipes[pIdx].allocated || core.pipes[pIdx].readEndClosed || core.pipes[pIdx].readers == 0 {
-            return POLLERR | POLLHUP
-        }
-        if core.pipes[pIdx].freeSpace() > 0 {
-            return POLLOUT
-        }
-        return 0
+    if kind == tcb.FD_PIPE_READ || kind == tcb.FD_PIPE_WRITE || kind == tcb.FD_PIPE_RDWR {
+        return pipePollEventsNonEpoll(core, kind, targetIdx)
     }
     if kind == tcb.FD_SOCKET {
         let sIdx = int(targetIdx)
@@ -2128,7 +2217,7 @@ pub fn enqueueLexFsResPollNotifyByLid(core: mut &tcb.CoreLocal, pm: arch.PhysMap
 }
 
 pub fn isWaitHeadKind(rk: byte, rid: u32): bool {
-    return rk == tcb.FD_SOCKET || rk == tcb.FD_EVENTFD || rk == tcb.FD_PIPE_READ || rk == tcb.FD_PIPE_WRITE ||
+    return rk == tcb.FD_SOCKET || rk == tcb.FD_EVENTFD || rk == tcb.FD_PIPE_READ || rk == tcb.FD_PIPE_WRITE || rk == tcb.FD_PIPE_RDWR ||
            rk == tcb.FD_PTY_MASTER || rk == tcb.FD_PTY_SLAVE || rk == tcb.FD_TIMERFD || rk == tcb.FD_PIDFD ||
            (rk == tcb.FD_LEXFS_FILE && (rid & LEXFS_RES_RID_FLAG) != 0)
 }
@@ -2141,7 +2230,7 @@ fn readLocalWaitHead(
     if rk == tcb.FD_SOCKET && int(rid) < core.net.sockLoopEnd() {
         outKind = ring.WH_OBJ_SOCK; outIdx = u16(rid); outWh = core.net.sockPtrRo(int(rid))[0].waitHead; return true
     }
-    if (rk == tcb.FD_PIPE_READ || rk == tcb.FD_PIPE_WRITE) && int(rid) < 16 {
+    if (rk == tcb.FD_PIPE_READ || rk == tcb.FD_PIPE_WRITE || rk == tcb.FD_PIPE_RDWR) && int(rid) < 16 {
         let p = int(rid) & pipe.PIPE_MASK
         outKind = ring.WH_OBJ_PIPE; outIdx = u16(p); outWh = core.pipes[p].waitHead; return true
     }
@@ -2351,6 +2440,10 @@ pub fn fillStatForNode(core: &tcb.CoreLocal, pm: arch.PhysMapper, nodeIdx: int, 
     lexfs.fillStatBuf(u32(nodeIdx + 100), n.mode, u64(n.size), nl, st)
     ring.putU32LE(st, 28, n.uid)
     ring.putU32LE(st, 32, n.gid)
+    let ft = n.mode & vfs.S_IFMT
+    if ft == vfs.S_IFCHR || ft == vfs.S_IFBLK {
+        ring.putU64LE(st, 40, n.dataAddr)
+    }
     if core.coldVa != 0 && cold.ofRo(core)[0].vfsTimesPhys != 0 && nodeIdx >= 0 && nodeIdx < vfs.VFS_MAX_NODES {
         let t = pm.sliceMut[VfsTimes](cold.ofRo(core)[0].vfsTimesPhys, vfs.VFS_MAX_NODES)[nodeIdx]
         lexfs.fillStatTimes(t.atimeSec, t.atimeNsec, t.mtimeSec, t.mtimeNsec, t.ctimeSec, t.ctimeNsec, st)
@@ -2503,11 +2596,20 @@ pub fn fillStatForFd(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, fe: tcb.FdEn
         fillStatForBlkdev(core, st)
     } else if fe.kind == tcb.FD_BLKDEV_B {
         fillStatForBlkdevB(core, st)
-    } else if fe.kind == tcb.FD_PIPE_READ || fe.kind == tcb.FD_PIPE_WRITE {
-        ring.putU64LE(st, 8, u64(10 + int(fe.targetIdx)))
-        ring.putU64LE(st, 16, 1)
-        ring.putU32LE(st, 24, 0x1180)
-        ring.putU64LE(st, 56, 4096)
+    } else if fe.kind == tcb.FD_PIPE_READ || fe.kind == tcb.FD_PIPE_WRITE || fe.kind == tcb.FD_PIPE_RDWR {
+        let pIdx = int(fe.targetIdx) & pipe.PIPE_MASK
+        if core.coldVa != 0 && cold.ofRo(core)[0].fifoMeta[pIdx].kind != 0 {
+            let fm = cold.ofRo(core)[0].fifoMeta[pIdx]
+            let ino = if fm.kind == 1 { u32(fm.id) + 100 } else { fm.id }
+            lexfs.fillStatBuf(ino, fm.mode, 0, 1, st)
+            ring.putU32LE(st, 28, fm.uid)
+            ring.putU32LE(st, 32, fm.gid)
+        } else {
+            ring.putU64LE(st, 8, u64(10 + int(fe.targetIdx)))
+            ring.putU64LE(st, 16, 1)
+            ring.putU32LE(st, 24, 0x1180)
+            ring.putU64LE(st, 56, 4096)
+        }
     } else if fe.kind == tcb.FD_SOCKET {
         ring.putU64LE(st, 8, u64(100 + int(fe.targetIdx)))
         ring.putU64LE(st, 16, 1)
@@ -2561,6 +2663,11 @@ pub fn statToStatx(st: &[byte], sx: mut &[byte]) {
     ring.putU32LE(sx, 104, u32(ring.getU64LE(st, 112) & 0xffff_ffff)) // stx_ctime.tv_nsec
     ring.putU64LE(sx, 112, ring.getU64LE(st, 88)) // stx_mtime.tv_sec
     ring.putU32LE(sx, 120, u32(ring.getU64LE(st, 96) & 0xffff_ffff)) // stx_mtime.tv_nsec
+    let rdev = ring.getU64LE(st, 40)
+    let rMaj = u32(((rdev >> 8) & 0xfff) | ((rdev >> 32) & ~u64(0xfff)))
+    let rMin = u32((rdev & 0xff) | ((rdev >> 12) & ~u64(0xff)))
+    ring.putU32LE(sx, 128, rMaj)
+    ring.putU32LE(sx, 132, rMin)
 }
 
 fn fillStatForPath(
@@ -3408,13 +3515,168 @@ fn sysOpenProcSysResolved(
     return None
 }
 
-pub fn sysOpenResolved(
+pub fn sweepPendingFifoPipes(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
+    if core.coldVa == 0 { return }
+    for p in 1..pipe.MAX_PIPES {
+        if core.pipes[p].allocated {
+            let fm = arch.virtSlice[cold.CoreColdState](core.coldVa, 1)[0].fifoMeta[p]
+            if fm.kind == byte(0xfe) && fm.openWaiters == 0 &&
+               core.pipes[p].readers == 0 && core.pipes[p].writers == 0 {
+                maybeDestroyUnusedFifoPipe(core, pm, p)
+            }
+        }
+    }
+}
+
+pub fn allocOrFindFifoPipe(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper,
+    kind: byte, lid: byte, id: u32, mode: u32, uid: u32, gid: u32
+): int {
+    sweepPendingFifoPipes(core, pm)
+    let existing = cold.findFifoPipeSlot(core, kind, lid, id)
+    if existing >= 0 { return existing }
+    var pSlot = -1
+    for p in 1..pipe.MAX_PIPES {
+        if !core.pipes[p].allocated { pSlot = p; break }
+    }
+    if pSlot < 0 { return -23 } // -ENFILE
+    var gen = core.pipes[pSlot].generation +% 1
+    if gen == 0 { gen = 1 }
+    match pipe.CorePipe.initInPlace(mut &core.pipes[pSlot], mut &core.pool, pm, gen) {
+        Ok(_) {}
+        Err(_) { return -12 } // -ENOMEM
+    }
+    core.pipes[pSlot].isLocal = true
+    core.pipes[pSlot].readers = 0
+    core.pipes[pSlot].writers = 0
+    core.pipes[pSlot].readEndClosed = false
+    core.pipes[pSlot].writeEndClosed = false
+    if core.coldVa != 0 {
+        let cd = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)
+        cd[0].fifoMeta[pSlot] = cold.FifoPipeMeta{
+            kind: kind, lid: lid, openWaiters: 0, id: id, mode: mode, uid: uid, gid: gid,
+            readerOpenSeq: 0, writerOpenSeq: 0
+        }
+    }
+    return pSlot
+}
+
+pub fn openFifoPipe(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int,
+    kind: byte, lid: byte, id: u32, mode: u32, uid: u32, gid: u32,
+    flags: u64, fdFlags: byte, allowPark: bool, isRemote: bool
+): u64 {
+    let pSlot = allocOrFindFifoPipe(core, pm, kind, lid, id, mode, uid, gid)
+    if pSlot < 0 { return 0 -% u64(-pSlot) }
+    let acc = flags & O_ACCMODE
+    let nonblock = (flags & O_NONBLOCK) != 0
+    let cd = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)
+    if acc == 2 {
+        core.pipes[pSlot].readers += 1
+        core.pipes[pSlot].writers += 1
+        core.pipes[pSlot].readEndClosed = false
+        core.pipes[pSlot].writeEndClosed = false
+        cd[0].fifoMeta[pSlot].readerOpenSeq += 1
+        cd[0].fifoMeta[pSlot].writerOpenSeq += 1
+        wakeFifoOpenWaiters(core, pm, pSlot)
+        if isRemote {
+            return (u64(1) << 32) | (u64(tcb.FD_PIPE_RDWR) << 8) | u64(pSlot)
+        }
+        let newFd = allocAndSetFd(core, pm, idx, 0, tcb.FdEntry{kind: tcb.FD_PIPE_RDWR, flags: fdFlags, targetIdx: u16(pSlot), offset: 0})
+        if newFd < 0 {
+            core.pipes[pSlot].readers -= 1
+            core.pipes[pSlot].writers -= 1
+            maybeDestroyUnusedFifoPipe(core, pm, pSlot)
+            return 0 -% u64(-newFd)
+        }
+        attachOpenExtFlags(core, pm, idx, newFd, flags)
+        return u64(newFd)
+    }
+    if acc == 1 {
+        if core.pipes[pSlot].readers == 0 {
+            if nonblock {
+                maybeDestroyUnusedFifoPipe(core, pm, pSlot)
+                return ~u64(5) // -ENXIO
+            }
+            if allowPark && !isRemote && core.hasDeliverableSignal(idx) {
+                maybeDestroyUnusedFifoPipe(core, pm, pSlot)
+                return ~u64(3) // -EINTR
+            }
+            core.pipes[pSlot].writers += 1
+            core.pipes[pSlot].writeEndClosed = false
+            cd[0].fifoMeta[pSlot].writerOpenSeq += 1
+            cd[0].fifoMeta[pSlot].openWaiters += 1
+            if !allowPark || isRemote {
+                return (u64(2) << 32) | (u64(fdFlags) << 24) | (u64(1) << 16) | u64(pSlot)
+            }
+            core.tcbPtr(idx)[0].proxyAux = ((flags & F_GETFL_EXT_MASK) << 32) | (u64(fdFlags) << 16) | (u64(1) << 8) | u64(pSlot)
+            core.tcbPtr(idx)[0].parkedSysno = u16(core.lastSyscallNo)
+            core.parkTask(idx, tcb.SyscallCont.WaitReplay {
+                cat: byte(tcb.WAIT_CAT_PIPE), subKind: tcb.REPLAY_FIFO_OPEN, objId: u32(pSlot) | (u32(1) << 8)
+            })
+            return ~u64(999)
+        }
+        core.pipes[pSlot].writers += 1
+        core.pipes[pSlot].writeEndClosed = false
+        cd[0].fifoMeta[pSlot].writerOpenSeq += 1
+        wakeFifoOpenWaiters(core, pm, pSlot)
+        if isRemote {
+            return (u64(1) << 32) | (u64(tcb.FD_PIPE_WRITE) << 8) | u64(pSlot)
+        }
+        let newFd = allocAndSetFd(core, pm, idx, 0, tcb.FdEntry{kind: tcb.FD_PIPE_WRITE, flags: fdFlags, targetIdx: u16(pSlot), offset: 0})
+        if newFd < 0 {
+            core.pipes[pSlot].writers -= 1
+            maybeDestroyUnusedFifoPipe(core, pm, pSlot)
+            return 0 -% u64(-newFd)
+        }
+        attachOpenExtFlags(core, pm, idx, newFd, flags)
+        return u64(newFd)
+    }
+    // O_RDONLY (acc == 0)
+    if core.pipes[pSlot].writers == 0 && !nonblock {
+        if allowPark && !isRemote && core.hasDeliverableSignal(idx) {
+            maybeDestroyUnusedFifoPipe(core, pm, pSlot)
+            return ~u64(3) // -EINTR
+        }
+        core.pipes[pSlot].readers += 1
+        core.pipes[pSlot].readEndClosed = false
+        cd[0].fifoMeta[pSlot].readerOpenSeq += 1
+        cd[0].fifoMeta[pSlot].openWaiters += 1
+        if !allowPark || isRemote {
+            return (u64(2) << 32) | (u64(fdFlags) << 24) | u64(pSlot)
+        }
+        core.tcbPtr(idx)[0].proxyAux = ((flags & F_GETFL_EXT_MASK) << 32) | (u64(fdFlags) << 16) | u64(pSlot)
+        core.tcbPtr(idx)[0].parkedSysno = u16(core.lastSyscallNo)
+        core.parkTask(idx, tcb.SyscallCont.WaitReplay {
+            cat: byte(tcb.WAIT_CAT_PIPE), subKind: tcb.REPLAY_FIFO_OPEN, objId: u32(pSlot)
+        })
+        return ~u64(999)
+    }
+    core.pipes[pSlot].readers += 1
+    core.pipes[pSlot].readEndClosed = false
+    cd[0].fifoMeta[pSlot].readerOpenSeq += 1
+    wakeFifoOpenWaiters(core, pm, pSlot)
+    if isRemote {
+        return (u64(1) << 32) | (u64(tcb.FD_PIPE_READ) << 8) | u64(pSlot)
+    }
+    let newFd = allocAndSetFd(core, pm, idx, 0, tcb.FdEntry{kind: tcb.FD_PIPE_READ, flags: fdFlags, targetIdx: u16(pSlot), offset: 0})
+    if newFd < 0 {
+        core.pipes[pSlot].readers -= 1
+        maybeDestroyUnusedFifoPipe(core, pm, pSlot)
+        return 0 -% u64(-newFd)
+    }
+    attachOpenExtFlags(core, pm, idx, newFd, flags)
+    return u64(newFd)
+}
+
+pub fn sysOpenResolvedEx(
     core: mut &tcb.CoreLocal,
     pm: arch.PhysMapper,
     idx: int,
     normSlice: &[byte],
     flags: u64,
-    mode: u64
+    mode: u64,
+    allowPark: bool
 ): u64 {
     if (flags & O_CREAT) != 0 && (flags & O_DIRECTORY) == 0 && core.lastRawPathLen > 0 {
         let rawBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(2) * 4096, 4096)
@@ -3440,7 +3702,18 @@ pub fn sysOpenResolved(
         Some(rv) { return rv }
         None {}
     }
-    return sysOpenVfsResolved(core, pm, idx, normSlice, flags, mode, fdFlags)
+    return sysOpenVfsResolved(core, pm, idx, normSlice, flags, mode, fdFlags, allowPark)
+}
+
+pub fn sysOpenResolved(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    idx: int,
+    normSlice: &[byte],
+    flags: u64,
+    mode: u64
+): u64 {
+    return sysOpenResolvedEx(core, pm, idx, normSlice, flags, mode, true)
 }
 
 fn sysOpenVfsResolved(
@@ -3450,7 +3723,8 @@ fn sysOpenVfsResolved(
     normSlice: &[byte],
     flags: u64,
     mode: u64,
-    fdFlags: byte
+    fdFlags: byte,
+    allowPark: bool
 ): u64 {
     let isOPath = (flags & O_PATH) != 0
     let isRegOnly = (flags & OPENAT2_REGULAR) != 0
@@ -3487,13 +3761,14 @@ fn sysOpenVfsResolved(
             if (flags & O_DIRECTORY) != 0 { return ~u64(19) }
             if isRegOnly { return ~u64(133) }
         } else {
+            let ndMode = core.vfs.nodesRo()[nodeIdx].mode
+            let ndFtype = ndMode & vfs.S_IFMT
             if !isOPath {
                 let acc = flags & O_ACCMODE
                 var wantBits: u32 = if acc == 0 { 4 } else if acc == 1 { 2 } else { 6 }
-                if (flags & O_TRUNC) != 0 { wantBits |= 2 }
-                let ndUid  = core.vfs.nodesRo()[nodeIdx].uid
-                let ndGid  = core.vfs.nodesRo()[nodeIdx].gid
-                let ndMode = core.vfs.nodesRo()[nodeIdx].mode
+                if (flags & O_TRUNC) != 0 && ndFtype == vfs.S_IFREG { wantBits |= 2 }
+                let ndUid = core.vfs.nodesRo()[nodeIdx].uid
+                let ndGid = core.vfs.nodesRo()[nodeIdx].gid
                 if !taskDacCheckCreds(core, pm, idx, openEuid, openEgid, ndUid, ndGid, ndMode, wantBits) {
                     return ~u64(12) // -EACCES
                 }
@@ -3507,7 +3782,21 @@ fn sysOpenVfsResolved(
                 if (flags & O_DIRECTORY) != 0 {
                     return ~u64(19) // -ENOTDIR
                 }
-                if !isOPath && (flags & O_TRUNC) != 0 && (flags & O_ACCMODE) != 0 {
+                if ndFtype != vfs.S_IFREG {
+                    if isRegOnly { return ~u64(133) }
+                    if !isOPath {
+                        if ndFtype == vfs.S_IFIFO {
+                            return openFifoPipe(
+                                core, pm, idx, byte(1), byte(0), u32(nodeIdx),
+                                ndMode, core.vfs.nodesRo()[nodeIdx].uid, core.vfs.nodesRo()[nodeIdx].gid,
+                                flags, fdFlags, allowPark, false
+                            )
+                        }
+                        if ndFtype == vfs.S_IFCHR || ndFtype == vfs.S_IFBLK || ndFtype == vfs.S_IFSOCK {
+                            return ~u64(5) // -ENXIO
+                        }
+                    }
+                } else if !isOPath && (flags & O_TRUNC) != 0 && (flags & O_ACCMODE) != 0 {
                     core.vfs.truncateFile(mut &core.pool, pm, nodeIdx)
                     touchVfsNodeNow(core, pm, nodeIdx, false, true, true)
                     if core.execCachePhys != 0 { elf.invalidateExecCache(mut &core.pool, pm, mut &core.execCachePhys) }
@@ -3534,14 +3823,15 @@ fn sysOpenVfsResolved(
     return u64(newFd)
 }
 
-pub fn sysOpen(
+pub fn sysOpenEx(
     core: mut &tcb.CoreLocal,
     pm: arch.PhysMapper,
     idx: int,
     dirfdU64: u64,
     pathVa: u64,
     flags: u64,
-    mode: u64
+    mode: u64,
+    allowPark: bool
 ): u64 {
     if (flags & __O_TMPFILE_BIT) != 0 {
         if (flags & O_DIRECTORY) == 0 || (flags & O_CREAT) != 0 {
@@ -3581,7 +3871,19 @@ pub fn sysOpen(
             return sysOpenEmptyPath(core, pm, idx, u64(mFd), flags)
         }
     }
-    return sysOpenResolved(core, pm, idx, normSlice, flags, mode)
+    return sysOpenResolvedEx(core, pm, idx, normSlice, flags, mode, allowPark)
+}
+
+pub fn sysOpen(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    idx: int,
+    dirfdU64: u64,
+    pathVa: u64,
+    flags: u64,
+    mode: u64
+): u64 {
+    return sysOpenEx(core, pm, idx, dirfdU64, pathVa, flags, mode, true)
 }
 
 pub fn statResourceByKind(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, cr3: u64, kind: byte, resId: u16, statVa: u64): u64 {
@@ -3852,7 +4154,7 @@ pub fn sysLseek(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: u64
     if isOPathFd(core, pm, idx, int(fd)) {
         return ~u64(8) // -EBADF
     }
-    if fe.kind == tcb.FD_PIPE_READ || fe.kind == tcb.FD_PIPE_WRITE || fe.kind == tcb.FD_SERIAL ||
+    if fe.kind == tcb.FD_PIPE_READ || fe.kind == tcb.FD_PIPE_WRITE || fe.kind == tcb.FD_PIPE_RDWR || fe.kind == tcb.FD_SERIAL ||
        fe.kind == tcb.FD_PTY_MASTER || fe.kind == tcb.FD_PTY_SLAVE || fe.kind == tcb.FD_PS2_RAW ||
        fe.kind == tcb.FD_SOCKET || fe.kind == tcb.FD_EPOLL || fe.kind == tcb.FD_EVENTFD ||
        fe.kind == tcb.FD_SIGNALFD || fe.kind == tcb.FD_TIMERFD || fe.kind == tcb.FD_INOTIFY || fe.kind == tcb.FD_PIDFD {
@@ -4084,7 +4386,7 @@ pub fn sysFcntl(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: u64
         if (fl & tcb.FD_FLAG_NONBLOCK) != 0 {
             ret |= O_NONBLOCK
         }
-        if (fe.kind == tcb.FD_PIPE_READ || fe.kind == tcb.FD_PIPE_WRITE) && isPipePacketMode(core, int(fe.targetIdx) & pipe.PIPE_MASK) {
+        if (fe.kind == tcb.FD_PIPE_READ || fe.kind == tcb.FD_PIPE_WRITE || fe.kind == tcb.FD_PIPE_RDWR) && isPipePacketMode(core, int(fe.targetIdx) & pipe.PIPE_MASK) {
             ret |= u64(0x4000)
         }
         let ofdIdFl = core.getFdOfdId(pm, core.fdOwner(idx), int(fd))
@@ -4241,6 +4543,59 @@ pub fn sysChdir(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, pathVa:
     }
     let clen = stripChrootPrefix(core, pm, idx, normBuf, int(nlen))
     return if core.setTcbCwd(pm, idx, &normBuf[0..clen]) { 0 } else { ~u64(11) }
+}
+
+pub fn hasCapMknod(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int): bool {
+    let tp = core.tcbPtrRo(idx)
+    var ok = tp[0].euid == 0 && tp[0].caps != 0
+    if core.coldVa != 0 && cold.ofRo(core)[0].taskAuxDirPhys != 0 {
+        let aux = cold.getTaskAux(core, pm, idx)
+        if aux.capValid != 0 {
+            ok = (aux.capEff & (u64(1) << 27)) != 0
+        }
+    }
+    return ok
+}
+
+pub fn sysMknod(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, dirfdU64: u64, pathVa: u64, mode: u64, dev: u64): u64 {
+    let rawType = u32(mode & u64(vfs.S_IFMT))
+    let ftype = if rawType == 0 { vfs.S_IFREG } else { rawType }
+    if ftype != vfs.S_IFREG && ftype != vfs.S_IFIFO &&
+       ftype != vfs.S_IFCHR && ftype != vfs.S_IFBLK && ftype != vfs.S_IFSOCK {
+        return ~u64(21) // -EINVAL
+    }
+    if (ftype == vfs.S_IFCHR || ftype == vfs.S_IFBLK) && !hasCapMknod(core, pm, idx) {
+        return ~u64(0) // -EPERM
+    }
+    let normBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(0) * 4096, 4096)
+    let nlen = resolveUserPathEx(core, pm, idx, dirfdU64, pathVa, false, normBuf)
+    if nlen < 0 {
+        return 0 -% u64(-nlen)
+    }
+    if core.lastRawPathLen > 0 {
+        let rawBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(2) * 4096, 4096)
+        if rawBuf[int(core.lastRawPathLen) - 1] == byte('/') {
+            let ex = core.vfs.find(&normBuf[0..int(nlen)])
+            return if ex >= 0 { ~u64(16) } else { ~u64(1) } // -EEXIST / -ENOENT
+        }
+    }
+    let normSlice = &normBuf[0..int(nlen)]
+    if procfs.isSysPrefix(normSlice) || procfs.isProcPrefix(normSlice) { return ~u64(29) } // -EROFS
+    let pxRes = checkVfsParentPerm(core, idx, normSlice, 1) // X
+    if pxRes < 0 { return 0 -% u64(-pxRes) }
+    if core.vfs.find(normSlice) >= 0 { return ~u64(16) } // -EEXIST
+    let pRes = checkVfsParentPerm(core, idx, normSlice, 3) // W|X
+    if pRes < 0 { return 0 -% u64(-pRes) }
+    let maskedPerm = u32(mode & 0x0fff) & ~core.tcbPtr(idx)[0].umask
+    let res = core.vfs.createNode(normSlice, ftype | maskedPerm, dev)
+    if res >= 0 {
+        core.vfs.nodes()[res].uid = cold.getFsuid(core, pm, idx)
+        core.vfs.nodes()[res].gid = cold.getFsgid(core, pm, idx)
+        touchVfsNodeNow(core, pm, res, true, true, true)
+        inotifyNotifyPath(core, pm, normSlice, u32(0x100), false, u32(0))
+        return 0
+    }
+    return 0 -% u64(-res)
 }
 
 pub fn sysMkdir(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, dirfdU64: u64, pathVa: u64, mode: u64): u64 {
@@ -4422,6 +4777,8 @@ pub fn sysTruncate(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, path
         return ~u64(1) // -ENOENT
     }
     let nd = core.vfs.nodesRo()[nodeIdx]
+    if nd.isDir { return ~u64(20) } // -EISDIR
+    if (nd.mode & vfs.S_IFMT) != vfs.S_IFREG { return ~u64(21) } // -EINVAL
     if !taskDacCheckCreds(core, pm, idx, cold.getFsuid(core, pm, idx), cold.getFsgid(core, pm, idx), nd.uid, nd.gid, nd.mode, 2) {
         return ~u64(12) // -EACCES
     }
@@ -4480,7 +4837,7 @@ pub fn sysFallocate(
     let fe = core.getFd(pm, idx, int(fd))
     if fe.kind == tcb.FD_NONE { return ~u64(8) }
     if isOPathFd(core, pm, idx, int(fd)) { return ~u64(8) }
-    if fe.kind == tcb.FD_PIPE_READ || fe.kind == tcb.FD_PIPE_WRITE || fe.kind == tcb.FD_SOCKET {
+    if fe.kind == tcb.FD_PIPE_READ || fe.kind == tcb.FD_PIPE_WRITE || fe.kind == tcb.FD_PIPE_RDWR || fe.kind == tcb.FD_SOCKET {
         return ~u64(28) // -ESPIPE
     }
     if (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 0 { return ~u64(8) }
@@ -4583,6 +4940,7 @@ pub fn sysRename(
     let wasDir = (oldNode >= 0) && core.vfs.nodesRo()[oldNode].isDir
     let res = core.vfs.renameEx(mut &core.pool, pm, oldSlice, newSlice, flags)
     if res == 0 {
+        if dstNode >= 0 && (flags & u64(2)) == 0 { cold.unlinkFifoMeta(core, byte(1), byte(0), u32(dstNode)) }
         if core.execCachePhys != 0 { elf.invalidateExecCache(mut &core.pool, pm, mut &core.execCachePhys) }
         if core.vfsRoCachePhys != 0 { elf.invalidateVfsRoCache(mut &core.pool, pm, mut &core.vfsRoCachePhys) }
         if inotifyWatchCount(core, pm) > 0 {
@@ -4668,7 +5026,7 @@ pub fn sysReadlink(
             } else {
                 let s: &str = "/proc"; for i in 0..5 { tgtBuf[i] = s.bytes()[i] }; tLen = 5
             }
-        } else if tFe.kind == tcb.FD_PIPE_READ || tFe.kind == tcb.FD_PIPE_WRITE {
+        } else if tFe.kind == tcb.FD_PIPE_READ || tFe.kind == tcb.FD_PIPE_WRITE || tFe.kind == tcb.FD_PIPE_RDWR {
             let s: &str = "pipe:["; for i in 0..6 { tgtBuf[i] = s.bytes()[i] }; tLen = 6
             procfs.appendU64(tgtBuf, mut &tLen, u64(tFe.targetIdx) & 15)
             tgtBuf[tLen] = byte(']'); tLen += 1
@@ -4838,7 +5196,7 @@ pub fn sysIoctl(
             return ~u64(13) // -EFAULT
         }
         var avail: u32 = 0
-        if kind == tcb.FD_PIPE_READ {
+        if kind == tcb.FD_PIPE_READ || kind == tcb.FD_PIPE_RDWR {
             let pIdx = int(fe.targetIdx) & pipe.PIPE_MASK
             if !core.pipes[pIdx].allocated {
                 return ~u64(8) // -EBADF
@@ -4953,6 +5311,7 @@ pub fn sysUnlink(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, dirfdU
     let wasDir = expectDir || (tIdx >= 0 && core.vfs.nodesRo()[tIdx].isDir)
     let res = core.vfs.unlink(mut &core.pool, pm, normSlice, expectDir)
     if res == 0 {
+        if tIdx >= 0 { cold.unlinkFifoMeta(core, byte(1), byte(0), u32(tIdx)) }
         if core.execCachePhys != 0 { elf.invalidateExecCache(mut &core.pool, pm, mut &core.execCachePhys) }
         if core.vfsRoCachePhys != 0 { elf.invalidateVfsRoCache(mut &core.pool, pm, mut &core.vfsRoCachePhys) }
         inotifyNotifyPath(core, pm, normSlice, u32(0x200), wasDir, u32(0))
