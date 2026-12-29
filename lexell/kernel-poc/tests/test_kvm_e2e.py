@@ -6031,6 +6031,7 @@ def test_gate_ipv6(tmpdir: Path, kbuild: Path) -> None:
         "[ipv6_test] PASS Test 1: native [::1] TCP + getsockname/getpeername + IPPROTO_IPV6 sockopts",
         "[ipv6_test] PASS Test 2 & 3: dual-stack [::] (IPv4 ::ffff:127.0.0.1 + [::1]) & IPV6_V6ONLY=1",
         "[ipv6_test] PASS Test 4: AF_INET6 UDP loopback, dual-stack IPv4->IPv6 UDP & sendmsg/recvmsg",
+        "[ipv6_test] PASS Test 4b: UDP datagrams wait in turn",
         "[ipv6_test] PASS Test 5: 2-vCPU cross-core [::1] + dual-stack TCP loopback + epoll_wait (4 KiB x2)",
         "GATE IPV6 PASS: AF_INET6 + dual-stack + V6ONLY + UDP6 + 2-vCPU cross-core epoll OK",
         "[core 0] process exited cleanly with status 0",

@@ -1897,6 +1897,80 @@ pub fn (net: mut &CoreNet) setSockBufSize(
     return 0
 }
 
+// ---- a UDP socket's datagrams -------------------------------------------------
+// The one that is read next lies at the front of the receive ring, udpMsgLen bytes, with
+// its source in the socket. Those that came after it wait behind it in order, each at an
+// 8-byte boundary after a header; rxTail is the end of them all. A kernel from before reads
+// the front one and drops the rest, so a swap of kernels either way loses only those.
+pub const UDP_QUEUE_BYTES: int = 16384  // what may wait, the front one included
+const UDP_QHDR: int = 32                // length u32, IPv4 source u32, port u16, 6 free, IPv6 source 16
+
+// Puts a datagram in the socket's ring `rxP`. One that finds no room is dropped, but the
+// front one may be of any length.
+fn (net: mut &CoreNet) udpEnqueue(
+    pm: arch.PhysMapper, sockIdx: int, rxP: u64, data: &[byte], srcIp: u32, srcIp6: Ipv6Addr, srcPort: u16
+) {
+    let n = len(data)
+    let ring = pm.sliceMut[byte](rxP, SOCK_BUF_SIZE)
+    let s = net.sockPtrRo(sockIdx)[0]
+    if s.rxTail == s.rxHead {
+        for i in 0..n { ring[i] = data[i] }
+        if true {
+            let sMut = net.sockPtr(sockIdx)
+            sMut[0].rxHead     = u32(0)
+            sMut[0].rxTail     = u32(n)
+            sMut[0].udpSrcIp   = srcIp
+            sMut[0].udpSrcPort = srcPort
+            sMut[0].udpMsgLen  = u16(n)
+        }
+        if net.hasSockExt(sockIdx) { net.sockExtPtr(sockIdx)[0].udpSrcIp6 = srcIp6 }
+        return
+    }
+    let at = (int(s.rxTail) + 7) & ~7
+    if at + UDP_QHDR + n > UDP_QUEUE_BYTES { return }
+    let head = pm.sliceMut[u32](rxP + u64(at), 2)
+    head[0] = u32(n)
+    head[1] = srcIp
+    pm.sliceMut[u16](rxP + u64(at + 8), 1)[0] = srcPort
+    for i in 0..16 { ring[at + 16 + i] = srcIp6.b[i] }
+    for i in 0..n { ring[at + UDP_QHDR + i] = data[i] }
+    net.sockPtr(sockIdx)[0].rxTail = u32(at + UDP_QHDR + n)
+}
+
+// The front datagram has been read: the next one, if there is one, takes its place.
+pub fn (net: mut &CoreNet) udpPop(pm: arch.PhysMapper, sockIdx: int) {
+    let s = net.sockPtrRo(sockIdx)[0]
+    let end = int(s.rxTail)
+    let at = (int(s.udpMsgLen) + 7) & ~7
+    if end < at + UDP_QHDR {
+        let sMut = net.sockPtr(sockIdx)
+        sMut[0].udpMsgLen = u16(0)
+        sMut[0].rxHead    = u32(0)
+        sMut[0].rxTail    = u32(0)
+        return
+    }
+    let rxP = s.rxBufPhys
+    let head = pm.sliceMut[u32](rxP + u64(at), 2)
+    let n = int(head[0])
+    let srcIp = head[1]
+    let srcPort = pm.sliceMut[u16](rxP + u64(at + 8), 1)[0]
+    var srcIp6 = ipv6Zero()
+    let ring = pm.sliceMut[byte](rxP, SOCK_BUF_SIZE)
+    for i in 0..16 { srcIp6.b[i] = ring[at + 16 + i] }
+    // Down to the front, in words: the source is 8-aligned and above the destination.
+    let src = at + UDP_QHDR
+    let words = pm.sliceMut[u64](rxP, SOCK_BUF_SIZE / 8)
+    for i in 0..((end - src + 7) / 8) { words[i] = words[src / 8 + i] }
+    if true {
+        let sMut = net.sockPtr(sockIdx)
+        sMut[0].udpMsgLen  = u16(n)
+        sMut[0].rxTail     = u32(end - src)
+        sMut[0].udpSrcIp   = srcIp
+        sMut[0].udpSrcPort = srcPort
+    }
+    if net.hasSockExt(sockIdx) { net.sockExtPtr(sockIdx)[0].udpSrcIp6 = srcIp6 }
+}
+
 pub fn (net: mut &CoreNet) ensureRxBuf(pool: mut &pmm.FramePool, pm: arch.PhysMapper, sockIdx: int): u64 {
     let cur = net.sockPtrRo(sockIdx)[0].rxBufPhys
     if cur != 0 { return cur }
@@ -5482,19 +5556,7 @@ fn (net: mut &CoreNet) udpSendToLoopback(
     let copyLen = if plen > SOCK_BUF_SIZE { SOCK_BUF_SIZE } else { plen }
     let rxP     = net.ensureRxBuf(pool, pm, dstIdx)
     if rxP == 0 { return -12 }
-    let ring    = pm.sliceMut[byte](rxP, SOCK_BUF_SIZE)
-    for i in 0..copyLen { ring[i] = data[i] }
-    if true {
-        let sMut = net.sockPtr(dstIdx)
-        sMut[0].rxHead     = 0
-        sMut[0].rxTail     = u32(copyLen)
-        sMut[0].udpSrcIp   = dstIp
-        sMut[0].udpSrcPort = srcPort
-        sMut[0].udpMsgLen  = u16(copyLen)
-    }
-    if net.hasSockExt(dstIdx) {
-        net.sockExtPtr(dstIdx)[0].udpSrcIp6 = ipv6FromV4(dstIp)
-    }
+    net.udpEnqueue(pm, dstIdx, rxP, &data[0..copyLen], dstIp, ipv6FromV4(dstIp), srcPort)
     net.recordEpollNotify(dstIdx)
     return i32(copyLen)
 }
@@ -5664,10 +5726,7 @@ pub fn (net: mut &CoreNet) udpRecvFrom(
     }
     srcIpOut   = s0.udpSrcIp
     srcPortOut = s0.udpSrcPort
-    let sMut = net.sockPtr(sockIdx)
-    sMut[0].udpMsgLen = u16(0)
-    sMut[0].rxHead    = u32(0)
-    sMut[0].rxTail    = u32(0)
+    net.udpPop(pm, sockIdx)
     return i32(take)
 }
 
@@ -5680,19 +5739,7 @@ fn (net: mut &CoreNet) udpSendToLoopback6(
     let copyLen = if plen > SOCK_BUF_SIZE { SOCK_BUF_SIZE } else { plen }
     let rxP     = net.ensureRxBuf(pool, pm, dstIdx)
     if rxP == 0 { return -12 }
-    let ring    = pm.sliceMut[byte](rxP, SOCK_BUF_SIZE)
-    for i in 0..copyLen { ring[i] = data[i] }
-    if true {
-        let sMut = net.sockPtr(dstIdx)
-        sMut[0].rxHead     = 0
-        sMut[0].rxTail     = u32(copyLen)
-        sMut[0].udpSrcIp   = u32(0)
-        sMut[0].udpSrcPort = srcPort
-        sMut[0].udpMsgLen  = u16(copyLen)
-    }
-    if net.hasSockExt(dstIdx) {
-        net.sockExtPtr(dstIdx)[0].udpSrcIp6 = dstIp6
-    }
+    net.udpEnqueue(pm, dstIdx, rxP, &data[0..copyLen], u32(0), dstIp6, srcPort)
     net.recordEpollNotify(dstIdx)
     return i32(copyLen)
 }
@@ -5866,10 +5913,7 @@ pub fn (net: mut &CoreNet) udpRecvFrom6(
         srcIp6Out = ipv6Zero()
     }
     srcPortOut = s0.udpSrcPort
-    let sMut = net.sockPtr(sockIdx)
-    sMut[0].udpMsgLen = u16(0)
-    sMut[0].rxHead    = u32(0)
-    sMut[0].rxTail    = u32(0)
+    net.udpPop(pm, sockIdx)
     return i32(take)
 }
 
@@ -7690,21 +7734,7 @@ fn (net: mut &CoreNet) handleUdp(pool: mut &pmm.FramePool, pm: arch.PhysMapper, 
     let copyLen = if payloadLen > SOCK_BUF_SIZE { SOCK_BUF_SIZE } else { payloadLen }
     let rxP     = net.ensureRxBuf(pool, pm, dstIdx)
     if rxP == 0 { return }
-    let ring    = pm.sliceMut[byte](rxP, SOCK_BUF_SIZE)
-    for i in 0..copyLen {
-        ring[i] = frame[payloadOff + i]
-    }
-    if true {
-        let s = net.sockPtr(dstIdx)
-        s[0].rxHead     = u32(0)
-        s[0].rxTail     = u32(copyLen)
-        s[0].udpSrcIp   = srcIp
-        s[0].udpSrcPort = srcPort
-        s[0].udpMsgLen  = u16(copyLen)
-    }
-    if net.hasSockExt(dstIdx) {
-        net.sockExtPtr(dstIdx)[0].udpSrcIp6 = ipv6FromV4(srcIp)
-    }
+    net.udpEnqueue(pm, dstIdx, rxP, &frame[payloadOff..(payloadOff + copyLen)], srcIp, ipv6FromV4(srcIp), srcPort)
     net.recordEpollNotify(dstIdx)
 }
 
@@ -8163,21 +8193,7 @@ fn (net: mut &CoreNet) handleUdp6(
     let copyLen = if payloadLen > SOCK_BUF_SIZE { SOCK_BUF_SIZE } else { payloadLen }
     let rxP     = net.ensureRxBuf(pool, pm, dstIdx)
     if rxP == 0 { return }
-    let ring    = pm.sliceMut[byte](rxP, SOCK_BUF_SIZE)
-    for i in 0..copyLen {
-        ring[i] = frame[payloadOff + i]
-    }
-    if true {
-        let s = net.sockPtr(dstIdx)
-        s[0].rxHead     = u32(0)
-        s[0].rxTail     = u32(copyLen)
-        s[0].udpSrcIp   = u32(0)
-        s[0].udpSrcPort = srcPort
-        s[0].udpMsgLen  = u16(copyLen)
-    }
-    if net.hasSockExt(dstIdx) {
-        net.sockExtPtr(dstIdx)[0].udpSrcIp6 = srcIp6
-    }
+    net.udpEnqueue(pm, dstIdx, rxP, &frame[payloadOff..(payloadOff + copyLen)], u32(0), srcIp6, srcPort)
     net.recordEpollNotify(dstIdx)
 }
 

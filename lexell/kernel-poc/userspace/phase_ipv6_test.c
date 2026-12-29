@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
@@ -320,6 +321,63 @@ static void test_udp6_and_dual_stack_udp(void) {
     close(u6);
     close(usrv);
     printf("[ipv6_test] PASS Test 4: AF_INET6 UDP loopback, dual-stack IPv4->IPv6 UDP & sendmsg/recvmsg\n");
+}
+
+/* Datagrams wait in turn: none replaces the one before it, each keeps its sender, and one
+ * that finds no room is dropped, not one that waits. */
+static void test_udp_queue(void) {
+    int srv = socket(AF_INET6, SOCK_DGRAM, 0), c4 = socket(AF_INET, SOCK_DGRAM, 0), c6 = socket(AF_INET6, SOCK_DGRAM, 0);
+    CHECK(srv >= 0 && c4 >= 0 && c6 >= 0, "queue sockets");
+    struct sockaddr_in6 any = { .sin6_family = AF_INET6, .sin6_addr = IN6ADDR_ANY_INIT, .sin6_port = htons(19054) };
+    struct sockaddr_in6 to6 = any, from;
+    to6.sin6_addr = in6addr_loopback;
+    struct sockaddr_in to4 = { .sin_family = AF_INET, .sin_port = htons(19054) };
+    to4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECK(bind(srv, (struct sockaddr *)&any, sizeof(any)) == 0, "bind the queue's socket");
+    CHECK(sendto(c4, "one", 3, 0, (struct sockaddr *)&to4, sizeof(to4)) == 3, "queue one");
+    CHECK(sendto(c6, "twotwo", 6, 0, (struct sockaddr *)&to6, sizeof(to6)) == 6, "queue two");
+    CHECK(sendto(c4, "three", 5, 0, (struct sockaddr *)&to4, sizeof(to4)) == 5, "queue three");
+
+    char buf[1024];
+    int avail = 0;
+    socklen_t flen = sizeof(from);
+    CHECK(ioctl(srv, FIONREAD, &avail) == 0 && avail == 3, "FIONREAD is the next datagram's length");
+    ssize_t n = recvfrom(srv, buf, sizeof(buf), MSG_DONTWAIT, (struct sockaddr *)&from, &flen);
+    CHECK(n == 3 && memcmp(buf, "one", 3) == 0 && is_v4mapped_loopback(&from.sin6_addr), "the first, from IPv4");
+    struct pollfd p = { .fd = srv, .events = POLLIN };
+    CHECK(poll(&p, 1, 0) == 1 && (p.revents & POLLIN), "readable while more wait");
+
+    struct iovec iov = { .iov_base = buf, .iov_len = sizeof(buf) };
+    struct msghdr m = { .msg_name = &from, .msg_iov = &iov, .msg_iovlen = 1 };
+    for (int flags = MSG_PEEK; ; flags = 0) {
+        m.msg_namelen = sizeof(from);
+        n = recvmsg(srv, &m, flags | MSG_DONTWAIT);
+        CHECK(n == 6 && memcmp(buf, "twotwo", 6) == 0 && is_v6_loopback(&from.sin6_addr), "the second, from IPv6");
+        if (!flags) break;
+    }
+    flen = sizeof(from);
+    n = recvfrom(srv, buf, sizeof(buf), MSG_DONTWAIT, (struct sockaddr *)&from, &flen);
+    CHECK(n == 5 && memcmp(buf, "three", 5) == 0 && is_v4mapped_loopback(&from.sin6_addr), "the third, from IPv4");
+    CHECK(recv(srv, buf, sizeof(buf), MSG_DONTWAIT) == -1 && errno == EAGAIN, "nothing more");
+
+    /* Far more than there is room for: the first ones are kept, whole and in order. */
+    for (int i = 0; i < 100; i++) {
+        memset(buf, 'a' + i % 26, 1000);
+        buf[0] = (char)i;
+        CHECK(sendto(c4, buf, 1000, 0, (struct sockaddr *)&to4, sizeof(to4)) == 1000, "flood");
+    }
+    int got = 0;
+    while (poll(&p, 1, 0) == 1 && read(srv, buf, sizeof(buf)) == 1000) {
+        CHECK(buf[0] == (char)got && buf[1] == 'a' + got % 26 && buf[999] == 'a' + got % 26, "flood: whole and in order");
+        got++;
+    }
+    CHECK(got >= 8 && got < 100, "flood: some wait, the rest are dropped");
+    CHECK(sendto(c6, "after", 5, 0, (struct sockaddr *)&to6, sizeof(to6)) == 5, "after the flood");
+    CHECK(recv(srv, buf, sizeof(buf), MSG_DONTWAIT) == 5 && memcmp(buf, "after", 5) == 0, "taken again after the flood");
+    close(srv);
+    close(c4);
+    close(c6);
+    printf("[ipv6_test] PASS Test 4b: UDP datagrams wait in turn (%d of 100 x 1000 B held)\n", got);
 }
 
 struct srv_ctx {
@@ -936,6 +994,7 @@ int main(void) {
     test_native_v6_loopback_and_sockopts();
     test_dual_stack_and_v6only();
     test_udp6_and_dual_stack_udp();
+    test_udp_queue();
     test_cross_core_v6_and_epoll();
     test_tcp_info_cubic_and_bufs();
     test_netlink_rtnetlink();

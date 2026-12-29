@@ -970,8 +970,8 @@ def test_gate49b_nonstop_failover_and_partition_policies(tmpdir: Path, kbuild: P
 class ReplaySwitch(L2VirtualSwitch):
     """Records what one node gossips. While `replaying`, sends it all again, every 13 ms a
     sealed datagram and one of the first WLM2 ones, from before that node was known to
-    seal. (Not the nodes' own 10 ms: a LexKernel socket holds one datagram, and a replay
-    that always came right after a node's own would take its place.)"""
+    seal. (Not the nodes' own 10 ms, so that a replay does not always come right after a
+    node's own.)"""
 
     def __init__(self, node: int) -> None:
         self.node = mac_str_to_bytes(NODE_MACS[node])
