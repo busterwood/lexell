@@ -147,7 +147,7 @@ Left open: a receiver that has itself just restarted can be fed a recording unde
 
 As built (step 5). Every call of one node's `lexplex` to another's on 9442 goes through
 `lexplex_peer.lxl`: `/local/spawn`, `/local/remove`, `/vip/sync`, `/lease/init`,
-`/lease/renew`, `/logs`, `/exec`, `/rules`, `/svc/down`, `/svc/promoted`, `/kernel/apply`,
+`/lease/renew`, `/lease/stopped`, `/logs`, `/exec`, `/rules`, `/svc/down`, `/svc/promoted`, `/kernel/apply`,
 and the LexCAS fetch of manifests and chunks. One connection a call. The node that is
 called takes a signed request only if it is signed as the node whose key sealed it
 (`X-Lex-Auth-Node`), with role `peer`. The leader writes `ctl/<node>` = `1` one second after

@@ -36,6 +36,30 @@ For `FenceOnLeaseExpiry` workloads, LexPlex eliminates both split-brain and cold
 3. **In-memory promotion & `generation` bump (`2–4 ms`):** Once the lease guard band elapses, Raft atomically increments the service placement to `generation = g + 1`, promotes Node 2's warm standby in **`2–4 ms`**, updates per-core `VipRoutePage` entries across the cluster, and broadcasts Gratuitous ARP (`GARP`) for external North-South VIPs.
 4. **Hardware-fast stale-packet rejection:** Even if a zombie packet from Generation `g` were delayed in a switch buffer, its 16-byte `LexWire` header carries `gen = g`, causing receiving kernels to drop it immediately with `LEXWIRE_STALE_ROUTE`.
 
+### A primary that stops itself
+
+A primary that cannot renew its lease stops itself. Its server may still be heard by the
+others, so they see no reason to promote. Once the primary's process has ended, its server
+sends the leader `POST /lease/stopped`, sealed like other node calls, and repeats it until
+the catalog shows the failover. The message names the deploy that started the instance and
+the lease generation, so the leader ignores an old or repeated one. The leader promotes the
+standby if it has heard from the standby's server in the last 120 ms.
+
+If the standby cannot take over, the service stays down and the primary is not started
+again. After 2 s the leader prints `ALERT <service> is DOWN`, sends the syslog event
+`SERVICE_DOWN_NO_STANDBY`, and lists the service under `downNoStandby` in `/status`, which
+`lexctl status` shows. The primary's server prints it too. The standby is made primary as
+soon as it answers. To give up on it, deploy the service again.
+
+During a rolling upgrade: a leader from before has no `/lease/stopped`, so the service
+stays down as it did before, until a newer node leads.
+
+This covers a primary that stopped itself. One that crashes while its server stays up is
+not replaced.
+
+Gate 68 stalls a primary, takes its standby away, and cuts a primary off (three nodes,
+QEMU: virtual-only).
+
 ### After a failover
 
 The failover is written to the cluster's catalog, so it survives restarts:
