@@ -8,8 +8,8 @@
 ## Summary
 
 - **Linux x86-64 ABI calls in table:** `386` (syscall numbers `0–472`; snapshot of Linux `asm/unistd_64.h`).
-- **Supported:** `211` (54.7%) — a matching dispatch arm exists in `kernel/syscall.lxl`.
-- **Not supported:** `175` (45.3%) — no Linux ABI handler.
+- **Supported:** `215` (55.7%) — a matching dispatch arm exists in `kernel/syscall.lxl`.
+- **Not supported:** `171` (44.3%) — no Linux ABI handler.
 - **Lexell-native syscalls:** `28` (listed [below](#lexell-native-syscalls-not-linux-abi); these are not Linux ABI calls).
 - **Linux numbers shadowed by Lexell-native syscalls:** `0`.
 
@@ -21,39 +21,40 @@
 - **Number collisions:** None. Lexell-native syscalls occupy numbers `1450–1485`, completely disjoint from the Linux x86-64 ABI (`0–472`). All unsupported Linux numbers return `-ENOSYS`.
 - Linux 32-bit `ia32` emulation is not implemented; this map covers the x86-64 ABI (`asm/unistd_64.h`) only. There is no Linux `ebpf`/netlink/netfilter stack; `setsockopt` implements only the socket options used by supported network software.
 
-## Supported Linux ABI calls (211)
+## Supported Linux ABI calls (215)
 
 The dispatched Linux syscalls in number order. The full table below maps every Linux x86-64 ABI number, including unsupported calls and their behavior.
 
 ```text
 read, write, open, close, stat, fstat, lstat, poll, lseek, mmap, mprotect, munmap, brk,
 rt_sigaction, rt_sigprocmask, rt_sigreturn, ioctl, pread64, pwrite64, readv, writev, access, pipe,
-select, sched_yield, mremap, msync, mincore, madvise, shmget, shmat, shmctl, dup, dup2, nanosleep,
-getitimer, alarm, setitimer, getpid, sendfile, socket, connect, accept, sendto, recvfrom, sendmsg,
-recvmsg, shutdown, bind, listen, getsockname, getpeername, socketpair, setsockopt, getsockopt,
-clone, fork, vfork, execve, exit, wait4, kill, uname, shmdt, fcntl, flock, fsync, fdatasync,
-truncate, ftruncate, getcwd, chdir, fchdir, rename, mkdir, rmdir, link, unlink, symlink, readlink,
-chmod, fchmod, chown, fchown, lchown, umask, gettimeofday, getrlimit, getrusage, sysinfo, times,
-getuid, getgid, geteuid, getegid, setpgid, getppid, getpgrp, setsid, getgroups, getresuid,
-getresgid, getpgid, getsid, capget, capset, rt_sigpending, sigaltstack, statfs, fstatfs,
-getpriority, setpriority, sched_setparam, sched_getparam, sched_setscheduler, sched_getscheduler,
-sched_get_priority_max, sched_get_priority_min, mlock, munlock, mlockall, munlockall, prctl,
-arch_prctl, setrlimit, chroot, reboot, sethostname, gettid, setxattr, lsetxattr, fsetxattr,
-getxattr, lgetxattr, fgetxattr, listxattr, llistxattr, flistxattr, removexattr, lremovexattr,
-fremovexattr, tkill, time, futex, sched_setaffinity, sched_getaffinity, epoll_create, getdents64,
-set_tid_address, fadvise64, clock_settime, clock_gettime, clock_getres, clock_nanosleep, exit_group,
-epoll_wait, epoll_ctl, tgkill, ioprio_set, ioprio_get, inotify_init, inotify_add_watch,
-inotify_rm_watch, openat, mkdirat, fchownat, newfstatat, unlinkat, renameat, linkat, symlinkat,
-readlinkat, fchmodat, faccessat, pselect6, ppoll, set_robust_list, get_robust_list, sync_file_range,
-utimensat, epoll_pwait, signalfd, timerfd_create, eventfd, fallocate, timerfd_settime,
-timerfd_gettime, accept4, signalfd4, eventfd2, epoll_create1, dup3, pipe2, inotify_init1, preadv,
-pwritev, prlimit64, getcpu, renameat2, seccomp, getrandom, memfd_create, membarrier,
-copy_file_range, preadv2, pwritev2, statx, rseq, clone3, close_range, faccessat2
+select, sched_yield, mremap, msync, mincore, madvise, shmget, shmat, shmctl, dup, dup2, pause,
+nanosleep, getitimer, alarm, setitimer, getpid, sendfile, socket, connect, accept, sendto, recvfrom,
+sendmsg, recvmsg, shutdown, bind, listen, getsockname, getpeername, socketpair, setsockopt,
+getsockopt, clone, fork, vfork, execve, exit, wait4, kill, uname, shmdt, fcntl, flock, fsync,
+fdatasync, truncate, ftruncate, getcwd, chdir, fchdir, rename, mkdir, rmdir, link, unlink, symlink,
+readlink, chmod, fchmod, chown, fchown, lchown, umask, gettimeofday, getrlimit, getrusage, sysinfo,
+times, getuid, getgid, geteuid, getegid, setpgid, getppid, getpgrp, setsid, getgroups, getresuid,
+getresgid, getpgid, getsid, capget, capset, rt_sigpending, rt_sigtimedwait, rt_sigsuspend,
+sigaltstack, statfs, fstatfs, getpriority, setpriority, sched_setparam, sched_getparam,
+sched_setscheduler, sched_getscheduler, sched_get_priority_max, sched_get_priority_min, mlock,
+munlock, mlockall, munlockall, prctl, arch_prctl, setrlimit, chroot, reboot, sethostname, gettid,
+setxattr, lsetxattr, fsetxattr, getxattr, lgetxattr, fgetxattr, listxattr, llistxattr, flistxattr,
+removexattr, lremovexattr, fremovexattr, tkill, time, futex, sched_setaffinity, sched_getaffinity,
+epoll_create, getdents64, set_tid_address, fadvise64, clock_settime, clock_gettime, clock_getres,
+clock_nanosleep, exit_group, epoll_wait, epoll_ctl, tgkill, waitid, ioprio_set, ioprio_get,
+inotify_init, inotify_add_watch, inotify_rm_watch, openat, mkdirat, fchownat, newfstatat, unlinkat,
+renameat, linkat, symlinkat, readlinkat, fchmodat, faccessat, pselect6, ppoll, set_robust_list,
+get_robust_list, sync_file_range, utimensat, epoll_pwait, signalfd, timerfd_create, eventfd,
+fallocate, timerfd_settime, timerfd_gettime, accept4, signalfd4, eventfd2, epoll_create1, dup3,
+pipe2, inotify_init1, preadv, pwritev, prlimit64, getcpu, renameat2, seccomp, getrandom,
+memfd_create, membarrier, copy_file_range, preadv2, pwritev2, statx, rseq, clone3, close_range,
+faccessat2
 ```
 
 ## Full Linux x86-64 syscall table
 
-### Syscalls 0–99 (90/100 supported)
+### Syscalls 0–99 (91/100 supported)
 
 | # | Linux syscall | LexKernel status | If called / LexKernel alternative |
 |---:|---|---|---|
@@ -91,7 +92,7 @@ copy_file_range, preadv2, pwritev2, statx, rseq, clone3, close_range, faccessat2
 | 31 | `shmctl` | Supported | Handled by the Linux ABI dispatcher. |
 | 32 | `dup` | Supported | Handled by the Linux ABI dispatcher. |
 | 33 | `dup2` | Supported | Handled by the Linux ABI dispatcher. |
-| 34 | `pause` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=34`. |
+| 34 | `pause` | Supported | Handled by the Linux ABI dispatcher. |
 | 35 | `nanosleep` | Supported | Handled by the Linux ABI dispatcher. |
 | 36 | `getitimer` | Supported | Handled by the Linux ABI dispatcher. |
 | 37 | `alarm` | Supported | Handled by the Linux ABI dispatcher. |
@@ -158,7 +159,7 @@ copy_file_range, preadv2, pwritev2, statx, rseq, clone3, close_range, faccessat2
 | 98 | `getrusage` | Supported | Handled by the Linux ABI dispatcher. |
 | 99 | `sysinfo` | Supported | Handled by the Linux ABI dispatcher. |
 
-### Syscalls 100–199 (51/100 supported)
+### Syscalls 100–199 (53/100 supported)
 
 | # | Linux syscall | LexKernel status | If called / LexKernel alternative |
 |---:|---|---|---|
@@ -190,9 +191,9 @@ copy_file_range, preadv2, pwritev2, statx, rseq, clone3, close_range, faccessat2
 | 125 | `capget` | Supported | Handled by the Linux ABI dispatcher. |
 | 126 | `capset` | Supported | Handled by the Linux ABI dispatcher. |
 | 127 | `rt_sigpending` | Supported | Handled by the Linux ABI dispatcher. |
-| 128 | `rt_sigtimedwait` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=128`. |
+| 128 | `rt_sigtimedwait` | Supported | Handled by the Linux ABI dispatcher. |
 | 129 | `rt_sigqueueinfo` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=129`. |
-| 130 | `rt_sigsuspend` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=130`. |
+| 130 | `rt_sigsuspend` | Supported | Handled by the Linux ABI dispatcher. |
 | 131 | `sigaltstack` | Supported | Handled by the Linux ABI dispatcher. |
 | 132 | `utime` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=132`. |
 | 133 | `mknod` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=133`. |
@@ -263,7 +264,7 @@ copy_file_range, preadv2, pwritev2, statx, rseq, clone3, close_range, faccessat2
 | 198 | `lremovexattr` | Supported | Handled by the Linux ABI dispatcher. |
 | 199 | `fremovexattr` | Supported | Handled by the Linux ABI dispatcher. |
 
-### Syscalls 200–299 (55/100 supported)
+### Syscalls 200–299 (56/100 supported)
 
 | # | Linux syscall | LexKernel status | If called / LexKernel alternative |
 |---:|---|---|---|
@@ -314,7 +315,7 @@ copy_file_range, preadv2, pwritev2, statx, rseq, clone3, close_range, faccessat2
 | 244 | `mq_notify` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=244`. |
 | 245 | `mq_getsetattr` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=245`. |
 | 246 | `kexec_load` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=246`. Live kernel replacement uses signed `SYS_LEXELL_KEXEC_CORE` (1456) via LexPlex operators. |
-| 247 | `waitid` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=247`. |
+| 247 | `waitid` | Supported | Handled by the Linux ABI dispatcher. |
 | 248 | `add_key` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=248`. |
 | 249 | `request_key` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=249`. |
 | 250 | `keyctl` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=250`. |

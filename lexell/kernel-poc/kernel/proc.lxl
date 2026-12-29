@@ -2022,6 +2022,7 @@ fn hasNothingToReceive(core: &tcb.CoreLocal, op: u16, sIdx: int, arg3: u64, arg2
 // Would an attempt at this waiter do nothing at all? Not if its socket has been closed or
 // has moved, its time is up, or its caller is gone.
 fn isStillIdle(core: &tcb.CoreLocal, w: tcb.ProxyWaiter, now: u64): bool {
+    if u16(w.fdOp) == ring.FD_OP_WAITID { return false }
     let sIdx = int(w.fdOrResId)
     if (w.deadlineTick != 0 && now >= w.deadlineTick) ||
        !hasNothingToReceive(core, u16(w.fdOp), sIdx, w.arg3, w.arg2, w.lenOrFlags) {
@@ -2207,6 +2208,20 @@ fn tryRunProxyWaiter(
     }
     if op == ring.FD_OP_ACCEPT {
         return tryAcceptProxyWaiter(core, txPeer, pm, w.senderCore, w.callerSlot, w.seq, w.fdOrResId, w.lenOrFlags, cr3, w.arg1, w.arg2, w.arg3)
+    }
+    if op == ring.FD_OP_WAITID {
+        let rSlice = arch.virtSlice[tcb.SavedRegs](w.arg1, 1)
+        let lSlot = int(w.arg3 & 0xffff)
+        match handleWaitidOption(
+            core, pm, lSlot, cr3, lSlot,
+            rSlice[0].rdi, rSlice[0].rsi, rSlice[0].rdx, rSlice[0].r10, rSlice[0].r8, false
+        ) {
+            Some(rv) {
+                sendFdProxyAck(core, txPeer, w.senderCore, w.seq, w.callerSlot, rv, 0)
+                return true
+            }
+            None { return false }
+        }
     }
     return true
 }
@@ -4483,6 +4498,26 @@ fn handleFdProxyReq(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: ar
     }
     if fdOp == ring.FD_OP_EPOLL_WAIT || fdOp == ring.FD_OP_CONNECT || fdOp == ring.FD_OP_RELOC_CONNECT || fdOp == ring.FD_OP_ACCEPT {
         handleFdProxySockAsyncOp(core, txPeer, pm, senderCore, cmd.callerSlot, cmd.seq, fdOp, 0, cmd.fdOrResId, cmd.lenOrFlags, cmd.cr3, cmd.arg1, cmd.arg2, cmd.arg3)
+        return
+    }
+    if fdOp == ring.FD_OP_WAITID {
+        let rSlice = arch.virtSlice[tcb.SavedRegs](cmd.arg1, 1)
+        let lSlot = int(cmd.arg3 & 0xffff)
+        match handleWaitidOption(
+            core, pm, lSlot, cmd.cr3, lSlot,
+            rSlice[0].rdi, rSlice[0].rsi, rSlice[0].rdx, rSlice[0].r10, rSlice[0].r8, false
+        ) {
+            Some(rv) { sendFdProxyAck(core, txPeer, senderCore, cmd.seq, cmd.callerSlot, rv, 0) }
+            None {
+                let slaClass = arch.virtSlice[tcb.Tcb](cmd.arg1, 1)[0].enclave.qosClass
+                if !enqueueProxyWaiter(
+                    core, pm, senderCore, cmd.callerSlot, cmd.seq, ring.FD_OP_WAITID,
+                    slaClass, 0, 0, cmd.cr3, cmd.arg1, 0, cmd.arg3, 0
+                ) {
+                    sendFdProxyAck(core, txPeer, senderCore, cmd.seq, cmd.callerSlot, ~u64(10), 0)
+                }
+            }
+        }
         return
     }
     sendFdProxyAck(core, txPeer, senderCore, cmd.seq, cmd.callerSlot, ~u64(37), 0)
@@ -8498,7 +8533,7 @@ fn tryHandleLightInboundMsg(
                                         rOp == ring.FD_OP_EPOLL_WAIT || rOp == ring.FD_OP_ACCEPT ||
                                         rOp == ring.FD_OP_CONNECT || rOp == ring.FD_OP_RELOC_CONNECT ||
                                         rOp == ring.FD_OP_SYNC_SYSCALL || rOp == ring.FD_OP_INSERT ||
-                                        rOp == ring.FD_OP_SET_OFF)
+                                        rOp == ring.FD_OP_SET_OFF || rOp == ring.FD_OP_WAITID)
                                     if simpleOp && uv1 == 0 && uv2 == 0 && core.tcbPtrRo(slot)[0].proxyReqSeq == ack.seq &&
                                        core.tcbPtrRo(slot)[0].proxyBouncePhys == 0 {
                                         matchW = true
@@ -8762,6 +8797,11 @@ pub fn resumeActiveSlot(core: mut &tcb.CoreLocal, slotIdx: int): never {
             }
         }
     }
+    if core.tcbPtrRo(masked)[0].padFault[3] != 0 {
+        core.tcbPtr(masked)[0].sigMask     = core.tcbPtrRo(masked)[0].faultAddr
+        core.tcbPtr(masked)[0].padFault[3] = byte(0)
+        core.tcbPtr(masked)[0].faultAddr   = u64(0)
+    }
     resumeActiveSlotDirect(core, masked)
 }
 
@@ -8874,7 +8914,7 @@ pub fn tryPushMigrateToIdlePeer(
         if pl == wlm.PLACE_ISOLATE_REACTOR || pl == wlm.PLACE_PACK_CACHE { continue }
         if tp[0].hasLexFsLocks != 0 || tp[0].lexFsLockWaiting != 0 { continue }
         if tp[0].replayOnWake != 0 || tp[0].proxyAckReady != 0 || tp[0].proxyBouncePhys != 0 { continue }
-        if tp[0].sigAltSp != 0 || tp[0].alarmTick != 0 || tp[0].padFault[0] != 0 { continue }
+        if tp[0].sigAltSp != 0 || tp[0].alarmTick != 0 || tp[0].padFault[0] != 0 || tp[0].padFault[3] != 0 { continue }
         if core.nativeRing.active && int(core.nativeRing.ownerTcbIdx) == i { continue }
         if seccomp.hasFilter(core, pm, i) { continue }
         let fpuUCheck   = tp[0].fpuUsed
@@ -9953,6 +9993,14 @@ pub fn handleForkOrClone(
     resumeActiveSlot(core, idx)
 }
 
+fn reapZombieSlot(core: mut &tcb.CoreLocal, c: int) {
+    core.tcbPtr(c)[0].state      = tcb.TaskState.Free
+    core.tcbPtr(c)[0].parentIdx  = byte(0xff)
+    core.tcbPtr(c)[0].waitStatus = u32(0)
+    core.clearCont(c)
+    core.tcbPtr(c)[0].generation = core.tcbPtr(c)[0].generation +% 1
+}
+
 pub fn handleWait4Option(
     core: mut &tcb.CoreLocal,
     pm: arch.PhysMapper,
@@ -10014,6 +10062,116 @@ pub fn handleWait4Option(
 
     let encPid: u32 = if targetPid < 0 { u32(int(targetPid) + 0x1_0000_0000) } else { u32(targetPid) }
     core.parkReplay(idx, tcb.WAIT_CAT_CHILD, tcb.REPLAY_CHILD, encPid)
+    return None
+}
+
+fn zeroUserRangeWithShootdown(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    ownerIdx: int,
+    cr3: u64,
+    va: u64,
+    lenBytes: int
+): bool {
+    var zbuf: [144]byte = [0; 144]
+    var sawCow = false
+    let ok = uaccess.copyToUserAsync(mut &core.pool, pm, cr3, va, &zbuf[0..lenBytes], mut &sawCow)
+    if sawCow {
+        let sVa = if (va & pmm.PAGE_MASK) == ((va + u64(lenBytes - 1)) & pmm.PAGE_MASK) { va & pmm.PAGE_MASK } else { u64(0) }
+        mm.performTlbShootdownForTaskVa(core, ownerIdx, cr3, sVa)
+    }
+    return ok
+}
+
+pub fn handleWaitidOption(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    ownerIdx: int,
+    callerCr3: u64,
+    callerIdx: int,
+    idtype: u64,
+    idArg: u64,
+    infopVa: u64,
+    options: u64,
+    rusageVa: u64,
+    allowPark: bool
+): Option[u64] {
+    if idtype > 2 { return Some(~u64(21)) } // -EINVAL
+    // WNOHANG(1) | WSTOPPED(2) | WEXITED(4) | WCONTINUED(8) | WNOWAIT(0x01000000) | __WNOTHREAD/__WALL/__WCLONE(0xe0000000)
+    if (options & ~u64(0xe100_000f)) != 0 || (options & u64(0x0e)) == 0 {
+        return Some(~u64(21)) // -EINVAL
+    }
+    var targetId: i32 = 0
+    if idtype == 1 {
+        let id32 = idArg & 0xffff_ffff
+        if id32 == 0 || (id32 >> 31) != 0 { return Some(~u64(21)) }
+        targetId = i32(id32)
+    } else if idtype == 2 {
+        let id32 = idArg & 0xffff_ffff
+        if (id32 >> 31) != 0 { return Some(~u64(21)) }
+        if id32 == 0 {
+            targetId = if core.tcbPtrRo(ownerIdx)[0].pgid != 0 { i32(core.tcbPtrRo(ownerIdx)[0].pgid) } else { i32(core.tcbPtrRo(ownerIdx)[0].id) }
+        } else {
+            targetId = i32(id32)
+        }
+    }
+
+    if infopVa != 0 && !zeroUserRangeWithShootdown(core, pm, ownerIdx, callerCr3, infopVa, 128) {
+        return Some(~u64(13)) // -EFAULT
+    }
+    if rusageVa != 0 && !zeroUserRangeWithShootdown(core, pm, ownerIdx, callerCr3, rusageVa, 144) {
+        return Some(~u64(13)) // -EFAULT
+    }
+
+    let wantExited = (options & 4) != 0
+    let noWait     = (options & 0x0100_0000) != 0
+    var hasLivingChild = false
+    for c in 0..core.tcbLoopEnd() {
+        if c == callerIdx || c == ownerIdx || core.tcbPtr(c)[0].parentIdx != byte(ownerIdx) { continue }
+        let cid = core.tcbPtr(c)[0].id
+        let cPgid = if core.tcbPtr(c)[0].pgid != 0 { i32(core.tcbPtr(c)[0].pgid) } else { i32(core.tcbPtr(c)[0].id) }
+        if idtype == 1 && i32(cid) != targetId { continue }
+        if idtype == 2 && cPgid != targetId { continue }
+        match core.tcbPtr(c)[0].state {
+            tcb.TaskState.Free {}
+            tcb.TaskState.Zombie {
+                if !wantExited { continue }
+                let wstatus = core.tcbPtr(c)[0].waitStatus
+                if infopVa != 0 {
+                    let termSig = i32(wstatus & 0x7f)
+                    let exitCode = i32((wstatus >> 8) & 0xff)
+                    let siCode: i32 = if termSig == 0 { 1 } else if (wstatus & 0x80) != 0 { 3 } else { 2 }
+                    let siStatus: i32 = if termSig == 0 { exitCode } else { termSig }
+                    var siBuf: [128]byte = [0; 128]
+                    ring.putI32LE(mut &siBuf, 0, i32(17)) // SIGCHLD
+                    ring.putI32LE(mut &siBuf, 4, i32(0))
+                    ring.putI32LE(mut &siBuf, 8, siCode)
+                    ring.putI32LE(mut &siBuf, 16, i32(cid))
+                    ring.putU32LE(mut &siBuf, 20, core.tcbPtrRo(c)[0].uid)
+                    ring.putI32LE(mut &siBuf, 24, siStatus)
+                    var sawCow = false
+                    let ok = uaccess.copyToUserAsync(mut &core.pool, pm, callerCr3, infopVa, &siBuf, mut &sawCow)
+                    if sawCow {
+                        let sVa = if (infopVa & pmm.PAGE_MASK) == ((infopVa + 127) & pmm.PAGE_MASK) { infopVa & pmm.PAGE_MASK } else { u64(0) }
+                        mm.performTlbShootdownForTaskVa(core, ownerIdx, callerCr3, sVa)
+                    }
+                    if !ok { return Some(~u64(13)) } // -EFAULT
+                }
+                if !noWait {
+                    reapZombieSlot(core, c)
+                }
+                return Some(0)
+            }
+            else { hasLivingChild = true }
+        }
+    }
+
+    if !hasLivingChild { return Some(~u64(9)) } // -ECHILD (-10)
+    if (options & 1) != 0 { return Some(0) }     // WNOHANG
+    if !allowPark { return None }
+
+    let encPid: u32 = if idtype == 1 { u32(targetId) } else if idtype == 2 { u32(int(-targetId) + 0x1_0000_0000) } else { 0xffff_ffff }
+    core.parkReplay(callerIdx, tcb.WAIT_CAT_CHILD, tcb.REPLAY_CHILD, encPid)
     return None
 }
 

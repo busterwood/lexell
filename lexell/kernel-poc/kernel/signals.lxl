@@ -36,6 +36,7 @@ pub fn resetTcbSignals(core: mut &tcb.CoreLocal, idx: int, keepMask: bool, keepI
     core.tcbPtr(idx)[0].faultCode          = i32(0)
     core.tcbPtr(idx)[0].faultTrapNo        = u32(0)
     core.tcbPtr(idx)[0].faultSig           = byte(0)
+    core.tcbPtr(idx)[0].padFault[3]        = byte(0)
     if !keepMask && !keepIgn {
         core.tcbPtr(idx)[0].mm.clearAllReserved()
     }
@@ -64,6 +65,7 @@ pub fn copyTcbSignals(core: mut &tcb.CoreLocal, dstIdx: int, srcIdx: int, copyAl
     core.tcbPtr(dstIdx)[0].faultCode          = i32(0)
     core.tcbPtr(dstIdx)[0].faultTrapNo        = u32(0)
     core.tcbPtr(dstIdx)[0].faultSig           = byte(0)
+    core.tcbPtr(dstIdx)[0].padFault[3]        = byte(0)
 }
 
 fn cancelLexFsProxyWaitForSignal(core: mut &tcb.CoreLocal, targetIdx: int) {
@@ -240,18 +242,27 @@ pub fn queueSignal(core: mut &tcb.CoreLocal, targetIdx: int, sig: int) {
     let bit = u64(1) << sigSlot
     let isBlocked = (core.tcbPtr(targetIdx)[0].sigMask & bit) != 0
     let defIgn = (h == 0 && (sig == 17 || sig == 23 || sig == 28))
-    if sig != 9 && (h == 1 || (defIgn && !isBlocked)) {
+    if sig != 9 && ((h == 1 && !isBlocked) || (defIgn && !isBlocked)) {
         return
     }
     core.tcbPtr(targetIdx)[0].sigPending |= bit
     let deliverableNow = (sig == 9) || !isBlocked
-    if deliverableNow {
-        match core.tcbPtr(targetIdx)[0].state {
-            tcb.TaskState.Waiting {
+    match core.tcbPtr(targetIdx)[0].state {
+        tcb.TaskState.Waiting {
+            match core.tcbPtr(targetIdx)[0].cont {
+                tcb.SyscallCont.WaitSigtimedwait(waitSet, _, _) {
+                    if (waitSet & bit) != 0 {
+                        core.wakeReplay(targetIdx)
+                        return
+                    }
+                }
+                else {}
+            }
+            if deliverableNow {
                 cancelTaskWaitForSignal(core, targetIdx, sig)
             }
-            else {}
         }
+        else {}
     }
 }
 
@@ -439,7 +450,8 @@ pub fn deliverPendingSignals(core: mut &tcb.CoreLocal, idx: int): u64 {
         let r         = core.tcbPtrRo(idx)[0].regs
         let altSp     = core.tcbPtrRo(idx)[0].sigAltSp
         let altSz     = core.tcbPtrRo(idx)[0].sigAltSize
-        let sigMask   = core.tcbPtrRo(idx)[0].sigMask
+        let hasSaved  = core.tcbPtrRo(idx)[0].padFault[3] != 0
+        let sigMask   = if hasSaved { core.tcbPtrRo(idx)[0].faultAddr } else { core.tcbPtrRo(idx)[0].sigMask }
         let sigFlag   = core.tcbPtrRo(idx)[0].sigFlags[sigSlot]
         let onAltNow  = altSz >= 2048 && altSp != 0 && r.rsp >= altSp && r.rsp <= (altSp +% altSz)
         let switchAlt = (sigFlag & tcb.SA_FLAG_ONSTACK) != 0 &&
@@ -474,6 +486,10 @@ pub fn deliverPendingSignals(core: mut &tcb.CoreLocal, idx: int): u64 {
         }
         if !writeSigFpAndInfo(core, pm, idx, cr3, sig, siCode, siAddr, fpregsVa, infoVa, mut &sigFpuQueued) {
             return 11
+        }
+        if hasSaved {
+            core.tcbPtr(idx)[0].padFault[3] = byte(0)
+            core.tcbPtr(idx)[0].faultAddr   = u64(0)
         }
 
         if (sigFlag & tcb.SA_FLAG_NODEFER) == 0 {
@@ -1058,4 +1074,156 @@ pub fn sysGetitimer(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, whi
         ring.putU64LE(mut &buf, 24, (remMs % 1000) * 1000)
     }
     return if uaccess.copyToUser(mut &core.pool, pm, core.tcbPtr(idx)[0].regs.cr3, currVa, &buf) { 0 } else { ~u64(13) }
+}
+
+// Discard unmasked ignored signals and report whether an actionable signal is pending.
+pub fn hasActionablePendingSignal(core: mut &tcb.CoreLocal, idx: int): bool {
+    let fSig = int(core.tcbPtrRo(idx)[0].faultSig)
+    while true {
+        let pend = core.tcbPtrRo(idx)[0].sigPending
+        let eff = pend & (~core.tcbPtrRo(idx)[0].sigMask | (u64(1) << 8))
+        if eff == 0 { return false }
+        var foundActionable = false
+        for s in 1..65 {
+            let bit = u64(1) << (s - 1)
+            if (eff & bit) == 0 { continue }
+            if s == 9 || fSig == s {
+                foundActionable = true
+                break
+            }
+            let h = core.tcbPtrRo(idx)[0].sigHandlers[s - 1]
+            if h == 1 || (h == 0 && (s == 17 || s == 23 || s == 28)) {
+                core.tcbPtr(idx)[0].sigPending &= ~bit
+            } else {
+                foundActionable = true
+                break
+            }
+        }
+        if foundActionable { return true }
+    }
+    return false
+}
+
+// Install temporary signal mask atomically across signal delivery and rt_sigreturn.
+pub fn rtSigsuspendPrepare(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    idx: int,
+    maskVa: u64,
+    sigsetSize: u64
+): Option[u64] {
+    if sigsetSize != 8 { return Some(~u64(21)) } // -EINVAL
+    if maskVa == 0 { return Some(~u64(13)) }     // -EFAULT
+    var maskBuf: [8]byte = [0; 8]
+    if !uaccess.copyFromUser(pm, core.tcbPtrRo(idx)[0].regs.cr3, maskVa, mut &maskBuf) {
+        return Some(~u64(13)) // -EFAULT
+    }
+    let unmaskable: u64 = (u64(1) << 8) | (u64(1) << 18)
+    let newMask = ring.getU64LE(&maskBuf, 0) & ~unmaskable
+    core.tcbPtr(idx)[0].faultAddr   = core.tcbPtrRo(idx)[0].sigMask
+    core.tcbPtr(idx)[0].padFault[3] = byte(1)
+    core.tcbPtr(idx)[0].sigMask     = newMask
+    if hasActionablePendingSignal(core, idx) {
+        return Some(~u64(3)) // -EINTR
+    }
+    core.parkTask(idx, tcb.SyscallCont.WaitPause)
+    return None
+}
+
+pub fn rtSigtimedwaitOption(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    idx: int,
+    utheseVa: u64,
+    uinfoVa: u64,
+    utsVa: u64,
+    sigsetSize: u64,
+    cowOut: mut &bool
+): Option[u64] {
+    cowOut = false
+    if sigsetSize != 8 { return Some(~u64(21)) } // -EINVAL
+    if utheseVa == 0 { return Some(~u64(13)) }   // -EFAULT
+    let cr3 = core.tcbPtrRo(idx)[0].regs.cr3
+    var setBuf: [8]byte = [0; 8]
+    if !uaccess.copyFromUser(pm, cr3, utheseVa, mut &setBuf) {
+        return Some(~u64(13)) // -EFAULT
+    }
+    let waitSet = ring.getU64LE(&setBuf, 0) & ~((u64(1) << 8) | (u64(1) << 18))
+
+    var tvSec: u64 = 0
+    var tvNsec: u64 = 0
+    if utsVa != 0 {
+        var tsBuf: [16]byte = [0; 16]
+        if !uaccess.copyFromUser(pm, cr3, utsVa, mut &tsBuf) {
+            return Some(~u64(13)) // -EFAULT
+        }
+        tvSec  = ring.getU64LE(&tsBuf, 0)
+        tvNsec = ring.getU64LE(&tsBuf, 8)
+        if (tvSec >> 63) != 0 || (tvNsec >> 63) != 0 || tvNsec >= 1_000_000_000 {
+            return Some(~u64(21)) // -EINVAL
+        }
+    }
+
+    let readyMask = core.tcbPtrRo(idx)[0].sigPending & waitSet
+    if readyMask != 0 {
+        var sig: int = 0
+        for s in 1..65 {
+            if (readyMask & (u64(1) << (s - 1))) != 0 {
+                sig = s
+                break
+            }
+        }
+        if sig > 0 {
+            let bit = u64(1) << (sig - 1)
+            core.tcbPtr(idx)[0].sigPending &= ~bit
+            var siCode: i32 = 0
+            var siAddr: u64 = 0
+            if int(core.tcbPtrRo(idx)[0].faultSig) == sig {
+                siCode = core.tcbPtrRo(idx)[0].faultCode
+                siAddr = core.tcbPtrRo(idx)[0].faultAddr
+                core.tcbPtr(idx)[0].faultSig    = byte(0)
+                core.tcbPtr(idx)[0].faultCode   = i32(0)
+                core.tcbPtr(idx)[0].faultTrapNo = u32(0)
+                core.tcbPtr(idx)[0].faultErr    = u64(0)
+                core.tcbPtr(idx)[0].faultAddr   = u64(0)
+            }
+            if uinfoVa != 0 {
+                var siBuf: [128]byte = [0; 128]
+                ring.putI32LE(mut &siBuf, 0, i32(sig))
+                ring.putI32LE(mut &siBuf, 4, 0)
+                ring.putI32LE(mut &siBuf, 8, siCode)
+                ring.putU64LE(mut &siBuf, 16, siAddr)
+                if !uaccess.copyToUserAsync(mut &core.pool, pm, cr3, uinfoVa, &siBuf, mut &cowOut) {
+                    return Some(~u64(13)) // -EFAULT
+                }
+            }
+            return Some(u64(sig))
+        }
+    }
+
+    if utsVa != 0 && tvSec == 0 && tvNsec == 0 {
+        return Some(~u64(10)) // -EAGAIN
+    }
+    if hasActionablePendingSignal(core, idx) {
+        return Some(~u64(3)) // -EINTR
+    }
+
+    var deadlineTick: u64 = 0
+    if utsVa != 0 {
+        let _u = core.syncTicksFromTsc()
+        if tvSec == 0 && tvNsec < 1_000_000 && core.hasTscDeadline != 0 && core.tscPerUs != 0 && core.lastTsc != 0 {
+            let us = (tvNsec + 999) / 1000
+            let targetTsc = (core.lastTsc +% us * core.tscPerUs) & u64(0x7fff_ffff_ffff_ffff)
+            deadlineTick = targetTsc | (u64(1) << 63)
+        } else {
+            let secClamped = if tvSec > 1_000_000_000 { u64(1_000_000_000) } else { tvSec }
+            let ms = secClamped * 1000 + (tvNsec + 999_999) / 1_000_000
+            let nowTicks = arch.loadAcquireU64(&core.ticks)
+            let ticksToWait = if ms == 0 { u64(1) } else { ms }
+            deadlineTick = nowTicks +% ticksToWait
+        }
+    }
+    core.tcbPtr(idx)[0].parkedSysno = u16(core.lastSyscallNo)
+    core.parkTask(idx, tcb.SyscallCont.WaitSigtimedwait { waitSet: waitSet, infoVa: uinfoVa, deadlineTick: deadlineTick })
+    return None
 }
