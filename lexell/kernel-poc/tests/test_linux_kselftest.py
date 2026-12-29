@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Upstream Linux kselftest & musl/POSIX conformance runner (Batches 1-5) for LexKernel.
+"""Upstream Linux kselftest & musl/POSIX conformance runner (Batches 1-6) for LexKernel.
 
 Compiles upstream Linux tools/testing/selftests C tests, musl libc-test cases,
 and focused syscall conformance tests under tests/kselftest/ and executes them
@@ -488,6 +488,96 @@ CASES: tuple[KselftestCase, ...] = (
         gate=False,
         note="0/4 pass (1 skip: VFS lacks user.* xattrs EOPNOTSUPP); VFS statfs(reg/child)=ENOENT vs ENOTDIR; ext4 statfs(missing & reg/child)=0; ext4 lgetxattr(sym, user.*)=EPERM vs ENODATA",
     ),
+    # --- Batch 6: FD multiplexing, pipes, locks, eventfd, signalfd & inotify ---
+    KselftestCase(
+        name="epoll_wakeup_test",
+        sources=("filesystems/epoll/epoll_wakeup_test.c",),
+        compiler="gcc",
+        cflags=("-lpthread",),
+        timeout=120.0,
+        gate=False,
+        note="20/66 pass; poll() on epoll_fd returns 0 (epoll5..8/15..58), epoll_pwait2 10ms returns at 9ms (epoll63), 64-thread epoll_wait ENODATA (epoll65), EPOLLET pipe second write returns 0 (epoll66)",
+    ),
+    KselftestCase(
+        name="eventfd_test",
+        sources=("filesystems/eventfd/eventfd_test.c",),
+        compiler="gcc",
+        cflags=("-lpthread",),
+        gate=False,
+        note="8/9 pass; eventfd_check_flag_semaphore fails because /proc/self/fdinfo/<fd> is absent",
+    ),
+    KselftestCase(
+        name="filelock_ofdlocks",
+        sources=("filelock/ofdlocks.c",),
+        compiler="gcc",
+        cflags=(),
+        gate=False,
+        note="0/5 pass; F_OFD_SETLK returns EINVAL (22) (OFD locks unsupported)",
+    ),
+    KselftestCase(
+        name="libc_test_fcntl",
+        sources=("libc-test/fcntl.c", "libc-test/print.c"),
+        compiler="gcc",
+        cflags=("-Ilibc-test",),
+        gate=False,
+        note="musl libc-test fcntl.c: VFS tmpfile() POSIX F_SETLK/F_GETLK fails across fork",
+    ),
+    KselftestCase(
+        name="libc_test_rlimit_nofile",
+        sources=("libc-test/rlimit-open-files.c", "libc-test/print.c"),
+        compiler="gcc",
+        cflags=("-Ilibc-test",),
+        gate=False,
+        note="musl libc-test rlimit-open-files.c: setrlimit(RLIMIT_NOFILE, 42) ignored (cur/max remain 65536, dup opens up to 65535)",
+    ),
+    KselftestCase(
+        name="mux_fd_dup_pipe_ioctl",
+        sources=("mux_fd/dup_pipe_ioctl_test.c",),
+        compiler="gcc",
+        cflags=(),
+        gate=False,
+        note="2/4 pass (dup2/dup3 + ioctl FIONREAD/FIONBIO/TIOCGWINSZ pass); dup does not share file offset with original fd, pipe2(O_DIRECT) returns -1",
+    ),
+    KselftestCase(
+        name="mux_fd_fcntl_flock",
+        sources=("mux_fd/fcntl_flock_test.c",),
+        compiler="gcc",
+        cflags=(),
+        gate=False,
+        note="1/6 pass (ext4 POSIX F_SETLK/F_GETLK/F_SETLKW pass); F_SETFL does not propagate via dup, F_DUPFD(-1) returns EMFILE vs EINVAL, VFS F_GETLK fails, VFS flock is no-op, ext4 flock fails unlock via dup",
+    ),
+    KselftestCase(
+        name="mux_fd_poll_select",
+        sources=("mux_fd/poll_select_test.c",),
+        compiler="gcc",
+        cflags=(),
+        gate=False,
+        note="2/4 pass (poll + select pass); ppoll/pselect6 ignore temporary sigmask (no EINTR on blocked SIGUSR1) and SYS_pselect6 does not update remaining timespec",
+    ),
+    KselftestCase(
+        name="mux_fd_epoll",
+        sources=("mux_fd/epoll_test.c",),
+        compiler="gcc",
+        cflags=(),
+        gate=False,
+        note="1/3 pass (epoll_pwait/epoll_pwait2 sigmask + timeout pass); epoll_create(-1) causes trap=12 (conversion out of range), epoll_ctl accepts regular files (0 vs EPERM), EPOLLET MOD on readable pipe returns 0",
+    ),
+    KselftestCase(
+        name="mux_fd_eventfd_signalfd",
+        sources=("mux_fd/eventfd_signalfd_test.c",),
+        compiler="gcc",
+        cflags=(),
+        gate=False,
+        note="1/2 pass (eventfd/eventfd2 pass); signalfd4 accepts invalid flags (0x1 -> fd vs EINVAL) and signalfd_siginfo.ssi_pid is 0 vs getpid()",
+    ),
+    KselftestCase(
+        name="mux_fd_inotify",
+        sources=("mux_fd/inotify_test.c",),
+        compiler="gcc",
+        cflags=(),
+        gate=False,
+        note="0/6 pass: inotify_init/init1 flags work, but add_watch accepts nonexistent paths, rm_watch accepts bogus wd (0 vs EINVAL), and no inotify events are emitted on VFS or ext4",
+    ),
 )
 
 
@@ -682,7 +772,7 @@ def run_case(case: KselftestCase, bin_path: Path, build_dir: Path, *, no_kvm: bo
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run upstream Linux kselftests (Batches 1-5) on LexKernel.")
+    parser = argparse.ArgumentParser(description="Run upstream Linux kselftests (Batches 1-6) on LexKernel.")
     parser.add_argument("--only", action="append", default=[], help="Run only named test(s)")
     parser.add_argument("--strict", action="store_true",
                         help="Fail if any diagnostic/bug-finding upstream test fails")
