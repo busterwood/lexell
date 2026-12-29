@@ -601,11 +601,15 @@ static int init_cache_arena(uint32_t req_mb) {
     if (req_mb == 0U) req_mb = detect_cache_mb();
     if (req_mb < 1U) req_mb = 1U;
     if (req_mb > 256U) req_mb = 256U;
+#ifndef MAP_POPULATE
+#define MAP_POPULATE 0x8000
+#endif
+
     uint32_t slots = req_mb * 256U;
-    uint8_t *arena = mmap(NULL, (size_t)slots * 4096ULL, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    uint8_t *arena = mmap(NULL, (size_t)slots * 4096ULL, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
     if (arena == MAP_FAILED && slots > 1024U) {
         slots = 1024U;
-        arena = mmap(NULL, (size_t)slots * 4096ULL, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        arena = mmap(NULL, (size_t)slots * 4096ULL, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
     }
     if (arena == MAP_FAILED) return -ENOMEM;
 

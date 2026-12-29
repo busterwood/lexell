@@ -1397,6 +1397,9 @@ pub type SpawnThreadMeta = value record {
     pub membarrierReg: byte
     pub isMigration: byte
     pub padMig: byte
+    pub seccompMode: byte
+    pub padSec: [7]byte
+    pub seccompHeadPhys: u64
 }
 
 pub type SpawnThreadHandoff = value record {
@@ -1406,6 +1409,54 @@ pub type SpawnThreadHandoff = value record {
     pub sigFlags: [64]byte
     pub cwd: [4096]byte
     pub fpuState: [1024]byte
+}
+
+fn forwardRemoteSeccompReleases(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    headArr: &[u64],
+    coreArr: &[byte],
+    cnt: int
+) {
+    for i in 0..cnt {
+        if headArr[i] != 0 {
+            var sp: [48]byte = [0; 48]
+            sp[7] = byte(2) // phase 2: release node chain on ownerCore
+            ring.putU64LE(mut &sp, 32, headArr[i])
+            sendToCore(core, txPeer, coreArr[i], ring.msgWithPayload(ring.OP_SECCOMP_TSYNC, core.coreId, byte(40), sp))
+        }
+    }
+}
+
+fn releaseSeccompForTask(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper,
+    idx: int
+) {
+    var rHead: [64]u64 = [0; 64]
+    var rCore: [64]byte = [0; 64]
+    var rCnt = 0
+    seccomp.releaseTaskWithRemote(core, pm, idx, mut &rHead, mut &rCore, mut &rCnt)
+    if rCnt > 0 {
+        forwardRemoteSeccompReleases(core, txPeer, &rHead, &rCore, rCnt)
+    }
+}
+
+fn releaseRemoteSeccompChain(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper,
+    headPhys: u64
+) {
+    if headPhys == 0 { return }
+    var rHead: [64]u64 = [0; 64]
+    var rCore: [64]byte = [0; 64]
+    var rCnt = 0
+    seccomp.releaseNodeChainRemote(core, pm, headPhys, mut &rHead, mut &rCore, mut &rCnt)
+    if rCnt > 0 {
+        forwardRemoteSeccompReleases(core, txPeer, &rHead, &rCore, rCnt)
+    }
 }
 
 fn buildSpawnMetaFromTcb(
@@ -1451,7 +1502,10 @@ fn buildSpawnMetaFromTcb(
         fpuUsed: 0,
         membarrierReg: 0,
         isMigration: 0,
-        padMig: 0
+        padMig: 0,
+        seccompMode: byte(seccomp.getMode(core, pm, idx)),
+        padSec: [0; 7],
+        seccompHeadPhys: seccomp.getHead(core, pm, idx)
     }
 }
 
@@ -1488,6 +1542,36 @@ fn fillSpawnHandoff(
         }
     }
     arch.mfence()
+}
+
+pub fn startSeccompTsyncRemote(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    idx: int,
+    flags: u64,
+    curHead: u64,
+    nodePhys: u64
+): never {
+    let nCpus = if int(core.cpuCount) > tcb.MAX_CORES { tcb.MAX_CORES } else { int(core.cpuCount) }
+    let myTgid = core.tcbPtrRo(idx)[0].tgid
+    let myCr3  = core.tcbPtrRo(idx)[0].regs.cr3
+    core.tcbPtr(idx)[0].proxyStatus = 0
+    core.tcbPtr(idx)[0].proxyAux    = u64(nCpus - 1)
+    let seq = core.parkRpc(idx, byte(0), ring.RPC_SECCOMP_TSYNC, byte(flags & 0xff), curHead, nodePhys)
+    var sp: [48]byte = [0; 48]
+    ring.putU32LE(mut &sp, 0, seq)
+    ring.putU16LE(mut &sp, 4, u16(idx))
+    sp[6] = core.coreId
+    sp[7] = byte(0) // phase 0: check
+    ring.putU16LE(mut &sp, 8, myTgid)
+    ring.putU64LE(mut &sp, 16, myCr3)
+    ring.putU64LE(mut &sp, 24, curHead)
+    ring.putU64LE(mut &sp, 32, nodePhys)
+    let sm = ring.msgWithPayload(ring.OP_SECCOMP_TSYNC, core.coreId, byte(40), sp)
+    for c in 0..nCpus {
+        if c != int(core.coreId) { sendToCore(core, txPeer, byte(c), sm) }
+    }
+    arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
 }
 
 fn handleSpawnThreadMsg(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: arch.PhysMapper, msg: ring.KernelMsg) {
@@ -1557,6 +1641,11 @@ fn handleSpawnThreadMsg(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm
         if m.noNewPrivs != 0 && slot < 256 && seccomp.ensureProcNames(core, pm) {
             pm.sliceMut[byte](core.procNamesPhys, 8192)[slot * 32 + 17] = byte(1)
         }
+        if m.seccompMode != 0 && slot < 256 {
+            seccomp.setTaskFilter(core, pm, slot, m.seccompMode, m.seccompHeadPhys)
+        } else if m.seccompHeadPhys != 0 {
+            releaseRemoteSeccompChain(core, txPeer, pm, m.seccompHeadPhys)
+        }
         signals.resetTcbSignals(core, slot, false, false)
         if true {
             let tpSig = core.tcbPtr(slot)
@@ -1587,6 +1676,9 @@ fn handleSpawnThreadMsg(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm
         core.eevdfResetSlot(u16(slot))
         core.enqueueReadySlot(u16(slot))
     } else {
+        if m.seccompHeadPhys != 0 {
+            releaseRemoteSeccompChain(core, txPeer, pm, m.seccompHeadPhys)
+        }
         sendFreeFramesMsg(core, txPeer, msg.senderCore, cmd.handoffPhys, int(cmd.pages))
         if m.leaderCore != core.coreId {
             sendToCore(core, txPeer, m.leaderCore, ring.KernelMsg.threadExited(core.coreId, m.regs.cr3, 0, u32(m.tid), m.tgid, m.enclave))
@@ -2783,8 +2875,10 @@ fn handleRemoteSyncSyscall(
         12  { rv = mm.mmBrk(core, pm, lSlot, a1) }                                    // SYS_BRK
         16  { rv = fdops.sysIoctl(core, pm, lSlot, a1, a2, a3) }                      // SYS_IOCTL
         22  { rv = fdops.sysPipe2(core, pm, lSlot, a1, 0) }                           // SYS_PIPE
-        25  { rv = mm.mmMremap(core, pm, lSlot, a1, a2, a3, a4) }                     // SYS_MREMAP
+        25  { rv = mm.mmMremap(core, pm, lSlot, a1, a2, a3, a4, a5) }                 // SYS_MREMAP
         28  { rv = mm.mmMadvise(core, pm, lSlot, a1, a2, a3) }                        // SYS_MADVISE
+        149 { rv = mm.mmMlock(core, pm, lSlot, a1, a2) }                              // SYS_MLOCK
+        150 { rv = mm.mmMlock(core, pm, lSlot, a1, a2) }                              // SYS_MUNLOCK
         32  { rv = fdops.sysDup(core, pm, lSlot, a1, 0, 0, 0) }                       // SYS_DUP
         33  { rv = fdops.sysDup(core, pm, lSlot, a1, a2, 0, 1) }                      // SYS_DUP2
         41  { rv = syscall_net.sysSocket(core, pm, lSlot, a1, a2, a3) }               // SYS_SOCKET
@@ -3626,14 +3720,15 @@ fn handleFdProxyMmAuxOp(
     } else if cmd.fdOp == ring.FD_OP_MMAP_FILE_PREP {
         let prot = u64((cmd.lenOrFlags >> 24) & 0xff)
         let flags = u64(cmd.lenOrFlags & 0x00ff_ffff)
-        let isFixed = (flags & mm.MAP_FIXED) != 0
+        let isFixedNoRep = (flags & mm.MAP_FIXED_NOREPLACE) != 0
+        let isFixed = (flags & mm.MAP_FIXED) != 0 && !isFixedNoRep
         let isShared = (flags & mm.MAP_SHARED) != 0
         var pteFlags: u64 = 0
         if (prot & mm.PROT_WRITE) != 0 { pteFlags |= vm.PTE_WRITABLE }
         if (prot & mm.PROT_EXEC) == 0  { pteFlags |= vm.PTE_NX }
         if isShared                    { pteFlags |= vm.PTE_SHARED }
         var usedHint = false
-        let baseVa = mm.mmReserveFileMmapRange(core, pm, lSlot, cmd.arg1, cmd.arg2, prot, isFixed, mut &usedHint)
+        let baseVa = mm.mmReserveFileMmapRange(core, pm, lSlot, cmd.arg1, cmd.arg2, prot, isFixed, isFixedNoRep, mut &usedHint)
         if (baseVa >> 63) != 0 || prot == 0 {
             rv = baseVa
         } else {
@@ -4347,10 +4442,11 @@ fn handleFdProxyLexFsReq(
         } else if (rk == lexfs.REQ_MMAP || rk == lexfs.REQ_MMAP_SHARE_RO) && localReq.mode == 1 {
             let a3 = (u64(localReq.flags) >> 24) & 0xff
             let a4 = u64(localReq.flags) & 0x00ff_ffff
-            let isFixed  = (a4 & mm.MAP_FIXED) != 0
+            let isFixedNoRep = (a4 & mm.MAP_FIXED_NOREPLACE) != 0
+            let isFixed  = (a4 & mm.MAP_FIXED) != 0 && !isFixedNoRep
             let isShared = (a4 & mm.MAP_SHARED) != 0
             var usedHint = false
-            let baseVa = mm.mmReserveFileMmapRange(core, pm, li, localReq.userVa, localReq.length, a3, isFixed, mut &usedHint)
+            let baseVa = mm.mmReserveFileMmapRange(core, pm, li, localReq.userVa, localReq.length, a3, isFixed, isFixedNoRep, mut &usedHint)
             if (baseVa >> 63) != 0 || a3 == 0 {
                 sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, baseVa, 0)
                 return
@@ -8013,6 +8109,97 @@ fn handleInboundMsgExt(
     }
 }
 
+fn handleSeccompTsyncRpcAck(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper,
+    slot: int,
+    cmd: ring.RpcAckCmd
+) {
+    let phase = cmd.flags
+    var wFlags: byte = 0
+    var curHead: u64 = 0
+    var nodePhys: u64 = 0
+    match core.tcbPtrRo(slot)[0].cont {
+        tcb.SyscallCont.WaitRpc(_, f, a0, a1) {
+            wFlags = f; curHead = a0; nodePhys = a1
+        }
+        else {}
+    }
+    if phase == 0 {
+        if cmd.status != 0 && core.tcbPtrRo(slot)[0].proxyStatus == 0 {
+            core.tcbPtr(slot)[0].proxyStatus = int(cmd.status)
+        }
+        let rem = core.tcbPtrRo(slot)[0].proxyAux
+        if rem <= 1 {
+            var badTid: u64 = if core.tcbPtrRo(slot)[0].proxyStatus > 0 { u64(core.tcbPtrRo(slot)[0].proxyStatus) } else { 0 }
+            let myTgid = core.tcbPtrRo(slot)[0].tgid
+            if badTid == 0 {
+                badTid = seccomp.tsyncCheckSiblings(core, pm, slot, myTgid, curHead)
+            }
+            if badTid != 0 {
+                seccomp.freeUnattachedNode(core, pm, nodePhys)
+                let retVal = if (u64(wFlags) & seccomp.SECCOMP_FILTER_FLAG_TSYNC_ESRCH) != 0 { ~u64(2) } else { badTid }
+                core.wakeTask(slot, retVal)
+                return
+            }
+            var rHead: [64]u64 = [0; 64]; var rCore: [64]byte = [0; 64]; var rCnt = 0
+            let _ap = seccomp.tsyncApplySiblings(core, pm, slot, myTgid, nodePhys, true, mut &rHead, mut &rCore, mut &rCnt)
+            if rCnt > 0 { forwardRemoteSeccompReleases(core, txPeer, &rHead, &rCore, rCnt) }
+            let nCpus = if int(core.cpuCount) > tcb.MAX_CORES { tcb.MAX_CORES } else { int(core.cpuCount) }
+            core.tcbPtr(slot)[0].proxyStatus = 0
+            core.tcbPtr(slot)[0].proxyAux = u64(nCpus - 1)
+            let myCr3 = core.tcbPtrRo(slot)[0].regs.cr3
+            var sp: [48]byte = [0; 48]
+            ring.putU32LE(mut &sp, 0, cmd.seq)
+            ring.putU16LE(mut &sp, 4, u16(slot))
+            sp[6] = core.coreId
+            sp[7] = byte(1) // phase 1: apply
+            ring.putU16LE(mut &sp, 8, myTgid)
+            ring.putU64LE(mut &sp, 16, myCr3)
+            ring.putU64LE(mut &sp, 24, curHead)
+            ring.putU64LE(mut &sp, 32, nodePhys)
+            let sm = ring.msgWithPayload(ring.OP_SECCOMP_TSYNC, core.coreId, byte(40), sp)
+            for c in 0..nCpus {
+                if c != int(core.coreId) { sendToCore(core, txPeer, byte(c), sm) }
+            }
+        } else {
+            core.tcbPtr(slot)[0].proxyAux = rem - 1
+        }
+        return
+    }
+    if cmd.status > 0 {
+        seccomp.addHeadRefLocal(pm, nodePhys, u32(cmd.status))
+    }
+    let rem = core.tcbPtrRo(slot)[0].proxyAux
+    if rem <= 1 {
+        core.wakeTask(slot, u64(0))
+    } else {
+        core.tcbPtr(slot)[0].proxyAux = rem - 1
+    }
+}
+
+fn handleSeccompTsyncMsg(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: arch.PhysMapper, msg: ring.KernelMsg) {
+    let seq        = ring.getU32LE(&msg.payload, 0)
+    let callerSlot = ring.getU16LE(&msg.payload, 4)
+    let originCore = msg.payload[6]
+    let phase      = msg.payload[7]
+    let myTgid     = ring.getU16LE(&msg.payload, 8)
+    let curHead    = ring.getU64LE(&msg.payload, 24)
+    let nodePhys   = ring.getU64LE(&msg.payload, 32)
+    if phase == 0 {
+        let badTid = seccomp.tsyncCheckSiblings(core, pm, -1, myTgid, curHead)
+        sendRpcAck(core, txPeer, originCore, ring.RPC_SECCOMP_TSYNC, seq, callerSlot, byte(0), badTid, false)
+    } else if phase == 1 {
+        var rHead: [64]u64 = [0; 64]; var rCore: [64]byte = [0; 64]; var rCnt = 0
+        let applied = seccomp.tsyncApplySiblings(core, pm, -1, myTgid, nodePhys, false, mut &rHead, mut &rCore, mut &rCnt)
+        if rCnt > 0 { forwardRemoteSeccompReleases(core, txPeer, &rHead, &rCore, rCnt) }
+        sendRpcAck(core, txPeer, originCore, ring.RPC_SECCOMP_TSYNC, seq, callerSlot, byte(1), applied, false)
+    } else if phase == 2 {
+        releaseRemoteSeccompChain(core, txPeer, pm, nodePhys)
+    }
+}
+
 fn handleRpcAckMsg(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: arch.PhysMapper, msg: &ring.KernelMsg) {
     let cmd = msg.decodeRpcAck()
     let slot = int(cmd.callerSlot)
@@ -8031,6 +8218,10 @@ fn handleRpcAckMsg(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: arc
     if !core.matchRpcWaiter(slot, cmd.kind, cmd.seq) { return }
     if cmd.kind == ring.RPC_CLONE {
         core.wakeTask(slot, cmd.status)
+        return
+    }
+    if cmd.kind == ring.RPC_SECCOMP_TSYNC {
+        handleSeccompTsyncRpcAck(core, txPeer, pm, slot, cmd)
         return
     }
     if cmd.kind == ring.RPC_SIGNAL {
@@ -8674,6 +8865,9 @@ fn handleInboundMsg(
         ring.OP_SIGNAL_REQ { handleRemoteSignalReq(core, txPeer, pm, &msg) }
         ring.OP_SIGACTION_SYNC {
             handleSigactionSyncMsg(core, txPeer, msg)
+        }
+        ring.OP_SECCOMP_TSYNC {
+            handleSeccompTsyncMsg(core, txPeer, pm, msg)
         }
         ring.OP_GET_ROBUST_REQ {
             let cmd = msg.decodeGetRobustReq()
@@ -9516,6 +9710,7 @@ pub fn tryPushMigrateToIdlePeer(
     core.freeExtraFds(pm, candIdx)
     freeDynFpuIfNeeded(core, pm, candIdx)
     signals.resetTcbSignals(core, candIdx, false, false)
+    seccomp.clearTaskFilterNoFree(core, pm, candIdx)
     takeCallerAway(core, candIdx)
     core.tcbPtr(candIdx)[0].regs.cr3       = u64(0)
     core.tcbPtr(candIdx)[0].pcidValid      = byte(0)
@@ -9559,6 +9754,7 @@ fn dispatchRemoteSpawn(
         Some(p) { p }
         None    { return false }
     }
+    seccomp.addHeadRefLocal(pm, meta.seccompHeadPhys, u32(1))
     fillSpawnHandoff(core, pm, handoffPhys, leaderIdx, meta, cwdSlice)
     core.inCommitSection = 1
     var rMask = tcb.CoreMask.empty()
@@ -9701,7 +9897,12 @@ fn fillLocalThreadSlot(
         core.tcbPtr(childIdx)[0].niceVal = tn
         core.tcbPtr(childIdx)[0].ioprioVal = ti
         signals.copyTcbSignals(core, childIdx, templateIdx, false)
-        seccomp.inheritTask(core, pm, templateIdx, childIdx)
+        if meta.seccompMode != 0 && childIdx < 256 {
+            seccomp.addHeadRefLocal(pm, meta.seccompHeadPhys, u32(1))
+            seccomp.setTaskFilter(core, pm, childIdx, meta.seccompMode, meta.seccompHeadPhys)
+        } else {
+            seccomp.inheritTask(core, pm, templateIdx, childIdx)
+        }
     } else {
         signals.resetTcbSignals(core, childIdx, false, false)
     }
@@ -10389,7 +10590,7 @@ fn forkChildProcess(
         core.tcbPtr(childIdx)[0].clearChildTid  = u64(0)
         core.tcbPtr(childIdx)[0].robustListHead = u64(0)
         core.tcbPtr(childIdx)[0].robustListLen  = u64(0)
-        core.tcbPtr(childIdx)[0].membarrierReg  = byte(0)
+        core.tcbPtr(childIdx)[0].membarrierReg  = core.tcbPtrRo(idx)[0].membarrierReg
         let srcMm = core.tcbPtrRo(idx)[0].mm
         core.tcbPtr(childIdx)[0].mm.cloneForFork(&srcMm, false)
         core.tcbPtr(childIdx)[0].fpuStatePtr   = dynFpuPtr
@@ -11715,7 +11916,7 @@ fn cleanupSiblingThreads(
                 mut &arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].vfio, mut &arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].iommu, mut &core.pool, pm, mut &arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].acpi, core.hhdmBase, sharedCr3, byte(t)
             )
             virt_mod.cleanupForTcb(core, pm, t)
-            seccomp.releaseTask(core, pm, t)
+            releaseSeccompForTask(core, txPeer, pm, t)
             cold.clearTaskAux(core, pm, t)
             let wasThr = core.tcbPtrRo(t)[0].isThread
             takeCallerAway(core, t)
@@ -11782,7 +11983,7 @@ pub fn terminateTask(
         mut &arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].vfio, mut &arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].iommu, mut &core.pool, pm, mut &arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].acpi, core.hhdmBase, core.tcbPtr(idx)[0].regs.cr3, byte(idx)
     )
     virt_mod.cleanupForTcb(core, pm, idx)
-    seccomp.releaseTask(core, pm, idx)
+    releaseSeccompForTask(core, txPeer, pm, idx)
     cold.clearTaskAux(core, pm, idx)
 
     for p in 0..pipe.MAX_PIPES {
@@ -12454,7 +12655,7 @@ pub fn exitThreadOnly(
         )
     }
     virt_mod.cleanupForTcb(core, pm, idx)
-    seccomp.releaseTask(core, pm, idx)
+    releaseSeccompForTask(core, txPeer, pm, idx)
     cold.clearTaskAux(core, pm, idx)
     shm.detachAllForTcb(core, pm, idx)
     let selfTcbPtr = arch.addrOf[tcb.Tcb](&core.tcbPtr(idx)[0])
@@ -12902,7 +13103,7 @@ pub fn killAndCleanupFaultedTcb(
         mut &arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].vfio, mut &arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].iommu, mut &core.pool, pm, mut &arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].acpi, core.hhdmBase, core.tcbPtr(idx)[0].regs.cr3, byte(idx)
     )
     virt_mod.cleanupForTcb(core, pm, idx)
-    seccomp.releaseTask(core, pm, idx)
+    releaseSeccompForTask(core, txPeer, pm, idx)
     cold.clearTaskAux(core, pm, idx)
     for s in 0..virtio_blk.MAX_SLOTS {
         match arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.waiters[s] {

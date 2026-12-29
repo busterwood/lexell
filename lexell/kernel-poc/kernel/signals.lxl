@@ -761,7 +761,7 @@ pub fn deliverPendingSignals(core: mut &tcb.CoreLocal, idx: int): u64 {
         core.tcbPtr(idx)[0].regs.rdx    = frameBase
         core.tcbPtr(idx)[0].regs.rip    = handler
         core.tcbPtr(idx)[0].regs.rsp    = newRsp
-        core.tcbPtr(idx)[0].regs.rflags = (r.rflags & ~u64(0x400)) | 0x0202
+        core.tcbPtr(idx)[0].regs.rflags = (r.rflags & ~u64(0x54500)) | 0x0202
         core.tcbPtr(idx)[0].entryMode   = tcb.MODE_IRET
         return 0
     }
@@ -769,6 +769,13 @@ pub fn deliverPendingSignals(core: mut &tcb.CoreLocal, idx: int): u64 {
 
 pub fn checkAlarmTimers(core: mut &tcb.CoreLocal) {
     let now = arch.loadAcquireU64(&core.ticks)
+    let now32 = u32(now & 0xffff_ffff)
+    let hasAux = core.coldVa != 0 && cold.ofRo(core)[0].taskAuxDirPhys != 0
+    var dirPhys: u64 = 0
+    var pm = arch.PhysMapper.newWithInvpcid(core.hhdmBase, core.hasInvpcid != 0)
+    if hasAux {
+        dirPhys = cold.ofRo(core)[0].taskAuxDirPhys
+    }
     for i in 0..core.tcbLoopEnd() {
         var active = false
         match core.tcbPtr(i)[0].state {
@@ -785,6 +792,34 @@ pub fn checkAlarmTimers(core: mut &tcb.CoreLocal) {
                     core.tcbPtr(i)[0].alarmTick = u64(0)
                 }
                 queueSignal(core, i, 14) // SIGALRM
+            }
+            if dirPhys != 0 {
+                let pagePhys = pm.sliceMut[u64](dirPhys, 128)[i >> 5]
+                if pagePhys != 0 {
+                    let ap = pm.sliceMut[cold.TaskAux](pagePhys, 32)
+                    let vtAt = ap[i & 31].vtRemMs
+                    if vtAt != 0 && (now32 -% vtAt) < u32(0x8000_0000) {
+                        if ap[i & 31].vtIntMs != 0 {
+                            var nx = now32 +% ap[i & 31].vtIntMs
+                            if nx == 0 { nx = 1 }
+                            ap[i & 31].vtRemMs = nx
+                        } else {
+                            ap[i & 31].vtRemMs = u32(0)
+                        }
+                        queueSignal(core, i, 26) // SIGVTALRM
+                    }
+                    let profAt = ap[i & 31].profRemMs
+                    if profAt != 0 && (now32 -% profAt) < u32(0x8000_0000) {
+                        if ap[i & 31].profIntMs != 0 {
+                            var nx = now32 +% ap[i & 31].profIntMs
+                            if nx == 0 { nx = 1 }
+                            ap[i & 31].profRemMs = nx
+                        } else {
+                            ap[i & 31].profRemMs = u32(0)
+                        }
+                        queueSignal(core, i, 27) // SIGPROF
+                    }
+                }
             }
         }
     }
@@ -1063,7 +1098,7 @@ pub fn rtSigreturn(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int): boo
     core.tcbPtr(idx)[0].regs.rsp    = newRsp
     core.tcbPtr(idx)[0].regs.rip    = newRip
     let efl                         = ring.getU64LE(&frameBuf, 40 + 17 * 8)
-    core.tcbPtr(idx)[0].regs.rflags = (efl & 0x0024_0cd5) | 0x0202
+    core.tcbPtr(idx)[0].regs.rflags = (efl & 0x0024_4dd5) | 0x0202
     let unmaskable: u64             = (u64(1) << 8) | (u64(1) << 18)
     core.tcbPtr(idx)[0].sigMask     = ring.getU64LE(&frameBuf, 296) & ~unmaskable
     core.tcbPtr(idx)[0].entryMode   = tcb.MODE_IRET
@@ -1098,14 +1133,25 @@ pub fn sysSetitimer(
     newVa: u64,
     oldVa: u64
 ): u64 {
-    if which != 0 {
+    if which > 2 {
         return ~u64(21) // -EINVAL
     }
     let cr3 = core.tcbPtr(idx)[0].regs.cr3
     let now = arch.loadAcquireU64(&core.ticks)
+    let now32 = u32(now & 0xffff_ffff)
     if oldVa != 0 {
-        let remMs = if core.tcbPtr(idx)[0].alarmTick > now { core.tcbPtr(idx)[0].alarmTick - now } else { 0 }
-        let intMs = core.tcbPtr(idx)[0].alarmIntervalTicks
+        var intMs: u64 = 0
+        var remMs: u64 = 0
+        if which == 0 {
+            let expTick = core.tcbPtr(idx)[0].alarmTick
+            intMs = core.tcbPtr(idx)[0].alarmIntervalTicks
+            remMs = if expTick > now { expTick - now } else { 0 }
+        } else {
+            let aux = cold.getTaskAux(core, pm, idx)
+            let exp32 = if which == 1 { aux.vtRemMs } else { aux.profRemMs }
+            intMs = u64(if which == 1 { aux.vtIntMs } else { aux.profIntMs })
+            remMs = if exp32 != 0 && (exp32 -% now32) < u32(0x8000_0000) { u64(exp32 -% now32) } else { 0 }
+        }
         var oldBuf: [32]byte = [0; 32]
         ring.putU64LE(mut &oldBuf, 0, intMs / 1000)
         ring.putU64LE(mut &oldBuf, 8, (intMs % 1000) * 1000)
@@ -1138,8 +1184,28 @@ pub fn sysSetitimer(
         if (valSec != 0 || valUsec != 0) && valMs == 0 {
             valMs = 1
         }
-        core.tcbPtr(idx)[0].alarmIntervalTicks = intMs
-        core.tcbPtr(idx)[0].alarmTick = if valMs == 0 { 0 } else { now +% valMs }
+        if which == 0 {
+            core.tcbPtr(idx)[0].alarmIntervalTicks = intMs
+            core.tcbPtr(idx)[0].alarmTick = if valMs == 0 { 0 } else { now +% valMs }
+        } else {
+            if intMs != 0 || valMs != 0 || (core.coldVa != 0 && cold.ofRo(core)[0].taskAuxDirPhys != 0) {
+                if !cold.ensureTaskAux(core, pm, idx) {
+                    return ~u64(11) // -ENOMEM
+                }
+                let int32 = if intMs > u64(0x7fff_ffff) { u32(0x7fff_ffff) } else { u32(intMs) }
+                let val32 = if valMs > u64(0x7fff_ffff) { u32(0x7fff_ffff) } else { u32(valMs) }
+                var exp32 = if val32 == 0 { u32(0) } else { now32 +% val32 }
+                if val32 != 0 && exp32 == 0 { exp32 = u32(1) }
+                let ap = cold.taskAuxPtr(core, pm, idx)
+                if which == 1 {
+                    ap[0].vtIntMs = int32
+                    ap[0].vtRemMs = exp32
+                } else {
+                    ap[0].profIntMs = int32
+                    ap[0].profRemMs = exp32
+                }
+            }
+        }
     }
     return 0
 }
@@ -1320,15 +1386,24 @@ pub fn sysGetitimer(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, whi
     if which > 2 { return ~u64(21) } // -EINVAL
     if currVa == 0 { return ~u64(13) } // -EFAULT
     var buf: [32]byte = [0; 32]
+    let now = arch.loadAcquireU64(&core.ticks)
+    let now32 = u32(now & 0xffff_ffff)
+    var intMs: u64 = 0
+    var remMs: u64 = 0
     if which == 0 {
-        let now = arch.loadAcquireU64(&core.ticks)
-        let remMs = if core.tcbPtr(idx)[0].alarmTick > now { core.tcbPtr(idx)[0].alarmTick - now } else { 0 }
-        let intMs = core.tcbPtr(idx)[0].alarmIntervalTicks
-        ring.putU64LE(mut &buf, 0, intMs / 1000)
-        ring.putU64LE(mut &buf, 8, (intMs % 1000) * 1000)
-        ring.putU64LE(mut &buf, 16, remMs / 1000)
-        ring.putU64LE(mut &buf, 24, (remMs % 1000) * 1000)
+        let expTick = core.tcbPtr(idx)[0].alarmTick
+        intMs = core.tcbPtr(idx)[0].alarmIntervalTicks
+        remMs = if expTick > now { expTick - now } else { 0 }
+    } else {
+        let aux = cold.getTaskAux(core, pm, idx)
+        let exp32 = if which == 1 { aux.vtRemMs } else { aux.profRemMs }
+        intMs = u64(if which == 1 { aux.vtIntMs } else { aux.profIntMs })
+        remMs = if exp32 != 0 && (exp32 -% now32) < u32(0x8000_0000) { u64(exp32 -% now32) } else { 0 }
     }
+    ring.putU64LE(mut &buf, 0, intMs / 1000)
+    ring.putU64LE(mut &buf, 8, (intMs % 1000) * 1000)
+    ring.putU64LE(mut &buf, 16, remMs / 1000)
+    ring.putU64LE(mut &buf, 24, (remMs % 1000) * 1000)
     return if uaccess.copyToUser(mut &core.pool, pm, core.tcbPtr(idx)[0].regs.cr3, currVa, &buf) { 0 } else { ~u64(13) }
 }
 

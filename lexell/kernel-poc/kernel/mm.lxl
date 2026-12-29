@@ -8,7 +8,9 @@ import "./uaccess"
 import "./fdops"
 import "./memfd"
 import "./vfs"
+import "./cold"
 
+pub const PROT_READ: u64           = 1
 pub const PROT_WRITE: u64          = 2
 pub const PROT_EXEC: u64           = 4
 pub const MAP_SHARED: u64          = 0x01
@@ -17,8 +19,12 @@ pub const MAP_FIXED: u64           = 0x10
 pub const MAP_ANONYMOUS: u64       = 0x20
 pub const MAP_32BIT: u64           = 0x40
 pub const MAP_NORESERVE: u64       = 0x4000
+pub const MAP_POPULATE: u64        = 0x8000
 pub const MAP_HUGETLB: u64         = 0x40000
+pub const MAP_FIXED_NOREPLACE: u64 = 0x100000
 pub const MREMAP_MAYMOVE: u64      = 1
+pub const MREMAP_FIXED: u64        = 2
+pub const MREMAP_DONTUNMAP: u64    = 4
 pub const MAX_MMAP_BYTES: u64      = 1024 * 1024 * 1024
 pub const MAX_PROT_NONE_BYTES: u64 = 64 * 1024 * 1024 * 1024
 pub const USER_MMAP_LIMIT: u64     = 0x0000_7e00_0000_0000
@@ -657,15 +663,20 @@ pub fn mmMunmap(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, a1: u64
 pub fn mmMembarrier(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, cmd: u64, flags: u64): u64 {
     if flags != 0 { return ~u64(21) } // -EINVAL
     if cmd == 0 {
-        return (u64(1) << 3) | (u64(1) << 4)
+        return u64(0x27f)
     }
     let mmIdx = core.fdOwner(idx)
-    if cmd == 16 {
-        core.tcbPtr(mmIdx)[0].membarrierReg = byte(1)
+    if cmd == 1 || cmd == 2 {
+        arch.mfence()
+        let _ = serialiseOtherCores(core)
+        return 0
+    }
+    if cmd == 4 || cmd == 16 || cmd == 64 {
+        core.tcbPtr(mmIdx)[0].membarrierReg |= byte(cmd)
         return 0
     }
     if cmd == 8 {
-        if core.tcbPtrRo(mmIdx)[0].membarrierReg == 0 {
+        if (core.tcbPtrRo(mmIdx)[0].membarrierReg & byte(16)) == 0 {
             return ~u64(0) // -EPERM
         }
         arch.mfence()
@@ -675,13 +686,157 @@ pub fn mmMembarrier(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, cmd
         }
         return 0
     }
+    if cmd == 32 {
+        if (core.tcbPtrRo(mmIdx)[0].membarrierReg & byte(64)) == 0 {
+            return ~u64(0) // -EPERM
+        }
+        arch.mfence()
+        let _ = serialiseOtherCores(core)
+        return 0
+    }
+    if cmd == 512 {
+        return u64(core.tcbPtrRo(mmIdx)[0].membarrierReg)
+    }
     return ~u64(21) // -EINVAL
+}
+
+pub fn isRangeMapped(
+    core: &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    mmIdx: int,
+    cr3: u64,
+    startVa: u64,
+    endVa: u64
+): bool {
+    if cr3 == 0 || startVa >= uaccess.USER_STACK_TOP || endVa > uaccess.USER_STACK_TOP || endVa <= startVa {
+        return false
+    }
+    var lastPdKey: u64  = ~u64(0)
+    var lastPtPhys: u64 = 0
+    var va = startVa & pmm.PAGE_MASK
+    while va < endVa {
+        match vm.lookupUserPteRawFast(pm, cr3, va, mut &lastPdKey, mut &lastPtPhys) {
+            Some(e) {
+                if (e & vm.PTE_HUGE) != 0 ||
+                   ((va & (vm.HUGE_PAGE_SIZE - 1)) == 0 && (e & vm.PTE_PRESENT) == 0 &&
+                    (e & (vm.PTE_DEMAND | vm.PTE_PROT_NONE)) != 0 &&
+                    (vm.isPdDemand2M(pm, cr3, va) || vm.isPdProtNone2M(pm, cr3, va))) {
+                    let nextPd = ((va >> 21) + 1) << 21
+                    va = if nextPd < endVa { nextPd } else { endVa }
+                    continue
+                }
+            }
+            None {
+                if !core.tcbPtrRo(mmIdx)[0].mm.isInReservedRange(va) {
+                    return false
+                }
+            }
+        }
+        va += pmm.PAGE_SIZE
+    }
+    return true
+}
+
+pub fn mmMlock(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, a1: u64, a2: u64): u64 {
+    if a1 >= uaccess.USER_STACK_TOP || a2 > uaccess.USER_STACK_TOP - a1 { return ~u64(11) }
+    if a2 == 0 { return 0 }
+    let mmIdx = core.fdOwner(idx)
+    let cr3   = core.tcbPtrRo(mmIdx)[0].regs.cr3
+    let startVa = a1 & pmm.PAGE_MASK
+    let endVa   = (a1 + a2 + (pmm.PAGE_SIZE - 1)) & pmm.PAGE_MASK
+    if !isRangeMapped(core, pm, mmIdx, cr3, startVa, endVa) {
+        return ~u64(11) // -ENOMEM
+    }
+    return 0
 }
 
 pub fn mmMadvise(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, a1: u64, a2: u64, a3: u64): u64 {
     if (a1 & 0xfff) != 0 { return ~u64(21) }
+    let validAdvice = a3 <= 4 || (a3 >= 8 && a3 <= 24)
+    if !validAdvice { return ~u64(21) } // -EINVAL
     if a1 >= uaccess.USER_STACK_TOP || a2 > uaccess.USER_STACK_TOP - a1 { return ~u64(11) }
-    if a3 != 4 || a2 == 0 { return 0 }
+    if a2 == 0 { return 0 }
+    let mmIdx = core.fdOwner(idx)
+    let cr3   = core.tcbPtrRo(mmIdx)[0].regs.cr3
+    let endVa = (a1 + a2 + (pmm.PAGE_SIZE - 1)) & pmm.PAGE_MASK
+    if !isRangeMapped(core, pm, mmIdx, cr3, a1, endVa) {
+        return ~u64(11) // -ENOMEM
+    }
+    if a3 == 8 { // MADV_FREE
+        if core.coldVa != 0 && cold.ofRo(core)[0].hasSharedFileMapsInRange(cr3, a1, endVa) {
+            return ~u64(21) // -EINVAL
+        }
+        var lastPdKey: u64  = ~u64(0)
+        var lastPtPhys: u64 = 0
+        var va = a1
+        while va < endVa {
+            match vm.lookupUserPteRawFast(pm, cr3, va, mut &lastPdKey, mut &lastPtPhys) {
+                Some(e) {
+                    if (e & vm.PTE_FILE_RO) != 0 || ((e & vm.PTE_PRESENT) != 0 && (e & vm.PTE_SHARED) != 0) {
+                        return ~u64(21) // -EINVAL
+                    }
+                }
+                None {}
+            }
+            va += pmm.PAGE_SIZE
+        }
+        return 0
+    }
+    if a3 == 22 || a3 == 23 { // MADV_POPULATE_READ / MADV_POPULATE_WRITE
+        let wantWrite = a3 == 23
+        var lastPdKey: u64  = ~u64(0)
+        var lastPtPhys: u64 = 0
+        var va = a1
+        while va < endVa {
+            match vm.lookupUserPteRawFast(pm, cr3, va, mut &lastPdKey, mut &lastPtPhys) {
+                Some(e) {
+                    if (e & vm.PTE_PROT_NONE) != 0 {
+                        return ~u64(21) // -EINVAL
+                    }
+                    if !wantWrite && (e & vm.PTE_WRITE_ONLY) != 0 {
+                        return ~u64(21) // -EINVAL
+                    }
+                    if wantWrite {
+                        let writable = if (e & vm.PTE_PRESENT) != 0 {
+                            (e & (vm.PTE_WRITABLE | vm.PTE_COW)) != 0 && (e & vm.PTE_SEALED_RO) == 0
+                        } else if (e & vm.PTE_DEMAND) != 0 {
+                            (e & vm.PTE_DEMAND_W) != 0
+                        } else {
+                            false
+                        }
+                        if !writable {
+                            return ~u64(21) // -EINVAL
+                        }
+                    }
+                }
+                None {
+                    return ~u64(21) // -EINVAL (reserved PROT_NONE)
+                }
+            }
+            va += pmm.PAGE_SIZE
+        }
+        let faultErr: u64 = if wantWrite { u64(2) } else { u64(0) }
+        va = a1
+        while va < endVa {
+            var needFault = true
+            match vm.lookupUserPte(pm, cr3, va) {
+                Some(e) {
+                    if (e & vm.PTE_PRESENT) != 0 && (!wantWrite || ((e & vm.PTE_WRITABLE) != 0 && (e & vm.PTE_COW) == 0)) {
+                        needFault = false
+                    }
+                }
+                None {}
+            }
+            if needFault {
+                if !mmResolveFault(core, pm, idx, faultErr, va) {
+                    return ~u64(11) // -ENOMEM
+                }
+            }
+            va += pmm.PAGE_SIZE
+        }
+        return 0
+    }
+    if a3 != 4 { return 0 }
     core.stampFork()
     let rc = mmUnmapOrDontneed(core, pm, idx, a1, a2, true)
     core.stampFork()
@@ -733,7 +888,8 @@ pub fn mmMprotect(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, a1: u
         return ~u64(12)
     }
     let cr3     = core.tcbPtr(mmIdx)[0].regs.cr3
-    let pteFlags: u64    = (if (a3 & PROT_WRITE) != 0 { vm.PTE_WRITABLE } else { 0 }) | (if (a3 & PROT_EXEC) == 0 { vm.PTE_NX } else { 0 })
+    let isWriteOnly = (a3 & (PROT_READ | PROT_EXEC | PROT_WRITE)) == PROT_WRITE
+    let pteFlags: u64    = (if (a3 & PROT_WRITE) != 0 { vm.PTE_WRITABLE } else { 0 }) | (if (a3 & PROT_EXEC) == 0 { vm.PTE_NX } else { 0 }) | (if isWriteOnly { vm.PTE_WRITE_ONLY } else { 0 })
     if endVa == startVa + pmm.PAGE_SIZE && a3 != 0 && (a3 & ~u64(7)) == 0 {
         var fPdKey: u64  = ~u64(0)
         var fPtPhys: u64 = 0
@@ -744,12 +900,12 @@ pub fn mmMprotect(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, a1: u
                     let wantW = (a3 & PROT_WRITE) != 0
                     let phys  = e1 & vm.PTE_ADDR_MASK
                     if !wantW || core.pool.getRef(pm, phys) <= 1 {
-                        if (e1 & (vm.PTE_WRITABLE | vm.PTE_NX)) == pteFlags { return 0 }
+                        if (e1 & (vm.PTE_WRITABLE | vm.PTE_NX | vm.PTE_WRITE_ONLY)) == pteFlags { return 0 }
                         let oldW  = (e1 & vm.PTE_WRITABLE) != 0
                         let oldNx = (e1 & vm.PTE_NX) != 0
                         let newNx = (pteFlags & vm.PTE_NX) != 0
                         let pt = pm.sliceMut[u64](fPtPhys, 512)
-                        pt[int((startVa >> 12) & 511)] = (e1 & ~(vm.PTE_WRITABLE | vm.PTE_NX)) | pteFlags
+                        pt[int((startVa >> 12) & 511)] = (e1 & ~(vm.PTE_WRITABLE | vm.PTE_NX | vm.PTE_WRITE_ONLY)) | pteFlags
                         flushLocalVa(core, cr3, startVa)
                         if (oldW && !wantW) || (!oldNx && newNx) {
                             performTlbShootdownForTaskVa(core, mmIdx, cr3, startVa)
@@ -761,7 +917,7 @@ pub fn mmMprotect(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, a1: u
             None {}
         }
     }
-    let demandFlags: u64 = vm.PTE_DEMAND | (if (a3 & PROT_WRITE) != 0 { vm.PTE_DEMAND_W } else { 0 }) | (if (a3 & PROT_EXEC) == 0 { vm.PTE_DEMAND_NX } else { 0 })
+    let demandFlags: u64 = vm.PTE_DEMAND | (if (a3 & PROT_WRITE) != 0 { vm.PTE_DEMAND_W } else { 0 }) | (if (a3 & PROT_EXEC) == 0 { vm.PTE_DEMAND_NX } else { 0 }) | (if isWriteOnly { vm.PTE_WRITE_ONLY } else { 0 })
     var lastPdKey: u64  = ~u64(0)
     var lastPtPhys: u64 = 0
     var needLocalFlush = false
@@ -776,7 +932,7 @@ pub fn mmMprotect(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, a1: u
             Some(e1) {
                 if a3 != 0 && (e1 & vm.PTE_PRESENT) != 0 &&
                    (e1 & (vm.PTE_HUGE | vm.PTE_MMIO | vm.PTE_EXT_RO | vm.PTE_SHARED | vm.PTE_COW)) == 0 &&
-                   (e1 & (vm.PTE_WRITABLE | vm.PTE_NX)) == pteFlags {
+                   (e1 & (vm.PTE_WRITABLE | vm.PTE_NX | vm.PTE_WRITE_ONLY)) == pteFlags {
                     pageVa += pmm.PAGE_SIZE; continue
                 }
                 if a3 == 0 && (e1 & vm.PTE_MMIO) == 0 && (e1 & vm.PTE_SHARED) == 0 {
@@ -805,7 +961,17 @@ pub fn mmMprotect(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, a1: u
                     } else if (e1 & vm.PTE_FILE_RO) != 0 {
                         let _md = vm.mapDemandPageFast(mut &core.pool, pm, cr3, pageVa, e1 | vm.PTE_PROT_NONE, mut &lastPdKey, mut &lastPtPhys)
                     } else if (e1 & vm.PTE_DEMAND) != 0 {
+                        if (pageVa & (vm.HUGE_PAGE_SIZE - 1)) == 0 && (endVa - pageVa) >= vm.HUGE_PAGE_SIZE && vm.isPdDemand2M(pm, cr3, pageVa) {
+                            match vm.mapDemandPd2M(mut &core.pool, pm, cr3, pageVa, vm.PTE_PROT_NONE) {
+                                Ok(_) { pageVa += vm.HUGE_PAGE_SIZE; lastPdKey = ~u64(0); lastPtPhys = 0; continue }
+                                Err(_) {}
+                            }
+                        }
                         let _md = vm.mapDemandPageFast(mut &core.pool, pm, cr3, pageVa, vm.PTE_PROT_NONE, mut &lastPdKey, mut &lastPtPhys)
+                    } else if (e1 & vm.PTE_PROT_NONE) != 0 && (e1 & (vm.PTE_PROT_BACKED | vm.PTE_FILE_RO)) == 0 {
+                        if (pageVa & (vm.HUGE_PAGE_SIZE - 1)) == 0 && (endVa - pageVa) >= vm.HUGE_PAGE_SIZE && vm.isPdProtNone2M(pm, cr3, pageVa) {
+                            pageVa += vm.HUGE_PAGE_SIZE; lastPdKey = ~u64(0); lastPtPhys = 0; continue
+                        }
                     }
                     pageVa += pmm.PAGE_SIZE; continue
                 }
@@ -845,6 +1011,12 @@ pub fn mmMprotect(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, a1: u
                             let _mp = vm.mapUserPageFast(mut &core.pool, pm, cr3, pageVa, curPhys, rFlags, mut &lastPdKey, mut &lastPtPhys)
                         }
                     } else {
+                        if (pageVa & (vm.HUGE_PAGE_SIZE - 1)) == 0 && (endVa - pageVa) >= vm.HUGE_PAGE_SIZE && vm.isPdProtNone2M(pm, cr3, pageVa) {
+                            match vm.mapDemandPd2M(mut &core.pool, pm, cr3, pageVa, demandFlags) {
+                                Ok(_) { pageVa += vm.HUGE_PAGE_SIZE; lastPdKey = ~u64(0); lastPtPhys = 0; continue }
+                                Err(_) {}
+                            }
+                        }
                         let _md = vm.mapDemandPageFast(mut &core.pool, pm, cr3, pageVa, demandFlags, mut &lastPdKey, mut &lastPtPhys)
                     }
                     pageVa += pmm.PAGE_SIZE; continue
@@ -1020,7 +1192,7 @@ pub fn mmMprotect(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, a1: u
                             if flushedTracked < 16 { flushedVas[flushedTracked] = pageVa; flushedTracked += 1 }
                             flushedEvents += 1
                         }
-                        if frameChanged || oldW != newW || oldNx != newNx || ((e1 & vm.PTE_COW) != (flags & vm.PTE_COW)) {
+                        if frameChanged || oldW != newW || oldNx != newNx || ((e1 & (vm.PTE_COW | vm.PTE_WRITE_ONLY)) != (flags & (vm.PTE_COW | vm.PTE_WRITE_ONLY))) {
                             let _mp = vm.mapUserPageFast(mut &core.pool, pm, cr3, pageVa, phys, flags, mut &lastPdKey, mut &lastPtPhys)
                         }
                     }
@@ -1075,16 +1247,29 @@ pub fn mmMprotect(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, a1: u
 pub fn mmBrk(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, a1: u64): u64 {
     let mmIdx = core.fdOwner(idx)
     let cur = core.tcbPtrRo(mmIdx)[0].mm.brkCurrent
-    if a1 < core.tcbPtrRo(mmIdx)[0].mm.brkBase || a1 <= cur || a1 >= 0x0000_7fff_0000_0000 {
+    let brkBase = core.tcbPtrRo(mmIdx)[0].mm.brkBase
+    if a1 < brkBase || a1 == cur || a1 >= 0x0000_7fff_0000_0000 {
         return cur
     }
-    let targetEnd = (a1 + (pmm.PAGE_SIZE - 1)) & pmm.PAGE_MASK
     let cr3       = core.tcbPtr(mmIdx)[0].regs.cr3
+    let curEnd    = (cur + (pmm.PAGE_SIZE - 1)) & pmm.PAGE_MASK
+    let targetEnd = (a1 + (pmm.PAGE_SIZE - 1)) & pmm.PAGE_MASK
+    if a1 < cur {
+        if targetEnd < curEnd {
+            let _u = mmUnmapOrDontneed(core, pm, idx, targetEnd, curEnd - targetEnd, false)
+        }
+        arch.storeReleaseU64(mut &core.tcbPtr(mmIdx)[0].mm.brkCurrent, a1)
+        return a1
+    }
+    let aux = cold.getTaskAux(core, pm, mmIdx)
+    if aux.dataLimitValid != 0 && (a1 - brkBase) > aux.dataLimitCur {
+        return cur
+    }
     var lastPdKey: u64  = ~u64(0)
     var lastPtPhys: u64 = 0
-    var pageVa    = cur
+    var pageVa    = curEnd
     var ok        = true
-    let useDemand = (targetEnd - cur) >= 32768
+    let useDemand = targetEnd > curEnd && (targetEnd - curEnd) >= 32768
     let brkDemand = vm.PTE_DEMAND | vm.PTE_DEMAND_W | vm.PTE_DEMAND_NX
     while pageVa < targetEnd {
         if useDemand && (pageVa & (vm.HUGE_PAGE_SIZE - 1)) == 0 && (targetEnd - pageVa) >= vm.HUGE_PAGE_SIZE && vm.isPdEmpty2M(pm, cr3, pageVa) {
@@ -1120,23 +1305,44 @@ pub fn mmBrk(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, a1: u64): 
         }
     }
     if ok {
-        arch.storeReleaseU64(mut &core.tcbPtr(mmIdx)[0].mm.brkCurrent, targetEnd)
+        arch.storeReleaseU64(mut &core.tcbPtr(mmIdx)[0].mm.brkCurrent, a1)
         return a1
     }
     return cur
 }
 
-pub fn mmMremap(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, oldAddr: u64, oldSize: u64, newSize: u64, flags: u64): u64 {
+pub fn mmMremap(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    idx: int,
+    oldAddr: u64,
+    oldSize: u64,
+    newSize: u64,
+    flags: u64,
+    newAddr: u64
+): u64 {
     if (oldAddr & 0xfff) != 0 || oldAddr >= uaccess.USER_STACK_TOP || oldSize == 0 || newSize == 0 || oldSize > (uaccess.USER_STACK_TOP - oldAddr) {
         return ~u64(21)
     }
+    if (flags & ~(MREMAP_MAYMOVE | MREMAP_FIXED | MREMAP_DONTUNMAP)) != 0 {
+        return ~u64(21)
+    }
+    let mayMove   = (flags & MREMAP_MAYMOVE) != 0
+    let isFixed   = (flags & MREMAP_FIXED) != 0
+    let dontUnmap = (flags & MREMAP_DONTUNMAP) != 0
+    if isFixed && !mayMove { return ~u64(21) }
     if newSize > MAX_MMAP_BYTES { return ~u64(11) }
     let mmIdx    = core.fdOwner(idx)
     let oldPages = int((oldSize + (pmm.PAGE_SIZE - 1)) >> 12)
     let newPages = int((newSize + (pmm.PAGE_SIZE - 1)) >> 12)
+    let oldSpan  = u64(oldPages) * pmm.PAGE_SIZE
+    let newSpan  = u64(newPages) * pmm.PAGE_SIZE
     let cr3      = core.tcbPtr(mmIdx)[0].regs.cr3
-    if newPages == oldPages { return oldAddr }
-    if newPages < oldPages {
+    if dontUnmap && (!mayMove || newPages != oldPages) {
+        return ~u64(21)
+    }
+    if !dontUnmap && !isFixed && newPages == oldPages { return oldAddr }
+    if !dontUnmap && !isFixed && newPages < oldPages {
         let _u29 = mmUnmapOrDontneed(
             core, pm, idx,
             oldAddr + u64(newPages) * pmm.PAGE_SIZE,
@@ -1145,26 +1351,37 @@ pub fn mmMremap(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, oldAddr
         )
         return oldAddr
     }
-    if (flags & MREMAP_MAYMOVE) == 0 { return ~u64(11) }
+    if !mayMove { return ~u64(11) }
 
-    var newBase = core.tcbPtrRo(mmIdx)[0].mm.mmapNext
-    if newBase == 0 { newBase = uaccess.USER_MMAP_BASE }
-    let newSpan = u64(newPages) * pmm.PAGE_SIZE
-    newBase = findAvailableRange(core, pm, mmIdx, cr3, newBase, newSpan, newSpan, pmm.PAGE_SIZE - 1, USER_MMAP_LIMIT)
-    if newBase == 0 { return ~u64(11) }
-    core.tcbPtr(mmIdx)[0].mm.mmapNext = newBase + newSpan
+    var newBase: u64 = 0
+    if isFixed {
+        if (newAddr & 0xfff) != 0 || newAddr >= uaccess.USER_STACK_TOP || newSpan > (uaccess.USER_STACK_TOP - newAddr) ||
+           overlapsVdso(newAddr, newSpan) {
+            return ~u64(21)
+        }
+        if newAddr < (oldAddr + oldSpan) && (newAddr + newSpan) > oldAddr {
+            return ~u64(21)
+        }
+        newBase = newAddr
+    } else {
+        var cand = core.tcbPtrRo(mmIdx)[0].mm.mmapNext
+        if cand == 0 { cand = uaccess.USER_MMAP_BASE }
+        newBase = findAvailableRange(core, pm, mmIdx, cr3, cand, newSpan, newSpan, pmm.PAGE_SIZE - 1, USER_MMAP_LIMIT)
+        if newBase == 0 { return ~u64(11) }
+        core.tcbPtr(mmIdx)[0].mm.mmapNext = newBase + newSpan
+    }
 
     var movedPages = 0
     var allocedPages = 0
     var ok = true
     var anyPresentMoved = false
     var splitVa = oldAddr & vm.HUGE_PAGE_MASK
-    let splitEnd = oldAddr + u64(oldPages) * pmm.PAGE_SIZE
+    let splitEnd = oldAddr + oldSpan
     while splitVa < splitEnd {
         match vm.ensureSplit4K(mut &core.pool, pm, cr3, splitVa) {
             Ok(wasHuge) { if wasHuge { anyPresentMoved = true } }
             Err(_) {
-                core.tcbPtr(mmIdx)[0].mm.mmapNext = newBase
+                if !isFixed { core.tcbPtr(mmIdx)[0].mm.mmapNext = newBase }
                 if anyPresentMoved {
                     flushLocalCr3(core, cr3)
                     performTlbShootdownForTask(core, mmIdx, cr3)
@@ -1174,39 +1391,103 @@ pub fn mmMremap(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, oldAddr
         }
         splitVa += vm.HUGE_PAGE_SIZE
     }
+    if isFixed {
+        let _uDst = mmUnmapOrDontneed(core, pm, idx, newBase, newSpan, false)
+    }
+    let copyPages = if newPages < oldPages { newPages } else { oldPages }
     var lastPdKey: u64  = ~u64(0)
     var lastPtPhys: u64 = 0
-    for p in 0..oldPages {
+    for p in 0..copyPages {
         let srcVa = oldAddr + u64(p) * pmm.PAGE_SIZE
         let dstVa = newBase + u64(p) * pmm.PAGE_SIZE
-        match vm.detachUserPage(pm, cr3, srcVa) {
-            Some(entry) {
-                if (entry & vm.PTE_PRESENT) != 0 {
-                    anyPresentMoved = true
-                }
-                if (entry & vm.PTE_PRESENT) == 0 && ((entry & vm.PTE_DEMAND) != 0 || (entry & vm.PTE_PROT_NONE) != 0 || (entry & vm.PTE_FILE_RO) != 0) {
-                    match vm.mapDemandPageFast(mut &core.pool, pm, cr3, dstVa, entry, mut &lastPdKey, mut &lastPtPhys) {
-                        Ok(_)  { movedPages += 1 }
-                        Err(_) {
-                            var lk2: u64 = ~u64(0); var lp2: u64 = 0
-                            let _u30 = vm.mapDemandPageFast(mut &core.pool, pm, cr3, srcVa, entry, mut &lk2, mut &lp2)
+        if dontUnmap {
+            match vm.lookupUserPteRaw(pm, cr3, srcVa) {
+                Some(entry) {
+                    if (entry & vm.PTE_PRESENT) != 0 && (entry & vm.PTE_SHARED) != 0 {
+                        let phys = entry & vm.PTE_ADDR_MASK
+                        let pflags = entry & (vm.PTE_WRITABLE | vm.PTE_NX | vm.PTE_COW | vm.PTE_MMIO | vm.PTE_PWT | vm.PTE_PCD | vm.PTE_SHARED | vm.PTE_SEALED_RO | vm.PTE_EXT_RO)
+                        if (entry & (vm.PTE_MMIO | vm.PTE_EXT_RO)) == 0 && !core.pool.tryIncRef(pm, phys) {
                             ok = false; break
                         }
-                    }
-                } else {
-                    let phys   = entry & vm.PTE_ADDR_MASK
-                    let pflags = entry & (vm.PTE_WRITABLE | vm.PTE_NX | vm.PTE_COW | vm.PTE_MMIO | vm.PTE_PWT | vm.PTE_PCD | vm.PTE_SHARED | vm.PTE_SEALED_RO | vm.PTE_EXT_RO)
-                    match vm.mapUserPage(mut &core.pool, pm, cr3, dstVa, phys, pflags) {
-                        Ok(_)  { movedPages += 1 }
-                        Err(_) { let _u31 = vm.mapUserPage(mut &core.pool, pm, cr3, srcVa, phys, pflags); ok = false; break }
+                        match vm.mapUserPage(mut &core.pool, pm, cr3, dstVa, phys, pflags) {
+                            Ok(_)  { movedPages += 1 }
+                            Err(_) {
+                                if (entry & (vm.PTE_MMIO | vm.PTE_EXT_RO)) == 0 { core.pool.freeFrame(pm, phys) }
+                                ok = false; break
+                            }
+                        }
+                    } else if (entry & vm.PTE_PRESENT) != 0 {
+                        anyPresentMoved = true
+                        let phys   = entry & vm.PTE_ADDR_MASK
+                        let pflags = entry & (vm.PTE_WRITABLE | vm.PTE_NX | vm.PTE_COW | vm.PTE_MMIO | vm.PTE_PWT | vm.PTE_PCD | vm.PTE_SHARED | vm.PTE_SEALED_RO | vm.PTE_EXT_RO)
+                        var df = vm.PTE_DEMAND
+                        if (entry & (vm.PTE_WRITABLE | vm.PTE_COW)) != 0 { df |= vm.PTE_DEMAND_W }
+                        if (entry & vm.PTE_NX) != 0 { df |= vm.PTE_DEMAND_NX }
+                        match vm.mapUserPage(mut &core.pool, pm, cr3, dstVa, phys, pflags) {
+                            Ok(_) {
+                                match vm.mapDemandPageFast(mut &core.pool, pm, cr3, srcVa, df, mut &lastPdKey, mut &lastPtPhys) {
+                                    Ok(_)  { movedPages += 1 }
+                                    Err(_) {
+                                        let _uD = vm.detachUserPage(pm, cr3, dstVa)
+                                        ok = false; break
+                                    }
+                                }
+                            }
+                            Err(_) { ok = false; break }
+                        }
+                    } else if (entry & vm.PTE_PROT_NONE) != 0 && (entry & vm.PTE_PROT_BACKED) != 0 {
+                        match vm.mapDemandPageFast(mut &core.pool, pm, cr3, dstVa, entry, mut &lastPdKey, mut &lastPtPhys) {
+                            Ok(_) {
+                                let _uS = vm.mapDemandPageFast(mut &core.pool, pm, cr3, srcVa, vm.PTE_PROT_NONE, mut &lastPdKey, mut &lastPtPhys)
+                                movedPages += 1
+                            }
+                            Err(_) { ok = false; break }
+                        }
+                    } else {
+                        match vm.mapDemandPageFast(mut &core.pool, pm, cr3, dstVa, entry, mut &lastPdKey, mut &lastPtPhys) {
+                            Ok(_)  { movedPages += 1 }
+                            Err(_) { ok = false; break }
+                        }
                     }
                 }
+                None { movedPages += 1 }
             }
-            None { movedPages += 1 }
+        } else {
+            match vm.detachUserPage(pm, cr3, srcVa) {
+                Some(entry) {
+                    if (entry & vm.PTE_PRESENT) != 0 {
+                        anyPresentMoved = true
+                    }
+                    if (entry & vm.PTE_PRESENT) == 0 && ((entry & vm.PTE_DEMAND) != 0 || (entry & vm.PTE_PROT_NONE) != 0 || (entry & vm.PTE_FILE_RO) != 0) {
+                        match vm.mapDemandPageFast(mut &core.pool, pm, cr3, dstVa, entry, mut &lastPdKey, mut &lastPtPhys) {
+                            Ok(_)  { movedPages += 1 }
+                            Err(_) {
+                                var lk2: u64 = ~u64(0); var lp2: u64 = 0
+                                let _u30 = vm.mapDemandPageFast(mut &core.pool, pm, cr3, srcVa, entry, mut &lk2, mut &lp2)
+                                ok = false; break
+                            }
+                        }
+                    } else {
+                        let phys   = entry & vm.PTE_ADDR_MASK
+                        let pflags = entry & (vm.PTE_WRITABLE | vm.PTE_NX | vm.PTE_COW | vm.PTE_MMIO | vm.PTE_PWT | vm.PTE_PCD | vm.PTE_SHARED | vm.PTE_SEALED_RO | vm.PTE_EXT_RO)
+                        match vm.mapUserPage(mut &core.pool, pm, cr3, dstVa, phys, pflags) {
+                            Ok(_)  { movedPages += 1 }
+                            Err(_) { let _u31 = vm.mapUserPage(mut &core.pool, pm, cr3, srcVa, phys, pflags); ok = false; break }
+                        }
+                    }
+                }
+                None { movedPages += 1 }
+            }
+        }
+    }
+    if ok && !dontUnmap && newPages < oldPages {
+        for p in newPages..oldPages {
+            let srcVa = oldAddr + u64(p) * pmm.PAGE_SIZE
+            let _uDrop = vm.unmapUserPage(mut &core.pool, pm, cr3, srcVa)
         }
     }
     if ok {
-        for p in oldPages..newPages {
+        for p in copyPages..newPages {
             let dstVa = newBase + u64(p) * pmm.PAGE_SIZE
             match core.pool.allocZeroed(pm) {
                 Some(frame) {
@@ -1220,11 +1501,15 @@ pub fn mmMremap(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, oldAddr
         }
     }
     if !ok {
-        for q in oldPages..(oldPages + allocedPages) {
+        for q in copyPages..(copyPages + allocedPages) {
             let _u32 = vm.unmapUserPage(mut &core.pool, pm, cr3, newBase + u64(q) * pmm.PAGE_SIZE)
         }
         for q in 0..movedPages {
             let dstVa = newBase + u64(q) * pmm.PAGE_SIZE
+            if dontUnmap {
+                let _u32b = vm.unmapUserPage(mut &core.pool, pm, cr3, dstVa)
+                continue
+            }
             match vm.detachUserPage(pm, cr3, dstVa) {
                 Some(entry) {
                     if (entry & vm.PTE_PRESENT) == 0 && ((entry & vm.PTE_DEMAND) != 0 || (entry & vm.PTE_PROT_NONE) != 0 || (entry & vm.PTE_FILE_RO) != 0) {
@@ -1240,7 +1525,7 @@ pub fn mmMremap(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, oldAddr
                 None {}
             }
         }
-        core.tcbPtr(mmIdx)[0].mm.mmapNext = newBase
+        if !isFixed { core.tcbPtr(mmIdx)[0].mm.mmapNext = newBase }
         if anyPresentMoved { flushLocalRange(core, cr3, oldAddr, oldPages) }
         return ~u64(11)
     }
@@ -1302,7 +1587,7 @@ pub fn mmResolveFault(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, e
         let bumpFree = if core.pool.bumpEnd > core.pool.bumpNext { (core.pool.bumpEnd - core.pool.bumpNext) >> 12 } else { u64(0) }
         let poolAvail = bumpFree + core.pool.freeCount
         let allowHuge = core.tcbPtrRo(mmIdx)[0].mm.hasMemHeadroom(u32(512)) && poolAvail >= u64(8192)
-        var maxBatch: u32 = u32(8)
+        var maxBatch: u32 = u32(1)
         if memLim > 0 {
             let rem = memLim - memUsed
             if rem < maxBatch { maxBatch = rem }
@@ -1418,11 +1703,14 @@ pub fn isMmapPoolOom(core: &tcb.CoreLocal, idx: int, a2: u64, a3: u64, a4: u64):
     return core.tcbPtrRo(mmIdx)[0].mm.hasMemHeadroom(reqPages)
 }
 
-pub fn isBrkPoolOom(core: &tcb.CoreLocal, idx: int, a1: u64, prevCur: u64): bool {
+pub fn isBrkPoolOom(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, a1: u64, prevCur: u64): bool {
     if poolFreePages(core) >= u64(64) { return false }
     let mmIdx = core.fdOwner(idx)
     let base = core.tcbPtrRo(mmIdx)[0].mm.brkBase
-    return a1 >= base && a1 > prevCur && a1 < 0x0000_7fff_0000_0000
+    if !(a1 >= base && a1 > prevCur && a1 < 0x0000_7fff_0000_0000) { return false }
+    let aux = cold.getTaskAux(core, pm, mmIdx)
+    if aux.dataLimitValid != 0 && (a1 - base) > aux.dataLimitCur { return false }
+    return true
 }
 
 pub fn classifySegvCode(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, err: u64, cr2: u64): i32 {
@@ -1626,6 +1914,9 @@ pub fn overlapsVdso(base: u64, alignedLen: u64): bool {
 }
 
 fn isRangeAvailable(core: &tcb.CoreLocal, pm: arch.PhysMapper, mmIdx: int, cr3: u64, start: u64, end: u64): bool {
+    let brkB = core.tcbPtrRo(mmIdx)[0].mm.brkBase & pmm.PAGE_MASK
+    let brkE = (core.tcbPtrRo(mmIdx)[0].mm.brkCurrent + (pmm.PAGE_SIZE - 1)) & pmm.PAGE_MASK
+    if brkE > brkB && start < brkE && end > brkB { return false }
     return !overlapsVdso(start, end - start) &&
            !core.tcbPtrRo(mmIdx)[0].mm.overlapsReservedRange(start, end) &&
            vm.isUserRangeUnmapped(pm, cr3, start, end)
@@ -1671,18 +1962,19 @@ fn mapProtNoneOrReserve(
     isFixed: bool,
     usedHint: bool
 ): u64 {
+    var fixedCleared = false
     if alignedLen > 16 * 1024 * 1024 {
-        if isFixed && !core.tcbPtrRo(mmIdx)[0].mm.canAddReservedAfterClear(baseVa, baseVa + alignedLen, baseVa, baseVa + alignedLen) {
-            return ~u64(11)
+        if !isFixed || core.tcbPtrRo(mmIdx)[0].mm.canAddReservedAfterClear(baseVa, baseVa + alignedLen, baseVa, baseVa + alignedLen) {
+            if isFixed {
+                let _u24 = mmMunmap(core, pm, mmIdx, baseVa, alignedLen)
+                fixedCleared = true
+            }
+            if core.tcbPtr(mmIdx)[0].mm.addReservedRange(baseVa, baseVa + alignedLen) {
+                return baseVa
+            }
         }
-        if isFixed { let _u24 = mmMunmap(core, pm, mmIdx, baseVa, alignedLen) }
-        if !core.tcbPtr(mmIdx)[0].mm.addReservedRange(baseVa, baseVa + alignedLen) {
-            if !isFixed && !usedHint { core.tcbPtr(mmIdx)[0].mm.mmapNext = baseVa }
-            return ~u64(11)
-        }
-        return baseVa
     }
-    if isFixed { let _u24 = mmMunmap(core, pm, mmIdx, baseVa, alignedLen) }
+    if isFixed && !fixedCleared { let _u24 = mmMunmap(core, pm, mmIdx, baseVa, alignedLen) }
     let cr3 = core.tcbPtr(mmIdx)[0].regs.cr3
     core.inCommitSection = 1
     var pageVa = baseVa
@@ -1691,6 +1983,12 @@ fn mapProtNoneOrReserve(
     var lastPdKey: u64  = ~u64(0)
     var lastPtPhys: u64 = 0
     while pageVa < endVa {
+        if (pageVa & (vm.HUGE_PAGE_SIZE - 1)) == 0 && (endVa - pageVa) >= vm.HUGE_PAGE_SIZE && vm.isPdEmpty2M(pm, cr3, pageVa) {
+            match vm.mapDemandPd2M(mut &core.pool, pm, cr3, pageVa, vm.PTE_PROT_NONE) {
+                Ok(_)  { pageVa += vm.HUGE_PAGE_SIZE; lastPdKey = ~u64(0); lastPtPhys = 0; continue }
+                Err(_) { ok = false; break }
+            }
+        }
         match vm.mapDemandPageFast(mut &core.pool, pm, cr3, pageVa, vm.PTE_PROT_NONE, mut &lastPdKey, mut &lastPtPhys) {
             Ok(_)  { pageVa += pmm.PAGE_SIZE }
             Err(_) { ok = false; break }
@@ -1700,10 +1998,11 @@ fn mapProtNoneOrReserve(
         core.inCommitSection = 0
         return baseVa
     }
-    var undoVa = baseVa
-    while undoVa < pageVa { let _u24b = vm.unmapUserPage(mut &core.pool, pm, cr3, undoVa); undoVa += pmm.PAGE_SIZE }
-    if !isFixed && !usedHint { core.tcbPtr(mmIdx)[0].mm.mmapNext = baseVa }
     core.inCommitSection = 0
+    if pageVa > baseVa {
+        let _u24b = mmUnmapOrDontneed(core, pm, mmIdx, baseVa, pageVa - baseVa, false)
+    }
+    if !isFixed && !usedHint { core.tcbPtr(mmIdx)[0].mm.mmapNext = baseVa }
     return ~u64(11)
 }
 
@@ -1715,12 +2014,22 @@ pub fn mmReserveFileMmapRange(
     alignedLen: u64,
     a3: u64,
     isFixed: bool,
+    isFixedNoRep: bool,
     outUsedHint: mut &bool
 ): u64 {
     let cr3 = core.tcbPtrRo(mmIdx)[0].regs.cr3
     var baseVa: u64 = 0
     outUsedHint = false
-    if isFixed {
+    if isFixedNoRep {
+        if (a1 & 0xfff) != 0 || a1 >= uaccess.USER_STACK_TOP || alignedLen > (uaccess.USER_STACK_TOP - a1) {
+            return ~u64(21)
+        }
+        if a1 < 0x10000 || !isRangeAvailable(core, pm, mmIdx, cr3, a1, a1 + alignedLen) {
+            return ~u64(16) // -EEXIST
+        }
+        baseVa = a1
+        outUsedHint = true
+    } else if isFixed {
         if (a1 & 0xfff) != 0 || a1 >= uaccess.USER_STACK_TOP || alignedLen > (uaccess.USER_STACK_TOP - a1) ||
            overlapsVdso(a1, alignedLen) {
             return ~u64(21)
@@ -1767,12 +2076,13 @@ pub fn mmMmapAnonOnly(
     a6: u64
 ): u64 {
     if a2 == 0 { return ~u64(21) }
-    let isAnon      = (a4 & MAP_ANONYMOUS) != 0
-    let isFixed     = (a4 & MAP_FIXED) != 0
-    let isShared    = (a4 & MAP_SHARED) != 0
-    let isNoreserve = (a4 & MAP_NORESERVE) != 0
-    let is32Bit     = (a4 & MAP_32BIT) != 0
-    let maxBytes    = if a3 == 0 || (isAnon && isNoreserve) { MAX_PROT_NONE_BYTES } else { MAX_MMAP_BYTES }
+    let isAnon       = (a4 & MAP_ANONYMOUS) != 0
+    let isFixedNoRep = (a4 & MAP_FIXED_NOREPLACE) != 0
+    let isFixed      = (a4 & MAP_FIXED) != 0 && !isFixedNoRep
+    let isShared     = (a4 & MAP_SHARED) != 0
+    let isNoreserve  = (a4 & MAP_NORESERVE) != 0
+    let is32Bit      = (a4 & MAP_32BIT) != 0
+    let maxBytes     = if a3 == 0 || (isAnon && isNoreserve) { MAX_PROT_NONE_BYTES } else { MAX_MMAP_BYTES }
     if a2 > maxBytes { return ~u64(11) }
     let mmIdx    = core.fdOwner(idx)
     var fe       = fdops.emptyFd()
@@ -1792,6 +2102,7 @@ pub fn mmMmapAnonOnly(
     var pteFlags: u64 = 0
     if (a3 & PROT_WRITE) != 0 { pteFlags |= vm.PTE_WRITABLE }
     if (a3 & PROT_EXEC) == 0  { pteFlags |= vm.PTE_NX }
+    if (a3 & (PROT_READ | PROT_EXEC | PROT_WRITE)) == PROT_WRITE { pteFlags |= vm.PTE_WRITE_ONLY }
     if isShared               { pteFlags |= vm.PTE_SHARED }
 
     if (a4 & MAP_HUGETLB) != 0 {
@@ -1803,7 +2114,15 @@ pub fn mmMmapAnonOnly(
         let cr3 = core.tcbPtr(mmIdx)[0].regs.cr3
         var hBaseVa: u64 = 0
         let prevMmapNext = core.tcbPtrRo(mmIdx)[0].mm.mmapNext
-        if isFixed {
+        if isFixedNoRep {
+            if (a1 & (vm.HUGE_PAGE_SIZE - 1)) != 0 || a1 >= 0x0000_7fff_0000_0000 || a2 > (0x0000_7fff_0000_0000 - a1) {
+                return ~u64(21)
+            }
+            if a1 < 0x10000 || !isRangeAvailable(core, pm, mmIdx, cr3, a1, a1 + a2) {
+                return ~u64(16) // -EEXIST
+            }
+            hBaseVa = a1
+        } else if isFixed {
             if (a1 & (vm.HUGE_PAGE_SIZE - 1)) != 0 || a1 >= 0x0000_7fff_0000_0000 || a2 > (0x0000_7fff_0000_0000 - a1) ||
                overlapsVdso(a1, a2) {
                 return ~u64(21)
@@ -1844,7 +2163,7 @@ pub fn mmMmapAnonOnly(
             let _u23 = vm.unmapUserPage(mut &core.pool, pm, cr3, undoVa)
             undoVa += vm.HUGE_PAGE_SIZE
         }
-        if !isFixed {
+        if !isFixed && !isFixedNoRep {
             core.tcbPtr(mmIdx)[0].mm.mmapNext = prevMmapNext
         }
         core.inCommitSection = 0
@@ -1855,7 +2174,16 @@ pub fn mmMmapAnonOnly(
     var baseVa: u64 = 0
     var usedHint = false
     let cr3 = core.tcbPtr(mmIdx)[0].regs.cr3
-    if isFixed {
+    if isFixedNoRep {
+        if (a1 & 0xfff) != 0 || a1 >= uaccess.USER_STACK_TOP || alignedLen > (uaccess.USER_STACK_TOP - a1) {
+            return ~u64(21)
+        }
+        if a1 < 0x10000 || !isRangeAvailable(core, pm, mmIdx, cr3, a1, a1 + alignedLen) {
+            return ~u64(16) // -EEXIST
+        }
+        baseVa = a1
+        usedHint = true
+    } else if isFixed {
         if (a1 & 0xfff) != 0 || a1 >= uaccess.USER_STACK_TOP || alignedLen > (uaccess.USER_STACK_TOP - a1) ||
            overlapsVdso(a1, alignedLen) {
             return ~u64(21)
@@ -1898,12 +2226,13 @@ pub fn mmMmapAnonOnly(
         if !isFixed && !usedHint { core.tcbPtr(mmIdx)[0].mm.mmapNext = baseVa }
         return ~u64(11)
     }
-    if isAnon && !isShared && (a4 & MAP_PRIVATE) != 0 && (alignedLen >= 16384 || isNoreserve) {
+    if isAnon && !isShared && (a4 & MAP_PRIVATE) != 0 && (a4 & MAP_POPULATE) == 0 {
         if isFixed { let _u24m = mmMunmap(core, pm, mmIdx, baseVa, alignedLen) }
         core.inCommitSection = 1
         var demandFlags = vm.PTE_DEMAND
         if (a3 & PROT_WRITE) != 0 { demandFlags |= vm.PTE_DEMAND_W }
         if (a3 & PROT_EXEC) == 0  { demandFlags |= vm.PTE_DEMAND_NX }
+        if (a3 & (PROT_READ | PROT_EXEC | PROT_WRITE)) == PROT_WRITE { demandFlags |= vm.PTE_WRITE_ONLY }
         var pageVa = baseVa
         let endVa  = baseVa + alignedLen
         var ok     = true

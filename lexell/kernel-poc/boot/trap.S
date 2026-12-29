@@ -265,6 +265,7 @@ isr_apic_timer:
 
 .Ltimer_from_user:
     swapgs
+    cld
     mov dword ptr gs:[CL_IN_USER_MODE], 0
     push r15
     mov r15, qword ptr gs:[CL_ACTIVE_TCB]
@@ -442,6 +443,7 @@ isr_virtio_blk:
 
 .Lvirtio_from_user:
     swapgs
+    cld
     mov dword ptr gs:[CL_IN_USER_MODE], 0
     push r15
     mov r15, qword ptr gs:[CL_ACTIVE_TCB]
@@ -530,6 +532,7 @@ isr_nvme_irq:
 
 .Lvfio_user\@:
     swapgs
+    cld
     mov dword ptr gs:[CL_IN_USER_MODE], 0
     inc qword ptr gs:[CL_VFIO_IRQS]
     push r15
@@ -991,7 +994,7 @@ lxl_do_hotswap:
 .equ SW_ARRIVED,  256
 .equ SW_FLUSHED,  512
 
-.align 16
+.align 32
 lxl_swap_tramp:
     cli
     cld
