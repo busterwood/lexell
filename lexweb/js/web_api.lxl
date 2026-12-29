@@ -487,6 +487,9 @@ type LiveHtmlColl = record {
     isCls: bool
     wantAll: bool
     target: str
+    fastTagId: u16
+    wantClsMask: u64
+    wantTagMask: u64
     cachedGen: u32
     cachedIds: []u32
 }
@@ -522,6 +525,7 @@ type WebEnv = record {
     scrollY: float
     computedStyles: Option[cascade.StyleTable]
     lastStyledDoc: u32
+    lastStyledFocusId: u32
     lastLayoutDoc: u32
     lastLayoutDirtyGen: u32
     lastLayoutStyleGen: u64
@@ -547,7 +551,12 @@ type WebEnv = record {
     expandoPropBloom: u64
     expandoPropBloom2: u64
     callbackSlots: []js_bridge.JsVal
+    callbackSlotMap: FastMap[u64, u32]
+    callbackSlotMapDirty: bool
+    idxSyms: []js_bridge.PropId
+    symIntIdx: []i32
     domPropKinds: []u16
+    domMethScope: []byte
     elemProtoMissBits: []u64
     elemProtoMissSig: u64
     symCookie: js_bridge.PropId
@@ -599,7 +608,10 @@ type WebEnv = record {
     liveHtmlColls: []LiveHtmlColl
     domReclaimBits: []byte
     lastDomReclaimGcEpoch: i32
+    lastDomReclaimMajorGc: int
     domReclaimNextEst: int
+    cachedLocUrl: str
+    cachedLocParts: []UrlState
     styleSheets: FastMap[u32, u32]
     constructedSheetCss: FastMap[u32, str]
     constructedSheetSlot: FastMap[u32, int]
@@ -665,19 +677,47 @@ fn (env: &WebEnv) hostProto(tag: u32): u32 {
     return if idx >= 0 && idx < len(env.hostProtos) { env.hostProtos[idx] } else { js_bridge.NO_IDX }
 }
 
-fn internCbSlot(env: mut &WebEnv, fnVal: js_bridge.JsVal): u32 {
+fn ensureCbSlotMap(env: mut &WebEnv) {
+    if !env.callbackSlotMapDirty { return }
+    env.callbackSlotMap.clear()
     for i in 0..len(env.callbackSlots) {
-        if env.callbackSlots[i] == fnVal { return u32(i + 1) }
+        let v = env.callbackSlots[i]
+        if v != js_bridge.JS_UNDEF && !env.callbackSlotMap.has(&v) {
+            env.callbackSlotMap.put(v, u32(i + 1))
+        }
     }
-    append(mut &env.callbackSlots, fnVal)
-    return u32(len(env.callbackSlots))
+    env.callbackSlotMapDirty = false
 }
 
-fn findCbSlot(env: &WebEnv, fnVal: js_bridge.JsVal): u32 {
-    for i in 0..len(env.callbackSlots) {
-        if env.callbackSlots[i] == fnVal { return u32(i + 1) }
+fn internCbSlot(env: mut &WebEnv, fnVal: js_bridge.JsVal): u32 {
+    if len(env.callbackSlots) < 16 {
+        for i in 0..len(env.callbackSlots) {
+            if env.callbackSlots[i] == fnVal { return u32(i + 1) }
+        }
+        append(mut &env.callbackSlots, fnVal)
+        env.callbackSlotMap.put(fnVal, u32(len(env.callbackSlots)))
+        return u32(len(env.callbackSlots))
     }
-    return u32(0)
+    if env.callbackSlotMapDirty { ensureCbSlotMap(env) }
+    match env.callbackSlotMap.get(&fnVal) {
+        Some(slot) { return slot }
+        None {}
+    }
+    append(mut &env.callbackSlots, fnVal)
+    let slot = u32(len(env.callbackSlots))
+    env.callbackSlotMap.put(fnVal, slot)
+    return slot
+}
+
+fn findCbSlot(env: mut &WebEnv, fnVal: js_bridge.JsVal): u32 {
+    if len(env.callbackSlots) < 16 {
+        for i in 0..len(env.callbackSlots) {
+            if env.callbackSlots[i] == fnVal { return u32(i + 1) }
+        }
+        return u32(0)
+    }
+    if env.callbackSlotMapDirty { ensureCbSlotMap(env) }
+    return env.callbackSlotMap.getOr(&fnVal, u32(0))
 }
 
 fn getCbVal(env: &WebEnv, slot: u32): js_bridge.JsVal {
@@ -709,14 +749,17 @@ fn exposeDomNodeActive(id: u32): js_bridge.JsVal {
 }
 
 fn buildDomCollectionObj(vm: mut &js_bridge.Vm, env: mut &WebEnv, protoOff: u32, ids: &[u32], setNamed: bool): u32 {
+    let n = len(ids)
+    while len(env.idxSyms) < n {
+        let ks = intToStr(len(env.idxSyms))
+        append(mut &env.idxSyms, js_bridge.internProp(vm, &ks))
+    }
     let obj0 = js_bridge.newObjWithProto(vm, protoOff)
     let rm = js_bridge.pushTempRoot(vm, js_bridge.valObj(obj0))
-    let n = len(ids)
     for i in 0..n {
         let curObj = js_bridge.asIdx(js_bridge.tempRootAt(vm, rm))
         let nv = exposeDomNode(mut &env.arena, ids[i])
-        let kSym = vm.symForKeyVal(js_bridge.valInt(i32(i)))
-        js_bridge.setProp(vm, curObj, kSym, nv)
+        js_bridge.setProp(vm, curObj, env.idxSyms[i], nv)
         if setNamed {
             match env.arena.getAttrByName(ids[i], "name") {
                 Some(nm) {
@@ -747,9 +790,22 @@ fn allocLiveHtmlColl(vm: mut &js_bridge.Vm, env: mut &WebEnv, rootId: u32, isCls
             return allocHostObjEnv(vm, env, HOST_LIVE_HTML_COLL, i)
         }
     }
+    var fastTagId = dom.KIND_NONE
+    var wantClsMask = u64(0)
+    var wantTagMask = u64(0)
+    if !wantAll {
+        if isCls {
+            if len(&target) > 0 { wantClsMask = dom.qsClassMaskStr(&target) }
+        } else {
+            let tb = strBytes(&target)
+            fastTagId = dom.lookupStaticTag(tb, 0, len(tb))
+            if fastTagId >= dom.TAG_FIRST { wantTagMask = dom.qsTagBit(fastTagId) }
+        }
+    }
     let cid = len(env.liveHtmlColls)
     append(mut &env.liveHtmlColls, LiveHtmlColl{
         rootId: rootId, isCls: isCls, wantAll: wantAll, target: target,
+        fastTagId: fastTagId, wantClsMask: wantClsMask, wantTagMask: wantTagMask,
         cachedGen: u32(0), cachedIds: []
     })
     return allocHostObjEnv(vm, env, HOST_LIVE_HTML_COLL, cid)
@@ -766,20 +822,57 @@ fn refreshLiveHtmlColl(env: mut &WebEnv, cid: int) {
     let isCls = env.liveHtmlColls[cid].isCls
     let wantAll = env.liveHtmlColls[cid].wantAll
     if isCls && len(env.liveHtmlColls[cid].target) == 0 { return }
-    var fastTagId = dom.KIND_NONE
-    if !wantAll && !isCls {
-        let tb = strBytes(&env.liveHtmlColls[cid].target)
-        fastTagId = dom.lookupStaticTag(tb, 0, len(tb))
-    }
     let hasFrags = env.fragNodes.size() > 0
     let scope = env.arena.nodes[int(rootId)].treeScopeId
+    // Ultra-tight specialized DFS for `el.getElementsByTagName("*")` (jQuery `.html()` cleanData hotspot!)
+    if wantAll && !hasFrags {
+        var cur = env.arena.nodes[int(rootId)].firstChild
+        while cur != dom.NONE_NODE {
+            let nd = env.arena.nodes[int(cur)]
+            if nd.tagOrKind >= dom.TAG_FIRST && nd.treeScopeId == scope {
+                append(mut &env.liveHtmlColls[cid].cachedIds, cur)
+            }
+            if nd.firstChild != dom.NONE_NODE && nd.tagOrKind != dom.KIND_DOC_FRAGMENT {
+                cur = nd.firstChild
+                continue
+            }
+            while cur != rootId {
+                let ns = env.arena.nodes[int(cur)].nextSibling
+                if ns != dom.NONE_NODE { cur = ns; break }
+                cur = env.arena.nodes[int(cur)].parent
+            }
+            if cur == rootId { break }
+        }
+        return
+    }
+    let fastTagId = env.liveHtmlColls[cid].fastTagId
+    let wantClsMask = env.liveHtmlColls[cid].wantClsMask
+    let wantTagMask = env.liveHtmlColls[cid].wantTagMask
+    var useQsBloom = false
+    if !wantAll && (isCls || fastTagId >= dom.TAG_FIRST) {
+        env.arena.ensureQsBloom(rootId)
+        useQsBloom = env.arena.qsBloomBuilt && len(env.arena.qsSubBloom) >= len(env.arena.nodes) &&
+                     (env.arena.dirtyFlags[int(rootId)] & dom.DIRTY_QS_BLOOM) == byte(0)
+    }
     var cur = env.arena.nodes[int(rootId)].firstChild
     while cur != dom.NONE_NODE {
+        if useQsBloom {
+            if (isCls && (env.arena.qsSubBloom[int(cur)] & wantClsMask) != wantClsMask) ||
+               (!isCls && (env.arena.qsSubTagBloom[int(cur)] & wantTagMask) != wantTagMask) {
+                while cur != rootId {
+                    let ns = env.arena.nodes[int(cur)].nextSibling
+                    if ns != dom.NONE_NODE { cur = ns; break }
+                    cur = env.arena.nodes[int(cur)].parent
+                }
+                if cur == rootId { break }
+                continue
+            }
+        }
         let ck = env.arena.nodes[int(cur)].tagOrKind
         if ck >= dom.TAG_FIRST && env.arena.nodes[int(cur)].treeScopeId == scope &&
            (!hasFrags || !env.fragNodes.has(&cur)) {
             let matched = if wantAll { true }
-                          else if isCls { env.arena.hasClass(cur, &env.liveHtmlColls[cid].target) }
+                          else if isCls { (!useQsBloom || (env.arena.qsSelfBloom[int(cur)] & wantClsMask) == wantClsMask) && env.arena.hasClass(cur, &env.liveHtmlColls[cid].target) }
                           else if fastTagId >= dom.TAG_FIRST && ck < dom.TAG_CUSTOM { ck == fastTagId }
                           else { strings.toLowerAscii(&env.arena.tagName(ck)) == env.liveHtmlColls[cid].target }
             if matched { append(mut &env.liveHtmlColls[cid].cachedIds, cur) }
@@ -810,15 +903,28 @@ fn parseNonNegIntFast(s: &str): int {
     return v
 }
 
+fn symToNonNegIntCached(vm: &js_bridge.Vm, env: mut &WebEnv, propId: js_bridge.PropId): int {
+    let pi = int(propId)
+    if pi < len(env.symIntIdx) {
+        let cached = env.symIntIdx[pi]
+        if cached != i32(-2) { return int(cached) }
+    } else {
+        while len(env.symIntIdx) <= pi { append(mut &env.symIntIdx, i32(-2)) }
+    }
+    let idx = parseNonNegIntFast(&vm.h.symNames[pi])
+    env.symIntIdx[pi] = i32(idx)
+    return idx
+}
+
 fn liveHtmlCollPropGet(vm: mut &js_bridge.Vm, env: mut &WebEnv, cid: int, propId: js_bridge.PropId): js_bridge.JsVal {
     if cid < 0 || cid >= len(env.liveHtmlColls) { return js_bridge.JS_UNDEF }
     if propId == env.symLength {
-        refreshLiveHtmlColl(env, cid)
+        if env.liveHtmlColls[cid].cachedGen != env.arena.dirtyGen { refreshLiveHtmlColl(env, cid) }
         return js_bridge.valInt(i32(len(env.liveHtmlColls[cid].cachedIds)))
     }
-    let idx = parseNonNegIntFast(&vm.h.symNames[int(propId)])
+    let idx = symToNonNegIntCached(vm, env, propId)
     if idx >= 0 {
-        refreshLiveHtmlColl(env, cid)
+        if env.liveHtmlColls[cid].cachedGen != env.arena.dirtyGen { refreshLiveHtmlColl(env, cid) }
         if idx < len(env.liveHtmlColls[cid].cachedIds) {
             return exposeDomNode(mut &env.arena, env.liveHtmlColls[cid].cachedIds[idx])
         }
@@ -843,8 +949,8 @@ fn markJsValDomBitEnv(bits: mut &[]byte, maxNid: u32, v: js_bridge.JsVal) {
 fn maybeReclaimDeadDomNodes(vm: &js_bridge.Vm, env: mut &WebEnv) {
     let curEst = env.arena.detachedExposedEst
     if curEst < 4096 { return }
-    let gcChanged = vm.h.gcEpoch != env.lastDomReclaimGcEpoch
-    if !gcChanged && curEst < env.domReclaimNextEst { return }
+    let majorChanged = vm.h.majorGcRuns != env.lastDomReclaimMajorGc
+    if !majorChanged && curEst < env.domReclaimNextEst { return }
     let maxNid = u32(len(env.arena.nodes))
     let needBytes = (int(maxNid) + 7) >> 3
     if len(env.domReclaimBits) < needBytes {
@@ -861,6 +967,39 @@ fn maybeReclaimDeadDomNodes(vm: &js_bridge.Vm, env: mut &WebEnv) {
     markDomBitEnv(mut &env.domReclaimBits, maxNid, env.focusedNodeId)
     markDomBitEnv(mut &env.domReclaimBits, maxNid, env.currentScriptNodeId)
     markDomBitEnv(mut &env.domReclaimBits, maxNid, env.pendingCtorNodeId)
+    for i in 0..env.styleSheets.size() {
+        let sid = env.styleSheets.keyAt(i)
+        if int(sid) < len(env.arena.nodes) && env.arena.nodes[int(sid)].parent != dom.NONE_NODE {
+            markDomBitEnv(mut &env.domReclaimBits, maxNid, sid)
+        }
+    }
+    if len(env.aux) > 0 {
+        for i in 0..env.aux[0].iframeDocs.size() {
+            markDomBitEnv(mut &env.domReclaimBits, maxNid, env.aux[0].iframeDocs.keyAt(i))
+            markDomBitEnv(mut &env.domReclaimBits, maxNid, u32(env.aux[0].iframeDocs.valAt(i)))
+        }
+        for i in 0..env.aux[0].xmlDocs.size() {
+            markDomBitEnv(mut &env.domReclaimBits, maxNid, env.aux[0].xmlDocs.keyAt(i))
+        }
+    }
+    for i in 0..len(env.events.mutTargets) {
+        if env.events.mutTargets[i].active { markDomBitEnv(mut &env.domReclaimBits, maxNid, env.events.mutTargets[i].targetId) }
+    }
+    for i in 0..len(env.events.resizeObservers) {
+        if env.events.resizeObservers[i].active {
+            for k in 0..len(env.events.resizeObservers[i].targets) {
+                markDomBitEnv(mut &env.domReclaimBits, maxNid, env.events.resizeObservers[i].targets[k])
+            }
+        }
+    }
+    for i in 0..len(env.events.intersectObservers) {
+        if env.events.intersectObservers[i].active {
+            markDomBitEnv(mut &env.domReclaimBits, maxNid, env.events.intersectObservers[i].rootId)
+            for k in 0..len(env.events.intersectObservers[i].targets) {
+                markDomBitEnv(mut &env.domReclaimBits, maxNid, env.events.intersectObservers[i].targets[k])
+            }
+        }
+    }
     for i in 0..len(env.liveHtmlColls) {
         markDomBitEnv(mut &env.domReclaimBits, maxNid, env.liveHtmlColls[i].rootId)
         // Clear any stale cachedIds so detached nodes aren't lingering in stale cache slices
@@ -875,9 +1014,8 @@ fn maybeReclaimDeadDomNodes(vm: &js_bridge.Vm, env: mut &WebEnv) {
             for k in 0..len(env.timers[i].args) { markJsValDomBitEnv(mut &env.domReclaimBits, maxNid, env.timers[i].args[k]) }
         }
     }
+    // Expando values may reference DOM nodes (mark values, NOT owner keys — owner keys are outgoing edges!).
     for i in 0..env.domExpandos.size() {
-        let ek = env.domExpandos.keyAt(i)
-        markDomBitEnv(mut &env.domReclaimBits, maxNid, u32(ek >> 32))
         markJsValDomBitEnv(mut &env.domReclaimBits, maxNid, env.domExpandos.valAt(i))
     }
     for i in 0..len(env.jsEvents) {
@@ -895,12 +1033,31 @@ fn maybeReclaimDeadDomNodes(vm: &js_bridge.Vm, env: mut &WebEnv) {
     markJsValDomBitEnv(mut &env.domReclaimBits, maxNid, env.lastCapturedResolve)
     // 2. Soundly scan VM stack, roots, WeakMaps, and all allocated JS heap regions
     vm.scanLiveDomNodeRefs(mut &env.domReclaimBits, maxNid)
-    // 3. Reclaim provably dead detached DOM subtrees & compact large mutPool if no MutationObservers
+    // 3. Reclaim provably dead detached DOM subtrees & clean up expando/listener/styleSheet side-tables
     let rec = env.arena.reclaimDeadDetached(&env.domReclaimBits)
+    if env.arena.reclaimedExpandoCount > 0 && env.domExpandos.size() > 0 {
+        var deadExpKeys: []u64 = withCapacity(env.arena.reclaimedExpandoCount * 2)
+        for i in 0..env.domExpandos.size() {
+            let ek = env.domExpandos.keyAt(i)
+            let owner = int(u32(ek >> 32))
+            if owner < len(env.arena.nodes) && env.arena.nodes[owner].tagOrKind == dom.KIND_NONE {
+                append(mut &deadExpKeys, ek)
+            }
+        }
+        for i in 0..len(deadExpKeys) { let _rmE = env.domExpandos.remove(&deadExpKeys[i]) }
+    }
+    for i in 0..len(env.arena.reclaimedListenerNodes) {
+        env.events.clearTargetListeners(env.arena.reclaimedListenerNodes[i])
+    }
+    for i in 0..len(env.arena.reclaimedStyleNodes) {
+        let sn = env.arena.reclaimedStyleNodes[i]
+        let _rmS = env.styleSheets.remove(&sn)
+    }
     env.lastDomReclaimGcEpoch = vm.h.gcEpoch
+    env.lastDomReclaimMajorGc = vm.h.majorGcRuns
     var step = vm.h.immixHighBlock * 32
-    if step < 4096 { step = 4096 } else if step > 32768 { step = 32768 }
-    if rec * 4 < curEst { step = step * 2 }
+    if step < 8192 { step = 8192 } else if step > 32768 { step = 32768 }
+    if rec * 4 < curEst { step = min(32768, step * 2) }
     env.domReclaimNextEst = env.arena.detachedExposedEst + step
     if len(env.events.mutObservers) == 0 {
         env.arena.compactMutPoolIfLarge()
@@ -1233,11 +1390,15 @@ fn parseHtmlFragmentInto(
     allowDsd: bool, pendingUpgrades: mut &[]u32, copyBodyShadow: bool
 ) {
     if len(htmlStr) == 0 { return }
-    let res = html5.parseHtmlFragmentInto(mut &env.arena, targetParent, refNode, htmlStr, allowDsd, copyBodyShadow)
-    for i in 0..len(res.insertedTop) {
-        recordChildListMut(env, targetParent, res.insertedTop[i], dom.NONE_NODE)
+    let trackCe = len(env.ce) > 0
+    let needTop = len(env.events.mutObservers) > 0 || env.arena.shadowRootCount() > 0
+    let res = html5.parseHtmlFragmentIntoFastEx(mut &env.arena, targetParent, refNode, htmlStr, allowDsd, copyBodyShadow, trackCe, needTop)
+    if needTop {
+        for i in 0..len(res.insertedTop) {
+            recordChildListMut(env, targetParent, res.insertedTop[i], dom.NONE_NODE)
+        }
     }
-    collectUpgradesFromList(env, &res.createdElements, pendingUpgrades)
+    if trackCe { collectUpgradesFromList(env, &res.createdElements, pendingUpgrades) }
     env.stylesDirty = true
 }
 
@@ -2536,6 +2697,9 @@ fn domNodePropGetOffset(vm: &js_bridge.Vm, env: mut &WebEnv, nodeId: u32, oi: in
     if nodeId == env.htmlId && (oi == 2 || oi == 3) {
         return roundCssInt(if oi == 2 { env.vpW } else { env.vpH })
     }
+    if nodeId != env.docId && int(nodeId) < len(env.arena.nodes) && env.arena.nodes[int(nodeId)].parent == dom.NONE_NODE {
+        return if oi == 6 { js_bridge.JS_NULL } else { js_bridge.valInt(i32(0)) }
+    }
     ensureLayout(vm, env)
     match &env.layoutTree {
         Some(tree) {
@@ -2596,6 +2760,72 @@ fn domNodePropGetOffset(vm: &js_bridge.Vm, env: mut &WebEnv, nodeId: u32, oi: in
         None {}
     }
     return if oi == 6 { js_bridge.JS_NULL } else { js_bridge.valInt(i32(0)) }
+}
+
+const DMS_ELEM: byte    = 1
+const DMS_DOC: byte     = 2
+const DMS_FRAG: byte    = 4
+const DMS_SHADOW: byte  = 8
+const DMS_CDATA: byte   = 16
+const DMS_OTHER: byte   = 32
+const DMS_SPECIAL: byte = 64
+const DMS_ALL: byte     = 63
+
+fn buildDomMethScopeTable(): []byte {
+    var t: []byte = array(256, byte(0))
+    for d in int(DP_M_APPEND_CHILD)..(int(DP_M_REPLACE_CHILD) + 1) { t[d] = DMS_ALL }
+    for d in int(DP_M_ADD_LISTENER)..(int(DP_M_DISPATCH_EVENT) + 1) { t[d] = DMS_ALL }
+    t[int(DP_M_GET_ROOT_NODE)] = DMS_ALL
+    for d in int(DP_M_CONTAINS)..(int(DP_M_NORMALIZE) + 1) { t[d] = DMS_ALL }
+    t[int(DP_M_HAS_CHILD_NODES)] = DMS_ALL
+    t[int(DP_M_QS)] = DMS_DOC | DMS_ELEM | DMS_FRAG | DMS_SHADOW
+    t[int(DP_M_QSA)] = DMS_DOC | DMS_ELEM | DMS_FRAG | DMS_SHADOW
+    for d in int(DP_M_APPEND)..(int(DP_M_REPLACE_CHILDREN) + 1) { t[d] = DMS_DOC | DMS_ELEM | DMS_FRAG | DMS_SHADOW }
+    t[int(DP_M_GET_ELEM_BY_ID)] = DMS_DOC | DMS_FRAG | DMS_SHADOW
+    for d in int(DP_M_GET_BY_TAG)..(int(DP_M_GET_BY_TAG_NS) + 1) { t[d] = DMS_DOC | DMS_ELEM }
+    for d in int(DP_M_BEFORE)..(int(DP_M_REMOVE) + 1) { t[d] = DMS_ELEM | DMS_CDATA | DMS_OTHER }
+    for d in int(DP_M_CREATE_ELEM)..(int(DP_M_ADOPT_NODE) + 1) { t[d] = DMS_DOC }
+    for d in int(DP_M_OPEN)..(int(DP_M_CLOSE) + 1) { t[d] = DMS_DOC }
+    t[int(DP_M_CLOSE)] = DMS_DOC | DMS_SPECIAL
+    for d in int(DP_M_APPEND_DATA)..(int(DP_M_SUBSTR_DATA) + 1) { t[d] = DMS_CDATA }
+    for d in int(DP_M_GET_ATTR)..(int(DP_M_GET_ATTR_NAMES) + 1) { t[d] = DMS_ELEM }
+    for d in int(DP_M_GET_ATTR_NODE)..(int(DP_M_REM_ATTR_NODE) + 1) { t[d] = DMS_ELEM }
+    t[int(DP_M_MATCHES)] = DMS_ELEM
+    t[int(DP_M_CLOSEST)] = DMS_ELEM
+    for d in int(DP_M_GET_BCR)..(int(DP_M_ATTACH_INTERNALS) + 1) { t[d] = DMS_ELEM }
+    for d in int(DP_M_INS_ADJ_ELEM)..(int(DP_M_INS_ADJ_TEXT) + 1) { t[d] = DMS_ELEM }
+    t[int(DP_M_WEBKIT_MATCHES)] = DMS_ELEM
+    t[int(DP_M_TOGGLE_ATTR)] = DMS_ELEM
+    t[int(DP_M_SET_HTML_UNSAFE)] = DMS_ELEM | DMS_SHADOW
+    t[int(DP_M_ASSIGNED_NODES)] = DMS_SPECIAL
+    t[int(DP_M_ASSIGNED_ELEMS)] = DMS_SPECIAL
+    t[int(DP_M_GET_CONTEXT)] = DMS_SPECIAL
+    for d in int(DP_M_PLAY)..(int(DP_M_LOAD) + 1) { t[d] = DMS_SPECIAL }
+    t[int(DP_M_ADD)] = DMS_SPECIAL
+    t[int(DP_M_GET_SVG_DOC)] = DMS_SPECIAL
+    return t
+}
+
+fn isDomMethodForNodeFast(env: &WebEnv, kind: u16, isFrag: bool, dp: u16): bool {
+    if int(dp) >= len(env.domMethScope) { return false }
+    let m = env.domMethScope[int(dp)]
+    if m == byte(0) { return false }
+    let isElem = kind >= dom.TAG_FIRST && !isFrag
+    let bit = if isElem { DMS_ELEM }
+              else if kind == dom.KIND_DOCUMENT { DMS_DOC }
+              else if isFrag { DMS_FRAG }
+              else if kind == dom.KIND_SHADOW_ROOT { DMS_SHADOW }
+              else if kind == dom.KIND_TEXT || kind == dom.KIND_COMMENT { DMS_CDATA }
+              else { DMS_OTHER }
+    if (m & bit) != byte(0) { return true }
+    if (m & DMS_SPECIAL) == byte(0) || !isElem { return false }
+    if dp == DP_M_CLOSE { return kind == dom.TAG_DIALOG }
+    if dp == DP_M_ASSIGNED_NODES || dp == DP_M_ASSIGNED_ELEMS { return kind == dom.TAG_SLOT }
+    if dp == DP_M_GET_CONTEXT { return kind == dom.TAG_CANVAS }
+    if dp >= DP_M_PLAY && dp <= DP_M_LOAD { return kind == dom.TAG_VIDEO || kind == dom.TAG_AUDIO }
+    if dp == DP_M_ADD { return kind == dom.TAG_SELECT }
+    if dp == DP_M_GET_SVG_DOC { return kind == dom.TAG_IFRAME || kind == dom.TAG_OBJECT || kind == dom.TAG_EMBED }
+    return false
 }
 
 fn isDomMethodForNode(kind: u16, isFrag: bool, dp: u16): bool {
@@ -2739,7 +2969,7 @@ fn domNodeHasProp(vm: mut &js_bridge.Vm, env: mut &WebEnv, nodeId: u32, propId: 
     let raw = env.domPropRaw(propId)
     let dp = raw & DP_ID_MASK
     if (raw & DP_FLAG_DOM_METHOD) != u16(0) {
-        if isDomMethodForNode(kind, isFrag, dp) { return true }
+        if isDomMethodForNodeFast(env, kind, isFrag, dp) { return true }
         if dp == DP_M_GET_NUM_CHARS && isElem && isSvgTextContentElem(env, nodeId) { return true }
     } else if raw != u16(0) {
         if isDomCorePropForNode(kind, isFrag, raw) { return true }
@@ -3018,7 +3248,7 @@ fn domNodePropGet(vm: mut &js_bridge.Vm, env: mut &WebEnv, nodeId: u32, propId: 
     let dp = raw & DP_ID_MASK
     // Fast-path: known DOM method valid for this node interface -> return JS_HOLE so js_vm routes to domMethodHook (O(1), 0 allocs).
     // If JS monkey-patched EventTarget.prototype.{addEventListener,removeEventListener,dispatchEvent} (e.g., Zone.js), honor the patched method!
-    if (raw & DP_FLAG_DOM_METHOD) != u16(0) && (isDomMethodForNode(kind, isFrag, dp) || (dp == DP_M_GET_NUM_CHARS && isElem && !isFrag && isSvgTextContentElem(env, nodeId))) {
+    if (raw & DP_FLAG_DOM_METHOD) != u16(0) && (isDomMethodForNodeFast(env, kind, isFrag, dp) || (dp == DP_M_GET_NUM_CHARS && isElem && !isFrag && isSvgTextContentElem(env, nodeId))) {
         if dp >= DP_M_ADD_LISTENER && dp <= DP_M_DISPATCH_EVENT && env.eventTargetProtoIdx != js_bridge.NO_IDX {
             let etFn = js_bridge.getProp(vm, env.eventTargetProtoIdx, propId)
             if js_bridge.isObj(etFn) && !js_bridge.isNativeFn(vm, etFn) {
@@ -4549,41 +4779,45 @@ fn domNodeMethodCallInner(vm: mut &js_bridge.Vm, env: mut &WebEnv, nodeId: u32, 
 
     if dp == DP_M_GET_ELEM_BY_ID {
                 let idStr = js_bridge.valToStr(vm, argAt(args, 0))
-                if nodeId != env.docId && env.arena.nodes[int(nodeId)].tagOrKind == dom.KIND_DOCUMENT {
-                    var cur = nextInSubtree(&env.arena, nodeId, nodeId)
-                    while cur != dom.NONE_NODE {
-                        if env.arena.isElement(cur) {
-                            match env.arena.getAttr(cur, dom.ATTR_ID) {
-                                Some(sl) { if env.arena.sliceToStr(sl) == idStr { return Ok(exposeDomNode(mut &env.arena, cur)) } }
-                                None {}
-                            }
-                        }
-                        cur = nextInSubtree(&env.arena, nodeId, cur)
+                if len(&idStr) == 0 { return Ok(js_bridge.JS_NULL) }
+                if nodeId == env.docId {
+                    let found = env.arena.queryByIdFastDoc(&idStr)
+                    if found != dom.NONE_NODE && isNodeConnected(&env.arena, nodeId, found) {
+                        return Ok(exposeDomNode(mut &env.arena, found))
                     }
-                    return Ok(js_bridge.JS_NULL)
-                }
-                let found = if env.arena.nodes[int(nodeId)].treeScopeId == u16(0) {
-                    env.arena.queryById(&idStr)
-                } else {
-                    env.arena.queryByIdInScope(env.arena.nodes[int(nodeId)].treeScopeId, &idStr)
-                }
-                if found != dom.NONE_NODE && isNodeConnected(&env.arena, nodeId, found) {
-                    return Ok(exposeDomNode(mut &env.arena, found))
-                }
-                var cur = nextInSubtree(&env.arena, nodeId, nodeId)
-                while cur != dom.NONE_NODE {
-                    if env.arena.isElement(cur) {
-                        match env.arena.getAttr(cur, dom.ATTR_ID) {
-                            Some(sl) { if env.arena.sliceToStr(sl) == idStr { return Ok(exposeDomNode(mut &env.arena, cur)) } }
-                            None {}
-                        }
+                    if !env.arena.idHasDupes && found == dom.NONE_NODE {
+                        return Ok(js_bridge.JS_NULL)
                     }
-                    cur = nextInSubtree(&env.arena, nodeId, cur)
                 }
-                return Ok(js_bridge.JS_NULL)
+                let hit = env.arena.queryByIdUnder(nodeId, &idStr)
+                return Ok(if hit != dom.NONE_NODE { exposeDomNode(mut &env.arena, hit) } else { js_bridge.JS_NULL })
             }
             if dp == DP_M_QS || dp == DP_M_QSA {
                 let sel = js_bridge.valToStr(vm, argAt(args, 0))
+                var isSimpleIdSel = len(&sel) >= 2 && strByte(&sel, 0) == byte('#')
+                if isSimpleIdSel {
+                    for si in 1..len(&sel) {
+                        let sb = strByte(&sel, si)
+                        if sb <= byte(' ') || sb == byte('.') || sb == byte('#') || sb == byte('[') ||
+                           sb == byte(':') || sb == byte(',') || sb == byte('>') || sb == byte('+') || sb == byte('~') {
+                            isSimpleIdSel = false; break
+                        }
+                    }
+                }
+                if !isSimpleIdSel { env.arena.ensureQsBloom(nodeId) }
+                if dp == DP_M_QS {
+                    var dummyOut: []u32 = []
+                    let fastHit = cascade.tryQuerySelectorSimpleFast(&env.arena, nodeId, &sel, true, mut &dummyOut)
+                    if fastHit >= 0 {
+                        return Ok(if fastHit > 0 { exposeDomNode(mut &env.arena, u32(fastHit)) } else { js_bridge.JS_NULL })
+                    }
+                } else {
+                    var fastHits: []u32 = []
+                    let fastHit = cascade.tryQuerySelectorSimpleFast(&env.arena, nodeId, &sel, false, mut &fastHits)
+                    if fastHit >= 0 {
+                        return Ok(js_bridge.valObj(buildNodeListObj(vm, env, &fastHits)))
+                    }
+                }
                 let sels = cascade.parseSelectorListStrictCached(&sel)
                 if len(sels) == 0 {
                     let mn = if dp == DP_M_QS { "querySelector" } else { "querySelectorAll" }
@@ -4907,7 +5141,7 @@ fn domNodeMethodCallInner(vm: mut &js_bridge.Vm, env: mut &WebEnv, nodeId: u32, 
                 if !env.arena.removeAttr(nodeId, aid) {
                     return Err(makeDomException(vm, "NotFoundError", "Attribute not found on this element.", 8))
                 }
-                if aid == dom.ATTR_ID || aid == dom.ATTR_CLASS { env.arena.propagateBloom(nodeId) }
+                if aid == dom.ATTR_ID || aid == dom.ATTR_CLASS { env.arena.markDirtyBloomUp(nodeId) }
                 recordAttrMut(env, nodeId, aid, oldSl)
                 enqueueCeAttr(env, nodeId, &aname, &oldStr, "", true, false)
                 js_bridge.setProp(vm, aoi, js_bridge.internProp(vm, "ownerElement"), js_bridge.JS_NULL)
@@ -4925,7 +5159,7 @@ fn domNodeMethodCallInner(vm: mut &js_bridge.Vm, env: mut &WebEnv, nodeId: u32, 
                 let oldStr = if oldOpt.isSome() { env.arena.sliceToStr(oldSl) } else { "" }
                 let oldAttrVal = if oldOpt.isSome() { makeAttrObj(vm, &env.arena.attrName(aid), &oldStr, js_bridge.JS_NULL) } else { js_bridge.JS_NULL }
                 env.arena.setAttr(nodeId, aid, env.arena.allocMutStr(&aval))
-                if aid == dom.ATTR_ID || aid == dom.ATTR_CLASS { env.arena.propagateBloom(nodeId) }
+                if aid == dom.ATTR_ID || aid == dom.ATTR_CLASS { env.arena.markDirtyBloomUp(nodeId) }
                 recordAttrMut(env, nodeId, aid, oldSl)
                 enqueueCeAttr(env, nodeId, &aname, &oldStr, &aval, oldOpt.isSome(), true)
                 js_bridge.setProp(vm, aoi, js_bridge.internProp(vm, "ownerElement"), exposeDomNode(mut &env.arena, nodeId))
@@ -5715,7 +5949,16 @@ fn domNodeMethodCallInner(vm: mut &js_bridge.Vm, env: mut &WebEnv, nodeId: u32, 
 
 fn ensureComputedStyles(vm: &js_bridge.Vm, env: mut &WebEnv) {
     if !env.stylesDirty && env.computedStyles.isSome() && env.lastStyledDoc == env.docId { return }
-    refreshInlineStyleCache(env, env.docId, true)
+    if env.computedStyles.isSome() && env.lastStyledDoc == env.docId &&
+       !env.arena.styleInvalidFull && !env.arena.shadowChanged &&
+       env.arena.styleContentGen == env.cachedInlineGen &&
+       env.arena.focusedNodeId == env.lastStyledFocusId &&
+       env.adoptedSheets.size() == 0 &&
+       (env.arena.nodes[int(env.docId)].flags & (dom.FLAG_DIRTY_STYLE | dom.FLAG_DIRTY_STYLE_SUBTREE | dom.FLAG_DIRTY_STYLE_DESC)) == u16(0) {
+        env.stylesDirty = false
+        return
+    }
+    refreshInlineStyleCache(env, env.docId, false)
     prepareAdoptedRefsFromEnv(vm, env)
     var vpW = 1280.0f
     var vpH = 800.0f
@@ -5735,6 +5978,7 @@ fn ensureComputedStyles(vm: &js_bridge.Vm, env: mut &WebEnv) {
         mut &env.computedStyles
     )
     env.lastStyledDoc = env.docId
+    env.lastStyledFocusId = env.arena.focusedNodeId
     env.stylesDirty = false
     let curStyGen = match &env.computedStyles { Some(t) { t.styleGen } None { u64(0) } }
     if env.arena.dirtyGen != env.lastLayoutDirtyGen || curStyGen != env.lastLayoutStyleGen ||
@@ -6233,24 +6477,30 @@ fn storageMethodCall(vm: mut &js_bridge.Vm, env: mut &WebEnv, isSession: bool, m
     return js_bridge.JS_UNDEF
 }
 
-fn locationPropGet(vm: mut &js_bridge.Vm, env: &WebEnv, pname: &str): js_bridge.JsVal {
-    match parseUrlParts(&env.currentUrl, "") {
-        Ok(u) {
-            if pname == "href" { return js_bridge.newStr(vm, &u.raw) }
-            if pname == "origin" { return js_bridge.newStr(vm, &u.origin) }
-            if pname == "protocol" { return js_bridge.newStr(vm, &u.protocol) }
-            if pname == "host" { return js_bridge.newStr(vm, &u.host) }
-            if pname == "hostname" { return js_bridge.newStr(vm, &u.hostname) }
-            if pname == "port" { return js_bridge.newStr(vm, &u.port) }
-            if pname == "pathname" { return js_bridge.newStr(vm, &u.pathname) }
-            if pname == "search" { return js_bridge.newStr(vm, &u.search) }
-            if pname == "hash" { return js_bridge.newStr(vm, &u.hash) }
-        }
-        Err(_) {
-            if pname == "href" { return js_bridge.newStr(vm, &env.currentUrl) }
-            if pname == "origin" { return js_bridge.newStr(vm, &env.origin) }
+fn locationPropGet(vm: mut &js_bridge.Vm, env: mut &WebEnv, pname: &str): js_bridge.JsVal {
+    if len(env.cachedLocParts) == 0 || env.cachedLocUrl != env.currentUrl {
+        env.cachedLocUrl = env.currentUrl.clone()
+        while len(env.cachedLocParts) > 0 { let _p = pop(mut &env.cachedLocParts) }
+        match parseUrlParts(&env.currentUrl, "") {
+            Ok(u) { append(mut &env.cachedLocParts, u) }
+            Err(_) {}
         }
     }
+    if len(env.cachedLocParts) > 0 {
+        let u = &env.cachedLocParts[0]
+        if pname == "href" { return js_bridge.newStr(vm, &u.raw) }
+        if pname == "origin" { return js_bridge.newStr(vm, &u.origin) }
+        if pname == "protocol" { return js_bridge.newStr(vm, &u.protocol) }
+        if pname == "host" { return js_bridge.newStr(vm, &u.host) }
+        if pname == "hostname" { return js_bridge.newStr(vm, &u.hostname) }
+        if pname == "port" { return js_bridge.newStr(vm, &u.port) }
+        if pname == "pathname" { return js_bridge.newStr(vm, &u.pathname) }
+        if pname == "search" { return js_bridge.newStr(vm, &u.search) }
+        if pname == "hash" { return js_bridge.newStr(vm, &u.hash) }
+        return js_bridge.JS_UNDEF
+    }
+    if pname == "href" { return js_bridge.newStr(vm, &env.currentUrl) }
+    if pname == "origin" { return js_bridge.newStr(vm, &env.origin) }
     return js_bridge.JS_UNDEF
 }
 
@@ -6946,11 +7196,10 @@ fn domPropGetHook(vm: mut &js_bridge.Vm, auxIdx: u32, propId: js_bridge.PropId):
     let tag = auxIdx & HOST_MASK
     if tag == HOST_CANVAS2D {
         let id = int(auxIdx & HOST_ID_MASK)
-        let pname = js_bridge.propName(vm, propId)
         var resC = js_bridge.JS_UNDEF
         withActiveEnv(fn(slot: mut &[]WebEnv) {
             if len(slot) > 0 && len(slot[0].canvas) > 0 {
-                resC = web_canvas.canvasPropGet(vm, &slot[0].canvas[0], id, &pname)
+                resC = web_canvas.canvasPropGetByPropId(vm, mut &slot[0].canvas[0], id, propId)
             }
         })
         return Ok(resC)
@@ -7154,11 +7403,10 @@ fn domPropSetHook(vm: mut &js_bridge.Vm, auxIdx: u32, propId: js_bridge.PropId, 
     let tag = auxIdx & HOST_MASK
     if tag == HOST_CANVAS2D && !js_bridge.isObj(val) {
         let id = int(auxIdx & HOST_ID_MASK)
-        let pname = js_bridge.propName(vm, propId)
         var resC = true
         withActiveEnv(fn(slot: mut &[]WebEnv) {
             if len(slot) > 0 && len(slot[0].canvas) > 0 {
-                resC = web_canvas.canvasPropSet(vm, mut &slot[0].canvas[0], id, &pname, val)
+                resC = web_canvas.canvasPropSetByPropId(vm, mut &slot[0].canvas[0], id, propId, val)
             }
         })
         return Ok(resC)
@@ -7322,11 +7570,10 @@ fn domMethodHook(vm: mut &js_bridge.Vm, auxIdx: u32, propId: js_bridge.PropId, a
             if js_bridge.isObj(args[ai]) { allPrim = false; break }
         }
         if allPrim {
-            let mname = js_bridge.propName(vm, propId)
             var resC = js_bridge.JS_UNDEF
             withActiveEnv(fn(slot: mut &[]WebEnv) {
                 if len(slot) > 0 && len(slot[0].canvas) > 0 {
-                    resC = web_canvas.canvasMethodCall(vm, mut &slot[0].canvas[0], &slot[0].arena, id, &mname, args)
+                    resC = web_canvas.canvasMethodCallByPropId(vm, mut &slot[0].canvas[0], &slot[0].arena, id, propId, args)
                 }
             })
             return Ok(resC)
@@ -9401,6 +9648,7 @@ fn hostNativeDispatchExtra(vm: mut &js_bridge.Vm, env: mut &WebEnv, hostId: int,
                 return Ok(js_bridge.valObj(obj))
             }
             if hostId == HF_DOM_PARSER_PARSE {
+                if env.arena.detachedExposedEst >= 4096 { maybeReclaimDeadDomNodes(vm, env) }
                 let srcStr = js_bridge.valToStr(vm, argAt(args, 0))
                 let mimeStr = strings.toLowerAscii(&strings.trim(&js_bridge.valToStr(vm, argAt(args, 1))))
                 let d = env.arena.allocInertDocument()
@@ -9413,9 +9661,10 @@ fn hostNativeDispatchExtra(vm: mut &js_bridge.Vm, env: mut &WebEnv, hostId: int,
                     env.arena.appendChild(htmlN, headN)
                     let bodyN = env.arena.allocElement(dom.TAG_BODY, u16(0))
                     env.arena.appendChild(htmlN, bodyN)
-                    let _pr = html5.parseHtmlFragmentInto(mut &env.arena, bodyN, dom.NONE_NODE, &srcStr, true, false)
+                    let _pr = html5.parseHtmlFragmentIntoFastEx(mut &env.arena, bodyN, dom.NONE_NODE, &srcStr, true, false, false, false)
+                    if !isXml { env.arena.queueDetachedInertDoc(d) }
                 } else {
-                    let _pr = html5.parseHtmlFragmentInto(mut &env.arena, d, dom.NONE_NODE, &srcStr, false, false)
+                    let _pr = html5.parseHtmlFragmentIntoFastEx(mut &env.arena, d, dom.NONE_NODE, &srcStr, false, false, false, false)
                 }
                 return Ok(exposeDomNode(mut &env.arena, d))
             }
@@ -10900,8 +11149,10 @@ fn newWebRuntimeCore(net: net_client.NetClient, pageUrl: &str): WebRuntime {
         arena: arena, events: events.newEventRegistry(), net: net,
         docId: pr.docId, htmlId: pr.htmlId, headId: pr.headId, bodyId: pr.bodyId, titleNodeId: pr.titleNodeId,
         readyState: "complete", currentUrl: pageUrl.clone(), origin: orig,
-        layoutTree: None, vpW: 1280.0f, vpH: 800.0f, scrollX: 0.0f, scrollY: 0.0f, computedStyles: None, lastStyledDoc: pr.docId, lastLayoutDoc: dom.NONE_NODE, lastLayoutDirtyGen: u32(0), lastLayoutStyleGen: u64(0), externalSheets: [], stylesDirty: true, layoutDirty: true, focusedNodeId: dom.NONE_NODE, currentScriptNodeId: dom.NONE_NODE,
+        layoutTree: None, vpW: 1280.0f, vpH: 800.0f, scrollX: 0.0f, scrollY: 0.0f, computedStyles: None, lastStyledDoc: pr.docId, lastStyledFocusId: dom.NONE_NODE, lastLayoutDoc: dom.NONE_NODE, lastLayoutDirtyGen: u32(0), lastLayoutStyleGen: u64(0), externalSheets: [], stylesDirty: true, layoutDirty: true, focusedNodeId: dom.NONE_NODE, currentScriptNodeId: dom.NONE_NODE,
         namedWindowProps: [], eventTargets: [], callbackSlots: [],
+        callbackSlotMap: newFastMap[u64, u32](), callbackSlotMapDirty: false,
+        idxSyms: [], symIntIdx: [],
         lastCapturedResolve: js_bridge.JS_UNDEF,
         timers: [], nextTimerId: 1, backgroundFrozen: false, virtualNowMs: 0,
         historyEntries: [HistoryEntry{url: pageUrl.clone(), state: js_bridge.JS_NULL}],
@@ -10910,6 +11161,7 @@ fn newWebRuntimeCore(net: net_client.NetClient, pageUrl: &str): WebRuntime {
         expandoPropBloom: u64(0),
         expandoPropBloom2: u64(0),
         domPropKinds: domPropKinds,
+        domMethScope: buildDomMethScopeTable(),
         elemProtoMissBits: withCapacity(16),
         elemProtoMissSig: u64(0),
         symCookie: symCookie,
@@ -10961,7 +11213,10 @@ fn newWebRuntimeCore(net: net_client.NetClient, pageUrl: &str): WebRuntime {
         liveHtmlColls: [],
         domReclaimBits: [],
         lastDomReclaimGcEpoch: i32(-1),
+        lastDomReclaimMajorGc: -1,
         domReclaimNextEst: 4096,
+        cachedLocUrl: "",
+        cachedLocParts: [],
         styleSheets: newFastMap[u32, u32](),
         constructedSheetCss: newFastMap[u32, str](),
         constructedSheetSlot: newFastMap[u32, int](),
@@ -11091,6 +11346,7 @@ pub fn (rt: mut &WebRuntime) recomputeStylesForFrame(docId: u32, extSheets: &[cs
         mut &env.computedStyles
     )
     env.lastStyledDoc = docId
+    env.lastStyledFocusId = env.arena.focusedNodeId
     env.stylesDirty = false
 }
 pub fn (rt: mut &WebRuntime) recomputeLayoutForFrame(docId: u32, extSheets: &[css_parse.Stylesheet], vpW: float, vpH: float) {
@@ -11128,6 +11384,7 @@ pub fn (rt: mut &WebRuntime) recomputeLayoutForFrame(docId: u32, extSheets: &[cs
 }
 pub fn (rt: mut &WebRuntime) setExternalSheets(sheets: []css_parse.Stylesheet) {
     rt.env[0].externalSheets = sheets
+    rt.env[0].arena.styleInvalidFull = true
     rt.env[0].stylesDirty = true
 }
 pub fn (rt: &WebRuntime) hasAdoptedStylesheets(): bool {
@@ -11242,6 +11499,8 @@ pub fn (rt: mut &WebRuntime) attachParsedDom(
     e.jsEvents = []
     e.eventTargets = []
     e.callbackSlots = []
+    e.callbackSlotMap.clear()
+    e.callbackSlotMapDirty = false
     e.perfObsList = []
     e.pendingCtorNodeId = dom.NONE_NODE
     e.focusedNodeId = dom.NONE_NODE
@@ -12112,11 +12371,18 @@ fn visitObjOff(h: mut &js_bridge.Heap, off: u32, isMinor: bool): u32 {
 
 fn visitEnvGcRoots(e: mut &WebEnv, h: mut &js_bridge.Heap, isMinor: bool) {
     // 1. Callback table referenced by dom/events.lxl jsFnSlot indices (moving-GC safe!)
+    var cbMoved = false
     for i in 0..len(e.callbackSlots) {
-        if e.callbackSlots[i] != js_bridge.JS_UNDEF {
-            e.callbackSlots[i] = h.visitRootVal(e.callbackSlots[i], isMinor)
+        let oldCb = e.callbackSlots[i]
+        if oldCb != js_bridge.JS_UNDEF {
+            let newCb = h.visitRootVal(oldCb, isMinor)
+            if newCb != oldCb {
+                e.callbackSlots[i] = newCb
+                cbMoved = true
+            }
         }
     }
+    if cbMoved { e.callbackSlotMapDirty = true }
     // 2. Timers
     for i in 0..len(e.timers) {
         if isMinor || (e.timers[i].active && !e.timers[i].cancelled) {

@@ -1,0 +1,413 @@
+// test_pillar2: Architectural Phase 2A (Pillar 2: L2 Optimizer Redesign) Comprehensive Suite (LXL_CHECK=1).
+// Covers:
+//   1. Polymorphic 2-4-way Small-Method Inlining (OP_CALL_METH_IC):
+//      - 4 subclasses with distinct shapes, shared & distinct methods (prototype & closure-method ICs)
+//      - Unseen 5th shape triggering clean deopt/fallback with exact results
+//      - Throwing inlined arm caught in caller try/catch preserving live locals
+//      - Side-effecting inlined arm invalidating caller property loads (no stale GVN load)
+//      - Recursive polymorphic method dispatch guard across 4 node subclasses
+//   2. Cross-Call & Branch-PHI Escape Analysis / Scalar Replacement (runScalarReplacementPass):
+//      - Inlined constructor & helper returning fresh non-escaping virtual objects
+//      - Conditional-branch virtual object PHIs (`cond ? new Vec(a,b) : new Vec(c,d)`)
+//      - Nested non-escaping virtual objects (`new Pair(new Vec(...), new Vec(...))`)
+//      - Deopt materialization preserving exact JS object identity, prototype (`instanceof`), & mutated fields
+//      - Polymorphic shape check / dispatch on non-escaping virtual object
+//   3. Loop-Weighted Register Allocation & GC Safepoint Stress (runBackwardScanRegalloc):
+//      - Nested loops with 20+ live F64 + I32 + Obj values crossing cold calls & minor GC safepoints
+//      - Call-crossing loop-header Obj PHIs + non-ref primitive REP_VALs under forced minor GC churn
+//      - High register pressure with rematerializable F64/VAL/global constants
+//   4. Unified Dominator-Tree Value-State / Effect-Chain Pass (runDomGvnPass):
+//      - Post-LICM TBAA, shape-guarded poly-load specialization, L2_ST_SLOT_TRANS demotion,
+//        and closure-fn check folding with aliasing mutation soundness
+//   5. Differential parity: --no-jit (Tier-0) == Tier-1 == Tier-2 (L2) + hotStart == 12288 + LXL_CHECK=1!
+
+import "../js_val"
+import "../js_vm"
+import "../js_jit"
+
+fn assertTrue(c: bool, msg: &str) {
+    if !c { panic("FAIL test_pillar2: " + msg) }
+}
+
+fn evalMode(name: &str, src: &str, mode: int): str {
+    var vm = js_vm.newVm()
+    vm.quietPrint = true
+    var out = ""
+    if mode == 0 {
+        match vm.eval(src) {
+            Ok(v) { out = vm.toStringLex(v) }
+            Err(msg) { vm.destroy(); panic("NO-JIT ERR [" + name + "]: " + msg) }
+        }
+    } else {
+        var jit = js_jit.newJitEngine()
+        assertTrue(jit.hotCursor == 12288, "hotStart must be 12288")
+        if mode == 1 { jit.disableT2 = true }
+        match js_jit.evalJit(mut &vm, mut &jit, src) {
+            Ok(v) { out = vm.toStringLex(v) }
+            Err(msg) { jit.destroy(); vm.destroy(); panic("JIT(mode=" + intToStr(mode) + ") ERR [" + name + "]: " + msg) }
+        }
+        jit.destroy()
+    }
+    vm.destroy()
+    return out
+}
+
+fn evalAll3(name: &str, src: &str): str {
+    let r0 = evalMode(name, src, 0)
+    let r1 = evalMode(name, src, 1)
+    let r2 = evalMode(name, src, 2)
+    if r0 != r1 { panic("MISMATCH T1 [" + name + "]: no-jit='" + r0 + "' t1='" + r1 + "'") }
+    if r0 != r2 { panic("MISMATCH L2 [" + name + "]: no-jit='" + r0 + "' l2='" + r2 + "'") }
+    return r0
+}
+
+// 1. Polymorphic 2-4-way Small-Method Inlining
+fn testPolyMethodInlining() {
+    // 1a. 4 subclasses with distinct shapes + shared & distinct methods + closure-method polymorphic IC
+    let src4Way =
+        "function makePolySuite() {" +
+        "  var bias = 7;" +
+        "  class Base { constructor(v) { this.v = v; } shared(k) { return this.v + k; } }" +
+        "  class EditC extends Base { constructor(v) { super(v); this.e = 1; } step(x) { return this.v + x + this.e; } }" +
+        "  class StayC extends Base { constructor(v) { super(v); this.s = 2; this.s2 = 3; } step(x) { return this.v * 2 - x + this.s2; } }" +
+        "  class ScaleC extends Base { constructor(v) { super(v); this.sc = 3; this.off = 4; this.tag = 5; } step(x) { return this.v * this.sc + this.off + x; } }" +
+        "  class EqC extends Base { constructor(v) { super(v); this.q = 10; } step(x) { return this.v + this.q - x; } }" +
+        "  EditC.prototype.clo = function(x) { return this.v + x + bias; };" +
+        "  StayC.prototype.clo = function(x) { return this.v + this.s2 + x + bias; };" +
+        "  ScaleC.prototype.clo = function(x) { return this.v + this.off + x + bias; };" +
+        "  EqC.prototype.clo = function(x) { return this.v + this.q + x + bias; };" +
+        "  function runOne(c, x) { return c.step(x) + c.shared(x) + c.clo(x); }" +
+        "  var arr = [new EditC(3), new StayC(5), new ScaleC(7), new EqC(11)];" +
+        "  var sum = 0;" +
+        "  for (var i = 0; i < 4000; i++) {" +
+        "    sum += runOne(arr[i & 3], i & 7);" +
+        "  }" +
+        "  return sum;" +
+        "}" +
+        "makePolySuite();"
+    let r1a = evalAll3("poly_4way_shared_distinct_and_closure", &src4Way)
+    assertTrue(r1a == "186000", "poly_4way got " + r1a)
+
+    // 1b. Unseen 5th shape introduced AFTER L2 compiles the 4-way polymorphic inline diamond
+    let src5th =
+        "class A { constructor(v) { this.a = v; } eval(x) { return this.a + x; } }" +
+        "class B { constructor(v) { this.b1 = 1; this.b = v; } eval(x) { return this.b * 2 + x; } }" +
+        "class C { constructor(v) { this.c1 = 1; this.c2 = 2; this.c = v; } eval(x) { return this.c * 3 + x; } }" +
+        "class D { constructor(v) { this.d1 = 1; this.d2 = 2; this.d3 = 3; this.d = v; } eval(x) { return this.d * 4 + x; } }" +
+        "class E { constructor(v) { this.e1 = 1; this.e2 = 2; this.e3 = 3; this.e4 = 4; this.e = v; } eval(x) { return this.e * 5 + x + 100; } }" +
+        "function dispatch(o, x) { return o.eval(x); }" +
+        "function run5() {" +
+        "  var four = [new A(2), new B(3), new C(4), new D(5)];" +
+        "  var sum = 0;" +
+        "  for (var i = 0; i < 3000; i++) { sum += dispatch(four[i & 3], i & 3); }" +
+        "  var fifth = new E(6);" +
+        "  for (var j = 0; j < 200; j++) { sum += dispatch(j % 5 === 4 ? fifth : four[j & 3], j & 3); }" +
+        "  return sum;" +
+        "}" +
+        "run5();"
+    let r1b = evalAll3("poly_unseen_5th_shape_deopt", &src5th)
+    assertTrue(r1b == "41600", "poly_unseen_5th_shape got " + r1b)
+
+    // 1c. Throwing inlined arm caught in caller try/catch preserving live caller locals
+    let srcThrow =
+        "class OkA { constructor(v) { this.v = v; } calc(x) { return this.v + x; } }" +
+        "class OkB { constructor(v) { this.pad = 0; this.v = v; } calc(x) { return this.v * 2 + x; } }" +
+        "class BadC { constructor(v) { this.p1 = 0; this.p2 = 0; this.v = v; } calc(x) { if (x === 999) throw new Error('arm3_' + this.v); return this.v + x; } }" +
+        "function callCatch(o, x, keep) {" +
+        "  var before = keep + 10;" +
+        "  try {" +
+        "    var r = o.calc(x);" +
+        "    return r + before;" +
+        "  } catch (e) {" +
+        "    return before * 100 + e.message.length;" +
+        "  }" +
+        "}" +
+        "function runThrow() {" +
+        "  var items = [new OkA(3), new OkB(4), new BadC(5)];" +
+        "  var acc = 0;" +
+        "  for (var i = 0; i < 3000; i++) { acc += callCatch(items[i % 3], i & 7, i & 3); }" +
+        "  var caught = callCatch(items[2], 999, 7);" +
+        "  return acc + ':' + caught;" +
+        "}" +
+        "runThrow();"
+    let r1c = evalAll3("poly_throwing_inlined_arm", &srcThrow)
+    assertTrue(r1c == "61000:1706", "poly_throwing_inlined_arm got " + r1c)
+
+    // 1d. Side-effecting inlined arm invalidating caller property loads (GVN must not return stale box.v!)
+    let srcSideEff =
+        "class NoMut { constructor() { this.t = 1; } touch(box, k) { return box.v + k; } }" +
+        "class DoMut { constructor() { this.t = 2; this.u = 3; } touch(box, k) { box.v = box.v + k; return box.v; } }" +
+        "class DoMul { constructor() { this.t = 3; this.u = 4; this.w = 5; } touch(box, k) { box.v = box.v + 2 * k; return box.v; } }" +
+        "function testMut(h, box, k) {" +
+        "  var before = box.v;" +
+        "  var mid = h.touch(box, k);" +
+        "  var after = box.v;" +
+        "  return (after - before) * 10 + mid;" +
+        "}" +
+        "function runSideEff() {" +
+        "  var hs = [new NoMut(), new DoMut(), new DoMul()];" +
+        "  var box = { v: 1 };" +
+        "  var total = 0;" +
+        "  for (var i = 0; i < 3000; i++) {" +
+        "    box.v = (i & 15) + 1;" +
+        "    total += testMut(hs[i % 3], box, 3);" +
+        "  }" +
+        "  return total;" +
+        "}" +
+        "runSideEff();"
+    let r1d = evalAll3("poly_side_effect_invalidates_caller_load", &srcSideEff)
+    assertTrue(r1d == "127468", "poly_side_effect got " + r1d)
+
+    // 1e. Recursive polymorphic method guard across 4 AST node subclasses
+    let srcRec =
+        "class Lit { constructor(n) { this.n = n; } ev() { return this.n; } }" +
+        "class Neg { constructor(a) { this.a = a; } ev() { return -this.a.ev(); } }" +
+        "class Add { constructor(l, r) { this.l = l; this.r = r; } ev() { return this.l.ev() + this.r.ev(); } }" +
+        "class Mul { constructor(l, r, s) { this.l = l; this.r = r; this.s = s; } ev() { return this.l.ev() * this.r.ev() + this.s; } }" +
+        "function runRec() {" +
+        "  var tree = new Add(new Mul(new Lit(3), new Add(new Lit(4), new Neg(new Lit(1))), 2), new Add(new Lit(5), new Neg(new Lit(2))));" +
+        "  var s = 0;" +
+        "  for (var i = 0; i < 2000; i++) { s += tree.ev(); }" +
+        "  return s;" +
+        "}" +
+        "runRec();"
+    let r1e = evalAll3("poly_recursive_method_guard", &srcRec)
+    assertTrue(r1e == "28000", "poly_recursive got " + r1e)
+}
+
+// 2. Cross-Call & Branch-PHI Escape Analysis / Scalar Replacement
+fn testEscapeAnalysisSroa() {
+    // 2a. Inlined constructor & helper returning fresh virtual object consumed in caller
+    let srcInlCtor =
+        "function Vec2(x, y) { this.x = x; this.y = y; }" +
+        "function addVec(ax, ay, bx, by) { return new Vec2(ax + bx, ay + by); }" +
+        "function runInlVec() {" +
+        "  var sum = 0.0;" +
+        "  for (var i = 0; i < 20000; i++) {" +
+        "    var v = addVec(i * 0.25, i * 0.5, 1.5, -0.5);" +
+        "    var w = new Vec2(v.x * 2.0, v.y + 1.0);" +
+        "    sum += w.x + w.y;" +
+        "  }" +
+        "  return Math.round(sum);" +
+        "}" +
+        "runInlVec();"
+    let r2a = evalAll3("sroa_inlined_ctor_return", &srcInlCtor)
+    assertTrue(r2a == "200060000", "sroa_inlined_ctor_return got " + r2a)
+
+    // 2b. Conditional-branch virtual object PHI (`cond ? new Vec2(...) : new Vec2(...)`)
+    let srcBranchPhi =
+        "function Vec2(x, y) { this.x = x; this.y = y; }" +
+        "function chooseAndDot(flag, a, b) {" +
+        "  var p = flag ? new Vec2(a + 1, b + 2) : new Vec2(a * 2, b - 1);" +
+        "  p.x = p.x + 3;" +
+        "  return p.x * 2 + p.y;" +
+        "}" +
+        "function runBranchPhi() {" +
+        "  var sum = 0;" +
+        "  for (var i = 0; i < 15000; i++) {" +
+        "    sum += chooseAndDot((i & 1) === 0, i & 31, (i >> 2) & 15);" +
+        "  }" +
+        "  return sum;" +
+        "}" +
+        "runBranchPhi();"
+    let r2b = evalAll3("sroa_branch_virtual_phi", &srcBranchPhi)
+    assertTrue(r2b == "929592", "sroa_branch_virtual_phi got " + r2b)
+
+    // 2c. Nested non-escaping virtual objects (`Pair` holding two fresh `Vec2`s)
+    let srcNested =
+        "function Vec2(x, y) { this.x = x; this.y = y; }" +
+        "function Pair(a, b) { this.a = a; this.b = b; }" +
+        "function dotPair(x1, y1, x2, y2) {" +
+        "  var p = new Pair(new Vec2(x1, y1), new Vec2(x2, y2));" +
+        "  return p.a.x * p.b.x + p.a.y * p.b.y;" +
+        "}" +
+        "function runNested() {" +
+        "  var sum = 0;" +
+        "  for (var i = 0; i < 15000; i++) {" +
+        "    sum += dotPair(i & 7, (i + 1) & 7, (i + 2) & 7, (i + 3) & 7);" +
+        "  }" +
+        "  return sum;" +
+        "}" +
+        "runNested();"
+    let r2c = evalAll3("sroa_nested_virtual_objs", &srcNested)
+    assertTrue(r2c == "345000", "sroa_nested_virtual_objs got " + r2c)
+
+    // 2d. Deopt materialization preserving exact identity, prototype (`instanceof`), & mutated fields
+    let srcDeoptMat =
+        "function Vec2(x, y) { this.x = x; this.y = y; }" +
+        "Vec2.prototype.tag = 'V2';" +
+        "function maybeDeopt(flag, a, b, trigger) {" +
+        "  var p = flag ? new Vec2(a, b) : new Vec2(a + 10, b + 20);" +
+        "  var alias = p;" +
+        "  p.x = p.x + 5;" +
+        "  p.y = p.y * 2;" +
+        "  var extra = trigger + 1;" +
+        "  if (extra === 'boom1') {" +
+        "    return (p === alias) + ':' + (p instanceof Vec2) + ':' + p.tag + ':' + p.x + ':' + p.y;" +
+        "  }" +
+        "  return p.x + p.y + extra;" +
+        "}" +
+        "function runDeoptMat() {" +
+        "  var sum = 0;" +
+        "  for (var i = 0; i < 8000; i++) { sum += maybeDeopt((i & 1) === 0, i & 7, i & 3, 2); }" +
+        "  var dTrue = maybeDeopt(true, 4, 6, 'boom');" +
+        "  var dFalse = maybeDeopt(false, 4, 6, 'boom');" +
+        "  return sum + '|' + dTrue + '|' + dFalse;" +
+        "}" +
+        "runDeoptMat();"
+    let r2d = evalAll3("sroa_deopt_materialization_identity_proto_fields", &srcDeoptMat)
+    assertTrue(r2d == "316000|true:true:V2:9:12|true:true:V2:19:52", "sroa_deopt_mat got " + r2d)
+
+    // 2e. Polymorphic shape check / dispatch on non-escaping virtual object
+    let srcVirtPoly =
+        "class V1 { constructor(x) { this.x = x; } score() { return this.x + 3; } }" +
+        "class V2 { constructor(x) { this.p = 0; this.x = x; } score() { return this.x * 2 + 1; } }" +
+        "function runVirtPoly() {" +
+        "  var sum = 0;" +
+        "  for (var i = 0; i < 8000; i++) {" +
+        "    var o = (i & 1) === 0 ? new V1(i & 15) : new V2(i & 15);" +
+        "    sum += o.score();" +
+        "  }" +
+        "  return sum;" +
+        "}" +
+        "runVirtPoly();"
+    let r2e = evalAll3("sroa_virtual_obj_poly_dispatch", &srcVirtPoly)
+    assertTrue(r2e == "108000", "sroa_virtual_obj_poly_dispatch got " + r2e)
+}
+
+// 3. Loop-Weighted Register Allocation & GC Safepoint Stress
+fn testLoopWeightedRegalloc() {
+    // 3a. Nested loops with 20+ live F64 + I32 + Obj values crossing cold calls & minor GC safepoints
+    let srcNestedPressure =
+        "function coldGc(n) {" +
+        "  var arr = [];" +
+        "  for (var k = 0; k < n; k++) arr.push({ a: k, b: k + 1, c: k + 2 });" +
+        "  return arr[n - 1].c;" +
+        "}" +
+        "function stressNested(o1, o2, o3, o4, ta) {" +
+        "  var f0 = 1.1, f1 = 2.2, f2 = 3.3, f3 = 4.4, f4 = 5.5, f5 = 6.6, f6 = 7.7, f7 = 8.8;" +
+        "  var i0 = 1, i1 = 2, i2 = 3, i3 = 4, i4 = 5, i5 = 6;" +
+        "  var s = 0.0;" +
+        "  for (var outer = 0; outer < 60; outer++) {" +
+        "    var h0 = f0, h1 = f1, h2 = f2, h3 = f3;" +
+        "    var c0 = i0, c1 = i1;" +
+        "    for (var inner = 0; inner < 120; inner++) {" +
+        "      var v = ta[inner & 15];" +
+        "      h0 = h0 + v * 0.125;" +
+        "      h1 = h1 + h0 * 0.0625;" +
+        "      h2 = h2 + (c0 + c1) * 0.25;" +
+        "      h3 = h3 + v - 0.5;" +
+        "      c0 = (c0 + 3) & 255;" +
+        "      c1 = (c1 + 5) & 255;" +
+        "    }" +
+        "    if ((outer & 7) === 0) {" +
+        "      i2 = (i2 + coldGc(120)) & 1023;" +
+        "    }" +
+        "    f4 += 0.25; f5 += 0.5; f6 += 0.75; f7 += 1.0;" +
+        "    i3 = (i3 + o1.v + o2.v) & 1023;" +
+        "    i4 = (i4 + o3.v + o4.v) & 1023;" +
+        "    i5 = (i5 + i2 + i3 + i4) & 4095;" +
+        "    f0 = h0 * 0.5; f1 = h1 * 0.5; f2 = h2 * 0.5; f3 = h3 * 0.5;" +
+        "    s += f0 + f1 + f2 + f3 + f4 + f5 + f6 + f7 + i0 + i1 + i2 + i3 + i4 + i5 + o1.v + o2.v + o3.v + o4.v;" +
+        "  }" +
+        "  return Math.round(s * 1000);" +
+        "}" +
+        "function runStress() {" +
+        "  var ta = new Float64Array(16);" +
+        "  for (var j = 0; j < 16; j++) ta[j] = (j + 1) * 0.5;" +
+        "  var o1 = { v: 11 }, o2 = { v: 22 }, o3 = { v: 33 }, o4 = { v: 44 };" +
+        "  var res = 0;" +
+        "  for (var r = 0; r < 12; r++) { res = stressNested(o1, o2, o3, o4, ta); }" +
+        "  return res;" +
+        "}" +
+        "runStress();"
+    let r3a = evalAll3("regalloc_nested_20plus_live_gc_safepoints", &srcNestedPressure)
+    assertTrue(len(r3a) > 0 && r3a != "NaN", "regalloc_nested_20plus got " + r3a)
+
+    // 3b. Call-crossing loop-header Obj PHIs + primitive REP_VALs under forced minor GC
+    let srcGcPhi =
+        "function allocChurn(k) {" +
+        "  var tmp = null;" +
+        "  for (var i = 0; i < 80; i++) tmp = { x: i + k, y: i * 2 };" +
+        "  return tmp.x;" +
+        "}" +
+        "function loopObjPhis(n) {" +
+        "  var a = { id: 1, val: 10 };" +
+        "  var b = { id: 2, val: 20 };" +
+        "  var c = { id: 3, val: 30 };" +
+        "  var d = { id: 4, val: 40 };" +
+        "  var e = { id: 5, val: 50 };" +
+        "  var prim = null;" +
+        "  var sum = 0;" +
+        "  for (var i = 0; i < n; i++) {" +
+        "    if ((i & 3) === 0) sum += allocChurn(i);" +
+        "    sum += a.val + b.val + c.val + d.val + e.val + (prim === null ? 1 : 2);" +
+        "    var t = a; a = b; b = c; c = d; d = e; e = t;" +
+        "    prim = (i & 1) === 0 ? true : null;" +
+        "  }" +
+        "  return sum + ':' + a.id + ':' + b.id + ':' + c.id + ':' + d.id + ':' + e.id;" +
+        "}" +
+        "var out3b = '';" +
+        "for (var r = 0; r < 6; r++) out3b = loopObjPhis(200);" +
+        "out3b;"
+    let r3b = evalAll3("regalloc_call_crossing_obj_phi_gc_roots", &srcGcPhi)
+    assertTrue(r3b == "39150:1:2:3:4:5", "regalloc_obj_phi_gc got " + r3b)
+
+    // 3c. Rematerializable F64/VAL/Global constants under extreme register pressure
+    let srcRemat =
+        "var G1 = 13, G2 = 29, G3 = 47;" +
+        "function rematStress(n) {" +
+        "  var a = 1.25, b = 2.5, c = 3.75, d = 5.0, e = 6.25, f = 7.5;" +
+        "  var g = 8.75, h = 10.0, p = 11.25, q = 12.5, r = 13.75, s = 15.0;" +
+        "  var tot = 0.0;" +
+        "  for (var i = 0; i < n; i++) {" +
+        "    var c1 = 100.5, c2 = 200.25, c3 = 300.75, c4 = 400.125;" +
+        "    a += 0.125; b += 0.25; c += 0.375; d += 0.5;" +
+        "    e += 0.125; f += 0.25; g += 0.375; h += 0.5;" +
+        "    p += 0.125; q += 0.25; r += 0.375; s += 0.5;" +
+        "    tot += a + b + c + d + e + f + g + h + p + q + r + s + c1 + c2 + c3 + c4 + G1 + G2 + G3;" +
+        "  }" +
+        "  return Math.round(tot);" +
+        "}" +
+        "rematStress(2500);"
+    let r3c = evalAll3("regalloc_remat_constants_pressure", &srcRemat)
+    assertTrue(len(r3c) > 0 && r3c != "NaN", "regalloc_remat got " + r3c)
+}
+
+// 4. Unified Dominator-Tree Value-State / Effect-Chain Pass
+fn testUnifiedGvnEffects() {
+    // 4a. Shape-guarded poly-load specialization + TBAA + L2_ST_SLOT_TRANS demotion + closure check folding
+    let srcGvn =
+        "class K1 { constructor(a, b) { this.x = a; this.y = b; } get() { return this.x + this.y; } }" +
+        "class K2 { constructor(a, b) { this.pad = 9; this.x = a; this.y = b; } get() { return this.x * 2 + this.y; } }" +
+        "function work(o, m, k) {" +
+        "  var fn = function(z) { return z + k; };" +
+        "  var r1 = o.get();" +
+        "  var x0 = o.x;" +
+        "  m.other = k;" +
+        "  var x1 = o.x;" +
+        "  o.x = x1 + 1;" +
+        "  var x2 = o.x;" +
+        "  return r1 + x0 + x1 + x2 + fn(2);" +
+        "}" +
+        "function runGvn() {" +
+        "  var a = new K1(3, 4), b = new K2(5, 6), m = { other: 0 };" +
+        "  var s = 0;" +
+        "  for (var i = 0; i < 4000; i++) {" +
+        "    a.x = i & 7; b.x = i & 7;" +
+        "    s += work((i & 1) === 0 ? a : b, m, i & 3);" +
+        "  }" +
+        "  return s + ':' + m.other;" +
+        "}" +
+        "runGvn();"
+    let r4a = evalAll3("unified_gvn_poly_tbaa_closure_fold", &srcGvn)
+    assertTrue(r4a == "102000:3", "unified_gvn got " + r4a)
+}
+
+pub fn main() {
+    testPolyMethodInlining()
+    testEscapeAnalysisSroa()
+    testLoopWeightedRegalloc()
+    testUnifiedGvnEffects()
+    println("test_pillar2: ALL PASSED")
+}

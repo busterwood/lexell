@@ -48,6 +48,7 @@ const GC_SCRATCH_LOW_SURV_IDX: int    = 384 // gcScratch u32[384]: consecutive l
 const GC_SCRATCH_HUGE_IDX: int        = 385 // gcScratch u32[385]: count of 2 MiB Immix chunks already MADV_HUGEPAGE'd
 const GC_SCRATCH_OLDVAR_HUGE_IDX: int  = 386 // gcScratch u32[386]: count of 2 MiB OLD_VAR chunks already MADV_HUGEPAGE'd
 const GC_SCRATCH_STRDATA_HUGE_IDX: int = 387 // gcScratch u32[387]: count of 2 MiB strDataArena chunks already MADV_HUGEPAGE'd
+const GC_SCRATCH_HSTR_SYM_MAX_IDX: int = 388 // gcScratch u32[388]: high-water (maxId+1) ever written into hstrSym
 
 pub fn peekI32(p: ptr, i: int): int { return cPeekI32(p, i) }
 
@@ -120,6 +121,7 @@ pub const CAGE_SB_VAL_OFF: u32           = 0x00010098
 pub const CAGE_F64_SIGN_BIT_OFF: u32     = 0x000100A0 // 16B aligned [SIGN_BIT, SIGN_BIT] for vxorpd
 pub const CAGE_F64_ABS_MASK_OFF: u32     = 0x000100B0 // 16B aligned [MASK_63, MASK_63] for vandpd
 pub const CAGE_UPVAL_CONST_EPOCH_OFF: u32 = 0x000100C4 // bumped when any AUX_FLAG_ENV_WATCHED env cell is mutated
+pub const CAGE_FIELD_TYPE_EPOCH_OFF: u32  = 0x000100C8 // bumped when any watched FieldType (shape or slotRep) widens/invalidates
 const IMMIX_HOLE_RING_CAP: int           = 256
 const IMMIX_HOLE_RING_SCRATCH_OFF: int   = 2048 // gcScratch[2048..4095] (u32 idx 512..1023)
 pub const JIT_ROPE_CAP: int              = 4096
@@ -145,10 +147,27 @@ pub const ISTR_SYM_MASK: int             = 2047
 pub const CAGE_INT_SYM_OFF: u32          = 0x00018800
 // 512 x u8 own-property presence table for Object.prototype symIds 0..511 [0x00018C00..0x00018E00)
 pub const CAGE_OBJ_PROTO_BITS_OFF: u32   = 0x00018C00
+// 256 x u32 hashed per-schema FieldType epoch table (sid & 255) [0x00018E00..0x00019200)
+pub const CAGE_FIELD_EPOCH_TAB_OFF: u32  = 0x00018E00
+const CAGE_FIELD_EPOCH_TAB_I32_BASE: int = 0x00018E00 >> 2
 pub const CAGE_SCHEMA_REPS_OFF: u32      = 0x00810000
 const CAGE_SCHEMA_REPS_I32_BASE: int     = 0x00810000 >> 2
 pub const CAGE_SCHEMA_NOT_NUM_OFF: u32   = 0x00C10000
 const CAGE_SCHEMA_NOT_NUM_I32_BASE: int  = 0x00C10000 >> 2
+// Cache-line-packed Schema FieldType Table inside unused [0x0101_0000..0x0141_0000) (4 MiB MAP_NORESERVE):
+// 16 u32 slots per schema (64B = 1 single cache line/schema, idx = (sid << 4) | slot):
+//   bits  0..15: 0 = UNINIT, 1..0xFFFE = monomorphic TAG_OBJ targetSid, 0xFFFF = ANY
+//   bit  28:     FS_WATCH_ANCESTOR (strict ancestor watched -> bump CAGE_FIELD_TYPE_EPOCH_OFF)
+//   bit  29:     FS_TARGET_WATCHED (on slot 0 of targetSid: markSchemaTransOut bumps bucket[targetSid&255])
+//   bit  31:     FS_WATCH_SHAPE    (L2 depends on fieldShape[sid, slot] == targetSid via bucket[sid&255])
+pub const CAGE_FIELD_SHAPE_OFF: u32      = 0x01010000
+const CAGE_FIELD_SHAPE_I32_BASE: int     = 0x01010000 >> 2
+pub const SCHEMA_FS_SLOTS: int           = 16
+pub const FS_SHAPE_MASK: u32             = 0x0000FFFF
+pub const FS_ANY: u32                    = 0x0000FFFF
+pub const FS_WATCH_ANCESTOR: u32         = 0x10000000
+pub const FS_TARGET_WATCHED: u32         = 0x20000000
+pub const FS_WATCH_SHAPE: u32            = 0x80000000
 pub const SCHEMA_PROTO_SLOTS: int       = 65536
 pub const SCHEMA_PROTO_BYTES: int       = SCHEMA_PROTO_SLOTS * 4
 pub const SCHEMA_PROPCNT_BYTES: int     = SCHEMA_PROTO_SLOTS * 2
@@ -291,6 +310,7 @@ pub const SFLAG_FROZEN: u16        = 1024
 pub const SFLAG_INTEGRITY_MASK: u16 = 1792
 pub const SFLAG_F64_CHECKED: u16   = 2048
 pub const SFLAG_HAS_TRANS_OUT: u16 = 4096
+pub const SFLAG_WATCHED_TARGET: u16 = 8192
 
 // String flags
 pub const HSTR_ALIVE: byte         = 1
@@ -1048,6 +1068,8 @@ pub fn newHeap(): Heap {
     h.oldMajorThreshold = h.majorThresholdFloor()
     h.writeU32(CAGE_GLOBAL_CONST_EPOCH_OFF, u32(1))
     h.writeU32(CAGE_PROTO_EPOCH_OFF, u32(1))
+    h.writeU32(CAGE_FIELD_TYPE_EPOCH_OFF, u32(1))
+    for ii in 0..256 { cPokeI32(cage, CAGE_FIELD_EPOCH_TAB_I32_BASE + ii, 1) }
     // Allocate core Old-Gen prototypes & global object (non-moving)
     // Object.prototype has null [[Prototype]] (protoOff = 0) so prototype walks terminate cleanly!
     let objProtoSchema = h.makeProtoSchema(u32(0))
@@ -1156,7 +1178,6 @@ pub fn (h: mut &Heap) pinStickyBudget(bytes: int) {
 pub fn (h: mut &Heap) syncCageNurseryToMem() {
     let cage = h.cage
     if !isNull(cage) {
-        cPokeI32(cage, int(CAGE_NURSERY_TOP_OFF >> 2), int(h.nurseryTop))
         var effLim = h.nurseryLimit
         if h.immixStickyBudget < IMMIX_STICKY_BUDGET_MIN {
             h.immixClearHoleRing()
@@ -1168,15 +1189,17 @@ pub fn (h: mut &Heap) syncCageNurseryToMem() {
             let hasWork = h.gcPhase == GC_SWEEP_STR || h.gcX64.workerActive || h.immixMajGreyTail > h.immixMajGreyHead || len(h.majorGreyQueue) > 0
             if hasWork && h.markTripwire < effLim && h.markTripwire >= h.nurseryBase { effLim = h.markTripwire }
         }
-        cPokeI32(cage, int(CAGE_NURSERY_LIM_OFF >> 2), int(effLim))
+        pokeU64(cage, int(CAGE_NURSERY_TOP_OFF >> 3), u64(h.nurseryTop) | (u64(effLim) << 32))
     }
 }
 
 pub fn (h: mut &Heap) syncCageNurseryFromMem() {
-    if !isNull(h.cage) {
-        h.nurseryTop = h.readU32(CAGE_NURSERY_TOP_OFF)
-        let memLim = h.readU32(CAGE_NURSERY_LIM_OFF)
-        if memLim >= IMMIX_BASE && memLim <= IMMIX_END && memLim != h.nurseryLimit {
+    let cage = h.cage
+    if !isNull(cage) {
+        let w = peekU64(cage, int(CAGE_NURSERY_TOP_OFF >> 3))
+        h.nurseryTop = u32(w & u64(0xFFFFFFFF))
+        let memLim = u32(w >> 32)
+        if memLim != h.nurseryLimit && memLim >= IMMIX_BASE && memLim <= IMMIX_END {
             h.nurseryLimit = memLim
             h.immixCurLim = memLim
             if h.nurseryTop <= memLim { h.nurseryBase = h.nurseryTop }
@@ -1298,6 +1321,11 @@ pub fn (h: &Heap) getSchemaSlotRepChunk(sid: u32, chunk: int): u32 {
     return u32(cPeekI32(h.schemaSlotReps, CAGE_SCHEMA_REPS_I32_BASE + (chunk << 16) + int(sid)) & 0xFFFFFFFF)
 }
 
+pub fn (h: &Heap) getSchemaNotNumChunk(sid: u32, chunk: int): u32 {
+    if chunk < 0 || chunk >= SCHEMA_REP_CHUNKS || int(sid) >= SCHEMA_PROTO_SLOTS || isNull(h.schemaNotNum) { return u32(0xFFFFFFFF) }
+    return u32(cPeekI32(h.schemaNotNum, CAGE_SCHEMA_NOT_NUM_I32_BASE + (chunk << 16) + int(sid)) & 0xFFFFFFFF)
+}
+
 pub fn (h: mut &Heap) joinSchemaSlotRep(sid: u32, slot: int, rep: u32) {
     h.joinSchemaSlotRepDirect(sid, slot, rep)
 }
@@ -1322,8 +1350,72 @@ pub fn (h: &Heap) joinSchemaSlotRepDirect(sid: u32, slot: int, rep: u32) {
     let sh = (slot & 15) * 2
     let oldW = u32(cPeekI32(h.schemaSlotReps, CAGE_SCHEMA_REPS_I32_BASE + idx) & 0xFFFFFFFF)
     let newW = oldW | (rep << sh)
-    if newW != oldW { cPokeI32(h.schemaSlotReps, CAGE_SCHEMA_REPS_I32_BASE + idx, int(js_val.u32BitsToI32(newW))) }
+    if newW != oldW {
+        cPokeI32(h.schemaSlotReps, CAGE_SCHEMA_REPS_I32_BASE + idx, int(js_val.u32BitsToI32(newW)))
+        if rep == SREP_I32 || rep == SREP_F64 { h.widenFieldShapeToAny(sid, slot) }
+    }
     if rep == SREP_ANY { h.markSchemaSlotNotNumDirect(sid, slot) }
+}
+
+fn (h: &Heap) bumpCageEpochAt(wi: int) {
+    if isNull(h.cage) { return }
+    let e = u32(cPeekI32(h.cage, wi) & 0xFFFFFFFF)
+    cPokeI32(h.cage, wi, int(js_val.u32BitsToI32(if e >= u32(2000000000) { u32(1) } else { e + u32(1) })))
+}
+pub fn (h: &Heap) bumpFieldTypeEpoch() { h.bumpCageEpochAt(int(CAGE_FIELD_TYPE_EPOCH_OFF >> 2)) }
+pub fn (h: &Heap) bumpFieldBucketEpoch(sid: u32) { h.bumpCageEpochAt(CAGE_FIELD_EPOCH_TAB_I32_BASE + (int(sid) & 255)) }
+pub fn (h: &Heap) readFieldBucketEpoch(sid: u32): u32 {
+    return if isNull(h.cage) { u32(1) } else { u32(cPeekI32(h.cage, CAGE_FIELD_EPOCH_TAB_I32_BASE + (int(sid) & 255)) & 0xFFFFFFFF) }
+}
+pub fn (h: &Heap) getFieldShapeRaw(sid: u32, slot: int): u32 {
+    if slot < 0 || slot >= SCHEMA_FS_SLOTS || sid < FIRST_USER_SCHEMA || int(sid) >= SCHEMA_PROTO_SLOTS || isNull(h.cage) { return FS_ANY }
+    return u32(cPeekI32(h.cage, CAGE_FIELD_SHAPE_I32_BASE + (int(sid) << 4) + slot) & 0xFFFFFFFF)
+}
+pub fn (h: &Heap) updateFieldShapeSid(sid: u32, slot: int, newSh: u32) {
+    if slot < 0 || slot >= SCHEMA_FS_SLOTS || sid < FIRST_USER_SCHEMA || int(sid) >= SCHEMA_PROTO_SLOTS || isNull(h.cage) { return }
+    let fIdx = CAGE_FIELD_SHAPE_I32_BASE + (int(sid) << 4) + slot
+    let raw = u32(cPeekI32(h.cage, fIdx) & 0xFFFFFFFF); let curSh = raw & FS_SHAPE_MASK
+    let normNew = if newSh >= u32(1) && newSh < FS_ANY { newSh } else { FS_ANY }
+    if curSh == normNew || curSh == FS_ANY { return }
+    if curSh == u32(0) { cPokeI32(h.cage, fIdx, int(js_val.u32BitsToI32((raw & ~FS_SHAPE_MASK) | normNew))); return }
+    cPokeI32(h.cage, fIdx, int(js_val.u32BitsToI32((raw & FS_TARGET_WATCHED) | FS_ANY)))
+    if (raw & FS_WATCH_SHAPE) != u32(0) { h.bumpFieldBucketEpoch(sid) }
+    if (raw & FS_WATCH_ANCESTOR) != u32(0) { h.bumpFieldTypeEpoch() }
+}
+pub fn (h: &Heap) updateFieldShapeVal(sid: u32, slot: int, v: js_val.JsVal) {
+    h.updateFieldShapeSid(sid, slot, if js_val.isObj(v) { h.cellShape(js_val.asObjOff(v)) } else { FS_ANY })
+}
+pub fn (h: &Heap) widenFieldShapeToAny(sid: u32, slot: int) { h.updateFieldShapeSid(sid, slot, FS_ANY) }
+pub fn (h: &Heap) getEffectiveFieldShape(sid: u32, slot: int): u32 {
+    if slot < 0 || slot >= SCHEMA_FS_SLOTS || sid < FIRST_USER_SCHEMA || int(sid) >= len(h.schemas) || isNull(h.cage) || h.getSchemaSlotRep(sid, slot) != SREP_ANY { return u32(0) }
+    var found = u32(0); var cur = sid; var depth = 0
+    while cur >= FIRST_USER_SCHEMA && int(cur) < len(h.schemas) && slot < int(h.schemas[int(cur)].propCount) && depth < 64 {
+        let cr = h.getSchemaSlotRep(cur, slot)
+        if cr == SREP_I32 || cr == SREP_F64 { return u32(0) }
+        let cs = h.getFieldShapeRaw(cur, slot) & FS_SHAPE_MASK
+        if cs == FS_ANY { return u32(0) }
+        if cs != u32(0) { if found == u32(0) { found = cs } else if found != cs { return u32(0) } }
+        let par = h.schemas[int(cur)].parentId; if par == cur { break }; cur = par; depth += 1
+    }
+    if found == SCHEMA_ARRAY { return SCHEMA_ARRAY }
+    if found >= FIRST_USER_SCHEMA && int(found) < len(h.schemas) && (h.schemas[int(found)].flags & (SFLAG_HAS_TRANS_OUT | SFLAG_DICT | SFLAG_EXOTIC | SFLAG_HOST_DOM)) == u16(0) { return found }
+    return u32(0)
+}
+pub fn (h: &Heap) watchFieldShape(sid: u32, slot: int, targetSid: u32) {
+    if slot < 0 || slot >= SCHEMA_FS_SLOTS || sid < FIRST_USER_SCHEMA || int(sid) >= len(h.schemas) || isNull(h.cage) { return }
+    var cur = sid; var depth = 0
+    while cur >= FIRST_USER_SCHEMA && int(cur) < len(h.schemas) && slot < int(h.schemas[int(cur)].propCount) && depth < 64 {
+        let fIdx = CAGE_FIELD_SHAPE_I32_BASE + (int(cur) << 4) + slot
+        let raw = u32(cPeekI32(h.cage, fIdx) & 0xFFFFFFFF)
+        let nw = (raw & (FS_TARGET_WATCHED | FS_WATCH_SHAPE | FS_WATCH_ANCESTOR)) | targetSid | (if cur == sid { FS_WATCH_SHAPE } else { FS_WATCH_ANCESTOR })
+        if nw != raw { cPokeI32(h.cage, fIdx, int(js_val.u32BitsToI32(nw))) }
+        let par = h.schemas[int(cur)].parentId; if par == cur { break }; cur = par; depth += 1
+    }
+    if targetSid >= FIRST_USER_SCHEMA && int(targetSid) < SCHEMA_PROTO_SLOTS {
+        let tIdx = CAGE_FIELD_SHAPE_I32_BASE + (int(targetSid) << 4)
+        let tRaw = u32(cPeekI32(h.cage, tIdx) & 0xFFFFFFFF)
+        if (tRaw & FS_TARGET_WATCHED) == u32(0) { cPokeI32(h.cage, tIdx, int(js_val.u32BitsToI32(tRaw | FS_TARGET_WATCHED))) }
+    }
 }
 
 pub fn (h: &Heap) getSchemaSlotRepWord(sid: u32): u32 {
@@ -1351,6 +1443,16 @@ pub fn (h: mut &Heap) markEnvWatched(envOff: u32) {
 
 pub fn (h: mut &Heap) markSchemaTransOut(sid: u32) {
     if sid < FIRST_USER_SCHEMA || int(sid) >= len(h.schemas) { return }
+    if int(sid) < SCHEMA_PROTO_SLOTS && !isNull(h.cage) {
+        let tIdx = CAGE_FIELD_SHAPE_I32_BASE + (int(sid) << 4)
+        let tRaw = u32(cPeekI32(h.cage, tIdx) & 0xFFFFFFFF)
+        if (tRaw & FS_TARGET_WATCHED) != u32(0) {
+            cPokeI32(h.cage, tIdx, int(js_val.u32BitsToI32(tRaw & ~FS_TARGET_WATCHED)))
+            h.schemas[int(sid)].flags = h.schemas[int(sid)].flags | SFLAG_HAS_TRANS_OUT
+            h.bumpFieldBucketEpoch(sid)
+            return
+        }
+    }
     let fl = h.schemas[int(sid)].flags
     if (fl & SFLAG_HAS_TRANS_OUT) != u16(0) { return }
     h.schemas[int(sid)].flags = fl | SFLAG_HAS_TRANS_OUT
@@ -1374,7 +1476,9 @@ pub fn (h: &Heap) joinSchemaSlotRepsFromDirect(fromSid: u32, toSid: u32) {
         if fW != u32(0) {
             let tW = u32(cPeekI32(h.schemaSlotReps, CAGE_SCHEMA_REPS_I32_BASE + int(toSid)) & 0xFFFFFFFF)
             let newW = tW | fW
-            if newW != tW { cPokeI32(h.schemaSlotReps, CAGE_SCHEMA_REPS_I32_BASE + int(toSid), int(js_val.u32BitsToI32(newW))) }
+            if newW != tW {
+                cPokeI32(h.schemaSlotReps, CAGE_SCHEMA_REPS_I32_BASE + int(toSid), int(js_val.u32BitsToI32(newW)))
+            }
         }
         if hasNn {
             let fn_ = cPeekI32(h.schemaNotNum, CAGE_SCHEMA_NOT_NUM_I32_BASE + int(fromSid))
@@ -1690,6 +1794,7 @@ pub fn (h: mut &Heap) cacheFlatStr(v: js_val.JsVal) {
 }
 
 pub fn (h: mut &Heap) destroy() {
+    if h.gcX64.workerActive { let _dw = h.gcX64.waitConcMark(true) }
     for i in 0..len(h.arrayBufs) {
         if h.arrayBufs[i].alive && !isNull(h.arrayBufs[i].data) {
             cFreeCage(h.arrayBufs[i].data)
@@ -2203,8 +2308,7 @@ pub fn (h: mut &Heap) allocCell(shapeId: u32, cap7: bool, stackBase: ptr, active
             if h.gcPhase == GC_MARK {
                 h.advanceImmixMajorMark(24576, stackBase, activeRbx)
             } else if h.gcPhase == GC_SWEEP_STR {
-                h.stepMajorSweepStr(131072)
-                if h.sweepStrCursor >= h.sweepStrLimit { let _r = h.finalizeMajorGc() }
+                h.advanceMajorSweepStr(131072)
             }
             let stepB = h.majorMarkTripStep()
             h.markTripwire = h.nurseryTop + u32(stepB)
@@ -2236,8 +2340,7 @@ pub fn (h: mut &Heap) ensureNurserySpace(needBytes: u32, stackBase: ptr, activeR
             if h.gcPhase == GC_MARK {
                 h.advanceImmixMajorMark(24576, stackBase, activeRbx)
             } else if h.gcPhase == GC_SWEEP_STR {
-                h.stepMajorSweepStr(131072)
-                if h.sweepStrCursor >= h.sweepStrLimit { let _r = h.finalizeMajorGc() }
+                h.advanceMajorSweepStr(131072)
             }
             let stepB = h.majorMarkTripStep()
             let markBase = if aligned + needBytes > h.nurseryTop { aligned + needBytes } else { h.nurseryTop }
@@ -2448,6 +2551,9 @@ pub fn (h: mut &Heap) allocVarSlice(ownerOff: u32, capWords: int, fillVal: js_va
 
 fn (h: mut &Heap) setHstrInfo(id: int, byteLen: u32, flags: byte) {
     if id < 0 || id >= HSTR_INFO_SLOTS || isNull(h.hstrInfo) { return }
+    if h.gcPhase == GC_SWEEP_STR && h.gcX64.workerActive && id < h.sweepStrLimit {
+        h.harvestConcSweepStr(true)
+    }
     var info = int(byteLen) & 0x3FFFFFFF
     if int(byteLen) >= 0x20000000 || (flags & HSTR_UTF8) != byte(0) { info |= 0x40000000 }
     if (flags & HSTR_MARKED) != byte(0) { info |= -2147483648 }
@@ -2562,23 +2668,27 @@ pub fn (h: mut &Heap) flushJitRopes(refill: bool) {
         }
         var newCap = if rem > 0 { rem } else { 0 }
         let target = if h.jitRopeBatch <= JIT_ROPE_CAP { h.jitRopeBatch } else { JIT_ROPE_CAP }
-        if h.freeRopeLen == 0 && len(h.freeHeapStrs) == 0 && h.gcPhase == GC_SWEEP_STR && h.sweepStrCursor < h.sweepStrLimit {
-            h.stepMajorSweepStrImpl(262144, false)
-        }
-        if h.freeRopeLen > 0 && newCap < target {
-            let need = target - newCap
-            let take = if h.freeRopeLen < need { h.freeRopeLen } else { need }
-            let srcOff = h.freeRopeLen - take
-            let _cpFr = cMemcpyAddr(h.jitRopePoolAddr + 64 + newCap * 4, h.freeRopeBufAddr + srcOff * 4, take * 4)
-            h.freeRopeLen = srcOff
-            newCap += take
+        h.pollConcSweepStrDone()
+        let bgSweep = h.gcPhase == GC_SWEEP_STR && h.gcX64.workerActive
+        if !bgSweep {
+            if h.freeRopeLen == 0 && len(h.freeHeapStrs) == 0 && h.gcPhase == GC_SWEEP_STR && h.sweepStrCursor < h.sweepStrLimit {
+                h.stepMajorSweepStrImpl(262144, false)
+            }
+            if h.freeRopeLen > 0 && newCap < target {
+                let need = target - newCap
+                let take = if h.freeRopeLen < need { h.freeRopeLen } else { need }
+                let srcOff = h.freeRopeLen - take
+                let _cpFr = cMemcpyAddr(h.jitRopePoolAddr + 64 + newCap * 4, h.freeRopeBufAddr + srcOff * 4, take * 4)
+                h.freeRopeLen = srcOff
+                newCap += take
+            }
         }
         while newCap < target {
             var id = 0
-            if h.freeRopeLen > 0 {
+            if !bgSweep && h.freeRopeLen > 0 {
                 h.freeRopeLen -= 1
                 id = cPeekI32(h.freeRopeBuf, h.freeRopeLen) & 0x7FFFFFFF
-            } else if len(h.freeHeapStrs) > 0 {
+            } else if !bgSweep && len(h.freeHeapStrs) > 0 {
                 id = int(pop(mut &h.freeHeapStrs))
             } else {
                 id = h.takeHeapStrSlot()
@@ -2615,6 +2725,12 @@ pub fn (h: &Heap) getHstrSym(id: u32): u32 {
 pub fn (h: mut &Heap) setHstrSym(id: u32, sym: u32) {
     if int(id) >= HSTR_FLAT_HALF || isNull(h.hstrSym) { return }
     cPokeI32(h.hstrSym, int(id), int(js_val.u32BitsToI32(sym)))
+    if sym != u32(0) && !isNull(h.gcScratch) {
+        let hi = int(id) + 1
+        if hi > cPeekI32(h.gcScratch, GC_SCRATCH_HSTR_SYM_MAX_IDX) {
+            cPokeI32(h.gcScratch, GC_SCRATCH_HSTR_SYM_MAX_IDX, hi)
+        }
+    }
 }
 
 pub fn (h: mut &Heap) internSym(s: &str): js_val.SymId {
@@ -2807,6 +2923,7 @@ pub fn (h: mut &Heap) newAsciiStrOwned(s: str): js_val.JsVal {
 }
 
 pub fn (h: mut &Heap) resetLazyStrDataArena() {
+    if h.gcPhase == GC_SWEEP_STR && h.gcX64.workerActive { h.harvestConcSweepStr(true) }
     if h.readU32(CAGE_SB_ID_OFF) != u32(0xFFFFFFFF) { h.syncActiveSb(true, false) }
     if !isNull(h.jitRopePool) && cPeekI32(h.jitRopePool, 3) < cPeekI32(h.jitRopePool, 0) {
         h.flushJitRopes(true)
@@ -2900,31 +3017,36 @@ pub fn (h: mut &Heap) commitAsciiArenaStr(base: int, outLen: int): js_val.JsVal 
         let firstChunk = (h.strDataAddr + 4 * 1024 * 1024 + 0x1FFFFF) & (~0x1FFFFF)
         let curTopAddr = h.strDataAddr + h.strDataTop
         let sdEndAddr = h.strDataAddr + STR_DATA_BYTES
-        var adv = cPeekI32(h.gcScratch, GC_SCRATCH_STRDATA_HUGE_IDX)
+        let adv0 = cPeekI32(h.gcScratch, GC_SCRATCH_STRDATA_HUGE_IDX)
+        var adv = adv0
         while firstChunk + adv * 2097152 < curTopAddr + 2097152 && firstChunk + (adv + 1) * 2097152 <= sdEndAddr {
             let _mh = cMadviseAddr(firstChunk + adv * 2097152, 2097152, MADV_HUGEPAGE)
             adv += 1
         }
-        cPokeI32(h.gcScratch, GC_SCRATCH_STRDATA_HUGE_IDX, adv)
+        if adv != adv0 { cPokeI32(h.gcScratch, GC_SCRATCH_STRDATA_HUGE_IDX, adv) }
     }
     let id = h.takeHeapStrSlot()
-    h.heapStrs[id].byteLen = u32(outLen)
     let isBlack = h.gcPhase == GC_MARK || (h.gcPhase == GC_SWEEP_STR && id >= h.sweepStrCursor && id < h.sweepStrLimit)
-    if id < HSTR_FLAT_HALF {
+    if id < HSTR_FLAT_HALF && !isNull(h.hstrFlat) && !isNull(h.hstrInfo) && !isNull(h.hstrFlags) {
+        // Keep unhydrated (h.heapStrs[id].flags == 0, hstrLinks[id*2] == 0) just like JIT fastStrAddFlat
+        // so native AVX2 majorSweepStr recycles directly to freeRopeBuf without touching h.heapStrs!
+        let sSlot = id + HSTR_FLAT_HALF
+        pokeU64(h.hstrFlat, sSlot * 2, js_val.intBitsToU64(h.strDataAddr + base))
+        pokeU64(h.hstrFlat, sSlot * 2 + 1, u64(outLen))
+        var info = outLen & 0x3FFFFFFF
+        if isBlack { info |= -2147483648 }
+        cPokeI32(h.hstrInfo, id, info)
+        cPokeByte(h.hstrFlags, id, int(HSTR_ALIVE | HSTR_ASCII | HSTR_FLAT_CACHED))
+    } else if id < HSTR_FLAT_HALF {
+        h.heapStrs[id].byteLen = u32(outLen)
         var fl = HSTR_ALIVE | HSTR_ASCII | HSTR_FLAT_CACHED
         if isBlack { fl |= HSTR_MARKED }
         h.heapStrs[id].flags = fl
         let sSlot = id + HSTR_FLAT_HALF
         pokeU64(h.hstrFlat, sSlot * 2, js_val.intBitsToU64(h.strDataAddr + base))
         pokeU64(h.hstrFlat, sSlot * 2 + 1, u64(outLen))
-        if id < HSTR_INFO_SLOTS && !isNull(h.hstrInfo) {
-            var info = outLen & 0x3FFFFFFF
-            if isBlack { info |= -2147483648 }
-            cPokeI32(h.hstrInfo, id, info)
-            cPokeByte(h.hstrFlags, id, int(fl & ~HSTR_MARKED))
-            if !isNull(h.hstrLinks) { pokeU64(h.hstrLinks, id * 2, u64(1)) }
-        }
     } else {
+        h.heapStrs[id].byteLen = u32(outLen)
         if len(h.ropeFlatBuf) < outLen { h.ropeFlatBuf = array(outLen, byte(0)) }
         cCopyOutCage(mut &h.ropeFlatBuf, h.strDataArena, base, outLen)
         h.heapStrs[id].text = strFromBytes(&h.ropeFlatBuf[0..outLen])
@@ -3488,6 +3610,7 @@ pub fn (h: mut &Heap) ensureFlatText(id: int) {
 }
 
 fn (h: mut &Heap) materializeAllFlatTexts() {
+    if h.gcPhase == GC_SWEEP_STR && h.gcX64.workerActive { h.harvestConcSweepStr(true) }
     for ci in 0..len(h.heapStrs) {
         if ci < HSTR_INFO_SLOTS && !isNull(h.hstrFlags) && cPeekByte(h.hstrFlags, ci) == 0 {
             if h.heapStrs[ci].flags != byte(0) { h.heapStrs[ci].flags = byte(0) }
@@ -3548,6 +3671,7 @@ pub fn (h: mut &Heap) flattenStr(v: js_val.JsVal) {
     if !js_val.isHeapStr(v) || !js_val.hstrIsHeap(v) { return }
     let rootId = int(js_val.hstrId(v))
     if (h.heapStrs[rootId].flags & (HSTR_ALIVE | HSTR_ROPE)) == HSTR_ALIVE { return }
+    if h.gcPhase == GC_SWEEP_STR && h.gcX64.workerActive && rootId < h.sweepStrLimit { h.harvestConcSweepStr(true) }
     if !isNull(h.jitRopePool) && cPeekI32(h.jitRopePool, 3) < cPeekI32(h.jitRopePool, 0) {
         h.flushJitRopes(true)
     }
@@ -4479,23 +4603,30 @@ pub fn (h: mut &Heap) concatStr(a: js_val.JsVal, b: js_val.JsVal): js_val.JsVal 
 // Pops a free HeapString slot (flags == 0, text == ""), growing the table a chunk at a time.
 // Pool slots are not HSTR_ALIVE, so the string sweep never re-frees them.
 fn (h: mut &Heap) takeHeapStrSlot(): int {
-    if h.freeRopeLen == 0 && len(h.freeHeapStrs) == 0 && h.gcPhase == GC_SWEEP_STR && h.sweepStrCursor < h.sweepStrLimit {
-        let needFl = !isNull(h.jitRopePool) && cPeekI32(h.jitRopePool, 3) < cPeekI32(h.jitRopePool, 0)
-        h.stepMajorSweepStrImpl(262144, needFl)
+    h.pollConcSweepStrDone()
+    let bgSweep = h.gcPhase == GC_SWEEP_STR && h.gcX64.workerActive
+    if !bgSweep {
+        if h.freeRopeLen == 0 && len(h.freeHeapStrs) == 0 && h.gcPhase == GC_SWEEP_STR && h.sweepStrCursor < h.sweepStrLimit {
+            let needFl = !isNull(h.jitRopePool) && cPeekI32(h.jitRopePool, 3) < cPeekI32(h.jitRopePool, 0)
+            h.stepMajorSweepStrImpl(262144, needFl)
+        }
+        if h.freeRopeLen > 0 {
+            h.freeRopeLen -= 1
+            let outId = cPeekI32(h.freeRopeBuf, h.freeRopeLen) & 0x7FFFFFFF
+            if h.heapStrs[outId].flags != byte(0) {
+                h.heapStrs[outId].flags = byte(0)
+                h.heapStrs[outId].byteLen = u32(0)
+                h.heapStrs[outId].hash = u32(0)
+                h.heapStrs[outId].extCap = u32(0)
+                if len(h.heapStrs[outId].text) != 0 { h.heapStrs[outId].text = "" }
+                h.heapStrs[outId].left = js_val.JS_UNDEF
+                h.heapStrs[outId].right = js_val.JS_UNDEF
+            }
+            return outId
+        }
     }
-    if h.freeRopeLen > 0 {
-        h.freeRopeLen -= 1
-        let outId = cPeekI32(h.freeRopeBuf, h.freeRopeLen) & 0x7FFFFFFF
-        h.heapStrs[outId].flags = byte(0)
-        h.heapStrs[outId].byteLen = u32(0)
-        h.heapStrs[outId].hash = u32(0)
-        h.heapStrs[outId].extCap = u32(0)
-        if len(h.heapStrs[outId].text) != 0 { h.heapStrs[outId].text = "" }
-        h.heapStrs[outId].left = js_val.JS_UNDEF
-        h.heapStrs[outId].right = js_val.JS_UNDEF
-        return outId
-    }
-    if len(h.freeHeapStrs) == 0 {
+    let canPopFhs = len(h.freeHeapStrs) > 0 && (!bgSweep || int(h.freeHeapStrs[len(h.freeHeapStrs) - 1]) >= h.sweepStrLimit)
+    if !canPopFhs {
         let base = len(h.heapStrs)
         for _k in 0..HSTR_POOL_CHUNK {
             append(mut &h.heapStrs, HeapString{
@@ -4504,7 +4635,7 @@ fn (h: mut &Heap) takeHeapStrSlot(): int {
         }
         var k = HSTR_POOL_CHUNK - 1
         while k >= 0 {
-            append(mut &h.freeHeapStrs, u32(base + k)) // lowest id pops first
+            append(mut &h.freeHeapStrs, u32(base + k)) // lowest id pops first (all >= sweepStrLimit during bgSweep!)
             k -= 1
         }
     }
@@ -4721,7 +4852,7 @@ pub fn (h: mut &Heap) transitionSchema(parentId: u32, symId: js_val.SymId): u32 
     return nextId
 }
 
-pub fn (h: mut &Heap) findTransition(parentId: u32, symId: js_val.SymId): u32 {
+pub fn (h: &Heap) findTransition(parentId: u32, symId: js_val.SymId): u32 {
     let key = (u64(parentId) << 32) | u64(symId)
     match h.transitions.find(&key) {
         Some(nextId) { return nextId }
@@ -4815,25 +4946,26 @@ pub fn (h: &Heap) lookupSchemaSlot(shapeId: u32, symId: js_val.SymId): int {
 // Read property slot `slot` from a non-dict object cell (inline 0..cap-1 or overflow aux_off)
 pub fn (h: &Heap) readObjSlot(objOff: u32, slot: int): js_val.JsVal {
     let cage = h.cage
+    let q0 = int(objOff >> 3)
     if slot < 3 {
-        return js_val.intBitsToU64(cPtrAddr(cPeekPtr(cage, int(objOff >> 3) + 1 + slot)))
+        return peekU64(cage, q0 + 1 + slot)
     }
-    let w = int(objOff >> 2)
-    let rawAux = u32(cPeekI32(cage, w + 1) & 0xFFFFFFFF)
+    let hdr = peekU64(cage, q0)
+    let rawAux = u32(hdr >> 32)
     var icap = 3
     if (rawAux & AUX_FLAG_CAP7) != u32(0) {
-        let sid = u32(cPeekI32(cage, w) & 0xFFFFFFFF)
+        let sid = u32(hdr & u64(0xFFFFFFFF))
         if shapeHasVarAux(sid) || sid == SCHEMA_TYPED_ARRAY { icap = 7 }
     }
     if slot < icap {
-        return js_val.intBitsToU64(cPtrAddr(cPeekPtr(cage, int(objOff >> 3) + 1 + slot)))
+        return peekU64(cage, q0 + 1 + slot)
     }
     let auxOff = rawAux & AUX_OFF_MASK
     if auxOff == u32(0) { return js_val.JS_UNDEF }
     let ovIdx = slot - icap
     let cap = cPeekI32(cage, int((auxOff + u32(4)) >> 2))
     if ovIdx >= cap { return js_val.JS_UNDEF }
-    return js_val.intBitsToU64(cPtrAddr(cPeekPtr(cage, int(auxOff >> 3) + 1 + ovIdx)))
+    return peekU64(cage, int(auxOff >> 3) + 1 + ovIdx)
 }
 
 pub fn (h: mut &Heap) writeObjSlot(objOff: u32, slot: int, val: js_val.JsVal) {
@@ -4846,6 +4978,7 @@ pub fn (h: mut &Heap) writeObjSlot(objOff: u32, slot: int, val: js_val.JsVal) {
             } else {
                 h.joinSchemaSlotRep(sid, slot, slotRepOfVal(wVal))
             }
+            if slot < SCHEMA_FS_SLOTS { h.updateFieldShapeVal(sid, slot, wVal) }
         }
     }
     let icap = h.cellInlineCap(objOff)
@@ -5058,6 +5191,7 @@ pub fn (h: mut &Heap) dictSet(objOff: u32, symId: js_val.SymId, val: js_val.JsVa
 pub fn (h: mut &Heap) transitionToDict(objOff: u32) {
     let sid = h.cellShape(objOff)
     if sid == SCHEMA_DICT { return }
+    h.markSchemaTransOut(sid)
     let protoOff = if int(sid) < len(h.schemas) { h.schemas[int(sid)].protoOff } else { h.objectProtoOff }
     let ord = h.schemas[int(sid)].propOrder.clone()
     var vals: []js_val.JsVal = withCapacity(len(ord))
@@ -5127,7 +5261,15 @@ pub fn (h: mut &Heap) setObjProto(objOff: u32, newProtoOff: u32) {
         let ord = h.schemas[int(sid)].propOrder.clone()
         var ns = h.makeProtoSchema(newProtoOff)
         for i in 0..len(ord) { ns = h.transitionSchema(ns, ord[i]) }
+        if ns != sid { h.markSchemaTransOut(sid) }
         h.setCellShape(objOff, ns)
+        if ns >= FIRST_USER_SCHEMA {
+            for i in 0..len(ord) {
+                let sv = h.readObjSlot(objOff, i)
+                h.joinSchemaSlotRep(ns, i, slotRepOfVal(sv))
+                if i < SCHEMA_FS_SLOTS { h.updateFieldShapeVal(ns, i, sv) }
+            }
+        }
         h.protoEpoch += u32(1)
         h.writeU32(CAGE_PROTO_EPOCH_OFF, h.protoEpoch)
         h.clearSchemaInitFns()
@@ -5439,9 +5581,11 @@ pub fn (h: mut &Heap) arrSplice2NoGc(arrBits: js_val.JsVal, startIn: int, delIn:
     let cage = h.cage
     let cageAddr = h.cageAddr
     let ao = js_val.asObjOff(arrBits)
+    let aoQ = int(ao >> 3)
     let aoW = int(ao >> 2)
-    if u32(cPeekI32(cage, aoW) & 0xFFFFFFFF) != SCHEMA_ARRAY ||
-       (u32(cPeekI32(cage, aoW + 7) & 0xFFFFFFFF) >> 16) == js_val.TAG16_OBJ { return u64(0) }
+    let aoHdr = peekU64(cage, aoQ)
+    if u32(aoHdr & u64(0xFFFFFFFF)) != SCHEMA_ARRAY ||
+       (peekU64(cage, aoQ + 3) >> 48) == u64(js_val.TAG16_OBJ) { return u64(0) }
     let n = cPeekI32(cage, aoW + 2)
     var start = startIn
     if start < 0 { start = n + start; if start < 0 { start = 0 } }
@@ -5450,7 +5594,7 @@ pub fn (h: mut &Heap) arrSplice2NoGc(arrBits: js_val.JsVal, startIn: int, delIn:
     if del < 0 { del = 0 }
     if start + del > n { del = n - start }
     let newLen = n - del + insCount
-    let aoAuxRaw = u32(cPeekI32(cage, aoW + 1) & 0xFFFFFFFF)
+    let aoAuxRaw = u32(aoHdr >> 32)
     let srcBuf = aoAuxRaw & AUX_OFF_MASK
     let srcCap = if srcBuf != u32(0) { cPeekI32(cage, int(srcBuf >> 2) + 1) } else { 0 }
     if del > 0 && (srcBuf == u32(0) || start + del > srcCap) { return u64(0) }
@@ -5480,17 +5624,14 @@ pub fn (h: mut &Heap) arrSplice2NoGc(arrBits: js_val.JsVal, startIn: int, delIn:
     h.nurseryTop = newTop
     cPokeI32(cage, int(CAGE_NURSERY_TOP_OFF >> 2), int(newTop))
     let oldFl = cPeekI32(cage, aoW + 4)
-    let remW = int(remOff >> 2)
-    cPokeI32(cage, remW, int(SCHEMA_ARRAY))
-    cPokeI32(cage, remW + 1, int(bufOff))
-    cPokeI32(cage, remW + 2, del); cPokeI32(cage, remW + 3, 0x7FF90000)
+    let remQ = int(remOff >> 3)
     let remFl = if del > 0 { oldFl & (7 | int(ARR_FLAG_MAY_HOLE)) } else { 0 }
-    cPokeI32(cage, remW + 4, remFl); cPokeI32(cage, remW + 5, 0x7FF90000)
-    cPokeI32(cage, remW + 6, 0); cPokeI32(cage, remW + 7, 0x7FF90000)
+    pokeU64(cage, remQ, u64(SCHEMA_ARRAY) | (u64(bufOff) << 32))
+    pokeU64(cage, remQ + 1, u64(u32(del)) | (u64(0x7FF90000) << 32))
+    pokeU64(cage, remQ + 2, u64(u32(remFl)) | (u64(0x7FF90000) << 32))
+    pokeU64(cage, remQ + 3, u64(0x7FF90000) << 32)
     if del > 0 {
-        let bufW = int(bufOff >> 2)
-        cPokeI32(cage, bufW, int(remOff))
-        cPokeI32(cage, bufW + 1, del)
+        pokeU64(cage, int(bufOff >> 3), u64(remOff) | (u64(u32(del)) << 32))
         if del == 1 {
             cPokePtr(cage, int(bufOff >> 3) + 1, cPeekPtr(cage, int(srcBuf >> 3) + 1 + start))
         } else if del == 2 {
@@ -6278,7 +6419,97 @@ fn (h: mut &Heap) stepMajorSweepStr(budget: int) {
     h.stepMajorSweepStrImpl(budget, true)
 }
 
+fn (h: mut &Heap) drainDeadStrBufs(ropeBuf: ptr, ropeBufAddr: int, nRopes: int, textBuf: ptr, textStart: int, nTexts: int) {
+    if nRopes > 0 {
+        if !isNull(h.freeRopeBuf) && h.freeRopeLen + nRopes <= FREE_ROPE_CAP {
+            let _cpR = cMemcpyAddr(h.freeRopeBufAddr + h.freeRopeLen * 4, ropeBufAddr, nRopes * 4)
+            h.freeRopeLen += nRopes
+        } else {
+            var rk = nRopes - 1
+            while rk >= 0 {
+                append(mut &h.freeHeapStrs, u32(cPeekI32(ropeBuf, rk) & 0x7FFFFFFF))
+                rk -= 1
+            }
+        }
+    }
+    var tk = nTexts - 1
+    while tk >= 0 {
+        let id = cPeekI32(textBuf, textStart + tk) & 0x7FFFFFFF
+        let fl = h.heapStrs[id].flags | byte(cPeekByte(h.hstrFlags, id))
+        h.heapStrs[id].flags = byte(0)
+        h.heapStrs[id].byteLen = u32(0)
+        h.heapStrs[id].hash = u32(0)
+        h.heapStrs[id].extCap = u32(0)
+        if len(h.heapStrs[id].text) != 0 { h.heapStrs[id].text = "" }
+        h.heapStrs[id].left = js_val.JS_UNDEF
+        h.heapStrs[id].right = js_val.JS_UNDEF
+        cPokeI32(h.hstrInfo, id, 0)
+        cPokeByte(h.hstrFlags, id, 0)
+        if !isNull(h.hstrLinks) { pokeU64(h.hstrLinks, id * 2, u64(0)) }
+        if id < HSTR_FLAT_HALF && !isNull(h.hstrSym) { cPokeI32(h.hstrSym, id, 0) }
+        if (fl & HSTR_FLAT_CACHED) != byte(0) && id < HSTR_FLAT_HALF && !isNull(h.hstrFlat) {
+            pokeU64(h.hstrFlat, (id + HSTR_FLAT_HALF) * 2, u64(0))
+            pokeU64(h.hstrFlat, (id + HSTR_FLAT_HALF) * 2 + 1, u64(0))
+        }
+        if id == h.strTailId { h.strTailId = -1 }
+        append(mut &h.freeHeapStrs, u32(id))
+        tk -= 1
+    }
+}
+
+fn (h: mut &Heap) launchConcSweepStr(): bool {
+    if !h.gcX64.concEnabled || h.gcX64.workerActive || h.gcPhase != GC_SWEEP_STR { return false }
+    if isNull(h.gcX64.code) || isNull(h.gcMajorGreyBuf) || isNull(h.gcStrMarkBuf) || isNull(h.hstrInfo) || isNull(h.hstrFlags) { return false }
+    let fastEnd = if h.sweepStrLimit < HSTR_INFO_SLOTS { h.sweepStrLimit } else { HSTR_INFO_SLOTS }
+    if fastEnd - h.sweepStrCursor < 32768 { return false }
+    if !isNull(h.jitRopePool) && cPeekI32(h.jitRopePool, 1) > 0 { h.flushJitRopes(false) }
+    let hstrSymMax = if !isNull(h.gcScratch) { cPeekI32(h.gcScratch, GC_SCRATCH_HSTR_SYM_MAX_IDX) } else { HSTR_FLAT_HALF }
+    let symAddr = if h.sweepStrCursor < hstrSymMax { h.hstrSymAddr } else { 0 }
+    return h.gcX64.startConcSweepStr(
+        h.sweepStrCursor, fastEnd, h.hstrInfoAddr, h.hstrFlagsAddr, symAddr,
+        h.gcMajorGreyBufAddr, GC_MAJOR_GREY_CAP, h.gcStrMarkBufAddr, GC_STR_MARK_CAP,
+        h.hstrFlatAddr, h.hstrLinksAddr
+    )
+}
+
+fn (h: mut &Heap) harvestConcSweepStr(requestPause: bool) {
+    if !h.gcX64.workerActive || h.gcPhase != GC_SWEEP_STR { return }
+    let _r = h.gcX64.waitConcMark(requestPause)
+    let nextI = h.gcX64.workerSweepCur()
+    let nRopes = h.gcX64.workerSweepRopes()
+    let nTexts = h.gcX64.workerSweepTexts()
+    h.drainDeadStrBufs(h.gcMajorGreyBuf, h.gcMajorGreyBufAddr, nRopes, h.gcStrMarkBuf, 0, nTexts)
+    h.sweepStrCursor = nextI
+    h.lastMajorSweptStrs += nRopes + nTexts
+}
+
+fn (h: mut &Heap) pollConcSweepStrDone() {
+    if h.gcPhase == GC_SWEEP_STR && h.gcX64.workerActive && h.gcX64.pollConcMarkDone() {
+        h.harvestConcSweepStr(false)
+        if h.sweepStrCursor >= h.sweepStrLimit {
+            let _rf = h.finalizeMajorGc()
+        } else if h.sweepStrLimit - h.sweepStrCursor >= 32768 {
+            let _rs = h.launchConcSweepStr()
+        }
+    }
+}
+
+fn (h: mut &Heap) advanceMajorSweepStr(budget: int) {
+    if h.gcX64.workerActive {
+        if !h.gcX64.pollConcMarkDone() { return }
+        h.harvestConcSweepStr(false)
+        if h.sweepStrCursor < h.sweepStrLimit {
+            if h.sweepStrLimit - h.sweepStrCursor >= 32768 && h.launchConcSweepStr() { return }
+            h.stepMajorSweepStr(budget)
+        }
+    } else {
+        h.stepMajorSweepStr(budget)
+    }
+    if h.sweepStrCursor >= h.sweepStrLimit { let _rv = h.finalizeMajorGc() }
+}
+
 fn (h: mut &Heap) stepMajorSweepStrImpl(budget: int, doFlush: bool) {
+    if h.gcPhase == GC_SWEEP_STR && h.gcX64.workerActive { h.harvestConcSweepStr(true) }
     if doFlush { h.flushJitRopes(true) }
     h.strTailId = -1
     let clearMark = ~HSTR_MARKED
@@ -6291,59 +6522,29 @@ fn (h: mut &Heap) stepMajorSweepStrImpl(budget: int, doFlush: bool) {
         let halfCap = GC_STR_MARK_CAP >> 1
         let deadRopeBufAddr = h.gcStrMarkBufAddr
         let deadTextBufAddr = h.gcStrMarkBufAddr + halfCap * 4
+        let hstrSymMax = if !isNull(h.gcScratch) { cPeekI32(h.gcScratch, GC_SCRATCH_HSTR_SYM_MAX_IDX) } else { HSTR_FLAT_HALF }
         pokeU64(h.gcScratch, 1, u64(fastEnd))
         pokeU64(h.gcScratch, 2, js_val.intBitsToU64(h.hstrFlagsAddr))
-        pokeU64(h.gcScratch, 3, js_val.intBitsToU64(h.hstrSymAddr))
         pokeU64(h.gcScratch, 4, js_val.intBitsToU64(deadRopeBufAddr))
         pokeU64(h.gcScratch, 6, u64(halfCap))
         pokeU64(h.gcScratch, 7, js_val.intBitsToU64(deadTextBufAddr))
         pokeU64(h.gcScratch, 9, u64(halfCap))
         pokeU64(h.gcScratch, 10, js_val.intBitsToU64(h.hstrFlatAddr))
         pokeU64(h.gcScratch, 11, js_val.intBitsToU64(h.hstrLinksAddr))
+        pokeU64(h.gcScratch, 12, u64(0)) // sync mode: pauseReqAddr = 0
         while i < fastEnd {
+            let segSymAddr = if i < hstrSymMax { h.hstrSymAddr } else { 0 }
+            let segEnd = if i < hstrSymMax && hstrSymMax < fastEnd { hstrSymMax } else { fastEnd }
             pokeU64(h.gcScratch, 0, u64(i))
+            pokeU64(h.gcScratch, 1, u64(segEnd))
+            pokeU64(h.gcScratch, 3, js_val.intBitsToU64(segSymAddr))
             pokeU64(h.gcScratch, 5, u64(0))
             pokeU64(h.gcScratch, 8, u64(0))
             let _rc = h.gcX64.runMajorSweepStr(h.gcScratchAddr, h.hstrInfoAddr)
             let nextI = int(peekU64(h.gcScratch, 0))
             let nRopes = int(peekU64(h.gcScratch, 5))
             let nTexts = int(peekU64(h.gcScratch, 8))
-            if nRopes > 0 {
-                if !isNull(h.freeRopeBuf) && h.freeRopeLen + nRopes <= FREE_ROPE_CAP {
-                    let _cpR = cMemcpyAddr(h.freeRopeBufAddr + h.freeRopeLen * 4, h.gcStrMarkBufAddr, nRopes * 4)
-                    h.freeRopeLen += nRopes
-                } else {
-                    var rk = nRopes - 1
-                    while rk >= 0 {
-                        let id = cPeekI32(h.gcStrMarkBuf, rk) & 0x7FFFFFFF
-                        append(mut &h.freeHeapStrs, u32(id))
-                        rk -= 1
-                    }
-                }
-            }
-            var tk = nTexts - 1
-            while tk >= 0 {
-                let id = cPeekI32(h.gcStrMarkBuf, halfCap + tk) & 0x7FFFFFFF
-                let fl = h.heapStrs[id].flags | byte(cPeekByte(h.hstrFlags, id))
-                h.heapStrs[id].flags = byte(0)
-                h.heapStrs[id].byteLen = u32(0)
-                h.heapStrs[id].hash = u32(0)
-                h.heapStrs[id].extCap = u32(0)
-                if len(h.heapStrs[id].text) != 0 { h.heapStrs[id].text = "" }
-                h.heapStrs[id].left = js_val.JS_UNDEF
-                h.heapStrs[id].right = js_val.JS_UNDEF
-                cPokeI32(h.hstrInfo, id, 0)
-                cPokeByte(h.hstrFlags, id, 0)
-                if !isNull(h.hstrLinks) { pokeU64(h.hstrLinks, id * 2, u64(0)) }
-                if id < HSTR_FLAT_HALF && !isNull(h.hstrSym) { cPokeI32(h.hstrSym, id, 0) }
-                if (fl & HSTR_FLAT_CACHED) != byte(0) && id < HSTR_FLAT_HALF && !isNull(h.hstrFlat) {
-                    pokeU64(h.hstrFlat, (id + HSTR_FLAT_HALF) * 2, u64(0))
-                    pokeU64(h.hstrFlat, (id + HSTR_FLAT_HALF) * 2 + 1, u64(0))
-                }
-                if id == h.strTailId { h.strTailId = -1 }
-                append(mut &h.freeHeapStrs, u32(id))
-                tk -= 1
-            }
+            h.drainDeadStrBufs(h.gcStrMarkBuf, h.gcStrMarkBufAddr, nRopes, h.gcStrMarkBuf, halfCap, nTexts)
             swept += nRopes + nTexts
             if nextI <= i { break }
             i = nextI
@@ -6582,7 +6783,10 @@ pub fn (h: mut &Heap) trimForBackground() {
         cPokeI32(h.jitRopePool, 13, 0)
     }
     if h.hstrFlatAddr != 0 { let _hf = cMadviseAddr(h.hstrFlatAddr, HSTR_FLAT_BYTES, MADV_DONTNEED) }
-    if h.hstrSymAddr != 0 { let _hs = cMadviseAddr(h.hstrSymAddr, HSTR_SYM_BYTES, MADV_DONTNEED) }
+    if h.hstrSymAddr != 0 {
+        let _hs = cMadviseAddr(h.hstrSymAddr, HSTR_SYM_BYTES, MADV_DONTNEED)
+        if !isNull(h.gcScratch) { cPokeI32(h.gcScratch, GC_SCRATCH_HSTR_SYM_MAX_IDX, 0) }
+    }
     if h.strDataAddr != 0 { let _sd = cMadviseAddr(h.strDataAddr, STR_DATA_BYTES, MADV_DONTNEED) }
 }
 
@@ -7053,7 +7257,7 @@ fn (h: mut &Heap) scanImmixStickyCell(cellOff: u32): int {
 
 pub fn (h: mut &Heap) collectImmixSticky(stackBase: ptr, activeRbx: ptr): GcStats {
     let t0 = time.monotonicNs()
-    let wasWorkerActive = h.gcX64.workerActive
+    let wasWorkerActive = h.gcX64.workerActive && h.gcPhase == GC_MARK
     if wasWorkerActive { let _pr = h.harvestConcMajorMark(true) }
     h.immixClearHoleRing()
     h.minorGcRuns += 1
@@ -7432,27 +7636,35 @@ pub fn (h: mut &Heap) collectImmixSticky(stackBase: ptr, activeRbx: ptr): GcStat
     if len(h.immixProf) >= 8 { h.immixProf[0] += tCard0 - t0; h.immixProf[1] += tSweep0 - tCard0 }
     let prevYoungBytes = h.immixYoungBytes
     let nYoung = len(h.immixYoungBlocks)
+    let inMajMark = h.gcPhase == GC_MARK
     for yi in 0..nYoung {
         let blk = h.immixYoungBlocks[yi]
         var w0 = peekU64(h.immixLineMark, blk * 2)
         var w1 = peekU64(h.immixLineMark, blk * 2 + 1)
-        if h.gcPhase == GC_MARK {
+        if inMajMark {
             // Preserve any line already marked live by Major GC so cells/aux in majorGreyBuf are never recycled!
             let mw0 = peekU64(h.immixMajLineMark, blk * 2)
             let mw1 = peekU64(h.immixMajLineMark, blk * 2 + 1)
             if (mw0 & (~w0)) != u64(0) { w0 |= mw0; pokeU64(h.immixLineMark, blk * 2, w0) }
             if (mw1 & (~w1)) != u64(0) { w1 |= mw1; pokeU64(h.immixLineMark, blk * 2 + 1, w1) }
         }
+        if (w0 | w1) == u64(0) {
+            let oldLines = int(h.immixBlockLiveLines[blk])
+            if oldLines > 0 {
+                h.immixBlockLiveLines[blk] = byte(0)
+                h.immixLiveLinesTotal -= oldLines
+                h.immixLiveBlocks -= 1
+            }
+            h.immixBlockState[blk] = IMMIX_BLK_FREE
+            h.pushImmixFreeBlock(blk)
+            continue
+        }
         let newLines = int(w0.countOnes() + w1.countOnes())
         let oldLines = int(h.immixBlockLiveLines[blk])
         h.immixBlockLiveLines[blk] = byte(newLines)
         h.immixLiveLinesTotal += (newLines - oldLines)
-        if oldLines == 0 && newLines > 0 { h.immixLiveBlocks += 1 }
-        else if oldLines > 0 && newLines == 0 { h.immixLiveBlocks -= 1 }
-        if newLines == 0 {
-            h.immixBlockState[blk] = IMMIX_BLK_FREE
-            h.pushImmixFreeBlock(blk)
-        } else if newLines <= 100 {
+        if oldLines == 0 { h.immixLiveBlocks += 1 }
+        if newLines <= 100 {
             h.immixBlockState[blk] = IMMIX_BLK_RECYCLABLE
             append(mut &h.immixRecycleBlocks, blk)
         } else {
@@ -7472,14 +7684,14 @@ pub fn (h: mut &Heap) collectImmixSticky(stackBase: ptr, activeRbx: ptr): GcStat
         let survPct = if prevYoungBytes > 0 { survBytes * 100 / prevYoungBytes } else { 0 }
         let liveBytes = h.immixLiveLinesTotal * 256
         var newBud = IMMIX_STICKY_BUDGET_MIN
-        if prevYoungBytes > 0 && survPct < 22 {
+        if prevYoungBytes > 0 && survPct < 28 {
             var streak = if !isNull(h.gcScratch) { cPeekI32(h.gcScratch, GC_SCRATCH_LOW_SURV_IDX) } else { 0 }
-            if prevYoungBytes >= IMMIX_STICKY_BUDGET_MAX { streak += 1 }
+            if prevYoungBytes >= IMMIX_STICKY_BUDGET_MIN { streak += 1 }
             if streak > 16 { streak = 16 }
             if !isNull(h.gcScratch) { cPokeI32(h.gcScratch, GC_SCRATCH_LOW_SURV_IDX, streak) }
             newBud = IMMIX_STICKY_BUDGET_MAX
-            let capBud = if survPct < 8 { IMMIX_STICKY_BUDGET_LOW_SURV_MAX } else if survPct < 12 { 24 * 1024 * 1024 } else { IMMIX_STICKY_BUDGET_LARGE_MAX }
-            if streak >= 4 {
+            let capBud = if survPct < 4 { 48 * 1024 * 1024 } else if survPct < 8 { IMMIX_STICKY_BUDGET_LOW_SURV_MAX } else if survPct < 16 { 24 * 1024 * 1024 } else { IMMIX_STICKY_BUDGET_LARGE_MAX }
+            if streak >= 3 {
                 let grown = if survPct < 8 { h.immixStickyBudget << 1 } else { h.immixStickyBudget + (h.immixStickyBudget >> 1) }
                 if grown > newBud { newBud = grown }
                 if newBud > capBud { newBud = capBud }
@@ -8565,6 +8777,7 @@ fn (h: mut &Heap) finishImmixMajorMark(stackBase: ptr, activeRbx: ptr) {
     h.sweepStrLimit = len(h.heapStrs)
     h.gcPhase = GC_SWEEP_STR
     h.gcEpoch = if h.gcEpoch >= i32(2000000000) { i32(1) } else { h.gcEpoch + i32(1) }
+    let _cs = h.launchConcSweepStr()
     let _ok = h.immixRefillHole(64)
     h.syncCageNurseryToMem()
     let sweepDt = time.monotonicNs() - tSweep0
@@ -8770,10 +8983,7 @@ fn (h: mut &Heap) incrementalImmixMajorStep(stackBase: ptr, activeRbx: ptr) {
     }
     if h.gcPhase == GC_SWEEP_STR {
         let tS = time.monotonicNs()
-        h.stepMajorSweepStr(131072)
-        if h.sweepStrCursor >= h.sweepStrLimit {
-            let _rv = h.finalizeMajorGc()
-        }
+        h.advanceMajorSweepStr(131072)
         let dt = time.monotonicNs() - tS
         if len(h.immixProf) >= 8 { h.immixProf[4] += dt }
         h.gcTotalNs += dt
@@ -8786,7 +8996,8 @@ pub fn (h: mut &Heap) collectImmixMajor(stackBase: ptr, activeRbx: ptr): GcStats
     h.needMajorGc = false
     h.needMinorGc = false
     if h.gcX64.workerActive {
-        let _r = h.harvestConcMajorMark(false)
+        if h.gcPhase == GC_SWEEP_STR { h.harvestConcSweepStr(false) }
+        else { let _r = h.harvestConcMajorMark(false) }
     }
     if h.gcPhase == GC_IDLE {
         h.startImmixMajorMark(stackBase, activeRbx)
@@ -9053,6 +9264,13 @@ pub fn (h: mut &Heap) getIntegritySchema(sid: u32, addFlags: u16): u32 {
         cPokeI32(h.schemaSlotReps, CAGE_SCHEMA_REPS_I32_BASE + int(newId), rw)
         let nn = cPeekI32(h.schemaNotNum, CAGE_SCHEMA_NOT_NUM_I32_BASE + int(sid))
         cPokeI32(h.schemaNotNum, CAGE_SCHEMA_NOT_NUM_I32_BASE + int(newId), nn)
+        let nFs = if int(oCount) < SCHEMA_FS_SLOTS { int(oCount) } else { SCHEMA_FS_SLOTS }
+        for fsi in 0..nFs {
+            let fv = h.getFieldShapeRaw(sid, fsi) & FS_SHAPE_MASK
+            if fv != u32(0) {
+                cPokeI32(h.cage, CAGE_FIELD_SHAPE_I32_BASE + (int(newId) << 4) + fsi, int(js_val.u32BitsToI32(fv)))
+            }
+        }
     }
     h.integritySchemaCache.put(cacheKey, newId)
     return newId
@@ -9065,6 +9283,7 @@ pub fn (h: mut &Heap) setObjIntegrity(objOff: u32, addFlags: u16) {
     let sid = h.cellShape(objOff)
     if sid == SCHEMA_EMPTY || sid == SCHEMA_PROTO_EMPTY || sid >= FIRST_USER_SCHEMA {
         let newSid = h.getIntegritySchema(sid, normFlags)
+        if newSid != sid { h.markSchemaTransOut(sid) }
         if newSid != sid { h.setCellShape(objOff, newSid) }
         return
     }
