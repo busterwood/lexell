@@ -1411,8 +1411,20 @@ pub type SpawnThreadMeta = value record {
     pub isMigration: byte
     pub padMig: byte
     pub seccompMode: byte
-    pub padSec: [7]byte
+    pub capValid: byte
+    pub suppCount: byte
+    pub fsuidValid: byte
+    pub fsgidValid: byte
+    pub keepcaps: byte
+    pub dumpableFlag: byte
+    pub padSec: byte
     pub seccompHeadPhys: u64
+    pub capEff: u64
+    pub capPerm: u64
+    pub capInh: u64
+    pub fsuid: u32
+    pub fsgid: u32
+    pub suppGroups: [16]u32
 }
 
 pub type SpawnThreadHandoff = value record {
@@ -1483,6 +1495,8 @@ fn buildSpawnMetaFromTcb(
 ): SpawnThreadMeta {
     let sctx = core.getServiceCtx(pm, idx)
     let tp = core.tcbPtrRo(idx)
+    let aux = cold.getTaskAux(core, pm, idx)
+    let ca = cold.getCredAux(core, pm, idx)
     return SpawnThreadMeta{
         regs: tp[0].regs,
         gsBase: tp[0].gsBase,
@@ -1517,8 +1531,20 @@ fn buildSpawnMetaFromTcb(
         isMigration: 0,
         padMig: 0,
         seccompMode: byte(seccomp.getMode(core, pm, idx)),
-        padSec: [0; 7],
-        seccompHeadPhys: seccomp.getHead(core, pm, idx)
+        capValid: aux.capValid,
+        suppCount: ca.suppCount,
+        fsuidValid: ca.fsuidValid,
+        fsgidValid: ca.fsgidValid,
+        keepcaps: ca.keepcaps,
+        dumpableFlag: ca.dumpableFlag,
+        padSec: byte(0),
+        seccompHeadPhys: seccomp.getHead(core, pm, idx),
+        capEff: aux.capEff,
+        capPerm: aux.capPerm,
+        capInh: aux.capInh,
+        fsuid: ca.fsuid,
+        fsgid: ca.fsgid,
+        suppGroups: ca.suppGroups
     }
 }
 
@@ -1658,6 +1684,25 @@ fn handleSpawnThreadMsg(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm
             seccomp.setTaskFilter(core, pm, slot, m.seccompMode, m.seccompHeadPhys)
         } else if m.seccompHeadPhys != 0 {
             releaseRemoteSeccompChain(core, txPeer, pm, m.seccompHeadPhys)
+        }
+        if m.capValid != 0 && cold.ensureTaskAux(core, pm, slot) {
+            let ap = cold.taskAuxPtr(core, pm, slot)
+            ap[0].capEff   = m.capEff
+            ap[0].capPerm  = m.capPerm
+            ap[0].capInh   = m.capInh
+            ap[0].capValid = m.capValid
+        }
+        if (m.suppCount != 0 || m.fsuidValid != 0 || m.fsgidValid != 0 || m.keepcaps != 0 || m.dumpableFlag != 0) &&
+           cold.ensureCredAux(core, pm, slot) {
+            let cp = cold.credAuxPtr(core, pm, slot)
+            cp[0].suppGroups   = m.suppGroups
+            cp[0].fsuid        = m.fsuid
+            cp[0].fsgid        = m.fsgid
+            cp[0].suppCount    = m.suppCount
+            cp[0].fsuidValid   = m.fsuidValid
+            cp[0].fsgidValid   = m.fsgidValid
+            cp[0].keepcaps     = m.keepcaps
+            cp[0].dumpableFlag = m.dumpableFlag
         }
         signals.resetTcbSignals(core, slot, false, false)
         if true {
@@ -3923,6 +3968,31 @@ fn findPathMetaFromReq(pm: arch.PhysMapper, cachePhys: u64, pathGen: u32, negGen
     return lexfs.mcFindPath(pm, cachePhys, pathGen, negGen, kind, req.callerCreds, &req.path[0..plen])
 }
 
+fn findPathMetaFromReqCred(pm: arch.PhysMapper, cachePhys: u64, pathGen: u32, negGen: u32, kind: byte, req: &lexfs.LexFsReq, hasSupp: bool): int {
+    if !hasSupp { return findPathMetaFromReq(pm, cachePhys, pathGen, negGen, kind, req) }
+    let plen = int(req.pathLen)
+    if plen <= 0 || plen > lexfs.LEXFS_MC_PATH_MAX { return -1 }
+    if req.pathPagePhys != 0 {
+        let ps = pm.sliceMut[byte](req.pathPagePhys, 4096)
+        return lexfs.mcFindPath(pm, cachePhys, pathGen, negGen, kind, lexfs.LEXFS_MC_CREDS_ANY, &ps[0..plen])
+    }
+    return lexfs.mcFindPath(pm, cachePhys, pathGen, negGen, kind, lexfs.LEXFS_MC_CREDS_ANY, &req.path[0..plen])
+}
+
+fn credAuxForMetaCache(core: &tcb.CoreLocal, pm: arch.PhysMapper, req: &lexfs.LexFsReq, localIdx: int, isRemProc: bool): cold.CredAux {
+    if isRemProc {
+        if req.proxyCorePlus1 != 0 && req.tcbIdx != 0xff && core.dynArenaBase != 0 {
+            let rcId = int(req.proxyCorePlus1) - 1
+            if rcId >= 0 && rcId < tcb.MAX_CORES {
+                return cold.getCredAux(&core.remoteCoreRo(rcId)[0], pm, int(req.tcbIdx))
+            }
+        }
+        return cold.emptyCredAux()
+    }
+    if localIdx >= 0 { return cold.getCredAux(core, pm, localIdx) }
+    return cold.emptyCredAux()
+}
+
 pub fn tryServeLexFsMetaCache(
     core: mut &tcb.CoreLocal,
     pm: arch.PhysMapper,
@@ -4150,8 +4220,10 @@ pub fn tryServeLexFsMetaCache(
     }
     if rk == lexfs.REQ_OPEN && req.op == lexfs.OP_OPEN_CREATE && req.ino == 0 &&
        (u64(req.flags) & (fdops.O_CREAT | fdops.O_TRUNC | fdops.O_EXCL)) == 0 {
+        let ca = credAuxForMetaCache(core, pm, req, localIdx, isRemProc)
+        let nSupp = if int(ca.suppCount) > cold.MAX_SUPP_GROUPS { cold.MAX_SUPP_GROUPS } else { int(ca.suppCount) }
         let kind = if (u64(req.flags) & fdops.O_NOFOLLOW) != 0 { lexfs.MC_KIND_STAT_NOFOLLOW } else { lexfs.MC_KIND_STAT_FOLLOW }
-        let pSlot = core.fsCache.findReqPath(pm, kind, req)
+        let pSlot = findPathMetaFromReqCred(pm, core.fsCache.metaPhys, core.fsCache.pathGen, core.fsCache.negGen, kind, req, nSupp > 0)
         if pSlot >= 0 {
             let mc = pm.sliceMut[lexfs.LexFsMetaCache](core.fsCache.metaPhys, 1)
             let st = int(mc[0].paths[pSlot].status)
@@ -4170,7 +4242,7 @@ pub fn tryServeLexFsMetaCache(
                 }
                 let acc = u64(req.flags) & fdops.O_ACCMODE
                 let want: u32 = if acc == 0 { 4 } else if acc == 1 { 2 } else { 6 }
-                if !vfs.dacCheck(req.callerCreds & 0xffff, (req.callerCreds >> 16) & 0xffff, eUid, eGid, eMod, want) {
+                if !vfs.dacCheckSupp(req.callerCreds & 0xffff, (req.callerCreds >> 16) & 0xffff, &ca.suppGroups[0..nSupp], eUid, eGid, eMod, want) {
                     outRet = ~u64(12) // -EACCES
                     return true
                 }
@@ -4218,8 +4290,10 @@ pub fn tryServeLexFsMetaCache(
         }
     }
     if rk == lexfs.REQ_ACCESS && req.op == lexfs.OP_LOOKUP {
+        let ca = credAuxForMetaCache(core, pm, req, localIdx, isRemProc)
+        let nSupp = if int(ca.suppCount) > cold.MAX_SUPP_GROUPS { cold.MAX_SUPP_GROUPS } else { int(ca.suppCount) }
         let kind = if (req.flags & 1) != 0 { lexfs.MC_KIND_STAT_NOFOLLOW } else { lexfs.MC_KIND_STAT_FOLLOW }
-        let pSlot = core.fsCache.findReqPath(pm, kind, req)
+        let pSlot = findPathMetaFromReqCred(pm, core.fsCache.metaPhys, core.fsCache.pathGen, core.fsCache.negGen, kind, req, nSupp > 0)
         if pSlot >= 0 {
             let mc = pm.sliceMut[lexfs.LexFsMetaCache](core.fsCache.metaPhys, 1)
             let st = int(mc[0].paths[pSlot].status)
@@ -4228,7 +4302,7 @@ pub fn tryServeLexFsMetaCache(
                 return true
             }
             let accMask = req.mode & 7
-            if accMask == 0 || vfs.dacCheck(req.callerCreds & 0xffff, (req.callerCreds >> 16) & 0xffff, mc[0].paths[pSlot].uid, mc[0].paths[pSlot].gid, mc[0].paths[pSlot].mode, accMask) {
+            if accMask == 0 || vfs.dacCheckSupp(req.callerCreds & 0xffff, (req.callerCreds >> 16) & 0xffff, &ca.suppGroups[0..nSupp], mc[0].paths[pSlot].uid, mc[0].paths[pSlot].gid, mc[0].paths[pSlot].mode, accMask) {
                 outRet = 0
             } else {
                 outRet = ~u64(12)
@@ -4358,6 +4432,8 @@ pub fn tryServeLexFsMetaCacheAp(
     var eCNs: u32  = 0
     var tBuf: [60]byte = [0; 60]
 
+    let caAp = if localIdx >= 0 { cold.getCredAux(core, pm, localIdx) } else { cold.emptyCredAux() }
+    let nSuppAp = if int(caAp.suppCount) > cold.MAX_SUPP_GROUPS { cold.MAX_SUPP_GROUPS } else { int(caAp.suppCount) }
     if (isStat || isLseek) && req.ino != 0 {
         let iSlot = lexfs.mcFindIno(pm, cPhys, iGen, req.ino)
         if iSlot >= 0 {
@@ -4388,7 +4464,7 @@ pub fn tryServeLexFsMetaCacheAp(
         } else {
             if (req.flags & 1) != 0 { lexfs.MC_KIND_STAT_NOFOLLOW } else { lexfs.MC_KIND_STAT_FOLLOW }
         }
-        let pSlot = findPathMetaFromReq(pm, cPhys, pGen, nGen, kind, req)
+        let pSlot = findPathMetaFromReqCred(pm, cPhys, pGen, nGen, kind, req, nSuppAp > 0)
         if pSlot >= 0 {
             let mc = pm.sliceMut[lexfs.LexFsMetaCache](cPhys, 1)
             eSt   = mc[0].paths[pSlot].status
@@ -4470,7 +4546,7 @@ pub fn tryServeLexFsMetaCacheAp(
     if isAcc {
         if eSt < 0 { outRet = u64(0) -% u64(-int(eSt)); return true }
         let accMask = req.mode & 7
-        if accMask == 0 || vfs.dacCheck(req.callerCreds & 0xffff, (req.callerCreds >> 16) & 0xffff, eUid, eGid, eMod, accMask) {
+        if accMask == 0 || vfs.dacCheckSupp(req.callerCreds & 0xffff, (req.callerCreds >> 16) & 0xffff, &caAp.suppGroups[0..nSuppAp], eUid, eGid, eMod, accMask) {
             outRet = 0
         } else {
             outRet = ~u64(12)
@@ -4483,7 +4559,7 @@ pub fn tryServeLexFsMetaCacheAp(
         if (u64(req.flags) & fdops.O_NOFOLLOW) != 0 && (eMod & 0xf000) == 0xa000 { outRet = ~u64(39); return true }
         let acc = u64(req.flags) & fdops.O_ACCMODE
         let want: u32 = if acc == 0 { 4 } else if acc == 1 { 2 } else { 6 }
-        if !vfs.dacCheck(req.callerCreds & 0xffff, (req.callerCreds >> 16) & 0xffff, eUid, eGid, eMod, want) { outRet = ~u64(12); return true }
+        if !vfs.dacCheckSupp(req.callerCreds & 0xffff, (req.callerCreds >> 16) & 0xffff, &caAp.suppGroups[0..nSuppAp], eUid, eGid, eMod, want) { outRet = ~u64(12); return true }
         if (eMod & 0xf000) == 0xc000 { outRet = ~u64(5); return true }
         if (eMod & 0xf000) == 0x4000 {
             if acc != 0 { outRet = ~u64(20); return true }
@@ -5743,6 +5819,7 @@ fn abortMigratedExecSlot(
     let originCore = core.tcbPtrRo(slot)[0].padFault[0] - 1
     let stubSlot   = core.tcbPtrRo(slot)[0].parentSlotIdx
     sendMigrateExecAck(core, txPeer, originCore, stubSlot, errRax)
+    cold.clearTaskAux(core, pm, slot)
     core.freeTcbCwd(pm, slot)
     freeDynFpuIfNeeded(core, pm, slot)
     for f in 0..tcb.INLINE_FDS { core.tcbPtr(slot)[0].fds[f] = fdops.emptyFd() }
@@ -7975,6 +8052,16 @@ pub type MigrateExecHandoff = value record {
     pub envpBuf: [1792]byte
     pub argvLens: [48]u16
     pub envpLens: [64]u16
+    pub capEff: u64
+    pub capPerm: u64
+    pub capInh: u64
+    pub fsuid: u32
+    pub fsgid: u32
+    pub capValid: byte
+    pub suppCount: byte
+    pub fsuidValid: byte
+    pub fsgidValid: byte
+    pub suppGroups: [16]u32
 }
 
 fn handleVfsSyncMsg(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, msg: &ring.KernelMsg) {
@@ -8030,6 +8117,16 @@ fn initMigratedExecSlot(
     let hCaps  = h[0].caps
     let hEnc   = h[0].enclave
     let hCwdL  = if int(h[0].cwdLen) > 256 { 256 } else { int(h[0].cwdLen) }
+    let hCapValid   = h[0].capValid
+    let hCapEff     = h[0].capEff
+    let hCapPerm    = h[0].capPerm
+    let hCapInh     = h[0].capInh
+    let hSuppCount  = h[0].suppCount
+    let hFsuidValid = h[0].fsuidValid
+    let hFsgidValid = h[0].fsgidValid
+    let hFsuid      = h[0].fsuid
+    let hFsgid      = h[0].fsgid
+    let hSuppGroups = h[0].suppGroups
     let hasPcid = core.hasPcid
     let myCoreId = core.coreId
     var fhPcidValid: byte = 0
@@ -8092,6 +8189,22 @@ fn initMigratedExecSlot(
     if hNnp != 0 && slot < 256 && seccomp.ensureProcNames(core, pm) {
         pm.sliceMut[byte](core.procNamesPhys, 8192)[slot * 32 + 17] = byte(1)
     }
+    if hCapValid != 0 && cold.ensureTaskAux(core, pm, slot) {
+        let ap = cold.taskAuxPtr(core, pm, slot)
+        ap[0].capEff   = hCapEff
+        ap[0].capPerm  = hCapPerm
+        ap[0].capInh   = hCapInh
+        ap[0].capValid = hCapValid
+    }
+    if (hSuppCount != 0 || hFsuidValid != 0 || hFsgidValid != 0) && cold.ensureCredAux(core, pm, slot) {
+        let cp = cold.credAuxPtr(core, pm, slot)
+        cp[0].suppGroups = hSuppGroups
+        cp[0].suppCount  = hSuppCount
+        cp[0].fsuid      = hFsuid
+        cp[0].fsgid      = hFsgid
+        cp[0].fsuidValid = hFsuidValid
+        cp[0].fsgidValid = hFsgidValid
+    }
     core.activeTaskCount += 1
 }
 
@@ -8126,8 +8239,8 @@ fn startMigrateExecLexFs(
     reqArr[0].dirfd2Ino  = u32(hArgc)
     reqArr[0].mode       = u32(hEnvc)
     reqArr[0].flags      = u32(0x80)
-    let rawU = core.tcbPtrRo(slot)[0].euid
-    let rawG = core.tcbPtrRo(slot)[0].egid
+    let rawU = cold.getFsuid(core, pm, slot)
+    let rawG = cold.getFsgid(core, pm, slot)
     reqArr[0].callerCreds = (if rawU >= 65536 { u32(65534) } else { rawU }) | ((if rawG >= 65536 { u32(65534) } else { rawG }) << 16)
     if !lexfs.setReqPath(mut &core.pool, pm, mut &reqArr[0], false, rel) {
         core.pool.freeFrame(pm, scPhys)
@@ -8189,7 +8302,7 @@ fn handleMigrateExecMsg(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm
     let vIdx = core.vfs.find(pSlice)
     if vIdx >= 0 && !core.vfs.nodes()[vIdx].isDir && core.vfs.nodes()[vIdx].size > 0 && core.vfs.nodes()[vIdx].dataAddr != 0 && core.vfs.nodes()[vIdx].isInitrd {
         let vNode = core.vfs.nodesRo()[vIdx]
-        if !vfs.dacCheck(core.tcbPtrRo(slot)[0].euid, core.tcbPtrRo(slot)[0].egid, vNode.uid, vNode.gid, vNode.mode, 1) {
+        if !fdops.taskDacCheckCreds(core, pm, slot, core.tcbPtrRo(slot)[0].euid, core.tcbPtrRo(slot)[0].egid, vNode.uid, vNode.gid, vNode.mode, 1) {
             loadErr = ~u64(12) // -EACCES
         } else {
             let img = arch.bootModuleSlice(vNode.dataAddr, u64(vNode.size))
@@ -8259,6 +8372,7 @@ fn handleMigrateExecAck(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm
         }
     }
     core.freeTcbCwd(pm, stubSlot)
+    cold.clearTaskAux(core, pm, stubSlot)
     let selfTcbPtr = arch.addrOf[tcb.Tcb](&core.tcbPtr(stubSlot)[0])
     if core.lastFpuTcbPtr == selfTcbPtr { core.lastFpuTcbPtr = 0 }
     freeDynFpuIfNeeded(core, pm, stubSlot)
@@ -9984,6 +10098,7 @@ pub fn tryPushMigrateToIdlePeer(
     freeDynFpuIfNeeded(core, pm, candIdx)
     signals.resetTcbSignals(core, candIdx, false, false)
     seccomp.clearTaskFilterNoFree(core, pm, candIdx)
+    cold.clearTaskAux(core, pm, candIdx)
     takeCallerAway(core, candIdx)
     core.tcbPtr(candIdx)[0].regs.cr3       = u64(0)
     core.tcbPtr(candIdx)[0].pcidValid      = byte(0)
@@ -10192,6 +10307,25 @@ fn fillLocalThreadSlot(
         ct[0].noNewPrivs  = meta.noNewPrivs
         ct[0].sandboxMask = meta.sandboxMask
         ct[0].umask       = meta.umask
+    }
+    if meta.capValid != 0 && cold.ensureTaskAux(core, pm, childIdx) {
+        let ap = cold.taskAuxPtr(core, pm, childIdx)
+        ap[0].capEff   = meta.capEff
+        ap[0].capPerm  = meta.capPerm
+        ap[0].capInh   = meta.capInh
+        ap[0].capValid = meta.capValid
+    }
+    if (meta.suppCount != 0 || meta.fsuidValid != 0 || meta.fsgidValid != 0 || meta.keepcaps != 0 || meta.dumpableFlag != 0) &&
+       cold.ensureCredAux(core, pm, childIdx) {
+        let cp = cold.credAuxPtr(core, pm, childIdx)
+        cp[0].suppGroups   = meta.suppGroups
+        cp[0].fsuid        = meta.fsuid
+        cp[0].fsgid        = meta.fsgid
+        cp[0].suppCount    = meta.suppCount
+        cp[0].fsuidValid   = meta.fsuidValid
+        cp[0].fsgidValid   = meta.fsgidValid
+        cp[0].keepcaps     = meta.keepcaps
+        cp[0].dumpableFlag = meta.dumpableFlag
     }
     if len(cwdSlice) > 0 {
         let _okCwd = core.setTcbCwd(pm, childIdx, cwdSlice)
@@ -11573,13 +11707,13 @@ fn resolveShebangVfsNode(
     if cLen < 0 { outErr = u64(0) -% u64(-cLen); return -1 }
     let shEuid = core.tcbPtrRo(idx)[0].euid
     let shEgid = core.tcbPtrRo(idx)[0].egid
-    let trav0 = core.vfs.checkTraverse(&normInterp[0..cLen], shEuid, shEgid)
+    let trav0 = fdops.taskCheckTraverse(core, pm, idx, &normInterp[0..cLen], shEuid, shEgid)
     if trav0 < 0 { outErr = u64(0) -% u64(-trav0); return -1 }
     let rlen0 = core.vfs.resolvePath(pm, core.pathScratchPhys, &normInterp[0..cLen], true, false, core.getMountTablePhys(), resInterp)
     if rlen0 <= 0 { outErr = ~u64(1); return -1 }
     let rlen = fdops.clampToChroot(core, pm, idx, int(rlen0), resInterp)
     if rlen <= 0 { outErr = u64(0) -% u64(-int(rlen)); return -1 }
-    let trav1 = core.vfs.checkTraverse(&resInterp[0..int(rlen)], shEuid, shEgid)
+    let trav1 = fdops.taskCheckTraverse(core, pm, idx, &resInterp[0..int(rlen)], shEuid, shEgid)
     if trav1 < 0 { outErr = u64(0) -% u64(-trav1); return -1 }
     let iIdx = core.vfs.find(&resInterp[0..int(rlen)])
     if iIdx < 0 {
@@ -11594,7 +11728,7 @@ fn resolveShebangVfsNode(
         outErr = ~u64(1); return -1
     }
     let iNode = core.vfs.nodesRo()[iIdx]
-    if !vfs.dacCheck(shEuid, shEgid, iNode.uid, iNode.gid, iNode.mode, 1) {
+    if !fdops.taskDacCheckCreds(core, pm, idx, shEuid, shEgid, iNode.uid, iNode.gid, iNode.mode, 1) {
         outErr = ~u64(12); return -1
     }
     prependShebangArgs(argvBuf, argvLens, argc, &img[iStart..iEnd], &img[aStart..aEnd], scriptPath)
@@ -11641,6 +11775,16 @@ pub type ExecArgsScratch = value record {
     pub envpBuf: [1792]byte
     pub argvLens: [48]u16
     pub envpLens: [64]u16
+    pub capEff: u64
+    pub capPerm: u64
+    pub capInh: u64
+    pub fsuid: u32
+    pub fsgid: u32
+    pub capValid: byte
+    pub suppCount: byte
+    pub fsuidValid: byte
+    pub fsgidValid: byte
+    pub suppGroups: [16]u32
 }
 
 pub fn formatProcSelfFd(fd: u64, dst: mut &[byte]): int {
@@ -11860,7 +12004,7 @@ fn loadFromVfsNode(
     let vNode = core.vfs.nodesRo()[vIdx]
     if vNode.isDir { outErr = ~u64(12); return false }
     if vNode.isSymlink { outErr = ~u64(39); return false }
-    if !vfs.dacCheck(core.tcbPtrRo(idx)[0].euid, core.tcbPtrRo(idx)[0].egid, vNode.uid, vNode.gid, vNode.mode, 1) {
+    if !fdops.taskDacCheckCreds(core, pm, idx, core.tcbPtrRo(idx)[0].euid, core.tcbPtrRo(idx)[0].egid, vNode.uid, vNode.gid, vNode.mode, 1) {
         outErr = ~u64(12)
         return false
     }
@@ -11963,7 +12107,7 @@ pub fn prepareExecveVfsFd(
     let vNode = core.vfs.nodesRo()[vIdx]
     if vNode.isDir { return ~u64(12) }
     if vNode.isSymlink { return ~u64(39) }
-    if !vfs.dacCheck(core.tcbPtrRo(idx)[0].euid, core.tcbPtrRo(idx)[0].egid, vNode.uid, vNode.gid, vNode.mode, 1) {
+    if !fdops.taskDacCheckCreds(core, pm, idx, core.tcbPtrRo(idx)[0].euid, core.tcbPtrRo(idx)[0].egid, vNode.uid, vNode.gid, vNode.mode, 1) {
         return ~u64(12)
     }
     var pBuf: [64]byte = [0; 64]

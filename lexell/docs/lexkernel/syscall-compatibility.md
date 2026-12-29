@@ -8,8 +8,8 @@
 ## Summary
 
 - **Linux x86-64 ABI calls in table:** `386` (syscall numbers `0–472`; snapshot of Linux `asm/unistd_64.h`).
-- **Supported:** `241` (62.4%) — a matching dispatch arm exists in `kernel/syscall.lxl`.
-- **Not supported:** `145` (37.6%) — no Linux ABI handler.
+- **Supported:** `250` (64.8%) — a matching dispatch arm exists in `kernel/syscall.lxl`.
+- **Not supported:** `136` (35.2%) — no Linux ABI handler.
 - **Lexell-native syscalls:** `28` (listed [below](#lexell-native-syscalls-not-linux-abi); these are not Linux ABI calls).
 - **Linux numbers shadowed by Lexell-native syscalls:** `0`.
 
@@ -21,7 +21,7 @@
 - **Number collisions:** None. Lexell-native syscalls occupy numbers `1450–1485`, completely disjoint from the Linux x86-64 ABI (`0–472`). All unsupported Linux numbers return `-ENOSYS`.
 - Linux 32-bit `ia32` emulation is not implemented; this map covers the x86-64 ABI (`asm/unistd_64.h`) only. There is no Linux `ebpf`/netlink/netfilter stack; `setsockopt` implements only the socket options used by supported network software.
 
-## Supported Linux ABI calls (241)
+## Supported Linux ABI calls (250)
 
 The dispatched Linux syscalls in number order. The full table below maps every Linux x86-64 ABI number, including unsupported calls and their behavior.
 
@@ -34,10 +34,11 @@ sendmsg, recvmsg, shutdown, bind, listen, getsockname, getpeername, socketpair, 
 getsockopt, clone, fork, vfork, execve, exit, wait4, kill, uname, shmdt, fcntl, flock, fsync,
 fdatasync, truncate, ftruncate, getcwd, chdir, fchdir, rename, mkdir, rmdir, creat, link, unlink,
 symlink, readlink, chmod, fchmod, chown, fchown, lchown, umask, gettimeofday, getrlimit, getrusage,
-sysinfo, times, getuid, getgid, geteuid, getegid, setpgid, getppid, getpgrp, setsid, getgroups,
-getresuid, getresgid, getpgid, getsid, capget, capset, rt_sigpending, rt_sigtimedwait,
-rt_sigqueueinfo, rt_sigsuspend, sigaltstack, utime, statfs, fstatfs, getpriority, setpriority,
-sched_setparam, sched_getparam, sched_setscheduler, sched_getscheduler, sched_get_priority_max,
+sysinfo, times, getuid, getgid, setuid, setgid, geteuid, getegid, setpgid, getppid, getpgrp, setsid,
+setreuid, setregid, getgroups, setgroups, setresuid, getresuid, setresgid, getresgid, getpgid,
+setfsuid, setfsgid, getsid, capget, capset, rt_sigpending, rt_sigtimedwait, rt_sigqueueinfo,
+rt_sigsuspend, sigaltstack, utime, statfs, fstatfs, getpriority, setpriority, sched_setparam,
+sched_getparam, sched_setscheduler, sched_getscheduler, sched_get_priority_max,
 sched_get_priority_min, sched_rr_get_interval, mlock, munlock, mlockall, munlockall, prctl,
 arch_prctl, setrlimit, chroot, sync, settimeofday, reboot, sethostname, gettid, readahead, setxattr,
 lsetxattr, fsetxattr, getxattr, lgetxattr, fgetxattr, listxattr, llistxattr, flistxattr,
@@ -162,7 +163,7 @@ faccessat2, epoll_pwait2, fchmodat2, fchroot
 | 98 | `getrusage` | Supported | Handled by the Linux ABI dispatcher. |
 | 99 | `sysinfo` | Supported | Handled by the Linux ABI dispatcher. |
 
-### Syscalls 100–199 (59/100 supported)
+### Syscalls 100–199 (68/100 supported)
 
 | # | Linux syscall | LexKernel status | If called / LexKernel alternative |
 |---:|---|---|---|
@@ -171,25 +172,25 @@ faccessat2, epoll_pwait2, fchmodat2, fchroot
 | 102 | `getuid` | Supported | Handled by the Linux ABI dispatcher. |
 | 103 | `syslog` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=103`. |
 | 104 | `getgid` | Supported | Handled by the Linux ABI dispatcher. |
-| 105 | `setuid` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=105`. |
-| 106 | `setgid` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=106`. |
+| 105 | `setuid` | Supported | Handled by the Linux ABI dispatcher. |
+| 106 | `setgid` | Supported | Handled by the Linux ABI dispatcher. |
 | 107 | `geteuid` | Supported | Handled by the Linux ABI dispatcher. |
 | 108 | `getegid` | Supported | Handled by the Linux ABI dispatcher. |
 | 109 | `setpgid` | Supported | Handled by the Linux ABI dispatcher. |
 | 110 | `getppid` | Supported | Handled by the Linux ABI dispatcher. |
 | 111 | `getpgrp` | Supported | Handled by the Linux ABI dispatcher. |
 | 112 | `setsid` | Supported | Handled by the Linux ABI dispatcher. |
-| 113 | `setreuid` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=113`. |
-| 114 | `setregid` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=114`. |
+| 113 | `setreuid` | Supported | Handled by the Linux ABI dispatcher. |
+| 114 | `setregid` | Supported | Handled by the Linux ABI dispatcher. |
 | 115 | `getgroups` | Supported | Handled by the Linux ABI dispatcher. |
-| 116 | `setgroups` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=116`. |
-| 117 | `setresuid` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=117`. |
+| 116 | `setgroups` | Supported | Handled by the Linux ABI dispatcher. |
+| 117 | `setresuid` | Supported | Handled by the Linux ABI dispatcher. |
 | 118 | `getresuid` | Supported | Handled by the Linux ABI dispatcher. |
-| 119 | `setresgid` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=119`. |
+| 119 | `setresgid` | Supported | Handled by the Linux ABI dispatcher. |
 | 120 | `getresgid` | Supported | Handled by the Linux ABI dispatcher. |
 | 121 | `getpgid` | Supported | Handled by the Linux ABI dispatcher. |
-| 122 | `setfsuid` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=122`. |
-| 123 | `setfsgid` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=123`. |
+| 122 | `setfsuid` | Supported | Handled by the Linux ABI dispatcher. |
+| 123 | `setfsgid` | Supported | Handled by the Linux ABI dispatcher. |
 | 124 | `getsid` | Supported | Handled by the Linux ABI dispatcher. |
 | 125 | `capget` | Supported | Handled by the Linux ABI dispatcher. |
 | 126 | `capset` | Supported | Handled by the Linux ABI dispatcher. |

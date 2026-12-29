@@ -2760,6 +2760,16 @@ static int read_symlink_target(uint32_t ino, char *out, size_t cap, size_t *out_
 
 static uint32_t g_req_uid = 0;
 static uint32_t g_req_gid = 0;
+static uint32_t g_req_supp_count = 0;
+static uint32_t g_req_supp_gids[16];
+
+static int ext4_has_gid(uint32_t gid) {
+    if (gid == g_req_gid) return 1;
+    for (uint32_t i = 0; i < g_req_supp_count; i++) {
+        if (g_req_supp_gids[i] == gid) return 1;
+    }
+    return 0;
+}
 
 static inline uint32_t inode_get_uid(const uint8_t *inop) {
     return (uint32_t)get16(inop, 0x02) | ((uint32_t)get16(inop, 0x78) << 16);
@@ -2790,7 +2800,7 @@ static int ext4_dac_check(uint32_t caller_uid, uint32_t caller_gid, const uint8_
     }
     uint32_t i_uid = inode_get_uid(inop);
     uint32_t i_gid = inode_get_gid(inop);
-    uint32_t shift = (caller_uid == i_uid) ? 6U : ((caller_gid == i_gid) ? 3U : 0U);
+    uint32_t shift = (caller_uid == i_uid) ? 6U : ((caller_gid == i_gid || ext4_has_gid(i_gid)) ? 3U : 0U);
     uint32_t perms = ((uint32_t)mode >> shift) & 7U;
     return (perms & want_rwx) == want_rwx;
 }
@@ -4413,6 +4423,36 @@ static void handle_request_inner(
         memcpy(p2, hdr->path2, l2); p2[l2] = '\0';
     }
 
+    if (hdr->op == OP_FLOCK || hdr->op == OP_FCNTL_LK || hdr->op == OP_CLOSE_INODE ||
+        hdr->op == OP_FS_PROC_EXIT || hdr->op == OP_FS_CANCEL_WAIT ||
+        hdr->op == OP_READ || hdr->op == OP_WRITE || hdr->op == OP_SHUTDOWN ||
+        hdr->op == OP_BUILD_DIR_PATH || hdr->op == OP_GET_CACHE_PAGES || hdr->op == OP_SHRINK_CACHE ||
+        hdr->op == OP_SYNC || hdr->op == OP_IOCTL || hdr->op == OP_POLL) {
+        g_req_supp_count = 0;
+    } else {
+        uint64_t sc = (uint64_t)hdr->resp_status;
+        if (sc > 16ULL) sc = 0ULL;
+        g_req_supp_count = (uint32_t)sc;
+        if (sc > 0ULL) {
+            g_req_supp_gids[0]  = hdr->resp_ino & 0xffffU;
+            g_req_supp_gids[1]  = (hdr->resp_ino >> 16) & 0xffffU;
+            g_req_supp_gids[2]  = hdr->resp_mode & 0xffffU;
+            g_req_supp_gids[3]  = (hdr->resp_mode >> 16) & 0xffffU;
+            g_req_supp_gids[4]  = (uint32_t)(hdr->resp_size & 0xffffULL);
+            g_req_supp_gids[5]  = (uint32_t)((hdr->resp_size >> 16) & 0xffffULL);
+            g_req_supp_gids[6]  = (uint32_t)((hdr->resp_size >> 32) & 0xffffULL);
+            g_req_supp_gids[7]  = (uint32_t)((hdr->resp_size >> 48) & 0xffffULL);
+            g_req_supp_gids[8]  = hdr->resp_nlink & 0xffffU;
+            g_req_supp_gids[9]  = (hdr->resp_nlink >> 16) & 0xffffU;
+            g_req_supp_gids[10] = hdr->resp_data_len & 0xffffU;
+            g_req_supp_gids[11] = (hdr->resp_data_len >> 16) & 0xffffU;
+            g_req_supp_gids[12] = (uint32_t)(hdr->resp_next_cursor & 0xffffULL);
+            g_req_supp_gids[13] = (uint32_t)((hdr->resp_next_cursor >> 16) & 0xffffULL);
+            g_req_supp_gids[14] = (uint32_t)((hdr->resp_next_cursor >> 32) & 0xffffULL);
+            g_req_supp_gids[15] = (uint32_t)((hdr->resp_next_cursor >> 48) & 0xffffULL);
+        }
+    }
+
     hdr->resp_status = 0;
     hdr->resp_data_len = 0;
     hdr->resp_ino = 0;
@@ -5200,7 +5240,7 @@ static void handle_request_inner(
         if (g_req_uid != 0U) {
             if (g_req_uid != cur_uid) { hdr->resp_status = -EPERM; return; }
             if (new_uid != 0xffffffffU && new_uid != cur_uid) { hdr->resp_status = -EPERM; return; }
-            if (new_gid != 0xffffffffU && new_gid != cur_gid && new_gid != g_req_gid) { hdr->resp_status = -EPERM; return; }
+            if (new_gid != 0xffffffffU && new_gid != cur_gid && !ext4_has_gid(new_gid)) { hdr->resp_status = -EPERM; return; }
         }
         uint8_t *ip = blk_get_meta_rw(ib);
         if (!ip) { hdr->resp_status = -EIO; return; }
