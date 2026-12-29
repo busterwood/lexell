@@ -5,10 +5,10 @@ import "./js_val"
 import "./js_cage"
 
 const MAX_JSON_DEPTH: int = 512
-const KEY_CACHE_SIZE: int = 1024
-const KEY_CACHE_MASK: int = 1023
-const TRANS_CACHE_SIZE: int = 512
-const TRANS_CACHE_MASK: int = 511
+const KEY_CACHE_SIZE: int = 256
+const KEY_CACHE_MASK: int = 255
+const TRANS_CACHE_SIZE: int = 128
+const TRANS_CACHE_MASK: int = 127
 
 type JsonParser = record {
     pos: int
@@ -16,8 +16,7 @@ type JsonParser = record {
     depth: int
     err: str
     keyCache: []u32      // symId + 1 (0 = empty)
-    transKeys: []u64     // (sid << 32) | symId (0 = empty)
-    transVals: []u64     // (slot << 32) | nextSid
+    trans: []u64         // interleaved [2*i]=(sid<<32)|symId, [2*i+1]=(slot<<32)|nextSid
 }
 
 fn (p: mut &JsonParser) skipWs(sb: &[byte]) {
@@ -122,16 +121,14 @@ fn (p: mut &JsonParser) parseKeySym(h: mut &js_cage.Heap, src: &str, sb: &[byte]
             p.keyCache[slot] = sid + u32(1)
             return sid
         }
-        if (b -% byte(0x5D)) >= byte(0x23) {
-            if b == byte('\\') {
-                let s = p.parseEscapedStrTail(sb, start, scan)
-                if len(p.err) > 0 { return u32(0) }
-                return h.internSym(&s)
-            }
-            if b < byte(0x20) {
-                p.err = "SyntaxError: JSON.parse: unescaped control character in string"
-                return u32(0)
-            }
+        if b == byte('\\') {
+            let s = p.parseEscapedStrTail(sb, start, scan)
+            if len(p.err) > 0 { return u32(0) }
+            return h.internSym(&s)
+        }
+        if b < byte(0x20) {
+            p.err = "SyntaxError: JSON.parse: unescaped control character in string"
+            return u32(0)
         }
         hash = (hash ^ u32(b)) *% u32(16777619)
         scan += 1
@@ -154,15 +151,16 @@ fn (p: mut &JsonParser) parseStrVal(h: mut &js_cage.Heap, src: &str, sb: &[byte]
             let slen = scan - start
             if slen <= 6 && !hasNonAscii {
                 var v: u64 = js_val.TAG_ISTR_BASE | (u64(slen) << 48)
-                for i in 0..slen {
-                    v |= u64(sb[start + i]) << (i * 8)
+                var sh = 0
+                if start + slen <= n {
+                    for i in 0..slen { v |= u64(sb[start + i]) << sh; sh += 8 }
                 }
                 return v
             }
             if hasNonAscii { return h.newUtf8Str(&src[start..scan]) }
-            return h.newStr(&src[start..scan])
+            return h.newAsciiStrFromBytes(sb, start, slen)
         }
-        if (b -% byte(0x5D)) >= byte(0x23) {
+        if b == byte('\\') || (b -% byte(0x20)) >= byte(0x60) {
             if b == byte('\\') {
                 let s = p.parseEscapedStrTail(sb, start, scan)
                 if len(p.err) > 0 { return js_val.JS_UNDEF }
@@ -177,7 +175,7 @@ fn (p: mut &JsonParser) parseStrVal(h: mut &js_cage.Heap, src: &str, sb: &[byte]
                 p.err = "SyntaxError: JSON.parse: unescaped control character in string"
                 return js_val.JS_UNDEF
             }
-            if b >= byte(0x80) { hasNonAscii = true }
+            hasNonAscii = true
         }
         scan += 1
     }
@@ -239,9 +237,9 @@ fn (p: mut &JsonParser) setObjPropFast(h: mut &js_cage.Heap, objOff: u32, sym: j
     let sid = h.cellShape(objOff)
     if sid != js_cage.SCHEMA_DICT {
         let tk = (u64(sid) << 32) | u64(sym)
-        let idx = int((tk ^ (tk >> 17) ^ (tk >> 33)) & u64(TRANS_CACHE_MASK))
-        if p.transKeys[idx] == tk {
-            let tv = p.transVals[idx]
+        let idx = int((tk ^ (tk >> 17) ^ (tk >> 33)) & u64(TRANS_CACHE_MASK)) << 1
+        if p.trans[idx] == tk {
+            let tv = p.trans[idx + 1]
             let nextSid = u32(tv & u64(0xFFFFFFFF))
             let sl = int(tv >> 32)
             h.setCellShape(objOff, nextSid)
@@ -251,8 +249,8 @@ fn (p: mut &JsonParser) setObjPropFast(h: mut &js_cage.Heap, objOff: u32, sym: j
         let nextSid = h.findTransition(sid, sym)
         if nextSid != u32(0) {
             let sl = int(h.schemas[int(sid)].propCount)
-            p.transKeys[idx] = tk
-            p.transVals[idx] = (u64(sl) << 32) | u64(nextSid)
+            p.trans[idx] = tk
+            p.trans[idx + 1] = (u64(sl) << 32) | u64(nextSid)
             h.setCellShape(objOff, nextSid)
             h.writeObjSlot(objOff, sl, v)
             return
@@ -427,16 +425,13 @@ fn (p: mut &JsonParser) parseValue(h: mut &js_cage.Heap, src: &str, sb: &[byte])
 
 pub fn parseJson(h: mut &js_cage.Heap, src: &str): Result[js_val.JsVal, str] {
     let kc: []u32 = array(KEY_CACHE_SIZE, u32(0))
-    let tk: []u64 = array(TRANS_CACHE_SIZE, u64(0))
-    let tv: []u64 = array(TRANS_CACHE_SIZE, u64(0))
+    let tr: []u64 = array(TRANS_CACHE_SIZE * 2, u64(0))
     let sb = strBytes(src)
-    var p = JsonParser{pos: 0, n: len(sb), depth: 0, err: "", keyCache: kc, transKeys: tk, transVals: tv}
+    var p = JsonParser{pos: 0, n: len(sb), depth: 0, err: "", keyCache: kc, trans: tr}
     let v = p.parseValue(h, src, sb)
     if len(p.err) > 0 { return Err(p.err.clone()) }
     if p.pos < p.n && sb[p.pos] <= byte(32) { p.skipWs(sb) }
-    if p.pos < p.n {
-        return Err("SyntaxError: JSON.parse: unexpected trailing data")
-    }
+    if p.pos < p.n { return Err("SyntaxError: JSON.parse: unexpected trailing data") }
     return Ok(v)
 }
 
@@ -551,72 +546,57 @@ pub fn (jw: mut &JsonOut) putInt(iv: int) {
     jw.pos = p + k
 }
 
-// Single-pass zero-call JSON string escaper using `strBytes` slice indexing directly into `jw.buf`!
-pub fn (jw: mut &JsonOut) putEscapedStr(s: &str) {
-    let sb = strBytes(s)
+// Single-pass zero-call JSON string escaper directly into `jw.buf`.
+pub fn (jw: mut &JsonOut) putEscapedBytes(sb: &[byte]) {
     let n = len(sb)
     if jw.pos + n * 6 + 2 > len(jw.buf) { jw.ensure(n * 6 + 2) }
     var p = jw.pos
-    jw.buf[p] = byte('"')
-    p += 1
-    var i = 0
-    while i < n {
+    jw.buf[p] = byte('"'); p += 1
+    for i in 0..n {
         let b = sb[i]
         if b >= byte(0x20) && b != byte('"') && b != byte('\\') {
-            jw.buf[p] = b
-            p += 1
-        } else if b == byte('"') {
-            jw.buf[p] = byte('\\'); jw.buf[p + 1] = byte('"'); p += 2
-        } else if b == byte('\\') {
-            jw.buf[p] = byte('\\'); jw.buf[p + 1] = byte('\\'); p += 2
-        } else if b == byte(8) {
-            jw.buf[p] = byte('\\'); jw.buf[p + 1] = byte('b'); p += 2
-        } else if b == byte(12) {
-            jw.buf[p] = byte('\\'); jw.buf[p + 1] = byte('f'); p += 2
-        } else if b == byte(10) {
-            jw.buf[p] = byte('\\'); jw.buf[p + 1] = byte('n'); p += 2
-        } else if b == byte(13) {
-            jw.buf[p] = byte('\\'); jw.buf[p + 1] = byte('r'); p += 2
-        } else if b == byte(9) {
-            jw.buf[p] = byte('\\'); jw.buf[p + 1] = byte('t'); p += 2
-        } else {
+            jw.buf[p] = b; p += 1
+        } else if b == byte('"') { jw.buf[p] = byte('\\'); jw.buf[p + 1] = byte('"'); p += 2 }
+        else if b == byte('\\') { jw.buf[p] = byte('\\'); jw.buf[p + 1] = byte('\\'); p += 2 }
+        else if b == byte(8) { jw.buf[p] = byte('\\'); jw.buf[p + 1] = byte('b'); p += 2 }
+        else if b == byte(12) { jw.buf[p] = byte('\\'); jw.buf[p + 1] = byte('f'); p += 2 }
+        else if b == byte(10) { jw.buf[p] = byte('\\'); jw.buf[p + 1] = byte('n'); p += 2 }
+        else if b == byte(13) { jw.buf[p] = byte('\\'); jw.buf[p + 1] = byte('r'); p += 2 }
+        else if b == byte(9) { jw.buf[p] = byte('\\'); jw.buf[p + 1] = byte('t'); p += 2 }
+        else {
             let hex = strBytes("0123456789abcdef")
             let c = int(b)
-            jw.buf[p] = byte('\\'); jw.buf[p + 1] = byte('u')
-            jw.buf[p + 2] = byte('0'); jw.buf[p + 3] = byte('0')
-            jw.buf[p + 4] = hex[(c >> 4) & 15]
-            jw.buf[p + 5] = hex[c & 15]
-            p += 6
+            jw.buf[p] = byte('\\'); jw.buf[p + 1] = byte('u'); jw.buf[p + 2] = byte('0'); jw.buf[p + 3] = byte('0')
+            jw.buf[p + 4] = hex[(c >> 4) & 15]; jw.buf[p + 5] = hex[c & 15]; p += 6
         }
-        i += 1
     }
     jw.buf[p] = byte('"')
     jw.pos = p + 1
 }
 
-// Fast key + colon writer: emits `"key":` (or `,"key":` if `needComma`) using zero-call `strBytes`!
+pub fn (jw: mut &JsonOut) putEscapedStr(s: &str) {
+    jw.putEscapedBytes(strBytes(s))
+}
+
+// Fast key + colon writer: emits `"key":` (or `,"key":` if `needComma`) using zero-call `strBytes`.
 pub fn (jw: mut &JsonOut) putKeyColon(s: &str, needComma: bool) {
     let sb = strBytes(s)
     let n = len(sb)
     if jw.pos + n * 6 + 4 > len(jw.buf) { jw.ensure(n * 6 + 4) }
     var p = jw.pos
     if needComma { jw.buf[p] = byte(','); p += 1 }
-    jw.buf[p] = byte('"')
-    p += 1
+    jw.buf[p] = byte('"'); p += 1
     for i in 0..n {
         let b = sb[i]
         if b >= byte(0x20) && b != byte('"') && b != byte('\\') {
-            jw.buf[p] = b
-            p += 1
+            jw.buf[p] = b; p += 1
         } else {
             if needComma { jw.buf[jw.pos] = byte(','); jw.pos += 1 }
-            jw.putEscapedStr(s)
-            jw.putByte(byte(':'))
+            jw.putEscapedStr(s); jw.putByte(byte(':'))
             return
         }
     }
-    jw.buf[p] = byte('"')
-    jw.buf[p + 1] = byte(':')
+    jw.buf[p] = byte('"'); jw.buf[p + 1] = byte(':')
     jw.pos = p + 2
 }
 
