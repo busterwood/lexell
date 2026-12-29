@@ -423,11 +423,12 @@ public class App {
         httpsServer.start();
 
         Runtime rt = Runtime.getRuntime();
-        System.out.printf(
-                "[openjdk21_srv] listening http=%s:%d https=%s:%d java=%s cpus=%d max_mem=%d cgroup_mem_max=%d%n",
+        // One write: the client prints to the same console, and printf writes piece by piece.
+        System.out.println(String.format(
+                "[openjdk21_srv] listening http=%s:%d https=%s:%d java=%s cpus=%d max_mem=%d cgroup_mem_max=%d",
                 HTTP_HOST, HTTP_PORT, HTTP_HOST, HTTPS_PORT,
                 System.getProperty("java.version"),
-                rt.availableProcessors(), rt.maxMemory(), readCgroupMemMax()
+                rt.availableProcessors(), rt.maxMemory(), readCgroupMemMax())
         );
 
         shutdownLatch.await();
