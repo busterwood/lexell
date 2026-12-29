@@ -3041,7 +3041,8 @@ static void init_new_inode(uint8_t *inop, uint16_t mode, uint16_t nlink, uint32_
 }
 
 /* File operations */
-static int op_truncate_ino(uint32_t ino, uint64_t new_size) {
+static int op_truncate_ino_ex(uint32_t ino, uint64_t new_size, int grow_only, int *changed_out) {
+    if (changed_out) *changed_out = 0;
     uint64_t iblk = 0; size_t ioff = 0;
     int rc = locate_inode(ino, &iblk, &ioff);
     if (rc != 0) return rc;
@@ -3050,11 +3051,15 @@ static int op_truncate_ino(uint32_t ino, uint64_t new_size) {
     uint8_t *inop = ip + ioff;
     if ((get16(inop, 0) & EXT2_S_IFMT) == EXT2_S_IFDIR) return -EISDIR;
     uint64_t old_size = inode_get_size(inop);
+    if (grow_only && new_size <= old_size) {
+        return 0;
+    }
     if (new_size == 0) {
         free_all_inode_blocks(ino, inop);
         if (inode_get_xattr_blk(inop) != 0) inode_add_i_blocks(inop, 1);
         inode_set_size(inop, 0);
         inode_update_csum(ino, inop);
+        if (changed_out) *changed_out = 1;
         return 0;
     }
     if (new_size < old_size) {
@@ -3142,7 +3147,12 @@ static int op_truncate_ino(uint32_t ino, uint64_t new_size) {
     }
     inode_set_size(inop, new_size);
     inode_update_csum(ino, inop);
+    if (changed_out) *changed_out = 1;
     return 0;
+}
+
+static int op_truncate_ino(uint32_t ino, uint64_t new_size) {
+    return op_truncate_ino_ex(ino, new_size, 0, NULL);
 }
 
 static void cache_prefetch_range(const uint8_t *inop, uint64_t off, uint64_t len, uint32_t max_misses) {
@@ -4338,9 +4348,11 @@ static void handle_request_inner(
             rc = ext4_dac_check_ino(g_req_uid, g_req_gid, ino, 2U);
             if (rc != 0) { hdr->resp_status = rc; return; }
         }
-        int rc = op_truncate_ino(ino, hdr->length);
+        int changed = 0;
+        int grow_only = (hdr->flags & 1U) != 0;
+        int rc = op_truncate_ino_ex(ino, hdr->length, grow_only, &changed);
         if (rc != 0) hdr->resp_status = rc;
-        else if (mark_tx_dirty() != 0) hdr->resp_status = -EIO;
+        else if (changed && mark_tx_dirty() != 0) hdr->resp_status = -EIO;
         break;
     }
     case OP_MKDIR: {
