@@ -352,6 +352,18 @@ Where encryption is not required, an attacker can still use clear HTTP against a
   failover still happens; recorded requests replayed to each node; forged `ok` to a lease
   renewal; failover times with sealing against without; gate 47 memory.
 
+As built, the first of these is `tests/test_lexplex_wire.py`, not part of gate 63: the three
+nodes of `scripts/lexplex-dev`, which require encryption as any new cluster does, on the
+tests' virtual switch, which keeps every frame from the first boot. A grant, a team secret
+set and read back, a service that reads it, its logs, an exec and an ffdc capture through
+the leader for a service on another node, a session token made and used, and a rejected
+request that a node reports to syslog. None of the secret, the token, the log lines or a
+private key is in any frame, and no API call is in clear. The test then makes the cluster
+clear on purpose (`allow-clear`, `control off` and `mesh off` for each node) and does the
+same again: it has to find the secret, the log lines and a deploy argument both from the
+client and between nodes, and the token from the client. Not covered: external syslog hosts,
+which are outside the mesh, and traffic while a node restarts.
+
 ## 11. To decide
 
 1. `require` also shuts out clear clients (`curl`, scripts, old `lexctl`), with `/health`
