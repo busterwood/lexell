@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Batch 1 upstream Linux kselftest runner for LexKernel.
+"""Upstream Linux kselftest runner (Batch 1 + Batch 2) for LexKernel.
 
-Compiles unmodified (and minimally-adapted harness) upstream Linux
-tools/testing/selftests C tests under tests/kselftest/ and executes them
-inside LexKernel via scripts/lexkernel-run (QEMU/KVM).
+Compiles unmodified upstream Linux tools/testing/selftests C tests under
+tests/kselftest/ and executes them inside LexKernel via scripts/lexkernel-run
+(QEMU/KVM).
 
 Usage:
   python3 tests/test_linux_kselftest.py [--only NAME]... [--strict] [--no-kvm]
@@ -132,6 +132,127 @@ CASES: tuple[KselftestCase, ...] = (
         gate=False,
         note="wait_bitset passes; requeue_pi & waitv skip (-ENOSYS); lock_pi fails",
     ),
+    # --- Batch 2: seccomp, signals, timers, rseq, x86, mm ---
+    KselftestCase(
+        name="signal_sas",
+        sources=("signal/sas.c",),
+        compiler="gcc",
+        cflags=(),
+        gate=True,
+        note="Initial sigaltstack SS_DISABLE passes; SS_AUTODISARM returns -EINVAL and skips cleanly",
+    ),
+    KselftestCase(
+        name="signal_mangle_uc_sigmask",
+        sources=("signal/mangle_uc_sigmask.c",),
+        compiler="gcc",
+        cflags=(),
+        gate=True,
+        note="7/7 uc_sigmask mangling, rt_sigreturn mask restore, SA_SIGINFO & signal non-queueing",
+    ),
+    KselftestCase(
+        name="timers_inconsistency_check",
+        sources=("timers/inconsistency-check.c",),
+        compiler="gcc",
+        cflags=("-lrt",),
+        args=("-t", "1"),
+        gate=True,
+        note="11/12 clocks monotonic/consistent over 1s; CLOCK_HWSPECIFIC (10) skips cleanly",
+    ),
+    KselftestCase(
+        name="x86_sigaltstack",
+        sources=("x86/sigaltstack.c",),
+        compiler="gcc",
+        cflags=(),
+        gate=True,
+        note="SA_ONSTACK SIGALRM delivery on alternate signal stack",
+    ),
+    KselftestCase(
+        name="x86_nx_stack",
+        sources=("x86/nx_stack.c",),
+        compiler="gcc",
+        cflags=("-Wl,-z,noexecstack",),
+        gate=True,
+        note="All userspace stack pages enforce NX (SIGSEGV on INT3-filled stack)",
+    ),
+    KselftestCase(
+        name="mm_on_fault_limit",
+        sources=("mm/on-fault-limit.c",),
+        compiler="gcc",
+        cflags=(),
+        gate=True,
+        note="Cleanly reports KSFT_SKIP when running as root (uid=0)",
+    ),
+    KselftestCase(
+        name="seccomp_bpf",
+        sources=("seccomp/seccomp_bpf.c",),
+        compiler="gcc",
+        cflags=("-Wl,-no-as-needed", "-lpthread", "-lcap", "-lgcc_s"),
+        args=(
+            "-T", "get_metadata",
+            "-T", "user_notification_filter_empty",
+            "-T", "user_ioctl_notification_filter_empty",
+            "-T", "user_notification_filter_empty_threaded",
+            "-T", "user_notification_addfd",
+            "-T", "user_notification_addfd_opath",
+            "-T", "user_notification_addfd_rlimit",
+            "-T", "user_notification_addfd_send_interrupted",
+            "-T", "user_notification_sync",
+            "-T", "user_notification_fifo",
+            "-T", "user_notification_restart_requires_listener",
+            "-T", "user_notification_wait_killable_pre_notification",
+            "-T", "user_notification_wait_killable",
+            "-T", "user_notification_wait_killable_fatal",
+            "-T", "user_notification_wait_killable_after_reply",
+            "-F", "TRACE_poke",
+            "-F", "TRACE_syscall",
+            "-F", "O_SUSPEND_SECCOMP",
+            "-F", "notification_restart",
+            "-F", "UPROBE",
+        ),
+        timeout=60.0,
+        gate=False,
+        note="39 pass, 1 skip (kcmp -ENOSYS), 27 fail (strict SIGSYS vs SIGKILL, 4096-insn limit, KILL_thread, TRAP siginfo, precedence, TSYNC, ptrace/user_notif); excludes hanging ptrace/user_notif/uprobe subsets",
+    ),
+    KselftestCase(
+        name="timers_posix_timers",
+        sources=("timers/posix_timers.c",),
+        compiler="gcc",
+        cflags=("-lpthread", "-lrt"),
+        gate=False,
+        note="Bails out in check_timer_create_exact(): prctl(PR_GET_TIMERSLACK) / timer_create unsupported",
+    ),
+    KselftestCase(
+        name="rseq_basic_test",
+        sources=("rseq/basic_test.c", "rseq/rseq.c"),
+        compiler="gcc",
+        cflags=("-Irseq", "-Iinclude/tools", "-lpthread", "-ldl"),
+        gate=False,
+        note="Fails rseq_register_current_thread(): SYS_RSEQ (334) returns -ENOSYS",
+    ),
+    KselftestCase(
+        name="x86_syscall_nt",
+        sources=("x86/syscall_nt.c",),
+        compiler="gcc",
+        cflags=(),
+        gate=False,
+        note="NT, AC, NT|AC pass; crashes with SIGSEGV (sig=11) instead of SIGTRAP on #DB (vec=1) when TF is set",
+    ),
+    KselftestCase(
+        name="mm_mremap_dontunmap",
+        sources=("mm/mremap_dontunmap.c", "mm/vm_util.c"),
+        compiler="gcc",
+        cflags=("-Imm",),
+        gate=False,
+        note="Bails out in mremap_dontunmap_simple: source mapping retains old data instead of zero-filled PTEs",
+    ),
+    KselftestCase(
+        name="mm_va_high_addr_switch",
+        sources=("mm/va_high_addr_switch.c", "mm/vm_util.c"),
+        compiler="gcc",
+        cflags=("-Imm",),
+        gate=False,
+        note="13 pass, 3 fail: mmap(..., MAP_FIXED) at >=128 TiB (ADDR_MARK_128TB / HIGH_ADDR_128TB) fails",
+    ),
 )
 
 
@@ -156,6 +277,7 @@ def compile_case(case: KselftestCase, out_dir: Path) -> Path:
 
     out_bin = out_dir / case.name
     cmd: list[str] = [compiler, "-O2", "-I", str(KSELFTEST_DIR)]
+    libs: list[str] = []
     i = 0
     while i < len(case.cflags):
         flag = case.cflags[i]
@@ -168,11 +290,16 @@ def compile_case(case: KselftestCase, out_dir: Path) -> Path:
             cmd.append(f"-I{KSELFTEST_DIR / inc}")
             i += 1
             continue
+        if flag.startswith("-l"):
+            libs.append(flag)
+            i += 1
+            continue
         cmd.append(flag)
         i += 1
 
     for src in case.sources:
         cmd.append(str(KSELFTEST_DIR / src))
+    cmd.extend(libs)
     cmd.extend(["-o", str(out_bin)])
 
     res = subprocess.run(
@@ -232,7 +359,22 @@ def parse_output(case: KselftestCase, rc: int, elapsed: float, output: str) -> R
         summary.passed = 1
     elif case.name == "mm_mremap_test" and rc == KSFT_SKIP:
         summary.skipped = 1
-    elif summary.bailout and summary.failed == 0:
+    elif case.name == "x86_sigaltstack":
+        summary.passed = sum(1 for l in output.splitlines() if l.startswith("[OK]"))
+        summary.failed = sum(1 for l in output.splitlines() if l.startswith("[FAIL]"))
+    elif case.name == "x86_nx_stack":
+        summary.passed = sum(1 for l in output.splitlines() if re.match(r"^PASS\b", l))
+    elif case.name == "x86_syscall_nt":
+        summary.passed = sum(1 for l in output.splitlines() if l.startswith("[OK]"))
+        summary.failed = sum(1 for l in output.splitlines() if l.startswith("[FAIL]"))
+    elif case.name == "mm_va_high_addr_switch":
+        summary.passed = sum(1 for l in output.splitlines() if l.endswith(" - OK"))
+        for l in output.splitlines():
+            if l.endswith(" - FAILED"):
+                summary.failed += 1
+                summary.failures.append(l.strip())
+
+    if summary.bailout and summary.failed == 0:
         summary.failed = 1
     elif rc not in (KSFT_PASS, KSFT_SKIP) and summary.failed == 0:
         summary.failed = 1
@@ -267,7 +409,7 @@ def run_case(case: KselftestCase, bin_path: Path, *, no_kvm: bool) -> RunSummary
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run Batch 1 upstream Linux kselftests on LexKernel.")
+    parser = argparse.ArgumentParser(description="Run upstream Linux kselftests (Batch 1 + 2) on LexKernel.")
     parser.add_argument("--only", action="append", default=[], help="Run only named test(s)")
     parser.add_argument("--strict", action="store_true",
                         help="Fail if any diagnostic/bug-finding upstream test fails")
@@ -291,14 +433,14 @@ def main(argv: list[str] | None = None) -> int:
     summaries: list[RunSummary] = []
     with tempfile.TemporaryDirectory(prefix="lexell-kselftest-") as td:
         build_dir = Path(td)
-        print(f"[kselftest Batch 1] Compiling {len(selected)} upstream Linux kselftests...")
+        print(f"[kselftest] Compiling {len(selected)} upstream Linux kselftests...")
         compiled: list[tuple[KselftestCase, Path]] = []
         for case in selected:
             bin_path = compile_case(case, build_dir)
             compiled.append((case, bin_path))
             print(f"  COMPILED {case.name} ({case.compiler})")
 
-        print(f"\n[kselftest Batch 1] Executing under lexkernel-run...")
+        print(f"\n[kselftest] Executing under lexkernel-run...")
         for case, bin_path in compiled:
             s = run_case(case, bin_path, no_kvm=args.no_kvm)
             summaries.append(s)
