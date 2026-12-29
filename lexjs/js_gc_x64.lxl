@@ -41,9 +41,10 @@ const FUTEX_WAKE_PRIV: int = 129
 const WORKER_CTRL_BYTES: int = 4096
 pub const WORKER_SPEC_CAP: int = 65536
 const WORKER_SPEC_BYTES: int = WORKER_SPEC_CAP * 4
-pub const WCMD_MARK: int      = 1
-pub const WCMD_SWEEP_STR: int = 2
-pub const WCMD_EXIT: int      = 3
+pub const WCMD_MARK: int        = 1
+pub const WCMD_SWEEP_STR: int   = 2
+pub const WCMD_EXIT: int        = 3
+pub const WCMD_SWEEP_IMMIX: int = 4
 pub const WSTAT_RUNNING: int = 1
 pub const WSTAT_DONE: int    = 2
 pub const WSTAT_EXITED: int  = 3
@@ -621,6 +622,7 @@ pub fn buildGcX64(immixBase: u32, firstUserSchema: u32, schemaArray: u32, cardBa
     //   7 -> Native Left-Skewed Rope Chain Drain (flattenStr inner loop)
     //   8 -> Concurrent Worker Spin+Futex Wait (Dekker seq_cst)
     //   9 -> Concurrent Worker Atomic Command Publish + Futex Wake
+    //  10 -> Native Immix Block Sweep (hardware POPCNT + descending run coalesce + optional bitmap bzero)
     b.cmpImm(x64_v3.RCX, 2)
     let pToMajorSweep = b.jccRel32(x64_v3.CC_E)
     b.cmpImm(x64_v3.RCX, 3)
@@ -635,6 +637,8 @@ pub fn buildGcX64(immixBase: u32, firstUserSchema: u32, schemaArray: u32, cardBa
     let pToWaitWorker = b.jccRel32(x64_v3.CC_E)
     b.cmpImm(x64_v3.RCX, 9)
     let pToWakeWorker = b.jccRel32(x64_v3.CC_E)
+    b.cmpImm(x64_v3.RCX, 10)
+    let pToSweepImmix = b.jccRel32(x64_v3.CC_E)
     let pToImmixCards = b.jmpRel32()
 
     // =========================================================================
@@ -1158,6 +1162,7 @@ pub fn buildGcX64(immixBase: u32, firstUserSchema: u32, schemaArray: u32, cardBa
     b.push(x64_v3.R13)
     b.push(x64_v3.R14)
     b.push(x64_v3.R15)
+    b.subImm(x64_v3.RSP, 8) // [RSP+0] = stopQHead (precomputed budget limit)
 
     // R12=ctx, R14=cage, R13=greyBuf, RBP=qTail (LIFO SP), RBX=immixObjMark, R15=immixLineMark
     b.movRR(x64_v3.R12, x64_v3.RDI)
@@ -1171,6 +1176,24 @@ pub fn buildGcX64(immixBase: u32, firstUserSchema: u32, schemaArray: u32, cardBa
     // ctx[72] = qHead (initialized by caller, preserved across bails -> O(1) bail, ZERO compLoop!)
     b.movLoad64(x64_v3.R10, x64_v3.R12, 72)
     b.movStore64(x64_v3.R12, 0, x64_v3.R10) // ctx[0] = startQHead (eliminates per-cell ctx[56] RMW!)
+    // Precompute stopQHead = (maxCells == 0) ? 0x7FFFFFFF_FFFFFFFF : max(startQHead, startQHead + maxCells - done)
+    b.movLoad64(x64_v3.R11, x64_v3.R12, 96) // maxCells
+    b.testRR(x64_v3.R11, x64_v3.R11)
+    let pBudUnlim = b.jccRel32(x64_v3.CC_E)
+    b.movLoad64(x64_v3.RCX, x64_v3.R12, 56) // already done
+    b.cmpRR(x64_v3.RCX, x64_v3.R11)
+    let pBudAlreadyHit = b.jccRel32(x64_v3.CC_AE)
+    b.subRR(x64_v3.R11, x64_v3.RCX) // remaining budget
+    b.addRR(x64_v3.R11, x64_v3.R10) // stopQHead = startQHead + remaining
+    let pBudStore = b.jmpRel32()
+    b.patchRel32(pBudAlreadyHit, b.pos())
+    b.movRR(x64_v3.R11, x64_v3.R10) // stop immediately at startQHead
+    let pBudStore2 = b.jmpRel32()
+    b.patchRel32(pBudUnlim, b.pos())
+    b.movImm64(x64_v3.R11, 0x7FFFFFFFFFFFFFFF)
+    b.patchRel32(pBudStore, b.pos())
+    b.patchRel32(pBudStore2, b.pos())
+    b.movStore64(x64_v3.RSP, 0, x64_v3.R11)
     b.movLoad64(x64_v3.R10, x64_v3.R12, 16)
     b.subImm(x64_v3.R10, 1)
     b.movStore64(x64_v3.R12, 64, x64_v3.R10) // ctx[64] = qCap - 1
@@ -1182,17 +1205,8 @@ pub fn buildGcX64(immixBase: u32, firstUserSchema: u32, schemaArray: u32, cardBa
     b.movLoad64(x64_v3.RSI, x64_v3.R12, 72) // qHead
     b.cmpRR(x64_v3.RSI, x64_v3.RBP)         // qHead >= qTail?
     let pImxDone = b.jccRel32(x64_v3.CC_AE)
-    // Optional incremental budget check: ctx[96] = maxCells (0 = unlimited)
-    b.movLoad64(x64_v3.R10, x64_v3.R12, 96)
-    b.testRR(x64_v3.R10, x64_v3.R10)
-    let pImxNoBud = b.jccRel32(x64_v3.CC_E)
-    b.movLoad64(x64_v3.R11, x64_v3.R12, 56)
-    b.addRR(x64_v3.R11, x64_v3.RSI)
-    b.movLoad64(x64_v3.RCX, x64_v3.R12, 0)
-    b.subRR(x64_v3.R11, x64_v3.RCX)
-    b.cmpRR(x64_v3.R11, x64_v3.R10)
+    b.cmp64Mem(x64_v3.RSI, x64_v3.RSP, 0)   // qHead >= stopQHead?
     let pImxBudHit = b.jccRel32(x64_v3.CC_AE)
-    b.patchRel32(pImxNoBud, b.pos())
 
     // FIFO pop: cellOff = greyBuf[qHead++]; prefetch lookahead [qHead + 32] to hide DRAM latency on seeds & tree nodes!
     b.movLoad32Sib(x64_v3.RAX, x64_v3.R13, x64_v3.RSI, 4, 0)
@@ -1583,6 +1597,7 @@ pub fn buildGcX64(immixBase: u32, firstUserSchema: u32, schemaArray: u32, cardBa
     b.patchRel32(pImxExit0, b.pos())
     b.movStore64(x64_v3.R12, 8, x64_v3.RBP)
     b.movStore64(x64_v3.R12, 48, x64_v3.RAX)
+    b.addImm(x64_v3.RSP, 8)
     b.pop(x64_v3.R15)
     b.pop(x64_v3.R14)
     b.pop(x64_v3.R13)
@@ -2082,9 +2097,11 @@ pub fn buildGcX64(immixBase: u32, firstUserSchema: u32, schemaArray: u32, cardBa
 
     b.patchRel32(pCwGotCmd, b.pos())
     b.movStore32(x64_v3.RSP, 0, x64_v3.RAX) // lastCmdSeq = cmdSeq
-    b.and32Imm(x64_v3.RAX, 3)
+    b.and32Imm(x64_v3.RAX, 7)
     b.cmp32Imm(x64_v3.RAX, WCMD_EXIT)
     let pCwExit = b.jccRel32(x64_v3.CC_E)
+    b.cmp32Imm(x64_v3.RAX, WCMD_SWEEP_IMMIX)
+    let pCwSweepImmix = b.jccRel32(x64_v3.CC_E)
     b.cmp32Imm(x64_v3.RAX, WCMD_SWEEP_STR)
     let pCwSweepStr = b.jccRel32(x64_v3.CC_E)
     b.cmp32Imm(x64_v3.RAX, WCMD_MARK)
@@ -2423,6 +2440,21 @@ pub fn buildGcX64(immixBase: u32, firstUserSchema: u32, schemaArray: u32, cardBa
     b.patchRel32(pCwSwNoWake, b.pos())
     b.patchRel32(b.jmpRel32(), cwWaitLoop)
 
+    // Concurrent Immix Block Sweep + Major Bitmap Bzero on WCMD_SWEEP_IMMIX: invokes offSweepImmix with isctx at workerCtrl+640!
+    b.patchRel32(pCwSweepImmix, b.pos())
+    b.leaMem(x64_v3.RDI, x64_v3.R12, 640)
+    let pCallSwImmix = b.callRel32()
+    b.movImm32(x64_v3.RCX, WSTOP_EMPTY)
+    b.movStore32(x64_v3.R12, 68, x64_v3.RCX)
+    b.movImm32(x64_v3.RAX, WSTAT_DONE)
+    emitXchgMem32(mut &b, x64_v3.R12, 64, x64_v3.RAX)
+    b.cmpMem32Imm(x64_v3.R12, 8, 0)
+    let pCwImNoWake = b.jccRel32(x64_v3.CC_E)
+    b.leaMem(x64_v3.RDI, x64_v3.R12, 64)
+    emitFutexCall(mut &b, FUTEX_WAKE_PRIV, 1)
+    b.patchRel32(pCwImNoWake, b.pos())
+    b.patchRel32(b.jmpRel32(), cwWaitLoop)
+
     // Clean thread exit on WCMD_EXIT
     b.patchRel32(pCwExit, b.pos())
     b.movImm32(x64_v3.RAX, WSTAT_EXITED)
@@ -2441,6 +2473,109 @@ pub fn buildGcX64(immixBase: u32, firstUserSchema: u32, schemaArray: u32, cardBa
     b.pop(x64_v3.RBX)
     b.xor32RR(x64_v3.RAX, x64_v3.RAX)
     b.ret()
+
+    // =========================================================================
+    // Mode 10: Native x86-64 Immix Block Sweep + Optional Major Bitmap Bzero (RCX == 10, also WCMD_SWEEP_IMMIX)
+    //   isctx[0]   = startBlk (ro)          isctx[8]   = endBlk (ro)
+    //   isctx[16]  = lineMarkAddr (ro)      isctx[24]  = outMetaAddr (u16[endBlk]: (state<<8)|liveLines)
+    //   isctx[32]  = outFreeRunsAddr (u32)  isctx[40]  = outRecycleAddr (u32)
+    //   isctx[48]  = zeroObjAddr (ro)       isctx[56]  = zeroObjQwords (ro)
+    //   isctx[64]  = zeroLineAddr (ro)      isctx[72]  = zeroLineQwords (ro)
+    //   isctx[80]  = trimTrailing (0/1, ro)
+    //   Outputs: [88]=freeRunCnt [96]=recycleCnt [104]=freeBlkCnt [112]=liveBlkCnt [120]=liveLinesTot [128]=newHighBlk
+    // =========================================================================
+    while (b.pos() & 15) != 0 { b.u8(0x90) }
+    let offSweepImmix = b.pos()
+    b.patchRel32(pToSweepImmix, offSweepImmix)
+    b.patchRel32(pCallSwImmix, offSweepImmix)
+    b.push(x64_v3.RBX); b.push(x64_v3.RBP); b.push(x64_v3.R12)
+    b.push(x64_v3.R13); b.push(x64_v3.R14); b.push(x64_v3.R15)
+    b.subImm(x64_v3.RSP, 24) // [0]=freeBlkCnt, [8]=liveBlkCnt, [16]=liveLinesTot
+    b.movRR(x64_v3.R12, x64_v3.RDI)
+    b.xor32RR(x64_v3.RAX, x64_v3.RAX)
+    b.movStore64(x64_v3.RSP, 0, x64_v3.RAX); b.movStore64(x64_v3.RSP, 8, x64_v3.RAX); b.movStore64(x64_v3.RSP, 16, x64_v3.RAX)
+    b.movLoad64(x64_v3.R8, x64_v3.R12, 0); b.movLoad64(x64_v3.RCX, x64_v3.R12, 8)
+    b.movLoad64(x64_v3.R9, x64_v3.R12, 16); b.movLoad64(x64_v3.R10, x64_v3.R12, 24)
+    b.movLoad64(x64_v3.R11, x64_v3.R12, 32); b.movLoad64(x64_v3.R13, x64_v3.R12, 40)
+    b.xor32RR(x64_v3.R14, x64_v3.R14); b.xor32RR(x64_v3.R15, x64_v3.R15)
+    b.xor32RR(x64_v3.RBX, x64_v3.RBX); b.xor32RR(x64_v3.RBP, x64_v3.RBP)
+
+    let swImLoop = b.pos()
+    b.cmpRR(x64_v3.RCX, x64_v3.R8)
+    let pSwImDone = b.jccRel32(x64_v3.CC_BE)
+    b.subImm(x64_v3.RCX, 1) // blk = --cur
+    b.movRR(x64_v3.RSI, x64_v3.RCX); b.shlImm(x64_v3.RSI, 4) // blk * 16
+    b.movLoad64Sib(x64_v3.RAX, x64_v3.R9, x64_v3.RSI, 1, 0)
+    b.movLoad64Sib(x64_v3.RDX, x64_v3.R9, x64_v3.RSI, 1, 8)
+    b.movRR(x64_v3.RDI, x64_v3.RAX); b.orRR(x64_v3.RDI, x64_v3.RDX)
+    let pSwImLive = b.jccRel32(x64_v3.CC_NE)
+
+    // Free block (w0 | w1 == 0)
+    b.xor32RR(x64_v3.RAX, x64_v3.RAX)
+    b.movStore16Sib(x64_v3.R10, x64_v3.RCX, 2, 0, x64_v3.RAX)
+    b.testRR(x64_v3.RBP, x64_v3.RBP)
+    let pSwImTrackFree = b.jccRel32(x64_v3.CC_NE)
+    b.cmpMem32Imm(x64_v3.R12, 80, 0) // trimTrailing == 0?
+    b.patchRel32(b.jccRel32(x64_v3.CC_NE), swImLoop)
+    b.patchRel32(pSwImTrackFree, b.pos())
+    b.addImm(x64_v3.RBX, 1)
+    b.movLoad64(x64_v3.RAX, x64_v3.RSP, 0); b.addImm(x64_v3.RAX, 1); b.movStore64(x64_v3.RSP, 0, x64_v3.RAX)
+    b.patchRel32(b.jmpRel32(), swImLoop)
+
+    // Live block: POPCNT w0 + POPCNT w1
+    b.patchRel32(pSwImLive, b.pos())
+    b.popcnt64(x64_v3.RAX, x64_v3.RAX); b.popcnt64(x64_v3.RDX, x64_v3.RDX); b.add32RR(x64_v3.RAX, x64_v3.RDX)
+    b.testRR(x64_v3.RBP, x64_v3.RBP)
+    let pSwImHasHi = b.jccRel32(x64_v3.CC_NE)
+    b.leaMem(x64_v3.RBP, x64_v3.RCX, 1) // newHighBlk = blk + 1
+    b.patchRel32(pSwImHasHi, b.pos())
+    b.testRR(x64_v3.RBX, x64_v3.RBX)
+    let pSwImNoRun = b.jccRel32(x64_v3.CC_E)
+    b.leaMem(x64_v3.RDX, x64_v3.RCX, 1); b.shl32Imm(x64_v3.RDX, 16); b.or32RR(x64_v3.RDX, x64_v3.RBX)
+    b.movStore32Sib(x64_v3.R11, x64_v3.R14, 4, 0, x64_v3.RDX); b.addImm(x64_v3.R14, 1); b.xor32RR(x64_v3.RBX, x64_v3.RBX)
+    b.patchRel32(pSwImNoRun, b.pos())
+    b.movLoad64(x64_v3.RDX, x64_v3.RSP, 8); b.addImm(x64_v3.RDX, 1); b.movStore64(x64_v3.RSP, 8, x64_v3.RDX)
+    b.movLoad64(x64_v3.RDX, x64_v3.RSP, 16); b.addRR(x64_v3.RDX, x64_v3.RAX); b.movStore64(x64_v3.RSP, 16, x64_v3.RDX)
+    b.cmp32Imm(x64_v3.RAX, 100)
+    let pSwImUnav = b.jccRel32(x64_v3.CC_A)
+    b.movStore32Sib(x64_v3.R13, x64_v3.R15, 4, 0, x64_v3.RCX); b.addImm(x64_v3.R15, 1)
+    b.or32Imm(x64_v3.RAX, 256); b.movStore16Sib(x64_v3.R10, x64_v3.RCX, 2, 0, x64_v3.RAX)
+    b.patchRel32(b.jmpRel32(), swImLoop)
+    b.patchRel32(pSwImUnav, b.pos())
+    b.or32Imm(x64_v3.RAX, 512); b.movStore16Sib(x64_v3.R10, x64_v3.RCX, 2, 0, x64_v3.RAX)
+    b.patchRel32(b.jmpRel32(), swImLoop)
+
+    // Loop done: flush final open free run at startBlk & publish counts
+    b.patchRel32(pSwImDone, b.pos())
+    b.testRR(x64_v3.RBX, x64_v3.RBX)
+    let pSwImNoTailRun = b.jccRel32(x64_v3.CC_E)
+    b.mov32RR(x64_v3.RDX, x64_v3.R8); b.shl32Imm(x64_v3.RDX, 16); b.or32RR(x64_v3.RDX, x64_v3.RBX)
+    b.movStore32Sib(x64_v3.R11, x64_v3.R14, 4, 0, x64_v3.RDX); b.addImm(x64_v3.R14, 1)
+    b.patchRel32(pSwImNoTailRun, b.pos())
+    b.movStore64(x64_v3.R12, 88, x64_v3.R14); b.movStore64(x64_v3.R12, 96, x64_v3.R15)
+    b.movLoad64(x64_v3.RAX, x64_v3.RSP, 0); b.movStore64(x64_v3.R12, 104, x64_v3.RAX)
+    b.movLoad64(x64_v3.RAX, x64_v3.RSP, 8); b.movStore64(x64_v3.R12, 112, x64_v3.RAX)
+    b.movLoad64(x64_v3.RAX, x64_v3.RSP, 16); b.movStore64(x64_v3.R12, 120, x64_v3.RAX)
+    b.movStore64(x64_v3.R12, 128, x64_v3.RBP)
+
+    // Optional background zeroing of old immixMajObjMark + immixMajLineMark via fast REP STOSQ!
+    b.movLoad64(x64_v3.RDI, x64_v3.R12, 48); b.testRR(x64_v3.RDI, x64_v3.RDI)
+    let pNoZeroObj = b.jccRel32(x64_v3.CC_E)
+    b.movLoad64(x64_v3.RCX, x64_v3.R12, 56); b.testRR(x64_v3.RCX, x64_v3.RCX)
+    let pNoZeroObj2 = b.jccRel32(x64_v3.CC_E)
+    b.xor32RR(x64_v3.RAX, x64_v3.RAX); b.u8(0xF3); b.u8(0x48); b.u8(0xAB)
+    b.patchRel32(pNoZeroObj, b.pos()); b.patchRel32(pNoZeroObj2, b.pos())
+    b.movLoad64(x64_v3.RDI, x64_v3.R12, 64); b.testRR(x64_v3.RDI, x64_v3.RDI)
+    let pNoZeroLine = b.jccRel32(x64_v3.CC_E)
+    b.movLoad64(x64_v3.RCX, x64_v3.R12, 72); b.testRR(x64_v3.RCX, x64_v3.RCX)
+    let pNoZeroLine2 = b.jccRel32(x64_v3.CC_E)
+    b.xor32RR(x64_v3.RAX, x64_v3.RAX); b.u8(0xF3); b.u8(0x48); b.u8(0xAB)
+    b.patchRel32(pNoZeroLine, b.pos()); b.patchRel32(pNoZeroLine2, b.pos())
+
+    b.addImm(x64_v3.RSP, 24)
+    b.pop(x64_v3.R15); b.pop(x64_v3.R14); b.pop(x64_v3.R13)
+    b.pop(x64_v3.R12); b.pop(x64_v3.RBP); b.pop(x64_v3.RBX)
+    b.xor32RR(x64_v3.RAX, x64_v3.RAX); b.ret()
 
     if len(b.bytes) > GC_CODE_BYTES { panic("js_gc_x64: GC code buffer overflow") }
 
@@ -2526,6 +2661,11 @@ pub fn (g: &GcX64) runDrainLeftRope(dctxAddr: int): int {
     return cCallGc4(g.code, dctxAddr, 0, 0, 7)
 }
 
+pub fn (g: &GcX64) runSweepImmix(isctxAddr: int): int {
+    if isNull(g.code) { return 1 }
+    return cCallGc4(g.code, isctxAddr, 0, 0, 10)
+}
+
 fn (g: mut &GcX64) ensureWorkerSpawned(): bool {
     if g.workerSpawned { return true }
     if !g.concEnabled || isNull(g.code) || g.workerEntryAddr == 0 { return false }
@@ -2577,7 +2717,7 @@ pub fn (g: mut &GcX64) startConcMark(
     gcPokeU64(g.workerCtrl, 28, js_val.intBitsToU64(g.workerSpecBufAddr))
     gcPokeU64(g.workerCtrl, 29, u64(WORKER_SPEC_CAP))
     g.workerSeq += 1
-    let cmdSeq = ((g.workerSeq & 0x3FFFFFFF) << 2) | WCMD_MARK
+    let cmdSeq = ((g.workerSeq & 0x1FFFFFFF) << 3) | WCMD_MARK
     let _wk = cCallGc4(g.code, g.workerCtrlAddr, cmdSeq, 1, 9)
     g.workerActive = true
     return true
@@ -2604,11 +2744,43 @@ pub fn (g: mut &GcX64) startConcSweepStr(
     gcPokeU64(g.workerCtrl, 75, js_val.intBitsToU64(hstrLinksAddr))
     gcPokeU64(g.workerCtrl, 76, js_val.intBitsToU64(g.workerCtrlAddr + 4)) // pauseReqAddr
     g.workerSeq += 1
-    let cmdSeq = ((g.workerSeq & 0x3FFFFFFF) << 2) | WCMD_SWEEP_STR
+    let cmdSeq = ((g.workerSeq & 0x1FFFFFFF) << 3) | WCMD_SWEEP_STR
     let _wk = cCallGc4(g.code, g.workerCtrlAddr, cmdSeq, 1, 9)
     g.workerActive = true
     return true
 }
+
+pub fn (g: mut &GcX64) startConcSweepImmix(
+    startBlk: int, endBlk: int, lineMarkAddr: int, outMetaAddr: int,
+    outFreeRunsAddr: int, outRecycleAddr: int,
+    zeroObjAddr: int, zeroObjQwords: int, zeroLineAddr: int, zeroLineQwords: int,
+    trimTrailing: int
+): bool {
+    if g.workerActive || !g.ensureWorkerSpawned() { return false }
+    gcPokeU64(g.workerCtrl, 80, u64(startBlk))
+    gcPokeU64(g.workerCtrl, 81, u64(endBlk))
+    gcPokeU64(g.workerCtrl, 82, js_val.intBitsToU64(lineMarkAddr))
+    gcPokeU64(g.workerCtrl, 83, js_val.intBitsToU64(outMetaAddr))
+    gcPokeU64(g.workerCtrl, 84, js_val.intBitsToU64(outFreeRunsAddr))
+    gcPokeU64(g.workerCtrl, 85, js_val.intBitsToU64(outRecycleAddr))
+    gcPokeU64(g.workerCtrl, 86, js_val.intBitsToU64(zeroObjAddr))
+    gcPokeU64(g.workerCtrl, 87, u64(zeroObjQwords))
+    gcPokeU64(g.workerCtrl, 88, js_val.intBitsToU64(zeroLineAddr))
+    gcPokeU64(g.workerCtrl, 89, u64(zeroLineQwords))
+    gcPokeU64(g.workerCtrl, 90, u64(trimTrailing))
+    g.workerSeq += 1
+    let cmdSeq = ((g.workerSeq & 0x1FFFFFFF) << 3) | WCMD_SWEEP_IMMIX
+    let _wk = cCallGc4(g.code, g.workerCtrlAddr, cmdSeq, 1, 9)
+    g.workerActive = true
+    return true
+}
+
+pub fn (g: &GcX64) workerImmixFreeRuns(): int  { return int(gcPeekU64(g.workerCtrl, 91)) }
+pub fn (g: &GcX64) workerImmixRecycles(): int  { return int(gcPeekU64(g.workerCtrl, 92)) }
+pub fn (g: &GcX64) workerImmixFreeBlks(): int  { return int(gcPeekU64(g.workerCtrl, 93)) }
+pub fn (g: &GcX64) workerImmixLiveBlks(): int  { return int(gcPeekU64(g.workerCtrl, 94)) }
+pub fn (g: &GcX64) workerImmixLiveLines(): int { return int(gcPeekU64(g.workerCtrl, 95)) }
+pub fn (g: &GcX64) workerImmixNewHiBlk(): int  { return int(gcPeekU64(g.workerCtrl, 96)) }
 
 pub fn (g: &GcX64) workerSweepCur(): int   { return int(gcPeekU64(g.workerCtrl, 64)) }
 pub fn (g: &GcX64) workerSweepRopes(): int { return int(gcPeekU64(g.workerCtrl, 69)) }
@@ -2639,7 +2811,7 @@ pub fn (g: mut &GcX64) destroy() {
             let _r = g.waitConcMark(true)
         }
         g.workerSeq += 1
-        let cmdSeq = ((g.workerSeq & 0x3FFFFFFF) << 2) | WCMD_EXIT
+        let cmdSeq = ((g.workerSeq & 0x1FFFFFFF) << 3) | WCMD_EXIT
         let _wk = cCallGc4(g.code, g.workerCtrlAddr, cmdSeq, 0, 9)
         let _jn = cPthreadJoinGc(g.workerTid, nullPtr())
         g.workerSpawned = false
