@@ -106,6 +106,7 @@ LexPlex asks you to pick one of **two clear rules per service**:
 </picture>
 
 - **Zero split-brain guaranteed:** If the primary gets cut off from the cluster, it stops itself *before* its lease expires. The surviving servers wait out the remaining lease plus a 20 ms safety buffer, then promote the hot standby in **2 to 4 milliseconds** — with its memory already warm.
+- **A limit:** a primary that stops itself is not started again. If its server only stalled for more than about a quarter of a second (the primary stops itself, but the others still hear its server and promote nobody), the service is down until it is deployed again.
 - **Proven live under a simulated power loss:** In our automated 3-server test, we abruptly hard-killed Server 1's entire virtual machine mid-traffic. Server 2 took over in **2–4 ms** and incoming traffic switched automatically with **zero lost acknowledged transactions**.
 - **Optional compiler safety check:** For custom stateful services written in Lexell, a `--deterministic` compiler flag catches accidental hidden randomness, wall-clock reads, or raw threads at build time so primary and standby always stay byte-for-byte in sync.
 
