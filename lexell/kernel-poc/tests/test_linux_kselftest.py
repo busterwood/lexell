@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Upstream Linux kselftest & musl/POSIX conformance runner (Batches 1-4) for LexKernel.
+"""Upstream Linux kselftest & musl/POSIX conformance runner (Batches 1-5) for LexKernel.
 
 Compiles upstream Linux tools/testing/selftests C tests, musl libc-test cases,
 and focused syscall conformance tests under tests/kselftest/ and executes them
@@ -407,6 +407,87 @@ CASES: tuple[KselftestCase, ...] = (
         gate=False,
         note="musl libc-test lseek-large.c: <=0xffffffff pass; 0x100000001 and 0x1ffffffff fail (-1)",
     ),
+    # --- Batch 5: filesystem tree, links, permissions, timestamps & xattrs ---
+    KselftestCase(
+        name="fchmodat2_test",
+        sources=("fchmodat2/fchmodat2_test.c",),
+        compiler="gcc",
+        cflags=(),
+        gate=True,
+        note="Upstream Linux fchmodat2 selftest: 1 pass (regfile), 1 skip (symlink on /tmp)",
+    ),
+    KselftestCase(
+        name="libc_test_utime",
+        sources=("libc-test/utime.c", "libc-test/print.c"),
+        compiler="gcc",
+        cflags=("-Ilibc-test",),
+        gate=False,
+        note="musl libc-test utime.c: fails /dev/null/invalid (ENOENT vs ENOTDIR) and futimens on unlinked tmpfile() fd (EBADF)",
+    ),
+    KselftestCase(
+        name="libc_test_statvfs",
+        sources=("libc-test/statvfs.c", "libc-test/print.c"),
+        compiler="gcc",
+        cflags=("-Ilibc-test",),
+        gate=True,
+        note="musl libc-test statvfs.c passes cleanly on LexKernel /",
+    ),
+    KselftestCase(
+        name="fs_tree_cwd_chroot",
+        sources=("fs_tree/cwd_chroot_test.c",),
+        compiler="gcc",
+        cflags=(),
+        gate=False,
+        note="0/4 pass: VFS reg/child->ENOENT vs ENOTDIR; ext4 chdir(symlink) keeps symlink name in getcwd; VFS+ext4 chroot fails getcwd=='/' / chdir('/') and ext4 chroot(reg)=0, chroot(missing)=ENAMETOOLONG",
+    ),
+    KselftestCase(
+        name="fs_tree_dir_getdents",
+        sources=("fs_tree/mkdir_rmdir_getdents_test.c",),
+        compiler="gcc",
+        cflags=(),
+        gate=False,
+        note="2/4 pass (2/2 VFS pass); ext4 fails mkdir/rmdir(reg/child)=EACCES vs ENOTDIR and getdents64(buf, 0/16)=0 vs EINVAL",
+    ),
+    KselftestCase(
+        name="fs_tree_rename",
+        sources=("fs_tree/rename_test.c",),
+        compiler="gcc",
+        cflags=(),
+        gate=False,
+        note="2/5 pass (EXDEV + VFS rename/renameat pass); renameat2 ignores RENAME_EXCHANGE & unknown flags (acts as plain rename) on VFS+ext4; ext4 allows rename(d1, d1/sub)",
+    ),
+    KselftestCase(
+        name="fs_tree_links",
+        sources=("fs_tree/links_test.c",),
+        compiler="gcc",
+        cflags=(),
+        gate=False,
+        note="4/9 pass (EXDEV, VFS+ext4 symlink/readlink/dangling/ELOOP, ext4 linkat_follow); VFS lacks link/linkat (EPERM); VFS+ext4 lose data after unlink(open_fd) & ignore invalid unlinkat/linkat flags",
+    ),
+    KselftestCase(
+        name="fs_tree_perm_umask",
+        sources=("fs_tree/perm_umask_test.c",),
+        compiler="gcc",
+        cflags=(),
+        gate=False,
+        note="2/6 pass (VFS+ext4 umask pass); fchmodat(missing)=EINVAL vs ENOENT, fchownat ignores invalid flags (0 vs EINVAL), VFS chmod(reg/child)=ENOENT vs ENOTDIR",
+    ),
+    KselftestCase(
+        name="fs_tree_timestamps",
+        sources=("fs_tree/timestamps_test.c",),
+        compiler="gcc",
+        cflags=(),
+        gate=False,
+        note="3/4 pass (ext4 utime/utimes/futimesat + VFS/ext4 utimensat pass); VFS utime(reg/child)=ENOENT vs ENOTDIR",
+    ),
+    KselftestCase(
+        name="fs_tree_statfs_xattr",
+        sources=("fs_tree/statfs_xattr_test.c",),
+        compiler="gcc",
+        cflags=(),
+        gate=False,
+        note="0/4 pass (1 skip: VFS lacks user.* xattrs EOPNOTSUPP); VFS statfs(reg/child)=ENOENT vs ENOTDIR; ext4 statfs(missing & reg/child)=0; ext4 lgetxattr(sym, user.*)=EPERM vs ENODATA",
+    ),
 )
 
 
@@ -601,7 +682,7 @@ def run_case(case: KselftestCase, bin_path: Path, build_dir: Path, *, no_kvm: bo
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run upstream Linux kselftests (Batches 1-4) on LexKernel.")
+    parser = argparse.ArgumentParser(description="Run upstream Linux kselftests (Batches 1-5) on LexKernel.")
     parser.add_argument("--only", action="append", default=[], help="Run only named test(s)")
     parser.add_argument("--strict", action="store_true",
                         help="Fail if any diagnostic/bug-finding upstream test fails")
