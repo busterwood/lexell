@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Upstream Linux kselftest & musl/POSIX conformance runner (Batches 1-6) for LexKernel.
+"""Upstream Linux kselftest & musl/POSIX conformance runner (Batches 1-7) for LexKernel.
 
 Compiles upstream Linux tools/testing/selftests C tests, musl libc-test cases,
 and focused syscall conformance tests under tests/kselftest/ and executes them
@@ -578,6 +578,103 @@ CASES: tuple[KselftestCase, ...] = (
         gate=False,
         note="0/6 pass: inotify_init/init1 flags work, but add_watch accepts nonexistent paths, rm_watch accepts bogus wd (0 vs EINVAL), and no inotify events are emitted on VFS or ext4",
     ),
+    # --- Batch 7: Virtual Memory, Hugepages, Membarrier & SysV SHM ---
+    KselftestCase(
+        name="membarrier_single_thread",
+        sources=("membarrier/membarrier_test_single_thread.c",),
+        compiler="gcc",
+        cflags=("-Imembarrier", "-pthread"),
+        gate=False,
+        note="Bails out on MEMBARRIER_CMD_GET_REGISTRATIONS: returns -EINVAL (22)",
+    ),
+    KselftestCase(
+        name="membarrier_multi_thread",
+        sources=("membarrier/membarrier_test_multi_thread.c",),
+        compiler="gcc",
+        cflags=("-Imembarrier", "-pthread"),
+        gate=True,
+        note="Cleanly exits KSFT_SKIP (4): MEMBARRIER_CMD_QUERY does not advertise CMD_GLOBAL",
+    ),
+    KselftestCase(
+        name="mm_madv_populate",
+        sources=("mm/madv_populate.c", "mm/vm_util.c"),
+        compiler="gcc",
+        cflags=("-Imm",),
+        gate=False,
+        note="2/10 pass before bailout: MADV_POPULATE_* ignores PROT mismatch and unmapped holes (0 vs EINVAL/ENOMEM), then bails on missing /proc/self/pagemap",
+    ),
+    KselftestCase(
+        name="mm_mlock_random",
+        sources=("mm/mlock-random-test.c",),
+        compiler="gcc",
+        cflags=("-Imm", "-lcap"),
+        gate=False,
+        note="Bails out on first mlock2() call: SYS_mlock2 (325) returns -ENOSYS",
+    ),
+    KselftestCase(
+        name="mm_thuge_gen",
+        sources=("mm/thuge-gen.c", "mm/vm_util.c"),
+        compiler="gcc",
+        cflags=("-Imm",),
+        gate=True,
+        note="Cleanly exits 0 when /sys/kernel/mm/hugepages and /proc/sys/kernel/shmmax are absent",
+    ),
+    KselftestCase(
+        name="mm_map_populate",
+        sources=("mm/map_populate.c",),
+        compiler="gcc",
+        cflags=(),
+        gate=False,
+        note="Fails on ftruncate(fileno(tmpfile())) returning EBADF (unlinked VFS fd)",
+    ),
+    KselftestCase(
+        name="libc_test_ipc_shm",
+        sources=("libc-test/ipc_shm.c", "libc-test/print.c"),
+        compiler="gcc",
+        cflags=("-Ilibc-test",),
+        gate=False,
+        note="musl libc-test ipc_shm.c: shm_lpid initialized to creator PID (3 vs 0), shm_ctime/shm_atime remain 0, child get() fails",
+    ),
+    KselftestCase(
+        name="mm_ipc_munmap_brk",
+        sources=("mm_ipc/munmap_brk_test.c",),
+        compiler="gcc",
+        cflags=(),
+        gate=False,
+        note="2/4 pass (munmap split/errors/holes pass); brk shrink is a no-op (no unmap/SIGSEGV, stale data remains) and brk ignores RLIMIT_DATA=0",
+    ),
+    KselftestCase(
+        name="mm_ipc_msync_mincore_madvise",
+        sources=("mm_ipc/msync_mincore_madvise_test.c",),
+        compiler="gcc",
+        cflags=(),
+        gate=False,
+        note="0/3 pass: MAP_SHARED write+msync(MS_SYNC) not visible via pread, msync(MS_SYNC|MS_ASYNC) and unmapped range return 0, mincore marks untouched anon pages resident and ignores holes, madvise ignores MADV_FREE(SHARED)/invalid advice/holes (MADV_DONTNEED anon zero-refault & file preservation pass)",
+    ),
+    KselftestCase(
+        name="mm_ipc_mlock",
+        sources=("mm_ipc/mlock_test.c",),
+        compiler="gcc",
+        cflags=(),
+        gate=False,
+        note="1/2 pass (mlockall/munlockall flags and roundtrip pass); mlock/munlock on unmapped range or hole return 0 instead of ENOMEM",
+    ),
+    KselftestCase(
+        name="mm_ipc_membarrier",
+        sources=("mm_ipc/membarrier_test.c",),
+        compiler="gcc",
+        cflags=(),
+        gate=False,
+        note="0/2 pass: MEMBARRIER_CMD_QUERY omits CMD_GLOBAL, CMD_GLOBAL returns -1, and child after fork() does not inherit PRIVATE_EXPEDITED registration",
+    ),
+    KselftestCase(
+        name="mm_ipc_sysv_shm",
+        sources=("mm_ipc/sysv_shm_test.c",),
+        compiler="gcc",
+        cflags=(),
+        gate=False,
+        note="1/3 pass (multi-process fork shared writes + SHM_RDONLY SIGSEGV pass); shmctl(IPC_SET) does not update mode (0600 vs 0640) and shmctl(-1) triggers trap=12 (conversion out of range at shm.lxl:271)",
+    ),
 )
 
 
@@ -698,6 +795,12 @@ def parse_output(case: KselftestCase, rc: int, elapsed: float, output: str) -> R
             if l.endswith(" - FAILED"):
                 summary.failed += 1
                 summary.failures.append(l.strip())
+    elif case.name in ("mm_thuge_gen", "mm_map_populate"):
+        if rc == KSFT_PASS and summary.failed == 0:
+            if "No GB pages available" in output or "Not enough huge pages" in output:
+                summary.skipped = 1
+            else:
+                summary.passed = 1
     elif case.name.startswith("libc_test_"):
         for l in output.splitlines():
             if " failed:" in l or re.search(r"\.c:\d+:", l):
@@ -772,7 +875,7 @@ def run_case(case: KselftestCase, bin_path: Path, build_dir: Path, *, no_kvm: bo
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run upstream Linux kselftests (Batches 1-6) on LexKernel.")
+    parser = argparse.ArgumentParser(description="Run upstream Linux kselftests (Batches 1-7) on LexKernel.")
     parser.add_argument("--only", action="append", default=[], help="Run only named test(s)")
     parser.add_argument("--strict", action="store_true",
                         help="Fail if any diagnostic/bug-finding upstream test fails")
