@@ -18,19 +18,21 @@
 import "cell"
 import "./js_l2"
 
-const BG_QUEUE_CAP = 64
+const BG_QUEUE_CAP = 128
 const BG_MAX_LANES = 4
+const BG_FREE_CAP = 16
 
 type BgLane = record {
     active: bool
-    jobTx: Option[cell.Tx[js_l2.L2BgJob]]
-    resRx: Option[cell.Rx[js_l2.L2BgResult]]
+    jobTx: Option[cell.Tx[cell.ArenaBuf]]
+    resRx: Option[cell.Rx[cell.ArenaBuf]]
     handle: Option[cell.Handle[int]]
     inFlight: int
 }
 
 pub type L2BgWorker = record {
     lanes: []BgLane
+    freeBufs: []cell.ArenaBuf
     pollCur: int
     pub inFlight: int
     pub bgSent: int
@@ -49,6 +51,7 @@ pub fn newL2BgWorker(): L2BgWorker {
     for _i in 0..BG_MAX_LANES { append(mut &ls, newBgLane()) }
     return L2BgWorker{
         lanes: ls,
+        freeBufs: [],
         pollCur: 0,
         inFlight: 0,
         bgSent: 0,
@@ -59,16 +62,35 @@ pub fn newL2BgWorker(): L2BgWorker {
     }
 }
 
-fn l2BgWorkerLoop(ports0: cell.Ports[js_l2.L2BgJob, js_l2.L2BgResult]): int {
+fn allocArenaBuf(need: int): Option[cell.ArenaBuf] {
+    var sz = 65536
+    while sz < need { sz = sz * 2 }
+    match cell.arenaBuf(sz) {
+        Ok(b) { return Some(b) }
+        Err(_) { return None }
+    }
+}
+
+fn l2BgWorkerLoop(ports0: cell.Ports[cell.ArenaBuf, cell.ArenaBuf]): int {
     let cell.Ports{rx: rx0, tx: tx0} = move(ports0)
     var rx = rx0
     var tx = tx0
     var count = 0
     while true {
         match rx.recv() {
-            Ok(job) {
+            Ok(buf0) {
+                var buf = buf0
+                let job = js_l2.decodeL2BgJob(mut &buf)
                 let res = js_l2.compileL2Backend(job)
-                match tx.send(res) {
+                let need = js_l2.estimateL2BgResBytes(&res)
+                if buf.size() < need {
+                    match allocArenaBuf(need) {
+                        Some(nb) { buf = nb }
+                        None { break }
+                    }
+                }
+                js_l2.encodeL2BgResult(&res, mut &buf)
+                match tx.send(buf) {
                     Ok(_) { count += 1 }
                     Err(_) { break }
                 }
@@ -81,9 +103,9 @@ fn l2BgWorkerLoop(ports0: cell.Ports[js_l2.L2BgJob, js_l2.L2BgResult]): int {
 
 fn (l: mut &BgLane) ensureStarted(): bool {
     if l.active { return true }
-    let cell.Pipe{tx: jtx, rx: jrx} = cell.channel[js_l2.L2BgJob](BG_QUEUE_CAP)
-    let cell.Pipe{tx: rtx, rx: rrx} = cell.channel[js_l2.L2BgResult](BG_QUEUE_CAP)
-    match cell.spawn(l2BgWorkerLoop, cell.Ports[js_l2.L2BgJob, js_l2.L2BgResult]{rx: jrx, tx: rtx}) {
+    let cell.Pipe{tx: jtx, rx: jrx} = cell.channel[cell.ArenaBuf](BG_QUEUE_CAP)
+    let cell.Pipe{tx: rtx, rx: rrx} = cell.channel[cell.ArenaBuf](BG_QUEUE_CAP)
+    match cell.spawn(l2BgWorkerLoop, cell.Ports[cell.ArenaBuf, cell.ArenaBuf]{rx: jrx, tx: rtx}) {
         Ok(h) {
             l.jobTx = Some(jtx)
             l.resRx = Some(rrx)
@@ -97,12 +119,12 @@ fn (l: mut &BgLane) ensureStarted(): bool {
     }
 }
 
-fn (l: mut &BgLane) trySubmit(job: js_l2.L2BgJob): Option[js_l2.L2BgJob] {
-    if !l.ensureStarted() { return Some(job) }
+fn (l: mut &BgLane) trySubmitBuf(buf: cell.ArenaBuf): Option[cell.ArenaBuf] {
+    if !l.ensureStarted() { return Some(buf) }
     match replace(mut &l.jobTx, None) {
         Some(tx0) {
             var tx = tx0
-            match tx.trySend(job) {
+            match tx.trySend(buf) {
                 Ok(_) {
                     l.jobTx = Some(tx)
                     l.inFlight += 1
@@ -111,19 +133,19 @@ fn (l: mut &BgLane) trySubmit(job: js_l2.L2BgJob): Option[js_l2.L2BgJob] {
                 Err(e) {
                     l.jobTx = Some(tx)
                     match e {
-                        cell.SendError.Full(j) { return Some(j) }
-                        cell.SendError.Closed(j) { return Some(j) }
-                        cell.SendError.Cancelled(j) { return Some(j) }
-                        cell.SendError.Timeout(j) { return Some(j) }
+                        cell.SendError.Full(b) { return Some(b) }
+                        cell.SendError.Closed(b) { return Some(b) }
+                        cell.SendError.Cancelled(b) { return Some(b) }
+                        cell.SendError.Timeout(b) { return Some(b) }
                     }
                 }
             }
         }
-        None { return Some(job) }
+        None { return Some(buf) }
     }
 }
 
-fn (l: mut &BgLane) tryPoll(): Option[js_l2.L2BgResult] {
+fn (l: mut &BgLane) tryPollBuf(): Option[cell.ArenaBuf] {
     if !l.active || l.inFlight <= 0 { return None }
     match replace(mut &l.resRx, None) {
         Some(rx0) {
@@ -132,9 +154,9 @@ fn (l: mut &BgLane) tryPoll(): Option[js_l2.L2BgResult] {
                 Ok(opt) {
                     l.resRx = Some(rx)
                     match opt {
-                        Some(res) {
+                        Some(buf) {
                             if l.inFlight > 0 { l.inFlight -= 1 }
-                            return Some(res)
+                            return Some(buf)
                         }
                         None { return None }
                     }
@@ -149,7 +171,27 @@ fn (l: mut &BgLane) tryPoll(): Option[js_l2.L2BgResult] {
     }
 }
 
-// Non-blocking job submission to the least-loaded worker cell (spawns up to BG_MAX_LANES lazily).
+fn (w: mut &L2BgWorker) takeBuf(need: int): Option[cell.ArenaBuf] {
+    var bestIdx = -1
+    for i in 0..len(w.freeBufs) {
+        if w.freeBufs[i].size() >= need { bestIdx = i; break }
+    }
+    if bestIdx >= 0 {
+        let last = len(w.freeBufs) - 1
+        let tail = pop(mut &w.freeBufs)
+        if bestIdx == last { return Some(tail) }
+        return Some(replace(mut &w.freeBufs[bestIdx], tail))
+    }
+    return allocArenaBuf(need)
+}
+
+pub fn (w: mut &L2BgWorker) putBuf(buf: cell.ArenaBuf) {
+    if len(w.freeBufs) < BG_FREE_CAP && buf.size() <= 4194304 {
+        append(mut &w.freeBufs, buf)
+    }
+}
+
+// Non-blocking job submission to the least-loaded worker cell (zero-copy Tier-B ArenaBuf).
 // Returns None on success, or Some(job) if all queues are full / spawn failed.
 pub fn (w: mut &L2BgWorker) trySubmit(job0: js_l2.L2BgJob): Option[js_l2.L2BgJob] {
     var best = -1
@@ -163,41 +205,60 @@ pub fn (w: mut &L2BgWorker) trySubmit(job0: js_l2.L2BgJob): Option[js_l2.L2BgJob
         }
     }
     let pick = if best < 0 { 0 } else if bestLoad >= 1 && inactiveIdx >= 0 { inactiveIdx } else { best }
-    var cur = job0
+    let need = js_l2.estimateL2BgJobBytes(&job0)
+    var buf = match w.takeBuf(need) {
+        Some(b) { b }
+        None { return Some(job0) }
+    }
+    js_l2.encodeL2BgJob(&job0, mut &buf)
     for off in 0..len(w.lanes) {
         let idx = (pick + off) % len(w.lanes)
         if off > 0 && !w.lanes[idx].active && bestLoad < 1 { continue }
-        match w.lanes[idx].trySubmit(cur) {
+        match w.lanes[idx].trySubmitBuf(buf) {
             None {
                 w.inFlight += 1
                 w.bgSent += 1
                 return None
             }
-            Some(j) { cur = j }
+            Some(b) { buf = b }
         }
     }
-    return Some(cur)
+    w.putBuf(buf)
+    return Some(job0)
 }
 
-// Non-blocking result poll across active worker lanes.
-pub fn (w: mut &L2BgWorker) tryPoll(): Option[js_l2.L2BgResult] {
+// Non-blocking raw ArenaBuf poll across active worker lanes (caller returns buf via putBuf!).
+pub fn (w: mut &L2BgWorker) tryPollBuf(): Option[cell.ArenaBuf] {
     if w.inFlight <= 0 { return None }
     let n = len(w.lanes)
     let start = w.pollCur
     for off in 0..n {
         let idx = (start + off) % n
-        match w.lanes[idx].tryPoll() {
-            Some(res) {
+        match w.lanes[idx].tryPollBuf() {
+            Some(buf) {
                 w.pollCur = (idx + 1) % n
                 if w.inFlight > 0 { w.inFlight -= 1 }
                 w.bgCompleted += 1
-                w.bgTimeNs += res.compileNs
-                return Some(res)
+                return Some(buf)
             }
             None {}
         }
     }
     return None
+}
+
+// Non-blocking result poll across active worker lanes.
+pub fn (w: mut &L2BgWorker) tryPoll(): Option[js_l2.L2BgResult] {
+    match w.tryPollBuf() {
+        Some(buf0) {
+            var buf = buf0
+            let res = js_l2.decodeL2BgResult(mut &buf)
+            w.putBuf(buf)
+            w.bgTimeNs += res.compileNs
+            return Some(res)
+        }
+        None { return None }
+    }
 }
 
 // Clean deadlock-free shutdown of all active worker lanes (drop channels first, then join!).
@@ -216,6 +277,7 @@ pub fn (w: mut &L2BgWorker) shutdown() {
         }
         w.lanes[i].inFlight = 0
     }
+    w.freeBufs = []
     w.inFlight = 0
 }
 
