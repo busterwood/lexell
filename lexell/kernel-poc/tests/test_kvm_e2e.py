@@ -4011,6 +4011,7 @@ def test_gate34_ring3_ext4_jbd2(tmpdir: Path, kbuild: Path) -> None:
         "[ext4_jbd2_test @ core 0] lexfsd exited with 99; checking -EIO while unmounted...",
         "[lexfsd] jbd2: replayed",
         "[ext4_jbd2_test @ core 0] PASS: JBD2 recovered /mnt/recovered_from_jbd2.txt = JBD2_REPLAY_OK_42",
+        "[ext4_jbd2_test @ core 0] PASS: replay left a reused block's data alone",
         "[ext4_jbd2_test @ core 0] ALL GATE 34 EXT4 + JBD2 REPLAY CHECKS PASSED!",
         "[core 0] process exited cleanly with status 0",
     ]

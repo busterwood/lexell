@@ -195,6 +195,8 @@ _Static_assert(sizeof(struct lexfs_shm_hdr) == 640, "LexFsShmHdr size mismatch")
 
 #define DEFAULT_CACHE_MB 0U
 #define MAX_TX_DIRTY     224
+#define MAX_TX_REVOKE    2000   /* blocks one transaction can revoke; past that it checkpoints */
+#define REVOKE_BLKS      4      /* journal blocks that hold them, at 8 bytes a block number */
 #define MAX_BLK_BATCH    512
 #define MAX_BLK_PREFETCH 4096
 
@@ -360,6 +362,15 @@ struct lexfs_state {
     _Alignas(4096) uint8_t jsb_buf[4096];
     _Alignas(4096) uint8_t j_desc_buf[4096];
     _Alignas(4096) uint8_t j_comm_buf[4096];
+
+    /* A block that the journal holds a copy of, freed: without a revoke record,
+     * replay would write that copy over whatever the block holds by then. */
+    _Alignas(4096) uint8_t j_rev_buf[REVOKE_BLKS * 4096];
+    uint64_t *j_logged;          /* home block + 1 of every copy since the last checkpoint */
+    uint32_t j_logged_cap;       /* a power of two, twice the journal's blocks or more */
+    uint64_t revoke[MAX_TX_REVOKE];
+    int      revoke_cnt;
+    int      revoke_overflow;
 
     uint64_t tx_meta[MAX_TX_DIRTY];
     int      tx_meta_cnt;
@@ -701,6 +712,19 @@ static inline void clear_slot_dirty(struct cache_slot_meta *m) {
     }
 }
 
+static uint32_t j_logged_slot(uint64_t blk) {
+    uint32_t i = (uint32_t)((blk * 0x9E3779B97F4A7C15ULL) >> 32) & (G.j_logged_cap - 1U);
+    while (G.j_logged[i] != 0 && G.j_logged[i] != blk + 1U) i = (i + 1U) & (G.j_logged_cap - 1U);
+    return i;
+}
+
+/* The journal holds no copy any more: nothing is left to revoke. */
+static void j_logged_clear(void) {
+    if (G.j_logged) memset(G.j_logged, 0, (size_t)G.j_logged_cap * sizeof(uint64_t));
+    G.revoke_cnt = 0;
+    G.revoke_overflow = 0;
+}
+
 static inline int fs_all_durable(void) {
     return G.dirty_data_count == 0 && G.tx_meta_cnt == 0 && !G.tx_dirty &&
            !G.dev_needs_flush && !G.dev_stale && G.dirty_ino_cnt == 0 &&
@@ -730,6 +754,7 @@ static void cache_invalidate_all(void) {
     G.tx_meta_cnt = 0;
     G.dirty_count = 0;
     G.dirty_data_count = 0;
+    j_logged_clear();
     G.j_used_blks = 0;
     G.j_has_uncheckpointed = 0;
     G.tx_dirty = 0;
@@ -1460,13 +1485,31 @@ static uint64_t alloc_block(uint32_t hint_group) {
     return 0;
 }
 
+/* A block being freed may be handed out again as file data, which is not
+ * journaled. Whatever the journal would still write there is withdrawn. */
+static void journal_forget(uint64_t pblk) {
+    int32_t cs = cache_lookup_slot(pblk);
+    if (cs >= 0) {
+        struct cache_slot_meta *m = &G.cache_meta[cs];
+        clear_slot_dirty(m);
+        if (m->in_tx) {
+            for (int i = 0; i < G.tx_meta_cnt; i++) {
+                if (G.tx_meta[i] == pblk) { G.tx_meta[i] = G.tx_meta[--G.tx_meta_cnt]; break; }
+            }
+            m->in_tx = 0;
+        }
+        m->is_meta = 0;
+    }
+    if (G.j_logged && G.j_logged[j_logged_slot(pblk)] != 0) {
+        if (G.revoke_cnt < MAX_TX_REVOKE) G.revoke[G.revoke_cnt++] = pblk;
+        else G.revoke_overflow = 1;
+    }
+}
+
 static void free_block(uint64_t pblk) {
     if (pblk < G.first_data_block || pblk >= G.total_blocks) return;
     dirblk_cancel_deferred_csum(pblk);
-    int32_t cs = cache_lookup_slot(pblk);
-    if (cs >= 0 && G.cache_meta[cs].dirty && !G.cache_meta[cs].is_meta) {
-        clear_slot_dirty(&G.cache_meta[cs]);
-    }
+    journal_forget(pblk);
     uint64_t rel = pblk - G.first_data_block;
     uint32_t g = (uint32_t)(rel / G.blocks_per_group);
     uint32_t b = (uint32_t)(rel % G.blocks_per_group);
@@ -1985,6 +2028,11 @@ static int jbd2_load_map(void) {
     memcpy(G.j_uuid, jsb + 48, 16);
     G.j_csum_seed = crc32c_raw(0xffffffffU, G.j_uuid, 16);
     G.j_cur_blk = G.j_first;
+    G.j_logged_cap = 1024U;
+    while (G.j_logged_cap < 2U * G.j_maxlen) G.j_logged_cap *= 2U;
+    free(G.j_logged);
+    G.j_logged = (uint64_t *)calloc(G.j_logged_cap, sizeof(uint64_t));
+    if (!G.j_logged) return -ENOMEM;
     return 0;
 }
 
@@ -2009,17 +2057,48 @@ static int jbd2_replay_on_mount(void) {
     uint32_t seq = get32be(jsb, 24);
     if (start == 0 || start < G.j_first || start >= G.j_maxlen) return 0;
 
-    uint32_t jblk = start;
-    uint32_t tx_cnt = 0, blk_cnt = 0, steps = 0;
+    uint32_t tx_cnt = 0, blk_cnt = 0;
     uint8_t tmp[4096];
     struct { uint64_t home; uint32_t jdata; uint32_t flags; uint32_t csum; } tags[512];
+    /* The first pass collects what committed transactions revoke, the second
+     * writes home every copy that no transaction from its own on revokes. */
+    struct revoked { uint64_t blk; uint32_t seq; } *rev = NULL;
+    size_t rev_cnt = 0, rev_cap = 0;
+    uint32_t first_seq = seq;
 
+    for (int pass = 0; pass < 2; pass++) {
+    uint32_t jblk = start, steps = 0;
+    size_t rev_committed = 0;
+    seq = first_seq;
+    tx_cnt = 0;
     while (steps < G.j_maxlen) {
         if (!G.j_map[jblk] || blk_read_raw(G.j_map[jblk], tmp) != 0) break;
         if (get32be(tmp, 0) != JBD2_MAGIC_NUMBER || get32be(tmp, 8) != seq) break;
         uint32_t btype = get32be(tmp, 4);
-        if (btype != JBD2_DESCRIPTOR_BLOCK) break;
         steps++;
+        if (btype == JBD2_REVOKE_BLOCK) {
+            if ((G.j_incompat & JBD2_INCOMPAT_CSUM_V3) != 0) {
+                uint32_t stored_rc = get32be(tmp, 4092);
+                put32be(tmp, 4092, 0);
+                if (crc32c_raw(G.j_csum_seed, tmp, 4096) != stored_rc) break;
+            }
+            size_t esz = (G.j_incompat & JBD2_INCOMPAT_64BIT) != 0 ? 8U : 4U;
+            size_t end = get32be(tmp, 12);
+            for (size_t at = 16; pass == 0 && at + esz <= end && at + esz <= 4096; at += esz) {
+                if (rev_cnt == rev_cap) {
+                    rev_cap = rev_cap ? rev_cap * 2 : 1024;
+                    struct revoked *more = (struct revoked *)realloc(rev, rev_cap * sizeof(*rev));
+                    if (!more) { free(rev); return -ENOMEM; }
+                    rev = more;
+                }
+                rev[rev_cnt].blk = esz == 8 ? (((uint64_t)get32be(tmp, at) << 32) | get32be(tmp, at + 4)) : get32be(tmp, at);
+                rev[rev_cnt].seq = seq;
+                rev_cnt++;
+            }
+            jblk = jbd2_next(jblk);
+            continue;
+        }
+        if (btype != JBD2_DESCRIPTOR_BLOCK) break;
 
         int is_v3 = (G.j_incompat & JBD2_INCOMPAT_CSUM_V3) != 0;
         int is_64 = (G.j_incompat & JBD2_INCOMPAT_64BIT) != 0;
@@ -2081,7 +2160,11 @@ static int jbd2_replay_on_mount(void) {
             if (!all_ok) break;
         }
         steps++;
-        for (int i = 0; i < ntags; i++) {
+        rev_committed = rev_cnt;
+        for (int i = 0; pass == 1 && i < ntags; i++) {
+            size_t r = 0;
+            while (r < rev_cnt && !(rev[r].blk == tags[i].home && (int32_t)(rev[r].seq - seq) >= 0)) r++;
+            if (r < rev_cnt) continue;
             if (G.j_map[tags[i].jdata] && blk_read_raw(G.j_map[tags[i].jdata], tmp) == 0) {
                 if (tags[i].flags & JBD2_FLAG_ESCAPE) put32be(tmp, 0, JBD2_MAGIC_NUMBER);
                 blk_write_raw(tags[i].home, tmp);
@@ -2092,6 +2175,9 @@ static int jbd2_replay_on_mount(void) {
         seq++;
         jblk = jbd2_next(dj);
     }
+    if (pass == 0) rev_cnt = rev_committed;     /* not those of a transaction that never committed */
+    }
+    free(rev);
 
     put32be(jsb, 24, seq);
     put32be(jsb, 28, 0); /* s_start = 0 */
@@ -2166,6 +2252,7 @@ static int checkpoint_journal(void) {
     if (blk_batch_submit(&batch4, 1) != 0) return -EIO;
     G.j_has_uncheckpointed = 0;
     G.j_used_blks = 0;
+    j_logged_clear();
     return 0;
 }
 
@@ -2218,13 +2305,47 @@ static int tx_commit(int crash_before_checkpoint, int do_checkpoint, int flush_d
     int is_v3 = (G.j_incompat & JBD2_INCOMPAT_CSUM_V3) != 0;
     int is_64 = (G.j_incompat & JBD2_INCOMPAT_64BIT) != 0;
     size_t pos = 12;
-    uint32_t data_j = jbd2_next(cur);
 
     /* Single sorted batch (with v3 CRC32C): dirty data + journal metadata + desc + commit (+ jsb) */
     struct blk_batch_req batch1[MAX_BLK_BATCH];
     int32_t data_slots[MAX_BLK_BATCH];
     int b1_cnt = 0;
     int d_cnt = 0;
+
+    /* Revoke blocks come first. A block freed and then made metadata again in
+     * this transaction is not revoked: the copy below is the current one. */
+    int nrev = 0;
+    for (int i = 0; i < G.revoke_cnt; i++) {
+        int k = 0;
+        while (k < G.tx_meta_cnt && G.tx_meta[k] != G.revoke[i]) k++;
+        if (k == G.tx_meta_cnt) G.revoke[nrev++] = G.revoke[i];
+    }
+    uint32_t rev_blks = 0;
+    size_t esz = is_64 ? 8U : 4U;
+    for (int done = 0; done < nrev; ) {
+        uint8_t *rb = G.j_rev_buf + (size_t)rev_blks * 4096U;
+        memset(rb, 0, 4096);
+        put32be(rb, 0, JBD2_MAGIC_NUMBER);
+        put32be(rb, 4, JBD2_REVOKE_BLOCK);
+        put32be(rb, 8, seq);
+        size_t at = 16;
+        while (done < nrev && at + esz <= 4092U) {
+            if (is_64) { put32be(rb, at, (uint32_t)(G.revoke[done] >> 32)); put32be(rb, at + 4, (uint32_t)G.revoke[done]); }
+            else put32be(rb, at, (uint32_t)G.revoke[done]);
+            at += esz;
+            done++;
+        }
+        put32be(rb, 12, (uint32_t)at);
+        if (is_v3) put32be(rb, 4092, crc32c_raw(G.j_csum_seed, rb, 4096));
+        batch1[b1_cnt].byte_off = G.part_offset + G.j_map[cur] * 4096ULL;
+        batch1[b1_cnt].buf_va = (uint64_t)(uintptr_t)rb;
+        batch1[b1_cnt].is_write = 1;
+        batch1[b1_cnt].pad = 0;
+        b1_cnt++;
+        rev_blks++;
+        cur = jbd2_next(cur);
+    }
+    uint32_t data_j = jbd2_next(cur);
 
     uint32_t dcur = G.dirty_count;
     while (dcur > 0) {
@@ -2321,6 +2442,8 @@ static int tx_commit(int crash_before_checkpoint, int do_checkpoint, int flush_d
         }
         put32be(G.jsb_buf, 24, seq);
         put32be(G.jsb_buf, 28, tx_start);
+        G.j_incompat |= JBD2_INCOMPAT_REVOKE;
+        put32be(G.jsb_buf, 40, get32be(G.jsb_buf, 40) | JBD2_INCOMPAT_REVOKE);
         jbd2_update_jsb_csum(G.jsb_buf);
     }
 
@@ -2377,7 +2500,11 @@ static int tx_commit(int crash_before_checkpoint, int do_checkpoint, int flush_d
         if (blk_batch_submit(batch2, b2_cnt) != 0) { G.in_tx_commit = 0; return -EIO; }
     }
 
-    G.j_used_blks += (uint32_t)(2 + G.tx_meta_cnt);
+    G.j_used_blks += (uint32_t)(2 + G.tx_meta_cnt) + rev_blks;
+    for (int i = 0; i < G.tx_meta_cnt; i++) G.j_logged[j_logged_slot(G.tx_meta[i])] = G.tx_meta[i] + 1U;
+    int checkpoint_now = do_checkpoint || G.revoke_overflow;    /* more than the records could name */
+    G.revoke_cnt = 0;
+    G.revoke_overflow = 0;
     G.j_seq = seq + 1;
     G.j_cur_blk = jbd2_next(data_j);
     G.j_has_uncheckpointed = 1;
@@ -2392,7 +2519,7 @@ static int tx_commit(int crash_before_checkpoint, int do_checkpoint, int flush_d
     }
 
     uint32_t j_avail = (G.j_maxlen > G.j_first) ? (G.j_maxlen - G.j_first) : 0U;
-    if (do_checkpoint || G.j_used_blks + (uint32_t)MAX_TX_DIRTY + 32U >= j_avail || G.j_used_blks * 2U >= j_avail) {
+    if (checkpoint_now || G.j_used_blks + (uint32_t)(MAX_TX_DIRTY + REVOKE_BLKS) + 32U >= j_avail || G.j_used_blks * 2U >= j_avail) {
         if (checkpoint_journal() != 0) { G.in_tx_commit = 0; return -EIO; }
     }
 
