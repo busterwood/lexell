@@ -666,8 +666,56 @@ fn jitCollLookup(h: mut &js_cage.Heap, collOff: u32, kOff: u32, key: js_val.JsVa
     }
     return -1
 }
-// GC-free direct C-ABI helper for Map.{get,has,set} and Set.{has,add} (returns JS_HOLE on growth/bail -> slow fallback!)
-fn jitCollFast(collBits: int, keyBits: int, valBits: int, natId: int, _d: int, _e: int): int {
+// Pure-integer Date.prototype.get* (Howard Hinnant civil_from_days; zero GC, zero lock!).
+// Packs all 9 fields in 1 u64 (bit 0 = 1 sentinel) so emitDateGetFillHelper populates the 80B DateCache on miss!
+fn jitDateGetFast(mvBits: int, _a: int, _b: int, _c: int, _d: int, _e: int): int {
+    let mv = js_val.intBitsToU64(mvBits)
+    let mf = if js_val.isFloat(mv) { js_val.asFloat(mv) } else if js_val.isInt(mv) { float(js_val.asInt(mv)) } else { return js_val.u64BitsToInt(js_val.JS_NAN) }
+    if mf != mf { return js_val.u64BitsToInt(js_val.JS_NAN) }
+    if mf > 8640000000000000.0f || mf < -8640000000000000.0f { return js_val.u64BitsToInt(js_val.JS_HOLE) }
+    let totalMs = int(mf.floor())
+    var sec = totalMs / 1000; if totalMs - sec * 1000 < 0 { sec -= 1 }
+    var days = sec / 86400; if sec - days * 86400 < 0 { days -= 1 }
+    let rem = sec - days * 86400; let ms = totalMs - sec * 1000
+    var wd = (days + 4) % 7; if wd < 0 { wd += 7 }
+    let z = days + 719468
+    let era = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 }
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = mp + (if mp < 10 { 3 } else { -9 })
+    let yr = yoe + era * 400 + (if m <= 2 { 1 } else { 0 })
+    let packed = (u64(yr + 524288) << 44) | (u64(m - 1) << 40) | (u64(d) << 35) | (u64(wd) << 32) |
+                 (u64(rem / 3600) << 27) | (u64((rem % 3600) / 60) << 21) | (u64(rem % 60) << 15) | (u64(ms) << 5) | u64(2)
+    return js_val.u64BitsToInt(packed)
+}
+// Shared L1i stub: fills 80B DateCache on miss so consecutive getFullYear/getMonth/getDay/getHours/getMinutes/getSeconds hit inline!
+// In: RCX = mvBits, EDX = dcOff (8..72), R15 = TAG_INT. Out: RAX = field JsVal (or JS_NAN / JS_HOLE). Clobbers: RAX,RCX,RDX,R8,R9,R10,R11.
+fn emitDateGetFillHelper(dateGetPackAddr: int, dateCacheAddr: int): []byte {
+    var b = x64_v3.newBuf(256)
+    b.push(x64_v3.RCX); b.push(x64_v3.RDX); b.push(x64_v3.RSI); b.push(x64_v3.RDI); b.push(x64_v3.RBP)
+    b.movRR(x64_v3.RBP, x64_v3.RSP); b.andImm(x64_v3.RSP, -16)
+    b.movRR(x64_v3.RDI, x64_v3.RCX)
+    emitJitCallImm(mut &b, x64_v3.R10, dateGetPackAddr)
+    b.movRR(x64_v3.RSP, x64_v3.RBP); b.pop(x64_v3.RBP); b.pop(x64_v3.RDI); b.pop(x64_v3.RSI); b.pop(x64_v3.RDX); b.pop(x64_v3.RCX)
+    b.mov32RR(x64_v3.R8, x64_v3.RAX); b.and32Imm(x64_v3.R8, 3); b.cmp32Imm(x64_v3.R8, 2); let pOk = b.jccRel32(x64_v3.CC_E); b.ret()
+    b.patchRel32(pOk, b.pos())
+    b.movImm64(x64_v3.R10, js_val.intBitsToU64(dateCacheAddr)); b.movStore64(x64_v3.R10, 0, x64_v3.RCX)
+    b.movRR(x64_v3.R8, x64_v3.RAX); b.shrImm(x64_v3.R8, 44); b.sub32Imm(x64_v3.R8, 524288)
+    b.mov32RR(x64_v3.R9, x64_v3.R8); b.orRR(x64_v3.R9, x64_v3.R15); b.movStore64(x64_v3.R10, 8, x64_v3.R9)
+    b.sub32Imm(x64_v3.R8, 1900); b.orRR(x64_v3.R8, x64_v3.R15); b.movStore64(x64_v3.R10, 16, x64_v3.R8)
+    let shifts: []int = [40, 35, 32, 27, 21, 15, 5]; let masks: []int = [0xF, 0x1F, 7, 0x1F, 0x3F, 0x3F, 0x3FF]
+    for i in 0..7 {
+        b.movRR(x64_v3.R8, x64_v3.RAX); b.shrImm(x64_v3.R8, shifts[i]); b.and32Imm(x64_v3.R8, masks[i])
+        b.orRR(x64_v3.R8, x64_v3.R15); b.movStore64(x64_v3.R10, 24 + i * 8, x64_v3.R8)
+    }
+    b.movLoad64Sib(x64_v3.RAX, x64_v3.R10, x64_v3.RDX, 1, 0); b.ret()
+    return b.bytes
+}
+// GC-free direct C-ABI helper for Map.{get,has,set} and Set.{has,add,delete} (returns JS_HOLE on growth/bail -> slow fallback!)
+fn jitCollFast(collBits: int, keyBits: int, valBits: int, natId: int, bagSym: int, _e: int): int {
     var out = js_val.u64BitsToInt(js_val.JS_HOLE)
     let collVal = js_val.intBitsToU64(collBits)
     if !js_val.isObj(collVal) { return out }
@@ -690,9 +738,16 @@ fn jitCollFast(collBits: int, keyBits: int, valBits: int, natId: int, _d: int, _
             if natId == int(js_vm.NAT_WM_HAS) { out = js_val.u64BitsToInt(js_val.valBool(h.weakMapHas(wi, keyVal))); return }
             h.weakMapSet(wi, keyVal, valVal); out = collBits; return
         }
-        let isSet = natId == int(js_vm.NAT_SET_HAS) || natId == int(js_vm.NAT_SET_ADD)
-        if (isSet && sid != js_cage.SCHEMA_SET) || (!isSet && sid != js_cage.SCHEMA_MAP) || h.readInlineProp(cOff, 2) != js_val.JS_UNDEF { return }
-        let kArr = h.readInlineProp(cOff, 0); if !js_val.isObj(kArr) { return }
+        let isSet = natId == int(js_vm.NAT_SET_HAS) || natId == int(js_vm.NAT_SET_ADD) || natId == int(js_vm.NAT_SET_DELETE)
+        if (isSet && sid != js_cage.SCHEMA_SET) || (!isSet && sid != js_cage.SCHEMA_MAP) { return }
+        let bagV = h.readInlineProp(cOff, 2)
+        if bagV != js_val.JS_UNDEF && (bagSym == 0 || !js_val.isObj(bagV) || h.getOwnProp(js_val.asObjOff(bagV), u32(bagSym)) != js_val.JS_HOLE) { return }
+        let kArr = h.readInlineProp(cOff, 0)
+        if !js_val.isObj(kArr) {
+            if natId == int(js_vm.NAT_MAP_GET) { out = js_val.u64BitsToInt(js_val.JS_UNDEF) }
+            else if natId == int(js_vm.NAT_MAP_HAS) || natId == int(js_vm.NAT_SET_HAS) || natId == int(js_vm.NAT_SET_DELETE) { out = js_val.u64BitsToInt(js_val.JS_FALSE) }
+            return
+        }
         let kOff = js_val.asObjOff(kArr)
         if natId == int(js_vm.NAT_MAP_GET) {
             let vArr = h.readInlineProp(cOff, 1)
@@ -704,6 +759,14 @@ fn jitCollFast(collBits: int, keyBits: int, valBits: int, natId: int, _d: int, _
             out = js_val.u64BitsToInt(js_val.valBool(jitCollLookup(h, cOff, kOff, keyVal) >= 0)); return
         }
         let normKey = if keyVal == js_val.SIGN_BIT { js_val.valInt(i32(0)) } else { keyVal }
+        if natId == int(js_vm.NAT_SET_DELETE) {
+            let idx = jitCollLookup(h, cOff, kOff, normKey)
+            if idx < 0 { out = js_val.u64BitsToInt(js_val.JS_FALSE); return }
+            h.arraySet(kOff, idx, js_val.JS_TOMBSTONE)
+            let sz = int(js_val.asInt(h.readInlineProp(cOff, 1)))
+            if sz > 0 { h.writeInlineProp(cOff, 1, js_val.valInt(i32(sz - 1))) }
+            out = js_val.u64BitsToInt(js_val.JS_TRUE); return
+        }
         var vOff = u32(0)
         if !isSet {
             let vArr = h.readInlineProp(cOff, 1); if !js_val.isObj(vArr) { return }
@@ -986,6 +1049,7 @@ const MAP_PRIV_ANON: int  = 34
 pub const JIT_ARENA_SIZE: int   = 256 * 1024 * 1024 // 256 MiB Two-Cursor Hot/Cold Arena (MAP_NORESERVE)
 pub const FN_TABLE_SLOTS: int   = 65536
 pub const FN_TABLE_BYTES: int   = FN_TABLE_SLOTS * 16
+const JIT_META_DATE_GET_FN: int   = FN_TABLE_SLOTS * 2 - 54
 const JIT_META_MPV_MAJ: int       = FN_TABLE_SLOTS * 2 - 53
 const JIT_META_MPV_CAGE: int      = FN_TABLE_SLOTS * 2 - 52
 const JIT_META_DOM_MISS_FN: int   = FN_TABLE_SLOTS * 2 - 51
@@ -996,71 +1060,28 @@ const JIT_META_DOM_MISS_P0: int   = FN_TABLE_SLOTS * 2 - 40
 const JIT_META_BG_INFLIGHT: int   = FN_TABLE_SLOTS * 2 - 36
 
 // Slow-path bridge operation IDs
-const SLOW_ADD: int         = 1
-const SLOW_SUB: int         = 2
-const SLOW_MUL: int         = 3
-const SLOW_DIV: int         = 4
-const SLOW_MOD: int         = 5
-const SLOW_NEG: int         = 6
-const SLOW_BIT_AND: int     = 7
-const SLOW_BIT_OR: int      = 8
-const SLOW_BIT_XOR: int     = 9
-const SLOW_BIT_NOT: int     = 10
-const SLOW_SHL: int         = 11
-const SLOW_SHR: int         = 12
-const SLOW_USHR: int        = 13
-const SLOW_EQ_STRICT: int   = 14
-const SLOW_EQ_LOOSE: int    = 15
-const SLOW_LT: int          = 16
-const SLOW_LE: int          = 17
-const SLOW_TYPEOF: int      = 18
-const SLOW_TRUTHY: int      = 19
-const SLOW_LD_PROP: int     = 20
-const SLOW_ST_PROP: int     = 21
-const SLOW_LD_GLOBAL: int   = 22
-const SLOW_ST_GLOBAL: int   = 23
-const SLOW_LD_ELEM: int     = 24
-const SLOW_ST_ELEM: int     = 25
-const SLOW_DEL_PROP: int    = 26
-const SLOW_NEW_OBJ: int     = 27
-const SLOW_NEW_ARR: int     = 28
-const SLOW_CALL_DIRECT: int = 29
-const SLOW_CALL_METH: int   = 30
-const SLOW_CALL_GEN: int    = 31
-const SLOW_NEW_CALL: int    = 32
-const SLOW_NEW_ENV: int     = 33
-const SLOW_LD_CALLEE_ENV: int = 34
-const SLOW_LD_UPVAL: int    = 35
-const SLOW_ST_UPVAL: int    = 36
-const SLOW_MAKE_CLOSURE: int = 37
-const SLOW_THROW: int       = 38
-const SLOW_CALL_NAT: int    = 39
-const SLOW_CALL_METH_FN: int = 40
-const SLOW_IN: int           = 41
-const SLOW_INSTANCEOF: int   = 42
-const SLOW_FOR_IN_KEYS: int  = 43
-const SLOW_CLEAR_EXC: int    = 44
-const SLOW_NEW_REGEXP: int   = 45
-const SLOW_EVAL: int         = 46
-const SLOW_RECOMPILE: int    = 47
-const SLOW_LD_ARGUMENTS: int = 48
-const SLOW_DEF_ACCESSOR: int = 49
-const SLOW_CALL_NAT_NEW: int = 50
-const SLOW_INTRINSIC: int      = 51
-const SLOW_STACK_OVERFLOW: int = 53
-const SLOW_QUOTA_CHECK: int    = 54
-const SLOW_LD_PROP_SYM: int    = 55
-const SLOW_GT: int             = 56
-const SLOW_GE: int             = 57
-const SLOW_DEOPT: int          = 58
-const SLOW_L2_TIERUP: int      = 59
-const SLOW_STR_SUB: int        = 60
-const SLOW_NURSERY_GC: int     = 61
-const SLOW_L2_OSR: int         = 62
-const SLOW_L2_MAT_VOBJ: int    = 63
-const SLOW_L2_DEOPT_DESC: int  = 64
-const SLOW_INC: int            = 65
-const SLOW_DEC: int            = 66
+const SLOW_ADD: int = 1; const SLOW_SUB: int = 2; const SLOW_MUL: int = 3
+const SLOW_DIV: int = 4; const SLOW_MOD: int = 5; const SLOW_NEG: int = 6
+const SLOW_BIT_AND: int = 7; const SLOW_BIT_OR: int = 8; const SLOW_BIT_XOR: int = 9
+const SLOW_BIT_NOT: int = 10; const SLOW_SHL: int = 11; const SLOW_SHR: int = 12
+const SLOW_USHR: int = 13; const SLOW_EQ_STRICT: int = 14; const SLOW_EQ_LOOSE: int = 15
+const SLOW_LT: int = 16; const SLOW_LE: int = 17; const SLOW_TYPEOF: int = 18
+const SLOW_TRUTHY: int = 19; const SLOW_LD_PROP: int = 20; const SLOW_ST_PROP: int = 21
+const SLOW_LD_GLOBAL: int = 22; const SLOW_ST_GLOBAL: int = 23; const SLOW_LD_ELEM: int = 24
+const SLOW_ST_ELEM: int = 25; const SLOW_DEL_PROP: int = 26; const SLOW_NEW_OBJ: int = 27
+const SLOW_NEW_ARR: int = 28; const SLOW_CALL_DIRECT: int = 29; const SLOW_CALL_METH: int = 30
+const SLOW_CALL_GEN: int = 31; const SLOW_NEW_CALL: int = 32; const SLOW_NEW_ENV: int = 33
+const SLOW_LD_CALLEE_ENV: int = 34; const SLOW_LD_UPVAL: int = 35; const SLOW_ST_UPVAL: int = 36
+const SLOW_MAKE_CLOSURE: int = 37; const SLOW_THROW: int = 38; const SLOW_CALL_NAT: int = 39
+const SLOW_CALL_METH_FN: int = 40; const SLOW_IN: int = 41; const SLOW_INSTANCEOF: int = 42
+const SLOW_FOR_IN_KEYS: int = 43; const SLOW_CLEAR_EXC: int = 44; const SLOW_NEW_REGEXP: int = 45
+const SLOW_EVAL: int = 46; const SLOW_RECOMPILE: int = 47
+const SLOW_LD_ARGUMENTS: int = 48; const SLOW_DEF_ACCESSOR: int = 49; const SLOW_CALL_NAT_NEW: int = 50
+const SLOW_INTRINSIC: int = 51; const SLOW_STACK_OVERFLOW: int = 53; const SLOW_QUOTA_CHECK: int = 54
+const SLOW_LD_PROP_SYM: int = 55; const SLOW_GT: int = 56; const SLOW_GE: int = 57
+const SLOW_DEOPT: int = 58; const SLOW_L2_TIERUP: int = 59; const SLOW_STR_SUB: int = 60
+const SLOW_NURSERY_GC: int = 61; const SLOW_L2_OSR: int = 62; const SLOW_L2_MAT_VOBJ: int = 63
+const SLOW_L2_DEOPT_DESC: int = 64; const SLOW_INC: int = 65; const SLOW_DEC: int = 66
 
 // TypeCtx abstract types
 const TY_UNK: byte   = 0
@@ -1115,97 +1136,34 @@ type DirectCallRec = record {
 }
 
 pub type JitEngine = record {
-    pub arena: ptr
-    pub arenaRw: ptr
-    pub arenaAddr: int
-    pub arenaFd: i32
-    pub dualWx: bool
-    pub hotCursor: int
-    pub coldCursor: int
-    pub fnTable: ptr
-    pub fnTableAddr: int
-    pub l2Budgets: ptr
-    pub l2BudgetsAddr: int
-    pub hasOwnCache: ptr
-    pub hasOwnCacheAddr: int
-    pub excFlagAddr: int
-    pub rngStateAddr: int
-    pub dateCacheAddr: int
-    pub trampolinePtr: ptr
-    pub trampolineAddr: int
-    pub bridgeAddr: int
-    pub taLoadOtherAddr: int
-    pub taStoreOtherAddr: int
-    pub ldElemFastAddr: int
-    pub ldElemFastIntAddr: int
-    pub stElemFastAddr: int
-    pub stElemFastIntAddr: int
-    pub stElemStrFastAddr: int
-    pub arrPushGrowAddr: int
-    pub ldPropColdAddr: int
-    pub domGetFastAddr: int
-    pub domSetFastAddr: int
-    pub domMethFastAddr: int
-    pub directNatCallAddr: int
-    pub stPropSlowAddr: int
-    pub fastStrAddAddr: int
-    pub fastStrEqAddr: int
-    pub mathSinAddr: int
-    pub mathCosAddr: int
-    pub mathPowAddr: int
-    pub mathLogAddr: int
-    pub mathRoundAddr: int
-    pub mathFmodAddr: int
-    pub mathSinF64Addr: int
-    pub mathCosF64Addr: int
-    pub mathPowF64Addr: int
-    pub mathLogF64Addr: int
-    pub mathRoundF64Addr: int
-    pub mathFmodF64Addr: int
-    pub strCharCodeAtAddr: int
-    pub strUtf16LenAddr: int
-    pub strIndexOfAddr: int
-    pub strCmpFastAddr: int
-    pub strSubLongAddr: int
-    pub sbAppendSlowAddr: int
-    pub sbFinishAddr: int
-    pub ldElemStrFastAddr: int
-    pub stElemDictFastAddr: int
-    pub stPropColdFastAddr: int
-    pub intToStrFastAddr: int
-    pub strCtorFastAddr: int
-    pub parseIntStrAddr: int
-    pub arrSplice2Addr: int
-    pub newTaFastAddr: int
-    pub reTestFastAddr: int
-    pub reExecFastAddr: int
-    pub reReplaceFastAddr: int
-    pub symForKeyValAddr: int
-    pub hasOwnPropFastAddr: int
-    pub collFastAddr: int
-    pub t2PromoteArrAddr: int
-    pub slotRepsPtrAddr: int
-    pub slotRepUpdateAddr: int
-    pub slotRepJoinAddr: int
+    pub arena: ptr; pub arenaRw: ptr; pub arenaAddr: int; pub arenaFd: i32; pub dualWx: bool
+    pub hotCursor: int; pub coldCursor: int
+    pub fnTable: ptr; pub fnTableAddr: int; pub l2Budgets: ptr; pub l2BudgetsAddr: int
+    pub hasOwnCache: ptr; pub hasOwnCacheAddr: int
+    pub excFlagAddr: int; pub rngStateAddr: int; pub dateCacheAddr: int
+    pub trampolinePtr: ptr; pub trampolineAddr: int; pub bridgeAddr: int
+    pub taLoadOtherAddr: int; pub taStoreOtherAddr: int
+    pub ldElemFastAddr: int; pub ldElemFastIntAddr: int
+    pub stElemFastAddr: int; pub stElemFastIntAddr: int; pub stElemStrFastAddr: int
+    pub arrPushGrowAddr: int; pub ldPropColdAddr: int
+    pub domGetFastAddr: int; pub domSetFastAddr: int; pub domMethFastAddr: int
+    pub directNatCallAddr: int; pub stPropSlowAddr: int; pub fastStrAddAddr: int; pub fastStrEqAddr: int
+    pub mathSinAddr: int; pub mathCosAddr: int; pub mathPowAddr: int; pub mathLogAddr: int; pub mathRoundAddr: int; pub mathFmodAddr: int
+    pub mathSinF64Addr: int; pub mathCosF64Addr: int; pub mathPowF64Addr: int; pub mathLogF64Addr: int; pub mathRoundF64Addr: int; pub mathFmodF64Addr: int
+    pub strCharCodeAtAddr: int; pub strUtf16LenAddr: int; pub strIndexOfAddr: int; pub strCmpFastAddr: int; pub strSubLongAddr: int
+    pub sbAppendSlowAddr: int; pub sbFinishAddr: int
+    pub ldElemStrFastAddr: int; pub stElemDictFastAddr: int; pub stPropColdFastAddr: int
+    pub intToStrFastAddr: int; pub strCtorFastAddr: int; pub parseIntStrAddr: int
+    pub arrSplice2Addr: int; pub newTaFastAddr: int
+    pub reTestFastAddr: int; pub reExecFastAddr: int; pub reReplaceFastAddr: int
+    pub symForKeyValAddr: int; pub hasOwnPropFastAddr: int; pub collFastAddr: int
+    pub t2PromoteArrAddr: int; pub slotRepsPtrAddr: int; pub slotRepUpdateAddr: int; pub slotRepJoinAddr: int
     pub pendingDirectCalls: []DirectCallRec
-    pub compiledCount: int
-    pub l2CompiledCount: int
-    pub l2CompileNs: int
-    pub inlinedLeaves: int
-    pub avx2Pics: int
-    pub t2Loops: int
-    pub bridgeCalls: int
-    pub bridgeOps: []int
-    pub arenaFull: bool
-    pub disableT2: bool
-    pub lastF64PromoteEpoch: int
-    pub lastF64PromotedIdx: int
-    pub l2Scratch: js_l2.L2Scratch
-    pub t1Hb: x64_v3.Buf
-    pub t1Cb: x64_v3.Buf
-    pub bgL2: js_l2_bg.L2BgWorker
-    pub syncL2: bool
-    pub bgPollTick: int
+    pub compiledCount: int; pub l2CompiledCount: int; pub l2CompileNs: int; pub inlinedLeaves: int
+    pub avx2Pics: int; pub t2Loops: int; pub bridgeCalls: int; pub bridgeOps: []int
+    pub arenaFull: bool; pub disableT2: bool; pub lastF64PromoteEpoch: int; pub lastF64PromotedIdx: int
+    pub l2Scratch: js_l2.L2Scratch; pub t1Hb: x64_v3.Buf; pub t1Cb: x64_v3.Buf
+    pub bgL2: js_l2_bg.L2BgWorker; pub syncL2: bool; pub bgPollTick: int
 }
 
 // Active VM & JIT context for C-ABI slow-path callbacks and Tier-0 -> Tier-1 re-entrant dispatch,
@@ -3943,14 +3901,17 @@ pub fn newJitEngine(): JitEngine {
     if l2BudgetsAddr == 0 || l2BudgetsAddr == -1 { panic("js_jit: l2Budgets mmap failed") }
     // Seed inline xorshift64 RNG state in reserved slot at fnTableAddr + FN_TABLE_BYTES - 32
     js_cage.pokeU64(fnTable, FN_TABLE_SLOTS * 2 - 4, u64(0x2545F4914F6CDD1D))
-    // Initialize shared 80B DateCache sentinel key to JS_NAN at fnTableAddr + FN_TABLE_BYTES - 128
-    js_cage.pokeU64(fnTable, FN_TABLE_SLOTS * 2 - 16, js_val.JS_NAN)
+    // Initialize shared 80B DateCache sentinel key to JS_HOLE at fnTableAddr + FN_TABLE_BYTES - 128 (never matches NaN!)
+    js_cage.pokeU64(fnTable, FN_TABLE_SLOTS * 2 - 16, js_val.JS_HOLE)
+    let dateFillCode = emitDateGetFillHelper(cBridgeAddr(jitDateGetFast), fnTableAddr + FN_TABLE_BYTES - 128)
 
     // Emit root entry trampoline + shared L1i-resident TypedArray helpers via RW aperture!
     var stubCur = 0
     let tramp = emitRootTrampoline()
     let _trOff = placeStub(arenaRw, mut &stubCur, &tramp)
     let taLdCode = emitTaLoadOtherHelper(); let taLdOff = placeStub(arenaRw, mut &stubCur, &taLdCode)
+    let dateFillOff = placeStub(arenaRw, mut &stubCur, &dateFillCode)
+    js_cage.pokeU64(fnTable, JIT_META_DATE_GET_FN, js_val.intBitsToU64(arenaAddr + dateFillOff))
     let taStCode = emitTaStoreOtherHelper(); let taStOff = placeStub(arenaRw, mut &stubCur, &taStCode)
     let hstrFlatPtrAddr = fnTableAddr + FN_TABLE_BYTES - 192
     let ldElemH = emitLdElemFastHelper(hstrFlatPtrAddr); let ldElemIntOff = ldElemH.intOff
@@ -6230,12 +6191,13 @@ fn emitNativeDispatchChecks(jit: &JitEngine, cb: mut &x64_v3.Buf, hotLinks: mut 
         cb.cmp32Imm(x64_v3.R12, int(js_vm.NAT_MAP_SET)); let pCm2 = cb.jccRel32(x64_v3.CC_E)
         cb.cmp32Imm(x64_v3.R12, int(js_vm.NAT_MAP_HAS)); let pCm3 = cb.jccRel32(x64_v3.CC_E)
         cb.cmp32Imm(x64_v3.R12, int(js_vm.NAT_SET_ADD)); let pCm4 = cb.jccRel32(x64_v3.CC_E)
+        cb.cmp32Imm(x64_v3.R12, int(js_vm.NAT_SET_DELETE)); let pCm5 = cb.jccRel32(x64_v3.CC_E)
         cb.cmp32Imm(x64_v3.R12, int(js_vm.NAT_SET_HAS)); let pNotCm = cb.jccRel32(x64_v3.CC_NE)
-        patchJitAll(mut &cb, &[pCm1, pCm2, pCm3, pCm4], cb.pos())
+        patchJitAll(mut &cb, &[pCm1, pCm2, pCm3, pCm4, pCm5], cb.pos())
         emitT1CAbiSave(cb); cb.movLoad64(x64_v3.RDI, x64_v3.RBX, winBytes)
         if argc >= 1 { cb.movLoad64(x64_v3.RSI, x64_v3.RBX, winBytes + 8) } else { cb.movImm64(x64_v3.RSI, js_val.JS_UNDEF) }
         if argc >= 2 { cb.movLoad64(x64_v3.RDX, x64_v3.RBX, winBytes + 16) } else { cb.movImm64(x64_v3.RDX, js_val.JS_UNDEF) }
-        cb.mov32RR(x64_v3.RCX, x64_v3.R12); emitJitCallImm(mut &cb, x64_v3.R10, jit.collFastAddr); emitT1CAbiRestore(cb)
+        cb.mov32RR(x64_v3.RCX, x64_v3.R12); cb.xor32RR(x64_v3.R8, x64_v3.R8); emitJitCallImm(mut &cb, x64_v3.R10, jit.collFastAddr); emitT1CAbiRestore(cb)
         emitJitCmpImm64(mut &cb, x64_v3.R9, x64_v3.RAX, js_val.JS_HOLE); append(mut &fallJumps, cb.jccRel32(x64_v3.CC_E))
         emitT1HotJmp(cb, hotLinks, allDone); cb.patchRel32(pNotCm, cb.pos())
     }
@@ -8093,10 +8055,15 @@ fn emitBytecodeStream(
                                 else { 72 }
                     hb.movLoad64Sib(x64_v3.RCX, x64_v3.R14, x64_v3.RDX, 1, 8)
                     hb.movImm64(x64_v3.R10, js_val.intBitsToU64(jit.dateCacheAddr))
-                    hb.movLoad64(x64_v3.R8, x64_v3.R10, 0)
-                    hb.cmpRR(x64_v3.RCX, x64_v3.R8)
-                    pMissD = hb.jccRel32(x64_v3.CC_NE)
-                    hb.movLoad64(x64_v3.RAX, x64_v3.R10, dcOff)
+                    hb.movLoad64(x64_v3.R8, x64_v3.R10, 0); hb.cmpRR(x64_v3.RCX, x64_v3.R8)
+                    let pDcHit = hb.jccRel32(x64_v3.CC_E)
+                    hb.movImm32(x64_v3.RDX, dcOff)
+                    hb.movImm64(x64_v3.R10, js_val.intBitsToU64(jit.fnTableAddr + JIT_META_DATE_GET_FN * 8))
+                    hb.movLoad64(x64_v3.R10, x64_v3.R10, 0); hb.callReg(x64_v3.R10)
+                    emitJitCmpImm64(mut &hb, x64_v3.R9, x64_v3.RAX, js_val.JS_HOLE); pMissD = hb.jccRel32(x64_v3.CC_E)
+                    let pDcEnd = hb.jmpRel32()
+                    hb.patchRel32(pDcHit, hb.pos()); hb.movLoad64(x64_v3.RAX, x64_v3.R10, dcOff)
+                    hb.patchRel32(pDcEnd, hb.pos())
                 }
                 let allDoneD = hb.pos()
                 let coldD = cb.pos()
@@ -8529,7 +8496,7 @@ fn emitBytecodeStream(
                 let cSl = vm.ics.getSlot(icBase, bx, 0)
                 let cNat = if (cSl & u16(0x8000)) != u16(0) { u32(cSl & u16(0x7FFF)) } else { u32(0) }
                 let isMapOp = cSh == js_cage.SCHEMA_MAP && (cNat == js_vm.NAT_MAP_GET || cNat == js_vm.NAT_MAP_HAS || cNat == js_vm.NAT_MAP_SET)
-                let isSetOp = cSh == js_cage.SCHEMA_SET && (cNat == js_vm.NAT_SET_HAS || cNat == js_vm.NAT_SET_ADD)
+                let isSetOp = cSh == js_cage.SCHEMA_SET && (cNat == js_vm.NAT_SET_HAS || cNat == js_vm.NAT_SET_ADD || cNat == js_vm.NAT_SET_DELETE)
                 if isMapOp || isSetOp {
                     let cProtoOff = if isMapOp { vm.h.mapProtoOff } else { vm.h.setProtoOff }
                     let cpInfo = js_l2.protoNativeSlotInfo(vm, cProtoOff, methSym, cNat)
@@ -8538,9 +8505,6 @@ fn emitBytecodeStream(
                         hb.movLoad64(x64_v3.RDX, x64_v3.RBX, winBytes)
                         append(mut &cmMiss, emitObjTagCheck(hb, x64_v3.RDX, x64_v3.RDX))
                         hb.cmpMem32ImmSib(x64_v3.R14, x64_v3.RDX, 1, 0, int(cSh))
-                        append(mut &cmMiss, hb.jccRel32(x64_v3.CC_NE))
-                        hb.movLoad64Sib(x64_v3.R8, x64_v3.R14, x64_v3.RDX, 1, 24)
-                        emitJitCmpImm64(mut &hb, x64_v3.R9, x64_v3.R8, js_val.JS_UNDEF)
                         append(mut &cmMiss, hb.jccRel32(x64_v3.CC_NE))
                         hb.cmpMem32Imm(x64_v3.R14, int(cProtoOff), int(js_cage.SCHEMA_DICT))
                         append(mut &cmMiss, hb.jccRel32(x64_v3.CC_E))
@@ -8551,7 +8515,7 @@ fn emitBytecodeStream(
                         hb.movLoad64(x64_v3.RDI, x64_v3.RBX, winBytes)
                         if argc >= 1 { hb.movLoad64(x64_v3.RSI, x64_v3.RBX, winBytes + 8) } else { hb.movImm64(x64_v3.RSI, js_val.JS_UNDEF) }
                         if argc >= 2 { hb.movLoad64(x64_v3.RDX, x64_v3.RBX, winBytes + 16) } else { hb.movImm64(x64_v3.RDX, js_val.JS_UNDEF) }
-                        hb.movImm32(x64_v3.RCX, int(cNat))
+                        hb.movImm32(x64_v3.RCX, int(cNat)); hb.movImm32(x64_v3.R8, int(js_val.u32BitsToI32(methSym)))
                         emitJitCallImm(mut &hb, x64_v3.R10, jit.collFastAddr)
                         hb.movRR(x64_v3.RSP, x64_v3.RBP); hb.pop(x64_v3.RBP); hb.pop(x64_v3.RDI); hb.pop(x64_v3.RSI)
                         emitJitCmpImm64(mut &hb, x64_v3.R9, x64_v3.RAX, js_val.JS_HOLE)
@@ -8644,6 +8608,15 @@ fn emitBytecodeStream(
                 cb.cmpMem32Imm(x64_v3.R14, int(js_cage.CAGE_ARR_PROTO_DIRTY_OFF), 0)
                 let pArrDirty = cb.jccRel32(x64_v3.CC_NE)
                 cb.patchRel32(pNotArrNat, cb.pos())
+                cb.cmpMem32ImmSib(x64_v3.R14, x64_v3.RDX, 1, 0, int(js_cage.SCHEMA_SET))
+                let pIsCB1 = cb.jccRel32(x64_v3.CC_E)
+                cb.cmpMem32ImmSib(x64_v3.R14, x64_v3.RDX, 1, 0, int(js_cage.SCHEMA_MAP))
+                let pNotCB = cb.jccRel32(x64_v3.CC_NE)
+                cb.patchRel32(pIsCB1, cb.pos())
+                cb.movLoad64Sib(x64_v3.R8, x64_v3.R14, x64_v3.RDX, 1, 24)
+                emitJitCmpImm64(mut &cb, x64_v3.R9, x64_v3.R8, js_val.JS_UNDEF)
+                let pCollHasBag = cb.jccRel32(x64_v3.CC_NE)
+                cb.patchRel32(pNotCB, cb.pos())
                 cb.and32Imm(x64_v3.RCX, 0x7FFF)
                 cb.movLoad64(x64_v3.R8, x64_v3.R13, bx * 64 + 56)
                 cb.movStore64(x64_v3.RBX, winBytes - 24, x64_v3.R8)
@@ -8762,7 +8735,7 @@ fn emitBytecodeStream(
                 append(coldLinks, ColdLink{hotPatchAt: pUncomp, coldTarget: coldMiss})
                 patchJitAll(mut &cb, &[pNotOwnDyn, pOwnBad1, pOwnBad2, pOwnBad3], coldMiss)
                 patchJitAll(mut &cb, &ownDynMiss, coldMiss)
-                patchJitAll(mut &cb, &[pArrDirty, pOwnBad4, pOwnBad5, pOwnBad6, pOwnBad7, pOwnBad8, pOwnBad9, pOwnNatBad1, pOwnNatBad2, pNotDomEl, pHasExp, pHostEp, pHostPNotObj, pHostMiss], coldMiss)
+                patchJitAll(mut &cb, &[pArrDirty, pCollHasBag, pOwnBad4, pOwnBad5, pOwnBad6, pOwnBad7, pOwnBad8, pOwnBad9, pOwnNatBad1, pOwnNatBad2, pNotDomEl, pHasExp, pHostEp, pHostPNotObj, pHostMiss], coldMiss)
                 emitMegaMethCallStub(jit, cb, hotLinks, vm.h.megaMethAddr, vm.h.megaPropAddr, fnId, methSym, strNatId, numNatId, winBytes, argc, allDone)
                 emitT1DomMethCheck(cb, jit, hotLinks, fnId, methSym, winBytes, argc, allDone)
                 cb.addImm(x64_v3.RBX, winBytes)
@@ -8999,29 +8972,43 @@ fn emitBytecodeStream(
                 append(hotLinks, HotLink{coldPatchAt: cb.jccRel32(x64_v3.CC_NE), hotTarget: ready7})
                 cb.patchRel32(pToCN, cb.pos())
             }
-            let pSkipTa = if b == 1 && jit.newTaFastAddr != 0 { cb.jmpRel32() } else { -1 }
-            if b == 1 && jit.newTaFastAddr != 0 {
-                // Direct bridge-free TypedArray(intLen) fast path in cold buffer (kills 67.8K SLOW_NEW_CALL in Gameboy!)
+            let hasColdNew12 = (b == 1 && jit.newTaFastAddr != 0) || b == 2
+            let pSkipTa = if hasColdNew12 { cb.jmpRel32() } else { -1 }
+            if hasColdNew12 {
+                // Direct bridge-free TypedArray(intLen), new Date(ms), and new Proxy(t, h) fast paths in cold buffer
                 append(coldLinks, ColdLink{hotPatchAt: pNotClo, coldTarget: cb.pos()})
                 cb.cmpMem32ImmSib(x64_v3.R14, x64_v3.RDX, 1, 0, int(js_cage.SCHEMA_NATIVE_FN)); let pTaB0 = cb.jccRel32(x64_v3.CC_NE)
                 cb.movLoad32Sib(x64_v3.RCX, x64_v3.R14, x64_v3.RDX, 1, 4)
-                cb.cmp32Imm(x64_v3.RCX, int(js_vm.NAT_ARRAY_CTOR)); let pIsArrC = cb.jccRel32(x64_v3.CC_E)
-                cb.sub32Imm(x64_v3.RCX, int(js_vm.NAT_TA_I8)); cb.cmp32Imm(x64_v3.RCX, 8); let pTaB1 = cb.jccRel32(x64_v3.CC_A)
-                let pTaKindOk = cb.jmpRel32()
-                cb.patchRel32(pIsArrC, cb.pos()); cb.movImm32(x64_v3.RCX, -1)
-                cb.patchRel32(pTaKindOk, cb.pos())
-                cb.movLoad64(x64_v3.R8, x64_v3.RBX, winBytes + 8); cb.movRR(x64_v3.R9, x64_v3.R8); cb.xorRR(x64_v3.R9, x64_v3.R15); cb.shrImm(x64_v3.R9, 48); let pTaB2 = cb.jccRel32(x64_v3.CC_NE)
-                cb.push(x64_v3.RSI); cb.push(x64_v3.RDI); cb.push(x64_v3.RBP); cb.movRR(x64_v3.RBP, x64_v3.RSP); cb.andImm(x64_v3.RSP, -16); cb.vzeroupper()
-                cb.mov32RR(x64_v3.RDI, x64_v3.RCX); cb.mov32RR(x64_v3.RSI, x64_v3.R8); emitJitCallImm(mut &cb, x64_v3.R10, jit.newTaFastAddr)
-                cb.movRR(x64_v3.RSP, x64_v3.RBP); cb.pop(x64_v3.RBP); cb.pop(x64_v3.RDI); cb.pop(x64_v3.RSI)
-                emitJitCmpImm64(mut &cb, x64_v3.R11, x64_v3.RAX, js_val.JS_HOLE); let pTaB3 = cb.jccRel32(x64_v3.CC_E)
-                append(hotLinks, HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: afterNew})
-                let taMiss = cb.pos(); cb.patchRel32(pTaB0, taMiss); cb.patchRel32(pTaB1, taMiss); cb.patchRel32(pTaB2, taMiss); cb.patchRel32(pTaB3, taMiss)
+                var dtBail: []int = []
+                if b == 2 {
+                    cb.cmp32Imm(x64_v3.RCX, int(js_vm.NAT_PROXY_CTOR)); append(mut &dtBail, cb.jccRel32(x64_v3.CC_NE))
+                    js_l2.emitNewProxy2Fast(mut &cb, winBytes + 8, mut &dtBail)
+                    append(hotLinks, HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: afterNew})
+                    patchJitAll(mut &cb, &dtBail, cb.pos()); cb.patchRel32(pTaB0, cb.pos())
+                } else {
+                    cb.cmp32Imm(x64_v3.RCX, int(js_vm.NAT_DATE_CTOR)); let pNotDate1 = cb.jccRel32(x64_v3.CC_NE)
+                    js_l2.emitNewDate1Fast(mut &cb, winBytes + 8, mut &dtBail)
+                    append(hotLinks, HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: afterNew})
+                    patchJitAll(mut &cb, &dtBail, cb.pos())
+                    cb.patchRel32(pNotDate1, cb.pos())
+                    cb.cmp32Imm(x64_v3.RCX, int(js_vm.NAT_ARRAY_CTOR)); let pIsArrC = cb.jccRel32(x64_v3.CC_E)
+                    cb.sub32Imm(x64_v3.RCX, int(js_vm.NAT_TA_I8)); cb.cmp32Imm(x64_v3.RCX, 8); let pTaB1 = cb.jccRel32(x64_v3.CC_A)
+                    let pTaKindOk = cb.jmpRel32()
+                    cb.patchRel32(pIsArrC, cb.pos()); cb.movImm32(x64_v3.RCX, -1)
+                    cb.patchRel32(pTaKindOk, cb.pos())
+                    cb.movLoad64(x64_v3.R8, x64_v3.RBX, winBytes + 8); cb.movRR(x64_v3.R9, x64_v3.R8); cb.xorRR(x64_v3.R9, x64_v3.R15); cb.shrImm(x64_v3.R9, 48); let pTaB2 = cb.jccRel32(x64_v3.CC_NE)
+                    cb.push(x64_v3.RSI); cb.push(x64_v3.RDI); cb.push(x64_v3.RBP); cb.movRR(x64_v3.RBP, x64_v3.RSP); cb.andImm(x64_v3.RSP, -16); cb.vzeroupper()
+                    cb.mov32RR(x64_v3.RDI, x64_v3.RCX); cb.mov32RR(x64_v3.RSI, x64_v3.R8); emitJitCallImm(mut &cb, x64_v3.R10, jit.newTaFastAddr)
+                    cb.movRR(x64_v3.RSP, x64_v3.RBP); cb.pop(x64_v3.RBP); cb.pop(x64_v3.RDI); cb.pop(x64_v3.RSI)
+                    emitJitCmpImm64(mut &cb, x64_v3.R11, x64_v3.RAX, js_val.JS_HOLE); let pTaB3 = cb.jccRel32(x64_v3.CC_E)
+                    append(hotLinks, HotLink{coldPatchAt: cb.jmpRel32(), hotTarget: afterNew})
+                    patchJitAll(mut &cb, &[pTaB0, pTaB1, pTaB2, pTaB3], cb.pos())
+                }
             }
             let coldNew = cb.pos()
             if pSkipTa >= 0 { cb.patchRel32(pSkipTa, coldNew) }
             if rfA == 0 { append(coldLinks, ColdLink{hotPatchAt: pFull3, coldTarget: coldNew}); append(coldLinks, ColdLink{hotPatchAt: pFull7, coldTarget: coldNew}) }
-            if !(b == 1 && jit.newTaFastAddr != 0) { append(coldLinks, ColdLink{hotPatchAt: pNotClo, coldTarget: coldNew}) }
+            if !hasColdNew12 { append(coldLinks, ColdLink{hotPatchAt: pNotClo, coldTarget: coldNew}) }
             append(coldLinks, ColdLink{hotPatchAt: pTag, coldTarget: coldNew})
             append(coldLinks, ColdLink{hotPatchAt: pOob, coldTarget: coldNew}); append(coldLinks, ColdLink{hotPatchAt: pFwdZero, coldTarget: coldNew})
             append(coldLinks, ColdLink{hotPatchAt: pFwdSidOob, coldTarget: coldNew}); append(coldLinks, ColdLink{hotPatchAt: pFwdMiss, coldTarget: coldNew})
@@ -10429,96 +10416,46 @@ pub fn (jit: mut &JitEngine) compileL2Fn(vm: mut &js_vm.Vm, fnId: int, liveFrame
     vm.functions[fnId].frameSize = u16(baseFrameSz)
 
     let l2Ctx = js_l2.L2JitCtx{
-        bridgeAddr: jit.bridgeAddr & (~1),
-        fnTableAddr: jit.fnTableAddr,
-        schemaInitFnAddr: vm.h.schemaInitFnAddr,
-        schemaInitClosureAddr: vm.h.schemaInitClosureAddr,
-        schemaSlotRepsAddr: vm.h.schemaSlotRepsAddr,
-        schemaNotNumAddr: vm.h.schemaNotNumAddr,
-        schemaProtoAddr: vm.h.schemaProtoAddr,
-        schemaEnumCacheAddr: vm.h.schemaEnumCacheAddr,
+        bridgeAddr: jit.bridgeAddr & (~1), fnTableAddr: jit.fnTableAddr,
+        schemaInitFnAddr: vm.h.schemaInitFnAddr, schemaInitClosureAddr: vm.h.schemaInitClosureAddr,
+        schemaSlotRepsAddr: vm.h.schemaSlotRepsAddr, schemaNotNumAddr: vm.h.schemaNotNumAddr,
+        schemaProtoAddr: vm.h.schemaProtoAddr, schemaEnumCacheAddr: vm.h.schemaEnumCacheAddr,
         emptyTransAddr: if jit.hasOwnCacheAddr != 0 { jit.hasOwnCacheAddr + HAS_OWN_CACHE_BYTES } else { 0 },
-        objectProtoOff: vm.h.objectProtoOff,
-        maxBuiltinOff: vm.h.maxBuiltinOff,
-        hstrFlatAddr: vm.h.hstrFlatAddr,
-        hstrSymAddr: vm.h.hstrSymAddr,
-        maxObjProtoSym: vm.h.maxObjProtoSym,
-        defaultFnProtoSid: vm.h.defaultFnProtoSid,
-        hstrInfoAddr: vm.h.hstrInfoAddr,
-        symInfoAddr: vm.h.symInfoAddr,
-        slotRepUpdateAddr: jit.slotRepUpdateAddr,
-        slotRepJoinAddr: jit.slotRepJoinAddr,
-        megaPropAddr: vm.h.megaPropAddr,
-        megaMethAddr: vm.h.megaMethAddr,
-        megaTransAddr: vm.h.megaTransAddr,
-        arenaAddr: jit.arenaAddr,
-        dualWx: jit.dualWx,
-        arrPushGrowAddr: jit.arrPushGrowAddr,
-        ldPropColdAddr: jit.ldPropColdAddr,
-        domFastHdrAddr: js_vm.domFastHdrAddr(vm),
-        domGetFastAddr: jit.domGetFastAddr,
-        domSetFastAddr: jit.domSetFastAddr,
-        domMethFastAddr: jit.domMethFastAddr,
-        directNatCallAddr: jit.directNatCallAddr,
-        stPropSlowAddr: jit.stPropSlowAddr,
-        fastStrAddAddr: jit.fastStrAddAddr,
-        fastStrEqAddr: jit.fastStrEqAddr, immixFastRefillAddr: vm.h.gcX64.fastRefillAddr, slowLtOp: SLOW_LT, slowLeOp: SLOW_LE, slowTypeofOp: SLOW_TYPEOF, slowInOp: SLOW_IN, slowInstanceofOp: SLOW_INSTANCEOF, slowForInKeysOp: SLOW_FOR_IN_KEYS, slowNewRegexpOp: SLOW_NEW_REGEXP, slowLdArgOp: SLOW_LD_ARGUMENTS, slowEqStrictOp: SLOW_EQ_STRICT, slowEqLooseOp: SLOW_EQ_LOOSE,
+        objectProtoOff: vm.h.objectProtoOff, maxBuiltinOff: vm.h.maxBuiltinOff,
+        hstrFlatAddr: vm.h.hstrFlatAddr, hstrSymAddr: vm.h.hstrSymAddr,
+        maxObjProtoSym: vm.h.maxObjProtoSym, defaultFnProtoSid: vm.h.defaultFnProtoSid,
+        hstrInfoAddr: vm.h.hstrInfoAddr, symInfoAddr: vm.h.symInfoAddr,
+        slotRepUpdateAddr: jit.slotRepUpdateAddr, slotRepJoinAddr: jit.slotRepJoinAddr,
+        megaPropAddr: vm.h.megaPropAddr, megaMethAddr: vm.h.megaMethAddr, megaTransAddr: vm.h.megaTransAddr,
+        arenaAddr: jit.arenaAddr, dualWx: jit.dualWx,
+        arrPushGrowAddr: jit.arrPushGrowAddr, ldPropColdAddr: jit.ldPropColdAddr,
+        domFastHdrAddr: js_vm.domFastHdrAddr(vm), domGetFastAddr: jit.domGetFastAddr,
+        domSetFastAddr: jit.domSetFastAddr, domMethFastAddr: jit.domMethFastAddr,
+        directNatCallAddr: jit.directNatCallAddr, stPropSlowAddr: jit.stPropSlowAddr,
+        fastStrAddAddr: jit.fastStrAddAddr, fastStrEqAddr: jit.fastStrEqAddr,
+        immixFastRefillAddr: vm.h.gcX64.fastRefillAddr, slowLtOp: SLOW_LT, slowLeOp: SLOW_LE, slowTypeofOp: SLOW_TYPEOF, slowInOp: SLOW_IN, slowInstanceofOp: SLOW_INSTANCEOF, slowForInKeysOp: SLOW_FOR_IN_KEYS, slowNewRegexpOp: SLOW_NEW_REGEXP, slowLdArgOp: SLOW_LD_ARGUMENTS, slowEqStrictOp: SLOW_EQ_STRICT, slowEqLooseOp: SLOW_EQ_LOOSE,
         t2PromoteArrAddr: if vm.h.gcX64.t2PromoteArrAddr != 0 { vm.h.gcX64.t2PromoteArrAddr } else { jit.t2PromoteArrAddr },
-        ldElemFastAddr: jit.ldElemFastAddr,
-        ldElemFastIntAddr: jit.ldElemFastIntAddr,
-        stElemFastAddr: jit.stElemFastAddr,
-        stElemFastIntAddr: jit.stElemFastIntAddr,
-        taLoadOtherAddr: jit.taLoadOtherAddr,
-        taStoreOtherAddr: jit.taStoreOtherAddr,
-        mathSinAddr: jit.mathSinF64Addr,
-        mathCosAddr: jit.mathCosF64Addr,
-        mathPowAddr: jit.mathPowF64Addr,
-        mathLogAddr: jit.mathLogF64Addr,
-        mathRoundAddr: jit.mathRoundF64Addr,
-        mathFmodAddr: jit.mathFmodF64Addr,
-        perfNowAddr: cBridgeAddr(jitPerfNowMs),
-        dateNowAddr: cBridgeAddr(jitDateNowMs),
-        strCharCodeAtAddr: jit.strCharCodeAtAddr,
-        strUtf16LenAddr: jit.strUtf16LenAddr,
-        strIndexOfAddr: jit.strIndexOfAddr,
-        strCmpFastAddr: jit.strCmpFastAddr,
-        strSubLongAddr: jit.strSubLongAddr,
-        sbAppendSlowAddr: jit.sbAppendSlowAddr,
-        sbFinishAddr: jit.sbFinishAddr,
-        ldElemStrFastAddr: jit.ldElemStrFastAddr,
-        stElemDictFastAddr: jit.stElemDictFastAddr,
-        stPropColdFastAddr: jit.stPropColdFastAddr,
-        intToStrFastAddr: jit.intToStrFastAddr,
-        newTaFastAddr: jit.newTaFastAddr,
-        strCtorFastAddr: jit.strCtorFastAddr, parseIntStrAddr: jit.parseIntStrAddr,
-        arrSplice2Addr: jit.arrSplice2Addr,
-        reTestFastAddr: jit.reTestFastAddr,
-        reExecFastAddr: jit.reExecFastAddr,
-        reReplaceFastAddr: jit.reReplaceFastAddr,
-        symForKeyValAddr: jit.symForKeyValAddr,
-        hasOwnPropFastAddr: jit.hasOwnPropFastAddr,
-        collFastAddr: jit.collFastAddr,
-        slowDeoptOp: SLOW_DEOPT,
-        slowL2DeoptDescOp: SLOW_L2_DEOPT_DESC,
-        slowL2MatVobjOp: SLOW_L2_MAT_VOBJ,
-        slowCallDirectOp: SLOW_CALL_DIRECT,
-        slowCallMethOp: SLOW_CALL_METH,
-        slowCallMethFnOp: SLOW_CALL_METH_FN,
-        slowCallGenOp: SLOW_CALL_GEN,
-        slowLdPropOp: SLOW_LD_PROP,
-        slowStPropOp: SLOW_ST_PROP,
-        slowAddOp: SLOW_ADD,
-        slowLdElemOp: SLOW_LD_ELEM,
-        slowStElemOp: SLOW_ST_ELEM,
-        slowNurseryGcOp: SLOW_NURSERY_GC,
-        slowNewObjOp: SLOW_NEW_OBJ,
-        slowNewCallOp: SLOW_NEW_CALL,
-        slowCallNatOp: SLOW_CALL_NAT,
-        slowCallNatNewOp: SLOW_CALL_NAT_NEW,
-        slowMakeClosureOp: SLOW_MAKE_CLOSURE,
-        slowStackOvOp: SLOW_STACK_OVERFLOW,
-        slowQuotaOp: SLOW_QUOTA_CHECK,
-        slowStrSubOp: SLOW_STR_SUB,
+        ldElemFastAddr: jit.ldElemFastAddr, ldElemFastIntAddr: jit.ldElemFastIntAddr,
+        stElemFastAddr: jit.stElemFastAddr, stElemFastIntAddr: jit.stElemFastIntAddr,
+        taLoadOtherAddr: jit.taLoadOtherAddr, taStoreOtherAddr: jit.taStoreOtherAddr,
+        mathSinAddr: jit.mathSinF64Addr, mathCosAddr: jit.mathCosF64Addr, mathPowAddr: jit.mathPowF64Addr,
+        mathLogAddr: jit.mathLogF64Addr, mathRoundAddr: jit.mathRoundF64Addr, mathFmodAddr: jit.mathFmodF64Addr,
+        perfNowAddr: cBridgeAddr(jitPerfNowMs), dateNowAddr: cBridgeAddr(jitDateNowMs),
+        strCharCodeAtAddr: jit.strCharCodeAtAddr, strUtf16LenAddr: jit.strUtf16LenAddr,
+        strIndexOfAddr: jit.strIndexOfAddr, strCmpFastAddr: jit.strCmpFastAddr, strSubLongAddr: jit.strSubLongAddr,
+        sbAppendSlowAddr: jit.sbAppendSlowAddr, sbFinishAddr: jit.sbFinishAddr,
+        ldElemStrFastAddr: jit.ldElemStrFastAddr, stElemDictFastAddr: jit.stElemDictFastAddr, stPropColdFastAddr: jit.stPropColdFastAddr,
+        intToStrFastAddr: jit.intToStrFastAddr, newTaFastAddr: jit.newTaFastAddr,
+        strCtorFastAddr: jit.strCtorFastAddr, parseIntStrAddr: jit.parseIntStrAddr, arrSplice2Addr: jit.arrSplice2Addr,
+        reTestFastAddr: jit.reTestFastAddr, reExecFastAddr: jit.reExecFastAddr, reReplaceFastAddr: jit.reReplaceFastAddr,
+        symForKeyValAddr: jit.symForKeyValAddr, hasOwnPropFastAddr: jit.hasOwnPropFastAddr, collFastAddr: jit.collFastAddr,
+        slowDeoptOp: SLOW_DEOPT, slowL2DeoptDescOp: SLOW_L2_DEOPT_DESC, slowL2MatVobjOp: SLOW_L2_MAT_VOBJ,
+        slowCallDirectOp: SLOW_CALL_DIRECT, slowCallMethOp: SLOW_CALL_METH, slowCallMethFnOp: SLOW_CALL_METH_FN, slowCallGenOp: SLOW_CALL_GEN,
+        slowLdPropOp: SLOW_LD_PROP, slowStPropOp: SLOW_ST_PROP, slowAddOp: SLOW_ADD,
+        slowLdElemOp: SLOW_LD_ELEM, slowStElemOp: SLOW_ST_ELEM, slowNurseryGcOp: SLOW_NURSERY_GC,
+        slowNewObjOp: SLOW_NEW_OBJ, slowNewCallOp: SLOW_NEW_CALL,
+        slowCallNatOp: SLOW_CALL_NAT, slowCallNatNewOp: SLOW_CALL_NAT_NEW,
+        slowMakeClosureOp: SLOW_MAKE_CLOSURE, slowStackOvOp: SLOW_STACK_OVERFLOW, slowQuotaOp: SLOW_QUOTA_CHECK, slowStrSubOp: SLOW_STR_SUB,
         slowIntrinsicOp: SLOW_INTRINSIC,
         fnTableSlots: FN_TABLE_SLOTS,
         liveFrameBase: liveFrameBase,
@@ -12133,12 +12070,14 @@ fn jitSlowBridgeBody(vm: mut &js_vm.Vm, rawOp: int, fnId: int, arg1: int, arg2: 
                 (mAux == js_vm.NAT_MATH_RANDOM && mathClean) ||
                 mAux == js_vm.NAT_MATH_IMUL
             )
+            let isCollNat = (rSid == js_cage.SCHEMA_MAP && (mAux == js_vm.NAT_MAP_GET || mAux == js_vm.NAT_MAP_HAS || mAux == js_vm.NAT_MAP_SET)) ||
+                            (rSid == js_cage.SCHEMA_SET && (mAux == js_vm.NAT_SET_HAS || mAux == js_vm.NAT_SET_ADD || mAux == js_vm.NAT_SET_DELETE))
             let hasExtraBag = (rSid == js_cage.SCHEMA_ARRAY || rSid == js_cage.SCHEMA_MAP || rSid == js_cage.SCHEMA_SET ||
                                rSid == js_cage.SCHEMA_WEAKMAP || rSid == js_cage.SCHEMA_WEAKSET) &&
                               js_val.isObj(vm.h.readInlineProp(recvOff, 2))
             let canCacheSid = rSid != js_cage.SCHEMA_DICT && rSid != js_cage.SCHEMA_DOM_ELEMENT &&
                               rSid != js_cage.SCHEMA_PROXY &&
-                              rSid != js_cage.SCHEMA_CLOSURE && rSid != js_cage.SCHEMA_NATIVE_FN && !hasExtraBag
+                              rSid != js_cage.SCHEMA_CLOSURE && rSid != js_cage.SCHEMA_NATIVE_FN && (!hasExtraBag || (isCollNat && mSid == js_cage.SCHEMA_NATIVE_FN))
             if isOwn && !isPureOwnNat && st == 0 && (rSid >= js_cage.FIRST_USER_SCHEMA || js_vm.isFnBagSid(rSid)) && rSid != js_cage.SCHEMA_DICT && rSid != js_cage.SCHEMA_DOM_ELEMENT && rSid != js_cage.SCHEMA_PROXY && (mSid == js_cage.SCHEMA_CLOSURE || mSid == js_cage.SCHEMA_NATIVE_FN) {
                 if mSid == js_cage.SCHEMA_CLOSURE {
                     let mFn = vm.h.cellAuxRaw(mOff)
