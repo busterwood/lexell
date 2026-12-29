@@ -23,6 +23,8 @@ pub const PTE_SEALED_RO: u64   = 1 << 54
 pub const PTE_EXT_RO: u64      = 1 << 55
 pub const PTE_FILE_RO: u64     = 1 << 56
 pub const PTE_WRITE_ONLY: u64  = 1 << 57
+pub const PTE_VMA_SEALED: u64  = 1 << 58
+pub const PTE_FILE_BACKED: u64 = 1 << 59
 pub const PTE_NX:        u64 = 1 << 63
 
 pub fn makeFileRoPte(ino: u32, filePageIdx: u64, nx: bool): u64 {
@@ -174,7 +176,7 @@ fn splitHugePagePd(
             Some(p) { p }
             None    { return Err("out of physical frames splitting MMIO huge page") }
         }
-        let baseFlags = (e2 & (PTE_WRITABLE | PTE_NX | PTE_MMIO | PTE_PWT | PTE_PCD)) | PTE_PRESENT | PTE_USER
+        let baseFlags = (e2 & (PTE_WRITABLE | PTE_NX | PTE_MMIO | PTE_PWT | PTE_PCD | PTE_VMA_SEALED | PTE_FILE_BACKED)) | PTE_PRESENT | PTE_USER
         let pt = pm.sliceMut[u64](ptPhys, 512)
         for k in 0..512 {
             pt[k] = (phys2M + u64(k) * pmm.PAGE_SIZE) | baseFlags
@@ -192,7 +194,7 @@ fn splitHugePagePd(
             Some(p) { p }
             None    { return Err("out of physical frames splitting shared huge page") }
         }
-        var baseFlags = (e2 & (PTE_WRITABLE | PTE_NX | PTE_SEALED_RO | PTE_EXT_RO)) | PTE_PRESENT | PTE_USER
+        var baseFlags = (e2 & (PTE_WRITABLE | PTE_NX | PTE_SEALED_RO | PTE_EXT_RO | PTE_VMA_SEALED | PTE_FILE_BACKED)) | PTE_PRESENT | PTE_USER
         if (e2 & PTE_COW) != 0 { baseFlags |= PTE_WRITABLE }
         let pt = pm.sliceMut[u64](ptPhys, 512)
         match pool.allocOrder(pm, 9) {
@@ -234,7 +236,7 @@ fn splitHugePagePd(
         Some(p) { p }
         None    { return Err("out of physical frames splitting huge page") }
     }
-    let baseFlags = (e2 & (PTE_WRITABLE | PTE_NX | PTE_COW | PTE_SHARED | PTE_SEALED_RO | PTE_EXT_RO)) | PTE_PRESENT | PTE_USER
+    let baseFlags = (e2 & (PTE_WRITABLE | PTE_NX | PTE_COW | PTE_SHARED | PTE_SEALED_RO | PTE_EXT_RO | PTE_VMA_SEALED | PTE_FILE_BACKED)) | PTE_PRESENT | PTE_USER
     let pt = pm.sliceMut[u64](ptPhys, 512)
     for k in 0..512 {
         pt[k] = (phys2M + u64(k) * pmm.PAGE_SIZE) | baseFlags
@@ -298,6 +300,54 @@ pub fn ensureSplit4K(
         return Ok(true)
     }
     return Ok(false)
+}
+
+pub fn sealUserStep(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    pml4Phys: u64,
+    vaddr: u64,
+    endVa: u64,
+    didSplitHuge: mut &bool
+): Result[u64, &str] {
+    if vaddr >= USER_CANONICAL_LIMIT { return Err("non-canonical user address") }
+    let pml4 = pm.sliceMut[u64](pml4Phys, 512)
+    let e4 = pml4[int((vaddr >> 39) & 511)]
+    if (e4 & PTE_PRESENT) == 0 || (e4 & PTE_USER) == 0 { return Ok(0) }
+    let pdpt = pm.sliceMut[u64](e4 & PTE_ADDR_MASK, 512)
+    let e3 = pdpt[int((vaddr >> 30) & 511)]
+    if (e3 & PTE_PRESENT) == 0 || (e3 & PTE_USER) == 0 { return Ok(0) }
+    let pdPhys = e3 & PTE_ADDR_MASK
+    let pdIdx = int((vaddr >> 21) & 511)
+    let pd = pm.sliceMut[u64](pdPhys, 512)
+    var e2 = pd[pdIdx]
+    let full2M = (vaddr & (HUGE_PAGE_SIZE - 1)) == 0 && (endVa - vaddr) >= HUGE_PAGE_SIZE
+    if (e2 & PTE_PRESENT) == 0 {
+        if (e2 & (PTE_DEMAND | PTE_PROT_NONE)) != 0 {
+            if full2M {
+                pd[pdIdx] = e2 | PTE_VMA_SEALED
+                return Ok(vaddr + HUGE_PAGE_SIZE)
+            }
+            e2 = (try splitDemandPd(pool, pm, pdPhys, pdIdx, e2)) | INTERMEDIATE_FLAGS
+        } else {
+            return Ok(0)
+        }
+    } else if (e2 & PTE_USER) == 0 {
+        return Err("non-user PD")
+    } else if (e2 & PTE_HUGE) != 0 {
+        if full2M {
+            pd[pdIdx] = e2 | PTE_VMA_SEALED
+            return Ok(vaddr + HUGE_PAGE_SIZE)
+        }
+        e2 = (try splitHugePagePd(pool, pm, pdPhys, pdIdx, e2)) | INTERMEDIATE_FLAGS
+        didSplitHuge = true
+    }
+    let pt = pm.sliceMut[u64](e2 & PTE_ADDR_MASK, 512)
+    let ptIdx = int((vaddr >> 12) & 511)
+    let e1 = pt[ptIdx]
+    if e1 == 0 { return Ok(0) }
+    pt[ptIdx] = e1 | PTE_VMA_SEALED
+    return Ok(vaddr + pmm.PAGE_SIZE)
 }
 
 pub fn mapUserPage(
@@ -772,7 +822,7 @@ pub fn resolveDemandPage(
         Some(p) { p }
         None    { return false }
     }
-    var flags: u64 = PTE_PRESENT | PTE_USER
+    var flags: u64 = PTE_PRESENT | PTE_USER | (e1 & (PTE_VMA_SEALED | PTE_FILE_BACKED))
     if (e1 & PTE_DEMAND_W) != 0  { flags |= PTE_WRITABLE }
     if (e1 & PTE_DEMAND_NX) != 0 { flags |= PTE_NX }
     pt[ptIdx] = (frame & PTE_ADDR_MASK) | flags
@@ -831,7 +881,7 @@ pub fn resolveUserDmaReadPageFast(
         Some(p) { p }
         None    { return 0 }
     }
-    var flags: u64 = PTE_PRESENT | PTE_USER | PTE_WRITABLE
+    var flags: u64 = PTE_PRESENT | PTE_USER | PTE_WRITABLE | (e1 & (PTE_VMA_SEALED | PTE_FILE_BACKED))
     if (e1 & PTE_DEMAND_NX) != 0 { flags |= PTE_NX }
     pt[ptIdx] = (frame & PTE_ADDR_MASK) | flags
     return frame
@@ -866,7 +916,7 @@ pub fn resolveDemandFault(
         if allowHuge {
             match pool.allocOrderZeroed(pm, 9) {
                 Some(phys2M) {
-                    var hFlags: u64 = PTE_PRESENT | PTE_USER | PTE_HUGE
+                    var hFlags: u64 = PTE_PRESENT | PTE_USER | PTE_HUGE | (e2 & (PTE_VMA_SEALED | PTE_FILE_BACKED))
                     if (e2 & PTE_DEMAND_W) != 0   { hFlags |= PTE_WRITABLE }
                     if (e2 & PTE_DEMAND_NX) != 0  { hFlags |= PTE_NX }
                     if (e2 & PTE_WRITE_ONLY) != 0 { hFlags |= PTE_WRITE_ONLY }
@@ -893,14 +943,14 @@ pub fn resolveDemandFault(
         Some(p) { p }
         None    { return 0 }
     }
-    var flags: u64 = PTE_PRESENT | PTE_USER
+    var flags: u64 = PTE_PRESENT | PTE_USER | (e1 & (PTE_VMA_SEALED | PTE_FILE_BACKED))
     if (e1 & PTE_DEMAND_W) != 0   { flags |= PTE_WRITABLE }
     if (e1 & PTE_DEMAND_NX) != 0  { flags |= PTE_NX }
     if (e1 & PTE_WRITE_ONLY) != 0 { flags |= PTE_WRITE_ONLY }
     pt[ptIdx] = (frame & PTE_ADDR_MASK) | flags
     var resolved: u32 = 1
     let cap: u32 = if maxBatchPages > 8 { 8 } else { maxBatchPages }
-    let demandMask: u64 = PTE_DEMAND | PTE_DEMAND_W | PTE_DEMAND_NX | PTE_PROT_NONE | PTE_WRITE_ONLY
+    let demandMask: u64 = PTE_DEMAND | PTE_DEMAND_W | PTE_DEMAND_NX | PTE_PROT_NONE | PTE_WRITE_ONLY | PTE_VMA_SEALED | PTE_FILE_BACKED
     let wantDemand: u64 = e1 & demandMask
     var nextIdx = ptIdx + 1
     while resolved < cap && nextIdx < 512 {
@@ -1007,7 +1057,7 @@ pub fn resolveCowPage(
         let hugeVa   = vaddr & HUGE_PAGE_MASK
         let phys2M   = pte & HUGE_PAGE_MASK
         let nxFlag   = pte & PTE_NX
-        let woFlag   = pte & PTE_WRITE_ONLY
+        let woFlag   = pte & (PTE_WRITE_ONLY | PTE_VMA_SEALED | PTE_FILE_BACKED)
         if pool.refBase != 0 && pool.ownsFrame(phys2M) && pool.getRef(pm, phys2M) <= 1 {
             let _ = mapUserHugePage2M(pool, pm, pml4Phys, hugeVa, phys2M, PTE_WRITABLE | nxFlag | woFlag)
             return true
@@ -1029,7 +1079,7 @@ pub fn resolveCowPage(
     }
     let phys   = pte & PTE_ADDR_MASK
     let nxFlag = pte & PTE_NX
-    let woFlag = pte & PTE_WRITE_ONLY
+    let woFlag = pte & (PTE_WRITE_ONLY | PTE_VMA_SEALED | PTE_FILE_BACKED)
     if pool.refBase != 0 && pool.ownsFrame(phys) && pool.getRef(pm, phys) <= 1 {
         let _ = setUserPageFlags(pm, pml4Phys, pageVa, phys, PTE_WRITABLE | nxFlag | woFlag)
         return true
@@ -1140,8 +1190,8 @@ pub fn detachUserStepEnd(
         let fullHuge = (vaddr & (HUGE_PAGE_SIZE - 1)) == 0 && endVa >= vaddr + HUGE_PAGE_SIZE
         if fullHuge {
             if replaceWithDemand {
-                if (e2 & (PTE_MMIO | PTE_EXT_RO | PTE_SHARED)) == 0 {
-                    var df = PTE_DEMAND
+                if (e2 & (PTE_MMIO | PTE_EXT_RO | PTE_SHARED | PTE_FILE_BACKED)) == 0 {
+                    var df = PTE_DEMAND | (e2 & PTE_VMA_SEALED)
                     if (e2 & (PTE_WRITABLE | PTE_COW)) != 0 { df |= PTE_DEMAND_W }
                     if (e2 & PTE_NX) != 0 { df |= PTE_DEMAND_NX }
                     pd[pdIdx] = df
@@ -1162,14 +1212,14 @@ pub fn detachUserStepEnd(
     let pt = pm.sliceMut[u64](e2 & PTE_ADDR_MASK, 512)
     let e1 = pt[ptIdx]
     if replaceWithDemand {
-        if (e1 & PTE_PRESENT) != 0 && (e1 & PTE_USER) != 0 && (e1 & (PTE_MMIO | PTE_EXT_RO)) == 0 && (e1 & PTE_SHARED) == 0 {
-            var df = PTE_DEMAND
+        if (e1 & PTE_PRESENT) != 0 && (e1 & PTE_USER) != 0 && (e1 & (PTE_MMIO | PTE_EXT_RO | PTE_FILE_BACKED)) == 0 && (e1 & PTE_SHARED) == 0 {
+            var df = PTE_DEMAND | (e1 & PTE_VMA_SEALED)
             if (e1 & (PTE_WRITABLE | PTE_COW)) != 0 { df |= PTE_DEMAND_W }
             if (e1 & PTE_NX) != 0 { df |= PTE_DEMAND_NX }
             pt[ptIdx] = df
             outEntry = e1
-        } else if (e1 & PTE_PRESENT) == 0 && (e1 & PTE_PROT_NONE) != 0 && (e1 & PTE_PROT_BACKED) != 0 && (e1 & PTE_EXT_RO) == 0 {
-            pt[ptIdx] = PTE_PROT_NONE
+        } else if (e1 & PTE_PRESENT) == 0 && (e1 & PTE_PROT_NONE) != 0 && (e1 & PTE_PROT_BACKED) != 0 && (e1 & (PTE_EXT_RO | PTE_FILE_BACKED)) == 0 {
+            pt[ptIdx] = PTE_PROT_NONE | (e1 & PTE_VMA_SEALED)
             outEntry = e1
         }
     } else if ((e1 & PTE_PRESENT) != 0 && (e1 & PTE_USER) != 0) ||
@@ -1513,7 +1563,7 @@ pub fn cloneUserAddressSpace(
                     let phys2M  = e2 & HUGE_PAGE_MASK
                     let vaddr2M = (u64(i4) << 39) | (u64(i3) << 30) | (u64(i2) << 21)
                     if (e2 & PTE_MMIO) != 0 {
-                        let mmioFlags = e2 & (PTE_WRITABLE | PTE_NX | PTE_MMIO | PTE_PWT | PTE_PCD)
+                        let mmioFlags = e2 & (PTE_WRITABLE | PTE_NX | PTE_MMIO | PTE_PWT | PTE_PCD | PTE_VMA_SEALED | PTE_FILE_BACKED)
                         match mapUserHugePage2M(pool, pm, dstCr3, vaddr2M, phys2M, mmioFlags) {
                             Ok(_) {}
                             Err(_) {
@@ -1522,7 +1572,7 @@ pub fn cloneUserAddressSpace(
                             }
                         }
                     } else if (e2 & PTE_SHARED) != 0 && useCow && pool.ownsFrame(phys2M) {
-                        let sharedFlags = e2 & (PTE_WRITABLE | PTE_NX | PTE_SHARED)
+                        let sharedFlags = e2 & (PTE_WRITABLE | PTE_NX | PTE_SHARED | PTE_VMA_SEALED | PTE_FILE_BACKED)
                         match mapUserHugePage2M(pool, pm, dstCr3, vaddr2M, phys2M, sharedFlags) {
                             Ok(_) {
                                 if !pool.tryIncRef(pm, phys2M) {
@@ -1536,7 +1586,7 @@ pub fn cloneUserAddressSpace(
                             }
                         }
                     } else if useCow && pool.ownsFrame(phys2M) {
-                        var newFlags = e2 & (PTE_WRITABLE | PTE_NX | PTE_COW)
+                        var newFlags = e2 & (PTE_WRITABLE | PTE_NX | PTE_COW | PTE_VMA_SEALED | PTE_FILE_BACKED)
                         if (e2 & PTE_WRITABLE) != 0 {
                             newFlags = (newFlags & ~PTE_WRITABLE) | PTE_COW
                             pd[i2] = phys2M | newFlags | PTE_PRESENT | PTE_USER | PTE_HUGE
@@ -1565,7 +1615,7 @@ pub fn cloneUserAddressSpace(
                         let srcW = pm.sliceMut[u64](phys2M, 262144)
                         let dstW = pm.sliceMut[u64](dst2M, 262144)
                         for w in 0..262144 { dstW[w] = srcW[w] }
-                        match mapUserHugePage2M(pool, pm, dstCr3, vaddr2M, dst2M, e2 & (PTE_WRITABLE | PTE_NX)) {
+                        match mapUserHugePage2M(pool, pm, dstCr3, vaddr2M, dst2M, e2 & (PTE_WRITABLE | PTE_NX | PTE_VMA_SEALED | PTE_FILE_BACKED)) {
                             Ok(_) {}
                             Err(_) {
                                 pool.freeOrder(pm, dst2M, 9)
@@ -1584,7 +1634,7 @@ pub fn cloneUserAddressSpace(
                     if (e1 & PTE_PRESENT) != 0 && (e1 & PTE_USER) != 0 {
                         let phys = e1 & PTE_ADDR_MASK
                         if (e1 & (PTE_MMIO | PTE_EXT_RO)) != 0 {
-                            let mmioFlags = e1 & (PTE_WRITABLE | PTE_NX | PTE_MMIO | PTE_PWT | PTE_PCD | PTE_EXT_RO)
+                            let mmioFlags = e1 & (PTE_WRITABLE | PTE_NX | PTE_MMIO | PTE_PWT | PTE_PCD | PTE_EXT_RO | PTE_VMA_SEALED | PTE_FILE_BACKED)
                             if fastPtPhys != 0 {
                                 let dstPt = pm.sliceMut[u64](fastPtPhys, 512)
                                 dstPt[i1] = phys | mmioFlags | PTE_PRESENT | PTE_USER
@@ -1599,7 +1649,7 @@ pub fn cloneUserAddressSpace(
                                 }
                             }
                         } else if (e1 & PTE_SHARED) != 0 && useCow && pool.ownsFrame(phys) {
-                            let sharedFlags = e1 & (PTE_WRITABLE | PTE_NX | PTE_SHARED | PTE_SEALED_RO)
+                            let sharedFlags = e1 & (PTE_WRITABLE | PTE_NX | PTE_SHARED | PTE_SEALED_RO | PTE_VMA_SEALED | PTE_FILE_BACKED)
                             if !pool.tryIncRef(pm, phys) {
                                 let _ = freeUserAddressSpace(pool, pm, dstCr3)
                                 return Err("shared page reference saturation")
@@ -1619,7 +1669,7 @@ pub fn cloneUserAddressSpace(
                                 }
                             }
                         } else if useCow && pool.ownsFrame(phys) {
-                            var newFlags = e1 & (PTE_WRITABLE | PTE_NX | PTE_COW)
+                            var newFlags = e1 & (PTE_WRITABLE | PTE_NX | PTE_COW | PTE_VMA_SEALED | PTE_FILE_BACKED)
                             if (e1 & PTE_WRITABLE) != 0 {
                                 newFlags = (newFlags & ~PTE_WRITABLE) | PTE_COW
                                 pt[i1] = phys | newFlags | PTE_PRESENT | PTE_USER
@@ -1656,7 +1706,7 @@ pub fn cloneUserAddressSpace(
                             for w in 0..512 {
                                 dstWords[w] = srcWords[w]
                             }
-                            var cloneFlags = e1 & (PTE_WRITABLE | PTE_NX)
+                            var cloneFlags = e1 & (PTE_WRITABLE | PTE_NX | PTE_VMA_SEALED | PTE_FILE_BACKED)
                             if (e1 & PTE_COW) != 0 { cloneFlags |= PTE_WRITABLE }
                             let vaddr = (u64(i4) << 39) | (u64(i3) << 30) | (u64(i2) << 21) | (u64(i1) << 12)
                             match mapUserPageFast(pool, pm, dstCr3, vaddr, dstPhys, cloneFlags, mut &lastPdKey, mut &lastPtPhys) {
@@ -1683,7 +1733,7 @@ pub fn cloneUserAddressSpace(
                             }
                         }
                     } else if (e1 & PTE_PRESENT) == 0 && (e1 & PTE_PROT_NONE) != 0 {
-                        var childEntry: u64 = if (e1 & PTE_FILE_RO) != 0 { e1 } else { PTE_PROT_NONE }
+                        var childEntry: u64 = if (e1 & PTE_FILE_RO) != 0 { e1 } else { PTE_PROT_NONE | (e1 & (PTE_VMA_SEALED | PTE_FILE_BACKED)) }
                         if (e1 & PTE_PROT_BACKED) != 0 {
                             let phys = e1 & PTE_ADDR_MASK
                             if (e1 & PTE_EXT_RO) != 0 {
@@ -1708,7 +1758,7 @@ pub fn cloneUserAddressSpace(
                                 let srcWords = pm.sliceMut[u64](phys, 512)
                                 let dstWords = pm.sliceMut[u64](dstPhys, 512)
                                 for w in 0..512 { dstWords[w] = srcWords[w] }
-                                var cloneFlags = e1 & (PTE_WRITABLE | PTE_NX)
+                                var cloneFlags = e1 & (PTE_WRITABLE | PTE_NX | PTE_VMA_SEALED | PTE_FILE_BACKED)
                                 if (e1 & PTE_COW) != 0 { cloneFlags |= PTE_WRITABLE }
                                 childEntry = (dstPhys & PTE_ADDR_MASK) | cloneFlags | PTE_PROT_NONE | PTE_PROT_BACKED
                             }

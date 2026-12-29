@@ -83,6 +83,48 @@
 #ifndef __NR_gettid
 #define __NR_gettid 186
 #endif
+#ifndef __NR_rt_sigqueueinfo
+#define __NR_rt_sigqueueinfo 129
+#endif
+#ifndef __NR_sched_rr_get_interval
+#define __NR_sched_rr_get_interval 148
+#endif
+#ifndef __NR_settimeofday
+#define __NR_settimeofday 164
+#endif
+#ifndef __NR_readahead
+#define __NR_readahead 187
+#endif
+#ifndef __NR_rt_tgsigqueueinfo
+#define __NR_rt_tgsigqueueinfo 297
+#endif
+#ifndef __NR_mlock2
+#define __NR_mlock2 325
+#endif
+#ifndef __NR_fchroot
+#define __NR_fchroot 472
+#endif
+#ifndef __NR_splice
+#define __NR_splice 275
+#endif
+#ifndef __NR_tee
+#define __NR_tee 276
+#endif
+#ifndef __NR_vmsplice
+#define __NR_vmsplice 278
+#endif
+#ifndef __NR_openat2
+#define __NR_openat2 437
+#endif
+#ifndef __NR_mknod
+#define __NR_mknod 133
+#endif
+#ifndef __NR_mknodat
+#define __NR_mknodat 259
+#endif
+#ifndef __NR_mseal
+#define __NR_mseal 462
+#endif
 
 /* Lexell-native syscalls (1450..1481) */
 #define SYS_LEXELL_SETUP_RINGS      1450
@@ -414,6 +456,7 @@ static void run_phase1(void) {
 
         assert_rejected("uname",         ba, sc1(__NR_uname, p), 0);
         assert_rejected("clock_gettime", ba, sc2(__NR_clock_gettime, CLOCK_MONOTONIC, p), 0);
+        assert_rejected("sched_rr_get_interval", ba, sc2(__NR_sched_rr_get_interval, 0, p), 0);
         if (p != 0) {
             /* Linux ABI allows gettimeofday(NULL, NULL) == 0 */
             assert_rejected("gettimeofday(tv)", ba, sc2(__NR_gettimeofday, p, 0), 0);
@@ -521,6 +564,12 @@ static void run_phase1(void) {
                 assert_rejected("sigaltstack(new)",    ba, sc2(__NR_sigaltstack, p, 0), 0);
             }
             assert_rejected("nanosleep(req)", ba, sc2(__NR_nanosleep, p, 0), 0);
+            assert_rejected("rt_sigqueueinfo(uinfo)", ba, sc3(__NR_rt_sigqueueinfo, (uint64_t)getpid(), SIGUSR1, p), 0);
+            assert_rejected("rt_tgsigqueueinfo(uinfo)", ba, sc4(__NR_rt_tgsigqueueinfo, (uint64_t)getpid(), (uint64_t)sc0(__NR_gettid), SIGUSR1, p), 0);
+            if (p != 0) {
+                assert_rejected("settimeofday(tv)", ba, sc2(__NR_settimeofday, p, 0), 0);
+                assert_rejected("settimeofday(tz)", ba, sc2(__NR_settimeofday, 0, p), 0);
+            }
 
             assert_rejected("execve(argv)",    ba, sc3(__NR_execve, (uint64_t)(uintptr_t)"/nonexistent_fuzz_bin", p, 0), 0);
 
@@ -728,6 +777,14 @@ static void run_phase2(void) {
         if (sc1(SYS_LEXELL_TTY_INJECT, 'x') != -EPERM) _exit(23);
         if (!is_neg_errno(sc1(SYS_LEXELL_NETDEV_ATTACH, 0))) _exit(24);
         if (!is_neg_errno(sc3(SYS_LEXELL_BLK_BATCH, 0, (uint64_t)(uintptr_t)g_valid_rw_buf, 1))) _exit(25);
+        struct timeval tv_unpriv = { .tv_sec = 1700000000, .tv_usec = 0 };
+        if (sc2(__NR_settimeofday, (uint64_t)(uintptr_t)&tv_unpriv, 0) != -EPERM) _exit(26);
+        int tmp_dfd = open("/tmp", O_RDONLY | O_DIRECTORY);
+        if (tmp_dfd >= 0) {
+            int64_t fc_r = sc1(__NR_fchroot, (uint64_t)tmp_dfd);
+            close(tmp_dfd);
+            if (fc_r != -EPERM) _exit(27);
+        }
         _exit(0);
     } else {
         int st = 0;
@@ -736,14 +793,14 @@ static void run_phase2(void) {
                     st, WIFEXITED(st) ? WEXITSTATUS(st) : -1);
             g_failures++;
         } else {
-            g_total_ops += 15;
-            g_bad_ptr_rejected += 15;
+            g_total_ops += 17;
+            g_bad_ptr_rejected += 17;
         }
     }
 
     /* 2g. Unknown / unimplemented syscall numbers MUST return -ENOSYS (-38) */
     const uint64_t unimpl[] = {
-        450ULL, 451ULL, 453ULL, 454ULL, 455ULL, 458ULL, 462ULL, 464ULL, 465ULL, 468ULL,
+        450ULL, 451ULL, 453ULL, 454ULL, 455ULL, 458ULL, 463ULL, 464ULL, 465ULL, 468ULL,
         476ULL, 477ULL, 479ULL,
         1453ULL, 1454ULL, 1455ULL, 1458ULL, 1464ULL, 1476ULL, 1477ULL, 1479ULL,
         999ULL, 0xffffffffULL, 0xffffffffffffffffULL
@@ -758,6 +815,50 @@ static void run_phase2(void) {
         } else {
             g_bad_ptr_rejected++;
         }
+    }
+
+    /* 2h. Bundle 7 (openat2 / splice / tee / vmsplice) adversarial rejection */
+    {
+        uint64_t how_ext[6] = { 0, 0, 0, 1, 0, 0 };
+        int pfd[2] = { -1, -1 };
+        if (pipe(pfd) == 0) {
+            for (int i = 0; i < g_num_bad_addrs; i++) {
+                uint64_t p = g_bad_addrs[i].addr;
+                assert_kernel_never_ok("openat2(bad_how)", p, sc4(__NR_openat2, (uint64_t)AT_FDCWD, (uint64_t)(uintptr_t)"/", p, 24));
+                assert_kernel_never_ok("openat2(bad_path)", p, sc4(__NR_openat2, (uint64_t)AT_FDCWD, p, (uint64_t)(uintptr_t)how_ext, 24));
+                assert_kernel_never_ok("splice(bad_off_in)", p, sc6(__NR_splice, (uint64_t)pfd[0], p, (uint64_t)pfd[1], 0, 16, 0));
+                assert_kernel_never_ok("vmsplice(bad_iov)", p, sc4(__NR_vmsplice, (uint64_t)pfd[1], p, 1, 0));
+            }
+            assert_kernel_never_ok("openat2(small)", 0, sc4(__NR_openat2, (uint64_t)AT_FDCWD, (uint64_t)(uintptr_t)"/", (uint64_t)(uintptr_t)how_ext, 16));
+            assert_kernel_never_ok("openat2(huge)", 0, sc4(__NR_openat2, (uint64_t)AT_FDCWD, (uint64_t)(uintptr_t)"/", (uint64_t)(uintptr_t)how_ext, 8192));
+            assert_kernel_never_ok("openat2(nonzero_ext)", 0, sc4(__NR_openat2, (uint64_t)AT_FDCWD, (uint64_t)(uintptr_t)"/", (uint64_t)(uintptr_t)how_ext, 32));
+            assert_kernel_never_ok("splice(same_pipe)", 0, sc6(__NR_splice, (uint64_t)pfd[0], 0, (uint64_t)pfd[1], 0, 8, 0));
+            assert_kernel_never_ok("tee(same_pipe)", 0, sc4(__NR_tee, (uint64_t)pfd[0], (uint64_t)pfd[1], 8, 0));
+            assert_kernel_never_ok("vmsplice(huge_iov)", 0, sc4(__NR_vmsplice, (uint64_t)pfd[1], (uint64_t)(uintptr_t)g_valid_rw_buf, 1025, 0));
+            close(pfd[0]);
+            close(pfd[1]);
+        }
+    }
+
+    /* 2i. Bundle 8 (mknod / mknodat / mseal) adversarial rejection */
+    {
+        for (int i = 0; i < g_num_bad_addrs; i++) {
+            uint64_t p = g_bad_addrs[i].addr;
+            assert_kernel_never_ok("mknod(bad_path)", p, sc3(__NR_mknod, p, 0010644, 0));
+            assert_kernel_never_ok("mknodat(bad_path)", p, sc4(__NR_mknodat, (uint64_t)AT_FDCWD, p, 0010644, 0));
+            if (p == 0 || (p & 0xfffULL) != 0 || p >= 0x00007ffffffff000ULL) {
+                assert_kernel_never_ok("mseal(bad_addr)", p, sc3(__NR_mseal, p, 4096, 0));
+            }
+        }
+        assert_kernel_never_ok("mseal(kernel_base)", 0, sc3(__NR_mseal, 0xffff800000000000ULL, 4096, 0));
+        assert_kernel_never_ok("mseal(noncanonical)", 0, sc3(__NR_mseal, 0x0000800000000000ULL, 4096, 0));
+        assert_kernel_never_ok("mknodat(bad_dirfd)", 0, sc4(__NR_mknodat, 999999ULL, (uint64_t)(uintptr_t)"x", 0010644, 0));
+        assert_kernel_never_ok("mknodat(S_IFDIR)", 0, sc4(__NR_mknodat, (uint64_t)AT_FDCWD, (uint64_t)(uintptr_t)"/tmp/fuzz_mknod_dir", 0040755, 0));
+        assert_kernel_never_ok("mknod(trailing_slash)", 0, sc3(__NR_mknod, (uint64_t)(uintptr_t)"/tmp/fuzz_mknod_slash/", 0010644, 0));
+        assert_kernel_never_ok("mseal(unaligned)", 0, sc3(__NR_mseal, 0x1001, 4096, 0));
+        assert_kernel_never_ok("mseal(bad_flags)", 0, sc3(__NR_mseal, 0x100000ULL, 4096, 1));
+        assert_kernel_never_ok("mseal(wrap_len)", 0, sc3(__NR_mseal, 0x100000ULL, 0xfffffffffffff001ULL, 0));
+        assert_kernel_never_ok("mseal(unmapped)", 0, sc3(__NR_mseal, 0x00003f00deadb000ULL, 4096, 0));
     }
 
     check_ro_canary("phase2_end");
