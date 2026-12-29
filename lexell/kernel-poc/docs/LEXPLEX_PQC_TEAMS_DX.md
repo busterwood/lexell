@@ -126,6 +126,7 @@ Native Lexell CLI using `lib/cli.lxl`, `lib/yaml.lxl`, `lib/tui.lxl`, `lib/crypt
   * `lexctl admin keygen --profile hybrid-pqc|cnsa2-strict`
   * `lexctl admin grant issue -f <grant.yaml>` / `lexctl admin grant revoke <team>`
   * `lexctl admin nodes` / `lexctl admin drain <node>` / `lexctl admin undrain <node>`
+  * `lexctl admin mesh on|off <node>` / `lexctl admin control status|require|allow-clear|off <node>|on <node>` (encryption, [LEXPLEX.md](LEXPLEX.md))
   * `lexctl admin kernel sign <elf>` & `lexctl admin kernel rollout <elf>`
 
 ---

@@ -297,6 +297,152 @@ def uploads(d: Path) -> None:
         raise RuntimeError(f"a request sent again was answered: {answer[:300]!r}")
 
 
+def control(d: Path, dev, port: int) -> None:
+    """A new cluster requires encryption. In clear it takes /health and /metrics only, and
+    `mesh off` is refused. `control off` excepts a node, `on` ends that; `allow-clear` and
+    `require` lift the requirement and set it again, and a node that restarts reads which
+    holds before it serves. Leaves clear requests allowed."""
+    apis = {n["id"]: n["api"] for n in node_ways(d)}
+    ways = ",".join(f"{n['id']}={n['ip']}=127.0.0.1:{n['api']}" for n in node_ways(d))
+    env = dict(os.environ, LEX_SERVER=f"127.0.0.1:{port}", LEX_NODE_MAP=ways,
+               LEX_OPERATOR_KEY=str(d / "keys" / "operator_root.key"))
+
+    def lexctl(*args: str) -> tuple[int, str]:
+        r = subprocess.run([str(d / "bin" / "lexctl"), *args], env=env, capture_output=True, text=True,
+                           errors="replace", timeout=120)
+        return r.returncode, r.stdout + r.stderr
+
+    def said(want_code: int, want: str, *args: str) -> str:
+        code, out = lexctl(*args)
+        if (code != 0) != (want_code != 0) or want not in out:
+            raise RuntimeError(f"lexctl {' '.join(args)}: exit {code}, not {want_code} with {want!r}: {out}")
+        return out
+
+    def clear(node: int, path: str = "/status", method: str = "GET") -> tuple[int, str]:
+        """An unsigned request in clear: 403 where encryption is required, else 401."""
+        req = urllib.request.Request(f"http://127.0.0.1:{apis[node]}{path}", method=method,
+                                     data=b"{}" if method == "POST" else None)
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return r.status, r.read().decode()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode()
+
+    def refused(node: int) -> bool:
+        code, body = clear(node)
+        if code == 403 and "ENCRYPTION_REQUIRED" in body:
+            return True
+        if code == 401:
+            return False
+        raise RuntimeError(f"node {node} answered a clear request with {code} {body}")
+
+    def state() -> dict:
+        return json.loads(said(0, '"ok":true', "admin", "control", "status").strip())
+
+    def until(what: str, ok) -> None:
+        end = time.monotonic() + 30
+        while not ok():
+            if time.monotonic() > end:
+                raise RuntimeError(f"control: {what}: {state()}")
+            time.sleep(0.2)
+
+    def nodes_are(*want: tuple[str, str]) -> bool:
+        return [(n["control"], n["mesh"]) for n in state()["nodes"]] == list(want)
+
+    def refusals(want: list[bool], what: str) -> None:
+        until(what, lambda: [refused(i) for i in range(3)] == want)
+
+    sealed, off = ("sealed", "on"), ("off", "on")
+
+    def calls_reach_all(what: str) -> None:
+        """Removing a service calls every node, from the leader."""
+        yml = d / "probe.yaml"
+        yml.write_text(f"team: dev\nservice: probe\nrootfs: {d / 'rootfs' / 'demo'}\nentry: /bin/app\n"
+                       "target_node: 2\nport: 8090\ntarget_port: 18091\nmemory: 16M\n")
+        dev("ctl", "up", "-f", str(yml))
+        yml.unlink()
+        out = dev("ctl", "remove", "probe")
+        if '"nodesNotReached":[]' not in out:
+            raise RuntimeError(f"control: {what}: {out}")
+
+    # A new cluster: required, by each node's conf.
+    until("a new cluster", lambda: nodes_are(sealed, sealed, sealed))
+    st = state()
+    if not st["required"] or st["source"] != "config":
+        raise RuntimeError(f"control: a new cluster does not require encryption: {st}")
+    refusals([True] * 3, "a new cluster takes a clear request")
+    for i in range(3):
+        for path in ("/health", "/metrics"):
+            if clear(i, path)[0] != 200:
+                raise RuntimeError(f"control: GET {path} on node {i} in clear: {clear(i, path)}")
+        if clear(i, "/auth/session", "POST")[0] != 403:
+            raise RuntimeError("control: a token was to be had in clear")
+    said(1, "ENCRYPTION_REQUIRED", "--clear", "admin", "nodes")
+    said(1, "ENCRYPTION_REQUIRED", "--clear", "admin", "control", "allow-clear")
+    said(1, "encryption is required", "admin", "mesh", "off", "1")
+    calls_reach_all("required")
+
+    said(0, '"ok":true', "admin", "control", "require")
+    until("require is in Raft", lambda: state()["source"] == "cluster")
+
+    # The same from `lexplex ctl`, which does not look for the leader.
+    def console(*args: str) -> str:
+        for api in apis.values():
+            r = subprocess.run([str(d / "bin" / "lexplex"), "ctl", "--addr", f"127.0.0.1:{api}", "--key",
+                                str(d / "keys" / "operator_root.key"), "control", *args],
+                               capture_output=True, text=True, errors="replace", timeout=30)
+            if "not leader" not in r.stdout + r.stderr:
+                break
+        if r.returncode != 0:
+            raise RuntimeError(f"lexplex ctl control {' '.join(args)}: {r.stdout}{r.stderr}")
+        return r.stdout
+    console("off", "0")
+    until("off from lexplex ctl", lambda: nodes_are(off, sealed, sealed))
+    console("on", "0")
+    until("on from lexplex ctl", lambda: nodes_are(sealed, sealed, sealed))
+    if '"required":true' not in console("status"):
+        raise RuntimeError("lexplex ctl control status")
+
+    # One node cannot comply: it is excepted, both ways, and the others stay as they were.
+    said(0, "in clear until", "admin", "control", "off", "2")
+    refusals([True, True, False], "node 2 off")
+    until("node 2 off", lambda: nodes_are(sealed, sealed, off))
+    calls_reach_all("node 2 off")
+    said(1, "under `control off`", "admin", "control", "require")
+    said(0, '"ok":true', "admin", "mesh", "off", "2")
+    until("mesh off for the excepted node", lambda: nodes_are(sealed, sealed, ("off", "off")))
+    said(1, "mesh on 2", "admin", "control", "on", "2")
+    said(0, '"ok":true', "admin", "mesh", "on", "2")
+    until("mesh on again", lambda: nodes_are(sealed, sealed, off))
+    said(0, '"ok":true', "admin", "control", "on", "2")
+    until("node 2 sealed again", lambda: nodes_are(sealed, sealed, sealed))
+    refusals([True] * 3, "after control on")
+    calls_reach_all("node 2 on again")
+
+    # The way back for the whole cluster. A node's conf still says required: what Raft says
+    # goes first, and a node that restarts has read it when it first answers.
+    said(0, '"ok":true', "admin", "control", "allow-clear")
+    refusals([False] * 3, "allow-clear")
+    said(0, "node1", "--clear", "admin", "nodes")
+    dev("kill", "1")
+    dev("boot", "1")
+    end = time.monotonic() + 40
+    while True:
+        try:
+            if refused(1):
+                raise RuntimeError("control: a restarted node went by its conf, not by Raft")
+            break
+        except (OSError, urllib.error.URLError):
+            if time.monotonic() > end:
+                raise
+            time.sleep(0.05)
+    until("node 1 back", lambda: nodes_are(sealed, sealed, sealed))
+    said(0, '"ok":true', "admin", "control", "require")
+    refusals([True] * 3, "require again")
+    said(0, '"ok":true', "admin", "control", "allow-clear")
+    refusals([False] * 3, "allow-clear again")
+
+
 def sessions(d: Path, port: int) -> None:
     """Encrypted sessions: an upload on one, a wrong cluster key, and requests moved about."""
     data = d / "upload.bin"
@@ -369,6 +515,7 @@ def main() -> int:
             zones(Path(tmp), dev, port)
             allow_from(Path(tmp), dev, port)
             drain(Path(tmp), dev, port)
+            control(Path(tmp), dev, port)       # leaves clear requests allowed, as the next two need
             uploads(Path(tmp))
             sessions(Path(tmp), port)
             dev("kill", "0")

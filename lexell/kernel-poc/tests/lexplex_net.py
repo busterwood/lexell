@@ -19,6 +19,16 @@ def mac_str_to_bytes(s: str) -> bytes:
     return bytes(int(p, 16) for p in s.split(":"))
 
 
+def clear_allowed(conf_dir: Path) -> None:
+    """Drop control=required from a new cluster's confs, as an upgraded cluster's are: these
+    gates' probes send in clear. tests/test_lexplex_dev.py covers a cluster that requires."""
+    for f in Path(conf_dir).glob("node*.conf"):
+        text = f.read_text()
+        if "control=required\n" not in text:
+            raise RuntimeError(f"keygen left {f.name} without control=required")
+        f.write_text(text.replace("control=required\n", ""))
+
+
 class L2VirtualSwitch:
     """100% rootless L2 Ethernet switch speaking QEMU's 4-byte length-prefixed socket netdev."""
 

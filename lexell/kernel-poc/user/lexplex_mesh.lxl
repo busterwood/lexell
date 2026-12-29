@@ -26,6 +26,7 @@ import "./lexmesh" as keys
 import "./lexmesh_plan" as plan
 import "./lexplex_record" as rec
 import "./lexplex_conf" as conf
+import "./lexplex_control" as control
 import "./lexdb_repl_net" as raft
 
 pub const PORT: int = 9444
@@ -90,6 +91,9 @@ pub type State = record {
     pub servedSealed: int   // requests taken sealed
     pub servedClear: int    // requests of other nodes that came in clear
     pub dropped: int        // sealed requests that were not whole, genuine and new
+    confRequired: bool      // the conf has control=required
+    flag: int               // what Raft's control_required says: 1, 0, or -1 nothing
+    pub refusedClear: int   // requests in clear that were turned away
 }
 
 pub fn newState(myId: int, myIp: &str, rekeyMs: int): State {
@@ -117,7 +121,7 @@ pub fn newState(myId: int, myIp: &str, rekeyMs: int): State {
         waits: [], links: links, since: since, serving: serving, exchanges: 0,
         pairKeys: keys.newMesh(0), pair: pair, pairDialing: false, pairExchanges: 0, pairFailures: 0,
         ctl: ctl, takes: takes, offers: offers, saidNoKey: said, callsSealed: 0, callsNoKey: 0, servedSealed: 0,
-        servedClear: 0, dropped: 0
+        servedClear: 0, dropped: 0, confRequired: false, flag: -1, refusedClear: 0
     }
 }
 
@@ -751,7 +755,8 @@ pub fn statusJson(st: &task.Shared[State]): str {
         j = "\"meshGen\":" + s.gen.toStr() + ",\"meshExchanges\":" + s.exchanges.toStr() +
             ",\"meshSealedWith\":" + (if s.listed < 0 { 0 } else { s.listed }).toStr() +
             ",\"pairKeyPeers\":" + s.pairKeys.keyedPeers().toStr() + ",\"pairKeyExchanges\":" + s.pairExchanges.toStr() +
-            ",\"sealedCallPeers\":" + sealedPeers(s).toStr()
+            ",\"sealedCallPeers\":" + sealedPeers(s).toStr() +
+            ",\"controlRequired\":" + (if isRequired(s) { "true" } else { "false" })
     })
     return j
 }
@@ -779,7 +784,13 @@ pub fn metrics(st: &task.Shared[State]): str {
             "lexplex_sealed_requests_dropped_total " + s.dropped.toStr() + "\n" +
             "# HELP lexplex_clear_peer_requests_total Requests of other nodes that came in clear\n" +
             "# TYPE lexplex_clear_peer_requests_total counter\n" +
-            "lexplex_clear_peer_requests_total " + s.servedClear.toStr() + "\n"
+            "lexplex_clear_peer_requests_total " + s.servedClear.toStr() + "\n" +
+            "# HELP lexplex_control_required Whether this node requires encrypted control traffic\n" +
+            "# TYPE lexplex_control_required gauge\n" +
+            "lexplex_control_required " + (if isRequired(s) { 1 } else { 0 }).toStr() + "\n" +
+            "# HELP lexplex_clear_requests_refused_total Requests in clear turned away because encryption is required\n" +
+            "# TYPE lexplex_clear_requests_refused_total counter\n" +
+            "lexplex_clear_requests_refused_total " + s.refusedClear.toStr() + "\n"
     })
     return m
 }
@@ -894,13 +905,88 @@ pub fn followCtl(st: &task.Shared[State], levels: &[]int) {
     })
 }
 
-// The node at this address, if it is another member that is sent sealed calls only.
-pub fn sealedPeer(st: &task.Shared[State], ip: int): Option[int] {
-    var id = -1
+// ---- what is required of control traffic (lexplex_control.lxl)
+
+// The node's conf, before anything of Raft's is read.
+pub fn configure(st: &task.Shared[State], confRequired: bool) {
+    st.with(fn(s: mut &State) { s.confRequired = confRequired })
+}
+
+pub fn followRequired(st: &task.Shared[State], flag: int) {
+    st.with(fn(s: mut &State) { s.flag = flag })
+}
+
+fn isRequired(s: &State): bool { return control.required(s.flag, s.confRequired) }
+
+pub fn required(st: &task.Shared[State]): bool {
+    var r = false
+    st.with(fn(s: mut &State) { r = isRequired(s) })
+    return r
+}
+
+// How a call to the API at this address goes: the node's id (sealed), control.CLEAR or
+// control.NOBODY.
+pub fn sendTo(st: &task.Shared[State], ip: int): int {
+    var to = control.CLEAR
+    st.with(fn(s: mut &State) { to = control.sendTo(isRequired(s), s.myId, &s.ctl, &s.members, ip) })
+    return to
+}
+
+// Why a request in clear is not taken, "" if it is (lexplex_control.refusal).
+pub fn clearRefusal(st: &task.Shared[State], method: &str, path: &str, role: &str, node: &str,
+                    hasToken: bool, fromIp: int): str {
+    var why = ""
     st.with(fn(s: mut &State) {
-        for m in &s.members { if m.ip == ip && m.id != s.myId && s.ctl[m.id] >= 1 { id = m.id } }
+        why = control.refusal(isRequired(s), s.myId, ipNum(&s.myIp), &s.ctl, &s.members, method, path,
+                              role, node, hasToken, fromIp)
+        if len(why) > 0 { s.refusedClear += 1 }
     })
-    return if id < 0 { None } else { Some(id) }
+    return why
+}
+
+// Why `control require` cannot be done now, "" if it can.
+pub fn notReady(st: &task.Shared[State]): str {
+    var why = ""
+    st.with(fn(s: mut &State) { why = control.notReady(&s.members, &s.ctl, &s.on) })
+    return why
+}
+
+pub fn isMemberId(st: &task.Shared[State], id: int): bool {
+    var is = false
+    st.with(fn(s: mut &State) { for m in &s.members { if m.id == id { is = true } } })
+    return is
+}
+
+// Whether `control off` holds for this node, and whether its mesh is off.
+pub fn isOff(st: &task.Shared[State], id: int): bool {
+    var is = false
+    st.with(fn(s: mut &State) { is = control.isOff(&s.ctl, id) })
+    return is
+}
+
+pub fn meshIsOff(st: &task.Shared[State], id: int): bool {
+    var is = false
+    st.with(fn(s: mut &State) { is = has(&s.off, id) })
+    return is
+}
+
+// For `control status`.
+pub fn controlJson(st: &task.Shared[State]): str {
+    var j = ""
+    st.with(fn(s: mut &State) {
+        var nodes = ""
+        for m in &s.members {
+            let level = if m.id < len(s.ctl) { s.ctl[m.id] } else { -1 }
+            let ctl = if level >= 2 { "sealed" } else if level == 1 { "calls only" } else if level == 0 { "off" } else { "pending" }
+            let mesh = if has(&s.on, m.id) { "on" } else if has(&s.off, m.id) { "off" } else { "pending" }
+            if len(nodes) > 0 { nodes += "," }
+            nodes += "{\"id\":" + m.id.toStr() + ",\"control\":\"" + ctl + "\",\"mesh\":\"" + mesh + "\"}"
+        }
+        let source = if s.flag >= 0 { "cluster" } else { "config" }
+        j = "{\"ok\":true,\"required\":" + (if isRequired(s) { "true" } else { "false" }) +
+            ",\"source\":\"" + source + "\",\"nodes\":[" + nodes + "]}\n"
+    })
+    return j
 }
 
 fn has(xs: &[]int, x: int): bool {

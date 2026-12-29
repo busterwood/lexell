@@ -1,8 +1,9 @@
 # LexPlex: encrypting control traffic
 
-Steps 1 to 6 of section 9 are built (3: client sessions, `user/lexplex_session.lxl`; 4: the
+All the steps of section 9 are built (3: client sessions, `user/lexplex_session.lxl`; 4: the
 pair keys, in `user/lexplex_mesh.lxl`; 5: calls between nodes sealed with them,
-`user/lexplex_peer.lxl`; 6: sealed gossip, `user/lexplex_wlm3.lxl`); step 7 is design. Section 1 is the state read from the code
+`user/lexplex_peer.lxl`; 6: sealed gossip, `user/lexplex_wlm3.lxl`; 7: requiring it,
+`user/lexplex_control.lxl`). How to turn it on and off: [LEXPLEX.md](LEXPLEX.md). Section 1 is the state read from the code
 on 2026-12-28, before step 1 (branch `feat/lexnet`, 8a433949). "Sealed" means LexMesh ([LEXNET_MESH.md](LEXNET_MESH.md)); it protects data
 between nodes, when `mesh/<node>` is `1` at both ends.
 
@@ -162,17 +163,16 @@ Still in clear between nodes after step 5:
 
 | What | Why |
 |---|---|
-| A call to a node with no `ctl/` entry: an older version; a new or just upgraded node for about a second; every node while the leader is older | The upgrade needs it (section 6). Step 7 refuses it |
-| Gossip as `WLM2`, UDP 9441 (not encrypted, can be replayed) | Step 6 (built): sent only while a member is older |
+| A call to a node with no `ctl/` entry: an older version; a new or just upgraded node for about a second; every node while the leader is older | The upgrade needs it (section 6). Not where encryption is required |
+| Gossip as `WLM2`, UDP 9441 (not encrypted, can be replayed) | Sent only while a member is older; where required, only for a node under `control off` |
 | `POST /promote` to a standby's replication port, the witness, syslog, service replication, LexWatch | The mesh's job (section 2): sealed when `mesh/` is `1` at both ends, clear when it is off |
 | Tenant traffic (HTTP ingress 9443, services) | Likewise; not control traffic |
 
 A node's calls to its own address (a leader reporting to itself) are plain HTTP that does
 not leave the node.
 
-**Rolling a node back** to step 4 or older: it cannot open sealed calls, and until step 7's
-`control off` nothing takes its entry away. Remove it from the cluster (`lexplex ctl
-node-remove`), roll it back, and add it again.
+**Rolling a node back** to step 4 or older: it cannot open sealed calls. Run `control off
+<node>` first (step 7).
 
 As built (step 6). `WLM3` is a datagram of 116 bytes, sent as often as `WLM2` (a 10 ms sleep
 a turn; about 50 a second measured) to **UDP 9442** (`gossip_port` + 1; TCP 9442 is the
@@ -225,8 +225,8 @@ that has just restarted. A packet that was lost on the way to a receiver, and is
 before a later one gets there, is taken, once.
 
 **Rolling a node back** to step 5 or older once its level is 2: the others neither send it
-`WLM2` nor believe its own, so it is reported dead and hears nobody. As for step 4: remove it,
-roll it back, add it again. Rolling every node back is not affected.
+`WLM2` nor believe its own, so it is reported dead and hears nobody, until `control off
+<node>` (step 7). Rolling every node back is not affected.
 
 ## 6. Upgrade without an outage, then require
 
@@ -245,6 +245,46 @@ roll it back, add it again. Rolling every node back is not affected.
 Before a single node is rolled back: `lexctl admin control off <node>`. A node reads the
 committed flag from its store before it opens 9442. A new or wiped node needs
 `control=required` in its configuration (new clusters get it from `keygen`).
+
+As built (step 7).
+
+- `control require | allow-clear | off <node> | on <node> | status` (`lexctl admin control`,
+  `lexplex ctl control`; `GET` and `POST /control`). Operator only; a change only on an
+  encrypted session. Raft holds `control_required` (`1` or `0`) and, for an excepted node,
+  `ctl/<node>` = `0`.
+- **Effective:** what Raft says, and while it says nothing, the node's `control=required`
+  line. Both `keygen` commands write that line, so a new cluster requires from the start.
+  `control` takes `required` or `optional`; a node with any other value does not start. The
+  flag is followed before the API port is opened.
+- `require` is answered by the leader, and refused while a member is not at level 2, is
+  `off`, or does not have the mesh on. The reply names them.
+- **Required, a node takes in clear** `GET /health`, `GET /metrics`, and its own calls to its
+  own address (signed with its own key, from that address). All else is answered
+  `403 ENCRYPTION_REQUIRED`, counted (`lexplex_clear_requests_refused_total`) and audited. No
+  session token is made or taken in clear, not even where clear requests are.
+- **It sends** nothing in clear to another node: a call to a node with no `ctl/` entry yet is
+  sealed too, and one to an address that is no member is not made. `WLM2` is neither sent
+  nor believed.
+- **`off <node>`** excepts one node, both ways: calls to and from it are clear, `WLM2` is
+  sent for it and believed from it, its unsigned image fetches are answered, and it takes
+  clear requests from anyone. `mesh off` is refused while required, except for such a
+  node. `on` deletes the entry, and the leader writes the level that the node says. It is
+  refused while the node's mesh is off.
+- **Keys come late.** A new cluster, or a restarted `lexplex`, has its pair keys after up to
+  about 2 s. Before this step such calls went in clear. Now a call that allows 2 s or more
+  (deploys, removal, logs, `exec`) waits up to 3 s for its key; a shorter one, such as a
+  lease renewal, fails as before. Without that, 4 of 6 deploys made right after a new
+  development cluster was up failed with `no pair keys`.
+- `/status` has `controlRequired`; `/metrics` `lexplex_control_required`.
+- Gossip that arrives before a node has its first group key is dropped and no longer counted as
+  forged. Since step 6 it could reach 4 at start-up, over gate 61's limit of 3, in about 1 run
+  in 3.
+- The way back was tried on three QEMU nodes (virtual-only) under `require`: a node put
+  under `off` was rolled back to step 6 and to step 5, took a deploy, logs and a removal
+  there, was upgraded and put `on` again. The step 5 node counted only two live nodes in 3
+  samples of about 100 (its receive fault, above); the others counted three throughout. A
+  node with no `control` line that restarted refused clear requests from its first answer.
+  Not tried: an older node as the Raft leader.
 
 ## 7. What fails closed
 
@@ -281,6 +321,7 @@ committed flag from its store before it opens 9442. A new or wiped node needs
 - Measured with step 5: gate 47, three runs, 16,944 to 16,948 KiB (and 16,984 once during the
   work).
 - Measured with step 6: gate 47, three runs, 16,968 to 16,980 KiB.
+- Measured with step 7: gate 47, four runs, 16,996 to 17,060 KiB.
 
 ## 9. Steps (lines include tests; rough)
 
@@ -296,7 +337,8 @@ committed flag from its store before it opens 9442. A new or wiped node needs
 
 Step 3 comes before the peer steps because the client side carries the secrets.
 Finding 3 closes with steps 3 and 5 (the request is bound to a session or a receiver).
-Until step 7, an attacker can still use clear HTTP and `WLM2` against a node.
+Where encryption is not required, an attacker can still use clear HTTP against a node, and
+`WLM2` while a member is old.
 
 ## 10. Testing
 
@@ -310,12 +352,24 @@ Until step 7, an attacker can still use clear HTTP and `WLM2` against a node.
   failover still happens; recorded requests replayed to each node; forged `ok` to a lease
   renewal; failover times with sealing against without; gate 47 memory.
 
+As built, the first of these is `tests/test_lexplex_wire.py`, not part of gate 63: the three
+nodes of `scripts/lexplex-dev`, which require encryption as any new cluster does, on the
+tests' virtual switch, which keeps every frame from the first boot. A grant, a team secret
+set and read back, a service that reads it, its logs, an exec and an ffdc capture through
+the leader for a service on another node, a session token made and used, and a rejected
+request that a node reports to syslog. None of the secret, the token, the log lines or a
+private key is in any frame, and no API call is in clear. The test then makes the cluster
+clear on purpose (`allow-clear`, `control off` and `mesh off` for each node) and does the
+same again: it has to find the secret, the log lines and a deploy argument both from the
+client and between nodes, and the token from the client. Not covered: external syslog hosts,
+which are outside the mesh, and traffic while a node restarts.
+
 ## 11. To decide
 
-1. `require` also shuts out clear clients (`curl`, scripts, old `lexctl`). Or require it
-   between nodes only. Proposed: both, with `/health` and `/metrics` open.
-2. Team users must be handed `cluster.pub` once. Proposed: yes, no trust on first use.
-3. Should `require` also insist that the mesh is on everywhere (it covers syslog,
-   `/promote`, witness, replication)? Proposed: yes.
+1. `require` also shuts out clear clients (`curl`, scripts, old `lexctl`), with `/health`
+   and `/metrics` open. Decided: yes, as built.
+2. Team users are handed `cluster.pub` once; no trust on first use. Decided: yes.
+3. `require` also insists that the mesh is on everywhere (it covers syslog, `/promote`,
+   witness, replication). Decided: yes, as built.
 4. If gate 47 fails: raise the budget, or hold the feature until memory is trimmed. The
    budget was raised to 18,000 KiB on 2026-12-28, before step 4.

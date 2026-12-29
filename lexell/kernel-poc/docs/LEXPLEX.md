@@ -129,6 +129,55 @@ LexPlex rolls out kernel security updates across the cluster **without rebooting
 
 ---
 
+## Encrypted control traffic: on and off
+
+**A new cluster requires it** (`lexctl admin keygen` writes `control=required` into each
+node's configuration). Deploys, secrets, logs, exec and everything the nodes say to each
+other are encrypted. In clear a node answers `GET /health` and `GET /metrics` only, so
+`curl` and an `lexctl` from before encrypted sessions are refused. A cluster that was
+upgraded from an older version does not require it until you say so.
+
+**What people need.** A team needs `cluster.pub` once, from the operator: put it beside the
+team key or at `~/.lex/cluster.pub` (`lexctl admin keygen --team` writes it there). `lexctl`
+never takes it from the node it is checking. An operator's own key is enough.
+
+```bash
+lexctl admin control status         # required or not; each node: sealed, off or pending; its mesh
+lexctl admin control require        # turn it on (every node upgraded, and the mesh on)
+lexctl admin control allow-clear    # turn it off: clear requests are taken again
+lexctl admin control off 2          # except node 2 only, the rest stays required
+lexctl admin control on 2           # end that exception
+```
+
+On a node's console, `lexplex ctl control <the same words>` does the same. These changes
+are made on an encrypted session, never with `--clear`, and need a Raft majority.
+
+**Turning it on in an upgraded cluster.** Upgrade every node, then every client, and hand
+out `cluster.pub`. Then `lexctl admin control require`. It is refused, naming the nodes,
+while one of them cannot comply. Add `control=required` to each node's configuration too: a
+node that is wiped and joins again then requires it from its first second.
+
+**A node that cannot comply** (to be rolled back to an older `lexplex`, or one whose
+encrypted calls fail):
+
+1. `lexctl admin control off <node>`. Its control traffic with the others, both ways, is
+   in clear from then on; all other traffic stays as it was. Do this **before** a roll
+   back: an older node that the others still expect to be encrypted is not heard.
+2. Only if its sealed data traffic fails too (a `lexplex` from before the mesh):
+   `lexctl admin mesh off <node>`, which is refused without step 1.
+3. When it is upgraded again: `lexctl admin mesh on <node>` if you did step 2, then
+   `lexctl admin control on <node>`.
+
+While a node is off, someone on the network can read what it and the others say to each
+other, secrets sent to services on it included. Keep it short. Session tokens are not
+taken in clear even then.
+
+**Rolling every node back** to a version from before this: run `control allow-clear` first,
+and `control off` for each node that you roll. If an older node has become the leader, it
+does not know these commands: restart it so that another one leads.
+
+---
+
 ## Metrics, Audit Trails & Enterprise Monitoring
 
 Instead of installing separate metrics exporters, log shippers, and security agents on every server, LexPlex plugs straight into the monitoring tools you already run — with **zero extra agents and zero disk overhead**:

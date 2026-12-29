@@ -33,7 +33,7 @@ TESTS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(TESTS_DIR))
 import test_kvm_e2e as e2e  # noqa: E402
 import test_lexplex_recovery  # noqa: E402
-from lexplex_net import NODE_MACS, L2VirtualSwitch, build_config2_iso, mac_str_to_bytes
+from lexplex_net import NODE_MACS, L2VirtualSwitch, build_config2_iso, clear_allowed, mac_str_to_bytes
 
 
 def compile_lexplex_bins(work_dir: Path) -> tuple[Path, Path]:
@@ -134,6 +134,7 @@ def test_gate47_3node_cluster(tmpdir: Path, kbuild: Path) -> None:
 
     conf_dir = g47_dir / "confs"
     e2e.run_checked([str(lexplex_bin), "--keygen", str(conf_dir)])
+    clear_allowed(conf_dir)
 
     sw = L2VirtualSwitch()
     print(f"  [Gate 47B] Python L2 Virtual Ethernet Switch listening on 127.0.0.1:{sw.port}")
@@ -457,6 +458,7 @@ int main(void) {
 
     conf_dir = g48_dir / "confs"
     e2e.run_checked([str(lexplex_bin), "--keygen", str(conf_dir)])
+    clear_allowed(conf_dir)
 
     sw = L2VirtualSwitch()
     ips = ["10.42.0.11", "10.42.0.12", "10.42.0.13"]
@@ -711,6 +713,7 @@ def test_gate49b_nonstop_failover_and_partition_policies(tmpdir: Path, kbuild: P
 
     conf_dir = g49_dir / "confs"
     e2e.run_checked([str(lexplex_bin), "--keygen", str(conf_dir)])
+    clear_allowed(conf_dir)
 
     sw = ReplaySwitch(1)        # the primary that is killed
     ips = ["10.42.0.11", "10.42.0.12", "10.42.0.13"]
@@ -1110,6 +1113,7 @@ def test_gate50_signed_canary_hotswap_and_observability(tmpdir: Path, kbuild: Pa
 
     conf_dir = g50_dir / "confs"
     e2e.run_checked([str(lexplex_bin), "--keygen", str(conf_dir)])
+    clear_allowed(conf_dir)
 
     v2_sign_info = json.loads(e2e.run_checked([str(lexplex_bin), "--sign", str(conf_dir / "operator_root.seed"), str(v2_elf)]).stdout.strip())
     bad_sign_info = json.loads(e2e.run_checked([str(lexplex_bin), "--sign", str(conf_dir / "operator_root.seed"), str(bad_elf)]).stdout.strip())
@@ -1533,6 +1537,7 @@ int main(int argc, char **argv) {
     # 4. Provision 3-node config & boot 3-VM 2-core KVM cluster with 64 MiB ext4 disks
     conf_dir = g51_dir / "confs"
     e2e.run_checked([str(lexplex_bin), "--keygen", str(conf_dir)])
+    clear_allowed(conf_dir)
     ips = ["10.42.0.11", "10.42.0.12", "10.42.0.13"]
     sw = L2VirtualSwitch()
     ext4_imgs: list[Path] = []
@@ -1954,6 +1959,7 @@ int main(int argc, char **argv) {
 
     conf_dir = g52_dir / "confs"
     e2e.run_checked([str(lexplex_bin), "--keygen", str(conf_dir)])
+    clear_allowed(conf_dir)
     ips = ["10.42.0.11", "10.42.0.12", "10.42.0.13"]
     sw = L2VirtualSwitch()
     ext4_imgs: list[Path] = []
@@ -2128,6 +2134,8 @@ def verify_keygen_16_nodes(tmpdir: Path) -> None:
         expected_role = "voter" if i < 5 else "learner"
         if f"node_role={expected_role}" not in txt or f"ip=10.42.0.{11 + i}" not in txt:
             raise RuntimeError(f"Gate 56A: node{i}.conf mismatch role/ip:\n{txt}")
+        if "control=required" not in txt.splitlines():
+            raise RuntimeError(f"Gate 56A: node{i}.conf does not require encryption:\n{txt}")
         peer_lines = [ln for ln in txt.splitlines() if ln.startswith("peer=")]
         if len(peer_lines) != 16:
             raise RuntimeError(f"Gate 56A: node{i}.conf expected 16 peer lines, got {len(peer_lines)}")
@@ -2157,6 +2165,7 @@ def run_gate_56(tmpdir: Path, kbuild: Path) -> None:
 
     conf_dir = g56_dir / "confs"
     e2e.run_checked([str(lexplex_bin), "keygen", "--nodes", "4", "--base-ip", "10.42.0.11", str(conf_dir)])
+    clear_allowed(conf_dir)
 
     # Nodes 0, 1, 2 boot as pure 3-Voter plex without Node 3 in their lexplex.conf;
     # Node 3 boots as a fresh Learner joiner with peer=0..3.
@@ -2463,6 +2472,7 @@ int main(int argc, char **argv) {
 
     conf_dir = g57_dir / "confs"
     e2e.run_checked([str(lexplex_bin), "--keygen", str(conf_dir)])
+    clear_allowed(conf_dir)
     ips = ["10.42.0.11", "10.42.0.12", "10.42.0.13"]
     sw = L2VirtualSwitch()
     ext4_imgs: list[Path] = []
@@ -2943,6 +2953,7 @@ int main(int argc, char **argv) {
 
     conf_dir = g59_dir / "confs"
     e2e.run_checked([str(lexplex_bin), "--keygen", str(conf_dir)])
+    clear_allowed(conf_dir)
     ips = ["10.42.0.11", "10.42.0.12", "10.42.0.13"]
     sw = L2VirtualSwitch()
     ext4_imgs: list[Path] = []
@@ -3105,6 +3116,7 @@ def _run_gate61_cluster(
     if cnsa2_strict:
         keygen_cmd.append("--crypto-profile=cnsa2-strict")
     e2e.run_checked(keygen_cmd)
+    clear_allowed(conf_dir)
 
     svc_elf = gdir / "lexplex_echo_svc.elf"
     cli_elf = gdir / "lexplex_vip_client.elf"
@@ -3718,6 +3730,7 @@ int main(int argc, char **argv) {
 
     conf_dir = g62_dir / "confs"
     e2e.run_checked([str(lexplex_bin), "keygen", "--nodes", "3", "--base-ip", "10.42.0.11", str(conf_dir)])
+    clear_allowed(conf_dir)
 
     sw = L2VirtualSwitch()
     ips = ["10.42.0.11", "10.42.0.12", "10.42.0.13"]
@@ -4612,6 +4625,7 @@ int main(int argc, char **argv) {
     # Cluster config & keys via lexctl admin keygen!
     conf_dir = g62b_dir / "confs"
     e2e.run_checked([str(lexctl_bin), "admin", "keygen", "--profile", "hybrid-pqc", "--nodes", "3", "--base-ip", "10.42.0.11", "--out", str(conf_dir)])
+    clear_allowed(conf_dir)
 
     # Prepare Node 0 /mnt/g62b YAML specs + apps
     node0_fs = g62b_dir / "node0_fs"
@@ -4967,6 +4981,7 @@ def run_gate_63(tmpdir: Path, kbuild: Path) -> None:
 
     keys = gate / "keys"
     e2e.run_checked([str(lexctl), "admin", "keygen", "--nodes", "3", "--base-ip", GATE63_IPS[0], "--out", str(keys)])
+    clear_allowed(keys)
     e2e.run_checked([str(lexctl), "admin", "keygen", "--team", "dev", "--out", str(keys)])
 
     sw = Gate63Switch()
