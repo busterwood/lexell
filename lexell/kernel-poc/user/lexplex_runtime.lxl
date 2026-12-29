@@ -430,7 +430,8 @@ pub fn peerDialSupervisorTask(arg: DialSupArg): int {
 
 // The members, and which of them have "1" and "0" under mesh/<id>, for the sealing of
 // traffic between nodes. A catalog that cannot be read changes nothing: false.
-fn meshFollow(node: &raft.RaftNode, st: &task.Shared[meshnet.State]): bool {
+fn meshFollow(node: &raft.RaftNode, st: &task.Shared[meshnet.State], myId: int,
+              gossipSt: &task.Shared[gossip.GossipState]): bool {
     let rowsR = node.listCatalog(raft.CAT_META)
     if rowsR.isErr() { return false }
     var members: []meshplan.Member = []
@@ -444,16 +445,17 @@ fn meshFollow(node: &raft.RaftNode, st: &task.Shared[meshnet.State]): bool {
         if id < 0 { continue }
         if kv.val == "1" { append(mut &on, id) } else if kv.val == "0" { append(mut &off, id) }
     }
-    var sealed: []int = []
-    var have: []int = []
+    var levels = array(raft.MAX_CLUSTER_NODES, -1)
     for kv in &rows {
         if !strings.startsWith(&kv.key, meshplan.CTL_KEY) { continue }
         let id = strings.parseIntOpt(&kv.key[len(meshplan.CTL_KEY)..len(kv.key)]).unwrapOr(-1)
-        if id < 0 { continue }
-        append(mut &have, id)
-        if strings.parseIntOpt(&kv.val).unwrapOr(0) >= 1 { append(mut &sealed, id) }
+        if id < 0 || id >= len(levels) { continue }
+        levels[id] = strings.parseIntOpt(&kv.val).unwrapOr(0)
     }
-    meshnet.followCtl(st, &sealed, &have)
+    var ids: []int = []
+    for m in &members { append(mut &ids, m.id) }
+    gossip.setLevels(gossipSt, myId, &ids, &levels)
+    meshnet.followCtl(st, &levels)
     meshnet.follow(st, &members, &on, &off)
     return true
 }
@@ -592,18 +594,27 @@ fn syncGossipKeyFromStore(node: &raft.RaftNode, gossipSt: &task.Shared[gossip.Go
     match node.getCatalog(raft.CAT_META, "gossip_key") {
         Some(val) {
             var ep = 0
+            var floor = 0
+            var madeFor: []int = []
             var kHex = ""
             for part in strings.splitByte(&val, byte(',')) {
                 if strings.startsWith(&part, "epoch=") {
                     ep = strings.parseIntOpt(&part[6..len(part)]).unwrapOr(0)
                 } else if strings.startsWith(&part, "key=") {
                     kHex = part[4..len(part)].toStr()
+                } else if strings.startsWith(&part, "floor=") {
+                    floor = strings.parseIntOpt(&part[6..len(part)]).unwrapOr(0)
+                } else if strings.startsWith(&part, "for=") {
+                    for one in strings.splitByte(&part[4..len(part)], byte('.')) {
+                        let id = strings.parseIntOpt(&one).unwrapOr(-1)
+                        if id >= 0 { append(mut &madeFor, id) }
+                    }
                 }
             }
             if ep > 0 && len(kHex) == 64 {
                 match conf.parseHex(&kHex) {
                     Ok(kb) {
-                        if len(kb) == 32 { gossip.setGossipKey(gossipSt, u32(ep), &kb) }
+                        if len(kb) == 32 { gossip.setGossipKey(gossipSt, u32(ep), &kb, u32(floor), &madeFor) }
                     }
                     Err(_) {}
                 }
@@ -1032,7 +1043,7 @@ pub fn raftActorLoop(arg: ActorArg): int {
 
     syncClusterMembership(&node, cfg.nodeId, &cp, &auth, &gossipSt, &dnsSt, &peerBoxes)
     // First of all: the kernel must seal before any service of this node runs.
-    if !meshFollow(&node, &meshSt) { meshConf = u64(0) }
+    if !meshFollow(&node, &meshSt, cfg.nodeId, &gossipSt) { meshConf = u64(0) }
     syncGossipKeyFromStore(&node, &gossipSt)
     syncClusterCatalogToRuntime(&node, &rtSt, &gossipSt, &dnsSt)
 
@@ -1122,7 +1133,7 @@ pub fn raftActorLoop(arg: ActorArg): int {
         }
         // The list of nodes to seal with before the routes: never a route the list is behind.
         if node.lastApplied != meshApplied || node.confVersion != meshConf {
-            if meshFollow(&node, &meshSt) {
+            if meshFollow(&node, &meshSt, cfg.nodeId, &gossipSt) {
                 meshApplied = node.lastApplied
                 meshConf = node.confVersion
             }
@@ -1172,14 +1183,32 @@ pub fn raftActorLoop(arg: ActorArg): int {
                 }
             }
             var curEp: u32 = u32(0)
-            gossipSt.with(fn(g: mut &gossip.GossipState) { curEp = g.keyEpoch })
+            var floor: u32 = u32(0)
+            var keyFor: []int = []
+            gossipSt.with(fn(g: mut &gossip.GossipState) {
+                curEp = g.keyEpoch
+                floor = g.keyFloor
+                for id in &g.keyFor { append(mut &keyFor, id) }
+            })
+            // A removed member holds the key: a new one, and the old one soon taken no more.
+            // One that does not say whom it is for, from an older leader, counts as that.
+            var shutOut = len(keyFor) == 0
+            for id in &keyFor { if !node.isActivePeer(id) { shutOut = true } }
+            let needRemoval = curEp > u32(0) && shutOut
             let needInitial = curEp == u32(0)
             let needHourly = curEp > u32(0) && (nowMs - lastGossipRotateMs) >= 3600000
-            if (needInitial || needHourly) && (gossipPropAtMs < 0 || (nowMs - gossipPropAtMs) >= 500) {
+            if (needInitial || needHourly || needRemoval) && (gossipPropAtMs < 0 || (nowMs - gossipPropAtMs) >= 500) {
                 match ch.randomBytes(32) {
                     Ok(rk) {
                         let nextEp = curEp + u32(1)
-                        let gVal = "epoch=" + int(nextEp).toStr() + ",key=" + conf.toHex(&rk)
+                        if needRemoval { floor = nextEp }
+                        var madeFor = ""
+                        for m in &node.listPeers() {
+                            if len(madeFor) > 0 { madeFor += "." }
+                            madeFor += m.id.toStr()
+                        }
+                        let gVal = "epoch=" + int(nextEp).toStr() + ",key=" + conf.toHex(&rk) +
+                                   ",floor=" + int(floor).toStr() + ",for=" + madeFor
                         let gOps = [raft.CatalogOp{treeKind: raft.CAT_META, isDel: false, key: "gossip_key", val: gVal}]
                         if node.propose(&gOps, nowMs).isOk() {
                             gossipPropAtMs = nowMs
@@ -1189,7 +1218,7 @@ pub fn raftActorLoop(arg: ActorArg): int {
                     }
                     Err(_) {}
                 }
-            } else if !needInitial && !needHourly {
+            } else if !needInitial && !needHourly && !needRemoval {
                 gossipPropAtMs = -1
             }
         } else {

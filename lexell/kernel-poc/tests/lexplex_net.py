@@ -111,7 +111,7 @@ class L2VirtualSwitch:
                     elif sport == 9442 or dport == 9442:
                         self.http_tcp_9442 += 1
                 elif proto == 17:
-                    if sport == 9441 or dport == 9441:
+                    if dport in (9441, 9442):       # gossip: WLM2, and sealed (WLM3)
                         self.gossip_udp_9441 += 1
                         ip_tot = struct.unpack_from(">H", frame, 16)[0]
                         u_plen = max(0, ip_tot - ihl - 8)

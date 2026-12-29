@@ -1,0 +1,169 @@
+// lexplex_wlm3.lxl -- sealed gossip (docs/LEXPLEX_CONTROL_ENCRYPTION.md section 5).
+//
+// "WLM3", sender u32, key epoch u32, boot salt 8 | incarnation u64, counter u64 |
+// sealed: today's 56 bytes of fields and the send time | tag 16. All of the first 36 bytes
+// are authenticated. Each sender has its own key, from the group key that Raft holds, its
+// id and a salt made at each start, so its counter never meets a key twice.
+
+import "binary"
+import "crypto_hash" as ch
+import "crypto_pq" as pq
+import "crypto_sym" as sym
+import "fs"
+import "io"
+import "strings"
+
+pub const MAGIC: int = 0x574c4d33   // "WLM3"
+pub const BODY: int = 56            // today's fields, as in WLM2 from byte 8
+const HEAD: int = 36
+const PLAIN: int = BODY + 8         // and the send time, ms since 1970
+pub const SIZE: int = HEAD + PLAIN + 16
+
+pub const SKEW_MS: int = 60000      // a send time further off than this is dropped
+// Nothing taken from a sender for this long: its count is forgotten. All that was sent
+// before the last packet taken is past SKEW_MS by then, and a node that lost its disk and
+// came back with a clock that is behind is heard again.
+pub const FORGET_MS: int = 2 * SKEW_MS
+
+pub const FRESH: int = 0
+pub const FORGED: int = 1           // not sealed by a holder of the key
+pub const OLD: int = 2              // taken before, or older than what was
+pub const SKEWED: int = 3           // the send time is too far from this clock
+
+fn senderKey(group: &[byte], sender: int, salt: &[byte]): []byte {
+    var data: []byte = []
+    for b in "LEXPLEX-GOSSIP-V3".bytes() { append(mut &data, b) }
+    for b in group { append(mut &data, b) }
+    for i in 0..4 { append(mut &data, byte((sender >> (8 * i)) & 0xff)) }
+    for b in salt { append(mut &data, b) }
+    return pq.shake256(&data, 32)
+}
+
+fn same(a: &[byte], b: &[byte]): bool { return len(a) == len(b) && ch.constantTimeEq(a, b) }
+
+// The counter is the nonce.
+fn nonceOf(pkt: &[byte]): []byte {
+    var n = array(12, byte(0))
+    for i in 0..8 { n[4 + i] = pkt[28 + i] }
+    return n
+}
+
+fn copyOf(s: &[byte]): []byte {
+    var out: []byte = []
+    for b in s { append(mut &out, b) }
+    return out
+}
+
+// What a sender keeps: its salt, when it started, and how many it has sent.
+pub type Tx = record {
+    salt: []byte            // 8, random at each start
+    inc: u64
+    ctr: u64
+    group: []byte           // the group key that gcm was made from
+    gcm: []sym.AesGcm       // none or one
+}
+
+pub fn newTx(salt: &[byte], inc: u64): Tx {
+    return Tx{salt: copyOf(salt), inc: inc, ctr: u64(0), group: [], gcm: []}
+}
+
+// Writes a packet of SIZE bytes. False: no key could be made, nothing to send.
+pub fn (t: mut &Tx) seal(group: &[byte], sender: int, epoch: u32, body: &[byte], nowWall: int, out: mut &[]byte): bool {
+    if len(t.salt) != 8 || len(body) != BODY || len(out) < SIZE { return false }
+    if len(t.gcm) == 0 || !same(&t.group, group) {
+        let key = senderKey(group, sender, &t.salt)
+        match sym.newAesGcm(&key) {
+            Ok(g) {
+                t.gcm = [g]
+                t.group = copyOf(group)
+            }
+            Err(_) { return false }
+        }
+    }
+    t.ctr += u64(1)
+    binary.setU32LE(out, 0, MAGIC)
+    binary.setU32LE(out, 4, sender)
+    binary.setU32LE(out, 8, int(epoch))
+    for i in 0..8 { out[12 + i] = t.salt[i] }
+    binary.setU64LE(out, 20, int(t.inc))
+    binary.setU64LE(out, 28, int(t.ctr))
+    var plain = array(PLAIN, byte(0))
+    for i in 0..BODY { plain[i] = body[i] }
+    binary.setU64LE(mut &plain, BODY, nowWall)
+    let nonce = nonceOf(out)
+    var sealed = array(PLAIN, byte(0))
+    var tag = array(16, byte(0))
+    if t.gcm[0].seal(&nonce, &out[0..HEAD], &plain, mut &sealed, mut &tag).isErr() { return false }
+    for i in 0..PLAIN { out[HEAD + i] = sealed[i] }
+    for i in 0..16 { out[HEAD + PLAIN + i] = tag[i] }
+    return true
+}
+
+// What a receiver keeps of one sender: the newest it has taken.
+pub type Rx = record {
+    group: []byte
+    salt: []byte
+    gcm: []sym.AesGcm       // for that group key and salt
+    inc: u64
+    ctr: u64
+    heardMs: int            // monotonic; 0: none yet
+}
+
+pub fn newRx(): Rx { return Rx{group: [], salt: [], gcm: [], inc: u64(0), ctr: u64(0), heardMs: 0} }
+
+// Who says they sent it. Only open() tells whether that is so.
+pub fn senderOf(pkt: &[byte]): int { return binary.readI32LE(pkt, 4) }
+
+pub fn epochOf(pkt: &[byte]): u32 { return u32(binary.readU32LE(pkt, 8)) }
+
+// Opens a packet of SIZE bytes of the sender that this Rx is for. Only FRESH fills `body`
+// (BODY bytes) and changes what is kept.
+pub fn (r: mut &Rx) open(group: &[byte], pkt: &[byte], nowWall: int, nowMono: int, body: mut &[]byte): int {
+    if len(pkt) != SIZE || len(group) != 32 || len(body) < BODY { return FORGED }
+    let salt = copyOf(&pkt[12..20])
+    var made: []sym.AesGcm = []
+    if len(r.gcm) == 0 || !same(&r.group, group) || !same(&r.salt, &salt) {
+        let key = senderKey(group, senderOf(pkt), &salt)
+        match sym.newAesGcm(&key) {
+            Ok(g) { append(mut &made, g) }
+            Err(_) { return FORGED }
+        }
+    }
+    let nonce = nonceOf(pkt)
+    var plain = array(PLAIN, byte(0))
+    let ct = &pkt[HEAD..HEAD + PLAIN]
+    let tag = &pkt[HEAD + PLAIN..SIZE]
+    let ok = if len(made) == 1 { made[0].open(&nonce, &pkt[0..HEAD], ct, tag, mut &plain) }
+             else { r.gcm[0].open(&nonce, &pkt[0..HEAD], ct, tag, mut &plain) }
+    if !ok { return FORGED }
+    let sent = int(binary.readU64LE(&plain, BODY))
+    if sent > nowWall + SKEW_MS || sent < nowWall - SKEW_MS { return SKEWED }
+    let inc = binary.readU64LE(pkt, 20)
+    let ctr = binary.readU64LE(pkt, 28)
+    let known = r.heardMs > 0 && nowMono - r.heardMs <= FORGET_MS
+    if known && !(inc > r.inc || (inc == r.inc && ctr > r.ctr)) { return OLD }
+    if len(made) == 1 {
+        r.gcm = move(made)
+        r.group = copyOf(group)
+        r.salt = move(salt)
+    }
+    r.inc = inc
+    r.ctr = ctr
+    r.heardMs = nowMono
+    for i in 0..BODY { body[i] = plain[i] }
+    return FRESH
+}
+
+// The start time to send as: later than the last start's even if the clock has gone back,
+// as it can when the time server is first asked after lexplex has begun.
+pub fn incarnation(dir: &str, nowWall: int): u64 {
+    let path = dir + "/gossip_incarnation"
+    var last = 0
+    match io.read(&path) {
+        Ok(txt) { last = strings.parseIntOpt(&strings.trim(&txt)).unwrapOr(0) }
+        Err(_) {}
+    }
+    let now = if nowWall > last { nowWall } else { last + 1 }
+    if fs.writeAtomic(&path, &now.toStr()).isErr() { eprintln("[lexplex] cannot write " + path) }
+    return u64(now)
+}
