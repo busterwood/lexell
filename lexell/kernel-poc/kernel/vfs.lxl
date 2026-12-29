@@ -72,6 +72,8 @@ pub type VfsNode = value record {
     pub path: [64]byte
     pub inlineTarget: [24]byte
     pub isPaged: bool
+    pub unlinked: bool
+    pub openRefs: u16
 }
 
 pub type CoreVfs = value record {
@@ -111,7 +113,9 @@ fn emptyNode(): VfsNode {
         gid: 0,
         path: [0; 64],
         inlineTarget: [0; 24],
-        isPaged: false
+        isPaged: false,
+        unlinked: false,
+        openRefs: u16(0)
     }
 }
 
@@ -632,7 +636,7 @@ pub fn (v: &CoreVfs) find(path: &[byte]): int {
     let rawLim = int(v.nodesRo()[0].capBytes)
     let lim = if rawLim > 0 && rawLim <= VFS_MAX_NODES { rawLim } else { VFS_MAX_NODES }
     for i in 0..lim {
-        if v.nodesRo()[i].used && int(v.nodesRo()[i].pathLen) == plen && v.nodesRo()[i].pad2 == h {
+        if v.nodesRo()[i].used && !v.nodesRo()[i].unlinked && int(v.nodesRo()[i].pathLen) == plen && v.nodesRo()[i].pad2 == h {
             if bytesEqual(&v.nodesRo()[i].path[0..plen], path) { return i }
         }
     }
@@ -860,6 +864,9 @@ pub fn (v: &CoreVfs) resolvePath(
                     expanded = true
                     break
                 }
+                if subIdx >= 0 && !v.nodesRo()[subIdx].isDir {
+                    return -20 // -ENOTDIR
+                }
             }
             pos += 1
         }
@@ -1083,19 +1090,43 @@ pub fn (v: mut &CoreVfs) unlink(
     if v.nodes()[idx].isDir {
         let dirLen = int(v.nodes()[idx].pathLen)
         for i in 0..VFS_MAX_NODES {
-            if i != idx && v.nodes()[i].used && int(v.nodes()[i].pathLen) > dirLen + 1 {
+            if i != idx && v.nodes()[i].used && !v.nodes()[i].unlinked && int(v.nodes()[i].pathLen) > dirLen + 1 {
                 if v.nodes()[i].path[dirLen] == byte('/') &&
                    bytesEqual(&v.nodesRo()[i].path[0..dirLen], &v.nodesRo()[idx].path[0..dirLen]) {
                     return -39 // -ENOTEMPTY
                 }
             }
         }
+    } else if v.nodes()[idx].openRefs > u16(0) {
+        v.nodes()[idx].unlinked = true
+        return 0
     } else if !v.nodes()[idx].isInitrd {
         v.freeNodeData(pool, pm, idx)
     }
 
     v.nodes()[idx] = emptyNode()
     return 0
+}
+
+pub fn (v: mut &CoreVfs) addOpenRef(nodeIdx: int) {
+    if nodeIdx >= 0 && nodeIdx < VFS_MAX_NODES && v.nodes()[nodeIdx].used {
+        if v.nodes()[nodeIdx].openRefs < u16(65535) {
+            v.nodes()[nodeIdx].openRefs += u16(1)
+        }
+    }
+}
+
+pub fn (v: mut &CoreVfs) releaseOpenRef(pool: mut &pmm.FramePool, pm: arch.PhysMapper, nodeIdx: int) {
+    if nodeIdx < 0 || nodeIdx >= VFS_MAX_NODES || !v.nodes()[nodeIdx].used { return }
+    if v.nodes()[nodeIdx].openRefs > u16(0) {
+        v.nodes()[nodeIdx].openRefs -= u16(1)
+    }
+    if v.nodes()[nodeIdx].openRefs == u16(0) && v.nodes()[nodeIdx].unlinked {
+        if !v.nodes()[nodeIdx].isDir && !v.nodes()[nodeIdx].isInitrd {
+            v.freeNodeData(pool, pm, nodeIdx)
+        }
+        v.nodes()[nodeIdx] = emptyNode()
+    }
 }
 
 pub fn (v: &CoreVfs) readFile(
@@ -1383,6 +1414,20 @@ pub fn (v: mut &CoreVfs) rename(
     oldPath: &[byte],
     newPath: &[byte]
 ): i32 {
+    return v.renameEx(pool, pm, oldPath, newPath, u64(0))
+}
+
+pub fn (v: mut &CoreVfs) renameEx(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    oldPath: &[byte],
+    newPath: &[byte],
+    flags: u64
+): i32 {
+    // RENAME_NOREPLACE = 1, RENAME_EXCHANGE = 2
+    if (flags & ~u64(3)) != 0 || (flags & u64(3)) == u64(3) {
+        return -22 // -EINVAL
+    }
     let oldLen = len(oldPath)
     let newLen = len(newPath)
     if oldLen == 0 || oldPath[0] != byte('/') || newLen == 0 || newPath[0] != byte('/') {
@@ -1397,6 +1442,15 @@ pub fn (v: mut &CoreVfs) rename(
     }
     if v.nodes()[oldIdx].pathLen == 1 && v.nodes()[oldIdx].path[0] == byte('/') {
         return -16 // -EBUSY
+    }
+    let dstIdx = v.find(newPath)
+    if (flags & u64(2)) != 0 {
+        if dstIdx < 0 { return -2 } // -ENOENT
+        if v.nodes()[dstIdx].pathLen == 1 && v.nodes()[dstIdx].path[0] == byte('/') {
+            return -16 // -EBUSY
+        }
+    } else if (flags & u64(1)) != 0 && dstIdx >= 0 {
+        return -17 // -EEXIST
     }
     if bytesEqual(oldPath, newPath) {
         return 0
@@ -1418,7 +1472,7 @@ pub fn (v: mut &CoreVfs) rename(
             return -22 // -EINVAL (cannot move directory into itself)
         }
         for k in 0..VFS_MAX_NODES {
-            if k != oldIdx && v.nodes()[k].used && int(v.nodes()[k].pathLen) > oldLen {
+            if k != oldIdx && v.nodes()[k].used && !v.nodes()[k].unlinked && int(v.nodes()[k].pathLen) > oldLen {
                 if v.nodes()[k].path[oldLen] == byte('/') && bytesEqual(&v.nodes()[k].path[0..oldLen], oldPath) {
                     let suffixLen = int(v.nodes()[k].pathLen) - oldLen
                     if newLen + suffixLen > VFS_PATH_MAX {
@@ -1429,7 +1483,61 @@ pub fn (v: mut &CoreVfs) rename(
         }
     }
 
-    let dstIdx = v.find(newPath)
+    if (flags & u64(2)) != 0 {
+        if v.nodes()[dstIdx].isDir {
+            if oldLen > newLen && oldPath[newLen] == byte('/') && bytesEqual(&oldPath[0..newLen], newPath) {
+                return -22 // -EINVAL
+            }
+            for k in 0..VFS_MAX_NODES {
+                if k != dstIdx && v.nodes()[k].used && !v.nodes()[k].unlinked && int(v.nodes()[k].pathLen) > newLen {
+                    if v.nodes()[k].path[newLen] == byte('/') && bytesEqual(&v.nodes()[k].path[0..newLen], newPath) {
+                        let suffixLen = int(v.nodes()[k].pathLen) - newLen
+                        if oldLen + suffixLen > VFS_PATH_MAX {
+                            return -36 // -ENAMETOOLONG
+                        }
+                    }
+                }
+            }
+        }
+        let oldIsDir = v.nodes()[oldIdx].isDir
+        let dstIsDir = v.nodes()[dstIdx].isDir
+        if oldIsDir || dstIsDir {
+            for k in 0..VFS_MAX_NODES {
+                if k == oldIdx || k == dstIdx || !v.nodes()[k].used || v.nodes()[k].unlinked { continue }
+                let kLen = int(v.nodes()[k].pathLen)
+                if oldIsDir && kLen > oldLen && v.nodes()[k].path[oldLen] == byte('/') &&
+                   bytesEqual(&v.nodes()[k].path[0..oldLen], oldPath) {
+                    let suffixLen = kLen - oldLen
+                    var np: [64]byte = [0; 64]
+                    copyBytes(mut &np, 0, newPath, newLen)
+                    for s in 0..suffixLen { np[newLen + s] = v.nodes()[k].path[oldLen + s] }
+                    v.nodes()[k].path = np
+                    v.nodes()[k].pathLen = u16(newLen + suffixLen)
+                    v.nodes()[k].pad2 = pathHash16(&v.nodes()[k].path[0..(newLen + suffixLen)])
+                } else if dstIsDir && kLen > newLen && v.nodes()[k].path[newLen] == byte('/') &&
+                          bytesEqual(&v.nodes()[k].path[0..newLen], newPath) {
+                    let suffixLen = kLen - newLen
+                    var np: [64]byte = [0; 64]
+                    copyBytes(mut &np, 0, oldPath, oldLen)
+                    for s in 0..suffixLen { np[oldLen + s] = v.nodes()[k].path[newLen + s] }
+                    v.nodes()[k].path = np
+                    v.nodes()[k].pathLen = u16(oldLen + suffixLen)
+                    v.nodes()[k].pad2 = pathHash16(&v.nodes()[k].path[0..(oldLen + suffixLen)])
+                }
+            }
+        }
+        let tmpPath = v.nodes()[oldIdx].path
+        let tmpLen  = v.nodes()[oldIdx].pathLen
+        let tmpHash = v.nodes()[oldIdx].pad2
+        v.nodes()[oldIdx].path    = v.nodes()[dstIdx].path
+        v.nodes()[oldIdx].pathLen = v.nodes()[dstIdx].pathLen
+        v.nodes()[oldIdx].pad2    = v.nodes()[dstIdx].pad2
+        v.nodes()[dstIdx].path    = tmpPath
+        v.nodes()[dstIdx].pathLen = tmpLen
+        v.nodes()[dstIdx].pad2    = tmpHash
+        return 0
+    }
+
     if dstIdx >= 0 {
         if v.nodes()[oldIdx].isDir && !v.nodes()[dstIdx].isDir {
             return -20 // -ENOTDIR
@@ -1445,7 +1553,7 @@ pub fn (v: mut &CoreVfs) rename(
 
     if v.nodes()[oldIdx].isDir {
         for k in 0..VFS_MAX_NODES {
-            if k != oldIdx && v.nodes()[k].used && int(v.nodes()[k].pathLen) > oldLen {
+            if k != oldIdx && v.nodes()[k].used && !v.nodes()[k].unlinked && int(v.nodes()[k].pathLen) > oldLen {
                 if v.nodes()[k].path[oldLen] == byte('/') && bytesEqual(&v.nodes()[k].path[0..oldLen], oldPath) {
                     let kLen = int(v.nodes()[k].pathLen)
                     let suffixLen = kLen - oldLen

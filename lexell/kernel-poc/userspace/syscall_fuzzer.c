@@ -421,8 +421,10 @@ static void run_phase1(void) {
         }
         assert_rejected("getrandom",     ba, sc3(__NR_getrandom, p, 32, 0), 1);
 
-        /* sendfile with bad offset pointer (reads and writes *offset) */
-        assert_rejected("sendfile(off)", ba, sc4(__NR_sendfile, pipe_fds[1], file_fd, p, 16), 0);
+        /* sendfile with bad offset pointer (reads and writes *offset; NULL is valid in Linux ABI) */
+        if (p != 0) {
+            assert_rejected("sendfile(off)", ba, sc4(__NR_sendfile, pipe_fds[1], file_fd, p, 16), 0);
+        }
 
         /* ioctl / fcntl with bad output pointer */
         if (p != 0) {

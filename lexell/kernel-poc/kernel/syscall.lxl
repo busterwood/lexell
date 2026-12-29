@@ -522,9 +522,9 @@ fn updateLexFsFdOff(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, cIdx: int, sl
     if req.updateOff != 0 && req.done > 0 {
         let newOff = req.offset + req.done
         if req.isRemoteProc != 0 {
-            outAckOff = (u64(3) << 60) | (u64(req.fd) << 32) | (newOff & 0xffff_ffff)
+            outAckOff = (u64(3) << 60) | (((newOff >> 32) & 0xfff) << 48) | (u64(req.fd) << 32) | (newOff & 0xffff_ffff)
         } else {
-            fdops.setFdOffset(core, pm, cIdx, int(req.fd), u32(newOff))
+            fdops.setFdOffset64(core, pm, cIdx, int(req.fd), newOff)
         }
     }
 }
@@ -1610,6 +1610,10 @@ fn completeLexFsNonExecSlot(
                     if !uaccess.copyUserToUser(mut &core.pool, pm, serverCr3, srvBase + copied, cr3, base, int(take)) { ok = false; break }
                     copied += take
                 }
+            } else if rArg2 == u64(2) {
+                let dstK = pm.sliceMut[byte](rUserVa, respDataLen)
+                let nRd = lexfs.slotDataReadBytes(fs, pm, cSlot, serverCr3, dstK)
+                if nRd < 0 { ok = false }
             } else if (hdrFlags & lexfs.LEXFS_SLOT_F_BULK_RD) != 0 {
                 let dstVa = rUserVa + rDone
                 ok = moveOrCopyBulkRdToUser(core, pm, fs.bulkRdVa, cSlot, cIdx, isRemProxy, serverCr3, cr3, dstVa, respDataLen, scratchPhys)
@@ -1638,7 +1642,7 @@ fn completeLexFsNonExecSlot(
                 var sPtPhysR: u64 = 0
                 var didSplitR = false
                 core.fsCache.seqBegin()
-                core.fsCache.putIno(mut &core.pool, pm, respIno, rdMode, if rdNl > 0 { rdNl } else { u32(1) }, rdUid, rdGid, respSize)
+                core.fsCache.putIno(mut &core.pool, pm, respIno, rdMode, rdNl, rdUid, rdGid, respSize)
                 if pinCnt > 0 {
                     let hdrP = fs.slotHdr(pm, cSlot)
                     for p in 0..pinCnt {
@@ -2194,16 +2198,68 @@ fn completeLexFsNonExecSlot(
             }
             if isRem {
                 let isD = if (respMode & 0xf000) == 0x4000 { u64(1) } else { u64(0) }
+                if isD == 0 { cold.lexfsOpenInoAdd(core, pm, fs.lexfsId & 7, respIno) }
                 ackAux = (u64(1) << 60) | ((rArg0 & 0x1f) << 24) | ((u64(fs.lexfsId) & 7) << 20) | (isD << 16) | u64(respIno & 0xffff)
                 retVal = 0
             } else {
                 let fdFl = (byte(rArg0) & 0x1f) | ((fs.lexfsId & 7) << 5)
+                let isD = (respMode & 0xf000) == 0x4000
                 let newFd = fdops.allocAndSetFd(core, pm, cIdx, 0, tcb.FdEntry{
-                    kind: if (respMode & 0xf000) == 0x4000 { tcb.FD_LEXFS_DIR } else { tcb.FD_LEXFS_FILE },
+                    kind: if isD { tcb.FD_LEXFS_DIR } else { tcb.FD_LEXFS_FILE },
                     flags: fdFl, targetIdx: u16(respIno), offset: 0
                 })
-                if newFd < 0 { retVal = 0 -% u64(-newFd) } else { retVal = u64(newFd) }
+                if newFd < 0 { retVal = 0 -% u64(-newFd) } else {
+                    if !isD { cold.lexfsOpenInoAdd(core, pm, fs.lexfsId & 7, respIno) }
+                    retVal = u64(newFd)
+                }
             }
+        } else if kind == lexfs.REQ_STAT && rArg2 == u64(1) {
+            // Chroot target validation on LexFS
+            if (respMode & 0xf000) != 0x4000 {
+                retVal = ~u64(19) // -ENOTDIR
+            } else if rLength > 48 {
+                retVal = ~u64(35) // -ENAMETOOLONG
+            } else {
+                let relBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(1) * 4096, 4096)
+                let rLen = lexfs.readReqPath(pm, fs.slotReqRo(pm, cSlot), false, relBuf)
+                let tmpRoot = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(0) * 4096, 4096)
+                let rootLen = fdops.formatMountCwd(core, pm, fs.lexfsId, &relBuf[0..rLen], tmpRoot)
+                if rootLen <= 0 || rootLen > 48 {
+                    retVal = ~u64(35)
+                } else if isRem {
+                    let bPhys = core.tcbPtrRo(cIdx)[0].proxyBouncePhys
+                    if bPhys != 0 {
+                        let dst = pm.sliceMut[byte](bPhys, 4096)
+                        for i in 0..rootLen { dst[i] = tmpRoot[i] }
+                        dst[rootLen] = 0
+                        ackAux = (u64(5) << 60) | u64(rootLen)
+                    }
+                    retVal = 0
+                } else {
+                    var sctx = core.getServiceCtx(pm, cIdx)
+                    sctx.rootLen = u16(rootLen); sctx.rootDir = [0; 48]
+                    for k in 0..rootLen { sctx.rootDir[k] = tmpRoot[k] }
+                    if !core.setServiceCtx(pm, cIdx, sctx) { retVal = ~u64(11) }
+                    else {
+                        let rootStr: &str = "/"
+                        let _ok = core.setTcbCwd(pm, cIdx, rootStr.bytes())
+                        retVal = 0
+                    }
+                }
+            }
+        } else if kind == lexfs.REQ_STAT && rArg2 == u64(2) {
+            // Statfs on LexFS path (existence and parent traversal already checked by OP_STAT)
+            var sf: [120]byte = [0; 120]
+            ring.putU64LE(mut &sf, 0, u64(0xef53))
+            ring.putU64LE(mut &sf, 8, 4096)
+            ring.putU64LE(mut &sf, 16, 32768)
+            ring.putU64LE(mut &sf, 24, 16384)
+            ring.putU64LE(mut &sf, 32, 16384)
+            ring.putU64LE(mut &sf, 40, 16384)
+            ring.putU64LE(mut &sf, 48, 8192)
+            ring.putU64LE(mut &sf, 64, 255)
+            ring.putU64LE(mut &sf, 72, 4096)
+            retVal = if uaccess.copyToUser(mut &core.pool, pm, cr3, rUserVa, &sf) { 0 } else { ~u64(13) }
         } else if kind == lexfs.REQ_STAT || kind == lexfs.REQ_STATX {
             var st: [144]byte = [0; 144]
             lexfs.fillStatBuf(respIno, respMode, respSize, respNlink, mut &st)
@@ -2230,9 +2286,9 @@ fn completeLexFsNonExecSlot(
                 retVal = ~u64(13)
             } else {
                 if isRem {
-                    ackAux = (u64(3) << 60) | (u64(rFd) << 32) | (respCursor & 0xffff_ffff)
+                    ackAux = (u64(3) << 60) | (((respCursor >> 32) & 0xfff) << 48) | (u64(rFd) << 32) | (respCursor & 0xffff_ffff)
                 } else {
-                    fdops.setFdOffset(core, pm, cIdx, int(rFd), u32(respCursor))
+                    fdops.setFdOffset64(core, pm, cIdx, int(rFd), respCursor)
                 }
                 retVal = u64(respDataLen)
             }
@@ -2246,6 +2302,16 @@ fn completeLexFsNonExecSlot(
             if (respMode & 0xf000) != 0x4000 { retVal = ~u64(19) }
             else if !vfs.dacCheck(chUid, chGid, u32(respCursor & 0xffff_ffff), u32((respCursor >> 32) & 0xffff_ffff), respMode, 1) {
                 retVal = ~u64(12) // -EACCES
+            } else if respIno != 0 {
+                // Resolve symlink/relative path to canonical directory path via OP_BUILD_DIR_PATH.
+                let reqMut = fs.slotReqMut(pm, cSlot)
+                reqMut.reqKind = lexfs.REQ_FCHDIR
+                reqMut.op = lexfs.OP_BUILD_DIR_PATH
+                reqMut.ino = respIno
+                reqMut.flags = 1
+                reqMut.phase = 0
+                let _rq = requeueSlot(core, pm, slot, cSlot)
+                return
             } else {
                 let relBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(1) * 4096, 4096)
                 let rLen = lexfs.readReqPath(pm, fs.slotReqRo(pm, cSlot), false, relBuf)
@@ -2281,14 +2347,24 @@ fn completeLexFsNonExecSlot(
                 }
             }
         } else if kind == lexfs.REQ_LSEEK_END {
-            let newOff = int(respSize) + uaccess.u64ToSignedInt(rArg0)
-            if newOff < 0 { retVal = ~u64(21) }
-            else if u64(newOff) >= 0x1_0000_0000 { retVal = ~u64(74) } // -EOVERFLOW
-            else {
+            let offSigned = uaccess.u64ToSignedInt(rArg0)
+            var newOff: int = 0
+            var seekOk = true
+            if rArg1 == 3 {
+                if offSigned < 0 || u64(offSigned) >= respSize { retVal = ~u64(5); seekOk = false }
+                else { newOff = offSigned }
+            } else if rArg1 == 4 {
+                if offSigned < 0 || u64(offSigned) >= respSize { retVal = ~u64(5); seekOk = false }
+                else { newOff = int(respSize) }
+            } else {
+                newOff = int(respSize) + offSigned
+                if newOff < 0 { retVal = ~u64(21); seekOk = false }
+            }
+            if seekOk {
                 if isRem {
-                    ackAux = (u64(3) << 60) | (u64(rFd) << 32) | u64(u32(newOff))
+                    ackAux = (u64(3) << 60) | (((u64(newOff) >> 32) & 0xfff) << 48) | (u64(rFd) << 32) | u64(u32(u64(newOff) & 0xffff_ffff))
                 } else {
-                    fdops.setFdOffset(core, pm, cIdx, int(rFd), u32(newOff))
+                    fdops.setFdOffset64(core, pm, cIdx, int(rFd), u64(newOff))
                 }
                 retVal = u64(newOff)
             }
@@ -2330,6 +2406,19 @@ fn completeLexFsNonExecSlot(
         } else if kind == lexfs.REQ_UNIX_BIND || kind == lexfs.REQ_UNIX_CONNECT ||
                   (core.unixPathsPhys != 0 && (kind == lexfs.REQ_UNLINK || kind == lexfs.REQ_CHMOD || kind == lexfs.REQ_CHOWN)) {
             retVal = finishLexFsUnixOp(core, pm, fs, cIdx, cSlot, kind, respMode, rArg0, retVal)
+        }
+        if (kind == lexfs.REQ_UNLINK || kind == lexfs.REQ_RENAME) && respSize == u64(1) {
+            let orphanIno = if kind == lexfs.REQ_UNLINK { respIno } else { respNlink }
+            if orphanIno != 0 && !cold.lexfsOpenInoMarkUnlinked(core, pm, fs.lexfsId & 7, orphanIno) {
+                let reqMut = fs.slotReqMut(pm, cSlot)
+                reqMut.reqKind = lexfs.REQ_CLOSE_INODE
+                reqMut.op = lexfs.OP_CLOSE_INODE
+                reqMut.ino = orphanIno
+                reqMut.flags = u32(2)
+                reqMut.phase = 0
+                let _rq = requeueSlot(core, pm, slot, cSlot)
+                return
+            }
         }
     } else if kind == lexfs.REQ_UNIX_BIND && respStatus == -17 {
         retVal = ~u64(97) // -EEXIST -> -EADDRINUSE (-98)
@@ -2648,11 +2737,35 @@ fn tryDispatchLexFsOpen(
     core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, rxPeer: mut &ring.SpscRing,
     pm: arch.PhysMapper, idx: int, dirfdU64: u64, pathVa: u64, flags: u64, mode: u64
 ): Option[u64] {
+    if (flags & fdops.__O_TMPFILE_BIT) != 0 {
+        if (flags & fdops.O_DIRECTORY) == 0 || (flags & fdops.O_CREAT) != 0 { return Some(~u64(21)) }
+        let accT = flags & fdops.O_ACCMODE
+        if accT != 1 && accT != 2 { return Some(~u64(21)) }
+        return Some(~u64(94))
+    }
+    if (flags & fdops.O_DIRECTORY) != 0 {
+        if (flags & fdops.O_ACCMODE) != 0 || (flags & fdops.O_TRUNC) != 0 { return Some(~u64(21)) }
+        if (flags & fdops.O_CREAT) != 0 && (flags & fdops.O_EXCL) == 0 { return Some(~u64(21)) }
+    }
+    if (flags & fdops.O_EMPTYPATH) != 0 && pathVa != 0 {
+        var peek: [2]byte = [0; 2]
+        let plen = uaccess.copyCStringFromUser(pm, core.tcbPtrRo(idx)[0].regs.cr3, pathVa, mut &peek)
+        if plen < 0 { return Some(~u64(13)) }
+        if plen == 0 { return Some(fdops.sysOpenEmptyPath(core, pm, idx, dirfdU64, flags)) }
+    }
     let reqSl = pm.sliceMut[lexfs.LexFsReq](clearScratchLexFsReqPhys(core.pathScratchPhys, pm), 1)
     var lid: byte = 0
-    let r = tryPrepareLexFsPath(core, pm, idx, dirfdU64, pathVa, (flags & fdops.O_NOFOLLOW) == 0, mut &reqSl[0], false, mut &lid)
+    let followLast = (flags & fdops.O_NOFOLLOW) == 0 && (flags & (fdops.O_CREAT | fdops.O_EXCL)) != (fdops.O_CREAT | fdops.O_EXCL)
+    let r = tryPrepareLexFsPath(core, pm, idx, dirfdU64, pathVa, followLast, mut &reqSl[0], false, mut &lid)
     if r < 0 { return Some(0 -% u64(-r)) }
     if r == 0 { return None }
+    if (flags & fdops.O_CREAT) != 0 && (flags & fdops.O_DIRECTORY) == 0 && core.lastRawPathLen > 0 {
+        let rawBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(2) * 4096, 4096)
+        if rawBuf[int(core.lastRawPathLen) - 1] == byte('/') {
+            lexfs.freeReqPaths(mut &core.pool, pm, mut &reqSl[0])
+            return Some(~u64(20)) // -EISDIR
+        }
+    }
     let rawPerm = u32(mode & 0x0fff)
     let fdFlags: byte = byte(flags & fdops.O_ACCMODE) |
         (if (flags & fdops.O_CLOEXEC) != 0 { tcb.FD_FLAG_CLOEXEC } else { 0 }) |
@@ -2701,21 +2814,33 @@ fn dispatchLexFsStat(
             var peek: [2]byte = [0; 2]
             if uaccess.copyCStringFromUser(pm, core.tcbPtr(idx)[0].regs.cr3, pathVa, mut &peek) == 0 { emptyPath = true }
         }
-        if emptyPath && dirfdU64 < u64(tcb.MAX_FDS) {
-            let fe = core.getFd(pm, idx, int(dirfdU64))
-            if fe.kind == tcb.FD_LEXFS_FILE || fe.kind == tcb.FD_LEXFS_DIR {
-                let lid = (fe.flags >> 5) & 7
-                let mtPhys = core.getMountTablePhys()
-                if mtPhys != 0 {
-                    var oCore: byte = 0
-                    var oSlot: byte = 0
-                    if vfs.mountLexFsOwner(mtPhys, pm, lid, mut &oCore, mut &oSlot) != 1 { return ~u64(4) }
-                    reqSl[0].ownerCore = oCore; reqSl[0].ownerSlot = oSlot; reqSl[0].lexfsId = lid
+        if emptyPath {
+            if (dirfdU64 & 0xffff_ffff) == 0xffff_ff9c {
+                let cwdBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(0) * 4096, 4096)
+                let clen = core.getTcbCwd(pm, idx, cwdBuf)
+                let rlen = fdops.applyChroot(core, pm, idx, clen, cwdBuf)
+                if rlen > 0 && prepareLexFsRelPathFromNorm(core, pm, &cwdBuf[0..int(rlen)], mut &reqSl[0]) > 0 {
+                    reqSl[0].reqKind = if isStatx { lexfs.REQ_STATX } else { lexfs.REQ_STAT }
+                    reqSl[0].op = lexfs.OP_STAT; reqSl[0].userVa = outVa
+                    reqSl[0].arg1 = (u64(core.tcbPtrRo(idx)[0].egid) << 32) | u64(core.tcbPtrRo(idx)[0].euid)
+                    sched.submitLexFsReq(core, txPeer, rxPeer, pm, idx, mut &reqSl[0])
                 }
-                reqSl[0].reqKind = if isStatx { lexfs.REQ_STATX } else { lexfs.REQ_STAT }
-                reqSl[0].op = lexfs.OP_STAT; reqSl[0].ino = u32(fe.targetIdx); reqSl[0].userVa = outVa
-                reqSl[0].arg1 = (u64(core.tcbPtrRo(idx)[0].egid) << 32) | u64(core.tcbPtrRo(idx)[0].euid)
-                sched.submitLexFsReq(core, txPeer, rxPeer, pm, idx, mut &reqSl[0])
+            } else if dirfdU64 < u64(tcb.MAX_FDS) {
+                let fe = core.getFd(pm, idx, int(dirfdU64))
+                if fe.kind == tcb.FD_LEXFS_FILE || fe.kind == tcb.FD_LEXFS_DIR {
+                    let lid = (fe.flags >> 5) & 7
+                    let mtPhys = core.getMountTablePhys()
+                    if mtPhys != 0 {
+                        var oCore: byte = 0
+                        var oSlot: byte = 0
+                        if vfs.mountLexFsOwner(mtPhys, pm, lid, mut &oCore, mut &oSlot) != 1 { return ~u64(4) }
+                        reqSl[0].ownerCore = oCore; reqSl[0].ownerSlot = oSlot; reqSl[0].lexfsId = lid
+                    }
+                    reqSl[0].reqKind = if isStatx { lexfs.REQ_STATX } else { lexfs.REQ_STAT }
+                    reqSl[0].op = lexfs.OP_STAT; reqSl[0].ino = u32(fe.targetIdx); reqSl[0].userVa = outVa
+                    reqSl[0].arg1 = (u64(core.tcbPtrRo(idx)[0].egid) << 32) | u64(core.tcbPtrRo(idx)[0].euid)
+                    sched.submitLexFsReq(core, txPeer, rxPeer, pm, idx, mut &reqSl[0])
+                }
             }
         }
     }
@@ -2817,8 +2942,8 @@ fn tryDispatchLexFsFd(
         reqSl[0].reqKind = lexfs.REQ_STAT; reqSl[0].op = lexfs.OP_STAT; reqSl[0].userVa = a2
         reqSl[0].arg1 = (u64(core.tcbPtrRo(idx)[0].egid) << 32) | u64(core.tcbPtrRo(idx)[0].euid)
     } else if sysno == SYS_LSEEK {
-        if a3 != 2 { return }
-        reqSl[0].reqKind = lexfs.REQ_LSEEK_END; reqSl[0].op = lexfs.OP_STAT; reqSl[0].arg0 = a2
+        if a3 != 2 && a3 != 3 && a3 != 4 { return }
+        reqSl[0].reqKind = lexfs.REQ_LSEEK_END; reqSl[0].op = lexfs.OP_STAT; reqSl[0].arg0 = a2; reqSl[0].arg1 = a3
     } else if sysno == SYS_FCHDIR {
         if fe.kind != tcb.FD_LEXFS_DIR { return }
         reqSl[0].reqKind = lexfs.REQ_FCHDIR; reqSl[0].op = lexfs.OP_BUILD_DIR_PATH; reqSl[0].flags = 1
@@ -2829,7 +2954,7 @@ fn tryDispatchLexFsFd(
         if fe.kind != tcb.FD_LEXFS_DIR { return }
         if a2 == 0 { core.tcbPtr(idx)[0].regs.rax = ~u64(13); proc.resumeActiveSlot(core, idx) }
         reqSl[0].reqKind = lexfs.REQ_GETDENTS; reqSl[0].op = lexfs.OP_READDIR
-        reqSl[0].offset = u64(fe.offset); reqSl[0].userVa = a2
+        reqSl[0].offset = fdops.getFdOffset64(core, pm, idx, int(fd)); reqSl[0].userVa = a2
         reqSl[0].length = if a3 > u64(lexfs.LEXFS_DATA_MAX) { u64(lexfs.LEXFS_DATA_MAX) } else { a3 }
     } else if sysno == SYS_FCHMOD {
         reqSl[0].reqKind = lexfs.REQ_CHMOD; reqSl[0].op = lexfs.OP_CHMOD; reqSl[0].mode = u32(a2 & 0x0fff)
@@ -2869,7 +2994,7 @@ fn tryDispatchLexFsFallocate(
     if offset > u64(0x7fff_ffff_ffff_ffff) - length {
         core.tcbPtr(idx)[0].regs.rax = ~u64(26); proc.resumeActiveSlot(core, idx) // -EFBIG
     }
-    if mode != 0 {
+    if mode != 0 && mode != 1 && mode != 3 && mode != 0x10 && mode != 0x11 {
         core.tcbPtr(idx)[0].regs.rax = ~u64(94); proc.resumeActiveSlot(core, idx) // -EOPNOTSUPP
     }
     let reqPhys = core.pathScratchPhys + u64(8) * 4096
@@ -2878,7 +3003,7 @@ fn tryDispatchLexFsFallocate(
     fillLexFsTargetFromFe(core, pm, fe, mut &reqSl[0])
     reqSl[0].ino = u32(fe.targetIdx); reqSl[0].fd = u16(fd)
     reqSl[0].reqKind = lexfs.REQ_TRUNCATE; reqSl[0].op = lexfs.OP_TRUNCATE
-    reqSl[0].length = offset + length; reqSl[0].flags = u32(1)
+    reqSl[0].offset = offset; reqSl[0].length = length; reqSl[0].mode = u32(mode); reqSl[0].flags = u32(2)
     sched.submitLexFsReq(core, txPeer, rxPeer, pm, idx, mut &reqSl[0])
 }
 
@@ -2935,6 +3060,9 @@ fn tryDispatchLexFsIoctl(
 }
 
 fn dispatchLexFsTwoPath(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, rxPeer: mut &ring.SpscRing, pm: arch.PhysMapper, idx: int, oldDirfd: u64, oldPathVa: u64, newDirfd: u64, newPathVa: u64, flags: u64, op: u32): never {
+    if op == lexfs.OP_RENAME && ((flags & ~u64(3)) != 0 || (flags & u64(3)) == u64(3)) {
+        core.tcbPtr(idx)[0].regs.rax = ~u64(21); proc.resumeActiveSlot(core, idx)
+    }
     let reqSl = pm.sliceMut[lexfs.LexFsReq](clearScratchLexFsReqPhys(core.pathScratchPhys, pm), 1)
     var lid1: byte = 0
     var lid2: byte = 0
@@ -2952,7 +3080,8 @@ fn dispatchLexFsTwoPath(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, rx
         core.tcbPtr(idx)[0].regs.rax = ~u64(17)
         proc.resumeActiveSlot(core, idx)
     }
-    reqSl[0].reqKind = lexfs.REQ_RENAME; reqSl[0].op = op; reqSl[0].flags = u32(flags & 0xffff_ffff)
+    reqSl[0].reqKind = lexfs.REQ_RENAME; reqSl[0].op = op
+    reqSl[0].flags = u32(flags & 0xffff_ffff) | (if op == lexfs.OP_RENAME { u32(0x400) } else { u32(0) })
     if reqSl[0].phase == 0 && reqSl[0].dirfd2Ino != 0 { reqSl[0].phase = 2 }
     sched.submitLexFsReq(core, txPeer, rxPeer, pm, idx, mut &reqSl[0])
 }
@@ -3318,24 +3447,37 @@ fn handleSetServiceCtx(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, 
     return 0
 }
 
-fn handleChroot(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, pathVa: u64): u64 {
-    if (core.tcbPtr(idx)[0].caps & (tcb.CAP_SYS_MOUNT | tcb.CAP_NET_PRIV)) == 0 { return ~u64(0) }
+fn handleChroot(
+    core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, rxPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper, idx: int, pathVa: u64
+): never {
+    if (core.tcbPtr(idx)[0].caps & (tcb.CAP_SYS_MOUNT | tcb.CAP_NET_PRIV)) == 0 {
+        core.tcbPtr(idx)[0].regs.rax = ~u64(0); proc.resumeActiveSlot(core, idx)
+    }
     let normBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(0) * 4096, 4096)
     let nlen = fdops.resolveUserPathEx(core, pm, idx, ~u64(99), pathVa, true, normBuf)
-    if nlen < 0 { return 0 -% u64(-nlen) }
-    if nlen > 48 { return ~u64(35) }
+    if nlen < 0 { core.tcbPtr(idx)[0].regs.rax = 0 -% u64(-nlen); proc.resumeActiveSlot(core, idx) }
     let p = &normBuf[0..int(nlen)]
-    if !fdops.isLexFsRoute(core, pm, p) {
-        let vi = core.vfs.find(p)
-        if vi < 0 { return ~u64(1) }
-        if !core.vfs.nodes()[vi].isDir { return ~u64(19) }
+    if fdops.isLexFsRoute(core, pm, p) {
+        let reqSl = pm.sliceMut[lexfs.LexFsReq](clearScratchLexFsReqPhys(core.pathScratchPhys, pm), 1)
+        if prepareLexFsRelPathFromNorm(core, pm, p, mut &reqSl[0]) > 0 {
+            reqSl[0].reqKind = lexfs.REQ_STAT
+            reqSl[0].op = lexfs.OP_STAT
+            reqSl[0].arg2 = u64(1)
+            reqSl[0].length = u64(nlen)
+            sched.submitLexFsReq(core, txPeer, rxPeer, pm, idx, mut &reqSl[0])
+        }
     }
+    if nlen > 48 { core.tcbPtr(idx)[0].regs.rax = ~u64(35); proc.resumeActiveSlot(core, idx) }
+    let vi = core.vfs.find(p)
+    if vi < 0 { core.tcbPtr(idx)[0].regs.rax = ~u64(1); proc.resumeActiveSlot(core, idx) }
+    if !core.vfs.nodes()[vi].isDir { core.tcbPtr(idx)[0].regs.rax = ~u64(19); proc.resumeActiveSlot(core, idx) }
     var sctx = core.getServiceCtx(pm, idx); sctx.rootLen = u16(nlen); sctx.rootDir = [0; 48]
     for k in 0..int(nlen) { sctx.rootDir[k] = normBuf[k] }
-    if !core.setServiceCtx(pm, idx, sctx) { return ~u64(11) }
+    if !core.setServiceCtx(pm, idx, sctx) { core.tcbPtr(idx)[0].regs.rax = ~u64(11); proc.resumeActiveSlot(core, idx) }
     let rootStr: &str = "/"
     let _ok = core.setTcbCwd(pm, idx, rootStr.bytes())
-    return 0
+    core.tcbPtr(idx)[0].regs.rax = u64(0); proc.resumeActiveSlot(core, idx)
 }
 
 fn broadcastVfsSymlinkSync(core: mut &tcb.CoreLocal, lpSlice: &[byte], tgtSlice: &[byte]) {
@@ -3760,9 +3902,8 @@ fn tryStartMigrateExecToAp(
     }
     var argc = int(argcRes)
     if argc == 0 {
-        let take = if len(pSlice) > 512 { 512 } else { len(pSlice) }
-        for k in 0..take { h[0].argvBuf[k] = pSlice[k] }
-        h[0].argvLens[0] = u16(take)
+        h[0].argvBuf[0] = byte(0)
+        h[0].argvLens[0] = u16(0)
         argc = 1
     }
     if true {
@@ -5178,29 +5319,73 @@ fn handleClone3(
 fn handlePreadvPwritev(
     core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, rxPeer: mut &ring.SpscRing,
     pm: arch.PhysMapper, idx: int, isWrite: bool,
-    fd: u64, iovVa: u64, iovcntU64: u64, posL: u64, posH: u64, hasFlags: bool
+    fd: u64, iovVa: u64, iovcntU64: u64, posL: u64, posH: u64, hasFlags: bool, rwfFlags: u64
 ): never {
     if fd >= u64(tcb.MAX_FDS) { core.tcbPtr(idx)[0].regs.rax = ~u64(8); proc.resumeActiveSlot(core, idx) }
     let fe = core.getFd(pm, idx, int(fd))
     if fe.kind == tcb.FD_NONE { core.tcbPtr(idx)[0].regs.rax = ~u64(8); proc.resumeActiveSlot(core, idx) }
+    if isWrite && (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 0 { core.tcbPtr(idx)[0].regs.rax = ~u64(8); proc.resumeActiveSlot(core, idx) }
+    if !isWrite && (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 1 { core.tcbPtr(idx)[0].regs.rax = ~u64(8); proc.resumeActiveSlot(core, idx) }
+    let rwf = rwfFlags & 0xffff_ffff
+    if hasFlags && (rwf & ~u64(0x1f)) != 0 { core.tcbPtr(idx)[0].regs.rax = ~u64(94); proc.resumeActiveSlot(core, idx) } // -EOPNOTSUPP
     let iovcnt = uaccess.u64ToSignedInt(iovcntU64)
     if iovcnt < 0 || iovcnt > 1024 { core.tcbPtr(idx)[0].regs.rax = ~u64(21); proc.resumeActiveSlot(core, idx) }
+
+    let rawOff: u64 = if posH != 0 && (posL >> 32) == 0 { posL | (posH << 32) } else { posL }
+    let useCurOff = hasFlags && rawOff == ~u64(0)
+    if fe.kind == tcb.FD_PIPE_READ || fe.kind == tcb.FD_PIPE_WRITE || fe.kind == tcb.FD_SOCKET {
+        if !useCurOff {
+            core.tcbPtr(idx)[0].regs.rax = ~u64(28); proc.resumeActiveSlot(core, idx) // -ESPIPE
+        }
+        if !isWrite && (rwf & 8) != 0 && fe.kind == tcb.FD_PIPE_READ {
+            let pe = fdops.pipeIsEmpty(core, fe.targetIdx)
+            if pe == 2 { core.tcbPtr(idx)[0].regs.rax = u64(0); proc.resumeActiveSlot(core, idx) }
+            if pe == 1 { core.tcbPtr(idx)[0].regs.rax = ~u64(10); proc.resumeActiveSlot(core, idx) }
+        }
+    }
     if iovcnt == 0 { core.tcbPtr(idx)[0].regs.rax = u64(0); proc.resumeActiveSlot(core, idx) }
     if iovVa == 0 { core.tcbPtr(idx)[0].regs.rax = ~u64(13); proc.resumeActiveSlot(core, idx) }
 
-    var curOff: u64 = if posH != 0 && (posL >> 32) == 0 { posL | (posH << 32) } else { posL }
-    if hasFlags && posL == ~u64(0) { curOff = u64(fe.offset) }
+    var curOff: u64 = if useCurOff { fdops.getFdOffset64(core, pm, idx, int(fd)) } else { rawOff }
     if (curOff >> 63) != 0 { core.tcbPtr(idx)[0].regs.rax = ~u64(21); proc.resumeActiveSlot(core, idx) }
+    let forceAppend = isWrite && (((fe.flags & tcb.FD_FLAG_APPEND) != 0) || (hasFlags && (rwf & 0x10) != 0))
 
     let cr3 = core.tcbPtr(idx)[0].regs.cr3
+    if fe.kind == tcb.FD_PIPE_READ || fe.kind == tcb.FD_PIPE_WRITE || fe.kind == tcb.FD_SOCKET {
+        var totalP: u64 = 0
+        for i in 0..iovcnt {
+            var iovBuf: [16]byte = [0; 16]
+            if !uaccess.copyFromUser(pm, cr3, iovVa + u64(i * 16), mut &iovBuf) {
+                core.tcbPtr(idx)[0].regs.rax = if totalP > 0 { totalP } else { ~u64(13) }; proc.resumeActiveSlot(core, idx)
+            }
+            let base = ring.getU64LE(&iovBuf, 0)
+            let blen = ring.getU64LE(&iovBuf, 8)
+            if blen > 0 {
+                let rres = if isWrite {
+                    sched.writeToFd(core, txPeer, rxPeer, pm, idx, fd, base, blen, totalP == 0)
+                } else {
+                    sched.readFromFd(core, txPeer, rxPeer, pm, idx, fd, base, blen, totalP == 0)
+                }
+                if rres >= 0xffff_ffff_ffff_f000 {
+                    core.tcbPtr(idx)[0].regs.rax = if totalP > 0 { totalP } else { rres }; proc.resumeActiveSlot(core, idx)
+                }
+                totalP += rres
+                if rres < blen { break }
+            }
+        }
+        core.tcbPtr(idx)[0].regs.rax = totalP; proc.resumeActiveSlot(core, idx)
+    }
+
     if fe.kind == tcb.FD_VFS_FILE || fe.kind == tcb.FD_MEMFD {
-        if isWrite && (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 0 { core.tcbPtr(idx)[0].regs.rax = ~u64(8); proc.resumeActiveSlot(core, idx) }
-        if !isWrite && (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 1 { core.tcbPtr(idx)[0].regs.rax = ~u64(8); proc.resumeActiveSlot(core, idx) }
+        if forceAppend {
+            curOff = if fe.kind == tcb.FD_MEMFD { memfd.sizeOf(core, pm, int(fe.targetIdx)) } else { u64(core.vfs.nodes()[int(fe.targetIdx)].size) }
+        }
         var total: u64 = 0
         var dummyOff: u32 = 0
         for i in 0..iovcnt {
             var iovBuf: [16]byte = [0; 16]
             if !uaccess.copyFromUser(pm, cr3, iovVa + u64(i * 16), mut &iovBuf) {
+                if total > 0 && useCurOff { fdops.setFdOffset64(core, pm, idx, int(fd), curOff) }
                 core.tcbPtr(idx)[0].regs.rax = if total > 0 { total } else { ~u64(13) }; proc.resumeActiveSlot(core, idx)
             }
             let base = ring.getU64LE(&iovBuf, 0)
@@ -5215,26 +5400,24 @@ fn handlePreadvPwritev(
                 fdops.vfsReadToUser(core, pm, cr3, int(fe.targetIdx), u32(curOff), base, blen, mut &dummyOff)
             }
             if res >= 0xffff_ffff_ffff_f000 {
+                if total > 0 && useCurOff { fdops.setFdOffset64(core, pm, idx, int(fd), curOff) }
                 core.tcbPtr(idx)[0].regs.rax = if total > 0 { total } else { res }; proc.resumeActiveSlot(core, idx)
             }
             total += res
             curOff += res
             if res < blen { break }
         }
+        if total > 0 && useCurOff { fdops.setFdOffset64(core, pm, idx, int(fd), curOff) }
         core.tcbPtr(idx)[0].regs.rax = total; proc.resumeActiveSlot(core, idx)
     }
 
-    if fe.kind == tcb.FD_LEXFS_FILE && iovcnt > 1 {
-        let accMode = fe.flags & tcb.FD_FLAG_ACCMODE_MASK
+    if fe.kind == tcb.FD_LEXFS_FILE {
         let l0 = core.tcbPtrRo(idx)[0].fdTableL0Phys
         let isLocalCr3Owner = l0 == 0 || core.tcbPtrRo(idx)[0].leaderCore == core.coreId
         var oCore: byte = 0
         var oSlot: byte = 0
         var lxId: byte  = 0
         if isLocalCr3Owner && sched.resolveLexFsTargetFromFe(core, pm, fe, mut &oCore, mut &oSlot, mut &lxId) && oCore == core.coreId {
-            if (isWrite && accMode == 0) || (!isWrite && accMode == 1) {
-                core.tcbPtr(idx)[0].regs.rax = ~u64(8); proc.resumeActiveSlot(core, idx)
-            }
             var gatherLen: u64 = 0
             var nonEmpty = 0
             for i in 0..iovcnt {
@@ -5242,8 +5425,10 @@ fn handlePreadvPwritev(
                 if !uaccess.copyFromUser(pm, cr3, iovVa + u64(i * 16), mut &iovBuf) {
                     core.tcbPtr(idx)[0].regs.rax = ~u64(13); proc.resumeActiveSlot(core, idx)
                 }
+                let base = ring.getU64LE(&iovBuf, 0)
                 let blen = ring.getU64LE(&iovBuf, 8)
                 if blen == 0 { continue }
+                if base >= vm.USER_CANONICAL_LIMIT { core.tcbPtr(idx)[0].regs.rax = ~u64(13); proc.resumeActiveSlot(core, idx) }
                 if nonEmpty == 0 && blen > u64(lexfs.LEXFS_DATA_MAX) {
                     nonEmpty = 0
                     break
@@ -5252,7 +5437,10 @@ fn handlePreadvPwritev(
                 gatherLen += blen
                 nonEmpty += 1
             }
-            if nonEmpty > 1 && gatherLen > 0 {
+            if nonEmpty == 0 && gatherLen == 0 {
+                core.tcbPtr(idx)[0].regs.rax = u64(0); proc.resumeActiveSlot(core, idx)
+            }
+            if nonEmpty >= 1 && gatherLen > 0 {
                 let reqSl = pm.sliceMut[lexfs.LexFsReq](clearScratchLexFsReqPhys(core.pathScratchPhys, pm), 1)
                 reqSl[0].reqKind   = if isWrite { lexfs.REQ_WRITE } else { lexfs.REQ_READ }
                 reqSl[0].op        = if isWrite { lexfs.OP_WRITE } else { lexfs.OP_READ }
@@ -5266,8 +5454,9 @@ fn handlePreadvPwritev(
                 reqSl[0].userVa    = iovVa
                 reqSl[0].arg1      = u64(iovcnt)
                 reqSl[0].arg2      = u64(1)
-                reqSl[0].updateOff = if hasFlags && posL == ~u64(0) { byte(1) } else { byte(0) }
-                reqSl[0].flags     = (if (fe.flags & tcb.FD_FLAG_NONBLOCK) != 0 { lexfs.LEXFS_RW_F_NONBLOCK } else { u32(0) }) |
+                reqSl[0].updateOff = if useCurOff { byte(1) } else { byte(0) }
+                reqSl[0].flags     = (if forceAppend { u32(1) } else { u32(0) }) |
+                                     (if (fe.flags & tcb.FD_FLAG_NONBLOCK) != 0 { lexfs.LEXFS_RW_F_NONBLOCK } else { u32(0) }) |
                                      (if !isWrite && oSlot == 0 && (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 0 { lexfs.LEXFS_READ_F_WANT_PIN } else { u32(0) })
                 sched.submitLexFsReq(core, txPeer, rxPeer, pm, idx, mut &reqSl[0])
             }
@@ -5443,57 +5632,304 @@ fn handleCloseRange(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fir
     return 0
 }
 
-fn handleCopyFileRange(
-    core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int,
+fn runCopyStateMachine(
+    core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, rxPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper, idx: int, sysno: u64
+): never {
+    let csPhys = cold.getTaskAux(core, pm, idx).copyStatePhys
+    let cs = pm.sliceMut[cold.CopyState](csPhys, 1)
+    let cr3 = core.tcbPtrRo(idx)[0].regs.cr3
+
+    if cs[0].phase == byte(1) {
+        let res = cold.getTaskAux(core, pm, idx).copyChunkRes
+        if res >= 0xffff_ffff_ffff_f000 {
+            cs[0].lastErr = res
+            cs[0].totalRem = 0
+        } else if res == 0 {
+            cs[0].totalRem = 0
+        } else {
+            cs[0].chunkRead = u32(res)
+            cs[0].inOff += res
+            cs[0].phase = byte(2)
+        }
+    } else if cs[0].phase == byte(3) {
+        let res = cold.getTaskAux(core, pm, idx).copyChunkRes
+        if res >= 0xffff_ffff_ffff_f000 {
+            cs[0].lastErr = res
+            cs[0].totalRem = 0
+        } else if res == 0 {
+            cs[0].totalRem = 0
+        } else {
+            cs[0].copied += res
+            cs[0].totalRem = if cs[0].totalRem > res { cs[0].totalRem - res } else { 0 }
+            cs[0].outOff += res
+            if res < u64(cs[0].chunkRead) || cs[0].totalRem == 0 {
+                cs[0].totalRem = 0
+            } else {
+                cs[0].phase = byte(0)
+            }
+        }
+    }
+
+    let bufPhys = arch.addrOf[byte](&cs[0].buf[0]) - core.hhdmBase
+    while cs[0].totalRem > 0 {
+        if cs[0].phase == byte(0) {
+            let step = if cs[0].totalRem > u64(cold.COPY_BUF_CAP) { cold.COPY_BUF_CAP } else { int(cs[0].totalRem) }
+            let inFe = core.getFd(pm, idx, int(cs[0].inFd))
+            if cs[0].inKind == tcb.FD_VFS_FILE {
+                if cs[0].inOff > 0xffff_ffff { break }
+                let got = core.vfs.readFile(pm, int(inFe.targetIdx), u32(cs[0].inOff), mut &cs[0].buf[0..step])
+                if got == 0 { break }
+                cs[0].chunkRead = got
+                cs[0].inOff += u64(got)
+                cs[0].phase = byte(2)
+            } else if cs[0].inKind == tcb.FD_MEMFD {
+                let got = memfd.readToKernel(core, pm, int(inFe.targetIdx), cs[0].inOff, mut &cs[0].buf[0..step])
+                if got >= 0xffff_ffff_ffff_f000 { cs[0].lastErr = got; break }
+                if got == 0 { break }
+                cs[0].chunkRead = u32(got)
+                cs[0].inOff += got
+                cs[0].phase = byte(2)
+            } else if cs[0].inKind == tcb.FD_LEXFS_FILE {
+                let reqSl = pm.sliceMut[lexfs.LexFsReq](clearScratchLexFsReqPhys(core.pathScratchPhys, pm), 1)
+                fillLexFsTargetFromFe(core, pm, inFe, mut &reqSl[0])
+                reqSl[0].reqKind = lexfs.REQ_READ
+                reqSl[0].op = lexfs.OP_READ
+                reqSl[0].ino = u32(inFe.targetIdx)
+                reqSl[0].fd = u16(cs[0].inFd)
+                reqSl[0].offset = cs[0].inOff
+                reqSl[0].length = u64(step)
+                reqSl[0].userVa = bufPhys
+                reqSl[0].arg2 = u64(2)
+                reqSl[0].updateOff = byte(0)
+                cs[0].phase = byte(1)
+                core.tcbPtr(idx)[0].parkedSysno = u16(sysno)
+                core.tcbPtr(idx)[0].replayOnWake = byte(2)
+                sched.submitLexFsReq(core, txPeer, rxPeer, pm, idx, mut &reqSl[0])
+            } else {
+                cs[0].lastErr = ~u64(21)
+                break
+            }
+        }
+        if cs[0].phase == byte(2) {
+            let wLen = int(cs[0].chunkRead)
+            let outFe = core.getFd(pm, idx, int(cs[0].outFd))
+            if cs[0].outKind == tcb.FD_VFS_FILE {
+                if cs[0].outOff > u64(vfs.TMPFS_MAX_BYTES) { cs[0].lastErr = ~u64(27); break }
+                let wres = core.vfs.writeFile(mut &core.pool, pm, int(outFe.targetIdx), u32(cs[0].outOff), &cs[0].buf[0..wLen])
+                if wres < 0 { cs[0].lastErr = 0 -% u64(-int(wres)); break }
+                cs[0].copied += u64(wres)
+                cs[0].totalRem -= u64(wres)
+                cs[0].outOff += u64(wres)
+                cs[0].phase = byte(0)
+                if int(wres) < wLen { break }
+            } else if cs[0].outKind == tcb.FD_MEMFD {
+                let wres = memfd.writeFromKernel(core, pm, int(outFe.targetIdx), cs[0].outOff, &cs[0].buf[0..wLen])
+                if wres >= 0xffff_ffff_ffff_f000 { cs[0].lastErr = wres; break }
+                cs[0].copied += wres
+                cs[0].totalRem -= wres
+                cs[0].outOff += wres
+                cs[0].phase = byte(0)
+                if wres < u64(wLen) { break }
+            } else if cs[0].outKind == tcb.FD_LEXFS_FILE {
+                let reqSl = pm.sliceMut[lexfs.LexFsReq](clearScratchLexFsReqPhys(core.pathScratchPhys, pm), 1)
+                fillLexFsTargetFromFe(core, pm, outFe, mut &reqSl[0])
+                reqSl[0].reqKind = lexfs.REQ_WRITE
+                reqSl[0].op = lexfs.OP_WRITE
+                reqSl[0].ino = u32(outFe.targetIdx)
+                reqSl[0].fd = u16(cs[0].outFd)
+                reqSl[0].offset = cs[0].outOff
+                reqSl[0].length = u64(wLen)
+                reqSl[0].userVa = bufPhys
+                reqSl[0].arg2 = u64(2)
+                reqSl[0].updateOff = byte(0)
+                cs[0].phase = byte(3)
+                core.tcbPtr(idx)[0].parkedSysno = u16(sysno)
+                core.tcbPtr(idx)[0].replayOnWake = byte(2)
+                sched.submitLexFsReq(core, txPeer, rxPeer, pm, idx, mut &reqSl[0])
+            } else if cs[0].outKind == tcb.FD_PIPE_WRITE {
+                let wbRes = fdops.pipeWriteKernel(core, pm, idx, outFe.targetIdx, bufPhys, u32(wLen))
+                if wbRes == ~u64(31) {
+                    signals.queueSignal(core, idx, 13)
+                    cs[0].lastErr = wbRes
+                    break
+                }
+                if wbRes >= 0xffff_ffff_ffff_f000 {
+                    cs[0].lastErr = wbRes
+                    break
+                }
+                cs[0].copied += wbRes
+                cs[0].totalRem -= wbRes
+                cs[0].phase = byte(0)
+                if wbRes < u64(wLen) { break }
+            } else if cs[0].outKind == tcb.FD_SOCKET {
+                if core.net.ready { let _p = core.net.poll(mut &core.pool, pm) }
+                let sent = fdops.sendfileWriteSocketChunk(core, pm, int(outFe.targetIdx), &cs[0].buf[0..wLen])
+                if sent < 0 { cs[0].lastErr = 0 -% u64(-int(sent)); break }
+                cs[0].copied += u64(sent)
+                cs[0].totalRem -= u64(sent)
+                cs[0].phase = byte(0)
+                if int(sent) < wLen { break }
+            } else if cs[0].outKind == tcb.FD_SYNTH {
+                cs[0].copied += u64(wLen)
+                cs[0].totalRem -= u64(wLen)
+                cs[0].phase = byte(0)
+            } else {
+                cs[0].lastErr = ~u64(21)
+                break
+            }
+        }
+    }
+
+    let finalCopied = cs[0].copied
+    let finalErr    = cs[0].lastErr
+    let inFdSave    = int(cs[0].inFd)
+    let outFdSave   = int(cs[0].outFd)
+    let hasInOff    = cs[0].hasInOff != 0
+    let hasOutOff   = cs[0].hasOutOff != 0
+    let inPtr       = cs[0].inOffPtrVa
+    let outPtr      = cs[0].outOffPtrVa
+    let newInOff    = cs[0].inOff
+    let newOutOff   = cs[0].outOff
+    let outKindSave = cs[0].outKind
+    let outTarget   = int(core.getFd(pm, idx, outFdSave).targetIdx)
+    cold.freeTaskCopyState(core, pm, idx)
+
+    var ret: u64 = if finalCopied > 0 { finalCopied } else if finalErr != 0 { finalErr } else { 0 }
+    if finalCopied > 0 || finalErr == 0 {
+        if finalCopied > 0 && outKindSave == tcb.FD_VFS_FILE {
+            fdops.touchVfsNodeNow(core, pm, outTarget, false, true, true)
+            if core.execCachePhys != 0 { elf.invalidateExecCache(mut &core.pool, pm, mut &core.execCachePhys) }
+            if core.vfsRoCachePhys != 0 { elf.invalidateVfsRoCache(mut &core.pool, pm, mut &core.vfsRoCachePhys) }
+        }
+        var obuf: [8]byte = [0; 8]
+        if hasInOff {
+            ring.putU64LE(mut &obuf, 0, newInOff)
+            if !uaccess.copyToUser(mut &core.pool, pm, cr3, inPtr, &obuf) { ret = ~u64(13) }
+        } else if finalCopied > 0 {
+            fdops.setFdOffset64(core, pm, idx, inFdSave, newInOff)
+        }
+        if hasOutOff {
+            ring.putU64LE(mut &obuf, 0, newOutOff)
+            if !uaccess.copyToUser(mut &core.pool, pm, cr3, outPtr, &obuf) { ret = ~u64(13) }
+        } else if finalCopied > 0 && (outKindSave == tcb.FD_VFS_FILE || outKindSave == tcb.FD_LEXFS_FILE || outKindSave == tcb.FD_MEMFD) {
+            fdops.setFdOffset64(core, pm, idx, outFdSave, newOutOff)
+        }
+    }
+    if ret == ~u64(31) { syscall_net.pipeSignal(core, pm, idx) }
+    core.tcbPtr(idx)[0].regs.rax = ret
+    proc.resumeActiveSlot(core, idx)
+}
+
+fn handleCopyOrSendfile(
+    core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, rxPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper, idx: int, sysno: u64, isSendfile: bool,
     fdIn: u64, offInVa: u64, fdOut: u64, offOutVa: u64, lenU64: u64, flags: u64
-): u64 {
-    if flags != 0 { return ~u64(21) }
-    if fdIn >= u64(tcb.MAX_FDS) || fdOut >= u64(tcb.MAX_FDS) { return ~u64(8) }
+): never {
+    let existingPhys = cold.getTaskAux(core, pm, idx).copyStatePhys
+    if existingPhys != 0 && pm.sliceMut[cold.CopyState](existingPhys, 1)[0].active != 0 {
+        runCopyStateMachine(core, txPeer, rxPeer, pm, idx, sysno)
+    }
+    if !isSendfile && flags != 0 { core.tcbPtr(idx)[0].regs.rax = ~u64(21); proc.resumeActiveSlot(core, idx) }
+    if fdIn >= u64(tcb.MAX_FDS) || fdOut >= u64(tcb.MAX_FDS) {
+        core.tcbPtr(idx)[0].regs.rax = ~u64(8); proc.resumeActiveSlot(core, idx)
+    }
     let feIn  = core.getFd(pm, idx, int(fdIn))
     let feOut = core.getFd(pm, idx, int(fdOut))
-    if feIn.kind == tcb.FD_NONE || feOut.kind == tcb.FD_NONE { return ~u64(8) }
-    if (feIn.flags & tcb.FD_FLAG_ACCMODE_MASK) == 1 || (feOut.flags & tcb.FD_FLAG_ACCMODE_MASK) == 0 { return ~u64(8) }
-    let inOk  = feIn.kind == tcb.FD_VFS_FILE
-    let outOk = feOut.kind == tcb.FD_VFS_FILE
-    if !inOk || !outOk { return ~u64(17) } // -EXDEV so libc/libuv falls back to read/write
-    let cr3 = core.tcbPtr(idx)[0].regs.cr3
-    var inOff: u64 = u64(feIn.offset)
-    var outOff: u64 = u64(feOut.offset)
+    if feIn.kind == tcb.FD_NONE || feOut.kind == tcb.FD_NONE {
+        core.tcbPtr(idx)[0].regs.rax = ~u64(8); proc.resumeActiveSlot(core, idx)
+    }
+    if !isSendfile && (feIn.kind == tcb.FD_VFS_DIR || feOut.kind == tcb.FD_VFS_DIR ||
+       feIn.kind == tcb.FD_LEXFS_DIR || feOut.kind == tcb.FD_LEXFS_DIR) {
+        core.tcbPtr(idx)[0].regs.rax = ~u64(20); proc.resumeActiveSlot(core, idx) // -EISDIR
+    }
+    if (feIn.flags & tcb.FD_FLAG_ACCMODE_MASK) == 1 || (feOut.flags & tcb.FD_FLAG_ACCMODE_MASK) == 0 {
+        core.tcbPtr(idx)[0].regs.rax = ~u64(8); proc.resumeActiveSlot(core, idx)
+    }
+    if !isSendfile {
+        if (feOut.flags & tcb.FD_FLAG_APPEND) != 0 {
+            core.tcbPtr(idx)[0].regs.rax = ~u64(8); proc.resumeActiveSlot(core, idx) // -EBADF
+        }
+        let inReg = feIn.kind == tcb.FD_VFS_FILE || feIn.kind == tcb.FD_LEXFS_FILE || feIn.kind == tcb.FD_MEMFD
+        let outReg = feOut.kind == tcb.FD_VFS_FILE || feOut.kind == tcb.FD_LEXFS_FILE || feOut.kind == tcb.FD_MEMFD
+        if !inReg || !outReg {
+            core.tcbPtr(idx)[0].regs.rax = ~u64(21); proc.resumeActiveSlot(core, idx) // -EINVAL
+        }
+    } else {
+        let inReg = feIn.kind == tcb.FD_VFS_FILE || feIn.kind == tcb.FD_LEXFS_FILE || feIn.kind == tcb.FD_MEMFD
+        let outOk = feOut.kind == tcb.FD_VFS_FILE || feOut.kind == tcb.FD_LEXFS_FILE || feOut.kind == tcb.FD_MEMFD ||
+                    feOut.kind == tcb.FD_PIPE_WRITE || feOut.kind == tcb.FD_SOCKET ||
+                    (feOut.kind == tcb.FD_SYNTH && tcb.synthCode(feOut) == tcb.SYNTH_DEV_NULL)
+        if !inReg || !outOk {
+            core.tcbPtr(idx)[0].regs.rax = ~u64(21); proc.resumeActiveSlot(core, idx)
+        }
+        if (feOut.flags & tcb.FD_FLAG_APPEND) != 0 &&
+           (feOut.kind == tcb.FD_VFS_FILE || feOut.kind == tcb.FD_LEXFS_FILE || feOut.kind == tcb.FD_MEMFD) {
+            core.tcbPtr(idx)[0].regs.rax = ~u64(21); proc.resumeActiveSlot(core, idx) // -EINVAL
+        }
+    }
+
+    let cr3 = core.tcbPtrRo(idx)[0].regs.cr3
+    var inOff = fdops.getFdOffset64(core, pm, idx, int(fdIn))
+    var outOff = fdops.getFdOffset64(core, pm, idx, int(fdOut))
     var obuf: [8]byte = [0; 8]
     if offInVa != 0 {
-        if !uaccess.copyFromUser(pm, cr3, offInVa, mut &obuf) { return ~u64(13) }
+        if !uaccess.copyFromUser(pm, cr3, offInVa, mut &obuf) {
+            core.tcbPtr(idx)[0].regs.rax = ~u64(13); proc.resumeActiveSlot(core, idx)
+        }
         inOff = ring.getU64LE(&obuf, 0)
-        if (inOff >> 63) != 0 { return ~u64(21) }
+        if (inOff >> 63) != 0 {
+            core.tcbPtr(idx)[0].regs.rax = ~u64(21); proc.resumeActiveSlot(core, idx)
+        }
     }
-    if offOutVa != 0 {
-        if !uaccess.copyFromUser(pm, cr3, offOutVa, mut &obuf) { return ~u64(13) }
+    if !isSendfile && offOutVa != 0 {
+        if !uaccess.copyFromUser(pm, cr3, offOutVa, mut &obuf) {
+            core.tcbPtr(idx)[0].regs.rax = ~u64(13); proc.resumeActiveSlot(core, idx)
+        }
         outOff = ring.getU64LE(&obuf, 0)
-        if (outOff >> 63) != 0 { return ~u64(21) }
+        if (outOff >> 63) != 0 {
+            core.tcbPtr(idx)[0].regs.rax = ~u64(21); proc.resumeActiveSlot(core, idx)
+        }
     }
-    let inNode  = int(feIn.targetIdx)
-    let outNode = int(feOut.targetIdx)
-    var tmp: [512]byte = [0; 512]
-    var done: u64 = 0
-    let maxCopy = if lenU64 > 0xffff_ffff { u64(0xffff_ffff) } else { lenU64 }
-    while done < maxCopy {
-        let rem  = maxCopy - done
-        let step = if rem > 512 { 512 } else { int(rem) }
-        let got  = core.vfs.readFile(pm, inNode, u32(inOff + done), mut &tmp[0..step])
-        if got == 0 { break }
-        let wres = core.vfs.writeFile(mut &core.pool, pm, outNode, u32(outOff + done), &tmp[0..int(got)])
-        if wres < 0 { return if done > 0 { done } else { 0 -% u64(-wres) } }
-        done += u64(wres)
-        if u32(wres) < got { break }
+    if (lenU64 >> 63) != 0 {
+        core.tcbPtr(idx)[0].regs.rax = ~u64(21); proc.resumeActiveSlot(core, idx)
     }
-    if offInVa != 0 {
-        ring.putU64LE(mut &obuf, 0, inOff + done)
-        if !uaccess.copyToUser(mut &core.pool, pm, cr3, offInVa, &obuf) { return ~u64(13) }
-    } else { fdops.setFdOffset(core, pm, idx, int(fdIn), u32(inOff + done)) }
-    if offOutVa != 0 {
-        ring.putU64LE(mut &obuf, 0, outOff + done)
-        if !uaccess.copyToUser(mut &core.pool, pm, cr3, offOutVa, &obuf) { return ~u64(13) }
-    } else { fdops.setFdOffset(core, pm, idx, int(fdOut), u32(outOff + done)) }
-    return done
+    if !isSendfile && feIn.kind == feOut.kind && feIn.targetIdx == feOut.targetIdx &&
+       (feIn.kind != tcb.FD_LEXFS_FILE || ((feIn.flags >> 5) & 7) == ((feOut.flags >> 5) & 7)) {
+        if inOff < outOff + lenU64 && outOff < inOff + lenU64 {
+            core.tcbPtr(idx)[0].regs.rax = ~u64(21); proc.resumeActiveSlot(core, idx) // -EINVAL (overlap)
+        }
+    }
+    if lenU64 == 0 {
+        core.tcbPtr(idx)[0].regs.rax = u64(0); proc.resumeActiveSlot(core, idx)
+    }
+
+    let csPhys = cold.ensureTaskCopyState(core, pm, idx)
+    if csPhys == 0 {
+        core.tcbPtr(idx)[0].regs.rax = ~u64(11); proc.resumeActiveSlot(core, idx)
+    }
+    let cs = pm.sliceMut[cold.CopyState](csPhys, 1)
+    cs[0].active     = byte(1)
+    cs[0].isSendfile = if isSendfile { byte(1) } else { byte(0) }
+    cs[0].hasInOff   = if offInVa != 0 { byte(1) } else { byte(0) }
+    cs[0].hasOutOff  = if !isSendfile && offOutVa != 0 { byte(1) } else { byte(0) }
+    cs[0].phase      = byte(0)
+    cs[0].inKind     = feIn.kind
+    cs[0].outKind    = feOut.kind
+    cs[0].inFd       = u32(fdIn)
+    cs[0].outFd      = u32(fdOut)
+    cs[0].totalRem   = lenU64
+    cs[0].copied     = 0
+    cs[0].inOff      = inOff
+    cs[0].outOff     = outOff
+    cs[0].origInOff  = inOff
+    cs[0].origOutOff = outOff
+    cs[0].inOffPtrVa = offInVa
+    cs[0].outOffPtrVa = if isSendfile { 0 } else { offOutVa }
+    cs[0].lastErr    = 0
+    cs[0].chunkLen   = 0
+    cs[0].chunkRead  = 0
+    runCopyStateMachine(core, txPeer, rxPeer, pm, idx, sysno)
 }
 
 // Entry from trap.S `syscall_entry`
@@ -6115,6 +6551,13 @@ fn handleSysWritevReadv(
 ): never {
     maybeProxyExistingFd(core, txPeer, pm, idx, if isWrite { ring.FD_OP_WRITEV } else { ring.FD_OP_READV }, fd, 0, iovPtr, iovCnt, 0)
     if !isWrite && proc.hasPendingInboundFast(core) { proc.drainInboundSpsc(core, txPeer, rxPeer, pm) }
+    if fd >= u64(tcb.MAX_FDS) { core.tcbPtr(idx)[0].regs.rax = ~u64(8); proc.resumeActiveSlot(core, idx) }
+    let fe = core.getFd(pm, idx, int(fd))
+    if fe.kind == tcb.FD_NONE { core.tcbPtr(idx)[0].regs.rax = ~u64(8); proc.resumeActiveSlot(core, idx) }
+    let isRemoteLexFs = fe.kind == tcb.FD_LEXFS_FILE && sched.canProxyLexFs(core, idx)
+    if !isRemoteLexFs && ((isWrite && (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 0) || (!isWrite && (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 1)) {
+        core.tcbPtr(idx)[0].regs.rax = ~u64(8); proc.resumeActiveSlot(core, idx) // -EBADF
+    }
     let cntSigned = uaccess.u64ToSignedInt(iovCnt)
     if cntSigned < 0 || cntSigned > 1024 {
         core.tcbPtr(idx)[0].regs.rax = ~u64(21) // -EINVAL
@@ -6124,23 +6567,74 @@ fn handleSysWritevReadv(
         core.tcbPtr(idx)[0].regs.rax = u64(0)
         proc.resumeActiveSlot(core, idx)
     }
+    if iovPtr == 0 {
+        core.tcbPtr(idx)[0].regs.rax = ~u64(13); proc.resumeActiveSlot(core, idx)
+    }
     let cr3 = core.tcbPtr(idx)[0].regs.cr3
-    if isWrite && cntSigned >= 2 && cntSigned <= 64 && fd < u64(tcb.MAX_FDS) {
-        let fe = core.getFd(pm, idx, int(fd))
-        if fe.kind == tcb.FD_SOCKET {
-            let sIdxWv = int(fe.targetIdx)
-            if sIdxWv >= 0 && sIdxWv < core.net.sockLoopEnd() && core.net.sockPtrRo(sIdxWv)[0].isLoopback && core.net.sockPtrRo(sIdxWv)[0].sockKind == net.SOCK_KIND_TCP {
-                core.net.sockPtr(sIdxWv)[0].resetMigStreak()
-            }
-            match syscall_net.tryFastLoopbackWriteV(core, pm, cr3, sIdxWv, iovPtr, cntSigned) {
-                Some(wv) {
-                    if wv != ~u64(10) || (fe.flags & tcb.FD_FLAG_NONBLOCK) != 0 {
-                        core.tcbPtr(idx)[0].regs.rax = wv
-                        proc.resumeActiveSlot(core, idx)
-                    }
+    if fe.kind == tcb.FD_LEXFS_FILE {
+        let l0 = core.tcbPtrRo(idx)[0].fdTableL0Phys
+        let isLocalCr3Owner = l0 == 0 || core.tcbPtrRo(idx)[0].leaderCore == core.coreId
+        var oCore: byte = 0
+        var oSlot: byte = 0
+        var lxId: byte  = 0
+        if isLocalCr3Owner && sched.resolveLexFsTargetFromFe(core, pm, fe, mut &oCore, mut &oSlot, mut &lxId) && oCore == core.coreId {
+            var gatherLen: u64 = 0
+            var nonEmpty = 0
+            for i in 0..cntSigned {
+                var iovBuf: [16]byte = [0; 16]
+                if !uaccess.copyFromUser(pm, cr3, iovPtr + u64(i * 16), mut &iovBuf) {
+                    core.tcbPtr(idx)[0].regs.rax = ~u64(13); proc.resumeActiveSlot(core, idx)
                 }
-                None {}
+                let base = ring.getU64LE(&iovBuf, 0)
+                let blen = ring.getU64LE(&iovBuf, 8)
+                if blen == 0 { continue }
+                if base >= vm.USER_CANONICAL_LIMIT { core.tcbPtr(idx)[0].regs.rax = ~u64(13); proc.resumeActiveSlot(core, idx) }
+                if nonEmpty == 0 && blen > u64(lexfs.LEXFS_DATA_MAX) {
+                    nonEmpty = 0
+                    break
+                }
+                if gatherLen + blen > u64(lexfs.LEXFS_DATA_MAX) { break }
+                gatherLen += blen
+                nonEmpty += 1
             }
+            if nonEmpty == 0 && gatherLen == 0 {
+                core.tcbPtr(idx)[0].regs.rax = u64(0); proc.resumeActiveSlot(core, idx)
+            }
+            if nonEmpty >= 1 && gatherLen > 0 {
+                let reqSl = pm.sliceMut[lexfs.LexFsReq](clearScratchLexFsReqPhys(core.pathScratchPhys, pm), 1)
+                reqSl[0].reqKind   = if isWrite { lexfs.REQ_WRITE } else { lexfs.REQ_READ }
+                reqSl[0].op        = if isWrite { lexfs.OP_WRITE } else { lexfs.OP_READ }
+                reqSl[0].ownerCore = oCore
+                reqSl[0].ownerSlot = oSlot
+                reqSl[0].lexfsId   = lxId
+                reqSl[0].ino       = u32(fe.targetIdx)
+                reqSl[0].fd        = u16(fd)
+                reqSl[0].offset    = fdops.getFdOffset64(core, pm, idx, int(fd))
+                reqSl[0].length    = gatherLen
+                reqSl[0].userVa    = iovPtr
+                reqSl[0].arg1      = u64(cntSigned)
+                reqSl[0].arg2      = u64(1)
+                reqSl[0].updateOff = byte(1)
+                reqSl[0].flags     = (if isWrite && (fe.flags & tcb.FD_FLAG_APPEND) != 0 { u32(1) } else { u32(0) }) |
+                                     (if (fe.flags & tcb.FD_FLAG_NONBLOCK) != 0 { lexfs.LEXFS_RW_F_NONBLOCK } else { u32(0) }) |
+                                     (if !isWrite && oSlot == 0 && (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 0 { lexfs.LEXFS_READ_F_WANT_PIN } else { u32(0) })
+                sched.submitLexFsReq(core, txPeer, rxPeer, pm, idx, mut &reqSl[0])
+            }
+        }
+    }
+    if isWrite && cntSigned >= 2 && cntSigned <= 64 && fe.kind == tcb.FD_SOCKET {
+        let sIdxWv = int(fe.targetIdx)
+        if sIdxWv >= 0 && sIdxWv < core.net.sockLoopEnd() && core.net.sockPtrRo(sIdxWv)[0].isLoopback && core.net.sockPtrRo(sIdxWv)[0].sockKind == net.SOCK_KIND_TCP {
+            core.net.sockPtr(sIdxWv)[0].resetMigStreak()
+        }
+        match syscall_net.tryFastLoopbackWriteV(core, pm, cr3, sIdxWv, iovPtr, cntSigned) {
+            Some(wv) {
+                if wv != ~u64(10) || (fe.flags & tcb.FD_FLAG_NONBLOCK) != 0 {
+                    core.tcbPtr(idx)[0].regs.rax = wv
+                    proc.resumeActiveSlot(core, idx)
+                }
+            }
+            None {}
         }
     }
     var total: u64 = 0
@@ -7727,7 +8221,15 @@ fn dispatchLinuxLow(
                 if fk == tcb.FD_BLKDEV {
                     sched.sysBlkFlush(core, txPeer, pm, idx, a1)
                 }
-                core.tcbPtr(idx)[0].regs.rax = if fk == tcb.FD_NONE { ~u64(8) } else { 0 }
+                if fk == tcb.FD_NONE {
+                    core.tcbPtr(idx)[0].regs.rax = ~u64(8)
+                } else if fk == tcb.FD_PIPE_READ || fk == tcb.FD_PIPE_WRITE || fk == tcb.FD_SOCKET ||
+                          fk == tcb.FD_EPOLL || fk == tcb.FD_EVENTFD || fk == tcb.FD_SIGNALFD ||
+                          fk == tcb.FD_TIMERFD || fk == tcb.FD_INOTIFY || fk == tcb.FD_PIDFD {
+                    core.tcbPtr(idx)[0].regs.rax = ~u64(21) // -EINVAL
+                } else {
+                    core.tcbPtr(idx)[0].regs.rax = u64(0)
+                }
                 proc.resumeActiveSlot(core, idx)
             }
             core.tcbPtr(idx)[0].regs.rax = ~u64(8)
@@ -7740,7 +8242,15 @@ fn dispatchLinuxLow(
                 if fk == tcb.FD_BLKDEV {
                     sched.sysBlkFlush(core, txPeer, pm, idx, a1)
                 }
-                core.tcbPtr(idx)[0].regs.rax = if fk == tcb.FD_NONE { ~u64(8) } else { 0 }
+                if fk == tcb.FD_NONE {
+                    core.tcbPtr(idx)[0].regs.rax = ~u64(8)
+                } else if fk == tcb.FD_PIPE_READ || fk == tcb.FD_PIPE_WRITE || fk == tcb.FD_SOCKET ||
+                          fk == tcb.FD_EPOLL || fk == tcb.FD_EVENTFD || fk == tcb.FD_SIGNALFD ||
+                          fk == tcb.FD_TIMERFD || fk == tcb.FD_INOTIFY || fk == tcb.FD_PIDFD {
+                    core.tcbPtr(idx)[0].regs.rax = ~u64(21) // -EINVAL
+                } else {
+                    core.tcbPtr(idx)[0].regs.rax = u64(0)
+                }
                 proc.resumeActiveSlot(core, idx)
             }
             core.tcbPtr(idx)[0].regs.rax = ~u64(8)
@@ -7755,7 +8265,7 @@ fn dispatchLinuxLow(
             core.tcbPtr(idx)[0].regs.rax = fdops.sysUnlink(core, pm, idx, ~u64(99), a1, fdops.AT_REMOVEDIR); proc.resumeActiveSlot(core, idx)
         }
         SYS_UNLINK {
-            let _u50 = dispatchLexFsSimplePath(core, txPeer, rxPeer, pm, idx, ~u64(99), a1, lexfs.REQ_UNLINK, lexfs.OP_UNLINK, 0, 0, 0, 0, false)
+            let _u50 = dispatchLexFsSimplePath(core, txPeer, rxPeer, pm, idx, ~u64(99), a1, lexfs.REQ_UNLINK, lexfs.OP_UNLINK, 0x400, 0, 0, 0, false)
             core.tcbPtr(idx)[0].regs.rax = fdops.sysUnlink(core, pm, idx, ~u64(99), a1, 0); proc.resumeActiveSlot(core, idx)
         }
         SYS_ACCESS {
@@ -7793,10 +8303,7 @@ fn dispatchLinuxLow(
         }
         SYS_LINK      { dispatchLexFsTwoPath(core, txPeer, rxPeer, pm, idx, ~u64(99), a1, ~u64(99), a2, 0, lexfs.OP_LINK) }
         SYS_SENDFILE  {
-            let sfRes = fdops.sysSendfile(core, pm, idx, a1, a2, a3, a4)
-            if sfRes == ~u64(31) { syscall_net.pipeSignal(core, pm, idx) }
-            core.tcbPtr(idx)[0].regs.rax = sfRes
-            proc.resumeActiveSlot(core, idx)
+            handleCopyOrSendfile(core, txPeer, rxPeer, pm, idx, SYS_SENDFILE, true, a2, a3, a1, 0, a4, 0)
         }
         SYS_UMASK {
             let oldMask = core.tcbPtr(idx)[0].umask
@@ -8370,7 +8877,12 @@ fn dispatchLinuxHigh(
         }
         SYS_CLONE3 { handleClone3(core, txPeer, rxPeer, pm, idx, a1, a2) }
         SYS_OPENAT { handleOpenAt(core, txPeer, rxPeer, pm, idx, a1, a2, a3, a4) }
-        SYS_NEWFSTATAT { core.tcbPtr(idx)[0].regs.rax = dispatchLexFsStat(core, txPeer, rxPeer, pm, idx, a1, a2, a3, a4, false); proc.resumeActiveSlot(core, idx) }
+        SYS_NEWFSTATAT {
+            if (a4 & ~(fdops.AT_SYMLINK_NOFOLLOW | fdops.AT_NO_AUTOMOUNT | fdops.AT_EMPTY_PATH)) != 0 {
+                core.tcbPtr(idx)[0].regs.rax = ~u64(21); proc.resumeActiveSlot(core, idx)
+            }
+            core.tcbPtr(idx)[0].regs.rax = dispatchLexFsStat(core, txPeer, rxPeer, pm, idx, a1, a2, a3, a4, false); proc.resumeActiveSlot(core, idx)
+        }
         SYS_PIPE2 {
             maybeProxyLeaderSync(core, txPeer, idx)
             core.tcbPtr(idx)[0].regs.rax = fdops.sysPipe2(core, pm, idx, a1, a2); proc.resumeActiveSlot(core, idx)
@@ -8380,14 +8892,21 @@ fn dispatchLinuxHigh(
             core.tcbPtr(idx)[0].regs.rax = fdops.sysDup(core, pm, idx, a1, a2, a3, 2); proc.resumeActiveSlot(core, idx)
         }
         SYS_SYNC_FILE_RANGE {
-            if (a4 & ~u64(7)) != 0 {
-                core.tcbPtr(idx)[0].regs.rax = ~u64(21) // -EINVAL
-                proc.resumeActiveSlot(core, idx)
+            if a1 >= u64(tcb.MAX_FDS) { core.tcbPtr(idx)[0].regs.rax = ~u64(8); proc.resumeActiveSlot(core, idx) }
+            let fk = core.getFd(pm, idx, int(a1)).kind
+            if fk == tcb.FD_NONE { core.tcbPtr(idx)[0].regs.rax = ~u64(8); proc.resumeActiveSlot(core, idx) }
+            if (a2 >> 63) != 0 || (a3 >> 63) != 0 || (a4 & ~u64(7)) != 0 || a2 > u64(0x7fff_ffff_ffff_ffff) - a3 {
+                core.tcbPtr(idx)[0].regs.rax = ~u64(21); proc.resumeActiveSlot(core, idx)
+            }
+            if fk == tcb.FD_PIPE_READ || fk == tcb.FD_PIPE_WRITE || fk == tcb.FD_SOCKET ||
+               fk == tcb.FD_EPOLL || fk == tcb.FD_EVENTFD || fk == tcb.FD_SIGNALFD ||
+               fk == tcb.FD_TIMERFD || fk == tcb.FD_INOTIFY || fk == tcb.FD_PIDFD {
+                core.tcbPtr(idx)[0].regs.rax = ~u64(28); proc.resumeActiveSlot(core, idx) // -ESPIPE
             }
             if (a4 & u64(5)) != 0 {
                 tryDispatchLexFsFd(core, txPeer, rxPeer, pm, idx, a1, a2, a3, SYS_FSYNC)
             }
-            core.tcbPtr(idx)[0].regs.rax = if a1 >= u64(tcb.MAX_FDS) || core.getFd(pm, idx, int(a1)).kind == tcb.FD_NONE { ~u64(8) } else { 0 }
+            core.tcbPtr(idx)[0].regs.rax = u64(0)
             proc.resumeActiveSlot(core, idx)
         }
         SYS_MKDIRAT {
@@ -8395,7 +8914,8 @@ fn dispatchLinuxHigh(
             core.tcbPtr(idx)[0].regs.rax = fdops.sysMkdir(core, pm, idx, a1, a2, a3); proc.resumeActiveSlot(core, idx)
         }
         SYS_UNLINKAT {
-            let _u51 = dispatchLexFsSimplePath(core, txPeer, rxPeer, pm, idx, a1, a2, lexfs.REQ_UNLINK, lexfs.OP_UNLINK, a3, 0, 0, 0, false)
+            if (a3 & ~fdops.AT_REMOVEDIR) != 0 { core.tcbPtr(idx)[0].regs.rax = ~u64(21); proc.resumeActiveSlot(core, idx) }
+            let _u51 = dispatchLexFsSimplePath(core, txPeer, rxPeer, pm, idx, a1, a2, lexfs.REQ_UNLINK, lexfs.OP_UNLINK, a3 | u64(0x400), 0, 0, 0, false)
             core.tcbPtr(idx)[0].regs.rax = fdops.sysUnlink(core, pm, idx, a1, a2, a3); proc.resumeActiveSlot(core, idx)
         }
         SYS_GETDENTS64 {
@@ -8408,12 +8928,30 @@ fn dispatchLinuxHigh(
             core.tcbPtr(idx)[0].regs.rax = fdops.sysAccess(core, pm, idx, a1, a2, a3, 0); proc.resumeActiveSlot(core, idx)
         }
         SYS_FACCESSAT2 {
+            if (a3 & ~u64(7)) != 0 || (a4 & ~(fdops.AT_EACCESS | fdops.AT_SYMLINK_NOFOLLOW | fdops.AT_EMPTY_PATH)) != 0 {
+                core.tcbPtr(idx)[0].regs.rax = ~u64(21); proc.resumeActiveSlot(core, idx)
+            }
+            if (a4 & fdops.AT_EMPTY_PATH) != 0 {
+                var emptyP = (a2 == 0)
+                if !emptyP {
+                    var peek: [2]byte = [0; 2]
+                    if uaccess.copyCStringFromUser(pm, core.tcbPtrRo(idx)[0].regs.cr3, a2, mut &peek) == 0 { emptyP = true }
+                }
+                if emptyP {
+                    core.tcbPtr(idx)[0].regs.rax = fdops.sysAccess(core, pm, idx, a1, a2, a3, a4); proc.resumeActiveSlot(core, idx)
+                }
+            }
             let _u54 = dispatchLexFsSimplePath(core, txPeer, rxPeer, pm, idx, a1, a2, lexfs.REQ_ACCESS, lexfs.OP_LOOKUP, if (a4 & fdops.AT_SYMLINK_NOFOLLOW) != 0 { 1 } else { 0 }, a3, 0, 0, (a4 & fdops.AT_SYMLINK_NOFOLLOW) == 0)
             core.tcbPtr(idx)[0].regs.rax = fdops.sysAccess(core, pm, idx, a1, a2, a3, a4); proc.resumeActiveSlot(core, idx)
         }
-        SYS_FCHMODAT { handleFchmodat(core, txPeer, rxPeer, pm, idx, a1, a2, a3, a4) }
+        SYS_FCHMODAT { handleFchmodat(core, txPeer, rxPeer, pm, idx, a1, a2, a3, 0) }
         SYS_FCHMODAT2 { handleFchmodat(core, txPeer, rxPeer, pm, idx, a1, a2, a3, a4) }
-        SYS_FCHOWNAT { dispatchLexFsChown(core, txPeer, rxPeer, pm, idx, a1, a2, a3, a4, (a5 & fdops.AT_SYMLINK_NOFOLLOW) == 0) }
+        SYS_FCHOWNAT {
+            if (a5 & ~(fdops.AT_SYMLINK_NOFOLLOW | fdops.AT_EMPTY_PATH)) != 0 {
+                core.tcbPtr(idx)[0].regs.rax = ~u64(21); proc.resumeActiveSlot(core, idx)
+            }
+            dispatchLexFsChown(core, txPeer, rxPeer, pm, idx, a1, a2, a3, a4, (a5 & fdops.AT_SYMLINK_NOFOLLOW) == 0)
+        }
         SYS_UTIME {
             if a1 == 0 {
                 core.tcbPtr(idx)[0].regs.rax = ~u64(13) // -EFAULT
@@ -8493,6 +9031,9 @@ fn dispatchLinuxHigh(
         SYS_SYNC { handleSync(core, txPeer, rxPeer, pm, idx) }
         SYS_SYNCFS { handleSyncfs(core, txPeer, rxPeer, pm, idx, a1) }
         SYS_STATX {
+            if (a3 & ~u64(0x7900)) != 0 || (a3 & u64(0x6000)) == u64(0x6000) || (a4 & u64(0x8000_0000)) != 0 {
+                core.tcbPtr(idx)[0].regs.rax = ~u64(21); proc.resumeActiveSlot(core, idx)
+            }
             core.tcbPtr(idx)[0].regs.rax = dispatchLexFsStat(core, txPeer, rxPeer, pm, idx, a1, a2, a5, a3, true)
             proc.resumeActiveSlot(core, idx)
         }
@@ -8505,8 +9046,25 @@ fn dispatchLinuxHigh(
             let _u60 = dispatchLexFsSimplePath(core, txPeer, rxPeer, pm, idx, a1, a2, lexfs.REQ_READLINK, lexfs.OP_READLINK, 0, 0, a4, a3, false)
             core.tcbPtr(idx)[0].regs.rax = fdops.sysReadlink(core, pm, idx, a1, a2, a3, a4); proc.resumeActiveSlot(core, idx)
         }
-        SYS_LINKAT    { dispatchLexFsTwoPath(core, txPeer, rxPeer, pm, idx, a1, a2, a3, a4, a5, lexfs.OP_LINK) }
-        SYS_STATFS    { core.tcbPtr(idx)[0].regs.rax = fdops.sysStatfs(core, pm, idx, a1, a2, false); proc.resumeActiveSlot(core, idx) }
+        SYS_LINKAT {
+            if (a5 & ~u64(0x1400)) != 0 { core.tcbPtr(idx)[0].regs.rax = ~u64(21); proc.resumeActiveSlot(core, idx) }
+            dispatchLexFsTwoPath(core, txPeer, rxPeer, pm, idx, a1, a2, a3, a4, a5, lexfs.OP_LINK)
+        }
+        SYS_STATFS {
+            if a2 == 0 { core.tcbPtr(idx)[0].regs.rax = ~u64(13); proc.resumeActiveSlot(core, idx) }
+            let reqSl = pm.sliceMut[lexfs.LexFsReq](clearScratchLexFsReqPhys(core.pathScratchPhys, pm), 1)
+            var lid: byte = 0
+            let r = tryPrepareLexFsPath(core, pm, idx, ~u64(99), a1, true, mut &reqSl[0], false, mut &lid)
+            if r < 0 { core.tcbPtr(idx)[0].regs.rax = 0 -% u64(-r); proc.resumeActiveSlot(core, idx) }
+            if r > 0 {
+                reqSl[0].reqKind = lexfs.REQ_STAT
+                reqSl[0].op = lexfs.OP_STAT
+                reqSl[0].arg2 = u64(2)
+                reqSl[0].userVa = a2
+                sched.submitLexFsReq(core, txPeer, rxPeer, pm, idx, mut &reqSl[0])
+            }
+            core.tcbPtr(idx)[0].regs.rax = fdops.sysStatfs(core, pm, idx, a1, a2, false); proc.resumeActiveSlot(core, idx)
+        }
         SYS_FSTATFS   { core.tcbPtr(idx)[0].regs.rax = fdops.sysStatfs(core, pm, idx, a1, a2, true); proc.resumeActiveSlot(core, idx) }
         SYS_SIGNALFD  { core.tcbPtr(idx)[0].regs.rax = handleSignalfd(core, pm, idx, a1, a2, a3, 0); proc.resumeActiveSlot(core, idx) }
         SYS_SIGNALFD4 { core.tcbPtr(idx)[0].regs.rax = handleSignalfd(core, pm, idx, a1, a2, a3, a4); proc.resumeActiveSlot(core, idx) }
@@ -8757,7 +9315,9 @@ fn dispatchLinuxHigh(
             core.tcbPtr(idx)[0].regs.rax = mm.mmMembarrier(core, pm, idx, a1, a2)
             proc.resumeActiveSlot(core, idx)
         }
-        SYS_COPY_FILE_RANGE { core.tcbPtr(idx)[0].regs.rax = handleCopyFileRange(core, pm, idx, a1, a2, a3, a4, a5, a6); proc.resumeActiveSlot(core, idx) }
+        SYS_COPY_FILE_RANGE {
+            handleCopyOrSendfile(core, txPeer, rxPeer, pm, idx, SYS_COPY_FILE_RANGE, false, a1, a2, a3, a4, a5, a6)
+        }
         SYS_CLOSE_RANGE     {
             maybeProxyLeaderSync(core, txPeer, idx)
             core.tcbPtr(idx)[0].regs.rax = handleCloseRange(core, pm, idx, a1, a2, a3); proc.resumeActiveSlot(core, idx)
@@ -8766,7 +9326,20 @@ fn dispatchLinuxHigh(
             core.tcbPtr(idx)[0].regs.rax = handleCredSyscall(core, pm, idx, sysno, a1, a2, a3)
             proc.resumeActiveSlot(core, idx)
         }
-        SYS_FADVISE64 { core.tcbPtr(idx)[0].regs.rax = u64(0); proc.resumeActiveSlot(core, idx) }
+        SYS_FADVISE64 {
+            if a1 >= u64(tcb.MAX_FDS) { core.tcbPtr(idx)[0].regs.rax = ~u64(8); proc.resumeActiveSlot(core, idx) }
+            let fk = core.getFd(pm, idx, int(a1)).kind
+            if fk == tcb.FD_NONE { core.tcbPtr(idx)[0].regs.rax = ~u64(8); proc.resumeActiveSlot(core, idx) }
+            if (a3 >> 63) != 0 || (a4 & 0xffff_ffff) > 5 {
+                core.tcbPtr(idx)[0].regs.rax = ~u64(21); proc.resumeActiveSlot(core, idx)
+            }
+            if fk == tcb.FD_PIPE_READ || fk == tcb.FD_PIPE_WRITE || fk == tcb.FD_SOCKET ||
+               fk == tcb.FD_EPOLL || fk == tcb.FD_EVENTFD || fk == tcb.FD_SIGNALFD ||
+               fk == tcb.FD_TIMERFD || fk == tcb.FD_INOTIFY || fk == tcb.FD_PIDFD {
+                core.tcbPtr(idx)[0].regs.rax = ~u64(28); proc.resumeActiveSlot(core, idx) // -ESPIPE
+            }
+            core.tcbPtr(idx)[0].regs.rax = u64(0); proc.resumeActiveSlot(core, idx)
+        }
         SYS_GETRANDOM {
             let fl32 = a3 & 0xffff_ffff
             if (fl32 & ~u64(7)) != 0 || (fl32 & 6) == 6 {
@@ -8801,10 +9374,10 @@ fn dispatchLinuxHigh(
             core.tcbPtr(idx)[0].regs.rax = fdops.sysFallocate(core, pm, idx, a1, a2, a3, a4)
             proc.resumeActiveSlot(core, idx)
         }
-        SYS_PREADV   { handlePreadvPwritev(core, txPeer, rxPeer, pm, idx, false, a1, a2, a3, a4, a5, false) }
-        SYS_PWRITEV  { handlePreadvPwritev(core, txPeer, rxPeer, pm, idx, true, a1, a2, a3, a4, a5, false) }
-        SYS_PREADV2  { handlePreadvPwritev(core, txPeer, rxPeer, pm, idx, false, a1, a2, a3, a4, a5, true) }
-        SYS_PWRITEV2 { handlePreadvPwritev(core, txPeer, rxPeer, pm, idx, true, a1, a2, a3, a4, a5, true) }
+        SYS_PREADV   { handlePreadvPwritev(core, txPeer, rxPeer, pm, idx, false, a1, a2, a3, a4, a5, false, 0) }
+        SYS_PWRITEV  { handlePreadvPwritev(core, txPeer, rxPeer, pm, idx, true, a1, a2, a3, a4, a5, false, 0) }
+        SYS_PREADV2  { handlePreadvPwritev(core, txPeer, rxPeer, pm, idx, false, a1, a2, a3, a4, a5, true, a6) }
+        SYS_PWRITEV2 { handlePreadvPwritev(core, txPeer, rxPeer, pm, idx, true, a1, a2, a3, a4, a5, true, a6) }
         SYS_CLOCK_SETTIME {
             core.tcbPtr(idx)[0].regs.rax = fdops.sysClockSettime(core, pm, idx, a1, a2)
             proc.resumeActiveSlot(core, idx)
@@ -8825,7 +9398,7 @@ fn dispatchLinuxHigh(
             core.tcbPtr(idx)[0].regs.rax = u64(0); proc.resumeActiveSlot(core, idx)
         }
         SYS_CLOCK_NANOSLEEP { handleNanosleep(core, txPeer, rxPeer, pm, idx, a3, a2 == TIMER_ABSTIME) }
-        SYS_CHROOT    { core.tcbPtr(idx)[0].regs.rax = handleChroot(core, pm, idx, a1); proc.resumeActiveSlot(core, idx) }
+        SYS_CHROOT    { handleChroot(core, txPeer, rxPeer, pm, idx, a1) }
         SYS_FUTEX       { sched.finishSyscallOption(core, txPeer, rxPeer, idx, proc.handleFutexOption(core, txPeer, pm, idx, a1, a2, a3, a4, a5, a6)) }
         SYS_ACCEPT4     { handleSysAccept(core, txPeer, rxPeer, pm, idx, a1, a2, a3, a4) }
         SYS_TKILL       {
