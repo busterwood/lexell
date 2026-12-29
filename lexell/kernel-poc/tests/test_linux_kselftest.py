@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Upstream Linux kselftest & musl/POSIX conformance runner (Batches 1-8) for LexKernel.
+"""Upstream Linux kselftest & musl/POSIX conformance runner (Batches 1-9) for LexKernel.
 
 Compiles upstream Linux tools/testing/selftests C tests, musl libc-test cases,
 and focused syscall conformance tests under tests/kselftest/ and executes them
@@ -827,6 +827,164 @@ CASES: tuple[KselftestCase, ...] = (
         gate=False,
         note="2/3 pass (query other thread + EPERM + FUTEX_OWNER_DIED on pthread exit pass); get_robust_list(-1) triggers trap=12 conversion out of range at syscall.lxl:8041",
     ),
+    # --- Batch 9: Processes, Threads, Credentials, Limits, Scheduling & Introspection ---
+    # Note: capabilities/test_execve.c (+ validate_cap.c) and pidfd/pidfd_test.c are
+    # noted/excluded from CASES: test_execve requires unshare(CLONE_NEWNS) (-ENOSYS 272)
+    # and ./validate_cap helper in cwd; pidfd_test's test_pidfd_poll_exec spins forever
+    # in while(1) sleep(1) when /bin/sleep is absent.
+    KselftestCase(
+        name="pidfd_poll_test",
+        sources=("pidfd/pidfd_poll_test.c",),
+        compiler="gcc",
+        cflags=("-Ipidfd", "-Iclone3"),
+        args=("10",),
+        gate=True,
+        note="10/10 pidfd_open + pidfd_send_signal(SIGKILL) + poll(POLLIN) + waitpid iterations pass",
+    ),
+    KselftestCase(
+        name="prctl_set_process_name",
+        sources=("prctl/set-process-name.c",),
+        compiler="gcc",
+        cflags=(),
+        gate=True,
+        note="PR_SET_NAME / PR_GET_NAME / /proc/self/task/<pid>/comm match passes cleanly",
+    ),
+    KselftestCase(
+        name="pidfd_open_test",
+        sources=("pidfd/pidfd_open_test.c",),
+        compiler="gcc",
+        cflags=("-Ipidfd", "-Iclone3"),
+        gate=False,
+        note="3/4 pass (invalid pid, invalid flag, valid pidfd_open); fails on absent /proc/self/fdinfo/<fd> & PIDFD_GET_INFO ioctl (ENOTTY)",
+    ),
+    KselftestCase(
+        name="pidfd_wait",
+        sources=("pidfd/pidfd_wait.c",),
+        compiler="gcc",
+        cflags=("-Ipidfd", "-Iclone3"),
+        gate=False,
+        note="0/3 pass: wait_simple fails waitid(P_PIDFD, /proc/self) == 0 vs error; wait_states/wait_nonblock fail WSTOPPED",
+    ),
+    KselftestCase(
+        name="pidfd_getfd_test",
+        sources=("pidfd/pidfd_getfd_test.c",),
+        compiler="gcc",
+        cflags=("-Ipidfd", "-Iclone3"),
+        gate=False,
+        note="3 pass (flags_set, test_unknown_fd, no_strange_EBADF), 5 skip (kcmp -ENOSYS, PIDFD_GETFD_NO_SHARED_FILES), 1 fail (child.disable_ptrace ignores PR_SET_DUMPABLE=0)",
+    ),
+    KselftestCase(
+        name="clone3_clear_sighand",
+        sources=("clone3/clone3_clear_sighand.c",),
+        compiler="gcc",
+        cflags=("-Iclone3",),
+        gate=False,
+        note="Bails out in test_clone3_supported(): LexKernel clone3 accepts exit_signal=-1 instead of -EINVAL",
+    ),
+    KselftestCase(
+        name="clone3_set_tid",
+        sources=("clone3/clone3_set_tid.c",),
+        compiler="gcc",
+        cflags=("-Iclone3",),
+        gate=False,
+        note="Bails out in test_clone3_supported(): LexKernel clone3 accepts exit_signal=-1 instead of -EINVAL",
+    ),
+    KselftestCase(
+        name="clone3_cap_checkpoint_restore",
+        sources=("clone3/clone3_cap_checkpoint_restore.c",),
+        compiler="gcc",
+        cflags=("-Iclone3", "-lcap"),
+        gate=False,
+        note="Bails out in test_clone3_supported(): LexKernel clone3 accepts exit_signal=-1 instead of -EINVAL",
+    ),
+    KselftestCase(
+        name="libc_test_random",
+        sources=("libc-test/random.c", "libc-test/print.c"),
+        compiler="gcc",
+        cflags=("-Ilibc-test",),
+        gate=True,
+        note="musl libc-test random.c passes cleanly",
+    ),
+    KselftestCase(
+        name="libc_test_pthread_cond",
+        sources=("libc-test/pthread_cond.c", "libc-test/print.c"),
+        compiler="gcc",
+        cflags=("-Ilibc-test", "-pthread"),
+        gate=True,
+        note="musl libc-test pthread_cond.c passes cleanly (signal, multi-waiter, broadcast)",
+    ),
+    KselftestCase(
+        name="libc_test_pthread_mutex",
+        sources=("libc-test/pthread_mutex.c", "libc-test/print.c"),
+        compiler="gcc",
+        cflags=("-Ilibc-test", "-pthread"),
+        gate=True,
+        note="musl libc-test pthread_mutex.c passes cleanly (NORMAL/ERRORCHECK/RECURSIVE)",
+    ),
+    KselftestCase(
+        name="libc_test_pthread_tsd",
+        sources=("libc-test/pthread_tsd.c", "libc-test/print.c"),
+        compiler="gcc",
+        cflags=("-Ilibc-test", "-pthread"),
+        gate=True,
+        note="musl libc-test pthread_tsd.c passes cleanly (key_create/setspecific/dtor/delete)",
+    ),
+    KselftestCase(
+        name="libc_test_pthread_exit_dtor",
+        sources=("libc-test/pthread_exit-dtor.c", "libc-test/print.c"),
+        compiler="gcc",
+        cflags=("-Ilibc-test", "-Wl,-no-as-needed", "-pthread", "-lgcc_s"),
+        gate=True,
+        note="musl libc-test pthread_exit-dtor.c passes cleanly (last-thread TSD dtor + atexit)",
+    ),
+    KselftestCase(
+        name="libc_test_syscall_sign_extend",
+        sources=("libc-test/syscall-sign-extend.c", "libc-test/print.c"),
+        compiler="gcc",
+        cflags=("-Ilibc-test",),
+        gate=True,
+        note="musl libc-test syscall-sign-extend.c passes cleanly",
+    ),
+    KselftestCase(
+        name="libc_test_vfork",
+        sources=("libc-test/vfork.c", "libc-test/print.c"),
+        compiler="gcc",
+        cflags=("-Ilibc-test",),
+        gate=False,
+        note="musl libc-test vfork.c: vfork+_exit pass; execl('/bin/sh', ...) fails (ENOENT: /bin/sh absent in initramfs)",
+    ),
+    KselftestCase(
+        name="proc_sys_lifecycle_wait",
+        sources=("proc_sys/proc_lifecycle_wait_test.c",),
+        compiler="gcc",
+        cflags=("-pthread",),
+        gate=False,
+        note="2/3 pass (clone+TLS+set_tid_address+exit_group and waitid P_ALL/P_PID/P_PGID/P_PIDFD pass); wait4(-1, &st, bad_opts) returns ECHILD vs EINVAL",
+    ),
+    KselftestCase(
+        name="proc_sys_pidfd_cred_pgid",
+        sources=("proc_sys/pidfd_cred_pgid_test.c",),
+        compiler="gcc",
+        cflags=(),
+        gate=False,
+        note="1/3 pass (pidfd_open/send_signal/getfd pass); getpgid(-1) hits trap=12 at syscall.lxl:8092, setsid() in pgid leader succeeds vs EPERM, getgroups(-1) returns 0 vs EINVAL, capset fails to drop caps",
+    ),
+    KselftestCase(
+        name="proc_sys_limits_prctl_sys",
+        sources=("proc_sys/limits_prctl_sys_test.c",),
+        compiler="gcc",
+        cflags=(),
+        gate=False,
+        note="0/4 pass (uname/sysinfo/times/arch_prctl/sethostname/reboot EINVAL pass); getrusage(99)=0 vs EINVAL, setrlimit(RLIMIT_NOFILE, 32) ignored, prctl(PR_GET_PDEATHSIG)=-1 and prctl(99999)=0 vs EINVAL, getrandom ignores invalid flags",
+    ),
+    KselftestCase(
+        name="proc_sys_sched_prio",
+        sources=("proc_sys/sched_prio_test.c",),
+        compiler="gcc",
+        cflags=(),
+        gate=False,
+        note="1/3 pass (getpriority/setpriority + ioprio_set/ioprio_get pass); sched_setscheduler(SCHED_FIFO) fails as uid=0, sched_setaffinity doesn't restrict CPU mask, sched_getaffinity(999999) returns 32 vs ESRCH",
+    ),
 )
 
 
@@ -1033,7 +1191,7 @@ def run_case(case: KselftestCase, bin_path: Path, build_dir: Path, *, no_kvm: bo
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run upstream Linux kselftests (Batches 1-8) on LexKernel.")
+    parser = argparse.ArgumentParser(description="Run upstream Linux kselftests (Batches 1-9) on LexKernel.")
     parser.add_argument("--only", action="append", default=[], help="Run only named test(s)")
     parser.add_argument("--strict", action="store_true",
                         help="Fail if any diagnostic/bug-finding upstream test fails")
