@@ -19,10 +19,10 @@ open as full-screen workspaces over the LexBar.
 
 For screenshots, keybindings and build/boot instructions, see the top-level
 **[LexDesk](../LEXDESK.md)** document. For the bootable LexOS image build
-(`lexell/kernel-poc/scripts/build_lexos_image.sh`), `/etc/lexos.yaml`
+(`lexell/lexkernel/scripts/build_lexos_image.sh`), `/etc/lexos.yaml`
 modes/`lexinit`, `lexpkg`/LexCAS, `/dev/input0` and `/dev/fb0` APIs,
 verification gates, and security/limitations, see the
-**[LexOS & LexDesk technical reference](../lexell/kernel-poc/docs/LEXDESK.md)**.
+**[LexOS & LexDesk technical reference](../lexell/lexkernel/docs/LEXDESK.md)**.
 
 ---
 

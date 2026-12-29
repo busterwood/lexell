@@ -231,8 +231,8 @@ The share and pacing code also runs on a development machine, with simulated nod
 links and without a virtual machine:
 
 ```bash
-python3 lexell/kernel-poc/tests/test_lexnet_sim.py
+python3 lexell/lexkernel/tests/test_lexnet_sim.py
 ```
 
 The design, with the reasons and what was measured, is in
-[`LEXNET_PLAN.md`](../../kernel-poc/docs/LEXNET_PLAN.md).
+[`LEXNET_PLAN.md`](../../lexkernel/docs/LEXNET_PLAN.md).

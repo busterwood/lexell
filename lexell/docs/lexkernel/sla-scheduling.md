@@ -112,9 +112,9 @@ Building on the SMT, L2, L3/CCD, and P/E topology table already in `CorePeerTabl
 4. **Shared-L2 Producer/Consumer Affinity:** Optionally co-locate tightly coupled ping-pong IPC pairs inside one shared L2 cluster while continuing to spread memory-bandwidth-bound threads across distinct L2 clusters.
 
 ```bash
-python3 lexell/kernel-poc/tests/test_kvm_e2e.py
-python3 lexell/kernel-poc/tests/test_elastic_service_core.py
-python3 lexell/kernel-poc/tests/test_enclave_placement.py
+python3 lexell/lexkernel/tests/test_kvm_e2e.py
+python3 lexell/lexkernel/tests/test_elastic_service_core.py
+python3 lexell/lexkernel/tests/test_enclave_placement.py
 ```
 
 *Next: [Zero-Lock 255-Core NUMA Scaling, Zero-Copy Sharing & `LexRing` I/O →](zero-lock-io.md)*

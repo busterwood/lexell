@@ -2,8 +2,8 @@
 
 *[← Back to LexKernel Overview](../../../LEXKERNEL.md) · [Linux Binary Compatibility](linux-compatibility.md)*
 
-> **Generated file — do not edit by hand.** Source of truth: `lexell/kernel-poc/kernel/*.lxl`, the `onSyscallTrap` dispatch in `lexell/kernel-poc/kernel/syscall.lxl`, and the Linux x86-64 UAPI snapshot in `lexell/kernel-poc/tools/linux_x86_64_syscalls.txt`.
-> Regenerate with `python3 lexell/kernel-poc/tools/gen_syscall_compat.py`; verify with `python3 lexell/kernel-poc/tools/gen_syscall_compat.py --check`.
+> **Generated file — do not edit by hand.** Source of truth: `lexell/lexkernel/kernel/*.lxl`, the `onSyscallTrap` dispatch in `lexell/lexkernel/kernel/syscall.lxl`, and the Linux x86-64 UAPI snapshot in `lexell/lexkernel/tools/linux_x86_64_syscalls.txt`.
+> Regenerate with `python3 lexell/lexkernel/tools/gen_syscall_compat.py`; verify with `python3 lexell/lexkernel/tools/gen_syscall_compat.py --check`.
 
 ## Summary
 
@@ -504,8 +504,8 @@ These numbers are LexellKernel's own ABI, not Linux syscalls. They are dispatche
 
 ## Verification
 
-The compatibility map is checked on every run of `python3 lexell/kernel-poc/tests/test_kernel_subsystems.py`. To check it directly:
+The compatibility map is checked on every run of `python3 lexell/lexkernel/tests/test_kernel_subsystems.py`. To check it directly:
 
 ```bash
-python3 lexell/kernel-poc/tools/gen_syscall_compat.py --check
+python3 lexell/lexkernel/tools/gen_syscall_compat.py --check
 ```

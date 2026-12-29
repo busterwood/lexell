@@ -69,8 +69,8 @@ Isolating a crash to one task keeps the kernel alive; keeping single-host servic
 - **Ring-3 Supervision (`test_lexdesk_lexinit.py`):** Verified per-service `watchdog_ms` stall recovery (`SIGTERM → SIGKILL → respawn`), `max_restarts`/`restart_window_ms` crash-loop breaking, atomic `/run/lexinit/status`, and mutual-supervision `lexinit --guardian` + `guardian.alert`.
 
 ```bash
-python3 lexell/kernel-poc/tests/test_kvm_e2e.py
-python3 lexell/kernel-poc/tests/test_lexdesk_lexinit.py
+python3 lexell/lexkernel/tests/test_kvm_e2e.py
+python3 lexell/lexkernel/tests/test_lexdesk_lexinit.py
 ```
 
 *Next: [End-to-End WLM EEVDF Scheduling, IPC Weight Donation & Reserved SSD Headroom →](sla-scheduling.md)*

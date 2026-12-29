@@ -226,7 +226,7 @@ Every commit verifies the full multi-team developer workflow end-to-end inside a
 LXL_CHECK=1 LXL_LIB=$PWD/lexell/lib lexell/compiler/out/lxlc lexell/tests/lexkernel_sdk_test.lxl -O --run
 
 # Run all 12 live multi-VM LexPlex cluster gates (including Gates 61, 62a & 62b)
-python3 lexell/kernel-poc/tests/test_lexplex_3node.py
+python3 lexell/lexkernel/tests/test_lexplex_3node.py
 ```
 
 *Next: [Embedded Raft Control Plane & Mandatory Post-Quantum Security →](control-plane-and-security.md)*

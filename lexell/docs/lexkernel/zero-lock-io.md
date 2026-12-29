@@ -40,7 +40,7 @@ When Core A coordinates with Core B, it writes a 64-byte cache-line-aligned `Ker
 - **`Gate NUMA` (2-Node QEMU `-numa` KVM):** Verifies ACPI SRAT + CPUID L3/CCD discovery, strictly disjoint NUMA-local physical RAM pools per core, locality-aware `CLONE_VM` placement, and `/proc/cores` + `/proc/lexkernel` (`numa_nodes`) with `0` leaked frames (`live_pages == 22`).
 - **`Gate SMP72` (72-vCPU Live KVM):** Boots **72 online vCPUs** (`71` APs) past the 64-core boundary with 4-word `CoreMask[4]u64`, adaptive `64`-slot SPSC rings (`ring_slots=64`), 8-byte `inboundPending` scans, `72` `/proc/cores` entries, cross-core futexes and targeted TLB shootdowns (`live_pages == 22`).
 - **Socket Ownership Migration Gate (`test_socket_migration.py`):** Verifies live 4-vCPU KVM hysteresis migration, tombstone forwarding, zero leaked RX frames, and `/proc/lexkernel` telemetry (`live_pages == 22`, `e2fsck -fn = 0`).
-- **8 / 8 Unmodified Runtimes vs. Linux 7.3.6 (Fixed 3.8 GHz KVM):** Across the scaled 8-runtime benchmark suite ([`run_runtimes_vs_linux.py`](../../kernel-poc/benchmarks/run_runtimes_vs_linux.py) — full table in [Linux Binary Compatibility](linux-compatibility.md#2-head-to-head-runtime-benchmarks-vs-linux-736-fixed-38-ghz)), **all 8 of 8 unmodified production runtimes beat Linux `7.3.6`**: **`.NET 10.0.14` Kestrel (`1.75×` faster)**, **OpenJDK 21 LTS (`1.43×` faster)**, **Go 1.27 (`1.12×` faster)**, **Node.js v26 (`1.07×` faster)**, **Python 3.14 (`1.05×` faster)**, **PostgreSQL 18.7 (`1.03×` faster)**, **Ruby 3.4 `--yjit` (`1.03×` faster)**, and **Rust `tokio` (`1.00×` faster)** — with `24/24` runs exiting cleanly (`live_pages == 22`, `e2fsck = 0`).
+- **8 / 8 Unmodified Runtimes vs. Linux 7.3.6 (Fixed 3.8 GHz KVM):** Across the scaled 8-runtime benchmark suite ([`run_runtimes_vs_linux.py`](../../lexkernel/benchmarks/run_runtimes_vs_linux.py) — full table in [Linux Binary Compatibility](linux-compatibility.md#2-head-to-head-runtime-benchmarks-vs-linux-736-fixed-38-ghz)), **all 8 of 8 unmodified production runtimes beat Linux `7.3.6`**: **`.NET 10.0.14` Kestrel (`1.75×` faster)**, **OpenJDK 21 LTS (`1.43×` faster)**, **Go 1.27 (`1.12×` faster)**, **Node.js v26 (`1.07×` faster)**, **Python 3.14 (`1.05×` faster)**, **PostgreSQL 18.7 (`1.03×` faster)**, **Ruby 3.4 `--yjit` (`1.03×` faster)**, and **Rust `tokio` (`1.00×` faster)** — with `24/24` runs exiting cleanly (`live_pages == 22`, `e2fsck = 0`).
 
 ---
 
@@ -50,9 +50,9 @@ When Core A coordinates with Core B, it writes a 64-byte cache-line-aligned `Ker
 - **Ring-3 `ext4` isolation vs. raw write-heavy metadata storms:** Keeping `ext4` in Ring-3 `lexfsd` isolates filesystem crashes and bounds cache RAM deterministically. While HHDM `LexFsDataCache`, batched `virtio-blk` DMA, and FIFO `flock` now let both `PostgreSQL 18.7` and `Python 3.14` `sqlite3` beat Linux `7.3.6` on end-to-end workloads, pure metadata-write microbenchmarks still cross a Ring-3 IPC boundary compared to an in-kernel VFS.
 
 ```bash
-python3 lexell/kernel-poc/tests/test_kvm_e2e.py
-python3 lexell/kernel-poc/tests/test_socket_migration.py
-python3 lexell/kernel-poc/benchmarks/run_runtimes_vs_linux.py
+python3 lexell/lexkernel/tests/test_kvm_e2e.py
+python3 lexell/lexkernel/tests/test_socket_migration.py
+python3 lexell/lexkernel/benchmarks/run_runtimes_vs_linux.py
 ```
 
 *Next: [Hardware-Fenced User-Space Drivers (`LexVFIO`), Generic Resource Manager & Crash-Safe `ext4` Storage (`lexfsd`) →](userspace-drivers-and-storage.md)*

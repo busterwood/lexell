@@ -362,11 +362,11 @@ fragmentation. A connection to `node:port`, or to an address outside, has no suc
 **A three-node cluster in virtual machines.** It needs KVM, not root.
 
 ```bash
-lexell/kernel-poc/scripts/lexplex-dev start
-lexell/kernel-poc/scripts/lexplex-dev demo                 # deploys a small example
-lexell/kernel-poc/scripts/lexplex-dev ctl admin zones apply zones.txt
-lexell/kernel-poc/scripts/lexplex-dev ctl up -f lex.yaml
-lexell/kernel-poc/scripts/lexplex-dev stop
+lexell/lexkernel/scripts/lexplex-dev start
+lexell/lexkernel/scripts/lexplex-dev demo                 # deploys a small example
+lexell/lexkernel/scripts/lexplex-dev ctl admin zones apply zones.txt
+lexell/lexkernel/scripts/lexplex-dev ctl up -f lex.yaml
+lexell/lexkernel/scripts/lexplex-dev stop
 ```
 
 Its team is `dev`, which may use ingress ports 80, 5432, 8080 and 8443. Your machine appears to
@@ -377,13 +377,13 @@ exactly you.
 needs neither a virtual machine nor root:
 
 ```bash
-python3 lexell/kernel-poc/tests/test_lexnet_sim.py
-python3 lexell/kernel-poc/tests/test_lexnet_sim.py --seed 7 --case <name> --trace
+python3 lexell/lexkernel/tests/test_lexnet_sim.py
+python3 lexell/lexkernel/tests/test_lexnet_sim.py --seed 7 --case <name> --trace
 ```
 
 **Tests in virtual machines:** `test_lexnet_policy.py`, `test_lexnet_recheck.py`,
 `test_lexnet_mesh.py`, `test_lexplex_dev.py` and `test_lexplex_3node.py` in
-`lexell/kernel-poc/tests/`.
+`lexell/lexkernel/tests/`.
 
 ## 14. Not built, and limits
 

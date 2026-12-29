@@ -334,7 +334,7 @@ See the [database streaming design](lexell/design/db-streaming.md) for an exampl
 | [Pure-Lexell TLS & cryptography](lexell/design/crypto-tls.md) | Provenance (Go 1.27 / MIT Fiat-Crypto / BearSSL GHASH), RFC/Wycheproof/x509-limbo/Go/OpenSSL test & interop coverage, and security caveats. |
 | [LexDB](LEXDB.md), [documentation](lexell/docs/lexdb/README.md), and [performance](lexell/docs/lexdb/performance.md) | Introduction, shared-nothing design, benchmarks, materialized views, skipping indexes, and SQL references for all three doors. |
 | [LexKernel](LEXKERNEL.md) and [deep dives](lexell/docs/lexkernel/verification-and-gates.md) | Zero-reboot live kernel upgrades, task-level fault isolation, end-to-end SLA disk scheduling, user-space IOMMU drivers & `ext4`, and Linux binary compatibility. |
-| [LexDesk](LEXDESK.md) and [technical reference](lexell/kernel-poc/docs/LEXDESK.md) | Native tiling desktop on LexellKernel/LexOS: LexBar, workspaces, terminals, launcher, LexUI apps, multi-head GOP and DP MST hot-attach. |
+| [LexDesk](LEXDESK.md) and [technical reference](lexell/lexkernel/docs/LEXDESK.md) | Native tiling desktop on LexellKernel/LexOS: LexBar, workspaces, terminals, launcher, LexUI apps, multi-head GOP and DP MST hot-attach. |
 | [LexUI](LEXUI.md) | A graphical toolkit built around a display protocol: one app can run in a local window, in a headless test, or across the network. |
 | [LexWeb](LEXWEB.md) | A fast, low-memory, multi-process web browser built from scratch in Lexell with sandboxed tabs, sleeping-tab memory caps, and built-in tracker blocking. |
 | [LexView](LEXVIEW.md) | A networked surface compositor (`LexShell`, `LexDoc`, `.lexw`) and ~68 KiB gzipped WebAssembly + WebGL2 shim compiled from Lexell via `lxlc --wasm`. |

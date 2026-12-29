@@ -66,9 +66,9 @@ Rather than adding bespoke Ring-0 device bridges for every peripheral class, Lex
 - **Gate 60 (Zero-VirtIO Bare-Metal `q35` + VT-d):** Booted with **`virtio_irqs = 0`** over secondary-bus PCIe NVMe (`01:00.0`) + VT-d-fenced Ring-3 `e1000e` (`02:00.0`), serving live HTTP `200 OK`, UDP, SNTP, and Gratuitous ARP in **`0.67 s`** (`e2fsck = 0`, `live_pages = 30`).
 
 ```bash
-python3 lexell/kernel-poc/tests/test_bare_metal.py
-python3 lexell/kernel-poc/tests/test_usb_boot.py
-python3 lexell/kernel-poc/tests/test_kvm_e2e.py
+python3 lexell/lexkernel/tests/test_bare_metal.py
+python3 lexell/lexkernel/tests/test_usb_boot.py
+python3 lexell/lexkernel/tests/test_kvm_e2e.py
 ```
 
 *Next: [Linux Binary Compatibility (216 Syscalls) & Native Execution Tiers →](linux-compatibility.md)*
