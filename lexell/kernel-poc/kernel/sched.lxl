@@ -185,11 +185,15 @@ pub fn prepareSlotLexFsShm(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, slot: 
         return 0
     }
     if rk == lexfs.REQ_PROC_EXIT {
-        let _ = lexfs.writeSlotReqToShm(mut &fss[0], mut &core.pool, pm, cSlot, serverCr3, lexfs.OP_FS_PROC_EXIT, 0, rIno, 0, 0, 0, false, rIno, 0, 0, 0)
+        if rOp == lexfs.OP_FS_CANCEL_WAIT {
+            let _ = lexfs.writeSlotReqToShm(mut &fss[0], mut &core.pool, pm, cSlot, serverCr3, lexfs.OP_FS_CANCEL_WAIT, 0, 0, 0, 0, 0, false, 0, rArg1, 0, 0)
+        } else {
+            let _ = lexfs.writeSlotReqToShm(mut &fss[0], mut &core.pool, pm, cSlot, serverCr3, lexfs.OP_FS_PROC_EXIT, 0, rIno, 0, 0, 0, false, rIno, 0, 0, 0)
+        }
         return 0
     }
     if rk == lexfs.REQ_CLOSE_INODE {
-        let _ = lexfs.writeSlotReqToShm(mut &fss[0], mut &core.pool, pm, cSlot, serverCr3, lexfs.OP_CLOSE_INODE, rFlags, rIno, 0, 0, 0, false, u32(rArg0), 0, u64(rFd), 0)
+        let _ = lexfs.writeSlotReqToShm(mut &fss[0], mut &core.pool, pm, cSlot, serverCr3, lexfs.OP_CLOSE_INODE, rFlags, rIno, 0, 0, 0, false, u32(rArg0), 0, u64(rFd), rArg1)
         return 0
     }
     if rk == lexfs.REQ_FLOCK || rk == lexfs.REQ_FCNTL_LK {
@@ -416,6 +420,16 @@ pub fn pumpLexFsQueue(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, slot: int):
     let mShutdownSent = core.lexfsPtrRo(slot).shutdownSent
 
     var pushed = false
+    let cPages = core.lexfsPtrRo(slot).chanPagesPhys
+    if cPages != 0 {
+        let csC = pm.sliceMut[lexfs.LexFsChanState](cPages, 1)
+        while csC[0].share.cancelHead != csC[0].share.cancelTail {
+            let h = csC[0].share.cancelHead
+            let tok = csC[0].share.cancelTokens[int(h) & 7]
+            csC[0].share.cancelHead = h +% 1
+            diskq.pushCancelWait(core, pm, slot, tok)
+        }
+    }
     if mShuttingDown != 0 && mShutdownSent == 0 {
         let sIdx = int(core.lexfsPtrRo(slot).serverTcbIdx)
         let srvCr3 = core.tcbPtrRo(sIdx)[0].regs.cr3
@@ -506,7 +520,9 @@ fn pumpAndWakeLexFs(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, slot: int) {
     let m = core.lexfsPtrRo(slot).mounted
     let wc = core.lexfsPtrRo(slot).waitCount
     let aMask = core.lexfsPtrRo(slot).activeMask
-    if m != 0 && wc > 0 && aMask != 0xffff_ffff && pumpLexFsQueue(core, pm, slot) {
+    let cPhys = core.lexfsPtrRo(slot).chanPagesPhys
+    let hasCancels = cPhys != 0 && pm.sliceMut[lexfs.LexFsChanState](cPhys, 1)[0].share.cancelHead != pm.sliceMut[lexfs.LexFsChanState](cPhys, 1)[0].share.cancelTail
+    if m != 0 && (wc > 0 || hasCancels) && aMask != 0xffff_ffff && pumpLexFsQueue(core, pm, slot) {
         proc.wakeLexFsServerIfParked(core, slot)
     }
 }
@@ -1401,21 +1417,27 @@ pub fn readFromFd(
             }
         }
         if sig == 0 { return ~u64(10) }
+        var rawSi: [128]byte = [0; 128]
+        let hasSi = signals.popPendingSigInfo(core, pm, idx, sig, mut &rawSi)
         var siBuf: [128]byte = [0; 128]
         ring.putU32LE(mut &siBuf, 0, u32(sig))
+        if hasSi {
+            ring.putU32LE(mut &siBuf, 8, ring.getU32LE(&rawSi, 8))
+            ring.putU32LE(mut &siBuf, 12, ring.getU32LE(&rawSi, 16))
+            ring.putU32LE(mut &siBuf, 16, ring.getU32LE(&rawSi, 20))
+        }
         if !uaccess.copyToUser(mut &core.pool, pm, cr3, userVa, &siBuf) {
             return ~u64(13)
         }
         core.tcbPtr(idx)[0].sigPending &= ~(u64(1) << (sig - 1))
+        if sig >= 32 && signals.hasMorePendingSigInfo(core, pm, idx, sig) {
+            core.tcbPtr(idx)[0].sigPending |= (u64(1) << (sig - 1))
+        }
         return 128
     }
 
     if fe.kind == tcb.FD_INOTIFY {
-        if count < 16 { return ~u64(21) }
-        if isNonBlock { return ~u64(10) }
-        if !canPark { return 0 }
-        core.parkReplay(idx, tcb.WAIT_CAT_OTHER, tcb.REPLAY_INOTIFY, u32(fd))
-        arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
+        return fdops.inotifyReadToUser(core, pm, idx, fd, userVa, count, isNonBlock, canPark)
     }
 
     if fe.kind == tcb.FD_SYNTH {
@@ -1485,6 +1507,65 @@ pub fn readFromFd(
         let pIdx = int(fe.targetIdx) & pipe.PIPE_MASK
         if !core.pipes[pIdx].allocated { return ~u64(8) }
         if core.pipes[pIdx].isLocal { core.recordPipeReader(pIdx, idx) }
+        if fdops.isPipePacketMode(core, pIdx) {
+            let pktLen = fdops.pipePktPeekLen(core, pm, pIdx)
+            if pktLen == 0 {
+                if core.pipes[pIdx].writeEndClosed || (core.pipes[pIdx].isLocal && core.pipes[pIdx].writers == 0) { return 0 }
+                if isNonBlock { return ~u64(10) }
+                if !canPark { return 0 }
+                if core.hasDeliverableSignal(idx) { return ~u64(3) }
+                if core.pipes[pIdx].isLocal { core.donateToPipePeer(pIdx, idx, true) }
+                core.pipes[pIdx].waitReaderCount += 1
+                core.parkReplay(idx, tcb.WAIT_CAT_PIPE, tcb.REPLAY_PIPE_READ, u32(pIdx))
+                arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
+            }
+            let want = if count < u64(pktLen) { u32(count) } else { pktLen }
+            if want > 0 {
+                let _ = vm.resolveDemandPage(mut &core.pool, pm, cr3, userVa & pmm.PAGE_MASK, true, false)
+                if vm.resolveCowPage(mut &core.pool, pm, cr3, userVa & pmm.PAGE_MASK) {
+                    vm.invalidateCurrentPage(pm, cr3, userVa & pmm.PAGE_MASK)
+                }
+                match vm.lookupUserWritablePage(pm, cr3, userVa & pmm.PAGE_MASK) {
+                    Some(_) {}
+                    None    { return ~u64(13) }
+                }
+            }
+            let pLen = fdops.pipePktPopLen(core, pm, pIdx)
+            var copied: u32 = 0
+            while copied < want {
+                let va = userVa +% u64(copied)
+                let pageOff = va & 0xfff
+                let maxPage = u64(4096) - pageOff
+                let rem = want - copied
+                let clampLen = if u64(rem) < maxPage { rem } else { u32(maxPage) }
+                let _ = vm.resolveDemandPage(mut &core.pool, pm, cr3, va & pmm.PAGE_MASK, true, false)
+                if vm.resolveCowPage(mut &core.pool, pm, cr3, va & pmm.PAGE_MASK) {
+                    vm.invalidateCurrentPage(pm, cr3, va & pmm.PAGE_MASK)
+                }
+                var physPage: u64 = 0
+                match vm.lookupUserWritablePage(pm, cr3, va & pmm.PAGE_MASK) {
+                    Some(p) { physPage = p }
+                    None    { break }
+                }
+                let got = core.pipes[pIdx].readBufferedToPhys(pm, physPage + pageOff, clampLen)
+                if got == 0 { break }
+                copied += got
+            }
+            var remSkip = pLen - copied
+            let bouncePhys = core.pathScratchPhys + u64(tcb.SCRATCH_IO_BOUNCE) * 4096
+            while remSkip > 0 {
+                let step = if remSkip > 4096 { u32(4096) } else { remSkip }
+                let s = core.pipes[pIdx].readBufferedToPhys(pm, bouncePhys, step)
+                if s == 0 { break }
+                remSkip -= s
+            }
+            if core.pipes[pIdx].isLocal { core.clearPipePeerLease(pIdx, true) }
+            fdops.retryBlockedPipeWriters(core, pm, pIdx)
+            core.wakeReplayWaiters(tcb.WAIT_CAT_PIPE, tcb.REPLAY_PIPE_WRITE, u32(pIdx), 64)
+            fdops.notifyPipeEpollRead(core, pm, pIdx)
+            if core.proxyWaiterCount > 0 { proc.serviceProxyWaiters(core, txPeer, pm, core.ticks) }
+            return u64(copied)
+        }
         var totalRead: u64 = 0
         while totalRead < count {
             if core.pipes[pIdx].bufferedBytes() == 0 {
@@ -1532,7 +1613,7 @@ pub fn readFromFd(
             }
         }
         if totalRead > 0 {
-            fdops.notifyPipeEpoll(core, pm, pIdx)
+            fdops.notifyPipeEpollRead(core, pm, pIdx)
             if core.proxyWaiterCount > 0 { proc.serviceProxyWaiters(core, txPeer, pm, core.ticks) }
         }
         return totalRead
@@ -1639,7 +1720,10 @@ pub fn writeToFd(
         if startOff > u64(vfs.TMPFS_MAX_BYTES) { return ~u64(27) }
         var newOff: u32 = u32(startOff)
         let res = fdops.vfsWriteFromUser(core, pm, cr3, nodeIdx, u32(startOff), userVa, count, mut &newOff)
-        if res < 0xffff_ffff_ffff_f000 { fdops.setFdOffset64(core, pm, idx, int(fd), startOff + res) }
+        if res < 0xffff_ffff_ffff_f000 {
+            fdops.setFdOffset64(core, pm, idx, int(fd), startOff + res)
+            if res > 0 { fdops.inotifyNotifyVfsNode(core, pm, nodeIdx, u32(2), false, u32(0)) }
+        }
         return res
     }
 
@@ -1676,6 +1760,59 @@ pub fn writeToFd(
         if !core.pipes[pIdx].allocated || core.pipes[pIdx].readEndClosed || core.pipes[pIdx].readers == 0 {
             signals.queueSignal(core, idx, 13) // SIGPIPE
             return ~u64(31) // -EPIPE (-32)
+        }
+        if fdops.isPipePacketMode(core, pIdx) {
+            if core.pipes[pIdx].isLocal { core.recordPipeWriter(pIdx, idx) }
+            var totalWritten: u64 = 0
+            while totalWritten < count {
+                let remAll = count - totalWritten
+                let pktWant: u32 = if remAll > u64(pipe.PIPE_BUF_SIZE) { u32(pipe.PIPE_BUF_SIZE) } else { u32(remAll) }
+                if core.pipes[pIdx].freeSpace() < pktWant {
+                    if totalWritten > 0 { break }
+                    if isNonBlock { return ~u64(10) }
+                    if !canPark { return 0 }
+                    if core.hasDeliverableSignal(idx) { return ~u64(3) }
+                    if core.pipes[pIdx].isLocal { core.donateToPipePeer(pIdx, idx, false) }
+                    core.parkReplay(idx, tcb.WAIT_CAT_PIPE, tcb.REPLAY_PIPE_WRITE, u32(pIdx))
+                    arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
+                }
+                var pktCopied: u32 = 0
+                var faulted = false
+                while pktCopied < pktWant {
+                    let va = userVa +% totalWritten +% u64(pktCopied)
+                    let pageOff = va & 0xfff
+                    let maxPage = u64(4096) - pageOff
+                    let rem = pktWant - pktCopied
+                    let clampLen = if u64(rem) < maxPage { rem } else { u32(maxPage) }
+                    var physPage: u64 = 0
+                    match vm.lookupUserPage(pm, cr3, va & pmm.PAGE_MASK) {
+                        Some(p) { physPage = p }
+                        None {
+                            let _ = vm.resolveDemandPage(mut &core.pool, pm, cr3, va & pmm.PAGE_MASK, false, false)
+                            match vm.lookupUserPage(pm, cr3, va & pmm.PAGE_MASK) {
+                                Some(p2) { physPage = p2 }
+                                None { faulted = true; break }
+                            }
+                        }
+                    }
+                    core.pipes[pIdx].writeRingBytes(pm, physPage + pageOff, clampLen)
+                    pktCopied += clampLen
+                }
+                if pktCopied > 0 {
+                    let _ok = fdops.pipePktPushLen(core, pm, pIdx, pktCopied)
+                    totalWritten += u64(pktCopied)
+                }
+                if faulted {
+                    if totalWritten == 0 { return ~u64(13) }
+                    break
+                }
+            }
+            if totalWritten > 0 {
+                let _ = fdops.retryBlockedPipeReaders(core, pm, pIdx)
+                fdops.notifyPipeEpollWrite(core, pm, pIdx)
+                if core.proxyWaiterCount > 0 { proc.serviceProxyWaiters(core, txPeer, pm, core.ticks) }
+            }
+            return totalWritten
         }
         if core.pipes[pIdx].isLocal { core.recordPipeWriter(pIdx, idx) }
         var totalWritten: u64 = 0
@@ -1737,7 +1874,7 @@ pub fn writeToFd(
             }
         }
         if totalWritten > 0 {
-            fdops.notifyPipeEpoll(core, pm, pIdx)
+            fdops.notifyPipeEpollWrite(core, pm, pIdx)
             if core.proxyWaiterCount > 0 { proc.serviceProxyWaiters(core, txPeer, pm, core.ticks) }
         }
         return totalWritten
@@ -2272,7 +2409,9 @@ fn drainIpiWorkNeedsPreempt(
             let mMask = core.lexfsPtrRo(lxSlot).activeMask
             let mSd   = core.lexfsPtrRo(lxSlot).shuttingDown
             let mSs   = core.lexfsPtrRo(lxSlot).shutdownSent
-            let readyWork = (mWc > 0 && mMask != 0xffff_ffff) || (mSd != 0 && mSs == 0)
+            let mCp   = core.lexfsPtrRo(lxSlot).chanPagesPhys
+            let mCanc = mCp != 0 && pm.sliceMut[lexfs.LexFsChanState](mCp, 1)[0].share.cancelHead != pm.sliceMut[lexfs.LexFsChanState](mCp, 1)[0].share.cancelTail
+            let readyWork = ((mWc > 0 || mCanc) && mMask != 0xffff_ffff) || (mSd != 0 && mSs == 0)
             if readyWork && pumpLexFsQueue(core, pm, lxSlot) {
                 proc.wakeLexFsServerIfParked(core, lxSlot)
                 lexfsWoken = true
@@ -3097,12 +3236,32 @@ fn wakeExpiredTimers(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, now: 
         nextI = core.nextWaitingSlot(i + 1)
         match core.tcbPtr(i)[0].cont {
             tcb.SyscallCont.SleepUntil(wakeTick) {
+                var expired = false
                 if (wakeTick >> 63) != 0 {
                     let targetTsc = wakeTick & u64(0x7fff_ffff_ffff_ffff)
-                    if core.lastTsc >= targetTsc {
-                        core.wakeTask(i, u64(0))
-                    }
+                    if core.lastTsc >= targetTsc { expired = true }
                 } else if now >= wakeTick {
+                    expired = true
+                }
+                if expired {
+                    let pm = arch.PhysMapper.newWithInvpcid(core.hhdmBase, core.hasInvpcid != 0)
+                    let tgtMono = cold.getSleepTargetMonoNs(core, pm, i)
+                    if tgtMono != 0 {
+                        var mSec: u64 = 0
+                        var mNs: u64 = 0
+                        fdops.readClockSecAndNs(core, 1, mut &mSec, mut &mNs)
+                        let curMono = mSec * 1_000_000_000 + mNs
+                        if curMono < tgtMono {
+                            let remMs = (tgtMono - curMono + 999_999) / 1_000_000
+                            let nextTick = now +% (if remMs == 0 { u64(1) } else { remMs })
+                            core.setCont(i, tcb.SyscallCont.SleepUntil{wakeTick: nextTick})
+                            expired = false
+                        } else {
+                            cold.setSleepTargetMonoNs(core, pm, i, u64(0))
+                        }
+                    }
+                }
+                if expired {
                     core.wakeTask(i, u64(0))
                 }
             }
@@ -3741,6 +3900,28 @@ pub fn scheduleNext(
                             continue
                         }
                         var termSig: u64 = 0
+                        let pendingRem = cold.getSleepTargetMonoNs(core, pm, n)
+                        if (pendingRem >> 63) != 0 {
+                            let valNs = pendingRem & u64(0x7fff_ffff_ffff_ffff)
+                            let pSys = core.tcbPtrRo(n)[0].parkedSysno
+                            let outVa = if pSys == 230 { core.tcbPtrRo(n)[0].regs.r10 } else if pSys == 35 { core.tcbPtrRo(n)[0].regs.rsi } else if pSys == 270 { core.tcbPtrRo(n)[0].regs.r8 } else { u64(0) }
+                            if outVa != 0 {
+                                var remNs = valNs
+                                if pSys == 35 || pSys == 230 {
+                                    let _us = core.syncTicksFromTsc()
+                                    var mSec: u64 = 0
+                                    var mNs: u64 = 0
+                                    fdops.readClockSecAndNs(core, 1, mut &mSec, mut &mNs)
+                                    let curMono = mSec * 1_000_000_000 + mNs
+                                    remNs = if valNs > curMono { valNs - curMono } else { u64(0) }
+                                }
+                                var remBuf: [16]byte = [0; 16]
+                                ring.putU64LE(mut &remBuf, 0, remNs / 1_000_000_000)
+                                ring.putU64LE(mut &remBuf, 8, remNs % 1_000_000_000)
+                                let _cr = uaccess.copyToUser(mut &core.pool, pm, core.tcbPtrRo(n)[0].regs.cr3, outVa, &remBuf)
+                            }
+                            cold.setSleepTargetMonoNs(core, pm, n, u64(0))
+                        }
                         if core.tcbPtrRo(n)[0].padFault[3] != 0 && core.tcbPtrRo(n)[0].regs.rax != ~u64(3) {
                             core.tcbPtr(n)[0].sigMask     = core.tcbPtrRo(n)[0].faultAddr
                             core.tcbPtr(n)[0].padFault[3] = byte(0)

@@ -1830,7 +1830,7 @@ pub fn (net: &CoreNet) sockOptions(sockIdx: int): u64 {
     let s = net.sockPtrRo(sockIdx)
     var w: u64 = 0
     if (s[0].sockFlags & SOCK_F_NODELAY) != 0 { w |= u64(1) }
-    if s[0].reusePort != byte(0) { w |= u64(2) }
+    if (s[0].reusePort & byte(1)) != 0 { w |= u64(2) }
     if net.hasSockExt(sockIdx) {
         let x = net.sockExtPtrRo(sockIdx)
         w |= (u64(x[0].txBufOrder) & 7) << 2
@@ -1843,7 +1843,7 @@ pub fn (net: &CoreNet) sockOptions(sockIdx: int): u64 {
 
 pub fn (net: mut &CoreNet) setSockOptions(pool: mut &pmm.FramePool, pm: arch.PhysMapper, sockIdx: int, w: u64) {
     if (w & 1) != 0 { net.sockPtr(sockIdx)[0].sockFlags |= SOCK_F_NODELAY }
-    if (w & 2) != 0 { net.sockPtr(sockIdx)[0].reusePort = byte(1) }
+    if (w & 2) != 0 { net.sockPtr(sockIdx)[0].reusePort |= byte(1) }
     let txOrder = int((w >> 2) & 7)
     let rxOrder = int((w >> 5) & 7)
     if txOrder != 0 { let _t = net.setSockBufSize(pool, pm, sockIdx, true, u32(4096 << txOrder)) }
@@ -2644,7 +2644,11 @@ pub fn (net: mut &CoreNet) releaseSocket(
     if net.sockPtrRo(sockIdx)[0].state == SOCK_LISTEN {
         for c in 0..sEnd {
             if net.sockPtrRo(c)[0].listenParent == u16(sockIdx) && !net.sockPtrRo(c)[0].accepted && net.sockPtrRo(c)[0].state != SOCK_FREE {
-                net.detachPeerOnClose(c)
+                if net.sockPtrRo(c)[0].sockKind == SOCK_KIND_UNIX {
+                    net.detachPeerResetOnClose(c)
+                } else {
+                    net.detachPeerOnClose(c)
+                }
                 net.freeSocketSlot(pool, pm, c)
             }
         }
@@ -2814,7 +2818,7 @@ pub fn (net: &CoreNet) receiveAtMost(sockIdx: int): u64 {
     if sockIdx < 0 || sockIdx >= net.sockLoopEnd() { return 0 }
     let s = net.sockPtrRo(sockIdx)
     let kind = s[0].sockKind
-    if kind == SOCK_KIND_TCP || kind == SOCK_KIND_UDP || (kind == SOCK_KIND_UNIX && s[0].reusePort != 1) {
+    if kind == SOCK_KIND_TCP || kind == SOCK_KIND_UDP || (kind == SOCK_KIND_UNIX && s[0].reusePort == 0) {
         return u64(s[0].rxTail -% s[0].rxHead)
     }
     return if net.hasRxOrEof(sockIdx) { u64(65536) } else { u64(0) }   // datagrams kept elsewhere
@@ -2829,7 +2833,7 @@ pub fn (net: &CoreNet) hasRxOrEof(sockIdx: int): bool {
     if state == SOCK_MIGRATED || state == SOCK_MIG_RESERVED {
         return false
     }
-    if s[0].rxTail != s[0].rxHead || (s[0].sockKind == SOCK_KIND_UNIX && s[0].reusePort == 1 && s[0].udpMsgLen != 0) {
+    if s[0].rxTail != s[0].rxHead || (s[0].sockKind == SOCK_KIND_UNIX && (s[0].reusePort == 1 || s[0].reusePort == 2) && s[0].udpMsgLen != 0) {
         return true
     }
     return s[0].peerFin || state == SOCK_CLOSE_WAIT || state == SOCK_CLOSED || state == SOCK_FREE
@@ -4280,7 +4284,7 @@ fn copyToPhysFast(pm: arch.PhysMapper, dstPhys: u64, src: &[byte], srcOff: int, 
     }
 }
 
-fn (net: mut &CoreNet) detachPeerOnClose(sockIdx: int) {
+fn (net: mut &CoreNet) detachPeerResetOnClose(sockIdx: int) {
     let s = net.sockPtrRo(sockIdx)[0]
     let pIdxU16 = s.peerSock
     if pIdxU16 == SOCK_NONE || s.peerCore != 0xff {
@@ -4291,7 +4295,35 @@ fn (net: mut &CoreNet) detachPeerOnClose(sockIdx: int) {
     if pIdx < net.sockLoopEnd() && net.sockPtrRo(pIdx)[0].state != SOCK_FREE &&
        net.sockPtrRo(pIdx)[0].peerSock == u16(sockIdx) &&
        (s.zcLen == 0 || net.sockPtrRo(pIdx)[0].ackTick == s.zcLen) {
+        net.sockPtr(pIdx)[0].txRetries = byte(104) // ECONNRESET
+        net.sockPtr(pIdx)[0].peerFin   = true
+        net.sockPtr(pIdx)[0].sockFlags |= SOCK_F_SHUT_WR
+        net.sockPtr(pIdx)[0].peerSock  = SOCK_NONE
+        if net.sockPtrRo(pIdx)[0].state == SOCK_ESTABLISHED {
+            net.sockPtr(pIdx)[0].state = SOCK_CLOSE_WAIT
+        }
+        net.recordEpollNotify(pIdx)
+    }
+    net.sockPtr(sockIdx)[0].peerSock = SOCK_NONE
+}
+
+fn (net: mut &CoreNet) detachPeerOnClose(sockIdx: int) {
+    let s = net.sockPtrRo(sockIdx)[0]
+    let pIdxU16 = s.peerSock
+    if pIdxU16 == SOCK_NONE || s.peerCore != 0xff {
+        net.sockPtr(sockIdx)[0].peerSock = SOCK_NONE
+        return
+    }
+    let hasUnreadUnix = s.sockKind == SOCK_KIND_UNIX && (s.rxTail != s.rxHead || (s.reusePort != 0 && s.udpMsgLen != 0))
+    let pIdx = int(pIdxU16)
+    if pIdx < net.sockLoopEnd() && net.sockPtrRo(pIdx)[0].state != SOCK_FREE &&
+       net.sockPtrRo(pIdx)[0].peerSock == u16(sockIdx) &&
+       (s.zcLen == 0 || net.sockPtrRo(pIdx)[0].ackTick == s.zcLen) {
+        if hasUnreadUnix {
+            net.sockPtr(pIdx)[0].txRetries = byte(104) // ECONNRESET
+        }
         net.sockPtr(pIdx)[0].peerFin  = true
+        if s.sockKind == SOCK_KIND_UNIX { net.sockPtr(pIdx)[0].sockFlags |= SOCK_F_SHUT_WR }
         net.sockPtr(pIdx)[0].peerSock = SOCK_NONE
         if net.sockPtrRo(pIdx)[0].state == SOCK_ESTABLISHED {
             net.sockPtr(pIdx)[0].state = SOCK_CLOSE_WAIT
@@ -4327,6 +4359,137 @@ pub fn (net: mut &CoreNet) pushRxRingBytes(
     net.sockPtr(sockIdx)[0].rxTail = tail +% u32(toCopy)
     net.recordEpollNotify(sockIdx)
     return i32(toCopy)
+}
+
+pub fn (net: mut &CoreNet) udpPushDatagram(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    sockIdx: int,
+    data: &[byte],
+    isV6: bool,
+    srcIp4: u32,
+    srcIp6: Ipv6Addr,
+    srcPort: u16
+): i32 {
+    if sockIdx < 0 || sockIdx >= net.sockLoopEnd() { return -9 }
+    let p = net.sockPtrRo(sockIdx)[0]
+    if p.state == SOCK_FREE || p.state == SOCK_CLOSED || p.sockKind != SOCK_KIND_UDP { return -32 }
+    let dlen = len(data)
+    if dlen > 65000 { return -90 }
+    let need = 24 + dlen
+    let used = p.rxTail -% p.rxHead
+    let free = if used >= u32(SOCK_BUF_SIZE) { 0 } else { SOCK_BUF_SIZE - int(used) }
+    if free < need { return -11 }
+    let rxP = net.ensureRxBuf(pool, pm, sockIdx)
+    if rxP == 0 { return -12 }
+    var hdr: [24]byte = [0; 24]
+    hdr[0] = byte(dlen & 0xff)
+    hdr[1] = byte((dlen >> 8) & 0xff)
+    hdr[2] = byte((dlen >> 16) & 0xff)
+    hdr[3] = byte((dlen >> 24) & 0xff)
+    hdr[4] = byte(srcPort & 0xff)
+    hdr[5] = byte((srcPort >> 8) & 0xff)
+    hdr[6] = if isV6 { byte(1) } else { byte(0) }
+    if isV6 {
+        ipv6WriteBytes(mut &hdr, 8, srcIp6)
+    } else {
+        hdr[8]  = byte(srcIp4 & 0xff)
+        hdr[9]  = byte((srcIp4 >> 8) & 0xff)
+        hdr[10] = byte((srcIp4 >> 16) & 0xff)
+        hdr[11] = byte((srcIp4 >> 24) & 0xff)
+    }
+    let ring = pm.sliceMut[byte](rxP, SOCK_BUF_SIZE)
+    let tail = p.rxTail
+    for i in 0..24 {
+        ring[int(tail +% u32(i)) & SOCK_BUF_MASK] = hdr[i]
+    }
+    for i in 0..dlen {
+        ring[int(tail +% u32(24 + i)) & SOCK_BUF_MASK] = data[i]
+    }
+    let sp = net.sockPtr(sockIdx)
+    sp[0].rxTail     = tail +% u32(need)
+    sp[0].udpSrcIp   = srcIp4
+    sp[0].udpSrcPort = srcPort
+    sp[0].udpMsgLen  = u16(dlen)
+    net.recordEpollNotify(sockIdx)
+    return i32(dlen)
+}
+
+pub fn (net: mut &CoreNet) udpPopDatagram(
+    pm: arch.PhysMapper,
+    sockIdx: int,
+    dst: mut &[byte],
+    srcIp4Out: mut &u32,
+    srcIp6Out: mut &Ipv6Addr,
+    srcPortOut: mut &u16,
+    flags: u32
+): i32 {
+    if sockIdx < 0 || sockIdx >= net.sockLoopEnd() { return -9 }
+    let ro = net.sockPtrRo(sockIdx)[0]
+    if ro.sockKind != SOCK_KIND_UDP { return -95 }
+    let used = ro.rxTail -% ro.rxHead
+    if used < u32(24) || ro.rxBufPhys == 0 {
+        if used != 0 { net.sockPtr(sockIdx)[0].rxHead = ro.rxTail }
+        return -11
+    }
+    let ring = pm.sliceMut[byte](ro.rxBufPhys, SOCK_BUF_SIZE)
+    let head = ro.rxHead
+    var hdr: [24]byte = [0; 24]
+    for i in 0..24 {
+        hdr[i] = ring[int(head +% u32(i)) & SOCK_BUF_MASK]
+    }
+    let dlen = int(u32(hdr[0]) | (u32(hdr[1]) << 8) | (u32(hdr[2]) << 16) | (u32(hdr[3]) << 24))
+    let port = u16(hdr[4]) | (u16(hdr[5]) << 8)
+    let pktV6 = hdr[6] != 0
+    if dlen < 0 || u32(24 + dlen) > used {
+        net.sockPtr(sockIdx)[0].rxHead = ro.rxTail
+        return -11
+    }
+    srcPortOut = port
+    if pktV6 {
+        let ip6 = ipv6FromBytes(&hdr, 8)
+        srcIp6Out = ip6
+        srcIp4Out = if ip6.isV4Mapped() { ip6.toV4() } else { u32(0) }
+    } else {
+        let ip4 = u32(hdr[8]) | (u32(hdr[9]) << 8) | (u32(hdr[10]) << 16) | (u32(hdr[11]) << 24)
+        srcIp4Out = ip4
+        srcIp6Out = ipv6FromV4(ip4)
+    }
+    let cap = len(dst)
+    let take = if cap < dlen { cap } else { dlen }
+    for i in 0..take {
+        dst[i] = ring[int(head +% u32(24 + i)) & SOCK_BUF_MASK]
+    }
+    let isPeek  = (flags & u32(0x02)) != 0
+    let isTrunc = (flags & u32(0x20)) != 0
+    if !isPeek {
+        net.sockPtr(sockIdx)[0].rxHead = head +% u32(24 + dlen)
+    }
+    return if isTrunc { i32(dlen) } else { i32(take) }
+}
+
+pub fn (net: mut &CoreNet) udpRecvFromFlags(
+    pm: arch.PhysMapper,
+    sockIdx: int,
+    dst: mut &[byte],
+    srcIpOut: mut &u32,
+    srcPortOut: mut &u16,
+    flags: u32
+): i32 {
+    var dummy6 = ipv6Zero()
+    return net.udpPopDatagram(pm, sockIdx, dst, mut &srcIpOut, mut &dummy6, mut &srcPortOut, flags)
+}
+
+pub fn (net: mut &CoreNet) udpRecvFrom6Flags(
+    pm: arch.PhysMapper,
+    sockIdx: int,
+    dst: mut &[byte],
+    srcIp6Out: mut &Ipv6Addr,
+    srcPortOut: mut &u16,
+    flags: u32
+): i32 {
+    var dummy4: u32 = 0
+    return net.udpPopDatagram(pm, sockIdx, dst, mut &dummy4, mut &srcIp6Out, mut &srcPortOut, flags)
 }
 
 pub fn (net: mut &CoreNet) tcpQueueData(
@@ -4462,6 +4625,10 @@ pub fn (net: mut &CoreNet) tcpRead(
     if avail == 0 {
         let st = ro0.state
         if st == SOCK_CLOSED && net.isSockStale(pm, sockIdx) { return -104 }
+        if ro0.sockKind == SOCK_KIND_UNIX && ro0.txRetries == byte(104) {
+            net.sockPtr(sockIdx)[0].txRetries = byte(0)
+            return -104
+        }
         if st == SOCK_UNBOUND || st == SOCK_BOUND || st == SOCK_LISTEN {
             return -107 // -ENOTCONN
         }
@@ -4500,6 +4667,9 @@ pub fn (net: &CoreNet) tcpPeek(
     if avail == 0 {
         let st = ro0.state
         if st == SOCK_CLOSED && net.isSockStale(pm, sockIdx) { return -104 }
+        if ro0.sockKind == SOCK_KIND_UNIX && ro0.txRetries == byte(104) {
+            return -104
+        }
         if st == SOCK_UNBOUND || st == SOCK_BOUND || st == SOCK_LISTEN { return -107 }
         if ro0.peerFin || st == SOCK_CLOSE_WAIT || st == SOCK_CLOSED || st == SOCK_FREE { return 0 }
         return -11
@@ -5479,24 +5649,9 @@ fn (net: mut &CoreNet) udpSendToLoopback(
     let plen = len(data)
     let dstIdx = net.matchUdpV4(dstIp, dstPort, targetNs)
     if dstIdx < 0 { return i32(plen) }
-    let copyLen = if plen > SOCK_BUF_SIZE { SOCK_BUF_SIZE } else { plen }
-    let rxP     = net.ensureRxBuf(pool, pm, dstIdx)
-    if rxP == 0 { return -12 }
-    let ring    = pm.sliceMut[byte](rxP, SOCK_BUF_SIZE)
-    for i in 0..copyLen { ring[i] = data[i] }
-    if true {
-        let sMut = net.sockPtr(dstIdx)
-        sMut[0].rxHead     = 0
-        sMut[0].rxTail     = u32(copyLen)
-        sMut[0].udpSrcIp   = dstIp
-        sMut[0].udpSrcPort = srcPort
-        sMut[0].udpMsgLen  = u16(copyLen)
-    }
-    if net.hasSockExt(dstIdx) {
-        net.sockExtPtr(dstIdx)[0].udpSrcIp6 = ipv6FromV4(dstIp)
-    }
-    net.recordEpollNotify(dstIdx)
-    return i32(copyLen)
+    let copyLen = if plen > 65000 { 65000 } else { plen }
+    let rc = net.udpPushDatagram(pool, pm, dstIdx, &data[0..copyLen], false, dstIp, ipv6Zero(), srcPort)
+    return if rc < 0 { i32(plen) } else { rc }
 }
 
 fn (net: mut &CoreNet) udpSendPacketExt(
@@ -5645,30 +5800,7 @@ pub fn (net: mut &CoreNet) udpRecvFrom(
     srcIpOut: mut &u32,
     srcPortOut: mut &u16
 ): i32 {
-    if sockIdx < 0 || sockIdx >= net.sockLoopEnd() {
-        return -9 // -EBADF
-    }
-    let s0 = net.sockPtrRo(sockIdx)[0]
-    if s0.sockKind != SOCK_KIND_UDP {
-        return -95 // -EOPNOTSUPP
-    }
-    if s0.rxTail == s0.rxHead {
-        return -11 // -EAGAIN
-    }
-    let avail = int(s0.udpMsgLen)
-    let req   = len(dst)
-    let take  = if req < avail { req } else { avail }
-    let ring  = pm.sliceMut[byte](s0.rxBufPhys, SOCK_BUF_SIZE)
-    for i in 0..take {
-        dst[i] = ring[i]
-    }
-    srcIpOut   = s0.udpSrcIp
-    srcPortOut = s0.udpSrcPort
-    let sMut = net.sockPtr(sockIdx)
-    sMut[0].udpMsgLen = u16(0)
-    sMut[0].rxHead    = u32(0)
-    sMut[0].rxTail    = u32(0)
-    return i32(take)
+    return net.udpRecvFromFlags(pm, sockIdx, dst, mut &srcIpOut, mut &srcPortOut, 0)
 }
 
 fn (net: mut &CoreNet) udpSendToLoopback6(
@@ -5677,24 +5809,9 @@ fn (net: mut &CoreNet) udpSendToLoopback6(
     let plen = len(data)
     let dstIdx = net.matchUdpV6(dstIp6, dstPort, targetNs)
     if dstIdx < 0 { return i32(plen) }
-    let copyLen = if plen > SOCK_BUF_SIZE { SOCK_BUF_SIZE } else { plen }
-    let rxP     = net.ensureRxBuf(pool, pm, dstIdx)
-    if rxP == 0 { return -12 }
-    let ring    = pm.sliceMut[byte](rxP, SOCK_BUF_SIZE)
-    for i in 0..copyLen { ring[i] = data[i] }
-    if true {
-        let sMut = net.sockPtr(dstIdx)
-        sMut[0].rxHead     = 0
-        sMut[0].rxTail     = u32(copyLen)
-        sMut[0].udpSrcIp   = u32(0)
-        sMut[0].udpSrcPort = srcPort
-        sMut[0].udpMsgLen  = u16(copyLen)
-    }
-    if net.hasSockExt(dstIdx) {
-        net.sockExtPtr(dstIdx)[0].udpSrcIp6 = dstIp6
-    }
-    net.recordEpollNotify(dstIdx)
-    return i32(copyLen)
+    let copyLen = if plen > 65000 { 65000 } else { plen }
+    let rc = net.udpPushDatagram(pool, pm, dstIdx, &data[0..copyLen], true, u32(0), dstIp6, srcPort)
+    return if rc < 0 { i32(plen) } else { rc }
 }
 
 fn (net: mut &CoreNet) udpSendPacketExt6(
@@ -5833,44 +5950,7 @@ pub fn (net: mut &CoreNet) udpRecvFrom6(
     srcIp6Out: mut &Ipv6Addr,
     srcPortOut: mut &u16
 ): i32 {
-    if sockIdx < 0 || sockIdx >= net.sockLoopEnd() {
-        return -9 // -EBADF
-    }
-    let s0 = net.sockPtrRo(sockIdx)[0]
-    if s0.sockKind != SOCK_KIND_UDP {
-        return -95 // -EOPNOTSUPP
-    }
-    if s0.rxTail == s0.rxHead {
-        return -11 // -EAGAIN
-    }
-    let avail = int(s0.udpMsgLen)
-    let req   = len(dst)
-    let take  = if req < avail { req } else { avail }
-    let ring  = pm.sliceMut[byte](s0.rxBufPhys, SOCK_BUF_SIZE)
-    for i in 0..take {
-        dst[i] = ring[i]
-    }
-    if net.hasSockExt(sockIdx) {
-        let uIp6 = net.sockExtPtrRo(sockIdx)[0].udpSrcIp6
-        if !uIp6.isUnspecified() {
-            srcIp6Out = uIp6
-        } else if s0.udpSrcIp != 0 {
-            srcIp6Out = ipv6FromV4(s0.udpSrcIp)
-        } else {
-            srcIp6Out = ipv6Zero()
-        }
-        net.sockExtPtr(sockIdx)[0].udpSrcIp6 = ipv6Zero()
-    } else if s0.udpSrcIp != 0 {
-        srcIp6Out = ipv6FromV4(s0.udpSrcIp)
-    } else {
-        srcIp6Out = ipv6Zero()
-    }
-    srcPortOut = s0.udpSrcPort
-    let sMut = net.sockPtr(sockIdx)
-    sMut[0].udpMsgLen = u16(0)
-    sMut[0].rxHead    = u32(0)
-    sMut[0].rxTail    = u32(0)
-    return i32(take)
+    return net.udpRecvFrom6Flags(pm, sockIdx, dst, mut &srcIp6Out, mut &srcPortOut, 0)
 }
 
 fn (net: mut &CoreNet) handleArp(pm: arch.PhysMapper, frame: &[byte]) {
@@ -7687,25 +7767,8 @@ fn (net: mut &CoreNet) handleUdp(pool: mut &pmm.FramePool, pm: arch.PhysMapper, 
     }
     if !net.udpSolicited(pm, dstIdx, ipv6FromV4(srcIp), srcPort) { return }
     if net.extPhys != 0 && !net.udpFromAllowed(pm, dstIdx, extzone.classOf4(pm, net.extPhys, srcIp), srcPort) { return }
-    let copyLen = if payloadLen > SOCK_BUF_SIZE { SOCK_BUF_SIZE } else { payloadLen }
-    let rxP     = net.ensureRxBuf(pool, pm, dstIdx)
-    if rxP == 0 { return }
-    let ring    = pm.sliceMut[byte](rxP, SOCK_BUF_SIZE)
-    for i in 0..copyLen {
-        ring[i] = frame[payloadOff + i]
-    }
-    if true {
-        let s = net.sockPtr(dstIdx)
-        s[0].rxHead     = u32(0)
-        s[0].rxTail     = u32(copyLen)
-        s[0].udpSrcIp   = srcIp
-        s[0].udpSrcPort = srcPort
-        s[0].udpMsgLen  = u16(copyLen)
-    }
-    if net.hasSockExt(dstIdx) {
-        net.sockExtPtr(dstIdx)[0].udpSrcIp6 = ipv6FromV4(srcIp)
-    }
-    net.recordEpollNotify(dstIdx)
+    let copyLen = if payloadLen > 65000 { 65000 } else { payloadLen }
+    let _ = net.udpPushDatagram(pool, pm, dstIdx, &frame[payloadOff..(payloadOff + copyLen)], false, srcIp, ipv6Zero(), srcPort)
 }
 
 fn (net: &CoreNet) isDhcpUnicastReply(frame: &[byte], ihl: int, totalLen: int): bool {
@@ -8160,25 +8223,8 @@ fn (net: mut &CoreNet) handleUdp6(
     if dstIdx < 0 { return }
     if !net.udpSolicited(pm, dstIdx, srcIp6, srcPort) { return }
     if net.extPhys != 0 && !net.udpFromAllowed(pm, dstIdx, extzone.classOf6(pm, net.extPhys, ipv6Top(srcIp6)), srcPort) { return }
-    let copyLen = if payloadLen > SOCK_BUF_SIZE { SOCK_BUF_SIZE } else { payloadLen }
-    let rxP     = net.ensureRxBuf(pool, pm, dstIdx)
-    if rxP == 0 { return }
-    let ring    = pm.sliceMut[byte](rxP, SOCK_BUF_SIZE)
-    for i in 0..copyLen {
-        ring[i] = frame[payloadOff + i]
-    }
-    if true {
-        let s = net.sockPtr(dstIdx)
-        s[0].rxHead     = u32(0)
-        s[0].rxTail     = u32(copyLen)
-        s[0].udpSrcIp   = u32(0)
-        s[0].udpSrcPort = srcPort
-        s[0].udpMsgLen  = u16(copyLen)
-    }
-    if net.hasSockExt(dstIdx) {
-        net.sockExtPtr(dstIdx)[0].udpSrcIp6 = srcIp6
-    }
-    net.recordEpollNotify(dstIdx)
+    let copyLen = if payloadLen > 65000 { 65000 } else { payloadLen }
+    let _ = net.udpPushDatagram(pool, pm, dstIdx, &frame[payloadOff..(payloadOff + copyLen)], true, u32(0), srcIp6, srcPort)
 }
 
 fn (net: mut &CoreNet) handleIpv6(pool: mut &pmm.FramePool, pm: arch.PhysMapper, frame: &[byte]) {

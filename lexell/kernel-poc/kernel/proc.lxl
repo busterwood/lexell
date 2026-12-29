@@ -2513,7 +2513,7 @@ fn proxyNonSockRead(
         return 8
     }
     if fe.kind == tcb.FD_INOTIFY {
-        return if count < 16 { ~u64(21) } else { ~u64(10) }
+        return fdops.inotifyReadToUser(core, pm, lSlot, fd, userVa, count, true, false)
     }
     if fe.kind == tcb.FD_TIMERFD {
         match timerfd.readFd(core, pm, lSlot, fe, userVa, count) {
@@ -2527,6 +2527,65 @@ fn proxyNonSockRead(
     if fe.kind == tcb.FD_PIPE_READ {
         let pIdx = int(fe.targetIdx) & pipe.PIPE_MASK
         if !core.pipes[pIdx].allocated { return ~u64(8) }
+        if fdops.isPipePacketMode(core, pIdx) {
+            let pktLen = fdops.pipePktPeekLen(core, pm, pIdx)
+            if pktLen == 0 {
+                if core.pipes[pIdx].writeEndClosed || core.pipes[pIdx].writers == 0 { return 0 }
+                return ~u64(10)
+            }
+            let want = if count < u64(pktLen) { u32(count) } else { pktLen }
+            if want > 0 {
+                let pageVa = userVa & pmm.PAGE_MASK
+                if core.pool.refBase == 0 || core.pool.ownsFrame(cr3) {
+                    let _dp = vm.resolveDemandPage(mut &core.pool, pm, cr3, pageVa, true, false)
+                    if vm.resolveCowPage(mut &core.pool, pm, cr3, pageVa) {
+                        mm.flushLocalVa(core, cr3, pageVa)
+                        mm.performTlbShootdownForTaskVa(core, core.fdOwner(lSlot), cr3, pageVa)
+                    }
+                }
+                match vm.lookupUserWritablePage(pm, cr3, pageVa) {
+                    Some(_) {}
+                    None    { return ~u64(13) }
+                }
+            }
+            let pLen = fdops.pipePktPopLen(core, pm, pIdx)
+            var copied: u32 = 0
+            while copied < want {
+                let va = userVa +% u64(copied)
+                let pageOff = va & 0xfff
+                let maxPage = u64(4096) - pageOff
+                let rem = want - copied
+                let clampLen = if u64(rem) < maxPage { rem } else { u32(maxPage) }
+                let pageVa = va & pmm.PAGE_MASK
+                if core.pool.refBase == 0 || core.pool.ownsFrame(cr3) {
+                    let _dp = vm.resolveDemandPage(mut &core.pool, pm, cr3, pageVa, true, false)
+                    if vm.resolveCowPage(mut &core.pool, pm, cr3, pageVa) {
+                        mm.flushLocalVa(core, cr3, pageVa)
+                        mm.performTlbShootdownForTaskVa(core, core.fdOwner(lSlot), cr3, pageVa)
+                    }
+                }
+                var physPage: u64 = 0
+                match vm.lookupUserWritablePage(pm, cr3, pageVa) {
+                    Some(p) { physPage = p }
+                    None    { break }
+                }
+                let got = core.pipes[pIdx].readBufferedToPhys(pm, physPage + pageOff, clampLen)
+                if got == 0 { break }
+                copied += got
+            }
+            var remSkip = pLen - copied
+            let bouncePhys = core.pathScratchPhys + u64(tcb.SCRATCH_IO_BOUNCE) * 4096
+            while remSkip > 0 {
+                let step = if remSkip > 4096 { u32(4096) } else { remSkip }
+                let s = core.pipes[pIdx].readBufferedToPhys(pm, bouncePhys, step)
+                if s == 0 { break }
+                remSkip -= s
+            }
+            fdops.retryBlockedPipeWriters(core, pm, pIdx)
+            core.wakeReplayWaiters(tcb.WAIT_CAT_PIPE, tcb.REPLAY_PIPE_WRITE, u32(pIdx), 64)
+            fdops.notifyPipeEpollRead(core, pm, pIdx)
+            return u64(copied)
+        }
         if core.pipes[pIdx].bufferedBytes() == 0 {
             if core.pipes[pIdx].writeEndClosed || core.pipes[pIdx].writers == 0 { return 0 }
             return ~u64(10)
@@ -2560,7 +2619,7 @@ fn proxyNonSockRead(
                 pipe.PipeReadResult.ParkCaller { break }
             }
         }
-        if totalRead > 0 { fdops.notifyPipeEpoll(core, pm, pIdx) }
+        if totalRead > 0 { fdops.notifyPipeEpollRead(core, pm, pIdx) }
         return totalRead
     }
     return ~u64(37)
@@ -2625,6 +2684,7 @@ fn proxyNonSockWrite(
         var newOff: u32 = startOff
         let res = fdops.vfsWriteFromUser(core, pm, cr3, nodeIdx, startOff, userVa, count, mut &newOff)
         if !isDirect { fdops.setFdOffset(core, pm, lSlot, int(fd), newOff) }
+        if res > 0 && res < 0xffff_ffff_ffff_f000 { fdops.inotifyNotifyVfsNode(core, pm, nodeIdx, u32(2), false, u32(0)) }
         return res
     }
     if fe.kind == tcb.FD_MEMFD {
@@ -2670,7 +2730,7 @@ fn proxyNonSockWrite(
         return 8
     }
     if fe.kind == tcb.FD_INOTIFY {
-        return if count < 16 { ~u64(21) } else { ~u64(10) }
+        return fdops.inotifyReadToUser(core, pm, lSlot, fd, userVa, count, true, false)
     }
     if fe.kind == tcb.FD_TIMERFD {
         match timerfd.readFd(core, pm, lSlot, fe, userVa, count) {
@@ -2685,6 +2745,44 @@ fn proxyNonSockWrite(
         let pIdx = int(fe.targetIdx) & pipe.PIPE_MASK
         if !core.pipes[pIdx].allocated || core.pipes[pIdx].readEndClosed || core.pipes[pIdx].readers == 0 {
             return ~u64(31) // -EPIPE
+        }
+        if fdops.isPipePacketMode(core, pIdx) {
+            var totalWritten: u64 = 0
+            while totalWritten < count {
+                let remAll = count - totalWritten
+                let pktWant: u32 = if remAll > u64(pipe.PIPE_BUF_SIZE) { u32(pipe.PIPE_BUF_SIZE) } else { u32(remAll) }
+                if core.pipes[pIdx].freeSpace() < pktWant { break }
+                var pktCopied: u32 = 0
+                var faulted = false
+                while pktCopied < pktWant {
+                    let va = userVa +% totalWritten +% u64(pktCopied)
+                    let pageOff = va & 0xfff
+                    let maxPage = u64(4096) - pageOff
+                    let rem = pktWant - pktCopied
+                    let clampLen = if u64(rem) < maxPage { rem } else { u32(maxPage) }
+                    let _dp = vm.resolveDemandPage(mut &core.pool, pm, cr3, va & pmm.PAGE_MASK, false, false)
+                    var physPage: u64 = 0
+                    match vm.lookupUserPage(pm, cr3, va & pmm.PAGE_MASK) {
+                        Some(p) { physPage = p }
+                        None { faulted = true; break }
+                    }
+                    core.pipes[pIdx].writeRingBytes(pm, physPage + pageOff, clampLen)
+                    pktCopied += clampLen
+                }
+                if pktCopied > 0 {
+                    let _ok = fdops.pipePktPushLen(core, pm, pIdx, pktCopied)
+                    totalWritten += u64(pktCopied)
+                }
+                if faulted {
+                    if totalWritten == 0 { return ~u64(13) }
+                    break
+                }
+            }
+            if totalWritten > 0 {
+                let _ = fdops.retryBlockedPipeReaders(core, pm, pIdx)
+                fdops.notifyPipeEpollWrite(core, pm, pIdx)
+            }
+            return if totalWritten == 0 { ~u64(10) } else { totalWritten }
         }
         var totalWritten: u64 = 0
         while totalWritten < count {
@@ -2725,7 +2823,7 @@ fn proxyNonSockWrite(
             totalWritten += u64(consumed)
             if consumed < clampLen { break }
         }
-        if totalWritten > 0 { fdops.notifyPipeEpoll(core, pm, pIdx) }
+        if totalWritten > 0 { fdops.notifyPipeEpollWrite(core, pm, pIdx) }
         return if totalWritten == 0 { ~u64(10) } else { totalWritten }
     }
     return ~u64(37)
@@ -4092,7 +4190,16 @@ pub fn tryServeLexFsMetaCache(
                         kind: if isDir { tcb.FD_LEXFS_DIR } else { tcb.FD_LEXFS_FILE },
                         flags: fdFl, targetIdx: u16(eIno), offset: 0
                     })
-                    if newFd >= 0 && !isDir { cold.lexfsOpenInoAdd(core, pm, core.lexfs.lexfsId & 7, eIno) }
+                    if newFd >= 0 && !isDir {
+                        cold.lexfsOpenInoAdd(core, pm, core.lexfs.lexfsId & 7, eIno)
+                        if fdops.inotifyWatchCount(core, pm) > 0 {
+                            let relBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(1) * 4096, 4096)
+                            let rLen = lexfs.readReqPath(pm, req, false, relBuf)
+                            let tmpFull = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(0) * 4096, 4096)
+                            let fLen = fdops.formatMountCwd(core, pm, core.lexfs.lexfsId, &relBuf[0..rLen], tmpFull)
+                            if fLen > 0 { fdops.inotifyRememberLexIno(core, pm, core.lexfs.lexfsId & 7, eIno, &tmpFull[0..fLen]) }
+                        }
+                    }
                     outRet = if newFd < 0 { 0 -% u64(-newFd) } else { u64(newFd) }
                     return true
                 }
@@ -4742,7 +4849,7 @@ fn handleFdProxyReq(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: ar
                     core.net.setNoDelay(pm, sIdx, val != 0)
                 } else if lvl == 1 && opt == 15 {
                     if skOpt != net.SOCK_KIND_UNIX && skOpt != net.SOCK_KIND_NETLINK && skOpt != net.SOCK_KIND_RAW {
-                        core.net.sockPtr(sIdx)[0].reusePort = if val != 0 { byte(1) } else { byte(0) }
+                        if val != 0 { core.net.sockPtr(sIdx)[0].reusePort |= byte(1) } else { core.net.sockPtr(sIdx)[0].reusePort &= ~byte(1) }
                     }
                 }
             }
@@ -7685,17 +7792,28 @@ fn handleLoopbackFinMsg(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm
             return
         }
         if ro.state != net.SOCK_FREE && ro.state != net.SOCK_MIG_RESERVED && (tGen == 0 || ro.ackTick == tGen) {
+            let isShutRdPeer = msg.payload[1] == 3
+            let isReset = msg.payload[1] == 4
             let sp = core.net.sockPtr(dSock)
-            sp[0].peerFin  = true
-            sp[0].sockFlags &= ~net.SOCK_F_MIGRATING
-            if !shutWrOnly {
-                sp[0].peerSock = net.SOCK_NONE
-                sp[0].peerCore = byte(0xff)
-                if sp[0].sockKind == net.SOCK_KIND_TCP { sp[0].zcPhys = u64(0) }
+            if isShutRdPeer {
+                sp[0].sockFlags |= net.SOCK_F_SHUT_WR
+            } else {
+                sp[0].peerFin  = true
+                sp[0].sockFlags &= ~net.SOCK_F_MIGRATING
+                if isReset {
+                    sp[0].txRetries = byte(104)
+                    sp[0].sockFlags |= net.SOCK_F_SHUT_WR
+                }
+                if !shutWrOnly {
+                    sp[0].peerSock = net.SOCK_NONE
+                    sp[0].peerCore = byte(0xff)
+                    if sp[0].sockKind == net.SOCK_KIND_TCP { sp[0].zcPhys = u64(0) }
+                    if sp[0].sockKind == net.SOCK_KIND_UNIX { sp[0].sockFlags |= net.SOCK_F_SHUT_WR }
+                }
+                if sp[0].state == net.SOCK_ESTABLISHED { sp[0].state = net.SOCK_CLOSE_WAIT }
+                // The other end found the connection forbidden (netrecheck).
+                if msg.payload[1] == 2 { core.net.markForbidden(mut &core.pool, pm, dSock) }
             }
-            if sp[0].state == net.SOCK_ESTABLISHED { sp[0].state = net.SOCK_CLOSE_WAIT }
-            // The other end found the connection forbidden (netrecheck).
-            if msg.payload[1] == 2 { core.net.markForbidden(mut &core.pool, pm, dSock) }
             fdops.notifySocketEpoll(core, pm, dSock)
             core.wakeReplayWaiters(tcb.WAIT_CAT_NET, tcb.REPLAY_NET_RECV, u32(dSock), 0)
             core.wakeReplayWaiters(tcb.WAIT_CAT_NET, tcb.REPLAY_NET_SEND, u32(dSock), 0)
@@ -8439,11 +8557,12 @@ fn handleRemoteSignalReq(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, p
     let tid        = ring.getU32LE(&msg.payload, 12)
     let callerUid  = if msg.payloadLen >= 24 { ring.getU32LE(&msg.payload, 16) } else { u32(0) }
     let callerEuid = if msg.payloadLen >= 24 { ring.getU32LE(&msg.payload, 20) } else { u32(0) }
+    let callerPid  = if msg.payloadLen >= 28 { ring.getU32LE(&msg.payload, 24) } else { u32(0) }
     let pidOrTgid64: u64 = if (pidOrTgid & 0x8000_0000) != 0 { (~u64(0xffff_ffff)) | u64(pidOrTgid) } else { u64(pidOrTgid) }
     let res: u64 = if kind == 0 {
-        signals.sysKillWithCreds(core, pm, -1, callerUid, callerEuid, pidOrTgid64, u64(sig))
+        signals.sysKillWithSender(core, pm, -1, callerPid, callerUid, callerEuid, pidOrTgid64, u64(sig))
     } else {
-        signals.sysTkillWithCreds(core, pm, -1, callerUid, callerEuid, u64(tid), u64(sig), kind == 2, u64(pidOrTgid))
+        signals.sysTkillWithSender(core, pm, -1, callerPid, callerUid, callerEuid, u64(tid), u64(sig), kind == 2, u64(pidOrTgid))
     }
     sendRpcAck(core, txPeer, msg.senderCore, ring.RPC_SIGNAL, seq, callerSlot, byte(0), res, false)
 }
@@ -8885,9 +9004,13 @@ fn handleInboundMsg(
         }
         ring.OP_LEXFS_INODE_REF {
             let lid = msg.payload[0]
-            let delta: i32 = if msg.payload[1] == byte(1) { 1 } else { -1 }
             let ino = ring.getU32LE(&msg.payload, 4)
-            fdops.handleLexFsInodeRefMsg(core, pm, lid, delta, ino)
+            if msg.payload[1] == byte(3) {
+                fdops.enqueueLexFsOfdFlockUnlock(core, pm, lid, ino, ring.getU32LE(&msg.payload, 8))
+            } else {
+                let delta: i32 = if msg.payload[1] == byte(1) { 1 } else { -1 }
+                fdops.handleLexFsInodeRefMsg(core, pm, lid, delta, ino)
+            }
         }
         ring.OP_LEXFS_CANCEL {
             let sCore = msg.payload[0]
@@ -8903,11 +9026,13 @@ fn handleInboundMsg(
                     if cs[0].lockWaiterTokens[lw] != 0 && cs[0].lockWaiters[lw].proxyCorePlus1 == sCore + 1 {
                         let pMeta = cs[0].lockWaiterProxies[lw]
                         if u32((pMeta >> 32) & 0xffff_ffff) == seq && u16((pMeta >> 16) & 0xffff) == cSlot {
+                            let cancelTok = cs[0].lockWaiterTokens[lw]
                             ackRemoteLexFs(core, sCore + 1, pMeta, ~u64(3), 0)
                             lexfs.freeReqPaths(mut &core.pool, pm, mut &cs[0].lockWaiters[lw])
                             cs[0].lockWaiters[lw].used = false
                             cs[0].lockWaiterProxies[lw] = 0
                             cs[0].lockWaiterTokens[lw] = 0
+                            diskq.pushCancelWait(core, pm, lxSlot, cancelTok)
                         }
                     }
                 }
@@ -10692,6 +10817,7 @@ fn forkChildProcess(
         core.inCommitSection                 = 0
         return ~u64(11)
     }
+    fdops.onForkOfds(core, pm, childIdx, idx)
     if core.tcbPtrRo(childIdx)[0].fdTableL0Phys != 0 {
         let tL0 = core.tcbPtrRo(childIdx)[0].fdTableL0Phys
         let mL0 = core.tcbPtrRo(childIdx)[0].fdMetaL0Phys
@@ -11945,6 +12071,7 @@ fn reclaimCoreSlabsIfIdle(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
     pidfd.cleanupAll(core, pm)
     signals.cleanupSigInfoAll(core, pm)
     cold.cleanupTaskAuxAll(core, pm)
+    core.reclaimOfdSlabs(pm)
 }
 
 fn freeDynFpuIfNeeded(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int) {
@@ -12208,6 +12335,7 @@ fn shutdownTelemetryAndExit(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
     memfd.cleanupAll(core, pm)
     seccomp.cleanupAll(core, pm)
     cold.cleanupTaskAuxAll(core, pm)
+    core.reclaimOfdSlabs(pm)
     if core.procNamesPhys != 0 { core.pool.freeOrder(pm, core.procNamesPhys, 1); core.procNamesPhys = 0 }
     if core.unixPathsPhys != 0 { core.pool.freeOrder(pm, core.unixPathsPhys, 3); core.unixPathsPhys = 0 }
     if core.coldVa != 0 {

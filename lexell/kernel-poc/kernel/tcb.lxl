@@ -321,6 +321,23 @@ pub const FD_FLAG_APPEND: byte       = 0x08
 pub const FD_FLAG_NONBLOCK: byte     = 0x10
 pub const FD_FLAG_HW_AUTH: byte      = 0x20
 
+pub const OFD_CHUNK_SLOTS: int   = 128
+pub const OFD_CHUNK_MASK: int    = 127
+pub const OFD_STATUS_MASK: byte  = 0x1b
+
+pub type OpenFileDesc = value record {
+    pub used: bool
+    pub flags: byte
+    pub flockType: byte
+    pub lexfsFlockLid: byte
+    pub refCount: u32
+    pub flockNodeIdx: i32
+    pub nextFree: i32
+    pub offset: u64
+    pub lexfsFlockIno: u32
+    pub pad0: u32
+}
+
 pub const SANDBOX_NO_HW: byte        = 1
 pub const SANDBOX_NO_SYS_ADMIN: byte = 2
 pub const SANDBOX_NO_PTRACE: byte    = 4
@@ -499,6 +516,8 @@ pub const REPLAY_SERIAL_READ: byte = 7
 pub const REPLAY_PIPE_READ: byte   = 8
 pub const REPLAY_CHILD: byte       = 9
 pub const REPLAY_INOTIFY: byte     = 10
+pub const REPLAY_FLOCK: byte       = 11
+pub const REPLAY_PIPE_WRITE: byte  = 12
 
 pub type SyscallCont = value closed {
     None
@@ -609,7 +628,8 @@ pub type EpollInst = value record {
     pub nextFreeEpoll: i32
     pub ownerTgid: u32
     pub watchesPhys: u64
-    pub pad2: [24]byte
+    pub waitHead: ring.WaitHead
+    pub pad2: [16]byte
 }
 
 pub type EventFdSlot = value record {
@@ -1241,6 +1261,10 @@ pub type CoreLocal = extern value record {
     pub paceSliceEnd: u64       // ... and what it was armed for before, the thread's quantum
     pub swapHold: u32           // a kernel swap asks this core to stop: its number, or 0
     pub swapRefused: u32        // why the last swap was refused (hotswap.REFUSED_*), or 0
+    pub ofdDirPhys: u64         // [512]u64 -> [128]OpenFileDesc (1-based ofdId)
+    pub taskOfdDirPhys: u64     // [512]u64 (owner >> 3) -> [512]u64 ((owner & 7)*64 + (fd >> 10)) -> [1024]u32
+    pub ofdFreeHead: i32        // 1-based free list head for OpenFileDesc
+    pub ofdNextBump: u32        // next fresh 1-based ofdId
 }
 
 pub fn remoteCoreRoAt(dynArenaBase: u64, targetCore: int): &[CoreLocal] {
@@ -3061,13 +3085,15 @@ pub fn (c: &CoreLocal) getFd(pm: arch.PhysMapper, idx: int, fd: int): FdEntry {
                 var fe = getTgidFdMeta(pm, m0, fd)
                 fe.kind = byte((tw >> 40) & 0xff)
                 fe.targetIdx = u16(tw & 0xffff)
-                return fe
+                return c.applyOfdOverlay(pm, lSlot, fd, fe)
             }
         }
         return FdEntry{kind: byte((tw >> 40) & 0xff), flags: byte((tw >> 48) & 0xff), targetIdx: u16(tw & 0xffff), offset: 0}
     }
     if fd < INLINE_FDS {
-        return c.tcbPtrRo(owner)[0].fds[fd]
+        let fe = c.tcbPtrRo(owner)[0].fds[fd]
+        if fe.kind == FD_NONE { return fe }
+        return c.applyOfdOverlay(pm, owner, fd, fe)
     }
     return emptyFd()
 }
@@ -3277,7 +3303,8 @@ pub fn (c: mut &CoreLocal) allocEpollSlot(pm: arch.PhysMapper): int {
                     sl[j] = EpollInst{
                         used: true, refCount: 1, hasMultiWatch: 0, pad0: 0, watchCount: 0,
                         instHead: -1, instTail: -1, readyHead: -1, readyTail: -1,
-                        nextFreeEpoll: -1, ownerTgid: 0, watchesPhys: 0, pad2: [0; 24]
+                        nextFreeEpoll: -1, ownerTgid: 0, watchesPhys: 0,
+                        waitHead: ring.emptyWaitHead(), pad2: [0; 16]
                     }
                     return (ch << 6) + j
                 }
@@ -3296,7 +3323,8 @@ pub fn (c: mut &CoreLocal) allocEpollSlot(pm: arch.PhysMapper): int {
             sl[0] = EpollInst{
                 used: true, refCount: 1, hasMultiWatch: 0, pad0: 0, watchCount: 0,
                 instHead: -1, instTail: -1, readyHead: -1, readyTail: -1,
-                nextFreeEpoll: -1, ownerTgid: 0, watchesPhys: 0, pad2: [0; 24]
+                nextFreeEpoll: -1, ownerTgid: 0, watchesPhys: 0,
+                waitHead: ring.emptyWaitHead(), pad2: [0; 16]
             }
             return ch << 6
         }
@@ -3390,6 +3418,46 @@ pub fn (c: mut &CoreLocal) freeEpollWatch(pm: arch.PhysMapper, nodeIdx: i32) {
     }
 }
 
+fn (c: mut &CoreLocal) pushEpollReadyLeaf(pm: arch.PhysMapper, eIdx: int, nodeIdx: i32) {
+    if nodeIdx < 0 || !c.epollValid(eIdx) || c.epollWatchDirPhys == 0 { return }
+    let epSl = pm.sliceMut[EpollInst](c.epollChunksPhys[eIdx >> 6], EPOLL_CHUNK_SLOTS)
+    let epSub = eIdx & EPOLL_CHUNK_MASK
+    if !epSl[epSub].used { return }
+    let dir = pm.sliceMut[u64](c.epollWatchDirPhys, 512)
+    let wSl = pm.sliceMut[EpollWatchNode](dir[int(nodeIdx) >> 7], EPOLL_WATCH_CHUNK)
+    let wSub = int(nodeIdx) & EPOLL_WATCH_MASK
+    if !wSl[wSub].used || wSl[wSub].inReady != 0 || (wSl[wSub].lastEv & EPOLL_LASTEV_DISARMED) != 0 { return }
+    let oldTail = epSl[epSub].readyTail
+    wSl[wSub].inReady = 1
+    wSl[wSub].readyPrev = oldTail
+    wSl[wSub].readyNext = -1
+    if oldTail >= 0 {
+        let pSl = pm.sliceMut[EpollWatchNode](dir[int(oldTail) >> 7], EPOLL_WATCH_CHUNK)
+        pSl[int(oldTail) & EPOLL_WATCH_MASK].readyNext = nodeIdx
+    } else {
+        epSl[epSub].readyHead = nodeIdx
+    }
+    epSl[epSub].readyTail = nodeIdx
+}
+
+fn (c: mut &CoreLocal) notifyOuterEpollWatchLeaf(pm: arch.PhysMapper, epN: i32, epC: byte, wGen: u16) {
+    if epN < 0 { return }
+    if epC == c.coreId {
+        if c.epollWatchDirPhys == 0 { return }
+        let wn = c.epollWatchPtr(pm, epN)[0]
+        if wn.used && (wn.lastEv & EPOLL_LASTEV_DISARMED) == 0 && (u32(1) & (u32(wn.events) | u32(0x18))) != 0 {
+            c.pushEpollReadyLeaf(pm, int(wn.epollIdx), epN)
+        }
+    } else {
+        var p: [48]byte = [0; 48]
+        p[0] = byte(0)
+        ring.putU32LE(mut &p, 4, u32(epN))
+        ring.putU32LE(mut &p, 8, u32(1))
+        ring.putU16LE(mut &p, 12, wGen)
+        let _ = c.pushPeerMsg(epC, ring.msgWithPayloadMuxUrgent(ring.OP_EPOLL_NOTIFY, c.coreId, byte(14), p))
+    }
+}
+
 pub fn (c: mut &CoreLocal) pushEpollReady(pm: arch.PhysMapper, eIdx: int, nodeIdx: i32) {
     if nodeIdx < 0 || !c.epollValid(eIdx) || c.epollWatchDirPhys == 0 { return }
     let epSl = pm.sliceMut[EpollInst](c.epollChunksPhys[eIdx >> 6], EPOLL_CHUNK_SLOTS)
@@ -3410,6 +3478,21 @@ pub fn (c: mut &CoreLocal) pushEpollReady(pm: arch.PhysMapper, eIdx: int, nodeId
         epSl[epSub].readyHead = nodeIdx
     }
     epSl[epSub].readyTail = nodeIdx
+    let wh = epSl[epSub].waitHead
+    if wh.hasWatchers() {
+        if wh.nodeIdx >= 0 {
+            c.notifyOuterEpollWatchLeaf(pm, wh.nodeIdx, wh.core, wh.gen)
+        }
+        if (wh.flags & ring.WH_F_OVERFLOW) != 0 && c.watchExtraPhys != 0 {
+            let tbl = pm.sliceMut[WatchExtra](c.watchExtraPhys, WATCH_EXTRA_SLOTS)
+            for i in 0..WATCH_EXTRA_SLOTS {
+                let e = tbl[i]
+                if e.used != 0 && e.objKind == ring.WH_OBJ_EPOLL && e.objIdx == u16(eIdx) {
+                    c.notifyOuterEpollWatchLeaf(pm, e.epollNodeIdx, e.epollCore, e.epollGen)
+                }
+            }
+        }
+    }
 }
 
 pub fn (c: mut &CoreLocal) unlinkEpollReady(pm: arch.PhysMapper, eIdx: int, nodeIdx: i32) {
@@ -3917,4 +4000,196 @@ pub fn (c: mut &CoreLocal) cloneTcbCwd(pm: arch.PhysMapper, dstIdx: int, srcIdx:
             }
         }
     }
+}
+
+pub fn (c: &CoreLocal) getFdOfdId(pm: arch.PhysMapper, ownerSlot: int, fd: int): u32 {
+    if c.taskOfdDirPhys == 0 || ownerSlot < 0 || ownerSlot >= MAX_TCBS_LIMIT || fd < 0 || fd >= MAX_FDS {
+        return 0
+    }
+    let dir = pm.sliceMut[u64](c.taskOfdDirPhys, 512)
+    let taskPage = dir[ownerSlot >> 3]
+    if taskPage == 0 { return 0 }
+    let l0 = pm.sliceMut[u64](taskPage, 512)
+    let l1Phys = l0[(ownerSlot & 7) * 64 + (fd >> 10)]
+    if l1Phys == 0 { return 0 }
+    return pm.sliceMut[u32](l1Phys, 1024)[fd & 1023]
+}
+
+pub fn (c: mut &CoreLocal) setFdOfdId(pm: arch.PhysMapper, ownerSlot: int, fd: int, ofdId: u32): bool {
+    if ownerSlot < 0 || ownerSlot >= MAX_TCBS_LIMIT || fd < 0 || fd >= MAX_FDS { return false }
+    if ofdId == 0 && c.taskOfdDirPhys == 0 { return true }
+    if c.taskOfdDirPhys == 0 {
+        match c.pool.allocZeroed(pm) {
+            Some(p) { c.taskOfdDirPhys = p }
+            None    { return false }
+        }
+    }
+    let dir = pm.sliceMut[u64](c.taskOfdDirPhys, 512)
+    let dIdx = ownerSlot >> 3
+    if dir[dIdx] == 0 {
+        if ofdId == 0 { return true }
+        match c.pool.allocZeroed(pm) {
+            Some(p) { dir[dIdx] = p }
+            None    { return false }
+        }
+    }
+    let l0 = pm.sliceMut[u64](dir[dIdx], 512)
+    let l0Slot = (ownerSlot & 7) * 64 + (fd >> 10)
+    if l0[l0Slot] == 0 {
+        if ofdId == 0 { return true }
+        match c.pool.allocZeroed(pm) {
+            Some(p) { l0[l0Slot] = p }
+            None    { return false }
+        }
+    }
+    pm.sliceMut[u32](l0[l0Slot], 1024)[fd & 1023] = ofdId
+    return true
+}
+
+pub fn (c: &CoreLocal) getOfdRo(pm: arch.PhysMapper, ofdId: u32): OpenFileDesc {
+    if ofdId == 0 || c.ofdDirPhys == 0 {
+        return OpenFileDesc{used: false, flags: 0, flockType: 0, lexfsFlockLid: 0, refCount: 0, flockNodeIdx: -1, nextFree: 0, offset: 0, lexfsFlockIno: 0, pad0: 0}
+    }
+    let zeroIdx = int(ofdId - 1)
+    let ch = zeroIdx >> 7
+    if ch < 0 || ch >= 512 {
+        return OpenFileDesc{used: false, flags: 0, flockType: 0, lexfsFlockLid: 0, refCount: 0, flockNodeIdx: -1, nextFree: 0, offset: 0, lexfsFlockIno: 0, pad0: 0}
+    }
+    let chPhys = pm.sliceMut[u64](c.ofdDirPhys, 512)[ch]
+    if chPhys == 0 {
+        return OpenFileDesc{used: false, flags: 0, flockType: 0, lexfsFlockLid: 0, refCount: 0, flockNodeIdx: -1, nextFree: 0, offset: 0, lexfsFlockIno: 0, pad0: 0}
+    }
+    return pm.sliceMut[OpenFileDesc](chPhys, OFD_CHUNK_SLOTS)[zeroIdx & OFD_CHUNK_MASK]
+}
+
+pub fn (c: mut &CoreLocal) ofdPtr(pm: arch.PhysMapper, ofdId: u32): mut &[OpenFileDesc] {
+    let zeroIdx = int(ofdId - 1)
+    let chPhys = pm.sliceMut[u64](c.ofdDirPhys, 512)[zeroIdx >> 7]
+    let sl = pm.sliceMut[OpenFileDesc](chPhys, OFD_CHUNK_SLOTS)
+    return arch.virtSliceMut[OpenFileDesc](arch.addrOf[OpenFileDesc](&sl[zeroIdx & OFD_CHUNK_MASK]), 1)
+}
+
+pub fn (c: mut &CoreLocal) allocOfd(pm: arch.PhysMapper, flags: byte, off64: u64): u32 {
+    if c.ofdDirPhys == 0 {
+        match c.pool.allocZeroed(pm) {
+            Some(p) { c.ofdDirPhys = p }
+            None    { return 0 }
+        }
+        c.ofdNextBump = 1
+    }
+    if c.ofdNextBump == 0 { c.ofdNextBump = 1 }
+    var id: u32 = 0
+    if c.ofdFreeHead > 0 {
+        id = u32(c.ofdFreeHead)
+        let nxt = c.getOfdRo(pm, id).nextFree
+        c.ofdFreeHead = nxt
+    } else {
+        if c.ofdNextBump >= 65536 { return 0 }
+        id = c.ofdNextBump
+        let ch = int(id - 1) >> 7
+        let dir = pm.sliceMut[u64](c.ofdDirPhys, 512)
+        if dir[ch] == 0 {
+            match c.pool.allocZeroed(pm) {
+                Some(p) { dir[ch] = p }
+                None    { return 0 }
+            }
+        }
+        c.ofdNextBump += 1
+    }
+    let p = c.ofdPtr(pm, id)
+    p[0] = OpenFileDesc{
+        used: true, flags: flags & OFD_STATUS_MASK, flockType: 0, lexfsFlockLid: 0,
+        refCount: 1, flockNodeIdx: -1, nextFree: 0, offset: off64, lexfsFlockIno: 0, pad0: 0
+    }
+    return id
+}
+
+pub fn (c: mut &CoreLocal) freeOfdSlot(pm: arch.PhysMapper, ofdId: u32) {
+    if ofdId == 0 || c.ofdDirPhys == 0 { return }
+    let zeroIdx = int(ofdId - 1)
+    let ch = zeroIdx >> 7
+    if ch < 0 || ch >= 512 { return }
+    let chPhys = pm.sliceMut[u64](c.ofdDirPhys, 512)[ch]
+    if chPhys == 0 { return }
+    let sl = pm.sliceMut[OpenFileDesc](chPhys, OFD_CHUNK_SLOTS)
+    let sub = zeroIdx & OFD_CHUNK_MASK
+    if !sl[sub].used { return }
+    sl[sub].used = false
+    sl[sub].refCount = 0
+    sl[sub].flockType = 0
+    sl[sub].lexfsFlockLid = 0
+    sl[sub].flockNodeIdx = -1
+    sl[sub].nextFree = c.ofdFreeHead
+    c.ofdFreeHead = i32(ofdId)
+}
+
+pub fn (c: mut &CoreLocal) clearTaskOfdTable(pm: arch.PhysMapper, ownerSlot: int) {
+    if c.taskOfdDirPhys == 0 || ownerSlot < 0 || ownerSlot >= MAX_TCBS_LIMIT { return }
+    let dir = pm.sliceMut[u64](c.taskOfdDirPhys, 512)
+    let dIdx = ownerSlot >> 3
+    if dir[dIdx] == 0 { return }
+    let l0 = pm.sliceMut[u64](dir[dIdx], 512)
+    let base = (ownerSlot & 7) * 64
+    for s in 0..64 {
+        if l0[base + s] != 0 {
+            c.pool.freeFrame(pm, l0[base + s])
+            l0[base + s] = 0
+        }
+    }
+    var anyTaskUsed = false
+    for k in 0..512 {
+        if l0[k] != 0 { anyTaskUsed = true; break }
+    }
+    if !anyTaskUsed {
+        c.pool.freeFrame(pm, dir[dIdx])
+        dir[dIdx] = 0
+    }
+}
+
+pub fn (c: mut &CoreLocal) reclaimOfdSlabs(pm: arch.PhysMapper) {
+    if c.taskOfdDirPhys != 0 {
+        let dir = pm.sliceMut[u64](c.taskOfdDirPhys, 512)
+        for dIdx in 0..512 {
+            if dir[dIdx] != 0 {
+                let l0 = pm.sliceMut[u64](dir[dIdx], 512)
+                for k in 0..512 {
+                    if l0[k] != 0 {
+                        c.pool.freeFrame(pm, l0[k])
+                        l0[k] = 0
+                    }
+                }
+                c.pool.freeFrame(pm, dir[dIdx])
+                dir[dIdx] = 0
+            }
+        }
+        c.pool.freeFrame(pm, c.taskOfdDirPhys)
+        c.taskOfdDirPhys = u64(0)
+    }
+    if c.ofdDirPhys != 0 {
+        let dir = pm.sliceMut[u64](c.ofdDirPhys, 512)
+        for ch in 0..512 {
+            if dir[ch] != 0 {
+                c.pool.freeFrame(pm, dir[ch])
+                dir[ch] = 0
+            }
+        }
+        c.pool.freeFrame(pm, c.ofdDirPhys)
+        c.ofdDirPhys = u64(0)
+    }
+    c.ofdFreeHead = 0
+    c.ofdNextBump = 0
+}
+
+fn (c: &CoreLocal) applyOfdOverlay(pm: arch.PhysMapper, ownerSlot: int, fd: int, feIn: FdEntry): FdEntry {
+    if c.taskOfdDirPhys == 0 || feIn.kind == FD_NONE { return feIn }
+    let ofdId = c.getFdOfdId(pm, ownerSlot, fd)
+    if ofdId == 0 { return feIn }
+    let ofd = c.getOfdRo(pm, ofdId)
+    if !ofd.used { return feIn }
+    var fe = feIn
+    fe.flags = (fe.flags & ~OFD_STATUS_MASK) | (ofd.flags & OFD_STATUS_MASK)
+    if fe.kind != FD_SIGNALFD && fe.kind != FD_INOTIFY && fe.kind != FD_PIDFD && fe.kind != FD_EPOLL {
+        fe.offset = u32(ofd.offset & 0xffff_ffff)
+    }
+    return fe
 }

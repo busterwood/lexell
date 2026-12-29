@@ -495,8 +495,8 @@ CASES: tuple[KselftestCase, ...] = (
         compiler="gcc",
         cflags=("-lpthread",),
         timeout=180.0,
-        gate=False,
-        note="20/66 pass; poll() on epoll_fd returns 0 (epoll5..8/15..58), epoll_pwait2 10ms returns at 9ms (epoll63), 64-thread epoll_wait ENODATA (epoll65), EPOLLET pipe second write returns 0 (epoll66)",
+        gate=True,
+        note="66/66 pass: epoll1..66 including poll() on epoll_fd, epoll_pwait2, 64-thread epoll_wait race, and EPOLLET pipe re-arm",
     ),
     KselftestCase(
         name="eventfd_test",
@@ -519,8 +519,8 @@ CASES: tuple[KselftestCase, ...] = (
         sources=("libc-test/fcntl.c", "libc-test/print.c"),
         compiler="gcc",
         cflags=("-Ilibc-test",),
-        gate=False,
-        note="musl libc-test fcntl.c: VFS tmpfile() POSIX F_SETLK/F_GETLK fails across fork",
+        gate=True,
+        note="musl libc-test fcntl.c passes (F_DUPFD/F_SETFL/OFD sharing + VFS tmpfile() POSIX F_SETLK/F_GETLK across fork)",
     ),
     KselftestCase(
         name="libc_test_rlimit_nofile",
@@ -535,48 +535,48 @@ CASES: tuple[KselftestCase, ...] = (
         sources=("mux_fd/dup_pipe_ioctl_test.c",),
         compiler="gcc",
         cflags=(),
-        gate=False,
-        note="2/4 pass (dup2/dup3 + ioctl FIONREAD/FIONBIO/TIOCGWINSZ pass); dup does not share file offset with original fd, pipe2(O_DIRECT) returns -1",
+        gate=True,
+        note="4/4 pass: dup/dup2/dup3 shared OFD offset, pipe2(O_DIRECT) packet mode, and ioctl FIONREAD/FIONBIO/TIOCGWINSZ",
     ),
     KselftestCase(
         name="mux_fd_fcntl_flock",
         sources=("mux_fd/fcntl_flock_test.c",),
         compiler="gcc",
         cflags=(),
-        gate=False,
-        note="1/6 pass (ext4 POSIX F_SETLK/F_GETLK/F_SETLKW pass); F_SETFL does not propagate via dup, F_DUPFD(-1) returns EMFILE vs EINVAL, VFS F_GETLK fails, VFS flock is no-op, ext4 flock fails unlock via dup",
+        gate=True,
+        note="6/6 pass: F_DUPFD(-1) EINVAL, F_SETFL/F_GETFL OFD propagation, VFS+ext4 POSIX F_SETLK/F_GETLK/F_SETLKW, and OFD-keyed flock",
     ),
     KselftestCase(
         name="mux_fd_poll_select",
         sources=("mux_fd/poll_select_test.c",),
         compiler="gcc",
         cflags=(),
-        gate=False,
-        note="2/4 pass (poll + select pass); ppoll/pselect6 ignore temporary sigmask (no EINTR on blocked SIGUSR1) and SYS_pselect6 does not update remaining timespec",
+        gate=True,
+        note="4/4 pass: poll, select, ppoll, and pselect6 with temporary sigmask restore on EINTR and remaining timespec update",
     ),
     KselftestCase(
         name="mux_fd_epoll",
         sources=("mux_fd/epoll_test.c",),
         compiler="gcc",
         cflags=(),
-        gate=False,
-        note="1/3 pass (epoll_pwait/epoll_pwait2 sigmask + timeout pass, epoll_create(-1) -> EINVAL); epoll_ctl accepts regular files (0 vs EPERM), EPOLLET MOD on readable pipe returns 0",
+        gate=True,
+        note="3/3 pass: epoll_create/ctl validation (EPERM on regular files), LT/ET/ONESHOT/RDHUP + EPOLL_CTL_MOD EPOLLET re-arm, and epoll_pwait/pwait2",
     ),
     KselftestCase(
         name="mux_fd_eventfd_signalfd",
         sources=("mux_fd/eventfd_signalfd_test.c",),
         compiler="gcc",
         cflags=(),
-        gate=False,
-        note="1/2 pass (eventfd/eventfd2 pass); signalfd4 accepts invalid flags (0x1 -> fd vs EINVAL) and signalfd_siginfo.ssi_pid is 0 vs getpid()",
+        gate=True,
+        note="2/2 pass: eventfd/eventfd2 + signalfd/signalfd4 invalid flag EINVAL and populated ssi_pid/ssi_uid",
     ),
     KselftestCase(
         name="mux_fd_inotify",
         sources=("mux_fd/inotify_test.c",),
         compiler="gcc",
         cflags=(),
-        gate=False,
-        note="0/6 pass: inotify_init/init1 flags work, but add_watch accepts nonexistent paths, rm_watch accepts bogus wd (0 vs EINVAL), and no inotify events are emitted on VFS or ext4",
+        gate=True,
+        note="6/6 pass: inotify_init/init1, ENOENT/EINVAL validation, and real IN_CREATE/IN_MODIFY/IN_MOVED_*/IN_DELETE/IN_IGNORED events on VFS & ext4",
     ),
     # --- Batch 7: Virtual Memory, Hugepages, Membarrier & SysV SHM ---
     KselftestCase(
@@ -676,11 +676,17 @@ CASES: tuple[KselftestCase, ...] = (
         note="3/3 SysV shmget/IPC_SET/IPC_STAT/shmat/fork/SHM_RDONLY/deferred IPC_RMID/error validation pass",
     ),
     # --- Batch 8: Signal Waiting, Timers, Clocks & Futex Robustness ---
-    # Note: timers/nanosleep.c and timers/nsleep-lat.c are vendored under
-    # tests/kselftest/timers/, but excluded from CASES because LexKernel's
-    # clock_nanosleep(CLOCK_REALTIME, TIMER_ABSTIME, ...) compares epoch
-    # CLOCK_REALTIME against monotonic uptime and sleeps ~56 years (hangs).
-    # sig_timers_nanosleep_clocks tests this bug safely via a fork watchdog.
+    # Note: timers/nsleep-lat.c is excluded because its high-iteration
+    # latency loop exceeds the quick kselftest time budget.
+    KselftestCase(
+        name="timers_nanosleep",
+        sources=("timers/nanosleep.c",),
+        compiler="gcc",
+        cflags=("-lrt",),
+        timeout=30.0,
+        gate=True,
+        note="6 pass (CLOCK_REALTIME/MONOTONIC/BOOTTIME relative+abstime), 6 skip (ALARM/TAI clocks), 0 fail",
+    ),
     KselftestCase(
         name="timers_set_timer_lat",
         sources=("timers/set-timer-lat.c",),
@@ -784,16 +790,16 @@ CASES: tuple[KselftestCase, ...] = (
         sources=("sig_timers/sig_wait_test.c",),
         compiler="gcc",
         cflags=(),
-        gate=False,
-        note="2/3 pass (pause + rt_sigsuspend pass); rt_sigtimedwait si_pid==0 on kill() and SYS_rt_sigqueueinfo (129) returns -ENOSYS",
+        gate=True,
+        note="3/3 pass: pause, rt_sigsuspend, rt_sigpending, rt_sigtimedwait with si_pid/si_uid, and SYS_rt_sigqueueinfo (129)",
     ),
     KselftestCase(
         name="sig_timers_nanosleep_clocks",
         sources=("sig_timers/nanosleep_clocks_test.c",),
         compiler="gcc",
         cflags=(),
-        gate=False,
-        note="1/3 pass (time + gettimeofday pass); clock_nanosleep ignores bad/cputime clockids, wakes early on MONOTONIC ABSTIME, hangs on REALTIME ABSTIME, and fails to populate rem on EINTR",
+        gate=True,
+        note="3/3 pass: clock_nanosleep clockid validation, MONOTONIC/REALTIME ABSTIME deadlines, EINTR remaining time, and time/gettimeofday",
     ),
     KselftestCase(
         name="sig_timers_alarm_itimer",
@@ -995,8 +1001,8 @@ CASES: tuple[KselftestCase, ...] = (
         compiler="gcc",
         cflags=(),
         timeout=30.0,
-        gate=False,
-        note="2/9 pass (stream/seqpacket EOF); fails ECONNRESET on unread data/closed embryo (0 vs ECONNRESET) and AF_UNIX SOCK_DGRAM unsupported",
+        gate=True,
+        note="8 pass, 1 xfail, 0 fail: stream/dgram/seqpacket EOF + ECONNRESET on unread data & closed listener embryos",
     ),
     KselftestCase(
         name="net_unix_listen",
@@ -1004,8 +1010,8 @@ CASES: tuple[KselftestCase, ...] = (
         compiler="gcc",
         cflags=(),
         timeout=30.0,
-        gate=False,
-        note="10/16 pass (pathname stream/seqpacket + unbound EINVAL); AF_UNIX abstract address bind fails (-1)",
+        gate=True,
+        note="16/16 pass: AF_UNIX stream/seqpacket pathname and abstract listen state validation",
     ),
     KselftestCase(
         name="net_unix_scm_inq",
@@ -1031,8 +1037,8 @@ CASES: tuple[KselftestCase, ...] = (
         compiler="gcc",
         cflags=("-D_GNU_SOURCE",),
         timeout=30.0,
-        gate=False,
-        note="Fails: socket(AF_INET, SOCK_STREAM, IPPROTO_UDP) succeeds instead of returning EPROTONOSUPPORT",
+        gate=True,
+        note="socket(2, 1, 17) EPROTONOSUPPORT and domain/type/protocol validation pass",
     ),
     KselftestCase(
         name="net_sk_bind_sendto_listen",
@@ -1041,7 +1047,7 @@ CASES: tuple[KselftestCase, ...] = (
         cflags=(),
         timeout=30.0,
         gate=False,
-        note="Fails: second AF_INET6 socket bind(SO_REUSEADDR) after MSG_FASTOPEN fails with EADDRINUSE",
+        note="Fails: bind(SO_REUSEADDR) passes, then sendto(fd2, MSG_FASTOPEN) fails",
     ),
     KselftestCase(
         name="net_sk_connect_zero_addr",
@@ -1058,8 +1064,8 @@ CASES: tuple[KselftestCase, ...] = (
         compiler="gcc",
         cflags=(),
         timeout=30.0,
-        gate=False,
-        note="Fails: initial getsockopt(SO_PEEK_OFF) is not -1 across TCP/UDP IPv4/IPv6",
+        gate=True,
+        note="SO_PEEK_OFF unsupported returns ENOPROTOOPT across TCP/UDP IPv4/IPv6",
     ),
     KselftestCase(
         name="net_reuseaddr_conflict",
@@ -1067,8 +1073,8 @@ CASES: tuple[KselftestCase, ...] = (
         compiler="gcc",
         cflags=(),
         timeout=30.0,
-        gate=False,
-        note="Fails: INADDR_ANY bind with SO_REUSEADDR succeeds despite conflict with listening 127.0.0.1 socket",
+        gate=True,
+        note="IPv4/IPv6 INADDR_ANY vs specific address SO_REUSEADDR/SO_REUSEPORT bind conflicts enforced",
     ),
     KselftestCase(
         name="libc_test_socket",
@@ -1094,8 +1100,8 @@ CASES: tuple[KselftestCase, ...] = (
         compiler="gcc",
         cflags=(),
         timeout=30.0,
-        gate=False,
-        note="0/5 subtests pass (SCM_RIGHTS FD passing+CLOEXEC+CTRUNC & stream/seqpacket/pathname pass); fails socket/socketpair arg validation, accept4 bad flags (returns EAGAIN / hangs if blocking), connect EISCONN, DGRAM/abstract unsupported, pathname getsockname empty, SHUT_RD EPIPE, MSG_PEEK SCM_RIGHTS",
+        gate=True,
+        note="5/5 pass: AF_UNIX validation, socketpair(STREAM/DGRAM/SEQPACKET), pathname/abstract bind/listen/accept4/getsockname, SHUT_RD EPIPE, and SCM_RIGHTS MSG_PEEK",
     ),
     KselftestCase(
         name="net_sock_inet_tcp_udp",
@@ -1103,8 +1109,8 @@ CASES: tuple[KselftestCase, ...] = (
         compiler="gcc",
         cflags=(),
         timeout=30.0,
-        gate=False,
-        note="2/4 pass (ipv4_tcp_econnrefused + ipv6_loopback_tcp_udp); fails duplicate bind EADDRINUSE, UDP MSG_PEEK consuming datagram, and UDP MSG_TRUNC length (4 vs 9)",
+        gate=True,
+        note="4/4 pass: IPv4/IPv6 TCP loopback+ECONNREFUSED, duplicate bind EADDRINUSE, and UDP multi-dgram ring with MSG_PEEK & MSG_TRUNC",
     ),
     KselftestCase(
         name="net_sock_sockopt_mmsg",
@@ -1112,8 +1118,8 @@ CASES: tuple[KselftestCase, ...] = (
         compiler="gcc",
         cflags=(),
         timeout=30.0,
-        gate=False,
-        note="1/3 pass (recvmmsg_timeout_waitforone_and_errors); fails SO_TYPE/SO_REUSEADDR/SO_KEEPALIVE/bad-opt/bad-level/EBADF(->ENOTSOCK) in setsockopt/getsockopt, and sendmmsg(3)/recvmmsg returns 1 msg ('m222') instead of 3",
+        gate=True,
+        note="3/3 pass: setsockopt/getsockopt validation (EBADF/EINVAL/ENOPROTOOPT, SO_REUSEADDR/SO_KEEPALIVE), sendmmsg(3)/recvmmsg(4), and timeout/WAITFORONE",
     ),
 )
 

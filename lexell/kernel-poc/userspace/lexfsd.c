@@ -4104,15 +4104,26 @@ static int fcntl_compute_range(uint32_t ino, uint16_t whence, int64_t l_start, i
     return 0;
 }
 
-static void lock_handle_close_inode(uint32_t ino, uint32_t pid, uint16_t fd, uint32_t flags) {
+static void lock_handle_close_inode(uint32_t ino, uint32_t pid, uint16_t fd, uint32_t flags, uint32_t ofd_tok) {
+    if (ofd_tok != 0U) {
+        for (int i = 0; i < MAX_LOCK_WAITERS; i++) {
+            if (g_lock_waiters[i].used && g_lock_waiters[i].pid == ofd_tok) {
+                g_lock_waiters[i].used = 0;
+            }
+        }
+    }
     for (int i = 0; i < MAX_FCNTL_LOCKS; i++) {
         if (g_fcntl_locks[i].used && g_fcntl_locks[i].ino == ino && g_fcntl_locks[i].pid == pid) {
             g_fcntl_locks[i].used = 0;
         }
     }
     for (int i = 0; i < MAX_FLOCK_ENTRIES; i++) {
-        if (!g_flocks[i].used || g_flocks[i].ino != ino || g_flocks[i].pid != pid) continue;
-        if (!(flags & 1U) || g_flocks[i].fd == fd) g_flocks[i].used = 0;
+        if (!g_flocks[i].used || g_flocks[i].ino != ino) continue;
+        if (ofd_tok != 0U && g_flocks[i].pid == ofd_tok) {
+            g_flocks[i].used = 0;
+            continue;
+        }
+        if (g_flocks[i].pid == pid && (!(flags & 1U) || g_flocks[i].fd == fd)) g_flocks[i].used = 0;
     }
     wake_eligible_waiters(ino);
 }
@@ -4435,7 +4446,7 @@ static void handle_request_inner(
         const uint8_t *ip = blk_get_ro(iblk);
         if (!ip) { hdr->resp_status = -EIO; return; }
         hdr->resp_ino = ino;
-        hdr->resp_mode = get16(ip + ioff, 0);
+        hdr->resp_mode = (uint32_t)get16(ip + ioff, 0) | (created_new ? 0x10000U : 0U);
         hdr->resp_nlink = (uint32_t)get16(ip + ioff, 0x1A) | (g_resolve_world_x ? 0x80000000U : 0U);
         hdr->resp_size = inode_get_size(ip + ioff);
         hdr->resp_next_cursor = ((uint64_t)inode_get_gid(ip + ioff) << 32) | (uint64_t)inode_get_uid(ip + ioff);
@@ -5327,7 +5338,7 @@ static void handle_request_inner(
         break;
     }
     case OP_CLOSE_INODE: {
-        lock_handle_close_inode(hdr->ino, hdr->pad0, (uint16_t)hdr->cache_hits, hdr->flags);
+        lock_handle_close_inode(hdr->ino, hdr->pad0, (uint16_t)hdr->cache_hits, hdr->flags, (uint32_t)hdr->cache_misses);
         if ((hdr->flags & 2U) != 0U) {
             orphan_finalize_one(hdr->ino);
         }
