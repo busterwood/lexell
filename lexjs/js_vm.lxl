@@ -7844,6 +7844,18 @@ fn (vm: mut &Vm) callNative(natId: u32, winBase: int, argc: int, isNew: bool): j
         return vm.natFnCallFast(natId, thisVal, winBase, argc, isNew)
     }
     if natId == NAT_OBJ_ASSIGN { return vm.dispatchEs6Object(natId, thisVal, winBase, argc) }
+    // Fast-path ES6 natives [128..288] (Map/Set/Promise/Array.from/Object.values/Reflect/etc.) in 1 branch!
+    if natId >= NAT_SYMBOL_CTOR && natId < NAT_OBJ_GET_PROTO {
+        return vm.dispatchEs6Native(natId, thisVal, winBase, argc, isNew)
+    }
+    // Fast-path TypedArray ctors/subarray/set + JSON [94..106] in 1 branch (skips 90+ branches on PdfJS!)
+    if natId >= NAT_TA_I8 && natId <= NAT_JSON_PARSE {
+        return vm.callNativeTaJson(natId, thisVal, winBase, argc)
+    }
+    if natId == NAT_ARR_MAP || natId == NAT_ARR_FOR_EACH || natId == NAT_ARR_FILTER ||
+       natId == NAT_ARR_EVERY || natId == NAT_ARR_SOME || natId == NAT_ARR_REDUCE {
+        return vm.natArrIterOp(natId, thisVal, winBase, argc)
+    }
     if natId == NAT_IS_FINITE {
         if argc < 1 { return js_val.JS_FALSE }
         let a0 = vm.stkGet(winBase + 1)
@@ -7857,10 +7869,6 @@ fn (vm: mut &Vm) callNative(natId: u32, winBase: int, argc: int, isNew: bool): j
         if js_val.isInt(a0) { return js_val.JS_FALSE }
         let f = if js_val.isFloat(a0) { js_val.asFloat(a0) } else { vm.toNumber(a0) }
         return js_val.valBool(f != f)
-    }
-    if natId == NAT_ARR_MAP || natId == NAT_ARR_FOR_EACH || natId == NAT_ARR_FILTER ||
-       natId == NAT_ARR_EVERY || natId == NAT_ARR_SOME || natId == NAT_ARR_REDUCE {
-        return vm.natArrIterOp(natId, thisVal, winBase, argc)
     }
     if natId == NAT_STR_MATCH && argc >= 1 {
         let reVal = vm.stkGet(winBase + 1)
@@ -8436,21 +8444,35 @@ fn (vm: mut &Vm) natArrIterOp(natId: u32, thisVal: js_val.JsVal, winBase: int, a
                     let cageAddr = vm.h.cageAddr
                     let icAddr = vm.ics.icAddr(vm.functions[cbFnId].icBaseOff)
                     let gVal = js_val.valObj(vm.h.globalOff)
+                    let cage = vm.h.cage
+                    let st = vm.vmStack
+                    let aoW = int(ao0 >> 2)
+                    let cbPtr = cPeekPtrVm(st, winBase + 1)
+                    let thisPtr = cPeekPtrVm(st, winBase)
                     vm.setLiveTop(subBase + (if cbArity > 4 { cbArity + 8 } else { 12 }))
                     vm.h.writeU32(js_cage.CAGE_EXC_FLAG_OFF, u32(0))
                     vm.h.syncCageNurseryToMem()
+                    vm.stkSet(subBase - 2, js_val.valInt(i32(4)))
+                    vm.stkSet(subBase - 1, js_val.JS_UNDEF)
                     for i in startIdx..n {
-                        let curThis = vm.stkGet(winBase)
-                        let elem = vm.h.arrayGetRaw(js_val.asObjOff(curThis), i)
-                        if elem == js_val.JS_HOLE { continue }
-                        vm.stkSet(subBase - 3, vm.stkGet(winBase + 1))
-                        vm.stkSet(subBase - 2, js_val.valInt(i32(4)))
-                        vm.stkSet(subBase - 1, js_val.JS_UNDEF)
+                        let srcBuf = u32(cPeekI32Vm(cage, aoW + 1) & 0xFFFFFFF8)
+                        var elemPtr = nullPtr()
+                        var elem = js_val.JS_HOLE
+                        if srcBuf != u32(0) && i < cPeekI32Vm(cage, int(srcBuf >> 2) + 1) {
+                            elemPtr = cPeekPtrVm(cage, int(srcBuf >> 3) + 1 + i)
+                            elem = js_val.intBitsToU64(cPtrAddrVm(elemPtr))
+                            if elem == js_val.JS_HOLE { continue }
+                            cPokePtrVm(st, subBase + 2, elemPtr)
+                        } else {
+                            elem = vm.h.arrayGetRaw(ao0, i)
+                            if elem == js_val.JS_HOLE { continue }
+                            vm.stkSet(subBase + 2, elem)
+                        }
+                        cPokePtrVm(st, subBase - 3, cbPtr)
                         vm.stkSet(subBase, gVal)
-                        vm.stkSet(subBase + 1, vm.stkGet(accSlot))
-                        vm.stkSet(subBase + 2, elem)
+                        cPokePtrVm(st, subBase + 1, cPeekPtrVm(st, accSlot))
                         vm.stkSet(subBase + 3, js_val.valInt(i32(i)))
-                        vm.stkSet(subBase + 4, curThis)
+                        cPokePtrVm(st, subBase + 4, thisPtr)
                         for pk in 4..cbArity { vm.stkSet(subBase + 1 + pk, js_val.JS_UNDEF) }
                         let entryAddr = js_val.u64BitsToInt(vm.functions[cbFnId].codePtrExact)
                         let rawR = cCallJit4Vm(tramp, subRbx, cageAddr, icAddr, entryAddr)
@@ -8458,7 +8480,9 @@ fn (vm: mut &Vm) natArrIterOp(natId: u32, thisVal: js_val.JsVal, winBase: int, a
                         vm.stkSet(accSlot, js_val.intBitsToU64(rawR))
                     }
                     vm.h.syncCageNurseryFromMem()
-                    if vm.h.jitRopeBatch > 0 { vm.h.flushJitRopes(true) }
+                    if !isNull(vm.h.jitRopePool) && cPeekI32Vm(vm.h.jitRopePool, 3) < cPeekI32Vm(vm.h.jitRopePool, 0) {
+                        vm.h.flushJitRopes(true)
+                    }
                     if vm.hasException { return js_val.JS_UNDEF }
                     return vm.stkGet(accSlot)
                 }
@@ -8561,57 +8585,79 @@ fn (vm: mut &Vm) natArrIterOp(natId: u32, thisVal: js_val.JsVal, winBase: int, a
                 let cage = vm.h.cage
                 let st = vm.vmStack
                 let gVal = js_val.valObj(vm.h.globalOff)
+                let aoW = int(aoLive >> 2)
+                let cbPtr = cPeekPtrVm(st, winBase + 1)
+                let thisPtr = cPeekPtrVm(st, winBase)
+                let hasTa = argc >= 2
+                let taPtr = if hasTa { cPeekPtrVm(st, winBase + 2) } else { nullPtr() }
+                let mapOutOff = if natId == NAT_ARR_MAP || natId == NAT_ARR_FILTER { js_val.asObjOff(vm.stkGet(resSlot)) } else { u32(0) }
+                let mapOutW = int(mapOutOff >> 2)
+                let mapOutBuf = if natId == NAT_ARR_MAP { u32(cPeekI32Vm(cage, mapOutW + 1) & 0xFFFFFFF8) } else { u32(0) }
+                let mapOutCap = if mapOutBuf != u32(0) { cPeekI32Vm(cage, int(mapOutBuf >> 2) + 1) } else { 0 }
+                let mapOutBufW = int(mapOutBuf >> 2) + 2
+                var mapHasRef = false
                 vm.stkSet(subBase - 2, js_val.valInt(i32(3)))
                 vm.stkSet(subBase - 1, js_val.JS_UNDEF)
                 for i in startI..n {
-                    let curThis = vm.stkGet(winBase)
-                    let elem = vm.h.arrayGetRaw(js_val.asObjOff(curThis), i)
-                    if elem == js_val.JS_HOLE {
-                        if natId == NAT_ARR_MAP {
-                            let oo = js_val.asObjOff(vm.stkGet(resSlot))
-                            cPokeI32Vm(cage, int(oo >> 2) + 4, cPeekI32Vm(cage, int(oo >> 2) + 4) | int(js_cage.ARR_FLAG_MAY_HOLE))
+                    let srcBuf = u32(cPeekI32Vm(cage, aoW + 1) & 0xFFFFFFF8)
+                    if srcBuf != u32(0) && i < cPeekI32Vm(cage, int(srcBuf >> 2) + 1) {
+                        let ep = cPeekPtrVm(cage, int(srcBuf >> 3) + 1 + i)
+                        let elem = js_val.intBitsToU64(cPtrAddrVm(ep))
+                        if elem == js_val.JS_HOLE {
+                            if natId == NAT_ARR_MAP {
+                                cPokeI32Vm(cage, mapOutW + 4, cPeekI32Vm(cage, mapOutW + 4) | int(js_cage.ARR_FLAG_MAY_HOLE))
+                            }
+                            continue
                         }
-                        continue
+                        cPokePtrVm(st, subBase + 1, ep)
+                    } else {
+                        let elem = vm.h.arrayGetRaw(aoLive, i)
+                        if elem == js_val.JS_HOLE {
+                            if natId == NAT_ARR_MAP {
+                                cPokeI32Vm(cage, mapOutW + 4, cPeekI32Vm(cage, mapOutW + 4) | int(js_cage.ARR_FLAG_MAY_HOLE))
+                            }
+                            continue
+                        }
+                        vm.stkSet(subBase + 1, elem)
                     }
-                    cPokePtrVm(st, subBase - 3, cPeekPtrVm(st, winBase + 1))
-                    if argc >= 2 { cPokePtrVm(st, subBase, cPeekPtrVm(st, winBase + 2)) } else { vm.stkSet(subBase, gVal) }
-                    vm.stkSet(subBase + 1, elem)
+                    cPokePtrVm(st, subBase - 3, cbPtr)
+                    if hasTa { cPokePtrVm(st, subBase, taPtr) } else { vm.stkSet(subBase, gVal) }
                     vm.stkSet(subBase + 2, js_val.valInt(i32(i)))
-                    cPokePtrVm(st, subBase + 3, cPeekPtrVm(st, winBase))
+                    cPokePtrVm(st, subBase + 3, thisPtr)
                     for pk in 3..cbArity { vm.stkSet(subBase + 1 + pk, js_val.JS_UNDEF) }
                     let entryAddr = js_val.u64BitsToInt(vm.functions[cbFnId].codePtrExact)
                     let rawR = cCallJit4Vm(tramp, subRbx, cageAddr, icAddr, entryAddr)
                     if vm.hasException { earlyDone = true; earlyRet = js_val.JS_UNDEF; break }
                     let r = js_val.intBitsToU64(rawR)
                     if natId == NAT_ARR_MAP {
-                        let outOff = js_val.asObjOff(vm.stkGet(resSlot))
-                        let outBuf = u32(cPeekI32Vm(cage, int(outOff >> 2) + 1) & 0xFFFFFFF8)
-                        if outBuf != u32(0) && i < cPeekI32Vm(cage, int(outBuf >> 2) + 1) {
-                            let elW = int(outBuf >> 2) + 2 + (i << 1)
+                        if i < mapOutCap {
+                            let elW = mapOutBufW + (i << 1)
                             cPokeI32Vm(cage, elW, int(r & u64(0xFFFFFFFF)))
                             cPokeI32Vm(cage, elW | 1, int(r >> 32))
                             if (r >> 48) >= u64(js_val.TAG16_OBJ) {
-                                cPokeI32Vm(cage, int(outOff >> 2) + 4, cPeekI32Vm(cage, int(outOff >> 2) + 4) | 1)
-                                vm.h.cardMarkIfOld(outOff, r)
+                                if !mapHasRef {
+                                    mapHasRef = true
+                                    cPokeI32Vm(cage, mapOutW + 4, cPeekI32Vm(cage, mapOutW + 4) | 1)
+                                }
+                                vm.h.cardMarkIfOld(mapOutOff, r)
                             }
                         } else {
-                            vm.h.syncCageNurseryFromMem(); vm.h.arraySet(outOff, i, r); vm.h.syncCageNurseryToMem()
+                            vm.h.syncCageNurseryFromMem(); vm.h.arraySet(mapOutOff, i, r); vm.h.syncCageNurseryToMem()
                         }
                     } else if natId == NAT_ARR_FILTER {
                         if vm.h.isTruthy(r) {
-                            let outOff = js_val.asObjOff(vm.stkGet(resSlot))
-                            let outW = int(outOff >> 2)
-                            let outLen = cPeekI32Vm(cage, outW + 2)
-                            let outBuf = u32(cPeekI32Vm(cage, outW + 1) & 0xFFFFFFF8)
+                            let outLen = cPeekI32Vm(cage, mapOutW + 2)
+                            let outBuf = u32(cPeekI32Vm(cage, mapOutW + 1) & 0xFFFFFFF8)
                             let keepEl = vm.stkGet(subBase + 1)
                             if outBuf != u32(0) && outLen < cPeekI32Vm(cage, int(outBuf >> 2) + 1) {
                                 cPokePtrVm(cage, int(outBuf >> 3) + 1 + outLen, cPeekPtrVm(st, subBase + 1))
-                                cPokeI32Vm(cage, outW + 2, outLen + 1)
-                                let isRef = (keepEl >> 48) >= u64(js_val.TAG16_OBJ)
-                                cPokeI32Vm(cage, outW + 4, (cPeekI32Vm(cage, outW + 4) & 1) | (if isRef { 1 } else { 0 }))
-                                if isRef { vm.h.cardMarkIfOld(outOff, keepEl) }
+                                cPokeI32Vm(cage, mapOutW + 2, outLen + 1)
+                                if (keepEl >> 48) >= u64(js_val.TAG16_OBJ) {
+                                    cPokeI32Vm(cage, mapOutW + 4, cPeekI32Vm(cage, mapOutW + 4) | 1)
+                                    vm.h.cardMarkIfOld(mapOutOff, keepEl)
+                                }
                             } else {
-                                vm.h.syncCageNurseryFromMem(); let _l = vm.h.arrayPush(outOff, keepEl); vm.h.syncCageNurseryToMem()
+                                vm.h.syncCageNurseryFromMem(); let _l = vm.h.arrayPush(mapOutOff, keepEl); vm.h.syncCageNurseryToMem()
                             }
                         }
                     } else if natId == NAT_ARR_EVERY {
@@ -8672,7 +8718,134 @@ fn (vm: mut &Vm) natArrIterOp(natId: u32, thisVal: js_val.JsVal, winBase: int, a
     return js_val.JS_UNDEF
 }
 
+fn (vm: mut &Vm) callNativeTaJson(natId: u32, thisVal: js_val.JsVal, winBase: int, argc: int): js_val.JsVal {
+    if (natId >= NAT_TA_I8 && natId <= NAT_TA_F64) || natId == NAT_TA_BI64 || natId == NAT_TA_BU64 {
+        let kind = if natId == NAT_TA_BI64 { 9 } else if natId == NAT_TA_BU64 { 10 } else { int(natId - NAT_TA_I8) }
+        let bpe = taElemBytes(kind)
+        if argc >= 1 {
+            let a0 = vm.stkGet(winBase + 1)
+            if js_val.isObj(a0) && vm.h.cellShape(js_val.asObjOff(a0)) == js_cage.SCHEMA_ARRAY_BUFFER {
+                let abOff = js_val.asObjOff(a0)
+                let bufIdx = int(vm.h.cellAuxRaw(abOff))
+                let abLen = vm.h.arrayBufs[bufIdx].byteLen
+                var byteOff = if argc >= 2 && vm.stkGet(winBase + 2) != js_val.JS_UNDEF { int(vm.toInt32(vm.stkGet(winBase + 2))) } else { 0 }
+                if byteOff < 0 { byteOff = 0 }
+                let isLenTrack = !(argc >= 3 && vm.stkGet(winBase + 3) != js_val.JS_UNDEF)
+                var elemLen = if !isLenTrack { int(vm.toInt32(vm.stkGet(winBase + 3))) } else { (abLen - byteOff) / bpe }
+                if elemLen < 0 { elemLen = 0 }
+                let tv = vm.newTypedArrayView(kind, bufIdx, a0, byteOff, elemLen)
+                if isLenTrack && vm.h.arrayBufs[bufIdx].resizable {
+                    vm.h.writeInlineProp(js_val.asObjOff(tv), 5, js_val.JS_TRUE)
+                }
+                return tv
+            }
+            if js_val.isObj(a0) && (vm.h.cellShape(js_val.asObjOff(a0)) == js_cage.SCHEMA_ARRAY || vm.h.cellShape(js_val.asObjOff(a0)) == js_cage.SCHEMA_TYPED_ARRAY) {
+                let srcOff = js_val.asObjOff(a0)
+                let srcSid = vm.h.cellShape(srcOff)
+                let n = if srcSid == js_cage.SCHEMA_ARRAY { vm.h.arrayLen(srcOff) } else { int(js_val.asInt(vm.h.readInlineProp(srcOff, 0))) }
+                let taVal = vm.newTypedArrayFresh(kind, n)
+                let taOff = js_val.asObjOff(taVal)
+                if srcSid == js_cage.SCHEMA_TYPED_ARRAY && n > 0 {
+                    let srcAux = vm.h.cellAuxRaw(srcOff)
+                    let srcKind = int(srcAux >> 24)
+                    if srcKind == kind {
+                        let srcBufIdx = int((srcAux & u32(0x00FFFFFF)) >> 1)
+                        let srcBo = int(js_val.asInt(vm.h.readInlineProp(srcOff, 1)))
+                        let dstAux = vm.h.cellAuxRaw(taOff)
+                        let dstBufIdx = int((dstAux & u32(0x00FFFFFF)) >> 1)
+                        let copyBytes = n * bpe
+                        let srcAb = vm.h.arrayBufs[srcBufIdx]
+                        let dstAb = vm.h.arrayBufs[dstBufIdx]
+                        if srcBo + copyBytes <= srcAb.byteLen && copyBytes <= dstAb.byteLen {
+                            let _cp = cMemcpyAddrVm(cPtrAddrVm(dstAb.data), cPtrAddrVm(srcAb.data) + srcBo, copyBytes)
+                            return taVal
+                        }
+                    }
+                }
+                for i in 0..n {
+                    let ev = if srcSid == js_cage.SCHEMA_ARRAY { vm.h.arrayGet(srcOff, i) } else { vm.taGetElem(srcOff, i) }
+                    vm.taSetElem(taOff, i, ev)
+                    if vm.hasException { return js_val.JS_UNDEF }
+                }
+                return taVal
+            }
+            let n = int(vm.toInt32(a0))
+            return vm.newTypedArrayFresh(kind, if n > 0 { n } else { 0 })
+        }
+        return vm.newTypedArrayFresh(kind, 0)
+    }
+    if natId == NAT_TA_SUBARRAY {
+        if !js_val.isObj(thisVal) || vm.h.cellShape(js_val.asObjOff(thisVal)) != js_cage.SCHEMA_TYPED_ARRAY {
+            return js_val.JS_UNDEF
+        }
+        let off = js_val.asObjOff(thisVal)
+        let aux = vm.h.cellAuxRaw(off)
+        let kind = int(aux >> 24)
+        let bufIdx = int((aux & u32(0x00FFFFFF)) >> 1)
+        let bpe = taElemBytes(kind)
+        let ln = int(js_val.asInt(vm.h.readInlineProp(off, 0)))
+        let bo = int(js_val.asInt(vm.h.readInlineProp(off, 1)))
+        let abVal = vm.h.readInlineProp(off, 2)
+        var beg = if argc >= 1 && vm.stkGet(winBase + 1) != js_val.JS_UNDEF { int(vm.toInt32(vm.stkGet(winBase + 1))) } else { 0 }
+        var end = if argc >= 2 && vm.stkGet(winBase + 2) != js_val.JS_UNDEF { int(vm.toInt32(vm.stkGet(winBase + 2))) } else { ln }
+        if beg < 0 { beg = ln + beg; if beg < 0 { beg = 0 } }
+        if end < 0 { end = ln + end; if end < 0 { end = 0 } }
+        if beg > ln { beg = ln }; if end > ln { end = ln }
+        let newLen = if end > beg { end - beg } else { 0 }
+        return vm.newTypedArrayView(kind, bufIdx, abVal, bo + beg * bpe, newLen)
+    }
+    if natId == NAT_TA_SET {
+        if !js_val.isObj(thisVal) || vm.h.cellShape(js_val.asObjOff(thisVal)) != js_cage.SCHEMA_TYPED_ARRAY || argc < 1 {
+            return js_val.JS_UNDEF
+        }
+        let dstOff = js_val.asObjOff(thisVal)
+        let srcVal = vm.stkGet(winBase + 1)
+        let dstStart = if argc >= 2 { int(vm.toInt32(vm.stkGet(winBase + 2))) } else { 0 }
+        if js_val.isObj(srcVal) {
+            let srcOff = js_val.asObjOff(srcVal)
+            let srcSid = vm.h.cellShape(srcOff)
+            if srcSid == js_cage.SCHEMA_ARRAY {
+                let n = vm.h.arrayLen(srcOff)
+                for i in 0..n { vm.taSetElem(dstOff, dstStart + i, vm.h.arrayGet(srcOff, i)) }
+            } else if srcSid == js_cage.SCHEMA_TYPED_ARRAY {
+                let n = int(js_val.asInt(vm.h.readInlineProp(srcOff, 0)))
+                let srcAux = vm.h.cellAuxRaw(srcOff)
+                let dstAux = vm.h.cellAuxRaw(dstOff)
+                let srcKind = int(srcAux >> 24)
+                let dstKind = int(dstAux >> 24)
+                if srcKind == dstKind && n > 0 && dstStart >= 0 {
+                    let dstLen = int(js_val.asInt(vm.h.readInlineProp(dstOff, 0)))
+                    if dstStart + n <= dstLen {
+                        let bpe = taElemBytes(dstKind)
+                        let srcBufIdx = int((srcAux & u32(0x00FFFFFF)) >> 1)
+                        let dstBufIdx = int((dstAux & u32(0x00FFFFFF)) >> 1)
+                        let srcBo = int(js_val.asInt(vm.h.readInlineProp(srcOff, 1)))
+                        let dstBo = int(js_val.asInt(vm.h.readInlineProp(dstOff, 1))) + dstStart * bpe
+                        let copyBytes = n * bpe
+                        let srcAb = vm.h.arrayBufs[srcBufIdx]
+                        let dstAb = vm.h.arrayBufs[dstBufIdx]
+                        if srcBo + copyBytes <= srcAb.byteLen && dstBo + copyBytes <= dstAb.byteLen {
+                            let _mv = cMemmoveAddrVm(cPtrAddrVm(dstAb.data) + dstBo, cPtrAddrVm(srcAb.data) + srcBo, copyBytes)
+                            return js_val.JS_UNDEF
+                        }
+                    }
+                }
+                var tmpVals: []js_val.JsVal = withCapacity(n)
+                for i in 0..n { append(mut &tmpVals, vm.taGetElem(srcOff, i)) }
+                for i in 0..n { vm.taSetElem(dstOff, dstStart + i, tmpVals[i]) }
+            }
+        }
+        return js_val.JS_UNDEF
+    }
+    if natId == NAT_JSON_STRINGIFY { return vm.natJsonStringify(winBase, argc) }
+    if natId == NAT_JSON_PARSE { return vm.natJsonParse(winBase, argc) }
+    return js_val.JS_UNDEF
+}
+
 fn (vm: mut &Vm) callNativeSlow(natId: u32, thisVal: js_val.JsVal, winBase: int, argc: int, isNew: bool): js_val.JsVal {
+    if (natId >= NAT_TA_I8 && natId <= NAT_JSON_PARSE) || natId == NAT_TA_BI64 || natId == NAT_TA_BU64 {
+        return vm.callNativeTaJson(natId, thisVal, winBase, argc)
+    }
     if natId == NAT_OBJECT_CTOR {
         if argc >= 1 {
             let a0 = vm.stkGet(winBase + 1)
@@ -10056,130 +10229,6 @@ fn (vm: mut &Vm) callNativeSlow(natId: u32, thisVal: js_val.JsVal, winBase: int,
         if bufIdx < 0 { vm.raiseOom(); return js_val.JS_UNDEF }
         vm.h.setCellAuxRaw(liveOff, u32(bufIdx))
         return js_val.valObj(liveOff)
-    }
-    if (natId >= NAT_TA_I8 && natId <= NAT_TA_F64) || natId == NAT_TA_BI64 || natId == NAT_TA_BU64 {
-        let kind = if natId == NAT_TA_BI64 { 9 } else if natId == NAT_TA_BU64 { 10 } else { int(natId - NAT_TA_I8) }
-        let bpe = taElemBytes(kind)
-        if argc >= 1 {
-            let a0 = vm.stkGet(winBase + 1)
-            if js_val.isObj(a0) && vm.h.cellShape(js_val.asObjOff(a0)) == js_cage.SCHEMA_ARRAY_BUFFER {
-                let abOff = js_val.asObjOff(a0)
-                let bufIdx = int(vm.h.cellAuxRaw(abOff))
-                let abLen = vm.h.arrayBufs[bufIdx].byteLen
-                var byteOff = if argc >= 2 && vm.stkGet(winBase + 2) != js_val.JS_UNDEF { int(vm.toInt32(vm.stkGet(winBase + 2))) } else { 0 }
-                if byteOff < 0 { byteOff = 0 }
-                let isLenTrack = !(argc >= 3 && vm.stkGet(winBase + 3) != js_val.JS_UNDEF)
-                var elemLen = if !isLenTrack { int(vm.toInt32(vm.stkGet(winBase + 3))) } else { (abLen - byteOff) / bpe }
-                if elemLen < 0 { elemLen = 0 }
-                let tv = vm.newTypedArrayView(kind, bufIdx, a0, byteOff, elemLen)
-                if isLenTrack && vm.h.arrayBufs[bufIdx].resizable {
-                    vm.h.writeInlineProp(js_val.asObjOff(tv), 5, js_val.JS_TRUE)
-                }
-                return tv
-            }
-            if js_val.isObj(a0) && (vm.h.cellShape(js_val.asObjOff(a0)) == js_cage.SCHEMA_ARRAY || vm.h.cellShape(js_val.asObjOff(a0)) == js_cage.SCHEMA_TYPED_ARRAY) {
-                let srcOff = js_val.asObjOff(a0)
-                let srcSid = vm.h.cellShape(srcOff)
-                let n = if srcSid == js_cage.SCHEMA_ARRAY { vm.h.arrayLen(srcOff) } else { int(js_val.asInt(vm.h.readInlineProp(srcOff, 0))) }
-                let taVal = vm.newTypedArrayFresh(kind, n)
-                let taOff = js_val.asObjOff(taVal)
-                if srcSid == js_cage.SCHEMA_TYPED_ARRAY && n > 0 {
-                    let srcAux = vm.h.cellAuxRaw(srcOff)
-                    let srcKind = int(srcAux >> 24)
-                    if srcKind == kind {
-                        let srcBufIdx = int((srcAux & u32(0x00FFFFFF)) >> 1)
-                        let srcBo = int(js_val.asInt(vm.h.readInlineProp(srcOff, 1)))
-                        let dstAux = vm.h.cellAuxRaw(taOff)
-                        let dstBufIdx = int((dstAux & u32(0x00FFFFFF)) >> 1)
-                        let copyBytes = n * bpe
-                        let srcAb = vm.h.arrayBufs[srcBufIdx]
-                        let dstAb = vm.h.arrayBufs[dstBufIdx]
-                        if srcBo + copyBytes <= srcAb.byteLen && copyBytes <= dstAb.byteLen {
-                            let _cp = cMemcpyAddrVm(cPtrAddrVm(dstAb.data), cPtrAddrVm(srcAb.data) + srcBo, copyBytes)
-                            return taVal
-                        }
-                    }
-                }
-                for i in 0..n {
-                    let ev = if srcSid == js_cage.SCHEMA_ARRAY { vm.h.arrayGet(srcOff, i) } else { vm.taGetElem(srcOff, i) }
-                    vm.taSetElem(taOff, i, ev)
-                    if vm.hasException { return js_val.JS_UNDEF }
-                }
-                return taVal
-            }
-            let n = int(vm.toInt32(a0))
-            return vm.newTypedArrayFresh(kind, if n > 0 { n } else { 0 })
-        }
-        return vm.newTypedArrayFresh(kind, 0)
-    }
-    if natId == NAT_TA_SUBARRAY {
-        if !js_val.isObj(thisVal) || vm.h.cellShape(js_val.asObjOff(thisVal)) != js_cage.SCHEMA_TYPED_ARRAY {
-            return js_val.JS_UNDEF
-        }
-        let off = js_val.asObjOff(thisVal)
-        let aux = vm.h.cellAuxRaw(off)
-        let kind = int(aux >> 24)
-        let bufIdx = int((aux & u32(0x00FFFFFF)) >> 1)
-        let bpe = taElemBytes(kind)
-        let ln = int(js_val.asInt(vm.h.readInlineProp(off, 0)))
-        let bo = int(js_val.asInt(vm.h.readInlineProp(off, 1)))
-        let abVal = vm.h.readInlineProp(off, 2)
-        var beg = if argc >= 1 && vm.stkGet(winBase + 1) != js_val.JS_UNDEF { int(vm.toInt32(vm.stkGet(winBase + 1))) } else { 0 }
-        var end = if argc >= 2 && vm.stkGet(winBase + 2) != js_val.JS_UNDEF { int(vm.toInt32(vm.stkGet(winBase + 2))) } else { ln }
-        if beg < 0 { beg = ln + beg; if beg < 0 { beg = 0 } }
-        if end < 0 { end = ln + end; if end < 0 { end = 0 } }
-        if beg > ln { beg = ln }; if end > ln { end = ln }
-        let newLen = if end > beg { end - beg } else { 0 }
-        return vm.newTypedArrayView(kind, bufIdx, abVal, bo + beg * bpe, newLen)
-    }
-    if natId == NAT_TA_SET {
-        if !js_val.isObj(thisVal) || vm.h.cellShape(js_val.asObjOff(thisVal)) != js_cage.SCHEMA_TYPED_ARRAY || argc < 1 {
-            return js_val.JS_UNDEF
-        }
-        let dstOff = js_val.asObjOff(thisVal)
-        let srcVal = vm.stkGet(winBase + 1)
-        let dstStart = if argc >= 2 { int(vm.toInt32(vm.stkGet(winBase + 2))) } else { 0 }
-        if js_val.isObj(srcVal) {
-            let srcOff = js_val.asObjOff(srcVal)
-            let srcSid = vm.h.cellShape(srcOff)
-            if srcSid == js_cage.SCHEMA_ARRAY {
-                let n = vm.h.arrayLen(srcOff)
-                for i in 0..n { vm.taSetElem(dstOff, dstStart + i, vm.h.arrayGet(srcOff, i)) }
-            } else if srcSid == js_cage.SCHEMA_TYPED_ARRAY {
-                let n = int(js_val.asInt(vm.h.readInlineProp(srcOff, 0)))
-                let srcAux = vm.h.cellAuxRaw(srcOff)
-                let dstAux = vm.h.cellAuxRaw(dstOff)
-                let srcKind = int(srcAux >> 24)
-                let dstKind = int(dstAux >> 24)
-                if srcKind == dstKind && n > 0 && dstStart >= 0 {
-                    let dstLen = int(js_val.asInt(vm.h.readInlineProp(dstOff, 0)))
-                    if dstStart + n <= dstLen {
-                        let bpe = taElemBytes(dstKind)
-                        let srcBufIdx = int((srcAux & u32(0x00FFFFFF)) >> 1)
-                        let dstBufIdx = int((dstAux & u32(0x00FFFFFF)) >> 1)
-                        let srcBo = int(js_val.asInt(vm.h.readInlineProp(srcOff, 1)))
-                        let dstBo = int(js_val.asInt(vm.h.readInlineProp(dstOff, 1))) + dstStart * bpe
-                        let copyBytes = n * bpe
-                        let srcAb = vm.h.arrayBufs[srcBufIdx]
-                        let dstAb = vm.h.arrayBufs[dstBufIdx]
-                        if srcBo + copyBytes <= srcAb.byteLen && dstBo + copyBytes <= dstAb.byteLen {
-                            let _mv = cMemmoveAddrVm(cPtrAddrVm(dstAb.data) + dstBo, cPtrAddrVm(srcAb.data) + srcBo, copyBytes)
-                            return js_val.JS_UNDEF
-                        }
-                    }
-                }
-                var tmpVals: []js_val.JsVal = withCapacity(n)
-                for i in 0..n { append(mut &tmpVals, vm.taGetElem(srcOff, i)) }
-                for i in 0..n { vm.taSetElem(dstOff, dstStart + i, tmpVals[i]) }
-            }
-        }
-        return js_val.JS_UNDEF
-    }
-    if natId == NAT_JSON_STRINGIFY {
-        return vm.natJsonStringify(winBase, argc)
-    }
-    if natId == NAT_JSON_PARSE {
-        return vm.natJsonParse(winBase, argc)
     }
     if natId == NAT_EVAL {
         if argc < 1 { return js_val.JS_UNDEF }
@@ -19802,8 +19851,9 @@ fn (vm: mut &Vm) dispatchEs6Object(natId: u32, thisVal: js_val.JsVal, winBase: i
                     let srcAux0 = vm.h.cellAuxOff(srcOff)
                     let srcOvCap0 = if srcAux0 != u32(0) { int(vm.h.readU32(srcAux0 + u32(4))) } else { 0 }
                     // Ultra-fast empty-target or same-schema direct bulk copy (hoists srcCap/srcAux -> 0 readObjSlot calls!)
-                    let canTryClone = dstSid == js_cage.SCHEMA_EMPTY && !hasSymKeys && objProtoClean &&
-                                      vm.h.schemas[int(srcSid)].protoOff == vm.h.objectProtoOff &&
+                    let dstEmptyMatch = (dstSid == js_cage.SCHEMA_EMPTY && vm.h.schemas[int(srcSid)].protoOff == vm.h.objectProtoOff) ||
+                                        (dstProto == u32(0) && vm.h.schemas[int(dstSid)].propCount == u16(0) && vm.h.schemas[int(srcSid)].protoOff == u32(0))
+                    let canTryClone = dstEmptyMatch && !hasSymKeys && objProtoClean &&
                                       !vm.isHiddenKey(srcOff, vm.symConstructor) && kn > 0 &&
                                       vm.h.lookupSchemaSlot(srcSid, vm.symProto) < 0
                     let canTrySame = !canTryClone && dstSid == srcSid && dstIsPlain && !hasSymKeys && !checkHidden &&

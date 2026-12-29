@@ -92,6 +92,22 @@ fn gcPokeU64(p: ptr, qIdx: int, v: u64) {
 
 fn emitSyscall(b: mut &x64_v3.Buf) { b.u8(0x0F); b.u8(0x05) }
 fn emitPause(b: mut &x64_v3.Buf) { b.u8(0xF3); b.u8(0x90) }
+fn emitPrefetchW(b: mut &x64_v3.Buf, base: int) {
+    if base >= 8 { b.u8(0x41) }
+    b.u8(0x0F); b.u8(0x0D)
+    let bm = base & 7
+    if bm == 5 { b.u8(0x4D); b.u8(0) }
+    else if bm == 4 { b.u8(0x0C); b.u8(0x24) }
+    else { b.u8(byte(0x08 | bm)) }
+}
+fn emitPrefetchWDisp8(b: mut &x64_v3.Buf, base: int, disp: int) {
+    if base >= 8 { b.u8(0x41) }
+    b.u8(0x0F); b.u8(0x0D)
+    let bm = base & 7
+    b.u8(byte(0x48 | bm))
+    if bm == 4 { b.u8(0x24) }
+    b.u8(byte(disp & 0xFF))
+}
 
 fn emitBt64RR(b: mut &x64_v3.Buf, dst: int, bitReg: int) {
     var rex = 0x48
@@ -647,6 +663,12 @@ pub fn buildGcX64(immixBase: u32, firstUserSchema: u32, schemaArray: u32, cardBa
     //   8 -> Concurrent Worker Spin+Futex Wait (Dekker seq_cst)
     //   9 -> Concurrent Worker Atomic Command Publish + Futex Wake
     //  10 -> Native Immix Block Sweep (hardware POPCNT + descending run coalesce + optional bitmap bzero)
+    //  11 -> Native Dict Get (64-bit open-addressed probe, zero C calls per probe)
+    //  12 -> Native Dict Set fast path (non-rehash probe + insert/update, returns 1 or 0 if rehash needed)
+    b.cmpImm(x64_v3.RCX, 11)
+    let pToDictGet = b.jccRel32(x64_v3.CC_E)
+    b.cmpImm(x64_v3.RCX, 12)
+    let pToDictSet = b.jccRel32(x64_v3.CC_E)
     b.cmpImm(x64_v3.RCX, 2)
     let pToMajorSweep = b.jccRel32(x64_v3.CC_E)
     b.cmpImm(x64_v3.RCX, 3)
@@ -950,15 +972,62 @@ pub fn buildGcX64(immixBase: u32, firstUserSchema: u32, schemaArray: u32, cardBa
     b.test32RR(x64_v3.RDI, x64_v3.RDI)
     let pSsVecNoDead = b.jccRel32(x64_v3.CC_E)
 
-    // Prefetch hstrLinks & hstrFlat 32 slots ahead when dead strings exist in this 8-slot chunk
+    // PrefetchW hstrLinks 32 slots ahead; ONLY prefetch hstrFlat if any of the 8 slots is HSTR_FLAT_CACHED!
     b.movLoad64(x64_v3.RDX, x64_v3.R12, 88) // hstrLinksAddr
     b.testRR(x64_v3.RDX, x64_v3.RDX)
     let pSsNoPfL = b.jccRel32(x64_v3.CC_E)
     b.leaMem(x64_v3.RAX, x64_v3.RBX, 32)
     b.shlImm(x64_v3.RAX, 4)
-    b.prefetcht0Sib(x64_v3.RDX, x64_v3.RAX, 1, 0)
-    b.prefetcht0Sib(x64_v3.RDX, x64_v3.RAX, 1, 64)
+    b.addRR(x64_v3.RDX, x64_v3.RAX)
+    emitPrefetchW(mut &b, x64_v3.RDX)
+    emitPrefetchWDisp8(mut &b, x64_v3.RDX, 64)
     b.patchRel32(pSsNoPfL, b.pos())
+
+    b.movLoad64Sib(x64_v3.RCX, x64_v3.R13, x64_v3.RBX, 1, 0) // 8 bytes of hstrFlags[cur..cur+7]
+    // Ultra-fast 8-pure-dead-rope batch path (all 8 dead, no hstrSym, all pure unflattened non-slice ropes!)
+    b.cmp32Imm(x64_v3.RDI, 0xFF)
+    let pSsNotBatch8 = b.jccRel32(x64_v3.CC_NE)
+    b.testRR(x64_v3.R15, x64_v3.R15) // hstrSym == 0?
+    let pSsNotBatch8Sym = b.jccRel32(x64_v3.CC_NE)
+    b.movImm64(x64_v3.RAX, ~u64(0x5B5B5B5B5B5B5B5B)) // 0xA4A4... (HSTR_SLICE | HSTR_FLAT_CACHED | HSTR_ROPE)
+    b.andRR(x64_v3.RAX, x64_v3.RCX)
+    b.movImm64(x64_v3.RDX, u64(0x0404040404040404))
+    b.cmpRR(x64_v3.RAX, x64_v3.RDX)
+    let pSsNotBatch8Fl = b.jccRel32(x64_v3.CC_NE)
+    // All 8 slots are pure dead ropes: zero hstrInfo (1 AVX2 store), hstrFlags (1 qword store), 8 hstrLinks, emit 8 ids!
+    b.vmovupdYmmStoreSib(x64_v3.R14, x64_v3.RBX, 4, 0, 4) // hstrInfo[cur..cur+7] = 0
+    b.xor32RR(x64_v3.RAX, x64_v3.RAX)
+    b.movStore64Sib(x64_v3.R13, x64_v3.RBX, 1, 0, x64_v3.RAX) // hstrFlags[cur..cur+7] = 0
+    b.movLoad64(x64_v3.RDX, x64_v3.R12, 88) // hstrLinksAddr
+    b.testRR(x64_v3.RDX, x64_v3.RDX)
+    let pSsB8NoLnk = b.jccRel32(x64_v3.CC_E)
+    b.movRR(x64_v3.RSI, x64_v3.RBX); b.shlImm(x64_v3.RSI, 4); b.addRR(x64_v3.RDX, x64_v3.RSI)
+    b.movStore64(x64_v3.RDX, 0, x64_v3.RAX); b.movStore64(x64_v3.RDX, 16, x64_v3.RAX)
+    b.movStore64(x64_v3.RDX, 32, x64_v3.RAX); b.movStore64(x64_v3.RDX, 48, x64_v3.RAX)
+    b.movStore64(x64_v3.RDX, 64, x64_v3.RAX); b.movStore64(x64_v3.RDX, 80, x64_v3.RAX)
+    b.movStore64(x64_v3.RDX, 96, x64_v3.RAX); b.movStore64(x64_v3.RDX, 112, x64_v3.RAX)
+    b.patchRel32(pSsB8NoLnk, b.pos())
+    b.movLoad64(x64_v3.RDX, x64_v3.R12, 32) // deadRopeBuf
+    b.leaSib(x64_v3.RDX, x64_v3.RDX, x64_v3.R8, 4, 0)
+    b.mov32RR(x64_v3.RAX, x64_v3.RBX)
+    b.movStore32(x64_v3.RDX, 0, x64_v3.RAX); b.add32Imm(x64_v3.RAX, 1)
+    b.movStore32(x64_v3.RDX, 4, x64_v3.RAX); b.add32Imm(x64_v3.RAX, 1)
+    b.movStore32(x64_v3.RDX, 8, x64_v3.RAX); b.add32Imm(x64_v3.RAX, 1)
+    b.movStore32(x64_v3.RDX, 12, x64_v3.RAX); b.add32Imm(x64_v3.RAX, 1)
+    b.movStore32(x64_v3.RDX, 16, x64_v3.RAX); b.add32Imm(x64_v3.RAX, 1)
+    b.movStore32(x64_v3.RDX, 20, x64_v3.RAX); b.add32Imm(x64_v3.RAX, 1)
+    b.movStore32(x64_v3.RDX, 24, x64_v3.RAX); b.add32Imm(x64_v3.RAX, 1)
+    b.movStore32(x64_v3.RDX, 28, x64_v3.RAX)
+    b.addImm(x64_v3.R8, 8)
+    let pSsB8Done = b.jmpRel32()
+
+    let ssSlowChunk = b.pos()
+    b.patchRel32(pSsNotBatch8, ssSlowChunk)
+    b.patchRel32(pSsNotBatch8Sym, ssSlowChunk)
+    b.patchRel32(pSsNotBatch8Fl, ssSlowChunk)
+    b.movImm64(x64_v3.RAX, u64(0x2020202020202020))
+    b.testRR(x64_v3.RCX, x64_v3.RAX)
+    let pSsNoPfF0 = b.jccRel32(x64_v3.CC_E)
     b.movLoad64(x64_v3.RDX, x64_v3.R12, 80) // hstrFlatAddr
     b.testRR(x64_v3.RDX, x64_v3.RDX)
     let pSsNoPfF = b.jccRel32(x64_v3.CC_E)
@@ -966,6 +1035,7 @@ pub fn buildGcX64(immixBase: u32, firstUserSchema: u32, schemaArray: u32, cardBa
     b.shlImm(x64_v3.RAX, 4)
     b.prefetcht0Sib(x64_v3.RDX, x64_v3.RAX, 1, 0)
     b.prefetcht0Sib(x64_v3.RDX, x64_v3.RAX, 1, 64)
+    b.patchRel32(pSsNoPfF0, b.pos())
     b.patchRel32(pSsNoPfF, b.pos())
 
     var ssUnusedCap: []int = []
@@ -982,6 +1052,7 @@ pub fn buildGcX64(immixBase: u32, firstUserSchema: u32, schemaArray: u32, cardBa
     let ssVecAdv = b.pos()
     b.patchRel32(pSsVecAllEmpty, ssVecAdv)
     b.patchRel32(pSsVecNoDead, ssVecAdv)
+    b.patchRel32(pSsB8Done, ssVecAdv)
     b.addImm(x64_v3.RBX, 8)
     b.patchRel32(b.jmpRel32(), ssVecLoop)
 
@@ -1077,11 +1148,11 @@ pub fn buildGcX64(immixBase: u32, firstUserSchema: u32, schemaArray: u32, cardBa
     b.movLoad32Sib(x64_v3.RAX, x64_v3.R14, x64_v3.RBX, 4, 64) // id = pool[16+k]
     b.cmp32Imm(x64_v3.RAX, 67108864)
     let pFrFastNext = b.jccRel32(x64_v3.CC_AE)
-    // Prefetch k+16 only when k+16 is also a rope (hides full DRAM RFO latency on hstrLinks!)
-    b.leaMem(x64_v3.RDX, x64_v3.RBX, 16)
+    // PrefetchW k+24 only when k+24 is also a rope (write-intent RFO hides DRAM latency on hstrLinks!)
+    b.leaMem(x64_v3.RDX, x64_v3.RBX, 24)
     b.cmpRR(x64_v3.RDX, x64_v3.RBP)
     let pFrNoPf = b.jccRel32(x64_v3.CC_GE)
-    b.movzx8Mem(x64_v3.RSI, x64_v3.RCX, 404) // 16*24 + 20
+    b.movzx8Mem(x64_v3.RSI, x64_v3.RCX, 596) // 24*24 + 20
     b.test32Imm(x64_v3.RSI, 4)
     let pFrNoPf1 = b.jccRel32(x64_v3.CC_E)
     b.movLoad32Sib(x64_v3.RSI, x64_v3.R14, x64_v3.RDX, 4, 64)
@@ -1090,9 +1161,9 @@ pub fn buildGcX64(immixBase: u32, firstUserSchema: u32, schemaArray: u32, cardBa
     b.movRR(x64_v3.RDX, x64_v3.RSI)
     b.shlImm(x64_v3.RDX, 4)
     b.addRR(x64_v3.RDX, x64_v3.R15)
-    b.prefetcht0(x64_v3.RDX, 0)
+    emitPrefetchW(mut &b, x64_v3.RDX)
     b.leaSib(x64_v3.RDX, x64_v3.R13, x64_v3.RSI, 1, 0)
-    b.prefetcht0(x64_v3.RDX, 0)
+    emitPrefetchW(mut &b, x64_v3.RDX)
     let frNoPf = b.pos()
     b.patchRel32(pFrNoPf, frNoPf)
     b.patchRel32(pFrNoPf1, frNoPf)
@@ -2619,6 +2690,156 @@ pub fn buildGcX64(immixBase: u32, firstUserSchema: u32, schemaArray: u32, cardBa
     b.pop(x64_v3.R12); b.pop(x64_v3.RBP); b.pop(x64_v3.RBX)
     b.xor32RR(x64_v3.RAX, x64_v3.RAX); b.ret()
 
+    // =========================================================================
+    // Mode 11: Native x86-64 Dict Get (RCX == 11)
+    //   Args: RDI=cageAddr, RSI=objOff(u32), RDX=symId(u32), RCX=11
+    //   Returns: RAX=val (or JS_HOLE 0x7FFB000000000005). Caller-saved regs only!
+    // =========================================================================
+    while (b.pos() & 15) != 0 { b.u8(0x90) }
+    let offDictGet = b.pos()
+    b.patchRel32(pToDictGet, offDictGet)
+    b.movImm64(x64_v3.R10, js_val.JS_HOLE)
+    b.movLoad32Sib(x64_v3.RAX, x64_v3.RDI, x64_v3.RSI, 1, 4) // rawAux
+    b.and32Imm(x64_v3.RAX, -8) // AUX_OFF_MASK (0xFFFFFFF8)
+    b.test32RR(x64_v3.RAX, x64_v3.RAX)
+    let pDgHole0 = b.jccRel32(x64_v3.CC_E)
+    b.movLoad32Sib(x64_v3.RCX, x64_v3.RDI, x64_v3.RAX, 1, 4) // capWords
+    b.shr32Imm(x64_v3.RCX, 1) // buckets
+    b.test32RR(x64_v3.RCX, x64_v3.RCX)
+    let pDgHole1 = b.jccRel32(x64_v3.CC_LE)
+    b.leaSib(x64_v3.R8, x64_v3.RDI, x64_v3.RAX, 1, 8) // basePtr = cage + auxOff + 8
+    b.leaMem(x64_v3.R9, x64_v3.RCX, -1)               // mask = buckets - 1
+    b.movImm64(x64_v3.RAX, u64(2654435761))
+    b.imul64RR(x64_v3.RAX, x64_v3.RDX)
+    b.shrImm(x64_v3.RAX, 16)
+    b.and32RR(x64_v3.RAX, x64_v3.R9) // idx
+    b.and32Imm(x64_v3.RDX, 0x7FFFFFFF) // symInt
+    b.movImm64(x64_v3.R11, js_val.TAG_HSTR)
+    b.orRR(x64_v3.R11, x64_v3.RDX) // visibleKey = valSymStr(symId)
+    b.movImm64(x64_v3.RDI, js_val.TAG_HSTR | u64(0x100000000))
+    b.orRR(x64_v3.RDI, x64_v3.RDX) // hiddenKey = valSymStr(symId) | DICT_HIDDEN
+    let dgLoop = b.pos()
+    b.movRR(x64_v3.RDX, x64_v3.RAX)
+    b.shlImm(x64_v3.RDX, 4)
+    b.movLoad64Sib(x64_v3.RSI, x64_v3.R8, x64_v3.RDX, 1, 0)
+    b.cmpRR(x64_v3.RSI, x64_v3.R11)
+    let pDgHit0 = b.jccRel32(x64_v3.CC_E)
+    b.cmpRR(x64_v3.RSI, x64_v3.R10)
+    let pDgHole2 = b.jccRel32(x64_v3.CC_E)
+    b.cmpRR(x64_v3.RSI, x64_v3.RDI)
+    let pDgHit1 = b.jccRel32(x64_v3.CC_E)
+    b.add32Imm(x64_v3.RAX, 1)
+    b.and32RR(x64_v3.RAX, x64_v3.R9)
+    b.sub32Imm(x64_v3.RCX, 1)
+    b.patchRel32(b.jccRel32(x64_v3.CC_NE), dgLoop)
+    let dgHole = b.pos()
+    b.patchRel32(pDgHole0, dgHole)
+    b.patchRel32(pDgHole1, dgHole)
+    b.patchRel32(pDgHole2, dgHole)
+    b.movRR(x64_v3.RAX, x64_v3.R10)
+    b.ret()
+    let dgHit = b.pos()
+    b.patchRel32(pDgHit0, dgHit)
+    b.patchRel32(pDgHit1, dgHit)
+    b.movLoad64Sib(x64_v3.RAX, x64_v3.R8, x64_v3.RDX, 1, 8)
+    b.ret()
+
+    // =========================================================================
+    // Mode 12: Native x86-64 Dict Set Fast Path (RCX == 12)
+    //   Args: RDI=cageAddr, RSI=(objOff | (symId<<32)), RDX=val(u64), RCX=12
+    //   Returns: RAX=1 if written, 0 if rehash needed (fallback to Lexell).
+    // =========================================================================
+    while (b.pos() & 15) != 0 { b.u8(0x90) }
+    let offDictSet = b.pos()
+    b.patchRel32(pToDictSet, offDictSet)
+    b.push(x64_v3.RBX); b.push(x64_v3.RBP); b.push(x64_v3.R12)
+    b.mov32RR(x64_v3.RBX, x64_v3.RSI) // RBX = objOff (zero-extended)
+    b.shrImm(x64_v3.RSI, 32)          // RSI = symId
+    b.movLoad32Sib(x64_v3.RAX, x64_v3.RDI, x64_v3.RBX, 1, 4) // rawAux
+    b.and32Imm(x64_v3.RAX, -8) // AUX_OFF_MASK (0xFFFFFFF8)
+    b.test32RR(x64_v3.RAX, x64_v3.RAX)
+    let pDsRehash0 = b.jccRel32(x64_v3.CC_E)
+    b.movLoad32Sib(x64_v3.RCX, x64_v3.RDI, x64_v3.RAX, 1, 4) // capWords
+    b.shr32Imm(x64_v3.RCX, 1) // buckets
+    b.test32RR(x64_v3.RCX, x64_v3.RCX)
+    let pDsRehash1 = b.jccRel32(x64_v3.CC_LE)
+    b.movLoad32Sib(x64_v3.R8, x64_v3.RDI, x64_v3.RBX, 1, 8) // usedCount
+    b.leaMem(x64_v3.R9, x64_v3.R8, 1)
+    b.shl32Imm(x64_v3.R9, 2) // (usedCount + 1) * 4
+    b.leaSib(x64_v3.R10, x64_v3.RCX, x64_v3.RCX, 2, 0) // buckets * 3
+    b.cmp32RR(x64_v3.R9, x64_v3.R10)
+    let pDsRehash2 = b.jccRel32(x64_v3.CC_AE)
+
+    b.leaSib(x64_v3.R8, x64_v3.RDI, x64_v3.RAX, 1, 8) // basePtr = cage + auxOff + 8
+    b.leaMem(x64_v3.R9, x64_v3.RCX, -1)               // mask = buckets - 1
+    b.movImm64(x64_v3.RAX, u64(2654435761))
+    b.imul64RR(x64_v3.RAX, x64_v3.RSI)
+    b.shrImm(x64_v3.RAX, 16)
+    b.and32RR(x64_v3.RAX, x64_v3.R9) // idx
+    b.and32Imm(x64_v3.RSI, 0x7FFFFFFF) // symInt
+    b.movImm64(x64_v3.R10, js_val.TAG_HSTR)
+    b.orRR(x64_v3.R10, x64_v3.RSI) // visibleKey
+    b.movImm64(x64_v3.R12, js_val.TAG_HSTR | u64(0x100000000))
+    b.orRR(x64_v3.R12, x64_v3.RSI) // hiddenKey
+    b.movImm64(x64_v3.RBP, js_val.JS_HOLE)
+    b.movImm64(x64_v3.R11, ~u64(0)) // firstTomb = -1
+
+    let dsLoop = b.pos()
+    b.movRR(x64_v3.RSI, x64_v3.RAX)
+    b.shlImm(x64_v3.RSI, 4)
+    b.movLoad64Sib(x64_v3.RSI, x64_v3.R8, x64_v3.RSI, 1, 0)
+    b.cmpRR(x64_v3.RSI, x64_v3.R10)
+    let pDsFound0 = b.jccRel32(x64_v3.CC_E)
+    b.cmpRR(x64_v3.RSI, x64_v3.RBP)
+    let pDsEmpty = b.jccRel32(x64_v3.CC_E)
+    b.cmpRR(x64_v3.RSI, x64_v3.R12)
+    let pDsFound1 = b.jccRel32(x64_v3.CC_E)
+    // Check JS_TOMBSTONE (JS_HOLE - 1) if firstTomb < 0
+    b.testRR(x64_v3.R11, x64_v3.R11)
+    let pDsNotTomb = b.jccRel32(x64_v3.CC_NS)
+    b.addImm(x64_v3.RSI, 1)
+    b.cmpRR(x64_v3.RSI, x64_v3.RBP)
+    let pDsNotTomb2 = b.jccRel32(x64_v3.CC_NE)
+    b.movRR(x64_v3.R11, x64_v3.RAX)
+    let dsNext = b.pos()
+    b.patchRel32(pDsNotTomb, dsNext)
+    b.patchRel32(pDsNotTomb2, dsNext)
+    b.add32Imm(x64_v3.RAX, 1)
+    b.and32RR(x64_v3.RAX, x64_v3.R9)
+    b.sub32Imm(x64_v3.RCX, 1)
+    b.patchRel32(b.jccRel32(x64_v3.CC_NE), dsLoop)
+    // Table full without hole (all tombstones?): fallback to Lexell
+    let dsRehash = b.pos()
+    b.patchRel32(pDsRehash0, dsRehash)
+    b.patchRel32(pDsRehash1, dsRehash)
+    b.patchRel32(pDsRehash2, dsRehash)
+    b.xor32RR(x64_v3.RAX, x64_v3.RAX)
+    b.pop(x64_v3.R12); b.pop(x64_v3.RBP); b.pop(x64_v3.RBX); b.ret()
+
+    // Existing key found at idx (RAX): overwrite val only!
+    let dsFound = b.pos()
+    b.patchRel32(pDsFound0, dsFound)
+    b.patchRel32(pDsFound1, dsFound)
+    b.shlImm(x64_v3.RAX, 4)
+    b.movStore64Sib(x64_v3.R8, x64_v3.RAX, 1, 8, x64_v3.RDX)
+    b.movImm32(x64_v3.RAX, 1)
+    b.pop(x64_v3.R12); b.pop(x64_v3.RBP); b.pop(x64_v3.RBX); b.ret()
+
+    // Empty slot found at idx (RAX): insert at firstTomb (R11) if >= 0 else idx!
+    b.patchRel32(pDsEmpty, b.pos())
+    b.testRR(x64_v3.R11, x64_v3.R11)
+    let pDsUseIdx = b.jccRel32(x64_v3.CC_S)
+    b.movRR(x64_v3.RAX, x64_v3.R11)
+    b.patchRel32(pDsUseIdx, b.pos())
+    b.shlImm(x64_v3.RAX, 4)
+    b.movStore64Sib(x64_v3.R8, x64_v3.RAX, 1, 0, x64_v3.R10)
+    b.movStore64Sib(x64_v3.R8, x64_v3.RAX, 1, 8, x64_v3.RDX)
+    b.movLoad32Sib(x64_v3.RCX, x64_v3.RDI, x64_v3.RBX, 1, 8)
+    b.add32Imm(x64_v3.RCX, 1)
+    b.movStore32Sib(x64_v3.RDI, x64_v3.RBX, 1, 8, x64_v3.RCX)
+    b.movImm32(x64_v3.RAX, 1)
+    b.pop(x64_v3.R12); b.pop(x64_v3.RBP); b.pop(x64_v3.RBX); b.ret()
+
     if len(b.bytes) > GC_CODE_BYTES { panic("js_gc_x64: GC code buffer overflow") }
 
     // Strict W^X emission via dual-mapped memfd_create (unmap RW immediately after copy; pure Lexell fallback on failure)
@@ -2706,6 +2927,15 @@ pub fn (g: &GcX64) runDrainLeftRope(dctxAddr: int): int {
 pub fn (g: &GcX64) runSweepImmix(isctxAddr: int): int {
     if isNull(g.code) { return 1 }
     return cCallGc4(g.code, isctxAddr, 0, 0, 10)
+}
+
+pub fn (g: &GcX64) runDictGet(cageAddr: int, objOff: u32, symId: js_val.SymId): js_val.JsVal {
+    return js_val.intBitsToU64(cCallGc4(g.code, cageAddr, int(objOff), int(symId), 11))
+}
+
+pub fn (g: &GcX64) runDictSet(cageAddr: int, objOff: u32, symId: js_val.SymId, val: js_val.JsVal): int {
+    let packed = js_val.u64BitsToInt(u64(objOff) | (u64(symId) << 32))
+    return cCallGc4(g.code, cageAddr, packed, js_val.u64BitsToInt(val), 12)
 }
 
 fn (g: mut &GcX64) ensureWorkerSpawned(): bool {
