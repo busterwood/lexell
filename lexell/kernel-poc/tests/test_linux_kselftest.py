@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Upstream Linux kselftest & musl/POSIX conformance runner (Batches 1-7) for LexKernel.
+"""Upstream Linux kselftest & musl/POSIX conformance runner (Batches 1-8) for LexKernel.
 
 Compiles upstream Linux tools/testing/selftests C tests, musl libc-test cases,
 and focused syscall conformance tests under tests/kselftest/ and executes them
@@ -675,6 +675,158 @@ CASES: tuple[KselftestCase, ...] = (
         gate=False,
         note="1/3 pass (multi-process fork shared writes + SHM_RDONLY SIGSEGV pass); shmctl(IPC_SET) does not update mode (0600 vs 0640) and shmctl(-1) triggers trap=12 (conversion out of range at shm.lxl:271)",
     ),
+    # --- Batch 8: Signal Waiting, Timers, Clocks & Futex Robustness ---
+    # Note: timers/nanosleep.c and timers/nsleep-lat.c are vendored under
+    # tests/kselftest/timers/, but excluded from CASES because LexKernel's
+    # clock_nanosleep(CLOCK_REALTIME, TIMER_ABSTIME, ...) compares epoch
+    # CLOCK_REALTIME against monotonic uptime and sleeps ~56 years (hangs).
+    # sig_timers_nanosleep_clocks tests this bug safely via a fork watchdog.
+    KselftestCase(
+        name="timers_set_timer_lat",
+        sources=("timers/set-timer-lat.c",),
+        compiler="gcc",
+        cflags=("-lrt", "-lpthread"),
+        timeout=120.0,
+        gate=False,
+        note="23 pass, 7 fail: CLOCK_REALTIME/MONOTONIC/BOOTTIME timers fire early (timer_fired_early=1); CLOCK_TAI timer_create() fails",
+    ),
+    KselftestCase(
+        name="futex_wait_private_mapped_file",
+        sources=("futex/functional/futex_wait_private_mapped_file.c",),
+        compiler="gcc",
+        cflags=("-D_GNU_SOURCE", "-pthread", "-Ifutex/include"),
+        gate=True,
+        note="1/1 private mapped file futex_wait/futex_wake passes",
+    ),
+    KselftestCase(
+        name="futex_wait_uninitialized_heap",
+        sources=("futex/functional/futex_wait_uninitialized_heap.c",),
+        compiler="gcc",
+        cflags=("-D_GNU_SOURCE", "-Wl,-no-as-needed", "-pthread", "-lgcc_s", "-Ifutex/include"),
+        gate=True,
+        note="1/1 uninitialized anonymous mmap zero-page futex_wait passes",
+    ),
+    KselftestCase(
+        name="futex_requeue_pi_signal_restart",
+        sources=("futex/functional/futex_requeue_pi_signal_restart.c",),
+        compiler="gcc",
+        cflags=("-D_GNU_SOURCE", "-pthread", "-Ifutex/include"),
+        timeout=30.0,
+        gate=False,
+        note="Fails at pthread_create(SCHED_FIFO): returns EINVAL (22) instead of running/hitting FUTEX_LOCK_PI -ENOSYS",
+    ),
+    KselftestCase(
+        name="futex_robust_list",
+        sources=("futex/functional/robust_list.c",),
+        compiler="gcc",
+        cflags=("-D_GNU_SOURCE", "-pthread", "-ldl", "-Ifutex/include"),
+        args=(
+            "-T", "test_robustness",
+            "-T", "test_get_robust_list_child",
+            "-T", "test_set_list_op_pending",
+            "-T", "test_robust_list_multiple_elements",
+            "-T", "test_circular_list",
+        ),
+        timeout=30.0,
+        gate=True,
+        note="6 pass (set_robust_list invalid size, get_robust_list self), 6 skip (FUTEX_ROBUST_UNLOCK/vDSO); excludes hanging clone(CLONE_VM|SIGCHLD) cases",
+    ),
+    KselftestCase(
+        name="libc_test_pthread_robust",
+        sources=("libc-test/pthread_robust.c", "libc-test/print.c"),
+        compiler="gcc",
+        cflags=("-Ilibc-test", "-pthread"),
+        gate=False,
+        note="musl libc-test pthread_robust.c: pi==0 (non-PI) passes; pi==1 (PTHREAD_PRIO_INHERIT) fails EOPNOTSUPP (95) -> EINVAL (22)",
+    ),
+    KselftestCase(
+        name="libc_test_pthread_robust_detach",
+        sources=("libc-test/pthread-robust-detach.c", "libc-test/print.c"),
+        compiler="gcc",
+        cflags=("-Ilibc-test", "-pthread"),
+        gate=True,
+        note="musl libc-test pthread-robust-detach.c passes cleanly (non-pshared + pshared detached EOWNERDEAD)",
+    ),
+    KselftestCase(
+        name="libc_test_clock_gettime",
+        sources=("libc-test/clock_gettime.c", "libc-test/print.c"),
+        compiler="gcc",
+        cflags=("-Ilibc-test",),
+        gate=True,
+        note="musl libc-test clock_gettime.c passes cleanly",
+    ),
+    KselftestCase(
+        name="libc_test_time",
+        sources=("libc-test/time.c", "libc-test/print.c"),
+        compiler="gcc",
+        cflags=("-Ilibc-test",),
+        gate=True,
+        note="musl libc-test time.c passes cleanly",
+    ),
+    KselftestCase(
+        name="libc_test_sigaltstack",
+        sources=("libc-test/sigaltstack.c", "libc-test/print.c"),
+        compiler="gcc",
+        cflags=("-Ilibc-test",),
+        gate=False,
+        note="musl libc-test sigaltstack.c: sigaltstack accepts invalid ss_flags=-1 (0 vs EINVAL)",
+    ),
+    KselftestCase(
+        name="libc_test_sigprocmask_internal",
+        sources=("libc-test/sigprocmask-internal.c", "libc-test/print.c"),
+        compiler="gcc",
+        cflags=("-Ilibc-test",),
+        gate=True,
+        note="musl libc-test sigprocmask-internal.c passes cleanly",
+    ),
+    KselftestCase(
+        name="sig_timers_sig_wait",
+        sources=("sig_timers/sig_wait_test.c",),
+        compiler="gcc",
+        cflags=(),
+        gate=False,
+        note="2/3 pass (pause + rt_sigsuspend pass); rt_sigtimedwait si_pid==0 on kill() and SYS_rt_sigqueueinfo (129) returns -ENOSYS",
+    ),
+    KselftestCase(
+        name="sig_timers_nanosleep_clocks",
+        sources=("sig_timers/nanosleep_clocks_test.c",),
+        compiler="gcc",
+        cflags=(),
+        gate=False,
+        note="1/3 pass (time + gettimeofday pass); clock_nanosleep ignores bad/cputime clockids, wakes early on MONOTONIC ABSTIME, hangs on REALTIME ABSTIME, and fails to populate rem on EINTR",
+    ),
+    KselftestCase(
+        name="sig_timers_alarm_itimer",
+        sources=("sig_timers/alarm_itimer_test.c",),
+        compiler="gcc",
+        cflags=(),
+        gate=True,
+        note="2/3 pass (ITIMER_REAL + alarm pass), 1 skip (ITIMER_VIRTUAL unsupported -EINVAL)",
+    ),
+    KselftestCase(
+        name="sig_timers_timerfd",
+        sources=("sig_timers/timerfd_test.c",),
+        compiler="gcc",
+        cflags=(),
+        gate=True,
+        note="3/3 pass (timerfd_create/settime/gettime flags, errors, periodic poll/epoll, TFD_TIMER_ABSTIME)",
+    ),
+    KselftestCase(
+        name="sig_timers_posix_timer",
+        sources=("sig_timers/posix_timer_test.c",),
+        compiler="gcc",
+        cflags=("-pthread",),
+        gate=True,
+        note="3/3 pass (timer_create/settime/gettime/getoverrun/delete, ABSTIME, SIGEV_NONE/SIGNAL/THREAD_ID, overrun, errors)",
+    ),
+    KselftestCase(
+        name="sig_timers_robust_list",
+        sources=("sig_timers/robust_list_test.c",),
+        compiler="gcc",
+        cflags=("-pthread",),
+        gate=False,
+        note="2/3 pass (query other thread + EPERM + FUTEX_OWNER_DIED on pthread exit pass); get_robust_list(-1) triggers trap=12 conversion out of range at syscall.lxl:8041",
+    ),
 )
 
 
@@ -789,6 +941,12 @@ def parse_output(case: KselftestCase, rc: int, elapsed: float, output: str) -> R
     elif case.name == "x86_syscall_nt":
         summary.passed = sum(1 for l in output.splitlines() if l.startswith("[OK]"))
         summary.failed = sum(1 for l in output.splitlines() if l.startswith("[FAIL]"))
+    elif case.name == "timers_set_timer_lat":
+        summary.passed = sum(1 for l in output.splitlines() if l.strip().endswith("[OK]"))
+        for l in output.splitlines():
+            if l.strip().endswith("[FAILED]"):
+                summary.failed += 1
+                summary.failures.append(l.strip())
     elif case.name == "mm_va_high_addr_switch":
         summary.passed = sum(1 for l in output.splitlines() if l.endswith(" - OK"))
         for l in output.splitlines():
@@ -875,7 +1033,7 @@ def run_case(case: KselftestCase, bin_path: Path, build_dir: Path, *, no_kvm: bo
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run upstream Linux kselftests (Batches 1-7) on LexKernel.")
+    parser = argparse.ArgumentParser(description="Run upstream Linux kselftests (Batches 1-8) on LexKernel.")
     parser.add_argument("--only", action="append", default=[], help="Run only named test(s)")
     parser.add_argument("--strict", action="store_true",
                         help="Fail if any diagnostic/bug-finding upstream test fails")
