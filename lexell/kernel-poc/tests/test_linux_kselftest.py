@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Upstream Linux kselftest & musl/POSIX conformance runner (Batches 1-3) for LexKernel.
+"""Upstream Linux kselftest & musl/POSIX conformance runner (Batches 1-4) for LexKernel.
 
 Compiles upstream Linux tools/testing/selftests C tests, musl libc-test cases,
 and focused syscall conformance tests under tests/kselftest/ and executes them
@@ -342,6 +342,71 @@ CASES: tuple[KselftestCase, ...] = (
         gate=False,
         note="musl libc-test stat.c: stat('.') and stat('/dev/null') pass; tmpfile() unlinked fstat fails st_size==5 (0 vs 5) on VFS",
     ),
+    # --- Batch 4: core file I/O, vectored I/O, seek, copy & sync ---
+    KselftestCase(
+        name="fs_io_read_write",
+        sources=("fs_io/read_write_pread_pwrite_test.c",),
+        compiler="gcc",
+        cflags=(),
+        gate=False,
+        note="4/8 pass (basic read/write/pread64/pwrite64); pwrite64 ignores O_APPEND, VFS negative-off pread64=0/pwrite64=ENOSPC, pipe pread64/pwrite64=EINVAL vs ESPIPE, ext4 negative-off hits trap=12 EIO",
+    ),
+    KselftestCase(
+        name="fs_io_vectored",
+        sources=("fs_io/vectored_io_test.c",),
+        compiler="gcc",
+        cflags=(),
+        gate=False,
+        note="1/6 pass (VFS readv/writev/preadv/pwritev); ext4 readv/writev/preadv only handle iov[0], preadv2/pwritev2 ignore off=-1, RWF_APPEND, unknown flags (0 vs EOPNOTSUPP), writev(O_RDONLY,0)=0 vs EBADF, pipe preadv*=EINVAL vs ESPIPE/EAGAIN",
+    ),
+    KselftestCase(
+        name="fs_io_lseek",
+        sources=("fs_io/lseek_test.c",),
+        compiler="gcc",
+        cflags=(),
+        gate=False,
+        note="2/6 pass (errors_and_unseekable); lseek fails on offsets >=4GiB (0x100000001) and SEEK_DATA/SEEK_HOLE return EINVAL on both VFS and ext4",
+    ),
+    KselftestCase(
+        name="fs_io_sendfile_copy",
+        sources=("fs_io/sendfile_copy_file_range_test.c",),
+        compiler="gcc",
+        cflags=(),
+        gate=False,
+        note="0/7 pass: sendfile reg->reg works on VFS+ext4 but fails to pipes & cross-FS; copy_file_range fails on ext4 & cross-FS (EXDEV), allows overlap & O_APPEND out_fd, returns EXDEV/EBADF vs EISDIR/EINVAL",
+    ),
+    KselftestCase(
+        name="fs_io_trunc_falloc",
+        sources=("fs_io/truncate_fallocate_test.c",),
+        compiler="gcc",
+        cflags=(),
+        gate=False,
+        note="3/6 pass (truncate/ftruncate + ext4 errors); fallocate rejects KEEP_SIZE/PUNCH_HOLE/ZERO_RANGE on VFS+ext4, VFS truncate(reg/child) returns ENOENT vs ENOTDIR",
+    ),
+    KselftestCase(
+        name="fs_io_sync_fadvise",
+        sources=("fs_io/sync_fadvise_test.c",),
+        compiler="gcc",
+        cflags=(),
+        gate=False,
+        note="0/4 pass: fsync/fdatasync on pipes return 0 vs EINVAL; sync_file_range and fadvise64 act as no-ops returning 0 on bad fd/neg off/len/invalid advice/pipes",
+    ),
+    KselftestCase(
+        name="libc_test_fdopen",
+        sources=("libc-test/fdopen.c", "libc-test/print.c"),
+        compiler="gcc",
+        cflags=("-Ilibc-test",),
+        gate=True,
+        note="musl libc-test fdopen.c passes cleanly (fdopen/write/ftello/fseeko/fgets)",
+    ),
+    KselftestCase(
+        name="libc_test_lseek_large",
+        sources=("libc-test/lseek-large.c", "libc-test/print.c"),
+        compiler="gcc",
+        cflags=("-Ilibc-test",),
+        gate=False,
+        note="musl libc-test lseek-large.c: <=0xffffffff pass; 0x100000001 and 0x1ffffffff fail (-1)",
+    ),
 )
 
 
@@ -462,9 +527,9 @@ def parse_output(case: KselftestCase, rc: int, elapsed: float, output: str) -> R
             if l.endswith(" - FAILED"):
                 summary.failed += 1
                 summary.failures.append(l.strip())
-    elif case.name == "libc_test_stat":
+    elif case.name.startswith("libc_test_"):
         for l in output.splitlines():
-            if " failed:" in l:
+            if " failed:" in l or re.search(r"\.c:\d+:", l):
                 summary.failed += 1
                 summary.failures.append(l.strip())
         if rc == KSFT_PASS and summary.failed == 0:
@@ -536,7 +601,7 @@ def run_case(case: KselftestCase, bin_path: Path, build_dir: Path, *, no_kvm: bo
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run upstream Linux kselftests (Batches 1-3) on LexKernel.")
+    parser = argparse.ArgumentParser(description="Run upstream Linux kselftests (Batches 1-4) on LexKernel.")
     parser.add_argument("--only", action="append", default=[], help="Run only named test(s)")
     parser.add_argument("--strict", action="store_true",
                         help="Fail if any diagnostic/bug-finding upstream test fails")
