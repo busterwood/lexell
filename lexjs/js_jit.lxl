@@ -10397,7 +10397,13 @@ pub fn (jit: mut &JitEngine) drainBgL2Results(vm: mut &js_vm.Vm) {
                 vm.functions[fid].l2Pending = false
                 vm.functions[fid].l2PendingOsr = false
                 if !bgRes.comp.ok {
-                    if !isNull(jit.l2Budgets) { cPokeI32Jit(jit.l2Budgets, fid, 0x3FFFFFFF) }
+                    if bgRes.isColdIcBail && vm.functions[fid].l2Deopts < byte(2) {
+                        vm.functions[fid].l2Deopts += byte(1)
+                        vm.functions[fid].l2Attempted = false
+                        if !isNull(jit.l2Budgets) { cPokeI32Jit(jit.l2Budgets, fid, 32) }
+                    } else if !isNull(jit.l2Budgets) {
+                        cPokeI32Jit(jit.l2Budgets, fid, 0x3FFFFFFF)
+                    }
                     jit.bgL2.putBuf(buf)
                     continue
                 }
@@ -10604,67 +10610,55 @@ pub fn (jit: mut &JitEngine) compileL2Fn(vm: mut &js_vm.Vm, fnId: int, liveFrame
     let useBg = !jit.syncL2 && !js_xray.explainOrIrOn() && !l2Ctx.trace && !l2Ctx.dumpIr &&
                 vm.functions[fnId].l2BgDiscards < byte(2) &&
                 len(vm.functions) >= 16 &&
-                (codeLenBg >= 120 || (len(vm.functions) >= 64 && codeLenBg >= 16) || (jit.l2CompiledCount >= 32 && codeLenBg >= 32)) &&
-                jit.bgL2.inFlight < 224
+                (codeLenBg >= 120 || (len(vm.functions) >= 64 && codeLenBg >= 2) || (jit.l2CompiledCount >= 32 && codeLenBg >= 32)) &&
+                jit.bgL2.inFlight < 480
     let compileGen = vm.functions[fnId].l2CompileGen
     let l2T0 = time.monotonicNs()
     vm.refreshGlobalMutSyms()
-    var job = js_l2.prepareL2Job(vm, &l2Ctx, mut &jit.l2Scratch, fnId, compileGen, baseFrameSz, prevSr, prevL2, !useBg)
-    if !job.ok {
-        jit.l2CompileNs += time.monotonicNs() - l2T0
+    var hasBgRes = false
+    var bgRes = js_l2.failBgRes(fnId, compileGen, baseFrameSz, prevSr, prevL2, "")
+    if useBg {
+        let pl = js_l2.collectL2FrontPlan(vm, &l2Ctx, mut &jit.l2Scratch, fnId)
+        if !pl.ok {
+            jit.l2CompileNs += time.monotonicNs() - l2T0
+            vm.functions[fnId].frameSize = u16(baseFrameSz + prevSr + prevL2)
+            return false
+        }
         vm.functions[fnId].frameSize = u16(baseFrameSz + prevSr + prevL2)
-        let isColdIc = job.reason == "call-meth-ic-state" || job.reason == "ld-prop-ic-state" ||
-                       job.reason == "st-prop-ic-state" || job.reason == "new-call-cold" ||
-                       job.reason == "cold-global-ic"
-        if isColdIc && vm.functions[fnId].l2Deopts < byte(2) {
+        match jit.bgL2.takeBuf(pl.estBytes) {
+            Some(buf0) {
+                var buf = buf0
+                js_l2.encodeL2FrontJob(vm, &l2Ctx, mut &jit.l2Scratch, &pl, compileGen, baseFrameSz, prevSr, prevL2, false, mut &buf)
+                match jit.bgL2.trySubmitBuf(buf) {
+                    None {
+                        vm.functions[fnId].l2Pending = true
+                        if !isNull(jit.fnTable) { js_cage.pokeU64(jit.fnTable, JIT_META_BG_INFLIGHT, u64(jit.bgL2.inFlight)) }
+                        if !isNull(jit.l2Budgets) { cPokeI32Jit(jit.l2Budgets, fnId, if vm.functions[fnId].l2PendingOsr { 256 } else { 512 }) }
+                        jit.l2CompileNs += time.monotonicNs() - l2T0
+                        return false
+                    }
+                    Some(retBuf0) {
+                        var retBuf = retBuf0
+                        vm.functions[fnId].frameSize = u16(baseFrameSz)
+                        let fJob = js_l2.decodeL2FrontJob(mut &retBuf)
+                        jit.bgL2.putBuf(retBuf)
+                        bgRes = js_l2.compileL2FrontJob(fJob)
+                        hasBgRes = true
+                    }
+                }
+            }
+            None { vm.functions[fnId].frameSize = u16(baseFrameSz) }
+        }
+    }
+    if !hasBgRes { bgRes = js_l2.compileL2SyncViaFront(vm, &l2Ctx, mut &jit.l2Scratch, fnId, compileGen, baseFrameSz, prevSr, prevL2) }
+    jit.l2CompileNs += time.monotonicNs() - l2T0
+    if !bgRes.comp.ok {
+        vm.functions[fnId].frameSize = u16(baseFrameSz + prevSr + prevL2)
+        if bgRes.isColdIcBail && vm.functions[fnId].l2Deopts < byte(2) {
             vm.functions[fnId].l2Deopts += byte(1)
             vm.functions[fnId].l2Attempted = false
             if !isNull(jit.l2Budgets) { cPokeI32Jit(jit.l2Budgets, fnId, 32) }
         }
-        if js_l2.traceT2Enabled() {
-            println("  [L2-BAIL] fn#" + intToStr(fnId) + " " + vm.functions[fnId].name + " (" + job.reason + ")")
-        }
-        if js_xray.explainOrIrOn() {
-            js_xray.recordReject(fnId, &vm.functions[fnId].name, &job.reason)
-        }
-        return false
-    }
-    // Mark folded globals & watched upvals BEFORE background dispatch so any main-thread write bumps epochs!
-    for fi in 0..len(job.foldedGlobalSyms) {
-        vm.h.markGlobalSymFolded(job.foldedGlobalSyms[fi])
-    }
-    for wi in 0..len(job.watchedUpvalEnvs) {
-        vm.h.markEnvWatched(job.watchedUpvalEnvs[wi])
-    }
-    if useBg {
-        vm.functions[fnId].frameSize = u16(baseFrameSz + prevSr + prevL2)
-        match jit.bgL2.trySubmit(job) {
-            None {
-                vm.functions[fnId].l2Pending = true
-                if !isNull(jit.fnTable) { js_cage.pokeU64(jit.fnTable, JIT_META_BG_INFLIGHT, u64(jit.bgL2.inFlight)) }
-                if !isNull(jit.l2Budgets) { cPokeI32Jit(jit.l2Budgets, fnId, if vm.functions[fnId].l2PendingOsr { 256 } else { 512 }) }
-                jit.l2CompileNs += time.monotonicNs() - l2T0
-                return false
-            }
-            Some(retJob) {
-                vm.functions[fnId].frameSize = u16(baseFrameSz)
-                var bgRes = js_l2.compileL2Backend(retJob)
-                jit.l2CompileNs += time.monotonicNs() - l2T0
-                if !bgRes.comp.ok {
-                    vm.functions[fnId].frameSize = u16(baseFrameSz + prevSr + prevL2)
-                    return false
-                }
-                js_l2.applyL2BgMuts(vm, &bgRes.muts)
-                var emptyBg: []byte = []
-                let hLenR = len(bgRes.comp.hb.bytes); let cLenR = len(bgRes.comp.cb.bytes)
-                return jit.installL2Result(vm, fnId, baseFrameSz, prevSr, prevL2, mut &bgRes.comp, mut &emptyBg, -1, hLenR, -1, cLenR, true)
-            }
-        }
-    }
-    var bgRes = js_l2.compileL2Backend(job)
-    jit.l2CompileNs += time.monotonicNs() - l2T0
-    if !bgRes.comp.ok {
-        vm.functions[fnId].frameSize = u16(baseFrameSz + prevSr + prevL2)
         if js_l2.traceT2Enabled() {
             println("  [L2-BAIL] fn#" + intToStr(fnId) + " " + vm.functions[fnId].name + " (" + bgRes.comp.reason + ")")
         }

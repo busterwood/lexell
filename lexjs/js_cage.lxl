@@ -1018,7 +1018,7 @@ pub fn newHeap(): Heap {
         freeArrayBufs: withCapacity(16),
         abPool: withCapacity(16),
         abPoolBytes: 0,
-        abGcThresh: 8 * 1024 * 1024,
+        abGcThresh: 24 * 1024 * 1024,
         abLiveBytes: 0,
         sweptArrayBufs: 0,
         biPool: withCapacity(16),
@@ -2064,10 +2064,11 @@ pub fn (h: mut &Heap) writeInlineProp(off: u32, slot: int, v: js_val.JsVal) {
 }
 
 // Branchless-style card table write barrier (1 byte per 512B of cage: bit 0 = Minor GC, bit 1 = Incremental Major GC)
+// NOTE: All writes during GC_MARK MUST be unconditional stores (no read-before-write skip) so x86-64 TSO
+// store-load reordering can NEVER race with concWorker's atomic `lock and [card], ~dirtyMask` preclean!
 pub fn (h: mut &Heap) cardMark(objOff: u32) {
     if objOff >= IMMIX_BASE && objOff < OLD_VAR_BASE {
-        let cOff = CARD_BASE + (objOff >> CARD_SHIFT)
-        h.writeU8(cOff, h.readU8(cOff) | byte(3))
+        cPokeByte(h.cage, int(CARD_BASE + (objOff >> CARD_SHIFT)), 3)
     }
 }
 
@@ -2077,24 +2078,18 @@ pub fn (h: mut &Heap) cardMarkIfOld(objOff: u32, val: js_val.JsVal) {
     if tag16 == js_val.TAG16_OBJ {
         let vOff = u32(val & u64(0xFFFFFFFF))
         if vOff >= IMMIX_BASE && vOff < IMMIX_END {
-            let cOff = int(CARD_BASE + (objOff >> CARD_SHIFT))
-            let prev = cPeekByte(h.cage, cOff)
-            if (prev & 3) != 3 { cPokeByte(h.cage, cOff, prev | 3) }
+            cPokeByte(h.cage, int(CARD_BASE + (objOff >> CARD_SHIFT)), 3)
         } else if h.gcPhase == GC_MARK {
             let cOff = int(CARD_BASE + (objOff >> CARD_SHIFT))
-            let prev = cPeekByte(h.cage, cOff)
-            if (prev & 2) == 0 { cPokeByte(h.cage, cOff, prev | 2) }
+            cPokeByte(h.cage, cOff, cPeekByte(h.cage, cOff) | 2)
         }
     } else if tag16 == js_val.TAG16_HSTR || (tag16 == js_val.TAG16_BIGINT && (val & js_val.BIGINT_HEAP_BIT) != u64(0)) {
         if h.gcPhase == GC_MARK {
             let cOff = int(CARD_BASE + (objOff >> CARD_SHIFT))
-            let prev = cPeekByte(h.cage, cOff)
-            if (prev & 2) == 0 { cPokeByte(h.cage, cOff, prev | 2) }
+            cPokeByte(h.cage, cOff, cPeekByte(h.cage, cOff) | 2)
         }
     } else if tag16 == js_val.TAG16_ACCESSOR {
-        let cOff = int(CARD_BASE + (objOff >> CARD_SHIFT))
-        let prev = cPeekByte(h.cage, cOff)
-        if (prev & 3) != 3 { cPokeByte(h.cage, cOff, prev | 3) }
+        cPokeByte(h.cage, int(CARD_BASE + (objOff >> CARD_SHIFT)), 3)
     }
 }
 
@@ -5864,7 +5859,7 @@ pub fn (h: mut &Heap) arrSplice2NoGc(arrBits: js_val.JsVal, startIn: int, delIn:
                     newFl = newFl & (~int(ARR_FLAG_PURE_I32))
                     if js_val.isObj(iv) {
                         newFl = newFl | 1
-                        if isInImmix(js_val.asObjOff(iv)) { dirtyCard = true }
+                        if isInImmix(js_val.asObjOff(iv)) || h.gcPhase == GC_MARK { dirtyCard = true }
                     } else if js_val.isHeapStr(iv) {
                         newFl = newFl | 1
                         if h.gcPhase == GC_MARK { dirtyCard = true }
@@ -6863,7 +6858,8 @@ pub fn (h: mut &Heap) allocArrayBuf(byteLen: int): int {
                     break
                 }
             }
-            if attempt == 0 && h.abGcThresh > 0 && h.abLiveBytes + n > h.abGcThresh && !h.isHostGcBusy() {
+            let effAbThresh = if h.maxHeapBytes > 0 && h.maxHeapBytes / 4 < h.abGcThresh { h.maxHeapBytes / 4 } else { h.abGcThresh }
+            if attempt == 0 && effAbThresh > 0 && h.abLiveBytes + n > effAbThresh && !h.isHostGcBusy() {
                 let _st = h.collectMajor(nullPtr(), nullPtr())
             } else {
                 break
@@ -7154,6 +7150,9 @@ fn (h: mut &Heap) immixNextHoleRaw(needLines: int, maxSpanBlks: int, budgetLim: 
                 append(mut &h.immixBlockLiveLines, byte(0))
             }
             if h.immixHighBlock > h.immixMaxHighBlock { h.immixMaxHighBlock = h.immixHighBlock }
+            if h.gcPhase == GC_MARK && h.gcX64.workerActive {
+                h.gcX64.updateConcImmixLastCard(int((IMMIX_BASE + u32(h.immixHighBlock << IMMIX_BLOCK_SHIFT)) >> CARD_SHIFT))
+            }
             // Selective MADV_HUGEPAGE (14) per 2 MiB aligned chunk above 4 MiB BEFORE first touch!
             if h.immixHighBlock >= 128 && !isNull(h.gcScratch) {
                 let firstChunk = (h.cageAddr + int(IMMIX_BASE) + 4 * 1024 * 1024 + 0x1FFFFF) & (~0x1FFFFF)
@@ -7231,7 +7230,7 @@ fn (h: mut &Heap) immixRefillHole(minBytes: int): bool {
         }
     }
     let maxSpanBlks = if h.gcPhase != GC_IDLE {
-        if h.gcX64.workerActive && h.immixPrecleanRounds == 0 { 16 } else { 4 }
+        if h.gcX64.workerActive && h.gcX64.workerPrecleanDone() == 0 { 16 } else { 4 }
     } else { 32 }
     let budLim = if h.immixSkipSticky && h.immixStickyBudget >= IMMIX_STICKY_BUDGET_MIN { h.immixSkipBudget } else { h.immixStickyBudget }
     var first = h.immixNextHoleRaw(needLines, maxSpanBlks, budLim)
@@ -8014,9 +8013,9 @@ fn (h: mut &Heap) promoteF64Candidates(stackBase: ptr, activeRbx: ptr) {
         }
     }
     if !anyCand { return }
-    h.f64PromoteRuns += 1
     // Exact full-heap live mark (reuses immixMajObjMark/oldMarkArena, restores GC_IDLE afterwards!)
     h.startImmixMajorMark(stackBase, activeRbx)
+    h.f64PromoteRuns += 1
     h.stepImmixMajorMark(0)
     // Scan every live Immix object
     for blk in 0..h.immixHighBlock {
@@ -8444,8 +8443,21 @@ fn (h: mut &Heap) markImmixMajorRoots(stackBase: ptr, activeRbx: ptr) {
     for bi in 0..len(builtIns) {
         if builtIns[bi] != u32(0) { h.markImmixMajorOff(builtIns[bi]) }
     }
-    for si in 0..len(h.schemas) {
-        if h.schemas[si].protoOff != u32(0) { h.markImmixMajorOff(h.schemas[si].protoOff) }
+    let nSchM = len(h.schemas)
+    let nSchMFast = if nSchM < SCHEMA_PROTO_SLOTS && !isNull(h.schemaProto) { nSchM } else { 0 }
+    var schMi = 0
+    while schMi + 2 <= nSchMFast {
+        let p64 = peekU64(h.schemaProto, schMi >> 1)
+        let p0 = u32(p64 & u64(0xFFFFFFFF))
+        let p1 = u32(p64 >> 32)
+        if p0 != u32(0) { h.markImmixMajorOff(p0) }
+        if p1 != u32(0) { h.markImmixMajorOff(p1) }
+        schMi += 2
+    }
+    while schMi < nSchM {
+        let po = h.schemas[schMi].protoOff
+        if po != u32(0) { h.markImmixMajorOff(po) }
+        schMi += 1
     }
     for fi in 0..len(h.fwdSchemaIds) {
         let clo = h.getSchemaInitClosure(h.fwdSchemaIds[fi])
@@ -8544,7 +8556,7 @@ fn (h: mut &Heap) startImmixMajorMark(stackBase: ptr, activeRbx: ptr) {
         let oc1 = (int(CARD_BASE) + int(h.oldHighWater >> CARD_SHIFT) + 8) & (~7)
         if oc1 > oc0 { cBzeroAddr(h.cageAddr + oc0, oc1 - oc0) }
     }
-    if h.majorGcRuns == 0 {
+    if h.majorGcRuns == 0 && h.f64PromoteRuns > 0 {
         let clearMark = ~HSTR_MARKED
         for i in 0..len(h.heapStrs) {
             h.heapStrs[i].flags = h.heapStrs[i].flags & clearMark
@@ -8844,10 +8856,12 @@ fn (h: mut &Heap) finishImmixMajorMark(stackBase: ptr, activeRbx: ptr) {
             }
         }
     }
-    let abFloor = if h.maxHeapBytes > 0 && h.maxHeapBytes / 8 < 8 * 1024 * 1024 {
-        if h.maxHeapBytes / 8 > 4 * 1024 * 1024 { h.maxHeapBytes / 8 } else { 4 * 1024 * 1024 }
+    let abFloor = if h.maxHeapBytes > 0 {
+        if h.maxHeapBytes / 8 < 4 * 1024 * 1024 { 4 * 1024 * 1024 }
+        else if h.maxHeapBytes / 8 < 8 * 1024 * 1024 { h.maxHeapBytes / 8 }
+        else { 8 * 1024 * 1024 }
     } else {
-        8 * 1024 * 1024
+        24 * 1024 * 1024
     }
     let nextAbT = h.abLiveBytes * 2
     h.abGcThresh = if nextAbT > abFloor { nextAbT } else { abFloor }
@@ -9081,7 +9095,7 @@ fn (h: mut &Heap) pollConcSweepImmixDone() {
 
 fn (h: &Heap) majorMarkTripStep(): int {
     if h.gcPhase == GC_MARK && h.gcX64.workerActive {
-        return if h.immixPrecleanRounds == 0 { 512 * 1024 } else { 128 * 1024 }
+        return if h.gcX64.workerPrecleanDone() == 0 { 512 * 1024 } else { 128 * 1024 }
     }
     return 256 * 1024
 }
@@ -9102,12 +9116,13 @@ fn (h: mut &Heap) launchConcMajorMark(): bool {
         cPokeI32(h.gcMajorGreyBuf, h.immixMajGreyTail, int(js_val.u32BitsToI32(pop(mut &h.majorGreyQueue))))
         h.immixMajGreyTail += 1
     }
-    if h.immixMajGreyHead >= h.immixMajGreyTail { return false }
+    if h.immixMajGreyHead >= h.immixMajGreyTail && h.immixPrecleanRounds >= 24 { return false }
+    let immixLastCard = int((IMMIX_BASE + u32(h.immixHighBlock << IMMIX_BLOCK_SHIFT)) >> CARD_SHIFT)
     return h.gcX64.startConcMark(
         h.cageAddr, h.gcMajorGreyBufAddr, GC_MAJOR_GREY_CAP, h.schemaPropCntAddr,
         h.immixMajObjMarkAddr, h.immixMajLineMarkAddr, h.oldMarkArenaAddr, len(h.oldPages),
         h.hstrInfoAddr, h.hstrFlagsAddr, h.hstrLinksAddr, h.gcStrMarkBufAddr,
-        h.immixMajGreyHead, h.immixMajGreyTail
+        h.immixMajGreyHead, h.immixMajGreyTail, immixLastCard, h.immixPrecleanRounds, 24
     )
 }
 
@@ -9116,6 +9131,7 @@ fn (h: mut &Heap) harvestConcMajorMark(requestPause: bool): int {
     let reason = h.gcX64.waitConcMark(requestPause)
     h.immixMajGreyHead = h.gcX64.workerWorkHead()
     h.immixMajGreyTail = h.gcX64.workerWorkTail()
+    h.immixPrecleanRounds = h.gcX64.workerPrecleanDone()
     let marked = h.gcX64.workerMarkedCount()
     if len(h.immixProf) >= 8 { h.immixProf[7] += marked }
     if h.immixMajGreyHead >= h.immixMajGreyTail {
@@ -9149,12 +9165,21 @@ fn (h: mut &Heap) advanceImmixMajorMark(budget: int, stackBase: ptr, activeRbx: 
         if h.gcX64.workerActive {
             let nearCap = (h.immixHighBlock - h.immixFreeCount) >= IMMIX_MAX_BLOCKS - 512 ||
                           (h.maxHeapBytes > 0 && h.estimatedHeapBytes() >= h.maxHeapBytes * 5 / 8)
-            if !nearCap && !h.gcX64.pollConcMarkDone() {
+            let ready = h.gcX64.workerReadyForRemark()
+            if !nearCap && !ready && !h.gcX64.pollConcMarkDone() {
                 return
             }
             let tH0 = time.monotonicNs()
+            if ready {
+                let _reason = h.harvestConcMajorMark(true)
+                let hDtR = time.monotonicNs() - tH0
+                if len(h.immixProf) >= 14 { h.immixProf[3] += hDtR }
+                h.gcTotalNs += hDtR
+                h.finishImmixMajorMark(stackBase, activeRbx)
+                return
+            }
             let _reason = h.harvestConcMajorMark(false)
-            if h.immixMajGreyHead < h.immixMajGreyTail || len(h.majorGreyQueue) > 0 {
+            if h.immixMajGreyHead < h.immixMajGreyTail || len(h.majorGreyQueue) > 0 || h.immixPrecleanRounds < 8 {
                 if !h.launchConcMajorMark() { h.stepImmixMajorMark(budget) }
                 let hDt = time.monotonicNs() - tH0
                 if len(h.immixProf) >= 14 { h.immixProf[3] += hDt }
@@ -9162,37 +9187,13 @@ fn (h: mut &Heap) advanceImmixMajorMark(budget: int, stackBase: ptr, activeRbx: 
                 if h.gcStatsEnabled { js_xray.recordMajorPause(hDt) }
                 return
             }
-            if h.immixPrecleanRounds < 6 {
-                let pcSeed = h.scanImmixMajorDirtyCards(true)
-                h.immixPrecleanRounds += 1
-                if pcSeed > 0 {
-                    let scanDt = time.monotonicNs() - tH0
-                    if h.immixPrecleanRounds >= 4 {
-                        // Wavefront has converged: try a tiny bounded drain (<=16K cells, ~200us); if drained,
-                        // finish immediately with ~0 fresh dirty cards (keeps remark p99 < 600us)!
-                        h.stepImmixMajorMark(16384)
-                        if h.immixMajGreyTail <= h.immixMajGreyHead && len(h.majorGreyQueue) == 0 {
-                            if len(h.immixProf) >= 14 { h.immixProf[3] += scanDt }
-                            h.gcTotalNs += scanDt
-                            h.finishImmixMajorMark(stackBase, activeRbx)
-                            return
-                        }
-                    }
-                    if h.immixPrecleanRounds == 1 { h.immixClearHoleRing() }
-                    let _rl = h.launchConcMajorMark()
-                    if len(h.immixProf) >= 14 { h.immixProf[3] += scanDt }
-                    h.gcTotalNs += scanDt
-                    if h.gcStatsEnabled { js_xray.recordMajorPause(scanDt) }
-                    return
-                }
-            }
             let hDt2 = time.monotonicNs() - tH0
             if len(h.immixProf) >= 14 { h.immixProf[3] += hDt2 }
             h.gcTotalNs += hDt2
             h.finishImmixMajorMark(stackBase, activeRbx)
             return
         }
-        if h.immixMajGreyHead < h.immixMajGreyTail || len(h.majorGreyQueue) > 0 {
+        if h.immixMajGreyHead < h.immixMajGreyTail || len(h.majorGreyQueue) > 0 || h.immixPrecleanRounds < 8 {
             if h.launchConcMajorMark() { return }
         } else {
             h.finishImmixMajorMark(stackBase, activeRbx)
@@ -9246,10 +9247,11 @@ fn (h: mut &Heap) incrementalImmixMajorStep(stackBase: ptr, activeRbx: ptr) {
         let sparseFrag = !highSurvMode && h.immixLiveBlocks >= 192 && h.immixLiveBlocks >= h.immixPrevMajorLiveBlocks + 160 && h.immixLiveLinesTotal < h.immixLiveBlocks * 16
         let strPressure = len(h.heapStrs) >= h.strGcThresh && (len(h.freeHeapStrs) + h.freeRopeLen) * 2 < len(h.heapStrs) && len(h.heapStrs) >= h.immixLiveBlocks * 1024
         let biPressure = len(h.biPool) >= h.biGcThresh && len(h.freeBiIds) * 2 < len(h.biPool)
+        let abPressure = h.abGcThresh > 0 && h.abLiveBytes >= (h.abGcThresh * 2) / 3
         let skipMult = if highSurvMode { 3 } else { 2 }
         let skipMajBlks = if h.immixPrevMajorLiveBlocks * skipMult > 8192 { 8192 } else if h.immixPrevMajorLiveBlocks * skipMult > 2048 { h.immixPrevMajorLiveBlocks * skipMult } else { 2048 }
         let skipPressure = h.immixSkipSticky && h.immixYoungBytes >= (skipMajBlks << IMMIX_BLOCK_SHIFT)
-        if h.immixLiveBlocks >= majThresh || immixAllocBlocks >= allocThresh || sparseFrag || skipPressure || h.oldLiveCells >= h.oldMajorThreshold || strPressure || biPressure {
+        if h.immixLiveBlocks >= majThresh || immixAllocBlocks >= allocThresh || sparseFrag || skipPressure || h.oldLiveCells >= h.oldMajorThreshold || strPressure || biPressure || abPressure {
             h.startImmixMajorMark(stackBase, activeRbx)
             if h.gcX64.concEnabled && h.launchConcMajorMark() {
                 let stepB = h.majorMarkTripStep()
@@ -9656,7 +9658,8 @@ pub fn (h: mut &Heap) allocArrayBufEx(byteLen: int, maxByteLen: int, resizable: 
                     break
                 }
             }
-            if attempt == 0 && h.abGcThresh > 0 && h.abLiveBytes + n > h.abGcThresh && !h.isHostGcBusy() {
+            let effAbThresh = if h.maxHeapBytes > 0 && h.maxHeapBytes / 4 < h.abGcThresh { h.maxHeapBytes / 4 } else { h.abGcThresh }
+            if attempt == 0 && effAbThresh > 0 && h.abLiveBytes + n > effAbThresh && !h.isHostGcBusy() {
                 let _st = h.collectMajor(nullPtr(), nullPtr())
             } else {
                 break

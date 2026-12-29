@@ -157,6 +157,22 @@ fn emitLockBts31Sib4(b: mut &x64_v3.Buf, base: int, idx: int) {
     b.u8(31)
 }
 
+// lock and qword [base + idx*1], srcReg  (atomic 64-bit bit-clear + full mfence barrier!)
+fn emitLockAnd64Sib1(b: mut &x64_v3.Buf, base: int, idx: int, srcReg: int) {
+    b.u8(0xF0)
+    var rex = 0x48
+    if srcReg >= 8 { rex |= 4 }
+    if idx >= 8 { rex |= 2 }
+    if base >= 8 { rex |= 1 }
+    b.u8(byte(rex)); b.u8(0x21)
+    let sib = byte(((idx & 7) << 3) | (base & 7))
+    if (base & 7) == 5 {
+        b.u8(byte(0x44 | ((srcReg & 7) << 3))); b.u8(sib); b.u8(0)
+    } else {
+        b.u8(byte(0x04 | ((srcReg & 7) << 3))); b.u8(sib)
+    }
+}
+
 fn emitFutexCall(b: mut &x64_v3.Buf, op: int, valImm: int) {
     // Expects RDI = uaddr; if valImm < 0, expects RDX already loaded with expected val!
     b.movImm32(x64_v3.RSI, op)
@@ -2418,14 +2434,170 @@ pub fn buildGcX64(immixBase: u32, firstUserSchema: u32, schemaArray: u32, cardBa
     b.movStore64(x64_v3.RSP, 16, x64_v3.R10)
     b.patchRel32(b.jmpRel32(), cwLoop)
 
-    // Exit paths of concurrent mark loop -> publish results + Dekker futex wake!
+    // Exit paths of concurrent mark loop -> concurrent race-free card preclean loop, then publish + Dekker futex wake!
     b.patchRel32(pCwEmpty, b.pos())
     b.xor32RR(x64_v3.RBP, x64_v3.RBP)
     b.movStore64(x64_v3.RSP, 32, x64_v3.RBP)
+    // Only run concurrent card preclean when specTail == 0 (flush AB/TA/OldGen first!), pauseReq == 0, and rounds < max
+    b.movLoad64(x64_v3.RAX, x64_v3.RSP, 24) // specTail
+    b.testRR(x64_v3.RAX, x64_v3.RAX)
+    let pCwPcSkipSpec = b.jccRel32(x64_v3.CC_NE)
+    b.cmpMem32Imm(x64_v3.R12, 4, 0)         // pauseReq
+    let pCwPcPrePause = b.jccRel32(x64_v3.CC_NE)
+    // Measure total cells traced in the just-completed wave/round: delta = markedCount - prevMarked ([R12+264])
+    b.movLoad64(x64_v3.R10, x64_v3.RSP, 16)  // markedCount
+    b.movLoad64(x64_v3.R11, x64_v3.R12, 264) // prevMarked
+    b.movStore64(x64_v3.R12, 264, x64_v3.R10)
+    b.subRR(x64_v3.R10, x64_v3.R11)          // R10 = deltaMarked in last wave/round!
+    b.movLoad64(x64_v3.RAX, x64_v3.R12, 112) // precleanRoundsDone
+    // Publish readyForRemark=1 ONLY when truly converged (rounds>=2 && deltaMarked<=2048) OR rounds>=10!
+    b.cmpImm(x64_v3.RAX, 2)
+    let pCwNotReady = b.jccRel32(x64_v3.CC_B)
+    b.cmpImm(x64_v3.R10, 2048)
+    let pCwReadyNow = b.jccRel32(x64_v3.CC_BE)
+    b.cmpImm(x64_v3.RAX, 10)
+    let pCwNotReady2 = b.jccRel32(x64_v3.CC_B)
+    b.patchRel32(pCwReadyNow, b.pos())
+    b.movImm32(x64_v3.RCX, 1)
+    b.movStore32(x64_v3.R12, 120, x64_v3.RCX) // readyForRemark = 1
+    b.patchRel32(pCwNotReady, b.pos())
+    b.patchRel32(pCwNotReady2, b.pos())
+    b.cmp64Mem(x64_v3.RAX, x64_v3.R12, 248)  // precleanMaxRounds
+    let pCwPcMaxed = b.jccRel32(x64_v3.CC_AE)
+    b.movLoad32(x64_v3.R8, x64_v3.R12, 240)  // immixLastCard (monotonically updated by mutator!)
+    let imxFirstCard = imxBase >> 9
+    b.cmp32Imm(x64_v3.R8, imxFirstCard)
+    let pCwPcNoCards = b.jccRel32(x64_v3.CC_BE)
+
+    // Concurrent race-free Immix bit-1 card scanner: lock and [card], ~dirtyMask (preserves bit 0 + unseen cards!)
+    b.addImm(x64_v3.R14, cBaseI)             // R14 = cageAddr + cardBase (reloaded from R12+128 on exit)
+    b.movImm32(x64_v3.R15, imxFirstCard)     // R15 = ci (reloaded from R12+168 on exit)
+    b.movLoad64(x64_v3.R9, x64_v3.RSP, 8)    // workCap - 1
+    b.subImm(x64_v3.R9, 128)                 // workCap - 129 (fits max 8*16 = 128 cells without rollback!)
+    b.movImm64(x64_v3.RDI, u64(0x0202020202020202))
+
+    let cwPc32Loop = b.pos()
+    b.test32Imm(x64_v3.R15, 1023)
+    let pCwPcNoPauseChk = b.jccRel32(x64_v3.CC_NE)
+    b.cmpMem32Imm(x64_v3.R12, 4, 0)
+    let pCwPcMidPause = b.jccRel32(x64_v3.CC_NE)
+    b.patchRel32(pCwPcNoPauseChk, b.pos())
+    b.movRR(x64_v3.R10, x64_v3.R15)
+    b.addImm(x64_v3.R10, 32)
+    b.cmpRR(x64_v3.R10, x64_v3.R8)
+    let pCwPcDone = b.jccRel32(x64_v3.CC_A)
+    b.movLoad64Sib(x64_v3.RAX, x64_v3.R14, x64_v3.R15, 1, 0)
+    b.movLoad64Sib(x64_v3.R10, x64_v3.R14, x64_v3.R15, 1, 8)
+    b.orRR(x64_v3.RAX, x64_v3.R10)
+    b.movLoad64Sib(x64_v3.R10, x64_v3.R14, x64_v3.R15, 1, 16)
+    b.orRR(x64_v3.RAX, x64_v3.R10)
+    b.movLoad64Sib(x64_v3.R10, x64_v3.R14, x64_v3.R15, 1, 24)
+    b.orRR(x64_v3.RAX, x64_v3.R10)
+    b.andRR(x64_v3.RAX, x64_v3.RDI)
+    b.testRR(x64_v3.RAX, x64_v3.RAX)
+    let pCwPc32Dirty = b.jccRel32(x64_v3.CC_NE)
+    b.addImm(x64_v3.R15, 32)
+    b.patchRel32(b.jmpRel32(), cwPc32Loop)
+
+    b.patchRel32(pCwPc32Dirty, b.pos())
+    let cwPc8Loop = b.pos()
+    b.movLoad64Sib(x64_v3.RAX, x64_v3.R14, x64_v3.R15, 1, 0)
+    b.andRR(x64_v3.RAX, x64_v3.RDI)          // dirtyMask: bit 1 of each dirty byte
+    b.testRR(x64_v3.RAX, x64_v3.RAX)
+    let pCwPc8Zero = b.jccRel32(x64_v3.CC_E)
+    b.cmpRR(x64_v3.RBP, x64_v3.R9)
+    let pCwPcFull = b.jccRel32(x64_v3.CC_A)
+    b.movRR(x64_v3.R10, x64_v3.RAX)
+    b.not64R(x64_v3.R10)                     // clearMask = ~dirtyMask (preserves bit 0 + clean bytes!)
+    emitLockAnd64Sib1(mut &b, x64_v3.R14, x64_v3.R15, x64_v3.R10)
+    // Fast 8-card young-only skip: 2 u64 words in immixMajObjMark == 0 -> skip!
+    b.mov32RR(x64_v3.RDX, x64_v3.R15)
+    b.shl32Imm(x64_v3.RDX, 9)
+    b.sub32Imm(x64_v3.RDX, imxBase)
+    b.shr32Imm(x64_v3.RDX, 11)
+    b.movLoad64Sib(x64_v3.R10, x64_v3.RBX, x64_v3.RDX, 8, 0)
+    b.movLoad64Sib(x64_v3.R11, x64_v3.RBX, x64_v3.RDX, 8, 8)
+    b.orRR(x64_v3.R10, x64_v3.R11)
+    b.testRR(x64_v3.R10, x64_v3.R10)
+    let pCwPcYoung8 = b.jccRel32(x64_v3.CC_E)
+
+    let cwPcByteLoop = b.pos()
+    b.tzcnt64(x64_v3.RCX, x64_v3.RAX)
+    b.shr32Imm(x64_v3.RCX, 3)                // k in 0..7
+    b.movRR(x64_v3.R10, x64_v3.RAX)
+    b.subImm(x64_v3.R10, 1)
+    b.andRR(x64_v3.RAX, x64_v3.R10)          // clear lowest dirty byte (exactly 1 bit per dirty byte!)
+    b.mov32RR(x64_v3.RDX, x64_v3.R15)
+    b.add32RR(x64_v3.RDX, x64_v3.RCX)
+    b.shl32Imm(x64_v3.RDX, 9)                // cardOff
+    b.mov32RR(x64_v3.RSI, x64_v3.RDX)
+    b.sub32Imm(x64_v3.RSI, imxBase)
+    b.shr32Imm(x64_v3.RSI, 5)                // unitStart
+    b.mov32RR(x64_v3.R10, x64_v3.RSI)
+    b.shr32Imm(x64_v3.R10, 6)                // wordIdx
+    b.mov32RR(x64_v3.RCX, x64_v3.RSI)        // bitShift in CL
+    b.movLoad64Sib(x64_v3.RSI, x64_v3.RBX, x64_v3.R10, 8, 0)
+    b.shrCl(x64_v3.RSI)
+    b.andImm(x64_v3.RSI, 0xFFFF)
+    let cwPcBitLoop = b.pos()
+    b.test32RR(x64_v3.RSI, x64_v3.RSI)
+    let pCwPcBitsDone = b.jccRel32(x64_v3.CC_E)
+    b.tzcnt64(x64_v3.R10, x64_v3.RSI)
+    b.shl32Imm(x64_v3.R10, 5)
+    b.add32RR(x64_v3.R10, x64_v3.RDX)
+    b.movStore32Sib(x64_v3.R13, x64_v3.RBP, 4, 0, x64_v3.R10)
+    b.addImm(x64_v3.RBP, 1)
+    b.movRR(x64_v3.R11, x64_v3.RSI)
+    b.subImm(x64_v3.R11, 1)
+    b.andRR(x64_v3.RSI, x64_v3.R11)
+    b.patchRel32(b.jmpRel32(), cwPcBitLoop)
+    b.patchRel32(pCwPcBitsDone, b.pos())
+    b.testRR(x64_v3.RAX, x64_v3.RAX)
+    b.patchRel32(b.jccRel32(x64_v3.CC_NE), cwPcByteLoop)
+
+    b.patchRel32(pCwPc8Zero, b.pos())
+    b.patchRel32(pCwPcYoung8, b.pos())
+    b.addImm(x64_v3.R15, 8)
+    b.mov32RR(x64_v3.R10, x64_v3.R15)
+    b.and32Imm(x64_v3.R10, 31)
+    b.patchRel32(b.jccRel32(x64_v3.CC_NE), cwPc8Loop)
+    b.patchRel32(b.jmpRel32(), cwPc32Loop)
+
+    // Preclean scan finished (or paused / workBuf full)
+    b.patchRel32(pCwPcFull, b.pos())
+    b.movLoad64(x64_v3.R14, x64_v3.R12, 128) // restore cageAddr
+    b.movLoad64(x64_v3.R15, x64_v3.R12, 168) // restore immixMajLineMarkAddr
+    b.patchRel32(b.jmpRel32(), cwLoop)
+
+    b.patchRel32(pCwPcDone, b.pos())
+    b.movLoad64(x64_v3.R14, x64_v3.R12, 128) // restore cageAddr
+    b.movLoad64(x64_v3.R15, x64_v3.R12, 168) // restore immixMajLineMarkAddr
+    b.movLoad64(x64_v3.RAX, x64_v3.R12, 112) // precleanRoundsDone++
+    b.addImm(x64_v3.RAX, 1)
+    b.movStore64(x64_v3.R12, 112, x64_v3.RAX)
+    b.testRR(x64_v3.RBP, x64_v3.RBP)
+    let pCwPcHasSeeds = b.jccRel32(x64_v3.CC_NE)
+    b.movLoad64(x64_v3.R10, x64_v3.R12, 248)
+    b.movStore64(x64_v3.R12, 112, x64_v3.R10)
+    let pCwPcZeroSeeds = b.jmpRel32()
+    b.patchRel32(pCwPcHasSeeds, b.pos())
+    b.patchRel32(b.jmpRel32(), cwLoop)
+
+    b.patchRel32(pCwPcNoCards, b.pos())
+    b.movLoad64(x64_v3.R10, x64_v3.R12, 248)
+    b.movStore64(x64_v3.R12, 112, x64_v3.R10)
+
+    let cwDoneEmpty = b.pos()
+    b.patchRel32(pCwPcSkipSpec, cwDoneEmpty)
+    b.patchRel32(pCwPcMaxed, cwDoneEmpty)
+    b.patchRel32(pCwPcZeroSeeds, cwDoneEmpty)
     b.movImm32(x64_v3.RCX, WSTOP_EMPTY)
     let pCwPub0 = b.jmpRel32()
 
-    b.patchRel32(pCwPaused, b.pos())
+    let cwPausedLbl = b.pos()
+    b.patchRel32(pCwPaused, cwPausedLbl)
+    b.patchRel32(pCwPcPrePause, cwPausedLbl)
+    b.patchRel32(pCwPcMidPause, cwPausedLbl)
     b.movImm32(x64_v3.RCX, WSTOP_PAUSED)
     let pCwPub1 = b.jmpRel32()
 
@@ -3142,13 +3314,16 @@ pub fn (g: mut &GcX64) startConcMark(
     cageAddr: int, workBufAddr: int, workCap: int, schemaPropCntAddr: int,
     immixMajObjMarkAddr: int, immixMajLineMarkAddr: int, oldMarkArenaAddr: int, snapNOldPages: int,
     hstrInfoAddr: int, hstrFlagsAddr: int, hstrLinksAddr: int, strMarkBufAddr: int,
-    workHead: int, workTail: int
+    workHead: int, workTail: int, immixLastCard: int, precleanDone: int, precleanMax: int
 ): bool {
     if g.workerActive || !g.ensureWorkerSpawned() { return false }
     gcPokeU64(g.workerCtrl, 9, u64(0)) // markedCount
     gcPokeU64(g.workerCtrl, 10, u64(workHead))
     gcPokeU64(g.workerCtrl, 11, u64(workTail))
     gcPokeU64(g.workerCtrl, 12, u64(0)) // specTail
+    gcPokeU64(g.workerCtrl, 14, u64(precleanDone))
+    cPokeI32Gc(g.workerCtrl, 30, 0)     // readyForRemark = 0
+    gcPokeU64(g.workerCtrl, 33, u64(0)) // prevMarked = 0
     gcPokeU64(g.workerCtrl, 16, js_val.intBitsToU64(cageAddr))
     gcPokeU64(g.workerCtrl, 17, js_val.intBitsToU64(workBufAddr))
     gcPokeU64(g.workerCtrl, 18, u64(workCap))
@@ -3163,11 +3338,27 @@ pub fn (g: mut &GcX64) startConcMark(
     gcPokeU64(g.workerCtrl, 27, js_val.intBitsToU64(strMarkBufAddr))
     gcPokeU64(g.workerCtrl, 28, js_val.intBitsToU64(g.workerSpecBufAddr))
     gcPokeU64(g.workerCtrl, 29, u64(WORKER_SPEC_CAP))
+    cPokeI32Gc(g.workerCtrl, 60, immixLastCard)
+    gcPokeU64(g.workerCtrl, 31, u64(precleanMax))
     g.workerSeq += 1
     let cmdSeq = ((g.workerSeq & 0x1FFFFFFF) << 3) | WCMD_MARK
     let _wk = cCallGc4(g.code, g.workerCtrlAddr, cmdSeq, 1, 9)
     g.workerActive = true
     return true
+}
+
+pub fn (g: &GcX64) updateConcImmixLastCard(lastCard: int) {
+    if !isNull(g.workerCtrl) { cPokeI32Gc(g.workerCtrl, 60, lastCard) }
+}
+
+pub fn (g: &GcX64) workerPrecleanDone(): int {
+    if isNull(g.workerCtrl) { return 0 }
+    return cPeekI32Gc(g.workerCtrl, 28)
+}
+
+pub fn (g: &GcX64) workerReadyForRemark(): bool {
+    if !g.workerActive || isNull(g.workerCtrl) { return false }
+    return cPeekI32Gc(g.workerCtrl, 30) != 0
 }
 
 pub fn (g: mut &GcX64) startConcSweepStr(
