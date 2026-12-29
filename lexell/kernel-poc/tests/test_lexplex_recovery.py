@@ -8,6 +8,8 @@ cluster (scripts/lexplex-dev), from the host:
   - a team cannot take a node's port from another team's service;
   - `lexctl rollback` takes the previous image and leaves the rest as deployed;
   - `lexctl remove` takes a service away for good, also from a node that was off;
+  - a service's extra_ports are reached from another node like its main port, by the callers
+    its rules admit, also after a redeploy, a rollback and restarts;
   - a revoked team's service is not started when its node restarts;
   - a program in a service lowers its class and comes back, never above what it was
     deployed with; no class named is interactive;
@@ -834,8 +836,74 @@ def uid_ranges(c: Cluster) -> None:
         raise RuntimeError(f"{len(bad)} grants were not decided as they should be")
 
 
+def extra_ports(c: Cluster) -> None:
+    """extra_ports: a service's other ports are reached like its main one, from any node, by
+    the callers its rules admit, and listened on at its own localhost too."""
+    node_ip = SourceFileLoader("lexplex_dev", str(DEV)).load_module().ask(c.d, "info")["nodes"][1]["ip"]
+    ports = "extra_ports: [5432, 5433]\n"
+
+    def deploy_xp(extra: str, version: str) -> None:
+        y = c.manifest("xp", 1, 1, 18097, extra='allow_from: [friend]\nargs: ["18097", "-", "5432,5433"]\n' + extra)
+        (c.d / "rootfs" / "xp" / "version").write_text(version + "\n")
+        c.dev("ctl", "up", "-f", str(y))
+        until(f"xp {version}", 10, lambda: (w := what_runs(c, "xp")) and w[2] == version)
+
+    def said(svc: str, path: str, *errnos: int) -> None:
+        got = c.get(svc, path)
+        if got[0] != 200 or got[1] not in [f"errno={e}\n" for e in errnos]:
+            raise RuntimeError(f"{svc} /{path}: {got}, not errno={errnos}")
+
+    def reached(when: str) -> None:
+        print(f"    extra_ports {when}", flush=True)
+        for port in (5432, 5433):
+            until(f"{when}: friend reaches xp:{port} from node 2", 10,
+                  lambda: c.get("friend", f"dial/xp/{port}") == (200, "errno=0\n"))
+            said("stranger", f"dial/xp/{port}", 13)                # not in allow_from
+            said("friend", f"dial/{node_ip}/{port}", 111)          # no port of the node's
+        said("friend", "dial/xp/5434", 13, 111)                    # undeclared: no route
+        said("friend", "dial/xp/8080", 0)                          # the main port, as before
+        said("xp", "dial/127.0.0.1/5432", 0)                       # its own localhost
+        said("xp", "dial/xp/5433", 0)
+        said("xp", "listen/0.0.0.0/5434", 13)
+        said("xp", f"listen/{node_ip}/5432", 13)
+
+    for bad, why in (("extra_ports: [9445]\n", "9445 is one of the cluster's ports"),
+                     ("extra_ports: [8080]\n", "8080 is a port of the service already")):
+        out = c.dev("ctl", "up", "-f", str(c.manifest("xpbad", 1, 1, 18098, extra=bad)), ok=False)
+        if why not in out:
+            raise RuntimeError(f"{bad.strip()} was not refused: {out}")
+    deploy(c, "friend", 2, 1, 18099)
+    deploy(c, "stranger", 2, 1, 18100)
+    deploy_xp("", "one")
+    said("friend", "dial/xp/5432", 13, 111)
+    deploy_xp(ports, "two")
+    reached("after a redeploy")
+    c.dev("ctl", "rollback", "xp")
+    until("xp rolled back", 10, lambda: (w := what_runs(c, "xp")) and w[2] == "one")
+    reached("after a rollback, which keeps them as deployed")
+    _, pid = until("xp answers", 10, lambda: answers(c, "xp"))
+    c.get("xp", "crash")
+    until("a new process after a crash", 8, lambda: (a := answers(c, "xp")) and a[1] != pid)
+    reached("after the service was restarted")
+    c.dev("kill", "1")
+    time.sleep(1)
+    c.dev("boot", "1")
+    node_back(c, 1)
+    reached("after its node and its LexPlex restarted")
+    deploy_xp("", "three")
+    for port in (5432, 5433):
+        said("friend", f"dial/xp/{port}", 13, 111)
+    deploy_xp(ports, "four")
+    reached("declared again")
+    c.dev("ctl", "remove", "xp")
+    for port in (5432, 5433):
+        said("friend", f"dial/xp/{port}", 13, 111, 2)
+    for svc in ("friend", "stranger"):
+        c.dev("ctl", "remove", svc)
+
+
 # revoked_team is last: it leaves team qa revoked.
-SECTIONS = [lost_spawn_call, node_restart, crash_and_exit, down_replica, port_takeover, rollback, remove,
+SECTIONS = [lost_spawn_call, node_restart, crash_and_exit, down_replica, port_takeover, rollback, remove, extra_ports,
             class_ceiling, descriptors, link_shares, uid_ranges, pacing, upgrade, revoked_team]
 
 

@@ -6,6 +6,7 @@ import "./cold"
 import "./ring"
 import "./net"
 import "./netpol"
+import "./extzone"
 import "./netrecheck"
 import "./vippub"
 import "./meshring"
@@ -1626,15 +1627,37 @@ fn writeUnixAddrToUser(
     return 0
 }
 
+// The node port of one of the service's extra ports (extzone.extraPort), 0 for any other
+// port. The cluster's ranges stay closed, whatever a table says.
+fn extraNodePort(cnet: &net.CoreNet, pm: arch.PhysMapper, sctx: &tcb.ServiceCtx, port: u16): u16 {
+    if sctx.svcSlot == 0 || cnet.extPhys == 0 || netpol.isNodePort(port) || netpol.isWirePort(port) { return 0 }
+    return extzone.extraPort(pm, cnet.extPhys, sctx.svcSlot, port, sctx.wirePort)
+}
+
 // A service fenced with SVC_ISO_NET may bind only its own ports, or ask for an
 // ephemeral one. Every bind path judges the port it is about to use with this: an
 // earlier check of the same address proves nothing, another thread can rewrite it.
-fn mayBindPort(sctx: &tcb.ServiceCtx, port: u16): bool {
+// `extra`: the address is one an extra port may have, its own localhost, the wildcard or
+// its virtual address. At another one the port would be the node's own, which no rule
+// of the service's guards.
+fn mayBindPort(cnet: &net.CoreNet, pm: arch.PhysMapper, sctx: &tcb.ServiceCtx, port: u16, extra: bool): bool {
     if sctx.serviceId == 0 || (sctx.isolationFlags & tcb.SVC_ISO_NET) == 0 { return true }
-    return (port == 0) ||
+    if (port == 0) ||
         (sctx.wirePort != 0 && port == sctx.wirePort) ||
         (sctx.logicalPort != 0 && port == sctx.logicalPort) ||
-        (sctx.auxPort != 0 && port == sctx.auxPort)
+        (sctx.auxPort != 0 && port == sctx.auxPort) { return true }
+    return extra && extraNodePort(cnet, pm, sctx, port) != 0
+}
+
+// 127.0.0.1 and ::1, also as ::ffff:127.0.0.1.
+fn isLocalhost6(a: &net.Ipv6Addr): bool {
+    return a.isLoopback() || (a.isV4Mapped() && a.toV4() == net.LOOPBACK_IP)
+}
+
+// May an extra port be bound at this IPv4 address? The wildcard and the virtual address
+// name the listener as the main port's are named.
+fn extraAt4(sctx: &tcb.ServiceCtx, ip: u32): bool {
+    return ip == net.LOOPBACK_IP || (sctx.virtualIp != 0 && (ip == 0 || ip == sctx.virtualIp))
 }
 
 pub fn checkBindIsoNet(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, addrVa: u64, addrLen: u64): u64 {
@@ -1645,6 +1668,7 @@ pub fn checkBindIsoNet(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, addr
     var port: u16 = 0
     let cr3 = core.tcbPtrRo(idx)[0].regs.cr3
     let pr = parseSockAddrIn(pm, cr3, addrVa, addrLen, mut &ip, mut &port)
+    var extra = extraAt4(&sctx, ip)
     if pr != 0 {
         var ip6 = net.ipv6Zero()
         var flow: u32 = 0
@@ -1652,8 +1676,9 @@ pub fn checkBindIsoNet(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, addr
         if parseSockAddrIn6(pm, cr3, addrVa, addrLen, mut &ip6, mut &port, mut &flow, mut &scope) != 0 {
             return 0
         }
+        extra = isLocalhost6(&ip6)
     }
-    return if mayBindPort(&sctx, port) { u64(0) } else { ~u64(12) } // -EACCES
+    return if mayBindPort(&core.net, pm, &sctx, port, extra) { u64(0) } else { ~u64(12) } // -EACCES
 }
 
 fn recordLocalSockOwner(core: mut &tcb.CoreLocal, sockIdx: int, idx: int) {
@@ -1778,7 +1803,9 @@ fn bindInet(
         let pr6 = parseSockAddrIn6(pm, cr3, addrVa, addrLen, mut &ip6, mut &port, mut &flow, mut &scope)
         if pr6 < 0 { return 0 -% u64(-pr6) }
         if ip6.isV4Mapped() && core.net.isV6Only(sIdx) { return ~u64(21) } // -EINVAL
-        if !mayBindPort(sctx, port) || (identOf(sctx).tenant && netpol.isNodePort(port)) { return ~u64(12) }
+        if !mayBindPort(&core.net, pm, sctx, port, isLocalhost6(&ip6)) || (identOf(sctx).tenant && netpol.isNodePort(port)) {
+            return ~u64(12)
+        }
         if port == 0 {
             port = core.net.assignEphemeralPort()
         } else if port < 1024 && !hasNetPriv {
@@ -1804,7 +1831,7 @@ fn bindInet(
     if pr < 0 {
         return 0 -% u64(-pr)
     }
-    if !mayBindPort(sctx, port) { return ~u64(12) } // -EACCES (-13)
+    if !mayBindPort(&core.net, pm, sctx, port, extraAt4(sctx, ip)) { return ~u64(12) } // -EACCES (-13)
     // A tenant's port behind its virtual address is not the one on the wire: only the
     // others may not be a port of the nodes' own.
     let viaVip = sctx.virtualIp != 0 && (ip == 0 || ip == sctx.virtualIp)
@@ -1819,7 +1846,8 @@ fn bindInet(
         return ~u64(97) // -EADDRINUSE (-98)
     }
     if viaVip {
-        let wp = if sctx.wirePort != 0 { sctx.wirePort } else { u16(49152 + sIdx) }
+        let np = extraNodePort(&core.net, pm, sctx, port)
+        let wp = if np != 0 { np } else if sctx.wirePort != 0 { sctx.wirePort } else { u16(49152 + sIdx) }
         if identOf(sctx).tenant && netpol.isNodePort(wp) { return ~u64(12) }
         let named = core.net.setSockLw(mut &core.pool, pm, sIdx, net.SockLw{
             lwEnabled: 1, lwStale: 0, lwQos: qos, ownerTcb: lwOwner,
@@ -2268,8 +2296,9 @@ fn notifyLoopbackListener(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: i
 
 // The one connect of an inet socket, for a caller on this core or on another: policy
 // and VIP, the route's LexWire identity, then the connection. 0: connected; 1: under
-// way, the caller parks or reports EINPROGRESS; else -errno.
-fn connectInet(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: int, who: netpol.NetIdent, callerNs: u32, want: &netpol.NetDst, lwOwner: byte, qos: byte): int {
+// way, the caller parks or reports EINPROGRESS; else -errno. `own`: the node port of the
+// caller's own extra port that `want` names, 0 if it names none.
+fn connectInet(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: int, who: netpol.NetIdent, callerNs: u32, want: &netpol.NetDst, lwOwner: byte, qos: byte, own: u16): int {
     syncLocalIpsFromBsp(core)
     if !want.isV6 && !who.tenant && callerNs == 0 && who.svcSlot == 0 && core.net.sockLwPhys == 0 && netpol.isOpenToAll4(want.ip, want.port) {
         let dstIp = want.ip
@@ -2329,6 +2358,15 @@ fn connectInet(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: int, who: ne
         dst.ip6.isLoopback() || core.net.isLocalIpv6(dst.ip6)
     } else {
         dst.ip == net.LOOPBACK_IP || (core.net.guestIp != 0 && dst.ip == core.net.guestIp)
+    }
+    // A service that listens on one of its extra ports for all addresses is listening on
+    // the port's node port (bindInet). On its own localhost it finds it there, unless
+    // something of its own listens on the port itself.
+    if own != 0 && !dst.isVip && !wire6 && dst.ip == net.LOOPBACK_IP &&
+       core.net.matchListenV4(dst.ip, dst.port, targetNs) < 0 {
+        var oCore: byte = 0
+        var oSock: u16  = 0
+        if !pickReusePortTarget(core, pm, dst.port, targetNs, u64(sIdx), mut &oCore, mut &oSock) { dst.port = own }
     }
     if local && core.net.sockPtrRo(sIdx)[0].sockKind == net.SOCK_KIND_TCP && core.cpuCount > 1 {
         var tCore: byte = 0
@@ -2558,7 +2596,9 @@ pub fn sysConnect(
     var who = netpol.NetIdent{ teamId: 0, tenant: false, svcSlot: 0 }
     var callerNs: u32 = 0
     callerNetInfo(core, pm, idx, mut &who, mut &callerNs)
-    let rc = connectInet(core, pm, sIdx, who, callerNs, &want, lwOwner, core.tcbPtrRo(idx)[0].enclave.qosClass)
+    let self = core.getServiceCtx(pm, idx)
+    let own = if self.serviceId != 0 && self.virtualIp != 0 { extraNodePort(&core.net, pm, &self, want.port) } else { u16(0) }
+    let rc = connectInet(core, pm, sIdx, who, callerNs, &want, lwOwner, core.tcbPtrRo(idx)[0].enclave.qosClass, own)
     if rc < 0 { return Some(0 -% u64(-rc)) }
     if rc == 0 { return Some(0) }
     if (core.getFd(pm, idx, int(fd)).flags & tcb.FD_FLAG_NONBLOCK) != 0 {
@@ -7232,7 +7272,12 @@ pub fn proxySockConnect(
     if !remoteNetCaller(core, pm, senderCore, callerSlot, seq, cr3, mut &who, mut &callerNs) {
         return -13 // -EACCES
     }
-    return connectInet(core, pm, sIdx, who, callerNs, &want, net.LW_NO_OWNER, senderClass(core, senderCore, callerSlot))
+    var own: u16 = 0
+    match remoteServiceCtx(core, pm, senderCore, callerSlot, seq, cr3) {
+        Some(self) { if self.serviceId != 0 && self.virtualIp != 0 { own = extraNodePort(&core.net, pm, &self, want.port) } }
+        None {}
+    }
+    return connectInet(core, pm, sIdx, who, callerNs, &want, net.LW_NO_OWNER, senderClass(core, senderCore, callerSlot), own)
 }
 
 pub fn proxyAcceptReady(

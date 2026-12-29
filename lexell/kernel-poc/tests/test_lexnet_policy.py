@@ -16,6 +16,9 @@ The VIP table is one for all cores: published from any core, it answers connects
 sends from every core, on a socket of any core; a revoked route is refused everywhere
 once the set call returns; publishers on two cores, also killed ones, leave no core
 with another table and no frames behind. The run prints what one publication costs.
+A service also listens on the extra ports the table gives its slot (extra_ports): at its
+own localhost, and for all addresses or its virtual one, where the routes for those ports
+admit the same callers as its main port. Not on the node's own address.
 A table of external addresses, once in place, limits what a service with rules sends out of
 the cluster from any core; a malformed one is refused, and replacing it opens no gap.
 Each case prints `CASE <name> want=<errno> got=<errno>`; any mismatch fails the test.
@@ -1910,6 +1913,184 @@ static int external_addresses(void) {
     return 0;
 }
 
+/* ---- extra_ports: the ports a deploy declared besides the main one, in the head of the
+ * table of external addresses. Each has a node port, where a listener on it goes when it
+ * is reached by the service's virtual address. Slot 20 (100.64.0.30, wire port 18100)
+ * has 5432, 5433 and 5434, and, as a table may say anything, 9445 and 31000, which stay
+ * closed. Slot 21 has 6000. Slot 22 is the second of two replicas with 5432. */
+#define XP_VIP 0x6440001eu     /* 100.64.0.30 */
+static void xp_put(int i, uint16_t slot, uint16_t port, uint16_t node, uint16_t first) {
+    uint16_t e[4] = { slot, port, node, first };
+    memcpy(ext_head + 260 + 8 * i, e, 8);
+}
+static int xp_publish(uint32_t n) {
+    memset(ext_head, 0, sizeof ext_head);
+    uint32_t one = 1, me = 0x0a00020f;
+    memcpy(ext_head, &one, 4); memcpy(ext_head + 64, &me, 4);
+    memcpy(ext_head + 256, &n, 4);
+    xp_put(0, 20, 5432, 39100, 0); xp_put(1, 20, 5433, 39101, 0); xp_put(2, 20, 5434, 39102, 0);
+    xp_put(3, 20, 9445, 39103, 0); xp_put(4, 20, 31000, 39104, 0); xp_put(5, 21, 6000, 39105, 0);
+    xp_put(6, 22, 5432, 39110, 18200);
+    return ext_publish();
+}
+static int xp_become(uint32_t svc, uint16_t team, uint16_t slot, uint32_t vip, uint16_t wire) {
+    unsigned char x[38] = {0};
+    uint32_t gen = 1, uid = 22000 + svc;
+    uint16_t tasks = 64, iso = 7, main_port = 7000;
+    memcpy(x, &svc, 4); memcpy(x + 4, &gen, 4); memcpy(x + 8, &vip, 4);
+    memcpy(x + 12, &wire, 2); memcpy(x + 14, &main_port, 2);
+    memcpy(x + 20, &uid, 4); memcpy(x + 24, &uid, 4);
+    memcpy(x + 28, &tasks, 2); memcpy(x + 30, &iso, 2);
+    memcpy(x + 34, &team, 2); memcpy(x + 36, &slot, 2);
+    if (syscall(NR_SET_SVC, SVC_EXT_MAGIC, x, 38, 0, 0)) {
+        printf("SETUP xp svc %u errno=%d\n", svc, errno);
+        return SETUP_FAILED;
+    }
+    syscall(NR_DROP_CAPS, ~0UL);
+    return 0;
+}
+static int xp_listen_fd(int fd, int fam, const char *ip, int port) {
+    struct sockaddr_storage a;
+    socklen_t l = addr_of(fam, ip, port, &a);
+    return bind(fd, (void *)&a, l) || listen(fd, 32) ? errno : 0;
+}
+static int xp_listen(int fam, const char *ip, int port) {
+    int fd = socket(fam, SOCK_STREAM, 0), e = xp_listen_fd(fd, fam, ip, port);
+    close(fd);
+    return e;
+}
+static int xp_udp(const char *ip, int port) {
+    struct sockaddr_storage a;
+    socklen_t l = addr_of(AF_INET, ip, port, &a);
+    int fd = udp_socket(AF_INET), e = bind(fd, (void *)&a, l) ? errno : 0;
+    close(fd);
+    return e;
+}
+static int xp_near[4];              /* sockets of the main thread's core, bound from another */
+static void xp_from_far(void) {
+    report("extra-far-any", 0, xp_listen_fd(xp_near[0], AF_INET, "0.0.0.0", 5433));
+    report("extra-far-node-ip", EACCES, xp_listen_fd(xp_near[1], AF_INET, "10.0.2.15", 5433));
+    report("extra-far-v6-loopback", 0, xp_listen_fd(xp_near[2], AF_INET6, "::1", 5433));
+    report("extra-far-v6-any", EACCES, xp_listen_fd(xp_near[3], AF_INET6, "::", 5433));
+}
+static void xp_far_connect(void) {
+    report("extra-own-localhost-far", 0, conn4("127.0.0.1", 5432));
+}
+/* The service that declared them: it listens, and holds its listeners open for the others. */
+static int xp_owner(int ready, int stop) {
+    if (xp_become(620, 2, 20, XP_VIP, 18100)) return SETUP_FAILED;
+    for (int i = 0; i < 4; i++) xp_near[i] = socket(i < 2 ? AF_INET : AF_INET6, SOCK_STREAM, 0);
+    if (on_other_core(xp_from_far)) return SETUP_FAILED;
+    for (int i = 0; i < 4; i++) close(xp_near[i]);
+    report("extra-node-ip", EACCES, xp_listen(AF_INET, "10.0.2.15", 5432));
+    report("extra-127-0-0-2", EACCES, xp_listen(AF_INET, "127.0.0.2", 5432));
+    report("extra-v6-any", EACCES, xp_listen(AF_INET6, "::", 5432));
+    report("extra-mapped-any", EACCES, xp_listen(AF_INET6, "::ffff:0.0.0.0", 5432));
+    report("extra-mapped-loopback", 0, xp_listen(AF_INET6, "::ffff:127.0.0.1", 5432));
+    report("extra-undeclared", EACCES, xp_listen(AF_INET, "0.0.0.0", 5440));
+    report("extra-undeclared-loopback", EACCES, xp_listen(AF_INET, "127.0.0.1", 5440));
+    report("extra-another-services", EACCES, xp_listen(AF_INET, "0.0.0.0", 6000));
+    report("extra-reserved-lexwire", EACCES, xp_listen(AF_INET, "0.0.0.0", 9445));
+    report("extra-reserved-wire", EACCES, xp_listen(AF_INET, "0.0.0.0", 31000));
+    report("extra-reserved-node-port", EACCES, xp_listen(AF_INET, "0.0.0.0", 39100));
+    report("extra-udp", 0, xp_udp("0.0.0.0", 5432));
+    report("extra-udp-node-ip", EACCES, xp_udp("10.0.2.15", 5432));
+    /* one for all addresses, one at the virtual address, one on localhost only */
+    int a = socket(AF_INET, SOCK_STREAM, 0), v = socket(AF_INET, SOCK_STREAM, 0),
+        l = socket(AF_INET, SOCK_STREAM, 0), m = socket(AF_INET, SOCK_STREAM, 0);
+    report("extra-listen-any", 0, xp_listen_fd(a, AF_INET, "0.0.0.0", 5432));
+    report("extra-listen-vip", 0, xp_listen_fd(v, AF_INET, "100.64.0.30", 5433));
+    report("extra-listen-loopback", 0, xp_listen_fd(l, AF_INET, "127.0.0.1", 5434));
+    report("extra-listen-main", 0, xp_listen_fd(m, AF_INET, "0.0.0.0", 7000));
+    report("extra-listen-name-port", 5432, port_of(a));
+    report("extra-own-localhost", 0, conn4("127.0.0.1", 5432));
+    if (on_other_core(xp_far_connect)) return SETUP_FAILED;
+    report("extra-own-localhost-only", 0, conn4("127.0.0.1", 5434));
+    report("extra-own-vip", 0, conn4("100.64.0.30", 5432));
+    /* what the main port does today, for comparison */
+    printf("INFO main port bound to 0.0.0.0, own 127.0.0.1: errno=%d\n", conn4("127.0.0.1", 7000));
+    char c = 1;
+    if (write(ready, &c, 1) != 1 || read(stop, &c, 1) != 1) return SETUP_FAILED;
+    return bad > 100 ? 100 : bad;
+}
+/* A service of the same team, and of another one that no route admits. */
+static int xp_caller(void) {
+    if (xp_become(621, 2, 21, 0, 0)) return SETUP_FAILED;
+    report("extra-permitted", 0, conn4("100.64.0.30", 5432));
+    report("extra-permitted-2", 0, conn4("100.64.0.30", 5433));
+    report("extra-permitted-localhost-only", ECONNREFUSED, conn4("100.64.0.30", 5434));
+    report("extra-caller-localhost", ECONNREFUSED, conn4("127.0.0.1", 5432));
+    report("extra-caller-node-ip", ECONNREFUSED, conn4("10.0.2.15", 5432));
+    report("extra-caller-node-port", EACCES, conn4("10.0.2.15", 39100));
+    report("extra-caller-own-declared", 0, xp_listen(AF_INET, "127.0.0.1", 6000));
+    report("extra-caller-theirs", EACCES, xp_listen(AF_INET, "127.0.0.1", 5432));
+    return bad > 100 ? 100 : bad;
+}
+static int xp_stranger(void) {
+    if (xp_become(623, 3, 23, 0, 0)) return SETUP_FAILED;
+    report("extra-not-permitted", EACCES, conn4("100.64.0.30", 5432));
+    report("extra-not-permitted-2", EACCES, conn4("100.64.0.30", 5433));
+    report("extra-not-permitted-node-ip", ECONNREFUSED, conn4("10.0.2.15", 5432));
+    return bad > 100 ? 100 : bad;
+}
+static int xp_slotless(void) {
+    if (xp_become(622, 2, 0, XP_VIP, 18100)) return SETUP_FAILED;
+    report("extra-no-slot", EACCES, xp_listen(AF_INET, "0.0.0.0", 5432));
+    return bad > 100 ? 100 : bad;
+}
+static int xp_no_address(void) {
+    if (xp_become(620, 2, 20, 0, 18100)) return SETUP_FAILED;
+    report("extra-no-vip-any", EACCES, xp_listen(AF_INET, "0.0.0.0", 5432));
+    return bad > 100 ? 100 : bad;
+}
+static int xp_replica(void) {
+    /* the second of two: its node port is one past the first's */
+    if (xp_become(624, 2, 22, XP_VIP, 18201)) return SETUP_FAILED;
+    int a = socket(AF_INET, SOCK_STREAM, 0);
+    report("extra-replica-listen", 0, xp_listen_fd(a, AF_INET, "0.0.0.0", 5432));
+    report("extra-replica-own-localhost", 0, conn4("127.0.0.1", 5432));
+    return bad > 100 ? 100 : bad;
+}
+static int xp_gone(void) {
+    if (xp_become(620, 2, 20, XP_VIP, 18100)) return SETUP_FAILED;
+    report("extra-no-longer-declared", EACCES, xp_listen(AF_INET, "0.0.0.0", 5432));
+    return bad > 100 ? 100 : bad;
+}
+static int extra_ports_test(void) {
+    report("extra-publish-too-many", EFAULT, xp_publish(257));
+    report("extra-publish", 0, xp_publish(7));
+    /* the routes LexPlex makes: the address, the port, and the port's node port; team 2 may */
+    struct vip r[3] = {
+        { XP_VIP, 5432, 0, 0x0a00020f, 39100, 1, 0, 620, 1, 1000, 2, 0, 0x5 },
+        { XP_VIP, 5433, 0, 0x0a00020f, 39101, 1, 0, 620, 1, 1000, 2, 0, 0x5 },
+        { XP_VIP, 5434, 0, 0x0a00020f, 39102, 1, 0, 620, 1, 1000, 2, 0, 0x5 },
+    };
+    report("extra-routes", 0, publish(r, 3));
+    int ready[2], stop[2], st = 0;
+    if (pipe(ready) || pipe(stop)) return 3;
+    pid_t p = fork();
+    if (p == 0) { bad = 0; _exit(xp_owner(ready[1], stop[0])); }
+    close(ready[1]);
+    char c = 1;
+    if (read(ready[0], &c, 1) != 1) { printf("SETUP extra owner\n"); return 3; }
+    report("extra-node-process-vip", 0, conn4("100.64.0.30", 5432));
+    report("extra-node-process-localhost", ECONNREFUSED, conn4("127.0.0.1", 5432));
+    report("extra-node-process-node-ip", ECONNREFUSED, conn4("10.0.2.15", 5432));
+    run_child("extra caller", xp_caller);
+    run_child("extra stranger", xp_stranger);
+    run_child("extra no slot", xp_slotless);
+    run_child("extra no address", xp_no_address);
+    if (write(stop[1], &c, 1) != 1 || waitpid(p, &st, 0) != p || !WIFEXITED(st) || WEXITSTATUS(st) == SETUP_FAILED) {
+        printf("SETUP extra owner status=%d\n", st); return 3;
+    }
+    bad += WEXITSTATUS(st);
+    close(ready[0]); close(stop[0]); close(stop[1]);
+    run_child("extra replica", xp_replica);
+    report("extra-publish-none", 0, xp_publish(0));
+    run_child("extra gone", xp_gone);
+    return 0;
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     lfd[0] = listen_on(AF_INET, 9442);
@@ -1953,6 +2134,7 @@ int main(void) {
     if (same_node_generation()) return 3;
     if (allow_from_policy_row_test()) return 3;
     if (external_addresses()) return 3;
+    if (extra_ports_test()) return 3;
     printf("PROBE_DONE mismatches=%d\n", bad);
     return 0;
 }

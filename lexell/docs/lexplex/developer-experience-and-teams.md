@@ -71,6 +71,7 @@ services:
     qos: latency-sla
     memory: 128M
     visibility: [checkout]     # Offered to checkout; checkout's grant must allow it too
+    extra_ports: [9000]        # More ports, reached by the same callers as `port`
 ```
 
 ```bash

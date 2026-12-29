@@ -22,6 +22,7 @@ is allowed by default, how to change it, and where the limits are.
 | What a service may connect to outside the cluster | Anything | `egress` in `lex.yaml` (team); zone list (operator) |
 | Traffic from outside to a service | None | `ingress_port`, `expose_ingress`, `ingress_from` (team), within `allowed_ingress_ports` (grant) |
 | A service's `127.0.0.1` | Private to the service | Not a setting |
+| What a service may listen on | Its own `port` | `extra_ports` adds ports (team) |
 | Traffic between nodes | Encrypted, on nodes that can | `lexctl admin mesh` (operator) |
 | Speed limits | None | `link_mbit` (node), `cap_mbit` (service) |
 
@@ -64,12 +65,62 @@ Each team service has **its own `127.0.0.1` and `::1`**. It reaches only its own
 there, and two services can listen on the same port. To reach another service, use its name.
 A team container gets `127.0.0.1 localhost` in `/etc/hosts`.
 
-- A team service may listen only on its own `port` (or on port 0, any free port). Other ports
-  are refused with `EACCES`.
+- A team service may listen only on its own `port` (or on port 0, any free port), and on the
+  `extra_ports` below. Other ports are refused with `EACCES`.
 - Ports **9440..9445** are the cluster's: team programs can neither listen on them nor connect to
   them, also on a server outside the cluster. A deploy that names one is refused.
 - Ports **30000..39999** of the cluster's own nodes, loopback included, are closed to team
   programs.
+
+### More ports: `extra_ports`
+
+A service that serves more than one protocol, such as a database with a door for each client
+library, declares the other ports:
+
+```yaml
+services:
+  - service: db
+    rootfs: ./db-root
+    entry: /bin/db-server      # for example LexDB with --tds and --tns listeners
+    port: 5432
+    extra_ports: [1433, 1521]
+```
+
+Each one behaves as `port` does:
+
+- The service may listen on it, by TCP or UDP, on `0.0.0.0`, its virtual address, or its own
+  `127.0.0.1` and `::1`.
+- Others reach it as `name:1433`, from any node, under the same rules as `port`
+  (`visibility`, `allow_from`), sealed between nodes as other service traffic is. It follows
+  the service to another node: a redeploy, a rollback, a restart and a failover.
+- **It is not exposed through ingress** to clients outside the cluster.
+- Two services may name the same port, as they may the same `port`, also on one node. Each
+  has its own virtual address and its own localhost.
+
+Where it differs from `port`:
+
+- A listen on **`::` or on the node's own address is refused** with `EACCES`. Listen on
+  `0.0.0.0`.
+- A program also reaches its own extra port at `127.0.0.1` when it listens on `0.0.0.0` or
+  its virtual address (TCP). `getpeername` then shows another port, one of 39000..39999.
+- With replicas, the callers of `name:1433` are spread over the replicas, as for `port`. They
+  share one localhost: `127.0.0.1:1433` reaches the one that listens there, or else one of
+  those that listen on `0.0.0.0` or the virtual address.
+
+The limits:
+
+- **Up to 8 ports for a service, and 256 for all services together**, counted once a replica.
+- Each from 1024 to 65535, not 9440..9445 or 30000..39999, and not the service's `port`, one
+  of its replicas' ports or its standby's replication port.
+- The service needs a `port`: that is what gives it a virtual address.
+
+A deploy that breaks one is refused. The ports are part of the deploy, like `egress`: deploy
+without the field to take them away. `lexctl rollback` keeps the ones the service has now.
+In a deploy request the field is `extraPorts`.
+
+For each extra port LexPlex takes a node port from 39000..39999 (one a replica), where the
+listener really is. No team program reaches it by that number, and no other service may name
+it for a port of its own.
 
 ## 3. Who may connect to a service
 
@@ -319,7 +370,8 @@ service sends. How they work, and how teams share the link, is in
 
 ## 11. Cross-node routing and `LexWire`
 
-A connection to a VIP is looked up in a routing table in the kernel (up to 1,024 entries). If the
+A connection to a VIP is looked up in a routing table in the kernel (up to 1,024 entries, one for
+each replica of a service's `port` and of each of its `extra_ports`). If the
 chosen replica is on another node, the packets carry a 16-byte **`LexWire`** header, and the
 TCP segment size is held to 1360 bytes so that they fit cloud overlay networks without
 fragmentation. A connection to `node:port`, or to an address outside, has no such header.
@@ -351,6 +403,13 @@ fragmentation. A connection to `node:port`, or to an address outside, has no suc
     while services have rules.**
 - A LexPlex on an older kernel is not a supported pair. It answers that it cannot enforce
   rules, and does not start a service that has them.
+- **`extra_ports` needs every node** to have a LexPlex and a kernel that know them, since a
+  caller may be on any node. A deploy is refused otherwise, naming the node; also when a node
+  that is up, or one the service would run on, does not answer. `lexctl` refuses too if the
+  leader is older, since it would drop the field. A node with an older kernel does not start
+  such a service. An older leader drops the field from a rollback or from a request of your
+  own, as it does rules. Upgrading from a kernel with network rules to one with `extra_ports`
+  needs no reboot.
 - A service deployed before the upgrade has no identity of its own in the rules until it is
   deployed again (see section 3).
 - A node that cannot seal stays as before, and so does traffic with it. Once a node has sealing

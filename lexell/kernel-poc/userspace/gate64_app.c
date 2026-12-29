@@ -6,10 +6,15 @@
  *                    gap <ms>", the gap being the longest wait between two reads
  *   GET /start/<name>/<port>/<n> the same in a child, for longer than the ingress waits
  *   GET /result      what the last of those said; "pulling" until then
+ *   GET /listen/<ip>/<port> "errno=<n>" of a bind and listen there, closed again
+ *   GET /hold/<ip>/<port>   the same, but it goes on listening
+ *   GET /dial/<host>/<port> "errno=<n>" of a connect there
+ * argv[3], "<port>,<port>...": also listens on these from the start, on every address.
  *   GET /exit/<n>    exit with status n
  *   GET /crash       die of SIGSEGV
  *   GET /break       exit with status 1, and again at every start on this port */
 #include <arpa/inet.h>
+#include <errno.h>
 #include <netdb.h>
 #include <signal.h>
 #include <stdio.h>
@@ -63,6 +68,21 @@ static void pull(const char *name, const char *port, long n, char *body, size_t 
     freeaddrinfo(ai);
 }
 
+/* what = 'l' listen and close, 'h' listen and keep, 'd' dial. `host` is an address or a name. */
+static int try_at(char what, const char *host, int port) {
+    struct addrinfo hint = { .ai_family = AF_INET, .ai_socktype = SOCK_STREAM }, *ai;
+    char at[12];
+    snprintf(at, sizeof(at), "%d", port);
+    if (getaddrinfo(host, at, &hint, &ai)) return ENOENT;
+    int s = socket(AF_INET, SOCK_STREAM, 0), one = 1, rc;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    if (what == 'd') rc = connect(s, ai->ai_addr, ai->ai_addrlen) ? errno : 0;
+    else rc = bind(s, ai->ai_addr, ai->ai_addrlen) || listen(s, 128) ? errno : 0;
+    freeaddrinfo(ai);
+    if (what != 'h' || rc) close(s);
+    return rc;
+}
+
 static void reply(int c, const char *body) {
     char r[288];
     int m = snprintf(r, sizeof(r), "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
@@ -87,6 +107,10 @@ int main(int argc, char **argv) {
     if (srv < 0) return 90;
     setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     if (bind(srv, (struct sockaddr *)&a, sizeof(a)) || listen(srv, 64)) return 91;
+    for (const char *p = argc > 3 ? argv[3] : ""; atoi(p) > 0; p += strcspn(p, ","), p += *p == ',') {
+        int rc = try_at('h', "0.0.0.0", atoi(p));
+        if (rc) printf("cannot listen on %d: errno %d\n", atoi(p), rc);
+    }
     printf("listening on %d pid %d\n", port, (int)getpid());
     fflush(stdout);
     for (;;) {
@@ -114,6 +138,14 @@ int main(int argc, char **argv) {
                 _exit(0);
             }
             reply(c, p > 0 ? "started\n" : "cannot fork\n");
+            continue;
+        }
+        const char *way = !strncmp(q, "GET /listen/", 12) ? "GET /listen/%31[^/]/%7[0-9]" :
+                          !strncmp(q, "GET /hold/", 10) ? "GET /hold/%31[^/]/%7[0-9]" :
+                          !strncmp(q, "GET /dial/", 10) ? "GET /dial/%31[^/]/%7[0-9]" : NULL;
+        if (way && sscanf(q, way, name, at) == 2) {
+            snprintf(body, sizeof(body), "errno=%d\n", try_at(q[5], name, atoi(at)));
+            reply(c, body);
             continue;
         }
         if (!strncmp(q, "GET /result", 11)) {

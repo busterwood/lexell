@@ -69,7 +69,7 @@ Running without Docker or Linux namespaces does **not** mean running unsandboxed
 | **Non-root UID/GID** | Spawned as `uid = 10000 + serviceId` (real per-TCB credentials) | Standard POSIX permission isolation |
 | **`SVC_ISO_PROC`** | `/proc` virtual filesystem filters foreign PIDs by `serviceId` | `ENOENT` (tenants cannot see neighbor processes) |
 | **`SVC_ISO_SIGNAL`** | Cross-service `sys_kill` / signal delivery blocked | `ESRCH` |
-| **`SVC_ISO_NET` & Mgmt Fence** | Port `bind()` restricted to assigned service ports; Ring 0 blocks TCP/UDP to `9440..9442` | `EACCES` (`errno = 13`) |
+| **`SVC_ISO_NET` & Mgmt Fence** | Port `bind()` restricted to assigned service ports, `extra_ports` among them; Ring 0 blocks TCP/UDP to `9440..9442` | `EACCES` (`errno = 13`) |
 | **Task & Fork-Bomb Cap** | Per-service `maxTasks` ceiling enforced on `fork()` / `clone3()` | `-EAGAIN` |
 | **Hard Memory Quota** | Per-process/service `memUsedPages <= memLimitPages` in `pmm.lxl` | `-ENOMEM` (no noisy-neighbor host OOM) |
 
