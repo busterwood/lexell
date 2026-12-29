@@ -712,7 +712,7 @@ def test_gate49b_nonstop_failover_and_partition_policies(tmpdir: Path, kbuild: P
     conf_dir = g49_dir / "confs"
     e2e.run_checked([str(lexplex_bin), "--keygen", str(conf_dir)])
 
-    sw = L2VirtualSwitch()
+    sw = ReplaySwitch(1)        # the primary that is killed
     ips = ["10.42.0.11", "10.42.0.12", "10.42.0.13"]
     ext4_imgs: list[Path] = []
     procs: list[subprocess.Popen[bytes]] = []
@@ -818,11 +818,13 @@ def test_gate49b_nonstop_failover_and_partition_policies(tmpdir: Path, kbuild: P
                         node2_partitioned.set()
                         print(f"  [L2Switch] Partitioned Node 2 ({NODE_MACS[2]})")
                     elif "GATE49_STEP3_KILL_NODE1" in line_s and not node1_killed.is_set():
+                        sw.replaying = True     # it still seems to gossip, if that is believed
                         procs[1].kill()
                         kill_ts[0] = time.monotonic()
                         node1_killed.set()
                         print(f"  [PSU Explosion] Sent SIGKILL (kill -9) to Node 1 QEMU pid={procs[1].pid}")
                     elif "GATE49_STEP4_BOOT_NODE1" in line_s and not node1_booted:
+                        sw.replaying = False
                         killed_rc.append(procs[1].wait(timeout=5.0))
                         thrs[1].join(timeout=2.0)
                         node1_booted.append(len(logs[1]))
@@ -934,6 +936,9 @@ def test_gate49b_nonstop_failover_and_partition_policies(tmpdir: Path, kbuild: P
         )
 
     check_vip_crossed(sw, full_logs[0], "Gate 49B")
+    if sw.replayed < 10:      # 13 ms apart: most of the 250 ms lease
+        raise RuntimeError(f"Gate 49B replayed the killed primary's gossip {sw.replayed} times, "
+                           f"{len(sw.clear)} WLM2 and {len(sw.sealed)} sealed ones recorded")
 
     live_list: list[int] = []
     for i in [0, 2]:
@@ -953,10 +958,55 @@ def test_gate49b_nonstop_failover_and_partition_policies(tmpdir: Path, kbuild: P
         f"  PASS Gate 49B (LexPlex S3 NonStop Failover + PartitionPolicies): "
         f"promotion_ms={promo_ms}ms (<10ms), guard_wait_ms={guard_wait_ms}ms (>=270ms), "
         f"pre_balance={pre_bal}, post_balance={post_bal}, tx_count={tx_count} (0 lost!), gen={gen}, "
-        f"survive_kept_alive={survive_alive}, live_pages={live_list}, "
+        f"survive_kept_alive={survive_alive}, live_pages={live_list}, gossip_replayed={sw.replayed}, "
         f"wire(lw9445={sw.lexwire_udp_9445}, magic_ok={sw.lexwire_magic_ok}, part_drop={sw.dropped_partition}), "
         f"elapsed={elapsed:.2f}s"
     )
+
+
+class ReplaySwitch(L2VirtualSwitch):
+    """Records what one node gossips. While `replaying`, sends it all again, every 13 ms a
+    sealed datagram and one of the first WLM2 ones, from before that node was known to
+    seal. (Not the nodes' own 10 ms: a LexKernel socket holds one datagram, and a replay
+    that always came right after a node's own would take its place.)"""
+
+    def __init__(self, node: int) -> None:
+        self.node = mac_str_to_bytes(NODE_MACS[node])
+        self.sealed: list[bytes] = []
+        self.clear: list[bytes] = []
+        self.replaying = False
+        self.replayed = 0
+        self.sending = threading.RLock()     # the switch's thread and the replaying one
+        super().__init__()
+        threading.Thread(target=self._replay, daemon=True).start()
+
+    def _forward_frame(self, src_sock: socket.socket, frame: bytes) -> None:
+        with self.sending:
+            super()._forward_frame(src_sock, frame)
+        if self.replaying or len(frame) < 46 or frame[6:12] != self.node or frame[12:14] != b"\x08\x00" or frame[23] != 17:
+            return
+        at = 14 + (frame[14] & 15) * 4
+        if struct.unpack_from("!H", frame, at + 2)[0] not in (9441, 9442):
+            return
+        if frame[at + 8:at + 12] == b"3MLW":
+            self.sealed = self.sealed[-199:] + [frame]
+        elif len(self.clear) < 20:
+            self.clear.append(frame)
+
+    def _flush(self, t: socket.socket) -> None:
+        with self.sending:
+            super()._flush(t)
+
+    def _replay(self) -> None:
+        while not self._stop.is_set():
+            if self.replaying and self.sealed and self.clear:
+                for recorded in (self.sealed, self.clear):
+                    old = recorded[self.replayed % len(recorded)]
+                    with self.sending:
+                        for c in list(self._clients):
+                            self._send(c, struct.pack(">I", len(old)) + old)
+                self.replayed += 1
+            time.sleep(0.013)
 
 
 def build_lexplex_hotswap_kernel(out_dir: Path, version_str: str, label: str, queues: int | None = None,
@@ -3258,12 +3308,12 @@ def test_gate61_hybrid_pqc_and_cnsa2(tmpdir: Path, kbuild: Path) -> None:
             raise RuntimeError(f"Gate 61B Node 0 missing {marker}:\n{logs_h[0]}")
     if sw_h.raft_tcp_9440 == 0 or sw_h.raft_plaintext_magic_seen != 0:
         raise RuntimeError(f"Gate 61B wire check failed: raft_tcp={sw_h.raft_tcp_9440} plaintext_magic={sw_h.raft_plaintext_magic_seen}")
-    if sw_h.gossip_udp_9441 == 0 or sw_h.gossip_max_udp_len <= 0 or sw_h.gossip_max_udp_len >= 88:
+    if sw_h.gossip_udp_9441 == 0 or sw_h.gossip_max_udp_len != 116:      # WLM3; WLM2 is 84
         raise RuntimeError(f"Gate 61B gossip wire len violation: count={sw_h.gossip_udp_9441} max_len={sw_h.gossip_max_udp_len}")
     check_syslog(sw_h, logs_h[0], "AUTH_REJECT", "Gate 61B")
     print(
-        f"  PASS Gate 61B (Live 3-VM hybrid-pqc: HYBRID_DSA87 + HYBRID_KEM1024 + AES-256-GCM + HMAC-SHA-384 gossip): "
-        f"raft_frames={sw_h.raft_tcp_9440} (0 plaintext), gossip_max={sw_h.gossip_max_udp_len}B (<88B), "
+        f"  PASS Gate 61B (Live 3-VM hybrid-pqc: HYBRID_DSA87 + HYBRID_KEM1024 + AES-256-GCM + sealed gossip): "
+        f"raft_frames={sw_h.raft_tcp_9440} (0 plaintext), gossip_max={sw_h.gossip_max_udp_len}B (sealed), "
         f"live_pages={live_h}, elapsed={el_h:.2f}s"
     )
 
@@ -3273,12 +3323,12 @@ def test_gate61_hybrid_pqc_and_cnsa2(tmpdir: Path, kbuild: Path) -> None:
         raise RuntimeError(f"Gate 61C Node 0 missing GATE61_CNSA2_PASS:\n{logs_c[0]}")
     if sw_c.raft_tcp_9440 == 0 or sw_c.raft_plaintext_magic_seen != 0:
         raise RuntimeError(f"Gate 61C wire check failed: raft_tcp={sw_c.raft_tcp_9440} plaintext_magic={sw_c.raft_plaintext_magic_seen}")
-    if sw_c.gossip_udp_9441 == 0 or sw_c.gossip_max_udp_len <= 0 or sw_c.gossip_max_udp_len >= 88:
+    if sw_c.gossip_udp_9441 == 0 or sw_c.gossip_max_udp_len != 116:      # WLM3; WLM2 is 84
         raise RuntimeError(f"Gate 61C gossip wire len violation: count={sw_c.gossip_udp_9441} max_len={sw_c.gossip_max_udp_len}")
     check_syslog(sw_c, logs_c[0], "AUTH_REJECT", "Gate 61C")
     print(
         f"  PASS Gate 61C (Live 3-VM cnsa2-strict: CNSA2_MLDSA87 + CNSA2_MLKEM1024 + AES-256-GCM + SHA-384 LexCAS): "
-        f"raft_frames={sw_c.raft_tcp_9440} (0 plaintext), gossip_max={sw_c.gossip_max_udp_len}B (<88B), "
+        f"raft_frames={sw_c.raft_tcp_9440} (0 plaintext), gossip_max={sw_c.gossip_max_udp_len}B (sealed), "
         f"live_pages={live_c}, elapsed={el_c:.2f}s"
     )
 

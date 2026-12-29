@@ -1,8 +1,8 @@
 # LexPlex: encrypting control traffic
 
-Steps 1 to 5 of section 9 are built (3: client sessions, `user/lexplex_session.lxl`; 4: the
+Steps 1 to 6 of section 9 are built (3: client sessions, `user/lexplex_session.lxl`; 4: the
 pair keys, in `user/lexplex_mesh.lxl`; 5: calls between nodes sealed with them,
-`user/lexplex_peer.lxl`); the rest is design. Section 1 is the state read from the code
+`user/lexplex_peer.lxl`; 6: sealed gossip, `user/lexplex_wlm3.lxl`); step 7 is design. Section 1 is the state read from the code
 on 2026-12-28, before step 1 (branch `feat/lexnet`, 8a433949). "Sealed" means LexMesh ([LEXNET_MESH.md](LEXNET_MESH.md)); it protects data
 between nodes, when `mesh/<node>` is `1` at both ends.
 
@@ -163,7 +163,7 @@ Still in clear between nodes after step 5:
 | What | Why |
 |---|---|
 | A call to a node with no `ctl/` entry: an older version; a new or just upgraded node for about a second; every node while the leader is older | The upgrade needs it (section 6). Step 7 refuses it |
-| Gossip, UDP 9441 (not encrypted, can be replayed) | Step 6 |
+| Gossip as `WLM2`, UDP 9441 (not encrypted, can be replayed) | Step 6 (built): sent only while a member is older |
 | `POST /promote` to a standby's replication port, the witness, syslog, service replication, LexWatch | The mesh's job (section 2): sealed when `mesh/` is `1` at both ends, clear when it is off |
 | Tenant traffic (HTTP ingress 9443, services) | Likewise; not control traffic |
 
@@ -173,6 +173,60 @@ not leave the node.
 **Rolling a node back** to step 4 or older: it cannot open sealed calls, and until step 7's
 `control off` nothing takes its entry away. Remove it from the cluster (`lexplex ctl
 node-remove`), roll it back, and add it again.
+
+As built (step 6). `WLM3` is a datagram of 116 bytes, sent as often as `WLM2` (a 10 ms sleep
+a turn; about 50 a second measured) to **UDP 9442** (`gossip_port` + 1; TCP 9442 is the
+API), not to 9441. A LexKernel socket holds one datagram, so a node's `WLM2` would take the
+place of its `WLM3` before it is read, or the other way about. Every kernel already closes
+9440..9445 to tenants and leaves 9440..9444 unsealed, so `gossip_port` must be 9440..9443
+for that to hold for both.
+
+- For the same reason each port has a task that takes a datagram as it arrives. Until step 6
+  `lexplex` read its socket once a turn, about every 20 ms, so of two peers' datagrams one
+  was often lost, and by their phases the same one for a long time. Three nodes rolled one at
+  a time from step 5 (QEMU, virtual-only; "silent" is 120 ms or more without gossip from a
+  node that is up):
+
+  | Cluster | Times silent | Longest |
+  |---|---|---|
+  | All step 5, 60 s (two runs) | 455, 494 | 1.2 s |
+  | One node rolled, 30 s | 280, of which 1 seen by the new node | 2.5 s |
+  | Two nodes rolled, 30 s | 101, all seen by the old node | 1.1 s |
+  | All step 6, 60 s | 1 | 163 ms |
+  | All step 6, after restarting each node, 30 s each | 1, 3, 3 | 347 ms |
+
+  A killed node was found silent by both others after 115 to 142 ms. After restarts, step 5
+  had silences of 1 to 2 s between nodes that were up in 5 of 6; step 6 had none of 1 s or
+  more in 6. So step 6 makes false silences rare but not impossible: 347 ms is longer than
+  the lease, and the cause of the ones left is not known. The kernel's one-datagram socket is
+  unchanged, and clusters of more than three nodes were not measured.
+- A node sends `WLM3` from its start, and `WLM2` too while a member's `ctl/` level is under 2
+  (and until it has read its members). From level 2 the others do not believe a sender's
+  `WLM2`. The leader writes the level that a node has said, and only upwards.
+- The incarnation is the start time in ms, or one more than the last start's (kept in
+  `gossip_incarnation` in the node's database directory) if the clock is behind that.
+- A receiver forgets a sender's count after 120 s without a packet taken from it. All that
+  was sent before is then more than 60 s old, and a node that was wiped and whose clock is
+  behind is heard again.
+- A node whose clock is more than 60 s from a receiver's is **not heard** by it, so it counts
+  as gone. The receiver logs it once. Clear gossip had no such limit.
+- A new group key for a removed member: the leader's key says for which members it was made
+  (`for=`), and a leader that finds one of them gone makes another, with `floor=` its epoch.
+  A receiver takes a key from before the floor for 1 s more, while the others get the new
+  one. A key from an older leader says neither, and is replaced once.
+- `/metrics` has `lexplex_gossip_sealed_peers` (members whose `WLM2` is no longer believed)
+  and `lexplex_gossip_stale_total` (replayed or too far off the clock);
+  `lexplex_gossip_auth_failures_total` counts the forged, as before. A node from before
+  step 6 counts nothing of `WLM3`: it does not listen on that port.
+
+What can still be replayed: `WLM2`, until the sender's level is 2 (about a second after the
+last node is upgraded, or after a cluster forms); and a packet under 60 s old to a receiver
+that has just restarted. A packet that was lost on the way to a receiver, and is handed to it
+before a later one gets there, is taken, once.
+
+**Rolling a node back** to step 5 or older once its level is 2: the others neither send it
+`WLM2` nor believe its own, so it is reported dead and hears nobody. As for step 4: remove it,
+roll it back, add it again. Rolling every node back is not affected.
 
 ## 6. Upgrade without an outage, then require
 
@@ -226,6 +280,7 @@ committed flag from its store before it opens 9442. A new or wiped node needs
   that replaced its pair keys every 200 ms for three minutes stayed at 16.9 MiB.
 - Measured with step 5: gate 47, three runs, 16,944 to 16,948 KiB (and 16,984 once during the
   work).
+- Measured with step 6: gate 47, three runs, 16,968 to 16,980 KiB.
 
 ## 9. Steps (lines include tests; rough)
 

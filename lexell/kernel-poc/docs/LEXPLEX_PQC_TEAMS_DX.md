@@ -66,7 +66,7 @@ Create `lexell/lib/crypto_hybrid.lxl` defining explicit 1-byte suite identifiers
 3. **Control HTTP API `:9442` Session Tokens (`user/lexplex_api.lxl`):**
    * Support direct `X-Lex-Signature` (`HYBRID_DSA87` / `HYBRID_DSA65` / `CNSA2_MLDSA87` base64 or hex header) **and** `POST /auth/session` where `lexctl` signs one challenge and receives a 5-minute `HMAC-SHA-384` session token (`X-Lex-Session`).
 4. **East-West UDP Gossip (`:9441`) & `LexCAS` Integrity:**
-   * Raft leader distributes a rotating hourly 256-bit `gossipMacKey` over the encrypted Raft channel; every `10 ms` UDP `:9441` WLM gossip packet carries a 16-byte truncated `HMAC-SHA-384` tag + monotonic epoch counter (`< 88 B` total datagram, `0` lattice overhead).
+   * Raft leader distributes a rotating hourly 256-bit group key over the encrypted Raft channel, and a new one when a member is removed; every `10 ms` each node sends its gossip sealed with `AES-256-GCM` under a key of its own derived from it (`116 B` to `:9442`/udp, replays refused; `LEXPLEX_CONTROL_ENCRYPTION.md`).
    * Use `sha384` chunk addressing as the mandatory default in `user/lexcas.lxl` (`"hash_alg": "sha384"`).
 
 ---
