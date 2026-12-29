@@ -1,0 +1,523 @@
+// kernel/posix_timer.lxl -- Per-process POSIX interval timers (timer_create/settime/gettime/getoverrun/delete)
+import "arch"
+import "./pmm"
+import "./tcb"
+import "./cold"
+import "./uaccess"
+import "./ring"
+import "./signals"
+import "./fdops"
+
+const SIGEV_SIGNAL: i32    = 0
+const SIGEV_NONE: i32      = 1
+const SIGEV_THREAD_ID: i32 = 4
+const TIMER_ABSTIME: u64   = 1
+
+fn ensureTable(core: mut &tcb.CoreLocal, pm: arch.PhysMapper): bool {
+    if core.coldVa == 0 { return false }
+    if cold.ofRo(core)[0].posixTimersPhys != 0 { return true }
+    match core.pool.allocZeroed(pm) {
+        Some(p) { cold.of(core)[0].posixTimersPhys = p; return true }
+        None    { return false }
+    }
+}
+
+fn maybeFreeTable(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
+    if core.coldVa == 0 { return }
+    let ptPhys = cold.ofRo(core)[0].posixTimersPhys
+    if ptPhys == 0 { return }
+    let slots = pm.sliceMut[cold.PosixTimerSlot](ptPhys, tcb.MAX_POSIX_TIMERS)
+    for i in 0..tcb.MAX_POSIX_TIMERS {
+        if slots[i].used { return }
+    }
+    core.pool.freeFrame(pm, ptPhys)
+    cold.of(core)[0].posixTimersPhys = u64(0)
+}
+
+fn isRemoteProcStub(t: &tcb.Tcb): bool {
+    match t.cont {
+        tcb.SyscallCont.WaitRemoteProc(_, _, _) { return true }
+        else { return false }
+    }
+}
+
+fn findThreadInTgid(
+    core: &tcb.CoreLocal, myTgid: u16, wantTid: i32,
+    outCore: mut &byte, outSlot: mut &u16, outGen: mut &u16
+): bool {
+    if wantTid <= 0 || wantTid > 0xffff { return false }
+    let tidU16 = u16(wantTid)
+    for i in 0..core.tcbLoopEnd() {
+        let tp = core.tcbPtrRo(i)
+        match tp[0].state {
+            tcb.TaskState.Free, tcb.TaskState.Zombie { continue }
+            else {}
+        }
+        if !isRemoteProcStub(&tp[0]) && tp[0].id == tidU16 && (tp[0].tgid == myTgid || tp[0].id == myTgid) {
+            outCore = core.coreId
+            outSlot = u16(i)
+            outGen  = tp[0].generation
+            return true
+        }
+    }
+    if core.cpuCount > 1 && core.dynArenaBase != 0 {
+        let nCpus = if int(core.cpuCount) > tcb.MAX_CORES { tcb.MAX_CORES } else { int(core.cpuCount) }
+        for c in 0..nCpus {
+            if byte(c) == core.coreId { continue }
+            let rc = core.remoteCoreRo(c)
+            let loopEnd = rc[0].tcbLoopEnd()
+            for i in 0..loopEnd {
+                let tp = rc[0].tcbPtrRo(i)
+                match tp[0].state {
+                    tcb.TaskState.Free, tcb.TaskState.Zombie { continue }
+                    else {}
+                }
+                if !isRemoteProcStub(&tp[0]) && tp[0].id == tidU16 && (tp[0].tgid == myTgid || tp[0].id == myTgid) {
+                    outCore = byte(c)
+                    outSlot = u16(i)
+                    outGen  = tp[0].generation
+                    return true
+                }
+            }
+        }
+    }
+    return false
+}
+
+fn nsToMsCeil(sec: u64, ns: u64): u64 {
+    let secC = if sec > 1_000_000_000 { u64(1_000_000_000) } else { sec }
+    return secC * 1000 + (ns + 999_999) / 1_000_000
+}
+
+fn clockNowMs(core: mut &tcb.CoreLocal, clockId: byte): u64 {
+    var sec: u64 = 0
+    var ns: u64 = 0
+    fdops.readClockSecAndNs(core, u64(clockId), mut &sec, mut &ns)
+    return sec * 1000 + ns / 1_000_000
+}
+
+fn writeItimerspec(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper, cr3: u64, va: u64,
+    s: &cold.PosixTimerSlot, nowTicks: u64
+): bool {
+    var buf: [32]byte = [0; 32]
+    let intMs = s.intervalTicks
+    let remMs = if s.armed && s.expireTick > nowTicks { s.expireTick - nowTicks } else { u64(0) }
+    ring.putU64LE(mut &buf, 0, intMs / 1000)
+    ring.putU64LE(mut &buf, 8, (intMs % 1000) * 1_000_000)
+    ring.putU64LE(mut &buf, 16, remMs / 1000)
+    ring.putU64LE(mut &buf, 24, (remMs % 1000) * 1_000_000)
+    return uaccess.copyToUser(mut &core.pool, pm, cr3, va, &buf)
+}
+
+fn pickSignalTargetLocal(core: &tcb.CoreLocal, ownerSlot: int, ownerTgid: u32, sigNo: int): int {
+    let bit = u64(1) << (sigNo - 1)
+    if ownerSlot >= 0 && ownerSlot < core.tcbLoopEnd() {
+        let op = core.tcbPtrRo(ownerSlot)
+        var ownerAlive = false
+        match op[0].state {
+            tcb.TaskState.Free, tcb.TaskState.Zombie {}
+            else { ownerAlive = !isRemoteProcStub(&op[0]) }
+        }
+        if ownerAlive && (op[0].sigMask & bit) == 0 {
+            return ownerSlot
+        }
+    }
+    var fallback = -1
+    for i in 0..core.tcbLoopEnd() {
+        let tp = core.tcbPtrRo(i)
+        match tp[0].state {
+            tcb.TaskState.Free, tcb.TaskState.Zombie { continue }
+            else {}
+        }
+        if isRemoteProcStub(&tp[0]) { continue }
+        let tTgid = if tp[0].tgid != 0 { u32(tp[0].tgid) } else { u32(tp[0].id) }
+        if tTgid == ownerTgid {
+            if (tp[0].sigMask & bit) == 0 { return i }
+            if fallback < 0 { fallback = i }
+        }
+    }
+    return fallback
+}
+
+fn addOverrunCapped(cur: i32, delta: u64): i32 {
+    let c = u64(if cur > 0 { cur } else { 0 })
+    let s = c + delta
+    return if s > u64(0x7fff_ffff) { i32(0x7fff_ffff) } else { i32(s) }
+}
+
+fn deliverTimerFired(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper, timerIdx: int,
+    s: mut &cold.PosixTimerSlot, firedCount: u64
+) {
+    if firedCount == 0 || i32(s.sigevNotify) == SIGEV_NONE { return }
+    let sigNo = int(s.sigNo)
+    if sigNo < 1 || sigNo > 64 { return }
+    if i32(s.sigevNotify) == SIGEV_THREAD_ID {
+        if s.targetCore == core.coreId {
+            let tSlot = int(s.targetSlot)
+            if tSlot < 0 || tSlot >= int(core.tcbCap) || core.tcbPtrRo(tSlot)[0].generation != s.targetGen {
+                s.armed = false; s.expireTick = 0; return
+            }
+            var alive = false
+            match core.tcbPtrRo(tSlot)[0].state {
+                tcb.TaskState.Free, tcb.TaskState.Zombie {}
+                else { alive = !isRemoteProcStub(&core.tcbPtrRo(tSlot)[0]) }
+            }
+            if !alive { s.armed = false; s.expireTick = 0; return }
+            var alreadyPend = false
+            if signals.queueTimerSignal(core, pm, tSlot, sigNo, u16(timerIdx), s.sigevValue, firedCount, mut &alreadyPend) {
+                if alreadyPend {
+                    s.overrunCur = addOverrunCapped(s.overrunCur, firedCount)
+                } else {
+                    s.sigQueued = byte(1)
+                    s.overrunCur = addOverrunCapped(i32(0), firedCount - 1)
+                }
+            }
+        } else if core.cpuCount > 1 && core.dynArenaBase != 0 && int(s.targetCore) < tcb.MAX_CORES {
+            let rc = core.remoteCoreRo(int(s.targetCore))
+            let tSlot = int(s.targetSlot)
+            if tSlot < 0 || tSlot >= int(rc[0].tcbCap) || rc[0].tcbPtrRo(tSlot)[0].generation != s.targetGen {
+                s.armed = false; s.expireTick = 0; return
+            }
+            var alive = false
+            match rc[0].tcbPtrRo(tSlot)[0].state {
+                tcb.TaskState.Free, tcb.TaskState.Zombie {}
+                else { alive = !isRemoteProcStub(&rc[0].tcbPtrRo(tSlot)[0]) }
+            }
+            if !alive { s.armed = false; s.expireTick = 0; return }
+            let ov = addOverrunCapped(i32(0), firedCount - 1)
+            var sp: [48]byte = [0; 48]
+            ring.putU32LE(mut &sp, 0, u32(timerIdx))
+            ring.putU16LE(mut &sp, 4, s.targetSlot)
+            sp[6] = byte(3)
+            sp[7] = s.sigNo
+            ring.putI32LE(mut &sp, 8, ov)
+            ring.putU16LE(mut &sp, 12, s.targetGen)
+            sp[14] = core.coreId
+            ring.putU64LE(mut &sp, 16, s.sigevValue)
+            let _ = core.pushPeerMsg(s.targetCore, ring.msgWithPayloadUrgent(ring.OP_SIGNAL_REQ, core.coreId, byte(24), sp))
+        }
+        return
+    }
+    let tgt = pickSignalTargetLocal(core, int(s.ownerSlot), s.ownerTgid, sigNo)
+    if tgt < 0 { s.armed = false; s.expireTick = 0; return }
+    var alreadyPend = false
+    if signals.queueTimerSignal(core, pm, tgt, sigNo, u16(timerIdx), s.sigevValue, firedCount, mut &alreadyPend) {
+        if alreadyPend {
+            s.overrunCur = addOverrunCapped(s.overrunCur, firedCount)
+        } else {
+            s.sigQueued = byte(1)
+            s.overrunCur = addOverrunCapped(i32(0), firedCount - 1)
+        }
+    }
+}
+
+fn advanceSlot(s: mut &cold.PosixTimerSlot, nowTicks: u64): u64 {
+    if s.used && s.armed && s.expireTick != 0 && nowTicks >= s.expireTick {
+        if s.intervalTicks == 0 {
+            s.expireTick = 0
+            s.armed = false
+            return 1
+        }
+        let missed = 1 + (nowTicks - s.expireTick) / s.intervalTicks
+        s.expireTick += missed * s.intervalTicks
+        return missed
+    }
+    return 0
+}
+
+fn lookupOwnedSlot(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, timeridU64: u64): int {
+    if (timeridU64 >> 31) != 0 || timeridU64 >= u64(tcb.MAX_POSIX_TIMERS) { return -1 }
+    if core.coldVa == 0 { return -1 }
+    let ptPhys = cold.ofRo(core)[0].posixTimersPhys
+    if ptPhys == 0 { return -1 }
+    let tIdx = int(timeridU64 & 0xffff_ffff)
+    let ownerIdx = core.fdOwner(idx)
+    let op = core.tcbPtrRo(ownerIdx)
+    let ownerTgid = if op[0].tgid != 0 { u32(op[0].tgid) } else { u32(op[0].id) }
+    let slots = pm.sliceMut[cold.PosixTimerSlot](ptPhys, tcb.MAX_POSIX_TIMERS)
+    let s = slots[tIdx]
+    if !s.used || s.ownerSlot != u16(ownerIdx) || s.ownerGen != op[0].generation || s.ownerTgid != ownerTgid {
+        return -1
+    }
+    return tIdx
+}
+
+pub fn sysCreate(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int,
+    clockidU64: u64, sevpVa: u64, timeridVa: u64
+): u64 {
+    let clk32 = clockidU64 & 0xffff_ffff
+    let isCpuClk = clk32 == 2 || clk32 == 3 || clk32 == 0xffff_fffa || clk32 == 0xffff_fffe
+    if !isCpuClk && ((clk32 >> 31) != 0 || (clk32 != 0 && clk32 != 1 && clk32 != 7)) {
+        return ~u64(21) // -EINVAL
+    }
+    let storedClk: byte = if clk32 == 0xffff_fffa { byte(2) } else if clk32 == 0xffff_fffe { byte(3) } else { byte(clk32) }
+    if timeridVa == 0 { return ~u64(13) } // -EFAULT
+    let ownerIdx = core.fdOwner(idx)
+    var ownerGen: u16 = 0
+    var myTgid: u16 = 0
+    if true {
+        let op = core.tcbPtrRo(ownerIdx)
+        ownerGen = op[0].generation
+        myTgid = if op[0].tgid != 0 { op[0].tgid } else { op[0].id }
+    }
+    let cr3 = core.tcbPtrRo(idx)[0].regs.cr3
+
+    var notify: i32 = SIGEV_SIGNAL
+    var sigNo: i32 = 14 // SIGALRM
+    var sigevVal: u64 = 0
+    var useDefaultVal = false
+    var tgtCore: byte = core.coreId
+    var tgtSlot: u16 = u16(ownerIdx)
+    var tgtGen: u16 = ownerGen
+    var tgtTid: u16 = 0
+
+    if sevpVa == 0 {
+        useDefaultVal = true
+    } else {
+        var sevBuf: [64]byte = [0; 64]
+        if !uaccess.copyFromUser(pm, cr3, sevpVa, mut &sevBuf) {
+            return ~u64(13) // -EFAULT
+        }
+        sigevVal = ring.getU64LE(&sevBuf, 0)
+        sigNo    = ring.getI32LE(&sevBuf, 8)
+        notify   = ring.getI32LE(&sevBuf, 12)
+        let tid  = ring.getI32LE(&sevBuf, 16)
+        if notify != SIGEV_SIGNAL && notify != SIGEV_NONE && notify != SIGEV_THREAD_ID {
+            return ~u64(21) // -EINVAL
+        }
+        if notify == SIGEV_SIGNAL || notify == SIGEV_THREAD_ID {
+            if sigNo < 1 || sigNo > 64 { return ~u64(21) }
+        } else {
+            sigNo = 0
+        }
+        if notify == SIGEV_THREAD_ID {
+            if !findThreadInTgid(core, myTgid, tid, mut &tgtCore, mut &tgtSlot, mut &tgtGen) {
+                return ~u64(21) // -EINVAL
+            }
+            tgtTid = u16(tid)
+        }
+    }
+
+    if !ensureTable(core, pm) { return ~u64(11) } // -ENOMEM
+    let ptPhys = cold.ofRo(core)[0].posixTimersPhys
+    let slots = pm.sliceMut[cold.PosixTimerSlot](ptPhys, tcb.MAX_POSIX_TIMERS)
+    var slot = -1
+    for i in 0..tcb.MAX_POSIX_TIMERS {
+        if !slots[i].used { slot = i; break }
+    }
+    if slot < 0 { return ~u64(10) } // -EAGAIN
+
+    var idBuf: [4]byte = [0; 4]
+    ring.putI32LE(mut &idBuf, 0, i32(slot))
+    if !uaccess.copyToUser(mut &core.pool, pm, cr3, timeridVa, &idBuf) {
+        maybeFreeTable(core, pm)
+        return ~u64(13) // -EFAULT
+    }
+
+    slots[slot] = cold.PosixTimerSlot{
+        used: true, armed: false, clockId: storedClk, sigevNotify: byte(notify),
+        sigNo: byte(sigNo), sigQueued: 0, targetCore: tgtCore, pad0: 0,
+        ownerSlot: u16(ownerIdx), ownerGen: ownerGen, targetSlot: tgtSlot, targetGen: tgtGen,
+        targetTid: tgtTid, pad1: 0, timerId: u32(slot), ownerTgid: u32(myTgid),
+        overrunCur: 0, overrunLast: 0, pad2: 0,
+        expireTick: 0, intervalTicks: 0,
+        sigevValue: if useDefaultVal { u64(slot) } else { sigevVal }
+    }
+    return 0
+}
+
+pub fn sysSettime(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int,
+    timeridU64: u64, flags: u64, newVa: u64, oldVa: u64
+): u64 {
+    let tIdx = lookupOwnedSlot(core, pm, idx, timeridU64)
+    if tIdx < 0 { return ~u64(21) } // -EINVAL
+    if (flags & ~TIMER_ABSTIME) != 0 { return ~u64(21) }
+    if newVa == 0 { return ~u64(13) } // -EFAULT
+    let cr3 = core.tcbPtrRo(idx)[0].regs.cr3
+    var nbuf: [32]byte = [0; 32]
+    if !uaccess.copyFromUser(pm, cr3, newVa, mut &nbuf) { return ~u64(13) }
+    let intSec = ring.getU64LE(&nbuf, 0)
+    let intNs  = ring.getU64LE(&nbuf, 8)
+    let valSec = ring.getU64LE(&nbuf, 16)
+    let valNs  = ring.getU64LE(&nbuf, 24)
+    if (intSec >> 63) != 0 || (intNs >> 63) != 0 || intNs >= 1_000_000_000 ||
+       (valSec >> 63) != 0 || (valNs >> 63) != 0 || valNs >= 1_000_000_000 {
+        return ~u64(21) // -EINVAL
+    }
+
+    let nowTicks = core.syncTicksFromTsc()
+    let ptPhys = cold.ofRo(core)[0].posixTimersPhys
+    let slots = pm.sliceMut[cold.PosixTimerSlot](ptPhys, tcb.MAX_POSIX_TIMERS)
+    let firedBefore = advanceSlot(mut &slots[tIdx], nowTicks)
+    if firedBefore > 0 {
+        var cur = slots[tIdx]
+        deliverTimerFired(core, pm, tIdx, mut &cur, firedBefore)
+        slots[tIdx] = cur
+    }
+    if oldVa != 0 {
+        let curOld = slots[tIdx]
+        if !writeItimerspec(core, pm, cr3, oldVa, &curOld, nowTicks) {
+            return ~u64(13) // -EFAULT
+        }
+    }
+
+    if slots[tIdx].sigQueued != 0 {
+        signals.cancelTimerSignal(core, pm, u16(tIdx))
+        slots[tIdx].sigQueued = byte(0)
+        slots[tIdx].overrunCur = i32(0)
+    }
+    slots[tIdx].overrunLast = i32(0)
+
+    let intMs = nsToMsCeil(intSec, intNs)
+    let valMs = nsToMsCeil(valSec, valNs)
+    slots[tIdx].intervalTicks = if (intSec != 0 || intNs != 0) && intMs == 0 { u64(1) } else { intMs }
+
+    if valSec == 0 && valNs == 0 {
+        slots[tIdx].expireTick = 0
+        slots[tIdx].armed = false
+        return 0
+    }
+
+    if (flags & TIMER_ABSTIME) != 0 {
+        let clkNow = clockNowMs(core, slots[tIdx].clockId)
+        if valMs <= clkNow {
+            var firedNow: u64 = 1
+            if slots[tIdx].intervalTicks > 0 {
+                let behind = clkNow - valMs
+                firedNow = 1 + behind / slots[tIdx].intervalTicks
+                let rem = slots[tIdx].intervalTicks - (behind % slots[tIdx].intervalTicks)
+                slots[tIdx].expireTick = nowTicks +% rem
+                slots[tIdx].armed = true
+            } else {
+                slots[tIdx].expireTick = 0
+                slots[tIdx].armed = false
+            }
+            var cur = slots[tIdx]
+            deliverTimerFired(core, pm, tIdx, mut &cur, firedNow)
+            slots[tIdx] = cur
+        } else {
+            slots[tIdx].expireTick = nowTicks +% (valMs - clkNow)
+            slots[tIdx].armed = true
+        }
+    } else {
+        let d = if valMs == 0 { u64(1) } else { valMs }
+        slots[tIdx].expireTick = nowTicks +% d
+        slots[tIdx].armed = true
+    }
+    return 0
+}
+
+pub fn sysGettime(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int,
+    timeridU64: u64, currVa: u64
+): u64 {
+    let tIdx = lookupOwnedSlot(core, pm, idx, timeridU64)
+    if tIdx < 0 { return ~u64(21) } // -EINVAL
+    if currVa == 0 { return ~u64(13) } // -EFAULT
+    let nowTicks = core.syncTicksFromTsc()
+    let ptPhys = cold.ofRo(core)[0].posixTimersPhys
+    let slots = pm.sliceMut[cold.PosixTimerSlot](ptPhys, tcb.MAX_POSIX_TIMERS)
+    let fired = advanceSlot(mut &slots[tIdx], nowTicks)
+    if fired > 0 {
+        var cur = slots[tIdx]
+        deliverTimerFired(core, pm, tIdx, mut &cur, fired)
+        slots[tIdx] = cur
+    }
+    let curView = slots[tIdx]
+    return if writeItimerspec(core, pm, core.tcbPtrRo(idx)[0].regs.cr3, currVa, &curView, nowTicks) {
+        u64(0)
+    } else {
+        ~u64(13) // -EFAULT
+    }
+}
+
+pub fn sysGetoverrun(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, timeridU64: u64): u64 {
+    let tIdx = lookupOwnedSlot(core, pm, idx, timeridU64)
+    if tIdx < 0 { return ~u64(21) } // -EINVAL
+    let ptPhys = cold.ofRo(core)[0].posixTimersPhys
+    let slots = pm.sliceMut[cold.PosixTimerSlot](ptPhys, tcb.MAX_POSIX_TIMERS)
+    let ov = slots[tIdx].overrunLast
+    return if ov < 0 { u64(0) } else { u64(ov) }
+}
+
+pub fn sysDelete(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, timeridU64: u64): u64 {
+    let tIdx = lookupOwnedSlot(core, pm, idx, timeridU64)
+    if tIdx < 0 { return ~u64(21) } // -EINVAL
+    let ptPhys = cold.ofRo(core)[0].posixTimersPhys
+    let slots = pm.sliceMut[cold.PosixTimerSlot](ptPhys, tcb.MAX_POSIX_TIMERS)
+    if slots[tIdx].sigQueued != 0 {
+        signals.cancelTimerSignal(core, pm, u16(tIdx))
+    }
+    slots[tIdx] = cold.emptyPosixTimerSlot()
+    maybeFreeTable(core, pm)
+    return 0
+}
+
+pub fn tickAll(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, now: u64) {
+    if core.coldVa == 0 { return }
+    let ptPhys = cold.ofRo(core)[0].posixTimersPhys
+    if ptPhys == 0 { return }
+    let slots = pm.sliceMut[cold.PosixTimerSlot](ptPhys, tcb.MAX_POSIX_TIMERS)
+    for i in 0..tcb.MAX_POSIX_TIMERS {
+        if !slots[i].used || !slots[i].armed { continue }
+        let fired = advanceSlot(mut &slots[i], now)
+        if fired > 0 {
+            var cur = slots[i]
+            deliverTimerFired(core, pm, i, mut &cur, fired)
+            slots[i] = cur
+        }
+    }
+}
+
+pub fn earliestExpireTick(core: &tcb.CoreLocal, pm: arch.PhysMapper): u64 {
+    if core.coldVa == 0 { return 0 }
+    let ptPhys = cold.ofRo(core)[0].posixTimersPhys
+    if ptPhys == 0 { return 0 }
+    let slots = pm.sliceMut[cold.PosixTimerSlot](ptPhys, tcb.MAX_POSIX_TIMERS)
+    var earliest: u64 = 0
+    for i in 0..tcb.MAX_POSIX_TIMERS {
+        if slots[i].used && slots[i].armed && slots[i].expireTick != 0 {
+            if earliest == 0 || slots[i].expireTick < earliest {
+                earliest = slots[i].expireTick
+            }
+        }
+    }
+    return earliest
+}
+
+pub fn cleanupForProcess(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int) {
+    if core.coldVa == 0 { return }
+    let ptPhys = cold.ofRo(core)[0].posixTimersPhys
+    if ptPhys == 0 { return }
+    let ownerIdx = core.fdOwner(idx)
+    var ownerGen: u16 = 0
+    var ownerTgid: u32 = 0
+    if true {
+        let op = core.tcbPtrRo(ownerIdx)
+        ownerGen = op[0].generation
+        ownerTgid = if op[0].tgid != 0 { u32(op[0].tgid) } else { u32(op[0].id) }
+    }
+    let slots = pm.sliceMut[cold.PosixTimerSlot](ptPhys, tcb.MAX_POSIX_TIMERS)
+    for i in 0..tcb.MAX_POSIX_TIMERS {
+        if slots[i].used && slots[i].ownerSlot == u16(ownerIdx) &&
+           slots[i].ownerGen == ownerGen && slots[i].ownerTgid == ownerTgid {
+            if slots[i].sigQueued != 0 {
+                signals.cancelTimerSignal(core, pm, u16(i))
+            }
+            slots[i] = cold.emptyPosixTimerSlot()
+        }
+    }
+    maybeFreeTable(core, pm)
+}
+
+pub fn cleanupAll(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
+    if core.coldVa == 0 { return }
+    let ptPhys = cold.ofRo(core)[0].posixTimersPhys
+    if ptPhys == 0 { return }
+    core.pool.freeFrame(pm, ptPhys)
+    cold.of(core)[0].posixTimersPhys = u64(0)
+}

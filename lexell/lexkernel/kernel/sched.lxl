@@ -1,0 +1,4072 @@
+// kernel/sched.lxl -- Core event loop, WLM O(1) rings, IRQ completion dispatch, FRR & I/O parking
+import "arch"
+import "./pmm"
+import "./vm"
+import "./tcb"
+import "./cold"
+import "./ring"
+import "./elf"
+import "./virtio_blk"
+import "./lexring"
+import "./pipe"
+import "./vfs"
+import "./lexfs"
+import "./cpuq"
+import "./diskq"
+import "./net"
+import "./meshring"
+import "./wlm"
+import "./ffdc"
+import "./uaccess"
+import "./fdops"
+import "./signals"
+import "./syscall_net"
+import "./vfio"
+import "./proc"
+import "./pty"
+import "./virt_mod"
+import "./timerfd"
+import "./posix_timer"
+import "./memfd"
+import "./mm"
+import "./desktop_mod"
+import "./hotswap"
+
+pub const SYS_LEXELL_TTY_INJECT: u64 = 1478
+
+fn kernelRelease(): &str {
+    return "0.1.0-shared-nothing"
+}
+
+pub fn kernelVersionStr(): &str {
+    return kernelRelease()
+}
+
+pub fn spawnLoadedElf(core: mut &tcb.CoreLocal, slotIdx: byte, loaded: elf.LoadedElf) {
+    proc.spawnLoadedElf(core, slotIdx, loaded)
+}
+
+pub fn setExecPath(core: mut &tcb.CoreLocal, idx: int, path: &str) {
+    proc.setExecPath(core, idx, path)
+}
+
+fn mapBulkWrShareRo(
+    pool: mut &pmm.FramePool, pm: arch.PhysMapper,
+    serverCr3: u64, callerCr3: u64, bulkWrSlotVa: u64, userVa: u64, nPages: int
+): bool {
+    let dem = vm.PTE_DEMAND | vm.PTE_DEMAND_W | vm.PTE_DEMAND_NX
+    for p in 0..nPages {
+        let srcVa = userVa + u64(p) * pmm.PAGE_SIZE
+        let _d = vm.resolveDemandPage(pool, pm, callerCr3, srcVa, false, false)
+        match vm.lookupUserPte(pm, callerCr3, srcVa) {
+            Some(pte) {
+                if (pte & vm.PTE_PRESENT) == 0 || (pte & vm.PTE_HUGE) != 0 || (pte & vm.PTE_MMIO) != 0 || (pte & vm.PTE_SHARED) != 0 || (pte & vm.PTE_EXT_RO) != 0 {
+                    for q in 0..p {
+                        let va = bulkWrSlotVa + u64(q) * pmm.PAGE_SIZE
+                        let _u = vm.unmapUserPage(pool, pm, serverCr3, va)
+                        let _m = vm.mapDemandPage(pool, pm, serverCr3, va, dem)
+                    }
+                    return false
+                }
+                let phys = pte & vm.PTE_ADDR_MASK
+                if !pool.ownsFrame(phys) || !pool.tryIncRef(pm, phys) {
+                    for q in 0..p {
+                        let va = bulkWrSlotVa + u64(q) * pmm.PAGE_SIZE
+                        let _u = vm.unmapUserPage(pool, pm, serverCr3, va)
+                        let _m = vm.mapDemandPage(pool, pm, serverCr3, va, dem)
+                    }
+                    return false
+                }
+                let dstVa = bulkWrSlotVa + u64(p) * pmm.PAGE_SIZE
+                let _u0 = vm.unmapUserPage(pool, pm, serverCr3, dstVa)
+                match vm.mapUserPage(pool, pm, serverCr3, dstVa, phys, vm.PTE_NX) {
+                    Ok(_) {}
+                    Err(_) {
+                        pool.freeFrame(pm, phys)
+                        let _m0 = vm.mapDemandPage(pool, pm, serverCr3, dstVa, dem)
+                        for q in 0..p {
+                            let va = bulkWrSlotVa + u64(q) * pmm.PAGE_SIZE
+                            let _u = vm.unmapUserPage(pool, pm, serverCr3, va)
+                            let _m = vm.mapDemandPage(pool, pm, serverCr3, va, dem)
+                        }
+                        return false
+                    }
+                }
+            }
+            None {
+                for q in 0..p {
+                    let va = bulkWrSlotVa + u64(q) * pmm.PAGE_SIZE
+                    let _u = vm.unmapUserPage(pool, pm, serverCr3, va)
+                    let _m = vm.mapDemandPage(pool, pm, serverCr3, va, dem)
+                }
+                return false
+            }
+        }
+    }
+    return true
+}
+
+fn copyBulkWrToServer(
+    pool: mut &pmm.FramePool, pm: arch.PhysMapper,
+    serverCr3: u64, callerCr3: u64, bulkWrSlotVa: u64, userVa: u64, nbytes: u64, scratchPhys: u64
+): bool {
+    let tmp = pm.sliceMut[byte](scratchPhys, 4096)
+    var done: u64 = 0
+    while done < nbytes {
+        let rem = nbytes - done
+        let step = if rem < 4096 { int(rem) } else { 4096 }
+        if !uaccess.copyFromUser(pm, callerCr3, userVa + done, mut &tmp[0..step]) { return false }
+        if !uaccess.copyToUser(pool, pm, serverCr3, bulkWrSlotVa + done, &tmp[0..step]) { return false }
+        done += u64(step)
+    }
+    return true
+}
+
+pub fn prepareSlotLexFsShm(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, slot: int, cSlot: int): u64 {
+    let fss = arch.virtSliceMut[lexfs.CoreLexFs](core.lexfsSlotVa(slot), 1)
+    let sIdx = int(fss[0].serverTcbIdx)
+    let serverCr3 = core.tcbPtrRo(sIdx)[0].regs.cr3
+    let req = fss[0].slotReqRo(pm, cSlot)
+    let rk = req.reqKind
+    let rPhase = req.phase
+    let rOp = req.op
+    let rFlags = req.flags
+    let rIno = req.ino
+    let rD1 = req.dirfd1Ino
+    let rD2 = req.dirfd2Ino
+    let rMode = req.mode
+    let rFd = req.fd
+    let rOff = req.offset
+    let rLen = req.length
+    let rDone = req.done
+    let rUserVa = req.userVa
+    let rArg0 = req.arg0
+    let rArg1 = req.arg1
+    let rArg2 = req.arg2
+    let rProxy = req.proxyCorePlus1
+    let tIdx = req.tcbIdx
+    let rCallerCr3 = req.callerCr3
+    let rCreds = req.callerCreds
+    let cIdx = int(tIdx)
+    let isRemoteReq = rProxy != 0 || tIdx != 0xff
+    var cr3: u64 = 0
+    if isRemoteReq {
+        cr3 = if rCallerCr3 != 0 { rCallerCr3 } else if tIdx != 0xff { core.tcbPtrRo(cIdx)[0].regs.cr3 } else { 0 }
+    }
+    let scratchPhys = core.pathScratchPhysOf(tcb.SCRATCH_SYMLINK_A)
+    if slot == 0 && lexfs.mcIsMutatingOp(rOp, rFlags) {
+        core.fsCache.cleanSynced = 0
+    }
+
+    if (rPhase == 1 && rk != lexfs.REQ_EXECVE) || (rPhase == 6 && rk == lexfs.REQ_EXECVE) {
+        let _ = lexfs.writeSlotReqToShm(mut &fss[0], mut &core.pool, pm, cSlot, serverCr3, lexfs.OP_BUILD_DIR_PATH, 0, rD1, 0, 0, 0, false, 0, 0, 0, 0)
+        return 0
+    }
+    if rPhase == 2 {
+        let _ = lexfs.writeSlotReqToShm(mut &fss[0], mut &core.pool, pm, cSlot, serverCr3, lexfs.OP_BUILD_DIR_PATH, 0, rD2, 0, 0, 0, false, 0, 0, 0, 0)
+        return 0
+    }
+    if rk == lexfs.REQ_EXECVE && rPhase == 0 {
+        let statFl: u32 = if (rFlags & u32(0x100)) != 0 { u32(1) } else { u32(0) }
+        if !lexfs.writeSlotReqToShm(mut &fss[0], mut &core.pool, pm, cSlot, serverCr3, lexfs.OP_STAT, statFl, rIno, 0, 0, 0, true, rCreds, 0, 0, 0) {
+            return ~u64(11)
+        }
+        return 0
+    }
+    if rk == lexfs.REQ_EXECVE && rPhase == 3 {
+        let _ = lexfs.writeSlotReqToShm(mut &fss[0], mut &core.pool, pm, cSlot, serverCr3, lexfs.OP_GET_CACHE_PAGES, 0, rIno, 0, pmm.PAGE_SIZE, 0, false, 0, 0, 0, 0)
+        return 0
+    }
+    if rk == lexfs.REQ_EXECVE && rPhase == 4 {
+        let rem = rArg2 - rDone
+        let maxChunk = u64(4096 * 4096)
+        let step = if rem > maxChunk { maxChunk } else { rem }
+        let _ = lexfs.writeSlotReqToShm(mut &fss[0], mut &core.pool, pm, cSlot, serverCr3, lexfs.OP_GET_CACHE_PAGES, 0, rIno, rDone, step, 0, false, 0, 0, 0, 0)
+        return 0
+    }
+    if rk == lexfs.REQ_PROC_EXIT {
+        if rOp == lexfs.OP_FS_CANCEL_WAIT {
+            let _ = lexfs.writeSlotReqToShm(mut &fss[0], mut &core.pool, pm, cSlot, serverCr3, lexfs.OP_FS_CANCEL_WAIT, 0, 0, 0, 0, 0, false, 0, rArg1, 0, 0)
+        } else {
+            let _ = lexfs.writeSlotReqToShm(mut &fss[0], mut &core.pool, pm, cSlot, serverCr3, lexfs.OP_FS_PROC_EXIT, 0, rIno, 0, 0, 0, false, rIno, 0, 0, 0)
+        }
+        return 0
+    }
+    if rk == lexfs.REQ_CLOSE_INODE {
+        let _ = lexfs.writeSlotReqToShm(mut &fss[0], mut &core.pool, pm, cSlot, serverCr3, lexfs.OP_CLOSE_INODE, rFlags, rIno, 0, 0, 0, false, u32(rArg0), 0, u64(rFd), rArg1)
+        return 0
+    }
+    if rk == lexfs.REQ_FLOCK || rk == lexfs.REQ_FCNTL_LK {
+        var tok = rArg1
+        let isBlocking = (rk == lexfs.REQ_FCNTL_LK && rFlags == 7) || (rk == lexfs.REQ_FLOCK && (rFlags & 4) == 0 && (rFlags & 8) == 0)
+        if isBlocking && tok == 0 {
+            let fssL = arch.virtSliceMut[lexfs.CoreLexFs](core.lexfsSlotVa(slot), 1)
+            fssL[0].lockSeq = fssL[0].lockSeq +% 1
+            if fssL[0].lockSeq == 0 { fssL[0].lockSeq = 1 }
+            tok = (u64(1) << 62) | (u64(fssL[0].lockSeq) << 16) | u64(cSlot)
+            fssL[0].slotReqMut(pm, cSlot).arg1 = tok
+        }
+        let fssW = arch.virtSliceMut[lexfs.CoreLexFs](core.lexfsSlotVa(slot), 1)
+        let _ = lexfs.writeSlotReqToShm(mut &fssW[0], mut &core.pool, pm, cSlot, serverCr3, rOp, rFlags, rIno, rOff, rLen, rMode, false, u32(rArg0), tok, u64(rFd), rArg2)
+        return 0
+    }
+    if rk == lexfs.REQ_SETXATTR {
+        if rLen > 0 {
+            if !lexfs.slotDataCopyUser(&fss[0], mut &core.pool, pm, cSlot, serverCr3, cr3, rUserVa, int(rLen), false, scratchPhys) {
+                return ~u64(13)
+            }
+        }
+        let fssX = arch.virtSliceMut[lexfs.CoreLexFs](core.lexfsSlotVa(slot), 1)
+        if !lexfs.writeSlotReqToShm(mut &fssX[0], mut &core.pool, pm, cSlot, serverCr3, rOp, rFlags, rIno, 0, rLen, rMode, true, rCreds, 0, 0, 0) {
+            return ~u64(11)
+        }
+        return 0
+    }
+    if rk == lexfs.REQ_IOCTL {
+        if (rMode & 1) != 0 && rLen > 0 {
+            if !lexfs.slotDataCopyUser(&fss[0], mut &core.pool, pm, cSlot, serverCr3, cr3, rUserVa, int(rLen), false, scratchPhys) {
+                return ~u64(13)
+            }
+        }
+        let pidVal: u32 = if tIdx != 0xff && rProxy == 0 {
+            u32(if core.tcbPtrRo(cIdx)[0].tgid != 0 { core.tcbPtrRo(cIdx)[0].tgid } else { core.tcbPtrRo(cIdx)[0].id })
+        } else { u32(0) }
+        let fssI = arch.virtSliceMut[lexfs.CoreLexFs](core.lexfsSlotVa(slot), 1)
+        let _ = lexfs.writeSlotReqToShm(mut &fssI[0], mut &core.pool, pm, cSlot, serverCr3, lexfs.OP_IOCTL, rFlags, rIno, rOff, rLen, rMode, false, pidVal, 0, u64(rFd), rArg0)
+        return 0
+    }
+    if rk == lexfs.REQ_POLL {
+        let fssP = arch.virtSliceMut[lexfs.CoreLexFs](core.lexfsSlotVa(slot), 1)
+        let _ = lexfs.writeSlotReqToShm(mut &fssP[0], mut &core.pool, pm, cSlot, serverCr3, lexfs.OP_POLL, rFlags, rIno, 0, 0, 0, false, 0, 0, 0, 0)
+        return 0
+    }
+    if rk == lexfs.REQ_MSYNC_WRITE {
+        if rLen == 0 || rLen > pmm.PAGE_SIZE { return ~u64(21) }
+        var pte: u64 = 0
+        match vm.lookupUserPteRaw(pm, cr3, rUserVa) {
+            Some(v) { pte = v }
+            None    { return ~u64(13) }
+        }
+        if (pte & (vm.PTE_PRESENT | vm.PTE_USER | vm.PTE_WRITABLE)) != (vm.PTE_PRESENT | vm.PTE_USER | vm.PTE_WRITABLE) ||
+           (pte & (vm.PTE_HUGE | vm.PTE_MMIO | vm.PTE_EXT_RO)) != 0 {
+            return ~u64(13)
+        }
+        let phys = pte & ~u64(0xfff) & 0x0000_ffff_ffff_f000
+        let srvBase = fss[0].dataArenaVa + u64(cSlot) * lexfs.LEXFS_DATA_SLOT_SPAN
+        let src = pm.sliceMut[byte](phys, int(rLen))
+        if !uaccess.copyKernelToMappedUser(pm, serverCr3, srvBase, &src[0..int(rLen)]) {
+            return ~u64(13)
+        }
+        vm.clearUserPageDirty(pm, cr3, rUserVa)
+        vm.invalidateCurrentPage(pm, cr3, rUserVa)
+        let fssM = arch.virtSliceMut[lexfs.CoreLexFs](core.lexfsSlotVa(slot), 1)
+        let _ = lexfs.writeSlotReqToShm(mut &fssM[0], mut &core.pool, pm, cSlot, serverCr3, lexfs.OP_WRITE, 0, rIno, rOff, rLen, 0, false, rCreds, 0, 0, 0)
+        return 0
+    }
+    if rk == lexfs.REQ_WRITE {
+        let rem = rLen - rDone
+        let nbFl = rFlags & lexfs.LEXFS_RW_F_NONBLOCK
+        if rArg2 == 1 && rDone == 0 && rem <= u64(lexfs.LEXFS_DATA_MAX) {
+            let srvBase = fss[0].dataArenaVa + u64(cSlot) * lexfs.LEXFS_DATA_SLOT_SPAN
+            let iovCnt = int(rArg1)
+            var copied: u64 = 0
+            for i in 0..iovCnt {
+                if copied >= rem { break }
+                var iovBuf: [16]byte = [0; 16]
+                if !uaccess.copyFromUser(pm, cr3, rUserVa + u64(i * 16), mut &iovBuf) {
+                    return ~u64(13)
+                }
+                let base = ring.getU64LE(&iovBuf, 0)
+                let blen = ring.getU64LE(&iovBuf, 8)
+                if blen == 0 { continue }
+                let left = rem - copied
+                let take = if blen > left { left } else { blen }
+                if !uaccess.copyUserToUser(mut &core.pool, pm, cr3, base, serverCr3, srvBase + copied, int(take)) {
+                    return ~u64(13)
+                }
+                copied += take
+            }
+            let fl = (rFlags & 1) | nbFl
+            let fssW = arch.virtSliceMut[lexfs.CoreLexFs](core.lexfsSlotVa(slot), 1)
+            let _ = lexfs.writeSlotReqToShm(mut &fssW[0], mut &core.pool, pm, cSlot, serverCr3, lexfs.OP_WRITE, fl, rIno, rOff, copied, 0, false, rCreds, 0, 0, 0)
+            return 0
+        }
+        if rArg2 == 2 && rDone == 0 && rem <= u64(lexfs.LEXFS_DATA_MAX) {
+            let srvBase = fss[0].dataArenaVa + u64(cSlot) * lexfs.LEXFS_DATA_SLOT_SPAN
+            let src = pm.sliceMut[byte](rUserVa, int(rem))
+            if !uaccess.copyKernelToMappedUser(pm, serverCr3, srvBase, &src[0..int(rem)]) {
+                return ~u64(13)
+            }
+            let fl = (rFlags & 1) | nbFl
+            let fssW = arch.virtSliceMut[lexfs.CoreLexFs](core.lexfsSlotVa(slot), 1)
+            let _ = lexfs.writeSlotReqToShm(mut &fssW[0], mut &core.pool, pm, cSlot, serverCr3, lexfs.OP_WRITE, fl, rIno, rOff, rem, 0, false, rCreds, 0, 0, 0)
+            return 0
+        }
+        if rem > u64(lexfs.LEXFS_DATA_MAX) && fss[0].bulkWrVa != 0 {
+            let curUserVa = rUserVa + rDone
+            let bWrVa = fss[0].bulkWrVa
+            let bSlotVa = bWrVa + u64(cSlot) * lexfs.LEXFS_BULK_SLOT_SPAN
+            let csPhys = fss[0].chanPagesPhys
+            let baseFl = (if rDone == 0 { rFlags & 1 } else { 0 }) | nbFl
+            if (curUserVa & 0xfff) == 0 && rProxy == 0 {
+                let step = if (rem & ~u64(0xfff)) > lexfs.LEXFS_BULK_MAX { lexfs.LEXFS_BULK_MAX } else { rem & ~u64(0xfff) }
+                let nPages = int(step >> 12)
+                if mapBulkWrShareRo(mut &core.pool, pm, serverCr3, cr3, bSlotVa, curUserVa, nPages) {
+                    let cs = pm.sliceMut[lexfs.LexFsChanState](csPhys, 1)
+                    cs[0].slotBulkPages[cSlot] = u16(nPages)
+                    cs[0].slotBulkKind[cSlot] = 1
+                    proc.flushLocalCr3(core, serverCr3)
+                    let fssW = arch.virtSliceMut[lexfs.CoreLexFs](core.lexfsSlotVa(slot), 1)
+                    let _ = lexfs.writeSlotReqToShm(mut &fssW[0], mut &core.pool, pm, cSlot, serverCr3, lexfs.OP_WRITE, baseFl | lexfs.LEXFS_SLOT_F_BULK_WR, rIno, rOff + rDone, step, 0, false, rCreds, 0, 0, 0)
+                    return 0
+                }
+            }
+            let step = if rem > lexfs.LEXFS_BULK_MAX { lexfs.LEXFS_BULK_MAX } else { rem }
+            let nPages = int((step + 4095) >> 12)
+            if !copyBulkWrToServer(mut &core.pool, pm, serverCr3, cr3, bSlotVa, curUserVa, step, scratchPhys) {
+                proc.unmapBulkWrSlot(core, pm, bWrVa, serverCr3, cSlot, nPages)
+                return ~u64(13)
+            }
+            let cs = pm.sliceMut[lexfs.LexFsChanState](csPhys, 1)
+            cs[0].slotBulkPages[cSlot] = u16(nPages)
+            cs[0].slotBulkKind[cSlot] = 2
+            proc.flushLocalCr3(core, serverCr3)
+            let fssW = arch.virtSliceMut[lexfs.CoreLexFs](core.lexfsSlotVa(slot), 1)
+            let _ = lexfs.writeSlotReqToShm(mut &fssW[0], mut &core.pool, pm, cSlot, serverCr3, lexfs.OP_WRITE, baseFl | lexfs.LEXFS_SLOT_F_BULK_WR, rIno, rOff + rDone, step, 0, false, rCreds, 0, 0, 0)
+            return 0
+        }
+        let step = if rem > u64(lexfs.LEXFS_DATA_MAX) { u64(lexfs.LEXFS_DATA_MAX) } else { rem }
+        if !lexfs.slotDataCopyUser(&fss[0], mut &core.pool, pm, cSlot, serverCr3, cr3, rUserVa + rDone, int(step), false, scratchPhys) {
+            return ~u64(13)
+        }
+        let fl = (if rDone == 0 { rFlags & 1 } else { 0 }) | nbFl
+        let fssW = arch.virtSliceMut[lexfs.CoreLexFs](core.lexfsSlotVa(slot), 1)
+        let _ = lexfs.writeSlotReqToShm(mut &fssW[0], mut &core.pool, pm, cSlot, serverCr3, lexfs.OP_WRITE, fl, rIno, rOff + rDone, step, 0, false, rCreds, 0, 0, 0)
+        return 0
+    }
+    if rk == lexfs.REQ_READ || rk == lexfs.REQ_MMAP || (rk == lexfs.REQ_EXECVE && rPhase == 1) {
+        let rem = rLen - rDone
+        let nbFl = rFlags & lexfs.LEXFS_RW_F_NONBLOCK
+        let useBulkRd = fss[0].bulkRdVa != 0 && rArg2 == 0 &&
+            ((rk == lexfs.REQ_READ && rem > u64(lexfs.LEXFS_DATA_MAX)) ||
+             (rk == lexfs.REQ_EXECVE && rem > u64(lexfs.LEXFS_DATA_MAX)))
+        if useBulkRd {
+            // A long read is cut while others wait, so that they wait for a piece of it.
+            // A write is not: one that appends must stay in one piece.
+            let longest = if diskq.contended(core, slot, pm) { diskq.CUT } else { lexfs.LEXFS_BULK_MAX }
+            let step = if rem > longest { longest } else { rem }
+            let _ = lexfs.writeSlotReqToShm(mut &fss[0], mut &core.pool, pm, cSlot, serverCr3, lexfs.OP_READ, lexfs.LEXFS_SLOT_F_BULK_RD | nbFl, rIno, rOff + rDone, step, 0, false, 0, 0, 0, 0)
+            return 0
+        }
+        let step = if rem > u64(lexfs.LEXFS_DATA_MAX) { u64(lexfs.LEXFS_DATA_MAX) } else { rem }
+        let pinFl = if rk == lexfs.REQ_READ && slot == 0 && (fss[0].mountFlags & byte(lexfs.LEXFS_MOUNT_F_RESMGR)) == 0 {
+            rFlags & lexfs.LEXFS_READ_F_WANT_PIN
+        } else { u32(0) }
+        let _ = lexfs.writeSlotReqToShm(mut &fss[0], mut &core.pool, pm, cSlot, serverCr3, lexfs.OP_READ, nbFl | pinFl, rIno, rOff + rDone, step, 0, false, 0, 0, 0, 0)
+        return 0
+    }
+    if rk == lexfs.REQ_MMAP_SHARE_RO {
+        let rem = rLen - rDone
+        let maxChunk = u64(512 * 4096)
+        let step = if rem > maxChunk { maxChunk } else { rem }
+        let _ = lexfs.writeSlotReqToShm(mut &fss[0], mut &core.pool, pm, cSlot, serverCr3, lexfs.OP_GET_CACHE_PAGES, 0, rIno, rOff + rDone, step, 0, false, 0, 0, 0, 0)
+        return 0
+    }
+    if rk == lexfs.REQ_FAULT_SHARE_RO {
+        let rem = rLen - rDone
+        if rArg2 == u64(1) {
+            let step = if rem > u64(lexfs.LEXFS_DATA_MAX) { u64(lexfs.LEXFS_DATA_MAX) } else { rem }
+            let _ = lexfs.writeSlotReqToShm(mut &fss[0], mut &core.pool, pm, cSlot, serverCr3, lexfs.OP_READ, 0, rIno, rOff + rDone, step, 0, false, 0, 0, 0, 0)
+            return 0
+        }
+        let maxChunk = u64(512 * 4096)
+        let step = if rem > maxChunk { maxChunk } else { rem }
+        let _ = lexfs.writeSlotReqToShm(mut &fss[0], mut &core.pool, pm, cSlot, serverCr3, lexfs.OP_GET_CACHE_PAGES, 0, rIno, rOff + rDone, step, 0, false, 0, 0, 0, 0)
+        return 0
+    }
+    if rk == lexfs.REQ_UTIME {
+        if !lexfs.writeSlotReqToShm(mut &fss[0], mut &core.pool, pm, cSlot, serverCr3, rOp, rFlags, rIno, rOff, rLen, rMode, true, rCreds, rArg0, rArg1, rArg2) {
+            return ~u64(11)
+        }
+        return 0
+    }
+    if !lexfs.writeSlotReqToShm(mut &fss[0], mut &core.pool, pm, cSlot, serverCr3, rOp, rFlags, rIno, rOff, rLen, rMode, true, rCreds, 0, 0, 0) {
+        return ~u64(11)
+    }
+    return 0
+}
+
+// Gives the server the request in slot c.
+pub fn pushReqRing(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, slot: int, c: int) {
+    diskq.sending(core, slot, pm, c)
+    let fss = arch.virtSliceMut[lexfs.CoreLexFs](core.lexfsSlotVa(slot), 1)
+    let ctrl = pm.sliceMut[lexfs.LexFsChanCtrl](fss[0].shmPhys[0] + 640, 1)
+    let t = ctrl[0].reqTail
+    ctrl[0].reqRing[int(t) & 31] = u32(c)
+    ctrl[0].reqTail = t +% 1
+}
+
+// Gives the server the next piece that waits in slot c.
+fn sendPiece(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, slot: int, c: int) {
+    let fss = arch.virtSliceMut[lexfs.CoreLexFs](core.lexfsSlotVa(slot), 1)
+    pm.sliceMut[lexfs.LexFsChanState](fss[0].chanPagesPhys, 1)[0].share.pieces &= ~(u32(1) << c)
+    pushReqRing(core, pm, slot, c)
+}
+
+pub fn pumpLexFsQueue(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, slot: int): bool {
+    let mMounted = core.lexfsPtrRo(slot).mounted
+    if mMounted == 0 { return false }
+    let mShuttingDown = core.lexfsPtrRo(slot).shuttingDown
+    let mShutdownSent = core.lexfsPtrRo(slot).shutdownSent
+
+    var pushed = false
+    let cPages = core.lexfsPtrRo(slot).chanPagesPhys
+    if cPages != 0 {
+        let csC = pm.sliceMut[lexfs.LexFsChanState](cPages, 1)
+        while csC[0].share.cancelHead != csC[0].share.cancelTail {
+            let h = csC[0].share.cancelHead
+            let tok = csC[0].share.cancelTokens[int(h) & 7]
+            csC[0].share.cancelHead = h +% 1
+            diskq.pushCancelWait(core, pm, slot, tok)
+        }
+    }
+    if mShuttingDown != 0 && mShutdownSent == 0 {
+        let sIdx = int(core.lexfsPtrRo(slot).serverTcbIdx)
+        let srvCr3 = core.tcbPtrRo(sIdx)[0].regs.cr3
+        let ctrlPhys = core.lexfsPtrRo(slot).shmPhys[0] + 640
+        let cs = core.lexfsPtr(slot).allocChanSlot()
+        if cs >= 0 {
+            let fssS = arch.virtSliceMut[lexfs.CoreLexFs](core.lexfsSlotVa(slot), 1)
+            let _ = lexfs.writeSlotReqToShm(mut &fssS[0], mut &core.pool, pm, cs, srvCr3, lexfs.OP_SHUTDOWN, 0, 0, 0, 0, 0, false, 0, 0, 0, 0)
+            let ctrl = pm.sliceMut[lexfs.LexFsChanCtrl](ctrlPhys, 1)
+            ctrl[0].shutdownFlag = 1
+            let t = ctrl[0].reqTail
+            ctrl[0].reqRing[int(t) & 31] = u32(cs)
+            ctrl[0].reqTail = t +% 1
+            core.lexfsPtr(slot).shutdownSent = byte(1)
+            pushed = true
+        }
+    }
+    var syncsGo = false          // a sync went: the others waiting join its group
+    // Pieces that waited for a turn go at once when nobody else waits any more, or when the
+    // server is to stop.
+    // (None of this has anything to do where two have never come close together.)
+    let shared = diskq.shared(core, slot, pm)
+    var pieces = if shared { diskq.pieces(core, slot, pm) } else { u32(0) }
+    if pieces != 0 && (mShuttingDown != 0 || !diskq.contended(core, slot, pm)) {
+        for c in 0..lexfs.LEXFS_CHAN_SLOTS {
+            if (pieces & (u32(1) << c)) != 0 { sendPiece(core, pm, slot, c) }
+        }
+        pieces = 0
+        pushed = true
+    }
+    while pieces != 0 || (core.lexfsPtrRo(slot).waitCount > 0 && core.lexfsPtrRo(slot).activeMask != 0xffff_ffff) {
+        // Alone, the queue is served as it comes. While others wait for this server too, it
+        // is given little at a time, so that the order can still be chosen (diskq.lxl).
+        var k = 0
+        if shared {
+            k = diskq.next(core, slot, pm, syncsGo)
+            if k < 0 { break }
+            if k >= diskq.PIECE {
+                sendPiece(core, pm, slot, k - diskq.PIECE)
+                pieces &= ~(u32(1) << (k - diskq.PIECE))
+                pushed = true
+                continue
+            }
+            if core.lexfsPtrRo(slot).activeMask == 0xffff_ffff { break }
+        }
+        let fssT = arch.virtSliceMut[lexfs.CoreLexFs](core.lexfsSlotVa(slot), 1)
+        let at = fssT[0].waiterPlace(pm, k)
+        if at < 0 { break }
+        let csPhys = fssT[0].chanPagesPhys
+        let cs = pm.sliceMut[lexfs.LexFsChanState](csPhys, 1)
+        // It is looked at where it waits, and copied once, into its slot.
+        let cIdx = int(cs[0].waiters[at].tcbIdx)
+        if !cs[0].waiters[at].used || (cs[0].waiters[at].proxyCorePlus1 == 0 && cs[0].waiters[at].tcbIdx != 0xff &&
+           !proc.isLexFsTcbWaiting(core, cIdx, cs[0].waiters[at].clientGen)) {
+            proc.freeReqExecArg0(core, pm, mut &cs[0].waiters[at])
+            lexfs.freeReqPaths(mut &core.pool, pm, mut &cs[0].waiters[at])
+            fssT[0].dropWaiter(mut &core.pool, pm, k)
+            continue
+        }
+        let cSlot = core.lexfsPtr(slot).allocChanSlot()
+        if cSlot < 0 { break }
+        if cs[0].waiters[at].reqKind == lexfs.REQ_SYNC { syncsGo = true }
+        lexfs.waiterToSlot(mut &cs[0], at, cSlot)
+        fssT[0].dropWaiter(mut &core.pool, pm, k)
+        cs[0].slotBulkPages[cSlot] = 0
+        cs[0].slotBulkKind[cSlot] = 0
+        let prep = prepareSlotLexFsShm(core, pm, slot, cSlot)
+        if prep != 0 {
+            let doneVal = cs[0].slots[cSlot].done
+            proc.finishLexFsSlotWithAux(core, pm, cIdx, slot, cSlot, if doneVal > 0 { doneVal } else { prep }, 0)
+            continue
+        }
+        pushReqRing(core, pm, slot, cSlot)
+        pushed = true
+    }
+    // Nothing would call this again with the server idle: a piece left over goes now.
+    pieces = if shared { diskq.pieces(core, slot, pm) } else { u32(0) }
+    if pieces != 0 && diskq.inServer(core, slot, pm) == 0 {
+        for c in 0..lexfs.LEXFS_CHAN_SLOTS {
+            if (pieces & (u32(1) << c)) != 0 { sendPiece(core, pm, slot, c) }
+        }
+        pushed = true
+    }
+    return pushed
+}
+
+fn pumpAndWakeLexFs(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, slot: int) {
+    let m = core.lexfsPtrRo(slot).mounted
+    let wc = core.lexfsPtrRo(slot).waitCount
+    let aMask = core.lexfsPtrRo(slot).activeMask
+    let cPhys = core.lexfsPtrRo(slot).chanPagesPhys
+    let hasCancels = cPhys != 0 && pm.sliceMut[lexfs.LexFsChanState](cPhys, 1)[0].share.cancelHead != pm.sliceMut[lexfs.LexFsChanState](cPhys, 1)[0].share.cancelTail
+    if m != 0 && (wc > 0 || hasCancels) && aMask != 0xffff_ffff && pumpLexFsQueue(core, pm, slot) {
+        proc.wakeLexFsServerIfParked(core, slot)
+    }
+}
+
+// The next thread to run here: with services, or shares on, the pick is by team first
+// (cpuq.lxl). The caller starts the charge of the one it resumes. All three places that
+// change the thread on a core come through here: scheduleNext and the two direct handoffs
+// between a file server and its client.
+pub fn nextReady(core: mut &tcb.CoreLocal, pm: arch.PhysMapper): Option[u16] {
+    if core.cpuRunStart != 0 { cpuq.stop(core, pm) }
+    return if core.serviceCtxPhys != 0 || core.cpuOn != 0 { cpuq.pick(core, pm) } else { core.popReadySlot() }
+}
+
+pub fn parkAndPumpLexFsWaiter(
+    core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, rxPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper, idx: int, slot: int
+): never {
+    core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
+    core.setCont(idx, tcb.SyscallCont.LexFsClientWait)
+    core.eevdfSyncLexFsSlot(slot, pm)
+    pumpAndWakeLexFs(core, pm, slot)
+    if core.coreId == 0 && (core.syscallsHandled & 31) != 0 &&
+       (!core.net.ready || !core.net.hasRxPending(pm)) && arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.freeSlotMask == 0xffff_ffff &&
+       !anyInboundPending(core, rxPeer) {
+        match nextReady(core, pm) {
+            Some(nextIdx) {
+                let n = int(nextIdx)
+                var isReady = false
+                match core.tcbPtrRo(n)[0].state {
+                    tcb.TaskState.Ready { isReady = true }
+                    else {}
+                }
+                var isWaitExit = false
+                match core.tcbPtrRo(n)[0].cont {
+                    tcb.SyscallCont.WaitRemoteExit(_, _) { isWaitExit = true }
+                    else {}
+                }
+                if isReady && !isWaitExit && core.tcbPtrRo(n)[0].sigPending == 0 {
+                    if core.cpuOn != 0 { cpuq.start(core, pm, n) }
+                    proc.resumeActiveSlotDirect(core, n)
+                }
+                if isReady { core.enqueueReadySlot(nextIdx) }
+            }
+            None {}
+        }
+    }
+    arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
+}
+
+fn sendLexFsBounceToOwner(
+    core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, idx: int,
+    ownerCore: byte, bouncePhys: u64, p1Phys: u64, p2Phys: u64
+): never {
+    let isLeaderOnOwner = core.tcbPtrRo(idx)[0].fdTableL0Phys != 0 && core.tcbPtrRo(idx)[0].leaderCore == ownerCore
+    let lSlot = if isLeaderOnOwner { core.tcbPtrRo(idx)[0].fdLeaderIdx } else { u16(idx) }
+    let seq   = core.fdProxySeq
+    core.fdProxySeq = seq +% 1
+    core.tcbPtr(idx)[0].proxyReqSeq   = seq
+    core.tcbPtr(idx)[0].proxyWaitCore = ownerCore
+    core.tcbPtr(idx)[0].proxyOp       = ring.FD_OP_LEXFS_REQ
+    core.tcbPtr(idx)[0].proxyBouncePhys = bouncePhys
+    core.parkTask(idx, tcb.SyscallCont.WaitFdProxy {
+        userBufVa: p1Phys, userBufVa2: p2Phys, reqOp: ring.FD_OP_LEXFS_REQ, outLen: 0, dirWriteToUser: false
+    })
+    proc.sendToCore(core, txPeer, ownerCore, ring.KernelMsg.fdProxyReq(core.coreId, ring.FdProxyReqCmd{
+        cr3: core.tcbPtrRo(idx)[0].regs.cr3, arg1: bouncePhys, arg2: 0, arg3: u64(lSlot),
+        seq: seq, fdOrResId: u32(lSlot), lenOrFlags: if isLeaderOnOwner { u32(0) } else { u32(1) },
+        callerSlot: u16(idx), fdOp: ring.FD_OP_LEXFS_REQ
+    }))
+    arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
+}
+
+pub fn canProxyLexFs(core: &tcb.CoreLocal, idx: int): bool {
+    return core.coreId != 0 && core.tcbPtrRo(idx)[0].fdTableL0Phys != 0 && core.tcbPtrRo(idx)[0].leaderCore == 0 && core.cpuCount > 1
+}
+
+pub fn resolveLexFsTargetFromFe(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, fe: tcb.FdEntry, outOwnerCore: mut &byte, outOwnerSlot: mut &byte, outLexfsId: mut &byte): bool {
+    let lid = (fe.flags >> 5) & 7
+    outLexfsId = lid
+    let mtPhys = core.getMountTablePhys()
+    if mtPhys != 0 {
+        var oCore: byte = 0
+        var oSlot: byte = 0
+        if vfs.mountLexFsOwner(mtPhys, pm, lid, mut &oCore, mut &oSlot) == 1 {
+            outOwnerCore = oCore
+            outOwnerSlot = oSlot
+            return true
+        }
+        outOwnerCore = 0
+        outOwnerSlot = 0
+        return false
+    }
+    outOwnerCore = 0
+    outOwnerSlot = 0
+    return true
+}
+
+fn sendPretouchAndBounce(
+    core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, idx: int,
+    lCore: byte, bp: u64, p1: u64, p2: u64, userVa: u64, ptLen: u64
+): never {
+    let seq = core.fdProxySeq
+    core.fdProxySeq = seq +% 1
+    core.tcbPtr(idx)[0].proxyReqSeq = seq
+    core.tcbPtr(idx)[0].proxyWaitCore = lCore
+    core.tcbPtr(idx)[0].proxyOp = ring.FD_OP_PRETOUCH
+    core.tcbPtr(idx)[0].proxyBouncePhys = bp
+    core.parkTask(idx, tcb.SyscallCont.WaitFdProxy {
+        userBufVa: p1, userBufVa2: p2, reqOp: ring.FD_OP_PRETOUCH, outLen: 0, dirWriteToUser: false
+    })
+    proc.sendToCore(core, txPeer, lCore, ring.KernelMsg.fdProxyReq(core.coreId, ring.FdProxyReqCmd{
+        cr3: bp, arg1: userVa, arg2: ptLen, arg3: u64(core.tcbPtrRo(idx)[0].fdLeaderIdx),
+        seq: seq, fdOrResId: 0, lenOrFlags: 0, callerSlot: u16(idx), fdOp: ring.FD_OP_PRETOUCH
+    }))
+    arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
+}
+
+fn submitSelfRemoteLexFsReq(
+    core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: arch.PhysMapper,
+    idx: int, ownerSlot: int, lCore: byte, ptLen: u64, reqIn: mut &lexfs.LexFsReq
+): u64 {
+    let rk = reqIn.reqKind
+    let needOff = ((rk == lexfs.REQ_READ || rk == lexfs.REQ_WRITE) && reqIn.updateOff != 0) ||
+                  rk == lexfs.REQ_GETDENTS || (rk == lexfs.REQ_FCNTL_LK && (reqIn.mode >> 16) == 1)
+    let needPt = ptLen > 0 && uaccess.needsPretouchUserWrite(pm, reqIn.callerCr3, reqIn.userVa, ptLen)
+    if needOff || needPt {
+        match core.pool.allocZeroed(pm) {
+            Some(bp) {
+                let p1 = reqIn.pathPagePhys
+                let p2 = reqIn.path2PagePhys
+                let br = pm.sliceMut[lexfs.LexFsReq](bp, 1)
+                br[0] = reqIn
+                sendPretouchAndBounce(core, txPeer, idx, lCore, bp, p1, p2, reqIn.userVa, if needPt { ptLen } else { u64(0) })
+            }
+            None {
+                core.tcbPtr(idx)[0].lexFsLockWaiting = byte(0)
+                proc.freeReqExecArg0(core, pm, reqIn)
+                lexfs.freeReqPaths(mut &core.pool, pm, reqIn)
+                return ~u64(11)
+            }
+        }
+    }
+    if ownerSlot < 0 || ownerSlot >= lexfs.MAX_CORE_LEXFS_SLOTS || (ownerSlot > 0 && core.extraLexFsSlots[ownerSlot - 1] == 0) {
+        core.tcbPtr(idx)[0].lexFsLockWaiting = byte(0)
+        proc.freeReqExecArg0(core, pm, reqIn)
+        lexfs.freeReqPaths(mut &core.pool, pm, reqIn)
+        return ~u64(4)
+    }
+    let fsMountedS = core.lexfsPtrRo(ownerSlot).mounted
+    let fsStartingS = core.lexfsPtrRo(ownerSlot).starting
+    let wasMS = core.lexfsPtrRo(ownerSlot).wasMounted
+    if fsMountedS == 0 && fsStartingS == 0 {
+        core.tcbPtr(idx)[0].lexFsLockWaiting = byte(0)
+        proc.freeReqExecArg0(core, pm, reqIn)
+        lexfs.freeReqPaths(mut &core.pool, pm, reqIn)
+        return if wasMS != 0 { ~u64(4) } else { ~u64(1) }
+    }
+    var chdirBp: u64 = 0
+    if rk == lexfs.REQ_CHDIR || rk == lexfs.REQ_FCHDIR {
+        match core.pool.allocZeroed(pm) {
+            Some(p) { chdirBp = p; reqIn.arg1 = p }
+            None {
+                core.tcbPtr(idx)[0].lexFsLockWaiting = byte(0)
+                lexfs.freeReqPaths(mut &core.pool, pm, reqIn)
+                return ~u64(11)
+            }
+        }
+    }
+    let seqS = core.fdProxySeq
+    core.fdProxySeq = seqS +% 1
+    reqIn.proxyCorePlus1 = core.coreId + 1
+    reqIn.isRemoteProc   = byte(1)
+    let pMetaS = (u64(seqS) << 32) | (u64(idx) << 16) | u64(idx)
+    if !diskq.push(core, ownerSlot, pm, reqIn, byte(idx & 0xff), u16(idx), pMetaS) {
+        if chdirBp != 0 { core.pool.freeFrame(pm, chdirBp) }
+        core.tcbPtr(idx)[0].lexFsLockWaiting = byte(0)
+        proc.freeReqExecArg0(core, pm, reqIn)
+        lexfs.freeReqPaths(mut &core.pool, pm, reqIn)
+        return ~u64(10)
+    }
+    core.tcbPtr(idx)[0].proxyReqSeq     = seqS
+    core.tcbPtr(idx)[0].proxyWaitCore   = core.coreId
+    core.tcbPtr(idx)[0].proxyOp         = ring.FD_OP_LEXFS_REQ
+    core.tcbPtr(idx)[0].proxyBouncePhys = chdirBp
+    core.parkTask(idx, tcb.SyscallCont.WaitFdProxy {
+        userBufVa: 0, userBufVa2: 0, reqOp: ring.FD_OP_LEXFS_REQ, outLen: 0, dirWriteToUser: false
+    })
+    core.eevdfSyncLexFsSlot(ownerSlot, pm)
+    pumpAndWakeLexFs(core, pm, ownerSlot)
+    arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
+}
+
+pub fn submitLexFsReq(
+    core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, rxPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper, idx: int, reqIn: mut &lexfs.LexFsReq
+): never {
+    let ownerCore = reqIn.ownerCore
+    let ownerSlot = int(reqIn.ownerSlot)
+    reqIn.callerCr3 = core.tcbPtrRo(idx)[0].regs.cr3
+    let rawU = core.tcbPtrRo(idx)[0].euid
+    let rawG = core.tcbPtrRo(idx)[0].egid
+    reqIn.callerCreds = (if rawU >= 65536 { u32(65534) } else { rawU }) | ((if rawG >= 65536 { u32(65534) } else { rawG }) << 16)
+    let dW = core.eevdfSlotWeight(idx)
+    reqIn.donorWeight = if dW > u64(65535) { u16(65535) } else { u16(dW) }
+    reqIn.donorSlice = core.eevdfSlotSlice(idx)
+    let isBlockLock = (reqIn.reqKind == lexfs.REQ_FCNTL_LK && reqIn.flags == 7) ||
+        (reqIn.reqKind == lexfs.REQ_FLOCK && (reqIn.flags & 4) == 0 && (reqIn.flags & 8) == 0)
+    if isBlockLock {
+        core.tcbPtr(idx)[0].lexFsLockWaiting = byte(1)
+    }
+    let l0 = core.tcbPtrRo(idx)[0].fdTableL0Phys
+    let lCore = core.tcbPtrRo(idx)[0].leaderCore
+    let isLocalCr3Owner = l0 == 0 || lCore == core.coreId
+    if (ownerCore != core.coreId || !isLocalCr3Owner) && core.cpuCount > 1 {
+        if ownerCore == 0 && ownerSlot == 0 && core.coreId != 0 {
+            var apRet: u64 = 0
+            if proc.tryServeLexFsMetaCacheAp(core, pm, reqIn, idx, isLocalCr3Owner, mut &apRet) {
+                core.tcbPtr(idx)[0].lexFsLockWaiting = byte(0)
+                lexfs.freeReqPaths(mut &core.pool, pm, reqIn)
+                core.tcbPtr(idx)[0].regs.rax = apRet
+                proc.resumeActiveSlot(core, idx)
+            }
+        }
+        let rk = reqIn.reqKind
+        if rk == lexfs.REQ_READ && reqIn.length > u64(512 * 1024) && (l0 == 0 || lCore != ownerCore) {
+            reqIn.length = u64(512 * 1024)
+        }
+        var ptLen: u64 = 0
+        if reqIn.userVa != 0 && reqIn.arg2 != u64(2) {
+            if rk == lexfs.REQ_READ || rk == lexfs.REQ_GETDENTS || rk == lexfs.REQ_READLINK ||
+               rk == lexfs.REQ_GETXATTR || rk == lexfs.REQ_LISTXATTR {
+                ptLen = reqIn.length
+            } else if rk == lexfs.REQ_STAT {
+                ptLen = 144
+            } else if rk == lexfs.REQ_STATX {
+                ptLen = 256
+            } else if rk == lexfs.REQ_FCNTL_LK && reqIn.flags == 5 {
+                ptLen = 32
+            } else if rk == lexfs.REQ_IOCTL && (reqIn.mode & 2) != 0 {
+                ptLen = reqIn.length
+            }
+        }
+        if isLocalCr3Owner && ptLen > 0 {
+            if uaccess.pretouchUserWrite(mut &core.pool, pm, reqIn.callerCr3, reqIn.userVa, ptLen) {
+                proc.flushLocalCr3(core, reqIn.callerCr3)
+                mm.performTlbShootdownForTask(core, core.fdOwner(idx), reqIn.callerCr3)
+            }
+        }
+        if ownerCore == core.coreId {
+            let errR = submitSelfRemoteLexFsReq(core, txPeer, pm, idx, ownerSlot, lCore, ptLen, reqIn)
+            core.tcbPtr(idx)[0].regs.rax = errR
+            proc.resumeActiveSlot(core, idx)
+        }
+        match core.pool.allocOrder(pm, 0) {
+            Some(bp) {
+                let p1 = reqIn.pathPagePhys
+                let p2 = reqIn.path2PagePhys
+                let br = pm.sliceMut[lexfs.LexFsReq](bp, 1)
+                br[0] = reqIn
+                if !isLocalCr3Owner && lCore != ownerCore {
+                    let needOff = ((rk == lexfs.REQ_READ || rk == lexfs.REQ_WRITE) && reqIn.updateOff != 0) ||
+                                  rk == lexfs.REQ_GETDENTS || (rk == lexfs.REQ_FCNTL_LK && (reqIn.mode >> 16) == 1)
+                    let needPt = ptLen > 0 && uaccess.needsPretouchUserWrite(pm, reqIn.callerCr3, reqIn.userVa, ptLen)
+                    if needOff || needPt {
+                        sendPretouchAndBounce(core, txPeer, idx, lCore, bp, p1, p2, reqIn.userVa, if needPt { ptLen } else { u64(0) })
+                    }
+                }
+                sendLexFsBounceToOwner(core, txPeer, idx, ownerCore, bp, p1, p2)
+            }
+            None {
+                core.tcbPtr(idx)[0].lexFsLockWaiting = byte(0)
+                proc.freeReqExecArg0(core, pm, reqIn)
+                lexfs.freeReqPaths(mut &core.pool, pm, reqIn)
+                core.tcbPtr(idx)[0].regs.rax = ~u64(11)
+                proc.resumeActiveSlot(core, idx)
+            }
+        }
+    }
+    if ownerSlot < 0 || ownerSlot >= lexfs.MAX_CORE_LEXFS_SLOTS || (ownerSlot > 0 && core.extraLexFsSlots[ownerSlot - 1] == 0) {
+        core.tcbPtr(idx)[0].lexFsLockWaiting = byte(0)
+        proc.freeReqExecArg0(core, pm, reqIn)
+        lexfs.freeReqPaths(mut &core.pool, pm, reqIn)
+        core.tcbPtr(idx)[0].regs.rax = ~u64(4)
+        proc.resumeActiveSlot(core, idx)
+    }
+    let fsMounted = core.lexfsPtrRo(ownerSlot).mounted
+    let fsStarting = core.lexfsPtrRo(ownerSlot).starting
+    let wasM = core.lexfsPtrRo(ownerSlot).wasMounted
+    if fsMounted == 0 && fsStarting == 0 {
+        core.tcbPtr(idx)[0].lexFsLockWaiting = byte(0)
+        proc.freeReqExecArg0(core, pm, reqIn)
+        lexfs.freeReqPaths(mut &core.pool, pm, reqIn)
+        core.tcbPtr(idx)[0].regs.rax = if wasM != 0 { ~u64(4) } else { ~u64(1) }
+        proc.resumeActiveSlot(core, idx)
+    }
+    if ownerSlot == 0 {
+        var cRet: u64 = 0
+        var cAux: u64 = 0
+        if proc.tryServeLexFsMetaCache(core, pm, reqIn, idx, false, mut &cRet, mut &cAux) {
+            core.tcbPtr(idx)[0].lexFsLockWaiting = byte(0)
+            lexfs.freeReqPaths(mut &core.pool, pm, reqIn)
+            core.tcbPtr(idx)[0].regs.rax = cRet
+            proc.resumeActiveSlot(core, idx)
+        }
+    }
+    let cGen = core.tcbPtrRo(idx)[0].generation
+    if !diskq.push(core, ownerSlot, pm, reqIn, byte(idx), cGen, 0) {
+        core.tcbPtr(idx)[0].lexFsLockWaiting = byte(0)
+        proc.freeReqExecArg0(core, pm, reqIn)
+        lexfs.freeReqPaths(mut &core.pool, pm, reqIn)
+        core.tcbPtr(idx)[0].regs.rax = ~u64(10)
+        proc.resumeActiveSlot(core, idx)
+    }
+    parkAndPumpLexFsWaiter(core, txPeer, rxPeer, pm, idx, ownerSlot)
+}
+
+pub fn submitLexFsPath(
+    core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, rxPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper, idx: int, reqKind: byte, op: u32,
+    ownerCore: byte, ownerSlot: byte, lexfsId: byte, rel: &[byte]
+): never {
+    let reqPhys = core.pathScratchPhys + u64(8) * 4096
+    let reqSl = pm.sliceMut[lexfs.LexFsReq](reqPhys, 1)
+    lexfs.clearReq(mut &reqSl[0])
+    reqSl[0].reqKind = reqKind; reqSl[0].op = op
+    reqSl[0].lexfsId = lexfsId; reqSl[0].ownerCore = ownerCore; reqSl[0].ownerSlot = ownerSlot
+    if !lexfs.setReqPath(mut &core.pool, pm, mut &reqSl[0], false, rel) {
+        core.tcbPtr(idx)[0].regs.rax = ~u64(11)
+        proc.resumeActiveSlot(core, idx)
+    }
+    submitLexFsReq(core, txPeer, rxPeer, pm, idx, mut &reqSl[0])
+}
+
+pub fn submitLexFsMmapWithMeta(
+    core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, rxPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper, idx: int, fe: tcb.FdEntry,
+    reqKind: byte, op: u32, ino: u32, off: u64, alignedLen: u64, baseVa: u64, arg0: u64, arg1: u64, arg2: u64,
+    reqFlags: u32, reqMode: u32
+): never {
+    var ownerCore: byte = 0
+    var ownerSlot: byte = 0
+    var lid: byte = 0
+    if !resolveLexFsTargetFromFe(core, pm, fe, mut &ownerCore, mut &ownerSlot, mut &lid) {
+        core.tcbPtr(idx)[0].regs.rax = ~u64(4)
+        proc.resumeActiveSlot(core, idx)
+    }
+    let reqPhys = core.pathScratchPhys + u64(8) * 4096
+    let reqSl = pm.sliceMut[lexfs.LexFsReq](reqPhys, 1)
+    lexfs.clearReq(mut &reqSl[0])
+    reqSl[0].reqKind = reqKind; reqSl[0].op = op; reqSl[0].ino = ino
+    reqSl[0].flags = reqFlags; reqSl[0].mode = reqMode
+    reqSl[0].lexfsId = lid; reqSl[0].ownerCore = ownerCore; reqSl[0].ownerSlot = ownerSlot
+    reqSl[0].offset = off; reqSl[0].length = alignedLen; reqSl[0].userVa = baseVa
+    reqSl[0].arg0 = arg0; reqSl[0].arg1 = arg1; reqSl[0].arg2 = arg2
+    submitLexFsReq(core, txPeer, rxPeer, pm, idx, mut &reqSl[0])
+}
+
+pub fn submitLexFsMmap(
+    core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, rxPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper, idx: int, fe: tcb.FdEntry,
+    reqKind: byte, op: u32, ino: u32, off: u64, alignedLen: u64, baseVa: u64, arg0: u64, arg1: u64, arg2: u64
+): never {
+    submitLexFsMmapWithMeta(core, txPeer, rxPeer, pm, idx, fe, reqKind, op, ino, off, alignedLen, baseVa, arg0, arg1, arg2, 0, 0)
+}
+
+fn submitLexFsRw(
+    core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, rxPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper, idx: int, fd: u64, fe: tcb.FdEntry,
+    startOff: u64, userVa: u64, count: u64, updateOff: bool, isWrite: bool
+): never {
+    if count == 0 { core.tcbPtr(idx)[0].regs.rax = u64(0); proc.resumeActiveSlot(core, idx) }
+    var ownerCore: byte = 0
+    var ownerSlot: byte = 0
+    var lid: byte = 0
+    if !resolveLexFsTargetFromFe(core, pm, fe, mut &ownerCore, mut &ownerSlot, mut &lid) {
+        core.tcbPtr(idx)[0].regs.rax = ~u64(4)
+        proc.resumeActiveSlot(core, idx)
+    }
+    let reqPhys = core.pathScratchPhys + u64(8) * 4096
+    let reqSl = pm.sliceMut[lexfs.LexFsReq](reqPhys, 1)
+    lexfs.clearReq(mut &reqSl[0])
+    reqSl[0].reqKind = if isWrite { lexfs.REQ_WRITE } else { lexfs.REQ_READ }
+    reqSl[0].op = if isWrite { lexfs.OP_WRITE } else { lexfs.OP_READ }
+    reqSl[0].flags = (if isWrite && (fe.flags & tcb.FD_FLAG_APPEND) != 0 { u32(1) } else { u32(0) }) |
+                     (if (fe.flags & tcb.FD_FLAG_NONBLOCK) != 0 { lexfs.LEXFS_RW_F_NONBLOCK } else { u32(0) }) |
+                     (if !isWrite && ownerSlot == 0 && (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 0 { lexfs.LEXFS_READ_F_WANT_PIN } else { u32(0) })
+    reqSl[0].updateOff = if updateOff { 1 } else { 0 }
+    reqSl[0].ino = u32(fe.targetIdx); reqSl[0].fd = u16(fd)
+    reqSl[0].offset = startOff; reqSl[0].length = count; reqSl[0].userVa = userVa
+    reqSl[0].lexfsId = lid; reqSl[0].ownerCore = ownerCore; reqSl[0].ownerSlot = ownerSlot
+    submitLexFsReq(core, txPeer, rxPeer, pm, idx, mut &reqSl[0])
+}
+
+pub fn submitLexFsRead(
+    core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, rxPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper, idx: int, fd: u64, fe: tcb.FdEntry,
+    startOff: u64, userVa: u64, count: u64, updateOff: bool
+): never {
+    submitLexFsRw(core, txPeer, rxPeer, pm, idx, fd, fe, startOff, userVa, count, updateOff, false)
+}
+
+pub fn submitLexFsWrite(
+    core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, rxPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper, idx: int, fd: u64, fe: tcb.FdEntry,
+    startOff: u64, userVa: u64, count: u64, updateOff: bool
+): never {
+    submitLexFsRw(core, txPeer, rxPeer, pm, idx, fd, fe, startOff, userVa, count, updateOff, true)
+}
+
+pub fn finishSyscallOption(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    rxPeer: mut &ring.SpscRing,
+    idx: int,
+    res: Option[u64]
+): never {
+    match res {
+        Some(rax) {
+            core.tcbPtr(idx)[0].regs.rax = rax
+            proc.resumeActiveSlot(core, idx)
+        }
+        None {
+            arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
+        }
+    }
+}
+
+pub fn drainNativeSqForCore(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper,
+    ownerEnclave: wlm.EnclaveTag
+): bool {
+    return lexring.drainNativeSqWithNvme(
+        mut &core.nativeRing,
+        mut &arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue,
+        mut &arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme,
+        txPeer,
+        pm,
+        ownerEnclave
+    )
+}
+
+pub fn kickAndWaitOne(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    rxPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper,
+    idx: int,
+    flags: u64,
+    minComplete: u64
+): never {
+    if !core.nativeRing.active || core.nativeRing.ownerTcbIdx != byte(idx) {
+        core.tcbPtr(idx)[0].regs.rax = u64(0)
+        proc.resumeActiveSlot(core, idx)
+    }
+    let ctrl = pm.sliceMut[lexring.RingCtrlPage](core.nativeRing.ctrlPhys, 1)
+    arch.storeReleaseU32(mut &ctrl[0].kernelAwake, 1)
+    if core.net.ready {
+        core.net.reclaimEthTx(pm)
+        let _ = core.net.poll(mut &core.pool, pm)
+    }
+    let _ = drainNativeSqForCore(core, txPeer, pm, core.tcbPtr(idx)[0].enclave)
+    if (flags & lexring.LXL_KICK_F_WAIT_ONE) == 0 {
+        arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.flushDoorbellIfNeeded()
+        arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.flushDoorbellIfNeeded()
+        core.tcbPtr(idx)[0].regs.rax = u64(0)
+        proc.resumeActiveSlot(core, idx)
+    }
+    cold.watchNvmeSubmit(core, pm, idx)
+
+    let cqH = arch.loadAcquireU32(&ctrl[0].cqHead)
+    let minWait: u32 = if minComplete <= 1 {
+        u32(1)
+    } else if minComplete > u64(lexring.CQ_RING_SIZE - 1) {
+        u32(lexring.CQ_RING_SIZE - 1)
+    } else {
+        u32(minComplete)
+    }
+    if (arch.loadAcquireU32(&ctrl[0].cqTail) -% cqH) >= minWait {
+        arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.flushDoorbellIfNeeded()
+        arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.flushDoorbellIfNeeded()
+        core.tcbPtr(idx)[0].regs.rax = u64(0)
+        proc.resumeActiveSlot(core, idx)
+    }
+
+    let qos = core.tcbPtr(idx)[0].enclave.qosClass
+    if qos <= wlm.QOS_LATENCY_SLA && arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.ready && arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.freeSlotMask != 0xffff_ffff {
+        let availHdr = pm.sliceMut[u16](arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.page0Phys + virtio_blk.OFF_AVAIL, 2)
+        availHdr[0] = 1
+        arch.mfence()
+        arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.flushDoorbellIfNeeded()
+
+        let hasOtherSlaOrInter = (core.eevdfTierReady[0] > 0) || (core.eevdfTierReady[1] > 0)
+        let maxCycles: u64 = if hasOtherSlaOrInter { 15_000 } else { 185_000 }
+        let startTsc = core.lastTsc
+        let usedHdr32 = pm.sliceMut[u32](arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.page1Phys, 1)
+        let maxSpins: u32 = if hasOtherSlaOrInter { 500 } else { 5000 }
+        var spins: u32 = 0
+        while (arch.loadAcquireU32(&ctrl[0].cqTail) -% cqH) < minWait {
+            let devUsed = u16(arch.loadAcquireU32(&usedHdr32[0]) >> 16)
+            if devUsed != arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.lastUsedIdx {
+                completeVirtioUsedRing(core, txPeer, pm)
+                if (arch.loadAcquireU32(&ctrl[0].cqTail) -% cqH) >= minWait { break }
+            }
+            if arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.freeSlotMask == 0xffff_ffff { break }
+            arch.spinHint()
+            spins = spins +% 1
+            if spins >= maxSpins { break }
+        }
+        availHdr[0] = 0
+        arch.mfence()
+        completeVirtioUsedRing(core, txPeer, pm)
+    } else if qos <= wlm.QOS_LATENCY_SLA && arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.ready && arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.freeSlotMask != 0xffff_ffff {
+        arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.flushDoorbellIfNeeded()
+        let hasOtherSlaOrInter = (core.eevdfTierReady[0] > 0) || (core.eevdfTierReady[1] > 0)
+        let maxCycles: u64 = if hasOtherSlaOrInter { 15_000 } else { 185_000 }
+        let startTsc = core.lastTsc
+        let maxSpins: u32 = if hasOtherSlaOrInter { 500 } else { 5000 }
+        var spins: u32 = 0
+        while (arch.loadAcquireU32(&ctrl[0].cqTail) -% cqH) < minWait {
+            if arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.hasCq0Pending(pm) {
+                completeNvmeCqs(core, txPeer, pm)
+                if (arch.loadAcquireU32(&ctrl[0].cqTail) -% cqH) >= minWait { break }
+            }
+            if arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.freeSlotMask == 0xffff_ffff { break }
+            arch.spinHint()
+            spins = spins +% 1
+            if spins >= maxSpins { break }
+        }
+        completeNvmeCqs(core, txPeer, pm)
+    } else {
+        arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.flushDoorbellIfNeeded()
+        arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.flushDoorbellIfNeeded()
+    }
+
+    core.tcbPtr(idx)[0].regs.rax = u64(0)
+    if (arch.loadAcquireU32(&ctrl[0].cqTail) -% cqH) >= minWait {
+        cold.watchNvmeComplete(core, pm, idx)
+        proc.resumeActiveSlot(core, idx)
+    }
+    arch.storeReleaseU32(mut &ctrl[0].needWakeup, 1)
+    arch.mfence()
+    completeVirtioUsedRing(core, txPeer, pm)
+    completeNvmeCqs(core, txPeer, pm)
+    if (arch.loadAcquireU32(&ctrl[0].cqTail) -% cqH) >= minWait {
+        arch.storeReleaseU32(mut &ctrl[0].needWakeup, 0)
+        cold.watchNvmeComplete(core, pm, idx)
+        proc.resumeActiveSlot(core, idx)
+    }
+    core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
+    arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
+}
+
+pub fn writeUserBufToConsole(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper,
+    cr3: u64,
+    userVa: u64,
+    byteLen: u64
+): u64 {
+    var done: u64 = 0
+    while done < byteLen {
+        let va       = userVa + done
+        let pageOff  = int(va & 0xfff)
+        let maxChunk = 4096 - pageOff
+        let diff     = byteLen - done
+        let rem      = if diff > 4096 { 4096 } else { int(diff) }
+        let chunk    = if rem < maxChunk { rem } else { maxChunk }
+
+        let pageVa = va & pmm.PAGE_MASK
+        let _ = vm.resolveDemandPage(mut &core.pool, pm, cr3, pageVa, false, false)
+        match vm.lookupUserPage(pm, cr3, pageVa) {
+            Some(phys) {
+                let slice = pm.sliceMut[byte](phys, 4096)
+                if core.hasSerial {
+                    core.serial.writeBytes(&slice[pageOff..(pageOff + chunk)])
+                    desktop_mod.fbWriteBytes(core, &slice[pageOff..(pageOff + chunk)])
+                } else {
+                    var sub = 0
+                    while sub < chunk {
+                        let step = if (chunk - sub) > 48 { 48 } else { chunk - sub }
+                        let enc = if core.activeSlot() >= 0 {
+                            core.tcbPtr(core.activeSlot())[0].enclave
+                        } else {
+                            wlm.EnclaveTag.defaultInteractive()
+                        }
+                        var msg = ring.KernelMsg{
+                            opcode: ring.OP_LOG_LINE,
+                            senderCore: core.coreId,
+                            payloadLen: byte(step),
+                            flags: 0,
+                            logMode: byte(2),
+                            tick: u32(core.ticks & 0xffff_ffff),
+                            enclave: enc,
+                            payload: [0; 48]
+                        }
+                        for b in 0..step {
+                            msg.payload[b] = slice[pageOff + sub + b]
+                        }
+                        proc.pushRingSpin(core, txPeer, msg)
+                        sub += step
+                    }
+                }
+                done += u64(chunk)
+            }
+            None {
+                return ~u64(13) // -EFAULT
+            }
+        }
+    }
+    return done
+}
+
+
+pub fn submitPosixBlkIo(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    rxPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper,
+    idx: int,
+    isWrite: bool,
+    fd: u64,
+    bufVa: u64,
+    count: u64,
+    offset: u64
+): never {
+    if fd >= u64(tcb.MAX_FDS) {
+        core.tcbPtr(idx)[0].regs.rax = ~u64(8) // -EBADF
+        proc.resumeActiveSlot(core, idx)
+    }
+    let fe = core.getFd(pm, idx, int(fd))
+    if fe.kind == tcb.FD_NONE {
+        core.tcbPtr(idx)[0].regs.rax = ~u64(8) // -EBADF
+        proc.resumeActiveSlot(core, idx)
+    }
+    if count > 0 && bufVa >= vm.USER_CANONICAL_LIMIT {
+        core.tcbPtr(idx)[0].regs.rax = ~u64(13) // -EFAULT
+        proc.resumeActiveSlot(core, idx)
+    }
+    if fe.kind == tcb.FD_PIPE_READ || fe.kind == tcb.FD_PIPE_WRITE || fe.kind == tcb.FD_SOCKET {
+        core.tcbPtr(idx)[0].regs.rax = ~u64(28) // -ESPIPE
+        proc.resumeActiveSlot(core, idx)
+    }
+    if (offset >> 63) != 0 {
+        if fe.kind == tcb.FD_VFS_FILE || fe.kind == tcb.FD_MEMFD || fe.kind == tcb.FD_LEXFS_FILE ||
+           fe.kind == tcb.FD_BLKDEV || fe.kind == tcb.FD_BLKDEV_B || fe.kind == tcb.FD_NVME_DEV {
+            if isWrite && (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 0 {
+                core.tcbPtr(idx)[0].regs.rax = ~u64(8) // -EBADF
+                proc.resumeActiveSlot(core, idx)
+            }
+            if !isWrite && (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 1 {
+                core.tcbPtr(idx)[0].regs.rax = ~u64(8) // -EBADF
+                proc.resumeActiveSlot(core, idx)
+            }
+            core.tcbPtr(idx)[0].regs.rax = ~u64(21) // -EINVAL
+            proc.resumeActiveSlot(core, idx)
+        }
+    }
+    if fe.kind == tcb.FD_VFS_FILE {
+        let cr3 = core.tcbPtr(idx)[0].regs.cr3
+        var dummyOff: u32 = 0
+        if isWrite {
+            if (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 0 { core.tcbPtr(idx)[0].regs.rax = ~u64(8); proc.resumeActiveSlot(core, idx) }
+            if count == 0 { core.tcbPtr(idx)[0].regs.rax = u64(0); proc.resumeActiveSlot(core, idx) }
+            let nodeIdx = int(fe.targetIdx)
+            let wOff = if (fe.flags & tcb.FD_FLAG_APPEND) != 0 { u64(core.vfs.nodes()[nodeIdx].size) } else { offset }
+            if wOff > u64(vfs.TMPFS_MAX_BYTES) { core.tcbPtr(idx)[0].regs.rax = ~u64(27); proc.resumeActiveSlot(core, idx) }
+            core.tcbPtr(idx)[0].regs.rax = fdops.vfsWriteFromUser(core, pm, cr3, nodeIdx, u32(wOff), bufVa, count, mut &dummyOff)
+        } else {
+            if (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 1 { core.tcbPtr(idx)[0].regs.rax = ~u64(8); proc.resumeActiveSlot(core, idx) }
+            if count == 0 || offset > 0xffff_ffff { core.tcbPtr(idx)[0].regs.rax = u64(0); proc.resumeActiveSlot(core, idx) }
+            core.tcbPtr(idx)[0].regs.rax = fdops.vfsReadToUser(core, pm, cr3, int(fe.targetIdx), u32(offset), bufVa, count, mut &dummyOff)
+        }
+        proc.resumeActiveSlot(core, idx)
+    }
+    if fe.kind == tcb.FD_MEMFD {
+        if isWrite {
+            if (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 0 { core.tcbPtr(idx)[0].regs.rax = ~u64(8); proc.resumeActiveSlot(core, idx) }
+            let wOff = if (fe.flags & tcb.FD_FLAG_APPEND) != 0 { memfd.sizeOf(core, pm, int(fe.targetIdx)) } else { offset }
+            core.tcbPtr(idx)[0].regs.rax = memfd.writeFd(core, pm, idx, int(fe.targetIdx), wOff, bufVa, count)
+        } else {
+            if (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 1 { core.tcbPtr(idx)[0].regs.rax = ~u64(8); proc.resumeActiveSlot(core, idx) }
+            core.tcbPtr(idx)[0].regs.rax = memfd.readFd(core, pm, idx, int(fe.targetIdx), offset, bufVa, count)
+        }
+        proc.resumeActiveSlot(core, idx)
+    }
+    if fe.kind == tcb.FD_LEXFS_FILE {
+        let isRemote = canProxyLexFs(core, idx)
+        if isWrite {
+            if !isRemote && (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 0 { core.tcbPtr(idx)[0].regs.rax = ~u64(8); proc.resumeActiveSlot(core, idx) }
+            submitLexFsWrite(core, txPeer, rxPeer, pm, idx, fd, fe, offset, bufVa, count, false)
+        } else {
+            if !isRemote && (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 1 { core.tcbPtr(idx)[0].regs.rax = ~u64(8); proc.resumeActiveSlot(core, idx) }
+            submitLexFsRead(core, txPeer, rxPeer, pm, idx, fd, fe, offset, bufVa, count, false)
+        }
+    }
+    if fe.kind == tcb.FD_SYNTH {
+        core.tcbPtr(idx)[0].regs.rax = fdops.synthPreadWrite(core, pm, idx, int(fd), fe, bufVa, count, offset, isWrite)
+        proc.resumeActiveSlot(core, idx)
+    }
+    if fe.kind == tcb.FD_NVME_DEV {
+        let cr3 = core.tcbPtr(idx)[0].regs.cr3
+        if isWrite && (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 0 { core.tcbPtr(idx)[0].regs.rax = ~u64(8); proc.resumeActiveSlot(core, idx) }
+        if !isWrite && (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 1 { core.tcbPtr(idx)[0].regs.rax = ~u64(8); proc.resumeActiveSlot(core, idx) }
+        core.clearCont(idx)
+        core.tcbPtr(idx)[0].regs.rax = startNvmeProxyOrDirect(core, txPeer, rxPeer, pm, idx, cr3, isWrite, offset, bufVa, count, -1)
+        proc.resumeActiveSlot(core, idx)
+    }
+    if fe.kind == tcb.FD_BLKDEV_B {
+        let cr3 = core.tcbPtr(idx)[0].regs.cr3
+        if isWrite && (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 0 { core.tcbPtr(idx)[0].regs.rax = ~u64(8); proc.resumeActiveSlot(core, idx) }
+        if !isWrite && (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 1 { core.tcbPtr(idx)[0].regs.rax = ~u64(8); proc.resumeActiveSlot(core, idx) }
+        core.tcbPtr(idx)[0].regs.rax = fdops.blkdevBRwFromUser(core, pm, cr3, isWrite, offset, bufVa, count)
+        proc.resumeActiveSlot(core, idx)
+    }
+    if fe.kind != tcb.FD_BLKDEV {
+        core.tcbPtr(idx)[0].regs.rax = ~u64(21) // -EINVAL
+        proc.resumeActiveSlot(core, idx)
+    }
+    if count != 4096 || (bufVa & 0xfff) != 0 || (offset % 512) != 0 {
+        let cr3 = core.tcbPtr(idx)[0].regs.cr3
+        if isWrite && (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 0 { core.tcbPtr(idx)[0].regs.rax = ~u64(8); proc.resumeActiveSlot(core, idx) }
+        if !isWrite && (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 1 { core.tcbPtr(idx)[0].regs.rax = ~u64(8); proc.resumeActiveSlot(core, idx) }
+        core.tcbPtr(idx)[0].regs.rax = fdops.blkdevRwFromUser(core, pm, cr3, isWrite, offset, bufVa, count)
+        proc.resumeActiveSlot(core, idx)
+    }
+    let cr3 = core.tcbPtr(idx)[0].regs.cr3
+    if !isWrite {
+        let _ = vm.resolveDemandPage(mut &core.pool, pm, cr3, bufVa, true, false)
+    } else {
+        let _ = vm.resolveDemandPage(mut &core.pool, pm, cr3, bufVa, false, false)
+    }
+    var physPage: u64 = 0
+    match vm.lookupUserPte(pm, cr3, bufVa) {
+        Some(e1) {
+            if !isWrite && (e1 & vm.PTE_COW) != 0 {
+                if vm.resolveCowPage(mut &core.pool, pm, cr3, bufVa) {
+                    vm.invalidateCurrentPage(pm, cr3, bufVa)
+                }
+                match vm.lookupUserWritablePage(pm, cr3, bufVa) {
+                    Some(p) { physPage = p }
+                    None { core.tcbPtr(idx)[0].regs.rax = ~u64(13); proc.resumeActiveSlot(core, idx) }
+                }
+            } else if !isWrite && (e1 & vm.PTE_WRITABLE) == 0 {
+                core.tcbPtr(idx)[0].regs.rax = ~u64(13) // -EFAULT
+                proc.resumeActiveSlot(core, idx)
+            } else if (e1 & vm.PTE_PRESENT) == 0 {
+                core.tcbPtr(idx)[0].regs.rax = ~u64(13) // -EFAULT
+                proc.resumeActiveSlot(core, idx)
+            } else if (e1 & vm.PTE_HUGE) != 0 {
+                physPage = (e1 & vm.HUGE_PAGE_MASK) + (bufVa & 0x001f_f000)
+            } else {
+                physPage = e1 & vm.PTE_ADDR_MASK
+            }
+        }
+        None {
+            core.tcbPtr(idx)[0].regs.rax = ~u64(13) // -EFAULT
+            proc.resumeActiveSlot(core, idx)
+        }
+    }
+    let enc = core.tcbPtr(idx)[0].enclave
+    let waiter = virtio_blk.IoWaiter.PosixTcb{tcbIdx: u16(idx), byteLen: 4096, enclave: enc}
+    if arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.trySubmit4k(pm, isWrite, offset / 512, physPage, waiter, enc) {
+        arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.flushDoorbellIfNeeded()
+        core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
+        core.setCont(idx, tcb.SyscallCont.WaitVirtioBlk{physDst: physPage, len: 4096})
+        arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
+    } else {
+        core.tcbPtr(idx)[0].regs.rax = ~u64(10) // -EAGAIN
+        proc.resumeActiveSlot(core, idx)
+    }
+}
+
+pub fn readFromFd(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    rxPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper,
+    idx: int,
+    fd: u64,
+    userVa: u64,
+    count: u64,
+    canPark: bool
+): u64 {
+    if fd >= u64(tcb.MAX_FDS) {
+        return ~u64(8) // -EBADF
+    }
+    let fe = core.getFd(pm, idx, int(fd))
+    if fe.kind == tcb.FD_NONE {
+        return ~u64(8) // -EBADF
+    }
+    if fe.kind == tcb.FD_VFS_DIR || fe.kind == tcb.FD_LEXFS_DIR { return ~u64(20) }
+    if fe.kind == tcb.FD_PIPE_WRITE { return ~u64(8) }
+    let isRemoteLexFs = fe.kind == tcb.FD_LEXFS_FILE && canProxyLexFs(core, idx)
+    if !isRemoteLexFs && (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 1 { return ~u64(8) }
+    if count == 0 { return 0 }
+    if userVa >= vm.USER_CANONICAL_LIMIT { return ~u64(13) } // -EFAULT
+
+    let cr3        = core.tcbPtr(idx)[0].regs.cr3
+    let isNonBlock = (fe.flags & tcb.FD_FLAG_NONBLOCK) != 0
+
+    if fe.kind == tcb.FD_SOCKET {
+        let sIdx = int(fe.targetIdx)
+        match syscall_net.trySocketReadOrPark(core, pm, idx, sIdx, userVa, count, canPark && !isNonBlock) {
+            Some(res) {
+                if res == ~u64(10) || !core.net.hasRxOrEof(sIdx) {
+                    syscall_net.clearEpollEdgeBySock(core, pm, sIdx, 1)
+                }
+                return res
+            }
+            None      { arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core)) }
+        }
+    }
+
+    if fe.kind == tcb.FD_PS2_RAW {
+        let got = desktop_mod.ps2ReadToUser(core, pm, idx, userVa, count)
+        if got != 0 { return got }
+        return ~u64(10) // -EAGAIN
+    }
+
+    if fe.kind == tcb.FD_SERIAL {
+        if !core.hasSerial && core.coreId != 0 { return 0 }
+        if arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].ttyLineCount > 0 {
+            return fdops.consumeSerialLine(core, pm, cr3, userVa, count)
+        }
+        if isNonBlock { return ~u64(10) }
+        if !canPark { return 0 }
+        core.parkReplay(idx, tcb.WAIT_CAT_TTY, tcb.REPLAY_SERIAL_READ, u32(0))
+        arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
+    }
+
+    if fe.kind == tcb.FD_EVENTFD {
+        if count < 8 { return ~u64(21) }
+        let eIdx = int(fe.targetIdx) & tcb.EVENTFD_MASK
+        if !core.eventfds[eIdx].used { return ~u64(8) }
+        if core.eventfds[eIdx].counter == 0 {
+            syscall_net.clearEpollEdgeByEventFd(core, pm, eIdx, 1)
+            if isNonBlock { return ~u64(10) }
+            if !canPark { return 0 }
+            core.parkReplay(idx, tcb.WAIT_CAT_EFD, tcb.REPLAY_EVENTFD, u32(eIdx))
+            arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
+        }
+        let isSem      = (core.eventfds[eIdx].flags & 1) != 0
+        let oldCounter = core.eventfds[eIdx].counter
+        let val: u64   = if isSem { 1 } else { oldCounter }
+        core.eventfds[eIdx].counter = if isSem { oldCounter - 1 } else { 0 }
+        var outBuf: [8]byte = [0; 8]
+        ring.putU64LE(mut &outBuf, 0, val)
+        if !uaccess.copyToUser(mut &core.pool, pm, cr3, userVa, &outBuf) {
+            core.eventfds[eIdx].counter = oldCounter
+            return ~u64(13)
+        }
+        if core.eventfds[eIdx].counter == 0 {
+            syscall_net.clearEpollEdgeByEventFd(core, pm, eIdx, 1)
+        }
+        fdops.notifyEventFdEpoll(core, pm, eIdx)
+        if core.proxyWaiterCount > 0 { proc.serviceProxyWaiters(core, txPeer, pm, core.ticks) }
+        return 8
+    }
+
+    if fe.kind == tcb.FD_TIMERFD {
+        if !canPark { return 0 }
+        match timerfd.readFd(core, pm, idx, fe, userVa, count) {
+            Some(r) { return r }
+            None    { arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core)) }
+        }
+    }
+
+    if fe.kind == tcb.FD_PIDFD {
+        return ~u64(21) // -EINVAL
+    }
+
+    if fe.kind == tcb.FD_MEMFD {
+        let got = memfd.readFd(core, pm, idx, int(fe.targetIdx), u64(fe.offset), userVa, count)
+        if got < 0xffff_ffff_ffff_f000 { fdops.setFdOffset(core, pm, idx, int(fd), u32(u64(fe.offset) + got)) }
+        return got
+    }
+
+    if fe.kind == tcb.FD_SIGNALFD {
+        if count < 128 { return ~u64(21) }
+        let hit = core.tcbPtr(idx)[0].sigPending & u64(fe.offset)
+        if hit == 0 {
+            return ~u64(10) // -EAGAIN
+        }
+        var sig: int = 0
+        for s in 1..32 {
+            if (hit & (u64(1) << (s - 1))) != 0 {
+                sig = s
+                break
+            }
+        }
+        if sig == 0 { return ~u64(10) }
+        var rawSi: [128]byte = [0; 128]
+        let hasSi = signals.popPendingSigInfo(core, pm, idx, sig, mut &rawSi)
+        var siBuf: [128]byte = [0; 128]
+        ring.putU32LE(mut &siBuf, 0, u32(sig))
+        if hasSi {
+            ring.putU32LE(mut &siBuf, 8, ring.getU32LE(&rawSi, 8))
+            ring.putU32LE(mut &siBuf, 12, ring.getU32LE(&rawSi, 16))
+            ring.putU32LE(mut &siBuf, 16, ring.getU32LE(&rawSi, 20))
+        }
+        if !uaccess.copyToUser(mut &core.pool, pm, cr3, userVa, &siBuf) {
+            return ~u64(13)
+        }
+        core.tcbPtr(idx)[0].sigPending &= ~(u64(1) << (sig - 1))
+        if sig >= 32 && signals.hasMorePendingSigInfo(core, pm, idx, sig) {
+            core.tcbPtr(idx)[0].sigPending |= (u64(1) << (sig - 1))
+        }
+        return 128
+    }
+
+    if fe.kind == tcb.FD_INOTIFY {
+        return fdops.inotifyReadToUser(core, pm, idx, fd, userVa, count, isNonBlock, canPark)
+    }
+
+    if fe.kind == tcb.FD_SYNTH {
+        return fdops.synthRead(core, pm, idx, cr3, int(fd), fe, userVa, count, false)
+    }
+    if fe.kind == tcb.FD_DEV_LEXLINK { return fdops.readLexLink(core, pm, idx, int(fd), userVa, count) }
+
+    if fe.kind == tcb.FD_NVME_DEV {
+        if (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 1 { return ~u64(8) }
+        if arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.ready && arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.localQid == 0 {
+            let _ = startNvmeProxyOrDirect(core, txPeer, rxPeer, pm, idx, cr3, false, u64(fe.offset), userVa, count, int(fd))
+        }
+        let got = fdops.nvmeRwFromUser(core, pm, cr3, false, u64(fe.offset), userVa, count)
+        if got < 0xffff_ffff_ffff_f000 { fdops.setFdOffset(core, pm, idx, int(fd), u32(u64(fe.offset) + got)) }
+        return got
+    }
+
+    if fe.kind == tcb.FD_BLKDEV {
+        if (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 1 { return ~u64(8) }
+        let got = fdops.blkdevRwFromUser(core, pm, cr3, false, u64(fe.offset), userVa, count)
+        if got < 0xffff_ffff_ffff_f000 { fdops.setFdOffset(core, pm, idx, int(fd), u32(u64(fe.offset) + got)) }
+        return got
+    }
+
+    if fe.kind == tcb.FD_BLKDEV_B {
+        if (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 1 { return ~u64(8) }
+        let got = fdops.blkdevBRwFromUser(core, pm, cr3, false, u64(fe.offset), userVa, count)
+        if got < 0xffff_ffff_ffff_f000 { fdops.setFdOffset(core, pm, idx, int(fd), u32(u64(fe.offset) + got)) }
+        return got
+    }
+
+    if fe.kind == tcb.FD_VFS_FILE {
+        let curOff = fdops.getFdOffset64(core, pm, idx, int(fd))
+        if curOff >= u64(core.vfs.nodes()[int(fe.targetIdx)].size) { return 0 }
+        var newOff: u32 = u32(curOff)
+        let res = fdops.vfsReadToUser(core, pm, cr3, int(fe.targetIdx), u32(curOff), userVa, count, mut &newOff)
+        if res < 0xffff_ffff_ffff_f000 { fdops.setFdOffset64(core, pm, idx, int(fd), curOff + res) }
+        return res
+    }
+
+    if fe.kind == tcb.FD_MEMFD {
+        let curOff = fdops.getFdOffset64(core, pm, idx, int(fd))
+        let got = memfd.readFd(core, pm, idx, int(fe.targetIdx), curOff, userVa, count)
+        if got < 0xffff_ffff_ffff_f000 { fdops.setFdOffset64(core, pm, idx, int(fd), curOff + got) }
+        return got
+    }
+
+    if fe.kind == tcb.FD_LEXFS_FILE {
+        if !canPark { return 0 }
+        let curOff = fdops.getFdOffset64(core, pm, idx, int(fd))
+        submitLexFsRead(core, txPeer, rxPeer, pm, idx, fd, fe, curOff, userVa, count, true)
+    }
+
+    if fe.kind == tcb.FD_PTY_MASTER || fe.kind == tcb.FD_PTY_SLAVE {
+        let isM = (fe.kind == tcb.FD_PTY_MASTER)
+        let pIdx = int(fe.targetIdx)
+        let res = pty.tryReadUser(core, pm, cr3, pIdx, isM, userVa, count)
+        if res > 0 { pty.wakeWaiters(core, pm, pIdx) }
+        if res != -11 { return if res >= 0 { u64(res) } else { 0 -% u64(-res) } }
+        if isNonBlock { return ~u64(10) }
+        if !canPark { return 0 }
+        core.parkReplay(idx, tcb.WAIT_CAT_PTY, tcb.REPLAY_PTY_READ, u32(pIdx) | (if isM { u32(0x10000) } else { u32(0) }))
+        arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
+    }
+
+    if fe.kind == tcb.FD_PIPE_READ {
+        let pIdx = int(fe.targetIdx) & pipe.PIPE_MASK
+        if !core.pipes[pIdx].allocated { return ~u64(8) }
+        if core.pipes[pIdx].isLocal { core.recordPipeReader(pIdx, idx) }
+        if fdops.isPipePacketMode(core, pIdx) {
+            let pktLen = fdops.pipePktPeekLen(core, pm, pIdx)
+            if pktLen == 0 {
+                if core.pipes[pIdx].writeEndClosed || (core.pipes[pIdx].isLocal && core.pipes[pIdx].writers == 0) { return 0 }
+                if isNonBlock { return ~u64(10) }
+                if !canPark { return 0 }
+                if core.hasDeliverableSignal(idx) { return ~u64(3) }
+                if core.pipes[pIdx].isLocal { core.donateToPipePeer(pIdx, idx, true) }
+                core.pipes[pIdx].waitReaderCount += 1
+                core.parkReplay(idx, tcb.WAIT_CAT_PIPE, tcb.REPLAY_PIPE_READ, u32(pIdx))
+                arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
+            }
+            let want = if count < u64(pktLen) { u32(count) } else { pktLen }
+            if want > 0 {
+                let _ = vm.resolveDemandPage(mut &core.pool, pm, cr3, userVa & pmm.PAGE_MASK, true, false)
+                if vm.resolveCowPage(mut &core.pool, pm, cr3, userVa & pmm.PAGE_MASK) {
+                    vm.invalidateCurrentPage(pm, cr3, userVa & pmm.PAGE_MASK)
+                }
+                match vm.lookupUserWritablePage(pm, cr3, userVa & pmm.PAGE_MASK) {
+                    Some(_) {}
+                    None    { return ~u64(13) }
+                }
+            }
+            let pLen = fdops.pipePktPopLen(core, pm, pIdx)
+            var copied: u32 = 0
+            while copied < want {
+                let va = userVa +% u64(copied)
+                let pageOff = va & 0xfff
+                let maxPage = u64(4096) - pageOff
+                let rem = want - copied
+                let clampLen = if u64(rem) < maxPage { rem } else { u32(maxPage) }
+                let _ = vm.resolveDemandPage(mut &core.pool, pm, cr3, va & pmm.PAGE_MASK, true, false)
+                if vm.resolveCowPage(mut &core.pool, pm, cr3, va & pmm.PAGE_MASK) {
+                    vm.invalidateCurrentPage(pm, cr3, va & pmm.PAGE_MASK)
+                }
+                var physPage: u64 = 0
+                match vm.lookupUserWritablePage(pm, cr3, va & pmm.PAGE_MASK) {
+                    Some(p) { physPage = p }
+                    None    { break }
+                }
+                let got = core.pipes[pIdx].readBufferedToPhys(pm, physPage + pageOff, clampLen)
+                if got == 0 { break }
+                copied += got
+            }
+            var remSkip = pLen - copied
+            let bouncePhys = core.pathScratchPhys + u64(tcb.SCRATCH_IO_BOUNCE) * 4096
+            while remSkip > 0 {
+                let step = if remSkip > 4096 { u32(4096) } else { remSkip }
+                let s = core.pipes[pIdx].readBufferedToPhys(pm, bouncePhys, step)
+                if s == 0 { break }
+                remSkip -= s
+            }
+            if core.pipes[pIdx].isLocal { core.clearPipePeerLease(pIdx, true) }
+            fdops.retryBlockedPipeWriters(core, pm, pIdx)
+            core.wakeReplayWaiters(tcb.WAIT_CAT_PIPE, tcb.REPLAY_PIPE_WRITE, u32(pIdx), 64)
+            fdops.notifyPipeEpollRead(core, pm, pIdx)
+            if core.proxyWaiterCount > 0 { proc.serviceProxyWaiters(core, txPeer, pm, core.ticks) }
+            return u64(copied)
+        }
+        var totalRead: u64 = 0
+        while totalRead < count {
+            if core.pipes[pIdx].bufferedBytes() == 0 {
+                if core.pipes[pIdx].writeEndClosed || (core.pipes[pIdx].isLocal && core.pipes[pIdx].writers == 0) { break }
+                if totalRead > 0 { break }
+                if isNonBlock { return ~u64(10) }
+                if !canPark { return 0 }
+            }
+            let va       = userVa +% totalRead
+            let pageOff  = va & 0xfff
+            let maxPage  = u64(4096) - pageOff
+            let rem      = count - totalRead
+            let clampLen = u32(if rem < maxPage { rem } else { maxPage })
+            let _ = vm.resolveDemandPage(mut &core.pool, pm, cr3, va & pmm.PAGE_MASK, true, false)
+            if vm.resolveCowPage(mut &core.pool, pm, cr3, va & pmm.PAGE_MASK) {
+                vm.invalidateCurrentPage(pm, cr3, va & pmm.PAGE_MASK)
+            }
+            var physPage: u64 = 0
+            match vm.lookupUserWritablePage(pm, cr3, va & pmm.PAGE_MASK) {
+                Some(p) { physPage = p }
+                None {
+                    if totalRead > 0 { break }
+                    return ~u64(13)
+                }
+            }
+            let allowPark = canPark && totalRead == 0
+            if allowPark && core.pipes[pIdx].bufferedBytes() == 0 && !core.pipes[pIdx].writeEndClosed && core.hasDeliverableSignal(idx) {
+                return ~u64(3)
+            }
+            match core.pipes[pIdx].posixReadEx(pm, txPeer, u16(idx), physPage + pageOff, clampLen, allowPark) {
+                pipe.PipeReadResult.ImmediateBytes(n) {
+                    if n == 0 { break }
+                    totalRead += u64(n)
+                    if core.pipes[pIdx].isLocal { core.clearPipePeerLease(pIdx, true) }
+                    fdops.retryBlockedPipeWriters(core, pm, pIdx)
+                    if core.pipes[pIdx].bufferedBytes() == 0 { break }
+                }
+                pipe.PipeReadResult.ParkCaller {
+                    if !allowPark { break }
+                    if core.pipes[pIdx].isLocal { core.donateToPipePeer(pIdx, idx, true) }
+                    core.pipes[pIdx].waitReaderCount += 1
+                    core.parkReplay(idx, tcb.WAIT_CAT_PIPE, tcb.REPLAY_PIPE_READ, u32(pIdx))
+                    arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
+                }
+            }
+        }
+        if totalRead > 0 {
+            fdops.notifyPipeEpollRead(core, pm, pIdx)
+            if core.proxyWaiterCount > 0 { proc.serviceProxyWaiters(core, txPeer, pm, core.ticks) }
+        }
+        return totalRead
+    }
+
+    return ~u64(21) // -EINVAL
+}
+
+pub fn writeToFd(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    rxPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper,
+    idx: int,
+    fd: u64,
+    userVa: u64,
+    count: u64,
+    canPark: bool
+): u64 {
+    if fd >= u64(tcb.MAX_FDS) { return ~u64(8) }
+    let fe = core.getFd(pm, idx, int(fd))
+    if fe.kind == tcb.FD_NONE { return ~u64(8) }
+    if count > 0 && userVa >= vm.USER_CANONICAL_LIMIT { return ~u64(13) } // -EFAULT
+    if fe.kind == tcb.FD_PIPE_READ || fe.kind == tcb.FD_VFS_DIR || fe.kind == tcb.FD_LEXFS_DIR { return ~u64(8) }
+    if fe.kind == tcb.FD_SYNTH {
+        return fdops.synthWrite(core, pm, core.tcbPtr(idx)[0].regs.cr3, fe, userVa, count)
+    }
+    let isRemoteLexFs = fe.kind == tcb.FD_LEXFS_FILE && canProxyLexFs(core, idx)
+    if !isRemoteLexFs && (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 0 && fe.kind != tcb.FD_SERIAL { return ~u64(8) }
+    if count == 0 { return 0 }
+
+    let cr3        = core.tcbPtr(idx)[0].regs.cr3
+    let isNonBlock = (fe.flags & tcb.FD_FLAG_NONBLOCK) != 0
+
+    if fe.kind == tcb.FD_SOCKET {
+        let sIdx = int(fe.targetIdx)
+        match syscall_net.trySocketWriteOrPark(core, pm, idx, sIdx, userVa, count, canPark && !isNonBlock) {
+            Some(res) {
+                if res == ~u64(31) { syscall_net.pipeSignal(core, pm, idx) }
+                if res == ~u64(10) || syscall_net.isSocketTxFull(core, sIdx) {
+                    syscall_net.clearEpollEdgeBySock(core, pm, sIdx, 4)
+                }
+                if core.proxyWaiterCount > 0 && res < 0xffff_ffff_ffff_f000 && res > 0 {
+                    proc.serviceProxyWaiters(core, txPeer, pm, core.ticks)
+                }
+                return res
+            }
+            None      { arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core)) }
+        }
+    }
+
+    if fe.kind == tcb.FD_SERIAL {
+        return writeUserBufToConsole(core, txPeer, pm, cr3, userVa, count)
+    }
+
+    if fe.kind == tcb.FD_EVENTFD {
+        if count < 8 { return ~u64(21) }
+        let eIdx = int(fe.targetIdx) & tcb.EVENTFD_MASK
+        if !core.eventfds[eIdx].used { return ~u64(8) }
+        var inBuf: [8]byte = [0; 8]
+        if !uaccess.copyFromUser(pm, cr3, userVa, mut &inBuf) { return ~u64(13) }
+        let addVal = ring.getU64LE(&inBuf, 0)
+        if addVal == 0xffff_ffff_ffff_ffff { return ~u64(21) }
+        let cur = core.eventfds[eIdx].counter
+        if addVal > (0xffff_ffff_ffff_fffe - cur) { return ~u64(10) }
+        core.eventfds[eIdx].counter = cur + addVal
+        syscall_net.serviceEventFdWaiters(core, pm, eIdx)
+        if addVal > 0 || core.eventfds[eIdx].counter == 0 {
+            syscall_net.clearEpollEdgeByEventFd(core, pm, eIdx, 1)
+        }
+        fdops.notifyEventFdEpoll(core, pm, eIdx)
+        if core.proxyWaiterCount > 0 { proc.serviceProxyWaiters(core, txPeer, pm, core.ticks) }
+        return 8
+    }
+
+    if fe.kind == tcb.FD_DEV_LEXLINK {
+        return fdops.writeLexLink(core, pm, idx, userVa, count)
+    }
+
+    if fe.kind == tcb.FD_NVME_DEV {
+        if arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.ready && arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.localQid == 0 {
+            let _ = startNvmeProxyOrDirect(core, txPeer, rxPeer, pm, idx, cr3, true, u64(fe.offset), userVa, count, int(fd))
+        }
+        let wrote = fdops.nvmeRwFromUser(core, pm, cr3, true, u64(fe.offset), userVa, count)
+        if wrote < 0xffff_ffff_ffff_f000 { fdops.setFdOffset(core, pm, idx, int(fd), u32(u64(fe.offset) + wrote)) }
+        return wrote
+    }
+
+    if fe.kind == tcb.FD_BLKDEV {
+        let wrote = fdops.blkdevRwFromUser(core, pm, cr3, true, u64(fe.offset), userVa, count)
+        if wrote < 0xffff_ffff_ffff_f000 { fdops.setFdOffset(core, pm, idx, int(fd), u32(u64(fe.offset) + wrote)) }
+        return wrote
+    }
+
+    if fe.kind == tcb.FD_BLKDEV_B {
+        let wrote = fdops.blkdevBRwFromUser(core, pm, cr3, true, u64(fe.offset), userVa, count)
+        if wrote < 0xffff_ffff_ffff_f000 { fdops.setFdOffset(core, pm, idx, int(fd), u32(u64(fe.offset) + wrote)) }
+        return wrote
+    }
+
+    if fe.kind == tcb.FD_VFS_FILE {
+        let nodeIdx = int(fe.targetIdx)
+        let startOff = if (fe.flags & tcb.FD_FLAG_APPEND) != 0 { u64(core.vfs.nodes()[nodeIdx].size) } else { fdops.getFdOffset64(core, pm, idx, int(fd)) }
+        if startOff > u64(vfs.TMPFS_MAX_BYTES) { return ~u64(27) }
+        var newOff: u32 = u32(startOff)
+        let res = fdops.vfsWriteFromUser(core, pm, cr3, nodeIdx, u32(startOff), userVa, count, mut &newOff)
+        if res < 0xffff_ffff_ffff_f000 {
+            fdops.setFdOffset64(core, pm, idx, int(fd), startOff + res)
+            if res > 0 { fdops.inotifyNotifyVfsNode(core, pm, nodeIdx, u32(2), false, u32(0)) }
+        }
+        return res
+    }
+
+    if fe.kind == tcb.FD_MEMFD {
+        let startOff = if (fe.flags & tcb.FD_FLAG_APPEND) != 0 { memfd.sizeOf(core, pm, int(fe.targetIdx)) } else { fdops.getFdOffset64(core, pm, idx, int(fd)) }
+        let wrote = memfd.writeFd(core, pm, idx, int(fe.targetIdx), startOff, userVa, count)
+        if wrote < 0xffff_ffff_ffff_f000 { fdops.setFdOffset64(core, pm, idx, int(fd), startOff + wrote) }
+        return wrote
+    }
+
+    if fe.kind == tcb.FD_LEXFS_FILE {
+        if !canPark { return 0 }
+        let startOff = fdops.getFdOffset64(core, pm, idx, int(fd))
+        submitLexFsWrite(core, txPeer, rxPeer, pm, idx, fd, fe, startOff, userVa, count, true)
+    }
+
+    if fe.kind == tcb.FD_PTY_MASTER || fe.kind == tcb.FD_PTY_SLAVE {
+        let isM = (fe.kind == tcb.FD_PTY_MASTER)
+        let pIdx = int(fe.targetIdx)
+        var written: u32 = 0
+        let res = pty.tryWriteUser(core, pm, idx, pIdx, isM, userVa, count, mut &written)
+        if written > 0 || res >= 0 { pty.wakeWaiters(core, pm, pIdx) }
+        if res != -11 { return if res >= 0 { u64(res) } else { 0 -% u64(-res) } }
+        if isNonBlock { return if written > 0 { u64(written) } else { ~u64(10) } }
+        if !canPark { return u64(written) }
+        let clamped = if count > 0xffff_ffff { u32(0xffff_ffff) } else { u32(count) }
+        core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
+        core.setCont(idx, tcb.SyscallCont.WaitPtyWrite{ ptyIdx: u16(pIdx), isMaster: if isM { 1 } else { 0 }, bufVa: userVa, totalLen: clamped, written: written })
+        arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
+    }
+
+    if fe.kind == tcb.FD_PIPE_WRITE {
+        let pIdx = int(fe.targetIdx) & pipe.PIPE_MASK
+        if !core.pipes[pIdx].allocated || core.pipes[pIdx].readEndClosed || core.pipes[pIdx].readers == 0 {
+            signals.queueSignal(core, idx, 13) // SIGPIPE
+            return ~u64(31) // -EPIPE (-32)
+        }
+        if fdops.isPipePacketMode(core, pIdx) {
+            if core.pipes[pIdx].isLocal { core.recordPipeWriter(pIdx, idx) }
+            var totalWritten: u64 = 0
+            while totalWritten < count {
+                let remAll = count - totalWritten
+                let pktWant: u32 = if remAll > u64(pipe.PIPE_BUF_SIZE) { u32(pipe.PIPE_BUF_SIZE) } else { u32(remAll) }
+                if core.pipes[pIdx].freeSpace() < pktWant {
+                    if totalWritten > 0 { break }
+                    if isNonBlock { return ~u64(10) }
+                    if !canPark { return 0 }
+                    if core.hasDeliverableSignal(idx) { return ~u64(3) }
+                    if core.pipes[pIdx].isLocal { core.donateToPipePeer(pIdx, idx, false) }
+                    core.parkReplay(idx, tcb.WAIT_CAT_PIPE, tcb.REPLAY_PIPE_WRITE, u32(pIdx))
+                    arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
+                }
+                var pktCopied: u32 = 0
+                var faulted = false
+                while pktCopied < pktWant {
+                    let va = userVa +% totalWritten +% u64(pktCopied)
+                    let pageOff = va & 0xfff
+                    let maxPage = u64(4096) - pageOff
+                    let rem = pktWant - pktCopied
+                    let clampLen = if u64(rem) < maxPage { rem } else { u32(maxPage) }
+                    var physPage: u64 = 0
+                    match vm.lookupUserPage(pm, cr3, va & pmm.PAGE_MASK) {
+                        Some(p) { physPage = p }
+                        None {
+                            let _ = vm.resolveDemandPage(mut &core.pool, pm, cr3, va & pmm.PAGE_MASK, false, false)
+                            match vm.lookupUserPage(pm, cr3, va & pmm.PAGE_MASK) {
+                                Some(p2) { physPage = p2 }
+                                None { faulted = true; break }
+                            }
+                        }
+                    }
+                    core.pipes[pIdx].writeRingBytes(pm, physPage + pageOff, clampLen)
+                    pktCopied += clampLen
+                }
+                if pktCopied > 0 {
+                    let _ok = fdops.pipePktPushLen(core, pm, pIdx, pktCopied)
+                    totalWritten += u64(pktCopied)
+                }
+                if faulted {
+                    if totalWritten == 0 { return ~u64(13) }
+                    break
+                }
+            }
+            if totalWritten > 0 {
+                let _ = fdops.retryBlockedPipeReaders(core, pm, pIdx)
+                fdops.notifyPipeEpollWrite(core, pm, pIdx)
+                if core.proxyWaiterCount > 0 { proc.serviceProxyWaiters(core, txPeer, pm, core.ticks) }
+            }
+            return totalWritten
+        }
+        if core.pipes[pIdx].isLocal { core.recordPipeWriter(pIdx, idx) }
+        var totalWritten: u64 = 0
+        while totalWritten < count {
+            let va       = userVa +% totalWritten
+            let pageOff  = va & 0xfff
+            let maxPage  = u64(4096) - pageOff
+            let rem      = count - totalWritten
+            let clampLen = u32(if rem < maxPage { rem } else { maxPage })
+            var physPage: u64 = 0
+            match vm.lookupUserPage(pm, cr3, va & pmm.PAGE_MASK) {
+                Some(p) { physPage = p }
+                None {
+                    let _ = vm.resolveDemandPage(mut &core.pool, pm, cr3, va & pmm.PAGE_MASK, false, false)
+                    match vm.lookupUserPage(pm, cr3, va & pmm.PAGE_MASK) {
+                        Some(p2) { physPage = p2 }
+                        None {
+                            if totalWritten > 0 { break }
+                            return ~u64(13)
+                        }
+                    }
+                }
+            }
+            let freeBefore = core.pipes[pIdx].freeSpace()
+            var wb: u32 = 0
+            match core.pipes[pIdx].localWrite(pm, physPage + pageOff, clampLen, mut &wb) {
+                Some(rTcb) {
+                    core.wakeTask(int(rTcb), u64(wb))
+                    core.eevdfClearLeaseDonation(u16(idx))
+                }
+                None {}
+            }
+            if core.pipes[pIdx].bufferedBytes() > 0 {
+                if fdops.retryBlockedPipeReaders(core, pm, pIdx) {
+                    fdops.retryBlockedPipeWriters(core, pm, pIdx)
+                }
+            }
+            var consumed: u32 = 0
+            if wb > 0 {
+                let remAfter = clampLen - wb
+                let buffered = if remAfter < pipe.PIPE_BUF_SIZE { remAfter } else { u32(pipe.PIPE_BUF_SIZE) }
+                consumed = wb + buffered
+            } else {
+                consumed = if clampLen < freeBefore { clampLen } else { freeBefore }
+            }
+            totalWritten += u64(consumed)
+            if consumed < clampLen {
+                if totalWritten == 0 && isNonBlock { return ~u64(10) }
+                if canPark && !isNonBlock && totalWritten < count {
+                    let clampedTotal = if count > 0xffff_ffff { u32(0xffff_ffff) } else { u32(count) }
+                    if core.pipes[pIdx].isLocal { core.donateToPipePeer(pIdx, idx, false) }
+                    core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
+                    core.setCont(idx, tcb.SyscallCont.WaitPipeWrite{
+                        pipeIdx: u16(pIdx), bufVa: userVa, totalLen: clampedTotal, written: u32(totalWritten)
+                    })
+                    arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
+                }
+                break
+            }
+        }
+        if totalWritten > 0 {
+            fdops.notifyPipeEpollWrite(core, pm, pIdx)
+            if core.proxyWaiterCount > 0 { proc.serviceProxyWaiters(core, txPeer, pm, core.ticks) }
+        }
+        return totalWritten
+    }
+
+    return ~u64(21) // -EINVAL
+}
+
+pub fn handleTestSoftTrap(core: mut &tcb.CoreLocal, a1: u64, a2: u64): u64 {
+    if a1 == 1 {
+        var arr: [4]byte = [0; 4]
+        let idxBad = int(a2 & 0xff)
+        let v = arr[idxBad]
+        return u64(v)
+    } else if a1 == 2 {
+        panic("test frr")
+    } else if a1 == 3 {
+        core.inCommitSection = 1
+        panic("test tainted commit")
+    }
+    return ~u64(21)
+}
+
+// A core other than 0 stops for a kernel swap. It runs no thread, but still answers TLB
+// shootdowns and reads its inbound rings, so no core that has yet to stop waits for it.
+// Returns if the swap is given up; else goes to the new kernel.
+fn holdForSwap(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, rxPeer: mut &ring.SpscRing, pm: arch.PhysMapper) {
+    let me = int(core.coreId)
+    let b = mut &arch.virtSliceMut[hotswap.SwapBlock](hotswap.SWAP_DATA_VA, 1)[0]
+    while true {
+        let seq = core.swapHold
+        if seq == 0 { return }
+        if b.seq != seq || arch.loadAcquireU32(&b.abort) == seq {
+            core.swapHold = 0
+            return
+        }
+        hotswap.parkOnKernelTables(core)
+        hotswap.setHeld(me, hotswap.flagTag(seq))
+        if arch.loadAcquireU32(&b.go) == seq {
+            hotswap.setLeaving(me, hotswap.flagTag(seq))
+            hotswap.leaveForNewKernel(core)
+        }
+        proc.drainUrgentTlb(core)
+        proc.drainInboundSpsc(core, txPeer, rxPeer, pm)
+        arch.spinHint()
+    }
+}
+
+const SWAP_HOLD_MS: u64 = 2000
+
+// Core 0, with a staged image: stops the others and takes them into the new kernel. Returns
+// the system call's error only when a core did not stop in time and the swap is given up.
+pub fn coordinateSwap(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    rxPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper,
+    idx: int,
+    plan: &hotswap.HotswapPlan
+): u64 {
+    let cpus = int(core.cpuCount)
+    if cpus > 1 {
+        let b = mut &arch.virtSliceMut[hotswap.SwapBlock](hotswap.SWAP_DATA_VA, 1)[0]
+        let tag = hotswap.flagTag(plan.seq)
+        hotswap.askCoresToHold(core, txPeer, plan.seq)
+        let start = arch.rdtsc()
+        var lastKick = start
+        while hotswap.notHeld(cpus, tag) != 0 {
+            proc.drainUrgentTlb(core)
+            proc.drainInboundSpsc(core, txPeer, rxPeer, pm)
+            arch.spinHint()
+            let now = arch.rdtsc()
+            if now -% start > SWAP_HOLD_MS * core.tscPerMs {
+                core.serial.writeStr("[core 0] hot-swap: core ")
+                core.serial.writeU64(u64(hotswap.notHeld(cpus, tag)))
+                core.serial.writeStr(" did not stop\n")
+                hotswap.abortSwap(core, pm, plan)
+                return hotswap.refuse(core, elf.REFUSED_CORES)
+            }
+            // A core that read the message in a system call may be running its program.
+            if now -% lastKick > core.tscPerMs {
+                lastKick = now
+                kickUnheldCores(core, cpus, tag)
+            }
+        }
+        arch.storeReleaseU32(mut &b.go, plan.seq)
+        while hotswap.notLeaving(cpus, tag) != 0 {
+            proc.drainUrgentTlb(core)
+            proc.drainInboundSpsc(core, txPeer, rxPeer, pm)
+            arch.spinHint()
+        }
+    }
+    hotswap.commitKexecCore(core, idx)
+}
+
+fn kickUnheldCores(core: mut &tcb.CoreLocal, cpus: int, tag: byte) {
+    if !core.hasPeers() { return }
+    for c in 1..cpus {
+        if !hotswap.isHeld(c, tag) {
+            arch.sendX2ApicIpi(core.peersRo()[0].apicIds[c], arch.IPI_WAKE_VECTOR)
+        }
+    }
+}
+
+pub fn scheduleNextFromRecovery(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    rxPeer: mut &ring.SpscRing
+): never {
+    core.inCommitSection = 0
+    if core.lexVmPendingExit != 0 {
+        let pm = arch.PhysMapper.newWithInvpcid(core.hhdmBase, core.hasInvpcid != 0)
+        virt_mod.completeVmExit(core, pm)
+    }
+    scheduleNext(core, txPeer, rxPeer)
+}
+
+fn onKernelSoftTrap(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    rxPeer: mut &ring.SpscRing
+): never {
+    let wasInRecovery = core.inRecovery != 0
+    core.inRecovery = 1
+    let hasActive = core.activeSlot() >= 0
+    let pm  = arch.PhysMapper.newWithInvpcid(core.hhdmBase, core.hasInvpcid != 0)
+    let idx = if hasActive { core.activeSlot() } else { 0 }
+
+    let msgPtr   = core.softTrapMsgPtr
+    let msgLen   = core.softTrapMsgLen
+    let wherePtr = core.softTrapWherePtr
+
+    var msgBuf: [80]byte = [0; 80]
+    var mlen = 0
+    if msgPtr != 0 && msgLen > 0 {
+        mlen = if msgLen > 79 { 79 } else { int(msgLen) }
+        let mslice = arch.virtBytes(msgPtr, mlen)
+        for i in 0..mlen { msgBuf[i] = mslice[i] }
+    }
+
+    var whereBuf: [64]byte = [0; 64]
+    var wlen = 0
+    if wherePtr != 0 {
+        for i in 0..63 {
+            let b = arch.mmioRead8(wherePtr + u64(i))
+            if b == 0 { break }
+            whereBuf[i] = b
+            wlen += 1
+        }
+    }
+
+    let msgSlice   = &msgBuf[0..mlen]
+    let whereSlice = &whereBuf[0..wlen]
+    let trapCode: byte = if uaccess.bytesContains(msgSlice, "bounds") || uaccess.bytesContains(msgSlice, "index") {
+        ffdc.TRAP_BOUNDS
+    } else if uaccess.bytesContains(msgSlice, "overflow") {
+        ffdc.TRAP_OVERFLOW
+    } else {
+        ffdc.TRAP_PANIC
+    }
+
+    let tick    = arch.loadAcquireU64(&core.ticks)
+    let pid     = if hasActive { core.tcbPtr(idx)[0].id } else { u16(0) }
+    let gen     = if hasActive { core.tcbPtr(idx)[0].generation } else { u16(0) }
+    let qos     = if hasActive { core.tcbPtr(idx)[0].enclave.qosClass } else { byte(0) }
+    let sysno   = core.lastSyscallNo
+    let userRip = if hasActive { core.tcbPtr(idx)[0].regs.rip } else { u64(0) }
+    let userRsp = if hasActive { core.tcbPtr(idx)[0].regs.rsp } else { u64(0) }
+
+    let seq = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].ffdc.capture(
+        tick, core.coreId, byte(idx), trapCode, qos, pid, gen, sysno,
+        userRip, userRsp, msgLen, msgPtr, whereSlice, msgSlice
+    )
+    cold.captureFfdcLbr(core, byte(idx), trapCode, pid, gen, userRip, userRsp)
+
+    if core.hasSerial {
+        core.serial.writeStr("[FFDC core ")
+        core.serial.writeU64(u64(core.coreId))
+        core.serial.writeStr(" seq ")
+        core.serial.writeU64(u64(seq))
+        core.serial.writeStr("] trap=")
+        core.serial.writeU64(u64(trapCode))
+        core.serial.writeStr(" pid=")
+        core.serial.writeU64(u64(pid))
+        core.serial.writeStr(" gen=")
+        core.serial.writeU64(u64(gen))
+        core.serial.writeStr(" sys=")
+        core.serial.writeU64(sysno)
+        core.serial.writeStr(" rip=")
+        core.serial.writeHex64(userRip)
+        core.serial.writeStr(" where=")
+        core.serial.writeBytes(whereSlice)
+        core.serial.writeStr(" msg=")
+        core.serial.writeBytes(msgSlice)
+        core.serial.writeByte('\n')
+    } else {
+        let _ = txPeer.tryPush(ring.KernelMsg.log(core.coreId, tick, "FFDC soft-trap recovered"))
+        let wn = if wlen > 48 { 48 } else { wlen }
+        var wp: [48]byte = [0; 48]
+        for i in 0..wn { wp[i] = whereBuf[i] }
+        proc.sendToCore(core, txPeer, 0, ring.msgWithPayload(ring.OP_LOG_LINE, core.coreId, byte(wn), wp))
+        let mn = if mlen > 48 { 48 } else { mlen }
+        var mp: [48]byte = [0; 48]
+        for i in 0..mn { mp[i] = msgBuf[i] }
+        proc.sendToCore(core, txPeer, 0, ring.msgWithPayload(ring.OP_LOG_LINE, core.coreId, byte(mn), mp))
+    }
+
+    if !hasActive || core.inCommitSection != 0 || wasInRecovery {
+        if core.hasSerial {
+            core.serial.writeStr("[FFDC TAINTED core ")
+            core.serial.writeU64(u64(core.coreId))
+            core.serial.writeStr(" seq ")
+            core.serial.writeU64(u64(seq))
+            core.serial.writeStr("] mid-commit trap; fencing core\n")
+        } else {
+            let _ = txPeer.tryPush(ring.KernelMsg.log(core.coreId, tick, "FFDC tainted mid-commit trap; fencing core"))
+        }
+        arch.haltForever()
+    }
+
+    if !core.tcbPtrRo(idx)[0].isThread && core.tcbPtrRo(idx)[0].remoteLiveCount > 0 {
+        proc.exitGroupOnly(core, txPeer, rxPeer, pm, idx, 0, 6)
+        core.inRecovery = 0
+        arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
+    }
+    proc.killAndCleanupFaultedTcb(core, txPeer, rxPeer, pm, idx)
+    core.inRecovery = 0
+
+    if core.coreId == 0 && core.activeTaskCount == 0 {
+        arch.outb(0x00f4, 0x11)
+    }
+
+    arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
+}
+
+fn tryDispatchFileRoFault(
+    core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, rxPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper, idx: int, err: u64, cr2: u64
+) {
+    let fCr3Local = core.tcbPtrRo(core.fdOwner(idx))[0].regs.cr3
+    if proc.tryResolveFileRoFaultFromDataCache(core, pm, fCr3Local, err, cr2) {
+        proc.resumeActiveSlot(core, idx)
+    }
+    let reqPhys = core.pathScratchPhys + u64(8) * pmm.PAGE_SIZE
+    let reqSl = pm.sliceMut[lexfs.LexFsReq](reqPhys, 1)
+    lexfs.clearReq(mut &reqSl[0])
+    if proc.buildFileRoFaultReq(core, pm, fCr3Local, err, cr2, mut &reqSl[0]) {
+        reqSl[0].arg0 = core.tcbPtrRo(idx)[0].regs.rax
+        if core.coreId != 0 {
+            match core.pool.allocZeroed(pm) {
+                Some(physArrPhys) { reqSl[0].arg2 = physArrPhys }
+                None { return }
+            }
+        }
+        submitLexFsReq(core, txPeer, rxPeer, pm, idx, mut &reqSl[0])
+    }
+}
+
+fn handleRing3Exception(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    rxPeer: mut &ring.SpscRing,
+    vec: u64,
+    err: u64,
+    cr2: u64
+): never {
+    let pm  = arch.PhysMapper.newWithInvpcid(core.hhdmBase, core.hasInvpcid != 0)
+    let idx = core.activeSlot()
+
+    if vec == 14 {
+        if (err & 8) == 0 && cr2 < uaccess.USER_STACK_TOP {
+            let fCr3 = core.tcbPtrRo(idx)[0].regs.cr3
+            if fCr3 != 0 {
+                match vm.lookupUserPte(pm, fCr3, cr2) {
+                    Some(e1) {
+                        if (e1 & vm.PTE_PRESENT) != 0 && (e1 & vm.PTE_USER) != 0 &&
+                           ((err & 2) == 0 || ((e1 & vm.PTE_WRITABLE) != 0 && (e1 & vm.PTE_COW) == 0)) &&
+                           ((err & 16) == 0 || (e1 & vm.PTE_NX) == 0) {
+                            mm.flushLocalVa(core, fCr3, cr2 & pmm.PAGE_MASK)
+                            proc.resumeActiveSlot(core, idx)
+                        }
+                    }
+                    None {}
+                }
+            }
+        }
+        let l0 = core.tcbPtrRo(idx)[0].fdTableL0Phys
+        let lCore = core.tcbPtrRo(idx)[0].leaderCore
+        if l0 != 0 && core.coreId != lCore {
+            core.tcbPtr(idx)[0].faultAddr   = cr2
+            core.tcbPtr(idx)[0].faultErr    = err
+            core.tcbPtr(idx)[0].faultTrapNo = u32(14)
+            let lSlot = u64(core.tcbPtrRo(idx)[0].fdLeaderIdx)
+            let seq = core.fdProxySeq
+            core.fdProxySeq = core.fdProxySeq +% 1
+            core.tcbPtr(idx)[0].proxyReqSeq   = seq
+            core.tcbPtr(idx)[0].proxyWaitCore = lCore
+            core.tcbPtr(idx)[0].proxyOp       = ring.FD_OP_MM_FAULT
+            core.parkTask(idx, tcb.SyscallCont.WaitFdProxy {
+                userBufVa: 0, userBufVa2: 0, reqOp: ring.FD_OP_MM_FAULT, outLen: 0, dirWriteToUser: false
+            })
+            proc.sendToCore(core, txPeer, lCore, ring.KernelMsg.fdProxyReq(core.coreId, ring.FdProxyReqCmd{
+                cr3: 0, arg1: cr2, arg2: err, arg3: lSlot,
+                seq: seq, fdOrResId: 0, lenOrFlags: 0, callerSlot: u16(idx), fdOp: ring.FD_OP_MM_FAULT
+            }))
+            arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
+        }
+        if mm.mmResolveFault(core, pm, idx, err, cr2) {
+            proc.resumeActiveSlot(core, idx)
+        }
+        var oomTry = 0
+        while oomTry < 2 && mm.isOomFault(core, pm, idx, err, cr2) {
+            if !proc.tryOomReclaim(core, txPeer, rxPeer, pm, idx) { break }
+            if mm.mmResolveFault(core, pm, idx, err, cr2) {
+                proc.resumeActiveSlot(core, idx)
+            }
+            oomTry += 1
+        }
+        tryDispatchFileRoFault(core, txPeer, rxPeer, pm, idx, err, cr2)
+    }
+
+    var trapSig: int = 0
+    var trapCode: i32 = 0
+    var trapAddr: u64 = 0
+    if vec == 14 {
+        trapSig  = 11
+        trapCode = mm.classifySegvCode(core, pm, idx, err, cr2)
+        trapAddr = cr2
+    } else if vec == 0 {
+        trapSig  = 8
+        trapCode = 1
+        trapAddr = core.tcbPtrRo(idx)[0].regs.rip
+    } else if vec == 16 || vec == 19 {
+        trapSig  = 8
+        trapCode = 7
+        trapAddr = core.tcbPtrRo(idx)[0].regs.rip
+    } else if vec == 6 {
+        trapSig  = 4
+        trapCode = 1
+        trapAddr = core.tcbPtrRo(idx)[0].regs.rip
+    } else if vec == 12 || vec == 13 {
+        trapSig  = 11
+        trapCode = 128
+        trapAddr = u64(0)
+    } else if vec == 1 {
+        trapSig  = 5
+        trapCode = 2
+        trapAddr = core.tcbPtrRo(idx)[0].regs.rip
+    } else if vec == 3 {
+        trapSig  = 5
+        trapCode = 128
+        trapAddr = core.tcbPtrRo(idx)[0].regs.rip
+    } else if vec == 17 {
+        trapSig  = 7
+        trapCode = 1
+        trapAddr = cr2
+    }
+
+    if trapSig >= 1 && trapSig <= 64 {
+        core.tcbPtr(idx)[0].faultSig    = byte(trapSig)
+        core.tcbPtr(idx)[0].faultCode   = trapCode
+        core.tcbPtr(idx)[0].faultTrapNo = u32(vec)
+        core.tcbPtr(idx)[0].faultErr    = err
+        core.tcbPtr(idx)[0].faultAddr   = trapAddr
+        let tSlot = trapSig - 1
+        let tH    = core.tcbPtrRo(idx)[0].sigHandlers[tSlot]
+        let tRest = core.tcbPtrRo(idx)[0].sigRestorers[tSlot]
+        let tMask = (core.tcbPtrRo(idx)[0].sigMask & (u64(1) << tSlot)) != 0
+        if tH > 1 && tRest != 0 && !tMask {
+            core.tcbPtr(idx)[0].sigPending |= (u64(1) << tSlot)
+            proc.resumeActiveSlot(core, idx)
+        }
+    }
+
+    core.userFaults += 1
+    cold.captureUserFaultFfdc(core, idx, vec, cr2)
+    let sig: u64 = if trapSig != 0 { u64(trapSig) } else { 11 }
+
+    if core.hasSerial {
+        core.serial.writeStr("[core ")
+        core.serial.writeU64(u64(core.coreId))
+        core.serial.writeStr("] user fault pid=")
+        core.serial.writeU64(u64(core.tcbPtr(idx)[0].id))
+        core.serial.writeStr(" sig=")
+        core.serial.writeU64(sig)
+        core.serial.writeStr(" vec=")
+        core.serial.writeU64(vec)
+        core.serial.writeStr(" err=")
+        core.serial.writeHex64(err)
+        core.serial.writeStr(" rip=")
+        core.serial.writeHex64(core.tcbPtr(idx)[0].regs.rip)
+        core.serial.writeStr(" cr2=")
+        core.serial.writeHex64(cr2)
+        core.serial.writeByte('\n')
+    } else {
+        var lb: [48]byte = [0; 48]
+        let msgStr: &str = "user fault killed task"
+        let mb = msgStr.bytes()
+        var mlen = len(mb)
+        if mlen > 47 { mlen = 47 }
+        for k in 0..mlen { lb[k] = mb[k] }
+        let _ = txPeer.tryPush(ring.msgWithPayload(ring.OP_LOG_LINE, core.coreId, byte(mlen), lb))
+    }
+
+    if core.tcbPtr(idx)[0].isThread {
+        if core.coreId == 0 && sig != 0 { core.lastExitStatus = u32(sig) }
+        proc.captureUserCrashIfFatal(core, pm, idx, sig)
+        proc.exitThreadOnly(core, txPeer, pm, idx)
+        scheduleNext(core, txPeer, rxPeer)
+    }
+    proc.exitGroupOnly(core, txPeer, rxPeer, pm, idx, 0, sig)
+    scheduleNext(core, txPeer, rxPeer)
+}
+
+// Entry from boot.S `isr_exception_common` (Ring 3 fault) & trap.S FRR vectors
+pub fn onUserFault(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    rxPeer: mut &ring.SpscRing,
+    vec: u64,
+    err: u64,
+    cr2: u64
+): never {
+    if vec == 0xff { scheduleNextFromRecovery(core, txPeer, rxPeer) }
+    if vec == 0xfe { onKernelSoftTrap(core, txPeer, rxPeer) }
+    if vec == 0xfd {    // this kernel was just swapped in
+        hotswap.onSwapEntered(core)
+        scheduleNextFromRecovery(core, txPeer, rxPeer)
+    }
+    if vec == 0x21 { onIpiPreempt(core, txPeer, rxPeer) }
+    if vfio.slotForVector(byte(vec)) >= 0 {
+        onVfioIrqUserVec(core, txPeer, rxPeer, byte(vec))
+    }
+    handleRing3Exception(core, txPeer, rxPeer, vec, err, cr2)
+}
+
+// Entry from trap.S `isr_apic_timer` (Ring 3 preemption)
+pub fn onTimerPreempt(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    rxPeer: mut &ring.SpscRing
+): never {
+    core.armedDeadlineTsc = 0
+    let _ = core.syncTicksFromTsc()
+    core.timerPreempts += 1
+    var paceOnly = false
+    if core.paceOn != 0 { paceOnly = paceTimer(core) }
+    // The end of a starved thread's turn, not of a time slice: no tick is charged.
+    if core.irqHeld != 0 {
+        // A timer that expired while the kernel ran is delivered only now, before the
+        // thread the hold is for has run.
+        let now = core.lastTsc
+        if core.activeSlot() >= 0 && now < core.irqHoldUntil {
+            armHoldTimer(core, now)
+            proc.drainUrgentTlb(core)
+            proc.resumeActiveSlotDirect(core, core.activeSlot())
+        }
+        if core.activeSlot() >= 0 {
+            let held = core.activeSlot()
+            core.eevdfPrepareIrqPreempt(u16(held))
+            core.enqueueReadySlot(u16(held))
+        }
+        scheduleNext(core, txPeer, rxPeer)
+    }
+    // Armed for pacing alone: no time slice ends here.
+    if paceOnly {
+        core.armedDeadlineTsc = core.paceSliceEnd
+        arch.setTscDeadline(core.paceSliceEnd)
+        let now = core.activeSlot()
+        if now >= 0 && !core.net.mesh.localWake {
+            proc.drainUrgentTlb(core)
+            proc.resumeActiveSlotDirect(core, now)
+        }
+        // The sealing process is of this core and has to run for what was sent.
+        if now >= 0 {
+            core.eevdfPrepareIrqPreempt(u16(now))
+            core.enqueueReadySlot(u16(now))
+        }
+        scheduleNext(core, txPeer, rxPeer)
+    }
+    if core.tscPerMs != 0 {
+        let nowTsc = if core.lastTsc > core.lastTransitionTsc { core.lastTsc } else { core.lastTransitionTsc }
+        core.busyTscTotal += (nowTsc -% core.lastTransitionTsc)
+        core.lastTransitionTsc = nowTsc
+        core.busyTicks = core.busyTscTotal / core.tscPerMs
+    } else {
+        core.busyTicks += 1
+    }
+    if core.activeSlot() >= 0 {
+        let aSlot = core.activeSlot()
+        let pmT = arch.PhysMapper.newWithInvpcid(core.hhdmBase, core.hasInvpcid != 0)
+        cold.emitProfileTick(core, pmT, aSlot)
+        cold.watchSampleWlmTick(core, pmT)
+        core.tcbPtr(aSlot)[0].utimeTicks = core.tcbPtr(aSlot)[0].utimeTicks +% 1
+        core.eevdfAccountTick(u16(aSlot), 1)
+        core.enqueueReadySlot(u16(aSlot))
+    }
+    scheduleNext(core, txPeer, rxPeer)
+}
+
+// Core 0's timer, with a link speed or a cap: what waited for its time goes out. True if
+// the timer was not due for anything else.
+fn paceTimer(core: mut &tcb.CoreLocal): bool {
+    let pm = arch.PhysMapper.newWithInvpcid(core.hhdmBase, core.hasInvpcid != 0)
+    let wallTick = u32((arch.loadAcquireU64(&core.ticks) +% 1) & 0xffff_ffff)
+    if (wallTick -% core.net.tick) < 0x8000_0000 { core.net.tick = wallTick }
+    core.net.reclaimEthTx(pm)
+    core.net.flushHeld(pm)
+    if core.net.mesh.wakeDue { meshring.wake(mut &core.net.mesh, pm) }
+    return core.lastTsc < core.paceSliceEnd
+}
+
+fn drainIpiWorkNeedsPreempt(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    rxPeer: mut &ring.SpscRing
+): bool {
+    core.inCommitSection = 0
+    let aSlot = core.activeSlot()
+    let pm = arch.PhysMapper.newWithInvpcid(core.hhdmBase, core.hasInvpcid != 0)
+    let curTick = core.syncTicksFromTsc()
+    let readyBefore = core.eevdfReadyCount
+    proc.drainUrgentTlb(core)
+    proc.drainInboundSpsc(core, txPeer, rxPeer, pm)
+    if core.net.mesh.doneSeen && syscall_net.pollMeshDone(core, pm) { proc.serviceAllMuxWaiters(core, txPeer, pm, curTick) }
+    var lexfsWoken = false
+    for lxSlot in 0..lexfs.MAX_CORE_LEXFS_SLOTS {
+        if lxSlot > 0 && core.extraLexFsSlots[lxSlot - 1] == 0 { continue }
+        let mMounted = core.lexfsPtrRo(lxSlot).mounted
+        if mMounted != 0 {
+            let mWc   = core.lexfsPtrRo(lxSlot).waitCount
+            let mMask = core.lexfsPtrRo(lxSlot).activeMask
+            let mSd   = core.lexfsPtrRo(lxSlot).shuttingDown
+            let mSs   = core.lexfsPtrRo(lxSlot).shutdownSent
+            let mCp   = core.lexfsPtrRo(lxSlot).chanPagesPhys
+            let mCanc = mCp != 0 && pm.sliceMut[lexfs.LexFsChanState](mCp, 1)[0].share.cancelHead != pm.sliceMut[lexfs.LexFsChanState](mCp, 1)[0].share.cancelTail
+            let readyWork = ((mWc > 0 || mCanc) && mMask != 0xffff_ffff) || (mSd != 0 && mSs == 0)
+            if readyWork && pumpLexFsQueue(core, pm, lxSlot) {
+                proc.wakeLexFsServerIfParked(core, lxSlot)
+                lexfsWoken = true
+            }
+        }
+    }
+    if core.proxyWaiterCount > 0 {
+        proc.serviceProxyWaiters(core, txPeer, pm, curTick)
+    }
+    serviceEventWaiters(core, txPeer, pm, curTick)
+    if core.net.mesh.wakeDue { meshring.wake(mut &core.net.mesh, pm) }
+    let wokeFreshTask = lexfsWoken || (core.eevdfReadyCount > readyBefore)
+    if core.swapHold != 0 { return true }
+    if aSlot >= 0 && core.activeTcbPtr != 0 && !wokeFreshTask && core.activeSlot() == aSlot && core.pendingExitGroupFlag == 0 {
+        var stillRunning = false
+        match core.tcbPtrRo(aSlot)[0].state {
+            tcb.TaskState.Running { stillRunning = true }
+            else {}
+        }
+        if stillRunning && arch.cr3Phys(core.activeCr3) == arch.cr3Phys(core.tcbPtrRo(aSlot)[0].regs.cr3) {
+            let pend = core.tcbPtrRo(aSlot)[0].sigPending
+            if pend == 0 || (pend & (~core.tcbPtrRo(aSlot)[0].sigMask | (u64(1) << 8))) == 0 {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+pub fn onIpiWakeFromUser(core: mut &tcb.CoreLocal, rip: u64): u32 {
+    proc.drainUrgentTlb(core)
+    if core.activeTcbPtr == 0 || core.rxRingPtr == 0 || core.txRingPtr == 0 {
+        return u32(0)
+    }
+    let txPeer = arch.virtSliceMut[ring.SpscRing](core.txRingPtr, 1)
+    let rxPeer = arch.virtSliceMut[ring.SpscRing](core.rxRingPtr, 1)
+    if !anyInboundPending(core, &rxPeer[0]) {
+        return u32(0)
+    }
+    if core.net.ready && core.activeSlot() >= 0 && starved(core, rip) {
+        holdIrqs(core)
+        return u32(0)
+    }
+    if drainIpiWorkNeedsPreempt(core, mut &txPeer[0], mut &rxPeer[0]) {
+        core.ipiNeedsSched = 1
+        return u32(1)
+    }
+    // Back to the thread without a resume: a request may have left a socket waiting.
+    if core.paceOn != 0 { proc.paceArm(core) }
+    return u32(0)
+}
+
+pub fn onIpiPreempt(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    rxPeer: mut &ring.SpscRing
+): never {
+    let aSlot = core.activeSlot()
+    if core.ipiNeedsSched != 0 {
+        core.ipiNeedsSched = 0
+    } else if !drainIpiWorkNeedsPreempt(core, txPeer, rxPeer) {
+        proc.resumeActiveSlotDirect(core, aSlot)
+    }
+    core.clearActiveSlot()
+    core.activeTcbPtr = 0
+    if aSlot >= 0 {
+        match core.tcbPtrRo(aSlot)[0].state {
+            tcb.TaskState.Running, tcb.TaskState.Ready {
+                core.enqueueReadySlot(u16(aSlot))
+            }
+            else {}
+        }
+    }
+    scheduleNext(core, txPeer, rxPeer)
+}
+
+// A thread on the card's core can be starved by interrupts: the next one is already waiting
+// when it gets the CPU back, so it runs nothing, and with frames or other cores' requests
+// coming faster than the kernel handles them that repeats for as long as they come. It then
+// gets a turn: card interrupts off and inbound requests left until a timer ends it.
+const IRQ_HOLD_US: u64 = 30       // the turn
+const IRQ_STARVED_US: u64 = 10    // from resume to interrupt, resume path included
+
+// Whether the interrupt that found the thread at rip came before it had run at all.
+// core.lastTsc is the interrupt's entry, core.resumeTsc the thread's last resume: trap.S
+// stamps both, as arch.rdtsc traps to the hypervisor.
+fn starved(core: mut &tcb.CoreLocal, rip: u64): bool {
+    let same = rip == core.irqRip && core.lastTsc -% core.resumeTsc < core.tscPerUs * IRQ_STARVED_US
+    core.irqRip = rip
+    return same
+}
+
+fn armHoldTimer(core: mut &tcb.CoreLocal, now: u64) {
+    if core.armedDeadlineTsc <= now || core.armedDeadlineTsc > core.irqHoldUntil {
+        core.armedDeadlineTsc = core.irqHoldUntil
+        arch.setTscDeadline(core.irqHoldUntil)
+    }
+}
+
+fn holdIrqs(core: mut &tcb.CoreLocal) {
+    let now = core.lastTsc
+    // A turn still running keeps its end, so that nothing can stretch it.
+    if core.irqHeld == 0 || now >= core.irqHoldUntil { core.irqHoldUntil = now + core.tscPerUs * IRQ_HOLD_US }
+    core.irqHeld = 1
+    core.net.dev.setRxIrq(arch.PhysMapper.newWithInvpcid(core.hhdmBase, core.hasInvpcid != 0), false)
+    armHoldTimer(core, now)
+}
+
+// Entry from trap.S `isr_virtio_blk` (Vector 0x30 MSI-X completion while in Ring 3)
+pub fn onVirtioBlkIrq(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, rxPeer: mut &ring.SpscRing): never {
+    let now = core.syncTicksFromTsc()
+    core.virtioIrqs += 1
+    if core.activeSlot() >= 0 && core.net.ready && starved(core, core.tcbPtrRo(core.activeSlot())[0].regs.rip) {
+        proc.drainUrgentTlb(core)
+        holdIrqs(core)
+        proc.resumeActiveSlotDirect(core, core.activeSlot())
+    }
+    if core.activeSlot() >= 0 && arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.freeSlotMask == 0xffff_ffff && (!arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueueB.ready || arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueueB.freeSlotMask == 0xffff_ffff) {
+        let pm = arch.PhysMapper.newWithInvpcid(core.hhdmBase, core.hasInvpcid != 0)
+        if core.net.ready && (core.net.activeCount > 0 || core.net.dev.hasRxPending(pm)) {
+            core.net.dev.reclaimTx(pm)
+            syscall_net.pollNetwork(core, pm)
+            proc.serviceAllMuxWaiters(core, txPeer, pm, now)
+            if core.proxyWaiterCount > 0 { proc.serviceProxyWaiters(core, txPeer, pm, now) }
+        }
+        if !core.hasAnyReady() { proc.resumeActiveSlot(core, core.activeSlot()) }
+    }
+    if core.activeSlot() >= 0 {
+        let aSlot = core.activeSlot()
+        core.eevdfPrepareIrqPreempt(u16(aSlot))
+        core.enqueueReadySlot(u16(aSlot))
+    }
+    scheduleNext(core, txPeer, rxPeer)
+}
+
+pub fn onVfioIrqMasked(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, mask: byte) {
+    if core.coreId != 0 {
+        for s in 0..vfio.MAX_VFIO_DEVS {
+            if (mask & (byte(1) << s)) != 0 {
+                let vec = vfio.vectorForSlot(s)
+                proc.pushRingSpin(core, txPeer, ring.KernelMsg.vfioIrq(core.coreId, vec))
+            }
+        }
+        return
+    }
+    proc.onVfioIrqForCoreMask(core, 0, mask)
+}
+
+pub fn onVfioIrqUserVec(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    rxPeer: mut &ring.SpscRing,
+    vec: byte
+): never {
+    let slot = vfio.slotForVector(vec)
+    if slot < 0 {
+        if core.activeSlot() >= 0 {
+            let aSlot = core.activeSlot()
+            core.eevdfPrepareIrqPreempt(u16(aSlot))
+            core.enqueueReadySlot(u16(aSlot))
+        }
+        scheduleNext(core, txPeer, rxPeer)
+    }
+    let mask = byte(1) << slot
+    onVfioIrqMasked(core, txPeer, mask)
+    if core.activeSlot() >= 0 {
+        let aSlot = core.activeSlot()
+        core.eevdfPrepareIrqPreempt(u16(aSlot))
+        core.enqueueReadySlot(u16(aSlot))
+    }
+    scheduleNext(core, txPeer, rxPeer)
+}
+
+fn dispatchBlkIoWaiter(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper,
+    waiter: virtio_blk.IoWaiter,
+    okStatus: bool,
+    syncErrSlot: int,
+    isNvme: bool
+) {
+    match waiter {
+        virtio_blk.IoWaiter.PosixTcb(tcbIdx, byteLen, _) {
+            let idx = int(tcbIdx)
+            core.clearCont(idx)
+            core.tcbPtr(idx)[0].regs.rax = if okStatus { u64(byteLen) } else { ~u64(4) }
+            core.enqueueReadySlot(tcbIdx)
+        }
+        virtio_blk.IoWaiter.NativeRing(coroPtr, byteLen, _) {
+            let res: i32 = if okStatus { i32(byteLen) } else { -5 }
+            if lexring.postNativeCq(&core.nativeRing, pm, coroPtr, res) {
+                proc.wakeNativeRingOwnerIfParked(core)
+            }
+        }
+        virtio_blk.IoWaiter.RemoteNvmeProxy(callerCore, callerSlot, reqSeq) {
+            proc.sendRpcAck(core, txPeer, callerCore, ring.RPC_NVME_PROXY, reqSeq, callerSlot, byte(0), if okStatus { u64(1) } else { u64(0) }, false)
+        }
+        virtio_blk.IoWaiter.Empty {}
+        virtio_blk.IoWaiter.SyncKernel {
+            if !okStatus {
+                if isNvme {
+                    arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.syncErrMask |= (u32(1) << syncErrSlot)
+                } else {
+                    arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.syncErrMask |= (u32(1) << syncErrSlot)
+                }
+            }
+        }
+        virtio_blk.IoWaiter.BlkBatch(tcbIdx) {
+            let idx = int(tcbIdx)
+            var entriesVa: u64 = 0
+            var total: u16 = 0
+            var done: u16 = 0
+            var stepDone: u16 = 0
+            var accMode: byte = 0
+            var errFlag: byte = 0
+            var waitMask: u32 = 0
+            var matched = false
+            match core.tcbPtr(idx)[0].cont {
+                tcb.SyscallCont.WaitBlkBatch(eVa, tot, dn, sDn, aM, eFlg, wMask) {
+                    matched = true
+                    entriesVa = eVa; total = tot; done = dn; stepDone = sDn
+                    accMode = aM; errFlag = eFlg; waitMask = wMask
+                }
+                else {}
+            }
+            if !matched { return }
+            let newErr: byte = if !okStatus { byte(1) } else { errFlag }
+            let remMask = waitMask & ~(u32(1) << syncErrSlot)
+            if remMask != 0 {
+                core.setCont(idx, tcb.SyscallCont.WaitBlkBatch{
+                    entriesVa: entriesVa, total: total, done: done,
+                    stepDone: stepDone, accMode: accMode, errFlag: newErr,
+                    waitMask: remMask
+                })
+                return
+            }
+            if newErr != 0 {
+                core.clearCont(idx)
+                core.tcbPtr(idx)[0].regs.rax = if done > 0 { u64(done) } else { ~u64(4) }
+                core.enqueueReadySlot(tcbIdx)
+                return
+            }
+            let newDone = int(done) + int(stepDone)
+            if newDone >= int(total) {
+                core.clearCont(idx)
+                core.tcbPtr(idx)[0].regs.rax = u64(newDone)
+                core.enqueueReadySlot(tcbIdx)
+                return
+            }
+            if !advanceVirtioBlkBatch(core, pm, idx, entriesVa, int(total), newDone, accMode) {
+                core.enqueueReadySlot(tcbIdx)
+            }
+        }
+    }
+}
+
+pub fn completeNvmeCqs(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper
+) {
+    if !arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.ready || arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.localQid == 0 || arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.cqPhys == 0 { return }
+    let cqBase = pm.hhdmBase + arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.cqPhys
+    var processed = false
+    while true {
+        let cqEntryVa = cqBase + u64(arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.cqHead) * 16 + 12
+        let dw3 = arch.mmioRead32(cqEntryVa)
+        if ((dw3 >> 16) & 1) != u32(arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.phase) {
+            break
+        }
+        processed = true
+        let slot     = int(dw3 & 0x1f)
+        let okStatus = (dw3 >> 17) == 0
+
+        arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.cqHead = (arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.cqHead + 1) & 63
+        if arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.cqHead == 0 {
+            arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.phase = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.phase ^ 1
+        }
+        arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.ioOps += 1
+
+        let waiter = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.waiters[slot]
+        arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.waiters[slot] = virtio_blk.IoWaiter.Empty
+        arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.freeSlotMask |= (u32(1) << slot)
+        dispatchBlkIoWaiter(core, txPeer, pm, waiter, okStatus, slot, true)
+    }
+    if processed {
+        let cqDbMult = u64(2 * arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.localQid + 1)
+        arch.mmioWrite32(arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.mmioBase + 0x1000 + cqDbMult * u64(arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.doorbellStride), u32(arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.cqHead))
+        if core.nativeRing.active {
+            let nrOwnerEnc = core.tcbPtr(int(core.nativeRing.ownerTcbIdx))[0].enclave
+            if drainNativeSqForCore(core, txPeer, pm, nrOwnerEnc) {
+                proc.wakeNativeRingOwnerIfParked(core)
+            }
+        }
+    }
+}
+
+fn startNvmeProxyOrDirect(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    rxPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper,
+    idx: int,
+    cr3: u64,
+    isWrite: bool,
+    startOff: u64,
+    userVa: u64,
+    count: u64,
+    fdToUpdate: int
+): u64 {
+    let routeToPeer = (arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.ready && arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.localQid == 0) ||
+        (arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.ready && core.coreId == 0 && arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.hwQueues >= 2 && arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.msixEnabled &&
+         (startOff & 0xfff) == 0 && count == 4096 && ((startOff >> 12) & 1) == 1)
+    if !routeToPeer {
+        return fdops.nvmeRwFromUser(core, pm, cr3, isWrite, startOff, userVa, count)
+    }
+    let devBytes = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.numBlocks4k * 4096
+    if startOff >= devBytes {
+        return if isWrite { ~u64(27) } else { 0 }
+    }
+    let remTotal = devBytes - startOff
+    let toDo = if count < remTotal { count } else { remTotal }
+    if toDo == 0 { return 0 }
+    let bouncePhys = match core.pool.allocZeroed(pm) {
+        Some(p) { p }
+        None    { return ~u64(11) }
+    }
+    let blkOff = int(startOff & 0xfff)
+    let availInBlk = 4096 - blkOff
+    let step = if toDo < u64(availInBlk) { int(toDo) } else { availInBlk }
+    var phase: byte = 0
+    if isWrite {
+        if blkOff == 0 && step == 4096 {
+            let bSlice = pm.sliceMut[byte](bouncePhys, 4096)
+            if !uaccess.copyFromUser(pm, cr3, userVa, mut &bSlice[0..step]) {
+                core.pool.freeFrame(pm, bouncePhys)
+                return ~u64(13)
+            }
+            phase = 2
+        } else {
+            phase = 1
+        }
+    } else {
+        phase = 0
+    }
+    let nvFlags: byte = phase | (if isWrite { byte(4) } else { byte(0) }) | (if fdToUpdate >= 0 { byte(8) } else { byte(0) })
+    core.tcbPtr(idx)[0].proxyStatus = int(toDo)
+    core.tcbPtr(idx)[0].proxyAux    = userVa
+    core.tcbPtr(idx)[0].proxyOp     = if fdToUpdate >= 0 { u16(fdToUpdate) } else { u16(0) }
+    core.parkRpcWithSeq(idx, byte(0), u32(0), ring.RPC_NVME_PROXY, nvFlags, startOff, u64(0))
+    proc.sendNextNvmeProxyReq(core, txPeer, idx, startOff, phase, bouncePhys)
+    arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
+}
+
+pub fn completeVirtioUsedRing(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper
+) {
+    if !arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.ready { return }
+    let usedHdr   = pm.sliceMut[u16](arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.page1Phys, 2)
+    let devUsed   = usedHdr[1]
+    let usedRing  = pm.sliceMut[virtio_blk.VirtqUsedElem](arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.page1Phys + 4, virtio_blk.QUEUE_SIZE)
+    let statusArr = pm.sliceMut[byte](arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.page0Phys + virtio_blk.OFF_STATUS, virtio_blk.MAX_SLOTS)
+
+    while arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.lastUsedIdx != devUsed {
+        let elem = usedRing[int(arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.lastUsedIdx) & virtio_blk.QUEUE_MASK]
+        arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.lastUsedIdx = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.lastUsedIdx +% 1
+
+        let slot     = (int(elem.id) / 3) & virtio_blk.SLOT_MASK
+        let okStatus = (statusArr[slot] == 0)
+
+        let waiter = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.waiters[slot]
+        arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.waiters[slot] = virtio_blk.IoWaiter.Empty
+        arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.freeSlotMask |= (u32(1) << slot)
+        if slot == 0 && arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.activeContigLen != 0 {
+            let cLen = int(arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.activeContigLen)
+            arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.activeContigLen = byte(0)
+            arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.restoreSlot0Next(pm, cLen)
+            if cLen > 30 {
+                arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.freeSlotMask = u32(0xffff_ffff)
+            }
+        }
+        dispatchBlkIoWaiter(core, txPeer, pm, waiter, okStatus, slot, false)
+    }
+
+    if core.nativeRing.active {
+        let nrOwnerEnc = core.tcbPtr(int(core.nativeRing.ownerTcbIdx))[0].enclave
+        if drainNativeSqForCore(core, txPeer, pm, nrOwnerEnc) {
+            proc.wakeNativeRingOwnerIfParked(core)
+        }
+    }
+}
+
+fn waitBlkSyncMask(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper,
+    isNvme: bool,
+    mask: u32
+): bool {
+    if mask == 0 { return false }
+    if isNvme {
+        arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.syncErrMask &= ~mask
+        arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.flushDoorbellIfNeeded()
+        while (arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.freeSlotMask & mask) != mask {
+            completeNvmeCqs(core, txPeer, pm)
+            arch.spinHint()
+        }
+        let err = (arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.syncErrMask & mask) != 0
+        arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.syncErrMask &= ~mask
+        return err
+    }
+    arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.syncErrMask &= ~mask
+    arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.flushDoorbellIfNeeded()
+    while (arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.freeSlotMask & mask) != mask {
+        completeVirtioUsedRing(core, txPeer, pm)
+        arch.spinHint()
+    }
+    let err = (arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.syncErrMask & mask) != 0
+    arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.syncErrMask &= ~mask
+    return err
+}
+
+fn advanceVirtioBlkBatch(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    idx: int,
+    entriesVa: u64,
+    total: int,
+    done: int,
+    accMode: byte
+): bool {
+    let devBytes = fdops.blkdevBytes(core)
+    let cr3 = core.tcbPtr(idx)[0].regs.cr3
+    var ebuf: [24]byte = [0; 24]
+
+    if done >= total {
+        core.clearCont(idx)
+        core.tcbPtr(idx)[0].regs.rax = u64(done)
+        return false
+    }
+
+    var submittedMask: u32 = 0
+    var batchDone = 0
+    var errRet: u64 = 0
+    var stopTail = false
+
+    let runPhys = pm.sliceMut[u64](core.pathScratchPhys + u64(7) * pmm.PAGE_SIZE, 512)
+    var lastPdKey: u64 = ~u64(0)
+    var lastPtPhys: u64 = 0
+    var entPageVa: u64 = ~u64(0)
+    var entPagePhys: u64 = 0
+    var contigRounds = 0
+    while (done + batchDone + 1) < total && contigRounds < 16 && arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.freeSlotMask != 0 {
+        let canMultiSeg = (arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.freeSlotMask & 1) != 0
+        let maxSegs = if !canMultiSeg {
+            1
+        } else if arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.freeSlotMask == 0xffff_ffff {
+            120
+        } else {
+            30
+        }
+        var runLen = 0
+        var nSegs = 0
+        var firstOff: u64 = 0
+        var firstWrite = false
+        while (done + batchDone + runLen) < total && runLen < 512 {
+            let entVa = entriesVa + u64(done + batchDone + runLen) * 24
+            let eOff  = int(entVa & 0xfff)
+            var byteOff: u64 = 0
+            var bufVa: u64   = 0
+            var isWrite = false
+            if eOff <= 4072 {
+                let epVa = entVa & pmm.PAGE_MASK
+                if epVa != entPageVa {
+                    entPageVa = epVa
+                    entPagePhys = match vm.lookupUserPage(pm, cr3, epVa) {
+                        Some(p) { p }
+                        None    { 0 }
+                    }
+                }
+                if entPagePhys != 0 {
+                    let eSl = pm.sliceMut[byte](entPagePhys, 4096)
+                    byteOff = ring.getU64LE(&eSl, eOff)
+                    bufVa   = ring.getU64LE(&eSl, eOff + 8)
+                    isWrite = (ring.getU32LE(&eSl, eOff + 16) != 0)
+                } else {
+                    if !uaccess.copyFromUser(pm, cr3, entVa, mut &ebuf) { break }
+                    byteOff = ring.getU64LE(&ebuf, 0)
+                    bufVa   = ring.getU64LE(&ebuf, 8)
+                    isWrite = (ring.getU32LE(&ebuf, 16) != 0)
+                }
+            } else {
+                if !uaccess.copyFromUser(pm, cr3, entVa, mut &ebuf) { break }
+                byteOff = ring.getU64LE(&ebuf, 0)
+                bufVa   = ring.getU64LE(&ebuf, 8)
+                isWrite = (ring.getU32LE(&ebuf, 16) != 0)
+            }
+            if (isWrite && accMode == 0) || (!isWrite && accMode == 1) { break }
+            if (byteOff & 0x1ff) != 0 || (bufVa & 0xfff) != 0 || byteOff >= devBytes || (devBytes - byteOff) < 4096 { break }
+            if runLen == 0 {
+                firstOff = byteOff
+                firstWrite = isWrite
+            } else if isWrite != firstWrite || byteOff != firstOff + u64(runLen) * 4096 {
+                break
+            }
+            var pagePhys: u64 = 0
+            if !isWrite {
+                let fastP = vm.resolveUserDmaReadPageFast(mut &core.pool, pm, cr3, bufVa, mut &lastPdKey, mut &lastPtPhys)
+                if fastP != 0 {
+                    pagePhys = fastP
+                } else {
+                    lastPdKey = ~u64(0); lastPtPhys = 0
+                    let _d = vm.resolveDemandPage(mut &core.pool, pm, cr3, bufVa, true, false)
+                    if vm.resolveCowPage(mut &core.pool, pm, cr3, bufVa) {
+                        vm.invalidateCurrentPage(pm, cr3, bufVa)
+                    }
+                    match vm.lookupUserWritablePage(pm, cr3, bufVa) {
+                        Some(p) { pagePhys = p }
+                        None    { break }
+                    }
+                }
+            } else {
+                let _ = vm.resolveDemandPage(mut &core.pool, pm, cr3, bufVa, false, false)
+                match vm.lookupUserPage(pm, cr3, bufVa) {
+                    Some(p) { pagePhys = p }
+                    None    { break }
+                }
+            }
+            if runLen == 0 {
+                nSegs = 1
+            } else if pagePhys != runPhys[runLen - 1] + 4096 {
+                if nSegs >= maxSegs { break }
+                nSegs += 1
+            }
+            runPhys[runLen] = pagePhys
+            runLen += 1
+        }
+        if runLen < 2 {
+            if !canMultiSeg && submittedMask != 0 { stopTail = true }
+            break
+        }
+        let waiter = virtio_blk.IoWaiter.BlkBatch{tcbIdx: u16(idx)}
+        if nSegs == 1 {
+            let slot = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.trySubmitContig1SegSlot(
+                pm, firstWrite, firstOff / 512, runPhys[0], u32(runLen * 4096), waiter, wlm.EnclaveTag.criticalSys()
+            )
+            if slot < 0 { break }
+            submittedMask |= (u32(1) << slot)
+            batchDone += runLen
+            contigRounds += 1
+        } else if canMultiSeg {
+            if !arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.trySubmitContigWaiter(pm, firstWrite, firstOff / 512, &runPhys[0..runLen], runLen, waiter) {
+                break
+            }
+            submittedMask |= u32(1)
+            batchDone += runLen
+            contigRounds += 1
+        } else {
+            if submittedMask != 0 { stopTail = true }
+            break
+        }
+    }
+
+    var tailSubmitted = 0
+    while !stopTail && (done + batchDone) < total && tailSubmitted < 31 {
+        if arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.freeSlotMask == 0 { break }
+        let entVa = entriesVa + u64(done + batchDone) * 24
+        if !uaccess.copyFromUser(pm, cr3, entVa, mut &ebuf) {
+            errRet = ~u64(13)
+            break
+        }
+        let byteOff = ring.getU64LE(&ebuf, 0)
+        let bufVa   = ring.getU64LE(&ebuf, 8)
+        let isWrite = (ring.getU32LE(&ebuf, 16) != 0)
+        if (isWrite && accMode == 0) || (!isWrite && accMode == 1) {
+            errRet = ~u64(8)
+            break
+        }
+        if (byteOff & 0x1ff) != 0 || (bufVa & 0xfff) != 0 || byteOff >= devBytes || (devBytes - byteOff) < 4096 {
+            errRet = ~u64(21)
+            break
+        }
+        if tailSubmitted > 0 && (arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.freeSlotMask & 1) != 0 && (done + batchDone + 1) < total {
+            if uaccess.copyFromUser(pm, cr3, entriesVa + u64(done + batchDone + 1) * 24, mut &ebuf) {
+                let nextOff   = ring.getU64LE(&ebuf, 0)
+                let nextBufVa = ring.getU64LE(&ebuf, 8)
+                let nextWrite = (ring.getU32LE(&ebuf, 16) != 0)
+                if nextWrite == isWrite && nextOff == byteOff + 4096 && (nextBufVa & 0xfff) == 0 && nextOff < devBytes && (devBytes - nextOff) >= 4096 {
+                    break
+                }
+            }
+        }
+        var physPage: u64 = 0
+        if !isWrite {
+            let _d = vm.resolveDemandPage(mut &core.pool, pm, cr3, bufVa, true, false)
+            if vm.resolveCowPage(mut &core.pool, pm, cr3, bufVa) {
+                vm.invalidateCurrentPage(pm, cr3, bufVa)
+            }
+            match vm.lookupUserWritablePage(pm, cr3, bufVa) {
+                Some(p) { physPage = p }
+                None {
+                    errRet = ~u64(13)
+                    break
+                }
+            }
+        } else {
+            let _ = vm.resolveDemandPage(mut &core.pool, pm, cr3, bufVa, false, false)
+            match vm.lookupUserPage(pm, cr3, bufVa) {
+                Some(p) { physPage = p }
+                None {
+                    errRet = ~u64(13)
+                    break
+                }
+            }
+        }
+        let slot = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.trySubmit4kSlot(
+            pm, isWrite, byteOff / 512, physPage, virtio_blk.IoWaiter.BlkBatch{tcbIdx: u16(idx)}, wlm.EnclaveTag.criticalSys()
+        )
+        if slot < 0 { break }
+        submittedMask |= (u32(1) << slot)
+        batchDone += 1
+        tailSubmitted += 1
+    }
+
+    if submittedMask != 0 {
+        arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.flushDoorbellIfNeeded()
+        core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
+        core.setCont(idx, tcb.SyscallCont.WaitBlkBatch{
+            entriesVa: entriesVa, total: u16(total), done: u16(done),
+            stepDone: u16(batchDone), accMode: accMode, errFlag: 0,
+            waitMask: submittedMask
+        })
+        return true
+    }
+
+    core.clearCont(idx)
+    core.tcbPtr(idx)[0].regs.rax = if done > 0 { u64(done) } else if errRet != 0 { errRet } else { ~u64(4) }
+    return false
+}
+
+pub fn sysBlkFlush(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper,
+    idx: int,
+    fd: u64
+): never {
+    if fd >= u64(tcb.MAX_FDS) {
+        core.tcbPtr(idx)[0].regs.rax = ~u64(8)
+        proc.resumeActiveSlot(core, idx)
+    }
+    let fe = core.getFd(pm, idx, int(fd))
+    if fe.kind != tcb.FD_BLKDEV {
+        core.tcbPtr(idx)[0].regs.rax = ~u64(8)
+        proc.resumeActiveSlot(core, idx)
+    }
+    if !arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.ready {
+        core.tcbPtr(idx)[0].regs.rax = ~u64(4)
+        proc.resumeActiveSlot(core, idx)
+    }
+    if !arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.hasFlush {
+        core.tcbPtr(idx)[0].regs.rax = u64(0)
+        proc.resumeActiveSlot(core, idx)
+    }
+    while arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.freeSlotMask == 0 {
+        completeVirtioUsedRing(core, txPeer, pm)
+        arch.spinHint()
+    }
+    let enc = core.tcbPtr(idx)[0].enclave
+    let waiter = virtio_blk.IoWaiter.PosixTcb{tcbIdx: u16(idx), byteLen: 0, enclave: enc}
+    if arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.trySubmitFlush(pm, waiter) >= 0 {
+        arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.flushDoorbellIfNeeded()
+        core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
+        core.setCont(idx, tcb.SyscallCont.WaitVirtioBlk{physDst: 0, len: 0})
+        arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
+    }
+    core.tcbPtr(idx)[0].regs.rax = ~u64(4)
+    proc.resumeActiveSlot(core, idx)
+}
+
+pub fn sysBlkBatch(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper,
+    idx: int,
+    fd: u64,
+    entriesVa: u64,
+    count: u64
+): never {
+    if count == 0 {
+        core.tcbPtr(idx)[0].regs.rax = u64(0)
+        proc.resumeActiveSlot(core, idx)
+    }
+    if count > 4096 || entriesVa == 0 || entriesVa >= uaccess.USER_STACK_TOP {
+        core.tcbPtr(idx)[0].regs.rax = ~u64(21)
+        proc.resumeActiveSlot(core, idx)
+    }
+    if fd >= u64(tcb.MAX_FDS) {
+        core.tcbPtr(idx)[0].regs.rax = ~u64(8)
+        proc.resumeActiveSlot(core, idx)
+    }
+    let fe = core.getFd(pm, idx, int(fd))
+    if fe.kind != tcb.FD_BLKDEV && fe.kind != tcb.FD_BLKDEV_B && fe.kind != tcb.FD_NVME_DEV && fe.kind != tcb.FD_LEXFS_FILE {
+        core.tcbPtr(idx)[0].regs.rax = ~u64(8)
+        proc.resumeActiveSlot(core, idx)
+    }
+    if fe.kind == tcb.FD_BLKDEV_B || fe.kind == tcb.FD_LEXFS_FILE {
+        core.tcbPtr(idx)[0].regs.rax = ~u64(37)
+        proc.resumeActiveSlot(core, idx)
+    }
+    let isNvme = (fe.kind == tcb.FD_NVME_DEV)
+    let accMode = fe.flags & tcb.FD_FLAG_ACCMODE_MASK
+    if !isNvme {
+        if !arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.ready {
+            core.tcbPtr(idx)[0].regs.rax = ~u64(4)
+            proc.resumeActiveSlot(core, idx)
+        }
+        while arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.freeSlotMask == 0 {
+            completeVirtioUsedRing(core, txPeer, pm)
+            arch.spinHint()
+        }
+        if advanceVirtioBlkBatch(core, pm, idx, entriesVa, int(count), 0, accMode) {
+            arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
+        }
+        proc.resumeActiveSlot(core, idx)
+    }
+    if !arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.ready {
+        core.tcbPtr(idx)[0].regs.rax = ~u64(4)
+        proc.resumeActiveSlot(core, idx)
+    }
+    let devBytes = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.numBlocks4k * 4096
+    let cr3 = core.tcbPtr(idx)[0].regs.cr3
+    let total = int(count)
+    var done = 0
+    var ebuf: [24]byte = [0; 24]
+    while done < total {
+        var submittedMask: u32 = 0
+        var batchDone = 0
+        while (done + batchDone) < total && batchDone < 31 {
+            let entVa = entriesVa + u64(done + batchDone) * 24
+            if !uaccess.copyFromUser(pm, cr3, entVa, mut &ebuf) {
+                let _e = waitBlkSyncMask(core, txPeer, pm, true, submittedMask)
+                core.tcbPtr(idx)[0].regs.rax = if done > 0 { u64(done) } else { ~u64(13) }
+                proc.resumeActiveSlot(core, idx)
+            }
+            let byteOff = ring.getU64LE(&ebuf, 0)
+            let bufVa   = ring.getU64LE(&ebuf, 8)
+            let isWrite = (ring.getU32LE(&ebuf, 16) != 0)
+            if (isWrite && accMode == 0) || (!isWrite && accMode == 1) {
+                let _e = waitBlkSyncMask(core, txPeer, pm, true, submittedMask)
+                core.tcbPtr(idx)[0].regs.rax = if done > 0 { u64(done) } else { ~u64(8) }
+                proc.resumeActiveSlot(core, idx)
+            }
+            if (byteOff & 0x1ff) != 0 || (bufVa & 0xfff) != 0 || byteOff >= devBytes || (devBytes - byteOff) < 4096 {
+                let _e = waitBlkSyncMask(core, txPeer, pm, true, submittedMask)
+                core.tcbPtr(idx)[0].regs.rax = if done > 0 { u64(done) } else { ~u64(21) }
+                proc.resumeActiveSlot(core, idx)
+            }
+            var physPage: u64 = 0
+            if !isWrite {
+                let _d = vm.resolveDemandPage(mut &core.pool, pm, cr3, bufVa, true, false)
+                if vm.resolveCowPage(mut &core.pool, pm, cr3, bufVa) {
+                    vm.invalidateCurrentPage(pm, cr3, bufVa)
+                }
+                match vm.lookupUserWritablePage(pm, cr3, bufVa) {
+                    Some(p) { physPage = p }
+                    None {
+                        if batchDone > 0 { break }
+                        core.tcbPtr(idx)[0].regs.rax = if done > 0 { u64(done) } else { ~u64(13) }
+                        proc.resumeActiveSlot(core, idx)
+                    }
+                }
+            } else {
+                let _ = vm.resolveDemandPage(mut &core.pool, pm, cr3, bufVa, false, false)
+                match vm.lookupUserPage(pm, cr3, bufVa) {
+                    Some(p) { physPage = p }
+                    None {
+                        if batchDone > 0 { break }
+                        core.tcbPtr(idx)[0].regs.rax = if done > 0 { u64(done) } else { ~u64(13) }
+                        proc.resumeActiveSlot(core, idx)
+                    }
+                }
+            }
+            while arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.freeSlotMask == 0 {
+                completeNvmeCqs(core, txPeer, pm)
+                arch.spinHint()
+            }
+            let slot = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.trySubmit512(
+                pm, isWrite, byteOff / 512, physPage, virtio_blk.IoWaiter.SyncKernel, wlm.EnclaveTag.criticalSys()
+            )
+            if slot < 0 { break }
+            submittedMask |= (u32(1) << slot)
+            batchDone += 1
+        }
+        if submittedMask == 0 {
+            core.tcbPtr(idx)[0].regs.rax = if done > 0 { u64(done) } else { ~u64(4) }
+            proc.resumeActiveSlot(core, idx)
+        }
+        if waitBlkSyncMask(core, txPeer, pm, true, submittedMask) {
+            core.tcbPtr(idx)[0].regs.rax = if done > 0 { u64(done) } else { ~u64(4) }
+            proc.resumeActiveSlot(core, idx)
+        }
+        done += batchDone
+    }
+    core.tcbPtr(idx)[0].regs.rax = u64(done)
+    proc.resumeActiveSlot(core, idx)
+}
+
+fn wakeExpiredTimers(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, now: u64, tickChanged: bool) {
+    if tickChanged {
+        let pm = arch.PhysMapper.newWithInvpcid(core.hhdmBase, core.hasInvpcid != 0)
+        timerfd.tickAll(core, pm, now)
+        posix_timer.tickAll(core, pm, now)
+    }
+    if !core.hasWaiters(tcb.WAIT_CAT_TIMER) { return }
+    var nextI = core.nextWaitingSlot(0)
+    while nextI >= 0 {
+        let i = nextI
+        nextI = core.nextWaitingSlot(i + 1)
+        match core.tcbPtr(i)[0].cont {
+            tcb.SyscallCont.SleepUntil(wakeTick) {
+                var expired = false
+                if (wakeTick >> 63) != 0 {
+                    let targetTsc = wakeTick & u64(0x7fff_ffff_ffff_ffff)
+                    if core.lastTsc >= targetTsc { expired = true }
+                } else if now >= wakeTick {
+                    expired = true
+                }
+                if expired {
+                    let pm = arch.PhysMapper.newWithInvpcid(core.hhdmBase, core.hasInvpcid != 0)
+                    let tgtMono = cold.getSleepTargetMonoNs(core, pm, i)
+                    if tgtMono != 0 {
+                        var mSec: u64 = 0
+                        var mNs: u64 = 0
+                        fdops.readClockSecAndNs(core, 1, mut &mSec, mut &mNs)
+                        let curMono = mSec * 1_000_000_000 + mNs
+                        if curMono < tgtMono {
+                            let remMs = (tgtMono - curMono + 999_999) / 1_000_000
+                            let nextTick = now +% (if remMs == 0 { u64(1) } else { remMs })
+                            core.setCont(i, tcb.SyscallCont.SleepUntil{wakeTick: nextTick})
+                            expired = false
+                        } else {
+                            cold.setSleepTargetMonoNs(core, pm, i, u64(0))
+                        }
+                    }
+                }
+                if expired {
+                    core.wakeTask(i, u64(0))
+                }
+            }
+            tcb.SyscallCont.WaitFutex(_, deadlineTick, ownerCore, waitSeq) {
+                var expired = false
+                if (deadlineTick >> 63) != 0 {
+                    let targetTsc = deadlineTick & u64(0x7fff_ffff_ffff_ffff)
+                    if core.lastTsc >= targetTsc { expired = true }
+                } else if deadlineTick != 0 && now >= deadlineTick {
+                    expired = true
+                }
+                if expired {
+                    if ownerCore == core.coreId {
+                        core.clearFutexWaiterForTcb(core.coreId, u16(i), waitSeq)
+                    } else {
+                        proc.sendToCore(core, txPeer, ownerCore, ring.KernelMsg.futexCancel(core.coreId, u32(i), waitSeq))
+                    }
+                    core.wakeTask(i, ~u64(109)) // -ETIMEDOUT (-110)
+                }
+            }
+            tcb.SyscallCont.WaitSigtimedwait(waitSet, _, deadlineTick) {
+                if (core.tcbPtrRo(i)[0].sigPending & waitSet) != 0 {
+                    core.wakeReplay(i)
+                } else {
+                    var expired = false
+                    if (deadlineTick >> 63) != 0 {
+                        let targetTsc = deadlineTick & u64(0x7fff_ffff_ffff_ffff)
+                        if core.lastTsc >= targetTsc { expired = true }
+                    } else if deadlineTick != 0 && now >= deadlineTick {
+                        expired = true
+                    }
+                    if expired {
+                        core.wakeTask(i, ~u64(10)) // -EAGAIN (-11)
+                    }
+                }
+            }
+            else {}
+        }
+    }
+}
+
+fn processTtyInputByte(core: mut &tcb.CoreLocal, chIn: byte) {
+    var ch = chIn
+    if ch == 0x03 && arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].interactiveMode {
+        core.serial.writeStr("^C\r\n")
+        desktop_mod.fbWriteStr(core, "^C\n")
+        var targetIdx: int = -1
+        var k = core.tcbLoopEnd() - 1
+        while k >= 0 {
+            var active = false
+            match core.tcbPtr(k)[0].state {
+                tcb.TaskState.Free {}
+                tcb.TaskState.Zombie {}
+                else { active = true }
+            }
+            if active && core.tcbPtr(k)[0].parentIdx != 0xff { targetIdx = k; break }
+            k -= 1
+        }
+        if targetIdx < 0 && core.activeSlot() >= 0 { targetIdx = core.activeSlot() }
+        if targetIdx < 0 {
+            k = core.tcbLoopEnd() - 1
+            while k >= 0 {
+                var active = false
+                match core.tcbPtr(k)[0].state {
+                    tcb.TaskState.Free {}
+                    tcb.TaskState.Zombie {}
+                    else { active = true }
+                }
+                if active { targetIdx = k; break }
+                k -= 1
+            }
+        }
+        if targetIdx >= 0 { signals.queueSignal(core, targetIdx, 2) }
+        return
+    }
+    if ch == byte('\r') { ch = byte('\n') }
+    if ch == 0x7f || ch == 0x08 {
+        if arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].ttyRxTail != arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].ttyRxHead {
+            let prevIdx = int(arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].ttyRxTail -% 1) & 255
+            if arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].ttyRxBuf[prevIdx] != byte('\n') {
+                arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].ttyRxTail = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].ttyRxTail -% 1
+                core.serial.writeByte(0x08)
+                core.serial.writeByte(byte(' '))
+                core.serial.writeByte(0x08)
+                desktop_mod.fbWriteByte(core, 0x08)
+            }
+        }
+        return
+    }
+    // Centralized full-buffer policy for every input source (serial, PS/2,
+    // HID injection): drop new printable bytes when 255 are queued, while
+    // editing (backspace) and cancellation (^C) were handled above.
+    if (arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].ttyRxTail -% arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].ttyRxHead) >= 255 {
+        return
+    }
+    arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].ttyRxBuf[int(arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].ttyRxTail) & 255] = ch
+    arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].ttyRxTail = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].ttyRxTail +% 1
+    if ch == byte('\n') {
+        core.serial.writeStr("\r\n")
+        desktop_mod.fbWriteByte(core, byte('\n'))
+        arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].ttyLineCount += 1
+    } else {
+        core.serial.writeByte(ch)
+        desktop_mod.fbWriteByte(core, ch)
+    }
+}
+
+fn wakeTtyReaders(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
+    let lines = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].ttyLineCount
+    if lines > 0 && core.hasWaiters(tcb.WAIT_CAT_TTY) {
+        core.wakeReplayWaiters(tcb.WAIT_CAT_TTY, tcb.REPLAY_SERIAL_READ, u32(0), int(lines))
+    }
+}
+
+pub fn injectTtyByte(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, ch: byte) {
+    processTtyInputByte(core, ch)
+    wakeTtyReaders(core, pm)
+}
+
+fn pollSerialRx(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
+    if !core.hasSerial { return }
+    var budget = 0
+    while budget < 256 && core.serial.hasRxByte() {
+        processTtyInputByte(core, core.serial.readByte())
+        budget += 1
+    }
+    desktop_mod.drainPs2(core)
+    wakeTtyReaders(core, pm)
+}
+
+fn serviceEventWaiters(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: arch.PhysMapper, now: u64) {
+    proc.serviceAllMuxWaiters(core, txPeer, pm, now)
+}
+
+fn muxWakeDeadline(core: &tcb.CoreLocal, idx: int, nowMs: u64, dt: u64): u64 {
+    let tp = core.tcbPtrRo(idx)
+    if core.cpuCount <= 1 || tp[0].fdTableL0Phys == 0 || (!tp[0].isThread && tp[0].remoteLiveCount == 0) {
+        return dt
+    }
+    let pollAt = nowMs + 1
+    return if dt != 0 && dt < pollAt { dt } else { pollAt }
+}
+
+fn computeEarliestWakeMs(core: &tcb.CoreLocal, nowMs: u64, outEarliestTsc: mut &u64): u64 {
+    var earliest: u64 = 0
+    outEarliestTsc = 0
+    for i in 0..core.tcbLoopEnd() {
+        var isLive = false
+        var isWaiting = false
+        match core.tcbPtrRo(i)[0].state {
+            tcb.TaskState.Ready, tcb.TaskState.Running { isLive = true }
+            tcb.TaskState.Waiting { isLive = true; isWaiting = true }
+            else {}
+        }
+        if !isLive { continue }
+        let at = core.tcbPtrRo(i)[0].alarmTick
+        if at != 0 && (earliest == 0 || at < earliest) { earliest = at }
+        if !isWaiting { continue }
+        var cand: u64 = 0
+        match core.tcbPtrRo(i)[0].cont {
+            tcb.SyscallCont.SleepUntil(wt) {
+                if (wt >> 63) != 0 {
+                    let t = wt & u64(0x7fff_ffff_ffff_ffff)
+                    if outEarliestTsc == 0 || t < outEarliestTsc { outEarliestTsc = t }
+                } else {
+                    cand = wt
+                }
+            }
+            tcb.SyscallCont.WaitFutex(_, dt, _, _) {
+                if (dt >> 63) != 0 {
+                    let t = dt & u64(0x7fff_ffff_ffff_ffff)
+                    if outEarliestTsc == 0 || t < outEarliestTsc { outEarliestTsc = t }
+                } else {
+                    cand = dt
+                }
+            }
+            tcb.SyscallCont.WaitSigtimedwait(_, _, dt) {
+                if dt != 0 {
+                    if (dt >> 63) != 0 {
+                        let t = dt & u64(0x7fff_ffff_ffff_ffff)
+                        if outEarliestTsc == 0 || t < outEarliestTsc { outEarliestTsc = t }
+                    } else {
+                        cand = dt
+                    }
+                }
+            }
+            tcb.SyscallCont.WaitPoll(_, _, dt) { cand = muxWakeDeadline(core, i, nowMs, dt) }
+            tcb.SyscallCont.WaitEpoll(_, _, _, dt) {
+                if dt != 0 {
+                    if (dt >> 63) != 0 {
+                        let t = dt & u64(0x7fff_ffff_ffff_ffff)
+                        if outEarliestTsc == 0 || t < outEarliestTsc { outEarliestTsc = t }
+                    } else {
+                        cand = dt
+                    }
+                }
+            }
+            tcb.SyscallCont.WaitSelect(_, _, _, _, dt) { cand = muxWakeDeadline(core, i, nowMs, dt) }
+            tcb.SyscallCont.WaitNetConnect(_) {
+                if !core.net.ready || core.net.bridge.active { cand = nowMs + 1 }
+                else if core.net.sockTimesPhys != 0 { cand = syscall_net.sockDeadline(core, i) }
+            }
+            tcb.SyscallCont.WaitReplay(cat, _, _) {
+                if cat == byte(tcb.WAIT_CAT_TTY) { if core.hasSerial { cand = nowMs + 10 } }
+                else if cat == byte(tcb.WAIT_CAT_NET) {
+                    // at once where no card says that something came, else when its time is up
+                    if !core.net.ready || core.net.bridge.active { cand = nowMs + 1 }
+                    else { cand = syscall_net.sockDeadline(core, i) }
+                }
+            }
+            else {}
+        }
+        if cand != 0 && (earliest == 0 || cand < earliest) { earliest = cand }
+    }
+    if cold.ofRo(core)[0].nvme.ready && cold.ofRo(core)[0].nvme.freeSlotMask != 0xffff_ffff {
+        let nvAt = nowMs + 1
+        if earliest == 0 || nvAt < earliest { earliest = nvAt }
+    }
+    if core.paceOn != 0 {
+        let due = core.net.paceDue(arch.PhysMapper.newWithInvpcid(core.hhdmBase, core.hasInvpcid != 0))
+        if due != 0 {
+            if core.hasTscDeadline != 0 {
+                if outEarliestTsc == 0 || due < outEarliestTsc { outEarliestTsc = due }
+            } else if earliest == 0 || nowMs + 1 < earliest {
+                earliest = nowMs + 1
+            }
+        }
+    }
+    if core.net.sweepState != 0 && core.net.activeCount > 0 {
+        let sweepAt = nowMs + 1
+        if earliest == 0 || sweepAt < earliest { earliest = sweepAt }
+    }
+    if core.net.hasPendingAck() {
+        let ackAt = nowMs + 1
+        if earliest == 0 || ackAt < earliest { earliest = ackAt }
+    }
+    if core.net.hasPendingRetransmit() {
+        let retxAt = nowMs + 40
+        if earliest == 0 || retxAt < earliest { earliest = retxAt }
+    }
+    if core.timerfdTablePhys != 0 {
+        let tfAt = timerfd.earliestExpireTick(core, arch.PhysMapper.newWithInvpcid(core.hhdmBase, core.hasInvpcid != 0))
+        if tfAt != 0 && (earliest == 0 || tfAt < earliest) { earliest = tfAt }
+    }
+    if core.coldVa != 0 && cold.ofRo(core)[0].posixTimersPhys != 0 {
+        let ptAt = posix_timer.earliestExpireTick(core, arch.PhysMapper.newWithInvpcid(core.hhdmBase, core.hasInvpcid != 0))
+        if ptAt != 0 && (earliest == 0 || ptAt < earliest) { earliest = ptAt }
+    }
+    if core.proxyWaiterCount > 0 && core.proxyWaitersPhys != 0 {
+        let pmW = arch.PhysMapper.newWithInvpcid(core.hhdmBase, core.hasInvpcid != 0)
+        let pw = pmW.sliceMut[tcb.ProxyWaiter](core.proxyWaitersPhys, 64)
+        for i in 0..64 {
+            if pw[i].used != 0 && pw[i].deadlineTick != 0 {
+                if earliest == 0 || pw[i].deadlineTick < earliest { earliest = pw[i].deadlineTick }
+            }
+        }
+    }
+    return earliest
+}
+
+fn setInboundSleeping(core: mut &tcb.CoreLocal, rxPeer: mut &ring.SpscRing, val: u32) {
+    arch.storeReleaseU32(mut &rxPeer.consumerSleeping, val)
+    if !core.hasPeers() { return }
+    let me = int(core.coreId)
+    let nCpus = if int(core.cpuCount) > tcb.MAX_CORES { tcb.MAX_CORES } else { int(core.cpuCount) }
+    let mp = core.peersRo()
+    for c in 0..nCpus {
+        if c != me && mp[0].peerRxPtrs[c] != 0 {
+            let rxC = arch.virtSliceMut[ring.SpscRing](mp[0].peerRxPtrs[c], 1)
+            arch.storeReleaseU32(mut &rxC[0].consumerSleeping, val)
+        }
+    }
+}
+
+pub fn anyInboundPending(core: &tcb.CoreLocal, rxPeer: &ring.SpscRing): bool {
+    if core.inboundPendingReady != 0 && core.hasPeers() {
+        let nCpus = if core.cpuCount == 0 { 1 } else if int(core.cpuCount) > tcb.MAX_CORES { tcb.MAX_CORES } else { int(core.cpuCount) }
+        let pendBase = arch.addrOf[byte](&core.peersRo()[0].inboundPending[0])
+        let nWords = (nCpus + 7) >> 3
+        for w in 0..nWords {
+            let wordSlot = arch.virtSlice[u64](pendBase + u64(w) * 8, 1)
+            if arch.loadAcquireU64(&wordSlot[0]) != 0 { return true }
+        }
+        return false
+    }
+    if !rxPeer.isEmpty() { return true }
+    if !core.hasPeers() { return false }
+    let me = int(core.coreId)
+    let nCpus = if int(core.cpuCount) > tcb.MAX_CORES { tcb.MAX_CORES } else { int(core.cpuCount) }
+    let mp = core.peersRo()
+    for c in 0..nCpus {
+        if c != me && mp[0].peerRxPtrs[c] != 0 {
+            let rxC = arch.virtSliceMut[ring.SpscRing](mp[0].peerRxPtrs[c], 1)
+            if !rxC[0].isEmpty() { return true }
+        }
+    }
+    return false
+}
+
+fn programIdleTimer(core: mut &tcb.CoreLocal, curTick: u64, earliestMs: u64, earliestTsc: u64) {
+    if core.ticklessEnabled == 0 { return }
+    if core.hasTscDeadline != 0 {
+        var targetTsc: u64 = if earliestMs == 0 { u64(0) } else { core.bootTsc + earliestMs * core.tscPerMs }
+        if earliestTsc != 0 && (targetTsc == 0 || earliestTsc < targetTsc) {
+            targetTsc = earliestTsc
+        }
+        if targetTsc != core.armedDeadlineTsc {
+            if targetTsc != 0 && core.armedDeadlineTsc != 0 && core.armedDeadlineTsc <= targetTsc {
+                return
+            }
+            core.armedDeadlineTsc = targetTsc
+            arch.setTscDeadline(targetTsc)
+        }
+    } else if earliestMs == 0 {
+        arch.setOneShotCount(0)
+    } else {
+        let delta = earliestMs - curTick
+        arch.setOneShotCount(u32((if delta > 60000 { u64(60000) } else { delta }) * 62500))
+    }
+}
+
+fn servicePowerButton(core: mut &tcb.CoreLocal) {
+    if core.coreId != 0 || !arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].acpi.pollPowerButton() { return }
+    core.serial.writeStr("[core 0] acpi: power button pressed; signaling PID 1 (SIGTERM)\n")
+    var pid1Slot: int = -1
+    for t in 0..core.tcbLoopEnd() {
+        match core.tcbPtrRo(t)[0].state {
+            tcb.TaskState.Free, tcb.TaskState.Zombie {}
+            else {
+                if core.tcbPtrRo(t)[0].id == 1 && !core.tcbPtrRo(t)[0].isThread {
+                    pid1Slot = t
+                    break
+                }
+            }
+        }
+    }
+    if pid1Slot >= 0 {
+        signals.queueSignal(core, pid1Slot, 15)
+    }
+}
+
+fn hasActiveApTask(core: &tcb.CoreLocal): bool {
+    if core.dynArenaBase == 0 || core.cpuCount <= 1 { return false }
+    let nCpus = if int(core.cpuCount) > tcb.MAX_CORES { tcb.MAX_CORES } else { int(core.cpuCount) }
+    for c in 1..nCpus {
+        if core.remoteCoreRo(c)[0].activeTaskCount > 0 {
+            return true
+        }
+    }
+    return false
+}
+
+const IDLE_POLL_MIN_SPINS: u32 = 150
+const IDLE_POLL_OVERSUB_CAP: u32 = 300
+const IDLE_POLL_SCALE_MIN: u32 = 32
+const IDLE_POLL_SCALE_MAX: u32 = 256
+
+fn idlePollScaleOf(core: &tcb.CoreLocal): u32 {
+    let s = u32(core.idlePollScale)
+    if s == 0 { return IDLE_POLL_SCALE_MAX }
+    if s < IDLE_POLL_SCALE_MIN { return IDLE_POLL_SCALE_MIN }
+    if s > IDLE_POLL_SCALE_MAX { return IDLE_POLL_SCALE_MAX }
+    return s
+}
+
+fn idlePollOverSubscribed(core: &tcb.CoreLocal): bool {
+    let nCpus = if core.cpuCount == 0 { 1 } else if int(core.cpuCount) > tcb.MAX_CORES { tcb.MAX_CORES } else { int(core.cpuCount) }
+    if nCpus <= 1 { return false }
+    let limit = u64(nCpus) * 2
+    var total = u64(core.activeTaskCount)
+    if total > limit { return true }
+    if core.dynArenaBase == 0 { return false }
+    let me = int(core.coreId)
+    for c in 0..nCpus {
+        if c == me { continue }
+        total += u64(core.remoteCoreRo(c)[0].activeTaskCount)
+        if total > limit { return true }
+    }
+    return false
+}
+
+// Effective spin budget for the adaptive idle poll: scale the role/device base
+// by the recent hit/miss scale, keep a floor for wake latency, and clamp when
+// runnable tasks across the machine exceed twice the online CPUs.
+pub fn idlePollMaxSpins(core: &tcb.CoreLocal, base: u32): u32 {
+    let scale = idlePollScaleOf(core)
+    var spins = (base * scale + 255) / 256
+    if spins < IDLE_POLL_MIN_SPINS { spins = IDLE_POLL_MIN_SPINS }
+    if idlePollOverSubscribed(core) && spins > IDLE_POLL_OVERSUB_CAP {
+        spins = IDLE_POLL_OVERSUB_CAP
+    }
+    return spins
+}
+
+pub fn idlePollNoteResult(core: mut &tcb.CoreLocal, pollWork: bool) {
+    let scale = idlePollScaleOf(core)
+    if pollWork {
+        let doubled = if scale > (IDLE_POLL_SCALE_MAX / 2) { IDLE_POLL_SCALE_MAX } else { scale * 2 }
+        core.idlePollScale = u16(doubled)
+    } else {
+        let halved = if scale > IDLE_POLL_SCALE_MIN { scale / 2 } else { IDLE_POLL_SCALE_MIN }
+        core.idlePollScale = u16(if halved < IDLE_POLL_SCALE_MIN { IDLE_POLL_SCALE_MIN } else { halved })
+        core.serviceCorePollMisses += 1
+    }
+}
+
+// Single-stack per-core adaptive idle poll (zero-waste: entered ONLY when popReadySlot() == None).
+fn serviceCoreIdlePoll(core: mut &tcb.CoreLocal, rxPeer: mut &ring.SpscRing, pm: arch.PhysMapper): bool {
+    let cd = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)
+    let pollBlk  = cd[0].blkQueue.ready && cd[0].blkQueue.freeSlotMask != 0xffff_ffff
+    let pollNvme = cd[0].nvme.ready && cd[0].nvme.localQid != 0 && cd[0].nvme.cqPhys != 0 && cd[0].nvme.freeSlotMask != 0xffff_ffff
+    let pollNet  = core.net.ready
+    let isServiceCore = (core.coreId == 0) && (core.cpuCount > 1)
+    if pollBlk {
+        let availHdr = pm.sliceMut[u16](cd[0].blkQueue.page0Phys + virtio_blk.OFF_AVAIL, 2)
+        availHdr[0] = 1
+        arch.mfence()
+    }
+    let baseSpins: u32 = if isServiceCore {
+        if pollBlk || pollNvme || pollNet { 2400 } else { 900 }
+    } else {
+        if pollBlk || pollNvme { 1200 } else { 600 }
+    }
+    // Sealed packets come and go through a process: a sleep between each two steps would
+    // cost more than all the rest.
+    let sealing  = core.net.mesh.lastWork != 0 && arch.rdtsc() -% core.net.mesh.lastWork < core.tscPerMs
+    let maxSpins = if sealing { u32(6000) } else { idlePollMaxSpins(core, baseSpins) }
+    var spins: u32 = 0
+    var pollWork = false
+    while spins < maxSpins {
+        proc.drainUrgentTlb(core)
+        if pollBlk {
+            let usedHdr32 = pm.sliceMut[u32](cd[0].blkQueue.page1Phys, 1)
+            let devUsed = u16(arch.loadAcquireU32(&usedHdr32[0]) >> 16)
+            if devUsed != cd[0].blkQueue.lastUsedIdx {
+                pollWork = true
+                break
+            }
+        }
+        if pollNvme {
+            let cqEntryVa = pm.hhdmBase + cd[0].nvme.cqPhys + u64(cd[0].nvme.cqHead) * 16 + 12
+            let dw3 = arch.mmioRead32(cqEntryVa)
+            if ((dw3 >> 16) & 1) == u32(cd[0].nvme.phase) {
+                pollWork = true
+                break
+            }
+        }
+        if anyInboundPending(core, rxPeer) {
+            pollWork = true
+            break
+        }
+        if pollNet && (core.net.hasRxPending(pm) || core.net.heldCanGo(pm)) {
+            pollWork = true
+            break
+        }
+        if core.nativeRing.active {
+            let ctrl = pm.sliceMut[lexring.RingCtrlPage](core.nativeRing.ctrlPhys, 1)
+            if arch.loadAcquireU32(&ctrl[0].sqTail) != ctrl[0].sqHead {
+                pollWork = true
+                break
+            }
+        }
+        arch.spinHint()
+        spins += 1
+    }
+    if pollBlk {
+        let availHdr = pm.sliceMut[u16](cd[0].blkQueue.page0Phys + virtio_blk.OFF_AVAIL, 2)
+        availHdr[0] = 0
+        arch.mfence()
+        let usedHdr32 = pm.sliceMut[u32](cd[0].blkQueue.page1Phys, 1)
+        let devUsed = u16(arch.loadAcquireU32(&usedHdr32[0]) >> 16)
+        if devUsed != cd[0].blkQueue.lastUsedIdx { pollWork = true }
+    }
+    core.serviceCorePollSpins += u64(spins)
+    if pollWork && isServiceCore {
+        core.serviceCorePollHits += 1
+    }
+    idlePollNoteResult(core, pollWork)
+    return pollWork
+}
+
+pub fn scheduleNext(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    rxPeer: mut &ring.SpscRing
+): never {
+    core.inCommitSection = 0
+    let pm = arch.PhysMapper.newWithInvpcid(core.hhdmBase, core.hasInvpcid != 0)
+    var idlePollStreak: u32 = 0
+    if core.irqHeld != 0 {   // the card and the inbound rings are served below
+        core.irqHeld = 0
+        core.net.dev.setRxIrq(pm, true)
+    }
+    // The thread that ran is charged before the scheduler's own work (cpuq.lxl).
+    if core.cpuRunStart != 0 { cpuq.stop(core, pm) }
+
+    while true {
+        if core.mwaitPending != 0 {
+            core.mwaitPending = 0
+            setInboundSleeping(core, rxPeer, 0)
+            let wakeTsc = if core.lastTsc > core.lastTransitionTsc { core.lastTsc } else { core.lastTransitionTsc }
+            if core.tscPerMs != 0 {
+                core.idleTscTotal += (wakeTsc -% core.lastTransitionTsc)
+                core.lastTransitionTsc = wakeTsc
+                core.idleTicks = core.idleTscTotal / core.tscPerMs
+            }
+            core.idleWakeups += 1
+        }
+        core.clearActiveSlot()
+        core.activeTcbPtr = 0
+        if core.hasPeers() {
+            let mp = core.peers()
+            if mp[0].activeUserCr3 != 0 {
+                arch.storeReleaseU64(mut &mp[0].activeUserCr3, 0)
+            }
+        }
+        proc.servicePendingGroupExit(core, txPeer, rxPeer, pm)
+        if core.nativeRing.active {
+            let ctrl = pm.sliceMut[lexring.RingCtrlPage](core.nativeRing.ctrlPhys, 1)
+            arch.storeReleaseU32(mut &ctrl[0].kernelAwake, 1)
+        }
+        if core.vfioIrqPending != 0 {
+            let pendingMask = core.vfioIrqPending
+            core.vfioIrqPending = 0
+            onVfioIrqMasked(core, txPeer, pendingMask)
+        }
+        if core.inputIrqPending != 0 {
+            core.inputIrqPending = 0
+            desktop_mod.drainPs2(core)
+        }
+        let curTick = core.syncTicksFromTsc()
+        let prevMaint = core.lastMaintTick
+        let tickChanged = (curTick != prevMaint)
+        if tickChanged {
+            core.lastMaintTick = curTick
+            cpuq.tick(core, pm)
+            if core.cpuCount > 2 {
+                if core.eevdfReadyCount < 2 {
+                    if cold.ofRo(core)[0].overloadStreak != 0 {
+                        cold.of(core)[0].overloadStreak = u32(0)
+                    }
+                } else {
+                    let cdMig = cold.of(core)
+                    cdMig[0].overloadStreak += u32(1)
+                    if cdMig[0].overloadStreak >= u32(4) && (u32(curTick) -% cdMig[0].lastMigrateTick) >= u32(8) {
+                        let _mig = proc.tryPushMigrateToIdlePeer(core, txPeer, pm, curTick)
+                    }
+                }
+            }
+            if (curTick >> 4) != (prevMaint >> 4) {
+                if core.coreId == 0 && core.pvclockActive != 0 && core.pvclockVcpuVa != 0 && core.vdsoVvarPhys != 0 {
+                    elf.syncVdsoFromPvclock(
+                        pm, core.vdsoVvarPhys, core.pvclockVcpuVa, core.pvclockWallVa, core.pvclockBootNs,
+                        core.wallClockSet, core.wallEpochOffsetNs, core.wallSlewPpm, false
+                    )
+                }
+                if core.hasSerial {
+                    pollSerialRx(core, pm)
+                } else {
+                    desktop_mod.drainPs2(core)
+                }
+                servicePowerButton(core)
+            }
+        }
+        if core.net.ready && (core.net.activeCount > 0 || core.net.hasRxPending(pm)) {
+            core.net.reclaimEthTx(pm)
+            syscall_net.pollNetwork(core, pm)
+        } else if core.net.epollNotifyCount > 0 || core.net.epollNotifyOverflow != 0 || core.hasWaiters(tcb.WAIT_CAT_NET) {
+            syscall_net.pollNetwork(core, pm)
+        }
+        proc.drainUrgentTlb(core)
+        proc.drainInboundSpsc(core, txPeer, rxPeer, pm)
+        // No thread is on this core and nothing is half done: here it stops for a kernel swap.
+        if core.swapHold != 0 { holdForSwap(core, txPeer, rxPeer, pm) }
+        if core.net.mesh.doneSeen { let _ = syscall_net.pollMeshDone(core, pm) }
+        if core.net.mesh.wakeDue { meshring.wake(mut &core.net.mesh, pm) }
+        if core.net.mesh.localWake {
+            core.net.mesh.localWake = false
+            proc.wakeLocalFutexWaiter(core, meshring.sleeper(&core.net.mesh, pm), 0, 0)
+        }
+        for lxSlot in 0..lexfs.MAX_CORE_LEXFS_SLOTS {
+            if lxSlot > 0 && core.extraLexFsSlots[lxSlot - 1] == 0 { continue }
+            let mMounted = core.lexfsPtrRo(lxSlot).mounted
+            if mMounted != 0 {
+                let mWc   = core.lexfsPtrRo(lxSlot).waitCount
+                let mMask = core.lexfsPtrRo(lxSlot).activeMask
+                let mSd   = core.lexfsPtrRo(lxSlot).shuttingDown
+                let mSs   = core.lexfsPtrRo(lxSlot).shutdownSent
+                let readyWork = (mWc > 0 && mMask != 0xffff_ffff) || (mSd != 0 && mSs == 0)
+                if readyWork && pumpLexFsQueue(core, pm, lxSlot) {
+                    proc.wakeLexFsServerIfParked(core, lxSlot)
+                }
+            }
+        }
+        proc.servicePendingGroupExit(core, txPeer, rxPeer, pm)
+        completeVirtioUsedRing(core, txPeer, pm)
+        completeNvmeCqs(core, txPeer, pm)
+        proc.serviceProxyWaiters(core, txPeer, pm, curTick)
+        if core.nativeRing.active {
+            let nrOwnerEnc = core.tcbPtr(int(core.nativeRing.ownerTcbIdx))[0].enclave
+            if drainNativeSqForCore(core, txPeer, pm, nrOwnerEnc) {
+                proc.wakeNativeRingOwnerIfParked(core)
+            }
+        }
+        if tickChanged || core.hasWaiters(tcb.WAIT_CAT_TIMER) {
+            wakeExpiredTimers(core, txPeer, curTick, tickChanged)
+            if tickChanged {
+                signals.checkAlarmTimers(core)
+            }
+        }
+        serviceEventWaiters(core, txPeer, pm, curTick)
+
+        match nextReady(core, pm) {
+            Some(nextIdx) {
+                let n = int(nextIdx)
+                match core.tcbPtr(n)[0].state {
+                    tcb.TaskState.Ready {
+                        var waitExit = false
+                        var waitCode: u64 = 0
+                        var waitSig: u64 = 0
+                        match core.tcbPtrRo(n)[0].cont {
+                            tcb.SyscallCont.WaitRemoteExit(exCode, tSig) {
+                                waitExit = true
+                                waitCode = exCode
+                                waitSig  = tSig
+                            }
+                            else {}
+                        }
+                        if waitExit {
+                            if core.tcbPtrRo(n)[0].remoteLiveCount > 0 {
+                                core.tcbPtr(n)[0].state = tcb.TaskState.Waiting
+                                continue
+                            }
+                            core.clearCont(n)
+                            proc.finishTaskOnly(core, txPeer, rxPeer, pm, n, waitCode, waitSig)
+                            continue
+                        }
+                        var termSig: u64 = 0
+                        let pendingRem = cold.getSleepTargetMonoNs(core, pm, n)
+                        if (pendingRem >> 63) != 0 {
+                            let valNs = pendingRem & u64(0x7fff_ffff_ffff_ffff)
+                            let pSys = core.tcbPtrRo(n)[0].parkedSysno
+                            let outVa = if pSys == 230 { core.tcbPtrRo(n)[0].regs.r10 } else if pSys == 35 { core.tcbPtrRo(n)[0].regs.rsi } else if pSys == 270 { core.tcbPtrRo(n)[0].regs.r8 } else { u64(0) }
+                            if outVa != 0 {
+                                var remNs = valNs
+                                if pSys == 35 || pSys == 230 {
+                                    let _us = core.syncTicksFromTsc()
+                                    var mSec: u64 = 0
+                                    var mNs: u64 = 0
+                                    fdops.readClockSecAndNs(core, 1, mut &mSec, mut &mNs)
+                                    let curMono = mSec * 1_000_000_000 + mNs
+                                    remNs = if valNs > curMono { valNs - curMono } else { u64(0) }
+                                }
+                                var remBuf: [16]byte = [0; 16]
+                                ring.putU64LE(mut &remBuf, 0, remNs / 1_000_000_000)
+                                ring.putU64LE(mut &remBuf, 8, remNs % 1_000_000_000)
+                                let _cr = uaccess.copyToUser(mut &core.pool, pm, core.tcbPtrRo(n)[0].regs.cr3, outVa, &remBuf)
+                            }
+                            cold.setSleepTargetMonoNs(core, pm, n, u64(0))
+                        }
+                        if core.tcbPtrRo(n)[0].padFault[3] != 0 && core.tcbPtrRo(n)[0].regs.rax != ~u64(3) {
+                            core.tcbPtr(n)[0].sigMask     = core.tcbPtrRo(n)[0].faultAddr
+                            core.tcbPtr(n)[0].padFault[3] = byte(0)
+                            core.tcbPtr(n)[0].faultAddr   = u64(0)
+                        }
+                        let pend = core.tcbPtr(n)[0].sigPending
+                        if core.tcbPtrRo(n)[0].replayOnWake != 0 && (pend & (u64(1) << 8)) != 0 {
+                            core.tcbPtr(n)[0].replayOnWake = byte(0)
+                        }
+                        if core.tcbPtrRo(n)[0].replayOnWake == 0 && pend != 0 {
+                            let eff = pend & (~core.tcbPtr(n)[0].sigMask | (u64(1) << 8))
+                            if eff != 0 {
+                                proc.maybePretouchRemoteSignalFrame(core, n, eff)
+                                termSig = signals.deliverPendingSignals(core, n)
+                            }
+                        }
+                        if termSig != 0 {
+                            proc.exitGroupOnly(core, txPeer, rxPeer, pm, n, 0, termSig)
+                            continue
+                        }
+                        if core.tcbPtrRo(n)[0].padFault[3] != 0 {
+                            core.tcbPtr(n)[0].sigMask     = core.tcbPtrRo(n)[0].faultAddr
+                            core.tcbPtr(n)[0].padFault[3] = byte(0)
+                            core.tcbPtr(n)[0].faultAddr   = u64(0)
+                        }
+                        if core.cpuOn != 0 { cpuq.start(core, pm, n) }
+                        proc.resumeActiveSlotDirect(core, n)
+                    }
+                    else {}
+                }
+            }
+            None {
+                // Some of the above sends: what that left to do comes before sleep.
+                if core.net.mesh.wakeDue || core.net.mesh.localWake || core.net.mesh.doneSeen { continue }
+                core.clearActiveSlot()
+                core.activeTcbPtr = 0
+                var earliestTsc: u64 = 0
+                let earliestMs = computeEarliestWakeMs(core, curTick, mut &earliestTsc)
+                if (earliestMs != 0 && earliestMs <= curTick) || (earliestTsc != 0 && core.lastTsc >= earliestTsc) {
+                    wakeExpiredTimers(core, txPeer, curTick, tickChanged || (earliestMs != 0 && earliestMs <= curTick))
+                    signals.checkAlarmTimers(core)
+                    serviceEventWaiters(core, txPeer, pm, curTick)
+                    proc.serviceProxyWaiters(core, txPeer, pm, curTick)
+                    continue
+                }
+                let cdIdle = arch.virtSlice[cold.CoreColdState](core.coldVa, 1)
+                let blkBIdle = !cdIdle[0].blkQueueB.ready || cdIdle[0].blkQueueB.freeSlotMask == 0xffff_ffff
+                let c0HasIo = (cdIdle[0].blkQueue.ready && cdIdle[0].blkQueue.freeSlotMask != 0xffff_ffff) ||
+                              (cdIdle[0].nvme.ready && cdIdle[0].nvme.localQid != 0 && cdIdle[0].nvme.freeSlotMask != 0xffff_ffff) ||
+                              core.nativeRing.active
+                let isServiceCore = (core.coreId == 0) && (core.cpuCount > 1)
+                let shouldPoll = if isServiceCore {
+                    blkBIdle && (earliestMs == 0 || earliestMs > curTick) && (hasActiveApTask(core) || c0HasIo)
+                } else {
+                    core.hvKind == 1 && core.cpuCount > 1 && core.activeTaskCount > 0 && core.tscPerUs != 0 &&
+                    blkBIdle && !core.net.ready && (earliestMs == 0 || earliestMs > curTick)
+                }
+                if shouldPoll {
+                    if serviceCoreIdlePoll(core, rxPeer, pm) {
+                        idlePollStreak += 1
+                        if idlePollStreak >= 4 {
+                            core.lastTsc = arch.rdtsc()
+                            idlePollStreak = 0
+                        }
+                        continue
+                    }
+                    idlePollStreak = 0
+                }
+                programIdleTimer(core, curTick, earliestMs, earliestTsc)
+                let canMwait = core.hasMwait != 0 && earliestTsc == 0 && (earliestMs == 0 || (earliestMs - curTick) * 1000 > 200)
+                let directRing = canMwait && core.cpuCount == 2 && core.hasPeers()
+                var wakeAddr: u64 = 0
+                var wakeExpected: u32 = 0
+                if directRing {
+                    wakeAddr = arch.addrOf[u32](&rxPeer.head)
+                    wakeExpected = arch.loadAcquireU32(&rxPeer.head)
+                } else if canMwait && core.peerTableVa != 0 && core.dynPeerBase != 0 {
+                    wakeAddr = arch.addrOf[u32](&core.peersRo()[0].wakeSeq)
+                    let wakeSlot = arch.virtSlice[u32](wakeAddr, 1)
+                    wakeExpected = arch.loadAcquireU32(&wakeSlot[0])
+                }
+                let sleepState: u32 = if canMwait && wakeAddr != 0 {
+                    if directRing { ring.SLEEP_MWAIT_RING } else { ring.SLEEP_MWAIT }
+                } else {
+                    ring.SLEEP_HLT
+                }
+                setInboundSleeping(core, rxPeer, sleepState)
+                if core.nativeRing.active {
+                    let ctrl = pm.sliceMut[lexring.RingCtrlPage](core.nativeRing.ctrlPhys, 1)
+                    arch.storeReleaseU32(mut &ctrl[0].kernelAwake, 0)
+                }
+                arch.mfence()
+                var workArrived = anyInboundPending(core, rxPeer)
+                if !workArrived && core.nativeRing.active {
+                    let ctrl = pm.sliceMut[lexring.RingCtrlPage](core.nativeRing.ctrlPhys, 1)
+                    if arch.loadAcquireU32(&ctrl[0].sqTail) != ctrl[0].sqHead {
+                        workArrived = true
+                    }
+                }
+                if workArrived {
+                    setInboundSleeping(core, rxPeer, ring.SLEEP_AWAKE)
+                    if core.nativeRing.active {
+                        let ctrl = pm.sliceMut[lexring.RingCtrlPage](core.nativeRing.ctrlPhys, 1)
+                        arch.storeReleaseU32(mut &ctrl[0].kernelAwake, 1)
+                    }
+                    continue
+                }
+                let sleepEnterTsc = if core.lastTsc > core.lastTransitionTsc { core.lastTsc } else { core.lastTransitionTsc }
+                if core.tscPerMs != 0 {
+                    core.busyTscTotal += (sleepEnterTsc -% core.lastTransitionTsc)
+                    core.lastTransitionTsc = sleepEnterTsc
+                    core.busyTicks = core.busyTscTotal / core.tscPerMs
+                }
+                if canMwait {
+                    if wakeAddr != 0 {
+                        core.mwaitAddr = wakeAddr
+                        core.mwaitExpected = wakeExpected
+                    } else if core.inboundPendingReady != 0 && core.hasPeers() {
+                        core.mwaitAddr = arch.addrOf[byte](&core.peersRo()[0].inboundPending[0])
+                        core.mwaitExpected = 0
+                    } else {
+                        core.mwaitAddr = arch.addrOf[u32](&rxPeer.head)
+                        core.mwaitExpected = arch.loadAcquireU32(&rxPeer.head)
+                    }
+                    core.mwaitHint = 0x20
+                    core.mwaitPending = 1
+                    arch.mwaitIdleRaw(arch.addrOf[tcb.CoreLocal](core))
+                }
+                let idleBefore = arch.loadAcquireU64(&core.ticks)
+                arch.waitForInterrupt()
+                setInboundSleeping(core, rxPeer, ring.SLEEP_AWAKE)
+                if core.tscPerMs != 0 {
+                    let wakeTsc = if core.lastTsc > core.lastTransitionTsc { core.lastTsc } else { core.lastTransitionTsc }
+                    core.idleTscTotal += (wakeTsc -% core.lastTransitionTsc)
+                    core.lastTransitionTsc = wakeTsc
+                    core.idleTicks = core.idleTscTotal / core.tscPerMs
+                    let _ = core.syncTicksFromTsc()
+                } else {
+                    let idleAfter = arch.loadAcquireU64(&core.ticks)
+                    if idleAfter > idleBefore {
+                        core.idleTicks += (idleAfter - idleBefore)
+                    }
+                }
+                core.idleWakeups += 1
+            }
+        }
+    }
+}

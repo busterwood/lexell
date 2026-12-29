@@ -70,7 +70,7 @@ flowchart LR
 
 ## Multi-Resolution History, Baselines & GPU Charts
 
-Point-in-time counters alone cannot tell an operator whether `p99 = 8.5 ms` or `56% CPU` is normal peak traffic or a post-deploy anomaly. LexWatch pairs a per-tenant encrypted time-series & baseline engine ([lexwatch_tsdb.lxl](lexell/kernel-poc/user/lexwatch_tsdb.lxl)) with native WebGL2 GPU charts and sparklines built directly into [LexView](LEXVIEW.md) ([layout.lxl](lexview/engine/layout.lxl)):
+Point-in-time counters alone cannot tell an operator whether `p99 = 8.5 ms` or `56% CPU` is normal peak traffic or a post-deploy anomaly. LexWatch pairs a per-tenant encrypted time-series & baseline engine ([lexwatch_tsdb.lxl](lexell/lexkernel/user/lexwatch_tsdb.lxl)) with native WebGL2 GPU charts and sparklines built directly into [LexView](LEXVIEW.md) ([layout.lxl](lexview/engine/layout.lxl)):
 
 - **Multi-Resolution Rollup Tiers:** Every `(service, metric)` automatically rolls up `10s` raw buckets (`1h`) → `1m` (`24h`) → `15m` (`7d`), selectable live via the `15m | 1h | 6h | 24h | 7d` window switcher.
 - **24-Hour Seasonal Baselines ("Normal vs. Unusual"):** Running Welford (`mean ± 2σ`) baselines per hour of day with a spike-dilution guard (`> 1.55×` baseline spikes do not widen the normal envelope) score every signal as `NORMAL`, `ELEVATED (+1.8σ)`, or `UNUSUAL (+3σ / SLA breach)` with exact sigma & multiplier badges.
@@ -181,15 +181,15 @@ Rendered here in LexView's **Obsidian** theme via the live Tenant Scope Switcher
 
 | Operational Job | Conventional External Stack | LexWatch Native Primitive | Source |
 |---|---|---|---|
-| Telemetry plumbing & agent | OpenTelemetry Collector, FluentBit, Datadog Agent | Split 25-page pinned `MAP_SHARED` SMF rings + `BatchBg` collector | [telemetry.lxl](lexell/kernel-poc/kernel/telemetry.lxl) · [lexwatch.lxl](lexell/kernel-poc/user/lexwatch.lxl) |
-| APM service maps & network metrics | Datadog APM / Infrastructure | Per-edge `NetWatchSlab` HDR histograms, L7 HTTP/PGv3 & M:N-safe `WLM` | [netwatch.lxl](lexell/kernel-poc/kernel/netwatch.lxl) · [cold.lxl](lexell/kernel-poc/kernel/cold.lxl) |
-| Crash grouping & flight recorder | Sentry / Rollbar | `PT_NOTE` BuildID, `FlightRecorder`, Smart `SymptomHash`, exponential `DAE`, `lexctl ffdc capture` | [lexwatch_ffdc.lxl](lexell/kernel-poc/user/lexwatch_ffdc.lxl) · [elf.lxl](lexell/kernel-poc/kernel/elf.lxl) |
-| Log aggregation & search | Splunk / Datadog Logs / Loki | Zero-scrape pipe + binary capture, columnar `zstd` `.lwchunk` store + 2 KiB Bloom | [lexwatch_logs.lxl](lexell/kernel-poc/user/lexwatch_logs.lxl) |
-| Continuous profiler & dashboards | Pyroscope / Grafana | Ring-0 `%rbp` + pre-parsed `.eh_frame` flat table + `LexView` `.lexsh`/`.lexd` UI | [lexwatch_prof.lxl](lexell/kernel-poc/user/lexwatch_prof.lxl) · [lexwatch_ui.lxl](lexell/kernel-poc/user/lexwatch_ui.lxl) · [lexwatch.lexsh](lexview/web/demos/lexwatch.lexsh) |
-| Domain metrics & alerting | Custom exporters + Alertmanager | Local `AF_UNIX` OTLP + `/metrics` shim, 4 SLO webhooks, AES-256-GCM dead-man's-switch | [lexwatch_edge.lxl](lexell/kernel-poc/user/lexwatch_edge.lxl) |
-| Multi-org & multi-team isolation | Separate Datadog orgs / Splunk indexes / RBAC proxies | Signed `TeamGrant.orgName`/`orgAdmin`, fail-closed RBAC, per-`(org,team)` SHAKE256 + AES-256-GCM `.lwchunk` v2 vaults & quotas | [lexwatch_tenant.lxl](lexell/kernel-poc/user/lexwatch_tenant.lxl) · [lexplex_api.lxl](lexell/kernel-poc/user/lexplex_api.lxl) |
-| Time-series history, baselines & charts | Prometheus TSDB / Datadog Anomaly Monitors / Grafana | Multi-resolution `10s/1m/15m` encrypted `.lwts` TSDB, 24h seasonal Welford baselines, native `LexView` WebGL2 `chart` & `sparkstrip` | [lexwatch_tsdb.lxl](lexell/kernel-poc/user/lexwatch_tsdb.lxl) · [layout.lxl](lexview/engine/layout.lxl) |
-| Multi-node federation & `.so`/JIT symbols | Thanos / VictoriaMetrics cluster + Parca symbolizer | 3–16 node scatter-gather peer federation (`/watch/federated/triage/...`), `/proc/<pid>/maps` `.so` + `/tmp/perf-<pid>.map` JIT symbolizer | [lexwatch_fed.lxl](lexell/kernel-poc/user/lexwatch_fed.lxl) · [lexwatch_prof.lxl](lexell/kernel-poc/user/lexwatch_prof.lxl) |
+| Telemetry plumbing & agent | OpenTelemetry Collector, FluentBit, Datadog Agent | Split 25-page pinned `MAP_SHARED` SMF rings + `BatchBg` collector | [telemetry.lxl](lexell/lexkernel/kernel/telemetry.lxl) · [lexwatch.lxl](lexell/lexkernel/user/lexwatch.lxl) |
+| APM service maps & network metrics | Datadog APM / Infrastructure | Per-edge `NetWatchSlab` HDR histograms, L7 HTTP/PGv3 & M:N-safe `WLM` | [netwatch.lxl](lexell/lexkernel/kernel/netwatch.lxl) · [cold.lxl](lexell/lexkernel/kernel/cold.lxl) |
+| Crash grouping & flight recorder | Sentry / Rollbar | `PT_NOTE` BuildID, `FlightRecorder`, Smart `SymptomHash`, exponential `DAE`, `lexctl ffdc capture` | [lexwatch_ffdc.lxl](lexell/lexkernel/user/lexwatch_ffdc.lxl) · [elf.lxl](lexell/lexkernel/kernel/elf.lxl) |
+| Log aggregation & search | Splunk / Datadog Logs / Loki | Zero-scrape pipe + binary capture, columnar `zstd` `.lwchunk` store + 2 KiB Bloom | [lexwatch_logs.lxl](lexell/lexkernel/user/lexwatch_logs.lxl) |
+| Continuous profiler & dashboards | Pyroscope / Grafana | Ring-0 `%rbp` + pre-parsed `.eh_frame` flat table + `LexView` `.lexsh`/`.lexd` UI | [lexwatch_prof.lxl](lexell/lexkernel/user/lexwatch_prof.lxl) · [lexwatch_ui.lxl](lexell/lexkernel/user/lexwatch_ui.lxl) · [lexwatch.lexsh](lexview/web/demos/lexwatch.lexsh) |
+| Domain metrics & alerting | Custom exporters + Alertmanager | Local `AF_UNIX` OTLP + `/metrics` shim, 4 SLO webhooks, AES-256-GCM dead-man's-switch | [lexwatch_edge.lxl](lexell/lexkernel/user/lexwatch_edge.lxl) |
+| Multi-org & multi-team isolation | Separate Datadog orgs / Splunk indexes / RBAC proxies | Signed `TeamGrant.orgName`/`orgAdmin`, fail-closed RBAC, per-`(org,team)` SHAKE256 + AES-256-GCM `.lwchunk` v2 vaults & quotas | [lexwatch_tenant.lxl](lexell/lexkernel/user/lexwatch_tenant.lxl) · [lexplex_api.lxl](lexell/lexkernel/user/lexplex_api.lxl) |
+| Time-series history, baselines & charts | Prometheus TSDB / Datadog Anomaly Monitors / Grafana | Multi-resolution `10s/1m/15m` encrypted `.lwts` TSDB, 24h seasonal Welford baselines, native `LexView` WebGL2 `chart` & `sparkstrip` | [lexwatch_tsdb.lxl](lexell/lexkernel/user/lexwatch_tsdb.lxl) · [layout.lxl](lexview/engine/layout.lxl) |
+| Multi-node federation & `.so`/JIT symbols | Thanos / VictoriaMetrics cluster + Parca symbolizer | 3–16 node scatter-gather peer federation (`/watch/federated/triage/...`), `/proc/<pid>/maps` `.so` + `/tmp/perf-<pid>.map` JIT symbolizer | [lexwatch_fed.lxl](lexell/lexkernel/user/lexwatch_fed.lxl) · [lexwatch_prof.lxl](lexell/lexkernel/user/lexwatch_prof.lxl) |
 
 ---
 
@@ -202,13 +202,13 @@ Everything runs locally on a single Linux workstation with zero root privileges 
 lexell/compiler/build.sh
 
 # 2. Launch the interactive live LexWatch + LexView WebGL2 triage UI
-python3 lexell/kernel-poc/tools/demo_lexwatch.py --port 8099
+python3 lexell/lexkernel/tools/demo_lexwatch.py --port 8099
 # Open http://127.0.0.1:8099/lexwatch.html
 # Try clicking services in the topology rail, switching views, typing
 # "10.198.42.207" or "ORD-77319044821" in the Bloom search bar, or clicking "Capture FFDC".
 
 # 3. Re-capture all 8 real WebGL2 screenshots headlessly via Chromium
-python3 lexell/kernel-poc/tools/demo_lexwatch.py --screenshots lexell/docs/lexwatch/img
+python3 lexell/lexkernel/tools/demo_lexwatch.py --screenshots lexell/docs/lexwatch/img
 ```
 
 ---
@@ -219,46 +219,46 @@ Every phase has an independent, deterministic single-machine test suite (injecta
 
 ```bash
 # Kernel ABI, 718 _Static_asserts & module DAG tier verification
-python3 lexell/kernel-poc/tests/verify_abi.py
+python3 lexell/lexkernel/tests/verify_abi.py
 
 # Phase 1: Split SMF rings, 100k flood isolation, 0 LOCK/XCHG & unified collector pipeline
-python3 lexell/kernel-poc/tests/test_lexwatch_ring.py
+python3 lexell/lexkernel/tests/test_lexwatch_ring.py
 
 # Phase 2: L4/L7 HTTP+PGv3, HDR histograms, sIdx>=512, M:N WLM & LWN1 slab export
-python3 lexell/kernel-poc/tests/test_lexwatch_net_wlm.py
+python3 lexell/lexkernel/tests/test_lexwatch_net_wlm.py
 
 # Phase 3: ELF BuildID, PTE_MMIO-safe copyFromUserRamNoAlloc, pipe tail peek & DAE/FFDC
-python3 lexell/kernel-poc/tests/test_lexwatch_ffdc.py
+python3 lexell/lexkernel/tests/test_lexwatch_ffdc.py
 
 # Phase 4: Zero-scrape pipes, 25.9x zstd columnar chunks, 2 KiB Bloom (0% FN, 96% skip) & disk reload
-python3 lexell/kernel-poc/tests/test_lexwatch_logs.py
+python3 lexell/lexkernel/tests/test_lexwatch_logs.py
 
 # Phase 5: Ring-0 %rbp walk, .eh_frame flat table on -O2 -fomit-frame-pointer & PIE, LexView parse gate
-python3 lexell/kernel-poc/tests/test_lexwatch_prof_ui.py
+python3 lexell/lexkernel/tests/test_lexwatch_prof_ui.py
 
 # Phase 6: AF_UNIX OTLP/HTTP, /metrics scrape, 4 SLO webhooks & AES-256-GCM CSPRNG dead-man's-switch
-python3 lexell/kernel-poc/tests/test_lexwatch_edge.py
+python3 lexell/lexkernel/tests/test_lexwatch_edge.py
 
 # Multi-Org & Multi-Team Separation: PQC TeamGrant orgName/orgAdmin, 403 RBAC, AES-256-GCM v2 vaults & quotas
-python3 lexell/kernel-poc/tests/test_lexwatch_multitenant.py
+python3 lexell/lexkernel/tests/test_lexwatch_multitenant.py
 
 # Multi-Resolution TSDB, 24h Seasonal Baselines, Encrypted .lwts & Live HTTP Probe GPU Charts
-python3 lexell/kernel-poc/tests/test_lexwatch_tsdb.py
+python3 lexell/lexkernel/tests/test_lexwatch_tsdb.py
 
 # 100% Real Production Daemon E2E (zero synthetic fixtures: live HTTP + real SIGABRT ELF + OTLP AF_UNIX + cold restart reload)
-python3 lexell/kernel-poc/tests/test_lexwatch_live_e2e.py
+python3 lexell/lexkernel/tests/test_lexwatch_live_e2e.py
 
 # 3-Node Multi-Tenant Cluster Federation (3 live daemons, deduped cross-node SymptomHash, 403 cross-org, graceful node outage)
-python3 lexell/kernel-poc/tests/test_lexwatch_federation.py
+python3 lexell/lexkernel/tests/test_lexwatch_federation.py
 
 # Real LexPlex <-> LexWatch Wire Integration (actual lexplex_runtime.watchNotifyTenant/Post/Revoke + HMAC-V2 + node-wide shares)
-python3 lexell/kernel-poc/tests/test_lexwatch_lexplex_wire.py
+python3 lexell/lexkernel/tests/test_lexwatch_lexplex_wire.py
 
 # Real Live QEMU/KVM Boot Gate on LexKernel (SYS_LEXELL_WATCH_ATTACH/CTL, hardware SIGSEGV, 14 APIC timer ticks, zero leaked pages)
-python3 lexell/kernel-poc/tests/test_lexwatch_qemu.py
+python3 lexell/lexkernel/tests/test_lexwatch_qemu.py
 
 # Full kernel subsystem regression suite (includes syscall compatibility doc check)
-python3 lexell/kernel-poc/tests/test_kernel_subsystems.py
+python3 lexell/lexkernel/tests/test_kernel_subsystems.py
 ```
 
 ---

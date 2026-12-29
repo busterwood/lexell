@@ -168,10 +168,10 @@ export LXL_LIB="$PWD/lexell/lib"
 
 # Build a 512 MiB LexOS desktop image (rootless: FAT32 via make_fat32_esp.py,
 # ext4 via mke2fs -d, GPT via sfdisk)
-bash lexell/kernel-poc/scripts/build_lexos_image.sh \
+bash lexell/lexkernel/scripts/build_lexos_image.sh \
   --size 512M --mode desktop --resolution 1280x800x32 \
   --out /tmp/lexos.img
-bash lexell/kernel-poc/scripts/build_lexos_image.sh --check --out /tmp/lexos.img
+bash lexell/lexkernel/scripts/build_lexos_image.sh --check --out /tmp/lexos.img
 ```
 
 Write the image to a USB stick (replace `/dev/sdX` with the whole stick, not a
@@ -191,7 +191,7 @@ BusyBox port, the Lexell commands and this branch's LexUI apps from source.
 on both FAT partitions (`EFI System` and `LEXCFG`) and the required rootfs
 binaries.
 
-Run the live desktop gate from `lexell/kernel-poc`:
+Run the live desktop gate from `lexell/lexkernel`:
 
 ```sh
 python3 tests/test_kvm_lexdesk.py             # unprivileged boot, OCR/pixels, clean ACPI poweroff
@@ -325,7 +325,7 @@ flowchart LR
   `/usr/{lib,bin,share}` to `/mnt/usr/...` so all dynamic partition-2 apps
   launch cleanly while keeping `initrd.tar` 100% static.
 - **Reproducible DP 1.4 MST appliance builder (implemented).**
-  `lexell/kernel-poc/configs/mst_amdgpu.config` and
+  `lexell/lexkernel/configs/mst_amdgpu.config` and
   `scripts/build_mst_appliance.sh` build a deterministic static PID-1
   `modeset_helper` initramfs (`mst-initrd.cpio.gz`) and minimal `drm/amdgpu`
   kernel (`mst-vmlinuz`, bundled via `build_lexos_image.sh --with-mst-appliance`).
@@ -344,7 +344,7 @@ flowchart LR
 
 ## More documentation
 
-- [LexOS & LexDesk technical reference](lexell/kernel-poc/docs/LEXDESK.md) —
+- [LexOS & LexDesk technical reference](lexell/lexkernel/docs/LEXDESK.md) —
   image layout, `lexinit`, `lexpkg`/LexCAS, `/dev/fb0`/`/dev/ps2raw`/`/run/lexinput.sock`/`/dev/lexlink0`,
   verification gates and implementation invariants.
 - [LexKernel](LEXKERNEL.md) — the shared-nothing kernel underneath.

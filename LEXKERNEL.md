@@ -179,35 +179,35 @@ Every commit compiles directly with Lexell (`0` GCC required for the kernel) and
 
 ```bash
 # Run any unmodified Linux binary on LexKernel in one command (auto-stages ldd closure)
-lexell/kernel-poc/scripts/lexkernel-run --cpus 2 --mem 512M /usr/bin/env
+lexell/lexkernel/scripts/lexkernel-run --cpus 2 --mem 512M /usr/bin/env
 
 # Run public readiness gates (MAP_SHARED writeback, cache reclaim, deterministic OOM, lexkernel-run)
-python3 lexell/kernel-poc/tests/test_public_readiness.py
+python3 lexell/lexkernel/tests/test_public_readiness.py
 
 # Run hard power-loss durability gate (QEMU SIGKILL mid-write + JBD2 replay + e2fsck)
-python3 lexell/kernel-poc/tests/test_power_loss_durability.py
+python3 lexell/lexkernel/tests/test_power_loss_durability.py
 
 # Run adversarial WAN packet-parser fuzzer against Ring-0 net.lxl
-python3 lexell/kernel-poc/tests/test_net_packet_fuzz.py
+python3 lexell/lexkernel/tests/test_net_packet_fuzz.py
 
 # Run single-server live QEMU/KVM verification gates (core, NUMA, 72-vCPU, resource managers)
-python3 lexell/kernel-poc/tests/test_kvm_e2e.py
+python3 lexell/lexkernel/tests/test_kvm_e2e.py
 
 # Run unmodified Go, PostgreSQL, Node.js & 16-core scaling tests
-python3 lexell/kernel-poc/tests/test_server_software.py
+python3 lexell/lexkernel/tests/test_server_software.py
 
 # Run bare-metal PCIe NVMe + hardware-fenced Intel Ethernet driver test
-python3 lexell/kernel-poc/tests/test_bare_metal.py
+python3 lexell/lexkernel/tests/test_bare_metal.py
 
 # Run 8-runtime head-to-head LexKernel vs. Linux 7.3.6 KVM benchmarks
-python3 lexell/kernel-poc/benchmarks/run_runtimes_vs_linux.py
+python3 lexell/lexkernel/benchmarks/run_runtimes_vs_linux.py
 
 # Build and test a pure-UEFI USB stick image (stacked user-space ext4 over user-space USB storage)
-bash lexell/kernel-poc/scripts/build_usb_image.sh /tmp/lexell-usb.img
-python3 lexell/kernel-poc/tests/test_usb_boot.py
+bash lexell/lexkernel/scripts/build_usb_image.sh /tmp/lexell-usb.img
+python3 lexell/lexkernel/tests/test_usb_boot.py
 
 # Test the LexOS supervisor (watchdog, crash-loop protection & sibling guardian)
-python3 lexell/kernel-poc/tests/test_lexdesk_lexinit.py
+python3 lexell/lexkernel/tests/test_lexdesk_lexinit.py
 ```
 
 ---
@@ -222,7 +222,7 @@ python3 lexell/kernel-poc/tests/test_lexdesk_lexinit.py
 6. **[Linux Binary Compatibility (211 Syscalls) & Runtime Benchmarks](lexell/docs/lexkernel/linux-compatibility.md)** · **[Syscall Compatibility Map](lexell/docs/lexkernel/syscall-compatibility.md)**
 7. **[Tickless Idle, Sub-Millisecond Cloud Boot, Modular Server Profile & Built-In `LexVM`](lexell/docs/lexkernel/power-cloud-and-vm.md)**
 8. **[Full Verification & Live KVM Gate Matrix](lexell/docs/lexkernel/verification-and-gates.md)** · **[LexPlex Multi-Server Platform](LEXPLEX.md)** · **[Developer Experience, `lexctl` & Multi-Team Enclaves](lexell/docs/lexplex/developer-experience-and-teams.md)**
-9. **[LexDesk & LexOS: Native Desktop on LexellKernel](LEXDESK.md)** — bootable UEFI/GPT image, pure-Lexell `lexinit` supervisor, `lexpkg`/LexCAS, user-space input & multi-head display ([technical reference](lexell/kernel-poc/docs/LEXDESK.md)).
+9. **[LexDesk & LexOS: Native Desktop on LexellKernel](LEXDESK.md)** — bootable UEFI/GPT image, pure-Lexell `lexinit` supervisor, `lexpkg`/LexCAS, user-space input & multi-head display ([technical reference](lexell/lexkernel/docs/LEXDESK.md)).
 10. **[Security Model, Threat Boundaries & Known Limits](lexell/docs/lexkernel/security-and-limits.md)** — verified CPU mitigations (`SMEP`/`UMIP`/`PCID`/`NXE`, HHDM `uaccess`, `seccomp-bpf`, `LexVFIO` IOMMU), mandatory post-quantum signing, threat scope, and honest compatibility matrix.
 11. **[Networking: Who Can Reach What, DNS, Encryption and `LexWire`](lexell/docs/lexplex/networking-and-lexwire.md)** · **[Team Shares: CPU, Disk and Network](lexell/docs/lexplex/team-shares.md)**
 12. **[LexWatch: Hardened Zero-Agent Observability](LEXWATCH.md)** — Ring-0 split SMF telemetry rings (`SYS_LEXELL_WATCH_ATTACH`/`CTL`), zero-lock L4/L7 golden signals & M:N-safe `WLM` attribution, `PTE_MMIO`-safe `%rbp` walks, `DAE`/`FFDC` crash deduplication, and `BatchBg` triage console.

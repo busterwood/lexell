@@ -183,13 +183,13 @@ Every commit automatically tests LexPlex across **1,000 simulated crash and netw
 
 ```bash
 # Run all 12 live multi-server LexPlex cluster tests + 1,000-run fault simulation (Gates 47–52, 56–57, 59, 61–62)
-python3 lexell/kernel-poc/tests/test_lexplex_3node.py
+python3 lexell/lexkernel/tests/test_lexplex_3node.py
 
 # Run unmodified Go 1.27, PostgreSQL 18.7, Node.js v26.14 & 16-core routing tests
-python3 lexell/kernel-poc/tests/test_server_software.py
+python3 lexell/lexkernel/tests/test_server_software.py
 
 # Run bare-metal hardware driver & physical switch failover tests
-python3 lexell/kernel-poc/tests/test_bare_metal.py
+python3 lexell/lexkernel/tests/test_bare_metal.py
 ```
 
 ---
@@ -204,6 +204,6 @@ For systems and infrastructure engineers who want wire layouts, consensus invari
 4. **[Networking: Who Can Reach What, DNS, Encryption and `LexWire`](lexell/docs/lexplex/networking-and-lexwire.md)** · **[Team Shares: CPU, Disk and Network](lexell/docs/lexplex/team-shares.md)**
 5. **[Embedded Raft Control Plane, Dynamic 3..16 Scaling & Post-Quantum Security](lexell/docs/lexplex/control-plane-and-security.md)**
 6. **[Blast-Radius Cluster Sizing & Horizontal Multi-Cluster Scaling](lexell/docs/lexplex/blast-radius-clusters.md)**
-7. **[Developer Experience, `lexctl` & Multi-Team Enclaves](lexell/docs/lexplex/developer-experience-and-teams.md)** · *[Engineering Spec](lexell/kernel-poc/docs/LEXPLEX_PQC_TEAMS_DX.md)*
+7. **[Developer Experience, `lexctl` & Multi-Team Enclaves](lexell/docs/lexplex/developer-experience-and-teams.md)** · *[Engineering Spec](lexell/lexkernel/docs/LEXPLEX_PQC_TEAMS_DX.md)*
 8. **[LexKernel Overview](LEXKERNEL.md)** & **[Full Verification Matrix (Gates 0–62)](lexell/docs/lexkernel/verification-and-gates.md)**
 9. **[LexWatch: Zero-Agent Observability for Linux & Lexell Workloads](LEXWATCH.md)** — split SMF rings, M:N-safe WLM delay attribution, `DAE`/`FFDC` crash deduplication (`lexctl ffdc capture`), Bloom-indexed `zstd` logs, `.eh_frame` profiling, multi-organisation & multi-team encrypted vaults (`lexctl watch`), and live `LexView` triage UI.

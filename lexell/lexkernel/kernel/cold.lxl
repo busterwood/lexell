@@ -1,0 +1,1072 @@
+// kernel/cold.lxl -- Per-core cold/device-only state slab (boot-carved at CoreLocal + CORE_COLD_OFFSET).
+//
+// Keeps low-frequency hardware, error-capture, display, console, and remote-overflow
+// structures out of the hot CoreLocal cache footprint (44.8 KiB -> ~19 KiB) with zero
+// extra physical memory allocated (carved inside each core's existing 256 KiB arena
+// at [32768..65536), already zeroed by boot.S before bspMain/ap1Main).
+import "arch"
+import "./tcb"
+import "./pipe"
+import "./ffdc"
+import "./virtio_blk"
+import "./nvme"
+import "./acpi"
+import "./iommu"
+import "./vfio"
+import "./wlm"
+import "./uaccess"
+import "./telemetry"
+import "./netwatch"
+import "./rng"
+
+pub const MAX_SHARED_FILE_MAPS: int = 16
+pub const MAX_SHARED_FILE_MMAP_BYTES: u64 = 16 * 1024 * 1024
+
+pub type SharedFileMap = extern value record {
+    pub vaddr: u64
+    pub length: u64
+    pub fileOff: u64
+    pub writeCap: u64
+    pub cr3: u64
+    pub ino: u32
+    pub mmSlot: u16
+    pub active: byte
+    pub ownerCore: byte
+    pub ownerSlot: byte
+    pub lid: byte
+    pub pad: [6]byte
+}
+
+// Core 0's VIP publication in flight (kernel/vippub.lxl).
+pub type VipPublish = extern value record {
+    pub oldTable: u64           // freed once no core is awaited
+    pub pendingExt: u64         // an extzone table under construction
+    pub awaiting: tcb.CoreMask
+    pub epoch: u32
+    pub seq: u32
+    pub callerSlot: u16
+    pub callerCore: byte
+    pub active: byte
+    pub ext: byte               // oldTable is an extzone table
+    pub pad: [7]byte
+}
+
+pub type CoreColdState = extern value record {
+    pub ffdc: ffdc.FfdcRing
+    pub acpi: acpi.AcpiInfo
+    pub iommu: iommu.CoreIommu
+    pub vfio: vfio.CoreVfio
+    pub vfioExtraDevs: [4]vfio.VfioDevSlot
+    pub nvme: nvme.CoreNvme
+    pub blkQueue: virtio_blk.CoreBlkQueue
+    pub blkQueueB: virtio_blk.CoreBlkQueue
+    pub fb: tcb.CoreFb
+    pub fbCount: u32
+    pub padFbHeads: u32
+    pub fbHeads: [4]tcb.FbHead
+    pub lpar: tcb.CoreLpar
+    pub ps2: tcb.CorePs2
+    pub ttyRxHead: u32
+    pub ttyRxTail: u32
+    pub ttyLineCount: u32
+    pub interactiveMode: bool
+    pub hostnameLen: byte
+    pub padCold: [2]byte
+    pub ttyRxBuf: [256]byte
+    pub hostname: [64]byte
+    pub pipeWriterQueues: [16][32]pipe.ParkedRemoteWriter
+    pub ffdcLbr: ffdc.FfdcLbrRing
+    pub sharedFileMapCount: u32
+    pub padSharedFileMaps: u32
+    pub sharedFileMaps: [16]SharedFileMap
+    pub userCrashes: ffdc.UserCrashRing
+    pub overloadStreak: u32
+    pub lastMigrateTick: u32
+    pub threadMigrations: u32
+    pub padMigrate: u32
+    pub vipPublish: VipPublish
+    pub telemetry: telemetry.CoreTelemetry
+    pub netwatch: netwatch.CoreNetWatch
+    pub rng: rng.CoreRng
+    pub vfsTimesPhys: u64
+    pub pidfdTablePhys: u64
+    pub sigInfoPhys: u64
+    pub posixTimersPhys: u64
+    pub taskAuxDirPhys: u64
+    pub lexfsOpenInoPhys: u64
+    pub pipePktPhys: [16]u64
+    pub vfsFlocksPhys: u64
+    pub vfsFcntlLocksPhys: u64
+    pub inotifyPhys: u64
+}
+
+pub const COPY_BUF_CAP: int = 3584
+
+pub type CopyState = value record {
+    pub active: byte
+    pub isSendfile: byte
+    pub hasInOff: byte
+    pub hasOutOff: byte
+    pub phase: byte
+    pub inKind: byte
+    pub outKind: byte
+    pub padByte: byte
+    pub inFd: u32
+    pub outFd: u32
+    pub totalRem: u64
+    pub copied: u64
+    pub inOff: u64
+    pub outOff: u64
+    pub inOffPtrVa: u64
+    pub outOffPtrVa: u64
+    pub origInOff: u64
+    pub origOutOff: u64
+    pub lastErr: u64
+    pub chunkLen: u32
+    pub chunkRead: u32
+    pub buf: [3584]byte
+}
+
+pub const MAX_LEXFS_OPEN_INOS: int = 512
+
+pub type LexFsOpenInoEntry = value record {
+    pub ino: u32
+    pub refs: u16
+    pub lid: byte
+    pub flags: byte
+}
+
+pub type TaskAux = value record {
+    pub rseqAbiVa: u64
+    pub capEff: u64
+    pub capPerm: u64
+    pub capInh: u64
+    pub cpuAffinity: u64
+    pub dataLimitCur: u64
+    pub dataLimitMax: u64
+    pub fdHighOffL0Phys: u64
+    pub copyStatePhys: u64
+    pub copyChunkRes: u64
+    pub nofileCur: u32
+    pub nofileMax: u32
+    pub rseqLen: u32
+    pub rseqSig: u32
+    pub vtIntMs: u32
+    pub vtRemMs: u32
+    pub profIntMs: u32
+    pub profRemMs: u32
+    pub pdeathSig: byte
+    pub schedPolicy: byte
+    pub schedPriority: byte
+    pub rseqRegistered: byte
+    pub nofileValid: byte
+    pub capValid: byte
+    pub affinityValid: byte
+    pub dataLimitValid: byte
+    pub sleepTargetMonoNs: u64
+}
+
+pub fn emptyTaskAux(): TaskAux {
+    return TaskAux{
+        rseqAbiVa: 0, capEff: 0, capPerm: 0, capInh: 0, cpuAffinity: 0,
+        dataLimitCur: 0, dataLimitMax: 0,
+        fdHighOffL0Phys: 0, copyStatePhys: 0, copyChunkRes: 0,
+        nofileCur: 0, nofileMax: 0, rseqLen: 0, rseqSig: 0,
+        vtIntMs: 0, vtRemMs: 0, profIntMs: 0, profRemMs: 0,
+        pdeathSig: 0, schedPolicy: 0, schedPriority: 0, rseqRegistered: 0,
+        nofileValid: 0, capValid: 0, affinityValid: 0, dataLimitValid: 0, sleepTargetMonoNs: 0
+    }
+}
+
+pub fn getTaskAux(core: &tcb.CoreLocal, pm: arch.PhysMapper, slot: int): TaskAux {
+    if core.coldVa == 0 || slot < 0 || slot >= tcb.MAX_TCBS_LIMIT { return emptyTaskAux() }
+    let dirPhys = ofRo(core)[0].taskAuxDirPhys
+    if dirPhys == 0 { return emptyTaskAux() }
+    let dir = pm.sliceMut[u64](dirPhys, 128)
+    let pagePhys = dir[slot >> 5]
+    if pagePhys == 0 { return emptyTaskAux() }
+    return pm.sliceMut[TaskAux](pagePhys, 32)[slot & 31]
+}
+
+pub fn ensureTaskAux(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, slot: int): bool {
+    if core.coldVa == 0 || slot < 0 || slot >= tcb.MAX_TCBS_LIMIT { return false }
+    if ofRo(core)[0].taskAuxDirPhys == 0 {
+        match core.pool.allocZeroed(pm) {
+            Some(p) { of(core)[0].taskAuxDirPhys = p }
+            None    { return false }
+        }
+    }
+    let dir = pm.sliceMut[u64](ofRo(core)[0].taskAuxDirPhys, 128)
+    let dIdx = slot >> 5
+    if dir[dIdx] == 0 {
+        match core.pool.allocZeroed(pm) {
+            Some(p) { dir[dIdx] = p }
+            None    { return false }
+        }
+    }
+    return true
+}
+
+pub fn taskAuxPtr(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, slot: int): mut &[TaskAux] {
+    let dir = pm.sliceMut[u64](ofRo(core)[0].taskAuxDirPhys, 128)
+    let pagePhys = dir[slot >> 5]
+    let arr = pm.sliceMut[TaskAux](pagePhys, 32)
+    return arch.virtSliceMut[TaskAux](arch.addrOf[TaskAux](&arr[slot & 31]), 1)
+}
+
+pub fn nofileCurLimit(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int): int {
+    let owner = core.fdOwner(idx)
+    let aux = getTaskAux(core, pm, owner)
+    if aux.nofileValid == 0 { return tcb.MAX_FDS }
+    if aux.nofileCur == u32(0xffff_ffff) || aux.nofileCur > u32(tcb.MAX_FDS) { return tcb.MAX_FDS }
+    return int(aux.nofileCur)
+}
+
+fn freeFdHighOffTree(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, l0Phys: u64) {
+    if l0Phys == 0 { return }
+    let l0 = pm.sliceMut[u64](l0Phys, 512)
+    for i in 0..512 {
+        if l0[i] != 0 {
+            core.pool.freeFrame(pm, l0[i])
+            l0[i] = 0
+        }
+    }
+    core.pool.freeFrame(pm, l0Phys)
+}
+
+pub fn getFdHighOff32(core: &tcb.CoreLocal, pm: arch.PhysMapper, ownerSlot: int, fd: int): u32 {
+    if fd < 0 || fd >= tcb.MAX_FDS { return 0 }
+    let aux = getTaskAux(core, pm, ownerSlot)
+    if aux.fdHighOffL0Phys == 0 { return 0 }
+    let l0 = pm.sliceMut[u64](aux.fdHighOffL0Phys, 512)
+    let d = fd >> 10
+    if d >= 512 || l0[d] == 0 { return 0 }
+    return pm.sliceMut[u32](l0[d], 1024)[fd & 1023]
+}
+
+pub fn setFdHighOff32(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, ownerSlot: int, fd: int, hi: u32) {
+    if fd < 0 || fd >= tcb.MAX_FDS { return }
+    let aux = getTaskAux(core, pm, ownerSlot)
+    if aux.fdHighOffL0Phys == 0 {
+        if hi == 0 { return }
+        if !ensureTaskAux(core, pm, ownerSlot) { return }
+        match core.pool.allocZeroed(pm) {
+            Some(p) { taskAuxPtr(core, pm, ownerSlot)[0].fdHighOffL0Phys = p }
+            None    { return }
+        }
+    }
+    let l0Phys = getTaskAux(core, pm, ownerSlot).fdHighOffL0Phys
+    if l0Phys == 0 { return }
+    let l0 = pm.sliceMut[u64](l0Phys, 512)
+    let d = fd >> 10
+    if d >= 512 { return }
+    if l0[d] == 0 {
+        if hi == 0 { return }
+        match core.pool.allocZeroed(pm) {
+            Some(p) { l0[d] = p }
+            None    { return }
+        }
+    }
+    pm.sliceMut[u32](l0[d], 1024)[fd & 1023] = hi
+}
+
+pub fn ensureTaskCopyState(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, slot: int): u64 {
+    if !ensureTaskAux(core, pm, slot) { return 0 }
+    let existing = getTaskAux(core, pm, slot).copyStatePhys
+    if existing != 0 { return existing }
+    var cp: u64 = 0
+    match core.pool.allocZeroed(pm) {
+        Some(f) { cp = f }
+        None    { return 0 }
+    }
+    taskAuxPtr(core, pm, slot)[0].copyStatePhys = cp
+    return cp
+}
+
+pub fn freeTaskCopyState(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, slot: int) {
+    if core.coldVa == 0 || ofRo(core)[0].taskAuxDirPhys == 0 { return }
+    let aux = getTaskAux(core, pm, slot)
+    if aux.copyStatePhys != 0 || aux.copyChunkRes != 0 {
+        if aux.copyStatePhys != 0 {
+            core.pool.freeFrame(pm, aux.copyStatePhys)
+        }
+        let p = taskAuxPtr(core, pm, slot)
+        p[0].copyStatePhys = u64(0)
+        p[0].copyChunkRes = u64(0)
+    }
+}
+
+pub fn lexfsOpenInoAdd(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, lid: byte, ino: u32) {
+    if core.coldVa == 0 || ino == 0 { return }
+    if ofRo(core)[0].lexfsOpenInoPhys == 0 {
+        match core.pool.allocZeroed(pm) {
+            Some(p) { of(core)[0].lexfsOpenInoPhys = p }
+            None    { return }
+        }
+    }
+    let arr = pm.sliceMut[LexFsOpenInoEntry](ofRo(core)[0].lexfsOpenInoPhys, MAX_LEXFS_OPEN_INOS)
+    var freeSlot = -1
+    for i in 0..MAX_LEXFS_OPEN_INOS {
+        if arr[i].refs == u16(0) {
+            if freeSlot < 0 { freeSlot = i }
+        } else if arr[i].ino == ino && arr[i].lid == lid {
+            if arr[i].refs < u16(65535) { arr[i].refs += u16(1) }
+            return
+        }
+    }
+    if freeSlot >= 0 {
+        arr[freeSlot] = LexFsOpenInoEntry{ ino: ino, refs: u16(1), lid: lid, flags: byte(0) }
+    }
+}
+
+pub fn lexfsOpenInoDec(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, lid: byte, ino: u32): bool {
+    if core.coldVa == 0 || ino == 0 { return false }
+    let phys = ofRo(core)[0].lexfsOpenInoPhys
+    if phys == 0 { return false }
+    let arr = pm.sliceMut[LexFsOpenInoEntry](phys, MAX_LEXFS_OPEN_INOS)
+    for i in 0..MAX_LEXFS_OPEN_INOS {
+        if arr[i].refs > u16(0) && arr[i].ino == ino && arr[i].lid == lid {
+            arr[i].refs -= u16(1)
+            if arr[i].refs == u16(0) {
+                let wasUnlinked = (arr[i].flags & byte(1)) != 0
+                arr[i] = LexFsOpenInoEntry{ ino: u32(0), refs: u16(0), lid: byte(0), flags: byte(0) }
+                return wasUnlinked
+            }
+            return false
+        }
+    }
+    return false
+}
+
+pub fn lexfsOpenInoMarkUnlinked(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, lid: byte, ino: u32): bool {
+    if core.coldVa == 0 || ino == 0 { return false }
+    let phys = ofRo(core)[0].lexfsOpenInoPhys
+    if phys == 0 { return false }
+    let arr = pm.sliceMut[LexFsOpenInoEntry](phys, MAX_LEXFS_OPEN_INOS)
+    for i in 0..MAX_LEXFS_OPEN_INOS {
+        if arr[i].refs > u16(0) && arr[i].ino == ino && arr[i].lid == lid {
+            arr[i].flags |= byte(1)
+            return true
+        }
+    }
+    return false
+}
+
+pub fn clearTaskAux(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, slot: int) {
+    if core.coldVa == 0 || slot < 0 || slot >= tcb.MAX_TCBS_LIMIT { return }
+    let dirPhys = ofRo(core)[0].taskAuxDirPhys
+    if dirPhys == 0 { return }
+    let dir = pm.sliceMut[u64](dirPhys, 128)
+    let pagePhys = dir[slot >> 5]
+    if pagePhys == 0 { return }
+    let aux = pm.sliceMut[TaskAux](pagePhys, 32)[slot & 31]
+    freeFdHighOffTree(core, pm, aux.fdHighOffL0Phys)
+    if aux.copyStatePhys != 0 {
+        core.pool.freeFrame(pm, aux.copyStatePhys)
+    }
+    pm.sliceMut[TaskAux](pagePhys, 32)[slot & 31] = emptyTaskAux()
+}
+
+pub fn onForkTaskAux(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, childIdx: int, parentIdx: int) {
+    if core.coldVa == 0 || ofRo(core)[0].taskAuxDirPhys == 0 { return }
+    let pAux = getTaskAux(core, pm, parentIdx)
+    let copyHiOff = pAux.fdHighOffL0Phys != 0 && core.fdOwner(childIdx) == childIdx
+    if pAux.nofileValid == 0 && pAux.capValid == 0 && pAux.affinityValid == 0 &&
+       pAux.dataLimitValid == 0 && pAux.schedPolicy == 0 && pAux.schedPriority == 0 && !copyHiOff {
+        return
+    }
+    if !ensureTaskAux(core, pm, childIdx) { return }
+    if true {
+        let c = taskAuxPtr(core, pm, childIdx)
+        c[0] = emptyTaskAux()
+        c[0].nofileCur      = pAux.nofileCur
+        c[0].nofileMax      = pAux.nofileMax
+        c[0].nofileValid    = pAux.nofileValid
+        c[0].dataLimitCur   = pAux.dataLimitCur
+        c[0].dataLimitMax   = pAux.dataLimitMax
+        c[0].dataLimitValid = pAux.dataLimitValid
+        c[0].capEff         = pAux.capEff
+        c[0].capPerm        = pAux.capPerm
+        c[0].capInh         = pAux.capInh
+        c[0].capValid       = pAux.capValid
+        c[0].cpuAffinity    = pAux.cpuAffinity
+        c[0].affinityValid  = pAux.affinityValid
+        c[0].schedPolicy    = pAux.schedPolicy
+        c[0].schedPriority  = pAux.schedPriority
+    }
+    if copyHiOff {
+        var clonedL0: u64 = 0
+        match core.pool.allocZeroed(pm) {
+            Some(cl0Phys) {
+                clonedL0 = cl0Phys
+                let pL0 = pm.sliceMut[u64](pAux.fdHighOffL0Phys, 512)
+                let cL0 = pm.sliceMut[u64](cl0Phys, 512)
+                for d in 0..512 {
+                    if pL0[d] != 0 {
+                        match core.pool.allocZeroed(pm) {
+                            Some(cl1Phys) {
+                                cL0[d] = cl1Phys
+                                let src = pm.sliceMut[u32](pL0[d], 1024)
+                                let dst = pm.sliceMut[u32](cl1Phys, 1024)
+                                for j in 0..1024 { dst[j] = src[j] }
+                            }
+                            None {}
+                        }
+                    }
+                }
+            }
+            None {}
+        }
+        if clonedL0 != 0 {
+            taskAuxPtr(core, pm, childIdx)[0].fdHighOffL0Phys = clonedL0
+        }
+    }
+}
+
+pub fn onExecTaskAux(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int) {
+    if core.coldVa == 0 || ofRo(core)[0].taskAuxDirPhys == 0 { return }
+    let cur = getTaskAux(core, pm, idx)
+    if cur.rseqRegistered == 0 && cur.rseqAbiVa == 0 &&
+       cur.vtRemMs == 0 && cur.vtIntMs == 0 && cur.profRemMs == 0 && cur.profIntMs == 0 &&
+       cur.copyStatePhys == 0 && cur.copyChunkRes == 0 {
+        return
+    }
+    if cur.copyStatePhys != 0 {
+        core.pool.freeFrame(pm, cur.copyStatePhys)
+    }
+    let p = taskAuxPtr(core, pm, idx)
+    p[0].rseqRegistered = 0
+    p[0].rseqAbiVa = 0
+    p[0].rseqLen = 0
+    p[0].rseqSig = 0
+    p[0].vtIntMs = 0
+    p[0].vtRemMs = 0
+    p[0].profIntMs = 0
+    p[0].profRemMs = 0
+    p[0].copyStatePhys = 0
+    p[0].copyChunkRes = 0
+}
+
+pub fn cleanupTaskAuxAll(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
+    if core.coldVa == 0 { return }
+    if ofRo(core)[0].lexfsOpenInoPhys != 0 {
+        core.pool.freeFrame(pm, ofRo(core)[0].lexfsOpenInoPhys)
+        of(core)[0].lexfsOpenInoPhys = u64(0)
+    }
+    let dirPhys = ofRo(core)[0].taskAuxDirPhys
+    if dirPhys == 0 { return }
+    let dir = pm.sliceMut[u64](dirPhys, 128)
+    for i in 0..128 {
+        if dir[i] != 0 {
+            let page = pm.sliceMut[TaskAux](dir[i], 32)
+            for s in 0..32 {
+                if page[s].fdHighOffL0Phys != 0 {
+                    freeFdHighOffTree(core, pm, page[s].fdHighOffL0Phys)
+                    page[s].fdHighOffL0Phys = u64(0)
+                }
+                if page[s].copyStatePhys != 0 {
+                    core.pool.freeFrame(pm, page[s].copyStatePhys)
+                    page[s].copyStatePhys = u64(0)
+                }
+            }
+            core.pool.freeFrame(pm, dir[i])
+            dir[i] = 0
+        }
+    }
+    core.pool.freeFrame(pm, dirPhys)
+    of(core)[0].taskAuxDirPhys = u64(0)
+}
+
+pub type PosixTimerSlot = value record {
+    pub used: bool
+    pub armed: bool
+    pub clockId: byte
+    pub sigevNotify: byte
+    pub sigNo: byte
+    pub sigQueued: byte
+    pub targetCore: byte
+    pub pad0: byte
+    pub ownerSlot: u16
+    pub ownerGen: u16
+    pub targetSlot: u16
+    pub targetGen: u16
+    pub targetTid: u16
+    pub pad1: u16
+    pub timerId: u32
+    pub ownerTgid: u32
+    pub overrunCur: i32
+    pub overrunLast: i32
+    pub pad2: u32
+    pub expireTick: u64
+    pub intervalTicks: u64
+    pub sigevValue: u64
+}
+
+pub fn emptyPosixTimerSlot(): PosixTimerSlot {
+    return PosixTimerSlot{
+        used: false, armed: false, clockId: 0, sigevNotify: 0,
+        sigNo: 0, sigQueued: 0, targetCore: 0, pad0: 0,
+        ownerSlot: 0, ownerGen: 0, targetSlot: 0, targetGen: 0,
+        targetTid: 0, pad1: 0, timerId: 0, ownerTgid: 0,
+        overrunCur: 0, overrunLast: 0, pad2: 0,
+        expireTick: 0, intervalTicks: 0, sigevValue: 0
+    }
+}
+
+pub fn (cd: &CoreColdState) hasSharedFileMapsForCr3(cr3: u64): bool {
+    if cd.sharedFileMapCount == 0 || cr3 == 0 { return false }
+    for i in 0..MAX_SHARED_FILE_MAPS {
+        if cd.sharedFileMaps[i].active != 0 && cd.sharedFileMaps[i].cr3 == cr3 {
+            return true
+        }
+    }
+    return false
+}
+
+pub fn (cd: &CoreColdState) hasSharedFileMapsInRange(cr3: u64, rangeStart: u64, rangeEnd: u64): bool {
+    if cd.sharedFileMapCount == 0 || cr3 == 0 || rangeStart >= rangeEnd { return false }
+    for i in 0..MAX_SHARED_FILE_MAPS {
+        let m = cd.sharedFileMaps[i]
+        if m.active != 0 && m.cr3 == cr3 && m.vaddr < rangeEnd && (m.vaddr + m.length) > rangeStart {
+            return true
+        }
+    }
+    return false
+}
+
+pub fn (cd: &CoreColdState) hasFreeSharedFileMapSlot(): bool {
+    return int(cd.sharedFileMapCount) < MAX_SHARED_FILE_MAPS
+}
+
+pub fn (cd: mut &CoreColdState) removeOrTrimSharedFileMaps(cr3: u64, rangeStart: u64, rangeEnd: u64) {
+    if cd.sharedFileMapCount == 0 || cr3 == 0 || rangeStart >= rangeEnd { return }
+    for i in 0..MAX_SHARED_FILE_MAPS {
+        if cd.sharedFileMaps[i].active == 0 || cd.sharedFileMaps[i].cr3 != cr3 { continue }
+        let mVa  = cd.sharedFileMaps[i].vaddr
+        let mEnd = mVa + cd.sharedFileMaps[i].length
+        if mVa >= rangeEnd || mEnd <= rangeStart { continue }
+        if rangeStart <= mVa && rangeEnd >= mEnd {
+            cd.sharedFileMaps[i].active = 0
+            cd.sharedFileMaps[i].cr3 = 0
+            if cd.sharedFileMapCount > 0 { cd.sharedFileMapCount -= 1 }
+        } else if rangeStart <= mVa && rangeEnd < mEnd {
+            let delta = rangeEnd - mVa
+            cd.sharedFileMaps[i].vaddr = rangeEnd
+            cd.sharedFileMaps[i].length = mEnd - rangeEnd
+            cd.sharedFileMaps[i].fileOff += delta
+            cd.sharedFileMaps[i].writeCap = if cd.sharedFileMaps[i].writeCap > delta { cd.sharedFileMaps[i].writeCap - delta } else { 0 }
+        } else if rangeStart > mVa && rangeEnd >= mEnd {
+            let newLen = rangeStart - mVa
+            cd.sharedFileMaps[i].length = newLen
+            if cd.sharedFileMaps[i].writeCap > newLen { cd.sharedFileMaps[i].writeCap = newLen }
+        } else {
+            // Split middle: keep head in slot i, place tail in a free slot if available.
+            let frontLen = rangeStart - mVa
+            let tailDelta = rangeEnd - mVa
+            let tailLen = mEnd - rangeEnd
+            let tailOff = cd.sharedFileMaps[i].fileOff + tailDelta
+            let tailCap = if cd.sharedFileMaps[i].writeCap > tailDelta { cd.sharedFileMaps[i].writeCap - tailDelta } else { 0 }
+            let origIno = cd.sharedFileMaps[i].ino
+            let origMm  = cd.sharedFileMaps[i].mmSlot
+            let origOc  = cd.sharedFileMaps[i].ownerCore
+            let origOs  = cd.sharedFileMaps[i].ownerSlot
+            let origLid = cd.sharedFileMaps[i].lid
+            cd.sharedFileMaps[i].length = frontLen
+            if cd.sharedFileMaps[i].writeCap > frontLen { cd.sharedFileMaps[i].writeCap = frontLen }
+            for j in 0..MAX_SHARED_FILE_MAPS {
+                if cd.sharedFileMaps[j].active == 0 {
+                    cd.sharedFileMaps[j] = SharedFileMap{
+                        vaddr: rangeEnd, length: tailLen, fileOff: tailOff, writeCap: tailCap,
+                        cr3: cr3, ino: origIno, mmSlot: origMm, active: 1,
+                        ownerCore: origOc, ownerSlot: origOs, lid: origLid, pad: [0; 6]
+                    }
+                    cd.sharedFileMapCount += 1
+                    break
+                }
+            }
+        }
+    }
+}
+
+pub fn (cd: mut &CoreColdState) registerSharedFileMap(
+    vaddr: u64, length: u64, fileOff: u64, writeCap: u64,
+    cr3: u64, ino: u32, mmSlot: u16, ownerCore: byte, ownerSlot: byte, lid: byte
+): bool {
+    if cr3 == 0 || length == 0 { return false }
+    cd.removeOrTrimSharedFileMaps(cr3, vaddr, vaddr + length)
+    for i in 0..MAX_SHARED_FILE_MAPS {
+        if cd.sharedFileMaps[i].active == 0 {
+            cd.sharedFileMaps[i] = SharedFileMap{
+                vaddr: vaddr, length: length, fileOff: fileOff, writeCap: writeCap,
+                cr3: cr3, ino: ino, mmSlot: mmSlot, active: 1,
+                ownerCore: ownerCore, ownerSlot: ownerSlot, lid: lid, pad: [0; 6]
+            }
+            cd.sharedFileMapCount += 1
+            return true
+        }
+    }
+    return false
+}
+
+pub fn (cd: mut &CoreColdState) clearSharedFileMapsForCr3(cr3: u64) {
+    if cd.sharedFileMapCount == 0 || cr3 == 0 { return }
+    for i in 0..MAX_SHARED_FILE_MAPS {
+        if cd.sharedFileMaps[i].active != 0 && cd.sharedFileMaps[i].cr3 == cr3 {
+            cd.sharedFileMaps[i].active = 0
+            cd.sharedFileMaps[i].cr3 = 0
+            if cd.sharedFileMapCount > 0 { cd.sharedFileMapCount -= 1 }
+        }
+    }
+}
+
+pub fn of(c: mut &tcb.CoreLocal): mut &[CoreColdState] {
+    return arch.virtSliceMut[CoreColdState](c.coldVa, 1)
+}
+
+pub fn ofRo(c: &tcb.CoreLocal): &[CoreColdState] {
+    return arch.virtSlice[CoreColdState](c.coldVa, 1)
+}
+
+pub fn bindPipeQueues(c: mut &tcb.CoreLocal) {
+    if c.coldVa == 0 { return }
+    let cd = arch.virtSliceMut[CoreColdState](c.coldVa, 1)
+    for i in 0..pipe.MAX_PIPES {
+        c.pipes[i].writerQueueVa = arch.addrOf[pipe.ParkedRemoteWriter](&cd[0].pipeWriterQueues[i][0])
+    }
+}
+
+pub fn bind(c: mut &tcb.CoreLocal, coldVa: u64) {
+    c.coldVa = coldVa
+    bindPipeQueues(c)
+}
+
+pub fn flushIoDoorbells(c: mut &tcb.CoreLocal) {
+    let cd = arch.virtSliceMut[CoreColdState](c.coldVa, 1)
+    cd[0].blkQueue.flushDoorbellIfNeeded()
+    cd[0].nvme.flushDoorbellIfNeeded()
+}
+
+pub fn secondaryIoIdle(c: &tcb.CoreLocal): bool {
+    let cd = ofRo(c)
+    return (!cd[0].blkQueueB.ready || cd[0].blkQueueB.freeSlotMask == 0xffff_ffff) &&
+           (!cd[0].nvme.ready || cd[0].nvme.freeSlotMask == 0xffff_ffff)
+}
+
+pub fn initBlkFromHandoff(c: mut &tcb.CoreLocal, p0: u64, p1: u64, dbVa: u64, qIdx: u16) {
+    let cd = arch.virtSliceMut[CoreColdState](c.coldVa, 1)
+    cd[0].blkQueue.initFromHandoff(p0, p1, dbVa, qIdx)
+}
+
+pub fn captureFfdcLbr(
+    core: mut &tcb.CoreLocal,
+    activeTcbIdx: byte,
+    trapCode: byte,
+    tcbId: u16,
+    tcbGeneration: u16,
+    userRip: u64,
+    userRsp: u64
+) {
+    let cd = arch.virtSliceMut[CoreColdState](core.coldVa, 1)
+    let _lseq = cd[0].ffdcLbr.captureScaffold(
+        arch.loadAcquireU64(&core.ticks), core.coreId, activeTcbIdx, trapCode,
+        tcbId, tcbGeneration, userRip, userRsp,
+        core.hasLbrV2, core.lbrV2Enabled, core.lbrPmcFreeze, core.lbrV2StackSize
+    )
+}
+
+pub fn captureUserFaultFfdc(core: mut &tcb.CoreLocal, idx: int, vec: u64, cr2: u64) {
+    let whereStr: &str = "ring3_exception"
+    let msgStr: &str = "user fault killed task"
+    let cd = arch.virtSliceMut[CoreColdState](core.coldVa, 1)
+    let userRip = core.tcbPtr(idx)[0].regs.rip
+    let userRsp = core.tcbPtr(idx)[0].regs.rsp
+    let _fseq = cd[0].ffdc.capture(
+        arch.loadAcquireU64(&core.ticks), core.coreId, byte(idx), ffdc.TRAP_USER_FAULT,
+        core.tcbPtr(idx)[0].enclave.qosClass, core.tcbPtr(idx)[0].id, core.tcbPtr(idx)[0].generation,
+        core.lastSyscallNo, userRip, userRsp,
+        vec, cr2, whereStr.bytes(), msgStr.bytes()
+    )
+    captureFfdcLbr(
+        core, byte(idx), ffdc.TRAP_USER_FAULT,
+        core.tcbPtr(idx)[0].id, core.tcbPtr(idx)[0].generation, userRip, userRsp
+    )
+}
+
+pub fn telemetryNowNs(core: &tcb.CoreLocal): u64 {
+    if core.pvclockActive != 0 && core.pvclockVcpuVa != 0 {
+        let pvNs = arch.readPvclockNsTsc(core.pvclockVcpuVa, core.lastTsc)
+        return if pvNs >= core.pvclockBootNs { pvNs - core.pvclockBootNs } else { 0 }
+    }
+    if core.tscPerMs != 0 && core.lastTsc >= core.bootTsc {
+        let elapsedTsc = core.lastTsc - core.bootTsc
+        let ms = elapsedTsc / core.tscPerMs
+        return ms * 1_000_000 + ((elapsedTsc % core.tscPerMs) * 1_000_000) / core.tscPerMs
+    }
+    return arch.loadAcquireU64(&core.ticks) * 1_000_000
+}
+
+pub fn detachTelemetryForCr3(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, cr3: u64) {
+    if core.coldVa == 0 || cr3 == 0 { return }
+    let cd = arch.virtSliceMut[CoreColdState](core.coldVa, 1)
+    let cr3P = arch.cr3Phys(cr3)
+    if cd[0].telemetry.active != 0 && cd[0].telemetry.cr3 == cr3P {
+        telemetry.detach(mut &cd[0].telemetry, mut &core.pool, pm)
+    }
+    if cd[0].netwatch.active != 0 && cd[0].netwatch.cr3 == cr3P {
+        netwatch.freeSlab(mut &cd[0].netwatch, mut &core.pool, pm)
+    }
+}
+
+pub fn emitProcessExit(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, exitCode: u64, termSig: u64
+) {
+    if core.coldVa == 0 || idx < 0 || idx >= core.tcbLoopEnd() { return }
+    let cd = arch.virtSliceMut[CoreColdState](core.coldVa, 1)
+    if cd[0].telemetry.active == 0 { return }
+    let t = core.tcbPtrRo(idx)
+    let tid = u32(t[0].id)
+    let pid = if t[0].tgid != 0 { u32(t[0].tgid) } else { tid }
+    let sctx = core.getServiceCtx(pm, idx)
+    let payload = telemetry.encodeProcessExit(
+        pid, tid, u32(exitCode & 0xffff_ffff), u32(termSig & 0xffff_ffff),
+        t[0].utimeTicks, t[0].mm.memUsedPages
+    )
+    let _ = cd[0].telemetry.emitControl(
+        pm, telemetryNowNs(core), sctx.serviceId, telemetry.makeInstanceId(sctx.serviceGen, pid),
+        t[0].enclave.qosClass, telemetry.REC_PROCESS_EXIT, u16(0), byte(24), payload
+    )
+}
+
+pub fn emitCrashSignal(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int,
+    sig: u64, faultCode: i32, cr2: u64, isOom: bool
+) {
+    if core.coldVa == 0 || idx < 0 || idx >= core.tcbLoopEnd() { return }
+    let cd = arch.virtSliceMut[CoreColdState](core.coldVa, 1)
+    if cd[0].telemetry.active == 0 { return }
+    let t = core.tcbPtrRo(idx)
+    let tid = u32(t[0].id)
+    let pid = if t[0].tgid != 0 { u32(t[0].tgid) } else { tid }
+    let sctx = core.getServiceCtx(pm, idx)
+    let flags = if isOom { telemetry.REC_F_OOM_KILL } else { u16(0) }
+    let payload = telemetry.encodeCrashSignal(pid, tid, u32(sig & 0xffff_ffff), faultCode, t[0].regs.rip, cr2)
+    let _ = cd[0].telemetry.emitControl(
+        pm, telemetryNowNs(core), sctx.serviceId, telemetry.makeInstanceId(sctx.serviceGen, pid),
+        t[0].enclave.qosClass, telemetry.REC_CRASH_SIGNAL, flags, byte(32), payload
+    )
+}
+
+pub fn emitPolicyDeny(
+    core: &tcb.CoreLocal, pm: arch.PhysMapper,
+    serviceId: u32, instanceId: u32, qosClass: byte,
+    srcTeam: u16, srcSvcSlot: u16, proto: byte, isVip: bool,
+    dstPort: u16, dstIp: u32, dstServiceId: u32, errnoVal: u64
+) {
+    if core.coldVa == 0 { return }
+    let cd = arch.virtSliceMut[CoreColdState](core.coldVa, 1)
+    if cd[0].netwatch.active != 0 {
+        netwatch.onPolicyDenyEdge(&cd[0].netwatch, pm, serviceId, dstServiceId, dstPort, proto)
+    }
+    if cd[0].telemetry.active == 0 { return }
+    let errPos = u32((u64(0) -% errnoVal) & 0xffff_ffff)
+    let payload = telemetry.encodePolicyDeny(
+        srcTeam, srcSvcSlot, proto, if isVip { byte(1) } else { byte(0) },
+        dstPort, dstIp, dstServiceId, errPos
+    )
+    let _ = cd[0].telemetry.emitControl(
+        pm, telemetryNowNs(core), serviceId, instanceId, qosClass,
+        telemetry.REC_POLICY_DENY, u16(0), byte(20), payload
+    )
+}
+
+pub fn emitVipLeaseFlip(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper,
+    epoch: u32, count: u32, isExt: bool, callerCore: byte
+) {
+    if core.coldVa == 0 { return }
+    let cd = arch.virtSliceMut[CoreColdState](core.coldVa, 1)
+    if cd[0].telemetry.active == 0 { return }
+    let payload = telemetry.encodeVipLeaseFlip(epoch, count, if isExt { u32(1) } else { u32(0) }, u32(callerCore))
+    let _ = cd[0].telemetry.emitControl(
+        pm, telemetryNowNs(core), u32(0), u32(0), wlm.QOS_CRITICAL_SYS,
+        telemetry.REC_VIP_LEASE_FLIP, u16(0), byte(16), payload
+    )
+}
+
+fn readLeU64(b: &[byte], off: int): u64 {
+    var v: u64 = 0
+    for i in 0..8 {
+        v = v | (u64(b[off + i]) << (i * 8))
+    }
+    return v
+}
+
+// Phase 5 Tier-1 Ring-0 Fast Path: safe, non-faulting %rbp frame-pointer walk.
+// Walks at most 8 frames (2 x REC_PROFILE_STACK records, 4 PCs each — zero 8 KiB stack copies)
+// using uaccess.copyFromUserRamNoAlloc (rejects PTE_MMIO, PTE_DEMAND, unmapped & non-canonical).
+// Sets REC_F_TRUNCATED on REC_PROFILE_TICK if the frame chain stops early (e.g. -fomit-frame-pointer)
+// so user-space LexWatch engages Tier-2 pre-parsed .eh_frame/.sframe flat unwind tables.
+pub fn emitProfileTick(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int) {
+    if core.coldVa == 0 || idx < 0 || idx >= core.tcbLoopEnd() { return }
+    let cd = arch.virtSliceMut[CoreColdState](core.coldVa, 1)
+    if cd[0].telemetry.active == 0 { return }
+    let t = core.tcbPtrRo(idx)
+    let tid = u32(t[0].id)
+    let pid = if t[0].tgid != 0 { u32(t[0].tgid) } else { tid }
+    let rip = t[0].regs.rip
+    let rsp = t[0].regs.rsp
+    let startRbp = t[0].regs.rbp
+    let cr3 = arch.cr3Phys(t[0].regs.cr3)
+    let qos = t[0].enclave.qosClass
+    let sctx = core.getServiceCtx(pm, idx)
+    let tsNs = telemetryNowNs(core)
+    let instId = telemetry.makeInstanceId(sctx.serviceGen, pid)
+
+    // Safe non-faulting %rbp walk (up to 8 caller PCs).
+    var pcs: [8]u64 = [0; 8]
+    var depth: int = 0
+    var truncated: bool = false
+    if cr3 != 0 && startRbp >= u64(0x1000) && (startRbp & u64(7)) == u64(0) {
+        var rbp = startRbp
+        var pair: [16]byte = [0; 16]
+        var endedClean = false
+        for _step in 0..8 {
+            if !uaccess.copyFromUserRamNoAlloc(pm, cr3, rbp, mut &pair) {
+                truncated = true
+                endedClean = true
+                break
+            }
+            let nextRbp = readLeU64(&pair, 0)
+            let retRip  = readLeU64(&pair, 8)
+            if retRip == 0 || retRip >= u64(0x0000_8000_0000_0000) {
+                truncated = true
+                endedClean = true
+                break
+            }
+            pcs[depth] = retRip
+            depth += 1
+            if nextRbp == 0 {
+                endedClean = true
+                break
+            }
+            if nextRbp <= rbp || (nextRbp - rbp) > u64(65536) || (nextRbp & u64(7)) != u64(0) {
+                truncated = true
+                endedClean = true
+                break
+            }
+            rbp = nextRbp
+        }
+        if !endedClean {
+            // Reached 8-frame cap with non-zero nextRbp -> explicitly mark truncated!
+            truncated = true
+        }
+    } else if cr3 != 0 && startRbp != 0 {
+        // Non-zero CR3 with invalid/omitted %rbp (startRbp == 0 is clean _start root!) -> signal Tier-2 .eh_frame fallback.
+        truncated = true
+    }
+
+    // Stamp rolling 8-bit sampleId in flags[8..15] + chunk index bit so consumers correlate
+    // REC_PROFILE_TICK with its REC_PROFILE_STACK chunks even under coarse ticks or wraparound.
+    let sampleIdBits: u16 = u16(((tsNs >> 8) ^ u64(tid)) & u64(0xff)) << 8
+    let baseFlags: u16 = sampleIdBits | (if truncated { telemetry.REC_F_TRUNCATED } else { u16(0) })
+    let payload = telemetry.encodeProfileTick(pid, tid, rip, rsp, startRbp)
+    let _t = cd[0].telemetry.emitSample(
+        pm, tsNs, sctx.serviceId, instId, qos,
+        telemetry.REC_PROFILE_TICK, baseFlags, byte(32), payload
+    )
+    if depth > 0 {
+        let p0 = telemetry.encodeProfileStack4(pcs[0], pcs[1], pcs[2], pcs[3])
+        let n0 = if depth > 4 { 4 } else { depth }
+        let _s0 = cd[0].telemetry.emitSample(
+            pm, tsNs, sctx.serviceId, instId, qos,
+            telemetry.REC_PROFILE_STACK, baseFlags | telemetry.REC_F_STACK_CHUNK0, byte(n0 * 8), p0
+        )
+    }
+    if depth > 4 {
+        let p1 = telemetry.encodeProfileStack4(pcs[4], pcs[5], pcs[6], pcs[7])
+        let n1 = depth - 4
+        let _s1 = cd[0].telemetry.emitSample(
+            pm, tsNs, sctx.serviceId, instId, qos,
+            telemetry.REC_PROFILE_STACK, baseFlags | telemetry.REC_F_STACK_CHUNK1, byte(n1 * 8), p1
+        )
+    }
+}
+
+// ---- Phase 2: LexNet L4/L7 Golden Signals & M:N-Safe WLM Delay Hooks
+
+pub fn watchSockConnect(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: int,
+    srcSvc: u32, dstSvc: u32, dstPort: u16, proto: byte, qosClass: byte, immediateOk: bool
+) {
+    if core.coldVa == 0 { return }
+    let cd = arch.virtSliceMut[CoreColdState](core.coldVa, 1)
+    if cd[0].netwatch.active == 0 { return }
+    netwatch.onConnectStart(&cd[0].netwatch, pm, telemetryNowNs(core), sIdx, srcSvc, dstSvc, dstPort, proto, qosClass, immediateOk)
+}
+
+pub fn watchSockAccept(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: int,
+    dstSvc: u32, srcSvc: u32, listenPort: u16, qosClass: byte
+) {
+    if core.coldVa == 0 { return }
+    let cd = arch.virtSliceMut[CoreColdState](core.coldVa, 1)
+    if cd[0].netwatch.active == 0 { return }
+    netwatch.onAcceptInbound(&cd[0].netwatch, pm, telemetryNowNs(core), sIdx, dstSvc, srcSvc, listenPort, qosClass)
+}
+
+pub fn watchSockConnectComplete(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: int, ok: bool) {
+    if core.coldVa == 0 { return }
+    let cd = arch.virtSliceMut[CoreColdState](core.coldVa, 1)
+    if cd[0].netwatch.active == 0 { return }
+    netwatch.onConnectComplete(&cd[0].netwatch, mut &cd[0].telemetry, pm, telemetryNowNs(core), sIdx, ok)
+}
+
+pub fn watchSockWrite(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: int,
+    cr3: u64, userVa: u64, bytesWritten: u64
+) {
+    if core.coldVa == 0 || bytesWritten == 0 { return }
+    let cd = arch.virtSliceMut[CoreColdState](core.coldVa, 1)
+    if cd[0].netwatch.active == 0 || sIdx < 0 { return }
+    let l7 = netwatch.sockL7Proto(&cd[0].netwatch, pm, sIdx)
+    var sampleBuf: [256]byte = [0; 256]
+    var sampleLen = 0
+    if l7 != netwatch.L7_PROTO_NONE && cr3 != 0 && userVa != 0 {
+        let take = if bytesWritten > u64(256) { 256 } else { int(bytesWritten) }
+        // Use copyFromUserRamNoAlloc: strictly rejects PTE_MMIO BARs & PTE_DEMAND pages!
+        if uaccess.copyFromUserRamNoAlloc(pm, cr3, userVa, mut &sampleBuf[0..take]) {
+            sampleLen = take
+        }
+    }
+    netwatch.onSockWrite(&cd[0].netwatch, mut &cd[0].telemetry, pm, telemetryNowNs(core), sIdx, bytesWritten, &sampleBuf[0..sampleLen])
+}
+
+pub fn watchSockRead(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: int,
+    cr3: u64, userVa: u64, bytesRead: u64
+) {
+    if core.coldVa == 0 || bytesRead == 0 { return }
+    let cd = arch.virtSliceMut[CoreColdState](core.coldVa, 1)
+    if cd[0].netwatch.active == 0 || sIdx < 0 { return }
+    let l7 = netwatch.sockL7Proto(&cd[0].netwatch, pm, sIdx)
+    var sampleBuf: [256]byte = [0; 256]
+    var sampleLen = 0
+    if l7 != netwatch.L7_PROTO_NONE && cr3 != 0 && userVa != 0 {
+        let take = if bytesRead > u64(256) { 256 } else { int(bytesRead) }
+        // Use copyFromUserRamNoAlloc: strictly rejects PTE_MMIO BARs & PTE_DEMAND pages!
+        if uaccess.copyFromUserRamNoAlloc(pm, cr3, userVa, mut &sampleBuf[0..take]) {
+            sampleLen = take
+        }
+    }
+    netwatch.onSockRead(&cd[0].netwatch, mut &cd[0].telemetry, pm, telemetryNowNs(core), sIdx, bytesRead, &sampleBuf[0..sampleLen])
+}
+
+pub fn watchSockClose(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, sIdx: int, hadError: bool) {
+    if core.coldVa == 0 { return }
+    let cd = arch.virtSliceMut[CoreColdState](core.coldVa, 1)
+    if cd[0].netwatch.active == 0 { return }
+    netwatch.onSockClose(&cd[0].netwatch, pm, sIdx, hadError)
+}
+
+pub fn watchNvmeSubmit(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int) {
+    if core.coldVa == 0 || idx < 0 || idx >= core.tcbLoopEnd() { return }
+    let cd = arch.virtSliceMut[CoreColdState](core.coldVa, 1)
+    if cd[0].netwatch.active == 0 { return }
+    let sctx = core.getServiceCtx(pm, idx)
+    netwatch.onNvmeSubmit(&cd[0].netwatch, pm, sctx.serviceId, core.tcbPtrRo(idx)[0].enclave.qosClass)
+}
+
+pub fn watchNvmeComplete(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int) {
+    if core.coldVa == 0 || idx < 0 || idx >= core.tcbLoopEnd() { return }
+    let cd = arch.virtSliceMut[CoreColdState](core.coldVa, 1)
+    if cd[0].netwatch.active == 0 { return }
+    let sctx = core.getServiceCtx(pm, idx)
+    netwatch.onNvmeComplete(&cd[0].netwatch, pm, sctx.serviceId)
+}
+
+// Per-tick M:N-safe queue-correlated WLM delay attribution for active services on this core.
+// Single O(tcbLoopEnd) pass over TCBs (no O(MAX_WLM_SVCS * tcbLoopEnd) nested scan!).
+pub fn watchSampleWlmTick(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
+    if core.coldVa == 0 { return }
+    let cd = arch.virtSliceMut[CoreColdState](core.coldVa, 1)
+    if cd[0].netwatch.active == 0 || cd[0].netwatch.slabPhys == 0 { return }
+    let slab = pm.sliceMut[netwatch.NetWatchSlab](cd[0].netwatch.slabPhys, 1)
+    let nSvc = if int(slab[0].wlmSvcCount) > netwatch.MAX_WLM_SVCS { netwatch.MAX_WLM_SVCS } else { int(slab[0].wlmSvcCount) }
+    if nSvc == 0 { return }
+
+    var anyInflight = false
+    for w in 0..nSvc {
+        if slab[0].wlmSvcs[w].used != 0 && slab[0].wlmSvcs[w].inflightInbound > u32(0) {
+            anyInflight = true
+            break
+        }
+    }
+
+    var runCnt: [48]u32  = [0; 48]
+    var rqCnt: [48]u32   = [0; 48]
+    var lockCnt: [48]u32 = [0; 48]
+    if anyInflight {
+        let activeSlot = core.activeSlot()
+        let loopEnd = core.tcbLoopEnd()
+        for i in 0..loopEnd {
+            let t = core.tcbPtrRo(i)
+            var kind: byte = 0 // 1=running, 2=runnable, 3=lockWait
+            match t[0].state {
+                tcb.TaskState.Free, tcb.TaskState.Zombie { continue }
+                tcb.TaskState.Ready { kind = if i == activeSlot { byte(1) } else { byte(2) } }
+                tcb.TaskState.Running { kind = byte(1) }
+                tcb.TaskState.Waiting {
+                    match t[0].cont {
+                        tcb.SyscallCont.WaitFutex(_, _, _, _) { kind = byte(3) }
+                        else { continue }
+                    }
+                }
+                else { continue }
+            }
+            if i == activeSlot { kind = byte(1) }
+            let sid = core.getServiceCtx(pm, i).serviceId
+            for w in 0..nSvc {
+                if slab[0].wlmSvcs[w].used != 0 && slab[0].wlmSvcs[w].serviceId == sid {
+                    if kind == byte(1) { runCnt[w] += u32(1) }
+                    else if kind == byte(2) { rqCnt[w] += u32(1) }
+                    else if kind == byte(3) { lockCnt[w] += u32(1) }
+                    break
+                }
+            }
+        }
+    }
+
+    let nowNs = telemetryNowNs(core)
+    for w in 0..nSvc {
+        if slab[0].wlmSvcs[w].used == 0 { continue }
+        let svcId = slab[0].wlmSvcs[w].serviceId
+        let qos   = slab[0].wlmSvcs[w].qosClass
+        let _ = netwatch.sampleWlmServiceTick(
+            &cd[0].netwatch, mut &cd[0].telemetry, pm, nowNs, svcId, qos,
+            runCnt[w], rqCnt[w], lockCnt[w], false
+        )
+    }
+}
+
+pub fn getSleepTargetMonoNs(core: &tcb.CoreLocal, pm: arch.PhysMapper, slot: int): u64 {
+    if core.coldVa == 0 || slot < 0 || slot >= tcb.MAX_TCBS_LIMIT { return 0 }
+    let dirPhys = arch.virtSlice[CoreColdState](core.coldVa, 1)[0].taskAuxDirPhys
+    if dirPhys == 0 { return 0 }
+    let pagePhys = pm.sliceMut[u64](dirPhys, 128)[slot >> 5]
+    if pagePhys == 0 { return 0 }
+    return pm.sliceMut[TaskAux](pagePhys, 32)[slot & 31].sleepTargetMonoNs
+}
+
+pub fn setSleepTargetMonoNs(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, slot: int, val: u64) {
+    if core.coldVa == 0 || slot < 0 || slot >= tcb.MAX_TCBS_LIMIT { return }
+    let dirPhys = arch.virtSlice[CoreColdState](core.coldVa, 1)[0].taskAuxDirPhys
+    if val == 0 {
+        if dirPhys == 0 { return }
+        let pagePhys = pm.sliceMut[u64](dirPhys, 128)[slot >> 5]
+        if pagePhys == 0 { return }
+        pm.sliceMut[TaskAux](pagePhys, 32)[slot & 31].sleepTargetMonoNs = u64(0)
+        return
+    }
+    if !ensureTaskAux(core, pm, slot) { return }
+    taskAuxPtr(core, pm, slot)[0].sleepTargetMonoNs = val
+}

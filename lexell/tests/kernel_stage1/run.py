@@ -95,7 +95,7 @@ def smoke(compiler, cc, cwd):
             or not re.search(rb"(?:^|/)smoke\.lxl:\d+$", lines[1])):
         raise ValueError(f"bad overflow payload: stdout={overflow.stdout!r}, stderr={overflow.stderr!r}")
 
-    kernel_poc = HERE.parent.parent / "kernel-poc"
+    kernel_poc = HERE.parent.parent / "lexkernel"
     if (kernel_poc / "lib" / "arch.lxl").is_file():
         kdir = cwd / "ktest"
         kdir.mkdir()

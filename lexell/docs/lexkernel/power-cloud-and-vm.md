@@ -45,7 +45,7 @@ When a workload requires full hardware virtual-machine isolation (such as runnin
 - **CPU virtualization extensions:** `LexVM` currently targets AMD-V (`SVM` + `NPT`, verified live on Ryzen/EPYC KVM in Gate 46), with Intel VT-x (`VMX` + `EPT`) following the exact same Ring-3 `lexvmm` architecture.
 
 ```bash
-python3 lexell/kernel-poc/tests/test_kvm_e2e.py
+python3 lexell/lexkernel/tests/test_kvm_e2e.py
 ```
 
 *Next: [Full Verification & Live KVM Gate Matrix →](verification-and-gates.md)*

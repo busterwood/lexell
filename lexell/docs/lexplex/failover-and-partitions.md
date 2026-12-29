@@ -98,7 +98,7 @@ Compiling a service with **`lxlc --deterministic`** rejects nondeterministic con
 - **Hard `kill -9` VM power-cut test:** Mid-transaction across a 3-VM KVM cluster, `test_lexplex_3node.py` abruptly executes `kill -9` on Node 1's entire QEMU hypervisor process. Surviving voters honor the `271 ms` lease guard band, promote Node 2's hot standby (`gen=2`) in **`2–4 ms`**, re-steer `LexIngress`, and complete **`25/25` ledger transactions (`balance 210 → 325`) with `0` lost acknowledged commits**.
 
 ```bash
-python3 lexell/kernel-poc/tests/test_lexplex_3node.py
+python3 lexell/lexkernel/tests/test_lexplex_3node.py
 ```
 
 *Next: [Zero-Reboot Canary OS Rollouts, CLI & Agentless Monitoring →](fleet-upgrades-and-ops.md)*

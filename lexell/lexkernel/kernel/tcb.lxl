@@ -1,0 +1,4185 @@
+// kernel/tcb.lxl -- Flat TCB layout, BootInfo, and per-core shared-nothing CoreLocal
+import "arch"
+import "./pmm"
+import "./ring"
+import "./uart"
+import "./lexring"
+import "./pipe"
+import "./vfs"
+import "./lexfs"
+import "./net"
+import "./wlm"
+import "./acpi"
+
+pub const MAX_FB_HEADS: int = 4
+pub const LEXLINK_MAX_HEADS: int = 4
+pub const PS2_RING_PAIRS: int = 64
+
+pub type FbHeadInfo = extern value record {
+    pub physBase: u64
+    pub width: u32
+    pub height: u32
+    pub pitch: u32
+    pub bpp: u16
+    pub redShift: byte
+    pub greenShift: byte
+    pub blueShift: byte
+    pub pad: [7]byte
+}
+
+pub type FbHead = value record {
+    pub addr: u64
+    pub width: u32
+    pub height: u32
+    pub pitch: u32
+    pub bpp: u16
+    pub redShift: byte
+    pub greenShift: byte
+    pub blueShift: byte
+    pub ready: bool
+    pub consoleOwned: bool
+    pub pad0: byte
+    pub origSize: u32
+}
+
+pub type CoreFb = value record {
+    pub ready: bool
+    pub consoleOwned: byte
+    pub bpp: u16
+    pub width: u32
+    pub height: u32
+    pub pitch: u32
+    pub cols: u16
+    pub rows: u16
+    pub curX: u16
+    pub curY: u16
+    pub pad1: u16
+    pub addr: u64
+    pub charsDrawn: u64
+}
+
+pub type LparHeadDesc = extern value record {
+    pub headIdx: u32
+    pub width: u32
+    pub height: u32
+    pub pitch: u32
+    pub hostPhysBase: u64
+    pub flags: u32
+    pub seq: u32
+}
+
+pub type CoreLpar = value record {
+    pub descs: [4]LparHeadDesc
+    pub allocPhys: [4]u64
+    pub allocOrder: [4]byte
+    pub seq: u32
+    pub count: u32
+    pub pad: [4]byte
+}
+
+pub type CorePs2 = value record {
+    pub head: u32
+    pub tail: u32
+    pub mouseHasWheel: byte
+    pub pad: [7]byte
+    pub buf: [128]byte
+}
+
+pub const CORE_SCHEMA_V3: u32 = 3
+
+pub const MAX_CORES = 255
+pub const PEER_TABLE_STRIDE: u64 = 24576
+pub const CORE_ARENA_STRIDE: u64 = 262144
+pub const CORE_COLD_OFFSET: u64  = 32768
+pub const CORE_COLD_SIZE: u64    = 32768
+
+// LOCK-FREE INVARIANT (5/5): Per-core 9-page pathScratchPhys ownership contract.
+// Disjoint per-core HHDM pages carved once at boot (0 PMM debt, 0 cross-core sharing);
+// because Ring-0 runs single-stack non-preemptible per core, slot ownership is strictly
+// scoped to the active syscall/dispatch call chain — NEVER reuse a slot across a callee
+// that also uses it:
+//   0 (SCRATCH_PATH_A)       : Primary normalized/resolved path output / CWD buffer (callers of resolveUserPath)
+//   1 (SCRATCH_PATH_B)       : Secondary path buffer (rename new, symlink target, relBuf, readlink)
+//   2 (SCRATCH_PATH_RAW)     : Raw user path input / execPathBuf (syscall -> fdops -> proc)
+//   3 (SCRATCH_RESOLVE_NORM) : resolveUserPath pre-symlink normalization / execve interp scratch
+//   4 (SCRATCH_RESOLVE_CWD)  : resolveUserPath CWD lookup / outPath (owned inside resolveUserPath)
+//   5 (SCRATCH_SYMLINK_A)    : vfs.resolvePath symlink scratch / LexFS SHM bounce page
+//   6 (SCRATCH_SYMLINK_B)    : vfs.resolvePath secondary symlink scratch (must not alias slot 5)
+//   7 (SCRATCH_IO_BOUNCE)    : Kernel I/O bounce / DMA run-phys scratch (read/write/preadv/pwritev)
+//   8 (SCRATCH_LEXFS_REQ)    : Temporary LexFsReq (+0..+639) + MountEntry (+1024, SCRATCH_MOUNT_OFF)
+// Invariant: any helper taking a scratch buffer must either receive a caller-owned slice
+// or use a slot strictly disjoint from its callers' live slots; never park across a slot.
+pub const SCRATCH_PATH_A: int       = 0
+pub const SCRATCH_PATH_B: int       = 1
+pub const SCRATCH_PATH_RAW: int     = 2
+pub const SCRATCH_RESOLVE_NORM: int = 3
+pub const SCRATCH_RESOLVE_CWD: int  = 4
+pub const SCRATCH_SYMLINK_A: int    = 5
+pub const SCRATCH_SYMLINK_B: int    = 6
+pub const SCRATCH_IO_BOUNCE: int    = 7
+pub const SCRATCH_LEXFS_REQ: int    = 8
+pub const SCRATCH_MOUNT_OFF: u64    = 1024
+
+pub type CoreMask = extern value record {
+    pub words: [4]u64
+}
+
+pub fn (CoreMask) empty(): CoreMask {
+    return CoreMask{words: [0; 4]}
+}
+
+pub fn (CoreMask) fromBit(c: int): CoreMask {
+    var m = CoreMask.empty()
+    m.set(c)
+    return m
+}
+
+pub fn (m: mut &CoreMask) set(c: int) {
+    if c >= 0 && c < MAX_CORES {
+        m.words[c >> 6] |= (u64(1) << (c & 63))
+    }
+}
+
+pub fn (m: mut &CoreMask) clear(c: int) {
+    if c >= 0 && c < MAX_CORES {
+        m.words[c >> 6] &= ~(u64(1) << (c & 63))
+    }
+}
+
+pub fn (m: &CoreMask) test(c: int): bool {
+    if c < 0 || c >= MAX_CORES { return false }
+    return (m.words[c >> 6] & (u64(1) << (c & 63))) != 0
+}
+
+pub fn (m: &CoreMask) any(): bool {
+    return (m.words[0] | m.words[1] | m.words[2] | m.words[3]) != 0
+}
+
+pub fn (m: mut &CoreMask) reset() {
+    m.words[0] = 0
+    m.words[1] = 0
+    m.words[2] = 0
+    m.words[3] = 0
+}
+
+pub fn (m: &CoreMask) equals(other: &CoreMask): bool {
+    return m.words[0] == other.words[0] &&
+           m.words[1] == other.words[1] &&
+           m.words[2] == other.words[2] &&
+           m.words[3] == other.words[3]
+}
+
+pub fn (m: mut &CoreMask) orWith(other: &CoreMask) {
+    m.words[0] |= other.words[0]
+    m.words[1] |= other.words[1]
+    m.words[2] |= other.words[2]
+    m.words[3] |= other.words[3]
+}
+
+pub fn (m: mut &CoreMask) andNot(other: &CoreMask) {
+    m.words[0] &= ~other.words[0]
+    m.words[1] &= ~other.words[1]
+    m.words[2] &= ~other.words[2]
+    m.words[3] &= ~other.words[3]
+}
+
+pub fn (m: &CoreMask) containsAll(req: &CoreMask): bool {
+    return (m.words[0] & req.words[0]) == req.words[0] &&
+           (m.words[1] & req.words[1]) == req.words[1] &&
+           (m.words[2] & req.words[2]) == req.words[2] &&
+           (m.words[3] & req.words[3]) == req.words[3]
+}
+
+pub const TOPO_F_SMT_SIBLING: byte = 0x01
+pub const TOPO_F_SVC_SIBLING: byte = 0x02
+pub const TOPO_F_ECORE: byte       = 0x04
+pub const TOPO_F_PCORE: byte       = 0x08
+
+pub type CorePeerTable = extern value record {
+    pub apicIds: [256]u32        // +0..1023
+    pub peerTxPtrs: [256]u64     // +1024..3071
+    pub peerRxPtrs: [256]u64     // +3072..5119
+    pub tlbReqCr3: [256]u64      // +5120..7167
+    pub tlbReqSeq: [256]u64      // +7168..9215
+    pub tlbSeenSeq: [256]u64     // +9216..11263
+    pub tlbAckSeq: [256]u64      // +11264..13311
+    pub corePoolStart: [256]u64  // +13312..15359
+    pub corePoolEnd: [256]u64    // +15360..17407
+    pub coreLoads: [256]u16      // +17408..17919
+    pub coreNumaNode: [256]u16   // +17920..18431
+    pub coreL3Group: [256]u16    // +18432..18943
+    pub inboundPending: [256]byte // +18944..19199 (64B cache-line aligned!)
+    pub srat: acpi.SratInfo      // +19200..21031
+    pub tlbReqVa: [256]u64       // +21032..23079 (non-zero => single-VA invlpg shootdown)
+    pub activeUserCr3: u64       // +23080..23087 (CR3 currently active in Ring-3, or 0 if idle/parked)
+    pub corePhysId: [256]u16     // +23088..23599 (physical core ID = apicId >> smtShift)
+    pub coreL2Group: [256]u16    // +23600..24111 (shared L2 cluster ID = apicId >> l2Shift)
+    pub coreTopoFlags: [256]byte // +24112..24367 (TOPO_F_* SMT/SvcSibling/E-core/P-core flags)
+    pub takenSeq: u32             // +24368..24371 (this core's request seq when it last took a task away)
+    pub forkStamp: u32            // +24372..24375 (core 0's alone is used, see stampFork)
+    pub keepCr3: u64              // +24376..24383 (an address space that must not be freed, see takeCallerAway)
+    pub callerCopyCr3: u64        // +24384..24391 (address space of another core's task that this core is reading or writing, 0 if none)
+    padWake: [56]byte             // +24392..24447 (aligns wakeSeq to a 64B cache line)
+    pub wakeSeq: u32              // +24448..24451 (isolated MONITOR/MWAIT doorbell)
+    padWakeTail: [124]byte        // +24452..24575
+}
+pub const BOOT_TCBS = 256
+pub const MAX_TCBS = 256
+pub const MAX_TCBS_LIMIT = 4096
+pub const MAX_USABLE_TCBS = 255
+pub const TCB_MASK = 255
+pub const MAX_FUTEX_WAITERS = 256
+
+pub const INLINE_FDS        = 32
+pub const MAX_FDS           = 65536
+pub const TGID_FD_L0_SLOTS  = 128
+pub const TGID_FD_L1_SLOTS  = 512
+pub const FD_NONE: byte       = 0
+pub const FD_SERIAL: byte     = 1
+pub const FD_PIPE_READ: byte  = 2
+pub const FD_PIPE_WRITE: byte = 3
+pub const FD_BLKDEV: byte     = 4
+pub const FD_VFS_FILE: byte   = 5
+pub const FD_VFS_DIR: byte    = 6
+pub const FD_SYNTH: byte      = 7
+pub const FD_LEXFS_FILE: byte = 9
+pub const FD_LEXFS_DIR: byte  = 10
+pub const FD_SOCKET: byte     = 11
+pub const FD_EPOLL: byte      = 13
+pub const FD_EVENTFD: byte    = 14
+pub const FD_NVME_DEV: byte   = 16
+pub const FD_DEV_FB0: byte    = 18
+pub const FD_SIGNALFD: byte   = 21
+pub const FD_BLKDEV_B: byte   = 24
+pub const FD_PTY_MASTER: byte = 25
+pub const FD_PTY_SLAVE: byte  = 26
+pub const FD_TIMERFD: byte    = 27
+pub const FD_MEMFD: byte      = 28
+pub const FD_PS2_RAW: byte    = 32
+pub const FD_DEV_LEXLINK: byte = 33
+pub const FD_INOTIFY: byte    = 34
+pub const FD_PIDFD: byte      = 35
+
+// Unified FD_SYNTH 19-bit code encoding: ((flags >> 5) & 7) << 16 | targetIdx.
+// Bits 0..4 of FdEntry.flags remain standard POSIX open/FD flags (ACCMODE/CLOEXEC/APPEND/NONBLOCK).
+//   0x00000..0x0000F : singleton pseudo-devices & legacy /proc/* files
+//   0x00010..0x0001F : /sys directories (SYNTH_SYS_DIR_BASE + dirId)
+//   0x00020..0x0003F : /sys files (SYNTH_SYS_FILE_BASE + fileId)
+//   0x00040..0x0004F : global /proc/* files with pid==0 (SYNTH_PROC_GFILE_BASE + subkind)
+//   0x10000..0x1FFFF : /proc and /proc/<pid> directories (full 16-bit pid in targetIdx)
+//   0x20000..0x7FFFF : /proc/<pid>/<file> (subkind in 0..9, pid in 0..36863; max allocPid = 32777)
+pub const SYNTH_DEV_NULL: u32        = 0
+pub const SYNTH_DEV_ZERO: u32        = 1
+pub const SYNTH_DEV_URANDOM: u32     = 2
+pub const SYNTH_PROC_FFDC: u32       = 3
+pub const SYNTH_PROC_FB: u32         = 4
+pub const SYNTH_PROC_ACPI: u32       = 5
+pub const SYNTH_PROC_PCI: u32        = 6
+pub const SYNTH_PROC_FFDC_LBR: u32   = 7
+pub const SYNTH_PROC_CRASH: u32      = 8
+pub const SYNTH_SYS_DIR_BASE: u32    = 16
+pub const SYNTH_SYS_FILE_BASE: u32   = 32
+pub const SYNTH_PROC_GFILE_BASE: u32 = 64
+pub const SYNTH_PROC_DIR_BASE: u32   = 0x1_0000
+pub const SYNTH_PROC_PFILE_BASE: u32 = 0x2_0000
+pub const SYNTH_PID_STRIDE: u32      = 36864
+
+pub fn makeSynthFd(fdFlags: byte, code: u32): FdEntry {
+    return FdEntry{kind: FD_SYNTH, flags: (fdFlags & 0x1f) | (byte((code >> 16) & 7) << 5), targetIdx: u16(code & 0xffff), offset: 0}
+}
+
+pub fn makeProcFileFd(fdFlags: byte, subkind: byte, pid: u16): FdEntry {
+    let code = if pid == 0 { SYNTH_PROC_GFILE_BASE + u32(subkind) } else { SYNTH_PROC_PFILE_BASE + u32(subkind) * SYNTH_PID_STRIDE + u32(pid) }
+    return makeSynthFd(fdFlags, code)
+}
+
+pub fn synthCode(fe: FdEntry): u32 { return (u32((fe.flags >> 5) & 7) << 16) | u32(fe.targetIdx) }
+pub fn synthIsDev(fe: FdEntry): bool { return synthCode(fe) <= SYNTH_DEV_URANDOM }
+pub fn synthIsSys(fe: FdEntry): bool { let c = synthCode(fe); return c >= SYNTH_SYS_DIR_BASE && c < SYNTH_PROC_GFILE_BASE }
+pub fn synthIsDir(fe: FdEntry): bool {
+    let c = synthCode(fe)
+    return (c >= SYNTH_PROC_DIR_BASE && c < SYNTH_PROC_PFILE_BASE) || (c >= SYNTH_SYS_DIR_BASE && c < SYNTH_SYS_FILE_BASE)
+}
+pub fn synthSysId(fe: FdEntry): u16 {
+    let c = synthCode(fe)
+    return if c >= SYNTH_SYS_FILE_BASE { u16(c - SYNTH_SYS_FILE_BASE) } else { u16(c - SYNTH_SYS_DIR_BASE) }
+}
+pub fn synthProcPid(fe: FdEntry): u16 {
+    let c = synthCode(fe)
+    if c >= SYNTH_PROC_PFILE_BASE { return u16((c - SYNTH_PROC_PFILE_BASE) % SYNTH_PID_STRIDE) }
+    return if c >= SYNTH_PROC_DIR_BASE { fe.targetIdx } else { u16(0) }
+}
+pub fn synthProcSubkind(fe: FdEntry): byte {
+    let c = synthCode(fe)
+    if c >= SYNTH_PROC_PFILE_BASE { return byte((c - SYNTH_PROC_PFILE_BASE) / SYNTH_PID_STRIDE) }
+    return if c >= SYNTH_PROC_GFILE_BASE && c < 80 { byte(c - SYNTH_PROC_GFILE_BASE) } else { byte(0) }
+}
+
+pub const FD_FLAG_ACCMODE_MASK: byte = 0x03
+pub const FD_FLAG_CLOEXEC: byte      = 0x04
+pub const FD_FLAG_APPEND: byte       = 0x08
+pub const FD_FLAG_NONBLOCK: byte     = 0x10
+pub const FD_FLAG_HW_AUTH: byte      = 0x20
+
+pub const OFD_CHUNK_SLOTS: int   = 128
+pub const OFD_CHUNK_MASK: int    = 127
+pub const OFD_STATUS_MASK: byte  = 0x1b
+
+pub type OpenFileDesc = value record {
+    pub used: bool
+    pub flags: byte
+    pub flockType: byte
+    pub lexfsFlockLid: byte
+    pub refCount: u32
+    pub flockNodeIdx: i32
+    pub nextFree: i32
+    pub offset: u64
+    pub lexfsFlockIno: u32
+    pub pad0: u32
+}
+
+pub const SANDBOX_NO_HW: byte        = 1
+pub const SANDBOX_NO_SYS_ADMIN: byte = 2
+pub const SANDBOX_NO_PTRACE: byte    = 4
+pub const SANDBOX_NO_RAW_DEV: byte   = 8
+pub const SANDBOX_APP_PROFILE: byte  = 0x0f
+
+pub const SA_FLAG_SIGINFO: byte   = 0x01
+pub const SA_FLAG_RESETHAND: byte = 0x02
+pub const SA_FLAG_NODEFER: byte   = 0x04
+pub const SA_FLAG_RESTART: byte   = 0x08
+pub const SA_FLAG_ONSTACK: byte   = 0x10
+
+pub const MAX_EPOLLS         = 1024
+pub const EPOLL_CHUNK_SLOTS  = 64
+pub const EPOLL_CHUNK_MASK   = 63
+pub const MAX_EPOLL_WATCHES  = 65536
+pub const EPOLL_WATCH_CHUNK  = 128
+pub const EPOLL_WATCH_MASK   = 127
+pub const MAX_EVENTFDS       = 32
+pub const EVENTFD_MASK       = 31
+pub const MAX_TIMERFDS       = 32
+pub const TIMERFD_MASK       = 31
+pub const MAX_MEMFDS         = 32
+pub const MEMFD_MASK         = 31
+pub const MAX_PIDFDS         = 128
+pub const PIDFD_MASK         = 127
+pub const MAX_POSIX_TIMERS   = 64
+pub const POSIX_TIMER_MASK   = 63
+
+pub const MODE_IRET: byte   = 0
+pub const MODE_SYSRET: byte = 1
+
+pub const CAP_SYS_HOTSWAP: u64 = 1 << 0
+pub const CAP_HW_VFIO: u64     = 1 << 1
+pub const CAP_SYS_MOUNT: u64   = 1 << 2
+pub const CAP_NET_PRIV: u64    = 1 << 3
+pub const CAP_WLM_ADMIN: u64   = 1 << 4
+pub const CAP_PRIV_MASK: u64   = CAP_SYS_HOTSWAP | CAP_HW_VFIO | CAP_SYS_MOUNT | CAP_NET_PRIV | CAP_WLM_ADMIN
+pub const CAP_ALL: u64         = 0xffff_ffff_ffff_ffff
+
+pub const CPUID7_EBX_INVPCID: u32 = 1 << 10       // CPUID.7H:EBX[10] INVPCID
+pub const CPUID80000001_EDX_PDPE1GB: u32 = 1 << 26 // CPUID.80000001H:EDX[26] 1 GiB pages
+pub const CPUID80000022_EAX_LBR_V2: u32 = 1 << 1         // CPUID.80000022H:EAX[1] AMD LBR v2 extensions
+pub const CPUID80000022_EAX_LBR_PMC_FREEZE: u32 = 1 << 2 // CPUID.80000022H:EAX[2] LBR/PMC freeze
+pub const CPUID80000022_EBX_STACK_MASK: u32 = 0x3f       // CPUID.80000022H:EBX[9:4] lbr_v2_stack_size mask
+
+// AMD-V SVM feature bits decoded from CPUID.8000000AH:EDX into CoreLocal.svmFeatures
+pub const SVM_FEAT_VMCB_CLEAN: byte    = 1 << 0 // EDX[5]  VMCB clean bits
+pub const SVM_FEAT_FLUSH_BY_ASID: byte = 1 << 1 // EDX[6]  TLB_CONTROL=3 FLUSH_ASID
+pub const SVM_FEAT_PAUSE_FILTER: byte  = 1 << 2 // EDX[10] pause intercept filter
+pub const SVM_FEAT_TSC_RATE_MSR: byte  = 1 << 3 // EDX[4]  TSC rate MSR (scale)
+pub const SVM_FEAT_VGIF: byte          = 1 << 4 // EDX[16] virtual GIF (future)
+pub const SVM_FEAT_X2AVIC: byte        = 1 << 5 // EDX[18] virtual x2APIC/AVIC (future)
+
+// Populated by boot/boot.S from Limine responses
+pub type BootInfo = extern value record {
+    pub hhdmBase: u64          // +0
+    pub kernelCr3: u64         // +8
+    pub usablePhysBase: u64    // +16
+    pub usablePhysLen: u64     // +24
+    pub mod0Vaddr: u64         // +32 (hello_wc_musl.elf)
+    pub mod0Size: u64          // +40
+    pub mod1Vaddr: u64         // +48 (lexell_ring_worker.elf)
+    pub mod1Size: u64          // +56
+    pub bspApicId: byte        // +64
+    pub ap1ApicId: byte        // +65
+    pub mod2NoSpawn: byte      // +66 (1 if mod2 cmdline starts with "exec")
+    pub hvKind: byte           // +67 (0=none, 1=kvm, 2=vmware, 3=hyperv)
+    pub kvmFeatures: u32       // +68..71 (CPUID 0x40000001 EAX)
+    pub mod2Vaddr: u64         // +72 (optional 3rd boot module)
+    pub mod2Size: u64          // +80
+    pub cpuCount: u32          // +88 (clamped 1..16)
+    pub ap2ApicId: byte        // +92
+    pub ap3ApicId: byte        // +93
+    pub padCpu: u16            // +94
+    pub dynArenaBase: u64      // +96
+    pub dynRingBase: u64       // +104
+    pub fbAddr: u64            // +112
+    pub fbWidth: u32           // +120
+    pub fbHeight: u32          // +124
+    pub fbPitch: u32           // +128
+    pub fbBpp: u16             // +132
+    pub catCapable: byte       // +134
+    pub catCbmLen: byte        // +135
+    pub apicIds: [4]u32        // +136..151 (u32 x2APIC IDs for CPUs 0..3)
+    pub rsdpPhys: u64          // +152
+    pub mod3Vaddr: u64         // +160 (optional lexfsd daemon ELF)
+    pub mod3Size: u64          // +168
+    pub cpuid1Ecx: u32         // +176
+    pub cpuid6Eax: u32         // +180
+    pub cpuid15Eax: u32        // +184
+    pub cpuid15Ebx: u32        // +188
+    pub cpuid15Ecx: u32        // +192
+    pub cpuid16Eax: u32        // +196
+    pub kvmTscKhz: u32         // +200
+    pub cpuid80000008Ebx: u32  // +204
+    pub bootTsc: u64           // +208
+    pub hwEntropy: [4]u64      // +216..247
+    pub hasSmep: byte          // +248
+    pub hasUmip: byte          // +249
+    pub hasPcid: byte          // +250
+    pub hasRdrand: byte        // +251
+    pub hasRdseed: byte        // +252
+    pub hasPge: byte           // +253
+    pub svmCapable: byte       // +254
+    pub catCosCount: byte      // +255
+    pub fbCount: u32           // +256
+    pub fbSimCount: u32        // +260 (test hook: simulate extra GOP aperture)
+    pub fbHeads: [4]FbHeadInfo // +264..391 (MAX_FB_HEADS=4, 32 bytes each)
+    pub memmapRespVaddr: u64   // +392 (Limine memmap response pointer)
+    pub carvedPhysBase: u64    // +400 (orig largest USABLE base before arena carve)
+    pub l3Shift: byte          // +408 (CPUID L3 sharing shift, 0xff=unknown)
+    pub hasRdtscp: byte        // +409 (CPUID 0x80000001 EDX[27] RDTSCP / IA32_TSC_AUX)
+    pub hasXsaveopt: byte      // +410 (CPUID 0x0d/1 EAX[0] XSAVEOPT)
+    pub smtShift: byte         // +411 (CPUID SMT/thread shift, 0=no SMT, 0xff=unknown)
+    pub l2Shift: byte          // +412 (CPUID L2 sharing shift, 0xff=unknown)
+    pub hasHybrid: byte        // +413 (CPUID 0x07/0 EDX[15] Intel Hybrid P/E cores)
+    pub padTopo: [2]byte       // +414..415
+    pub dynPeerBase: u64       // +416 (base VA of cpuCount * CorePeerTable)
+    pub peerStride: u32        // +424 (24576)
+    pub ringSlots: u32         // +428 (256 for <=64 cores, 64 for 65..255 cores)
+    pub ringStride: u32        // +432 (16576 or 4288)
+    pub padScale: u32          // +436..439
+    pub vdsoVvarVaddr: u64     // +440 (&lex_vvar_page)
+    pub vdsoCodeVaddr: u64     // +448 (&lex_vdso_page)
+    pub cpuid7Ecx: u32         // +456 (CPUID.7H:ECX; bit 5 = WAITPKG)
+    pub cpuid80000001Ecx: u32  // +460 (CPUID.80000001H:ECX; bit 29 = MWAITX)
+    pub cpuid8000000aEdx: u32  // +464 (CPUID.8000000AH:EDX: bit4 tsc_rate_msr, bit5 vmcb_clean, bit6 flush_by_asid, bit10 pause_filter, bit16 v_gif, bit18 x2avic)
+    pub cpuid7Ebx: u32         // +468 (CPUID.7H:EBX; bit 10 = INVPCID)
+    pub cpuid80000001Edx: u32  // +472 (CPUID.80000001H:EDX; bit 26 = PDPE1GB)
+    pub padBootInfo: u32       // +476..479 (legacy 480-byte layout pad; keep ABI)
+    pub cpuid80000022Eax: u32  // +480 (CPUID.80000022H:EAX; bit1 = LBR v2, bit2 = LBR/PMC freeze)
+    pub cpuid80000022Ebx: u32  // +484 (CPUID.80000022H:EBX; bits 9:4 = LBR v2 stack entries)
+    pub padBootInfo2: [8]byte  // +488..495 (tail pad; BootInfo logical size = 496)
+}
+
+// Prefix offsets +0..+159 MUST match trap.S `.equ REG_*` constants!
+pub type SavedRegs = extern value record {
+    pub rax: u64               // +0
+    pub rbx: u64               // +8
+    pub rcx: u64               // +16
+    pub rdx: u64               // +24
+    pub rsi: u64               // +32
+    pub rdi: u64               // +40
+    pub rbp: u64               // +48
+    pub r8:  u64               // +56
+    pub r9:  u64               // +64
+    pub r10: u64               // +72
+    pub r11: u64               // +80
+    pub r12: u64               // +88
+    pub r13: u64               // +96
+    pub r14: u64               // +104
+    pub r15: u64               // +112
+    pub rip: u64               // +120
+    pub rsp: u64               // +128
+    pub rflags: u64            // +136
+    pub fsBase: u64            // +144
+    pub cr3: u64               // +152
+}
+
+pub type TaskState = value closed {
+    Free
+    Ready
+    Running
+    Waiting
+    Zombie
+}
+
+pub const REPLAY_NET_ACCEPT: byte  = 1
+pub const REPLAY_NET_RECV: byte    = 2
+pub const REPLAY_NET_SEND: byte    = 3
+pub const REPLAY_EVENTFD: byte     = 4
+pub const REPLAY_TIMERFD: byte     = 5
+pub const REPLAY_PTY_READ: byte    = 6
+pub const REPLAY_SERIAL_READ: byte = 7
+pub const REPLAY_PIPE_READ: byte   = 8
+pub const REPLAY_CHILD: byte       = 9
+pub const REPLAY_INOTIFY: byte     = 10
+pub const REPLAY_FLOCK: byte       = 11
+pub const REPLAY_PIPE_WRITE: byte  = 12
+
+pub type SyscallCont = value closed {
+    None
+    SleepUntil { wakeTick: u64 }
+    WaitVirtioBlk { physDst: u64; len: u32 }
+    WaitBlkBatch { entriesVa: u64; total: u16; done: u16; stepDone: u16; accMode: byte; errFlag: byte; waitMask: u32 }
+    WaitPipeWrite { pipeIdx: u16; bufVa: u64; totalLen: u32; written: u32 }
+    WaitFutex { physAddr: u64; deadlineTick: u64; ownerCore: byte; waitSeq: u32 }
+    WaitNetConnect { sockIdx: u16 }
+    WaitPoll { fdsUserVa: u64; nfds: u32; deadlineTick: u64 }
+    WaitSelect { nfds: u32; readFdsVa: u64; writeFdsVa: u64; exceptFdsVa: u64; deadlineTick: u64 }
+    WaitEpoll { epollIdx: u16; eventsUserVa: u64; maxEvents: u32; deadlineTick: u64 }
+    LexFsServerWait
+    LexFsClientWait
+    WaitPtyWrite { ptyIdx: u16; isMaster: byte; bufVa: u64; totalLen: u32; written: u32 }
+    WaitLexVmExit { vmId: u16; stateVa: u64 }
+    WaitFdProxy { userBufVa: u64; userBufVa2: u64; reqOp: u16; outLen: u32; dirWriteToUser: bool }
+    WaitRemoteExit { exitCode: u64; termSig: u64 }
+    WaitRemoteProc { dstCore: byte; phase: byte; handoffPhys: u64 }
+    WaitRpc { kind: byte; flags: byte; arg0: u64; arg1: u64 }
+    WaitReplay { cat: byte; subKind: byte; objId: u32 }
+    WaitPause
+    WaitSigtimedwait { waitSet: u64; infoVa: u64; deadlineTick: u64 }
+}
+
+pub const WAIT_CAT_OTHER: int   = 0
+pub const WAIT_CAT_NET: int     = 1
+pub const WAIT_CAT_MUX: int     = 2
+pub const WAIT_CAT_EFD: int     = 3
+pub const WAIT_CAT_TIMER: int   = 4
+pub const WAIT_CAT_PIPE: int    = 5
+pub const WAIT_CAT_TTY: int     = 6
+pub const WAIT_CAT_PTY: int     = 7
+pub const WAIT_CAT_TIMERFD: int = 8
+pub const WAIT_CAT_CHILD: int   = 9
+
+pub type WaitTracker = extern value record {
+    pub counts: [10]u16        // +0..19: live waiter counts by WAIT_CAT_*
+    pub totalWaiting: u16      // +20..21: total tasks with non-None SyscallCont
+    pub highWaiting: u16       // +22..23: waiting tasks with slot >= 256
+    pub reserved: u64          // +24..31
+    pub mask: [4]u64           // +32..63: 256-bit mask of waiting TCB slots 0..255
+}
+
+pub fn contWaitCat(cont: SyscallCont): int {
+    match cont {
+        SyscallCont.None { return -1 }
+        SyscallCont.WaitReplay(cat, _, _) { return int(cat) }
+        SyscallCont.WaitNetConnect(_) { return WAIT_CAT_NET }
+        SyscallCont.WaitPoll(_, _, _) { return WAIT_CAT_MUX }
+        SyscallCont.WaitSelect(_, _, _, _, _) { return WAIT_CAT_MUX }
+        SyscallCont.WaitEpoll(_, _, _, _) { return WAIT_CAT_MUX }
+        SyscallCont.SleepUntil(_) { return WAIT_CAT_TIMER }
+        SyscallCont.WaitFutex(_, _, _, _) { return WAIT_CAT_TIMER }
+        SyscallCont.WaitPipeWrite(_, _, _, _) { return WAIT_CAT_PIPE }
+        SyscallCont.WaitPtyWrite(_, _, _, _, _) { return WAIT_CAT_PTY }
+        SyscallCont.WaitSigtimedwait(_, _, dt) { return if dt != 0 { WAIT_CAT_TIMER } else { WAIT_CAT_OTHER } }
+        else { return WAIT_CAT_OTHER }
+    }
+}
+
+pub const EPOLL_LASTEV_DISARMED: byte = 0x80
+pub const WATCH_EXTRA_SLOTS: int      = 256
+
+pub type WatchExtra = value record {
+    pub used: byte
+    pub objKind: byte
+    pub epollCore: byte
+    pub pad0: byte
+    pub objIdx: u16
+    pub epollGen: u16
+    pub epollNodeIdx: i32
+    pub objAux: u32
+}
+
+pub type EpollWatchNode = value record {
+    pub used: bool
+    pub inReady: byte
+    pub lastEv: byte
+    pub resKind: byte
+    pub ownerCore: byte
+    pub pad0: byte
+    pub watchGen: u16
+    pub epollIdx: u16
+    pub pad1: u16
+    pub fd: i32
+    pub events: u32
+    pub resId: u32
+    pub data: u64
+    pub instPrev: i32
+    pub instNext: i32
+    pub readyPrev: i32
+    pub readyNext: i32
+    pub freeNext: i32
+    pub pad2: [12]byte
+}
+
+pub type EpollInst = value record {
+    pub used: bool
+    pub refCount: byte
+    pub hasMultiWatch: byte
+    pub pad0: byte
+    pub watchCount: u32
+    pub instHead: i32
+    pub instTail: i32
+    pub readyHead: i32
+    pub readyTail: i32
+    pub nextFreeEpoll: i32
+    pub ownerTgid: u32
+    pub watchesPhys: u64
+    pub waitHead: ring.WaitHead
+    pub pad2: [16]byte
+}
+
+pub type EventFdSlot = value record {
+    pub used: bool
+    pub refCount: byte
+    pub flags: byte
+    pub pad: byte
+    pub waitHead: ring.WaitHead
+    pub counter: u64
+}
+
+pub type FutexWaiter = value record {
+    pub used: bool
+    pub coreId: byte
+    pub tcbIdx: u16
+    pub bitset: u32
+    pub physAddr: u64
+}
+
+pub type ProxyWaiter = value record {
+    pub used: byte
+    pub senderCore: byte
+    pub fdOp: byte
+    pub slaClass: byte
+    pub callerSlot: u16
+    pub sockGen: u16          // of a socket it waits on: the slot may be reused
+    pub seq: u32
+    pub fdOrResId: u32
+    pub lenOrFlags: u32
+    pub takenAt: u32          // its core's takenSeq while the caller was known to be there
+    pub cr3: u64
+    pub arg1: u64
+    pub arg2: u64
+    pub arg3: u64
+    pub deadlineTick: u64
+}
+
+pub type FdEntry = value record {
+    pub kind: byte
+    pub flags: byte
+    pub targetIdx: u16
+    pub offset: u32
+}
+
+pub const MAX_RESERVED_RANGES: int = 2
+
+pub type ReservedRange = extern value record {
+    pub start: u64
+    pub end: u64
+}
+
+// Per-process PTE-centric address-space metadata (exact 64 B = 1 cache line).
+pub type AddressSpace = extern value record {
+    pub brkBase: u64                 // +0
+    pub brkCurrent: u64              // +8
+    pub mmapNext: u64                // +16
+    pub memLimitPages: u32           // +24
+    pub memUsedPages: u32            // +28
+    pub reserved: [2]ReservedRange   // +32..+63
+}
+
+pub fn zeroAddressSpace(): AddressSpace {
+    return AddressSpace{
+        brkBase: u64(0), brkCurrent: u64(0), mmapNext: u64(0),
+        memLimitPages: u32(0), memUsedPages: u32(0),
+        reserved: [ReservedRange{start: u64(0), end: u64(0)}; 2]
+    }
+}
+
+pub fn (a: &AddressSpace) isInReservedRange(va: u64): bool {
+    for r in 0..MAX_RESERVED_RANGES {
+        let rr = a.reserved[r]
+        if rr.end > rr.start && va >= rr.start && va < rr.end { return true }
+    }
+    return false
+}
+
+pub fn (a: &AddressSpace) overlapsReservedRange(start: u64, end: u64): bool {
+    if end <= start { return false }
+    for r in 0..MAX_RESERVED_RANGES {
+        let rr = a.reserved[r]
+        if rr.end > rr.start && start < rr.end && end > rr.start { return true }
+    }
+    return false
+}
+
+pub fn (a: &AddressSpace) nextUnreservedVa(start: u64, span: u64, alignMask: u64): u64 {
+    var va = start
+    for _pass in 0..MAX_RESERVED_RANGES {
+        var advanced = false
+        for r in 0..MAX_RESERVED_RANGES {
+            let rr = a.reserved[r]
+            if rr.end > rr.start && va < rr.end && (va + span) > rr.start {
+                va = (rr.end + alignMask) & ~alignMask
+                advanced = true
+            }
+        }
+        if !advanced { break }
+    }
+    return va
+}
+
+pub fn (a: mut &AddressSpace) addReservedRange(start: u64, end: u64): bool {
+    if end <= start { return false }
+    for r in 0..MAX_RESERVED_RANGES {
+        let rr = a.reserved[r]
+        if rr.end > rr.start && rr.end >= start && end >= rr.start {
+            let newStart = if start < rr.start { start } else { rr.start }
+            let newEnd   = if end > rr.end { end } else { rr.end }
+            a.reserved[r].start = newStart
+            a.reserved[r].end   = newEnd
+            let other = 1 - r
+            let orr = a.reserved[other]
+            if orr.end > orr.start && orr.end >= newStart && newEnd >= orr.start {
+                if orr.start < a.reserved[r].start { a.reserved[r].start = orr.start }
+                if orr.end > a.reserved[r].end { a.reserved[r].end = orr.end }
+                a.reserved[other].start = u64(0)
+                a.reserved[other].end   = u64(0)
+            }
+            return true
+        }
+    }
+    for r in 0..MAX_RESERVED_RANGES {
+        if a.reserved[r].end <= a.reserved[r].start {
+            a.reserved[r].start = start; a.reserved[r].end = end; return true
+        }
+    }
+    return false
+}
+
+pub fn (a: mut &AddressSpace) clearReservedRange(start: u64, end: u64) {
+    if end <= start { return }
+    for r in 0..MAX_RESERVED_RANGES {
+        let ps = a.reserved[r].start; let pe = a.reserved[r].end
+        if pe > ps {
+            if start <= ps && end >= pe { a.reserved[r].start = u64(0); a.reserved[r].end = u64(0) }
+            else if start <= ps && end > ps { a.reserved[r].start = end }
+            else if start < pe && end >= pe { a.reserved[r].end = start }
+            else if start > ps && end < pe {
+                let other = 1 - r
+                if a.reserved[other].end <= a.reserved[other].start {
+                    a.reserved[r].end = start
+                    a.reserved[other].start = end
+                    a.reserved[other].end = pe
+                    return
+                } else if (start - ps) >= (pe - end) {
+                    a.reserved[r].end = start
+                } else {
+                    a.reserved[r].start = end
+                }
+            }
+        }
+    }
+}
+
+pub fn (a: mut &AddressSpace) clearAllReserved() {
+    for r in 0..MAX_RESERVED_RANGES { a.reserved[r].start = u64(0); a.reserved[r].end = u64(0) }
+}
+
+pub fn (a: &AddressSpace) hasMemHeadroom(pages: u32): bool {
+    return a.memLimitPages == 0 || (a.memUsedPages < a.memLimitPages && pages <= a.memLimitPages - a.memUsedPages)
+}
+
+pub fn (a: mut &AddressSpace) chargePages(pages: u32) { a.memUsedPages += pages }
+
+pub fn (a: mut &AddressSpace) unchargePages(pages: u32) {
+    a.memUsedPages = if a.memUsedPages >= pages { a.memUsedPages - pages } else { u32(0) }
+}
+
+pub fn (a: mut &AddressSpace) resetForExec(initialBrk: u64, mmapBase: u64, clearLimit: bool) {
+    a.brkBase = initialBrk; a.brkCurrent = initialBrk; a.mmapNext = mmapBase; a.memUsedPages = u32(0)
+    if clearLimit { a.memLimitPages = u32(0) }
+    a.clearAllReserved()
+}
+
+pub fn (a: mut &AddressSpace) cloneForFork(src: &AddressSpace, copyUsed: bool) {
+    a.brkBase = src.brkBase; a.brkCurrent = src.brkCurrent; a.mmapNext = src.mmapNext
+    a.memLimitPages = src.memLimitPages
+    a.memUsedPages = if copyUsed { src.memUsedPages } else { u32(0) }
+    for r in 0..MAX_RESERVED_RANGES { a.reserved[r] = src.reserved[r] }
+}
+
+pub fn (a: mut &AddressSpace) rollbackMmapNext(expectedEnd: u64, prevBase: u64) {
+    if a.mmapNext == expectedEnd { a.mmapNext = prevBase }
+}
+
+pub type Tcb = extern value record {
+    pub regs: SavedRegs        // +0..159
+    pub entryMode: byte        // +160 (MODE_IRET=0, MODE_SYSRET=1)
+    pub fpuUsed: byte          // +161 (0=needs fninit+ldmxcsr, 1=fxsave64 valid)
+    pub generation: u16        // +162
+    pub id: u16                // +164
+    pub pgid: u16              // +166
+    pub robustListHead: u64    // +168
+    pub robustListLen: u64     // +176
+    pub cwdPagePhys: u64       // +184
+    pub fpuStatePtr: u64       // +192 (16-byte aligned 512-byte fxsave64 buffer)
+    pub parentIdx: byte        // +200 (0xff = no parent / top-level boot task)
+    pub pcidValid: byte        // +201 : TCB_PCID_VALID
+    pub pcid: byte             // +202 : TCB_PCID (1..64)
+    pub fdOwnerIdx: byte       // +203 : shared FD owner TCB index (0xff = self)
+    pub waitStatus: u32        // +204 (Linux wstatus)
+    pub enclave: wlm.EnclaveTag
+    pub umask: u32
+    pub fds: [32]FdEntry
+    pub cwdLen: u16
+    pub cwd: [46]byte
+    pub noNewPrivs: byte
+    pub sandboxMask: byte
+    pub execPathLen: u16
+    pub execPath: [64]byte
+    pub niceVal: i32
+    pub ioprioVal: u16
+    pub sid: u16
+    pub isThread: bool
+    pub isDaemon: bool
+    pub tgid: u16
+    pub clearChildTid: u64
+    pub gsBase: u64            // +608 : TCB_GSBASE (user MSR_KERNEL_GS_BASE)
+    pub state: TaskState
+    pub cont: SyscallCont
+    pub sigHandlers: [64]u64
+    pub sigRestorers: [64]u64
+    pub sigFlags: [64]byte
+    pub sigMask: u64
+    pub sigPending: u64
+    pub alarmTick: u64
+    pub alarmIntervalTicks: u64
+    pub caps: u64
+    pub replayOnWake: byte
+    pub sentAway: byte         // has sent another core a request that uses its memory
+    pub parkedSysno: u16
+    pub forkSeen: u32          // the fork stamp its waiting poll's pages were last found writable at
+    pub uid: u32
+    pub euid: u32
+    pub gid: u32
+    pub egid: u32
+    pub suid: u32
+    pub sgid: u32
+    pub sigAltSp: u64
+    pub sigAltSize: u64
+    pub fdTableL0Phys: u64
+    pub fdMetaL0Phys: u64
+    pub leaderCore: byte
+    pub proxyWaitCore: byte
+    pub fdLeaderIdx: u16
+    pub proxyReqSeq: u32
+    pub proxyOp: u16
+    pub proxyAckReady: byte
+    pub proxyBufPages: byte
+    pub selfSlotIdx: u16
+    pub parentSlotIdx: u16
+    pub proxyStatus: int
+    pub proxyAux: u64
+    pub proxyBouncePhys: u64
+    pub remoteLiveCount: u32
+    pub utimeTicks: u32
+    pub remoteCoreMask: CoreMask
+    pub faultAddr: u64
+    pub faultErr: u64
+    pub faultCode: i32
+    pub faultTrapNo: u32
+    pub faultSig: byte
+    pub membarrierReg: byte
+    pub hasLexFsLocks: byte
+    pub lexFsLockWaiting: byte
+    pub padFault: [4]byte
+    pub mm: AddressSpace
+}
+
+pub const SVC_ISO_PROC: u16   = 1
+pub const SVC_ISO_SIGNAL: u16 = 2
+pub const SVC_ISO_NET: u16    = 4
+
+pub type ServiceCtx = extern value record {
+    pub serviceId: u32
+    pub serviceGen: u32
+    pub virtualIp: u32
+    pub wirePort: u16
+    pub rootLen: u16
+    pub rootDir: [48]byte
+    pub uid: u32
+    pub gid: u32
+    pub maxTasks: u16
+    pub isolationFlags: u16
+    pub logicalPort: u16
+    pub auxPort: u16
+    pub teamId: u16
+    pub svcSlot: u16
+}
+
+pub fn zeroServiceCtx(): ServiceCtx {
+    return ServiceCtx{
+        serviceId: 0, serviceGen: 0, virtualIp: 0, wirePort: 0, rootLen: 0, rootDir: [0; 48],
+        uid: 0, gid: 0, maxTasks: 0, isolationFlags: 0, logicalPort: 0, auxPort: 0,
+        teamId: 0, svcSlot: 0
+    }
+}
+
+pub type EevdfEnt = extern value record {
+    pub vruntime: u64          // +0
+    pub vdeadline: u64         // +8
+    pub sliceTicks: u16        // +16
+    pub baseWeight: u16        // +18
+    pub donatedWeight: u16     // +20
+    pub readyPos: u16          // +22 (index in readySlots for O(1) swap-remove)
+    pub inReady: byte          // +24 (1 if currently in per-core ready list)
+    pub runTicksInSlice: byte  // +25 (ticks consumed in current slice)
+    pub qosTier: byte          // +26 (0=crit/sla, 1=inter, 2=batch)
+    pub initialized: byte      // +27 (1 once vruntime initialized)
+    pub donatedSlice: u16      // +28 (0 = none; tightened slice while boosted)
+    pub donatedLeaseTicks: u16 // +30 (0 = persistent/none; >0 = remaining lease ticks)
+}
+
+// LOCK-FREE INVARIANT (1/5): CoreLocal Page-0 ABI & FRR inCommitSection contract.
+// 1. Single-core ownership: Core k is the SOLE writer of CoreLocal(k) (zero LOCK/xchg).
+//    Remote cores may only load-acquire immutable/seqlock/monotonic counters via remoteCoreRo(k).
+// 2. Page-0 hot prefix (+0..+1023 B):
+//    - +0..+423 B is ABI-frozen across boot.S, trap.S, and hotswap_v2.S (CORE_SCHEMA_V3).
+//    - ALL boot.S / trap.S CL_* offsets MUST remain < 1024 B (enforced by verify_abi.py).
+//    - CoreLexFsCache sits at 64B-aligned +640 so AP seqlock reads hit 1 cache line.
+//    - Low-frequency device/error/display/pipe-overflow state lives in CoreColdState at
+//      core.coldVa (CoreLocal + CORE_COLD_OFFSET) to keep CoreLocal <= 20 KiB.
+// 3. FRR soft-trap recovery (inCommitSection @ +149, inRecovery @ +148):
+//    - rt_kernel_panic recovers a task-context kernel soft-trap ONLY when schemaVersion==3,
+//      activeIdx!=0xff, inRecovery==0; onUserFault checks inCommitSection:
+//      * inCommitSection == 0: kill/recover faulting task, keep core & peers alive.
+//      * inCommitSection != 0: core was mutating PMM/VFS/VFIO/page-table invariants — halt
+//        instead of resuming corrupt state. Always bracket commit sections symmetrically.
+pub type CoreLocal = extern value record {
+    pub ticks: u64             // +0  : CL_TICKS
+    pub kernelRsp: u64         // +8  : CL_KERNEL_RSP
+    pub activeTcbPtr: u64      // +16 : CL_ACTIVE_TCB
+    pub scratchUserRsp: u64    // +24 : CL_SCRATCH_RSP
+    pub activeCr3: u64         // +32 : CL_ACTIVE_CR3
+    pub activeFsBase: u64      // +40 : CL_ACTIVE_FS
+    pub txRingPtr: u64         // +48 : CL_TX_RING_PTR (passed in RSI by trap.S!)
+    pub rxRingPtr: u64         // +56 : CL_RX_RING_PTR (passed in RDX by trap.S!)
+    pub lastFpuTcbPtr: u64     // +64 : CL_LAST_FPU_TCB
+    pub fpuPoolPtr: u64        // +72 : CL_FPU_POOL_PTR
+
+    pub syscallsHandled: u64   // +80
+    pub timerPreempts: u64     // +88
+    pub virtioIrqs: u64        // +96
+    pub activeTaskCount: u32   // +104
+    pub lastExitStatus: u32    // +108
+
+    pub hhdmBase: u64
+    pub kernelCr3: u64
+    pub userFaults: u64
+    pub defaultPipeHandle: u32
+    pub coreId: byte
+    pub hasSerial: bool
+    pub activeIdx: byte
+    pub bootCoreId: byte       // +143 (populated by boot.S before ap1Main)
+    pub schemaVersion: u32     // +144 (CORE_SCHEMA_V3)
+    pub inRecovery: byte       // +148
+    pub inCommitSection: byte  // +149 (1 while mutating shared CoreLocal/PMM/VFS/VFIO tables)
+    pub padRec: [2]byte        // +150..151
+    pub lastSyscallNo: u64     // +152
+    pub softTrapMsgPtr: u64    // +160
+    pub softTrapMsgLen: u64    // +168
+    pub softTrapWherePtr: u64  // +176
+    pub idtVaddr: u64          // +184
+    pub hotswapEnterRip: u64   // +192
+    pub hotswapSyscallRip: u64 // +200
+    pub hotswapTimerRip: u64   // +208
+    pub hotswapBlkRip: u64     // +216
+    pub hotswapUpdateIdt: byte // +224  unused: the new kernel writes the IDT itself
+    pub padHsMask: [3]byte     // +225..227
+    pub kernelVersion: u32     // +228
+    pub hotswapCount: u32      // +232
+    pub hotswapMappedPages: u32 // +236
+    pub nvmeIrqs: u64          // +240
+    pub nextPid: u16
+    pub cpuCount: byte
+    pub nextThreadCore: byte
+    pub hasXsaveopt: byte      // +252 : CL_HAS_XSAVEOPT
+    pub coreType: byte         // +253 : Intel Hybrid CPUID 0x1A EAX[31:24] (0x40=P, 0x20=E, 0=homog)
+    pub vfioIrqPending: byte   // +254
+    pub hasPcid: byte          // +255 : CL_HAS_PCID
+    pub remoteLiveThreads: u32
+    pub tlbAckCount: u32
+    pub vfioIrqs: u64          // +264 : CL_VFIO_IRQS
+    pub lastTsc: u64           // +272 : CL_LAST_TSC
+    pub nextQuantumTsc: u64    // +280 : CL_NEXT_QUANTUM_TSC
+    pub mwaitAddr: u64         // +288 : CL_MWAIT_ADDR
+    pub mwaitHint: u32         // +296 : CL_MWAIT_HINT
+    pub mwaitExpected: u32     // +300 : CL_MWAIT_EXPECTED
+    pub armedDeadlineTsc: u64  // +304 : CL_ARMED_DEADLINE_TSC
+    pub tcbsPhys: u64          // +312 : CL_TCBS_PHYS
+    pub socketsPhys: u64       // +320 : CL_SOCKETS_PHYS
+    pub vfsNodesPhys: u64      // +328 : CL_VFS_NODES_PHYS
+    pub peerTableVa: u64       // +336 : CL_PEER_TABLE_VA
+    pub dynPeerBase: u64       // +344
+    pub peerStride: u32        // +352
+    pub ringStride: u32        // +356
+    pub hotswapAckedMask: CoreMask // +360
+    pub sharedCr3Mask: CoreMask    // +392
+    // === Page-0 hot trap / IPI / cache / scheduler prefix (+424..+1095) ===
+    // All boot/trap.S & boot/boot.S CL_* offsets live strictly < 1024 B!
+    // muxWaiterCount MUST immediately follow inUserMode (SpscRing reads uPtr[0..1]).
+    pub inUserMode: u32            // +424 : CL_IN_USER_MODE (1 = Ring-3)
+    pub muxWaiterCount: u32        // +428 : parked mux/net waiters (uPtr[1])
+    pub pendingInvlpgCr3: u64      // +432 : CL_PENDING_INVLPG_CR3
+    pub pendingInvlpgVa: [16]u64   // +440..567 : CL_PENDING_INVLPG_VA
+    pub pendingInvlpgCount: u32    // +568 : CL_PENDING_INVLPG_CNT
+    pub ipiNeedsSched: u32         // +572 : in-place IPI wake deferred sched flag
+    pub fastClkVcpuVa: u64         // +576 : CL_FAST_CLK_VCPU_VA
+    pub fastClkBootNs: u64         // +584 : CL_FAST_CLK_BOOT_NS
+    pub fastClkLastNs: u64         // +592 : CL_FAST_CLK_LAST_NS
+    pub sigFpuHva0: u64            // +600 : CL_SIG_FPU_HVA0
+    pub sigFpuHva1: u64            // +608 : CL_SIG_FPU_HVA1
+    pub lexVmTablePhys: u64        // +616 : CL_LEXVM_TABLE_PHYS
+    pub lexVmExits: u64            // +624 : CL_LEXVM_VMEXITS
+    pub inputIrqPending: byte      // +632 : CL_INPUT_IRQ_PENDING
+    pub lexVmPendingExit: byte     // +633 : CL_LEXVM_PENDING_EXIT
+    pub inboundPendingReady: byte  // +634 : CorePeerTable.inboundPending ready
+    pub padHot: [5]byte            // +635..639
+    pub activeGsBase: u64          // +640..647 : CL_ACTIVE_GS (cached user MSR_KERNEL_GS_BASE)
+    pub resumeTsc: u64             // +648 : CL_RESUME_TSC, when a thread was last given the CPU
+    // CPU shares for each team (kernel/cpuq.lxl). Other cores read the first two.
+    pub cpuPagePhys: u64           // +656 : this core's cpuq.Page, or 0
+    pub cpuMixedTsc: u64           // +664 : when two teams last waited for this core
+    pub cpuRunStart: u64           // +672 : since when the running thread is charged, 0 = not
+    pub cpuRunTeam: u16            // +680 : ... and to whom
+    pub cpuOn: byte                // +682 : shares are on
+    pub padHotGs: [21]byte         // +683..703 (aligns fsCache to 64B boundary +704)
+    pub fsCache: lexfs.CoreLexFsCache // +704..1023 (320 B = 5 x 64B cache lines)
+    pub eevdfVclock: u64           // +960
+    pub eevdfTotalWeight: u64      // +968
+    pub eevdfPicks: u64            // +976
+    pub eevdfPreempts: u64         // +984
+    pub eevdfDirPhys: u64          // +992
+    pub eevdfDonations: u64        // +1000
+    pub eevdfReadyCount: u32       // +1008
+    pub eevdfReadyCap: u32         // +1012
+    pub eevdfContinueSlotPlus1: u16 // +1016
+    pub eevdfPreemptCandPlus1: u16  // +1018
+    pub eevdfTierReady: [3]u16     // +1020..1025 (per-QoS-tier ready counts)
+    pub activeTcbIdx: u16          // +1026
+    pub tcbCap: u16                // +1028
+    pub tcbMaxCap: u16             // +1030
+    pub tcbHighWater: u16          // +1032
+    pub padHotTcb: u16             // +1034
+    pub mprotectOps: u32           // +1036
+    pub tcbDirPhys: u64            // +1040
+    pub mountTablePhys: u64        // +1048
+    pub pathScratchPhys: u64       // +1056
+    pub lockedInoBloom: u64        // +1064
+    pub schedQueuesPhys: u64       // +1072
+    pub extraSvcDirPhys: u64       // +1080
+    pub usablePhysLenBytes: u64    // +1088
+    pub coldVa: u64                // +1096 (per-core CoreColdState at CoreLocal + CORE_COLD_OFFSET)
+    pub mod0Vaddr: u64
+    pub mod0Size: u64
+    pub mod1Vaddr: u64
+    pub mod1Size: u64
+    pub mod2Vaddr: u64
+    pub mod2Size: u64
+    pub waits: WaitTracker         // +1152..1215 (64 B = 1 exact cache line in Page 0)
+    pub mod3Vaddr: u64
+    pub mod3Size: u64
+    pub daemonTaskCount: u16
+    pub padDaemon: u16
+    pub tlbEpoch: u64
+    pub tlbShootdowns: u64
+    pub futexOps: u64
+    pub futexWaiters: [256]FutexWaiter
+    pub futexBucketCounts: [64]u16
+
+    pub lastBatchRunTick: u64
+    pub lastMaintTick: u64
+
+    pub serial: uart.Uart16550
+    pub pool: pmm.FramePool
+    pub nativeRing: lexring.AttachedNativeRing
+    pub pipes: [16]pipe.CorePipe
+    pub vfs: vfs.CoreVfs
+    pub lexfs: lexfs.CoreLexFs
+    pub net: net.CoreNet
+    pub epollChunksPhys: [16]u64
+    pub epollWatchDirPhys: u64
+    pub epollWatchCap: u32
+    pub epollWatchActive: u32
+    pub epollWatchFreeHead: i32
+    pub epollWatchNextBump: u32
+    pub epollCap: u16
+    pub epollNumChunks: u16
+    pub watchExtraCount: u16
+    pub watchExtraPad: u16
+    pub watchExtraPhys: u64
+    pub eventfds: [32]EventFdSlot
+    pub dynArenaBase: u64
+    pub busyTicks: u64
+    pub idleTicks: u64
+    pub idleWakeups: u64
+    pub bootTsc: u64
+    pub tscPerUs: u64
+    pub tscPerMs: u64
+    pub busyTscTotal: u64
+    pub idleTscTotal: u64
+    pub lastTransitionTsc: u64
+    pub ticklessEnabled: byte
+    pub hwpMode: byte
+    pub hasMwait: byte
+    pub mwaitPending: byte
+    pub hasTscDeadline: byte
+    pub waitKind: byte          // 0 none (PAUSE), 1 AMD MWAITX, 2 Intel WAITPKG
+    pub padPm: [2]byte
+    pub padRng: u64              // the generator is in cold.CoreColdState.rng
+    pub hasSmep: byte
+    pub hasUmip: byte
+    pub hasRdrand: byte
+    pub hasRdseed: byte
+    pub hasPge: byte
+    pub padSec: [3]byte
+    pub hvKind: byte
+    pub pvclockActive: byte
+    pub virtioRngReady: byte
+    pub netMqPairs: byte
+    pub padCloud: [4]byte
+    pub kvmFeatures: u32
+    pub pvclockVcpuVa: u64
+    pub pvclockWallVa: u64
+    pub pvclockBootNs: u64
+    pub lastPvclockNs: u64
+    pub pvclockVcpuBuf: [64]byte
+    pub pvclockWallBuf: [32]byte
+    pub ptyTablePhys: u64
+    pub lexVmHsavePhys: u64
+    pub svmCapable: byte
+    pub vmxCapable: byte
+    pub catCapable: byte
+    pub catCosCount: byte
+    pub lexVmActiveCount: u16
+    pub curCos: byte           // current hardware IA32_PQR_ASSOC COS (coalesced CAT/QoS state)
+    pub svmFeatures: byte      // SVM_FEAT_* bitmask from CPUID.8000000AH:EDX
+    pub execCachePhys: u64
+    pub vfsRoCachePhys: u64
+    pub serviceCtxPhys: u64
+    pub shmTablePhys: u64
+    pub unixPathsPhys: u64
+    pub timerfdTablePhys: u64
+    pub memfdTablePhys: u64
+    pub procNamesPhys: u64
+    pub wallEpochOffsetNs: int
+    pub wallSlewBaseMonoNs: u64
+    pub wallSlewPpm: i32
+    pub wallClockSet: byte
+    pub padWall: [3]byte
+    pub reusePortTablePhys: u64
+    pub fdProxySeq: u32
+    pub reusePortCount: u16
+    pub epollWatchGen: u16
+    pub proxyWaitersPhys: u64
+    pub proxyWaiterCount: u16
+    pub pendingExitGroupSlot: u16
+    pub pendingExitGroupFlag: byte
+    pub pendingExitGroupSig: byte
+    pub pendingExitGroupPad: u16
+    pub pendingExitGroupCode: u64
+    pub futexSeq: u32
+    pub padFutexSeq: u32
+    pub futexWaiterSeqs: [256]u32
+    pub lastRawPathLen: u32
+    pub padMount: u32
+    pub extraLexFsSlots: [7]u64
+    pub numaNode: u16
+    pub l3Group: u16
+    pub numaNodeCount: u16
+    pub l3GroupCount: u16
+    pub l2Group: u16
+    pub physCoreId: u16
+    pub hasSmt: byte
+    pub hasHybrid: byte
+    pub padTopoLocal: [2]byte
+    pub vdsoVvarPhys: u64
+    pub vdsoCodePhys: u64
+    pub nextExecCore: byte
+    pub padExecCore: [7]byte
+    pub eevdfReadySlots: [256]u16
+    pub eevdfEnts: [256]EevdfEnt
+    pub pipePeerHints: [16]u64
+    pub serviceCoreBorrows: u64
+    pub serviceCoreReclaims: u64
+    pub serviceCorePollHits: u64
+    pub sockMigrations: u64
+    pub sockMigForwards: u64
+    pub asyncFdDirtySeq: u32
+    pub asyncFdDirtyCore: byte
+    pub asyncClosedCount: byte
+    pub asyncEpollCount: byte
+    pub asyncFdPad: byte
+    pub asyncClosedFds: [4]i32
+    pub asyncEpollFds: [4]i32
+    pub hasInvpcid: byte       // +19864 CPUID.7H:EBX[10] INVPCID available
+    pub hasPdpe1gb: byte       // +19865 CPUID.80000001H:EDX[26] 1 GiB pages available
+    pub hasLbrV2: byte         // +19866 CPUID.80000022H:EAX[1] AMD LBR v2 supported
+    pub lbrV2StackSize: byte   // +19867 CPUID.80000022H:EBX[9:4] LBR v2 stack entries (0 if absent)
+    pub lbrPmcFreeze: byte     // +19868 CPUID.80000022H:EAX[2] LBR/PMC freeze supported
+    pub lbrV2Enabled: byte     // +19869 MSR_AMD_DBG_EXTN_CFG.LBRV2EN programmed on this core
+    pub padEnd: [2]byte        // +19870..19871 keep CoreLocal 8-byte aligned
+    pub serviceCorePollSpins: u64
+    pub serviceCorePollMisses: u64
+    pub idlePollScale: u16       // adaptive idle-poll budget, 0 or 256 = full; min 32
+    pub padIdlePoll: [6]byte
+    pub irqRip: u64              // where the last card or core interrupt found the thread
+    pub irqHoldUntil: u64        // TSC
+    pub irqHeld: byte            // a starved thread's turn: card interrupts off, requests wait
+    pub proxyRescan: byte        // a closed descriptor: retry the proxy waiters
+    pub padIrqHold: [6]byte
+    pub pretouchAskTick: u64      // proc.askOwnerToPretouch: the last one asked for, and when
+    pub pretouchAskVa: u64
+    pub forkCount: u32          // stamps written by this core
+    pub paceOn: byte            // core 0: a link speed or a cap is set (pace.lxl) ...
+    pub padPace: [3]byte
+    pub paceFired: u64          // ... the TSC the timer was last armed for because of it
+    pub paceSliceEnd: u64       // ... and what it was armed for before, the thread's quantum
+    pub swapHold: u32           // a kernel swap asks this core to stop: its number, or 0
+    pub swapRefused: u32        // why the last swap was refused (hotswap.REFUSED_*), or 0
+    pub ofdDirPhys: u64         // [512]u64 -> [128]OpenFileDesc (1-based ofdId)
+    pub taskOfdDirPhys: u64     // [512]u64 (owner >> 3) -> [512]u64 ((owner & 7)*64 + (fd >> 10)) -> [1024]u32
+    pub ofdFreeHead: i32        // 1-based free list head for OpenFileDesc
+    pub ofdNextBump: u32        // next fresh 1-based ofdId
+}
+
+pub fn remoteCoreRoAt(dynArenaBase: u64, targetCore: int): &[CoreLocal] {
+    return arch.virtSlice[CoreLocal](dynArenaBase + u64(targetCore) * CORE_ARENA_STRIDE, 1)
+}
+
+pub fn (c: &CoreLocal) remoteCoreRo(targetCore: int): &[CoreLocal] {
+    return remoteCoreRoAt(c.dynArenaBase, targetCore)
+}
+
+pub fn (c: &CoreLocal) hasAsyncClosedFd(targetCore: byte, fd: i32): bool {
+    if c.asyncClosedCount == 0 || c.asyncFdDirtyCore != targetCore { return false }
+    let n = int(c.asyncClosedCount)
+    for k in 0..n {
+        if c.asyncClosedFds[k] == fd { return true }
+    }
+    return false
+}
+
+pub fn (c: &CoreLocal) hasAsyncEpollFd(targetCore: byte, fd: i32): bool {
+    if c.asyncEpollCount == 0 || c.asyncFdDirtyCore != targetCore { return false }
+    let n = int(c.asyncEpollCount)
+    for k in 0..n {
+        if c.asyncEpollFds[k] == fd { return true }
+    }
+    return false
+}
+
+pub fn (c: mut &CoreLocal) recordAsyncClosedFd(targetCore: byte, fd: i32): bool {
+    if (c.asyncClosedCount != 0 || c.asyncEpollCount != 0) && c.asyncFdDirtyCore != targetCore { return false }
+    if c.asyncClosedCount >= 4 { return false }
+    c.asyncFdDirtyCore = targetCore
+    c.asyncFdDirtySeq  = c.fdProxySeq
+    c.asyncClosedFds[int(c.asyncClosedCount)] = fd
+    c.asyncClosedCount += 1
+    return true
+}
+
+pub fn (c: mut &CoreLocal) recordAsyncEpollFd(targetCore: byte, fd: i32): bool {
+    if (c.asyncClosedCount != 0 || c.asyncEpollCount != 0) && c.asyncFdDirtyCore != targetCore { return false }
+    if c.asyncEpollCount >= 4 { return false }
+    c.asyncFdDirtyCore = targetCore
+    c.asyncFdDirtySeq  = c.fdProxySeq
+    c.asyncEpollFds[int(c.asyncEpollCount)] = fd
+    c.asyncEpollCount += 1
+    return true
+}
+
+pub fn (c: mut &CoreLocal) retireAsyncFdDirty(senderCore: byte, ackSeq: u32) {
+    if (c.asyncClosedCount != 0 || c.asyncEpollCount != 0) && senderCore == c.asyncFdDirtyCore {
+        if ((ackSeq -% c.asyncFdDirtySeq) & u32(0x8000_0000)) == 0 {
+            c.asyncClosedCount = 0
+            c.asyncEpollCount  = 0
+        }
+    }
+}
+
+pub fn (c: &CoreLocal) hasPeers(): bool {
+    return c.peerTableVa != 0
+}
+
+pub fn (c: &CoreLocal) peersRo(): &[CorePeerTable] {
+    return arch.virtSlice[CorePeerTable](c.peerTableVa, 1)
+}
+
+pub fn (c: mut &CoreLocal) peers(): mut &[CorePeerTable] {
+    return arch.virtSliceMut[CorePeerTable](c.peerTableVa, 1)
+}
+
+fn (c: &CoreLocal) peerTableRo(targetCore: int): &[CorePeerTable] {
+    let va = if c.dynPeerBase != 0 && c.peerStride != 0 { c.dynPeerBase + u64(targetCore) * u64(c.peerStride) }
+             else { c.remoteCoreRo(targetCore)[0].peerTableVa }
+    return arch.virtSlice[CorePeerTable](va, 1)
+}
+
+pub fn (c: &CoreLocal) takenSeqOf(targetCore: int): u32 {
+    return arch.loadAcquireU32(&c.peerTableRo(targetCore)[0].takenSeq)
+}
+
+// The stamp of the last thing that took writable pages from an address space, a fork or
+// madvise, on any core: while it does not change, pages found writable still are, and a
+// core answering for another's task need not look. 0 until there has been one.
+pub fn (c: &CoreLocal) forkStamp(): u32 {
+    if c.dynArenaBase == 0 || !c.hasPeers() { return 0 }
+    return arch.loadAcquireU32(&c.peerTableRo(0)[0].forkStamp)
+}
+
+// Called before the pages are changed and again after: one that sees the first and looks
+// while they change looks once more. One word that any core writes, without a lock: no two
+// stamps are alike, so whoever wrote last, it has changed for every earlier look.
+pub fn (c: mut &CoreLocal) stampFork() {
+    if c.dynArenaBase == 0 || !c.hasPeers() { return }
+    c.forkCount = (c.forkCount +% 1) & 0x00ff_ffff
+    let stamp = (u32(c.coreId) << 24) | c.forkCount
+    let table = c.peerTableForCore(0)
+    arch.storeReleaseU32(mut &table[0].forkStamp, stamp)
+}
+
+pub fn (c: mut &CoreLocal) peerTableForCore(targetCore: int): mut &[CorePeerTable] {
+    if c.dynPeerBase != 0 && c.peerStride != 0 {
+        return arch.virtSliceMut[CorePeerTable](c.dynPeerBase + u64(targetCore) * u64(c.peerStride), 1)
+    }
+    let dstCore = c.remoteCoreRo(targetCore)
+    return arch.virtSliceMut[CorePeerTable](dstCore[0].peerTableVa, 1)
+}
+
+pub fn (c: mut &CoreLocal) tcbs(): mut &[Tcb] {
+    return arch.virtSliceMut[Tcb](c.hhdmBase + c.tcbsPhys, BOOT_TCBS)
+}
+
+pub fn (c: &CoreLocal) tcbsRo(): &[Tcb] {
+    return arch.virtSliceMut[Tcb](c.hhdmBase + c.tcbsPhys, BOOT_TCBS)
+}
+
+pub fn (c: &CoreLocal) tcbLoopEnd(): int {
+    if c.tcbCap == 0 { return BOOT_TCBS }
+    return int(c.tcbHighWater)
+}
+
+pub fn (c: &CoreLocal) tcbCapEnd(): int {
+    return if c.tcbCap > u16(BOOT_TCBS) { int(c.tcbCap) } else { BOOT_TCBS }
+}
+
+pub fn (c: mut &CoreLocal) activeSlot(): int {
+    if c.activeIdx == 0xff { return -1 }
+    if c.activeTcbIdx != 0xffff && (c.activeIdx == 0xfe || byte(c.activeTcbIdx & 0xff) == c.activeIdx) {
+        return int(c.activeTcbIdx)
+    }
+    return int(c.activeIdx)
+}
+
+pub fn (c: mut &CoreLocal) setActiveSlot(slot: int) {
+    c.activeTcbIdx = u16(slot)
+    c.activeIdx = if slot >= 255 { byte(0xfe) } else { byte(slot) }
+}
+
+pub fn (c: mut &CoreLocal) clearActiveSlot() {
+    c.activeTcbIdx = 0xffff
+    c.activeIdx = 0xff
+    c.activeTcbPtr = 0
+}
+
+// CAT / QoS COS policy (design/hw-accel.md Track F.2):
+//   COS 0 = full L3 mask + 100% DRAM (QOS_CRITICAL_SYS, QOS_LATENCY_SLA,
+//           QOS_INTERACTIVE, and batch/guest without tier-0 pressure)
+//   COS 1 = constrained L3 mask (QOS_BATCH_BG and LexVM guests) ONLY while a
+//           tier-0 (CRITICAL_SYS / LATENCY_SLA) task is active or ready.
+// QOS_INTERACTIVE deliberately keeps COS 0: short UI/request bursts must not
+// lose L3 capacity, and only explicit batch/background work is throttled.
+// LexVM guests are treated as batch/background for this purpose.  MBA stays at
+// its firmware default 100%: AMD PQoS MBA MSR addresses/semantics are not
+// verified across the supported platforms, so no speculative WRMSR is issued.
+pub fn (c: mut &CoreLocal) catTargetCos(qos: byte, guest: bool): byte {
+    if c.catCapable == 0 || c.catCosCount < 2 { return 0 }
+    if !guest {
+        if qos <= wlm.QOS_LATENCY_SLA { return 0 }
+        if qos == wlm.QOS_INTERACTIVE { return 0 }
+    }
+    var tier0 = c.eevdfTierReady[0] > 0
+    if !tier0 {
+        let s = c.activeSlot()
+        if s >= 0 && s < c.tcbLoopEnd() {
+            if c.tcbPtrRo(s)[0].enclave.qosClass <= wlm.QOS_LATENCY_SLA { tier0 = true }
+        }
+    }
+    return if tier0 { 1 } else { 0 }
+}
+
+// Coalesced IA32_PQR_ASSOC update: WRMSR only on an actual COS change.
+pub fn (c: mut &CoreLocal) setCatCos(target: byte) {
+    if c.catCapable == 0 || c.catCosCount < 2 { return }
+    let t: byte = if target < c.catCosCount { target } else { 0 }
+    if c.curCos == t { return }
+    arch.wrmsr(arch.MSR_IA32_PQR_ASSOC, u64(t) << 32)
+    c.curCos = t
+}
+
+pub fn (c: mut &CoreLocal) applyCatCos(qos: byte) {
+    c.setCatCos(c.catTargetCos(qos, false))
+}
+
+pub fn (c: mut &CoreLocal) applyGuestCatCos() {
+    c.setCatCos(c.catTargetCos(byte(0), true))
+}
+
+pub fn (c: mut &CoreLocal) tcbPtr(slot: int): mut &[Tcb] {
+    if slot < BOOT_TCBS {
+        let s = arch.virtSliceMut[Tcb](c.hhdmBase + c.tcbsPhys, BOOT_TCBS)
+        return arch.virtSliceMut[Tcb](arch.addrOf[Tcb](&s[slot]), 1)
+    }
+    let dir = arch.virtSliceMut[u64](c.hhdmBase + c.tcbDirPhys, 256)
+    let cPhys = dir[slot >> 5]
+    let s = arch.virtSliceMut[Tcb](c.hhdmBase + cPhys, 32)
+    return arch.virtSliceMut[Tcb](arch.addrOf[Tcb](&s[slot & 31]), 1)
+}
+
+pub fn (c: &CoreLocal) tcbPtrRo(slot: int): &[Tcb] {
+    if slot < BOOT_TCBS {
+        let s = arch.virtSliceMut[Tcb](c.hhdmBase + c.tcbsPhys, BOOT_TCBS)
+        return arch.virtSliceMut[Tcb](arch.addrOf[Tcb](&s[slot]), 1)
+    }
+    let dir = arch.virtSliceMut[u64](c.hhdmBase + c.tcbDirPhys, 256)
+    let cPhys = dir[slot >> 5]
+    let s = arch.virtSliceMut[Tcb](c.hhdmBase + cPhys, 32)
+    return arch.virtSliceMut[Tcb](arch.addrOf[Tcb](&s[slot & 31]), 1)
+}
+
+pub fn (c: mut &CoreLocal) eevdfEntPtr(slot: int): mut &[EevdfEnt] {
+    if slot < BOOT_TCBS {
+        return arch.virtSliceMut[EevdfEnt](arch.addrOf[EevdfEnt](&c.eevdfEnts[slot]), 1)
+    }
+    let dir = arch.virtSliceMut[u64](c.hhdmBase + c.eevdfDirPhys, 32)
+    let page = dir[slot >> 7]
+    let sl = arch.virtSliceMut[EevdfEnt](c.hhdmBase + page, 128)
+    return arch.virtSliceMut[EevdfEnt](arch.addrOf[EevdfEnt](&sl[slot & 127]), 1)
+}
+
+pub fn (c: &CoreLocal) eevdfEntPtrRo(slot: int): &[EevdfEnt] {
+    if slot < BOOT_TCBS {
+        return arch.virtSliceMut[EevdfEnt](arch.addrOf[EevdfEnt](&c.eevdfEnts[slot]), 1)
+    }
+    let dir = arch.virtSliceMut[u64](c.hhdmBase + c.eevdfDirPhys, 32)
+    let page = dir[slot >> 7]
+    let sl = arch.virtSliceMut[EevdfEnt](c.hhdmBase + page, 128)
+    return arch.virtSliceMut[EevdfEnt](arch.addrOf[EevdfEnt](&sl[slot & 127]), 1)
+}
+
+fn (c: &CoreLocal) readySlotGet(pos: int): u16 {
+    if c.schedQueuesPhys != 0 {
+        let q = arch.virtSlice[u16](c.hhdmBase + c.schedQueuesPhys, MAX_TCBS_LIMIT)
+        return q[pos]
+    }
+    return c.eevdfReadySlots[pos]
+}
+
+fn (c: mut &CoreLocal) readySlotSet(pos: int, val: u16) {
+    if c.schedQueuesPhys != 0 {
+        let q = arch.virtSliceMut[u16](c.hhdmBase + c.schedQueuesPhys, MAX_TCBS_LIMIT)
+        q[pos] = val
+        return
+    }
+    c.eevdfReadySlots[pos] = val
+}
+
+fn ensureSchedQueuesU16(c: mut &CoreLocal, pm: arch.PhysMapper): bool {
+    if c.schedQueuesPhys != 0 { return true }
+    let qp = match c.pool.allocOrderZeroed(pm, 3) {
+        Some(p) { p }
+        None    { return false }
+    }
+    let q = pm.sliceMut[u16](qp, MAX_TCBS_LIMIT)
+    let cnt = int(c.eevdfReadyCount)
+    for i in 0..cnt {
+        q[i] = c.eevdfReadySlots[i]
+    }
+    c.schedQueuesPhys = qp
+    c.eevdfReadyCap = u32(MAX_TCBS_LIMIT)
+    return true
+}
+
+fn ensureEevdfSlotPage(c: mut &CoreLocal, pm: arch.PhysMapper, slot: int): bool {
+    if slot < BOOT_TCBS { return true }
+    if c.eevdfDirPhys == 0 {
+        match c.pool.allocZeroed(pm) {
+            Some(p) { c.eevdfDirPhys = p }
+            None    { return false }
+        }
+    }
+    let eDir = pm.sliceMut[u64](c.eevdfDirPhys, 32)
+    let blk = slot >> 7
+    if eDir[blk] == 0 {
+        match c.pool.allocZeroed(pm) {
+            Some(p) { eDir[blk] = p }
+            None    { return false }
+        }
+    }
+    return true
+}
+
+pub fn (c: mut &CoreLocal) ensureTcbSlot(pm: arch.PhysMapper, slot: int): bool {
+    let capLim = if c.tcbMaxCap != 0 { int(c.tcbMaxCap) } else { MAX_TCBS_LIMIT }
+    if slot < 0 || slot >= capLim { return false }
+    if slot < BOOT_TCBS { return true }
+    if c.tcbDirPhys == 0 {
+        match c.pool.allocZeroed(pm) {
+            Some(p) { c.tcbDirPhys = p }
+            None    { return false }
+        }
+    }
+    if !ensureSchedQueuesU16(c, pm) { return false }
+    if !ensureEevdfSlotPage(c, pm, slot) { return false }
+    let ch = slot >> 5
+    let dir = pm.sliceMut[u64](c.tcbDirPhys, 256)
+    if dir[ch] == 0 {
+        let tPhys = match c.pool.allocOrderZeroed(pm, 4) {
+            Some(p) { p }
+            None    { 0 }
+        }
+        if tPhys == 0 { return false }
+        let fPhys = match c.pool.allocOrderZeroed(pm, 2) {
+            Some(p) { p }
+            None    { 0 }
+        }
+        if fPhys == 0 { c.pool.freeOrder(pm, tPhys, 4); return false }
+        dir[ch] = tPhys
+        dir[128 + ch] = fPhys
+        let sl = pm.sliceMut[Tcb](tPhys, 32)
+        for j in 0..32 {
+            sl[j].fpuStatePtr = pm.hhdmBase + fPhys + u64(j) * 512
+            sl[j].parentIdx = byte(0xff)
+            sl[j].parentSlotIdx = 0xffff
+            sl[j].fdOwnerIdx = byte(0xff)
+            sl[j].selfSlotIdx = u16(ch * 32 + j)
+        }
+        if u16((ch + 1) * 32) > c.tcbCap {
+            c.tcbCap = u16((ch + 1) * 32)
+        }
+    }
+    return true
+}
+
+// Claims a Free slot for a new task that runs under ctx; -1 if none can be had.
+// A slot keeps its last task's ServiceCtx and request seq until it is claimed
+// again, so both are renewed here: the seq first, so that a core that reads the
+// new context on behalf of the old task also sees that task gone (isProxySender).
+pub fn (c: mut &CoreLocal) allocTcbSlot(pm: arch.PhysMapper, ctx: ServiceCtx): int {
+    let slot = c.findFreeTcbSlot(pm)
+    if slot < 0 { return -1 }
+    c.tcbPtr(slot)[0].proxyReqSeq = c.allocRpcSeq()
+    c.tcbPtr(slot)[0].sentAway = byte(0)
+    c.tcbPtr(slot)[0].forkSeen = u32(0)
+    arch.mfence()
+    if !c.setServiceCtx(pm, slot, ctx) { return -1 }
+    return slot
+}
+
+fn (c: mut &CoreLocal) findFreeTcbSlot(pm: arch.PhysMapper): int {
+    let curCap = if c.tcbCap != 0 { int(c.tcbCap) } else { BOOT_TCBS }
+    for i in 0..curCap {
+        if i == 255 { continue }
+        match c.tcbPtrRo(i)[0].state {
+            TaskState.Free {
+                if u16(i + 1) > c.tcbHighWater { c.tcbHighWater = u16(i + 1) }
+                c.tcbPtr(i)[0].selfSlotIdx = u16(i)
+                c.eevdfResetSlot(u16(i))
+                return i
+            }
+            else {}
+        }
+    }
+    let capLim = if c.tcbMaxCap != 0 { int(c.tcbMaxCap) } else { BOOT_TCBS }
+    if curCap < capLim {
+        if c.ensureTcbSlot(pm, curCap) {
+            if u16(curCap + 1) > c.tcbHighWater { c.tcbHighWater = u16(curCap + 1) }
+            c.tcbPtr(curCap)[0].selfSlotIdx = u16(curCap)
+            c.eevdfResetSlot(u16(curCap))
+            return curCap
+        }
+    }
+    return -1
+}
+
+// For another core running a socket call for this one: true while slot still
+// holds the task that sent request seq from address space cr3. Teardown clears
+// cr3, and allocTcbSlot changes the seq. Read what belongs to the task first.
+pub fn (c: &CoreLocal) isProxySender(slot: int, seq: u32, cr3: u64): bool {
+    // The chunk of a high slot is freed once all its tasks are dead.
+    if slot >= BOOT_TCBS && (c.tcbDirPhys == 0 || arch.virtSlice[u64](c.hhdmBase + c.tcbDirPhys, 256)[slot >> 5] == 0) {
+        return false
+    }
+    let t = c.tcbPtrRo(slot)
+    return arch.loadAcquireU32(&t[0].proxyReqSeq) == seq && arch.loadAcquireU64(&t[0].regs.cr3) == cr3
+}
+
+pub fn (c: mut &CoreLocal) reclaimDynamicTcbSlabs(pm: arch.PhysMapper) {
+    if c.tcbDirPhys == 0 { return }
+    let dir = pm.sliceMut[u64](c.tcbDirPhys, 256)
+    var maxUsed = BOOT_TCBS
+    for ch in 8..128 {
+        if dir[ch] == 0 { continue }
+        let sl = pm.sliceMut[Tcb](dir[ch], 32)
+        var anyBusy = false
+        for j in 0..32 {
+            match sl[j].state {
+                TaskState.Free {}
+                else { anyBusy = true; break }
+            }
+        }
+        if !anyBusy {
+            c.pool.freeOrder(pm, dir[ch], 4)
+            if dir[128 + ch] != 0 { c.pool.freeOrder(pm, dir[128 + ch], 2) }
+            dir[ch] = 0
+            dir[128 + ch] = 0
+        } else {
+            maxUsed = (ch + 1) * 32
+        }
+    }
+    if c.eevdfDirPhys != 0 {
+        let eDir = pm.sliceMut[u64](c.eevdfDirPhys, 32)
+        for blk in 2..32 {
+            if eDir[blk] == 0 { continue }
+            let c0 = blk << 2
+            if dir[c0] == 0 && dir[c0 + 1] == 0 && dir[c0 + 2] == 0 && dir[c0 + 3] == 0 {
+                c.pool.freeFrame(pm, eDir[blk])
+                eDir[blk] = 0
+            }
+        }
+    }
+    c.tcbCap = u16(maxUsed)
+    if maxUsed <= BOOT_TCBS && c.activeTaskCount == 0 {
+        c.pool.freeFrame(pm, c.tcbDirPhys)
+        c.tcbDirPhys = 0
+        var newHw: int = 0
+        for s in 0..BOOT_TCBS {
+            match c.tcbPtrRo(s)[0].state {
+                TaskState.Free {}
+                else { newHw = s + 1 }
+            }
+        }
+        c.tcbHighWater = u16(newHw)
+        if c.eevdfDirPhys != 0 {
+            let eDir = pm.sliceMut[u64](c.eevdfDirPhys, 32)
+            for blk in 0..32 {
+                if eDir[blk] != 0 {
+                    c.pool.freeFrame(pm, eDir[blk])
+                    eDir[blk] = 0
+                }
+            }
+            c.pool.freeFrame(pm, c.eevdfDirPhys)
+            c.eevdfDirPhys = 0
+        }
+        if c.schedQueuesPhys != 0 {
+            c.pool.freeOrder(pm, c.schedQueuesPhys, 3)
+            c.schedQueuesPhys = 0
+            c.eevdfReadyCap = u32(BOOT_TCBS)
+            c.eevdfReadyCount = 0
+            c.eevdfTotalWeight = 0
+        }
+    }
+}
+
+// The tick it is at this instant. lastTsc, which ticks are made from, is as old as the last
+// time this core entered the kernel: a time counted from it runs out early by that much.
+pub fn (c: &CoreLocal) ticksNow(): u64 {
+    let t = arch.rdtsc()
+    if c.pvclockActive != 0 && c.pvclockVcpuVa != 0 {
+        let pvNs = arch.readPvclockNsTsc(c.pvclockVcpuVa, t)
+        if pvNs >= c.pvclockBootNs {
+            let pvt = (pvNs - c.pvclockBootNs) / 1_000_000
+            let cur = arch.loadAcquireU64(&c.ticks)
+            return if pvt > cur { pvt } else { cur }
+        }
+    }
+    if c.tscPerMs != 0 && t >= c.bootTsc { return (t - c.bootTsc) / c.tscPerMs }
+    return arch.loadAcquireU64(&c.ticks)
+}
+
+pub fn (c: mut &CoreLocal) syncTicksFromTsc(): u64 {
+    if c.pvclockActive != 0 && c.pvclockVcpuVa != 0 && c.lastTsc != 0 {
+        let pvNs = arch.readPvclockNsTsc(c.pvclockVcpuVa, c.lastTsc)
+        if pvNs >= c.pvclockBootNs {
+            let t = (pvNs - c.pvclockBootNs) / 1_000_000
+            if t > c.ticks { c.ticks = t }
+            return c.ticks
+        }
+    }
+    if c.tscPerMs != 0 && c.lastTsc >= c.bootTsc {
+        let t = (c.lastTsc - c.bootTsc) / c.tscPerMs
+        c.ticks = t
+        return t
+    }
+    return arch.loadAcquireU64(&c.ticks)
+}
+
+pub fn futexBucket(physAddr: u64): int {
+    return int(((physAddr >> 12) ^ (physAddr >> 2)) & 63)
+}
+
+pub fn (c: mut &CoreLocal) clearFutexWaiterForTcb(coreId: byte, tcbIdx: u16, waitSeq: u32) {
+    for w in 0..MAX_FUTEX_WAITERS {
+        if c.futexWaiters[w].used &&
+           c.futexWaiters[w].coreId == coreId &&
+           c.futexWaiters[w].tcbIdx == tcbIdx &&
+           (waitSeq == 0 || c.futexWaiterSeqs[w] == waitSeq) {
+            let b = futexBucket(c.futexWaiters[w].physAddr)
+            c.futexWaiters[w].used = false
+            c.futexWaiterSeqs[w] = 0
+            if c.futexBucketCounts[b] > 0 {
+                c.futexBucketCounts[b] -= 1
+            }
+        }
+    }
+}
+
+fn (c: mut &CoreLocal) eevdfRemoveReadyAt(pos: int) {
+    let cnt = int(c.eevdfReadyCount)
+    if pos < 0 || pos >= cnt { return }
+    let slot = c.readySlotGet(pos)
+    let lastPos = cnt - 1
+    if pos != lastPos {
+        let lastSlot = c.readySlotGet(lastPos)
+        c.readySlotSet(pos, lastSlot)
+        c.eevdfEntPtr(int(lastSlot))[0].readyPos = u16(pos)
+    }
+    c.eevdfReadyCount = u32(lastPos)
+    var er = c.eevdfEntPtrRo(int(slot))[0]
+    if er.inReady != 0 {
+        let ew = wlm.effWeightOf(er.baseWeight, er.donatedWeight)
+        if c.eevdfTotalWeight >= ew {
+            c.eevdfTotalWeight -= ew
+        } else {
+            c.eevdfTotalWeight = 0
+        }
+        let tier = int(er.qosTier)
+        if tier < 3 && c.eevdfTierReady[tier] > 0 {
+            c.eevdfTierReady[tier] -= 1
+        }
+        er.inReady = 0
+        er.readyPos = 0
+        c.eevdfEntPtr(int(slot))[0] = er
+    }
+}
+
+fn (c: mut &CoreLocal) eevdfAddReadySlot(slot: u16, qos: byte, effW: u64) {
+    let cap = if c.schedQueuesPhys != 0 { MAX_TCBS_LIMIT } else { BOOT_TCBS }
+    let pos = int(c.eevdfReadyCount)
+    if pos >= cap { return }
+    c.readySlotSet(pos, slot)
+    c.eevdfReadyCount = u32(pos + 1)
+    c.eevdfTotalWeight += effW
+    let tier = wlm.qosTierOf(qos)
+    if int(tier) < 3 { c.eevdfTierReady[int(tier)] += 1 }
+    var er = c.eevdfEntPtrRo(int(slot))[0]
+    er.inReady = 1
+    er.readyPos = u16(pos)
+    er.qosTier = tier
+    c.eevdfEntPtr(int(slot))[0] = er
+}
+
+fn effSliceOf(baseSlice: u16, donatedSlice: u16): u16 {
+    if donatedSlice > 0 && donatedSlice < baseSlice {
+        return donatedSlice
+    }
+    return baseSlice
+}
+
+fn (c: &CoreLocal) eevdfMinReadyVruntime(): u64 {
+    let cnt = int(c.eevdfReadyCount)
+    if cnt == 0 { return c.eevdfVclock }
+    var mv = c.eevdfEntPtrRo(int(c.readySlotGet(0)))[0].vruntime
+    for k in 1..cnt {
+        let vr = c.eevdfEntPtrRo(int(c.readySlotGet(k)))[0].vruntime
+        if vr < mv { mv = vr }
+    }
+    return mv
+}
+
+pub fn (c: mut &CoreLocal) eevdfRemoveSlot(slot: u16) {
+    let s = int(slot)
+    if s >= BOOT_TCBS && c.eevdfDirPhys == 0 { return }
+    if c.eevdfContinueSlotPlus1 == slot + 1 { c.eevdfContinueSlotPlus1 = 0 }
+    if c.eevdfPreemptCandPlus1 == slot + 1  { c.eevdfPreemptCandPlus1 = 0 }
+    var er = c.eevdfEntPtrRo(s)[0]
+    if er.inReady != 0 {
+        let pos = int(er.readyPos)
+        if pos < int(c.eevdfReadyCount) && c.readySlotGet(pos) == slot {
+            c.eevdfRemoveReadyAt(pos)
+            er = c.eevdfEntPtrRo(s)[0]
+        } else {
+            er.inReady = 0
+            er.readyPos = 0
+        }
+    }
+    er.donatedWeight = 0
+    er.donatedSlice = 0
+    er.donatedLeaseTicks = 0
+    c.eevdfEntPtr(s)[0] = er
+}
+
+pub fn (c: mut &CoreLocal) eevdfResetSlot(slot: u16) {
+    let s = int(slot)
+    if s >= BOOT_TCBS && c.eevdfDirPhys == 0 { return }
+    c.eevdfRemoveSlot(slot)
+    c.eevdfEntPtr(s)[0] = EevdfEnt{
+        vruntime: 0, vdeadline: 0, sliceTicks: 0, baseWeight: 0,
+        donatedWeight: 0, readyPos: 0, inReady: 0, runTicksInSlice: 0,
+        qosTier: 0, initialized: 0, donatedSlice: 0, donatedLeaseTicks: 0
+    }
+}
+
+pub fn (c: mut &CoreLocal) eevdfRefreshSlot(slot: u16) {
+    let s = int(slot)
+    if s >= BOOT_TCBS && c.eevdfDirPhys == 0 { return }
+    let enc = c.tcbPtrRo(s)[0].enclave
+    let niceV = c.tcbPtrRo(s)[0].niceVal
+    let newBaseW = wlm.baseWeightFor(enc, niceV)
+    let newSlice = wlm.sliceTicksFor(enc)
+    let newTier  = wlm.qosTierOf(enc.qosClass)
+    var er = c.eevdfEntPtrRo(s)[0]
+    let oldEffW = wlm.effWeightOf(er.baseWeight, er.donatedWeight)
+    let newEffW = wlm.effWeightOf(newBaseW, er.donatedWeight)
+    let effSl = effSliceOf(newSlice, er.donatedSlice)
+    if er.inReady != 0 {
+        if c.eevdfTotalWeight >= oldEffW {
+            c.eevdfTotalWeight = (c.eevdfTotalWeight - oldEffW) + newEffW
+        } else {
+            c.eevdfTotalWeight = newEffW
+        }
+        let oldTier = er.qosTier
+        if oldTier != newTier {
+            let ot = int(oldTier)
+            let nt = int(newTier)
+            if ot < 3 && c.eevdfTierReady[ot] > 0 { c.eevdfTierReady[ot] -= 1 }
+            if nt < 3 { c.eevdfTierReady[nt] += 1 }
+            er.qosTier = newTier
+        }
+    }
+    er.baseWeight = newBaseW
+    er.sliceTicks = newSlice
+    if er.initialized != 0 {
+        let vslice = wlm.vdelta(u64(effSl), newEffW)
+        er.vdeadline = er.vruntime + vslice
+    }
+    c.eevdfEntPtr(s)[0] = er
+}
+
+pub fn (c: &CoreLocal) eevdfSlotBaseWeight(slot: int): u64 {
+    let enc = c.tcbPtrRo(slot)[0].enclave
+    let niceV = c.tcbPtrRo(slot)[0].niceVal
+    let baseW = wlm.baseWeightFor(enc, niceV)
+    if slot >= BOOT_TCBS && c.eevdfDirPhys == 0 { return u64(baseW) }
+    let er = c.eevdfEntPtrRo(slot)[0]
+    return if er.baseWeight != 0 { u64(er.baseWeight) } else { u64(baseW) }
+}
+
+pub fn (c: &CoreLocal) eevdfSlotDonatedWeight(slot: int): u16 {
+    if slot >= BOOT_TCBS && c.eevdfDirPhys == 0 { return u16(0) }
+    return c.eevdfEntPtrRo(slot)[0].donatedWeight
+}
+
+pub fn (c: &CoreLocal) eevdfSlotWeight(slot: int): u64 {
+    let enc = c.tcbPtrRo(slot)[0].enclave
+    let niceV = c.tcbPtrRo(slot)[0].niceVal
+    let baseW = wlm.baseWeightFor(enc, niceV)
+    if slot >= BOOT_TCBS && c.eevdfDirPhys == 0 { return u64(baseW) }
+    let er = c.eevdfEntPtrRo(slot)[0]
+    let bw = if er.baseWeight != 0 { er.baseWeight } else { baseW }
+    return wlm.effWeightOf(bw, er.donatedWeight)
+}
+
+pub fn (c: &CoreLocal) eevdfSlotSlice(slot: int): u16 {
+    let enc = c.tcbPtrRo(slot)[0].enclave
+    let baseSl = wlm.sliceTicksFor(enc)
+    if slot >= BOOT_TCBS && c.eevdfDirPhys == 0 { return baseSl }
+    let er = c.eevdfEntPtrRo(slot)[0]
+    let sl = if er.sliceTicks != 0 { er.sliceTicks } else { baseSl }
+    return effSliceOf(sl, er.donatedSlice)
+}
+
+fn (c: mut &CoreLocal) eevdfApplyDonation(
+    serverSlot: u16,
+    newDonatedW: u16,
+    newDonatedSlice: u16,
+    newLeaseTicks: u16,
+    countEvent: bool
+) {
+    let s = int(serverSlot)
+    if s < 0 || s >= c.tcbCapEnd() { return }
+    if s >= BOOT_TCBS && c.eevdfDirPhys == 0 { return }
+    let enc = c.tcbPtrRo(s)[0].enclave
+    let niceV = c.tcbPtrRo(s)[0].niceVal
+    let baseW = wlm.baseWeightFor(enc, niceV)
+    let baseSl = wlm.sliceTicksFor(enc)
+    var er = c.eevdfEntPtrRo(s)[0]
+    let oldBaseW = if er.baseWeight != 0 { er.baseWeight } else { baseW }
+    let oldDonW = er.donatedWeight
+    let oldDonSl = er.donatedSlice
+    let oldEffW = wlm.effWeightOf(oldBaseW, oldDonW)
+
+    var clampedDonW: u16 = u16(0)
+    if u64(baseW) < wlm.WLM_WEIGHT_MAX {
+        let maxD = wlm.WLM_WEIGHT_MAX - u64(baseW)
+        clampedDonW = if u64(newDonatedW) > maxD { u16(maxD) } else { newDonatedW }
+    }
+    let clampedDonSl: u16 = if clampedDonW == 0 { u16(0) } else { newDonatedSlice }
+    let clampedLease: u16 = if clampedDonW == 0 { u16(0) } else { newLeaseTicks }
+    let newEffW = wlm.effWeightOf(baseW, clampedDonW)
+    let effSl = effSliceOf(baseSl, clampedDonSl)
+
+    let raised = (clampedDonW > oldDonW) ||
+        (clampedDonW > 0 && clampedDonSl > 0 && (oldDonSl == 0 || clampedDonSl < oldDonSl))
+    let lowered = (clampedDonW < oldDonW) ||
+        (clampedDonW > 0 && clampedDonSl != oldDonSl && !raised)
+
+    if er.inReady != 0 && newEffW != oldEffW {
+        if c.eevdfTotalWeight >= oldEffW {
+            c.eevdfTotalWeight = (c.eevdfTotalWeight - oldEffW) + newEffW
+        } else {
+            c.eevdfTotalWeight = newEffW
+        }
+    }
+
+    er.baseWeight = baseW
+    er.sliceTicks = baseSl
+    er.donatedWeight = clampedDonW
+    er.donatedSlice = clampedDonSl
+    er.donatedLeaseTicks = clampedLease
+
+    let newVslice = wlm.vdelta(u64(effSl), newEffW)
+    if er.initialized != 0 {
+        if clampedDonW > 0 {
+            if raised {
+                let minV = c.eevdfMinReadyVruntime()
+                let eligV = if minV < c.eevdfVclock { minV } else { c.eevdfVclock }
+                var clampedVr = false
+                if er.vruntime > eligV {
+                    er.vruntime = eligV
+                    clampedVr = true
+                }
+                let candVd = er.vruntime + newVslice
+                if clampedVr || candVd < er.vdeadline {
+                    er.vdeadline = candVd
+                }
+            } else if lowered {
+                er.vdeadline = er.vruntime + newVslice
+                if c.eevdfContinueSlotPlus1 == serverSlot + 1 { c.eevdfContinueSlotPlus1 = 0 }
+            }
+        } else {
+            er.vdeadline = er.vruntime + newVslice
+            if c.eevdfContinueSlotPlus1 == serverSlot + 1 { c.eevdfContinueSlotPlus1 = 0 }
+        }
+    }
+
+    c.eevdfEntPtr(s)[0] = er
+    if countEvent && clampedDonW > 0 {
+        c.eevdfDonations += 1
+    }
+}
+
+pub fn (c: mut &CoreLocal) eevdfDonateTo(serverSlot: u16, donorEffWeight: u64, donorSlice: u16) {
+    let s = int(serverSlot)
+    if s < 0 || s >= c.tcbCapEnd() { return }
+    if s >= BOOT_TCBS && c.eevdfDirPhys == 0 { return }
+    match c.tcbPtrRo(s)[0].state {
+        TaskState.Free, TaskState.Zombie { return }
+        else {}
+    }
+    let enc = c.tcbPtrRo(s)[0].enclave
+    let niceV = c.tcbPtrRo(s)[0].niceVal
+    let baseW = wlm.baseWeightFor(enc, niceV)
+    if donorEffWeight <= u64(baseW) { return }
+    let rawDelta = donorEffWeight - u64(baseW)
+    let maxDelta = if u64(baseW) < wlm.WLM_WEIGHT_MAX { wlm.WLM_WEIGHT_MAX - u64(baseW) } else { u64(0) }
+    let needDelta = u16(if rawDelta > maxDelta { maxDelta } else { rawDelta })
+    if needDelta == 0 { return }
+    let er = c.eevdfEntPtrRo(s)[0]
+    let targetW = if needDelta > er.donatedWeight { needDelta } else { er.donatedWeight }
+    let targetSl = if donorSlice > 0 && (er.donatedSlice == 0 || donorSlice < er.donatedSlice) {
+        donorSlice
+    } else {
+        er.donatedSlice
+    }
+    c.eevdfApplyDonation(serverSlot, targetW, targetSl, u16(0), true)
+}
+
+pub fn (c: mut &CoreLocal) eevdfDonateLeaseTo(serverSlot: u16, donorEffWeight: u64, donorSlice: u16, leaseTicks: u16) {
+    let s = int(serverSlot)
+    if s < 0 || s >= c.tcbCapEnd() { return }
+    if s >= BOOT_TCBS && c.eevdfDirPhys == 0 { return }
+    match c.tcbPtrRo(s)[0].state {
+        TaskState.Free, TaskState.Zombie { return }
+        else {}
+    }
+    let enc = c.tcbPtrRo(s)[0].enclave
+    let niceV = c.tcbPtrRo(s)[0].niceVal
+    let baseW = wlm.baseWeightFor(enc, niceV)
+    if donorEffWeight <= u64(baseW) { return }
+    let rawDelta = donorEffWeight - u64(baseW)
+    let maxDelta = if u64(baseW) < wlm.WLM_WEIGHT_MAX { wlm.WLM_WEIGHT_MAX - u64(baseW) } else { u64(0) }
+    let needDelta = u16(if rawDelta > maxDelta { maxDelta } else { rawDelta })
+    if needDelta == 0 { return }
+    let er = c.eevdfEntPtrRo(s)[0]
+    // Do not clobber an active persistent (non-lease) donation with a decaying lease.
+    if er.donatedWeight > 0 && er.donatedLeaseTicks == 0 {
+        return
+    }
+    let targetW = if needDelta > er.donatedWeight { needDelta } else { er.donatedWeight }
+    let targetSl = if donorSlice > 0 && (er.donatedSlice == 0 || donorSlice < er.donatedSlice) {
+        donorSlice
+    } else {
+        er.donatedSlice
+    }
+    let effLease = if leaseTicks == 0 { u16(4) } else { leaseTicks }
+    let targetLease = if effLease > er.donatedLeaseTicks { effLease } else { er.donatedLeaseTicks }
+    c.eevdfApplyDonation(serverSlot, targetW, targetSl, targetLease, true)
+}
+
+pub fn (c: mut &CoreLocal) eevdfClearDonation(serverSlot: u16) {
+    let s = int(serverSlot)
+    if s < 0 || s >= c.tcbCapEnd() { return }
+    if s >= BOOT_TCBS && c.eevdfDirPhys == 0 { return }
+    let er = c.eevdfEntPtrRo(s)[0]
+    if er.donatedWeight == 0 && er.donatedSlice == 0 && er.donatedLeaseTicks == 0 { return }
+    c.eevdfApplyDonation(serverSlot, u16(0), u16(0), u16(0), false)
+}
+
+pub fn (c: mut &CoreLocal) eevdfClearLeaseDonation(serverSlot: u16) {
+    let s = int(serverSlot)
+    if s < 0 || s >= c.tcbCapEnd() { return }
+    if s >= BOOT_TCBS && c.eevdfDirPhys == 0 { return }
+    let er = c.eevdfEntPtrRo(s)[0]
+    if er.donatedLeaseTicks == 0 { return }
+    c.eevdfApplyDonation(serverSlot, u16(0), u16(0), u16(0), false)
+}
+
+fn (c: &CoreLocal) extractLexFsReqDonor(req: &lexfs.LexFsReq, outW: mut &u64, outSl: mut &u16) {
+    outW = 0
+    outSl = 0
+    if !req.used { return }
+    if req.proxyCorePlus1 == 0 {
+        if req.tcbIdx == 0xff { return }
+        let ci = int(req.tcbIdx)
+        if ci < 0 || ci >= c.tcbCapEnd() { return }
+        if c.tcbPtrRo(ci)[0].generation != req.clientGen { return }
+        match c.tcbPtrRo(ci)[0].state {
+            TaskState.Waiting {
+                match c.tcbPtrRo(ci)[0].cont {
+                    SyscallCont.LexFsClientWait {
+                        outW = c.eevdfSlotWeight(ci)
+                        outSl = c.eevdfSlotSlice(ci)
+                    }
+                    else {}
+                }
+            }
+            else {}
+        }
+        return
+    }
+    // Cross-core or remote-proxied LexFS request
+    outW = if req.donorWeight != 0 { u64(req.donorWeight) } else { u64(wlm.WLM_WEIGHT_INTER) }
+    outSl = if req.donorSlice != 0 { req.donorSlice } else { wlm.WLM_SLICE_INTER }
+}
+
+pub fn (c: mut &CoreLocal) eevdfSyncLexFsDonation(fs: &lexfs.CoreLexFs, pm: arch.PhysMapper) {
+    if fs.mounted == 0 { return }
+    let sIdx = int(fs.serverTcbIdx)
+    if sIdx < 0 || sIdx >= c.tcbCapEnd() { return }
+    if c.tcbPtrRo(sIdx)[0].generation != fs.serverGen { return }
+    match c.tcbPtrRo(sIdx)[0].state {
+        TaskState.Free, TaskState.Zombie { return }
+        else {}
+    }
+    let srvEnc = c.tcbPtrRo(sIdx)[0].enclave
+    let srvNice = c.tcbPtrRo(sIdx)[0].niceVal
+    let baseW = wlm.baseWeightFor(srvEnc, srvNice)
+    var maxDonorW: u64 = 0
+    var minDonorSl: u16 = 0
+    if fs.chanPagesPhys != 0 {
+        let cs = pm.sliceMut[lexfs.LexFsChanState](fs.chanPagesPhys, 1)
+        let aMask = fs.activeMask
+        if aMask != 0 {
+            for cSlot in 0..lexfs.LEXFS_CHAN_SLOTS {
+                if (aMask & (u32(1) << cSlot)) == 0 { continue }
+                var dw: u64 = 0
+                var dsl: u16 = 0
+                c.extractLexFsReqDonor(&cs[0].slots[cSlot], mut &dw, mut &dsl)
+                if dw > u64(baseW) {
+                    if dw > maxDonorW { maxDonorW = dw }
+                    if dsl > 0 && (minDonorSl == 0 || dsl < minDonorSl) { minDonorSl = dsl }
+                }
+            }
+        }
+        var ov = cs[0].share.ovHead
+        while ov != 0 {
+            let pg = mut &pm.sliceMut[lexfs.LexFsOvPage](ov, 1)[0]
+            for i in 0..lexfs.LEXFS_OV_ENTRIES {
+                if (pg.live & (u32(1) << i)) == 0 { continue }
+                var dw: u64 = 0
+                var dsl: u16 = 0
+                c.extractLexFsReqDonor(&pg.ent[i].req, mut &dw, mut &dsl)
+                if dw > u64(baseW) {
+                    if dw > maxDonorW { maxDonorW = dw }
+                    if dsl > 0 && (minDonorSl == 0 || dsl < minDonorSl) { minDonorSl = dsl }
+                }
+            }
+            ov = pg.next
+        }
+        let wc = int(fs.waitCount) - int(cs[0].share.ovCount)
+        if wc > 0 {
+            let wh = int(fs.waitHead)
+            let lim = if wc > lexfs.LEXFS_CHAN_WAITERS { lexfs.LEXFS_CHAN_WAITERS } else { wc }
+            for k in 0..lim {
+                let wi = (wh + k) & (lexfs.LEXFS_CHAN_WAITERS - 1)
+                var dw: u64 = 0
+                var dsl: u16 = 0
+                c.extractLexFsReqDonor(&cs[0].waiters[wi], mut &dw, mut &dsl)
+                if dw > u64(baseW) {
+                    if dw > maxDonorW { maxDonorW = dw }
+                    if dsl > 0 && (minDonorSl == 0 || dsl < minDonorSl) { minDonorSl = dsl }
+                }
+            }
+        }
+    }
+    let oldEr = c.eevdfEntPtrRo(sIdx)[0]
+    if maxDonorW > u64(baseW) {
+        let rawDelta = maxDonorW - u64(baseW)
+        let maxDelta = if u64(baseW) < wlm.WLM_WEIGHT_MAX { wlm.WLM_WEIGHT_MAX - u64(baseW) } else { u64(0) }
+        let targetDonW = u16(if rawDelta > maxDelta { maxDelta } else { rawDelta })
+        let isNewBoost = targetDonW > oldEr.donatedWeight
+        c.eevdfApplyDonation(u16(sIdx), targetDonW, minDonorSl, u16(0), isNewBoost)
+    } else if oldEr.donatedWeight != 0 && oldEr.donatedLeaseTicks == 0 {
+        c.eevdfClearDonation(u16(sIdx))
+    }
+}
+
+pub fn (c: mut &CoreLocal) eevdfSyncLexFsSlot(slot: int, pm: arch.PhysMapper) {
+    if slot < 0 || slot >= lexfs.MAX_CORE_LEXFS_SLOTS { return }
+    if slot > 0 && c.extraLexFsSlots[slot - 1] == 0 { return }
+    let fss = arch.virtSlice[lexfs.CoreLexFs](c.lexfsSlotVa(slot), 1)
+    c.eevdfSyncLexFsDonation(&fss[0], pm)
+}
+
+pub fn (c: mut &CoreLocal) recordPipeReader(pIdx: int, idx: int) {
+    if idx < 0 || idx >= c.tcbCapEnd() { return }
+    let pi = pIdx & pipe.PIPE_MASK
+    let hint = (u64(c.tcbPtrRo(idx)[0].generation) << 16) | u64((idx + 1) & 0xffff)
+    c.pipePeerHints[pi] = (c.pipePeerHints[pi] & 0xffff_ffff_0000_0000) | hint
+}
+
+pub fn (c: mut &CoreLocal) recordPipeWriter(pIdx: int, idx: int) {
+    if idx < 0 || idx >= c.tcbCapEnd() { return }
+    let pi = pIdx & pipe.PIPE_MASK
+    let hint = (u64(c.tcbPtrRo(idx)[0].generation) << 16) | u64((idx + 1) & 0xffff)
+    c.pipePeerHints[pi] = (c.pipePeerHints[pi] & 0x0000_0000_ffff_ffff) | (hint << 32)
+}
+
+pub fn (c: mut &CoreLocal) donateToPipePeer(pIdx: int, callerIdx: int, toWriter: bool) {
+    let pi = pIdx & pipe.PIPE_MASK
+    let packed = if toWriter { u32(c.pipePeerHints[pi] >> 32) } else { u32(c.pipePeerHints[pi] & 0xffff_ffff) }
+    let pSlotP1 = int(packed & 0xffff)
+    if pSlotP1 == 0 { return }
+    let pSlot = pSlotP1 - 1
+    let pGen = u16((packed >> 16) & 0xffff)
+    if pSlot == callerIdx || pSlot < 0 || pSlot >= c.tcbCapEnd() { return }
+    if c.tcbPtrRo(pSlot)[0].generation != pGen { return }
+    let dW = c.eevdfSlotWeight(callerIdx)
+    let dSl = c.eevdfSlotSlice(callerIdx)
+    let lease: u16 = if dSl < 4 { u16(8) } else if dSl * 2 > 16 { u16(16) } else { dSl * 2 }
+    c.eevdfDonateLeaseTo(u16(pSlot), dW, dSl, lease)
+}
+
+pub fn (c: mut &CoreLocal) clearPipePeerLease(pIdx: int, peerIsWriter: bool) {
+    let pi = pIdx & pipe.PIPE_MASK
+    let packed = if peerIsWriter { u32(c.pipePeerHints[pi] >> 32) } else { u32(c.pipePeerHints[pi] & 0xffff_ffff) }
+    let pSlotP1 = int(packed & 0xffff)
+    if pSlotP1 == 0 { return }
+    let pSlot = pSlotP1 - 1
+    let pGen = u16((packed >> 16) & 0xffff)
+    if pSlot < 0 || pSlot >= c.tcbCapEnd() { return }
+    if c.tcbPtrRo(pSlot)[0].generation != pGen { return }
+    c.eevdfClearLeaseDonation(u16(pSlot))
+}
+
+pub fn (c: &CoreLocal) hasWaiters(cat: int): bool {
+    return c.waits.counts[cat] != 0
+}
+
+pub fn (c: &CoreLocal) nextWaitingSlot(from: int): int {
+    var s = from
+    if s < 256 {
+        var w = s >> 6
+        var m = c.waits.mask[w] & (~u64(0) << (s & 63))
+        while true {
+            if m != 0 {
+                return (w << 6) + int(m.trailingZeros())
+            }
+            w += 1
+            if w >= 4 { break }
+            m = c.waits.mask[w]
+        }
+        s = 256
+    }
+    if c.waits.highWaiting == 0 { return -1 }
+    let end = c.tcbLoopEnd()
+    while s < end {
+        if contWaitCat(c.tcbPtrRo(s)[0].cont) >= 0 { return s }
+        s += 1
+    }
+    return -1
+}
+
+pub fn (c: mut &CoreLocal) syncMuxWaiterCount() {
+    let total = u32(c.waits.counts[WAIT_CAT_MUX]) + u32(c.waits.counts[WAIT_CAT_NET]) + u32(c.proxyWaiterCount)
+    if c.muxWaiterCount != total {
+        arch.storeReleaseU32(mut &c.muxWaiterCount, total)
+    }
+}
+
+pub fn (c: mut &CoreLocal) setCont(idx: int, next: SyscallCont) {
+    let oldCat = contWaitCat(c.tcbPtrRo(idx)[0].cont)
+    let newCat = contWaitCat(next)
+    if oldCat != newCat {
+        if oldCat >= 0 {
+            if c.waits.counts[oldCat] > 0 { c.waits.counts[oldCat] -= 1 }
+            if newCat < 0 {
+                if c.waits.totalWaiting > 0 { c.waits.totalWaiting -= 1 }
+                if idx < 256 {
+                    c.waits.mask[idx >> 6] &= ~(u64(1) << (idx & 63))
+                } else if c.waits.highWaiting > 0 {
+                    c.waits.highWaiting -= 1
+                }
+            }
+        }
+        if newCat >= 0 {
+            c.waits.counts[newCat] += 1
+            if oldCat < 0 {
+                c.waits.totalWaiting += 1
+                if idx < 256 {
+                    c.waits.mask[idx >> 6] |= (u64(1) << (idx & 63))
+                } else {
+                    c.waits.highWaiting += 1
+                }
+            }
+        }
+        if oldCat == WAIT_CAT_MUX || oldCat == WAIT_CAT_NET || newCat == WAIT_CAT_MUX || newCat == WAIT_CAT_NET {
+            c.syncMuxWaiterCount()
+        }
+    }
+    if c.tcbPtrRo(idx)[0].replayOnWake != byte(2) {
+        c.tcbPtr(idx)[0].replayOnWake = byte(0)
+    }
+    c.tcbPtr(idx)[0].cont = next
+}
+
+pub fn (c: mut &CoreLocal) clearCont(idx: int) {
+    c.setCont(idx, SyscallCont.None)
+}
+
+pub fn (c: mut &CoreLocal) parkTask(idx: int, next: SyscallCont) {
+    c.setCont(idx, next)
+    c.tcbPtr(idx)[0].state = TaskState.Waiting
+}
+
+pub fn (c: mut &CoreLocal) wakeTask(idx: int, rax: u64) {
+    c.setCont(idx, SyscallCont.None)
+    c.tcbPtr(idx)[0].regs.rax = rax
+    c.enqueueReadySlot(u16(idx))
+}
+
+pub fn (c: &CoreLocal) hasDeliverableSignal(idx: int): bool {
+    let pend = c.tcbPtrRo(idx)[0].sigPending
+    if pend == 0 { return false }
+    let eff = pend & (~c.tcbPtrRo(idx)[0].sigMask | (u64(1) << 8))
+    return eff != 0
+}
+
+pub fn (c: mut &CoreLocal) allocRpcSeq(): u32 {
+    var seq = c.fdProxySeq +% 1
+    if seq == 0 { seq = 1 }
+    c.fdProxySeq = seq
+    return seq
+}
+
+pub fn (c: mut &CoreLocal) parkRpcWithSeq(
+    idx: int, targetCore: byte, seq: u32, kind: byte, flags: byte, arg0: u64, arg1: u64
+) {
+    c.tcbPtr(idx)[0].proxyReqSeq = seq
+    c.tcbPtr(idx)[0].proxyWaitCore = targetCore
+    c.parkTask(idx, SyscallCont.WaitRpc { kind: kind, flags: flags, arg0: arg0, arg1: arg1 })
+}
+
+pub fn (c: mut &CoreLocal) parkRpc(
+    idx: int, targetCore: byte, kind: byte, flags: byte, arg0: u64, arg1: u64
+): u32 {
+    let seq = c.allocRpcSeq()
+    c.parkRpcWithSeq(idx, targetCore, seq, kind, flags, arg0, arg1)
+    return seq
+}
+
+pub fn (c: &CoreLocal) matchRpcWaiter(slot: int, kind: byte, seq: u32): bool {
+    if slot < 0 || slot >= c.tcbCapEnd() { return false }
+    if seq != 0 && c.tcbPtrRo(slot)[0].proxyReqSeq != seq { return false }
+    match c.tcbPtrRo(slot)[0].state {
+        TaskState.Waiting {
+            match c.tcbPtrRo(slot)[0].cont {
+                SyscallCont.WaitRpc(k, _, _, _) { return k == kind }
+                else { return false }
+            }
+        }
+        else { return false }
+    }
+}
+
+pub fn (c: mut &CoreLocal) parkReplay(idx: int, cat: int, subKind: byte, objId: u32) {
+    if c.hasDeliverableSignal(idx) {
+        let doneMmsg = if c.lastSyscallNo == 299 { c.tcbPtrRo(idx)[0].proxyStatus } else { 0 }
+        if doneMmsg > 0 {
+            c.tcbPtr(idx)[0].proxyStatus = 0
+            c.wakeTask(idx, u64(doneMmsg))
+        } else {
+            c.wakeTask(idx, ~u64(3)) // -EINTR
+        }
+        return
+    }
+    c.tcbPtr(idx)[0].parkedSysno = u16(c.lastSyscallNo)
+    c.parkTask(idx, SyscallCont.WaitReplay { cat: byte(cat), subKind: subKind, objId: objId })
+}
+
+pub fn (c: mut &CoreLocal) wakeReplay(idx: int) {
+    c.setCont(idx, SyscallCont.None)
+    c.tcbPtr(idx)[0].replayOnWake = byte(1)
+    c.enqueueReadySlot(u16(idx))
+}
+
+pub fn (c: mut &CoreLocal) wakeReplayWaiters(cat: int, subKind: byte, objId: u32, maxWake: int) {
+    if !c.hasWaiters(cat) { return }
+    var woken: int = 0
+    var nextT = c.nextWaitingSlot(0)
+    while nextT >= 0 {
+        let t = nextT
+        nextT = c.nextWaitingSlot(t + 1)
+        var matched = false
+        match c.tcbPtrRo(t)[0].state {
+            TaskState.Waiting {
+                match c.tcbPtrRo(t)[0].cont {
+                    SyscallCont.WaitReplay(wCat, wSub, wObj) {
+                        if int(wCat) == cat && (subKind == 0 || wSub == subKind) && wObj == objId {
+                            matched = true
+                        }
+                    }
+                    else {}
+                }
+            }
+            else {}
+        }
+        if matched {
+            c.wakeReplay(t)
+            woken += 1
+            if maxWake > 0 && woken >= maxWake { return }
+        }
+    }
+}
+
+pub fn (c: mut &CoreLocal) eevdfAccountTick(slot: u16, dtTicks: u64) {
+    let s = int(slot)
+    let enc = c.tcbPtrRo(s)[0].enclave
+    let niceV = c.tcbPtrRo(s)[0].niceVal
+    let baseW = wlm.baseWeightFor(enc, niceV)
+    let slTicks = wlm.sliceTicksFor(enc)
+    var er = c.eevdfEntPtrRo(s)[0]
+    er.baseWeight = baseW
+    er.sliceTicks = slTicks
+    var effW = wlm.effWeightOf(baseW, er.donatedWeight)
+    var effSl = effSliceOf(slTicks, er.donatedSlice)
+    var vslice = wlm.vdelta(u64(effSl), effW)
+    if er.initialized == 0 {
+        er.vruntime = c.eevdfVclock
+        er.vdeadline = er.vruntime + vslice
+        er.runTicksInSlice = 0
+        er.initialized = 1
+    }
+    er.vruntime += wlm.vdelta(dtTicks, effW)
+    let newRun = u64(er.runTicksInSlice) + dtTicks
+    er.runTicksInSlice = if newRun > 255 { byte(255) } else { byte(newRun) }
+
+    let totalW = if er.inReady != 0 { c.eevdfTotalWeight } else { c.eevdfTotalWeight + effW }
+    c.eevdfVclock += wlm.vdelta(dtTicks, totalW)
+
+    var leaseExpired = false
+    if er.donatedLeaseTicks > 0 {
+        if u64(er.donatedLeaseTicks) <= dtTicks {
+            let oldEffW = effW
+            er.donatedLeaseTicks = 0
+            er.donatedWeight = 0
+            er.donatedSlice = 0
+            effW = u64(baseW)
+            effSl = slTicks
+            vslice = wlm.vdelta(u64(effSl), effW)
+            if er.inReady != 0 && effW != oldEffW {
+                if c.eevdfTotalWeight >= oldEffW {
+                    c.eevdfTotalWeight = (c.eevdfTotalWeight - oldEffW) + effW
+                } else {
+                    c.eevdfTotalWeight = effW
+                }
+            }
+            leaseExpired = true
+        } else {
+            er.donatedLeaseTicks = u16(u64(er.donatedLeaseTicks) - dtTicks)
+        }
+    }
+
+    if leaseExpired || er.vruntime >= er.vdeadline || u16(er.runTicksInSlice) >= effSl {
+        er.vdeadline = er.vruntime + vslice
+        er.runTicksInSlice = 0
+        c.eevdfContinueSlotPlus1 = 0
+    } else {
+        c.eevdfContinueSlotPlus1 = slot + 1
+    }
+    c.eevdfPreemptCandPlus1 = slot + 1
+    c.eevdfEntPtr(s)[0] = er
+}
+
+pub fn (c: mut &CoreLocal) eevdfPrepareIrqPreempt(slot: u16) {
+    let s = int(slot)
+    let er = c.eevdfEntPtrRo(s)[0]
+    let effSl = effSliceOf(er.sliceTicks, er.donatedSlice)
+    if er.initialized != 0 && er.vruntime < er.vdeadline && u16(er.runTicksInSlice) < effSl {
+        c.eevdfContinueSlotPlus1 = slot + 1
+    } else {
+        c.eevdfContinueSlotPlus1 = 0
+    }
+    c.eevdfPreemptCandPlus1 = slot + 1
+}
+
+pub fn (c: mut &CoreLocal) eevdfOnYield(slot: u16) {
+    let s = int(slot)
+    let enc = c.tcbPtrRo(s)[0].enclave
+    let niceV = c.tcbPtrRo(s)[0].niceVal
+    let baseW = wlm.baseWeightFor(enc, niceV)
+    let slTicks = wlm.sliceTicksFor(enc)
+    var er = c.eevdfEntPtrRo(s)[0]
+    er.baseWeight = baseW
+    er.sliceTicks = slTicks
+    let effW = wlm.effWeightOf(baseW, er.donatedWeight)
+    let effSl = effSliceOf(slTicks, er.donatedSlice)
+    let vslice = wlm.vdelta(u64(effSl), effW)
+    let step = wlm.vdelta(1, effW)
+    if er.initialized == 0 {
+        er.vruntime = c.eevdfVclock + step
+        er.initialized = 1
+    } else {
+        let baseV = if er.vruntime > c.eevdfVclock { er.vruntime } else { c.eevdfVclock }
+        er.vruntime = baseV + step
+    }
+    er.vdeadline = er.vruntime + vslice
+    er.runTicksInSlice = 0
+    c.eevdfContinueSlotPlus1 = 0
+    c.eevdfPreemptCandPlus1 = 0
+    c.eevdfEntPtr(s)[0] = er
+}
+
+pub fn (c: mut &CoreLocal) enqueueReadySlot(slot: u16) {
+    let s = int(slot)
+    if u16(s + 1) > c.tcbHighWater { c.tcbHighWater = u16(s + 1) }
+    let prevState = c.tcbPtrRo(s)[0].state
+    c.tcbPtr(s)[0].state = TaskState.Ready
+
+    let enc = c.tcbPtrRo(s)[0].enclave
+    let niceV = c.tcbPtrRo(s)[0].niceVal
+    let baseW = wlm.baseWeightFor(enc, niceV)
+    let slTicks = wlm.sliceTicksFor(enc)
+
+    var er = c.eevdfEntPtrRo(s)[0]
+    if er.inReady != 0 {
+        c.eevdfRefreshSlot(slot)
+        return
+    }
+
+    let changedParams = (er.baseWeight != baseW) || (er.sliceTicks != slTicks)
+    er.baseWeight = baseW
+    er.sliceTicks = slTicks
+    let effW = wlm.effWeightOf(baseW, er.donatedWeight)
+    let effSl = effSliceOf(slTicks, er.donatedSlice)
+    let vslice = wlm.vdelta(u64(effSl), effW)
+
+    var isRequeue = false
+    var isWakeup = false
+    match prevState {
+        TaskState.Running { isRequeue = true }
+        TaskState.Ready   { isRequeue = true }
+        TaskState.Waiting { isWakeup = true }
+        else {}
+    }
+
+    let curV = c.eevdfVclock
+    if er.initialized == 0 || (!isRequeue && !isWakeup) {
+        var initV = curV
+        if er.donatedWeight > 0 {
+            let mv = c.eevdfMinReadyVruntime()
+            if mv < initV { initV = mv }
+        }
+        er.vruntime = initV
+        er.vdeadline = er.vruntime + vslice
+        er.runTicksInSlice = 0
+        er.initialized = 1
+    } else if isWakeup {
+        // Clamp waking task lag so sleepers get prompt low-latency deadlines
+        // without hoarding arbitrary virtual-time credit.
+        if er.donatedWeight > 0 {
+            let mv = c.eevdfMinReadyVruntime()
+            let eligV = if mv < curV { mv } else { curV }
+            if er.vruntime > eligV { er.vruntime = eligV }
+            if er.vruntime < curV && er.vruntime < eligV { er.vruntime = eligV }
+        } else if er.vruntime < curV {
+            er.vruntime = curV
+        } else if er.vruntime > curV + vslice {
+            er.vruntime = curV + vslice
+        }
+        er.vdeadline = er.vruntime + vslice
+        er.runTicksInSlice = 0
+    } else {
+        // Requeue from Running (or host-test Ready): preserve earned vruntime & vdeadline
+        if changedParams || er.vdeadline <= er.vruntime {
+            er.vdeadline = er.vruntime + vslice
+        }
+    }
+
+    c.eevdfEntPtr(s)[0] = er
+    c.eevdfAddReadySlot(slot, enc.qosClass, effW)
+}
+
+pub fn (c: mut &CoreLocal) enqueueReady(idx: byte) {
+    c.enqueueReadySlot(u16(idx))
+}
+
+pub fn (c: &CoreLocal) hasAnyReady(): bool {
+    return c.eevdfReadyCount != 0
+}
+
+pub fn (c: mut &CoreLocal) popReadySlot(): Option[u16] {
+    // 1. Prune any stale slots that transitioned out of TaskState.Ready
+    var i = 0
+    while i < int(c.eevdfReadyCount) {
+        let s = int(c.readySlotGet(i))
+        var isR = false
+        match c.tcbPtrRo(s)[0].state {
+            TaskState.Ready { isR = true }
+            else {}
+        }
+        if !isR {
+            c.eevdfRemoveReadyAt(i)
+        } else {
+            i += 1
+        }
+    }
+    let cnt = int(c.eevdfReadyCount)
+    if cnt == 0 {
+        c.eevdfContinueSlotPlus1 = 0
+        c.eevdfPreemptCandPlus1 = 0
+        return None
+    }
+
+    // 2. Compute exact weighted-average virtual clock V over ready slots
+    var minV: u64 = c.eevdfEntPtrRo(int(c.readySlotGet(0)))[0].vruntime
+    for k in 1..cnt {
+        let vr = c.eevdfEntPtrRo(int(c.readySlotGet(k)))[0].vruntime
+        if vr < minV { minV = vr }
+    }
+    var sumW: u64 = 0
+    var sumWdiff: u64 = 0
+    for k in 0..cnt {
+        let s = int(c.readySlotGet(k))
+        let er = c.eevdfEntPtrRo(s)[0]
+        let ew = wlm.effWeightOf(er.baseWeight, er.donatedWeight)
+        let diff = er.vruntime - minV
+        let clampedDiff = if diff > 0x0000_0100_0000_0000 { u64(0x0000_0100_0000_0000) } else { diff }
+        sumW += ew
+        sumWdiff += ew * clampedDiff
+    }
+    let avgV = if sumW > 0 { minV + (sumWdiff / sumW) } else { minV }
+    c.eevdfVclock = avgV
+
+    let contSlot: int = if c.eevdfContinueSlotPlus1 != 0 { int(c.eevdfContinueSlotPlus1) - 1 } else { -1 }
+
+    // 3. Pick QOS_CRITICAL_SYS first (earliest vdeadline), then on Core 0
+    //    (when SMP is active) allow OS service daemons (e.g. lexfsd) to
+    //    immediately reclaim Core 0 ahead of borrowed user tasks, otherwise
+    //    pick earliest eligible EEVDF vdeadline (vruntime <= avgV or protected
+    //    mid-slice), with min-vruntime fallback.
+    let isServiceCore = (c.coreId == 0) && (c.cpuCount > 1)
+    var critPos: int = -1
+    var critBestVd: u64 = 0
+    var critBestVr: u64 = 0
+
+    var daemonPos: int = -1
+    var daemonBestVd: u64 = 0
+    var daemonBestVr: u64 = 0
+    var hasNonDaemonReady = false
+
+    var eligPos: int = -1
+    var eligBestVd: u64 = 0
+    var eligBestVr: u64 = 0
+
+    var minVrPos: int = 0
+    var minVrVal: u64 = c.eevdfEntPtrRo(int(c.readySlotGet(0)))[0].vruntime
+
+    for k in 0..cnt {
+        let s = int(c.readySlotGet(k))
+        let er = c.eevdfEntPtrRo(s)[0]
+        let qos = c.tcbPtrRo(s)[0].enclave.qosClass
+        let isDmn = c.tcbPtrRo(s)[0].isDaemon
+        if !isDmn { hasNonDaemonReady = true }
+
+        if er.vruntime < minVrVal {
+            minVrVal = er.vruntime
+            minVrPos = k
+        }
+
+        if qos == wlm.QOS_CRITICAL_SYS {
+            if critPos < 0 ||
+               er.vdeadline < critBestVd ||
+               (er.vdeadline == critBestVd && (s == contSlot || er.vruntime < critBestVr)) {
+                critPos = k
+                critBestVd = er.vdeadline
+                critBestVr = er.vruntime
+            }
+            continue
+        }
+
+        if isServiceCore && isDmn {
+            if daemonPos < 0 ||
+               er.vdeadline < daemonBestVd ||
+               (er.vdeadline == daemonBestVd && (s == contSlot || er.vruntime < daemonBestVr)) {
+                daemonPos = k
+                daemonBestVd = er.vdeadline
+                daemonBestVr = er.vruntime
+            }
+            continue
+        }
+
+        let isElig = (er.vruntime <= avgV) || (s == contSlot)
+        if isElig {
+            if eligPos < 0 {
+                eligPos = k
+                eligBestVd = er.vdeadline
+                eligBestVr = er.vruntime
+            } else if er.vdeadline < eligBestVd {
+                eligPos = k
+                eligBestVd = er.vdeadline
+                eligBestVr = er.vruntime
+            } else if er.vdeadline == eligBestVd {
+                let prevIsCont = int(c.readySlotGet(eligPos)) == contSlot
+                if (s == contSlot && !prevIsCont) || (!prevIsCont && er.vruntime < eligBestVr) {
+                    eligPos = k
+                    eligBestVd = er.vdeadline
+                    eligBestVr = er.vruntime
+                }
+            }
+        }
+    }
+
+    let pickPos = if critPos >= 0 {
+        critPos
+    } else if daemonPos >= 0 {
+        daemonPos
+    } else if eligPos >= 0 {
+        eligPos
+    } else {
+        minVrPos
+    }
+    if critPos < 0 && daemonPos >= 0 && hasNonDaemonReady {
+        c.serviceCoreReclaims += 1
+    }
+    let pickSlot = c.readySlotGet(pickPos)
+    c.eevdfRemoveReadyAt(pickPos)
+
+    c.eevdfPicks += 1
+    if c.eevdfPreemptCandPlus1 != 0 {
+        if pickSlot != (c.eevdfPreemptCandPlus1 - 1) {
+            c.eevdfPreempts += 1
+        }
+        c.eevdfPreemptCandPlus1 = 0
+    }
+    c.eevdfContinueSlotPlus1 = 0
+
+    if c.tcbPtrRo(int(pickSlot))[0].enclave.qosClass == wlm.QOS_BATCH_BG {
+        c.lastBatchRunTick = c.ticks
+    }
+    return Some(pickSlot)
+}
+
+// The team of the task in a slot, 0 for the system's. Read in place: no context is copied.
+pub fn (c: &CoreLocal) teamOfSlot(slot: int): u16 {
+    var at: u64 = 0
+    if slot < BOOT_TCBS {
+        if c.serviceCtxPhys == 0 { return u16(0) }
+        at = c.serviceCtxPhys
+    } else {
+        if c.extraSvcDirPhys == 0 { return u16(0) }
+        at = arch.virtSlice[u64](c.hhdmBase + c.extraSvcDirPhys, 128)[slot >> 5]
+        if at == 0 { return u16(0) }
+    }
+    let sl = arch.virtSlice[ServiceCtx](c.hhdmBase + at, BOOT_TCBS)
+    let team = sl[if slot < BOOT_TCBS { slot } else { slot & 31 }].teamId
+    return if team > 63 { u16(0) } else { team }
+}
+
+// Critical tasks, and on the service core the daemons, go before any team's share.
+fn (c: &CoreLocal) beforeShares(slot: int): bool {
+    return c.tcbPtrRo(slot)[0].enclave.qosClass == wlm.QOS_CRITICAL_SYS ||
+        (c.coreId == 0 && c.cpuCount > 1 && c.tcbPtrRo(slot)[0].isDaemon)
+}
+
+// The teams that have a ready task here, and those that have a ready urgent one (bit: team).
+pub fn (c: &CoreLocal) readyTeams(mask: mut &u64, urgent: mut &u64) {
+    for i in 0..int(c.eevdfReadyCount) {
+        let s = int(c.readySlotGet(i))
+        match c.tcbPtrRo(s)[0].state {
+            TaskState.Ready {}
+            else { continue }
+        }
+        if c.beforeShares(s) { continue }
+        let bit = u64(1) << int(c.teamOfSlot(s))
+        mask |= bit
+        if c.tcbPtrRo(s)[0].enclave.qosClass == wlm.QOS_LATENCY_SLA { urgent |= bit }
+    }
+}
+
+// popReadySlot's first step: tasks that are not Ready any more leave the list.
+fn (c: mut &CoreLocal) pruneReady() {
+    var i = 0
+    while i < int(c.eevdfReadyCount) {
+        let s = int(c.readySlotGet(i))
+        var isR = false
+        match c.tcbPtrRo(s)[0].state {
+            TaskState.Ready { isR = true }
+            else {}
+        }
+        if !isR {
+            c.eevdfRemoveReadyAt(i)
+        } else {
+            i += 1
+        }
+    }
+}
+
+fn (c: mut &CoreLocal) readyPlace(pos: int, slot: u16) {
+    c.readySlotSet(pos, slot)
+    c.eevdfEntPtr(int(slot))[0].readyPos = u16(pos)
+}
+
+// The weighted average virtual time of the ready tasks, as popReadySlot reckons it.
+fn (c: &CoreLocal) eevdfReadyAverage(): u64 {
+    let cnt = int(c.eevdfReadyCount)
+    var minV = c.eevdfMinReadyVruntime()
+    var sumW: u64 = 0
+    var sumWdiff: u64 = 0
+    for k in 0..cnt {
+        let er = c.eevdfEntPtrRo(int(c.readySlotGet(k)))[0]
+        let ew = wlm.effWeightOf(er.baseWeight, er.donatedWeight)
+        let diff = er.vruntime - minV
+        sumW += ew
+        sumWdiff += ew * (if diff > 0x0000_0100_0000_0000 { u64(0x0000_0100_0000_0000) } else { diff })
+    }
+    return if sumW > 0 { minV + (sumWdiff / sumW) } else { minV }
+}
+
+// popReadySlot as if the only tasks were those of `team` (its urgent ones with urgentOnly)
+// and those that go before shares. The core's virtual clock stays that of all ready tasks.
+pub fn (c: mut &CoreLocal) popReadySlotAmong(team: u16, urgentOnly: bool): Option[u16] {
+    c.pruneReady()
+    let all = int(c.eevdfReadyCount)
+    if all == 0 { return c.popReadySlot() }
+    let average = c.eevdfReadyAverage()
+    // Those to pick from are moved to the front, and the list ends there for the picker.
+    var k = 0
+    for i in 0..all {
+        let s = c.readySlotGet(i)
+        let keep = c.beforeShares(int(s)) || (c.teamOfSlot(int(s)) == team &&
+            (!urgentOnly || c.tcbPtrRo(int(s))[0].enclave.qosClass == wlm.QOS_LATENCY_SLA))
+        if !keep { continue }
+        if i != k {
+            let other = c.readySlotGet(k)
+            c.readyPlace(k, s)
+            c.readyPlace(i, other)
+        }
+        k += 1
+    }
+    if k == 0 { return c.popReadySlot() }
+    c.eevdfReadyCount = u32(k)
+    let picked = c.popReadySlot()
+    // The picker moved the last of its part into the place it took from: the hole is there.
+    let left = int(c.eevdfReadyCount)
+    if all > k {
+        if left < k && left < all - 1 { c.readyPlace(left, c.readySlotGet(all - 1)) }
+        c.eevdfReadyCount = u32(all - (k - left))
+    }
+    c.eevdfVclock = average
+    return picked
+}
+
+pub fn (c: mut &CoreLocal) popReady(): Option[byte] {
+    match c.popReadySlot() {
+        Some(s) { return Some(byte(s & 0xff)) }
+        None    { return None }
+    }
+}
+
+pub fn (c: mut &CoreLocal) pushPeerMsg(dstCore: byte, msg: ring.KernelMsg): bool {
+    let dc = int(dstCore)
+    if dc < 0 || dc >= int(c.cpuCount) || dc >= MAX_CORES || dc == int(c.coreId) || !c.hasPeers() {
+        return false
+    }
+    let ptr = c.peersRo()[0].peerTxPtrs[dc]
+    if ptr == 0 { return false }
+    c.noteSentAway(&msg)
+    let tx = arch.virtSliceMut[ring.SpscRing](ptr, 1)
+    tx[0].pushSpin(msg, c.waitKind, c.ringWaitCycles())
+    return true
+}
+
+// Marks the task that is sending another core a request to read or write its memory.
+pub fn (c: mut &CoreLocal) noteSentAway(msg: &ring.KernelMsg) {
+    if msg.opcode != u32(ring.OP_FD_PROXY_REQ) || msg.senderCore != c.coreId { return }
+    let cmd = msg.decodeFdProxyReq()
+    if cmd.cr3 != 0 && ring.usesCallerMemory(cmd.fdOp) { c.tcbPtr(int(cmd.callerSlot))[0].sentAway = byte(1) }
+}
+
+pub fn (c: &CoreLocal) ringWaitCycles(): u32 {
+    let ticks = c.tscPerUs * 10
+    return if ticks < 500 { u32(500) } else if ticks > 0xffff_ffff { u32(0xffff_ffff) } else { u32(ticks) }
+}
+
+pub const REUSE_PORT_SLOTS: int = 512
+
+pub type ReusePortEntry = extern value record {
+    pub sockIdx: u16
+    pub port: u16
+    pub ownerCore: byte
+    pub active: byte
+    pub pad0: u16
+    pub netNs: u32
+    pub pad1: u32
+}
+
+pub fn (c: mut &CoreLocal) regReusePortLocal(pm: arch.PhysMapper, ownerCore: byte, sockIdx: u16, port: u16, netNs: u32, active: bool) {
+    if !active {
+        if c.reusePortTablePhys == 0 { return }
+        let tbl = pm.sliceMut[ReusePortEntry](c.reusePortTablePhys, REUSE_PORT_SLOTS)
+        var i: int = 0
+        while i < int(c.reusePortCount) && i < REUSE_PORT_SLOTS {
+            let e = tbl[i]
+            if e.active != 0 && e.ownerCore == ownerCore && e.sockIdx == sockIdx {
+                c.reusePortCount -= 1
+                let last = int(c.reusePortCount)
+                if i < last {
+                    tbl[i] = tbl[last]
+                }
+                tbl[last] = ReusePortEntry{ sockIdx: 0, port: 0, ownerCore: 0, active: 0, pad0: 0, netNs: 0, pad1: 0 }
+                continue
+            }
+            i += 1
+        }
+        if c.reusePortCount == 0 {
+            c.pool.freeOrder(pm, c.reusePortTablePhys, 1)
+            c.reusePortTablePhys = u64(0)
+        }
+        return
+    }
+    if c.reusePortTablePhys == 0 {
+        match c.pool.allocOrderZeroed(pm, 1) {
+            Some(p) { c.reusePortTablePhys = p }
+            None    { return }
+        }
+    }
+    let tbl = pm.sliceMut[ReusePortEntry](c.reusePortTablePhys, REUSE_PORT_SLOTS)
+    let val = ReusePortEntry{ sockIdx: sockIdx, port: port, ownerCore: ownerCore, active: 1, pad0: 0, netNs: netNs, pad1: 0 }
+    let n = int(c.reusePortCount)
+    let limit = if n < REUSE_PORT_SLOTS { n } else { REUSE_PORT_SLOTS }
+    for i in 0..limit {
+        let e = tbl[i]
+        if e.active != 0 && e.ownerCore == ownerCore && e.sockIdx == sockIdx {
+            tbl[i] = val
+            return
+        }
+    }
+    if n < REUSE_PORT_SLOTS {
+        tbl[n] = val
+        c.reusePortCount += 1
+    }
+}
+
+pub fn (c: mut &CoreLocal) freeReusePortTable(pm: arch.PhysMapper) {
+    if c.reusePortTablePhys != 0 {
+        c.pool.freeOrder(pm, c.reusePortTablePhys, 1)
+        c.reusePortTablePhys = u64(0)
+        c.reusePortCount = u16(0)
+    }
+}
+
+pub fn emptyFd(): FdEntry {
+    return FdEntry{kind: FD_NONE, flags: 0, targetIdx: 0, offset: 0}
+}
+
+pub fn (c: &CoreLocal) fdOwner(idx: int): int {
+    if idx < 0 { return 0 }
+    if c.tcbPtrRo(idx)[0].isThread && c.tcbPtrRo(idx)[0].fdLeaderIdx < u16(MAX_TCBS_LIMIT) &&
+       c.tcbPtrRo(idx)[0].leaderCore == c.coreId {
+        return int(c.tcbPtrRo(idx)[0].fdLeaderIdx)
+    }
+    if idx < BOOT_TCBS && c.tcbsRo()[idx].isThread && c.tcbsRo()[idx].fdOwnerIdx < byte(MAX_USABLE_TCBS) {
+        return int(c.tcbsRo()[idx].fdOwnerIdx)
+    }
+    return idx
+}
+
+pub fn readTgidFdTargetAcquire(pm: arch.PhysMapper, l0Phys: u64, fd: int): u64 {
+    if l0Phys == 0 || fd < 0 || fd >= MAX_FDS { return 0 }
+    let l0 = pm.sliceMut[u64](l0Phys, TGID_FD_L0_SLOTS)
+    let l1Phys = arch.loadAcquireU64(&l0[fd >> 9])
+    if l1Phys == 0 { return 0 }
+    let l1 = pm.sliceMut[u64](l1Phys, TGID_FD_L1_SLOTS)
+    return arch.loadAcquireU64(&l1[fd & 511])
+}
+
+pub fn getTgidFdMeta(pm: arch.PhysMapper, metaL0Phys: u64, fd: int): FdEntry {
+    if metaL0Phys == 0 || fd < 0 || fd >= MAX_FDS { return emptyFd() }
+    let l0 = pm.sliceMut[u64](metaL0Phys, TGID_FD_L0_SLOTS)
+    let l1Phys = l0[fd >> 9]
+    if l1Phys == 0 { return emptyFd() }
+    return pm.sliceMut[FdEntry](l1Phys, TGID_FD_L1_SLOTS)[fd & 511]
+}
+
+pub fn setTgidFdMeta(pm: arch.PhysMapper, metaL0Phys: u64, fd: int, fe: FdEntry) {
+    if metaL0Phys == 0 || fd < 0 || fd >= MAX_FDS { return }
+    let l0 = pm.sliceMut[u64](metaL0Phys, TGID_FD_L0_SLOTS)
+    let l1Phys = l0[fd >> 9]
+    if l1Phys == 0 { return }
+    pm.sliceMut[FdEntry](l1Phys, TGID_FD_L1_SLOTS)[fd & 511] = fe
+}
+
+pub fn (c: mut &CoreLocal) setTgidFd(pm: arch.PhysMapper, leaderSlot: int, fd: int, targetWord: u64, flags: byte, offset: u32): bool {
+    if fd < 0 || fd >= MAX_FDS { return false }
+    let l0Phys = c.tcbPtrRo(leaderSlot)[0].fdTableL0Phys
+    let m0Phys = c.tcbPtrRo(leaderSlot)[0].fdMetaL0Phys
+    if l0Phys == 0 || m0Phys == 0 { return false }
+    let dirIdx = fd >> 9
+    let l0 = pm.sliceMut[u64](l0Phys, TGID_FD_L0_SLOTS)
+    let m0 = pm.sliceMut[u64](m0Phys, TGID_FD_L0_SLOTS)
+    if l0[dirIdx] == 0 {
+        if targetWord == 0 { return true }
+        let tL1 = match c.pool.allocZeroed(pm) { Some(p) { p } None { 0 } }
+        if tL1 == 0 { return false }
+        let mL1 = match c.pool.allocZeroed(pm) { Some(p) { p } None { 0 } }
+        if mL1 == 0 { c.pool.freeFrame(pm, tL1); return false }
+        m0[dirIdx] = mL1
+        arch.storeReleaseU64(mut &l0[dirIdx], tL1)
+    }
+    let metaArr = pm.sliceMut[FdEntry](m0[dirIdx], TGID_FD_L1_SLOTS)
+    let kind = byte((targetWord >> 40) & 0xff)
+    let resId = u16(targetWord & 0xffff)
+    metaArr[fd & 511] = FdEntry{kind: kind, flags: flags, targetIdx: resId, offset: offset}
+    let targArr = pm.sliceMut[u64](l0[dirIdx], TGID_FD_L1_SLOTS)
+    var packedTw: u64 = 0
+    if targetWord != 0 {
+        let gen8 = (targetWord >> 56) & 0xff
+        let gNonZero = if gen8 == 0 { u64(1) } else { gen8 }
+        packedTw = (gNonZero << 56) | (u64(flags) << 48) | (targetWord & 0x0000_ffff_ffff_ffff)
+    }
+    arch.storeReleaseU64(mut &targArr[fd & 511], packedTw)
+    return true
+}
+
+pub fn (c: mut &CoreLocal) ensureTgidFdTable(pm: arch.PhysMapper, leaderSlot: int): bool {
+    if c.tcbPtrRo(leaderSlot)[0].fdTableL0Phys != 0 { return true }
+    let tL0 = match c.pool.allocZeroed(pm) { Some(p) { p } None { 0 } }
+    if tL0 == 0 { return false }
+    let mL0 = match c.pool.allocZeroed(pm) { Some(p) { p } None { 0 } }
+    if mL0 == 0 { c.pool.freeFrame(pm, tL0); return false }
+    c.tcbPtr(leaderSlot)[0].fdTableL0Phys = tL0
+    c.tcbPtr(leaderSlot)[0].fdMetaL0Phys = mL0
+    c.tcbPtr(leaderSlot)[0].leaderCore = c.coreId
+    c.tcbPtr(leaderSlot)[0].fdLeaderIdx = u16(leaderSlot)
+    for f in 0..INLINE_FDS {
+        let fe = c.tcbPtrRo(leaderSlot)[0].fds[f]
+        if fe.kind != FD_NONE {
+            let tw = ring.makeFdTarget(1, fe.kind, c.coreId, u32(fe.targetIdx))
+            if !c.setTgidFd(pm, leaderSlot, f, tw, fe.flags, fe.offset) {
+                c.freeTgidFdTable(pm, leaderSlot)
+                return false
+            }
+        }
+    }
+    for f in 0..INLINE_FDS {
+        c.tcbPtr(leaderSlot)[0].fds[f] = emptyFd()
+    }
+    return true
+}
+
+pub fn (c: mut &CoreLocal) freeTgidFdTable(pm: arch.PhysMapper, leaderSlot: int) {
+    let tL0 = c.tcbPtrRo(leaderSlot)[0].fdTableL0Phys
+    let mL0 = c.tcbPtrRo(leaderSlot)[0].fdMetaL0Phys
+    if tL0 != 0 {
+        let l0 = pm.sliceMut[u64](tL0, TGID_FD_L0_SLOTS)
+        for i in 0..TGID_FD_L0_SLOTS {
+            if l0[i] != 0 { c.pool.freeFrame(pm, l0[i]); l0[i] = 0 }
+        }
+        c.pool.freeFrame(pm, tL0)
+        c.tcbPtr(leaderSlot)[0].fdTableL0Phys = u64(0)
+    }
+    if mL0 != 0 {
+        let m0 = pm.sliceMut[u64](mL0, TGID_FD_L0_SLOTS)
+        for i in 0..TGID_FD_L0_SLOTS {
+            if m0[i] != 0 { c.pool.freeFrame(pm, m0[i]); m0[i] = 0 }
+        }
+        c.pool.freeFrame(pm, mL0)
+        c.tcbPtr(leaderSlot)[0].fdMetaL0Phys = u64(0)
+    }
+}
+
+pub fn (c: &CoreLocal) getFd(pm: arch.PhysMapper, idx: int, fd: int): FdEntry {
+    if fd < 0 || fd >= MAX_FDS {
+        return emptyFd()
+    }
+    let owner = c.fdOwner(idx)
+    var l0Phys = c.tcbPtrRo(idx)[0].fdTableL0Phys
+    if l0Phys == 0 && owner != idx {
+        l0Phys = c.tcbPtrRo(owner)[0].fdTableL0Phys
+    }
+    if l0Phys != 0 {
+        let tw = readTgidFdTargetAcquire(pm, l0Phys, fd)
+        if tw == 0 { return emptyFd() }
+        let lCore = c.tcbPtrRo(idx)[0].leaderCore
+        if lCore == c.coreId {
+            let lSlot = if c.tcbPtrRo(idx)[0].fdTableL0Phys != 0 { int(c.tcbPtrRo(idx)[0].fdLeaderIdx) } else { owner }
+            let m0 = c.tcbPtrRo(lSlot)[0].fdMetaL0Phys
+            if m0 != 0 {
+                var fe = getTgidFdMeta(pm, m0, fd)
+                fe.kind = byte((tw >> 40) & 0xff)
+                fe.targetIdx = u16(tw & 0xffff)
+                return c.applyOfdOverlay(pm, lSlot, fd, fe)
+            }
+        }
+        return FdEntry{kind: byte((tw >> 40) & 0xff), flags: byte((tw >> 48) & 0xff), targetIdx: u16(tw & 0xffff), offset: 0}
+    }
+    if fd < INLINE_FDS {
+        let fe = c.tcbPtrRo(owner)[0].fds[fd]
+        if fe.kind == FD_NONE { return fe }
+        return c.applyOfdOverlay(pm, owner, fd, fe)
+    }
+    return emptyFd()
+}
+
+pub fn (c: &CoreLocal) hasOtherLexFsInodeFd(pm: arch.PhysMapper, idx: int, ino: u32, lid: byte): bool {
+    let owner = c.fdOwner(idx)
+    let l0Phys = c.tcbPtrRo(owner)[0].fdTableL0Phys
+    if l0Phys != 0 {
+        let m0Phys = c.tcbPtrRo(owner)[0].fdMetaL0Phys
+        let l0 = pm.sliceMut[u64](l0Phys, TGID_FD_L0_SLOTS)
+        for ch in 0..TGID_FD_L0_SLOTS {
+            let tL1 = arch.loadAcquireU64(&l0[ch])
+            if tL1 == 0 { continue }
+            if m0Phys != 0 {
+                let mL1 = pm.sliceMut[u64](m0Phys, TGID_FD_L0_SLOTS)[ch]
+                if mL1 != 0 {
+                    let ma = pm.sliceMut[FdEntry](mL1, TGID_FD_L1_SLOTS)
+                    for k in 0..TGID_FD_L1_SLOTS {
+                        let fe = ma[k]
+                        if (fe.kind == FD_LEXFS_FILE || fe.kind == FD_LEXFS_DIR) && u32(fe.targetIdx) == ino && ((fe.flags >> 5) & 7) == lid {
+                            return true
+                        }
+                    }
+                    continue
+                }
+            }
+            let ta = pm.sliceMut[u64](tL1, TGID_FD_L1_SLOTS)
+            for k in 0..TGID_FD_L1_SLOTS {
+                let tw = arch.loadAcquireU64(&ta[k])
+                if tw == 0 { continue }
+                let kd = byte((tw >> 40) & 0xff)
+                if (kd == FD_LEXFS_FILE || kd == FD_LEXFS_DIR) && u32(tw & 0xffff) == ino && ((byte((tw >> 48) & 0xff) >> 5) & 7) == lid {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    for f in 0..INLINE_FDS {
+        let fe = c.tcbPtrRo(owner)[0].fds[f]
+        if (fe.kind == FD_LEXFS_FILE || fe.kind == FD_LEXFS_DIR) && u32(fe.targetIdx) == ino && ((fe.flags >> 5) & 7) == lid {
+            return true
+        }
+    }
+    return false
+}
+
+pub fn (c: &CoreLocal) fdChunkPresent(pm: arch.PhysMapper, idx: int, chunkIdx: int): bool {
+    if chunkIdx < 0 || chunkIdx >= TGID_FD_L0_SLOTS { return false }
+    let owner = c.fdOwner(idx)
+    let l0Phys = c.tcbPtrRo(owner)[0].fdTableL0Phys
+    if l0Phys != 0 {
+        return arch.loadAcquireU64(&pm.sliceMut[u64](l0Phys, TGID_FD_L0_SLOTS)[chunkIdx]) != 0
+    }
+    return chunkIdx == 0
+}
+
+pub fn (c: mut &CoreLocal) setFd(pm: arch.PhysMapper, idx: int, fd: int, entry: FdEntry): bool {
+    if fd < 0 || fd >= MAX_FDS {
+        return false
+    }
+    let owner = c.fdOwner(idx)
+    var l0Phys = c.tcbPtrRo(owner)[0].fdTableL0Phys
+    if l0Phys == 0 && fd >= INLINE_FDS {
+        if entry.kind == FD_NONE { return true }
+        if !c.ensureTgidFdTable(pm, owner) { return false }
+        l0Phys = c.tcbPtrRo(owner)[0].fdTableL0Phys
+    }
+    if l0Phys != 0 {
+        if c.tcbPtrRo(idx)[0].fdTableL0Phys == 0 {
+            c.tcbPtr(idx)[0].fdTableL0Phys = l0Phys
+            c.tcbPtr(idx)[0].leaderCore = c.coreId
+            c.tcbPtr(idx)[0].fdLeaderIdx = u16(owner)
+        }
+        let prevTw = readTgidFdTargetAcquire(pm, l0Phys, fd)
+        let tw: u64 = if entry.kind == FD_NONE {
+            u64(0)
+        } else if prevTw != 0 && byte((prevTw >> 40) & 0xff) == entry.kind && u16(prevTw & 0xffff) == entry.targetIdx {
+            prevTw
+        } else {
+            ring.makeFdTarget(1, entry.kind, c.coreId, u32(entry.targetIdx))
+        }
+        return c.setTgidFd(pm, owner, fd, tw, entry.flags, entry.offset)
+    }
+    c.tcbPtr(owner)[0].fds[fd] = entry
+    return true
+}
+
+pub fn (c: mut &CoreLocal) freeExtraFds(pm: arch.PhysMapper, idx: int) {
+    if c.tcbPtrRo(idx)[0].fdTableL0Phys != 0 && !c.tcbPtrRo(idx)[0].isThread {
+        c.freeTgidFdTable(pm, idx)
+    }
+}
+
+pub fn (c: mut &CoreLocal) maybeFreeExtraFdsIfEmpty(pm: arch.PhysMapper, idx: int) {
+    let l0Phys = c.tcbPtrRo(idx)[0].fdTableL0Phys
+    if l0Phys == 0 || c.tcbPtrRo(idx)[0].isThread || c.tcbPtrRo(idx)[0].remoteLiveCount != 0 || c.sharedCr3Mask.any() {
+        return
+    }
+    let m0Phys = c.tcbPtrRo(idx)[0].fdMetaL0Phys
+    if m0Phys == 0 { return }
+    let l0 = pm.sliceMut[u64](l0Phys, TGID_FD_L0_SLOTS)
+    if l0[0] != 0 {
+        let l1_0 = pm.sliceMut[u64](l0[0], TGID_FD_L1_SLOTS)
+        for f in 0..INLINE_FDS {
+            if l1_0[f] != 0 && ring.fdTargetCore(l1_0[f]) != c.coreId {
+                return
+            }
+        }
+    }
+    for d in 0..TGID_FD_L0_SLOTS {
+        if l0[d] == 0 { continue }
+        let l1 = pm.sliceMut[u64](l0[d], TGID_FD_L1_SLOTS)
+        let jStart = if d == 0 { INLINE_FDS } else { 0 }
+        for j in jStart..TGID_FD_L1_SLOTS {
+            if l1[j] != 0 { return }
+        }
+    }
+    for f in 0..INLINE_FDS {
+        c.tcbPtr(idx)[0].fds[f] = c.getFd(pm, idx, f)
+    }
+    c.freeTgidFdTable(pm, idx)
+}
+
+pub fn (c: &CoreLocal) getServiceCtx(pm: arch.PhysMapper, idx: int): ServiceCtx {
+    if idx < BOOT_TCBS {
+        if c.serviceCtxPhys == 0 { return zeroServiceCtx() }
+        return pm.sliceMut[ServiceCtx](c.serviceCtxPhys, BOOT_TCBS)[idx & TCB_MASK]
+    }
+    if c.extraSvcDirPhys == 0 { return zeroServiceCtx() }
+    let d = pm.sliceMut[u64](c.extraSvcDirPhys, 128)
+    let cp = d[idx >> 5]
+    if cp == 0 { return zeroServiceCtx() }
+    return pm.sliceMut[ServiceCtx](cp, 32)[idx & 31]
+}
+
+fn isZeroServiceCtx(s: &ServiceCtx): bool {
+    return s.serviceId == 0 && s.serviceGen == 0 && s.virtualIp == 0 && s.wirePort == 0 &&
+        s.rootLen == 0 && s.uid == 0 && s.gid == 0 && s.maxTasks == 0 && s.isolationFlags == 0 &&
+        s.logicalPort == 0 && s.auxPort == 0 && s.teamId == 0
+}
+
+// Storage is allocated on the first non-zero context: unallocated reads as zero.
+pub fn (c: mut &CoreLocal) setServiceCtx(pm: arch.PhysMapper, idx: int, ctx: ServiceCtx): bool {
+    if idx < BOOT_TCBS {
+        if c.serviceCtxPhys == 0 {
+            if isZeroServiceCtx(&ctx) { return true }
+            match c.pool.allocOrderZeroed(pm, 3) {
+                Some(p) { c.serviceCtxPhys = p }
+                None    { return false }
+            }
+        }
+        pm.sliceMut[ServiceCtx](c.serviceCtxPhys, BOOT_TCBS)[idx & TCB_MASK] = ctx
+        return true
+    }
+    if c.extraSvcDirPhys == 0 {
+        if isZeroServiceCtx(&ctx) { return true }
+        match c.pool.allocZeroed(pm) {
+            Some(p) { c.extraSvcDirPhys = p }
+            None    { return false }
+        }
+    }
+    let d = pm.sliceMut[u64](c.extraSvcDirPhys, 128)
+    let ch = idx >> 5
+    if d[ch] == 0 {
+        if isZeroServiceCtx(&ctx) { return true }
+        match c.pool.allocZeroed(pm) {
+            Some(p) { d[ch] = p }
+            None    { return false }
+        }
+    }
+    pm.sliceMut[ServiceCtx](d[ch], 32)[idx & 31] = ctx
+    return true
+}
+
+pub fn (c: mut &CoreLocal) freeServiceCtx(pm: arch.PhysMapper) {
+    if c.serviceCtxPhys != 0 { c.pool.freeOrder(pm, c.serviceCtxPhys, 3); c.serviceCtxPhys = 0 }
+    if c.extraSvcDirPhys != 0 {
+        let d = pm.sliceMut[u64](c.extraSvcDirPhys, 128)
+        for ch in 0..128 {
+            if d[ch] != 0 { c.pool.freeFrame(pm, d[ch]); d[ch] = 0 }
+        }
+        c.pool.freeFrame(pm, c.extraSvcDirPhys)
+        c.extraSvcDirPhys = 0
+    }
+}
+
+pub fn (c: mut &CoreLocal) epollPtr(pm: arch.PhysMapper, eIdx: int): mut &[EpollInst] {
+    let ch = eIdx >> 6
+    let cPhys = c.epollChunksPhys[ch]
+    let sl = pm.sliceMut[EpollInst](cPhys, EPOLL_CHUNK_SLOTS)
+    return arch.virtSliceMut[EpollInst](arch.addrOf[EpollInst](&sl[eIdx & EPOLL_CHUNK_MASK]), 1)
+}
+
+pub fn (c: &CoreLocal) epollValid(eIdx: int): bool {
+    if eIdx < 0 || eIdx >= int(c.epollCap) { return false }
+    let ch = eIdx >> 6
+    return ch < 16 && c.epollChunksPhys[ch] != 0
+}
+
+pub fn (c: mut &CoreLocal) allocEpollSlot(pm: arch.PhysMapper): int {
+    for ch in 0..16 {
+        if c.epollChunksPhys[ch] != 0 {
+            let sl = pm.sliceMut[EpollInst](c.epollChunksPhys[ch], EPOLL_CHUNK_SLOTS)
+            for j in 0..EPOLL_CHUNK_SLOTS {
+                if !sl[j].used {
+                    sl[j] = EpollInst{
+                        used: true, refCount: 1, hasMultiWatch: 0, pad0: 0, watchCount: 0,
+                        instHead: -1, instTail: -1, readyHead: -1, readyTail: -1,
+                        nextFreeEpoll: -1, ownerTgid: 0, watchesPhys: 0,
+                        waitHead: ring.emptyWaitHead(), pad2: [0; 16]
+                    }
+                    return (ch << 6) + j
+                }
+            }
+        }
+    }
+    for ch in 0..16 {
+        if c.epollChunksPhys[ch] == 0 {
+            let p = match c.pool.allocZeroed(pm) { Some(x) { x } None { return -1 } }
+            c.epollChunksPhys[ch] = p
+            c.epollNumChunks += 1
+            if u16((ch + 1) * EPOLL_CHUNK_SLOTS) > c.epollCap {
+                c.epollCap = u16((ch + 1) * EPOLL_CHUNK_SLOTS)
+            }
+            let sl = pm.sliceMut[EpollInst](p, EPOLL_CHUNK_SLOTS)
+            sl[0] = EpollInst{
+                used: true, refCount: 1, hasMultiWatch: 0, pad0: 0, watchCount: 0,
+                instHead: -1, instTail: -1, readyHead: -1, readyTail: -1,
+                nextFreeEpoll: -1, ownerTgid: 0, watchesPhys: 0,
+                waitHead: ring.emptyWaitHead(), pad2: [0; 16]
+            }
+            return ch << 6
+        }
+    }
+    return -1
+}
+
+pub fn (c: mut &CoreLocal) epollWatchPtr(pm: arch.PhysMapper, nodeIdx: i32): mut &[EpollWatchNode] {
+    let ch = int(nodeIdx) >> 7
+    let dir = pm.sliceMut[u64](c.epollWatchDirPhys, 512)
+    let sl = pm.sliceMut[EpollWatchNode](dir[ch], EPOLL_WATCH_CHUNK)
+    return arch.virtSliceMut[EpollWatchNode](arch.addrOf[EpollWatchNode](&sl[int(nodeIdx) & EPOLL_WATCH_MASK]), 1)
+}
+
+pub fn (c: mut &CoreLocal) allocEpollWatch(pm: arch.PhysMapper): i32 {
+    if c.epollWatchFreeHead > 0 && c.epollWatchDirPhys != 0 {
+        let idx = c.epollWatchFreeHead - 1
+        let nxt = c.epollWatchPtr(pm, idx)[0].freeNext
+        c.epollWatchFreeHead = nxt
+        var g = c.epollWatchGen +% 1
+        if g == 0 { g = 1 }
+        c.epollWatchGen = g
+        let w = c.epollWatchPtr(pm, idx)
+        w[0].used = true
+        w[0].inReady = 0
+        w[0].watchGen = g
+        w[0].instPrev = -1
+        w[0].instNext = -1
+        w[0].readyPrev = -1
+        w[0].readyNext = -1
+        w[0].freeNext = 0
+        c.epollWatchActive += 1
+        return idx
+    }
+    if c.epollWatchNextBump >= u32(MAX_EPOLL_WATCHES) { return -1 }
+    if c.epollWatchDirPhys == 0 {
+        match c.pool.allocZeroed(pm) {
+            Some(p) { c.epollWatchDirPhys = p }
+            None    { return -1 }
+        }
+    }
+    let idx = i32(c.epollWatchNextBump)
+    let ch = int(idx) >> 7
+    let dir = pm.sliceMut[u64](c.epollWatchDirPhys, 512)
+    if dir[ch] == 0 {
+        match c.pool.allocOrderZeroed(pm, 1) {
+            Some(p) { dir[ch] = p }
+            None    { return -1 }
+        }
+        c.epollWatchCap += u32(EPOLL_WATCH_CHUNK)
+    }
+    c.epollWatchNextBump += 1
+    var g = c.epollWatchGen +% 1
+    if g == 0 { g = 1 }
+    c.epollWatchGen = g
+    let w = c.epollWatchPtr(pm, idx)
+    w[0].used = true
+    w[0].inReady = 0
+    w[0].watchGen = g
+    w[0].instPrev = -1
+    w[0].instNext = -1
+    w[0].readyPrev = -1
+    w[0].readyNext = -1
+    w[0].freeNext = 0
+    c.epollWatchActive += 1
+    return idx
+}
+
+pub fn (c: mut &CoreLocal) freeEpollWatch(pm: arch.PhysMapper, nodeIdx: i32) {
+    if nodeIdx < 0 || c.epollWatchDirPhys == 0 { return }
+    let oldHead = c.epollWatchFreeHead
+    let wasUsed = c.epollWatchPtr(pm, nodeIdx)[0].used
+    if !wasUsed { return }
+    let dir = pm.sliceMut[u64](c.epollWatchDirPhys, 512)
+    let sl = pm.sliceMut[EpollWatchNode](dir[int(nodeIdx) >> 7], EPOLL_WATCH_CHUNK)
+    let sub = int(nodeIdx) & EPOLL_WATCH_MASK
+    sl[sub].used = false
+    sl[sub].inReady = 0
+    sl[sub].freeNext = oldHead
+    c.epollWatchFreeHead = nodeIdx + 1
+    if c.epollWatchActive > 0 { c.epollWatchActive -= 1 }
+    if c.epollWatchActive == 0 {
+        for ch in 0..512 {
+            if dir[ch] != 0 { c.pool.freeOrder(pm, dir[ch], 1); dir[ch] = 0 }
+        }
+        c.pool.freeFrame(pm, c.epollWatchDirPhys)
+        c.epollWatchDirPhys = 0
+        c.epollWatchCap = 0
+        c.epollWatchFreeHead = 0
+        c.epollWatchNextBump = 0
+    }
+}
+
+fn (c: mut &CoreLocal) pushEpollReadyLeaf(pm: arch.PhysMapper, eIdx: int, nodeIdx: i32) {
+    if nodeIdx < 0 || !c.epollValid(eIdx) || c.epollWatchDirPhys == 0 { return }
+    let epSl = pm.sliceMut[EpollInst](c.epollChunksPhys[eIdx >> 6], EPOLL_CHUNK_SLOTS)
+    let epSub = eIdx & EPOLL_CHUNK_MASK
+    if !epSl[epSub].used { return }
+    let dir = pm.sliceMut[u64](c.epollWatchDirPhys, 512)
+    let wSl = pm.sliceMut[EpollWatchNode](dir[int(nodeIdx) >> 7], EPOLL_WATCH_CHUNK)
+    let wSub = int(nodeIdx) & EPOLL_WATCH_MASK
+    if !wSl[wSub].used || wSl[wSub].inReady != 0 || (wSl[wSub].lastEv & EPOLL_LASTEV_DISARMED) != 0 { return }
+    let oldTail = epSl[epSub].readyTail
+    wSl[wSub].inReady = 1
+    wSl[wSub].readyPrev = oldTail
+    wSl[wSub].readyNext = -1
+    if oldTail >= 0 {
+        let pSl = pm.sliceMut[EpollWatchNode](dir[int(oldTail) >> 7], EPOLL_WATCH_CHUNK)
+        pSl[int(oldTail) & EPOLL_WATCH_MASK].readyNext = nodeIdx
+    } else {
+        epSl[epSub].readyHead = nodeIdx
+    }
+    epSl[epSub].readyTail = nodeIdx
+}
+
+fn (c: mut &CoreLocal) notifyOuterEpollWatchLeaf(pm: arch.PhysMapper, epN: i32, epC: byte, wGen: u16) {
+    if epN < 0 { return }
+    if epC == c.coreId {
+        if c.epollWatchDirPhys == 0 { return }
+        let wn = c.epollWatchPtr(pm, epN)[0]
+        if wn.used && (wn.lastEv & EPOLL_LASTEV_DISARMED) == 0 && (u32(1) & (u32(wn.events) | u32(0x18))) != 0 {
+            c.pushEpollReadyLeaf(pm, int(wn.epollIdx), epN)
+        }
+    } else {
+        var p: [48]byte = [0; 48]
+        p[0] = byte(0)
+        ring.putU32LE(mut &p, 4, u32(epN))
+        ring.putU32LE(mut &p, 8, u32(1))
+        ring.putU16LE(mut &p, 12, wGen)
+        let _ = c.pushPeerMsg(epC, ring.msgWithPayloadMuxUrgent(ring.OP_EPOLL_NOTIFY, c.coreId, byte(14), p))
+    }
+}
+
+pub fn (c: mut &CoreLocal) pushEpollReady(pm: arch.PhysMapper, eIdx: int, nodeIdx: i32) {
+    if nodeIdx < 0 || !c.epollValid(eIdx) || c.epollWatchDirPhys == 0 { return }
+    let epSl = pm.sliceMut[EpollInst](c.epollChunksPhys[eIdx >> 6], EPOLL_CHUNK_SLOTS)
+    let epSub = eIdx & EPOLL_CHUNK_MASK
+    if !epSl[epSub].used { return }
+    let dir = pm.sliceMut[u64](c.epollWatchDirPhys, 512)
+    let wSl = pm.sliceMut[EpollWatchNode](dir[int(nodeIdx) >> 7], EPOLL_WATCH_CHUNK)
+    let wSub = int(nodeIdx) & EPOLL_WATCH_MASK
+    if !wSl[wSub].used || wSl[wSub].inReady != 0 || (wSl[wSub].lastEv & EPOLL_LASTEV_DISARMED) != 0 { return }
+    let oldTail = epSl[epSub].readyTail
+    wSl[wSub].inReady = 1
+    wSl[wSub].readyPrev = oldTail
+    wSl[wSub].readyNext = -1
+    if oldTail >= 0 {
+        let pSl = pm.sliceMut[EpollWatchNode](dir[int(oldTail) >> 7], EPOLL_WATCH_CHUNK)
+        pSl[int(oldTail) & EPOLL_WATCH_MASK].readyNext = nodeIdx
+    } else {
+        epSl[epSub].readyHead = nodeIdx
+    }
+    epSl[epSub].readyTail = nodeIdx
+    let wh = epSl[epSub].waitHead
+    if wh.hasWatchers() {
+        if wh.nodeIdx >= 0 {
+            c.notifyOuterEpollWatchLeaf(pm, wh.nodeIdx, wh.core, wh.gen)
+        }
+        if (wh.flags & ring.WH_F_OVERFLOW) != 0 && c.watchExtraPhys != 0 {
+            let tbl = pm.sliceMut[WatchExtra](c.watchExtraPhys, WATCH_EXTRA_SLOTS)
+            for i in 0..WATCH_EXTRA_SLOTS {
+                let e = tbl[i]
+                if e.used != 0 && e.objKind == ring.WH_OBJ_EPOLL && e.objIdx == u16(eIdx) {
+                    c.notifyOuterEpollWatchLeaf(pm, e.epollNodeIdx, e.epollCore, e.epollGen)
+                }
+            }
+        }
+    }
+}
+
+pub fn (c: mut &CoreLocal) unlinkEpollReady(pm: arch.PhysMapper, eIdx: int, nodeIdx: i32) {
+    if nodeIdx < 0 || !c.epollValid(eIdx) || c.epollWatchDirPhys == 0 { return }
+    let epSl = pm.sliceMut[EpollInst](c.epollChunksPhys[eIdx >> 6], EPOLL_CHUNK_SLOTS)
+    let epSub = eIdx & EPOLL_CHUNK_MASK
+    let dir = pm.sliceMut[u64](c.epollWatchDirPhys, 512)
+    let wSl = pm.sliceMut[EpollWatchNode](dir[int(nodeIdx) >> 7], EPOLL_WATCH_CHUNK)
+    let wSub = int(nodeIdx) & EPOLL_WATCH_MASK
+    if wSl[wSub].inReady == 0 { return }
+    let prv = wSl[wSub].readyPrev
+    let nxt = wSl[wSub].readyNext
+    if prv >= 0 {
+        pm.sliceMut[EpollWatchNode](dir[int(prv) >> 7], EPOLL_WATCH_CHUNK)[int(prv) & EPOLL_WATCH_MASK].readyNext = nxt
+    } else {
+        epSl[epSub].readyHead = nxt
+    }
+    if nxt >= 0 {
+        pm.sliceMut[EpollWatchNode](dir[int(nxt) >> 7], EPOLL_WATCH_CHUNK)[int(nxt) & EPOLL_WATCH_MASK].readyPrev = prv
+    } else {
+        epSl[epSub].readyTail = prv
+    }
+    wSl[wSub].readyPrev = -1
+    wSl[wSub].readyNext = -1
+    wSl[wSub].inReady = 0
+}
+
+pub fn (c: &CoreLocal) hasLocalEpollForTgid(pm: arch.PhysMapper, tgid: u32): bool {
+    if c.epollNumChunks == 0 || tgid == 0 { return false }
+    let nCh = int(c.epollNumChunks)
+    for ch in 0..nCh {
+        let cPhys = c.epollChunksPhys[ch]
+        if cPhys == 0 { continue }
+        let sl = pm.sliceMut[EpollInst](cPhys, EPOLL_CHUNK_SLOTS)
+        for j in 0..EPOLL_CHUNK_SLOTS {
+            if sl[j].used && sl[j].ownerTgid == tgid { return true }
+        }
+    }
+    return false
+}
+
+pub fn (c: mut &CoreLocal) popEpollReady(pm: arch.PhysMapper, eIdx: int): i32 {
+    if !c.epollValid(eIdx) || c.epollWatchDirPhys == 0 { return -1 }
+    let head = c.epollPtr(pm, eIdx)[0].readyHead
+    if head < 0 { return -1 }
+    c.unlinkEpollReady(pm, eIdx, head)
+    return head
+}
+
+pub fn (c: mut &CoreLocal) linkEpollInstNode(pm: arch.PhysMapper, eIdx: int, nodeIdx: i32) {
+    if nodeIdx < 0 || !c.epollValid(eIdx) || c.epollWatchDirPhys == 0 { return }
+    let epSl = pm.sliceMut[EpollInst](c.epollChunksPhys[eIdx >> 6], EPOLL_CHUNK_SLOTS)
+    let epSub = eIdx & EPOLL_CHUNK_MASK
+    let dir = pm.sliceMut[u64](c.epollWatchDirPhys, 512)
+    let wSl = pm.sliceMut[EpollWatchNode](dir[int(nodeIdx) >> 7], EPOLL_WATCH_CHUNK)
+    let wSub = int(nodeIdx) & EPOLL_WATCH_MASK
+    let oldTail = epSl[epSub].instTail
+    wSl[wSub].epollIdx = u16(eIdx)
+    wSl[wSub].instPrev = oldTail
+    wSl[wSub].instNext = -1
+    if oldTail >= 0 {
+        pm.sliceMut[EpollWatchNode](dir[int(oldTail) >> 7], EPOLL_WATCH_CHUNK)[int(oldTail) & EPOLL_WATCH_MASK].instNext = nodeIdx
+    } else {
+        epSl[epSub].instHead = nodeIdx
+    }
+    epSl[epSub].instTail = nodeIdx
+    epSl[epSub].watchCount += 1
+}
+
+pub fn (c: mut &CoreLocal) unlinkAndFreeEpollNode(pm: arch.PhysMapper, nodeIdx: i32) {
+    if nodeIdx < 0 || c.epollWatchDirPhys == 0 { return }
+    let dir = pm.sliceMut[u64](c.epollWatchDirPhys, 512)
+    let wSl = pm.sliceMut[EpollWatchNode](dir[int(nodeIdx) >> 7], EPOLL_WATCH_CHUNK)
+    let wSub = int(nodeIdx) & EPOLL_WATCH_MASK
+    if !wSl[wSub].used { return }
+    let eIdx = int(wSl[wSub].epollIdx)
+    if c.epollValid(eIdx) {
+        c.unlinkEpollReady(pm, eIdx, nodeIdx)
+        let epSl = pm.sliceMut[EpollInst](c.epollChunksPhys[eIdx >> 6], EPOLL_CHUNK_SLOTS)
+        let epSub = eIdx & EPOLL_CHUNK_MASK
+        let prv = wSl[wSub].instPrev
+        let nxt = wSl[wSub].instNext
+        if prv >= 0 {
+            pm.sliceMut[EpollWatchNode](dir[int(prv) >> 7], EPOLL_WATCH_CHUNK)[int(prv) & EPOLL_WATCH_MASK].instNext = nxt
+        } else {
+            epSl[epSub].instHead = nxt
+        }
+        if nxt >= 0 {
+            pm.sliceMut[EpollWatchNode](dir[int(nxt) >> 7], EPOLL_WATCH_CHUNK)[int(nxt) & EPOLL_WATCH_MASK].instPrev = prv
+        } else {
+            epSl[epSub].instTail = prv
+        }
+        if epSl[epSub].watchCount > 0 { epSl[epSub].watchCount -= 1 }
+    }
+    c.freeEpollWatch(pm, nodeIdx)
+}
+
+pub fn (c: mut &CoreLocal) findEpollNodeForFd(pm: arch.PhysMapper, eIdx: int, fd: i32): i32 {
+    if !c.epollValid(eIdx) || c.epollWatchDirPhys == 0 { return -1 }
+    var cur = c.epollPtr(pm, eIdx)[0].instHead
+    let dir = pm.sliceMut[u64](c.epollWatchDirPhys, 512)
+    while cur >= 0 {
+        let w = pm.sliceMut[EpollWatchNode](dir[int(cur) >> 7], EPOLL_WATCH_CHUNK)[int(cur) & EPOLL_WATCH_MASK]
+        if w.used && w.fd == fd { return cur }
+        cur = w.instNext
+    }
+    return -1
+}
+
+pub fn (c: mut &CoreLocal) freeWatchExtra(pm: arch.PhysMapper) {
+    if c.watchExtraPhys != 0 {
+        c.pool.freeFrame(pm, c.watchExtraPhys); c.watchExtraPhys = u64(0); c.watchExtraCount = u16(0)
+    }
+}
+
+pub fn (c: mut &CoreLocal) waitHeadAttach(
+    pm: arch.PhysMapper,
+    wh: mut &ring.WaitHead,
+    inlineAux: mut &u32,
+    objKind: byte,
+    objIdx: u16,
+    objAux: u32,
+    epC: byte,
+    epN: i32,
+    wGen: u16
+): bool {
+    if epN < 0 { return false }
+    if wh.nodeIdx < 0 || (wh.nodeIdx == epN && wh.core == epC) {
+        wh.nodeIdx = epN; wh.core = epC; wh.gen = wGen
+        inlineAux = objAux
+        return true
+    }
+    if c.watchExtraPhys == 0 {
+        match c.pool.allocZeroed(pm) { Some(p) { c.watchExtraPhys = p } None { return false } }
+    }
+    let tbl = pm.sliceMut[WatchExtra](c.watchExtraPhys, WATCH_EXTRA_SLOTS)
+    var freeSlot: int = -1
+    for i in 0..WATCH_EXTRA_SLOTS {
+        if tbl[i].used != 0 {
+            if tbl[i].objKind == objKind && tbl[i].objIdx == objIdx && tbl[i].epollCore == epC && tbl[i].epollNodeIdx == epN {
+                tbl[i].epollGen = wGen; tbl[i].objAux = objAux; wh.flags |= ring.WH_F_OVERFLOW; return true
+            }
+        } else if freeSlot < 0 { freeSlot = i }
+    }
+    if freeSlot < 0 { return false }
+    tbl[freeSlot] = WatchExtra{
+        used: byte(1), objKind: objKind, epollCore: epC, pad0: byte(0),
+        objIdx: objIdx, epollGen: wGen, epollNodeIdx: epN, objAux: objAux
+    }
+    c.watchExtraCount += 1; wh.flags |= ring.WH_F_OVERFLOW
+    return true
+}
+
+pub fn (c: mut &CoreLocal) waitHeadDetach(
+    pm: arch.PhysMapper,
+    wh: mut &ring.WaitHead,
+    inlineAux: mut &u32,
+    objKind: byte,
+    objIdx: u16,
+    epC: byte,
+    epN: i32,
+    wGen: u16
+) {
+    if epN < 0 { return }
+    let inlineHit = wh.nodeIdx == epN && wh.core == epC && (wGen == 0 || wh.gen == wGen)
+    if inlineHit { wh.nodeIdx = i32(-1) }
+    if (wh.flags & ring.WH_F_OVERFLOW) == 0 || c.watchExtraPhys == 0 { return }
+    let tbl = pm.sliceMut[WatchExtra](c.watchExtraPhys, WATCH_EXTRA_SLOTS)
+    var promoted = false
+    var anyLeft = false
+    for i in 0..WATCH_EXTRA_SLOTS {
+        if tbl[i].used == 0 || tbl[i].objKind != objKind || tbl[i].objIdx != objIdx { continue }
+        if inlineHit && !promoted {
+            wh.nodeIdx = tbl[i].epollNodeIdx
+            wh.core = tbl[i].epollCore; wh.gen = tbl[i].epollGen
+            inlineAux = tbl[i].objAux
+            tbl[i].used = byte(0); if c.watchExtraCount > 0 { c.watchExtraCount -= 1 }; promoted = true
+        } else if !inlineHit && tbl[i].epollCore == epC && tbl[i].epollNodeIdx == epN && (wGen == 0 || tbl[i].epollGen == wGen) {
+            tbl[i].used = byte(0); if c.watchExtraCount > 0 { c.watchExtraCount -= 1 }
+        } else { anyLeft = true }
+    }
+    if !anyLeft { wh.flags &= ~ring.WH_F_OVERFLOW }
+    if c.watchExtraCount == 0 { c.freeWatchExtra(pm) }
+}
+
+pub fn (c: mut &CoreLocal) waitHeadUpdateGen(
+    pm: arch.PhysMapper, wh: mut &ring.WaitHead, objKind: byte, objIdx: u16, epC: byte, epN: i32, wGen: u16
+) {
+    if epN < 0 { return }
+    if wh.nodeIdx == epN && wh.core == epC { wh.gen = wGen; return }
+    if (wh.flags & ring.WH_F_OVERFLOW) == 0 || c.watchExtraPhys == 0 { return }
+    let tbl = pm.sliceMut[WatchExtra](c.watchExtraPhys, WATCH_EXTRA_SLOTS)
+    for i in 0..WATCH_EXTRA_SLOTS {
+        if tbl[i].used != 0 && tbl[i].objKind == objKind && tbl[i].objIdx == objIdx &&
+           tbl[i].epollCore == epC && tbl[i].epollNodeIdx == epN {
+            tbl[i].epollGen = wGen; return
+        }
+    }
+}
+
+pub fn (c: mut &CoreLocal) waitHeadPurge(pm: arch.PhysMapper, wh: mut &ring.WaitHead, objKind: byte, objIdx: u16, unlinkNodes: bool) {
+    if unlinkNodes && wh.nodeIdx >= 0 {
+        let n = wh.nodeIdx; let ec = wh.core; let g = wh.gen
+        wh.nodeIdx = i32(-1)
+        c.unlinkClosedWatch(pm, n, ec, g)
+    }
+    if (wh.flags & ring.WH_F_OVERFLOW) != 0 && c.watchExtraPhys != 0 {
+        wh.flags &= ~ring.WH_F_OVERFLOW
+        let tbl = pm.sliceMut[WatchExtra](c.watchExtraPhys, WATCH_EXTRA_SLOTS)
+        for i in 0..WATCH_EXTRA_SLOTS {
+            if tbl[i].used != 0 && tbl[i].objKind == objKind && tbl[i].objIdx == objIdx {
+                let e = tbl[i]; tbl[i].used = byte(0)
+                if c.watchExtraCount > 0 { c.watchExtraCount -= 1 }
+                if unlinkNodes { c.unlinkClosedWatch(pm, e.epollNodeIdx, e.epollCore, e.epollGen) }
+            }
+        }
+        if c.watchExtraCount == 0 { c.freeWatchExtra(pm) }
+    } else {
+        wh.flags &= ~ring.WH_F_OVERFLOW
+    }
+}
+
+pub fn (c: mut &CoreLocal) waitHeadClearOverflow(pm: arch.PhysMapper, wh: mut &ring.WaitHead, objKind: byte, objIdx: u16) {
+    c.waitHeadPurge(pm, wh, objKind, objIdx, false)
+}
+
+pub fn (c: mut &CoreLocal) unlinkClosedWatch(pm: arch.PhysMapper, epN: i32, epC: byte, wGen: u16) {
+    if epN < 0 { return }
+    if epC == c.coreId { c.unlinkAndFreeEpollNode(pm, epN); return }
+    var ep: [48]byte = [0; 48]; ep[0] = byte(2); ring.putU32LE(mut &ep, 4, u32(epN)); ring.putU16LE(mut &ep, 8, wGen)
+    let _ = c.pushPeerMsg(epC, ring.msgWithPayloadMuxUrgent(ring.OP_EPOLL_NOTIFY, c.coreId, byte(10), ep))
+}
+
+pub fn (c: mut &CoreLocal) waitHeadUnlinkAll(pm: arch.PhysMapper, wh: mut &ring.WaitHead, objKind: byte, objIdx: u16) {
+    c.waitHeadPurge(pm, wh, objKind, objIdx, true)
+}
+
+pub fn (c: mut &CoreLocal) notifyOneEpollWatch(pm: arch.PhysMapper, epN: i32, epC: byte, wGen: u16, rev: u32) {
+    if epN < 0 { return }
+    if epC == c.coreId {
+        if c.epollWatchDirPhys == 0 { return }
+        let wn = c.epollWatchPtr(pm, epN)[0]
+        if wn.used && (wn.lastEv & EPOLL_LASTEV_DISARMED) == 0 && (rev & (u32(wn.events) | u32(0x18))) != 0 {
+            c.pushEpollReady(pm, int(wn.epollIdx), epN)
+        }
+    } else {
+        var p: [48]byte = [0; 48]
+        p[0] = byte(0)
+        ring.putU32LE(mut &p, 4, u32(epN))
+        ring.putU32LE(mut &p, 8, rev)
+        ring.putU16LE(mut &p, 12, wGen)
+        let _ = c.pushPeerMsg(epC, ring.msgWithPayloadMuxUrgent(ring.OP_EPOLL_NOTIFY, c.coreId, byte(14), p))
+    }
+}
+
+pub fn (c: mut &CoreLocal) waitHeadNotify(pm: arch.PhysMapper, wh: ring.WaitHead, objKind: byte, objIdx: u16, rev: u32) {
+    c.waitHeadNotifyAux(pm, wh, u32(0), objKind, objIdx, u32(0), rev)
+}
+
+pub fn (c: mut &CoreLocal) waitHeadNotifyAux(
+    pm: arch.PhysMapper, wh: ring.WaitHead, inlineAux: u32, objKind: byte, objIdx: u16, filterAux: u32, rev: u32
+) {
+    if wh.nodeIdx >= 0 && (filterAux == 0 || inlineAux == filterAux) {
+        c.notifyOneEpollWatch(pm, wh.nodeIdx, wh.core, wh.gen, rev)
+    }
+    if (wh.flags & ring.WH_F_OVERFLOW) != 0 && c.watchExtraPhys != 0 {
+        let tbl = pm.sliceMut[WatchExtra](c.watchExtraPhys, WATCH_EXTRA_SLOTS)
+        for i in 0..WATCH_EXTRA_SLOTS {
+            let e = tbl[i]
+            if e.used != 0 && e.objKind == objKind && e.objIdx == objIdx && (filterAux == 0 || e.objAux == filterAux) {
+                c.notifyOneEpollWatch(pm, e.epollNodeIdx, e.epollCore, e.epollGen, rev)
+            }
+        }
+    }
+}
+
+pub fn (c: mut &CoreLocal) clearOneWatchEdge(pm: arch.PhysMapper, epN: i32, epC: byte, wGen: u16, edgeBit: byte) {
+    if epN < 0 { return }
+    if epC == c.coreId {
+        if c.epollWatchDirPhys == 0 { return }
+        if !c.epollWatchPtr(pm, epN)[0].used { return }
+        c.epollWatchPtr(pm, epN)[0].lastEv &= ~edgeBit
+        let eIdx = int(c.epollWatchPtr(pm, epN)[0].epollIdx)
+        if !c.epollValid(eIdx) || c.epollPtr(pm, eIdx)[0].hasMultiWatch == 0 { return }
+        let targetFd = c.epollWatchPtr(pm, epN)[0].fd
+        for ch in 0..16 {
+            if c.epollChunksPhys[ch] == 0 { continue }
+            for j in 0..EPOLL_CHUNK_SLOTS {
+                let ei = (ch << 6) + j
+                if c.epollPtr(pm, ei)[0].used && c.epollPtr(pm, ei)[0].watchCount > 0 {
+                    let n = c.findEpollNodeForFd(pm, ei, targetFd)
+                    if n >= 0 { c.epollWatchPtr(pm, n)[0].lastEv &= ~edgeBit }
+                }
+            }
+        }
+        return
+    }
+    var sp: [48]byte = [0; 48]
+    sp[0] = byte(4); sp[1] = c.coreId; sp[2] = edgeBit
+    ring.putU32LE(mut &sp, 4, u32(epN))
+    ring.putU16LE(mut &sp, 12, wGen)
+    let _u = c.pushPeerMsg(epC, ring.msgWithPayload(ring.OP_EPOLL_NOTIFY, c.coreId, byte(14), sp))
+}
+
+pub fn (c: mut &CoreLocal) waitHeadClearEdge(pm: arch.PhysMapper, wh: ring.WaitHead, objKind: byte, objIdx: u16, edgeBit: byte) {
+    if wh.nodeIdx >= 0 {
+        c.clearOneWatchEdge(pm, wh.nodeIdx, wh.core, wh.gen, edgeBit)
+    }
+    if (wh.flags & ring.WH_F_OVERFLOW) != 0 && c.watchExtraPhys != 0 {
+        let tbl = pm.sliceMut[WatchExtra](c.watchExtraPhys, WATCH_EXTRA_SLOTS)
+        for i in 0..WATCH_EXTRA_SLOTS {
+            let e = tbl[i]
+            if e.used != 0 && e.objKind == objKind && e.objIdx == objIdx {
+                c.clearOneWatchEdge(pm, e.epollNodeIdx, e.epollCore, e.epollGen, edgeBit)
+            }
+        }
+    }
+}
+
+pub fn (c: mut &CoreLocal) maybeFreeEpollChunks(pm: arch.PhysMapper) {
+    for ch in 0..16 {
+        if c.epollChunksPhys[ch] == 0 { continue }
+        let sl = pm.sliceMut[EpollInst](c.epollChunksPhys[ch], EPOLL_CHUNK_SLOTS)
+        var anyUsed = false
+        for j in 0..EPOLL_CHUNK_SLOTS {
+            if sl[j].used { anyUsed = true; break }
+        }
+        if !anyUsed {
+            c.pool.freeFrame(pm, c.epollChunksPhys[ch])
+            c.epollChunksPhys[ch] = 0
+            if c.epollNumChunks > 0 { c.epollNumChunks -= 1 }
+        }
+    }
+    if c.epollNumChunks == 0 { c.epollCap = 0 }
+}
+
+pub fn (c: mut &CoreLocal) cloneExtraFds(pm: arch.PhysMapper, dstIdx: int, srcIdx: int): bool {
+    if c.tcbPtrRo(srcIdx)[0].fdTableL0Phys != 0 {
+        if !c.ensureTgidFdTable(pm, dstIdx) { return false }
+        let sL0 = c.tcbPtrRo(srcIdx)[0].fdTableL0Phys
+        let lCore = c.tcbPtrRo(srcIdx)[0].leaderCore
+        let sMetaL0: u64 = if lCore == c.coreId {
+            c.tcbPtrRo(int(c.tcbPtrRo(srcIdx)[0].fdLeaderIdx))[0].fdMetaL0Phys
+        } else { u64(0) }
+        let srcL0 = pm.sliceMut[u64](sL0, TGID_FD_L0_SLOTS)
+        for d in 0..TGID_FD_L0_SLOTS {
+            if srcL0[d] != 0 {
+                let l1 = pm.sliceMut[u64](srcL0[d], TGID_FD_L1_SLOTS)
+                for j in 0..TGID_FD_L1_SLOTS {
+                    if l1[j] != 0 {
+                        let fd = d * TGID_FD_L1_SLOTS + j
+                        var fl: byte = 0
+                        var off: u32 = 0
+                        if sMetaL0 != 0 {
+                            let me = getTgidFdMeta(pm, sMetaL0, fd)
+                            fl = me.flags; off = me.offset
+                        } else {
+                            fl = byte((l1[j] >> 48) & 0xff)
+                        }
+                        let _ = c.setTgidFd(pm, dstIdx, fd, l1[j], fl, off)
+                    }
+                }
+            }
+        }
+        return true
+    }
+    for f in 0..INLINE_FDS {
+        c.tcbPtr(dstIdx)[0].fds[f] = c.tcbPtrRo(srcIdx)[0].fds[f]
+    }
+    return true
+}
+
+pub fn (c: &CoreLocal) pathScratchPhysOf(slot: int): u64 {
+    return c.pathScratchPhys + u64(slot) * pmm.PAGE_SIZE
+}
+
+pub fn (c: mut &CoreLocal) pathScratch(slot: int): mut &[byte] {
+    return arch.virtSliceMut[byte](c.hhdmBase + c.pathScratchPhysOf(slot), 4096)
+}
+
+pub fn (c: mut &CoreLocal) getMountTablePhys(): u64 {
+    if c.mountTablePhys != 0 { return c.mountTablePhys }
+    if c.coreId != 0 && c.dynArenaBase != 0 {
+        let bsp = arch.virtSliceMut[CoreLocal](c.dynArenaBase, 1)
+        let p = arch.loadAcquireU64(&bsp[0].mountTablePhys)
+        if p != 0 { c.mountTablePhys = p }
+        return p
+    }
+    return 0
+}
+
+pub fn (c: &CoreLocal) lexfsSlotVa(slot: int): u64 {
+    if slot <= 0 || slot >= lexfs.MAX_CORE_LEXFS_SLOTS || c.extraLexFsSlots[slot - 1] == 0 {
+        return arch.addrOf[lexfs.CoreLexFs](&c.lexfs)
+    }
+    return c.hhdmBase + c.extraLexFsSlots[slot - 1]
+}
+
+pub fn (c: mut &CoreLocal) lexfsPtr(slot: int): mut &lexfs.CoreLexFs {
+    if slot <= 0 || slot >= lexfs.MAX_CORE_LEXFS_SLOTS || c.extraLexFsSlots[slot - 1] == 0 {
+        return mut &c.lexfs
+    }
+    return mut &arch.virtSliceMut[lexfs.CoreLexFs](c.hhdmBase + c.extraLexFsSlots[slot - 1], 1)[0]
+}
+
+pub fn (c: &CoreLocal) lexfsPtrRo(slot: int): &lexfs.CoreLexFs {
+    if slot <= 0 || slot >= lexfs.MAX_CORE_LEXFS_SLOTS || c.extraLexFsSlots[slot - 1] == 0 {
+        return &c.lexfs
+    }
+    return &arch.virtSliceMut[lexfs.CoreLexFs](c.hhdmBase + c.extraLexFsSlots[slot - 1], 1)[0]
+}
+
+pub fn (c: mut &CoreLocal) ensureLexFsSlot(pm: arch.PhysMapper, slot: int): bool {
+    if slot == 0 { return true }
+    if slot < 0 || slot >= lexfs.MAX_CORE_LEXFS_SLOTS { return false }
+    if c.extraLexFsSlots[slot - 1] != 0 { return true }
+    match c.pool.allocZeroed(pm) {
+        Some(p) {
+            c.extraLexFsSlots[slot - 1] = p
+            return true
+        }
+        None { return false }
+    }
+}
+
+pub fn (c: mut &CoreLocal) freeExtraLexFsSlot(pm: arch.PhysMapper, slot: int) {
+    if slot <= 0 || slot >= lexfs.MAX_CORE_LEXFS_SLOTS { return }
+    let p = c.extraLexFsSlots[slot - 1]
+    if p != 0 {
+        c.pool.freeFrame(pm, p)
+        c.extraLexFsSlots[slot - 1] = 0
+    }
+}
+
+pub fn (c: &CoreLocal) getTcbCwd(pm: arch.PhysMapper, idx: int, out: mut &[byte]): int {
+    let clen = int(c.tcbPtrRo(idx)[0].cwdLen)
+    let page = c.tcbPtrRo(idx)[0].cwdPagePhys
+    let n = if clen > len(out) { len(out) } else { clen }
+    if n <= 0 {
+        if len(out) > 0 { out[0] = byte('/') }
+        return 1
+    }
+    if page != 0 {
+        let src = pm.sliceMut[byte](page, 4096)
+        for i in 0..n { out[i] = src[i] }
+        return n
+    }
+    let take = if n > 46 { 46 } else { n }
+    for i in 0..take { out[i] = c.tcbPtrRo(idx)[0].cwd[i] }
+    return take
+}
+
+pub fn (c: mut &CoreLocal) freeTcbCwd(pm: arch.PhysMapper, idx: int) {
+    let p = c.tcbPtrRo(idx)[0].cwdPagePhys
+    if p != 0 {
+        c.pool.freeFrame(pm, p)
+        c.tcbPtr(idx)[0].cwdPagePhys = u64(0)
+    }
+}
+
+pub fn (c: mut &CoreLocal) setTcbCwd(pm: arch.PhysMapper, idx: int, src: &[byte]): bool {
+    let n = len(src)
+    if n <= 0 || n >= 4096 { return false }
+    if n <= 46 {
+        c.freeTcbCwd(pm, idx)
+        c.tcbPtr(idx)[0].cwd = [byte(0); 46]
+        for i in 0..n { c.tcbPtr(idx)[0].cwd[i] = src[i] }
+        c.tcbPtr(idx)[0].cwdLen = u16(n)
+        return true
+    }
+    var p = c.tcbPtrRo(idx)[0].cwdPagePhys
+    if p == 0 {
+        match c.pool.allocZeroed(pm) {
+            Some(np) {
+                p = np
+                c.tcbPtr(idx)[0].cwdPagePhys = np
+            }
+            None { return false }
+        }
+    }
+    let dst = pm.sliceMut[byte](p, 4096)
+    for i in 0..n { dst[i] = src[i] }
+    dst[n] = byte(0)
+    c.tcbPtr(idx)[0].cwdLen = u16(n)
+    return true
+}
+
+pub fn (c: mut &CoreLocal) cloneTcbCwd(pm: arch.PhysMapper, dstIdx: int, srcIdx: int) {
+    c.tcbPtr(dstIdx)[0].cwdLen = c.tcbPtrRo(srcIdx)[0].cwdLen
+    c.tcbPtr(dstIdx)[0].cwd    = c.tcbPtrRo(srcIdx)[0].cwd
+    c.tcbPtr(dstIdx)[0].cwdPagePhys = u64(0)
+    let srcPage = c.tcbPtrRo(srcIdx)[0].cwdPagePhys
+    if srcPage != 0 {
+        match c.pool.allocZeroed(pm) {
+            Some(np) {
+                let s = pm.sliceMut[byte](srcPage, 4096)
+                let d = pm.sliceMut[byte](np, 4096)
+                for i in 0..4096 { d[i] = s[i] }
+                c.tcbPtr(dstIdx)[0].cwdPagePhys = np
+            }
+            None {
+                c.tcbPtr(dstIdx)[0].cwdLen = u16(1)
+                c.tcbPtr(dstIdx)[0].cwd = [byte(0); 46]
+                c.tcbPtr(dstIdx)[0].cwd[0] = byte('/')
+            }
+        }
+    }
+}
+
+pub fn (c: &CoreLocal) getFdOfdId(pm: arch.PhysMapper, ownerSlot: int, fd: int): u32 {
+    if c.taskOfdDirPhys == 0 || ownerSlot < 0 || ownerSlot >= MAX_TCBS_LIMIT || fd < 0 || fd >= MAX_FDS {
+        return 0
+    }
+    let dir = pm.sliceMut[u64](c.taskOfdDirPhys, 512)
+    let taskPage = dir[ownerSlot >> 3]
+    if taskPage == 0 { return 0 }
+    let l0 = pm.sliceMut[u64](taskPage, 512)
+    let l1Phys = l0[(ownerSlot & 7) * 64 + (fd >> 10)]
+    if l1Phys == 0 { return 0 }
+    return pm.sliceMut[u32](l1Phys, 1024)[fd & 1023]
+}
+
+pub fn (c: mut &CoreLocal) setFdOfdId(pm: arch.PhysMapper, ownerSlot: int, fd: int, ofdId: u32): bool {
+    if ownerSlot < 0 || ownerSlot >= MAX_TCBS_LIMIT || fd < 0 || fd >= MAX_FDS { return false }
+    if ofdId == 0 && c.taskOfdDirPhys == 0 { return true }
+    if c.taskOfdDirPhys == 0 {
+        match c.pool.allocZeroed(pm) {
+            Some(p) { c.taskOfdDirPhys = p }
+            None    { return false }
+        }
+    }
+    let dir = pm.sliceMut[u64](c.taskOfdDirPhys, 512)
+    let dIdx = ownerSlot >> 3
+    if dir[dIdx] == 0 {
+        if ofdId == 0 { return true }
+        match c.pool.allocZeroed(pm) {
+            Some(p) { dir[dIdx] = p }
+            None    { return false }
+        }
+    }
+    let l0 = pm.sliceMut[u64](dir[dIdx], 512)
+    let l0Slot = (ownerSlot & 7) * 64 + (fd >> 10)
+    if l0[l0Slot] == 0 {
+        if ofdId == 0 { return true }
+        match c.pool.allocZeroed(pm) {
+            Some(p) { l0[l0Slot] = p }
+            None    { return false }
+        }
+    }
+    pm.sliceMut[u32](l0[l0Slot], 1024)[fd & 1023] = ofdId
+    return true
+}
+
+pub fn (c: &CoreLocal) getOfdRo(pm: arch.PhysMapper, ofdId: u32): OpenFileDesc {
+    if ofdId == 0 || c.ofdDirPhys == 0 {
+        return OpenFileDesc{used: false, flags: 0, flockType: 0, lexfsFlockLid: 0, refCount: 0, flockNodeIdx: -1, nextFree: 0, offset: 0, lexfsFlockIno: 0, pad0: 0}
+    }
+    let zeroIdx = int(ofdId - 1)
+    let ch = zeroIdx >> 7
+    if ch < 0 || ch >= 512 {
+        return OpenFileDesc{used: false, flags: 0, flockType: 0, lexfsFlockLid: 0, refCount: 0, flockNodeIdx: -1, nextFree: 0, offset: 0, lexfsFlockIno: 0, pad0: 0}
+    }
+    let chPhys = pm.sliceMut[u64](c.ofdDirPhys, 512)[ch]
+    if chPhys == 0 {
+        return OpenFileDesc{used: false, flags: 0, flockType: 0, lexfsFlockLid: 0, refCount: 0, flockNodeIdx: -1, nextFree: 0, offset: 0, lexfsFlockIno: 0, pad0: 0}
+    }
+    return pm.sliceMut[OpenFileDesc](chPhys, OFD_CHUNK_SLOTS)[zeroIdx & OFD_CHUNK_MASK]
+}
+
+pub fn (c: mut &CoreLocal) ofdPtr(pm: arch.PhysMapper, ofdId: u32): mut &[OpenFileDesc] {
+    let zeroIdx = int(ofdId - 1)
+    let chPhys = pm.sliceMut[u64](c.ofdDirPhys, 512)[zeroIdx >> 7]
+    let sl = pm.sliceMut[OpenFileDesc](chPhys, OFD_CHUNK_SLOTS)
+    return arch.virtSliceMut[OpenFileDesc](arch.addrOf[OpenFileDesc](&sl[zeroIdx & OFD_CHUNK_MASK]), 1)
+}
+
+pub fn (c: mut &CoreLocal) allocOfd(pm: arch.PhysMapper, flags: byte, off64: u64): u32 {
+    if c.ofdDirPhys == 0 {
+        match c.pool.allocZeroed(pm) {
+            Some(p) { c.ofdDirPhys = p }
+            None    { return 0 }
+        }
+        c.ofdNextBump = 1
+    }
+    if c.ofdNextBump == 0 { c.ofdNextBump = 1 }
+    var id: u32 = 0
+    if c.ofdFreeHead > 0 {
+        id = u32(c.ofdFreeHead)
+        let nxt = c.getOfdRo(pm, id).nextFree
+        c.ofdFreeHead = nxt
+    } else {
+        if c.ofdNextBump >= 65536 { return 0 }
+        id = c.ofdNextBump
+        let ch = int(id - 1) >> 7
+        let dir = pm.sliceMut[u64](c.ofdDirPhys, 512)
+        if dir[ch] == 0 {
+            match c.pool.allocZeroed(pm) {
+                Some(p) { dir[ch] = p }
+                None    { return 0 }
+            }
+        }
+        c.ofdNextBump += 1
+    }
+    let p = c.ofdPtr(pm, id)
+    p[0] = OpenFileDesc{
+        used: true, flags: flags & OFD_STATUS_MASK, flockType: 0, lexfsFlockLid: 0,
+        refCount: 1, flockNodeIdx: -1, nextFree: 0, offset: off64, lexfsFlockIno: 0, pad0: 0
+    }
+    return id
+}
+
+pub fn (c: mut &CoreLocal) freeOfdSlot(pm: arch.PhysMapper, ofdId: u32) {
+    if ofdId == 0 || c.ofdDirPhys == 0 { return }
+    let zeroIdx = int(ofdId - 1)
+    let ch = zeroIdx >> 7
+    if ch < 0 || ch >= 512 { return }
+    let chPhys = pm.sliceMut[u64](c.ofdDirPhys, 512)[ch]
+    if chPhys == 0 { return }
+    let sl = pm.sliceMut[OpenFileDesc](chPhys, OFD_CHUNK_SLOTS)
+    let sub = zeroIdx & OFD_CHUNK_MASK
+    if !sl[sub].used { return }
+    sl[sub].used = false
+    sl[sub].refCount = 0
+    sl[sub].flockType = 0
+    sl[sub].lexfsFlockLid = 0
+    sl[sub].flockNodeIdx = -1
+    sl[sub].nextFree = c.ofdFreeHead
+    c.ofdFreeHead = i32(ofdId)
+}
+
+pub fn (c: mut &CoreLocal) clearTaskOfdTable(pm: arch.PhysMapper, ownerSlot: int) {
+    if c.taskOfdDirPhys == 0 || ownerSlot < 0 || ownerSlot >= MAX_TCBS_LIMIT { return }
+    let dir = pm.sliceMut[u64](c.taskOfdDirPhys, 512)
+    let dIdx = ownerSlot >> 3
+    if dir[dIdx] == 0 { return }
+    let l0 = pm.sliceMut[u64](dir[dIdx], 512)
+    let base = (ownerSlot & 7) * 64
+    for s in 0..64 {
+        if l0[base + s] != 0 {
+            c.pool.freeFrame(pm, l0[base + s])
+            l0[base + s] = 0
+        }
+    }
+    var anyTaskUsed = false
+    for k in 0..512 {
+        if l0[k] != 0 { anyTaskUsed = true; break }
+    }
+    if !anyTaskUsed {
+        c.pool.freeFrame(pm, dir[dIdx])
+        dir[dIdx] = 0
+    }
+}
+
+pub fn (c: mut &CoreLocal) reclaimOfdSlabs(pm: arch.PhysMapper) {
+    if c.taskOfdDirPhys != 0 {
+        let dir = pm.sliceMut[u64](c.taskOfdDirPhys, 512)
+        for dIdx in 0..512 {
+            if dir[dIdx] != 0 {
+                let l0 = pm.sliceMut[u64](dir[dIdx], 512)
+                for k in 0..512 {
+                    if l0[k] != 0 {
+                        c.pool.freeFrame(pm, l0[k])
+                        l0[k] = 0
+                    }
+                }
+                c.pool.freeFrame(pm, dir[dIdx])
+                dir[dIdx] = 0
+            }
+        }
+        c.pool.freeFrame(pm, c.taskOfdDirPhys)
+        c.taskOfdDirPhys = u64(0)
+    }
+    if c.ofdDirPhys != 0 {
+        let dir = pm.sliceMut[u64](c.ofdDirPhys, 512)
+        for ch in 0..512 {
+            if dir[ch] != 0 {
+                c.pool.freeFrame(pm, dir[ch])
+                dir[ch] = 0
+            }
+        }
+        c.pool.freeFrame(pm, c.ofdDirPhys)
+        c.ofdDirPhys = u64(0)
+    }
+    c.ofdFreeHead = 0
+    c.ofdNextBump = 0
+}
+
+fn (c: &CoreLocal) applyOfdOverlay(pm: arch.PhysMapper, ownerSlot: int, fd: int, feIn: FdEntry): FdEntry {
+    if c.taskOfdDirPhys == 0 || feIn.kind == FD_NONE { return feIn }
+    let ofdId = c.getFdOfdId(pm, ownerSlot, fd)
+    if ofdId == 0 { return feIn }
+    let ofd = c.getOfdRo(pm, ofdId)
+    if !ofd.used { return feIn }
+    var fe = feIn
+    fe.flags = (fe.flags & ~OFD_STATUS_MASK) | (ofd.flags & OFD_STATUS_MASK)
+    if fe.kind != FD_SIGNALFD && fe.kind != FD_INOTIFY && fe.kind != FD_PIDFD && fe.kind != FD_EPOLL {
+        fe.offset = u32(ofd.offset & 0xffff_ffff)
+    }
+    return fe
+}

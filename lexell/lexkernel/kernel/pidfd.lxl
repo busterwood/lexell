@@ -1,0 +1,367 @@
+// kernel/pidfd.lxl -- Per-core pidfd_open / pidfd_send_signal / poll / epoll / waitid(P_PIDFD) support
+import "arch"
+import "./pmm"
+import "./tcb"
+import "./cold"
+import "./uaccess"
+import "./ring"
+import "./signals"
+
+const PIDFD_NONBLOCK: u64 = 0x800
+
+pub type PidfdSlot = value record {
+    pub used: bool
+    pub exited: bool
+    pub reaped: bool
+    pub targetCore: byte
+    pub refCount: u16
+    pub targetSlot: u16
+    pub targetGen: u16
+    pub targetPid: u16
+    pub targetUid: u32
+    pub waitHead: ring.WaitHead
+    pub padPidfdSlot: u64
+}
+
+fn emptySlot(): PidfdSlot {
+    return PidfdSlot{
+        used: false, exited: false, reaped: false, targetCore: 0,
+        refCount: 0, targetSlot: 0, targetGen: 0, targetPid: 0,
+        targetUid: 0, waitHead: ring.emptyWaitHead(), padPidfdSlot: 0
+    }
+}
+
+fn ensureTable(core: mut &tcb.CoreLocal, pm: arch.PhysMapper): bool {
+    if core.coldVa == 0 { return false }
+    if cold.ofRo(core)[0].pidfdTablePhys != 0 { return true }
+    match core.pool.allocZeroed(pm) {
+        Some(p) { cold.of(core)[0].pidfdTablePhys = p; return true }
+        None    { return false }
+    }
+}
+
+pub fn maybeFreeTable(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
+    if core.coldVa == 0 { return }
+    let pfPhys = cold.ofRo(core)[0].pidfdTablePhys
+    if pfPhys == 0 { return }
+    let slots = pm.sliceMut[PidfdSlot](pfPhys, tcb.MAX_PIDFDS)
+    for i in 0..tcb.MAX_PIDFDS {
+        if slots[i].used { return }
+    }
+    core.pool.freeFrame(pm, pfPhys)
+    cold.of(core)[0].pidfdTablePhys = u64(0)
+}
+
+fn isRemoteProcStub(t: &tcb.Tcb): bool {
+    match t.cont {
+        tcb.SyscallCont.WaitRemoteProc(_, _, _) { return true }
+        else { return false }
+    }
+}
+
+fn findProcessAcrossCores(
+    core: &tcb.CoreLocal, wantPid: u16,
+    outCore: mut &byte, outSlot: mut &u16, outGen: mut &u16,
+    outUid: mut &u32, outZombie: mut &bool, outIsThread: mut &bool
+): bool {
+    outIsThread = false
+    for i in 0..core.tcbLoopEnd() {
+        let tp = core.tcbPtrRo(i)
+        var isZ = false
+        match tp[0].state {
+            tcb.TaskState.Free { continue }
+            tcb.TaskState.Zombie { isZ = true }
+            else {}
+        }
+        if isRemoteProcStub(&tp[0]) || tp[0].id != wantPid { continue }
+        if tp[0].isThread {
+            outIsThread = true
+            return false
+        }
+        outCore = core.coreId
+        outSlot = u16(i)
+        outGen  = tp[0].generation
+        outUid  = tp[0].uid
+        outZombie = isZ
+        return true
+    }
+    if core.cpuCount > 1 && core.dynArenaBase != 0 {
+        let nCpus = if int(core.cpuCount) > tcb.MAX_CORES { tcb.MAX_CORES } else { int(core.cpuCount) }
+        for c in 0..nCpus {
+            if byte(c) == core.coreId { continue }
+            let rc = core.remoteCoreRo(c)
+            let loopEnd = rc[0].tcbLoopEnd()
+            for i in 0..loopEnd {
+                let tp = rc[0].tcbPtrRo(i)
+                var isZ = false
+                match tp[0].state {
+                    tcb.TaskState.Free { continue }
+                    tcb.TaskState.Zombie { isZ = true }
+                    else {}
+                }
+                if isRemoteProcStub(&tp[0]) || tp[0].id != wantPid { continue }
+                if tp[0].isThread {
+                    outIsThread = true
+                    return false
+                }
+                outCore = byte(c)
+                outSlot = u16(i)
+                outGen  = tp[0].generation
+                outUid  = tp[0].uid
+                outZombie = isZ
+                return true
+            }
+        }
+    }
+    return false
+}
+
+fn checkSvcIsolation(core: &tcb.CoreLocal, pm: arch.PhysMapper, callerIdx: int, tCore: byte, tSlot: u16): bool {
+    if callerIdx < 0 || core.serviceCtxPhys == 0 { return true }
+    let cCtx = core.getServiceCtx(pm, callerIdx)
+    if cCtx.serviceId == 0 || (cCtx.isolationFlags & (tcb.SVC_ISO_PROC | tcb.SVC_ISO_SIGNAL)) == 0 {
+        return true
+    }
+    if tCore == core.coreId {
+        return core.getServiceCtx(pm, int(tSlot)).serviceId == cCtx.serviceId
+    }
+    if core.dynArenaBase != 0 && int(tCore) < tcb.MAX_CORES {
+        let rc = core.remoteCoreRo(int(tCore))
+        if rc[0].serviceCtxPhys != 0 {
+            return rc[0].getServiceCtx(pm, int(tSlot)).serviceId == cCtx.serviceId
+        }
+    }
+    return false
+}
+
+pub fn sysCreate(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, pidU64: u64, flagsU64: u64): int {
+    let pid32 = pidU64 & 0xffff_ffff
+    if pid32 == 0 || (pid32 >> 31) != 0 { return -22 } // -EINVAL
+    if (flagsU64 & ~PIDFD_NONBLOCK) != 0 { return -22 } // -EINVAL
+    if pid32 > 0xffff { return -3 } // -ESRCH
+
+    var tCore: byte = 0
+    var tSlot: u16 = 0
+    var tGen: u16 = 0
+    var tUid: u32 = 0
+    var isZ = false
+    var isThr = false
+    if !findProcessAcrossCores(core, u16(pid32), mut &tCore, mut &tSlot, mut &tGen, mut &tUid, mut &isZ, mut &isThr) {
+        return if isThr { -22 } else { -3 }
+    }
+    if !checkSvcIsolation(core, pm, idx, tCore, tSlot) {
+        return -3
+    }
+    if !ensureTable(core, pm) { return -12 } // -ENOMEM
+    let pfPhys = cold.ofRo(core)[0].pidfdTablePhys
+    let slots = pm.sliceMut[PidfdSlot](pfPhys, tcb.MAX_PIDFDS)
+    var slot = -1
+    for i in 0..tcb.MAX_PIDFDS {
+        if !slots[i].used { slot = i; break }
+    }
+    if slot < 0 { return -24 } // -EMFILE
+    slots[slot] = PidfdSlot{
+        used: true, exited: isZ, reaped: false, targetCore: tCore,
+        refCount: 1, targetSlot: tSlot, targetGen: tGen, targetPid: u16(pid32),
+        targetUid: tUid, waitHead: ring.emptyWaitHead(), padPidfdSlot: 0
+    }
+    return slot
+}
+
+fn inspectTargetStatus(
+    core: &tcb.CoreLocal, pm: arch.PhysMapper, s: mut &PidfdSlot
+) {
+    if s.reaped { return }
+    let tc = int(s.targetCore)
+    let ts = int(s.targetSlot)
+    if tc == int(core.coreId) {
+        if ts < 0 || ts >= int(core.tcbCap) { s.exited = true; s.reaped = true; return }
+        let tp = core.tcbPtrRo(ts)
+        if tp[0].generation != s.targetGen || tp[0].id != s.targetPid {
+            s.exited = true; s.reaped = true; return
+        }
+        if isRemoteProcStub(&tp[0]) {
+            var nc: byte = 0; var ns: u16 = 0; var ng: u16 = 0; var nu: u32 = 0; var nz = false; var nt = false
+            if findProcessAcrossCores(core, s.targetPid, mut &nc, mut &ns, mut &ng, mut &nu, mut &nz, mut &nt) {
+                s.targetCore = nc; s.targetSlot = ns; s.targetGen = ng; s.targetUid = nu; s.exited = nz
+            }
+            return
+        }
+        match tp[0].state {
+            tcb.TaskState.Free   { s.exited = true; s.reaped = true }
+            tcb.TaskState.Zombie { s.exited = true }
+            else {}
+        }
+        return
+    }
+    if core.dynArenaBase == 0 || tc >= tcb.MAX_CORES { s.exited = true; s.reaped = true; return }
+    let rc = core.remoteCoreRo(tc)
+    if ts < 0 || ts >= int(rc[0].tcbCap) { s.exited = true; s.reaped = true; return }
+    let tp = rc[0].tcbPtrRo(ts)
+    if tp[0].generation != s.targetGen || tp[0].id != s.targetPid {
+        s.exited = true; s.reaped = true; return
+    }
+    match tp[0].state {
+        tcb.TaskState.Free   { s.exited = true; s.reaped = true }
+        tcb.TaskState.Zombie { s.exited = true }
+        else {}
+    }
+}
+
+pub fn refreshAndGet(
+    core: &tcb.CoreLocal, pm: arch.PhysMapper, pSlotRaw: int,
+    outCore: mut &byte, outSlot: mut &u16, outGen: mut &u16,
+    outPid: mut &u16, outUid: mut &u32, outExited: mut &bool, outReaped: mut &bool
+): bool {
+    if core.coldVa == 0 { return false }
+    let pfPhys = cold.ofRo(core)[0].pidfdTablePhys
+    if pfPhys == 0 { return false }
+    let pSlot = pSlotRaw & tcb.PIDFD_MASK
+    let slots = pm.sliceMut[PidfdSlot](pfPhys, tcb.MAX_PIDFDS)
+    if !slots[pSlot].used { return false }
+    var cur = slots[pSlot]
+    inspectTargetStatus(core, pm, mut &cur)
+    slots[pSlot] = cur
+    outCore   = cur.targetCore
+    outSlot   = cur.targetSlot
+    outGen    = cur.targetGen
+    outPid    = cur.targetPid
+    outUid    = cur.targetUid
+    outExited = cur.exited
+    outReaped = cur.reaped
+    return true
+}
+
+pub fn peekTargetInfo(
+    core: &tcb.CoreLocal, pm: arch.PhysMapper, pSlotRaw: int,
+    outCore: mut &byte, outSlot: mut &u16, outGen: mut &u16,
+    outPid: mut &u16, outUid: mut &u32, outExited: mut &bool, outReaped: mut &bool
+): bool {
+    if core.coldVa == 0 { return false }
+    let pfPhys = arch.loadAcquireU64(&cold.ofRo(core)[0].pidfdTablePhys)
+    if pfPhys == 0 { return false }
+    let pSlot = pSlotRaw & tcb.PIDFD_MASK
+    let slots = pm.sliceMut[PidfdSlot](pfPhys, tcb.MAX_PIDFDS)
+    if !slots[pSlot].used { return false }
+    var cur = slots[pSlot]
+    inspectTargetStatus(core, pm, mut &cur)
+    outCore   = cur.targetCore
+    outSlot   = cur.targetSlot
+    outGen    = cur.targetGen
+    outPid    = cur.targetPid
+    outUid    = cur.targetUid
+    outExited = cur.exited
+    outReaped = cur.reaped
+    return true
+}
+
+pub fn pollEvents(core: &tcb.CoreLocal, pm: arch.PhysMapper, pSlotRaw: int): u32 {
+    if core.coldVa == 0 { return 0x0008 }
+    let pfPhys = cold.ofRo(core)[0].pidfdTablePhys
+    if pfPhys == 0 { return 0x0008 }
+    let pSlot = pSlotRaw & tcb.PIDFD_MASK
+    let slots = pm.sliceMut[PidfdSlot](pfPhys, tcb.MAX_PIDFDS)
+    if !slots[pSlot].used { return 0x0008 }
+    var cur = slots[pSlot]
+    inspectTargetStatus(core, pm, mut &cur)
+    slots[pSlot] = cur
+    return if cur.exited { u32(0x0041) } else { u32(0) } // POLLIN | POLLRDNORM
+}
+
+pub fn getWaitHead(core: &tcb.CoreLocal, pm: arch.PhysMapper, pSlotRaw: int, outWh: mut &ring.WaitHead): bool {
+    if core.coldVa == 0 { return false }
+    let pfPhys = cold.ofRo(core)[0].pidfdTablePhys
+    if pfPhys == 0 { return false }
+    let pSlot = pSlotRaw & tcb.PIDFD_MASK
+    let slots = pm.sliceMut[PidfdSlot](pfPhys, tcb.MAX_PIDFDS)
+    if !slots[pSlot].used { return false }
+    outWh = slots[pSlot].waitHead
+    return true
+}
+
+pub fn setWaitHead(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, pSlotRaw: int, wh: ring.WaitHead) {
+    if core.coldVa == 0 { return }
+    let pfPhys = cold.ofRo(core)[0].pidfdTablePhys
+    if pfPhys == 0 { return }
+    let pSlot = pSlotRaw & tcb.PIDFD_MASK
+    let slots = pm.sliceMut[PidfdSlot](pfPhys, tcb.MAX_PIDFDS)
+    if slots[pSlot].used { slots[pSlot].waitHead = wh }
+}
+
+pub fn markLocalExit(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper,
+    targetCore: byte, targetSlot: u16, targetGen: u16, targetPid: u16, isReaped: bool
+) {
+    if core.coldVa == 0 { return }
+    let pfPhys = cold.ofRo(core)[0].pidfdTablePhys
+    if pfPhys == 0 { return }
+    let slots = pm.sliceMut[PidfdSlot](pfPhys, tcb.MAX_PIDFDS)
+    for i in 0..tcb.MAX_PIDFDS {
+        if slots[i].used && slots[i].targetCore == targetCore &&
+           slots[i].targetSlot == targetSlot && slots[i].targetGen == targetGen &&
+           slots[i].targetPid == targetPid {
+            slots[i].exited = true
+            if isReaped { slots[i].reaped = true }
+            let wh = slots[i].waitHead
+            if wh.hasWatchers() {
+                core.waitHeadNotify(pm, wh, ring.WH_OBJ_PIDFD, u16(i), u32(0x0041))
+            }
+        }
+    }
+}
+
+pub fn onProcessExit(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, exitIdx: int, isReaped: bool) {
+    let tp = core.tcbPtrRo(exitIdx)
+    let tGen = tp[0].generation
+    let tPid = tp[0].id
+    markLocalExit(core, pm, core.coreId, u16(exitIdx), tGen, tPid, isReaped)
+    if core.cpuCount > 1 && core.dynArenaBase != 0 {
+        let nCpus = if int(core.cpuCount) > tcb.MAX_CORES { tcb.MAX_CORES } else { int(core.cpuCount) }
+        var p: [48]byte = [0; 48]
+        p[0] = core.coreId
+        p[1] = if isReaped { byte(1) } else { byte(0) }
+        ring.putU16LE(mut &p, 2, u16(exitIdx))
+        ring.putU16LE(mut &p, 4, tGen)
+        ring.putU16LE(mut &p, 6, tPid)
+        for c in 0..nCpus {
+            if byte(c) == core.coreId { continue }
+            let rcVa = arch.loadAcquireU64(&core.remoteCoreRo(c)[0].coldVa)
+            if rcVa == 0 { continue }
+            let rcd = arch.virtSlice[cold.CoreColdState](rcVa, 1)
+            if arch.loadAcquireU64(&rcd[0].pidfdTablePhys) != 0 {
+                let _ = core.pushPeerMsg(byte(c), ring.msgWithPayloadMuxUrgent(ring.OP_PIDFD_EXIT, core.coreId, byte(8), p))
+            }
+        }
+    }
+}
+
+pub fn addRef(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, pSlotRaw: int) {
+    if core.coldVa == 0 { return }
+    let pfPhys = cold.ofRo(core)[0].pidfdTablePhys
+    if pfPhys == 0 { return }
+    let pSlot = pSlotRaw & tcb.PIDFD_MASK
+    let slots = pm.sliceMut[PidfdSlot](pfPhys, tcb.MAX_PIDFDS)
+    if slots[pSlot].used { slots[pSlot].refCount += 1 }
+}
+
+pub fn closeRef(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, pSlotRaw: int) {
+    if core.coldVa == 0 { return }
+    let pfPhys = cold.ofRo(core)[0].pidfdTablePhys
+    if pfPhys == 0 { return }
+    let pSlot = pSlotRaw & tcb.PIDFD_MASK
+    let slots = pm.sliceMut[PidfdSlot](pfPhys, tcb.MAX_PIDFDS)
+    if !slots[pSlot].used { return }
+    if slots[pSlot].refCount > 1 { slots[pSlot].refCount -= 1; return }
+    var wh = slots[pSlot].waitHead
+    core.waitHeadUnlinkAll(pm, mut &wh, ring.WH_OBJ_PIDFD, u16(pSlot))
+    slots[pSlot] = emptySlot()
+    maybeFreeTable(core, pm)
+}
+
+pub fn cleanupAll(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
+    if core.coldVa == 0 { return }
+    let pfPhys = cold.ofRo(core)[0].pidfdTablePhys
+    if pfPhys == 0 { return }
+    core.pool.freeFrame(pm, pfPhys)
+    cold.of(core)[0].pidfdTablePhys = u64(0)
+}

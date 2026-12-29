@@ -44,7 +44,7 @@ Every commit compiles `LexKernel` and `LexPlex` natively with `lxlc` (**zero `gc
 | **Browser Sandbox** | Sealed `memfd`, `SOCK_SEQPACKET`, `SCM_RIGHTS`, `MADV_DONTNEED`, `seccomp-bpf` | Parent/renderer live KVM gate: `F_SEAL_SHRINK\|GROW\|WRITE\|SEAL` + `EBUSY` + `PTE_SEALED_RO` `mprotect` guard; `SOCK_SEQPACKET` 4-frame binary IPC (`MSG_TRUNC`, 0-byte frames, `EPROTOTYPE`) + `SCM_RIGHTS` (`MSG_CMSG_CLOEXEC`); `MADV_DONTNEED` anon zeroing + shared `memfd` preservation; `SYS_seccomp` (317) + `PR_SET_SECCOMP` blocking `socket`/`openat`-write/`fork`/`vfork`/`clone`/`execve` with `EPERM`, `SIGSYS` kill, and `execve` preservation (**`0.58 s`**, `live_pages=22`). |
 | **LexDesk** | Native Desktop, Multi-Head & Ring-3 Input | Bootable GPT/UEFI `LexOS` (`lexinit` PID 1 + watchdog/guardian + `lexpkg`), `1280×800` Taskman/LexBar desktop (`2.72 s`), Ring-3 PS/2 (`/dev/ps2raw` + `ps2_decode.lxl`) & USB HID (`/run/lexinput.sock`), dual-head GOP + DP MST `LexLink` hot-attach, AMD-Vi USB HID/mouse (`5.13 s`), ACPI power-button `SIGTERM` shutdown (`e2fsck=0`). |
 
-*(For the exhaustive per-gate engineering log and low-level specifications, see [`lexell/kernel-poc/docs/VERIFICATION_AND_GATES.md`](../../kernel-poc/docs/VERIFICATION_AND_GATES.md).)*
+*(For the exhaustive per-gate engineering log and low-level specifications, see [`lexell/lexkernel/docs/VERIFICATION_AND_GATES.md`](../../lexkernel/docs/VERIFICATION_AND_GATES.md).)*
 
 ---
 
@@ -52,41 +52,41 @@ Every commit compiles `LexKernel` and `LexPlex` natively with `lxlc` (**zero `gc
 
 ```bash
 # 1. Verify kernel struct ABI offsets, sizes & static assertions
-python3 lexell/kernel-poc/tests/verify_abi.py
+python3 lexell/lexkernel/tests/verify_abi.py
 
 # 2. Run FIPS 204 ML-DSA KATs, Hybrid PQC envelope & LexKernel SDK tests (0 leaks)
 LXL_CHECK=1 LXL_LIB=$PWD/lexell/lib lexell/compiler/out/lxlc lexell/tests/crypto_pq_mldsa_test.lxl -O --run
 LXL_CHECK=1 LXL_LIB=$PWD/lexell/lib lexell/compiler/out/lxlc lexell/tests/lexkernel_sdk_test.lxl -O --run
 
 # 3. Run host-side subsystem unit tests (IOMMU RMRR/IVMD, x2APIC, lexfsd, Ring-0 VIP ACLs)
-python3 lexell/kernel-poc/tests/test_kernel_subsystems.py
+python3 lexell/lexkernel/tests/test_kernel_subsystems.py
 
 # 4. Run single-server live QEMU/KVM gates (incl. Gate 17A EEVDF, Gate NUMA, Gate SMP72, Gate RESMGR)
-python3 lexell/kernel-poc/tests/test_kvm_e2e.py
+python3 lexell/lexkernel/tests/test_kvm_e2e.py
 
 # 5. Run LexPlex multi-VM cluster gates + 1,000-run Raft fuzz (Gates 47–52, 56–57, 59, 61–62)
-python3 lexell/kernel-poc/tests/test_lexplex_3node.py
+python3 lexell/lexkernel/tests/test_lexplex_3node.py
 
 # 6. Run unmodified Go 1.27, PostgreSQL 18.7, Node.js v26.14 & 16-vCPU gates (Gates 53–55, 58)
-python3 lexell/kernel-poc/tests/test_server_software.py
+python3 lexell/lexkernel/tests/test_server_software.py
 
 # 7. Run Enterprise Wave 1 (SPSC mesh, ucontext SIGSEGV, futex, cgroups, V4 lexfsd; Gates 61–63)
-python3 lexell/kernel-poc/tests/test_enterprise_wave1.py
+python3 lexell/lexkernel/tests/test_enterprise_wave1.py
 
 # 8. Run Wave 2 Language Matrix (Gates 64–67), Git 2.56 Gate & Browser Sandbox Gate
-python3 lexell/kernel-poc/tests/test_languages.py
-python3 lexell/kernel-poc/tests/test_git.py
-python3 lexell/kernel-poc/tests/test_browser_sandbox.py
+python3 lexell/lexkernel/tests/test_languages.py
+python3 lexell/lexkernel/tests/test_git.py
+python3 lexell/lexkernel/tests/test_browser_sandbox.py
 
 # 9. Run zero-virtio bare-metal PCIe NVMe + VT-d e1000e + GARP + SNTP gate (Gate 60) & UEFI USB gate
-python3 lexell/kernel-poc/tests/test_bare_metal.py
-python3 lexell/kernel-poc/tests/test_usb_boot.py
+python3 lexell/lexkernel/tests/test_bare_metal.py
+python3 lexell/lexkernel/tests/test_usb_boot.py
 
 # 10. Run LexDesk native desktop, multi-head & lexinit watchdog/guardian gates
-python3 lexell/kernel-poc/tests/test_kvm_lexdesk.py
-python3 lexell/kernel-poc/tests/test_kvm_lexdesk_multihead.py
-python3 lexell/kernel-poc/tests/test_lexdesk_lexinit.py
+python3 lexell/lexkernel/tests/test_kvm_lexdesk.py
+python3 lexell/lexkernel/tests/test_kvm_lexdesk_multihead.py
+python3 lexell/lexkernel/tests/test_lexdesk_lexinit.py
 
 # 11. Run 8-runtime head-to-head LexKernel vs. Linux 7.3.6 KVM benchmarks (fixed 3.8 GHz)
-python3 lexell/kernel-poc/benchmarks/run_runtimes_vs_linux.py
+python3 lexell/lexkernel/benchmarks/run_runtimes_vs_linux.py
 ```

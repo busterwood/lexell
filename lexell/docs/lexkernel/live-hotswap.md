@@ -57,7 +57,7 @@ Compiled with `lxlc --kernel --emit-obj -O` (which statically rejects call-graph
 - **Gate 50 (3-Node Post-Quantum Signed Fleet Canary):** `~1.7 ms` `HYBRID_DSA87`-signed rollout across 3 VMs (`60/60` live requests) and `~1.6 ms` automatic rollback on injected canary fault.
 
 ```bash
-python3 lexell/kernel-poc/tests/test_kvm_e2e.py
+python3 lexell/lexkernel/tests/test_kvm_e2e.py
 ```
 
 *Next: [Task-Only Fault Isolation (`FRR` / `FFDC`) & Ring-3 `lexinit` Supervision →](fault-isolation.md)*

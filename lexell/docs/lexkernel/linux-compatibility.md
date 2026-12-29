@@ -51,7 +51,7 @@ With **211 supported Linux x86-64 `SYS_*` calls** (plus `28` Lexell-native sysca
 
 ## 2. Head-to-Head Runtime Benchmarks vs. Linux 7.3.6 (Fixed 3.8 GHz)
 
-Every unmodified runtime above is benchmarked apples-to-apples against **Linux `7.3.6`** on identical QEMU 11.1.3 / KVM virtual hardware (`-enable-kvm -cpu host`, fixed **3.8 GHz** `performance` governor with CPU boost off, identical `virtio-blk-pci` `ext4` disk images, and a single dual-OS static `musl` launcher applying matching `chroot` / UID / `cgroup2` `memory.max` caps), median of 3 runs via [`run_runtimes_vs_linux.py`](../../kernel-poc/benchmarks/run_runtimes_vs_linux.py) ([`runtime_results_latest.json`](../../kernel-poc/benchmarks/runtime_results_latest.json)):
+Every unmodified runtime above is benchmarked apples-to-apples against **Linux `7.3.6`** on identical QEMU 11.1.3 / KVM virtual hardware (`-enable-kvm -cpu host`, fixed **3.8 GHz** `performance` governor with CPU boost off, identical `virtio-blk-pci` `ext4` disk images, and a single dual-OS static `musl` launcher applying matching `chroot` / UID / `cgroup2` `memory.max` caps), median of 3 runs via [`run_runtimes_vs_linux.py`](../../lexkernel/benchmarks/run_runtimes_vs_linux.py) ([`runtime_results_latest.json`](../../lexkernel/benchmarks/runtime_results_latest.json)):
 
 | Unmodified Runtime Workload | VM Config | LexKernel Workload (ms) | Linux 7.3.6 Workload (ms) | Workload Ratio | LexKernel Total VM (ms) | Linux 7.3.6 Total VM (ms) | Total VM Ratio |
 |---|---|---:|---:|---|---:|---:|---|
@@ -87,11 +87,11 @@ Every unmodified runtime above is benchmarked apples-to-apples against **Linux `
 - **Complete syscall map:** See **[LexKernel Linux x86-64 Syscall Compatibility Map](syscall-compatibility.md)** for the full generated Linux x86-64 ABI compatibility table (`211` supported Linux syscalls + `28` Lexell-native syscalls `1450–1485`), `-ENOSYS` behavior on unhandled calls, and native alternatives (`LexRing`, `lexfsd`, `SYS_LEXELL_KEXEC_CORE`, `SYS_LEXELL_WATCH_ATTACH`, etc.).
 
 ```bash
-python3 lexell/kernel-poc/tests/test_server_software.py
-python3 lexell/kernel-poc/tests/test_languages.py
-python3 lexell/kernel-poc/tests/test_git.py
-python3 lexell/kernel-poc/tests/test_browser_sandbox.py
-python3 lexell/kernel-poc/benchmarks/run_runtimes_vs_linux.py
+python3 lexell/lexkernel/tests/test_server_software.py
+python3 lexell/lexkernel/tests/test_languages.py
+python3 lexell/lexkernel/tests/test_git.py
+python3 lexell/lexkernel/tests/test_browser_sandbox.py
+python3 lexell/lexkernel/benchmarks/run_runtimes_vs_linux.py
 ```
 
 *Next: [Tickless Idle, Sub-Millisecond Cloud Boot & Built-In `LexVM` Virtualization →](power-cloud-and-vm.md)*

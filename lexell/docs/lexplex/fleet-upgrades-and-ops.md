@@ -100,8 +100,8 @@ on it.
 - **Gate 60 (Zero-VirtIO Bare-Metal):** Verified live on `q35` + `intel-iommu` (`virtio_irqs=0`) with secondary-bus NVMe, VT-d-fenced `e1000e`, CMOS RTC + SNTP, and `3×` `GARP` switch announcements in **`0.67 s`**.
 
 ```bash
-python3 lexell/kernel-poc/tests/test_lexplex_3node.py
-python3 lexell/kernel-poc/tests/test_bare_metal.py
+python3 lexell/lexkernel/tests/test_lexplex_3node.py
+python3 lexell/lexkernel/tests/test_bare_metal.py
 ```
 
 *Next: [Deduplicated Linux Containers, Memory Sharing & Multi-Tenant Isolation (`LexCAS`) →](containers-and-lexcas.md)*

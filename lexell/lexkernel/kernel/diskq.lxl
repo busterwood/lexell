@@ -1,0 +1,650 @@
+// kernel/diskq.lxl -- whose request the file server gets next (docs/LEXNET_PLAN.md,
+// section 10, step 4).
+//
+// What is shared is the server's time. The order is that of the network (txq.lxl), with the
+// same shares, allowances and class weights: of the teams that wait, the one that has had
+// least for its weight; within it, the same among its classes; a team's urgent requests
+// first while they are within its allowance. Among requests of one team and class, the order
+// of arrival stays.
+//
+// Lock requests, closes and exits do not take turns. The server answers them from memory, in
+// microseconds, and they have one order among all teams: made to wait for turns, one team's
+// backlog of them would hold everybody's. They are given to the server as they come, and
+// charged to their teams like the rest.
+//
+// Only the core that owns a channel touches that channel's queue and accounts.
+//
+// Virtual times count microseconds of the server over weight.
+
+import "arch"
+import "./pmm"
+import "./tcb"
+import "./wlm"
+import "./txq"
+import "./lexfs"
+
+// Requests with the server while others wait. One keeps it busy: it asks for more in the
+// same call that brings its answers, and pick() is run there, on the same core. Syncs go
+// together whatever this says, as they are one write.
+pub const SHORT: int = 1
+// Once two have used a server, the most it is given ahead in reads and writes while only one
+// asks: another, which asks seldom, does not find more than that before it.
+pub const LONE_BYTES: u64 = 524288
+const SHORT_BYTES: u64 = 16384           // 32 such are LONE_BYTES: only longer ones are added up
+pub const ORDERED_AHEAD: int = 28       // ordered ones with the server at once, of its 32 places
+pub const PIECE: int = 64                // pick(): PIECE + c is the next piece of slot c
+const NONE: u32 = 0xffff_ffff            // no candidate here
+// While other teams use the server, one with more than this written and not on the device yet writes it
+// out in its next write, so that no one else's sync has to do it for them.
+pub const UNWRITTEN_MAX: u64 = 2097152
+pub const RECENT: u64 = 1000             // ticks two teams or classes count as both there
+pub const URGENT_BURST_US: u64 = 2_000   // of server time, beyond a team's percent
+pub const CUT: u64 = 262144              // the longest piece of a read while others wait
+
+pub type TeamAcct = value record {
+    pub id: u16
+    pub share: u16
+    pub pct: u16
+    pub used: bool
+    pub lastTick: u32
+    pub urgEpoch: u32
+    pub vt: u64                          // among teams
+    pub urg: u64                         // urgent time lately, within the allowance
+    pub classV: u64                      // the present among the team's classes
+    pub cvt: [4]u64
+    pub unwritten: u64                   // bytes it has written since the last sync
+}
+
+pub type Acct = value record {
+    pub present: u64                     // virtual time of the team served last
+    pub total: u64                       // time the server has given lately
+    pub totalEpoch: u32
+    pub lastMs: u32                      // when something was last charged
+    pub dirty: bool                      // has a team something unwritten?
+    pub asked: u32                       // syncs answered together, not yet charged ...
+    pub syncUs: u64                      // ... and the time they took
+    pub askTag: [32]u32                  // who asked for them
+    pub cfgSig: u64                      // of the grants the accounts were weighed by
+    pub teams: [64]TeamAcct
+}
+
+// The time in ms, where something is charged.
+fn nowMs(core: &tcb.CoreLocal): u64 {
+    if core.tscPerMs != 0 && core.lastTsc >= core.bootTsc { return (core.lastTsc - core.bootTsc) / core.tscPerMs }
+    return arch.loadAcquireU64(&core.ticks)
+}
+
+// Was `at`, a time of this core's counter or 0 for never, less than RECENT ago? Asked for
+// every request, so: by the time the core was last entered, which is stored already, and
+// with no division.
+fn recent(core: &tcb.CoreLocal, at: u64): bool {
+    return at != 0 && core.lastTsc -% at < RECENT * core.tscPerMs
+}
+
+fn tagOfTask(c: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int): u32 {
+    if idx < 0 || idx >= int(c.tcbCap) { return u32(wlm.QOS_INTERACTIVE) << lexfs.TAG_CLS_SHIFT }
+    // Without a copy of the whole context for a boot task.
+    let team = if idx >= tcb.BOOT_TCBS { c.getServiceCtx(pm, idx).teamId }
+               else if c.serviceCtxPhys == 0 { u16(0) }
+               else { pm.sliceMut[tcb.ServiceCtx](c.serviceCtxPhys, tcb.BOOT_TCBS)[idx].teamId }
+    var cls = u32(c.tcbPtrRo(idx)[0].enclave.qosClass)
+    if cls > u32(wlm.QOS_BATCH_BG) { cls = u32(wlm.QOS_BATCH_BG) }
+    // A team is never in the critical class.
+    if cls == u32(wlm.QOS_CRITICAL_SYS) && team != 0 { cls = u32(wlm.QOS_LATENCY_SLA) }
+    return u32(team) | (cls << lexfs.TAG_CLS_SHIFT)
+}
+
+// Locks are taken and released in the order asked, whoever asks: a lock that a close or an
+// exit releases must not be found still held by one who asked after it. Those two the
+// kernel sends without anybody waiting for them.
+fn ordered(kind: byte): bool {
+    return kind == lexfs.REQ_FLOCK || kind == lexfs.REQ_FCNTL_LK || kind == lexfs.REQ_CLOSE_INODE ||
+           kind == lexfs.REQ_PROC_EXIT
+}
+
+// The team and class of who asks, from its own task: never from anything a program passes.
+fn tagFor(core: &tcb.CoreLocal, pm: arch.PhysMapper, req: &lexfs.LexFsReq, tcbIdx: byte, proxyMeta: u64): u32 {
+    let system = u32(wlm.QOS_INTERACTIVE) << lexfs.TAG_CLS_SHIFT
+    if req.reqKind == lexfs.REQ_PROC_EXIT { return system | lexfs.TAG_KERNEL }
+    if req.proxyCorePlus1 != 0 {
+        let sender = int(req.proxyCorePlus1) - 1
+        let slot = int((proxyMeta >> 16) & 0xffff)
+        if core.dynArenaBase != 0 && sender != int(core.coreId) {
+            return tagOfTask(&core.remoteCoreRo(sender)[0], pm, slot)
+        }
+        return tagOfTask(core, pm, slot)
+    }
+    if tcbIdx == 0xff { return system | lexfs.TAG_KERNEL }
+    return tagOfTask(core, pm, int(tcbIdx))
+}
+
+// Queues a request for the server. False: no memory for it.
+pub fn push(
+    core: mut &tcb.CoreLocal, slot: int, pm: arch.PhysMapper,
+    req: &lexfs.LexFsReq, tcbIdx: byte, clientGen: u16, proxyMeta: u64
+): bool {
+    var tag = tagFor(core, pm, req, tcbIdx, proxyMeta)
+    if ordered(req.reqKind) { tag |= lexfs.TAG_ORDERED }
+    let fss = arch.virtSliceMut[lexfs.CoreLexFs](core.lexfsSlotVa(slot), 1)
+    let fs = mut &fss[0]
+    if !fs.pushWaiter(mut &core.pool, pm, req, tcbIdx, clientGen, proxyMeta, tag) { return false }
+    if (tag & lexfs.TAG_KERNEL) == 0 {
+        let cs = mut &pm.sliceMut[lexfs.LexFsChanState](fs.chanPagesPhys, 1)[0]
+        let key = (tag & 0x3ffff) + 1
+        if cs.share.lastKey != key {
+            if cs.share.lastKey != 0 && recent(core, cs.share.lastKeyTsc) {
+                cs.share.contendedTsc = core.lastTsc
+                if ((cs.share.lastKey - 1) & 0xffff) != (tag & 0xffff) {
+                    cs.share.teamsTsc = core.lastTsc
+                    // What each team has unwritten is counted from here on, queue or not.
+                    if cs.share.acctPhys == 0 {
+                        match core.pool.allocContiguousZeroed(pm, lexfs.LEXFS_ACCT_PAGES) {
+                            Some(p) { cs.share.acctPhys = p }
+                            None {}
+                        }
+                    }
+                }
+            }
+            cs.share.lastKey = key
+        }
+        cs.share.lastKeyTsc = core.lastTsc
+    }
+    return true
+}
+
+// Have two teams or classes ever come close together here?
+pub fn shared(core: &tcb.CoreLocal, slot: int, pm: arch.PhysMapper): bool {
+    let fs = core.lexfsPtrRo(slot)
+    return fs.chanPagesPhys != 0 && pm.sliceMut[lexfs.LexFsChanState](fs.chanPagesPhys, 1)[0].share.contendedTsc != 0
+}
+
+pub fn pushCancelWait(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, slot: int, tok: u64) {
+    if tok == 0 || core.pathScratchPhys == 0 || slot < 0 || slot >= lexfs.MAX_CORE_LEXFS_SLOTS { return }
+    if slot > 0 && core.extraLexFsSlots[slot - 1] == 0 { return }
+    let fss = arch.virtSliceMut[lexfs.CoreLexFs](core.lexfsSlotVa(slot), 1)
+    if fss[0].mounted == 0 { return }
+    let reqSl = pm.sliceMut[lexfs.LexFsReq](core.pathScratchPhysOf(tcb.SCRATCH_LEXFS_REQ) + u64(2048), 1)
+    lexfs.clearReq(mut &reqSl[0])
+    reqSl[0].reqKind = lexfs.REQ_PROC_EXIT
+    reqSl[0].op = lexfs.OP_FS_CANCEL_WAIT
+    reqSl[0].arg1 = tok
+    reqSl[0].ownerCore = core.coreId
+    reqSl[0].ownerSlot = byte(slot)
+    reqSl[0].lexfsId = fss[0].lexfsId
+    let _ = push(core, slot, pm, &reqSl[0], 0xff, 0, 0)
+}
+
+// Do two teams or classes share this server now? Not a resource manager's: it may keep a
+// request for as long as it likes, so nothing is held back from it.
+pub fn contended(core: &tcb.CoreLocal, slot: int, pm: arch.PhysMapper): bool {
+    let fs = core.lexfsPtrRo(slot)
+    if (fs.mountFlags & byte(lexfs.LEXFS_MOUNT_F_RESMGR)) != 0 || fs.chanPagesPhys == 0 { return false }
+    return recent(core, pm.sliceMut[lexfs.LexFsChanState](fs.chanPagesPhys, 1)[0].share.contendedTsc)
+}
+
+// ... and do two teams?
+fn teamsContend(core: &tcb.CoreLocal, slot: int, pm: arch.PhysMapper): bool {
+    let fs = core.lexfsPtrRo(slot)
+    if !contended(core, slot, pm) { return false }
+    return recent(core, pm.sliceMut[lexfs.LexFsChanState](fs.chanPagesPhys, 1)[0].share.teamsTsc)
+}
+
+// Slots whose next piece waits.
+pub fn pieces(core: &tcb.CoreLocal, slot: int, pm: arch.PhysMapper): u32 {
+    let fs = core.lexfsPtrRo(slot)
+    if fs.chanPagesPhys == 0 { return 0 }
+    return pm.sliceMut[lexfs.LexFsChanState](fs.chanPagesPhys, 1)[0].share.pieces & fs.activeMask
+}
+
+// Requests the server has and has not answered.
+pub fn inServer(core: &tcb.CoreLocal, slot: int, pm: arch.PhysMapper): int {
+    let fs = core.lexfsPtrRo(slot)
+    let ctrl = pm.sliceMut[lexfs.LexFsChanCtrl](fs.shmPhys[0] + 640, 1)
+    var busy = 0
+    var mask = fs.activeMask
+    while mask != 0 {
+        mask &= mask - 1
+        busy += 1
+    }
+    let out = int(ctrl[0].reqTail -% ctrl[0].respTail)
+    return if out < busy { out } else { busy }
+}
+
+// Where the grants' shares are: with the network's scheduler on core 0 (vippub.lxl), or 0.
+fn grants(core: &tcb.CoreLocal, pm: arch.PhysMapper): u64 {
+    var phys = core.net.txqPhys
+    if core.coreId != 0 && core.dynArenaBase != 0 { phys = core.remoteCoreRo(0)[0].net.txqPhys }
+    if phys == 0 || pm.sliceMut[u64](phys, 1)[0] != txq.MAGIC { return 0 }
+    return phys
+}
+
+// Changes when the grants' shares do; never 0.
+pub fn grantsSig(core: &tcb.CoreLocal, pm: arch.PhysMapper): u64 {
+    var sig: u64 = 1
+    let phys = grants(core, pm)
+    if phys != 0 {
+        let st = pm.sliceMut[txq.State](phys, 1)
+        let n = if int(st[0].cfgN) > txq.CFG_MAX { txq.CFG_MAX } else { int(st[0].cfgN) }
+        for k in 0..n {
+            let c = st[0].cfg[k]
+            sig = sig *% 1099511628211 +% (u64(c.team) | (u64(c.share) << 16) | (u64(c.pct) << 32))
+        }
+    }
+    return if sig == 0 { u64(1) } else { sig }
+}
+
+// Weighs the accounts again if the grants have changed since they were.
+fn refresh(core: &tcb.CoreLocal, pm: arch.PhysMapper, a: mut &Acct) {
+    let sig = grantsSig(core, pm)
+    if sig == a.cfgSig { return }
+    a.cfgSig = sig
+    for i in 0..64 {
+        if !a.teams[i].used { continue }
+        var share: u16 = 0
+        var pct: u16 = 0
+        weigh(core, pm, a.teams[i].id, mut &share, mut &pct)
+        a.teams[i].share = share
+        a.teams[i].pct = pct
+    }
+}
+
+// A team's share and urgent allowance, as the grants say.
+pub fn weigh(core: &tcb.CoreLocal, pm: arch.PhysMapper, team: u16, share: mut &u16, pct: mut &u16) {
+    if team == 0 {
+        share = txq.SYSTEM_SHARE
+        pct = u16(100)
+        return
+    }
+    share = txq.DEFAULT_SHARE
+    pct = txq.DEFAULT_URGENT_PCT
+    let phys = grants(core, pm)
+    if phys == 0 { return }
+    let st = pm.sliceMut[txq.State](phys, 1)
+    let n = if int(st[0].cfgN) > txq.CFG_MAX { txq.CFG_MAX } else { int(st[0].cfgN) }
+    for k in 0..n {
+        let c = st[0].cfg[k]
+        if c.team == team && c.share != 0 {
+            share = c.share
+            pct = c.pct
+        }
+    }
+}
+
+// The account of a team; when the table is full, the one silent for longest gives its up.
+fn slotOf(core: &tcb.CoreLocal, pm: arch.PhysMapper, a: mut &Acct, team: u16, now: u64): int {
+    var free = -1
+    var old = 0
+    for i in 0..64 {
+        if !a.teams[i].used {
+            if free < 0 { free = i }
+            continue
+        }
+        if a.teams[i].id == team { return i }
+        if u32(now) -% a.teams[i].lastTick > u32(now) -% a.teams[old].lastTick { old = i }
+    }
+    let t = if free >= 0 { free } else { old }
+    a.teams[t].id = team
+    a.teams[t].used = true
+    a.teams[t].lastTick = u32(now)
+    a.teams[t].vt = a.present
+    a.teams[t].urg = 0
+    a.teams[t].urgEpoch = 0
+    a.teams[t].classV = 0
+    for c in 0..4 { a.teams[t].cvt[c] = 0 }
+    a.teams[t].unwritten = 0
+    var share: u16 = 0
+    var pct: u16 = 0
+    weigh(core, pm, team, mut &share, mut &pct)
+    a.teams[t].share = share
+    a.teams[t].pct = pct
+    return t
+}
+
+fn within(a: &Acct, t: int, now: u64): bool {
+    let pct = u64(a.teams[t].pct)
+    if pct >= 100 { return true }
+    let ep = u32(now) >> txq.WINDOW_SHIFT
+    let urg = txq.faded(a.teams[t].urg, a.teams[t].urgEpoch, ep)
+    let all = txq.faded(a.total, a.totalEpoch, ep)
+    return pct != 0 && urg * 100 <= all * pct + URGENT_BURST_US * 100
+}
+
+// Candidate i of those that take turns: first the slots whose next piece waits (it is older
+// than anything in `waiters`), then `waiters`, oldest first. Its tag, or NONE: an ordered one
+// takes no turns.
+fn candidate(cs: &lexfs.LexFsChanState, head: int, i: int): u32 {
+    if i >= lexfs.LEXFS_CHAN_SLOTS {
+        let tag = cs.share.ringTag[(head + i - lexfs.LEXFS_CHAN_SLOTS) & (lexfs.LEXFS_CHAN_WAITERS - 1)]
+        return if (tag & lexfs.TAG_ORDERED) != 0 { NONE } else { tag }
+    }
+    return if (cs.share.pieces & (u32(1) << i)) != 0 { cs.share.slotTag[i] } else { NONE }
+}
+
+fn placeOf(i: int): int { return if i >= lexfs.LEXFS_CHAN_SLOTS { i - lexfs.LEXFS_CHAN_SLOTS } else { PIECE + i } }
+
+// Whose turn it is: a place in `waiters`, or PIECE + the slot of one that goes on; -1 if no
+// one of those that take turns waits.
+pub fn pick(core: mut &tcb.CoreLocal, slot: int, pm: arch.PhysMapper): int {
+    let fss = arch.virtSliceMut[lexfs.CoreLexFs](core.lexfsSlotVa(slot), 1)
+    let fs = mut &fss[0]
+    let cs = mut &pm.sliceMut[lexfs.LexFsChanState](fs.chanPagesPhys, 1)[0]
+    let n = int(fs.waitCount) - int(cs.share.ovCount)
+    let head = int(fs.waitHead)
+    var oldest = -1
+    var many = false
+    for i in 0..(lexfs.LEXFS_CHAN_SLOTS + n) {
+        if candidate(cs, head, i) == NONE { continue }
+        if oldest < 0 { oldest = i }
+        else { many = true }
+    }
+    if oldest < 0 { return -1 }
+    if !many { return placeOf(oldest) }
+    if cs.share.acctPhys == 0 {
+        match core.pool.allocContiguousZeroed(pm, lexfs.LEXFS_ACCT_PAGES) {
+            Some(p) { cs.share.acctPhys = p }
+            None { return placeOf(oldest) }
+        }
+    }
+    let a = mut &pm.sliceMut[Acct](cs.share.acctPhys, 1)[0]
+    refresh(core, pm, a)
+    let now = nowMs(core)
+
+    var best = -1            // the team that has had least ...
+    var urgent = -1          // ... and of those with urgent requests within their allowance
+    for i in 0..(lexfs.LEXFS_CHAN_SLOTS + n) {
+        let tag = candidate(cs, head, i)
+        if tag == NONE { continue }
+        let t = slotOf(core, pm, a, u16(tag & 0xffff), now)
+        a.teams[t].vt = txq.catchUp(a.teams[t].vt, a.present)
+        if best < 0 || txq.before(a.teams[t].vt, a.teams[best].vt) { best = t }
+        if ((tag >> lexfs.TAG_CLS_SHIFT) & 3) <= u32(wlm.QOS_LATENCY_SLA) && within(a, t, now) &&
+           (urgent < 0 || txq.before(a.teams[t].vt, a.teams[urgent].vt)) {
+            urgent = t
+        }
+    }
+    let t = if urgent >= 0 { urgent } else { best }
+    let team = u32(a.teams[t].id)
+    let over = !within(a, t, now)
+
+    var pickAt = oldest
+    var pickCls = 4
+    var pickKey: u64 = 0
+    for i in 0..(lexfs.LEXFS_CHAN_SLOTS + n) {
+        let tag = candidate(cs, head, i)
+        if tag == NONE || (tag & 0xffff) != team { continue }
+        let cls = int((tag >> lexfs.TAG_CLS_SHIFT) & 3)
+        if urgent >= 0 {
+            // Its urgent classes only, the higher first.
+            if cls <= 1 && cls < pickCls {
+                pickAt = i
+                pickCls = cls
+            }
+        } else {
+            // Urgent beyond the allowance is interactive.
+            let c = if cls <= 1 && over { 2 } else { cls }
+            a.teams[t].cvt[c] = txq.catchUp(a.teams[t].cvt[c], a.teams[t].classV)
+            let key = a.teams[t].cvt[c]
+            if pickCls == 4 || txq.before(key, pickKey) || (key == pickKey && cls < pickCls) {
+                pickAt = i
+                pickCls = cls
+                pickKey = key
+            }
+        }
+    }
+    if urgent < 0 {
+        a.present = a.teams[t].vt
+        a.teams[t].classV = pickKey
+    }
+    return placeOf(pickAt)
+}
+
+// The place in `waiters` of the oldest ordered one, or -1.
+fn nextOrdered(core: &tcb.CoreLocal, slot: int, pm: arch.PhysMapper): int {
+    let fs = core.lexfsPtrRo(slot)
+    let cs = mut &pm.sliceMut[lexfs.LexFsChanState](fs.chanPagesPhys, 1)[0]
+    let n = int(fs.waitCount) - int(cs.share.ovCount)
+    let head = int(fs.waitHead)
+    for k in 0..n {
+        if (cs.share.ringTag[(head + k) & (lexfs.LEXFS_CHAN_WAITERS - 1)] & lexfs.TAG_ORDERED) != 0 { return k }
+    }
+    return -1
+}
+
+// Ordered ones the server has.
+fn orderedInServer(core: &tcb.CoreLocal, slot: int, pm: arch.PhysMapper): int {
+    let fs = core.lexfsPtrRo(slot)
+    let cs = mut &pm.sliceMut[lexfs.LexFsChanState](fs.chanPagesPhys, 1)[0]
+    var n = 0
+    for c in 0..lexfs.LEXFS_CHAN_SLOTS {
+        if (fs.activeMask & (u32(1) << c)) != 0 && (cs.share.slotTag[c] & lexfs.TAG_ORDERED) != 0 { n += 1 }
+    }
+    return n
+}
+
+// Bytes of reads and writes the server has been given and not answered for.
+fn bytesInServer(core: &tcb.CoreLocal, slot: int, pm: arch.PhysMapper): u64 {
+    let fs = core.lexfsPtrRo(slot)
+    // Only the long ones are looked at.
+    let cs = mut &pm.sliceMut[lexfs.LexFsChanState](fs.chanPagesPhys, 1)[0]
+    var mask = fs.activeMask & cs.share.big & ~cs.share.pieces
+    var all: u64 = 0
+    for c in 0..lexfs.LEXFS_CHAN_SLOTS {
+        if mask == 0 { break }
+        if (mask & (u32(1) << c)) == 0 { continue }
+        mask &= ~(u32(1) << c)
+        let pIdx = 1 + (c / 6)
+        let hdr = pm.sliceMut[lexfs.LexFsShmHdr](fs.shmPhys[pIdx] + u64((c % 6) * 640), 1)
+        if hdr[0].op == lexfs.OP_READ || hdr[0].op == lexfs.OP_WRITE { all += hdr[0].length }
+    }
+    return all
+}
+
+// What the pump gives a shared server now: a place in `waiters` or PIECE + a slot, as pick()
+// does; -1: nothing until it answers. syncsGo: a sync has gone, and those that wait join it.
+pub fn next(core: mut &tcb.CoreLocal, slot: int, pm: arch.PhysMapper, syncsGo: bool): int {
+    if !contended(core, slot, pm) {
+        // Alone, the queue is served as it comes, but not all of it is given ahead. Not so a
+        // resource manager: what it keeps would hold up what could answer it.
+        let fs = core.lexfsPtrRo(slot)
+        if fs.activeMask == 0 || (fs.mountFlags & byte(lexfs.LEXFS_MOUNT_F_RESMGR)) != 0 { return 0 }
+        // An idle server is given one in any case: nothing else would call the pump again.
+        if bytesInServer(core, slot, pm) < LONE_BYTES || inServer(core, slot, pm) == 0 { return 0 }
+        let s = nextSync(core, slot, pm)         // syncs go together: they are one write
+        return if s >= 0 { s } else { nextOrdered(core, slot, pm) }
+    }
+    let ordered = orderedInServer(core, slot, pm)
+    var k = -1
+    if inServer(core, slot, pm) - ordered < SHORT { k = pick(core, slot, pm) }
+    else if syncsGo { k = nextSync(core, slot, pm) }
+    if k < 0 && ordered < ORDERED_AHEAD { k = nextOrdered(core, slot, pm) }
+    return k
+}
+
+// The place in `waiters` of the oldest sync, or -1.
+pub fn nextSync(core: &tcb.CoreLocal, slot: int, pm: arch.PhysMapper): int {
+    let fs = core.lexfsPtrRo(slot)
+    let cs = mut &pm.sliceMut[lexfs.LexFsChanState](fs.chanPagesPhys, 1)[0]
+    let n = int(fs.waitCount) - int(cs.share.ovCount)
+    let head = int(fs.waitHead)
+    for k in 0..n {
+        if cs.waiters[(head + k) & (lexfs.LEXFS_CHAN_WAITERS - 1)].reqKind == lexfs.REQ_SYNC { return k }
+    }
+    return -1
+}
+
+// The request in slot c is about to be given to the server.
+pub fn sending(core: &tcb.CoreLocal, slot: int, pm: arch.PhysMapper, c: int) {
+    let fs = core.lexfsPtrRo(slot)
+    let cs = mut &pm.sliceMut[lexfs.LexFsChanState](fs.chanPagesPhys, 1)[0]
+    if cs.share.contendedTsc == 0 { return }
+    let pIdx = 1 + (c / 6)
+    let hdr = pm.sliceMut[lexfs.LexFsShmHdr](fs.shmPhys[pIdx] + u64((c % 6) * 640), 1)
+    let op = hdr[0].op
+    if (op == lexfs.OP_READ || op == lexfs.OP_WRITE) && hdr[0].length > SHORT_BYTES {
+        cs.share.big |= u32(1) << c
+    } else {
+        cs.share.big &= ~(u32(1) << c)
+    }
+    if op != lexfs.OP_WRITE || cs.share.acctPhys == 0 { return }
+    hdr[0].flags &= ~lexfs.LEXFS_SLOT_F_WRITE_OUT
+    if !serverSays(fs, pm) || !teamsContend(core, slot, pm) { return }
+    let a = mut &pm.sliceMut[Acct](cs.share.acctPhys, 1)[0]
+    let t = slotOf(core, pm, a, u16(cs.share.slotTag[c] & 0xffff), nowMs(core))
+    if a.teams[t].unwritten + hdr[0].length > UNWRITTEN_MAX { hdr[0].flags |= lexfs.LEXFS_SLOT_F_WRITE_OUT }
+}
+
+// Does the server say what requests take and what it has not written?
+pub fn serverSays(fs: &lexfs.CoreLexFs, pm: arch.PhysMapper): bool {
+    let ctrl = pm.sliceMut[lexfs.LexFsChanCtrl](fs.shmPhys[0] + 640, 1)
+    return ctrl[0].serverVersion == lexfs.LEXFS_SHM_VERSION
+}
+
+fn allWritten(a: mut &Acct) {
+    if !a.dirty { return }
+    a.dirty = false
+    for i in 0..64 { a.teams[i].unwritten = 0 }
+}
+
+// A write was answered: what of it the server holds and has not written.
+fn wrote(core: &tcb.CoreLocal, pm: arch.PhysMapper, a: mut &Acct, tag: u32, flags: u32, length: u64) {
+    if (flags & lexfs.LEXFS_SLOT_F_WRITE_OUT) != 0 {
+        allWritten(a)
+        return
+    }
+    let t = slotOf(core, pm, a, u16(tag & 0xffff), u64(a.lastMs))
+    a.teams[t].unwritten += length
+    a.dirty = true
+}
+
+// The server has answered the request in slot c: while others wait, its time is its team's.
+// Called before the request is finished or goes on. settle() follows the last answer of a
+// batch.
+pub fn answered(core: &tcb.CoreLocal, slot: int, pm: arch.PhysMapper, c: int) {
+    let fs = core.lexfsPtrRo(slot)
+    if fs.chanPagesPhys == 0 || (fs.activeMask & (u32(1) << c)) == 0 { return }
+    let cs = mut &pm.sliceMut[lexfs.LexFsChanState](fs.chanPagesPhys, 1)[0]
+    if cs.share.acctPhys == 0 { return }
+    let pIdx = 1 + (c / 6)
+    let hdr = pm.sliceMut[lexfs.LexFsShmHdr](fs.shmPhys[pIdx] + u64((c % 6) * 640), 1)
+    let tag = cs.share.slotTag[c]
+    let a = mut &pm.sliceMut[Acct](cs.share.acctPhys, 1)[0]
+    let write = hdr[0].op == lexfs.OP_WRITE && hdr[0].respStatus >= 0
+    // Nobody waits: nothing is charged, so a team served alone owes nothing when another
+    // comes. What it has written is still counted, for the sync that another may ask.
+    if !contended(core, slot, pm) {
+        if write { wrote(core, pm, a, tag, hdr[0].flags, hdr[0].length) }
+        return
+    }
+    var us: u64 = 0
+    if serverSays(fs, pm) && core.tscPerMs != 0 {
+        let cost = pm.sliceMut[u32](fs.shmPhys[0] + lexfs.LEXFS_COST_OFF, lexfs.LEXFS_CHAN_SLOTS)
+        us = u64(cost[c]) * 1_024_000 / core.tscPerMs
+    } else {
+        let moved = if hdr[0].op == lexfs.OP_WRITE { hdr[0].length } else { u64(hdr[0].respDataLen) }
+        us = estimate(if moved > lexfs.LEXFS_BULK_MAX { lexfs.LEXFS_BULK_MAX } else { moved })
+    }
+    if hdr[0].op == lexfs.OP_SYNC && a.asked < 32 {
+        a.askTag[int(a.asked)] = tag
+        a.asked += 1
+        a.syncUs += us
+        return
+    }
+    if write { wrote(core, pm, a, tag, hdr[0].flags, hdr[0].length) }
+    // An ordered one went without it being its turn: the present stays where it is.
+    charge(core, slot, pm, tag, us, (tag & lexfs.TAG_ORDERED) == 0)
+}
+
+// Charges the syncs of a batch of answers. A sync writes what anyone has written, so its
+// time is divided by what each team had unwritten, not between those who asked.
+pub fn settle(core: &tcb.CoreLocal, slot: int, pm: arch.PhysMapper) {
+    let fs = core.lexfsPtrRo(slot)
+    if fs.chanPagesPhys == 0 { return }
+    let phys = pm.sliceMut[lexfs.LexFsChanState](fs.chanPagesPhys, 1)[0].share.acctPhys
+    if phys == 0 { return }
+    let a = mut &pm.sliceMut[Acct](phys, 1)[0]
+    var none = false             // does the server have nothing unwritten?
+    if serverSays(fs, pm) {
+        let left = pm.sliceMut[u32](fs.shmPhys[0] + lexfs.LEXFS_UNWRITTEN_OFF, 1)
+        none = left[0] == 0
+    }
+    if a.asked == 0 {
+        if none { allWritten(a) }
+        return
+    }
+    var all: u64 = 0
+    for i in 0..64 {
+        if a.teams[i].used { all += a.teams[i].unwritten }
+    }
+    if all == 0 {
+        // Nothing was written since: those who asked share it.
+        for k in 0..int(a.asked) { charge(core, slot, pm, a.askTag[k], a.syncUs / u64(a.asked), false) }
+    } else {
+        for i in 0..64 {
+            if !a.teams[i].used || a.teams[i].unwritten == 0 { continue }
+            let tag = u32(a.teams[i].id) | (u32(wlm.QOS_INTERACTIVE) << lexfs.TAG_CLS_SHIFT)
+            var cls = tag
+            for k in 0..int(a.asked) {
+                if (a.askTag[k] & 0xffff) == u32(a.teams[i].id) { cls = a.askTag[k] }
+            }
+            charge(core, slot, pm, cls, a.syncUs * a.teams[i].unwritten / all, false)
+        }
+    }
+    if none || !serverSays(fs, pm) {
+        allWritten(a)
+    } else {
+        // It wrote only what those who asked had.
+        for k in 0..int(a.asked) {
+            for i in 0..64 {
+                if a.teams[i].used && u32(a.teams[i].id) == (a.askTag[k] & 0xffff) { a.teams[i].unwritten = 0 }
+            }
+        }
+    }
+    a.asked = 0
+    a.syncUs = 0
+}
+
+// The server has given `us` microseconds to the request of a tag. inTurn: it is the request
+// that was being served, so that the present is where it started. Kept here and not only
+// where there is a choice, or one served alone for a while would run ahead of the present,
+// and one that came would have the server to itself until it had caught up.
+pub fn charge(core: &tcb.CoreLocal, slot: int, pm: arch.PhysMapper, tag: u32, us: u64, inTurn: bool) {
+    let fs = core.lexfsPtrRo(slot)
+    if fs.chanPagesPhys == 0 { return }
+    let phys = pm.sliceMut[lexfs.LexFsChanState](fs.chanPagesPhys, 1)[0].share.acctPhys
+    if phys == 0 { return }
+    let a = mut &pm.sliceMut[Acct](phys, 1)[0]
+    let now = nowMs(core)
+    a.lastMs = u32(now)
+    let t = slotOf(core, pm, a, u16(tag & 0xffff), now)
+    var share: u16 = 0
+    var pct: u16 = 0
+    weigh(core, pm, a.teams[t].id, mut &share, mut &pct)
+    a.teams[t].share = share
+    a.teams[t].pct = pct
+    a.teams[t].lastTick = u32(now)
+    let ep = u32(now) >> txq.WINDOW_SHIFT
+    var cls = int((tag >> lexfs.TAG_CLS_SHIFT) & 3)
+    var jumped = false           // an urgent request within the allowance does not wait its turn
+    if cls <= 1 {
+        if within(a, t, now) {
+            a.teams[t].urg = txq.faded(a.teams[t].urg, a.teams[t].urgEpoch, ep) + us
+            a.teams[t].urgEpoch = ep
+            jumped = true
+        } else {
+            cls = 2
+        }
+    }
+    a.total = txq.faded(a.total, a.totalEpoch, ep) + us
+    a.totalEpoch = ep
+    let start = txq.catchUp(a.teams[t].vt, a.present)
+    let classStart = txq.catchUp(a.teams[t].cvt[cls], a.teams[t].classV)
+    if inTurn && !jumped {
+        a.present = start
+        a.teams[t].classV = classStart
+    }
+    a.teams[t].vt = start +% (us << 16) / u64(share)
+    a.teams[t].cvt[cls] = classStart +% us * txq.classCost(cls)
+}
+
+// What a request cost the server, by its size: for one that does not say.
+pub fn estimate(bytes: u64): u64 { return 20 + bytes / 256 }

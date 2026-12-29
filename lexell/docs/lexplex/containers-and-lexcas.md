@@ -90,7 +90,7 @@ Running without Docker or Linux namespaces does **not** mean running unsandboxed
 - **Gate 59 (`ServiceCtx` & `LexCAS` GC):** Verified `uid=10000+serviceId`, `/proc` hiding (`ENOENT`), cross-tenant `kill` fence (`ESRCH`), unauthorized `bind` (`EACCES`), fork-bomb cap (`-EAGAIN`), and `v1 → v2 → v3` `POST /cas/gc` freeing `v1`-only chunks (`140,897` bytes freed) while keeping `v2` + `v3` live.
 
 ```bash
-python3 lexell/kernel-poc/tests/test_lexplex_3node.py
+python3 lexell/lexkernel/tests/test_lexplex_3node.py
 ```
 
 *Next: [Networking: Who Can Reach What, DNS, Encryption and `LexWire` →](networking-and-lexwire.md)*
