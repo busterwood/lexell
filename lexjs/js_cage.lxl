@@ -38,6 +38,7 @@ extern "c" fn cMemmoveAddr(dst: int, src: int, n: int): int as "memmove"
 extern "c" fn cMadviseAddr(addr: int, length: int, advice: int): int as "madvise"
 extern "c" fn cCopyInCage(dst: ptr, at: int, src: &[byte], n: int) as "lxllib_copy_in"
 extern "c" fn cCopyOutCage(dst: mut &[byte], src: ptr, at: int, n: int) as "lxllib_copy_out"
+extern "c" fn cBcopyCage(src: &[byte], dst: mut &[byte], n: int) as "bcopy"
 extern "c" fn cMemcmpAddr(a: int, b: int, n: int): i32 as "memcmp"
 extern "c" fn cCallocCage(nmemb: int, size: int): ptr as "calloc"
 extern "c" fn cFreeCage(p: ptr) as "free"
@@ -1272,6 +1273,12 @@ pub fn (h: mut &Heap) putMegaPropDictProto(shapeId: u32, symId: u32, holderOff: 
     let meta = (u64(holderOff) << 32) | u64(u32(0xC0000000) | u32(dIdx))
     pokeU64(h.megaProp, idx * 2, key)
     pokeU64(h.megaProp, idx * 2 + 1, meta)
+}
+
+pub fn (h: &Heap) hasMegaPropMissing(shapeId: u32, symId: u32): bool {
+    if isNull(h.megaProp) { return false }
+    let idx = megaCacheIdx(shapeId, symId)
+    return peekU64(h.megaProp, idx * 2) == ((u64(symId) << 32) | u64(shapeId)) && peekU64(h.megaProp, idx * 2 + 1) == u64(0x80000000)
 }
 
 pub fn (h: mut &Heap) putMegaPropMissing(shapeId: u32, symId: u32) {
@@ -2679,7 +2686,11 @@ pub fn (h: mut &Heap) flushJitRopes(refill: bool) {
         }
         var newCap = if rem > 0 { rem } else { 0 }
         h.pollConcSweepStrDone()
-        let bgSweep = h.gcPhase == GC_SWEEP_STR && h.gcX64.workerActive
+        var bgSweep = h.gcPhase == GC_SWEEP_STR && h.gcX64.workerActive
+        if bgSweep && (h.freeRopeLen >= 64 || len(h.heapStrs) >= h.sweepStrLimit + 16384) {
+            h.harvestConcSweepStr(true)
+            bgSweep = false
+        }
         var target = if h.jitRopeBatch <= JIT_ROPE_CAP { h.jitRopeBatch } else { JIT_ROPE_CAP }
         if bgSweep && target > 512 { target = 512 }
         if !bgSweep {
@@ -4105,6 +4116,93 @@ pub fn (h: mut &Heap) ensureFlatAscii(v: js_val.JsVal): bool {
     return true
 }
 
+// Zero-alloc direct ASCII copy into caller's reusable []byte scratch WITHOUT flattening ropes!
+// Walks rope trees directly via hstrLinks/hstrFlat into `dst` (returns byteLen >= 0, or -1 to fall back).
+pub fn (h: mut &Heap) copyStrAsciiBytesInto(v: js_val.JsVal, dst: mut &[]byte, maxBytes: int): int {
+    if js_val.isInlineStr(v) {
+        if (v & u64(0x0000808080808080)) != u64(0) { return -1 }
+        let ln = js_val.inlineStrLen(v)
+        if ln == 0 { return 0 }
+        if ln > maxBytes { return -1 }
+        if len(dst) < ln { dst = array(ln + 4096, byte(0)) }
+        for i in 0..ln { dst[i] = js_val.inlineStrByte(v, i) }
+        return ln
+    }
+    if !js_val.isHeapStr(v) { return -1 }
+    if h.readU32(CAGE_SB_ID_OFF) != u32(0xFFFFFFFF) { h.syncActiveSb(true, false) }
+    if !isNull(h.jitRopePool) && cPeekI32(h.jitRopePool, 3) < cPeekI32(h.jitRopePool, 0) {
+        h.flushJitRopes(true)
+    }
+    let totLen = h.strByteLen(v)
+    if totLen == 0 { return 0 }
+    if totLen < 0 || totLen > maxBytes { return -1 }
+    if len(dst) < totLen { dst = array(totLen + 4096, byte(0)) }
+    let hasFlat = !isNull(h.hstrFlat) && !isNull(h.strDataArena)
+    let useFlags = !isNull(h.hstrFlags)
+    let useLinks = !isNull(h.hstrLinks)
+    let sdAddr = h.strDataAddr
+    while len(h.ropeFlatStk) > 0 { let _p = pop(mut &h.ropeFlatStk) }
+    var pos = 0; var cur = v; var hasCur = true; var ok = true
+    while hasCur {
+        if js_val.isInlineStr(cur) {
+            if (cur & u64(0x0000808080808080)) != u64(0) { ok = false; break }
+            let ln = js_val.inlineStrLen(cur)
+            if pos + ln > totLen { ok = false; break }
+            for i in 0..ln { dst[pos + i] = js_val.inlineStrByte(cur, i) }
+            pos += ln
+        } else if js_val.isHeapStr(cur) {
+            let id = int(js_val.hstrId(cur))
+            if !js_val.hstrIsHeap(cur) {
+                if id < 0 || id >= len(h.symNames) { ok = false; break }
+                var st = h.symAscii[id]
+                if st == byte(0) { st = if scanIsAscii(&h.symNames[id]) { byte(1) } else { byte(2) }; h.symAscii[id] = st }
+                if st != byte(1) { ok = false; break }
+                let s = &h.symNames[id]; let ln = len(s)
+                if pos + ln > totLen { ok = false; break }
+                let p = if hasFlat && id < HSTR_FLAT_HALF { js_val.u64BitsToInt(peekU64(h.hstrFlat, id * 2)) } else { 0 }
+                if p != 0 && p >= sdAddr && p - sdAddr + ln <= STR_DATA_BYTES {
+                    cCopyOutCage(mut &dst[pos..(pos + ln)], h.strDataArena, p - sdAddr, ln)
+                } else if ln > 0 {
+                    cBcopyCage(strBytes(s), mut &dst[pos..(pos + ln)], ln)
+                }
+                pos += ln
+            } else {
+                let fl = if useFlags && id < HSTR_INFO_SLOTS { byte(cPeekByte(h.hstrFlags, id)) } else { h.heapStrs[id].flags }
+                if (fl & (HSTR_UTF8 | HSTR_NON_ASCII)) != byte(0) { ok = false; break }
+                if (fl & (HSTR_ROPE | HSTR_SLICE)) == HSTR_ROPE {
+                    var lf = if useLinks && id < HSTR_INFO_SLOTS { peekU64(h.hstrLinks, id * 2) } else { u64(0) }
+                    var rt = if useLinks && id < HSTR_INFO_SLOTS { peekU64(h.hstrLinks, id * 2 + 1) } else { u64(0) }
+                    if lf == u64(0) && rt == u64(0) { lf = h.heapStrs[id].left; rt = h.heapStrs[id].right }
+                    append(mut &h.ropeFlatStk, rt); cur = lf; continue
+                }
+                let p = if hasFlat && id < HSTR_FLAT_HALF { js_val.u64BitsToInt(peekU64(h.hstrFlat, (id + HSTR_FLAT_HALF) * 2)) } else { 0 }
+                if p != 0 {
+                    let ln = int(peekU64(h.hstrFlat, (id + HSTR_FLAT_HALF) * 2 + 1))
+                    let off = p - sdAddr
+                    if off < 0 || off + ln > STR_DATA_BYTES || pos + ln > totLen { ok = false; break }
+                    cCopyOutCage(mut &dst[pos..(pos + ln)], h.strDataArena, off, ln)
+                    if (fl & HSTR_ASCII) == byte(0) {
+                        for bi in pos..(pos + ln) { if dst[bi] >= byte(0x80) { ok = false; break } }
+                        if !ok { break }
+                        if useFlags && id < HSTR_INFO_SLOTS { cPokeByte(h.hstrFlags, id, int(fl | HSTR_ASCII)) }
+                    }
+                    pos += ln
+                } else {
+                    if (fl & HSTR_SLICE) != byte(0) || len(h.heapStrs[id].text) == 0 { ok = false; break }
+                    let s = &h.heapStrs[id].text; let ln = len(s)
+                    if pos + ln > totLen { ok = false; break }
+                    if (fl & HSTR_ASCII) == byte(0) && !scanIsAscii(s) { h.heapStrs[id].flags |= HSTR_NON_ASCII; ok = false; break }
+                    if ln > 0 { cBcopyCage(strBytes(s), mut &dst[pos..(pos + ln)], ln) }
+                    pos += ln
+                }
+            }
+        } else { ok = false; break }
+        if len(h.ropeFlatStk) > 0 { cur = pop(mut &h.ropeFlatStk) } else { hasCur = false }
+    }
+    while len(h.ropeFlatStk) > 0 { let _p = pop(mut &h.ropeFlatStk) }
+    return if ok && pos == totLen { pos } else { -1 }
+}
+
 // Zero-copy-hydrate flat ASCII copy into caller's reusable []byte scratch (returns byteLen, or -1 if non-ASCII/uncached).
 // Flattens ropes in-place into strDataArena without allocating HeapString.text or cloning a str!
 pub fn (h: mut &Heap) copyFlatAsciiInto(v: js_val.JsVal, dst: mut &[]byte, maxBytes: int): int {
@@ -4662,7 +4760,11 @@ pub fn (h: mut &Heap) concatStr(a: js_val.JsVal, b: js_val.JsVal): js_val.JsVal 
 // Pool slots are not HSTR_ALIVE, so the string sweep never re-frees them.
 fn (h: mut &Heap) takeHeapStrSlot(): int {
     h.pollConcSweepStrDone()
-    let bgSweep = h.gcPhase == GC_SWEEP_STR && h.gcX64.workerActive
+    var bgSweep = h.gcPhase == GC_SWEEP_STR && h.gcX64.workerActive
+    if bgSweep && (h.freeRopeLen > 0 || len(h.heapStrs) >= h.sweepStrLimit + 16384) {
+        h.harvestConcSweepStr(true)
+        bgSweep = false
+    }
     if !bgSweep {
         if h.freeRopeLen == 0 && len(h.freeHeapStrs) == 0 && h.gcPhase == GC_SWEEP_STR && h.sweepStrCursor < h.sweepStrLimit {
             let needFl = !isNull(h.jitRopePool) && cPeekI32(h.jitRopePool, 3) < cPeekI32(h.jitRopePool, 0)
