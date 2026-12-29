@@ -394,6 +394,7 @@ int main(void) {
         memset(&db_ext, 0, sizeof(db_ext));
         db_ext.service_id = 6401;
         db_ext.service_gen = 1;
+        db_ext.logical_port = 5432;    /* the one port it may listen on (SVC_ISO_NET) */
         db_ext.max_tasks = 64;
         db_ext.isolation_flags = SVC_ISO_NET;
         db_ext.team_id = 1;
@@ -1826,6 +1827,7 @@ int main(void) {
         memset(&db_ext, 0, sizeof(db_ext));
         db_ext.service_id = 6601;
         db_ext.service_gen = 1;
+        db_ext.logical_port = 5432;    /* the one port it may listen on (SVC_ISO_NET) */
         db_ext.max_tasks = 64;
         db_ext.isolation_flags = SVC_ISO_NET;
         db_ext.team_id = 1;
