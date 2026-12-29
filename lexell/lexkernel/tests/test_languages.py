@@ -548,7 +548,7 @@ def test_gate64_rust_tokio_axum_rustls(tmpdir: Path, kbuild: Path) -> None:
     unix_cores_bin = g64_dir / "unix_cores"
     e2e.run_checked([
         e2e.MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
-        str(e2e.REPO_ROOT / "lexell" / "kernel-poc" / "userspace" / "unix_cores.c"), "-o", str(unix_cores_bin),
+        str(e2e.REPO_ROOT / "lexell" / "lexkernel" / "userspace" / "unix_cores.c"), "-o", str(unix_cores_bin),
     ])
     lexdb_libs = e2e.collect_host_ldd_libs([lexdb_bin])
     initrd_path = boot_dir / "initrd.tar"
