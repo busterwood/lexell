@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Upstream Linux kselftest runner (Batch 1 + Batch 2) for LexKernel.
+"""Upstream Linux kselftest & musl/POSIX conformance runner (Batches 1-3) for LexKernel.
 
-Compiles unmodified upstream Linux tools/testing/selftests C tests under
-tests/kselftest/ and executes them inside LexKernel via scripts/lexkernel-run
-(QEMU/KVM).
+Compiles upstream Linux tools/testing/selftests C tests, musl libc-test cases,
+and focused syscall conformance tests under tests/kselftest/ and executes them
+inside LexKernel via scripts/lexkernel-run (QEMU/KVM).
 
 Usage:
   python3 tests/test_linux_kselftest.py [--only NAME]... [--strict] [--no-kvm]
@@ -44,6 +44,8 @@ class KselftestCase:
     compiler: str = "gcc"
     cflags: tuple[str, ...] = ()
     args: tuple[str, ...] = ()
+    cwd: str | None = None
+    stage_execveat_env: bool = False
     timeout: float = 45.0
     gate: bool = True
     note: str = ""
@@ -253,6 +255,93 @@ CASES: tuple[KselftestCase, ...] = (
         gate=False,
         note="13 pass, 3 fail: mmap(..., MAP_FIXED) at >=128 TiB (ADDR_MARK_128TB / HIGH_ADDR_128TB) fails",
     ),
+    # --- Batch 3: execve, execveat, open/openat/creat/close, access/faccessat/faccessat2, stat/fstat/lstat/newfstatat/statx ---
+    KselftestCase(
+        name="exec_recursion_depth",
+        sources=("exec/recursion-depth.c",),
+        compiler="gcc",
+        cflags=("-D_GNU_SOURCE",),
+        gate=True,
+        note="Cleanly skips (KSFT_SKIP) when unshare(CLONE_NEWNS) returns -ENOSYS (272)",
+    ),
+    # Note: exec/null-argv.c is vendored under tests/kselftest/exec/null-argv.c,
+    # but excluded from CASES because LexKernel passes non-empty argv[0] when
+    # execve(..., NULL, ...) is called, causing null-argv.c to loop infinitely.
+    # exec_execve_basic tests the same NULL/{NULL} argv bug safely via an env guard.
+    KselftestCase(
+        name="exec_execveat",
+        sources=("exec/execveat.c",),
+        compiler="gcc",
+        cflags=(),
+        cwd="/mnt/exec_env",
+        stage_execveat_env=True,
+        gate=False,
+        note="32/54 pass; fails on mknodat (-ENOSYS 259), sendfile empty copies (ENOEXEC), missing /bin/bash scripts & /proc/self/comm",
+    ),
+    KselftestCase(
+        name="exec_non_regular",
+        sources=("exec/non-regular.c",),
+        compiler="gcc",
+        cflags=("-D_GNU_SOURCE",),
+        gate=False,
+        note="2/6 pass (S_IFDIR, S_IFSOCK -> EACCES); S_IFLNK lacks /bin/true and S_IFBLK/CHR/IFO hit mknodat (-ENOSYS 259)",
+    ),
+    KselftestCase(
+        name="exec_execve_basic",
+        sources=("exec/execve_basic_test.c",),
+        compiler="gcc",
+        cflags=(),
+        gate=False,
+        note="3/6 pass (VFS+ext4 argv/envp/O_CLOEXEC/shebang/execveat O_PATH + ext4 errors); fails on NULL/{NULL} argv handling and VFS file/child ENOENT vs ENOTDIR",
+    ),
+    KselftestCase(
+        name="open_o_creat_o_dir",
+        sources=("filesystems/open_o_creat_o_dir.c",),
+        compiler="gcc",
+        cflags=("-D_GNU_SOURCE", "-Ifilesystems"),
+        gate=False,
+        note="4 pass, 1 skip, 13 fail: O_CREAT|O_DIRECTORY|O_EXCL & O_TMPFILE unsupported, trailing slash O_CREAT succeeds instead of EISDIR",
+    ),
+    KselftestCase(
+        name="openat2_emptypath",
+        sources=("filesystems/openat2/emptypath_test.c",),
+        compiler="gcc",
+        cflags=(),
+        gate=False,
+        note="1/2 pass (without_flag_returns_enoent); O_EMPTYPATH returns ENOENT instead of reopening or EINVAL",
+    ),
+    KselftestCase(
+        name="open_creat_close",
+        sources=("fs_meta/open_creat_close_test.c",),
+        compiler="gcc",
+        cflags=(),
+        gate=False,
+        note="6/8 pass (4/4 ext4 pass); VFS fails O_CREAT|O_EXCL on dangling symlink (succeeds vs EEXIST) and file/child (ENOENT vs ENOTDIR)",
+    ),
+    KselftestCase(
+        name="access_faccessat",
+        sources=("fs_meta/access_faccessat_test.c",),
+        compiler="gcc",
+        cflags=(),
+        gate=False,
+        note="3/6 pass; faccessat2 lacks AT_EMPTY_PATH and accepts invalid flags (0/0x8000/0x1 instead of EINVAL), VFS file/child returns ENOENT vs ENOTDIR",
+    ),
+    KselftestCase(
+        name="stat_statx",
+        sources=("fs_meta/stat_statx_test.c",),
+        compiler="gcc",
+        cflags=(),
+        gate=False,
+        note="5/8 pass; newfstatat/statx ignore invalid flags/STATX__RESERVED (0 vs EINVAL), reject AT_FDCWD+AT_EMPTY_PATH, and VFS fails unlinked write/fstat and file/child ENOENT vs ENOTDIR",
+    ),
+    KselftestCase(
+        name="libc_test_stat",
+        sources=("libc-test/stat.c", "libc-test/print.c"),
+        compiler="gcc",
+        cflags=("-Ilibc-test",),
+        gate=False,
+        note="musl libc-test stat.c: stat('.') and stat('/dev/null') pass; tmpfile() unlinked fstat fails st_size==5 (0 vs 5) on VFS",
+    ),
 )
 
 
@@ -373,6 +462,13 @@ def parse_output(case: KselftestCase, rc: int, elapsed: float, output: str) -> R
             if l.endswith(" - FAILED"):
                 summary.failed += 1
                 summary.failures.append(l.strip())
+    elif case.name == "libc_test_stat":
+        for l in output.splitlines():
+            if " failed:" in l:
+                summary.failed += 1
+                summary.failures.append(l.strip())
+        if rc == KSFT_PASS and summary.failed == 0:
+            summary.passed = 1
 
     if summary.bailout and summary.failed == 0:
         summary.failed = 1
@@ -382,10 +478,41 @@ def parse_output(case: KselftestCase, rc: int, elapsed: float, output: str) -> R
     return summary
 
 
-def run_case(case: KselftestCase, bin_path: Path, *, no_kvm: bool) -> RunSummary:
+def stage_execveat_companion(bin_path: Path, build_dir: Path) -> Path:
+    env_dir = build_dir / "exec_env"
+    if env_dir.exists():
+        shutil.rmtree(env_dir)
+    (env_dir / "subdir").mkdir(parents=True, exist_ok=True)
+
+    exe_dst = env_dir / "execveat"
+    shutil.copy2(bin_path, exe_dst)
+    os.chmod(exe_dst, 0o755)
+
+    denatured = env_dir / "execveat.denatured"
+    shutil.copy2(bin_path, denatured)
+    os.chmod(denatured, 0o644)
+
+    (env_dir / "execveat.symlink").symlink_to("execveat")
+
+    mk = env_dir / "Makefile"
+    mk.write_text("all:\n\techo dummy\n")
+    os.chmod(mk, 0o644)
+
+    script = env_dir / "script"
+    script.write_text("#!/bin/bash\nexit $*\n")
+    os.chmod(script, 0o755)
+    return env_dir
+
+
+def run_case(case: KselftestCase, bin_path: Path, build_dir: Path, *, no_kvm: bool) -> RunSummary:
     cmd = [sys.executable, str(LEXKERNEL_RUN), "--timeout", str(case.timeout)]
     if no_kvm:
         cmd.append("--no-kvm")
+    if case.stage_execveat_env:
+        env_dir = stage_execveat_companion(bin_path, build_dir)
+        cmd.extend(["--copy-in", f"{env_dir}:exec_env"])
+    if case.cwd:
+        cmd.extend(["--cwd", case.cwd])
     cmd.append(str(bin_path))
     cmd.extend(case.args)
 
@@ -409,7 +536,7 @@ def run_case(case: KselftestCase, bin_path: Path, *, no_kvm: bool) -> RunSummary
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run upstream Linux kselftests (Batch 1 + 2) on LexKernel.")
+    parser = argparse.ArgumentParser(description="Run upstream Linux kselftests (Batches 1-3) on LexKernel.")
     parser.add_argument("--only", action="append", default=[], help="Run only named test(s)")
     parser.add_argument("--strict", action="store_true",
                         help="Fail if any diagnostic/bug-finding upstream test fails")
@@ -442,7 +569,7 @@ def main(argv: list[str] | None = None) -> int:
 
         print(f"\n[kselftest] Executing under lexkernel-run...")
         for case, bin_path in compiled:
-            s = run_case(case, bin_path, no_kvm=args.no_kvm)
+            s = run_case(case, bin_path, build_dir, no_kvm=args.no_kvm)
             summaries.append(s)
 
             if s.rc == 124:
