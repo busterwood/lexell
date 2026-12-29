@@ -97,9 +97,10 @@ pub const EXT_FLAG_JS_EXPOSED:        byte = 16
 pub const EXT_FLAG_DETACHED_PENDING:  byte = 32
 pub const EXT_FLAG_INERT_DOC:         byte = 64
 pub const EXT_FLAG_HAS_FORM_VAL:      byte = 128
-// Stored ONLY in fastExtFlags (never nodeExtFlags, never overlaps EXT_FLAG_INERT_DOC):
+// Stored ONLY in fastExtFlags (never nodeExtFlags, never overlaps EXT_FLAG_INERT_DOC / EXT_FLAG_HAS_FORM_VAL):
 // set on any node that might fail the fast sweep-recyclability check (non-fast tag, custom element, is=, frag, shadow, CE_DEFINED).
 pub const FAST_EXT_CHECK_SWEEP:       byte = 64
+pub const FAST_EXT_HAS_ID:            byte = 128
 
 pub const SLICE_FLAG_DECODED: u16 = 1
 
@@ -1966,6 +1967,61 @@ pub fn (a: &DomArena) collectAllElemsNoShadow(rootId: u32, outIds: mut &[]u32): 
     return outN
 }
 
+/// Ultra-dense DFS for live class/tag HTMLCollection over 4B parallel slabs (zero 40B DomNode loads!).
+pub fn (a: &DomArena) collectFilteredNoShadow(rootId: u32, target: &str, isCls: bool, fastTagId: u16, wantClsMask: u64, wantTagMask: u64, useQsBloom: bool, outIds: mut &[]u32): int {
+    let fFirst = &a.fastFirstChild
+    let fNext = &a.fastNextSib
+    let fPar = &a.fastParent
+    let fTag = &a.fastTagId
+    let subB = &a.qsSubBloom
+    let subT = &a.qsSubTagBloom
+    let selfB = &a.qsSelfBloom
+    let wantTag32 = u32(fastTagId)
+    let wantMask = if isCls { wantClsMask } else { wantTagMask }
+    let outCap = len(outIds)
+    var outN = 0
+    var cur = fFirst[int(rootId)]
+    while cur != NONE_NODE {
+        let ci = int(cur)
+        if useQsBloom {
+            let sb = if isCls { subB[ci] } else { subT[ci] }
+            if (sb & wantMask) != wantMask {
+                while cur != rootId {
+                    let pi = int(cur)
+                    let pns = fNext[pi]
+                    if pns != NONE_NODE { cur = pns; break }
+                    cur = fPar[pi]
+                }
+                if cur == rootId { break }
+                continue
+            }
+        }
+        let nk = fTag[ci]
+        let fc = fFirst[ci]
+        let ns = fNext[ci]
+        if nk >= u32(TAG_FIRST) {
+            let matched = if isCls { (!useQsBloom || (selfB[ci] & wantClsMask) == wantClsMask) && a.hasClass(cur, target) }
+                          else if nk < u32(TAG_CUSTOM) { nk == wantTag32 }
+                          else { strings.toLowerAscii(&a.tagName(u16(nk))) == target }
+            if matched {
+                if outN < outCap { outIds[outN] = cur } else { append(outIds, cur) }
+                outN += 1
+            }
+        }
+        if fc != NONE_NODE && nk != u32(KIND_DOC_FRAGMENT) { cur = fc; continue }
+        if ns != NONE_NODE { cur = ns; continue }
+        cur = fPar[ci]
+        while cur != rootId && cur != NONE_NODE {
+            let pi = int(cur)
+            let pns = fNext[pi]
+            if pns != NONE_NODE { cur = pns; break }
+            cur = fPar[pi]
+        }
+        if cur == rootId || cur == NONE_NODE { break }
+    }
+    return outN
+}
+
 pub fn (a: mut &DomArena) allocElement(tag: u16, extraFlags: u16): u32 {
     let id = a.allocNode(tag, FLAG_DIRTY_STYLE | FLAG_DIRTY_LAYOUT | FLAG_DIRTY_BLOOM | extraFlags, NONE_ATTR)
     if (extraFlags & FLAG_IS_CUSTOM) != u16(0) ||
@@ -2803,7 +2859,7 @@ fn (a: mut &DomArena) tryRecycleDetachedSubtree(rootId: u32) {
         if !sawExposed {
             a.recycleNodeSlot(rootId)
         } else if (rExt & EXT_FLAG_DETACHED_PENDING) == byte(0) {
-            a.nodeExtFlags[ri] = rExt | EXT_FLAG_DETACHED_PENDING
+            a.nodeExtFlags[ri] |= EXT_FLAG_DETACHED_PENDING
             a.pushDetachedRoot(rootId, 1)
         }
         return
@@ -2819,7 +2875,7 @@ fn (a: mut &DomArena) tryRecycleDetachedSubtree(rootId: u32) {
                 est += if cnd.firstChild != NONE_NODE { 7 } else { 1 }
                 ch = cnd.nextSibling
             }
-            a.nodeExtFlags[ri] = rExt | EXT_FLAG_DETACHED_PENDING
+            a.nodeExtFlags[ri] |= EXT_FLAG_DETACHED_PENDING
             a.pushDetachedRoot(rootId, est)
         }
         return
@@ -3046,28 +3102,14 @@ pub fn (a: mut &DomArena) reclaimDeadDetached(liveBits: &[byte]): int {
                             let toa = nd.textOrAttr
                             if toa == NONE_ATTR {
                                 isFastClean = true
-                            } else {
-                                let savedFreeA = len(freeA)
+                            } else if (a.fastExtFlags[ni] & FAST_EXT_HAS_ID) == byte(0) || !hasIds || nd.treeScopeId != u16(0) {
                                 var curA = toa
-                                var sawId = false
                                 let attrs = &a.attrs
-                                if hasIds && nd.treeScopeId == u16(0) {
-                                    while curA != NONE_ATTR {
-                                        let at = &attrs[int(curA)]
-                                        if at.nameId == ATTR_ID && at.val.len > u32(0) {
-                                            sawId = true; break
-                                        }
-                                        append(mut &freeA, curA)
-                                        curA = at.nextAttr
-                                    }
-                                    if sawId { while len(freeA) > savedFreeA { let _pa = pop(mut &freeA) } }
-                                } else {
-                                    while curA != NONE_ATTR {
-                                        append(mut &freeA, curA)
-                                        curA = attrs[int(curA)].nextAttr
-                                    }
+                                while curA != NONE_ATTR {
+                                    append(mut &freeA, curA)
+                                    curA = attrs[int(curA)].nextAttr
                                 }
-                                if !sawId { isFastClean = true }
+                                isFastClean = true
                             }
                         }
                     }
@@ -3533,6 +3575,7 @@ pub fn (a: &DomArena) getAttrByName(nodeId: u32, name: &str): Option[str] {
 
 pub fn (a: mut &DomArena) indexIdIfDoc(nodeId: u32, val: StrSlice) {
     if a.nodes[int(nodeId)].treeScopeId != u16(0) || val.len == u32(0) { return }
+    a.fastExtFlags[int(nodeId)] |= FAST_EXT_HAS_ID
     let s = a.sliceToStr(val)
     match a.idMap.get(&s) {
         Some(ex) { if ex != nodeId { a.idHasDupes = true } }
@@ -3542,6 +3585,7 @@ pub fn (a: mut &DomArena) indexIdIfDoc(nodeId: u32, val: StrSlice) {
 
 pub fn (a: mut &DomArena) indexIdFromBytes(nodeId: u32, bs: &[byte], off: int, n: int) {
     if a.nodes[int(nodeId)].treeScopeId != u16(0) || n <= 0 { return }
+    a.fastExtFlags[int(nodeId)] |= FAST_EXT_HAS_ID
     let s = strFromBytes(&bs[off..off + n])
     match a.idMap.get(&s) {
         Some(ex) { if ex != nodeId { a.idHasDupes = true } }
@@ -3678,6 +3722,7 @@ pub fn (a: mut &DomArena) setAttrScoped(
     }
     if a.qsBloomBuilt { a.markDirtyQsSelf(nodeId) }
     if nameId == ATTR_ID && a.nodes[int(nodeId)].treeScopeId == u16(0) && val.len > u32(0) {
+        a.fastExtFlags[int(nodeId)] |= FAST_EXT_HAS_ID
         let idS = a.sliceToStr(val)
         match a.idMap.get(&idS) {
             Some(ex) { if ex != nodeId { a.idHasDupes = true } }
@@ -4650,29 +4695,30 @@ pub fn (a: mut &DomArena) ensureQsBloom(rootId: u32) {
     var order = replace(mut &a.qsScratchOrder, [])
     while len(stack) > 0 { let _p = pop(mut &stack) }
     while len(order) > 0 { let _p = pop(mut &order) }
-    let qNodes = &a.nodes
+    let fFirst = &a.fastFirstChild
+    let fNext = &a.fastNextSib
+    let fType = &a.fastNodeType
+    let fTag = &a.fastTagId
     var dirty = replace(mut &a.dirtyFlags, [])
     append(mut &stack, rootId)
     let clrMask = byte(255) ^ (DIRTY_QS_BLOOM | DIRTY_QS_SELF)
     while len(stack) > 0 {
         let cur = pop(mut &stack)
         append(mut &order, cur)
-        var ch = qNodes[int(cur)].firstChild
+        var ch = fFirst[int(cur)]
         while ch != NONE_NODE {
             let ci = int(ch)
-            let cnd = &qNodes[ci]
             let dfc = dirty[ci]
             if (dfc & DIRTY_QS_BLOOM) != byte(0) {
-                let ck = cnd.tagOrKind
-                if ck == KIND_TEXT || ck == KIND_COMMENT {
-                    dirty[ci] = dfc & clrMask
-                } else if cnd.firstChild == NONE_NODE {
-                    append(mut &order, ch)
+                let cfc = fFirst[ci]
+                if cfc == NONE_NODE {
+                    if fType[ci] == byte(1) { append(mut &order, ch) }
+                    else { dirty[ci] = dfc & clrMask }
                 } else {
                     append(mut &stack, ch)
                 }
             }
-            ch = cnd.nextSibling
+            ch = fNext[ci]
         }
     }
     var oi = len(order) - 1
@@ -4691,17 +4737,15 @@ pub fn (a: mut &DomArena) ensureQsBloom(rootId: u32) {
         } else {
             sb = selfB[ii]
         }
-        let nnd = &qNodes[ii]
-        var tb = qsTagBit(nnd.tagOrKind)
-        var ch = nnd.firstChild
+        var tb = qsTagBit(u16(fTag[ii]))
+        var ch = fFirst[ii]
         while ch != NONE_NODE {
             let ci = int(ch)
-            let cnd = &qNodes[ci]
-            if cnd.tagOrKind >= TAG_FIRST {
+            if fType[ci] == byte(1) {
                 sb |= subB[ci]
                 tb |= subT[ci]
             }
-            ch = cnd.nextSibling
+            ch = fNext[ci]
         }
         subB[ii] = sb
         subT[ii] = tb
