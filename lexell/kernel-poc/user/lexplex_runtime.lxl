@@ -3,6 +3,7 @@
 
 import "task"
 import "net"
+import "udp"
 import "io"
 import "fs"
 import "os"
@@ -1469,6 +1470,8 @@ pub type RuntimeState = record {
     pub nextVipHost: int
     pub managed: []ManagedSvc
     pub clusterLease: ClusterLease
+    pub stopped: []conf.StoppedReq      // primaries said to have stopped, for leaseAndFailoverTask
+    pub noStandby: FastMap[str, int]    // by service: stopped and not taken over, when last said
     pub witnessCount: int
     pub lastWitnessDigest: str
     pub fencedCount: int
@@ -3128,6 +3131,28 @@ pub type LeaseTaskArg = record {
     pub rt: task.Shared[RuntimeState]
 }
 
+pub fn sendSyslogEvent(cfg: &conf.LexPlexConf, pri: int, msgId: &str, ver: &str, extraSd: &str, msg: &str) {
+    if len(cfg.syslogAddr) == 0 { return }
+    let targetOpt = udp.parseAddr(&cfg.syslogAddr)
+    if targetOpt.isNone() { return }
+    let targetAddr = targetOpt.unwrap()
+    let sockR = udp.bind("0.0.0.0:0")
+    if sockR.isErr() { return }
+    let sock = sockR.unwrap()
+    let secs = time.unixSeconds()
+    let tm = time.gmtimeOf(secs)
+    let ts = time.strftime(&tm, "%Y-%m-%dT%H:%M:%SZ", "UTC")
+    let host = "lexplex-node" + cfg.nodeId.toStr()
+    let pid = os.pid()
+    let dgram = "<" + pri.toStr() + ">1 " + ts + " " + host + " lexplex " + pid.toStr() + " " +
+                msgId + " [lex@42424 node=\"" + cfg.nodeId.toStr() + "\" version=\"" + ver + "\"" +
+                extraSd + "] " + msg
+    let _sr = sock.trySend(dgram.bytes(), &targetAddr)
+}
+
+// A primary that stopped itself has this long to be taken over before it is said to be down.
+const NO_STANDBY_ALERT_MS: int = 2000
+
 // What a failover is decided on: the rows as the leader has them, all of its log applied.
 // None if the standby must not be made primary: it has been already, the rows speak of
 // another pair than the lease in memory, or the standby's deploy is on another node.
@@ -3182,9 +3207,161 @@ fn promotionBasis(
     return Some(q)
 }
 
+// Makes the standby of l primary: asks it to, sends every node the route there, and queues
+// what reportTask writes into Raft. False: it did not answer that it has taken over.
+fn promoteStandby(
+    cfg: &conf.LexPlexConf, cp: &task.Shared[ClusterPeers], meshSt: &task.Shared[meshnet.State],
+    dnsSt: &task.Shared[dns.DnsState], gossipSt: &task.Shared[gossip.GossipState], rt: &task.Shared[RuntimeState],
+    l: &conf.LeaseInitReq, decided: conf.PromotionReq, stbIp: &str, guardWaitMs: int, tPromoStartNs: int
+): bool {
+    let svcName = l.name.clone()
+    let vipIp = l.vipIp.clone()
+    let vipPort = l.vipPort
+    let tgtPort = l.targetPort
+    let qosClass = conf.optInt(&l.qosClass, 1)
+    let svcId = l.serviceId
+    let gen = l.generation
+    let leasePrimary = l.primaryNode
+    let stbNode = l.standbyNode
+    let stbReplPort = l.standbyReplPort
+    var q = decided
+    let newGen = gen + 1
+    let replAddr = stbIp + ":" + stbReplPort.toStr()
+    let pBody = "{\"generation\":" + newGen.toStr() + "}"
+    let pReq = "POST /promote HTTP/1.1\r\nHost: " + replAddr + "\r\nContent-Length: " +
+               len(pBody).toStr() + "\r\nConnection: close\r\n\r\n" + pBody
+    let pRes = conf.httpCallFor(&replAddr, &pReq, 500)
+    let promoOk = strings.indexOf(&pRes.unwrapOr(""), "PROMOTE_OK", 0) >= 0
+    if !promoOk { return false }
+    let tAfterPromoNs = time.monotonicNs()
+    var ownerTid = 0
+    var ownerTName = ""
+    var visCopy: []str = []
+    var allowFromCopy: []str = []
+    var savedSvcSlot = 0
+    var exposeIng = false
+    var ingPort = 0
+    var existingMask: u64 = u64(1)
+    var haveExistingMask = false
+    var onDrained = false
+    rt.with(fn(r: mut &RuntimeState) {
+        let _new = noteFailedOver(r, svcId, newGen)
+        onDrained = r.drainedNodes.has(&stbNode)
+        match r.vipAclMeta.get(&svcId.toStr()) {
+            Some(m) {
+                ownerTid = m.ownerTeamId
+                ownerTName = m.ownerTeamName.clone()
+                exposeIng = m.exposeIngress
+                for v in &m.visibility { append(mut &visCopy, v.clone()) }
+                for af in &m.allowFrom { append(mut &allowFromCopy, af.clone()) }
+            }
+            None {}
+        }
+        for ve in &r.vipRoutes {
+            if ve.serviceId == svcId {
+                if ownerTid == 0 && ve.ownerTeamId > u16(0) { ownerTid = int(ve.ownerTeamId) }
+                if savedSvcSlot == 0 && ve.svcSlot > 0 { savedSvcSlot = ve.svcSlot }
+                if ve.exposeIngress { exposeIng = true }
+                if ve.ingressPort > 0 { ingPort = ve.ingressPort }
+                if ve.allowedTeamsMask != u64(0) {
+                    existingMask = ve.allowedTeamsMask
+                    haveExistingMask = true
+                }
+                break
+            }
+        }
+        if ownerTid > 0 {
+            let shortN = shortServiceName(&svcName)
+            existingMask = computeAllowedTeamsMask(&r.teams, ownerTid, &ownerTName, &shortN, &visCopy)
+            haveExistingMask = true
+        }
+    })
+    if onDrained {
+        println("[lexplex node " + cfg.nodeId.toStr() + "] failing over " + svcName + " onto node " +
+                stbNode.toStr() + " although it is DRAINED: its primary is gone. The service is routed there " +
+                "until it is deployed again")
+        let _fd = io.flushStdout()
+    }
+    let allowedMask = if haveExistingMask { existingMask } else { u64(1) }
+    let vReqObj = conf.VipSyncReq{
+        name: Some(svcName.clone()),
+        vipIp: vipIp.clone(),
+        targetIp: stbIp.clone(),
+        vipPort: vipPort,
+        targetNode: stbNode,
+        targetPort: tgtPort,
+        replicas: None,
+        qosClass: Some(qosClass),
+        enclaveId: Some(1),
+        serviceId: Some(svcId),
+        generation: Some(newGen),
+        svcSlot: if savedSvcSlot > 0 { Some(savedSvcSlot) } else { None },
+        ownerTeamId: Some(ownerTid),
+        ownerTeamName: if len(ownerTName) > 0 { Some(ownerTName.clone()) } else { None },
+        visibility: Some(visCopy),
+        allowFrom: if len(allowFromCopy) > 0 { Some(allowFromCopy) } else { None },
+        allowedTeamsMaskHex: Some(conf.u64ToHex(allowedMask)),
+        exposeIngress: Some(exposeIng),
+        ingressPort: Some(ingPort),
+        failover: Some(true)
+    }
+    let vBody = json.encode(&vReqObj)
+    let peers = snapshotClusterPeers(cp)
+    for peer in &peers {
+        if peer.id == leasePrimary { continue }
+        if peer.id == cfg.nodeId {
+            let entry = VipEntry{
+                vipIp: conf.parseIpv4U32(&vipIp), vipPort: u16(vipPort),
+                targetNode: stbNode, targetIp: conf.parseIpv4U32(&stbIp), targetPort: u16(tgtPort), replicas: 1,
+                qosClass: qosClass, enclaveId: 1, serviceId: svcId, generation: newGen,
+                svcSlot: savedSvcSlot,
+                ownerTeamId: u16(ownerTid), allowedTeamsMask: allowedMask,
+                exposeIngress: exposeIng, ingressPort: ingPort
+            }
+            upsertVipRoute(rt, dnsSt, &svcName, entry)
+            let _av2 = applyVipTable(rt, gossipSt)
+        } else {
+            let pAddr = peer.ip + ":" + cfg.httpPort.toStr()
+            for attempt in 0..3 {
+                let vr = peercall.signed(meshSt, &pAddr, "POST", "/vip/sync", &vBody, &cfg.nodeSigningKey, 500)
+                if vr.isOk() { break }
+                if attempt < 2 { let _sl = task.sleep(50) }
+            }
+        }
+    }
+    let tAfterVipNs = time.monotonicNs()
+    // Into Raft by way of reportTask, which tries until it is there.
+    q.placement = "node=" + stbNode.toStr() + ",target=" + stbIp + ":" + tgtPort.toStr() + ",svc=" +
+                  svcId.toStr() + ",gen=" + newGen.toStr() + ",role=Active"
+    q.route = vBody.clone()
+    var one = [q]
+    rt.with(fn(r: mut &RuntimeState) { append(mut &r.desired.promotions, pop(mut &one)) })
+
+    let promoRpcMs = (tAfterPromoNs - tPromoStartNs) / 1000000
+    let vipFlipMs = (tAfterVipNs - tAfterPromoNs) / 1000000
+    let promoMs = (tAfterVipNs - tPromoStartNs) / 1000000
+    rt.with(fn(r: mut &RuntimeState) {
+        if r.clusterLease.svcName != svcName { return }       // the lease in memory is another's
+        r.clusterLease.promoted = true
+        r.clusterLease.promotionMs = promoMs
+        r.clusterLease.guardWaitMs = guardWaitMs
+        r.clusterLease.generation = newGen
+        r.clusterLease.primaryNode = stbNode
+    })
+    println("GATE49_PROMOTED_ACTIVE node=" + stbNode.toStr() + " gen=" + newGen.toStr() +
+            " promotion_ms=" + promoMs.toStr() + " promo_rpc_ms=" + promoRpcMs.toStr() +
+            " vip_flip_ms=" + vipFlipMs.toStr() +
+            " guard_wait_ms=" + guardWaitMs.toStr())
+    let _flp = io.flushStdout()
+    return true
+}
+
 pub fn leaseAndFailoverTask(arg: LeaseTaskArg): int {
     let LeaseTaskArg{cfg: cfg, clusterPeers: cp, mbox: mbox, gossip: gossipSt, dns: dnsSt, stopFlag: stopFlag, rt: rt} = move(arg)
     let meshSt = meshOf(&rt)
+    var stoppedSince: FastMap[str, int] = newFastMap()      // by spawnId, when its node first said so
+    var stoppedSaid: FastMap[str, bool] = newFastMap()      // and whether an alert has
+    var stoppedTried: FastMap[str, int] = newFastMap()      // when its standby last did not take over
     while !conf.isStopping(&stopFlag) {
         let nowMs = time.monotonicNs() / 1000000
         var myRole = 0
@@ -3212,6 +3389,7 @@ pub fn leaseAndFailoverTask(arg: LeaseTaskArg): int {
 
         var needRenewIdx = -1
         var needRenewLeader = -1
+        var fenceBy = -1            // the first moment a primary here must be fenced
         var fenceIdx = -1
         var fencePid: i32 = i32(0)
         var fenceSvcId = 0
@@ -3283,9 +3461,13 @@ pub fn leaseAndFailoverTask(arg: LeaseTaskArg): int {
                         fencePid = mpid
                         fenceSvcId = r.managed[i].serviceId
                         fenceName = r.managed[i].name.clone()
-                    } else if nowMs - r.managed[i].lastRenewMs >= 50 && needRenewIdx < 0 {
-                        needRenewIdx = i
-                        needRenewLeader = myLeader
+                    } else {
+                        let by = r.managed[i].leaseExpiryMs - 20
+                        if fenceBy < 0 || by < fenceBy { fenceBy = by }
+                        if nowMs - r.managed[i].lastRenewMs >= 50 && needRenewIdx < 0 {
+                            needRenewIdx = i
+                            needRenewLeader = myLeader
+                        }
                     }
                 } else if pol == 0 && mpid > i32(0) && otherAlive == 0 && !r.managed[i].surviveVerified {
                     if conf.procKill(mpid, i32(0)) == i32(0) {
@@ -3315,13 +3497,19 @@ pub fn leaseAndFailoverTask(arg: LeaseTaskArg): int {
 
         if needRenewIdx >= 0 {
             var renewed = false
+            // The lease is dated from before the leader is asked. The leader dates it from
+            // when it answers, so the primary's lease ends before the leader's.
+            let askedMs = time.monotonicNs() / 1000000
+            // Waiting for the answer must not keep this task from fencing in time.
+            let left = fenceBy - askedMs
+            let waitMs = if left > 80 { 80 } else if left > 1 { left } else { 1 }
             if needRenewLeader == cfg.nodeId || needRenewLeader < 0 {
                 if aliveCount >= 2 { renewed = true }
             } else {
                 match findClusterPeerIp(&cp, needRenewLeader) {
                     Some(lip) {
                         let lAddr = lip + ":" + cfg.httpPort.toStr()
-                        match peercall.signed(&meshSt, &lAddr, "GET", "/lease/renew", "", &cfg.nodeSigningKey, 80) {
+                        match peercall.signed(&meshSt, &lAddr, "GET", "/lease/renew", "", &cfg.nodeSigningKey, waitMs) {
                             Ok(resp) {
                                 if strings.indexOf(&resp, "\"ok\":true", 0) >= 0 { renewed = true }
                             }
@@ -3336,7 +3524,7 @@ pub fn leaseAndFailoverTask(arg: LeaseTaskArg): int {
                 rt.with(fn(r: mut &RuntimeState) {
                     if needRenewIdx < len(r.managed) && !r.managed[needRenewIdx].fenced {
                         r.managed[needRenewIdx].lastRenewMs = rNow
-                        r.managed[needRenewIdx].leaseExpiryMs = rNow + 250
+                        r.managed[needRenewIdx].leaseExpiryMs = askedMs + 250
                     }
                 })
             }
@@ -3363,138 +3551,85 @@ pub fn leaseAndFailoverTask(arg: LeaseTaskArg): int {
             let stbAt = if decided.isSome() { findClusterPeerIp(&cp, stbNode) } else { None }
             match stbAt {
                 Some(stbIp) {
-                    var q = decided.unwrap()
-                    let guardWaitMs = nowMs - leaseIssMs
-                    let newGen = gen + 1
-                    let replAddr = stbIp + ":" + stbReplPort.toStr()
-                    let pBody = "{\"generation\":" + newGen.toStr() + "}"
-                    let pReq = "POST /promote HTTP/1.1\r\nHost: " + replAddr + "\r\nContent-Length: " +
-                               len(pBody).toStr() + "\r\nConnection: close\r\n\r\n" + pBody
-                    let pRes = conf.httpCallFor(&replAddr, &pReq, 500)
-                    let promoOk = strings.indexOf(&pRes.unwrapOr(""), "PROMOTE_OK", 0) >= 0
-                    if promoOk {
-                        let tAfterPromoNs = time.monotonicNs()
-                        var ownerTid = 0
-                        var ownerTName = ""
-                        var visCopy: []str = []
-                        var allowFromCopy: []str = []
-                        var savedSvcSlot = 0
-                        var exposeIng = false
-                        var ingPort = 0
-                        var existingMask: u64 = u64(1)
-                        var haveExistingMask = false
-                        var onDrained = false
-                        rt.with(fn(r: mut &RuntimeState) {
-                            let _new = noteFailedOver(r, svcId, newGen)
-                            onDrained = r.drainedNodes.has(&stbNode)
-                            match r.vipAclMeta.get(&svcId.toStr()) {
-                                Some(m) {
-                                    ownerTid = m.ownerTeamId
-                                    ownerTName = m.ownerTeamName.clone()
-                                    exposeIng = m.exposeIngress
-                                    for v in &m.visibility { append(mut &visCopy, v.clone()) }
-                                    for af in &m.allowFrom { append(mut &allowFromCopy, af.clone()) }
-                                }
-                                None {}
-                            }
-                            for ve in &r.vipRoutes {
-                                if ve.serviceId == svcId {
-                                    if ownerTid == 0 && ve.ownerTeamId > u16(0) { ownerTid = int(ve.ownerTeamId) }
-                                    if savedSvcSlot == 0 && ve.svcSlot > 0 { savedSvcSlot = ve.svcSlot }
-                                    if ve.exposeIngress { exposeIng = true }
-                                    if ve.ingressPort > 0 { ingPort = ve.ingressPort }
-                                    if ve.allowedTeamsMask != u64(0) {
-                                        existingMask = ve.allowedTeamsMask
-                                        haveExistingMask = true
-                                    }
-                                    break
-                                }
-                            }
-                            if ownerTid > 0 {
-                                let shortN = shortServiceName(&svcName)
-                                existingMask = computeAllowedTeamsMask(&r.teams, ownerTid, &ownerTName, &shortN, &visCopy)
-                                haveExistingMask = true
-                            }
-                        })
-                        if onDrained {
-                            println("[lexplex node " + cfg.nodeId.toStr() + "] failing over " + svcName + " onto node " +
-                                    stbNode.toStr() + " although it is DRAINED: its primary is gone. The service is routed there " +
-                                    "until it is deployed again")
-                            let _fd = io.flushStdout()
-                        }
-                        let allowedMask = if haveExistingMask { existingMask } else { u64(1) }
-                        let vReqObj = conf.VipSyncReq{
-                            name: Some(svcName.clone()),
-                            vipIp: vipIp.clone(),
-                            targetIp: stbIp.clone(),
-                            vipPort: vipPort,
-                            targetNode: stbNode,
-                            targetPort: tgtPort,
-                            replicas: None,
-                            qosClass: Some(qosClass),
-                            enclaveId: Some(1),
-                            serviceId: Some(svcId),
-                            generation: Some(newGen),
-                            svcSlot: if savedSvcSlot > 0 { Some(savedSvcSlot) } else { None },
-                            ownerTeamId: Some(ownerTid),
-                            ownerTeamName: if len(ownerTName) > 0 { Some(ownerTName.clone()) } else { None },
-                            visibility: Some(visCopy),
-                            allowFrom: if len(allowFromCopy) > 0 { Some(allowFromCopy) } else { None },
-                            allowedTeamsMaskHex: Some(conf.u64ToHex(allowedMask)),
-                            exposeIngress: Some(exposeIng),
-                            ingressPort: Some(ingPort),
-                            failover: Some(true)
-                        }
-                        let vBody = json.encode(&vReqObj)
-                        let peers = snapshotClusterPeers(&cp)
-                        for peer in &peers {
-                            if peer.id == leasePrimary { continue }
-                            if peer.id == cfg.nodeId {
-                                let entry = VipEntry{
-                                    vipIp: conf.parseIpv4U32(&vipIp), vipPort: u16(vipPort),
-                                    targetNode: stbNode, targetIp: conf.parseIpv4U32(&stbIp), targetPort: u16(tgtPort), replicas: 1,
-                                    qosClass: qosClass, enclaveId: 1, serviceId: svcId, generation: newGen,
-                                    svcSlot: savedSvcSlot,
-                                    ownerTeamId: u16(ownerTid), allowedTeamsMask: allowedMask,
-                                    exposeIngress: exposeIng, ingressPort: ingPort
-                                }
-                                upsertVipRoute(&rt, &dnsSt, &svcName, entry)
-                                let _av2 = applyVipTable(&rt, &gossipSt)
-                            } else {
-                                let pAddr = peer.ip + ":" + cfg.httpPort.toStr()
-                                for attempt in 0..3 {
-                                    let vr = peercall.signed(&meshSt, &pAddr, "POST", "/vip/sync", &vBody, &cfg.nodeSigningKey, 500)
-                                    if vr.isOk() { break }
-                                    if attempt < 2 { let _sl = task.sleep(50) }
-                                }
-                            }
-                        }
-                        let tAfterVipNs = time.monotonicNs()
-                        // Into Raft by way of reportTask, which tries until it is there.
-                        q.placement = "node=" + stbNode.toStr() + ",target=" + stbIp + ":" + tgtPort.toStr() + ",svc=" +
-                                      svcId.toStr() + ",gen=" + newGen.toStr() + ",role=Active"
-                        q.route = vBody.clone()
-                        var one = [q]
-                        rt.with(fn(r: mut &RuntimeState) { append(mut &r.desired.promotions, pop(mut &one)) })
-
-                        let promoRpcMs = (tAfterPromoNs - tPromoStartNs) / 1000000
-                        let vipFlipMs = (tAfterVipNs - tAfterPromoNs) / 1000000
-                        let promoMs = (tAfterVipNs - tPromoStartNs) / 1000000
-                        rt.with(fn(r: mut &RuntimeState) {
-                            r.clusterLease.promoted = true
-                            r.clusterLease.promotionMs = promoMs
-                            r.clusterLease.guardWaitMs = guardWaitMs
-                            r.clusterLease.generation = newGen
-                            r.clusterLease.primaryNode = stbNode
-                        })
-                        println("GATE49_PROMOTED_ACTIVE node=" + stbNode.toStr() + " gen=" + newGen.toStr() +
-                                " promotion_ms=" + promoMs.toStr() + " promo_rpc_ms=" + promoRpcMs.toStr() +
-                                " vip_flip_ms=" + vipFlipMs.toStr() +
-                                " guard_wait_ms=" + guardWaitMs.toStr())
-                        let _flp = io.flushStdout()
+                    let l = conf.LeaseInitReq{
+                        name: svcName.clone(), vipIp: vipIp.clone(), serviceId: svcId, generation: gen, vipPort: vipPort,
+                        primaryNode: leasePrimary, standbyNode: stbNode, standbyReplPort: stbReplPort,
+                        targetPort: tgtPort, qosClass: Some(qosClass), partitionPolicy: None, leaseMs: None, promoted: None
                     }
+                    let _ok = promoteStandby(&cfg, &cp, &meshSt, &dnsSt, &gossipSt, &rt, &l, decided.unwrap(), &stbIp,
+                                             nowMs - leaseIssMs, tPromoStartNs)
                 }
                 None {}
+            }
+        }
+
+        // Primaries that stopped themselves and have said so (POST /lease/stopped).
+        var reports: []conf.StoppedReq = []
+        rt.with(fn(r: mut &RuntimeState) { while len(r.stopped) > 0 { append(mut &reports, pop(mut &r.stopped)) } })
+        for rep in &reports {
+            if myRole != raft.ROLE_LEADER || aliveCount < 2 { continue }       // it says so again
+            let tStartNs = time.monotonicNs()
+            var row = ""
+            rt.with(fn(r: mut &RuntimeState) { row = r.desired.leases.getOr(&rep.name, "") })
+            if len(row) == 0 { continue }
+            let l = match json.decode[conf.LeaseInitReq](&row) {
+                Ok(x) { x }
+                Err(_) { continue }
+            }
+            // Said of an earlier lease, or said before: nothing to do.
+            if conf.optBool(&l.promoted, false) || l.generation != rep.generation || l.primaryNode != rep.node { continue }
+            var waiting = false         // taken over already, on its way into Raft
+            rt.with(fn(r: mut &RuntimeState) { for w in &r.desired.promotions { if w.name == rep.name { waiting = true } } })
+            if waiting { continue }
+            var stbAlive = l.standbyNode == cfg.nodeId
+            gossipSt.with(fn(g: mut &gossip.GossipState) {
+                if l.standbyNode >= 0 && l.standbyNode < len(g.peers) {
+                    let pg = g.peers[l.standbyNode]
+                    if pg.known && pg.alive && (nowMs - pg.lastSeenMs) < 120 { stbAlive = true }
+                }
+            })
+            let first = stoppedSince.getOr(&rep.spawnId, nowMs)
+            stoppedSince.put(rep.spawnId.clone(), first)
+            // The instance that stopped must be the one the catalog has as primary.
+            var active = ""
+            rt.with(fn(r: mut &RuntimeState) { active = r.desired.rows.getOr(&(rep.name + ":Active"), "") })
+            let same = match json.decode[conf.SpawnEntry](&active) {
+                Ok(e) { e.node == rep.node && conf.optStr(&e.req.spawnId) == rep.spawnId }
+                Err(_) { false }
+            }
+            if !same { continue }
+            var done = false
+            // Not too often after a failure: a standby that does not answer holds this task,
+            // which also renews the leases of the primaries on this node.
+            if stbAlive && nowMs - stoppedTried.getOr(&rep.spawnId, -1000) >= 1000 {
+                let decided = promotionBasis(&mbox, &rt, &rep.name, l.generation, l.primaryNode, l.standbyNode,
+                                             l.standbyReplPort)
+                match findClusterPeerIp(&cp, l.standbyNode) {
+                    Some(stbIp) {
+                        if decided.isSome() {
+                            println("[lexplex node " + cfg.nodeId.toStr() + "] " + rep.name + ": its primary on node " +
+                                    rep.node.toStr() + " says it has stopped; node " + l.standbyNode.toStr() + " takes over")
+                            done = promoteStandby(&cfg, &cp, &meshSt, &dnsSt, &gossipSt, &rt, &l, decided.unwrap(), &stbIp,
+                                                  nowMs - first, tStartNs)
+                            if !done { stoppedTried.put(rep.spawnId.clone(), nowMs) }
+                        }
+                    }
+                    None {}
+                }
+            }
+            if done {
+                rt.with(fn(r: mut &RuntimeState) { r.noStandby.remove(&rep.name) })
+            } else if nowMs - first >= NO_STANDBY_ALERT_MS {
+                rt.with(fn(r: mut &RuntimeState) { r.noStandby.put(rep.name.clone(), nowMs) })
+                if !stoppedSaid.has(&rep.spawnId) {
+                    stoppedSaid.put(rep.spawnId.clone(), true)
+                    let what = rep.name + " is DOWN: its primary on node " + rep.node.toStr() + " stopped itself and the " +
+                               "standby on node " + l.standbyNode.toStr() + " cannot take over. It is made primary as soon " +
+                               "as it answers; otherwise deploy the service again"
+                    println("[lexplex node " + cfg.nodeId.toStr() + "] ALERT " + what)
+                    let _fa = io.flushStdout()
+                    sendSyslogEvent(&cfg, 34, "SERVICE_DOWN_NO_STANDBY", "", "", &what)
+                }
             }
         }
 

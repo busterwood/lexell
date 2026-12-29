@@ -27,6 +27,26 @@ static pid_t spawn_lexfsd(void) {
     return pid;
 }
 
+/* lexfsd commits one more transaction and dies before writing any of them home. */
+static int crash_after_commit(pid_t fs_pid, const char *msg) {
+    int cfd = open("/mnt/.lexfs_test_jbd2_crash", O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (cfd < 0) return fail("open /.lexfs_test_jbd2_crash");
+    ssize_t cw = write(cfd, msg, strlen(msg));
+    if (cw != -1 || errno != EIO) {
+        close(cfd);
+        return fail("expected EIO when lexfsd crashed mid-commit");
+    }
+    close(cfd);
+    int status = 0;
+    if (waitpid(fs_pid, &status, 0) != fs_pid || !WIFEXITED(status) || WEXITSTATUS(status) != 99) {
+        return fail("waitpid crashed lexfsd != 99");
+    }
+    return 0;
+}
+
+#define REUSE_BYTES (16 * 4096)
+static unsigned char reuse_want[REUSE_BYTES], reuse_got[REUSE_BYTES];
+
 static int wait_for_mount(void) {
     struct stat st;
     for (int i = 0; i < 400; i++) {
@@ -134,20 +154,9 @@ int main(void) {
 
     /* Part B: Live JBD2 crash & replay */
     printf("[ext4_jbd2_test @ core 0] Part B: triggering JBD2 committed-but-uncheckpointed crash...\n");
-    int cfd = open("/mnt/.lexfs_test_jbd2_crash", O_CREAT | O_WRONLY | O_TRUNC, 0644);
-    if (cfd < 0) return fail("open /.lexfs_test_jbd2_crash");
     const char *rec_msg = "JBD2_REPLAY_OK_42\n";
-    ssize_t cw = write(cfd, rec_msg, strlen(rec_msg));
-    if (cw != -1 || errno != EIO) {
-        close(cfd);
-        return fail("expected EIO when lexfsd crashed mid-commit");
-    }
-    close(cfd);
-
+    if (crash_after_commit(fs_pid, rec_msg) != 0) return 1;
     int status = 0;
-    if (waitpid(fs_pid, &status, 0) != fs_pid || !WIFEXITED(status) || WEXITSTATUS(status) != 99) {
-        return fail("waitpid crashed lexfsd != 99");
-    }
     printf("[ext4_jbd2_test @ core 0] lexfsd exited with 99; checking -EIO while unmounted...\n");
 
     int ufd = open("/mnt/seed.txt", O_RDONLY);
@@ -170,6 +179,41 @@ int main(void) {
     rmsg[rn] = '\0';
     if (strcmp(rmsg, rec_msg) != 0) return fail("recovered_from_jbd2.txt content mismatch");
     printf("[ext4_jbd2_test @ core 0] PASS: JBD2 recovered /mnt/recovered_from_jbd2.txt = %s", rmsg);
+
+    /* Part C: a block that was a directory's, and is in the journal as that, is file
+     * data by the time of the crash. Replay must leave the data alone. */
+    if (mkdir("/mnt/reuse_dir", 0755) != 0) return fail("mkdir /mnt/reuse_dir");
+    /* Only the new directory's own fsync commits it: nothing else of it is dirty. */
+    int dfd = open("/mnt/reuse_dir", O_RDONLY);
+    if (dfd < 0 || fsync(dfd) != 0) return fail("commit the new directory");
+    close(dfd);
+    if (rmdir("/mnt/reuse_dir") != 0) return fail("rmdir /mnt/reuse_dir");
+    for (size_t i = 0; i < REUSE_BYTES; i++) reuse_want[i] = (unsigned char)(i * 7 + (i >> 12) + 1);
+    int ufd2 = open("/mnt/reused.bin", O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (ufd2 < 0) return fail("open /mnt/reused.bin");
+    if (write(ufd2, reuse_want, REUSE_BYTES) != REUSE_BYTES) return fail("write /mnt/reused.bin");
+    if (fsync(ufd2) != 0) return fail("fsync /mnt/reused.bin");
+    close(ufd2);
+    if (crash_after_commit(fs_pid, rec_msg) != 0) return 1;
+    fs_pid = spawn_lexfsd();
+    if (fs_pid < 0) return fail("respawn /sbin/lexfsd (part C)");
+    if (wait_for_mount() != 0) return fail("timeout waiting for /mnt remount (part C)");
+    ufd2 = open("/mnt/reused.bin", O_RDONLY);
+    if (ufd2 < 0) return fail("open /mnt/reused.bin after replay");
+    size_t got = 0;
+    while (got < REUSE_BYTES) {
+        ssize_t r = read(ufd2, reuse_got + got, REUSE_BYTES - got);
+        if (r <= 0) return fail("read /mnt/reused.bin");
+        got += (size_t)r;
+    }
+    close(ufd2);
+    for (size_t i = 0; i < REUSE_BYTES; i++) {
+        if (reuse_got[i] != reuse_want[i]) {
+            printf("[ext4_jbd2_test @ core 0] FAIL: replay changed byte %zu of /mnt/reused.bin (block %zu of it)\n", i, i / 4096);
+            return 1;
+        }
+    }
+    printf("[ext4_jbd2_test @ core 0] PASS: replay left a reused block's data alone\n");
 
     /* Cleanly stop lexfsd before exiting */
     kill(fs_pid, SIGTERM);

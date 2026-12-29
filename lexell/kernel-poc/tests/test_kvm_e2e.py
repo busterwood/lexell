@@ -4011,6 +4011,7 @@ def test_gate34_ring3_ext4_jbd2(tmpdir: Path, kbuild: Path) -> None:
         "[ext4_jbd2_test @ core 0] lexfsd exited with 99; checking -EIO while unmounted...",
         "[lexfsd] jbd2: replayed",
         "[ext4_jbd2_test @ core 0] PASS: JBD2 recovered /mnt/recovered_from_jbd2.txt = JBD2_REPLAY_OK_42",
+        "[ext4_jbd2_test @ core 0] PASS: replay left a reused block's data alone",
         "[ext4_jbd2_test @ core 0] ALL GATE 34 EXT4 + JBD2 REPLAY CHECKS PASSED!",
         "[core 0] process exited cleanly with status 0",
     ]
@@ -6031,6 +6032,7 @@ def test_gate_ipv6(tmpdir: Path, kbuild: Path) -> None:
         "[ipv6_test] PASS Test 1: native [::1] TCP + getsockname/getpeername + IPPROTO_IPV6 sockopts",
         "[ipv6_test] PASS Test 2 & 3: dual-stack [::] (IPv4 ::ffff:127.0.0.1 + [::1]) & IPV6_V6ONLY=1",
         "[ipv6_test] PASS Test 4: AF_INET6 UDP loopback, dual-stack IPv4->IPv6 UDP & sendmsg/recvmsg",
+        "[ipv6_test] PASS Test 4b: UDP datagrams wait in turn",
         "[ipv6_test] PASS Test 5: 2-vCPU cross-core [::1] + dual-stack TCP loopback + epoll_wait (4 KiB x2)",
         "GATE IPV6 PASS: AF_INET6 + dual-stack + V6ONLY + UDP6 + 2-vCPU cross-core epoll OK",
         "[core 0] process exited cleanly with status 0",

@@ -147,7 +147,7 @@ Left open: a receiver that has itself just restarted can be fed a recording unde
 
 As built (step 5). Every call of one node's `lexplex` to another's on 9442 goes through
 `lexplex_peer.lxl`: `/local/spawn`, `/local/remove`, `/vip/sync`, `/lease/init`,
-`/lease/renew`, `/logs`, `/exec`, `/rules`, `/svc/down`, `/svc/promoted`, `/kernel/apply`,
+`/lease/renew`, `/lease/stopped`, `/logs`, `/exec`, `/rules`, `/svc/down`, `/svc/promoted`, `/kernel/apply`,
 and the LexCAS fetch of manifests and chunks. One connection a call. The node that is
 called takes a signed request only if it is signed as the node whose key sealed it
 (`X-Lex-Auth-Node`), with role `peer`. The leader writes `ctl/<node>` = `1` one second after
@@ -197,9 +197,26 @@ for that to hold for both.
 
   A killed node was found silent by both others after 115 to 142 ms. After restarts, step 5
   had silences of 1 to 2 s between nodes that were up in 5 of 6; step 6 had none of 1 s or
-  more in 6. So step 6 makes false silences rare but not impossible: 347 ms is longer than
-  the lease, and the cause of the ones left is not known. The kernel's one-datagram socket is
-  unchanged, and clusters of more than three nodes were not measured.
+  more in 6. So step 6 made false silences rare but not impossible.
+- The cause of those left was the one-datagram socket. Each peer sends every 11 ms or so.
+  When two peers' datagrams reached a node in one pass over its network card, the second
+  replaced the first before `lexplex` could run, and with equal periods the two stayed in
+  step for many turns (about one datagram in ten was lost so). A LexKernel UDP socket now
+  keeps what arrives, in order, up to 16 KiB, and drops what finds no room. Silences of
+  120 ms or more between nodes that were up, three nodes, each killed and booted again once
+  in a run of 178 s (QEMU, virtual-only; host load 0.3 to 10 on 16 CPUs):
+
+  | Kernel | Watched | Datagram reached the node, not read | Host stalled or busy |
+  |---|---|---|---|
+  | One datagram | 396 s | 26 | 14 |
+  | Queued | 752 s | 0 | 5 |
+
+  The ones left, of about 0.7 s, were the host's: a plain process beside the VMs that
+  samples every 20 ms stopped for as long. A node on a kernel from before still holds one
+  datagram. Clusters of more than three nodes were not measured.
+- A silence of gossip alone moves no service. A primary's lease is renewed over its own
+  connection to the leader: with the primary's gossip cut at the switch for 3 s, no node was
+  promoted and no primary fenced.
 - A node sends `WLM3` from its start, and `WLM2` too while a member's `ctl/` level is under 2
   (and until it has read its members). From level 2 the others do not believe a sender's
   `WLM2`. The leader writes the level that a node has said, and only upwards.

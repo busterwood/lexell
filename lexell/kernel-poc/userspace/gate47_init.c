@@ -89,6 +89,7 @@ int main(void) {
     int is_gate61_cnsa2 = (stat("/etc/gate61_cnsa2", &st) == 0);
     int is_gate62a = (stat("/etc/gate62a", &st) == 0);
     int is_gate62b = (stat("/etc/gate62b", &st) == 0);
+    int is_gate68 = (stat("/etc/gate68", &st) == 0);    /* with gate49, which sets it up */
     if (is_gate59 && stat("/etc/gate59_gc.txt", &st) == 0) {
         (void)copy_file_sync("/etc/gate59_gc.txt", "/mnt/etc/gate59_gc.txt");
     }
@@ -150,7 +151,7 @@ int main(void) {
         probe_pid = fork();
         if (probe_pid < 0) return 5;
         if (probe_pid == 0) {
-            char *probe_flag = is_gate62b ? "--probe62b" : (is_gate62a ? "--probe62a" : (is_gate61_cnsa2 ? "--probe61-cnsa2" : (is_gate61 ? "--probe61" : (is_gate59 ? "--probe59" : (is_gate57 ? "--probe57" : (is_gate56 ? "--probe56" : (is_gate52 ? "--probe52" : (is_gate51 ? "--probe51" : (is_gate50 ? "--probe50" : (is_gate49 ? "--probe49" : (is_gate48 ? "--probe48" : "--probe")))))))))));
+            char *probe_flag = is_gate68 ? "--probe68" : is_gate62b ? "--probe62b" : (is_gate62a ? "--probe62a" : (is_gate61_cnsa2 ? "--probe61-cnsa2" : (is_gate61 ? "--probe61" : (is_gate59 ? "--probe59" : (is_gate57 ? "--probe57" : (is_gate56 ? "--probe56" : (is_gate52 ? "--probe52" : (is_gate51 ? "--probe51" : (is_gate50 ? "--probe50" : (is_gate49 ? "--probe49" : (is_gate48 ? "--probe48" : "--probe")))))))))));
             char *const argv[] = { "/bin/lexplex_probe", probe_flag, "--conf", "/mnt/etc/lexplex.conf", NULL };
             execve("/bin/lexplex_probe", argv, LEXPLEX_ENVP);
             fprintf(stderr, "[gate47_init] execve /bin/lexplex_probe %s failed errno=%d\n", probe_flag, errno);

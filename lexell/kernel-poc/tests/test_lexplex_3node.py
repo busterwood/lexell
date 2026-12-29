@@ -677,27 +677,26 @@ def test_gate49a_deterministic_compiler(tmpdir: Path) -> Path:
     return det_bin
 
 
-def test_gate49b_nonstop_failover_and_partition_policies(tmpdir: Path, kbuild: Path, det_actor_bin: Path) -> None:
-    print("[Gate 49B] Booting 3-VM live KVM cluster for PartitionPolicy + kill -9 NonStop Failover...")
-    g49_dir = tmpdir / "gate49_lexplex"
-    g49_dir.mkdir(parents=True, exist_ok=True)
-
-    lexplex_bin, probe_bin = compile_lexplex_bins(g49_dir)
+def _ledger_cluster(work: Path, kbuild: Path, det_actor_bin: Path, sw: L2VirtualSwitch,
+                    marks: tuple[str, ...]) -> tuple[list[list[str]], list[Path]]:
+    """Three nodes with what the ledger probes deploy: each one's QEMU command line and disk.
+    `marks` names the /etc files that pick the probe."""
+    lexplex_bin, probe_bin = compile_lexplex_bins(work)
     host_libs = e2e.collect_host_ldd_libs([lexplex_bin, probe_bin, det_actor_bin])
 
-    init_elf = g49_dir / "gate47_init.elf"
+    init_elf = work / "gate47_init.elf"
     e2e.run_checked([
         e2e.MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", "-Werror",
         str(e2e.KERNEL_POC / "userspace" / "gate47_init.c"),
         "-o", str(init_elf),
     ])
-    svc_elf = g49_dir / "lexplex_echo_svc.elf"
+    svc_elf = work / "lexplex_echo_svc.elf"
     e2e.run_checked([
         e2e.MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", "-Werror",
         str(e2e.KERNEL_POC / "userspace" / "lexplex_echo_svc.c"),
         "-o", str(svc_elf),
     ])
-    cli_elf = g49_dir / "lexplex_vip_client.elf"
+    cli_elf = work / "lexplex_vip_client.elf"
     e2e.run_checked([
         e2e.MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", "-Werror",
         str(e2e.KERNEL_POC / "userspace" / "lexplex_vip_client.c"),
@@ -705,19 +704,99 @@ def test_gate49b_nonstop_failover_and_partition_policies(tmpdir: Path, kbuild: P
     ])
 
     lexpack = e2e.KERNEL_POC / "tools" / "lexpack.py"
-    echo_pack = json.loads(e2e.run_checked(["python3", str(lexpack), "pack", str(svc_elf), str(g49_dir / "cas_echo")]).stdout.strip())
-    ledger_pack = json.loads(e2e.run_checked(["python3", str(lexpack), "pack", str(det_actor_bin), str(g49_dir / "cas_ledger")]).stdout.strip())
+    echo_pack = json.loads(e2e.run_checked(["python3", str(lexpack), "pack", str(svc_elf), str(work / "cas_echo")]).stdout.strip())
+    ledger_pack = json.loads(e2e.run_checked(["python3", str(lexpack), "pack", str(det_actor_bin), str(work / "cas_ledger")]).stdout.strip())
     echo_mhash = echo_pack["manifest_hash"]
     ledger_mhash = ledger_pack["manifest_hash"]
     print(f"  [Gate 49B lexpack] echo={echo_mhash[:16]}... ({echo_pack['total_bytes']}B), ledger={ledger_mhash[:16]}... ({ledger_pack['total_bytes']}B)")
 
-    conf_dir = g49_dir / "confs"
+    conf_dir = work / "confs"
     e2e.run_checked([str(lexplex_bin), "--keygen", str(conf_dir)])
     clear_allowed(conf_dir)
 
-    sw = ReplaySwitch(1)        # the primary that is killed
     ips = ["10.42.0.11", "10.42.0.12", "10.42.0.13"]
     ext4_imgs: list[Path] = []
+    cmds: list[list[str]] = []
+    for i in range(3):
+        ndir = work / f"node{i}"
+        boot_dir = ndir / "iso_root" / "boot"
+        boot_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
+        shutil.copy2(kbuild / "iso_root" / "boot" / "lexfsd.elf", boot_dir / "lexfsd.elf")
+        shutil.copy2(init_elf, boot_dir / "gate47_init.elf")
+
+        initrd_path = boot_dir / "initrd.tar"
+        with tarfile.open(initrd_path, "w", format=tarfile.USTAR_FORMAT) as tf:
+            e2e.add_tar_bytes(tf, "bin/lexplex", lexplex_bin.read_bytes(), 0o755)
+            if i == 0:
+                e2e.add_tar_bytes(tf, "bin/lexplex_probe", probe_bin.read_bytes(), 0o755)
+                e2e.add_tar_bytes(tf, "run/secrets/operator_root.seed", (conf_dir / "operator_root.seed").read_bytes(), 0o600)
+            e2e.add_tar_bytes(tf, "etc/lexplex.conf", (conf_dir / f"node{i}.conf").read_bytes(), 0o644)
+            e2e.add_tar_bytes(tf, "run/secrets/operator_root.pub", (conf_dir / "operator_root.pub").read_bytes(), 0o644)
+            e2e.add_tar_bytes(tf, "run/secrets/node_seed.key", (conf_dir / f"node{i}_seed.key").read_bytes(), 0o600)
+            for mark in marks:
+                e2e.add_tar_bytes(tf, "etc/" + mark, b"1\n", 0o644)
+            e2e.add_tar_bytes(tf, "etc/passwd", b"root:x:0:0:root:/root:/bin/sh\n", 0o644)
+            e2e.add_tar_bytes(tf, "etc/group", b"root:x:0:\n", 0o644)
+            if i == 0:
+                e2e.add_tar_bytes(tf, "etc/gate49_echo_manifest.txt", (echo_mhash + "\n").encode(), 0o644)
+                e2e.add_tar_bytes(tf, "etc/gate49_ledger_manifest.txt", (ledger_mhash + "\n").encode(), 0o644)
+                e2e.add_tar_bytes(tf, "bin/lexplex_echo_svc", svc_elf.read_bytes(), 0o755)
+                e2e.add_tar_bytes(tf, "bin/det_ledger_actor", det_actor_bin.read_bytes(), 0o755)
+            if i == 2:
+                e2e.add_tar_bytes(tf, "bin/lexplex_vip_client", cli_elf.read_bytes(), 0o755)
+            for arcname, real_path in sorted(host_libs.items()):
+                if arcname.endswith("ld-linux-x86-64.so.2"):
+                    e2e.add_tar_bytes(tf, "usr/lib/ld-linux-x86-64.so.2", real_path.read_bytes(), 0o755)
+                    e2e.add_tar_symlink(tf, "lib64/ld-linux-x86-64.so.2", "../usr/lib/ld-linux-x86-64.so.2")
+                else:
+                    e2e.add_tar_bytes(tf, arcname, real_path.read_bytes(), 0o755)
+
+        (boot_dir / "limine.conf").write_text(
+            "timeout: 0\n\n"
+            "/LexellKernel\n"
+            "    protocol: limine\n"
+            "    kernel_path: boot():/boot/kernel.elf\n"
+            "    module_path: boot():/boot/lexfsd.elf\n"
+            "    module_cmdline: lexfsd\n"
+            "    module_path: boot():/boot/gate47_init.elf\n"
+            "    module_cmdline: gate47_init\n"
+            "    module_path: boot():/boot/initrd.tar\n"
+            "    module_cmdline: initrd\n"
+        )
+        iso_path = ndir / f"node{i}.iso"
+        e2e.build_limine_iso(ndir / "iso_root", iso_path)
+
+        ext4_img = ndir / f"ext4_node{i}.img"
+        ext4_img.write_bytes(b"\0" * (32 * 1024 * 1024))
+        e2e.run_checked(["mke2fs", "-q", "-t", "ext4", "-b", "4096", "-F", "-L", f"lexplex{i}", str(ext4_img)])
+        ext4_imgs.append(ext4_img)
+
+        cfg2_iso = build_config2_iso(ndir, i, ips[i])
+        cmd = [
+            e2e.QEMU, "-enable-kvm", "-cpu", "host", "-smp", "2", "-m", "384M",
+            "-serial", "stdio", "-no-reboot", "-display", "none", "-monitor", "none",
+            "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+            "-drive", f"file={ext4_img},if=none,id=vda,format=raw",
+            "-device", "virtio-blk-pci,drive=vda,num-queues=2,vectors=3,disable-legacy=on",
+            "-drive", f"file={cfg2_iso},if=none,id=vdb,format=raw,readonly=on",
+            "-device", "virtio-blk-pci,drive=vdb,disable-legacy=on",
+            "-netdev", f"socket,id=n0,connect=127.0.0.1:{sw.port}",
+            "-device", f"virtio-net-pci,netdev=n0,mac={NODE_MACS[i]},disable-legacy=on",
+            "-cdrom", str(iso_path),
+        ]
+        cmds.append(cmd)
+    return cmds, ext4_imgs
+
+
+def test_gate49b_nonstop_failover_and_partition_policies(tmpdir: Path, kbuild: Path, det_actor_bin: Path) -> None:
+    print("[Gate 49B] Booting 3-VM live KVM cluster for PartitionPolicy + kill -9 NonStop Failover...")
+    g49_dir = tmpdir / "gate49_lexplex"
+    g49_dir.mkdir(parents=True, exist_ok=True)
+
+    sw = ReplaySwitch(1)        # the primary that is killed
+    cmds, ext4_imgs = _ledger_cluster(g49_dir, kbuild, det_actor_bin, sw, ("gate49",))
+    node1_cmd, node2_cmd = cmds[1], cmds[2]
     procs: list[subprocess.Popen[bytes]] = []
     logs: list[list[str]] = [[], [], []]
     node2_partitioned = threading.Event()
@@ -725,84 +804,12 @@ def test_gate49b_nonstop_failover_and_partition_policies(tmpdir: Path, kbuild: P
     node1_killed = threading.Event()
     node1_booted: list[int] = []        # where in logs[1] its second life begins
     node1_redeploy: list[int] = []      # and where the primary is deployed there again
-    node1_cmd: list[str] = []
     node2_booted: list[int] = []        # likewise, for logs[2]
-    node2_cmd: list[str] = []
     killed_rc: list[int] = []
     kill_ts: list[float] = [0.0]
 
     try:
-        for i in range(3):
-            ndir = g49_dir / f"node{i}"
-            boot_dir = ndir / "iso_root" / "boot"
-            boot_dir.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(kbuild / "iso_root" / "boot" / "kernel.elf", boot_dir / "kernel.elf")
-            shutil.copy2(kbuild / "iso_root" / "boot" / "lexfsd.elf", boot_dir / "lexfsd.elf")
-            shutil.copy2(init_elf, boot_dir / "gate47_init.elf")
-
-            initrd_path = boot_dir / "initrd.tar"
-            with tarfile.open(initrd_path, "w", format=tarfile.USTAR_FORMAT) as tf:
-                e2e.add_tar_bytes(tf, "bin/lexplex", lexplex_bin.read_bytes(), 0o755)
-                if i == 0:
-                    e2e.add_tar_bytes(tf, "bin/lexplex_probe", probe_bin.read_bytes(), 0o755)
-                    e2e.add_tar_bytes(tf, "run/secrets/operator_root.seed", (conf_dir / "operator_root.seed").read_bytes(), 0o600)
-                e2e.add_tar_bytes(tf, "etc/lexplex.conf", (conf_dir / f"node{i}.conf").read_bytes(), 0o644)
-                e2e.add_tar_bytes(tf, "run/secrets/operator_root.pub", (conf_dir / "operator_root.pub").read_bytes(), 0o644)
-                e2e.add_tar_bytes(tf, "run/secrets/node_seed.key", (conf_dir / f"node{i}_seed.key").read_bytes(), 0o600)
-                e2e.add_tar_bytes(tf, "etc/gate49", b"1\n", 0o644)
-                e2e.add_tar_bytes(tf, "etc/passwd", b"root:x:0:0:root:/root:/bin/sh\n", 0o644)
-                e2e.add_tar_bytes(tf, "etc/group", b"root:x:0:\n", 0o644)
-                if i == 0:
-                    e2e.add_tar_bytes(tf, "etc/gate49_echo_manifest.txt", (echo_mhash + "\n").encode(), 0o644)
-                    e2e.add_tar_bytes(tf, "etc/gate49_ledger_manifest.txt", (ledger_mhash + "\n").encode(), 0o644)
-                    e2e.add_tar_bytes(tf, "bin/lexplex_echo_svc", svc_elf.read_bytes(), 0o755)
-                    e2e.add_tar_bytes(tf, "bin/det_ledger_actor", det_actor_bin.read_bytes(), 0o755)
-                if i == 2:
-                    e2e.add_tar_bytes(tf, "bin/lexplex_vip_client", cli_elf.read_bytes(), 0o755)
-                for arcname, real_path in sorted(host_libs.items()):
-                    if arcname.endswith("ld-linux-x86-64.so.2"):
-                        e2e.add_tar_bytes(tf, "usr/lib/ld-linux-x86-64.so.2", real_path.read_bytes(), 0o755)
-                        e2e.add_tar_symlink(tf, "lib64/ld-linux-x86-64.so.2", "../usr/lib/ld-linux-x86-64.so.2")
-                    else:
-                        e2e.add_tar_bytes(tf, arcname, real_path.read_bytes(), 0o755)
-
-            (boot_dir / "limine.conf").write_text(
-                "timeout: 0\n\n"
-                "/LexellKernel\n"
-                "    protocol: limine\n"
-                "    kernel_path: boot():/boot/kernel.elf\n"
-                "    module_path: boot():/boot/lexfsd.elf\n"
-                "    module_cmdline: lexfsd\n"
-                "    module_path: boot():/boot/gate47_init.elf\n"
-                "    module_cmdline: gate47_init\n"
-                "    module_path: boot():/boot/initrd.tar\n"
-                "    module_cmdline: initrd\n"
-            )
-            iso_path = ndir / f"node{i}.iso"
-            e2e.build_limine_iso(ndir / "iso_root", iso_path)
-
-            ext4_img = ndir / f"ext4_node{i}.img"
-            ext4_img.write_bytes(b"\0" * (32 * 1024 * 1024))
-            e2e.run_checked(["mke2fs", "-q", "-t", "ext4", "-b", "4096", "-F", "-L", f"lexplex{i}", str(ext4_img)])
-            ext4_imgs.append(ext4_img)
-
-            cfg2_iso = build_config2_iso(ndir, i, ips[i])
-            cmd = [
-                e2e.QEMU, "-enable-kvm", "-cpu", "host", "-smp", "2", "-m", "384M",
-                "-serial", "stdio", "-no-reboot", "-display", "none", "-monitor", "none",
-                "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
-                "-drive", f"file={ext4_img},if=none,id=vda,format=raw",
-                "-device", "virtio-blk-pci,drive=vda,num-queues=2,vectors=3,disable-legacy=on",
-                "-drive", f"file={cfg2_iso},if=none,id=vdb,format=raw,readonly=on",
-                "-device", "virtio-blk-pci,drive=vdb,disable-legacy=on",
-                "-netdev", f"socket,id=n0,connect=127.0.0.1:{sw.port}",
-                "-device", f"virtio-net-pci,netdev=n0,mac={NODE_MACS[i]},disable-legacy=on",
-                "-cdrom", str(iso_path),
-            ]
-            if i == 1:
-                node1_cmd = cmd
-            if i == 2:
-                node2_cmd = cmd
+        for cmd in cmds:
             procs.append(subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT))
 
         t0 = time.monotonic()
@@ -970,8 +977,8 @@ def test_gate49b_nonstop_failover_and_partition_policies(tmpdir: Path, kbuild: P
 class ReplaySwitch(L2VirtualSwitch):
     """Records what one node gossips. While `replaying`, sends it all again, every 13 ms a
     sealed datagram and one of the first WLM2 ones, from before that node was known to
-    seal. (Not the nodes' own 10 ms: a LexKernel socket holds one datagram, and a replay
-    that always came right after a node's own would take its place.)"""
+    seal. (Not the nodes' own 10 ms, so that a replay does not always come right after a
+    node's own.)"""
 
     def __init__(self, node: int) -> None:
         self.node = mac_str_to_bytes(NODE_MACS[node])
@@ -1010,6 +1017,127 @@ class ReplaySwitch(L2VirtualSwitch):
                             self._send(c, struct.pack(">I", len(old)) + old)
                 self.replayed += 1
             time.sleep(0.013)
+
+
+class HoldSwitch(L2VirtualSwitch):
+    """Of a node in `held`, only ARP and gossip pass: the others still hear its heartbeats,
+    and nothing it asks reaches them. Of a node in `mute`, everything but gossip passes."""
+
+    def __init__(self) -> None:
+        self.held: set[bytes] = set()
+        self.mute: set[bytes] = set()
+        super().__init__()
+
+    def _forward_frame(self, src_sock: socket.socket, frame: bytes) -> None:
+        src = frame[6:12]
+        ipv4 = len(frame) >= 34 and frame[12:14] == b"\x08\x00"
+        gossip = False
+        if ipv4 and frame[23] == 17:
+            at = 14 + (frame[14] & 15) * 4
+            gossip = len(frame) >= at + 4 and struct.unpack_from("!H", frame, at + 2)[0] in (9441, 9442)
+        if (ipv4 and not gossip and src in self.held) or (gossip and src in self.mute):
+            return
+        super()._forward_frame(src_sock, frame)
+
+
+def _stopped_primary_case(case: str, work: Path, kbuild: Path, det_actor_bin: Path) -> str:
+    work.mkdir(parents=True, exist_ok=True)
+    sw = HoldSwitch()
+    cmds, _imgs = _ledger_cluster(work, kbuild, det_actor_bin, sw, ("gate49", "gate68"))
+    logs: list[list[tuple[float, str]]] = [[], [], []]
+    nodes: list[int] = []           # primary, standby, leader
+    released: list[float] = []      # when the standby was heard again
+    verdict = threading.Event()
+    procs: list[subprocess.Popen[bytes]] = []
+    timers: list[threading.Timer] = []
+
+    def later(secs: float, what) -> None:
+        timers.append(threading.Timer(secs, what))
+        timers[-1].start()
+
+    def heard_again(standby: bytes) -> None:
+        released.append(time.monotonic())
+        sw.mute.discard(standby)
+
+    def cut() -> None:
+        pri, stb = (mac_str_to_bytes(NODE_MACS[n]) for n in nodes[:2])
+        if case == "cut":
+            sw.block_mac(NODE_MACS[nodes[0]])
+            return
+        sw.held.add(pri)
+        if case == "nostandby":
+            sw.mute.add(stb)
+            later(4.0, lambda: heard_again(stb))
+        later(1.0, lambda: sw.held.discard(pri))
+
+    def read(idx: int, proc: subprocess.Popen[bytes]) -> None:
+        assert proc.stdout is not None
+        for raw in iter(proc.stdout.readline, b""):
+            line = raw.decode("utf-8", errors="replace").replace("\r", "")
+            logs[idx].append((time.monotonic(), line))
+            m = re.search(r"GATE68_CUT primary=(\d) standby=(\d) leader=(\d)", line)
+            if idx == 0 and m and not nodes:
+                nodes.extend(int(g) for g in m.groups())
+                cut()
+            if "GATE68_PASS" in line or "[gate68_probe] FAIL" in line:
+                verdict.set()
+
+    try:
+        for cmd in cmds:
+            procs.append(subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT))
+        for i in range(3):
+            threading.Thread(target=read, args=(i, procs[i]), daemon=True).start()
+        verdict.wait(60.0)
+        time.sleep(0.2)
+    finally:
+        for t in timers:
+            t.cancel()
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+        sw.stop()
+
+    def dump() -> str:
+        return "\n".join(f"=== Node {i} ===\n" + "".join(l for _, l in logs[i])[-6000:] for i in range(3))
+
+    def first(text: str, idx: int | None = None) -> float | None:
+        at = [t for i in range(3) if idx is None or i == idx for t, line in logs[i] if text in line]
+        return min(at) if at else None
+
+    def need(ok: bool, what: str) -> None:
+        if not ok:
+            raise RuntimeError(f"Gate 68 {case}: {what}\n{dump()}")
+
+    need(bool(nodes), "the probe did not get as far as the cut")
+    pri, stb, _leader = nodes
+    need(first("GATE68_PASS", 0) is not None, "the standby did not take over, or writes were lost")
+    fenced = first("FENCED primary svc=ledger/det-ledger", pri)
+    done = [(t, line) for i in range(3) for t, line in logs[i] if "GATE49_PROMOTED_ACTIVE" in line]
+    need(fenced is not None and len(done) == 1, f"one fence and one promotion expected, got {len(done)} promotions")
+    began = done[0][0] - int(re.search(r"promotion_ms=(\d+)", done[0][1])[1]) / 1000
+    need(fenced < began, f"the standby was made primary {1000 * (fenced - began):.0f} ms before the primary stopped")
+    said = first(f"says it has stopped; node {stb} takes over")
+    if case == "cut":
+        need(said is None, "the cut off primary was heard")
+    else:
+        need(said is not None and first("has stopped; telling the leader", pri) is not None,
+             "the standby took over without the primary saying that it had stopped")
+    if case == "nostandby":
+        alert = first("ALERT ledger/det-ledger is DOWN")
+        need(alert is not None and bool(released) and alert < released[0] < began,
+             "no alert while no standby was heard, or a promotion before it was")
+        need(first("is DOWN: the leader says that no standby answers", pri) is not None,
+             "the primary's node did not say that the service is down")
+        need(first("GATE68_DOWN_LISTED", 0) is not None, "/status did not list the service as down")
+    return f"{case}: stopped {1000 * (began - fenced):.0f} ms before the promotion"
+
+
+def test_gate68_lexplex_stopped_primary(tmpdir: Path, kbuild: Path, det_actor_bin: Path,
+                                        cases: tuple[str, ...] = ("stall", "nostandby", "cut")) -> None:
+    print("[Gate 68] A primary that stops itself: its standby takes over (3 VMs, one cluster a case)...")
+    t0 = time.monotonic()
+    said = [_stopped_primary_case(c, tmpdir / f"gate68_{c}", kbuild, det_actor_bin) for c in cases]
+    print(f"  PASS Gate 68 (stopped primary): {'; '.join(said)}; no answered write lost, elapsed={time.monotonic() - t0:.1f}s")
 
 
 def build_lexplex_hotswap_kernel(out_dir: Path, version_str: str, label: str, queues: int | None = None,
@@ -5404,6 +5532,7 @@ def main() -> int:
         test_gate48_lexcas_lexwire_vip(tmpdir, kbuild)
         det_actor_bin = test_gate49a_deterministic_compiler(tmpdir)
         test_gate49b_nonstop_failover_and_partition_policies(tmpdir, kbuild, det_actor_bin)
+        test_gate68_lexplex_stopped_primary(tmpdir, kbuild, det_actor_bin)
         test_gate50_signed_canary_hotswap_and_observability(tmpdir, kbuild)
         test_gate51_real_oci_lexcas_dedup_and_shared_ram(tmpdir, kbuild)
         run_gate_52(tmpdir, kbuild)
@@ -5417,7 +5546,7 @@ def main() -> int:
     test_lexplex_recovery.main()
     if not had_build and (e2e.KERNEL_POC / "build").exists():
         raise RuntimeError("Unexpected build/ directory created inside lexell/kernel-poc/")
-    print("GATES 47, 48, 49, 50, 51, 52, 56, 57, 59, 61, 62a, 62b, 63 & 64 PASSED!")
+    print("GATES 47, 48, 49, 50, 51, 52, 56, 57, 59, 61, 62a, 62b, 63, 64 & 68 PASSED!")
     let_unused = fuzz_line
     return 0
 
