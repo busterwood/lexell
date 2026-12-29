@@ -66,7 +66,7 @@ LexKernel applies that exact work-conserving headroom philosophy to CPU cores ac
 
 ### 3.1 Declarative `EnclaveTag` `PlacementHint` (HiperDispatch Cache-Coupling Policy)
 
-Inspired by IBM z/OS **`HiperDispatch`** vertical vs. horizontal core polarization, LexKernel encodes a declarative 2-bit **`PlacementHint`** directly inside bits `2..3` of `EnclaveTag.flags` (`sizeof(EnclaveTag) == 4 B` unchanged, zero struct growth) via `SYS_LEXELL_SET_ENCLAVE` (452), `lexkernel.setEnclavePlacement()`, `lexrun --coupling`, or `lex.yaml` (`coupling: auto|packed|spread|reactor` in `LexPlex`):
+Inspired by IBM z/OS **`HiperDispatch`** vertical vs. horizontal core polarization, LexKernel encodes a declarative 2-bit **`PlacementHint`** directly inside bits `2..3` of `EnclaveTag.flags` (`sizeof(EnclaveTag) == 4 B` unchanged, zero struct growth) via `SYS_LEXELL_SET_ENCLAVE` (1452), `lexkernel.setEnclavePlacement()`, `lexrun --coupling`, or `lex.yaml` (`coupling: auto|packed|spread|reactor` in `LexPlex`):
 
 | Hint (`EnclaveTag.flags` bits `2..3`) | `lex.yaml` / `/proc` Name | Polarization & Core Placement Policy | Ideal Workloads |
 |---|---|---|---|

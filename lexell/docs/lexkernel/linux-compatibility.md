@@ -14,7 +14,7 @@ flowchart TB
     end
 
     lin -->|"211 Linux x86-64 syscalls + Ring-3 vDSO + lexrun WLM wrapper"| k
-    nat -->|"27 Lexell-native syscalls (1450–1484) + LexRing DMA arenas & CQ IRQ delivery"| k
+    nat -->|"28 Lexell-native syscalls (1450–1485) + LexRing DMA arenas & CQ IRQ delivery"| k
 
     k["LexKernel (74,860 code LOC • 19.8 KiB CoreLocal • 255-Core NUMA • EEVDF • 0 Locks)"]
 
@@ -31,7 +31,7 @@ flowchart TB
 
 ## 1. Production Linux Runtimes Proven Live on Every Commit
 
-With **211 supported Linux x86-64 `SYS_*` calls** (plus `27` Lexell-native syscalls `1450–1484`) — including true multi-core `clone3` / `CLONE_THREAD` with `65,536`-FD `TgidFdTable` + SPSC proxying, owner-core lock-free `futex` (`WAIT_BITSET`/`WAKE_BITSET`/`CMP_REQUEUE`/`WAKE_OP`/`set_robust_list`), full Linux `ucontext_t` + `_xstate` `SIGSEGV` register rewrite (`REG_RIP`/`REG_RSP`), `1..64` `SIGRTMIN..SIGRTMAX`, `sys_membarrier`, `inotify_{init,init1,add_watch,rm_watch}`, `MSG_PEEK` + cross-core `sendmsg`/`recvmsg`, `sendfile`, `setpriority`/`getpriority` + `ioprio_set`/`ioprio_get` wired to per-core EEVDF, verified sealed `memfd` (`MFD_ALLOW_SEALING`, `F_ADD_SEALS`/`F_GET_SEALS`, `PTE_SEALED_RO`), `AF_UNIX` `SOCK_SEQPACKET` binary IPC framing + `SCM_RIGHTS` (`MSG_CMSG_CLOEXEC`/`MSG_TRUNC`/`MSG_CTRUNC`), `MADV_DONTNEED`, child-process `seccomp-bpf` (`SYS_seccomp` 317 + `PR_SET_SECCOMP`/`PR_GET_SECCOMP`, stacked cBPF filters, `SECCOMP_RET_ERRNO`/`TRAP`/`KILL_*`, `fork`/`clone` inheritance & `execve` preservation), `2 MiB` `MAP_NORESERVE` & `MAP_32BIT`, `/sys/fs/cgroup` v2 wired to `ServiceCtx`, `32`-mount VFS (`PATH_MAX = 4,096`), `flock`/`fcntl` byte-range locks + `ext4` `xattr`, `PTE_SHARED`, `SysV shm*`, `epoll` (`EPOLLET`, `EPOLLONESHOT`, `65,536` watches), and full `1024 B` `XSAVE64`/`XRSTOR64` AVX2 state — unmodified production runtimes boot and pass automated end-to-end workloads:
+With **211 supported Linux x86-64 `SYS_*` calls** (plus `28` Lexell-native syscalls `1450–1485`) — including true multi-core `clone3` / `CLONE_THREAD` with `65,536`-FD `TgidFdTable` + SPSC proxying, owner-core lock-free `futex` (`WAIT_BITSET`/`WAKE_BITSET`/`CMP_REQUEUE`/`WAKE_OP`/`set_robust_list`), full Linux `ucontext_t` + `_xstate` `SIGSEGV` register rewrite (`REG_RIP`/`REG_RSP`), `1..64` `SIGRTMIN..SIGRTMAX`, `sys_membarrier`, `inotify_{init,init1,add_watch,rm_watch}`, `MSG_PEEK` + cross-core `sendmsg`/`recvmsg`, `sendfile`, `setpriority`/`getpriority` + `ioprio_set`/`ioprio_get` wired to per-core EEVDF, verified sealed `memfd` (`MFD_ALLOW_SEALING`, `F_ADD_SEALS`/`F_GET_SEALS`, `PTE_SEALED_RO`), `AF_UNIX` `SOCK_SEQPACKET` binary IPC framing + `SCM_RIGHTS` (`MSG_CMSG_CLOEXEC`/`MSG_TRUNC`/`MSG_CTRUNC`), `MADV_DONTNEED`, child-process `seccomp-bpf` (`SYS_seccomp` 317 + `PR_SET_SECCOMP`/`PR_GET_SECCOMP`, stacked cBPF filters, `SECCOMP_RET_ERRNO`/`TRAP`/`KILL_*`, `fork`/`clone` inheritance & `execve` preservation), `2 MiB` `MAP_NORESERVE` & `MAP_32BIT`, `/sys/fs/cgroup` v2 wired to `ServiceCtx`, `32`-mount VFS (`PATH_MAX = 4,096`), `flock`/`fcntl` byte-range locks + `ext4` `xattr`, `PTE_SHARED`, `SysV shm*`, `epoll` (`EPOLLET`, `EPOLLONESHOT`, `65,536` watches), and full `1024 B` `XSAVE64`/`XRSTOR64` AVX2 state — unmodified production runtimes boot and pass automated end-to-end workloads:
 
 | Unmodified Software | Packaging | Automated Live KVM Verification |
 |---|---|---|
@@ -84,7 +84,7 @@ Every unmodified runtime above is benchmarked apples-to-apples against **Linux `
 ## 4. Trade-Offs & Boundaries
 
 - **Targeted server & sandbox syscall surface (211 syscalls, not desktop legacy):** LexKernel implements the modern x86-64 server and process-sandbox ABI needed by Rust, Ruby, Python, OpenJDK, .NET CoreCLR, Git, Go, V8, PostgreSQL, browser renderers (`memfd` sealing, `SOCK_SEQPACKET`, `SCM_RIGHTS`, `seccomp-bpf`), and POSIX tools — intentionally omitting legacy 32-bit `ia32` emulation, `io_uring` kernel complexity (native apps use simpler, lock-free `LexRing`), and Linux-specific `ebpf`/netfilter subsystems.
-- **Complete syscall map:** See **[LexKernel Linux x86-64 Syscall Compatibility Map](syscall-compatibility.md)** for the full generated Linux x86-64 ABI compatibility table (`211` supported Linux syscalls + `27` Lexell-native syscalls `1450–1484`), `-ENOSYS` behavior on unhandled calls, and native alternatives (`LexRing`, `lexfsd`, `SYS_LEXELL_KEXEC_CORE`, `SYS_LEXELL_WATCH_ATTACH`, etc.).
+- **Complete syscall map:** See **[LexKernel Linux x86-64 Syscall Compatibility Map](syscall-compatibility.md)** for the full generated Linux x86-64 ABI compatibility table (`211` supported Linux syscalls + `28` Lexell-native syscalls `1450–1485`), `-ENOSYS` behavior on unhandled calls, and native alternatives (`LexRing`, `lexfsd`, `SYS_LEXELL_KEXEC_CORE`, `SYS_LEXELL_WATCH_ATTACH`, etc.).
 
 ```bash
 python3 lexell/kernel-poc/tests/test_server_software.py

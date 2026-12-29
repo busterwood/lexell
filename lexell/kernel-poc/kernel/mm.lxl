@@ -1150,11 +1150,8 @@ pub fn mmMremap(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, oldAddr
     var newBase = core.tcbPtrRo(mmIdx)[0].mm.mmapNext
     if newBase == 0 { newBase = uaccess.USER_MMAP_BASE }
     let newSpan = u64(newPages) * pmm.PAGE_SIZE
-    while newBase < USER_MMAP_LIMIT && newSpan < (USER_MMAP_LIMIT - newBase) &&
-          !vm.isUserRangeUnmapped(pm, cr3, newBase, newBase + newSpan) {
-        newBase += newSpan
-    }
-    if newBase >= USER_MMAP_LIMIT || newSpan >= (USER_MMAP_LIMIT - newBase) { return ~u64(11) }
+    newBase = findAvailableRange(core, pm, mmIdx, cr3, newBase, newSpan, newSpan, pmm.PAGE_SIZE - 1, USER_MMAP_LIMIT)
+    if newBase == 0 { return ~u64(11) }
     core.tcbPtr(mmIdx)[0].mm.mmapNext = newBase + newSpan
 
     var movedPages = 0
@@ -1624,6 +1621,92 @@ pub fn mmMmapPopulatedSync(
     return ~u64(11)
 }
 
+pub fn overlapsVdso(base: u64, alignedLen: u64): bool {
+    return base < elf.VDSO_END_VA && (base + alignedLen) > elf.VDSO_VVAR_VA
+}
+
+fn isRangeAvailable(core: &tcb.CoreLocal, pm: arch.PhysMapper, mmIdx: int, cr3: u64, start: u64, end: u64): bool {
+    return !overlapsVdso(start, end - start) &&
+           !core.tcbPtrRo(mmIdx)[0].mm.overlapsReservedRange(start, end) &&
+           vm.isUserRangeUnmapped(pm, cr3, start, end)
+}
+
+fn findAvailableRange(
+    core: &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    mmIdx: int,
+    cr3: u64,
+    startCand: u64,
+    span: u64,
+    stepSize: u64,
+    alignMask: u64,
+    limit: u64
+): u64 {
+    var cand = (startCand + alignMask) & ~alignMask
+    while cand < limit && span <= (limit - cand) {
+        if overlapsVdso(cand, span) {
+            cand = (elf.VDSO_END_VA + alignMask) & ~alignMask
+            continue
+        }
+        let unres = core.tcbPtrRo(mmIdx)[0].mm.nextUnreservedVa(cand, span, alignMask)
+        if unres != cand {
+            cand = unres
+            continue
+        }
+        if vm.isUserRangeUnmapped(pm, cr3, cand, cand + span) {
+            return cand
+        }
+        if stepSize > (limit - cand) { break }
+        cand = (cand + stepSize + alignMask) & ~alignMask
+    }
+    return 0
+}
+
+fn mapProtNoneOrReserve(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    mmIdx: int,
+    baseVa: u64,
+    alignedLen: u64,
+    isFixed: bool,
+    usedHint: bool
+): u64 {
+    if alignedLen > 16 * 1024 * 1024 {
+        if isFixed && !core.tcbPtrRo(mmIdx)[0].mm.canAddReservedAfterClear(baseVa, baseVa + alignedLen, baseVa, baseVa + alignedLen) {
+            return ~u64(11)
+        }
+        if isFixed { let _u24 = mmMunmap(core, pm, mmIdx, baseVa, alignedLen) }
+        if !core.tcbPtr(mmIdx)[0].mm.addReservedRange(baseVa, baseVa + alignedLen) {
+            if !isFixed && !usedHint { core.tcbPtr(mmIdx)[0].mm.mmapNext = baseVa }
+            return ~u64(11)
+        }
+        return baseVa
+    }
+    if isFixed { let _u24 = mmMunmap(core, pm, mmIdx, baseVa, alignedLen) }
+    let cr3 = core.tcbPtr(mmIdx)[0].regs.cr3
+    core.inCommitSection = 1
+    var pageVa = baseVa
+    let endVa  = baseVa + alignedLen
+    var ok     = true
+    var lastPdKey: u64  = ~u64(0)
+    var lastPtPhys: u64 = 0
+    while pageVa < endVa {
+        match vm.mapDemandPageFast(mut &core.pool, pm, cr3, pageVa, vm.PTE_PROT_NONE, mut &lastPdKey, mut &lastPtPhys) {
+            Ok(_)  { pageVa += pmm.PAGE_SIZE }
+            Err(_) { ok = false; break }
+        }
+    }
+    if ok {
+        core.inCommitSection = 0
+        return baseVa
+    }
+    var undoVa = baseVa
+    while undoVa < pageVa { let _u24b = vm.unmapUserPage(mut &core.pool, pm, cr3, undoVa); undoVa += pmm.PAGE_SIZE }
+    if !isFixed && !usedHint { core.tcbPtr(mmIdx)[0].mm.mmapNext = baseVa }
+    core.inCommitSection = 0
+    return ~u64(11)
+}
+
 pub fn mmReserveFileMmapRange(
     core: mut &tcb.CoreLocal,
     pm: arch.PhysMapper,
@@ -1638,31 +1721,31 @@ pub fn mmReserveFileMmapRange(
     var baseVa: u64 = 0
     outUsedHint = false
     if isFixed {
-        if (a1 & 0xfff) != 0 || a1 >= uaccess.USER_STACK_TOP || alignedLen > (uaccess.USER_STACK_TOP - a1) {
+        if (a1 & 0xfff) != 0 || a1 >= uaccess.USER_STACK_TOP || alignedLen > (uaccess.USER_STACK_TOP - a1) ||
+           overlapsVdso(a1, alignedLen) {
             return ~u64(21)
         }
         baseVa = a1
     } else if a1 != 0 && (a1 & 0xfff) == 0 && a1 >= 0x10000 && a1 < USER_MMAP_LIMIT &&
               alignedLen <= (USER_MMAP_LIMIT - a1) &&
               (a1 < uaccess.USER_MMAP_BASE || a1 >= core.tcbPtrRo(mmIdx)[0].mm.mmapNext) &&
-              vm.isUserRangeUnmapped(pm, cr3, a1, a1 + alignedLen) {
+              isRangeAvailable(core, pm, mmIdx, cr3, a1, a1 + alignedLen) {
         baseVa = a1
         outUsedHint = true
     } else {
-        baseVa = core.tcbPtrRo(mmIdx)[0].mm.mmapNext
-        if baseVa == 0 { baseVa = uaccess.USER_MMAP_BASE }
-        while baseVa < USER_MMAP_LIMIT && alignedLen < (USER_MMAP_LIMIT - baseVa) &&
-              !vm.isUserRangeUnmapped(pm, cr3, baseVa, baseVa + alignedLen) {
-            baseVa += alignedLen
-        }
-        if baseVa >= USER_MMAP_LIMIT || alignedLen >= (USER_MMAP_LIMIT - baseVa) {
+        let startCand = core.tcbPtrRo(mmIdx)[0].mm.mmapNext
+        baseVa = findAvailableRange(
+            core, pm, mmIdx, cr3,
+            if startCand == 0 { uaccess.USER_MMAP_BASE } else { startCand },
+            alignedLen, alignedLen, pmm.PAGE_SIZE - 1, USER_MMAP_LIMIT
+        )
+        if baseVa == 0 || alignedLen >= (USER_MMAP_LIMIT - baseVa) {
             return ~u64(11)
         }
         core.tcbPtr(mmIdx)[0].mm.mmapNext = baseVa + alignedLen
     }
     if a3 == 0 {
-        if isFixed { let _u24 = mmMunmap(core, pm, mmIdx, baseVa, alignedLen) }
-        return baseVa
+        return mapProtNoneOrReserve(core, pm, mmIdx, baseVa, alignedLen, isFixed, outUsedHint)
     }
     let reqPages = u32(alignedLen >> 12)
     if !core.tcbPtrRo(mmIdx)[0].mm.hasMemHeadroom(reqPages) {
@@ -1702,6 +1785,9 @@ pub fn mmMmapAnonOnly(
             return ~u64(8)
         }
         if (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 1 { return ~u64(12) }
+        if isShared && (a3 & PROT_WRITE) != 0 && (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 0 {
+            return ~u64(12)
+        }
     }
     var pteFlags: u64 = 0
     if (a3 & PROT_WRITE) != 0 { pteFlags |= vm.PTE_WRITABLE }
@@ -1714,33 +1800,32 @@ pub fn mmMmapAnonOnly(
         if !core.tcbPtrRo(mmIdx)[0].mm.hasMemHeadroom(hPages) {
             return ~u64(11)
         }
+        let cr3 = core.tcbPtr(mmIdx)[0].regs.cr3
         var hBaseVa: u64 = 0
         let prevMmapNext = core.tcbPtrRo(mmIdx)[0].mm.mmapNext
         if isFixed {
-            if (a1 & (vm.HUGE_PAGE_SIZE - 1)) != 0 || a1 >= 0x0000_7fff_0000_0000 || a2 > (0x0000_7fff_0000_0000 - a1) {
+            if (a1 & (vm.HUGE_PAGE_SIZE - 1)) != 0 || a1 >= 0x0000_7fff_0000_0000 || a2 > (0x0000_7fff_0000_0000 - a1) ||
+               overlapsVdso(a1, a2) {
                 return ~u64(21)
             }
             hBaseVa = a1
         } else {
-            var cand = prevMmapNext
-            if cand == 0 { cand = uaccess.USER_MMAP_BASE }
-            cand = (cand + vm.HUGE_PAGE_SIZE - 1) & vm.HUGE_PAGE_MASK
-            if cand >= 0x0000_7fff_0000_0000 || a2 >= (0x0000_7fff_0000_0000 - cand) { return ~u64(11) }
+            let startCand = if prevMmapNext == 0 { uaccess.USER_MMAP_BASE } else { prevMmapNext }
+            let cand = findAvailableRange(
+                core, pm, mmIdx, cr3, startCand, a2, vm.HUGE_PAGE_SIZE, vm.HUGE_PAGE_SIZE - 1, 0x0000_7fff_0000_0000
+            )
+            if cand == 0 { return ~u64(11) }
             hBaseVa = cand
             core.tcbPtr(mmIdx)[0].mm.mmapNext = hBaseVa + a2
         }
         core.inCommitSection = 1
-        let cr3 = core.tcbPtr(mmIdx)[0].regs.cr3
         var curVa = hBaseVa
         let endVa = hBaseVa + a2
         var hOk   = true
-        var anyHugePresent = false
         while curVa < endVa {
-            if isFixed && vm.unmapUserPageWasPresent(mut &core.pool, pm, cr3, curVa) {
-                anyHugePresent = true
-            }
             match core.pool.allocOrderZeroed(pm, 9) {
                 Some(phys2M) {
+                    if isFixed { let _uHu = mmMunmap(core, pm, mmIdx, curVa, vm.HUGE_PAGE_SIZE) }
                     match vm.mapUserHugePage2M(mut &core.pool, pm, cr3, curVa, phys2M, pteFlags) {
                         Ok(_)  { curVa += vm.HUGE_PAGE_SIZE }
                         Err(_) { core.pool.freeOrder(pm, phys2M, 9); hOk = false; break }
@@ -1750,20 +1835,16 @@ pub fn mmMmapAnonOnly(
             }
         }
         if hOk {
-            if isFixed && anyHugePresent {
-                flushLocalCr3(core, cr3)
-                performTlbShootdownForTask(core, mmIdx, cr3)
-            }
             core.tcbPtr(mmIdx)[0].mm.chargePages(hPages)
             core.inCommitSection = 0
             return hBaseVa
         }
+        var undoVa = hBaseVa
+        while undoVa < curVa {
+            let _u23 = vm.unmapUserPage(mut &core.pool, pm, cr3, undoVa)
+            undoVa += vm.HUGE_PAGE_SIZE
+        }
         if !isFixed {
-            var undoVa = hBaseVa
-            while undoVa < curVa {
-                let _u23 = vm.unmapUserPage(mut &core.pool, pm, cr3, undoVa)
-                undoVa += vm.HUGE_PAGE_SIZE
-            }
             core.tcbPtr(mmIdx)[0].mm.mmapNext = prevMmapNext
         }
         core.inCommitSection = 0
@@ -1775,7 +1856,8 @@ pub fn mmMmapAnonOnly(
     var usedHint = false
     let cr3 = core.tcbPtr(mmIdx)[0].regs.cr3
     if isFixed {
-        if (a1 & 0xfff) != 0 || a1 >= uaccess.USER_STACK_TOP || alignedLen > (uaccess.USER_STACK_TOP - a1) {
+        if (a1 & 0xfff) != 0 || a1 >= uaccess.USER_STACK_TOP || alignedLen > (uaccess.USER_STACK_TOP - a1) ||
+           overlapsVdso(a1, alignedLen) {
             return ~u64(21)
         }
         baseVa = a1
@@ -1783,70 +1865,33 @@ pub fn mmMmapAnonOnly(
         if alignedLen >= MAP_32BIT_LIMIT { return ~u64(11) }
         if a1 != 0 && (a1 & 0xfff) == 0 && a1 >= 0x10000 && a1 < MAP_32BIT_LIMIT &&
            alignedLen <= (MAP_32BIT_LIMIT - a1) &&
-           vm.isUserRangeUnmapped(pm, cr3, a1, a1 + alignedLen) {
+           isRangeAvailable(core, pm, mmIdx, cr3, a1, a1 + alignedLen) {
             baseVa = a1
             usedHint = true
         } else {
-            var cand = MAP_32BIT_BASE
             let step = if alignedLen < 0x10000 { alignedLen } else { u64(0x10000) }
-            while cand < MAP_32BIT_LIMIT && alignedLen <= (MAP_32BIT_LIMIT - cand) &&
-                  !vm.isUserRangeUnmapped(pm, cr3, cand, cand + alignedLen) {
-                cand += step
-            }
-            if cand >= MAP_32BIT_LIMIT || alignedLen > (MAP_32BIT_LIMIT - cand) { return ~u64(11) }
+            let cand = findAvailableRange(core, pm, mmIdx, cr3, MAP_32BIT_BASE, alignedLen, step, pmm.PAGE_SIZE - 1, MAP_32BIT_LIMIT)
+            if cand == 0 { return ~u64(11) }
             baseVa = cand
             usedHint = true
         }
     } else if a1 != 0 && (a1 & 0xfff) == 0 && a1 >= 0x10000 && a1 < USER_MMAP_LIMIT &&
               alignedLen <= (USER_MMAP_LIMIT - a1) &&
               (a1 < uaccess.USER_MMAP_BASE || a1 >= core.tcbPtrRo(mmIdx)[0].mm.mmapNext) &&
-              vm.isUserRangeUnmapped(pm, cr3, a1, a1 + alignedLen) {
+              isRangeAvailable(core, pm, mmIdx, cr3, a1, a1 + alignedLen) {
         baseVa = a1
         usedHint = true
     } else {
-        baseVa = core.tcbPtrRo(mmIdx)[0].mm.mmapNext
-        if baseVa == 0 { baseVa = uaccess.USER_MMAP_BASE }
-        if alignedLen >= vm.HUGE_PAGE_SIZE {
-            baseVa = (baseVa + vm.HUGE_PAGE_SIZE - 1) & vm.HUGE_PAGE_MASK
-        }
-        while baseVa < USER_MMAP_LIMIT && alignedLen < (USER_MMAP_LIMIT - baseVa) &&
-              !vm.isUserRangeUnmapped(pm, cr3, baseVa, baseVa + alignedLen) {
-            baseVa += alignedLen
-            if alignedLen >= vm.HUGE_PAGE_SIZE {
-                baseVa = (baseVa + vm.HUGE_PAGE_SIZE - 1) & vm.HUGE_PAGE_MASK
-            }
-        }
-        if baseVa >= USER_MMAP_LIMIT || alignedLen >= (USER_MMAP_LIMIT - baseVa) { return ~u64(11) }
+        let curNext = core.tcbPtrRo(mmIdx)[0].mm.mmapNext
+        let startCand = if curNext == 0 { uaccess.USER_MMAP_BASE } else { curNext }
+        let alignMask = if alignedLen >= vm.HUGE_PAGE_SIZE { vm.HUGE_PAGE_SIZE - 1 } else { pmm.PAGE_SIZE - 1 }
+        baseVa = findAvailableRange(core, pm, mmIdx, cr3, startCand, alignedLen, alignedLen, alignMask, USER_MMAP_LIMIT)
+        if baseVa == 0 || alignedLen >= (USER_MMAP_LIMIT - baseVa) { return ~u64(11) }
         core.tcbPtr(mmIdx)[0].mm.mmapNext = baseVa + alignedLen
     }
 
     if a3 == 0 {
-        if isFixed { let _u24 = mmMunmap(core, pm, mmIdx, baseVa, alignedLen) }
-        if alignedLen <= 16 * 1024 * 1024 {
-            core.inCommitSection = 1
-            var pageVa = baseVa
-            let endVa  = baseVa + alignedLen
-            var ok     = true
-            var lastPdKey: u64  = ~u64(0)
-            var lastPtPhys: u64 = 0
-            while pageVa < endVa {
-                match vm.mapDemandPageFast(mut &core.pool, pm, cr3, pageVa, vm.PTE_PROT_NONE, mut &lastPdKey, mut &lastPtPhys) {
-                    Ok(_)  { pageVa += pmm.PAGE_SIZE }
-                    Err(_) { ok = false; break }
-                }
-            }
-            if ok {
-                core.inCommitSection = 0
-                return baseVa
-            }
-            var undoVa = baseVa
-            while undoVa < pageVa { let _u24b = vm.unmapUserPage(mut &core.pool, pm, cr3, undoVa); undoVa += pmm.PAGE_SIZE }
-            if !isFixed && !usedHint { core.tcbPtr(mmIdx)[0].mm.mmapNext = baseVa }
-            core.inCommitSection = 0
-            return ~u64(11)
-        }
-        let _rAdded = core.tcbPtr(mmIdx)[0].mm.addReservedRange(baseVa, baseVa + alignedLen)
-        return baseVa
+        return mapProtNoneOrReserve(core, pm, mmIdx, baseVa, alignedLen, isFixed, usedHint)
     }
     let reqPages = u32(alignedLen >> 12)
     if !(isNoreserve && isAnon && !isShared) && !core.tcbPtrRo(mmIdx)[0].mm.hasMemHeadroom(reqPages) {

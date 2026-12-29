@@ -3445,6 +3445,21 @@ fn fastBytesEqLowerSpan(src: &[byte], a: int, b: int, n: int): bool {
     return true
 }
 
+fn scanFastUntilAvx2(src: &[byte], start: int, n: int, stopB: byte): int {
+    let vStop = VB.splat(stopB)
+    let vAmp = VB.splat(byte('&'))
+    let vCr = VB.splat(byte('\r'))
+    let vNul = VB.splat(byte(0))
+    var p = start
+    while p + 32 <= n {
+        let v = VB.load(src, p)
+        let m = ((v == vStop) | (v == vAmp) | (v == vCr) | (v == vNul)).bitmask()
+        if m != u64(0) { return p + int(m.trailingZeros()) }
+        p += 32
+    }
+    return p
+}
+
 fn tryFastHtmlFragment(dst: mut &dom.DomArena, targetParent: u32, src: &[byte], trackCreated: bool, trackInsertedTop: bool): Option[FragmentInsertResult] {
     let n = len(src)
     let useBulkPool = n > 0 && n <= 262144
@@ -3469,18 +3484,32 @@ fn tryFastHtmlFragment(dst: mut &dom.DomArena, targetParent: u32, src: &[byte], 
     var p = 0
     var curParent = targetParent
     var ok = true
+    var fp = dst.fastDomPtrs()
 
     while p < n {
         // 1. Scan text run up to '<' (all 4 specials '<', '&', '\r', NUL are <= 60!)
+        // Inline short-prefix scan avoids AVX2 function-call/splat overhead on short text runs (< 24B)!
         let tStart = p
         var hasAmp = false
-        while p < n {
+        let tPreLim = if p + 24 < n { p + 24 } else { n }
+        while p < tPreLim {
             let b = src[p]
             if b > byte('<') { p += 1; continue }
             if b == byte('<') { break }
             if b == byte('&') { hasAmp = true }
             else if b == byte('\r') || b == byte(0) { ok = false; break }
             p += 1
+        }
+        if ok && p == tPreLim && p < n && src[p] != byte('<') {
+            if p + 32 <= n { p = scanFastUntilAvx2(src, p, n, byte('<')) }
+            while p < n {
+                let b = src[p]
+                if b > byte('<') { p += 1; continue }
+                if b == byte('<') { break }
+                if b == byte('&') { hasAmp = true }
+                else if b == byte('\r') || b == byte(0) { ok = false; break }
+                p += 1
+            }
         }
         if !ok { break }
         if p > tStart {
@@ -3495,7 +3524,7 @@ fn tryFastHtmlFragment(dst: mut &dom.DomArena, targetParent: u32, src: &[byte], 
             } else {
                 sl = dst.allocMutBytes(src, tStart, p - tStart)
             }
-            let tn = dst.allocAndAppendParsedText(curParent, sl)
+            let tn = dst.allocAndAppendParsedTextFast(curParent, sl, mut &fp)
             if trackInsertedTop && len(dst.fastHtmlStackIds) == 0 { append(mut &insertedTop, tn) }
         }
         if p >= n { break }
@@ -3510,8 +3539,8 @@ fn tryFastHtmlFragment(dst: mut &dom.DomArena, targetParent: u32, src: &[byte], 
             let nameStart = p
             while p < n {
                 let b = src[p]
-                if (b >= byte('a') && b <= byte('z')) || (b >= byte('A') && b <= byte('Z')) ||
-                   (b >= byte('0') && b <= byte('9')) { p += 1 }
+                if b >= byte('a') && b <= byte('z') { p += 1 }
+                else if (b >= byte('A') && b <= byte('Z')) || (b >= byte('0') && b <= byte('9')) { p += 1 }
                 else { break }
             }
             let nameLen = p - nameStart
@@ -3544,8 +3573,8 @@ fn tryFastHtmlFragment(dst: mut &dom.DomArena, targetParent: u32, src: &[byte], 
         p += 1
         while p < n {
             let b = src[p]
-            if (b >= byte('a') && b <= byte('z')) || (b >= byte('A') && b <= byte('Z')) ||
-               (b >= byte('0') && b <= byte('9')) { p += 1 }
+            if b >= byte('a') && b <= byte('z') { p += 1 }
+            else if (b >= byte('A') && b <= byte('Z')) || (b >= byte('0') && b <= byte('9')) { p += 1 }
             else { break }
         }
         let nameLen = p - nameStart
@@ -3565,7 +3594,7 @@ fn tryFastHtmlFragment(dst: mut &dom.DomArena, targetParent: u32, src: &[byte], 
         let isVoid = fastIsVoidTag(tag)
         if !isVoid && len(dst.fastHtmlStackIds) >= 64 { ok = false; break }
 
-        let elId = dst.allocAndAppendParsedElement(curParent, tag)
+        let elId = dst.allocAndAppendParsedElementFast(curParent, tag, mut &fp)
         if trackInsertedTop && len(dst.fastHtmlStackIds) == 0 { append(mut &insertedTop, elId) }
         if trackCreated { append(mut &createdElements, elId) }
 
@@ -3596,8 +3625,9 @@ fn tryFastHtmlFragment(dst: mut &dom.DomArena, targetParent: u32, src: &[byte], 
             let aStart = p
             while p < n {
                 let ab = src[p]
-                if (ab >= byte('a') && ab <= byte('z')) || ab == byte('-') ||
-                   (ab >= byte('A') && ab <= byte('Z')) || (ab >= byte('0') && ab <= byte('9')) || ab == byte('_') { p += 1 }
+                if ab >= byte('a') && ab <= byte('z') { p += 1 }
+                else if ab == byte('-') || (ab >= byte('A') && ab <= byte('Z')) ||
+                        (ab >= byte('0') && ab <= byte('9')) || ab == byte('_') { p += 1 }
                 else { break }
             }
             let aLen = p - aStart
@@ -3625,13 +3655,25 @@ fn tryFastHtmlFragment(dst: mut &dom.DomArena, targetParent: u32, src: &[byte], 
                     p += 1
                     vStart = p
                     let hiSpec = if q == byte('"') { byte('&') } else { byte(39) }
-                    while p < n {
+                    let vPreLim = if p + 24 < n { p + 24 } else { n }
+                    while p < vPreLim {
                         let vb = src[p]
                         if vb > hiSpec { p += 1; continue }
                         if vb == q { break }
                         if vb == byte('&') { vAmp = true }
                         else if vb == byte('\r') || vb == byte(0) { ok = false; break }
                         p += 1
+                    }
+                    if ok && p == vPreLim && p < n && src[p] != q {
+                        if p + 32 <= n { p = scanFastUntilAvx2(src, p, n, q) }
+                        while p < n {
+                            let vb = src[p]
+                            if vb > hiSpec { p += 1; continue }
+                            if vb == q { break }
+                            if vb == byte('&') { vAmp = true }
+                            else if vb == byte('\r') || vb == byte(0) { ok = false; break }
+                            p += 1
+                        }
                     }
                     if !ok || p >= n { ok = false; break }
                     vEnd = p
