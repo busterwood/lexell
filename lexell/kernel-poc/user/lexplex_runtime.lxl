@@ -791,6 +791,7 @@ fn syncClusterCatalogToRuntime(node: &raft.RaftNode, rtSt: &task.Shared[RuntimeS
         }
     }
     var slotsChanged = false
+    var rulesChanged = false
     var reqSrcChanged = false
     rtSt.with(fn(r: mut &RuntimeState) {
         if r.requireSrcSlot != reqSrcSlot {
@@ -803,6 +804,7 @@ fn syncClusterCatalogToRuntime(node: &raft.RaftNode, rtSt: &task.Shared[RuntimeS
             r.zonesHash = zonesHash.clone()
             r.netRules = newNet.clone()
             r.netVersion += 1
+            rulesChanged = true
         }
         let newKeys = newSlots.keys()
         if len(newKeys) != len(r.svcSlots.keys()) {
@@ -822,7 +824,9 @@ fn syncClusterCatalogToRuntime(node: &raft.RaftNode, rtSt: &task.Shared[RuntimeS
             }
         }
     })
+    // The rules say which extra ports each route has.
     var vipChanged = haveRows && forgetRemovedRoutes(&svcRows, rtSt, dnsSt)
+    if rulesChanged { vipChanged = true }
     // An older leader's failover does not mark its route, but its lease says promoted.
     for kv in &svcRows {
         if !strings.startsWith(&kv.key, "lease/") { continue }
@@ -1786,6 +1790,11 @@ pub fn kernelHasRules(): bool {
     return strings.indexOf(&io.read("/proc/lexkernel").unwrapOr(""), "swap_refused=", 0) >= 0
 }
 
+// Does it let a service listen on the extra_ports of its deploy?
+pub fn kernelHasExtraPorts(): bool {
+    return strings.indexOf(&io.read("/proc/lexkernel").unwrapOr(""), "extra_ports=", 0) >= 0
+}
+
 // The kernel publishes one table at a time and refuses a second meanwhile.
 fn setVipTable(tablePtr: int, n: int, policyPtr: int, pubFlags: int): int {
     while true {
@@ -1895,6 +1904,15 @@ fn buildAndSetVipTable(rt: &task.Shared[RuntimeState], gossipSt: &task.Shared[go
         for name in &r.desired.down.keys() {
             downRows.put(r.vipSvcNames.getOr(name, -1).toStr(), r.desired.down.getOr(name, ""))
         }
+        var extras: FastMap[int, conf.NetRules] = newFastMap()    // by service id, those with extra_ports
+        for name in &r.netRules.keys() {
+            match json.decode[conf.NetRules](&r.netRules.getOr(name, "")) {
+                Ok(nr) { if nr.serviceId > 0 && len(conf.extraPortsOf(&nr)) > 0 { extras.put(nr.serviceId, nr.clone()) } }
+                Err(_) {}
+            }
+        }
+        var more: []VipEntry = []           // the extra ports' routes, after all the main ones
+        var moreAdmitted: []Option[[]int] = []
         for x0 in &r.vipRoutes {
             var down = if downRows.size() == 0 { 0 } else { downMask(&downRows.getOr(&x0.serviceId.toStr(), ""), x0.generation) }
             // With all of them down they stay: a client is then refused at once.
@@ -1920,8 +1938,31 @@ fn buildAndSetVipTable(rt: &task.Shared[RuntimeState], gossipSt: &task.Shared[go
                 x.vipIp = PARKED_VIP
             }
             append(mut &routes, x)
-            append(mut &admitted, row)
+            append(mut &admitted, row.clone())
+            // Each extra port is reached as the main one is: the same address, replicas,
+            // nodes and rules, at the port's own node port.
+            match extras.get(&x.serviceId) {
+                Some(nr) {
+                    let ports = conf.extraPortsOf(&nr)
+                    let wires = conf.extraWireOf(&nr)
+                    for i in 0..len(ports) {
+                        if rep >= conf.extraCountOf(&nr) || wires[i] == 0 { break }
+                        var e = x
+                        e.vipPort = u16(ports[i])
+                        e.targetPort = u16(wires[i] + rep)
+                        append(mut &more, e)
+                        append(mut &moreAdmitted, row.clone())
+                    }
+                }
+                None {}
+            }
         } }
+        // Should the table be full, it is an extra port that has no place, not a service.
+        for i in 0..len(more) {
+            if len(routes) >= VIP_MAX_ROUTES { break }
+            append(mut &routes, more[i])
+            append(mut &admitted, moreAdmitted[i].clone())
+        }
     })
     let n = len(routes)
     if n == 0 {

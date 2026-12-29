@@ -269,6 +269,8 @@ GATE64_LAUNCHER_C = r"""
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #ifndef SYS_LEXELL_SET_SERVICE_CTX
@@ -317,6 +319,31 @@ static char *const RUST_ENVP[] = {
     "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt",
     NULL
 };
+
+/* `service`: give it a service context first, with which an exec moves to another core. */
+static int run_unix_cores(int service) {
+    pid_t p = fork();
+    if (p == 0) {
+        if (service) {
+            struct lexell_svc_ctx_ext x;
+            memset(&x, 0, sizeof(x));
+            x.service_id = 6402;
+            x.service_gen = 1;
+            x.max_tasks = 64;
+            x.team_id = 1;
+            if (syscall(SYS_LEXELL_SET_SERVICE_CTX, SVC_CTX_EXT_MAGIC, &x, sizeof(x), 0, 0) != 0) _exit(125);
+        }
+        char *const argv[] = { "/bin/unix_cores", NULL };
+        execve("/bin/unix_cores", argv, NULL);
+        _exit(127);
+    }
+    int st = 0;
+    if (p < 0 || waitpid(p, &st, 0) != p || st) {
+        fprintf(stderr, "[gate64] unix_cores failed: 0x%x\n", st);
+        return 1;
+    }
+    return 0;
+}
 
 static int read_live_pages(long *out_pages) {
     int fd = open("/proc/lexkernel", O_RDONLY);
@@ -380,6 +407,20 @@ int main(void) {
 
     long live_before = -1;
     (void)read_live_pages(&live_before);
+
+    /* Unix sockets by path from every core (userspace/unix_cores.c): first as a service
+     * whose exec moves it to another core, since no process of core 0 has bound one yet;
+     * then on core 0, which keeps a program once it has one of its own. */
+    if (run_unix_cores(1)) return 10;
+    int pin = socket(AF_UNIX, SOCK_STREAM, 0);
+    struct sockaddr_un pin_at = { .sun_family = AF_UNIX, .sun_path = "/tmp/core0.sock" };
+    if (pin < 0 || bind(pin, (struct sockaddr *)&pin_at, sizeof(pin_at))) {
+        fprintf(stderr, "[gate64] bind on core 0 failed errno=%d\n", errno);
+        return 10;
+    }
+    if (run_unix_cores(0)) return 10;
+    close(pin);
+    unlink("/tmp/core0.sock");
 
     if (mkdir("/mnt/db", 0755) != 0 && errno != EEXIST) {
         fprintf(stderr, "[gate64] mkdir /mnt/db failed errno=%d\n", errno);
@@ -504,10 +545,16 @@ def test_gate64_rust_tokio_axum_rustls(tmpdir: Path, kbuild: Path) -> None:
         f"files={pack_info['files']} chunks={pack_info['total_chunks']}"
     )
 
+    unix_cores_bin = g64_dir / "unix_cores"
+    e2e.run_checked([
+        e2e.MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+        str(e2e.REPO_ROOT / "lexell" / "kernel-poc" / "userspace" / "unix_cores.c"), "-o", str(unix_cores_bin),
+    ])
     lexdb_libs = e2e.collect_host_ldd_libs([lexdb_bin])
     initrd_path = boot_dir / "initrd.tar"
     with tarfile.open(initrd_path, "w", format=tarfile.USTAR_FORMAT) as tf:
         e2e.add_tar_bytes(tf, "bin/lexdb", lexdb_bin.read_bytes(), 0o755)
+        e2e.add_tar_bytes(tf, "bin/unix_cores", unix_cores_bin.read_bytes(), 0o755)
         e2e.add_tar_bytes(tf, "etc/passwd", b"root:x:0:0:root:/root:/bin/sh\n", 0o644)
         e2e.add_tar_bytes(tf, "etc/group", b"root:x:0:\n", 0o644)
         for arcname, real_path in sorted(lexdb_libs.items()):
@@ -576,11 +623,15 @@ def test_gate64_rust_tokio_axum_rustls(tmpdir: Path, kbuild: Path) -> None:
         "[rust_tokio_client] GATE64_RUST_CLIENT_PASS total=500 ok=500 http=250 https_tls13=250",
         "[rust_tokio_srv] clean shutdown",
         "lexdb: stopping",
+        "[unix_cores] PASS cpu=0 ",
         "[gate64 @ core 0] ALL GATE 64 CHECKS PASSED!",
         "[core 0] process exited cleanly with status 0",
     ):
         if marker not in log:
             raise RuntimeError(f"Missing Gate 64 marker {marker!r}:\n{log}")
+
+    if not re.search(r"^\[unix_cores\] PASS cpu=[1-9]", log, re.MULTILINE):
+        raise RuntimeError(f"Gate 64: unix_cores did not run away from core 0:\n{log}")
 
     tel_m = re.search(
         r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",

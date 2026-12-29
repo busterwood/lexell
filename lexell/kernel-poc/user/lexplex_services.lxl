@@ -394,6 +394,120 @@ pub fn gcKeeps(mbox: &task.Shared[rt.Mailbox]): Result[[]str, Refusal] {
     return Ok(keep)
 }
 
+// ---- The node ports of extra_ports
+//
+// A listener on an extra port has a node port of its own, as one on the main port has the
+// wire port, so that two services may name the same extra port, as they may the same
+// `port`. The leader chooses it when it writes the deploy and keeps it in the service's
+// rules; no other service, of any team, may name it for a port of a node.
+
+// Those of the other services, one PortUse for the replicas of each extra port.
+fn nodePortsOfOthers(name: &str, svcRows: &[]raft.CatalogKV): []PortUse {
+    var out: []PortUse = []
+    for kv in svcRows {
+        if !strings.startsWith(&kv.key, "net/") || kv.key[4..len(kv.key)].toStr() == name { continue }
+        match json.decode[conf.NetRules](&kv.val) {
+            Ok(nr) {
+                for w in conf.extraWireOf(&nr) {
+                    if w > 0 { append(mut &out, PortUse{node: -1, port: w, count: conf.extraCountOf(&nr)}) }
+                }
+            }
+            Err(_) {}
+        }
+    }
+    return out
+}
+
+// Every port some service has on a node, as far as the catalog says.
+fn nodePortsNamed(svcRows: &[]raft.CatalogKV, meta: &[]raft.CatalogKV): []PortUse {
+    var out: []PortUse = []
+    let take = fn(port: int, count: int, to: mut &[]PortUse) { if port > 0 { append(to, PortUse{node: -1, port: port, count: count}) } }
+    for kv in meta {
+        if !strings.startsWith(&kv.key, SPAWN_PREFIX) { continue }
+        match json.decode[conf.SpawnEntry](&kv.val) {
+            Ok(e) {
+                take(conf.optInt(&e.req.targetPort, 0), conf.optInt(&e.req.count, 1), mut &out)
+                if conf.optStr(&e.req.role) == "HotStandby" { take(conf.addrPort(&conf.optStr(&e.req.arg3)), 1, mut &out) }
+            }
+            Err(_) {}
+        }
+    }
+    for kv in svcRows {
+        if strings.startsWith(&kv.key, "vip/route/") {
+            match json.decode[conf.VipSyncReq](&kv.val) {
+                Ok(r) {
+                    take(r.targetPort, max(1, conf.optInt(&r.replicas, 1)), mut &out)
+                    take(conf.optInt(&r.ingressPort, 0), 1, mut &out)
+                }
+                Err(_) {}
+            }
+        } else if strings.startsWith(&kv.key, "lease/") {
+            match json.decode[conf.LeaseInitReq](&kv.val) { Ok(l) { take(l.standbyReplPort, 1, mut &out) } Err(_) {} }
+        }
+    }
+    return out
+}
+
+// The rules of a deploy with the node ports of its extra ports filled in: those it had,
+// where they are still free, else free ones. PORT_TAKEN if the deploy's own ports (`uses`)
+// meet another service's node ports.
+pub fn giveNodePorts(
+    name: &str, netRow: &str, uses: &[]PortUse, svcRows: &[]raft.CatalogKV, meta: &[]raft.CatalogKV
+): Result[str, str] {
+    let others = nodePortsOfOthers(name, svcRows)
+    if clash(uses, &others) { return Err("PORT_TAKEN") }
+    if len(netRow) == 0 { return Ok("") }
+    var nr = match json.decode[conf.NetRules](netRow) { Ok(v) { v } Err(_) { return Ok(netRow.clone()) } }
+    let ports = conf.extraPortsOf(&nr)
+    if len(ports) == 0 { return Ok(netRow.clone()) }
+    let count = conf.extraCountOf(&nr)
+    var total = len(ports) * count
+    for o in &others { total += o.count }
+    if total > conf.EXTRA_PORTS_ALL {
+        return Err("all services together may have " + conf.EXTRA_PORTS_ALL.toStr() + " extra_ports, counted once a replica")
+    }
+    var had: FastMap[int, int] = newFastMap()          // extra port to node port
+    for kv in svcRows {
+        if kv.key != "net/" + name { continue }
+        match json.decode[conf.NetRules](&kv.val) {
+            Ok(old) {
+                if conf.extraCountOf(&old) >= count {
+                    let ws = conf.extraWireOf(&old)
+                    let ps = conf.extraPortsOf(&old)
+                    for i in 0..len(ps) { had.put(ps[i], ws[i]) }
+                }
+            }
+            Err(_) {}
+        }
+    }
+    var used = nodePortsNamed(svcRows, meta)
+    for u in &others { append(mut &used, PortUse{node: -1, port: u.port, count: u.count}) }
+    for u in uses { append(mut &used, PortUse{node: -1, port: u.port, count: u.count}) }
+    var given: []int = []
+    for p in ports {
+        var w = had.getOr(p, 0)
+        if w > 0 {
+            // A service's own ports of before are in `used` too, but not as node ports.
+            if clash(&[PortUse{node: -1, port: w, count: count}], &others) || clash(&[PortUse{node: -1, port: w, count: count}], uses) { w = 0 }
+            for g in &given { if conf.portsOverlap(w, count, g, count) { w = 0 } }
+        }
+        if w == 0 {
+            var c = conf.EXTRA_WIRE_FIRST
+            while c + count - 1 <= conf.EXTRA_WIRE_LAST && w == 0 {
+                if clash(&[PortUse{node: -1, port: c, count: count}], &used) { c += 1 } else { w = c }
+            }
+            if w == 0 { return Err("no node port is free for extra_ports") }
+        }
+        append(mut &given, w)
+        append(mut &used, PortUse{node: -1, port: w, count: count})
+    }
+    nr.extraWire = Some(given)
+    let cap = conf.capOf(netRow)
+    var js = json.encode(&nr)
+    if cap > 0 { js = conf.withCap(&js, cap) }
+    return Ok(js)
+}
+
 // PORT_TAKEN unless the ports are free of other teams' services, as far as this node's
 // catalog knows.
 pub fn checkPorts(mbox: &task.Shared[rt.Mailbox], name: &str, team: &str, uses: &[]PortUse): Result[int, Refusal] {
@@ -462,7 +576,7 @@ pub fn drainedWhy(node: int): str {
 // port the later sees the earlier and is refused: conflicting rows never enter the log.
 pub fn proposeDeploy(
     rtSt: &task.Shared[rt.RuntimeState], mbox: &task.Shared[rt.Mailbox],
-    base: &[]raft.CatalogOp, name: &str, role: &str, node: int, uses: &[]PortUse, req: &conf.SpawnReq
+    base: &[]raft.CatalogOp, name: &str, role: &str, node: int, uses: &[]PortUse, req: mut &conf.SpawnReq
 ): Result[u64, Refusal] {
     lockCatalog(rtSt)
     let res = proposeLocked(mbox, base, name, role, node, uses, req)
@@ -472,7 +586,7 @@ pub fn proposeDeploy(
 
 fn proposeLocked(
     mbox: &task.Shared[rt.Mailbox],
-    base: &[]raft.CatalogOp, name: &str, role: &str, node: int, uses: &[]PortUse, req: &conf.SpawnReq
+    base: &[]raft.CatalogOp, name: &str, role: &str, node: int, uses: &[]PortUse, req: mut &conf.SpawnReq
 ): Result[u64, Refusal] {
     let _leader = try settled(mbox)
     let _free = try checkPorts(mbox, name, &conf.optStr(&req.teamName), uses)
@@ -482,9 +596,15 @@ fn proposeLocked(
     }
     let meta = try rows(mbox, raft.CAT_META)
     if rt.drainedIn(&meta).has(&node) { return Err(refusal("409 Conflict", &drainedWhy(node))) }
+    let netRow = match giveNodePorts(name, &conf.optStr(&req.netRules), uses, &svcRows, &meta) {
+        Ok(js) { js }
+        Err(why) { return Err(refusal("409 Conflict", &why)) }
+    }
+    if req.netRules.isSome() { req.netRules = Some(netRow.clone()) }
     var ops: []raft.CatalogOp = []
     for op in base {
-        append(mut &ops, raft.CatalogOp{treeKind: op.treeKind, isDel: op.isDel, key: op.key.clone(), val: op.val.clone()})
+        let val = if op.key == "net/" + name && !op.isDel { netRow.clone() } else { op.val.clone() }
+        append(mut &ops, raft.CatalogOp{treeKind: op.treeKind, isDel: op.isDel, key: op.key.clone(), val: val})
     }
     for op in deployOps(&meta, name, role, node, req) { append(mut &ops, op) }
     return commit(mbox, ops)
@@ -731,10 +851,19 @@ pub type NodeRules = record {
 }
 
 pub fn askRules(meshSt: &task.Shared[meshnet.State], addr: &str, key: &hyb.HybridSigningKey): str {
+    return askHas(meshSt, addr, key, "\"enforces\":true")
+}
+
+// The same for extra_ports.
+pub fn askExtraPorts(meshSt: &task.Shared[meshnet.State], addr: &str, key: &hyb.HybridSigningKey): str {
+    return askHas(meshSt, addr, key, "\"extraPorts\":true")
+}
+
+fn askHas(meshSt: &task.Shared[meshnet.State], addr: &str, key: &hyb.HybridSigningKey, member: &str): str {
     return match peercall.signed(meshSt, addr, "GET", "/rules", "", key, 2000) {
         Ok(r) {
             if len(r) == 0 { "" }
-            else if strings.indexOf(&conf.httpBody(&r), "\"enforces\":true", 0) >= 0 { "yes" }
+            else if strings.indexOf(&conf.httpBody(&r), member, 0) >= 0 { "yes" }
             else { "no" }
         }
         Err(_) { "" }
@@ -755,6 +884,23 @@ pub fn rulesRefusal(nodes: &[]NodeRules, runsOn: &[]int): str {
         for id in runsOn { if id == n.id { there = true } }
         if len(n.said) == 0 && (n.alive || there) {
             return "node " + n.id.toStr() + " did not say whether it enforces network rules: try again when it answers"
+        }
+    }
+    return ""
+}
+
+// The same for extra_ports: every node, since a caller is on any of them and its own
+// LexPlex makes the routes it uses.
+pub fn extraPortsRefusal(nodes: &[]NodeRules, runsOn: &[]int): str {
+    for n in nodes {
+        if n.said == "no" {
+            return "node " + n.id.toStr() + " cannot open extra_ports (an older LexPlex or kernel): upgrade it, " +
+                   "or deploy without extra_ports"
+        }
+        var there = false
+        for id in runsOn { if id == n.id { there = true } }
+        if len(n.said) == 0 && (n.alive || there) {
+            return "node " + n.id.toStr() + " did not say whether it can open extra_ports: try again when it answers"
         }
     }
     return ""
@@ -782,6 +928,7 @@ fn unfit(rtSt: &task.Shared[rt.RuntimeState], req: &conf.SpawnReq): str {
     let count = conf.optInt(&req.count, 1)
     var why = ""
     let enforced = rt.kernelHasRules()
+    let hasExtra = rt.kernelHasExtraPorts()
     let svcId = conf.optInt(&req.serviceId, 0).toStr()
     rtSt.with(fn(r: mut &rt.RuntimeState) {
         if teamId > 0 {
@@ -796,6 +943,12 @@ fn unfit(rtSt: &task.Shared[rt.RuntimeState], req: &conf.SpawnReq): str {
         let allowed = match r.vipAclMeta.get(&svcId) { Some(m) { len(m.allowFrom) } None { 0 } }
         if len(why) == 0 && !enforced && restricted(&r.netRules.getOr(&name, ""), allowed) {
             why = "this kernel cannot enforce its network rules"
+        }
+        if len(why) == 0 && !hasExtra {
+            match json.decode[conf.NetRules](&r.netRules.getOr(&name, "")) {
+                Ok(nr) { if len(conf.extraPortsOf(&nr)) > 0 { why = "this kernel cannot open its extra_ports" } }
+                Err(_) {}
+            }
         }
         // A service must not run before its own rules do.
         if len(why) == 0 && r.netApplied.getOr(&name, "") != r.netRules.getOr(&name, "") { why = "wait" }
