@@ -83,6 +83,27 @@
 #ifndef __NR_gettid
 #define __NR_gettid 186
 #endif
+#ifndef __NR_rt_sigqueueinfo
+#define __NR_rt_sigqueueinfo 129
+#endif
+#ifndef __NR_sched_rr_get_interval
+#define __NR_sched_rr_get_interval 148
+#endif
+#ifndef __NR_settimeofday
+#define __NR_settimeofday 164
+#endif
+#ifndef __NR_readahead
+#define __NR_readahead 187
+#endif
+#ifndef __NR_rt_tgsigqueueinfo
+#define __NR_rt_tgsigqueueinfo 297
+#endif
+#ifndef __NR_mlock2
+#define __NR_mlock2 325
+#endif
+#ifndef __NR_fchroot
+#define __NR_fchroot 472
+#endif
 
 /* Lexell-native syscalls (1450..1481) */
 #define SYS_LEXELL_SETUP_RINGS      1450
@@ -414,6 +435,7 @@ static void run_phase1(void) {
 
         assert_rejected("uname",         ba, sc1(__NR_uname, p), 0);
         assert_rejected("clock_gettime", ba, sc2(__NR_clock_gettime, CLOCK_MONOTONIC, p), 0);
+        assert_rejected("sched_rr_get_interval", ba, sc2(__NR_sched_rr_get_interval, 0, p), 0);
         if (p != 0) {
             /* Linux ABI allows gettimeofday(NULL, NULL) == 0 */
             assert_rejected("gettimeofday(tv)", ba, sc2(__NR_gettimeofday, p, 0), 0);
@@ -521,6 +543,12 @@ static void run_phase1(void) {
                 assert_rejected("sigaltstack(new)",    ba, sc2(__NR_sigaltstack, p, 0), 0);
             }
             assert_rejected("nanosleep(req)", ba, sc2(__NR_nanosleep, p, 0), 0);
+            assert_rejected("rt_sigqueueinfo(uinfo)", ba, sc3(__NR_rt_sigqueueinfo, (uint64_t)getpid(), SIGUSR1, p), 0);
+            assert_rejected("rt_tgsigqueueinfo(uinfo)", ba, sc4(__NR_rt_tgsigqueueinfo, (uint64_t)getpid(), (uint64_t)sc0(__NR_gettid), SIGUSR1, p), 0);
+            if (p != 0) {
+                assert_rejected("settimeofday(tv)", ba, sc2(__NR_settimeofday, p, 0), 0);
+                assert_rejected("settimeofday(tz)", ba, sc2(__NR_settimeofday, 0, p), 0);
+            }
 
             assert_rejected("execve(argv)",    ba, sc3(__NR_execve, (uint64_t)(uintptr_t)"/nonexistent_fuzz_bin", p, 0), 0);
 
@@ -728,6 +756,14 @@ static void run_phase2(void) {
         if (sc1(SYS_LEXELL_TTY_INJECT, 'x') != -EPERM) _exit(23);
         if (!is_neg_errno(sc1(SYS_LEXELL_NETDEV_ATTACH, 0))) _exit(24);
         if (!is_neg_errno(sc3(SYS_LEXELL_BLK_BATCH, 0, (uint64_t)(uintptr_t)g_valid_rw_buf, 1))) _exit(25);
+        struct timeval tv_unpriv = { .tv_sec = 1700000000, .tv_usec = 0 };
+        if (sc2(__NR_settimeofday, (uint64_t)(uintptr_t)&tv_unpriv, 0) != -EPERM) _exit(26);
+        int tmp_dfd = open("/tmp", O_RDONLY | O_DIRECTORY);
+        if (tmp_dfd >= 0) {
+            int64_t fc_r = sc1(__NR_fchroot, (uint64_t)tmp_dfd);
+            close(tmp_dfd);
+            if (fc_r != -EPERM) _exit(27);
+        }
         _exit(0);
     } else {
         int st = 0;
@@ -736,8 +772,8 @@ static void run_phase2(void) {
                     st, WIFEXITED(st) ? WEXITSTATUS(st) : -1);
             g_failures++;
         } else {
-            g_total_ops += 15;
-            g_bad_ptr_rejected += 15;
+            g_total_ops += 17;
+            g_bad_ptr_rejected += 17;
         }
     }
 

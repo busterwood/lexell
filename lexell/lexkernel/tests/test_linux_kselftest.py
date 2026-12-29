@@ -245,7 +245,7 @@ CASES: tuple[KselftestCase, ...] = (
         compiler="gcc",
         cflags=("-Imm",),
         gate=True,
-        note="5 pass (simple, shmem, fixed, partial, partial_overwrite), 3 skip (mlock2 -ENOSYS), 0 fail",
+        note="8/8 pass (simple, shmem, fixed, partial, partial_overwrite, and 3 mlock2 onfault/partial tests)",
     ),
     KselftestCase(
         name="mm_va_high_addr_switch",
@@ -609,7 +609,7 @@ CASES: tuple[KselftestCase, ...] = (
         compiler="gcc",
         cflags=("-Imm", "-lcap"),
         gate=False,
-        note="Bails out on first mlock2() call: SYS_mlock2 (325) returns -ENOSYS",
+        note="mlock2 (325) succeeds across 100 random iterations, then bails on missing /proc/self/smaps",
     ),
     KselftestCase(
         name="mm_thuge_gen",

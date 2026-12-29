@@ -3462,6 +3462,28 @@ pub fn sysFchdir(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: u6
     return ~u64(19) // -ENOTDIR
 }
 
+pub fn sysFchroot(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: u64): u64 {
+    if fd >= u64(tcb.MAX_FDS) { return ~u64(8) } // -EBADF
+    let fe = core.getFd(pm, idx, int(fd))
+    if fe.kind == tcb.FD_NONE { return ~u64(8) } // -EBADF
+    if fe.kind != tcb.FD_VFS_DIR { return ~u64(19) } // -ENOTDIR
+    let nodeIdx = int(fe.targetIdx)
+    if nodeIdx < 0 || nodeIdx >= vfs.VFS_MAX_NODES || !core.vfs.nodesRo()[nodeIdx].used || core.vfs.nodesRo()[nodeIdx].unlinked {
+        return ~u64(1) // -ENOENT
+    }
+    if !core.vfs.nodesRo()[nodeIdx].isDir { return ~u64(19) } // -ENOTDIR
+    let plen = int(core.vfs.nodesRo()[nodeIdx].pathLen)
+    if plen <= 0 || plen > 48 { return ~u64(35) } // -ENAMETOOLONG
+    var sctx = core.getServiceCtx(pm, idx)
+    sctx.rootLen = u16(plen)
+    sctx.rootDir = [0; 48]
+    for k in 0..plen { sctx.rootDir[k] = core.vfs.nodesRo()[nodeIdx].path[k] }
+    if !core.setServiceCtx(pm, idx, sctx) { return ~u64(11) } // -ENOMEM
+    let rootStr: &str = "/"
+    let _ok = core.setTcbCwd(pm, idx, rootStr.bytes())
+    return 0
+}
+
 pub fn sysChdir(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, pathVa: u64): u64 {
     let normBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(0) * 4096, 4096)
     let nlen = resolveUserPathEx(core, pm, idx, ~u64(99), pathVa, true, normBuf)
@@ -4753,6 +4775,29 @@ pub fn readClockSecAndNs(core: mut &tcb.CoreLocal, clkId: u64, outSec: mut &u64,
     outNs = ns
 }
 
+pub fn applyWallClockNs(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, targetNs: u64) {
+    let monoNs = readMonoNsForSettime(core)
+    core.wallEpochOffsetNs  = int(targetNs) - int(monoNs)
+    core.wallSlewBaseMonoNs = monoNs
+    core.wallSlewPpm        = 0
+    core.wallClockSet       = 1
+    elf.updateVdsoWallOffset(pm, core.vdsoVvarPhys, core.wallEpochOffsetNs, core.wallSlewPpm)
+}
+
+fn setRealtimeClockNs(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, reqSec: u64, reqNs: u64) {
+    let targetNs = reqSec * 1_000_000_000 + reqNs
+    applyWallClockNs(core, pm, targetNs)
+    if core.cpuCount > 1 {
+        let nCpus = if int(core.cpuCount) > tcb.MAX_CORES { tcb.MAX_CORES } else { int(core.cpuCount) }
+        var wp: [48]byte = [0; 48]
+        ring.putU64LE(mut &wp, 0, targetNs)
+        let msg = ring.msgWithPayload(ring.OP_WALL_CLOCK_SYNC, core.coreId, byte(8), wp)
+        for c in 0..nCpus {
+            if c != int(core.coreId) { let _ = core.pushPeerMsg(byte(c), msg) }
+        }
+    }
+}
+
 pub fn sysClockSettime(
     core: mut &tcb.CoreLocal,
     pm: arch.PhysMapper,
@@ -4772,13 +4817,50 @@ pub fn sysClockSettime(
     let reqSec = ring.getU64LE(&buf, 0)
     let reqNs  = ring.getU64LE(&buf, 8)
     if (reqSec >> 63) != 0 || reqNs >= 1_000_000_000 { return ~u64(21) }
-    let monoNs = readMonoNsForSettime(core)
-    let targetNs = reqSec * 1_000_000_000 + reqNs
-    core.wallEpochOffsetNs  = int(targetNs) - int(monoNs)
-    core.wallSlewBaseMonoNs = monoNs
-    core.wallSlewPpm        = 0
-    core.wallClockSet       = 1
-    elf.updateVdsoWallOffset(pm, core.vdsoVvarPhys, core.wallEpochOffsetNs, core.wallSlewPpm)
+    setRealtimeClockNs(core, pm, reqSec, reqNs)
+    return 0
+}
+
+pub fn sysSettimeofday(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    idx: int,
+    tvVa: u64,
+    tzVa: u64
+): u64 {
+    let tp = core.tcbPtrRo(idx)
+    if tp[0].euid != 0 || (tp[0].caps & tcb.CAP_NET_PRIV) == 0 {
+        return ~u64(0) // -EPERM
+    }
+    if core.coldVa != 0 && cold.ofRo(core)[0].taskAuxDirPhys != 0 {
+        let aux = cold.getTaskAux(core, pm, idx)
+        if aux.capValid != 0 && (aux.capEff & (u64(1) << 25)) == 0 {
+            return ~u64(0) // -EPERM (CAP_SYS_TIME dropped)
+        }
+    }
+    let cr3 = tp[0].regs.cr3
+    var reqSec: u64 = 0
+    var reqUsec: u64 = 0
+    if tvVa != 0 {
+        var tvBuf: [16]byte = [0; 16]
+        if !uaccess.copyFromUser(pm, cr3, tvVa, mut &tvBuf) {
+            return ~u64(13) // -EFAULT
+        }
+        reqSec  = ring.getU64LE(&tvBuf, 0)
+        reqUsec = ring.getU64LE(&tvBuf, 8)
+        if (reqSec >> 63) != 0 || (reqUsec >> 63) != 0 || reqUsec >= 1_000_000 || reqSec > 9_223_372_035 {
+            return ~u64(21) // -EINVAL
+        }
+    }
+    if tzVa != 0 {
+        var tzBuf: [8]byte = [0; 8]
+        if !uaccess.copyFromUser(pm, cr3, tzVa, mut &tzBuf) {
+            return ~u64(13) // -EFAULT
+        }
+    }
+    if tvVa != 0 {
+        setRealtimeClockNs(core, pm, reqSec, reqUsec * 1000)
+    }
     return 0
 }
 
