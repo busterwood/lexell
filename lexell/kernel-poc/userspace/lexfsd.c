@@ -87,7 +87,7 @@ enum {
     OP_FLOCK = 20, OP_FCNTL_LK = 21, OP_CLOSE_INODE = 22, OP_FS_PROC_EXIT = 23,
     OP_GETXATTR = 24, OP_SETXATTR = 25, OP_LISTXATTR = 26, OP_REMOVEXATTR = 27,
     OP_FS_CANCEL_WAIT = 28, OP_IOCTL = 29, OP_POLL = 30, OP_CHOWN = 31,
-    OP_MKNOD_SOCK = 32, OP_SHRINK_CACHE = 33
+    OP_MKNOD_SOCK = 32, OP_SHRINK_CACHE = 33, OP_UTIME = 34
 };
 
 struct lexfs_chan_ctrl {
@@ -4127,6 +4127,30 @@ static void lock_handle_cancel_wait(uint64_t tok) {
     }
 }
 
+static inline void ext4_decode_ts(const uint8_t *inop, size_t off, size_t extra_off, int has_extra, int64_t *out_sec, uint32_t *out_nsec) {
+    int32_t lo = (int32_t)get32(inop, off);
+    int64_t sec = (int64_t)lo;
+    uint32_t nsec = 0;
+    if (has_extra) {
+        uint32_t ex = get32(inop, extra_off);
+        sec += ((int64_t)(ex & 3U)) << 32;
+        nsec = ex >> 2;
+        if (nsec >= 1000000000U) nsec = 0;
+    }
+    *out_sec = sec;
+    *out_nsec = nsec;
+}
+
+static inline void ext4_encode_ts(uint8_t *inop, size_t off, size_t extra_off, int has_extra, int64_t sec, uint32_t nsec) {
+    uint32_t lo = (uint32_t)sec;
+    put32(inop, off, lo);
+    if (has_extra) {
+        uint32_t hi = ((uint32_t)((sec - (int64_t)(int32_t)lo) >> 32)) & 3U;
+        uint32_t ex = ((nsec % 1000000000U) << 2) | hi;
+        put32(inop, extra_off, ex);
+    }
+}
+
 /* Request dispatcher */
 static inline struct lexfs_shm_hdr *slot_hdr(uint8_t *shm, uint32_t s) {
     return (struct lexfs_shm_hdr *)(shm + (size_t)(1U + s / 6U) * 4096ULL + (size_t)(s % 6U) * 640ULL);
@@ -4204,6 +4228,21 @@ static void handle_request_inner(
         hdr->resp_nlink = (uint32_t)get16(inop, 0x1A) | (g_resolve_world_x ? 0x80000000U : 0U);
         hdr->resp_size = inode_get_size(inop);
         hdr->resp_next_cursor = ((uint64_t)inode_get_gid(inop) << 32) | (uint64_t)inode_get_uid(inop);
+        if (hdr->op == OP_STAT) {
+            uint16_t eis = (G.inode_size >= 256U) ? get16(inop, 0x80) : 0U;
+            int64_t a_sec = 0, m_sec = 0, c_sec = 0;
+            uint32_t a_ns = 0, m_ns = 0, c_ns = 0;
+            ext4_decode_ts(inop, 0x08, 0x8C, (G.inode_size >= 256U && (0x80U + eis) >= 0x90U), &a_sec, &a_ns);
+            ext4_decode_ts(inop, 0x10, 0x88, (G.inode_size >= 256U && (0x80U + eis) >= 0x8CU), &m_sec, &m_ns);
+            ext4_decode_ts(inop, 0x0C, 0x84, (G.inode_size >= 256U && (0x80U + eis) >= 0x88U), &c_sec, &c_ns);
+            put64(hdr->path2, 0, (uint64_t)a_sec);
+            put64(hdr->path2, 8, (uint64_t)m_sec);
+            put64(hdr->path2, 16, (uint64_t)c_sec);
+            put32(hdr->path2, 24, a_ns);
+            put32(hdr->path2, 28, m_ns);
+            put32(hdr->path2, 32, c_ns);
+            put32(hdr->path2, 36, 0x54534D50U);
+        }
         break;
     }
     case OP_OPEN_CREATE: {
@@ -4704,7 +4743,8 @@ static void handle_request_inner(
     case OP_CHMOD: {
         uint32_t ino = hdr->ino;
         if (ino == 0) {
-            int rc = resolve_path_ex(p1, 1, &ino, 0);
+            int follow = (hdr->flags & 1U) ? 0 : 1;
+            int rc = resolve_path_ex(p1, follow, &ino, 0);
             if (rc != 0) { hdr->resp_status = rc; return; }
         }
         uint64_t ib = 0; size_t io = 0;
@@ -4712,6 +4752,10 @@ static void handle_request_inner(
         if (rc != 0) { hdr->resp_status = rc; return; }
         const uint8_t *ip_ro = blk_get_ro(ib);
         if (!ip_ro) { hdr->resp_status = -EIO; return; }
+        if ((hdr->flags & 1U) && (get16(ip_ro + io, 0) & EXT2_S_IFMT) == EXT2_S_IFLNK) {
+            hdr->resp_status = -EOPNOTSUPP;
+            return;
+        }
         if (g_req_uid != 0U && g_req_uid != inode_get_uid(ip_ro + io)) {
             hdr->resp_status = -EPERM;
             return;
@@ -4722,6 +4766,53 @@ static void handle_request_inner(
         put16(ip + io, 0, (old_m & EXT2_S_IFMT) | ((uint16_t)hdr->mode & 0x0fffU));
         put32(ip + io, 0x0C, ++G.now_ts);
         inode_update_csum(ino, ip + io);
+        if (mark_tx_dirty() != 0) hdr->resp_status = -EIO;
+        break;
+    }
+    case OP_UTIME: {
+        uint32_t ino = hdr->ino;
+        if (ino == 0) {
+            int follow = (hdr->flags & 1U) ? 0 : 1;
+            int rc = resolve_path_ex(p1, follow, &ino, 0);
+            if (rc != 0) { hdr->resp_status = rc; return; }
+        }
+        uint64_t ib = 0; size_t io = 0;
+        int rc = locate_inode(ino, &ib, &io);
+        if (rc != 0) { hdr->resp_status = rc; return; }
+        const uint8_t *ip_ro = blk_get_ro(ib);
+        if (!ip_ro) { hdr->resp_status = -EIO; return; }
+        if ((hdr->flags & 6U) == 0U) {
+            hdr->resp_ino = ino;
+            break;
+        }
+        if (g_req_uid != 0U && g_req_uid != inode_get_uid(ip_ro + io)) {
+            if ((hdr->flags & 8U) == 0U) {
+                hdr->resp_status = -EPERM;
+                return;
+            }
+            if (!ext4_dac_check(g_req_uid, g_req_gid, ip_ro + io, 2U)) {
+                hdr->resp_status = -EACCES;
+                return;
+            }
+        }
+        uint8_t *ip = blk_get_meta_rw(ib);
+        if (!ip) { hdr->resp_status = -EIO; return; }
+        uint8_t *inop = ip + io;
+        uint16_t eis = (G.inode_size >= 256U) ? get16(inop, 0x80) : 0U;
+        if (hdr->flags & 2U) {
+            ext4_encode_ts(inop, 0x08, 0x8C, (G.inode_size >= 256U && (0x80U + eis) >= 0x90U),
+                           (int64_t)hdr->offset, hdr->mode);
+        }
+        if (hdr->flags & 4U) {
+            ext4_encode_ts(inop, 0x10, 0x88, (G.inode_size >= 256U && (0x80U + eis) >= 0x8CU),
+                           (int64_t)hdr->length, (uint32_t)(hdr->cache_bytes & 0xffffffffULL));
+        }
+        int64_t c_sec = (int64_t)hdr->cache_hits;
+        uint32_t c_ns = (uint32_t)(hdr->cache_bytes >> 32);
+        ext4_encode_ts(inop, 0x0C, 0x84, (G.inode_size >= 256U && (0x80U + eis) >= 0x88U), c_sec, c_ns);
+        if (c_sec > 0) G.now_ts = (uint32_t)c_sec;
+        hdr->resp_ino = ino;
+        inode_update_csum(ino, inop);
         if (mark_tx_dirty() != 0) hdr->resp_status = -EIO;
         break;
     }

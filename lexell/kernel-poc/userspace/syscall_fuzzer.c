@@ -741,7 +741,7 @@ static void run_phase2(void) {
 
     /* 2g. Unknown / unimplemented syscall numbers MUST return -ENOSYS (-38) */
     const uint64_t unimpl[] = {
-        450ULL, 451ULL, 452ULL, 453ULL, 454ULL, 455ULL, 458ULL, 462ULL, 464ULL, 465ULL, 468ULL,
+        450ULL, 451ULL, 453ULL, 454ULL, 455ULL, 458ULL, 462ULL, 464ULL, 465ULL, 468ULL,
         476ULL, 477ULL, 479ULL,
         1453ULL, 1454ULL, 1455ULL, 1458ULL, 1464ULL, 1476ULL, 1477ULL, 1479ULL,
         999ULL, 0xffffffffULL, 0xffffffffffffffffULL
