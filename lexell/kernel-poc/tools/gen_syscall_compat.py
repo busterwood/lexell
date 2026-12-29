@@ -56,6 +56,7 @@ NATIVE_DESCRIPTIONS = {
     "SYS_LEXELL_MESH_WAIT": "For the process that seals traffic between nodes: hand ring slots back and sleep until there is more.",
     "SYS_LEXELL_WATCH_ATTACH": "Attach a 25-page MAP_SHARED split-channel LexWatch telemetry window (sample + lifecycle control rings).",
     "SYS_LEXELL_WATCH_CTL": "Control or detach an attached LexWatch telemetry ring window.",
+    "SYS_LEXELL_VM_SET_TSC_OFFSET": "Set the per-VM VMCB TSC offset for cross-node migration invariance.",
 }
 
 # Additional guidance for unsupported Linux calls. The default behavior for an
@@ -118,7 +119,6 @@ LINUX_ALTERNATIVES = {
     "process_mrelease": "No process_mrelease ABI is implemented.",
     "settimeofday": "Use `clock_settime` (227) with `CLOCK_REALTIME`.",
     "getdents": "Use `getdents64` (217), which is supported.",
-    "setrlimit": "Use `prlimit64` (302), which is supported.",
     "readahead": "Use `fadvise64` (221), which is supported.",
     "fchroot": "Use `chroot` (161), which is supported.",
     "setxattrat": "No extended-attribute ABI is implemented.",
@@ -128,7 +128,7 @@ LINUX_ALTERNATIVES = {
 }
 
 SUPPORTED_NOTES = {
-    "arch_prctl": "Handled by the Linux ABI dispatcher (`ARCH_SET_FS`; other sub-ops return `-EINVAL`).",
+    "arch_prctl": "Handled by the Linux ABI dispatcher (`ARCH_SET_GS`, `ARCH_SET_FS`, `ARCH_GET_FS`, `ARCH_GET_GS`; other sub-ops return `-EINVAL`).",
     "seccomp": "Handled by the Linux ABI dispatcher (`SECCOMP_SET_MODE_STRICT`, stacked cBPF `SECCOMP_SET_MODE_FILTER`, `SECCOMP_GET_ACTION_AVAIL`, plus `prctl(PR_SET_SECCOMP/PR_GET_SECCOMP)`).",
     "memfd_create": "Handled by the Linux ABI dispatcher (`MFD_CLOEXEC`, `MFD_ALLOW_SEALING`, `fcntl(F_ADD_SEALS/F_GET_SEALS)` with `F_SEAL_SEAL|SHRINK|GROW|WRITE|FUTURE_WRITE`).",
     "sendmsg": "Handled by the Linux ABI dispatcher (TCP/UDP/AF_UNIX `SOCK_STREAM` & `SOCK_SEQPACKET` binary framing, plus `SOL_SOCKET`/`SCM_RIGHTS` FD passing).",
