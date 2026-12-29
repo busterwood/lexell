@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Upstream Linux kselftest & musl/POSIX conformance runner (Batches 1-9) for LexKernel.
+"""Upstream Linux kselftest & musl/POSIX conformance runner (Batches 1-10) for LexKernel.
 
 Compiles upstream Linux tools/testing/selftests C tests, musl libc-test cases,
 and focused syscall conformance tests under tests/kselftest/ and executes them
@@ -985,6 +985,136 @@ CASES: tuple[KselftestCase, ...] = (
         gate=False,
         note="1/3 pass (getpriority/setpriority + ioprio_set/ioprio_get pass); sched_setscheduler(SCHED_FIFO) fails as uid=0, sched_setaffinity doesn't restrict CPU mask, sched_getaffinity(999999) returns 32 vs ESRCH",
     ),
+    # --- Batch 10: Sockets, SCM_RIGHTS & Batched Messaging ---
+    # Note: af_unix/scm_rights.c, af_unix/unix_connect.c, af_unix/diag_uid.c,
+    # af_unix/scm_rights_denial_lsm.c, and net/bind_wildcard.c / reuseport_dualstack.c
+    # are excluded because they require unshare(CLONE_NEWNET), AF_NETLINK, or BPF LSM.
+    KselftestCase(
+        name="net_unix_connreset",
+        sources=("net/af_unix/unix_connreset.c",),
+        compiler="gcc",
+        cflags=(),
+        timeout=30.0,
+        gate=False,
+        note="2/9 pass (stream/seqpacket EOF); fails ECONNRESET on unread data/closed embryo (0 vs ECONNRESET) and AF_UNIX SOCK_DGRAM unsupported",
+    ),
+    KselftestCase(
+        name="net_unix_listen",
+        sources=("net/af_unix/unix_listen.c",),
+        compiler="gcc",
+        cflags=(),
+        timeout=30.0,
+        gate=False,
+        note="10/16 pass (pathname stream/seqpacket + unbound EINVAL); AF_UNIX abstract address bind fails (-1)",
+    ),
+    KselftestCase(
+        name="net_unix_scm_inq",
+        sources=("net/af_unix/scm_inq.c",),
+        compiler="gcc",
+        cflags=(),
+        timeout=30.0,
+        gate=False,
+        note="0/6 pass: SCM_INQ cmsg absent on stream, AF_UNIX SOCK_DGRAM unsupported, SEQPACKET SO_INQ returns 0 vs ENOPROTOOPT",
+    ),
+    KselftestCase(
+        name="net_unix_so_peek_off",
+        sources=("net/af_unix/so_peek_off.c",),
+        compiler="gcc",
+        cflags=("-D_GNU_SOURCE",),
+        timeout=30.0,
+        gate=False,
+        note="0/15 pass: SO_PEEK_OFF offset remains 0 on MSG_PEEK, AF_UNIX SOCK_DGRAM unsupported, blocking async child recv fails (-1)",
+    ),
+    KselftestCase(
+        name="net_socket",
+        sources=("net/socket.c",),
+        compiler="gcc",
+        cflags=("-D_GNU_SOURCE",),
+        timeout=30.0,
+        gate=False,
+        note="Fails: socket(AF_INET, SOCK_STREAM, IPPROTO_UDP) succeeds instead of returning EPROTONOSUPPORT",
+    ),
+    KselftestCase(
+        name="net_sk_bind_sendto_listen",
+        sources=("net/sk_bind_sendto_listen.c",),
+        compiler="gcc",
+        cflags=(),
+        timeout=30.0,
+        gate=False,
+        note="Fails: second AF_INET6 socket bind(SO_REUSEADDR) after MSG_FASTOPEN fails with EADDRINUSE",
+    ),
+    KselftestCase(
+        name="net_sk_connect_zero_addr",
+        sources=("net/sk_connect_zero_addr.c",),
+        compiler="gcc",
+        cflags=(),
+        timeout=30.0,
+        gate=True,
+        note="Upstream Linux sk_connect_zero_addr: AF_INET6 :: bind/listen/connect passes cleanly",
+    ),
+    KselftestCase(
+        name="net_sk_so_peek_off",
+        sources=("net/sk_so_peek_off.c",),
+        compiler="gcc",
+        cflags=(),
+        timeout=30.0,
+        gate=False,
+        note="Fails: initial getsockopt(SO_PEEK_OFF) is not -1 across TCP/UDP IPv4/IPv6",
+    ),
+    KselftestCase(
+        name="net_reuseaddr_conflict",
+        sources=("net/reuseaddr_conflict.c",),
+        compiler="gcc",
+        cflags=(),
+        timeout=30.0,
+        gate=False,
+        note="Fails: INADDR_ANY bind with SO_REUSEADDR succeeds despite conflict with listening 127.0.0.1 socket",
+    ),
+    KselftestCase(
+        name="libc_test_socket",
+        sources=("libc-test/socket.c", "libc-test/print.c"),
+        compiler="gcc",
+        cflags=("-Ilibc-test",),
+        timeout=30.0,
+        gate=True,
+        note="musl libc-test socket.c passes cleanly (UDP loopback + TCP SOCK_CLOEXEC/SOCK_NONBLOCK accept)",
+    ),
+    KselftestCase(
+        name="libc_test_inet_pton",
+        sources=("libc-test/inet_pton.c", "libc-test/print.c"),
+        compiler="gcc",
+        cflags=("-Ilibc-test",),
+        timeout=30.0,
+        gate=True,
+        note="musl libc-test inet_pton.c passes cleanly (IPv4/IPv6 inet_pton/inet_ntop/inet_addr/inet_ntoa)",
+    ),
+    KselftestCase(
+        name="net_sock_unix",
+        sources=("net_sock/unix_sock_test.c",),
+        compiler="gcc",
+        cflags=(),
+        timeout=30.0,
+        gate=False,
+        note="0/5 subtests pass (SCM_RIGHTS FD passing+CLOEXEC+CTRUNC & stream/seqpacket/pathname pass); fails socket/socketpair arg validation, accept4 bad flags (returns EAGAIN / hangs if blocking), connect EISCONN, DGRAM/abstract unsupported, pathname getsockname empty, SHUT_RD EPIPE, MSG_PEEK SCM_RIGHTS",
+    ),
+    KselftestCase(
+        name="net_sock_inet_tcp_udp",
+        sources=("net_sock/inet_tcp_udp_test.c",),
+        compiler="gcc",
+        cflags=(),
+        timeout=30.0,
+        gate=False,
+        note="2/4 pass (ipv4_tcp_econnrefused + ipv6_loopback_tcp_udp); fails duplicate bind EADDRINUSE, UDP MSG_PEEK consuming datagram, and UDP MSG_TRUNC length (4 vs 9)",
+    ),
+    KselftestCase(
+        name="net_sock_sockopt_mmsg",
+        sources=("net_sock/sockopt_mmsg_test.c",),
+        compiler="gcc",
+        cflags=(),
+        timeout=30.0,
+        gate=False,
+        note="1/3 pass (recvmmsg_timeout_waitforone_and_errors); fails SO_TYPE/SO_REUSEADDR/SO_KEEPALIVE/bad-opt/bad-level/EBADF(->ENOTSOCK) in setsockopt/getsockopt, and sendmmsg(3)/recvmmsg returns 1 msg ('m222') instead of 3",
+    ),
 )
 
 
@@ -1191,7 +1321,7 @@ def run_case(case: KselftestCase, bin_path: Path, build_dir: Path, *, no_kvm: bo
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run upstream Linux kselftests (Batches 1-9) on LexKernel.")
+    parser = argparse.ArgumentParser(description="Run upstream Linux kselftests (Batches 1-10) on LexKernel.")
     parser.add_argument("--only", action="append", default=[], help="Run only named test(s)")
     parser.add_argument("--strict", action="store_true",
                         help="Fail if any diagnostic/bug-finding upstream test fails")
