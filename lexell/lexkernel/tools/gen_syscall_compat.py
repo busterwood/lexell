@@ -102,7 +102,6 @@ LINUX_ALTERNATIVES = {
     "futex_wake": "Use `futex` (202), which is supported.",
     "futex_wait": "Use `futex` (202), which is supported.",
     "futex_requeue": "Use `futex` (202), which is supported.",
-    "openat2": "Use `openat` (257); `RESOLVE_*` flags are not implemented.",
     "memfd_secret": "`memfd_create` (319) is supported (including `MFD_ALLOW_SEALING` and `F_ADD_SEALS`/`F_GET_SEALS`); secretmem is not.",
     "bpf": "No eBPF subsystem is implemented (`seccomp` 317 classic BPF filters are supported).",
     "perf_event_open": "No perf-event ABI is implemented.",
@@ -129,6 +128,10 @@ SUPPORTED_NOTES = {
     "sendmsg": "Handled by the Linux ABI dispatcher (TCP/UDP/AF_UNIX `SOCK_STREAM` & `SOCK_SEQPACKET` binary framing, plus `SOL_SOCKET`/`SCM_RIGHTS` FD passing).",
     "recvmsg": "Handled by the Linux ABI dispatcher (TCP/UDP/AF_UNIX `SOCK_STREAM` & `SOCK_SEQPACKET`, `MSG_PEEK`, `MSG_TRUNC`, `MSG_CTRUNC`, `SOL_SOCKET`/`SCM_RIGHTS`, `MSG_CMSG_CLOEXEC`).",
     "sendfile": "Handled by the Linux ABI dispatcher (4 KiB scratch transfers for VFS file→file, file→`/dev/null`, and file→TCP/UNIX stream socket).",
+    "splice": "Handled by the Linux ABI dispatcher (pipe↔pipe, pipe↔VFS/LexFS/memfd/socket transfers, `*off_in`/`*off_out`, `SPLICE_F_NONBLOCK`, `-ESPIPE` on pipe offsets).",
+    "tee": "Handled by the Linux ABI dispatcher (non-destructive pipe→pipe byte duplication with `SPLICE_F_NONBLOCK` and `SIGPIPE`/`-EPIPE`).",
+    "vmsplice": "Handled by the Linux ABI dispatcher (userspace `iovec` scatter/gather into/from pipe with `UIO_MAXIOV` and `SPLICE_F_NONBLOCK`).",
+    "openat2": "Handled by the Linux ABI dispatcher (extensible `struct open_how` ABI, `RESOLVE_NO_XDEV`, `RESOLVE_NO_MAGICLINKS`, `RESOLVE_NO_SYMLINKS`, `RESOLVE_BENEATH`, `RESOLVE_IN_ROOT`, `RESOLVE_CACHED`, `O_EMPTYPATH`, `OPENAT2_REGULAR`).",
     "setpriority": "Handled by the Linux ABI dispatcher; maps Linux nice values (`-20..19`) directly to WLM `EnclaveTag` QoS (`<0` → `QOS_LATENCY_SLA`, `0..9` → `QOS_INTERACTIVE`, `>=10` → `QOS_BATCH_BG`).",
     "ioprio_set": "Handled by the Linux ABI dispatcher; maps `IOPRIO_CLASS_RT`/`BE`/`IDLE` directly to WLM `EnclaveTag` QoS (`RT` → `QOS_LATENCY_SLA`, `BE 6..7`/`IDLE` → `QOS_BATCH_BG`).",
 }

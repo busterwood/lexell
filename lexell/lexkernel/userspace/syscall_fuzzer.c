@@ -104,6 +104,18 @@
 #ifndef __NR_fchroot
 #define __NR_fchroot 472
 #endif
+#ifndef __NR_splice
+#define __NR_splice 275
+#endif
+#ifndef __NR_tee
+#define __NR_tee 276
+#endif
+#ifndef __NR_vmsplice
+#define __NR_vmsplice 278
+#endif
+#ifndef __NR_openat2
+#define __NR_openat2 437
+#endif
 
 /* Lexell-native syscalls (1450..1481) */
 #define SYS_LEXELL_SETUP_RINGS      1450
@@ -793,6 +805,29 @@ static void run_phase2(void) {
             g_failures++;
         } else {
             g_bad_ptr_rejected++;
+        }
+    }
+
+    /* 2h. Bundle 7 (openat2 / splice / tee / vmsplice) adversarial rejection */
+    {
+        uint64_t how_ext[6] = { 0, 0, 0, 1, 0, 0 };
+        int pfd[2] = { -1, -1 };
+        if (pipe(pfd) == 0) {
+            for (int i = 0; i < g_num_bad_addrs; i++) {
+                uint64_t p = g_bad_addrs[i].addr;
+                assert_kernel_never_ok("openat2(bad_how)", p, sc4(__NR_openat2, (uint64_t)AT_FDCWD, (uint64_t)(uintptr_t)"/", p, 24));
+                assert_kernel_never_ok("openat2(bad_path)", p, sc4(__NR_openat2, (uint64_t)AT_FDCWD, p, (uint64_t)(uintptr_t)how_ext, 24));
+                assert_kernel_never_ok("splice(bad_off_in)", p, sc6(__NR_splice, (uint64_t)pfd[0], p, (uint64_t)pfd[1], 0, 16, 0));
+                assert_kernel_never_ok("vmsplice(bad_iov)", p, sc4(__NR_vmsplice, (uint64_t)pfd[1], p, 1, 0));
+            }
+            assert_kernel_never_ok("openat2(small)", 0, sc4(__NR_openat2, (uint64_t)AT_FDCWD, (uint64_t)(uintptr_t)"/", (uint64_t)(uintptr_t)how_ext, 16));
+            assert_kernel_never_ok("openat2(huge)", 0, sc4(__NR_openat2, (uint64_t)AT_FDCWD, (uint64_t)(uintptr_t)"/", (uint64_t)(uintptr_t)how_ext, 8192));
+            assert_kernel_never_ok("openat2(nonzero_ext)", 0, sc4(__NR_openat2, (uint64_t)AT_FDCWD, (uint64_t)(uintptr_t)"/", (uint64_t)(uintptr_t)how_ext, 32));
+            assert_kernel_never_ok("splice(same_pipe)", 0, sc6(__NR_splice, (uint64_t)pfd[0], 0, (uint64_t)pfd[1], 0, 8, 0));
+            assert_kernel_never_ok("tee(same_pipe)", 0, sc4(__NR_tee, (uint64_t)pfd[0], (uint64_t)pfd[1], 8, 0));
+            assert_kernel_never_ok("vmsplice(huge_iov)", 0, sc4(__NR_vmsplice, (uint64_t)pfd[1], (uint64_t)(uintptr_t)g_valid_rw_buf, 1025, 0));
+            close(pfd[0]);
+            close(pfd[1]);
         }
     }
 

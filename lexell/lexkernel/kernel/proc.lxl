@@ -1887,7 +1887,7 @@ fn enqueueProxyWaiter(
 
 // Is `rOp` a request that writes, whose answer may be EPIPE?
 fn isSendOp(rOp: u16): bool {
-    return rOp == ring.FD_OP_WRITE || rOp == ring.FD_OP_WRITEV || rOp == ring.FD_OP_SENDTO || rOp == ring.FD_OP_SENDMSG || rOp == ring.FD_OP_SENDMMSG
+    return rOp == ring.FD_OP_WRITE || rOp == ring.FD_OP_WRITEV || rOp == ring.FD_OP_SENDTO || rOp == ring.FD_OP_SENDMSG || rOp == ring.FD_OP_SENDMMSG || rOp == ring.FD_OP_SPLICE_OP
 }
 
 fn completeLocalFdProxyAck(
@@ -2110,6 +2110,7 @@ fn answerAtMost(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, fdOp: u16, fdOrRe
     if fdOp == ring.FD_OP_RECVFROM || fdOp == ring.FD_OP_RECVMSG || fdOp == ring.FD_OP_RECVMMSG || (arg3 & 1) != 0 {
         return core.net.receiveAtMost(int(fdOrResId))
     }
+    if fdOp == ring.FD_OP_SPLICE_OP { return 0 }
     let fe = resolveProxyNonSockFe(core, pm, int((arg3 >> 32) & 0xffff), u64(fdOrResId), arg3)
     let tgt = int(fe.targetIdx)
     var size: u64 = 0
@@ -2179,7 +2180,7 @@ fn hasNothingToReceive(core: &tcb.CoreLocal, op: u16, sIdx: int, arg3: u64, arg2
 // Would an attempt at this waiter do nothing at all? Not if its socket has been closed or
 // has moved, its time is up, or its caller is gone.
 fn isStillIdle(core: &tcb.CoreLocal, w: tcb.ProxyWaiter, now: u64): bool {
-    if u16(w.fdOp) == ring.FD_OP_WAITID { return false }
+    if u16(w.fdOp) == ring.FD_OP_WAITID || u16(w.fdOp) == ring.FD_OP_SPLICE_OP { return false }
     let sIdx = int(w.fdOrResId)
     if (w.deadlineTick != 0 && now >= w.deadlineTick) ||
        !hasNothingToReceive(core, u16(w.fdOp), sIdx, w.arg3, w.arg2, w.lenOrFlags) {
@@ -2406,6 +2407,16 @@ fn tryRunProxyWaiter(
             core, pm, lSlot, cr3, lSlot,
             rSlice[0].rdi, rSlice[0].rsi, rSlice[0].rdx, rSlice[0].r10, rSlice[0].r8, false
         ) {
+            Some(rv) {
+                sendFdProxyAck(core, txPeer, w.senderCore, w.seq, w.callerSlot, rv, 0)
+                return true
+            }
+            None { return false }
+        }
+    }
+    if op == ring.FD_OP_SPLICE_OP {
+        let lSlot = int(w.arg3 & 0xffff)
+        match runProxySpliceDispatch(core, pm, lSlot, cr3, w.fdOrResId, w.lenOrFlags, w.arg1, w.arg2, w.arg3) {
             Some(rv) {
                 sendFdProxyAck(core, txPeer, w.senderCore, w.seq, w.callerSlot, rv, 0)
                 return true
@@ -2912,6 +2923,9 @@ fn handleFdProxyInsertOp(
     }
     let tw = ring.makeFdTarget(1, rKind, ownerC, cmd.fdOrResId)
     let _u12 = core.setTgidFd(pm, lSlot, fd, tw, fdFlags, u32(cmd.arg2 & 0xffff_ffff))
+    if cmd.arg1 != 0 {
+        fdops.attachOpenExtFlags(core, pm, lSlot, fd, cmd.arg1)
+    }
     sendFdProxyAck(core, txPeer, realDst, cmd.seq, cmd.callerSlot, u64(fd), 0)
 }
 
@@ -3021,7 +3035,7 @@ fn handleRemoteSyncSyscall(
     let savedEgid = core.tcbPtrRo(lSlot)[0].egid
     let savedCaps = core.tcbPtrRo(lSlot)[0].caps
     let savedSb   = core.tcbPtrRo(lSlot)[0].sandboxMask
-    let swapCreds = sysno == 2 || sysno == 16 || sysno == 85 || sysno == 257
+    let swapCreds = sysno == 2 || sysno == 16 || sysno == 85 || sysno == 257 || sysno == 437
     if swapCreds {
         core.tcbPtr(lSlot)[0].euid        = callerTcb[0].euid
         core.tcbPtr(lSlot)[0].egid        = callerTcb[0].egid
@@ -3116,42 +3130,9 @@ fn handleRemoteSyncSyscall(
                 else { rv = u64(fd) }
             }
         }
-        438 {                                                                         // SYS_PIDFD_GETFD
-            if a3 != 0 { rv = ~u64(21) }
-            else if (a1 >> 31) != 0 || a1 >= u64(tcb.MAX_FDS) || (a2 >> 31) != 0 || a2 >= u64(tcb.MAX_FDS) {
-                rv = ~u64(8)
-            } else {
-                let fe = core.getFd(pm, lSlot, int(a1))
-                if fe.kind != tcb.FD_PIDFD { rv = ~u64(8) }
-                else {
-                    var tc: byte = 0; var ts: u16 = 0; var tg: u16 = 0; var tp: u16 = 0; var tu: u32 = 0
-                    var ex = false; var rp = false
-                    if !pidfd.refreshAndGet(core, pm, int(fe.targetIdx), mut &tc, mut &ts, mut &tg, mut &tp, mut &tu, mut &ex, mut &rp) || ex || rp {
-                        rv = ~u64(2)
-                    } else if tc == core.coreId {
-                        let cu = core.tcbPtrRo(lSlot)[0].uid
-                        let ce = core.tcbPtrRo(lSlot)[0].euid
-                        if !(ce == 0 || cu == tu || ce == tu) { rv = ~u64(0) }
-                        else { rv = fdops.duplicateTargetFdIntoCaller(core, pm, lSlot, core.fdOwner(int(ts)), int(a2)) }
-                    } else {
-                        rv = ~u64(2)
-                    }
-                }
-            }
-        }
-        436 {                                                                         // SYS_CLOSE_RANGE
-            var cFd = a1 & 0xffff_ffff
-            let endFd = if a2 >= u64(tcb.MAX_FDS) { u64(tcb.MAX_FDS - 1) } else { a2 }
-            while cFd <= endFd {
-                if (cFd & 511) == 0 && !core.fdChunkPresent(pm, lSlot, int(cFd >> 9)) {
-                    cFd += 512
-                    continue
-                }
-                let _u13 = fdops.closeFd(core, pm, lSlot, int(cFd))
-                cFd += 1
-            }
-            rv = 0
-        }
+        438 { rv = handleRemotePidfdGetfd(core, pm, lSlot, a1, a2, a3) }
+        436 { rv = handleRemoteCloseRange(core, pm, lSlot, a1, a2) }
+        437 { rv = handleRemoteOpenAt2(core, pm, lSlot, cmd.cr3, a1, a2, a3, a4) }
         else {}
     }
     if swapCreds {
@@ -3161,6 +3142,71 @@ fn handleRemoteSyncSyscall(
         core.tcbPtr(lSlot)[0].sandboxMask = savedSb
     }
     sendFdProxyAck(core, txPeer, senderCore, cmd.seq, cmd.callerSlot, rv, ackAux)
+}
+
+fn handleRemotePidfdGetfd(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper, lSlot: int, a1: u64, a2: u64, a3: u64
+): u64 {
+    if a3 != 0 { return ~u64(21) }
+    if (a1 >> 31) != 0 || a1 >= u64(tcb.MAX_FDS) || (a2 >> 31) != 0 || a2 >= u64(tcb.MAX_FDS) {
+        return ~u64(8)
+    }
+    let fe = core.getFd(pm, lSlot, int(a1))
+    if fe.kind != tcb.FD_PIDFD { return ~u64(8) }
+    var tc: byte = 0; var ts: u16 = 0; var tg: u16 = 0; var tp: u16 = 0; var tu: u32 = 0
+    var ex = false; var rp = false
+    if !pidfd.refreshAndGet(core, pm, int(fe.targetIdx), mut &tc, mut &ts, mut &tg, mut &tp, mut &tu, mut &ex, mut &rp) || ex || rp {
+        return ~u64(2)
+    }
+    if tc == core.coreId {
+        let cu = core.tcbPtrRo(lSlot)[0].uid
+        let ce = core.tcbPtrRo(lSlot)[0].euid
+        if !(ce == 0 || cu == tu || ce == tu) { return ~u64(0) }
+        return fdops.duplicateTargetFdIntoCaller(core, pm, lSlot, core.fdOwner(int(ts)), int(a2))
+    }
+    return ~u64(2)
+}
+
+fn handleRemoteCloseRange(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, lSlot: int, a1: u64, a2: u64): u64 {
+    var cFd = a1 & 0xffff_ffff
+    let endFd = if a2 >= u64(tcb.MAX_FDS) { u64(tcb.MAX_FDS - 1) } else { a2 }
+    while cFd <= endFd {
+        if (cFd & 511) == 0 && !core.fdChunkPresent(pm, lSlot, int(cFd >> 9)) {
+            cFd += 512
+            continue
+        }
+        let _u13 = fdops.closeFd(core, pm, lSlot, int(cFd))
+        cFd += 1
+    }
+    return 0
+}
+
+fn handleRemoteOpenAt2(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper, lSlot: int, cmdCr3: u64,
+    a1: u64, a2: u64, a3: u64, a4: u64
+): u64 {
+    var flags: u64 = 0; var mode: u64 = 0; var resolve: u64 = 0
+    let vErr = fdops.validateOpenAt2How(pm, cmdCr3, a3, a4, mut &flags, mut &mode, mut &resolve)
+    if vErr != 0 { return vErr }
+    if (flags & fdops.__O_TMPFILE_BIT) != 0 { return ~u64(94) }
+    if (flags & fdops.O_DIRECTORY) != 0 &&
+       (((flags & fdops.O_PATH) == 0 && ((flags & fdops.O_ACCMODE) != 0 || (flags & fdops.O_TRUNC) != 0)) ||
+        ((flags & fdops.O_CREAT) != 0 && (flags & fdops.O_EXCL) == 0)) {
+        return ~u64(21)
+    }
+    if (flags & fdops.O_EMPTYPATH) != 0 && a2 != 0 {
+        var peek: [2]byte = [0; 2]
+        let plen = uaccess.copyCStringFromUser(pm, cmdCr3, a2, mut &peek)
+        if plen < 0 { return ~u64(13) }
+        if plen == 0 { return fdops.sysOpenEmptyPath(core, pm, lSlot, a1, flags) }
+    }
+    let normBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(0) * 4096, 4096)
+    let aRelBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(1) * 4096, 4096)
+    var magicFd = -1; var aRelLen = 0
+    let r = fdops.resolveOpenAt2Path(core, pm, lSlot, a1, a2, flags, resolve, normBuf, mut &magicFd, aRelBuf, mut &aRelLen)
+    if r == fdops.RESOLVE_HIT_MAGIC_FD { return fdops.sysOpenEmptyPath(core, pm, lSlot, u64(magicFd), flags) }
+    if r < 0 { return 0 -% u64(-r) }
+    return fdops.sysOpenResolved(core, pm, lSlot, &normBuf[0..int(r)], flags, mode)
 }
 
 fn readIovEntry(pm: arch.PhysMapper, cr3: u64, arg1: u64, i: int, outBase: mut &u64, outLen: mut &u64): bool {
@@ -4029,7 +4075,7 @@ pub fn tryServeLexFsMetaCache(
         core.fsCache.seqEnd()
         return false
     }
-    if req.phase != 0 || req.dirfd1Ino != 0 {
+    if req.phase != 0 || req.dirfd1Ino != 0 || (req.reqKind == lexfs.REQ_OPEN && req.offset != 0) {
         return false
     }
     if core.fsCache.unlinkPending != 0 {
@@ -4324,7 +4370,7 @@ pub fn tryServeLexFsMetaCacheAp(
     outRet: mut &u64
 ): bool {
     if core.coreId == 0 || core.dynArenaBase == 0 || req.ownerCore != 0 || req.ownerSlot != 0 { return false }
-    if req.phase != 0 || req.dirfd1Ino != 0 || lexfs.mcIsMutatingOp(req.op, req.flags) { return false }
+    if req.phase != 0 || req.dirfd1Ino != 0 || lexfs.mcIsMutatingOp(req.op, req.flags) || (req.reqKind == lexfs.REQ_OPEN && req.offset != 0) { return false }
     let rk = req.reqKind
     let isSync = rk == lexfs.REQ_SYNC && req.op == lexfs.OP_SYNC
     let isLseek = isLocalCr3Owner && rk == lexfs.REQ_LSEEK_END && req.op == lexfs.OP_STAT && req.ino != 0
@@ -5046,7 +5092,31 @@ fn handleFdProxyReq(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: ar
         handleFdProxyPidfdSignal(core, txPeer, pm, senderCore, cmd)
         return
     }
+    if fdOp == ring.FD_OP_SPLICE_OP {
+        handleFdProxySpliceOp(core, txPeer, pm, senderCore, cmd)
+        return
+    }
     sendFdProxyAck(core, txPeer, senderCore, cmd.seq, cmd.callerSlot, ~u64(37), 0)
+}
+
+fn handleFdProxySpliceOp(
+    core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: arch.PhysMapper,
+    senderCore: byte, cmd: ring.FdProxyReqCmd
+) {
+    let lSlot = int(cmd.arg3 & 0xffff)
+    match runProxySpliceDispatch(core, pm, lSlot, cmd.cr3, cmd.fdOrResId, cmd.lenOrFlags, cmd.arg1, cmd.arg2, cmd.arg3) {
+        Some(rv) {
+            sendFdProxyAck(core, txPeer, senderCore, cmd.seq, cmd.callerSlot, rv, 0)
+        }
+        None {
+            if !enqueueProxyWaiter(
+                core, pm, senderCore, cmd.callerSlot, cmd.seq, ring.FD_OP_SPLICE_OP,
+                0, cmd.fdOrResId, cmd.lenOrFlags, cmd.cr3, cmd.arg1, cmd.arg2, cmd.arg3, 0
+            ) {
+                sendFdProxyAck(core, txPeer, senderCore, cmd.seq, cmd.callerSlot, ~u64(10), 0)
+            }
+        }
+    }
 }
 
 fn isRemoteProcStub(core: &tcb.CoreLocal, i: int): bool {
@@ -6553,8 +6623,9 @@ fn handleFdProxyNonExecAck(
                 })
                 let rKind = if isDir { tcb.FD_LEXFS_DIR } else { tcb.FD_LEXFS_FILE }
                 let meta = u64(fl) | (u64(rKind) << 8) | (u64(lCore) << 24)
+                let extFl = (auxVal >> 32) & 0x0fff_ffff
                 sendToCore(core, txPeer, lCore, ring.KernelMsg.fdProxyReq(core.coreId, ring.FdProxyReqCmd{
-                    cr3: meta, arg1: 0, arg2: 0, arg3: u64(core.tcbPtrRo(callerSlot)[0].fdLeaderIdx),
+                    cr3: meta, arg1: extFl, arg2: 0, arg3: u64(core.tcbPtrRo(callerSlot)[0].fdLeaderIdx),
                     seq: seqI, fdOrResId: u32(ino), lenOrFlags: 0, callerSlot: u16(callerSlot), fdOp: ring.FD_OP_INSERT
                 }))
                 return
@@ -6566,6 +6637,9 @@ fn handleFdProxyNonExecAck(
             })
             if newFd < 0 {
                 fdops.closeResourceByKindWithFlags(core, pm, rKind, ino, fl)
+            } else {
+                let extFl = (auxVal >> 32) & 0x0fff_ffff
+                if extFl != 0 { fdops.attachOpenExtFlags(core, pm, callerSlot, newFd, extFl) }
             }
             finalRax = if newFd < 0 { 0 -% u64(-newFd) } else { u64(newFd) }
         } else if auxTag == 2 && bPhys != 0 && (retRax >> 63) == 0 {
@@ -13670,4 +13744,528 @@ pub fn killAndCleanupFaultedTcb(
     core.activeTcbPtr = 0
     core.inRecovery   = 0
     reclaimCoreSlabsIfIdle(core, pm)
+}
+
+fn parkPipeRead(core: mut &tcb.CoreLocal, idx: int, pIdx: int, canPark: bool): Option[u64] {
+    if !canPark { return None }
+    if core.hasDeliverableSignal(idx) { return Some(~u64(3)) }
+    if core.pipes[pIdx].isLocal { core.donateToPipePeer(pIdx, idx, true) }
+    core.pipes[pIdx].waitReaderCount += 1
+    core.parkReplay(idx, tcb.WAIT_CAT_PIPE, tcb.REPLAY_PIPE_READ, u32(pIdx))
+    return None
+}
+
+fn parkPipeWrite(core: mut &tcb.CoreLocal, idx: int, pIdx: int, canPark: bool): Option[u64] {
+    if !canPark { return None }
+    if core.hasDeliverableSignal(idx) { return Some(~u64(3)) }
+    if core.pipes[pIdx].isLocal { core.donateToPipePeer(pIdx, idx, false) }
+    core.parkReplay(idx, tcb.WAIT_CAT_PIPE, tcb.REPLAY_PIPE_WRITE, u32(pIdx))
+    return None
+}
+
+pub fn readPipeToPhys(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper,
+    idx: int, pIdx: int, dstPhys: u64, wantLen: u32, isNb: bool, canPark: bool
+): Option[u64] {
+    if !core.pipes[pIdx].allocated { return Some(~u64(8)) }
+    if core.pipes[pIdx].isLocal && canPark { core.recordPipeReader(pIdx, idx) }
+    let avail = core.pipes[pIdx].bufferedBytes()
+    if avail == 0 {
+        if core.pipes[pIdx].writeEndClosed || (core.pipes[pIdx].isLocal && core.pipes[pIdx].writers == 0) {
+            return Some(0)
+        }
+        if isNb { return Some(~u64(10)) }
+        return parkPipeRead(core, idx, pIdx, canPark)
+    }
+    let got = core.pipes[pIdx].readBufferedToPhys(pm, dstPhys, wantLen)
+    if got > 0 {
+        if core.pipes[pIdx].isLocal { core.clearPipePeerLease(pIdx, true) }
+        fdops.retryBlockedPipeWriters(core, pm, pIdx)
+        fdops.notifyPipeEpollRead(core, pm, pIdx)
+    }
+    return Some(u64(got))
+}
+
+pub fn writePipeFromPhys(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper,
+    idx: int, targetIdx: u16, srcPhys: u64, wLen: u32, isNb: bool, canPark: bool
+): Option[u64] {
+    let pIdx = int(targetIdx) & pipe.PIPE_MASK
+    if !core.pipes[pIdx].allocated || core.pipes[pIdx].readEndClosed || core.pipes[pIdx].readers == 0 {
+        if canPark { signals.queueSignal(core, idx, 13) }
+        return Some(~u64(31))
+    }
+    if core.pipes[pIdx].isLocal && canPark { core.recordPipeWriter(pIdx, idx) }
+    if core.pipes[pIdx].freeSpace() == 0 {
+        if isNb { return Some(~u64(10)) }
+        return parkPipeWrite(core, idx, pIdx, canPark)
+    }
+    let wRes = fdops.pipeWriteKernel(core, pm, idx, targetIdx, srcPhys, wLen)
+    if wRes == ~u64(31) && canPark { signals.queueSignal(core, idx, 13) }
+    if wRes < 0xffff_ffff_ffff_f000 && wRes > 0 {
+        if core.pipes[pIdx].isLocal { core.clearPipePeerLease(pIdx, false) }
+    }
+    return Some(wRes)
+}
+
+pub fn tryTeeOption(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper,
+    idx: int, fdIn: u64, fdOut: u64, lenU64: u64, flags: u64, canPark: bool
+): Option[u64] {
+    if (flags & ~fdops.SPLICE_F_ALL) != 0 { return Some(~u64(21)) }
+    if fdIn >= u64(tcb.MAX_FDS) || fdOut >= u64(tcb.MAX_FDS) { return Some(~u64(8)) }
+    let feIn  = core.getFd(pm, idx, int(fdIn))
+    let feOut = core.getFd(pm, idx, int(fdOut))
+    if feIn.kind == tcb.FD_NONE || feOut.kind == tcb.FD_NONE ||
+       fdops.isOPathFd(core, pm, idx, int(fdIn)) || fdops.isOPathFd(core, pm, idx, int(fdOut)) {
+        return Some(~u64(8))
+    }
+    if (feIn.flags & tcb.FD_FLAG_ACCMODE_MASK) == 1 || feIn.kind == tcb.FD_PIPE_WRITE ||
+       (feOut.flags & tcb.FD_FLAG_ACCMODE_MASK) == 0 || feOut.kind == tcb.FD_PIPE_READ {
+        return Some(~u64(8))
+    }
+    if feIn.kind != tcb.FD_PIPE_READ || feOut.kind != tcb.FD_PIPE_WRITE {
+        return Some(~u64(21))
+    }
+    let pInIdx  = int(feIn.targetIdx) & pipe.PIPE_MASK
+    let pOutIdx = int(feOut.targetIdx) & pipe.PIPE_MASK
+    if pInIdx == pOutIdx { return Some(~u64(21)) }
+    if !core.pipes[pInIdx].allocated || !core.pipes[pOutIdx].allocated { return Some(~u64(8)) }
+    if core.pipes[pOutIdx].readEndClosed || core.pipes[pOutIdx].readers == 0 {
+        if canPark { signals.queueSignal(core, idx, 13) }
+        return Some(~u64(31))
+    }
+    if lenU64 == 0 { return Some(0) }
+    let isNb = (flags & fdops.SPLICE_F_NONBLOCK) != 0 ||
+               (feIn.flags & tcb.FD_FLAG_NONBLOCK) != 0 || (feOut.flags & tcb.FD_FLAG_NONBLOCK) != 0
+    let avail = core.pipes[pInIdx].bufferedBytes()
+    if avail == 0 {
+        if core.pipes[pInIdx].writeEndClosed || (core.pipes[pInIdx].isLocal && core.pipes[pInIdx].writers == 0) {
+            return Some(0)
+        }
+        if isNb { return Some(~u64(10)) }
+        return parkPipeRead(core, idx, pInIdx, canPark)
+    }
+    let space = core.pipes[pOutIdx].freeSpace()
+    if space == 0 {
+        if isNb { return Some(~u64(10)) }
+        return parkPipeWrite(core, idx, pOutIdx, canPark)
+    }
+    let avail64 = u64(avail)
+    let space64 = u64(space)
+    var want = if lenU64 < avail64 { lenU64 } else { avail64 }
+    if space64 < want { want = space64 }
+    let bouncePhys = core.pathScratchPhys + u64(tcb.SCRATCH_IO_BOUNCE) * 4096
+    var copied: u64 = 0
+    while copied < want {
+        let rem = want - copied
+        let step = if rem > 4096 { u32(4096) } else { u32(rem) }
+        let got = core.pipes[pInIdx].peekReadAtToPhys(pm, bouncePhys, u32(copied), step)
+        if got == 0 { break }
+        let wRes = fdops.pipeWriteKernel(core, pm, idx, feOut.targetIdx, bouncePhys, got)
+        if wRes >= 0xffff_ffff_ffff_f000 {
+            if copied > 0 { break }
+            if wRes == ~u64(31) && canPark { signals.queueSignal(core, idx, 13) }
+            return Some(wRes)
+        }
+        copied += wRes
+        if wRes < u64(got) { break }
+    }
+    return Some(copied)
+}
+
+pub fn tryVmspliceOption(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper,
+    idx: int, cr3: u64, fd: u64, iovVa: u64, nrSegs: u64, flags: u64, canPark: bool
+): Option[u64] {
+    if (flags & ~fdops.SPLICE_F_ALL) != 0 || nrSegs > 1024 { return Some(~u64(21)) }
+    if fd >= u64(tcb.MAX_FDS) { return Some(~u64(8)) }
+    let fe = core.getFd(pm, idx, int(fd))
+    if fe.kind == tcb.FD_NONE || fdops.isOPathFd(core, pm, idx, int(fd)) { return Some(~u64(8)) }
+    if fe.kind != tcb.FD_PIPE_READ && fe.kind != tcb.FD_PIPE_WRITE { return Some(~u64(8)) }
+    if nrSegs == 0 { return Some(0) }
+    if iovVa == 0 { return Some(~u64(13)) }
+
+    var totalIov: u64 = 0
+    let cnt = int(nrSegs)
+    for i in 0..cnt {
+        var base: u64 = 0; var blen: u64 = 0
+        if !readIovEntry(pm, cr3, iovVa, i, mut &base, mut &blen) { return Some(~u64(13)) }
+        if (blen >> 63) != 0 { return Some(~u64(21)) }
+        if blen > 0 && (base == 0 || base >= vm.USER_CANONICAL_LIMIT) { return Some(~u64(13)) }
+        if blen > u64(0x7fff_ffff_ffff_ffff) - totalIov { return Some(~u64(21)) }
+        totalIov += blen
+    }
+    if totalIov == 0 { return Some(0) }
+
+    let pIdx = int(fe.targetIdx) & pipe.PIPE_MASK
+    if !core.pipes[pIdx].allocated { return Some(~u64(8)) }
+    let isNb = (flags & fdops.SPLICE_F_NONBLOCK) != 0 || (fe.flags & tcb.FD_FLAG_NONBLOCK) != 0
+    let bouncePhys = core.pathScratchPhys + u64(tcb.SCRATCH_IO_BOUNCE) * 4096
+    let kbuf = pm.sliceMut[byte](bouncePhys, 4096)
+
+    if fe.kind == tcb.FD_PIPE_WRITE {
+        if core.pipes[pIdx].readEndClosed || core.pipes[pIdx].readers == 0 {
+            if canPark { signals.queueSignal(core, idx, 13) }
+            return Some(~u64(31))
+        }
+        if core.pipes[pIdx].freeSpace() == 0 {
+            if isNb { return Some(~u64(10)) }
+            return parkPipeWrite(core, idx, pIdx, canPark)
+        }
+        var written: u64 = 0
+        for i in 0..cnt {
+            if core.pipes[pIdx].freeSpace() == 0 { break }
+            var base: u64 = 0; var blen: u64 = 0
+            let _ok = readIovEntry(pm, cr3, iovVa, i, mut &base, mut &blen)
+            var segOff: u64 = 0
+            while segOff < blen && core.pipes[pIdx].freeSpace() > 0 {
+                let rem = blen - segOff
+                let sp = u64(core.pipes[pIdx].freeSpace())
+                var step = if rem < sp { rem } else { sp }
+                if step > 4096 { step = 4096 }
+                if !uaccess.copyFromUser(pm, cr3, base +% segOff, mut &kbuf[0..int(step)]) {
+                    return Some(if written > 0 { written } else { ~u64(13) })
+                }
+                let wRes = fdops.pipeWriteKernel(core, pm, idx, fe.targetIdx, bouncePhys, u32(step))
+                if wRes >= 0xffff_ffff_ffff_f000 {
+                    if written > 0 { return Some(written) }
+                    if wRes == ~u64(31) && canPark { signals.queueSignal(core, idx, 13) }
+                    return Some(wRes)
+                }
+                written += wRes
+                segOff += wRes
+                if wRes < step { break }
+            }
+        }
+        return Some(written)
+    }
+
+    // FD_PIPE_READ: read from pipe into iov buffers
+    if core.pipes[pIdx].bufferedBytes() == 0 {
+        if core.pipes[pIdx].writeEndClosed || (core.pipes[pIdx].isLocal && core.pipes[pIdx].writers == 0) {
+            return Some(0)
+        }
+        if isNb { return Some(~u64(10)) }
+        return parkPipeRead(core, idx, pIdx, canPark)
+    }
+    var totalRead: u64 = 0
+    for i in 0..cnt {
+        if core.pipes[pIdx].bufferedBytes() == 0 { break }
+        var base: u64 = 0; var blen: u64 = 0
+        let _ok = readIovEntry(pm, cr3, iovVa, i, mut &base, mut &blen)
+        var segOff: u64 = 0
+        while segOff < blen && core.pipes[pIdx].bufferedBytes() > 0 {
+            let rem = blen - segOff
+            let av = u64(core.pipes[pIdx].bufferedBytes())
+            var step = if rem < av { rem } else { av }
+            if step > 4096 { step = 4096 }
+            let got = core.pipes[pIdx].peekReadToPhys(pm, bouncePhys, u32(step))
+            if got == 0 { break }
+            if !uaccess.copyToUser(mut &core.pool, pm, cr3, base +% segOff, &kbuf[0..int(got)]) {
+                if totalRead > 0 { break }
+                return Some(~u64(13))
+            }
+            core.pipes[pIdx].consumeRead(got)
+            totalRead += u64(got)
+            segOff += u64(got)
+        }
+    }
+    if totalRead > 0 {
+        if core.pipes[pIdx].isLocal { core.clearPipePeerLease(pIdx, true) }
+        fdops.retryBlockedPipeWriters(core, pm, pIdx)
+        fdops.notifyPipeEpollRead(core, pm, pIdx)
+    }
+    return Some(totalRead)
+}
+
+fn spliceReadUserOff(pm: arch.PhysMapper, cr3: u64, offVa: u64, outOff: mut &u64): u64 {
+    var obuf: [8]byte = [0; 8]
+    if !uaccess.copyFromUser(pm, cr3, offVa, mut &obuf) { return ~u64(13) }
+    let v = ring.getU64LE(&obuf, 0)
+    if (v >> 63) != 0 { return ~u64(21) }
+    outOff = v
+    return 0
+}
+
+fn spliceWriteUserOff(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, cr3: u64, offVa: u64, val: u64): bool {
+    var obuf: [8]byte = [0; 8]
+    ring.putU64LE(mut &obuf, 0, val)
+    return uaccess.copyToUser(mut &core.pool, pm, cr3, offVa, &obuf)
+}
+
+pub fn trySpliceNonLexFsOption(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper,
+    idx: int, cr3: u64, fdIn: u64, offInVa: u64, fdOut: u64, offOutVa: u64,
+    lenU64: u64, flags: u64, canPark: bool
+): Option[u64] {
+    if (flags & ~fdops.SPLICE_F_ALL) != 0 || (lenU64 >> 63) != 0 { return Some(~u64(21)) }
+    if fdIn >= u64(tcb.MAX_FDS) || fdOut >= u64(tcb.MAX_FDS) { return Some(~u64(8)) }
+    let feIn  = core.getFd(pm, idx, int(fdIn))
+    let feOut = core.getFd(pm, idx, int(fdOut))
+    if feIn.kind == tcb.FD_NONE || feOut.kind == tcb.FD_NONE ||
+       fdops.isOPathFd(core, pm, idx, int(fdIn)) || fdops.isOPathFd(core, pm, idx, int(fdOut)) {
+        return Some(~u64(8))
+    }
+    if (feIn.flags & tcb.FD_FLAG_ACCMODE_MASK) == 1 || feIn.kind == tcb.FD_PIPE_WRITE ||
+       (feOut.flags & tcb.FD_FLAG_ACCMODE_MASK) == 0 || feOut.kind == tcb.FD_PIPE_READ {
+        return Some(~u64(8))
+    }
+    let inPipe  = feIn.kind == tcb.FD_PIPE_READ
+    let outPipe = feOut.kind == tcb.FD_PIPE_WRITE
+    if !inPipe && !outPipe { return Some(~u64(21)) }
+    if inPipe && offInVa != 0 { return Some(~u64(28)) }
+    if outPipe && offOutVa != 0 { return Some(~u64(28)) }
+    if inPipe && outPipe && (int(feIn.targetIdx) & pipe.PIPE_MASK) == (int(feOut.targetIdx) & pipe.PIPE_MASK) {
+        return Some(~u64(21))
+    }
+
+    var inOff = fdops.getFdOffset64(core, pm, idx, int(fdIn))
+    var outOff = fdops.getFdOffset64(core, pm, idx, int(fdOut))
+    if !inPipe {
+        if feIn.kind == tcb.FD_SOCKET {
+            if offInVa != 0 { return Some(~u64(28)) }
+        } else if feIn.kind == tcb.FD_VFS_FILE || feIn.kind == tcb.FD_MEMFD {
+            if offInVa != 0 {
+                let oe = spliceReadUserOff(pm, cr3, offInVa, mut &inOff)
+                if oe != 0 { return Some(oe) }
+            }
+        } else {
+            return Some(~u64(21))
+        }
+    }
+    if !outPipe {
+        if feOut.kind == tcb.FD_SOCKET || (feOut.kind == tcb.FD_SYNTH && tcb.synthCode(feOut) == tcb.SYNTH_DEV_NULL) {
+            if offOutVa != 0 { return Some(~u64(28)) }
+        } else if feOut.kind == tcb.FD_VFS_FILE || feOut.kind == tcb.FD_MEMFD {
+            if (feOut.flags & tcb.FD_FLAG_APPEND) != 0 { return Some(~u64(21)) }
+            if offOutVa != 0 {
+                let oe2 = spliceReadUserOff(pm, cr3, offOutVa, mut &outOff)
+                if oe2 != 0 { return Some(oe2) }
+            }
+        } else {
+            return Some(~u64(21))
+        }
+    }
+    if lenU64 == 0 { return Some(0) }
+
+    let isNb = (flags & fdops.SPLICE_F_NONBLOCK) != 0 ||
+               (feIn.flags & tcb.FD_FLAG_NONBLOCK) != 0 || (feOut.flags & tcb.FD_FLAG_NONBLOCK) != 0
+    let bouncePhys = core.pathScratchPhys + u64(tcb.SCRATCH_IO_BOUNCE) * 4096
+    let kbuf = pm.sliceMut[byte](bouncePhys, 4096)
+
+    // Case 1: pipe -> pipe
+    if inPipe && outPipe {
+        let pIn  = int(feIn.targetIdx) & pipe.PIPE_MASK
+        let pOut = int(feOut.targetIdx) & pipe.PIPE_MASK
+        if !core.pipes[pIn].allocated || !core.pipes[pOut].allocated { return Some(~u64(8)) }
+        if core.pipes[pOut].readEndClosed || core.pipes[pOut].readers == 0 {
+            if canPark { signals.queueSignal(core, idx, 13) }
+            return Some(~u64(31))
+        }
+        let avail = core.pipes[pIn].bufferedBytes()
+        if avail == 0 {
+            if core.pipes[pIn].writeEndClosed || (core.pipes[pIn].isLocal && core.pipes[pIn].writers == 0) {
+                return Some(0)
+            }
+            if isNb { return Some(~u64(10)) }
+            return parkPipeRead(core, idx, pIn, canPark)
+        }
+        let space = core.pipes[pOut].freeSpace()
+        if space == 0 {
+            if isNb { return Some(~u64(10)) }
+            return parkPipeWrite(core, idx, pOut, canPark)
+        }
+        var want = if lenU64 < u64(avail) { lenU64 } else { u64(avail) }
+        if u64(space) < want { want = u64(space) }
+        var copied: u64 = 0
+        while copied < want {
+            let rem = want - copied
+            let step = if rem > 4096 { u32(4096) } else { u32(rem) }
+            let got = core.pipes[pIn].peekReadToPhys(pm, bouncePhys, step)
+            if got == 0 { break }
+            let wRes = fdops.pipeWriteKernel(core, pm, idx, feOut.targetIdx, bouncePhys, got)
+            if wRes >= 0xffff_ffff_ffff_f000 {
+                if copied > 0 { break }
+                if wRes == ~u64(31) && canPark { signals.queueSignal(core, idx, 13) }
+                return Some(wRes)
+            }
+            core.pipes[pIn].consumeRead(u32(wRes))
+            copied += wRes
+            if wRes < u64(got) { break }
+        }
+        if copied > 0 {
+            if core.pipes[pIn].isLocal { core.clearPipePeerLease(pIn, true) }
+            fdops.retryBlockedPipeWriters(core, pm, pIn)
+            fdops.notifyPipeEpollRead(core, pm, pIn)
+        }
+        return Some(copied)
+    }
+
+    // Case 2: pipe -> (file / memfd / devnull / socket)
+    if inPipe {
+        let pIn = int(feIn.targetIdx) & pipe.PIPE_MASK
+        if !core.pipes[pIn].allocated { return Some(~u64(8)) }
+        if core.pipes[pIn].bufferedBytes() == 0 {
+            if core.pipes[pIn].writeEndClosed || (core.pipes[pIn].isLocal && core.pipes[pIn].writers == 0) {
+                return Some(0)
+            }
+            if isNb { return Some(~u64(10)) }
+            return parkPipeRead(core, idx, pIn, canPark)
+        }
+        var copied: u64 = 0
+        while copied < lenU64 && core.pipes[pIn].bufferedBytes() > 0 {
+            let rem = lenU64 - copied
+            let av  = u64(core.pipes[pIn].bufferedBytes())
+            var step = if rem < av { rem } else { av }
+            if step > 4096 { step = 4096 }
+            let got = core.pipes[pIn].peekReadToPhys(pm, bouncePhys, u32(step))
+            if got == 0 { break }
+            var wrote: u64 = 0
+            if feOut.kind == tcb.FD_VFS_FILE {
+                if outOff > u64(vfs.TMPFS_MAX_BYTES) {
+                    if copied > 0 { break }
+                    return Some(~u64(27))
+                }
+                let wr = core.vfs.writeFile(mut &core.pool, pm, int(feOut.targetIdx), u32(outOff), &kbuf[0..int(got)])
+                if wr < 0 {
+                    if copied > 0 { break }
+                    return Some(0 -% u64(-int(wr)))
+                }
+                wrote = u64(wr)
+            } else if feOut.kind == tcb.FD_MEMFD {
+                let wr = memfd.writeFromKernel(core, pm, int(feOut.targetIdx), outOff, &kbuf[0..int(got)])
+                if wr >= 0xffff_ffff_ffff_f000 {
+                    if copied > 0 { break }
+                    return Some(wr)
+                }
+                wrote = wr
+            } else if feOut.kind == tcb.FD_SOCKET {
+                if core.net.ready { let _p = core.net.poll(mut &core.pool, pm) }
+                let sent = fdops.sendfileWriteSocketChunk(core, pm, int(feOut.targetIdx), &kbuf[0..int(got)])
+                if sent < 0 {
+                    if copied > 0 { break }
+                    if sent == -11 {
+                        if isNb { return Some(~u64(10)) }
+                        if !canPark { return None }
+                        syscall_net.parkOnSock(core, pm, idx, int(feOut.targetIdx), tcb.REPLAY_NET_SEND)
+                        return None
+                    }
+                    if sent == -32 && canPark { signals.queueSignal(core, idx, 13) }
+                    return Some(0 -% u64(-int(sent)))
+                }
+                wrote = u64(sent)
+            } else {
+                wrote = u64(got)
+            }
+            core.pipes[pIn].consumeRead(u32(wrote))
+            copied += wrote
+            outOff += wrote
+            if wrote < u64(got) { break }
+        }
+        if copied > 0 {
+            if core.pipes[pIn].isLocal { core.clearPipePeerLease(pIn, true) }
+            fdops.retryBlockedPipeWriters(core, pm, pIn)
+            fdops.notifyPipeEpollRead(core, pm, pIn)
+            if feOut.kind == tcb.FD_VFS_FILE {
+                fdops.touchVfsNodeNow(core, pm, int(feOut.targetIdx), false, true, true)
+                if core.execCachePhys != 0 { elf.invalidateExecCache(mut &core.pool, pm, mut &core.execCachePhys) }
+                if core.vfsRoCachePhys != 0 { elf.invalidateVfsRoCache(mut &core.pool, pm, mut &core.vfsRoCachePhys) }
+            }
+            if offOutVa != 0 {
+                if !spliceWriteUserOff(core, pm, cr3, offOutVa, outOff) { return Some(~u64(13)) }
+            } else if feOut.kind == tcb.FD_VFS_FILE || feOut.kind == tcb.FD_MEMFD {
+                fdops.setFdOffset64(core, pm, idx, int(fdOut), outOff)
+            }
+        }
+        return Some(copied)
+    }
+
+    // Case 3: (file / memfd / socket) -> pipe
+    let pOut = int(feOut.targetIdx) & pipe.PIPE_MASK
+    if !core.pipes[pOut].allocated || core.pipes[pOut].readEndClosed || core.pipes[pOut].readers == 0 {
+        if canPark { signals.queueSignal(core, idx, 13) }
+        return Some(~u64(31))
+    }
+    if core.pipes[pOut].freeSpace() == 0 {
+        if isNb { return Some(~u64(10)) }
+        return parkPipeWrite(core, idx, pOut, canPark)
+    }
+    var copied: u64 = 0
+    while copied < lenU64 && core.pipes[pOut].freeSpace() > 0 {
+        let rem = lenU64 - copied
+        let sp  = u64(core.pipes[pOut].freeSpace())
+        var step = if rem < sp { rem } else { sp }
+        if step > 4096 { step = 4096 }
+        var got: u64 = 0
+        if feIn.kind == tcb.FD_VFS_FILE {
+            if inOff > 0xffff_ffff { break }
+            got = u64(core.vfs.readFile(pm, int(feIn.targetIdx), u32(inOff), mut &kbuf[0..int(step)]))
+        } else if feIn.kind == tcb.FD_MEMFD {
+            let mr = memfd.readToKernel(core, pm, int(feIn.targetIdx), inOff, mut &kbuf[0..int(step)])
+            if mr >= 0xffff_ffff_ffff_f000 {
+                if copied > 0 { break }
+                return Some(mr)
+            }
+            got = mr
+        } else {
+            let sr = syscall_net.sockReadToKernelBuf(core, pm, int(feIn.targetIdx), mut &kbuf[0..int(step)])
+            if sr < 0 {
+                if copied > 0 { break }
+                if sr == -11 {
+                    if isNb { return Some(~u64(10)) }
+                    if !canPark { return None }
+                    syscall_net.parkOnSock(core, pm, idx, int(feIn.targetIdx), tcb.REPLAY_NET_RECV)
+                    return None
+                }
+                return Some(0 -% u64(-int(sr)))
+            }
+            got = u64(sr)
+        }
+        if got == 0 { break }
+        let wRes = fdops.pipeWriteKernel(core, pm, idx, feOut.targetIdx, bouncePhys, u32(got))
+        if wRes >= 0xffff_ffff_ffff_f000 {
+            if copied > 0 { break }
+            if wRes == ~u64(31) && canPark { signals.queueSignal(core, idx, 13) }
+            return Some(wRes)
+        }
+        copied += wRes
+        inOff += wRes
+        if wRes < got { break }
+    }
+    if copied > 0 {
+        if offInVa != 0 {
+            if !spliceWriteUserOff(core, pm, cr3, offInVa, inOff) { return Some(~u64(13)) }
+        } else if feIn.kind == tcb.FD_VFS_FILE || feIn.kind == tcb.FD_MEMFD {
+            fdops.setFdOffset64(core, pm, idx, int(fdIn), inOff)
+        }
+    }
+    return Some(copied)
+}
+
+fn runProxySpliceDispatch(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper,
+    lSlot: int, cr3: u64, fdOrResId: u32, lenOrFlags: u32, arg1: u64, arg2: u64, arg3: u64
+): Option[u64] {
+    if fdOrResId == 1 {
+        let pIdx = int(lenOrFlags) & pipe.PIPE_MASK
+        let isNb = (arg3 & 0x10000) != 0
+        return readPipeToPhys(core, pm, lSlot, pIdx, arg1, u32(arg2), isNb, false)
+    }
+    if fdOrResId == 2 {
+        let isNb = (arg3 & 0x10000) != 0
+        return writePipeFromPhys(core, pm, lSlot, u16(lenOrFlags), arg1, u32(arg2), isNb, false)
+    }
+    let rSlice = arch.virtSlice[tcb.SavedRegs](arg1, 1)
+    let r = rSlice[0]
+    if fdOrResId == 276 {
+        return tryTeeOption(core, pm, lSlot, r.rdi, r.rsi, r.rdx, r.r10, false)
+    }
+    if fdOrResId == 278 {
+        return tryVmspliceOption(core, pm, lSlot, cr3, r.rdi, r.rsi, r.rdx, r.r10, false)
+    }
+    if fdOrResId == 275 {
+        return trySpliceNonLexFsOption(core, pm, lSlot, cr3, r.rdi, r.rsi, r.rdx, r.r10, r.r8, r.r9, false)
+    }
+    return Some(~u64(37))
 }

@@ -311,6 +311,22 @@ CASES: tuple[KselftestCase, ...] = (
         note="2/2 pass: O_EMPTYPATH (0x04000000) reopen & non-empty path EINVAL",
     ),
     KselftestCase(
+        name="openat2_test",
+        sources=("filesystems/openat2/openat2_test.c",),
+        compiler="gcc",
+        cflags=("-Ifilesystems/openat2",),
+        gate=True,
+        note="4/4 upstream openat2_test (struct_argument_sizes, flag_validation, regular_flag, legacy_openat_ignores_o_regular)",
+    ),
+    KselftestCase(
+        name="openat2_resolve",
+        sources=("filesystems/openat2/resolve_test.c",),
+        compiler="gcc",
+        cflags=("-Ifilesystems/openat2",),
+        gate=False,
+        note="Upstream resolve_test requires unshare(CLONE_NEWNS) (272) + mount(165); RESOLVE_* covered in test_bundle7_splice_openat2.py",
+    ),
+    KselftestCase(
         name="open_creat_close",
         sources=("fs_meta/open_creat_close_test.c",),
         compiler="gcc",

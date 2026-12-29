@@ -8,8 +8,8 @@
 ## Summary
 
 - **Linux x86-64 ABI calls in table:** `386` (syscall numbers `0–472`; snapshot of Linux `asm/unistd_64.h`).
-- **Supported:** `250` (64.8%) — a matching dispatch arm exists in `kernel/syscall.lxl`.
-- **Not supported:** `136` (35.2%) — no Linux ABI handler.
+- **Supported:** `254` (65.8%) — a matching dispatch arm exists in `kernel/syscall.lxl`.
+- **Not supported:** `132` (34.2%) — no Linux ABI handler.
 - **Lexell-native syscalls:** `28` (listed [below](#lexell-native-syscalls-not-linux-abi); these are not Linux ABI calls).
 - **Linux numbers shadowed by Lexell-native syscalls:** `0`.
 
@@ -21,7 +21,7 @@
 - **Number collisions:** None. Lexell-native syscalls occupy numbers `1450–1485`, completely disjoint from the Linux x86-64 ABI (`0–472`). All unsupported Linux numbers return `-ENOSYS`.
 - Linux 32-bit `ia32` emulation is not implemented; this map covers the x86-64 ABI (`asm/unistd_64.h`) only. There is no Linux `ebpf`/netlink/netfilter stack; `setsockopt` implements only the socket options used by supported network software.
 
-## Supported Linux ABI calls (250)
+## Supported Linux ABI calls (254)
 
 The dispatched Linux syscalls in number order. The full table below maps every Linux x86-64 ABI number, including unsupported calls and their behavior.
 
@@ -48,12 +48,12 @@ timer_getoverrun, timer_delete, clock_settime, clock_gettime, clock_getres, cloc
 exit_group, epoll_wait, epoll_ctl, tgkill, utimes, waitid, ioprio_set, ioprio_get, inotify_init,
 inotify_add_watch, inotify_rm_watch, openat, mkdirat, fchownat, futimesat, newfstatat, unlinkat,
 renameat, linkat, symlinkat, readlinkat, fchmodat, faccessat, pselect6, ppoll, set_robust_list,
-get_robust_list, sync_file_range, utimensat, epoll_pwait, signalfd, timerfd_create, eventfd,
-fallocate, timerfd_settime, timerfd_gettime, accept4, signalfd4, eventfd2, epoll_create1, dup3,
-pipe2, inotify_init1, preadv, pwritev, rt_tgsigqueueinfo, recvmmsg, prlimit64, syncfs, sendmmsg,
-getcpu, renameat2, seccomp, getrandom, memfd_create, execveat, membarrier, mlock2, copy_file_range,
-preadv2, pwritev2, statx, rseq, pidfd_send_signal, pidfd_open, clone3, close_range, pidfd_getfd,
-faccessat2, epoll_pwait2, fchmodat2, fchroot
+get_robust_list, splice, tee, sync_file_range, vmsplice, utimensat, epoll_pwait, signalfd,
+timerfd_create, eventfd, fallocate, timerfd_settime, timerfd_gettime, accept4, signalfd4, eventfd2,
+epoll_create1, dup3, pipe2, inotify_init1, preadv, pwritev, rt_tgsigqueueinfo, recvmmsg, prlimit64,
+syncfs, sendmmsg, getcpu, renameat2, seccomp, getrandom, memfd_create, execveat, membarrier, mlock2,
+copy_file_range, preadv2, pwritev2, statx, rseq, pidfd_send_signal, pidfd_open, clone3, close_range,
+openat2, pidfd_getfd, faccessat2, epoll_pwait2, fchmodat2, fchroot
 ```
 
 ## Full Linux x86-64 syscall table
@@ -268,7 +268,7 @@ faccessat2, epoll_pwait2, fchmodat2, fchroot
 | 198 | `lremovexattr` | Supported | Handled by the Linux ABI dispatcher. |
 | 199 | `fremovexattr` | Supported | Handled by the Linux ABI dispatcher. |
 
-### Syscalls 200–299 (65/100 supported)
+### Syscalls 200–299 (68/100 supported)
 
 | # | Linux syscall | LexKernel status | If called / LexKernel alternative |
 |---:|---|---|---|
@@ -347,10 +347,10 @@ faccessat2, epoll_pwait2, fchmodat2, fchroot
 | 272 | `unshare` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=272`. |
 | 273 | `set_robust_list` | Supported | Handled by the Linux ABI dispatcher. |
 | 274 | `get_robust_list` | Supported | Handled by the Linux ABI dispatcher. |
-| 275 | `splice` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=275`. |
-| 276 | `tee` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=276`. |
+| 275 | `splice` | Supported | Handled by the Linux ABI dispatcher (pipe↔pipe, pipe↔VFS/LexFS/memfd/socket transfers, `*off_in`/`*off_out`, `SPLICE_F_NONBLOCK`, `-ESPIPE` on pipe offsets). |
+| 276 | `tee` | Supported | Handled by the Linux ABI dispatcher (non-destructive pipe→pipe byte duplication with `SPLICE_F_NONBLOCK` and `SIGPIPE`/`-EPIPE`). |
 | 277 | `sync_file_range` | Supported | Handled by the Linux ABI dispatcher. |
-| 278 | `vmsplice` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=278`. |
+| 278 | `vmsplice` | Supported | Handled by the Linux ABI dispatcher (userspace `iovec` scatter/gather into/from pipe with `UIO_MAXIOV` and `SPLICE_F_NONBLOCK`). |
 | 279 | `move_pages` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=279`. No NUMA policy ABI is implemented. |
 | 280 | `utimensat` | Supported | Handled by the Linux ABI dispatcher. |
 | 281 | `epoll_pwait` | Supported | Handled by the Linux ABI dispatcher. |
@@ -415,7 +415,7 @@ faccessat2, epoll_pwait2, fchmodat2, fchroot
 | 335 | `uretprobe` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=335`. |
 | 336 | `uprobe` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=336`. |
 
-### Syscalls 400–472 (9/49 supported)
+### Syscalls 400–472 (10/49 supported)
 
 | # | Linux syscall | LexKernel status | If called / LexKernel alternative |
 |---:|---|---|---|
@@ -432,7 +432,7 @@ faccessat2, epoll_pwait2, fchmodat2, fchroot
 | 434 | `pidfd_open` | Supported | Handled by the Linux ABI dispatcher. |
 | 435 | `clone3` | Supported | Handled by the Linux ABI dispatcher. |
 | 436 | `close_range` | Supported | Handled by the Linux ABI dispatcher. |
-| 437 | `openat2` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=437`. Use `openat` (257); `RESOLVE_*` flags are not implemented. |
+| 437 | `openat2` | Supported | Handled by the Linux ABI dispatcher (extensible `struct open_how` ABI, `RESOLVE_NO_XDEV`, `RESOLVE_NO_MAGICLINKS`, `RESOLVE_NO_SYMLINKS`, `RESOLVE_BENEATH`, `RESOLVE_IN_ROOT`, `RESOLVE_CACHED`, `O_EMPTYPATH`, `OPENAT2_REGULAR`). |
 | 438 | `pidfd_getfd` | Supported | Handled by the Linux ABI dispatcher. |
 | 439 | `faccessat2` | Supported | Handled by the Linux ABI dispatcher. |
 | 440 | `process_madvise` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=440`. Use `madvise` (28) on the task's own mappings. |

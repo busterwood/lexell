@@ -2875,6 +2875,210 @@ static int ext4_xattr_perm(uint32_t caller_uid, uint32_t caller_gid, uint32_t in
     return 0;
 }
 
+static int count_rel_depth(const char *rel) {
+    int d = 0;
+    const char *p = rel;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *sl = strchr(p, '/');
+        size_t clen = sl ? (size_t)(sl - p) : strlen(p);
+        if (!(clen == 1 && p[0] == '.')) d++;
+        if (!sl) break;
+        p = sl;
+    }
+    return d;
+}
+
+static int resolve_rel_dir(const char *rel, uint32_t *out_ino) {
+    uint32_t cur = EXT2_ROOT_INO;
+    const char *p = rel;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *sl = strchr(p, '/');
+        size_t clen = sl ? (size_t)(sl - p) : strlen(p);
+        if (clen == 1 && p[0] == '.') {
+            if (!sl) break;
+            p = sl;
+            continue;
+        }
+        int trc = ext4_traverse_check_ino(g_req_uid, g_req_gid, cur);
+        if (trc != 0) return trc;
+        uint32_t next_ino = 0;
+        int rc = dir_lookup_one(cur, p, clen, &next_ino);
+        if (rc != 0) return rc;
+        uint64_t iblk = 0; size_t ioff = 0;
+        rc = locate_inode(next_ino, &iblk, &ioff);
+        if (rc != 0) return rc;
+        const uint8_t *ip = blk_get_ro(iblk);
+        if (!ip) return -EIO;
+        if ((get16(ip + ioff, 0) & EXT2_S_IFMT) != EXT2_S_IFDIR) return -ENOTDIR;
+        cur = next_ino;
+        if (!sl) break;
+        p = sl;
+    }
+    *out_ino = cur;
+    return 0;
+}
+
+static int resolve_path_openat2_step(const char *anchor_rel, int anchor_in_mnt, const char *start_rel, const char *path, int follow_last, uint32_t resolve_flags, uint32_t *out_ino, int depth) {
+    if (depth > 8) return -ELOOP;
+    size_t orig_len = strlen(path);
+    int trailing_slash = (orig_len > 0 && path[orig_len - 1] == '/');
+    int anchor_depth = anchor_in_mnt ? count_rel_depth(anchor_rel) : -1;
+    uint32_t cur = EXT2_ROOT_INO;
+    char cur_dir_path[LEXFS_PATH_MAX];
+    cur_dir_path[0] = '\0';
+    if (start_rel && start_rel[0]) {
+        int rrc = resolve_rel_dir(start_rel, &cur);
+        if (rrc != 0) return rrc;
+        snprintf(cur_dir_path, sizeof(cur_dir_path), "%s", start_rel);
+    }
+    int cur_depth = count_rel_depth(cur_dir_path);
+
+    const char *p = path;
+    while (*p == '/') p++;
+    if (*p == '\0') { *out_ino = cur; return 0; }
+
+    while (*p) {
+        int trc = ext4_traverse_check_ino(g_req_uid, g_req_gid, cur);
+        if (trc != 0) return trc;
+        const char *slash = strchr(p, '/');
+        size_t clen = slash ? (size_t)(slash - p) : strlen(p);
+        int is_last = (slash == NULL) || (*(slash + 1) == '\0');
+        while (slash && *slash == '/') slash++;
+        if (slash && *slash == '\0') is_last = 1;
+
+        if (clen == 1 && p[0] == '.') {
+            if (!slash || *slash == '\0') break;
+            p = slash;
+            continue;
+        }
+        if (clen == 2 && p[0] == '.' && p[1] == '.') {
+            if (anchor_in_mnt && cur_depth <= anchor_depth) {
+                if (resolve_flags & 0x08U) return -EXDEV; /* RESOLVE_BENEATH */
+                if (resolve_flags & 0x10U) {             /* RESOLVE_IN_ROOT */
+                    if (!slash || *slash == '\0') break;
+                    p = slash;
+                    continue;
+                }
+            }
+            if (cur_depth == 0) {
+                if (resolve_flags & 0x01U) return -EXDEV; /* RESOLVE_NO_XDEV */
+                if (resolve_flags & 0x08U) return -EXDEV; /* RESOLVE_BENEATH */
+                return -EXDEV;
+            }
+            uint32_t parent_ino = EXT2_ROOT_INO;
+            int lrc = dir_lookup_one(cur, "..", 2, &parent_ino);
+            if (lrc != 0) return lrc;
+            cur = parent_ino;
+            char *last_sl = strrchr(cur_dir_path, '/');
+            if (last_sl) *last_sl = '\0';
+            else cur_dir_path[0] = '\0';
+            cur_depth--;
+            if (!slash || *slash == '\0') break;
+            p = slash;
+            continue;
+        }
+
+        uint32_t next_ino = 0;
+        int rc = dir_lookup_one(cur, p, clen, &next_ino);
+        if (rc != 0) return rc;
+
+        uint64_t iblk = 0; size_t ioff = 0;
+        rc = locate_inode(next_ino, &iblk, &ioff);
+        if (rc != 0) return rc;
+        const uint8_t *ip = blk_get_ro(iblk);
+        if (!ip) return -EIO;
+        uint16_t mode = get16(ip + ioff, 0);
+
+        if ((mode & EXT2_S_IFMT) == EXT2_S_IFLNK && (!is_last || follow_last || trailing_slash)) {
+            if (resolve_flags & 0x04U) return -ELOOP; /* RESOLVE_NO_SYMLINKS */
+            char tgt[LEXFS_PATH_MAX]; size_t tlen = 0;
+            rc = read_symlink_target(next_ino, tgt, sizeof(tgt), &tlen);
+            if (rc != 0) return rc;
+            char combined[LEXFS_PATH_MAX];
+            const char *trail = (is_last && trailing_slash) ? "/" : "";
+            if (tgt[0] == '/') {
+                if (resolve_flags & 0x08U) return -EXDEV; /* RESOLVE_BENEATH */
+                if (resolve_flags & 0x01U) return -EXDEV; /* RESOLVE_NO_XDEV */
+                if ((resolve_flags & 0x10U) && anchor_in_mnt) {
+                    const char *t = tgt;
+                    while (*t == '/') t++;
+                    int nfmt = snprintf(combined, sizeof(combined), "%s%s%s%s", t, is_last ? "" : "/", is_last ? "" : slash, trail);
+                    if (nfmt < 0 || (size_t)nfmt >= sizeof(combined)) return -ENAMETOOLONG;
+                    return resolve_path_openat2_step(anchor_rel, anchor_in_mnt, anchor_rel, combined, follow_last, resolve_flags, out_ino, depth + 1);
+                }
+                const char *t = tgt;
+                size_t mplen = strlen(g_mount_point);
+                if (mplen > 1 && strncmp(t, g_mount_point, mplen) == 0 && t[mplen] == '/') {
+                    t += mplen + 1;
+                } else if (mplen > 1 && strcmp(t, g_mount_point) == 0) {
+                    t = "";
+                } else {
+                    return -ENOENT;
+                }
+                int nfmt = snprintf(combined, sizeof(combined), "%s%s%s%s", t, is_last ? "" : "/", is_last ? "" : slash, trail);
+                if (nfmt < 0 || (size_t)nfmt >= sizeof(combined)) return -ENAMETOOLONG;
+                return resolve_path_openat2_step(anchor_rel, anchor_in_mnt, "", combined, follow_last, resolve_flags, out_ino, depth + 1);
+            } else {
+                int nfmt = snprintf(combined, sizeof(combined), "%s%s%s%s", tgt, is_last ? "" : "/", is_last ? "" : slash, trail);
+                if (nfmt < 0 || (size_t)nfmt >= sizeof(combined)) return -ENAMETOOLONG;
+                return resolve_path_openat2_step(anchor_rel, anchor_in_mnt, cur_dir_path, combined, follow_last, resolve_flags, out_ino, depth + 1);
+            }
+        }
+
+        if (!is_last || trailing_slash) {
+            if ((mode & EXT2_S_IFMT) != EXT2_S_IFDIR) return -ENOTDIR;
+        }
+        if (!is_last) {
+            size_t cdl = strlen(cur_dir_path);
+            if (cdl + 1 + clen < sizeof(cur_dir_path)) {
+                if (cdl > 0) cur_dir_path[cdl++] = '/';
+                memcpy(cur_dir_path + cdl, p, clen);
+                cur_dir_path[cdl + clen] = '\0';
+                cur_depth++;
+            }
+        }
+        cur = next_ino;
+        if (!slash || *slash == '\0') break;
+        p = slash;
+    }
+    *out_ino = cur;
+    return 0;
+}
+
+static int resolve_parent_and_base_openat2(const char *anchor_rel, int anchor_in_mnt, const char *path, uint32_t resolve_flags, uint32_t *out_parent, char *out_base, size_t cap) {
+    char tmp[LEXFS_PATH_MAX];
+    size_t plen = strlen(path);
+    if (plen >= sizeof(tmp)) return -ENAMETOOLONG;
+    memcpy(tmp, path, plen + 1);
+    size_t len = plen;
+    while (len > 0 && tmp[len - 1] == '/') tmp[--len] = '\0';
+    if (len == 0) return -EINVAL;
+    char *sl = strrchr(tmp, '/');
+    if (!sl) {
+        if (strcmp(tmp, ".") == 0 || strcmp(tmp, "..") == 0) return -EINVAL;
+        if (len >= cap) return -ENAMETOOLONG;
+        memcpy(out_base, tmp, len + 1);
+        return resolve_path_openat2_step(anchor_rel, anchor_in_mnt, anchor_in_mnt ? anchor_rel : "", "", 1, resolve_flags, out_parent, 0);
+    }
+    *sl = '\0';
+    const char *base = sl + 1;
+    if (strcmp(base, ".") == 0 || strcmp(base, "..") == 0) return -EINVAL;
+    if (strlen(base) >= cap) return -ENAMETOOLONG;
+    strcpy(out_base, base);
+    int prc = resolve_path_openat2_step(anchor_rel, anchor_in_mnt, anchor_in_mnt ? anchor_rel : "", tmp, 1, resolve_flags, out_parent, 0);
+    if (prc != 0) return prc;
+    uint64_t pib = 0; size_t pio = 0;
+    if (locate_inode(*out_parent, &pib, &pio) != 0) return -EIO;
+    const uint8_t *pip = blk_get_ro(pib);
+    if (!pip) return -EIO;
+    if ((get16(pip + pio, 0) & EXT2_S_IFMT) != EXT2_S_IFDIR) return -ENOTDIR;
+    return 0;
+}
+
 static int resolve_path_ex(const char *path, int follow_last, uint32_t *out_ino, int depth) {
     if (depth > 8) return -ELOOP;
     size_t orig_len = strlen(path);
@@ -4527,6 +4731,11 @@ static void handle_request_inner(
             return;
         }
         uint32_t ino = hdr->ino;
+        uint32_t resolve_flags = (uint32_t)(hdr->offset & 0x3fULL);
+        int is_reg_only = (hdr->offset & 0x100ULL) != 0ULL;
+        int is_opath = ((hdr->offset & 0x200ULL) != 0ULL) || ((hdr->flags & 0x200000U) != 0U);
+        int anchor_in_mnt = (hdr->offset & 0x8000ULL) != 0ULL;
+        const char *anchor_rel = p2;
         int follow = ((hdr->flags & 0x20000U) == 0U) && ((hdr->flags & (O_CREAT | O_EXCL)) != (O_CREAT | O_EXCL));
         int created_new = 0;
         int rc = 0;
@@ -4538,11 +4747,17 @@ static void handle_request_inner(
                 hdr->resp_status = -EISDIR; return;
             }
             uint32_t p_ino = 0; char base[256];
-            rc = resolve_parent_and_base(p1, &p_ino, base, sizeof(base));
+            if (resolve_flags != 0U) {
+                rc = resolve_parent_and_base_openat2(anchor_rel, anchor_in_mnt, p1, resolve_flags, &p_ino, base, sizeof(base));
+            } else {
+                rc = resolve_parent_and_base(p1, &p_ino, base, sizeof(base));
+            }
             if (rc != 0) { hdr->resp_status = rc; return; }
             size_t blen = strlen(base);
             if (blen == 0 || (blen == 1 && base[0] == '.') || (blen == 2 && base[0] == '.' && base[1] == '.')) {
-                rc = resolve_path_ex(p1, follow, &ino, 0);
+                rc = (resolve_flags != 0U)
+                    ? resolve_path_openat2_step(anchor_rel, anchor_in_mnt, anchor_in_mnt ? anchor_rel : "", p1, follow, resolve_flags, &ino, 0)
+                    : resolve_path_ex(p1, follow, &ino, 0);
             } else {
                 rc = dir_lookup_one(p_ino, base, blen, &ino);
                 if (rc == -ENOENT) {
@@ -4564,7 +4779,10 @@ static void handle_request_inner(
                     if (!sip) { hdr->resp_status = -EIO; return; }
                     if ((get16(sip + sio, 0) & EXT2_S_IFMT) == EXT2_S_IFLNK) {
                         if (!follow) { hdr->resp_status = -ELOOP; return; }
-                        rc = resolve_path_ex(p1, 1, &ino, 0);
+                        if (resolve_flags & 0x04U) { hdr->resp_status = -ELOOP; return; }
+                        rc = (resolve_flags != 0U)
+                            ? resolve_path_openat2_step(anchor_rel, anchor_in_mnt, anchor_in_mnt ? anchor_rel : "", p1, 1, resolve_flags, &ino, 0)
+                            : resolve_path_ex(p1, 1, &ino, 0);
                         if (rc != 0) { hdr->resp_status = rc; return; }
                     }
                 } else {
@@ -4572,7 +4790,9 @@ static void handle_request_inner(
                 }
             }
         } else {
-            rc = resolve_path_ex(p1, follow, &ino, 0);
+            rc = (resolve_flags != 0U)
+                ? resolve_path_openat2_step(anchor_rel, anchor_in_mnt, anchor_in_mnt ? anchor_rel : "", p1, follow, resolve_flags, &ino, 0)
+                : resolve_path_ex(p1, follow, &ino, 0);
         }
         if (!created_new && rc != 0) {
             hdr->resp_status = rc;
@@ -4586,23 +4806,28 @@ static void handle_request_inner(
             const uint8_t *ip = blk_get_ro(iblk);
             if (!ip) { hdr->resp_status = -EIO; return; }
             uint16_t mode = get16(ip + ioff, 0);
-            if (!follow && (mode & EXT2_S_IFMT) == EXT2_S_IFLNK) { hdr->resp_status = -ELOOP; return; }
-            uint32_t acc = hdr->flags & O_ACCMODE;
-            uint32_t want = (acc == 0U) ? 4U : ((acc == 1U) ? 2U : 6U);
-            if (hdr->flags & O_TRUNC) want |= 2U;
-            if (!ext4_dac_check(g_req_uid, g_req_gid, ip + ioff, want)) {
-                hdr->resp_status = -EACCES;
-                return;
+            if (!follow && (mode & EXT2_S_IFMT) == EXT2_S_IFLNK && !is_opath) { hdr->resp_status = -ELOOP; return; }
+            if (is_reg_only && (mode & EXT2_S_IFMT) != EXT2_S_IFREG) { hdr->resp_status = -134; return; }
+            if (!is_opath) {
+                uint32_t acc = hdr->flags & 3U;
+                uint32_t want = (acc == 0U) ? 4U : ((acc == 1U) ? 2U : 6U);
+                if (hdr->flags & O_TRUNC) want |= 2U;
+                if (!ext4_dac_check(g_req_uid, g_req_gid, ip + ioff, want)) {
+                    hdr->resp_status = -EACCES;
+                    return;
+                }
             }
             if ((mode & EXT2_S_IFMT) == EXT2_S_IFSOCK) {
                 hdr->resp_status = -ENXIO;
                 return;
             }
             if ((mode & EXT2_S_IFMT) == EXT2_S_IFDIR) {
-                if ((hdr->flags & O_ACCMODE) != 0) { hdr->resp_status = -EISDIR; return; }
+                if (!is_opath && (hdr->flags & 3U) != 0) { hdr->resp_status = -EISDIR; return; }
+            } else if ((mode & EXT2_S_IFMT) == EXT2_S_IFLNK) {
+                if (hdr->flags & O_DIRECTORY) { hdr->resp_status = -ENOTDIR; return; }
             } else {
                 if (hdr->flags & O_DIRECTORY) { hdr->resp_status = -ENOTDIR; return; }
-                if ((hdr->flags & O_TRUNC) && ((hdr->flags & O_ACCMODE) != 0)) {
+                if (!is_opath && (hdr->flags & O_TRUNC) && ((hdr->flags & 3U) != 0)) {
                     op_truncate_ino(ino, 0);
                     if (mark_tx_dirty() != 0) { hdr->resp_status = -EIO; return; }
                 }
