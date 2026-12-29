@@ -98,15 +98,15 @@ copy_file_range, preadv2, pwritev2, statx, rseq, clone3, close_range, faccessat2
 | 38 | `setitimer` | Supported | Handled by the Linux ABI dispatcher. |
 | 39 | `getpid` | Supported | Handled by the Linux ABI dispatcher. |
 | 40 | `sendfile` | Supported | Handled by the Linux ABI dispatcher (4 KiB scratch transfers for VFS file→file, file→`/dev/null`, and file→TCP/UNIX stream socket). |
-| 41 | `socket` | Supported | Handled by the Linux ABI dispatcher. |
-| 42 | `connect` | Supported | Handled by the Linux ABI dispatcher. |
+| 41 | `socket` | Supported | Handled by the Linux ABI dispatcher. A Unix socket made by a thread lives on its leader's core. |
+| 42 | `connect` | Supported | Handled by the Linux ABI dispatcher. A Unix socket finds only listeners of its own core: processes on different cores cannot connect to each other by path. |
 | 43 | `accept` | Supported | Handled by the Linux ABI dispatcher. |
 | 44 | `sendto` | Supported | Handled by the Linux ABI dispatcher. |
 | 45 | `recvfrom` | Supported | Handled by the Linux ABI dispatcher. |
 | 46 | `sendmsg` | Supported | Handled by the Linux ABI dispatcher (TCP/UDP/AF_UNIX `SOCK_STREAM` & `SOCK_SEQPACKET` binary framing, plus `SOL_SOCKET`/`SCM_RIGHTS` FD passing). |
 | 47 | `recvmsg` | Supported | Handled by the Linux ABI dispatcher (TCP/UDP/AF_UNIX `SOCK_STREAM` & `SOCK_SEQPACKET`, `MSG_PEEK`, `MSG_TRUNC`, `MSG_CTRUNC`, `SOL_SOCKET`/`SCM_RIGHTS`, `MSG_CMSG_CLOEXEC`). |
 | 48 | `shutdown` | Supported | Handled by the Linux ABI dispatcher. |
-| 49 | `bind` | Supported | Handled by the Linux ABI dispatcher. |
+| 49 | `bind` | Supported | Handled by the Linux ABI dispatcher. A Unix path, also on LexFS, is bound on the socket's core, from any of its threads. |
 | 50 | `listen` | Supported | Handled by the Linux ABI dispatcher. |
 | 51 | `getsockname` | Supported | Handled by the Linux ABI dispatcher. |
 | 52 | `getpeername` | Supported | Handled by the Linux ABI dispatcher. |

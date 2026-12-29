@@ -2286,6 +2286,34 @@ fn completeLexFsNonExecSlot(
     proc.finishLexFsSlotWithAux(core, pm, cIdx, slot, cSlot, retVal, ackAux)
 }
 
+// Passes a bind or connect on to the socket's core, which answers the caller; the answer
+// from here is dropped. Returns what to answer if it cannot be passed on.
+fn sendUnixFinish(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper, fs: &lexfs.CoreLexFs, cSlot: int,
+    at: u64, sIdx: int, path: &[byte], isConnect: bool, mode: u32, curRet: u64
+): u64 {
+    let sockCore = int(at & 0xffff) - 1
+    let from = int(fs.slotReqRo(pm, cSlot).proxyCorePlus1) - 1
+    if from < 0 || sockCore < 0 || sockCore >= int(core.cpuCount) || sockCore == int(core.coreId) { return ~u64(94) }
+    var page: u64 = 0
+    match core.pool.allocOrder(pm, 0) {
+        Some(p) { page = p }
+        None { return ~u64(11) }
+    }
+    let to = pm.sliceMut[byte](page, 4096)
+    for i in 0..len(path) { to[i] = path[i] }
+    let cs = pm.sliceMut[lexfs.LexFsChanState](fs.chanPagesPhys, 1)
+    let meta = cs[0].slotProxies[cSlot]
+    cs[0].slots[cSlot].proxyCorePlus1 = 0
+    cs[0].slots[cSlot].tcbIdx = byte(0xff)
+    let _sent = core.pushPeerMsg(byte(sockCore), ring.KernelMsg.fdProxyReq(core.coreId, ring.FdProxyReqCmd{
+        cr3: u64(from), arg1: page, arg2: at, arg3: u64(len(path)) | (u64(mode) << 16) | (u64(if isConnect { 1 } else { 0 }) << 48),
+        seq: u32(meta >> 32), fdOrResId: u32(sIdx), lenOrFlags: 0, callerSlot: u16((meta >> 16) & 0xffff),
+        fdOp: ring.FD_OP_UNIX_FINISH
+    }))
+    return curRet
+}
+
 fn finishLexFsUnixOp(
     core: mut &tcb.CoreLocal, pm: arch.PhysMapper,
     fs: &lexfs.CoreLexFs, cIdx: int, cSlot: int,
@@ -2300,6 +2328,11 @@ fn finishLexFsUnixOp(
         return curRet
     }
     let pSlice = &fullBuf[0..fullLen]
+    let at = fs.slotReqRo(pm, cSlot).arg2
+    if (kind == lexfs.REQ_UNIX_BIND || kind == lexfs.REQ_UNIX_CONNECT) && at != 0 {
+        return sendUnixFinish(core, pm, fs, cSlot, at, int(rArg0), pSlice, kind == lexfs.REQ_UNIX_CONNECT,
+                              if kind == lexfs.REQ_UNIX_CONNECT { respMode } else { fs.slotReqRo(pm, cSlot).mode }, curRet)
+    }
     if kind == lexfs.REQ_UNIX_BIND {
         let reqMode = fs.slotReqRo(pm, cSlot).mode
         return syscall_net.finishLexFsUnixBind(core, pm, cIdx, int(rArg0), pSlice, reqMode)
@@ -5455,7 +5488,9 @@ fn handleSysSocket(
             if rt != 1 && rt != 5 { core.tcbPtr(idx)[0].regs.rax = ~u64(92); proc.resumeActiveSlot(core, idx) }
             sk = net.SOCK_KIND_UNIX
         }
-        if (sk == net.SOCK_KIND_UDP || sk == net.SOCK_KIND_RAW) && !core.net.ready {
+        // Unix sockets and their paths belong to one core, the leader's for all its threads:
+        // one made here could not be found by a connect from another thread.
+        if sk == net.SOCK_KIND_UNIX || ((sk == net.SOCK_KIND_UDP || sk == net.SOCK_KIND_RAW) && !core.net.ready) {
             maybeProxyLeaderSync(core, txPeer, idx)
         }
         if sk == net.SOCK_KIND_TCP && !core.net.ready && core.dynArenaBase != 0 &&
@@ -5512,10 +5547,48 @@ fn dst4NeedsRelocToNic(core: &tcb.CoreLocal, pm: arch.PhysMapper, dstIp: u32, ds
     return true
 }
 
+// The node of a Unix socket's path is made and looked up on the file system's core; the
+// socket is bound or connected on its own core, where its paths are. When the two differ,
+// the request names the socket's (finishLexFsUnixOp), and the caller has to be waiting as
+// for an answer from another core: not so for a process of the file system's core, whose
+// sockets are there too.
+fn unixSocketCore(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, at: u64, req: mut &lexfs.LexFsReq) {
+    if (at & 0xffff) == u64(req.ownerCore) + 1 { return }
+    if core.coreId == req.ownerCore &&
+       (core.tcbPtrRo(idx)[0].fdTableL0Phys == 0 || core.tcbPtrRo(idx)[0].leaderCore == core.coreId) {
+        lexfs.freeReqPaths(mut &core.pool, pm, req)
+        core.tcbPtr(idx)[0].regs.rax = ~u64(94) // -EOPNOTSUPP
+        proc.resumeActiveSlot(core, idx)
+    }
+    req.arg2 = at
+}
+
 fn handleSysConnect(
     core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, rxPeer: mut &ring.SpscRing,
     pm: arch.PhysMapper, idx: int, a1: u64, a2: u64, a3: u64
 ): never {
+    // A Unix socket's path on LexFS first, as in handleSysBind.
+    fenceAsyncClosedFd(core, txPeer, idx, a1)
+    var uSockAt: u64 = 0
+    var uSockIdx: int = -1
+    var uPathBuf: [64]byte = [0; 64]
+    var uPathLen: int = 0
+    let uRc = syscall_net.tryParseLexFsUnixConnect(core, pm, idx, a1, a2, a3, mut &uSockAt, mut &uSockIdx, mut &uPathBuf, mut &uPathLen)
+    if uRc < 0 { core.tcbPtr(idx)[0].regs.rax = u64(0) -% u64(-int(uRc)); proc.resumeActiveSlot(core, idx) }
+    if uRc == 1 {
+        let reqSl = pm.sliceMut[lexfs.LexFsReq](clearScratchLexFsReqPhys(core.pathScratchPhys, pm), 1)
+        let pr = prepareLexFsRelPathFromNorm(core, pm, &uPathBuf[0..uPathLen], mut &reqSl[0])
+        if pr < 0 { core.tcbPtr(idx)[0].regs.rax = u64(0) -% u64(-int(pr)); proc.resumeActiveSlot(core, idx) }
+        if pr == 1 {
+            unixSocketCore(core, pm, idx, uSockAt, mut &reqSl[0])
+            reqSl[0].reqKind = lexfs.REQ_UNIX_CONNECT
+            reqSl[0].op      = lexfs.OP_LOOKUP
+            reqSl[0].mode    = u32(6) // R|W permission check on socket inode
+            reqSl[0].flags   = u32(0)
+            reqSl[0].arg0    = u64(uSockIdx)
+            sched.submitLexFsReq(core, txPeer, rxPeer, pm, idx, mut &reqSl[0])
+        }
+    }
     maybeProxyExistingFd(core, txPeer, pm, idx, ring.FD_OP_CONNECT, a1, 0, a2, a3, 0)
     if !core.net.ready && core.dynArenaBase != 0 && a1 < u64(tcb.MAX_FDS) && a2 != 0 && a3 >= 8 &&
        tcb.remoteCoreRoAt(core.dynArenaBase, 0)[0].net.ready {
@@ -5599,24 +5672,6 @@ fn handleSysConnect(
             }
         }
     }
-    var uSockIdx: int = -1
-    var uPathBuf: [64]byte = [0; 64]
-    var uPathLen: int = 0
-    let uRc = syscall_net.tryParseLexFsUnixConnect(core, pm, idx, a1, a2, a3, mut &uSockIdx, mut &uPathBuf, mut &uPathLen)
-    if uRc < 0 { core.tcbPtr(idx)[0].regs.rax = u64(0) -% u64(-int(uRc)); proc.resumeActiveSlot(core, idx) }
-    if uRc == 1 {
-        let reqSl = pm.sliceMut[lexfs.LexFsReq](clearScratchLexFsReqPhys(core.pathScratchPhys, pm), 1)
-        let pr = prepareLexFsRelPathFromNorm(core, pm, &uPathBuf[0..uPathLen], mut &reqSl[0])
-        if pr < 0 { core.tcbPtr(idx)[0].regs.rax = u64(0) -% u64(-int(pr)); proc.resumeActiveSlot(core, idx) }
-        if pr == 1 {
-            reqSl[0].reqKind = lexfs.REQ_UNIX_CONNECT
-            reqSl[0].op      = lexfs.OP_LOOKUP
-            reqSl[0].mode    = u32(6) // R|W permission check on socket inode
-            reqSl[0].flags   = u32(0)
-            reqSl[0].arg0    = u64(uSockIdx)
-            sched.submitLexFsReq(core, txPeer, rxPeer, pm, idx, mut &reqSl[0])
-        }
-    }
     let coRes = syscall_net.sysConnect(core, pm, idx, a1, a2, a3)
     sched.finishSyscallOption(core, txPeer, rxPeer, idx, coRes)
 }
@@ -5627,11 +5682,14 @@ fn handleSysBind(
 ): never {
     let isoRc = syscall_net.checkBindIsoNet(core, pm, idx, a2, a3)
     if isoRc != 0 { core.tcbPtr(idx)[0].regs.rax = isoRc; proc.resumeActiveSlot(core, idx) }
-    maybeProxyExistingFdSync(core, txPeer, pm, idx, a1, SYS_BIND, 0, 0)
+    // A Unix socket's path on LexFS is bound from here, wherever the socket is: the node
+    // is made on the file system's core, and the socket has to be there.
+    fenceAsyncClosedFd(core, txPeer, idx, a1)
+    var uSockAt: u64 = 0
     var uSockIdx: int = -1
     var uPathBuf: [64]byte = [0; 64]
     var uPathLen: int = 0
-    let uRc = syscall_net.tryParseLexFsUnixBind(core, pm, idx, a1, a2, a3, mut &uSockIdx, mut &uPathBuf, mut &uPathLen)
+    let uRc = syscall_net.tryParseLexFsUnixBind(core, pm, idx, a1, a2, a3, mut &uSockAt, mut &uSockIdx, mut &uPathBuf, mut &uPathLen)
     if uRc < 0 { core.tcbPtr(idx)[0].regs.rax = u64(0) -% u64(-int(uRc)); proc.resumeActiveSlot(core, idx) }
     if uRc == 1 {
         let reqSl = pm.sliceMut[lexfs.LexFsReq](clearScratchLexFsReqPhys(core.pathScratchPhys, pm), 1)
@@ -5639,6 +5697,7 @@ fn handleSysBind(
         if pr < 0 { core.tcbPtr(idx)[0].regs.rax = u64(0) -% u64(-int(pr)); proc.resumeActiveSlot(core, idx) }
         if pr == 1 {
             let bindMode = u32(0x1ff) & ~core.tcbPtrRo(idx)[0].umask
+            unixSocketCore(core, pm, idx, uSockAt, mut &reqSl[0])
             reqSl[0].reqKind = lexfs.REQ_UNIX_BIND
             reqSl[0].op      = lexfs.OP_MKNOD_SOCK
             reqSl[0].mode    = bindMode
@@ -5647,6 +5706,7 @@ fn handleSysBind(
             sched.submitLexFsReq(core, txPeer, rxPeer, pm, idx, mut &reqSl[0])
         }
     }
+    maybeProxyExistingFdSync(core, txPeer, pm, idx, a1, SYS_BIND, 0, 0)
     core.tcbPtr(idx)[0].regs.rax = syscall_net.sysBind(core, pm, idx, a1, a2, a3)
     proc.resumeActiveSlot(core, idx)
 }
