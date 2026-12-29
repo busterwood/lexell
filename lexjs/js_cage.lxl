@@ -49,6 +49,12 @@ const GC_SCRATCH_HUGE_IDX: int        = 385 // gcScratch u32[385]: count of 2 Mi
 const GC_SCRATCH_OLDVAR_HUGE_IDX: int  = 386 // gcScratch u32[386]: count of 2 MiB OLD_VAR chunks already MADV_HUGEPAGE'd
 const GC_SCRATCH_STRDATA_HUGE_IDX: int = 387 // gcScratch u32[387]: count of 2 MiB strDataArena chunks already MADV_HUGEPAGE'd
 const GC_SCRATCH_HSTR_SYM_MAX_IDX: int = 388 // gcScratch u32[388]: high-water (maxId+1) ever written into hstrSym
+const GC_SCRATCH_MAJ_BM_CLEAN_IDX: int = 389 // gcScratch u32[389]: leading Immix blocks already zeroed in immixMaj*Mark
+const GC_SCRATCH_HSTR_HUGE_IDX: int    = 390 // gcScratch u32[390]: count of 131072-slot HeapString chunks MADV_HUGEPAGE'd
+const GC_SCRATCH_SWEEP_SPLIT_IDX: int  = 391 // gcScratch u32[391]: splitBlk for in-flight WCMD_SWEEP_IMMIX
+const GC_SCRATCH_SWEEP_ORIG_HI_IDX: int = 392 // gcScratch u32[392]: origHiBlk for in-flight WCMD_SWEEP_IMMIX
+const GC_SCRATCH_SWEEP_ZERO_BLKS_IDX: int = 393 // gcScratch u32[393]: zeroBlks for in-flight WCMD_SWEEP_IMMIX
+const GC_SCRATCH_SWEEP_SYNC_HI_IDX: int = 394 // gcScratch u32[394]: syncNewHiBlk for in-flight WCMD_SWEEP_IMMIX
 
 pub fn peekI32(p: ptr, i: int): int { return cPeekI32(p, i) }
 
@@ -134,9 +140,10 @@ pub const SYM_INFO_SLOTS: int            = 1048576
 pub const SYM_INFO_BYTES: int            = SYM_INFO_SLOTS * 4
 
 // Incremental Major GC phases (Wave 38a)
-pub const GC_IDLE: byte      = 0
-pub const GC_MARK: byte      = 1
-pub const GC_SWEEP_STR: byte = 2
+pub const GC_IDLE: byte        = 0
+pub const GC_MARK: byte        = 1
+pub const GC_SWEEP_STR: byte   = 2
+pub const GC_SWEEP_IMMIX: byte = 3
 // 256 x u32 ASCII 1-char -> SymId table inside unused [0x00010000..0x0001C080) card prefix
 pub const CAGE_ASCII_SYM_OFF: u32        = 0x00010100
 // 2048 x 16B direct-mapped 2..6-byte inline-string -> SymId cache ({u64 key, u32 sym}) in the same
@@ -1186,7 +1193,7 @@ pub fn (h: mut &Heap) syncCageNurseryToMem() {
             effLim = u32(0)
             h.immixClearHoleRing()
         } else if h.gcPhase != GC_IDLE {
-            let hasWork = h.gcPhase == GC_SWEEP_STR || h.gcX64.workerActive || h.immixMajGreyTail > h.immixMajGreyHead || len(h.majorGreyQueue) > 0
+            let hasWork = h.gcPhase == GC_SWEEP_STR || h.gcPhase == GC_SWEEP_IMMIX || h.gcX64.workerActive || h.immixMajGreyTail > h.immixMajGreyHead || len(h.majorGreyQueue) > 0
             if hasWork && h.markTripwire < effLim && h.markTripwire >= h.nurseryBase { effLim = h.markTripwire }
         }
         pokeU64(cage, int(CAGE_NURSERY_TOP_OFF >> 3), u64(h.nurseryTop) | (u64(effLim) << 32))
@@ -2307,6 +2314,8 @@ pub fn (h: mut &Heap) allocCell(shapeId: u32, cap7: bool, stackBase: ptr, active
         if hitTrip {
             if h.gcPhase == GC_MARK {
                 h.advanceImmixMajorMark(24576, stackBase, activeRbx)
+            } else if h.gcPhase == GC_SWEEP_IMMIX {
+                h.pollConcSweepImmixDone()
             } else if h.gcPhase == GC_SWEEP_STR {
                 h.advanceMajorSweepStr(131072)
             }
@@ -2339,6 +2348,8 @@ pub fn (h: mut &Heap) ensureNurserySpace(needBytes: u32, stackBase: ptr, activeR
         if hitTripE {
             if h.gcPhase == GC_MARK {
                 h.advanceImmixMajorMark(24576, stackBase, activeRbx)
+            } else if h.gcPhase == GC_SWEEP_IMMIX {
+                h.pollConcSweepImmixDone()
             } else if h.gcPhase == GC_SWEEP_STR {
                 h.advanceMajorSweepStr(131072)
             }
@@ -2589,7 +2600,7 @@ pub fn (h: mut &Heap) flushJitRopes(refill: bool) {
     let cnt = cPeekI32(h.jitRopePool, 0)
     let cap = cPeekI32(h.jitRopePool, 1)
     let flIdx = cPeekI32(h.jitRopePool, 3)
-    let wantMark = if h.gcPhase == GC_MARK { 1 } else { 0 }
+    let wantMark = if h.gcPhase == GC_MARK || h.gcPhase == GC_SWEEP_IMMIX { 1 } else { 0 }
     let lazyLim = h.strDataLazyLim()
     let needFlatSlab = refill && h.gcPhase != GC_SWEEP_STR && !isNull(h.strDataArena) &&
                        (cPeekI32(h.jitRopePool, 13) - cPeekI32(h.jitRopePool, 12)) < 4096 &&
@@ -2667,9 +2678,10 @@ pub fn (h: mut &Heap) flushJitRopes(refill: bool) {
             let _cpRem = cMemcpyAddr(h.jitRopePoolAddr + 64, h.jitRopePoolAddr + 64 + cnt * 4, rem * 4)
         }
         var newCap = if rem > 0 { rem } else { 0 }
-        let target = if h.jitRopeBatch <= JIT_ROPE_CAP { h.jitRopeBatch } else { JIT_ROPE_CAP }
         h.pollConcSweepStrDone()
         let bgSweep = h.gcPhase == GC_SWEEP_STR && h.gcX64.workerActive
+        var target = if h.jitRopeBatch <= JIT_ROPE_CAP { h.jitRopeBatch } else { JIT_ROPE_CAP }
+        if bgSweep && target > 512 { target = 512 }
         if !bgSweep {
             if h.freeRopeLen == 0 && len(h.freeHeapStrs) == 0 && h.gcPhase == GC_SWEEP_STR && h.sweepStrCursor < h.sweepStrLimit {
                 h.stepMajorSweepStrImpl(262144, false)
@@ -2713,6 +2725,7 @@ pub fn (h: mut &Heap) flushJitRopes(refill: bool) {
             h.strTailId = -1
             cPokeI32(h.jitRopePool, 12, slab)
             cPokeI32(h.jitRopePool, 13, slab + 262144)
+            h.adviseStrDataHugePages()
         }
     }
 }
@@ -2894,7 +2907,7 @@ pub fn (h: mut &Heap) allocAsciiSliceFast(parentVal: js_val.JsVal, sa: int, ln: 
         if h.gcPhase == GC_MARK {
             fl |= HSTR_MARKED
             h.markHeapStr(parentVal)
-        } else if h.gcPhase == GC_SWEEP_STR && id >= h.sweepStrCursor && id < h.sweepStrLimit {
+        } else if h.gcPhase == GC_SWEEP_IMMIX || (h.gcPhase == GC_SWEEP_STR && id >= h.sweepStrCursor && id < h.sweepStrLimit) {
             fl |= HSTR_MARKED
         }
     }
@@ -3011,22 +3024,31 @@ pub fn (h: mut &Heap) tryAllocAsciiArenaBase(maxLen: int): int {
     return base
 }
 
+fn advise2MChunk(baseAddr: int, off: int, maxBytes: int) {
+    if baseAddr == 0 || off + 2097152 > maxBytes { return }
+    let a = (baseAddr + off + 0x1FFFFF) & (~0x1FFFFF)
+    if a + 2097152 <= baseAddr + maxBytes { let _m = cMadviseAddr(a, 2097152, MADV_HUGEPAGE) }
+}
+
+fn (h: mut &Heap) adviseStrDataHugePages() {
+    if h.strDataTop < 4 * 1024 * 1024 || isNull(h.gcScratch) || h.strDataAddr == 0 { return }
+    let firstChunk = (h.strDataAddr + 4 * 1024 * 1024 + 0x1FFFFF) & (~0x1FFFFF)
+    let curTopAddr = h.strDataAddr + h.strDataTop
+    let sdEndAddr = h.strDataAddr + STR_DATA_BYTES
+    let adv0 = cPeekI32(h.gcScratch, GC_SCRATCH_STRDATA_HUGE_IDX)
+    var adv = adv0
+    while firstChunk + adv * 2097152 < curTopAddr + 2097152 && firstChunk + (adv + 1) * 2097152 <= sdEndAddr {
+        let _mh = cMadviseAddr(firstChunk + adv * 2097152, 2097152, MADV_HUGEPAGE)
+        adv += 1
+    }
+    if adv != adv0 { cPokeI32(h.gcScratch, GC_SCRATCH_STRDATA_HUGE_IDX, adv) }
+}
+
 pub fn (h: mut &Heap) commitAsciiArenaStr(base: int, outLen: int): js_val.JsVal {
     h.strDataTop = (base + outLen + 7) & (~7)
-    if h.strDataTop >= 4 * 1024 * 1024 && !isNull(h.gcScratch) {
-        let firstChunk = (h.strDataAddr + 4 * 1024 * 1024 + 0x1FFFFF) & (~0x1FFFFF)
-        let curTopAddr = h.strDataAddr + h.strDataTop
-        let sdEndAddr = h.strDataAddr + STR_DATA_BYTES
-        let adv0 = cPeekI32(h.gcScratch, GC_SCRATCH_STRDATA_HUGE_IDX)
-        var adv = adv0
-        while firstChunk + adv * 2097152 < curTopAddr + 2097152 && firstChunk + (adv + 1) * 2097152 <= sdEndAddr {
-            let _mh = cMadviseAddr(firstChunk + adv * 2097152, 2097152, MADV_HUGEPAGE)
-            adv += 1
-        }
-        if adv != adv0 { cPokeI32(h.gcScratch, GC_SCRATCH_STRDATA_HUGE_IDX, adv) }
-    }
+    h.adviseStrDataHugePages()
     let id = h.takeHeapStrSlot()
-    let isBlack = h.gcPhase == GC_MARK || (h.gcPhase == GC_SWEEP_STR && id >= h.sweepStrCursor && id < h.sweepStrLimit)
+    let isBlack = h.gcPhase == GC_MARK || h.gcPhase == GC_SWEEP_IMMIX || (h.gcPhase == GC_SWEEP_STR && id >= h.sweepStrCursor && id < h.sweepStrLimit)
     if id < HSTR_FLAT_HALF && !isNull(h.hstrFlat) && !isNull(h.hstrInfo) && !isNull(h.hstrFlags) {
         // Keep unhydrated (h.heapStrs[id].flags == 0, hstrLinks[id*2] == 0) just like JIT fastStrAddFlat
         // so native AVX2 majorSweepStr recycles directly to freeRopeBuf without touching h.heapStrs!
@@ -3199,7 +3221,7 @@ fn (h: mut &Heap) allocHeapStrRec(rec: HeapString): js_val.JsVal {
             h.markHeapStr(l)
             h.markHeapStr(r)
         }
-    } else if h.gcPhase == GC_SWEEP_STR && int(id) >= h.sweepStrCursor && int(id) < h.sweepStrLimit {
+    } else if h.gcPhase == GC_SWEEP_IMMIX || (h.gcPhase == GC_SWEEP_STR && int(id) >= h.sweepStrCursor && int(id) < h.sweepStrLimit) {
         h.heapStrs[int(id)].flags |= HSTR_MARKED
     }
     if int(id) < HSTR_INFO_SLOTS && !isNull(h.hstrLinks) {
@@ -3750,6 +3772,17 @@ pub fn (h: mut &Heap) flattenStr(v: js_val.JsVal) {
                     }
                 }
                 if rFlat && h.writeFlatLeafToArena(rRoot, h.strTailEnd, rLen) {
+                    var tailAscii = (h.heapStrs[h.strTailId].flags & HSTR_ASCII) != byte(0)
+                    if tailAscii {
+                        if rRoot >= js_val.TAG_ISTR_BASE && rRoot <= js_val.TAG_ISTR_MAX {
+                            tailAscii = (rRoot & u64(0x0000808080808080)) == u64(0)
+                        } else if js_val.isHeapStr(rRoot) {
+                            let rid2 = int(js_val.hstrId(rRoot))
+                            tailAscii = if !js_val.hstrIsHeap(rRoot) { h.symAscii[rid2] == byte(1) } else { (h.heapStrs[rid2].flags & HSTR_ASCII) != byte(0) }
+                        } else {
+                            tailAscii = false
+                        }
+                    }
                     let fSlot = rootId + HSTR_FLAT_HALF
                     pokeU64(h.hstrFlat, fSlot * 2, js_val.intBitsToU64(h.strDataAddr + h.strTailBase))
                     pokeU64(h.hstrFlat, fSlot * 2 + 1, u64(totalLen))
@@ -3758,7 +3791,7 @@ pub fn (h: mut &Heap) flattenStr(v: js_val.JsVal) {
                     h.strDataTop = h.strTailEnd
                     h.heapStrs[rootId].hash = u32(0)
                     h.heapStrs[rootId].byteLen = u32(totalLen)
-                    h.heapStrs[rootId].flags = ((rFl & ~HSTR_ROPE) | HSTR_ALIVE | HSTR_FLAT_CACHED)
+                    h.heapStrs[rootId].flags = ((rFl & ~HSTR_ROPE) | HSTR_ALIVE | HSTR_FLAT_CACHED | (if tailAscii { HSTR_ASCII } else { byte(0) }))
                     if hasMeta {
                         cPokeByte(h.hstrFlags, rootId, int(h.heapStrs[rootId].flags & ~HSTR_MARKED))
                         if !isNull(h.hstrLinks) { pokeU64(h.hstrLinks, rootId * 2, u64(1)) }
@@ -3775,16 +3808,19 @@ pub fn (h: mut &Heap) flattenStr(v: js_val.JsVal) {
         h.strDataTop = fbEnd
         h.strTailId = -1
         var w = fbEnd
+        var allAscii = true
         let stkBase = len(h.ropeFlatStk)
         var cur = v
         while true {
             if cur >= js_val.TAG_ISTR_BASE && cur <= js_val.TAG_ISTR_MAX {
+                if (cur & u64(0x0000808080808080)) != u64(0) { allAscii = false }
                 let n = int(((cur >> 48) & u64(0xFFFF)) - u64(js_val.TAG16_ISTR_BASE))
                 w -= n
                 for i in 0..n { cPokeByte(h.strDataArena, w + i, int((cur >> (i * 8)) & u64(0xFF))) }
             } else if js_val.isHeapStr(cur) {
                 let id = int(js_val.hstrId(cur))
                 if !js_val.hstrIsHeap(cur) {
+                    if h.symAscii[id] != byte(1) { allAscii = false }
                     let sn = len(h.symNames[id])
                     w -= sn
                     let _ok = h.writeFlatLeafToArena(cur, w, sn)
@@ -3792,6 +3828,7 @@ pub fn (h: mut &Heap) flattenStr(v: js_val.JsVal) {
                     let fast = id < HSTR_INFO_SLOTS && !isNull(h.hstrFlags)
                     let fl = if fast { byte(cPeekByte(h.hstrFlags, id)) } else { h.heapStrs[id].flags }
                     if (fl & HSTR_SLICE) != byte(0) {
+                        allAscii = false
                         let pVal = if fast { peekU64(h.hstrLinks, id * 2) } else { h.heapStrs[id].left }
                         let off = int(js_val.asInt(if fast { peekU64(h.hstrLinks, id * 2 + 1) } else { h.heapStrs[id].right }))
                         let sln = if fast { cPeekI32(h.hstrInfo, id) & 0x3FFFFFFF } else { int(h.heapStrs[id].byteLen) }
@@ -3819,6 +3856,7 @@ pub fn (h: mut &Heap) flattenStr(v: js_val.JsVal) {
                         var rVal = if fast { peekU64(h.hstrLinks, id * 2 + 1) } else { h.heapStrs[id].right }
                         // Native x86-64 tight inner drain for left-skewed `s += c` rope chains (zero C peek/poke per char!)
                         if rVal >= js_val.TAG_ISTR_BASE && rVal <= js_val.TAG_ISTR_MAX {
+                            allAscii = false
                             if !isNull(h.gcX64.code) && !isNull(h.hstrFlags) && !isNull(h.hstrLinks) {
                                 pokeU64(h.gcScratch, 0, cur)
                                 pokeU64(h.gcScratch, 1, js_val.intBitsToU64(h.strDataAddr + w))
@@ -3859,6 +3897,7 @@ pub fn (h: mut &Heap) flattenStr(v: js_val.JsVal) {
                         cur = rVal
                         continue
                     } else {
+                        if (fl & HSTR_ASCII) == byte(0) && (h.heapStrs[id].flags & HSTR_ASCII) == byte(0) { allAscii = false }
                         let sn = if fast { cPeekI32(h.hstrInfo, id) & 0x3FFFFFFF } else { int(h.heapStrs[id].byteLen) }
                         w -= sn
                         let _ok = h.writeFlatLeafToArena(cur, w, sn)
@@ -3878,7 +3917,7 @@ pub fn (h: mut &Heap) flattenStr(v: js_val.JsVal) {
         }
         h.heapStrs[rootId].hash = u32(0)
         h.heapStrs[rootId].byteLen = u32(totalLen)
-        h.heapStrs[rootId].flags = ((rFl & ~HSTR_ROPE) | HSTR_ALIVE | HSTR_FLAT_CACHED)
+        h.heapStrs[rootId].flags = ((rFl & ~HSTR_ROPE) | HSTR_ALIVE | HSTR_FLAT_CACHED | (if allAscii { HSTR_ASCII } else { byte(0) }))
         if hasMeta {
             cPokeByte(h.hstrFlags, rootId, int(h.heapStrs[rootId].flags & ~HSTR_MARKED))
             if !isNull(h.hstrLinks) { pokeU64(h.hstrLinks, rootId * 2, u64(1)) }
@@ -4066,6 +4105,25 @@ pub fn (h: mut &Heap) ensureFlatAscii(v: js_val.JsVal): bool {
     return true
 }
 
+// Zero-copy-hydrate flat ASCII copy into caller's reusable []byte scratch (returns byteLen, or -1 if non-ASCII/uncached).
+// Flattens ropes in-place into strDataArena without allocating HeapString.text or cloning a str!
+pub fn (h: mut &Heap) copyFlatAsciiInto(v: js_val.JsVal, dst: mut &[]byte, maxBytes: int): int {
+    if !js_val.isHeapStr(v) || isNull(h.hstrFlat) || isNull(h.strDataArena) { return -1 }
+    if !h.ensureFlatAscii(v) { return -1 }
+    let id = int(js_val.hstrId(v))
+    if id >= HSTR_FLAT_HALF { return -1 }
+    let slot = if js_val.hstrIsHeap(v) { id + HSTR_FLAT_HALF } else { id }
+    let p = js_val.u64BitsToInt(peekU64(h.hstrFlat, slot * 2))
+    if p == 0 { return -1 }
+    let ln = int(peekU64(h.hstrFlat, slot * 2 + 1))
+    if ln <= 0 || ln > maxBytes { return -1 }
+    let off = p - h.strDataAddr
+    if off < 0 || off + ln > STR_DATA_BYTES { return -1 }
+    if len(dst) < ln { dst = array(ln + 4096, byte(0)) }
+    cCopyOutCage(mut &dst[0..ln], h.strDataArena, off, ln)
+    return ln
+}
+
 pub fn (h: mut &Heap) strToLex(v: js_val.JsVal): str {
     if js_val.isInlineStr(v) { return js_val.inlineStrToStr(v) }
     if js_val.isHeapStr(v) {
@@ -4223,7 +4281,7 @@ fn (h: mut &Heap) finishExtStr(baseOff: int, tot: int, newCap: int): js_val.JsVa
         return u64(0)
     }
     var flE = HSTR_ALIVE | HSTR_FLAT_CACHED
-    if h.gcPhase == GC_MARK || (h.gcPhase == GC_SWEEP_STR && idxE >= h.sweepStrCursor && idxE < h.sweepStrLimit) {
+    if h.gcPhase == GC_MARK || h.gcPhase == GC_SWEEP_IMMIX || (h.gcPhase == GC_SWEEP_STR && idxE >= h.sweepStrCursor && idxE < h.sweepStrLimit) {
         flE |= HSTR_MARKED
     }
     h.heapStrs[idxE].flags = flE
@@ -4534,7 +4592,7 @@ pub fn (h: mut &Heap) concatStr(a: js_val.JsVal, b: js_val.JsVal): js_val.JsVal 
                     let idxT = h.takeHeapStrSlot()
                     if idxT < HSTR_FLAT_HALF && h.writeFlatLeafToArena(b, h.strTailEnd, lb) {
                         var flT = HSTR_ALIVE | HSTR_FLAT_CACHED
-                        if h.gcPhase == GC_MARK || (h.gcPhase == GC_SWEEP_STR && idxT >= h.sweepStrCursor && idxT < h.sweepStrLimit) {
+                        if h.gcPhase == GC_MARK || h.gcPhase == GC_SWEEP_IMMIX || (h.gcPhase == GC_SWEEP_STR && idxT >= h.sweepStrCursor && idxT < h.sweepStrLimit) {
                             flT |= HSTR_MARKED
                         }
                         h.heapStrs[idxT].flags = flT
@@ -4576,7 +4634,7 @@ pub fn (h: mut &Heap) concatStr(a: js_val.JsVal, b: js_val.JsVal): js_val.JsVal 
     // temporary copied into the table (2 `rep movsb` per concat on the old append path).
     let idx = h.takeHeapStrSlot()
     var fl = HSTR_ALIVE | HSTR_ROPE | uFlag
-    if h.gcPhase == GC_MARK || (h.gcPhase == GC_SWEEP_STR && idx >= h.sweepStrCursor && idx < h.sweepStrLimit) {
+    if h.gcPhase == GC_MARK || h.gcPhase == GC_SWEEP_IMMIX || (h.gcPhase == GC_SWEEP_STR && idx >= h.sweepStrCursor && idx < h.sweepStrLimit) {
         fl |= HSTR_MARKED
     }
     h.heapStrs[idx].flags = fl
@@ -4632,6 +4690,26 @@ fn (h: mut &Heap) takeHeapStrSlot(): int {
             append(mut &h.heapStrs, HeapString{
                 flags: byte(0), byteLen: u32(0), hash: u32(0), extCap: u32(0), text: "", left: js_val.JS_UNDEF, right: js_val.JS_UNDEF
             })
+        }
+        // Selective 2 MiB MADV_HUGEPAGE on HeapString metadata arrays above 256K slots BEFORE first touch!
+        let newLen = len(h.heapStrs)
+        if newLen >= 262144 && !isNull(h.gcScratch) {
+            var adv = cPeekI32(h.gcScratch, GC_SCRATCH_HSTR_HUGE_IDX)
+            if adv < 2 { adv = 2 }
+            let wantChunks = (newLen + 131072) >> 17
+            while adv < wantChunks {
+                let sOff16 = adv * 2097152
+                advise2MChunk(h.hstrLinksAddr, sOff16, HSTR_LINKS_BYTES)
+                advise2MChunk(h.hstrFlatAddr, HSTR_FLAT_HALF * 16 + sOff16, HSTR_FLAT_BYTES)
+                if (adv & 3) == 0 {
+                    let sOff4 = (adv >> 2) * 2097152
+                    advise2MChunk(h.hstrInfoAddr, sOff4, HSTR_INFO_BYTES)
+                    advise2MChunk(h.freeRopeBufAddr, sOff4, FREE_ROPE_BYTES)
+                }
+                if (adv & 15) == 0 { advise2MChunk(h.hstrFlagsAddr, (adv >> 4) * 2097152, HSTR_FLAGS_BYTES) }
+                adv += 1
+            }
+            cPokeI32(h.gcScratch, GC_SCRATCH_HSTR_HUGE_IDX, adv)
         }
         var k = HSTR_POOL_CHUNK - 1
         while k >= 0 {
@@ -6976,6 +7054,10 @@ fn (h: mut &Heap) immixNextHoleRaw(needLines: int, maxSpanBlks: int, budgetLim: 
                 append(mut &h.immixFreeBlocks, ((rStart + nBlks) << 16) | (rLen - nBlks))
             }
         } else {
+            if h.gcPhase == GC_SWEEP_IMMIX {
+                h.joinConcSweepImmix()
+                continue
+            }
             if h.immixHighBlock >= IMMIX_MAX_BLOCKS - 64 { return u64(0) }
             blk = h.immixHighBlock
             var want = maxSpanBlks
@@ -6999,6 +7081,10 @@ fn (h: mut &Heap) immixNextHoleRaw(needLines: int, maxSpanBlks: int, budgetLim: 
                 let curTopAddr = h.cageAddr + int(IMMIX_BASE) + (h.immixHighBlock << IMMIX_BLOCK_SHIFT)
                 let immixEndAddr = h.cageAddr + int(IMMIX_END)
                 var adv = cPeekI32(h.gcScratch, GC_SCRATCH_HUGE_IDX)
+                if adv == 0 {
+                    if h.immixObjMarkAddr != 0 { let _mo = cMadviseAddr(h.immixObjMarkAddr, IMMIX_OBJ_MARK_BYTES, MADV_HUGEPAGE) }
+                    if h.immixMajObjMarkAddr != 0 { let _mm = cMadviseAddr(h.immixMajObjMarkAddr, IMMIX_OBJ_MARK_BYTES, MADV_HUGEPAGE) }
+                }
                 while firstChunk + adv * 2097152 < curTopAddr + 2097152 && firstChunk + (adv + 1) * 2097152 <= immixEndAddr {
                     let _mh = cMadviseAddr(firstChunk + adv * 2097152, 2097152, MADV_HUGEPAGE)
                     adv += 1
@@ -7257,6 +7343,7 @@ fn (h: mut &Heap) scanImmixStickyCell(cellOff: u32): int {
 
 pub fn (h: mut &Heap) collectImmixSticky(stackBase: ptr, activeRbx: ptr): GcStats {
     let t0 = time.monotonicNs()
+    if h.gcPhase == GC_SWEEP_IMMIX { h.joinConcSweepImmix() }
     let wasWorkerActive = h.gcX64.workerActive && h.gcPhase == GC_MARK
     if wasWorkerActive { let _pr = h.harvestConcMajorMark(true) }
     h.immixClearHoleRing()
@@ -8352,11 +8439,18 @@ fn (h: mut &Heap) startImmixMajorMark(stackBase: ptr, activeRbx: ptr) {
     h.immixMajGreyHead = 0
     h.immixMajGreyTail = 0
 
-    // Zero major bitmaps up to monotonic high-water mark so newly grown/trimmed blocks start clean!
+    // Zero major bitmaps up to monotonic high-water mark (skipping prefix already zeroed concurrently by WCMD_SWEEP_IMMIX!)
     let zeroBlks = if h.immixMaxHighBlock > h.immixHighBlock { h.immixMaxHighBlock } else { h.immixHighBlock }
-    if zeroBlks > 0 {
-        let _co = cMemset(h.immixMajObjMark, 0, zeroBlks * 128)
-        let _cl = cMemset(h.immixMajLineMark, 0, zeroBlks * 16)
+    let cleanBlks = if !isNull(h.gcScratch) { cPeekI32(h.gcScratch, GC_SCRATCH_MAJ_BM_CLEAN_IDX) } else { 0 }
+    if !isNull(h.gcScratch) { cPokeI32(h.gcScratch, GC_SCRATCH_MAJ_BM_CLEAN_IDX, 0) }
+    if zeroBlks > cleanBlks {
+        if cleanBlks <= 0 {
+            let _co = cMemset(h.immixMajObjMark, 0, zeroBlks * 128)
+            let _cl = cMemset(h.immixMajLineMark, 0, zeroBlks * 16)
+        } else {
+            cBzeroAddr(h.immixMajObjMarkAddr + cleanBlks * 128, (zeroBlks - cleanBlks) * 128)
+            cBzeroAddr(h.immixMajLineMarkAddr + cleanBlks * 16, (zeroBlks - cleanBlks) * 16)
+        }
     }
     let nOldPages = len(h.oldPages)
     if nOldPages > 0 {
@@ -8698,63 +8792,112 @@ fn (h: mut &Heap) finishImmixMajorMark(stackBase: ptr, activeRbx: ptr) {
         h.biGcThresh = if nextBiT > 65536 { nextBiT } else { 65536 }
     }
 
-    // 4. Sweep ALL Immix blocks [0 .. immixHighBlock), trim trailing free blocks & coalesce runs!
+    // 4. Sweep Immix blocks [0 .. immixHighBlock) via native x64 POPCNT (concurrent WCMD_SWEEP_IMMIX for large heaps!)
     while len(h.immixFreeBlocks) > 0 { let _d = pop(mut &h.immixFreeBlocks) }
     while len(h.immixRecycleBlocks) > 0 { let _d = pop(mut &h.immixRecycleBlocks) }
     while len(h.immixYoungBlocks) > 0 { let _d = pop(mut &h.immixYoungBlocks) }
     h.immixFreeCount = 0
     h.immixLiveLinesTotal = 0
     h.immixLiveBlocks = 0
-    var sweptImmixBlocks = 0
-    var newHighBlock = 0
-    for blk in 0..h.immixHighBlock {
-        let w0 = peekU64(h.immixLineMark, blk * 2)
-        let w1 = peekU64(h.immixLineMark, blk * 2 + 1)
-        let liveLines = int(w0.countOnes() + w1.countOnes())
-        let oldLines = int(h.immixBlockLiveLines[blk])
-        h.immixBlockLiveLines[blk] = byte(liveLines)
-        h.immixLiveLinesTotal += liveLines
-        if liveLines == 0 {
-            if oldLines > 0 { sweptImmixBlocks += 1 }
-            h.immixBlockState[blk] = IMMIX_BLK_FREE
-        } else {
-            newHighBlock = blk + 1
-            h.immixLiveBlocks += 1
-            if liveLines <= 100 {
-                h.immixBlockState[blk] = IMMIX_BLK_RECYCLABLE
+    let origHiBlk = h.immixHighBlock
+    var launchedConcImmix = false
+    if !isNull(h.gcX64.code) && !isNull(h.gcStrMarkBuf) && !isNull(h.gcScratch) && origHiBlk > 0 {
+        let tryConc = origHiBlk >= 256 && h.gcX64.concEnabled && !h.gcX64.workerActive
+        let syncEnd = if tryConc { 128 } else { origHiBlk }
+        pokeU64(h.gcScratch, 0, u64(0)); pokeU64(h.gcScratch, 1, u64(syncEnd))
+        pokeU64(h.gcScratch, 2, js_val.intBitsToU64(h.immixLineMarkAddr))
+        pokeU64(h.gcScratch, 3, js_val.intBitsToU64(h.gcStrMarkBufAddr))
+        pokeU64(h.gcScratch, 4, js_val.intBitsToU64(h.gcStrMarkBufAddr + 65536))
+        pokeU64(h.gcScratch, 5, js_val.intBitsToU64(h.gcStrMarkBufAddr + 131072))
+        pokeU64(h.gcScratch, 6, u64(0)); pokeU64(h.gcScratch, 7, u64(0))
+        pokeU64(h.gcScratch, 8, u64(0)); pokeU64(h.gcScratch, 9, u64(0))
+        pokeU64(h.gcScratch, 10, u64(if tryConc { 0 } else { 1 }))
+        let _rs = h.gcX64.runSweepImmix(h.gcScratchAddr)
+        var fRuns = int(peekU64(h.gcScratch, 11)); var fRecs = int(peekU64(h.gcScratch, 12))
+        var fFree = int(peekU64(h.gcScratch, 13)); var fLive = int(peekU64(h.gcScratch, 14))
+        var fLines = int(peekU64(h.gcScratch, 15)); var fHi = int(peekU64(h.gcScratch, 16))
+        if tryConc && (fRuns > 0 || fRecs > 0) {
+            let zeroBlks = if h.immixMaxHighBlock > origHiBlk { h.immixMaxHighBlock } else { origHiBlk }
+            cPokeI32(h.gcScratch, GC_SCRATCH_SWEEP_SPLIT_IDX, syncEnd)
+            cPokeI32(h.gcScratch, GC_SCRATCH_SWEEP_ORIG_HI_IDX, origHiBlk)
+            cPokeI32(h.gcScratch, GC_SCRATCH_SWEEP_ZERO_BLKS_IDX, zeroBlks)
+            cPokeI32(h.gcScratch, GC_SCRATCH_SWEEP_SYNC_HI_IDX, fHi)
+            h.applySweepImmixMeta(0, syncEnd)
+            for fi in 0..fRuns { append(mut &h.immixFreeBlocks, cPeekI32(h.gcStrMarkBuf, 16384 + fi)) }
+            for ri in 0..fRecs { append(mut &h.immixRecycleBlocks, cPeekI32(h.gcStrMarkBuf, 32768 + ri)) }
+            h.immixFreeCount = fFree; h.immixLiveBlocks = fLive; h.immixLiveLinesTotal = fLines
+            launchedConcImmix = h.gcX64.startConcSweepImmix(
+                syncEnd, origHiBlk, h.immixLineMarkAddr, h.gcStrMarkBufAddr,
+                h.gcStrMarkBufAddr + 65536, h.gcStrMarkBufAddr + 131072,
+                h.immixMajObjMarkAddr, zeroBlks * 16, h.immixMajLineMarkAddr, zeroBlks * 2, 1
+            )
+            if !launchedConcImmix {
+                while len(h.immixFreeBlocks) > 0 { let _df = pop(mut &h.immixFreeBlocks) }
+                while len(h.immixRecycleBlocks) > 0 { let _dr = pop(mut &h.immixRecycleBlocks) }
+            }
+        }
+        if !launchedConcImmix {
+            if tryConc {
+                pokeU64(h.gcScratch, 0, u64(0)); pokeU64(h.gcScratch, 1, u64(origHiBlk)); pokeU64(h.gcScratch, 10, u64(1))
+                let _rs2 = h.gcX64.runSweepImmix(h.gcScratchAddr)
+                fRuns = int(peekU64(h.gcScratch, 11)); fRecs = int(peekU64(h.gcScratch, 12))
+                fFree = int(peekU64(h.gcScratch, 13)); fLive = int(peekU64(h.gcScratch, 14))
+                fLines = int(peekU64(h.gcScratch, 15)); fHi = int(peekU64(h.gcScratch, 16))
+            }
+            h.applySweepImmixMeta(0, fHi)
+            while len(h.immixBlockState) > fHi { let _d1 = pop(mut &h.immixBlockState) }
+            while len(h.immixBlockLiveLines) > fHi { let _d2 = pop(mut &h.immixBlockLiveLines) }
+            h.immixHighBlock = fHi
+            for fi in 0..fRuns { append(mut &h.immixFreeBlocks, cPeekI32(h.gcStrMarkBuf, 16384 + fi)) }
+            for ri in 0..fRecs { append(mut &h.immixRecycleBlocks, cPeekI32(h.gcStrMarkBuf, 32768 + ri)) }
+            h.immixFreeCount = fFree; h.immixLiveBlocks = fLive; h.immixLiveLinesTotal = fLines
+            h.lastMajorSweptCells += (origHiBlk - fLive) * 1024
+        }
+    } else {
+        var sweptImmixBlocks = 0
+        var newHighBlock = 0
+        for blk in 0..origHiBlk {
+            let w0 = peekU64(h.immixLineMark, blk * 2)
+            let w1 = peekU64(h.immixLineMark, blk * 2 + 1)
+            let liveLines = int(w0.countOnes() + w1.countOnes())
+            let oldLines = int(h.immixBlockLiveLines[blk])
+            h.immixBlockLiveLines[blk] = byte(liveLines)
+            h.immixLiveLinesTotal += liveLines
+            if liveLines == 0 {
+                if oldLines > 0 { sweptImmixBlocks += 1 }
+                h.immixBlockState[blk] = IMMIX_BLK_FREE
             } else {
-                h.immixBlockState[blk] = IMMIX_BLK_UNAVAILABLE
+                newHighBlock = blk + 1
+                h.immixLiveBlocks += 1
+                h.immixBlockState[blk] = if liveLines <= 100 { IMMIX_BLK_RECYCLABLE } else { IMMIX_BLK_UNAVAILABLE }
             }
         }
-    }
-    while len(h.immixBlockState) > newHighBlock { let _d1 = pop(mut &h.immixBlockState) }
-    while len(h.immixBlockLiveLines) > newHighBlock { let _d2 = pop(mut &h.immixBlockLiveLines) }
-    h.immixHighBlock = newHighBlock
-    // Push recyclable & free runs in DESCENDING block order so LIFO pop() ALWAYS allocates lowest addresses first!
-    // Keeps working set compact at bottom of Immix and lets trailing high blocks drain & shrink immixHighBlock!
-    var runEnd = -1
-    var runL = 0
-    var rb = newHighBlock - 1
-    while rb >= 0 {
-        let st = h.immixBlockState[rb]
-        if st == IMMIX_BLK_FREE {
-            if runEnd < 0 { runEnd = rb; runL = 1 } else { runL += 1 }
-            h.immixFreeCount += 1
-        } else {
-            if runEnd >= 0 {
-                let rStart = runEnd - runL + 1
-                append(mut &h.immixFreeBlocks, (rStart << 16) | runL)
-                runEnd = -1; runL = 0
+        while len(h.immixBlockState) > newHighBlock { let _d1 = pop(mut &h.immixBlockState) }
+        while len(h.immixBlockLiveLines) > newHighBlock { let _d2 = pop(mut &h.immixBlockLiveLines) }
+        h.immixHighBlock = newHighBlock
+        var runEnd = -1
+        var runL = 0
+        var rb = newHighBlock - 1
+        while rb >= 0 {
+            let st = h.immixBlockState[rb]
+            if st == IMMIX_BLK_FREE {
+                if runEnd < 0 { runEnd = rb; runL = 1 } else { runL += 1 }
+                h.immixFreeCount += 1
+            } else {
+                if runEnd >= 0 {
+                    let rStart = runEnd - runL + 1
+                    append(mut &h.immixFreeBlocks, (rStart << 16) | runL)
+                    runEnd = -1; runL = 0
+                }
+                if st == IMMIX_BLK_RECYCLABLE { append(mut &h.immixRecycleBlocks, rb) }
             }
-            if st == IMMIX_BLK_RECYCLABLE {
-                append(mut &h.immixRecycleBlocks, rb)
-            }
+            rb -= 1
         }
-        rb -= 1
-    }
-    if runEnd >= 0 {
-        let rStart = runEnd - runL + 1
-        append(mut &h.immixFreeBlocks, (rStart << 16) | runL)
+        if runEnd >= 0 {
+            let rStart = runEnd - runL + 1
+            append(mut &h.immixFreeBlocks, (rStart << 16) | runL)
+        }
+        h.lastMajorSweptCells += sweptImmixBlocks * 1024
     }
     h.immixPrevMajorLiveBlocks = h.immixLiveBlocks
     h.immixYoungBytes = 0
@@ -8764,20 +8907,23 @@ fn (h: mut &Heap) finishImmixMajorMark(stackBase: ptr, activeRbx: ptr) {
     h.immixNextMarkBytes = 256 * 1024
     h.immixCurBlk = -1
     h.immixCurLineCursor = 0
-    h.lastMajorSweptCells += sweptImmixBlocks * 1024
 
-    // 5. Sweep Old-Gen pages (tiny in Immix mode) and kick off incremental HeapString sweep
+    // 5. Sweep Old-Gen pages (tiny in Immix mode) and kick off concurrent Immix/HeapString sweep
     let nOldPages = len(h.oldPages)
     h.sweepPageCursor = 0
     h.sweepPageLimit = nOldPages
     h.sweepLiveUnits = 0
     if nOldPages > 0 { h.stepMajorSweepCells(1 << 30) }
     if h.oldVarTop > OLD_VAR_BASE { h.sweepOldVarSlab() }
-    h.sweepStrCursor = 0
-    h.sweepStrLimit = len(h.heapStrs)
-    h.gcPhase = GC_SWEEP_STR
     h.gcEpoch = if h.gcEpoch >= i32(2000000000) { i32(1) } else { h.gcEpoch + i32(1) }
-    let _cs = h.launchConcSweepStr()
+    if launchedConcImmix {
+        h.gcPhase = GC_SWEEP_IMMIX
+    } else {
+        h.sweepStrCursor = 0
+        h.sweepStrLimit = len(h.heapStrs)
+        h.gcPhase = GC_SWEEP_STR
+        let _cs = h.launchConcSweepStr()
+    }
     let _ok = h.immixRefillHole(64)
     h.syncCageNurseryToMem()
     let sweepDt = time.monotonicNs() - tSweep0
@@ -8792,6 +8938,66 @@ fn (h: mut &Heap) finishImmixMajorMark(stackBase: ptr, activeRbx: ptr) {
     }
     h.gcTotalNs += remarkCardDt + sweepDt
     if h.gcStatsEnabled { js_xray.recordMajorPause(remarkFullDt + sweepDt) }
+}
+
+fn (h: mut &Heap) applySweepImmixMeta(startBlk: int, endBlk: int) {
+    for blk in startBlk..endBlk {
+        let w = cPeekI32(h.gcStrMarkBuf, blk >> 1)
+        let meta = if (blk & 1) == 0 { w & 0xFFFF } else { (w >> 16) & 0xFFFF }
+        h.immixBlockLiveLines[blk] = byte(meta & 0xFF)
+        h.immixBlockState[blk] = byte((meta >> 8) & 0xFF)
+    }
+}
+
+pub fn (h: mut &Heap) joinConcSweepImmix() {
+    if h.gcPhase != GC_SWEEP_IMMIX { return }
+    let t0 = time.monotonicNs()
+    if h.gcX64.workerActive { let _r = h.gcX64.waitConcMark(false) }
+    let splitBlk = cPeekI32(h.gcScratch, GC_SCRATCH_SWEEP_SPLIT_IDX)
+    let origHiBlk = cPeekI32(h.gcScratch, GC_SCRATCH_SWEEP_ORIG_HI_IDX)
+    let zeroBlks = cPeekI32(h.gcScratch, GC_SCRATCH_SWEEP_ZERO_BLKS_IDX)
+    let tailFreeRuns = h.gcX64.workerImmixFreeRuns(); let tailRecycles = h.gcX64.workerImmixRecycles()
+    let tailFreeBlks = h.gcX64.workerImmixFreeBlks(); let tailLiveBlks = h.gcX64.workerImmixLiveBlks()
+    let tailLiveLines = h.gcX64.workerImmixLiveLines(); let tailNewHi = h.gcX64.workerImmixNewHiBlk()
+    let newHighBlock = if tailNewHi > splitBlk { tailNewHi } else { splitBlk }
+    h.applySweepImmixMeta(splitBlk, newHighBlock)
+    while len(h.immixBlockState) > newHighBlock { let _d1 = pop(mut &h.immixBlockState) }
+    while len(h.immixBlockLiveLines) > newHighBlock { let _d2 = pop(mut &h.immixBlockLiveLines) }
+    h.immixHighBlock = newHighBlock
+    // Splice tail free/recyclable blocks at BOTTOM of LIFO stacks so low [0..splitBlk) blocks stay on top!
+    if tailFreeRuns > 0 {
+        let remF = len(h.immixFreeBlocks)
+        for i in 0..remF { cPokeI32(h.gcStrMarkBuf, 49152 + i, h.immixFreeBlocks[i]) }
+        while len(h.immixFreeBlocks) > 0 { let _df = pop(mut &h.immixFreeBlocks) }
+        for fi in 0..tailFreeRuns { append(mut &h.immixFreeBlocks, cPeekI32(h.gcStrMarkBuf, 16384 + fi)) }
+        for i in 0..remF { append(mut &h.immixFreeBlocks, cPeekI32(h.gcStrMarkBuf, 49152 + i)) }
+    }
+    if tailRecycles > 0 {
+        let remR = len(h.immixRecycleBlocks)
+        for i in 0..remR { cPokeI32(h.gcStrMarkBuf, 49152 + i, h.immixRecycleBlocks[i]) }
+        while len(h.immixRecycleBlocks) > 0 { let _dr = pop(mut &h.immixRecycleBlocks) }
+        for ri in 0..tailRecycles { append(mut &h.immixRecycleBlocks, cPeekI32(h.gcStrMarkBuf, 32768 + ri)) }
+        for i in 0..remR { append(mut &h.immixRecycleBlocks, cPeekI32(h.gcStrMarkBuf, 49152 + i)) }
+    }
+    h.immixFreeCount += tailFreeBlks
+    h.immixLiveBlocks += tailLiveBlks
+    h.immixLiveLinesTotal += tailLiveLines
+    h.immixPrevMajorLiveBlocks = h.immixLiveBlocks
+    h.lastMajorSweptCells += (origHiBlk - splitBlk - tailLiveBlks) * 1024
+    cPokeI32(h.gcScratch, GC_SCRATCH_MAJ_BM_CLEAN_IDX, zeroBlks)
+    h.sweepStrCursor = 0
+    h.sweepStrLimit = len(h.heapStrs)
+    h.gcPhase = GC_SWEEP_STR
+    let _cs = h.launchConcSweepStr()
+    let dt = time.monotonicNs() - t0
+    if len(h.immixProf) >= 8 { h.immixProf[4] += dt }
+    h.gcTotalNs += dt
+}
+
+fn (h: mut &Heap) pollConcSweepImmixDone() {
+    if h.gcPhase == GC_SWEEP_IMMIX && (!h.gcX64.workerActive || h.gcX64.pollConcMarkDone()) {
+        h.joinConcSweepImmix()
+    }
 }
 
 fn (h: &Heap) majorMarkTripStep(): int {
@@ -8981,6 +9187,10 @@ fn (h: mut &Heap) incrementalImmixMajorStep(stackBase: ptr, activeRbx: ptr) {
         h.advanceImmixMajorMark(24576, stackBase, activeRbx)
         return
     }
+    if h.gcPhase == GC_SWEEP_IMMIX {
+        h.pollConcSweepImmixDone()
+        return
+    }
     if h.gcPhase == GC_SWEEP_STR {
         let tS = time.monotonicNs()
         h.advanceMajorSweepStr(131072)
@@ -8995,6 +9205,7 @@ pub fn (h: mut &Heap) collectImmixMajor(stackBase: ptr, activeRbx: ptr): GcStats
     let t0 = time.monotonicNs()
     h.needMajorGc = false
     h.needMinorGc = false
+    if h.gcPhase == GC_SWEEP_IMMIX { h.joinConcSweepImmix() }
     if h.gcX64.workerActive {
         if h.gcPhase == GC_SWEEP_STR { h.harvestConcSweepStr(false) }
         else { let _r = h.harvestConcMajorMark(false) }
@@ -9006,6 +9217,7 @@ pub fn (h: mut &Heap) collectImmixMajor(stackBase: ptr, activeRbx: ptr): GcStats
         h.stepImmixMajorMark(0)
         h.finishImmixMajorMark(stackBase, activeRbx)
     }
+    if h.gcPhase == GC_SWEEP_IMMIX { h.joinConcSweepImmix() }
     var reclaimedVar = 0
     if h.gcPhase == GC_SWEEP_STR {
         let tS = time.monotonicNs()

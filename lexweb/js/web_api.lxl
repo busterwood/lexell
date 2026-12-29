@@ -610,6 +610,7 @@ type WebEnv = record {
     lastDomReclaimGcEpoch: i32
     lastDomReclaimMajorGc: int
     domReclaimNextEst: int
+    rawHtmlScratch: []byte
     cachedLocUrl: str
     cachedLocParts: []UrlState
     styleSheets: FastMap[u32, u32]
@@ -948,7 +949,9 @@ fn markJsValDomBitEnv(bits: mut &[]byte, maxNid: u32, v: js_bridge.JsVal) {
 
 fn maybeReclaimDeadDomNodes(vm: &js_bridge.Vm, env: mut &WebEnv) {
     let curEst = env.arena.detachedExposedEst
-    if curEst < 4096 { return }
+    let largeDom = len(env.arena.nodes) >= 16384
+    let minEst = if largeDom { 16384 } else { 4096 }
+    if curEst < minEst { return }
     let majorChanged = vm.h.majorGcRuns != env.lastDomReclaimMajorGc
     if !majorChanged && curEst < env.domReclaimNextEst { return }
     let maxNid = u32(len(env.arena.nodes))
@@ -1055,9 +1058,17 @@ fn maybeReclaimDeadDomNodes(vm: &js_bridge.Vm, env: mut &WebEnv) {
     }
     env.lastDomReclaimGcEpoch = vm.h.gcEpoch
     env.lastDomReclaimMajorGc = vm.h.majorGcRuns
-    var step = vm.h.immixHighBlock * 32
-    if step < 8192 { step = 8192 } else if step > 32768 { step = 32768 }
-    if rec * 4 < curEst { step = min(32768, step * 2) }
+    var step = 0
+    if len(env.arena.nodes) >= 16384 {
+        step = vm.h.immixHighBlock * 64
+        let domHalf = len(env.arena.nodes) >> 1
+        if domHalf > step { step = domHalf }
+        if step < 24576 { step = 24576 } else if step > 65536 { step = 65536 }
+        if rec * 4 < curEst { step = min(65536, step * 2) }
+    } else {
+        step = vm.h.immixHighBlock * 32
+        if step < 6144 { step = 6144 } else if step > 8192 { step = 8192 }
+    }
     env.domReclaimNextEst = env.arena.detachedExposedEst + step
     if len(env.events.mutObservers) == 0 {
         env.arena.compactMutPoolIfLarge()
@@ -3860,7 +3871,7 @@ fn domNodePropSetInner(vm: mut &js_bridge.Vm, env: mut &WebEnv, nodeId: u32, pro
                 return Ok(true)
             }
             env.arena.setTextContent(nodeId, &s)
-            if env.arena.detachedExposedEst >= 4096 { maybeReclaimDeadDomNodes(vm, env) }
+            if env.arena.detachedExposedEst >= env.domReclaimNextEst { maybeReclaimDeadDomNodes(vm, env) }
             if kind == dom.TAG_STYLE {
                 syncStyleSheetRules(vm, env, nodeId)
                 env.stylesDirty = true
@@ -3883,7 +3894,6 @@ fn domNodePropSetInner(vm: mut &js_bridge.Vm, env: mut &WebEnv, nodeId: u32, pro
             return Ok(true)
         }
         if dp == DP_INNER_HTML {
-            let htmlStr = js_bridge.valToStr(vm, val)
             let targetId = if kind == dom.TAG_TEMPLATE { ensureTemplateContent(mut &env.arena, nodeId) } else { nodeId }
             let needCe = len(env.ce) > 0 && targetId == nodeId && isNodeConnected(&env.arena, env.docId, nodeId)
             let needRmHook = env.traversalInstalled
@@ -3891,7 +3901,7 @@ fn domNodePropSetInner(vm: mut &js_bridge.Vm, env: mut &WebEnv, nodeId: u32, pro
             if !needCe && !needRmHook && !needMutRec {
                 if env.arena.clearChildrenRecycle(targetId, false) {
                     env.stylesDirty = true
-                    if env.arena.detachedExposedEst >= 4096 { maybeReclaimDeadDomNodes(vm, env) }
+                    if env.arena.detachedExposedEst >= env.domReclaimNextEst { maybeReclaimDeadDomNodes(vm, env) }
                 }
             } else {
                 var ch = env.arena.nodes[int(targetId)].firstChild
@@ -3905,6 +3915,29 @@ fn domNodePropSetInner(vm: mut &js_bridge.Vm, env: mut &WebEnv, nodeId: u32, pro
                     ch = nxt
                 }
             }
+            if js_bridge.isStr(val) {
+                if vm.h.strByteLen(val) == 0 { return Ok(true) }
+                // Zero-hydration flat ASCII fast path: skips HeapString.text allocation & str clone!
+                let rawLen = vm.h.copyFlatAsciiInto(val, mut &env.rawHtmlScratch, 262144)
+                if rawLen > 0 {
+                    let trackCe = len(env.ce) > 0
+                    let needTop = len(env.events.mutObservers) > 0 || env.arena.shadowRootCount() > 0
+                    match html5.parseHtmlFragmentIntoFastBytes(mut &env.arena, targetId, &env.rawHtmlScratch[0..rawLen], trackCe, needTop) {
+                        Some(res) {
+                            if needTop {
+                                for i in 0..len(res.insertedTop) {
+                                    recordChildListMut(env, targetId, res.insertedTop[i], dom.NONE_NODE)
+                                }
+                            }
+                            if trackCe { collectUpgradesFromList(env, &res.createdElements, pendingUpgrades) }
+                            env.stylesDirty = true
+                            return Ok(true)
+                        }
+                        None {}
+                    }
+                }
+            }
+            let htmlStr = js_bridge.valToStr(vm, val)
             if len(&htmlStr) > 0 {
                 parseHtmlFragmentInto(env, targetId, dom.NONE_NODE, &htmlStr, false, pendingUpgrades, false)
             }
@@ -5255,7 +5288,7 @@ fn domNodeMethodCallInner(vm: mut &js_bridge.Vm, env: mut &WebEnv, nodeId: u32, 
                 let _rmOk = env.arena.removeChild(nodeId, cid)
                 if wasConn { enqueueSubtreeCe(env, cid, byte(2), pendingUpgrades) }
                 recordChildListMut(env, nodeId, dom.NONE_NODE, cid)
-                if env.arena.detachedExposedEst >= 4096 { maybeReclaimDeadDomNodes(vm, env) }
+                if env.arena.detachedExposedEst >= env.domReclaimNextEst { maybeReclaimDeadDomNodes(vm, env) }
                 return Ok(args[0])
             }
             if !handled && dp == DP_M_REPLACE_CHILD {
@@ -5274,7 +5307,7 @@ fn domNodeMethodCallInner(vm: mut &js_bridge.Vm, env: mut &WebEnv, nodeId: u32, 
                     let _rm = env.arena.removeChild(nodeId, oldId)
                     if oldWasConn { enqueueSubtreeCe(env, oldId, byte(2), pendingUpgrades) }
                     recordChildListMut(env, nodeId, newId, oldId)
-                    if env.arena.detachedExposedEst >= 4096 { maybeReclaimDeadDomNodes(vm, env) }
+                    if env.arena.detachedExposedEst >= env.domReclaimNextEst { maybeReclaimDeadDomNodes(vm, env) }
                 }
                 retVal = args[1]; handled = true
             }
@@ -5331,7 +5364,7 @@ fn domNodeMethodCallInner(vm: mut &js_bridge.Vm, env: mut &WebEnv, nodeId: u32, 
                     let needMutRec = len(env.events.mutObservers) > 0 || env.arena.shadowRootCount() > 0
                     if !needCe && !needRmHook && !needMutRec {
                         if env.arena.clearChildrenRecycle(nodeId, true) {
-                            if env.arena.detachedExposedEst >= 4096 { maybeReclaimDeadDomNodes(vm, env) }
+                            if env.arena.detachedExposedEst >= env.domReclaimNextEst { maybeReclaimDeadDomNodes(vm, env) }
                         }
                     } else {
                         var ch = env.arena.nodes[int(nodeId)].firstChild
@@ -5367,7 +5400,7 @@ fn domNodeMethodCallInner(vm: mut &js_bridge.Vm, env: mut &WebEnv, nodeId: u32, 
                     let _rm = env.arena.removeChild(p, nodeId)
                     if wasConn { enqueueSubtreeCe(env, nodeId, byte(2), pendingUpgrades) }
                     recordChildListMut(env, p, dom.NONE_NODE, nodeId)
-                    if env.arena.detachedExposedEst >= 4096 { maybeReclaimDeadDomNodes(vm, env) }
+                    if env.arena.detachedExposedEst >= env.domReclaimNextEst { maybeReclaimDeadDomNodes(vm, env) }
                 }
                 return Ok(js_bridge.JS_UNDEF)
             }
@@ -9648,7 +9681,7 @@ fn hostNativeDispatchExtra(vm: mut &js_bridge.Vm, env: mut &WebEnv, hostId: int,
                 return Ok(js_bridge.valObj(obj))
             }
             if hostId == HF_DOM_PARSER_PARSE {
-                if env.arena.detachedExposedEst >= 4096 { maybeReclaimDeadDomNodes(vm, env) }
+                if env.arena.detachedExposedEst >= env.domReclaimNextEst { maybeReclaimDeadDomNodes(vm, env) }
                 let srcStr = js_bridge.valToStr(vm, argAt(args, 0))
                 let mimeStr = strings.toLowerAscii(&strings.trim(&js_bridge.valToStr(vm, argAt(args, 1))))
                 let d = env.arena.allocInertDocument()
@@ -11214,7 +11247,8 @@ fn newWebRuntimeCore(net: net_client.NetClient, pageUrl: &str): WebRuntime {
         domReclaimBits: [],
         lastDomReclaimGcEpoch: i32(-1),
         lastDomReclaimMajorGc: -1,
-        domReclaimNextEst: 4096,
+        domReclaimNextEst: 6144,
+        rawHtmlScratch: [],
         cachedLocUrl: "",
         cachedLocParts: [],
         styleSheets: newFastMap[u32, u32](),
