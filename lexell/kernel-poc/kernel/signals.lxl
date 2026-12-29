@@ -7,6 +7,249 @@ import "./ring"
 import "./pipe"
 import "./lexfs"
 import "./uaccess"
+import "./cold"
+
+pub const MAX_PENDING_SIGINFO: int = 28
+
+pub type PendingSigInfo = value record {
+    pub used: byte
+    pub sig: byte
+    pub isTimer: byte
+    pub pad0: byte
+    pub targetSlot: u16
+    pub targetGen: u16
+    pub timerIdx: u16
+    pub pad1: u16
+    pub overrun: i32
+    pub rawInfo: [128]byte
+}
+
+fn ensureSigInfoPhys(core: mut &tcb.CoreLocal, pm: arch.PhysMapper): u64 {
+    if core.coldVa == 0 { return 0 }
+    let cur = cold.ofRo(core)[0].sigInfoPhys
+    if cur != 0 { return cur }
+    match core.pool.allocZeroed(pm) {
+        Some(p) {
+            cold.of(core)[0].sigInfoPhys = p
+            return p
+        }
+        None { return 0 }
+    }
+}
+
+fn maybeFreeSigInfoPhys(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
+    if core.coldVa == 0 { return }
+    let siPhys = cold.ofRo(core)[0].sigInfoPhys
+    if siPhys == 0 { return }
+    let slots = pm.sliceMut[PendingSigInfo](siPhys, MAX_PENDING_SIGINFO)
+    for i in 0..MAX_PENDING_SIGINFO {
+        if slots[i].used != 0 { return }
+    }
+    core.pool.freeFrame(pm, siPhys)
+    cold.of(core)[0].sigInfoPhys = u64(0)
+}
+
+pub fn cleanupSigInfoAll(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
+    if core.coldVa == 0 { return }
+    let siPhys = cold.ofRo(core)[0].sigInfoPhys
+    if siPhys != 0 {
+        core.pool.freeFrame(pm, siPhys)
+        cold.of(core)[0].sigInfoPhys = u64(0)
+    }
+}
+
+fn clearPendingSigInfoForTask(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int) {
+    if core.coldVa == 0 { return }
+    let siPhys = cold.ofRo(core)[0].sigInfoPhys
+    if siPhys == 0 { return }
+    let slots = pm.sliceMut[PendingSigInfo](siPhys, MAX_PENDING_SIGINFO)
+    for i in 0..MAX_PENDING_SIGINFO {
+        if slots[i].used != 0 && slots[i].targetSlot == u16(idx) {
+            slots[i].used = byte(0)
+        }
+    }
+    maybeFreeSigInfoPhys(core, pm)
+}
+
+fn popPendingSigInfo(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, sig: int, outBuf: mut &[byte]): bool {
+    if core.coldVa == 0 { return false }
+    let siPhys = cold.ofRo(core)[0].sigInfoPhys
+    if siPhys == 0 { return false }
+    let tGen = core.tcbPtrRo(idx)[0].generation
+    let slots = pm.sliceMut[PendingSigInfo](siPhys, MAX_PENDING_SIGINFO)
+    for i in 0..MAX_PENDING_SIGINFO {
+        if slots[i].used != 0 && slots[i].sig == byte(sig) &&
+           slots[i].targetSlot == u16(idx) && slots[i].targetGen == tGen {
+            for k in 0..128 { outBuf[k] = slots[i].rawInfo[k] }
+            if slots[i].isTimer != 0 {
+                var ov = slots[i].overrun
+                let ptPhys = cold.ofRo(core)[0].posixTimersPhys
+                if ptPhys != 0 && int(slots[i].timerIdx) < tcb.MAX_POSIX_TIMERS {
+                    let ptSlots = pm.sliceMut[cold.PosixTimerSlot](ptPhys, tcb.MAX_POSIX_TIMERS)
+                    let ti = int(slots[i].timerIdx)
+                    if ptSlots[ti].used && ptSlots[ti].sigQueued != 0 {
+                        ov = ptSlots[ti].overrunCur
+                        ptSlots[ti].overrunLast = ov
+                        ptSlots[ti].overrunCur = i32(0)
+                        ptSlots[ti].sigQueued = byte(0)
+                    }
+                }
+                ring.putI32LE(outBuf, 20, ov)
+            }
+            slots[i].used = byte(0)
+            maybeFreeSigInfoPhys(core, pm)
+            return true
+        }
+    }
+    return false
+}
+
+fn discardPendingSigInfo(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, sig: int) {
+    var dummy: [128]byte = [0; 128]
+    let _ = popPendingSigInfo(core, pm, idx, sig, mut &dummy)
+}
+
+pub fn wouldIgnoreSignalNow(core: &tcb.CoreLocal, targetIdx: int, sig: int): bool {
+    if sig < 1 || sig > 64 { return true }
+    match core.tcbPtrRo(targetIdx)[0].state {
+        tcb.TaskState.Free, tcb.TaskState.Zombie { return true }
+        else {}
+    }
+    if sig == 9 { return false }
+    let sigSlot = sig - 1
+    let h = core.tcbPtrRo(targetIdx)[0].sigHandlers[sigSlot]
+    let bit = u64(1) << sigSlot
+    let isBlocked = (core.tcbPtrRo(targetIdx)[0].sigMask & bit) != 0
+    let defIgn = (h == 0 && (sig == 17 || sig == 23 || sig == 28))
+    return (h == 1 && !isBlocked) || (defIgn && !isBlocked)
+}
+
+pub fn queueSignalWithInfo(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper, targetIdx: int, sig: int, siBuf: &[byte]
+): bool {
+    if wouldIgnoreSignalNow(core, targetIdx, sig) { return false }
+    let siPhys = ensureSigInfoPhys(core, pm)
+    if siPhys != 0 {
+        let tGen = core.tcbPtrRo(targetIdx)[0].generation
+        let slots = pm.sliceMut[PendingSigInfo](siPhys, MAX_PENDING_SIGINFO)
+        var slot = -1
+        for i in 0..MAX_PENDING_SIGINFO {
+            if slots[i].used != 0 && slots[i].sig == byte(sig) &&
+               slots[i].targetSlot == u16(targetIdx) && slots[i].targetGen == tGen {
+                slot = i; break
+            }
+            if slot < 0 && slots[i].used == 0 { slot = i }
+        }
+        if slot >= 0 {
+            slots[slot].used = byte(1)
+            slots[slot].sig = byte(sig)
+            slots[slot].isTimer = byte(0)
+            slots[slot].targetSlot = u16(targetIdx)
+            slots[slot].targetGen = tGen
+            slots[slot].timerIdx = u16(0)
+            slots[slot].overrun = i32(0)
+            let copyN = if len(siBuf) < 128 { len(siBuf) } else { 128 }
+            for k in 0..128 { slots[slot].rawInfo[k] = if k < copyN { siBuf[k] } else { byte(0) } }
+            ring.putI32LE(mut &slots[slot].rawInfo, 0, i32(sig))
+        }
+    }
+    queueSignal(core, targetIdx, sig)
+    return true
+}
+
+pub fn queueTimerSignal(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper, targetIdx: int, sig: int,
+    timerIdx: u16, sigevVal: u64, firedCount: u64, outAlreadyPending: mut &bool
+): bool {
+    outAlreadyPending = false
+    if sig < 1 || sig > 64 { return false }
+    match core.tcbPtrRo(targetIdx)[0].state {
+        tcb.TaskState.Free, tcb.TaskState.Zombie { return false }
+        else {}
+    }
+    let bit = u64(1) << (sig - 1)
+    let tGen = core.tcbPtrRo(targetIdx)[0].generation
+    if core.coldVa != 0 {
+        let siPhys = cold.ofRo(core)[0].sigInfoPhys
+        if siPhys != 0 && (core.tcbPtrRo(targetIdx)[0].sigPending & bit) != 0 {
+            let slots = pm.sliceMut[PendingSigInfo](siPhys, MAX_PENDING_SIGINFO)
+            for i in 0..MAX_PENDING_SIGINFO {
+                if slots[i].used != 0 && slots[i].isTimer != 0 && slots[i].timerIdx == timerIdx &&
+                   slots[i].sig == byte(sig) && slots[i].targetSlot == u16(targetIdx) && slots[i].targetGen == tGen {
+                    let cur = u64(if slots[i].overrun > 0 { slots[i].overrun } else { 0 })
+                    let nxt = cur + firedCount
+                    slots[i].overrun = if nxt > u64(0x7fff_ffff) { i32(0x7fff_ffff) } else { i32(nxt) }
+                    outAlreadyPending = true
+                    return true
+                }
+            }
+        }
+    }
+    if wouldIgnoreSignalNow(core, targetIdx, sig) { return false }
+    let siPhys = ensureSigInfoPhys(core, pm)
+    let addOv = if firedCount > 1 { firedCount - 1 } else { u64(0) }
+    let ovI32 = if addOv > u64(0x7fff_ffff) { i32(0x7fff_ffff) } else { i32(addOv) }
+    if siPhys != 0 {
+        let slots = pm.sliceMut[PendingSigInfo](siPhys, MAX_PENDING_SIGINFO)
+        var slot = -1
+        for i in 0..MAX_PENDING_SIGINFO {
+            if slots[i].used == 0 { slot = i; break }
+        }
+        if slot >= 0 {
+            slots[slot].used = byte(1)
+            slots[slot].sig = byte(sig)
+            slots[slot].isTimer = byte(1)
+            slots[slot].targetSlot = u16(targetIdx)
+            slots[slot].targetGen = tGen
+            slots[slot].timerIdx = timerIdx
+            slots[slot].overrun = ovI32
+            for k in 0..128 { slots[slot].rawInfo[k] = byte(0) }
+            ring.putI32LE(mut &slots[slot].rawInfo, 0, i32(sig))
+            ring.putI32LE(mut &slots[slot].rawInfo, 4, i32(0))
+            ring.putI32LE(mut &slots[slot].rawInfo, 8, i32(-2)) // SI_TIMER
+            ring.putI32LE(mut &slots[slot].rawInfo, 16, i32(timerIdx))
+            ring.putI32LE(mut &slots[slot].rawInfo, 20, ovI32)
+            ring.putU64LE(mut &slots[slot].rawInfo, 24, sigevVal)
+        }
+    }
+    queueSignal(core, targetIdx, sig)
+    return true
+}
+
+pub fn cancelTimerSignal(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, timerIdx: u16) {
+    if core.coldVa == 0 { return }
+    let siPhys = cold.ofRo(core)[0].sigInfoPhys
+    if siPhys == 0 { return }
+    let slots = pm.sliceMut[PendingSigInfo](siPhys, MAX_PENDING_SIGINFO)
+    var foundSlot = -1
+    var tgtIdx: int = -1
+    var tgtGen: u16 = 0
+    var sig: int = 0
+    for i in 0..MAX_PENDING_SIGINFO {
+        if slots[i].used != 0 && slots[i].isTimer != 0 && slots[i].timerIdx == timerIdx {
+            foundSlot = i
+            tgtIdx = int(slots[i].targetSlot)
+            tgtGen = slots[i].targetGen
+            sig = int(slots[i].sig)
+            slots[i].used = byte(0)
+            break
+        }
+    }
+    if foundSlot < 0 { return }
+    var otherPending = false
+    for i in 0..MAX_PENDING_SIGINFO {
+        if slots[i].used != 0 && slots[i].sig == byte(sig) &&
+           slots[i].targetSlot == u16(tgtIdx) && slots[i].targetGen == tgtGen {
+            otherPending = true
+            break
+        }
+    }
+    if !otherPending && tgtIdx >= 0 && tgtIdx < int(core.tcbCap) &&
+       core.tcbPtrRo(tgtIdx)[0].generation == tgtGen && sig >= 1 && sig <= 64 {
+        core.tcbPtr(tgtIdx)[0].sigPending &= ~(u64(1) << (sig - 1))
+    }
+    maybeFreeSigInfoPhys(core, pm)
+}
 
 const SIG_BLOCK: u64           = 0
 const SIG_UNBLOCK: u64         = 1
@@ -27,6 +270,7 @@ pub fn resetTcbSignals(core: mut &tcb.CoreLocal, idx: int, keepMask: bool, keepI
         core.tcbPtr(idx)[0].sigMask = u64(0)
     }
     core.tcbPtr(idx)[0].sigPending         = u64(0)
+    clearPendingSigInfoForTask(core, arch.PhysMapper.newWithInvpcid(core.hhdmBase, core.hasInvpcid != 0), idx)
     core.tcbPtr(idx)[0].alarmTick          = u64(0)
     core.tcbPtr(idx)[0].alarmIntervalTicks = u64(0)
     core.tcbPtr(idx)[0].sigAltSp           = u64(0)
@@ -325,7 +569,7 @@ fn writeSigUcontext(
 
 fn writeSigFpAndInfo(
     core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, cr3: u64,
-    sig: int, siCode: i32, siAddr: u64,
+    sig: int, siCode: i32, siAddr: u64, hasCustomSi: bool, customSi: &[byte],
     fpregsVa: u64, infoVa: u64, sigFpuQueued: mut &bool
 ): bool {
     let selfTcbPtr = arch.addrOf[tcb.Tcb](&core.tcbPtrRo(idx)[0])
@@ -375,10 +619,14 @@ fn writeSigFpAndInfo(
         if core.lastFpuTcbPtr == selfTcbPtr { core.lastFpuTcbPtr = 0 }
     }
     var siBuf: [128]byte = [0; 128]
-    ring.putI32LE(mut &siBuf, 0, i32(sig))
-    ring.putI32LE(mut &siBuf, 4, 0)
-    ring.putI32LE(mut &siBuf, 8, siCode)
-    ring.putU64LE(mut &siBuf, 16, siAddr)
+    if hasCustomSi {
+        for k in 0..128 { siBuf[k] = customSi[k] }
+    } else {
+        ring.putI32LE(mut &siBuf, 0, i32(sig))
+        ring.putI32LE(mut &siBuf, 4, 0)
+        ring.putI32LE(mut &siBuf, 8, siCode)
+        ring.putU64LE(mut &siBuf, 16, siAddr)
+    }
     return uaccess.copyToUser(mut &core.pool, pm, cr3, infoVa, &siBuf)
 }
 
@@ -420,6 +668,8 @@ pub fn deliverPendingSignals(core: mut &tcb.CoreLocal, idx: int): u64 {
         var regErr: u64 = 0
         var regTrapNo: u64 = 0
         var regCr2: u64 = 0
+        var hasCustomSi = false
+        var customSi: [128]byte = [0; 128]
         if isFaultSig {
             siCode    = core.tcbPtrRo(idx)[0].faultCode
             siAddr    = core.tcbPtrRo(idx)[0].faultAddr
@@ -431,6 +681,8 @@ pub fn deliverPendingSignals(core: mut &tcb.CoreLocal, idx: int): u64 {
             core.tcbPtr(idx)[0].faultTrapNo = u32(0)
             core.tcbPtr(idx)[0].faultErr    = u64(0)
             core.tcbPtr(idx)[0].faultAddr   = u64(0)
+        } else {
+            hasCustomSi = popPendingSigInfo(core, pm, idx, sig, mut &customSi)
         }
 
         if sig == 9 {
@@ -488,7 +740,7 @@ pub fn deliverPendingSignals(core: mut &tcb.CoreLocal, idx: int): u64 {
         if !writeSigUcontext(core, pm, cr3, &r, sigMask, altSp, altSz, ssFlags, frameBase, fpregsVa, regErr, regTrapNo, regCr2) {
             return 11
         }
-        if !writeSigFpAndInfo(core, pm, idx, cr3, sig, siCode, siAddr, fpregsVa, infoVa, mut &sigFpuQueued) {
+        if !writeSigFpAndInfo(core, pm, idx, cr3, sig, siCode, siAddr, hasCustomSi, &customSi, fpregsVa, infoVa, mut &sigFpuQueued) {
             return 11
         }
         if hasSaved {
@@ -1098,6 +1350,7 @@ pub fn hasActionablePendingSignal(core: mut &tcb.CoreLocal, idx: int): bool {
             let h = core.tcbPtrRo(idx)[0].sigHandlers[s - 1]
             if h == 1 || (h == 0 && (s == 17 || s == 23 || s == 28)) {
                 core.tcbPtr(idx)[0].sigPending &= ~bit
+                discardPendingSigInfo(core, arch.PhysMapper.newWithInvpcid(core.hhdmBase, core.hasInvpcid != 0), idx, s)
             } else {
                 foundActionable = true
                 break
@@ -1182,6 +1435,8 @@ pub fn rtSigtimedwaitOption(
             core.tcbPtr(idx)[0].sigPending &= ~bit
             var siCode: i32 = 0
             var siAddr: u64 = 0
+            var hasCustomSi = false
+            var siBuf: [128]byte = [0; 128]
             if int(core.tcbPtrRo(idx)[0].faultSig) == sig {
                 siCode = core.tcbPtrRo(idx)[0].faultCode
                 siAddr = core.tcbPtrRo(idx)[0].faultAddr
@@ -1190,13 +1445,16 @@ pub fn rtSigtimedwaitOption(
                 core.tcbPtr(idx)[0].faultTrapNo = u32(0)
                 core.tcbPtr(idx)[0].faultErr    = u64(0)
                 core.tcbPtr(idx)[0].faultAddr   = u64(0)
+            } else {
+                hasCustomSi = popPendingSigInfo(core, pm, idx, sig, mut &siBuf)
             }
             if uinfoVa != 0 {
-                var siBuf: [128]byte = [0; 128]
-                ring.putI32LE(mut &siBuf, 0, i32(sig))
-                ring.putI32LE(mut &siBuf, 4, 0)
-                ring.putI32LE(mut &siBuf, 8, siCode)
-                ring.putU64LE(mut &siBuf, 16, siAddr)
+                if !hasCustomSi {
+                    ring.putI32LE(mut &siBuf, 0, i32(sig))
+                    ring.putI32LE(mut &siBuf, 4, 0)
+                    ring.putI32LE(mut &siBuf, 8, siCode)
+                    ring.putU64LE(mut &siBuf, 16, siAddr)
+                }
                 if !uaccess.copyToUserAsync(mut &core.pool, pm, cr3, uinfoVa, &siBuf, mut &cowOut) {
                     return Some(~u64(13)) // -EFAULT
                 }

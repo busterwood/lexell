@@ -8,8 +8,8 @@
 ## Summary
 
 - **Linux x86-64 ABI calls in table:** `386` (syscall numbers `0–472`; snapshot of Linux `asm/unistd_64.h`).
-- **Supported:** `226` (58.5%) — a matching dispatch arm exists in `kernel/syscall.lxl`.
-- **Not supported:** `160` (41.5%) — no Linux ABI handler.
+- **Supported:** `234` (60.6%) — a matching dispatch arm exists in `kernel/syscall.lxl`.
+- **Not supported:** `152` (39.4%) — no Linux ABI handler.
 - **Lexell-native syscalls:** `28` (listed [below](#lexell-native-syscalls-not-linux-abi); these are not Linux ABI calls).
 - **Linux numbers shadowed by Lexell-native syscalls:** `0`.
 
@@ -21,7 +21,7 @@
 - **Number collisions:** None. Lexell-native syscalls occupy numbers `1450–1485`, completely disjoint from the Linux x86-64 ABI (`0–472`). All unsupported Linux numbers return `-ENOSYS`.
 - Linux 32-bit `ia32` emulation is not implemented; this map covers the x86-64 ABI (`asm/unistd_64.h`) only. There is no Linux `ebpf`/netlink/netfilter stack; `setsockopt` implements only the socket options used by supported network software.
 
-## Supported Linux ABI calls (226)
+## Supported Linux ABI calls (234)
 
 The dispatched Linux syscalls in number order. The full table below maps every Linux x86-64 ABI number, including unsupported calls and their behavior.
 
@@ -42,15 +42,16 @@ sched_get_priority_min, mlock, munlock, mlockall, munlockall, prctl, arch_prctl,
 sync, reboot, sethostname, gettid, setxattr, lsetxattr, fsetxattr, getxattr, lgetxattr, fgetxattr,
 listxattr, llistxattr, flistxattr, removexattr, lremovexattr, fremovexattr, tkill, time, futex,
 sched_setaffinity, sched_getaffinity, epoll_create, getdents64, set_tid_address, fadvise64,
-clock_settime, clock_gettime, clock_getres, clock_nanosleep, exit_group, epoll_wait, epoll_ctl,
-tgkill, utimes, waitid, ioprio_set, ioprio_get, inotify_init, inotify_add_watch, inotify_rm_watch,
-openat, mkdirat, fchownat, futimesat, newfstatat, unlinkat, renameat, linkat, symlinkat, readlinkat,
-fchmodat, faccessat, pselect6, ppoll, set_robust_list, get_robust_list, sync_file_range, utimensat,
+timer_create, timer_settime, timer_gettime, timer_getoverrun, timer_delete, clock_settime,
+clock_gettime, clock_getres, clock_nanosleep, exit_group, epoll_wait, epoll_ctl, tgkill, utimes,
+waitid, ioprio_set, ioprio_get, inotify_init, inotify_add_watch, inotify_rm_watch, openat, mkdirat,
+fchownat, futimesat, newfstatat, unlinkat, renameat, linkat, symlinkat, readlinkat, fchmodat,
+faccessat, pselect6, ppoll, set_robust_list, get_robust_list, sync_file_range, utimensat,
 epoll_pwait, signalfd, timerfd_create, eventfd, fallocate, timerfd_settime, timerfd_gettime,
 accept4, signalfd4, eventfd2, epoll_create1, dup3, pipe2, inotify_init1, preadv, pwritev, recvmmsg,
 prlimit64, syncfs, sendmmsg, getcpu, renameat2, seccomp, getrandom, memfd_create, execveat,
-membarrier, copy_file_range, preadv2, pwritev2, statx, rseq, clone3, close_range, faccessat2,
-epoll_pwait2, fchmodat2
+membarrier, copy_file_range, preadv2, pwritev2, statx, rseq, pidfd_send_signal, pidfd_open, clone3,
+close_range, pidfd_getfd, faccessat2, epoll_pwait2, fchmodat2
 ```
 
 ## Full Linux x86-64 syscall table
@@ -265,7 +266,7 @@ epoll_pwait2, fchmodat2
 | 198 | `lremovexattr` | Supported | Handled by the Linux ABI dispatcher. |
 | 199 | `fremovexattr` | Supported | Handled by the Linux ABI dispatcher. |
 
-### Syscalls 200–299 (59/100 supported)
+### Syscalls 200–299 (64/100 supported)
 
 | # | Linux syscall | LexKernel status | If called / LexKernel alternative |
 |---:|---|---|---|
@@ -291,11 +292,11 @@ epoll_pwait2, fchmodat2
 | 219 | `restart_syscall` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=219`. |
 | 220 | `semtimedop` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=220`. |
 | 221 | `fadvise64` | Supported | Handled by the Linux ABI dispatcher. |
-| 222 | `timer_create` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=222`. |
-| 223 | `timer_settime` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=223`. |
-| 224 | `timer_gettime` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=224`. |
-| 225 | `timer_getoverrun` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=225`. |
-| 226 | `timer_delete` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=226`. |
+| 222 | `timer_create` | Supported | Handled by the Linux ABI dispatcher. |
+| 223 | `timer_settime` | Supported | Handled by the Linux ABI dispatcher. |
+| 224 | `timer_gettime` | Supported | Handled by the Linux ABI dispatcher. |
+| 225 | `timer_getoverrun` | Supported | Handled by the Linux ABI dispatcher. |
+| 226 | `timer_delete` | Supported | Handled by the Linux ABI dispatcher. |
 | 227 | `clock_settime` | Supported | Handled by the Linux ABI dispatcher. |
 | 228 | `clock_gettime` | Supported | Handled by the Linux ABI dispatcher. |
 | 229 | `clock_getres` | Supported | Handled by the Linux ABI dispatcher. |
@@ -412,11 +413,11 @@ epoll_pwait2, fchmodat2
 | 335 | `uretprobe` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=335`. |
 | 336 | `uprobe` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=336`. |
 
-### Syscalls 400–472 (5/49 supported)
+### Syscalls 400–472 (8/49 supported)
 
 | # | Linux syscall | LexKernel status | If called / LexKernel alternative |
 |---:|---|---|---|
-| 424 | `pidfd_send_signal` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=424`. No pidfd ABI; use PIDs with `kill`/`tgkill` (62/234) and `wait4` (61). |
+| 424 | `pidfd_send_signal` | Supported | Handled by the Linux ABI dispatcher. |
 | 425 | `io_uring_setup` | Not supported | `-ENOSYS` (`-38`); serial log suppressed (quiet probe). Use zero-syscall `LexRing` instead (`SYS_LEXELL_SETUP_RINGS` 1450, `SYS_LEXELL_PARK` 1451, `SYS_LEXELL_KICK` 1457). |
 | 426 | `io_uring_enter` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=426`. Use zero-syscall `LexRing` instead (`SYS_LEXELL_SETUP_RINGS` 1450, `SYS_LEXELL_PARK` 1451, `SYS_LEXELL_KICK` 1457). |
 | 427 | `io_uring_register` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=427`. Use zero-syscall `LexRing` instead (`SYS_LEXELL_SETUP_RINGS` 1450, `SYS_LEXELL_PARK` 1451, `SYS_LEXELL_KICK` 1457). |
@@ -426,11 +427,11 @@ epoll_pwait2, fchmodat2
 | 431 | `fsconfig` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=431`. No new mount API; mount storage through Ring-3 `lexfsd` (`SYS_LEXELL_FS_MOUNT` 1465). |
 | 432 | `fsmount` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=432`. No new mount API; mount storage through Ring-3 `lexfsd` (`SYS_LEXELL_FS_MOUNT` 1465). |
 | 433 | `fspick` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=433`. No new mount API; mount storage through Ring-3 `lexfsd` (`SYS_LEXELL_FS_MOUNT` 1465). |
-| 434 | `pidfd_open` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=434`. No pidfd ABI; use PIDs with `wait4` (61) and signals. |
+| 434 | `pidfd_open` | Supported | Handled by the Linux ABI dispatcher. |
 | 435 | `clone3` | Supported | Handled by the Linux ABI dispatcher. |
 | 436 | `close_range` | Supported | Handled by the Linux ABI dispatcher. |
 | 437 | `openat2` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=437`. Use `openat` (257); `RESOLVE_*` flags are not implemented. |
-| 438 | `pidfd_getfd` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=438`. No pidfd file-descriptor transfer ABI. |
+| 438 | `pidfd_getfd` | Supported | Handled by the Linux ABI dispatcher. |
 | 439 | `faccessat2` | Supported | Handled by the Linux ABI dispatcher. |
 | 440 | `process_madvise` | Not supported | `-ENOSYS` (`-38`); serial log `[core 0] -ENOSYS sysno=440`. Use `madvise` (28) on the task's own mappings. |
 | 441 | `epoll_pwait2` | Supported | Handled by the Linux ABI dispatcher. |

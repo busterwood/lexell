@@ -26,6 +26,8 @@ import "./sched"
 import "./virt_mod"
 import "./shm"
 import "./timerfd"
+import "./pidfd"
+import "./posix_timer"
 import "./memfd"
 import "./procfs"
 import "./mm"
@@ -203,6 +205,11 @@ const SYS_EPOLL_CREATE: u64    = 213
 const SYS_GETDENTS64: u64      = 217
 const SYS_SET_TID_ADDRESS: u64 = 218
 const SYS_FADVISE64: u64       = 221
+const SYS_TIMER_CREATE: u64    = 222
+const SYS_TIMER_SETTIME: u64   = 223
+const SYS_TIMER_GETTIME: u64   = 224
+const SYS_TIMER_GETOVERRUN: u64 = 225
+const SYS_TIMER_DELETE: u64    = 226
 const SYS_CLOCK_SETTIME: u64 = 227
 const SYS_CLOCK_GETTIME: u64 = 228
 const SYS_CLOCK_GETRES: u64    = 229
@@ -268,8 +275,11 @@ const SYS_PREADV2: u64         = 327
 const SYS_PWRITEV2: u64        = 328
 const SYS_STATX: u64           = 332
 const SYS_RSEQ: u64            = 334
+const SYS_PIDFD_SEND_SIGNAL: u64 = 424
+const SYS_PIDFD_OPEN: u64      = 434
 const SYS_CLONE3: u64          = 435
 const SYS_CLOSE_RANGE: u64     = 436
+const SYS_PIDFD_GETFD: u64     = 438
 const SYS_FACCESSAT2: u64      = 439
 const SYS_EPOLL_PWAIT2: u64    = 441
 const SYS_FCHMODAT2: u64       = 452
@@ -6616,6 +6626,227 @@ fn pretouchRemoteRecvmmsg(
     }
 }
 
+fn handlePidfdSendSignal(
+    core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: arch.PhysMapper,
+    idx: int, pidfdU64: u64, sigU64: u64, infoVa: u64, flagsU64: u64
+): never {
+    if flagsU64 != 0 {
+        core.tcbPtr(idx)[0].regs.rax = ~u64(21) // -EINVAL
+        proc.resumeActiveSlot(core, idx)
+    }
+    if (pidfdU64 >> 31) != 0 || pidfdU64 >= u64(tcb.MAX_FDS) {
+        core.tcbPtr(idx)[0].regs.rax = ~u64(8) // -EBADF
+        proc.resumeActiveSlot(core, idx)
+    }
+    if (sigU64 >> 31) != 0 || sigU64 > 64 {
+        core.tcbPtr(idx)[0].regs.rax = ~u64(21) // -EINVAL
+        proc.resumeActiveSlot(core, idx)
+    }
+    let cr3 = core.tcbPtrRo(idx)[0].regs.cr3
+    let callerUid  = core.tcbPtrRo(idx)[0].uid
+    let callerEuid = core.tcbPtrRo(idx)[0].euid
+    let callerTgid = if core.tcbPtrRo(idx)[0].tgid != 0 { core.tcbPtrRo(idx)[0].tgid } else { core.tcbPtrRo(idx)[0].id }
+
+    var siBuf: [128]byte = [0; 128]
+    var userInfo = false
+    var siCode: i32 = 0
+    var siPid: i32 = i32(callerTgid)
+    var siUid: u32 = callerUid
+    var siVal: u64 = 0
+    if infoVa != 0 {
+        if !uaccess.copyFromUser(pm, cr3, infoVa, mut &siBuf) {
+            core.tcbPtr(idx)[0].regs.rax = ~u64(13) // -EFAULT
+            proc.resumeActiveSlot(core, idx)
+        }
+        userInfo = true
+        siCode = ring.getI32LE(&siBuf, 8)
+        siPid  = ring.getI32LE(&siBuf, 16)
+        siUid  = ring.getU32LE(&siBuf, 20)
+        siVal  = ring.getU64LE(&siBuf, 24)
+        ring.putI32LE(mut &siBuf, 0, i32(sigU64))
+    } else {
+        ring.putI32LE(mut &siBuf, 0, i32(sigU64))
+        ring.putI32LE(mut &siBuf, 8, siCode)
+        ring.putI32LE(mut &siBuf, 16, siPid)
+        ring.putU32LE(mut &siBuf, 20, siUid)
+    }
+
+    let l0 = core.tcbPtrRo(idx)[0].fdTableL0Phys
+    var oc = core.coreId
+    var pSlot: u32 = 0
+    if l0 != 0 {
+        let tw = tcb.readTgidFdTargetAcquire(pm, l0, int(pidfdU64))
+        if tw == 0 || ring.fdTargetKind(tw) != tcb.FD_PIDFD {
+            core.tcbPtr(idx)[0].regs.rax = ~u64(8) // -EBADF
+            proc.resumeActiveSlot(core, idx)
+        }
+        oc = ring.fdTargetCore(tw)
+        pSlot = ring.fdTargetResId(tw)
+    } else {
+        let fe = core.getFd(pm, idx, int(pidfdU64))
+        if fe.kind != tcb.FD_PIDFD {
+            core.tcbPtr(idx)[0].regs.rax = ~u64(8) // -EBADF
+            proc.resumeActiveSlot(core, idx)
+        }
+        pSlot = u32(fe.targetIdx)
+    }
+
+    if oc != core.coreId {
+        let packedCr3  = u64(siCode) & 0xffff_ffff | (u64(siUid) << 32)
+        let packedArg2 = u64(callerUid) | (u64(callerEuid) << 32)
+        let packedArg3 = (u64(siPid) & 0xffff_ffff) | (u64(callerTgid) << 32)
+        let fl = u32(sigU64 & 0xff) | u32(1 << 8) | (if userInfo { u32(1 << 9) } else { u32(0) })
+        startFdProxyCmd(core, txPeer, idx, oc, ring.FD_OP_PIDFD_SIGNAL, pSlot, fl, packedCr3, siVal, packedArg2, packedArg3, 0, 0)
+    }
+
+    var tCore: byte = 0; var tSlot: u16 = 0; var tGen: u16 = 0; var tPid: u16 = 0; var tUid: u32 = 0
+    var exited = false; var reaped = false
+    if !pidfd.refreshAndGet(core, pm, int(pSlot), mut &tCore, mut &tSlot, mut &tGen, mut &tPid, mut &tUid, mut &exited, mut &reaped) || exited || reaped {
+        core.tcbPtr(idx)[0].regs.rax = ~u64(2) // -ESRCH
+        proc.resumeActiveSlot(core, idx)
+    }
+    if userInfo && siCode > 0 && tPid != callerTgid {
+        core.tcbPtr(idx)[0].regs.rax = ~u64(0) // -EPERM
+        proc.resumeActiveSlot(core, idx)
+    }
+    if tCore == core.coreId {
+        let perm = signals.checkSignalPermCreds(core, pm, idx, callerUid, callerEuid, int(tSlot))
+        if perm < 0 {
+            core.tcbPtr(idx)[0].regs.rax = if perm == -1 { ~u64(0) } else { ~u64(2) }
+            proc.resumeActiveSlot(core, idx)
+        }
+        if sigU64 > 0 {
+            let _ = signals.queueSignalWithInfo(core, pm, int(tSlot), int(sigU64), &siBuf)
+        }
+        core.tcbPtr(idx)[0].regs.rax = u64(0)
+        proc.resumeActiveSlot(core, idx)
+    }
+
+    core.tcbPtr(idx)[0].proxyStatus = -3
+    core.tcbPtr(idx)[0].proxyAux    = u64(1)
+    let seq = core.parkRpc(idx, byte(0), ring.RPC_SIGNAL, byte(0), u64(0), u64(0))
+    var sp: [48]byte = [0; 48]
+    ring.putU32LE(mut &sp, 0, seq)
+    ring.putU16LE(mut &sp, 4, u16(idx))
+    sp[6] = byte(4)
+    sp[7] = byte(sigU64 & 0xff)
+    ring.putU16LE(mut &sp, 8, tSlot)
+    ring.putU16LE(mut &sp, 10, tGen)
+    ring.putU16LE(mut &sp, 12, tPid)
+    sp[14] = byte(1) // hasInfo
+    sp[15] = byte(0) // reply as RpcAck
+    ring.putU32LE(mut &sp, 16, callerUid)
+    ring.putU32LE(mut &sp, 20, callerEuid)
+    ring.putI32LE(mut &sp, 24, siCode)
+    ring.putI32LE(mut &sp, 28, siPid)
+    ring.putU32LE(mut &sp, 32, siUid)
+    sp[36] = core.coreId
+    ring.putU64LE(mut &sp, 40, siVal)
+    proc.sendToCore(core, txPeer, tCore, ring.msgWithPayloadUrgent(ring.OP_SIGNAL_REQ, core.coreId, byte(48), sp))
+    arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
+}
+
+fn handlePidfdGetfd(
+    core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: arch.PhysMapper,
+    idx: int, pidfdU64: u64, targetfdU64: u64, flagsU64: u64
+): never {
+    if flagsU64 != 0 {
+        core.tcbPtr(idx)[0].regs.rax = ~u64(21) // -EINVAL
+        proc.resumeActiveSlot(core, idx)
+    }
+    if (pidfdU64 >> 31) != 0 || pidfdU64 >= u64(tcb.MAX_FDS) || (targetfdU64 >> 31) != 0 || targetfdU64 >= u64(tcb.MAX_FDS) {
+        core.tcbPtr(idx)[0].regs.rax = ~u64(8) // -EBADF
+        proc.resumeActiveSlot(core, idx)
+    }
+    let l0 = core.tcbPtrRo(idx)[0].fdTableL0Phys
+    let lCore = core.tcbPtrRo(idx)[0].leaderCore
+    var pSlot: u32 = 0
+    var pOwnerCore = core.coreId
+    if l0 != 0 {
+        let tw = tcb.readTgidFdTargetAcquire(pm, l0, int(pidfdU64))
+        if tw == 0 || ring.fdTargetKind(tw) != tcb.FD_PIDFD {
+            core.tcbPtr(idx)[0].regs.rax = ~u64(8) // -EBADF
+            proc.resumeActiveSlot(core, idx)
+        }
+        pOwnerCore = ring.fdTargetCore(tw)
+        pSlot = ring.fdTargetResId(tw)
+    } else {
+        let fe = core.getFd(pm, idx, int(pidfdU64))
+        if fe.kind != tcb.FD_PIDFD {
+            core.tcbPtr(idx)[0].regs.rax = ~u64(8) // -EBADF
+            proc.resumeActiveSlot(core, idx)
+        }
+        pSlot = u32(fe.targetIdx)
+    }
+
+    var tCore: byte = 0; var tSlot: u16 = 0; var tGen: u16 = 0; var tPid: u16 = 0; var tUid: u32 = 0
+    var exited = false; var reaped = false
+    var haveTarget = false
+    if pOwnerCore == core.coreId {
+        haveTarget = pidfd.refreshAndGet(core, pm, int(pSlot), mut &tCore, mut &tSlot, mut &tGen, mut &tPid, mut &tUid, mut &exited, mut &reaped)
+    } else if core.dynArenaBase != 0 && int(pOwnerCore) < tcb.MAX_CORES {
+        let rc = tcb.remoteCoreRoAt(core.dynArenaBase, int(pOwnerCore))
+        haveTarget = pidfd.peekTargetInfo(&rc[0], pm, int(pSlot), mut &tCore, mut &tSlot, mut &tGen, mut &tPid, mut &tUid, mut &exited, mut &reaped)
+    }
+    if !haveTarget || exited || reaped {
+        core.tcbPtr(idx)[0].regs.rax = ~u64(2) // -ESRCH
+        proc.resumeActiveSlot(core, idx)
+    }
+
+    let callerUid  = core.tcbPtrRo(idx)[0].uid
+    let callerEuid = core.tcbPtrRo(idx)[0].euid
+    if !(callerEuid == 0 || callerUid == tUid || callerEuid == tUid) {
+        core.tcbPtr(idx)[0].regs.rax = ~u64(0) // -EPERM
+        proc.resumeActiveSlot(core, idx)
+    }
+
+    if l0 != 0 && lCore != core.coreId && tCore == lCore {
+        maybeProxyLeaderSync(core, txPeer, idx)
+    }
+    if tCore == core.coreId {
+        if l0 != 0 && lCore != core.coreId {
+            let tOwner = core.fdOwner(int(tSlot))
+            let tFe = core.getFd(pm, tOwner, int(targetfdU64))
+            if tFe.kind == tcb.FD_NONE {
+                core.tcbPtr(idx)[0].regs.rax = ~u64(8)
+                proc.resumeActiveSlot(core, idx)
+            }
+            var resCore = core.coreId
+            var resId = u32(tFe.targetIdx)
+            let tL0 = core.tcbPtrRo(tOwner)[0].fdTableL0Phys
+            if tL0 != 0 {
+                let tTw = tcb.readTgidFdTargetAcquire(pm, tL0, int(targetfdU64))
+                if tTw != 0 {
+                    resCore = ring.fdTargetCore(tTw)
+                    resId = ring.fdTargetResId(tTw)
+                }
+            }
+            if resCore == core.coreId {
+                fdops.addResourceRefByKind(core, tFe.kind, tFe.targetIdx)
+            } else {
+                proc.sendToCore(core, txPeer, resCore, ring.KernelMsg.fdProxyReq(core.coreId, ring.FdProxyReqCmd{
+                    cr3: 0, arg1: 0, arg2: 0, arg3: 0,
+                    seq: 0, fdOrResId: resId, lenOrFlags: u32(tFe.kind), callerSlot: 0, fdOp: ring.FD_OP_ADD_REF
+                }))
+            }
+            let meta = ring.packInsertMeta(tFe.flags | tcb.FD_FLAG_CLOEXEC, tFe.kind, 0, resCore, 0)
+            startFdProxyCmd(
+                core, txPeer, idx, lCore, ring.FD_OP_INSERT, resId, 0,
+                meta, 0, u64(tFe.offset), u64(core.tcbPtrRo(idx)[0].fdLeaderIdx), 0, 0
+            )
+        }
+        core.tcbPtr(idx)[0].regs.rax = fdops.duplicateTargetFdIntoCaller(core, pm, idx, core.fdOwner(int(tSlot)), int(targetfdU64))
+        proc.resumeActiveSlot(core, idx)
+    }
+
+    let packedFlags = u32(tSlot) | (u32(tGen) << 16)
+    let packedCreds = u64(callerUid) | (u64(callerEuid) << 32)
+    startFdProxyCmd(
+        core, txPeer, idx, tCore, ring.FD_OP_PIDFD_GETFD,
+        u32(targetfdU64), packedFlags, 0, packedCreds, u64(tPid), 0, 0, 0
+    )
+}
+
 fn pretouchRemoteThreadSyscallOut(
     core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: arch.PhysMapper,
     idx: int, sysno: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64
@@ -6768,6 +6999,9 @@ fn pretouchRemoteThreadSyscallOut(
         SYS_SENDFILE        { pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a3, 8) }
         SYS_TIMERFD_GETTIME { pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a2, 32) }
         SYS_TIMERFD_SETTIME { pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a4, 32) }
+        SYS_TIMER_CREATE    { pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a3, 4) }
+        SYS_TIMER_SETTIME   { pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a4, 32) }
+        SYS_TIMER_GETTIME   { pretouchRemoteRange(core, txPeer, pm, idx, lCore, lSlot, cr3, sysno, a2, 32) }
         else {}
     }
 }
@@ -7423,7 +7657,7 @@ fn dispatchLinuxLow(
             arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
         }
         else {
-            if core.hasSerial && sysno != 239 && sysno != 425 && sysno != 434 {
+            if core.hasSerial && sysno != 239 && sysno != 425 {
                 core.serial.writeStr("[core 0] -ENOSYS sysno=")
                 core.serial.writeU64(sysno)
                 core.serial.writeByte('\n')
@@ -8090,6 +8324,45 @@ fn dispatchLinuxHigh(
             let cr3 = core.tcbPtrRo(idx)[0].regs.cr3
             sched.finishSyscallOption(core, txPeer, rxPeer, idx, proc.handleWaitidOption(core, pm, ownerIdx, cr3, idx, a1, a2, a3, a4, a5, true))
         }
+        SYS_TIMER_CREATE {
+            maybeProxyLeaderSync(core, txPeer, idx)
+            core.tcbPtr(idx)[0].regs.rax = posix_timer.sysCreate(core, pm, idx, a1, a2, a3)
+            proc.resumeActiveSlot(core, idx)
+        }
+        SYS_TIMER_SETTIME {
+            maybeProxyLeaderSync(core, txPeer, idx)
+            core.tcbPtr(idx)[0].regs.rax = posix_timer.sysSettime(core, pm, idx, a1, a2, a3, a4)
+            proc.resumeActiveSlot(core, idx)
+        }
+        SYS_TIMER_GETTIME {
+            maybeProxyLeaderSync(core, txPeer, idx)
+            core.tcbPtr(idx)[0].regs.rax = posix_timer.sysGettime(core, pm, idx, a1, a2)
+            proc.resumeActiveSlot(core, idx)
+        }
+        SYS_TIMER_GETOVERRUN {
+            maybeProxyLeaderSync(core, txPeer, idx)
+            core.tcbPtr(idx)[0].regs.rax = posix_timer.sysGetoverrun(core, pm, idx, a1)
+            proc.resumeActiveSlot(core, idx)
+        }
+        SYS_TIMER_DELETE {
+            maybeProxyLeaderSync(core, txPeer, idx)
+            core.tcbPtr(idx)[0].regs.rax = posix_timer.sysDelete(core, pm, idx, a1)
+            proc.resumeActiveSlot(core, idx)
+        }
+        SYS_PIDFD_OPEN {
+            maybeProxyLeaderSync(core, txPeer, idx)
+            let pSlot = pidfd.sysCreate(core, pm, idx, a1, a2)
+            if pSlot < 0 { core.tcbPtr(idx)[0].regs.rax = u64(0) -% u64(-pSlot) }
+            else {
+                let nbFlag: byte = if (a2 & 0x800) != 0 { tcb.FD_FLAG_NONBLOCK } else { 0 }
+                let fd = fdops.allocAndSetFd(core, pm, idx, 0, tcb.FdEntry{ kind: tcb.FD_PIDFD, flags: tcb.FD_FLAG_CLOEXEC | nbFlag, targetIdx: u16(pSlot), offset: 0 })
+                if fd < 0 { pidfd.closeRef(core, pm, pSlot); core.tcbPtr(idx)[0].regs.rax = u64(0) -% u64(-fd) }
+                else { core.tcbPtr(idx)[0].regs.rax = u64(fd) }
+            }
+            proc.resumeActiveSlot(core, idx)
+        }
+        SYS_PIDFD_SEND_SIGNAL { handlePidfdSendSignal(core, txPeer, pm, idx, a1, a2, a3, a4) }
+        SYS_PIDFD_GETFD       { handlePidfdGetfd(core, txPeer, pm, idx, a1, a2, a3) }
         SYS_SETHOSTNAME {
             if core.tcbPtrRo(idx)[0].euid != 0 && (core.tcbPtrRo(idx)[0].caps & tcb.CAP_SYS_MOUNT) == 0 {
                 core.tcbPtr(idx)[0].regs.rax = ~u64(0) // -EPERM
@@ -8138,7 +8411,7 @@ fn dispatchLinuxHigh(
             arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
         }
         else {
-            if core.hasSerial && sysno != 239 && sysno != 425 && sysno != 434 {
+            if core.hasSerial && sysno != 239 && sysno != 425 {
                 core.serial.writeStr("[core 0] -ENOSYS sysno=")
                 core.serial.writeU64(sysno)
                 core.serial.writeByte('\n')

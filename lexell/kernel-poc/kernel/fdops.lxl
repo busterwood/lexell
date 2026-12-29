@@ -19,6 +19,7 @@ import "./pty"
 import "./elf"
 import "./timerfd"
 import "./memfd"
+import "./pidfd"
 import "./desktop_mod"
 
 pub const O_ACCMODE: u64           = 3
@@ -206,11 +207,47 @@ pub fn addResourceRefByKind(core: mut &tcb.CoreLocal, kind: byte, targetIdx: u16
         timerfd.addRef(core, arch.PhysMapper.newWithInvpcid(core.hhdmBase, core.hasInvpcid != 0), int(targetIdx))
     } else if kind == tcb.FD_MEMFD {
         memfd.addRef(core, arch.PhysMapper.newWithInvpcid(core.hhdmBase, core.hasInvpcid != 0), int(targetIdx))
+    } else if kind == tcb.FD_PIDFD {
+        pidfd.addRef(core, arch.PhysMapper.newWithInvpcid(core.hhdmBase, core.hasInvpcid != 0), int(targetIdx))
     }
 }
 
 pub fn dupFdRef(core: mut &tcb.CoreLocal, fe: tcb.FdEntry) {
     addResourceRefByKind(core, fe.kind, fe.targetIdx)
+}
+
+pub fn duplicateTargetFdIntoCaller(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper, callerIdx: int, targetOwnerIdx: int, targetfd: int
+): u64 {
+    if targetfd < 0 || targetfd >= tcb.MAX_FDS { return ~u64(8) } // -EBADF
+    let targetFe = core.getFd(pm, targetOwnerIdx, targetfd)
+    if targetFe.kind == tcb.FD_NONE { return ~u64(8) } // -EBADF
+    let targetL0 = core.tcbPtrRo(targetOwnerIdx)[0].fdTableL0Phys
+    if targetL0 != 0 {
+        let oldTw = tcb.readTgidFdTargetAcquire(pm, targetL0, targetfd)
+        if oldTw != 0 && ring.fdTargetCore(oldTw) != core.coreId {
+            let callerOwner = core.fdOwner(callerIdx)
+            if core.tcbPtrRo(callerOwner)[0].fdTableL0Phys == 0 {
+                if !core.ensureTgidFdTable(pm, callerOwner) { return ~u64(11) } // -ENOMEM
+            }
+            let newFd = allocFd(core, pm, callerIdx, 0)
+            if newFd < 0 { return ~u64(23) } // -EMFILE
+            if !core.setTgidFd(pm, callerOwner, newFd, oldTw, targetFe.flags | tcb.FD_FLAG_CLOEXEC, targetFe.offset) {
+                return ~u64(11) // -ENOMEM
+            }
+            let _pm = core.pushPeerMsg(ring.fdTargetCore(oldTw), ring.KernelMsg.fdProxyReq(core.coreId, ring.FdProxyReqCmd{
+                cr3: 0, arg1: 0, arg2: 0, arg3: 0,
+                seq: 0, fdOrResId: ring.fdTargetResId(oldTw), lenOrFlags: u32(ring.fdTargetKind(oldTw)), callerSlot: 0, fdOp: ring.FD_OP_ADD_REF
+            }))
+            return u64(newFd)
+        }
+    }
+    var newFe = targetFe
+    newFe.flags |= tcb.FD_FLAG_CLOEXEC
+    let newFd = allocAndSetFd(core, pm, callerIdx, 0, newFe)
+    if newFd < 0 { return 0 -% u64(-newFd) }
+    dupFdRef(core, newFe)
+    return u64(newFd)
 }
 
 pub fn retryBlockedPipeWriters(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, pIdx: int) {
@@ -622,6 +659,8 @@ pub fn closeResourceByKind(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, kind0:
         timerfd.closeRef(core, pm, int(targetIdx))
     } else if kind == tcb.FD_MEMFD {
         memfd.closeRef(core, pm, int(targetIdx))
+    } else if kind == tcb.FD_PIDFD {
+        pidfd.closeRef(core, pm, int(targetIdx))
     }
     if qh >= qt || !popNextUnixAuxFd(core, pm, mut &auxQ, mut &qh, qt, mut &curB, mut &curK, mut &kind, mut &targetIdx) { return }
     }
@@ -1201,6 +1240,9 @@ pub fn fdPollEventsByRes(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, ki
     if kind == tcb.FD_TIMERFD {
         return timerfd.pollEvents(core, pm, int(targetIdx))
     }
+    if kind == tcb.FD_PIDFD {
+        return pidfd.pollEvents(core, pm, int(targetIdx))
+    }
     if kind == tcb.FD_PS2_RAW {
         return if desktop_mod.ps2HasData(core) { POLLIN | POLLRDNORM } else { 0 }
     }
@@ -1309,7 +1351,7 @@ pub fn enqueueLexFsResPollNotifyByLid(core: mut &tcb.CoreLocal, pm: arch.PhysMap
 
 pub fn isWaitHeadKind(rk: byte, rid: u32): bool {
     return rk == tcb.FD_SOCKET || rk == tcb.FD_EVENTFD || rk == tcb.FD_PIPE_READ || rk == tcb.FD_PIPE_WRITE ||
-           rk == tcb.FD_PTY_MASTER || rk == tcb.FD_PTY_SLAVE || rk == tcb.FD_TIMERFD ||
+           rk == tcb.FD_PTY_MASTER || rk == tcb.FD_PTY_SLAVE || rk == tcb.FD_TIMERFD || rk == tcb.FD_PIDFD ||
            (rk == tcb.FD_LEXFS_FILE && (rid & LEXFS_RES_RID_FLAG) != 0)
 }
 
@@ -1340,6 +1382,11 @@ fn readLocalWaitHead(
         if !sl.used { return false }
         outKind = ring.WH_OBJ_TIMERFD; outIdx = u16(t); outWh = sl.waitHead; return true
     }
+    if rk == tcb.FD_PIDFD && int(rid) < tcb.MAX_PIDFDS {
+        var wh = ring.emptyWaitHead()
+        if !pidfd.getWaitHead(core, pm, int(rid), mut &wh) { return false }
+        outKind = ring.WH_OBJ_PIDFD; outIdx = u16(rid & tcb.PIDFD_MASK); outWh = wh; return true
+    }
     if rk == tcb.FD_LEXFS_FILE && (rid & LEXFS_RES_RID_FLAG) != 0 {
         let oSlot = int((rid >> 24) & 0xff)
         if oSlot >= 0 && oSlot < lexfs.MAX_CORE_LEXFS_SLOTS && (oSlot == 0 || core.extraLexFsSlots[oSlot - 1] != 0) {
@@ -1362,6 +1409,7 @@ fn writeLocalWaitHead(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, objKind: by
     else if objKind == ring.WH_OBJ_PTY_MASTER { pm.sliceMut[pty.PtySlot](core.ptyTablePhys, pty.MAX_PTYS)[i].masterWait = wh }
     else if objKind == ring.WH_OBJ_PTY_SLAVE { pm.sliceMut[pty.PtySlot](core.ptyTablePhys, pty.MAX_PTYS)[i].slaveWait = wh }
     else if objKind == ring.WH_OBJ_TIMERFD { pm.sliceMut[timerfd.TimerFdSlot](core.timerfdTablePhys, tcb.MAX_TIMERFDS)[i].waitHead = wh }
+    else if objKind == ring.WH_OBJ_PIDFD { pidfd.setWaitHead(core, pm, i, wh) }
     else if objKind == ring.WH_OBJ_LEXFS {
         let cs = pm.sliceMut[lexfs.LexFsChanState](core.lexfsPtrRo(i).chanPagesPhys, 1)
         cs[0].resWaitHead = wh; cs[0].resWaitIno = aux
@@ -1622,7 +1670,7 @@ pub fn fillStatForFd(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, fe: tcb.FdEn
         ring.putU64LE(st, 16, 1)
         ring.putU32LE(st, 24, 0xc180)
         ring.putU64LE(st, 56, 4096)
-    } else if fe.kind == tcb.FD_EPOLL || fe.kind == tcb.FD_EVENTFD || fe.kind == tcb.FD_SIGNALFD || fe.kind == tcb.FD_TIMERFD || fe.kind == tcb.FD_INOTIFY {
+    } else if fe.kind == tcb.FD_EPOLL || fe.kind == tcb.FD_EVENTFD || fe.kind == tcb.FD_SIGNALFD || fe.kind == tcb.FD_TIMERFD || fe.kind == tcb.FD_INOTIFY || fe.kind == tcb.FD_PIDFD {
         ring.putU64LE(st, 8, u64(200 + int(fe.targetIdx)))
         ring.putU64LE(st, 16, 1)
         ring.putU32LE(st, 24, 0x2180)
