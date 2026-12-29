@@ -114,6 +114,12 @@ def main() -> int:
                 if res.returncode != 0:
                     raise RuntimeError(f"sealed gossip: {res.stdout}{res.stderr}")
             print("  " + res.stdout.strip())
+            ctl = Path(td) / "lexplex_control"  # what is refused in clear where encryption is required
+            for cmd in ([LXLC, str(KERNEL_POC / "user" / "lexplex_control_test.lxl"), "-L", str(KERNEL_POC.parent / "lib"), "-O", "-o", str(ctl)], [str(ctl)]):
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+                if res.returncode != 0:
+                    raise RuntimeError(f"control: {res.stdout}{res.stderr}")
+            print("  " + res.stdout.strip())
             pairs = Path(td) / "lexplex_pairkey"  # two nodes make keys for lexplex's calls
             for cmd in ([LXLC, str(KERNEL_POC / "user" / "lexplex_pairkey_test.lxl"), "-L", str(KERNEL_POC.parent / "lib"), "-O", "-o", str(pairs)], [str(pairs)]):
                 res = subprocess.run(cmd, capture_output=True, text=True, timeout=300)

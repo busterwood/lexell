@@ -16,6 +16,7 @@ import "base64" as b64
 import "crypto_hash" as ch
 import "crypto_hybrid" as hyb
 import "./lexplex_conf" as conf
+import "./lexplex_control" as control
 import "./lexplex_session" as sess
 import "./lexplex_gossip" as gossip
 import "./lexplex_dns" as dns
@@ -622,12 +623,20 @@ fn handlePostNodesDrain(
 
 // `mesh off` keeps a node's traffic in clear, and the leader does not undo it; `mesh on`
 // removes that, and the node seals again once the leader has exchanged keys with it.
-fn handlePostNodesMesh(c: &conf.Out, cp: &task.Shared[rt.ClusterPeers], mbox: &task.Shared[rt.Mailbox], bodyStr: &str) {
+fn handlePostNodesMesh(c: &conf.Out, cp: &task.Shared[rt.ClusterPeers], mbox: &task.Shared[rt.Mailbox],
+                       rtSt: &task.Shared[rt.RuntimeState], bodyStr: &str) {
     let reqOpt = decodeBody[conf.NodeMeshReq](c, bodyStr)
     if reqOpt.isNone() { return }
     let req = reqOpt.unwrap()
     if rt.findClusterPeerIp(cp, req.nodeId).isNone() {
         conf.reply(c, "404 Not Found", "{\"ok\":false,\"error\":\"node not found\"}\n")
+        return
+    }
+    // Encryption that is required covers what the mesh seals too.
+    let meshSt = meshOf(rtSt)
+    if !req.on && meshnet.required(&meshSt) && !meshnet.isOff(&meshSt, req.nodeId) {
+        conf.reply(c, "409 Conflict", &("{\"ok\":false,\"error\":\"encryption is required: first `control off " +
+                                         req.nodeId.toStr() + "` for this node, or `control allow-clear`\"}\n"))
         return
     }
     let ops = [raft.CatalogOp{treeKind: raft.CAT_META, isDel: req.on, key: meshplan.KEY + req.nodeId.toStr(),
@@ -641,6 +650,81 @@ fn handlePostNodesMesh(c: &conf.Out, cp: &task.Shared[rt.ClusterPeers], mbox: &t
                     conf.reply(c, "200 OK", &("{\"ok\":true,\"nodeId\":" + req.nodeId.toStr() +
                                                   ",\"mesh\":" + (if req.on { "true" } else { "false" }) + "}\n"))
                 }
+                // lexctl looks for the leader on "not leader".
+                Err(e) { conf.reply(c, "503 Service Unavailable", &("{\"ok\":false,\"error\":\"" + conf.jsonEscape(&e) + "\"}\n")) }
+            }
+        }
+        Err(_) { conf.reply(c, "504 Gateway Timeout", "{\"ok\":false,\"error\":\"raft timeout\"}\n") }
+    }
+}
+
+// What the cluster requires of its control traffic (docs/LEXPLEX_CONTROL_ENCRYPTION.md
+// section 6). Only an operator changes it, and only on an encrypted session.
+fn handlePostControl(c: &conf.Out, mbox: &task.Shared[rt.Mailbox], rtSt: &task.Shared[rt.RuntimeState],
+                     bodyStr: &str) {
+    match c {
+        conf.Out.Clear(_) {
+            conf.reply(c, "403 Forbidden", "{\"ok\":false,\"error\":\"control is changed on an encrypted session only, not with --clear\"}\n")
+            return
+        }
+        conf.Out.Held(_) {}
+    }
+    let reqOpt = decodeBody[conf.ControlReq](c, bodyStr)
+    if reqOpt.isNone() { return }
+    let req = reqOpt.unwrap()
+    let meshSt = meshOf(rtSt)
+    var key = control.KEY
+    var val = ""
+    var del = false
+    if req.action == "require" {
+        // Only the leader's view of the members is current enough to decide by.
+        let task.Handoff{promise: sp, future: sf} = task.promise[rt.NodeStatus]()
+        rt.postCmd(mbox, rt.RaftCmd.GetStatus{done: sp})
+        let leads = match sf.waitFor(2000) { Ok(st) { st.role == raft.ROLE_LEADER } Err(_) { false } }
+        if !leads {
+            conf.reply(c, "503 Service Unavailable", "{\"ok\":false,\"error\":\"not leader\"}\n")
+            return
+        }
+        let why = meshnet.notReady(&meshSt)
+        if len(why) > 0 {
+            conf.reply(c, "409 Conflict", &("{\"ok\":false,\"error\":\"" + conf.jsonEscape(&why) + "\"}\n"))
+            return
+        }
+        val = "1"
+    } else if req.action == "allow-clear" {
+        val = "0"
+    } else if req.action == "off" || req.action == "on" {
+        let id = match req.nodeId { Some(n) { n } None { -1 } }
+        if !meshnet.isMemberId(&meshSt, id) {
+            conf.reply(c, "404 Not Found", "{\"ok\":false,\"error\":\"node not found\"}\n")
+            return
+        }
+        key = meshplan.CTL_KEY + id.toStr()
+        if req.action == "off" {
+            val = "0"
+        } else {
+            if !meshnet.isOff(&meshSt, id) {
+                conf.reply(c, "200 OK", "{\"ok\":true,\"unchanged\":true}\n")
+                return
+            }
+            if meshnet.required(&meshSt) && meshnet.meshIsOff(&meshSt, id) {
+                conf.reply(c, "409 Conflict", &("{\"ok\":false,\"error\":\"encryption is required: `mesh on " +
+                                                 id.toStr() + "` first\"}\n"))
+                return
+            }
+            del = true      // the leader writes what the node says it takes
+        }
+    } else {
+        conf.reply(c, "400 Bad Request", "{\"ok\":false,\"error\":\"action is require, allow-clear, off or on\"}\n")
+        return
+    }
+    let ops = [raft.CatalogOp{treeKind: raft.CAT_META, isDel: del, key: key, val: val}]
+    let task.Handoff{promise: p, future: f} = task.promise[Result[u64, str]]()
+    rt.postCmd(mbox, rt.RaftCmd.Propose{ops: ops, done: p})
+    match f.waitFor(5000) {
+        Ok(r) {
+            match r {
+                Ok(_) { conf.reply(c, "200 OK", "{\"ok\":true}\n") }
                 // lexctl looks for the leader on "not leader".
                 Err(e) { conf.reply(c, "503 Service Unavailable", &("{\"ok\":false,\"error\":\"" + conf.jsonEscape(&e) + "\"}\n")) }
             }
@@ -3638,9 +3722,22 @@ fn handleHttpClient(arg: HttpConnArg): int {
         let reqOpt = conf.readHttpRequestAfter(&c, &first)
         if reqOpt.isNone() { return 0 }
         let req = reqOpt.unwrap()
+        let meshSt = meshOf(&rtSt)
+        let from = c.peerAddr()
+        let colon = strings.indexOf(&from, ":", 0)
+        let fromIp = if colon > 0 { int(conf.parseIpv4U32(&from[0..colon])) } else { 0 }
+        let why = meshnet.clearRefusal(&meshSt, &req.method, &req.path, &req.authRole, &req.authNode,
+                                       len(req.authSession) > 0, fromIp)
+        if len(why) > 0 {
+            recordAuthRejection(&cfg, &rtSt, "ENCRYPTION_REQUIRED", &req.method, &req.path)
+            conf.reply(&conf.Out.Clear(c), "403 Forbidden",
+                       &("{\"ok\":false,\"error\":\"ENCRYPTION_REQUIRED\",\"detail\":\"" + why +
+                         ": use an lexctl with encrypted sessions and the cluster's cluster.pub\"}\n"))
+            return 0
+        }
         // Its calls to its own address (a leader reporting to itself) do not leave the node.
-        if req.authRole == "peer" && !strings.startsWith(&c.peerAddr(), &(cfg.ip + ":")) {
-            peercall.cameClear(&meshOf(&rtSt))
+        if req.authRole == "peer" && !strings.startsWith(&from, &(cfg.ip + ":")) {
+            peercall.cameClear(&meshSt)
         }
         let out = conf.Out.Clear(c)
         return serveRequest(&out, req, &cfg, &cp, &auth, &mbox, &gossipSt, &dnsSt, &stopFlag, &peerBoxes, &rtSt)
@@ -3721,7 +3818,7 @@ fn serveRequest(
     let isTeam = caller.role == "team"
     let isOp = caller.role == "operator"
     let isAdminRoute = (path == "/teams/grant" || path == "/teams/revoke" || path == "/teams" ||
-                        path == "/cluster/nodes" || path == "/nodes" || path == "/nodes/drain" || path == "/nodes/undrain" || path == "/nodes/mesh" ||
+                        path == "/cluster/nodes" || path == "/nodes" || path == "/nodes/drain" || path == "/nodes/undrain" || path == "/nodes/mesh" || path == "/control" ||
                         path == "/kernel/apply" || path == "/kernel/rollout" ||
                         path == "/compact" || path == "/cas/gc" || path == "/containers/stop" ||
                         path == "/shutdown" || path == "/local/spawn" || path == "/local/remove" || path == "/svc/down" || path == "/svc/promoted" || path == "/vip/sync" || path == "/vips" ||
@@ -3829,7 +3926,17 @@ fn serveRequest(
             conf.reply(&c, "403 Forbidden", "{\"ok\":false,\"error\":\"OPERATOR_ONLY\"}\n")
             return 0
         }
-        handlePostNodesMesh(&c, &cp, &mbox, &bodyStr)
+        handlePostNodesMesh(&c, &cp, &mbox, &rtSt, &bodyStr)
+        return 0
+    }
+    if path == "/control" && (method == "GET" || method == "POST") {
+        if !isOp {
+            recordAuthRejection(&cfg, &rtSt, "OPERATOR_ONLY", &method, &path)
+            conf.reply(&c, "403 Forbidden", "{\"ok\":false,\"error\":\"OPERATOR_ONLY\"}\n")
+            return 0
+        }
+        if method == "GET" { conf.reply(&c, "200 OK", &meshnet.controlJson(&meshOf(&rtSt))) }
+        else { handlePostControl(&c, &mbox, &rtSt, &bodyStr) }
         return 0
     }
     if method == "GET" && path == "/proc-mem" {

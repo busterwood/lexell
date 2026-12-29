@@ -217,6 +217,8 @@ waits, and a promotion that falls into that time is tried again.
   written; a new leader does.
 - Sealing starts for connections that are already open too: the segment size is
   worked out for each send.
+- where the cluster requires encrypted control traffic ([LEXPLEX.md](LEXPLEX.md)),
+  `mesh off` is refused unless the node is under `lexctl admin control off`;
 - `lexctl admin mesh off <node>` writes `0`, which the leader never writes over;
   `mesh on <node>` removes it, and the leader writes `1` after a new exchange (one from
   before says nothing about what the node runs now). Operator only, `POST /nodes/mesh`.
