@@ -1620,13 +1620,14 @@ fn wakeNetConnectWaiter(core: mut &tcb.CoreLocal, sockIdx: u16, resRax: u64) {
 fn waitsOnSocket(op: u16, arg3: u64): bool {
     if op == ring.FD_OP_READ || op == ring.FD_OP_WRITE || op == ring.FD_OP_READV || op == ring.FD_OP_WRITEV { return (arg3 & 1) != 0 }
     return op == ring.FD_OP_SENDTO || op == ring.FD_OP_SENDMSG || op == ring.FD_OP_RECVFROM || op == ring.FD_OP_RECVMSG ||
+        op == ring.FD_OP_SENDMMSG || op == ring.FD_OP_RECVMMSG ||
         op == ring.FD_OP_CONNECT || op == ring.FD_OP_ACCEPT
 }
 
 // Is a parked request on a socket one that SO_SNDTIMEO limits?
 fn waitSends(op: u16): bool {
     return op == ring.FD_OP_WRITE || op == ring.FD_OP_WRITEV || op == ring.FD_OP_SENDTO || op == ring.FD_OP_SENDMSG ||
-        op == ring.FD_OP_CONNECT
+        op == ring.FD_OP_SENDMMSG || op == ring.FD_OP_CONNECT
 }
 
 fn waitsFor(c: &tcb.CoreLocal, slot: int, seq: u32, cr3: u64): bool {
@@ -1661,10 +1662,12 @@ fn cancelProxyWaiter(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: a
     let pw = pm.sliceMut[tcb.ProxyWaiter](core.proxyWaitersPhys, 64)
     for i in 0..64 {
         if pw[i].used != 0 && pw[i].senderCore == senderCore && pw[i].callerSlot == callerSlot && pw[i].seq == seq {
+            let doneMmsg = if u16(pw[i].fdOp) == ring.FD_OP_RECVMMSG { (pw[i].arg2 >> 16) & 0xffff } else { u64(0) }
+            let ackVal = if doneMmsg > 0 { doneMmsg } else { ~u64(3) } // -EINTR
             pw[i].used = 0
             core.proxyWaiterCount -= 1
             core.syncMuxWaiterCount()
-            sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, ~u64(3), 0) // -EINTR
+            sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, ackVal, 0)
             return
         }
     }
@@ -1698,11 +1701,13 @@ fn enqueueProxyWaiter(
     var until = deadlineTick
     if waitsOnSocket(fdOp, arg3) && sIdx >= 0 && sIdx < core.net.sockLoopEnd() {
         gen = core.net.sockPtrRo(sIdx)[0].ackTick
-        let t = core.net.sockTimes(pm, sIdx)
-        let ms = u32(if waitSends(fdOp) { t >> 32 } else { t & 0xffff_ffff })
-        if ms != 0 {
-            let now = core.ticksNow()
-            until = if ms == net.SOCK_TIME_AT_ONCE { now } else { now +% u64(ms) +% 1 }
+        if until == 0 {
+            let t = core.net.sockTimes(pm, sIdx)
+            let ms = u32(if waitSends(fdOp) { t >> 32 } else { t & 0xffff_ffff })
+            if ms != 0 {
+                let now = core.ticksNow()
+                until = if ms == net.SOCK_TIME_AT_ONCE { now } else { now +% u64(ms) +% 1 }
+            }
         }
     }
     // The sender's takenSeq now, if the caller has not been taken away since it asked. If it
@@ -1730,7 +1735,7 @@ fn enqueueProxyWaiter(
 
 // Is `rOp` a request that writes, whose answer may be EPIPE?
 fn isSendOp(rOp: u16): bool {
-    return rOp == ring.FD_OP_WRITE || rOp == ring.FD_OP_WRITEV || rOp == ring.FD_OP_SENDTO || rOp == ring.FD_OP_SENDMSG
+    return rOp == ring.FD_OP_WRITE || rOp == ring.FD_OP_WRITEV || rOp == ring.FD_OP_SENDTO || rOp == ring.FD_OP_SENDMSG || rOp == ring.FD_OP_SENDMMSG
 }
 
 fn completeLocalFdProxyAck(
@@ -1950,7 +1955,7 @@ fn answerAtMost(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, fdOp: u16, fdOrRe
     if fdOp == ring.FD_OP_EPOLL_WAIT {
         return syscall_net.epollAtMost(core, pm, int(fdOrResId), u64(lenOrFlags & 0x7fff_ffff))
     }
-    if fdOp == ring.FD_OP_RECVFROM || fdOp == ring.FD_OP_RECVMSG || (arg3 & 1) != 0 {
+    if fdOp == ring.FD_OP_RECVFROM || fdOp == ring.FD_OP_RECVMSG || fdOp == ring.FD_OP_RECVMMSG || (arg3 & 1) != 0 {
         return core.net.receiveAtMost(int(fdOrResId))
     }
     let fe = resolveProxyNonSockFe(core, pm, int((arg3 >> 32) & 0xffff), u64(fdOrResId), arg3)
@@ -2037,7 +2042,8 @@ fn tryRunProxyWaiter(
     txPeer: mut &ring.SpscRing,
     pm: arch.PhysMapper,
     w: tcb.ProxyWaiter,
-    now: u64
+    now: u64,
+    ioArg2: mut &u64
 ): bool {
     let op = u16(w.fdOp)
     let cr3 = w.cr3
@@ -2065,6 +2071,17 @@ fn tryRunProxyWaiter(
             return true
         }
         let res = syscall_net.proxySockSendMsg(core, pm, int(w.arg3), cr3, sIdx, w.arg1)
+        if res == ~u64(10) { return false }
+        sendFdProxyAck(core, txPeer, w.senderCore, w.seq, w.callerSlot, res, 0)
+        return true
+    }
+    if op == ring.FD_OP_SENDMMSG {
+        let sIdx = int(w.fdOrResId)
+        if isSockMigratedOrFree(core, sIdx) {
+            sendFdProxyAck(core, txPeer, w.senderCore, w.seq, w.callerSlot, 0, ring.FD_PROXY_AUX_RETRY_MIGRATED)
+            return true
+        }
+        let res = syscall_net.proxySockSendMmsg(core, pm, int(w.arg3 & 0xffff), cr3, sIdx, w.arg1, int(w.arg2 & 0xffff), w.senderCore, w.callerSlot, w.seq)
         if res == ~u64(10) { return false }
         sendFdProxyAck(core, txPeer, w.senderCore, w.seq, w.callerSlot, res, 0)
         return true
@@ -2190,6 +2207,27 @@ fn tryRunProxyWaiter(
         }
         return false
     }
+    if op == ring.FD_OP_RECVMMSG {
+        let sIdx = int(w.fdOrResId)
+        if isSockMigratedOrFree(core, sIdx) {
+            let done0 = (ioArg2 >> 16) & 0xffff
+            if done0 > 0 {
+                sendFdProxyAck(core, txPeer, w.senderCore, w.seq, w.callerSlot, done0, 0)
+            } else {
+                sendFdProxyAck(core, txPeer, w.senderCore, w.seq, w.callerSlot, 0, ring.FD_PROXY_AUX_RETRY_MIGRATED)
+            }
+            return true
+        }
+        let cnt = int(ioArg2 & 0xffff)
+        var doneCnt = int((ioArg2 >> 16) & 0xffff)
+        let r2 = syscall_net.proxySockRecvMmsg(core, pm, int(w.arg3 & 0xffff), cr3, sIdx, w.arg1, cnt, w.lenOrFlags & u32(0x7fff_ffff), false, timedOut, mut &doneCnt)
+        ioArg2 = u64(cnt) | (u64(doneCnt) << 16)
+        if r2 != ~u64(10) {
+            sendFdProxyAck(core, txPeer, w.senderCore, w.seq, w.callerSlot, r2, 0)
+            return true
+        }
+        return false
+    }
     if op == ring.FD_OP_CONNECT {
         let sIdx = int(w.fdOrResId)
         if sIdx < 0 || sIdx >= core.net.sockLoopEnd() {
@@ -2235,6 +2273,7 @@ pub fn serviceProxyWaiters(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing,
             let entry = pw[i]
             // Most passes find nothing for most waiters: those cost no hold.
             var done = false
+            var nextArg2 = entry.arg2
             if !isStillIdle(core, entry, now) {
                 let away = entry.cr3 != 0 && entry.senderCore != core.coreId
                 if away { holdCallerMemory(core, entry.cr3) } // the check is callerStillWaits
@@ -2244,9 +2283,12 @@ pub fn serviceProxyWaiters(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing,
                        entry.fdOrResId, entry.lenOrFlags, entry.arg1, entry.arg2, entry.arg3, mut &va, mut &n) {
                     syscall_net.askOwnerToPretouch(core, entry.cr3, va, n)
                 } else {
-                    done = tryRunProxyWaiter(core, txPeer, pm, entry, now)
+                    done = tryRunProxyWaiter(core, txPeer, pm, entry, now, mut &nextArg2)
                 }
                 if away { releaseCallerMemory(core) }
+            }
+            if !done && nextArg2 != entry.arg2 {
+                pw[i].arg2 = nextArg2
             }
             if done {
                 pw[i].used = 0
@@ -2257,7 +2299,8 @@ pub fn serviceProxyWaiters(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing,
                 }
             } else if entry.deadlineTick != 0 && now >= entry.deadlineTick && waitsOnSocket(u16(entry.fdOp), entry.arg3) {
                 // -EINPROGRESS: the connection goes on. -EAGAIN for the rest.
-                let late: u64 = if u16(entry.fdOp) == ring.FD_OP_CONNECT { ~u64(114) } else { ~u64(10) }
+                let doneMmsg = if u16(entry.fdOp) == ring.FD_OP_RECVMMSG { (nextArg2 >> 16) & 0xffff } else { u64(0) }
+                let late: u64 = if doneMmsg > 0 { doneMmsg } else if u16(entry.fdOp) == ring.FD_OP_CONNECT { ~u64(114) } else { ~u64(10) }
                 sendFdProxyAck(core, txPeer, entry.senderCore, entry.seq, entry.callerSlot, late, 0)
                 pw[i].used = 0
                 if core.proxyWaiterCount > 0 { core.proxyWaiterCount -= 1 }
@@ -4490,6 +4533,14 @@ fn handleFdProxyReq(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: ar
         handleFdProxyDatagramOp(core, txPeer, pm, senderCore, cmd.callerSlot, cmd.seq, fdOp, 0, cmd.fdOrResId, cmd.lenOrFlags, cmd.cr3, cmd.arg1, cmd.arg2, cmd.arg3)
         return
     }
+    if fdOp == ring.FD_OP_SENDMMSG {
+        handleFdProxySendMmsg(core, txPeer, pm, senderCore, cmd.callerSlot, cmd.seq, 0, cmd.fdOrResId, cmd.lenOrFlags, cmd.cr3, cmd.arg1, cmd.arg2, cmd.arg3)
+        return
+    }
+    if fdOp == ring.FD_OP_RECVMMSG {
+        handleFdProxyRecvMmsg(core, txPeer, pm, senderCore, cmd.callerSlot, cmd.seq, 0, cmd.fdOrResId, cmd.lenOrFlags, cmd.cr3, cmd.arg1, cmd.arg2, cmd.arg3)
+        return
+    }
     if fdOp == ring.FD_OP_POLL {
         let rawCnt = cmd.lenOrFlags & 0x7fff_ffff
         let cnt = if rawCnt > 4 { 4 } else { int(rawCnt) }
@@ -4565,6 +4616,84 @@ fn isStreamSock(core: &tcb.CoreLocal, sIdx: int): bool {
     if sIdx < 0 || sIdx >= core.net.sockLoopEnd() { return false }
     let k = core.net.sockPtrRo(sIdx)[0].sockKind
     return k == net.SOCK_KIND_TCP || k == net.SOCK_KIND_UNIX
+}
+
+fn handleFdProxySendMmsg(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper,
+    senderCore: byte,
+    callerSlot: u16,
+    seq: u32,
+    slaClass: byte,
+    fdOrResId: u32,
+    lenOrFlags: u32,
+    cr3: u64,
+    arg1: u64,
+    arg2: u64,
+    arg3: u64
+) {
+    let sIdx = int(fdOrResId)
+    if isSockMigratedOrFree(core, sIdx) {
+        core.sockMigForwards += 1
+        sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, 0, ring.FD_PROXY_AUX_RETRY_MIGRATED)
+        return
+    }
+    let cnt = int(arg2 & 0xffff)
+    let res = syscall_net.proxySockSendMmsg(core, pm, int(arg3 & 0xffff), cr3, sIdx, arg1, cnt, senderCore, callerSlot, seq)
+    if res == ~u64(10) && sIdx >= 0 && sIdx < core.net.sockLoopEnd() {
+        if (core.net.sockPtrRo(sIdx)[0].sockFlags & net.SOCK_F_MIGRATING) != 0 {
+            sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, 0, ring.FD_PROXY_AUX_RETRY_MIGRATED)
+            return
+        }
+        if (lenOrFlags & 0x40) == 0 && core.net.sockPtrRo(sIdx)[0].sockKind == net.SOCK_KIND_TCP &&
+           enqueueProxyWaiter(core, pm, senderCore, callerSlot, seq, ring.FD_OP_SENDMMSG, slaClass, fdOrResId, lenOrFlags, cr3, arg1, arg2, arg3, 0) {
+            return
+        }
+    }
+    sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, res, 0)
+}
+
+fn handleFdProxyRecvMmsg(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper,
+    senderCore: byte,
+    callerSlot: u16,
+    seq: u32,
+    slaClass: byte,
+    fdOrResId: u32,
+    lenOrFlags: u32,
+    cr3: u64,
+    arg1: u64,
+    arg2: u64,
+    arg3: u64
+) {
+    let sIdx = int(fdOrResId)
+    if isSockMigratedOrFree(core, sIdx) {
+        core.sockMigForwards += 1
+        sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, 0, ring.FD_PROXY_AUX_RETRY_MIGRATED)
+        return
+    }
+    let mFl = lenOrFlags & 0x7fff_ffff
+    let nonBlock = (lenOrFlags & 0x8000_0000) != 0 || (mFl & 0x40) != 0
+    let cnt = int(arg2 & 0xffff)
+    var doneCnt = 0
+    let res = syscall_net.proxySockRecvMmsg(core, pm, int(arg3 & 0xffff), cr3, sIdx, arg1, cnt, mFl, nonBlock, false, mut &doneCnt)
+    if res == ~u64(10) && !nonBlock {
+        let tmoMs = arg3 >> 32
+        var dl: u64 = 0
+        if tmoMs != 0 {
+            let n = core.ticksNow() + tmoMs + 1
+            dl = if n == 0 { u64(1) } else { n }
+        }
+        let nextArg2 = u64(cnt) | (u64(doneCnt) << 16)
+        if !enqueueProxyWaiter(core, pm, senderCore, callerSlot, seq, ring.FD_OP_RECVMMSG, slaClass, fdOrResId, mFl, cr3, arg1, nextArg2, arg3 & 0xffff, dl) {
+            sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, if doneCnt > 0 { u64(doneCnt) } else { ~u64(10) }, 0)
+        }
+        return
+    }
+    sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, res, 0)
 }
 
 fn handleFdProxyDatagramOp(
@@ -5126,19 +5255,21 @@ fn abortMigratedExecSlot(
 fn requeueRemoteLexFsExecveShebang(
     core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: arch.PhysMapper,
     callerSlot: int, bPhys: u64, cr3: u64, depth: int, migFlag: u32,
-    execPath: &[byte], outScPhys: u64, outArgc: int, outEnvc: int
+    execPath: &[byte]
 ) {
-    var me = vfs.emptyMountEntry()
+    var targetId = byte(0)
+    var targetCore = byte(0)
+    var targetSlot = byte(0)
+    var relStart = 0
     var shebangErr: u64 = 0
+    let reqArr = pm.sliceMut[lexfs.LexFsReq](bPhys, 1)
+    let outScPhys = reqArr[0].arg0
     if depth >= 4 {
         shebangErr = ~u64(39)
-    } else if !fdops.lookupLexFsMount(core, pm, execPath, mut &me) || me.ownerCore == core.coreId {
+    } else if !fdops.lookupLexFsExecTarget(core, pm, execPath, mut &targetId, mut &targetCore, mut &targetSlot, mut &relStart) || targetCore == core.coreId {
         shebangErr = ~u64(1)
     } else {
-        let mpLen = int(me.pathLen)
-        let plen = len(execPath)
-        let relInterp = if plen <= mpLen + 1 { &execPath[plen..plen] } else { &execPath[(mpLen + 1)..plen] }
-        let reqArr = pm.sliceMut[lexfs.LexFsReq](bPhys, 1)
+        let relInterp = &execPath[relStart..len(execPath)]
         reqArr[0].reqKind = lexfs.REQ_EXECVE
         reqArr[0].op = lexfs.OP_STAT
         reqArr[0].phase = byte(0)
@@ -5146,12 +5277,9 @@ fn requeueRemoteLexFsExecveShebang(
         reqArr[0].offset = u64(0)
         reqArr[0].length = u64(0)
         reqArr[0].done = u64(0)
-        reqArr[0].lexfsId = me.lexfsId
-        reqArr[0].ownerCore = me.ownerCore
-        reqArr[0].ownerSlot = me.ownerSlot
-        reqArr[0].arg0 = outScPhys
-        reqArr[0].dirfd2Ino = u32(outArgc)
-        reqArr[0].mode = u32(outEnvc)
+        reqArr[0].lexfsId = targetId
+        reqArr[0].ownerCore = targetCore
+        reqArr[0].ownerSlot = targetSlot
         reqArr[0].flags = u32(depth + 1) | migFlag
         reqArr[0].callerCr3 = cr3
         reqArr[0].pathPagePhys = u64(0)
@@ -5162,18 +5290,18 @@ fn requeueRemoteLexFsExecveShebang(
             shebangErr = ~u64(11)
         } else {
             let p1Phys = reqArr[0].pathPagePhys
-            let isLeaderOnOwner = core.tcbPtrRo(callerSlot)[0].fdTableL0Phys != 0 && core.tcbPtrRo(callerSlot)[0].leaderCore == me.ownerCore
+            let isLeaderOnOwner = core.tcbPtrRo(callerSlot)[0].fdTableL0Phys != 0 && core.tcbPtrRo(callerSlot)[0].leaderCore == targetCore
             let lSlot = if isLeaderOnOwner { core.tcbPtrRo(callerSlot)[0].fdLeaderIdx } else { u16(callerSlot) }
             let seq = core.fdProxySeq
             core.fdProxySeq = seq +% 1
             core.tcbPtr(callerSlot)[0].proxyReqSeq = seq
-            core.tcbPtr(callerSlot)[0].proxyWaitCore = me.ownerCore
+            core.tcbPtr(callerSlot)[0].proxyWaitCore = targetCore
             core.tcbPtr(callerSlot)[0].proxyOp = ring.FD_OP_LEXFS_REQ
             core.tcbPtr(callerSlot)[0].proxyBouncePhys = bPhys
             core.parkTask(callerSlot, tcb.SyscallCont.WaitFdProxy {
                 userBufVa: p1Phys, userBufVa2: 0, reqOp: ring.FD_OP_LEXFS_REQ, outLen: 0, dirWriteToUser: false
             })
-            sendToCore(core, txPeer, me.ownerCore, ring.KernelMsg.fdProxyReq(core.coreId, ring.FdProxyReqCmd{
+            sendToCore(core, txPeer, targetCore, ring.KernelMsg.fdProxyReq(core.coreId, ring.FdProxyReqCmd{
                 cr3: cr3, arg1: bPhys, arg2: 0, arg3: u64(lSlot),
                 seq: seq, fdOrResId: u32(lSlot), lenOrFlags: if isLeaderOnOwner { u32(0) } else { u32(1) },
                 callerSlot: u16(callerSlot), fdOp: ring.FD_OP_LEXFS_REQ
@@ -5194,13 +5322,10 @@ fn requeueRemoteLexFsExecveShebang(
 fn tryPrepareRemoteLexFsExecve(
     core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: arch.PhysMapper,
     senderCore: byte, callerSlot: int, retRax: u64, auxVal: u64, uVa1: u64, uVa2: u64, bPhys: u64,
-    outLoaded: mut &elf.LoadedElf, outExecPath: mut &[byte], outExecLen: mut &int, outIsMig: mut &bool
+    outLoaded: mut &elf.LoadedElf, outExecPath: &[byte], outExecLen: mut &int, outIsMig: mut &bool
 ): bool {
     let reqArr = pm.sliceMut[lexfs.LexFsReq](bPhys, 1)
     let isize = int(retRax)
-    let prevScPhys = reqArr[0].arg0
-    let prevArgc = int(reqArr[0].dirfd2Ino)
-    let prevEnvc = int(reqArr[0].mode)
     let depth = int(reqArr[0].flags & u32(0xf))
     let migFlag = reqArr[0].flags & u32(0x80)
     outIsMig = migFlag != 0
@@ -5211,25 +5336,13 @@ fn tryPrepareRemoteLexFsExecve(
     if uVa1 != 0 { core.pool.freeFrame(pm, uVa1) }
     if uVa2 != 0 { core.pool.freeFrame(pm, uVa2) }
 
-    var outScPhys: u64 = 0
-    var outArgc = 0
-    var outEnvc = 0
+    reqArr[0].length = retRax
     let isZeroCopy = (auxVal & u64(1)) != 0
-    let st = if isZeroCopy {
-        prepareLexFsExecveFromDir(
-            core, pm, callerSlot, lid, &relBuf[0..rLen], auxVal & ~u64(1), u64(isize), cr3,
-            prevScPhys, prevArgc, prevEnvc,
-            outLoaded, outExecPath, outExecLen,
-            mut &outScPhys, mut &outArgc, mut &outEnvc
-        )
-    } else {
-        prepareLexFsExecveFromBuf(
-            core, pm, callerSlot, lid, &relBuf[0..rLen], auxVal, isize, cr3,
-            prevScPhys, prevArgc, prevEnvc,
-            outLoaded, outExecPath, outExecLen,
-            mut &outScPhys, mut &outArgc, mut &outEnvc
-        )
-    }
+    let imgPhys = if isZeroCopy { auxVal & ~u64(1) } else { auxVal }
+    let st = prepareLexFsExecveImg(
+        core, pm, callerSlot, lid, &relBuf[0..rLen], imgPhys, isZeroCopy, mut &reqArr[0],
+        outLoaded, outExecLen
+    )
 
     if isZeroCopy {
         sendFreeFramesMsg(core, txPeer, senderCore, auxVal, 0)
@@ -5240,7 +5353,7 @@ fn tryPrepareRemoteLexFsExecve(
     if st == ~u64(99) {
         requeueRemoteLexFsExecveShebang(
             core, txPeer, pm, callerSlot, bPhys, cr3, depth, migFlag,
-            &outExecPath[0..outExecLen], outScPhys, outArgc, outEnvc
+            &outExecPath[0..outExecLen]
         )
         return false
     }
@@ -7484,7 +7597,11 @@ fn handleMigrateExecMsg(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm
                 return
             }
         }
-        requeueRemoteLexFsExecveShebang(core, txPeer, pm, slot, bPhys, 0, 0, u32(0x80), &execPathBuf[0..execPathLen], scPhys, argc, hEnvc)
+        let reqArr = pm.sliceMut[lexfs.LexFsReq](bPhys, 1)
+        reqArr[0].arg0 = scPhys
+        reqArr[0].dirfd2Ino = u32(argc)
+        reqArr[0].mode = u32(hEnvc)
+        requeueRemoteLexFsExecveShebang(core, txPeer, pm, slot, bPhys, 0, 0, u32(0x80), &execPathBuf[0..execPathLen])
         return
     }
     core.pool.freeFrame(pm, scPhys)
@@ -8430,7 +8547,13 @@ pub fn resumeActiveSlotDirect(core: mut &tcb.CoreLocal, masked: int): never {
             arch.resumeTcbRaw(arch.addrOf[tcb.CoreLocal](core), u64(6))
         }
         // The descriptor has come to mean something else: the call is not made again.
-        core.tcbPtr(masked)[0].regs.rax = ~u64(8) // -EBADF
+        let doneMmsg = if core.tcbPtrRo(masked)[0].parkedSysno == 299 { core.tcbPtrRo(masked)[0].proxyStatus } else { 0 }
+        if doneMmsg > 0 {
+            core.tcbPtr(masked)[0].proxyStatus = 0
+            core.tcbPtr(masked)[0].regs.rax = u64(doneMmsg)
+        } else {
+            core.tcbPtr(masked)[0].regs.rax = ~u64(8) // -EBADF
+        }
     }
     if core.nativeRing.active && core.nativeRing.ownerTcbIdx == byte(masked) {
         let stillInFlight = (arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.freeSlotMask != 0xffff_ffff) ||
@@ -10627,67 +10750,66 @@ pub type ExecArgsScratch = value record {
     pub envpLens: [64]u16
 }
 
-pub fn prepareLexFsExecveFromBuf(
+pub fn formatProcSelfFd(fd: u64, dst: mut &[byte]): int {
+    let prefix: &str = "/proc/self/fd/"
+    let pb = prefix.bytes()
+    var pos = 0
+    for i in 0..len(pb) {
+        if pos < len(dst) { dst[pos] = pb[i]; pos += 1 }
+    }
+    var tmp: [20]byte = [0; 20]
+    var n = 0
+    var v = fd
+    if v == 0 {
+        tmp[0] = byte('0')
+        n = 1
+    } else {
+        while v > 0 && n < 20 {
+            tmp[n] = byte('0') + byte(v % 10)
+            v = v / 10
+            n += 1
+        }
+    }
+    var k = n - 1
+    while k >= 0 {
+        if pos < len(dst) { dst[pos] = tmp[k]; pos += 1 }
+        k -= 1
+    }
+    if pos < len(dst) { dst[pos] = 0 }
+    return pos
+}
+
+fn copyExecArgsFromTask(
+    core: &tcb.CoreLocal, pm: arch.PhysMapper, cIdx: int, cr3: u64,
+    defaultPath: &[byte], sc: mut &ExecArgsScratch, outArgc: mut &int, outEnvc: mut &int
+): bool {
+    let tr = core.tcbPtrRo(cIdx)[0].regs
+    let argvVa = if tr.rax == 322 { tr.rdx } else { tr.rsi }
+    let envpVa = if tr.rax == 322 { tr.r10 } else { tr.rdx }
+    let argcRes = uaccess.copyUserStrArray(pm, cr3, argvVa, mut &sc.argvBuf, mut &sc.argvLens)
+    let envcRes = uaccess.copyUserStrArray(pm, cr3, envpVa, mut &sc.envpBuf, mut &sc.envpLens)
+    if argcRes < 0 || envcRes < 0 { return false }
+    var argc = int(argcRes)
+    if argc == 0 {
+        let take = if len(defaultPath) > 2048 { 2048 } else { len(defaultPath) }
+        for k in 0..take { sc.argvBuf[k] = defaultPath[k] }
+        sc.argvLens[0] = u16(take)
+        argc = 1
+    }
+    outArgc = argc
+    outEnvc = int(envcRes)
+    return true
+}
+
+fn formatLexFsExecPath(
     core: mut &tcb.CoreLocal, pm: arch.PhysMapper, cIdx: int,
-    lexfsId: byte, relSlice: &[byte], bufPhys: u64, isize: int, cr3: u64,
-    prevScPhys: u64, prevArgc: int, prevEnvc: int,
-    outLoaded: mut &elf.LoadedElf, outPathBuf: mut &[byte], outPathLen: mut &int,
-    outScPhys: mut &u64, outArgc: mut &int, outEnvc: mut &int
-): u64 {
-    let normBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(0) * 4096, 4096)
-    var normLen = fdops.formatMountCwd(core, pm, lexfsId, relSlice, normBuf)
-    normLen = fdops.stripChrootPrefix(core, pm, cIdx, normBuf, normLen)
-    var loadOk = false
-    var loadErr: u64 = ~u64(11)
-    outPathLen = normLen
-    var scPhys: u64 = prevScPhys
-    var argc = prevArgc
-    var envc = prevEnvc
-    if scPhys == 0 {
-        match core.pool.allocZeroed(pm) {
-            Some(p) { scPhys = p }
-            None {}
-        }
+    lexfsId: byte, relSlice: &[byte], emptyFdTag: u64, normBuf: mut &[byte]
+): int {
+    if (emptyFdTag >> 63) != 0 {
+        return formatProcSelfFd(emptyFdTag & ((u64(1) << 63) - 1), normBuf)
     }
-    if scPhys != 0 {
-        let sc = pm.sliceMut[ExecArgsScratch](scPhys, 1)
-        var argsOk = true
-        if prevScPhys == 0 {
-            loadErr = ~u64(13)
-            let argcRes = uaccess.copyUserStrArray(pm, cr3, core.tcbPtr(cIdx)[0].regs.rsi, mut &sc[0].argvBuf, mut &sc[0].argvLens)
-            let envcRes = uaccess.copyUserStrArray(pm, cr3, core.tcbPtr(cIdx)[0].regs.rdx, mut &sc[0].envpBuf, mut &sc[0].envpLens)
-            if argcRes < 0 || envcRes < 0 {
-                argsOk = false
-            } else {
-                argc = int(argcRes)
-                if argc == 0 {
-                    let take = if normLen > 2048 { 2048 } else { normLen }
-                    for k in 0..take { sc[0].argvBuf[k] = normBuf[k] }
-                    sc[0].argvLens[0] = u16(take)
-                    argc = 1
-                }
-                envc = int(envcRes)
-            }
-        }
-        if argsOk {
-            loadOk = loadExecImageFromScratch(
-                core, pm, cIdx, pm.sliceMut[byte](bufPhys, isize), &normBuf[0..normLen],
-                mut &sc[0], mut &argc, envc,
-                outLoaded, outPathBuf, outPathLen, mut &loadErr
-            )
-        }
-    }
-    if !loadOk && loadErr == ~u64(99) && scPhys != 0 {
-        outScPhys = scPhys
-        outArgc = argc
-        outEnvc = envc
-        return ~u64(99)
-    }
-    if scPhys != 0 {
-        core.pool.freeFrame(pm, scPhys)
-    }
-    outScPhys = 0
-    return if loadOk { u64(0) } else { loadErr }
+    let l0 = fdops.formatMountCwd(core, pm, lexfsId, relSlice, normBuf)
+    return fdops.stripChrootPrefix(core, pm, cIdx, normBuf, l0)
 }
 
 fn loadElfDirFromScratch(
@@ -10731,26 +10853,26 @@ fn loadElfDirFromScratch(
     return ok
 }
 
-pub fn prepareLexFsExecveFromDir(
+pub fn prepareLexFsExecveImg(
     core: mut &tcb.CoreLocal, pm: arch.PhysMapper, cIdx: int,
-    lexfsId: byte, relSlice: &[byte], dirPhys: u64, fileSize: u64, cr3: u64,
-    prevScPhys: u64, prevArgc: int, prevEnvc: int,
-    outLoaded: mut &elf.LoadedElf, outPathBuf: mut &[byte], outPathLen: mut &int,
-    outScPhys: mut &u64, outArgc: mut &int, outEnvc: mut &int
+    lexfsId: byte, relSlice: &[byte], imgPhys: u64, isZeroCopy: bool,
+    req: mut &lexfs.LexFsReq,
+    outLoaded: mut &elf.LoadedElf, outPathLen: mut &int
 ): u64 {
     let normBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(0) * 4096, 4096)
-    var normLen = fdops.formatMountCwd(core, pm, lexfsId, relSlice, normBuf)
-    normLen = fdops.stripChrootPrefix(core, pm, cIdx, normBuf, normLen)
+    let outPathBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(2) * 4096, 512)
+    let emptyFdTag = if req.ino != 0 && len(relSlice) == 0 { (u64(1) << 63) | u64(req.fd) } else { u64(0) }
+    let cr3 = if req.callerCr3 != 0 { req.callerCr3 } else { core.tcbPtrRo(cIdx)[0].regs.cr3 }
+    let normLen = formatLexFsExecPath(core, pm, cIdx, lexfsId, relSlice, emptyFdTag, normBuf)
     let copyN = if normLen > len(outPathBuf) { len(outPathBuf) } else { normLen }
     for i in 0..copyN { outPathBuf[i] = normBuf[i] }
     outPathLen = copyN
-    let dir = pm.sliceMut[u64](dirPhys, 512)
-    let fetchPages = int(dir[510])
     var loadOk = false
     var loadErr: u64 = ~u64(11)
+    let prevScPhys = req.arg0
     var scPhys: u64 = prevScPhys
-    var argc = prevArgc
-    var envc = prevEnvc
+    var argc = int(req.dirfd2Ino)
+    var envc = int(req.mode)
     if scPhys == 0 {
         match core.pool.allocZeroed(pm) {
             Some(p) { scPhys = p }
@@ -10762,30 +10884,130 @@ pub fn prepareLexFsExecveFromDir(
         var argsOk = true
         if prevScPhys == 0 {
             loadErr = ~u64(13)
-            let argcRes = uaccess.copyUserStrArray(pm, cr3, core.tcbPtr(cIdx)[0].regs.rsi, mut &sc[0].argvBuf, mut &sc[0].argvLens)
-            let envcRes = uaccess.copyUserStrArray(pm, cr3, core.tcbPtr(cIdx)[0].regs.rdx, mut &sc[0].envpBuf, mut &sc[0].envpLens)
-            if argcRes < 0 || envcRes < 0 {
-                argsOk = false
-            } else {
-                argc = int(argcRes)
-                if argc == 0 {
-                    let take = if normLen > 2048 { 2048 } else { normLen }
-                    for k in 0..take { sc[0].argvBuf[k] = normBuf[k] }
-                    sc[0].argvLens[0] = u16(take)
-                    argc = 1
-                }
-                envc = int(envcRes)
-            }
+            argsOk = copyExecArgsFromTask(core, pm, cIdx, cr3, &normBuf[0..normLen], mut &sc[0], mut &argc, mut &envc)
         }
         if argsOk {
-            loadOk = loadElfDirFromScratch(
-                core, pm, dirPhys, fetchPages, fileSize,
-                &sc[0], argc, envc, outLoaded, mut &loadErr
-            )
+            if isZeroCopy {
+                let dir = pm.sliceMut[u64](imgPhys, 512)
+                loadOk = loadElfDirFromScratch(
+                    core, pm, imgPhys, int(dir[510]), req.length,
+                    &sc[0], argc, envc, outLoaded, mut &loadErr
+                )
+            } else {
+                let img = pm.sliceMut[byte](imgPhys, int(req.length))
+                let isCloEmpty = (emptyFdTag >> 63) != 0 && (req.flags & u32(0x200)) != 0
+                if isCloEmpty && len(img) >= 2 && img[0] == byte('#') && img[1] == byte('!') {
+                    loadErr = ~u64(1)
+                } else {
+                    loadOk = loadExecImageFromScratch(
+                        core, pm, cIdx, img, &normBuf[0..normLen],
+                        mut &sc[0], mut &argc, envc,
+                        outLoaded, outPathBuf, outPathLen, mut &loadErr
+                    )
+                }
+            }
         }
     }
+    if !isZeroCopy && !loadOk && loadErr == ~u64(99) && scPhys != 0 {
+        req.arg0 = scPhys
+        req.dirfd2Ino = u32(argc)
+        req.mode = u32(envc)
+        return ~u64(99)
+    }
     if scPhys != 0 { core.pool.freeFrame(pm, scPhys) }
-    outScPhys = 0
+    req.arg0 = 0
+    return if loadOk { u64(0) } else { loadErr }
+}
+
+fn allocAndCopyExecArgs(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper, cr3: u64,
+    pSlice: &[byte], argvVa: u64, envpVa: u64,
+    outScPhys: mut &u64, outArgc: mut &int, outEnvc: mut &int
+): u64 {
+    var scPhys: u64 = 0
+    match core.pool.allocZeroed(pm) {
+        Some(p) { scPhys = p }
+        None    { return ~u64(11) }
+    }
+    let sc = pm.sliceMut[ExecArgsScratch](scPhys, 1)
+    let argcRes = uaccess.copyUserStrArray(pm, cr3, argvVa, mut &sc[0].argvBuf, mut &sc[0].argvLens)
+    if argcRes < 0 { core.pool.freeFrame(pm, scPhys); return u64(0) -% u64(-argcRes) }
+    var argc: int = int(argcRes)
+    if argc == 0 {
+        let take = if len(pSlice) > 2048 { 2048 } else { len(pSlice) }
+        for k in 0..take { sc[0].argvBuf[k] = pSlice[k] }
+        sc[0].argvLens[0] = u16(take)
+        argc = 1
+    }
+    let envcRes = uaccess.copyUserStrArray(pm, cr3, envpVa, mut &sc[0].envpBuf, mut &sc[0].envpLens)
+    if envcRes < 0 { core.pool.freeFrame(pm, scPhys); return u64(0) -% u64(-envcRes) }
+    outScPhys = scPhys
+    outArgc = argc
+    outEnvc = int(envcRes)
+    return 0
+}
+
+fn loadVfsExecBuf(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, img: &[byte], pSlice: &[byte],
+    isCloexec: bool, sc: mut &ExecArgsScratch, argc: mut &int, envc: int,
+    outLoaded: mut &elf.LoadedElf, outPathBuf: mut &[byte], outPathLen: mut &int, outErr: mut &u64
+): bool {
+    if isCloexec && len(img) >= 2 && img[0] == byte('#') && img[1] == byte('!') {
+        outErr = ~u64(1)
+        return false
+    }
+    return loadExecImageFromScratch(core, pm, idx, img, pSlice, sc, argc, envc, outLoaded, outPathBuf, outPathLen, outErr)
+}
+
+fn loadFromVfsNode(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, vIdxTag: int, pSlice: &[byte],
+    sc: mut &ExecArgsScratch, argc: mut &int, envc: int,
+    outLoaded: mut &elf.LoadedElf, outPathBuf: mut &[byte], outPathLen: mut &int, outErr: mut &u64
+): bool {
+    let isCloexec = (vIdxTag & 0x4000_0000) != 0
+    let vIdx = vIdxTag & ~0x4000_0000
+    let vNode = core.vfs.nodesRo()[vIdx]
+    if vNode.isDir { outErr = ~u64(12); return false }
+    if vNode.isSymlink { outErr = ~u64(39); return false }
+    if !vfs.dacCheck(core.tcbPtrRo(idx)[0].euid, core.tcbPtrRo(idx)[0].egid, vNode.uid, vNode.gid, vNode.mode, 1) {
+        outErr = ~u64(12)
+        return false
+    }
+    if vNode.size == 0 || vNode.dataAddr == 0 { outErr = ~u64(7); return false }
+    if vNode.isInitrd {
+        let img = arch.bootModuleSlice(vNode.dataAddr, u64(vNode.size))
+        return loadVfsExecBuf(core, pm, idx, img, pSlice, isCloexec, sc, argc, envc, outLoaded, outPathBuf, outPathLen, outErr)
+    }
+    if vNode.isPaged {
+        let vsz = int(vNode.size)
+        let vpages = (vsz + 4095) / 4096
+        match core.pool.allocContiguousZeroed(pm, vpages) {
+            Some(tmpP) {
+                let img = pm.sliceMut[byte](tmpP, vsz)
+                let _r = core.vfs.readFile(pm, vIdx, 0, img)
+                let ok = loadVfsExecBuf(core, pm, idx, img, pSlice, isCloexec, sc, argc, envc, outLoaded, outPathBuf, outPathLen, outErr)
+                for p in 0..vpages { core.pool.freeFrame(pm, tmpP + u64(p) * pmm.PAGE_SIZE) }
+                return ok
+            }
+            None { outErr = ~u64(11); return false }
+        }
+    }
+    let img = pm.sliceMut[byte](vNode.dataAddr, int(vNode.size))
+    return loadVfsExecBuf(core, pm, idx, img, pSlice, isCloexec, sc, argc, envc, outLoaded, outPathBuf, outPathLen, outErr)
+}
+
+fn finishPrepareExecResult(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper, scPhys: u64,
+    loadOk: bool, loadErr: u64, argc: int, envc: int,
+    outScPhys: mut &u64, outArgc: mut &int, outEnvc: mut &int
+): u64 {
+    if !loadOk && loadErr == ~u64(99) {
+        outScPhys = scPhys
+        outArgc = argc
+        outEnvc = envc
+        return ~u64(99)
+    }
+    core.pool.freeFrame(pm, scPhys)
     return if loadOk { u64(0) } else { loadErr }
 }
 
@@ -10805,50 +11027,16 @@ pub fn prepareExecveSync(
 ): u64 {
     let cr3 = core.tcbPtr(idx)[0].regs.cr3
     var scPhys: u64 = 0
-    match core.pool.allocZeroed(pm) {
-        Some(p) { scPhys = p }
-        None    { return ~u64(11) }
-    }
+    var argc = 0
+    var envc = 0
+    let argErr = allocAndCopyExecArgs(core, pm, cr3, pSlice, a2, a3, mut &scPhys, mut &argc, mut &envc)
+    if argErr != 0 { return argErr }
     let sc = pm.sliceMut[ExecArgsScratch](scPhys, 1)
-    let argcRes = uaccess.copyUserStrArray(pm, cr3, a2, mut &sc[0].argvBuf, mut &sc[0].argvLens)
-    if argcRes < 0 { core.pool.freeFrame(pm, scPhys); return u64(0) -% u64(-argcRes) }
-    var argc: int = int(argcRes)
-    if argc == 0 {
-        let take = if len(pSlice) > 2048 { 2048 } else { len(pSlice) }
-        for k in 0..take { sc[0].argvBuf[k] = pSlice[k] }
-        sc[0].argvLens[0] = u16(take)
-        argc = 1
-    }
-    let envcRes = uaccess.copyUserStrArray(pm, cr3, a3, mut &sc[0].envpBuf, mut &sc[0].envpLens)
-    if envcRes < 0 { core.pool.freeFrame(pm, scPhys); return u64(0) -% u64(-envcRes) }
-    let envc: int = int(envcRes)
     var loadOk = false
     var loadErr: u64 = ~u64(1)
     let vIdx = core.vfs.find(pSlice)
     if vIdx >= 0 {
-        let vNode = core.vfs.nodesRo()[vIdx]
-        if vNode.isDir { loadErr = ~u64(12) }
-        else if !vfs.dacCheck(core.tcbPtrRo(idx)[0].euid, core.tcbPtrRo(idx)[0].egid, vNode.uid, vNode.gid, vNode.mode, 1) { loadErr = ~u64(12) }
-        else if vNode.size == 0 || vNode.dataAddr == 0 { loadErr = ~u64(7) }
-        else if core.vfs.nodes()[vIdx].isInitrd {
-            let img = arch.bootModuleSlice(core.vfs.nodes()[vIdx].dataAddr, u64(core.vfs.nodes()[vIdx].size))
-            loadOk = loadExecImageFromScratch(core, pm, idx, img, pSlice, mut &sc[0], mut &argc, envc, outLoaded, outPathBuf, outPathLen, mut &loadErr)
-        } else if core.vfs.nodes()[vIdx].isPaged {
-            let vsz = int(core.vfs.nodes()[vIdx].size)
-            let vpages = (vsz + 4095) / 4096
-            match core.pool.allocContiguousZeroed(pm, vpages) {
-                Some(tmpP) {
-                    let img = pm.sliceMut[byte](tmpP, vsz)
-                    let _r = core.vfs.readFile(pm, vIdx, 0, img)
-                    loadOk = loadExecImageFromScratch(core, pm, idx, img, pSlice, mut &sc[0], mut &argc, envc, outLoaded, outPathBuf, outPathLen, mut &loadErr)
-                    for p in 0..vpages { core.pool.freeFrame(pm, tmpP + u64(p) * pmm.PAGE_SIZE) }
-                }
-                None { loadErr = ~u64(11) }
-            }
-        } else {
-            let img = pm.sliceMut[byte](core.vfs.nodes()[vIdx].dataAddr, int(core.vfs.nodes()[vIdx].size))
-            loadOk = loadExecImageFromScratch(core, pm, idx, img, pSlice, mut &sc[0], mut &argc, envc, outLoaded, outPathBuf, outPathLen, mut &loadErr)
-        }
+        loadOk = loadFromVfsNode(core, pm, idx, vIdx, pSlice, mut &sc[0], mut &argc, envc, outLoaded, outPathBuf, outPathLen, mut &loadErr)
     } else {
         var modVaddr: u64 = 0
         var modSize: u64  = 0
@@ -10860,14 +11048,116 @@ pub fn prepareExecveSync(
             loadOk = loadExecImageFromScratch(core, pm, idx, modBytes, pSlice, mut &sc[0], mut &argc, envc, outLoaded, outPathBuf, outPathLen, mut &loadErr)
         }
     }
-    if !loadOk && loadErr == ~u64(99) {
-        outScPhys = scPhys
-        outArgc = argc
-        outEnvc = envc
-        return ~u64(99)
+    return finishPrepareExecResult(core, pm, scPhys, loadOk, loadErr, argc, envc, outScPhys, outArgc, outEnvc)
+}
+
+pub fn prepareExecveVfsFd(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    idx: int,
+    vIdxTag: int,
+    argvVa: u64,
+    envpVa: u64,
+    outLoaded: mut &elf.LoadedElf,
+    outPathBuf: mut &[byte],
+    outPathLen: mut &int,
+    outScPhys: mut &u64,
+    outArgc: mut &int,
+    outEnvc: mut &int
+): u64 {
+    let vIdx = vIdxTag & ~0x4000_0000
+    if vIdx < 0 || vIdx >= vfs.VFS_MAX_NODES || !core.vfs.nodesRo()[vIdx].used {
+        return ~u64(8) // -EBADF
     }
-    core.pool.freeFrame(pm, scPhys)
-    return if loadOk { u64(0) } else { loadErr }
+    let vNode = core.vfs.nodesRo()[vIdx]
+    if vNode.isDir { return ~u64(12) }
+    if vNode.isSymlink { return ~u64(39) }
+    if !vfs.dacCheck(core.tcbPtrRo(idx)[0].euid, core.tcbPtrRo(idx)[0].egid, vNode.uid, vNode.gid, vNode.mode, 1) {
+        return ~u64(12)
+    }
+    var pBuf: [64]byte = [0; 64]
+    let pLen0 = int(vNode.pathLen)
+    let pTake = if pLen0 > 63 { 63 } else { pLen0 }
+    for i in 0..pTake { pBuf[i] = vNode.path[i] }
+    let pLen = fdops.stripChrootPrefix(core, pm, idx, mut &pBuf, pTake)
+    let pSlice = &pBuf[0..pLen]
+    let cr3 = core.tcbPtr(idx)[0].regs.cr3
+    var scPhys: u64 = 0
+    var argc = 0
+    var envc = 0
+    let argErr = allocAndCopyExecArgs(core, pm, cr3, pSlice, argvVa, envpVa, mut &scPhys, mut &argc, mut &envc)
+    if argErr != 0 { return argErr }
+    let sc = pm.sliceMut[ExecArgsScratch](scPhys, 1)
+    var loadErr: u64 = ~u64(1)
+    let loadOk = loadFromVfsNode(core, pm, idx, vIdxTag, pSlice, mut &sc[0], mut &argc, envc, outLoaded, outPathBuf, outPathLen, mut &loadErr)
+    return finishPrepareExecResult(core, pm, scPhys, loadOk, loadErr, argc, envc, outScPhys, outArgc, outEnvc)
+}
+
+pub fn prepareExecveMemfd(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    idx: int,
+    fdNum: u64,
+    mIdxRaw: int,
+    isCloexec: bool,
+    argvVa: u64,
+    envpVa: u64,
+    outLoaded: mut &elf.LoadedElf,
+    outPathBuf: mut &[byte],
+    outPathLen: mut &int,
+    outScPhys: mut &u64,
+    outArgc: mut &int,
+    outEnvc: mut &int
+): u64 {
+    let l0 = core.tcbPtrRo(idx)[0].fdTableL0Phys
+    let lCore = core.tcbPtrRo(idx)[0].leaderCore
+    let mfPhys = if l0 != 0 && lCore != core.coreId && core.dynArenaBase != 0 {
+        core.remoteCoreRo(int(lCore))[0].memfdTablePhys
+    } else {
+        core.memfdTablePhys
+    }
+    if mfPhys == 0 { return ~u64(8) }
+    let mIdx = mIdxRaw & tcb.MEMFD_MASK
+    let slot = pm.sliceMut[memfd.MemFdSlot](mfPhys, tcb.MAX_MEMFDS)[mIdx]
+    if !slot.used { return ~u64(8) }
+    if (slot.flags & byte(memfd.MFD_NOEXEC_SEAL)) != 0 { return ~u64(12) } // -EACCES
+    if slot.size == 0 || slot.frameListPhys == 0 { return ~u64(7) } // -ENOEXEC
+
+    var pBuf: [36]byte = [0; 36]
+    let pLen = formatProcSelfFd(fdNum, mut &pBuf)
+    let pSlice = &pBuf[0..pLen]
+    let cr3 = core.tcbPtr(idx)[0].regs.cr3
+    var scPhys: u64 = 0
+    var argc = 0
+    var envc = 0
+    let argErr = allocAndCopyExecArgs(core, pm, cr3, pSlice, argvVa, envpVa, mut &scPhys, mut &argc, mut &envc)
+    if argErr != 0 { return argErr }
+    let sc = pm.sliceMut[ExecArgsScratch](scPhys, 1)
+    let msz = int(slot.size)
+    let vpages = (msz + 4095) / 4096
+    var loadOk = false
+    var loadErr: u64 = ~u64(11)
+    match core.pool.allocContiguousZeroed(pm, vpages) {
+        Some(tmpP) {
+            let frames = pm.sliceMut[u64](slot.frameListPhys, memfd.MEMFD_MAX_PAGES)
+            for p in 0..vpages {
+                if p < int(slot.numPages) && frames[p] != 0 {
+                    let src = pm.sliceMut[u64](frames[p], 512)
+                    let dst = pm.sliceMut[u64](tmpP + u64(p) * pmm.PAGE_SIZE, 512)
+                    for w in 0..512 { dst[w] = src[w] }
+                }
+            }
+            let img = pm.sliceMut[byte](tmpP, msz)
+            if isCloexec && msz >= 2 && img[0] == byte('#') && img[1] == byte('!') {
+                loadErr = ~u64(1) // -ENOENT: O_CLOEXEC script fd unavailable to interpreter
+            } else {
+                loadOk = loadExecImageFromScratch(core, pm, idx, img, pSlice, mut &sc[0], mut &argc, envc, outLoaded, outPathBuf, outPathLen, mut &loadErr)
+            }
+            for p in 0..vpages { core.pool.freeFrame(pm, tmpP + u64(p) * pmm.PAGE_SIZE) }
+        }
+        None {}
+    }
+    return finishPrepareExecResult(core, pm, scPhys, loadOk, loadErr, argc, envc, outScPhys, outArgc, outEnvc)
 }
 
 pub fn handleExecveSync(
