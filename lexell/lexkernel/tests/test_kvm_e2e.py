@@ -3159,6 +3159,7 @@ def test_gate27_driver_m2(tmpdir: Path, kbuild: Path) -> None:
         "/LexellKernel\n"
         "    protocol: limine\n"
         "    kernel_path: boot():/boot/kernel.elf\n"
+        "    cmdline: vfio_bdfs=00:06.0\n"
         "    module_path: boot():/boot/driver_m2_vfio_test.elf\n"
         "    module_cmdline: driver_m2_vfio_test\n"
     )
@@ -3184,7 +3185,7 @@ def test_gate27_driver_m2(tmpdir: Path, kbuild: Path) -> None:
             "-drive", f"file={nvme0_img},if=none,id=nv0,format=raw",
             "-device", "nvme,drive=nv0,serial=RING0NVME",
             "-drive", f"file={nvme1_img},if=none,id=nv1,format=raw",
-            "-device", "nvme,drive=nv1,serial=VFIO0001",
+            "-device", "nvme,drive=nv1,serial=VFIO0001,addr=0x06",
         ],
     )
     elapsed = time.monotonic() - t_start
@@ -4091,6 +4092,7 @@ def test_gate35_amd_vi_iommu(tmpdir: Path, kbuild: Path) -> None:
         "/LexellKernel\n"
         "    protocol: limine\n"
         "    kernel_path: boot():/boot/kernel.elf\n"
+        "    cmdline: vfio_bdfs=00:06.0\n"
         "    module_path: boot():/boot/driver_m2_vfio_test.elf\n"
         "    module_cmdline: driver_m2_vfio_test\n"
     )
@@ -4116,7 +4118,7 @@ def test_gate35_amd_vi_iommu(tmpdir: Path, kbuild: Path) -> None:
             "-drive", f"file={nvme0_img},if=none,id=nv0,format=raw",
             "-device", "nvme,drive=nv0,serial=RING0NVME",
             "-drive", f"file={nvme1_img},if=none,id=nv1,format=raw",
-            "-device", "nvme,drive=nv1,serial=VFIO0001",
+            "-device", "nvme,drive=nv1,serial=VFIO0001,addr=0x06",
         ],
     )
     elapsed = time.monotonic() - t_start

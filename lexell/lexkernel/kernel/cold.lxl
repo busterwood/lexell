@@ -36,7 +36,9 @@ pub type SharedFileMap = extern value record {
     pub ownerCore: byte
     pub ownerSlot: byte
     pub lid: byte
-    pub pad: [6]byte
+    pub poisoned: byte
+    pub pad0: byte
+    pub mountGen: u32
 }
 
 // Core 0's VIP publication in flight (kernel/vippub.lxl).
@@ -120,6 +122,7 @@ pub type CoreColdState = extern value record {
     pub nvmeTablePhys: u64
     pub nvmePrpCleanupPhys: u64
     pub blkBFlushes: u64
+    pub vfioExtraClaimedBdfs: [24]u16
 }
 
 pub const COPY_BUF_CAP: int = 3584
@@ -410,25 +413,60 @@ pub type CredAux = value record {
     pub suppGroups: [16]u32
     pub fsuid: u32
     pub fsgid: u32
+    pub orgId: u32
     pub suppCount: byte
     pub fsuidValid: byte
     pub fsgidValid: byte
     pub keepcaps: byte
     pub dumpableFlag: byte
-    pub pad0: [51]byte
+    pub pad0: [47]byte
 }
 
 pub fn emptyCredAux(): CredAux {
     return CredAux{
-        suppGroups: [0; 16], fsuid: 0, fsgid: 0,
-        suppCount: 0, fsuidValid: 0, fsgidValid: 0, keepcaps: 0, dumpableFlag: 0,
-        pad0: [0; 51]
+        suppGroups: [0; 16], fsuid: 0, fsgid: 0, orgId: 0,
+        suppCount: 0, fsuidValid: 0, fsgidValid: 0, keepcaps: 0,
+        dumpableFlag: 0, pad0: [0; 47]
     }
 }
 
 fn isCredAuxEmpty(ca: &CredAux): bool {
     return ca.suppCount == 0 && ca.fsuidValid == 0 && ca.fsgidValid == 0 &&
-           ca.keepcaps == 0 && ca.dumpableFlag == 0
+           ca.keepcaps == 0 && ca.dumpableFlag == 0 && ca.orgId == 0
+}
+
+pub fn getOrgId(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int): u32 {
+    if idx < 0 || idx >= int(core.tcbCap) { return u32(0) }
+    var dirPhys: u64 = 0
+    var owner = core.fdOwner(idx)
+    let l0 = core.tcbPtrRo(idx)[0].fdTableL0Phys
+    let lCore = core.tcbPtrRo(idx)[0].leaderCore
+    if l0 != 0 && lCore != core.coreId && core.dynArenaBase != 0 && int(lCore) < tcb.MAX_CORES {
+        let rc = core.remoteCoreRo(int(lCore))
+        if rc[0].coldVa == 0 { return u32(0) }
+        dirPhys = ofRo(&rc[0])[0].credAuxDirPhys
+        owner = int(core.tcbPtrRo(idx)[0].fdLeaderIdx)
+    } else {
+        if core.coldVa == 0 { return u32(0) }
+        dirPhys = ofRo(core)[0].credAuxDirPhys
+    }
+    if dirPhys == 0 || owner < 0 || owner >= tcb.MAX_TCBS_LIMIT { return u32(0) }
+    let pagePhys = pm.sliceMut[u64](dirPhys, 128)[owner >> 5]
+    if pagePhys == 0 { return u32(0) }
+    return pm.sliceMut[CredAux](pagePhys, 32)[owner & 31].orgId
+}
+
+pub fn setOrgId(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, orgId: u32): bool {
+    let owner = core.fdOwner(idx)
+    if orgId == u32(0) {
+        if getCredAux(core, pm, owner).orgId == u32(0) { return true }
+        credAuxPtr(core, pm, owner)[0].orgId = u32(0)
+        maybeFreeEmptyCredAux(core, pm, owner)
+        return true
+    }
+    if !ensureCredAux(core, pm, owner) { return false }
+    credAuxPtr(core, pm, owner)[0].orgId = orgId
+    return true
 }
 
 pub fn getCredAux(core: &tcb.CoreLocal, pm: arch.PhysMapper, slot: int): CredAux {
@@ -1013,6 +1051,28 @@ pub fn (cd: &CoreColdState) hasSharedFileMapsInRange(cr3: u64, rangeStart: u64, 
     return false
 }
 
+pub fn (cd: &CoreColdState) isSharedFileMapPoisoned(cr3: u64, va: u64): bool {
+    if cd.sharedFileMapCount == 0 || cr3 == 0 { return false }
+    for i in 0..MAX_SHARED_FILE_MAPS {
+        let m = cd.sharedFileMaps[i]
+        if m.active != 0 && m.poisoned != 0 && m.cr3 == cr3 && va >= m.vaddr && va < m.vaddr + m.length {
+            return true
+        }
+    }
+    return false
+}
+
+pub fn (cd: &CoreColdState) hasPoisonedSharedFileMapInRange(cr3: u64, rangeStart: u64, rangeEnd: u64): bool {
+    if cd.sharedFileMapCount == 0 || cr3 == 0 || rangeStart >= rangeEnd { return false }
+    for i in 0..MAX_SHARED_FILE_MAPS {
+        let m = cd.sharedFileMaps[i]
+        if m.active != 0 && m.poisoned != 0 && m.cr3 == cr3 && m.vaddr < rangeEnd && (m.vaddr + m.length) > rangeStart {
+            return true
+        }
+    }
+    return false
+}
+
 pub fn (cd: &CoreColdState) hasFreeSharedFileMapSlot(): bool {
     return int(cd.sharedFileMapCount) < MAX_SHARED_FILE_MAPS
 }
@@ -1026,6 +1086,8 @@ pub fn (cd: mut &CoreColdState) removeOrTrimSharedFileMaps(cr3: u64, rangeStart:
         if mVa >= rangeEnd || mEnd <= rangeStart { continue }
         if rangeStart <= mVa && rangeEnd >= mEnd {
             cd.sharedFileMaps[i].active = 0
+            cd.sharedFileMaps[i].poisoned = 0
+            cd.sharedFileMaps[i].mountGen = 0
             cd.sharedFileMaps[i].cr3 = 0
             if cd.sharedFileMapCount > 0 { cd.sharedFileMapCount -= 1 }
         } else if rangeStart <= mVa && rangeEnd < mEnd {
@@ -1050,6 +1112,8 @@ pub fn (cd: mut &CoreColdState) removeOrTrimSharedFileMaps(cr3: u64, rangeStart:
             let origOc  = cd.sharedFileMaps[i].ownerCore
             let origOs  = cd.sharedFileMaps[i].ownerSlot
             let origLid = cd.sharedFileMaps[i].lid
+            let origPoison = cd.sharedFileMaps[i].poisoned
+            let origGen = cd.sharedFileMaps[i].mountGen
             cd.sharedFileMaps[i].length = frontLen
             if cd.sharedFileMaps[i].writeCap > frontLen { cd.sharedFileMaps[i].writeCap = frontLen }
             for j in 0..MAX_SHARED_FILE_MAPS {
@@ -1057,7 +1121,8 @@ pub fn (cd: mut &CoreColdState) removeOrTrimSharedFileMaps(cr3: u64, rangeStart:
                     cd.sharedFileMaps[j] = SharedFileMap{
                         vaddr: rangeEnd, length: tailLen, fileOff: tailOff, writeCap: tailCap,
                         cr3: cr3, ino: origIno, mmSlot: origMm, active: 1,
-                        ownerCore: origOc, ownerSlot: origOs, lid: origLid, pad: [0; 6]
+                        ownerCore: origOc, ownerSlot: origOs, lid: origLid,
+                        poisoned: origPoison, pad0: 0, mountGen: origGen
                     }
                     cd.sharedFileMapCount += 1
                     break
@@ -1069,7 +1134,7 @@ pub fn (cd: mut &CoreColdState) removeOrTrimSharedFileMaps(cr3: u64, rangeStart:
 
 pub fn (cd: mut &CoreColdState) registerSharedFileMap(
     vaddr: u64, length: u64, fileOff: u64, writeCap: u64,
-    cr3: u64, ino: u32, mmSlot: u16, ownerCore: byte, ownerSlot: byte, lid: byte
+    cr3: u64, ino: u32, mmSlot: u16, ownerCore: byte, ownerSlot: byte, lid: byte, mountGen: u32
 ): bool {
     if cr3 == 0 || length == 0 { return false }
     cd.removeOrTrimSharedFileMaps(cr3, vaddr, vaddr + length)
@@ -1078,7 +1143,8 @@ pub fn (cd: mut &CoreColdState) registerSharedFileMap(
             cd.sharedFileMaps[i] = SharedFileMap{
                 vaddr: vaddr, length: length, fileOff: fileOff, writeCap: writeCap,
                 cr3: cr3, ino: ino, mmSlot: mmSlot, active: 1,
-                ownerCore: ownerCore, ownerSlot: ownerSlot, lid: lid, pad: [0; 6]
+                ownerCore: ownerCore, ownerSlot: ownerSlot, lid: lid,
+                poisoned: 0, pad0: 0, mountGen: mountGen
             }
             cd.sharedFileMapCount += 1
             return true
@@ -1087,11 +1153,40 @@ pub fn (cd: mut &CoreColdState) registerSharedFileMap(
     return false
 }
 
+pub fn (cd: mut &CoreColdState) cloneSharedFileMapsForFork(parentCr3: u64, childCr3: u64, childMmSlot: u16) {
+    if cd.sharedFileMapCount == 0 || parentCr3 == 0 || childCr3 == 0 || parentCr3 == childCr3 { return }
+    var snap: [16]int = [-1; 16]
+    var nSnap = 0
+    for i in 0..MAX_SHARED_FILE_MAPS {
+        if cd.sharedFileMaps[i].active != 0 && cd.sharedFileMaps[i].cr3 == parentCr3 {
+            snap[nSnap] = i
+            nSnap += 1
+        }
+    }
+    for k in 0..nSnap {
+        let src = cd.sharedFileMaps[snap[k]]
+        for j in 0..MAX_SHARED_FILE_MAPS {
+            if cd.sharedFileMaps[j].active == 0 {
+                cd.sharedFileMaps[j] = SharedFileMap{
+                    vaddr: src.vaddr, length: src.length, fileOff: src.fileOff, writeCap: src.writeCap,
+                    cr3: childCr3, ino: src.ino, mmSlot: childMmSlot, active: 1,
+                    ownerCore: src.ownerCore, ownerSlot: src.ownerSlot, lid: src.lid,
+                    poisoned: src.poisoned, pad0: 0, mountGen: src.mountGen
+                }
+                cd.sharedFileMapCount += 1
+                break
+            }
+        }
+    }
+}
+
 pub fn (cd: mut &CoreColdState) clearSharedFileMapsForCr3(cr3: u64) {
     if cd.sharedFileMapCount == 0 || cr3 == 0 { return }
     for i in 0..MAX_SHARED_FILE_MAPS {
         if cd.sharedFileMaps[i].active != 0 && cd.sharedFileMaps[i].cr3 == cr3 {
             cd.sharedFileMaps[i].active = 0
+            cd.sharedFileMaps[i].poisoned = 0
+            cd.sharedFileMaps[i].mountGen = 0
             cd.sharedFileMaps[i].cr3 = 0
             if cd.sharedFileMapCount > 0 { cd.sharedFileMapCount -= 1 }
         }

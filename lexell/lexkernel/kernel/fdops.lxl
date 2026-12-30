@@ -150,6 +150,59 @@ pub fn isOPathFd(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: int): 
     return (core.getOfdRo(pm, ofdId).pad0 & u32(O_PATH)) != 0
 }
 
+pub fn markLexFsFdDirty(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: int, lid: byte, mountGen: u32) {
+    if fd < 0 || fd >= tcb.MAX_FDS { return }
+    let owner = core.fdOwner(idx)
+    let fe = core.getFd(pm, owner, fd)
+    if fe.kind != tcb.FD_LEXFS_FILE && fe.kind != tcb.FD_LEXFS_DIR { return }
+    let ofdId = ensureOfdForFd(core, pm, owner, fd)
+    if ofdId == 0 { return }
+    let ofd = core.ofdPtr(pm, ofdId)
+    if (ofd[0].lexfsState & tcb.OFD_LEXFS_DIRTY) == 0 {
+        ofd[0].lexfsMountGen = mountGen
+    }
+    ofd[0].lexfsLid = lid & 7
+    ofd[0].lexfsState |= tcb.OFD_LEXFS_DIRTY
+}
+
+pub fn clearLexFsFdDirty(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: int) {
+    if fd < 0 || fd >= tcb.MAX_FDS || core.taskOfdDirPhys == 0 { return }
+    let owner = core.fdOwner(idx)
+    let ofdId = core.getFdOfdId(pm, owner, fd)
+    if ofdId == 0 { return }
+    let ofd = core.ofdPtr(pm, ofdId)
+    if !ofd[0].used { return }
+    ofd[0].lexfsState &= ~tcb.OFD_LEXFS_DIRTY
+    if (ofd[0].lexfsState & tcb.OFD_LEXFS_POISONED) == 0 {
+        ofd[0].lexfsMountGen = u32(0)
+    }
+}
+
+pub fn isLexFsFdPoisoned(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: int): bool {
+    if fd < 0 || fd >= tcb.MAX_FDS { return false }
+    let l0 = core.tcbPtrRo(idx)[0].fdTableL0Phys
+    let lCore = core.tcbPtrRo(idx)[0].leaderCore
+    if l0 != 0 && lCore != core.coreId {
+        if core.dynArenaBase == 0 || int(lCore) >= tcb.MAX_CORES { return false }
+        let rc = core.remoteCoreRo(int(lCore))
+        let lSlot = int(core.tcbPtrRo(idx)[0].fdLeaderIdx)
+        let ofdId = rc[0].getFdOfdId(pm, lSlot, fd)
+        if ofdId == 0 { return false }
+        let ofd = rc[0].getOfdRo(pm, ofdId)
+        return ofd.used && (ofd.lexfsState & tcb.OFD_LEXFS_POISONED) != 0
+    }
+    let owner = core.fdOwner(idx)
+    let ofdId = core.getFdOfdId(pm, owner, fd)
+    if ofdId == 0 { return false }
+    let ofd = core.getOfdRo(pm, ofdId)
+    return ofd.used && (ofd.lexfsState & tcb.OFD_LEXFS_POISONED) != 0
+}
+
+pub fn closeFdCheckPoison(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: int, outWasPoisoned: mut &bool): i32 {
+    outWasPoisoned = isLexFsFdPoisoned(core, pm, idx, fd)
+    return closeFd(core, pm, idx, fd)
+}
+
 const STATX_BASIC_STATS: u32       = 0x07ff
 
 pub type UnixRightsBatch = value record {
@@ -940,6 +993,8 @@ pub fn duplicateTargetFdIntoCaller(
                 return ~u64(11) // -ENOMEM
             }
             cold.setFdHighIno16(core, pm, callerOwner, newFd, if isLex { u16(ring.fdTargetResId(oldTw) >> 16) } else { 0 })
+            let ofdIdR = ensureOfdForFd(core, pm, targetOwnerIdx, targetfd)
+            if ofdIdR != 0 { bindFdToOfd(core, pm, callerOwner, newFd, ofdIdR) }
             let _pm = core.pushPeerMsg(ring.fdTargetCore(oldTw), ring.KernelMsg.fdProxyReq(core.coreId, ring.FdProxyReqCmd{
                 cr3: 0, arg1: 0, arg2: 0, arg3: 0,
                 seq: 0, fdOrResId: ring.fdTargetResId(oldTw), lenOrFlags: u32(ring.fdTargetKind(oldTw)) | (u32(targetFe.flags) << 8), callerSlot: 0, fdOp: ring.FD_OP_ADD_REF
@@ -955,6 +1010,8 @@ pub fn duplicateTargetFdIntoCaller(
         allocAndSetFd(core, pm, callerIdx, 0, newFe)
     }
     if newFd < 0 { return 0 -% u64(-newFd) }
+    let ofdIdL = ensureOfdForFd(core, pm, targetOwnerIdx, targetfd)
+    if ofdIdL != 0 { bindFdToOfd(core, pm, core.fdOwner(callerIdx), newFd, ofdIdL) }
     addResourceRefByKindWithFlags(core, newFe.kind, lexIno32, newFe.flags)
     return u64(newFd)
 }
@@ -1734,39 +1791,47 @@ fn synthDirPath(fe: tcb.FdEntry, out: mut &[byte]): int {
     return -1
 }
 
-pub fn parseNvmeDevPath(normPath: &[byte]): i32 {
+pub fn parseNvmeDevPathEx(normPath: &[byte], ctrlOut: mut &int, nsidOut: mut &u32): bool {
     let n = len(normPath)
-    if n < 12 { return -1 }
-    if !uaccess.bytesEqStr(&normPath[0..9], "/dev/nvme") { return -1 }
+    if n < 12 { return false }
+    if !uaccess.bytesEqStr(&normPath[0..9], "/dev/nvme") { return false }
     var pos = 9
-    if pos >= n || normPath[pos] < byte('0') || normPath[pos] > byte('9') { return -1 }
+    if pos >= n || normPath[pos] < byte('0') || normPath[pos] > byte('9') { return false }
     if normPath[pos] == byte('0') && (pos + 1) < n && normPath[pos + 1] >= byte('0') && normPath[pos + 1] <= byte('9') {
-        return -1
+        return false
     }
     var ctrlIdx = 0
     while pos < n && normPath[pos] >= byte('0') && normPath[pos] <= byte('9') {
         ctrlIdx = ctrlIdx * 10 + int(normPath[pos] - byte('0'))
-        if ctrlIdx >= nvme.MAX_NVME_CTRLS { return -1 }
+        if ctrlIdx >= nvme.MAX_NVME_CTRLS { return false }
         pos += 1
     }
-    if pos >= n || normPath[pos] != byte('n') { return -1 }
+    if pos >= n || normPath[pos] != byte('n') { return false }
     pos += 1
-    if pos >= n || normPath[pos] < byte('1') || normPath[pos] > byte('9') { return -1 }
-    var nsid = 0
+    if pos >= n || normPath[pos] < byte('1') || normPath[pos] > byte('9') { return false }
+    var nsid: u64 = 0
     while pos < n && normPath[pos] >= byte('0') && normPath[pos] <= byte('9') {
-        nsid = nsid * 10 + int(normPath[pos] - byte('0'))
-        if nsid > 4095 { return -1 }
+        nsid = nsid * 10 + u64(normPath[pos] - byte('0'))
+        if nsid > u64(0xffff_ffff) { return false }
         pos += 1
     }
-    if pos != n || nsid == 0 { return -1 }
-    return i32((ctrlIdx << 12) | nsid)
+    if pos != n || nsid == 0 { return false }
+    ctrlOut = ctrlIdx
+    nsidOut = u32(nsid)
+    return true
+}
+
+pub fn parseNvmeDevPath(normPath: &[byte]): i32 {
+    var ctrlIdx = 0
+    var nsid: u32 = 0
+    if !parseNvmeDevPathEx(normPath, mut &ctrlIdx, mut &nsid) { return -1 }
+    return i32(ctrlIdx)
 }
 
 pub fn resolveNvmeDev(core: &tcb.CoreLocal, pm: arch.PhysMapper, normPath: &[byte]): i32 {
-    let parsed = parseNvmeDevPath(normPath)
-    if parsed < 0 { return -1 }
-    let ctrlIdx = int((parsed >> 12) & 0x0f)
-    let nsid    = u32(parsed & 0x0fff)
+    var ctrlIdx = 0
+    var nsid: u32 = 0
+    if !parseNvmeDevPathEx(normPath, mut &ctrlIdx, mut &nsid) { return -1 }
     if ctrlIdx >= cold.nvmeCtrlCount(core, pm) { return -1 }
     if !cold.nvmeCtrlPtrRo(core, pm, ctrlIdx)[0].ready { return -1 }
     let ext = cold.nvmeExtRo(core, pm, ctrlIdx)
@@ -2716,7 +2781,7 @@ pub fn fillStatForNvme(core: &tcb.CoreLocal, pm: arch.PhysMapper, targetIdx: int
     let ctrlIdx = (targetIdx >> 8) & 0xff
     let nsIdx   = targetIdx & 0xff
     let nsInfo  = cold.nvmeNsInfo(core, pm, ctrlIdx, nsIdx)
-    let ino     = u32(6 + ctrlIdx * 16 + nsIdx)
+    let ino     = u32(0x4000 + ctrlIdx * 16 + nsIdx)
     lexfs.fillStatBuf(ino, 0x6180, nsInfo.numBlocks4k * 4096, 1, st)
     ring.putU64LE(st, 40, (u64(259) << 8) | u64(ctrlIdx * 16 + nsIdx))
 }
