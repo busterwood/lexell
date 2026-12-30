@@ -326,11 +326,15 @@ flowchart LR
    - **NVMe FDP preference + proactive, drive-calibrated SLC pacing:** Where supported by the controller, **NVMe FDP / Write Streams** serve as the primary hardware isolation mechanism. On devices without FDP, instead of a static latency ceiling (which triggers too late on local SSDs and permanently starves background work on `1–2 ms` cloud NVMe), LexFS runs a **baseline-calibrated (`L_base`) latency-derivative + SMART token-bucket controller** on `batch` writes — throttling proactively on rising p95/p99 slope or SMART thermal/wear cues while maintaining a **non-zero forward-progress floor** for urgent longevity work (`storage drain` and critical low-free-zone compaction).
    - **Bounded single-dataset `rmap` compaction (zero remap-table bloat) + NVMe-aware extent coalescing:** Each zone belongs to one dataset, tracks `live_bytes` in 8 bytes, and keeps a compact per-zone reverse-map log (`slot → (obj_id, logical_off, birth_txg)`). To avoid unbounded multi-hop snapshot remap tables, **sub-zone `rmap` compaction runs strictly on unshared zones (`refcount == 1`)** — rewriting surviving extents directly in the active B+tree with **zero remap table** and issuing one `16 MiB` `DEALLOCATE` TRIM so the SSD's FTL reclaims whole erase blocks with zero internal GC. Snapshot-pinned zones (`refcount > 1`) still move physically in O(1) during `storage drain` via the `16 MiB` logical zone map and reclaim cleanly when snapshots/GDGs expire. Because NVMe has no mechanical seeks, LexFS intentionally avoids spinning-disk full-file defrag (which wastes SSD TBW and breaks snapshots); instead, **selective `batch` extent coalescing** (`lexfsctl defrag --qos=batch`) merges scattered tiny runs into `256 KiB–2 MiB` chunks *only* when a file's extent count grows excessive (preventing B+tree metadata and NVMe command explosion), skipping snapshot-pinned extents unless explicitly forced.
    - **O(1) snapshot unlink & bounded lazy reap:** Snapshots use birth-TXG deadlists instead of `btrfs` backref trees, draining reclamation in bounded `batch` slices.
-5. **Multi-decade compliance (WORM & GDGs):** `mode: worm` enforces retention deadlines at the Uberblock level using a **monotonic compliance clock** — anchored to a hardware/TPM monotonic counter on standalone `LexKernel`, or Raft quorum uptime on `LexPlex` (immune to NTP/RTC clock jumps and impossible to bypass early even by an `org_admin`). Mainframe **Generation Data Groups** (`ds(+1) → ds(0) → ds(-N)`) automate versioned archives and cap snapshot depth declaratively via `ManagementClass`.
-6. **Zero idle disk wear + Aged-Disk, Quota-Cliff, Crypto & Reorder-Fault CI Gates:** Strict event-driven flushes guarantee **0 idle IOPS**. Verification gates cover:
+5. **Multi-decade compliance (Dual-Clock WORM, Legal Hold & GDGs):** `mode: worm` enforces retention deadlines at the Uberblock level using a **dual-clock compliance model** — immune to backward RTC rollbacks, unsigned `+10 year` forward clock jumps, and power-off drift:
+   - **Signed external time attestations:** Forward wall-clock progression anchors to signed **RFC 3161 Trusted Timestamping Authority (TSA)** tokens or authenticated **NTS (Network Time Security)** beacons persisted in the Uberblock (`ML-DSA-87`/TSA verified).
+   - **Bounded unsigned step + coarse monotonic floor:** Any unsigned forward step exceeding a strict per-interval delta is rejected; on standalone nodes (once Ring-3 `lextpmd` / TPM 2.0 TIS/CRB ships), TPM NV counters serve strictly as a coarse-grained boot/hour floor (preserving NVRAM endurance) paired with signed TSA proofs across power-off windows.
+   - **Orthogonal `legal_hold`:** A multi-hold reference count per dataset/snapshot in the Uberblock blocks reclamation and expiration independently of retention timestamps until explicitly cleared by dual-control operators.
+   - Mainframe **Generation Data Groups** (`ds(+1) → ds(0) → ds(-N)`) automate versioned archives and cap snapshot depth declaratively via `ManagementClass`.
+6. **Zero idle disk wear + Aged-Disk, Quota-Cliff, Crypto, WORM & Reorder-Fault CI Gates:** Strict event-driven flushes guarantee **0 idle IOPS**. Verification gates cover:
    - **`-ENOSPC` / quota-cliff torture gate:** Fill datasets to 100% `max_storage` (`-EDQUOT`) and pool to 100% user capacity (`-ENOSPC`), then assert `unlink`, `truncate`, `snapshot destroy`, and deadlist reap all succeed and recover space without deadlock.
    - **80%-full aged-pool + live-drain + cloud-latency gate:** Pre-age a multi-drive pool to 80% full with 100K+ random overwrites, 50 GDG/snapshot create/delete cycles, simulated bit-rot injection, and 100% concurrent `batch` flood; assert `storage drain` rejects reservation-violating drains and succeeds once capacity satisfies `sum(reserved_storage)`, verify `batch` drain/compaction makes forward progress without starving under simulated `1–2 ms` cloud-NVMe latency, and verify zero regression in `latency-sla` p99 or write amplification.
-   - **Crypto & reorder-fault gates:** Exhaustive `(derived_dek_hash, nonce_96)` uniqueness oracle across mid-TXG crashes, ZIL+TXG concurrency, and failover windows (asserting 0 duplicates and fail-closed `2²²`-block / `128 GiB` rotation), post-shred raw-media/Uberblock/ZIL/Raft/cache scan, and the 10,000-point NVMe write-reordering & torn-write crash simulator.
+   - **Crypto, WORM, DR & reorder-fault gates:** Exhaustive `(derived_dek_hash, nonce_96)` uniqueness oracle across mid-TXG crashes, ZIL+TXG concurrency, and failover windows (asserting 0 duplicates and fail-closed `2²²`-block / `128 GiB` rotation), post-shred raw-media/Uberblock/ZIL/Raft/cache scan, dual-clock WORM + `legal_hold` jump/rollback tests, Ring-0 `SIGSTOP` stale-DMA fencing + `rpo0-strict` + `CATCHUP` watermark overflow tests, air-gapped `lexfs send/recv` round-trip, and the 10,000-point NVMe write-reordering & torn-write crash simulator audited offline by **`lexfs-verify`**.
 
 ---
 
@@ -407,51 +411,60 @@ lexctl admin org update acme --max-storage 8T        # Raft-replicated org quota
 
 LexPlex intentionally refuses shared read-write POSIX network filesystems (NFS, CephFS, distributed lock managers) because distributed locking destroys tail latency and invites split-brain. LexFS preserves that discipline while delivering millisecond failover, zero-knowledge mirroring, and logical dataset management.
 
-### Lease-Fenced Active/Standby Failover (`2–4 ms` Promotion)
-Every replicated dataset stamps its Raft **`lease_generation`** and **`owner_node_id`** directly into its Uberblock. Writes commit to local NVMe plus one synchronous encrypted `LexWire` RTT to the hot standby:
+### Lease-Fenced Active/Standby Failover (`2–4 ms` Promotion & Ring-0 DMA Fencing)
+Every replicated dataset stamps its Raft **`lease_generation`** and **`owner_node_id`** directly into its Uberblock. Because Ring-3 `SIGKILL` alone cannot stop a paused daemon (`SIGSTOP` / vCPU steal / SMM stall) or already-queued NVMe SQEs from landing after promotion, fencing is enforced **in Ring 0**:
+- **Ring-0 `lease_expiry_tsc` DMA fence (`nvme.lxl` & `lexring.lxl`):** Every write submission checks `arch.rdtsc() < lease_expiry_tsc` (lock-free, calibrated from invariant `core.tscPerMs`) before ringing the NVMe SQ doorbell — failing closed with `-ESTALE` on expiry and draining/aborting in-flight CQEs. Guard bands derive from hardware TSC drift + max NVMe command timeout (not just a fixed 20 ms Ring-3 timer).
+- **Optional NVMe Persistent Reservations (`PR`):** On shared or multi-path namespaces, `NVME_CMD_RESV_REGISTER`/`ACQUIRE`/`PREEMPT` keyed by `lease_generation` lets the NVMe controller itself reject stale-generation DMA.
+
+Writes commit to local NVMe plus one synchronous encrypted `LexWire` RTT to the hot standby:
 
 ```mermaid
 sequenceDiagram
     participant App as Stateful Service (Primary)
-    participant N1 as Server 1 LexFS (Owner · gen=7)
+    participant N1 as Server 1 LexFS (Owner · gen=7 · Ring-0 TSC Fence)
     participant Raft as LexPlex Raft (250 ms Lease)
     participant N2 as Server 2 LexFS (Hot Standby)
 
     App->>N1: Commit TXG / Intent Log Write
     par Local NVMe + Encrypted Sync Mirror
-        N1->>N1: Write AEAD Blobs + SHA-384
+        N1->>N1: Check rdtsc < lease_expiry_tsc · Write AEAD Blobs + SHA-384
         N1->>N2: Stream Encrypted Delta (LexWire · WLM Tagged · gen=7)
     end
     N2-->>N1: Durable ACK on Standby Local NVMe
     N1-->>App: Commit OK (0 Lost Transactions)
 
-    Note over N1: Abrupt Power Cut (kill -9)
-    Raft->>Raft: Wait Remaining Lease + 20 ms Skew Guard Band
+    Note over N1: Abrupt Power Cut or Stalled Ring-3 Shard
+    Raft->>Raft: Wait Remaining Lease + TSC/NVMe Guard Band
     Raft->>N2: Promote Dataset (Bump generation = 8)
-    N2->>N2: Flip Active Uberblock to gen=8 (~1-2 ms · No fsck)
-    Note over N2: Standby Now Active Primary (Stale gen=7 Frames Dropped)
+    N2->>N2: Flip Active Uberblock to gen=8 (2-4 ms warm / 10-100+ ms zero-knowledge)
+    Note over N2: Standby Active Primary (Ring-0 Fence + gen=7 Reject Stale Writes)
 ```
 
-### Standby Failure & Resync State Machine (Raft-Fenced Availability)
-A dead standby must never stall a healthy primary — nor ever be promoted later with stale data:
+### Standby Failure, RPO Policy & Resync State Machine
+Datasets choose their durability/availability trade-off explicitly via **`durability_mode: rpo0-strict | availability-first`**, bound pinned `CATCHUP` deltas, and quarantine any divergent returning primary:
 
 ```mermaid
 stateDiagram-v2
     [*] --> SYNC
-    SYNC --> FAILOVER_PROMOTE: Primary Lost (Lease + 20ms Guard Band, bump gen+1)
-    SYNC --> DEGRADED_SOLO: Standby Timeout (Raft Fences Standby Epoch First)
-    DEGRADED_SOLO --> CATCHUP: Standby Returns (Stream Dirty TXG Deltas Under Batch)
+    SYNC --> FAILOVER_PROMOTE: Primary Lost (Lease + Guard Band, bump gen+1)
+    SYNC --> FROZEN_RPO0: Standby Timeout (rpo0-strict: Fail/Freeze Commits)
+    SYNC --> DEGRADED_SOLO: Standby Timeout (availability-first: Raft Fences Standby First)
+    FROZEN_RPO0 --> CATCHUP: Standby Returns
+    DEGRADED_SOLO --> CATCHUP: Standby Returns (Delta Within 10% Watermark; Else Full Merkle Resync)
     CATCHUP --> SYNC: Caught Up to Live TXG (Raft Marks Standby Eligible)
     FAILOVER_PROMOTE --> DEGRADED_SOLO: Promoted Node Active Solo Until New Standby Joins
+    DEGRADED_SOLO --> QUARANTINED_DIVERGENT: Stale Former Primary Returns With Unshipped TXGs
 ```
 
-- **Never block the primary:** On standby timeout, Raft atomically marks `standby_fenced` (disqualifying the standby from promotion) *before* Primary transitions to `DEGRADED_SOLO` and continues locally.
-- **Deterministic catch-up:** When the standby returns (or a replacement joins), Primary streams encrypted CoW deltas since the last common TXG under `batch` WLM priority (`CATCHUP`), re-entering `SYNC` once Raft verifies zero lag.
+- **Explicit `durability_mode`:** `rpo0-strict` freezes/fails new commits (`-EROFS`/`-EIO` after configurable grace) rather than silently relaxing RPO=0 to 1-copy local writes; `availability-first` atomically marks `standby_fenced` in Raft *before* continuing locally in `DEGRADED_SOLO` with a high-severity `FFDC`/Syslog alert.
+- **Bounded `CATCHUP` delta watermark (default 10% of dataset quota / pool reserve):** If pinned deadlist deltas exceed the watermark during an extended standby outage, Primary releases the pinned delta chain immediately (never risking `ENOSPC` on Primary) and marks the standby for an automatic **full Merkle snapshot resync** under `batch` WLM upon return.
+- **`QUARANTINED_DIVERGENT` state:** If an isolated former primary returns holding local TXGs beyond the promoted generation's fork point, it mounts read-only/quarantined (never auto-merging or silently discarding uncommitted local history) until an operator exports a forensic diff or explicitly runs `reseed`.
 
-### Standby Key Policy (`warm` vs. `zero-knowledge`), Peer Self-Healing & Raft ICF Catalog
+### Standby Key Policy, Air-Gapped DR (`lexfs send/recv`) & Raft ICF Catalog
 Because a genuinely zero-knowledge standby cannot unwrap keys locally, failover latency and standby trust boundary are declared explicitly via **`standby_keys: warm | zero-knowledge`**:
 - **`standby_keys: warm` (`2–4 ms` promotion SLO):** For `latency-sla` datasets whose designated failover standby sits inside the org's trusted boundary. The standby holds an `mlock`ed, zeroizable key handle (pre-authorized wrapped DMK unwrappable locally), enabling **`2–4 ms`** promotion including Intent Log decryption and replay.
 - **`standby_keys: zero-knowledge` (`10–100+ ms` key-release promotion):** For untrusted, cross-AZ, or archival standbys. The standby holds zero plaintext DMK/DEK material and no KEK private key — it stores, scrubs, and verifies `SHA-384(ciphertext_blob)` only. On promotion, it performs an authenticated HSM/KMIP or key-custodian quorum release + `ML-KEM-1024` decapsulation + ZIL replay (failing closed if the key authority is partitioned).
+- **Air-gapped DR & off-cluster backups (`lexfs send` / `lexfs recv`):** Full and incremental snapshot streams ship the exact same location-independent `AES-256-GCM` ciphertext blobs + `SHA-384` Merkle roots — enabling zero-knowledge, air-gapped ransomware backups and cross-cluster DR without exposing plaintext DEKs on the transport or archive target.
 - **Plex-wide bit-rot healing:** On single-drive nodes, any `SHA-384` read mismatch fetches the verified block from any Plex peer holding that hash over `LexWire`, rewrites the bad sector, and logs an `FFDC` media event.
 - **Lock-free cross-node immutable snapshots & cluster GDGs:** Any node in the 3–16 server Plex can read an immutable signed snapshot `(dataset_id, txg, merkle_root_sha384)` lock-free for analytics, backups, `LexWatch` forensics, or seeding [LexDB](LEXDB.md) read replicas without touching the primary's I/O queues.
 - **Mainframe ICF Catalog in Raft:** Services declare logical datasets by intent in `lex.yaml` — never `/dev/nvme*` paths or PV/PVCs:
@@ -466,7 +479,8 @@ datasets:
     management_class: g-7-daily   # 7 immutable GDG generations, zstd
     reserved_storage: 64G         # guaranteed floor inside payments quota
     max_storage: 256G             # hard ceiling (-EDQUOT on breach)
-    replication: sync-standby     # Raft-fenced active/standby over LexWire
+    replication: sync-standby     # Ring-0 TSC-fenced active/standby over LexWire
+    durability_mode: rpo0-strict  # rpo0-strict (freeze on standby loss) or availability-first
     encryption: team-pqc          # ML-KEM-1024 + AES-256-GCM (<= 2^22 blks / 128 GiB epoch)
     standby_keys: warm            # warm (2-4 ms failover) or zero-knowledge (HSM/quorum release)
 ```
@@ -512,6 +526,6 @@ LexFS does not replace Linux disk interoperability — it builds directly on the
 
 - **`ext4` (`lexfsd`) & `btrfs` (`lexbtrfsd`, both shipped today):** Keep existing Linux disks mountable across LexKernel and Linux while validating LexKernel's Ring-3 VFS ABI (`lexfs.lxl`, multi-mount, dynamic `statfs`, CoW hooks) that LexFS builds on.
 - **LexFS (Phased Rollout):**
-  1. **Phase 1 — Standalone Core (`~15–20K LOC`):** `LexFS` SHM v6 with 128-bit `FileHandle` + Ring-3 async event ring, deterministic Ring-0 `mount_generation` crash contract (`SIGBUS` / `-EIO`), one universal Ring-3 CoW B+tree shard over `LexFS` + `LexRing`, `orgId` + `teamId` in Ring-0 `ServiceCtx`/`diskq.lxl`, inline `<= 2 KiB` leaf data + power-of-2 slab `16 MiB` zones (fixed-at-create `block_size`, live-mutable `temperature`, `mode`), 5% unconditional metadata/delete slack, per-dataset chained ZIL with WLM group-commit triggers + 2-barrier TXG commit + CoW-only ZIL replay, location-independent `SHA-384` Merkle tree, CNSA 2.0 `ML-KEM-1024` / `AES-256-GCM` envelopes, `(org, team)` `S3-FIFO` cache, O(1) single-origin quotas, `mode: cas` writable container clones with two-layer `SHARE_RO` (Ring-0 `(datasetId, obj_id, pageIdx)` + Ring-3 `(orgId/_system, sha384)` dedup), a **cross-org dedup timing-oracle & frame-isolation gate**, the **`-ENOSPC`/quota-cliff torture gate**, and the **10,000-point NVMe write-reorder & torn-write crash simulator CI gate**.
-  2. **Phase 2 — Decades Longevity & Zero-Downtime Media Ops:** Unshared-zone (`refcount == 1`) `rmap` compaction (zero remap-table bloat), NVMe FDP preference + baseline-calibrated SLC token-bucket pacing (with forward-progress floor), reservation-checked online device `add`/`drain`/`retire` + local mirror `replace` (`lexfsctl`), live Ring-3 shard hot-swap, monotonic-clock WORM + GDGs, Atomic System Environments (`beadm` × ~1 ms hot-swap), and the 80%-full aged-pool + live-drain + cloud-latency CI gate.
-  3. **Phase 3 — `LexPlex` Cluster Storage (`~40–55K LOC` total):** Signed `OrgGrant` + `org_admin` budget delegation in Raft, ICF Dataset Catalog (`<org>/<team>/<dataset>`), lease-fenced `generation` Uberblocks, `SYNC → DEGRADED_SOLO → CATCHUP` encrypted `LexWire` mirroring (`2–4 ms` failover), lock-free cross-node snapshots, and Plex-wide Merkle self-healing.
+  1. **Phase 1 — Standalone Core (`~15–20K LOC`):** `LexFS` SHM v6 with 128-bit `FileHandle` + Ring-3 async event ring, deterministic Ring-0 `mount_generation` crash contract (`SIGBUS` / `-EIO`), one universal Ring-3 CoW B+tree shard over `LexFS` + `LexRing`, `orgId` + `teamId` in Ring-0 `ServiceCtx`/`diskq.lxl`, inline `<= 2 KiB` leaf data + power-of-2 slab `16 MiB` zones (fixed-at-create `block_size`, live-mutable `temperature`, `mode`), 5% unconditional metadata/delete slack, per-dataset chained ZIL with WLM group-commit triggers + 2-barrier TXG commit + CoW-only ZIL replay, location-independent `SHA-384` Merkle tree, CNSA 2.0 `ML-KEM-1024` / `AES-256-GCM` envelopes, `(org, team)` `S3-FIFO` cache, O(1) single-origin quotas, `mode: cas` writable container clones with two-layer `SHARE_RO` (Ring-0 `(datasetId, obj_id, pageIdx)` + Ring-3 `(orgId/_system, sha384)` dedup), a standalone clean-room **`lexfs-verify`** offline format/Merkle/deadlist auditor, a **cross-org dedup timing-oracle & frame-isolation gate**, the **`-ENOSPC`/quota-cliff torture gate**, and the **10,000-point NVMe write-reorder & torn-write crash simulator CI gate**.
+  2. **Phase 2 — Decades Longevity & Zero-Downtime Media Ops:** Unshared-zone (`refcount == 1`) `rmap` compaction (zero remap-table bloat), NVMe FDP preference + baseline-calibrated SLC token-bucket pacing (with forward-progress floor), reservation-checked online device `add`/`drain`/`retire` + local mirror `replace` (`lexfsctl`), live Ring-3 shard hot-swap, dual-clock WORM (`RFC 3161 TSA` / `NTS` + bounded step + coarse TPM floor) + `legal_hold` + GDGs, encrypted air-gapped **`lexfs send` / `lexfs recv`** streams, Atomic System Environments (`beadm` × ~1 ms hot-swap), and the 80%-full aged-pool + live-drain + cloud-latency CI gate.
+  3. **Phase 3 — `LexPlex` Cluster Storage (`~40–55K LOC` total):** Signed `OrgGrant` + `org_admin` budget delegation in Raft, ICF Dataset Catalog (`<org>/<team>/<dataset>`), Ring-0 `lease_expiry_tsc` NVMe DMA fencing (+ optional NVMe Persistent Reservations), lease-fenced `generation` Uberblocks, `durability_mode` (`rpo0-strict` / `availability-first`) + `standby_keys` (`warm` / `zero-knowledge`) + `CATCHUP` 10% delta watermark + `QUARANTINED_DIVERGENT` state over encrypted `LexWire` mirroring, lock-free cross-node snapshots, and Plex-wide Merkle self-healing.
