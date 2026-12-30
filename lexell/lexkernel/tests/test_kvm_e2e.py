@@ -172,13 +172,19 @@ def assert_no_locks_or_mem_xchg(
     """Verify an ELF disassembly has zero LOCK, zero mem-operand xchg, and zero XMM/YMM/ZMM."""
     tag = label or elf_path.name
     disasm = disasm_text if disasm_text is not None else run_checked([OBJDUMP, "-d", "-Mintel", str(elf_path)]).stdout
-    if re.search(r"\t(.*[ \t])?lock\b", disasm, re.IGNORECASE):
+    # Strip the non-executable 32-byte `lxl_swap_info` data header in `boot/trap.S` before scanning instructions.
+    code_disasm = re.sub(
+        r"(?ms)^[0-9a-fA-F]+\s+<lxl_swap_info>:\s*\n.*?(?=^[0-9a-fA-F]+\s+<[^>]+>:|\Z)",
+        "",
+        disasm,
+    )
+    if re.search(r"\t(.*[ \t])?lock\b", code_disasm, re.IGNORECASE):
         raise RuntimeError(f"Unexpected LOCK instruction found in {tag}")
-    if re.search(r"\bxchg[bwlq]?\s+[^\n]*\(", disasm, re.IGNORECASE):
+    if re.search(r"\bxchg[bwlq]?\s+[^\n]*\(", code_disasm, re.IGNORECASE):
         raise RuntimeError(f"Unexpected AT&T memory-operand xchg found in {tag}")
-    if re.search(r"\bxchg\s+[^\n]*\[", disasm, re.IGNORECASE):
+    if re.search(r"\bxchg\s+[^\n]*\[", code_disasm, re.IGNORECASE):
         raise RuntimeError(f"Unexpected Intel memory-operand xchg found in {tag}")
-    if re.search(r"\b[xyz]mm[0-9]+\b", disasm, re.IGNORECASE):
+    if re.search(r"\b[xyz]mm[0-9]+\b", code_disasm, re.IGNORECASE):
         raise RuntimeError(f"Unexpected XMM/YMM/ZMM instruction found in {tag}")
     return disasm
 

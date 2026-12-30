@@ -117,24 +117,30 @@ echo "[5/6] Linking higher-half kernel.elf & verifying ABI/0-LOCK/0-XMM/symbols.
 
 "${READELF}" -h -l -S -W "${ISO_ROOT}/boot/kernel.elf" > "${BUILD_DIR}/kernel.readelf.txt"
 "${OBJDUMP}" -d -Mintel "${ISO_ROOT}/boot/kernel.elf" > "${BUILD_DIR}/kernel.disasm.txt"
+# Strip the non-executable 32-byte `lxl_swap_info` data header in `boot/trap.S` before scanning instructions.
+awk '
+    /^[0-9a-fA-F]+[[:space:]]+<lxl_swap_info>:[[:space:]]*$/ { skip = 1; next }
+    skip && /^[0-9a-fA-F]+[[:space:]]+<[^>]+>:[[:space:]]*$/ { skip = 0 }
+    !skip { print }
+' "${BUILD_DIR}/kernel.disasm.txt" > "${BUILD_DIR}/kernel.code_disasm.txt"
 
-if grep -Eiq $'\t(.*[[:space:]])?lock\\b' "${BUILD_DIR}/kernel.disasm.txt"; then
+if grep -Eiq $'\t(.*[[:space:]])?lock\\b' "${BUILD_DIR}/kernel.code_disasm.txt"; then
     echo "FAIL: unexpected LOCK instruction found in kernel.elf!" >&2
-    grep -Ein $'\t(.*[[:space:]])?lock\\b' "${BUILD_DIR}/kernel.disasm.txt" >&2 || true
+    grep -Ein $'\t(.*[[:space:]])?lock\\b' "${BUILD_DIR}/kernel.code_disasm.txt" >&2 || true
     exit 1
 fi
-if grep -Eiq '\bxchg[bwlq]?[[:space:]]+.*\(' "${BUILD_DIR}/kernel.disasm.txt" || \
-   grep -Eiq '\bxchg[[:space:]]+.*\[' "${BUILD_DIR}/kernel.disasm.txt"; then
+if grep -Eiq '\bxchg[bwlq]?[[:space:]]+.*\(' "${BUILD_DIR}/kernel.code_disasm.txt" || \
+   grep -Eiq '\bxchg[[:space:]]+.*\[' "${BUILD_DIR}/kernel.code_disasm.txt"; then
     echo "FAIL: unexpected memory-operand XCHG instruction found in kernel.elf!" >&2
-    grep -Ein '\bxchg[bwlq]?[[:space:]]+.*\(' "${BUILD_DIR}/kernel.disasm.txt" >&2 || true
-    grep -Ein '\bxchg[[:space:]]+.*\[' "${BUILD_DIR}/kernel.disasm.txt" >&2 || true
+    grep -Ein '\bxchg[bwlq]?[[:space:]]+.*\(' "${BUILD_DIR}/kernel.code_disasm.txt" >&2 || true
+    grep -Ein '\bxchg[[:space:]]+.*\[' "${BUILD_DIR}/kernel.code_disasm.txt" >&2 || true
     exit 1
 fi
 echo "VERIFIED: 0 atomic LOCK and 0 memory-operand XCHG instructions in kernel.elf"
 
-if grep -Eiq '\b[xyz]mm[0-9]+\b' "${BUILD_DIR}/kernel.disasm.txt"; then
+if grep -Eiq '\b[xyz]mm[0-9]+\b' "${BUILD_DIR}/kernel.code_disasm.txt"; then
     echo "FAIL: unexpected XMM/YMM/ZMM instruction found in kernel.elf!" >&2
-    grep -Ein '\b[xyz]mm[0-9]+\b' "${BUILD_DIR}/kernel.disasm.txt" >&2 || true
+    grep -Ein '\b[xyz]mm[0-9]+\b' "${BUILD_DIR}/kernel.code_disasm.txt" >&2 || true
     exit 1
 fi
 echo "VERIFIED: 0 XMM/YMM/ZMM instructions in kernel.elf"
