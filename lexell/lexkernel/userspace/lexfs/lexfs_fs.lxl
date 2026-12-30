@@ -347,32 +347,39 @@ pub fn (p: mut &LexFsPool) commitTxg(): Result[u64, fmt.LexFsError] {
     let bootSlot = p.zt.zmPingPong & u32(1)
     p.zt.zmPingPong = p.zt.zmPingPong + u32(1)
 
-    var commitZones: []fmt.ZoneDesc = []
-    var commitRmaps: [][]fmt.RmapEntry = []
-    for zi in 0..len(p.zt.zones) {
-        var isFreed = false
-        for fz in &p.zt.pendingFreeZones {
-            if fz == p.zt.zones[zi].zoneId {
-                isFreed = true
-                break
+    var zmPlain: []byte = []
+    if len(p.zt.pendingFreeZones) == 0 {
+        zmPlain = fmt.encodeZoneMapBlob(&p.zt.devs, &p.zt.zones, &p.zt.rmaps)
+    } else {
+        var commitZones: []fmt.ZoneDesc = []
+        var commitRmaps: [][]fmt.RmapEntry = []
+        for zi in 0..len(p.zt.zones) {
+            var isFreed = false
+            for fz in &p.zt.pendingFreeZones {
+                if fz == p.zt.zones[zi].zoneId {
+                    isFreed = true
+                    break
+                }
+            }
+            if !isFreed {
+                append(mut &commitZones, p.zt.zones[zi])
+                var rmCopy: []fmt.RmapEntry = []
+                if zi < len(p.zt.rmaps) {
+                    for rm in &p.zt.rmaps[zi] { append(mut &rmCopy, rm) }
+                }
+                append(mut &commitRmaps, rmCopy)
             }
         }
-        if !isFreed {
-            append(mut &commitZones, p.zt.zones[zi])
-            var rmCopy: []fmt.RmapEntry = []
-            if zi < len(p.zt.rmaps) {
-                for rm in &p.zt.rmaps[zi] { append(mut &rmCopy, rm) }
-            }
-            append(mut &commitRmaps, rmCopy)
-        }
+        zmPlain = fmt.encodeZoneMapBlob(&p.zt.devs, &commitZones, &commitRmaps)
     }
-    let zmPlain = fmt.encodeZoneMapBlob(&p.zt.devs, &commitZones, &commitRmaps)
     let zmFlags = fmt.BP_FLAG_ENCRYPTED | fmt.BP_FLAG_SYSTEM_POOL
     let zmSealed = try p.poolCrypto.sealBlock(byte(0), fmt.STREAM_ZONE_MAP, nextTxg, u32(len(zmPlain)), zmFlags, &zmPlain)
     let zmPhysLen = u32(len(zmSealed.ciphertextWithTag))
     if zmPhysLen > p.zt.zoneSize { return Err(fmt.LexFsError.NoSpace) }
     let zmPhysOff = fmt.zonePhysOffset(bootSlot, p.zt.zoneSize)
-    try p.devs.writeAt(bootDevId, zmPhysOff, &zmSealed.ciphertextWithTag)
+    var zmPad = ((zmPhysLen + u32(4095)) / u32(4096)) * u32(4096)
+    if zmPad > p.zt.zoneSize { zmPad = p.zt.zoneSize }
+    try p.devs.writeAtPadded(bootDevId, zmPhysOff, &zmSealed.ciphertextWithTag, int(zmPad))
 
     let zmPtr = fmt.BlockPtr{
         zoneId: (bootDevId << 24) | bootSlot,
@@ -2069,12 +2076,42 @@ fn queueWriteZilChunks(p: mut &LexFsPool, dsIdx: int, objId: u64, off: u64, data
     }
 }
 
+pub fn (p: mut &LexFsPool) queueZilWriteRaw(dsIdx: int, objId: u64, off: u64, data: &[byte]) {
+    queueWriteZilChunks(mut &p, dsIdx, objId, off, data)
+}
+
+pub fn (p: &LexFsPool) checkWriteQuotaEst(dsIdx: int, addedBytes: u64): Result[Unit, fmt.LexFsError] {
+    if !p.writable || p.datasets[dsIdx].readOnly { return Err(fmt.LexFsError.ReadOnly) }
+    return checkDatasetQuota(&p.datasets[dsIdx], addedBytes)
+}
+
 pub fn (p: mut &LexFsPool) writeInode(
     dsIdx: int,
     objId: u64,
     off: u64,
     data: &[byte],
     tryCompress: bool
+): Result[Unit, fmt.LexFsError] {
+    return p.writeInodeEx(dsIdx, objId, off, data, tryCompress, true)
+}
+
+pub fn (p: mut &LexFsPool) writeInodeNoZil(
+    dsIdx: int,
+    objId: u64,
+    off: u64,
+    data: &[byte],
+    tryCompress: bool
+): Result[Unit, fmt.LexFsError] {
+    return p.writeInodeEx(dsIdx, objId, off, data, tryCompress, false)
+}
+
+fn (p: mut &LexFsPool) writeInodeEx(
+    dsIdx: int,
+    objId: u64,
+    off: u64,
+    data: &[byte],
+    tryCompress: bool,
+    queueZil: bool
 ): Result[Unit, fmt.LexFsError] {
     if !p.writable || p.datasets[dsIdx].readOnly { return Err(fmt.LexFsError.ReadOnly) }
     var ino = try p.getInode(dsIdx, objId)
@@ -2097,7 +2134,7 @@ pub fn (p: mut &LexFsPool) writeInode(
         ino.mtimeSec = nowSec()
         ino.ctimeSec = ino.mtimeSec
         try putInode(mut &p, dsIdx, &ino, false)
-        queueWriteZilChunks(mut &p, dsIdx, objId, off, data)
+        if queueZil { queueWriteZilChunks(mut &p, dsIdx, objId, off, data) }
         return Ok(Unit{})
     }
 
@@ -2136,7 +2173,7 @@ pub fn (p: mut &LexFsPool) writeInode(
         // Batch fast path: >= 3 contiguous aligned full incompressible blocks -> 8-way AVX-512 SHA-384 + 0 copy!
         if !isCas && inBlkOff == 0 && take == bsInt && (len(data) - srcPos) >= bsInt * 3 {
             var batchCnt = (len(data) - srcPos) / bsInt
-            if batchCnt > 16 { batchCnt = 16 }
+            if batchCnt > 128 { batchCnt = 128 }
             var allIncomp = true
             if tryCompress {
                 for bi in 0..batchCnt {
@@ -2314,7 +2351,7 @@ pub fn (p: mut &LexFsPool) writeInode(
     }
     p.dsBtreeCaches[dsIdx].restoreProtectedDirty(savedProt)
 
-    queueWriteZilChunks(mut &p, dsIdx, objId, off, data)
+    if queueZil { queueWriteZilChunks(mut &p, dsIdx, objId, off, data) }
     return Ok(Unit{})
 }
 

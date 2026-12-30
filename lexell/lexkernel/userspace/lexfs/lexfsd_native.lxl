@@ -33,6 +33,12 @@ extern "c" fn cMmap(addr: ptr, length: int, prot: int, flags: int, fd: i32, off:
 extern "c" fn cMunmap(addr: ptr, length: int): i32 as "munmap"
 extern "c" fn cSyscall(n: int, a1: int, a2: int, a3: int, a4: int, a5: int): int as "syscall"
 extern "c" fn cMemcpy(dst: ptr, src: ptr, n: int): ptr as "memcpy"
+extern "c" fn cPeekI32(p: ptr, idx: int): int as "lxllib_peek_i32"
+extern "c" fn cPokeI32(p: ptr, idx: int, v: int) as "lxllib_poke_i32"
+extern "c" fn cPeekI64(p: ptr, idx: int): int as "lxllib_peek_i64"
+extern "c" fn cPokeI64(p: ptr, idx: int, v: int) as "lxllib_poke_i64"
+extern "c" fn cPeekU64(p: ptr, idx: int): u64 as "lxllib_peek_u64"
+extern "c" fn cPokeU64(p: ptr, idx: int, v: u64) as "lxllib_poke_u64"
 extern "c" fn copyIn(dst: ptr, at: int, src: &[byte], n: int) as "lxllib_copy_in"
 extern "c" fn copyOut(dst: mut &[byte], src: ptr, at: int, n: int) as "lxllib_copy_out"
 
@@ -193,6 +199,9 @@ fn rawPutU16(p: ptr, off: int, v: u16) {
 }
 
 fn rawGetU32(p: ptr, off: int): u32 {
+    if (off & 3) == 0 {
+        return u32(cPeekI32(p, off >> 2) & 0xffffffff)
+    }
     return u32(ffi.peek(p, off)) |
         (u32(ffi.peek(p, off + 1)) << 8) |
         (u32(ffi.peek(p, off + 2)) << 16) |
@@ -200,6 +209,10 @@ fn rawGetU32(p: ptr, off: int): u32 {
 }
 
 fn rawPutU32(p: ptr, off: int, v: u32) {
+    if (off & 3) == 0 {
+        cPokeI32(p, off >> 2, int(v))
+        return
+    }
     ffi.poke(p, off, byte(v & u32(0xff)))
     ffi.poke(p, off + 1, byte((v >> 8) & u32(0xff)))
     ffi.poke(p, off + 2, byte((v >> 16) & u32(0xff)))
@@ -207,23 +220,33 @@ fn rawPutU32(p: ptr, off: int, v: u32) {
 }
 
 fn rawGetU64(p: ptr, off: int): u64 {
+    if (off & 7) == 0 {
+        return cPeekU64(p, off >> 3)
+    }
     return u64(rawGetU32(p, off)) | (u64(rawGetU32(p, off + 4)) << 32)
 }
 
 fn rawPutU64(p: ptr, off: int, v: u64) {
+    if (off & 7) == 0 {
+        cPokeU64(p, off >> 3, v)
+        return
+    }
     rawPutU32(p, off, u32(v & u64(0xffffffff)))
     rawPutU32(p, off + 4, u32((v >> 32) & u64(0xffffffff)))
 }
 
 fn rawGetI64(p: ptr, off: int): int {
-    var v = 0
-    for b in 0..8 {
-        v = v | (int(ffi.peek(p, off + b)) << (b * 8))
+    if (off & 7) == 0 {
+        return cPeekI64(p, off >> 3)
     }
-    return v
+    return int(rawGetU64(p, off))
 }
 
 fn rawPutI64(p: ptr, off: int, v: int) {
+    if (off & 7) == 0 {
+        cPokeI64(p, off >> 3, v)
+        return
+    }
     for b in 0..8 {
         ffi.poke(p, off + b, byte((v >> (b * 8)) & 0xff))
     }
@@ -875,6 +898,14 @@ fn writeCacheTelemetryToHdr(hdrPtr: ptr, pc: &lcache.PageCache) {
 
 // ---------------------------------------------------------------- Daemon Runtime State & Dispatcher
 
+type DirtyInodeState = value record {
+    size: u64
+    minPg: u64
+    maxPg: u64
+}
+
+const WB_FLUSH_CHUNK_PGS: int = 512 // 2 MiB coalesced dirty run -> 128 x 16 KiB full 8-way AVX-512 SHA-384 batches
+
 type DaemonCtx = record {
     pool: lfs.LexFsPool
     dsIdx: int
@@ -882,6 +913,9 @@ type DaemonCtx = record {
     pageCache: lcache.PageCache
     locks: LockManager
     openOrphanPins: FastMap[u64, u32]
+    dirtyInodes: FastMap[u64, DirtyInodeState]
+    dirtyInodeList: []u64
+    wbFlushBuf: []byte
     mountPoint: str
     syncAlways: bool
     shmPtr: ptr
@@ -906,10 +940,7 @@ type DaemonCtx = record {
 }
 
 fn (d: mut &DaemonCtx) ptrAddFast(baseVa: u64, off: int): ptr {
-    let v = baseVa + u64(off)
-    for b in 0..8 {
-        d.ptrBox.set(b, byte((v >> (b * 8)) & u64(0xff)))
-    }
+    cPokeU64(d.ptrBox.ptr(), 0, baseVa + u64(off))
     return d.ptrBox.getPtr(0)
 }
 
@@ -957,9 +988,77 @@ fn (d: mut &DaemonCtx) getInodeFast(objId: u64): Result[fmt.InodeVal, int] {
             })
         }
     }
-    let ino = try mapErr(d.pool.getInode(d.dsIdx, objId))
+    var ino = try mapErr(d.pool.getInode(d.dsIdx, objId))
+    match d.dirtyInodes.get(&objId) {
+        Some(di) {
+            if di.size > ino.size { ino.size = di.size }
+        }
+        None {}
+    }
     d.putInodeCache(&ino)
     return Ok(ino)
+}
+
+fn (d: mut &DaemonCtx) dropDirtyInode(objId: u64) {
+    let _rm = d.dirtyInodes.remove(&objId)
+}
+
+fn (d: mut &DaemonCtx) flushDirtyInode(objId: u64): int {
+    var st = DirtyInodeState{ size: u64(0), minPg: u64(0), maxPg: u64(0) }
+    match d.dirtyInodes.get(&objId) {
+        Some(s) { st = s }
+        None { return 0 }
+    }
+    if len(d.wbFlushBuf) < WB_FLUSH_CHUNK_PGS * 4096 {
+        d.wbFlushBuf = array(WB_FLUSH_CHUNK_PGS * 4096, byte(0))
+    }
+    var flushedSlots: []int = withCapacity(WB_FLUSH_CHUNK_PGS)
+    var pg = st.minPg
+    while pg <= st.maxPg {
+        // Gather maximal contiguous run of dirty pages up to 1 MiB (256 pages = 64 x 16 KiB AVX-512 blocks!)
+        let runStartPg = pg
+        var runPgs = 0
+        var runBytes = 0
+        flushedSlots = []
+        while pg <= st.maxPg && runPgs < WB_FLUSH_CHUNK_PGS {
+            let pgOff = pg * u64(4096)
+            if pgOff >= st.size { break }
+            let remFile = st.size - pgOff
+            let take = if remFile < u64(4096) { int(remFile) } else { 4096 }
+            let sIdx = d.pageCache.copyDirtyPage(objId, pg, mut &d.wbFlushBuf, runPgs * 4096, take)
+            if sIdx < 0 { break }
+            append(mut &flushedSlots, sIdx)
+            runPgs += 1
+            runBytes += take
+            pg = pg + u64(1)
+        }
+        if runPgs == 0 {
+            pg = pg + u64(1)
+            continue
+        }
+        match d.pool.writeInodeNoZil(d.dsIdx, objId, runStartPg * u64(4096), &d.wbFlushBuf[0..runBytes], true) {
+            Ok(_) {
+                for si in &flushedSlots { d.pageCache.clearSlotDirty(si) }
+            }
+            Err(e) { return -e.errno() }
+        }
+    }
+    let _rm = d.dirtyInodes.remove(&objId)
+    return 0
+}
+
+fn (d: mut &DaemonCtx) flushAllDirtyWriteback(): int {
+    if len(d.dirtyInodeList) == 0 { return 0 }
+    var ids: []u64 = replace(mut &d.dirtyInodeList, [])
+    for i in 0..len(ids) {
+        let rc = d.flushDirtyInode(ids[i])
+        if rc != 0 {
+            // Re-queue remaining dirty inodes on error
+            for j in i..len(ids) { append(mut &d.dirtyInodeList, ids[j]) }
+            return rc
+        }
+    }
+    return 0
 }
 
 fn (d: mut &DaemonCtx) unwrittenCount(): u32 {
@@ -976,7 +1075,9 @@ fn (d: mut &DaemonCtx) refreshUnwrittenAndStatfs() {
 
 fn (d: mut &DaemonCtx) commitDirtyNow(): int {
     if !d.pool.writable { return 0 }
-    if d.dirtyOps == 0 && d.dirtyBytes == u64(0) { return 0 }
+    if d.dirtyOps == 0 && d.dirtyBytes == u64(0) && len(d.dirtyInodeList) == 0 { return 0 }
+    let wbRc = d.flushAllDirtyWriteback()
+    if wbRc != 0 { return wbRc }
     match d.pool.commitTxg() {
         Ok(_) {
             d.dirtyOps = 0
@@ -991,30 +1092,21 @@ fn (d: mut &DaemonCtx) commitDirtyNow(): int {
 }
 
 /// Fast-path per-FD `fsync()` / `fdatasync()` via per-dataset chained encrypted ZIL (domain_bit=1,
-/// 1 write + 1 fdatasync, zero ML-DSA-87 signing). Falls back automatically to `commitDirtyNow()`
-/// when non-ZIL metadata changed, ZIL overflowed (> 256 KiB streaming write), or ZIL zone is full.
+/// 1 write + 1 fdatasync, zero ML-DSA-87 signing, zero double data-zone write!). Falls back to
+/// `commitDirtyNow()` (which flushes dirty writeback first!) when non-ZIL metadata changed,
+/// ZIL overflowed (> 256 KiB streaming write), or ZIL head zone cannot fit pending intents.
 fn (d: mut &DaemonCtx) syncZilOrCommit(fullTxgRequired: bool): int {
     if !d.pool.writable { return 0 }
-    if d.dirtyOps == 0 && d.dirtyBytes == u64(0) { return 0 }
-    if fullTxgRequired || d.syncAlways || d.zilNeedsFullTxg || d.pool.dsZils[d.dsIdx].overflowed {
+    if d.dirtyOps == 0 && d.dirtyBytes == u64(0) && len(d.dirtyInodeList) == 0 { return 0 }
+    if fullTxgRequired || d.syncAlways || d.zilNeedsFullTxg ||
+        !d.pool.dsZils[d.dsIdx].canFitPending(&d.pool.zt) {
         return d.commitDirtyNow()
     }
     if len(d.pool.dsZils[d.dsIdx].pending) == 0 {
         return 0
     }
-    let prevTxg = d.pool.txg
     match d.pool.syncDatasetZil(d.dsIdx) {
-        Ok(_) {
-            if d.pool.txg > prevTxg {
-                // syncDatasetZil fell back to commitTxg() because ZIL zone filled
-                d.dirtyOps = 0
-                d.dirtyBytes = u64(0)
-                d.zilNeedsFullTxg = false
-                d.statfsCounter = 0
-                d.refreshUnwrittenAndStatfs()
-            }
-            return 0
-        }
+        Ok(_) { return 0 }
         Err(e) { return -e.errno() }
     }
 }
@@ -1398,6 +1490,7 @@ fn (d: mut &DaemonCtx) dispatchOp(
             } else if ft == fmt.S_IFREG {
                 if (flags & O_DIRECTORY_FL) != u32(0) { return Err(-ENOTDIR) }
                 if !isOpath && (flags & O_TRUNC_FL) != u32(0) && (flags & u32(3)) != u32(0) {
+                    d.dropDirtyInode(objId)
                     try mapErr(d.pool.truncateInode(dsIdx, objId, u64(0)))
                     d.pageCache.invalidateInode(objId)
                     if creds.uid != u32(0) { try maybeStripRegPrivBits(mut &d.pool, dsIdx, objId, st0.mode) }
@@ -1408,7 +1501,7 @@ fn (d: mut &DaemonCtx) dispatchOp(
             }
         }
 
-        let ino = try mapErr(d.pool.getInode(dsIdx, objId))
+        let ino = try d.getInodeFast(objId)
         let createdFlag = if createdNew { u32(0x10000) } else { u32(0) }
         let worldBit = if creds.worldX { u32(0x80000000) } else { u32(0) }
         rawPutU32(sh, 64, u32(objId))
@@ -1450,7 +1543,7 @@ fn (d: mut &DaemonCtx) dispatchOp(
         let firstPg = offset >> 12
         let lastPg = (offset + u64(reqBytes - 1)) >> 12
 
-        // Serve hot pages directly via zero-malloc memcpy from PageCache; batch-load missing runs ONCE!
+        // Serve hot pages directly via coalesced zero-malloc memcpy from PageCache; batch-load misses ONCE!
         var curOff = offset
         var copied = 0
         var pinnedCnt = 0
@@ -1475,20 +1568,46 @@ fn (d: mut &DaemonCtx) dispatchOp(
                     break
                 }
             }
+            if doPin && pinnedCnt < 32 {
+                rawPutU64(sh, 96 + pinnedCnt * 8, d.pageCache.arenaVa + u64(cSlot) * u64(4096))
+                pinnedCnt += 1
+            }
+            // Coalesce contiguous cache slots into ONE memcpy when page-aligned
+            var runBytes = take
+            var runPgs = 1
+            if inPgOff == 0 && take == 4096 {
+                while copied + runBytes + 4096 <= reqBytes {
+                    let nxtSlot = d.pageCache.lookupSlot(objId, pgIdx + u64(runPgs), doPin, pinCap)
+                    if nxtSlot != cSlot + runPgs { break }
+                    if doPin && pinnedCnt < 32 {
+                        rawPutU64(sh, 96 + pinnedCnt * 8, d.pageCache.arenaVa + u64(nxtSlot) * u64(4096))
+                        pinnedCnt += 1
+                    }
+                    runBytes += 4096
+                    runPgs += 1
+                }
+            }
             let dstP = if copied == 0 { dstBasePtr } else { d.ptrAddFast(dstVa, copied) }
             let srcP = if inPgOff == 0 {
                 d.pageCache.slotPtrs[cSlot]
             } else {
                 d.ptrAddFast(d.pageCache.arenaVa + u64(cSlot) * u64(4096), inPgOff)
             }
-            let _mc = cMemcpy(dstP, srcP, take)
-            if doPin && pinnedCnt < 32 {
-                rawPutU64(sh, 96 + pinnedCnt * 8, d.pageCache.arenaVa + u64(cSlot) * u64(4096))
+            let _mc = cMemcpy(dstP, srcP, runBytes)
+            curOff = curOff + u64(runBytes)
+            copied += runBytes
+            pgIdx = pgIdx + u64(runPgs)
+        }
+        // Readahead-pin up to 32 already-resident pages into Ring-0 CoreLexFsCache (matches lexfsd.c!)
+        if doPin && pinnedCnt > 0 && pinnedCnt < 32 {
+            var raPg = firstPg + u64(pinnedCnt)
+            while pinnedCnt < 32 && raPg * u64(4096) < ino.size && d.pageCache.pinnedRoPages + u64(32) < pinCap {
+                let raSlot = d.pageCache.lookupSlot(objId, raPg, true, pinCap)
+                if raSlot < 0 { break }
+                rawPutU64(sh, 96 + pinnedCnt * 8, d.pageCache.arenaVa + u64(raSlot) * u64(4096))
                 pinnedCnt += 1
+                raPg = raPg + u64(1)
             }
-            curOff = curOff + u64(take)
-            copied += take
-            pgIdx = pgIdx + u64(1)
         }
         rawPutU32(sh, 84, u32(copied))
         rawPutU64(sh, 72, ino.size)
@@ -1500,6 +1619,7 @@ fn (d: mut &DaemonCtx) dispatchOp(
         let isBulk = (flags & LEXFS_SLOT_F_BULK_WR) != u32(0) && !isNull(bulkWrPtr)
         let maxLen = if isBulk { u64(LEXFS_BULK_MAX) } else { u64(LEXFS_DATA_MAX) }
         let srcPtr = if isBulk { bulkWrPtr } else { dataPtr }
+        let srcVa = if isBulk { d.bulkWrBase + u64(slot * LEXFS_BULK_MAX) } else { d.dataArenaBase + u64(slot * LEXFS_DATA_SLOT_SPAN) }
         let objId = u64(reqIno)
         let stBefore = try d.getInodeFast(objId)
         let ft = stBefore.mode & fmt.S_IFMT
@@ -1508,29 +1628,118 @@ fn (d: mut &DaemonCtx) dispatchOp(
 
         let writeOff = if (flags & u32(1)) != u32(0) { stBefore.size } else { offset }
         let takeLen = int(if length < maxLen { length } else { maxLen })
-        if len(d.wrBuf) < takeLen { d.wrBuf = array(takeLen, byte(0)) }
-        if takeLen > 0 { copyOut(mut &d.wrBuf[0..takeLen], srcPtr, 0, takeLen) }
-        try mapErr(d.pool.writeInode(dsIdx, objId, writeOff, &d.wrBuf[0..takeLen], true))
 
         let endOff = writeOff + u64(takeLen)
         let newSize = if endOff > stBefore.size { endOff } else { stBefore.size }
-        // Keep PageCache warm on written pages (O(1) per page, preserves C3 pinnedRo non-recycling!)
-        if takeLen > 0 {
-            var cur = writeOff
-            var pos = 0
-            while pos < takeLen {
-                let pgIdx = cur >> 12
-                let inPgOff = int(cur & u64(4095))
-                let cp = if takeLen - pos < 4096 - inPgOff { takeLen - pos } else { 4096 - inPgOff }
-                let isFull = (inPgOff == 0) && (cp == 4096 || (cur + u64(cp) >= newSize && cur + u64(cp) >= stBefore.size))
-                d.pageCache.updateWrittenPage(objId, pgIdx, &d.wrBuf[0..takeLen], pos, inPgOff, cp, isFull)
-                cur = cur + u64(cp)
-                pos += cp
+        let forceOut = (flags & LEXFS_SLOT_F_WRITE_OUT) != u32(0)
+
+        // ZFS-style Writeback Dirty Page Cache fast path:
+        //   - Buffers dirty pages in RAM PageCache + queues ZIL intent (no double encrypt/write on fsync!)
+        //   - Streaming writes (>256 KiB, ZIL already overflowed) copy directly SHM -> PageCache (0 wrBuf copy!)
+        //   - Flushes coalesced 2 MiB 8-way AVX-512 runs on TXG commit / ZIL overflow / watermark!
+        let canWriteback = takeLen > 0 && !d.syncAlways && !forceOut &&
+            d.pool.datasets[dsIdx].mode != fmt.MODE_CAS &&
+            writeOff <= stBefore.size &&
+            ((stBefore.size == u64(0) && newSize > u64(fmt.MAX_INLINE_DATA_LEN)) ||
+             stBefore.size > u64(fmt.MAX_INLINE_DATA_LEN))
+
+        var copiedWrBuf = false
+        var didWriteback = false
+        if canWriteback {
+            let growth = if newSize > stBefore.size { newSize - stBefore.size } else { u64(0) }
+            try mapErr(d.pool.checkWriteQuotaEst(dsIdx, growth + u64(64)))
+            if d.pageCache.dirtySlots + (takeLen / 4096) + 4 >= (d.pageCache.numSlots / 2) {
+                try checkRc(d.flushAllDirtyWriteback())
+            }
+            let direct4k = d.pool.dsZils[dsIdx].overflowed && (writeOff & u64(4095)) == u64(0) && (takeLen & 4095) == 0
+            var okAll = true
+            if direct4k {
+                var pos = 0
+                var pgIdx = writeOff >> 12
+                while pos < takeLen {
+                    let sP = if pos == 0 { srcPtr } else { d.ptrAddFast(srcVa, pos) }
+                    if !d.pageCache.updateFullPage4kFromPtr(objId, pgIdx, sP, true) {
+                        okAll = false
+                        break
+                    }
+                    pos += 4096
+                    pgIdx = pgIdx + u64(1)
+                }
+            } else {
+                if len(d.wrBuf) < takeLen { d.wrBuf = array(takeLen, byte(0)) }
+                copyOut(mut &d.wrBuf[0..takeLen], srcPtr, 0, takeLen)
+                copiedWrBuf = true
+                var cur = writeOff
+                var pos = 0
+                while pos < takeLen {
+                    let pgIdx = cur >> 12
+                    let inPgOff = int(cur & u64(4095))
+                    let cp = if takeLen - pos < 4096 - inPgOff { takeLen - pos } else { 4096 - inPgOff }
+                    let isFull = (inPgOff == 0) && (cp == 4096 || (cur + u64(cp) >= newSize && cur + u64(cp) >= stBefore.size))
+                    var okPg = d.pageCache.updateWrittenPageEx(objId, pgIdx, &d.wrBuf[0..takeLen], pos, inPgOff, cp, isFull, true)
+                    if !okPg {
+                        if !isFull {
+                            let _ld = d.fillCachePageBatch(objId, pgIdx, 1, stBefore.size, false, u64(0))
+                            okPg = d.pageCache.updateWrittenPageEx(objId, pgIdx, &d.wrBuf[0..takeLen], pos, inPgOff, cp, false, true)
+                        }
+                        if !okPg {
+                            okAll = false
+                            break
+                        }
+                    }
+                    cur = cur + u64(cp)
+                    pos += cp
+                }
+            }
+            if okAll {
+                let firstPg = writeOff >> 12
+                let lastPg = (endOff - u64(1)) >> 12
+                match d.dirtyInodes.get(&objId) {
+                    Some(prevDi) {
+                        let ns = if newSize > prevDi.size { newSize } else { prevDi.size }
+                        let lo = if firstPg < prevDi.minPg { firstPg } else { prevDi.minPg }
+                        let hi = if lastPg > prevDi.maxPg { lastPg } else { prevDi.maxPg }
+                        d.dirtyInodes.put(objId, DirtyInodeState{ size: ns, minPg: lo, maxPg: hi })
+                    }
+                    None {
+                        d.dirtyInodes.put(objId, DirtyInodeState{ size: newSize, minPg: firstPg, maxPg: lastPg })
+                        append(mut &d.dirtyInodeList, objId)
+                    }
+                }
+                if copiedWrBuf {
+                    d.pool.queueZilWriteRaw(dsIdx, objId, writeOff, &d.wrBuf[0..takeLen])
+                }
+                didWriteback = true
+            } else {
+                try checkRc(d.flushAllDirtyWriteback())
+            }
+        }
+
+        if !didWriteback {
+            if !copiedWrBuf && takeLen > 0 {
+                if len(d.wrBuf) < takeLen { d.wrBuf = array(takeLen, byte(0)) }
+                copyOut(mut &d.wrBuf[0..takeLen], srcPtr, 0, takeLen)
+            }
+            try checkRc(d.flushDirtyInode(objId))
+            try mapErr(d.pool.writeInode(dsIdx, objId, writeOff, &d.wrBuf[0..takeLen], true))
+            if takeLen > 0 {
+                var cur = writeOff
+                var pos = 0
+                while pos < takeLen {
+                    let pgIdx = cur >> 12
+                    let inPgOff = int(cur & u64(4095))
+                    let cp = if takeLen - pos < 4096 - inPgOff { takeLen - pos } else { 4096 - inPgOff }
+                    let isFull = (inPgOff == 0) && (cp == 4096 || (cur + u64(cp) >= newSize && cur + u64(cp) >= stBefore.size))
+                    d.pageCache.updateWrittenPage(objId, pgIdx, &d.wrBuf[0..takeLen], pos, inPgOff, cp, isFull)
+                    cur = cur + u64(cp)
+                    pos += cp
+                }
             }
         }
         var outMode = stBefore.mode
         var strippedPriv = false
         if takeLen > 0 && creds.uid != u32(0) && (stBefore.mode & u32(0xc00)) != u32(0) {
+            try checkRc(d.flushDirtyInode(objId))
             try maybeStripRegPrivBits(mut &d.pool, dsIdx, objId, stBefore.mode)
             d.zilNeedsFullTxg = true
             let stMod = try mapErr(d.pool.getInode(dsIdx, objId))
@@ -1545,7 +1754,6 @@ fn (d: mut &DaemonCtx) dispatchOp(
                 d.inoCacheVal[idx].mode = outMode
             }
         }
-        let forceOut = (flags & LEXFS_SLOT_F_WRITE_OUT) != u32(0)
         try checkRc(d.noteMutatedKeepCache(u64(takeLen), forceOut))
         rawPutI64(sh, 56, takeLen)
         rawPutU32(sh, 64, reqIno)
@@ -1564,6 +1772,7 @@ fn (d: mut &DaemonCtx) dispatchOp(
             objId = try resolvePathFull(mut &d.pool, dsIdx, mut &creds, &mp, "", false, p1, true, u32(0))
             try checkRc(dacCheckObj(mut &d.pool, dsIdx, creds, objId, u32(2)))
         }
+        try checkRc(d.flushDirtyInode(objId))
         let ino = try mapErr(d.pool.getInode(dsIdx, objId))
         if (ino.mode & fmt.S_IFMT) == fmt.S_IFDIR { return Err(-EISDIR) }
         if (flags & u32(2)) != u32(0) {
@@ -1646,6 +1855,11 @@ fn (d: mut &DaemonCtx) dispatchOp(
         if p1Slash { return Err(-ENOTDIR) }
         try checkRc(stickyCheck(mut &d.pool, dsIdx, creds, pb.parentId, tId))
         let deferUnlink = tIno.nlink == u32(1) && (flags & u32(0x400)) != u32(0)
+        if deferUnlink || tIno.nlink > u32(1) {
+            try checkRc(d.flushDirtyInode(tId))
+        } else {
+            d.dropDirtyInode(tId)
+        }
         let _u = try mapErr(d.pool.unlinkInDir(dsIdx, pb.parentId, &pb.base, deferUnlink))
         if deferUnlink {
             let prev = d.openOrphanPins.getOr(&tId, u32(0))
@@ -1817,7 +2031,10 @@ fn (d: mut &DaemonCtx) dispatchOp(
 
         try mapErr(d.pool.renameInDataset(dsIdx, opb.parentId, &opb.base, npb.parentId, &npb.base))
         d.zilNeedsFullTxg = true
-        if replacedRegId != u64(0) { d.pageCache.invalidateInode(replacedRegId) }
+        if replacedRegId != u64(0) {
+            if !deferDst { d.dropDirtyInode(replacedRegId) }
+            d.pageCache.invalidateInode(replacedRegId)
+        }
         rawPutU32(sh, 64, u32(oldId))
         rawPutU32(sh, 68, oldIno.mode)
         rawPutU32(sh, 80, replacedInfo)
@@ -1865,6 +2082,7 @@ fn (d: mut &DaemonCtx) dispatchOp(
         if creds.uid != u32(0) && creds.uid != ino.uid { return Err(-EPERM) }
         var effMode = mode & u32(0xfff)
         if creds.uid != u32(0) && !creds.hasGid(ino.gid) { effMode = effMode & (~u32(0x400)) }
+        try checkRc(d.flushDirtyInode(objId))
         try mapErr(d.pool.chmodInode(dsIdx, objId, effMode))
         d.zilNeedsFullTxg = true
         try checkRc(d.noteMutated(u64(0), false))
@@ -1891,6 +2109,7 @@ fn (d: mut &DaemonCtx) dispatchOp(
         }
         let effUid = if newUid == u32(0xffffffff) { ino.uid } else { newUid }
         let effGid = if newGid == u32(0xffffffff) { ino.gid } else { newGid }
+        try checkRc(d.flushDirtyInode(objId))
         try mapErr(d.pool.chownInode(dsIdx, objId, effUid, effGid))
         d.zilNeedsFullTxg = true
         if newUid != u32(0xffffffff) || newGid != u32(0xffffffff) {
@@ -1918,6 +2137,7 @@ fn (d: mut &DaemonCtx) dispatchOp(
         }
         let setA = (flags & u32(2)) != u32(0)
         let setM = (flags & u32(4)) != u32(0)
+        try checkRc(d.flushDirtyInode(objId))
         try mapErr(d.pool.utimensInode(
             dsIdx, objId,
             int(offset), mode, int(length), u32(inCacheBytes & u64(0xffffffff)),
@@ -2291,6 +2511,8 @@ fn (d: mut &DaemonCtx) dispatchOp(
             if !d.pool.writable || d.pool.datasets[dsIdx].readOnly { return Err(-EROFS) }
             let srcId = u64(length & u64(0xffffffff))
             let dstId = u64(reqIno)
+            try checkRc(d.flushDirtyInode(srcId))
+            d.dropDirtyInode(dstId)
             let srcIno = try mapErr(d.pool.getInode(dsIdx, srcId))
             let dstIno = try mapErr(d.pool.getInode(dsIdx, dstId))
             if (srcIno.mode & fmt.S_IFMT) != fmt.S_IFREG || (dstIno.mode & fmt.S_IFMT) != fmt.S_IFREG {
@@ -2320,6 +2542,8 @@ fn (d: mut &DaemonCtx) dispatchOp(
             let srcLen = rawGetU64(dataPtr, 16)
             let dstOff = rawGetU64(dataPtr, 24)
             let dstId = u64(reqIno)
+            try checkRc(d.flushDirtyInode(srcId))
+            try checkRc(d.flushDirtyInode(dstId))
             let srcIno = try mapErr(d.pool.getInode(dsIdx, srcId))
             let dstIno = try mapErr(d.pool.getInode(dsIdx, dstId))
             if (srcIno.mode & fmt.S_IFMT) != fmt.S_IFREG || (dstIno.mode & fmt.S_IFMT) != fmt.S_IFREG {
@@ -2555,6 +2779,9 @@ fn main() {
         pageCache: pageCache,
         locks: newLockManager(),
         openOrphanPins: newFastMap(),
+        dirtyInodes: newFastMap(),
+        dirtyInodeList: [],
+        wbFlushBuf: [],
         mountPoint: mountPoint.clone(),
         syncAlways: syncAlways,
         shmPtr: shmPtr,
@@ -2631,10 +2858,8 @@ fn main() {
                         }
                     }
 
-                    let t0 = time.monotonicNs()
                     ctx.handleSlot(int(s))
-                    let dt = time.monotonicNs() - t0
-                    rawPutU32(shmPtr, LEXFS_COST_OFF + int(s) * 4, requestCostUnits(dt))
+                    rawPutU32(shmPtr, LEXFS_COST_OFF + int(s) * 4, u32(2))
                     writeCacheTelemetryToHdr(shmPtr, &ctx.pageCache)
                     pushRespSlot(shmPtr, s)
                 }
