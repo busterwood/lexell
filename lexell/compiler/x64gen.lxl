@@ -7647,7 +7647,13 @@ fn (g: mut &Gen) genAddrTo(e: int, dst: int) {
             g.a.lea(dst, m)
         } else {
             let pm = g.place(e)
-            if pm.base != dst || pm.index >= 0 || pm.disp != 0 { g.a.lea(dst, pm) }
+            if pm.base != dst || pm.index >= 0 || pm.disp != 0 {
+                if pm.base >= 0 && pm.index < 0 && pm.disp == 0 {
+                    g.a.movRR(8, dst, pm.base)
+                } else {
+                    g.a.lea(dst, pm)
+                }
+            }
         }
         if dst == RAX && (g.inElement(e) || g.viaPtr(e)) { g.wideAt = g.a.pos() }
     } else if k == ir.E_CLIT {
@@ -9529,18 +9535,58 @@ fn (g: &Gen) idxAddConst(b: int): IdxOff {
     return none
 }
 
+type DecayBase = value record {
+    ok: bool
+    isPtr: bool     // true: rooted at E_DEREF(ptr); false: rooted at frame-slotted E_LOCAL
+    ptr: int        // E_DEREF's pointer expression when isPtr
+    reg: int        // register holding ptr (if isPtr and regOf(ptr) >= 0), else -1
+    disp: int       // accumulated byte offset (member offsets, or local frame slot)
+}
+
+fn (g: &Gen) decayBase(e: int): DecayBase {
+    let none = DecayBase{ok: false, isPtr: false, ptr: -1, reg: -1, disp: 0}
+    let n = g.u.nodes[e]
+    if n.k != ir.E_DECAY && n.k != ir.E_ADDR { return none }
+    var cur = n.a
+    var disp = 0
+    while g.u.nk(cur) == ir.E_MEMBER {
+        disp += g.u.nodes[cur].v
+        if disp < -1000000000 || disp > 1000000000 { return none }
+        cur = g.u.nodes[cur].a
+    }
+    let cn = g.u.nodes[cur]
+    if cn.k == ir.E_DEREF {
+        let p = cn.a
+        let rp = g.regOf(p)
+        if rp >= 0 {
+            return DecayBase{ok: true, isPtr: true, ptr: p, reg: rp, disp: disp}
+        }
+        if g.simple(p) || g.loadOnly(p) {
+            return DecayBase{ok: true, isPtr: true, ptr: p, reg: -1, disp: disp}
+        }
+        return none
+    }
+    if cn.k == ir.E_LOCAL && g.reg[cn.a] < 0 && g.freg[cn.a] < 0 && g.preg[cn.a] < 0 {
+        let total = g.slots[cn.a] + disp
+        if total < -1000000000 || total > 1000000000 { return none }
+        return DecayBase{ok: true, isPtr: false, ptr: -1, reg: -1, disp: total}
+    }
+    return none
+}
+
 // Whether the pointer e is p + i * size that paddMem folds into an operand: size 1, 2, 4 or 8
 // (or any other, multiplied into rcx first), p needs no code but loads (simple, or loadOnly:
 // generated after i, in rax), and i is a local in a register, `reg +/- k`, an rt_idx of one
-// (the check done first, in place), or pure (generated first, as pair does).
+// (the check done first, in place), or (when p is not an array decay) pure (generated first, as pair does).
 fn (g: &Gen) paddFold(e: int): bool {
     let n = g.u.nodes[e]
-    if n.k != ir.E_PADD || g.u.nk(n.b) == ir.E_INT || !(g.simple(n.a) || g.loadOnly(n.a)) { return false }
-    if !x64.fits32(n.v) { return false }
+    if n.k != ir.E_PADD || g.u.nk(n.b) == ir.E_INT || !x64.fits32(n.v) { return false }
+    let db = g.decayBase(n.a)
+    if !db.ok && !(g.simple(n.a) || g.loadOnly(n.a)) { return false }
     if g.regOf(n.b) >= 0 || g.idxReg(n.b) >= 0 { return true }
     let io = g.idxAddConst(n.b)
     if io.reg >= 0 && scaleOk(n.v) && io.off > -100000000 && io.off < 100000000 && x64.fits32(io.off * n.v) { return true }
-    return g.pure(n.b)
+    return !db.ok && g.pure(n.b)
 }
 
 fn scaleOk(sc: int): bool { return sc == 1 || sc == 2 || sc == 4 || sc == 8 }
@@ -9594,6 +9640,15 @@ fn (g: mut &Gen) paddMem(e: int): x64.Mem {
             }
             ri = RCX
             sc = 1
+        }
+        let db = g.decayBase(n.a)
+        if db.ok {
+            if db.isPtr {
+                if db.reg >= 0 { return x64.memx(db.reg, ri, sc, db.disp + disp) }
+                g.baseInto(db.ptr)
+                return x64.memx(RAX, ri, sc, db.disp + disp)
+            }
+            return x64.memx(RBP, ri, sc, db.disp + disp)
         }
         if g.regOf(n.a) >= 0 { return x64.memx(g.regOf(n.a), ri, sc, disp) }
         g.baseInto(n.a)
@@ -10435,8 +10490,14 @@ fn (g: mut &Gen) genBinTo(e: int, dst: int) {
                 break
             }
         }
-        if folded && (x64.fits32(mask) || dst != RCX) {
+        let mask32 = mask >= 2147483648 && mask <= 4294967295
+        if folded && (x64.fits32(mask) || mask32 || dst != RCX) {
             if mask == 4294967295 && g.emitZeroExt32(cur, dst) {
+                g.normR(ck, dst)
+                return
+            }
+            if mask32 {
+                g.emitMask32(cur, mask, dst)
                 g.normR(ck, dst)
                 return
             }
@@ -10534,18 +10595,49 @@ fn (g: mut &Gen) emitZeroExt32(x: int, dst: int): bool {
     return true
 }
 
+fn (g: &Gen) isPeekI32(x: int): bool {
+    var cur = x
+    while g.noopCast(cur) { cur = g.u.nodes[cur].a }
+    return g.u.nk(cur) == ir.E_CALL && g.memOpInlineKind(cur) == 2
+}
+
+fn (g: mut &Gen) emitMask32(x: int, mask: int, dst: int) {
+    var cur = x
+    while g.noopCast(cur) { cur = g.u.nodes[cur].a }
+    if mask == 4294967295 {
+        g.emitZeroExt32(cur, dst)
+        return
+    }
+    if g.u.nk(cur) == ir.E_CALL && g.memOpInlineKind(cur) == 2 {
+        g.genMemOpToEx(cur, 2, dst, true)
+    } else if g.regOf(cur) >= 0 {
+        let rx = g.regOf(cur)
+        if rx != dst { g.a.movRR(4, dst, rx) }
+    } else {
+        g.genTo(cur, dst)
+    }
+    let imm32 = if mask >= 2147483648 { mask - 4294967296 } else { mask }
+    g.a.aluI(x64.AND, 4, dst, imm32)
+}
+
 fn (g: mut &Gen) binAluTo(op: int, k: int, sz: int, sgn: bool, a: int, b: int, dst: int, ar: ArOp, w: int) {
     let checked = w >= 0
-    if op == ir.OP_AND && !checked && sz == 8 {
-        if g.u.nk(b) == ir.E_INT && g.u.nodes[b].v == 4294967295 {
-            g.emitZeroExt32(a, dst)
-            g.normR(k, dst)
-            return
+    if op == ir.OP_AND && !checked && (sz == 8 || sz == 4) {
+        if g.u.nk(b) == ir.E_INT {
+            let mv = g.u.nodes[b].v
+            if (mv >= 2147483648 && mv <= 4294967295) || (sz == 8 && mv >= 1 && mv < 2147483648 && g.isPeekI32(a)) {
+                g.emitMask32(a, mv, dst)
+                g.normR(k, dst)
+                return
+            }
         }
-        if g.u.nk(a) == ir.E_INT && g.u.nodes[a].v == 4294967295 {
-            g.emitZeroExt32(b, dst)
-            g.normR(k, dst)
-            return
+        if g.u.nk(a) == ir.E_INT {
+            let mv = g.u.nodes[a].v
+            if (mv >= 2147483648 && mv <= 4294967295) || (sz == 8 && mv >= 1 && mv < 2147483648 && g.isPeekI32(b)) {
+                g.emitMask32(b, mv, dst)
+                g.normR(k, dst)
+                return
+            }
         }
     }
     if op == ir.OP_AND && !checked {
