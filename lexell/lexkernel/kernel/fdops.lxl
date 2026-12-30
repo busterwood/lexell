@@ -15,6 +15,7 @@ import "./ffdc"
 import "./uaccess"
 import "./procfs"
 import "./virtio_blk"
+import "./nvme"
 import "./pty"
 import "./elf"
 import "./timerfd"
@@ -1733,11 +1734,52 @@ fn synthDirPath(fe: tcb.FdEntry, out: mut &[byte]): int {
     return -1
 }
 
+pub fn parseNvmeDevPath(normPath: &[byte]): i32 {
+    let n = len(normPath)
+    if n < 12 { return -1 }
+    if !uaccess.bytesEqStr(&normPath[0..9], "/dev/nvme") { return -1 }
+    var pos = 9
+    if pos >= n || normPath[pos] < byte('0') || normPath[pos] > byte('9') { return -1 }
+    if normPath[pos] == byte('0') && (pos + 1) < n && normPath[pos + 1] >= byte('0') && normPath[pos + 1] <= byte('9') {
+        return -1
+    }
+    var ctrlIdx = 0
+    while pos < n && normPath[pos] >= byte('0') && normPath[pos] <= byte('9') {
+        ctrlIdx = ctrlIdx * 10 + int(normPath[pos] - byte('0'))
+        if ctrlIdx >= nvme.MAX_NVME_CTRLS { return -1 }
+        pos += 1
+    }
+    if pos >= n || normPath[pos] != byte('n') { return -1 }
+    pos += 1
+    if pos >= n || normPath[pos] < byte('1') || normPath[pos] > byte('9') { return -1 }
+    var nsid = 0
+    while pos < n && normPath[pos] >= byte('0') && normPath[pos] <= byte('9') {
+        nsid = nsid * 10 + int(normPath[pos] - byte('0'))
+        if nsid > 4095 { return -1 }
+        pos += 1
+    }
+    if pos != n || nsid == 0 { return -1 }
+    return i32((ctrlIdx << 12) | nsid)
+}
+
+pub fn resolveNvmeDev(core: &tcb.CoreLocal, pm: arch.PhysMapper, normPath: &[byte]): i32 {
+    let parsed = parseNvmeDevPath(normPath)
+    if parsed < 0 { return -1 }
+    let ctrlIdx = int((parsed >> 12) & 0x0f)
+    let nsid    = u32(parsed & 0x0fff)
+    if ctrlIdx >= cold.nvmeCtrlCount(core, pm) { return -1 }
+    if !cold.nvmeCtrlPtrRo(core, pm, ctrlIdx)[0].ready { return -1 }
+    let ext = cold.nvmeExtRo(core, pm, ctrlIdx)
+    let nsIdx = ext.findNsIdx(nsid)
+    if nsIdx < 0 { return -1 }
+    return i32((ctrlIdx << 8) | nsIdx)
+}
+
 pub fn isDevPath(normPath: &[byte]): byte {
     if synthDevCode(normPath) >= 0                  { return tcb.FD_SYNTH }
     if uaccess.bytesEqStr(normPath, "/dev/vda")     { return tcb.FD_BLKDEV }
     if uaccess.bytesEqStr(normPath, "/dev/vdb")     { return tcb.FD_BLKDEV_B }
-    if uaccess.bytesEqStr(normPath, "/dev/nvme0n1") { return tcb.FD_NVME_DEV }
+    if parseNvmeDevPath(normPath) >= 0              { return tcb.FD_NVME_DEV }
     if desktop_mod.fbMinorFromPath(normPath) >= 0 { return tcb.FD_DEV_FB0 }
     if uaccess.bytesEqStr(normPath, "/dev/ps2raw")  { return tcb.FD_PS2_RAW }
     if uaccess.bytesEqStr(normPath, "/dev/lexlink0") { return tcb.FD_DEV_LEXLINK }
@@ -2661,11 +2703,22 @@ fn formatAcpiBuf(core: &tcb.CoreLocal, out: mut &[byte]): int {
     var vfC1: u64 = 0
     let vfTotal = collectCoreIrqs(core, true, core.vfioIrqs, mut &vfC0, mut &vfC1)
     let patVal = arch.rdmsr(arch.MSR_IA32_PAT)
-    return cold.ofRo(core)[0].acpi.formatProcAcpi(cold.ofRo(core)[0].nvme.ioQueues, nvTotal, nvC0, nvC1, vfTotal, vfC0, vfC1, patVal, out)
+    let pm = arch.PhysMapper.newWithInvpcid(core.hhdmBase, core.hasInvpcid != 0)
+    var totalNvmeQueues: u16 = 0
+    let nvCnt = cold.nvmeCtrlCount(core, pm)
+    for ci in 0..nvCnt {
+        totalNvmeQueues = totalNvmeQueues +% cold.nvmeCtrlPtrRo(core, pm, ci)[0].ioQueues
+    }
+    return cold.ofRo(core)[0].acpi.formatProcAcpi(totalNvmeQueues, nvTotal, nvC0, nvC1, vfTotal, vfC0, vfC1, patVal, out)
 }
 
-pub fn fillStatForNvme(core: &tcb.CoreLocal, st: mut &[byte]) {
-    lexfs.fillStatBuf(6, 0x6180, arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.numBlocks4k * 4096, 1, st)
+pub fn fillStatForNvme(core: &tcb.CoreLocal, pm: arch.PhysMapper, targetIdx: int, st: mut &[byte]) {
+    let ctrlIdx = (targetIdx >> 8) & 0xff
+    let nsIdx   = targetIdx & 0xff
+    let nsInfo  = cold.nvmeNsInfo(core, pm, ctrlIdx, nsIdx)
+    let ino     = u32(6 + ctrlIdx * 16 + nsIdx)
+    lexfs.fillStatBuf(ino, 0x6180, nsInfo.numBlocks4k * 4096, 1, st)
+    ring.putU64LE(st, 40, (u64(259) << 8) | u64(ctrlIdx * 16 + nsIdx))
 }
 
 pub fn fillStatForFd(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, fe: tcb.FdEntry, callerIdx: int, st: mut &[byte]) {
@@ -2708,7 +2761,7 @@ pub fn fillStatForFd(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, fe: tcb.FdEn
     } else if fe.kind == tcb.FD_DEV_LEXLINK {
         lexfs.fillStatBuf(14, 0x2180, 4096, 1, st)
     } else if fe.kind == tcb.FD_NVME_DEV {
-        fillStatForNvme(core, st)
+        fillStatForNvme(core, pm, int(fe.targetIdx), st)
     } else if fe.kind == tcb.FD_PTY_MASTER || fe.kind == tcb.FD_PTY_SLAVE {
         let baseIno: u32 = if fe.kind == tcb.FD_PTY_MASTER { 420 } else { 400 }
         lexfs.fillStatBuf(baseIno + u32(fe.targetIdx), 0x2190, 0, 1, st)
@@ -2786,10 +2839,11 @@ fn fillStatForPath(
             return 0
         }
         if devKind == tcb.FD_NVME_DEV {
-            if !arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.ready {
+            let nvTarget = resolveNvmeDev(core, pm, normSlice)
+            if nvTarget < 0 {
                 return -2 // -ENOENT
             }
-            fillStatForNvme(core, st)
+            fillStatForNvme(core, pm, int(nvTarget), st)
             return 0
         }
         if devKind == tcb.FD_DEV_FB0 {
@@ -3448,8 +3502,12 @@ fn sysOpenDevResolved(
     if devKind == tcb.FD_BLKDEV_B && !arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueueB.ready {
         return Some(~u64(1))
     }
-    if devKind == tcb.FD_NVME_DEV && !arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.ready {
-        return Some(~u64(1))
+    var nvTarget: i32 = -1
+    if devKind == tcb.FD_NVME_DEV {
+        nvTarget = resolveNvmeDev(core, pm, normSlice)
+        if nvTarget < 0 {
+            return Some(~u64(1))
+        }
     }
     let fbMinor = desktop_mod.fbMinorFromPath(normSlice)
     if devKind == tcb.FD_DEV_FB0 && !desktop_mod.fbHeadUsable(core, fbMinor) {
@@ -3490,6 +3548,8 @@ fn sysOpenDevResolved(
     var devTarget: u16 = 0
     if devKind == tcb.FD_DEV_FB0 {
         devTarget = u16(fbMinor)
+    } else if devKind == tcb.FD_NVME_DEV {
+        devTarget = u16(nvTarget)
     } else if devKind == tcb.FD_SYNTH {
         devTarget = u16(synthDevCode(normSlice))
         fdFlags &= 0x1f
@@ -4262,7 +4322,9 @@ pub fn sysLseek(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: u64
     } else if fe.kind == tcb.FD_BLKDEV_B {
         sz = blkdevQueueBytes(&arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueueB)
     } else if fe.kind == tcb.FD_NVME_DEV {
-        sz = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.numBlocks4k * 4096
+        let ctrlIdx = int(fe.targetIdx >> 8)
+        let nsIdx   = int(fe.targetIdx & 0xff)
+        sz = cold.nvmeNsInfo(core, pm, ctrlIdx, nsIdx).numBlocks4k * 4096
     } else if fe.kind == tcb.FD_VFS_FILE || fe.kind == tcb.FD_VFS_DIR {
         sz = u64(core.vfs.nodes()[int(fe.targetIdx)].size)
     } else if fe.kind == tcb.FD_MEMFD {
@@ -5338,12 +5400,15 @@ pub fn sysIoctl(
                 return ~u64(13) // -EFAULT
             }
             var szBuf: [8]byte = [0; 8]
-            let bsz = if kind == tcb.FD_BLKDEV {
-                blkdevBytes(core)
+            var bsz: u64 = 0
+            if kind == tcb.FD_BLKDEV {
+                bsz = blkdevBytes(core)
             } else if kind == tcb.FD_BLKDEV_B {
-                blkdevQueueBytes(&arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueueB)
+                bsz = blkdevQueueBytes(&arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueueB)
             } else {
-                arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.numBlocks4k * 4096
+                let ctrlIdx = int(fe.targetIdx >> 8)
+                let nsIdx   = int(fe.targetIdx & 0xff)
+                bsz = cold.nvmeNsInfo(core, pm, ctrlIdx, nsIdx).numBlocks4k * 4096
             }
             ring.putU64LE(mut &szBuf, 0, bsz)
             return if uaccess.copyToUser(mut &core.pool, pm, cr3, arg, &szBuf) { 0 } else { ~u64(13) }
@@ -5353,7 +5418,9 @@ pub fn sysIoctl(
             var ssBuf: [4]byte = [0; 4]
             var ssz: u32 = u32(512)
             if kind == tcb.FD_NVME_DEV {
-                let ns = arch.virtSlice[cold.CoreColdState](core.coldVa, 1)[0].nvme.sectorSize
+                let ctrlIdx = int(fe.targetIdx >> 8)
+                let nsIdx   = int(fe.targetIdx & 0xff)
+                let ns = cold.nvmeNsInfo(core, pm, ctrlIdx, nsIdx).sectorSize
                 if ns != 0 { ssz = ns }
             }
             ring.putU32LE(mut &ssBuf, 0, ssz)
@@ -5366,11 +5433,17 @@ pub fn sysIoctl(
             if (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 0 {
                 return ~u64(8) // -EBADF
             }
-            let cdNv = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)
-            if !cdNv[0].nvme.ready {
+            let ctrlIdx = int(fe.targetIdx >> 8)
+            let nsIdx   = int(fe.targetIdx & 0xff)
+            let nsInfo  = cold.nvmeNsInfo(core, pm, ctrlIdx, nsIdx)
+            if ctrlIdx >= cold.nvmeCtrlCount(core, pm) || nsInfo.numBlocks4k == 0 {
                 return ~u64(4) // -EIO
             }
-            if !cdNv[0].nvme.hasDsm {
+            let nvPtr = arch.virtSliceMut[nvme.CoreNvme](cold.nvmeCtrlVa(core, pm, ctrlIdx), 1)
+            if !nvPtr[0].ready {
+                return ~u64(4) // -EIO
+            }
+            if !nvPtr[0].hasDsm {
                 return ~u64(94) // -EOPNOTSUPP
             }
             if arg == 0 {
@@ -5382,8 +5455,8 @@ pub fn sysIoctl(
             }
             let start  = ring.getU64LE(&rangeBuf, 0)
             let length = ring.getU64LE(&rangeBuf, 8)
-            let secSz: u64 = if cdNv[0].nvme.sectorSize != 0 { u64(cdNv[0].nvme.sectorSize) } else { u64(512) }
-            let devBytes = cdNv[0].nvme.numBlocks4k * 4096
+            let secSz: u64 = if nsInfo.sectorSize != 0 { u64(nsInfo.sectorSize) } else { u64(512) }
+            let devBytes = nsInfo.numBlocks4k * 4096
             if length == 0 || (start & (secSz - 1)) != 0 || (length & (secSz - 1)) != 0 ||
                start > devBytes || length > (devBytes - start) {
                 return ~u64(21) // -EINVAL
@@ -5392,10 +5465,10 @@ pub fn sysIoctl(
             var remBlocks = length / secSz
             while remBlocks > 0 {
                 let chunk: u32 = if remBlocks > u64(0xffff_ffff) { u32(0xffff_ffff) } else { u32(remBlocks) }
-                if !cdNv[0].nvme.dsmDeallocate(mut &core.pool, pm, curLba, chunk) {
+                if !nvPtr[0].dsmDeallocateNs(mut &core.pool, pm, nsInfo.nsid, curLba, chunk) {
                     return ~u64(4) // -EIO
                 }
-                cdNv[0].nvmeDsms += 1
+                arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvmeDsms += 1
                 curLba += u64(chunk)
                 remBlocks -= u64(chunk)
             }
@@ -5536,7 +5609,7 @@ pub fn sysAccess(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, dirfdU
     if devKind != tcb.FD_NONE {
         if (devKind == tcb.FD_BLKDEV && !arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.ready) ||
            (devKind == tcb.FD_BLKDEV_B && !arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueueB.ready) ||
-           (devKind == tcb.FD_NVME_DEV && !arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.ready) ||
+           (devKind == tcb.FD_NVME_DEV && resolveNvmeDev(core, pm, normSlice) < 0) ||
            (devKind == tcb.FD_DEV_FB0 && !desktop_mod.fbHeadUsable(core, fbMinor)) ||
            ((devKind == tcb.FD_PS2_RAW || devKind == tcb.FD_DEV_LEXLINK) && !desktop_mod.available()) {
             return ~u64(1) // -ENOENT
@@ -6274,15 +6347,26 @@ pub fn nvmeRwFromUser(
     core: mut &tcb.CoreLocal,
     pm: arch.PhysMapper,
     cr3: u64,
+    ctrlIdx: int,
+    nsIdx: int,
     isWrite: bool,
     startOff: u64,
     userVa: u64,
     count: u64
 ): u64 {
-    if !arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.ready {
+    if ctrlIdx < 0 || ctrlIdx >= cold.nvmeCtrlCount(core, pm) {
         return ~u64(4) // -EIO
     }
-    let devBytes = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.numBlocks4k * 4096
+    let nv = arch.virtSliceMut[nvme.CoreNvme](cold.nvmeCtrlVa(core, pm, ctrlIdx), 1)
+    if !nv[0].ready || nv[0].localQid == 0 {
+        return ~u64(4) // -EIO
+    }
+    let ext = cold.nvmeExtRo(core, pm, ctrlIdx)
+    let nsInfo = cold.nvmeNsInfo(core, pm, ctrlIdx, nsIdx)
+    if nsInfo.numBlocks4k == 0 {
+        return ~u64(4) // -EIO
+    }
+    let devBytes = nsInfo.numBlocks4k * 4096
     if startOff >= devBytes {
         return if isWrite { ~u64(27) } else { 0 }
     }
@@ -6294,35 +6378,57 @@ pub fn nvmeRwFromUser(
 
     var done: u64 = 0
     if (startOff & 0xfff) == 0 && (userVa & 0xfff) == 0 {
+        let maxPages = ext.maxTransferPages(ext.syncPrpPhys != 0)
         while done + 4096 <= toDo {
-            let va = userVa + done
-            var physPage: u64 = 0
-            if !isWrite {
-                let _d = vm.resolveDemandPage(mut &core.pool, pm, cr3, va, true, false)
-                let _ = vm.resolveCowPage(mut &core.pool, pm, cr3, va)
-                match vm.lookupUserWritablePage(pm, cr3, va) {
-                    Some(p) { physPage = p }
-                    None {
-                        if done > 0 { return done }
-                        return ~u64(13) // -EFAULT
+            var nPages = 0
+            var phys0: u64 = 0
+            var phys1: u64 = 0
+            var faulted = false
+            let startBlk = (startOff + done) / 4096
+            while nPages < maxPages && (done + u64(nPages + 1) * 4096) <= toDo {
+                let va = userVa + done + u64(nPages) * 4096
+                var physPage: u64 = 0
+                if !isWrite {
+                    let _d = vm.resolveDemandPage(mut &core.pool, pm, cr3, va, true, false)
+                    if vm.resolveCowPage(mut &core.pool, pm, cr3, va) {
+                        vm.invalidateCurrentPage(pm, cr3, va)
+                    }
+                    match vm.lookupUserWritablePage(pm, cr3, va) {
+                        Some(p) { physPage = p }
+                        None {
+                            if nPages == 0 { faulted = true }
+                            break
+                        }
+                    }
+                } else {
+                    let _ = vm.resolveDemandPage(mut &core.pool, pm, cr3, va, false, false)
+                    match vm.lookupUserPage(pm, cr3, va) {
+                        Some(p) { physPage = p }
+                        None {
+                            if nPages == 0 { faulted = true }
+                            break
+                        }
                     }
                 }
-            } else {
-                let _ = vm.resolveDemandPage(mut &core.pool, pm, cr3, va, false, false)
-                match vm.lookupUserPage(pm, cr3, va) {
-                    Some(p) { physPage = p }
-                    None {
-                        if done > 0 { return done }
-                        return ~u64(13) // -EFAULT
+                if nPages == 0 {
+                    phys0 = physPage
+                } else {
+                    if nPages == 1 { phys1 = physPage }
+                    if ext.syncPrpPhys != 0 {
+                        pm.sliceMut[u64](ext.syncPrpPhys, 512)[nPages - 1] = physPage
                     }
                 }
+                nPages += 1
             }
-            let blk = (startOff + done) / 4096
-            if !arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.io4kOnQueue(pm, 0, isWrite, blk, physPage) {
+            if faulted {
+                if done > 0 { return done }
+                return ~u64(13) // -EFAULT
+            }
+            if !nv[0].ioPagesPreparedOnQueueNs(pm, &ext, nsIdx, isWrite, false, startBlk, phys0, phys1, nPages) {
                 if done > 0 { return done }
                 return ~u64(4) // -EIO
             }
-            done += 4096
+            done += u64(nPages) * 4096
         }
     }
 
@@ -6345,7 +6451,7 @@ pub fn nvmeRwFromUser(
             let scratchSlice = pm.sliceMut[byte](scratchPhys, 4096)
             if isWrite {
                 if blkOff != 0 || step < 4096 {
-                    if !arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.io4kOnQueue(pm, 0, false, blk, scratchPhys) {
+                    if !nv[0].ioPagesPreparedOnQueueNs(pm, &ext, nsIdx, false, false, blk, scratchPhys, 0, 1) {
                         core.pool.freeFrame(pm, scratchPhys)
                         if done > 0 { return done }
                         return ~u64(4) // -EIO
@@ -6356,13 +6462,13 @@ pub fn nvmeRwFromUser(
                     if done > 0 { return done }
                     return ~u64(13) // -EFAULT
                 }
-                if !arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.io4kOnQueue(pm, 0, true, blk, scratchPhys) {
+                if !nv[0].ioPagesPreparedOnQueueNs(pm, &ext, nsIdx, true, false, blk, scratchPhys, 0, 1) {
                     core.pool.freeFrame(pm, scratchPhys)
                     if done > 0 { return done }
                     return ~u64(4) // -EIO
                 }
             } else {
-                if !arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.io4kOnQueue(pm, 0, false, blk, scratchPhys) {
+                if !nv[0].ioPagesPreparedOnQueueNs(pm, &ext, nsIdx, false, false, blk, scratchPhys, 0, 1) {
                     core.pool.freeFrame(pm, scratchPhys)
                     if done > 0 { return done }
                     return ~u64(4) // -EIO

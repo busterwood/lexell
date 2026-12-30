@@ -126,6 +126,7 @@ fn drainNativeSqInner(
     nr: mut &AttachedNativeRing,
     vq: mut &virtio_blk.CoreBlkQueue,
     nvAddr: u64,
+    nvTablePhys: u64,
     txPeer: mut &ring.SpscRing,
     pm: arch.PhysMapper,
     ownerEnclave: wlm.EnclaveTag
@@ -145,31 +146,70 @@ fn drainNativeSqInner(
         let effEnclave = wlm.EnclaveTag.clampFromUser(e.enclave, ownerEnclave)
 
         if e.opcode == LXL_OP_BLK_READ_4K || e.opcode == LXL_OP_BLK_WRITE_4K {
-            if (e.arenaOffset & 0xfff) != 0 || e.arenaOffset > (ARENA_BYTES - 4096) {
+            let reqBytes: u32 = if e.byteLen == 0 { 4096 } else { e.byteLen }
+            if (e.arenaOffset & 0xfff) != 0 || (reqBytes & 0xfff) != 0 || reqBytes < 4096 ||
+               (u64(e.arenaOffset) + u64(reqBytes)) > u64(ARENA_BYTES) {
                 if postNativeCq(nr, pm, e.coroPtr, -22) {
                     wakeOwner = true
                 }
                 head = head +% 1
             } else {
+                let nPages  = int(reqBytes / 4096)
                 let dmaPhys = nr.arenaPhysBase + u64(e.arenaOffset)
                 let isWrite = (e.opcode == LXL_OP_BLK_WRITE_4K)
                 let waiter  = virtio_blk.IoWaiter.NativeRing{
                     coroPtr: e.coroPtr,
-                    byteLen: 4096,
+                    byteLen: reqBytes,
                     enclave: effEnclave
                 }
                 var submitted = false
-                var blkReady = vq.ready
-                if vq.ready {
+                var blkReady = false
+                var invalidArg = false
+                if vq.ready && e.handleIdx == 0 && nPages == 1 {
+                    blkReady = true
                     submitted = vq.trySubmit4k(pm, isWrite, e.sectorOrArg, dmaPhys, waiter, effEnclave)
                 } else if nvAddr != 0 {
-                    let nvs = arch.virtSliceMut[nvme.CoreNvme](nvAddr, 1)
-                    if nvs[0].ready {
-                        blkReady = true
-                        submitted = nvs[0].trySubmit512(pm, isWrite, e.sectorOrArg, dmaPhys, waiter, effEnclave) >= 0
+                    let ctrlIdx = int((e.handleIdx >> 8) & 0xff)
+                    let nsIdx   = int(e.handleIdx & 0xff)
+                    if ctrlIdx < nvme.MAX_NVME_CTRLS && nsIdx < nvme.MAX_NVME_NS {
+                        var ext = nvme.NvmeCtrlExt.empty()
+                        var targetNvAddr: u64 = 0
+                        if nvTablePhys != 0 {
+                            let tbl = pm.sliceMut[nvme.NvmeCoreTable](nvTablePhys, 1)
+                            if ctrlIdx < int(tbl[0].ctrlCount) {
+                                ext = tbl[0].exts[ctrlIdx]
+                                if ctrlIdx == 0 {
+                                    targetNvAddr = nvAddr
+                                } else {
+                                    targetNvAddr = arch.addrOf[nvme.CoreNvme](&tbl[0].extraCtrls[ctrlIdx - 1])
+                                }
+                            }
+                        } else if ctrlIdx == 0 && nsIdx == 0 {
+                            targetNvAddr = nvAddr
+                        }
+                        if targetNvAddr != 0 {
+                            let nvs = arch.virtSliceMut[nvme.CoreNvme](targetNvAddr, 1)
+                            if nvs[0].ready {
+                                blkReady = true
+                                if ext.active && (nsIdx >= int(ext.nsCount) || reqBytes > ext.maxTransferBytes) {
+                                    invalidArg = true
+                                } else if !ext.active && nPages > 1 {
+                                    invalidArg = true
+                                } else {
+                                    submitted = nvs[0].trySubmitMultiPageContigNs(
+                                        pm, &ext, nsIdx, isWrite, false, e.sectorOrArg, dmaPhys, nPages, waiter, effEnclave
+                                    ) >= 0
+                                }
+                            }
+                        }
                     }
                 }
-                if submitted {
+                if invalidArg {
+                    if postNativeCq(nr, pm, e.coroPtr, -22) {
+                        wakeOwner = true
+                    }
+                    head = head +% 1
+                } else if submitted {
                     head = head +% 1
                 } else if !blkReady {
                     if postNativeCq(nr, pm, e.coroPtr, -5) {
@@ -233,6 +273,13 @@ fn drainNativeSqInner(
     if nvAddr != 0 {
         let nvs = arch.virtSliceMut[nvme.CoreNvme](nvAddr, 1)
         nvs[0].flushDoorbellIfNeeded()
+        if nvTablePhys != 0 {
+            let tbl = pm.sliceMut[nvme.NvmeCoreTable](nvTablePhys, 1)
+            let cnt = if int(tbl[0].ctrlCount) > nvme.MAX_NVME_CTRLS { nvme.MAX_NVME_CTRLS } else { int(tbl[0].ctrlCount) }
+            for ci in 1..cnt {
+                tbl[0].extraCtrls[ci - 1].flushDoorbellIfNeeded()
+            }
+        }
     }
     return wakeOwner
 }
@@ -244,7 +291,7 @@ pub fn drainNativeSq(
     pm: arch.PhysMapper,
     ownerEnclave: wlm.EnclaveTag
 ): bool {
-    return drainNativeSqInner(nr, vq, 0, txPeer, pm, ownerEnclave)
+    return drainNativeSqInner(nr, vq, 0, 0, txPeer, pm, ownerEnclave)
 }
 
 pub fn drainNativeSqWithNvme(
@@ -256,7 +303,20 @@ pub fn drainNativeSqWithNvme(
     ownerEnclave: wlm.EnclaveTag
 ): bool {
     let nvAddr = arch.addrOf[nvme.CoreNvme](nv)
-    return drainNativeSqInner(nr, vq, nvAddr, txPeer, pm, ownerEnclave)
+    return drainNativeSqInner(nr, vq, nvAddr, 0, txPeer, pm, ownerEnclave)
+}
+
+pub fn drainNativeSqWithNvmeTable(
+    nr: mut &AttachedNativeRing,
+    vq: mut &virtio_blk.CoreBlkQueue,
+    nv: mut &nvme.CoreNvme,
+    nvTablePhys: u64,
+    txPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper,
+    ownerEnclave: wlm.EnclaveTag
+): bool {
+    let nvAddr = arch.addrOf[nvme.CoreNvme](nv)
+    return drainNativeSqInner(nr, vq, nvAddr, nvTablePhys, txPeer, pm, ownerEnclave)
 }
 
 pub fn nativeCqHasSpace(nr: &AttachedNativeRing, pm: arch.PhysMapper): bool {

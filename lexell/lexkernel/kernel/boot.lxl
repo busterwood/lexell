@@ -10,6 +10,7 @@ import "./rng"
 import "./elf"
 import "./uaccess"
 import "./virtio_blk"
+import "./nvme"
 import "./pipe"
 import "./vfs"
 import "./ffdc"
@@ -755,51 +756,203 @@ fn initBspNvme(
         bootWriteStr(core, "[core 0] USB boot: NVMe init and storage VFIO claims disabled\n")
         return
     }
-    if bspPeersVa == 0 || !arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.initOnBsp(mut &core.pool, pm, info.kernelCr3, info.hhdmBase, mut &arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].acpi, core.cpuCount, &arch.virtSlice[tcb.CorePeerTable](bspPeersVa, 1)[0].apicIds) {
+    if bspPeersVa == 0 {
         return
     }
-    let cd = arch.virtSlice[cold.CoreColdState](core.coldVa, 1)
-    arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].vfio.markRing0ClaimedBdf(cd[0].nvme.pciBus, cd[0].nvme.pciDev, cd[0].nvme.pciFunc)
-    if cd[0].nvme.queuesDirPhys != 0 {
-        let qDirPhys = cd[0].nvme.queuesDirPhys
-        let dir = pm.sliceMut[u64](qDirPhys, 128)
-        let hwQ = int(cd[0].nvme.hwQueues)
-        for c in 1..nCpus {
-            var p: [48]byte = [0; 48]
-            let sqP = if c < hwQ { dir[c] } else { u64(0) }
-            let cqP = if c < hwQ { dir[64 + c] } else { u64(0) }
+    let iomEnabled = arch.virtSlice[cold.CoreColdState](core.coldVa, 1)[0].iommu.enabled
+    var busMask: [32]byte = [0; 32]
+    acpi.discoverActivePciBuses(mut &arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].acpi, info.hhdmBase, mut &busMask)
+
+    var bspTblPhys: u64 = 0
+    var ctrlCount = 0
+    var rootBusClaimed = 0
+    var qDirs: [8]u64 = [0; 8]
+
+    for b in 0..256 {
+        if ctrlCount >= nvme.MAX_NVME_CTRLS { break }
+        if (busMask[b >> 3] & (byte(1) << (b & 7))) == 0 { continue }
+        for slot in 0..32 {
+            if ctrlCount >= nvme.MAX_NVME_CTRLS { break }
+            let id0 = acpi.pciCfgRead32(mut &arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].acpi, info.hhdmBase, byte(b), byte(slot), 0, 0x00)
+            if (id0 & 0xffff) == 0xffff { continue }
+            let hdr0 = acpi.pciCfgRead8(mut &arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].acpi, info.hhdmBase, byte(b), byte(slot), 0, 0x0e)
+            let maxFunc = if (hdr0 & 0x80) != 0 { 8 } else { 1 }
+            for func in 0..maxFunc {
+                if ctrlCount >= nvme.MAX_NVME_CTRLS { break }
+                let id = if func == 0 { id0 } else { acpi.pciCfgRead32(mut &arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].acpi, info.hhdmBase, byte(b), byte(slot), byte(func), 0x00) }
+                if (id & 0xffff) == 0xffff { continue }
+                let classRev = acpi.pciCfgRead32(mut &arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].acpi, info.hhdmBase, byte(b), byte(slot), byte(func), 0x08)
+                if (classRev >> 8) != 0x010802 { continue }
+
+                // LexVFIO coexistence: when an IOMMU is active, claim at most one
+                // root-bus (bus 0) NVMe controller in Ring-0 so additional root-bus
+                // NVMe endpoints remain owner=free for IOMMU-fenced Ring-3 LexVFIO
+                // drivers (Gates 27/35/61), while all secondary-bus PCIe root-port
+                // NVMe controllers (bus > 0) are enumerated and claimed by Ring-0.
+                if iomEnabled && b == 0 && rootBusClaimed > 0 { continue }
+
+                if bspTblPhys == 0 {
+                    match core.pool.allocOrderZeroed(pm, 1) {
+                        Some(tp) {
+                            bspTblPhys = tp
+                            pm.sliceMut[nvme.NvmeCoreTable](tp, 1)[0].initEmpty()
+                            arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvmeTablePhys = tp
+                            cold.recordNvmeCleanupFrame(core, pm, tp, 1)
+                        }
+                        None { return }
+                    }
+                }
+                var ext = nvme.NvmeCtrlExt.empty()
+                let nvPtr = arch.virtSliceMut[nvme.CoreNvme](cold.nvmeCtrlVa(core, pm, ctrlCount), 1)
+                let ok = nvPtr[0].initBdfOnBsp(
+                    mut &core.pool, pm, info.kernelCr3, info.hhdmBase,
+                    mut &arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].acpi,
+                    byte(b), byte(slot), byte(func), core.cpuCount,
+                    &arch.virtSlice[tcb.CorePeerTable](bspPeersVa, 1)[0].apicIds,
+                    mut &ext
+                )
+                if ok {
+                    let bspTbl = pm.sliceMut[nvme.NvmeCoreTable](bspTblPhys, 1)
+                    bspTbl[0].exts[ctrlCount] = ext
+                    arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].vfio.markRing0ClaimedBdf(byte(b), byte(slot), byte(func))
+                    if b == 0 { rootBusClaimed += 1 }
+                    qDirs[ctrlCount] = nvPtr[0].queuesDirPhys
+                    ctrlCount += 1
+                    bspTbl[0].ctrlCount = u32(ctrlCount)
+                }
+            }
+        }
+    }
+    if ctrlCount == 0 {
+        if bspTblPhys != 0 { cold.cleanupNvmeOnShutdown(core, pm) }
+        return
+    }
+
+    // Pre-allocate BSP (core 0) PRP-list frames (32 async slot frames + 1 sync frame per controller).
+    let bspTbl = pm.sliceMut[nvme.NvmeCoreTable](bspTblPhys, 1)
+    for ci in 0..ctrlCount {
+        match core.pool.allocOrderZeroed(pm, 5) {
+            Some(pb) {
+                bspTbl[0].exts[ci].prpBasePhys = pb
+                cold.recordNvmeCleanupFrame(core, pm, pb, 5)
+            }
+            None {}
+        }
+        match core.pool.allocZeroed(pm) {
+            Some(sp) {
+                bspTbl[0].exts[ci].syncPrpPhys = sp
+                cold.recordNvmeCleanupFrame(core, pm, sp, 0)
+            }
+            None {}
+        }
+    }
+
+    // Hand off per-core NvmeCoreTable + per-controller queues/PRP frames to every AP core.
+    for c in 1..nCpus {
+        var apTblPhys: u64 = 0
+        match core.pool.allocOrderZeroed(pm, 1) {
+            Some(tp) {
+                apTblPhys = tp
+                cold.recordNvmeCleanupFrame(core, pm, tp, 1)
+                let apTbl = pm.sliceMut[nvme.NvmeCoreTable](tp, 1)
+                apTbl[0].initEmpty()
+                apTbl[0].ctrlCount = u32(ctrlCount)
+                for ci in 0..ctrlCount {
+                    var extCopy = bspTbl[0].exts[ci]
+                    extCopy.prpBasePhys = 0
+                    extCopy.syncPrpPhys = 0
+                    let nvRo = arch.virtSlice[nvme.CoreNvme](cold.nvmeCtrlVa(core, pm, ci), 1)
+                    if c < int(nvRo[0].hwQueues) {
+                        match core.pool.allocOrderZeroed(pm, 5) {
+                            Some(pb) {
+                                extCopy.prpBasePhys = pb
+                                cold.recordNvmeCleanupFrame(core, pm, pb, 5)
+                            }
+                            None {}
+                        }
+                        match core.pool.allocZeroed(pm) {
+                            Some(sp) {
+                                extCopy.syncPrpPhys = sp
+                                cold.recordNvmeCleanupFrame(core, pm, sp, 0)
+                            }
+                            None {}
+                        }
+                    }
+                    apTbl[0].exts[ci] = extCopy
+                }
+            }
+            None {}
+        }
+        if apTblPhys != 0 {
+            var tpPayload: [48]byte = [0; 48]
+            ring.putU64LE(mut &tpPayload, 0, apTblPhys)
+            tpPayload[47] = byte(0xff)
+            let _ = core.pushPeerMsg(byte(c), ring.msgWithPayload(ring.OP_NVME_HANDOFF, 0, byte(48), tpPayload))
+        }
+        for ci in 0..ctrlCount {
+            let nvRo = arch.virtSlice[nvme.CoreNvme](cold.nvmeCtrlVa(core, pm, ci), 1)
+            let hwQ = int(nvRo[0].hwQueues)
+            var sqP: u64 = 0
+            var cqP: u64 = 0
+            if qDirs[ci] != 0 && c < hwQ {
+                let dir = pm.sliceMut[u64](qDirs[ci], 128)
+                sqP = dir[c]
+                cqP = dir[64 + c]
+            }
             let qid: u16 = if c < hwQ { u16(c + 1) } else { u16(0) }
             let proxyCore: byte = if hwQ > 0 { byte(c % hwQ) } else { 0 }
-            ring.putU64LE(mut &p, 0, cd[0].nvme.mmioBase)
-            ring.putU64LE(mut &p, 8, cd[0].nvme.numBlocks4k)
+            var p: [48]byte = [0; 48]
+            ring.putU64LE(mut &p, 0, nvRo[0].mmioBase)
+            ring.putU64LE(mut &p, 8, nvRo[0].numBlocks4k)
             ring.putU64LE(mut &p, 16, sqP)
             ring.putU64LE(mut &p, 24, cqP)
-            ring.putU32LE(mut &p, 32, cd[0].nvme.doorbellStride)
-            ring.putU32LE(mut &p, 36, cd[0].nvme.sectorSize)
+            ring.putU32LE(mut &p, 32, nvRo[0].doorbellStride)
+            ring.putU32LE(mut &p, 36, nvRo[0].sectorSize)
             ring.putU16LE(mut &p, 40, qid)
             p[42] = proxyCore
-            p[43] = cd[0].nvme.hwQueues
-            p[44] = if cd[0].nvme.msixEnabled { 1 } else { 0 }
-            p[45] = if cd[0].nvme.hasVwc { 1 } else { 0 }
-            p[46] = if cd[0].nvme.hasDsm { 1 } else { 0 }
-            let _ = core.pushPeerMsg(byte(c), ring.msgWithPayload(ring.OP_NVME_HANDOFF, 0, byte(47), p))
+            p[43] = nvRo[0].hwQueues
+            p[44] = if nvRo[0].msixEnabled { 1 } else { 0 }
+            p[45] = if nvRo[0].hasVwc { 1 } else { 0 }
+            p[46] = if nvRo[0].hasDsm { 1 } else { 0 }
+            p[47] = byte(ci)
+            let _ = core.pushPeerMsg(byte(c), ring.msgWithPayload(ring.OP_NVME_HANDOFF, 0, byte(48), p))
         }
-        core.pool.freeFrame(pm, qDirPhys)
-        arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.queuesDirPhys = u64(0)
     }
-    bootWriteStr(core, "[core 0] nvme-pci online (4k_blocks=")
-    bootWriteU64(core, cd[0].nvme.numBlocks4k)
-    bootWriteStr(core, ", sector=")
-    bootWriteU64(core, u64(cd[0].nvme.sectorSize))
-    bootWriteStr(core, ", queues=")
-    bootWriteU64(core, u64(cd[0].nvme.ioQueues))
-    bootWriteStr(core, ", msix=")
-    bootWriteU64(core, if cd[0].nvme.msixEnabled { 1 } else { 0 })
-    bootWriteStr(core, ") vwc=")
-    bootWriteU64(core, if cd[0].nvme.hasVwc { 1 } else { 0 })
-    bootWriteStr(core, " dsm=")
-    bootWriteU64(core, if cd[0].nvme.hasDsm { 1 } else { 0 })
-    bootWriteStr(core, "\n")
+
+    for ci in 0..ctrlCount {
+        if qDirs[ci] != 0 {
+            core.pool.freeFrame(pm, qDirs[ci])
+            cold.nvmeCtrlPtr(core, pm, ci)[0].queuesDirPhys = u64(0)
+        }
+    }
+
+    for ci in 0..ctrlCount {
+        let nvRo = arch.virtSlice[nvme.CoreNvme](cold.nvmeCtrlVa(core, pm, ci), 1)
+        let extRo = bspTbl[0].exts[ci]
+        if ci == 0 {
+            bootWriteStr(core, "[core 0] nvme-pci online (4k_blocks=")
+        } else {
+            bootWriteStr(core, "[core 0] nvme-pci ctrl=")
+            bootWriteU64(core, u64(ci))
+            bootWriteStr(core, " online (4k_blocks=")
+        }
+        bootWriteU64(core, nvRo[0].numBlocks4k)
+        bootWriteStr(core, ", sector=")
+        bootWriteU64(core, u64(nvRo[0].sectorSize))
+        bootWriteStr(core, ", queues=")
+        bootWriteU64(core, u64(nvRo[0].ioQueues))
+        bootWriteStr(core, ", msix=")
+        bootWriteU64(core, if nvRo[0].msixEnabled { 1 } else { 0 })
+        bootWriteStr(core, ") vwc=")
+        bootWriteU64(core, if nvRo[0].hasVwc { 1 } else { 0 })
+        bootWriteStr(core, " dsm=")
+        bootWriteU64(core, if nvRo[0].hasDsm { 1 } else { 0 })
+        bootWriteStr(core, " mdts_bytes=")
+        bootWriteU64(core, u64(extRo.maxTransferBytes))
+        bootWriteStr(core, " ns=")
+        bootWriteU64(core, u64(extRo.nsCount))
+        bootWriteStr(core, "\n")
+    }
 }
 
 fn initBspHardware(

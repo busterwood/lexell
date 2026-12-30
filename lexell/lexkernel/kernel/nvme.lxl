@@ -21,6 +21,10 @@ const NVME_ADMIN_CREATE_IOCQ: byte = 0x05
 const NVME_ADMIN_IDENTIFY: byte    = 0x06
 const NVME_ADMIN_SET_FEATURES: byte = 0x09
 
+const NVME_CNS_NAMESPACE: u32      = 0
+const NVME_CNS_CONTROLLER: u32     = 1
+const NVME_CNS_ACTIVE_NS_LIST: u32 = 2
+
 const NVME_FEAT_NUM_QUEUES: u32    = 0x07
 
 const NVME_CMD_FLUSH: byte = 0x00
@@ -34,11 +38,73 @@ const NVME_DSM_ATTR_DEALLOC: u32 = 1 << 2
 const PCI_CAP_ID_MSIX: byte      = 0x11
 pub const MSIX_NVME_VECTOR: byte = 0x34
 
+pub const MAX_NVME_CTRLS: int      = 8
+pub const MAX_NVME_NS: int         = 8
+pub const MAX_TRANSFER_PAGES: int  = 512
+pub const MAX_TRANSFER_BYTES: u32  = 2 * 1024 * 1024
+
 pub const MAX_IO_QUEUES: int = 64
 const NVME_Q_DEPTH: u32      = 64
 const NVME_Q_MASK: u16       = 63
 pub const MAX_SLOTS: int     = 32
 pub const SLOT_MASK: int     = 31
+
+pub type NvmeNsInfo = value record {
+    pub nsid: u32
+    pub sectorSize: u32
+    pub numBlocks4k: u64
+}
+
+pub fn (NvmeNsInfo) empty(): NvmeNsInfo {
+    return NvmeNsInfo{ nsid: 0, sectorSize: 0, numBlocks4k: 0 }
+}
+
+pub type NvmeCtrlExt = value record {
+    pub maxTransferBytes: u32
+    pub sgls: u32
+    pub nn: u32
+    pub mdts: byte
+    pub mpsMin: byte
+    pub nsCount: byte
+    pub active: bool
+    pub prpBasePhys: u64
+    pub syncPrpPhys: u64
+    pub ns: [8]NvmeNsInfo
+}
+
+pub fn (NvmeCtrlExt) empty(): NvmeCtrlExt {
+    return NvmeCtrlExt{
+        maxTransferBytes: 4096,
+        sgls: 0,
+        nn: 0,
+        mdts: 0,
+        mpsMin: 0,
+        nsCount: 0,
+        active: false,
+        prpBasePhys: 0,
+        syncPrpPhys: 0,
+        ns: [NvmeNsInfo.empty(); 8],
+    }
+}
+
+pub fn (ext: &NvmeCtrlExt) findNsIdx(nsid: u32): int {
+    if !ext.active || nsid == 0 { return -1 }
+    let lim = if int(ext.nsCount) > MAX_NVME_NS { MAX_NVME_NS } else { int(ext.nsCount) }
+    for i in 0..lim {
+        if ext.ns[i].nsid == nsid && ext.ns[i].numBlocks4k > 0 {
+            return i
+        }
+    }
+    return -1
+}
+
+pub fn (ext: &NvmeCtrlExt) maxTransferPages(hasPrpList: bool): int {
+    var pgs = int(ext.maxTransferBytes / 4096)
+    if pgs < 1 { pgs = 1 }
+    if pgs > MAX_TRANSFER_PAGES { pgs = MAX_TRANSFER_PAGES }
+    if !hasPrpList && pgs > 2 { pgs = 2 }
+    return pgs
+}
 
 pub type CoreNvme = value record {
     pub ready: bool
@@ -92,6 +158,32 @@ pub fn (CoreNvme) empty(): CoreNvme {
         numBlocks4k: 0, ioOps: 0,
         waiters: [virtio_blk.IoWaiter.Empty; 32],
     }
+}
+
+// Per-core page-backed NVMe controller table (order-1 = 8 KiB, allocated at boot and freed on shutdown).
+// Controller 0's CoreNvme stays pinned at CoreColdState.nvme; extra controllers 1..7 live here,
+// and all 8 controllers' extended capability/namespace/PRP metadata live in exts[0..7].
+pub type NvmeCoreTable = value record {
+    pub ctrlCount: u32
+    pub pad0: u32
+    pub exts: [8]NvmeCtrlExt
+    pub extraCtrls: [7]CoreNvme
+}
+
+pub fn (tbl: mut &NvmeCoreTable) initEmpty() {
+    tbl.ctrlCount = 0
+    tbl.pad0 = 0
+    for i in 0..MAX_NVME_CTRLS {
+        tbl.exts[i] = NvmeCtrlExt.empty()
+    }
+    for i in 0..7 {
+        tbl.extraCtrls[i] = CoreNvme.empty()
+    }
+}
+
+fn zeroFrame4k(pm: arch.PhysMapper, phys: u64) {
+    let words = pm.sliceMut[u64](phys, 512)
+    for i in 0..512 { words[i] = 0 }
 }
 
 fn freeNvmeQueues(nv: mut &CoreNvme, pool: mut &pmm.FramePool, pm: arch.PhysMapper) {
@@ -168,65 +260,40 @@ fn submitAdminCmd(
     return ok
 }
 
-pub fn (nv: mut &CoreNvme) initOnBsp(
+pub fn (nv: mut &CoreNvme) initBdfOnBsp(
     pool: mut &pmm.FramePool,
     pm: arch.PhysMapper,
     kernelCr3: u64,
     hhdmBase: u64,
     ac: mut &acpi.AcpiInfo,
+    bus: byte,
+    dev: byte,
+    func: byte,
     cpuCount: byte,
-    apicIds: &[u32]
+    apicIds: &[u32],
+    extOut: mut &NvmeCtrlExt
 ): bool {
-    nv.ready           = false
-    nv.msixEnabled     = false
-    nv.pendingDoorbell = false
-    nv.ioQueues        = 0
-    nv.pciBus          = 0
-    nv.pciDev          = 0xff
-    nv.pciFunc         = 0
-    nv.freeSlotMask    = 0xffff_ffff
-    nv.syncErrMask     = 0
-    nv.flushSlotMask   = 0
-    nv.hasVwc          = false
-    nv.hasDsm          = false
-    nv.batchMaxInFlight = 0
+    nv.ready              = false
+    nv.msixEnabled        = false
+    nv.pendingDoorbell    = false
+    nv.ioQueues           = 0
+    nv.pciBus             = bus
+    nv.pciDev             = dev
+    nv.pciFunc            = func
+    nv.freeSlotMask       = 0xffff_ffff
+    nv.syncErrMask        = 0
+    nv.flushSlotMask      = 0
+    nv.hasVwc             = false
+    nv.hasDsm             = false
+    nv.batchMaxInFlight   = 0
     nv.batchDeferredCount = 0
     nv.sqPhys = 0; nv.cqPhys = 0; nv.queuesDirPhys = 0
     nv.sqTail = 0; nv.cqHead = 0; nv.localQid = 0
     nv.phase = 1; nv.proxyOwnerCore = 0; nv.hwQueues = 0
+    nv.sectorSize = 0; nv.numBlocks4k = 0; nv.ioOps = 0
     for s in 0..MAX_SLOTS { nv.waiters[s] = virtio_blk.IoWaiter.Empty }
+    extOut = NvmeCtrlExt.empty()
 
-    var busMask: [32]byte = [0; 32]
-    acpi.discoverActivePciBuses(ac, hhdmBase, mut &busMask)
-    var found = false
-    for b in 0..256 {
-        if (busMask[b >> 3] & (byte(1) << (b & 7))) == 0 { continue }
-        for slot in 0..32 {
-            let id0 = acpi.pciCfgRead32(ac, hhdmBase, byte(b), byte(slot), 0, 0x00)
-            if (id0 & 0xffff) == 0xffff { continue }
-            let hdr0 = acpi.pciCfgRead8(ac, hhdmBase, byte(b), byte(slot), 0, 0x0e)
-            let maxFunc = if (hdr0 & 0x80) != 0 { 8 } else { 1 }
-            for func in 0..maxFunc {
-                let id = if func == 0 { id0 } else { acpi.pciCfgRead32(ac, hhdmBase, byte(b), byte(slot), byte(func), 0x00) }
-                if (id & 0xffff) == 0xffff { continue }
-                let classRev = acpi.pciCfgRead32(ac, hhdmBase, byte(b), byte(slot), byte(func), 0x08)
-                if (classRev >> 8) == 0x010802 {
-                    nv.pciBus  = byte(b)
-                    nv.pciDev  = byte(slot)
-                    nv.pciFunc = byte(func)
-                    found = true
-                    break
-                }
-            }
-            if found { break }
-        }
-        if found { break }
-    }
-    if !found { return false }
-
-    let bus  = nv.pciBus
-    let dev  = nv.pciDev
-    let func = nv.pciFunc
     let cmd = acpi.pciCfgRead32(ac, hhdmBase, bus, dev, func, 0x04)
     acpi.pciCfgWrite32(ac, hhdmBase, bus, dev, func, 0x04, (cmd | 0x0006) | 0x0400)
 
@@ -264,9 +331,11 @@ pub fn (nv: mut &CoreNvme) initOnBsp(
     }
 
     nv.mmioBase = hhdmBase + barPhys
-    let capHi = arch.mmioRead32(nv.mmioBase + NVME_REG_CAP_HI)
-    let dstrd = capHi & 0x0f
+    let capHi  = arch.mmioRead32(nv.mmioBase + NVME_REG_CAP_HI)
+    let dstrd  = capHi & 0x0f
+    let mpsMin = byte((capHi >> 16) & 0x0f)
     nv.doorbellStride = u32(4) << int(dstrd)
+    extOut.mpsMin = mpsMin
 
     arch.mmioWrite32(nv.mmioBase + NVME_REG_CC, 0)
     var waitOff = 0
@@ -344,36 +413,99 @@ pub fn (nv: mut &CoreNvme) initOnBsp(
         return false
     }
 
-    if !submitAdminCmd(nv, pm, NVME_ADMIN_IDENTIFY, 0, idPhys, 1, 0) {
+    // 1. Identify Controller (CNS = 1, NSID = 0) — parse MDTS, NN, ONCS, VWC, SGLS before reusing idPhys
+    zeroFrame4k(pm, idPhys)
+    if !submitAdminCmd(nv, pm, NVME_ADMIN_IDENTIFY, 0, idPhys, NVME_CNS_CONTROLLER, 0) {
         pool.freeFrame(pm, idPhys)
         freeNvmeQueues(nv, pool, pm)
         return false
     }
     let ctrlBytes = pm.sliceMut[byte](idPhys, 4096)
+    let mdts = ctrlBytes[77]
+    let nn   = u32(ctrlBytes[516]) | (u32(ctrlBytes[517]) << 8) |
+               (u32(ctrlBytes[518]) << 16) | (u32(ctrlBytes[519]) << 24)
     let oncs = u16(ctrlBytes[520]) | (u16(ctrlBytes[521]) << 8)
     nv.hasDsm = (oncs & u16(1 << 2)) != 0
     nv.hasVwc = (ctrlBytes[525] & byte(1)) != 0
+    let sgls = u32(ctrlBytes[536]) | (u32(ctrlBytes[537]) << 8) |
+               (u32(ctrlBytes[538]) << 16) | (u32(ctrlBytes[539]) << 24)
+    var maxXfer: u32 = MAX_TRANSFER_BYTES
+    if mdts != 0 {
+        let shift = 12 + int(mpsMin) + int(mdts)
+        if shift < 12 {
+            maxXfer = 4096
+        } else if shift < 21 {
+            maxXfer = u32(1) << shift
+        } else {
+            maxXfer = MAX_TRANSFER_BYTES
+        }
+    }
+    extOut.mdts = mdts
+    extOut.nn = nn
+    extOut.sgls = sgls
+    extOut.maxTransferBytes = maxXfer
 
-    if !submitAdminCmd(nv, pm, NVME_ADMIN_IDENTIFY, 1, idPhys, 0, 0) {
+    // 2. Discover active namespaces via Active Namespace ID List (CNS = 2, NSID = 0) with NSID=1 fallback
+    var nsids: [8]u32 = [0; 8]
+    var nsidCount = 0
+    zeroFrame4k(pm, idPhys)
+    if submitAdminCmd(nv, pm, NVME_ADMIN_IDENTIFY, 0, idPhys, NVME_CNS_ACTIVE_NS_LIST, 0) {
+        let listDw = pm.sliceMut[u32](idPhys, 1024)
+        for i in 0..1024 {
+            let nid = listDw[i]
+            if nid == 0 { break }
+            if nsidCount < MAX_NVME_NS {
+                nsids[nsidCount] = nid
+                nsidCount += 1
+            } else {
+                break
+            }
+        }
+    }
+    if nsidCount == 0 {
+        nsids[0] = 1
+        nsidCount = 1
+    }
+
+    // 3. Identify each active namespace (CNS = 0) and store (nsid, sectorSize, numBlocks4k)
+    for k in 0..nsidCount {
+        let nid = nsids[k]
+        zeroFrame4k(pm, idPhys)
+        if !submitAdminCmd(nv, pm, NVME_ADMIN_IDENTIFY, nid, idPhys, NVME_CNS_NAMESPACE, 0) {
+            continue
+        }
+        let idBytes = pm.sliceMut[byte](idPhys, 4096)
+        let nsze = u64(idBytes[0]) | (u64(idBytes[1]) << 8) | (u64(idBytes[2]) << 16) | (u64(idBytes[3]) << 24) |
+                   (u64(idBytes[4]) << 32) | (u64(idBytes[5]) << 40) | (u64(idBytes[6]) << 48) | (u64(idBytes[7]) << 56)
+        let flbas = int(idBytes[26] & 0x0f)
+        let lbads = int(idBytes[128 + flbas * 4 + 2])
+        var secSize: u32 = if lbads >= 9 && lbads <= 12 { u32(1) << lbads } else { 512 }
+        if secSize != 512 && secSize != 4096 { secSize = 512 }
+        let blocks4k = if secSize == 4096 { nsze } else { nsze / 8 }
+        if blocks4k > 0 && int(extOut.nsCount) < MAX_NVME_NS {
+            extOut.ns[int(extOut.nsCount)] = NvmeNsInfo{
+                nsid: nid,
+                sectorSize: secSize,
+                numBlocks4k: blocks4k,
+            }
+            extOut.nsCount += 1
+        }
+    }
+    if extOut.nsCount == 0 {
         pool.freeFrame(pm, idPhys)
         freeNvmeQueues(nv, pool, pm)
         return false
     }
-    let idBytes = pm.sliceMut[byte](idPhys, 4096)
-    let nsze = u64(idBytes[0]) | (u64(idBytes[1]) << 8) | (u64(idBytes[2]) << 16) | (u64(idBytes[3]) << 24) |
-               (u64(idBytes[4]) << 32) | (u64(idBytes[5]) << 40) | (u64(idBytes[6]) << 48) | (u64(idBytes[7]) << 56)
-    let flbas = int(idBytes[26] & 0x0f)
-    let lbads = int(idBytes[128 + flbas * 4 + 2])
-    var secSize: u32 = if lbads >= 9 && lbads <= 12 { u32(1) << lbads } else { 512 }
-    if secSize != 512 && secSize != 4096 { secSize = 512 }
-    nv.sectorSize = secSize
-    nv.numBlocks4k = if secSize == 4096 { nsze } else { nsze / 8 }
+    nv.sectorSize  = extOut.ns[0].sectorSize
+    nv.numBlocks4k = extOut.ns[0].numBlocks4k
+    extOut.active  = true
 
     if useMultiQueue {
         let qReq = u32(targetQueues - 1)
         if !submitAdminCmd(nv, pm, NVME_ADMIN_SET_FEATURES, 0, 0, NVME_FEAT_NUM_QUEUES, (qReq << 16) | qReq) {
             pool.freeFrame(pm, idPhys)
             freeNvmeQueues(nv, pool, pm)
+            extOut.active = false
             return false
         }
         let dir = pm.sliceMut[u64](nv.queuesDirPhys, 128)
@@ -385,6 +517,7 @@ pub fn (nv: mut &CoreNvme) initOnBsp(
                !submitAdminCmd(nv, pm, NVME_ADMIN_CREATE_IOSQ, 0, dir[q], (qMax << 16) | qid, sqCdw11) {
                 pool.freeFrame(pm, idPhys)
                 freeNvmeQueues(nv, pool, pm)
+                extOut.active = false
                 return false
             }
         }
@@ -395,6 +528,7 @@ pub fn (nv: mut &CoreNvme) initOnBsp(
            !submitAdminCmd(nv, pm, NVME_ADMIN_CREATE_IOSQ, 0, nv.sqPhys, (qMax << 16) | u32(1), (u32(1) << 16) | u32(1)) {
             pool.freeFrame(pm, idPhys)
             freeNvmeQueues(nv, pool, pm)
+            extOut.active = false
             return false
         }
         nv.ioQueues = 1
@@ -406,6 +540,38 @@ pub fn (nv: mut &CoreNvme) initOnBsp(
     pool.freeFrame(pm, idPhys)
     nv.ready = (nv.numBlocks4k > 0)
     return nv.ready
+}
+
+pub fn (nv: mut &CoreNvme) initOnBsp(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    kernelCr3: u64,
+    hhdmBase: u64,
+    ac: mut &acpi.AcpiInfo,
+    cpuCount: byte,
+    apicIds: &[u32]
+): bool {
+    var busMask: [32]byte = [0; 32]
+    acpi.discoverActivePciBuses(ac, hhdmBase, mut &busMask)
+    for b in 0..256 {
+        if (busMask[b >> 3] & (byte(1) << (b & 7))) == 0 { continue }
+        for slot in 0..32 {
+            let id0 = acpi.pciCfgRead32(ac, hhdmBase, byte(b), byte(slot), 0, 0x00)
+            if (id0 & 0xffff) == 0xffff { continue }
+            let hdr0 = acpi.pciCfgRead8(ac, hhdmBase, byte(b), byte(slot), 0, 0x0e)
+            let maxFunc = if (hdr0 & 0x80) != 0 { 8 } else { 1 }
+            for func in 0..maxFunc {
+                let id = if func == 0 { id0 } else { acpi.pciCfgRead32(ac, hhdmBase, byte(b), byte(slot), byte(func), 0x00) }
+                if (id & 0xffff) == 0xffff { continue }
+                let classRev = acpi.pciCfgRead32(ac, hhdmBase, byte(b), byte(slot), byte(func), 0x08)
+                if (classRev >> 8) == 0x010802 {
+                    var ext = NvmeCtrlExt.empty()
+                    return nv.initBdfOnBsp(pool, pm, kernelCr3, hhdmBase, ac, byte(b), byte(slot), byte(func), cpuCount, apicIds, mut &ext)
+                }
+            }
+        }
+    }
+    return false
 }
 
 pub fn (nv: mut &CoreNvme) initFromHandoff(
@@ -465,17 +631,9 @@ pub fn (nv: &CoreNvme) inFlightCount(): int {
     return MAX_SLOTS - countFreeSlots(nv.freeSlotMask)
 }
 
-pub fn (nv: mut &CoreNvme) trySubmit512Fua(
-    pm: arch.PhysMapper,
-    isWrite: bool,
-    fua: bool,
-    sector512: u64,
-    physBuf: u64,
-    waiter: virtio_blk.IoWaiter,
-    enclave: wlm.EnclaveTag
-): int {
-    let block4k = sector512 / 8
-    if !nv.ready || nv.localQid == 0 || nv.sqPhys == 0 || block4k >= nv.numBlocks4k || nv.freeSlotMask == 0 {
+// Reserve an async command slot, enforcing the 25% QOS_BATCH_BG (inFlight < 24) reservation.
+pub fn (nv: mut &CoreNvme) reserveSlot(enclave: wlm.EnclaveTag): int {
+    if !nv.ready || nv.localQid == 0 || nv.sqPhys == 0 || nv.freeSlotMask == 0 {
         return -1
     }
     let inFlight = MAX_SLOTS - countFreeSlots(nv.freeSlotMask)
@@ -492,20 +650,76 @@ pub fn (nv: mut &CoreNvme) trySubmit512Fua(
     let slot = nv.freeSlotMask.trailingZeros() & SLOT_MASK
     nv.freeSlotMask &= ~(u32(1) << slot)
     nv.flushSlotMask &= ~(u32(1) << slot)
+    return slot
+}
+
+pub fn (nv: mut &CoreNvme) releaseUnusedSlot(slot: int) {
+    if slot >= 0 && slot < MAX_SLOTS {
+        nv.waiters[slot] = virtio_blk.IoWaiter.Empty
+        nv.freeSlotMask |= (u32(1) << slot)
+    }
+}
+
+// Finalize and enqueue a prepared multi-page PRP SQE on a reserved slot.
+// For nPages >= 3, caller must have already populated prpList[0..(nPages-2)] at
+// (ext.prpBasePhys + u64(slot) * 4096) with physPages[1..(nPages-1)].
+pub fn (nv: mut &CoreNvme) submitPreparedSlot(
+    pm: arch.PhysMapper,
+    ext: &NvmeCtrlExt,
+    nsIdx: int,
+    slot: int,
+    isWrite: bool,
+    fua: bool,
+    sector512: u64,
+    phys0: u64,
+    phys1: u64,
+    nPages: int,
+    waiter: virtio_blk.IoWaiter
+): bool {
+    if slot < 0 || slot >= MAX_SLOTS || nPages < 1 || nPages > MAX_TRANSFER_PAGES {
+        return false
+    }
+    var nsid: u32 = 1
+    var secSize: u32 = if nv.sectorSize != 0 { nv.sectorSize } else { 512 }
+    var blocks4k: u64 = nv.numBlocks4k
+    if ext.active {
+        if nsIdx < 0 || nsIdx >= int(ext.nsCount) { return false }
+        nsid = ext.ns[nsIdx].nsid
+        secSize = if ext.ns[nsIdx].sectorSize != 0 { ext.ns[nsIdx].sectorSize } else { 512 }
+        blocks4k = ext.ns[nsIdx].numBlocks4k
+    } else if nsIdx != 0 {
+        return false
+    }
+    let totalBytes = u32(nPages) * 4096
+    if ext.active && totalBytes > ext.maxTransferBytes { return false }
+    if nPages >= 3 && ext.prpBasePhys == 0 { return false }
+    if secSize == 4096 && (sector512 & 7) != 0 { return false }
+    let block4k = sector512 / 8
+    if block4k >= blocks4k || u64(nPages) > (blocks4k - block4k) { return false }
+
     nv.waiters[slot] = waiter
 
     let opc: byte = if isWrite { NVME_CMD_WRITE } else { NVME_CMD_READ }
-    let slba: u64 = if nv.sectorSize == 4096 { block4k } else { sector512 }
-    let nlb: u32  = if nv.sectorSize == 4096 { 0 } else { 7 }
+    let slba: u64 = if secSize == 4096 { block4k } else { sector512 }
+    let nlb: u32  = (totalBytes / secSize) - 1
     let cdw12: u32 = nlb | (if isWrite && fua { NVME_RW_FUA } else { u32(0) })
+    let prp2: u64 = if nPages == 1 {
+        u64(0)
+    } else if nPages == 2 {
+        phys1
+    } else {
+        ext.prpBasePhys + u64(slot) * 4096
+    }
 
     let sqTail   = nv.sqTail
     let sqDwords = pm.sliceMut[u32](nv.sqPhys, 1024)
     let base = int(sqTail) * 16
     for w in 0..16 { sqDwords[base + w] = 0 }
-    sqDwords[base + 1]  = 1 // NSID = 1
-    sqDwords[base + 6]  = u32(physBuf & 0xffff_ffff)
-    sqDwords[base + 7]  = u32(physBuf >> 32)
+    sqDwords[base + 1]  = nsid
+    sqDwords[base + 6]  = u32(phys0 & 0xffff_ffff)
+    sqDwords[base + 7]  = u32(phys0 >> 32)
+    sqDwords[base + 8]  = u32(prp2 & 0xffff_ffff)
+    sqDwords[base + 9]  = u32(prp2 >> 32)
     sqDwords[base + 10] = u32(slba & 0xffff_ffff)
     sqDwords[base + 11] = u32(slba >> 32)
     sqDwords[base + 12] = cdw12
@@ -513,6 +727,93 @@ pub fn (nv: mut &CoreNvme) trySubmit512Fua(
 
     nv.sqTail = (sqTail + 1) & NVME_Q_MASK
     nv.pendingDoorbell = true
+    return true
+}
+
+pub fn (nv: mut &CoreNvme) trySubmitMultiPageNs(
+    pm: arch.PhysMapper,
+    ext: &NvmeCtrlExt,
+    nsIdx: int,
+    isWrite: bool,
+    fua: bool,
+    sector512: u64,
+    physPages: &[u64],
+    nPages: int,
+    waiter: virtio_blk.IoWaiter,
+    enclave: wlm.EnclaveTag
+): int {
+    if nPages < 1 || nPages > MAX_TRANSFER_PAGES || nPages > len(physPages) { return -1 }
+    if ext.active && u32(nPages) * 4096 > ext.maxTransferBytes { return -1 }
+    if nPages >= 3 && ext.prpBasePhys == 0 { return -1 }
+    let slot = nv.reserveSlot(enclave)
+    if slot < 0 { return -1 }
+    let phys0 = physPages[0]
+    let phys1 = if nPages >= 2 { physPages[1] } else { u64(0) }
+    if nPages >= 3 {
+        let prpList = pm.sliceMut[u64](ext.prpBasePhys + u64(slot) * 4096, 512)
+        for i in 1..nPages {
+            prpList[i - 1] = physPages[i]
+        }
+    }
+    if !nv.submitPreparedSlot(pm, ext, nsIdx, slot, isWrite, fua, sector512, phys0, phys1, nPages, waiter) {
+        nv.releaseUnusedSlot(slot)
+        return -1
+    }
+    return slot
+}
+
+pub fn (nv: mut &CoreNvme) trySubmitMultiPageContigNs(
+    pm: arch.PhysMapper,
+    ext: &NvmeCtrlExt,
+    nsIdx: int,
+    isWrite: bool,
+    fua: bool,
+    sector512: u64,
+    physBase: u64,
+    nPages: int,
+    waiter: virtio_blk.IoWaiter,
+    enclave: wlm.EnclaveTag
+): int {
+    if nPages < 1 || nPages > MAX_TRANSFER_PAGES { return -1 }
+    if ext.active && u32(nPages) * 4096 > ext.maxTransferBytes { return -1 }
+    if nPages >= 3 && ext.prpBasePhys == 0 { return -1 }
+    let slot = nv.reserveSlot(enclave)
+    if slot < 0 { return -1 }
+    let phys0 = physBase
+    let phys1 = if nPages >= 2 { physBase + 4096 } else { u64(0) }
+    if nPages >= 3 {
+        let prpList = pm.sliceMut[u64](ext.prpBasePhys + u64(slot) * 4096, 512)
+        for i in 1..nPages {
+            prpList[i - 1] = physBase + u64(i) * 4096
+        }
+    }
+    if !nv.submitPreparedSlot(pm, ext, nsIdx, slot, isWrite, fua, sector512, phys0, phys1, nPages, waiter) {
+        nv.releaseUnusedSlot(slot)
+        return -1
+    }
+    return slot
+}
+
+pub fn (nv: mut &CoreNvme) trySubmit512Fua(
+    pm: arch.PhysMapper,
+    isWrite: bool,
+    fua: bool,
+    sector512: u64,
+    physBuf: u64,
+    waiter: virtio_blk.IoWaiter,
+    enclave: wlm.EnclaveTag
+): int {
+    let block4k = sector512 / 8
+    if !nv.ready || nv.localQid == 0 || nv.sqPhys == 0 || block4k >= nv.numBlocks4k {
+        return -1
+    }
+    let slot = nv.reserveSlot(enclave)
+    if slot < 0 { return -1 }
+    let ext = NvmeCtrlExt.empty()
+    if !nv.submitPreparedSlot(pm, &ext, 0, slot, isWrite, fua, sector512, physBuf, 0, 1, waiter) {
+        nv.releaseUnusedSlot(slot)
+        return -1
+    }
     return slot
 }
 
@@ -527,8 +828,9 @@ pub fn (nv: mut &CoreNvme) trySubmit512(
     return nv.trySubmit512Fua(pm, isWrite, false, sector512, physBuf, waiter, enclave)
 }
 
-pub fn (nv: mut &CoreNvme) trySubmitFlush(
+pub fn (nv: mut &CoreNvme) trySubmitFlushNs(
     pm: arch.PhysMapper,
+    nsid: u32,
     waiter: virtio_blk.IoWaiter
 ): int {
     if !nv.ready || nv.localQid == 0 || nv.sqPhys == 0 || nv.freeSlotMask == 0 {
@@ -543,7 +845,7 @@ pub fn (nv: mut &CoreNvme) trySubmitFlush(
     let sqDwords = pm.sliceMut[u32](nv.sqPhys, 1024)
     let base = int(sqTail) * 16
     for w in 0..16 { sqDwords[base + w] = 0 }
-    sqDwords[base + 1] = 1 // NSID = 1
+    sqDwords[base + 1] = if nsid != 0 { nsid } else { u32(1) }
     arch.storeReleaseU32(mut &sqDwords[base + 0], u32(NVME_CMD_FLUSH) | (u32(slot) << 16))
 
     nv.sqTail = (sqTail + 1) & NVME_Q_MASK
@@ -551,7 +853,14 @@ pub fn (nv: mut &CoreNvme) trySubmitFlush(
     return slot
 }
 
-pub fn (nv: mut &CoreNvme) syncFlush(pm: arch.PhysMapper): bool {
+pub fn (nv: mut &CoreNvme) trySubmitFlush(
+    pm: arch.PhysMapper,
+    waiter: virtio_blk.IoWaiter
+): int {
+    return nv.trySubmitFlushNs(pm, 1, waiter)
+}
+
+pub fn (nv: mut &CoreNvme) syncFlushNs(pm: arch.PhysMapper, nsid: u32): bool {
     if !nv.ready || nv.localQid == 0 || nv.sqPhys == 0 || nv.cqPhys == 0 {
         return false
     }
@@ -572,7 +881,7 @@ pub fn (nv: mut &CoreNvme) syncFlush(pm: arch.PhysMapper): bool {
     let sqDwords = pm.sliceMut[u32](sqPhys, 1024)
     let base = int(sqTail) * 16
     for w in 0..16 { sqDwords[base + w] = 0 }
-    sqDwords[base + 1] = 1 // NSID = 1
+    sqDwords[base + 1] = if nsid != 0 { nsid } else { u32(1) }
     arch.storeReleaseU32(mut &sqDwords[base + 0], u32(NVME_CMD_FLUSH) | (u32(cid) << 16))
 
     let nextTail = (sqTail + 1) & NVME_Q_MASK
@@ -601,9 +910,14 @@ pub fn (nv: mut &CoreNvme) syncFlush(pm: arch.PhysMapper): bool {
     return ok
 }
 
-pub fn (nv: mut &CoreNvme) dsmDeallocate(
+pub fn (nv: mut &CoreNvme) syncFlush(pm: arch.PhysMapper): bool {
+    return nv.syncFlushNs(pm, 1)
+}
+
+pub fn (nv: mut &CoreNvme) dsmDeallocateNs(
     pool: mut &pmm.FramePool,
     pm: arch.PhysMapper,
+    nsid: u32,
     slba: u64,
     nlb: u32
 ): bool {
@@ -638,7 +952,7 @@ pub fn (nv: mut &CoreNvme) dsmDeallocate(
     let sqDwords = pm.sliceMut[u32](sqPhys, 1024)
     let base = int(sqTail) * 16
     for w in 0..16 { sqDwords[base + w] = 0 }
-    sqDwords[base + 1]  = 1 // NSID = 1
+    sqDwords[base + 1]  = if nsid != 0 { nsid } else { u32(1) }
     sqDwords[base + 6]  = u32(rangePhys & 0xffff_ffff)
     sqDwords[base + 7]  = u32(rangePhys >> 32)
     sqDwords[base + 10] = 0 // 1 range (0-based)
@@ -672,6 +986,15 @@ pub fn (nv: mut &CoreNvme) dsmDeallocate(
     return ok
 }
 
+pub fn (nv: mut &CoreNvme) dsmDeallocate(
+    pool: mut &pmm.FramePool,
+    pm: arch.PhysMapper,
+    slba: u64,
+    nlb: u32
+): bool {
+    return nv.dsmDeallocateNs(pool, pm, 1, slba, nlb)
+}
+
 pub fn (nv: mut &CoreNvme) flushDoorbellIfNeeded() {
     if !nv.pendingDoorbell || !nv.ready || nv.localQid == 0 {
         return
@@ -688,17 +1011,38 @@ pub fn (nv: &CoreNvme) hasCq0Pending(pm: arch.PhysMapper): bool {
     return ((dw3 >> 16) & 1) == u32(nv.phase)
 }
 
-pub fn (nv: mut &CoreNvme) io4kOnQueueFua(
+// Synchronous multi-page PRP read/write on this core's queue.
+// For nPages >= 3, caller must have populated prpList[0..(nPages-2)] at ext.syncPrpPhys.
+pub fn (nv: mut &CoreNvme) ioPagesPreparedOnQueueNs(
     pm: arch.PhysMapper,
-    _qIdxIn: int,
+    ext: &NvmeCtrlExt,
+    nsIdx: int,
     isWrite: bool,
     fua: bool,
     block4k: u64,
-    physBuf: u64
+    phys0: u64,
+    phys1: u64,
+    nPages: int
 ): bool {
-    if !nv.ready || nv.localQid == 0 || nv.sqPhys == 0 || block4k >= nv.numBlocks4k {
+    if !nv.ready || nv.localQid == 0 || nv.sqPhys == 0 || nv.cqPhys == 0 || nPages < 1 || nPages > MAX_TRANSFER_PAGES {
         return false
     }
+    var nsid: u32 = 1
+    var secSize: u32 = if nv.sectorSize != 0 { nv.sectorSize } else { 512 }
+    var blocks4k: u64 = nv.numBlocks4k
+    if ext.active {
+        if nsIdx < 0 || nsIdx >= int(ext.nsCount) { return false }
+        nsid = ext.ns[nsIdx].nsid
+        secSize = if ext.ns[nsIdx].sectorSize != 0 { ext.ns[nsIdx].sectorSize } else { 512 }
+        blocks4k = ext.ns[nsIdx].numBlocks4k
+    } else if nsIdx != 0 {
+        return false
+    }
+    let totalBytes = u32(nPages) * 4096
+    if ext.active && totalBytes > ext.maxTransferBytes { return false }
+    if nPages >= 3 && ext.syncPrpPhys == 0 { return false }
+    if block4k >= blocks4k || u64(nPages) > (blocks4k - block4k) { return false }
+
     let sqPhys   = nv.sqPhys
     let cqPhys   = nv.cqPhys
     let sqTail   = nv.sqTail
@@ -713,16 +1057,25 @@ pub fn (nv: mut &CoreNvme) io4kOnQueueFua(
     if nv.nextCid < 64 { nv.nextCid = 64 }
 
     let opc: byte = if isWrite { NVME_CMD_WRITE } else { NVME_CMD_READ }
-    let slba: u64 = if nv.sectorSize == 4096 { block4k } else { block4k * 8 }
-    let nlb: u32  = if nv.sectorSize == 4096 { 0 } else { 7 }
+    let slba: u64 = if secSize == 4096 { block4k } else { block4k * 8 }
+    let nlb: u32  = (totalBytes / secSize) - 1
     let cdw12: u32 = nlb | (if isWrite && fua { NVME_RW_FUA } else { u32(0) })
+    let prp2: u64 = if nPages == 1 {
+        u64(0)
+    } else if nPages == 2 {
+        phys1
+    } else {
+        ext.syncPrpPhys
+    }
 
     let sqDwords = pm.sliceMut[u32](sqPhys, 1024)
     let base = int(sqTail) * 16
     for w in 0..16 { sqDwords[base + w] = 0 }
-    sqDwords[base + 1]  = 1 // NSID = 1
-    sqDwords[base + 6]  = u32(physBuf & 0xffff_ffff)
-    sqDwords[base + 7]  = u32(physBuf >> 32)
+    sqDwords[base + 1]  = nsid
+    sqDwords[base + 6]  = u32(phys0 & 0xffff_ffff)
+    sqDwords[base + 7]  = u32(phys0 >> 32)
+    sqDwords[base + 8]  = u32(prp2 & 0xffff_ffff)
+    sqDwords[base + 9]  = u32(prp2 >> 32)
     sqDwords[base + 10] = u32(slba & 0xffff_ffff)
     sqDwords[base + 11] = u32(slba >> 32)
     sqDwords[base + 12] = cdw12
@@ -752,6 +1105,41 @@ pub fn (nv: mut &CoreNvme) io4kOnQueueFua(
     arch.mmioWrite32(nv.mmioBase + 0x1000 + cqDbMult * u64(nv.doorbellStride), u32(cqHead))
     nv.ioOps += 1
     return ok
+}
+
+pub fn (nv: mut &CoreNvme) ioPagesOnQueueNs(
+    pm: arch.PhysMapper,
+    ext: &NvmeCtrlExt,
+    nsIdx: int,
+    isWrite: bool,
+    fua: bool,
+    block4k: u64,
+    physPages: &[u64],
+    nPages: int
+): bool {
+    if nPages < 1 || nPages > MAX_TRANSFER_PAGES || nPages > len(physPages) { return false }
+    let phys0 = physPages[0]
+    let phys1 = if nPages >= 2 { physPages[1] } else { u64(0) }
+    if nPages >= 3 {
+        if ext.syncPrpPhys == 0 { return false }
+        let prpList = pm.sliceMut[u64](ext.syncPrpPhys, 512)
+        for i in 1..nPages {
+            prpList[i - 1] = physPages[i]
+        }
+    }
+    return nv.ioPagesPreparedOnQueueNs(pm, ext, nsIdx, isWrite, fua, block4k, phys0, phys1, nPages)
+}
+
+pub fn (nv: mut &CoreNvme) io4kOnQueueFua(
+    pm: arch.PhysMapper,
+    _qIdxIn: int,
+    isWrite: bool,
+    fua: bool,
+    block4k: u64,
+    physBuf: u64
+): bool {
+    let ext = NvmeCtrlExt.empty()
+    return nv.ioPagesPreparedOnQueueNs(pm, &ext, 0, isWrite, fua, block4k, physBuf, 0, 1)
 }
 
 pub fn (nv: mut &CoreNvme) io4kOnQueue(

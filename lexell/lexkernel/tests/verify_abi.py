@@ -42,6 +42,7 @@ import "./diskq"
 import "./hotswap"
 import "./telemetry"
 import "./netwatch"
+import "./nvme"
 
 pub fn bspMain(
     a: &ring.KernelMsg,
@@ -123,7 +124,10 @@ pub fn bspMain(
     sw0: &netwatch.SockWatchSlot,
     ws0: &netwatch.WlmSvcSlot,
     ns0: &netwatch.NetWatchSlab,
-    cn0: &netwatch.CoreNetWatch
+    cn0: &netwatch.CoreNetWatch,
+    nvNs0: &nvme.NvmeNsInfo,
+    nvExt0: &nvme.NvmeCtrlExt,
+    nvTbl0: &nvme.NvmeCoreTable
 ): u64 {
     let x = match b.tryPop() { Some(msg) { u64(msg.opcode) } None { 0 } }
     return x + u64(a.opcode) + u64(c.hhdmBase) + u64(d.rax) + u64(e.mm.brkBase) + u64(as0.brkBase) +
@@ -151,7 +155,8 @@ pub fn bspMain(
         c26.cr3 + c27.retRax + u64(q1.share.lastKey) + q2.next + q3.present +
         th0.timestampNs + u64(tr0.hdr.recType) + u64(tc0.magic) + u64(ct0.active) +
         u64(lh0.buckets[0]) + fe0.connsTotal + sw0.startNs + u64(ws0.inflightInbound) +
-        u64(ns0.edgeCount) + u64(cn0.active)
+        u64(ns0.edgeCount) + u64(cn0.active) +
+        u64(nvNs0.nsid) + u64(nvExt0.maxTransferBytes) + u64(nvTbl0.ctrlCount)
 }
 """
 
@@ -904,6 +909,27 @@ ABI_SPECS = [
         "f_coreId": 1,
         "f_slabPhys": 8,
         "f_cr3": 16,
+    }),
+    ("NvmeNsInfo", "nvme_NvmeNsInfo", 16, 16, {
+        "f_nsid": 0,
+        "f_sectorSize": 4,
+        "f_numBlocks4k": 8,
+    }),
+    ("NvmeCtrlExt", "nvme_NvmeCtrlExt", 160, 160, {
+        "f_maxTransferBytes": 0,
+        "f_sgls": 4,
+        "f_nn": 8,
+        "f_mdts": 12,
+        "f_mpsMin": 13,
+        "f_nsCount": 14,
+        "f_active": 15,
+        "f_prpBasePhys": 16,
+        "f_syncPrpPhys": 24,
+        "f_ns": 32,
+    }),
+    ("NvmeCoreTable", "nvme_NvmeCoreTable", None, 8192, {
+        "f_ctrlCount": 0,
+        "f_exts": 8,
     }),
 ]
 
