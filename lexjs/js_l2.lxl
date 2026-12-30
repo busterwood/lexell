@@ -36434,6 +36434,99 @@ fn runWatchpointLowering(snap: &L2VmSnap, ctx: &L2JitCtx, g: mut &L2Graph) {
     }
 }
 
+// Phase 73: Sink pure single-use `L2_ADD_I32_IMM` back-edge PHI increments (e.g. Crypto am3#36 `i++`!)
+// to immediately before `L2_JMP hdr`, ending the live overlap with `i` and eliminating spill/reload pairs!
+fn sinkLatchAddImm(g: mut &L2Graph) {
+    let nb = len(g.blocks)
+    let nn = len(g.nodes)
+    if nb == 0 || nn == 0 { return }
+    var useCnt = array(nn, 0)
+    var inSnap = array(nn, false)
+    var sVis = array(len(g.snaps), 0)
+    var anyCand = false
+    for b in 0..nb {
+        let ns = &g.blocks[b].nodes
+        let nLen = len(ns)
+        if nLen >= 2 {
+            let term = g.nodes[ns[nLen - 1]]
+            if term.op == L2_JMP && term.a >= i32(0) && int(term.a) < nb && g.blocks[int(term.a)].isLoopHeader {
+                for ni in 0..(nLen - 1) {
+                    let nd = g.nodes[ns[ni]]
+                    if nd.op == L2_ADD_I32_IMM && (nd.flags & (NF_DEAD | NF_DEOPT)) == u16(0) && nd.a >= i32(0) {
+                        anyCand = true; break
+                    }
+                }
+            }
+        }
+        if anyCand { break }
+    }
+    if !anyCand { return }
+    for b in 0..nb {
+        let phs = &g.blocks[b].phis
+        for pi in 0..len(phs) {
+            let pnd = g.nodes[phs[pi]]
+            if (pnd.flags & NF_DEAD) != u16(0) { continue }
+            for k in 0..int(pnd.b) {
+                let av = int(g.phiArgs[int(pnd.a) + k])
+                if av >= 0 && av < nn { useCnt[av] += 1 }
+            }
+        }
+        let ns = &g.blocks[b].nodes
+        for ni in 0..len(ns) {
+            let nd = g.nodes[ns[ni]]
+            if nd.op == L2_NOP || (nd.flags & NF_DEAD) != u16(0) { continue }
+            if (nd.flags & NF_DEOPT) != u16(0) && nd.aux >= i32(0) && int(nd.aux) < len(g.snaps) {
+                markSnapChainBoolVis(g, int(nd.aux), mut &inSnap, nn, mut &sVis, 1)
+            }
+            let inp = opInputs(nd.op)
+            if (inp & IN_A) != byte(0) && nd.a >= i32(0) && int(nd.a) < nn { useCnt[int(nd.a)] += 1 }
+            if (inp & IN_B) != byte(0) && nd.b >= i32(0) && int(nd.b) < nn { useCnt[int(nd.b)] += 1 }
+            if (inp & IN_C) != byte(0) && nd.c >= i32(0) && int(nd.c) < nn { useCnt[int(nd.c)] += 1 }
+            if nd.op == L2_CALL_DIRECT || nd.op == L2_CALL_CLOSURE || nd.op == L2_CALL_METH_POLY ||
+               nd.op == L2_CALL_METH_NAT || nd.op == L2_NEW_CALL || nd.op == L2_NEW_CALL_GENERIC || nd.op == L2_NEW_ARR {
+                let a0 = callArgStart(nd); let ac = callArgCount(nd)
+                for k in a0..(a0 + ac) {
+                    let av = int(g.callArgs[k])
+                    if av >= 0 && av < nn { useCnt[av] += 1 }
+                }
+            }
+        }
+    }
+    for b in 0..nb {
+        let nLen = len(g.blocks[b].nodes)
+        if nLen < 3 { continue }
+        let term = g.nodes[g.blocks[b].nodes[nLen - 1]]
+        if term.op != L2_JMP || term.a < i32(0) || int(term.a) >= nb { continue }
+        let hdr = int(term.a)
+        if !g.blocks[hdr].isLoopHeader || len(g.blocks[hdr].phis) == 0 { continue }
+        var predIdx = -1
+        for pk in 0..len(g.blocks[hdr].preds) { if g.blocks[hdr].preds[pk] == b { predIdx = pk; break } }
+        if predIdx < 0 { continue }
+        var sinkIds: []int = []
+        var isSink = array(nLen, false)
+        for ni in 0..(nLen - 1) {
+            let nid = g.blocks[b].nodes[ni]
+            let nd = g.nodes[nid]
+            if nd.op != L2_ADD_I32_IMM || (nd.flags & (NF_DEAD | NF_DEOPT)) != u16(0) || nd.a < i32(0) { continue }
+            if useCnt[nid] != 1 || inSnap[nid] { continue }
+            var isHdrPhiArg = false
+            for pi in 0..len(g.blocks[hdr].phis) {
+                let pnd = g.nodes[g.blocks[hdr].phis[pi]]
+                if (pnd.flags & NF_DEAD) == u16(0) && predIdx < int(pnd.b) && int(g.phiArgs[int(pnd.a) + predIdx]) == nid {
+                    isHdrPhiArg = true; break
+                }
+            }
+            if isHdrPhiArg { isSink[ni] = true; append(mut &sinkIds, nid) }
+        }
+        if len(sinkIds) == 0 { continue }
+        var newNodes: []int = withCapacity(nLen)
+        for ni in 0..(nLen - 1) { if !isSink[ni] { append(mut &newNodes, g.blocks[b].nodes[ni]) } }
+        for si in 0..len(sinkIds) { append(mut &newNodes, sinkIds[si]) }
+        append(mut &newNodes, g.blocks[b].nodes[nLen - 1])
+        g.blocks[b].nodes = newNodes
+    }
+}
+
 pub fn compileL2Backend(jobIn: L2BgJob): L2BgResult {
     let t0 = time.monotonicNs()
     var job = jobIn
@@ -36455,6 +36548,7 @@ pub fn compileL2Backend(jobIn: L2BgJob): L2BgResult {
     runShrinkSnapObjVals(mut &gVal)
     narrowPtrSelects(mut &gVal)
     runWatchpointLowering(&snap, ctx, mut &gVal)
+    sinkLatchAddImm(mut &gVal)
     let selfFi = snap.findFnIdx(fnId)
     let emptyExc: []u32 = []
     let regExcStarts = if selfFi >= 0 { &snap.fns[selfFi].excStarts } else { &emptyExc }
