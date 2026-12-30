@@ -48,6 +48,7 @@ import "./pty"
 import "./vm_ept"
 import "./shmpin"
 import "./proc"
+import "./nvme"
 
 const REPORT_CR3: int          = 0
 const REPORT_ENTRY_RIP: int    = 1
@@ -1733,6 +1734,7 @@ fn bspMain(
     if step == 38 { return runStep38(core0, pm) }
     if step == 39 { return runStep39(core0, pm) }
     if step == 40 { return runStep40(core0, pm) }
+    if step == 41 { return runStep41(core0, r01, pm) }
 
     return 999
 }
@@ -6116,6 +6118,126 @@ fn runStep40(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
     core0.activeTaskCount = savedActCnt
     return 0
 }
+
+fn runStep41(core0: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: arch.PhysMapper): i32 {
+    // Step 41 (Issue #11): NVMe CID aliasing guard, sync-on-async-queue refusal,
+    // !hasDsm / non-NVMe BLKDISCARD -EOPNOTSUPP, and async DSM rangePhys lifetime.
+    let cd = arch.virtSliceMut[cold.CoreColdState](core0.coldVa, 1)
+    let savedNvme      = cd[0].nvme
+    let savedTblPhys   = cd[0].nvmeTablePhys
+    let savedFlushes   = cd[0].nvmeFlushes
+    let savedDsms      = cd[0].nvmeDsms
+    let savedFd2       = core0.tcbs()[2].fds[10]
+    let savedFd3       = core0.tcbs()[2].fds[11]
+    let savedFd4       = core0.tcbs()[2].fds[12]
+    let savedTcb2St    = core0.tcbs()[2].state
+    let savedTcb2Rax   = core0.tcbs()[2].regs.rax
+
+    let liveBefore = core0.pool.livePages()
+    let sqPhys   = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 4101 } }
+    let cqPhys   = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 4102 } }
+    let mmioPhys = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 4103 } }
+    let mmio2    = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 4104 } }
+    let _ = mmio2
+
+    // Note: doorbells live at mmioBase + 0x1000 + mult*stride, so allocate an order-1 (8 KiB) block for mmioBase!
+    core0.pool.freeFrame(pm, mmioPhys)
+    core0.pool.freeFrame(pm, mmio2)
+    let mmioOrd1 = match core0.pool.allocOrderZeroed(pm, 1) { Some(p) { p } None { return 4105 } }
+
+    cd[0].nvmeTablePhys = u64(0)
+    cd[0].nvmeFlushes   = u64(0)
+    cd[0].nvmeDsms      = u64(0)
+    cd[0].nvme.initFromHandoff(
+        pm.hhdmBase + mmioOrd1,
+        u64(64), sqPhys, cqPhys, u32(4), u32(512), u16(1), byte(0), byte(1),
+        false, true, true
+    )
+
+    // 41A: CID aliasing guard (cid=64 must NOT alias onto async slot 0!)
+    core0.tcbs()[2].state = tcb.TaskState.Waiting
+    core0.setCont(2, tcb.SyscallCont.WaitVirtioBlk { physDst: 0, len: 0 })
+    core0.tcbs()[2].regs.rax = u64(0xdeadbeef)
+    let fSlot = cd[0].nvme.trySubmitFlushNs(
+        pm, 1, virtio_blk.IoWaiter.PosixTcb { tcbIdx: u16(2), byteLen: 0, enclave: wlm.EnclaveTag.defaultInteractive() }
+    )
+    if fSlot != 0 { return 4110 }
+    if (cd[0].nvme.freeSlotMask & u32(1)) != 0 { return 4111 }
+    if (cd[0].nvme.flushSlotMask & u32(1)) == 0 { return 4112 }
+
+    // 41B: Sync helpers MUST refuse to run while async slots are in flight (freeSlotMask != 0xffff_ffff)
+    let extEmpty = nvme.NvmeCtrlExt.empty()
+    if cd[0].nvme.syncFlushNs(pm, 1) { return 4113 }
+    if cd[0].nvme.dsmDeallocateNs(mut &core0.pool, pm, 1, 0, 8) { return 4114 }
+    if cd[0].nvme.ioPagesPreparedOnQueueNs(pm, &extEmpty, 0, false, false, 0, sqPhys, 0, 1) { return 4115 }
+
+    // Inject CQE[0] with cid=64 (64 & 31 == 0!), phase=1, status=0
+    let cqDw = pm.sliceMut[u32](cqPhys, 256)
+    cqDw[0 * 4 + 3] = (u32(1) << 16) | u32(64)
+    proc.completeNvmeCqs(core0, txPeer, pm)
+    // cid=64 must be consumed (cqHead==1) WITHOUT touching slot 0 or waking TCB 2!
+    if cd[0].nvme.cqHead != 1 { return 4120 }
+    if (cd[0].nvme.freeSlotMask & u32(1)) != 0 { return 4121 }
+    if (cd[0].nvme.flushSlotMask & u32(1)) == 0 { return 4122 }
+    if cd[0].nvmeFlushes != 0 { return 4123 }
+    if core0.tcbs()[2].regs.rax != u64(0xdeadbeef) { return 4124 }
+
+    // Now inject real CQE[1] with cid=0, phase=1, status=0
+    cqDw[1 * 4 + 3] = (u32(1) << 16) | u32(0)
+    proc.completeNvmeCqs(core0, txPeer, pm)
+    if cd[0].nvme.cqHead != 2 { return 4125 }
+    if cd[0].nvme.freeSlotMask != 0xffff_ffff { return 4126 }
+    if cd[0].nvme.flushSlotMask != 0 { return 4127 }
+    if cd[0].nvmeFlushes != 1 { return 4128 }
+    if core0.tcbs()[2].regs.rax != 0 { return 4129 }
+
+    // 41C: Async trySubmitDsmNs with ext.prpBasePhys==0 allocates 1 rangePhys frame
+    // and frees it ONLY when real matching CQE arrives (0 leaks, 0 DMA UAF).
+    let livePreDsm = core0.pool.livePages()
+    let dSlot = cd[0].nvme.trySubmitDsmNs(
+        mut &core0.pool, pm, &extEmpty, 1, 8, 8, virtio_blk.IoWaiter.NvmeDsmSync { freePhys: u64(0) }
+    )
+    if dSlot != 0 { return 4130 }
+    if core0.pool.livePages() != livePreDsm + 1 { return 4131 }
+    // Inject mismatched cid=64 again — must NOT free rangePhys or increment nvmeDsms!
+    cqDw[2 * 4 + 3] = (u32(1) << 16) | u32(64)
+    proc.completeNvmeCqs(core0, txPeer, pm)
+    if core0.pool.livePages() != livePreDsm + 1 { return 4132 }
+    if cd[0].nvmeDsms != 0 { return 4133 }
+    // Now inject real cid=0 CQE — must free rangePhys and increment nvmeDsms!
+    cqDw[3 * 4 + 3] = (u32(1) << 16) | u32(0)
+    proc.completeNvmeCqs(core0, txPeer, pm)
+    if core0.pool.livePages() != livePreDsm { return 4134 }
+    if cd[0].nvmeDsms != 1 { return 4135 }
+    if cd[0].nvme.freeSlotMask != 0xffff_ffff { return 4136 }
+
+    // 41D: !hasDsm and non-NVMe BLKDISCARD return -EOPNOTSUPP (~u64(94))
+    cd[0].nvme.hasDsm = false
+    if cd[0].nvme.trySubmitDsmNs(mut &core0.pool, pm, &extEmpty, 1, 0, 8, virtio_blk.IoWaiter.NvmeDsmSync { freePhys: u64(0) }) != -1 { return 4140 }
+    if cd[0].nvme.dsmDeallocateNs(mut &core0.pool, pm, 1, 0, 8) { return 4141 }
+    core0.tcbs()[2].fds[10] = tcb.FdEntry { kind: tcb.FD_NVME_DEV, flags: 2, targetIdx: 0, offset: 0 }
+    core0.tcbs()[2].fds[11] = tcb.FdEntry { kind: tcb.FD_BLKDEV,   flags: 2, targetIdx: 0, offset: 0 }
+    core0.tcbs()[2].fds[12] = tcb.FdEntry { kind: tcb.FD_BLKDEV_B, flags: 2, targetIdx: 0, offset: 0 }
+    if fdops.sysIoctl(core0, pm, 2, 10, fdops.BLKDISCARD, 0x1000) != ~u64(94) { return 4142 }
+    if fdops.sysIoctl(core0, pm, 2, 11, fdops.BLKDISCARD, 0x1000) != ~u64(94) { return 4143 }
+    if fdops.sysIoctl(core0, pm, 2, 12, fdops.BLKDISCARD, 0x1000) != ~u64(94) { return 4144 }
+
+    // Cleanup & verify 0 leaked frames
+    core0.pool.freeFrame(pm, sqPhys)
+    core0.pool.freeFrame(pm, cqPhys)
+    core0.pool.freeOrder(pm, mmioOrd1, 1)
+    cd[0].nvme            = savedNvme
+    cd[0].nvmeTablePhys   = savedTblPhys
+    cd[0].nvmeFlushes     = savedFlushes
+    cd[0].nvmeDsms        = savedDsms
+    core0.tcbs()[2].fds[10] = savedFd2
+    core0.tcbs()[2].fds[11] = savedFd3
+    core0.tcbs()[2].fds[12] = savedFd4
+    core0.tcbs()[2].state   = savedTcb2St
+    core0.tcbs()[2].regs.rax = savedTcb2Rax
+    if core0.pool.livePages() != liveBefore { return 4150 }
+    return 0
+}
 """
 
 HOST_C_DRIVER = """\
@@ -6511,7 +6633,7 @@ int main(int argc, char **argv) {
         assert(strcmp(p_up, "5.23 9.03\\n") == 0);
         assert(strcmp(p_load, "0.10 0.05 0.02 1/2 3\\n") == 0);
         assert(strstr(p_lk, "version=0.1.0-shared-nothing cpus=2 ticks=5230 syscalls=300 preempts=120") != NULL);
-        assert(strstr(p_lk, "busy_ticks=1200 idle_ticks=9030 idle_wakeups=450 tickless=0 tsc_mhz=0 hwp=0 c0_wakeups=450 c1_wakeups=0 fs_cache_hits=0 fs_cache_misses=0 fs_pinned_ro_pages=0 smep=0 umip=0 pcid=0 rdrand=0 rng_secure=0 svm=0 vmx=0 cat=0 lexvm_active=0 lexvm_vmexits=0 kernel_ver=1 hotswaps=0 schema=3 swap_refused=none extra_ports=256 wlm_crit=1 wlm_inter=2 wlm_batch=3 wlm_dma_reserved=8 numa_nodes=1 ring_slots=256 eevdf_picks=0 eevdf_preempts=0 eevdf_vclock=0 eevdf_donations=0 service_core_borrows=0 service_core_reclaims=0 service_core_poll_hits=0 service_core_poll_spins=0 service_core_poll_misses=0 sock_migrations=0 sock_mig_forwards=0 thread_migrations=0 nvme_flushes=0 nvme_dsm=0 nvme_batch_deferred=0 nvme_batch_max_inflight=0 nvme_ctrls=0 nvme_io_ops=0 blk_batch_deferred=0\\n") != NULL);
+        assert(strstr(p_lk, "busy_ticks=1200 idle_ticks=9030 idle_wakeups=450 tickless=0 tsc_mhz=0 hwp=0 c0_wakeups=450 c1_wakeups=0 fs_cache_hits=0 fs_cache_misses=0 fs_pinned_ro_pages=0 smep=0 umip=0 pcid=0 rdrand=0 rng_secure=0 svm=0 vmx=0 cat=0 lexvm_active=0 lexvm_vmexits=0 kernel_ver=1 hotswaps=0 schema=3 swap_refused=none extra_ports=256 wlm_crit=1 wlm_inter=2 wlm_batch=3 wlm_dma_reserved=8 numa_nodes=1 ring_slots=256 eevdf_picks=0 eevdf_preempts=0 eevdf_vclock=0 eevdf_donations=0 service_core_borrows=0 service_core_reclaims=0 service_core_poll_hits=0 service_core_poll_spins=0 service_core_poll_misses=0 sock_migrations=0 sock_mig_forwards=0 thread_migrations=0 nvme_flushes=0 nvme_dsm=0 nvme_batch_deferred=0 nvme_batch_max_inflight=0 nvme_ctrls=0 nvme_io_ops=0 blk_batch_deferred=0 blk_b_flushes=0\\n") != NULL);
         assert(strncmp(p_pstat, "2 (htop) S 1 2 2 0 -1 0 0 0 0 0 14 0 0 0 20 0 1 0 2 655360 160 ", 61) == 0);
         /* Count space-separated fields in /proc/2/stat -> must be exactly 52 */
         int fields = 0, in_tok = 0;
@@ -6743,6 +6865,13 @@ int main(int argc, char **argv) {
         assert(strstr(p_st, "Enclave:\\tlatency-sla\\nPlacement:\\tspread\\n") != NULL);
     }
     printf("PASS EnclaveTag PlacementHint Host (Step 40): 16-core 2-NUMA/4-CCD/shared-L2/SMT PACK_CACHE, SPREAD_BW, ISOLATE_REACTOR, AUTO & /proc/enclave\\n");
+
+    /* ---- Step 41: NVMe CID aliasing guard, sync-on-async refusal, !hasDsm -EOPNOTSUPP, async DSM frame lifetime ---- */
+    rc = bspMain(41, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
+                 hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
+                 (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
+    if (rc != 0) { fprintf(stderr, "Step 41 (NVMe CID/DSM/sync guard) failed rc=%d\\n", rc); return 1; }
+    printf("PASS NVMe Hardening Host (Step 41): CID>=64 guard, sync-on-async refusal, !hasDsm & non-NVMe BLKDISCARD -EOPNOTSUPP, async DSM rangePhys lifetime\\n");
 
     /* ---- Step 7: Verify rt_kernel_panic fires on bounds trap in child ---- */
     fflush(stdout);
