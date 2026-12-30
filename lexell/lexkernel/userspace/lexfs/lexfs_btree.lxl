@@ -1,0 +1,497 @@
+// userspace/lexfs/lexfs_btree.lxl -- Universal Shadow-Paged CoW B+tree & Merkle Engine
+//
+// One universal byte-stream CoW B+tree for all LexFS datasets (zero record schemas):
+//   - Keys: (objId: u64, keyType: u8, offset: u64), strictly sorted
+//   - Values: opaque byte slices (InodeVal, DirEntry[], ExtentVal, XattrEntry[], Orphan, CasIndexEntry[])
+//   - Shadow paging: every mutation writes new AES-256-GCM encrypted nodes with location-independent
+//     SHA-384(ciphertext_blob) Merkle pointers up to root; prior TXG nodes stay untouched until Barrier 2
+//   - Clean node splitting on overflow & root shrinking on delete
+
+import "zstd"
+import "./lexfs_fmt" as fmt
+import "./lexfs_crypto" as lcrypto
+import "./lexfs_dev" as ldev
+import "./lexfs_zone" as lzone
+
+const MAX_LEAF_BYTES: int     = 12288 // Split leaf when encoded size > 12 KiB (comfortably fits 16 KiB slab)
+const MAX_LEAF_ITEMS: int     = 64
+const MAX_INTERNAL_ITEMS: int = 96
+
+pub fn readDecryptBlock(
+    poolDevs: mut &ldev.PoolDevices,
+    zt: &lzone.ZoneTable,
+    cctx: &lcrypto.CryptoCtx,
+    domainBit: byte,
+    bp: &fmt.BlockPtr
+): Result[[]byte, fmt.LexFsError] {
+    if bp.isNull() { return Err(fmt.LexFsError.NotFound) }
+    let zIdx = zt.findZoneIdx(bp.zoneId)
+    if zIdx < 0 { return Err(fmt.LexFsError.CorruptNode) }
+    let z = zt.zones[zIdx]
+    if u64(bp.offsetInZone) + u64(bp.physLen) > u64(zt.zoneSize) {
+        return Err(fmt.LexFsError.CorruptNode)
+    }
+    var blob = array(int(bp.physLen), byte(0))
+    try poolDevs.readAt(z.devId, z.physOffset + u64(bp.offsetInZone), mut &blob)
+    let raw = try cctx.openBlock(domainBit, bp, &blob)
+    if (bp.flags & fmt.BP_FLAG_COMPRESSED_ZSTD) == u16(0) {
+        return Ok(raw)
+    }
+    let decStr = match zstd.decompressMax(strFromBytes(&raw), int(bp.rawLen) + 65536) {
+        Ok(s) { s }
+        Err(_) { return Err(fmt.LexFsError.CorruptNode) }
+    }
+    var out = array(len(decStr), byte(0))
+    for i in 0..len(decStr) { out[i] = decStr[i] }
+    return Ok(out)
+}
+
+pub fn encryptWriteBlock(
+    poolDevs: mut &ldev.PoolDevices,
+    zt: mut &lzone.ZoneTable,
+    cctx: mut &lcrypto.CryptoCtx,
+    ownerDatasetId: u32,
+    maxSlabSize: u32,
+    temp: byte,
+    domainBit: byte,
+    subStream: byte,
+    txg: u64,
+    baseFlags: u16,
+    tryCompress: bool,
+    allowDeleteSlack: bool,
+    rmapOpt: Option[fmt.RmapEntry],
+    plain: &[byte]
+): Result[fmt.BlockPtr, fmt.LexFsError] {
+    var flags = baseFlags | fmt.BP_FLAG_ENCRYPTED
+    var payload: []byte = []
+    if tryCompress && len(plain) >= 512 {
+        match zstd.compressLevel(strFromBytes(plain), 1) {
+            Ok(cs) {
+                if len(cs) + 64 < len(plain) {
+                    payload = array(len(cs), byte(0))
+                    for i in 0..len(cs) { payload[i] = cs[i] }
+                    flags = flags | fmt.BP_FLAG_COMPRESSED_ZSTD
+                }
+            }
+            Err(_) {}
+        }
+    }
+    if len(payload) == 0 {
+        payload = array(len(plain), byte(0))
+        if len(plain) > 0 { fmt.copyBytes(mut &payload, 0, plain, 0, len(plain)) }
+    }
+
+    let sealed = try cctx.sealBlock(domainBit, subStream, txg, u32(len(plain)), flags, &payload)
+    let physLen = u32(len(sealed.ciphertextWithTag))
+    let slab = fmt.slabSizeForPayload(int(physLen), maxSlabSize)
+    let loc = try zt.allocSpace(ownerDatasetId, slab, temp, physLen, txg, allowDeleteSlack, rmapOpt)
+    try poolDevs.writeAt(loc.devId, loc.physOffset, &sealed.ciphertextWithTag)
+
+    return Ok(fmt.BlockPtr{
+        zoneId: loc.zoneId,
+        offsetInZone: loc.offsetInZone,
+        physLen: physLen,
+        rawLen: u32(len(plain)),
+        mountEpoch: cctx.mountEpoch,
+        keyEpoch: sealed.keyEpoch,
+        txgId: txg,
+        blockSeq: sealed.blockSeq,
+        flags: flags,
+        subStream: subStream,
+        reserved: byte(0),
+        sha384: sealed.sha384,
+    })
+}
+
+fn loadNode(
+    poolDevs: mut &ldev.PoolDevices,
+    zt: &lzone.ZoneTable,
+    cctx: &lcrypto.CryptoCtx,
+    bp: &fmt.BlockPtr
+): Result[fmt.BTreeNode, fmt.LexFsError] {
+    let bytes = try readDecryptBlock(mut &poolDevs, zt, cctx, byte(0), bp)
+    return fmt.decodeBTreeNode(&bytes)
+}
+
+fn writeNode(
+    poolDevs: mut &ldev.PoolDevices,
+    zt: mut &lzone.ZoneTable,
+    cctx: mut &lcrypto.CryptoCtx,
+    node: &fmt.BTreeNode,
+    datasetId: u32,
+    txg: u64,
+    allowDeleteSlack: bool
+): Result[fmt.BlockPtr, fmt.LexFsError] {
+    let raw = fmt.encodeBTreeNode(node)
+    return encryptWriteBlock(
+        mut &poolDevs, mut &zt, mut &cctx,
+        datasetId, u32(65536), fmt.TEMP_WARM,
+        byte(0), fmt.STREAM_BTREE_NODE, txg,
+        fmt.BP_FLAG_METADATA_NODE, true, allowDeleteSlack, None, &raw
+    )
+}
+
+fn cloneBytes(src: &[byte]): []byte {
+    var out = array(len(src), byte(0))
+    if len(src) > 0 { fmt.copyBytes(mut &out, 0, src, 0, len(src)) }
+    return out
+}
+
+// ---------------------------------------------------------------- Point Lookup & Range Scan
+
+fn copyKey(k: &fmt.BTreeKey): fmt.BTreeKey {
+    return fmt.BTreeKey{ objId: k.objId, keyType: k.keyType, offset: k.offset }
+}
+
+fn copyPtr(p: &fmt.BlockPtr): fmt.BlockPtr {
+    return fmt.BlockPtr{
+        zoneId: p.zoneId,
+        offsetInZone: p.offsetInZone,
+        physLen: p.physLen,
+        rawLen: p.rawLen,
+        mountEpoch: p.mountEpoch,
+        keyEpoch: p.keyEpoch,
+        txgId: p.txgId,
+        blockSeq: p.blockSeq,
+        flags: p.flags,
+        subStream: p.subStream,
+        reserved: p.reserved,
+        sha384: p.sha384,
+    }
+}
+
+pub fn treeGet(
+    poolDevs: mut &ldev.PoolDevices,
+    zt: &lzone.ZoneTable,
+    cctx: &lcrypto.CryptoCtx,
+    rootPtr: &fmt.BlockPtr,
+    key: &fmt.BTreeKey
+): Result[Option[[]byte], fmt.LexFsError] {
+    if rootPtr.isNull() { return Ok(None) }
+    var curPtr = copyPtr(rootPtr)
+    while true {
+        let node = try loadNode(mut &poolDevs, zt, cctx, &curPtr)
+        if node.level == byte(0) {
+            // Binary search leafItems
+            var lo = 0
+            var hi = len(node.leafItems)
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                let c = fmt.cmpKey(&node.leafItems[mid].key, key)
+                if c == 0 {
+                    return Ok(Some(cloneBytes(&node.leafItems[mid].val)))
+                } else if c < 0 {
+                    lo = mid + 1
+                } else {
+                    hi = mid
+                }
+            }
+            return Ok(None)
+        }
+        // Internal node: find largest i with internalItems[i].minKey <= key
+        let n = len(node.internalItems)
+        if n == 0 { return Ok(None) }
+        var idx = 0
+        var lo = 0
+        var hi = n - 1
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2
+            let c = fmt.cmpKey(&node.internalItems[mid].minKey, key)
+            if c <= 0 {
+                idx = mid
+                lo = mid + 1
+            } else {
+                if mid == 0 { break }
+                hi = mid - 1
+            }
+        }
+        if fmt.cmpKey(&node.internalItems[idx].minKey, key) > 0 {
+            return Ok(None)
+        }
+        curPtr = node.internalItems[idx].ptr
+    }
+    return Ok(None)
+}
+
+fn scanNodeRange(
+    poolDevs: mut &ldev.PoolDevices,
+    zt: &lzone.ZoneTable,
+    cctx: &lcrypto.CryptoCtx,
+    bp: &fmt.BlockPtr,
+    minKey: &fmt.BTreeKey,
+    maxKey: &fmt.BTreeKey,
+    out: mut &[]fmt.BTreeLeafItem
+): Result[Unit, fmt.LexFsError] {
+    if bp.isNull() { return Ok(Unit{}) }
+    let node = try loadNode(mut &poolDevs, zt, cctx, bp)
+    if node.level == byte(0) {
+        for it in &node.leafItems {
+            if fmt.cmpKey(&it.key, minKey) >= 0 && fmt.cmpKey(&it.key, maxKey) <= 0 {
+                append(mut &out, fmt.BTreeLeafItem{ key: it.key, val: cloneBytes(&it.val) })
+            }
+        }
+        return Ok(Unit{})
+    }
+    let n = len(node.internalItems)
+    for i in 0..n {
+        let childMin = node.internalItems[i].minKey
+        if fmt.cmpKey(&childMin, maxKey) > 0 { break }
+        if i + 1 < n && fmt.cmpKey(&node.internalItems[i + 1].minKey, minKey) <= 0 {
+            continue
+        }
+        try scanNodeRange(mut &poolDevs, zt, cctx, &node.internalItems[i].ptr, minKey, maxKey, mut &out)
+    }
+    return Ok(Unit{})
+}
+
+pub fn treeScanPrefix(
+    poolDevs: mut &ldev.PoolDevices,
+    zt: &lzone.ZoneTable,
+    cctx: &lcrypto.CryptoCtx,
+    rootPtr: &fmt.BlockPtr,
+    objId: u64,
+    keyType: byte
+): Result[[]fmt.BTreeLeafItem, fmt.LexFsError] {
+    var out: []fmt.BTreeLeafItem = []
+    if rootPtr.isNull() { return Ok(out) }
+    let minK = fmt.BTreeKey{ objId: objId, keyType: keyType, offset: u64(0) }
+    let maxK = fmt.BTreeKey{ objId: objId, keyType: keyType, offset: ~u64(0) }
+    try scanNodeRange(mut &poolDevs, zt, cctx, rootPtr, &minK, &maxK, mut &out)
+    return Ok(out)
+}
+
+pub fn treeScanAll(
+    poolDevs: mut &ldev.PoolDevices,
+    zt: &lzone.ZoneTable,
+    cctx: &lcrypto.CryptoCtx,
+    rootPtr: &fmt.BlockPtr
+): Result[[]fmt.BTreeLeafItem, fmt.LexFsError] {
+    var out: []fmt.BTreeLeafItem = []
+    if rootPtr.isNull() { return Ok(out) }
+    let minK = fmt.BTreeKey{ objId: u64(0), keyType: byte(0), offset: u64(0) }
+    let maxK = fmt.BTreeKey{ objId: ~u64(0), keyType: byte(255), offset: ~u64(0) }
+    try scanNodeRange(mut &poolDevs, zt, cctx, rootPtr, &minK, &maxK, mut &out)
+    return Ok(out)
+}
+
+// ---------------------------------------------------------------- Shadow-Paged CoW Upsert & Delete
+
+type MutateNodeResult = value record {
+    pub hasLeft: bool
+    pub leftKey: fmt.BTreeKey
+    pub leftPtr: fmt.BlockPtr
+    pub hasRight: bool
+    pub rightKey: fmt.BTreeKey
+    pub rightPtr: fmt.BlockPtr
+}
+
+fn leafEncodedSize(items: &[]fmt.BTreeLeafItem): int {
+    var total = fmt.BTREE_HDR_SIZE
+    for it in items { total += 21 + len(it.val) }
+    return total
+}
+
+fn mutateRec(
+    poolDevs: mut &ldev.PoolDevices,
+    zt: mut &lzone.ZoneTable,
+    cctx: mut &lcrypto.CryptoCtx,
+    bp: &fmt.BlockPtr,
+    datasetId: u32,
+    txg: u64,
+    key: &fmt.BTreeKey,
+    valOpt: Option[&[byte]],
+    allowDeleteSlack: bool
+): Result[MutateNodeResult, fmt.LexFsError] {
+    var node = try loadNode(mut &poolDevs, zt, cctx, bp)
+    // Mark old node dead in zone table (only physically freed after Barrier 2 if zone empties)
+    zt.markExtentDead(bp)
+
+    if node.level == byte(0) {
+        // Apply insert/update/delete on sorted leafItems
+        var pos = 0
+        var found = false
+        while pos < len(node.leafItems) {
+            let c = fmt.cmpKey(&node.leafItems[pos].key, key)
+            if c == 0 {
+                found = true
+                break
+            }
+            if c > 0 { break }
+            pos += 1
+        }
+        var nextItems: []fmt.BTreeLeafItem = []
+        for i in 0..pos {
+            let v = replace(mut &node.leafItems[i].val, [])
+            append(mut &nextItems, fmt.BTreeLeafItem{ key: node.leafItems[i].key, val: v })
+        }
+        match valOpt {
+            Some(newVal) {
+                append(mut &nextItems, fmt.BTreeLeafItem{ key: copyKey(key), val: cloneBytes(newVal) })
+            }
+            None {}
+        }
+        let startAfter = if found { pos + 1 } else { pos }
+        for i in startAfter..len(node.leafItems) {
+            let v = replace(mut &node.leafItems[i].val, [])
+            append(mut &nextItems, fmt.BTreeLeafItem{ key: node.leafItems[i].key, val: v })
+        }
+
+        if len(nextItems) == 0 {
+            return Ok(MutateNodeResult{
+                hasLeft: false,
+                leftKey: copyKey(key),
+                leftPtr: fmt.emptyBlockPtr(),
+                hasRight: false,
+                rightKey: copyKey(key),
+                rightPtr: fmt.emptyBlockPtr(),
+            })
+        }
+
+        // Check if leaf needs to split
+        if (len(nextItems) > MAX_LEAF_ITEMS || leafEncodedSize(&nextItems) > MAX_LEAF_BYTES) && len(nextItems) >= 2 {
+            let mid = len(nextItems) / 2
+            var leftItems: []fmt.BTreeLeafItem = []
+            var rightItems: []fmt.BTreeLeafItem = []
+            for i in 0..mid {
+                let v = replace(mut &nextItems[i].val, [])
+                append(mut &leftItems, fmt.BTreeLeafItem{ key: nextItems[i].key, val: v })
+            }
+            for i in mid..len(nextItems) {
+                let v = replace(mut &nextItems[i].val, [])
+                append(mut &rightItems, fmt.BTreeLeafItem{ key: nextItems[i].key, val: v })
+            }
+            let lKey = leftItems[0].key
+            let rKey = rightItems[0].key
+            let lNode = fmt.BTreeNode{ level: byte(0), flags: u16(0), datasetId: datasetId, txg: txg, leafItems: leftItems, internalItems: [] }
+            let rNode = fmt.BTreeNode{ level: byte(0), flags: u16(0), datasetId: datasetId, txg: txg, leafItems: rightItems, internalItems: [] }
+            let lPtr = try writeNode(mut &poolDevs, mut &zt, mut &cctx, &lNode, datasetId, txg, allowDeleteSlack)
+            let rPtr = try writeNode(mut &poolDevs, mut &zt, mut &cctx, &rNode, datasetId, txg, allowDeleteSlack)
+            return Ok(MutateNodeResult{
+                hasLeft: true, leftKey: lKey, leftPtr: lPtr,
+                hasRight: true, rightKey: rKey, rightPtr: rPtr,
+            })
+        }
+
+        let minK = nextItems[0].key
+        let outNode = fmt.BTreeNode{ level: byte(0), flags: u16(0), datasetId: datasetId, txg: txg, leafItems: nextItems, internalItems: [] }
+        let outPtr = try writeNode(mut &poolDevs, mut &zt, mut &cctx, &outNode, datasetId, txg, allowDeleteSlack)
+        return Ok(MutateNodeResult{
+            hasLeft: true, leftKey: minK, leftPtr: outPtr,
+            hasRight: false, rightKey: minK, rightPtr: fmt.emptyBlockPtr(),
+        })
+    }
+
+    // Internal node: route to child
+    let n = len(node.internalItems)
+    var childIdx = 0
+    for i in 0..n {
+        if fmt.cmpKey(&node.internalItems[i].minKey, key) <= 0 {
+            childIdx = i
+        } else {
+            break
+        }
+    }
+    let childPtr = node.internalItems[childIdx].ptr
+    let childRes = try mutateRec(mut &poolDevs, mut &zt, mut &cctx, &childPtr, datasetId, txg, key, valOpt, allowDeleteSlack)
+
+    var nextInt: []fmt.BTreeInternalItem = []
+    for i in 0..childIdx {
+        append(mut &nextInt, node.internalItems[i])
+    }
+    if childRes.hasLeft {
+        append(mut &nextInt, fmt.BTreeInternalItem{ minKey: childRes.leftKey, ptr: childRes.leftPtr })
+    }
+    if childRes.hasRight {
+        append(mut &nextInt, fmt.BTreeInternalItem{ minKey: childRes.rightKey, ptr: childRes.rightPtr })
+    }
+    for i in childIdx + 1..n {
+        append(mut &nextInt, node.internalItems[i])
+    }
+
+    if len(nextInt) == 0 {
+        return Ok(MutateNodeResult{
+            hasLeft: false, leftKey: copyKey(key), leftPtr: fmt.emptyBlockPtr(),
+            hasRight: false, rightKey: copyKey(key), rightPtr: fmt.emptyBlockPtr(),
+        })
+    }
+
+    if len(nextInt) > MAX_INTERNAL_ITEMS {
+        let mid = len(nextInt) / 2
+        var lInt: []fmt.BTreeInternalItem = []
+        var rInt: []fmt.BTreeInternalItem = []
+        for i in 0..mid { append(mut &lInt, nextInt[i]) }
+        for i in mid..len(nextInt) { append(mut &rInt, nextInt[i]) }
+        let lKey = lInt[0].minKey
+        let rKey = rInt[0].minKey
+        let lNode = fmt.BTreeNode{ level: node.level, flags: u16(0), datasetId: datasetId, txg: txg, leafItems: [], internalItems: lInt }
+        let rNode = fmt.BTreeNode{ level: node.level, flags: u16(0), datasetId: datasetId, txg: txg, leafItems: [], internalItems: rInt }
+        let lPtr = try writeNode(mut &poolDevs, mut &zt, mut &cctx, &lNode, datasetId, txg, allowDeleteSlack)
+        let rPtr = try writeNode(mut &poolDevs, mut &zt, mut &cctx, &rNode, datasetId, txg, allowDeleteSlack)
+        return Ok(MutateNodeResult{
+            hasLeft: true, leftKey: lKey, leftPtr: lPtr,
+            hasRight: true, rightKey: rKey, rightPtr: rPtr,
+        })
+    }
+
+    let minK = nextInt[0].minKey
+    let outNode = fmt.BTreeNode{ level: node.level, flags: u16(0), datasetId: datasetId, txg: txg, leafItems: [], internalItems: nextInt }
+    let outPtr = try writeNode(mut &poolDevs, mut &zt, mut &cctx, &outNode, datasetId, txg, allowDeleteSlack)
+    return Ok(MutateNodeResult{
+        hasLeft: true, leftKey: minK, leftPtr: outPtr,
+        hasRight: false, rightKey: minK, rightPtr: fmt.emptyBlockPtr(),
+    })
+}
+
+pub fn treeUpsert(
+    poolDevs: mut &ldev.PoolDevices,
+    zt: mut &lzone.ZoneTable,
+    cctx: mut &lcrypto.CryptoCtx,
+    rootPtr: &fmt.BlockPtr,
+    datasetId: u32,
+    txg: u64,
+    key: &fmt.BTreeKey,
+    val: []byte,
+    allowDeleteSlack: bool
+): Result[fmt.BlockPtr, fmt.LexFsError] {
+    if rootPtr.isNull() {
+        var items: []fmt.BTreeLeafItem = []
+        append(mut &items, fmt.BTreeLeafItem{ key: copyKey(key), val: val })
+        let leaf = fmt.BTreeNode{ level: byte(0), flags: u16(0), datasetId: datasetId, txg: txg, leafItems: items, internalItems: [] }
+        return writeNode(mut &poolDevs, mut &zt, mut &cctx, &leaf, datasetId, txg, allowDeleteSlack)
+    }
+    let oldRoot = try loadNode(mut &poolDevs, zt, cctx, rootPtr)
+    let oldLevel = oldRoot.level
+    let valSlice: &[byte] = &val[..]
+    let res = try mutateRec(mut &poolDevs, mut &zt, mut &cctx, rootPtr, datasetId, txg, key, Some(valSlice), allowDeleteSlack)
+    if !res.hasLeft { return Ok(fmt.emptyBlockPtr()) }
+    if res.hasRight {
+        var ents: []fmt.BTreeInternalItem = []
+        append(mut &ents, fmt.BTreeInternalItem{ minKey: res.leftKey, ptr: res.leftPtr })
+        append(mut &ents, fmt.BTreeInternalItem{ minKey: res.rightKey, ptr: res.rightPtr })
+        let newRoot = fmt.BTreeNode{ level: oldLevel + byte(1), flags: u16(0), datasetId: datasetId, txg: txg, leafItems: [], internalItems: ents }
+        return writeNode(mut &poolDevs, mut &zt, mut &cctx, &newRoot, datasetId, txg, allowDeleteSlack)
+    }
+    return Ok(res.leftPtr)
+}
+
+pub fn treeDelete(
+    poolDevs: mut &ldev.PoolDevices,
+    zt: mut &lzone.ZoneTable,
+    cctx: mut &lcrypto.CryptoCtx,
+    rootPtr: &fmt.BlockPtr,
+    datasetId: u32,
+    txg: u64,
+    key: &fmt.BTreeKey,
+    allowDeleteSlack: bool
+): Result[fmt.BlockPtr, fmt.LexFsError] {
+    if rootPtr.isNull() { return Ok(fmt.emptyBlockPtr()) }
+    let res = try mutateRec(mut &poolDevs, mut &zt, mut &cctx, rootPtr, datasetId, txg, key, None, allowDeleteSlack)
+    if !res.hasLeft { return Ok(fmt.emptyBlockPtr()) }
+    // Collapse single-child internal root to keep tree height minimal
+    let newRootNode = try loadNode(mut &poolDevs, zt, cctx, &res.leftPtr)
+    if newRootNode.level > byte(0) && len(newRootNode.internalItems) == 1 {
+        zt.markExtentDead(&res.leftPtr)
+        return Ok(newRootNode.internalItems[0].ptr)
+    }
+    return Ok(res.leftPtr)
+}

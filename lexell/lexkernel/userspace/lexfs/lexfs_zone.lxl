@@ -1,0 +1,430 @@
+// userspace/lexfs/lexfs_zone.lxl -- Homogeneous Logical Zone Allocator, 5% CoW Delete Slack & Live Pool Ops
+//
+// Implements Core v1 zone management (LEXFS.md Sections 1 & 3):
+//   - Homogeneous logical zones (default 16 MiB, >= 256 KiB for fast tests)
+//   - Temperature-segregated (hot/warm/general/cold) & power-of-2 slab-size-segregated allocation
+//   - Unconditional 5% CoW delete slack: normal writes return NoSpace before touching slack;
+//     unlink / truncate / snapshot destroy / metadata commits may dip into slack -> 0 ENOSPC deadlocks
+//   - Pool-wide reserved_storage invariant check before storage drain
+//   - Strict CoW lifetime: freed zones are only recycled & TRIMmed AFTER Barrier 2 (Uberblock flush)
+//   - Online storage add / drain / retire (relocating whole encrypted zones without touching Merkle hashes)
+
+import "./lexfs_fmt" as fmt
+import "./lexfs_dev" as ldev
+
+pub type ZoneTable = record {
+    pub zoneSize: u32
+    pub nextZoneId: u32
+    pub devs: []fmt.DevDesc
+    pub zones: []fmt.ZoneDesc
+    pub rmaps: [][]fmt.RmapEntry
+    pub pendingFreeZones: []u32
+    pub nextAllocDevCursor: int
+    // Ping-pong slot counter for pool-level ZoneMap bootstrap writes (never overwrites active TXG!)
+    pub zmPingPong: u32
+}
+
+pub fn newZoneTable(zoneSize: u32): ZoneTable {
+    return ZoneTable{
+        zoneSize: zoneSize,
+        nextZoneId: u32(1),
+        devs: [],
+        zones: [],
+        rmaps: [],
+        pendingFreeZones: [],
+        nextAllocDevCursor: 0,
+        zmPingPong: u32(0),
+    }
+}
+
+pub fn (zt: &ZoneTable) onlineTotalZones(): u32 {
+    var total = u32(0)
+    for d in &zt.devs {
+        if d.state == fmt.DEV_STATE_ONLINE {
+            total = total + d.zoneCount
+        }
+    }
+    return total
+}
+
+pub fn (zt: &ZoneTable) deleteSlackZones(): u32 {
+    let online = u64(zt.onlineTotalZones())
+    if online == u64(0) { return u32(0) }
+    var slack = (online * fmt.POOL_DELETE_SLACK_PCT + u64(99)) / u64(100)
+    if slack < u64(2) && online >= u64(6) {
+        slack = u64(2)
+    }
+    return u32(slack)
+}
+
+/// Reserve 2 physical zone slots on online devices for ping-pong bootstrap ZoneMap storage
+/// (physical slot 0 and slot 1 on the lowest-devId ONLINE device).
+pub fn (zt: &ZoneTable) bootstrapMetaDevId(): Result[u32, fmt.LexFsError] {
+    for d in &zt.devs {
+        if d.state == fmt.DEV_STATE_ONLINE && d.zoneCount >= u32(4) {
+            return Ok(d.devId)
+        }
+    }
+    return Err(fmt.LexFsError.NoSpace)
+}
+
+pub fn (zt: &ZoneTable) countUsedZonesOnOnline(): u32 {
+    var used = u32(0)
+    for z in &zt.zones {
+        if z.state != fmt.ZONE_STATE_FREE {
+            // Count zones on online devices
+            for d in &zt.devs {
+                if d.devId == z.devId && d.state == fmt.DEV_STATE_ONLINE {
+                    used = used + u32(1)
+                    break
+                }
+            }
+        }
+    }
+    return used
+}
+
+/// Usable user-allocatable bytes (excluding 2 bootstrap slots and 5% CoW delete slack)
+pub fn (zt: &ZoneTable) usableCapacityAfterSlack(): u64 {
+    let online = u64(zt.onlineTotalZones())
+    let reservedMeta = u64(2)
+    let slack = u64(zt.deleteSlackZones())
+    if online <= reservedMeta + slack { return u64(0) }
+    return (online - reservedMeta - slack) * u64(zt.zoneSize)
+}
+
+pub fn (zt: &ZoneTable) findZoneIdx(zoneId: u32): int {
+    for i in 0..len(zt.zones) {
+        if zt.zones[i].zoneId == zoneId { return i }
+    }
+    return -1
+}
+
+fn isSlotOccupied(zt: &ZoneTable, devId: u32, physOff: u64): bool {
+    for z in &zt.zones {
+        if z.state != fmt.ZONE_STATE_FREE && z.devId == devId && z.physOffset == physOff {
+            return true
+        }
+    }
+    return false
+}
+
+fn isPendingFree(zt: &ZoneTable, zoneId: u32): bool {
+    for z in &zt.pendingFreeZones {
+        if z == zoneId { return true }
+    }
+    return false
+}
+
+/// Allocates a new logical zone on an ONLINE device (skipping bootstrap slots 0..1 on every device
+/// so any surviving ONLINE device can always host ping-pong ZoneMap commits after retirement!).
+pub fn (zt: mut &ZoneTable) allocNewZone(
+    ownerDatasetId: u32,
+    slabSize: u32,
+    temp: byte,
+    txg: u64,
+    allowDeleteSlack: bool
+): Result[int, fmt.LexFsError] {
+    let onlineZones = zt.onlineTotalZones()
+    // Each online device reserves 2 slots for ZoneMap ping-pong bootstrap
+    var onlineDevCount = u32(0)
+    for d in &zt.devs {
+        if d.state == fmt.DEV_STATE_ONLINE { onlineDevCount = onlineDevCount + u32(1) }
+    }
+    let reservedBoot = onlineDevCount * u32(2)
+    let slack = zt.deleteSlackZones()
+    let used = zt.countUsedZonesOnOnline()
+
+    if !allowDeleteSlack {
+        if used + reservedBoot + slack >= onlineZones {
+            return Err(fmt.LexFsError.NoSpace)
+        }
+    } else {
+        if used + reservedBoot >= onlineZones {
+            return Err(fmt.LexFsError.NoSpace)
+        }
+    }
+
+    let nDevs = len(zt.devs)
+    if nDevs == 0 { return Err(fmt.LexFsError.NoSpace) }
+
+    for attempt in 0..nDevs {
+        let di = (zt.nextAllocDevCursor + attempt) % nDevs
+        if zt.devs[di].state != fmt.DEV_STATE_ONLINE { continue }
+        let devId = zt.devs[di].devId
+        let devZones = zt.devs[di].zoneCount
+        var slot = u32(2) // slots 0 and 1 reserved for ZoneMap ping-pong
+        while slot < devZones {
+            let physOff = fmt.zonePhysOffset(slot, zt.zoneSize)
+            if !isSlotOccupied(zt, devId, physOff) {
+                let zid = zt.nextZoneId
+                zt.nextZoneId = zt.nextZoneId + u32(1)
+                zt.nextAllocDevCursor = (di + 1) % nDevs
+                let desc = fmt.ZoneDesc{
+                    zoneId: zid,
+                    devId: devId,
+                    physOffset: physOff,
+                    ownerDatasetId: ownerDatasetId,
+                    slabSize: slabSize,
+                    temperature: temp,
+                    state: fmt.ZONE_STATE_ACTIVE,
+                    flags: u16(0),
+                    refcount: u32(1),
+                    writeCursor: u32(0),
+                    liveBytes: u64(0),
+                    bornTxg: txg,
+                    rmapCount: u32(0),
+                    reserved32: u32(0),
+                }
+                append(mut &zt.zones, desc)
+                append(mut &zt.rmaps, [])
+                return Ok(len(zt.zones) - 1)
+            }
+            slot = slot + u32(1)
+        }
+    }
+    return Err(fmt.LexFsError.NoSpace)
+}
+
+pub type AllocLoc = value record {
+    pub zoneId: u32
+    pub devId: u32
+    pub physOffset: u64
+    pub offsetInZone: u32
+    pub allocBytes: u32
+}
+
+/// Allocates space for a block inside a homogeneous (ownerDatasetId, slabSize, temp) zone.
+/// Never allocates from a DRAINING or RETIRED device, and never overwrites committed data.
+pub fn (zt: mut &ZoneTable) allocSpace(
+    ownerDatasetId: u32,
+    slabSize: u32,
+    temp: byte,
+    physLen: u32,
+    txg: u64,
+    allowDeleteSlack: bool,
+    rmapOpt: Option[fmt.RmapEntry]
+): Result[AllocLoc, fmt.LexFsError] {
+    // Sector-align (512 B NVMe LBA) physical blob inside its homogeneous logical slab zone
+    var allocSz = ((physLen + u32(511)) / u32(512)) * u32(512)
+    if allocSz == u32(0) { allocSz = u32(512) }
+    if allocSz > zt.zoneSize { return Err(fmt.LexFsError.InvalidArg) }
+
+    // Look for an ACTIVE zone belonging to this dataset with matching (slabSize, temp) on an ONLINE device
+    var zIdx = -1
+    for i in 0..len(zt.zones) {
+        let z = zt.zones[i]
+        if z.state == fmt.ZONE_STATE_ACTIVE &&
+            z.ownerDatasetId == ownerDatasetId &&
+            z.slabSize == slabSize &&
+            z.temperature == temp &&
+            z.refcount == u32(1) &&
+            !isPendingFree(zt, z.zoneId) {
+            // Check device is ONLINE
+            var devOnline = false
+            for d in &zt.devs {
+                if d.devId == z.devId && d.state == fmt.DEV_STATE_ONLINE {
+                    devOnline = true
+                    break
+                }
+            }
+            if !devOnline { continue }
+            if u64(z.writeCursor) + u64(allocSz) <= u64(zt.zoneSize) {
+                zIdx = i
+                break
+            } else {
+                // Seal full active zone
+                zt.zones[i].state = fmt.ZONE_STATE_SEALED
+            }
+        }
+    }
+
+    if zIdx < 0 {
+        zIdx = try zt.allocNewZone(ownerDatasetId, slabSize, temp, txg, allowDeleteSlack)
+    }
+
+    let offInZone = zt.zones[zIdx].writeCursor
+    zt.zones[zIdx].writeCursor = offInZone + allocSz
+    zt.zones[zIdx].liveBytes = zt.zones[zIdx].liveBytes + u64(allocSz)
+    match rmapOpt {
+        Some(rm) {
+            var rmWithOff = rm
+            rmWithOff.slotOff = offInZone
+            rmWithOff.physLen = physLen
+            append(mut &zt.rmaps[zIdx], rmWithOff)
+            zt.zones[zIdx].rmapCount = u32(len(zt.rmaps[zIdx]))
+        }
+        None {}
+    }
+
+    return Ok(AllocLoc{
+        zoneId: zt.zones[zIdx].zoneId,
+        devId: zt.zones[zIdx].devId,
+        physOffset: zt.zones[zIdx].physOffset + u64(offInZone),
+        offsetInZone: offInZone,
+        allocBytes: allocSz,
+    })
+}
+
+/// Decrements liveBytes when an extent/node is freed in a CoW TXG.
+/// If an unshared (refcount == 1) zone reaches 0 liveBytes, queue it for post-Barrier-2 reclaim + TRIM.
+pub fn (zt: mut &ZoneTable) markExtentDead(bp: &fmt.BlockPtr) {
+    if bp.isNull() { return }
+    let idx = zt.findZoneIdx(bp.zoneId)
+    if idx < 0 { return }
+    var allocSz = u64(((bp.physLen + u32(511)) / u32(512)) * u32(512))
+    if allocSz == u64(0) { allocSz = u64(512) }
+    if zt.zones[idx].liveBytes >= allocSz {
+        zt.zones[idx].liveBytes = zt.zones[idx].liveBytes - allocSz
+    } else {
+        zt.zones[idx].liveBytes = u64(0)
+    }
+    if zt.zones[idx].refcount == u32(1) &&
+        zt.zones[idx].liveBytes == u64(0) &&
+        (zt.zones[idx].state == fmt.ZONE_STATE_SEALED || zt.zones[idx].state == fmt.ZONE_STATE_EVACUATING) &&
+        !isPendingFree(zt, zt.zones[idx].zoneId) {
+        append(mut &zt.pendingFreeZones, zt.zones[idx].zoneId)
+    }
+}
+
+/// Increments refcount on every live zone owned by `datasetId` when creating a snapshot or clone,
+/// and seals active zones so future writes allocate fresh unshared zones!
+pub fn (zt: mut &ZoneTable) pinZonesForSnapshot(datasetId: u32) {
+    for i in 0..len(zt.zones) {
+        if zt.zones[i].ownerDatasetId == datasetId && zt.zones[i].state != fmt.ZONE_STATE_FREE {
+            zt.zones[i].refcount = zt.zones[i].refcount + u32(1)
+            if zt.zones[i].state == fmt.ZONE_STATE_ACTIVE {
+                zt.zones[i].state = fmt.ZONE_STATE_SEALED
+            }
+        }
+    }
+}
+
+/// Releases zone references when a snapshot or dataset is destroyed.
+pub fn (zt: mut &ZoneTable) unpinZonesForDataset(datasetId: u32) {
+    for i in 0..len(zt.zones) {
+        if zt.zones[i].ownerDatasetId == datasetId && zt.zones[i].state != fmt.ZONE_STATE_FREE {
+            if zt.zones[i].refcount > u32(1) {
+                zt.zones[i].refcount = zt.zones[i].refcount - u32(1)
+            } else {
+                zt.zones[i].refcount = u32(0)
+                zt.zones[i].liveBytes = u64(0)
+                if !isPendingFree(zt, zt.zones[i].zoneId) {
+                    append(mut &zt.pendingFreeZones, zt.zones[i].zoneId)
+                }
+            }
+        }
+    }
+}
+
+/// Finalizes queued zone frees AFTER Barrier 2 (Uberblock flush), issuing whole-zone TRIM (`BLKDISCARD`)
+/// and removing dead ZoneDescs so their physical slots can be cleanly reallocated on future TXGs.
+pub fn (zt: mut &ZoneTable) finalizePendingFrees(poolDevs: mut &ldev.PoolDevices): Result[int, fmt.LexFsError] {
+    if len(zt.pendingFreeZones) == 0 { return Ok(0) }
+    var trimmed = 0
+    var keepZones: []fmt.ZoneDesc = []
+    var keepRmaps: [][]fmt.RmapEntry = []
+    for i in 0..len(zt.zones) {
+        let z = zt.zones[i]
+        if isPendingFree(zt, z.zoneId) {
+            let _ = poolDevs.trimRange(z.devId, z.physOffset, u64(zt.zoneSize))
+            trimmed += 1
+        } else {
+            append(mut &keepZones, z)
+            let rm = replace(mut &zt.rmaps[i], [])
+            append(mut &keepRmaps, rm)
+        }
+    }
+    zt.zones = keepZones
+    zt.rmaps = keepRmaps
+    zt.pendingFreeZones = []
+    return Ok(trimmed)
+}
+
+/// Checks whether draining `drainDevId` preserves the pool-wide reserved_storage invariant:
+///   usable_online_capacity_after_op - delete_slack >= totalReservedBytes
+pub fn (zt: &ZoneTable) canDrainDevice(drainDevId: u32, totalReservedBytes: u64): bool {
+    var onlineAfter = u64(0)
+    var onlineDevsAfter = u64(0)
+    for d in &zt.devs {
+        if d.state == fmt.DEV_STATE_ONLINE && d.devId != drainDevId {
+            onlineAfter = onlineAfter + u64(d.zoneCount)
+            onlineDevsAfter = onlineDevsAfter + u64(1)
+        }
+    }
+    if onlineDevsAfter == u64(0) { return false }
+    var slack = (onlineAfter * fmt.POOL_DELETE_SLACK_PCT + u64(99)) / u64(100)
+    if slack < u64(2) && onlineAfter >= u64(6) { slack = u64(2) }
+    let bootReserve = onlineDevsAfter * u64(2)
+    if onlineAfter <= bootReserve + slack { return false }
+    let usableAfter = (onlineAfter - bootReserve - slack) * u64(zt.zoneSize)
+    return usableAfter >= totalReservedBytes
+}
+
+/// Relocates EVERY live zone on `drainDevId` to fresh physical slots on other ONLINE devices.
+/// Because LexFS BlockPtrs use logical `zoneId` and location-independent `SHA-384(ciphertext_blob)`
+/// + location-independent GCM AAD, moving the raw zone bytes updates ONLY `ZoneDesc.(devId, physOffset)`!
+pub fn (zt: mut &ZoneTable) relocateZonesFromDevice(
+    drainDevId: u32,
+    poolDevs: mut &ldev.PoolDevices
+): Result[int, fmt.LexFsError] {
+    var moved = 0
+    let nDevs = len(zt.devs)
+    var buf = array(int(zt.zoneSize), byte(0))
+
+    for zi in 0..len(zt.zones) {
+        if zt.zones[zi].devId != drainDevId || zt.zones[zi].state == fmt.ZONE_STATE_FREE {
+            continue
+        }
+        // Find a free physical slot on another ONLINE device
+        var dstDevId = u32(0)
+        var dstPhysOff = u64(0)
+        var found = false
+        for di in 0..nDevs {
+            let d = zt.devs[di]
+            if d.state != fmt.DEV_STATE_ONLINE || d.devId == drainDevId { continue }
+            var slot = u32(2)
+            while slot < d.zoneCount {
+                let candOff = fmt.zonePhysOffset(slot, zt.zoneSize)
+                if !isSlotOccupied(zt, d.devId, candOff) {
+                    dstDevId = d.devId
+                    dstPhysOff = candOff
+                    found = true
+                    break
+                }
+                slot = slot + u32(1)
+            }
+            if found { break }
+        }
+        if !found { return Err(fmt.LexFsError.NoSpace) }
+
+        // Read live portion [0..writeCursor) of the zone and write sequentially to dstPhysOff
+        let liveSpan = int(zt.zones[zi].writeCursor)
+        if liveSpan > 0 {
+            try poolDevs.readAt(drainDevId, zt.zones[zi].physOffset, mut &buf[0..liveSpan])
+            try poolDevs.writeAt(dstDevId, dstPhysOff, &buf[0..liveSpan])
+        }
+        // Update logical ZoneDesc mapping (atomic on next 2-barrier TXG commit!)
+        zt.zones[zi].devId = dstDevId
+        zt.zones[zi].physOffset = dstPhysOff
+        moved += 1
+    }
+    return Ok(moved)
+}
+
+/// Returns logical zoneIds eligible for unshared-zone (`refcount == 1`) rmap compaction (< 40% live).
+pub fn (zt: &ZoneTable) findCompactableUnsharedZones(datasetId: u32): []u32 {
+    var out: []u32 = []
+    for i in 0..len(zt.zones) {
+        let z = zt.zones[i]
+        if z.ownerDatasetId == datasetId &&
+            z.refcount == u32(1) &&
+            z.state != fmt.ZONE_STATE_FREE &&
+            z.writeCursor > u32(0) &&
+            i < len(zt.rmaps) && len(zt.rmaps[i]) > 0 &&
+            z.liveBytes * u64(100) < u64(zt.zoneSize) * fmt.COMPACT_LIVE_PCT_MAX {
+            append(mut &out, z.zoneId)
+        }
+    }
+    return out
+}

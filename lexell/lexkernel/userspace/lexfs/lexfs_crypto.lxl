@@ -1,0 +1,662 @@
+// userspace/lexfs/lexfs_crypto.lxl -- Single-Path CNSA 2.0 Crypto Envelope for LexFS Core v1
+//
+// Reuses Lexell's NIST ACVP-verified pure-Lexell crypto stack:
+//   - ML-DSA-87 (FIPS 204): Uberblock signature & verification
+//   - ML-KEM-1024 (FIPS 203): Per-pool & per-dataset DMK wrapping at mount only (0 per-IO PQC tax)
+//   - HKDF-SHA-384: Epoch DEK derivation bound to (dataset_uuid, lease_gen, mount_epoch, key_epoch)
+//   - AES-256-GCM: Slab-sized block encryption with 96-bit domain-separated nonce & location-free AAD
+//   - SHA-384(ciphertext_blob): Location-independent Merkle pointer hashes
+//   - Fail-closed AEAD wear guard: rotates key_epoch when blocks >= 2^22 OR bytes >= 128 GiB
+//   - Deterministic test oracle hook (LEXFS_NONCE_LOG) recording every sealed (dek_hash16, nonce_96)
+
+import "crypto_hash" as chash
+import "crypto_pq" as cpq
+import "crypto_sym" as csym
+import "ffi"
+import "io"
+import "os"
+import "./lexfs_fmt" as fmt
+
+extern "c" fn cOpen(path: &str, flags: i32, mode: u32): i32 as "open"
+extern "c" fn cClose(fd: i32): i32 as "close"
+extern "c" fn cSyscall(n: int, a1: int, a2: int, a3: int, a4: int, a5: int): int as "syscall"
+extern "c" fn copyIn(dst: ptr, at: int, src: &[byte], n: int) as "lxllib_copy_in"
+
+const SYS_WRITE: int  = 1
+const O_WRONLY: i32   = 1
+const O_CREAT: i32    = 0x40
+const O_APPEND: i32   = 0x400
+const O_CLOEXEC: i32  = 0x80000
+const EINTR: int      = 4
+
+const MLDSA_CTX: str = "lexfs/v1/uberblock"
+
+// ---------------------------------------------------------------- Host Master Keys
+
+pub type HostKeyBundle = record {
+    pub dsaSeed: []byte     // 32 B
+    pub dsaPk: []byte       // 2592 B
+    pub dsaSk: []byte       // 4896 B
+    pub kemSeed: []byte     // 64 B
+    pub kemEk: []byte       // 1568 B
+}
+
+pub fn (k: mut &HostKeyBundle) drop() {
+    k.zeroize()
+}
+
+pub fn (k: mut &HostKeyBundle) zeroize() {
+    chash.zeroize(mut &k.dsaSeed)
+    chash.zeroize(mut &k.dsaSk)
+    chash.zeroize(mut &k.kemSeed)
+}
+
+pub fn generateHostKeysFromSeeds(dsaSeed: &[byte], kemSeed: &[byte]): Result[HostKeyBundle, fmt.LexFsError] {
+    if len(dsaSeed) != 32 || len(kemSeed) != 64 {
+        return Err(fmt.LexFsError.InvalidArg)
+    }
+    var dsaKp = match cpq.mldsa87Keygen(dsaSeed) {
+        Ok(kp) { kp }
+        Err(_) { return Err(fmt.LexFsError.CorruptSig) }
+    }
+    let kemDk = match cpq.mlkem1024NewDecapsKeyFromSeed(kemSeed) {
+        Ok(dk) { dk }
+        Err(_) { return Err(fmt.LexFsError.CorruptAuth) }
+    }
+    let kemEk = kemDk.encapsulationKey().bytes()
+    var dsCopy = array(32, byte(0))
+    var ksCopy = array(64, byte(0))
+    fmt.copyBytes(mut &dsCopy, 0, dsaSeed, 0, 32)
+    fmt.copyBytes(mut &ksCopy, 0, kemSeed, 0, 64)
+    let pkBytes = replace(mut &dsaKp.pk, [])
+    let skBytes = replace(mut &dsaKp.sk, [])
+    return Ok(HostKeyBundle{
+        dsaSeed: dsCopy,
+        dsaPk: pkBytes,
+        dsaSk: skBytes,
+        kemSeed: ksCopy,
+        kemEk: kemEk,
+    })
+}
+
+pub fn generateRandomHostKeys(): Result[HostKeyBundle, fmt.LexFsError] {
+    let ds = match chash.randomBytes(32) {
+        Ok(b) { b }
+        Err(_) { return Err(fmt.LexFsError.CorruptAuth) }
+    }
+    let ks = match chash.randomBytes(64) {
+        Ok(b) { b }
+        Err(_) { return Err(fmt.LexFsError.CorruptAuth) }
+    }
+    return generateHostKeysFromSeeds(&ds, &ks)
+}
+
+/// Deterministic 96-byte binary keyfile (32B ML-DSA-87 seed || 64B ML-KEM-1024 seed)
+pub fn saveHostKeyFile(path: &str, keys: &HostKeyBundle): Result[Unit, fmt.LexFsError] {
+    if len(keys.dsaSeed) != 32 || len(keys.kemSeed) != 64 {
+        return Err(fmt.LexFsError.InvalidArg)
+    }
+    var raw = array(96, byte(0))
+    fmt.copyBytes(mut &raw, 0, &keys.dsaSeed, 0, 32)
+    fmt.copyBytes(mut &raw, 32, &keys.kemSeed, 0, 64)
+    match io.write(path, strFromBytes(&raw)) {
+        Ok(_) {
+            chash.zeroize(mut &raw)
+            return Ok(Unit{})
+        }
+        Err(_) {
+            chash.zeroize(mut &raw)
+            return Err(fmt.LexFsError.IoError(5))
+        }
+    }
+}
+
+pub fn loadHostKeyFile(path: &str): Result[HostKeyBundle, fmt.LexFsError] {
+    let rawStr = match io.read(path) {
+        Ok(s) { s }
+        Err(_) { return Err(fmt.LexFsError.NotFound) }
+    }
+    if len(rawStr) != 96 { return Err(fmt.LexFsError.InvalidArg) }
+    var dsaSeed = array(32, byte(0))
+    var kemSeed = array(64, byte(0))
+    for i in 0..32 { dsaSeed[i] = rawStr[i] }
+    for i in 0..64 { kemSeed[i] = rawStr[32 + i] }
+    let res = generateHostKeysFromSeeds(&dsaSeed, &kemSeed)
+    chash.zeroize(mut &dsaSeed)
+    chash.zeroize(mut &kemSeed)
+    return res
+}
+
+// ---------------------------------------------------------------- Label / Keyblock / Uberblock Hashing & Signing
+
+pub fn finalizePoolLabel(buf: mut &[byte]): Result[Unit, fmt.LexFsError] {
+    if len(buf) < fmt.LABEL_SIZE { return Err(fmt.LexFsError.InvalidArg) }
+    let dig = chash.sha384(&buf[0..fmt.LABEL_SIZE - fmt.SHA384_SIZE])
+    fmt.copyBytes(mut &buf, fmt.LABEL_SIZE - fmt.SHA384_SIZE, &dig, 0, fmt.SHA384_SIZE)
+    return Ok(Unit{})
+}
+
+pub fn verifyPoolLabelHash(buf: &[byte]): bool {
+    if len(buf) < fmt.LABEL_SIZE { return false }
+    let dig = chash.sha384(&buf[0..fmt.LABEL_SIZE - fmt.SHA384_SIZE])
+    return chash.constantTimeEq(&dig, &buf[fmt.LABEL_SIZE - fmt.SHA384_SIZE..fmt.LABEL_SIZE])
+}
+
+pub fn finalizePoolKeyblock(buf: mut &[byte]): Result[Unit, fmt.LexFsError] {
+    if len(buf) < fmt.KEYBLOCK_SIZE { return Err(fmt.LexFsError.InvalidArg) }
+    let dig = chash.sha384(&buf[0..fmt.KEYBLOCK_SIZE - fmt.SHA384_SIZE])
+    fmt.copyBytes(mut &buf, fmt.KEYBLOCK_SIZE - fmt.SHA384_SIZE, &dig, 0, fmt.SHA384_SIZE)
+    return Ok(Unit{})
+}
+
+pub fn verifyPoolKeyblockHash(buf: &[byte]): bool {
+    if len(buf) < fmt.KEYBLOCK_SIZE { return false }
+    let dig = chash.sha384(&buf[0..fmt.KEYBLOCK_SIZE - fmt.SHA384_SIZE])
+    return chash.constantTimeEq(&dig, &buf[fmt.KEYBLOCK_SIZE - fmt.SHA384_SIZE..fmt.KEYBLOCK_SIZE])
+}
+
+fn strToBytes(s: &str): []byte {
+    var out = array(len(s), byte(0))
+    for i in 0..len(s) { out[i] = s[i] }
+    return out
+}
+
+pub fn signUberblockSlot(buf: mut &[byte], dsaSk: &[byte]): Result[Unit, fmt.LexFsError] {
+    if len(buf) < fmt.UBERBLOCK_SLOT_SIZE { return Err(fmt.LexFsError.InvalidArg) }
+    let hdr = &buf[0..fmt.UBERBLOCK_HEADER_LEN]
+    let dig = chash.sha384(hdr)
+    fmt.copyBytes(mut &buf, fmt.UBERBLOCK_HASH_OFF, &dig, 0, fmt.SHA384_SIZE)
+    let ctx = strToBytes(MLDSA_CTX)
+    let sig = match cpq.mldsa87SignDeterministic(dsaSk, &dig, &ctx) {
+        Ok(s) { s }
+        Err(_) { return Err(fmt.LexFsError.CorruptSig) }
+    }
+    if len(sig) != fmt.MLDSA87_SIG_LEN { return Err(fmt.LexFsError.CorruptSig) }
+    fmt.copyBytes(mut &buf, fmt.UBERBLOCK_SIG_OFF, &sig, 0, fmt.MLDSA87_SIG_LEN)
+    return Ok(Unit{})
+}
+
+pub fn verifyUberblockSlot(buf: &[byte], dsaPk: &[byte], requireSig: bool): Result[Unit, fmt.LexFsError] {
+    if len(buf) < fmt.UBERBLOCK_SLOT_SIZE { return Err(fmt.LexFsError.CorruptUberblock) }
+    let dig = chash.sha384(&buf[0..fmt.UBERBLOCK_HEADER_LEN])
+    if !chash.constantTimeEq(&dig, &buf[fmt.UBERBLOCK_HASH_OFF..fmt.UBERBLOCK_HASH_OFF + fmt.SHA384_SIZE]) {
+        return Err(fmt.LexFsError.CorruptHash)
+    }
+    if requireSig {
+        let ctx = strToBytes(MLDSA_CTX)
+        let sig = &buf[fmt.UBERBLOCK_SIG_OFF..fmt.UBERBLOCK_SIG_OFF + fmt.MLDSA87_SIG_LEN]
+        if !cpq.mldsa87Verify(dsaPk, &dig, sig, &ctx) {
+            return Err(fmt.LexFsError.CorruptSig)
+        }
+    }
+    return Ok(Unit{})
+}
+
+// ---------------------------------------------------------------- ML-KEM-1024 DMK Wrapping
+
+pub type WrappedDmk = record {
+    pub mlkemCt: []byte       // 1568 B
+    pub wrapNonce: [12]byte
+    pub wrapCt: [48]byte      // 32B DMK + 16B GCM tag
+}
+
+pub fn wrapDmkWithMlKem1024(
+    kemEkBytes: &[byte],
+    dmk: &[byte],
+    entityUuid: &[byte],
+    salt: &[byte]
+): Result[WrappedDmk, fmt.LexFsError] {
+    if len(dmk) != fmt.DMK_SIZE || len(entityUuid) != fmt.UUID_SIZE || len(salt) != fmt.SALT_SIZE {
+        return Err(fmt.LexFsError.InvalidArg)
+    }
+    let ek = match cpq.mlkem1024NewEncapsKey(kemEkBytes) {
+        Ok(k) { k }
+        Err(_) { return Err(fmt.LexFsError.CorruptAuth) }
+    }
+    var enc = match ek.encapsulate() {
+        Ok(r) { r }
+        Err(_) { return Err(fmt.LexFsError.CorruptAuth) }
+    }
+    var shared = replace(mut &enc.sharedKey, [])
+    let kemCtBytes = replace(mut &enc.ciphertext, [])
+    let info = strToBytes("lexfs/v1/dmk-wrap")
+    var kek: []byte = []
+    match chash.hkdf(chash.HashAlg.Sha384, salt, &shared, &info, 32) {
+        Ok(k) { kek = k }
+        Err(_) {
+            chash.zeroize(mut &shared)
+            return Err(fmt.LexFsError.CorruptAuth)
+        }
+    }
+    chash.zeroize(mut &shared)
+    var nonceBytes: []byte = []
+    match chash.randomBytes(12) {
+        Ok(n) { nonceBytes = n }
+        Err(_) {
+            chash.zeroize(mut &kek)
+            return Err(fmt.LexFsError.CorruptAuth)
+        }
+    }
+    var gcmRes = csym.newAesGcm(&kek)
+    chash.zeroize(mut &kek)
+    var gcm = match gcmRes {
+        Ok(g) { g }
+        Err(_) { return Err(fmt.LexFsError.CorruptAuth) }
+    }
+    var ct = array(32, byte(0))
+    var tag = array(16, byte(0))
+    match gcm.seal(&nonceBytes, entityUuid, dmk, mut &ct, mut &tag) {
+        Ok(_) {}
+        Err(_) {
+            gcm.zeroize()
+            return Err(fmt.LexFsError.CorruptAuth)
+        }
+    }
+    gcm.zeroize()
+    var wn: [12]byte = [byte(0); 12]
+    var wc: [48]byte = [byte(0); 48]
+    for i in 0..12 { wn[i] = nonceBytes[i] }
+    for i in 0..32 { wc[i] = ct[i] }
+    for i in 0..16 { wc[32 + i] = tag[i] }
+    return Ok(WrappedDmk{
+        mlkemCt: kemCtBytes,
+        wrapNonce: wn,
+        wrapCt: wc,
+    })
+}
+
+pub fn unwrapDmkWithMlKem1024(
+    kemSeed: &[byte],
+    mlkemCt: &[byte],
+    wrapNonce: &[byte],
+    wrapCt: &[byte],
+    entityUuid: &[byte],
+    salt: &[byte]
+): Result[[]byte, fmt.LexFsError] {
+    if len(kemSeed) != 64 || len(mlkemCt) != fmt.MLKEM1024_CT_LEN || len(wrapNonce) != 12 || len(wrapCt) != 48 {
+        return Err(fmt.LexFsError.InvalidArg)
+    }
+    var dk = match cpq.mlkem1024NewDecapsKeyFromSeed(kemSeed) {
+        Ok(k) { k }
+        Err(_) { return Err(fmt.LexFsError.CorruptAuth) }
+    }
+    var shared: []byte = []
+    match dk.decapsulate(mlkemCt) {
+        Ok(s) { shared = s }
+        Err(_) {
+            dk.zeroize()
+            return Err(fmt.LexFsError.CorruptAuth)
+        }
+    }
+    dk.zeroize()
+    let info = strToBytes("lexfs/v1/dmk-wrap")
+    var kek: []byte = []
+    match chash.hkdf(chash.HashAlg.Sha384, salt, &shared, &info, 32) {
+        Ok(k) { kek = k }
+        Err(_) {
+            chash.zeroize(mut &shared)
+            return Err(fmt.LexFsError.CorruptAuth)
+        }
+    }
+    chash.zeroize(mut &shared)
+    var gcmRes = csym.newAesGcm(&kek)
+    chash.zeroize(mut &kek)
+    var gcm = match gcmRes {
+        Ok(g) { g }
+        Err(_) { return Err(fmt.LexFsError.CorruptAuth) }
+    }
+    var out = array(32, byte(0))
+    let ok = gcm.open(wrapNonce, entityUuid, &wrapCt[0..32], &wrapCt[32..48], mut &out)
+    gcm.zeroize()
+    if !ok {
+        chash.zeroize(mut &out)
+        return Err(fmt.LexFsError.CorruptAuth)
+    }
+    return Ok(out)
+}
+
+// ---------------------------------------------------------------- Epoch DEK, 96-Bit Nonce & Location-Free AAD
+
+pub fn deriveEpochDek(
+    salt: &[byte],
+    dmk: &[byte],
+    entityUuid: &[byte],
+    leaseGen: u64,
+    mountEpoch: u64,
+    keyEpoch: u64
+): Result[[]byte, fmt.LexFsError] {
+    // info = "lexfs/v1/dek" (12 B) || uuid (16 B) || lease_gen (8 B) || mount_epoch (8 B) || key_epoch (8 B) = 52 B
+    let label = "lexfs/v1/dek"
+    var info = array(52, byte(0))
+    for i in 0..12 { info[i] = label[i] }
+    fmt.copyBytes(mut &info, 12, entityUuid, 0, 16)
+    fmt.putU64LE(mut &info, 28, leaseGen)
+    fmt.putU64LE(mut &info, 36, mountEpoch)
+    fmt.putU64LE(mut &info, 44, keyEpoch)
+    match chash.hkdf(chash.HashAlg.Sha384, salt, dmk, &info, 32) {
+        Ok(dek) { return Ok(dek) }
+        Err(_)  { return Err(fmt.LexFsError.CorruptAuth) }
+    }
+}
+
+/// 96-bit domain-separated nonce:
+///   byte[0..8): (domainBit << 63) | ((subStream & 7) << 60) | (txgId & ((1<<60)-1))
+///   byte[8..12): blockSeq (u32 LE)
+pub fn buildNonce96(domainBit: byte, subStream: byte, txgId: u64, blockSeq: u32): [12]byte {
+    var out: [12]byte = [byte(0); 12]
+    let dBit = u64(domainBit & byte(1)) << 63
+    let ss = u64(subStream & byte(7)) << 60
+    let txgLow = txgId & u64(0x0fffffffffffffff)
+    let hi = dBit | ss | txgLow
+    var tmp = array(12, byte(0))
+    fmt.putU64LE(mut &tmp, 0, hi)
+    fmt.putU32LE(mut &tmp, 8, blockSeq)
+    for i in 0..12 { out[i] = tmp[i] }
+    return out
+}
+
+/// Strictly location-independent GCM AAD (NEVER includes dev_id, zone_id, or LBA!)
+pub fn buildBlockAad(
+    entityUuid: &[byte],
+    leaseGen: u64,
+    mountEpoch: u64,
+    keyEpoch: u64,
+    txgId: u64,
+    blockSeq: u32,
+    subStream: byte,
+    rawLen: u32,
+    flags: u16
+): []byte {
+    var aad = array(60, byte(0))
+    fmt.copyBytes(mut &aad, 0, entityUuid, 0, 16)
+    fmt.putU64LE(mut &aad, 16, leaseGen)
+    fmt.putU64LE(mut &aad, 24, mountEpoch)
+    fmt.putU64LE(mut &aad, 32, keyEpoch)
+    fmt.putU64LE(mut &aad, 40, txgId)
+    fmt.putU32LE(mut &aad, 48, blockSeq)
+    fmt.putU32LE(mut &aad, 52, rawLen)
+    fmt.putU16LE(mut &aad, 56, flags)
+    aad[58] = subStream
+    aad[59] = byte(0)
+    return aad
+}
+
+// ---------------------------------------------------------------- Nonce-Uniqueness Test Oracle Log
+
+fn ptrToInt(p: ptr): int {
+    var box = ffi.alloc(8)
+    box.setPtr(0, p)
+    var v = 0
+    for b in 0..8 {
+        v = v | (int(box.get(b)) << (b * 8))
+    }
+    return v
+}
+
+pub type NonceOracle = record {
+    fd: i32
+}
+
+pub fn newNonceOracle(): NonceOracle {
+    return NonceOracle{ fd: i32(-1) }
+}
+
+pub fn (o: mut &NonceOracle) drop() {
+    o.close()
+}
+
+pub fn (o: mut &NonceOracle) close() {
+    if o.fd >= i32(0) {
+        let _ = cClose(o.fd)
+        o.fd = i32(-1)
+    }
+}
+
+pub fn (o: mut &NonceOracle) enable(path: &str): Result[Unit, fmt.LexFsError] {
+    if len(path) == 0 { return Ok(Unit{}) }
+    o.close()
+    let fd = cOpen(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, u32(0x1a4))
+    if fd < i32(0) { return Err(fmt.LexFsError.IoError(io.lastErrno())) }
+    o.fd = fd
+    return Ok(Unit{})
+}
+
+/// Binary 48-byte oracle record per AEAD seal:
+///   [0..16)  SHA-384(epoch_dek)[0..16]
+///   [16..28) nonce_96
+///   [28..36) key_epoch (u64 LE)
+///   [36..44) txg_id (u64 LE)
+///   [44..48) block_seq (u32 LE)
+pub fn (o: &NonceOracle) logNonce(dekHash16: &[byte], nonce: &[byte], keyEpoch: u64, txgId: u64, blockSeq: u32) {
+    if o.fd < i32(0) { return }
+    var rec = array(48, byte(0))
+    fmt.copyBytes(mut &rec, 0, dekHash16, 0, 16)
+    fmt.copyBytes(mut &rec, 16, nonce, 0, 12)
+    fmt.putU64LE(mut &rec, 28, keyEpoch)
+    fmt.putU64LE(mut &rec, 36, txgId)
+    fmt.putU32LE(mut &rec, 44, blockSeq)
+    var mem = ffi.alloc(48)
+    copyIn(mem.ptr(), 0, &rec, 48)
+    let addr = u64(ptrToInt(mem.ptr()))
+    var sent = 0
+    while sent < 48 {
+        let nw = cSyscall(SYS_WRITE, int(o.fd), int(addr + u64(sent)), 48 - sent, 0, 0)
+        if nw < 0 {
+            let e = if nw == -1 { io.lastErrno() } else { -nw }
+            if e == EINTR { continue }
+            return
+        }
+        if nw == 0 { return }
+        sent += nw
+    }
+}
+
+// ---------------------------------------------------------------- Active Dataset Crypto Context
+
+pub type CryptoCtx = record {
+    pub entityUuid: [16]byte
+    pub salt: [32]byte
+    dmk: []byte
+    pub leaseGen: u64
+    pub mountEpoch: u64
+    pub keyEpoch: u64
+    pub blocksInEpoch: u64
+    pub bytesInEpoch: u64
+    pub maxBlocksPerEpoch: u64
+    pub maxBytesPerEpoch: u64
+    pub nextBlockSeq: u32
+    curDek: []byte
+    curDekHash16: [16]byte
+    curGcm: csym.AesGcm
+    pub oracle: NonceOracle
+}
+
+pub fn (c: mut &CryptoCtx) drop() {
+    c.zeroize()
+}
+
+pub fn (c: mut &CryptoCtx) zeroize() {
+    chash.zeroize(mut &c.dmk)
+    chash.zeroize(mut &c.curDek)
+    c.curGcm.zeroize()
+    c.oracle.close()
+}
+
+pub fn newCryptoCtx(
+    entityUuid: &[byte],
+    salt: &[byte],
+    dmk: &[byte],
+    leaseGen: u64,
+    mountEpoch: u64,
+    keyEpoch: u64,
+    blocksInEpoch: u64,
+    bytesInEpoch: u64
+): Result[CryptoCtx, fmt.LexFsError] {
+    if len(entityUuid) != 16 || len(salt) != 32 || len(dmk) != 32 {
+        return Err(fmt.LexFsError.InvalidArg)
+    }
+    var u: [16]byte = [byte(0); 16]
+    var s: [32]byte = [byte(0); 32]
+    var dCopy = array(32, byte(0))
+    for i in 0..16 { u[i] = entityUuid[i] }
+    for i in 0..32 { s[i] = salt[i] }
+    fmt.copyBytes(mut &dCopy, 0, dmk, 0, 32)
+    let dek = try deriveEpochDek(&s[..], &dCopy, &u[..], leaseGen, mountEpoch, keyEpoch)
+    let dekHash = chash.sha384(&dek)
+    var dh16: [16]byte = [byte(0); 16]
+    for i in 0..16 { dh16[i] = dekHash[i] }
+    let gcm = match csym.newAesGcm(&dek) {
+        Ok(g) { g }
+        Err(_) { return Err(fmt.LexFsError.CorruptAuth) }
+    }
+    return Ok(CryptoCtx{
+        entityUuid: u,
+        salt: s,
+        dmk: dCopy,
+        leaseGen: leaseGen,
+        mountEpoch: mountEpoch,
+        keyEpoch: keyEpoch,
+        blocksInEpoch: blocksInEpoch,
+        bytesInEpoch: bytesInEpoch,
+        maxBlocksPerEpoch: fmt.MAX_BLOCKS_PER_EPOCH,
+        maxBytesPerEpoch: fmt.MAX_BYTES_PER_EPOCH,
+        nextBlockSeq: u32(1),
+        curDek: dek,
+        curDekHash16: dh16,
+        curGcm: gcm,
+        oracle: newNonceOracle(),
+    })
+}
+
+pub fn (c: mut &CryptoCtx) rotateEpochIfNeeded(plainLen: int): Result[bool, fmt.LexFsError] {
+    let nextBlks = c.blocksInEpoch + u64(1)
+    let nextBytes = c.bytesInEpoch + u64(plainLen)
+    if c.blocksInEpoch >= c.maxBlocksPerEpoch ||
+        nextBlks > c.maxBlocksPerEpoch ||
+        c.bytesInEpoch >= c.maxBytesPerEpoch ||
+        nextBytes > c.maxBytesPerEpoch ||
+        c.nextBlockSeq >= u32(0xfffffffe) {
+        let newEpoch = c.keyEpoch + u64(1)
+        let newDek = try deriveEpochDek(&c.salt[..], &c.dmk, &c.entityUuid[..], c.leaseGen, c.mountEpoch, newEpoch)
+        let newGcm = match csym.newAesGcm(&newDek) {
+            Ok(g) { g }
+            Err(_) { return Err(fmt.LexFsError.CorruptAuth) }
+        }
+        let dekHash = chash.sha384(&newDek)
+        chash.zeroize(mut &c.curDek)
+        c.curGcm.zeroize()
+        c.curDek = newDek
+        c.curGcm = newGcm
+        for i in 0..16 { c.curDekHash16[i] = dekHash[i] }
+        c.keyEpoch = newEpoch
+        c.blocksInEpoch = u64(0)
+        c.bytesInEpoch = u64(0)
+        c.nextBlockSeq = u32(1)
+        return Ok(true)
+    }
+    return Ok(false)
+}
+
+pub type SealedBlob = record {
+    pub ciphertextWithTag: []byte // len(plaintext) + 16
+    pub sha384: [48]byte          // SHA-384(ciphertextWithTag)
+    pub keyEpoch: u64
+    pub blockSeq: u32
+}
+
+/// Encrypts `payload` with AES-256-GCM using the current Epoch DEK (auto-rotating fail-closed on wear limit).
+pub fn (c: mut &CryptoCtx) sealBlock(
+    domainBit: byte,
+    subStream: byte,
+    txgId: u64,
+    rawLen: u32,
+    flags: u16,
+    payload: &[byte]
+): Result[SealedBlob, fmt.LexFsError] {
+    let _ = try c.rotateEpochIfNeeded(len(payload))
+    let seq = c.nextBlockSeq
+    c.nextBlockSeq = c.nextBlockSeq + u32(1)
+    let nonce = buildNonce96(domainBit, subStream, txgId, seq)
+    let aad = buildBlockAad(&c.entityUuid[..], c.leaseGen, c.mountEpoch, c.keyEpoch, txgId, seq, subStream, rawLen, flags)
+    var ct = array(len(payload), byte(0))
+    var tag = array(fmt.GCM_TAG_SIZE, byte(0))
+    match c.curGcm.seal(&nonce[..], &aad, payload, mut &ct, mut &tag) {
+        Ok(_) {}
+        Err(_) { return Err(fmt.LexFsError.CorruptAuth) }
+    }
+    c.blocksInEpoch = c.blocksInEpoch + u64(1)
+    c.bytesInEpoch = c.bytesInEpoch + u64(len(payload))
+    c.oracle.logNonce(&c.curDekHash16[..], &nonce[..], c.keyEpoch, txgId, seq)
+
+    var blob = array(len(payload) + fmt.GCM_TAG_SIZE, byte(0))
+    if len(payload) > 0 { fmt.copyBytes(mut &blob, 0, &ct, 0, len(payload)) }
+    fmt.copyBytes(mut &blob, len(payload), &tag, 0, fmt.GCM_TAG_SIZE)
+    let dig = chash.sha384(&blob)
+    var h: [48]byte = [byte(0); 48]
+    for i in 0..48 { h[i] = dig[i] }
+    return Ok(SealedBlob{
+        ciphertextWithTag: blob,
+        sha384: h,
+        keyEpoch: c.keyEpoch,
+        blockSeq: seq,
+    })
+}
+
+/// Verifies SHA-384(ciphertext_blob) and decrypts/authenticates AES-256-GCM for ANY historical (mountEpoch, keyEpoch).
+pub fn openBlockStateless(
+    entityUuid: &[byte],
+    salt: &[byte],
+    dmk: &[byte],
+    leaseGen: u64,
+    domainBit: byte,
+    bp: &fmt.BlockPtr,
+    blob: &[byte]
+): Result[[]byte, fmt.LexFsError] {
+    if len(blob) < fmt.GCM_TAG_SIZE || len(blob) != int(bp.physLen) {
+        return Err(fmt.LexFsError.CorruptHash)
+    }
+    let dig = chash.sha384(blob)
+    if !chash.constantTimeEq(&dig, &bp.sha384[..]) {
+        return Err(fmt.LexFsError.CorruptHash)
+    }
+    var dek = try deriveEpochDek(salt, dmk, entityUuid, leaseGen, bp.mountEpoch, bp.keyEpoch)
+    let gcmRes = csym.newAesGcm(&dek)
+    chash.zeroize(mut &dek)
+    var gcm = match gcmRes {
+        Ok(g) { g }
+        Err(_) { return Err(fmt.LexFsError.CorruptAuth) }
+    }
+    let nonce = buildNonce96(domainBit, bp.subStream, bp.txgId, bp.blockSeq)
+    let aad = buildBlockAad(entityUuid, leaseGen, bp.mountEpoch, bp.keyEpoch, bp.txgId, bp.blockSeq, bp.subStream, bp.rawLen, bp.flags)
+    let payLen = len(blob) - fmt.GCM_TAG_SIZE
+    var out = array(payLen, byte(0))
+    let ok = gcm.open(&nonce[..], &aad, &blob[0..payLen], &blob[payLen..len(blob)], mut &out)
+    gcm.zeroize()
+    if !ok {
+        chash.zeroize(mut &out)
+        return Err(fmt.LexFsError.CorruptAuth)
+    }
+    return Ok(out)
+}
+
+/// Fast-path open using cached current Epoch DEK when (mountEpoch, keyEpoch) matches.
+pub fn (c: &CryptoCtx) openBlock(domainBit: byte, bp: &fmt.BlockPtr, blob: &[byte]): Result[[]byte, fmt.LexFsError] {
+    if len(blob) < fmt.GCM_TAG_SIZE || len(blob) != int(bp.physLen) {
+        return Err(fmt.LexFsError.CorruptHash)
+    }
+    let dig = chash.sha384(blob)
+    if !chash.constantTimeEq(&dig, &bp.sha384[..]) {
+        return Err(fmt.LexFsError.CorruptHash)
+    }
+    if bp.mountEpoch == c.mountEpoch && bp.keyEpoch == c.keyEpoch {
+        let nonce = buildNonce96(domainBit, bp.subStream, bp.txgId, bp.blockSeq)
+        let aad = buildBlockAad(&c.entityUuid[..], c.leaseGen, bp.mountEpoch, bp.keyEpoch, bp.txgId, bp.blockSeq, bp.subStream, bp.rawLen, bp.flags)
+        let payLen = len(blob) - fmt.GCM_TAG_SIZE
+        var out = array(payLen, byte(0))
+        if !c.curGcm.open(&nonce[..], &aad, &blob[0..payLen], &blob[payLen..len(blob)], mut &out) {
+            return Err(fmt.LexFsError.CorruptAuth)
+        }
+        return Ok(out)
+    }
+    return openBlockStateless(&c.entityUuid[..], &c.salt[..], &c.dmk, c.leaseGen, domainBit, bp, blob)
+}
