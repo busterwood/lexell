@@ -17,8 +17,20 @@ extern "c" fn cPread(fd: i32, buf: ptr, count: int, offset: int): int as "pread"
 extern "c" fn cPwrite(fd: i32, buf: ptr, count: int, offset: int): int as "pwrite"
 extern "c" fn cFdatasync(fd: i32): i32 as "fdatasync"
 extern "c" fn cSyscall(n: int, a1: int, a2: int, a3: int, a4: int, a5: int): int as "syscall"
+extern "c" fn cMalloc(n: int): ptr as "malloc"
+extern "c" fn cFree(p: ptr) as "free"
+extern "c" fn cMemset(dst: ptr, v: i32, n: int): ptr as "memset"
+extern "c" fn cMmap(addr: ptr, length: int, prot: int, flags: int, fd: i32, off: int): ptr as "mmap"
+extern "c" fn cMunmap(addr: ptr, length: int): i32 as "munmap"
 extern "c" fn copyIn(dst: ptr, at: int, src: &[byte], n: int) as "lxllib_copy_in"
 extern "c" fn copyOut(dst: mut &[byte], src: ptr, at: int, n: int) as "lxllib_copy_out"
+
+const PROT_RW: int        = 3
+const MAP_PRIV_ANON: int  = 0x22
+const DEV_IO_BUF_CAP: int = 262144 // 256 KiB reusable read/write scratch buffer
+const DEV_WB_BUF_CAP: int = 540672 // 32 * 16896 = 132 * 4096: exact 4 KiB-aligned write-combining buffer
+const BLK_BATCH_MAX: int  = 256    // Max 4 KiB pages per SYS_LEXELL_BLK_BATCH submission
+const ENOSYS: int         = 38
 
 const O_RDONLY: i32     = 0
 const O_WRONLY: i32     = 1
@@ -54,6 +66,18 @@ fn ptrToInt(p: ptr): int {
         v = v | (int(box.get(b)) << (b * 8))
     }
     return v
+}
+
+fn intToPtr(v: u64): ptr {
+    var box = ffi.alloc(8)
+    for b in 0..8 {
+        box.set(b, byte((v >> (b * 8)) & u64(0xff)))
+    }
+    return box.getPtr(0)
+}
+
+fn ptrAdd(baseVa: u64, off: int): ptr {
+    return intToPtr(baseVa + u64(off))
 }
 
 fn queryFdSize(fd: i32): Result[u64, fmt.LexFsError] {
@@ -111,6 +135,15 @@ pub type BlockDevice = record {
     pub flushCount: u64
     pub trimCount: u64
     pub trimBytes: u64
+    ioBuf: ptr
+    ioBufVa: u64
+    wbBuf: ptr
+    wbBufVa: u64
+    wbOff: u64
+    wbLen: int
+    reqBuf: ptr
+    reqBufVa: u64
+    useBlkBatch: bool
 }
 
 pub fn openMemoryDevice(devId: u32, data: []byte): BlockDevice {
@@ -128,6 +161,15 @@ pub fn openMemoryDevice(devId: u32, data: []byte): BlockDevice {
         flushCount: u64(0),
         trimCount: u64(0),
         trimBytes: u64(0),
+        ioBuf: nullPtr(),
+        ioBufVa: u64(0),
+        wbBuf: nullPtr(),
+        wbBufVa: u64(0),
+        wbOff: u64(0),
+        wbLen: 0,
+        reqBuf: nullPtr(),
+        reqBufVa: u64(0),
+        useBlkBatch: false,
     }
 }
 
@@ -135,7 +177,88 @@ pub fn (d: mut &BlockDevice) drop() {
     d.close()
 }
 
+fn (d: mut &BlockDevice) flushWriteBuf(): Result[Unit, fmt.LexFsError] {
+    if d.wbLen <= 0 { return Ok(Unit{}) }
+    if d.fd < i32(0) || isNull(d.wbBuf) {
+        d.wbLen = 0
+        return Ok(Unit{})
+    }
+    let total = d.wbLen
+    var sent = 0
+
+    // Fast path on LexKernel: submit all 4 KiB pages in ONE SYS_LEXELL_BLK_BATCH VirtIO-blk/NVMe kick!
+    if d.useBlkBatch && !isNull(d.reqBuf) && (d.wbOff & u64(511)) == u64(0) && total >= 4096 {
+        let totalPages = total / 4096
+        var pgDone = 0
+        var batchOk = true
+        while pgDone < totalPages {
+            let chunkPgs = if totalPages - pgDone > BLK_BATCH_MAX { BLK_BATCH_MAX } else { totalPages - pgDone }
+            var reqBytes = array(chunkPgs * 24, byte(0))
+            for p in 0..chunkPgs {
+                let rOff = p * 24
+                let bOff = d.wbOff + u64((pgDone + p) * 4096)
+                let pVa = d.wbBufVa + u64((pgDone + p) * 4096)
+                fmt.putU64LE(mut &reqBytes, rOff + 0, bOff)
+                fmt.putU64LE(mut &reqBytes, rOff + 8, pVa)
+                reqBytes[rOff + 16] = byte(1) // is_write = 1
+            }
+            copyIn(d.reqBuf, 0, &reqBytes, chunkPgs * 24)
+            let rc = cSyscall(lk.SYS_LEXELL_BLK_BATCH, int(d.fd), int(d.reqBufVa), chunkPgs, 0, 0)
+            if rc == chunkPgs {
+                pgDone += chunkPgs
+            } else if rc < 0 && (rc == -ENOSYS || io.lastErrno() == ENOSYS) {
+                d.useBlkBatch = false
+                batchOk = false
+                break
+            } else {
+                batchOk = false
+                break
+            }
+        }
+        if batchOk {
+            sent = totalPages * 4096
+        }
+    }
+
+    while sent < total {
+        let p = if sent == 0 { d.wbBuf } else { ptrAdd(d.wbBufVa, sent) }
+        let nw = cPwrite(d.fd, p, total - sent, int(d.wbOff + u64(sent)))
+        if nw < 0 {
+            let e = io.lastErrno()
+            if e == EINTR { continue }
+            d.wbLen = 0
+            return Err(fmt.LexFsError.IoError(if e > 0 { e } else { EIO }))
+        }
+        if nw == 0 {
+            d.wbLen = 0
+            return Err(fmt.LexFsError.IoError(EIO))
+        }
+        sent += nw
+    }
+    d.wbLen = 0
+    return Ok(Unit{})
+}
+
 pub fn (d: mut &BlockDevice) close() {
+    if d.wbLen > 0 && d.fd >= i32(0) {
+        let _fw = d.flushWriteBuf()
+    }
+    if !isNull(d.ioBuf) {
+        cFree(d.ioBuf)
+        d.ioBuf = nullPtr()
+        d.ioBufVa = u64(0)
+    }
+    if !isNull(d.wbBuf) {
+        let _u = cMunmap(d.wbBuf, DEV_WB_BUF_CAP)
+        d.wbBuf = nullPtr()
+        d.wbBufVa = u64(0)
+        d.wbLen = 0
+    }
+    if !isNull(d.reqBuf) {
+        cFree(d.reqBuf)
+        d.reqBuf = nullPtr()
+        d.reqBufVa = u64(0)
+    }
     if d.fd >= i32(0) {
         let _ = cClose(d.fd)
         d.fd = i32(-1)
@@ -159,6 +282,25 @@ pub fn openBlockDevice(devId: u32, path: &str, writable: bool): Result[BlockDevi
             return Err(e)
         }
     }
+    let ioP = cMalloc(DEV_IO_BUF_CAP)
+    let ioVa = if isNull(ioP) { u64(0) } else { u64(ptrToInt(ioP)) }
+    var wbP = nullPtr()
+    var wbVa = u64(0)
+    var reqP = nullPtr()
+    var reqVa = u64(0)
+    let useBatch = lk.isLexellKernel()
+    if writable {
+        let mp = cMmap(nullPtr(), DEV_WB_BUF_CAP, PROT_RW, MAP_PRIV_ANON, i32(-1), 0)
+        let mv = ptrToInt(mp)
+        if !isNull(mp) && mv != -1 {
+            wbP = mp
+            wbVa = u64(mv)
+        }
+        if useBatch {
+            reqP = cMalloc(BLK_BATCH_MAX * 24)
+            if !isNull(reqP) { reqVa = u64(ptrToInt(reqP)) }
+        }
+    }
     return Ok(BlockDevice{
         devId: devId,
         path: path.clone(),
@@ -172,6 +314,15 @@ pub fn openBlockDevice(devId: u32, path: &str, writable: bool): Result[BlockDevi
         flushCount: u64(0),
         trimCount: u64(0),
         trimBytes: u64(0),
+        ioBuf: ioP,
+        ioBufVa: ioVa,
+        wbBuf: wbP,
+        wbBufVa: wbVa,
+        wbOff: u64(0),
+        wbLen: 0,
+        reqBuf: reqP,
+        reqBufVa: reqVa,
+        useBlkBatch: useBatch,
     })
 }
 
@@ -185,6 +336,36 @@ pub fn (d: mut &BlockDevice) readAt(physOff: u64, dst: mut &[byte]): Result[Unit
         return Ok(Unit{})
     }
     if d.fd < i32(0) { return Err(fmt.LexFsError.IoError(EBADF)) }
+    if d.wbLen > 0 {
+        let wbEnd = d.wbOff + u64(d.wbLen)
+        let rdEnd = physOff + u64(n)
+        if physOff < wbEnd && rdEnd > d.wbOff {
+            // Fast path: fully contained inside sequential write buffer!
+            if physOff >= d.wbOff && rdEnd <= wbEnd {
+                copyOut(mut &dst, d.wbBuf, int(physOff - d.wbOff), n)
+                d.readCount = d.readCount + u64(1)
+                return Ok(Unit{})
+            }
+            try d.flushWriteBuf()
+        }
+    }
+    if n <= DEV_IO_BUF_CAP && !isNull(d.ioBuf) {
+        var got = 0
+        while got < n {
+            let p = if got == 0 { d.ioBuf } else { ptrAdd(d.ioBufVa, got) }
+            let nr = cPread(d.fd, p, n - got, int(physOff + u64(got)))
+            if nr < 0 {
+                let e = io.lastErrno()
+                if e == EINTR { continue }
+                return Err(fmt.LexFsError.IoError(if e > 0 { e } else { EIO }))
+            }
+            if nr == 0 { return Err(fmt.LexFsError.IoError(EIO)) }
+            got += nr
+        }
+        copyOut(mut &dst, d.ioBuf, 0, n)
+        d.readCount = d.readCount + u64(1)
+        return Ok(Unit{})
+    }
     var mem = ffi.alloc(n)
     var got = 0
     while got < n {
@@ -202,32 +383,91 @@ pub fn (d: mut &BlockDevice) readAt(physOff: u64, dst: mut &[byte]): Result[Unit
     return Ok(Unit{})
 }
 
+pub fn (d: mut &BlockDevice) writeAtPadded(physOff: u64, src: &[byte], paddedLen: int, writeLogFd: i32): Result[Unit, fmt.LexFsError] {
+    let n = len(src)
+    if n == 0 { return Ok(Unit{}) }
+    let effLen = if paddedLen > n { paddedLen } else { n }
+    if writeLogFd < i32(0) && !isNull(d.wbBuf) && effLen <= DEV_WB_BUF_CAP {
+        if !d.writable { return Err(fmt.LexFsError.ReadOnly) }
+        if d.fd < i32(0) { return Err(fmt.LexFsError.IoError(EBADF)) }
+        if u64(effLen) > d.totalBytes || physOff > d.totalBytes - u64(effLen) { return Err(fmt.LexFsError.IoError(EINVAL)) }
+        if d.wbLen > 0 && physOff == d.wbOff + u64(d.wbLen) && d.wbLen + effLen <= DEV_WB_BUF_CAP {
+            copyIn(d.wbBuf, d.wbLen, src, n)
+            if effLen > n {
+                let _z = cMemset(ptrAdd(d.wbBufVa, d.wbLen + n), i32(0), effLen - n)
+            }
+            d.wbLen += effLen
+            d.writeCount = d.writeCount + u64(1)
+            return Ok(Unit{})
+        }
+        if d.wbLen > 0 { try d.flushWriteBuf() }
+        d.wbOff = physOff
+        copyIn(d.wbBuf, 0, src, n)
+        if effLen > n {
+            let _z = cMemset(ptrAdd(d.wbBufVa, n), i32(0), effLen - n)
+        }
+        d.wbLen = effLen
+        d.writeCount = d.writeCount + u64(1)
+        return Ok(Unit{})
+    }
+    return d.writeAt(physOff, src, writeLogFd)
+}
+
 pub fn (d: mut &BlockDevice) writeAt(physOff: u64, src: &[byte], writeLogFd: i32): Result[Unit, fmt.LexFsError] {
     let n = len(src)
     if n == 0 { return Ok(Unit{}) }
     if !d.writable { return Err(fmt.LexFsError.ReadOnly) }
     if d.fd < i32(0) { return Err(fmt.LexFsError.IoError(EBADF)) }
     if u64(n) > d.totalBytes || physOff > d.totalBytes - u64(n) { return Err(fmt.LexFsError.IoError(EINVAL)) }
-    var mem = ffi.alloc(n)
-    copyIn(mem.ptr(), 0, src, n)
-    let base = u64(ptrToInt(mem.ptr()))
-    var sent = 0
-    while sent < n {
-        let nw = cPwrite(d.fd, mem.ptr(), n - sent, int(physOff + u64(sent)))
-        if nw < 0 {
-            let e = io.lastErrno()
-            if e == EINTR { continue }
-            return Err(fmt.LexFsError.IoError(if e > 0 { e } else { EIO }))
+    // Sequential write-combining buffer (disabled only when deterministic per-write crash log is active)
+    if writeLogFd < i32(0) && !isNull(d.wbBuf) && n <= DEV_WB_BUF_CAP {
+        if d.wbLen > 0 && physOff == d.wbOff + u64(d.wbLen) && d.wbLen + n <= DEV_WB_BUF_CAP {
+            copyIn(d.wbBuf, d.wbLen, src, n)
+            d.wbLen += n
+            d.writeCount = d.writeCount + u64(1)
+            return Ok(Unit{})
         }
-        if nw == 0 { return Err(fmt.LexFsError.IoError(EIO)) }
-        if sent + nw < n {
-            // Re-copy remaining slice to start of mem buffer for next pwrite
-            let rem = n - (sent + nw)
-            copyIn(mem.ptr(), 0, &src[sent + nw..n], rem)
-        }
-        sent += nw
+        if d.wbLen > 0 { try d.flushWriteBuf() }
+        d.wbOff = physOff
+        copyIn(d.wbBuf, 0, src, n)
+        d.wbLen = n
+        d.writeCount = d.writeCount + u64(1)
+        return Ok(Unit{})
     }
-    let _ = base
+    if d.wbLen > 0 { try d.flushWriteBuf() }
+    if n <= DEV_IO_BUF_CAP && !isNull(d.ioBuf) {
+        copyIn(d.ioBuf, 0, src, n)
+        var sent = 0
+        while sent < n {
+            let p = if sent == 0 { d.ioBuf } else { ptrAdd(d.ioBufVa, sent) }
+            let nw = cPwrite(d.fd, p, n - sent, int(physOff + u64(sent)))
+            if nw < 0 {
+                let e = io.lastErrno()
+                if e == EINTR { continue }
+                return Err(fmt.LexFsError.IoError(if e > 0 { e } else { EIO }))
+            }
+            if nw == 0 { return Err(fmt.LexFsError.IoError(EIO)) }
+            sent += nw
+        }
+    } else {
+        var mem = ffi.alloc(n)
+        copyIn(mem.ptr(), 0, src, n)
+        var sent = 0
+        while sent < n {
+            let nw = cPwrite(d.fd, mem.ptr(), n - sent, int(physOff + u64(sent)))
+            if nw < 0 {
+                let e = io.lastErrno()
+                if e == EINTR { continue }
+                return Err(fmt.LexFsError.IoError(if e > 0 { e } else { EIO }))
+            }
+            if nw == 0 { return Err(fmt.LexFsError.IoError(EIO)) }
+            if sent + nw < n {
+                let rem = n - (sent + nw)
+                copyIn(mem.ptr(), 0, &src[sent + nw..n], rem)
+            }
+            sent += nw
+        }
+    }
     d.writeCount = d.writeCount + u64(1)
     if writeLogFd >= i32(0) {
         var rec = array(17 + n, byte(0))
@@ -244,6 +484,7 @@ pub fn (d: mut &BlockDevice) writeAt(physOff: u64, src: &[byte], writeLogFd: i32
 pub fn (d: mut &BlockDevice) flush(writeLogFd: i32): Result[Unit, fmt.LexFsError] {
     if !d.writable { return Ok(Unit{}) }
     if d.fd < i32(0) { return Err(fmt.LexFsError.IoError(EBADF)) }
+    if d.wbLen > 0 { try d.flushWriteBuf() }
     let r = cFdatasync(d.fd)
     if r < 0 {
         let e = io.lastErrno()
@@ -263,6 +504,7 @@ pub fn (d: mut &BlockDevice) flush(writeLogFd: i32): Result[Unit, fmt.LexFsError
 pub fn (d: mut &BlockDevice) trimRange(physOff: u64, length: u64, writeLogFd: i32): Result[Unit, fmt.LexFsError] {
     if !d.writable { return Err(fmt.LexFsError.ReadOnly) }
     if d.fd < i32(0) { return Err(fmt.LexFsError.IoError(EBADF)) }
+    if d.wbLen > 0 { try d.flushWriteBuf() }
     if length > d.totalBytes || physOff > d.totalBytes - length { return Err(fmt.LexFsError.IoError(EINVAL)) }
     var arg = array(16, byte(0))
     fmt.putU64LE(mut &arg, 0, physOff)
@@ -337,6 +579,12 @@ pub fn (p: mut &PoolDevices) writeAt(devId: u32, physOff: u64, src: &[byte]): Re
     let idx = p.findDevIdx(devId)
     if idx < 0 { return Err(fmt.LexFsError.NotFound) }
     return p.devs[idx].writeAt(physOff, src, p.writeLogFd)
+}
+
+pub fn (p: mut &PoolDevices) writeAtPadded(devId: u32, physOff: u64, src: &[byte], paddedLen: int): Result[Unit, fmt.LexFsError] {
+    let idx = p.findDevIdx(devId)
+    if idx < 0 { return Err(fmt.LexFsError.NotFound) }
+    return p.devs[idx].writeAtPadded(physOff, src, paddedLen, p.writeLogFd)
 }
 
 pub fn (p: mut &PoolDevices) flushAll(): Result[Unit, fmt.LexFsError] {

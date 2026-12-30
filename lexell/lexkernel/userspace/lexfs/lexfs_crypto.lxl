@@ -536,6 +536,12 @@ pub type CryptoCtx = record {
     curDek: []byte
     curDekHash16: [16]byte
     curGcm: csym.AesGcm
+    histMountEpoch: [4]u64
+    histKeyEpoch: [4]u64
+    histValid: [4]bool
+    histGcm: []csym.AesGcm
+    histNext: int
+    pub batchPackBuf: []byte
     pub oracle: NonceOracle
 }
 
@@ -546,7 +552,12 @@ pub fn (c: mut &CryptoCtx) drop() {
 pub fn (c: mut &CryptoCtx) zeroize() {
     chash.zeroize(mut &c.dmk)
     chash.zeroize(mut &c.curDek)
+    chash.zeroize(mut &c.batchPackBuf)
     c.curGcm.zeroize()
+    for i in 0..len(c.histGcm) {
+        c.histGcm[i].zeroize()
+    }
+    for i in 0..4 { c.histValid[i] = false }
     c.oracle.close()
 }
 
@@ -571,6 +582,12 @@ pub fn emptyCryptoCtx(): CryptoCtx {
         curDek: [],
         curDekHash16: [byte(0); 16],
         curGcm: gcm,
+        histMountEpoch: [u64(0); 4],
+        histKeyEpoch: [u64(0); 4],
+        histValid: [false; 4],
+        histGcm: [],
+        histNext: 0,
+        batchPackBuf: [],
         oracle: newNonceOracle(),
     }
 }
@@ -617,6 +634,12 @@ pub fn newCryptoCtx(
         curDek: dek,
         curDekHash16: dh16,
         curGcm: gcm,
+        histMountEpoch: [u64(0); 4],
+        histKeyEpoch: [u64(0); 4],
+        histValid: [false; 4],
+        histGcm: [],
+        histNext: 0,
+        batchPackBuf: [],
         oracle: newNonceOracle(),
     })
 }
@@ -671,19 +694,18 @@ pub fn (c: mut &CryptoCtx) sealBlock(
     c.nextBlockSeq = c.nextBlockSeq + u32(1)
     let nonce = buildNonce96(domainBit, subStream, txgId, seq)
     let aad = buildBlockAad(&c.entityUuid[..], c.leaseGen, c.mountEpoch, c.keyEpoch, txgId, seq, subStream, rawLen, flags)
-    var ct = array(len(payload), byte(0))
-    var tag = array(fmt.GCM_TAG_SIZE, byte(0))
-    match c.curGcm.seal(&nonce[..], &aad, payload, mut &ct, mut &tag) {
+    let payLen = len(payload)
+    var blob = array(payLen + fmt.GCM_TAG_SIZE, byte(0))
+    var tag: [16]byte = [byte(0); 16]
+    match c.curGcm.seal(&nonce[..], &aad, payload, mut &blob[0..payLen], mut &tag[..]) {
         Ok(_) {}
         Err(_) { return Err(fmt.LexFsError.CorruptAuth) }
     }
+    for i in 0..16 { blob[payLen + i] = tag[i] }
     c.blocksInEpoch = c.blocksInEpoch + u64(1)
-    c.bytesInEpoch = c.bytesInEpoch + u64(len(payload))
+    c.bytesInEpoch = c.bytesInEpoch + u64(payLen)
     c.oracle.logNonce(&c.curDekHash16[..], &nonce[..], c.keyEpoch, txgId, seq)
 
-    var blob = array(len(payload) + fmt.GCM_TAG_SIZE, byte(0))
-    if len(payload) > 0 { fmt.copyBytes(mut &blob, 0, &ct, 0, len(payload)) }
-    fmt.copyBytes(mut &blob, len(payload), &tag, 0, fmt.GCM_TAG_SIZE)
     let dig = chash.sha384(&blob)
     var h: [48]byte = [byte(0); 48]
     for i in 0..48 { h[i] = dig[i] }
@@ -692,6 +714,81 @@ pub fn (c: mut &CryptoCtx) sealBlock(
         sha384: h,
         keyEpoch: c.keyEpoch,
         blockSeq: seq,
+    })
+}
+
+pub type SealedBatch = record {
+    pub physLen: int
+    pub count: int
+    pub epochs: []u64
+    pub seqs: []u32
+    pub digests: []byte // count * 48 bytes
+}
+
+/// Batch-seals `count` equal-sized blocks (`blockLen` bytes each) from `src[srcOff..srcOff+count*blockLen]`
+/// into reusable `c.batchPackBuf`, computing all `count` SHA-384 Merkle digests in parallel via 8-way AVX-512
+/// `sha384Chunks` when `count >= 3`. Zero per-call pack allocation!
+pub fn (c: mut &CryptoCtx) sealBlockBatchContig(
+    domainBit: byte,
+    subStream: byte,
+    txgId: u64,
+    flags: u16,
+    src: &[byte],
+    srcOff: int,
+    blockLen: int,
+    count: int
+): Result[SealedBatch, fmt.LexFsError] {
+    let physLen = blockLen + fmt.GCM_TAG_SIZE
+    if count <= 0 || blockLen <= 0 {
+        return Ok(SealedBatch{ physLen: physLen, count: 0, epochs: [], seqs: [], digests: [] })
+    }
+    let lanes = if count >= 3 { ((count + 7) / 8) * 8 } else { count }
+    let needBytes = lanes * physLen
+    if len(c.batchPackBuf) < needBytes {
+        c.batchPackBuf = array(needBytes, byte(0))
+    }
+    var epochs: []u64 = withCapacity(count)
+    var seqs: []u32 = withCapacity(count)
+    var tag: [16]byte = [byte(0); 16]
+
+    for i in 0..count {
+        let _ = try c.rotateEpochIfNeeded(blockLen)
+        let seq = c.nextBlockSeq
+        c.nextBlockSeq = c.nextBlockSeq + u32(1)
+        let nonce = buildNonce96(domainBit, subStream, txgId, seq)
+        let aad = buildBlockAad(&c.entityUuid[..], c.leaseGen, c.mountEpoch, c.keyEpoch, txgId, seq, subStream, u32(blockLen), flags)
+        let sOff = srcOff + i * blockLen
+        let pOff = i * physLen
+        match c.curGcm.seal(&nonce[..], &aad, &src[sOff..sOff + blockLen], mut &c.batchPackBuf[pOff..pOff + blockLen], mut &tag[..]) {
+            Ok(_) {}
+            Err(_) { return Err(fmt.LexFsError.CorruptAuth) }
+        }
+        for t in 0..16 { c.batchPackBuf[pOff + blockLen + t] = tag[t] }
+        c.blocksInEpoch = c.blocksInEpoch + u64(1)
+        c.bytesInEpoch = c.bytesInEpoch + u64(blockLen)
+        c.oracle.logNonce(&c.curDekHash16[..], &nonce[..], c.keyEpoch, txgId, seq)
+        append(mut &epochs, c.keyEpoch)
+        append(mut &seqs, seq)
+    }
+
+    // 8-way AVX-512 hardware SHA-384 across all `count` encrypted blobs (bit-identical to scalar sha384!)
+    var digests: []byte = []
+    if count >= 3 {
+        digests = chash.sha384Chunks(&c.batchPackBuf[0..needBytes], physLen)
+    } else {
+        digests = array(count * 48, byte(0))
+        for i in 0..count {
+            let pOff = i * physLen
+            let h = chash.sha384(&c.batchPackBuf[pOff..pOff + physLen])
+            for k in 0..48 { digests[i * 48 + k] = h[k] }
+        }
+    }
+    return Ok(SealedBatch{
+        physLen: physLen,
+        count: count,
+        epochs: epochs,
+        seqs: seqs,
+        digests: digests,
     })
 }
 
@@ -728,6 +825,66 @@ pub fn openBlockStateless(
     if !ok {
         chash.zeroize(mut &out)
         return Err(fmt.LexFsError.CorruptAuth)
+    }
+    return Ok(out)
+}
+
+/// Fast-path open using cached current Epoch DEK or 4-slot historical Epoch DEK cache.
+pub fn (c: mut &CryptoCtx) openBlockCached(domainBit: byte, bp: &fmt.BlockPtr, blob: &[byte]): Result[[]byte, fmt.LexFsError] {
+    if len(blob) < fmt.GCM_TAG_SIZE || len(blob) != int(bp.physLen) {
+        return Err(fmt.LexFsError.CorruptHash)
+    }
+    let dig = chash.sha384(blob)
+    if !chash.constantTimeEq(&dig, &bp.sha384[..]) {
+        return Err(fmt.LexFsError.CorruptHash)
+    }
+    let nonce = buildNonce96(domainBit, bp.subStream, bp.txgId, bp.blockSeq)
+    let aad = buildBlockAad(&c.entityUuid[..], c.leaseGen, bp.mountEpoch, bp.keyEpoch, bp.txgId, bp.blockSeq, bp.subStream, bp.rawLen, bp.flags)
+    let payLen = len(blob) - fmt.GCM_TAG_SIZE
+    var out = array(payLen, byte(0))
+    if bp.mountEpoch == c.mountEpoch && bp.keyEpoch == c.keyEpoch {
+        if !c.curGcm.open(&nonce[..], &aad, &blob[0..payLen], &blob[payLen..len(blob)], mut &out) {
+            return Err(fmt.LexFsError.CorruptAuth)
+        }
+        return Ok(out)
+    }
+    // Check 4-slot historical (mountEpoch, keyEpoch) GCM cache
+    for i in 0..len(c.histGcm) {
+        if c.histValid[i] && c.histMountEpoch[i] == bp.mountEpoch && c.histKeyEpoch[i] == bp.keyEpoch {
+            if !c.histGcm[i].open(&nonce[..], &aad, &blob[0..payLen], &blob[payLen..len(blob)], mut &out) {
+                return Err(fmt.LexFsError.CorruptAuth)
+            }
+            return Ok(out)
+        }
+    }
+    var dek = try deriveEpochDek(&c.salt[..], &c.dmk, &c.entityUuid[..], c.leaseGen, bp.mountEpoch, bp.keyEpoch)
+    let gcmRes = csym.newAesGcm(&dek)
+    chash.zeroize(mut &dek)
+    var gcm = match gcmRes {
+        Ok(g) { g }
+        Err(_) { return Err(fmt.LexFsError.CorruptAuth) }
+    }
+    let ok = gcm.open(&nonce[..], &aad, &blob[0..payLen], &blob[payLen..len(blob)], mut &out)
+    if !ok {
+        gcm.zeroize()
+        chash.zeroize(mut &out)
+        return Err(fmt.LexFsError.CorruptAuth)
+    }
+    // Cache historical GCM key for future reads of blocks from this epoch
+    if len(c.histGcm) < 4 {
+        let slot = len(c.histGcm)
+        c.histMountEpoch[slot] = bp.mountEpoch
+        c.histKeyEpoch[slot] = bp.keyEpoch
+        c.histValid[slot] = true
+        append(mut &c.histGcm, gcm)
+    } else {
+        let slot = c.histNext & 3
+        c.histNext = (slot + 1) & 3
+        c.histGcm[slot].zeroize()
+        c.histGcm[slot] = gcm
+        c.histMountEpoch[slot] = bp.mountEpoch
+        c.histKeyEpoch[slot] = bp.keyEpoch
+        c.histValid[slot] = true
     }
     return Ok(out)
 }

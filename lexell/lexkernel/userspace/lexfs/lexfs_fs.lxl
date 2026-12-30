@@ -96,6 +96,7 @@ pub type LexFsPool = record {
     pub datasets: []fmt.DatasetMeta
     pub dsCryptos: []lcrypto.CryptoCtx
     pub dsZils: []lzil.DatasetZil
+    pub dsBtreeCaches: []btree.BTreeCache
     pub shareRo: ShareRoScopeTable
     pub poolAuthDigest: [48]byte
     pub lastDatasetDirPtr: fmt.BlockPtr
@@ -283,9 +284,17 @@ pub fn (p: mut &LexFsPool) commitTxg(): Result[u64, fmt.LexFsError] {
     // Sweep any unshared SEALED zones whose liveBytes reached 0 (H2)
     p.zt.sweepEmptySealedZones()
 
-    // Sync crypto counters & rotate/pre-allocate per-dataset committed ZIL head zones (C5 + H2)
+    // Flush in-memory dirty B+tree nodes bottom-up ONCE per dataset before syncing counters & writing DatasetDir
+    // (Include read-only snapshots whose tree was just built in snapshotOrClone prior to this commit!)
     var totalReserved = u64(0)
     for i in 0..len(p.datasets) {
+        if p.datasets[i].mode != fmt.MODE_RAW_VOLUME {
+            let cleanRoot = try btree.flushDirtyTree(
+                mut &p.devs, mut &p.zt, mut &p.dsCryptos[i], mut &p.dsBtreeCaches[i],
+                &p.datasets[i].rootBtreePtr, p.datasets[i].datasetId, nextTxg, true
+            )
+            p.datasets[i].rootBtreePtr = cleanRoot
+        }
         p.datasets[i].mountEpoch = p.dsCryptos[i].mountEpoch
         p.datasets[i].keyEpoch = p.dsCryptos[i].keyEpoch
         p.datasets[i].blocksInEpoch = p.dsCryptos[i].blocksInEpoch
@@ -518,6 +527,7 @@ pub fn mkfsPool(
         datasets: [],
         dsCryptos: [],
         dsZils: [],
+        dsBtreeCaches: [],
         shareRo: newShareRoScopeTable(),
         poolAuthDigest: [byte(0); 48],
         lastDatasetDirPtr: fmt.emptyBlockPtr(),
@@ -732,12 +742,13 @@ pub fn mountPoolWithKeys(devPaths: &[]str, hostKeys: lcrypto.HostKeyBundle, writ
     poolCrypto.maxBlocksPerEpoch = maxBlocks
     if writable { try poolCrypto.oracle.enable(&nonceLog) }
 
-    let ddPlain = try btree.readDecryptBlock(mut &poolDevs, &zt, &poolCrypto, byte(0), &activeUb.datasetDirPtr)
+    let ddPlain = try btree.readDecryptBlock(mut &poolDevs, &zt, mut &poolCrypto, byte(0), &activeUb.datasetDirPtr)
     chash.zeroize(mut &poolDmk)
     let datasets = try fmt.decodeDatasetDirBlob(&ddPlain)
 
     var dsCryptos: []lcrypto.CryptoCtx = []
     var dsZils: []lzil.DatasetZil = []
+    var dsBtreeCaches: []btree.BTreeCache = []
     for i in 0..len(datasets) {
         var dsDmk = try lcrypto.unwrapDmkWithMlKem1024(
             &hostKeys.kemSeed,
@@ -758,6 +769,7 @@ pub fn mountPoolWithKeys(devPaths: &[]str, hostKeys: lcrypto.HostKeyBundle, writ
         if writable { try cctx.oracle.enable(&nonceLog) }
         append(mut &dsCryptos, cctx)
         append(mut &dsZils, lzil.newDatasetZil(&datasets[i]))
+        append(mut &dsBtreeCaches, btree.newBTreeCache())
     }
 
     var kemCopy = array(fmt.MLKEM1024_CT_LEN, byte(0))
@@ -788,6 +800,7 @@ pub fn mountPoolWithKeys(devPaths: &[]str, hostKeys: lcrypto.HostKeyBundle, writ
         datasets: datasets,
         dsCryptos: dsCryptos,
         dsZils: dsZils,
+        dsBtreeCaches: dsBtreeCaches,
         shareRo: newShareRoScopeTable(),
         poolAuthDigest: expectedAuthDig,
         lastDatasetDirPtr: activeUb.datasetDirPtr,
@@ -872,6 +885,7 @@ pub fn (p: mut &LexFsPool) createDataset(
     try cctx.oracle.enable(&p.nonceLogPath)
 
     var rootPtr = fmt.emptyBlockPtr()
+    var btCache = btree.newBTreeCache()
     if mode != fmt.MODE_RAW_VOLUME {
         // Initialize root directory inode (objId = 1)
         let now = nowSec()
@@ -893,7 +907,7 @@ pub fn (p: mut &LexFsPool) createDataset(
         }
         let k = fmt.BTreeKey{ objId: fmt.ROOT_OBJ_ID, keyType: fmt.KEY_INODE, offset: u64(0) }
         rootPtr = try btree.treeUpsert(
-            mut &p.devs, mut &p.zt, mut &cctx, &rootPtr,
+            mut &p.devs, mut &p.zt, mut &cctx, mut &btCache, &rootPtr,
             dsId, p.txg + u64(1), &k, fmt.encodeInode(&rootIno), true
         )
     }
@@ -943,6 +957,7 @@ pub fn (p: mut &LexFsPool) createDataset(
     append(mut &p.datasets, ds)
     append(mut &p.dsCryptos, cctx)
     append(mut &p.dsZils, zil)
+    append(mut &p.dsBtreeCaches, btCache)
     return Ok(len(p.datasets) - 1)
 }
 
@@ -974,7 +989,7 @@ pub fn (p: mut &LexFsPool) snapshotOrClone(
     let srcMode = p.datasets[srcIdx].mode
     let srcNextObjId = p.datasets[srcIdx].nextObjId
 
-    let srcItems = try btree.treeScanAll(mut &p.devs, &p.zt, &p.dsCryptos[srcIdx], &srcRoot)
+    let srcItems = try btree.treeScanAll(mut &p.devs, &p.zt, mut &p.dsCryptos[srcIdx], mut &p.dsBtreeCaches[srcIdx], &srcRoot)
     let dstOrg = if writableClone { newOrgId } else { srcOrgId }
     let dstMode = if writableClone { fmt.MODE_RW } else { srcMode }
     let dstIdx = try p.createDataset(
@@ -994,7 +1009,7 @@ pub fn (p: mut &LexFsPool) snapshotOrClone(
         if it.key.keyType == fmt.KEY_EXTENT {
             let ev = try fmt.decodeExtentVal(&it.val)
             if !ev.ptr.isNull() {
-                let plain = try btree.readDecryptBlock(mut &p.devs, &p.zt, &p.dsCryptos[srcIdx], byte(0), &ev.ptr)
+                let plain = try btree.readDecryptBlock(mut &p.devs, &p.zt, mut &p.dsCryptos[srcIdx], byte(0), &ev.ptr)
                 let newBp = try btree.encryptWriteBlock(
                     mut &p.devs, mut &p.zt, mut &p.dsCryptos[dstIdx],
                     p.datasets[dstIdx].datasetId, p.datasets[dstIdx].blockSize, p.datasets[dstIdx].temperature,
@@ -1004,7 +1019,7 @@ pub fn (p: mut &LexFsPool) snapshotOrClone(
                 accountQuotaAdd(mut &p, dstIdx, u64(newBp.physLen))
                 let newEv = fmt.ExtentVal{ ptr: newBp, logicalLen: ev.logicalLen, flags: ev.flags }
                 dstRoot = try btree.treeUpsert(
-                    mut &p.devs, mut &p.zt, mut &p.dsCryptos[dstIdx], &dstRoot,
+                    mut &p.devs, mut &p.zt, mut &p.dsCryptos[dstIdx], mut &p.dsBtreeCaches[dstIdx], &dstRoot,
                     p.datasets[dstIdx].datasetId, nextTxg, &it.key, fmt.encodeExtentVal(&newEv), true
                 )
                 continue
@@ -1013,7 +1028,7 @@ pub fn (p: mut &LexFsPool) snapshotOrClone(
         var vc = array(len(it.val), byte(0))
         if len(vc) > 0 { fmt.copyBytes(mut &vc, 0, &it.val, 0, len(vc)) }
         dstRoot = try btree.treeUpsert(
-            mut &p.devs, mut &p.zt, mut &p.dsCryptos[dstIdx], &dstRoot,
+            mut &p.devs, mut &p.zt, mut &p.dsCryptos[dstIdx], mut &p.dsBtreeCaches[dstIdx], &dstRoot,
             p.datasets[dstIdx].datasetId, nextTxg, &it.key, vc, true
         )
     }
@@ -1046,6 +1061,7 @@ pub fn (p: mut &LexFsPool) destroyDataset(name: &str): Result[Unit, fmt.LexFsErr
     var nextDatasets: []fmt.DatasetMeta = []
     var nextCryptos: []lcrypto.CryptoCtx = []
     var nextZils: []lzil.DatasetZil = []
+    var nextCaches: []btree.BTreeCache = []
     for i in 0..len(p.datasets) {
         if i == idx { continue }
         let ds = replace(mut &p.datasets[i], fmt.DatasetMeta{
@@ -1067,14 +1083,17 @@ pub fn (p: mut &LexFsPool) destroyDataset(name: &str): Result[Unit, fmt.LexFsErr
         append(mut &nextCryptos, cc)
         let zl = replace(mut &p.dsZils[i], lzil.DatasetZil{
             datasetId: u32(0), headZoneId: u32(0), headOffset: u32(0), nextWriteOff: u32(0),
-            hadWrites: false, lastTxg: u64(0), lastSeq: u64(0),
+            hadWrites: false, overflowed: false, pendingBytes: u64(0), lastTxg: u64(0), lastSeq: u64(0),
             prevBlockSha384: [byte(0); 48], pending: [],
         })
         append(mut &nextZils, zl)
+        let bc = replace(mut &p.dsBtreeCaches[i], btree.newBTreeCache())
+        append(mut &nextCaches, bc)
     }
     p.datasets = nextDatasets
     p.dsCryptos = nextCryptos
     p.dsZils = nextZils
+    p.dsBtreeCaches = nextCaches
     let _c = try p.commitTxg()
     return Ok(Unit{})
 }
@@ -1083,7 +1102,7 @@ pub fn (p: mut &LexFsPool) destroyDataset(name: &str): Result[Unit, fmt.LexFsErr
 
 pub fn (p: mut &LexFsPool) getInode(dsIdx: int, objId: u64): Result[fmt.InodeVal, fmt.LexFsError] {
     let k = fmt.BTreeKey{ objId: objId, keyType: fmt.KEY_INODE, offset: u64(0) }
-    match try btree.treeGet(mut &p.devs, &p.zt, &p.dsCryptos[dsIdx], &p.datasets[dsIdx].rootBtreePtr, &k) {
+    match try btree.treeGet(mut &p.devs, &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr, &k) {
         Some(v) { return fmt.decodeInode(&v) }
         None { return Err(fmt.LexFsError.NotFound) }
     }
@@ -1092,7 +1111,7 @@ pub fn (p: mut &LexFsPool) getInode(dsIdx: int, objId: u64): Result[fmt.InodeVal
 fn putInode(p: mut &LexFsPool, dsIdx: int, ino: &fmt.InodeVal, allowSlack: bool): Result[Unit, fmt.LexFsError] {
     let k = fmt.BTreeKey{ objId: ino.objId, keyType: fmt.KEY_INODE, offset: u64(0) }
     let nextRoot = try btree.treeUpsert(
-        mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx], &p.datasets[dsIdx].rootBtreePtr,
+        mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr,
         p.datasets[dsIdx].datasetId, p.txg + u64(1), &k, fmt.encodeInode(ino), allowSlack
     )
     p.datasets[dsIdx].rootBtreePtr = nextRoot
@@ -1112,7 +1131,7 @@ fn dirBucketKey(dirObjId: u64, name: &str): fmt.BTreeKey {
 
 pub fn (p: mut &LexFsPool) lookupChild(dsIdx: int, dirObjId: u64, name: &str): Result[Option[fmt.DirEntry], fmt.LexFsError] {
     let k = dirBucketKey(dirObjId, name)
-    match try btree.treeGet(mut &p.devs, &p.zt, &p.dsCryptos[dsIdx], &p.datasets[dsIdx].rootBtreePtr, &k) {
+    match try btree.treeGet(mut &p.devs, &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr, &k) {
         Some(v) {
             let ents = try fmt.decodeDirEntries(&v)
             for e in ents {
@@ -1127,7 +1146,7 @@ pub fn (p: mut &LexFsPool) lookupChild(dsIdx: int, dirObjId: u64, name: &str): R
 fn addDirEntry(p: mut &LexFsPool, dsIdx: int, dirObjId: u64, ent: fmt.DirEntry, allowSlack: bool): Result[Unit, fmt.LexFsError] {
     let k = dirBucketKey(dirObjId, &ent.name)
     var ents: []fmt.DirEntry = []
-    match try btree.treeGet(mut &p.devs, &p.zt, &p.dsCryptos[dsIdx], &p.datasets[dsIdx].rootBtreePtr, &k) {
+    match try btree.treeGet(mut &p.devs, &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr, &k) {
         Some(v) {
             let existing = try fmt.decodeDirEntries(&v)
             for e in existing {
@@ -1139,7 +1158,7 @@ fn addDirEntry(p: mut &LexFsPool, dsIdx: int, dirObjId: u64, ent: fmt.DirEntry, 
     }
     append(mut &ents, ent)
     let nextRoot = try btree.treeUpsert(
-        mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx], &p.datasets[dsIdx].rootBtreePtr,
+        mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr,
         p.datasets[dsIdx].datasetId, p.txg + u64(1), &k, fmt.encodeDirEntries(&ents), allowSlack
     )
     p.datasets[dsIdx].rootBtreePtr = nextRoot
@@ -1148,7 +1167,7 @@ fn addDirEntry(p: mut &LexFsPool, dsIdx: int, dirObjId: u64, ent: fmt.DirEntry, 
 
 fn removeDirEntry(p: mut &LexFsPool, dsIdx: int, dirObjId: u64, name: &str): Result[fmt.DirEntry, fmt.LexFsError] {
     let k = dirBucketKey(dirObjId, name)
-    let raw = match try btree.treeGet(mut &p.devs, &p.zt, &p.dsCryptos[dsIdx], &p.datasets[dsIdx].rootBtreePtr, &k) {
+    let raw = match try btree.treeGet(mut &p.devs, &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr, &k) {
         Some(v) { v }
         None { return Err(fmt.LexFsError.NotFound) }
     }
@@ -1168,13 +1187,13 @@ fn removeDirEntry(p: mut &LexFsPool, dsIdx: int, dirObjId: u64, name: &str): Res
     }
     if len(kept) == 0 {
         let nextRoot = try btree.treeDelete(
-            mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx], &p.datasets[dsIdx].rootBtreePtr,
+            mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr,
             p.datasets[dsIdx].datasetId, p.txg + u64(1), &k, true
         )
         p.datasets[dsIdx].rootBtreePtr = nextRoot
     } else {
         let nextRoot = try btree.treeUpsert(
-            mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx], &p.datasets[dsIdx].rootBtreePtr,
+            mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr,
             p.datasets[dsIdx].datasetId, p.txg + u64(1), &k, fmt.encodeDirEntries(&kept), true
         )
         p.datasets[dsIdx].rootBtreePtr = nextRoot
@@ -1185,7 +1204,7 @@ fn removeDirEntry(p: mut &LexFsPool, dsIdx: int, dirObjId: u64, name: &str): Res
 pub fn (p: mut &LexFsPool) readdir(dsIdx: int, dirObjId: u64): Result[[]fmt.DirEntry, fmt.LexFsError] {
     let ino = try p.getInode(dsIdx, dirObjId)
     if (ino.mode & fmt.S_IFMT) != fmt.S_IFDIR { return Err(fmt.LexFsError.NotDir) }
-    let items = try btree.treeScanPrefix(mut &p.devs, &p.zt, &p.dsCryptos[dsIdx], &p.datasets[dsIdx].rootBtreePtr, dirObjId, fmt.KEY_DIR_ENTRY)
+    let items = try btree.treeScanPrefix(mut &p.devs, &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr, dirObjId, fmt.KEY_DIR_ENTRY)
     var out: []fmt.DirEntry = []
     for it in &items {
         let ents = try fmt.decodeDirEntries(&it.val)
@@ -1383,11 +1402,11 @@ pub fn (p: mut &LexFsPool) linkInDir(dsIdx: int, targetObjId: u64, dstDirId: u64
 }
 
 fn freeAllExtents(p: mut &LexFsPool, dsIdx: int, objId: u64): Result[Unit, fmt.LexFsError] {
-    let exts = try btree.treeScanPrefix(mut &p.devs, &p.zt, &p.dsCryptos[dsIdx], &p.datasets[dsIdx].rootBtreePtr, objId, fmt.KEY_EXTENT)
+    let exts = try btree.treeScanPrefix(mut &p.devs, &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr, objId, fmt.KEY_EXTENT)
     for ex in &exts {
         let ev = try fmt.decodeExtentVal(&ex.val)
         let nextRoot = try btree.treeDelete(
-            mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx], &p.datasets[dsIdx].rootBtreePtr,
+            mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr,
             p.datasets[dsIdx].datasetId, p.txg + u64(1), &ex.key, true
         )
         p.datasets[dsIdx].rootBtreePtr = nextRoot
@@ -1406,10 +1425,10 @@ fn freeAllExtents(p: mut &LexFsPool, dsIdx: int, objId: u64): Result[Unit, fmt.L
 pub fn (p: mut &LexFsPool) destroyInodeNow(dsIdx: int, objId: u64): Result[Unit, fmt.LexFsError] {
     try freeAllExtents(mut &p, dsIdx, objId)
     // Delete xattrs
-    let xas = try btree.treeScanPrefix(mut &p.devs, &p.zt, &p.dsCryptos[dsIdx], &p.datasets[dsIdx].rootBtreePtr, objId, fmt.KEY_XATTR)
+    let xas = try btree.treeScanPrefix(mut &p.devs, &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr, objId, fmt.KEY_XATTR)
     for x in &xas {
         let nextRoot = try btree.treeDelete(
-            mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx], &p.datasets[dsIdx].rootBtreePtr,
+            mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr,
             p.datasets[dsIdx].datasetId, p.txg + u64(1), &x.key, true
         )
         p.datasets[dsIdx].rootBtreePtr = nextRoot
@@ -1417,14 +1436,14 @@ pub fn (p: mut &LexFsPool) destroyInodeNow(dsIdx: int, objId: u64): Result[Unit,
     // Delete orphan marker if present
     let ok = fmt.BTreeKey{ objId: objId, keyType: fmt.KEY_ORPHAN, offset: objId }
     let r1 = try btree.treeDelete(
-        mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx], &p.datasets[dsIdx].rootBtreePtr,
+        mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr,
         p.datasets[dsIdx].datasetId, p.txg + u64(1), &ok, true
     )
     p.datasets[dsIdx].rootBtreePtr = r1
     // Delete inode
     let ik = fmt.BTreeKey{ objId: objId, keyType: fmt.KEY_INODE, offset: u64(0) }
     let r2 = try btree.treeDelete(
-        mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx], &p.datasets[dsIdx].rootBtreePtr,
+        mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr,
         p.datasets[dsIdx].datasetId, p.txg + u64(1), &ik, true
     )
     p.datasets[dsIdx].rootBtreePtr = r2
@@ -1434,7 +1453,7 @@ pub fn (p: mut &LexFsPool) destroyInodeNow(dsIdx: int, objId: u64): Result[Unit,
 pub fn (p: mut &LexFsPool) markOrphan(dsIdx: int, objId: u64): Result[Unit, fmt.LexFsError] {
     let ok = fmt.BTreeKey{ objId: objId, keyType: fmt.KEY_ORPHAN, offset: objId }
     let nextRoot = try btree.treeUpsert(
-        mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx], &p.datasets[dsIdx].rootBtreePtr,
+        mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr,
         p.datasets[dsIdx].datasetId, p.txg + u64(1), &ok, [byte(1)], true
     )
     p.datasets[dsIdx].rootBtreePtr = nextRoot
@@ -1442,7 +1461,7 @@ pub fn (p: mut &LexFsPool) markOrphan(dsIdx: int, objId: u64): Result[Unit, fmt.
 }
 
 pub fn (p: mut &LexFsPool) purgeOrphans(dsIdx: int): Result[int, fmt.LexFsError] {
-    let all = try btree.treeScanAll(mut &p.devs, &p.zt, &p.dsCryptos[dsIdx], &p.datasets[dsIdx].rootBtreePtr)
+    let all = try btree.treeScanAll(mut &p.devs, &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr)
     var orphanIds: []u64 = []
     for it in &all {
         if it.key.keyType == fmt.KEY_ORPHAN {
@@ -1735,7 +1754,7 @@ pub fn (p: &LexFsPool) statfsInfo(): StatfsInfo {
 fn casLookup(p: mut &LexFsPool, dsIdx: int, contentSha: &[byte]): Result[Option[fmt.BlockPtr], fmt.LexFsError] {
     let bucket = fmt.getU64LE(contentSha, 0)
     let k = fmt.BTreeKey{ objId: u64(0), keyType: fmt.KEY_CAS_INDEX, offset: bucket }
-    match try btree.treeGet(mut &p.devs, &p.zt, &p.dsCryptos[dsIdx], &p.datasets[dsIdx].rootBtreePtr, &k) {
+    match try btree.treeGet(mut &p.devs, &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr, &k) {
         Some(v) {
             let ents = try fmt.decodeCasEntries(&v)
             for e in ents {
@@ -1753,7 +1772,7 @@ fn casInsert(p: mut &LexFsPool, dsIdx: int, contentSha: &[byte], bp: &fmt.BlockP
     let bucket = fmt.getU64LE(contentSha, 0)
     let k = fmt.BTreeKey{ objId: u64(0), keyType: fmt.KEY_CAS_INDEX, offset: bucket }
     var ents: []fmt.CasIndexEntry = []
-    match try btree.treeGet(mut &p.devs, &p.zt, &p.dsCryptos[dsIdx], &p.datasets[dsIdx].rootBtreePtr, &k) {
+    match try btree.treeGet(mut &p.devs, &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr, &k) {
         Some(v) { ents = try fmt.decodeCasEntries(&v) }
         None {}
     }
@@ -1779,7 +1798,7 @@ fn casInsert(p: mut &LexFsPool, dsIdx: int, contentSha: &[byte], bp: &fmt.BlockP
         })
     }
     let nextRoot = try btree.treeUpsert(
-        mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx], &p.datasets[dsIdx].rootBtreePtr,
+        mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr,
         p.datasets[dsIdx].datasetId, p.txg + u64(1), &k, fmt.encodeCasEntries(&ents), false
     )
     p.datasets[dsIdx].rootBtreePtr = nextRoot
@@ -1788,7 +1807,7 @@ fn casInsert(p: mut &LexFsPool, dsIdx: int, contentSha: &[byte], bp: &fmt.BlockP
 
 /// Decrements CAS dedup refcount for `bp`, reclaiming the block & quota when refcount reaches 0 (M1).
 fn casDecRef(p: mut &LexFsPool, dsIdx: int, bp: &fmt.BlockPtr): Result[Unit, fmt.LexFsError] {
-    let allCas = try btree.treeScanPrefix(mut &p.devs, &p.zt, &p.dsCryptos[dsIdx], &p.datasets[dsIdx].rootBtreePtr, u64(0), fmt.KEY_CAS_INDEX)
+    let allCas = try btree.treeScanPrefix(mut &p.devs, &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr, u64(0), fmt.KEY_CAS_INDEX)
     for item in &allCas {
         var ents = try fmt.decodeCasEntries(&item.val)
         var changed = false
@@ -1812,13 +1831,13 @@ fn casDecRef(p: mut &LexFsPool, dsIdx: int, bp: &fmt.BlockPtr): Result[Unit, fmt
         if changed {
             if len(kept) == 0 {
                 let nr = try btree.treeDelete(
-                    mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx], &p.datasets[dsIdx].rootBtreePtr,
+                    mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr,
                     p.datasets[dsIdx].datasetId, p.txg + u64(1), &item.key, true
                 )
                 p.datasets[dsIdx].rootBtreePtr = nr
             } else {
                 let nr = try btree.treeUpsert(
-                    mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx], &p.datasets[dsIdx].rootBtreePtr,
+                    mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr,
                     p.datasets[dsIdx].datasetId, p.txg + u64(1), &item.key, fmt.encodeCasEntries(&kept), true
                 )
                 p.datasets[dsIdx].rootBtreePtr = nr
@@ -1846,52 +1865,67 @@ pub fn (p: mut &LexFsPool) readInode(dsIdx: int, objId: u64, off: u64, length: i
     }
 
     let bs = u64(p.datasets[dsIdx].blockSize)
-    var curOff = off
-    var dstPos = 0
-    while dstPos < toRead {
-        let blkStart = (curOff / bs) * bs
-        let inBlkOff = int(curOff - blkStart)
-        let chunkMax = int(bs) - inBlkOff
-        let need = if toRead - dstPos < chunkMax { toRead - dstPos } else { chunkMax }
-        let ek = fmt.BTreeKey{ objId: objId, keyType: fmt.KEY_EXTENT, offset: blkStart }
-        match try btree.treeGet(mut &p.devs, &p.zt, &p.dsCryptos[dsIdx], &p.datasets[dsIdx].rootBtreePtr, &ek) {
+    let firstBlk = (off / bs) * bs
+    let lastBlk = ((off + u64(toRead - 1)) / bs) * bs
+    if firstBlk == lastBlk {
+        let inBlkOff = int(off - firstBlk)
+        let ek = fmt.BTreeKey{ objId: objId, keyType: fmt.KEY_EXTENT, offset: firstBlk }
+        match try btree.treeGet(mut &p.devs, &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr, &ek) {
             Some(v) {
                 let ev = try fmt.decodeExtentVal(&v)
                 if !ev.ptr.isNull() {
-                    let plain = try btree.readDecryptBlock(mut &p.devs, &p.zt, &p.dsCryptos[dsIdx], byte(0), &ev.ptr)
+                    let plain = try btree.readDecryptBlock(mut &p.devs, &p.zt, mut &p.dsCryptos[dsIdx], byte(0), &ev.ptr)
                     if inBlkOff < len(plain) {
                         let availBlk = len(plain) - inBlkOff
-                        let cp = if need < availBlk { need } else { availBlk }
-                        fmt.copyBytes(mut &out, dstPos, &plain, inBlkOff, cp)
+                        let cp = if toRead < availBlk { toRead } else { availBlk }
+                        fmt.copyBytes(mut &out, 0, &plain, inBlkOff, cp)
                     }
                 }
             }
-            None {} // Sparse hole -> stays zero
+            None {}
         }
-        curOff = curOff + u64(need)
-        dstPos += need
+        return Ok(out)
+    }
+    let minK = fmt.BTreeKey{ objId: objId, keyType: fmt.KEY_EXTENT, offset: firstBlk }
+    let maxK = fmt.BTreeKey{ objId: objId, keyType: fmt.KEY_EXTENT, offset: lastBlk }
+    let exts = try btree.treeScanRange(mut &p.devs, &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr, &minK, &maxK)
+    for ex in &exts {
+        let blkStart = ex.key.offset
+        let ev = try fmt.decodeExtentVal(&ex.val)
+        if ev.ptr.isNull() { continue }
+        let plain = try btree.readDecryptBlock(mut &p.devs, &p.zt, mut &p.dsCryptos[dsIdx], byte(0), &ev.ptr)
+        let blkEnd = blkStart + u64(len(plain))
+        let rdEnd = off + u64(toRead)
+        let cpStart = if blkStart > off { blkStart } else { off }
+        let cpEnd = if blkEnd < rdEnd { blkEnd } else { rdEnd }
+        if cpEnd > cpStart {
+            fmt.copyBytes(mut &out, int(cpStart - off), &plain, int(cpStart - blkStart), int(cpEnd - cpStart))
+        }
     }
     return Ok(out)
 }
 
-fn writeBlockExtent(
+fn writeBlockExtentOpt(
     p: mut &LexFsPool,
     dsIdx: int,
     objId: u64,
     blkStart: u64,
     blkData: &[byte],
     tryCompress: bool,
-    allowDeleteSlack: bool
+    allowDeleteSlack: bool,
+    skipOldLookup: bool
 ): Result[Unit, fmt.LexFsError] {
     let ek = fmt.BTreeKey{ objId: objId, keyType: fmt.KEY_EXTENT, offset: blkStart }
     // Snapshot old extent (C6: NEVER mark old live extent dead until replacement succeeds!)
     var oldPtr = fmt.emptyBlockPtr()
-    match try btree.treeGet(mut &p.devs, &p.zt, &p.dsCryptos[dsIdx], &p.datasets[dsIdx].rootBtreePtr, &ek) {
-        Some(oldV) {
-            let oldEv = try fmt.decodeExtentVal(&oldV)
-            oldPtr = oldEv.ptr
+    if !skipOldLookup {
+        match try btree.treeGet(mut &p.devs, &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr, &ek) {
+            Some(oldV) {
+                let oldEv = try fmt.decodeExtentVal(&oldV)
+                oldPtr = oldEv.ptr
+            }
+            None {}
         }
-        None {}
     }
 
     let isCas = p.datasets[dsIdx].mode == fmt.MODE_CAS
@@ -1902,7 +1936,7 @@ fn writeBlockExtent(
                 try casInsert(mut &p, dsIdx, &contentSha, &existingBp) // M1: increment CAS refcount!
                 let ev = fmt.ExtentVal{ ptr: existingBp, logicalLen: u32(len(blkData)), flags: u32(0) }
                 let nextRoot = try btree.treeUpsert(
-                    mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx], &p.datasets[dsIdx].rootBtreePtr,
+                    mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr,
                     p.datasets[dsIdx].datasetId, p.txg + u64(1), &ek, fmt.encodeExtentVal(&ev), false
                 )
                 p.datasets[dsIdx].rootBtreePtr = nextRoot
@@ -1929,7 +1963,7 @@ fn writeBlockExtent(
         try casInsert(mut &p, dsIdx, &contentSha, &bp)
         let ev = fmt.ExtentVal{ ptr: bp, logicalLen: u32(len(blkData)), flags: u32(0) }
         let nextRoot = try btree.treeUpsert(
-            mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx], &p.datasets[dsIdx].rootBtreePtr,
+            mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr,
             p.datasets[dsIdx].datasetId, p.txg + u64(1), &ek, fmt.encodeExtentVal(&ev), false
         )
         p.datasets[dsIdx].rootBtreePtr = nextRoot
@@ -1972,7 +2006,7 @@ fn writeBlockExtent(
     let ev = fmt.ExtentVal{ ptr: bp, logicalLen: u32(len(blkData)), flags: u32(0) }
     var nextRoot = fmt.emptyBlockPtr()
     match btree.treeUpsert(
-        mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx], &p.datasets[dsIdx].rootBtreePtr,
+        mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr,
         p.datasets[dsIdx].datasetId, p.txg + u64(1), &ek, fmt.encodeExtentVal(&ev), allowDeleteSlack
     ) {
         Ok(r) { nextRoot = r }
@@ -1995,10 +2029,29 @@ fn writeBlockExtent(
     return Ok(Unit{})
 }
 
+fn writeBlockExtent(
+    p: mut &LexFsPool,
+    dsIdx: int,
+    objId: u64,
+    blkStart: u64,
+    blkData: &[byte],
+    tryCompress: bool,
+    allowDeleteSlack: bool
+): Result[Unit, fmt.LexFsError] {
+    return writeBlockExtentOpt(mut &p, dsIdx, objId, blkStart, blkData, tryCompress, allowDeleteSlack, false)
+}
+
 fn queueWriteZilChunks(p: mut &LexFsPool, dsIdx: int, objId: u64, off: u64, data: &[byte]) {
-    if len(data) == 0 { return }
+    if len(data) == 0 || p.dsZils[dsIdx].overflowed { return }
+    if u64(len(data)) > u64(262144) {
+        p.dsZils[dsIdx].overflowed = true
+        p.dsZils[dsIdx].pendingBytes = u64(0)
+        p.dsZils[dsIdx].pending = []
+        return
+    }
     var pos = 0
     while pos < len(data) {
+        if p.dsZils[dsIdx].overflowed { return }
         let take = if len(data) - pos > 32768 { 32768 } else { len(data) - pos }
         var chunk = array(take, byte(0))
         fmt.copyBytes(mut &chunk, 0, data, pos, take)
@@ -2025,11 +2078,12 @@ pub fn (p: mut &LexFsPool) writeInode(
 ): Result[Unit, fmt.LexFsError] {
     if !p.writable || p.datasets[dsIdx].readOnly { return Err(fmt.LexFsError.ReadOnly) }
     var ino = try p.getInode(dsIdx, objId)
+    let origSize = ino.size
     let endOff = off + u64(len(data))
-    let newSize = if endOff > ino.size { endOff } else { ino.size }
+    let newSize = if endOff > origSize { endOff } else { origSize }
 
     // Inline leaf fast path: files <= 2 KiB live inside B+tree leaf (0 data extents!)
-    if p.datasets[dsIdx].mode != fmt.MODE_CAS && newSize <= u64(fmt.MAX_INLINE_DATA_LEN) && (ino.size == u64(0) || len(ino.inlineData) > 0) {
+    if p.datasets[dsIdx].mode != fmt.MODE_CAS && newSize <= u64(fmt.MAX_INLINE_DATA_LEN) && (origSize == u64(0) || len(ino.inlineData) > 0) {
         var buf = array(int(newSize), byte(0))
         if len(ino.inlineData) > 0 {
             let n = if len(ino.inlineData) < len(buf) { len(ino.inlineData) } else { len(buf) }
@@ -2047,46 +2101,171 @@ pub fn (p: mut &LexFsPool) writeInode(
         return Ok(Unit{})
     }
 
-    // Snapshot root & quota so mid-write failure rolls back atomically (C6)
+    // Snapshot root, deadlist, dirty protection & quota so mid-write failure rolls back atomically (C6)
     let savedRoot = p.datasets[dsIdx].rootBtreePtr
     let savedUsed = p.datasets[dsIdx].usedExclusiveBytes
+    let savedDead = p.dsBtreeCaches[dsIdx].deadSnapshot()
+    let savedProt = p.dsBtreeCaches[dsIdx].protectDirty()
 
     // Promote inline data to block extent if transitioning > 2 KiB
     if len(ino.inlineData) > 0 {
         let oldInline = replace(mut &ino.inlineData, [])
-        match writeBlockExtent(mut &p, dsIdx, objId, u64(0), &oldInline, tryCompress, false) {
+        match writeBlockExtentOpt(mut &p, dsIdx, objId, u64(0), &oldInline, tryCompress, false, true) {
             Ok(_) {}
             Err(e) {
                 p.datasets[dsIdx].rootBtreePtr = savedRoot
                 p.datasets[dsIdx].usedExclusiveBytes = savedUsed
+                p.dsBtreeCaches[dsIdx].rollbackDeadTo(savedDead)
+                p.dsBtreeCaches[dsIdx].restoreProtectedDirty(savedProt)
                 return Err(e)
             }
         }
     }
 
     let bs = u64(p.datasets[dsIdx].blockSize)
+    let bsInt = int(bs)
+    let isCas = p.datasets[dsIdx].mode == fmt.MODE_CAS
     var curOff = off
     var srcPos = 0
     while srcPos < len(data) {
         let blkStart = (curOff / bs) * bs
         let inBlkOff = int(curOff - blkStart)
-        let chunkMax = int(bs) - inBlkOff
+        let chunkMax = bsInt - inBlkOff
         let take = if len(data) - srcPos < chunkMax { len(data) - srcPos } else { chunkMax }
 
-        var blkBuf: []byte = []
-        if inBlkOff == 0 && (take == int(bs) || curOff + u64(take) >= newSize) {
-            blkBuf = array(take, byte(0))
-            fmt.copyBytes(mut &blkBuf, 0, data, srcPos, take)
+        // Batch fast path: >= 3 contiguous aligned full incompressible blocks -> 8-way AVX-512 SHA-384 + 0 copy!
+        if !isCas && inBlkOff == 0 && take == bsInt && (len(data) - srcPos) >= bsInt * 3 {
+            var batchCnt = (len(data) - srcPos) / bsInt
+            if batchCnt > 16 { batchCnt = 16 }
+            var allIncomp = true
+            if tryCompress {
+                for bi in 0..batchCnt {
+                    let s = srcPos + bi * bsInt
+                    if btree.checkLikelyCompressible(&data[s..s + bsInt]) {
+                        allIncomp = false
+                        break
+                    }
+                }
+            }
+            if allIncomp {
+                // Pre-check quota cleanly across the batch (accounting for any overwritten extents)
+                var oldPtrs: []fmt.BlockPtr = withCapacity(batchCnt)
+                var estNetAdd = u64(0)
+                let estPerBlk = u64(bsInt + fmt.GCM_TAG_SIZE)
+                for bi in 0..batchCnt {
+                    let bStart = blkStart + u64(bi) * bs
+                    var op = fmt.emptyBlockPtr()
+                    if bStart < origSize {
+                        let ek = fmt.BTreeKey{ objId: objId, keyType: fmt.KEY_EXTENT, offset: bStart }
+                        match btree.treeGet(mut &p.devs, &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr, &ek) {
+                            Ok(optV) {
+                                match optV {
+                                    Some(ov) {
+                                        let oev = try fmt.decodeExtentVal(&ov)
+                                        op = oev.ptr
+                                    }
+                                    None {}
+                                }
+                            }
+                            Err(e) {
+                                p.datasets[dsIdx].rootBtreePtr = savedRoot
+                                p.datasets[dsIdx].usedExclusiveBytes = savedUsed
+                                p.dsBtreeCaches[dsIdx].rollbackDeadTo(savedDead)
+                                p.dsBtreeCaches[dsIdx].restoreProtectedDirty(savedProt)
+                                return Err(e)
+                            }
+                        }
+                    }
+                    let oldCred = if !op.isNull() && (op.flags & fmt.BP_FLAG_CAS_BLOCK) == u16(0) { u64(op.physLen) } else { u64(0) }
+                    if estPerBlk > oldCred { estNetAdd = estNetAdd + (estPerBlk - oldCred) }
+                    append(mut &oldPtrs, op)
+                }
+                match checkDatasetQuota(&p.datasets[dsIdx], estNetAdd) {
+                    Ok(_) {}
+                    Err(e) {
+                        p.datasets[dsIdx].rootBtreePtr = savedRoot
+                        p.datasets[dsIdx].usedExclusiveBytes = savedUsed
+                        p.dsBtreeCaches[dsIdx].rollbackDeadTo(savedDead)
+                        p.dsBtreeCaches[dsIdx].restoreProtectedDirty(savedProt)
+                        return Err(e)
+                    }
+                }
+                var newPtrs: []fmt.BlockPtr = []
+                match btree.encryptWriteBlocksBatch(
+                    mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx],
+                    p.datasets[dsIdx].datasetId, p.datasets[dsIdx].blockSize, p.datasets[dsIdx].temperature,
+                    fmt.ZONE_FLAG_DATA, byte(0), fmt.STREAM_DATA, p.txg + u64(1),
+                    u16(0), false, objId, blkStart, data, srcPos, bsInt, batchCnt
+                ) {
+                    Ok(bps) { newPtrs = bps }
+                    Err(e) {
+                        p.datasets[dsIdx].rootBtreePtr = savedRoot
+                        p.datasets[dsIdx].usedExclusiveBytes = savedUsed
+                        p.dsBtreeCaches[dsIdx].rollbackDeadTo(savedDead)
+                        p.dsBtreeCaches[dsIdx].restoreProtectedDirty(savedProt)
+                        return Err(e)
+                    }
+                }
+                for bi in 0..batchCnt {
+                    let bStart = blkStart + u64(bi) * bs
+                    let ek = fmt.BTreeKey{ objId: objId, keyType: fmt.KEY_EXTENT, offset: bStart }
+                    let ev = fmt.ExtentVal{ ptr: newPtrs[bi], logicalLen: u32(bsInt), flags: u32(0) }
+                    match btree.treeUpsert(
+                        mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr,
+                        p.datasets[dsIdx].datasetId, p.txg + u64(1), &ek, fmt.encodeExtentVal(&ev), false
+                    ) {
+                        Ok(nr) { p.datasets[dsIdx].rootBtreePtr = nr }
+                        Err(e) {
+                            for remI in bi..batchCnt { p.zt.markExtentDead(&newPtrs[remI]) }
+                            p.datasets[dsIdx].rootBtreePtr = savedRoot
+                            p.datasets[dsIdx].usedExclusiveBytes = savedUsed
+                            p.dsBtreeCaches[dsIdx].rollbackDeadTo(savedDead)
+                            p.dsBtreeCaches[dsIdx].restoreProtectedDirty(savedProt)
+                            return Err(e)
+                        }
+                    }
+                    accountQuotaAdd(mut &p, dsIdx, u64(newPtrs[bi].physLen))
+                    if !oldPtrs[bi].isNull() {
+                        if (oldPtrs[bi].flags & fmt.BP_FLAG_CAS_BLOCK) != u16(0) {
+                            let _cd = try casDecRef(mut &p, dsIdx, &oldPtrs[bi])
+                        } else {
+                            p.zt.markExtentDead(&oldPtrs[bi])
+                            accountQuotaSub(mut &p, dsIdx, u64(oldPtrs[bi].physLen))
+                        }
+                    }
+                }
+                let advance = batchCnt * bsInt
+                curOff = curOff + u64(advance)
+                srcPos += advance
+                continue
+            }
+        }
+
+        if inBlkOff == 0 && (take == bsInt || curOff + u64(take) >= newSize) {
+            // Zero-copy slice pass directly into writeBlockExtentOpt (no blkBuf alloc/copy!)
+            let isPureAppend = blkStart >= origSize
+            match writeBlockExtentOpt(mut &p, dsIdx, objId, blkStart, &data[srcPos..srcPos + take], tryCompress, false, isPureAppend) {
+                Ok(_) {}
+                Err(e) {
+                    p.datasets[dsIdx].rootBtreePtr = savedRoot
+                    p.datasets[dsIdx].usedExclusiveBytes = savedUsed
+                    p.dsBtreeCaches[dsIdx].rollbackDeadTo(savedDead)
+                    p.dsBtreeCaches[dsIdx].restoreProtectedDirty(savedProt)
+                    return Err(e)
+                }
+            }
         } else {
             let ek = fmt.BTreeKey{ objId: objId, keyType: fmt.KEY_EXTENT, offset: blkStart }
             var existLen = inBlkOff + take
             var existingPlain: []byte = []
             var gotOpt: Option[[]byte] = None
-            match btree.treeGet(mut &p.devs, &p.zt, &p.dsCryptos[dsIdx], &p.datasets[dsIdx].rootBtreePtr, &ek) {
+            match btree.treeGet(mut &p.devs, &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr, &ek) {
                 Ok(g) { gotOpt = g }
                 Err(e) {
                     p.datasets[dsIdx].rootBtreePtr = savedRoot
                     p.datasets[dsIdx].usedExclusiveBytes = savedUsed
+                    p.dsBtreeCaches[dsIdx].rollbackDeadTo(savedDead)
+                    p.dsBtreeCaches[dsIdx].restoreProtectedDirty(savedProt)
                     return Err(e)
                 }
             }
@@ -2094,24 +2273,26 @@ pub fn (p: mut &LexFsPool) writeInode(
                 Some(v) {
                     let ev = try fmt.decodeExtentVal(&v)
                     if !ev.ptr.isNull() {
-                        existingPlain = try btree.readDecryptBlock(mut &p.devs, &p.zt, &p.dsCryptos[dsIdx], byte(0), &ev.ptr)
+                        existingPlain = try btree.readDecryptBlock(mut &p.devs, &p.zt, mut &p.dsCryptos[dsIdx], byte(0), &ev.ptr)
                         if len(existingPlain) > existLen { existLen = len(existingPlain) }
                     }
                 }
                 None {}
             }
-            blkBuf = array(existLen, byte(0))
+            var blkBuf = array(existLen, byte(0))
             if len(existingPlain) > 0 {
                 fmt.copyBytes(mut &blkBuf, 0, &existingPlain, 0, len(existingPlain))
             }
             fmt.copyBytes(mut &blkBuf, inBlkOff, data, srcPos, take)
-        }
-        match writeBlockExtent(mut &p, dsIdx, objId, blkStart, &blkBuf, tryCompress, false) {
-            Ok(_) {}
-            Err(e) {
-                p.datasets[dsIdx].rootBtreePtr = savedRoot
-                p.datasets[dsIdx].usedExclusiveBytes = savedUsed
-                return Err(e)
+            match writeBlockExtentOpt(mut &p, dsIdx, objId, blkStart, &blkBuf, tryCompress, false, false) {
+                Ok(_) {}
+                Err(e) {
+                    p.datasets[dsIdx].rootBtreePtr = savedRoot
+                    p.datasets[dsIdx].usedExclusiveBytes = savedUsed
+                    p.dsBtreeCaches[dsIdx].rollbackDeadTo(savedDead)
+                    p.dsBtreeCaches[dsIdx].restoreProtectedDirty(savedProt)
+                    return Err(e)
+                }
             }
         }
         curOff = curOff + u64(take)
@@ -2126,9 +2307,12 @@ pub fn (p: mut &LexFsPool) writeInode(
         Err(e) {
             p.datasets[dsIdx].rootBtreePtr = savedRoot
             p.datasets[dsIdx].usedExclusiveBytes = savedUsed
+            p.dsBtreeCaches[dsIdx].rollbackDeadTo(savedDead)
+            p.dsBtreeCaches[dsIdx].restoreProtectedDirty(savedProt)
             return Err(e)
         }
     }
+    p.dsBtreeCaches[dsIdx].restoreProtectedDirty(savedProt)
 
     queueWriteZilChunks(mut &p, dsIdx, objId, off, data)
     return Ok(Unit{})
@@ -2159,12 +2343,12 @@ pub fn (p: mut &LexFsPool) truncateInode(dsIdx: int, objId: u64, newSize: u64): 
     if newSize == u64(0) {
         try freeAllExtents(mut &p, dsIdx, objId)
     } else if shrinking {
-        let exts = try btree.treeScanPrefix(mut &p.devs, &p.zt, &p.dsCryptos[dsIdx], &p.datasets[dsIdx].rootBtreePtr, objId, fmt.KEY_EXTENT)
+        let exts = try btree.treeScanPrefix(mut &p.devs, &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr, objId, fmt.KEY_EXTENT)
         for ex in &exts {
             if ex.key.offset >= newSize {
                 let ev = try fmt.decodeExtentVal(&ex.val)
                 let nextRoot = try btree.treeDelete(
-                    mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx], &p.datasets[dsIdx].rootBtreePtr,
+                    mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr,
                     p.datasets[dsIdx].datasetId, p.txg + u64(1), &ex.key, true
                 )
                 p.datasets[dsIdx].rootBtreePtr = nextRoot
@@ -2180,7 +2364,7 @@ pub fn (p: mut &LexFsPool) truncateInode(dsIdx: int, objId: u64, newSize: u64): 
                 let ev = try fmt.decodeExtentVal(&ex.val)
                 let endEx = ex.key.offset + u64(ev.logicalLen)
                 if endEx > newSize && !ev.ptr.isNull() {
-                    let plain = try btree.readDecryptBlock(mut &p.devs, &p.zt, &p.dsCryptos[dsIdx], byte(0), &ev.ptr)
+                    let plain = try btree.readDecryptBlock(mut &p.devs, &p.zt, mut &p.dsCryptos[dsIdx], byte(0), &ev.ptr)
                     let keep = int(newSize - ex.key.offset)
                     var trimmed = array(keep, byte(0))
                     let cp = if keep < len(plain) { keep } else { len(plain) }
@@ -2298,7 +2482,7 @@ pub fn (p: mut &LexFsPool) setXattr(dsIdx: int, objId: u64, name: &str, val: &[b
     let nb = strBytes(name)
     let k = fmt.BTreeKey{ objId: objId, keyType: fmt.KEY_XATTR, offset: fmt.fnv1a64(&nb) }
     var ents: []fmt.XattrEntry = []
-    match try btree.treeGet(mut &p.devs, &p.zt, &p.dsCryptos[dsIdx], &p.datasets[dsIdx].rootBtreePtr, &k) {
+    match try btree.treeGet(mut &p.devs, &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr, &k) {
         Some(v) {
             let old = try fmt.decodeXattrEntries(&v)
             for e in old {
@@ -2311,7 +2495,7 @@ pub fn (p: mut &LexFsPool) setXattr(dsIdx: int, objId: u64, name: &str, val: &[b
     if len(vc) > 0 { fmt.copyBytes(mut &vc, 0, val, 0, len(vc)) }
     append(mut &ents, fmt.XattrEntry{ name: name.clone(), value: vc })
     let nextRoot = try btree.treeUpsert(
-        mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx], &p.datasets[dsIdx].rootBtreePtr,
+        mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr,
         p.datasets[dsIdx].datasetId, p.txg + u64(1), &k, fmt.encodeXattrEntries(&ents), false
     )
     p.datasets[dsIdx].rootBtreePtr = nextRoot
@@ -2327,7 +2511,7 @@ pub fn (p: mut &LexFsPool) setXattr(dsIdx: int, objId: u64, name: &str, val: &[b
 pub fn (p: mut &LexFsPool) getXattr(dsIdx: int, objId: u64, name: &str): Result[[]byte, fmt.LexFsError] {
     let nb = strBytes(name)
     let k = fmt.BTreeKey{ objId: objId, keyType: fmt.KEY_XATTR, offset: fmt.fnv1a64(&nb) }
-    let raw = match try btree.treeGet(mut &p.devs, &p.zt, &p.dsCryptos[dsIdx], &p.datasets[dsIdx].rootBtreePtr, &k) {
+    let raw = match try btree.treeGet(mut &p.devs, &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr, &k) {
         Some(v) { v }
         None { return Err(fmt.LexFsError.NoData) }
     }
@@ -2342,7 +2526,7 @@ pub fn (p: mut &LexFsPool) removeXattr(dsIdx: int, objId: u64, name: &str): Resu
     if !p.writable || p.datasets[dsIdx].readOnly { return Err(fmt.LexFsError.ReadOnly) }
     let nb = strBytes(name)
     let k = fmt.BTreeKey{ objId: objId, keyType: fmt.KEY_XATTR, offset: fmt.fnv1a64(&nb) }
-    let raw = match try btree.treeGet(mut &p.devs, &p.zt, &p.dsCryptos[dsIdx], &p.datasets[dsIdx].rootBtreePtr, &k) {
+    let raw = match try btree.treeGet(mut &p.devs, &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr, &k) {
         Some(v) { v }
         None { return Err(fmt.LexFsError.NoData) }
     }
@@ -2355,13 +2539,13 @@ pub fn (p: mut &LexFsPool) removeXattr(dsIdx: int, objId: u64, name: &str): Resu
     if !found { return Err(fmt.LexFsError.NoData) }
     if len(kept) == 0 {
         let nextRoot = try btree.treeDelete(
-            mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx], &p.datasets[dsIdx].rootBtreePtr,
+            mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr,
             p.datasets[dsIdx].datasetId, p.txg + u64(1), &k, true
         )
         p.datasets[dsIdx].rootBtreePtr = nextRoot
     } else {
         let nextRoot = try btree.treeUpsert(
-            mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx], &p.datasets[dsIdx].rootBtreePtr,
+            mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr,
             p.datasets[dsIdx].datasetId, p.txg + u64(1), &k, fmt.encodeXattrEntries(&kept), true
         )
         p.datasets[dsIdx].rootBtreePtr = nextRoot
@@ -2374,7 +2558,7 @@ pub fn (p: mut &LexFsPool) removeXattr(dsIdx: int, objId: u64, name: &str): Resu
 }
 
 pub fn (p: mut &LexFsPool) listXattr(dsIdx: int, objId: u64): Result[[]str, fmt.LexFsError] {
-    let items = try btree.treeScanPrefix(mut &p.devs, &p.zt, &p.dsCryptos[dsIdx], &p.datasets[dsIdx].rootBtreePtr, objId, fmt.KEY_XATTR)
+    let items = try btree.treeScanPrefix(mut &p.devs, &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr, objId, fmt.KEY_XATTR)
     var out: []str = []
     for it in &items {
         let ents = try fmt.decodeXattrEntries(&it.val)
@@ -2519,7 +2703,7 @@ pub fn (p: mut &LexFsPool) compactUnsharedZones(): Result[int, fmt.LexFsError] {
                 if rm.keyType != fmt.KEY_EXTENT { continue }
                 let ek = fmt.BTreeKey{ objId: rm.objId, keyType: fmt.KEY_EXTENT, offset: rm.keyOffset }
                 var got: Option[[]byte] = None
-                match btree.treeGet(mut &p.devs, &p.zt, &p.dsCryptos[dsIdx], &p.datasets[dsIdx].rootBtreePtr, &ek) {
+                match btree.treeGet(mut &p.devs, &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr, &ek) {
                     Ok(g) { got = g }
                     Err(e) {
                         let zRestore = p.zt.findZoneIdx(zid)
@@ -2532,7 +2716,7 @@ pub fn (p: mut &LexFsPool) compactUnsharedZones(): Result[int, fmt.LexFsError] {
                         let ev = try fmt.decodeExtentVal(&v)
                         if !ev.ptr.isNull() && ev.ptr.zoneId == zid && ev.ptr.offsetInZone == rm.slotOff {
                             var plain: []byte = []
-                            match btree.readDecryptBlock(mut &p.devs, &p.zt, &p.dsCryptos[dsIdx], byte(0), &ev.ptr) {
+                            match btree.readDecryptBlock(mut &p.devs, &p.zt, mut &p.dsCryptos[dsIdx], byte(0), &ev.ptr) {
                                 Ok(b) { plain = b }
                                 Err(e) {
                                     let zRestore = p.zt.findZoneIdx(zid)
