@@ -224,10 +224,10 @@ LexKernel and LexPlex already ship NIST ACVP-verified `ML-DSA-87`, `ML-KEM-1024`
 flowchart TD
     root["Trust Root (ML-DSA-87 · Optional LMS/XMSS Boot Verifier)"]
     grant["Signed Policy / OrgGrant / TeamGrant & System Environment Uberblock"]
-    kek["Per-(Org, Team) Key Wrapping (HYBRID_KEM1024 or CNSA2_MLKEM1024)"]
+    kek["Per-Dataset Destructible KEK (HSM / KMIP / TPM · HYBRID_KEM1024 or CNSA2_MLKEM1024)"]
     dmk["Dataset Master Key (256-bit · Wrapped in Header & Optional Raft Catalog)"]
-    dek["Epoch DEK (Derived via HKDF-SHA-384 every 2^28 Blocks)"]
-    blk["Zone-Sized Block Encryption (4K/8K/16K/64K AES-256-GCM · Monotonic CoW Nonce)"]
+    dek["Epoch DEK (HKDF-SHA-384 Bound to uuid + lease_gen + mount_epoch + key_epoch · max 2^22 blks / 128 GiB)"]
+    blk["Zone-Sized Block Encryption (4K..64K AES-256-GCM · 96-bit Domain-Separated Nonce + Location-Free AAD)"]
     merkle["Location-Independent Merkle Pointer (48-byte SHA-384 of Ciphertext Blob)"]
 
     root --> grant
@@ -248,9 +248,14 @@ flowchart TD
 ```
 
 - **Zero PQC overhead on the I/O hot path:** `ML-KEM-1024` and `ML-DSA-87` run *only* on dataset mount, key rotation, Uberblock/image verification, and peer handshake — never per read or write. Bulk I/O uses `AES-256-GCM` and `SHA-384`, which are already quantum-safe under CNSA 2.0.
-- **CoW-safe nonces eliminate GCM wear limits:** Random 96-bit GCM nonces hit collision bounds after ~2³² writes under one key. Because CoW never overwrites in place, LexFS uses strictly monotonic `(txg_id || block_seq)` nonces paired with `HKDF-SHA-384` epoch subkeys.
+- **Hardened Epoch DEK derivation & crash/failover-safe 96-bit nonces:** To eliminate mid-TXG crash reuse, ZIL-vs-TXG collisions, and failover split-window collisions, every dataset persists a monotonic `mount_epoch_64` in its Uberblock and **synchronously increments and flushes it (`NVMe Flush`/`FUA`) before the first write on every mount, shard restart, or crash recovery**. Epoch DEKs are derived via domain-separated `HKDF-SHA-384`:
+  - `PRK = HKDF-Extract(salt = dataset_salt_256, IKM = DMK_256)`
+  - `info = "lexfs/v1/dek" || dataset_uuid_128 || lease_gen_64 || mount_epoch_64 || key_epoch_64` (`lease_gen_64 = 0` standalone, bumped by Raft on every failover)
+  - `nonce_96 = domain_bit_1 || sub_stream_3 || txg_id_low_60 || block_seq_32` (`domain_bit_1 = 0` for CoW TXG blocks, `1` for Intent Log / ZIL records)
+  - Full context is bound into **location-independent GCM AAD** (`crypto_profile_id || dataset_uuid_128 || lease_gen_64 || mount_epoch_64 || key_epoch_64 || domain_bit_1 || sub_stream_3 || txg_id_64 || block_seq_32 || block_size` — never `(dev_id, lba)`).
+- **Strict RFC 8446 §5.5 / RFC 9001 §6.6 AEAD wear bounds:** Matching Lexell's TLS 1.3 and QUIC standards ([crypto-tls.md](lexell/design/crypto-tls.md)), `key_epoch_64` rotates fail-closed whenever **`blocks_in_epoch >= 2²²`** OR **`bytes_in_epoch >= 128 GiB` (`2³³` AES blocks)** — refusing to seal any further block rather than exceeding the bound. Each encrypted block records `(lease_gen_64, mount_epoch_64, key_epoch_64)` so historical blocks remain readable in O(1) via a bounded derived-DEK LRU cache.
 - **Location-independent `SHA-384` Merkle pointers:** Every 48-byte digest hashes *only* `ciphertext_blob` — never physical `(dev_id, lba)` — so relocating extents during compaction or drive replacement never breaks frozen snapshot signatures, and satisfies CNSA 2.0 with zero `SHA-256` migration debt.
-- **Instant O(1) key rotation & cryptographic shredding:** Rotating an org/team key, switching `hybrid-pqc → cnsa2-strict`, or provably erasing a retired dataset touches only a ~1–2 KiB header — never rewriting terabytes of flash.
+- **Key rotation & regulated crypto-shredding (zero FTL/Raft/cache leak paths):** Rotating an org/team wrapping key or switching `hybrid-pqc → cnsa2-strict` re-wraps only the ~1–2 KiB key header. However, overwriting a local NVMe header alone cannot erase copies lingering in SSD FTL remapped pages, all 4 Uberblock slots, circular ZILs, Raft WAL/snapshots, or standbys — so regulated **crypto-shredding** requires **destructible per-dataset KEKs** stored in an HSM/KMIP or TPM NV index (`DestroyObject` / `TPM2_NV_UndefineSpace` renders every historical copy across FTL, Uberblocks, ZILs, Raft, standbys, and backups unrecoverable), paired with immediate `crypto.zeroize*` RAM wiping, Ring-0 `LexFsDataCache` invalidation & zeroization, a Raft key-destruction tombstone + log/snapshot compaction scrub, standalone **`NVMe Sanitize` / `Format NVM (Crypto Erase, SES=2)`** as media backstop without an HSM/TPM, and explicit `mode: cas` scoping (shredding a container clone destroys only its private delta KEK; shared `cas` bases shred only when the base image itself is retired).
 - **Firmware/boot signing ready:** A tiny (~250 LOC) NIST SP 800-208 **LMS / XMSS** hash-based verifier for offline-signed UEFI/boot environment roots directly satisfies NSA's earliest software/firmware signing mandate.
 
 ---
@@ -311,7 +316,7 @@ flowchart LR
    - **Single-dataset `rmap` compaction + NVMe-aware extent coalescing:** Each zone belongs to one dataset, tracks `live_bytes` in 8 bytes, and keeps a compact per-zone reverse-map log (`slot → (obj_id, logical_off, birth_txg)`). Below 40% live, **physical zone compaction** relocates surviving extents without scanning the filesystem, updates frozen snapshot references via an indirect zone-remap table (preserving location-independent Merkle signatures), and issues one 16 MiB `DEALLOCATE` TRIM so the SSD's FTL reclaims whole erase blocks with zero internal GC. Because NVMe has no mechanical seeks, LexFS intentionally avoids spinning-disk full-file defrag (which wastes SSD TBW and breaks snapshots); instead, **selective `batch` extent coalescing** (`lexfsctl defrag --qos=batch`) merges scattered tiny runs into `256 KiB–2 MiB` chunks *only* when a file's extent count grows excessive (preventing B+tree metadata and NVMe command explosion), skipping snapshot-pinned extents unless explicitly forced.
    - **O(1) snapshot unlink & bounded lazy reap:** Snapshots use birth-TXG deadlists instead of `btrfs` backref trees, draining reclamation in bounded `batch` slices.
 5. **Multi-decade compliance (WORM & GDGs):** `mode: worm` enforces retention deadlines at the Uberblock level using a **monotonic compliance clock** — anchored to a hardware/TPM monotonic counter on standalone `LexKernel`, or Raft quorum uptime on `LexPlex` (immune to NTP/RTC clock jumps and impossible to bypass early even by an `org_admin`). Mainframe **Generation Data Groups** (`ds(+1) → ds(0) → ds(-N)`) automate versioned archives and cap snapshot depth declaratively via `ManagementClass`.
-6. **Zero idle disk wear + Aged-Disk & Reorder-Fault CI Gates:** Strict event-driven flushes guarantee **0 idle IOPS**. Verification gates test **pre-aged volumes** (80% full, 100K+ random overwrites, 50 snapshot create/delete cycles, simulated media-drain + bit-rot injection, **NVMe write-reordering power-loss injection** proving an Uberblock can never land ahead of its Merkle children, and concurrent 100% `batch` flood) and fail the build on any regression.
+6. **Zero idle disk wear + Aged-Disk, Crypto & Reorder-Fault CI Gates:** Strict event-driven flushes guarantee **0 idle IOPS**. Verification gates test **pre-aged volumes** (80% full, 100K+ random overwrites, 50 snapshot create/delete cycles, simulated media-drain + bit-rot injection, **NVMe write-reordering power-loss injection** proving an Uberblock can never land ahead of its Merkle children, concurrent 100% `batch` flood), plus an exhaustive **`(derived_dek_hash, nonce_96)` uniqueness oracle** across mid-TXG crashes, ZIL+TXG concurrency, and failover windows (asserting 0 duplicate pairs and fail-closed `2²²`-block / `128 GiB` rotation) and a **post-shred raw-media/Uberblock/ZIL/Raft/cache scan** proving zero recoverable plaintext or decryptable ciphertext after KEK destruction.
 
 ---
 
@@ -429,8 +434,10 @@ stateDiagram-v2
 - **Never block the primary:** On standby timeout, Raft atomically marks `standby_fenced` (disqualifying the standby from promotion) *before* Primary transitions to `DEGRADED_SOLO` and continues locally.
 - **Deterministic catch-up:** When the standby returns (or a replacement joins), Primary streams encrypted CoW deltas since the last common TXG under `batch` WLM priority (`CATCHUP`), re-entering `SYNC` once Raft verifies zero lag.
 
-### Zero-Knowledge Standbys, Peer Self-Healing & Raft ICF Catalog
-- **Zero-knowledge standbys:** Because every encrypted block is a self-authenticating `AES-256-GCM` blob addressed by `SHA-384(ciphertext_blob)`, a standby stores, verifies, scrubs, and heals blocks **without holding plaintext keys** until promoted.
+### Standby Key Policy (`warm` vs. `zero-knowledge`), Peer Self-Healing & Raft ICF Catalog
+Because a genuinely zero-knowledge standby cannot unwrap keys locally, failover latency and standby trust boundary are declared explicitly via **`standby_keys: warm | zero-knowledge`**:
+- **`standby_keys: warm` (`2–4 ms` promotion SLO):** For `latency-sla` datasets whose designated failover standby sits inside the org's trusted boundary. The standby holds an `mlock`ed, zeroizable key handle (pre-authorized wrapped DMK unwrappable locally), enabling **`2–4 ms`** promotion including Intent Log decryption and replay.
+- **`standby_keys: zero-knowledge` (`10–100+ ms` key-release promotion):** For untrusted, cross-AZ, or archival standbys. The standby holds zero plaintext DMK/DEK material and no KEK private key — it stores, scrubs, and verifies `SHA-384(ciphertext_blob)` only. On promotion, it performs an authenticated HSM/KMIP or key-custodian quorum release + `ML-KEM-1024` decapsulation + ZIL replay (failing closed if the key authority is partitioned).
 - **Plex-wide bit-rot healing:** On single-drive nodes, any `SHA-384` read mismatch fetches the verified block from any Plex peer holding that hash over `LexWire`, rewrites the bad sector, and logs an `FFDC` media event.
 - **Lock-free cross-node immutable snapshots & cluster GDGs:** Any node in the 3–16 server Plex can read an immutable signed snapshot `(dataset_id, txg, merkle_root_sha384)` lock-free for analytics, backups, `LexWatch` forensics, or seeding [LexDB](LEXDB.md) read replicas without touching the primary's I/O queues.
 - **Mainframe ICF Catalog in Raft:** Services declare logical datasets by intent in `lex.yaml` — never `/dev/nvme*` paths or PV/PVCs:
@@ -446,7 +453,8 @@ datasets:
     reserved_storage: 64G         # guaranteed floor inside payments quota
     max_storage: 256G             # hard ceiling (-EDQUOT on breach)
     replication: sync-standby     # Raft-fenced active/standby over LexWire
-    encryption: team-pqc          # ML-KEM-1024 wrapped, zero-knowledge standby
+    encryption: team-pqc          # ML-KEM-1024 + AES-256-GCM (<= 2^22 blks / 128 GiB epoch)
+    standby_keys: warm            # warm (2-4 ms failover) or zero-knowledge (HSM/quorum release)
 ```
 
 ---
