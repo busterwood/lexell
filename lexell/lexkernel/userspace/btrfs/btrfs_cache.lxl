@@ -76,6 +76,7 @@ pub type NodeCache = record {
     hashMask: int
     hashBuckets: []int
     pub slots: []NodeSlot
+    pub dirtyNodes: FastMap[u64, NodeSlot]
     clockHand: int
     pub nodeHits: u64
     pub nodeMisses: u64
@@ -107,6 +108,7 @@ pub fn newNodeCache(nodesize: int, csumType: u16, expectedFsid: [16]byte, reques
             hashNext: -1
         })
     }
+    let dirtyMap: FastMap[u64, NodeSlot] = newFastMap()
     return NodeCache{
         nodesize: nodesize,
         csumType: csumType,
@@ -115,6 +117,7 @@ pub fn newNodeCache(nodesize: int, csumType: u16, expectedFsid: [16]byte, reques
         hashMask: hSize - 1,
         hashBuckets: array(hSize, -1),
         slots: slots,
+        dirtyNodes: dirtyMap,
         clockHand: 0,
         nodeHits: u64(0),
         nodeMisses: u64(0),
@@ -278,6 +281,26 @@ pub fn (nc: mut &NodeCache) getOrLoadNode(
         return Ok(hitIdx)
     }
 
+    // Check pinned dirty transaction overlay before touching disk (immune to Clock-LRU eviction!)
+    match nc.dirtyNodes.get(&logicalBytenr) {
+        Some(dSlot) {
+            let slotIdx = nc.allocClockSlot()
+            let hdr = dSlot.header
+            nc.slots[slotIdx] = NodeSlot{
+                valid: true,
+                refBit: byte(1),
+                logicalBytenr: logicalBytenr,
+                header: hdr,
+                data: dSlot.data,
+                hashNext: -1
+            }
+            nc.hashInsert(slotIdx, logicalBytenr)
+            nc.nodeHits += u64(1)
+            return Ok(slotIdx)
+        }
+        None {}
+    }
+
     nc.nodeMisses += u64(1)
     let targets = try chunks.mapLogical(logicalBytenr, u64(nc.nodesize))
     var lastErr = fmt.BtrfsError.CorruptNode
@@ -324,6 +347,62 @@ pub fn (nc: mut &NodeCache) invalidateNode(logicalBytenr: u64) {
         nc.slots[idx].valid = false
         nc.slots[idx].data = []
     }
+}
+
+/// Stages an in-transaction dirty B-tree node (`generation == transid`) in both `dirtyNodes`
+/// (pinned until commit/abort) and the live Clock-LRU slot table.
+pub fn (nc: mut &NodeCache) setDirtyNode(logicalBytenr: u64, hdr: fmt.BtrfsHeader, raw: []byte) {
+    var cacheCopy = array(len(raw), byte(0))
+    for i in 0..len(raw) { cacheCopy[i] = raw[i] }
+    nc.dirtyNodes.put(logicalBytenr, NodeSlot{
+        valid: true,
+        refBit: byte(1),
+        logicalBytenr: logicalBytenr,
+        header: hdr,
+        data: raw,
+        hashNext: -1
+    })
+    let existing = nc.findSlot(logicalBytenr)
+    let slotIdx = if existing >= 0 { existing } else { nc.allocClockSlot() }
+    if existing < 0 {
+        nc.slots[slotIdx] = NodeSlot{
+            valid: true,
+            refBit: byte(1),
+            logicalBytenr: logicalBytenr,
+            header: hdr,
+            data: cacheCopy,
+            hashNext: -1
+        }
+        nc.hashInsert(slotIdx, logicalBytenr)
+    } else {
+        let keepNext = nc.slots[slotIdx].hashNext
+        nc.slots[slotIdx] = NodeSlot{
+            valid: true,
+            refBit: byte(1),
+            logicalBytenr: logicalBytenr,
+            header: hdr,
+            data: cacheCopy,
+            hashNext: keepNext
+        }
+    }
+}
+
+/// Removes an allocated-in-tx node that was subsequently freed in the same transaction.
+pub fn (nc: mut &NodeCache) removeDirtyNode(logicalBytenr: u64) {
+    let _rem = nc.dirtyNodes.remove(&logicalBytenr)
+    nc.invalidateNode(logicalBytenr)
+}
+
+/// Discards all uncommitted dirty nodes on transaction abort.
+pub fn (nc: mut &NodeCache) abortDirtyNodes() {
+    var keys: []u64 = []
+    nc.dirtyNodes.each(fn(k: &u64, _: &NodeSlot) {
+        append(mut &keys, k + u64(0))
+    })
+    for b in keys {
+        nc.invalidateNode(b)
+    }
+    nc.dirtyNodes.clear()
 }
 
 // ---------------------------------------------------------------- Tier B: 4 KiB Page-Aligned Decoded File-Page Cache
@@ -586,6 +665,21 @@ pub fn (pc: mut &PageCache) invalidateVino(vino: u32) {
         if pc.meta[i].valid && pc.meta[i].vino == vino && pc.meta[i].pinCount == u32(0) {
             let pIdx = pc.meta[i].pageIdx
             pc.hashRemove(i, vino, pIdx)
+            pc.meta[i].valid = false
+            pc.validSlots -= 1
+        }
+    }
+    pc.cacheBytes = u64(pc.validSlots) * u64(PAGE_CACHE_PAGE_SZ)
+}
+
+/// Invalidates all unpinned cached pages across all inodes (for transaction rollback/abort).
+pub fn (pc: mut &PageCache) invalidateAllUnpinned() {
+    if !pc.mapped { return }
+    for i in 0..pc.numSlots {
+        if pc.meta[i].valid && pc.meta[i].pinCount == u32(0) {
+            let v = pc.meta[i].vino
+            let pIdx = pc.meta[i].pageIdx
+            pc.hashRemove(i, v, pIdx)
             pc.meta[i].valid = false
             pc.validSlots -= 1
         }

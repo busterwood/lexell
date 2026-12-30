@@ -7,6 +7,7 @@
 //   2 = SHA-256 (32 B)
 //   3 = BLAKE2b-256 (32 B, RFC 7693 unkeyed outlen=32)
 
+import "collections"
 import "crypto_hash" as chash
 import "hash"
 import "zstd"
@@ -31,6 +32,8 @@ pub type BtrfsError = value closed {
     Exists
     NotEmpty
     NoMem
+    CrossDev
+    NotPermitted
 }
 
 pub fn (e: BtrfsError) code(): str {
@@ -52,6 +55,8 @@ pub fn (e: BtrfsError) code(): str {
         BtrfsError.Exists             { "Exists" }
         BtrfsError.NotEmpty           { "NotEmpty" }
         BtrfsError.NoMem              { "NoMem" }
+        BtrfsError.CrossDev           { "CrossDev" }
+        BtrfsError.NotPermitted       { "NotPermitted" }
     }
 }
 
@@ -74,6 +79,8 @@ pub fn (e: BtrfsError) errno(): int {
         BtrfsError.Exists             { 17 }  // EEXIST
         BtrfsError.NotEmpty           { 39 }  // ENOTEMPTY
         BtrfsError.NoMem              { 12 }  // ENOMEM
+        BtrfsError.CrossDev           { 18 }  // EXDEV
+        BtrfsError.NotPermitted       { 1 }   // EPERM
     }
 }
 
@@ -96,6 +103,8 @@ pub fn (e: BtrfsError) toStr(): str {
         BtrfsError.Exists             { "Exists" }
         BtrfsError.NotEmpty           { "NotEmpty" }
         BtrfsError.NoMem              { "NoMem" }
+        BtrfsError.CrossDev           { "CrossDev" }
+        BtrfsError.NotPermitted       { "NotPermitted" }
     }
 }
 
@@ -132,8 +141,34 @@ pub const BTRFS_MAGIC_U64: u64               = 0x4d5f_5366_5248_425f
 pub const BTRFS_SUPER_MAGIC_STATFS: u64      = 0x9123683e
 
 // Header / superblock flags
-pub const BTRFS_HEADER_FLAG_WRITTEN: u64     = 1
-pub const BTRFS_HEADER_FLAG_RELOC: u64       = 2
+pub const BTRFS_HEADER_FLAG_WRITTEN: u64            = 1
+pub const BTRFS_HEADER_FLAG_RELOC: u64              = 2
+pub const BTRFS_HEADER_FLAG_MIXED_BACKREF_REV1: u64 = 0x0100_0000_0000_0000
+pub const BTRFS_NEW_NODE_FLAGS: u64                 = 0x0100_0000_0000_0001
+
+pub const BTRFS_EXTENT_FLAG_DATA: u64               = 1
+pub const BTRFS_EXTENT_FLAG_TREE_BLOCK: u64         = 2
+
+pub const BTRFS_ORPHAN_OBJECTID: u64                = 0xffff_ffff_ffff_fffb // -5ULL
+pub const BTRFS_ORPHAN_ITEM_KEY: byte               = 48
+pub const BTRFS_TREE_BLOCK_REF_KEY: byte            = 176
+pub const BTRFS_SHARED_BLOCK_REF_KEY: byte          = 182
+
+pub const BTRFS_DEV_EXTENT_SIZE: int                = 48
+pub const BTRFS_BACKUP_ROOT_OFFSET: int             = 0xb2b
+pub const BTRFS_BACKUP_ROOT_SIZE: int               = 168
+pub const BTRFS_NUM_BACKUP_ROOTS: int               = 4
+pub const BTRFS_MAX_INLINE_DATA_SIZE: int           = 2048
+pub const BTRFS_MAX_COMPRESSED_EXTENT: int          = 131072 // 128 KiB
+pub const BTRFS_MAX_UNCOMPRESSED_EXTENT: int        = 1048576 // 1 MiB
+
+// POSIX write flags
+pub const XATTR_CREATE: u32                         = 1
+pub const XATTR_REPLACE: u32                        = 2
+pub const RENAME_NOREPLACE: u32                     = 1
+pub const RENAME_EXCHANGE: u32                      = 2
+pub const FALLOC_FL_KEEP_SIZE: u32                  = 1
+pub const FALLOC_FL_PUNCH_HOLE: u32                 = 2
 
 // Well-known tree objectids
 pub const BTRFS_ROOT_TREE_OBJECTID: u64        = 1
@@ -276,6 +311,18 @@ pub fn btrfsFtToPosixDt(ft: byte): byte {
     if ft == BTRFS_FT_FIFO     { return byte(1) }  // DT_FIFO
     if ft == BTRFS_FT_SOCK     { return byte(12) } // DT_SOCK
     return byte(0)                                 // DT_UNKNOWN
+}
+
+pub fn modeToBtrfsFt(mode: u32): byte {
+    let kind = mode & S_IFMT
+    if kind == S_IFREG  { return BTRFS_FT_REG_FILE }
+    if kind == S_IFDIR  { return BTRFS_FT_DIR }
+    if kind == S_IFLNK  { return BTRFS_FT_SYMLINK }
+    if kind == S_IFCHR  { return BTRFS_FT_CHRDEV }
+    if kind == S_IFBLK  { return BTRFS_FT_BLKDEV }
+    if kind == S_IFIFO  { return BTRFS_FT_FIFO }
+    if kind == S_IFSOCK { return BTRFS_FT_SOCK }
+    return BTRFS_FT_UNKNOWN
 }
 
 // ---------------------------------------------------------------- Safe little-endian slice helpers
@@ -526,6 +573,45 @@ pub fn btrfsNameHashStr(name: &str): u64 {
     return btrfsNameHash(name.bytes())
 }
 
+/// Exact Btrfs INODE_EXTREF CRC32C key hash: `crc32c_raw(u32(parentObjectid), name)`.
+pub fn btrfsExtrefHash(parentObjectid: u64, name: &[byte]): u64 {
+    let seed = ~u32(parentObjectid & u64(0xffff_ffff))
+    return u64(~hash.crc32cMore(seed, name))
+}
+
+/// Exact Btrfs EXTENT_DATA_REF 64-bit sort/key hash: `(hi << 31) ^ lo`
+/// where `hi = crc32c_raw(0xffffffff, root_le64)` and `lo = crc32c_raw(0xffffffff, obj_le64 || off_le64)`.
+pub fn btrfsExtentDataRefHash(root: u64, objectid: u64, offset: u64): u64 {
+    var rootBuf: [8]byte = [byte(0); 8]
+    putU64LE(mut &rootBuf[..], 0, root)
+    var objOffBuf: [16]byte = [byte(0); 16]
+    putU64LE(mut &objOffBuf[..], 0, objectid)
+    putU64LE(mut &objOffBuf[..], 8, offset)
+    let hi = ~hash.crc32c(&rootBuf[..])
+    let lo = ~hash.crc32c(&objOffBuf[..])
+    return (u64(hi) << 31) ^ u64(lo)
+}
+
+pub type TreeRootLoc = value record {
+    pub present: bool
+    pub rootId: u64
+    pub bytenr: u64
+    pub level: byte
+    pub rootDirid: u64
+    pub flags: u64
+}
+
+pub fn emptyTreeRootLoc(): TreeRootLoc {
+    return TreeRootLoc{
+        present: false,
+        rootId: u64(0),
+        bytenr: u64(0),
+        level: byte(0),
+        rootDirid: u64(0),
+        flags: u64(0)
+    }
+}
+
 // ---------------------------------------------------------------- On-disk structs & codecs
 
 pub type BtrfsKey = value record {
@@ -739,6 +825,114 @@ pub type BtrfsSuperBlock = value record {
     pub uuidTreeGeneration: u64
     pub metadataUuid: [16]byte
     pub sysChunkArray: []byte
+    pub rawTemplate: []byte
+}
+
+pub type BtrfsBackupRoot = value record {
+    pub treeRoot: u64
+    pub treeRootGen: u64
+    pub chunkRoot: u64
+    pub chunkRootGen: u64
+    pub extentRoot: u64
+    pub extentRootGen: u64
+    pub fsRoot: u64
+    pub fsRootGen: u64
+    pub devRoot: u64
+    pub devRootGen: u64
+    pub csumRoot: u64
+    pub csumRootGen: u64
+    pub totalBytes: u64
+    pub bytesUsed: u64
+    pub numDevices: u64
+    pub treeRootLevel: byte
+    pub chunkRootLevel: byte
+    pub extentRootLevel: byte
+    pub fsRootLevel: byte
+    pub devRootLevel: byte
+    pub csumRootLevel: byte
+}
+
+pub fn rotateSuperBackupRoot(rawSb: mut &[byte], bk: &BtrfsBackupRoot) {
+    if len(rawSb) < BTRFS_SUPER_INFO_SIZE { return }
+    var bestSlot = 0
+    var minGen = getU64LE(rawSb, BTRFS_BACKUP_ROOT_OFFSET + 8)
+    for slot in 1..BTRFS_NUM_BACKUP_ROOTS {
+        let g = getU64LE(rawSb, BTRFS_BACKUP_ROOT_OFFSET + slot * BTRFS_BACKUP_ROOT_SIZE + 8)
+        if g < minGen {
+            minGen = g
+            bestSlot = slot
+        }
+    }
+    let at = BTRFS_BACKUP_ROOT_OFFSET + bestSlot * BTRFS_BACKUP_ROOT_SIZE
+    for i in 0..BTRFS_BACKUP_ROOT_SIZE { rawSb[at + i] = byte(0) }
+    putU64LE(rawSb, at + 0, bk.treeRoot)
+    putU64LE(rawSb, at + 8, bk.treeRootGen)
+    putU64LE(rawSb, at + 16, bk.chunkRoot)
+    putU64LE(rawSb, at + 24, bk.chunkRootGen)
+    putU64LE(rawSb, at + 32, bk.extentRoot)
+    putU64LE(rawSb, at + 40, bk.extentRootGen)
+    putU64LE(rawSb, at + 48, bk.fsRoot)
+    putU64LE(rawSb, at + 56, bk.fsRootGen)
+    putU64LE(rawSb, at + 64, bk.devRoot)
+    putU64LE(rawSb, at + 72, bk.devRootGen)
+    putU64LE(rawSb, at + 80, bk.csumRoot)
+    putU64LE(rawSb, at + 88, bk.csumRootGen)
+    putU64LE(rawSb, at + 96, bk.totalBytes)
+    putU64LE(rawSb, at + 104, bk.bytesUsed)
+    putU64LE(rawSb, at + 112, bk.numDevices)
+    rawSb[at + 152] = bk.treeRootLevel
+    rawSb[at + 153] = bk.chunkRootLevel
+    rawSb[at + 154] = bk.extentRootLevel
+    rawSb[at + 155] = bk.fsRootLevel
+    rawSb[at + 156] = bk.devRootLevel
+    rawSb[at + 157] = bk.csumRootLevel
+}
+
+pub fn encodeSuperBlock(sb: &BtrfsSuperBlock, targetBytenr: u64): Result[[]byte, BtrfsError] {
+    var out = array(BTRFS_SUPER_INFO_SIZE, byte(0))
+    if len(sb.rawTemplate) >= BTRFS_SUPER_INFO_SIZE {
+        for i in 0..BTRFS_SUPER_INFO_SIZE { out[i] = sb.rawTemplate[i] }
+    }
+    writeFixed16(mut &out, 0x20, &sb.fsid[..])
+    putU64LE(mut &out, 0x30, targetBytenr)
+    putU64LE(mut &out, 0x38, sb.flags)
+    putU64LE(mut &out, 0x40, BTRFS_MAGIC_U64)
+    putU64LE(mut &out, 0x48, sb.generation)
+    putU64LE(mut &out, 0x50, sb.root)
+    putU64LE(mut &out, 0x58, sb.chunkRoot)
+    putU64LE(mut &out, 0x60, sb.logRoot)
+    putU64LE(mut &out, 0x68, sb.logRootTransid)
+    putU64LE(mut &out, 0x70, sb.totalBytes)
+    putU64LE(mut &out, 0x78, sb.bytesUsed)
+    putU64LE(mut &out, 0x80, sb.rootDirObjectid)
+    putU64LE(mut &out, 0x88, sb.numDevices)
+    putU32LE(mut &out, 0x90, sb.sectorsize)
+    putU32LE(mut &out, 0x94, sb.nodesize)
+    putU32LE(mut &out, 0x98, sb.nodesize)
+    putU32LE(mut &out, 0x9c, sb.stripesize)
+    let sysLen = len(sb.sysChunkArray)
+    if sysLen <= 0 || sysLen > BTRFS_SYSTEM_CHUNK_ARRAY_MAX {
+        return Err(BtrfsError.CorruptSuper)
+    }
+    putU32LE(mut &out, 0xa0, u32(sysLen))
+    putU64LE(mut &out, 0xa4, sb.chunkRootGeneration)
+    putU64LE(mut &out, 0xac, sb.compatFlags)
+    putU64LE(mut &out, 0xb4, sb.compatRoFlags)
+    putU64LE(mut &out, 0xbc, sb.incompatFlags)
+    putU16LE(mut &out, 0xc4, sb.csumType)
+    out[0xc6] = sb.rootLevel
+    out[0xc7] = sb.chunkRootLevel
+    out[0xc8] = sb.logRootLevel
+    encodeDevItem(mut &out, 0xc9, &sb.devItem)
+    putU64LE(mut &out, 0x22b, sb.cacheGeneration)
+    putU64LE(mut &out, 0x233, sb.uuidTreeGeneration)
+    writeFixed16(mut &out, 0x23b, &sb.metadataUuid[..])
+    for i in 0..BTRFS_SYSTEM_CHUNK_ARRAY_MAX {
+        out[0x32b + i] = if i < sysLen { sb.sysChunkArray[i] } else { byte(0) }
+    }
+    let csum = try computeCsum(sb.csumType, &out[0x20..BTRFS_SUPER_INFO_SIZE])
+    writeFixed32(mut &out, 0x00, &csum[..])
+    return Ok(out)
 }
 
 pub fn (sb: &BtrfsSuperBlock) expectedNodeFsid(): [16]byte {
@@ -807,6 +1001,9 @@ pub fn decodeAndVerifySuperBlock(raw: &[byte], expectedBytenr: u64): Result[Btrf
     var sysArr = array(sysCount, byte(0))
     for i in 0..sysCount { sysArr[i] = raw[0x32b + i] }
 
+    var rawCopy = array(BTRFS_SUPER_INFO_SIZE, byte(0))
+    for i in 0..BTRFS_SUPER_INFO_SIZE { rawCopy[i] = raw[i] }
+
     return Ok(BtrfsSuperBlock{
         csum: readFixed32(raw, 0x00),
         fsid: fsid,
@@ -839,7 +1036,8 @@ pub fn decodeAndVerifySuperBlock(raw: &[byte], expectedBytenr: u64): Result[Btrf
         cacheGeneration: getU64LE(raw, 0x22b),
         uuidTreeGeneration: getU64LE(raw, 0x233),
         metadataUuid: readFixed16(raw, 0x23b),
-        sysChunkArray: sysArr
+        sysChunkArray: sysArr,
+        rawTemplate: rawCopy
     })
 }
 
@@ -1228,4 +1426,351 @@ pub fn decodeRootBackrefParent(payload: &[byte]): Result[u64, BtrfsError] {
         return Err(BtrfsError.CorruptNode)
     }
     return Ok(getU64LE(payload, 0))
+}
+
+// ---------------------------------------------------------------- Phase 2 Write Encoders & Backref Codecs
+
+pub fn encodeInodeItemBytes(ino: &BtrfsInodeItem): []byte {
+    var out = array(BTRFS_INODE_ITEM_SIZE, byte(0))
+    encodeInodeItem(mut &out, 0, ino)
+    return out
+}
+
+pub fn encodeRootItem(ri: &BtrfsRootItem): []byte {
+    var out = array(BTRFS_ROOT_ITEM_SIZE, byte(0))
+    encodeInodeItem(mut &out, 0, &ri.inode)
+    putU64LE(mut &out, 160, ri.generation)
+    putU64LE(mut &out, 168, ri.rootDirid)
+    putU64LE(mut &out, 176, ri.bytenr)
+    putU64LE(mut &out, 184, ri.byteLimit)
+    putU64LE(mut &out, 192, ri.bytesUsed)
+    putU64LE(mut &out, 200, ri.lastSnapshot)
+    putU64LE(mut &out, 208, ri.flags)
+    putU32LE(mut &out, 216, ri.refs)
+    encodeKey(mut &out, 220, ri.dropProgress)
+    out[237] = ri.dropLevel
+    out[238] = ri.level
+    putU64LE(mut &out, 239, ri.generationV2)
+    writeFixed16(mut &out, 247, &ri.uuid[..])
+    writeFixed16(mut &out, 263, &ri.parentUuid[..])
+    writeFixed16(mut &out, 279, &ri.receivedUuid[..])
+    putU64LE(mut &out, 295, ri.ctransid)
+    putU64LE(mut &out, 303, ri.otransid)
+    putU64LE(mut &out, 311, ri.stransid)
+    putU64LE(mut &out, 319, ri.rtransid)
+    encodeTimespec(mut &out, 327, ri.ctime)
+    encodeTimespec(mut &out, 339, ri.otime)
+    encodeTimespec(mut &out, 351, ri.stime)
+    encodeTimespec(mut &out, 363, ri.rtime)
+    return out
+}
+
+pub fn encodeDirEntries(entries: &[BtrfsDirEntry]): []byte {
+    var total = 0
+    for e in entries {
+        total += BTRFS_DIR_ITEM_HDR_SIZE + len(e.name) + len(e.data)
+    }
+    var out = array(total, byte(0))
+    var cur = 0
+    for e in entries {
+        let nLen = len(e.name)
+        let dLen = len(e.data)
+        encodeKey(mut &out, cur, e.location)
+        putU64LE(mut &out, cur + 17, e.transid)
+        putU16LE(mut &out, cur + 25, u16(dLen))
+        putU16LE(mut &out, cur + 27, u16(nLen))
+        out[cur + 29] = e.dirType
+        for i in 0..nLen { out[cur + 30 + i] = e.name[i] }
+        for i in 0..dLen { out[cur + 30 + nLen + i] = e.data[i] }
+        cur += BTRFS_DIR_ITEM_HDR_SIZE + nLen + dLen
+    }
+    return out
+}
+
+pub fn encodeFileExtentInline(gen: u64, ramBytes: u64, comp: byte, inlinePayload: &[byte]): []byte {
+    let n = len(inlinePayload)
+    var out = array(BTRFS_FILE_EXTENT_INLINE_HDR + n, byte(0))
+    putU64LE(mut &out, 0, gen)
+    putU64LE(mut &out, 8, ramBytes)
+    out[16] = comp
+    out[17] = byte(0)
+    putU16LE(mut &out, 18, u16(0))
+    out[20] = BTRFS_FILE_EXTENT_INLINE
+    for i in 0..n { out[BTRFS_FILE_EXTENT_INLINE_HDR + i] = inlinePayload[i] }
+    return out
+}
+
+pub fn encodeFileExtentReg(fe: &BtrfsFileExtent): []byte {
+    var out = array(BTRFS_FILE_EXTENT_REG_SIZE, byte(0))
+    putU64LE(mut &out, 0, fe.generation)
+    putU64LE(mut &out, 8, fe.ramBytes)
+    out[16] = fe.compression
+    out[17] = byte(0)
+    putU16LE(mut &out, 18, u16(0))
+    out[20] = fe.extentType
+    putU64LE(mut &out, 21, fe.diskBytenr)
+    putU64LE(mut &out, 29, fe.diskNumBytes)
+    putU64LE(mut &out, 37, fe.extentOffset)
+    putU64LE(mut &out, 45, fe.numBytes)
+    return out
+}
+
+pub fn encodeChunk(ch: &BtrfsChunk): []byte {
+    let ns = len(ch.stripes)
+    var out = array(BTRFS_CHUNK_HDR_SIZE + ns * BTRFS_STRIPE_SIZE, byte(0))
+    putU64LE(mut &out, 0, ch.length)
+    putU64LE(mut &out, 8, ch.owner)
+    putU64LE(mut &out, 16, ch.stripeLen)
+    putU64LE(mut &out, 24, ch.typeFlags)
+    putU32LE(mut &out, 32, ch.ioAlign)
+    putU32LE(mut &out, 36, ch.ioWidth)
+    putU32LE(mut &out, 40, ch.sectorSize)
+    putU16LE(mut &out, 44, u16(ns))
+    putU16LE(mut &out, 46, ch.subStripes)
+    for i in 0..ns {
+        let sOff = BTRFS_CHUNK_HDR_SIZE + i * BTRFS_STRIPE_SIZE
+        putU64LE(mut &out, sOff + 0, ch.stripes[i].devid)
+        putU64LE(mut &out, sOff + 8, ch.stripes[i].offset)
+        writeFixed16(mut &out, sOff + 16, &ch.stripes[i].devUuid[..])
+    }
+    return out
+}
+
+pub fn encodeBlockGroupItem(bg: BtrfsBlockGroupItem): []byte {
+    var out = array(BTRFS_BLOCK_GROUP_ITEM_SIZE, byte(0))
+    putU64LE(mut &out, 0, bg.used)
+    putU64LE(mut &out, 8, bg.chunkObjectid)
+    putU64LE(mut &out, 16, bg.flags)
+    return out
+}
+
+pub type BtrfsDevExtent = value record {
+    pub chunkTree: u64
+    pub chunkObjectid: u64
+    pub chunkOffset: u64
+    pub length: u64
+    pub chunkTreeUuid: [16]byte
+}
+
+pub fn decodeDevExtent(payload: &[byte]): Result[BtrfsDevExtent, BtrfsError] {
+    if len(payload) < BTRFS_DEV_EXTENT_SIZE {
+        return Err(BtrfsError.CorruptNode)
+    }
+    return Ok(BtrfsDevExtent{
+        chunkTree: getU64LE(payload, 0),
+        chunkObjectid: getU64LE(payload, 8),
+        chunkOffset: getU64LE(payload, 16),
+        length: getU64LE(payload, 24),
+        chunkTreeUuid: readFixed16(payload, 32)
+    })
+}
+
+pub fn encodeDevExtent(de: &BtrfsDevExtent): []byte {
+    var out = array(BTRFS_DEV_EXTENT_SIZE, byte(0))
+    putU64LE(mut &out, 0, de.chunkTree)
+    putU64LE(mut &out, 8, de.chunkObjectid)
+    putU64LE(mut &out, 16, de.chunkOffset)
+    putU64LE(mut &out, 24, de.length)
+    writeFixed16(mut &out, 32, &de.chunkTreeUuid[..])
+    return out
+}
+
+pub type BtrfsInodeRefEntry = value record {
+    pub index: u64
+    pub name: []byte
+}
+
+pub fn decodeInodeRefs(payload: &[byte]): Result[[]BtrfsInodeRefEntry, BtrfsError] {
+    if len(payload) < 10 {
+        return Err(BtrfsError.CorruptNode)
+    }
+    var out: []BtrfsInodeRefEntry = []
+    var cur = 0
+    while cur < len(payload) {
+        if len(payload) - cur < 10 {
+            return Err(BtrfsError.CorruptNode)
+        }
+        let idx = getU64LE(payload, cur)
+        let nLen = int(getU16LE(payload, cur + 8))
+        if nLen <= 0 || 10 + nLen > len(payload) - cur {
+            return Err(BtrfsError.CorruptNode)
+        }
+        var nm = array(nLen, byte(0))
+        for i in 0..nLen { nm[i] = payload[cur + 10 + i] }
+        append(mut &out, BtrfsInodeRefEntry{index: idx, name: nm})
+        cur += 10 + nLen
+    }
+    return Ok(out)
+}
+
+pub fn encodeInodeRefs(entries: &[BtrfsInodeRefEntry]): []byte {
+    var total = 0
+    for e in entries { total += 10 + len(e.name) }
+    var out = array(total, byte(0))
+    var cur = 0
+    for e in entries {
+        let nLen = len(e.name)
+        putU64LE(mut &out, cur, e.index)
+        putU16LE(mut &out, cur + 8, u16(nLen))
+        for i in 0..nLen { out[cur + 10 + i] = e.name[i] }
+        cur += 10 + nLen
+    }
+    return out
+}
+
+pub type BtrfsInodeExtrefEntry = value record {
+    pub parentObjectid: u64
+    pub index: u64
+    pub name: []byte
+}
+
+pub fn decodeInodeExtrefs(payload: &[byte]): Result[[]BtrfsInodeExtrefEntry, BtrfsError] {
+    if len(payload) < 18 {
+        return Err(BtrfsError.CorruptNode)
+    }
+    var out: []BtrfsInodeExtrefEntry = []
+    var cur = 0
+    while cur < len(payload) {
+        if len(payload) - cur < 18 {
+            return Err(BtrfsError.CorruptNode)
+        }
+        let parentObj = getU64LE(payload, cur)
+        let idx = getU64LE(payload, cur + 8)
+        let nLen = int(getU16LE(payload, cur + 16))
+        if nLen <= 0 || 18 + nLen > len(payload) - cur {
+            return Err(BtrfsError.CorruptNode)
+        }
+        var nm = array(nLen, byte(0))
+        for i in 0..nLen { nm[i] = payload[cur + 18 + i] }
+        append(mut &out, BtrfsInodeExtrefEntry{parentObjectid: parentObj, index: idx, name: nm})
+        cur += 18 + nLen
+    }
+    return Ok(out)
+}
+
+pub fn encodeInodeExtrefs(entries: &[BtrfsInodeExtrefEntry]): []byte {
+    var total = 0
+    for e in entries { total += 18 + len(e.name) }
+    var out = array(total, byte(0))
+    var cur = 0
+    for e in entries {
+        let nLen = len(e.name)
+        putU64LE(mut &out, cur, e.parentObjectid)
+        putU64LE(mut &out, cur + 8, e.index)
+        putU16LE(mut &out, cur + 16, u16(nLen))
+        for i in 0..nLen { out[cur + 18 + i] = e.name[i] }
+        cur += 18 + nLen
+    }
+    return out
+}
+
+pub type BtrfsExtentDataRef = value record {
+    pub root: u64
+    pub objectid: u64
+    pub offset: u64
+    pub count: u32
+}
+
+pub type BtrfsParsedDataExtent = value record {
+    pub refs: u64
+    pub generation: u64
+    pub flags: u64
+    pub dataRefs: []BtrfsExtentDataRef
+    pub rawOtherTail: []byte
+}
+
+pub fn decodeDataExtentItem(payload: &[byte]): Result[BtrfsParsedDataExtent, BtrfsError] {
+    if len(payload) < 24 {
+        return Err(BtrfsError.CorruptNode)
+    }
+    let refs = getU64LE(payload, 0)
+    let gen = getU64LE(payload, 8)
+    let flags = getU64LE(payload, 16)
+    var dRefs: []BtrfsExtentDataRef = []
+    var otherTail: []byte = []
+    var cur = 24
+    while cur < len(payload) {
+        let rType = payload[cur]
+        if rType == BTRFS_EXTENT_DATA_REF_KEY {
+            if len(payload) - cur < 29 {
+                return Err(BtrfsError.CorruptNode)
+            }
+            append(mut &dRefs, BtrfsExtentDataRef{
+                root: getU64LE(payload, cur + 1),
+                objectid: getU64LE(payload, cur + 9),
+                offset: getU64LE(payload, cur + 17),
+                count: getU32LE(payload, cur + 25)
+            })
+            cur += 29
+        } else if rType == BTRFS_SHARED_DATA_REF_KEY {
+            if len(payload) - cur < 13 {
+                return Err(BtrfsError.CorruptNode)
+            }
+            for i in 0..13 { append(mut &otherTail, payload[cur + i]) }
+            cur += 13
+        } else {
+            return Err(BtrfsError.CorruptNode)
+        }
+    }
+    return Ok(BtrfsParsedDataExtent{
+        refs: refs,
+        generation: gen,
+        flags: flags,
+        dataRefs: dRefs,
+        rawOtherTail: otherTail
+    })
+}
+
+pub fn encodeDataExtentItem(refs: u64, gen: u64, dataRefs: &[BtrfsExtentDataRef], otherTail: &[byte]): []byte {
+    var sorted: []BtrfsExtentDataRef = withCapacity(len(dataRefs))
+    for r in dataRefs { append(mut &sorted, r) }
+    collections.sortBy(mut &sorted, fn(a: &BtrfsExtentDataRef, b: &BtrfsExtentDataRef): int {
+        let ha = btrfsExtentDataRefHash(a.root, a.objectid, a.offset)
+        let hb = btrfsExtentDataRefHash(b.root, b.objectid, b.offset)
+        if ha < hb { return -1 }
+        if ha > hb { return 1 }
+        return 0
+    })
+    let total = 24 + len(sorted) * 29 + len(otherTail)
+    var out = array(total, byte(0))
+    putU64LE(mut &out, 0, refs)
+    putU64LE(mut &out, 8, gen)
+    putU64LE(mut &out, 16, BTRFS_EXTENT_FLAG_DATA)
+    var cur = 24
+    for r in sorted {
+        out[cur] = BTRFS_EXTENT_DATA_REF_KEY
+        putU64LE(mut &out, cur + 1, r.root)
+        putU64LE(mut &out, cur + 9, r.objectid)
+        putU64LE(mut &out, cur + 17, r.offset)
+        putU32LE(mut &out, cur + 25, r.count)
+        cur += 29
+    }
+    for i in 0..len(otherTail) {
+        out[cur + i] = otherTail[i]
+    }
+    return out
+}
+
+pub fn encodeSkinnyMetadataItem(refs: u64, gen: u64, ownerRootId: u64): []byte {
+    // 24B btrfs_extent_item + 1B type (176) + 8B rootObjectid = 33B
+    var out = array(33, byte(0))
+    putU64LE(mut &out, 0, refs)
+    putU64LE(mut &out, 8, gen)
+    putU64LE(mut &out, 16, BTRFS_EXTENT_FLAG_TREE_BLOCK)
+    out[24] = BTRFS_TREE_BLOCK_REF_KEY
+    putU64LE(mut &out, 25, ownerRootId)
+    return out
+}
+
+pub fn encodeLegacyMetadataExtentItem(refs: u64, gen: u64, firstKey: BtrfsKey, level: byte, ownerRootId: u64): []byte {
+    // 24B btrfs_extent_item + 18B btrfs_tree_block_info (17B key + 1B level) + 1B type (176) + 8B rootObjectid = 51B
+    var out = array(51, byte(0))
+    putU64LE(mut &out, 0, refs)
+    putU64LE(mut &out, 8, gen)
+    putU64LE(mut &out, 16, BTRFS_EXTENT_FLAG_TREE_BLOCK)
+    encodeKey(mut &out, 24, firstKey)
+    out[41] = level
+    out[42] = BTRFS_TREE_BLOCK_REF_KEY
+    putU64LE(mut &out, 43, ownerRootId)
+    return out
 }
