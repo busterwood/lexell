@@ -148,6 +148,7 @@ pub const BTRFS_NEW_NODE_FLAGS: u64                 = 0x0100_0000_0000_0001
 
 pub const BTRFS_EXTENT_FLAG_DATA: u64               = 1
 pub const BTRFS_EXTENT_FLAG_TREE_BLOCK: u64         = 2
+pub const BTRFS_EXTENT_FLAG_FULL_BACKREF: u64       = 0x0100
 
 pub const BTRFS_ORPHAN_OBJECTID: u64                = 0xffff_ffff_ffff_fffb // -5ULL
 pub const BTRFS_ORPHAN_ITEM_KEY: byte               = 48
@@ -1671,12 +1672,17 @@ pub type BtrfsExtentDataRef = value record {
     pub count: u32
 }
 
+pub type BtrfsSharedDataRef = value record {
+    pub parentBytenr: u64
+    pub count: u32
+}
+
 pub type BtrfsParsedDataExtent = value record {
     pub refs: u64
     pub generation: u64
     pub flags: u64
     pub dataRefs: []BtrfsExtentDataRef
-    pub rawOtherTail: []byte
+    pub sharedRefs: []BtrfsSharedDataRef
 }
 
 pub fn decodeDataExtentItem(payload: &[byte]): Result[BtrfsParsedDataExtent, BtrfsError] {
@@ -1687,7 +1693,7 @@ pub fn decodeDataExtentItem(payload: &[byte]): Result[BtrfsParsedDataExtent, Btr
     let gen = getU64LE(payload, 8)
     let flags = getU64LE(payload, 16)
     var dRefs: []BtrfsExtentDataRef = []
-    var otherTail: []byte = []
+    var sRefs: []BtrfsSharedDataRef = []
     var cur = 24
     while cur < len(payload) {
         let rType = payload[cur]
@@ -1706,7 +1712,10 @@ pub fn decodeDataExtentItem(payload: &[byte]): Result[BtrfsParsedDataExtent, Btr
             if len(payload) - cur < 13 {
                 return Err(BtrfsError.CorruptNode)
             }
-            for i in 0..13 { append(mut &otherTail, payload[cur + i]) }
+            append(mut &sRefs, BtrfsSharedDataRef{
+                parentBytenr: getU64LE(payload, cur + 1),
+                count: getU32LE(payload, cur + 9)
+            })
             cur += 13
         } else {
             return Err(BtrfsError.CorruptNode)
@@ -1717,27 +1726,49 @@ pub fn decodeDataExtentItem(payload: &[byte]): Result[BtrfsParsedDataExtent, Btr
         generation: gen,
         flags: flags,
         dataRefs: dRefs,
-        rawOtherTail: otherTail
+        sharedRefs: sRefs
     })
 }
 
-pub fn encodeDataExtentItem(refs: u64, gen: u64, dataRefs: &[BtrfsExtentDataRef], otherTail: &[byte]): []byte {
-    var sorted: []BtrfsExtentDataRef = withCapacity(len(dataRefs))
-    for r in dataRefs { append(mut &sorted, r) }
-    collections.sortBy(mut &sorted, fn(a: &BtrfsExtentDataRef, b: &BtrfsExtentDataRef): int {
+pub fn encodeDataExtentItemFull(
+    refs: u64,
+    gen: u64,
+    dataRefs: &[BtrfsExtentDataRef],
+    sharedRefs: &[BtrfsSharedDataRef]
+): []byte {
+    var sortedD: []BtrfsExtentDataRef = withCapacity(len(dataRefs))
+    for r in dataRefs { append(mut &sortedD, r) }
+    collections.sortBy(mut &sortedD, fn(a: &BtrfsExtentDataRef, b: &BtrfsExtentDataRef): int {
         let ha = btrfsExtentDataRefHash(a.root, a.objectid, a.offset)
         let hb = btrfsExtentDataRefHash(b.root, b.objectid, b.offset)
-        if ha < hb { return -1 }
-        if ha > hb { return 1 }
+        if ha > hb { return -1 }
+        if ha < hb { return 1 }
+        if a.root > b.root { return -1 }
+        if a.root < b.root { return 1 }
+        if a.objectid > b.objectid { return -1 }
+        if a.objectid < b.objectid { return 1 }
+        if a.offset > b.offset { return -1 }
+        if a.offset < b.offset { return 1 }
         return 0
     })
-    let total = 24 + len(sorted) * 29 + len(otherTail)
+
+    var sortedS: []BtrfsSharedDataRef = withCapacity(len(sharedRefs))
+    for s in sharedRefs { append(mut &sortedS, s) }
+    collections.sortBy(mut &sortedS, fn(a: &BtrfsSharedDataRef, b: &BtrfsSharedDataRef): int {
+        if a.parentBytenr > b.parentBytenr { return -1 }
+        if a.parentBytenr < b.parentBytenr { return 1 }
+        return 0
+    })
+
+    let total = 24 + len(sortedD) * 29 + len(sortedS) * 13
     var out = array(total, byte(0))
     putU64LE(mut &out, 0, refs)
     putU64LE(mut &out, 8, gen)
     putU64LE(mut &out, 16, BTRFS_EXTENT_FLAG_DATA)
     var cur = 24
-    for r in sorted {
+    // Btrfs inline backrefs are sorted by (refType ASCENDING, offset_or_hash DESCENDING):
+    // 178 (EXTENT_DATA_REF, hash DESC) before 184 (SHARED_DATA_REF, parentBytenr DESC)!
+    for r in sortedD {
         out[cur] = BTRFS_EXTENT_DATA_REF_KEY
         putU64LE(mut &out, cur + 1, r.root)
         putU64LE(mut &out, cur + 9, r.objectid)
@@ -1745,32 +1776,176 @@ pub fn encodeDataExtentItem(refs: u64, gen: u64, dataRefs: &[BtrfsExtentDataRef]
         putU32LE(mut &out, cur + 25, r.count)
         cur += 29
     }
-    for i in 0..len(otherTail) {
-        out[cur + i] = otherTail[i]
+    for s in sortedS {
+        out[cur] = BTRFS_SHARED_DATA_REF_KEY
+        putU64LE(mut &out, cur + 1, s.parentBytenr)
+        putU32LE(mut &out, cur + 9, s.count)
+        cur += 13
+    }
+    return out
+}
+
+pub fn decodeKeyedExtentDataRefs(payload: &[byte]): Result[[]BtrfsExtentDataRef, BtrfsError] {
+    if len(payload) == 0 || (len(payload) % 28) != 0 {
+        return Err(BtrfsError.CorruptNode)
+    }
+    let n = len(payload) / 28
+    var out: []BtrfsExtentDataRef = withCapacity(n)
+    for i in 0..n {
+        let at = i * 28
+        append(mut &out, BtrfsExtentDataRef{
+            root: getU64LE(payload, at + 0),
+            objectid: getU64LE(payload, at + 8),
+            offset: getU64LE(payload, at + 16),
+            count: getU32LE(payload, at + 24)
+        })
+    }
+    return Ok(out)
+}
+
+pub fn encodeKeyedExtentDataRefs(refs: &[BtrfsExtentDataRef]): []byte {
+    var out = array(len(refs) * 28, byte(0))
+    for i in 0..len(refs) {
+        let at = i * 28
+        putU64LE(mut &out, at + 0, refs[i].root)
+        putU64LE(mut &out, at + 8, refs[i].objectid)
+        putU64LE(mut &out, at + 16, refs[i].offset)
+        putU32LE(mut &out, at + 24, refs[i].count)
+    }
+    return out
+}
+
+pub type BtrfsParsedMetaExtent = value record {
+    pub refs: u64
+    pub generation: u64
+    pub flags: u64
+    pub isFullBackref: bool
+    pub hasLegacyInfo: bool
+    pub firstKey: BtrfsKey
+    pub level: byte
+    pub treeRefs: []u64
+    pub sharedRefs: []u64
+}
+
+pub fn decodeMetaExtentItem(payload: &[byte], isSkinny: bool): Result[BtrfsParsedMetaExtent, BtrfsError] {
+    let hdrLen = if isSkinny { 24 } else { 42 }
+    if len(payload) < hdrLen {
+        return Err(BtrfsError.CorruptNode)
+    }
+    let refs = getU64LE(payload, 0)
+    let gen = getU64LE(payload, 8)
+    let flags = getU64LE(payload, 16)
+    var fk = BtrfsKey{objectid: u64(0), itemType: byte(0), offset: u64(0)}
+    var lvl = byte(0)
+    if !isSkinny {
+        fk = try decodeKey(payload, 24)
+        lvl = payload[41]
+    }
+    var tRefs: []u64 = []
+    var sRefs: []u64 = []
+    var cur = hdrLen
+    while cur < len(payload) {
+        let rType = payload[cur]
+        if rType == BTRFS_TREE_BLOCK_REF_KEY {
+            if len(payload) - cur < 9 { return Err(BtrfsError.CorruptNode) }
+            append(mut &tRefs, getU64LE(payload, cur + 1))
+            cur += 9
+        } else if rType == BTRFS_SHARED_BLOCK_REF_KEY {
+            if len(payload) - cur < 9 { return Err(BtrfsError.CorruptNode) }
+            append(mut &sRefs, getU64LE(payload, cur + 1))
+            cur += 9
+        } else {
+            return Err(BtrfsError.CorruptNode)
+        }
+    }
+    return Ok(BtrfsParsedMetaExtent{
+        refs: refs,
+        generation: gen,
+        flags: flags,
+        isFullBackref: (flags & BTRFS_EXTENT_FLAG_FULL_BACKREF) != u64(0),
+        hasLegacyInfo: !isSkinny,
+        firstKey: fk,
+        level: lvl,
+        treeRefs: tRefs,
+        sharedRefs: sRefs
+    })
+}
+
+pub fn encodeMetaExtentItemFull(
+    refs: u64,
+    gen: u64,
+    isSkinny: bool,
+    fullBackref: bool,
+    firstKey: BtrfsKey,
+    level: byte,
+    treeRefs: &[u64],
+    sharedRefs: &[u64]
+): []byte {
+    var sortedT: []u64 = withCapacity(len(treeRefs))
+    for r in treeRefs { append(mut &sortedT, r) }
+    collections.sortBy(mut &sortedT, fn(a: &u64, b: &u64): int {
+        if a > b { return -1 }
+        if a < b { return 1 }
+        return 0
+    })
+
+    var sortedS: []u64 = withCapacity(len(sharedRefs))
+    for s in sharedRefs { append(mut &sortedS, s) }
+    collections.sortBy(mut &sortedS, fn(a: &u64, b: &u64): int {
+        if a > b { return -1 }
+        if a < b { return 1 }
+        return 0
+    })
+
+    let hdrLen = if isSkinny { 24 } else { 42 }
+    let total = hdrLen + (len(sortedT) + len(sortedS)) * 9
+    var out = array(total, byte(0))
+    let extFlags = if fullBackref {
+        BTRFS_EXTENT_FLAG_TREE_BLOCK | BTRFS_EXTENT_FLAG_FULL_BACKREF
+    } else {
+        BTRFS_EXTENT_FLAG_TREE_BLOCK
+    }
+    putU64LE(mut &out, 0, refs)
+    putU64LE(mut &out, 8, gen)
+    putU64LE(mut &out, 16, extFlags)
+    if !isSkinny {
+        encodeKey(mut &out, 24, firstKey)
+        out[41] = level
+    }
+    var cur = hdrLen
+    // Btrfs inline backrefs are sorted by (refType ASCENDING, offset DESCENDING):
+    // 176 (TREE_BLOCK_REF, rootId DESC) before 182 (SHARED_BLOCK_REF, parentBytenr DESC)!
+    for r in sortedT {
+        out[cur] = BTRFS_TREE_BLOCK_REF_KEY
+        putU64LE(mut &out, cur + 1, r)
+        cur += 9
+    }
+    for s in sortedS {
+        out[cur] = BTRFS_SHARED_BLOCK_REF_KEY
+        putU64LE(mut &out, cur + 1, s)
+        cur += 9
     }
     return out
 }
 
 pub fn encodeSkinnyMetadataItem(refs: u64, gen: u64, ownerRootId: u64): []byte {
-    // 24B btrfs_extent_item + 1B type (176) + 8B rootObjectid = 33B
-    var out = array(33, byte(0))
-    putU64LE(mut &out, 0, refs)
-    putU64LE(mut &out, 8, gen)
-    putU64LE(mut &out, 16, BTRFS_EXTENT_FLAG_TREE_BLOCK)
-    out[24] = BTRFS_TREE_BLOCK_REF_KEY
-    putU64LE(mut &out, 25, ownerRootId)
-    return out
+    let t: []u64 = [ownerRootId]
+    let s: []u64 = []
+    return encodeMetaExtentItemFull(refs, gen, true, false, BtrfsKey{objectid: u64(0), itemType: byte(0), offset: u64(0)}, byte(0), &t, &s)
 }
 
 pub fn encodeLegacyMetadataExtentItem(refs: u64, gen: u64, firstKey: BtrfsKey, level: byte, ownerRootId: u64): []byte {
-    // 24B btrfs_extent_item + 18B btrfs_tree_block_info (17B key + 1B level) + 1B type (176) + 8B rootObjectid = 51B
-    var out = array(51, byte(0))
-    putU64LE(mut &out, 0, refs)
-    putU64LE(mut &out, 8, gen)
-    putU64LE(mut &out, 16, BTRFS_EXTENT_FLAG_TREE_BLOCK)
-    encodeKey(mut &out, 24, firstKey)
-    out[41] = level
-    out[42] = BTRFS_TREE_BLOCK_REF_KEY
-    putU64LE(mut &out, 43, ownerRootId)
+    let t: []u64 = [ownerRootId]
+    let s: []u64 = []
+    return encodeMetaExtentItemFull(refs, gen, false, false, firstKey, level, &t, &s)
+}
+
+pub fn encodeRootRefPayload(dirObjId: u64, sequence: u64, nameBytes: &[byte]): []byte {
+    let nLen = len(nameBytes)
+    var out = array(18 + nLen, byte(0))
+    putU64LE(mut &out, 0, dirObjId)
+    putU64LE(mut &out, 8, sequence)
+    putU16LE(mut &out, 16, u16(nLen))
+    for i in 0..nLen { out[18 + i] = nameBytes[i] }
     return out
 }

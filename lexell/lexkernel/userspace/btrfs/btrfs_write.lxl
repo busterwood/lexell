@@ -50,14 +50,17 @@ pub type AllocNodeMeta = value record {
 }
 
 pub type ExtentDelta = value closed {
-    AddTreeBlock {
+    AddTreeBlockRef {
         bytenr: u64
         level: byte
-        ownerRootId: u64
+        isShared: bool
+        ownerOrParent: u64
     }
-    FreeTreeBlock {
+    DropTreeBlockRef {
         bytenr: u64
         level: byte
+        isShared: bool
+        ownerOrParent: u64
     }
     AddDataRef {
         diskBytenr: u64
@@ -73,6 +76,17 @@ pub type ExtentDelta = value closed {
         rootId: u64
         objectid: u64
         refOffset: u64
+    }
+    AddSharedDataRef {
+        diskBytenr: u64
+        diskNumBytes: u64
+        gen: u64
+        parentBytenr: u64
+    }
+    DropSharedDataRef {
+        diskBytenr: u64
+        diskNumBytes: u64
+        parentBytenr: u64
     }
 }
 
@@ -98,6 +112,9 @@ pub type BtrfsWriteEngine = record {
     pub chunkTreeUuid: [16]byte
     pub chunkTreeLoc: fmt.TreeRootLoc
     pub chunkTreeChanged: bool
+    pub extentTreeShadow: fmt.TreeRootLoc
+    pub nextSubvolRootId: u64
+    pub uuidRngState: u64
 
     pub rootItems: FastMap[u64, fmt.BtrfsRootItem]
     pub rootItemOffsets: FastMap[u64, u64]
@@ -111,6 +128,9 @@ pub type BtrfsWriteEngine = record {
     pub pinnedFreedSpans: []FreeSpan
 
     pub allocatedNodesInTx: FastMap[u64, AllocNodeMeta]
+    pub frozenNodesInTx: FastMap[u64, bool]
+    pub fullBackrefNodes: FastMap[u64, bool]
+    pub convertedFullLeavesInTx: FastMap[u64, bool]
     pub allocatedDataInTx: FastMap[u64, u64]
     pub extentDeltas: []ExtentDelta
     pub csumOps: []CsumOp
@@ -123,6 +143,9 @@ pub fn newWriteEngine(compressMode: byte, compressLevel: int): BtrfsWriteEngine 
     let drMap: FastMap[u64, bool] = newFastMap()
     let noMap: FastMap[u64, u64] = newFastMap()
     let anMap: FastMap[u64, AllocNodeMeta] = newFastMap()
+    let fnMap: FastMap[u64, bool] = newFastMap()
+    let fbMap: FastMap[u64, bool] = newFastMap()
+    let cfMap: FastMap[u64, bool] = newFastMap()
     let adMap: FastMap[u64, u64] = newFastMap()
     return BtrfsWriteEngine{
         initialized: false,
@@ -133,6 +156,9 @@ pub fn newWriteEngine(compressMode: byte, compressLevel: int): BtrfsWriteEngine 
         chunkTreeUuid: [byte(0); 16],
         chunkTreeLoc: fmt.emptyTreeRootLoc(),
         chunkTreeChanged: false,
+        extentTreeShadow: fmt.emptyTreeRootLoc(),
+        nextSubvolRootId: fmt.BTRFS_FIRST_FREE_OBJECTID,
+        uuidRngState: 0x9e37_79b9_7f4a_7c15,
         rootItems: riMap,
         rootItemOffsets: roMap,
         treeNodeDelta: tdMap,
@@ -143,10 +169,155 @@ pub fn newWriteEngine(compressMode: byte, compressLevel: int): BtrfsWriteEngine 
         superReservedSpans: [],
         pinnedFreedSpans: [],
         allocatedNodesInTx: anMap,
+        frozenNodesInTx: fnMap,
+        fullBackrefNodes: fbMap,
+        convertedFullLeavesInTx: cfMap,
         allocatedDataInTx: adMap,
         extentDeltas: [],
         csumOps: []
     }
+}
+
+pub fn isSubvolTreeId(treeId: u64): bool {
+    return treeId == fmt.BTRFS_FS_TREE_OBJECTID ||
+           (treeId >= fmt.BTRFS_FIRST_FREE_OBJECTID && treeId <= fmt.BTRFS_LAST_FREE_OBJECTID)
+}
+
+pub fn isNodeMutableInPlace(we: &BtrfsWriteEngine, bytenr: u64): bool {
+    return we.allocatedNodesInTx.has(&bytenr) && !we.frozenNodesInTx.has(&bytenr)
+}
+
+pub fn finalizeFullBackrefLeafDataRefs(
+    we: mut &BtrfsWriteEngine,
+    nc: &bcache.NodeCache,
+    leafBytenr: u64,
+    treeId: u64
+): Result[Unit, fmt.BtrfsError] {
+    if we.convertedFullLeavesInTx.has(&leafBytenr) {
+        return Ok(Unit{})
+    }
+    let slot = match nc.dirtyNodes.get(&leafBytenr) {
+        Some(s) { s }
+        None    { return Err(fmt.BtrfsError.CorruptNode) }
+    }
+    if slot.header.level != byte(0) {
+        return Ok(Unit{})
+    }
+    we.convertedFullLeavesInTx.put(leafBytenr, true)
+    let entries = try unpackLeaf(&slot.data, &slot.header)
+    for i in 0..len(entries) {
+        let k = entries[i].key
+        if k.itemType != fmt.BTRFS_EXTENT_DATA_KEY {
+            continue
+        }
+        let fe = try fmt.decodeFileExtent(&entries[i].payload)
+        if fe.extentType == fmt.BTRFS_FILE_EXTENT_INLINE || fe.diskBytenr == u64(0) {
+            continue
+        }
+        let refOff = k.offset -% fe.extentOffset
+        append(mut &we.extentDeltas, ExtentDelta.AddSharedDataRef{
+            diskBytenr: fe.diskBytenr,
+            diskNumBytes: fe.diskNumBytes,
+            gen: fe.generation,
+            parentBytenr: leafBytenr
+        })
+        append(mut &we.extentDeltas, ExtentDelta.DropDataRef{
+            diskBytenr: fe.diskBytenr,
+            diskNumBytes: fe.diskNumBytes,
+            rootId: treeId,
+            objectid: k.objectid,
+            refOffset: refOff
+        })
+    }
+    return Ok(Unit{})
+}
+
+fn finalizeAllPendingFullBackrefLeaves(
+    we: mut &BtrfsWriteEngine,
+    nc: &bcache.NodeCache
+): Result[Unit, fmt.BtrfsError] {
+    var candBytenrs: []u64 = []
+    we.fullBackrefNodes.each(fn(bn: &u64, _: &bool) {
+        append(mut &candBytenrs, bn + u64(0))
+    })
+    for bn in candBytenrs {
+        match we.allocatedNodesInTx.get(&bn) {
+            Some(meta) {
+                if meta.level == byte(0) && !we.convertedFullLeavesInTx.has(&bn) {
+                    try finalizeFullBackrefLeafDataRefs(we, nc, bn, meta.treeId)
+                }
+            }
+            None {}
+        }
+    }
+    return Ok(Unit{})
+}
+
+pub fn freezeSubvolAllocatedNodes(
+    we: mut &BtrfsWriteEngine,
+    nc: &bcache.NodeCache,
+    rootId: u64
+): Result[Unit, fmt.BtrfsError] {
+    var toFreeze: []u64 = []
+    var toConvertLeaves: []u64 = []
+    we.allocatedNodesInTx.each(fn(bn: &u64, meta: &AllocNodeMeta) {
+        if meta.treeId == rootId {
+            let bVal = bn + u64(0)
+            append(mut &toFreeze, bVal)
+            if meta.level == byte(0) && we.fullBackrefNodes.has(&bVal) {
+                append(mut &toConvertLeaves, bVal)
+            }
+        }
+    })
+    for lbn in toConvertLeaves {
+        try finalizeFullBackrefLeafDataRefs(we, nc, lbn, rootId)
+    }
+    for bn in toFreeze {
+        we.frozenNodesInTx.put(bn, true)
+    }
+    return Ok(Unit{})
+}
+
+pub fn allocNextSubvolRootId(we: mut &BtrfsWriteEngine): Result[u64, fmt.BtrfsError] {
+    var maxId = we.nextSubvolRootId
+    if maxId < fmt.BTRFS_FIRST_FREE_OBJECTID {
+        maxId = fmt.BTRFS_FIRST_FREE_OBJECTID
+    }
+    we.rootItems.each(fn(rid: &u64, _: &fmt.BtrfsRootItem) {
+        let v = rid + u64(0)
+        if v >= fmt.BTRFS_FIRST_FREE_OBJECTID && v <= fmt.BTRFS_LAST_FREE_OBJECTID && v >= maxId {
+            maxId = v + u64(1)
+        }
+    })
+    if maxId > fmt.BTRFS_LAST_FREE_OBJECTID {
+        return Err(fmt.BtrfsError.NoSpace)
+    }
+    we.nextSubvolRootId = maxId + u64(1)
+    return Ok(maxId)
+}
+
+fn splitMix64Mix(x: u64): u64 {
+    var z = x
+    z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) *% 0x94d049bb133111eb
+    return z ^ (z >> 31)
+}
+
+pub fn generateUuidV4(we: mut &BtrfsWriteEngine, sb: &fmt.BtrfsSuperBlock): [16]byte {
+    let mono = u64(time.monotonicNs())
+    var seed = we.uuidRngState ^ mono ^ fmt.getU64LE(&sb.fsid[..], 0) ^ (we.transid *% 0x517cc1b727220a95)
+    seed = seed +% 0x9e3779b97f4a7c15
+    let lo = splitMix64Mix(seed)
+    seed = seed +% 0x9e3779b97f4a7c15
+    let hi = splitMix64Mix(seed)
+    we.uuidRngState = seed
+    var out: [16]byte = [byte(0); 16]
+    fmt.putU64LE(mut &out[..], 0, lo)
+    fmt.putU64LE(mut &out[..], 8, hi)
+    // RFC 4122 version 4 & variant 10xx
+    out[6] = (out[6] & byte(0x0f)) | byte(0x40)
+    out[8] = (out[8] & byte(0x3f)) | byte(0x80)
+    return out
 }
 
 pub fn nowTimespec(): fmt.BtrfsTimespec {
@@ -446,6 +617,7 @@ pub fn ensureInitialized(
 
     we.blockGroups = rawBgs
     we.superReservedSpans = computeSuperReservedLogicalSpans(chunks)
+    we.extentTreeShadow = extentTree
     we.initialized = true
     return Ok(Unit{})
 }
@@ -464,6 +636,7 @@ pub fn beginTxIfNeeded(
         return Err(fmt.BtrfsError.ReadOnly)
     }
     try ensureInitialized(we, dev, sb, chunks, nc, extentTree, devTree, blockGroupTree)
+    we.extentTreeShadow = extentTree
     if !we.activeTx {
         we.activeTx = true
         we.transid = sb.generation + u64(1)
@@ -472,6 +645,9 @@ pub fn beginTxIfNeeded(
         we.dirtyRootIds.clear()
         we.pinnedFreedSpans = []
         we.allocatedNodesInTx.clear()
+        we.frozenNodesInTx.clear()
+        we.fullBackrefNodes.clear()
+        we.convertedFullLeavesInTx.clear()
         we.allocatedDataInTx.clear()
         we.extentDeltas = []
         we.csumOps = []
@@ -494,9 +670,9 @@ pub fn writeLogicalAllStripes(
 
 // ---------------------------------------------------------------- Leaf / Internal Node Unpack, Pack & Split
 
-type LeafEntry = value record {
-    key: fmt.BtrfsKey
-    payload: []byte
+pub type LeafEntry = value record {
+    pub key: fmt.BtrfsKey
+    pub payload: []byte
 }
 
 fn leafRequiredBytes(entries: &[LeafEntry]): int {
@@ -507,7 +683,7 @@ fn leafRequiredBytes(entries: &[LeafEntry]): int {
     return sum
 }
 
-fn unpackLeaf(nodeData: &[byte], hdr: &fmt.BtrfsHeader): Result[[]LeafEntry, fmt.BtrfsError] {
+pub fn unpackLeaf(nodeData: &[byte], hdr: &fmt.BtrfsHeader): Result[[]LeafEntry, fmt.BtrfsError] {
     let n = int(hdr.nritems)
     var out: []LeafEntry = withCapacity(n + 2)
     for i in 0..n {
@@ -521,22 +697,28 @@ fn unpackLeaf(nodeData: &[byte], hdr: &fmt.BtrfsHeader): Result[[]LeafEntry, fmt
     return Ok(out)
 }
 
-fn makeNodeHeader(
+fn makeNodeHeaderFull(
     sb: &fmt.BtrfsSuperBlock,
     chunkTreeUuid: &[byte],
     bytenr: u64,
     transid: u64,
     ownerRootId: u64,
     nritems: int,
-    level: byte
+    level: byte,
+    fullBackref: bool
 ): fmt.BtrfsHeader {
     var cUuid: [16]byte = [byte(0); 16]
     for i in 0..16 { cUuid[i] = chunkTreeUuid[i] }
+    let hdrFlags = if fullBackref {
+        fmt.BTRFS_NEW_NODE_FLAGS | fmt.BTRFS_HEADER_FLAG_RELOC
+    } else {
+        fmt.BTRFS_NEW_NODE_FLAGS
+    }
     return fmt.BtrfsHeader{
         csum: [byte(0); 32],
         fsid: sb.expectedNodeFsid(),
         bytenr: bytenr,
-        flags: fmt.BTRFS_NEW_NODE_FLAGS,
+        flags: hdrFlags,
         chunkTreeUuid: cUuid,
         generation: transid,
         owner: ownerRootId,
@@ -545,17 +727,18 @@ fn makeNodeHeader(
     }
 }
 
-type PackedNodeResult = value record {
-    hdr: fmt.BtrfsHeader
-    raw: []byte
+pub type PackedNodeResult = value record {
+    pub hdr: fmt.BtrfsHeader
+    pub raw: []byte
 }
 
-fn packLeafNode(
+pub fn packLeafNodeFull(
     sb: &fmt.BtrfsSuperBlock,
     chunkTreeUuid: &[byte],
     bytenr: u64,
     transid: u64,
     ownerRootId: u64,
+    fullBackref: bool,
     entries: &[LeafEntry]
 ): Result[PackedNodeResult, fmt.BtrfsError] {
     let nodesize = int(sb.nodesize)
@@ -563,7 +746,7 @@ fn packLeafNode(
         return Err(fmt.BtrfsError.CorruptNode)
     }
     var raw = array(nodesize, byte(0))
-    let hdr = makeNodeHeader(sb, chunkTreeUuid, bytenr, transid, ownerRootId, len(entries), byte(0))
+    let hdr = makeNodeHeaderFull(sb, chunkTreeUuid, bytenr, transid, ownerRootId, len(entries), byte(0), fullBackref)
     fmt.encodeHeader(mut &raw, &hdr)
 
     var dataEnd = nodesize
@@ -581,6 +764,17 @@ fn packLeafNode(
         fmt.encodeItem(mut &raw, fmt.BTRFS_HEADER_SIZE + i * fmt.BTRFS_ITEM_SIZE, it)
     }
     return Ok(PackedNodeResult{hdr: hdr, raw: raw})
+}
+
+pub fn packLeafNode(
+    sb: &fmt.BtrfsSuperBlock,
+    chunkTreeUuid: &[byte],
+    bytenr: u64,
+    transid: u64,
+    ownerRootId: u64,
+    entries: &[LeafEntry]
+): Result[PackedNodeResult, fmt.BtrfsError] {
+    return packLeafNodeFull(sb, chunkTreeUuid, bytenr, transid, ownerRootId, false, entries)
 }
 
 fn cloneLeafEntry(e: &LeafEntry): LeafEntry {
@@ -645,7 +839,7 @@ fn splitLeafEntries(entries: &[LeafEntry], nodesize: int): Result[[][]LeafEntry,
     return Ok(groups)
 }
 
-fn unpackInternal(nodeData: &[byte], hdr: &fmt.BtrfsHeader): Result[[]fmt.BtrfsKeyPtr, fmt.BtrfsError] {
+pub fn unpackInternal(nodeData: &[byte], hdr: &fmt.BtrfsHeader): Result[[]fmt.BtrfsKeyPtr, fmt.BtrfsError] {
     let n = int(hdr.nritems)
     var out: []fmt.BtrfsKeyPtr = withCapacity(n + 2)
     for i in 0..n {
@@ -655,7 +849,30 @@ fn unpackInternal(nodeData: &[byte], hdr: &fmt.BtrfsHeader): Result[[]fmt.BtrfsK
     return Ok(out)
 }
 
-fn packInternalNode(
+pub fn packInternalNodeFull(
+    sb: &fmt.BtrfsSuperBlock,
+    chunkTreeUuid: &[byte],
+    bytenr: u64,
+    transid: u64,
+    ownerRootId: u64,
+    level: byte,
+    fullBackref: bool,
+    ptrs: &[fmt.BtrfsKeyPtr]
+): Result[PackedNodeResult, fmt.BtrfsError] {
+    let nodesize = int(sb.nodesize)
+    if fmt.BTRFS_HEADER_SIZE + len(ptrs) * fmt.BTRFS_KEY_PTR_SIZE > nodesize {
+        return Err(fmt.BtrfsError.CorruptNode)
+    }
+    var raw = array(nodesize, byte(0))
+    let hdr = makeNodeHeaderFull(sb, chunkTreeUuid, bytenr, transid, ownerRootId, len(ptrs), level, fullBackref)
+    fmt.encodeHeader(mut &raw, &hdr)
+    for i in 0..len(ptrs) {
+        fmt.encodeKeyPtr(mut &raw, fmt.BTRFS_HEADER_SIZE + i * fmt.BTRFS_KEY_PTR_SIZE, ptrs[i])
+    }
+    return Ok(PackedNodeResult{hdr: hdr, raw: raw})
+}
+
+pub fn packInternalNode(
     sb: &fmt.BtrfsSuperBlock,
     chunkTreeUuid: &[byte],
     bytenr: u64,
@@ -664,17 +881,7 @@ fn packInternalNode(
     level: byte,
     ptrs: &[fmt.BtrfsKeyPtr]
 ): Result[PackedNodeResult, fmt.BtrfsError] {
-    let nodesize = int(sb.nodesize)
-    if fmt.BTRFS_HEADER_SIZE + len(ptrs) * fmt.BTRFS_KEY_PTR_SIZE > nodesize {
-        return Err(fmt.BtrfsError.CorruptNode)
-    }
-    var raw = array(nodesize, byte(0))
-    let hdr = makeNodeHeader(sb, chunkTreeUuid, bytenr, transid, ownerRootId, len(ptrs), level)
-    fmt.encodeHeader(mut &raw, &hdr)
-    for i in 0..len(ptrs) {
-        fmt.encodeKeyPtr(mut &raw, fmt.BTRFS_HEADER_SIZE + i * fmt.BTRFS_KEY_PTR_SIZE, ptrs[i])
-    }
-    return Ok(PackedNodeResult{hdr: hdr, raw: raw})
+    return packInternalNodeFull(sb, chunkTreeUuid, bytenr, transid, ownerRootId, level, false, ptrs)
 }
 
 // ---------------------------------------------------------------- Block & Dynamic Chunk Allocator
@@ -836,8 +1043,15 @@ fn carveChunkPhysical(
     return None
 }
 
-// Forward-friendly helper: allocates 1 metadata block from existing BGs (used for CHUNK_TREE / DEV_TREE during chunk growth)
-fn allocRawMetaBlockNoGrow(we: mut &BtrfsWriteEngine, sb: &fmt.BtrfsSuperBlock, ownerTreeId: u64, level: byte): Result[u64, fmt.BtrfsError] {
+fn allocRawMetaBlockWithRef(
+    we: mut &BtrfsWriteEngine,
+    sb: &fmt.BtrfsSuperBlock,
+    ownerTreeId: u64,
+    level: byte,
+    inIsShared: bool,
+    inVal: u64,
+    isFull: bool
+): Result[u64, fmt.BtrfsError] {
     let nodeSz = u64(sb.nodesize)
     let wantFlag = if ownerTreeId == fmt.BTRFS_CHUNK_TREE_OBJECTID {
         fmt.BTRFS_BLOCK_GROUP_SYSTEM
@@ -849,32 +1063,102 @@ fn allocRawMetaBlockNoGrow(we: mut &BtrfsWriteEngine, sb: &fmt.BtrfsSuperBlock, 
         None    { return Err(fmt.BtrfsError.NoSpace) }
     }
     we.allocatedNodesInTx.put(bytenr, AllocNodeMeta{treeId: ownerTreeId, level: level})
+    if isFull {
+        we.fullBackrefNodes.put(bytenr, true)
+    }
     bumpTreeNodeCountDelta(we, ownerTreeId, 1)
-    append(mut &we.extentDeltas, ExtentDelta.AddTreeBlock{
+    append(mut &we.extentDeltas, ExtentDelta.AddTreeBlockRef{
         bytenr: bytenr,
         level: level,
-        ownerRootId: ownerTreeId
+        isShared: inIsShared,
+        ownerOrParent: inVal
     })
     return Ok(bytenr)
 }
 
-fn freeTreeNodeBlock(we: mut &BtrfsWriteEngine, nc: mut &bcache.NodeCache, sb: &fmt.BtrfsSuperBlock, ownerTreeId: u64, bytenr: u64, level: byte) {
+fn replaceNodeIncomingRef(
+    we: mut &BtrfsWriteEngine,
+    bytenr: u64,
+    level: byte,
+    oldIsShared: bool,
+    oldVal: u64,
+    newIsShared: bool,
+    newVal: u64
+) {
+    if oldIsShared == newIsShared && oldVal == newVal {
+        return
+    }
+    for i in 0..len(we.extentDeltas) {
+        let matched = match we.extentDeltas[i] {
+            ExtentDelta.AddTreeBlockRef(b, _, isSh, ow) {
+                b == bytenr && isSh == oldIsShared && ow == oldVal
+            }
+            ExtentDelta.DropTreeBlockRef(_, _, _, _)  { false }
+            ExtentDelta.AddDataRef(_, _, _, _, _, _)  { false }
+            ExtentDelta.DropDataRef(_, _, _, _, _)    { false }
+            ExtentDelta.AddSharedDataRef(_, _, _, _)  { false }
+            ExtentDelta.DropSharedDataRef(_, _, _)    { false }
+        }
+        if matched {
+            we.extentDeltas[i] = ExtentDelta.AddTreeBlockRef{
+                bytenr: bytenr,
+                level: level,
+                isShared: newIsShared,
+                ownerOrParent: newVal
+            }
+            return
+        }
+    }
+    append(mut &we.extentDeltas, ExtentDelta.AddTreeBlockRef{
+        bytenr: bytenr,
+        level: level,
+        isShared: newIsShared,
+        ownerOrParent: newVal
+    })
+    append(mut &we.extentDeltas, ExtentDelta.DropTreeBlockRef{
+        bytenr: bytenr,
+        level: level,
+        isShared: oldIsShared,
+        ownerOrParent: oldVal
+    })
+}
+
+/// Frees an exclusive node (`isNodeMutableInPlace == true`, `refs == 1`) or drops an incoming
+/// `TREE_BLOCK_REF(treeId)` / `SHARED_BLOCK_REF(parentBytenr)` on a committed/shared node
+/// (freeing disk blocks ONLY when `totalRefs == 1`).
+fn dropIncomingRefOnBlock(
+    we: mut &BtrfsWriteEngine,
+    nc: mut &bcache.NodeCache,
+    sb: &fmt.BtrfsSuperBlock,
+    ownerTreeId: u64,
+    bytenr: u64,
+    level: byte,
+    incomingIsShared: bool,
+    incomingOwnerOrParent: u64,
+    totalRefs: u64
+) {
     let nodeSz = u64(sb.nodesize)
     bumpTreeNodeCountDelta(we, ownerTreeId, -1)
 
-    if we.allocatedNodesInTx.has(&bytenr) {
-        // Allocated earlier in the SAME transaction: cancel its pending AddTreeBlock delta & return directly to diskFree!
+    if isNodeMutableInPlace(we, bytenr) {
+        // Exclusive node allocated earlier in this transaction: cancel its AddTreeBlockRef and return directly to diskFree!
         let _rm = we.allocatedNodesInTx.remove(&bytenr)
+        let _rmFb = we.fullBackrefNodes.remove(&bytenr)
+        let _rmCf = we.convertedFullLeavesInTx.remove(&bytenr)
         nc.removeDirtyNode(bytenr)
         var filtered: []ExtentDelta = withCapacity(len(we.extentDeltas))
         var removedOne = false
         for i in 0..len(we.extentDeltas) {
             let d = we.extentDeltas[i]
             let isMatch = match d {
-                ExtentDelta.AddTreeBlock(b, _, _)        { !removedOne && b == bytenr }
-                ExtentDelta.FreeTreeBlock(_, _)          { false }
-                ExtentDelta.AddDataRef(_, _, _, _, _, _) { false }
-                ExtentDelta.DropDataRef(_, _, _, _, _)   { false }
+                ExtentDelta.AddTreeBlockRef(b, _, isSh, ow) {
+                    !removedOne && b == bytenr && isSh == incomingIsShared && ow == incomingOwnerOrParent
+                }
+                ExtentDelta.DropTreeBlockRef(_, _, _, _)    { false }
+                ExtentDelta.AddDataRef(_, _, _, _, _, _)    { false }
+                ExtentDelta.DropDataRef(_, _, _, _, _)      { false }
+                ExtentDelta.AddSharedDataRef(_, _, _, _)    { false }
+                ExtentDelta.DropSharedDataRef(_, _, _)      { false }
             }
             if isMatch {
                 removedOne = true
@@ -894,21 +1178,168 @@ fn freeTreeNodeBlock(we: mut &BtrfsWriteEngine, nc: mut &bcache.NodeCache, sb: &
         return
     }
 
-    // Committed tree block from an older generation: pin in `pinnedFreedSpans` for this tx and queue FreeTreeBlock!
-    nc.invalidateNode(bytenr)
-    insertFreeSpan(mut &we.pinnedFreedSpans, bytenr, nodeSz)
-    let bgIdx = findBgIndexForLogical(&we.blockGroups, bytenr)
-    if bgIdx >= 0 {
-        insertFreeSpan(mut &we.blockGroups[bgIdx].diskFree, bytenr, nodeSz)
-        if we.blockGroups[bgIdx].used >= nodeSz {
-            we.blockGroups[bgIdx].used -= nodeSz
+    if totalRefs <= u64(1) {
+        let wasBornInTx = we.allocatedNodesInTx.has(&bytenr)
+        let _rmA = we.allocatedNodesInTx.remove(&bytenr)
+        let _rmF = we.frozenNodesInTx.remove(&bytenr)
+        let _rmFb = we.fullBackrefNodes.remove(&bytenr)
+        let _rmCf = we.convertedFullLeavesInTx.remove(&bytenr)
+        nc.removeDirtyNode(bytenr)
+        nc.invalidateNode(bytenr)
+        let bgIdx = findBgIndexForLogical(&we.blockGroups, bytenr)
+        if bgIdx >= 0 {
+            insertFreeSpan(mut &we.blockGroups[bgIdx].diskFree, bytenr, nodeSz)
+            if we.blockGroups[bgIdx].used >= nodeSz {
+                we.blockGroups[bgIdx].used -= nodeSz
+            }
+            we.blockGroups[bgIdx].dirtyBg = true
         }
-        we.blockGroups[bgIdx].dirtyBg = true
+        if wasBornInTx {
+            // Node was allocated, frozen, and freed all within this uncommitted transaction -> strip all pending block deltas!
+            var cleaned: []ExtentDelta = withCapacity(len(we.extentDeltas))
+            for i in 0..len(we.extentDeltas) {
+                let d = we.extentDeltas[i]
+                let touchesDead = match d {
+                    ExtentDelta.AddTreeBlockRef(b, _, _, _)  { b == bytenr }
+                    ExtentDelta.DropTreeBlockRef(b, _, _, _) { b == bytenr }
+                    ExtentDelta.AddDataRef(_, _, _, _, _, _) { false }
+                    ExtentDelta.DropDataRef(_, _, _, _, _)   { false }
+                    ExtentDelta.AddSharedDataRef(_, _, _, _) { false }
+                    ExtentDelta.DropSharedDataRef(_, _, _)   { false }
+                }
+                if !touchesDead {
+                    append(mut &cleaned, d)
+                }
+            }
+            we.extentDeltas = cleaned
+            return
+        }
+        // Committed block from an earlier generation: pin for the rest of this tx!
+        insertFreeSpan(mut &we.pinnedFreedSpans, bytenr, nodeSz)
     }
-    append(mut &we.extentDeltas, ExtentDelta.FreeTreeBlock{
+
+    append(mut &we.extentDeltas, ExtentDelta.DropTreeBlockRef{
         bytenr: bytenr,
-        level: level
+        level: level,
+        isShared: incomingIsShared,
+        ownerOrParent: incomingOwnerOrParent
     })
+}
+
+fn freeExclusiveTxNode(we: mut &BtrfsWriteEngine, nc: mut &bcache.NodeCache, sb: &fmt.BtrfsSuperBlock, ownerTreeId: u64, bytenr: u64, level: byte) {
+    dropIncomingRefOnBlock(we, nc, sb, ownerTreeId, bytenr, level, false, ownerTreeId, u64(1))
+}
+
+type LiveTreeBlockState = value record {
+    totalRefs: u64
+    hasOwnerTreeRef: bool
+}
+
+fn addUniqueU64(vec: mut &[]u64, v: u64) {
+    for i in 0..len(vec) {
+        if vec[i] == v { return }
+    }
+    append(vec, v)
+}
+
+fn removeOnceU64(vec: mut &[]u64, v: u64) {
+    var next: []u64 = withCapacity(len(vec))
+    var removed = false
+    for i in 0..len(vec) {
+        if !removed && vec[i] == v {
+            removed = true
+        } else {
+            append(mut &next, vec[i])
+        }
+    }
+    let _old = replace(vec, next)
+}
+
+/// Computes the exact live `{TREE_BLOCK_REF, SHARED_BLOCK_REF}` refcount of `bytenr` by reading
+/// `we.extentTreeShadow` (inline + keyed items) and folding all pending `we.extentDeltas`.
+fn queryLiveTreeBlockState(
+    we: &BtrfsWriteEngine,
+    nc: mut &bcache.NodeCache,
+    dev: mut &bdev.BtrfsDevice,
+    chunks: &bdev.BtrfsChunkMap,
+    sb: &fmt.BtrfsSuperBlock,
+    treeId: u64,
+    bytenr: u64,
+    level: byte,
+    nodeOwner: u64
+): Result[LiveTreeBlockState, fmt.BtrfsError] {
+    if !isSubvolTreeId(treeId) || !we.extentTreeShadow.present {
+        return Ok(LiveTreeBlockState{totalRefs: u64(1), hasOwnerTreeRef: nodeOwner == treeId})
+    }
+
+    let isSkinny = (sb.incompatFlags & fmt.BTRFS_FEATURE_INCOMPAT_SKINNY_METADATA) != u64(0)
+    var treeRefs: []u64 = []
+    var sharedRefs: []u64 = []
+
+    let mainKey = if isSkinny {
+        fmt.BtrfsKey{objectid: bytenr, itemType: fmt.BTRFS_METADATA_ITEM_KEY, offset: u64(level)}
+    } else {
+        fmt.BtrfsKey{objectid: bytenr, itemType: fmt.BTRFS_EXTENT_ITEM_KEY, offset: u64(sb.nodesize)}
+    }
+    match try btree.searchExact(nc, dev, chunks, we.extentTreeShadow.bytenr, we.extentTreeShadow.level, mainKey) {
+        Some(pay) {
+            let parsed = try fmt.decodeMetaExtentItem(&pay, isSkinny)
+            for r in parsed.treeRefs { addUniqueU64(mut &treeRefs, r) }
+            for s in parsed.sharedRefs { addUniqueU64(mut &sharedRefs, s) }
+        }
+        None {}
+    }
+
+    // Include any keyed overflow 176 / 182 backrefs in EXTENT_TREE
+    try btree.scanRange(
+        nc,
+        dev,
+        chunks,
+        we.extentTreeShadow.bytenr,
+        we.extentTreeShadow.level,
+        fmt.BtrfsKey{objectid: bytenr, itemType: fmt.BTRFS_TREE_BLOCK_REF_KEY, offset: u64(0)},
+        fmt.BtrfsKey{objectid: bytenr, itemType: fmt.BTRFS_SHARED_BLOCK_REF_KEY, offset: fmt.BTRFS_MAX_U64},
+        fn(k: fmt.BtrfsKey, _p: &[byte]): Result[bool, fmt.BtrfsError] {
+            if k.itemType == fmt.BTRFS_TREE_BLOCK_REF_KEY {
+                addUniqueU64(mut &treeRefs, k.offset)
+            } else if k.itemType == fmt.BTRFS_SHARED_BLOCK_REF_KEY {
+                addUniqueU64(mut &sharedRefs, k.offset)
+            }
+            return Ok(true)
+        }
+    )
+
+    // Fold pending intra-transaction deltas
+    for i in 0..len(we.extentDeltas) {
+        match we.extentDeltas[i] {
+            ExtentDelta.AddTreeBlockRef(b, _, isSh, ow) {
+                if b == bytenr {
+                    if isSh { addUniqueU64(mut &sharedRefs, ow) } else { addUniqueU64(mut &treeRefs, ow) }
+                }
+            }
+            ExtentDelta.DropTreeBlockRef(b, _, isSh, ow) {
+                if b == bytenr {
+                    if isSh { removeOnceU64(mut &sharedRefs, ow) } else { removeOnceU64(mut &treeRefs, ow) }
+                }
+            }
+            ExtentDelta.AddDataRef(_, _, _, _, _, _) {}
+            ExtentDelta.DropDataRef(_, _, _, _, _)   {}
+            ExtentDelta.AddSharedDataRef(_, _, _, _) {}
+            ExtentDelta.DropSharedDataRef(_, _, _)   {}
+        }
+    }
+
+    let tot = u64(len(treeRefs) + len(sharedRefs))
+    let effTot = if tot == u64(0) { u64(1) } else { tot }
+    var hasOw = false
+    for i in 0..len(treeRefs) {
+        if treeRefs[i] == nodeOwner { hasOw = true; break }
+    }
+    return Ok(LiveTreeBlockState{totalRefs: effTot, hasOwnerTreeRef: hasOw})
+}
+
+pub fn markTreeDirtyPublic(we: mut &BtrfsWriteEngine, treeId: u64) {
+    markTreeDirty(we, treeId)
 }
 
 // ---------------------------------------------------------------- Path-CoW B-Tree Mutator
@@ -962,7 +1393,33 @@ fn bsearchPtrsFloor(ptrs: &[fmt.BtrfsKeyPtr], key: fmt.BtrfsKey): int {
     return if best < 0 { 0 } else { best }
 }
 
-fn allocMetaBlockWithOptionalGrow(
+pub fn allocMetaBlockWithIncomingRef(
+    we: mut &BtrfsWriteEngine,
+    dev: mut &bdev.BtrfsDevice,
+    sb: mut &fmt.BtrfsSuperBlock,
+    chunks: mut &bdev.BtrfsChunkMap,
+    nc: mut &bcache.NodeCache,
+    devTreeLoc: mut &fmt.TreeRootLoc,
+    ownerTreeId: u64,
+    level: byte,
+    inIsShared: bool,
+    inVal: u64,
+    isFull: bool,
+    allowGrow: bool
+): Result[u64, fmt.BtrfsError] {
+    match allocRawMetaBlockWithRef(we, sb, ownerTreeId, level, inIsShared, inVal, isFull) {
+        Ok(b)  { return Ok(b) }
+        Err(e) {
+            if !allowGrow || e != fmt.BtrfsError.NoSpace || ownerTreeId == fmt.BTRFS_CHUNK_TREE_OBJECTID {
+                return Err(e)
+            }
+        }
+    }
+    try growDynamicChunk(we, dev, sb, chunks, nc, devTreeLoc, false, u64(4 * 1024 * 1024))
+    return allocRawMetaBlockWithRef(we, sb, ownerTreeId, level, inIsShared, inVal, isFull)
+}
+
+pub fn allocMetaBlockWithOptionalGrow(
     we: mut &BtrfsWriteEngine,
     dev: mut &bdev.BtrfsDevice,
     sb: mut &fmt.BtrfsSuperBlock,
@@ -973,16 +1430,189 @@ fn allocMetaBlockWithOptionalGrow(
     level: byte,
     allowGrow: bool
 ): Result[u64, fmt.BtrfsError] {
-    match allocRawMetaBlockNoGrow(we, sb, ownerTreeId, level) {
-        Ok(b)  { return Ok(b) }
-        Err(e) {
-            if !allowGrow || e != fmt.BtrfsError.NoSpace || ownerTreeId == fmt.BTRFS_CHUNK_TREE_OBJECTID {
-                return Err(e)
+    return allocMetaBlockWithIncomingRef(we, dev, sb, chunks, nc, devTreeLoc, ownerTreeId, level, false, ownerTreeId, false, allowGrow)
+}
+
+fn anyChildNeedsFullBackref(
+    nc: mut &bcache.NodeCache,
+    dev: mut &bdev.BtrfsDevice,
+    chunks: &bdev.BtrfsChunkMap,
+    treeId: u64,
+    ptrs: &[fmt.BtrfsKeyPtr]
+): Result[bool, fmt.BtrfsError] {
+    if !isSubvolTreeId(treeId) {
+        return Ok(false)
+    }
+    for i in 0..len(ptrs) {
+        let cSlot = try nc.getOrLoadNode(dev, chunks, ptrs[i].blockptr)
+        let cHdr = nc.slots[cSlot].header
+        if cHdr.owner != treeId || (cHdr.flags & fmt.BTRFS_HEADER_FLAG_RELOC) != u64(0) {
+            return Ok(true)
+        }
+    }
+    return Ok(false)
+}
+
+fn emitInternalChildrenCowDeltas(
+    we: mut &BtrfsWriteEngine,
+    oldBytenr: u64,
+    oldOwner: u64,
+    oldBeforeUsesOwner: bool,
+    oldAfterUsesOwner: bool,
+    totalRefs: u64,
+    newBytenr: u64,
+    newOwner: u64,
+    newIsFull: bool,
+    childLevel: byte,
+    ptrs: &[fmt.BtrfsKeyPtr]
+) {
+    let oldIsShared = !oldBeforeUsesOwner
+    let oldVal = if oldBeforeUsesOwner { oldOwner } else { oldBytenr }
+    let newIsShared = newIsFull
+    let newVal = if newIsFull { newBytenr } else { newOwner }
+
+    if totalRefs <= u64(1) {
+        if newIsShared == oldIsShared && newVal == oldVal {
+            return
+        }
+        for i in 0..len(ptrs) {
+            let childBn = ptrs[i].blockptr
+            append(mut &we.extentDeltas, ExtentDelta.AddTreeBlockRef{
+                bytenr: childBn,
+                level: childLevel,
+                isShared: newIsShared,
+                ownerOrParent: newVal
+            })
+            append(mut &we.extentDeltas, ExtentDelta.DropTreeBlockRef{
+                bytenr: childBn,
+                level: childLevel,
+                isShared: oldIsShared,
+                ownerOrParent: oldVal
+            })
+        }
+        return
+    }
+
+    let remIsShared = !oldAfterUsesOwner
+    let remVal = if oldAfterUsesOwner { oldOwner } else { oldBytenr }
+
+    for i in 0..len(ptrs) {
+        let childBn = ptrs[i].blockptr
+        if remIsShared == oldIsShared && remVal == oldVal {
+            append(mut &we.extentDeltas, ExtentDelta.AddTreeBlockRef{
+                bytenr: childBn,
+                level: childLevel,
+                isShared: newIsShared,
+                ownerOrParent: newVal
+            })
+        } else if newIsShared == oldIsShared && newVal == oldVal {
+            append(mut &we.extentDeltas, ExtentDelta.AddTreeBlockRef{
+                bytenr: childBn,
+                level: childLevel,
+                isShared: remIsShared,
+                ownerOrParent: remVal
+            })
+        } else {
+            append(mut &we.extentDeltas, ExtentDelta.AddTreeBlockRef{
+                bytenr: childBn,
+                level: childLevel,
+                isShared: remIsShared,
+                ownerOrParent: remVal
+            })
+            append(mut &we.extentDeltas, ExtentDelta.AddTreeBlockRef{
+                bytenr: childBn,
+                level: childLevel,
+                isShared: newIsShared,
+                ownerOrParent: newVal
+            })
+            append(mut &we.extentDeltas, ExtentDelta.DropTreeBlockRef{
+                bytenr: childBn,
+                level: childLevel,
+                isShared: oldIsShared,
+                ownerOrParent: oldVal
+            })
+        }
+    }
+}
+
+fn emitLeafDataCowDeltas(
+    we: mut &BtrfsWriteEngine,
+    treeId: u64,
+    oldLeafBytenr: u64,
+    oldOwner: u64,
+    oldBeforeUsesOwner: bool,
+    oldAfterUsesOwner: bool,
+    totalRefs: u64,
+    origEntries: &[LeafEntry]
+): Result[Unit, fmt.BtrfsError] {
+    if totalRefs <= u64(1) && oldBeforeUsesOwner && oldOwner == treeId {
+        // Exclusive State-1 leaf owned by `treeId` -> 0 child data backref changes
+        return Ok(Unit{})
+    }
+
+    for i in 0..len(origEntries) {
+        let k = origEntries[i].key
+        if k.itemType != fmt.BTRFS_EXTENT_DATA_KEY {
+            continue
+        }
+        let fe = try fmt.decodeFileExtent(&origEntries[i].payload)
+        if fe.extentType == fmt.BTRFS_FILE_EXTENT_INLINE || fe.diskBytenr == u64(0) {
+            continue
+        }
+        let refOff = k.offset -% fe.extentOffset
+
+        if totalRefs <= u64(1) {
+            // `oldLeafBytenr` was freed; replace its old data ref with DataRef(treeId)
+            if !(oldBeforeUsesOwner && oldOwner == treeId) {
+                append(mut &we.extentDeltas, ExtentDelta.AddDataRef{
+                    diskBytenr: fe.diskBytenr,
+                    diskNumBytes: fe.diskNumBytes,
+                    gen: fe.generation,
+                    rootId: treeId,
+                    objectid: k.objectid,
+                    refOffset: refOff
+                })
+                if oldBeforeUsesOwner {
+                    append(mut &we.extentDeltas, ExtentDelta.DropDataRef{
+                        diskBytenr: fe.diskBytenr,
+                        diskNumBytes: fe.diskNumBytes,
+                        rootId: oldOwner,
+                        objectid: k.objectid,
+                        refOffset: refOff
+                    })
+                } else {
+                    append(mut &we.extentDeltas, ExtentDelta.DropSharedDataRef{
+                        diskBytenr: fe.diskBytenr,
+                        diskNumBytes: fe.diskNumBytes,
+                        parentBytenr: oldLeafBytenr
+                    })
+                }
+            }
+        } else {
+            // `oldLeafBytenr` survives!
+            if oldAfterUsesOwner == oldBeforeUsesOwner {
+                // `oldLeafBytenr`'s outgoing data refs stay unchanged; new leaf adds DataRef(treeId)
+                append(mut &we.extentDeltas, ExtentDelta.AddDataRef{
+                    diskBytenr: fe.diskBytenr,
+                    diskNumBytes: fe.diskNumBytes,
+                    gen: fe.generation,
+                    rootId: treeId,
+                    objectid: k.objectid,
+                    refOffset: refOff
+                })
+            } else {
+                // `oldLeafBytenr` transitioned State 1 (oldOwner == treeId) -> State 2:
+                // new leaf inherits DataRef(treeId), old leaf adds SharedDataRef(oldLeafBytenr)!
+                append(mut &we.extentDeltas, ExtentDelta.AddSharedDataRef{
+                    diskBytenr: fe.diskBytenr,
+                    diskNumBytes: fe.diskNumBytes,
+                    gen: fe.generation,
+                    parentBytenr: oldLeafBytenr
+                })
             }
         }
     }
-    try growDynamicChunk(we, dev, sb, chunks, nc, devTreeLoc, false, u64(4 * 1024 * 1024))
-    return allocRawMetaBlockNoGrow(we, sb, ownerTreeId, level)
+    return Ok(Unit{})
 }
 
 fn mutateTreeAtKey(
@@ -1032,28 +1662,124 @@ fn mutateTreeAtKey(
     if leafHdr.level != byte(0) {
         return Err(fmt.BtrfsError.CorruptNode)
     }
-    var entries = try unpackLeaf(&nc.slots[leafSlot].data, &leafHdr)
+    let origEntries = try unpackLeaf(&nc.slots[leafSlot].data, &leafHdr)
+    var entries: []LeafEntry = withCapacity(len(origEntries) + 1)
+    for i in 0..len(origEntries) {
+        append(mut &entries, cloneLeafEntry(&origEntries[i]))
+    }
+
     let changed = try mutator(mut &entries)
     if !changed {
         return Ok(false)
     }
 
     markTreeDirty(we, treeId)
+
+    // Step A: Top-Down Path CoW so every node on `path` and the leaf `curBytenr` become exclusive in-tx nodes!
+    for tdIdx in 0..len(path) {
+        let oldIntBn = path[tdIdx].oldBytenr
+        let intLvl = path[tdIdx].level
+        if !isNodeMutableInPlace(we, oldIntBn) {
+            var inIsShared = false
+            var inVal = treeId
+            if tdIdx > 0 {
+                let pBn = path[tdIdx - 1].oldBytenr
+                if we.fullBackrefNodes.has(&pBn) {
+                    inIsShared = true
+                    inVal = pBn
+                }
+            }
+
+            let iSlot = try nc.getOrLoadNode(dev, chunks, oldIntBn)
+            let oldHdr = nc.slots[iSlot].header
+            let oldOwner = oldHdr.owner
+            let oldIsFull = (oldHdr.flags & fmt.BTRFS_HEADER_FLAG_RELOC) != u64(0)
+
+            let st = try queryLiveTreeBlockState(we, nc, dev, chunks, sb, treeId, oldIntBn, intLvl, oldOwner)
+            let oldBeforeUsesOwner = (!oldIsFull) && st.hasOwnerTreeRef
+            let afterHasOwnerRef = st.hasOwnerTreeRef && !((!inIsShared) && inVal == oldOwner)
+            let oldAfterUsesOwner = (!oldIsFull) && afterHasOwnerRef
+
+            let newIsFull = oldIsFull || inIsShared || (try anyChildNeedsFullBackref(nc, dev, chunks, treeId, &path[tdIdx].ptrs))
+            let newIntBn = try allocMetaBlockWithIncomingRef(
+                we, dev, sb, chunks, nc, devTreeLoc, treeId, intLvl, inIsShared, inVal, newIsFull, allowMetaGrow
+            )
+            dropIncomingRefOnBlock(we, nc, sb, treeId, oldIntBn, intLvl, inIsShared, inVal, st.totalRefs)
+            emitInternalChildrenCowDeltas(
+                we, oldIntBn, oldOwner, oldBeforeUsesOwner, oldAfterUsesOwner, st.totalRefs,
+                newIntBn, treeId, newIsFull, byte(int(intLvl) - 1), &path[tdIdx].ptrs
+            )
+
+            path[tdIdx].oldBytenr = newIntBn
+            let pInt = try packInternalNodeFull(sb, &we.chunkTreeUuid[..], newIntBn, we.transid, treeId, intLvl, newIsFull, &path[tdIdx].ptrs)
+            let phI = pInt.hdr
+            nc.setDirtyNode(newIntBn, phI, pInt.raw)
+
+            if tdIdx == 0 {
+                rootLoc.bytenr = newIntBn
+            } else {
+                let pBn = path[tdIdx - 1].oldBytenr
+                let pFull = we.fullBackrefNodes.has(&pBn)
+                let pChosen = path[tdIdx - 1].chosenIdx
+                path[tdIdx - 1].ptrs[pChosen].blockptr = newIntBn
+                path[tdIdx - 1].ptrs[pChosen].generation = we.transid
+                let pUp = try packInternalNodeFull(
+                    sb,
+                    &we.chunkTreeUuid[..],
+                    pBn,
+                    we.transid,
+                    treeId,
+                    path[tdIdx - 1].level,
+                    pFull,
+                    &path[tdIdx - 1].ptrs
+                )
+                let phU = pUp.hdr
+                nc.setDirtyNode(pBn, phU, pUp.raw)
+            }
+        }
+    }
+
+    var leafInIsShared = false
+    var leafInVal = treeId
+    if len(path) > 0 {
+        let lpBn = path[len(path) - 1].oldBytenr
+        if we.fullBackrefNodes.has(&lpBn) {
+            leafInIsShared = true
+            leafInVal = lpBn
+        }
+    }
+
+    if !isNodeMutableInPlace(we, curBytenr) {
+        let oldLeafOwner = leafHdr.owner
+        let oldLeafIsFull = (leafHdr.flags & fmt.BTRFS_HEADER_FLAG_RELOC) != u64(0)
+        let stL = try queryLiveTreeBlockState(we, nc, dev, chunks, sb, treeId, curBytenr, byte(0), oldLeafOwner)
+        let oldLeafBeforeUsesOwner = (!oldLeafIsFull) && stL.hasOwnerTreeRef
+        let afterLeafHasOwnerRef = stL.hasOwnerTreeRef && !((!leafInIsShared) && leafInVal == oldLeafOwner)
+        let oldLeafAfterUsesOwner = (!oldLeafIsFull) && afterLeafHasOwnerRef
+
+        let newLeafIsFull = leafInIsShared
+        let newLeafBn = try allocMetaBlockWithIncomingRef(
+            we, dev, sb, chunks, nc, devTreeLoc, treeId, byte(0), leafInIsShared, leafInVal, newLeafIsFull, allowMetaGrow
+        )
+        dropIncomingRefOnBlock(we, nc, sb, treeId, curBytenr, byte(0), leafInIsShared, leafInVal, stL.totalRefs)
+        try emitLeafDataCowDeltas(
+            we, treeId, curBytenr, oldLeafOwner, oldLeafBeforeUsesOwner, oldLeafAfterUsesOwner, stL.totalRefs, &origEntries
+        )
+        curBytenr = newLeafBn
+    }
+
+    // Step B: Every node on `path` and `curBytenr` is now an exclusive `isNodeMutableInPlace` node!
     let nodesize = int(sb.nodesize)
+    let curLeafFull = we.fullBackrefNodes.has(&curBytenr)
     var replacementPtrs: []fmt.BtrfsKeyPtr = []
 
     if len(entries) == 0 && len(path) > 0 {
-        // Non-root empty leaf: free it and propagate 0 replacement pointers to parent!
-        freeTreeNodeBlock(we, nc, sb, treeId, curBytenr, byte(0))
+        // Non-root empty leaf: free it (dropping its exact incoming ref) and propagate 0 replacement pointers to parent!
+        dropIncomingRefOnBlock(we, nc, sb, treeId, curBytenr, byte(0), leafInIsShared, leafInVal, u64(1))
     } else if leafRequiredBytes(&entries) <= nodesize {
-        var newLeafBytenr = curBytenr
-        if !we.allocatedNodesInTx.has(&curBytenr) {
-            newLeafBytenr = try allocMetaBlockWithOptionalGrow(we, dev, sb, chunks, nc, devTreeLoc, treeId, byte(0), allowMetaGrow)
-            freeTreeNodeBlock(we, nc, sb, treeId, curBytenr, byte(0))
-        }
-        let packed = try packLeafNode(sb, &we.chunkTreeUuid[..], newLeafBytenr, we.transid, treeId, &entries)
+        let packed = try packLeafNodeFull(sb, &we.chunkTreeUuid[..], curBytenr, we.transid, treeId, curLeafFull, &entries)
         let ph0 = packed.hdr
-        nc.setDirtyNode(newLeafBytenr, ph0, packed.raw)
+        nc.setDirtyNode(curBytenr, ph0, packed.raw)
         let firstKey = if len(entries) > 0 {
             entries[0].key
         } else {
@@ -1061,23 +1787,21 @@ fn mutateTreeAtKey(
         }
         append(mut &replacementPtrs, fmt.BtrfsKeyPtr{
             key: firstKey,
-            blockptr: newLeafBytenr,
+            blockptr: curBytenr,
             generation: we.transid
         })
     } else {
-        // Split leaf into 2 (or K) balanced leaves!
+        // Split leaf into 2 (or K) balanced leaves! (`curBytenr` is reused as group 0)
         let groups = try splitLeafEntries(&entries, nodesize)
-        var reuseFirst = we.allocatedNodesInTx.has(&curBytenr)
-        if !reuseFirst {
-            freeTreeNodeBlock(we, nc, sb, treeId, curBytenr, byte(0))
-        }
         for gi in 0..len(groups) {
-            let gBytenr = if gi == 0 && reuseFirst {
+            let gBytenr = if gi == 0 {
                 curBytenr
             } else {
-                try allocMetaBlockWithOptionalGrow(we, dev, sb, chunks, nc, devTreeLoc, treeId, byte(0), allowMetaGrow)
+                try allocMetaBlockWithIncomingRef(
+                    we, dev, sb, chunks, nc, devTreeLoc, treeId, byte(0), leafInIsShared, leafInVal, curLeafFull, allowMetaGrow
+                )
             }
-            let packed = try packLeafNode(sb, &we.chunkTreeUuid[..], gBytenr, we.transid, treeId, &groups[gi])
+            let packed = try packLeafNodeFull(sb, &we.chunkTreeUuid[..], gBytenr, we.transid, treeId, curLeafFull, &groups[gi])
             let phg = packed.hdr
             nc.setDirtyNode(gBytenr, phg, packed.raw)
             append(mut &replacementPtrs, fmt.BtrfsKeyPtr{
@@ -1088,7 +1812,7 @@ fn mutateTreeAtKey(
         }
     }
 
-    // Propagate `replacementPtrs` upward through `path`
+    // Propagate `replacementPtrs` upward through `path` (all `path[d].oldBytenr` are already exclusive in-tx!)
     let maxIntPtrs = (nodesize - fmt.BTRFS_HEADER_SIZE) / fmt.BTRFS_KEY_PTR_SIZE
     var d = len(path) - 1
     while d >= 0 {
@@ -1106,53 +1830,133 @@ fn mutateTreeAtKey(
 
         let oldIntBytenr = frame.oldBytenr
         let intLevel = frame.level
+        let intIsFull = we.fullBackrefNodes.has(&oldIntBytenr)
+        var intInIsShared = false
+        var intInVal = treeId
+        if d > 0 {
+            let gpBn = path[d - 1].oldBytenr
+            if we.fullBackrefNodes.has(&gpBn) {
+                intInIsShared = true
+                intInVal = gpBn
+            }
+        }
         replacementPtrs = []
 
         if len(nextPtrs) == 0 && d > 0 {
-            freeTreeNodeBlock(we, nc, sb, treeId, oldIntBytenr, intLevel)
+            dropIncomingRefOnBlock(we, nc, sb, treeId, oldIntBytenr, intLevel, intInIsShared, intInVal, u64(1))
         } else if len(nextPtrs) == 1 && d == 0 {
-            // Single-child internal root collapse: promote child directly to tree root!
-            freeTreeNodeBlock(we, nc, sb, treeId, oldIntBytenr, intLevel)
-            rootLoc.bytenr = nextPtrs[0].blockptr
-            rootLoc.level = byte(int(intLevel) - 1)
-            return Ok(true)
-        } else if len(nextPtrs) <= maxIntPtrs {
-            var newIntBytenr = oldIntBytenr
-            if !we.allocatedNodesInTx.has(&oldIntBytenr) {
-                newIntBytenr = try allocMetaBlockWithOptionalGrow(we, dev, sb, chunks, nc, devTreeLoc, treeId, intLevel, allowMetaGrow)
-                freeTreeNodeBlock(we, nc, sb, treeId, oldIntBytenr, intLevel)
+            // Single-child internal root collapse: promote sole child cleanly to tree root!
+            let soleChild = nextPtrs[0].blockptr
+            let childLvl = byte(int(intLevel) - 1)
+            if !intIsFull {
+                freeExclusiveTxNode(we, nc, sb, treeId, oldIntBytenr, intLevel)
+                rootLoc.bytenr = soleChild
+                rootLoc.level = childLvl
+                return Ok(true)
             }
-            let packed = try packInternalNode(sb, &we.chunkTreeUuid[..], newIntBytenr, we.transid, treeId, intLevel, &nextPtrs)
+            if childLvl == byte(0) {
+                if isNodeMutableInPlace(we, soleChild) {
+                    replaceNodeIncomingRef(we, soleChild, byte(0), true, oldIntBytenr, false, treeId)
+                    let _rmSf = we.fullBackrefNodes.remove(&soleChild)
+                    match nc.dirtyNodes.get(&soleChild) {
+                        Some(sl) {
+                            var sHdr = sl.header
+                            var sRaw = sl.data
+                            sHdr.flags = fmt.BTRFS_NEW_NODE_FLAGS
+                            fmt.encodeHeader(mut &sRaw, &sHdr)
+                            nc.setDirtyNode(soleChild, sHdr, sRaw)
+                        }
+                        None {}
+                    }
+                    dropIncomingRefOnBlock(we, nc, sb, treeId, oldIntBytenr, intLevel, false, treeId, u64(1))
+                    rootLoc.bytenr = soleChild
+                    rootLoc.level = byte(0)
+                    return Ok(true)
+                } else {
+                    let sSlot = try nc.getOrLoadNode(dev, chunks, soleChild)
+                    let sHdr = nc.slots[sSlot].header
+                    let sEntries = try unpackLeaf(&nc.slots[sSlot].data, &sHdr)
+                    let oldSOwner = sHdr.owner
+                    let oldSIsFull = (sHdr.flags & fmt.BTRFS_HEADER_FLAG_RELOC) != u64(0)
+                    let stS = try queryLiveTreeBlockState(we, nc, dev, chunks, sb, treeId, soleChild, byte(0), oldSOwner)
+                    let oldSUsesOwner = (!oldSIsFull) && stS.hasOwnerTreeRef
+                    let newSoleLeaf = try allocMetaBlockWithIncomingRef(
+                        we, dev, sb, chunks, nc, devTreeLoc, treeId, byte(0), false, treeId, false, allowMetaGrow
+                    )
+                    dropIncomingRefOnBlock(we, nc, sb, treeId, soleChild, byte(0), true, oldIntBytenr, stS.totalRefs)
+                    try emitLeafDataCowDeltas(we, treeId, soleChild, oldSOwner, oldSUsesOwner, oldSUsesOwner, stS.totalRefs, &sEntries)
+                    let pSole = try packLeafNodeFull(sb, &we.chunkTreeUuid[..], newSoleLeaf, we.transid, treeId, false, &sEntries)
+                    let phSole = pSole.hdr
+                    nc.setDirtyNode(newSoleLeaf, phSole, pSole.raw)
+                    dropIncomingRefOnBlock(we, nc, sb, treeId, oldIntBytenr, intLevel, false, treeId, u64(1))
+                    rootLoc.bytenr = newSoleLeaf
+                    rootLoc.level = byte(0)
+                    return Ok(true)
+                }
+            } else {
+                if isNodeMutableInPlace(we, soleChild) {
+                    replaceNodeIncomingRef(we, soleChild, childLvl, true, oldIntBytenr, false, treeId)
+                    dropIncomingRefOnBlock(we, nc, sb, treeId, oldIntBytenr, intLevel, false, treeId, u64(1))
+                    rootLoc.bytenr = soleChild
+                    rootLoc.level = childLvl
+                    return Ok(true)
+                } else {
+                    let sSlot = try nc.getOrLoadNode(dev, chunks, soleChild)
+                    let sHdr = nc.slots[sSlot].header
+                    let sPtrs = try unpackInternal(&nc.slots[sSlot].data, &sHdr)
+                    let oldSOwner = sHdr.owner
+                    let oldSIsFull = (sHdr.flags & fmt.BTRFS_HEADER_FLAG_RELOC) != u64(0)
+                    let stS = try queryLiveTreeBlockState(we, nc, dev, chunks, sb, treeId, soleChild, childLvl, oldSOwner)
+                    let oldSUsesOwner = (!oldSIsFull) && stS.hasOwnerTreeRef
+                    let newSoleInt = try allocMetaBlockWithIncomingRef(
+                        we, dev, sb, chunks, nc, devTreeLoc, treeId, childLvl, false, treeId, true, allowMetaGrow
+                    )
+                    dropIncomingRefOnBlock(we, nc, sb, treeId, soleChild, childLvl, true, oldIntBytenr, stS.totalRefs)
+                    emitInternalChildrenCowDeltas(
+                        we, soleChild, oldSOwner, oldSUsesOwner, oldSUsesOwner, stS.totalRefs,
+                        newSoleInt, treeId, true, byte(int(childLvl) - 1), &sPtrs
+                    )
+                    let pSoleI = try packInternalNodeFull(sb, &we.chunkTreeUuid[..], newSoleInt, we.transid, treeId, childLvl, true, &sPtrs)
+                    let phSoleI = pSoleI.hdr
+                    nc.setDirtyNode(newSoleInt, phSoleI, pSoleI.raw)
+                    dropIncomingRefOnBlock(we, nc, sb, treeId, oldIntBytenr, intLevel, false, treeId, u64(1))
+                    rootLoc.bytenr = newSoleInt
+                    rootLoc.level = childLvl
+                    return Ok(true)
+                }
+            }
+        } else if len(nextPtrs) <= maxIntPtrs {
+            let packed = try packInternalNodeFull(sb, &we.chunkTreeUuid[..], oldIntBytenr, we.transid, treeId, intLevel, intIsFull, &nextPtrs)
             let phi = packed.hdr
-            nc.setDirtyNode(newIntBytenr, phi, packed.raw)
+            nc.setDirtyNode(oldIntBytenr, phi, packed.raw)
             append(mut &replacementPtrs, fmt.BtrfsKeyPtr{
                 key: nextPtrs[0].key,
-                blockptr: newIntBytenr,
+                blockptr: oldIntBytenr,
                 generation: we.transid
             })
         } else {
-            // Split internal node into 2 halves
+            // Split internal node into 2 halves (`oldIntBytenr` reused as left half)
             let mid = len(nextPtrs) / 2
             var leftP: []fmt.BtrfsKeyPtr = withCapacity(mid)
             var rightP: []fmt.BtrfsKeyPtr = withCapacity(len(nextPtrs) - mid)
             for i in 0..mid { append(mut &leftP, nextPtrs[i]) }
             for i in mid..len(nextPtrs) { append(mut &rightP, nextPtrs[i]) }
 
-            let reuseLeft = we.allocatedNodesInTx.has(&oldIntBytenr)
-            if !reuseLeft {
-                freeTreeNodeBlock(we, nc, sb, treeId, oldIntBytenr, intLevel)
+            let leftBytenr = oldIntBytenr
+            let rightBytenr = try allocMetaBlockWithIncomingRef(
+                we, dev, sb, chunks, nc, devTreeLoc, treeId, intLevel, intInIsShared, intInVal, intIsFull, allowMetaGrow
+            )
+            if intIsFull {
+                let childLvl = byte(int(intLevel) - 1)
+                for ri in 0..len(rightP) {
+                    replaceNodeIncomingRef(we, rightP[ri].blockptr, childLvl, true, leftBytenr, true, rightBytenr)
+                }
             }
-            let leftBytenr = if reuseLeft {
-                oldIntBytenr
-            } else {
-                try allocMetaBlockWithOptionalGrow(we, dev, sb, chunks, nc, devTreeLoc, treeId, intLevel, allowMetaGrow)
-            }
-            let rightBytenr = try allocMetaBlockWithOptionalGrow(we, dev, sb, chunks, nc, devTreeLoc, treeId, intLevel, allowMetaGrow)
 
-            let pLeft = try packInternalNode(sb, &we.chunkTreeUuid[..], leftBytenr, we.transid, treeId, intLevel, &leftP)
+            let pLeft = try packInternalNodeFull(sb, &we.chunkTreeUuid[..], leftBytenr, we.transid, treeId, intLevel, intIsFull, &leftP)
             let phL = pLeft.hdr
             nc.setDirtyNode(leftBytenr, phL, pLeft.raw)
-            let pRight = try packInternalNode(sb, &we.chunkTreeUuid[..], rightBytenr, we.transid, treeId, intLevel, &rightP)
+            let pRight = try packInternalNodeFull(sb, &we.chunkTreeUuid[..], rightBytenr, we.transid, treeId, intLevel, intIsFull, &rightP)
             let phR = pRight.hdr
             nc.setDirtyNode(rightBytenr, phR, pRight.raw)
 
@@ -1177,12 +1981,29 @@ fn mutateTreeAtKey(
 
     if len(replacementPtrs) > 1 {
         // Root node split: grow tree height by 1!
-        let newRootLevel = byte(int(rootLoc.level) + 1)
+        let oldRootLevel = rootLoc.level
+        let newRootLevel = byte(int(oldRootLevel) + 1)
         if int(newRootLevel) >= fmt.BTRFS_MAX_LEVEL {
             return Err(fmt.BtrfsError.NoSpace)
         }
-        let newRootBytenr = try allocMetaBlockWithOptionalGrow(we, dev, sb, chunks, nc, devTreeLoc, treeId, newRootLevel, allowMetaGrow)
-        let packedRoot = try packInternalNode(sb, &we.chunkTreeUuid[..], newRootBytenr, we.transid, treeId, newRootLevel, &replacementPtrs)
+        var rootSplitFull = false
+        for ri in 0..len(replacementPtrs) {
+            let rbn = replacementPtrs[ri].blockptr
+            if we.fullBackrefNodes.has(&rbn) {
+                rootSplitFull = true
+            }
+        }
+        let newRootBytenr = try allocMetaBlockWithIncomingRef(
+            we, dev, sb, chunks, nc, devTreeLoc, treeId, newRootLevel, false, treeId, rootSplitFull, allowMetaGrow
+        )
+        if rootSplitFull {
+            for ri in 0..len(replacementPtrs) {
+                replaceNodeIncomingRef(we, replacementPtrs[ri].blockptr, oldRootLevel, false, treeId, true, newRootBytenr)
+            }
+        }
+        let packedRoot = try packInternalNodeFull(
+            sb, &we.chunkTreeUuid[..], newRootBytenr, we.transid, treeId, newRootLevel, rootSplitFull, &replacementPtrs
+        )
         let phRoot = packedRoot.hdr
         nc.setDirtyNode(newRootBytenr, phRoot, packedRoot.raw)
         rootLoc.bytenr = newRootBytenr
@@ -1648,6 +2469,400 @@ fn nodeCurrentFirstKey(
     return Ok(kp.key)
 }
 
+type FullMetaExtentLoaded = value record {
+    present: bool
+    generation: u64
+    isFullBackref: bool
+    firstKey: fmt.BtrfsKey
+    level: byte
+    treeRefs: []u64
+    sharedRefs: []u64
+    existingKeyed: []fmt.BtrfsKey
+}
+
+fn loadFullMetaExtentState(
+    nc: mut &bcache.NodeCache,
+    dev: mut &bdev.BtrfsDevice,
+    chunks: &bdev.BtrfsChunkMap,
+    extentTreeLoc: fmt.TreeRootLoc,
+    nodesize: u32,
+    isSkinny: bool,
+    bytenr: u64,
+    level: byte
+): Result[FullMetaExtentLoaded, fmt.BtrfsError] {
+    var gen = u64(0)
+    var isFull = false
+    var fk = fmt.BtrfsKey{objectid: u64(0), itemType: byte(0), offset: u64(0)}
+    var lvl = level
+    var tRefs: []u64 = []
+    var sRefs: []u64 = []
+    var foundMain = false
+
+    let mainKey = if isSkinny {
+        fmt.BtrfsKey{objectid: bytenr, itemType: fmt.BTRFS_METADATA_ITEM_KEY, offset: u64(level)}
+    } else {
+        fmt.BtrfsKey{objectid: bytenr, itemType: fmt.BTRFS_EXTENT_ITEM_KEY, offset: u64(nodesize)}
+    }
+
+    match try btree.searchExact(nc, dev, chunks, extentTreeLoc.bytenr, extentTreeLoc.level, mainKey) {
+        Some(pay) {
+            foundMain = true
+            let parsed = try fmt.decodeMetaExtentItem(&pay, isSkinny)
+            gen = parsed.generation
+            isFull = parsed.isFullBackref
+            if !isSkinny {
+                fk = parsed.firstKey
+                lvl = parsed.level
+            }
+            for r in parsed.treeRefs { addUniqueU64(mut &tRefs, r) }
+            for s in parsed.sharedRefs { addUniqueU64(mut &sRefs, s) }
+        }
+        None {}
+    }
+
+    var keyed: []fmt.BtrfsKey = []
+    try btree.scanRange(
+        nc,
+        dev,
+        chunks,
+        extentTreeLoc.bytenr,
+        extentTreeLoc.level,
+        fmt.BtrfsKey{objectid: bytenr, itemType: fmt.BTRFS_TREE_BLOCK_REF_KEY, offset: u64(0)},
+        fmt.BtrfsKey{objectid: bytenr, itemType: fmt.BTRFS_SHARED_BLOCK_REF_KEY, offset: fmt.BTRFS_MAX_U64},
+        fn(k: fmt.BtrfsKey, _p: &[byte]): Result[bool, fmt.BtrfsError] {
+            if k.itemType == fmt.BTRFS_TREE_BLOCK_REF_KEY {
+                addUniqueU64(mut &tRefs, k.offset)
+                append(mut &keyed, k)
+            } else if k.itemType == fmt.BTRFS_SHARED_BLOCK_REF_KEY {
+                addUniqueU64(mut &sRefs, k.offset)
+                append(mut &keyed, k)
+            }
+            return Ok(true)
+        }
+    )
+
+    return Ok(FullMetaExtentLoaded{
+        present: foundMain,
+        generation: gen,
+        isFullBackref: isFull,
+        firstKey: fk,
+        level: lvl,
+        treeRefs: tRefs,
+        sharedRefs: sRefs,
+        existingKeyed: keyed
+    })
+}
+
+fn saveFullMetaExtentState(
+    we: mut &BtrfsWriteEngine,
+    dev: mut &bdev.BtrfsDevice,
+    sb: mut &fmt.BtrfsSuperBlock,
+    chunks: mut &bdev.BtrfsChunkMap,
+    nc: mut &bcache.NodeCache,
+    devTreeLoc: mut &fmt.TreeRootLoc,
+    extentTreeLoc: mut &fmt.TreeRootLoc,
+    isSkinny: bool,
+    isFullBackref: bool,
+    bytenr: u64,
+    level: byte,
+    gen: u64,
+    firstKey: fmt.BtrfsKey,
+    treeRefs: &[u64],
+    sharedRefs: &[u64],
+    oldKeyed: &[fmt.BtrfsKey]
+): Result[Unit, fmt.BtrfsError] {
+    for ok in oldKeyed {
+        let _dk = try treeDeleteItem(we, dev, sb, chunks, nc, devTreeLoc, fmt.BTRFS_EXTENT_TREE_OBJECTID, extentTreeLoc, ok)
+    }
+
+    let mainKey = if isSkinny {
+        fmt.BtrfsKey{objectid: bytenr, itemType: fmt.BTRFS_METADATA_ITEM_KEY, offset: u64(level)}
+    } else {
+        fmt.BtrfsKey{objectid: bytenr, itemType: fmt.BTRFS_EXTENT_ITEM_KEY, offset: u64(sb.nodesize)}
+    }
+
+    let totalRefs = len(treeRefs) + len(sharedRefs)
+    if totalRefs == 0 {
+        let _dm = try treeDeleteItem(we, dev, sb, chunks, nc, devTreeLoc, fmt.BTRFS_EXTENT_TREE_OBJECTID, extentTreeLoc, mainKey)
+        if isSkinny {
+            let legKey = fmt.BtrfsKey{objectid: bytenr, itemType: fmt.BTRFS_EXTENT_ITEM_KEY, offset: u64(sb.nodesize)}
+            let _dl = try treeDeleteItem(we, dev, sb, chunks, nc, devTreeLoc, fmt.BTRFS_EXTENT_TREE_OBJECTID, extentTreeLoc, legKey)
+        }
+        return Ok(Unit{})
+    }
+
+    var sortedT: []u64 = withCapacity(len(treeRefs))
+    for r in treeRefs { append(mut &sortedT, r) }
+    collections.sortBy(mut &sortedT, fn(a: &u64, b: &u64): int {
+        if a > b { return -1 }
+        if a < b { return 1 }
+        return 0
+    })
+
+    var sortedS: []u64 = withCapacity(len(sharedRefs))
+    for s in sharedRefs { append(mut &sortedS, s) }
+    collections.sortBy(mut &sortedS, fn(a: &u64, b: &u64): int {
+        if a > b { return -1 }
+        if a < b { return 1 }
+        return 0
+    })
+
+    let hdrLen = if isSkinny { 24 } else { 42 }
+    let maxInlinePayload = int(sb.nodesize) / 2
+    let maxInlineRefs = (maxInlinePayload - hdrLen) / 9
+
+    var inlT: []u64 = []
+    var keyT: []u64 = []
+    var inlS: []u64 = []
+    var keyS: []u64 = []
+    var usedSlots = 0
+
+    for r in sortedT {
+        if usedSlots < maxInlineRefs {
+            append(mut &inlT, r)
+            usedSlots += 1
+        } else {
+            append(mut &keyT, r)
+        }
+    }
+    for s in sortedS {
+        if usedSlots < maxInlineRefs {
+            append(mut &inlS, s)
+            usedSlots += 1
+        } else {
+            append(mut &keyS, s)
+        }
+    }
+
+    var effFull = isFullBackref || we.fullBackrefNodes.has(&bytenr) || len(treeRefs) == 0
+    match nc.dirtyNodes.get(&bytenr) {
+        Some(sl) {
+            if (sl.header.flags & fmt.BTRFS_HEADER_FLAG_RELOC) != u64(0) {
+                effFull = true
+            }
+        }
+        None {}
+    }
+
+    let mainPay = fmt.encodeMetaExtentItemFull(u64(totalRefs), gen, isSkinny, effFull, firstKey, level, &inlT, &inlS)
+    try treePutItem(we, dev, sb, chunks, nc, devTreeLoc, fmt.BTRFS_EXTENT_TREE_OBJECTID, extentTreeLoc, mainKey, &mainPay)
+
+    let emptyPay: []byte = []
+    for kr in keyT {
+        let kk = fmt.BtrfsKey{objectid: bytenr, itemType: fmt.BTRFS_TREE_BLOCK_REF_KEY, offset: kr}
+        try treePutItem(we, dev, sb, chunks, nc, devTreeLoc, fmt.BTRFS_EXTENT_TREE_OBJECTID, extentTreeLoc, kk, &emptyPay)
+    }
+    for ks in keyS {
+        let kk = fmt.BtrfsKey{objectid: bytenr, itemType: fmt.BTRFS_SHARED_BLOCK_REF_KEY, offset: ks}
+        try treePutItem(we, dev, sb, chunks, nc, devTreeLoc, fmt.BTRFS_EXTENT_TREE_OBJECTID, extentTreeLoc, kk, &emptyPay)
+    }
+    return Ok(Unit{})
+}
+
+type FullDataExtentLoaded = value record {
+    present: bool
+    generation: u64
+    dataRefs: []fmt.BtrfsExtentDataRef
+    sharedRefs: []fmt.BtrfsSharedDataRef
+    existingKeyed: []fmt.BtrfsKey
+}
+
+fn mergeExtentDataRef(list: mut &[]fmt.BtrfsExtentDataRef, add: fmt.BtrfsExtentDataRef) {
+    for i in 0..len(list) {
+        if list[i].root == add.root && list[i].objectid == add.objectid && list[i].offset == add.offset {
+            list[i].count += add.count
+            return
+        }
+    }
+    append(list, add)
+}
+
+fn mergeSharedDataRef(list: mut &[]fmt.BtrfsSharedDataRef, add: fmt.BtrfsSharedDataRef) {
+    for i in 0..len(list) {
+        if list[i].parentBytenr == add.parentBytenr {
+            list[i].count += add.count
+            return
+        }
+    }
+    append(list, add)
+}
+
+fn loadFullDataExtentState(
+    nc: mut &bcache.NodeCache,
+    dev: mut &bdev.BtrfsDevice,
+    chunks: &bdev.BtrfsChunkMap,
+    extentTreeLoc: fmt.TreeRootLoc,
+    diskBytenr: u64,
+    diskNumBytes: u64
+): Result[FullDataExtentLoaded, fmt.BtrfsError] {
+    let mainKey = fmt.BtrfsKey{
+        objectid: diskBytenr,
+        itemType: fmt.BTRFS_EXTENT_ITEM_KEY,
+        offset: diskNumBytes
+    }
+    var foundMain = false
+    var gen = u64(0)
+    var dRefs: []fmt.BtrfsExtentDataRef = []
+    var sRefs: []fmt.BtrfsSharedDataRef = []
+
+    match try btree.searchExact(nc, dev, chunks, extentTreeLoc.bytenr, extentTreeLoc.level, mainKey) {
+        Some(pay) {
+            foundMain = true
+            let parsed = try fmt.decodeDataExtentItem(&pay)
+            gen = parsed.generation
+            for r in parsed.dataRefs { mergeExtentDataRef(mut &dRefs, r) }
+            for s in parsed.sharedRefs { mergeSharedDataRef(mut &sRefs, s) }
+        }
+        None {}
+    }
+
+    var keyed: []fmt.BtrfsKey = []
+    try btree.scanRange(
+        nc,
+        dev,
+        chunks,
+        extentTreeLoc.bytenr,
+        extentTreeLoc.level,
+        fmt.BtrfsKey{objectid: diskBytenr, itemType: fmt.BTRFS_EXTENT_DATA_REF_KEY, offset: u64(0)},
+        fmt.BtrfsKey{objectid: diskBytenr, itemType: fmt.BTRFS_SHARED_DATA_REF_KEY, offset: fmt.BTRFS_MAX_U64},
+        fn(k: fmt.BtrfsKey, pay: &[byte]): Result[bool, fmt.BtrfsError] {
+            if k.itemType == fmt.BTRFS_EXTENT_DATA_REF_KEY {
+                let kr = try fmt.decodeKeyedExtentDataRefs(pay)
+                for r in kr { mergeExtentDataRef(mut &dRefs, r) }
+                append(mut &keyed, k)
+            } else if k.itemType == fmt.BTRFS_SHARED_DATA_REF_KEY {
+                if len(pay) < 4 { return Err(fmt.BtrfsError.CorruptNode) }
+                mergeSharedDataRef(mut &sRefs, fmt.BtrfsSharedDataRef{
+                    parentBytenr: k.offset,
+                    count: fmt.getU32LE(pay, 0)
+                })
+                append(mut &keyed, k)
+            }
+            return Ok(true)
+        }
+    )
+
+    return Ok(FullDataExtentLoaded{
+        present: foundMain,
+        generation: gen,
+        dataRefs: dRefs,
+        sharedRefs: sRefs,
+        existingKeyed: keyed
+    })
+}
+
+fn saveFullDataExtentState(
+    we: mut &BtrfsWriteEngine,
+    dev: mut &bdev.BtrfsDevice,
+    sb: mut &fmt.BtrfsSuperBlock,
+    chunks: mut &bdev.BtrfsChunkMap,
+    nc: mut &bcache.NodeCache,
+    devTreeLoc: mut &fmt.TreeRootLoc,
+    extentTreeLoc: mut &fmt.TreeRootLoc,
+    diskBytenr: u64,
+    diskNumBytes: u64,
+    gen: u64,
+    dataRefs: &[fmt.BtrfsExtentDataRef],
+    sharedRefs: &[fmt.BtrfsSharedDataRef],
+    oldKeyed: &[fmt.BtrfsKey]
+): Result[Unit, fmt.BtrfsError] {
+    for ok in oldKeyed {
+        let _dk = try treeDeleteItem(we, dev, sb, chunks, nc, devTreeLoc, fmt.BTRFS_EXTENT_TREE_OBJECTID, extentTreeLoc, ok)
+    }
+
+    let mainKey = fmt.BtrfsKey{
+        objectid: diskBytenr,
+        itemType: fmt.BTRFS_EXTENT_ITEM_KEY,
+        offset: diskNumBytes
+    }
+
+    var totalRefs: u64 = u64(0)
+    for r in dataRefs { totalRefs += u64(r.count) }
+    for s in sharedRefs { totalRefs += u64(s.count) }
+
+    if totalRefs == u64(0) {
+        let _dm = try treeDeleteItem(we, dev, sb, chunks, nc, devTreeLoc, fmt.BTRFS_EXTENT_TREE_OBJECTID, extentTreeLoc, mainKey)
+        freeDataExtentBlocks(we, diskBytenr, diskNumBytes)
+        return Ok(Unit{})
+    }
+
+    var sortedD: []fmt.BtrfsExtentDataRef = withCapacity(len(dataRefs))
+    for r in dataRefs { append(mut &sortedD, r) }
+    collections.sortBy(mut &sortedD, fn(a: &fmt.BtrfsExtentDataRef, b: &fmt.BtrfsExtentDataRef): int {
+        let ha = fmt.btrfsExtentDataRefHash(a.root, a.objectid, a.offset)
+        let hb = fmt.btrfsExtentDataRefHash(b.root, b.objectid, b.offset)
+        if ha > hb { return -1 }
+        if ha < hb { return 1 }
+        if a.root > b.root { return -1 }
+        if a.root < b.root { return 1 }
+        if a.objectid > b.objectid { return -1 }
+        if a.objectid < b.objectid { return 1 }
+        if a.offset > b.offset { return -1 }
+        if a.offset < b.offset { return 1 }
+        return 0
+    })
+
+    var sortedS: []fmt.BtrfsSharedDataRef = withCapacity(len(sharedRefs))
+    for s in sharedRefs { append(mut &sortedS, s) }
+    collections.sortBy(mut &sortedS, fn(a: &fmt.BtrfsSharedDataRef, b: &fmt.BtrfsSharedDataRef): int {
+        if a.parentBytenr > b.parentBytenr { return -1 }
+        if a.parentBytenr < b.parentBytenr { return 1 }
+        return 0
+    })
+
+    let maxInlinePayload = int(sb.nodesize) / 2
+    var inlD: []fmt.BtrfsExtentDataRef = []
+    var keyD: []fmt.BtrfsExtentDataRef = []
+    var inlS: []fmt.BtrfsSharedDataRef = []
+    var keyS: []fmt.BtrfsSharedDataRef = []
+    var curInlBytes = 24
+
+    for r in sortedD {
+        if curInlBytes + 29 <= maxInlinePayload {
+            append(mut &inlD, r)
+            curInlBytes += 29
+        } else {
+            append(mut &keyD, r)
+        }
+    }
+    for s in sortedS {
+        if curInlBytes + 13 <= maxInlinePayload {
+            append(mut &inlS, s)
+            curInlBytes += 13
+        } else {
+            append(mut &keyS, s)
+        }
+    }
+
+    let mainPay = fmt.encodeDataExtentItemFull(totalRefs, gen, &inlD, &inlS)
+    try treePutItem(we, dev, sb, chunks, nc, devTreeLoc, fmt.BTRFS_EXTENT_TREE_OBJECTID, extentTreeLoc, mainKey, &mainPay)
+
+    // Write any overflow keyed 178 EXTENT_DATA_REF items (grouping identical 64-bit hashes if any)
+    var ki = 0
+    while ki < len(keyD) {
+        let h0 = fmt.btrfsExtentDataRefHash(keyD[ki].root, keyD[ki].objectid, keyD[ki].offset)
+        var group: []fmt.BtrfsExtentDataRef = [keyD[ki]]
+        ki += 1
+        while ki < len(keyD) && fmt.btrfsExtentDataRefHash(keyD[ki].root, keyD[ki].objectid, keyD[ki].offset) == h0 {
+            append(mut &group, keyD[ki])
+            ki += 1
+        }
+        let kPay = fmt.encodeKeyedExtentDataRefs(&group)
+        let kk = fmt.BtrfsKey{objectid: diskBytenr, itemType: fmt.BTRFS_EXTENT_DATA_REF_KEY, offset: h0}
+        try treePutItem(we, dev, sb, chunks, nc, devTreeLoc, fmt.BTRFS_EXTENT_TREE_OBJECTID, extentTreeLoc, kk, &kPay)
+    }
+
+    // Write any overflow keyed 184 SHARED_DATA_REF items
+    for ks in keyS {
+        var cPay: [4]byte = [byte(0); 4]
+        fmt.putU32LE(mut &cPay[..], 0, ks.count)
+        let kk = fmt.BtrfsKey{objectid: diskBytenr, itemType: fmt.BTRFS_SHARED_DATA_REF_KEY, offset: ks.parentBytenr}
+        try treePutItem(we, dev, sb, chunks, nc, devTreeLoc, fmt.BTRFS_EXTENT_TREE_OBJECTID, extentTreeLoc, kk, &cPay[..])
+    }
+
+    return Ok(Unit{})
+}
+
 fn applyOneExtentDelta(
     we: mut &BtrfsWriteEngine,
     dev: mut &bdev.BtrfsDevice,
@@ -1660,130 +2875,123 @@ fn applyOneExtentDelta(
 ): Result[Unit, fmt.BtrfsError] {
     let skinny = (sb.incompatFlags & fmt.BTRFS_FEATURE_INCOMPAT_SKINNY_METADATA) != u64(0)
     match delta {
-        ExtentDelta.AddTreeBlock(bytenr, level, ownerRootId) {
-            if skinny {
-                let k = fmt.BtrfsKey{
-                    objectid: bytenr,
-                    itemType: fmt.BTRFS_METADATA_ITEM_KEY,
-                    offset: u64(level)
-                }
-                let pay = fmt.encodeSkinnyMetadataItem(u64(1), we.transid, ownerRootId)
-                try treePutItem(we, dev, sb, chunks, nc, devTreeLoc, fmt.BTRFS_EXTENT_TREE_OBJECTID, extentTreeLoc, k, &pay)
+        ExtentDelta.AddTreeBlockRef(bytenr, level, isShared, ownerOrParent) {
+            var st = try loadFullMetaExtentState(nc, dev, chunks, copyTreeLoc(extentTreeLoc), sb.nodesize, skinny, bytenr, level)
+            let gen = if st.present { st.generation } else { we.transid }
+            var fk = st.firstKey
+            if !skinny && !st.present {
+                fk = try nodeCurrentFirstKey(nc, dev, chunks, bytenr)
+            }
+            if isShared {
+                addUniqueU64(mut &st.sharedRefs, ownerOrParent)
             } else {
-                let fk = try nodeCurrentFirstKey(nc, dev, chunks, bytenr)
-                let k = fmt.BtrfsKey{
-                    objectid: bytenr,
-                    itemType: fmt.BTRFS_EXTENT_ITEM_KEY,
-                    offset: u64(sb.nodesize)
-                }
-                let pay = fmt.encodeLegacyMetadataExtentItem(u64(1), we.transid, fk, level, ownerRootId)
-                try treePutItem(we, dev, sb, chunks, nc, devTreeLoc, fmt.BTRFS_EXTENT_TREE_OBJECTID, extentTreeLoc, k, &pay)
+                addUniqueU64(mut &st.treeRefs, ownerOrParent)
             }
-            return Ok(Unit{})
+            return saveFullMetaExtentState(
+                we, dev, sb, chunks, nc, devTreeLoc, extentTreeLoc,
+                skinny, st.isFullBackref, bytenr, level, gen, fk, &st.treeRefs, &st.sharedRefs, &st.existingKeyed
+            )
         }
-        ExtentDelta.FreeTreeBlock(bytenr, level) {
-            let skinnyKey = fmt.BtrfsKey{
-                objectid: bytenr,
-                itemType: fmt.BTRFS_METADATA_ITEM_KEY,
-                offset: u64(level)
+        ExtentDelta.DropTreeBlockRef(bytenr, level, isShared, ownerOrParent) {
+            var st = try loadFullMetaExtentState(nc, dev, chunks, copyTreeLoc(extentTreeLoc), sb.nodesize, skinny, bytenr, level)
+            if !st.present && len(st.existingKeyed) == 0 {
+                return Ok(Unit{})
             }
-            let deletedSkinny = try treeDeleteItem(we, dev, sb, chunks, nc, devTreeLoc, fmt.BTRFS_EXTENT_TREE_OBJECTID, extentTreeLoc, skinnyKey)
-            if !deletedSkinny {
-                let legKey = fmt.BtrfsKey{
-                    objectid: bytenr,
-                    itemType: fmt.BTRFS_EXTENT_ITEM_KEY,
-                    offset: u64(sb.nodesize)
-                }
-                let _delLeg = try treeDeleteItem(we, dev, sb, chunks, nc, devTreeLoc, fmt.BTRFS_EXTENT_TREE_OBJECTID, extentTreeLoc, legKey)
+            if isShared {
+                removeOnceU64(mut &st.sharedRefs, ownerOrParent)
+            } else {
+                removeOnceU64(mut &st.treeRefs, ownerOrParent)
             }
-            return Ok(Unit{})
+            return saveFullMetaExtentState(
+                we, dev, sb, chunks, nc, devTreeLoc, extentTreeLoc,
+                skinny, st.isFullBackref, bytenr, level, st.generation, st.firstKey, &st.treeRefs, &st.sharedRefs, &st.existingKeyed
+            )
         }
         ExtentDelta.AddDataRef(diskBytenr, diskNumBytes, gen, rootId, objectid, refOffset) {
-            let k = fmt.BtrfsKey{
-                objectid: diskBytenr,
-                itemType: fmt.BTRFS_EXTENT_ITEM_KEY,
-                offset: diskNumBytes
-            }
-            let existingOpt = try btree.searchExact(nc, dev, chunks, extentTreeLoc.bytenr, extentTreeLoc.level, k)
-            match existingOpt {
-                None {
-                    let refs: []fmt.BtrfsExtentDataRef = [fmt.BtrfsExtentDataRef{
-                        root: rootId,
-                        objectid: objectid,
-                        offset: refOffset,
-                        count: u32(1)
-                    }]
-                    let emptyTail: []byte = []
-                    let pay = fmt.encodeDataExtentItem(u64(1), gen, &refs, &emptyTail)
-                    try treePutItem(we, dev, sb, chunks, nc, devTreeLoc, fmt.BTRFS_EXTENT_TREE_OBJECTID, extentTreeLoc, k, &pay)
-                }
-                Some(rawPay) {
-                    var parsed = try fmt.decodeDataExtentItem(&rawPay)
-                    var found = false
-                    for i in 0..len(parsed.dataRefs) {
-                        if parsed.dataRefs[i].root == rootId &&
-                           parsed.dataRefs[i].objectid == objectid &&
-                           parsed.dataRefs[i].offset == refOffset {
-                            parsed.dataRefs[i].count += u32(1)
-                            found = true
-                            break
-                        }
-                    }
-                    if !found {
-                        append(mut &parsed.dataRefs, fmt.BtrfsExtentDataRef{
-                            root: rootId,
-                            objectid: objectid,
-                            offset: refOffset,
-                            count: u32(1)
-                        })
-                    }
-                    let newPay = fmt.encodeDataExtentItem(parsed.refs + u64(1), parsed.generation, &parsed.dataRefs, &parsed.rawOtherTail)
-                    try treePutItem(we, dev, sb, chunks, nc, devTreeLoc, fmt.BTRFS_EXTENT_TREE_OBJECTID, extentTreeLoc, k, &newPay)
-                }
-            }
-            return Ok(Unit{})
+            var st = try loadFullDataExtentState(nc, dev, chunks, copyTreeLoc(extentTreeLoc), diskBytenr, diskNumBytes)
+            let effGen = if st.present { st.generation } else { gen }
+            mergeExtentDataRef(mut &st.dataRefs, fmt.BtrfsExtentDataRef{
+                root: rootId,
+                objectid: objectid,
+                offset: refOffset,
+                count: u32(1)
+            })
+            return saveFullDataExtentState(
+                we, dev, sb, chunks, nc, devTreeLoc, extentTreeLoc,
+                diskBytenr, diskNumBytes, effGen, &st.dataRefs, &st.sharedRefs, &st.existingKeyed
+            )
         }
         ExtentDelta.DropDataRef(diskBytenr, diskNumBytes, rootId, objectid, refOffset) {
-            let k = fmt.BtrfsKey{
-                objectid: diskBytenr,
-                itemType: fmt.BTRFS_EXTENT_ITEM_KEY,
-                offset: diskNumBytes
+            var st = try loadFullDataExtentState(nc, dev, chunks, copyTreeLoc(extentTreeLoc), diskBytenr, diskNumBytes)
+            if !st.present && len(st.existingKeyed) == 0 {
+                return Err(fmt.BtrfsError.CorruptNode)
             }
-            let existingOpt = try btree.searchExact(nc, dev, chunks, extentTreeLoc.bytenr, extentTreeLoc.level, k)
-            match existingOpt {
-                None {
-                    return Err(fmt.BtrfsError.CorruptNode)
-                }
-                Some(rawPay) {
-                    let parsed = try fmt.decodeDataExtentItem(&rawPay)
-                    if parsed.refs <= u64(1) {
-                        let _del = try treeDeleteItem(we, dev, sb, chunks, nc, devTreeLoc, fmt.BTRFS_EXTENT_TREE_OBJECTID, extentTreeLoc, k)
-                        freeDataExtentBlocks(we, diskBytenr, diskNumBytes)
-                        return Ok(Unit{})
+            var nextD: []fmt.BtrfsExtentDataRef = withCapacity(len(st.dataRefs))
+            var matched = false
+            for i in 0..len(st.dataRefs) {
+                let r = st.dataRefs[i]
+                if !matched && r.root == rootId && r.objectid == objectid && r.offset == refOffset {
+                    matched = true
+                    if r.count > u32(1) {
+                        append(mut &nextD, fmt.BtrfsExtentDataRef{
+                            root: r.root,
+                            objectid: r.objectid,
+                            offset: r.offset,
+                            count: r.count - u32(1)
+                        })
                     }
-                    var nextRefs: []fmt.BtrfsExtentDataRef = withCapacity(len(parsed.dataRefs))
-                    var matched = false
-                    for i in 0..len(parsed.dataRefs) {
-                        let r = parsed.dataRefs[i]
-                        if !matched && r.root == rootId && r.objectid == objectid && r.offset == refOffset {
-                            matched = true
-                            if r.count > u32(1) {
-                                append(mut &nextRefs, fmt.BtrfsExtentDataRef{
-                                    root: r.root,
-                                    objectid: r.objectid,
-                                    offset: r.offset,
-                                    count: r.count - u32(1)
-                                })
-                            }
-                        } else {
-                            append(mut &nextRefs, r)
-                        }
-                    }
-                    let newPay = fmt.encodeDataExtentItem(parsed.refs - u64(1), parsed.generation, &nextRefs, &parsed.rawOtherTail)
-                    try treePutItem(we, dev, sb, chunks, nc, devTreeLoc, fmt.BTRFS_EXTENT_TREE_OBJECTID, extentTreeLoc, k, &newPay)
+                } else {
+                    append(mut &nextD, r)
                 }
             }
-            return Ok(Unit{})
+            if !matched {
+                return Err(fmt.BtrfsError.CorruptNode)
+            }
+            return saveFullDataExtentState(
+                we, dev, sb, chunks, nc, devTreeLoc, extentTreeLoc,
+                diskBytenr, diskNumBytes, st.generation, &nextD, &st.sharedRefs, &st.existingKeyed
+            )
+        }
+        ExtentDelta.AddSharedDataRef(diskBytenr, diskNumBytes, gen, parentBytenr) {
+            var st = try loadFullDataExtentState(nc, dev, chunks, copyTreeLoc(extentTreeLoc), diskBytenr, diskNumBytes)
+            let effGen = if st.present { st.generation } else { gen }
+            mergeSharedDataRef(mut &st.sharedRefs, fmt.BtrfsSharedDataRef{
+                parentBytenr: parentBytenr,
+                count: u32(1)
+            })
+            return saveFullDataExtentState(
+                we, dev, sb, chunks, nc, devTreeLoc, extentTreeLoc,
+                diskBytenr, diskNumBytes, effGen, &st.dataRefs, &st.sharedRefs, &st.existingKeyed
+            )
+        }
+        ExtentDelta.DropSharedDataRef(diskBytenr, diskNumBytes, parentBytenr) {
+            var st = try loadFullDataExtentState(nc, dev, chunks, copyTreeLoc(extentTreeLoc), diskBytenr, diskNumBytes)
+            if !st.present && len(st.existingKeyed) == 0 {
+                return Err(fmt.BtrfsError.CorruptNode)
+            }
+            var nextS: []fmt.BtrfsSharedDataRef = withCapacity(len(st.sharedRefs))
+            var matched = false
+            for i in 0..len(st.sharedRefs) {
+                let s = st.sharedRefs[i]
+                if !matched && s.parentBytenr == parentBytenr {
+                    matched = true
+                    if s.count > u32(1) {
+                        append(mut &nextS, fmt.BtrfsSharedDataRef{
+                            parentBytenr: s.parentBytenr,
+                            count: s.count - u32(1)
+                        })
+                    }
+                } else {
+                    append(mut &nextS, s)
+                }
+            }
+            if !matched {
+                return Err(fmt.BtrfsError.CorruptNode)
+            }
+            return saveFullDataExtentState(
+                we, dev, sb, chunks, nc, devTreeLoc, extentTreeLoc,
+                diskBytenr, diskNumBytes, st.generation, &st.dataRefs, &nextS, &st.existingKeyed
+            )
         }
     }
 }
@@ -2010,6 +3218,7 @@ pub fn commitTransaction(
         fmt.BTRFS_EXTENT_TREE_OBJECTID,
         fmt.BTRFS_CSUM_TREE_OBJECTID,
         fmt.BTRFS_DEV_TREE_OBJECTID,
+        fmt.BTRFS_UUID_TREE_OBJECTID,
         fmt.BTRFS_FREE_SPACE_TREE_OBJECTID,
         fmt.BTRFS_BLOCK_GROUP_TREE_OBJECTID
     ]
@@ -2043,6 +3252,10 @@ pub fn commitTransaction(
         }
     }
 
+    // 2b. Finalize any live FULL_BACKREF subvolume leaves so their surviving EXTENT_DATA items
+    //     transition cleanly from temporary intra-tx EXTENT_DATA_REF(treeId) to SHARED_DATA_REF(leafBytenr)!
+    try finalizeAllPendingFullBackrefLeaves(we, nc)
+
     // 3. Fixed-point convergence loop over EXTENT_TREE, CSUM_TREE, BLOCK_GROUP_TREE & FREE_SPACE_TREE
     let isSkinny = (sb.incompatFlags & fmt.BTRFS_FEATURE_INCOMPAT_SKINNY_METADATA) != u64(0)
     var refreshedLegacyFirstKeys = false
@@ -2067,8 +3280,32 @@ pub fn commitTransaction(
 
         if len(we.extentDeltas) > 0 {
             let batch = replace(mut &we.extentDeltas, [])
-            for d in batch {
-                try applyOneExtentDelta(we, dev, sb, chunks, nc, devTreeLoc, extentTreeLoc, d)
+            // Apply all Add* deltas before Drop* deltas so refcounts never transiently hit 0!
+            for bi in 0..len(batch) {
+                let isAdd = match batch[bi] {
+                    ExtentDelta.AddTreeBlockRef(_, _, _, _)  { true }
+                    ExtentDelta.AddDataRef(_, _, _, _, _, _) { true }
+                    ExtentDelta.AddSharedDataRef(_, _, _, _) { true }
+                    ExtentDelta.DropTreeBlockRef(_, _, _, _) { false }
+                    ExtentDelta.DropDataRef(_, _, _, _, _)   { false }
+                    ExtentDelta.DropSharedDataRef(_, _, _)   { false }
+                }
+                if isAdd {
+                    try applyOneExtentDelta(we, dev, sb, chunks, nc, devTreeLoc, extentTreeLoc, batch[bi])
+                }
+            }
+            for bi in 0..len(batch) {
+                let isDrop = match batch[bi] {
+                    ExtentDelta.AddTreeBlockRef(_, _, _, _)  { false }
+                    ExtentDelta.AddDataRef(_, _, _, _, _, _) { false }
+                    ExtentDelta.AddSharedDataRef(_, _, _, _) { false }
+                    ExtentDelta.DropTreeBlockRef(_, _, _, _) { true }
+                    ExtentDelta.DropDataRef(_, _, _, _, _)   { true }
+                    ExtentDelta.DropSharedDataRef(_, _, _)   { true }
+                }
+                if isDrop {
+                    try applyOneExtentDelta(we, dev, sb, chunks, nc, devTreeLoc, extentTreeLoc, batch[bi])
+                }
             }
             continue
         }
@@ -2097,7 +3334,8 @@ pub fn commitTransaction(
         }
 
         // For legacy ^skinny-metadata, refresh `tree_block_info.firstKey` in EXTENT_TREE
-        // in case item 0 of an already-allocated node shifted after its AddTreeBlock delta ran.
+        // in case item 0 of an already-allocated node shifted after its AddTreeBlockRef delta ran
+        // (preserving any existing `refs` and inline backrefs!).
         if !isSkinny && !refreshedLegacyFirstKeys {
             refreshedLegacyFirstKeys = true
             var allocKeys: []u64 = []
@@ -2105,15 +3343,25 @@ pub fn commitTransaction(
                 append(mut &allocKeys, bn + u64(0))
             })
             for bn in allocKeys {
-                let meta = we.allocatedNodesInTx.get(&bn).unwrap()
                 let fk = try nodeCurrentFirstKey(nc, dev, chunks, bn)
                 let k = fmt.BtrfsKey{
                     objectid: bn,
                     itemType: fmt.BTRFS_EXTENT_ITEM_KEY,
                     offset: u64(sb.nodesize)
                 }
-                let pay = fmt.encodeLegacyMetadataExtentItem(u64(1), we.transid, fk, meta.level, meta.treeId)
-                try treePutItem(we, dev, sb, chunks, nc, devTreeLoc, fmt.BTRFS_EXTENT_TREE_OBJECTID, extentTreeLoc, k, &pay)
+                match try btree.searchExact(nc, dev, chunks, extentTreeLoc.bytenr, extentTreeLoc.level, k) {
+                    Some(existingPay) {
+                        if len(existingPay) >= 42 {
+                            let oldFk = try fmt.decodeKey(&existingPay, 24)
+                            if oldFk.cmp(fk) != 0 {
+                                var patched = existingPay
+                                fmt.encodeKey(mut &patched, 24, fk)
+                                try treePutItem(we, dev, sb, chunks, nc, devTreeLoc, fmt.BTRFS_EXTENT_TREE_OBJECTID, extentTreeLoc, k, &patched)
+                            }
+                        }
+                    }
+                    None {}
+                }
             }
             if len(we.extentDeltas) > 0 || len(we.csumOps) > 0 {
                 continue
@@ -2198,6 +3446,10 @@ pub fn commitTransaction(
     if sb.cacheGeneration != u64(0) && sb.cacheGeneration != fmt.BTRFS_MAX_U64 {
         sb.cacheGeneration = u64(0)
     }
+    let uuidTid = fmt.BTRFS_UUID_TREE_OBJECTID
+    if we.dirtyRootIds.has(&uuidTid) && sb.uuidTreeGeneration > u64(0) {
+        sb.uuidTreeGeneration = we.transid
+    }
 
     let extentGen = match we.rootItems.get(&fmt.BTRFS_EXTENT_TREE_OBJECTID) {
         Some(r) { r.generation }
@@ -2256,10 +3508,14 @@ pub fn commitTransaction(
 
     try dev.syncDevice()
 
+    we.extentTreeShadow = copyTreeLoc(extentTreeLoc)
     we.activeTx = false
     we.chunkTreeChanged = false
     we.pinnedFreedSpans = []
     we.allocatedNodesInTx.clear()
+    we.frozenNodesInTx.clear()
+    we.fullBackrefNodes.clear()
+    we.convertedFullLeavesInTx.clear()
     we.allocatedDataInTx.clear()
     we.dirtyRootIds.clear()
     we.treeNodeDelta.clear()
@@ -2502,6 +3758,96 @@ pub fn dirInsertLink(
 pub type RemovedDirTarget = value record {
     pub childObjectid: u64
     pub dirType: byte
+}
+
+/// Inserts a subvolume or snapshot root entry (`location = (childRootId, BTRFS_ROOT_ITEM_KEY, BTRFS_MAX_U64)`)
+/// into `dirObjId` (`DIR_ITEM` + `DIR_INDEX` + `dirIno.size += 2*len(name)`), returning `sequence` for `ROOT_REF`.
+pub fn dirInsertSubvolRootLink(
+    we: mut &BtrfsWriteEngine,
+    dev: mut &bdev.BtrfsDevice,
+    sb: mut &fmt.BtrfsSuperBlock,
+    chunks: mut &bdev.BtrfsChunkMap,
+    nc: mut &bcache.NodeCache,
+    devTreeLoc: mut &fmt.TreeRootLoc,
+    parentSubvolLoc: mut &fmt.TreeRootLoc,
+    dirObjId: u64,
+    dirIno: mut &fmt.BtrfsInodeItem,
+    childRootId: u64,
+    nameBytes: &[byte],
+    now: fmt.BtrfsTimespec
+): Result[u64, fmt.BtrfsError] {
+    let h = fmt.btrfsNameHash(nameBytes)
+    let dirItemKey = fmt.BtrfsKey{
+        objectid: dirObjId,
+        itemType: fmt.BTRFS_DIR_ITEM_KEY,
+        offset: h
+    }
+    var bucket: []fmt.BtrfsDirEntry = []
+    match try btree.searchExact(nc, dev, chunks, parentSubvolLoc.bytenr, parentSubvolLoc.level, dirItemKey) {
+        Some(pay) {
+            bucket = try fmt.decodeDirEntries(&pay)
+            for i in 0..len(bucket) {
+                if bytesEqSlice(&bucket[i].name, nameBytes) {
+                    return Err(fmt.BtrfsError.Exists)
+                }
+            }
+        }
+        None {}
+    }
+
+    let seq = try nextDirIndexSeq(dev, chunks, nc, copyTreeLoc(parentSubvolLoc), dirObjId, dirIno.sequence)
+    var nmCopy1 = array(len(nameBytes), byte(0))
+    for i in 0..len(nameBytes) { nmCopy1[i] = nameBytes[i] }
+    var nmCopy2 = array(len(nameBytes), byte(0))
+    for i in 0..len(nameBytes) { nmCopy2[i] = nameBytes[i] }
+
+    let locKey = fmt.BtrfsKey{
+        objectid: childRootId,
+        itemType: fmt.BTRFS_ROOT_ITEM_KEY,
+        offset: fmt.BTRFS_MAX_U64
+    }
+    append(mut &bucket, fmt.BtrfsDirEntry{
+        location: locKey,
+        transid: we.transid,
+        dataLen: u16(0),
+        nameLen: u16(len(nameBytes)),
+        dirType: fmt.BTRFS_FT_DIR,
+        name: nmCopy1,
+        data: []
+    })
+    let bucketPay = fmt.encodeDirEntries(&bucket)
+    try treePutItem(we, dev, sb, chunks, nc, devTreeLoc, parentSubvolLoc.rootId, parentSubvolLoc, dirItemKey, &bucketPay)
+
+    let singleArr: []fmt.BtrfsDirEntry = [fmt.BtrfsDirEntry{
+        location: locKey,
+        transid: we.transid,
+        dataLen: u16(0),
+        nameLen: u16(len(nameBytes)),
+        dirType: fmt.BTRFS_FT_DIR,
+        name: nmCopy2,
+        data: []
+    }]
+    let idxPay = fmt.encodeDirEntries(&singleArr)
+    let dirIdxKey = fmt.BtrfsKey{
+        objectid: dirObjId,
+        itemType: fmt.BTRFS_DIR_INDEX_KEY,
+        offset: seq
+    }
+    try treePutItem(we, dev, sb, chunks, nc, devTreeLoc, parentSubvolLoc.rootId, parentSubvolLoc, dirIdxKey, &idxPay)
+
+    dirIno.size += u64(2 * len(nameBytes))
+    dirIno.sequence = seq
+    dirIno.transid = we.transid
+    dirIno.mtime = now
+    dirIno.ctime = now
+    let dirInoPay = fmt.encodeInodeItemBytes(dirIno)
+    let dirInoKey = fmt.BtrfsKey{
+        objectid: dirObjId,
+        itemType: fmt.BTRFS_INODE_ITEM_KEY,
+        offset: u64(0)
+    }
+    try treePutItem(we, dev, sb, chunks, nc, devTreeLoc, parentSubvolLoc.rootId, parentSubvolLoc, dirInoKey, &dirInoPay)
+    return Ok(seq)
 }
 
 pub fn dirRemoveLink(

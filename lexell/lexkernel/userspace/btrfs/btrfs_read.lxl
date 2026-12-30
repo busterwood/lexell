@@ -19,6 +19,7 @@ import "./btrfs_dev" as bdev
 import "./btrfs_cache" as bcache
 import "./btrfs_tree" as btree
 import "./btrfs_write" as bwrite
+import "./btrfs_cow" as bcow
 
 pub const BTRFS_MOUNT_ROOT_VINO: u32 = 256
 pub const BTRFS_MAX_VINO: u32        = 0x7ffe_ffff
@@ -589,10 +590,19 @@ pub type BtrfsFs = record {
 
     vinoTable: []InodeRefKey // index `int(vino - 256)`
     keyToVino: FastMap[InodeRefKey, u32]
+    stubParents: FastMap[InodeRefKey, InodeRefKey]
 
     pub we: bwrite.BtrfsWriteEngine
     openPins: FastMap[u32, u32]
     orphanUnlinked: FastMap[u32, bool]
+}
+
+pub const BTRFS_EMPTY_SUBVOL_DIR_OBJECTID: u64 = 2
+const BTRFS_STUB_OBJID_PREFIX: u64             = 0xf000_0000_0000_0000
+const BTRFS_STUB_OBJID_MASK: u64               = 0xff00_0000_0000_0000
+
+fn isStubSubvolObjId(objId: u64): bool {
+    return (objId & BTRFS_STUB_OBJID_MASK) == BTRFS_STUB_OBJID_PREFIX
 }
 
 pub fn (fs: mut &BtrfsFs) drop() {
@@ -853,6 +863,7 @@ pub fn mountBtrfs(path: &str, opts: BtrfsMountOpts): Result[BtrfsFs, fmt.BtrfsEr
     var vinoTable: []InodeRefKey = [mountRootKey]
     var keyToVino: FastMap[InodeRefKey, u32] = newFastMap()
     keyToVino.put(mountRootKey, BTRFS_MOUNT_ROOT_VINO)
+    let stubParents: FastMap[InodeRefKey, InodeRefKey] = newFastMap()
     let we = bwrite.newWriteEngine(opts.compressMode, opts.compressLevel)
     let openPins: FastMap[u32, u32] = newFastMap()
     let orphanUnlinked: FastMap[u32, bool] = newFastMap()
@@ -879,6 +890,7 @@ pub fn mountBtrfs(path: &str, opts: BtrfsMountOpts): Result[BtrfsFs, fmt.BtrfsEr
         nextMinor: nextMinor,
         vinoTable: vinoTable,
         keyToVino: keyToVino,
+        stubParents: stubParents,
         we: we,
         openPins: openPins,
         orphanUnlinked: orphanUnlinked
@@ -967,6 +979,28 @@ type LoadedInode = value record {
 
 fn (fs: mut &BtrfsFs) loadInodeItem(rootId: u64, objectid: u64): Result[LoadedInode, fmt.BtrfsError] {
     let tree = try fs.getSubvolTree(rootId)
+    if isStubSubvolObjId(objectid) {
+        let zTs = fmt.BtrfsTimespec{sec: u64(0), nsec: u32(0)}
+        let stubIno = fmt.BtrfsInodeItem{
+            generation: u64(1),
+            transid: u64(1),
+            size: u64(0),
+            nbytes: u64(0),
+            blockGroup: u64(0),
+            nlink: u32(1),
+            uid: u32(0),
+            gid: u32(0),
+            mode: fmt.S_IFDIR | u32(0x16d),
+            rdev: u64(0),
+            flags: u64(0),
+            sequence: u64(1),
+            atime: zTs,
+            ctime: zTs,
+            mtime: zTs,
+            otime: zTs
+        }
+        return Ok(LoadedInode{tree: tree, ino: stubIno})
+    }
     let key = fmt.BtrfsKey{
         objectid: objectid,
         itemType: fmt.BTRFS_INODE_ITEM_KEY,
@@ -989,6 +1023,38 @@ fn (fs: mut &BtrfsFs) loadInodeItem(rootId: u64, objectid: u64): Result[LoadedIn
     }
 }
 
+fn (fs: mut &BtrfsFs) resolveRootDirItemTarget(dirRef: InodeRefKey, childRootId: u64): Result[InodeRefKey, fmt.BtrfsError] {
+    let backKey = fmt.BtrfsKey{
+        objectid: childRootId,
+        itemType: fmt.BTRFS_ROOT_BACKREF_KEY,
+        offset: dirRef.rootId
+    }
+    match try btree.searchExact(
+        mut &fs.nodeCache,
+        mut &fs.dev,
+        &fs.chunks,
+        fs.rootTree.bytenr,
+        fs.rootTree.level,
+        backKey
+    ) {
+        Some(pay) {
+            let backDirId = try fmt.decodeRootBackrefParent(&pay)
+            if backDirId == dirRef.objectid {
+                let childSubvol = try fs.getSubvolTree(childRootId)
+                return Ok(InodeRefKey{rootId: childSubvol.rootId, objectid: childSubvol.rootDirid})
+            }
+        }
+        None {}
+    }
+    // Inherited subvolume mountpoint inside a snapshot: expose as empty BTRFS_EMPTY_SUBVOL_DIR_OBJECTID (ino=2) stub!
+    let stubKey = InodeRefKey{
+        rootId: dirRef.rootId,
+        objectid: BTRFS_STUB_OBJID_PREFIX | childRootId
+    }
+    fs.stubParents.put(stubKey, dirRef)
+    return Ok(stubKey)
+}
+
 fn bytesEq(a: &[byte], b: &[byte]): bool {
     if len(a) != len(b) { return false }
     for i in 0..len(a) {
@@ -1000,6 +1066,12 @@ fn bytesEq(a: &[byte], b: &[byte]): bool {
 fn (fs: mut &BtrfsFs) resolveParentDir(cur: InodeRefKey): Result[InodeRefKey, fmt.BtrfsError] {
     if cur.rootId == fs.defaultRootId && cur.objectid == fs.defaultRootDirId {
         return Ok(cur)
+    }
+    if isStubSubvolObjId(cur.objectid) {
+        return match fs.stubParents.get(&cur) {
+            Some(p) { Ok(p) }
+            None    { Ok(InodeRefKey{rootId: cur.rootId, objectid: fmt.BTRFS_FIRST_FREE_OBJECTID}) }
+        }
     }
     let tree = try fs.getSubvolTree(cur.rootId)
     if cur.objectid == tree.rootDirid {
@@ -1089,8 +1161,7 @@ fn (fs: mut &BtrfsFs) lookupChildInDir(dirRef: InodeRefKey, comp: &[byte]): Resu
                 return Ok(InodeRefKey{rootId: dirRef.rootId, objectid: ent.location.objectid})
             }
             if ent.location.itemType == fmt.BTRFS_ROOT_ITEM_KEY {
-                let childSubvol = try fs.getSubvolTree(ent.location.objectid)
-                return Ok(InodeRefKey{rootId: childSubvol.rootId, objectid: childSubvol.rootDirid})
+                return fs.resolveRootDirItemTarget(dirRef, ent.location.objectid)
             }
             return Err(fmt.BtrfsError.CorruptNode)
         }
@@ -1499,12 +1570,17 @@ pub fn (fs: mut &BtrfsFs) statVino(vino: u32): Result[BtrfsStat, fmt.BtrfsError]
     let tree = loaded.tree
     let ino = loaded.ino
     let minor = fs.minorForRoot(refKey.rootId)
+    let repIno = if isStubSubvolObjId(refKey.objectid) {
+        BTRFS_EMPTY_SUBVOL_DIR_OBJECTID
+    } else {
+        refKey.objectid
+    }
     return Ok(BtrfsStat{
         vino: vino,
         rootId: refKey.rootId,
         stDev: linuxMakedev(u32(0), minor),
         stDevMinor: minor,
-        stIno64: refKey.objectid,
+        stIno64: repIno,
         mode: ino.mode,
         nlink: ino.nlink,
         uid: ino.uid,
@@ -1544,7 +1620,7 @@ pub fn (fs: mut &BtrfsFs) readdirVino(dirVino: u32, cursor: u64, maxEntries: int
     if (dirIno.mode & fmt.S_IFMT) != fmt.S_IFDIR {
         return Err(fmt.BtrfsError.NotDir)
     }
-    if cursor == fmt.BTRFS_MAX_U64 {
+    if isStubSubvolObjId(dirRef.objectid) || cursor == fmt.BTRFS_MAX_U64 {
         return Ok(ReaddirBatch{entries: [], nextCursor: fmt.BTRFS_MAX_U64, eof: true})
     }
 
@@ -1589,19 +1665,24 @@ pub fn (fs: mut &BtrfsFs) readdirVino(dirVino: u32, cursor: u64, maxEntries: int
         var ftype = ent.dirType
 
         if ent.location.itemType == fmt.BTRFS_ROOT_ITEM_KEY {
-            let childSub = try fs.getSubvolTree(ent.location.objectid)
-            childRootId = childSub.rootId
-            childObjId = childSub.rootDirid
+            let resolved = try fs.resolveRootDirItemTarget(dirRef, ent.location.objectid)
+            childRootId = resolved.rootId
+            childObjId = resolved.objectid
             ftype = fmt.BTRFS_FT_DIR
         } else if ent.location.itemType != fmt.BTRFS_INODE_ITEM_KEY {
             return Err(fmt.BtrfsError.CorruptNode)
         }
 
         let childVino = try fs.internVino(childRootId, childObjId)
+        let repChildIno = if isStubSubvolObjId(childObjId) {
+            BTRFS_EMPTY_SUBVOL_DIR_OBJECTID
+        } else {
+            childObjId
+        }
         append(mut &out, ReaddirEntry{
             vino: childVino,
             rootId: childRootId,
-            ino64: childObjId,
+            ino64: repChildIno,
             dirType: ftype,
             dtType: fmt.btrfsFtToPosixDt(ftype),
             nextCursor: nextCur,
@@ -1873,6 +1954,9 @@ fn (fs: mut &BtrfsFs) putInodeInSubvol(
     objectid: u64,
     ino: &fmt.BtrfsInodeItem
 ): Result[Unit, fmt.BtrfsError] {
+    if isStubSubvolObjId(objectid) {
+        return Err(fmt.BtrfsError.NotPermitted)
+    }
     let pay = fmt.encodeInodeItemBytes(ino)
     let key = fmt.BtrfsKey{
         objectid: objectid,
@@ -2112,6 +2196,9 @@ pub fn (fs: mut &BtrfsFs) createFileAt(
 ): Result[u32, fmt.BtrfsError] {
     try bwrite.validateEntryName(name)
     let dirRef = try fs.resolveVino(dirVino)
+    if isStubSubvolObjId(dirRef.objectid) {
+        return Err(fmt.BtrfsError.NotPermitted)
+    }
     var subvolLoc = try fs.checkSubvolWritable(dirRef.rootId)
     var dirIno = (try fs.loadInodeItem(dirRef.rootId, dirRef.objectid)).ino
     if (dirIno.mode & fmt.S_IFMT) != fmt.S_IFDIR {
@@ -2613,6 +2700,9 @@ pub fn (fs: mut &BtrfsFs) fallocateVino(vino: u32, mode: u32, offset: u64, lengt
 pub fn (fs: mut &BtrfsFs) mkdirAt(dirVino: u32, name: &str, mode: u32, uid: u32, gid: u32): Result[u32, fmt.BtrfsError] {
     try bwrite.validateEntryName(name)
     let dirRef = try fs.resolveVino(dirVino)
+    if isStubSubvolObjId(dirRef.objectid) {
+        return Err(fmt.BtrfsError.NotPermitted)
+    }
     var subvolLoc = try fs.checkSubvolWritable(dirRef.rootId)
     var dirIno = (try fs.loadInodeItem(dirRef.rootId, dirRef.objectid)).ino
     if (dirIno.mode & fmt.S_IFMT) != fmt.S_IFDIR {
@@ -2681,7 +2771,7 @@ pub fn (fs: mut &BtrfsFs) rmdirAt(dirVino: u32, name: &str): Result[Unit, fmt.Bt
     }
 
     let childRef = try fs.lookupChildInDir(dirRef, name.bytes())
-    if childRef.rootId != dirRef.rootId || childRef.objectid == subvolLoc.rootDirid {
+    if childRef.rootId != dirRef.rootId || childRef.objectid == subvolLoc.rootDirid || isStubSubvolObjId(childRef.objectid) {
         return Err(fmt.BtrfsError.NotPermitted)
     }
     let childIno = (try fs.loadInodeItem(childRef.rootId, childRef.objectid)).ino
@@ -2823,6 +2913,9 @@ pub fn (fs: mut &BtrfsFs) symlinkAt(
     }
 
     let dirRef = try fs.resolveVino(dirVino)
+    if isStubSubvolObjId(dirRef.objectid) {
+        return Err(fmt.BtrfsError.NotPermitted)
+    }
     var subvolLoc = try fs.checkSubvolWritable(dirRef.rootId)
     var dirIno = (try fs.loadInodeItem(dirRef.rootId, dirRef.objectid)).ino
     if (dirIno.mode & fmt.S_IFMT) != fmt.S_IFDIR {
@@ -3335,6 +3428,9 @@ pub fn (fs: mut &BtrfsFs) mknodAt(
     }
 
     let dirRef = try fs.resolveVino(dirVino)
+    if isStubSubvolObjId(dirRef.objectid) {
+        return Err(fmt.BtrfsError.NotPermitted)
+    }
     var subvolLoc = try fs.checkSubvolWritable(dirRef.rootId)
     var dirIno = (try fs.loadInodeItem(dirRef.rootId, dirRef.objectid)).ino
     if (dirIno.mode & fmt.S_IFMT) != fmt.S_IFDIR {
@@ -3431,6 +3527,7 @@ pub fn (fs: mut &BtrfsFs) abortTransaction(): Result[Unit, fmt.BtrfsError] {
     fs.pageCache.invalidateAllUnpinned()
     fs.openPins.clear()
     fs.orphanUnlinked.clear()
+    fs.stubParents.clear()
     fs.we = bwrite.newWriteEngine(compMode, compLvl)
 
     let sbRes = try readSuperWithFallback(mut &fs.dev)
@@ -3527,4 +3624,423 @@ pub fn (fs: mut &BtrfsFs) abortTransaction(): Result[Unit, fmt.BtrfsError] {
         fs.subvolCache.put(sv.rootId, sv)
     }
     return Ok(Unit{})
+}
+
+// ---------------------------------------------------------------- Phase 3: Tier-2 Btrfs Superpowers (Reflinks, Subvolumes, Snapshots)
+
+pub fn (fs: mut &BtrfsFs) cloneFile(srcVino: u32, dstVino: u32): Result[Unit, fmt.BtrfsError] {
+    let srcRef = try fs.resolveVino(srcVino)
+    let dstRef = try fs.resolveVino(dstVino)
+    if srcRef.rootId == dstRef.rootId && srcRef.objectid == dstRef.objectid {
+        return Err(fmt.BtrfsError.InvalidArg)
+    }
+
+    let srcLoaded = try fs.loadInodeItem(srcRef.rootId, srcRef.objectid)
+    let srcTree = srcLoaded.tree
+    let srcIno = srcLoaded.ino
+    let srcKind = srcIno.mode & fmt.S_IFMT
+    if srcKind == fmt.S_IFDIR {
+        return Err(fmt.BtrfsError.IsDir)
+    }
+    if srcKind != fmt.S_IFREG {
+        return Err(fmt.BtrfsError.InvalidArg)
+    }
+
+    var dstSubvolLoc = try fs.checkSubvolWritable(dstRef.rootId)
+    var dstIno = (try fs.loadInodeItem(dstRef.rootId, dstRef.objectid)).ino
+    let dstKind = dstIno.mode & fmt.S_IFMT
+    if dstKind == fmt.S_IFDIR {
+        return Err(fmt.BtrfsError.IsDir)
+    }
+    if dstKind != fmt.S_IFREG {
+        return Err(fmt.BtrfsError.InvalidArg)
+    }
+
+    if srcIno.size == u64(0) {
+        try bwrite.punchFileExtentRange(
+            mut &fs.we,
+            mut &fs.dev,
+            mut &fs.sb,
+            mut &fs.chunks,
+            mut &fs.nodeCache,
+            mut &fs.devTree,
+            mut &dstSubvolLoc,
+            dstRef.objectid,
+            u64(0),
+            fmt.BTRFS_MAX_U64
+        )
+        let now = bwrite.nowTimespec()
+        dstIno.size = u64(0)
+        dstIno.nbytes = u64(0)
+        dstIno.transid = fs.we.transid
+        dstIno.mtime = now
+        dstIno.ctime = now
+        try fs.putInodeInSubvol(mut &dstSubvolLoc, dstRef.objectid, &dstIno)
+        fs.pageCache.invalidateVino(dstVino)
+        return Ok(Unit{})
+    }
+
+    let srcLayout = try fs.inspectInodeExtentLayout(srcTree, srcRef.objectid)
+    let srcIsInline = match srcLayout {
+        InodeExtentLayout.InlineOnly     { true }
+        InodeExtentLayout.EmptyExtents   { false }
+        InodeExtentLayout.RegularExtents { false }
+    }
+
+    if srcIsInline {
+        let inlKey = fmt.BtrfsKey{
+            objectid: srcRef.objectid,
+            itemType: fmt.BTRFS_EXTENT_DATA_KEY,
+            offset: u64(0)
+        }
+        let rawInlOpt = try btree.searchExact(mut &fs.nodeCache, mut &fs.dev, &fs.chunks, srcTree.bytenr, srcTree.level, inlKey)
+        let rawInl = match rawInlOpt {
+            Some(p) { p }
+            None    { return Err(fmt.BtrfsError.CorruptExtent) }
+        }
+        let srcFe = try fmt.decodeFileExtent(&rawInl)
+        try bwrite.punchFileExtentRange(
+            mut &fs.we,
+            mut &fs.dev,
+            mut &fs.sb,
+            mut &fs.chunks,
+            mut &fs.nodeCache,
+            mut &fs.devTree,
+            mut &dstSubvolLoc,
+            dstRef.objectid,
+            u64(0),
+            fmt.BTRFS_MAX_U64
+        )
+        let newInlPay = fmt.encodeFileExtentInline(fs.we.transid, srcFe.ramBytes, srcFe.compression, &srcFe.inlineData)
+        let dstInlKey = fmt.BtrfsKey{
+            objectid: dstRef.objectid,
+            itemType: fmt.BTRFS_EXTENT_DATA_KEY,
+            offset: u64(0)
+        }
+        try bwrite.treePutItem(
+            mut &fs.we,
+            mut &fs.dev,
+            mut &fs.sb,
+            mut &fs.chunks,
+            mut &fs.nodeCache,
+            mut &fs.devTree,
+            dstSubvolLoc.rootId,
+            mut &dstSubvolLoc,
+            dstInlKey,
+            &newInlPay
+        )
+        if srcFe.compression != fmt.BTRFS_COMPRESS_NONE {
+            dstIno.flags = dstIno.flags | fmt.BTRFS_INODE_COMPRESS
+            if srcFe.compression == fmt.BTRFS_COMPRESS_ZSTD {
+                fs.sb.incompatFlags = fs.sb.incompatFlags | fmt.BTRFS_FEATURE_INCOMPAT_COMPRESS_ZSTD
+            }
+        }
+        let now = bwrite.nowTimespec()
+        dstIno.size = srcIno.size
+        dstIno.nbytes = srcIno.size
+        dstIno.transid = fs.we.transid
+        dstIno.mtime = now
+        dstIno.ctime = now
+        try fs.putInodeInSubvol(mut &dstSubvolLoc, dstRef.objectid, &dstIno)
+        fs.pageCache.invalidateVino(dstVino)
+        return Ok(Unit{})
+    }
+
+    try bcow.executeCloneRegularRange(
+        mut &fs.we,
+        mut &fs.dev,
+        mut &fs.sb,
+        mut &fs.chunks,
+        mut &fs.nodeCache,
+        mut &fs.devTree,
+        srcTree,
+        srcRef.objectid,
+        u64(0),
+        srcIno.size,
+        mut &dstSubvolLoc,
+        dstRef.objectid,
+        mut &dstIno,
+        u64(0),
+        srcIno.size,
+        true
+    )
+    fs.saveSubvolTree(dstSubvolLoc)
+    fs.pageCache.invalidateVino(dstVino)
+    return Ok(Unit{})
+}
+
+pub fn (fs: mut &BtrfsFs) cloneFileRange(
+    srcVino: u32,
+    srcOff: u64,
+    cloneLen: u64,
+    dstVino: u32,
+    dstOff: u64
+): Result[Unit, fmt.BtrfsError] {
+    let secMask = u64(fmt.BTRFS_SECTOR_SIZE - 1)
+    if (srcOff & secMask) != u64(0) || (dstOff & secMask) != u64(0) {
+        return Err(fmt.BtrfsError.InvalidArg)
+    }
+
+    let srcRef = try fs.resolveVino(srcVino)
+    let dstRef = try fs.resolveVino(dstVino)
+
+    let srcLoaded = try fs.loadInodeItem(srcRef.rootId, srcRef.objectid)
+    var srcTree = srcLoaded.tree
+    let srcIno = srcLoaded.ino
+    let srcKind = srcIno.mode & fmt.S_IFMT
+    if srcKind == fmt.S_IFDIR {
+        return Err(fmt.BtrfsError.IsDir)
+    }
+    if srcKind != fmt.S_IFREG {
+        return Err(fmt.BtrfsError.InvalidArg)
+    }
+
+    var dstSubvolLoc = try fs.checkSubvolWritable(dstRef.rootId)
+    var dstIno = (try fs.loadInodeItem(dstRef.rootId, dstRef.objectid)).ino
+    let dstKind = dstIno.mode & fmt.S_IFMT
+    if dstKind == fmt.S_IFDIR {
+        return Err(fmt.BtrfsError.IsDir)
+    }
+    if dstKind != fmt.S_IFREG {
+        return Err(fmt.BtrfsError.InvalidArg)
+    }
+
+    if cloneLen == u64(0) {
+        if srcOff >= srcIno.size {
+            return Ok(Unit{})
+        }
+    } else {
+        if srcOff > srcIno.size || cloneLen > srcIno.size - srcOff {
+            return Err(fmt.BtrfsError.InvalidArg)
+        }
+    }
+
+    let effLen = if cloneLen == u64(0) { srcIno.size - srcOff } else { cloneLen }
+    if effLen == u64(0) {
+        return Ok(Unit{})
+    }
+    if dstOff > fmt.BTRFS_MAX_U64 - effLen {
+        return Err(fmt.BtrfsError.InvalidArg)
+    }
+
+    // Unaligned tail length is valid ONLY when cloning from source EOF to at/past destination EOF
+    if (effLen & secMask) != u64(0) {
+        if srcOff + effLen != srcIno.size || dstOff + effLen < dstIno.size {
+            return Err(fmt.BtrfsError.InvalidArg)
+        }
+    }
+
+    // Reject overlapping ranges on the same inode (non-overlapping intra-file range clone IS valid!)
+    let alignedEff = bwrite.alignUpU64(effLen, u64(fmt.BTRFS_SECTOR_SIZE))
+    if srcRef.rootId == dstRef.rootId && srcRef.objectid == dstRef.objectid {
+        let sEnd = srcOff + alignedEff
+        let dEnd = dstOff + alignedEff
+        if srcOff < dEnd && dstOff < sEnd {
+            return Err(fmt.BtrfsError.InvalidArg)
+        }
+    }
+
+    let srcLayout = try fs.inspectInodeExtentLayout(srcTree, srcRef.objectid)
+    let dstLayout = try fs.inspectInodeExtentLayout(dstSubvolLoc, dstRef.objectid)
+    let srcIsInline = match srcLayout {
+        InodeExtentLayout.InlineOnly     { true }
+        InodeExtentLayout.EmptyExtents   { false }
+        InodeExtentLayout.RegularExtents { false }
+    }
+    let dstIsInline = match dstLayout {
+        InodeExtentLayout.InlineOnly     { true }
+        InodeExtentLayout.EmptyExtents   { false }
+        InodeExtentLayout.RegularExtents { false }
+    }
+
+    if srcIsInline {
+        // `srcOff` is 0 because `srcIno.size <= 2048 < 4096` and `srcOff` is 4096-aligned
+        let dstCanStayInline = match dstLayout {
+            InodeExtentLayout.EmptyExtents   { dstOff == u64(0) && dstIno.size <= effLen }
+            InodeExtentLayout.InlineOnly     { dstOff == u64(0) && dstIno.size <= effLen }
+            InodeExtentLayout.RegularExtents { false }
+        }
+        var plainBuf = array(int(effLen), byte(0))
+        let got = try fs.readVino(srcVino, u64(0), mut &plainBuf)
+        if u64(got) != effLen {
+            return Err(fmt.BtrfsError.CorruptExtent)
+        }
+
+        if dstCanStayInline {
+            try bwrite.writeInlineDataExtent(
+                mut &fs.we,
+                mut &fs.dev,
+                mut &fs.sb,
+                mut &fs.chunks,
+                mut &fs.nodeCache,
+                mut &fs.devTree,
+                mut &dstSubvolLoc,
+                dstRef.objectid,
+                mut &dstIno,
+                &plainBuf
+            )
+            let now = bwrite.nowTimespec()
+            dstIno.transid = fs.we.transid
+            dstIno.mtime = now
+            dstIno.ctime = now
+            try fs.putInodeInSubvol(mut &dstSubvolLoc, dstRef.objectid, &dstIno)
+            fs.pageCache.invalidateVino(dstVino)
+            return Ok(Unit{})
+        }
+
+        if dstIsInline {
+            try fs.promoteInlineToRegular(dstVino, dstRef, mut &dstSubvolLoc, mut &dstIno)
+        }
+        var secBuf = array(fmt.BTRFS_SECTOR_SIZE, byte(0))
+        for i in 0..len(plainBuf) { secBuf[i] = plainBuf[i] }
+        let newSz = if dstOff + effLen > dstIno.size { dstOff + effLen } else { dstIno.size }
+        try bwrite.writeAlignedRegularExtents(
+            mut &fs.we,
+            mut &fs.dev,
+            mut &fs.sb,
+            mut &fs.chunks,
+            mut &fs.nodeCache,
+            mut &fs.devTree,
+            mut &dstSubvolLoc,
+            dstRef.objectid,
+            mut &dstIno,
+            dstOff,
+            &secBuf,
+            newSz
+        )
+        let now = bwrite.nowTimespec()
+        dstIno.transid = fs.we.transid
+        dstIno.mtime = now
+        dstIno.ctime = now
+        try fs.putInodeInSubvol(mut &dstSubvolLoc, dstRef.objectid, &dstIno)
+        fs.pageCache.invalidateVino(dstVino)
+        return Ok(Unit{})
+    }
+
+    if dstIsInline {
+        try fs.promoteInlineToRegular(dstVino, dstRef, mut &dstSubvolLoc, mut &dstIno)
+        srcTree = try fs.getSubvolTree(srcRef.rootId)
+    }
+
+    let newDstSize = if dstOff + effLen > dstIno.size { dstOff + effLen } else { dstIno.size }
+    try bcow.executeCloneRegularRange(
+        mut &fs.we,
+        mut &fs.dev,
+        mut &fs.sb,
+        mut &fs.chunks,
+        mut &fs.nodeCache,
+        mut &fs.devTree,
+        srcTree,
+        srcRef.objectid,
+        srcOff,
+        effLen,
+        mut &dstSubvolLoc,
+        dstRef.objectid,
+        mut &dstIno,
+        dstOff,
+        newDstSize,
+        false
+    )
+    fs.saveSubvolTree(dstSubvolLoc)
+    fs.pageCache.invalidateVino(dstVino)
+    return Ok(Unit{})
+}
+
+pub fn (fs: mut &BtrfsFs) createSubvolAt(
+    parentDirVino: u32,
+    name: &str,
+    readOnly: bool,
+    uid: u32,
+    gid: u32
+): Result[u32, fmt.BtrfsError] {
+    try bwrite.validateEntryName(name)
+    let parentRef = try fs.resolveVino(parentDirVino)
+    if isStubSubvolObjId(parentRef.objectid) {
+        return Err(fmt.BtrfsError.NotPermitted)
+    }
+    var parentSubvolLoc = try fs.checkSubvolWritable(parentRef.rootId)
+    var parentDirIno = (try fs.loadInodeItem(parentRef.rootId, parentRef.objectid)).ino
+    if (parentDirIno.mode & fmt.S_IFMT) != fmt.S_IFDIR {
+        return Err(fmt.BtrfsError.NotDir)
+    }
+    match fs.lookupChildInDir(parentRef, name.bytes()) {
+        Ok(_)  { return Err(fmt.BtrfsError.Exists) }
+        Err(e) {
+            if e != fmt.BtrfsError.NotFound { return Err(e) }
+        }
+    }
+
+    let newLoc = try bcow.executeCreateSubvol(
+        mut &fs.we,
+        mut &fs.dev,
+        mut &fs.sb,
+        mut &fs.chunks,
+        mut &fs.nodeCache,
+        mut &fs.rootTree,
+        mut &fs.devTree,
+        mut &fs.uuidTree,
+        mut &parentSubvolLoc,
+        parentRef.objectid,
+        mut &parentDirIno,
+        name.bytes(),
+        readOnly,
+        uid,
+        gid
+    )
+    fs.saveSubvolTree(parentSubvolLoc)
+    fs.saveSubvolTree(newLoc)
+    let _min = fs.minorForRoot(newLoc.rootId)
+    return fs.internVino(newLoc.rootId, newLoc.rootDirid)
+}
+
+pub fn (fs: mut &BtrfsFs) createSnapshotAt(
+    srcSubvolVino: u32,
+    dstParentDirVino: u32,
+    name: &str,
+    readOnly: bool
+): Result[u32, fmt.BtrfsError] {
+    try bwrite.validateEntryName(name)
+    let srcRef = try fs.resolveVino(srcSubvolVino)
+    let dstParentRef = try fs.resolveVino(dstParentDirVino)
+    if isStubSubvolObjId(srcRef.objectid) || isStubSubvolObjId(dstParentRef.objectid) {
+        return Err(fmt.BtrfsError.NotPermitted)
+    }
+
+    let srcTreeCheck = try fs.getSubvolTree(srcRef.rootId)
+    if srcRef.objectid != srcTreeCheck.rootDirid {
+        return Err(fmt.BtrfsError.InvalidArg)
+    }
+
+    var dstParentSubvolLoc = try fs.checkSubvolWritable(dstParentRef.rootId)
+    let dstParentIno = (try fs.loadInodeItem(dstParentRef.rootId, dstParentRef.objectid)).ino
+    if (dstParentIno.mode & fmt.S_IFMT) != fmt.S_IFDIR {
+        return Err(fmt.BtrfsError.NotDir)
+    }
+    match fs.lookupChildInDir(dstParentRef, name.bytes()) {
+        Ok(_)  { return Err(fmt.BtrfsError.Exists) }
+        Err(e) {
+            if e != fmt.BtrfsError.NotFound { return Err(e) }
+        }
+    }
+
+    let srcTree = try fs.getSubvolTree(srcRef.rootId)
+    let snapLoc = try bcow.executeCreateSnapshot(
+        mut &fs.we,
+        mut &fs.dev,
+        mut &fs.sb,
+        mut &fs.chunks,
+        mut &fs.nodeCache,
+        mut &fs.rootTree,
+        mut &fs.devTree,
+        mut &fs.uuidTree,
+        srcTree,
+        mut &dstParentSubvolLoc,
+        dstParentRef.objectid,
+        readOnly,
+        name.bytes()
+    )
+    fs.saveSubvolTree(dstParentSubvolLoc)
+    fs.saveSubvolTree(snapLoc)
+    let _min = fs.minorForRoot(snapLoc.rootId)
+    return fs.internVino(snapLoc.rootId, snapLoc.rootDirid)
 }

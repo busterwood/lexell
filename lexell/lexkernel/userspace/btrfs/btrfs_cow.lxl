@@ -1,0 +1,556 @@
+// userspace/btrfs/btrfs_cow.lxl -- Clean-Room Btrfs Tier-2 CoW Superpowers:
+//   1. O(1) Zero-Copy File & Sub-Range Reflinks (`FICLONE` / `FICLONERANGE` / `copy_file_range`)
+//      across same-file non-overlapping ranges, cross-file, and cross-subvolume / RDONLY snapshots
+//      (supporting uncompressed, ZSTD/ZLIB/LZO compressed, PREALLOC, and sparse files)
+//   2. Dynamic Subvolume Creation (`createSubvolAt`) with `ROOT_ITEM`, `ROOT_REF`, `ROOT_BACKREF`,
+//      and `UUID_TREE` (`UUID_KEY_SUBVOL`) registration
+//   3. O(1) Writable & Read-Only Snapshots (`createSnapshotAt`) across single-leaf and multi-level
+//      B-trees (including snapshots-of-snapshots and snapshotting a subvolume into itself).
+
+import "./btrfs_fmt" as fmt
+import "./btrfs_dev" as bdev
+import "./btrfs_cache" as bcache
+import "./btrfs_tree" as btree
+import "./btrfs_write" as bwrite
+
+// ---------------------------------------------------------------- 1. O(1) CoW File & Range Reflinks
+
+type ClonedExtentSpec = value record {
+    dstKeyOffset: u64
+    fe: fmt.BtrfsFileExtent
+}
+
+/// Clones non-inline file extents from `(srcTree, srcObjId)` `[srcOff .. srcOff + effLen)`
+/// into `(dstSubvolLoc, dstObjId)` at `dstOff` with zero data block copying.
+pub fn executeCloneRegularRange(
+    we: mut &bwrite.BtrfsWriteEngine,
+    dev: mut &bdev.BtrfsDevice,
+    sb: mut &fmt.BtrfsSuperBlock,
+    chunks: mut &bdev.BtrfsChunkMap,
+    nc: mut &bcache.NodeCache,
+    devTreeLoc: mut &fmt.TreeRootLoc,
+    srcTree: fmt.TreeRootLoc,
+    srcObjId: u64,
+    srcOff: u64,
+    effLen: u64,
+    dstSubvolLoc: mut &fmt.TreeRootLoc,
+    dstObjId: u64,
+    dstIno: mut &fmt.BtrfsInodeItem,
+    dstOff: u64,
+    newDstSize: u64,
+    punchFullDstFirst: bool
+): Result[Unit, fmt.BtrfsError] {
+    let alignedCloneLen = bwrite.alignUpU64(effLen, u64(fmt.BTRFS_SECTOR_SIZE))
+    let srcScanEnd = srcOff + alignedCloneLen
+
+    // 1. Snapshot all overlapping source EXTENT_DATA records BEFORE mutating destination
+    //    (safe even when `srcTree.rootId == dstSubvolLoc.rootId && srcObjId == dstObjId`).
+    var scanFrom = u64(0)
+    if effLen > u64(0) {
+        match try btree.searchFloor(
+            nc,
+            dev,
+            chunks,
+            srcTree.bytenr,
+            srcTree.level,
+            fmt.BtrfsKey{objectid: srcObjId, itemType: fmt.BTRFS_EXTENT_DATA_KEY, offset: srcOff}
+        ) {
+            Some(h) {
+                if h.key.objectid == srcObjId && h.key.itemType == fmt.BTRFS_EXTENT_DATA_KEY {
+                    scanFrom = h.key.offset
+                }
+            }
+            None {}
+        }
+    }
+
+    var specs: []ClonedExtentSpec = []
+    var anyCompressed = false
+    var anyZstd = false
+
+    if alignedCloneLen > u64(0) {
+        try btree.scanRange(
+            nc,
+            dev,
+            chunks,
+            srcTree.bytenr,
+            srcTree.level,
+            fmt.BtrfsKey{objectid: srcObjId, itemType: fmt.BTRFS_EXTENT_DATA_KEY, offset: scanFrom},
+            fmt.BtrfsKey{objectid: srcObjId, itemType: fmt.BTRFS_EXTENT_DATA_KEY, offset: srcScanEnd - u64(1)},
+            fn(k: fmt.BtrfsKey, pay: &[byte]): Result[bool, fmt.BtrfsError] {
+                if k.objectid != srcObjId || k.itemType != fmt.BTRFS_EXTENT_DATA_KEY {
+                    return Ok(true)
+                }
+                let fe = try fmt.decodeFileExtent(pay)
+                if fe.extentType == fmt.BTRFS_FILE_EXTENT_INLINE {
+                    return Err(fmt.BtrfsError.InvalidArg)
+                }
+                // Skip explicit ^no-holes hole items (`diskBytenr == 0` on REG); holes stay unpopulated after punch!
+                if fe.extentType == fmt.BTRFS_FILE_EXTENT_REG && fe.diskBytenr == u64(0) {
+                    return Ok(true)
+                }
+                let sStart = k.offset
+                let sEnd = sStart + fe.numBytes
+                let ovStart = if sStart > srcOff { sStart } else { srcOff }
+                let ovEnd = if sEnd < srcScanEnd { sEnd } else { srcScanEnd }
+                if ovEnd > ovStart {
+                    let sliceShift = ovStart - sStart
+                    let sliceLen = ovEnd - ovStart
+                    let dstKeyOff = dstOff + (ovStart - srcOff)
+                    if fe.compression != fmt.BTRFS_COMPRESS_NONE {
+                        anyCompressed = true
+                        if fe.compression == fmt.BTRFS_COMPRESS_ZSTD {
+                            anyZstd = true
+                        }
+                    }
+                    append(mut &specs, ClonedExtentSpec{
+                        dstKeyOffset: dstKeyOff,
+                        fe: fmt.BtrfsFileExtent{
+                            generation: fe.generation,
+                            ramBytes: fe.ramBytes,
+                            compression: fe.compression,
+                            encryption: byte(0),
+                            otherEncoding: u16(0),
+                            extentType: fe.extentType,
+                            diskBytenr: fe.diskBytenr,
+                            diskNumBytes: fe.diskNumBytes,
+                            extentOffset: fe.extentOffset + sliceShift,
+                            numBytes: sliceLen,
+                            inlineData: []
+                        }
+                    })
+                }
+                return Ok(true)
+            }
+        )
+    }
+
+    // 2. Punch target destination range (or entire destination file for whole-file `FICLONE`)
+    if punchFullDstFirst {
+        try bwrite.punchFileExtentRange(we, dev, sb, chunks, nc, devTreeLoc, dstSubvolLoc, dstObjId, u64(0), fmt.BTRFS_MAX_U64)
+    } else if alignedCloneLen > u64(0) {
+        try bwrite.punchFileExtentRange(we, dev, sb, chunks, nc, devTreeLoc, dstSubvolLoc, dstObjId, dstOff, dstOff + alignedCloneLen)
+    }
+
+    // 3. Insert cloned EXTENT_DATA pointers & increment EXTENT_TREE data backrefs!
+    for sp in specs {
+        let fePay = fmt.encodeFileExtentReg(&sp.fe)
+        let feKey = fmt.BtrfsKey{
+            objectid: dstObjId,
+            itemType: fmt.BTRFS_EXTENT_DATA_KEY,
+            offset: sp.dstKeyOffset
+        }
+        try bwrite.treePutItem(we, dev, sb, chunks, nc, devTreeLoc, dstSubvolLoc.rootId, dstSubvolLoc, feKey, &fePay)
+        if sp.fe.diskBytenr != u64(0) {
+            append(mut &we.extentDeltas, bwrite.ExtentDelta.AddDataRef{
+                diskBytenr: sp.fe.diskBytenr,
+                diskNumBytes: sp.fe.diskNumBytes,
+                gen: sp.fe.generation,
+                rootId: dstSubvolLoc.rootId,
+                objectid: dstObjId,
+                refOffset: sp.dstKeyOffset -% sp.fe.extentOffset
+            })
+        }
+    }
+
+    if anyCompressed {
+        dstIno.flags = dstIno.flags | fmt.BTRFS_INODE_COMPRESS
+    }
+    if anyZstd {
+        sb.incompatFlags = sb.incompatFlags | fmt.BTRFS_FEATURE_INCOMPAT_COMPRESS_ZSTD
+    }
+
+    dstIno.size = newDstSize
+    dstIno.nbytes = try bwrite.normalizeInodeExtentsAndNbytes(
+        we, dev, sb, chunks, nc, devTreeLoc, dstSubvolLoc, dstObjId, newDstSize
+    )
+    let now = bwrite.nowTimespec()
+    dstIno.transid = we.transid
+    dstIno.mtime = now
+    dstIno.ctime = now
+    let inoPay = fmt.encodeInodeItemBytes(dstIno)
+    let inoKey = fmt.BtrfsKey{
+        objectid: dstObjId,
+        itemType: fmt.BTRFS_INODE_ITEM_KEY,
+        offset: u64(0)
+    }
+    try bwrite.treePutItem(we, dev, sb, chunks, nc, devTreeLoc, dstSubvolLoc.rootId, dstSubvolLoc, inoKey, &inoPay)
+    return Ok(Unit{})
+}
+
+// ---------------------------------------------------------------- 2. Dynamic Subvolume Creation
+
+fn makeRootTemplateInode(nodesize: u32, now: fmt.BtrfsTimespec): fmt.BtrfsInodeItem {
+    return fmt.BtrfsInodeItem{
+        generation: u64(1),
+        transid: u64(0),
+        size: u64(3),
+        nbytes: u64(nodesize),
+        blockGroup: u64(0),
+        nlink: u32(1),
+        uid: u32(0),
+        gid: u32(0),
+        mode: fmt.S_IFDIR | u32(0x1ed),
+        rdev: u64(0),
+        flags: u64(0),
+        sequence: u64(0),
+        atime: now,
+        ctime: now,
+        mtime: now,
+        otime: now
+    }
+}
+
+fn registerUuidInUuidTree(
+    we: mut &bwrite.BtrfsWriteEngine,
+    dev: mut &bdev.BtrfsDevice,
+    sb: mut &fmt.BtrfsSuperBlock,
+    chunks: mut &bdev.BtrfsChunkMap,
+    nc: mut &bcache.NodeCache,
+    devTreeLoc: mut &fmt.TreeRootLoc,
+    uuidTreeLoc: mut &fmt.TreeRootLoc,
+    subvolUuid: &[byte],
+    subvolRootId: u64
+): Result[Unit, fmt.BtrfsError] {
+    if !uuidTreeLoc.present {
+        return Ok(Unit{})
+    }
+    let lo = fmt.getU64LE(subvolUuid, 0)
+    let hi = fmt.getU64LE(subvolUuid, 8)
+    let uKey = fmt.BtrfsKey{
+        objectid: lo,
+        itemType: fmt.BTRFS_UUID_KEY_SUBVOL,
+        offset: hi
+    }
+    var pay: [8]byte = [byte(0); 8]
+    fmt.putU64LE(mut &pay[..], 0, subvolRootId)
+    return bwrite.treePutItem(we, dev, sb, chunks, nc, devTreeLoc, fmt.BTRFS_UUID_TREE_OBJECTID, uuidTreeLoc, uKey, &pay[..])
+}
+
+pub fn executeCreateSubvol(
+    we: mut &bwrite.BtrfsWriteEngine,
+    dev: mut &bdev.BtrfsDevice,
+    sb: mut &fmt.BtrfsSuperBlock,
+    chunks: mut &bdev.BtrfsChunkMap,
+    nc: mut &bcache.NodeCache,
+    rootTreeLoc: mut &fmt.TreeRootLoc,
+    devTreeLoc: mut &fmt.TreeRootLoc,
+    uuidTreeLoc: mut &fmt.TreeRootLoc,
+    parentSubvolLoc: mut &fmt.TreeRootLoc,
+    parentDirObjId: u64,
+    parentDirIno: mut &fmt.BtrfsInodeItem,
+    nameBytes: &[byte],
+    readOnly: bool,
+    uid: u32,
+    gid: u32
+): Result[fmt.TreeRootLoc, fmt.BtrfsError] {
+    let newRootId = try bwrite.allocNextSubvolRootId(we)
+    let newLeafBytenr = try bwrite.allocMetaBlockWithOptionalGrow(
+        we, dev, sb, chunks, nc, devTreeLoc, newRootId, byte(0), true
+    )
+    // Reset `treeNodeDelta` for `newRootId` to 0 because its initial `ROOT_ITEM.bytesUsed` is set to `sb.nodesize` below.
+    we.treeNodeDelta.put(newRootId, 0)
+
+    let now = bwrite.nowTimespec()
+    let rootDirObjId = fmt.BTRFS_FIRST_FREE_OBJECTID
+    let rootDirIno = fmt.BtrfsInodeItem{
+        generation: we.transid,
+        transid: we.transid,
+        size: u64(0),
+        nbytes: u64(0),
+        blockGroup: u64(0),
+        nlink: u32(1),
+        uid: uid,
+        gid: gid,
+        mode: fmt.S_IFDIR | u32(0x1ed),
+        rdev: u64(0),
+        flags: u64(0),
+        sequence: u64(1),
+        atime: now,
+        ctime: now,
+        mtime: now,
+        otime: now
+    }
+    let dotDotRefs: []fmt.BtrfsInodeRefEntry = [fmt.BtrfsInodeRefEntry{
+        index: u64(0),
+        name: [byte('.'), byte('.')]
+    }]
+
+    let initialEntries: []bwrite.LeafEntry = [
+        bwrite.LeafEntry{
+            key: fmt.BtrfsKey{objectid: rootDirObjId, itemType: fmt.BTRFS_INODE_ITEM_KEY, offset: u64(0)},
+            payload: fmt.encodeInodeItemBytes(&rootDirIno)
+        },
+        bwrite.LeafEntry{
+            key: fmt.BtrfsKey{objectid: rootDirObjId, itemType: fmt.BTRFS_INODE_REF_KEY, offset: rootDirObjId},
+            payload: fmt.encodeInodeRefs(&dotDotRefs)
+        }
+    ]
+    let packed = try bwrite.packLeafNode(sb, &we.chunkTreeUuid[..], newLeafBytenr, we.transid, newRootId, &initialEntries)
+    let ph = packed.hdr
+    nc.setDirtyNode(newLeafBytenr, ph, packed.raw)
+
+    let subvolUuid = bwrite.generateUuidV4(we, sb)
+    let flags = if readOnly { fmt.BTRFS_ROOT_SUBVOL_RDONLY } else { u64(0) }
+    let zeroTs = fmt.BtrfsTimespec{sec: u64(0), nsec: u32(0)}
+    let newRi = fmt.BtrfsRootItem{
+        inode: makeRootTemplateInode(sb.nodesize, now),
+        generation: we.transid,
+        rootDirid: rootDirObjId,
+        bytenr: newLeafBytenr,
+        byteLimit: u64(0),
+        bytesUsed: u64(sb.nodesize),
+        lastSnapshot: u64(0),
+        flags: flags,
+        refs: u32(1),
+        dropProgress: fmt.BtrfsKey{objectid: u64(0), itemType: byte(0), offset: u64(0)},
+        dropLevel: byte(0),
+        level: byte(0),
+        generationV2: we.transid,
+        uuid: subvolUuid,
+        parentUuid: [byte(0); 16],
+        receivedUuid: [byte(0); 16],
+        ctransid: we.transid,
+        otransid: we.transid,
+        stransid: u64(0),
+        rtransid: u64(0),
+        ctime: now,
+        otime: now,
+        stime: zeroTs,
+        rtime: zeroTs
+    }
+
+    we.rootItems.put(newRootId, newRi)
+    we.rootItemOffsets.put(newRootId, u64(0))
+    bwrite.markTreeDirtyPublic(we, newRootId)
+
+    let riPay = fmt.encodeRootItem(&newRi)
+    let riKey = fmt.BtrfsKey{
+        objectid: newRootId,
+        itemType: fmt.BTRFS_ROOT_ITEM_KEY,
+        offset: u64(0)
+    }
+    try bwrite.treePutItem(we, dev, sb, chunks, nc, devTreeLoc, fmt.BTRFS_ROOT_TREE_OBJECTID, rootTreeLoc, riKey, &riPay)
+    try registerUuidInUuidTree(we, dev, sb, chunks, nc, devTreeLoc, uuidTreeLoc, &subvolUuid[..], newRootId)
+
+    // Link into parent directory + write ROOT_REF and ROOT_BACKREF in ROOT_TREE
+    let seq = try bwrite.dirInsertSubvolRootLink(
+        we, dev, sb, chunks, nc, devTreeLoc, parentSubvolLoc, parentDirObjId, parentDirIno, newRootId, nameBytes, now
+    )
+    let refPay = fmt.encodeRootRefPayload(parentDirObjId, seq, nameBytes)
+    let forwardRefKey = fmt.BtrfsKey{
+        objectid: parentSubvolLoc.rootId,
+        itemType: fmt.BTRFS_ROOT_REF_KEY,
+        offset: newRootId
+    }
+    let backRefKey = fmt.BtrfsKey{
+        objectid: newRootId,
+        itemType: fmt.BTRFS_ROOT_BACKREF_KEY,
+        offset: parentSubvolLoc.rootId
+    }
+    try bwrite.treePutItem(we, dev, sb, chunks, nc, devTreeLoc, fmt.BTRFS_ROOT_TREE_OBJECTID, rootTreeLoc, forwardRefKey, &refPay)
+    try bwrite.treePutItem(we, dev, sb, chunks, nc, devTreeLoc, fmt.BTRFS_ROOT_TREE_OBJECTID, rootTreeLoc, backRefKey, &refPay)
+
+    return Ok(fmt.TreeRootLoc{
+        present: true,
+        rootId: newRootId,
+        bytenr: newLeafBytenr,
+        level: byte(0),
+        rootDirid: rootDirObjId,
+        flags: flags
+    })
+}
+
+// ---------------------------------------------------------------- 3. O(1) Writable & Read-Only Snapshots
+
+pub fn executeCreateSnapshot(
+    we: mut &bwrite.BtrfsWriteEngine,
+    dev: mut &bdev.BtrfsDevice,
+    sb: mut &fmt.BtrfsSuperBlock,
+    chunks: mut &bdev.BtrfsChunkMap,
+    nc: mut &bcache.NodeCache,
+    rootTreeLoc: mut &fmt.TreeRootLoc,
+    devTreeLoc: mut &fmt.TreeRootLoc,
+    uuidTreeLoc: mut &fmt.TreeRootLoc,
+    srcTree: fmt.TreeRootLoc,
+    dstParentSubvolLoc: mut &fmt.TreeRootLoc,
+    dstParentDirObjId: u64,
+    readOnly: bool,
+    nameBytes: &[byte]
+): Result[fmt.TreeRootLoc, fmt.BtrfsError] {
+    // 1. Freeze any nodes allocated earlier in this transaction for `srcTree.rootId`
+    //    so any subsequent mutation to `srcTree` (including linking `nameBytes` into `srcTree` itself!)
+    //    CoW-shadows instead of mutating shared snapshot blocks in-place.
+    try bwrite.freezeSubvolAllocatedNodes(we, nc, srcTree.rootId)
+
+    let snapRootId = try bwrite.allocNextSubvolRootId(we)
+    let r0Slot = try nc.getOrLoadNode(dev, chunks, srcTree.bytenr)
+    let r0Hdr = nc.slots[r0Slot].header
+    if r0Hdr.level != srcTree.level {
+        return Err(fmt.BtrfsError.CorruptNode)
+    }
+
+    // 2. Allocate snapshot root `r1Bytenr` (`owner = snapRootId`, `generation = we.transid`):
+    //    - For `level == 0`: normal single-leaf snapshot (`fullBackref = false`, `EXTENT_DATA_REF(snapRootId)`).
+    //    - For `level > 0`: `FULL_BACKREF` root internal node (`header.flags | RELOC`, `extent.flags | FULL_BACKREF`)
+    //      adding `SHARED_BLOCK_REF(r1Bytenr)` to each immediate child `kp.blockptr` of `R0`!
+    var r1Bytenr = u64(0)
+    let snapLevel = r0Hdr.level
+    if snapLevel == byte(0) {
+        let entries = try bwrite.unpackLeaf(&nc.slots[r0Slot].data, &r0Hdr)
+        r1Bytenr = try bwrite.allocMetaBlockWithIncomingRef(
+            we, dev, sb, chunks, nc, devTreeLoc, snapRootId, byte(0), false, snapRootId, false, true
+        )
+        we.treeNodeDelta.put(snapRootId, 0)
+        let packed = try bwrite.packLeafNodeFull(sb, &we.chunkTreeUuid[..], r1Bytenr, we.transid, snapRootId, false, &entries)
+        let ph = packed.hdr
+        nc.setDirtyNode(r1Bytenr, ph, packed.raw)
+
+        for i in 0..len(entries) {
+            let k = entries[i].key
+            if k.itemType == fmt.BTRFS_EXTENT_DATA_KEY {
+                let fe = try fmt.decodeFileExtent(&entries[i].payload)
+                if fe.extentType != fmt.BTRFS_FILE_EXTENT_INLINE && fe.diskBytenr != u64(0) {
+                    append(mut &we.extentDeltas, bwrite.ExtentDelta.AddDataRef{
+                        diskBytenr: fe.diskBytenr,
+                        diskNumBytes: fe.diskNumBytes,
+                        gen: fe.generation,
+                        rootId: snapRootId,
+                        objectid: k.objectid,
+                        refOffset: k.offset -% fe.extentOffset
+                    })
+                }
+            }
+        }
+    } else {
+        let ptrs = try bwrite.unpackInternal(&nc.slots[r0Slot].data, &r0Hdr)
+        r1Bytenr = try bwrite.allocMetaBlockWithIncomingRef(
+            we, dev, sb, chunks, nc, devTreeLoc, snapRootId, snapLevel, false, snapRootId, true, true
+        )
+        we.treeNodeDelta.put(snapRootId, 0)
+        let packed = try bwrite.packInternalNodeFull(sb, &we.chunkTreeUuid[..], r1Bytenr, we.transid, snapRootId, snapLevel, true, &ptrs)
+        let ph = packed.hdr
+        nc.setDirtyNode(r1Bytenr, ph, packed.raw)
+
+        let childLvl = byte(int(snapLevel) - 1)
+        for i in 0..len(ptrs) {
+            append(mut &we.extentDeltas, bwrite.ExtentDelta.AddTreeBlockRef{
+                bytenr: ptrs[i].blockptr,
+                level: childLvl,
+                isShared: true,
+                ownerOrParent: r1Bytenr
+            })
+        }
+    }
+
+    // 3. Compute exact `bytesUsed` of `srcTree`, update `srcRi.lastSnapshot = we.transid`, and register `snapRootItem`
+    var srcRi = match we.rootItems.get(&srcTree.rootId) {
+        Some(r) { r }
+        None    { return Err(fmt.BtrfsError.CorruptNode) }
+    }
+    let srcPendingDelta = match we.treeNodeDelta.get(&srcTree.rootId) {
+        Some(d) { d }
+        None    { 0 }
+    }
+    var liveSrcBytesUsed = int(srcRi.bytesUsed) + srcPendingDelta * int(sb.nodesize)
+    if liveSrcBytesUsed < int(sb.nodesize) {
+        liveSrcBytesUsed = int(sb.nodesize)
+    }
+
+    srcRi.lastSnapshot = we.transid
+    we.rootItems.put(srcTree.rootId, srcRi)
+    let srcKeyOff = match we.rootItemOffsets.get(&srcTree.rootId) {
+        Some(o) { o }
+        None    { u64(0) }
+    }
+    let srcRiPay = fmt.encodeRootItem(&srcRi)
+    let srcRiKey = fmt.BtrfsKey{
+        objectid: srcTree.rootId,
+        itemType: fmt.BTRFS_ROOT_ITEM_KEY,
+        offset: srcKeyOff
+    }
+    try bwrite.treePutItem(we, dev, sb, chunks, nc, devTreeLoc, fmt.BTRFS_ROOT_TREE_OBJECTID, rootTreeLoc, srcRiKey, &srcRiPay)
+
+    let now = bwrite.nowTimespec()
+    let snapUuid = bwrite.generateUuidV4(we, sb)
+    let flags = if readOnly { fmt.BTRFS_ROOT_SUBVOL_RDONLY } else { u64(0) }
+    let zeroTs = fmt.BtrfsTimespec{sec: u64(0), nsec: u32(0)}
+    let snapRi = fmt.BtrfsRootItem{
+        inode: makeRootTemplateInode(sb.nodesize, now),
+        generation: we.transid,
+        rootDirid: srcTree.rootDirid,
+        bytenr: r1Bytenr,
+        byteLimit: u64(0),
+        bytesUsed: u64(liveSrcBytesUsed),
+        lastSnapshot: we.transid,
+        flags: flags,
+        refs: u32(1),
+        dropProgress: fmt.BtrfsKey{objectid: u64(0), itemType: byte(0), offset: u64(0)},
+        dropLevel: byte(0),
+        level: snapLevel,
+        generationV2: we.transid,
+        uuid: snapUuid,
+        parentUuid: srcRi.uuid,
+        receivedUuid: [byte(0); 16],
+        ctransid: we.transid,
+        otransid: we.transid,
+        stransid: u64(0),
+        rtransid: u64(0),
+        ctime: now,
+        otime: now,
+        stime: zeroTs,
+        rtime: zeroTs
+    }
+
+    let snapKeyOff = we.transid
+    we.rootItems.put(snapRootId, snapRi)
+    we.rootItemOffsets.put(snapRootId, snapKeyOff)
+    bwrite.markTreeDirtyPublic(we, snapRootId)
+
+    let snapRiPay = fmt.encodeRootItem(&snapRi)
+    let snapRiKey = fmt.BtrfsKey{
+        objectid: snapRootId,
+        itemType: fmt.BTRFS_ROOT_ITEM_KEY,
+        offset: snapKeyOff
+    }
+    try bwrite.treePutItem(we, dev, sb, chunks, nc, devTreeLoc, fmt.BTRFS_ROOT_TREE_OBJECTID, rootTreeLoc, snapRiKey, &snapRiPay)
+    try registerUuidInUuidTree(we, dev, sb, chunks, nc, devTreeLoc, uuidTreeLoc, &snapUuid[..], snapRootId)
+
+    // 4. Reload `dstParentDirIno` from `dstParentSubvolLoc` and link `nameBytes` + `ROOT_REF` / `ROOT_BACKREF`
+    let parentInoKey = fmt.BtrfsKey{
+        objectid: dstParentDirObjId,
+        itemType: fmt.BTRFS_INODE_ITEM_KEY,
+        offset: u64(0)
+    }
+    let parentInoPay = match try btree.searchExact(nc, dev, chunks, dstParentSubvolLoc.bytenr, dstParentSubvolLoc.level, parentInoKey) {
+        Some(p) { p }
+        None    { return Err(fmt.BtrfsError.NotFound) }
+    }
+    var dstParentDirIno = try fmt.decodeInodeItem(&parentInoPay, 0)
+
+    let seq = try bwrite.dirInsertSubvolRootLink(
+        we, dev, sb, chunks, nc, devTreeLoc, dstParentSubvolLoc, dstParentDirObjId, mut &dstParentDirIno, snapRootId, nameBytes, now
+    )
+    let refPay = fmt.encodeRootRefPayload(dstParentDirObjId, seq, nameBytes)
+    let forwardRefKey = fmt.BtrfsKey{
+        objectid: dstParentSubvolLoc.rootId,
+        itemType: fmt.BTRFS_ROOT_REF_KEY,
+        offset: snapRootId
+    }
+    let backRefKey = fmt.BtrfsKey{
+        objectid: snapRootId,
+        itemType: fmt.BTRFS_ROOT_BACKREF_KEY,
+        offset: dstParentSubvolLoc.rootId
+    }
+    try bwrite.treePutItem(we, dev, sb, chunks, nc, devTreeLoc, fmt.BTRFS_ROOT_TREE_OBJECTID, rootTreeLoc, forwardRefKey, &refPay)
+    try bwrite.treePutItem(we, dev, sb, chunks, nc, devTreeLoc, fmt.BTRFS_ROOT_TREE_OBJECTID, rootTreeLoc, backRefKey, &refPay)
+
+    return Ok(fmt.TreeRootLoc{
+        present: true,
+        rootId: snapRootId,
+        bytenr: r1Bytenr,
+        level: snapLevel,
+        rootDirid: srcTree.rootDirid,
+        flags: flags
+    })
+}
