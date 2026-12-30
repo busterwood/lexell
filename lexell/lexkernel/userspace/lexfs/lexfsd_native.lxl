@@ -934,7 +934,9 @@ fn (d: mut &DaemonCtx) ensureCachePageVa(objId: u64, pageIdx: u64, pinRo: bool, 
         None {}
     }
     let pageData = try d.pool.readInode(d.dsIdx, objId, pageIdx * u64(4096), 4096)
-    return d.pageCache.insertPage(objId, pageIdx, &pageData, pinRo, pinCap)
+    let ds = &d.pool.datasets[d.dsIdx]
+    let canDedup = ds.mode == fmt.MODE_CAS || (ds.readOnly && ds.orgId == u32(0))
+    return d.pageCache.insertPageScoped(objId, pageIdx, ds.orgId, canDedup, &pageData, pinRo, pinCap)
 }
 
 fn extractSlotPath(sh: ptr, hdrPathOff: int, pagePtr: ptr, version: u32, rawLen: u32): str {
@@ -1591,6 +1593,7 @@ fn (d: mut &DaemonCtx) dispatchOp(
             return Err(-EINVAL)
         }
         var replacedInfo = u32(0)
+        var replacedRegId = u64(0)
         var deferDst = false
         match dstIdOpt {
             Some(dv) {
@@ -1599,6 +1602,7 @@ fn (d: mut &DaemonCtx) dispatchOp(
                 if oldIsDir && !dstIsDir { return Err(-ENOTDIR) }
                 if !oldIsDir && dstIsDir { return Err(-EISDIR) }
                 replacedInfo = if dstIsReg { u32(dv) } else { u32(0x7fffffff) }
+                if dstIsReg { replacedRegId = dv }
                 if dstIsReg && dstNlink == u32(1) && (flags & u32(0x400)) != u32(0) {
                     let _uDst = try mapErr(d.pool.unlinkInDir(dsIdx, npb.parentId, &npb.base, true))
                     let prev = d.openOrphanPins.getOr(&dv, u32(0))
@@ -1610,6 +1614,7 @@ fn (d: mut &DaemonCtx) dispatchOp(
         }
 
         try mapErr(d.pool.renameInDataset(dsIdx, opb.parentId, &opb.base, npb.parentId, &npb.base))
+        if replacedRegId != u64(0) { d.pageCache.invalidateInode(replacedRegId) }
         rawPutU32(sh, 64, u32(oldId))
         rawPutU32(sh, 68, oldIno.mode)
         rawPutU32(sh, 80, replacedInfo)
@@ -1997,7 +2002,7 @@ fn (d: mut &DaemonCtx) dispatchOp(
         let exists = match d.pool.getXattr(dsIdx, objId, p2) { Ok(_) { true } Err(_) { false } }
         if xfl == u32(1) && exists { return Err(-EEXIST) }
         if xfl == u32(2) && !exists { return Err(-ENODATA) }
-        if length > u64(LEXFS_DATA_MAX) { return Err(-ENOSPC) }
+        if length > u64(fmt.MAX_XATTR_VAL_LEN) { return Err(-ENOSPC) }
         let vlen = int(length)
         var val = array(vlen, byte(0))
         if vlen > 0 { copyOut(mut &val, dataPtr, 0, vlen) }
@@ -2049,30 +2054,60 @@ fn (d: mut &DaemonCtx) dispatchOp(
 
     if op == OP_IOCTL {
         if offset == FICLONE_CMD {
+            if !d.pool.writable || d.pool.datasets[dsIdx].readOnly { return Err(-EROFS) }
             let srcId = u64(length & u64(0xffffffff))
             let dstId = u64(reqIno)
             let srcIno = try mapErr(d.pool.getInode(dsIdx, srcId))
-            let data = try mapErr(d.pool.readInode(dsIdx, srcId, u64(0), int(srcIno.size)))
+            let dstIno = try mapErr(d.pool.getInode(dsIdx, dstId))
+            if (srcIno.mode & fmt.S_IFMT) != fmt.S_IFREG || (dstIno.mode & fmt.S_IFMT) != fmt.S_IFREG {
+                return Err(-EINVAL)
+            }
             try mapErr(d.pool.truncateInode(dsIdx, dstId, u64(0)))
-            if len(data) > 0 { try mapErr(d.pool.writeInode(dsIdx, dstId, u64(0), &data, true)) }
+            // Stream clone in 64 KiB chunks (no full-file RAM buffering, M2!)
+            var cur = u64(0)
+            while cur < srcIno.size {
+                let rem = srcIno.size - cur
+                let chunk = if rem > u64(65536) { 65536 } else { int(rem) }
+                let data = try mapErr(d.pool.readInode(dsIdx, srcId, cur, chunk))
+                if len(data) == 0 { break }
+                try mapErr(d.pool.writeInode(dsIdx, dstId, cur, &data, true))
+                cur = cur + u64(len(data))
+            }
+            if creds.uid != u32(0) { try maybeStripRegPrivBits(mut &d.pool, dsIdx, dstId, dstIno.mode) }
             d.pageCache.invalidateInode(dstId)
-            try checkRc(d.noteMutated(u64(len(data)), false))
+            try checkRc(d.noteMutated(srcIno.size, false))
             return Ok(Unit{})
         }
         if offset == FICLONERANGE_CMD {
+            if !d.pool.writable || d.pool.datasets[dsIdx].readOnly { return Err(-EROFS) }
             let srcId = rawGetU64(dataPtr, 0) & u64(0xffffffff)
             let srcOff = rawGetU64(dataPtr, 8)
             let srcLen = rawGetU64(dataPtr, 16)
             let dstOff = rawGetU64(dataPtr, 24)
             let dstId = u64(reqIno)
             let srcIno = try mapErr(d.pool.getInode(dsIdx, srcId))
-            let rlen = if srcLen == u64(0) { if srcIno.size > srcOff { int(srcIno.size - srcOff) } else { 0 } } else { int(srcLen) }
-            if rlen > 0 {
-                let data = try mapErr(d.pool.readInode(dsIdx, srcId, srcOff, rlen))
-                try mapErr(d.pool.writeInode(dsIdx, dstId, dstOff, &data, true))
+            let dstIno = try mapErr(d.pool.getInode(dsIdx, dstId))
+            if (srcIno.mode & fmt.S_IFMT) != fmt.S_IFREG || (dstIno.mode & fmt.S_IFMT) != fmt.S_IFREG {
+                return Err(-EINVAL)
+            }
+            if srcOff > srcIno.size { return Err(-EINVAL) }
+            let effLen = if srcLen == u64(0) { srcIno.size - srcOff } else { srcLen }
+            if effLen > srcIno.size - srcOff { return Err(-EINVAL) }
+            if dstOff > ~u64(0) - effLen { return Err(-EINVAL) }
+            var copied = u64(0)
+            while copied < effLen {
+                let rem = effLen - copied
+                let chunk = if rem > u64(65536) { 65536 } else { int(rem) }
+                let data = try mapErr(d.pool.readInode(dsIdx, srcId, srcOff + copied, chunk))
+                if len(data) == 0 { break }
+                try mapErr(d.pool.writeInode(dsIdx, dstId, dstOff + copied, &data, true))
+                copied = copied + u64(len(data))
+            }
+            if copied > u64(0) {
+                if creds.uid != u32(0) { try maybeStripRegPrivBits(mut &d.pool, dsIdx, dstId, dstIno.mode) }
                 d.pageCache.invalidateInode(dstId)
             }
-            try checkRc(d.noteMutated(u64(rlen), false))
+            try checkRc(d.noteMutated(copied, false))
             return Ok(Unit{})
         }
         return Err(-ENOTTY)

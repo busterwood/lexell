@@ -116,12 +116,17 @@ fn isPendingFree(zt: &ZoneTable, zoneId: u32): bool {
     return false
 }
 
+pub fn (zt: &ZoneTable) isPendingFreeZone(zoneId: u32): bool {
+    return isPendingFree(zt, zoneId)
+}
+
 /// Allocates a new logical zone on an ONLINE device (skipping bootstrap slots 0..1 on every device
 /// so any surviving ONLINE device can always host ping-pong ZoneMap commits after retirement!).
 pub fn (zt: mut &ZoneTable) allocNewZone(
     ownerDatasetId: u32,
     slabSize: u32,
     temp: byte,
+    zoneClass: u16,
     txg: u64,
     allowDeleteSlack: bool
 ): Result[int, fmt.LexFsError] {
@@ -168,7 +173,7 @@ pub fn (zt: mut &ZoneTable) allocNewZone(
                     slabSize: slabSize,
                     temperature: temp,
                     state: fmt.ZONE_STATE_ACTIVE,
-                    flags: u16(0),
+                    flags: zoneClass & fmt.ZONE_FLAG_CLASS_MASK,
                     refcount: u32(1),
                     writeCursor: u32(0),
                     liveBytes: u64(0),
@@ -194,12 +199,44 @@ pub type AllocLoc = value record {
     pub allocBytes: u32
 }
 
-/// Allocates space for a block inside a homogeneous (ownerDatasetId, slabSize, temp) zone.
+/// Allocates a dedicated empty ZIL zone (`ZONE_FLAG_ZIL`) for a dataset's pre-allocated ZIL head.
+pub fn (zt: mut &ZoneTable) allocDedicatedZilZone(ownerDatasetId: u32, txg: u64): Result[u32, fmt.LexFsError] {
+    let zi = try zt.allocNewZone(ownerDatasetId, u32(65536), fmt.TEMP_HOT, fmt.ZONE_FLAG_ZIL, txg, true)
+    return Ok(zt.zones[zi].zoneId)
+}
+
+/// Marks a zone (e.g., superseded ZIL zone) ready for post-Barrier-2 reclaim + TRIM.
+pub fn (zt: mut &ZoneTable) freeZoneById(zoneId: u32) {
+    if zoneId == u32(0) { return }
+    let idx = zt.findZoneIdx(zoneId)
+    if idx < 0 { return }
+    zt.zones[idx].liveBytes = u64(0)
+    zt.zones[idx].state = fmt.ZONE_STATE_SEALED
+    if zt.zones[idx].refcount == u32(1) && !isPendingFree(zt, zoneId) {
+        append(mut &zt.pendingFreeZones, zoneId)
+    }
+}
+
+/// Sweeps any unshared SEALED/EVACUATING zones whose liveBytes reached 0 into pendingFreeZones.
+pub fn (zt: mut &ZoneTable) sweepEmptySealedZones() {
+    for i in 0..len(zt.zones) {
+        let z = zt.zones[i]
+        if z.refcount == u32(1) &&
+            z.liveBytes == u64(0) &&
+            (z.state == fmt.ZONE_STATE_SEALED || z.state == fmt.ZONE_STATE_EVACUATING) &&
+            !isPendingFree(zt, z.zoneId) {
+            append(mut &zt.pendingFreeZones, z.zoneId)
+        }
+    }
+}
+
+/// Allocates space for a block inside a homogeneous (ownerDatasetId, slabSize, temp, zoneClass) zone.
 /// Never allocates from a DRAINING or RETIRED device, and never overwrites committed data.
 pub fn (zt: mut &ZoneTable) allocSpace(
     ownerDatasetId: u32,
     slabSize: u32,
     temp: byte,
+    zoneClass: u16,
     physLen: u32,
     txg: u64,
     allowDeleteSlack: bool,
@@ -210,7 +247,8 @@ pub fn (zt: mut &ZoneTable) allocSpace(
     if allocSz == u32(0) { allocSz = u32(512) }
     if allocSz > zt.zoneSize { return Err(fmt.LexFsError.InvalidArg) }
 
-    // Look for an ACTIVE zone belonging to this dataset with matching (slabSize, temp) on an ONLINE device
+    // Look for an ACTIVE zone belonging to this dataset with matching (slabSize, temp, zoneClass) on an ONLINE device
+    let wantClass = zoneClass & fmt.ZONE_FLAG_CLASS_MASK
     var zIdx = -1
     for i in 0..len(zt.zones) {
         let z = zt.zones[i]
@@ -218,6 +256,7 @@ pub fn (zt: mut &ZoneTable) allocSpace(
             z.ownerDatasetId == ownerDatasetId &&
             z.slabSize == slabSize &&
             z.temperature == temp &&
+            (z.flags & fmt.ZONE_FLAG_CLASS_MASK) == wantClass &&
             z.refcount == u32(1) &&
             !isPendingFree(zt, z.zoneId) {
             // Check device is ONLINE
@@ -233,14 +272,17 @@ pub fn (zt: mut &ZoneTable) allocSpace(
                 zIdx = i
                 break
             } else {
-                // Seal full active zone
+                // Seal full active zone; if already emptied while active, reclaim post-Barrier-2!
                 zt.zones[i].state = fmt.ZONE_STATE_SEALED
+                if zt.zones[i].liveBytes == u64(0) && !isPendingFree(zt, zt.zones[i].zoneId) {
+                    append(mut &zt.pendingFreeZones, zt.zones[i].zoneId)
+                }
             }
         }
     }
 
     if zIdx < 0 {
-        zIdx = try zt.allocNewZone(ownerDatasetId, slabSize, temp, txg, allowDeleteSlack)
+        zIdx = try zt.allocNewZone(ownerDatasetId, slabSize, temp, wantClass, txg, allowDeleteSlack)
     }
 
     let offInZone = zt.zones[zIdx].writeCursor
@@ -362,8 +404,7 @@ pub fn (zt: &ZoneTable) canDrainDevice(drainDevId: u32, totalReservedBytes: u64)
 }
 
 /// Relocates EVERY live zone on `drainDevId` to fresh physical slots on other ONLINE devices.
-/// Because LexFS BlockPtrs use logical `zoneId` and location-independent `SHA-384(ciphertext_blob)`
-/// + location-independent GCM AAD, moving the raw zone bytes updates ONLY `ZoneDesc.(devId, physOffset)`!
+/// Stages all relocations and swaps `zt.zones` atomically ONLY if every zone succeeds!
 pub fn (zt: mut &ZoneTable) relocateZonesFromDevice(
     drainDevId: u32,
     poolDevs: mut &ldev.PoolDevices
@@ -371,12 +412,15 @@ pub fn (zt: mut &ZoneTable) relocateZonesFromDevice(
     var moved = 0
     let nDevs = len(zt.devs)
     var buf = array(int(zt.zoneSize), byte(0))
+    var stagedIdx: []int = []
+    var stagedDev: []u32 = []
+    var stagedOff: []u64 = []
 
     for zi in 0..len(zt.zones) {
         if zt.zones[zi].devId != drainDevId || zt.zones[zi].state == fmt.ZONE_STATE_FREE {
             continue
         }
-        // Find a free physical slot on another ONLINE device
+        // Find a free physical slot on another ONLINE device (also avoiding already-staged destinations)
         var dstDevId = u32(0)
         var dstPhysOff = u64(0)
         var found = false
@@ -386,7 +430,16 @@ pub fn (zt: mut &ZoneTable) relocateZonesFromDevice(
             var slot = u32(2)
             while slot < d.zoneCount {
                 let candOff = fmt.zonePhysOffset(slot, zt.zoneSize)
-                if !isSlotOccupied(zt, d.devId, candOff) {
+                var taken = isSlotOccupied(zt, d.devId, candOff)
+                if !taken {
+                    for si in 0..len(stagedIdx) {
+                        if stagedDev[si] == d.devId && stagedOff[si] == candOff {
+                            taken = true
+                            break
+                        }
+                    }
+                }
+                if !taken {
                     dstDevId = d.devId
                     dstPhysOff = candOff
                     found = true
@@ -404,20 +457,27 @@ pub fn (zt: mut &ZoneTable) relocateZonesFromDevice(
             try poolDevs.readAt(drainDevId, zt.zones[zi].physOffset, mut &buf[0..liveSpan])
             try poolDevs.writeAt(dstDevId, dstPhysOff, &buf[0..liveSpan])
         }
-        // Update logical ZoneDesc mapping (atomic on next 2-barrier TXG commit!)
-        zt.zones[zi].devId = dstDevId
-        zt.zones[zi].physOffset = dstPhysOff
+        append(mut &stagedIdx, zi)
+        append(mut &stagedDev, dstDevId)
+        append(mut &stagedOff, dstPhysOff)
         moved += 1
+    }
+    // All reads & writes succeeded — apply logical ZoneDesc mappings atomically in memory!
+    for si in 0..len(stagedIdx) {
+        let zi = stagedIdx[si]
+        zt.zones[zi].devId = stagedDev[si]
+        zt.zones[zi].physOffset = stagedOff[si]
     }
     return Ok(moved)
 }
 
-/// Returns logical zoneIds eligible for unshared-zone (`refcount == 1`) rmap compaction (< 40% live).
+/// Returns logical DATA-only zoneIds eligible for unshared-zone (`refcount == 1`) rmap compaction (< 40% live).
 pub fn (zt: &ZoneTable) findCompactableUnsharedZones(datasetId: u32): []u32 {
     var out: []u32 = []
     for i in 0..len(zt.zones) {
         let z = zt.zones[i]
         if z.ownerDatasetId == datasetId &&
+            (z.flags & fmt.ZONE_FLAG_CLASS_MASK) == fmt.ZONE_FLAG_DATA &&
             z.refcount == u32(1) &&
             z.state != fmt.ZONE_STATE_FREE &&
             z.writeCursor > u32(0) &&

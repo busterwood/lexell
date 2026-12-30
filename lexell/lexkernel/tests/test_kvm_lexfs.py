@@ -315,6 +315,7 @@ PHASE3_ABI_GUEST_C = r"""
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -349,9 +350,12 @@ static void bus_handler(int sig, siginfo_t *si, void *uc) {
     siglongjmp(g_bus_env, 1);
 }
 
+static pid_t g_child_pid = 0;
+
 static void die(const char *msg) {
     fprintf(stderr, "PHASE3_FAIL: %s (errno=%d: %s)\n", msg, errno, strerror(errno));
     fflush(stderr);
+    if (g_child_pid > 0) { kill(g_child_pid, SIGKILL); waitpid(g_child_pid, NULL, 0); }
     exit(1);
 }
 
@@ -427,7 +431,29 @@ int main(void) {
     }
     if (memcmp(&fh, &fh2, sizeof(fh)) != 0) die("AT_EMPTY_PATH handle mismatch");
 
-    // 4. Generation mismatch -> -ESTALE
+    // 4. C4 security checks: dsId==0 wildcard -> -EINVAL, unprivileged caller (no CAP_DAC_READ_SEARCH) -> -EPERM!
+    struct lexfs_fh fh_ds0 = fh;
+    fh_ds0.dataset_id = 0;
+    errno = 0;
+    if (syscall(SYS_open_by_handle_at, mnt_fd, &fh_ds0, O_RDONLY) != -1 || errno != EINVAL) {
+        die("C4: dsId==0 handle did not return EINVAL");
+    }
+    pid_t unpriv = fork();
+    if (unpriv < 0) die("fork unpriv");
+    if (unpriv == 0) {
+        if (setresuid(1000, 1000, 1000) != 0) _exit(10);
+        errno = 0;
+        long urc = syscall(SYS_open_by_handle_at, mnt_fd, &fh, O_RDONLY);
+        if (urc != -1 || errno != EPERM) _exit(11);
+        _exit(0);
+    }
+    int ust = 0;
+    if (waitpid(unpriv, &ust, 0) != unpriv || !WIFEXITED(ust) || WEXITSTATUS(ust) != 0) {
+        fprintf(stderr, "C4 unpriv child status=0x%x exit=%d\n", ust, WEXITSTATUS(ust));
+        die("C4: unprivileged open_by_handle_at was not denied with EPERM");
+    }
+
+    // 5. Generation mismatch -> -ESTALE
     struct lexfs_fh fh_bad = fh;
     fh_bad.generation ^= 1u;
     errno = 0;
@@ -460,12 +486,32 @@ int main(void) {
     if (fsync(clean_rw_fd) != 0) die("fsync clean_file");
     int clean_ro_fd = open("/mnt/clean_file.dat", O_RDONLY);
     if (clean_ro_fd < 0) die("open clean_ro");
+    // C3: SHARE_RO mapping survives shard crash intact without physical-frame UAF!
+    char *ro_map = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, clean_ro_fd, 0);
+    if (ro_map == MAP_FAILED) die("mmap clean_ro SHARE_RO");
+    if (memcmp(ro_map, "CLEAN_PRE_CRASH\n", 16) != 0) die("initial SHARE_RO content mismatch");
 
-    // 2. Dirty writable FD (un-fsync'd write prior to shard crash)
+    // 2. Dirty writable FD (un-fsync'd write prior to shard crash) + high FD >= 64 (H3)
     int dirty_fd = open("/mnt/dirty_file.dat", O_CREAT | O_RDWR | O_TRUNC, 0644);
     if (dirty_fd < 0) die("create dirty_file");
     if (write(dirty_fd, "SEED", 4) != 4 || fsync(dirty_fd) != 0) die("seed dirty_file");
     if (write(dirty_fd, "_UNSYNCED_DIRTY", 15) != 15) die("dirty write");
+
+    int raw_hi = open("/mnt/dirty_high72.dat", O_CREAT | O_RDWR | O_TRUNC, 0644);
+    if (raw_hi < 0) die("create dirty_high72");
+    int hi_fd = dup2(raw_hi, 72);
+    if (hi_fd != 72) die("dup2 72");
+    close(raw_hi);
+    if (write(hi_fd, "HI_FD_DIRTY", 11) != 11) die("write hi_fd");
+
+    // 2b. H5: FD flushed via global sync() (NOT fsync()) MUST NOT be poisoned!
+    int sync_fd = open("/mnt/synced_global.dat", O_CREAT | O_RDWR | O_TRUNC, 0644);
+    if (sync_fd < 0) die("create synced_global");
+    if (write(sync_fd, "SYNC_CLEARS", 11) != 11) die("write sync_fd");
+    sync();
+    // Re-dirty dirty_fd & hi_fd AFTER sync() so they remain genuinely unsynced at crash time!
+    if (write(dirty_fd, "_POST_SYNC", 10) != 10) die("re-dirty dirty_fd");
+    if (write(hi_fd, "_POST_SYNC", 10) != 10) die("re-dirty hi_fd");
 
     // 3. Dirty writable MAP_SHARED mapping (un-msync'd dirty page prior to shard crash)
     int map_fd = open("/mnt/dirty_map.dat", O_CREAT | O_RDWR | O_TRUNC, 0644);
@@ -495,6 +541,7 @@ int main(void) {
         execl("/sbin/lexfsd_native", "/sbin/lexfsd_native", (char *)NULL);
         _exit(127);
     }
+    g_child_pid = child;
     int remounted = 0;
     for (int i = 0; i < 300; i++) {
         if (stat("/mnt/clean_file.dat", &st_chk) == 0) {
@@ -506,7 +553,12 @@ int main(void) {
     if (!remounted) die("lexfsd_native did not remount /mnt");
 
     // 6. EVEN AFTER shard restart on new mount_generation:
-    //    a) Dirty MAP_SHARED access MUST raise SIGBUS (BUS_ADRERR), and msync() MUST return -EIO!
+    //    a) C7: mprotect(PROT_READ|PROT_WRITE) MUST NOT un-poison MAP_SHARED (returns -EIO)!
+    errno = 0;
+    if (mprotect(map_ptr, sizeof(zeros), PROT_READ | PROT_WRITE) != -1 || errno != EIO) {
+        die("C7: mprotect on poisoned MAP_SHARED did not return EIO");
+    }
+    //       Dirty MAP_SHARED access MUST still raise SIGBUS (BUS_ADRERR), and msync() MUST return -EIO!
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_sigaction = bus_handler;
@@ -527,17 +579,44 @@ int main(void) {
     if (munmap(map_ptr, sizeof(zeros)) != 0) die("munmap poisoned MAP_SHARED");
     close(map_fd);
 
-    //    b) Pre-crash dirty writable FD MUST return -EIO on write, pwrite, fsync, and close!
+    //    b) H3/H4: Pre-crash dirty writable FD (including fd >= 64, writev, ftruncate, dup) MUST return -EIO!
     errno = 0;
     if (write(dirty_fd, "X", 1) != -1 || errno != EIO) die("write on poisoned dirty_fd did not return EIO");
     errno = 0;
     if (pwrite(dirty_fd, "X", 1, 0) != -1 || errno != EIO) die("pwrite on poisoned dirty_fd did not return EIO");
     errno = 0;
     if (fsync(dirty_fd) != -1 || errno != EIO) die("fsync on poisoned dirty_fd did not return EIO");
+    // H4: dup(poisoned_fd) shares poisoned OFD state!
+    int dup_poison = dup(dirty_fd);
+    if (dup_poison < 0) die("dup poisoned dirty_fd");
+    errno = 0;
+    if (write(dup_poison, "Y", 1) != -1 || errno != EIO) die("H4: write on dup(poisoned_fd) did not return EIO");
+    errno = 0;
+    if (close(dup_poison) != -1 || errno != EIO) die("H4: close on dup(poisoned_fd) did not return EIO");
     errno = 0;
     if (close(dirty_fd) != -1 || errno != EIO) die("close on poisoned dirty_fd did not return EIO");
 
-    //    c) Pre-crash CLEAN FDs (clean_ro_fd, clean_rw_fd) AND newly opened FDs recover seamlessly!
+    // H3: fd >= 64 (fd=72), writev(), ftruncate(), close() all return -EIO!
+    struct iovec iov = { .iov_base = (void *)"HI", .iov_len = 2 };
+    errno = 0;
+    if (writev(hi_fd, &iov, 1) != -1 || errno != EIO) die("H3: writev on poisoned fd=72 did not return EIO");
+    errno = 0;
+    if (ftruncate(hi_fd, 0) != -1 || errno != EIO) die("H3: ftruncate on poisoned fd=72 did not return EIO");
+    errno = 0;
+    if (close(hi_fd) != -1 || errno != EIO) die("H3: close on poisoned fd=72 did not return EIO");
+
+    // H5: sync_fd was synced via global sync() prior to crash -> MUST recover cleanly (NOT -EIO)!
+    if (write(sync_fd, "_RECOVERED", 10) != 10) die("H5: sync_fd falsely poisoned after sync()");
+    if (fsync(sync_fd) != 0) die("H5: sync_fd fsync failed");
+    if (close(sync_fd) != 0) die("H5: sync_fd close failed");
+
+    //    c) C3: Pre-crash SHARE_RO mapping survived daemon SIGKILL + fork() intact!
+    if (memcmp(ro_map, "CLEAN_PRE_CRASH\n", 16) != 0) {
+        die("C3: SHARE_RO mapping corrupted after shard SIGKILL");
+    }
+    if (munmap(ro_map, 4096) != 0) die("munmap clean_ro SHARE_RO");
+
+    //    d) Pre-crash CLEAN FDs (clean_ro_fd, clean_rw_fd) AND newly opened FDs recover seamlessly!
     char cbuf[32] = {0};
     if (pread(clean_ro_fd, cbuf, 16, 0) != 16 || memcmp(cbuf, "CLEAN_PRE_CRASH\n", 16) != 0) {
         die("clean_ro_fd did not recover after shard restart");

@@ -640,6 +640,145 @@ class TestLexFsCoreV1(unittest.TestCase):
                 rejected += 1
         self.assertGreaterEqual(rejected, 5, f"Expected adversarial bit-flips to trigger rejections, got {rejected}")
 
+    # ---------------------------------------------------------------- Gate 8: Adversarial Hardening Regressions (C1, C2, C5, C6, C8, H1, H7, M1)
+
+    def test_08_adversarial_hardening_regressions(self) -> None:
+        import hashlib
+
+        d = self.tmpdir / "g8"
+        d.mkdir()
+        key = d / "host.key"
+        img = d / "adv.img"
+        make_sparse_disk(img, 12 * 1024 * 1024)
+        self._ctl(["mkfs", "--key", str(key), "--zone-size", "262144", str(img)])
+        self._ctl(["write", "--key", str(key), "--path", "/seed.txt", "--text", "adv_seed", str(img)])
+        self._verify(key, [img])
+
+        # C1a: Attacker strips INCOMPAT_SIGNED_UBERBLOCK (bit 1) in BOTH primary & backup PoolLabel
+        #      and recomputes their unkeyed SHA-384 trailers -> MUST fail closed (CorruptSig)!
+        c1_img = d / "c1_strip_sig.img"
+        raw = bytearray(img.read_bytes())
+        for base_off in (0, len(raw) - 4096):
+            incompat = struct.unpack_from("<Q", raw, base_off + 32)[0]
+            struct.pack_into("<Q", raw, base_off + 32, incompat & ~2)
+            raw[base_off + 4048 : base_off + 4096] = hashlib.sha384(bytes(raw[base_off : base_off + 4048])).digest()
+        c1_img.write_bytes(raw)
+        res_c1 = self._verify(key, [c1_img], expect_ok=False)
+        self.assertIn("CorruptSig", res_c1.stderr + res_c1.stdout)
+
+        # C1b: Attacker mutates unsigned PoolLabel.poolSalt (with recomputed SHA-384) -> labelKbDigest mismatch MUST fail!
+        c1b_img = d / "c1_tamper_salt.img"
+        raw_b = bytearray(img.read_bytes())
+        for base_off in (0, len(raw_b) - 4096):
+            raw_b[base_off + 80] ^= 0x55
+            raw_b[base_off + 4048 : base_off + 4096] = hashlib.sha384(bytes(raw_b[base_off : base_off + 4048])).digest()
+        c1b_img.write_bytes(raw_b)
+        self._verify(key, [c1b_img], expect_ok=False)
+
+        # H7: Unknown ro_compat bit MUST be rejected on writable mount!
+        h7_img = d / "h7_rocompat.img"
+        raw_h7 = bytearray(img.read_bytes())
+        for base_off in (0, len(raw_h7) - 4096):
+            struct.pack_into("<Q", raw_h7, base_off + 24, 1 << 30)
+            raw_h7[base_off + 4048 : base_off + 4096] = hashlib.sha384(bytes(raw_h7[base_off : base_off + 4048])).digest()
+        h7_img.write_bytes(raw_h7)
+        res_h7 = self._ctl(["write", "--key", str(key), "--path", "/x.txt", "--text", "no", str(h7_img)], expect_ok=False)
+        self.assertIn("UnsupportedFeature", res_h7.stderr + res_h7.stdout)
+
+        # C8: Short truncated image (2048 B) & absurd zoneSize (0x80000000) MUST fail cleanly without panic/OOM!
+        short_img = d / "c8_short.img"
+        short_img.write_bytes(b"\x00" * 2048)
+        res_short = run_cmd([str(self.verify_elf), "--key", str(key), str(short_img)], env={"LXL_CHECK": "1"}, check=False)
+        self.assertEqual(res_short.returncode, 1)
+
+        huge_zs = d / "c8_huge_zs.img"
+        raw_zs = bytearray(img.read_bytes())
+        for base_off in (0, len(raw_zs) - 4096):
+            struct.pack_into("<I", raw_zs, base_off + 48, 0x80000000)
+            raw_zs[base_off + 4048 : base_off + 4096] = hashlib.sha384(bytes(raw_zs[base_off : base_off + 4048])).digest()
+        huge_zs.write_bytes(raw_zs)
+        res_zs = run_cmd([str(self.verify_elf), "--key", str(key), str(huge_zs)], env={"LXL_CHECK": "1"}, check=False)
+        self.assertEqual(res_zs.returncode, 1)
+
+        # C2: Compacting a TEMP_WARM dataset MUST NOT wipe live B+tree metadata nodes!
+        self._ctl([
+            "dataset-create", "--key", str(key), "--name", "acme/warm_db",
+            "--org", "10", "--team", "1", "--block-size", "8192", "--temp", "warm", str(img),
+        ])
+        for i in range(8):
+            self._ctl([
+                "write-pattern", "--key", str(key), "--dataset", "acme/warm_db",
+                "--path", f"/w_{i}.dat", "--size", "32768", "--seed", str(1200 + i), "--no-compress", str(img),
+            ])
+        for i in range(6):
+            self._ctl(["unlink", "--key", str(key), "--dataset", "acme/warm_db", "--path", f"/w_{i}.dat", str(img)])
+        self._ctl(["compact", "--key", str(key), str(img)])
+        self._verify(key, [img])
+        # Both surviving files on TEMP_WARM dataset must still exist & verify byte-exact in manifest!
+        warm_m = self._verify(key, [img], dump_manifest=True).stdout
+        self.assertIn("acme/warm_db\t/w_6.dat\t", warm_m)
+        self.assertIn("acme/warm_db\t/w_7.dat\t", warm_m)
+
+        # C5: TRUE ZIL-only crash recovery (write --zil-only WITHOUT commitTxg, then remount & verify data survived!)
+        self._ctl(["write", "--key", str(key), "--path", "/zil_only.txt", "--text", "ZIL_REPLAY_SURVIVED_C5", "--zil-only", str(img)])
+        # Trigger writable mount (bumpMountEpochOnly + CoW ZIL replay + commitTxg) via status/compact/write of another file
+        self._ctl(["write", "--key", str(key), "--path", "/after_zil.txt", "--text", "post_replay", str(img)])
+        got_zil = self._ctl(["read", "--key", str(key), "--path", "/zil_only.txt", str(img)]).stdout.strip()
+        self.assertEqual(got_zil, "ZIL_REPLAY_SURVIVED_C5", f"C5 ZIL-only write lost on recovery! got={got_zil!r}")
+        self._verify(key, [img])
+
+        # C6: Failed overwrite at quota cliff (-EDQUOT) MUST NOT mark live old extent dead or corrupt file!
+        self._ctl([
+            "dataset-create", "--key", str(key), "--name", "acme/q_c6",
+            "--org", "10", "--team", "1", "--block-size", "16384", "--max-storage", "80000", str(img),
+        ])
+        self._ctl([
+            "write-pattern", "--key", str(key), "--dataset", "acme/q_c6",
+            "--path", "/keep.dat", "--size", "65536", "--seed", "606", "--no-compress", str(img),
+        ])
+        manifest_c6_before = self._verify(key, [img], dump_manifest=True).stdout
+        res_c6 = self._ctl([
+            "write-pattern", "--key", str(key), "--dataset", "acme/q_c6",
+            "--path", "/keep.dat", "--size", "131072", "--seed", "607", "--no-compress", str(img),
+        ], expect_ok=False)
+        self.assertIn("QuotaExceeded", res_c6.stderr + res_c6.stdout)
+        # Trigger a subsequent TXG commit; old live extents of /keep.dat MUST remain 100% intact!
+        self._ctl(["write", "--key", str(key), "--path", "/trigger_txg.txt", "--text", "ok", str(img)])
+        manifest_c6_after = self._verify(key, [img], dump_manifest=True).stdout
+        before_keep = [l for l in manifest_c6_before.splitlines() if "acme/q_c6\t/keep.dat" in l]
+        after_keep = [l for l in manifest_c6_after.splitlines() if "acme/q_c6\t/keep.dat" in l]
+        self.assertEqual(before_keep, after_keep, "C6: Failed -EDQUOT overwrite corrupted existing live file!")
+
+        # H1: snapshot-destroy unpins zones and keeps pool valid
+        self._ctl(["snapshot", "--key", str(key), "--src", "acme/warm_db", "--name", "acme/warm_db@tmp", str(img)])
+        self._ctl(["snapshot-destroy", "--key", str(key), "--name", "acme/warm_db@tmp", str(img)])
+        self._verify(key, [img])
+
+        # M1: MODE_CAS dedup increments refcount on hit and reclaims block & quota when refcount -> 0!
+        self._ctl([
+            "dataset-create", "--key", str(key), "--name", "acme/cas_m1",
+            "--org", "10", "--team", "1", "--block-size", "65536", "--mode", "cas",
+            "--max-storage", "90000", str(img),
+        ])
+        self._ctl([
+            "write-pattern", "--key", str(key), "--dataset", "acme/cas_m1",
+            "--path", "/dup_a.bin", "--size", "65536", "--seed", "4242", "--no-compress", str(img),
+        ])
+        self._ctl([
+            "write-pattern", "--key", str(key), "--dataset", "acme/cas_m1",
+            "--path", "/dup_b.bin", "--size", "65536", "--seed", "4242", "--no-compress", str(img),
+        ])
+        # Unlink dup_a -> refcount 2->1 -> dup_b MUST still read & verify!
+        self._ctl(["unlink", "--key", str(key), "--dataset", "acme/cas_m1", "--path", "/dup_a.bin", str(img)])
+        self._verify(key, [img])
+        # Unlink dup_b -> refcount 1->0 -> reclaims quota so a brand new 65536B file fits under 90000 max-storage!
+        self._ctl(["unlink", "--key", str(key), "--dataset", "acme/cas_m1", "--path", "/dup_b.bin", str(img)])
+        self._ctl([
+            "write-pattern", "--key", str(key), "--dataset", "acme/cas_m1",
+            "--path", "/fresh_after_reclaim.bin", "--size", "65536", "--seed", "9999", "--no-compress", str(img),
+        ])
+        self._verify(key, [img])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

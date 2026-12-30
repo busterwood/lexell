@@ -387,11 +387,15 @@ fn verifyDataset(
                                     append(mut &queueIds, e.childObjId)
                                     append(mut &queuePaths, childPath)
                                 } else {
-                                    var content = array(int(ino.size), byte(0))
+                                    // Stream-hash file content in 64 KiB chunks (prevents OOM on large sparse files, C8!)
+                                    var digBytes: []byte = []
                                     if len(ino.inlineData) > 0 {
-                                        let n = if len(ino.inlineData) < len(content) { len(ino.inlineData) } else { len(content) }
-                                        fmt.copyBytes(mut &content, 0, &ino.inlineData, 0, n)
-                                    } else {
+                                        let sz = if ino.size < u64(len(ino.inlineData)) { int(ino.size) } else { len(ino.inlineData) }
+                                        var content = array(sz, byte(0))
+                                        if sz > 0 { fmt.copyBytes(mut &content, 0, &ino.inlineData, 0, sz) }
+                                        digBytes = chash.sha384(&content)
+                                    } else if ino.size <= u64(67108864) {
+                                        var content = array(int(ino.size), byte(0))
                                         match fileExtents.find(&e.childObjId) {
                                             Some(exts) {
                                                 for ex in exts {
@@ -403,25 +407,53 @@ fn verifyDataset(
                                                             byte(0), &ev.ptr, &blob
                                                         )
                                                         let plain = try decompressIfNeeded(&ev.ptr, raw)
-                                                        let startOff = int(ex.key.offset)
-                                                        let avail = len(content) - startOff
-                                                        let n = if len(plain) < avail { len(plain) } else { avail }
-                                                        if startOff >= 0 && n > 0 {
-                                                            fmt.copyBytes(mut &content, startOff, &plain, 0, n)
+                                                        if ex.key.offset < ino.size {
+                                                            let startOff = int(ex.key.offset)
+                                                            let avail = len(content) - startOff
+                                                            let n = if len(plain) < avail { len(plain) } else { avail }
+                                                            if startOff >= 0 && n > 0 {
+                                                                fmt.copyBytes(mut &content, startOff, &plain, 0, n)
+                                                            }
                                                         }
                                                     }
                                                 }
                                             }
                                             None {}
                                         }
+                                        digBytes = chash.sha384(&content)
+                                    } else {
+                                        // Sparse/huge file > 64 MiB: hash extent metadata + plaintext chunks deterministically without OOM
+                                        var acc = array(8, byte(0))
+                                        fmt.putU64LE(mut &acc, 0, ino.size)
+                                        digBytes = chash.sha384(&acc)
+                                        match fileExtents.find(&e.childObjId) {
+                                            Some(exts) {
+                                                for ex in exts {
+                                                    let ev = try fmt.decodeExtentVal(&ex.val)
+                                                    if !ev.ptr.isNull() {
+                                                        let blob = try readBlockByPtr(mut &poolDevs, zones, zoneSize, &ev.ptr)
+                                                        let raw = try lcrypto.openBlockStateless(
+                                                            &ds.datasetUuid[..], &ds.datasetSalt[..], &dmk, ds.leaseGen,
+                                                            byte(0), &ev.ptr, &blob
+                                                        )
+                                                        let plain = try decompressIfNeeded(&ev.ptr, raw)
+                                                        var step = array(48 + 8 + len(plain), byte(0))
+                                                        fmt.copyBytes(mut &step, 0, &digBytes, 0, 48)
+                                                        fmt.putU64LE(mut &step, 48, ex.key.offset)
+                                                        if len(plain) > 0 { fmt.copyBytes(mut &step, 56, &plain, 0, len(plain)) }
+                                                        digBytes = chash.sha384(&step)
+                                                    }
+                                                }
+                                            }
+                                            None {}
+                                        }
                                     }
-                                    let dig = chash.sha384(&content)
                                     append(mut &manifests, ManifestEntry{
                                         dataset: ds.name.clone(),
                                         path: childPath,
                                         mode: ino.mode,
                                         size: ino.size,
-                                        sha384Hex: toHex(&dig),
+                                        sha384Hex: toHex(&digBytes),
                                     })
                                 }
                             }
@@ -446,8 +478,12 @@ fn verifyOpenPool(
 ): Result[VerifyStats, fmt.LexFsError] {
     var primaryLabel: Option[fmt.PoolLabel] = None
     var primaryKb: Option[fmt.PoolKeyblock] = None
+    var primaryKbBuf: []byte = []
 
     for i in 0..len(poolDevs.devs) {
+        if poolDevs.devs[i].totalBytes < fmt.MIN_DEVICE_BYTES {
+            return Err(fmt.LexFsError.CorruptLabel)
+        }
         var lblBuf = array(fmt.LABEL_SIZE, byte(0))
         try poolDevs.devs[i].readAt(fmt.LABEL_OFFSET, mut &lblBuf)
         if !lcrypto.verifyPoolLabelHash(&lblBuf) {
@@ -482,6 +518,7 @@ fn verifyOpenPool(
             None {
                 primaryLabel = Some(lbl)
                 primaryKb = Some(kb)
+                primaryKbBuf = kbBuf
             }
             Some(refLbl) {
                 if !fmt.sliceEq(&refLbl.poolUuid[..], 0, &lbl.poolUuid[..], 0, 16) || refLbl.zoneSize != lbl.zoneSize {
@@ -504,8 +541,12 @@ fn verifyOpenPool(
         return Err(fmt.LexFsError.CorruptSig)
     }
 
+    // Bind PoolLabel immutable fields + PoolKeyblock under Uberblock ML-DSA-87 signature (C1)
+    let expectedAuthDig = lcrypto.computePoolAuthDigest(
+        &lbl0.poolUuid[..], &lbl0.poolSalt[..], lbl0.zoneSize, lbl0.cryptoProfileId, &primaryKbBuf
+    )
+
     var bestUb: Option[fmt.Uberblock] = None
-    let requireSig = (lbl0.incompatFlags & fmt.INCOMPAT_SIGNED_UBERBLOCK) != u64(0)
     var sawAnyMagic = false
     for di in 0..len(poolDevs.devs) {
         if poolDevs.devs[di].state == fmt.DEV_STATE_RETIRED { continue }
@@ -518,7 +559,7 @@ fn verifyOpenPool(
             }
             if fmt.getU64LE(&ubBuf, 0) != fmt.UBERBLOCK_MAGIC { continue }
             sawAnyMagic = true
-            match lcrypto.verifyUberblockSlot(&ubBuf, &kb0.mldsa87Pk, requireSig) {
+            match lcrypto.verifyUberblockSlot(&ubBuf, &kb0.mldsa87Pk, true) {
                 Ok(_) {}
                 Err(_) { continue }
             }
@@ -527,6 +568,7 @@ fn verifyOpenPool(
                 Err(_) { continue }
             }
             if !fmt.sliceEq(&ub.poolUuid[..], 0, &lbl0.poolUuid[..], 0, 16) { continue }
+            if !chash.constantTimeEq(&ub.labelKbDigest[..], &expectedAuthDig[..]) { continue }
             match bestUb {
                 None { bestUb = Some(ub) }
                 Some(cur) {
@@ -539,6 +581,13 @@ fn verifyOpenPool(
     let activeUb = match bestUb {
         Some(u) { u }
         None { return Err(if sawAnyMagic { fmt.LexFsError.CorruptSig } else { fmt.LexFsError.CorruptUberblock }) }
+    }
+
+    // Validate ZoneMap pointer bounds BEFORE allocating zmBlob (C8)
+    if activeUb.zoneMapPtr.physLen == u32(0) ||
+        activeUb.zoneMapPtr.physLen > lbl0.zoneSize ||
+        activeUb.zoneMapPtr.offsetInZone > lbl0.zoneSize - activeUb.zoneMapPtr.physLen {
+        return Err(fmt.LexFsError.CorruptNode)
     }
 
     var poolDmk = try lcrypto.unwrapDmkWithMlKem1024(
@@ -554,23 +603,50 @@ fn verifyOpenPool(
     let zmSlot = activeUb.zoneMapPtr.zoneId & u32(0x00ffffff)
     let zmPhysOff = fmt.zonePhysOffset(zmSlot, lbl0.zoneSize) + u64(activeUb.zoneMapPtr.offsetInZone)
     var zmBlob = array(int(activeUb.zoneMapPtr.physLen), byte(0))
-    try poolDevs.readAt(zmDevId, zmPhysOff, mut &zmBlob)
-    let zmPlainRaw = try lcrypto.openBlockStateless(
+    match poolDevs.readAt(zmDevId, zmPhysOff, mut &zmBlob) {
+        Ok(_) {}
+        Err(e) { chash.zeroize(mut &poolDmk); return Err(e) }
+    }
+    var zmPlainRaw: []byte = []
+    match lcrypto.openBlockStateless(
         &lbl0.poolUuid[..], &lbl0.poolSalt[..], &poolDmk, activeUb.leaseGen,
         byte(0), &activeUb.zoneMapPtr, &zmBlob
-    )
-    let zmPlain = try decompressIfNeeded(&activeUb.zoneMapPtr, zmPlainRaw)
-    let zm = try fmt.decodeZoneMapBlob(&zmPlain)
+    ) {
+        Ok(b) { zmPlainRaw = b }
+        Err(e) { chash.zeroize(mut &poolDmk); return Err(e) }
+    }
+    var zmPlain: []byte = []
+    match decompressIfNeeded(&activeUb.zoneMapPtr, zmPlainRaw) {
+        Ok(b) { zmPlain = b }
+        Err(e) { chash.zeroize(mut &poolDmk); return Err(e) }
+    }
+    var zmOpt: Option[fmt.DecodedZoneMap] = None
+    match fmt.decodeZoneMapBlob(&zmPlain) {
+        Ok(z) { zmOpt = Some(z) }
+        Err(e) { chash.zeroize(mut &poolDmk); return Err(e) }
+    }
+    let zm = match zmOpt {
+        Some(z) { z }
+        None { return Err(fmt.LexFsError.CorruptNode) }
+    }
 
     var seenPhysZones: FastMap[u64, bool] = newFastMap()
+    var devTotals: FastMap[u32, u64] = newFastMap()
     var onlineZones = u64(0)
     for d in &zm.devs {
+        devTotals.put(d.devId, d.totalBytes)
         if d.state == fmt.DEV_STATE_ONLINE {
             onlineZones = onlineZones + u64(d.zoneCount)
         }
     }
     for z in &zm.zones {
         if z.liveBytes > u64(lbl0.zoneSize) || u64(z.writeCursor) > u64(lbl0.zoneSize) {
+            chash.zeroize(mut &poolDmk)
+            return Err(fmt.LexFsError.CorruptNode)
+        }
+        // Verify ZoneDesc devId exists & physOffset + zoneSize <= dev.totalBytes (M7)
+        let devTot = devTotals.getOr(&z.devId, u64(0))
+        if devTot < u64(lbl0.zoneSize) || z.physOffset > devTot - u64(lbl0.zoneSize) {
             chash.zeroize(mut &poolDmk)
             return Err(fmt.LexFsError.CorruptNode)
         }
@@ -582,13 +658,29 @@ fn verifyOpenPool(
         seenPhysZones.put(pk, true)
     }
 
-    let ddBlob = try readBlockByPtr(mut &poolDevs, &zm.zones, lbl0.zoneSize, &activeUb.datasetDirPtr)
-    let ddPlainRaw = try lcrypto.openBlockStateless(
+    var ddBlob: []byte = []
+    match readBlockByPtr(mut &poolDevs, &zm.zones, lbl0.zoneSize, &activeUb.datasetDirPtr) {
+        Ok(b) { ddBlob = b }
+        Err(e) { chash.zeroize(mut &poolDmk); return Err(e) }
+    }
+    var ddPlainRaw: []byte = []
+    match lcrypto.openBlockStateless(
         &lbl0.poolUuid[..], &lbl0.poolSalt[..], &poolDmk, activeUb.leaseGen,
         byte(0), &activeUb.datasetDirPtr, &ddBlob
-    )
-    let ddPlain = try decompressIfNeeded(&activeUb.datasetDirPtr, ddPlainRaw)
-    let datasets = try fmt.decodeDatasetDirBlob(&ddPlain)
+    ) {
+        Ok(b) { ddPlainRaw = b }
+        Err(e) { chash.zeroize(mut &poolDmk); return Err(e) }
+    }
+    var ddPlain: []byte = []
+    match decompressIfNeeded(&activeUb.datasetDirPtr, ddPlainRaw) {
+        Ok(b) { ddPlain = b }
+        Err(e) { chash.zeroize(mut &poolDmk); return Err(e) }
+    }
+    var datasets: []fmt.DatasetMeta = []
+    match fmt.decodeDatasetDirBlob(&ddPlain) {
+        Ok(d) { datasets = d }
+        Err(e) { chash.zeroize(mut &poolDmk); return Err(e) }
+    }
     chash.zeroize(mut &poolDmk)
 
     var sumReserved = u64(0)

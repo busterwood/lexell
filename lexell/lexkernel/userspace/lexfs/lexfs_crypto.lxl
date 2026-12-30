@@ -18,9 +18,11 @@ import "os"
 import "./lexfs_fmt" as fmt
 
 extern "c" fn cOpen(path: &str, flags: i32, mode: u32): i32 as "open"
+extern "c" fn cRead(fd: i32, buf: ptr, n: int): int as "read"
 extern "c" fn cClose(fd: i32): i32 as "close"
 extern "c" fn cSyscall(n: int, a1: int, a2: int, a3: int, a4: int, a5: int): int as "syscall"
 extern "c" fn copyIn(dst: ptr, at: int, src: &[byte], n: int) as "lxllib_copy_in"
+extern "c" fn copyOut(dst: mut &[byte], src: ptr, at: int, n: int) as "lxllib_copy_out"
 
 const SYS_WRITE: int  = 1
 const O_WRONLY: i32   = 1
@@ -59,11 +61,12 @@ pub fn generateHostKeysFromSeeds(dsaSeed: &[byte], kemSeed: &[byte]): Result[Hos
         Ok(kp) { kp }
         Err(_) { return Err(fmt.LexFsError.CorruptSig) }
     }
-    let kemDk = match cpq.mlkem1024NewDecapsKeyFromSeed(kemSeed) {
+    var kemDk = match cpq.mlkem1024NewDecapsKeyFromSeed(kemSeed) {
         Ok(dk) { dk }
         Err(_) { return Err(fmt.LexFsError.CorruptAuth) }
     }
     let kemEk = kemDk.encapsulationKey().bytes()
+    kemDk.zeroize()
     var dsCopy = array(32, byte(0))
     var ksCopy = array(64, byte(0))
     fmt.copyBytes(mut &dsCopy, 0, dsaSeed, 0, 32)
@@ -80,15 +83,22 @@ pub fn generateHostKeysFromSeeds(dsaSeed: &[byte], kemSeed: &[byte]): Result[Hos
 }
 
 pub fn generateRandomHostKeys(): Result[HostKeyBundle, fmt.LexFsError] {
-    let ds = match chash.randomBytes(32) {
+    var ds = match chash.randomBytes(32) {
         Ok(b) { b }
         Err(_) { return Err(fmt.LexFsError.CorruptAuth) }
     }
-    let ks = match chash.randomBytes(64) {
-        Ok(b) { b }
-        Err(_) { return Err(fmt.LexFsError.CorruptAuth) }
+    var ks: []byte = []
+    match chash.randomBytes(64) {
+        Ok(b) { ks = b }
+        Err(_) {
+            chash.zeroize(mut &ds)
+            return Err(fmt.LexFsError.CorruptAuth)
+        }
     }
-    return generateHostKeysFromSeeds(&ds, &ks)
+    let res = generateHostKeysFromSeeds(&ds, &ks)
+    chash.zeroize(mut &ds)
+    chash.zeroize(mut &ks)
+    return res
 }
 
 /// Deterministic 96-byte binary keyfile (32B ML-DSA-87 seed || 64B ML-KEM-1024 seed)
@@ -112,18 +122,29 @@ pub fn saveHostKeyFile(path: &str, keys: &HostKeyBundle): Result[Unit, fmt.LexFs
 }
 
 pub fn loadHostKeyFile(path: &str): Result[HostKeyBundle, fmt.LexFsError] {
-    let rawStr = match io.read(path) {
-        Ok(s) { s }
-        Err(_) { return Err(fmt.LexFsError.NotFound) }
+    // Read raw 96-byte keyfile into a mutable zeroizable buffer (avoid immutable heap `str` copies)
+    let fd = cOpen(path, 0, u32(0)) // O_RDONLY
+    if fd < i32(0) { return Err(fmt.LexFsError.NotFound) }
+    var mem = ffi.alloc(97)
+    var got = 0
+    while got < 97 {
+        let nr = cRead(fd, mem.ptr(), 97 - got)
+        if nr <= 0 { break }
+        got += nr
+        if got > 96 { break }
     }
-    if len(rawStr) != 96 { return Err(fmt.LexFsError.InvalidArg) }
-    var dsaSeed = array(32, byte(0))
-    var kemSeed = array(64, byte(0))
-    for i in 0..32 { dsaSeed[i] = rawStr[i] }
-    for i in 0..64 { kemSeed[i] = rawStr[32 + i] }
-    let res = generateHostKeysFromSeeds(&dsaSeed, &kemSeed)
-    chash.zeroize(mut &dsaSeed)
-    chash.zeroize(mut &kemSeed)
+    let _c = cClose(fd)
+    if got != 96 {
+        var zero = array(97, byte(0))
+        copyIn(mem.ptr(), 0, &zero, 97)
+        return Err(fmt.LexFsError.InvalidArg)
+    }
+    var raw = array(96, byte(0))
+    copyOut(mut &raw, mem.ptr(), 0, 96)
+    var zero = array(97, byte(0))
+    copyIn(mem.ptr(), 0, &zero, 97)
+    let res = generateHostKeysFromSeeds(&raw[0..32], &raw[32..96])
+    chash.zeroize(mut &raw)
     return res
 }
 
@@ -200,18 +221,41 @@ pub fn signUberblockSlot(buf: mut &[byte], dsaSk: &[byte]): Result[Unit, fmt.Lex
     return Ok(Unit{})
 }
 
+/// Computes SHA-384 binding pool-global immutable parameters + PoolKeyblock under the Uberblock ML-DSA-87 signature.
+pub fn computePoolAuthDigest(
+    poolUuid: &[byte],
+    poolSalt: &[byte],
+    zoneSize: u32,
+    cryptoProfileId: u32,
+    kbBody: &[byte]
+): [48]byte {
+    let kbLen = fmt.KEYBLOCK_SIZE - fmt.SHA384_SIZE
+    var inp = array(56 + kbLen, byte(0))
+    fmt.copyBytes(mut &inp, 0, poolUuid, 0, 16)
+    fmt.copyBytes(mut &inp, 16, poolSalt, 0, 32)
+    fmt.putU32LE(mut &inp, 48, zoneSize)
+    fmt.putU32LE(mut &inp, 52, cryptoProfileId)
+    if len(kbBody) >= kbLen {
+        fmt.copyBytes(mut &inp, 56, kbBody, 0, kbLen)
+    }
+    let dig = chash.sha384(&inp)
+    var out: [48]byte = [byte(0); 48]
+    for i in 0..48 { out[i] = dig[i] }
+    return out
+}
+
 pub fn verifyUberblockSlot(buf: &[byte], dsaPk: &[byte], requireSig: bool): Result[Unit, fmt.LexFsError] {
     if len(buf) < fmt.UBERBLOCK_SLOT_SIZE { return Err(fmt.LexFsError.CorruptUberblock) }
     let dig = chash.sha384(&buf[0..fmt.UBERBLOCK_HEADER_LEN])
     if !chash.constantTimeEq(&dig, &buf[fmt.UBERBLOCK_HASH_OFF..fmt.UBERBLOCK_HASH_OFF + fmt.SHA384_SIZE]) {
         return Err(fmt.LexFsError.CorruptHash)
     }
-    if requireSig {
-        let ctx = strToBytes(MLDSA_CTX)
-        let sig = &buf[fmt.UBERBLOCK_SIG_OFF..fmt.UBERBLOCK_SIG_OFF + fmt.MLDSA87_SIG_LEN]
-        if !cpq.mldsa87Verify(dsaPk, &dig, sig, &ctx) {
-            return Err(fmt.LexFsError.CorruptSig)
-        }
+    // Unconditionally enforce ML-DSA-87 verification in Core v1 (cannot be bypassed by unsigned PoolLabel!)
+    let _req = requireSig
+    let ctx = strToBytes(MLDSA_CTX)
+    let sig = &buf[fmt.UBERBLOCK_SIG_OFF..fmt.UBERBLOCK_SIG_OFF + fmt.MLDSA87_SIG_LEN]
+    if !cpq.mldsa87Verify(dsaPk, &dig, sig, &ctx) {
+        return Err(fmt.LexFsError.CorruptSig)
     }
     return Ok(Unit{})
 }
@@ -504,6 +548,31 @@ pub fn (c: mut &CryptoCtx) zeroize() {
     chash.zeroize(mut &c.curDek)
     c.curGcm.zeroize()
     c.oracle.close()
+}
+
+pub fn emptyCryptoCtx(): CryptoCtx {
+    let z32 = array(32, byte(0))
+    let gcm = match csym.newAesGcm(&z32) {
+        Ok(g) { g }
+        Err(_) { panic("emptyCryptoCtx") }
+    }
+    return CryptoCtx{
+        entityUuid: [byte(0); 16],
+        salt: [byte(0); 32],
+        dmk: [],
+        leaseGen: u64(0),
+        mountEpoch: u64(0),
+        keyEpoch: u64(0),
+        blocksInEpoch: u64(0),
+        bytesInEpoch: u64(0),
+        maxBlocksPerEpoch: fmt.MAX_BLOCKS_PER_EPOCH,
+        maxBytesPerEpoch: fmt.MAX_BYTES_PER_EPOCH,
+        nextBlockSeq: u32(0),
+        curDek: [],
+        curDekHash16: [byte(0); 16],
+        curGcm: gcm,
+        oracle: newNonceOracle(),
+    }
 }
 
 pub fn newCryptoCtx(
