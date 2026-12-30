@@ -2693,6 +2693,46 @@ fn dsaCoreKeyFromSkBytes(p: MlDsaParams, skBytes: &[byte]): Result[MlDsaCoreKey,
     })
 }
 
+fn shake256X4Init66(st: mut &[u64], base: int, rpp: &[u64], kappa: int) {
+    for i in 0..8 { st[base + i] = rpp[i] }
+    st[base + 8] = u64(kappa & 0xff) | (u64((kappa >> 8) & 0xff) << 8) | (u64(0x1f) << 16)
+    for i in 9..16 { st[base + i] = u64(0) }
+    st[base + 16] = KECCAK_HIGH80
+    for i in 17..25 { st[base + i] = u64(0) }
+}
+
+// 4-way AVX-512 SHAKE256 for ML-DSA signing mask `y` (66-byte input -> 640-byte output x up to 4 lanes).
+// Falls back to scalar keccakF1600 when HW_AVX512 is absent — 100% bit-identical in both paths.
+fn dsaExpandMaskX4(
+    st: mut &[u64],
+    rpp: &[u64],
+    kappaStart: int,
+    lanes: int,
+    outBufs: mut &[byte]
+) {
+    for l in 0..4 {
+        let k = if l < lanes { kappaStart + l } else { kappaStart }
+        shake256X4Init66(mut &st, l * 25, rpp, k)
+    }
+    var outOff = 0
+    for blk in 0..5 {
+        if keccakF1600X4Hw(mut &st) == 0 {
+            for l in 0..lanes {
+                keccakF1600(mut &st[l * 25..l * 25 + 25])
+            }
+        }
+        let nWords = if blk < 4 { 17 } else { 12 } // 4 * 136 + 96 = 640 bytes
+        for l in 0..lanes {
+            let sBase = l * 25
+            let dBase = l * 640 + outOff
+            for w in 0..nWords {
+                storeLe64(mut &outBufs, dBase + w * 8, st[sBase + w])
+            }
+        }
+        outOff += nWords * 8
+    }
+}
+
 fn dsaSignInternal(key: &MlDsaCoreKey, mu: &[byte], rnd32: &[byte]): Result[[]byte, str] {
     if len(mu) != 64 { return Err("mldsa: invalid message hash length") }
     if len(rnd32) != 32 { return Err("mldsa: invalid random length") }
@@ -2706,30 +2746,34 @@ fn dsaSignInternal(key: &MlDsaCoreKey, mu: &[byte], rnd32: &[byte]): Result[[]by
     hInit.write(mu)
     var rhoPrimePrime = array(64, byte(0))
     hInit.read(mut &rhoPrimePrime)
+    var rppWords = array(8, u64(0))
+    for i in 0..8 { rppWords[i] = loadLe64(&rhoPrimePrime, i * 8) }
 
     let zPolyBytes = (20 * MLDSA_N) / 8 // 640
     let sigSize = p.lambdaBytes + p.l * zPolyBytes + p.omega + p.k
 
     var kappa = 0
-    var yBuf = array(zPolyBytes, byte(0))
+    var st4 = array(100, u64(0))
+    var yBuf4 = array(4 * zPolyBytes, byte(0))
     while kappa + p.l <= 65536 {
-        var y: [][]i32 = []
-        var yHat: [][]i32 = []
-        for _r in 0..p.l {
-            var hy = newShake256()
-            hy.write(&rhoPrimePrime)
-            hy.writeByte(byte(kappa & 0xff))
-            hy.writeByte(byte((kappa >> 8) & 0xff))
-            kappa += 1
-            hy.read(mut &yBuf)
-            let yi = dsaBitUnpack20(&yBuf)
-            var yiHat = dsaPolyClone(&yi)
-            dsaNttInPlace(mut &yiHat)
-            append(mut &y, yi)
-            append(mut &yHat, yiHat)
+        var y: [][]i32 = withCapacity(p.l)
+        var yHat: [][]i32 = withCapacity(p.l)
+        var rIdx = 0
+        while rIdx < p.l {
+            let lanes = if p.l - rIdx >= 4 { 4 } else { p.l - rIdx }
+            dsaExpandMaskX4(mut &st4, &rppWords, kappa, lanes, mut &yBuf4)
+            kappa += lanes
+            for l in 0..lanes {
+                let yi = dsaBitUnpack20(&yBuf4[l * zPolyBytes..(l + 1) * zPolyBytes])
+                var yiHat = dsaPolyClone(&yi)
+                dsaNttInPlace(mut &yiHat)
+                append(mut &y, yi)
+                append(mut &yHat, yiHat)
+            }
+            rIdx += lanes
         }
 
-        var w: [][]i32 = []
+        var w: [][]i32 = withCapacity(p.k)
         for i in 0..p.k {
             var wHat = array(MLDSA_N, i32(0))
             for j in 0..p.l {
@@ -2752,7 +2796,7 @@ fn dsaSignInternal(key: &MlDsaCoreKey, mu: &[byte], rnd32: &[byte]): Result[[]by
         dsaNttInPlace(mut &cHat)
 
         // Evaluate all z and r0 polynomials without secret-dependent early break across indices.
-        var z: [][]i32 = []
+        var z: [][]i32 = withCapacity(p.l)
         var zRejected = false
         for i in 0..p.l {
             var cs1i = dsaPolyMul(&cHat, &key.s1Hat[i])
@@ -2764,7 +2808,7 @@ fn dsaSignInternal(key: &MlDsaCoreKey, mu: &[byte], rnd32: &[byte]): Result[[]by
             append(mut &z, zi)
         }
 
-        var cs2: [][]i32 = []
+        var cs2: [][]i32 = withCapacity(p.k)
         var r0Rejected = false
         for i in 0..p.k {
             var cs2i = dsaPolyMul(&cHat, &key.s2Hat[i])
@@ -2776,7 +2820,15 @@ fn dsaSignInternal(key: &MlDsaCoreKey, mu: &[byte], rnd32: &[byte]): Result[[]by
             append(mut &cs2, cs2i)
         }
 
-        var ct0: [][]i32 = []
+        for i in 0..len(y) { ch.zeroizeI32(mut &y[i]) }
+        for i in 0..len(yHat) { ch.zeroizeI32(mut &yHat[i]) }
+
+        // FIPS 204 Algorithm 7 lines 23-25: skip ct0 and MakeHint on rejected (z, r0) attempts.
+        if zRejected || r0Rejected {
+            continue
+        }
+
+        var ct0: [][]i32 = withCapacity(p.k)
         var ct0Rejected = false
         for i in 0..p.k {
             var ct0i = dsaPolyMul(&cHat, &key.t0Hat[i])
@@ -2787,7 +2839,7 @@ fn dsaSignInternal(key: &MlDsaCoreKey, mu: &[byte], rnd32: &[byte]): Result[[]by
             append(mut &ct0, ct0i)
         }
 
-        var hHints: [][]byte = []
+        var hHints: [][]byte = withCapacity(p.k)
         var count1s = 0
         for i in 0..p.k {
             var hi = array(MLDSA_N, byte(0))
@@ -2795,10 +2847,7 @@ fn dsaSignInternal(key: &MlDsaCoreKey, mu: &[byte], rnd32: &[byte]): Result[[]by
             append(mut &hHints, hi)
         }
 
-        for i in 0..len(y) { ch.zeroizeI32(mut &y[i]) }
-        for i in 0..len(yHat) { ch.zeroizeI32(mut &yHat[i]) }
-
-        if zRejected || r0Rejected || ct0Rejected || count1s > p.omega {
+        if ct0Rejected || count1s > p.omega {
             continue
         }
 
@@ -2820,12 +2869,16 @@ fn dsaSignInternal(key: &MlDsaCoreKey, mu: &[byte], rnd32: &[byte]): Result[[]by
             sig[off + p.omega + i] = byte(hIdx)
         }
         ch.zeroize(mut &rhoPrimePrime)
-        ch.zeroize(mut &yBuf)
+        ch.zeroizeU64(mut &rppWords)
+        ch.zeroizeU64(mut &st4)
+        ch.zeroize(mut &yBuf4)
         ch.zeroizeU64(mut &hInit.a)
         return Ok(sig)
     }
     ch.zeroize(mut &rhoPrimePrime)
-    ch.zeroize(mut &yBuf)
+    ch.zeroizeU64(mut &rppWords)
+    ch.zeroizeU64(mut &st4)
+    ch.zeroize(mut &yBuf4)
     ch.zeroizeU64(mut &hInit.a)
     return Err("mldsa: signing nonce space exhausted")
 }
