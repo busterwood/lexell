@@ -1820,6 +1820,92 @@ fn dsaPolyMul(a: &[i32], b: &[i32]): []i32 {
     return out
 }
 
+fn dsaPolyMulInto(dst: mut &[i32], a: &[i32], b: &[i32]) {
+    let vMask12 = VI32.splat(0xfff)
+    let vMask23 = VI32.splat(0x7fffff)
+    let vC24 = VI32.splat(MLDSA_C24)
+    let vC36 = VI32.splat(MLDSA_C36)
+    let v8191 = VI32.splat(8191)
+    let vQ = VI32.splat(MLDSA_Q)
+    var i = 0
+    while i < MLDSA_N {
+        let va = VI32.load(a, i)
+        let vb = VI32.load(b, i)
+        dsaVecMulModQ(va, vb & vMask12, vb >> 12, vMask12, vMask23, vC24, vC36, v8191, vQ).store(dst, i)
+        i += 8
+    }
+}
+
+fn dsaPolyAddInto(dst: mut &[i32], a: &[i32], b: &[i32]) {
+    let vQ = VI32.splat(MLDSA_Q)
+    var i = 0
+    while i < MLDSA_N {
+        let s = VI32.load(a, i) +% VI32.load(b, i)
+        let d = s -% vQ
+        (d +% ((d >> 31) & vQ)).store(dst, i)
+        i += 8
+    }
+}
+
+fn dsaPolySubInto(dst: mut &[i32], a: &[i32], b: &[i32]) {
+    let vQ = VI32.splat(MLDSA_Q)
+    var i = 0
+    while i < MLDSA_N {
+        let d0 = VI32.load(a, i) -% VI32.load(b, i) +% vQ
+        let d = d0 -% vQ
+        (d +% ((d >> 31) & vQ)).store(dst, i)
+        i += 8
+    }
+}
+
+// Fused matrix-vector product wHat[i] = sum_{j=0..l-1} aMat[i*l+j] * yHat[j] (mod q).
+// Pre-splits yHat[j] into 12-bit halves once across all k rows, accumulates all l products in
+// one VI32 register (max 7*(q-1) < 59M << 2^31), and reduces mod q once per 8-lane chunk.
+fn dsaMatVecMulInto(
+    aMat: &[][]i32,
+    yHat: &[][]i32,
+    k: int,
+    l: int,
+    y0: mut &[][]i32,
+    y1: mut &[][]i32,
+    wOut: mut &[][]i32
+) {
+    let vMask12 = VI32.splat(0xfff)
+    let vMask23 = VI32.splat(0x7fffff)
+    let vC24 = VI32.splat(MLDSA_C24)
+    let vC36 = VI32.splat(MLDSA_C36)
+    let v8191 = VI32.splat(8191)
+    let vQ = VI32.splat(MLDSA_Q)
+    for j in 0..l {
+        var idx = 0
+        while idx < MLDSA_N {
+            let vy = VI32.load(&yHat[j], idx)
+            (vy & vMask12).store(mut &y0[j], idx)
+            (vy >> 12).store(mut &y1[j], idx)
+            idx += 8
+        }
+    }
+    for i in 0..k {
+        let rowBase = i * l
+        var idx = 0
+        while idx < MLDSA_N {
+            var acc = VI32.splat(0)
+            for j in 0..l {
+                let va = VI32.load(&aMat[rowBase + j], idx)
+                let b0 = VI32.load(&y0[j], idx)
+                let b1 = VI32.load(&y1[j], idx)
+                acc = acc +% dsaVecMulModQ(va, b0, b1, vMask12, vMask23, vC24, vC36, v8191, vQ)
+            }
+            // Reduce acc in [0, 7*(q-1)] -> [0, q) branchlessly (exact since q = 2^23 - 8191)
+            let qk = acc >> 23
+            let r1 = (acc & vMask23) +% (qk *% v8191)
+            let d = r1 -% vQ
+            (d +% ((d >> 31) & vQ)).store(mut &wOut[i], idx)
+            idx += 8
+        }
+    }
+}
+
 fn dsaPolyMulAdd(acc: mut &[i32], a: &[i32], b: &[i32]) {
     let vMask12 = VI32.splat(0xfff)
     let vMask23 = VI32.splat(0x7fffff)
@@ -2399,8 +2485,7 @@ fn dsaBitPack20To(out: mut &[byte], off0: int, r: &[i32]) {
     }
 }
 
-fn dsaBitUnpack20(v: &[byte]): []i32 {
-    var r = array(MLDSA_N, i32(0))
+fn dsaBitUnpack20Into(v: &[byte], r: mut &[i32]) {
     var off = 0
     var i = 0
     while i < MLDSA_N {
@@ -2411,6 +2496,11 @@ fn dsaBitUnpack20(v: &[byte]): []i32 {
         i += 2
         off += 5
     }
+}
+
+fn dsaBitUnpack20(v: &[byte]): []i32 {
+    var r = array(MLDSA_N, i32(0))
+    dsaBitUnpack20Into(v, mut &r)
     return r
 }
 
@@ -2755,32 +2845,53 @@ fn dsaSignInternal(key: &MlDsaCoreKey, mu: &[byte], rnd32: &[byte]): Result[[]by
     var kappa = 0
     var st4 = array(100, u64(0))
     var yBuf4 = array(4 * zPolyBytes, byte(0))
+    var y: [][]i32 = withCapacity(p.l)
+    var yHat: [][]i32 = withCapacity(p.l)
+    var y0: [][]i32 = withCapacity(p.l)
+    var y1: [][]i32 = withCapacity(p.l)
+    var z: [][]i32 = withCapacity(p.l)
+    for _ in 0..p.l {
+        append(mut &y, array(MLDSA_N, i32(0)))
+        append(mut &yHat, array(MLDSA_N, i32(0)))
+        append(mut &y0, array(MLDSA_N, i32(0)))
+        append(mut &y1, array(MLDSA_N, i32(0)))
+        append(mut &z, array(MLDSA_N, i32(0)))
+    }
+    var w: [][]i32 = withCapacity(p.k)
+    var cs2: [][]i32 = withCapacity(p.k)
+    var ct0: [][]i32 = withCapacity(p.k)
+    var hHints: [][]byte = withCapacity(p.k)
+    for _ in 0..p.k {
+        append(mut &w, array(MLDSA_N, i32(0)))
+        append(mut &cs2, array(MLDSA_N, i32(0)))
+        append(mut &ct0, array(MLDSA_N, i32(0)))
+        append(mut &hHints, array(MLDSA_N, byte(0)))
+    }
+    var tmpPoly = array(MLDSA_N, i32(0))
+    var cTilde = array(p.lambdaBytes, byte(0))
+
     while kappa + p.l <= 65536 {
-        var y: [][]i32 = withCapacity(p.l)
-        var yHat: [][]i32 = withCapacity(p.l)
         var rIdx = 0
         while rIdx < p.l {
             let lanes = if p.l - rIdx >= 4 { 4 } else { p.l - rIdx }
             dsaExpandMaskX4(mut &st4, &rppWords, kappa, lanes, mut &yBuf4)
             kappa += lanes
             for l in 0..lanes {
-                let yi = dsaBitUnpack20(&yBuf4[l * zPolyBytes..(l + 1) * zPolyBytes])
-                var yiHat = dsaPolyClone(&yi)
-                dsaNttInPlace(mut &yiHat)
-                append(mut &y, yi)
-                append(mut &yHat, yiHat)
+                let dstIdx = rIdx + l
+                dsaBitUnpack20Into(&yBuf4[l * zPolyBytes..(l + 1) * zPolyBytes], mut &y[dstIdx])
+                var ci = 0
+                while ci < MLDSA_N {
+                    VI32.load(&y[dstIdx], ci).store(mut &yHat[dstIdx], ci)
+                    ci += 8
+                }
+                dsaNttInPlace(mut &yHat[dstIdx])
             }
             rIdx += lanes
         }
 
-        var w: [][]i32 = withCapacity(p.k)
+        dsaMatVecMulInto(&key.aMat, &yHat, p.k, p.l, mut &y0, mut &y1, mut &w)
         for i in 0..p.k {
-            var wHat = array(MLDSA_N, i32(0))
-            for j in 0..p.l {
-                dsaPolyMulAdd(mut &wHat, &key.aMat[i * p.l + j], &yHat[j])
-            }
-            dsaInverseNttInPlace(mut &wHat)
-            append(mut &w, wHat)
+            dsaInverseNttInPlace(mut &w[i])
         }
 
         var hc = newShake256()
@@ -2789,65 +2900,55 @@ fn dsaSignInternal(key: &MlDsaCoreKey, mu: &[byte], rnd32: &[byte]): Result[[]by
             let w1i = dsaHighBits32Poly(&w[i])
             dsaW1EncodeInto(mut &hc, &w1i)
         }
-        var cTilde = array(p.lambdaBytes, byte(0))
         hc.read(mut &cTilde)
 
         var cHat = dsaSampleInBall(&cTilde, p.tau)
         dsaNttInPlace(mut &cHat)
 
-        // Evaluate all z and r0 polynomials without secret-dependent early break across indices.
-        var z: [][]i32 = withCapacity(p.l)
+        // Evaluate all z polynomials without secret-dependent early break across indices (FIPS 204 Alg 7).
         var zRejected = false
         for i in 0..p.l {
-            var cs1i = dsaPolyMul(&cHat, &key.s1Hat[i])
-            dsaInverseNttInPlace(mut &cs1i)
-            let zi = dsaPolyAdd(&y[i], &cs1i)
-            if dsaCoeffsExceedBound(&zi, gamma1Beta) {
+            dsaPolyMulInto(mut &tmpPoly, &cHat, &key.s1Hat[i])
+            dsaInverseNttInPlace(mut &tmpPoly)
+            dsaPolyAddInto(mut &z[i], &y[i], &tmpPoly)
+            if dsaCoeffsExceedBound(&z[i], gamma1Beta) {
                 zRejected = true
             }
-            append(mut &z, zi)
         }
-
-        var cs2: [][]i32 = withCapacity(p.k)
-        var r0Rejected = false
-        for i in 0..p.k {
-            var cs2i = dsaPolyMul(&cHat, &key.s2Hat[i])
-            dsaInverseNttInPlace(mut &cs2i)
-            let r0i = dsaPolySub(&w[i], &cs2i)
-            if dsaLowBitsExceedBound(&r0i, gamma2Beta) {
-                r0Rejected = true
-            }
-            append(mut &cs2, cs2i)
-        }
-
-        for i in 0..len(y) { ch.zeroizeI32(mut &y[i]) }
-        for i in 0..len(yHat) { ch.zeroizeI32(mut &yHat[i]) }
-
-        // FIPS 204 Algorithm 7 lines 23-25: skip ct0 and MakeHint on rejected (z, r0) attempts.
-        if zRejected || r0Rejected {
+        if zRejected {
             continue
         }
 
-        var ct0: [][]i32 = withCapacity(p.k)
+        var r0Rejected = false
+        for i in 0..p.k {
+            dsaPolyMulInto(mut &cs2[i], &cHat, &key.s2Hat[i])
+            dsaInverseNttInPlace(mut &cs2[i])
+            dsaPolySubInto(mut &tmpPoly, &w[i], &cs2[i])
+            if dsaLowBitsExceedBound(&tmpPoly, gamma2Beta) {
+                r0Rejected = true
+            }
+        }
+        if r0Rejected {
+            continue
+        }
+
         var ct0Rejected = false
         for i in 0..p.k {
-            var ct0i = dsaPolyMul(&cHat, &key.t0Hat[i])
-            dsaInverseNttInPlace(mut &ct0i)
-            if dsaCoeffsExceedBound(&ct0i, MLDSA_GAMMA2_32) {
+            dsaPolyMulInto(mut &ct0[i], &cHat, &key.t0Hat[i])
+            dsaInverseNttInPlace(mut &ct0[i])
+            if dsaCoeffsExceedBound(&ct0[i], MLDSA_GAMMA2_32) {
                 ct0Rejected = true
             }
-            append(mut &ct0, ct0i)
+        }
+        if ct0Rejected {
+            continue
         }
 
-        var hHints: [][]byte = withCapacity(p.k)
         var count1s = 0
         for i in 0..p.k {
-            var hi = array(MLDSA_N, byte(0))
-            count1s += dsaMakeHintPoly(&ct0[i], &w[i], &cs2[i], mut &hi)
-            append(mut &hHints, hi)
+            count1s += dsaMakeHintPoly(&ct0[i], &w[i], &cs2[i], mut &hHints[i])
         }
-
-        if ct0Rejected || count1s > p.omega {
+        if count1s > p.omega {
             continue
         }
 
@@ -2868,6 +2969,13 @@ fn dsaSignInternal(key: &MlDsaCoreKey, mu: &[byte], rnd32: &[byte]): Result[[]by
             }
             sig[off + p.omega + i] = byte(hIdx)
         }
+        for i in 0..p.l {
+            ch.zeroizeI32(mut &y[i])
+            ch.zeroizeI32(mut &yHat[i])
+            ch.zeroizeI32(mut &y0[i])
+            ch.zeroizeI32(mut &y1[i])
+        }
+        ch.zeroizeI32(mut &tmpPoly)
         ch.zeroize(mut &rhoPrimePrime)
         ch.zeroizeU64(mut &rppWords)
         ch.zeroizeU64(mut &st4)
@@ -2875,6 +2983,13 @@ fn dsaSignInternal(key: &MlDsaCoreKey, mu: &[byte], rnd32: &[byte]): Result[[]by
         ch.zeroizeU64(mut &hInit.a)
         return Ok(sig)
     }
+    for i in 0..p.l {
+        ch.zeroizeI32(mut &y[i])
+        ch.zeroizeI32(mut &yHat[i])
+        ch.zeroizeI32(mut &y0[i])
+        ch.zeroizeI32(mut &y1[i])
+    }
+    ch.zeroizeI32(mut &tmpPoly)
     ch.zeroize(mut &rhoPrimePrime)
     ch.zeroizeU64(mut &rppWords)
     ch.zeroizeU64(mut &st4)
