@@ -1557,3 +1557,316 @@ pub fn deserializeAndRunCasJitSource(vm: mut &Vm, jit: mut &Jit, blob: &[byte], 
 
     return Some(runCompiledScriptJit(vm, jit, baseFnId, u32(baseFnId + entryRel), &hoisted))
 }
+
+// ---------------------------------------------------------------- Ephemeron-Safe Reachability Tracer for Detached DOM Subtrees
+
+const TRACE_VAR_AUX_MASK: u32 = 0x000095EF
+const TRACE_CAP7_MASK: u32    = 0x0460D5EF
+
+pub type DomTraceCtx = record {
+    immixBits: []byte
+    oldBits:   []byte
+    immixLim:  u32
+    nOldPages: int
+    work:      []u32
+}
+
+pub fn newDomTraceCtx(vm: &Vm): DomTraceCtx {
+    let nBlks = vm.h.immixHighBlock
+    let immixBytes = nBlks * 512
+    let nOld = len(vm.h.oldPages)
+    let oldBytes = nOld * 256
+    return DomTraceCtx{
+        immixBits: array(if immixBytes > 0 { immixBytes } else { 1 }, byte(0)),
+        oldBits: array(if oldBytes > 0 { oldBytes } else { 1 }, byte(0)),
+        immixLim: js_cage.IMMIX_BASE + u32(nBlks << 17),
+        nOldPages: nOld,
+        work: withCapacity(256)
+    }
+}
+
+pub fn (ctx: mut &DomTraceCtx) reset(vm: &Vm) {
+    let nBlks = vm.h.immixHighBlock
+    let immixBytes = nBlks * 512
+    if len(ctx.immixBits) < immixBytes {
+        ctx.immixBits = array(immixBytes + 512, byte(0))
+    } else {
+        for i in 0..immixBytes { ctx.immixBits[i] = byte(0) }
+    }
+    let nOld = len(vm.h.oldPages)
+    let oldBytes = nOld * 256
+    if len(ctx.oldBits) < oldBytes {
+        ctx.oldBits = array(oldBytes + 256, byte(0))
+    } else {
+        for i in 0..oldBytes { ctx.oldBits[i] = byte(0) }
+    }
+    ctx.immixLim = js_cage.IMMIX_BASE + u32(nBlks << 17)
+    ctx.nOldPages = nOld
+    while len(ctx.work) > 0 { let _p = pop(mut &ctx.work) }
+}
+
+pub fn (ctx: &DomTraceCtx) isObjMarked(vm: &Vm, off: u32): bool {
+    if off >= js_cage.IMMIX_BASE && off < ctx.immixLim {
+        let unit = int((off - js_cage.IMMIX_BASE) >> 5)
+        let bi = unit >> 3
+        return bi < len(ctx.immixBits) && (ctx.immixBits[bi] & byte(1 << (unit & 7))) != byte(0)
+    }
+    if off >= js_cage.OLD_CELL_BASE && off < js_cage.OLD_VAR_BASE {
+        let pageIdx = int((off - js_cage.OLD_CELL_BASE) >> 16)
+        if pageIdx >= 0 && pageIdx < ctx.nOldPages {
+            let unit = int((off - vm.h.oldPages[pageIdx].baseOff) >> 5)
+            let bi = pageIdx * 256 + (unit >> 3)
+            return bi < len(ctx.oldBits) && (ctx.oldBits[bi] & byte(1 << (unit & 7))) != byte(0)
+        }
+    }
+    return false
+}
+
+pub fn (ctx: mut &DomTraceCtx) markObj(vm: &Vm, off: u32) {
+    if off == NO_IDX { return }
+    if off >= js_cage.IMMIX_BASE && off < ctx.immixLim {
+        let unit = int((off - js_cage.IMMIX_BASE) >> 5)
+        let bi = unit >> 3
+        let mask = byte(1 << (unit & 7))
+        if bi < len(ctx.immixBits) && (ctx.immixBits[bi] & mask) == byte(0) {
+            ctx.immixBits[bi] |= mask
+            append(mut &ctx.work, off)
+        }
+        return
+    }
+    if off >= js_cage.OLD_CELL_BASE && off < js_cage.OLD_VAR_BASE {
+        let pageIdx = int((off - js_cage.OLD_CELL_BASE) >> 16)
+        if pageIdx >= 0 && pageIdx < ctx.nOldPages {
+            let unit = int((off - vm.h.oldPages[pageIdx].baseOff) >> 5)
+            let bi = pageIdx * 256 + (unit >> 3)
+            let mask = byte(1 << (unit & 7))
+            if bi < len(ctx.oldBits) && (ctx.oldBits[bi] & mask) == byte(0) {
+                ctx.oldBits[bi] |= mask
+                append(mut &ctx.work, off)
+            }
+        }
+    }
+}
+
+fn markDomBitTrace(liveDomBits: mut &[]byte, maxNodeId: u32, nid: u32, newlyLiveDoms: mut &[]u32) {
+    if nid == u32(0) || nid >= maxNodeId { return }
+    let bi = int(nid) >> 3
+    let mask = byte(1 << int(nid & u32(7)))
+    if (liveDomBits[bi] & mask) == byte(0) {
+        liveDomBits[bi] |= mask
+        append(newlyLiveDoms, nid)
+    }
+}
+
+pub fn (ctx: mut &DomTraceCtx) markVal(vm: &Vm, v: JsVal, liveDomBits: mut &[]byte, maxNodeId: u32, newlyLiveDoms: mut &[]u32) {
+    let tag = v >> 48
+    if tag == u64(js_val.TAG16_OBJ) {
+        ctx.markObj(vm, u32(v & u64(0xFFFFFFFF)))
+    } else if tag == js_val.TAG16_DOM_NODE {
+        markDomBitTrace(liveDomBits, maxNodeId, u32(v & u64(0xFFFFFFFF)), newlyLiveDoms)
+    } else if tag == u64(js_val.TAG16_ACCESSOR) {
+        let g = vm.h.accGetterOff(v)
+        let s = vm.h.accSetterOff(v)
+        if g != u32(0) { ctx.markObj(vm, g) }
+        if s != u32(0) { ctx.markObj(vm, s) }
+    }
+}
+
+pub fn (ctx: mut &DomTraceCtx) seedVmRoots(vm: &Vm, liveDomBits: mut &[]byte, maxNodeId: u32, newlyLiveDoms: mut &[]u32) {
+    let h = &vm.h
+    let builtIns: []u32 = [
+        h.globalOff, h.objectProtoOff, h.arrayProtoOff, h.funcProtoOff, h.promiseProtoOff,
+        h.numberProtoOff, h.stringProtoOff, h.booleanProtoOff, h.dateProtoOff, h.regexpProtoOff,
+        h.typedArrayProtoOff, h.iterProtoOff, h.symbolProtoOff, h.mapProtoOff, h.setProtoOff,
+        h.weakMapProtoOff, h.weakSetProtoOff, h.weakRefProtoOff, h.finRegProtoOff, h.arrayBufProtoOff,
+        h.genProtoOff, h.asyncGenProtoOff, h.dataViewProtoOff, h.bigIntProtoOff, h.mathOff,
+        vm.errorProtoOff
+    ]
+    for bi in 0..len(builtIns) {
+        if builtIns[bi] != u32(0) { ctx.markObj(vm, builtIns[bi]) }
+    }
+    for si in 0..len(h.schemas) {
+        let po = h.schemas[si].protoOff
+        if po != u32(0) { ctx.markObj(vm, po) }
+    }
+    for fi in 0..len(h.fwdSchemaIds) {
+        let clo = h.getSchemaInitClosure(h.fwdSchemaIds[fi])
+        if clo != u32(0) { ctx.markObj(vm, clo) }
+    }
+    for ei in 0..len(h.enumCachedSids) {
+        let ev = h.getSchemaEnumCache(h.enumCachedSids[ei])
+        if ev != u64(0) { ctx.markVal(vm, ev, liveDomBits, maxNodeId, newlyLiveDoms) }
+    }
+    ctx.markVal(vm, h.forInCacheArrVal, liveDomBits, maxNodeId, newlyLiveDoms)
+    for i in 0..len(h.tempPins) { ctx.markVal(vm, h.tempPins[i], liveDomBits, maxNodeId, newlyLiveDoms) }
+    for i in 0..len(h.extraRoots) { ctx.markVal(vm, h.extraRoots[i], liveDomBits, maxNodeId, newlyLiveDoms) }
+    for i in 0..len(h.tempRoots) { ctx.markVal(vm, h.tempRoots[i], liveDomBits, maxNodeId, newlyLiveDoms) }
+    var mt = h.microtaskHead
+    var mtGuard = 0
+    while mt != h.microtaskTail && mtGuard < 4096 {
+        ctx.markVal(vm, h.microtaskQueue[mt], liveDomBits, maxNodeId, newlyLiveDoms)
+        mt = (mt + 1) & 4095
+        mtGuard += 1
+    }
+    for i in 0..len(h.keepDuringJob) { ctx.markVal(vm, h.keepDuringJob[i], liveDomBits, maxNodeId, newlyLiveDoms) }
+    for i in 0..len(h.pendingFinJobs) {
+        ctx.markVal(vm, h.pendingFinJobs[i].callback, liveDomBits, maxNodeId, newlyLiveDoms)
+        ctx.markVal(vm, h.pendingFinJobs[i].heldValue, liveDomBits, maxNodeId, newlyLiveDoms)
+    }
+    for i in 0..len(h.finalizers) {
+        if !h.finalizers[i].alive { continue }
+        for ei in 0..len(h.finalizers[i].entries) {
+            if !h.finalizers[i].entries[ei].alive { continue }
+            ctx.markVal(vm, h.finalizers[i].entries[ei].target, liveDomBits, maxNodeId, newlyLiveDoms)
+            ctx.markVal(vm, h.finalizers[i].entries[ei].heldValue, liveDomBits, maxNodeId, newlyLiveDoms)
+            ctx.markVal(vm, h.finalizers[i].entries[ei].unregToken, liveDomBits, maxNodeId, newlyLiveDoms)
+        }
+    }
+    for i in 0..len(h.weakRefs) {
+        if h.weakRefs[i].alive { ctx.markVal(vm, h.weakRefs[i].target, liveDomBits, maxNodeId, newlyLiveDoms) }
+    }
+    ctx.markVal(vm, vm.excVal, liveDomBits, maxNodeId, newlyLiveDoms)
+    ctx.markVal(vm, vm.curNewTarget, liveDomBits, maxNodeId, newlyLiveDoms)
+    ctx.markVal(vm, vm.pendingNewTarget, liveDomBits, maxNodeId, newlyLiveDoms)
+    ctx.markVal(vm, vm.genEntryAcc, liveDomBits, maxNodeId, newlyLiveDoms)
+    for i in 0..vm.moduleCache.size() { ctx.markObj(vm, vm.moduleCache.valAt(i)) }
+    for i in 0..len(vm.moduleExportsStack) { ctx.markObj(vm, vm.moduleExportsStack[i]) }
+    for i in 0..vm.domMethodCache.size() { ctx.markVal(vm, vm.domMethodCache.valAt(i), liveDomBits, maxNodeId, newlyLiveDoms) }
+    for i in 0..len(vm.oldAccStubOffs) { ctx.markObj(vm, vm.oldAccStubOffs[i]) }
+    var stkLim = if h.stackLiveSlots > 0 { h.stackLiveSlots + 64 } else { 0 }
+    if stkLim > 65536 { stkLim = 65536 }
+    if !isNull(vm.vmStack) {
+        for i in 0..stkLim {
+            ctx.markVal(vm, js_cage.peekU64(vm.vmStack, i), liveDomBits, maxNodeId, newlyLiveDoms)
+        }
+    }
+}
+
+pub fn (ctx: mut &DomTraceCtx) drainJs(
+    vm: &Vm,
+    liveDomBits: mut &[]byte,
+    maxNodeId: u32,
+    newlyLiveDoms: mut &[]u32,
+    evBits: mut &[]byte,
+    maxEvId: u32,
+    newlyLiveEvs: mut &[]u32
+) {
+    let h = &vm.h
+    let cage = h.cage
+    let nSchemas = len(h.schemas)
+    var outerLoop = true
+    while outerLoop {
+        outerLoop = false
+        while len(ctx.work) > 0 {
+            let cellOff = pop(mut &ctx.work)
+            let hdr = js_cage.peekU64(cage, int(cellOff >> 3))
+            let sid = u32(hdr & u64(0xFFFFFFFF))
+            let rawAux = u32(hdr >> 32)
+            if sid == js_cage.SHAPE_FORWARDED { continue }
+            if sid >= js_cage.FIRST_USER_SCHEMA {
+                if int(sid) >= nSchemas { continue }
+                let cap7 = (rawAux & js_cage.AUX_FLAG_CAP7) != u32(0)
+                let cap = if cap7 { 7 } else { 3 }
+                let pc = int(h.schemas[int(sid)].propCount)
+                let nInline = if pc < cap { pc } else { cap }
+                let cellQ = int(cellOff >> 3) + 1
+                for s in 0..nInline {
+                    ctx.markVal(vm, js_cage.peekU64(cage, cellQ + s), liveDomBits, maxNodeId, newlyLiveDoms)
+                }
+                if pc > cap {
+                    let auxOff = rawAux & js_cage.AUX_OFF_MASK
+                    if auxOff != u32(0) {
+                        let nOv = pc - cap
+                        let auxQ = int(auxOff >> 3) + 1
+                        for k in 0..nOv {
+                            ctx.markVal(vm, js_cage.peekU64(cage, auxQ + k), liveDomBits, maxNodeId, newlyLiveDoms)
+                        }
+                    }
+                }
+                continue
+            }
+            if sid == js_cage.SCHEMA_ARRAY {
+                let bv = js_cage.peekU64(cage, int(cellOff >> 3) + 3)
+                if (bv >> 48) == u64(js_val.TAG16_OBJ) { ctx.markObj(vm, u32(bv & u64(0xFFFFFFFF))) }
+                let auxOff = rawAux & js_cage.AUX_OFF_MASK
+                if auxOff != u32(0) {
+                    if (js_val.asInt(js_cage.peekU64(cage, int(cellOff >> 3) + 2)) & i32(1)) != i32(0) {
+                        let arrLen = int(h.readU32(cellOff + u32(8)))
+                        let capWords = int(h.readU32(auxOff + u32(4)))
+                        let lim = if arrLen < capWords { arrLen } else { capWords }
+                        let auxQ = int(auxOff >> 3) + 1
+                        for k in 0..lim {
+                            ctx.markVal(vm, js_cage.peekU64(cage, auxQ + k), liveDomBits, maxNodeId, newlyLiveDoms)
+                        }
+                    }
+                }
+                continue
+            }
+            if sid == js_cage.SCHEMA_ARRAY_BUFFER { continue }
+            if sid == js_cage.SCHEMA_DOM_ELEMENT {
+                let htag = rawAux & u32(0xFC000000)
+                let hid = rawAux & u32(0x03FFFFFF)
+                // Host wrappers carrying a direct DOM nodeId in aux: DOM_NODE(0x00), STYLE(0x04), DATASET(0x08), CLASSLIST(0x0C), CANVAS2D(0x10), COMP_STYLE(0xC0)
+                if htag == u32(0x00000000) || htag == u32(0x04000000) || htag == u32(0x08000000) ||
+                   htag == u32(0x0C000000) || htag == u32(0x10000000) || htag == u32(0xC0000000) {
+                    markDomBitTrace(liveDomBits, maxNodeId, hid, newlyLiveDoms)
+                } else if htag == u32(0x60000000) && hid < maxEvId {
+                    let ebi = int(hid) >> 3
+                    let emask = byte(1 << int(hid & u32(7)))
+                    if (evBits[ebi] & emask) == byte(0) {
+                        evBits[ebi] |= emask
+                        append(newlyLiveEvs, hid)
+                    }
+                }
+            }
+            let cap7 = (rawAux & js_cage.AUX_FLAG_CAP7) != u32(0) && ((TRACE_CAP7_MASK >> int(sid)) & u32(1)) != u32(0)
+            let nInline = if cap7 { 7 } else { 3 }
+            let cellQ = int(cellOff >> 3) + 1
+            for s in 0..nInline {
+                if (sid == js_cage.SCHEMA_CLOSURE && s == 1) || (sid == js_cage.SCHEMA_TYPED_ARRAY && s == 3) { continue }
+                ctx.markVal(vm, js_cage.peekU64(cage, cellQ + s), liveDomBits, maxNodeId, newlyLiveDoms)
+            }
+            if ((TRACE_VAR_AUX_MASK >> int(sid)) & u32(1)) != u32(0) {
+                let auxOff = rawAux & js_cage.AUX_OFF_MASK
+                if auxOff != u32(0) {
+                    let capWords = int(h.readU32(auxOff + u32(4)))
+                    let auxQ = int(auxOff >> 3) + 1
+                    for k in 0..capWords {
+                        ctx.markVal(vm, js_cage.peekU64(cage, auxQ + k), liveDomBits, maxNodeId, newlyLiveDoms)
+                    }
+                }
+            }
+        }
+        // WeakMap ephemeron pass: if WeakMap cell AND key are live, mark value!
+        if len(h.weakMaps) > 0 {
+            let prevWork = len(ctx.work)
+            let prevDoms = len(newlyLiveDoms)
+            for wi in 0..len(h.weakMaps) {
+                if !h.weakMaps[wi].alive { continue }
+                if !ctx.isObjMarked(vm, h.weakMaps[wi].cellOff) { continue }
+                let ks = &h.weakMaps[wi].keys
+                let vs = &h.weakMaps[wi].vals
+                for ei in 0..len(ks) {
+                    let k = ks[ei]
+                    if k == JS_TOMBSTONE { continue }
+                    let kt = k >> 48
+                    var kLive = false
+                    if kt == u64(js_val.TAG16_OBJ) {
+                        kLive = ctx.isObjMarked(vm, u32(k & u64(0xFFFFFFFF)))
+                    } else if kt == js_val.TAG16_DOM_NODE {
+                        let knid = u32(k & u64(0xFFFFFFFF))
+                        if knid < maxNodeId {
+                            kLive = (liveDomBits[int(knid) >> 3] & byte(1 << int(knid & u32(7)))) != byte(0)
+                        }
+                    } else if kt == js_val.TAG16_SYMBOL {
+                        kLive = true
+                    }
+                    if kLive {
+                        ctx.markVal(vm, vs[ei], liveDomBits, maxNodeId, newlyLiveDoms)
+                    }
+                }
+            }
+            if len(ctx.work) > prevWork || len(newlyLiveDoms) > prevDoms { outerLoop = true }
+        }
+    }
+}

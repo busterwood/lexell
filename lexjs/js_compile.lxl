@@ -209,6 +209,7 @@ type FnBuild = record {
     lastJmpTarget: int
     lastCmpPc: int
     jmpTgts: FastMap[int, int]
+    nextTmplSiteId: int
 }
 
 type Compiler = record {
@@ -1467,7 +1468,7 @@ fn (c: mut &Compiler) pushFn(name: &str, nameSym: u32, arity: int, isScript: boo
         constMap: newFastMap(), ics: [], stGlobalSyms: [], excTable: [], switchTables: [], locals: [], localHead: [], localPrev: [],
         scopeDepth: 0, nextReg: firstLocalReg, localFloor: firstLocalReg, maxReg: firstLocalReg, maxCallWindow: firstLocalReg,
         envReg: -1, reservedEnvReg: resEnv, envSlots: 0, argsReg: -1, restReg: -1, restStart: 0, usesUpvals: false, needsOwnEnv: false, hasDirectEval: false, hasMetaOp: false, hasCalls: false, hasLoops: false, hasThrows: false,
-        hasWide: false, hasInnerFn: true, hasNestedBlockFn: true, hasBlockLex: true, thisPropCount: 0, loops: [], loopEnvs: [], finFrames: [], withRegs: [], withConstMap: newFastMap(), hoistedLocals: [], hoistedUndefRegs: [], srcLine: 0, srcCol: 0, lastJmpTarget: -1, lastCmpPc: -1, jmpTgts: newFastMap()
+        hasWide: false, hasInnerFn: true, hasNestedBlockFn: true, hasBlockLex: true, thisPropCount: 0, loops: [], loopEnvs: [], finFrames: [], withRegs: [], withConstMap: newFastMap(), hoistedLocals: [], hoistedUndefRegs: [], srcLine: 0, srcCol: 0, lastJmpTarget: -1, lastCmpPc: -1, jmpTgts: newFastMap(), nextTmplSiteId: 0
     })
     c.curFn = len(c.fns) - 1
     return id
@@ -5305,21 +5306,29 @@ fn (c: mut &Compiler) parseTaggedTmplStep(h: mut &js_cage.Heap, icArena: mut &js
     let calR = c.allocReg()
     let _sc = c.emitABC(js_bc.OP_STAR, calR, 0, 0)
     let recvR = if lv.kind == LV_ELEM || lv.kind == LV_PROP { lv.reg } else if lv.kind == LV_THIS_PROP { 0 } else { -1 }
-    let cookedR = c.allocReg()
-    let rawR = c.allocReg()
     let argArrR = c.allocReg()
     let tmpR = c.allocReg()
-    let _n1 = c.emitABC(js_bc.OP_NEW_ARR, 0, 0, 4); let _s1 = c.emitABC(js_bc.OP_STAR, cookedR, 0, 0)
-    let _n2 = c.emitABC(js_bc.OP_NEW_ARR, 0, 0, 4); let _s2 = c.emitABC(js_bc.OP_STAR, rawR, 0, 0)
-    let _n3 = c.emitABC(js_bc.OP_NEW_ARR, 0, 0, 4); let _s3 = c.emitABC(js_bc.OP_STAR, argArrR, 0, 0)
+    // Consecutive registers [tmplCookedR, tmplRawR, tmplSiteR] for INTR_TAG_TMPL
+    let tmplCookedR = c.allocReg()
+    let tmplRawR = c.allocReg()
+    let tmplSiteR = c.allocReg()
     let pushA0 = c.allocReg(); let pushA1 = c.allocReg()
-    let isHead = c.tok.kind == TK_TMPL_HEAD
-    c.emitTaggedTmplPart(h, pushA0, pushA1, cookedR, rawR)
-    c.nextTok()
-    let _tt = c.emitIntrinsic(js_bc.INTR_TAG_TMPL, cookedR, 2)
+    let siteId = c.fns[c.curFn].nextTmplSiteId
+    c.fns[c.curFn].nextTmplSiteId = siteId + 1
+
+    let _n3 = c.emitABC(js_bc.OP_NEW_ARR, 0, 0, 4); let _s3 = c.emitABC(js_bc.OP_STAR, argArrR, 0, 0)
+    // Reserve argArrR[0] for the cached frozen template strings object
     let _ma = c.emitABC(js_bc.OP_MOV, pushA0, argArrR, 0)
-    let _mb = c.emitABC(js_bc.OP_MOV, pushA1, cookedR, 0)
+    let _lu = c.emitABx(js_bc.OP_LDA_CONST, 0, c.addConst(js_val.JS_UNDEF))
+    let _su = c.emitABC(js_bc.OP_STAR, pushA1, 0, 0)
     let _pa = c.emitIntrinsic(js_bc.INTR_ARR_PUSH_ONE, pushA0, 2)
+
+    var cookedStrs: []str = []
+    var rawStrs: []str = []
+    let isHead = c.tok.kind == TK_TMPL_HEAD
+    append(mut &cookedStrs, unescapeJsRange(&c.src, c.tok.start, c.tok.start + c.tok.length, true))
+    append(mut &rawStrs, rawTemplateRange(&c.src, c.tok.start, c.tok.start + c.tok.length))
+    c.nextTok()
     if isHead {
         while !c.hasErr {
             let _ex = c.parseExpr(h, icArena)
@@ -5330,11 +5339,43 @@ fn (c: mut &Compiler) parseTaggedTmplStep(h: mut &js_cage.Heap, icArena: mut &js
             if c.tok.kind != TK_RBRACE { c.fail("expected '}' in tagged template"); break }
             c.nextTemplatePart()
             let isTail = c.tok.kind == TK_TMPL_TAIL
-            c.emitTaggedTmplPart(h, pushA0, pushA1, cookedR, rawR)
+            append(mut &cookedStrs, unescapeJsRange(&c.src, c.tok.start, c.tok.start + c.tok.length, true))
+            append(mut &rawStrs, rawTemplateRange(&c.src, c.tok.start, c.tok.start + c.tok.length))
             c.nextTok()
             if isTail { break }
         }
     }
+
+    // ES6 §12.2.9.3 GetTemplateObject: fast O(1) cache lookup per (realm, fnId, siteId); build & freeze once on miss!
+    let _lsi = c.emitABx(js_bc.OP_LDA_CONST, 0, c.addConst(js_val.valInt(i32(siteId))))
+    let _ssi = c.emitABC(js_bc.OP_STAR, tmplSiteR, 0, 0)
+    let _tg = c.emitIntrinsic(js_bc.INTR_TAG_TMPL, tmplSiteR, 1)
+    let _stc = c.emitABC(js_bc.OP_STAR, tmplCookedR, 0, 0)
+    let hitJmp = c.emitAsBx(js_bc.OP_JMP_TRUE, 0, 0)
+
+    let nParts = len(cookedStrs)
+    let capHint = if nParts < 4 { 4 } else if nParts > 255 { 255 } else { nParts }
+    let _n1 = c.emitABC(js_bc.OP_NEW_ARR, 0, 0, capHint); let _s1 = c.emitABC(js_bc.OP_STAR, tmplCookedR, 0, 0)
+    let _n2 = c.emitABC(js_bc.OP_NEW_ARR, 0, 0, capHint); let _s2 = c.emitABC(js_bc.OP_STAR, tmplRawR, 0, 0)
+    for pi in 0..nParts {
+        let _mc = c.emitABC(js_bc.OP_MOV, pushA0, tmplCookedR, 0)
+        let _lc = c.emitABx(js_bc.OP_LDA_CONST, 0, c.addConst(h.newStrInterned(&cookedStrs[pi])))
+        let _sc2 = c.emitABC(js_bc.OP_STAR, pushA1, 0, 0)
+        let _p1 = c.emitIntrinsic(js_bc.INTR_ARR_PUSH_ONE, pushA0, 2)
+        let _mr = c.emitABC(js_bc.OP_MOV, pushA0, tmplRawR, 0)
+        let _lr = c.emitABx(js_bc.OP_LDA_CONST, 0, c.addConst(h.newStrInterned(&rawStrs[pi])))
+        let _sr = c.emitABC(js_bc.OP_STAR, pushA1, 0, 0)
+        let _p2 = c.emitIntrinsic(js_bc.INTR_ARR_PUSH_ONE, pushA0, 2)
+    }
+    let _tt = c.emitIntrinsic(js_bc.INTR_TAG_TMPL, tmplCookedR, 3)
+    let _stf = c.emitABC(js_bc.OP_STAR, tmplCookedR, 0, 0)
+    c.patchJmp(hitJmp, c.curPc())
+
+    let _lz = c.emitABx(js_bc.OP_LDA_CONST, 0, c.addConst(js_val.valInt(i32(0))))
+    let _sz = c.emitABC(js_bc.OP_STAR, pushA1, 0, 0)
+    let _ldc = c.emitABC(js_bc.OP_LDAR, tmplCookedR, 0, 0)
+    let _sa0 = c.emitABC(js_bc.OP_ST_ELEM, argArrR, pushA1, 0)
+
     let callA0 = c.allocReg(); let callA1 = c.allocReg(); let callA2 = c.allocReg()
     let _c0 = c.emitABC(js_bc.OP_MOV, callA0, calR, 0)
     if recvR >= 0 { let _c1 = c.emitABC(js_bc.OP_MOV, callA1, recvR, 0) }
@@ -5344,7 +5385,7 @@ fn (c: mut &Compiler) parseTaggedTmplStep(h: mut &js_cage.Heap, icArena: mut &js
         let _c1 = c.emitABC(js_bc.OP_STAR, callA1, 0, 0)
     }
     let _c2 = c.emitABC(js_bc.OP_MOV, callA2, argArrR, 0)
-    let _sc2 = c.emitIntrinsic(js_bc.INTR_SPREAD_CALL, callA0, 3)
+    let _sc3 = c.emitIntrinsic(js_bc.INTR_SPREAD_CALL, callA0, 3)
     c.freeRegs(rm)
 }
 
@@ -7292,7 +7333,7 @@ fn compileEvalLazyRaw(src: &str, lazySrcIdx: int, callerEnvNames: &[]str, h: mut
             scopeDepth: 0, nextReg: 1, localFloor: 1, maxReg: 1, maxCallWindow: 1,
             envReg: 0, reservedEnvReg: 0, envSlots: len(callerEnvNames), argsReg: -1, restReg: -1, restStart: 0, usesUpvals: false, needsOwnEnv: false, hasDirectEval: false, hasMetaOp: false,
             hasCalls: false, hasLoops: false, hasThrows: false, hasWide: false, hasInnerFn: true, hasNestedBlockFn: true, hasBlockLex: true,
-            thisPropCount: 0, loops: [], loopEnvs: [], finFrames: [], withRegs: [], withConstMap: newFastMap(), hoistedLocals: [], hoistedUndefRegs: [], srcLine: 0, srcCol: 0, lastJmpTarget: -1, lastCmpPc: -1, jmpTgts: newFastMap()
+            thisPropCount: 0, loops: [], loopEnvs: [], finFrames: [], withRegs: [], withConstMap: newFastMap(), hoistedLocals: [], hoistedUndefRegs: [], srcLine: 0, srcCol: 0, lastJmpTarget: -1, lastCmpPc: -1, jmpTgts: newFastMap(), nextTmplSiteId: 0
         })
         c.curFn = 0
     }

@@ -1529,7 +1529,7 @@ pub fn readFromFd(
                 let _ = startNvmeProxyOrDirect(core, txPeer, rxPeer, pm, idx, cr3, ctrlIdx, nsIdx, false, curOff, userVa, count, int(fd))
             }
         }
-        let got = fdops.nvmeRwFromUser(core, pm, cr3, ctrlIdx, nsIdx, false, curOff, userVa, count)
+        let got = proc.nvmeRwFromUserSafe(core, txPeer, pm, cr3, ctrlIdx, nsIdx, false, curOff, userVa, count)
         if got < 0xffff_ffff_ffff_f000 { fdops.setFdOffset64(core, pm, idx, int(fd), curOff + got) }
         return got
     }
@@ -1783,7 +1783,7 @@ pub fn writeToFd(
                 let _ = startNvmeProxyOrDirect(core, txPeer, rxPeer, pm, idx, cr3, ctrlIdx, nsIdx, true, curOff, userVa, count, int(fd))
             }
         }
-        let wrote = fdops.nvmeRwFromUser(core, pm, cr3, ctrlIdx, nsIdx, true, curOff, userVa, count)
+        let wrote = proc.nvmeRwFromUserSafe(core, txPeer, pm, cr3, ctrlIdx, nsIdx, true, curOff, userVa, count)
         if wrote < 0xffff_ffff_ffff_f000 { fdops.setFdOffset64(core, pm, idx, int(fd), curOff + wrote) }
         return wrote
     }
@@ -2760,6 +2760,9 @@ fn dispatchBlkIoWaiter(
                 core.enqueueReadySlot(tcbIdx)
             }
         }
+        virtio_blk.IoWaiter.NvmeDsmTcb(_, _) {}
+        virtio_blk.IoWaiter.NvmeDsmProxy(_, _, _, _) {}
+        virtio_blk.IoWaiter.NvmeDsmSync(_) {}
     }
 }
 
@@ -2768,50 +2771,7 @@ pub fn completeNvmeCqs(
     txPeer: mut &ring.SpscRing,
     pm: arch.PhysMapper
 ) {
-    let cnt = cold.nvmeCtrlCount(core, pm)
-    var anyProcessed = false
-    for ci in 0..cnt {
-        let nv = arch.virtSliceMut[nvme.CoreNvme](cold.nvmeCtrlVa(core, pm, ci), 1)
-        if !nv[0].ready || nv[0].localQid == 0 || nv[0].cqPhys == 0 { continue }
-        let cqBase = pm.hhdmBase + nv[0].cqPhys
-        var processed = false
-        while true {
-            let cqEntryVa = cqBase + u64(nv[0].cqHead) * 16 + 12
-            let dw3 = arch.mmioRead32(cqEntryVa)
-            if ((dw3 >> 16) & 1) != u32(nv[0].phase) {
-                break
-            }
-            processed = true
-            let slot     = int(dw3 & 0x1f)
-            let okStatus = (dw3 >> 17) == 0
-
-            nv[0].cqHead = (nv[0].cqHead + 1) & 63
-            if nv[0].cqHead == 0 {
-                nv[0].phase = nv[0].phase ^ 1
-            }
-            nv[0].ioOps += 1
-            if (nv[0].flushSlotMask & (u32(1) << slot)) != 0 {
-                nv[0].flushSlotMask &= ~(u32(1) << slot)
-                if okStatus { arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvmeFlushes += 1 }
-            }
-
-            let waiter = nv[0].waiters[slot]
-            nv[0].waiters[slot] = virtio_blk.IoWaiter.Empty
-            nv[0].freeSlotMask |= (u32(1) << slot)
-            dispatchBlkIoWaiter(core, txPeer, pm, waiter, okStatus, slot, true, ci)
-        }
-        if processed {
-            anyProcessed = true
-            let cqDbMult = u64(2 * nv[0].localQid + 1)
-            arch.mmioWrite32(nv[0].mmioBase + 0x1000 + cqDbMult * u64(nv[0].doorbellStride), u32(nv[0].cqHead))
-        }
-    }
-    if anyProcessed && core.nativeRing.active {
-        let nrOwnerEnc = core.tcbPtr(int(core.nativeRing.ownerTcbIdx))[0].enclave
-        if drainNativeSqForCore(core, txPeer, pm, nrOwnerEnc) {
-            proc.wakeNativeRingOwnerIfParked(core)
-        }
-    }
+    proc.completeNvmeCqs(core, txPeer, pm)
 }
 
 fn startNvmeProxyOrDirect(
@@ -2837,7 +2797,7 @@ fn startNvmeProxyOrDirect(
         (ctrlIdx == 0 && nvRo[0].ready && core.coreId == 0 && nvRo[0].hwQueues >= 2 && nvRo[0].msixEnabled &&
          (startOff & 0xfff) == 0 && count == 4096 && ((startOff >> 12) & 1) == 1)
     if !routeToPeer {
-        return fdops.nvmeRwFromUser(core, pm, cr3, ctrlIdx, nsIdx, isWrite, startOff, userVa, count)
+        return proc.nvmeRwFromUserSafe(core, txPeer, pm, cr3, ctrlIdx, nsIdx, isWrite, startOff, userVa, count)
     }
     let nsInfo = cold.nvmeNsInfo(core, pm, ctrlIdx, nsIdx)
     let devBytes = nsInfo.numBlocks4k * 4096
@@ -2954,11 +2914,12 @@ fn waitBlkSyncMask(
         nv[0].syncErrMask &= ~mask
         nv[0].flushDoorbellIfNeeded()
         while (nv[0].freeSlotMask & mask) != mask {
-            completeNvmeCqs(core, txPeer, pm)
+            let _ = proc.completeNvmeCqsNoRedrain(core, txPeer, pm)
             arch.spinHint()
         }
         let err = (nv[0].syncErrMask & mask) != 0
         nv[0].syncErrMask &= ~mask
+        proc.redrainNativeRingIfActive(core, txPeer, pm)
         return err
     }
     arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.syncErrMask &= ~mask
@@ -3258,6 +3219,7 @@ pub fn sysBlkFlush(
             proc.resumeActiveSlot(core, idx)
         }
         while arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.freeSlotMask == 0 {
+            arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.flushDoorbellIfNeeded()
             completeVirtioUsedRing(core, txPeer, pm)
             arch.spinHint()
         }
@@ -3274,20 +3236,13 @@ pub fn sysBlkFlush(
     }
     if fe.kind == tcb.FD_BLKDEV_B {
         let cdB = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)
-        if !cdB[0].blkQueueB.ready {
-            core.tcbPtr(idx)[0].regs.rax = ~u64(4) // -EIO
-            proc.resumeActiveSlot(core, idx)
+        if !cdB[0].blkQueueB.ready && core.coreId != 0 {
+            core.tcbPtr(idx)[0].proxyBouncePhys = u64(0)
+            core.parkRpcWithSeq(idx, byte(0), u32(0), ring.RPC_NVME_PROXY, byte(0x10), u64(0), u64(0))
+            proc.sendBlkBProxyFlushReq(core, txPeer, idx)
+            arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
         }
-        if !cdB[0].blkQueueB.hasFlush {
-            core.tcbPtr(idx)[0].regs.rax = u64(0)
-            proc.resumeActiveSlot(core, idx)
-        }
-        if cdB[0].blkQueueB.trySubmitFlush(pm, virtio_blk.IoWaiter.SyncKernel) >= 0 {
-            let ok = cdB[0].blkQueueB.awaitUsedBatch(pm, 1)
-            core.tcbPtr(idx)[0].regs.rax = if ok { u64(0) } else { ~u64(4) }
-            proc.resumeActiveSlot(core, idx)
-        }
-        core.tcbPtr(idx)[0].regs.rax = ~u64(4) // -EIO
+        core.tcbPtr(idx)[0].regs.rax = fdops.flushBlkB(core, pm)
         proc.resumeActiveSlot(core, idx)
     }
     if fe.kind == tcb.FD_NVME_DEV {
@@ -3309,18 +3264,23 @@ pub fn sysBlkFlush(
         }
         let nsid = if nsInfo.nsid != 0 { nsInfo.nsid } else { u32(1) }
         if nv[0].localQid != 0 {
+            var drained = false
             while nv[0].freeSlotMask == 0 {
-                completeNvmeCqs(core, txPeer, pm)
+                drained = true
+                nv[0].flushDoorbellIfNeeded()
+                let _ = proc.completeNvmeCqsNoRedrain(core, txPeer, pm)
                 arch.spinHint()
             }
             let enc = core.tcbPtr(idx)[0].enclave
             let waiter = virtio_blk.IoWaiter.PosixTcb{tcbIdx: u16(idx), byteLen: 0, enclave: enc}
             if nv[0].trySubmitFlushNs(pm, nsid, waiter) >= 0 {
                 nv[0].flushDoorbellIfNeeded()
+                if drained { proc.redrainNativeRingIfActive(core, txPeer, pm) }
                 core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
                 core.setCont(idx, tcb.SyscallCont.WaitVirtioBlk{physDst: 0, len: 0})
                 arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
             }
+            if drained { proc.redrainNativeRingIfActive(core, txPeer, pm) }
             core.tcbPtr(idx)[0].regs.rax = ~u64(4) // -EIO
             proc.resumeActiveSlot(core, idx)
         }
@@ -3338,7 +3298,7 @@ pub fn sysBlkFlush(
     proc.resumeActiveSlot(core, idx)
 }
 
-pub fn tryProxyNvmeDiscard(
+pub fn sysBlkDiscard(
     core: mut &tcb.CoreLocal,
     txPeer: mut &ring.SpscRing,
     pm: arch.PhysMapper,
@@ -3346,36 +3306,111 @@ pub fn tryProxyNvmeDiscard(
     fd: u64,
     arg: u64
 ) {
-    if fd >= u64(tcb.MAX_FDS) || arg == 0 { return }
+    if fd >= u64(tcb.MAX_FDS) { return }
     let fe = core.getFd(pm, idx, int(fd))
     if fe.kind != tcb.FD_NVME_DEV { return }
-    if (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 0 { return }
+    if (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 0 {
+        core.tcbPtr(idx)[0].regs.rax = ~u64(8) // -EBADF
+        proc.resumeActiveSlot(core, idx)
+    }
     let ctrlIdx = int(fe.targetIdx >> 8)
     let nsIdx   = int(fe.targetIdx & 0xff)
-    if ctrlIdx >= cold.nvmeCtrlCount(core, pm) { return }
-    let nvRo   = arch.virtSlice[nvme.CoreNvme](cold.nvmeCtrlVa(core, pm, ctrlIdx), 1)
-    let nsInfo = cold.nvmeNsInfo(core, pm, ctrlIdx, nsIdx)
-    if !nvRo[0].ready || !nvRo[0].hasDsm || nvRo[0].localQid != 0 || nsInfo.numBlocks4k == 0 { return }
-    let dstCore = nvRo[0].proxyOwnerCore
-    if dstCore == core.coreId { return }
+    let nsInfo  = cold.nvmeNsInfo(core, pm, ctrlIdx, nsIdx)
+    if ctrlIdx >= cold.nvmeCtrlCount(core, pm) || nsInfo.numBlocks4k == 0 {
+        core.tcbPtr(idx)[0].regs.rax = ~u64(4) // -EIO
+        proc.resumeActiveSlot(core, idx)
+    }
+    let nv = arch.virtSliceMut[nvme.CoreNvme](cold.nvmeCtrlVa(core, pm, ctrlIdx), 1)
+    if !nv[0].ready {
+        core.tcbPtr(idx)[0].regs.rax = ~u64(4) // -EIO
+        proc.resumeActiveSlot(core, idx)
+    }
+    if !nv[0].hasDsm {
+        core.tcbPtr(idx)[0].regs.rax = ~u64(94) // -EOPNOTSUPP
+        proc.resumeActiveSlot(core, idx)
+    }
+    if arg == 0 {
+        core.tcbPtr(idx)[0].regs.rax = ~u64(13) // -EFAULT
+        proc.resumeActiveSlot(core, idx)
+    }
     let cr3 = core.tcbPtr(idx)[0].regs.cr3
     var rangeBuf: [16]byte = [0; 16]
-    if !uaccess.copyFromUser(pm, cr3, arg, mut &rangeBuf) { return }
+    if !uaccess.copyFromUser(pm, cr3, arg, mut &rangeBuf) {
+        core.tcbPtr(idx)[0].regs.rax = ~u64(13) // -EFAULT
+        proc.resumeActiveSlot(core, idx)
+    }
     let start  = ring.getU64LE(&rangeBuf, 0)
     let length = ring.getU64LE(&rangeBuf, 8)
     let secSz: u64 = if nsInfo.sectorSize != 0 { u64(nsInfo.sectorSize) } else { u64(512) }
     let devBytes = nsInfo.numBlocks4k * 4096
     if length == 0 || (start & (secSz - 1)) != 0 || (length & (secSz - 1)) != 0 ||
        start > devBytes || length > (devBytes - start) {
-        return
+        core.tcbPtr(idx)[0].regs.rax = ~u64(21) // -EINVAL
+        proc.resumeActiveSlot(core, idx)
     }
     let slba = start / secSz
-    let nlb64 = length / secSz
-    if nlb64 == 0 || nlb64 > u64(0xffff_ffff) { return }
+    let remBlocks = length / secSz
     let nsid = if nsInfo.nsid != 0 { nsInfo.nsid } else { u32(1) }
+
+    if nv[0].localQid != 0 {
+        let ext = cold.nvmeExtRo(core, pm, ctrlIdx)
+        var curLba = slba
+        var rem = remBlocks
+        while rem > u64(0xffff_ffff) {
+            while nv[0].freeSlotMask == 0 {
+                nv[0].flushDoorbellIfNeeded()
+                let _ = proc.completeNvmeCqsNoRedrain(core, txPeer, pm)
+                arch.spinHint()
+            }
+            let s = nv[0].trySubmitDsmNs(
+                mut &core.pool, pm, &ext, nsid, curLba, u32(0xffff_ffff),
+                virtio_blk.IoWaiter.NvmeDsmSync { freePhys: u64(0) }
+            )
+            if s < 0 {
+                core.tcbPtr(idx)[0].regs.rax = ~u64(4) // -EIO
+                proc.resumeActiveSlot(core, idx)
+            }
+            if waitBlkSyncMask(core, txPeer, pm, true, ctrlIdx, u32(1) << s) {
+                core.tcbPtr(idx)[0].regs.rax = ~u64(4) // -EIO
+                proc.resumeActiveSlot(core, idx)
+            }
+            curLba += u64(0xffff_ffff)
+            rem -= u64(0xffff_ffff)
+        }
+        var drained = false
+        while nv[0].freeSlotMask == 0 {
+            drained = true
+            nv[0].flushDoorbellIfNeeded()
+            let _ = proc.completeNvmeCqsNoRedrain(core, txPeer, pm)
+            arch.spinHint()
+        }
+        let waiter = virtio_blk.IoWaiter.NvmeDsmTcb { tcbIdx: u16(idx), freePhys: u64(0) }
+        if nv[0].trySubmitDsmNs(mut &core.pool, pm, &ext, nsid, curLba, u32(rem), waiter) >= 0 {
+            nv[0].flushDoorbellIfNeeded()
+            if drained { proc.redrainNativeRingIfActive(core, txPeer, pm) }
+            core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
+            core.setCont(idx, tcb.SyscallCont.WaitVirtioBlk { physDst: 0, len: 0 })
+            arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
+        }
+        if drained { proc.redrainNativeRingIfActive(core, txPeer, pm) }
+        core.tcbPtr(idx)[0].regs.rax = ~u64(4) // -EIO
+        proc.resumeActiveSlot(core, idx)
+    }
+
+    let dstCore = nv[0].proxyOwnerCore
+    if dstCore == core.coreId {
+        core.tcbPtr(idx)[0].regs.rax = ~u64(4) // -EIO
+        proc.resumeActiveSlot(core, idx)
+    }
+    let firstChunk: u32 = if remBlocks > u64(0xffff_ffff) { u32(0xffff_ffff) } else { u32(remBlocks) }
     core.tcbPtr(idx)[0].proxyBouncePhys = u64(0)
-    core.parkRpcWithSeq(idx, byte(0), u32(0), ring.RPC_NVME_PROXY, byte(0x10), u64(0), u64(0))
-    proc.sendNvmeProxyDsmReq(core, txPeer, pm, idx, byte(ctrlIdx), nsid, slba, u32(nlb64))
+    core.tcbPtr(idx)[0].proxyBufPages   = byte(ctrlIdx & 0x0f)
+    core.tcbPtr(idx)[0].proxyStatus     = int(nsid)
+    core.parkRpcWithSeq(
+        idx, byte(0), u32(0), ring.RPC_NVME_PROXY, byte(0x20),
+        slba + u64(firstChunk), remBlocks - u64(firstChunk)
+    )
+    proc.sendNvmeProxyDsmReq(core, txPeer, pm, idx, byte(ctrlIdx), nsid, slba, firstChunk)
     arch.recoverToSchedulerRaw(arch.addrOf[tcb.CoreLocal](core))
 }
 
@@ -3417,6 +3452,7 @@ pub fn sysBlkBatch(
             proc.resumeActiveSlot(core, idx)
         }
         while arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.freeSlotMask == 0 {
+            arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.flushDoorbellIfNeeded()
             completeVirtioUsedRing(core, txPeer, pm)
             arch.spinHint()
         }
@@ -3513,7 +3549,7 @@ pub fn sysBlkBatch(
                         if !stillBlocked { break }
                     }
                     nv[0].flushDoorbellIfNeeded()
-                    completeNvmeCqs(core, txPeer, pm)
+                    let _ = proc.completeNvmeCqsNoRedrain(core, txPeer, pm)
                     arch.spinHint()
                 }
                 if slot < 0 { break }

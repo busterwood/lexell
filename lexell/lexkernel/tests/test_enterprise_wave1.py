@@ -722,6 +722,7 @@ def test_gate61(tmpdir: Path, kbuild: Path) -> None:
         "/LexellKernel\n"
         "    protocol: limine\n"
         "    kernel_path: boot():/boot/kernel.elf\n"
+        "    cmdline: vfio_bdfs=00:06.0\n"
         "    module_path: boot():/boot/gate61_init.elf\n"
         "    module_cmdline: gate61_init\n"
         "    module_path: boot():/boot/initrd.tar\n"
@@ -756,7 +757,7 @@ def test_gate61(tmpdir: Path, kbuild: Path) -> None:
         "-drive", f"file={nvme0_img},if=none,id=nv0,format=raw",
         "-device", "nvme,drive=nv0,serial=RING0NVME",
         "-drive", f"file={nvme1_img},if=none,id=nv1,format=raw",
-        "-device", "nvme,drive=nv1,serial=VFIO0001",
+        "-device", "nvme,drive=nv1,serial=VFIO0001,addr=0x06",
         "-cdrom", str(iso_path),
     ]
 
