@@ -1256,10 +1256,11 @@ def make_lexell_xml_chart(theme_name: str) -> str:
 
 
 def make_lexjs_size_chart(theme_name: str) -> str:
+    import math
     t = THEMES[theme_name]
-    w, h = 840, 326
+    w, h = 840, 508
     parts = [
-        text_el(22, 30, "LexJS — Codebase & Binary Size", size=15.5, fill=t["title"], weight="700"),
+        text_el(22, 30, "LexJS — Codebase, Binary Size & Clean Build Time", size=15.5, fill=t["title"], weight="700"),
         text_el(22, 48, "Comparing LexJS against QuickJS, Mozilla SpiderMonkey 140, and Node.js / V8 (Linux x86-64)", size=11.5, fill=t["sub"]),
         draw_legend([
             ("LexJS", t["lex"]),
@@ -1286,7 +1287,7 @@ def make_lexjs_size_chart(theme_name: str) -> str:
         parts.append(text_el(tx, grid_bot + 14, label, size=9.5, fill=t["sub"], anchor="middle"))
 
     loc_rows = [
-        ("LexJS (15 files)", 99_431, 104_837, t["lex"], True, "99.4K / 105K*"),
+        ("LexJS (15 files)", 99_429, 104_835, t["lex"], True, "99.4K / 105K*"),
         ("QuickJS", 82_256, 133_771, t["peer2"], False, "82.3K / 134K*"),
         ("SpiderMonkey 140", 1_213_011, 1_340_877, t["peer4"], False, "1.21M / 1.34M†"),
         ("V8 (Node.js 26)", 1_334_748, 1_936_216, t["peer3"], False, "1.33M / 1.94M‡"),
@@ -1341,6 +1342,48 @@ def make_lexjs_size_chart(theme_name: str) -> str:
         ry += 27
     parts.append(text_el(bx + 14, by + bh_p - 26, "*SpiderMonkey 140: 35 MB js140 + 36 MB libmozjs-140.so.", size=9.4, fill=t["sub"]))
     parts.append(text_el(bx + 14, by + bh_p - 12, "LexJS ships as a single self-contained executable (4.4 MB stripped).", size=9.4, fill=t["sub"]))
+
+    # Bottom panel: Clean Release Build Time (log scale, seconds)
+    tx_p, ty_p, tw_p, th_p = 22, 322, 796, 170
+    parts.append(f'  <rect x="{tx_p}" y="{ty_p}" width="{tw_p}" height="{th_p}" rx="8" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
+    parts.append(text_el(tx_p + 14, ty_p + 22, "Clean Release Build Time (log scale, lower is faster)", size=12.0, fill=t["title"], weight="700"))
+
+    t_left = tx_p + 150
+    t_right = tx_p + tw_p - 208
+    t_span = t_right - t_left
+    lo_s, hi_s = 1.0, 1200.0
+    t_top = ty_p + 34
+    t_bot = ty_p + 114
+
+    def log_x(sec: float) -> float:
+        return t_left + ((math.log10(sec) - math.log10(lo_s)) / (math.log10(hi_s) - math.log10(lo_s))) * t_span
+
+    for sec, label in [(1, "1s"), (3, "3s"), (10, "10s"), (30, "30s"), (60, "1m"), (180, "3m"), (600, "10m")]:
+        lx = log_x(sec)
+        parts.append(f'  <line x1="{lx:.1f}" y1="{t_top}" x2="{lx:.1f}" y2="{t_bot}" stroke="{t["grid"]}" stroke-width="1"/>')
+        parts.append(text_el(lx, t_bot + 13, label, size=9.5, fill=t["sub"], anchor="middle"))
+
+    build_rows = [
+        ("LexJS (-O, 1 core)", 3.74, 0.0, t["lex"], True, "3.74 s  (2.23 s no -O · ~28K LOC/s)"),
+        ("SpiderMonkey 140*", 300.0, 600.0, t["peer4"], False, "~5–10+ min  (all cores, est.*)"),
+        ("V8 standalone d8*", 300.0, 900.0, t["peer3"], False, "~5–15+ min  (all cores, est.*)"),
+    ]
+    ry = t_top + 6
+    for rlabel, v_lo, v_hi, col, bold, vtxt in build_rows:
+        bh = 18.0
+        parts.append(text_el(t_left - 10, ry + 13, rlabel, size=10.5, fill=t["label"], weight="600" if bold else "400", anchor="end"))
+        if v_hi > v_lo:
+            ew = max(3.0, log_x(v_hi) - t_left)
+            parts.append(f'  <rect x="{t_left:.1f}" y="{ry:.1f}" width="{ew:.1f}" height="{bh:.1f}" rx="3" fill="{col}" fill-opacity="0.30"/>')
+            lx_end = t_left + ew
+        else:
+            lx_end = log_x(v_lo)
+        bw = max(3.0, log_x(v_lo) - t_left)
+        parts.append(f'  <rect x="{t_left:.1f}" y="{ry:.1f}" width="{bw:.1f}" height="{bh:.1f}" rx="3" fill="{col}"/>')
+        parts.append(text_el(lx_end + 8, ry + 13, vtxt, size=9.6, fill=t["val"] if bold else t["val_muted"], weight="700" if bold else "500"))
+        ry += 25
+    parts.append(text_el(tx_p + 14, ty_p + th_p - 24, "*LexJS timed locally (single-threaded lxlc, zero cache; full browser bench-speedometer3 -O: 6.47 s).", size=9.3, fill=t["sub"]))
+    parts.append(text_el(tx_p + 14, ty_p + th_p - 10, "SM/V8: typical clean release compile ranges on modern 8–16 core CPUs (excluding 10–15 GB fetch/sync).", size=9.3, fill=t["sub"]))
 
     return svg_wrap(w, h, "\n".join(parts), t)
 

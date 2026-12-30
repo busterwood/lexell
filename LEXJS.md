@@ -13,7 +13,7 @@ LexJS runs ES6–ES2025 JavaScript (including `BigInt`, ES2024 `RegExp`, `WeakRe
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexjs-size-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexjs-size-light.svg">
-  <img alt="LexJS source codebase size and CLI binary size compared to QuickJS, SpiderMonkey 140, and Node.js / V8" src="lexell/docs/charts/lexjs-size-light.svg">
+  <img alt="LexJS source codebase size, CLI binary size, and clean release build time compared to QuickJS, SpiderMonkey 140, and Node.js / V8" src="lexell/docs/charts/lexjs-size-light.svg">
 </picture>
 
 > [!NOTE]
@@ -25,7 +25,7 @@ LexJS runs ES6–ES2025 JavaScript (including `BigInt`, ES2024 `RegExp`, `WeakRe
   - **Octane 2.0 (17/17):** **65,046** geomean — **1.62× faster than SpiderMonkey 140** (`40,151`, **+24,895 pts**, winning **14/17** benchmarks including `DeltaBlue` **4.39×**, `RayTrace` **3.81×**, `MandreelLatency` **2.41×**, `Richards` **2.38×**, `SplayLatency` **2.20×**, `Mandreel` **1.98×**, `Box2D` **1.67×**, `Crypto` **1.60×**, `Splay` **1.53×**, `EarleyBoyer` **1.37×**, `NavierStokes` **1.36×**, `RegExp` **1.34×**, `Typescript` **1.05×**, and `Gameboy` **1.02×**), **17.9× faster than QuickJS** (`3,641`, **17/17** wins), and **85.9% of V8 JIT** (`75,725`, beating V8 JIT on **`MandreelLatency` (172%)**, **`RegExp` (119%)**, **`CodeLoad` (114%)**, and **`RayTrace` (104%)**, and reaching **98%** on `SplayLatency`, **86%** on `Splay`, **85%** on `Richards`, **82%** on `Crypto`, **80%** on `NavierStokes`, **76%** on `Mandreel`, `zlib`, and `Typescript`, **73%** on `Gameboy`, and **71%** on `Box2D`).
   - **SunSpider 1.0.2 (26/26):** **148.3 ms** total — **1.02× faster than V8 JIT** (`151.1 ms`, winning **17/26** tests) and **3.05× faster than QuickJS** (`452.3 ms`, winning **25/26**).
   - **AreWeFastYet (14/14):** **7.59 ms** geomean — **1.99× faster than SpiderMonkey 140** (`15.14 ms`, winning **14/14** tests), **25.8× faster than QuickJS** (`195.73 ms`, **14/14** wins), and **86.3% of V8 JIT** (`6.55 ms`, beating V8 on `Sieve` (`1.36 vs 2.11 ms`, **1.55× faster**) and `Json` (`5.37 vs 6.43 ms`, **1.20× faster**), matching V8 on `Mandelbrot` (`35.92 vs 35.93 ms`), and within **9%** on `Bounce`, **14%** on `Permute`, and **19%** on `List`).
-- **Tiny footprint.** The core engine is **99,429 lines** across 15 pure-Lexell files (plus an optional 5,406-line `lexjs/intl/` module) and compiles to a standalone **4.4 MB** stripped executable — roughly **12×–13× fewer lines of code** than SpiderMonkey 140 (`1.21M–1.34M`), **13×–19× fewer lines** than V8 (`1.33M–1.94M`), **8× smaller** binary than SpiderMonkey 140 (`35 MB` CLI + `36 MB` shared library), and **33× smaller** than Node.js (`146 MB`).
+- **Tiny footprint & sub-4-second clean builds.** The core engine is **99,429 lines** across 15 pure-Lexell files (plus an optional 5,406-line `lexjs/intl/` module), compiles from scratch to a standalone **4.4 MB** stripped executable in **3.74 s** with `-O` (**2.23 s** without `-O`, single-threaded `lxlc`, ~28.1K–47.1K LOC/s, zero C++/LLVM/Rust/Ninja toolchain — even the full headless LexWeb browser + LexJS + Speedometer harness builds in **6.47 s** with `-O`), and is roughly **12×–13× fewer lines of code** than SpiderMonkey 140 (`1.21M–1.34M`), **13×–19× fewer lines** than V8 (`1.33M–1.94M`), **8× smaller** binary than SpiderMonkey 140 (`35 MB` CLI + `36 MB` shared library), and **33× smaller** than Node.js (`146 MB`).
 - **Broad modern JavaScript support.** Supports ES5 through ES2025 core syntax and built-ins: `let`/`const`, arrow functions, classes (`extends`, `super`, `#private`, static blocks), destructuring, spread/rest, template literals, `?.`, `??`, `**`, `for..of`, `BigInt` + `BigInt64Array`/`BigUint64Array`, `Symbol`, `Map`/`Set`/ephemeron `WeakMap`/`WeakSet`, `WeakRef`/`FinalizationRegistry`, `Promise`/`AggregateError`/`Promise.any`/`Promise.try`, all 13/13 `Proxy`/`Reflect` traps, generators, `async`/`await`, `async function*` + `for await..of`, ES modules, ES2024 `RegExp` (`/s`, `/y`, `/u`, `/d`, lookbehind, named groups, `\p{...}`), optional hybrid ECMA-402 `Intl` (`dlopen` ICU + pure-Lexell fallback), typed arrays, `ArrayBuffer`/`DataView`, UTF-16 strings, `JSON`, `Date`, `Math`, and `Error` (`cause` + source file/line/column stack traces).
 - **Safe by default.** Executable code pages are strictly separated into read-write and read-execute mappings (`W^X`), and the engine passes differential checks against Node.js, fuzz testing, embedding/safety checks, and Lexell's leak detector (`LXL_CHECK=1`).
 
@@ -179,14 +179,16 @@ flowchart LR
 3. **Dedicated regular-expression compiler.** Common patterns compile directly to native `x86-64` code with AVX2 multi-literal scanning and inline match-object allocation, backed by a linear-time matcher and backtracking fallback for features like backreferences and lookarounds.
 4. **Compact memory & single adaptive incremental GC.** Values fit in 8 bytes (including short strings up to 6 bytes inline with zero allocation). Objects live inside a 4 GB virtual address cage with 32-bit offsets and a single non-copying generational garbage collector (fast bump allocation, adaptive high-survival minor-GC bypass, extensible string builders, card-table write barriers, and incremental major collection with native `x86-64` prefetch-pipelined marking and sweeping).
 
-## Codebase & binary size
+## Codebase, binary size & build speed
 
-| Engine | Core source LOC | Files | CLI binary (stripped) |
-|---|---:|---:|---:|
-| **LexJS** (`lexjs/*.lxl`) | **99,429** *(104,835 w/ `intl/`)* | **15** *(+4 `intl/`)* | **4.4 MB** |
-| **QuickJS** (`2026-06-04`) | 82,256 *(133,771 w/ `intl/`)* | 15 | 2.9 MB |
-| **SpiderMonkey 140** (`js/src` + `js/public`) | 1,213,011 *(1,340,877 w/ `wasm/`)* | 1,745 *(1,863 w/ `wasm/`)* | 35 MB *(+ 36 MB `libmozjs-140.so`)* |
-| **V8** (Node.js `v26.14.0`, x64 JS / all targets) | 1,334,748 / 1,936,216 | 2,912 / 3,410 | 146 MB |
+| Engine | Core source LOC | Files | CLI binary (stripped) | Clean release build |
+|---|---:|---:|---:|---:|
+| **LexJS** (`lexjs/*.lxl`) | **99,429** *(104,835 w/ `intl/`)* | **15** *(+4 `intl/`)* | **4.4 MB** | **3.74 s** *(`2.23 s` no `-O`, 1 core)* |
+| **QuickJS** (`2026-06-04`) | 82,256 *(133,771 w/ `intl/`)* | 15 | 2.9 MB | — *(not timed locally)* |
+| **SpiderMonkey 140** (`js/src` + `js/public`) | 1,213,011 *(1,340,877 w/ `wasm/`)* | 1,745 *(1,863 w/ `wasm/`)* | 35 MB *(+ 36 MB `libmozjs-140.so`)* | ~5–10+ min *(all cores, est.\*)* |
+| **V8** (Node.js `v26.14.0`, x64 JS / all targets) | 1,334,748 / 1,936,216 | 2,912 / 3,410 | 146 MB | ~5–15+ min *(all cores, est.\*)* |
+
+\*LexJS build times were measured locally from a clean single-threaded `lxlc` invocation with no incremental cache (Ryzen 7 8745HS; full `bench-speedometer3` browser + JS engine + Speedometer harness builds in **6.47 s** with `-O`, **4.34 s** without `-O`). Note that `-O` actually produces a **smaller** binary (`4.50 MB` vs `4.60 MB` unstripped, `4.4 MB` stripped) due to inlining and dead-check elimination. SpiderMonkey/V8 figures reflect typical documented clean release compile ranges on modern 8–16 core CPUs (excluding dependency setup and V8's 10–15 GB `fetch v8` / `gclient sync`; SpiderMonkey requires Clang + Rust/Cargo + Python + `cbindgen` + ICU, V8 requires `depot_tools` + LLVM + Ninja + `mksnapshot`).
 
 SpiderMonkey 140 counts C++, C, header, and Rust source files in `js/src` and `js/public` excluding tests (major subsystems: `jit` 505K, `vm` 179K, `builtin` 134K, `wasm` 127K, `frontend` 87K, `gc` 59K, `irregexp` 35K).
 
