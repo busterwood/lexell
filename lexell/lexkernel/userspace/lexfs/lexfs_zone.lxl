@@ -20,6 +20,8 @@ pub type ZoneTable = record {
     pub rmaps: [][]fmt.RmapEntry
     pub pendingFreeZones: []u32
     pub nextAllocDevCursor: int
+    // O(1) active-zone cache hint for hot sequential block allocations
+    pub lastAllocZoneIdx: int
     // Ping-pong slot counter for pool-level ZoneMap bootstrap writes (never overwrites active TXG!)
     pub zmPingPong: u32
 }
@@ -33,6 +35,7 @@ pub fn newZoneTable(zoneSize: u32): ZoneTable {
         rmaps: [],
         pendingFreeZones: [],
         nextAllocDevCursor: 0,
+        lastAllocZoneIdx: -1,
         zmPingPong: u32(0),
     }
 }
@@ -242,40 +245,69 @@ pub fn (zt: mut &ZoneTable) allocSpace(
     allowDeleteSlack: bool,
     rmapOpt: Option[fmt.RmapEntry]
 ): Result[AllocLoc, fmt.LexFsError] {
-    // Sector-align (512 B NVMe LBA) physical blob inside its homogeneous logical slab zone
-    var allocSz = ((physLen + u32(511)) / u32(512)) * u32(512)
-    if allocSz == u32(0) { allocSz = u32(512) }
+    // Sector-align (512 B NVMe LBA) data blobs; 4 KiB-align META blobs on >=1 MiB zones to avoid RMW
+    let align = if (zoneClass & fmt.ZONE_FLAG_CLASS_MASK) == fmt.ZONE_FLAG_META && zt.zoneSize >= u32(1048576) {
+        u32(4096)
+    } else {
+        u32(512)
+    }
+    var allocSz = ((physLen + align - u32(1)) / align) * align
+    if allocSz == u32(0) { allocSz = align }
     if allocSz > zt.zoneSize { return Err(fmt.LexFsError.InvalidArg) }
 
     // Look for an ACTIVE zone belonging to this dataset with matching (slabSize, temp, zoneClass) on an ONLINE device
     let wantClass = zoneClass & fmt.ZONE_FLAG_CLASS_MASK
     var zIdx = -1
-    for i in 0..len(zt.zones) {
-        let z = zt.zones[i]
-        if z.state == fmt.ZONE_STATE_ACTIVE &&
-            z.ownerDatasetId == ownerDatasetId &&
-            z.slabSize == slabSize &&
-            z.temperature == temp &&
-            (z.flags & fmt.ZONE_FLAG_CLASS_MASK) == wantClass &&
-            z.refcount == u32(1) &&
-            !isPendingFree(zt, z.zoneId) {
-            // Check device is ONLINE
-            var devOnline = false
+    // O(1) hot-zone hint check first (eliminates zone-table scan on streaming allocations!)
+    let hint = zt.lastAllocZoneIdx
+    if hint >= 0 && hint < len(zt.zones) {
+        let hz = zt.zones[hint]
+        if hz.state == fmt.ZONE_STATE_ACTIVE &&
+            hz.ownerDatasetId == ownerDatasetId &&
+            hz.slabSize == slabSize &&
+            hz.temperature == temp &&
+            (hz.flags & fmt.ZONE_FLAG_CLASS_MASK) == wantClass &&
+            hz.refcount == u32(1) &&
+            u64(hz.writeCursor) + u64(allocSz) <= u64(zt.zoneSize) &&
+            !isPendingFree(zt, hz.zoneId) {
+            var hOnline = false
             for d in &zt.devs {
-                if d.devId == z.devId && d.state == fmt.DEV_STATE_ONLINE {
-                    devOnline = true
+                if d.devId == hz.devId && d.state == fmt.DEV_STATE_ONLINE {
+                    hOnline = true
                     break
                 }
             }
-            if !devOnline { continue }
-            if u64(z.writeCursor) + u64(allocSz) <= u64(zt.zoneSize) {
-                zIdx = i
-                break
-            } else {
-                // Seal full active zone; if already emptied while active, reclaim post-Barrier-2!
-                zt.zones[i].state = fmt.ZONE_STATE_SEALED
-                if zt.zones[i].liveBytes == u64(0) && !isPendingFree(zt, zt.zones[i].zoneId) {
-                    append(mut &zt.pendingFreeZones, zt.zones[i].zoneId)
+            if hOnline { zIdx = hint }
+        }
+    }
+    if zIdx < 0 {
+        for i in 0..len(zt.zones) {
+            let z = zt.zones[i]
+            if z.state == fmt.ZONE_STATE_ACTIVE &&
+                z.ownerDatasetId == ownerDatasetId &&
+                z.slabSize == slabSize &&
+                z.temperature == temp &&
+                (z.flags & fmt.ZONE_FLAG_CLASS_MASK) == wantClass &&
+                z.refcount == u32(1) &&
+                !isPendingFree(zt, z.zoneId) {
+                // Check device is ONLINE
+                var devOnline = false
+                for d in &zt.devs {
+                    if d.devId == z.devId && d.state == fmt.DEV_STATE_ONLINE {
+                        devOnline = true
+                        break
+                    }
+                }
+                if !devOnline { continue }
+                if u64(z.writeCursor) + u64(allocSz) <= u64(zt.zoneSize) {
+                    zIdx = i
+                    break
+                } else {
+                    // Seal full active zone; if already emptied while active, reclaim post-Barrier-2!
+                    zt.zones[i].state = fmt.ZONE_STATE_SEALED
+                    if zt.zones[i].liveBytes == u64(0) && !isPendingFree(zt, zt.zones[i].zoneId) {
+                        append(mut &zt.pendingFreeZones, zt.zones[i].zoneId)
+                    }
                 }
             }
         }
@@ -284,6 +316,7 @@ pub fn (zt: mut &ZoneTable) allocSpace(
     if zIdx < 0 {
         zIdx = try zt.allocNewZone(ownerDatasetId, slabSize, temp, wantClass, txg, allowDeleteSlack)
     }
+    zt.lastAllocZoneIdx = zIdx
 
     let offInZone = zt.zones[zIdx].writeCursor
     zt.zones[zIdx].writeCursor = offInZone + allocSz
@@ -380,6 +413,7 @@ pub fn (zt: mut &ZoneTable) finalizePendingFrees(poolDevs: mut &ldev.PoolDevices
     zt.zones = keepZones
     zt.rmaps = keepRmaps
     zt.pendingFreeZones = []
+    zt.lastAllocZoneIdx = -1
     return Ok(trimmed)
 }
 
