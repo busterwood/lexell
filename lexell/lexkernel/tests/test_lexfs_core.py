@@ -285,7 +285,7 @@ class TestLexFsCoreV1(unittest.TestCase):
         self._ctl(["mkfs", "--key", str(key), "--zone-size", "262144", str(img)], env=env)
 
         # Multiple mounts + CoW commits + ZIL fsyncs + forced Epoch DEK rotations
-        for r in range(6):
+        for r in range(8):
             self._ctl(
                 ["write-pattern", "--key", str(key), "--dataset", "root",
                  "--path", f"/f_{r}.bin", "--size", "32768", "--seed", str(100 + r),

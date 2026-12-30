@@ -28,6 +28,14 @@ fn ptrToInt(p: ptr): int {
     return v
 }
 
+fn intToPtr(v: u64): ptr {
+    var box = ffi.alloc(8)
+    for b in 0..8 {
+        box.set(b, byte((v >> (b * 8)) & u64(0xff)))
+    }
+    return box.getPtr(0)
+}
+
 pub type CacheSlot = value record {
     pub valid: bool
     pub pinnedRo: bool
@@ -43,7 +51,7 @@ pub type CacheSlot = value record {
 
 pub type PageCache = record {
     arenaPtr: ptr
-    arenaVa: u64
+    pub arenaVa: u64
     arenaBytes: int
     pub numSlots: int
     pub validSlots: int
@@ -53,8 +61,12 @@ pub type PageCache = record {
     pub pinnedRoPages: u64
     pub dedupHits: u64
     tick: u64
+    allocHint: int
+    evictHand: int
     slots: []CacheSlot
+    pub slotPtrs: []ptr
     buckets: []int
+    inoPageCounts: FastMap[u64, int]
 }
 
 fn pageBucket(objId: u64, pageIdx: u64): int {
@@ -74,7 +86,8 @@ pub fn newPageCache(maxBytes: int): Result[PageCache, fmt.LexFsError] {
         return Err(fmt.LexFsError.NoSpace)
     }
     var slots: []CacheSlot = withCapacity(nSlots)
-    for _ in 0..nSlots {
+    var slotPtrs: []ptr = withCapacity(nSlots)
+    for i in 0..nSlots {
         append(mut &slots, CacheSlot{
             valid: false,
             pinnedRo: false,
@@ -87,6 +100,7 @@ pub fn newPageCache(maxBytes: int): Result[PageCache, fmt.LexFsError] {
             nextInBucket: -1,
             sha384: [byte(0); 48],
         })
+        append(mut &slotPtrs, intToPtr(u64(va) + u64(i) * u64(4096)))
     }
     var buckets = array(HASH_BUCKETS, -1)
     return Ok(PageCache{
@@ -101,8 +115,12 @@ pub fn newPageCache(maxBytes: int): Result[PageCache, fmt.LexFsError] {
         pinnedRoPages: u64(0),
         dedupHits: u64(0),
         tick: u64(1),
+        allocHint: 0,
+        evictHand: 0,
         slots: slots,
+        slotPtrs: slotPtrs,
         buckets: buckets,
+        inoPageCounts: newFastMap(),
     })
 }
 
@@ -120,7 +138,14 @@ pub fn (c: mut &PageCache) close() {
 }
 
 fn (c: mut &PageCache) bucketUnlink(slotIdx: int) {
-    let b = pageBucket(c.slots[slotIdx].objId, c.slots[slotIdx].pageIdx)
+    let oid = c.slots[slotIdx].objId
+    let prevCnt = c.inoPageCounts.getOr(&oid, 0)
+    if prevCnt > 1 {
+        c.inoPageCounts.put(oid, prevCnt - 1)
+    } else if prevCnt == 1 {
+        let _rm = c.inoPageCounts.remove(&oid)
+    }
+    let b = pageBucket(oid, c.slots[slotIdx].pageIdx)
     var cur = c.buckets[b]
     var prev = -1
     while cur >= 0 {
@@ -139,12 +164,14 @@ fn (c: mut &PageCache) bucketUnlink(slotIdx: int) {
 }
 
 fn (c: mut &PageCache) bucketLink(slotIdx: int) {
-    let b = pageBucket(c.slots[slotIdx].objId, c.slots[slotIdx].pageIdx)
+    let oid = c.slots[slotIdx].objId
+    c.inoPageCounts.put(oid, c.inoPageCounts.getOr(&oid, 0) + 1)
+    let b = pageBucket(oid, c.slots[slotIdx].pageIdx)
     c.slots[slotIdx].nextInBucket = c.buckets[b]
     c.buckets[b] = slotIdx
 }
 
-pub fn (c: mut &PageCache) lookupVa(objId: u64, pageIdx: u64, pinRo: bool, pinCap: u64): Option[u64] {
+pub fn (c: mut &PageCache) lookupSlot(objId: u64, pageIdx: u64, pinRo: bool, pinCap: u64): int {
     let b = pageBucket(objId, pageIdx)
     var cur = c.buckets[b]
     while cur >= 0 {
@@ -157,11 +184,59 @@ pub fn (c: mut &PageCache) lookupVa(objId: u64, pageIdx: u64, pinRo: bool, pinCa
                 c.slots[cur].pinnedRo = true
                 c.pinnedRoPages = c.pinnedRoPages + u64(1)
             }
-            return Some(c.arenaVa + u64(cur) * u64(4096))
+            return cur
         }
         cur = c.slots[cur].nextInBucket
     }
+    return -1
+}
+
+pub fn (c: mut &PageCache) lookupVa(objId: u64, pageIdx: u64, pinRo: bool, pinCap: u64): Option[u64] {
+    let slot = c.lookupSlot(objId, pageIdx, pinRo, pinCap)
+    if slot >= 0 {
+        return Some(c.arenaVa + u64(slot) * u64(4096))
+    }
     return None
+}
+
+fn (c: mut &PageCache) allocVictimSlot(): int {
+    // O(1) amortized free-slot scan starting from allocHint
+    let n = c.numSlots
+    var checked = 0
+    var idx = c.allocHint
+    while checked < n {
+        if idx >= n { idx = 0 }
+        if !c.slots[idx].valid && !c.slots[idx].pinnedRo {
+            c.allocHint = (idx + 1) % n
+            return idx
+        }
+        idx += 1
+        checked += 1
+    }
+    // Bounded clock-hand eviction (checks up to 128 unpinned candidates, else full fallback)
+    var best = -1
+    var bestTick = ~u64(0)
+    var probe = c.evictHand
+    let limit = if n < 128 { n } else { 128 }
+    for _ in 0..limit {
+        if probe >= n { probe = 0 }
+        if !c.slots[probe].pinnedRo {
+            if c.slots[probe].lruTick < bestTick {
+                bestTick = c.slots[probe].lruTick
+                best = probe
+            }
+        }
+        probe += 1
+    }
+    c.evictHand = probe % n
+    if best >= 0 { return best }
+    for i in 0..n {
+        if !c.slots[i].pinnedRo && c.slots[i].lruTick < bestTick {
+            bestTick = c.slots[i].lruTick
+            best = i
+        }
+    }
+    return best
 }
 
 /// Inserts a 4 KiB page with optional scoped `(dedupScope, sha384)` deduplication (H10).
@@ -180,13 +255,17 @@ pub fn (c: mut &PageCache) insertPageScoped(
         None {}
     }
 
-    var pageBuf = array(4096, byte(0))
-    let n = if len(data4k) < 4096 { len(data4k) } else { 4096 }
-    if n > 0 { fmt.copyBytes(mut &pageBuf, 0, data4k, 0, n) }
+    let full4k = len(data4k) == 4096
+    var pageBuf: []byte = []
+    if !full4k {
+        pageBuf = array(4096, byte(0))
+        let n = if len(data4k) < 4096 { len(data4k) } else { 4096 }
+        if n > 0 { fmt.copyBytes(mut &pageBuf, 0, data4k, 0, n) }
+    }
 
     var pageSha: [48]byte = [byte(0); 48]
     if canDedup {
-        let dig = chash.sha384(&pageBuf)
+        let dig = if full4k { chash.sha384(data4k) } else { chash.sha384(&pageBuf) }
         for k in 0..48 { pageSha[k] = dig[k] }
         // Scoped SHARE_RO dedup: only share a live pinned frame matching exact (dedupScope, sha384)
         for i in 0..c.numSlots {
@@ -208,19 +287,7 @@ pub fn (c: mut &PageCache) insertPageScoped(
 
     c.cacheMisses = c.cacheMisses + u64(1)
 
-    // Pick first free slot, else oldest UNPINNED slot (NEVER evict or overwrite a pinnedRo frame!)
-    var victim = -1
-    var bestTick = ~u64(0)
-    for i in 0..c.numSlots {
-        if !c.slots[i].valid && !c.slots[i].pinnedRo {
-            victim = i
-            break
-        }
-        if !c.slots[i].pinnedRo && c.slots[i].lruTick < bestTick {
-            bestTick = c.slots[i].lruTick
-            victim = i
-        }
-    }
+    let victim = c.allocVictimSlot()
     if victim < 0 { return Err(fmt.LexFsError.NoSpace) }
 
     if c.slots[victim].valid {
@@ -232,7 +299,11 @@ pub fn (c: mut &PageCache) insertPageScoped(
         c.cacheBytes = u64(c.validSlots) * u64(4096)
     }
 
-    copyIn(c.arenaPtr, victim * 4096, &pageBuf, 4096)
+    if full4k {
+        copyIn(c.arenaPtr, victim * 4096, data4k, 4096)
+    } else {
+        copyIn(c.arenaPtr, victim * 4096, &pageBuf, 4096)
+    }
 
     c.tick = c.tick + u64(1)
     let doPin = pinRo && c.pinnedRoPages < pinCap
@@ -253,6 +324,73 @@ pub fn (c: mut &PageCache) insertPageScoped(
     return Ok(c.arenaVa + u64(victim) * u64(4096))
 }
 
+/// Write-through cache update for a single 4 KiB page touched by `OP_WRITE`.
+/// Preserves C3: if an existing slot is `pinnedRo`, marks it `stale = true` (never overwrites its frame!)
+/// and inserts a fresh unpinned slot when `isFullPage == true`.
+pub fn (c: mut &PageCache) updateWrittenPage(
+    objId: u64,
+    pageIdx: u64,
+    src: &[byte],
+    srcOff: int,
+    inPgOff: int,
+    cpLen: int,
+    isFullPage: bool
+) {
+    let b = pageBucket(objId, pageIdx)
+    var cur = c.buckets[b]
+    while cur >= 0 {
+        if c.slots[cur].valid && !c.slots[cur].stale &&
+            c.slots[cur].objId == objId && c.slots[cur].pageIdx == pageIdx {
+            if !c.slots[cur].pinnedRo {
+                // Unpinned slot: safe to update directly in place!
+                if cpLen > 0 {
+                    copyIn(c.arenaPtr, cur * 4096 + inPgOff, &src[srcOff..srcOff + cpLen], cpLen)
+                }
+                c.slots[cur].dedupEnabled = false
+                c.tick = c.tick + u64(1)
+                c.slots[cur].lruTick = c.tick
+                return
+            }
+            // Pinned RO frame (C3): mark stale & detach, NEVER overwrite its physical frame!
+            c.bucketUnlink(cur)
+            c.slots[cur].stale = true
+            c.slots[cur].dedupEnabled = false
+            break
+        }
+        cur = c.slots[cur].nextInBucket
+    }
+    if !isFullPage { return }
+    let victim = c.allocVictimSlot()
+    if victim < 0 { return }
+    if c.slots[victim].valid {
+        if !c.slots[victim].stale { c.bucketUnlink(victim) }
+    } else {
+        c.validSlots += 1
+        c.cacheBytes = u64(c.validSlots) * u64(4096)
+    }
+    if cpLen == 4096 && inPgOff == 0 {
+        copyIn(c.arenaPtr, victim * 4096, &src[srcOff..srcOff + 4096], 4096)
+    } else {
+        var pageBuf = array(4096, byte(0))
+        if cpLen > 0 { fmt.copyBytes(mut &pageBuf, inPgOff, src, srcOff, cpLen) }
+        copyIn(c.arenaPtr, victim * 4096, &pageBuf, 4096)
+    }
+    c.tick = c.tick + u64(1)
+    c.slots[victim] = CacheSlot{
+        valid: true,
+        pinnedRo: false,
+        stale: false,
+        dedupEnabled: false,
+        dedupScope: u32(0),
+        objId: objId,
+        pageIdx: pageIdx,
+        lruTick: c.tick,
+        nextInBucket: -1,
+        sha384: [byte(0); 48],
+    }
+    c.bucketLink(victim)
+}
+
 pub fn (c: mut &PageCache) insertPage(objId: u64, pageIdx: u64, data4k: &[byte], pinRo: bool, pinCap: u64): Result[u64, fmt.LexFsError] {
     return c.insertPageScoped(objId, pageIdx, u32(0), false, data4k, pinRo, pinCap)
 }
@@ -262,6 +400,8 @@ pub fn (c: mut &PageCache) insertPage(objId: u64, pageIdx: u64, data4k: &[byte],
 /// keep `valid = true, pinnedRo = true, stale = true` so its physical frame is NEVER recycled
 /// or overwritten with another file/user's plaintext while any PTE_EXT_RO mapping may still exist!
 pub fn (c: mut &PageCache) invalidateInode(objId: u64) {
+    var rem = c.inoPageCounts.getOr(&objId, 0)
+    if rem <= 0 { return }
     for i in 0..c.numSlots {
         if c.slots[i].valid && !c.slots[i].stale && c.slots[i].objId == objId {
             c.bucketUnlink(i)
@@ -274,6 +414,8 @@ pub fn (c: mut &PageCache) invalidateInode(objId: u64) {
                 c.slots[i].dedupEnabled = false
                 if c.validSlots > 0 { c.validSlots -= 1 }
             }
+            rem -= 1
+            if rem <= 0 { break }
         }
     }
     c.cacheBytes = u64(c.validSlots) * u64(4096)
