@@ -495,8 +495,12 @@ pub fn newPageCache(requestedBytes: int): Result[PageCache, fmt.BtrfsError] {
     })
 }
 
+fn (pc: &PageCache) slotVa(slotIdx: int): u64 {
+    return pc.arenaBaseVa + u64(slotIdx * PAGE_CACHE_PAGE_SZ)
+}
+
 fn (pc: &PageCache) slotPtr(slotIdx: int): ptr {
-    return intToPtr(pc.arenaBaseVa + u64(slotIdx * PAGE_CACHE_PAGE_SZ))
+    return intToPtr(pc.slotVa(slotIdx))
 }
 
 fn (pc: &PageCache) bucketOf(vino: u32, pageIdx: u64): int {
@@ -592,6 +596,9 @@ pub fn (pc: mut &PageCache) lookupAndCopy(vino: u32, pageIdx: u64, inPageOff: in
 }
 
 /// Inserts or updates a decoded 4096-byte file page in the page-aligned arena.
+/// If an existing slot for `(vino, pageIdx)` has `pinCount > 0` (`SHARE_RO` mapped),
+/// detaches that pinned slot from the lookup hash without mutating its bytes in-place,
+/// and allocates a fresh slot for the updated page.
 pub fn (pc: mut &PageCache) insertPage(vino: u32, pageIdx: u64, page4k: &[byte]): Option[int] {
     if !pc.mapped || len(page4k) != PAGE_CACHE_PAGE_SZ {
         return None
@@ -600,9 +607,11 @@ pub fn (pc: mut &PageCache) insertPage(vino: u32, pageIdx: u64, page4k: &[byte])
     if existing >= 0 {
         if pc.meta[existing].pinCount == u32(0) {
             copyIn(pc.slotPtr(existing), 0, page4k, PAGE_CACHE_PAGE_SZ)
+            pc.meta[existing].refBit = byte(1)
+            return Some(existing)
         }
-        pc.meta[existing].refBit = byte(1)
-        return Some(existing)
+        pc.hashRemove(existing, vino, pageIdx)
+        pc.meta[existing].vino = u32(0)
     }
     let slotIdx = match pc.allocClockSlot() {
         Some(s) { s }
@@ -623,6 +632,10 @@ pub fn (pc: mut &PageCache) insertPage(vino: u32, pageIdx: u64, page4k: &[byte])
     return Some(slotIdx)
 }
 
+pub fn (pc: &PageCache) hasCachedPage(vino: u32, pageIdx: u64): bool {
+    return pc.findSlot(vino, pageIdx) >= 0
+}
+
 /// Returns the 4 KiB-page-aligned `ptr` for `(vino, pageIdx)` if resident in cache.
 pub fn (pc: mut &PageCache) getCachePagePtr(vino: u32, pageIdx: u64): Option[ptr] {
     let idx = pc.findSlot(vino, pageIdx)
@@ -630,6 +643,15 @@ pub fn (pc: mut &PageCache) getCachePagePtr(vino: u32, pageIdx: u64): Option[ptr
     pc.meta[idx].refBit = byte(1)
     pc.cacheHits += u64(1)
     return Some(pc.slotPtr(idx))
+}
+
+/// Returns the 4 KiB-page-aligned `u64` virtual address for `(vino, pageIdx)` if resident in cache.
+pub fn (pc: mut &PageCache) getCachePageVa(vino: u32, pageIdx: u64): Option[u64] {
+    let idx = pc.findSlot(vino, pageIdx)
+    if idx < 0 { return None }
+    pc.meta[idx].refBit = byte(1)
+    pc.cacheHits += u64(1)
+    return Some(pc.slotVa(idx))
 }
 
 /// Pins `(vino, pageIdx)` against eviction (for Phase 4 `OP_GET_CACHE_PAGES` zero-copy `SHARE_RO`)
@@ -645,6 +667,23 @@ pub fn (pc: mut &PageCache) pinPagePtr(vino: u32, pageIdx: u64): Option[ptr] {
     return Some(pc.slotPtr(idx))
 }
 
+/// Pins `(vino, pageIdx)` against eviction up to `pinCap` distinct pinned pages,
+/// returning its 4 KiB-page-aligned `u64` virtual address.
+pub fn (pc: mut &PageCache) pinPageVa(vino: u32, pageIdx: u64, pinCap: u64): Option[u64] {
+    let idx = pc.findSlot(vino, pageIdx)
+    if idx < 0 { return None }
+    if pc.meta[idx].pinCount == u32(0) {
+        if pc.pinnedRoPages >= pinCap {
+            return None
+        }
+        pc.pinnedRoPages += u64(1)
+    }
+    pc.meta[idx].pinCount += u32(1)
+    pc.meta[idx].refBit = byte(1)
+    pc.cacheHits += u64(1)
+    return Some(pc.slotVa(idx))
+}
+
 /// Releases one read-only pin on `(vino, pageIdx)`.
 pub fn (pc: mut &PageCache) unpinPage(vino: u32, pageIdx: u64): bool {
     let idx = pc.findSlot(vino, pageIdx)
@@ -658,31 +697,80 @@ pub fn (pc: mut &PageCache) unpinPage(vino: u32, pageIdx: u64): bool {
     return true
 }
 
-/// Invalidates all unpinned cached pages belonging to `vino` (for Phase 2 CoW writes / truncate).
+/// Invalidates cached pages belonging to `vino` (for CoW writes / truncate).
+/// Pinned `SHARE_RO` pages are detached from hash lookup while keeping their physical frame
+/// pinned & immutable so existing read-only mappers never observe in-place mutation.
 pub fn (pc: mut &PageCache) invalidateVino(vino: u32) {
-    if !pc.mapped { return }
+    if !pc.mapped || vino == u32(0) { return }
     for i in 0..pc.numSlots {
-        if pc.meta[i].valid && pc.meta[i].vino == vino && pc.meta[i].pinCount == u32(0) {
+        if pc.meta[i].valid && pc.meta[i].vino == vino {
             let pIdx = pc.meta[i].pageIdx
             pc.hashRemove(i, vino, pIdx)
-            pc.meta[i].valid = false
-            pc.validSlots -= 1
+            if pc.meta[i].pinCount == u32(0) {
+                pc.meta[i].valid = false
+                pc.meta[i].vino = u32(0)
+                pc.validSlots -= 1
+            } else {
+                pc.meta[i].vino = u32(0)
+            }
         }
     }
     pc.cacheBytes = u64(pc.validSlots) * u64(PAGE_CACHE_PAGE_SZ)
 }
 
-/// Invalidates all unpinned cached pages across all inodes (for transaction rollback/abort).
+/// Invalidates all unpinned cached pages across all inodes (for transaction rollback/abort),
+/// detaching any pinned `SHARE_RO` pages from lookup.
 pub fn (pc: mut &PageCache) invalidateAllUnpinned() {
     if !pc.mapped { return }
     for i in 0..pc.numSlots {
-        if pc.meta[i].valid && pc.meta[i].pinCount == u32(0) {
+        if pc.meta[i].valid {
             let v = pc.meta[i].vino
             let pIdx = pc.meta[i].pageIdx
-            pc.hashRemove(i, v, pIdx)
-            pc.meta[i].valid = false
-            pc.validSlots -= 1
+            if v != u32(0) {
+                pc.hashRemove(i, v, pIdx)
+            }
+            if pc.meta[i].pinCount == u32(0) {
+                pc.meta[i].valid = false
+                pc.meta[i].vino = u32(0)
+                pc.validSlots -= 1
+            } else {
+                pc.meta[i].vino = u32(0)
+            }
         }
     }
     pc.cacheBytes = u64(pc.validSlots) * u64(PAGE_CACHE_PAGE_SZ)
+}
+
+/// Reclaims up to `maxReclaim` unpinned clean pages via Clock-LRU (for `OP_SHRINK_CACHE`).
+pub fn (pc: mut &PageCache) shrinkUnpinned(maxReclaim: int): int {
+    if !pc.mapped || maxReclaim <= 0 || pc.validSlots <= 0 {
+        return 0
+    }
+    let limit = pc.numSlots * 2
+    var reclaimed = 0
+    for _ in 0..limit {
+        if reclaimed >= maxReclaim { break }
+        let idx = pc.clockHand
+        pc.clockHand = (pc.clockHand + 1) % pc.numSlots
+        if !pc.meta[idx].valid || pc.meta[idx].pinCount > u32(0) {
+            continue
+        }
+        if pc.meta[idx].refBit != byte(0) {
+            pc.meta[idx].refBit = byte(0)
+            continue
+        }
+        let v = pc.meta[idx].vino
+        let pIdx = pc.meta[idx].pageIdx
+        if v != u32(0) {
+            pc.hashRemove(idx, v, pIdx)
+        }
+        pc.meta[idx].valid = false
+        pc.meta[idx].vino = u32(0)
+        if pc.validSlots > 0 {
+            pc.validSlots -= 1
+        }
+        reclaimed += 1
+    }
+    pc.cacheBytes = u64(pc.validSlots) * u64(PAGE_CACHE_PAGE_SZ)
+    return reclaimed
 }

@@ -1,0 +1,2733 @@
+// userspace/btrfs/lexbtrfsd.lxl -- Pure-Lexell Ring-3 LexFS v5 Btrfs Daemon
+//
+// Standalone static Ring-3 filesystem daemon serving Btrfs over the 32-slot
+// LexFS v5 SHM channel (`SYS_LEXELL_FS_MOUNT = 1465`, `SYS_LEXELL_FS_POLL = 1466`).
+//
+// Capabilities:
+//   - Full LexFS v5 opcode coverage (`OP_LOOKUP = 1` .. `OP_MKNOD = 35`)
+//   - POSIX DAC + supplementary GIDs + sticky bit + `openat2` (`RESOLVE_*`)
+//   - 64-bit `(st_dev, st_ino)` (`LEXFS_STAT_EXT64_MAGIC`) + nanosecond timestamps (`LEXFS_STAT_TIMES_MAGIC`)
+//   - Live `BTRFS_SUPER_MAGIC (0x9123683e)` `statfs` SHM publication
+//   - Zero-copy `SHARE_RO` `OP_GET_CACHE_PAGES` & `LEXFS_READ_F_WANT_PIN` (even on Zstd/Zlib/inline files!)
+//   - 64 KiB `data_arena` + 2 MiB `BULK_RD`/`BULK_WR` zero-copy bulk transfers
+//   - Crash-safe open-unlinked `ORPHAN_ITEM` tracking & mount-time orphan recovery
+//   - In-daemon POSIX `flock` & byte-range `fcntl` lock manager with FIFO `wakeTokens`
+//   - `OP_SYNC` group commit + bounded dirty auto-commit + `OP_SHUTDOWN`/`SIGTERM`/`SIGINT` clean commit
+//   - Btrfs superpowers via `OP_IOCTL`: `FICLONE`, `FICLONERANGE`, `BTRFS_IOC_SUBVOL_CREATE[_V2]`,
+//     `BTRFS_IOC_SNAP_CREATE[_V2]`, and `BTRFS_IOC_SYNC`.
+
+import "ffi"
+import "io"
+import "os"
+import "strings"
+import "task"
+import "time"
+import "lexkernel" as lk
+import "./btrfs_fmt" as fmt
+import "./btrfs_read" as bread
+
+extern "c" fn cOpen(path: &str, flags: i32, mode: u32): i32 as "open"
+extern "c" fn cClose(fd: i32): i32 as "close"
+extern "c" fn cMmap(addr: ptr, length: int, prot: int, flags: int, fd: i32, off: int): ptr as "mmap"
+extern "c" fn cMunmap(addr: ptr, length: int): i32 as "munmap"
+extern "c" fn cSyscall(n: int, a1: int, a2: int, a3: int, a4: int, a5: int): int as "syscall"
+extern "c" fn copyIn(dst: ptr, at: int, src: &[byte], n: int) as "lxllib_copy_in"
+extern "c" fn copyOut(dst: mut &[byte], src: ptr, at: int, n: int) as "lxllib_copy_out"
+
+// ---------------------------------------------------------------- SHM & POSIX ABI Constants
+
+const PROT_RW: int         = 3    // PROT_READ | PROT_WRITE
+const MAP_SHARED_ANON: int = 0x21 // MAP_SHARED | MAP_ANONYMOUS
+const MAP_PRIV_ANON: int   = 0x22 // MAP_PRIVATE | MAP_ANONYMOUS
+
+const SYS_ACCESS: int  = 21
+const O_RDONLY_FD: i32 = 0
+const O_RDWR_FD: i32   = 2
+const R_OK_MODE: int   = 4
+
+const LEXFS_SHM_V4_PAGES: int    = 7
+const LEXFS_SHM_V4_SIZE: int     = 28672 // 7 * 4096
+const LEXFS_CHAN_SLOTS: int      = 32
+const LEXFS_PATH_SLOT_SPAN: int  = 8192
+const LEXFS_DATA_SLOT_SPAN: int  = 65536
+const LEXFS_DATA_MAX: int        = 65536
+const LEXFS_BULK_MAX: int        = 2097152 // 2 MiB
+const LEXFS_PATH_MAX: int        = 4096
+
+const LEXFS_CTRL_OFF: int        = 640
+const LEXFS_COST_OFF: int        = 1472
+const LEXFS_UNWRITTEN_OFF: int   = 1600
+const LEXFS_STATFS_OFF: int      = 1664
+
+const LEXFS_SHM_VERSION_V4: u32  = 4
+const LEXFS_SHM_VERSION_V5: u32  = 5
+const LEXFS_STATFS_MAGIC: u32    = 0x53465335
+const LEXFS_STAT_TIMES_MAGIC: u32 = 0x54534D50
+const LEXFS_STAT_EXT64_MAGIC: u32 = 0x53543634
+
+const LEXFS_READ_F_WANT_PIN: u32  = 0x00010000
+const LEXFS_SLOT_F_WRITE_OUT: u32 = 0x20000000
+const LEXFS_SLOT_F_BULK_RD: u32   = 0x40000000
+const LEXFS_SLOT_F_BULK_WR: u32   = 0x80000000
+
+const LEXFS_STATUS_LOCK_PENDING: int = -1001
+
+// LexFS Opcodes (1..35)
+const OP_LOOKUP: u32          = 1
+const OP_STAT: u32            = 2
+const OP_OPEN_CREATE: u32     = 3
+const OP_READ: u32            = 4
+const OP_WRITE: u32           = 5
+const OP_TRUNCATE: u32        = 6
+const OP_MKDIR: u32           = 7
+const OP_RMDIR: u32           = 8
+const OP_UNLINK: u32          = 9
+const OP_READDIR: u32         = 10
+const OP_BUILD_DIR_PATH: u32  = 11
+const OP_RENAME: u32          = 12
+const OP_CHMOD: u32           = 13
+const OP_SYMLINK: u32         = 14
+const OP_READLINK: u32        = 15
+const OP_SYNC: u32            = 16
+const OP_SHUTDOWN: u32        = 17
+const OP_GET_CACHE_PAGES: u32 = 18
+const OP_LINK: u32            = 19
+const OP_FLOCK: u32           = 20
+const OP_FCNTL_LK: u32        = 21
+const OP_CLOSE_INODE: u32     = 22
+const OP_FS_PROC_EXIT: u32    = 23
+const OP_GETXATTR: u32        = 24
+const OP_SETXATTR: u32        = 25
+const OP_LISTXATTR: u32       = 26
+const OP_REMOVEXATTR: u32     = 27
+const OP_FS_CANCEL_WAIT: u32  = 28
+const OP_IOCTL: u32           = 29
+const OP_POLL: u32            = 30
+const OP_CHOWN: u32           = 31
+const OP_MKNOD_SOCK: u32      = 32
+const OP_SHRINK_CACHE: u32    = 33
+const OP_UTIME: u32           = 34
+const OP_MKNOD: u32           = 35
+
+// POSIX open / ioctl / lock flags
+const O_CREAT_FL: u32     = 0x40
+const O_EXCL_FL: u32      = 0x80
+const O_TRUNC_FL: u32     = 0x200
+const O_DIRECTORY_FL: u32 = 0x10000
+const O_NOFOLLOW_FL: u32  = 0x20000
+const O_PATH_FL: u32      = 0x200000
+
+const LOCK_SH_FL: u32 = 1
+const LOCK_EX_FL: u32 = 2
+const LOCK_NB_FL: u32 = 4
+const LOCK_UN_FL: u32 = 8
+
+const F_GETLK_CMD: u32  = 5
+const F_SETLK_CMD: u32  = 6
+const F_SETLKW_CMD: u32 = 7
+
+const F_RDLCK_TP: u32 = 0
+const F_WRLCK_TP: u32 = 1
+const F_UNLCK_TP: u32 = 2
+
+const FICLONE_CMD: u64                  = 0x40049409
+const FICLONERANGE_CMD: u64             = 0x4020940d
+const BTRFS_IOC_SYNC_CMD: u64           = 0x00009408
+const BTRFS_IOC_SNAP_CREATE_CMD: u64    = 0x50009401
+const BTRFS_IOC_SUBVOL_CREATE_CMD: u64  = 0x5000940e
+const BTRFS_IOC_SNAP_CREATE_V2_CMD: u64 = 0x50009417
+const BTRFS_IOC_SUBVOL_CREATE_V2_CMD: u64 = 0x50009418
+
+// POSIX errnos
+const EPERM: int        = 1
+const ENOENT: int       = 2
+const EINTR: int        = 4
+const EIO: int          = 5
+const ENXIO: int        = 6
+const EAGAIN: int       = 11
+const ENOMEM: int       = 12
+const EACCES: int       = 13
+const EBUSY: int        = 16
+const EEXIST: int       = 17
+const EXDEV: int        = 18
+const ENOTDIR: int      = 20
+const EISDIR: int       = 21
+const EINVAL: int       = 22
+const ENOTTY: int       = 25
+const ENOSPC: int       = 28
+const EROFS: int        = 30
+const ERANGE: int       = 34
+const ENAMETOOLONG: int = 36
+const ENOLCK: int       = 37
+const ENOSYS: int       = 38
+const ENOTEMPTY: int    = 39
+const ELOOP: int        = 40
+const ENODATA: int      = 61
+const EOPNOTSUPP: int   = 95
+const ESTALE: int       = 116
+
+// Bounded dirty auto-commit thresholds
+const AUTO_COMMIT_MAX_OPS: int    = 64
+const AUTO_COMMIT_MAX_BYTES: u64  = 4194304 // 4 MiB
+
+// ---------------------------------------------------------------- Low-Level Raw Pointer Helpers
+
+fn ptrToInt(p: ptr): int {
+    var box = ffi.alloc(8)
+    box.setPtr(0, p)
+    var v = 0
+    for b in 0..8 {
+        v |= (int(box.get(b)) << (b * 8))
+    }
+    return v
+}
+
+fn intToPtr(v: u64): ptr {
+    var box = ffi.alloc(8)
+    for b in 0..8 {
+        box.set(b, byte((v >> (b * 8)) & u64(0xff)))
+    }
+    return box.getPtr(0)
+}
+
+fn ptrAdd(baseVa: u64, off: int): ptr {
+    return intToPtr(baseVa + u64(off))
+}
+
+fn rawGetU8(p: ptr, off: int): byte {
+    return ffi.peek(p, off)
+}
+
+fn rawPutU8(p: ptr, off: int, v: byte) {
+    ffi.poke(p, off, v)
+}
+
+fn rawPutU16(p: ptr, off: int, v: u16) {
+    ffi.poke(p, off, byte(v & u16(0xff)))
+    ffi.poke(p, off + 1, byte((v >> 8) & u16(0xff)))
+}
+
+fn u64BitsToInt(u: u64): int {
+    var v = 0
+    for b in 0..8 {
+        v |= (int((u >> (b * 8)) & u64(0xff)) << (b * 8))
+    }
+    return v
+}
+
+fn rawGetU32(p: ptr, off: int): u32 {
+    return u32(ffi.peek(p, off)) |
+           (u32(ffi.peek(p, off + 1)) << 8) |
+           (u32(ffi.peek(p, off + 2)) << 16) |
+           (u32(ffi.peek(p, off + 3)) << 24)
+}
+
+fn rawPutU32(p: ptr, off: int, v: u32) {
+    ffi.poke(p, off, byte(v & u32(0xff)))
+    ffi.poke(p, off + 1, byte((v >> 8) & u32(0xff)))
+    ffi.poke(p, off + 2, byte((v >> 16) & u32(0xff)))
+    ffi.poke(p, off + 3, byte((v >> 24) & u32(0xff)))
+}
+
+fn rawGetU64(p: ptr, off: int): u64 {
+    let lo = u64(rawGetU32(p, off))
+    let hi = u64(rawGetU32(p, off + 4))
+    return lo | (hi << 32)
+}
+
+fn rawPutU64(p: ptr, off: int, v: u64) {
+    rawPutU32(p, off, u32(v & u64(0xffff_ffff)))
+    rawPutU32(p, off + 4, u32((v >> 32) & u64(0xffff_ffff)))
+}
+
+fn rawGetI64(p: ptr, off: int): int {
+    var v = 0
+    for b in 0..8 {
+        v |= (int(ffi.peek(p, off + b)) << (b * 8))
+    }
+    return v
+}
+
+fn rawPutI64(p: ptr, off: int, v: int) {
+    for b in 0..8 {
+        ffi.poke(p, off + b, byte((v >> (b * 8)) & 0xff))
+    }
+}
+
+fn slotHdrOffset(s: int): int {
+    return (1 + (s / 6)) * 4096 + (s % 6) * 640
+}
+
+fn zeroRegion(p: ptr, nbytes: int) {
+    var z = array(4096, byte(0))
+    var pos = 0
+    while pos < nbytes {
+        let rem = nbytes - pos
+        let step = if rem < 4096 { rem } else { 4096 }
+        copyIn(p, pos, &z, step)
+        pos += step
+    }
+}
+
+fn readCStringAt(p: ptr, startOff: int, maxOff: int): str {
+    var cur = startOff
+    var bytes: []byte = []
+    while cur < maxOff {
+        let b = rawGetU8(p, cur)
+        if b == byte(0) { break }
+        append(mut &bytes, b)
+        cur += 1
+    }
+    return strFromBytes(&bytes)
+}
+
+// ---------------------------------------------------------------- POSIX flock & fcntl Lock Manager
+
+const MAX_FLOCK_ENTRIES: int = 512
+const MAX_FCNTL_LOCKS: int   = 512
+const MAX_LOCK_WAITERS: int  = 256
+
+type FlockEntry = value record {
+    used: bool
+    lockType: u32
+    fd: u16
+    ino: u32
+    pid: u32
+}
+
+type FcntlLockEntry = value record {
+    used: bool
+    lockType: u32
+    ino: u32
+    pid: u32
+    start: u64
+    end: u64
+}
+
+type LockWaiterEntry = value record {
+    used: bool
+    isFlock: bool
+    fd: u16
+    ino: u32
+    pid: u32
+    opOrType: u32
+    start: u64
+    end: u64
+    waitToken: u64
+    seq: u64
+}
+
+type LockManager = record {
+    flocks: []FlockEntry
+    fcntls: []FcntlLockEntry
+    waiters: []LockWaiterEntry
+    waiterSeq: u64
+}
+
+fn newLockManager(): LockManager {
+    var flocks: []FlockEntry = withCapacity(MAX_FLOCK_ENTRIES)
+    for _ in 0..MAX_FLOCK_ENTRIES {
+        append(mut &flocks, FlockEntry{used: false, lockType: u32(0), fd: u16(0), ino: u32(0), pid: u32(0)})
+    }
+    var fcntls: []FcntlLockEntry = withCapacity(MAX_FCNTL_LOCKS)
+    for _ in 0..MAX_FCNTL_LOCKS {
+        append(mut &fcntls, FcntlLockEntry{used: false, lockType: u32(0), ino: u32(0), pid: u32(0), start: u64(0), end: u64(0)})
+    }
+    var waiters: []LockWaiterEntry = withCapacity(MAX_LOCK_WAITERS)
+    for _ in 0..MAX_LOCK_WAITERS {
+        append(mut &waiters, LockWaiterEntry{
+            used: false, isFlock: false, fd: u16(0), ino: u32(0), pid: u32(0),
+            opOrType: u32(0), start: u64(0), end: u64(0), waitToken: u64(0), seq: u64(0)
+        })
+    }
+    return LockManager{
+        flocks: flocks,
+        fcntls: fcntls,
+        waiters: waiters,
+        waiterSeq: u64(0)
+    }
+}
+
+fn pushWakeToken(shmPtr: ptr, tok: u64) {
+    if isNull(shmPtr) || tok == u64(0) { return }
+    let h = rawGetU32(shmPtr, LEXFS_CTRL_OFF + 16)
+    let t = rawGetU32(shmPtr, LEXFS_CTRL_OFF + 20)
+    if (t -% h) >= u32(64) { return }
+    let slot = int(t & u32(63))
+    rawPutU64(shmPtr, LEXFS_CTRL_OFF + 320 + slot * 8, tok)
+    rawPutU32(shmPtr, LEXFS_CTRL_OFF + 20, t +% u32(1))
+}
+
+fn (lm: &LockManager) flockHasConflict(ino: u32, pid: u32, fd: u16, reqType: u32): bool {
+    for i in 0..len(lm.flocks) {
+        let e = &lm.flocks[i]
+        if !e.used || e.ino != ino { continue }
+        if e.pid == pid && e.fd == fd { continue }
+        if reqType == LOCK_EX_FL || e.lockType == LOCK_EX_FL {
+            return true
+        }
+    }
+    return false
+}
+
+fn (lm: mut &LockManager) flockApply(ino: u32, pid: u32, fd: u16, op: u32): int {
+    if (op & LOCK_UN_FL) != u32(0) {
+        for i in 0..len(lm.flocks) {
+            if lm.flocks[i].used && lm.flocks[i].ino == ino && lm.flocks[i].pid == pid && lm.flocks[i].fd == fd {
+                lm.flocks[i].used = false
+            }
+        }
+        return 0
+    }
+    let base = op & u32(3)
+    if base != LOCK_SH_FL && base != LOCK_EX_FL { return -EINVAL }
+    if lm.flockHasConflict(ino, pid, fd, base) { return -EAGAIN }
+    var empty = -1
+    for i in 0..len(lm.flocks) {
+        if lm.flocks[i].used && lm.flocks[i].ino == ino && lm.flocks[i].pid == pid && lm.flocks[i].fd == fd {
+            lm.flocks[i].lockType = base
+            return 0
+        }
+        if !lm.flocks[i].used && empty < 0 { empty = i }
+    }
+    if empty < 0 { return -ENOLCK }
+    lm.flocks[empty] = FlockEntry{used: true, lockType: base, fd: fd, ino: ino, pid: pid}
+    return 0
+}
+
+fn (lm: &LockManager) fcntlFindConflict(ino: u32, pid: u32, lType: u32, start: u64, end: u64): Option[FcntlLockEntry] {
+    for i in 0..len(lm.fcntls) {
+        let e = &lm.fcntls[i]
+        if !e.used || e.ino != ino || e.pid == pid { continue }
+        if e.end < start || e.start > end { continue }
+        if lType == F_WRLCK_TP || e.lockType == F_WRLCK_TP {
+            return Some(lm.fcntls[i])
+        }
+    }
+    return None
+}
+
+fn (lm: mut &LockManager) fcntlInsertPiece(ino: u32, pid: u32, lType: u32, start: u64, end: u64): int {
+    for i in 0..len(lm.fcntls) {
+        if !lm.fcntls[i].used || lm.fcntls[i].ino != ino || lm.fcntls[i].pid != pid || lm.fcntls[i].lockType != lType {
+            continue
+        }
+        if lm.fcntls[i].end != fmt.BTRFS_MAX_U64 && lm.fcntls[i].end + u64(1) == start {
+            lm.fcntls[i].end = end
+            return 0
+        }
+        if end != fmt.BTRFS_MAX_U64 && end + u64(1) == lm.fcntls[i].start {
+            lm.fcntls[i].start = start
+            return 0
+        }
+    }
+    for i in 0..len(lm.fcntls) {
+        if !lm.fcntls[i].used {
+            lm.fcntls[i] = FcntlLockEntry{used: true, lockType: lType, ino: ino, pid: pid, start: start, end: end}
+            return 0
+        }
+    }
+    return -ENOLCK
+}
+
+fn (lm: mut &LockManager) fcntlApplyRange(ino: u32, pid: u32, lType: u32, start: u64, end: u64): int {
+    if lType != F_UNLCK_TP {
+        match lm.fcntlFindConflict(ino, pid, lType, start, end) {
+            Some(_) { return -EAGAIN }
+            None    {}
+        }
+    }
+    for i in 0..len(lm.fcntls) {
+        if !lm.fcntls[i].used || lm.fcntls[i].ino != ino || lm.fcntls[i].pid != pid { continue }
+        if lm.fcntls[i].end < start || lm.fcntls[i].start > end { continue }
+        let os = lm.fcntls[i].start
+        let oe = lm.fcntls[i].end
+        let ot = lm.fcntls[i].lockType
+        if os < start && oe > end {
+            lm.fcntls[i].end = start - u64(1)
+            let rc = lm.fcntlInsertPiece(ino, pid, ot, end + u64(1), oe)
+            if rc != 0 { return rc }
+        } else if os < start {
+            lm.fcntls[i].end = start - u64(1)
+        } else if oe > end {
+            lm.fcntls[i].start = end + u64(1)
+        } else {
+            lm.fcntls[i].used = false
+        }
+    }
+    if lType != F_UNLCK_TP {
+        return lm.fcntlInsertPiece(ino, pid, lType, start, end)
+    }
+    return 0
+}
+
+fn (lm: mut &LockManager) enqueueWaiter(
+    isFlock: bool, ino: u32, pid: u32, fd: u16,
+    opOrType: u32, start: u64, end: u64, tok: u64
+): int {
+    for i in 0..len(lm.waiters) {
+        if !lm.waiters[i].used {
+            lm.waiterSeq += u64(1)
+            lm.waiters[i] = LockWaiterEntry{
+                used: true,
+                isFlock: isFlock,
+                fd: fd,
+                ino: ino,
+                pid: pid,
+                opOrType: opOrType,
+                start: start,
+                end: end,
+                waitToken: tok,
+                seq: lm.waiterSeq
+            }
+            return 0
+        }
+    }
+    return -ENOLCK
+}
+
+fn (lm: mut &LockManager) wakeEligibleWaiters(shmPtr: ptr, ino: u32) {
+    var skipped = array(len(lm.waiters), false)
+    while true {
+        var best = -1
+        var bestSeq = fmt.BTRFS_MAX_U64
+        for i in 0..len(lm.waiters) {
+            let w = &lm.waiters[i]
+            if !w.used || skipped[i] { continue }
+            if ino != u32(0) && w.ino != ino { continue }
+            if w.seq < bestSeq {
+                bestSeq = w.seq
+                best = i
+            }
+        }
+        if best < 0 { break }
+        let w = lm.waiters[best]
+        let rc = if w.isFlock {
+            lm.flockApply(w.ino, w.pid, w.fd, w.opOrType)
+        } else {
+            lm.fcntlApplyRange(w.ino, w.pid, w.opOrType, w.start, w.end)
+        }
+        if rc == 0 {
+            lm.waiters[best].used = false
+            pushWakeToken(shmPtr, w.waitToken)
+        } else {
+            skipped[best] = true
+        }
+    }
+}
+
+fn (lm: mut &LockManager) handleCloseInode(shmPtr: ptr, ino: u32, pid: u32, fd: u16, flags: u32, ofdTok: u32) {
+    if ofdTok != u32(0) {
+        for i in 0..len(lm.waiters) {
+            if lm.waiters[i].used && lm.waiters[i].pid == ofdTok {
+                lm.waiters[i].used = false
+            }
+        }
+    }
+    for i in 0..len(lm.fcntls) {
+        if lm.fcntls[i].used && lm.fcntls[i].ino == ino && lm.fcntls[i].pid == pid {
+            lm.fcntls[i].used = false
+        }
+    }
+    for i in 0..len(lm.flocks) {
+        if !lm.flocks[i].used || lm.flocks[i].ino != ino { continue }
+        if ofdTok != u32(0) && lm.flocks[i].pid == ofdTok {
+            lm.flocks[i].used = false
+            continue
+        }
+        if lm.flocks[i].pid == pid && ((flags & u32(1)) == u32(0) || lm.flocks[i].fd == fd) {
+            lm.flocks[i].used = false
+        }
+    }
+    lm.wakeEligibleWaiters(shmPtr, ino)
+}
+
+fn (lm: mut &LockManager) handleProcExit(shmPtr: ptr, pid: u32) {
+    if pid == u32(0) { return }
+    for i in 0..len(lm.waiters) {
+        if lm.waiters[i].used && lm.waiters[i].pid == pid { lm.waiters[i].used = false }
+    }
+    for i in 0..len(lm.fcntls) {
+        if lm.fcntls[i].used && lm.fcntls[i].pid == pid { lm.fcntls[i].used = false }
+    }
+    for i in 0..len(lm.flocks) {
+        if lm.flocks[i].used && lm.flocks[i].pid == pid { lm.flocks[i].used = false }
+    }
+    lm.wakeEligibleWaiters(shmPtr, u32(0))
+}
+
+fn (lm: mut &LockManager) handleCancelWait(tok: u64) {
+    if tok == u64(0) { return }
+    for i in 0..len(lm.waiters) {
+        if lm.waiters[i].used && lm.waiters[i].waitToken == tok {
+            lm.waiters[i].used = false
+        }
+    }
+}
+
+fn mapFsErr[T](r: Result[T, fmt.BtrfsError]): Result[T, int] {
+    match r {
+        Ok(v)  { return Ok(v) }
+        Err(e) { return Err(-e.errno()) }
+    }
+}
+
+fn checkMutatedRc(rc: int): Result[Unit, int] {
+    if rc != 0 { return Err(rc) }
+    return Ok(Unit{})
+}
+
+type FcntlRange = value record {
+    start: u64
+    end: u64
+}
+
+fn fcntlComputeRange(
+    fs: mut &bread.BtrfsFs,
+    ino: u32,
+    whence: u32,
+    lStart: int,
+    lLen: int,
+    curOff: u64
+): Result[FcntlRange, int] {
+    var base = 0
+    if whence == u32(0) {
+        base = 0
+    } else if whence == u32(1) {
+        base = int(curOff)
+    } else if whence == u32(2) {
+        let st = try mapFsErr(fs.statVino(ino))
+        base = int(st.size)
+    } else {
+        return Err(-EINVAL)
+    }
+    let off = base + lStart
+    if lLen >= 0 {
+        if off < 0 { return Err(-EINVAL) }
+        let s = u64(off)
+        let e = if lLen == 0 { fmt.BTRFS_MAX_U64 } else { s + u64(lLen) - u64(1) }
+        return Ok(FcntlRange{start: s, end: e})
+    }
+    let sSigned = off + lLen
+    if sSigned < 0 || off < sSigned + 1 {
+        return Err(-EINVAL)
+    }
+    return Ok(FcntlRange{start: u64(sSigned), end: u64(off - 1)})
+}
+
+// ---------------------------------------------------------------- Request Credentials, DAC & Path Resolution
+
+type ReqCreds = record {
+    uid: u32
+    gid: u32
+    suppGids: []u32
+    worldX: bool
+}
+
+fn (c: &ReqCreds) hasGid(gid: u32): bool {
+    if gid == c.gid { return true }
+    for i in 0..len(c.suppGids) {
+        if c.suppGids[i] == gid { return true }
+    }
+    return false
+}
+
+fn dacCheckStat(c: &ReqCreds, st: &bread.BtrfsStat, wantRwx: u32): bool {
+    if wantRwx == u32(0) { return true }
+    if c.uid == u32(0) {
+        if (wantRwx & u32(1)) != u32(0) &&
+           (st.mode & fmt.S_IFMT) != fmt.S_IFDIR &&
+           (st.mode & u32(0x49)) == u32(0) {
+            return false
+        }
+        return true
+    }
+    let shift = if c.uid == st.uid {
+        6
+    } else if c.hasGid(st.gid) {
+        3
+    } else {
+        0
+    }
+    let perms = (st.mode >> shift) & u32(7)
+    return (perms & wantRwx) == wantRwx
+}
+
+fn dacCheckVino(fs: mut &bread.BtrfsFs, c: &ReqCreds, vino: u32, wantRwx: u32): int {
+    match fs.statVino(vino) {
+        Ok(st) { return if dacCheckStat(c, &st, wantRwx) { 0 } else { -EACCES } }
+        Err(e) { return -e.errno() }
+    }
+}
+
+fn traverseCheckVino(fs: mut &bread.BtrfsFs, c: mut &ReqCreds, vino: u32): int {
+    match fs.statVino(vino) {
+        Ok(st) {
+            if (st.mode & u32(0x49)) != u32(0x49) {
+                c.worldX = false
+            }
+            return if dacCheckStat(c, &st, u32(1)) { 0 } else { -EACCES }
+        }
+        Err(e) { return -e.errno() }
+    }
+}
+
+fn stickyCheck(fs: mut &bread.BtrfsFs, c: &ReqCreds, dirVino: u32, targetVino: u32): int {
+    if c.uid == u32(0) { return 0 }
+    match fs.statVino(dirVino) {
+        Ok(dSt) {
+            if (dSt.mode & u32(0x200)) == u32(0) || c.uid == dSt.uid {
+                return 0
+            }
+        }
+        Err(e) { return -e.errno() }
+    }
+    match fs.statVino(targetVino) {
+        Ok(tSt) { return if c.uid == tSt.uid { 0 } else { -EACCES } }
+        Err(e)  { return -e.errno() }
+    }
+}
+
+fn xattrPermCheck(fs: mut &bread.BtrfsFs, c: &ReqCreds, vino: u32, nameOpt: Option[str], isWrite: bool): int {
+    var st = bread.BtrfsStat{
+        vino: u32(0), rootId: u64(0), stDev: u64(0), stDevMinor: u32(0), stIno64: u64(0),
+        mode: u32(0), nlink: u32(0), uid: u32(0), gid: u32(0), rdev: u64(0),
+        size: u64(0), blocks512: u64(0), flags: u64(0), generation: u64(0),
+        atimeSec: u64(0), atimeNsec: u32(0), mtimeSec: u64(0), mtimeNsec: u32(0),
+        ctimeSec: u64(0), ctimeNsec: u32(0), otimeSec: u64(0), otimeNsec: u32(0),
+        subvolReadOnly: false
+    }
+    match fs.statVino(vino) {
+        Ok(s)  { st = s }
+        Err(e) { return -e.errno() }
+    }
+    match nameOpt {
+        Some(nm) {
+            if len(nm) == 0 { return -EINVAL }
+            if strings.startsWith(&nm, "trusted.") ||
+               strings.startsWith(&nm, "security.") ||
+               strings.startsWith(&nm, "system.") {
+                if nm == "system.posix_acl_access" || nm == "system.posix_acl_default" {
+                    return if c.uid == u32(0) { 0 } else { -EPERM }
+                }
+                let pfxLen = if strings.startsWith(&nm, "trusted.") { 8 }
+                             else if strings.startsWith(&nm, "security.") { 9 }
+                             else { 7 }
+                if len(nm) <= pfxLen { return -EINVAL }
+                if len(nm) - pfxLen > 255 { return -ERANGE }
+                return if c.uid == u32(0) { 0 } else { -EPERM }
+            }
+            if strings.startsWith(&nm, "user.") {
+                if len(nm) <= 5 { return -EINVAL }
+                if len(nm) - 5 > 255 { return -ERANGE }
+                let ft = st.mode & fmt.S_IFMT
+                if ft != fmt.S_IFREG && ft != fmt.S_IFDIR {
+                    return if isWrite { -EPERM } else { -ENODATA }
+                }
+                if isWrite {
+                    if c.uid != u32(0) && c.uid != st.uid { return -EPERM }
+                    if !dacCheckStat(c, &st, u32(2)) { return -EACCES }
+                } else {
+                    if !dacCheckStat(c, &st, u32(4)) { return -EACCES }
+                }
+                return 0
+            }
+            return -EOPNOTSUPP
+        }
+        None {
+            return if dacCheckStat(c, &st, u32(4)) { 0 } else { -EACCES }
+        }
+    }
+}
+
+fn splitNonEmptySlashes(s: &str): []str {
+    var out: []str = []
+    for part in strings.split(s, "/") {
+        if len(part) > 0 {
+            append(mut &out, part.clone())
+        }
+    }
+    return out
+}
+
+type RelAnchor = value record {
+    vino: u32
+    depth: int
+}
+
+fn resolveRelDirAnchor(fs: mut &bread.BtrfsFs, c: mut &ReqCreds, rel: &str): Result[RelAnchor, int] {
+    var cur = bread.BTRFS_MOUNT_ROOT_VINO
+    var depth = 0
+    let comps = splitNonEmptySlashes(rel)
+    for i in 0..len(comps) {
+        let comp = &comps[i]
+        if comp == "." { continue }
+        let trc = traverseCheckVino(fs, c, cur)
+        if trc != 0 { return Err(trc) }
+        if len(comp) > 255 { return Err(-ENAMETOOLONG) }
+        let nextV = try mapFsErr(fs.lookupOneInDir(cur, comp))
+        let nSt = try mapFsErr(fs.statVino(nextV))
+        if (nSt.mode & fmt.S_IFMT) != fmt.S_IFDIR {
+            return Err(-ENOTDIR)
+        }
+        cur = nextV
+        depth += 1
+    }
+    return Ok(RelAnchor{vino: cur, depth: depth})
+}
+
+fn stripMountPrefix(mountPoint: &str, absTarget: &str): Option[str] {
+    if mountPoint == "/" {
+        if len(absTarget) > 0 && absTarget[0] == '/' {
+            return Some(strings.substr(absTarget, 1, len(absTarget)))
+        }
+        return Some(absTarget.clone())
+    }
+    if absTarget == mountPoint {
+        return Some("")
+    }
+    let mpSlash = mountPoint + "/"
+    if strings.startsWith(absTarget, &mpSlash) {
+        return Some(strings.substr(absTarget, len(mpSlash), len(absTarget)))
+    }
+    return None
+}
+
+fn resolvePathFull(
+    fs: mut &bread.BtrfsFs,
+    c: mut &ReqCreds,
+    mountPoint: &str,
+    anchorRel: &str,
+    anchorInMnt: bool,
+    path: &str,
+    followLast: bool,
+    resolveFlags: u32
+): Result[u32, int] {
+    if len(path) >= LEXFS_PATH_MAX {
+        return Err(-ENAMETOOLONG)
+    }
+    var anchorVino = bread.BTRFS_MOUNT_ROOT_VINO
+    var anchorDepth = -1
+    if resolveFlags != u32(0) && anchorInMnt {
+        if len(anchorRel) > 0 {
+            let anc = try resolveRelDirAnchor(fs, c, anchorRel)
+            anchorVino = anc.vino
+            anchorDepth = anc.depth
+        } else {
+            anchorVino = bread.BTRFS_MOUNT_ROOT_VINO
+            anchorDepth = 0
+        }
+    }
+
+    var cur = if resolveFlags != u32(0) && anchorInMnt {
+        anchorVino
+    } else {
+        bread.BTRFS_MOUNT_ROOT_VINO
+    }
+    var curDepth = if resolveFlags != u32(0) && anchorInMnt {
+        anchorDepth
+    } else {
+        0
+    }
+
+    let startSt = try mapFsErr(fs.statVino(cur))
+    let startDev = startSt.stDev
+
+    var trailingSlash = len(path) > 0 && path[len(path) - 1] == '/'
+    var queue = splitNonEmptySlashes(path)
+    if len(queue) == 0 {
+        return Ok(cur)
+    }
+
+    var qPos = 0
+    var hops = 0
+    while qPos < len(queue) {
+        let trc = traverseCheckVino(fs, c, cur)
+        if trc != 0 { return Err(trc) }
+
+        let comp = queue[qPos].clone()
+        qPos += 1
+        let isLast = qPos == len(queue)
+        if len(comp) > 255 {
+            return Err(-ENAMETOOLONG)
+        }
+
+        if comp == "." {
+            if isLast { break }
+            continue
+        }
+
+        if comp == ".." {
+            if resolveFlags != u32(0) {
+                if anchorInMnt && curDepth <= anchorDepth {
+                    if (resolveFlags & u32(0x08)) != u32(0) { return Err(-EXDEV) }
+                    if (resolveFlags & u32(0x10)) != u32(0) {
+                        if isLast { break }
+                        continue
+                    }
+                }
+                if curDepth <= 0 {
+                    return Err(-EXDEV)
+                }
+            }
+            let pVino = try mapFsErr(fs.lookupOneInDir(cur, ".."))
+            if (resolveFlags & u32(0x01)) != u32(0) {
+                let pSt = try mapFsErr(fs.statVino(pVino))
+                if pSt.stDev != startDev { return Err(-EXDEV) }
+            }
+            cur = pVino
+            if curDepth > 0 { curDepth -= 1 }
+            continue
+        }
+
+        let nextVino = try mapFsErr(fs.lookupOneInDir(cur, &comp))
+        let nextSt = try mapFsErr(fs.statVino(nextVino))
+        if (resolveFlags & u32(0x01)) != u32(0) && nextSt.stDev != startDev {
+            return Err(-EXDEV)
+        }
+
+        if (nextSt.mode & fmt.S_IFMT) == fmt.S_IFLNK && (!isLast || followLast || trailingSlash) {
+            if (resolveFlags & u32(0x04)) != u32(0) {
+                return Err(-ELOOP)
+            }
+            hops += 1
+            if hops > 32 {
+                return Err(-ELOOP)
+            }
+            let tgtBytes = try mapFsErr(fs.readlinkVino(nextVino))
+            let tgt = strFromBytes(&tgtBytes)
+            if len(tgt) == 0 {
+                return Err(-ENOENT)
+            }
+            if isLast && len(tgt) > 0 && tgt[len(tgt) - 1] == '/' {
+                trailingSlash = true
+            }
+            var symParts: []str = []
+            if tgt[0] == '/' {
+                if (resolveFlags & u32(0x09)) != u32(0) {
+                    return Err(-EXDEV)
+                }
+                if (resolveFlags & u32(0x10)) != u32(0) && anchorInMnt {
+                    cur = anchorVino
+                    curDepth = anchorDepth
+                    symParts = splitNonEmptySlashes(&tgt)
+                } else {
+                    match stripMountPrefix(mountPoint, &tgt) {
+                        Some(relTgt) {
+                            cur = bread.BTRFS_MOUNT_ROOT_VINO
+                            curDepth = 0
+                            symParts = splitNonEmptySlashes(&relTgt)
+                        }
+                        None { return Err(-ENOENT) }
+                    }
+                }
+            } else {
+                symParts = splitNonEmptySlashes(&tgt)
+            }
+
+            var merged: []str = withCapacity(len(symParts) + (len(queue) - qPos))
+            for i in 0..len(symParts) { append(mut &merged, symParts[i].clone()) }
+            for i in qPos..len(queue) { append(mut &merged, queue[i].clone()) }
+            queue = merged
+            qPos = 0
+            if len(queue) == 0 {
+                if trailingSlash {
+                    let cSt = try mapFsErr(fs.statVino(cur))
+                    if (cSt.mode & fmt.S_IFMT) != fmt.S_IFDIR { return Err(-ENOTDIR) }
+                }
+                break
+            }
+            continue
+        }
+
+        if !isLast || trailingSlash {
+            if (nextSt.mode & fmt.S_IFMT) != fmt.S_IFDIR {
+                return Err(-ENOTDIR)
+            }
+        }
+        cur = nextVino
+        if !isLast {
+            curDepth += 1
+        }
+    }
+
+    return Ok(cur)
+}
+
+type ResolvedParentBase = value record {
+    parentVino: u32
+    base: str
+}
+
+fn resolveParentAndBase(
+    fs: mut &bread.BtrfsFs,
+    c: mut &ReqCreds,
+    mountPoint: &str,
+    anchorRel: &str,
+    anchorInMnt: bool,
+    path: &str,
+    resolveFlags: u32
+): Result[ResolvedParentBase, int] {
+    if len(path) >= LEXFS_PATH_MAX {
+        return Err(-ENAMETOOLONG)
+    }
+    var trimmed = path.clone()
+    while len(trimmed) > 0 && trimmed[len(trimmed) - 1] == '/' {
+        trimmed = strings.substr(&trimmed, 0, len(trimmed) - 1)
+    }
+    if len(trimmed) == 0 {
+        return Err(-EINVAL)
+    }
+    var lastSlash = -1
+    for i in 0..len(trimmed) {
+        if trimmed[i] == '/' { lastSlash = i }
+    }
+    var parentPath = ""
+    var base = ""
+    if lastSlash < 0 {
+        base = trimmed.clone()
+    } else {
+        parentPath = strings.substr(&trimmed, 0, lastSlash)
+        base = strings.substr(&trimmed, lastSlash + 1, len(trimmed))
+    }
+    if base == "." || base == ".." {
+        return Err(-EINVAL)
+    }
+    if len(base) > 255 {
+        return Err(-ENAMETOOLONG)
+    }
+    let pVino = if lastSlash < 0 && resolveFlags == u32(0) {
+        bread.BTRFS_MOUNT_ROOT_VINO
+    } else {
+        try resolvePathFull(fs, c, mountPoint, anchorRel, anchorInMnt, &parentPath, true, resolveFlags)
+    }
+    let pSt = try mapFsErr(fs.statVino(pVino))
+    if (pSt.mode & fmt.S_IFMT) != fmt.S_IFDIR {
+        return Err(-ENOTDIR)
+    }
+    return Ok(ResolvedParentBase{parentVino: pVino, base: base})
+}
+
+// ---------------------------------------------------------------- SHM Metadata & Statfs Writers
+
+fn writeStatToPath2(sh: ptr, st: &bread.BtrfsStat) {
+    let p2Off = 352
+    rawPutU64(sh, p2Off + 0, st.atimeSec)
+    rawPutU64(sh, p2Off + 8, st.mtimeSec)
+    rawPutU64(sh, p2Off + 16, st.ctimeSec)
+    rawPutU32(sh, p2Off + 24, st.atimeNsec)
+    rawPutU32(sh, p2Off + 28, st.mtimeNsec)
+    rawPutU32(sh, p2Off + 32, st.ctimeNsec)
+    rawPutU32(sh, p2Off + 36, LEXFS_STAT_TIMES_MAGIC)
+    let ft = st.mode & fmt.S_IFMT
+    let rdev = if ft == fmt.S_IFCHR || ft == fmt.S_IFBLK { st.rdev } else { u64(0) }
+    rawPutU64(sh, p2Off + 40, rdev)
+    rawPutU32(sh, p2Off + 48, LEXFS_STAT_EXT64_MAGIC)
+    rawPutU32(sh, p2Off + 52, u32(0))
+    rawPutU64(sh, p2Off + 56, st.stDev)
+    rawPutU64(sh, p2Off + 64, st.stIno64)
+}
+
+fn writeStatfsToShm(shmPtr: ptr, fs: &bread.BtrfsFs) {
+    let sf = fs.statfsInfo()
+    let base = LEXFS_STATFS_OFF
+    rawPutU32(shmPtr, base + 0, LEXFS_STATFS_MAGIC)
+    rawPutU32(shmPtr, base + 4, u32(255))
+    rawPutU64(shmPtr, base + 8, sf.fType)
+    rawPutU64(shmPtr, base + 16, sf.bsize)
+    rawPutU64(shmPtr, base + 24, sf.blocks)
+    rawPutU64(shmPtr, base + 32, sf.bfree)
+    rawPutU64(shmPtr, base + 40, sf.bavail)
+    rawPutU64(shmPtr, base + 48, u64(0))
+    rawPutU64(shmPtr, base + 56, u64(0))
+    rawPutU32(shmPtr, base + 64, fmt.getU32LE(&sf.fsid[..], 0))
+    rawPutU32(shmPtr, base + 68, fmt.getU32LE(&sf.fsid[..], 4))
+    rawPutU64(shmPtr, base + 72, sf.bsize)
+}
+
+fn writeCacheTelemetryToHdr(hdrPtr: ptr, fs: &bread.BtrfsFs) {
+    rawPutU64(hdrPtr, 608, fs.pageCache.cacheBytes)
+    rawPutU64(hdrPtr, 616, fs.pageCache.cacheHits)
+    rawPutU64(hdrPtr, 624, fs.pageCache.cacheMisses)
+    rawPutU64(hdrPtr, 632, fs.pageCache.pinnedRoPages)
+}
+
+// ---------------------------------------------------------------- Daemon Runtime State & Request Dispatcher
+
+type DaemonCtx = record {
+    fs: bread.BtrfsFs
+    locks: LockManager
+    mountPoint: str
+    syncAlways: bool
+    shmPtr: ptr
+    pathArenaBase: u64
+    dataArenaBase: u64
+    bulkWrBase: u64
+    bulkRdBase: u64
+    dirtyOps: int
+    dirtyBytes: u64
+}
+
+fn (d: mut &DaemonCtx) unwrittenCount(): u32 {
+    if !d.fs.we.activeTx && d.dirtyOps == 0 && d.dirtyBytes == u64(0) {
+        return u32(0)
+    }
+    let pages = int((d.dirtyBytes + u64(4095)) / u64(4096))
+    let tot = d.dirtyOps + pages
+    if tot <= 0 { return u32(1) }
+    if tot > 0x7fff_ffff { return u32(0x7fff_ffff) }
+    return u32(tot)
+}
+
+fn (d: mut &DaemonCtx) refreshUnwrittenAndStatfs() {
+    writeStatfsToShm(d.shmPtr, &d.fs)
+    rawPutU32(d.shmPtr, LEXFS_UNWRITTEN_OFF, d.unwrittenCount())
+}
+
+fn (d: mut &DaemonCtx) commitDirtyNow(): int {
+    if !d.fs.dev.writable {
+        return 0
+    }
+    if !d.fs.we.activeTx && d.dirtyOps == 0 && d.dirtyBytes == u64(0) {
+        return 0
+    }
+    match d.fs.syncFs() {
+        Ok(_) {
+            d.dirtyOps = 0
+            d.dirtyBytes = u64(0)
+            d.refreshUnwrittenAndStatfs()
+            return 0
+        }
+        Err(e) {
+            return -e.errno()
+        }
+    }
+}
+
+fn (d: mut &DaemonCtx) noteMutated(addedBytes: u64, forceFlush: bool): int {
+    d.dirtyOps += 1
+    d.dirtyBytes += addedBytes
+    d.refreshUnwrittenAndStatfs()
+    if d.syncAlways || forceFlush ||
+       d.dirtyOps >= AUTO_COMMIT_MAX_OPS ||
+       d.dirtyBytes >= AUTO_COMMIT_MAX_BYTES {
+        return d.commitDirtyNow()
+    }
+    return 0
+}
+
+fn extractSlotPath(sh: ptr, hdrPathOff: int, pagePtr: ptr, version: u32, rawLen: u32): str {
+    var l = int(rawLen)
+    if l <= 0 { return "" }
+    if version >= LEXFS_SHM_VERSION_V4 {
+        if l >= LEXFS_PATH_MAX { l = LEXFS_PATH_MAX - 1 }
+        var buf = array(l, byte(0))
+        if l <= 255 || isNull(pagePtr) {
+            copyOut(mut &buf, sh, hdrPathOff, l)
+        } else {
+            copyOut(mut &buf, pagePtr, 0, l)
+        }
+        var actual = l
+        for i in 0..l {
+            if buf[i] == byte(0) { actual = i; break }
+        }
+        return strFromBytes(&buf[0..actual])
+    }
+    if l > 255 { l = 255 }
+    var sBuf = array(l, byte(0))
+    copyOut(mut &sBuf, sh, hdrPathOff, l)
+    var act = l
+    for i in 0..l {
+        if sBuf[i] == byte(0) { act = i; break }
+    }
+    return strFromBytes(&sBuf[0..act])
+}
+
+fn hasCallerCreds(op: u32, flags: u32): bool {
+    if op == OP_FLOCK || op == OP_FCNTL_LK || op == OP_CLOSE_INODE ||
+       op == OP_FS_PROC_EXIT || op == OP_FS_CANCEL_WAIT ||
+       op == OP_READ || op == OP_WRITE || op == OP_SHUTDOWN ||
+       op == OP_GET_CACHE_PAGES || op == OP_SHRINK_CACHE ||
+       op == OP_SYNC || op == OP_POLL {
+        return false
+    }
+    if op == OP_BUILD_DIR_PATH {
+        return (flags & u32(1)) != u32(0)
+    }
+    return true
+}
+
+fn extractSuppGids(sh: ptr, op: u32, flags: u32): []u32 {
+    if !hasCallerCreds(op, flags) { return [] }
+    let sc = rawGetI64(sh, 56)
+    if sc <= 0 || sc > 16 { return [] }
+    let rIno  = rawGetU32(sh, 64)
+    let rMode = rawGetU32(sh, 68)
+    let rSize = rawGetU64(sh, 72)
+    let rNl   = rawGetU32(sh, 80)
+    let rDl   = rawGetU32(sh, 84)
+    let rCur  = rawGetU64(sh, 88)
+    let all16: []u32 = [
+        rIno & u32(0xffff), (rIno >> 16) & u32(0xffff),
+        rMode & u32(0xffff), (rMode >> 16) & u32(0xffff),
+        u32(rSize & u64(0xffff)), u32((rSize >> 16) & u64(0xffff)),
+        u32((rSize >> 32) & u64(0xffff)), u32((rSize >> 48) & u64(0xffff)),
+        rNl & u32(0xffff), (rNl >> 16) & u32(0xffff),
+        rDl & u32(0xffff), (rDl >> 16) & u32(0xffff),
+        u32(rCur & u64(0xffff)), u32((rCur >> 16) & u64(0xffff)),
+        u32((rCur >> 32) & u64(0xffff)), u32((rCur >> 48) & u64(0xffff))
+    ]
+    var out: []u32 = withCapacity(sc)
+    for i in 0..sc {
+        append(mut &out, all16[i])
+    }
+    return out
+}
+
+fn (d: mut &DaemonCtx) handleSlot(slot: int) {
+    let sh = ptrAdd(u64(ptrToInt(d.shmPtr)), slotHdrOffset(slot))
+    let path1Ptr = ptrAdd(d.pathArenaBase, slot * LEXFS_PATH_SLOT_SPAN)
+    let path2Ptr = ptrAdd(d.pathArenaBase, slot * LEXFS_PATH_SLOT_SPAN + 4096)
+    let dataPtr  = ptrAdd(d.dataArenaBase, slot * LEXFS_DATA_SLOT_SPAN)
+    let bulkWrPtr = ptrAdd(d.bulkWrBase, slot * LEXFS_BULK_MAX)
+    let bulkRdPtr = ptrAdd(d.bulkRdBase, slot * LEXFS_BULK_MAX)
+
+    let version      = rawGetU32(sh, 4)
+    let op           = rawGetU32(sh, 12)
+    let flags        = rawGetU32(sh, 16)
+    let reqIno       = rawGetU32(sh, 20)
+    let offset       = rawGetU64(sh, 24)
+    let length       = rawGetU64(sh, 32)
+    let mode         = rawGetU32(sh, 40)
+    let pathLenRaw   = rawGetU32(sh, 44)
+    let path2LenRaw  = rawGetU32(sh, 48)
+    let pad0         = rawGetU32(sh, 52)
+    let inCacheBytes = rawGetU64(sh, 608)
+    let inCacheHits  = rawGetU64(sh, 616)
+    let inCacheMiss  = rawGetU64(sh, 624)
+
+    let p1 = extractSlotPath(sh, 96, path1Ptr, version, pathLenRaw)
+    let p2 = extractSlotPath(sh, 352, path2Ptr, version, path2LenRaw)
+    let suppGids = extractSuppGids(sh, op, flags)
+
+    // Clear response fields BEFORE dispatching
+    rawPutI64(sh, 56, 0)
+    rawPutU32(sh, 64, u32(0))
+    rawPutU32(sh, 68, u32(0))
+    rawPutU64(sh, 72, u64(0))
+    rawPutU32(sh, 80, u32(0))
+    rawPutU32(sh, 84, u32(0))
+    rawPutU64(sh, 88, u64(0))
+
+    let reqUid = if !hasCallerCreds(op, flags) {
+        u32(0)
+    } else if op == OP_IOCTL {
+        u32(inCacheBytes & u64(0xffff))
+    } else {
+        pad0 & u32(0xffff)
+    }
+    let reqGid = if !hasCallerCreds(op, flags) {
+        u32(0)
+    } else if op == OP_IOCTL {
+        u32((inCacheBytes >> 16) & u64(0xffff))
+    } else {
+        (pad0 >> 16) & u32(0xffff)
+    }
+
+    var creds = ReqCreds{
+        uid: reqUid,
+        gid: reqGid,
+        suppGids: suppGids,
+        worldX: true
+    }
+
+    match d.dispatchOp(
+        sh, dataPtr, bulkWrPtr, bulkRdPtr,
+        op, flags, reqIno, offset, length, mode, pad0,
+        inCacheBytes, inCacheHits, inCacheMiss,
+        &p1, &p2, int(path2LenRaw), mut &creds
+    ) {
+        Ok(_) {}
+        Err(rc) {
+            rawPutI64(sh, 56, rc)
+        }
+    }
+
+    writeCacheTelemetryToHdr(sh, &d.fs)
+}
+
+fn (d: mut &DaemonCtx) dispatchOp(
+    sh: ptr, dataPtr: ptr, bulkWrPtr: ptr, bulkRdPtr: ptr,
+    op: u32, flags: u32, reqIno: u32, offset: u64, length: u64, mode: u32, pad0: u32,
+    inCacheBytes: u64, inCacheHits: u64, inCacheMiss: u64,
+    p1: &str, p2: &str, rawL2: int, creds: mut &ReqCreds
+): Result[Unit, int] {
+    if op == OP_LOOKUP || op == OP_STAT {
+        var vino = reqIno
+        if vino == u32(0) {
+            let follow = (flags & u32(1)) == u32(0)
+            let mp = d.mountPoint.clone()
+            match resolvePathFull(mut &d.fs, creds, &mp, "", false, p1, follow, u32(0)) {
+                Ok(v)   { vino = v }
+                Err(rc) {
+                    if creds.worldX { rawPutU32(sh, 80, u32(0x8000_0000)) }
+                    return Err(rc)
+                }
+            }
+        }
+        let st = try mapFsErr(d.fs.statVino(vino))
+        if op == OP_LOOKUP && (mode & u32(7)) != u32(0) {
+            if !dacCheckStat(creds, &st, mode & u32(7)) {
+                return Err(-EACCES)
+            }
+        }
+        let worldBit = if creds.worldX { u32(0x8000_0000) } else { u32(0) }
+        rawPutU32(sh, 64, vino)
+        rawPutU32(sh, 68, st.mode)
+        rawPutU64(sh, 72, st.size)
+        rawPutU32(sh, 80, (st.nlink & u32(0x7fff_ffff)) | worldBit)
+        rawPutU64(sh, 88, (u64(st.gid) << 32) | u64(st.uid))
+        if op == OP_STAT {
+            writeStatToPath2(sh, &st)
+        }
+        return Ok(Unit{})
+    }
+
+    if op == OP_OPEN_CREATE {
+        var vino = reqIno
+        let resolveFlags = u32(offset & u64(0x3f))
+        let isRegOnly = (offset & u64(0x100)) != u64(0)
+        let isOpath = (offset & u64(0x200)) != u64(0) || (flags & O_PATH_FL) != u32(0)
+        let anchorInMnt = (offset & u64(0x8000)) != u64(0)
+        let follow = (flags & O_NOFOLLOW_FL) == u32(0) &&
+                     (flags & (O_CREAT_FL | O_EXCL_FL)) != (O_CREAT_FL | O_EXCL_FL)
+        var createdNew = false
+        let mp = d.mountPoint.clone()
+
+        // Ensure stale path2 magic words cannot leak on error returns
+        rawPutU32(sh, 352 + 36, u32(0))
+        rawPutU32(sh, 352 + 48, u32(0))
+
+        if vino == u32(0) {
+            if (flags & O_CREAT_FL) != u32(0) {
+                if (flags & O_DIRECTORY_FL) != u32(0) && (flags & O_EXCL_FL) == u32(0) {
+                    return Err(-EINVAL)
+                }
+                if (flags & O_DIRECTORY_FL) == u32(0) && len(p1) > 0 && p1[len(p1) - 1] == '/' {
+                    return Err(-EISDIR)
+                }
+                let pb = try resolveParentAndBase(mut &d.fs, creds, &mp, p2, anchorInMnt, p1, resolveFlags)
+                match d.fs.lookupOneInDir(pb.parentVino, &pb.base) {
+                    Err(e) {
+                        if e != fmt.BtrfsError.NotFound {
+                            return Err(-e.errno())
+                        }
+                        try checkMutatedRc(dacCheckVino(mut &d.fs, creds, pb.parentVino, u32(3)))
+                        let nv = if (flags & O_DIRECTORY_FL) != u32(0) {
+                            try mapFsErr(d.fs.mkdirAt(pb.parentVino, &pb.base, mode & u32(0xfff), creds.uid, creds.gid))
+                        } else {
+                            try mapFsErr(d.fs.createFileAt(pb.parentVino, &pb.base, mode & u32(0xfff), creds.uid, creds.gid, true))
+                        }
+                        vino = nv
+                        createdNew = true
+                        try checkMutatedRc(d.noteMutated(u64(0), false))
+                    }
+                    Ok(foundVino) {
+                        if (flags & O_EXCL_FL) != u32(0) {
+                            return Err(-EEXIST)
+                        }
+                        let fSt = try mapFsErr(d.fs.statVino(foundVino))
+                        if (fSt.mode & fmt.S_IFMT) == fmt.S_IFLNK {
+                            if !follow || (resolveFlags & u32(0x04)) != u32(0) {
+                                return Err(-ELOOP)
+                            }
+                            vino = try resolvePathFull(mut &d.fs, creds, &mp, p2, anchorInMnt, p1, true, resolveFlags)
+                        } else {
+                            vino = foundVino
+                        }
+                    }
+                }
+            } else {
+                match resolvePathFull(mut &d.fs, creds, &mp, p2, anchorInMnt, p1, follow, resolveFlags) {
+                    Ok(rv)  { vino = rv }
+                    Err(rc) {
+                        if rc == -ENOENT && creds.worldX {
+                            rawPutU32(sh, 80, u32(0x8000_0000))
+                        }
+                        return Err(rc)
+                    }
+                }
+            }
+        }
+
+        if !createdNew {
+            if (flags & O_CREAT_FL) != u32(0) && (flags & O_EXCL_FL) != u32(0) {
+                return Err(-EEXIST)
+            }
+            let st0 = try mapFsErr(d.fs.statVino(vino))
+            let ft = st0.mode & fmt.S_IFMT
+            if !follow && ft == fmt.S_IFLNK && !isOpath {
+                return Err(-ELOOP)
+            }
+            if isRegOnly && ft != fmt.S_IFREG {
+                return Err(-134)
+            }
+            if !isOpath {
+                let acc = flags & u32(3)
+                var want = if acc == u32(0) { u32(4) } else if acc == u32(1) { u32(2) } else { u32(6) }
+                if (flags & O_TRUNC_FL) != u32(0) { want |= u32(2) }
+                if !dacCheckStat(creds, &st0, want) {
+                    return Err(-EACCES)
+                }
+                if ((acc != u32(0)) || (flags & O_TRUNC_FL) != u32(0)) &&
+                   (!d.fs.dev.writable || st0.subvolReadOnly) {
+                    return Err(-EROFS)
+                }
+            }
+            if ft == fmt.S_IFSOCK || (!isOpath && (ft == fmt.S_IFCHR || ft == fmt.S_IFBLK)) {
+                return Err(-ENXIO)
+            }
+            if ft == fmt.S_IFDIR {
+                if !isOpath && (flags & u32(3)) != u32(0) {
+                    return Err(-EISDIR)
+                }
+            } else if ft == fmt.S_IFREG {
+                if (flags & O_DIRECTORY_FL) != u32(0) {
+                    return Err(-ENOTDIR)
+                }
+                if !isOpath && (flags & O_TRUNC_FL) != u32(0) && (flags & u32(3)) != u32(0) {
+                    try mapFsErr(d.fs.truncateVino(vino, u64(0)))
+                    try checkMutatedRc(d.noteMutated(u64(0), false))
+                }
+            } else {
+                if (flags & O_DIRECTORY_FL) != u32(0) {
+                    return Err(-ENOTDIR)
+                }
+            }
+        }
+
+        let st = try mapFsErr(d.fs.statVino(vino))
+        let createdFlag = if createdNew { u32(0x10000) } else { u32(0) }
+        let worldBit = if creds.worldX { u32(0x8000_0000) } else { u32(0) }
+        rawPutU32(sh, 64, vino)
+        rawPutU32(sh, 68, (st.mode & u32(0xffff)) | createdFlag)
+        rawPutU64(sh, 72, st.size)
+        rawPutU32(sh, 80, (st.nlink & u32(0x7fff_ffff)) | worldBit)
+        rawPutU64(sh, 88, (u64(st.gid) << 32) | u64(st.uid))
+        writeStatToPath2(sh, &st)
+        return Ok(Unit{})
+    }
+
+    if op == OP_READ {
+        let isBulk = (flags & LEXFS_SLOT_F_BULK_RD) != u32(0) && !isNull(bulkRdPtr)
+        let maxLen = if isBulk { u64(LEXFS_BULK_MAX) } else { u64(LEXFS_DATA_MAX) }
+        let dstPtr = if isBulk { bulkRdPtr } else { dataPtr }
+        let st = try mapFsErr(d.fs.statVino(reqIno))
+        if (st.mode & fmt.S_IFMT) == fmt.S_IFDIR {
+            return Err(-EISDIR)
+        }
+        let wantPin = !isBulk && (flags & LEXFS_READ_F_WANT_PIN) != u32(0) &&
+                      (st.mode & fmt.S_IFMT) == fmt.S_IFREG
+        if wantPin {
+            rawPutU32(sh, 64, reqIno)
+            rawPutU32(sh, 68, (st.mode & u32(0xffff)) | ((st.nlink & u32(0xffff)) << 16))
+            rawPutU64(sh, 72, st.size)
+            rawPutU32(sh, 80, u32(0))
+            rawPutU64(sh, 88, (u64(st.gid) << 32) | u64(st.uid))
+        }
+        if offset >= st.size || length == u64(0) {
+            rawPutU32(sh, 84, u32(0))
+            rawPutU64(sh, 72, st.size)
+            return Ok(Unit{})
+        }
+        let rem = st.size - offset
+        let capLen = if length < rem { length } else { rem }
+        let reqBytes = int(if capLen < maxLen { capLen } else { maxLen })
+
+        var tmp = array(reqBytes, byte(0))
+        let nRead = try mapFsErr(d.fs.readVino(reqIno, offset, mut &tmp))
+        if nRead > 0 {
+            copyIn(dstPtr, 0, &tmp, nRead)
+        }
+        rawPutU32(sh, 84, u32(nRead))
+        rawPutU64(sh, 72, st.size)
+
+        let pinCap = u64(d.fs.pageCache.numSlots / 2)
+        if wantPin && nRead > 0 && (offset & u64(4095)) == u64(0) &&
+           d.fs.pageCache.pinnedRoPages + u64(32) < pinCap {
+            let firstPg = offset >> 12
+            let coveredPgs = (nRead + 4095) / 4096
+            let maxPin = if coveredPgs < 32 { coveredPgs } else { 32 }
+            var pinnedCnt = 0
+            for p in 0..maxPin {
+                match d.fs.ensureCachePageVa(reqIno, firstPg + u64(p), true, pinCap) {
+                    Ok(va) {
+                        rawPutU64(sh, 96 + p * 8, va)
+                        pinnedCnt += 1
+                    }
+                    Err(_) { break }
+                }
+            }
+            if pinnedCnt > 0 {
+                rawPutU32(sh, 80, u32(pinnedCnt))
+            }
+        }
+        return Ok(Unit{})
+    }
+
+    if op == OP_WRITE {
+        let isBulk = (flags & LEXFS_SLOT_F_BULK_WR) != u32(0) && !isNull(bulkWrPtr)
+        let maxLen = if isBulk { u64(LEXFS_BULK_MAX) } else { u64(LEXFS_DATA_MAX) }
+        let srcPtr = if isBulk { bulkWrPtr } else { dataPtr }
+        let stBefore = try mapFsErr(d.fs.statVino(reqIno))
+        let ft = stBefore.mode & fmt.S_IFMT
+        if ft == fmt.S_IFDIR { return Err(-EISDIR) }
+        if ft != fmt.S_IFREG { return Err(-EINVAL) }
+
+        let writeOff = if (flags & u32(1)) != u32(0) { stBefore.size } else { offset }
+        let takeLen = int(if length < maxLen { length } else { maxLen })
+        var srcBuf = array(takeLen, byte(0))
+        if takeLen > 0 {
+            copyOut(mut &srcBuf, srcPtr, 0, takeLen)
+        }
+        let wrote = try mapFsErr(d.fs.writeVino(reqIno, writeOff, &srcBuf))
+        let forceOut = (flags & LEXFS_SLOT_F_WRITE_OUT) != u32(0)
+        try checkMutatedRc(d.noteMutated(u64(wrote), forceOut))
+        let stAfter = try mapFsErr(d.fs.statVino(reqIno))
+        rawPutI64(sh, 56, wrote)
+        rawPutU32(sh, 64, reqIno)
+        rawPutU32(sh, 68, stAfter.mode)
+        rawPutU64(sh, 72, stAfter.size)
+        rawPutU32(sh, 80, stAfter.nlink)
+        rawPutU32(sh, 84, ((stAfter.gid & u32(0xffff)) << 16) | (stAfter.uid & u32(0xffff)))
+        rawPutU64(sh, 88, writeOff + u64(wrote))
+        return Ok(Unit{})
+    }
+
+    if op == OP_TRUNCATE {
+        var vino = reqIno
+        if vino == u32(0) {
+            let mp = d.mountPoint.clone()
+            vino = try resolvePathFull(mut &d.fs, creds, &mp, "", false, p1, true, u32(0))
+            try checkMutatedRc(dacCheckVino(mut &d.fs, creds, vino, u32(2)))
+        }
+        let st = try mapFsErr(d.fs.statVino(vino))
+        if (st.mode & fmt.S_IFMT) == fmt.S_IFDIR {
+            return Err(-EISDIR)
+        }
+        if (flags & u32(2)) != u32(0) {
+            if mode == u32(0) || mode == u32(1) || mode == u32(3) {
+                try mapFsErr(d.fs.fallocateVino(vino, mode, offset, length))
+                try checkMutatedRc(d.noteMutated(u64(0), false))
+                return Ok(Unit{})
+            }
+            if mode == u32(0x10) || mode == u32(0x11) {
+                let endOff = offset + length
+                var curSz = st.size
+                if mode == u32(0x10) && endOff > curSz {
+                    try mapFsErr(d.fs.truncateVino(vino, endOff))
+                    curSz = endOff
+                }
+                let zEnd = if endOff < curSz { endOff } else { curSz }
+                var zBuf = array(4096, byte(0))
+                var cur = offset
+                var zAdded: u64 = u64(0)
+                while cur < zEnd {
+                    let rem = zEnd - cur
+                    let step = int(if rem < u64(4096) { rem } else { u64(4096) })
+                    let w = try mapFsErr(d.fs.writeVino(vino, cur, &zBuf[0..step]))
+                    cur += u64(w)
+                    zAdded += u64(w)
+                }
+                try checkMutatedRc(d.noteMutated(zAdded, false))
+                return Ok(Unit{})
+            }
+            return Err(-EOPNOTSUPP)
+        }
+
+        let growOnly = (flags & u32(1)) != u32(0)
+        if growOnly && length <= st.size {
+            return Ok(Unit{})
+        }
+        try mapFsErr(d.fs.truncateVino(vino, length))
+        try checkMutatedRc(d.noteMutated(u64(0), false))
+        return Ok(Unit{})
+    }
+
+    if op == OP_MKDIR {
+        if len(p1) == 0 { return Err(-EEXIST) }
+        let mp = d.mountPoint.clone()
+        let pb = try resolveParentAndBase(mut &d.fs, creds, &mp, "", false, p1, u32(0))
+        try checkMutatedRc(dacCheckVino(mut &d.fs, creds, pb.parentVino, u32(1)))
+        match d.fs.lookupOneInDir(pb.parentVino, &pb.base) {
+            Ok(_) { return Err(-EEXIST) }
+            Err(e) {
+                if e != fmt.BtrfsError.NotFound { return Err(-e.errno()) }
+            }
+        }
+        try checkMutatedRc(dacCheckVino(mut &d.fs, creds, pb.parentVino, u32(3)))
+        let _nv = try mapFsErr(d.fs.mkdirAt(pb.parentVino, &pb.base, mode & u32(0xfff), creds.uid, creds.gid))
+        try checkMutatedRc(d.noteMutated(u64(0), false))
+        return Ok(Unit{})
+    }
+
+    if op == OP_RMDIR {
+        if len(p1) == 0 { return Err(-EBUSY) }
+        let mp = d.mountPoint.clone()
+        let pb = try resolveParentAndBase(mut &d.fs, creds, &mp, "", false, p1, u32(0))
+        try checkMutatedRc(dacCheckVino(mut &d.fs, creds, pb.parentVino, u32(3)))
+        let tVino = try mapFsErr(d.fs.lookupOneInDir(pb.parentVino, &pb.base))
+        if tVino == bread.BTRFS_MOUNT_ROOT_VINO {
+            return Err(-EBUSY)
+        }
+        if try mapFsErr(d.fs.isSubvolRootVino(tVino)) {
+            return Err(-EBUSY)
+        }
+        try checkMutatedRc(stickyCheck(mut &d.fs, creds, pb.parentVino, tVino))
+        try mapFsErr(d.fs.rmdirAt(pb.parentVino, &pb.base))
+        try checkMutatedRc(d.noteMutated(u64(0), false))
+        return Ok(Unit{})
+    }
+
+    if op == OP_UNLINK {
+        if len(p1) == 0 { return Err(-EISDIR) }
+        let mp = d.mountPoint.clone()
+        let pb = try resolveParentAndBase(mut &d.fs, creds, &mp, "", false, p1, u32(0))
+        try checkMutatedRc(dacCheckVino(mut &d.fs, creds, pb.parentVino, u32(3)))
+        let tVino = try mapFsErr(d.fs.lookupOneInDir(pb.parentVino, &pb.base))
+        try checkMutatedRc(stickyCheck(mut &d.fs, creds, pb.parentVino, tVino))
+        let tSt = try mapFsErr(d.fs.statVino(tVino))
+        if (tSt.mode & fmt.S_IFMT) == fmt.S_IFDIR {
+            return Err(-EISDIR)
+        }
+        let deferUnlink = tSt.nlink == u32(1) && (flags & u32(0x400)) != u32(0)
+        if deferUnlink {
+            let _p = d.fs.openFdPinAdd(tVino)
+        }
+        match d.fs.unlinkAt(pb.parentVino, &pb.base) {
+            Ok(_) {
+                rawPutU32(sh, 64, tVino)
+                rawPutU32(sh, 68, tSt.mode)
+                if deferUnlink {
+                    rawPutU64(sh, 72, u64(1))
+                }
+                try checkMutatedRc(d.noteMutated(u64(0), false))
+                return Ok(Unit{})
+            }
+            Err(e) {
+                if deferUnlink {
+                    let _r = d.fs.openFdPinRelease(tVino)
+                }
+                return Err(-e.errno())
+            }
+        }
+    }
+
+    if op == OP_READDIR {
+        let maxB = int(if length > u64(LEXFS_DATA_MAX) { u64(LEXFS_DATA_MAX) } else { length })
+        if maxB < 24 {
+            return Err(-EINVAL)
+        }
+        let st = try mapFsErr(d.fs.statVino(reqIno))
+        if (st.mode & fmt.S_IFMT) != fmt.S_IFDIR {
+            return Err(-ENOTDIR)
+        }
+
+        var cursor = offset
+        var outPos = 0
+        while outPos + 24 <= maxB && cursor != fmt.BTRFS_MAX_U64 {
+            let batch = try mapFsErr(d.fs.readdirVinoPosix(reqIno, cursor, 64))
+            if len(batch.entries) == 0 {
+                cursor = fmt.BTRFS_MAX_U64
+                break
+            }
+            var filledUp = false
+            for i in 0..len(batch.entries) {
+                let ent = &batch.entries[i]
+                let nb = ent.name.bytes()
+                let nlen = len(nb)
+                let recLen = (19 + nlen + 1 + 7) & (~7)
+                if outPos + recLen > maxB {
+                    if outPos == 0 {
+                        return Err(-EINVAL)
+                    }
+                    filledUp = true
+                    break
+                }
+                rawPutU64(dataPtr, outPos + 0, ent.ino64)
+                rawPutU64(dataPtr, outPos + 8, ent.nextCursor)
+                rawPutU16(dataPtr, outPos + 16, u16(recLen))
+                rawPutU8(dataPtr, outPos + 18, ent.dtType)
+                if nlen > 0 {
+                    copyIn(dataPtr, outPos + 19, nb, nlen)
+                }
+                let padStart = outPos + 19 + nlen
+                let padEnd = outPos + recLen
+                for zp in padStart..padEnd {
+                    rawPutU8(dataPtr, zp, byte(0))
+                }
+                outPos += recLen
+                cursor = ent.nextCursor
+            }
+            if filledUp { break }
+            if batch.eof {
+                cursor = fmt.BTRFS_MAX_U64
+                break
+            }
+            cursor = batch.nextCursor
+        }
+        rawPutU32(sh, 84, u32(outPos))
+        rawPutU64(sh, 88, cursor)
+        return Ok(Unit{})
+    }
+
+    if op == OP_BUILD_DIR_PATH {
+        var cur = reqIno
+        if (flags & u32(1)) != u32(0) {
+            try checkMutatedRc(dacCheckVino(mut &d.fs, creds, cur, u32(1)))
+        }
+        if cur == bread.BTRFS_MOUNT_ROOT_VINO {
+            rawPutU32(sh, 84, u32(0))
+            return Ok(Unit{})
+        }
+        var revComps: []str = []
+        var hops = 0
+        while cur != bread.BTRFS_MOUNT_ROOT_VINO {
+            hops += 1
+            if hops > 2048 { return Err(-ELOOP) }
+            let parent = try mapFsErr(d.fs.lookupOneInDir(cur, ".."))
+            if parent == cur { return Err(-ENOENT) }
+            let nm = try mapFsErr(d.fs.findChildNameInParent(parent, cur))
+            append(mut &revComps, nm)
+            cur = parent
+        }
+        var outBytes: []byte = []
+        var idx = len(revComps) - 1
+        while idx >= 0 {
+            if len(outBytes) > 0 {
+                append(mut &outBytes, byte('/'))
+            }
+            let b = revComps[idx].bytes()
+            for k in 0..len(b) { append(mut &outBytes, b[k]) }
+            idx -= 1
+        }
+        if len(outBytes) >= LEXFS_PATH_MAX {
+            return Err(-ENAMETOOLONG)
+        }
+        if len(outBytes) > 0 {
+            copyIn(dataPtr, 0, &outBytes, len(outBytes))
+        }
+        rawPutU32(sh, 84, u32(len(outBytes)))
+        return Ok(Unit{})
+    }
+
+    if op == OP_RENAME {
+        let rflags = flags & (~u32(0x400))
+        if (rflags & (~u32(3))) != u32(0) || (rflags & u32(3)) == u32(3) {
+            return Err(-EINVAL)
+        }
+        if p1 == p2 { return Ok(Unit{}) }
+        let mp = d.mountPoint.clone()
+        let opb = try resolveParentAndBase(mut &d.fs, creds, &mp, "", false, p1, u32(0))
+        try checkMutatedRc(dacCheckVino(mut &d.fs, creds, opb.parentVino, u32(3)))
+
+        let npb = try resolveParentAndBase(mut &d.fs, creds, &mp, "", false, p2, u32(0))
+        try checkMutatedRc(dacCheckVino(mut &d.fs, creds, npb.parentVino, u32(3)))
+
+        let oldVino = try mapFsErr(d.fs.lookupOneInDir(opb.parentVino, &opb.base))
+        try checkMutatedRc(stickyCheck(mut &d.fs, creds, opb.parentVino, oldVino))
+        let oldSt = try mapFsErr(d.fs.statVino(oldVino))
+
+        var dstVinoOpt: Option[u32] = None
+        var dstStOpt: Option[bread.BtrfsStat] = None
+        match d.fs.lookupOneInDir(npb.parentVino, &npb.base) {
+            Ok(dv) {
+                try checkMutatedRc(stickyCheck(mut &d.fs, creds, npb.parentVino, dv))
+                let dstSt = try mapFsErr(d.fs.statVino(dv))
+                dstVinoOpt = Some(dv)
+                dstStOpt = Some(dstSt)
+            }
+            Err(e) {
+                if e != fmt.BtrfsError.NotFound {
+                    return Err(-e.errno())
+                }
+            }
+        }
+
+        if rflags == fmt.RENAME_EXCHANGE {
+            match dstVinoOpt {
+                None { return Err(-ENOENT) }
+                Some(dv) {
+                    if dv == oldVino { return Ok(Unit{}) }
+                }
+            }
+            try mapFsErr(d.fs.renameAt(opb.parentVino, &opb.base, npb.parentVino, &npb.base, rflags))
+            rawPutU32(sh, 64, u32(0))
+            rawPutU32(sh, 68, u32(0))
+            rawPutU32(sh, 80, u32(0x7fff_ffff))
+            try checkMutatedRc(d.noteMutated(u64(0), false))
+            return Ok(Unit{})
+        }
+
+        var replacedInfo: u32 = u32(0)
+        var deferDst = false
+        var pinnedDstVino: u32 = u32(0)
+        match dstVinoOpt {
+            Some(dv) {
+                if rflags == fmt.RENAME_NOREPLACE {
+                    return Err(-EEXIST)
+                }
+                if dv == oldVino { return Ok(Unit{}) }
+                let dstSt = dstStOpt.unwrap()
+                let dstIsReg = (dstSt.mode & fmt.S_IFMT) == fmt.S_IFREG
+                replacedInfo = if dstIsReg { dv } else { u32(0x7fff_ffff) }
+                if dstIsReg && dstSt.nlink == u32(1) && (flags & u32(0x400)) != u32(0) {
+                    let _p = d.fs.openFdPinAdd(dv)
+                    deferDst = true
+                    pinnedDstVino = dv
+                }
+            }
+            None {}
+        }
+
+        match d.fs.renameAt(opb.parentVino, &opb.base, npb.parentVino, &npb.base, rflags) {
+            Ok(_) {
+                rawPutU32(sh, 64, oldVino)
+                rawPutU32(sh, 68, oldSt.mode)
+                rawPutU32(sh, 80, replacedInfo)
+                if deferDst {
+                    rawPutU64(sh, 72, u64(1))
+                }
+                try checkMutatedRc(d.noteMutated(u64(0), false))
+                return Ok(Unit{})
+            }
+            Err(e) {
+                if deferDst {
+                    let _r = d.fs.openFdPinRelease(pinnedDstVino)
+                }
+                return Err(-e.errno())
+            }
+        }
+    }
+
+    if op == OP_LINK {
+        let mp = d.mountPoint.clone()
+        let followOld = (flags & u32(0x400)) != u32(0)
+        let oldVino = try resolvePathFull(mut &d.fs, creds, &mp, "", false, p1, followOld, u32(0))
+        let oldSt = try mapFsErr(d.fs.statVino(oldVino))
+        if (oldSt.mode & fmt.S_IFMT) == fmt.S_IFDIR {
+            return Err(-EPERM)
+        }
+        if creds.uid != u32(0) && creds.uid != oldSt.uid &&
+           !((oldSt.mode & fmt.S_IFMT) == fmt.S_IFREG &&
+             (oldSt.mode & u32(0xc00)) == u32(0) &&
+             dacCheckStat(creds, &oldSt, u32(6))) {
+            return Err(-EPERM)
+        }
+        let npb = try resolveParentAndBase(mut &d.fs, creds, &mp, "", false, p2, u32(0))
+        try checkMutatedRc(dacCheckVino(mut &d.fs, creds, npb.parentVino, u32(3)))
+        try mapFsErr(d.fs.linkAt(oldVino, npb.parentVino, &npb.base))
+        try checkMutatedRc(d.noteMutated(u64(0), false))
+        return Ok(Unit{})
+    }
+
+    if op == OP_CHMOD {
+        var vino = reqIno
+        if vino == u32(0) {
+            let follow = (flags & u32(1)) == u32(0)
+            let mp = d.mountPoint.clone()
+            vino = try resolvePathFull(mut &d.fs, creds, &mp, "", false, p1, follow, u32(0))
+        }
+        let st = try mapFsErr(d.fs.statVino(vino))
+        if (flags & u32(1)) != u32(0) && (st.mode & fmt.S_IFMT) == fmt.S_IFLNK {
+            return Err(-EOPNOTSUPP)
+        }
+        if creds.uid != u32(0) && creds.uid != st.uid {
+            return Err(-EPERM)
+        }
+        try mapFsErr(d.fs.chmodVino(vino, mode & u32(0xfff)))
+        try checkMutatedRc(d.noteMutated(u64(0), false))
+        return Ok(Unit{})
+    }
+
+    if op == OP_CHOWN {
+        var vino = reqIno
+        if vino == u32(0) {
+            let follow = (flags & u32(1)) == u32(0)
+            let mp = d.mountPoint.clone()
+            vino = try resolvePathFull(mut &d.fs, creds, &mp, "", false, p1, follow, u32(0))
+        }
+        let st = try mapFsErr(d.fs.statVino(vino))
+        let newUid = u32(offset & u64(0xffff_ffff))
+        let newGid = u32((offset >> 32) & u64(0xffff_ffff))
+        if (newUid != u32(0xffff_ffff) && newUid >= u32(65536)) ||
+           (newGid != u32(0xffff_ffff) && newGid >= u32(65536)) {
+            return Err(-EINVAL)
+        }
+        if creds.uid != u32(0) {
+            if creds.uid != st.uid { return Err(-EPERM) }
+            if newUid != u32(0xffff_ffff) && newUid != st.uid { return Err(-EPERM) }
+            if newGid != u32(0xffff_ffff) && newGid != st.gid && !creds.hasGid(newGid) {
+                return Err(-EPERM)
+            }
+        }
+        let effUid = if newUid == u32(0xffff_ffff) { st.uid } else { newUid }
+        let effGid = if newGid == u32(0xffff_ffff) { st.gid } else { newGid }
+        try mapFsErr(d.fs.chownVino(vino, effUid, effGid))
+        try checkMutatedRc(d.noteMutated(u64(0), false))
+        return Ok(Unit{})
+    }
+
+    if op == OP_UTIME {
+        var vino = reqIno
+        if vino == u32(0) {
+            let follow = (flags & u32(1)) == u32(0)
+            let mp = d.mountPoint.clone()
+            vino = try resolvePathFull(mut &d.fs, creds, &mp, "", false, p1, follow, u32(0))
+        }
+        let st = try mapFsErr(d.fs.statVino(vino))
+        if (flags & u32(6)) == u32(0) {
+            rawPutU32(sh, 64, vino)
+            return Ok(Unit{})
+        }
+        if creds.uid != u32(0) && creds.uid != st.uid {
+            if (flags & u32(8)) == u32(0) {
+                return Err(-EPERM)
+            }
+            if !dacCheckStat(creds, &st, u32(2)) {
+                return Err(-EACCES)
+            }
+        }
+        let setA = (flags & u32(2)) != u32(0)
+        let setM = (flags & u32(4)) != u32(0)
+        let aSec = offset
+        let aNs  = mode
+        let mSec = length
+        let mNs  = u32(inCacheBytes & u64(0xffff_ffff))
+        let cSec = inCacheHits
+        let cNs  = u32((inCacheBytes >> 32) & u64(0xffff_ffff))
+        try mapFsErr(d.fs.utimensWithCtimeVino(vino, aSec, aNs, mSec, mNs, setA, setM, cSec, cNs))
+        rawPutU32(sh, 64, vino)
+        try checkMutatedRc(d.noteMutated(u64(0), false))
+        return Ok(Unit{})
+    }
+
+    if op == OP_SYMLINK {
+        if rawL2 > 4095 || len(p2) == 0 {
+            return Err(if rawL2 > 4095 { -ENAMETOOLONG } else { -ENOENT })
+        }
+        let mp = d.mountPoint.clone()
+        let pb = try resolveParentAndBase(mut &d.fs, creds, &mp, "", false, p1, u32(0))
+        try checkMutatedRc(dacCheckVino(mut &d.fs, creds, pb.parentVino, u32(3)))
+        let _sv = try mapFsErr(d.fs.symlinkAt(pb.parentVino, &pb.base, p2, creds.uid, creds.gid))
+        try checkMutatedRc(d.noteMutated(u64(len(p2)), false))
+        return Ok(Unit{})
+    }
+
+    if op == OP_READLINK {
+        let mp = d.mountPoint.clone()
+        var vino: u32 = u32(0)
+        match resolvePathFull(mut &d.fs, creds, &mp, "", false, p1, false, u32(0)) {
+            Ok(v)   { vino = v }
+            Err(rc) {
+                if creds.worldX { rawPutU32(sh, 80, u32(0x8000_0000)) }
+                return Err(rc)
+            }
+        }
+        match d.fs.readlinkVino(vino) {
+            Ok(tgtBytes) {
+                let take = if len(tgtBytes) < LEXFS_PATH_MAX { len(tgtBytes) } else { LEXFS_PATH_MAX - 1 }
+                if take > 0 {
+                    copyIn(dataPtr, 0, &tgtBytes, take)
+                }
+                rawPutU32(sh, 84, u32(take))
+                if creds.worldX { rawPutU32(sh, 80, u32(0x8000_0000)) }
+                return Ok(Unit{})
+            }
+            Err(e) {
+                if creds.worldX { rawPutU32(sh, 80, u32(0x8000_0000)) }
+                return Err(-e.errno())
+            }
+        }
+    }
+
+    if op == OP_MKNOD || op == OP_MKNOD_SOCK {
+        if len(p1) == 0 {
+            return Err(if op == OP_MKNOD_SOCK { -EINVAL } else { -ENOENT })
+        }
+        let mp = d.mountPoint.clone()
+        if op == OP_MKNOD && p1[len(p1) - 1] == '/' {
+            var stripped = p1.clone()
+            while len(stripped) > 1 && stripped[len(stripped) - 1] == '/' {
+                stripped = strings.substr(&stripped, 0, len(stripped) - 1)
+            }
+            match resolvePathFull(mut &d.fs, creds, &mp, "", false, &stripped, false, u32(0)) {
+                Ok(_)  { return Err(-EEXIST) }
+                Err(_) { return Err(-ENOENT) }
+            }
+        }
+        var ftype = if op == OP_MKNOD_SOCK { fmt.S_IFSOCK } else { mode & fmt.S_IFMT }
+        if ftype == u32(0) { ftype = fmt.S_IFREG }
+        if ftype != fmt.S_IFREG && ftype != fmt.S_IFIFO &&
+           ftype != fmt.S_IFCHR && ftype != fmt.S_IFBLK && ftype != fmt.S_IFSOCK {
+            return Err(-EINVAL)
+        }
+        let pb = try resolveParentAndBase(mut &d.fs, creds, &mp, "", false, p1, u32(0))
+        try checkMutatedRc(dacCheckVino(mut &d.fs, creds, pb.parentVino, u32(3)))
+        let nmode = ftype | (mode & u32(0xfff))
+        let rdev = if op == OP_MKNOD_SOCK { u64(0) } else { offset }
+        let nino = try mapFsErr(d.fs.mknodAt(pb.parentVino, &pb.base, nmode, rdev, creds.uid, creds.gid))
+        rawPutU32(sh, 64, nino)
+        rawPutU32(sh, 68, nmode)
+        rawPutU64(sh, 72, u64(0))
+        rawPutU32(sh, 80, u32(1))
+        rawPutU64(sh, 88, (u64(creds.gid) << 32) | u64(creds.uid))
+        try checkMutatedRc(d.noteMutated(u64(0), false))
+        return Ok(Unit{})
+    }
+
+    if op == OP_SYNC {
+        try checkMutatedRc(d.commitDirtyNow())
+        rawPutU32(sh, 80, u32(1))
+        return Ok(Unit{})
+    }
+
+    if op == OP_SHRINK_CACHE {
+        let reqPgs = length / u64(4096)
+        let maxR = if length > u64(0) {
+            if reqPgs > u64(1048576) { 1048576 } else { int(reqPgs) }
+        } else {
+            d.fs.pageCache.validSlots / 2
+        }
+        let reclaimed = d.fs.pageCache.shrinkUnpinned(maxR)
+        rawPutU32(sh, 84, u32(0))
+        rawPutU64(sh, 72, u64(reclaimed) * u64(4096))
+        return Ok(Unit{})
+    }
+
+    if op == OP_SHUTDOWN {
+        let _fo = d.fs.finalizeAllOpenOrphans()
+        try checkMutatedRc(d.commitDirtyNow())
+        return Ok(Unit{})
+    }
+
+    if op == OP_GET_CACHE_PAGES {
+        let st = try mapFsErr(d.fs.statVino(reqIno))
+        if (st.mode & fmt.S_IFMT) == fmt.S_IFDIR {
+            return Err(-EISDIR)
+        }
+        rawPutU32(sh, 64, reqIno)
+        rawPutU32(sh, 68, st.mode)
+        rawPutU64(sh, 72, st.size)
+        rawPutU32(sh, 80, st.nlink)
+        rawPutU64(sh, 88, (u64(st.gid) << 32) | u64(st.uid))
+
+        let rawPgs = length / u64(4096)
+        let npages = if rawPgs > u64(4096) { 4096 } else { int(rawPgs) }
+        let pinCap = u64(d.fs.pageCache.numSlots / 2)
+
+        for i in 0..npages {
+            let foff = offset + u64(i) * u64(4096)
+            if foff >= st.size {
+                rawPutU64(dataPtr, i * 8, u64(0))
+                continue
+            }
+            let va = try mapFsErr(d.fs.ensureCachePageVa(reqIno, foff >> 12, true, pinCap))
+            rawPutU64(dataPtr, i * 8, va)
+        }
+        rawPutU32(sh, 84, u32(npages * 8))
+        return Ok(Unit{})
+    }
+
+    if op == OP_FLOCK {
+        let pid = pad0
+        let fd = u16(inCacheHits & u64(0xffff))
+        var rc = d.locks.flockApply(reqIno, pid, fd, flags)
+        if rc == 0 && (flags & (LOCK_UN_FL | LOCK_SH_FL)) != u32(0) {
+            d.locks.wakeEligibleWaiters(d.shmPtr, reqIno)
+        } else if rc == -EAGAIN && (flags & LOCK_NB_FL) == u32(0) && (flags & LOCK_UN_FL) == u32(0) {
+            let wrc = d.locks.enqueueWaiter(true, reqIno, pid, fd, flags & u32(3), u64(0), u64(0), inCacheBytes)
+            rc = if wrc == 0 { LEXFS_STATUS_LOCK_PENDING } else { wrc }
+        }
+        rawPutI64(sh, 56, rc)
+        return Ok(Unit{})
+    }
+
+    if op == OP_FCNTL_LK {
+        let cmd = flags
+        let lType = mode & u32(0xffff)
+        let lWhence = (mode >> 16) & u32(0xffff)
+        let pid = pad0
+        let rng = try fcntlComputeRange(mut &d.fs, reqIno, lWhence, u64BitsToInt(offset), u64BitsToInt(length), inCacheMiss)
+        let start = rng.start
+        let end = rng.end
+        if cmd == F_GETLK_CMD {
+            if lType != F_RDLCK_TP && lType != F_WRLCK_TP {
+                return Err(-EINVAL)
+            }
+            match d.locks.fcntlFindConflict(reqIno, pid, lType, start, end) {
+                Some(c) {
+                    rawPutU32(sh, 68, c.lockType)
+                    rawPutU32(sh, 64, c.pid)
+                    rawPutU64(sh, 72, c.start)
+                    let rLen = if c.end == fmt.BTRFS_MAX_U64 { u64(0) } else { c.end - c.start + u64(1) }
+                    rawPutU64(sh, 88, rLen)
+                }
+                None {
+                    rawPutU32(sh, 68, F_UNLCK_TP)
+                    rawPutU32(sh, 64, u32(0))
+                    rawPutU64(sh, 72, u64(0))
+                    rawPutU64(sh, 88, u64(0))
+                }
+            }
+            return Ok(Unit{})
+        }
+        if cmd == F_SETLK_CMD || cmd == F_SETLKW_CMD {
+            if lType != F_RDLCK_TP && lType != F_WRLCK_TP && lType != F_UNLCK_TP {
+                return Err(-EINVAL)
+            }
+            var rc = d.locks.fcntlApplyRange(reqIno, pid, lType, start, end)
+            if rc == 0 && (lType == F_UNLCK_TP || lType == F_RDLCK_TP) {
+                d.locks.wakeEligibleWaiters(d.shmPtr, reqIno)
+            } else if rc == -EAGAIN && cmd == F_SETLKW_CMD {
+                let fd = u16(inCacheHits & u64(0xffff))
+                let wrc = d.locks.enqueueWaiter(false, reqIno, pid, fd, lType, start, end, inCacheBytes)
+                rc = if wrc == 0 { LEXFS_STATUS_LOCK_PENDING } else { wrc }
+            }
+            rawPutI64(sh, 56, rc)
+            return Ok(Unit{})
+        }
+        return Err(-EINVAL)
+    }
+
+    if op == OP_CLOSE_INODE {
+        let fd = u16(inCacheHits & u64(0xffff))
+        let ofdTok = u32(inCacheMiss & u64(0xffff_ffff))
+        d.locks.handleCloseInode(d.shmPtr, reqIno, pad0, fd, flags, ofdTok)
+        if (flags & u32(2)) != u32(0) {
+            match d.fs.openFdPinRelease(reqIno) {
+                Ok(_) {
+                    let _m = d.noteMutated(u64(0), false)
+                }
+                Err(_) {}
+            }
+        }
+        return Ok(Unit{})
+    }
+
+    if op == OP_FS_PROC_EXIT {
+        let pid = if pad0 != u32(0) { pad0 } else { reqIno }
+        d.locks.handleProcExit(d.shmPtr, pid)
+        return Ok(Unit{})
+    }
+
+    if op == OP_FS_CANCEL_WAIT {
+        d.locks.handleCancelWait(inCacheBytes)
+        return Ok(Unit{})
+    }
+
+    if op == OP_GETXATTR {
+        var vino = reqIno
+        if vino == u32(0) {
+            let follow = (flags & u32(0x100)) == u32(0)
+            let mp = d.mountPoint.clone()
+            vino = try resolvePathFull(mut &d.fs, creds, &mp, "", false, p1, follow, u32(0))
+        }
+        try checkMutatedRc(xattrPermCheck(mut &d.fs, creds, vino, Some(p2.clone()), false))
+        let val = try mapFsErr(d.fs.getxattrVino(vino, p2))
+        let vlen = len(val)
+        if length == u64(0) {
+            rawPutI64(sh, 56, vlen)
+            rawPutU32(sh, 84, u32(0))
+            return Ok(Unit{})
+        }
+        if length < u64(vlen) || vlen > LEXFS_DATA_MAX {
+            return Err(-ERANGE)
+        }
+        if vlen > 0 {
+            copyIn(dataPtr, 0, &val, vlen)
+        }
+        rawPutI64(sh, 56, vlen)
+        rawPutU32(sh, 84, u32(vlen))
+        return Ok(Unit{})
+    }
+
+    if op == OP_SETXATTR {
+        var vino = reqIno
+        if vino == u32(0) {
+            let follow = (flags & u32(0x100)) == u32(0)
+            let mp = d.mountPoint.clone()
+            vino = try resolvePathFull(mut &d.fs, creds, &mp, "", false, p1, follow, u32(0))
+        }
+        try checkMutatedRc(xattrPermCheck(mut &d.fs, creds, vino, Some(p2.clone()), true))
+        if length > u64(LEXFS_DATA_MAX) {
+            return Err(-ENOSPC)
+        }
+        let vlen = int(length)
+        var val = array(vlen, byte(0))
+        if vlen > 0 {
+            copyOut(mut &val, dataPtr, 0, vlen)
+        }
+        try mapFsErr(d.fs.setxattrVino(vino, p2, &val, flags & u32(3)))
+        try checkMutatedRc(d.noteMutated(u64(vlen), false))
+        return Ok(Unit{})
+    }
+
+    if op == OP_LISTXATTR {
+        var vino = reqIno
+        if vino == u32(0) {
+            let follow = (flags & u32(0x100)) == u32(0)
+            let mp = d.mountPoint.clone()
+            vino = try resolvePathFull(mut &d.fs, creds, &mp, "", false, p1, follow, u32(0))
+        }
+        try checkMutatedRc(xattrPermCheck(mut &d.fs, creds, vino, None, false))
+        let names = try mapFsErr(d.fs.listxattrVino(vino))
+        var packed: []byte = []
+        for i in 0..len(names) {
+            let nm = &names[i]
+            if creds.uid != u32(0) && strings.startsWith(nm, "trusted.") {
+                continue
+            }
+            let nb = nm.bytes()
+            for b in 0..len(nb) { append(mut &packed, nb[b]) }
+            append(mut &packed, byte(0))
+        }
+        let total = len(packed)
+        if length == u64(0) {
+            rawPutI64(sh, 56, total)
+            rawPutU32(sh, 84, u32(0))
+            return Ok(Unit{})
+        }
+        if length < u64(total) || total > LEXFS_DATA_MAX {
+            return Err(-ERANGE)
+        }
+        if total > 0 {
+            copyIn(dataPtr, 0, &packed, total)
+        }
+        rawPutI64(sh, 56, total)
+        rawPutU32(sh, 84, u32(total))
+        return Ok(Unit{})
+    }
+
+    if op == OP_REMOVEXATTR {
+        var vino = reqIno
+        if vino == u32(0) {
+            let follow = (flags & u32(0x100)) == u32(0)
+            let mp = d.mountPoint.clone()
+            vino = try resolvePathFull(mut &d.fs, creds, &mp, "", false, p1, follow, u32(0))
+        }
+        try checkMutatedRc(xattrPermCheck(mut &d.fs, creds, vino, Some(p2.clone()), true))
+        try mapFsErr(d.fs.removexattrVino(vino, p2))
+        try checkMutatedRc(d.noteMutated(u64(0), false))
+        return Ok(Unit{})
+    }
+
+    if op == OP_IOCTL {
+        let cmd = offset
+        if cmd == FICLONE_CMD {
+            let srcVino = u32(length & u64(0xffff_ffff))
+            try mapFsErr(d.fs.cloneFile(srcVino, reqIno))
+            try checkMutatedRc(d.noteMutated(u64(0), false))
+            return Ok(Unit{})
+        }
+        if cmd == FICLONERANGE_CMD {
+            let srcVino = u32(rawGetU64(dataPtr, 0) & u64(0xffff_ffff))
+            let srcOff  = rawGetU64(dataPtr, 8)
+            let srcLen  = rawGetU64(dataPtr, 16)
+            let dstOff  = rawGetU64(dataPtr, 24)
+            try mapFsErr(d.fs.cloneFileRange(srcVino, srcOff, srcLen, reqIno, dstOff))
+            try checkMutatedRc(d.noteMutated(u64(0), false))
+            return Ok(Unit{})
+        }
+        if cmd == BTRFS_IOC_SUBVOL_CREATE_CMD || cmd == BTRFS_IOC_SUBVOL_CREATE_V2_CMD {
+            try checkMutatedRc(dacCheckVino(mut &d.fs, creds, reqIno, u32(3)))
+            let ro = if cmd == BTRFS_IOC_SUBVOL_CREATE_V2_CMD {
+                (rawGetU64(dataPtr, 16) & u64(2)) != u64(0)
+            } else {
+                false
+            }
+            let nameOff = if cmd == BTRFS_IOC_SUBVOL_CREATE_V2_CMD { 56 } else { 8 }
+            let name = readCStringAt(dataPtr, nameOff, 4096)
+            if len(name) > 255 {
+                return Err(-ENAMETOOLONG)
+            }
+            let _sv = try mapFsErr(d.fs.createSubvolAt(reqIno, &name, ro, creds.uid, creds.gid))
+            try checkMutatedRc(d.noteMutated(u64(0), false))
+            return Ok(Unit{})
+        }
+        if cmd == BTRFS_IOC_SNAP_CREATE_CMD || cmd == BTRFS_IOC_SNAP_CREATE_V2_CMD {
+            try checkMutatedRc(dacCheckVino(mut &d.fs, creds, reqIno, u32(3)))
+            let srcSubvolVino = u32(rawGetU64(dataPtr, 0) & u64(0xffff_ffff))
+            let ro = if cmd == BTRFS_IOC_SNAP_CREATE_V2_CMD {
+                (rawGetU64(dataPtr, 16) & u64(2)) != u64(0)
+            } else {
+                false
+            }
+            let nameOff = if cmd == BTRFS_IOC_SNAP_CREATE_V2_CMD { 56 } else { 8 }
+            let name = readCStringAt(dataPtr, nameOff, 4096)
+            if len(name) > 255 {
+                return Err(-ENAMETOOLONG)
+            }
+            let _sn = try mapFsErr(d.fs.createSnapshotAt(srcSubvolVino, reqIno, &name, ro))
+            try checkMutatedRc(d.noteMutated(u64(0), false))
+            return Ok(Unit{})
+        }
+        if cmd == BTRFS_IOC_SYNC_CMD {
+            try checkMutatedRc(d.commitDirtyNow())
+            return Ok(Unit{})
+        }
+        return Err(-ENOTTY)
+    }
+
+    return Err(-ENOSYS)
+}
+
+// ---------------------------------------------------------------- CLI, Device Discovery & Main SHM Ring Loop
+
+type CliConfig = value record {
+    mountPoint: str
+    cacheMb: int
+    compressMode: byte
+    compressLevel: int
+    readOnly: bool
+    syncAlways: bool
+    device: str
+}
+
+fn parsePositiveInt(s: &str): Option[int] {
+    if len(s) == 0 { return None }
+    var v = 0
+    for i in 0..len(s) {
+        let ch = s[i]
+        if ch < byte('0') || ch > byte('9') { return None }
+        v = v * 10 + int(ch - byte('0'))
+    }
+    return Some(v)
+}
+
+fn parseCliArgs(): Result[CliConfig, str] {
+    let argv = os.argv()
+    var mountPoint = "/mnt"
+    var cacheMb = 16
+    var compMode = fmt.BTRFS_COMPRESS_ZSTD
+    var compLevel = 3
+    var explicitLevel = false
+    var readOnly = false
+    var syncAlways = false
+    var device = ""
+
+    var i = 1
+    while i < len(argv) {
+        let a = &argv[i]
+        if a == "--mount" {
+            if i + 1 >= len(argv) { return Err("missing value after --mount") }
+            i += 1
+            let mp = &argv[i]
+            if len(mp) == 0 || mp[0] != '/' || len(mp) >= 220 {
+                return Err("invalid --mount path: " + mp)
+            }
+            mountPoint = mp.clone()
+        } else if a == "--cache-mb" {
+            if i + 1 >= len(argv) { return Err("missing value after --cache-mb") }
+            i += 1
+            match parsePositiveInt(&argv[i]) {
+                Some(mb) {
+                    if mb >= 1 && mb <= 256 { cacheMb = mb }
+                }
+                None { return Err("invalid --cache-mb: " + argv[i]) }
+            }
+        } else if a == "--compress" {
+            if i + 1 >= len(argv) { return Err("missing value after --compress") }
+            i += 1
+            let cm = &argv[i]
+            if cm == "none" || cm == "no" {
+                compMode = fmt.BTRFS_COMPRESS_NONE
+                if !explicitLevel { compLevel = 0 }
+            } else if cm == "zstd" {
+                compMode = fmt.BTRFS_COMPRESS_ZSTD
+                if !explicitLevel { compLevel = 3 }
+            } else if cm == "zlib" {
+                compMode = fmt.BTRFS_COMPRESS_ZLIB
+                if !explicitLevel { compLevel = 6 }
+            } else {
+                return Err("unsupported --compress mode: " + cm)
+            }
+        } else if a == "--compress-level" {
+            if i + 1 >= len(argv) { return Err("missing value after --compress-level") }
+            i += 1
+            match parsePositiveInt(&argv[i]) {
+                Some(lv) {
+                    compLevel = lv
+                    explicitLevel = true
+                }
+                None { return Err("invalid --compress-level: " + argv[i]) }
+            }
+        } else if a == "--ro" {
+            readOnly = true
+        } else if a == "--sync-always" {
+            syncAlways = true
+        } else if len(a) > 0 && a[0] != '-' {
+            device = a.clone()
+        } else {
+            return Err("unknown option: " + a)
+        }
+        i += 1
+    }
+
+    return Ok(CliConfig{
+        mountPoint: mountPoint,
+        cacheMb: cacheMb,
+        compressMode: compMode,
+        compressLevel: compLevel,
+        readOnly: readOnly,
+        syncAlways: syncAlways,
+        device: device
+    })
+}
+
+fn probeBlockDevice(path: &str, readOnly: bool): bool {
+    let fl = if readOnly { O_RDONLY_FD } else { O_RDWR_FD }
+    let fd = cOpen(path, fl, u32(0))
+    if fd >= i32(0) {
+        let _c = cClose(fd)
+        return true
+    }
+    return false
+}
+
+fn discoverDefaultDevice(readOnly: bool): Result[str, str] {
+    if probeBlockDevice("/dev/vda", readOnly) {
+        return Ok("/dev/vda")
+    }
+    let usbId = ffi.cstr("/etc/usb_root_id")
+    if cSyscall(SYS_ACCESS, ptrToInt(usbId.ptr()), R_OK_MODE, 0, 0, 0) == 0 {
+        println("[lexbtrfsd] waiting for USB boot block device /dev/sda")
+        let _fl = io.flushStdout()
+        for _ in 0..800 {
+            if probeBlockDevice("/dev/sda", readOnly) {
+                return Ok("/dev/sda")
+            }
+            time.sleepMs(10)
+        }
+        return Err("[lexbtrfsd] USB boot device timed out; refusing internal disk fallback")
+    }
+    return Ok("/dev/nvme0n1")
+}
+
+fn compressModeLabel(m: byte): str {
+    if m == fmt.BTRFS_COMPRESS_ZSTD { return "zstd" }
+    if m == fmt.BTRFS_COMPRESS_ZLIB { return "zlib" }
+    return "none"
+}
+
+fn requestCostUnits(elapsedNs: int): u32 {
+    if elapsedNs <= 0 { return u32(1) }
+    let scaled = elapsedNs >> 10
+    if scaled <= 0 { return u32(1) }
+    if scaled > 0x7fff_ffff { return u32(0x7fff_ffff) }
+    return u32(scaled)
+}
+
+fn pollStopSignal(inbox: &Option[task.Signals]): int {
+    match inbox {
+        Some(s) {
+            match s.tryRecv() {
+                Some(sig) { return sig }
+                None      { return 0 }
+            }
+        }
+        None { return 0 }
+    }
+}
+
+fn pushRespSlot(shmPtr: ptr, slot: u32) {
+    let rt = rawGetU32(shmPtr, LEXFS_CTRL_OFF + 12)
+    rawPutU32(shmPtr, LEXFS_CTRL_OFF + 192 + int(rt & u32(31)) * 4, slot)
+    rawPutU32(shmPtr, LEXFS_CTRL_OFF + 12, rt +% u32(1))
+}
+
+fn mmapValid(p: ptr): bool {
+    let addr = ptrToInt(p)
+    return !isNull(p) && addr != -1
+}
+
+fn unwrapCliOrExit(res: Result[CliConfig, str]): CliConfig {
+    match res {
+        Ok(c)  { return c }
+        Err(m) {
+            eprintln("[lexbtrfsd] " + m)
+            os.quit(1)
+        }
+    }
+}
+
+fn unwrapDevOrExit(res: Result[str, str]): str {
+    match res {
+        Ok(d)  { return d }
+        Err(m) {
+            eprintln(m)
+            os.quit(1)
+        }
+    }
+}
+
+fn mountOrExit(devPath: &str, opts: bread.BtrfsMountOpts): bread.BtrfsFs {
+    match bread.mountBtrfs(devPath, opts) {
+        Ok(f) { return f }
+        Err(e) {
+            if e == fmt.BtrfsError.CorruptSuper || e == fmt.BtrfsError.UnsupportedFeature {
+                os.quit(0)
+            }
+            match e {
+                fmt.BtrfsError.IoError(code) {
+                    if code == ENOENT || code == EINVAL {
+                        os.quit(0)
+                    }
+                }
+                else {}
+            }
+            eprintln("[lexbtrfsd] mount failed on " + devPath + ": " + e.toStr())
+            os.quit(1)
+        }
+    }
+}
+
+fn main() {
+    let cfg = unwrapCliOrExit(parseCliArgs())
+    let devPath = if len(cfg.device) > 0 {
+        cfg.device.clone()
+    } else {
+        unwrapDevOrExit(discoverDefaultDevice(cfg.readOnly))
+    }
+
+    let opts = bread.BtrfsMountOpts{
+        writable: !cfg.readOnly,
+        explicitPartOffset: None,
+        nodeCacheSlots: 512,
+        pageCacheBytes: cfg.cacheMb * 1024 * 1024,
+        compressMode: cfg.compressMode,
+        compressLevel: cfg.compressLevel
+    }
+
+    var fs = mountOrExit(&devPath, opts)
+
+    if !cfg.readOnly {
+        match fs.purgeStartupOrphans() {
+            Ok(n) {
+                if n > 0 {
+                    println("[lexbtrfsd] purged " + intToStr(n) + " orphan inode(s) from prior unclean shutdown")
+                    let _fl = io.flushStdout()
+                }
+            }
+            Err(e) {
+                eprintln("[lexbtrfsd] warn: orphan cleanup failed: " + e.toStr())
+            }
+        }
+    }
+
+    var sigInbox: Option[task.Signals] = None
+    match task.trySignals(&[task.SIGTERM, task.SIGINT]) {
+        Ok(s)  { sigInbox = Some(s) }
+        Err(_) {}
+    }
+
+    let pathArenaBytes = LEXFS_CHAN_SLOTS * LEXFS_PATH_SLOT_SPAN
+    let dataArenaBytes = LEXFS_CHAN_SLOTS * LEXFS_DATA_SLOT_SPAN
+    let bulkArenaBytes = LEXFS_CHAN_SLOTS * LEXFS_BULK_MAX
+
+    let shmPtr  = cMmap(nullPtr(), LEXFS_SHM_V4_SIZE, PROT_RW, MAP_SHARED_ANON, i32(-1), 0)
+    let pathPtr = cMmap(nullPtr(), pathArenaBytes, PROT_RW, MAP_PRIV_ANON, i32(-1), 0)
+    let dataPtr = cMmap(nullPtr(), dataArenaBytes, PROT_RW, MAP_PRIV_ANON, i32(-1), 0)
+    let bWrPtr  = cMmap(nullPtr(), bulkArenaBytes, PROT_RW, MAP_PRIV_ANON, i32(-1), 0)
+    let bRdPtr  = cMmap(nullPtr(), bulkArenaBytes, PROT_RW, MAP_PRIV_ANON, i32(-1), 0)
+
+    if !mmapValid(shmPtr) || !mmapValid(pathPtr) || !mmapValid(dataPtr) || !mmapValid(bWrPtr) || !mmapValid(bRdPtr) {
+        eprintln("[lexbtrfsd] failed to allocate SHM/bulk arenas")
+        fs.close()
+        os.quit(1)
+    }
+
+    zeroRegion(shmPtr, LEXFS_SHM_V4_SIZE)
+    zeroRegion(pathPtr, pathArenaBytes)
+    zeroRegion(dataPtr, dataArenaBytes)
+
+    let shmVa  = u64(ptrToInt(shmPtr))
+    let pathVa = u64(ptrToInt(pathPtr))
+    let dataVa = u64(ptrToInt(dataPtr))
+    let bWrVa  = u64(ptrToInt(bWrPtr))
+    let bRdVa  = u64(ptrToInt(bRdPtr))
+
+    // Populate LexFsChanCtrl at shm + 640
+    rawPutU64(shmPtr, LEXFS_CTRL_OFF + 24, pathVa)
+    rawPutU64(shmPtr, LEXFS_CTRL_OFF + 32, dataVa)
+    rawPutU64(shmPtr, LEXFS_CTRL_OFF + 40, bWrVa)
+    rawPutU64(shmPtr, LEXFS_CTRL_OFF + 48, bRdVa)
+
+    // Pre-populate BTRFS_SUPER_MAGIC statfs block & telemetry before mount becomes visible
+    writeStatfsToShm(shmPtr, &fs)
+    writeCacheTelemetryToHdr(shmPtr, &fs)
+
+    let mpCStr = ffi.cstr(&cfg.mountPoint)
+    let handle = cSyscall(lk.SYS_LEXELL_FS_MOUNT, ptrToInt(mpCStr.ptr()), int(shmVa), int(lk.LEXFS_MOUNT_F_V4), 0, 0)
+    if handle < 0 {
+        eprintln("[lexbtrfsd] SYS_LEXELL_FS_MOUNT(" + cfg.mountPoint + ") failed rc=" + intToStr(handle) +
+                 " errno=" + intToStr(io.lastErrno()))
+        let _u1 = cMunmap(bRdPtr, bulkArenaBytes)
+        let _u2 = cMunmap(bWrPtr, bulkArenaBytes)
+        let _u3 = cMunmap(dataPtr, dataArenaBytes)
+        let _u4 = cMunmap(pathPtr, pathArenaBytes)
+        let _u5 = cMunmap(shmPtr, LEXFS_SHM_V4_SIZE)
+        fs.close()
+        os.quit(1)
+    }
+
+    // Advertise LexFS v5 cost/unwritten/statfs support
+    rawPutU32(shmPtr, LEXFS_CTRL_OFF + 60, LEXFS_SHM_VERSION_V5)
+
+    println("[lexbtrfsd] mounted persistent btrfs filesystem at " + cfg.mountPoint +
+            " (dev=" + devPath +
+            ", gen=" + fs.sb.generation.toStr() +
+            ", nodesize=" + fs.sb.nodesize.toStr() +
+            ", compress=" + compressModeLabel(cfg.compressMode) + ")")
+    let _flMnt = io.flushStdout()
+
+    var ctx = DaemonCtx{
+        fs: fs,
+        locks: newLockManager(),
+        mountPoint: cfg.mountPoint.clone(),
+        syncAlways: cfg.syncAlways,
+        shmPtr: shmPtr,
+        pathArenaBase: pathVa,
+        dataArenaBase: dataVa,
+        bulkWrBase: bWrVa,
+        bulkRdBase: bRdVa,
+        dirtyOps: 0,
+        dirtyBytes: u64(0)
+    }
+
+    var devStale = false
+    var stopRequested = false
+    var rc = cSyscall(lk.SYS_LEXELL_FS_POLL, handle, 0, 0, 0, 0)
+
+    while !stopRequested && !devStale {
+        if pollStopSignal(&sigInbox) != 0 {
+            stopRequested = true
+            break
+        }
+        if rc < 0 {
+            let e = if rc == -1 { io.lastErrno() } else { -rc }
+            if e == ESTALE {
+                devStale = true
+                break
+            }
+            if e == EINTR {
+                if pollStopSignal(&sigInbox) != 0 {
+                    stopRequested = true
+                    break
+                }
+                rc = cSyscall(lk.SYS_LEXELL_FS_POLL, handle, 1, 0, 0, 0)
+                continue
+            }
+            break
+        }
+        if rc == 0 { break }
+
+        var head = rawGetU32(shmPtr, LEXFS_CTRL_OFF + 0)
+        var gotShutdown = false
+        var syncSlots: []u32 = []
+
+        for _pass in 0..2 {
+            if gotShutdown || devStale { break }
+            let tail = rawGetU32(shmPtr, LEXFS_CTRL_OFF + 4)
+            if head == tail { break }
+            while head != tail {
+                let s = rawGetU32(shmPtr, LEXFS_CTRL_OFF + 64 + int(head & u32(31)) * 4)
+                head = head +% u32(1)
+                if int(s) < LEXFS_CHAN_SLOTS {
+                    let sh = ptrAdd(shmVa, slotHdrOffset(int(s)))
+                    let op = rawGetU32(sh, 12)
+                    if op == OP_SYNC && len(syncSlots) < 32 {
+                        append(mut &syncSlots, s)
+                        continue
+                    }
+                    if op == OP_SHUTDOWN {
+                        gotShutdown = true
+                        if len(syncSlots) > 0 {
+                            let grpRc = ctx.commitDirtyNow()
+                            let allClean = if grpRc == 0 { u32(1) } else { u32(0) }
+                            for si in 0..len(syncSlots) {
+                                let ssh = ptrAdd(shmVa, slotHdrOffset(int(syncSlots[si])))
+                                rawPutI64(ssh, 56, grpRc)
+                                rawPutU32(ssh, 84, u32(0))
+                                rawPutU32(ssh, 80, allClean)
+                                writeCacheTelemetryToHdr(ssh, &ctx.fs)
+                                pushRespSlot(shmPtr, syncSlots[si])
+                            }
+                            syncSlots = []
+                        }
+                    }
+
+                    let t0 = time.monotonicNs()
+                    ctx.handleSlot(int(s))
+                    let dt = time.monotonicNs() - t0
+                    rawPutU32(shmPtr, LEXFS_COST_OFF + int(s) * 4, requestCostUnits(dt))
+                    writeCacheTelemetryToHdr(shmPtr, &ctx.fs)
+                    pushRespSlot(shmPtr, s)
+                }
+            }
+            if len(syncSlots) == 0 { break }
+        }
+
+        if len(syncSlots) > 0 && !devStale {
+            let t0 = time.monotonicNs()
+            let grpRc = ctx.commitDirtyNow()
+            let dt = time.monotonicNs() - t0
+            let allClean = if grpRc == 0 { u32(1) } else { u32(0) }
+            for si in 0..len(syncSlots) {
+                rawPutU32(shmPtr, LEXFS_COST_OFF + int(syncSlots[si]) * 4, u32(0))
+            }
+            rawPutU32(shmPtr, LEXFS_COST_OFF + int(syncSlots[0]) * 4, requestCostUnits(dt))
+            for si in 0..len(syncSlots) {
+                let ssh = ptrAdd(shmVa, slotHdrOffset(int(syncSlots[si])))
+                rawPutI64(ssh, 56, grpRc)
+                rawPutU32(ssh, 84, u32(0))
+                rawPutU32(ssh, 80, allClean)
+                writeCacheTelemetryToHdr(ssh, &ctx.fs)
+                pushRespSlot(shmPtr, syncSlots[si])
+            }
+            writeCacheTelemetryToHdr(shmPtr, &ctx.fs)
+        }
+
+        rawPutU32(shmPtr, LEXFS_UNWRITTEN_OFF, ctx.unwrittenCount())
+        rawPutU32(shmPtr, LEXFS_CTRL_OFF + 0, head)
+
+        if gotShutdown || devStale { break }
+        if pollStopSignal(&sigInbox) != 0 {
+            let _fl = cSyscall(lk.SYS_LEXELL_FS_POLL, handle, 2, 0, 0, 0)
+            stopRequested = true
+            break
+        }
+        rc = cSyscall(lk.SYS_LEXELL_FS_POLL, handle, 1, 0, 0, 0)
+    }
+
+    if devStale {
+        println("[lexbtrfsd] FAIL: backing block device detached or replaced (stale); unmounting")
+        ctx.fs.pageCache.close()
+        ctx.fs.dev.close()
+        os.quit(2)
+    }
+
+    let _fo = ctx.fs.finalizeAllOpenOrphans()
+    let syncRc = ctx.commitDirtyNow()
+    ctx.fs.close()
+    let _u1 = cMunmap(bRdPtr, bulkArenaBytes)
+    let _u2 = cMunmap(bWrPtr, bulkArenaBytes)
+    let _u3 = cMunmap(dataPtr, dataArenaBytes)
+    let _u4 = cMunmap(pathPtr, pathArenaBytes)
+    let _u5 = cMunmap(shmPtr, LEXFS_SHM_V4_SIZE)
+
+    if syncRc != 0 {
+        println("[lexbtrfsd] FAIL: final sync failed rc=" + intToStr(syncRc))
+        os.quit(1)
+    }
+}

@@ -1,0 +1,340 @@
+// userspace/btrfs/btrfsctl.lxl -- Pure-Lexell Static Btrfs Admin CLI (runs on LexKernel & Linux)
+//
+// Commands:
+//   btrfsctl subvol create [-r] <target_path>
+//   btrfsctl subvol snapshot [-r] <src_subvol_dir> <target_path>
+//   btrfsctl reflink <src_file> <dst_file>
+//   btrfsctl sync <mount_path>
+//   btrfsctl statfs <mount_path>
+
+import "ffi"
+import "io"
+import "os"
+import "strings"
+
+extern "c" fn cOpen(path: ptr, flags: i32, mode: i32): i32 as "open"
+extern "c" fn cClose(fd: i32): i32 as "close"
+extern "c" fn cSyscall(n: int, a1: int, a2: int, a3: int, a4: int, a5: int): int as "syscall"
+
+const SYS_IOCTL: int  = 16
+const SYS_STATFS: int = 137
+
+const O_RDONLY: i32    = 0
+const O_WRONLY: i32    = 1
+const O_CREAT: i32     = 0x40
+const O_TRUNC: i32     = 0x200
+const O_DIRECTORY: i32 = 0x10000
+
+const FICLONE_CMD: int                    = 0x40049409
+const BTRFS_IOC_SYNC_CMD: int             = 0x00009408
+const BTRFS_IOC_SNAP_CREATE_V2_CMD: int   = 0x50009417
+const BTRFS_IOC_SUBVOL_CREATE_V2_CMD: int = 0x50009418
+
+const BTRFS_SUBVOL_RDONLY_FL: u64 = 2
+
+fn ptrToInt(p: ptr): int {
+    var box = ffi.alloc(8)
+    box.setPtr(0, p)
+    var v = 0
+    for b in 0..8 {
+        v |= (int(box.get(b)) << (b * 8))
+    }
+    return v
+}
+
+fn putU64Mem(m: mut &ffi.Mem, off: int, v: u64) {
+    for b in 0..8 {
+        m.set(off + b, byte((v >> (b * 8)) & u64(0xff)))
+    }
+}
+
+fn getU64Mem(m: &ffi.Mem, off: int): u64 {
+    var v: u64 = u64(0)
+    for b in 0..8 {
+        v |= (u64(m.get(off + b)) << (b * 8))
+    }
+    return v
+}
+
+fn hexU64(v: u64): str {
+    let digits = "0123456789abcdef"
+    if v == u64(0) { return "0x0" }
+    var chars: []byte = []
+    var cur = v
+    while cur > u64(0) {
+        let nib = int(cur & u64(0xf))
+        append(mut &chars, digits[nib])
+        cur = cur >> 4
+    }
+    var rev = array(len(chars) + 2, byte(0))
+    rev[0] = byte('0')
+    rev[1] = byte('x')
+    for i in 0..len(chars) {
+        rev[2 + i] = chars[len(chars) - 1 - i]
+    }
+    return strFromBytes(&rev)
+}
+
+fn sysErrCode(rc: int): int {
+    if rc == -1 {
+        let e = io.lastErrno()
+        return if e > 0 { e } else { 1 }
+    }
+    if rc < 0 && rc >= -4095 {
+        return -rc
+    }
+    return 1
+}
+
+type ParentAndName = value record {
+    parent: str
+    name: str
+}
+
+fn splitParentAndName(rawPath: &str): Result[ParentAndName, str] {
+    var p = rawPath.clone()
+    while len(p) > 1 && p[len(p) - 1] == '/' {
+        p = strings.substr(&p, 0, len(p) - 1)
+    }
+    if len(p) == 0 || p == "/" {
+        return Err("invalid target path: " + rawPath)
+    }
+    var lastSlash = -1
+    for i in 0..len(p) {
+        if p[i] == '/' {
+            lastSlash = i
+        }
+    }
+    var parent = "."
+    var name = p.clone()
+    if lastSlash == 0 {
+        parent = "/"
+        name = strings.substr(&p, 1, len(p))
+    } else if lastSlash > 0 {
+        parent = strings.substr(&p, 0, lastSlash)
+        name = strings.substr(&p, lastSlash + 1, len(p))
+    }
+    if len(name) == 0 || name == "." || name == ".." || len(name) > 255 {
+        return Err("invalid target entry name: " + name)
+    }
+    return Ok(ParentAndName{parent: parent, name: name})
+}
+
+fn openPath(path: &str, flags: i32, mode: i32): Result[i32, str] {
+    let cs = ffi.cstr(path)
+    let fd = cOpen(cs.ptr(), flags, mode)
+    if fd < i32(0) {
+        let e = io.lastErrno()
+        return Err("open(" + path + ") failed errno=" + intToStr(e))
+    }
+    return Ok(fd)
+}
+
+fn runSubvolCreate(args: &[str]): Result[Unit, str] {
+    var readOnly = false
+    var target = ""
+    for i in 0..len(args) {
+        if args[i] == "-r" {
+            readOnly = true
+        } else if len(args[i]) > 0 && args[i][0] == '-' {
+            return Err("subvol create: unknown flag " + args[i])
+        } else if len(target) == 0 {
+            target = args[i].clone()
+        } else {
+            return Err("subvol create: unexpected argument " + args[i])
+        }
+    }
+    if len(target) == 0 {
+        return Err("usage: btrfsctl subvol create [-r] <target_path>")
+    }
+    let pn = try splitParentAndName(&target)
+    let dirFd = try openPath(&pn.parent, O_RDONLY | O_DIRECTORY, i32(0))
+
+    var volArgs = ffi.alloc(4096)
+    let flags = if readOnly { BTRFS_SUBVOL_RDONLY_FL } else { u64(0) }
+    putU64Mem(mut &volArgs, 16, flags)
+    let nb = pn.name.bytes()
+    for i in 0..len(nb) {
+        volArgs.set(56 + i, nb[i])
+    }
+    volArgs.set(56 + len(nb), byte(0))
+
+    let rc = cSyscall(SYS_IOCTL, int(dirFd), BTRFS_IOC_SUBVOL_CREATE_V2_CMD, ptrToInt(volArgs.ptr()), 0, 0)
+    let _c = cClose(dirFd)
+    if rc < 0 {
+        return Err("subvol create failed: errno=" + intToStr(sysErrCode(rc)))
+    }
+    println("Create subvolume '" + target + "'" + (if readOnly { " (ro)" } else { "" }))
+    return Ok(Unit{})
+}
+
+fn runSubvolSnapshot(args: &[str]): Result[Unit, str] {
+    var readOnly = false
+    var posArgs: []str = []
+    for i in 0..len(args) {
+        if args[i] == "-r" {
+            readOnly = true
+        } else if len(args[i]) > 0 && args[i][0] == '-' {
+            return Err("subvol snapshot: unknown flag " + args[i])
+        } else {
+            append(mut &posArgs, args[i].clone())
+        }
+    }
+    if len(posArgs) != 2 {
+        return Err("usage: btrfsctl subvol snapshot [-r] <src_subvol_dir> <target_path>")
+    }
+    let srcPath = posArgs[0].clone()
+    let dstPath = posArgs[1].clone()
+    let pn = try splitParentAndName(&dstPath)
+    let srcFd = try openPath(&srcPath, O_RDONLY | O_DIRECTORY, i32(0))
+    var dstDirFd: i32 = i32(-1)
+    match openPath(&pn.parent, O_RDONLY | O_DIRECTORY, i32(0)) {
+        Ok(fd) { dstDirFd = fd }
+        Err(m) {
+            let _c1 = cClose(srcFd)
+            return Err(m)
+        }
+    }
+
+    var volArgs = ffi.alloc(4096)
+    putU64Mem(mut &volArgs, 0, u64(int(srcFd)))
+    let flags = if readOnly { BTRFS_SUBVOL_RDONLY_FL } else { u64(0) }
+    putU64Mem(mut &volArgs, 16, flags)
+    let nb = pn.name.bytes()
+    for i in 0..len(nb) {
+        volArgs.set(56 + i, nb[i])
+    }
+    volArgs.set(56 + len(nb), byte(0))
+
+    let rc = cSyscall(SYS_IOCTL, int(dstDirFd), BTRFS_IOC_SNAP_CREATE_V2_CMD, ptrToInt(volArgs.ptr()), 0, 0)
+    let _c2 = cClose(dstDirFd)
+    let _c1 = cClose(srcFd)
+    if rc < 0 {
+        return Err("subvol snapshot failed: errno=" + intToStr(sysErrCode(rc)))
+    }
+    println("Create snapshot of '" + srcPath + "' in '" + dstPath + "'" + (if readOnly { " (ro)" } else { "" }))
+    return Ok(Unit{})
+}
+
+fn runReflink(args: &[str]): Result[Unit, str] {
+    if len(args) != 2 {
+        return Err("usage: btrfsctl reflink <src_file> <dst_file>")
+    }
+    let srcPath = &args[0]
+    let dstPath = &args[1]
+    let srcFd = try openPath(srcPath, O_RDONLY, i32(0))
+    var dstFd: i32 = i32(-1)
+    match openPath(dstPath, O_WRONLY | O_CREAT | O_TRUNC, i32(0x1a4)) {
+        Ok(fd) { dstFd = fd }
+        Err(m) {
+            let _c1 = cClose(srcFd)
+            return Err(m)
+        }
+    }
+    let rc = cSyscall(SYS_IOCTL, int(dstFd), FICLONE_CMD, int(srcFd), 0, 0)
+    let _c2 = cClose(dstFd)
+    let _c1 = cClose(srcFd)
+    if rc < 0 {
+        return Err("reflink failed: errno=" + intToStr(sysErrCode(rc)))
+    }
+    println("Reflinked '" + srcPath + "' -> '" + dstPath + "'")
+    return Ok(Unit{})
+}
+
+fn runSync(args: &[str]): Result[Unit, str] {
+    if len(args) != 1 {
+        return Err("usage: btrfsctl sync <mount_path>")
+    }
+    let mp = &args[0]
+    let fd = try openPath(mp, O_RDONLY, i32(0))
+    let rc = cSyscall(SYS_IOCTL, int(fd), BTRFS_IOC_SYNC_CMD, 0, 0, 0)
+    let _c = cClose(fd)
+    if rc < 0 {
+        return Err("sync failed: errno=" + intToStr(sysErrCode(rc)))
+    }
+    println("Synced '" + mp + "'")
+    return Ok(Unit{})
+}
+
+fn runStatfs(args: &[str]): Result[Unit, str] {
+    if len(args) != 1 {
+        return Err("usage: btrfsctl statfs <mount_path>")
+    }
+    let mp = &args[0]
+    let cs = ffi.cstr(mp)
+    var sfBuf = ffi.alloc(128)
+    let rc = cSyscall(SYS_STATFS, ptrToInt(cs.ptr()), ptrToInt(sfBuf.ptr()), 0, 0, 0)
+    if rc < 0 {
+        return Err("statfs failed: errno=" + intToStr(sysErrCode(rc)))
+    }
+    let fType  = getU64Mem(&sfBuf, 0)
+    let bsize  = getU64Mem(&sfBuf, 8)
+    let blocks = getU64Mem(&sfBuf, 16)
+    let bfree  = getU64Mem(&sfBuf, 24)
+    let bavail = getU64Mem(&sfBuf, 32)
+    println("f_type=" + hexU64(fType) +
+            " bsize=" + bsize.toStr() +
+            " blocks=" + blocks.toStr() +
+            " bfree=" + bfree.toStr() +
+            " bavail=" + bavail.toStr())
+    return Ok(Unit{})
+}
+
+fn finishCmd(res: Result[Unit, str]) {
+    match res {
+        Ok(_) {}
+        Err(m) {
+            eprintln("btrfsctl: " + m)
+            os.quit(1)
+        }
+    }
+}
+
+fn printUsage() {
+    eprintln("usage:")
+    eprintln("  btrfsctl subvol create [-r] <target_path>")
+    eprintln("  btrfsctl subvol snapshot [-r] <src_subvol_dir> <target_path>")
+    eprintln("  btrfsctl reflink <src_file> <dst_file>")
+    eprintln("  btrfsctl sync <mount_path>")
+    eprintln("  btrfsctl statfs <mount_path>")
+}
+
+fn main() {
+    let argv = os.argv()
+    if len(argv) < 2 {
+        printUsage()
+        os.quit(2)
+    }
+    let cmd = &argv[1]
+    if cmd == "subvol" {
+        if len(argv) < 3 {
+            printUsage()
+            os.quit(2)
+        }
+        let sub = &argv[2]
+        if sub == "create" {
+            finishCmd(runSubvolCreate(&argv[3..len(argv)]))
+            return
+        }
+        if sub == "snapshot" {
+            finishCmd(runSubvolSnapshot(&argv[3..len(argv)]))
+            return
+        }
+        printUsage()
+        os.quit(2)
+    }
+    if cmd == "reflink" {
+        finishCmd(runReflink(&argv[2..len(argv)]))
+        return
+    }
+    if cmd == "sync" {
+        finishCmd(runSync(&argv[2..len(argv)]))
+        return
+    }
+    if cmd == "statfs" {
+        finishCmd(runStatfs(&argv[2..len(argv)]))
+        return
+    }
+    printUsage()
+    os.quit(2)
+}

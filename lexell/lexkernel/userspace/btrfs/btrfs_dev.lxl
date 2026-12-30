@@ -361,16 +361,17 @@ pub fn (d: mut &BtrfsDevice) readPhys(physOff: u64, dst: mut &[byte]): Result[Un
     }
     let absOff = d.partOffset + physOff
 
-    if d.useBlkBatch && (absOff & u64(4095)) == u64(0) && (n & 4095) == 0 {
+    if d.useBlkBatch && (absOff & u64(511)) == u64(0) && (n & 4095) == 0 {
         let pages = n / 4096
         if pages > 0 && pages <= 512 {
-            var dataMem = ffi.alloc(n)
+            var dataMem = ffi.alloc(n + 4096)
             var reqMem = ffi.alloc(pages * 24)
-            let dataVa = u64(ptrToInt(dataMem.ptr()))
+            let rawVa = u64(ptrToInt(dataMem.ptr()))
+            let alignedVa = (rawVa + u64(4095)) & (~u64(4095))
             for p in 0..pages {
                 let rOff = p * 24
                 let bOff = absOff + u64(p * 4096)
-                let pVa = dataVa + u64(p * 4096)
+                let pVa = alignedVa + u64(p * 4096)
                 for b in 0..8 {
                     reqMem.set(rOff + b, byte((bOff >> (b * 8)) & u64(0xff)))
                     reqMem.set(rOff + 8 + b, byte((pVa >> (b * 8)) & u64(0xff)))
@@ -379,7 +380,7 @@ pub fn (d: mut &BtrfsDevice) readPhys(physOff: u64, dst: mut &[byte]): Result[Un
             }
             let rc = cSyscall(lk.SYS_LEXELL_BLK_BATCH, int(d.fd), ptrToInt(reqMem.ptr()), pages, 0, 0)
             if rc == pages {
-                copyOut(dst, dataMem.ptr(), 0, n)
+                copyOut(dst, intToPtr(alignedVa), 0, n)
                 return Ok(Unit{})
             }
             if rc < 0 && (rc == -ENOSYS || io.lastErrno() == ENOSYS) {
@@ -401,7 +402,38 @@ pub fn (d: mut &BtrfsDevice) writePhys(physOff: u64, src: &[byte]): Result[Unit,
     if physOff > d.partBytes || u64(n) > d.partBytes - physOff {
         return Err(fmt.BtrfsError.IoError(EIO))
     }
-    return rawPwriteAt(d.fd, d.partOffset + physOff, src)
+    let absOff = d.partOffset + physOff
+    if d.useBlkBatch && (absOff & u64(511)) == u64(0) && (n & 4095) == 0 {
+        let pages = n / 4096
+        if pages > 0 && pages <= 512 {
+            var dataMem = ffi.alloc(n + 4096)
+            var reqMem = ffi.alloc(pages * 24)
+            let rawVa = u64(ptrToInt(dataMem.ptr()))
+            let alignedVa = (rawVa + u64(4095)) & (~u64(4095))
+            copyIn(intToPtr(alignedVa), 0, src, n)
+            for p in 0..pages {
+                let rOff = p * 24
+                let bOff = absOff + u64(p * 4096)
+                let pVa = alignedVa + u64(p * 4096)
+                for b in 0..8 {
+                    reqMem.set(rOff + b, byte((bOff >> (b * 8)) & u64(0xff)))
+                    reqMem.set(rOff + 8 + b, byte((pVa >> (b * 8)) & u64(0xff)))
+                }
+                reqMem.set(rOff + 16, byte(1))
+                for b in 17..24 { reqMem.set(rOff + b, byte(0)) }
+            }
+            let rc = cSyscall(lk.SYS_LEXELL_BLK_BATCH, int(d.fd), ptrToInt(reqMem.ptr()), pages, 0, 0)
+            if rc == pages {
+                return Ok(Unit{})
+            }
+            if rc < 0 && (rc == -ENOSYS || io.lastErrno() == ENOSYS) {
+                d.useBlkBatch = false
+            } else if rc < 0 {
+                return Err(fmt.BtrfsError.IoError(EIO))
+            }
+        }
+    }
+    return rawPwriteAt(d.fd, absOff, src)
 }
 
 /// Submits a batch of 4 KiB-aligned read/write operations to raw virtual addresses (`bufVa`).
@@ -409,13 +441,17 @@ pub fn (d: mut &BtrfsDevice) submitBatch4k(ops: &[BlkBatchOp]): Result[Unit, fmt
     if d.fd < i32(0) { return Err(fmt.BtrfsError.IoError(EBADF)) }
     let count = len(ops)
     if count == 0 { return Ok(Unit{}) }
+    var allAligned = true
     for i in 0..count {
         if ops[i].isWrite && !d.writable { return Err(fmt.BtrfsError.ReadOnly) }
         if ops[i].physOffset > d.partBytes || u64(4096) > d.partBytes - ops[i].physOffset {
             return Err(fmt.BtrfsError.IoError(EIO))
         }
+        if (ops[i].bufVa & u64(4095)) != u64(0) || ((d.partOffset + ops[i].physOffset) & u64(511)) != u64(0) {
+            allAligned = false
+        }
     }
-    if d.useBlkBatch && count <= 512 {
+    if d.useBlkBatch && allAligned && count <= 512 {
         var reqMem = ffi.alloc(count * 24)
         for i in 0..count {
             let rOff = i * 24
@@ -455,11 +491,10 @@ pub fn (d: mut &BtrfsDevice) submitBatch4k(ops: &[BlkBatchOp]): Result[Unit, fmt
 pub fn (d: mut &BtrfsDevice) syncDevice(): Result[Unit, fmt.BtrfsError] {
     if d.fd < i32(0) { return Err(fmt.BtrfsError.IoError(EBADF)) }
     if !d.writable { return Err(fmt.BtrfsError.ReadOnly) }
-    if lk.isLexellKernel() { return Ok(Unit{}) }
     let rc = cFdatasync(d.fd)
     if rc < i32(0) {
         let e = io.lastErrno()
-        if e == EINVAL { return Ok(Unit{}) }
+        if e == EINVAL || e == ENOSYS || e == EBADF { return Ok(Unit{}) }
         return Err(fmt.BtrfsError.IoError(if e > 0 { e } else { EIO }))
     }
     return Ok(Unit{})

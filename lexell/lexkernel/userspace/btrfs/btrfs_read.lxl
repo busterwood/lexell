@@ -1887,6 +1887,261 @@ pub fn (fs: mut &BtrfsFs) ensureCachePagePtr(vino: u32, pageIdx: u64): Result[pt
     }
 }
 
+/// Ensures `(vino, pageIdx)` is decoded & cached in the 4 KiB-aligned `PageCache` arena,
+/// optionally pinning it read-only (`pinRo`, bounded by `pinCap`) and returning its `u64` VA.
+pub fn (fs: mut &BtrfsFs) ensureCachePageVa(
+    vino: u32,
+    pageIdx: u64,
+    pinRo: bool,
+    pinCap: u64
+): Result[u64, fmt.BtrfsError] {
+    if fs.pageCache.hasCachedPage(vino, pageIdx) {
+        if pinRo {
+            return match fs.pageCache.pinPageVa(vino, pageIdx, pinCap) {
+                Some(va) { Ok(va) }
+                None     { Err(fmt.BtrfsError.NoMem) }
+            }
+        }
+        return match fs.pageCache.getCachePageVa(vino, pageIdx) {
+            Some(va) { Ok(va) }
+            None     { Err(fmt.BtrfsError.NoMem) }
+        }
+    }
+    if pinRo && fs.pageCache.pinnedRoPages >= pinCap {
+        return Err(fmt.BtrfsError.NoMem)
+    }
+    let refKey = try fs.resolveVino(vino)
+    let loaded = try fs.loadInodeItem(refKey.rootId, refKey.objectid)
+    if (loaded.ino.mode & fmt.S_IFMT) == fmt.S_IFDIR {
+        return Err(fmt.BtrfsError.IsDir)
+    }
+    fs.pageCache.noteMiss()
+    let _ = try fs.loadAndCacheFilePage(vino, refKey, loaded.tree, &loaded.ino, pageIdx)
+    if pinRo {
+        return match fs.pageCache.pinPageVa(vino, pageIdx, pinCap) {
+            Some(va) { Ok(va) }
+            None     { Err(fmt.BtrfsError.NoMem) }
+        }
+    }
+    return match fs.pageCache.getCachePageVa(vino, pageIdx) {
+        Some(va) { Ok(va) }
+        None     { Err(fmt.BtrfsError.NoMem) }
+    }
+}
+
+/// Single-component directory lookup (`"."`, `".."`, or direct child entry including nested subvolumes),
+/// without following symlinks, for Ring-3 `lexbtrfsd` DAC/openat2 path resolution.
+pub fn (fs: mut &BtrfsFs) lookupOneInDir(dirVino: u32, name: &str): Result[u32, fmt.BtrfsError] {
+    let dirRef = try fs.resolveVino(dirVino)
+    let dirLoaded = try fs.loadInodeItem(dirRef.rootId, dirRef.objectid)
+    if (dirLoaded.ino.mode & fmt.S_IFMT) != fmt.S_IFDIR {
+        return Err(fmt.BtrfsError.NotDir)
+    }
+    if name == "." || len(name) == 0 {
+        return Ok(dirVino)
+    }
+    if name == ".." {
+        let pRef = try fs.resolveParentDir(dirRef)
+        return fs.internVino(pRef.rootId, pRef.objectid)
+    }
+    let cRef = try fs.lookupChildInDir(dirRef, name.bytes())
+    let _ = try fs.loadInodeItem(cRef.rootId, cRef.objectid)
+    return fs.internVino(cRef.rootId, cRef.objectid)
+}
+
+pub fn (fs: mut &BtrfsFs) isDirEmptyVino(dirVino: u32): Result[bool, fmt.BtrfsError] {
+    let dirRef = try fs.resolveVino(dirVino)
+    if isStubSubvolObjId(dirRef.objectid) {
+        return Ok(true)
+    }
+    let loaded = try fs.loadInodeItem(dirRef.rootId, dirRef.objectid)
+    if (loaded.ino.mode & fmt.S_IFMT) != fmt.S_IFDIR {
+        return Err(fmt.BtrfsError.NotDir)
+    }
+    if loaded.ino.size != u64(0) {
+        return Ok(false)
+    }
+    return bwrite.isDirEmptyOnDisk(mut &fs.dev, &fs.chunks, mut &fs.nodeCache, loaded.tree, dirRef.objectid)
+}
+
+pub fn (fs: mut &BtrfsFs) isSubvolRootVino(vino: u32): Result[bool, fmt.BtrfsError] {
+    let refKey = try fs.resolveVino(vino)
+    if isStubSubvolObjId(refKey.objectid) {
+        return Ok(true)
+    }
+    let tree = try fs.getSubvolTree(refKey.rootId)
+    return Ok(refKey.objectid == tree.rootDirid)
+}
+
+/// Resolves the directory entry name of `childVino` inside `parentVino` in O(log N) via
+/// `INODE_REF` / `ROOT_BACKREF` (with `DIR_INDEX` fallback for `INODE_EXTREF` / stub mountpoints),
+/// powering `OP_BUILD_DIR_PATH` (`fchdir` / `getcwd`).
+pub fn (fs: mut &BtrfsFs) findChildNameInParent(parentVino: u32, childVino: u32): Result[str, fmt.BtrfsError] {
+    let pRef = try fs.resolveVino(parentVino)
+    let cRef = try fs.resolveVino(childVino)
+
+    if pRef.rootId == cRef.rootId && !isStubSubvolObjId(cRef.objectid) {
+        let tree = try fs.getSubvolTree(cRef.rootId)
+        let refKey = fmt.BtrfsKey{
+            objectid: cRef.objectid,
+            itemType: fmt.BTRFS_INODE_REF_KEY,
+            offset: pRef.objectid
+        }
+        match try btree.searchExact(mut &fs.nodeCache, mut &fs.dev, &fs.chunks, tree.bytenr, tree.level, refKey) {
+            Some(pay) {
+                if len(pay) >= 10 {
+                    let nlen = int(fmt.getU16LE(&pay, 8))
+                    if nlen > 0 && 10 + nlen <= len(pay) {
+                        return Ok(strFromBytes(&pay[10 .. 10 + nlen]))
+                    }
+                }
+            }
+            None {}
+        }
+    } else if pRef.rootId != cRef.rootId {
+        let backKey = fmt.BtrfsKey{
+            objectid: cRef.rootId,
+            itemType: fmt.BTRFS_ROOT_BACKREF_KEY,
+            offset: pRef.rootId
+        }
+        match try btree.searchExact(mut &fs.nodeCache, mut &fs.dev, &fs.chunks, fs.rootTree.bytenr, fs.rootTree.level, backKey) {
+            Some(pay) {
+                if len(pay) >= 18 {
+                    let dirId = fmt.getU64LE(&pay, 0)
+                    let nlen = int(fmt.getU16LE(&pay, 16))
+                    if dirId == pRef.objectid && nlen > 0 && 18 + nlen <= len(pay) {
+                        return Ok(strFromBytes(&pay[18 .. 18 + nlen]))
+                    }
+                }
+            }
+            None {}
+        }
+    }
+
+    var cur: u64 = u64(2)
+    while true {
+        let batch = try fs.readdirVino(parentVino, cur, 64)
+        for ent in batch.entries {
+            if ent.vino == childVino {
+                return Ok(ent.name.clone())
+            }
+        }
+        if batch.eof { break }
+        cur = batch.nextCursor
+    }
+    return Err(fmt.BtrfsError.NotFound)
+}
+
+/// Scans `ORPHAN_ITEM` (`objectid = BTRFS_ORPHAN_OBJECTID`, `itemType = 48`) across all writable
+/// subvolumes at writable mount time, purging any leftover `nlink == 0` orphan inodes from an
+/// unclean crash or `SIGKILL` and committing the cleanup cleanly.
+pub fn (fs: mut &BtrfsFs) purgeStartupOrphans(): Result[int, fmt.BtrfsError] {
+    if !fs.dev.writable {
+        return Ok(0)
+    }
+    var subvolIds: []u64 = []
+    fs.subvolCache.each(fn(rid: &u64, _: &TreeRootLoc) {
+        append(mut &subvolIds, rid + u64(0))
+    })
+    sort(mut &subvolIds)
+
+    var purged = 0
+    for rid in subvolIds {
+        let tree = try fs.getSubvolTree(rid)
+        if (tree.flags & fmt.BTRFS_ROOT_SUBVOL_RDONLY) != u64(0) {
+            continue
+        }
+        var orphanObjs: []u64 = []
+        try btree.scanRange(
+            mut &fs.nodeCache,
+            mut &fs.dev,
+            &fs.chunks,
+            tree.bytenr,
+            tree.level,
+            fmt.BtrfsKey{objectid: fmt.BTRFS_ORPHAN_OBJECTID, itemType: fmt.BTRFS_ORPHAN_ITEM_KEY, offset: u64(0)},
+            fmt.BtrfsKey{objectid: fmt.BTRFS_ORPHAN_OBJECTID, itemType: fmt.BTRFS_ORPHAN_ITEM_KEY, offset: fmt.BTRFS_MAX_U64},
+            fn(k: fmt.BtrfsKey, _: &[byte]): Result[bool, fmt.BtrfsError] {
+                if k.objectid == fmt.BTRFS_ORPHAN_OBJECTID &&
+                   k.itemType == fmt.BTRFS_ORPHAN_ITEM_KEY &&
+                   k.offset >= fmt.BTRFS_FIRST_FREE_OBJECTID &&
+                   k.offset <= fmt.BTRFS_LAST_FREE_OBJECTID {
+                    append(mut &orphanObjs, k.offset)
+                }
+                return Ok(true)
+            }
+        )
+        for objId in orphanObjs {
+            var subvolLoc = try fs.checkSubvolWritable(rid)
+            var shouldPurge = false
+            match fs.loadInodeItem(rid, objId) {
+                Ok(loaded) {
+                    if loaded.ino.nlink == u32(0) {
+                        shouldPurge = true
+                    }
+                }
+                Err(e) {
+                    if e == fmt.BtrfsError.NotFound {
+                        shouldPurge = true
+                    } else {
+                        return Err(e)
+                    }
+                }
+            }
+            if shouldPurge {
+                try bwrite.purgeInodeCompletely(
+                    mut &fs.we,
+                    mut &fs.dev,
+                    mut &fs.sb,
+                    mut &fs.chunks,
+                    mut &fs.nodeCache,
+                    mut &fs.devTree,
+                    mut &subvolLoc,
+                    objId
+                )
+            } else {
+                let orphanKey = fmt.BtrfsKey{
+                    objectid: fmt.BTRFS_ORPHAN_OBJECTID,
+                    itemType: fmt.BTRFS_ORPHAN_ITEM_KEY,
+                    offset: objId
+                }
+                let _d = try bwrite.treeDeleteItem(
+                    mut &fs.we,
+                    mut &fs.dev,
+                    mut &fs.sb,
+                    mut &fs.chunks,
+                    mut &fs.nodeCache,
+                    mut &fs.devTree,
+                    subvolLoc.rootId,
+                    mut &subvolLoc,
+                    orphanKey
+                )
+            }
+            fs.saveSubvolTree(subvolLoc)
+            purged += 1
+        }
+    }
+    if purged > 0 {
+        try fs.syncFs()
+    }
+    return Ok(purged)
+}
+
+/// Releases all remaining in-daemon open-unlinked orphan pins on `OP_SHUTDOWN` before final commit.
+pub fn (fs: mut &BtrfsFs) finalizeAllOpenOrphans(): Result[Unit, fmt.BtrfsError] {
+    if !fs.dev.writable {
+        return Ok(Unit{})
+    }
+    var orphanVinos: []u32 = []
+    fs.orphanUnlinked.each(fn(v: &u32, _: &bool) {
+        append(mut &orphanVinos, v + u32(0))
+    })
+    for v in orphanVinos {
+        fs.openPins.put(v, u32(1))
+        try fs.openFdPinRelease(v)
+    }
+    return Ok(Unit{})
+}
+
 pub fn (fs: &BtrfsFs) statfsInfo(): BtrfsStatfs {
     var liveUsed = fs.sb.bytesUsed
     if fs.we.initialized {
@@ -3242,6 +3497,21 @@ pub fn (fs: mut &BtrfsFs) utimensVino(
     setA: bool,
     setM: bool
 ): Result[Unit, fmt.BtrfsError] {
+    let now = bwrite.nowTimespec()
+    return fs.utimensWithCtimeVino(vino, aSec, aNsec, mSec, mNsec, setA, setM, now.sec, now.nsec)
+}
+
+pub fn (fs: mut &BtrfsFs) utimensWithCtimeVino(
+    vino: u32,
+    aSec: u64,
+    aNsec: u32,
+    mSec: u64,
+    mNsec: u32,
+    setA: bool,
+    setM: bool,
+    cSec: u64,
+    cNsec: u32
+): Result[Unit, fmt.BtrfsError] {
     let refKey = try fs.resolveVino(vino)
     var subvolLoc = try fs.checkSubvolWritable(refKey.rootId)
     var ino = (try fs.loadInodeItem(refKey.rootId, refKey.objectid)).ino
@@ -3252,7 +3522,12 @@ pub fn (fs: mut &BtrfsFs) utimensVino(
         ino.mtime = fmt.BtrfsTimespec{sec: mSec, nsec: mNsec}
     }
     ino.transid = fs.we.transid
-    ino.ctime = bwrite.nowTimespec()
+    let now = bwrite.nowTimespec()
+    ino.ctime = if cSec > u64(0) || cNsec > u32(0) {
+        fmt.BtrfsTimespec{sec: cSec, nsec: cNsec}
+    } else {
+        now
+    }
     return fs.putInodeInSubvol(mut &subvolLoc, refKey.objectid, &ino)
 }
 
