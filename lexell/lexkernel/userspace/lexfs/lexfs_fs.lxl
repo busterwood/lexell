@@ -476,8 +476,12 @@ pub fn mkfsPool(
 }
 
 pub fn mountPool(devPaths: &[]str, keyPath: &str, writable: bool): Result[LexFsPool, fmt.LexFsError] {
-    if len(devPaths) == 0 { return Err(fmt.LexFsError.InvalidArg) }
     let hostKeys = try lcrypto.loadHostKeyFile(keyPath)
+    return mountPoolWithKeys(devPaths, hostKeys, writable)
+}
+
+pub fn mountPoolWithKeys(devPaths: &[]str, hostKeys: lcrypto.HostKeyBundle, writable: bool): Result[LexFsPool, fmt.LexFsError] {
+    if len(devPaths) == 0 { return Err(fmt.LexFsError.InvalidArg) }
     var poolDevs = ldev.newPoolDevices()
     let writeLog = parseEnvWriteLog()
     let nonceLog = parseEnvNonceLog()
@@ -754,7 +758,7 @@ pub fn (p: mut &LexFsPool) createDataset(
             gid: u32(0),
             nlink: u32(2),
             flags: u32(0),
-            rdev: u64(0),
+            rdev: fmt.ROOT_OBJ_ID, // S_IFDIR stores parent objId in rdev for O(1) ".." & buildDirPath
             size: u64(0),
             atimeSec: now, atimeNsec: u32(0),
             mtimeSec: now, mtimeNsec: u32(0),
@@ -1100,15 +1104,18 @@ pub fn (p: mut &LexFsPool) createNodeInDir(
     p.datasets[dsIdx].nextObjId = objId + u64(1)
     let now = nowSec()
     let isDir = (mode & fmt.S_IFMT) == fmt.S_IFDIR
+    let effRdev = if isDir { parentId } else { rdev }
+    let effGid = if (parent.mode & u32(0x400)) != u32(0) { parent.gid } else { gid }
+    let effMode = if isDir && (parent.mode & u32(0x400)) != u32(0) { mode | u32(0x400) } else { mode }
     let ino = fmt.InodeVal{
         objId: objId,
         generation: u32(p.txg + u64(1)),
-        mode: mode,
+        mode: effMode,
         uid: uid,
-        gid: gid,
+        gid: effGid,
         nlink: if isDir { u32(2) } else { u32(1) },
         flags: u32(0),
-        rdev: rdev,
+        rdev: effRdev,
         size: u64(0),
         atimeSec: now, atimeNsec: u32(0),
         mtimeSec: now, mtimeNsec: u32(0),
@@ -1347,6 +1354,10 @@ pub fn (p: mut &LexFsPool) renameInDataset(
         dType: srcEnt.dType,
     }, true)
     if srcIsDir && oldDirId != newDirId {
+        var movedDir = try p.getInode(dsIdx, srcEnt.childObjId)
+        movedDir.rdev = newDirId
+        movedDir.ctimeSec = nowSec()
+        try putInode(mut &p, dsIdx, &movedDir, true)
         var od = try p.getInode(dsIdx, oldDirId)
         if od.nlink > u32(2) { od.nlink = od.nlink - u32(1) }
         try putInode(mut &p, dsIdx, &od, true)
@@ -1355,6 +1366,166 @@ pub fn (p: mut &LexFsPool) renameInDataset(
         try putInode(mut &p, dsIdx, &nd, true)
     }
     return Ok(Unit{})
+}
+
+pub fn (p: mut &LexFsPool) isAncestorDir(dsIdx: int, ancId: u64, dirId: u64): Result[bool, fmt.LexFsError] {
+    var cur = dirId
+    var hops = 0
+    while hops < 2048 {
+        if cur == ancId { return Ok(true) }
+        if cur == fmt.ROOT_OBJ_ID || cur == u64(0) { return Ok(false) }
+        let ino = try p.getInode(dsIdx, cur)
+        let par = ino.rdev
+        if par == cur || par == u64(0) { return Ok(false) }
+        cur = par
+        hops += 1
+    }
+    return Ok(false)
+}
+
+pub fn (p: mut &LexFsPool) renameExchangeInDataset(
+    dsIdx: int,
+    dirA: u64,
+    nameA: &str,
+    dirB: u64,
+    nameB: &str
+): Result[Unit, fmt.LexFsError] {
+    if !p.writable || p.datasets[dsIdx].readOnly { return Err(fmt.LexFsError.ReadOnly) }
+    if dirA == dirB && nameA == nameB { return Ok(Unit{}) }
+    let entA = match try p.lookupChild(dsIdx, dirA, nameA) {
+        Some(e) { e }
+        None { return Err(fmt.LexFsError.NotFound) }
+    }
+    let entB = match try p.lookupChild(dsIdx, dirB, nameB) {
+        Some(e) { e }
+        None { return Err(fmt.LexFsError.NotFound) }
+    }
+    if entA.childObjId == entB.childObjId { return Ok(Unit{}) }
+    var inoA = try p.getInode(dsIdx, entA.childObjId)
+    var inoB = try p.getInode(dsIdx, entB.childObjId)
+    let isDirA = (inoA.mode & fmt.S_IFMT) == fmt.S_IFDIR
+    let isDirB = (inoB.mode & fmt.S_IFMT) == fmt.S_IFDIR
+    if isDirA && try p.isAncestorDir(dsIdx, entA.childObjId, dirB) { return Err(fmt.LexFsError.InvalidArg) }
+    if isDirB && try p.isAncestorDir(dsIdx, entB.childObjId, dirA) { return Err(fmt.LexFsError.InvalidArg) }
+
+    let _rmA = try removeDirEntry(mut &p, dsIdx, dirA, nameA)
+    let _rmB = try removeDirEntry(mut &p, dsIdx, dirB, nameB)
+    try addDirEntry(mut &p, dsIdx, dirA, fmt.DirEntry{
+        name: nameA.clone(), childObjId: entB.childObjId, childGen: entB.childGen, dType: entB.dType
+    }, true)
+    try addDirEntry(mut &p, dsIdx, dirB, fmt.DirEntry{
+        name: nameB.clone(), childObjId: entA.childObjId, childGen: entA.childGen, dType: entA.dType
+    }, true)
+
+    if dirA != dirB {
+        if isDirA {
+            inoA.rdev = dirB
+            try putInode(mut &p, dsIdx, &inoA, true)
+        }
+        if isDirB {
+            inoB.rdev = dirA
+            try putInode(mut &p, dsIdx, &inoB, true)
+        }
+        if isDirA != isDirB {
+            var dA = try p.getInode(dsIdx, dirA)
+            var dB = try p.getInode(dsIdx, dirB)
+            if isDirA {
+                if dA.nlink > u32(2) { dA.nlink = dA.nlink - u32(1) }
+                dB.nlink = dB.nlink + u32(1)
+            } else {
+                dA.nlink = dA.nlink + u32(1)
+                if dB.nlink > u32(2) { dB.nlink = dB.nlink - u32(1) }
+            }
+            try putInode(mut &p, dsIdx, &dA, true)
+            try putInode(mut &p, dsIdx, &dB, true)
+        }
+    }
+    return Ok(Unit{})
+}
+
+pub fn (p: mut &LexFsPool) lookupOneInDir(dsIdx: int, dirObjId: u64, name: &str): Result[u64, fmt.LexFsError] {
+    if name == "." { return Ok(dirObjId) }
+    if name == ".." {
+        if dirObjId == fmt.ROOT_OBJ_ID { return Ok(fmt.ROOT_OBJ_ID) }
+        let ino = try p.getInode(dsIdx, dirObjId)
+        if ino.rdev != u64(0) { return Ok(ino.rdev) }
+        return Ok(fmt.ROOT_OBJ_ID)
+    }
+    match try p.lookupChild(dsIdx, dirObjId, name) {
+        Some(e) { return Ok(e.childObjId) }
+        None { return Err(fmt.LexFsError.NotFound) }
+    }
+}
+
+pub fn (p: mut &LexFsPool) findChildNameInParent(dsIdx: int, parentId: u64, childObjId: u64): Result[str, fmt.LexFsError] {
+    let ents = try p.readdir(dsIdx, parentId)
+    for e in ents {
+        if e.childObjId == childObjId { return Ok(e.name) }
+    }
+    return Err(fmt.LexFsError.NotFound)
+}
+
+pub fn (p: mut &LexFsPool) chmodInode(dsIdx: int, objId: u64, permBits: u32): Result[Unit, fmt.LexFsError] {
+    if !p.writable || p.datasets[dsIdx].readOnly { return Err(fmt.LexFsError.ReadOnly) }
+    var ino = try p.getInode(dsIdx, objId)
+    ino.mode = (ino.mode & fmt.S_IFMT) | (permBits & u32(0xfff))
+    ino.ctimeSec = nowSec()
+    try putInode(mut &p, dsIdx, &ino, true)
+    return Ok(Unit{})
+}
+
+pub fn (p: mut &LexFsPool) chownInode(dsIdx: int, objId: u64, newUid: u32, newGid: u32): Result[Unit, fmt.LexFsError] {
+    if !p.writable || p.datasets[dsIdx].readOnly { return Err(fmt.LexFsError.ReadOnly) }
+    var ino = try p.getInode(dsIdx, objId)
+    ino.uid = newUid
+    ino.gid = newGid
+    ino.ctimeSec = nowSec()
+    try putInode(mut &p, dsIdx, &ino, true)
+    return Ok(Unit{})
+}
+
+pub fn (p: mut &LexFsPool) utimensInode(
+    dsIdx: int, objId: u64,
+    aSec: int, aNsec: u32, mSec: int, mNsec: u32,
+    setA: bool, setM: bool, cSec: int, cNsec: u32
+): Result[Unit, fmt.LexFsError] {
+    if !p.writable || p.datasets[dsIdx].readOnly { return Err(fmt.LexFsError.ReadOnly) }
+    var ino = try p.getInode(dsIdx, objId)
+    if setA { ino.atimeSec = aSec; ino.atimeNsec = aNsec }
+    if setM { ino.mtimeSec = mSec; ino.mtimeNsec = mNsec }
+    ino.ctimeSec = if cSec > 0 { cSec } else { nowSec() }
+    ino.ctimeNsec = cNsec
+    try putInode(mut &p, dsIdx, &ino, true)
+    return Ok(Unit{})
+}
+
+pub type StatfsInfo = value record {
+    pub fType: u64
+    pub bsize: u64
+    pub blocks: u64
+    pub bfree: u64
+    pub bavail: u64
+    pub fsid0: u32
+    pub fsid1: u32
+}
+
+pub fn (p: &LexFsPool) statfsInfo(): StatfsInfo {
+    let bsize = u64(4096)
+    let totalZones = u64(p.zt.onlineTotalZones())
+    let usedZones = u64(p.zt.countUsedZonesOnOnline())
+    let slackZones = u64(p.zt.deleteSlackZones())
+    let totalBytes = totalZones * u64(p.zt.zoneSize)
+    let freeZones = if totalZones > usedZones { totalZones - usedZones } else { u64(0) }
+    let availZones = if freeZones > slackZones { freeZones - slackZones } else { u64(0) }
+    return StatfsInfo{
+        fType: u64(fmt.LEXFS_SUPER_MAGIC),
+        bsize: bsize,
+        blocks: totalBytes / bsize,
+        bfree: (freeZones * u64(p.zt.zoneSize)) / bsize,
+        bavail: (availZones * u64(p.zt.zoneSize)) / bsize,
+        fsid0: fmt.getU32LE(&p.poolUuid[..], 0),
+        fsid1: fmt.getU32LE(&p.poolUuid[..], 4),
+    }
 }
 
 // ---------------------------------------------------------------- File Read / Write / Truncate (Inline + Slab Extents + CAS Dedup)
