@@ -130,6 +130,15 @@ limine_rsdp_req:
 limine_rsdp_resp:
     .quad 0
 
+    /* Executable (Kernel) File Request -- provides limine_file.string (kernel cmdline) */
+    .align 8
+limine_kfile_req:
+    .quad 0xc7b1dd30df4c8b88, 0x0a82e883a194f07b
+    .quad 0xad97e90e83f1ed67, 0x31eb5d1c5ff23b69
+    .quad 0
+limine_kfile_resp:
+    .quad 0
+
 .section .limine_requests_end, "a", @progbits
     .quad 0xadc0e0531bb10d03, 0x9572709f31764c62
 
@@ -546,6 +555,18 @@ _start_bsp:
     inc r10
     jmp .Lmod_loop
 .Ldone_mods:
+
+    /* Extract Limine kernel cmdline pointer -> BootInfo.padBootInfo2 (+488) */
+    mov qword ptr [rbx + 488], 0
+    mov rax, qword ptr [rip + limine_kfile_resp]
+    test rax, rax
+    jz .Ldone_kcmdline
+    mov rdi, qword ptr [rax + 8]        /* limine_executable_file_response.executable_file */
+    test rdi, rdi
+    jz .Ldone_kcmdline
+    mov rax, qword ptr [rdi + 32]       /* limine_file.string (kernel cmdline) */
+    mov qword ptr [rbx + 488], rax
+.Ldone_kcmdline:
 
     /* Extract up to MAX_FB_HEADS=4 Limine linear framebuffers.
      * Legacy head-0 fields stay at +112..132; multi-head metadata lives at

@@ -65,6 +65,7 @@ MULTI_PRP_TEST_C = r"""
 
 #define LXL_OP_BLK_READ_4K   1U
 #define LXL_OP_BLK_WRITE_4K  2U
+#define LXL_HANDLE_NVME      0x80000000U
 #define LXL_KICK_F_WAIT_ONE  1U
 #define SQ_MASK              63U
 #define CQ_MASK              255U
@@ -386,7 +387,73 @@ static int run_lexring_multictrl_64k(void) {
         printf("[multi_prp] FAIL lexring 64K expected 2 SQEs, got %llu\n", (unsigned long long)delta);
         return -1;
     }
-    printf("[multi_prp] PASS lexring_nvme1n2_64k crc=0x%08x ioOps_delta=%llu\n",
+
+    /* Phase 2C: lexring negative tests (must post error CQEs & NEVER wedge SQ!) */
+    /* nvme1n2 is 6 MiB = 1536 4K blocks = 12288 512B sectors; nvme0n1 has mdts=512 KiB */
+    struct {
+        uint32_t handle;
+        uint32_t byte_len;
+        uint64_t sector;
+        int32_t  want_err;
+        const char *name;
+    } neg_cases[] = {
+        { LXL_HANDLE_NVME | HANDLE_C1_NS2, 4096U, 1536ULL * 8ULL,                -22, "oob_exact_end" },
+        { LXL_HANDLE_NVME | HANDLE_C1_NS2, 4096U, (1536ULL - 1ULL) * 8ULL + 7ULL,-22, "unaligned_eod_1pg" },
+        { LXL_HANDLE_NVME | HANDLE_C1_NS2, 8192U, (1536ULL - 2ULL) * 8ULL + 7ULL,-22, "unaligned_eod_2pg" },
+        { 0x00010000U,                     4096U, 0ULL,                          -22, "reserved_handle_bit" },
+        { LXL_HANDLE_NVME | 0x00010101U,   4096U, 0ULL,                          -22, "reserved_handle_with_flag" },
+        { LXL_HANDLE_NVME | (7U << 8),     4096U, 0ULL,                          -22, "invalid_ctrl_idx" },
+        { LXL_HANDLE_NVME | (1U << 8) | 7U,4096U, 0ULL,                          -22, "invalid_ns_idx" },
+        { LXL_HANDLE_NVME | 0U,         1048576U, 0ULL,                          -22, "exceeds_mdts_ctrl0" },
+    };
+    for (size_t i = 0; i < sizeof(neg_cases) / sizeof(neg_cases[0]); i++) {
+        uint64_t tag = 0x7800ULL + (uint64_t)i;
+        memset(&sq[sqt & SQ_MASK], 0, sizeof(struct SqEntry));
+        sq[sqt & SQ_MASK].opcode      = LXL_OP_BLK_READ_4K;
+        sq[sqt & SQ_MASK].handleIdx   = neg_cases[i].handle;
+        sq[sqt & SQ_MASK].arenaOffset = 2U * LEN;
+        sq[sqt & SQ_MASK].byteLen     = neg_cases[i].byte_len;
+        sq[sqt & SQ_MASK].sectorOrArg = neg_cases[i].sector;
+        sq[sqt & SQ_MASK].coroPtr     = tag;
+        __atomic_store_n(&ctrl->sqTail, sqt + 1U, __ATOMIC_RELEASE);
+        sqt++;
+        while (__atomic_load_n(&ctrl->cqTail, __ATOMIC_ACQUIRE) == cqh) {
+            (void)syscall(SYS_LEXELL_KICK, (long)LXL_KICK_F_WAIT_ONE, 1L);
+        }
+        cqe = cq[cqh & CQ_MASK];
+        cqh++;
+        __atomic_store_n(&ctrl->cqHead, cqh, __ATOMIC_RELEASE);
+        if (cqe.coroPtr != tag || cqe.result != neg_cases[i].want_err) {
+            printf("[multi_prp] FAIL lexring neg(%s) cqe=(0x%llx, %d) want=(0x%llx, %d)\n",
+                   neg_cases[i].name, (unsigned long long)cqe.coroPtr, cqe.result,
+                   (unsigned long long)tag, neg_cases[i].want_err);
+            return -1;
+        }
+    }
+    /* Follow-up valid op proves SQ did NOT stall after all negative cases */
+    memset(arena + 2U * LEN, 0x33, 4096U);
+    memset(&sq[sqt & SQ_MASK], 0, sizeof(struct SqEntry));
+    sq[sqt & SQ_MASK].opcode      = LXL_OP_BLK_READ_4K;
+    sq[sqt & SQ_MASK].handleIdx   = LXL_HANDLE_NVME | HANDLE_C1_NS2;
+    sq[sqt & SQ_MASK].arenaOffset = 2U * LEN;
+    sq[sqt & SQ_MASK].byteLen     = 4096U;
+    sq[sqt & SQ_MASK].sectorOrArg = SECTOR_BASE;
+    sq[sqt & SQ_MASK].coroPtr     = 0x78FFULL;
+    __atomic_store_n(&ctrl->sqTail, sqt + 1U, __ATOMIC_RELEASE);
+    sqt++;
+    while (__atomic_load_n(&ctrl->cqTail, __ATOMIC_ACQUIRE) == cqh) {
+        (void)syscall(SYS_LEXELL_KICK, (long)LXL_KICK_F_WAIT_ONE, 1L);
+    }
+    cqe = cq[cqh & CQ_MASK];
+    cqh++;
+    __atomic_store_n(&ctrl->cqHead, cqh, __ATOMIC_RELEASE);
+    if (cqe.coroPtr != 0x78FFULL || cqe.result != 4096 || memcmp(arena, arena + 2U * LEN, 4096U) != 0) {
+        printf("[multi_prp] FAIL lexring post-neg valid read cqe=(0x%llx, %d)\n",
+               (unsigned long long)cqe.coroPtr, cqe.result);
+        return -1;
+    }
+
+    printf("[multi_prp] PASS lexring_nvme1n2_64k_and_neg crc=0x%08x ioOps_delta=%llu\n",
            expect_crc, (unsigned long long)delta);
     fflush(stdout);
     return 0;
@@ -550,9 +617,10 @@ int main(void) {
         verify_dev_meta("/dev/nvme1n2", fd1n2, 6ULL * 1024ULL * 1024ULL,  &ino2, &rdev2) != 0) {
         return 7;
     }
-    if (ino0 == ino1 || ino1 == ino2 || ino0 == ino2 ||
+    if (ino0 != 0x4000 || ino1 != 0x4010 || ino2 != 0x4011 ||
         rdev0 == rdev1 || rdev1 == rdev2 || rdev0 == rdev2) {
-        printf("[multi_prp] FAIL device st_ino/st_rdev collision\n");
+        printf("[multi_prp] FAIL device st_ino/st_rdev unexpected ino=(0x%llx,0x%llx,0x%llx)\n",
+               (unsigned long long)ino0, (unsigned long long)ino1, (unsigned long long)ino2);
         return 8;
     }
     printf("[multi_prp] PASS phase1_discovery_and_meta ctrls=%llu ring0=%d sizes=8M/12M/6M\n",
@@ -677,6 +745,492 @@ int main(void) {
 }
 """
 
+COEXIST_4K_SPARSE_TEST_C = r"""
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+#define BLKGETSIZE64 0x80081272UL
+#define BLKSSZGET    0x1268UL
+
+#define SYS_LEXELL_SETUP_RINGS  1450L
+#define SYS_LEXELL_KICK         1457L
+#define SYS_LEXELL_VFIO_CLAIM   1460L
+#define SYS_LEXELL_VFIO_RELEASE 1462L
+
+#define LXL_OP_BLK_READ_4K   1U
+#define LXL_OP_BLK_WRITE_4K  2U
+#define LXL_HANDLE_NVME      0x80000000U
+#define LXL_KICK_F_WAIT_ONE  1U
+#define SQ_MASK              63U
+#define CQ_MASK              255U
+
+struct RingCtrlPage {
+    uint32_t sqTail;
+    uint32_t needWakeup;
+    uint32_t defaultPipeHandle;
+    uint8_t  pad0[52];
+    uint32_t sqHead;
+    uint32_t cqTail;
+    uint32_t kernelAwake;
+    uint8_t  pad1[52];
+    uint32_t cqHead;
+    uint8_t  pad2[60];
+};
+
+struct SqEntry {
+    uint32_t opcode;
+    uint32_t handleIdx;
+    uint32_t arenaOffset;
+    uint32_t byteLen;
+    uint64_t sectorOrArg;
+    uint64_t coroPtr;
+    uint32_t enclave;
+    uint32_t flags;
+    uint8_t  pad[24];
+};
+
+struct CqEntry {
+    uint64_t coroPtr;
+    int32_t  result;
+    uint32_t flags;
+};
+
+struct VfioDeviceInfo {
+    uint64_t bar0_va;
+    uint64_t bar0_size;
+    uint64_t dma_va;
+    uint64_t dma_iova;
+    uint32_t dma_size;
+    uint32_t handle;
+    uint16_t bdf;
+    uint16_t vendor_id;
+    uint16_t device_id;
+    uint16_t generation;
+    uint32_t class_code;
+    uint8_t  has_msix;
+    uint8_t  has_flr;
+    uint16_t domain_id;
+    uint64_t bar0_mapped;
+};
+
+static struct CqEntry submit_and_wait(
+    volatile struct RingCtrlPage *ctrl,
+    struct SqEntry *sq,
+    struct CqEntry *cq,
+    uint32_t *sqt,
+    uint32_t *cqh,
+    uint32_t opcode,
+    uint32_t handleIdx,
+    uint32_t arenaOffset,
+    uint32_t byteLen,
+    uint64_t sectorOrArg,
+    uint64_t tag
+) {
+    struct SqEntry *e = &sq[*sqt & SQ_MASK];
+    memset(e, 0, sizeof(*e));
+    e->opcode      = opcode;
+    e->handleIdx   = handleIdx;
+    e->arenaOffset = arenaOffset;
+    e->byteLen     = byteLen;
+    e->sectorOrArg = sectorOrArg;
+    e->coroPtr     = tag;
+    __atomic_store_n(&ctrl->sqTail, *sqt + 1U, __ATOMIC_RELEASE);
+    (*sqt)++;
+    while (__atomic_load_n(&ctrl->cqTail, __ATOMIC_ACQUIRE) == *cqh) {
+        (void)syscall(SYS_LEXELL_KICK, (long)LXL_KICK_F_WAIT_ONE, 1L);
+    }
+    struct CqEntry cqe = cq[*cqh & CQ_MASK];
+    (*cqh)++;
+    __atomic_store_n(&ctrl->cqHead, *cqh, __ATOMIC_RELEASE);
+    return cqe;
+}
+
+static int find_second_nvme_bdf(uint32_t *bdf_out) {
+    int fd = open("/proc/pci", O_RDONLY);
+    if (fd < 0) return -1;
+    char buf[4096];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return -1;
+    buf[n] = '\0';
+    int seen = 0;
+    char *line = buf;
+    while (line && *line) {
+        char *nl = strchr(line, '\n');
+        if (nl) *nl = '\0';
+        if (strstr(line, "class=0x010802") && strstr(line, "owner=ring0")) {
+            unsigned int bus = 0, dev = 0, func = 0;
+            if (sscanf(line, "bdf=%x:%x.%x", &bus, &dev, &func) == 3) {
+                seen++;
+                if (seen == 2) {
+                    *bdf_out = ((bus & 0xffU) << 16) | ((dev & 0xffU) << 8) | (func & 0xffU);
+                    return 0;
+                }
+            }
+        }
+        line = nl ? nl + 1 : NULL;
+    }
+    return -1;
+}
+
+int main(void) {
+    /* 1. Sparse NSID (nsid=5 without nsid=1) + 4K logical_block_size */
+    int bad1 = open("/dev/nvme0n1", O_RDONLY);
+    if (bad1 >= 0 || errno != ENOENT) {
+        printf("[coexist_4k] FAIL /dev/nvme0n1 should be ENOENT got fd=%d errno=%d\n", bad1, errno);
+        return 1;
+    }
+    /* High NSID (> 4095) path must parse cleanly (and return ENOENT since not active, not EINVAL) */
+    int bad5000 = open("/dev/nvme0n5000", O_RDONLY);
+    if (bad5000 >= 0 || errno != ENOENT) {
+        printf("[coexist_4k] FAIL /dev/nvme0n5000 got fd=%d errno=%d\n", bad5000, errno);
+        return 2;
+    }
+
+    int fd5 = open("/dev/nvme0n5", O_RDWR);
+    if (fd5 < 0) {
+        printf("[coexist_4k] FAIL open(/dev/nvme0n5) errno=%d\n", errno);
+        return 3;
+    }
+    uint64_t sz = 0;
+    uint32_t ssz = 0;
+    if (ioctl(fd5, BLKGETSIZE64, &sz) != 0 || sz != 8ULL * 1024ULL * 1024ULL) {
+        printf("[coexist_4k] FAIL BLKGETSIZE64 got=%llu errno=%d\n", (unsigned long long)sz, errno);
+        return 4;
+    }
+    if (ioctl(fd5, BLKSSZGET, &ssz) != 0 || ssz != 4096U) {
+        printf("[coexist_4k] FAIL BLKSSZGET got=%u (want 4096) errno=%d\n", ssz, errno);
+        return 5;
+    }
+    uint8_t *wbuf = (uint8_t *)mmap(NULL, 65536U, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    uint8_t *rbuf = (uint8_t *)mmap(NULL, 65536U, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (wbuf == MAP_FAILED || rbuf == MAP_FAILED) return 6;
+    if (pread(fd5, rbuf, 4096U, 0) != 4096 || memcmp(rbuf, "NVME_4K_NS5_SENTINEL", 20) != 0) {
+        printf("[coexist_4k] FAIL initial /dev/nvme0n5 sentinel mismatch\n");
+        return 7;
+    }
+    for (size_t i = 0; i < 65536U; i++) wbuf[i] = (uint8_t)((i * 29U + 7U) & 0xFFU);
+    if (pwrite(fd5, wbuf, 65536U, 4096) != 65536 || pread(fd5, rbuf, 65536U, 4096) != 65536 ||
+        memcmp(wbuf, rbuf, 65536U) != 0) {
+        printf("[coexist_4k] FAIL 64K aligned R/W on 4K-sector /dev/nvme0n5\n");
+        return 8;
+    }
+    munmap(wbuf, 65536U);
+    munmap(rbuf, 65536U);
+    printf("[coexist_4k] PASS sparse_nsid5_and_4k_sector_posix\n");
+    fflush(stdout);
+
+    /* 2. VirtIO-blk + NVMe lexring coexistence & 4K unaligned rejection */
+    long ring_va = syscall(SYS_LEXELL_SETUP_RINGS);
+    if (ring_va < 0) {
+        printf("[coexist_4k] FAIL SYS_LEXELL_SETUP_RINGS errno=%d\n", errno);
+        return 9;
+    }
+    volatile struct RingCtrlPage *ctrl = (volatile struct RingCtrlPage *)(uintptr_t)ring_va;
+    struct SqEntry *sq = (struct SqEntry *)(uintptr_t)(ring_va + 0x1000L);
+    struct CqEntry *cq = (struct CqEntry *)(uintptr_t)(ring_va + 0x2000L);
+    uint8_t *arena = (uint8_t *)(uintptr_t)(ring_va + 0x00200000L);
+    uint32_t sqt = ctrl->sqTail, cqh = ctrl->cqHead;
+
+    /* 2a. handleIdx == 0, 4 KiB -> MUST route to VirtIO-blk */
+    memset(arena, 0, 4096);
+    struct CqEntry cqe = submit_and_wait(ctrl, sq, cq, &sqt, &cqh,
+                                         LXL_OP_BLK_READ_4K, 0U, 0U, 4096U, 0ULL, 0xA001ULL);
+    if (cqe.coroPtr != 0xA001ULL || cqe.result != 4096 ||
+        memcmp(arena, "VIRTIO_COEXIST_SENTINEL", 23) != 0) {
+        printf("[coexist_4k] FAIL handleIdx=0 4K did not hit VirtIO-blk res=%d\n", cqe.result);
+        return 10;
+    }
+
+    /* 2b. handleIdx == 0, 8 KiB -> MUST reject with -EINVAL (NEVER silently route to NVMe!) */
+    cqe = submit_and_wait(ctrl, sq, cq, &sqt, &cqh,
+                          LXL_OP_BLK_READ_4K, 0U, 4096U, 8192U, 0ULL, 0xA002ULL);
+    if (cqe.coroPtr != 0xA002ULL || cqe.result != -22) {
+        printf("[coexist_4k] FAIL handleIdx=0 8K expected -22, got %d\n", cqe.result);
+        return 11;
+    }
+
+    /* 2c. Explicit LXL_HANDLE_NVME | 0, 4 KiB, sector 0 -> MUST read /dev/nvme0n5 */
+    memset(arena + 4096U, 0, 4096);
+    cqe = submit_and_wait(ctrl, sq, cq, &sqt, &cqh,
+                          LXL_OP_BLK_READ_4K, LXL_HANDLE_NVME | 0U, 4096U, 4096U, 0ULL, 0xA003ULL);
+    if (cqe.coroPtr != 0xA003ULL || cqe.result != 4096 ||
+        memcmp(arena + 4096U, "NVME_4K_NS5_SENTINEL", 20) != 0) {
+        printf("[coexist_4k] FAIL LXL_HANDLE_NVME|0 4K res=%d\n", cqe.result);
+        return 12;
+    }
+
+    /* 2d. Unaligned 512B LBA (sector=1) on 4K-sector NVMe -> MUST return -22 without stalling SQ! */
+    cqe = submit_and_wait(ctrl, sq, cq, &sqt, &cqh,
+                          LXL_OP_BLK_READ_4K, LXL_HANDLE_NVME | 0U, 8192U, 4096U, 1ULL, 0xA004ULL);
+    if (cqe.coroPtr != 0xA004ULL || cqe.result != -22) {
+        printf("[coexist_4k] FAIL 4K unaligned sector=1 expected -22, got %d\n", cqe.result);
+        return 13;
+    }
+
+    /* 2e. Aligned 8 KiB (sector=8) on 4K-sector NVMe -> MUST succeed! */
+    memset(arena + 8192U, 0, 8192);
+    cqe = submit_and_wait(ctrl, sq, cq, &sqt, &cqh,
+                          LXL_OP_BLK_READ_4K, LXL_HANDLE_NVME | 0U, 8192U, 8192U, 8ULL, 0xA005ULL);
+    if (cqe.coroPtr != 0xA005ULL || cqe.result != 8192) {
+        printf("[coexist_4k] FAIL 4K aligned 8K read res=%d\n", cqe.result);
+        return 14;
+    }
+    for (size_t i = 0; i < 8192U; i++) {
+        if (arena[8192U + i] != (uint8_t)((i * 29U + 7U) & 0xFFU)) {
+            printf("[coexist_4k] FAIL 4K aligned 8K data mismatch at %zu\n", i);
+            return 15;
+        }
+    }
+
+    /* 2f. Post-error VirtIO-blk op confirms SQ was NEVER stalled */
+    memset(arena, 0, 4096);
+    cqe = submit_and_wait(ctrl, sq, cq, &sqt, &cqh,
+                          LXL_OP_BLK_READ_4K, 0U, 0U, 4096U, 0ULL, 0xA006ULL);
+    if (cqe.coroPtr != 0xA006ULL || cqe.result != 4096 ||
+        memcmp(arena, "VIRTIO_COEXIST_SENTINEL", 23) != 0) {
+        printf("[coexist_4k] FAIL post-error VirtIO-blk read res=%d\n", cqe.result);
+        return 16;
+    }
+    printf("[coexist_4k] PASS virtio_nvme_coexist_and_4k_unaligned_reject\n");
+    fflush(stdout);
+
+    /* 3. Dynamic Ring-0 NVMe quiesce/unbind on SYS_LEXELL_VFIO_CLAIM */
+    uint32_t nv1_bdf = 0;
+    if (find_second_nvme_bdf(&nv1_bdf) != 0) {
+        printf("[coexist_4k] FAIL could not find 2nd ring0 NVMe controller in /proc/pci\n");
+        return 17;
+    }
+    int fd1 = open("/dev/nvme1n1", O_RDWR);
+    if (fd1 < 0) {
+        printf("[coexist_4k] FAIL open(/dev/nvme1n1) errno=%d\n", errno);
+        return 18;
+    }
+    struct VfioDeviceInfo vinfo;
+    memset(&vinfo, 0, sizeof(vinfo));
+    long rc_busy = syscall(SYS_LEXELL_VFIO_CLAIM, (long)nv1_bdf, (long)&vinfo, 0L);
+    if (rc_busy >= 0 || errno != EBUSY) {
+        printf("[coexist_4k] FAIL VFIO_CLAIM while fd open got rc=%ld errno=%d (want EBUSY)\n", rc_busy, errno);
+        return 19;
+    }
+    close(fd1);
+    long vfh = syscall(SYS_LEXELL_VFIO_CLAIM, (long)nv1_bdf, (long)&vinfo, 0L);
+    if (vfh < 0) {
+        printf("[coexist_4k] FAIL dynamic VFIO_CLAIM after close got rc=%ld errno=%d\n", vfh, errno);
+        return 20;
+    }
+    int fd1_after = open("/dev/nvme1n1", O_RDONLY);
+    if (fd1_after >= 0 || errno != ENOENT) {
+        printf("[coexist_4k] FAIL /dev/nvme1n1 still openable after VFIO unbind fd=%d errno=%d\n", fd1_after, errno);
+        return 21;
+    }
+    if (syscall(SYS_LEXELL_VFIO_RELEASE, vfh, 0L) != 0) {
+        printf("[coexist_4k] FAIL VFIO_RELEASE errno=%d\n", errno);
+        return 22;
+    }
+    close(fd5);
+    printf("[coexist_4k] PASS dynamic_ring0_nvme_vfio_unbind bdf=0x%06x\n", nv1_bdf);
+    printf("NVME_COEXIST_4K_SPARSE_PASS\n");
+    fflush(stdout);
+    return 0;
+}
+"""
+
+PROXY_LOCALQID0_TEST_C = r"""
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+#define SYS_LEXELL_SETUP_RINGS 1450L
+#define SYS_LEXELL_KICK        1457L
+
+#define LXL_OP_BLK_READ_4K   1U
+#define LXL_HANDLE_NVME      0x80000000U
+#define LXL_KICK_F_WAIT_ONE  1U
+#define SQ_MASK              63U
+#define CQ_MASK              255U
+
+struct RingCtrlPage {
+    uint32_t sqTail;
+    uint32_t needWakeup;
+    uint32_t defaultPipeHandle;
+    uint8_t  pad0[52];
+    uint32_t sqHead;
+    uint32_t cqTail;
+    uint32_t kernelAwake;
+    uint8_t  pad1[52];
+    uint32_t cqHead;
+    uint8_t  pad2[60];
+};
+
+struct SqEntry {
+    uint32_t opcode;
+    uint32_t handleIdx;
+    uint32_t arenaOffset;
+    uint32_t byteLen;
+    uint64_t sectorOrArg;
+    uint64_t coroPtr;
+    uint32_t enclave;
+    uint32_t flags;
+    uint8_t  pad[24];
+};
+
+struct CqEntry {
+    uint64_t coroPtr;
+    int32_t  result;
+    uint32_t flags;
+};
+
+struct proxy_ctx {
+    int fd1;
+    int cpu_seen;
+    int rc;
+};
+
+static struct CqEntry submit_and_wait(
+    volatile struct RingCtrlPage *ctrl,
+    struct SqEntry *sq,
+    struct CqEntry *cq,
+    uint32_t *sqt,
+    uint32_t *cqh,
+    uint32_t opcode,
+    uint32_t handleIdx,
+    uint32_t arenaOffset,
+    uint32_t byteLen,
+    uint64_t sectorOrArg,
+    uint64_t tag
+) {
+    struct SqEntry *e = &sq[*sqt & SQ_MASK];
+    memset(e, 0, sizeof(*e));
+    e->opcode      = opcode;
+    e->handleIdx   = handleIdx;
+    e->arenaOffset = arenaOffset;
+    e->byteLen     = byteLen;
+    e->sectorOrArg = sectorOrArg;
+    e->coroPtr     = tag;
+    __atomic_store_n(&ctrl->sqTail, *sqt + 1U, __ATOMIC_RELEASE);
+    (*sqt)++;
+    while (__atomic_load_n(&ctrl->cqTail, __ATOMIC_ACQUIRE) == *cqh) {
+        (void)syscall(SYS_LEXELL_KICK, (long)LXL_KICK_F_WAIT_ONE, 1L);
+    }
+    struct CqEntry cqe = cq[*cqh & CQ_MASK];
+    (*cqh)++;
+    __atomic_store_n(&ctrl->cqHead, *cqh, __ATOMIC_RELEASE);
+    return cqe;
+}
+
+static void *ap_proxy_worker(void *arg) {
+    struct proxy_ctx *ctx = (struct proxy_ctx *)arg;
+    cpu_set_t cs;
+    CPU_ZERO(&cs);
+    CPU_SET(1, &cs);
+    (void)sched_setaffinity(0, sizeof(cs), &cs);
+    ctx->cpu_seen = sched_getcpu();
+    if (ctx->cpu_seen != 1) { ctx->rc = 1; return NULL; }
+
+    /* 1. Proxied pwrite/pread + sequential write/read on /dev/nvme1n1 (localQid == 0 on AP Core 1!) */
+    uint8_t *wb = (uint8_t *)mmap(NULL, 16384U, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    uint8_t *rb = (uint8_t *)mmap(NULL, 16384U, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (wb == MAP_FAILED || rb == MAP_FAILED) { ctx->rc = 2; return NULL; }
+    for (size_t i = 0; i < 16384U; i++) wb[i] = (uint8_t)((i * 41U + 13U) & 0xFFU);
+    if (pwrite(ctx->fd1, wb, 16384U, 8192) != 16384) { ctx->rc = 3; return NULL; }
+    memset(rb, 0x55, 16384U);
+    if (pread(ctx->fd1, rb, 16384U, 8192) != 16384 || memcmp(wb, rb, 16384U) != 0) {
+        ctx->rc = 4; return NULL;
+    }
+    /* Sequential write/read via FD offset update in handleNvmeProxyAck */
+    if (lseek(ctx->fd1, 65536, SEEK_SET) != 65536) { ctx->rc = 5; return NULL; }
+    for (size_t i = 0; i < 8192U; i++) wb[i] = (uint8_t)((i * 17U + 0xA5U) & 0xFFU);
+    if (write(ctx->fd1, wb, 8192U) != 8192) { ctx->rc = 6; return NULL; }
+    if (lseek(ctx->fd1, 0, SEEK_CUR) != 65536 + 8192) { ctx->rc = 7; return NULL; }
+    if (lseek(ctx->fd1, 65536, SEEK_SET) != 65536) { ctx->rc = 8; return NULL; }
+    memset(rb, 0, 8192U);
+    if (read(ctx->fd1, rb, 8192U) != 8192 || memcmp(wb, rb, 8192U) != 0) {
+        ctx->rc = 9; return NULL;
+    }
+    munmap(wb, 16384U);
+    munmap(rb, 16384U);
+    printf("[proxy_q0 @ core 1] PASS ap_localqid0_nvme1n1_rw\n");
+    fflush(stdout);
+
+    /* 2. lexring on AP Core 1: ctrl 1 (localQid == 0) MUST return -5 (-EIO) without stalling SQ! */
+    long ring_va = syscall(SYS_LEXELL_SETUP_RINGS);
+    if (ring_va < 0) { ctx->rc = 10; return NULL; }
+    volatile struct RingCtrlPage *ctrl = (volatile struct RingCtrlPage *)(uintptr_t)ring_va;
+    struct SqEntry *sq = (struct SqEntry *)(uintptr_t)(ring_va + 0x1000L);
+    struct CqEntry *cq = (struct CqEntry *)(uintptr_t)(ring_va + 0x2000L);
+    uint8_t *arena = (uint8_t *)(uintptr_t)(ring_va + 0x00200000L);
+    uint32_t sqt = ctrl->sqTail, cqh = ctrl->cqHead;
+
+    struct CqEntry cqe = submit_and_wait(ctrl, sq, cq, &sqt, &cqh,
+                                         LXL_OP_BLK_READ_4K, LXL_HANDLE_NVME | (1U << 8) | 0U,
+                                         0U, 4096U, 0ULL, 0xC001ULL);
+    if (cqe.coroPtr != 0xC001ULL || cqe.result != -5) {
+        printf("[proxy_q0 @ core 1] FAIL lexring localQid==0 expected -5, got %d\n", cqe.result);
+        ctx->rc = 11;
+        return NULL;
+    }
+
+    /* Immediately read ctrl 0 (localQid == 2 on Core 1) to prove SQ was NOT stalled! */
+    memset(arena, 0, 4096U);
+    cqe = submit_and_wait(ctrl, sq, cq, &sqt, &cqh,
+                          LXL_OP_BLK_READ_4K, LXL_HANDLE_NVME | 0U,
+                          0U, 4096U, 0ULL, 0xC002ULL);
+    if (cqe.coroPtr != 0xC002ULL || cqe.result != 4096 ||
+        memcmp(arena, "NVME0_NATIVE_Q2_SENTINEL", 24) != 0) {
+        printf("[proxy_q0 @ core 1] FAIL lexring post-EIO ctrl0 read res=%d\n", cqe.result);
+        ctx->rc = 12;
+        return NULL;
+    }
+    printf("[proxy_q0 @ core 1] PASS lexring_localqid0_eio_no_stall\n");
+    fflush(stdout);
+    ctx->rc = 0;
+    return NULL;
+}
+
+int main(void) {
+    int fd1 = open("/dev/nvme1n1", O_RDWR);
+    if (fd1 < 0) {
+        printf("[proxy_q0] FAIL open(/dev/nvme1n1) errno=%d\n", errno);
+        return 1;
+    }
+    struct proxy_ctx ctx = { .fd1 = fd1, .cpu_seen = -1, .rc = -1 };
+    pthread_t thr;
+    if (pthread_create(&thr, NULL, ap_proxy_worker, &ctx) != 0) {
+        printf("[proxy_q0] FAIL pthread_create errno=%d\n", errno);
+        return 2;
+    }
+    pthread_join(thr, NULL);
+    close(fd1);
+    if (ctx.rc != 0 || ctx.cpu_seen != 1) {
+        printf("[proxy_q0] FAIL worker rc=%d cpu=%d\n", ctx.rc, ctx.cpu_seen);
+        return 3;
+    }
+    printf("NVME_PROXY_LOCALQID0_PASS\n");
+    fflush(stdout);
+    return 0;
+}
+"""
+
 
 def run_checked(cmd: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
     res = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, check=False)
@@ -761,6 +1315,85 @@ def run_multi_nvme_qemu(
     return res.returncode, log
 
 
+def run_coexist_4k_sparse_qemu(
+    iso_path: Path,
+    virtio_img: Path,
+    nvme0_ns5_img: Path,
+    nvme1_img: Path,
+    timeout: int = 60,
+) -> tuple[int, str]:
+    cmd = [
+        QEMU,
+        "-enable-kvm",
+        "-cpu", "host",
+        "-smp", "2",
+        "-m", "512M",
+        "-machine", "q35,kernel-irqchip=split",
+        "-device", "intel-iommu,intremap=on",
+        "-serial", "stdio",
+        "-no-reboot",
+        "-display", "none",
+        "-monitor", "none",
+        "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+        "-drive", f"file={virtio_img},if=none,id=vblk0,format=raw",
+        "-device", "virtio-blk-pci,drive=vblk0,num-queues=2,vectors=3,disable-legacy=on",
+        # Controller 0 on root port 1: sparse NSID=5 ONLY (no NSID=1) with 4K logical_block_size
+        "-device", "pcie-root-port,id=rp1,slot=1,chassis=1,bus=pcie.0,addr=0x10",
+        "-device", "nvme,id=nvme0,serial=LEX4KNS5,bus=rp1",
+        "-drive", f"file={nvme0_ns5_img},if=none,id=d0n5,format=raw",
+        "-device", "nvme-ns,drive=d0n5,bus=nvme0,nsid=5,logical_block_size=4096,physical_block_size=4096",
+        # Controller 1 on root port 2: Ring-0 claimed at boot, dynamically unbound by LexVFIO
+        "-device", "pcie-root-port,id=rp2,slot=2,chassis=2,bus=pcie.0,addr=0x11",
+        "-device", "nvme,id=nvme1,serial=DYNSWAP1,bus=rp2",
+        "-drive", f"file={nvme1_img},if=none,id=d1n1,format=raw",
+        "-device", "nvme-ns,drive=d1n1,bus=nvme1,nsid=1",
+        "-cdrom", str(iso_path),
+    ]
+    res = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout, check=False)
+    log = res.stdout.replace("\r", "")
+    if res.stderr.strip():
+        log += "\n[qemu stderr]\n" + res.stderr.replace("\r", "")
+    return res.returncode, log
+
+
+def run_proxy_localqid0_qemu(
+    iso_path: Path,
+    nvme0_img: Path,
+    nvme1_img: Path,
+    timeout: int = 60,
+) -> tuple[int, str]:
+    cmd = [
+        QEMU,
+        "-enable-kvm",
+        "-cpu", "host",
+        "-smp", "2",
+        "-m", "512M",
+        "-machine", "q35,kernel-irqchip=split",
+        "-device", "intel-iommu,intremap=on",
+        "-serial", "stdio",
+        "-no-reboot",
+        "-display", "none",
+        "-monitor", "none",
+        "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+        # Controller 0: standard MSI-X dual-queue (localQid=2 on Core 1)
+        "-device", "pcie-root-port,id=rp1,slot=1,chassis=1,bus=pcie.0,addr=0x10",
+        "-device", "nvme,id=nvme0,serial=LEXQ2OK0,bus=rp1",
+        "-drive", f"file={nvme0_img},if=none,id=d0n1,format=raw",
+        "-device", "nvme-ns,drive=d0n1,bus=nvme0,nsid=1",
+        # Controller 1: single polled queue (msix_qsize=1 -> hwQueues=1 -> localQid=0 on AP Core 1!)
+        "-device", "pcie-root-port,id=rp2,slot=2,chassis=2,bus=pcie.0,addr=0x11",
+        "-device", "nvme,id=nvme1,serial=LEXQ0PRX,bus=rp2,msix_qsize=1",
+        "-drive", f"file={nvme1_img},if=none,id=d1n1,format=raw",
+        "-device", "nvme-ns,drive=d1n1,bus=nvme1,nsid=1",
+        "-cdrom", str(iso_path),
+    ]
+    res = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout, check=False)
+    log = res.stdout.replace("\r", "")
+    if res.stderr.strip():
+        log += "\n[qemu stderr]\n" + res.stderr.replace("\r", "")
+    return res.returncode, log
+
+
 def parse_live_pages(log: str, label: str) -> int:
     m = re.search(
         r"^\[core 0\] telemetry:\s+ticks=(\d+)\s+syscalls=(\d+)\s+preempts=(\d+)\s+virtio_irqs=(\d+)\s+live_pages=(\d+)\b",
@@ -835,7 +1468,7 @@ def main() -> int:
             "[multi_prp] PASS nvme1n1_2m_single_sqe",
             "[multi_prp] PASS nvme0n1_2m_mdts512k",
             "[multi_prp] PASS batch_2m_reversed_pages",
-            "[multi_prp] PASS lexring_nvme1n2_64k",
+            "[multi_prp] PASS lexring_nvme1n2_64k_and_neg",
             "[multi_prp] PASS phase3_multicore_msix_flush_dsm",
             "NVME_MULTI_PRP_GATE_PASS",
             "[core 0] process exited cleanly with status 0",
@@ -885,6 +1518,73 @@ def main() -> int:
             f"fsync/BLKDISCARD + host disk verified + live_pages={live_test}=={live_base} (0 leaks), "
             f"elapsed={elapsed:.2f}s"
         )
+
+        # Gate B: VirtIO+NVMe coexistence + sparse NSID=5 + 4K logical_block_size + dynamic VFIO unbind
+        src_coexist = tmpdir / "coexist_4k_sparse.c"
+        src_coexist.write_text(COEXIST_4K_SPARSE_TEST_C)
+        coexist_iso = make_iso("coexist", src_coexist, "coexist_4k_sparse")
+
+        virtio_img = tmpdir / "virtio_coexist.img"
+        nvme0_ns5_img = tmpdir / "nvme0_ns5_4k.img"
+        nvme1_dyn_img = tmpdir / "nvme1_dyn.img"
+        virtio_img.write_bytes(b"VIRTIO_COEXIST_SENTINEL" + b"\0" * (4 * 1024 * 1024 - 23))
+        nvme0_ns5_img.write_bytes(b"NVME_4K_NS5_SENTINEL" + b"\0" * (8 * 1024 * 1024 - 20))
+        nvme1_dyn_img.write_bytes(b"\0" * (4 * 1024 * 1024))
+
+        t1 = time.monotonic()
+        rc3, log3 = run_coexist_4k_sparse_qemu(coexist_iso, virtio_img, nvme0_ns5_img, nvme1_dyn_img)
+        el3 = time.monotonic() - t1
+        if rc3 != 33:
+            raise RuntimeError(f"Coexist/4K/Sparse gate QEMU exited rc={rc3} (expected 33)\n{log3}")
+        for marker in (
+            "[core 0] nvme-pci online (4k_blocks=2048, sector=4096,",
+            "[coexist_4k] PASS sparse_nsid5_and_4k_sector_posix",
+            "[coexist_4k] PASS virtio_nvme_coexist_and_4k_unaligned_reject",
+            "[coexist_4k] PASS dynamic_ring0_nvme_vfio_unbind",
+            "NVME_COEXIST_4K_SPARSE_PASS",
+            "[core 0] process exited cleanly with status 0",
+        ):
+            if marker not in log3:
+                raise RuntimeError(f"Missing marker {marker!r} in Coexist/4K/Sparse log:\n{log3}")
+        for ln in log3.splitlines():
+            if ln.startswith("[coexist_4k]") or ln.startswith("[core 0] nvme-pci"):
+                print(f"  {ln}")
+        print(f"PASS NVMe Coexistence + Sparse NSID=5 + 4K Sector + Dynamic VFIO Unbind Gate (elapsed={el3:.2f}s)")
+
+        # Gate C: localQid == 0 multi-controller AP proxy routing + lexring -EIO without stall
+        src_proxy = tmpdir / "proxy_localqid0.c"
+        src_proxy.write_text(PROXY_LOCALQID0_TEST_C)
+        proxy_iso = make_iso("proxy", src_proxy, "proxy_localqid0")
+
+        p_nv0_img = tmpdir / "proxy_nv0.img"
+        p_nv1_img = tmpdir / "proxy_nv1.img"
+        p_nv0_img.write_bytes(b"NVME0_NATIVE_Q2_SENTINEL" + b"\0" * (4 * 1024 * 1024 - 24))
+        p_nv1_img.write_bytes(b"\0" * (4 * 1024 * 1024))
+
+        t2 = time.monotonic()
+        rc4, log4 = run_proxy_localqid0_qemu(proxy_iso, p_nv0_img, p_nv1_img)
+        el4 = time.monotonic() - t2
+        if rc4 != 33:
+            raise RuntimeError(f"Proxy localQid==0 gate QEMU exited rc={rc4} (expected 33)\n{log4}")
+        for marker in (
+            "[core 0] nvme-pci ctrl=1 online (4k_blocks=1024, sector=512, queues=1, msix=0)",
+            "[proxy_q0 @ core 1] PASS ap_localqid0_nvme1n1_rw",
+            "[proxy_q0 @ core 1] PASS lexring_localqid0_eio_no_stall",
+            "NVME_PROXY_LOCALQID0_PASS",
+            "[core 0] process exited cleanly with status 0",
+        ):
+            if marker not in log4:
+                raise RuntimeError(f"Missing marker {marker!r} in Proxy localQid==0 log:\n{log4}")
+        expected_p1 = bytes(((i * 41 + 13) & 0xFF) for i in range(16384))
+        if p_nv1_img.read_bytes()[8192 : 8192 + 16384] != expected_p1:
+            raise RuntimeError("Host proxy_nv1.img [8192..24576) mismatch after AP proxied pwrite!")
+        expected_p2 = bytes(((i * 17 + 0xA5) & 0xFF) for i in range(8192))
+        if p_nv1_img.read_bytes()[65536 : 65536 + 8192] != expected_p2:
+            raise RuntimeError("Host proxy_nv1.img [65536..73728) mismatch after AP proxied write!")
+        for ln in log4.splitlines():
+            if ln.startswith("[proxy_q0") or ln.startswith("[core 0] nvme-pci"):
+                print(f"  {ln}")
+        print(f"PASS NVMe localQid==0 Multi-Controller AP Proxy + lexring -EIO No-Stall Gate (elapsed={el4:.2f}s)")
     return 0
 
 
