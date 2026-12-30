@@ -93,6 +93,18 @@ pub type L2DirectCall = value record {
     pub isRegCall: bool
 }
 
+pub type L2WatchpointDep = value record {
+    pub key: u64
+    pub mask: u32
+    pub expected: u32
+}
+
+pub type L2WpPatch = value record {
+    pub hotOff: int
+    pub coldTarget: int
+    pub wpIdx: int
+}
+
 pub type L2SwitchPatch = record {
     pub imm64PatchAt: int
     pub coldTableOff: int
@@ -248,6 +260,8 @@ pub type L2CompileResult = record {
     pub deoptDescPatchOffs: []int
     pub f64DepSids: []u32
     pub f64DepOverflow: bool
+    pub watchpoints: []L2WatchpointDep
+    pub wpPatches: []L2WpPatch
 }
 
 fn emptyResult(reason: str): L2CompileResult {
@@ -259,7 +273,7 @@ fn emptyResult(reason: str): L2CompileResult {
         hoisted: 0, bceElim: 0, noBounds: 0, inlined: 0, srKilled: 0,
         foldedGlobalSyms: [], watchedUpvalEnvs: [], osrPcs: [], osrOffs: [], loopCount: 0, regEntryOff: -1,
         nestedChains: [], deoptDescs: [], deoptWords: [], deoptConsts: [], deoptVobjs: [], deoptDescPatchOffs: [],
-        f64DepSids: [], f64DepOverflow: false
+        f64DepSids: [], f64DepOverflow: false, watchpoints: [], wpPatches: []
     }
 }
 
@@ -446,6 +460,7 @@ const NF_IDX_MINUS1: u16     = 256 // Index is `iv - 1` folded into SIB disp `-8
 const NF_KNOWN_CAP7: u16     = 512 // Dominated by L2_CHECK_CAP7(ptr): skip per-slot `aux & 1` branch on slots 3..6!
 const NF_CONTRACT_PURE: u16  = 1024 // Dominated by L2_CHECK_SLOT_CONTRACT: 1-op unboxed movsd / mov r32 load!
 const NF_TRUNC_I32: u16      = 2048 // Wrapping 32-bit add/sub proven ES262 bit-exact for bitwise/truncating uses!
+const NF_WP_PATCH: u16       = 2048 // L2_CHECK_SLOT_CONTRACT / L2_CHECK_SHAPE[_POLY]: emit 5B nop5 watchpoint patch site!
 const NF_UNSIGNED: u16       = 4096 // Unsigned 32-bit modulo (`(x >>> 0) % const_pos`) -> 0-deopt x86 `div`!
 const NF_KNOWN_POLY: u16     = 8192 // Dominated by matching L2_CHECK_SHAPE_POLY/LD/ST_PROP_POLY: skip shape cmp loop!
 const NF_KNOWN_OV: u16       = 16384 // Dominated by sl>=7 access on same ptr: skip ovOff==0 null check!
@@ -567,6 +582,7 @@ pub type L2Graph = record {
     hoisted: int
     bceElim: int
     srKilled: int
+    watchpoints: []L2WatchpointDep
 }
 
 fn emptyL2Graph(): L2Graph {
@@ -575,7 +591,8 @@ fn emptyL2Graph(): L2Graph {
         snaps: [], snapEntries: [], snapFwd: [], snapFwdMin: 0, snapFwdMax: -1, snapFwdDirty: false,
         hasVobjs: false, inlineFrames: [], polys: [], switches: [], hasCalls: false, hasSafepoints: false,
         usedCalleeMask: u32(0), numNativeSpills: 0, numGcSpills: 0, gcSpillBase: 0, callWinBase: 0,
-        isRegEntry: false, coldCallSaves: [], numColdSaveSlots: 0, trackIrStats: false, hoisted: 0, bceElim: 0, srKilled: 0
+        isRegEntry: false, coldCallSaves: [], numColdSaveSlots: 0, trackIrStats: false, hoisted: 0, bceElim: 0, srKilled: 0,
+        watchpoints: []
     }
 }
 
@@ -603,6 +620,7 @@ fn resetL2Graph(g: mut &L2Graph, fnId: int, frameSize: int, arity: int, codeLen:
         while len(g.polys) > 0 { let _d = pop(mut &g.polys) }
         while len(g.switches) > 0 { let _d = pop(mut &g.switches) }
         while len(g.coldCallSaves) > 0 { let _d = pop(mut &g.coldCallSaves) }
+        while len(g.watchpoints) > 0 { let _d = pop(mut &g.watchpoints) }
     }
     g.snapFwdMin = 0; g.snapFwdMax = -1; g.snapFwdDirty = false; g.hasVobjs = false
     g.hasCalls = false; g.hasSafepoints = false
@@ -22381,6 +22399,13 @@ type L2EmitCtx = record {
     gcZeroEnd: int
     emptyTgt: []int
     blkEmitsZero: []bool
+    hasWatchpoints: bool
+    lastWpNopPos: int
+    lastWpNopSnap: int
+    wpPatchHotOffs: []int
+    wpPatchSnapIds: []int
+    wpPatchWpIdxs: []int
+    wpPatches: []L2WpPatch
 }
 
 // Cycle-safe parallel register-to-register move using R10 as scratch cycle-breaker.
@@ -22483,7 +22508,38 @@ fn emitL2CAbiSaveAll(b: mut &x64_v3.Buf, vzero: bool) { emitL2CAbiSaveMask(b, u3
 fn emitL2CAbiRestoreAll(b: mut &x64_v3.Buf) { emitL2CAbiRestoreMask(b, u32(0x3FF), u32(0xFFFC)) }
 fn emitL2SlotRepAddrCall(b: mut &x64_v3.Buf, fnAddr: int) { b.push(x64_v3.R8); b.movImm64(x64_v3.R8, js_val.intBitsToU64(fnAddr)); b.callReg(x64_v3.R8); b.pop(x64_v3.R8) }
 
-fn emitL2SlotRepMarkAnyFull(b: mut &x64_v3.Buf, slotRepAddr: int, notNumAddr: int, slot: int, saveReg: int) {
+fn emitL2WpFireConst(b: mut &x64_v3.Buf, key: u64) {
+    b.push(x64_v3.R10); b.push(x64_v3.R11)
+    b.movLoad64(x64_v3.R11, x64_v3.R14, int(js_cage.CAGE_WP_FIRE_ADDR_OFF))
+    b.testRR(x64_v3.R11, x64_v3.R11)
+    let pNo = b.jccRel32(x64_v3.CC_E)
+    b.movImm64(x64_v3.R10, key)
+    b.callReg(x64_v3.R11)
+    b.patchRel32(pNo, b.pos())
+    b.pop(x64_v3.R11); b.pop(x64_v3.R10)
+}
+
+fn emitL2WpFireDynIdx(b: mut &x64_v3.Buf, idxReg: int, kind: u64) {
+    b.push(x64_v3.R10); b.push(x64_v3.R11)
+    b.mov32RR(x64_v3.R10, idxReg)
+    b.mov32RR(x64_v3.R11, x64_v3.R10); b.and32Imm(x64_v3.R11, 0xFFFF); b.shr32Imm(x64_v3.R11, 5)
+    b.movLoad32Sib(x64_v3.R11, x64_v3.R14, x64_v3.R11, 4, int(js_cage.CAGE_WP_SID_BITS_OFF))
+    b.u8(byte(0x45)); b.u8(byte(0x0F)); b.u8(byte(0xA3)); b.u8(byte(0xD3)) // bt r11d, r10d
+    let pNo = b.jccRel32(x64_v3.CC_AE)
+    b.movImm64(x64_v3.R11, js_cage.wpKey(kind, u64(0)))
+    b.orRR(x64_v3.R10, x64_v3.R11)
+    b.movLoad64(x64_v3.R11, x64_v3.R14, int(js_cage.CAGE_WP_FIRE_ADDR_OFF))
+    b.testRR(x64_v3.R11, x64_v3.R11)
+    let pNoFn = b.jccRel32(x64_v3.CC_E)
+    b.callReg(x64_v3.R11)
+    let pDone = b.pos()
+    b.patchRel32(pNo, pDone); b.patchRel32(pNoFn, pDone)
+    b.pop(x64_v3.R11); b.pop(x64_v3.R10)
+}
+
+fn emitL2SlotRepMarkAnyFull(b: mut &x64_v3.Buf, slotRepAddr: int, notNumAddr: int, targetSid: u32, absSlot: int, saveReg: int) {
+    let slot = absSlot & 15
+    let ch = absSlot >> 4
     b.push(saveReg)
     b.movImm64(x64_v3.R10, js_val.intBitsToU64(slotRepAddr))
     b.movLoad32(x64_v3.R11, x64_v3.R10, 0); b.or32Imm(x64_v3.R11, 3 << (slot * 2)); b.movStore32(x64_v3.R10, 0, x64_v3.R11)
@@ -22491,6 +22547,20 @@ fn emitL2SlotRepMarkAnyFull(b: mut &x64_v3.Buf, slotRepAddr: int, notNumAddr: in
         b.movImm64(x64_v3.R10, js_val.intBitsToU64(notNumAddr))
         b.movLoad32(x64_v3.R11, x64_v3.R10, 0); b.or32Imm(x64_v3.R11, 1 << slot); b.movStore32(x64_v3.R10, 0, x64_v3.R11)
     }
+    b.movLoad32(x64_v3.R11, x64_v3.R14, int(js_cage.CAGE_WP_SID_BITS_OFF) + (int(targetSid) >> 5) * 4)
+    b.test32Imm(x64_v3.R11, 1 << (int(targetSid) & 31))
+    let pNoWp = b.jccRel32(x64_v3.CC_E)
+    b.movLoad64(x64_v3.R11, x64_v3.R14, int(js_cage.CAGE_WP_FIRE_ADDR_OFF))
+    b.testRR(x64_v3.R11, x64_v3.R11)
+    let pNoFn = b.jccRel32(x64_v3.CC_E)
+    b.movImm64(x64_v3.R10, js_cage.wpKey(js_cage.WP_KIND_SLOT_REP, u64((ch << 16) | int(targetSid))))
+    b.callReg(x64_v3.R11)
+    if notNumAddr != 0 {
+        b.movImm64(x64_v3.R10, js_cage.wpKey(js_cage.WP_KIND_NOT_NUM, u64((ch << 16) | int(targetSid))))
+        b.callReg(x64_v3.R11)
+    }
+    let pWpDone = b.pos()
+    b.patchRel32(pNoWp, pWpDone); b.patchRel32(pNoFn, pWpDone)
     b.pop(saveReg)
 }
 
@@ -24311,7 +24381,7 @@ fn emitL2KeyToSymId(hb: mut &x64_v3.Buf, ctx: &L2JitCtx, keyReg: int, symDst: in
 }
 
 fn emitL2DirectOrBridgeCall(ec: mut &L2EmitCtx, ctx: &L2JitCtx, targetFn: int, passedArgc: int, bridgeOp: int, allowSelf: bool) {
-    if allowSelf && targetFn == ec.fnId {
+    if allowSelf && targetFn == ec.fnId && !ec.hasWatchpoints {
         let callAt = ec.hb.callRel32()
         ec.hb.patchRel32(callAt, 0)
     } else if ctx.dualWx {
@@ -24477,7 +24547,7 @@ fn emitL2ColdNanStore(ec: mut &L2EmitCtx, ctx: &L2JitCtx, targetSid: u32, slot: 
         let needSave = saveBase || baseReg == x64_v3.R10 || baseReg == x64_v3.R11
         if needSave { ec.cb.push(baseReg) }
         let nnA = if ctx.schemaNotNumAddr != 0 { l2SlotRepWordAddr(ctx.schemaNotNumAddr, targetSid, slot) } else { 0 }
-        emitL2SlotRepMarkAnyFull(mut &ec.cb, l2SlotRepWordAddr(ctx.schemaSlotRepsAddr, targetSid, slot), nnA, slot & 15, scratchReg)
+        emitL2SlotRepMarkAnyFull(mut &ec.cb, l2SlotRepWordAddr(ctx.schemaSlotRepsAddr, targetSid, slot), nnA, targetSid, slot, scratchReg)
         if needSave { ec.cb.pop(baseReg) }
     }
     ec.cb.movImm64(scratchReg, js_val.JS_NAN); ec.cb.movStore64Sib(x64_v3.R14, baseReg, 1, disp, scratchReg); linkHot(ec, resumePos)
@@ -25157,6 +25227,7 @@ fn emitAllDeoptStubs(g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, deferSnap:
     var softStubPos = array(nSnaps, -1); var needSoftStub = array(nSnaps, false)
     for i in 0..len(ec.deoptSnapIds) { needStub[ec.deoptSnapIds[i]] = true }
     for i in 0..len(ec.coldDeoptSnapIds) { needStub[ec.coldDeoptSnapIds[i]] = true }
+    for i in 0..len(ec.wpPatchSnapIds) { needSoftStub[ec.wpPatchSnapIds[i]] = true }
     for i in 0..len(ec.softDeoptSnapIds) { needSoftStub[ec.softDeoptSnapIds[i]] = true }
     for i in 0..len(ec.coldSoftDeoptSnapIds) { needSoftStub[ec.coldSoftDeoptSnapIds[i]] = true }
     if len(ec.excRetPatches) > 0 {
@@ -25193,6 +25264,9 @@ fn emitAllDeoptStubs(g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitCtx, deferSnap:
     for i in 0..len(ec.coldSoftDeoptPatches) {
         let tgt = softStubPos[ec.coldSoftDeoptSnapIds[i]]
         ec.cb.patchRel32(ec.coldSoftDeoptPatches[i], tgt)
+    }
+    for i in 0..len(ec.wpPatchHotOffs) {
+        append(mut &ec.wpPatches, L2WpPatch{hotOff: ec.wpPatchHotOffs[i], coldTarget: softStubPos[ec.wpPatchSnapIds[i]], wpIdx: ec.wpPatchWpIdxs[i]})
     }
 }
 
@@ -25339,10 +25413,12 @@ fn emitL2FieldShapeWatch(snap: mut &L2VmSnap, ctx: &L2JitCtx, ec: mut &L2EmitCtx
     ec.cb.test32RR(x64_v3.R11, x64_v3.R11)
     let pNoSelfW = ec.cb.jccRel32(x64_v3.CC_NS)
     ec.cb.movLoad32(x64_v3.R10, x64_v3.R14, bktDisp); ec.cb.add32Imm(x64_v3.R10, 1); ec.cb.movStore32(x64_v3.R14, bktDisp, x64_v3.R10)
+    emitL2WpFireConst(mut &ec.cb, js_cage.wpKey(js_cage.WP_KIND_FT_BUCKET, u64(sid & u32(255))))
     ec.cb.patchRel32(pNoSelfW, ec.cb.pos())
     ec.cb.test32Imm(x64_v3.R11, int(js_cage.FS_WATCH_ANCESTOR))
     let pNoWatch = ec.cb.jccRel32(x64_v3.CC_E)
     ec.cb.movLoad32(x64_v3.R10, x64_v3.R14, int(js_cage.CAGE_FIELD_TYPE_EPOCH_OFF)); ec.cb.add32Imm(x64_v3.R10, 1); ec.cb.movStore32(x64_v3.R14, int(js_cage.CAGE_FIELD_TYPE_EPOCH_OFF), x64_v3.R10)
+    emitL2WpFireConst(mut &ec.cb, js_cage.wpKey(js_cage.WP_KIND_FIELD_TYPE_EPOCH, u64(0)))
     let pFsColdDone = ec.cb.pos()
     ec.cb.patchRel32(pAlreadyAny, pFsColdDone); ec.cb.patchRel32(pNoWatch, pFsColdDone)
     ec.cb.pop(x64_v3.R10); linkHot(ec, resFs)
@@ -25392,10 +25468,10 @@ fn emitL2SlotRepWatch(snap: mut &L2VmSnap, ctx: &L2JitCtx, ec: mut &L2EmitCtx, s
             // If non-NaN f64 arrives on an I32 slot, mark SREP_ANY WITHOUT setting schemaNotNum (eligible for F64 promotion!).
             ec.cb.movRR(x64_v3.R11, valReg); ec.cb.shrImm(x64_v3.R11, 48); ec.cb.and32Imm(x64_v3.R11, 0x7FFF); ec.cb.cmp32Imm(x64_v3.R11, 0x7FF7)
             let pNotF2 = ec.cb.jccRel32(x64_v3.CC_A)
-            emitL2SlotRepMarkAnyFull(mut &ec.cb, srAddr, 0, sub, x64_v3.R10)
+            emitL2SlotRepMarkAnyFull(mut &ec.cb, srAddr, 0, sid, slot, x64_v3.R10)
             let pJoinC = ec.cb.jmpRel32()
             ec.cb.patchRel32(pNotF2, ec.cb.pos())
-            emitL2SlotRepMarkAnyFull(mut &ec.cb, srAddr, nnAddr, sub, x64_v3.R10)
+            emitL2SlotRepMarkAnyFull(mut &ec.cb, srAddr, nnAddr, sid, slot, x64_v3.R10)
             ec.cb.patchRel32(pJoinC, ec.cb.pos()); emitColdCardMarkPtr(g, ec, ptrId); linkHot(ec, resP)
             return true
         } else if curRep == js_cage.SREP_F64 {
@@ -25404,7 +25480,7 @@ fn emitL2SlotRepWatch(snap: mut &L2VmSnap, ctx: &L2JitCtx, ec: mut &L2EmitCtx, s
             let pNotIntF = emitIntTagJcc(mut &ec.cb, x64_v3.R11, valReg, x64_v3.CC_NE)
             ec.cb.cvtsi2sdXmmR32(0, valReg); ec.cb.movqR64Xmm(valReg, 0); linkHot(ec, resP)
             ec.cb.patchRel32(pNotIntF, ec.cb.pos())
-            emitL2SlotRepMarkAnyFull(mut &ec.cb, srAddr, nnAddr, sub, x64_v3.R10)
+            emitL2SlotRepMarkAnyFull(mut &ec.cb, srAddr, nnAddr, sid, slot, x64_v3.R10)
             emitColdCardMarkPtr(g, ec, ptrId); linkHot(ec, resP)
             return true
         } else if ctx.slotRepUpdateAddr != 0 {
@@ -27248,7 +27324,17 @@ fn emitNode(snapVm: mut &L2VmSnap, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitC
     }
     if op == L2_CHECK_SHAPE {
         let pOkS = ec.hb.pos() == ec.lastSpillEndPos && ec.lastSpillReg >= 0 && ec.lastSpillReg < 16
-        if nd.imm64 != u64(0) {
+        if (nd.flags & NF_WP_PATCH) != u16(0) {
+            if ec.lastWpNopPos >= 0 && ec.lastWpNopSnap == snap && ec.hb.pos() == ec.lastWpNopPos + 5 {
+                append(mut &ec.wpPatchHotOffs, ec.lastWpNopPos)
+            } else {
+                ec.lastWpNopPos = ec.hb.pos(); ec.lastWpNopSnap = snap
+                append(mut &ec.wpPatchHotOffs, ec.lastWpNopPos)
+                ec.hb.nop5()
+            }
+            append(mut &ec.wpPatchSnapIds, snap)
+            append(mut &ec.wpPatchWpIdxs, int(nd.imm64))
+        } else if nd.imm64 != u64(0) {
             emitCmpMemHotDeopt(ec, x64_v3.R14, int(js_cage.CAGE_PROTO_EPOCH_OFF), int(js_val.u32BitsToI32(u32(nd.imm64))), x64_v3.CC_NE, snap)
         }
         let ptrR = loadGprOrReg(g, ec, int(nd.a), x64_v3.R10)
@@ -27261,7 +27347,17 @@ fn emitNode(snapVm: mut &L2VmSnap, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitC
         return
     }
     if op == L2_CHECK_SHAPE_POLY {
-        if nd.imm64 != u64(0) {
+        if (nd.flags & NF_WP_PATCH) != u16(0) {
+            if ec.lastWpNopPos >= 0 && ec.lastWpNopSnap == snap && ec.hb.pos() == ec.lastWpNopPos + 5 {
+                append(mut &ec.wpPatchHotOffs, ec.lastWpNopPos)
+            } else {
+                ec.lastWpNopPos = ec.hb.pos(); ec.lastWpNopSnap = snap
+                append(mut &ec.wpPatchHotOffs, ec.lastWpNopPos)
+                ec.hb.nop5()
+            }
+            append(mut &ec.wpPatchSnapIds, snap)
+            append(mut &ec.wpPatchWpIdxs, int(nd.imm64))
+        } else if nd.imm64 != u64(0) {
             emitCmpMemHotDeopt(ec, x64_v3.R14, int(js_cage.CAGE_PROTO_EPOCH_OFF), int(js_val.u32BitsToI32(u32(nd.imm64))), x64_v3.CC_NE, snap)
         }
         let ptrR = loadGprOrReg(g, ec, int(nd.a), x64_v3.R10)
@@ -29065,6 +29161,18 @@ fn emitNode(snapVm: mut &L2VmSnap, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitC
         return
     }
     if op == L2_CHECK_SLOT_CONTRACT {
+        if nd.a != i32(-3) && (nd.flags & NF_WP_PATCH) != u16(0) {
+            if ec.lastWpNopPos >= 0 && ec.lastWpNopSnap == snap && ec.hb.pos() == ec.lastWpNopPos + 5 {
+                append(mut &ec.wpPatchHotOffs, ec.lastWpNopPos)
+            } else {
+                ec.lastWpNopPos = ec.hb.pos(); ec.lastWpNopSnap = snap
+                append(mut &ec.wpPatchHotOffs, ec.lastWpNopPos)
+                ec.hb.nop5()
+            }
+            append(mut &ec.wpPatchSnapIds, snap)
+            append(mut &ec.wpPatchWpIdxs, int(nd.imm64))
+            return
+        }
         if nd.a == i32(-1) {
             ec.hb.cmpMem32Imm(x64_v3.R14, int(js_cage.CAGE_GLOBAL_CONST_EPOCH_OFF), int(nd.b))
             addHotDeopt(ec, ec.hb.jccRel32(x64_v3.CC_NE), snap)
@@ -29093,7 +29201,7 @@ fn emitNode(snapVm: mut &L2VmSnap, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitC
                 emitHotTagDeopt(ec, x64_v3.R11, x64_v3.R10, js_val.TAG16_OBJ, x64_v3.CC_NE, snap)
                 ec.hb.mov32RR(x64_v3.R10, x64_v3.R10)
             }
-            ec.hb.cmp32Imm(x64_v3.R10, int(js_val.u32BitsToI32(u32(nd.imm64))))
+            ec.hb.cmp32Imm(x64_v3.R10, int(js_val.u32BitsToI32(u32(nd.imm64 & u64(0xFFFFFFFF)))))
             addHotDeopt(ec, ec.hb.jccRel32(x64_v3.CC_NE), snap)
             emitTestMem8HotDeopt(ec, x64_v3.R14, x64_v3.R10, 4, byte(js_cage.AUX_FLAG_ENV_WATCHED), x64_v3.CC_E, snap)
             return
@@ -31769,8 +31877,12 @@ fn emitNode(snapVm: mut &L2VmSnap, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitC
             ec.hb.push(x64_v3.RCX)
             for jo in [int(js_cage.CAGE_SCHEMA_REPS_OFF), int(js_cage.CAGE_SCHEMA_NOT_NUM_OFF)] {
                 ec.hb.movLoad32Sib(x64_v3.R9, x64_v3.R14, x64_v3.R10, 4, jo); ec.hb.movLoad32Sib(x64_v3.RCX, x64_v3.R14, x64_v3.R11, 4, jo)
-                ec.hb.or32RR(x64_v3.R9, x64_v3.RCX); ec.hb.cmp32RR(x64_v3.R9, x64_v3.RCX); let pJE = ec.hb.jccRel32(x64_v3.CC_E)
-                ec.hb.movStore32Sib(x64_v3.R14, x64_v3.R11, 4, jo, x64_v3.R9); ec.hb.patchRel32(pJE, ec.hb.pos())
+                ec.hb.or32RR(x64_v3.R9, x64_v3.RCX); ec.hb.cmp32RR(x64_v3.R9, x64_v3.RCX); let pJE = ec.hb.jccRel32(x64_v3.CC_NE)
+                let afterJ = ec.hb.pos()
+                linkColdHere(ec, pJE)
+                ec.cb.movStore32Sib(x64_v3.R14, x64_v3.R11, 4, jo, x64_v3.R9)
+                emitL2WpFireDynIdx(mut &ec.cb, x64_v3.R11, if jo == int(js_cage.CAGE_SCHEMA_REPS_OFF) { js_cage.WP_KIND_SLOT_REP } else { js_cage.WP_KIND_NOT_NUM })
+                linkHot(ec, afterJ)
             }
             ec.hb.movLoad32Sib(x64_v3.R9, x64_v3.R14, x64_v3.R11, 4, int(js_cage.CAGE_SCHEMA_REPS_OFF))
             ec.hb.mov32RR(x64_v3.RCX, x64_v3.R8); ec.hb.shl32Imm(x64_v3.RCX, 1); ec.hb.u8(byte(0x41)); ec.hb.u8(byte(0xD3)); ec.hb.u8(byte(0xE9))
@@ -34673,7 +34785,9 @@ fn emitOsrEntryStubs(
                 ec.cb.cmp32RR(x64_v3.R10, x64_v3.R11)
                 append(mut &pBails, ec.cb.jccRel32(x64_v3.CC_E))
             } else if op == L2_CHECK_SLOT_CONTRACT {
-                if nd.a == i32(-1) {
+                if nd.a != i32(-3) && (nd.flags & NF_WP_PATCH) != u16(0) {
+                    // Covered by L2 watchpoint (OSR entry invalidated immediately when watchpoint fires!)
+                } else if nd.a == i32(-1) {
                     emitCmpMemMiss(mut &ec.cb, x64_v3.R14, int(js_cage.CAGE_GLOBAL_CONST_EPOCH_OFF), int(nd.b), x64_v3.CC_NE, mut &pBails)
                 } else if nd.a == i32(-2) {
                     emitCmpMemMiss(mut &ec.cb, x64_v3.R14, int(js_cage.CAGE_PROTO_EPOCH_OFF), int(nd.b), x64_v3.CC_NE, mut &pBails)
@@ -34690,7 +34804,7 @@ fn emitOsrEntryStubs(
                         append(mut &pBails, emitTagJcc(mut &ec.cb, x64_v3.R11, x64_v3.R10, js_val.TAG16_OBJ, x64_v3.CC_NE))
                         ec.cb.mov32RR(x64_v3.R10, x64_v3.R10)
                     }
-                    emitCmpMiss(mut &ec.cb, x64_v3.R10, int(js_val.u32BitsToI32(u32(nd.imm64))), x64_v3.CC_NE, mut &pBails)
+                    emitCmpMiss(mut &ec.cb, x64_v3.R10, int(js_val.u32BitsToI32(u32(nd.imm64 & u64(0xFFFFFFFF)))), x64_v3.CC_NE, mut &pBails)
                     ec.cb.testMem8ImmSib(x64_v3.R14, x64_v3.R10, 1, 4, byte(js_cage.AUX_FLAG_ENV_WATCHED))
                     append(mut &pBails, ec.cb.jccRel32(x64_v3.CC_E))
                 } else {
@@ -35870,6 +35984,179 @@ fn coalesceLoopAccum(g: mut &L2Graph) {
     }
 }
 
+const WP_MUT_SLOT_REP: u32  = 1
+const WP_MUT_NOT_NUM: u32   = 2
+const WP_MUT_FT_BUCKET: u32 = 4
+const WP_MUT_FT_EPOCH: u32  = 8
+const WP_MUT_PROTO: u32     = 16
+const WP_MUT_GLOBAL: u32    = 32
+const WP_MUT_ALL: u32       = 63
+
+fn addGraphWatchpoint(g: mut &L2Graph, key: u64, mask: u32, expected: u32): int {
+    for i in 0..len(g.watchpoints) {
+        let w = g.watchpoints[i]
+        if w.key == key && w.mask == mask && w.expected == expected { return i }
+    }
+    let idx = len(g.watchpoints)
+    append(mut &g.watchpoints, L2WatchpointDep{key: key, mask: mask, expected: expected})
+    return idx
+}
+
+fn l2NodeWpMutMask(snap: &L2VmSnap, g: &L2Graph, nd: &L2Node): u32 {
+    let op = nd.op
+    if op == L2_NOP || (nd.flags & NF_DEAD) != u16(0) { return u32(0) }
+    if (nd.flags & NF_SAFEPOINT) != u16(0) {
+        if op == L2_NEW_OBJ || op == L2_NEW_ENV || op == L2_MAKE_CLOSURE || op == L2_NEW_ARR ||
+           op == L2_NEW_ARR_LEN || op == L2_GET_ITER || op == L2_NEW_REGEXP || op == L2_LD_ARGUMENTS ||
+           op == L2_STR_SUBSTRING || op == L2_SB_END || op == L2_ARR_PUSH || op == L2_ARR_POP {
+            return u32(0)
+        }
+        return WP_MUT_ALL
+    }
+    if op == L2_ST_SLOT_TRANS || op == L2_ST_PROP_POLY {
+        return WP_MUT_SLOT_REP | WP_MUT_NOT_NUM | WP_MUT_FT_BUCKET | WP_MUT_FT_EPOCH
+    }
+    if op == L2_ST_SLOT {
+        let slot = int(nd.b); let valId = int(nd.c)
+        if slot < 0 || slot >= js_cage.SCHEMA_REP_MAX_SLOTS || valId < 0 || valId >= len(g.nodes) { return u32(0) }
+        let vRep = g.nodes[valId].rep
+        if (nd.flags & NF_NO_SLOTREP) != u16(0) && vRep != REP_F64 { return u32(0) }
+        let sid = u32(nd.imm64 & u64(0xFFFFFFFF))
+        if sid < js_cage.FIRST_USER_SCHEMA || int(sid) >= js_cage.SCHEMA_PROTO_SLOTS {
+            return if sid == u32(0) { WP_MUT_SLOT_REP | WP_MUT_NOT_NUM | WP_MUT_FT_BUCKET | WP_MUT_FT_EPOCH } else { u32(0) }
+        }
+        if vRep == REP_I32 || vRep == REP_BOOL { return u32(0) }
+        if vRep == REP_F64 {
+            return if isProvablyNonNanF64(g, valId) { u32(0) } else { WP_MUT_SLOT_REP | WP_MUT_NOT_NUM }
+        }
+        let fsCanWiden = slot < js_cage.SCHEMA_FS_SLOTS && (snap.getFieldShapeRaw(sid, slot) & js_cage.FS_SHAPE_MASK) != js_cage.FS_ANY
+        if vRep == REP_PTR {
+            return if fsCanWiden && staticValObjShape(g, valId) == u32(0) { WP_MUT_FT_BUCKET | WP_MUT_FT_EPOCH } else { u32(0) }
+        }
+        let curRep = snap.getSchemaSlotRep(sid, slot)
+        if curRep == js_cage.SREP_ANY {
+            return if fsCanWiden { WP_MUT_FT_BUCKET | WP_MUT_FT_EPOCH } else { u32(0) }
+        }
+        if curRep == js_cage.SREP_I32 || curRep == js_cage.SREP_F64 {
+            return WP_MUT_SLOT_REP | WP_MUT_NOT_NUM
+        }
+        return WP_MUT_SLOT_REP | WP_MUT_NOT_NUM | WP_MUT_FT_BUCKET | WP_MUT_FT_EPOCH
+    }
+    return u32(0)
+}
+
+fn runWatchpointLowering(snap: &L2VmSnap, ctx: &L2JitCtx, g: mut &L2Graph) {
+    if !ctx.dualWx { return }
+    let nb = len(g.blocks)
+    if nb == 0 { return }
+    var hasCand = false
+    for b in 0..nb {
+        let ns = &g.blocks[b].nodes
+        for ni in 0..len(ns) {
+            let nd = g.nodes[ns[ni]]
+            if (nd.flags & NF_DEAD) != u16(0) { continue }
+            if nd.op == L2_CHECK_SLOT_CONTRACT || ((nd.op == L2_CHECK_SHAPE || nd.op == L2_CHECK_SHAPE_POLY) && nd.imm64 != u64(0)) {
+                hasCand = true; break
+            }
+        }
+        if hasCand { break }
+    }
+    if !hasCand { return }
+
+    var blkMut = array(nb, u32(0))
+    var anyBroadSlotMut = false
+    var mutSlotSids: []u32 = []
+    for b in 0..nb {
+        var bm = u32(0)
+        let ns = &g.blocks[b].nodes
+        for ni in 0..len(ns) {
+            let nd = &g.nodes[ns[ni]]
+            let m = l2NodeWpMutMask(snap, g, nd)
+            bm |= m
+            if (m & (WP_MUT_SLOT_REP | WP_MUT_NOT_NUM)) != u32(0) {
+                if nd.op == L2_ST_SLOT {
+                    let stSid = u32(nd.imm64 & u64(0xFFFFFFFF))
+                    if stSid >= js_cage.FIRST_USER_SCHEMA && int(stSid) < js_cage.SCHEMA_PROTO_SLOTS {
+                        append(mut &mutSlotSids, stSid)
+                    } else { anyBroadSlotMut = true }
+                } else { anyBroadSlotMut = true }
+            }
+        }
+        blkMut[b] = bm
+    }
+    var reachIn = array(nb, u32(0))
+    var reachOut = array(nb, u32(0))
+    for _iter in 0..64 {
+        var chg = false
+        for b in 0..nb {
+            var rIn = u32(0)
+            let preds = &g.blocks[b].preds
+            for pi in 0..len(preds) { rIn |= reachOut[preds[pi]] }
+            reachIn[b] = rIn
+            let rOut = rIn | blkMut[b]
+            if rOut != reachOut[b] { reachOut[b] = rOut; chg = true }
+        }
+        if !chg { break }
+    }
+
+    for b in 0..nb {
+        var curMut = reachIn[b]
+        let nLen = len(g.blocks[b].nodes)
+        for ni in 0..nLen {
+            let nid = g.blocks[b].nodes[ni]
+            let nd = g.nodes[nid]
+            let op = nd.op
+            if op == L2_NOP || (nd.flags & NF_DEAD) != u16(0) { continue }
+            if op == L2_CHECK_SLOT_CONTRACT {
+                var key = u64(0); var wMask = u32(0); var wExp = u32(0); var mutBit = u32(0)
+                if nd.a == i32(-3) { continue }
+                if nd.a == i32(-1) {
+                    key = js_cage.wpKey(js_cage.WP_KIND_GLOBAL_CONST, u64(0)); wExp = js_val.i32ToU32Bits(nd.b); mutBit = WP_MUT_GLOBAL
+                } else if nd.a == i32(-2) {
+                    key = js_cage.wpKey(js_cage.WP_KIND_PROTO_EPOCH, u64(0)); wExp = js_val.i32ToU32Bits(nd.b); mutBit = WP_MUT_PROTO
+                } else if nd.a == i32(-4) {
+                    key = js_cage.wpKey(js_cage.WP_KIND_FIELD_TYPE_EPOCH, u64(0)); wExp = js_val.i32ToU32Bits(nd.b); mutBit = WP_MUT_FT_EPOCH
+                } else {
+                    let a = int(nd.a); let sid = a & 0xFFFF
+                    if (a & 0x400000) != 0 {
+                        key = js_cage.wpKey(js_cage.WP_KIND_FT_BUCKET, u64(a & 255)); wExp = js_val.i32ToU32Bits(nd.b); mutBit = WP_MUT_FT_BUCKET
+                    } else {
+                        let ch = (a >> 16) & 15
+                        let isNn = (a & 0x100000) != 0
+                        key = js_cage.wpKey(if isNn { js_cage.WP_KIND_NOT_NUM } else { js_cage.WP_KIND_SLOT_REP }, u64((ch << 16) | sid))
+                        wMask = js_val.i32ToU32Bits(nd.b); wExp = js_val.i32ToU32Bits(nd.c)
+                        mutBit = if isNn { WP_MUT_NOT_NUM } else { WP_MUT_SLOT_REP }
+                    }
+                }
+                let wpIdx = addGraphWatchpoint(g, key, wMask, wExp)
+                var needsPatch = (curMut & mutBit) != u32(0)
+                if needsPatch && !anyBroadSlotMut && (mutBit == WP_MUT_SLOT_REP || mutBit == WP_MUT_NOT_NUM) {
+                    let wSid = u32(key & u64(0xFFFF))
+                    var sidHit = false
+                    for mi in 0..len(mutSlotSids) { if mutSlotSids[mi] == wSid { sidHit = true; break } }
+                    if !sidHit { needsPatch = false }
+                }
+                if !needsPatch {
+                    g.nodes[nid].op = L2_NOP; g.nodes[nid].flags = NF_DEAD
+                } else {
+                    g.nodes[nid].flags = g.nodes[nid].flags | NF_WP_PATCH
+                    g.nodes[nid].imm64 = u64(wpIdx)
+                }
+            } else if (op == L2_CHECK_SHAPE || op == L2_CHECK_SHAPE_POLY) && nd.imm64 != u64(0) {
+                let wpIdx = addGraphWatchpoint(g, js_cage.wpKey(js_cage.WP_KIND_PROTO_EPOCH, u64(0)), u32(0), u32(nd.imm64))
+                if (curMut & WP_MUT_PROTO) == u32(0) {
+                    g.nodes[nid].imm64 = u64(0)
+                } else {
+                    g.nodes[nid].flags = g.nodes[nid].flags | NF_WP_PATCH
+                    g.nodes[nid].imm64 = u64(wpIdx)
+                }
+            } else {
+                curMut |= l2NodeWpMutMask(snap, g, &nd)
+            }
+        }
+    }
+}
+
 pub fn compileL2Backend(jobIn: L2BgJob): L2BgResult {
     let t0 = time.monotonicNs()
     var job = jobIn
@@ -35890,6 +36177,7 @@ pub fn compileL2Backend(jobIn: L2BgJob): L2BgResult {
     runAllocOptPass(mut &gVal)
     runShrinkSnapObjVals(mut &gVal)
     narrowPtrSelects(mut &gVal)
+    runWatchpointLowering(&snap, ctx, mut &gVal)
     if !runBackwardScanRegalloc(mut &gVal) {
         job.snap = snap
         return emptyBgResult(&job, "regalloc-safepoint-ptr", time.monotonicNs() - t0)
@@ -35990,7 +36278,10 @@ pub fn compileL2Backend(jobIn: L2BgJob): L2BgResult {
         typeofStubPos: -1, inStubPos: -1, ioStubPos: -1, ldElemStubPos: -1, stElemStubPos: -1, newCallGenStubPos: -1,
         holeyStubs: [],
         deferGcZero: false, gcZeroStart: 0, gcZeroEnd: 0,
-        emptyTgt: [], blkEmitsZero: []
+        emptyTgt: [], blkEmitsZero: [],
+        hasWatchpoints: len(g.watchpoints) > 0,
+        lastWpNopPos: -1, lastWpNopSnap: -1,
+        wpPatchHotOffs: [], wpPatchSnapIds: [], wpPatchWpIdxs: [], wpPatches: []
     }
 
     // 1. Dual-Entry (Entry 0: boxedEntry [RBX+k*8] -> Entry 1: regEntry {R8,RDX,RCX,R9,RAX}) + Minimal L2 Prologue
@@ -37040,7 +37331,9 @@ pub fn compileL2Backend(jobIn: L2BgJob): L2BgResult {
         deoptVobjs: replace(mut &ec.deoptVobjs, []),
         deoptDescPatchOffs: replace(mut &ec.deoptDescPatchOffs, []),
         f64DepSids: f64DepSids,
-        f64DepOverflow: f64DepOverflow
+        f64DepOverflow: f64DepOverflow,
+        watchpoints: g.watchpoints.clone(),
+        wpPatches: replace(mut &ec.wpPatches, [])
     }
     return L2BgResult{
         fnId: fnId, compileGen: job.compileGen, baseFrameSz: job.baseFrameSz, prevSr: job.prevSr, prevL2: job.prevL2,
@@ -37075,6 +37368,29 @@ pub fn applyL2BgMuts(vm: &js_vm.Vm, muts: &[]L2BgMut) {
             vm.h.joinSchemaSlotRepsFromDirect(m.sid, m.arg)
         }
     }
+}
+
+pub fn validateWatchpoints(vm: &js_vm.Vm, wps: &[]L2WatchpointDep): bool {
+    for i in 0..len(wps) {
+        let w = wps[i]
+        let kind = w.key >> 60
+        if kind == js_cage.WP_KIND_SLOT_REP {
+            let sid = u32(w.key & u64(0xFFFF)); let ch = int((w.key >> 16) & u64(15))
+            if (vm.h.getSchemaSlotRepChunk(sid, ch) & w.mask) != w.expected { return false }
+        } else if kind == js_cage.WP_KIND_NOT_NUM {
+            let sid = u32(w.key & u64(0xFFFF)); let ch = int((w.key >> 16) & u64(15))
+            if (vm.h.getSchemaNotNumChunk(sid, ch) & w.mask) != w.expected { return false }
+        } else if kind == js_cage.WP_KIND_FT_BUCKET {
+            if vm.h.readFieldBucketEpoch(u32(w.key & u64(255))) != w.expected { return false }
+        } else if kind == js_cage.WP_KIND_FIELD_TYPE_EPOCH {
+            if vm.h.readU32(js_cage.CAGE_FIELD_TYPE_EPOCH_OFF) != w.expected { return false }
+        } else if kind == js_cage.WP_KIND_PROTO_EPOCH {
+            if vm.h.protoEpoch != w.expected { return false }
+        } else if kind == js_cage.WP_KIND_GLOBAL_CONST {
+            if vm.h.readU32(js_cage.CAGE_GLOBAL_CONST_EPOCH_OFF) != w.expected { return false }
+        }
+    }
+    return true
 }
 
 pub fn validateAndApplyBgL2Reason(vm: &js_vm.Vm, res: &L2BgResult): int {
@@ -37115,6 +37431,7 @@ pub fn validateAndApplyBgL2Reason(vm: &js_vm.Vm, res: &L2BgResult): int {
         }
     }
     applyL2BgMuts(vm, &res.muts)
+    if !validateWatchpoints(vm, &res.comp.watchpoints) { return 9 }
     return 0
 }
 
@@ -37861,7 +38178,7 @@ pub fn compileL2SyncViaFront(vm: mut &js_vm.Vm, ctx: &L2JitCtx, sc: mut &L2Scrat
 
 pub fn estimateL2BgResBytes(res: &L2BgResult): int {
     let c = &res.comp
-    var w = 64 + len(res.watchedBuckets) + len(res.watchedBucketEpochs) + len(res.checkedSlotReps) * 2 + len(res.muts) * 2 + len(c.coldLinks) + len(c.hotLinks) + len(c.directCalls) * 3 + len(c.foldedGlobalSyms) + len(c.watchedUpvalEnvs) + len(c.osrPcs) + len(c.osrOffs) + len(c.deoptDescs) * 6 + len(c.deoptWords) + len(c.deoptConsts) + len(c.deoptVobjs) * 3 + len(c.deoptDescPatchOffs) + len(c.f64DepSids)
+    var w = 64 + len(res.watchedBuckets) + len(res.watchedBucketEpochs) + len(res.checkedSlotReps) * 2 + len(res.muts) * 2 + len(c.coldLinks) + len(c.hotLinks) + len(c.directCalls) * 3 + len(c.foldedGlobalSyms) + len(c.watchedUpvalEnvs) + len(c.osrPcs) + len(c.osrOffs) + len(c.deoptDescs) * 6 + len(c.deoptWords) + len(c.deoptConsts) + len(c.deoptVobjs) * 3 + len(c.deoptDescPatchOffs) + len(c.f64DepSids) + len(c.watchpoints) * 2 + len(c.wpPatches) * 2
     for si in 0..len(c.switchPatches) { w += 4 + len(c.switchPatches[si].hotTargets) }
     for ci in 0..len(c.nestedChains) { w += 6; for fi in 0..len(c.nestedChains[ci].frames) { w += 6 + len(c.nestedChains[ci].frames[fi].vregs) } }
     return (w + 128) * 8 + len(c.hb.bytes) + len(c.cb.bytes) + 64
@@ -37891,7 +38208,10 @@ pub fn encodeL2BgResult(res: &L2BgResult, buf: mut &cell.ArenaBuf) {
         for i in 0..len(c.deoptDescs) { let d = c.deoptDescs[i]; a[p] = (d.bcPc & 0xFFFFFFFF) | ((d.reason & 0xFFFFFFFF) << 32); a[p+1] = (d.gcSpillBase & 0xFFFFFFFF) | (int(d.accWord) << 32); a[p+2] = (d.wordStart & 0xFFFFFFFF) | ((d.wordCount & 0xFFFFFFFF) << 32); a[p+3] = (d.constStart & 0xFFFFFFFF) | ((d.stageBase & 0xFFFFFFFF) << 32); a[p+4] = (d.accStageWord & 0xFFFFFFFF) | ((d.totalLiveWords & 0xFFFFFFFF) << 32); a[p+5] = (d.vobjStart & 0xFFFFFFFF) | ((d.vobjCount & 0xFFFFFFFF) << 32); p += 6 }
         abWU32s(a, mut &p, &c.deoptWords); abWU64s(a, mut &p, &c.deoptConsts)
         a[p] = len(c.deoptVobjs); p += 1; for i in 0..len(c.deoptVobjs) { let v = c.deoptVobjs[i]; a[p] = int(v.shapeId) | (if v.cap7 { 1 << 32 } else { 0 }); a[p+1] = (v.fieldBase & 0xFFFFFFFF) | ((v.fieldStart & 0xFFFFFFFF) << 32); a[p+2] = v.fieldCount; p += 3 }
-        abWInts(a, mut &p, &c.deoptDescPatchOffs); abWU32s(a, mut &p, &c.f64DepSids); a[p] = len(c.hb.bytes); a[p+1] = len(c.cb.bytes); bOff = (p + 2) * 8
+        abWInts(a, mut &p, &c.deoptDescPatchOffs); abWU32s(a, mut &p, &c.f64DepSids)
+        a[p] = len(c.watchpoints); p += 1; for i in 0..len(c.watchpoints) { let wp = c.watchpoints[i]; a[p] = js_val.u64BitsToInt(wp.key); a[p+1] = int(wp.mask) | (int(wp.expected) << 32); p += 2 }
+        a[p] = len(c.wpPatches); p += 1; for i in 0..len(c.wpPatches) { let pp = c.wpPatches[i]; a[p] = (pp.hotOff & 0xFFFFFFFF) | ((pp.coldTarget & 0xFFFFFFFF) << 32); a[p+1] = pp.wpIdx; p += 2 }
+        a[p] = len(c.hb.bytes); a[p+1] = len(c.cb.bytes); bOff = (p + 2) * 8
     }
     let hbN = len(c.hb.bytes); let cbN = len(c.cb.bytes)
     if hbN > 0 || cbN > 0 { let bs = buf.bytesMut(); if hbN > 0 { abCopyBytes(&c.hb.bytes[0..hbN], mut &bs[bOff..bOff + hbN], hbN) }; if cbN > 0 { let cOff = bOff + hbN; abCopyBytes(&c.cb.bytes[0..cbN], mut &bs[cOff..cOff + cbN], cbN) } }
@@ -37901,7 +38221,7 @@ pub fn decodeL2BgResultBuf(buf: mut &cell.ArenaBuf, copyCode: bool, outHbOff: mu
     var fl = 0; var fnId = 0; var cg = u32(0); var pEp = u32(0); var baseFr = 0; var prevSr = 0; var prevL2 = 0; var ftEp = u32(0); var gcEp = u32(0); var ucEp = u32(0); var f64Ep = 0; var compNs = 0
     var exGc = 0; var lSl = 0; var nCnt = 0; var rUsed = 0; var spUsed = 0; var ho = 0; var bce = 0; var noB = 0; var inl = 0; var srK = 0; var lCnt = 0; var regOff = -1
     var wBkts: []u32 = []; var wBktEps: []u32 = []; var csrs: []L2CheckedSlotRep = []; var muts: []L2BgMut = []; var cLinks: []L2ColdLink = []; var hLinks: []L2HotLink = []; var dCalls: []L2DirectCall = []; var sPatch: []L2SwitchPatch = []
-    var fgSyms: []u32 = []; var wuEnvs: []u32 = []; var oPcs: []int = []; var oOffs: []int = []; var nChains: []js_vm.NestedDeoptChain = []; var dDescs: []js_vm.L2DeoptDesc = []; var dWords: []u32 = []; var dConsts: []u64 = []; var dVobjs: []js_vm.L2DeoptVobj = []; var dPatch: []int = []; var f64Sids: []u32 = []
+    var fgSyms: []u32 = []; var wuEnvs: []u32 = []; var oPcs: []int = []; var oOffs: []int = []; var nChains: []js_vm.NestedDeoptChain = []; var dDescs: []js_vm.L2DeoptDesc = []; var dWords: []u32 = []; var dConsts: []u64 = []; var dVobjs: []js_vm.L2DeoptVobj = []; var dPatch: []int = []; var f64Sids: []u32 = []; var wpDeps: []L2WatchpointDep = []; var wpPats: []L2WpPatch = []
     var hbN = 0; var cbN = 0; var bOff = 0
     {
         let a = buf.intsMut(); var p = 22
@@ -37924,7 +38244,10 @@ pub fn decodeL2BgResultBuf(buf: mut &cell.ArenaBuf, copyCode: bool, outHbOff: mu
         let nDd = a[p]; p += 1; dDescs = withCapacity(nDd); for _i in 0..nDd { append(mut &dDescs, js_vm.L2DeoptDesc{bcPc: abS32(a[p]), reason: abS32(a[p] >> 32), gcSpillBase: abS32(a[p+1]), accWord: u32((a[p+1] >> 32) & 0xFFFFFFFF), wordStart: abS32(a[p+2]), wordCount: abS32(a[p+2] >> 32), constStart: abS32(a[p+3]), stageBase: abS32(a[p+3] >> 32), accStageWord: abS32(a[p+4]), totalLiveWords: abS32(a[p+4] >> 32), vobjStart: abS32(a[p+5]), vobjCount: abS32(a[p+5] >> 32)}); p += 6 }
         dWords = abRU32s(a, mut &p); dConsts = abRU64s(a, mut &p)
         let nDv = a[p]; p += 1; dVobjs = withCapacity(nDv); for _i in 0..nDv { append(mut &dVobjs, js_vm.L2DeoptVobj{shapeId: u32(a[p] & 0xFFFFFFFF), cap7: (a[p] & (1 << 32)) != 0, fieldBase: abS32(a[p+1]), fieldStart: abS32(a[p+1] >> 32), fieldCount: a[p+2]}); p += 3 }
-        dPatch = abRInts(a, mut &p); f64Sids = abRU32s(a, mut &p); hbN = a[p]; cbN = a[p+1]; bOff = (p + 2) * 8
+        dPatch = abRInts(a, mut &p); f64Sids = abRU32s(a, mut &p)
+        let nWp = a[p]; p += 1; wpDeps = withCapacity(nWp); for _i in 0..nWp { append(mut &wpDeps, L2WatchpointDep{key: js_val.intBitsToU64(a[p]), mask: u32(a[p+1] & 0xFFFFFFFF), expected: u32((a[p+1] >> 32) & 0xFFFFFFFF)}); p += 2 }
+        let nWpp = a[p]; p += 1; wpPats = withCapacity(nWpp); for _i in 0..nWpp { append(mut &wpPats, L2WpPatch{hotOff: abS32(a[p]), coldTarget: abS32(a[p] >> 32), wpIdx: a[p+1]}); p += 2 }
+        hbN = a[p]; cbN = a[p+1]; bOff = (p + 2) * 8
     }
     outHbOff = bOff; outHbLen = hbN; outCbOff = bOff + hbN; outCbLen = cbN
     var hb = x64_v3.newBuf(0); var cb = x64_v3.newBuf(0)
@@ -37936,7 +38259,7 @@ pub fn decodeL2BgResultBuf(buf: mut &cell.ArenaBuf, copyCode: bool, outHbOff: mu
         fnId: fnId, compileGen: cg, baseFrameSz: baseFr, prevSr: prevSr, prevL2: prevL2, protoEpoch: pEp, fieldTypeEpoch: ftEp, globalConstEpoch: gcEp, upvalConstEpoch: ucEp, f64PromoteEpoch: f64Ep,
         hasSymbolHasInstance: (fl & 1) != 0, objProtoClean: (fl & 2) != 0, arrProtoClean: (fl & 4) != 0, funcProtoClean: (fl & 8) != 0, strProtoClean: (fl & 16) != 0, checkedFieldTypeEpoch: (fl & 32) != 0, isColdIcBail: (fl & 256) != 0,
         watchedBuckets: wBkts, watchedBucketEpochs: wBktEps, checkedSlotReps: csrs, muts: muts,
-        comp: L2CompileResult{ok: (fl & 64) != 0, reason: "", hb: hb, cb: cb, coldLinks: cLinks, hotLinks: hLinks, directCalls: dCalls, switchPatches: sPatch, extraGcSlots: exGc, liveSlots: lSl, nodeCount: nCnt, regsUsed: rUsed, spillsUsed: spUsed, hoisted: ho, bceElim: bce, noBounds: noB, inlined: inl, srKilled: srK, foldedGlobalSyms: fgSyms, watchedUpvalEnvs: wuEnvs, osrPcs: oPcs, osrOffs: oOffs, loopCount: lCnt, regEntryOff: regOff, nestedChains: nChains, deoptDescs: dDescs, deoptWords: dWords, deoptConsts: dConsts, deoptVobjs: dVobjs, deoptDescPatchOffs: dPatch, f64DepSids: f64Sids, f64DepOverflow: (fl & 128) != 0}, compileNs: compNs
+        comp: L2CompileResult{ok: (fl & 64) != 0, reason: "", hb: hb, cb: cb, coldLinks: cLinks, hotLinks: hLinks, directCalls: dCalls, switchPatches: sPatch, extraGcSlots: exGc, liveSlots: lSl, nodeCount: nCnt, regsUsed: rUsed, spillsUsed: spUsed, hoisted: ho, bceElim: bce, noBounds: noB, inlined: inl, srKilled: srK, foldedGlobalSyms: fgSyms, watchedUpvalEnvs: wuEnvs, osrPcs: oPcs, osrOffs: oOffs, loopCount: lCnt, regEntryOff: regOff, nestedChains: nChains, deoptDescs: dDescs, deoptWords: dWords, deoptConsts: dConsts, deoptVobjs: dVobjs, deoptDescPatchOffs: dPatch, f64DepSids: f64Sids, f64DepOverflow: (fl & 128) != 0, watchpoints: wpDeps, wpPatches: wpPats}, compileNs: compNs
     }
 }
 pub fn decodeL2BgResult(buf: mut &cell.ArenaBuf): L2BgResult { var ho = 0; var hl = 0; var co = 0; var cl = 0; return decodeL2BgResultBuf(mut &buf, true, mut &ho, mut &hl, mut &co, mut &cl) }
