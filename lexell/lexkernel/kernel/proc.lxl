@@ -985,6 +985,49 @@ pub fn wakeNativeRingOwnerIfParked(core: mut &tcb.CoreLocal) {
     }
 }
 
+pub const NVME_PROXY_OP_READ: byte  = 0
+pub const NVME_PROXY_OP_WRITE: byte = 1
+pub const NVME_PROXY_OP_FLUSH: byte = 2
+pub const NVME_PROXY_OP_DSM: byte   = 3
+
+pub fn sendNvmeProxyFlushReq(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    idx: int
+) {
+    let dstCore = arch.virtSlice[cold.CoreColdState](core.coldVa, 1)[0].nvme.proxyOwnerCore
+    let seq = core.allocRpcSeq()
+    core.tcbPtr(idx)[0].proxyReqSeq = seq
+    core.tcbPtr(idx)[0].proxyWaitCore = dstCore
+    core.tcbPtr(idx)[0].proxyBouncePhys = u64(0)
+    var p: [48]byte = [0; 48]
+    ring.putU32LE(mut &p, 0, seq)
+    ring.putU16LE(mut &p, 4, u16(idx))
+    p[6] = NVME_PROXY_OP_FLUSH
+    sendToCore(core, txPeer, dstCore, ring.msgWithPayloadUrgent(ring.OP_NVME_PROXY_REQ, core.coreId, byte(28), p))
+}
+
+pub fn sendNvmeProxyDsmReq(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    idx: int,
+    slba: u64,
+    nlb: u32
+) {
+    let dstCore = arch.virtSlice[cold.CoreColdState](core.coldVa, 1)[0].nvme.proxyOwnerCore
+    let seq = core.allocRpcSeq()
+    core.tcbPtr(idx)[0].proxyReqSeq = seq
+    core.tcbPtr(idx)[0].proxyWaitCore = dstCore
+    core.tcbPtr(idx)[0].proxyBouncePhys = u64(0)
+    var p: [48]byte = [0; 48]
+    ring.putU32LE(mut &p, 0, seq)
+    ring.putU16LE(mut &p, 4, u16(idx))
+    p[6] = NVME_PROXY_OP_DSM
+    ring.putU64LE(mut &p, 8, slba)
+    ring.putU64LE(mut &p, 16, u64(nlb))
+    sendToCore(core, txPeer, dstCore, ring.msgWithPayloadUrgent(ring.OP_NVME_PROXY_REQ, core.coreId, byte(28), p))
+}
+
 pub fn sendNextNvmeProxyReq(
     core: mut &tcb.CoreLocal,
     txPeer: mut &ring.SpscRing,
@@ -5611,23 +5654,55 @@ pub fn sendRpcAck(
 fn handleNvmeProxyReqMsg(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: arch.PhysMapper, msg: ring.KernelMsg) {
     let reqSeq     = ring.getU32LE(&msg.payload, 0)
     let callerSlot = ring.getU16LE(&msg.payload, 4)
-    let isWrite    = msg.payload[6] != 0
+    let op         = msg.payload[6]
+    let cd = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)
+    if op == NVME_PROXY_OP_FLUSH {
+        if !cd[0].nvme.ready || cd[0].nvme.localQid == 0 {
+            sendRpcAck(core, txPeer, msg.senderCore, ring.RPC_NVME_PROXY, reqSeq, callerSlot, byte(0), u64(0), false)
+            return
+        }
+        if !cd[0].nvme.hasVwc {
+            sendRpcAck(core, txPeer, msg.senderCore, ring.RPC_NVME_PROXY, reqSeq, callerSlot, byte(0), u64(1), false)
+            return
+        }
+        let w = virtio_blk.IoWaiter.RemoteNvmeProxy {
+            callerCore: msg.senderCore, callerSlot: callerSlot, reqSeq: reqSeq
+        }
+        let s = cd[0].nvme.trySubmitFlush(pm, w)
+        if s >= 0 {
+            cd[0].nvme.flushDoorbellIfNeeded()
+            return
+        }
+        let ok = cd[0].nvme.syncFlush(pm)
+        if ok { cd[0].nvmeFlushes += 1 }
+        sendRpcAck(core, txPeer, msg.senderCore, ring.RPC_NVME_PROXY, reqSeq, callerSlot, byte(0), if ok { u64(1) } else { u64(0) }, false)
+        return
+    }
+    if op == NVME_PROXY_OP_DSM {
+        let slba = ring.getU64LE(&msg.payload, 8)
+        let nlb  = u32(ring.getU64LE(&msg.payload, 16))
+        let ok   = cd[0].nvme.dsmDeallocate(mut &core.pool, pm, slba, nlb)
+        if ok { cd[0].nvmeDsms += 1 }
+        sendRpcAck(core, txPeer, msg.senderCore, ring.RPC_NVME_PROXY, reqSeq, callerSlot, byte(0), if ok { u64(1) } else { u64(0) }, false)
+        return
+    }
+    let isWrite    = op != 0
     let block4k    = ring.getU64LE(&msg.payload, 8)
     let physBuf    = ring.getU64LE(&msg.payload, 16)
     let sector512  = block4k * 8
     var submitted  = false
-    if arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.ready && arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.localQid != 0 {
+    if cd[0].nvme.ready && cd[0].nvme.localQid != 0 {
         let w = virtio_blk.IoWaiter.RemoteNvmeProxy {
             callerCore: msg.senderCore, callerSlot: callerSlot, reqSeq: reqSeq
         }
-        let s = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.trySubmit512(pm, isWrite, sector512, physBuf, w, msg.enclave)
+        let s = cd[0].nvme.trySubmit512(pm, isWrite, sector512, physBuf, w, msg.enclave)
         if s >= 0 {
-            arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.flushDoorbellIfNeeded()
+            cd[0].nvme.flushDoorbellIfNeeded()
             submitted = true
         }
     }
     if !submitted {
-        let ok = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.io4kOnQueue(pm, 0, isWrite, block4k, physBuf)
+        let ok = cd[0].nvme.io4kOnQueue(pm, 0, isWrite, block4k, physBuf)
         sendRpcAck(core, txPeer, msg.senderCore, ring.RPC_NVME_PROXY, reqSeq, callerSlot, byte(0), if ok { u64(1) } else { u64(0) }, false)
     }
 }
@@ -5642,6 +5717,10 @@ fn handleNvmeProxyAck(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: 
     match core.tcbPtrRo(callerSlot)[0].cont {
         tcb.SyscallCont.WaitRpc(_, fl, a0, a1) { nvFlags = fl; curOff = a0; doneLen = a1 }
         else { return }
+    }
+    if (nvFlags & byte(0x10)) != 0 {
+        core.wakeTask(callerSlot, if ok { u64(0) } else { ~u64(4) })
+        return
     }
     let ph     = nvFlags & byte(3)
     let isW    = (nvFlags & byte(4)) != 0
@@ -8989,8 +9068,10 @@ pub fn handleNvmeHandoffMsg(core: mut &tcb.CoreLocal, msg: &ring.KernelMsg) {
     let proxyOwner     = msg.payload[42]
     let hwQueues       = msg.payload[43]
     let msixEn         = msg.payload[44] != 0
+    let hasVwc         = msg.payload[45] != 0
+    let hasDsm         = msg.payload[46] != 0
     let cd = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)
-    cd[0].nvme.initFromHandoff(mmioBase, numBlocks4k, sqPhys, cqPhys, doorbellStride, sectorSize, localQid, proxyOwner, hwQueues, msixEn)
+    cd[0].nvme.initFromHandoff(mmioBase, numBlocks4k, sqPhys, cqPhys, doorbellStride, sectorSize, localQid, proxyOwner, hwQueues, msixEn, hasVwc, hasDsm)
 }
 
 fn handleRemoteSignalReq(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: arch.PhysMapper, msg: &ring.KernelMsg) {
