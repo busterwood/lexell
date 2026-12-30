@@ -1,0 +1,297 @@
+// userspace/lexfs/lexfs_cache.lxl -- Ring-3 4 KiB Page-Aligned Cache & Zero-Copy SHARE_RO Pin Pool
+//
+// Provides 4 KiB page-aligned anonymous mmap slabs for:
+//   - Zero-copy `SHARE_RO` `OP_GET_CACHE_PAGES` & `LEXFS_READ_F_WANT_PIN` (execve & mmap(PROT_READ))
+//   - Ring-3 scoped `(orgId/_system, sha384)` deduplication on miss/fault
+//   - Instant per-inode invalidation on write/truncate/unlink and `OP_SHRINK_CACHE` reclamation
+
+import "crypto_hash" as chash
+import "ffi"
+import "./lexfs_fmt" as fmt
+
+extern "c" fn cMmap(addr: ptr, length: int, prot: int, flags: int, fd: i32, off: int): ptr as "mmap"
+extern "c" fn cMunmap(addr: ptr, length: int): i32 as "munmap"
+extern "c" fn copyIn(dst: ptr, at: int, src: &[byte], n: int) as "lxllib_copy_in"
+extern "c" fn copyOut(dst: mut &[byte], src: ptr, at: int, n: int) as "lxllib_copy_out"
+
+const PROT_RW: int       = 3
+const MAP_PRIV_ANON: int = 0x22
+const HASH_BUCKETS: int  = 16384 // Power-of-2 collision-safe open-chained table
+
+fn ptrToInt(p: ptr): int {
+    var box = ffi.alloc(8)
+    box.setPtr(0, p)
+    var v = 0
+    for b in 0..8 {
+        v = v | (int(box.get(b)) << (b * 8))
+    }
+    return v
+}
+
+pub type CacheSlot = value record {
+    pub valid: bool
+    pub pinnedRo: bool
+    pub stale: bool
+    pub dedupEnabled: bool
+    pub dedupScope: u32
+    pub objId: u64
+    pub pageIdx: u64
+    pub lruTick: u64
+    pub nextInBucket: int
+    pub sha384: [48]byte
+}
+
+pub type PageCache = record {
+    arenaPtr: ptr
+    arenaVa: u64
+    arenaBytes: int
+    pub numSlots: int
+    pub validSlots: int
+    pub cacheBytes: u64
+    pub cacheHits: u64
+    pub cacheMisses: u64
+    pub pinnedRoPages: u64
+    pub dedupHits: u64
+    tick: u64
+    slots: []CacheSlot
+    buckets: []int
+}
+
+fn pageBucket(objId: u64, pageIdx: u64): int {
+    var h = (objId *% u64(0x517cc1b727220a95)) ^ (pageIdx *% u64(0x2545f4914f6cdd1d))
+    h = (h ^ (h >> 30)) *% u64(0x632be59bd9b4e019)
+    return int(h & u64(HASH_BUCKETS - 1))
+}
+
+pub fn newPageCache(maxBytes: int): Result[PageCache, fmt.LexFsError] {
+    var nSlots = maxBytes / 4096
+    if nSlots < 64 { nSlots = 64 }
+    if nSlots > 16384 { nSlots = 16384 }
+    let totalBytes = nSlots * 4096
+    let p = cMmap(nullPtr(), totalBytes, PROT_RW, MAP_PRIV_ANON, i32(-1), 0)
+    let va = ptrToInt(p)
+    if isNull(p) || va == -1 {
+        return Err(fmt.LexFsError.NoSpace)
+    }
+    var slots: []CacheSlot = withCapacity(nSlots)
+    for _ in 0..nSlots {
+        append(mut &slots, CacheSlot{
+            valid: false,
+            pinnedRo: false,
+            stale: false,
+            dedupEnabled: false,
+            dedupScope: u32(0),
+            objId: u64(0),
+            pageIdx: u64(0),
+            lruTick: u64(0),
+            nextInBucket: -1,
+            sha384: [byte(0); 48],
+        })
+    }
+    var buckets = array(HASH_BUCKETS, -1)
+    return Ok(PageCache{
+        arenaPtr: p,
+        arenaVa: u64(va),
+        arenaBytes: totalBytes,
+        numSlots: nSlots,
+        validSlots: 0,
+        cacheBytes: u64(0),
+        cacheHits: u64(0),
+        cacheMisses: u64(0),
+        pinnedRoPages: u64(0),
+        dedupHits: u64(0),
+        tick: u64(1),
+        slots: slots,
+        buckets: buckets,
+    })
+}
+
+pub fn (c: mut &PageCache) drop() {
+    c.close()
+}
+
+pub fn (c: mut &PageCache) close() {
+    if !isNull(c.arenaPtr) && c.arenaBytes > 0 {
+        let _u = cMunmap(c.arenaPtr, c.arenaBytes)
+        c.arenaPtr = nullPtr()
+        c.arenaVa = u64(0)
+        c.arenaBytes = 0
+    }
+}
+
+fn (c: mut &PageCache) bucketUnlink(slotIdx: int) {
+    let b = pageBucket(c.slots[slotIdx].objId, c.slots[slotIdx].pageIdx)
+    var cur = c.buckets[b]
+    var prev = -1
+    while cur >= 0 {
+        if cur == slotIdx {
+            if prev < 0 {
+                c.buckets[b] = c.slots[cur].nextInBucket
+            } else {
+                c.slots[prev].nextInBucket = c.slots[cur].nextInBucket
+            }
+            c.slots[cur].nextInBucket = -1
+            return
+        }
+        prev = cur
+        cur = c.slots[cur].nextInBucket
+    }
+}
+
+fn (c: mut &PageCache) bucketLink(slotIdx: int) {
+    let b = pageBucket(c.slots[slotIdx].objId, c.slots[slotIdx].pageIdx)
+    c.slots[slotIdx].nextInBucket = c.buckets[b]
+    c.buckets[b] = slotIdx
+}
+
+pub fn (c: mut &PageCache) lookupVa(objId: u64, pageIdx: u64, pinRo: bool, pinCap: u64): Option[u64] {
+    let b = pageBucket(objId, pageIdx)
+    var cur = c.buckets[b]
+    while cur >= 0 {
+        if c.slots[cur].valid && !c.slots[cur].stale &&
+            c.slots[cur].objId == objId && c.slots[cur].pageIdx == pageIdx {
+            c.tick = c.tick + u64(1)
+            c.slots[cur].lruTick = c.tick
+            c.cacheHits = c.cacheHits + u64(1)
+            if pinRo && !c.slots[cur].pinnedRo && c.pinnedRoPages < pinCap {
+                c.slots[cur].pinnedRo = true
+                c.pinnedRoPages = c.pinnedRoPages + u64(1)
+            }
+            return Some(c.arenaVa + u64(cur) * u64(4096))
+        }
+        cur = c.slots[cur].nextInBucket
+    }
+    return None
+}
+
+/// Inserts a 4 KiB page with optional scoped `(dedupScope, sha384)` deduplication (H10).
+/// Strictly NEVER reuses any `pinnedRo == true` physical frame (even after invalidation, C3 fix!).
+pub fn (c: mut &PageCache) insertPageScoped(
+    objId: u64,
+    pageIdx: u64,
+    dedupScope: u32,
+    canDedup: bool,
+    data4k: &[byte],
+    pinRo: bool,
+    pinCap: u64
+): Result[u64, fmt.LexFsError] {
+    match c.lookupVa(objId, pageIdx, pinRo, pinCap) {
+        Some(va) { return Ok(va) }
+        None {}
+    }
+
+    var pageBuf = array(4096, byte(0))
+    let n = if len(data4k) < 4096 { len(data4k) } else { 4096 }
+    if n > 0 { fmt.copyBytes(mut &pageBuf, 0, data4k, 0, n) }
+
+    var pageSha: [48]byte = [byte(0); 48]
+    if canDedup {
+        let dig = chash.sha384(&pageBuf)
+        for k in 0..48 { pageSha[k] = dig[k] }
+        // Scoped SHARE_RO dedup: only share a live pinned frame matching exact (dedupScope, sha384)
+        for i in 0..c.numSlots {
+            if c.slots[i].valid && !c.slots[i].stale && c.slots[i].dedupEnabled &&
+                c.slots[i].dedupScope == dedupScope &&
+                fmt.sliceEq(&c.slots[i].sha384[..], 0, &pageSha[..], 0, 48) {
+                c.tick = c.tick + u64(1)
+                c.slots[i].lruTick = c.tick
+                c.cacheHits = c.cacheHits + u64(1)
+                c.dedupHits = c.dedupHits + u64(1)
+                if pinRo && !c.slots[i].pinnedRo && c.pinnedRoPages < pinCap {
+                    c.slots[i].pinnedRo = true
+                    c.pinnedRoPages = c.pinnedRoPages + u64(1)
+                }
+                return Ok(c.arenaVa + u64(i) * u64(4096))
+            }
+        }
+    }
+
+    c.cacheMisses = c.cacheMisses + u64(1)
+
+    // Pick first free slot, else oldest UNPINNED slot (NEVER evict or overwrite a pinnedRo frame!)
+    var victim = -1
+    var bestTick = ~u64(0)
+    for i in 0..c.numSlots {
+        if !c.slots[i].valid && !c.slots[i].pinnedRo {
+            victim = i
+            break
+        }
+        if !c.slots[i].pinnedRo && c.slots[i].lruTick < bestTick {
+            bestTick = c.slots[i].lruTick
+            victim = i
+        }
+    }
+    if victim < 0 { return Err(fmt.LexFsError.NoSpace) }
+
+    if c.slots[victim].valid {
+        if !c.slots[victim].stale {
+            c.bucketUnlink(victim)
+        }
+    } else {
+        c.validSlots += 1
+        c.cacheBytes = u64(c.validSlots) * u64(4096)
+    }
+
+    copyIn(c.arenaPtr, victim * 4096, &pageBuf, 4096)
+
+    c.tick = c.tick + u64(1)
+    let doPin = pinRo && c.pinnedRoPages < pinCap
+    if doPin { c.pinnedRoPages = c.pinnedRoPages + u64(1) }
+    c.slots[victim] = CacheSlot{
+        valid: true,
+        pinnedRo: doPin,
+        stale: false,
+        dedupEnabled: canDedup,
+        dedupScope: dedupScope,
+        objId: objId,
+        pageIdx: pageIdx,
+        lruTick: c.tick,
+        nextInBucket: -1,
+        sha384: pageSha,
+    }
+    c.bucketLink(victim)
+    return Ok(c.arenaVa + u64(victim) * u64(4096))
+}
+
+pub fn (c: mut &PageCache) insertPage(objId: u64, pageIdx: u64, data4k: &[byte], pinRo: bool, pinCap: u64): Result[u64, fmt.LexFsError] {
+    return c.insertPageScoped(objId, pageIdx, u32(0), false, data4k, pinRo, pinCap)
+}
+
+/// Detaches all cached pages for `objId` on mutation/unlink.
+/// CRITICAL (C3): If a page is `pinnedRo` (mapped into user address spaces as PTE_EXT_RO),
+/// keep `valid = true, pinnedRo = true, stale = true` so its physical frame is NEVER recycled
+/// or overwritten with another file/user's plaintext while any PTE_EXT_RO mapping may still exist!
+pub fn (c: mut &PageCache) invalidateInode(objId: u64) {
+    for i in 0..c.numSlots {
+        if c.slots[i].valid && !c.slots[i].stale && c.slots[i].objId == objId {
+            c.bucketUnlink(i)
+            if c.slots[i].pinnedRo {
+                c.slots[i].stale = true
+                c.slots[i].dedupEnabled = false
+            } else {
+                c.slots[i].valid = false
+                c.slots[i].stale = false
+                c.slots[i].dedupEnabled = false
+                if c.validSlots > 0 { c.validSlots -= 1 }
+            }
+        }
+    }
+    c.cacheBytes = u64(c.validSlots) * u64(4096)
+}
+
+pub fn (c: mut &PageCache) shrinkUnpinned(maxReclaim: int): int {
+    var freed = 0
+    for i in 0..c.numSlots {
+        if freed >= maxReclaim { break }
+        if c.slots[i].valid && !c.slots[i].pinnedRo {
+            if !c.slots[i].stale { c.bucketUnlink(i) }
+            c.slots[i].valid = false
+            c.slots[i].stale = false
+            c.slots[i].dedupEnabled = false
+            if c.validSlots > 0 { c.validSlots -= 1 }
+            freed += 1
+        }
+    }
+    c.cacheBytes = u64(c.validSlots) * u64(4096)
+    return freed
+}

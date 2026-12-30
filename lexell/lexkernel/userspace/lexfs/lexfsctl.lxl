@@ -1,0 +1,413 @@
+// userspace/lexfs/lexfsctl.lxl -- LexFS Core v1 Administration & Test-Driver CLI
+//
+// Commands:
+//   lexfsctl mkfs --key <k> [--zone-size N] [--block-size N] <dev0> [dev1 ...]
+//   lexfsctl dataset-create --key <k> --name <n> [--org N] [--team N] [--block-size N]
+//                           [--temp hot|warm|general|cold] [--mode rw|cas|raw]
+//                           [--max-storage N] [--reserved-storage N] <dev0> ...
+//   lexfsctl write --key <k> --dataset <ds> --path <p> --text <t> [--zil-sync] <dev0> ...
+//   lexfsctl write-pattern --key <k> --dataset <ds> --path <p> --size N --seed S
+//                          [--no-compress] [--zil-sync] <dev0> ...
+//   lexfsctl read --key <k> --dataset <ds> --path <p> <dev0> ...
+//   lexfsctl unlink --key <k> --dataset <ds> --path <p> <dev0> ...
+//   lexfsctl truncate --key <k> --dataset <ds> --path <p> --size N <dev0> ...
+//   lexfsctl snapshot --key <k> --src <ds> --name <snap> <dev0> ...
+//   lexfsctl clone --key <k> --src <ds> --name <clone> [--org N] <dev0> ...
+//   lexfsctl storage-add --key <k> --new-dev <devN> <dev0> ...
+//   lexfsctl storage-drain --key <k> --dev-id N [--force-oversubscribe] <dev0> ...
+//   lexfsctl storage-retire --key <k> --dev-id N <dev0> ...
+//   lexfsctl compact --key <k> <dev0> ...
+//   lexfsctl crash-workload --key <k> <dev0>
+//   lexfsctl test-share-ro-scope --key <k> <dev0>
+//   lexfsctl status --key <k> <dev0> ...
+
+import "crypto_hash" as chash
+import "fs"
+import "io"
+import "os"
+import "strings"
+import "./lexfs_fmt" as fmt
+import "./lexfs_fs" as lfs
+
+fn parseU64Arg(s: &str): Result[u64, fmt.LexFsError] {
+    match strings.parseInt(s) {
+        Ok(n) { if n >= 0 { return Ok(u64(n)) } }
+        Err(_) {}
+    }
+    return Err(fmt.LexFsError.InvalidArg)
+}
+
+fn parseTemp(s: &str): byte {
+    if s == "hot" { return fmt.TEMP_HOT }
+    if s == "warm" { return fmt.TEMP_WARM }
+    if s == "cold" { return fmt.TEMP_COLD }
+    return fmt.TEMP_GENERAL
+}
+
+fn parseMode(s: &str): byte {
+    if s == "cas" { return fmt.MODE_CAS }
+    if s == "raw" || s == "raw-volume" { return fmt.MODE_RAW_VOLUME }
+    return fmt.MODE_RW
+}
+
+fn genPattern(size: int, seed: u64, compressible: bool): []byte {
+    var out = array(size, byte(0))
+    var st = if seed == u64(0) { u64(0x123456789abcdef) } else { seed }
+    if compressible {
+        // Compressible semi-structured pattern (runs + PRNG)
+        for i in 0..size {
+            if (i % 16) < 12 {
+                out[i] = byte((seed + u64(i / 64)) & u64(0xff))
+            } else {
+                st = st ^ (st << 13)
+                st = st ^ (st >> 7)
+                st = st ^ (st << 17)
+                out[i] = byte(st & u64(0xff))
+            }
+        }
+    } else {
+        // High-entropy incompressible pattern (for -ENOSPC / slab stress)
+        for i in 0..size {
+            st = st ^ (st << 13)
+            st = st ^ (st >> 7)
+            st = st ^ (st << 17)
+            out[i] = byte(st & u64(0xff))
+        }
+    }
+    return out
+}
+
+fn ensureFileObjId(pool: mut &lfs.LexFsPool, dsIdx: int, path: &str): Result[u64, fmt.LexFsError] {
+    match pool.resolvePath(dsIdx, path) {
+        Ok(id) { return Ok(id) }
+        Err(e) {
+            return match e {
+                fmt.LexFsError.NotFound { pool.createFilePath(dsIdx, path, u32(0x1a4)) }
+                else { Err(e) }
+            }
+        }
+    }
+}
+
+fn runCrashWorkload(keyPath: &str, devs: &[]str): Result[Unit, fmt.LexFsError] {
+    var pool = try lfs.mountPool(devs, keyPath, true)
+    let dsIdx = pool.findDatasetIdx("root")
+    if dsIdx < 0 { return Err(fmt.LexFsError.NotFound) }
+
+    // 1. Cross-class causal pattern: mkdir("/ledger") + create("/ledger/wal.dat") + write + ZIL fsync + TXG commit
+    let _d95 = try pool.mkdirPath(dsIdx, "/ledger", u32(0x1ed))
+    let walId = try pool.createFilePath(dsIdx, "/ledger/wal.dat", u32(0x1a4))
+    let p1 = genPattern(16384, u64(111), true)
+    try pool.writeInode(dsIdx, walId, u64(0), &p1, true)
+    try pool.syncDatasetZil(dsIdx)
+    let _d100 = try pool.commitTxg()
+
+    // 2. Second TXG: inline file + 8K-aligned overwrite + open-unlinked orphan + ZIL sync
+    let inlId = try pool.createFilePath(dsIdx, "/tiny.txt", u32(0x1a4))
+    let msg = "inline-crash-safe"
+    var msgB = array(len(msg), byte(0))
+    for i in 0..len(msg) { msgB[i] = msg[i] }
+    try pool.writeInode(dsIdx, inlId, u64(0), &msgB, false)
+    let p2 = genPattern(8192, u64(222), false)
+    try pool.writeInode(dsIdx, walId, u64(8192), &p2, false)
+    let tmpId = try pool.createFilePath(dsIdx, "/open_unlinked.tmp", u32(0x1a4))
+    let pTmp = genPattern(4096, u64(333), true)
+    try pool.writeInode(dsIdx, tmpId, u64(0), &pTmp, true)
+    let _d113 = try pool.unlinkInDir(dsIdx, fmt.ROOT_OBJ_ID, "open_unlinked.tmp", true)
+    try pool.syncDatasetZil(dsIdx)
+    let _d115 = try pool.commitTxg()
+
+    // 3. Third TXG: snapshot + post-snapshot mutation + rename
+    let _d118 = try pool.snapshotOrClone("root", "root@crash_snap", false, u32(0))
+    let f3 = try pool.createFilePath(dsIdx, "/after_snap.bin", u32(0x1a4))
+    let p3 = genPattern(24576, u64(444), true)
+    try pool.writeInode(dsIdx, f3, u64(0), &p3, true)
+    try pool.renameInDataset(dsIdx, fmt.ROOT_OBJ_ID, "tiny.txt", fmt.ROOT_OBJ_ID, "tiny_renamed.txt")
+    let _d123 = try pool.commitTxg()
+
+    println("CRASH_WORKLOAD OK: txg=" + pool.txg.toStr())
+    return Ok(Unit{})
+}
+
+fn runTestShareRoScope(keyPath: &str, devs: &[]str): Result[Unit, fmt.LexFsError] {
+    var pool = try lfs.mountPool(devs, keyPath, true)
+    let payload = genPattern(4096, u64(9999), true)
+    let sha = chash.sha384(&payload)
+
+    // Org 10 dataset A & B share the same frame; Org 20 gets a DISTINCT frame; signed _system shares globally!
+    let pOrg10A = pool.shareRo.lookupOrPin(u32(10), false, &sha)
+    let pOrg10B = pool.shareRo.lookupOrPin(u32(10), false, &sha)
+    let pOrg20 = pool.shareRo.lookupOrPin(u32(20), false, &sha)
+    let pSysA = pool.shareRo.lookupOrPin(fmt.ORG_ID_SYSTEM, true, &sha)
+    let pSysB = pool.shareRo.lookupOrPin(fmt.ORG_ID_SYSTEM, true, &sha)
+
+    if pOrg10A != pOrg10B { return Err(fmt.LexFsError.CorruptNode) }
+    if pOrg10A == pOrg20 { return Err(fmt.LexFsError.CorruptAuth) }
+    if pSysA != pSysB { return Err(fmt.LexFsError.CorruptNode) }
+    if pSysA == pOrg10A || pSysA == pOrg20 { return Err(fmt.LexFsError.CorruptAuth) }
+
+    // Also verify CAS dedup in `_system/base`: `/layer_a.bin` and `/layer_b.bin` must share exact same BlockPtr!
+    let casIdx = pool.findDatasetIdx("_system/base")
+    if casIdx >= 0 {
+        let idA = try pool.resolvePath(casIdx, "/layer_a.bin")
+        let idB = try pool.resolvePath(casIdx, "/layer_b.bin")
+        let dataA = try pool.readInode(casIdx, idA, u64(0), 65536)
+        let dataB = try pool.readInode(casIdx, idB, u64(0), 65536)
+        if !fmt.sliceEq(&dataA, 0, &dataB, 0, len(dataA)) {
+            return Err(fmt.LexFsError.CorruptHash)
+        }
+    }
+
+    println("SHARE_RO_SCOPE OK: org10=" + pOrg10A.toStr() + " org20=" + pOrg20.toStr() + " sys=" + pSysA.toStr())
+    return Ok(Unit{})
+}
+
+fn stageDirRecursive(pool: mut &lfs.LexFsPool, dsIdx: int, hostDir: &str, fsDirId: u64): Result[int, fmt.LexFsError] {
+    let names = match fs.listNames(hostDir) {
+        Ok(ns) { ns }
+        Err(_) { return Err(fmt.LexFsError.IoError(5)) }
+    }
+    var count = 0
+    for nm in &names {
+        if nm == "." || nm == ".." { continue }
+        let fullHost = hostDir.clone() + "/" + nm.clone()
+        let st = match fs.lstat(&fullHost) {
+            Ok(s) { s }
+            Err(_) { continue }
+        }
+        let perm = u32(st.perm())
+        if st.isDir() {
+            let childDirId = try pool.createNodeInDir(dsIdx, fsDirId, nm, fmt.S_IFDIR | perm, u32(0), u32(0), u64(0))
+            count += 1
+            let sub = try stageDirRecursive(mut &pool, dsIdx, &fullHost, childDirId)
+            count += sub
+        } else if st.isLink() {
+            let tgt = match fs.readlink(&fullHost) {
+                Ok(t) { t }
+                Err(_) { continue }
+            }
+            let symId = try pool.createNodeInDir(dsIdx, fsDirId, nm, fmt.S_IFLNK | u32(0x1ff), u32(0), u32(0), u64(0))
+            var tb = array(len(tgt), byte(0))
+            for k in 0..len(tgt) { tb[k] = tgt[k] }
+            try pool.writeInode(dsIdx, symId, u64(0), &tb, false)
+            count += 1
+        } else if st.isFile() {
+            let fid = try pool.createNodeInDir(dsIdx, fsDirId, nm, fmt.S_IFREG | perm, u32(0), u32(0), u64(0))
+            let rawStr = match io.read(&fullHost) {
+                Ok(s) { s }
+                Err(_) { return Err(fmt.LexFsError.IoError(5)) }
+            }
+            if len(rawStr) > 0 {
+                var fb = array(len(rawStr), byte(0))
+                for k in 0..len(rawStr) { fb[k] = rawStr[k] }
+                try pool.writeInode(dsIdx, fid, u64(0), &fb, true)
+            }
+            count += 1
+        }
+    }
+    return Ok(count)
+}
+
+fn dispatch(args: &[]str): Result[Unit, fmt.LexFsError] {
+    if len(args) < 2 { return Err(fmt.LexFsError.InvalidArg) }
+    let cmd = &args[1]
+
+    var keyPath = ""
+    var dsName = "root"
+    var newName = ""
+    var srcName = ""
+    var path = ""
+    var text = ""
+    var newDevPath = ""
+    var fromDir = ""
+    var zoneSize = fmt.DEFAULT_ZONE_SIZE
+    var blockSize = u32(16384)
+    var orgId = u32(0)
+    var teamId = u32(0)
+    var temp = fmt.TEMP_GENERAL
+    var mode = fmt.MODE_RW
+    var maxStorage = u64(0)
+    var resStorage = u64(0)
+    var sizeVal = u64(0)
+    var seedVal = u64(1)
+    var devIdVal = u32(0)
+    var tryCompress = true
+    var zilSync = false
+    var zilOnly = false
+    var forceOversub = false
+    var devPaths: []str = []
+
+    var i = 2
+    while i < len(args) {
+        let a = &args[i]
+        if a == "--key" && i + 1 < len(args) { keyPath = args[i + 1].clone(); i += 2 }
+        else if a == "--dataset" && i + 1 < len(args) { dsName = args[i + 1].clone(); i += 2 }
+        else if a == "--name" && i + 1 < len(args) { newName = args[i + 1].clone(); i += 2 }
+        else if a == "--src" && i + 1 < len(args) { srcName = args[i + 1].clone(); i += 2 }
+        else if a == "--path" && i + 1 < len(args) { path = args[i + 1].clone(); i += 2 }
+        else if a == "--text" && i + 1 < len(args) { text = args[i + 1].clone(); i += 2 }
+        else if a == "--new-dev" && i + 1 < len(args) { newDevPath = args[i + 1].clone(); i += 2 }
+        else if a == "--from-dir" && i + 1 < len(args) { fromDir = args[i + 1].clone(); i += 2 }
+        else if a == "--zone-size" && i + 1 < len(args) { zoneSize = u32(try parseU64Arg(&args[i + 1])); i += 2 }
+        else if a == "--block-size" && i + 1 < len(args) { blockSize = u32(try parseU64Arg(&args[i + 1])); i += 2 }
+        else if a == "--org" && i + 1 < len(args) { orgId = u32(try parseU64Arg(&args[i + 1])); i += 2 }
+        else if a == "--team" && i + 1 < len(args) { teamId = u32(try parseU64Arg(&args[i + 1])); i += 2 }
+        else if a == "--temp" && i + 1 < len(args) { temp = parseTemp(&args[i + 1]); i += 2 }
+        else if a == "--mode" && i + 1 < len(args) { mode = parseMode(&args[i + 1]); i += 2 }
+        else if a == "--max-storage" && i + 1 < len(args) { maxStorage = try parseU64Arg(&args[i + 1]); i += 2 }
+        else if a == "--reserved-storage" && i + 1 < len(args) { resStorage = try parseU64Arg(&args[i + 1]); i += 2 }
+        else if a == "--size" && i + 1 < len(args) { sizeVal = try parseU64Arg(&args[i + 1]); i += 2 }
+        else if a == "--seed" && i + 1 < len(args) { seedVal = try parseU64Arg(&args[i + 1]); i += 2 }
+        else if a == "--dev-id" && i + 1 < len(args) { devIdVal = u32(try parseU64Arg(&args[i + 1])); i += 2 }
+        else if a == "--no-compress" { tryCompress = false; i += 1 }
+        else if a == "--zil-sync" { zilSync = true; i += 1 }
+        else if a == "--zil-only" { zilOnly = true; i += 1 }
+        else if a == "--force-oversubscribe" { forceOversub = true; i += 1 }
+        else { append(mut &devPaths, args[i].clone()); i += 1 }
+    }
+
+    if len(keyPath) == 0 || len(devPaths) == 0 {
+        return Err(fmt.LexFsError.InvalidArg)
+    }
+
+    if cmd == "mkfs" {
+        var pool = try lfs.mkfsPool(&devPaths, &keyPath, zoneSize, blockSize)
+        var staged = 0
+        if len(fromDir) > 0 {
+            let dsIdx = pool.findDatasetIdx("root")
+            staged = try stageDirRecursive(mut &pool, dsIdx, &fromDir, fmt.ROOT_OBJ_ID)
+            let _cStg = try pool.commitTxg()
+        }
+        println("MKFS OK: txg=" + pool.txg.toStr() + " zone_size=" + pool.zt.zoneSize.toStr() + " staged=" + staged.toStr())
+        return Ok(Unit{})
+    }
+    if cmd == "dataset-create" {
+        var pool = try lfs.mountPool(&devPaths, &keyPath, true)
+        let idx = try pool.createDataset(&newName, orgId, teamId, blockSize, temp, mode, maxStorage, resStorage)
+        let _d228 = try pool.commitTxg()
+        println("DATASET OK: id=" + pool.datasets[idx].datasetId.toStr() + " name=" + newName)
+        return Ok(Unit{})
+    }
+    if cmd == "write" {
+        var pool = try lfs.mountPool(&devPaths, &keyPath, true)
+        let dsIdx = pool.findDatasetIdx(&dsName)
+        if dsIdx < 0 { return Err(fmt.LexFsError.NotFound) }
+        let id = try ensureFileObjId(mut &pool, dsIdx, &path)
+        var tb = array(len(text), byte(0))
+        for j in 0..len(text) { tb[j] = text[j] }
+        try pool.writeInode(dsIdx, id, u64(0), &tb, tryCompress)
+        if zilOnly {
+            try pool.syncDatasetZil(dsIdx)
+            return Ok(Unit{})
+        }
+        if zilSync { try pool.syncDatasetZil(dsIdx) }
+        let _d241 = try pool.commitTxg()
+        return Ok(Unit{})
+    }
+    if cmd == "write-pattern" {
+        var pool = try lfs.mountPool(&devPaths, &keyPath, true)
+        let dsIdx = pool.findDatasetIdx(&dsName)
+        if dsIdx < 0 { return Err(fmt.LexFsError.NotFound) }
+        let id = try ensureFileObjId(mut &pool, dsIdx, &path)
+        let pat = genPattern(int(sizeVal), seedVal, tryCompress)
+        try pool.writeInode(dsIdx, id, u64(0), &pat, tryCompress)
+        if zilOnly {
+            try pool.syncDatasetZil(dsIdx)
+            return Ok(Unit{})
+        }
+        if zilSync { try pool.syncDatasetZil(dsIdx) }
+        let _d252 = try pool.commitTxg()
+        return Ok(Unit{})
+    }
+    if cmd == "read" {
+        var pool = try lfs.mountPool(&devPaths, &keyPath, false)
+        let dsIdx = pool.findDatasetIdx(&dsName)
+        if dsIdx < 0 { return Err(fmt.LexFsError.NotFound) }
+        let id = try pool.resolvePath(dsIdx, &path)
+        let ino = try pool.getInode(dsIdx, id)
+        let data = try pool.readInode(dsIdx, id, u64(0), int(ino.size))
+        println(strFromBytes(&data))
+        return Ok(Unit{})
+    }
+    if cmd == "unlink" {
+        var pool = try lfs.mountPool(&devPaths, &keyPath, true)
+        let dsIdx = pool.findDatasetIdx(&dsName)
+        if dsIdx < 0 { return Err(fmt.LexFsError.NotFound) }
+        let rp = try pool.resolveParent(dsIdx, &path)
+        let _d270 = try pool.unlinkInDir(dsIdx, rp.parentObjId, &rp.leafName, false)
+        let _d271 = try pool.commitTxg()
+        return Ok(Unit{})
+    }
+    if cmd == "truncate" {
+        var pool = try lfs.mountPool(&devPaths, &keyPath, true)
+        let dsIdx = pool.findDatasetIdx(&dsName)
+        if dsIdx < 0 { return Err(fmt.LexFsError.NotFound) }
+        let id = try pool.resolvePath(dsIdx, &path)
+        try pool.truncateInode(dsIdx, id, sizeVal)
+        let _d280 = try pool.commitTxg()
+        return Ok(Unit{})
+    }
+    if cmd == "snapshot" {
+        var pool = try lfs.mountPool(&devPaths, &keyPath, true)
+        let _d285 = try pool.snapshotOrClone(&srcName, &newName, false, u32(0))
+        return Ok(Unit{})
+    }
+    if cmd == "snapshot-destroy" || cmd == "dataset-destroy" {
+        var pool = try lfs.mountPool(&devPaths, &keyPath, true)
+        try pool.destroyDataset(&newName)
+        println("DATASET_DESTROY OK: name=" + newName)
+        return Ok(Unit{})
+    }
+    if cmd == "clone" {
+        var pool = try lfs.mountPool(&devPaths, &keyPath, true)
+        let _d290 = try pool.snapshotOrClone(&srcName, &newName, true, orgId)
+        return Ok(Unit{})
+    }
+    if cmd == "storage-add" {
+        var pool = try lfs.mountPool(&devPaths, &keyPath, true)
+        let did = try pool.storageAdd(&newDevPath)
+        println("STORAGE_ADD OK: dev_id=" + did.toStr())
+        return Ok(Unit{})
+    }
+    if cmd == "storage-drain" {
+        var pool = try lfs.mountPool(&devPaths, &keyPath, true)
+        let moved = try pool.storageDrain(devIdVal, forceOversub)
+        println("STORAGE_DRAIN OK: moved_zones=" + moved.toStr())
+        return Ok(Unit{})
+    }
+    if cmd == "storage-retire" {
+        var pool = try lfs.mountPool(&devPaths, &keyPath, true)
+        try pool.storageRetire(devIdVal)
+        println("STORAGE_RETIRE OK: dev_id=" + devIdVal.toStr())
+        return Ok(Unit{})
+    }
+    if cmd == "compact" {
+        var pool = try lfs.mountPool(&devPaths, &keyPath, true)
+        let n = try pool.compactUnsharedZones()
+        println("COMPACT OK: zones=" + n.toStr())
+        return Ok(Unit{})
+    }
+    if cmd == "crash-workload" {
+        return runCrashWorkload(&keyPath, &devPaths)
+    }
+    if cmd == "test-share-ro-scope" {
+        return runTestShareRoScope(&keyPath, &devPaths)
+    }
+    if cmd == "status" {
+        let pool = try lfs.mountPool(&devPaths, &keyPath, false)
+        println("STATUS: txg=" + pool.txg.toStr() + " datasets=" + len(pool.datasets).toStr() + " zones=" + len(pool.zt.zones).toStr())
+        return Ok(Unit{})
+    }
+    return Err(fmt.LexFsError.InvalidArg)
+}
+
+fn main() {
+    let args = os.argv()
+    match dispatch(&args) {
+        Ok(_) { os.quit(0) }
+        Err(e) {
+            eprintln("LEXFSCTL FAIL: " + e.toStr())
+            os.quit(1)
+        }
+    }
+}

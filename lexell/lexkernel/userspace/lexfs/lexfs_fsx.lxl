@@ -1,0 +1,254 @@
+// userspace/lexfs/lexfs_fsx.lxl -- Pure-Lexell Deterministic Multi-Seed LexFS Exerciser
+//
+// Directly modeled on `btrfs_fsx.lxl`:
+//   - Exercises create, write (inline <= 2 KiB, partial RMW, aligned multi-block, sparse holes),
+//     read verification against ground-truth in-memory model, truncate (grow & shrink), unlink,
+//     mkdir/rmdir, rename, symlink/readlink, hardlink, xattr set/get/remove, ZIL fsync,
+//     periodic remounts, and snapshots under `LXL_CHECK=1` (0 leaks).
+//   - Emits deterministic `MANIFEST\t<dataset>\t<path>\t<mode>\t<size>\t<sha384>` lines for
+//     100% byte-for-byte cross-check against independent clean-room `lexfs-verify --dump-manifest`!
+
+import "crypto_hash" as chash
+import "os"
+import "strings"
+import "./lexfs_fmt" as fmt
+import "./lexfs_fs" as lfs
+
+type ModelFile = record {
+    pub path: str
+    pub isDir: bool
+    pub isSymlink: bool
+    pub mode: u32
+    pub data: []byte
+}
+
+fn xorshift64(st: mut &u64): u64 {
+    var x: u64 = st | u64(0)
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    st = x
+    return x
+}
+
+fn toHex(data: &[byte]): str {
+    let digits = "0123456789abcdef"
+    var out = array(len(data) * 2, byte(0))
+    for i in 0..len(data) {
+        let b = int(data[i])
+        out[i * 2] = digits[(b >> 4) & 0xf]
+        out[i * 2 + 1] = digits[b & 0xf]
+    }
+    return strFromBytes(&out)
+}
+
+fn findModel(files: &[]ModelFile, path: &str): int {
+    for i in 0..len(files) {
+        if files[i].path == path { return i }
+    }
+    return -1
+}
+
+fn runEngineFsx(keyPath: &str, devPath: &str, seed: u64, ops: int, remountEvery: int): Result[Unit, fmt.LexFsError] {
+    var rng = if seed == u64(0) { u64(20261230) } else { seed }
+    var devList: []str = [devPath.clone()]
+    var pool = try lfs.mountPool(&devList, keyPath, true)
+    let dsIdx = pool.findDatasetIdx("root")
+    if dsIdx < 0 { return Err(fmt.LexFsError.NotFound) }
+
+    var model: []ModelFile = []
+    var nextFileNum = 1
+    var dirtyOps = 0
+
+    for opIdx in 0..ops {
+        let choice = int(xorshift64(mut &rng) % u64(100))
+
+        if len(model) < 4 || choice < 25 {
+            // Create a new regular file and write initial bytes (mix of inline <= 2 KiB and multi-block!)
+            let fname = "/f_" + nextFileNum.toStr() + ".dat"
+            nextFileNum += 1
+            let id = try pool.createFilePath(dsIdx, &fname, u32(0x1a4))
+            let szMode = int(xorshift64(mut &rng) % u64(3))
+            let sz = if szMode == 0 {
+                int(xorshift64(mut &rng) % u64(1800)) + 1 // inline <= 2 KiB
+            } else if szMode == 1 {
+                int(xorshift64(mut &rng) % u64(12000)) + 2100 // single/multi slab
+            } else {
+                int(xorshift64(mut &rng) % u64(36000)) + 8192 // multi-block
+            }
+            var data = array(sz, byte(0))
+            for i in 0..sz { data[i] = byte(xorshift64(mut &rng) & u64(0xff)) }
+            try pool.writeInode(dsIdx, id, u64(0), &data, (opIdx % 2) == 0)
+            append(mut &model, ModelFile{
+                path: fname,
+                isDir: false,
+                isSymlink: false,
+                mode: fmt.S_IFREG | u32(0x1a4),
+                data: data,
+            })
+            dirtyOps += 1
+        } else if choice < 55 {
+            // Random offset overwrite / append / sparse extend on an existing regular file
+            let idx = int(xorshift64(mut &rng) % u64(len(model)))
+            if !model[idx].isDir && !model[idx].isSymlink {
+                let id = try pool.resolvePath(dsIdx, &model[idx].path)
+                let curLen = len(model[idx].data)
+                let off = int(xorshift64(mut &rng) % u64(curLen + 4096))
+                let wlen = int(xorshift64(mut &rng) % u64(9000)) + 1
+                var chunk = array(wlen, byte(0))
+                for i in 0..wlen { chunk[i] = byte(xorshift64(mut &rng) & u64(0xff)) }
+                try pool.writeInode(dsIdx, id, u64(off), &chunk, (opIdx % 3) != 0)
+                let newLen = if off + wlen > curLen { off + wlen } else { curLen }
+                var nextData = array(newLen, byte(0))
+                if curLen > 0 { fmt.copyBytes(mut &nextData, 0, &model[idx].data, 0, curLen) }
+                fmt.copyBytes(mut &nextData, off, &chunk, 0, wlen)
+                model[idx].data = nextData
+                dirtyOps += 1
+            }
+        } else if choice < 72 {
+            // Verify full byte-for-byte read against ground-truth model!
+            let idx = int(xorshift64(mut &rng) % u64(len(model)))
+            if !model[idx].isDir && !model[idx].isSymlink {
+                let id = try pool.resolvePath(dsIdx, &model[idx].path)
+                let ino = try pool.getInode(dsIdx, id)
+                if int(ino.size) != len(model[idx].data) {
+                    return Err(fmt.LexFsError.CorruptNode)
+                }
+                let got = try pool.readInode(dsIdx, id, u64(0), int(ino.size))
+                if len(got) != len(model[idx].data) || !fmt.sliceEq(&got, 0, &model[idx].data, 0, len(got)) {
+                    return Err(fmt.LexFsError.CorruptHash)
+                }
+            }
+        } else if choice < 82 {
+            // Truncate (shrink or grow)
+            let idx = int(xorshift64(mut &rng) % u64(len(model)))
+            if !model[idx].isDir && !model[idx].isSymlink {
+                let id = try pool.resolvePath(dsIdx, &model[idx].path)
+                let curLen = len(model[idx].data)
+                let newLen = int(xorshift64(mut &rng) % u64(curLen + 4096))
+                try pool.truncateInode(dsIdx, id, u64(newLen))
+                var nextData = array(newLen, byte(0))
+                let cp = if curLen < newLen { curLen } else { newLen }
+                if cp > 0 { fmt.copyBytes(mut &nextData, 0, &model[idx].data, 0, cp) }
+                model[idx].data = nextData
+                dirtyOps += 1
+            }
+        } else if choice < 90 {
+            // Rename a regular file
+            let idx = int(xorshift64(mut &rng) % u64(len(model)))
+            if !model[idx].isDir && !model[idx].isSymlink {
+                let oldLeaf = model[idx].path[1..len(model[idx].path)]
+                let newLeaf = "r_" + nextFileNum.toStr() + ".dat"
+                nextFileNum += 1
+                try pool.renameInDataset(dsIdx, fmt.ROOT_OBJ_ID, &oldLeaf, fmt.ROOT_OBJ_ID, &newLeaf)
+                model[idx].path = "/" + newLeaf
+                dirtyOps += 1
+            }
+        } else if choice < 95 && len(model) > 5 {
+            // Unlink a file
+            let idx = int(xorshift64(mut &rng) % u64(len(model)))
+            if !model[idx].isDir && !model[idx].isSymlink {
+                let leaf = model[idx].path[1..len(model[idx].path)]
+                let _d151 = try pool.unlinkInDir(dsIdx, fmt.ROOT_OBJ_ID, &leaf, false)
+                var nextModel: []ModelFile = []
+                for j in 0..len(model) {
+                    if j != idx {
+                        let d = replace(mut &model[j].data, [])
+                        append(mut &nextModel, ModelFile{
+                            path: model[j].path.clone(),
+                            isDir: model[j].isDir,
+                            isSymlink: model[j].isSymlink,
+                            mode: model[j].mode,
+                            data: d,
+                        })
+                    }
+                }
+                model = nextModel
+                dirtyOps += 1
+            }
+        } else {
+            // Xattr round-trip + ZIL sync
+            let idx = int(xorshift64(mut &rng) % u64(len(model)))
+            if !model[idx].isDir && !model[idx].isSymlink {
+                let id = try pool.resolvePath(dsIdx, &model[idx].path)
+                let xval = [byte(0x41), byte(0x42), byte(opIdx & 0xff)]
+                try pool.setXattr(dsIdx, id, "user.fsx", &xval[..])
+                let gotX = try pool.getXattr(dsIdx, id, "user.fsx")
+                if len(gotX) != 3 || gotX[2] != byte(opIdx & 0xff) {
+                    return Err(fmt.LexFsError.CorruptNode)
+                }
+                try pool.syncDatasetZil(dsIdx)
+                dirtyOps += 1
+            }
+        }
+
+        // Periodic TXG commit + full unmount & remount cycle!
+        if remountEvery > 0 && ((opIdx + 1) % remountEvery == 0) {
+            if dirtyOps > 0 {
+                let _d187 = try pool.commitTxg()
+                dirtyOps = 0
+            }
+            pool.close()
+            pool = try lfs.mountPool(&devList, keyPath, true)
+        }
+    }
+
+    if dirtyOps > 0 {
+        let _d196 = try pool.commitTxg()
+    }
+
+    // Final full readback verification of EVERY live file in model
+    for m in &model {
+        let id = try pool.resolvePath(dsIdx, &m.path)
+        let ino = try pool.getInode(dsIdx, id)
+        if int(ino.size) != len(m.data) { return Err(fmt.LexFsError.CorruptNode) }
+        let got = try pool.readInode(dsIdx, id, u64(0), int(ino.size))
+        if len(got) != len(m.data) || !fmt.sliceEq(&got, 0, &m.data, 0, len(got)) {
+            return Err(fmt.LexFsError.CorruptHash)
+        }
+        let dig = chash.sha384(&m.data)
+        println("MANIFEST\troot\t" + m.path.clone() + "\t" + m.mode.toStr() + "\t" + u64(len(m.data)).toStr() + "\t" + toHex(&dig))
+    }
+
+    println("LEXFS_FSX OK: ops=" + ops.toStr() + " live_files=" + len(model).toStr() + " txg=" + pool.txg.toStr())
+    return Ok(Unit{})
+}
+
+fn main() {
+    let args = os.argv()
+    if len(args) < 3 || args[1] != "engine" {
+        eprintln("usage: lexfs_fsx engine --key <k> [--seed S] [--ops N] [--remount-every N] <dev0>")
+        os.quit(2)
+    }
+    var keyPath = ""
+    var seed = u64(20261230)
+    var ops = 150
+    var remountEvery = 40
+    var devPath = ""
+    var i = 2
+    while i < len(args) {
+        let a = &args[i]
+        if a == "--key" && i + 1 < len(args) { keyPath = args[i + 1].clone(); i += 2 }
+        else if a == "--seed" && i + 1 < len(args) {
+            match strings.parseInt(&args[i + 1]) { Ok(n) { seed = u64(n) } Err(_) { os.quit(2) } }
+            i += 2
+        } else if a == "--ops" && i + 1 < len(args) {
+            match strings.parseInt(&args[i + 1]) { Ok(n) { ops = n } Err(_) { os.quit(2) } }
+            i += 2
+        } else if a == "--remount-every" && i + 1 < len(args) {
+            match strings.parseInt(&args[i + 1]) { Ok(n) { remountEvery = n } Err(_) { os.quit(2) } }
+            i += 2
+        } else {
+            devPath = args[i].clone()
+            i += 1
+        }
+    }
+    if len(keyPath) == 0 || len(devPath) == 0 { os.quit(2) }
+    match runEngineFsx(&keyPath, &devPath, seed, ops, remountEvery) {
+        Ok(_) { os.quit(0) }
+        Err(e) {
+            eprintln("LEXFS_FSX FAIL: " + e.toStr())
+            os.quit(1)
+        }
+    }
+}

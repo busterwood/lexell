@@ -3,9 +3,9 @@
 **One clean, post-quantum, copy-on-write filesystem built from first principles for [LexKernel](LEXKERNEL.md) and [LexPlex](LEXPLEX.md) — starting with a lean, provable single-server core and extending cleanly across decades and clusters without forklift migrations.**
 
 > [!NOTE]
-> **Architectural Design Proposal.** Today, LexKernel ships with crash-safe Ring-3 `ext4` (`lexfsd`) and Ring-3 `btrfs` (`lexbtrfsd`) for Linux disk interchange and VFS generalization. **LexFS** is the design for a clean-room, Lexell-native filesystem structured strictly in two tiers to avoid the Second-System Effect:
-> - **Core v1 (~18–25K engine LOC, excluding tests/CLI):** One universal single-server POSIX CoW B+tree engine, airtight 2-barrier crash safety, CNSA 2.0 encryption, org/team QoS & O(1) quotas, writable `cas` containers, and zero-downtime live pool ops — small enough to hold every invariant in one head.
-> - **Modular Extensions A / B / C (~55–80K total engine LOC across all phases):** `LexPlex` cluster failover, compliance/DR (WORM/Legal Hold/HSM/`send-recv`), and advanced hardware/fleet polish — enabled later via on-disk feature flags with **zero disk reformat or ABI break**.
+> **Implementation Status:** **LexFS Core v1 is now implemented and verified** alongside Ring-3 `ext4` (`lexfsd`) and Ring-3 `btrfs` (`lexbtrfsd`) — shipping `lexfsd_native`, `lexfsctl`, clean-room `lexfs-verify`, and `lexkernel-run --fs lexfs --fsck` (~9.3K engine LOC across `userspace/lexfs/*.lxl`, ~10.9K total including CLI/verifier/fsx).
+> - **Core v1 (Shipped):** Universal single-server POSIX CoW B+tree engine, 2-barrier crash safety + per-dataset chained ZIL, CNSA 2.0 encryption (`ML-KEM-1024` + `ML-DSA-87` signed Uberblocks + `HKDF-SHA-384` Epoch DEK + `AES-256-GCM`), `orgId` + `teamId` QoS & O(1) quotas, writable `cas` containers + scoped `SHARE_RO`, 128-bit `FileHandle` syscalls (`name_to_handle_at`/`open_by_handle_at`), deterministic `mount_generation` shard-crash poisoning, and online pool `add`/`drain`/`retire` + unshared-zone compaction.
+> - **Next (Ring-0 Multi-Org Scale `#3` & Modular Extensions A / B / C, ~55–80K total engine LOC):** Full 64-bit `ino` across Ring-0 `PTE_FILE_RO`/`CoreLexFsCache` + `> 63` teams + `>= 128` multiplexed datasets (`#3`), `LexPlex` cluster failover (Ext A), compliance/DR (WORM/Legal Hold/HSM/`send-recv`, Ext B), and advanced hardware/fleet polish (Ext C) — enabled via on-disk feature flags with **zero disk reformat or ABI break**.
 
 ---
 
@@ -52,9 +52,9 @@ A core Lexell rule is that **Ring 0 stays lean (~95.8K total lines across `kerne
 
 ---
 
-# Part I: Lean Core v1 (Single-Path, Provable Foundation)
+# Part I: Lean Core v1 (Shipped Single-Path, Provable Foundation)
 
-**Core v1** is the minimal, complete standalone filesystem (~18–25K engine LOC). Every format decision, crash-safety rule, and Ring-0 ABI boundary is locked in here so future extensions plug in cleanly without ever reformatting a disk.
+**Core v1** is the minimal, complete standalone filesystem (~9.3K engine LOC across `lexell/lexkernel/userspace/lexfs/*.lxl`). Every format decision, crash-safety rule, and Ring-0 ABI boundary is locked in here so future extensions plug in cleanly without ever reformatting a disk.
 
 ---
 
@@ -180,7 +180,7 @@ flowchart TD
     class merkle cDisk
 ```
 
-- **Crash & failover-safe nonce + Epoch DEK derivation:** Every dataset persists a monotonic `mount_epoch_64` in its Uberblock and **synchronously increments and flushes it (`NVMe Flush`/`FUA`) before the first write on every mount, shard restart, or recovery**:
+- **Crash & failover-safe nonce + Epoch DEK derivation:** Every dataset persists a monotonic `mount_epoch_64` in its Uberblock and **synchronously increments and flushes it (`NVMe Flush`/`FUA`) before the first write on every mount, shard restart, or recovery** (using a zero-encryption metadata commit prior to ZIL replay). Every Uberblock slot is unconditionally `ML-DSA-87`-signed and binds `labelKbDigest = SHA-384(PoolLabel || KeyBlock)` so offline tampering with pool labels, feature flags, or wrapped key blocks fails closed on mount and `lexfs-verify`:
   - `PRK = HKDF-Extract(salt = dataset_salt_256, IKM = DMK_256)`
   - `info = "lexfs/v1/dek" || dataset_uuid_128 || lease_gen_64 || mount_epoch_64 || key_epoch_64` (`lease_gen_64 = 0` standalone)
   - `nonce_96 = domain_bit_1 || sub_stream_3 || txg_id_low_60 || block_seq_32` (`domain_bit_1 = 0` CoW TXG, `1` ZIL)
@@ -246,7 +246,7 @@ flowchart LR
     class evac cBatch
 ```
 
-- **Simple unshared-zone compaction (zero remap-table bloat):** Sub-zone `rmap` compaction runs strictly on **unshared zones (`refcount == 1`)** below 40% live — directly rewriting surviving extents in the active B+tree with **zero indirect snapshot remap table** and issuing one `16 MiB` `DEALLOCATE` TRIM so the SSD's FTL reclaims whole erase blocks cleanly. Snapshot-pinned zones (`refcount > 1`) still move physically in O(1) via the `16 MiB` zone map during `storage drain` and reclaim cleanly when snapshots expire.
+- **Simple unshared-zone compaction & strict zone-class segregation (zero remap-table bloat):** Zones carry an explicit class flag (`DATA` / `META` / `ZIL`) so data extents, B+tree metadata nodes, and pre-allocated ZIL chains never share a physical zone. Sub-zone `rmap` compaction runs strictly on **unshared `DATA` zones (`refcount == 1`)** below 40% live — directly rewriting surviving extents in the active B+tree with **zero indirect snapshot remap table** and issuing one `16 MiB` `DEALLOCATE` TRIM so the SSD's FTL reclaims whole erase blocks cleanly. Snapshot-pinned zones (`refcount > 1`) still move physically in O(1) via the `16 MiB` zone map during `storage drain` and reclaim cleanly when snapshots expire.
 - **Zero idle IOPS:** Strictly event-driven flushes — an idle server emits **0 IOPS**.
 - **Online expansion, SMART drain & local mirror replace (`lexfsctl`):**
 
@@ -352,7 +352,7 @@ LexFS stays strictly on **pre-2005 public-domain prior art and royalty-free NIST
 
 LexFS does not replace Linux disk interoperability — it builds directly on the Ring-3 VFS foundation already shipping on `main`:
 
-- **`ext4` (`lexfsd`) & `btrfs` (`lexbtrfsd`, both shipped today):** Keep existing Linux disks mountable across LexKernel and Linux while validating LexKernel's Ring-3 VFS ABI (`lexfs.lxl`, multi-mount, dynamic `statfs`, CoW hooks, and 515-assertion POSIX/DAC conformance).
+- **`ext4` (`lexfsd`) & `btrfs` (`lexbtrfsd`, both shipped today):** Keep existing Linux disks mountable across LexKernel and Linux while validating LexKernel's Ring-3 VFS ABI (`lexfs.lxl`, multi-mount, dynamic `statfs`, CoW hooks, and POSIX/DAC conformance).
 - **LexFS Rollout:**
-  1. **Core v1 (`~18–25K` engine LOC, excluding tests/CLI):** `LexFS` SHM v6 (`128-bit FileHandle`, async event ring, Ring-0 `mount_generation` contract, `orgId`/`teamId` in `ServiceCtx`/`diskq.lxl`), one universal Ring-3 CoW B+tree shard + `raw-volume` `LexRing` for `LexDB`, homogeneous `16 MiB` zones (fixed `block_size`, live `temperature`, `rw`/`cas` + 5% delete slack), per-dataset chained ZIL + 2-barrier TXG + CoW-only replay, hardened CNSA 2.0 crypto, scoped two-layer `SHARE_RO`, O(1) single-origin quotas, online `add`/`drain`/`retire` + unshared-zone `rmap` compaction, **`lexfs-verify`**, 10,000-point reorder/torn-write crash simulator, cross-org `SHARE_RO` gate, and `-ENOSPC`/quota-cliff gate.
-  2. **Extensions A / B / C (`~55–80K` total engine LOC):** Layer `LexPlex` cluster failover + Raft ICF catalog (Ext A), dual-clock WORM + `legal_hold` + HSM crypto-shredding + `lexfs send/recv` + GDGs (Ext B), and NVMe FDP / calibrated SLC pacing + live shard hot-swap + `beadm` + `LMS` boot verify + selective `defrag` (Ext C) — activated purely through Core v1's on-disk feature flags.
+  1. **Core v1 (Shipped — ~9.3K engine LOC, ~10.9K incl. CLI/verifier/fsx):** `LexFS` SHM v6 (`128-bit FileHandle` + `name_to_handle_at`/`open_by_handle_at`, Ring-0 `mount_generation` `SIGBUS`/`-EIO` contract, `orgId`/`teamId` in `ServiceCtx`/`diskq.lxl`), universal Ring-3 CoW B+tree shard (`lexfsd_native`) + `raw-volume` `LexRing` for `LexDB`, homogeneous `DATA`/`META`/`ZIL` zones (fixed `block_size`, live `temperature`, `rw`/`cas` + 5% delete slack), per-dataset chained ZIL + 2-barrier TXG + CoW-only replay, hardened CNSA 2.0 crypto (`ML-DSA-87` Uberblock + `labelKbDigest`), scoped two-layer `SHARE_RO`, O(1) single-origin quotas, online `add`/`drain`/`retire` + unshared-zone `rmap` compaction, **`lexfs-verify`**, 10,000-point reorder/torn-write crash simulator, cross-org `SHARE_RO` gate, `-ENOSPC`/quota-cliff gate, and 33 upstream Linux kselftest gates (`lexkernel-run --fs lexfs --fsck`).
+  2. **Ring-0 Multi-Org ABI Scale (`#3`) & Extensions A / B / C (`~55–80K` total engine LOC):** Lift Ring-0 storage ABI ceilings (full `u64` `ino` in `PTE_FILE_RO`/`CoreLexFsCache`, `> 63` teams, `>= 128` multiplexed datasets, `vfio` `>= 2 MiB`), then layer `LexPlex` cluster failover + Raft ICF catalog (Ext A), dual-clock WORM + `legal_hold` + HSM crypto-shredding + `lexfs send/recv` + GDGs (Ext B), and NVMe FDP / calibrated SLC pacing + live shard hot-swap + `beadm` + `LMS` boot verify + selective `defrag` (Ext C) — activated purely through Core v1's on-disk feature flags.

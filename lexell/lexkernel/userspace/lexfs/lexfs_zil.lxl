@@ -1,0 +1,304 @@
+// userspace/lexfs/lexfs_zil.lxl -- Per-Dataset Causally Ordered Chained ZIL & CoW-Only Replay
+//
+// Implements LEXFS.md Section 2 Crash Consistency:
+//   - One causally ordered Intent Log per dataset ordered by strictly monotonic (txg_id, log_seq)
+//   - Cross-WLM causal preservation: a latency-sla fsync() drags every preceding uncommitted op in
+//     that dataset (e.g. an interactive mkdir()) into the same sealed ZIL chain
+//   - Self-checksummed chained ZIL blocks linked by (txg_id, log_seq, prev_block_sha384, next_zone/off),
+//     encrypted with AES-256-GCM (domain_bit = 1) and authenticated with trailing SHA-384
+//   - CoW-only replay: walks chain strictly read-only until first missing/corrupt/old-txg block,
+//     returning ordered intent records so the caller commits them via a fresh 2-barrier CoW TXG!
+
+import "crypto_hash" as chash
+import "./lexfs_fmt" as fmt
+import "./lexfs_crypto" as lcrypto
+import "./lexfs_dev" as ldev
+import "./lexfs_zone" as lzone
+
+pub type ZilIntent = record {
+    pub op: byte
+    pub objId: u64
+    pub auxId: u64
+    pub offset: u64
+    pub mode: u32
+    pub pathA: str
+    pub pathB: str
+    pub data: []byte
+}
+
+pub fn encodeZilIntent(rec: &ZilIntent): []byte {
+    let la = len(rec.pathA)
+    let lb = len(rec.pathB)
+    let ld = len(rec.data)
+    let total = 44 + la + lb + ld
+    var buf = array(total, byte(0))
+    buf[0] = rec.op
+    fmt.putU32LE(mut &buf, 4, rec.mode)
+    fmt.putU64LE(mut &buf, 8, rec.objId)
+    fmt.putU64LE(mut &buf, 16, rec.auxId)
+    fmt.putU64LE(mut &buf, 24, rec.offset)
+    fmt.putU32LE(mut &buf, 32, u32(la))
+    fmt.putU32LE(mut &buf, 36, u32(lb))
+    fmt.putU32LE(mut &buf, 40, u32(ld))
+    var pos = 44
+    for i in 0..la { buf[pos + i] = rec.pathA[i] }
+    pos += la
+    for i in 0..lb { buf[pos + i] = rec.pathB[i] }
+    pos += lb
+    if ld > 0 { fmt.copyBytes(mut &buf, pos, &rec.data, 0, ld) }
+    return buf
+}
+
+pub fn decodeZilIntents(buf: &[byte]): Result[[]ZilIntent, fmt.LexFsError] {
+    var out: []ZilIntent = []
+    var pos = 0
+    while pos + 44 <= len(buf) {
+        let op = buf[pos]
+        let mode = fmt.getU32LE(buf, pos + 4)
+        let objId = fmt.getU64LE(buf, pos + 8)
+        let auxId = fmt.getU64LE(buf, pos + 16)
+        let offset = fmt.getU64LE(buf, pos + 24)
+        let la = int(fmt.getU32LE(buf, pos + 32))
+        let lb = int(fmt.getU32LE(buf, pos + 36))
+        let ld = int(fmt.getU32LE(buf, pos + 40))
+        pos += 44
+        if pos + la + lb + ld > len(buf) { return Err(fmt.LexFsError.CorruptZil) }
+        var paBytes = array(la, byte(0))
+        if la > 0 { fmt.copyBytes(mut &paBytes, 0, buf, pos, la) }
+        pos += la
+        var pbBytes = array(lb, byte(0))
+        if lb > 0 { fmt.copyBytes(mut &pbBytes, 0, buf, pos, lb) }
+        pos += lb
+        var dataBytes = array(ld, byte(0))
+        if ld > 0 { fmt.copyBytes(mut &dataBytes, 0, buf, pos, ld) }
+        pos += ld
+        append(mut &out, ZilIntent{
+            op: op,
+            objId: objId,
+            auxId: auxId,
+            offset: offset,
+            mode: mode,
+            pathA: strFromBytes(&paBytes),
+            pathB: strFromBytes(&pbBytes),
+            data: dataBytes,
+        })
+    }
+    return Ok(out)
+}
+
+pub type DatasetZil = record {
+    pub datasetId: u32
+    pub headZoneId: u32
+    pub headOffset: u32
+    pub nextWriteOff: u32
+    pub hadWrites: bool
+    pub lastTxg: u64
+    pub lastSeq: u64
+    pub prevBlockSha384: [48]byte
+    pub pending: []ZilIntent
+}
+
+pub fn newDatasetZil(ds: &fmt.DatasetMeta): DatasetZil {
+    return DatasetZil{
+        datasetId: ds.datasetId,
+        headZoneId: ds.zilHeadZone,
+        headOffset: ds.zilHeadOff,
+        nextWriteOff: ds.zilHeadOff,
+        hadWrites: false,
+        lastTxg: ds.zilLastTxg,
+        lastSeq: ds.zilLastSeq,
+        prevBlockSha384: [byte(0); 48],
+        pending: [],
+    }
+}
+
+pub fn (z: mut &DatasetZil) queue(intent: ZilIntent) {
+    append(mut &z.pending, intent)
+}
+
+pub fn (z: mut &DatasetZil) resetAfterTxgCommit(committedTxg: u64, nextHeadZoneId: u32) {
+    z.headZoneId = nextHeadZoneId
+    z.headOffset = u32(0)
+    z.nextWriteOff = u32(0)
+    z.hadWrites = false
+    z.lastTxg = committedTxg
+    z.lastSeq = u64(0)
+    z.prevBlockSha384 = [byte(0); 48]
+    z.pending = []
+}
+
+/// Seals all pending causal intent records into a self-checksummed chained ZIL block
+/// (AES-256-GCM with domain_bit = 1), writes it into the dataset's pre-allocated committed ZIL zone
+/// with authenticated `(nextZoneId, nextOffset)` chaining, and issues Barrier 1 flush!
+pub fn (z: mut &DatasetZil) syncFlush(
+    poolDevs: mut &ldev.PoolDevices,
+    zt: mut &lzone.ZoneTable,
+    cctx: mut &lcrypto.CryptoCtx,
+    txg: u64
+): Result[Unit, fmt.LexFsError] {
+    if len(z.pending) == 0 { return Ok(Unit{}) }
+    if z.headZoneId == u32(0) { return Err(fmt.LexFsError.NoSpace) }
+    let zIdx = zt.findZoneIdx(z.headZoneId)
+    if zIdx < 0 { return Err(fmt.LexFsError.NoSpace) }
+
+    // Pack all pending records
+    var totalLen = 0
+    var encodedRecs: [][]byte = []
+    for i in 0..len(z.pending) {
+        let enc = encodeZilIntent(&z.pending[i])
+        totalLen += len(enc)
+        append(mut &encodedRecs, enc)
+    }
+    var plain = array(totalLen, byte(0))
+    var pos = 0
+    for i in 0..len(encodedRecs) {
+        let n = len(encodedRecs[i])
+        fmt.copyBytes(mut &plain, pos, &encodedRecs[i], 0, n)
+        pos += n
+    }
+
+    // Seal with domain_bit = 1 (strictly disjoint from CoW TXG domain_bit = 0!)
+    let flags = fmt.BP_FLAG_ENCRYPTED
+    let sealed = try cctx.sealBlock(byte(1), fmt.STREAM_ZIL, txg, u32(len(plain)), flags, &plain)
+    let blobLen = len(sealed.ciphertextWithTag)
+    let totalBlockLen = fmt.ZIL_HEADER_SIZE + blobLen + fmt.SHA384_SIZE
+    var allocSz = ((u32(totalBlockLen) + u32(511)) / u32(512)) * u32(512)
+    if allocSz == u32(0) { allocSz = u32(512) }
+
+    let curOff = z.nextWriteOff
+    if u64(curOff) + u64(allocSz) > u64(zt.zoneSize) {
+        return Err(fmt.LexFsError.NoSpace)
+    }
+    let futureOff = curOff + allocSz
+    let hasNextSlot = u64(futureOff) + u64(fmt.ZIL_HEADER_SIZE) <= u64(zt.zoneSize)
+    let nextZid = if hasNextSlot { z.headZoneId } else { u32(0) }
+    let nextOff = if hasNextSlot { futureOff } else { u32(0) }
+
+    let nextSeq = z.lastSeq + u64(1)
+    let hdr = fmt.ZilBlockHeader{
+        datasetId: z.datasetId,
+        txgId: txg,
+        logSeq: nextSeq,
+        mountEpoch: cctx.mountEpoch,
+        keyEpoch: sealed.keyEpoch,
+        blockSeq: sealed.blockSeq,
+        prevBlockSha384: z.prevBlockSha384,
+        nextZoneId: nextZid,
+        nextOffset: nextOff,
+        payloadLen: u32(blobLen),
+        recordCount: u32(len(z.pending)),
+    }
+
+    var blk = array(totalBlockLen, byte(0))
+    fmt.encodeZilHeader(mut &blk, 0, &hdr)
+    fmt.copyBytes(mut &blk, fmt.ZIL_HEADER_SIZE, &sealed.ciphertextWithTag, 0, blobLen)
+    let blockDig = chash.sha384(&blk[0..fmt.ZIL_HEADER_SIZE + blobLen])
+    fmt.copyBytes(mut &blk, fmt.ZIL_HEADER_SIZE + blobLen, &blockDig, 0, fmt.SHA384_SIZE)
+
+    let devId = zt.zones[zIdx].devId
+    let physOff = zt.zones[zIdx].physOffset + u64(curOff)
+    try poolDevs.writeAt(devId, physOff, &blk)
+    try poolDevs.flushAll() // Barrier 1: ZIL block durable on NVMe before fsync() returns!
+
+    zt.zones[zIdx].writeCursor = futureOff
+    zt.zones[zIdx].liveBytes = zt.zones[zIdx].liveBytes + u64(allocSz)
+    z.nextWriteOff = futureOff
+    z.hadWrites = true
+    z.lastTxg = txg
+    z.lastSeq = nextSeq
+    for i in 0..48 { z.prevBlockSha384[i] = blockDig[i] }
+    z.pending = []
+    return Ok(Unit{})
+}
+
+/// Reads and verifies a chained ZIL starting at (headZoneId, headOffset), stopping cleanly at the
+/// first missing, mismatched-txg, or checksum/GCM-invalid block. Returns ordered intents for CoW replay.
+pub fn readChainedZilForReplay(
+    poolDevs: mut &ldev.PoolDevices,
+    zt: &lzone.ZoneTable,
+    cctx: &lcrypto.CryptoCtx,
+    ds: &fmt.DatasetMeta
+): Result[[]ZilIntent, fmt.LexFsError] {
+    var out: []ZilIntent = []
+    if ds.zilHeadZone == u32(0) { return Ok(out) }
+
+    var curZone = ds.zilHeadZone
+    var curOff = ds.zilHeadOff
+    var expectedPrev: [48]byte = [byte(0); 48]
+    var expectedSeq = u64(1)
+    var steps = 0
+
+    while curZone != u32(0) && steps < 4096 {
+        steps += 1
+        let zIdx = zt.findZoneIdx(curZone)
+        if zIdx < 0 { break }
+        let z = zt.zones[zIdx]
+        if u64(curOff) + u64(fmt.ZIL_HEADER_SIZE) > u64(zt.zoneSize) { break }
+
+        var hdrBuf = array(fmt.ZIL_HEADER_SIZE, byte(0))
+        match poolDevs.readAt(z.devId, z.physOffset + u64(curOff), mut &hdrBuf) {
+            Ok(_) {}
+            Err(_) { break }
+        }
+        let zh = match fmt.decodeZilHeader(&hdrBuf, 0) {
+            Ok(h) { h }
+            Err(_) { break }
+        }
+        if zh.datasetId != ds.datasetId || zh.txgId <= ds.lastCommittedTxg || zh.logSeq != expectedSeq {
+            break
+        }
+        if !fmt.sliceEq(&zh.prevBlockSha384[..], 0, &expectedPrev[..], 0, 48) {
+            break
+        }
+        let totalLen = fmt.ZIL_HEADER_SIZE + int(zh.payloadLen) + fmt.SHA384_SIZE
+        if u64(curOff) + u64(totalLen) > u64(zt.zoneSize) || int(zh.payloadLen) < fmt.GCM_TAG_SIZE {
+            break
+        }
+
+        var blk = array(totalLen, byte(0))
+        match poolDevs.readAt(z.devId, z.physOffset + u64(curOff), mut &blk) {
+            Ok(_) {}
+            Err(_) { break }
+        }
+        let calcDig = chash.sha384(&blk[0..fmt.ZIL_HEADER_SIZE + int(zh.payloadLen)])
+        if !chash.constantTimeEq(&calcDig, &blk[fmt.ZIL_HEADER_SIZE + int(zh.payloadLen)..totalLen]) {
+            break
+        }
+
+        let blob = &blk[fmt.ZIL_HEADER_SIZE..fmt.ZIL_HEADER_SIZE + int(zh.payloadLen)]
+        let blobDig = chash.sha384(blob)
+        var blobH: [48]byte = [byte(0); 48]
+        for i in 0..48 { blobH[i] = blobDig[i] }
+        let bp = fmt.BlockPtr{
+            zoneId: curZone,
+            offsetInZone: curOff,
+            physLen: zh.payloadLen,
+            rawLen: zh.payloadLen - u32(fmt.GCM_TAG_SIZE),
+            mountEpoch: zh.mountEpoch,
+            keyEpoch: zh.keyEpoch,
+            txgId: zh.txgId,
+            blockSeq: zh.blockSeq,
+            flags: fmt.BP_FLAG_ENCRYPTED,
+            subStream: fmt.STREAM_ZIL,
+            reserved: byte(0),
+            sha384: blobH,
+        }
+        let plain = match cctx.openBlock(byte(1), &bp, blob) {
+            Ok(p) { p }
+            Err(_) { break }
+        }
+        let intents = match decodeZilIntents(&plain) {
+            Ok(recs) { recs }
+            Err(_) { break }
+        }
+        for rec in intents {
+            append(mut &out, rec)
+        }
+        for i in 0..48 { expectedPrev[i] = calcDig[i] }
+        expectedSeq = expectedSeq + u64(1)
+        curZone = zh.nextZoneId
+        curOff = zh.nextOffset
+    }
+
+    return Ok(out)
+}
