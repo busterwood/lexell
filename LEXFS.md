@@ -19,7 +19,7 @@ That layered compromise creates five everyday operational problems:
 
 **LexFS** solves all five at once by applying five decades of proven mainframe and classic systems ideas — **IBM DFSMS, VSAM, System Logger, Generation Data Groups (GDGs), ICF Catalogs, Plan 9 Venti, and copy-on-write Merkle trees** — directly on top of LexKernel's zero-lock Ring-3 architecture and LexPlex's 3-to-16-server Sysplex model.
 
-[Design Intent](#design-intent) · [Single-Server Architecture (LexKernel)](#1-single-server-architecture-lexkernel) · [Cluster Architecture (LexPlex)](#2-cluster-architecture-lexplex) · [Org & Team QoS, Quotas & Isolation](#3-multi-organisation-and-multi-team-qos-quotas-and-isolation) · [Post-Quantum Security (CNSA 2.0)](#4-post-quantum-security-cnsa-20) · [Run for Decades — Without Hurting Performance](#5-built-to-run-for-decades--without-hurting-performance) · [Clean-Room & Patent Hygiene](#6-clean-room-and-patent-hygiene) · [Traditional Stack vs. LexFS](#at-a-glance-traditional-linux-storage-stack-vs-lexfs) · [Phased Path](#7-how-lexfs-fits-with-ext4-and-btrfs)
+[Design Intent](#design-intent) · [Single-Server Architecture (LexKernel)](#1-single-server-architecture-lexkernel) · [Cluster Architecture (LexPlex)](#2-cluster-architecture-lexplex) · [Org & Team QoS, Quotas & Isolation](#3-multi-organisation-and-multi-team-qos-quotas-and-isolation) · [Post-Quantum Security (CNSA 2.0)](#4-post-quantum-security-cnsa-20) · [Run for Decades — Without Hurting Performance](#5-built-to-run-for-decades--without-hurting-performance) · [Zero-Downtime Disk Replacement & Expansion](#6-zero-downtime-disk-replacement-and-online-storage-expansion) · [Clean-Room & Patent Hygiene](#7-clean-room-and-patent-hygiene) · [Traditional Stack vs. LexFS](#at-a-glance-traditional-linux-storage-stack-vs-lexfs) · [Phased Path](#8-how-lexfs-fits-with-ext4-and-btrfs)
 
 ---
 
@@ -354,7 +354,83 @@ flowchart LR
 
 ---
 
-## 6. Clean-Room and Patent Hygiene
+## 6. Zero-Downtime Disk Replacement and Online Storage Expansion
+
+On a server built to run for decades, every physical SSD will eventually wear out, fail suddenly, or be outgrown by larger, faster drives. In LexFS, **expanding storage or replacing any drive never requires a reboot, an unmount, partition-table surgery, or a maintenance window — and never spikes foreground `latency-sla` response times.**
+
+```mermaid
+flowchart LR
+    subgraph live["Live Production Traffic (0 Dropped Connections · 0 Unmounts)"]
+        fg["Foreground Latency-SLA & Interactive I/O (25% Reserved NVMe Slots)"]
+    end
+
+    subgraph pool["LexFS Logical 16 MiB Zone Table (Atomic TXG Pointer Flips)"]
+        zt["Zone Map: Logical Zone ID → Physical Device + Offset"]
+    end
+
+    subgraph devs["Physical NVMe Drives (Hot-Pluggable via LexVFIO / NVMe)"]
+        d0["nvme0n1: DRAINING (SMART 80% TBW · 0 New Allocations)"]
+        d1["nvme1n1: ONLINE (Healthy Active Pool Member)"]
+        d2["nvme2n1: NEW Gen5 NVMe (Added Live · Instant Free Zones)"]
+    end
+
+    evac["Batch-Only Zone Evacuator (Copies Live Extents Only · Yields Instantly)"]
+
+    fg --> zt
+    zt --> d1
+    zt --> d2
+    d0 -->|"Read Only Live Bytes"| evac
+    evac -->|"Sequential 16 MiB Writes (Batch WLM)"| d2
+    evac -->|"Atomic TXG Flip → RETIRED (Safe to Pull)"| zt
+
+    classDef cFg fill:#0969da,stroke:#0550ae,color:#ffffff
+    classDef cZt fill:#6d28d9,stroke:#5b21b6,color:#ffffff
+    classDef cDrain fill:#b91c1c,stroke:#7f1d1d,color:#ffffff
+    classDef cOk fill:#1a7f37,stroke:#116329,color:#ffffff
+    classDef cBatch fill:#9a6700,stroke:#6e4900,color:#ffffff
+    class fg cFg
+    class zt cZt
+    class d0 cDrain
+    class d1,d2 cOk
+    class evac cBatch
+```
+
+### Three Operational Playbooks — Zero Downtime
+
+1. **Online Storage Expansion & Hardware-Generation Upgrades (e.g., Gen4 → Gen5 NVMe):**
+   - Hot-plug a new NVMe drive (or attach a larger cloud volume) and add it to the live pool. LexFS writes its 4-slot Uberblock header and immediately exposes its `16 MiB` zones to the allocator.
+   - **Immediate capacity, zero rebalancing storm:** New CoW writes begin landing on the new drive immediately; older data spreads across it opportunistically during normal `batch` compaction (never triggering a `btrfs balance`-style latency cliff).
+   - **Instant quota expansion:** Once pool capacity grows, raising an org's or dataset's `max_storage` in Raft takes **~1 ms** — no `resize2fs`, no `lvextend`, no unmount.
+   - **Live drive-generation migration:** Add the new Gen5 drive, drain the old Gen4 drive, and retire it — every drive in a server can be upgraded to a newer generation while live traffic flows uninterrupted.
+2. **Proactive Disk Replacement (SMART Wear Warning / Scheduled Swap):**
+   - [LexWatch](LEXWATCH.md) monitors NVMe SMART health, media error counters, and `FFDC` checksum retries, alerting operators before a drive fails.
+   - Marking a drive `DRAINING` stops all new allocations to it immediately, then copies **only live extents** (`live_bytes > 0` — never empty terabytes) sequentially onto healthy drives strictly under `batch` WLM priority.
+   - As each `16 MiB` zone finishes copying, its logical zone pointer flips atomically on the next TXG commit. Once live bytes reach `0`, the drive transitions to `RETIRED` and is physically safe to pull.
+3. **Sudden Drive Failure (Dead NVMe — Zero Data Loss):**
+   - **Multi-drive server (local mirror / redundant pool):** Reads transparently fail over to the surviving copy, verify the `SHA-384` Merkle digest, and log a deduplicated `FFDC` alert. Inserting a fresh replacement rebuilds **only live zones** under `batch` WLM priority.
+   - **Single-drive server in a `LexPlex` cluster (3–16 nodes):** Because replicated datasets mirror synchronously to a hot standby over `LexWire`, a sudden NVMe death triggers automatic **`2–4 ms` hot-standby failover** onto the standby server (`generation = g + 1`) with zero lost committed transactions. After swapping the dead NVMe, the node rejoins as a fresh standby and receives encrypted Merkle deltas in the background under `batch` priority without affecting the active primary's p99 latency.
+
+### Simple Operator Workflow (`lexctl`)
+
+```bash
+# 1. Expand a live server pool with a newly attached NVMe drive (instant free zones, 0 unmount)
+lexctl storage add node-1 /dev/nvme2n1
+
+# 2. Proactively drain and retire an aging drive under batch WLM (0 foreground p99 impact)
+lexctl storage drain node-1 /dev/nvme0n1 --qos=batch
+lexctl storage status node-1            # shows live_zones remaining -> RETIRED (safe to pull)
+lexctl storage retire node-1 /dev/nvme0n1
+
+# 3. Replace a dead drive (local mirror rebuild or LexPlex encrypted standby resync)
+lexctl storage replace node-1 /dev/nvme0n1 /dev/nvme3n1 --qos=batch
+
+# 4. Expand an organisation's or dataset's quota online in ~1 ms (no resize2fs)
+lexctl admin org update acme --max-storage 8T
+```
+
+---
+
+## 7. Clean-Room and Patent Hygiene
 
 Enterprise storage is one of the most heavily patented domains in software. LexFS is intentionally shaped to stay on **pre-2005 public-domain prior art and royalty-free NIST/academic standards**, avoiding active vendor patent thickets *and* simplifying the implementation at the same time:
 
@@ -380,12 +456,13 @@ Enterprise storage is one of the most heavily patented domains in software. LexF
 | **Database double-writes** | Torn 4 KiB blocks force `full_page_writes` / doublewrite | **`PAGE-STORE`** atomic aligned pages + direct `LexRing` extent leases |
 | **Post-quantum security** | Manual multi-layer retrofits (`dm-crypt`, TPM, KMS, TLS) | **Native CNSA 2.0** (`ML-KEM-1024`, `ML-DSA-87`, `AES-256-GCM`, `SHA-384`) per `(org, team)` |
 | **Cluster failover** | 10–45 s cold recovery or distributed POSIX lock manager | **`2–4 ms` Uberblock promotion** under Raft lease + zero-knowledge standby |
-| **Decades-scale longevity** | Forklift upgrades, long `fsck`, 80%-full aging cliff | **Online zone evacuation, live shard hot-swap, lazy cipher migration, O(1) mount, WORM, `batch` scrub** |
+| **Disk replacement & expansion** | Maintenance windows, `resize2fs`, or latency-spiking rebuilds | **Live NVMe add / `batch` zone drain / retire & ~1 ms quota resize (0 downtime)** |
+| **Decades-scale longevity** | Forklift upgrades, long `fsck`, 80%-full aging cliff | **Live shard hot-swap, lazy cipher migration, O(1) mount, WORM, `batch` scrub** |
 | **Idle disk wear** | Periodic journal commits & `atime` churn | **0 idle IOPS** (strictly event-driven flush) |
 
 ---
 
-## 7. How LexFS Fits With `ext4` and `btrfs`
+## 8. How LexFS Fits With `ext4` and `btrfs`
 
 LexFS does not replace Linux disk interoperability — it builds directly on the foundation already underway:
 
