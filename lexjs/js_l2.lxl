@@ -13291,7 +13291,8 @@ fn runEmitSlotContracts(snap: mut &L2VmSnap, g: mut &L2Graph) {
                 let vNd = &g.nodes[int(wnd.c)]
                 let stR = vNd.rep
                 let isSelfCopy = vNd.op == L2_LD_SLOT && int(vNd.b) == wSl && u32(vNd.imm64 & u64(0xFFFFFFFF)) == wSid
-                let willWiden = !isSelfCopy && ((curR == js_cage.SREP_I32 && stR != REP_I32) || (curR == js_cage.SREP_F64 && stR != REP_F64 && stR != REP_I32))
+                let isDivI32Keep = curR == js_cage.SREP_I32 && vNd.op == L2_DIV_F64 && (wSl < 3 || (wnd.flags & NF_KNOWN_CAP7) != u16(0))
+                let willWiden = !isSelfCopy && !isDivI32Keep && ((curR == js_cage.SREP_I32 && stR != REP_I32) || (curR == js_cage.SREP_F64 && stR != REP_F64 && stR != REP_I32))
                 if willWiden {
                     append(mut &widenedSid, wSid)
                     append(mut &widenedSl, wSl)
@@ -29196,6 +29197,18 @@ fn emitNode(snapVm: mut &L2VmSnap, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitC
         return
     }
     if op == L2_CHECK_CAP7 {
+        if (nd.flags & NF_WP_PATCH) != u16(0) {
+            if ec.lastWpNopPos >= 0 && ec.lastWpNopSnap == snap && ec.hb.pos() == ec.lastWpNopPos + 5 {
+                append(mut &ec.wpPatchHotOffs, ec.lastWpNopPos)
+            } else {
+                ec.lastWpNopPos = ec.hb.pos(); ec.lastWpNopSnap = snap
+                append(mut &ec.wpPatchHotOffs, ec.lastWpNopPos)
+                ec.hb.nop5()
+            }
+            append(mut &ec.wpPatchSnapIds, snap)
+            append(mut &ec.wpPatchWpIdxs, int(nd.imm64))
+            return
+        }
         let ptrR = loadGprOrReg(g, ec, int(nd.a), x64_v3.R10)
         emitTestMem8HotDeopt(ec, x64_v3.R14, ptrR, 4, byte(1), x64_v3.CC_E, snap)
         return
@@ -29404,6 +29417,32 @@ fn emitNode(snapVm: mut &L2VmSnap, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitC
                 else { pOvF = ec.hb.jccRel32(x64_v3.CC_E) }
             }
             if isTrans { emitL2SlotRepJoin(snapVm, ctx, ec, baseSid, u32(newSid)) }
+            // Phase 70: Preserve SREP_I32 when storing L2_DIV_F64 into an integer slot (e.g. DeltaBlue ScaleConstraint.execute)!
+            // Avoids poisoning Variable.value from SREP_I32 -> SREP_F64 -> SREP_ANY across the whole program!
+            if !isTrans && g.nodes[valId].op == L2_DIV_F64 && (slot < 3 || (nd.flags & NF_KNOWN_CAP7) != u16(0)) &&
+               targetSid >= js_cage.FIRST_USER_SCHEMA && int(targetSid) < js_cage.SCHEMA_PROTO_SLOTS && ctx.schemaSlotRepsAddr != 0 &&
+               snapVm.getSchemaSlotRep(targetSid, slot) == js_cage.SREP_I32 {
+                ec.hb.cvttsd2siR32Xmm(x64_v3.R11, xv)
+                ec.hb.cvtsi2sdXmmR32(1, x64_v3.R11)
+                ec.hb.ucomisd(xv, 1)
+                let pD1 = ec.hb.jccRel32(x64_v3.CC_NE)
+                let pD2 = ec.hb.jccRel32(x64_v3.CC_P)
+                ec.hb.test32RR(x64_v3.R11, x64_v3.R11)
+                let pDi = ec.hb.jccRel32(x64_v3.CC_NE)
+                ec.hb.movqR64Xmm(x64_v3.R10, xv)
+                ec.hb.testRR(x64_v3.R10, x64_v3.R10)
+                let pDz = ec.hb.jccRel32(x64_v3.CC_NE)
+                ec.hb.patchRel32(pDi, ec.hb.pos())
+                ec.hb.mov32RR(x64_v3.R11, x64_v3.R11)
+                ec.hb.orRR(x64_v3.R11, x64_v3.R15)
+                ec.hb.movStore64Sib(x64_v3.R14, ptrR, 1, 8 + slot * 8, x64_v3.R11)
+                let resumeDI = ec.hb.pos()
+                let coldDI = ec.cb.pos()
+                linkColdAll(ec, &[pD1, pD2, pDz], coldDI)
+                emitL2SlotRepMarkAnyFull(mut &ec.cb, l2SlotRepWordAddr(ctx.schemaSlotRepsAddr, targetSid, slot), 0, targetSid, slot, x64_v3.R11)
+                emitL2ColdF64Store(ec, ctx, targetSid, slot, ptrR, 8 + slot * 8, xv, x64_v3.R10, false, resumeDI)
+                return
+            }
             if targetSid >= js_cage.FIRST_USER_SCHEMA && int(targetSid) < js_cage.SCHEMA_PROTO_SLOTS {
                 snapVm.joinSchemaSlotRepDirect(targetSid, slot, js_cage.SREP_F64)
             } else {
@@ -36199,7 +36238,7 @@ fn runWatchpointLowering(snap: &L2VmSnap, ctx: &L2JitCtx, g: mut &L2Graph) {
         for ni in 0..len(ns) {
             let nd = g.nodes[ns[ni]]
             if (nd.flags & NF_DEAD) != u16(0) { continue }
-            if nd.op == L2_CHECK_SLOT_CONTRACT || ((nd.op == L2_CHECK_SHAPE || nd.op == L2_CHECK_SHAPE_POLY) && nd.imm64 != u64(0)) {
+            if nd.op == L2_CHECK_SLOT_CONTRACT || nd.op == L2_CHECK_CAP7 || ((nd.op == L2_CHECK_SHAPE || nd.op == L2_CHECK_SHAPE_POLY) && nd.imm64 != u64(0)) {
                 hasCand = true; break
             }
         }
@@ -36285,6 +36324,38 @@ fn runWatchpointLowering(snap: &L2VmSnap, ctx: &L2JitCtx, g: mut &L2Graph) {
                 } else {
                     g.nodes[nid].flags = g.nodes[nid].flags | NF_WP_PATCH
                     g.nodes[nid].imm64 = u64(wpIdx)
+                }
+            } else if op == L2_CHECK_CAP7 && nd.a >= i32(0) {
+                var sidC = u32(nd.imm64 & u64(0xFFFFFFFF))
+                if sidC == u32(0) {
+                    // Check preceding nodes in same block or single-pred 1-lane L2_CMP_SHAPE_POLY arm!
+                    for ki in 0..ni {
+                        let knd = g.nodes[g.blocks[b].nodes[ki]]
+                        if knd.op == L2_CHECK_SHAPE && knd.a == nd.a && knd.b >= i32(0) && (knd.flags & NF_DEAD) == u16(0) {
+                            sidC = js_val.i32ToU32Bits(knd.b); break
+                        }
+                    }
+                    if sidC == u32(0) && len(g.blocks[b].preds) == 1 {
+                        let pr = g.blocks[b].preds[0]
+                        if pr >= 0 && pr < nb && len(g.blocks[pr].nodes) > 0 {
+                            let pt = g.nodes[g.blocks[pr].nodes[len(g.blocks[pr].nodes) - 1]]
+                            if pt.op == L2_BRANCH && int(pt.b) == b && pt.a >= i32(0) {
+                                let cnd = g.nodes[int(pt.a)]
+                                if cnd.op == L2_CMP_SHAPE_POLY && cnd.a == nd.a && int(cnd.b) >= 0 && int(cnd.b) < len(g.polys) && g.polys[int(cnd.b)].nLanes == 1 {
+                                    sidC = g.polys[int(cnd.b)].shapes[0]
+                                }
+                            }
+                        }
+                    }
+                }
+                if sidC >= js_cage.FIRST_USER_SCHEMA && int(sidC) < js_cage.SCHEMA_PROTO_SLOTS && !snap.schemaHasCap3(sidC) && snap.schemaPropCount(sidC) >= 4 {
+                    let wpIdxC = addGraphWatchpoint(g, js_cage.wpKey(js_cage.WP_KIND_CAP7, u64(sidC)), u32(0), u32(0))
+                    if (curMut & WP_MUT_SLOT_REP) == u32(0) {
+                        g.nodes[nid].op = L2_NOP; g.nodes[nid].flags = NF_DEAD
+                    } else {
+                        g.nodes[nid].flags = g.nodes[nid].flags | NF_WP_PATCH
+                        g.nodes[nid].imm64 = u64(wpIdxC)
+                    }
                 }
             } else if (op == L2_CHECK_SHAPE || op == L2_CHECK_SHAPE_POLY) && nd.imm64 != u64(0) {
                 let wpIdx = addGraphWatchpoint(g, js_cage.wpKey(js_cage.WP_KIND_PROTO_EPOCH, u64(0)), u32(0), u32(nd.imm64))
