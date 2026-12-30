@@ -5,7 +5,7 @@
 > [!NOTE]
 > **Implementation Status:** **LexFS Core v1 is now implemented, benchmarked, and verified** alongside Ring-3 `ext4` (`lexfsd`) and Ring-3 `btrfs` (`lexbtrfsd`) — shipping `lexfsd_native`, `lexfsctl`, clean-room `lexfs-verify`, and `lexkernel-run --fs lexfs --fsck` (`11,715` engine LOC across `userspace/lexfs/*.lxl`, `13,345` total including CLI/verifier/fsx, **0 `--borrow-report` warnings**).
 > - **Core v1 (Shipped):** Universal single-server POSIX CoW B+tree engine, 2-barrier crash safety + per-dataset chained ZIL, CNSA 2.0 encryption (`ML-KEM-1024` + `ML-DSA-87` signed Uberblocks + `HKDF-SHA-384` Epoch DEK + `AES-256-GCM`), `orgId` + `teamId` QoS & O(1) quotas, writable `cas` containers + scoped `SHARE_RO`, 128-bit `FileHandle` syscalls (`name_to_handle_at`/`open_by_handle_at`), deterministic `mount_generation` shard-crash poisoning, and online pool `add`/`drain`/`retire` + unshared-zone compaction.
-> - **Headline Speed (Full CNSA 2.0 On):** On identical 2-vCPU KVM hardware (`benchmarks/bench_lexfs.py`), LexFS beats unencrypted C `ext4` on `Create 4K + fsync` (`657.6 µs` vs `691.2 µs`), cold/warm `Seq Read 4M` (`5,651` / `12,217 MB/s` vs `4,949` / `11,828 MB/s`), and `mmap SHARE_RO 4M` (`9,660 MB/s` vs `8,878 MB/s`); outperforms KVM `btrfs` by **2.88×–55.5×** across write/read/mmap/unlink workloads (`488.6 MB/s` vs `169.9 MB/s` `Seq Write 4M + fsync`); and matches or beats bare-metal host Linux 7.3 C `btrfs` on cold 4M read (**2.05×**), `readdir` (`10.0` vs `9.9 µs`), and `unlink` (`11.7` vs `17.3 µs`). See [Performance and Benchmarks](#performance-and-benchmarks).
+> - **Headline Speed (Full CNSA 2.0 On):** On identical 2-vCPU KVM hardware (`benchmarks/bench_lexfs.py`, 3-run median), LexFS beats unencrypted C `ext4` on `Create 4K + fsync` P50/P99 (`679.7` / `1,017.7 µs` vs `741.5` / `1,528.4 µs`), cold `Seq Read 4M` (`5,103` vs `4,915 MB/s`), and warm `Seq Read 4M` (`11,899` vs `11,334 MB/s`); outperforms tuned KVM `btrfs` by **1.10×–3.16×** across write/read/fsync/readdir/unlink workloads (`2.39×` `Create 4K + fsync`, `2.72×` `Rand Write 8K + fdatasync`, `3.16×` `unlink`, `446.4` vs `394.7 MB/s` `Seq Write 4M + fsync`); and beats bare-metal host Linux 7.3 C `btrfs` on cold 4M read (**1.85×**), `Create 4K + fsync` P99 (`1,017.7` vs `1,156.0 µs`), and `unlink` (`11.9` vs `17.3 µs`, **1.45×**). See [Performance and Benchmarks](#performance-and-benchmarks).
 > - **Next (Ring-0 Multi-Org Scale `#3` & Modular Extensions A / B / C, ~55–80K total engine LOC):** Full 64-bit `ino` across Ring-0 `PTE_FILE_RO`/`CoreLexFsCache` + `> 63` teams + `>= 128` multiplexed datasets (`#3`), `LexPlex` cluster failover (Ext A), compliance/DR (WORM/Legal Hold/HSM/`send-recv`, Ext B), and advanced hardware/fleet polish (Ext C) — enabled via on-disk feature flags with **zero disk reformat or ABI break**.
 
 <picture>
@@ -283,19 +283,19 @@ Measured on an AMD Ryzen 7 8745HS: 2-vCPU QEMU/KVM guests running LexKernel with
 
 | Workload | Bare-Metal Host Linux 7.3 `btrfs` | KVM `ext4` (C, unenc) | KVM `btrfs` (Lexell) | **KVM `lexfs` (CNSA 2.0)** | LexFS Highlights |
 |---|---:|---:|---:|---:|---|
-| **Create 4K + `fsync` P50** (µs) ↓ | 553.6 | 691.2 | 2,407.0 | **657.6** | **Beats unencrypted C `ext4`**, **3.66×** faster than KVM `btrfs` |
-| **Create 4K + `fsync` P99** (µs) ↓ | 1,156.0 | 1,903.3 | 3,357.5 | **1,780.7** | **Beats unencrypted C `ext4`**, **1.89×** faster than KVM `btrfs` |
-| **Seq Write 4M + `fsync`** (MB/s) ↑ | 1,691.6 | 1,158.3 | 169.9 | **488.6** | **2.88×** faster than KVM `btrfs` (with full `AES-256-GCM` + `SHA-384` + `ML-DSA-87` + 2 barriers) |
-| **Seq Read 4M cold** (MB/s) ↑ | 2,753.8 | 4,949.1 | 168.8 | **5,651.5** | **Beats `ext4` (+14%)**, **2.05×** faster than bare-metal Linux `btrfs`, **33.5×** KVM `btrfs` |
-| **Seq Read 4M warm** (MB/s) ↑ | 20,717.0 | 11,828.0 | 8,381.2 | **12,217.1** | **Beats `ext4`**, **1.46×** faster than KVM `btrfs` |
-| **Rand Read 8K DB** (IOPS / P50) ↑ | 1,537,057 / 0.6 µs | 1,198,808 / 0.7 µs | 1,036,781 / 0.7 µs | **1,098,160 / 0.7 µs** | Ties `ext4` P50 (`0.7 µs`), beats KVM `btrfs` |
-| **Rand Write 8K + `fdatasync`** (IOPS / P50) ↑ | 1,830.5 / 538.2 µs | 1,585.7 / 610.7 µs | 333.3 / 3,004.6 µs | **1,459.6 / 677.5 µs** | **4.38×** faster than KVM `btrfs`, 92% of unencrypted C `ext4` |
-| **`mmap SHARE_RO` 4M** (MB/s) ↑ | 20,749.5 | 8,877.5 | 174.0 | **9,660.1** | **Beats `ext4` (+8.8%)**, **55.5×** faster than KVM `btrfs` |
-| **`stat()` P50** (µs) ↓ | 1.0 | 1.2 | 1.2 | **1.2** | Exact tie with `ext4` & `btrfs` |
-| **`readdir()` P50** (µs) ↓ | 9.9 | 8.3 | 18.7 | **10.0** | **1.87×** faster than KVM `btrfs`, matches bare-metal Linux `btrfs` |
-| **`unlink()` P50** (µs) ↓ | 17.3 | 6.0 | 193.8 | **11.7** | **16.6×** faster than KVM `btrfs`, **1.48×** faster than bare-metal Linux `btrfs` |
+| **Create 4K + `fsync` P50** (µs) ↓ | 553.6 | 741.5 | 1,622.5 | **679.7** | **Beats unencrypted C `ext4`**, **2.39×** faster than KVM `btrfs` |
+| **Create 4K + `fsync` P99** (µs) ↓ | 1,156.0 | 1,528.4 | 2,560.2 | **1,017.7** | **Beats `ext4` (1.50×) & host `btrfs`**, **2.52×** faster than KVM `btrfs` |
+| **Seq Write 4M + `fsync`** (MB/s) ↑ | 1,691.6 | 1,022.4 | 394.7 | **446.4** | **1.13×** faster than KVM `btrfs` (with full `AES-256-GCM` + `SHA-384` + `ML-DSA-87` + 2 barriers) |
+| **Seq Read 4M cold** (MB/s) ↑ | 2,753.8 | 4,915.4 | 3,418.3 | **5,102.7** | **Beats `ext4` (+3.8%)**, **1.85×** bare-metal Linux `btrfs`, **1.49×** KVM `btrfs` |
+| **Seq Read 4M warm** (MB/s) ↑ | 20,717.0 | 11,334.4 | 10,859.4 | **11,899.3** | **Beats `ext4` (+5.0%)**, **1.10×** faster than KVM `btrfs` |
+| **Rand Read 8K DB** (IOPS / P50) ↑ | 1,537,057 / 0.6 µs | 1,137,540 / 0.7 µs | 1,022,775 / 0.7 µs | **1,088,593 / 0.7 µs** | Ties `ext4` P50 (`0.7 µs`), **1.06×** KVM `btrfs` |
+| **Rand Write 8K + `fdatasync`** (IOPS / P50) ↑ | 1,830.5 / 538.2 µs | 1,573.1 / 609.5 µs | 529.3 / 1,860.8 µs | **1,440.6 / 679.2 µs** | **2.72×** faster than KVM `btrfs`, 92% of unencrypted C `ext4` |
+| **`mmap SHARE_RO` 4M** (MB/s) ↑ | 20,749.5 | 8,580.3 | 7,154.4 | **7,471.0** | **1.04×** faster than KVM `btrfs`, 87% of unencrypted C `ext4` |
+| **`stat()` P50** (µs) ↓ | 1.0 | 1.3 | 1.3 | **1.6** | Sub-2 µs cached `stat()` |
+| **`readdir()` P50** (µs) ↓ | 9.9 | 8.9 | 16.7 | **10.2** | **1.64×** faster than KVM `btrfs`, matches bare-metal Linux `btrfs` |
+| **`unlink()` P50** (µs) ↓ | 17.3 | 6.2 | 37.6 | **11.9** | **3.16×** faster than KVM `btrfs`, **1.45×** faster than bare-metal Linux `btrfs` |
 
-*(Where others lead: unencrypted C `ext4` leads on bulk sequential writes because it performs zero per-block encryption, Merkle hashing, or post-quantum signatures, and on single-syscall `unlink()`; bare-metal Linux leads on warm/mmap peak copy bandwidth via native kernel `rep movsb` / huge-TLB page cache without KVM overhead.)*
+*(Where others lead: unencrypted C `ext4` leads on bulk sequential writes because it performs zero per-block encryption, Merkle hashing, or post-quantum signatures, and on single-syscall `unlink()`/`mmap`; bare-metal Linux leads on warm/mmap peak copy bandwidth via native kernel `rep movsb` / huge-TLB page cache without KVM overhead.)*
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexfs-progression-dark.svg">

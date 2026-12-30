@@ -52,7 +52,7 @@ sequenceDiagram
 
 **How LexKernel solves it:** Complex subsystems live *outside* the kernel as ordinary, restartable user-space services, backed by four layers of containment:
 
-- **Pluggable filesystems and drivers:** Filesystems (`ext4`), USB storage, input devices, and custom hardware plug cleanly into normal file paths — even stacking on top of each other (such as `ext4` running over a USB drive) — without bloating or endangering the core kernel.
+- **Pluggable filesystems and drivers:** Filesystems (`ext4` via `lexfsd` and clean-room pure-Lexell [`btrfs`](lexell/docs/lexkernel/btrfs.md) via `lexbtrfsd`), USB storage, input devices, and custom hardware plug cleanly into normal file paths — even stacking on top of each other (such as `ext4` running over a USB drive) — without bloating or endangering the core kernel.
 - **Hardware-fenced drivers:** Network cards, USB controllers, and storage devices talk to their user-space drivers through a CPU hardware memory fence (IOMMU) that physically blocks any misbehaving card from touching the OS or other applications.
 - **Self-healing supervision:** A dedicated user-space supervisor watches every system service with active heartbeats, restarts crashed or stalled drivers in milliseconds, breaks crash loops automatically, and runs alongside a sibling guardian that watches the supervisor itself.
 - **Task-only fault containment & lean server builds:** Every CPU core operates as an independent island; an unexpected kernel fault captures a diagnostic snapshot and stops **only that one task**. Headless server builds also strip out desktop and virtualization modules completely.
@@ -63,7 +63,7 @@ sequenceDiagram
   <img alt="Hardware cards fenced by CPU memory protection talking to restartable user-space driver and filesystem processes above a compact core kernel" src="lexell/docs/charts/lexkernel-vfio-iommu-light.svg">
 </picture>
 
-→ *Technical deep dives:* **[Task-Only Fault Isolation & Ring-3 Supervision](lexell/docs/lexkernel/fault-isolation.md)** · **[Hardware-Fenced Drivers, Pluggable Resource Managers & Crash-Safe `ext4`](lexell/docs/lexkernel/userspace-drivers-and-storage.md)**
+→ *Technical deep dives:* **[Task-Only Fault Isolation & Ring-3 Supervision](lexell/docs/lexkernel/fault-isolation.md)** · **[Hardware-Fenced Drivers, Pluggable Resource Managers & Crash-Safe `ext4`](lexell/docs/lexkernel/userspace-drivers-and-storage.md)** · **[Ring-3 Pure-Lexell Btrfs (`lexbtrfsd` & `btrfsctl`)](lexell/docs/lexkernel/btrfs.md)**
 
 ---
 
@@ -218,7 +218,7 @@ python3 lexell/lexkernel/tests/test_lexdesk_lexinit.py
 2. **[Task-Only Fault Isolation (`FRR` / `FFDC`) & Ring-3 `lexinit` Supervision](lexell/docs/lexkernel/fault-isolation.md)**
 3. **[End-to-End WLM EEVDF Scheduling, Elastic Service Core, Topology & Reserved SSD Headroom](lexell/docs/lexkernel/sla-scheduling.md)**
 4. **[Zero-Lock 255-Core NUMA Scaling, Zero-Copy Sharing & `LexRing` I/O](lexell/docs/lexkernel/zero-lock-io.md)**
-5. **[Hardware-Fenced User-Space Drivers (`LexVFIO`), Generic Resource Manager & Crash-Safe `ext4`](lexell/docs/lexkernel/userspace-drivers-and-storage.md)**
+5. **[Hardware-Fenced User-Space Drivers (`LexVFIO`), Generic Resource Manager & Crash-Safe `ext4`](lexell/docs/lexkernel/userspace-drivers-and-storage.md)** · **[Ring-3 Pure-Lexell Btrfs (`lexbtrfsd` & `btrfsctl`)](lexell/docs/lexkernel/btrfs.md)**
 6. **[Linux Binary Compatibility (211 Syscalls) & Runtime Benchmarks](lexell/docs/lexkernel/linux-compatibility.md)** · **[Syscall Compatibility Map](lexell/docs/lexkernel/syscall-compatibility.md)**
 7. **[Tickless Idle, Sub-Millisecond Cloud Boot, Modular Server Profile & Built-In `LexVM`](lexell/docs/lexkernel/power-cloud-and-vm.md)**
 8. **[Full Verification & Live KVM Gate Matrix](lexell/docs/lexkernel/verification-and-gates.md)** · **[LexPlex Multi-Server Platform](LEXPLEX.md)** · **[Developer Experience, `lexctl` & Multi-Team Enclaves](lexell/docs/lexplex/developer-experience-and-teams.md)**

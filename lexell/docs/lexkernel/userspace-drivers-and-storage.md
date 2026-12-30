@@ -49,6 +49,16 @@ Rather than adding bespoke Ring-0 device bridges for every peripheral class, Lex
   - Read-only `mmap(PROT_READ)` shares `lexfsd`'s physical cache frames directly across cores via kernel-managed zero-copy `SHARE_RO` (`0` bytes copied — powering [LexPlex's `444–636 KiB`/container RAM sharing](../lexplex/containers-and-lexcas.md)).
   - Batched DMA (`SYS_LEXELL_BLK_BATCH`), in-daemon dentry caching, `REQ_EXECVE BULK_RD`, and IPC weight donation keep `lexfsd` fast and free of priority inversion.
 
+### 3.1 `lexbtrfsd`: Clean-Room Pure-Lexell Ring-3 Btrfs
+
+Alongside `lexfsd` (`ext4`), LexKernel ships a clean-room Apache-2.0 pure-Lexell Ring-3 Btrfs daemon (**`lexbtrfsd`**) and companion static admin CLI (**`btrfsctl`**) over the exact same 32-slot LexFS v5 SHM channel (`0` lines of Btrfs parser in Ring 0):
+
+- **On-disk compatibility & self-healing:** Supports `mkfs.btrfs v7.3` defaults (`block-group-tree`, `free-space-tree`, `no-holes`, `skinny-metadata`, `extref`, `big-metadata`, `metadata-uuid`) and legacy layouts, all 4 checksums (`CRC32C`, `XXHASH64`, `SHA-256`, `BLAKE2b-256`), `SINGLE`/`DUP` failover & dual-stripe writes, backup superblock failover, and startup `ORPHAN_ITEM` cleanup — verified by host `btrfs check --readonly == 0` and `btrfs restore`.
+- **CoW superpowers & zero-copy caching:** Supports `NONE`/`ZSTD`/`ZLIB` read/write compression (`LZO` read-only), `FICLONE`/`FICLONERANGE` reflinks, dynamic `RW`/`RO` subvolumes & multi-level snapshots (`btrfsctl`), two-tier bounded caching (`NodeCache` + 4 KiB `SHARE_RO` `PageCache`), persistent 2 MiB `SYS_LEXELL_BLK_BATCH` DMA arena, and two-phase barrier CoW commits.
+- **Fail-closed limits:** Single-device (`num_devices == 1`), `sectorsize = 4096`; writable mounts fail closed on multi-device, dirty Linux `LOG_TREE`, `MIXED_GROUPS`, or unsupported `compat_ro` features.
+
+→ *Full architecture, CLI, benchmarks & limits reference:* **[Ring-3 Pure-Lexell Btrfs (`lexbtrfsd` & `btrfsctl`)](btrfs.md)**
+
 ---
 
 ## 4. Modular Server Profile & Trade-Offs

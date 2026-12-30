@@ -32,6 +32,7 @@ Every commit compiles `LexKernel` and `LexPlex` natively with `lxlc` (**zero `gc
 | **`NUMA` & `SMP72`** | 255-Core Scaling & ACPI SRAT NUMA | **`Gate NUMA`:** 2-node QEMU `-numa` KVM with ACPI SRAT + CPUID L3/CCD disjoint local RAM pools, locality-aware `CLONE_VM`, and `/proc/cores`. **`Gate SMP72`:** Live **72-vCPU KVM** (`MAX_CORES = 255`, `CoreMask[4]u64`, adaptive `64`-slot SPSC rings, 8-byte `inboundPending` scan, `72` `/proc/cores` lines, `live_pages == 22`). |
 | **`RESMGR` & `test_usb_boot.py`** | Generic Ring-3 Resource Manager & Stacked USB Storage | **`Gate RESMGR`:** Live `/dev/lexres_test` over `LEXFS_MOUNT_F_RESMGR` (`OP_IOCTL`, `OP_POLL` + `wakeTokens`, `poll`/`epoll`, cross-core AP client, `live_pages == 22`). **`test_usb_boot.py`:** Pure OVMF UEFI stacked Ring-3 storage (`app → Ring-3 lexfsd ext4 → Ring-3 xhci_drv /dev/sda`, `e2fsck -fn = 0`). |
 | **34–46** | `lexfsd`, `LexVFIO`, Cloud & `LexVM` | `SIGKILL`-resilient Ring-3 `ext4` with JBD2 replay & cross-core `SHARE_RO`; `0` idle wakeups; `0.62 ms` cloud `config-2` boot; `9–13 µs` nested `LexVM` guest IPC; live `LexDB` WAL replay. |
+| **Btrfs (`lexbtrfsd`)** | Clean-Room Pure-Lexell Ring-3 Btrfs ([`btrfs.md`](btrfs.md)) | 6 dedicated verification suites (`test_btrfs_phase1_read.py`, `test_btrfs_phase2_write.py`, `test_btrfs_phase3_cow.py`, `test_btrfs_torture.py`, `test_btrfs_posix_conformance.py`, `test_kvm_btrfs.py`) + `lexkernel-run --fs btrfs --fsck`: `0` `--borrow-report` warnings, `0` `LXL_CHECK=1` leaks, static ELFs (`lexbtrfsd.elf`/`btrfsctl.elf`), all 4 checksums, `ZSTD`/`ZLIB`/`LZO`, `FICLONE`/`FICLONERANGE`, `RW`/`RO` subvolumes & snapshots, multi-seed `btrfs_fsx` host+KVM, deterministic barrier & 24 torn/reordered crash replays, 23 adversarial/fail-closed fuzz vectors, dual `ext4`+`btrfs` mounts, hard QEMU `SIGKILL` power-loss recovery, and host `btrfs check --readonly == 0` + `btrfs restore` byte-exact verification. |
 | **47, 56, 57** | `LexPlex` Raft, Scaling & Auth | `1,000`-run `SimNet` fuzz (`0` split-brain); `4–8 ms` 3-VM election at **`16.5 MiB` (`16,860 KiB`) live KVM RSS** (`2.4 MB` `-Os --strip` binary); live 4-VM online learner join & `73–95 ms` auto-promotion; mandatory `HYBRID_DSA87` (`Ed25519 + ML-DSA-87`) `:9442` replay ring + Ring-0 `9440..9442` `-EACCES` fence. |
 | **48, 51, 59** | `LexCAS` Linux Containers & GC | `99.5%` dynamic `glibc` chunk dedup (**`4 ms` warm deploy**, `17 KiB` delta); **`636 KiB` RAM/extra container** across 8 concurrent containers; `uid 10000+` / `/proc` / signal / bind / fork-bomb fencing + `POST /cas/gc`. |
 | **49, 50, 52** | `2–4 ms` Failover, Canary & DNS | Hard `kill -9` on Primary VM promotes hot standby in **`2–4 ms`** (`25/25` ledger txns, **`0` lost commits**); `~1.7 ms` post-quantum signed canary kernel rollout & **`~1.6 ms` FFDC auto-rollback**; `1.71 ms` `payments.lex` UDP `:53` DNS. |
@@ -87,6 +88,15 @@ python3 lexell/lexkernel/tests/test_kvm_lexdesk.py
 python3 lexell/lexkernel/tests/test_kvm_lexdesk_multihead.py
 python3 lexell/lexkernel/tests/test_lexdesk_lexinit.py
 
-# 11. Run 8-runtime head-to-head LexKernel vs. Linux 7.3.6 KVM benchmarks (fixed 3.8 GHz)
+# 11. Run clean-room pure-Lexell Ring-3 Btrfs suites & live KVM runner check
+python3 lexell/lexkernel/tests/test_btrfs_phase1_read.py
+python3 lexell/lexkernel/tests/test_btrfs_phase2_write.py
+python3 lexell/lexkernel/tests/test_btrfs_phase3_cow.py
+python3 lexell/lexkernel/tests/test_btrfs_torture.py
+python3 lexell/lexkernel/tests/test_btrfs_posix_conformance.py
+python3 lexell/lexkernel/tests/test_kvm_btrfs.py
+lexell/lexkernel/scripts/lexkernel-run --cpus 2 --mem 512M --fs btrfs --fsck /usr/bin/env
+
+# 12. Run 8-runtime head-to-head LexKernel vs. Linux 7.3.6 KVM benchmarks (fixed 3.8 GHz)
 python3 lexell/lexkernel/benchmarks/run_runtimes_vs_linux.py
 ```

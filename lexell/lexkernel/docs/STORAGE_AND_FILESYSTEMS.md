@@ -4,7 +4,7 @@
 
 Traditional operating systems put hundreds of thousands of lines of filesystem parsers (`ext4`, `xfs`, `btrfs`) and an unbounded global page cache directly inside the privileged kernel. When a malformed disk image triggers a parser bug, the whole server panics. When the global page cache grows too large, background reclaim pauses spike tail latency and trigger surprise out-of-memory kills.
 
-LexKernel takes the opposite approach: **zero lines of filesystem or page cache live in Ring 0**. Instead, persistent `ext4` and `ext2` storage runs in an isolated, restartable user-space service called **`lexfsd`**, backed by a bounded cache, zero-copy memory sharing, and batched disk queues.
+LexKernel takes the opposite approach: **zero lines of filesystem or page cache live in Ring 0**. Instead, persistent `ext4` and `ext2` storage runs in an isolated, restartable user-space service called **`lexfsd`** — and clean-room pure-Lexell CoW Btrfs runs over the same Ring-3 LexFS v5 SHM channel in **`lexbtrfsd`** (see [Ring-3 Pure-Lexell Btrfs (`lexbtrfsd` & `btrfsctl`)](../../docs/lexkernel/btrfs.md)) — backed by bounded caches, zero-copy `SHARE_RO` memory sharing, and batched disk queues.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../../docs/charts/lexkernel-ring3-fs-dark.svg">
@@ -48,4 +48,4 @@ Live cache statistics (`fs_cache_hits`, `fs_cache_misses`, `fs_pinned_ro_pages`)
 
 ---
 
-*See also: [Ring-3 Cache Technical Spec](RING3_FS_CACHE.md) · [Hardware Driver Strategy & IOMMU Architecture](DRIVER_ARCHITECTURE.md) · [Verification & Live KVM Gate Matrix](VERIFICATION_AND_GATES.md)*
+*See also: [Ring-3 Pure-Lexell Btrfs (`lexbtrfsd` & `btrfsctl`)](../../docs/lexkernel/btrfs.md) · [Ring-3 Cache Technical Spec](RING3_FS_CACHE.md) · [Hardware Driver Strategy & IOMMU Architecture](DRIVER_ARCHITECTURE.md) · [Verification & Live KVM Gate Matrix](VERIFICATION_AND_GATES.md)*
