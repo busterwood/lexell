@@ -302,6 +302,267 @@ int main(void) {
 """
 
 
+PHASE3_ABI_GUEST_C = r"""
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#ifndef SYS_name_to_handle_at
+#define SYS_name_to_handle_at 303
+#endif
+#ifndef SYS_open_by_handle_at
+#define SYS_open_by_handle_at 304
+#endif
+#ifndef AT_EMPTY_PATH
+#define AT_EMPTY_PATH 0x1000
+#endif
+
+struct lexfs_fh {
+    uint32_t handle_bytes;
+    int32_t  handle_type;
+    uint32_t dataset_id;
+    uint64_t obj_id;
+    uint32_t generation;
+} __attribute__((packed));
+
+static sigjmp_buf g_bus_env;
+static volatile sig_atomic_t g_got_sigbus = 0;
+static volatile sig_atomic_t g_got_sigcode = 0;
+
+static void bus_handler(int sig, siginfo_t *si, void *uc) {
+    (void)uc;
+    if (sig == SIGBUS) {
+        g_got_sigbus = 1;
+        g_got_sigcode = si ? si->si_code : 0;
+    }
+    siglongjmp(g_bus_env, 1);
+}
+
+static void die(const char *msg) {
+    fprintf(stderr, "PHASE3_FAIL: %s (errno=%d: %s)\n", msg, errno, strerror(errno));
+    fflush(stderr);
+    exit(1);
+}
+
+static pid_t find_lexfsd_pid(void) {
+    for (int pid = 2; pid <= 64; pid++) {
+        char p[64];
+        snprintf(p, sizeof(p), "/proc/%d/comm", pid);
+        int fd = open(p, O_RDONLY);
+        if (fd < 0) continue;
+        char buf[64] = {0};
+        ssize_t n = read(fd, buf, sizeof(buf) - 1);
+        close(fd);
+        if (n > 0 && strstr(buf, "lexfsd") != NULL) {
+            return (pid_t)pid;
+        }
+    }
+    return (pid_t)2;
+}
+
+int main(void) {
+    // =========================================================================
+    // Part A: 128-bit FileHandle (SYS_name_to_handle_at=303 / SYS_open_by_handle_at=304)
+    // =========================================================================
+    int mnt_fd = open("/mnt", O_RDONLY | O_DIRECTORY);
+    if (mnt_fd < 0) die("open /mnt");
+
+    int tfd = open("/mnt/fh_target.dat", O_CREAT | O_RDWR | O_TRUNC, 0644);
+    if (tfd < 0) die("create fh_target");
+    const char *seed = "LEXFS_V6_HANDLE_PAYLOAD";
+    if (write(tfd, seed, strlen(seed)) != (ssize_t)strlen(seed)) die("write fh_target");
+    if (fsync(tfd) != 0) die("fsync fh_target");
+    close(tfd);
+
+    // 1. EOVERFLOW size probe
+    struct lexfs_fh probe;
+    memset(&probe, 0, sizeof(probe));
+    probe.handle_bytes = 0;
+    int mnt_id = -1;
+    errno = 0;
+    long rc = syscall(SYS_name_to_handle_at, AT_FDCWD, "/mnt/fh_target.dat", &probe, &mnt_id, 0);
+    if (rc != -1 || errno != EOVERFLOW || probe.handle_bytes != 16) {
+        fprintf(stderr, "probe rc=%ld errno=%d bytes=%u\n", rc, errno, probe.handle_bytes);
+        die("name_to_handle_at EOVERFLOW probe");
+    }
+
+    // 2. Fetch 128-bit handle
+    struct lexfs_fh fh;
+    memset(&fh, 0, sizeof(fh));
+    fh.handle_bytes = 16;
+    rc = syscall(SYS_name_to_handle_at, AT_FDCWD, "/mnt/fh_target.dat", &fh, &mnt_id, 0);
+    if (rc != 0 || fh.handle_bytes != 16 || fh.handle_type != 0x4c58 || fh.obj_id == 0 || mnt_id < 1) {
+        fprintf(stderr, "fh rc=%ld bytes=%u type=0x%x ds=%u obj=%llu gen=%u mid=%d\n",
+                rc, fh.handle_bytes, fh.handle_type, fh.dataset_id,
+                (unsigned long long)fh.obj_id, fh.generation, mnt_id);
+        die("name_to_handle_at fetch");
+    }
+
+    // 3. open_by_handle_at + read + write + AT_EMPTY_PATH parity
+    int hfd = (int)syscall(SYS_open_by_handle_at, mnt_fd, &fh, O_RDWR);
+    if (hfd < 0) die("open_by_handle_at valid");
+    char rbuf[64] = {0};
+    if (pread(hfd, rbuf, strlen(seed), 0) != (ssize_t)strlen(seed) || memcmp(rbuf, seed, strlen(seed)) != 0) {
+        die("open_by_handle_at readback");
+    }
+    if (pwrite(hfd, "V6!", 3, 0) != 3) die("open_by_handle_at pwrite");
+
+    struct lexfs_fh fh2;
+    memset(&fh2, 0, sizeof(fh2));
+    fh2.handle_bytes = 16;
+    int mnt_id2 = -1;
+    if (syscall(SYS_name_to_handle_at, hfd, "", &fh2, &mnt_id2, AT_EMPTY_PATH) != 0) {
+        die("name_to_handle_at AT_EMPTY_PATH");
+    }
+    if (memcmp(&fh, &fh2, sizeof(fh)) != 0) die("AT_EMPTY_PATH handle mismatch");
+
+    // 4. Generation mismatch -> -ESTALE
+    struct lexfs_fh fh_bad = fh;
+    fh_bad.generation ^= 1u;
+    errno = 0;
+    if (syscall(SYS_open_by_handle_at, mnt_fd, &fh_bad, O_RDONLY) != -1 || errno != ESTALE) {
+        die("generation mismatch did not return ESTALE");
+    }
+
+    // 5. Unlink while open (orphan nlink==0) -> -ESTALE, and after close -> -ESTALE
+    if (unlink("/mnt/fh_target.dat") != 0) die("unlink fh_target");
+    errno = 0;
+    if (syscall(SYS_open_by_handle_at, mnt_fd, &fh, O_RDONLY) != -1 || errno != ESTALE) {
+        die("open-unlinked handle did not return ESTALE");
+    }
+    close(hfd);
+    errno = 0;
+    if (syscall(SYS_open_by_handle_at, mnt_fd, &fh, O_RDONLY) != -1 || errno != ESTALE) {
+        die("deleted handle did not return ESTALE");
+    }
+    close(mnt_fd);
+    printf("PHASE3_HANDLES OK\n");
+    fflush(stdout);
+
+    // =========================================================================
+    // Part B: Deterministic Ring-3 Shard Crash Contract (mount_generation)
+    // =========================================================================
+    // 1. Clean read-only FD and clean fsynced RW FD
+    int clean_rw_fd = open("/mnt/clean_file.dat", O_CREAT | O_RDWR | O_TRUNC, 0644);
+    if (clean_rw_fd < 0) die("create clean_file");
+    if (write(clean_rw_fd, "CLEAN_PRE_CRASH\n", 16) != 16) die("write clean_file");
+    if (fsync(clean_rw_fd) != 0) die("fsync clean_file");
+    int clean_ro_fd = open("/mnt/clean_file.dat", O_RDONLY);
+    if (clean_ro_fd < 0) die("open clean_ro");
+
+    // 2. Dirty writable FD (un-fsync'd write prior to shard crash)
+    int dirty_fd = open("/mnt/dirty_file.dat", O_CREAT | O_RDWR | O_TRUNC, 0644);
+    if (dirty_fd < 0) die("create dirty_file");
+    if (write(dirty_fd, "SEED", 4) != 4 || fsync(dirty_fd) != 0) die("seed dirty_file");
+    if (write(dirty_fd, "_UNSYNCED_DIRTY", 15) != 15) die("dirty write");
+
+    // 3. Dirty writable MAP_SHARED mapping (un-msync'd dirty page prior to shard crash)
+    int map_fd = open("/mnt/dirty_map.dat", O_CREAT | O_RDWR | O_TRUNC, 0644);
+    if (map_fd < 0) die("create dirty_map");
+    char zeros[8192];
+    memset(zeros, 'Z', sizeof(zeros));
+    if (write(map_fd, zeros, sizeof(zeros)) != (ssize_t)sizeof(zeros) || fsync(map_fd) != 0) die("seed dirty_map");
+    char *map_ptr = mmap(NULL, sizeof(zeros), PROT_READ | PROT_WRITE, MAP_SHARED, map_fd, 0);
+    if (map_ptr == MAP_FAILED) die("mmap dirty_map");
+    memcpy(map_ptr, "DIRTY_SHARED_PG!", 16);
+
+    // 4. Crash the Ring-3 LexFS shard with SIGKILL!
+    pid_t fs_pid = find_lexfsd_pid();
+    if (kill(fs_pid, SIGKILL) != 0) die("kill lexfsd");
+
+    // Wait for kernel to detect unclean daemon death & unregister /mnt
+    struct stat st_chk;
+    for (int i = 0; i < 100; i++) {
+        if (stat("/mnt/clean_file.dat", &st_chk) != 0) break;
+        usleep(10000);
+    }
+
+    // 5. Respawn fresh Ring-3 lexfsd_native on a new mount_generation!
+    pid_t child = fork();
+    if (child < 0) die("fork lexfsd restart");
+    if (child == 0) {
+        execl("/sbin/lexfsd_native", "/sbin/lexfsd_native", (char *)NULL);
+        _exit(127);
+    }
+    int remounted = 0;
+    for (int i = 0; i < 300; i++) {
+        if (stat("/mnt/clean_file.dat", &st_chk) == 0) {
+            remounted = 1;
+            break;
+        }
+        usleep(10000);
+    }
+    if (!remounted) die("lexfsd_native did not remount /mnt");
+
+    // 6. EVEN AFTER shard restart on new mount_generation:
+    //    a) Dirty MAP_SHARED access MUST raise SIGBUS (BUS_ADRERR), and msync() MUST return -EIO!
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = bus_handler;
+    sa.sa_flags = SA_SIGINFO;
+    sigaction(SIGBUS, &sa, NULL);
+    g_got_sigbus = 0;
+    if (sigsetjmp(g_bus_env, 1) == 0) {
+        volatile char v = ((volatile char *)map_ptr)[0];
+        (void)v;
+        die("poisoned MAP_SHARED read did not raise SIGBUS");
+    }
+    if (!g_got_sigbus) die("missing SIGBUS");
+
+    errno = 0;
+    if (msync(map_ptr, sizeof(zeros), MS_SYNC) != -1 || errno != EIO) {
+        die("msync on poisoned MAP_SHARED did not return EIO");
+    }
+    if (munmap(map_ptr, sizeof(zeros)) != 0) die("munmap poisoned MAP_SHARED");
+    close(map_fd);
+
+    //    b) Pre-crash dirty writable FD MUST return -EIO on write, pwrite, fsync, and close!
+    errno = 0;
+    if (write(dirty_fd, "X", 1) != -1 || errno != EIO) die("write on poisoned dirty_fd did not return EIO");
+    errno = 0;
+    if (pwrite(dirty_fd, "X", 1, 0) != -1 || errno != EIO) die("pwrite on poisoned dirty_fd did not return EIO");
+    errno = 0;
+    if (fsync(dirty_fd) != -1 || errno != EIO) die("fsync on poisoned dirty_fd did not return EIO");
+    errno = 0;
+    if (close(dirty_fd) != -1 || errno != EIO) die("close on poisoned dirty_fd did not return EIO");
+
+    //    c) Pre-crash CLEAN FDs (clean_ro_fd, clean_rw_fd) AND newly opened FDs recover seamlessly!
+    char cbuf[32] = {0};
+    if (pread(clean_ro_fd, cbuf, 16, 0) != 16 || memcmp(cbuf, "CLEAN_PRE_CRASH\n", 16) != 0) {
+        die("clean_ro_fd did not recover after shard restart");
+    }
+    close(clean_ro_fd);
+
+    if (pwrite(clean_rw_fd, "POST_CRASH_OK", 13, 16) != 13) die("clean_rw_fd write after shard restart");
+    if (fsync(clean_rw_fd) != 0) die("clean_rw_fd fsync after shard restart");
+    if (close(clean_rw_fd) != 0) die("clean_rw_fd close after shard restart");
+
+    int nfd = open("/mnt/post_crash_new.dat", O_CREAT | O_RDWR | O_TRUNC, 0644);
+    if (nfd < 0) die("open post_crash_new");
+    if (write(nfd, "RECOVERED_V6", 12) != 12 || fsync(nfd) != 0) die("write post_crash_new");
+    close(nfd);
+
+    sync();
+    printf("PHASE3_CRASH_CONTRACT OK\n");
+    fflush(stdout);
+    kill(child, SIGKILL);
+    waitpid(child, NULL, 0);
+    return 0;
+}
+"""
+
+
 def run_cmd(
     cmd: list[str],
     *,
@@ -560,6 +821,105 @@ class TestKvmLexFsPhase2(unittest.TestCase):
         self.assertIn("DONE_ALL", final.stdout)
         run_cmd([str(self.verify_elf), "--key", str(key_path), str(disk_img)], env={"LXL_CHECK": "1"})
         print(f"  [PASS test_03/power_loss_sigkill_3x] survived_commits>={expected_min} lexfs-verify=OK (all 3 kills + final boot)")
+
+    def test_04_phase3_file_handles_and_shard_crash_contract(self) -> None:
+        d = self.tmpdir / "phase3"
+        d.mkdir()
+        c_src = d / "phase3_abi.c"
+        guest_elf = d / "phase3_abi.elf"
+        c_src.write_text(PHASE3_ABI_GUEST_C, encoding="utf-8")
+        run_cmd([MUSL_GCC, "-static", "-O2", "-Wall", "-Wextra", str(c_src), "-o", str(guest_elf)])
+
+        cache_dir = Path.home() / ".cache" / "lexkernel-run"
+        kernel_elf = cache_dir / "kernel-full.elf"
+        init_elf = cache_dir / "lexrun_init.elf"
+        self.assertTrue(kernel_elf.is_file() and init_elf.is_file(), "Run test_01/02 first or cache missing")
+
+        stage_dir = d / "stage"
+        (stage_dir / "app").mkdir(parents=True)
+        shutil.copy2(guest_elf, stage_dir / "app" / "target")
+        os.chmod(stage_dir / "app" / "target", 0o755)
+
+        key_path = d / "lexfs.key"
+        key_bytes = os.urandom(96)
+        key_path.write_bytes(key_bytes)
+
+        disk_img = d / "phase3.lexfs"
+        with open(disk_img, "wb") as f:
+            f.truncate(48 * 1024 * 1024)
+        run_cmd([
+            str(self.ctl_elf), "mkfs",
+            "--key", str(key_path),
+            "--zone-size", "1048576",
+            "--block-size", "16384",
+            "--from-dir", str(stage_dir),
+            str(disk_img),
+        ])
+
+        initrd_tar = d / "initrd.tar"
+        daemon_bytes = self.daemon_elf.read_bytes()
+        with tarfile.open(initrd_tar, "w", format=tarfile.USTAR_FORMAT) as tf:
+            def add_bytes(name: str, data: bytes, mode: int) -> None:
+                ti = tarfile.TarInfo(name=name)
+                ti.size = len(data)
+                ti.mode = mode
+                import io as _io
+                tf.addfile(ti, _io.BytesIO(data))
+            add_bytes("etc/hostname", b"lexkernel\n", 0o644)
+            add_bytes("etc/lexfs.key", key_bytes, 0o600)
+            add_bytes("sbin/lexfsd_native", daemon_bytes, 0o755)
+            cfg = b"EXEC=/mnt/app/target\nARG=/mnt/app/target\nCWD=/mnt\n"
+            add_bytes("etc/lexrun.cfg", cfg, 0o644)
+
+        iso_root = d / "iso_root"
+        boot_dir = iso_root / "boot"
+        boot_dir.mkdir(parents=True)
+        shutil.copy2(kernel_elf, boot_dir / "kernel.elf")
+        shutil.copy2(self.daemon_elf, boot_dir / "lexfsd.elf")
+        shutil.copy2(init_elf, boot_dir / "lexrun_init.elf")
+        shutil.copy2(initrd_tar, boot_dir / "initrd.tar")
+        shutil.copy2(LIMINE_DIR / "limine-bios.sys", boot_dir / "limine-bios.sys")
+        shutil.copy2(LIMINE_DIR / "limine-bios-cd.bin", boot_dir / "limine-bios-cd.bin")
+        (boot_dir / "limine.conf").write_text(
+            "timeout: 0\n\n/LexellKernel\n"
+            "    protocol: limine\n"
+            "    kernel_path: boot():/boot/kernel.elf\n"
+            "    module_path: boot():/boot/lexrun_init.elf\n"
+            "    module_cmdline: lexrun_init\n"
+            "    module_path: boot():/boot/initrd.tar\n"
+            "    module_cmdline: initrd\n"
+            "    module_path: boot():/boot/lexfsd.elf\n"
+            "    module_cmdline: lexfsd\n",
+            encoding="utf-8",
+        )
+        iso_path = d / "phase3.iso"
+        run_cmd([
+            XORRISO, "-as", "mkisofs",
+            "-b", "boot/limine-bios-cd.bin",
+            "-no-emul-boot", "-boot-load-size", "4", "-boot-info-table",
+            str(iso_root), "-o", str(iso_path),
+        ])
+        subprocess.run([LIMINE, "bios-install", str(iso_path)], stdin=subprocess.DEVNULL, capture_output=True, check=False)
+
+        qemu_cmd = [
+            QEMU, "-enable-kvm", "-cpu", "host", "-smp", "2", "-m", "512M",
+            "-serial", "stdio", "-no-reboot", "-display", "none", "-monitor", "none",
+            "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+            "-drive", f"file={disk_img},if=none,id=nvm,format=raw",
+            "-device", "virtio-blk-pci,drive=nvm,num-queues=2,vectors=3,disable-legacy=on",
+            "-cdrom", str(iso_path),
+        ]
+        try:
+            res = subprocess.run(qemu_cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, check=False)
+            out_s, err_s = res.stdout, res.stderr
+        except subprocess.TimeoutExpired as exc:
+            out_s = (exc.stdout or b"").decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+            err_s = (exc.stderr or b"").decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+            self.fail(f"Phase 3 QEMU timed out!\n--- stdout ---\n{out_s[-4000:]}\n--- stderr ---\n{err_s[-1000:]}")
+        self.assertIn("PHASE3_HANDLES OK", out_s, f"Phase 3 handles failed:\n{out_s[-2500:]}\n{err_s[-1000:]}")
+        self.assertIn("PHASE3_CRASH_CONTRACT OK", out_s, f"Phase 3 crash contract failed:\n{out_s[-2500:]}\n{err_s[-1000:]}")
+        run_cmd([str(self.verify_elf), "--key", str(key_path), str(disk_img)], env={"LXL_CHECK": "1"})
+        print("  [PASS test_04/phase3_handles_and_shard_crash] 128b FileHandle (-EOVERFLOW/-ESTALE) + shard crash SIGBUS/-EIO + clean recovery + lexfs-verify=OK")
 
 
 if __name__ == "__main__":

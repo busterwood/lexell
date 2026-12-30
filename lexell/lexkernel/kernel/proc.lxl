@@ -396,6 +396,14 @@ fn completeSelfLexFsProxyAck(
             return
         }
     }
+    if rOp == ring.FD_OP_LEXFS_REQ && bPhys != 0 && (retRax >> 63) == 0 && (l0 == 0 || lCore == core.coreId) {
+        let bReqDirty = pm.sliceMut[lexfs.LexFsReq](bPhys, 1)
+        if bReqDirty[0].reqKind == lexfs.REQ_WRITE && retRax > 0 {
+            cold.markLexFsFdDirty(core, pm, slot, int(bReqDirty[0].fd))
+        } else if bReqDirty[0].reqKind == lexfs.REQ_SYNC {
+            cold.clearLexFsFdDirty(core, pm, slot, int(bReqDirty[0].fd))
+        }
+    }
     if rOp == ring.FD_OP_LEXFS_REQ && (auxTag == 1 || auxTag == 3) && l0 != 0 && lCore != core.coreId {
         if auxTag == 1 && (retRax >> 63) != 0 {
         } else {
@@ -716,7 +724,11 @@ pub fn cleanupLexFsServer(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: in
             core.inCommitSection = 1
             let lid = fs.lexfsId
             let isResMgr = (fs.mountFlags & byte(lexfs.LEXFS_MOUNT_F_RESMGR)) != 0
-            let keepWas = (fs.wasMounted != 0 && fs.shuttingDown == 0 && !isResMgr)
+            let uncleanCrash = (fs.shuttingDown == 0 && !isResMgr)
+            let keepWas = (fs.wasMounted != 0 && uncleanCrash)
+            if uncleanCrash {
+                poisonLocalMountCrash(core, pm, lid)
+            }
             let csPhys = fs.chanPagesPhys
             let bWrVa = fs.bulkWrVa
             let srvCr3 = core.tcbPtrRo(idx)[0].regs.cr3
@@ -789,14 +801,50 @@ pub fn cleanupLexFsServer(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: in
             if core.coreId == 0 {
                 let mtPhys = core.getMountTablePhys()
                 if mtPhys != 0 { vfs.mountUnregisterLexFs(mtPhys, pm, lid, keepWas) }
+                if uncleanCrash && core.cpuCount > 1 {
+                    var up: [48]byte = [0; 48]
+                    up[0] = lid
+                    up[1] = 0
+                    up[2] = byte(1)
+                    for c in 1..int(core.cpuCount) {
+                        let _ = core.pushPeerMsg(byte(c), ring.msgWithPayload(ring.OP_MOUNT_UNREG, core.coreId, byte(3), up))
+                    }
+                }
             } else {
                 var up: [48]byte = [0; 48]
                 up[0] = lid
                 up[1] = if keepWas { byte(1) } else { byte(0) }
-                let _ = core.pushPeerMsg(0, ring.msgWithPayload(ring.OP_MOUNT_UNREG, core.coreId, byte(2), up))
+                up[2] = if uncleanCrash { byte(1) } else { byte(0) }
+                let _ = core.pushPeerMsg(0, ring.msgWithPayload(ring.OP_MOUNT_UNREG, core.coreId, byte(3), up))
             }
             core.inCommitSection = 0
         }
+    }
+}
+
+fn poisonLocalMountCrash(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, lid: byte) {
+    cold.poisonDirtyLexFsFdsForMount(core, pm, lid)
+    if core.coldVa == 0 || cold.ofRo(core)[0].sharedFileMapCount == 0 { return }
+    var poisonedAny = false
+    for i in 0..cold.MAX_SHARED_FILE_MAPS {
+        let m = cold.ofRo(core)[0].sharedFileMaps[i]
+        if m.active == 0 || m.poisoned != 0 || m.lid != lid || m.cr3 == 0 { continue }
+        var tmpPhys: u64 = 0
+        let hasDirty = vm.findNextDirtyUserPage(pm, m.cr3, m.vaddr, m.vaddr + m.length, mut &tmpPhys) != 0
+        if !hasDirty { continue }
+        cold.of(core)[0].sharedFileMaps[i].poisoned = byte(1)
+        poisonedAny = true
+        var va = m.vaddr & pmm.PAGE_MASK
+        let endVa = (m.vaddr + m.length + (pmm.PAGE_SIZE - 1)) & pmm.PAGE_MASK
+        while va < endVa {
+            let _p = vm.poisonUserPageToProtNone(pm, m.cr3, va)
+            va += pmm.PAGE_SIZE
+        }
+        flushLocalCr3(core, m.cr3)
+        mm.performTlbShootdownForTask(core, int(m.mmSlot), m.cr3)
+    }
+    if poisonedAny && core.cpuCount > 1 {
+        mm.broadcastTlbFlushAll(core)
     }
 }
 
@@ -6852,6 +6900,18 @@ fn finishRemoteLexFsOrFifoAck(
         }
     }
     let auxTag = (auxVal >> 60) & 0x0f
+    if (retRax >> 63) == 0 && bPhys != 0 {
+        let l0D = core.tcbPtrRo(callerSlot)[0].fdTableL0Phys
+        let lCoreD = core.tcbPtrRo(callerSlot)[0].leaderCore
+        if l0D == 0 || lCoreD == core.coreId {
+            let bReqD = pm.sliceMut[lexfs.LexFsReq](bPhys, 1)
+            if bReqD[0].reqKind == lexfs.REQ_WRITE && retRax > 0 {
+                cold.markLexFsFdDirty(core, pm, callerSlot, int(bReqD[0].fd))
+            } else if bReqD[0].reqKind == lexfs.REQ_SYNC {
+                cold.clearLexFsFdDirty(core, pm, callerSlot, int(bReqD[0].fd))
+            }
+        }
+    }
     if auxTag == 1 && (retRax >> 63) == 0 {
         let ino = u32(retRax & 0xffff_ffff)
         let isDir = ((auxVal >> 16) & 1) != 0
@@ -6950,6 +7010,16 @@ fn finishRemoteLexFsOrFifoAck(
             return true
         }
         fdops.setFdOffset64(core, pm, callerSlot, uFd, u64(nOff) | (hiOff << 32))
+    } else if auxTag == 8 && bPhys != 0 && (retRax >> 63) == 0 {
+        let bReqM = pm.sliceMut[lexfs.LexFsReq](bPhys, 1)[0]
+        let cr3M = core.tcbPtrRo(callerSlot)[0].regs.cr3
+        let writeCapM = auxVal & 0x0fff_ffff_ffff_ffff
+        let mmIdxM = core.fdOwner(callerSlot)
+        let _regM = cold.of(core)[0].registerSharedFileMap(
+            bReqM.userVa, bReqM.arg0, bReqM.offset, writeCapM,
+            cr3M, bReqM.ino, u16(mmIdxM), bReqM.ownerCore, bReqM.ownerSlot, bReqM.lexfsId
+        )
+        flushLocalCr3(core, cr3M)
     } else if auxTag == 0 && (retRax >> 63) == 0 {
         flushLocalCr3(core, core.tcbPtrRo(callerSlot)[0].regs.cr3)
     }
@@ -9634,6 +9704,21 @@ fn handleInboundMsg(
             if core.coreId == 0 {
                 let mtPhys = core.getMountTablePhys()
                 if mtPhys != 0 { vfs.mountUnregisterLexFs(mtPhys, pm, msg.payload[0], msg.payload[1] != 0) }
+                if msg.payload[2] != 0 {
+                    poisonLocalMountCrash(core, pm, msg.payload[0])
+                    if core.cpuCount > 1 {
+                        var fwd: [48]byte = [0; 48]
+                        fwd[0] = msg.payload[0]
+                        fwd[1] = 0
+                        fwd[2] = byte(1)
+                        for c in 1..int(core.cpuCount) {
+                            if byte(c) == msg.senderCore { continue }
+                            let _ = core.pushPeerMsg(byte(c), ring.msgWithPayload(ring.OP_MOUNT_UNREG, core.coreId, byte(3), fwd))
+                        }
+                    }
+                }
+            } else if msg.payload[2] != 0 {
+                poisonLocalMountCrash(core, pm, msg.payload[0])
             }
         }
         ring.OP_LEXFS_PROC_EXIT {
