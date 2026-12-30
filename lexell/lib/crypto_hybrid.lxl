@@ -72,7 +72,8 @@ pub fn (p: CryptoProfile) allowsSigSuite(suite: byte): bool {
     if suite == SUITE_ED25519_LEGACY { return false }
     return match p {
         CryptoProfile.HybridPqc {
-            suite == SUITE_HYBRID_DSA65 || suite == SUITE_HYBRID_DSA87 || suite == SUITE_CNSA2_MLDSA87
+            // HybridPqc requires classical + PQ hybrid suites (never strips Ed25519).
+            suite == SUITE_HYBRID_DSA65 || suite == SUITE_HYBRID_DSA87
         }
         CryptoProfile.Cnsa2Strict {
             suite == SUITE_CNSA2_MLDSA87
@@ -83,7 +84,8 @@ pub fn (p: CryptoProfile) allowsSigSuite(suite: byte): bool {
 pub fn (p: CryptoProfile) allowsKemSuite(suite: byte): bool {
     return match p {
         CryptoProfile.HybridPqc {
-            suite == SUITE_HYBRID_KEM1024 || suite == SUITE_CNSA2_MLKEM1024
+            // HybridPqc requires classical + PQ hybrid KEM (never strips X25519).
+            suite == SUITE_HYBRID_KEM1024
         }
         CryptoProfile.Cnsa2Strict {
             suite == SUITE_CNSA2_MLKEM1024
@@ -125,14 +127,26 @@ fn appendBytes(dst: mut &[]byte, src: &[byte]) {
     for x in src { append(dst, x) }
 }
 
-fn edTranscript(ctx: &str, msg: &[byte]): []byte {
-    var out: []byte = withCapacity(20 + len(ctx) + len(msg))
-    let pfx = "LEXPLEX-ED25519-V1:"
+fn edTranscript(suite: byte, ctx: &str, msg: &[byte]): []byte {
+    var out: []byte = withCapacity(24 + len(ctx) + len(msg))
+    let pfx = "LEXPLEX-ED25519-V2:"
     appendBytes(mut &out, pfx.bytes())
+    append(mut &out, suite)
     append(mut &out, byte(len(ctx) & 0xff))
     appendBytes(mut &out, ctx.bytes())
     appendBytes(mut &out, msg)
     return out
+}
+
+// Composite domain-separated ML-DSA context preventing component signature stripping
+// across suites or into standalone FIPS 204 ML-DSA verification.
+fn hybridDsaCtx(suite: byte, ctx: &str): Result[[]byte, str] {
+    if len(ctx) > 248 { return Err("crypto_hybrid: context too long") }
+    var out: []byte = withCapacity(7 + len(ctx))
+    appendBytes(mut &out, "LXP-H:".bytes())
+    append(mut &out, suite)
+    appendBytes(mut &out, ctx.bytes())
+    return Ok(out)
 }
 
 pub type HybridSigningKey = record {
@@ -170,36 +184,49 @@ pub fn (k: &HybridSigningKey) clone(): HybridSigningKey {
     }
 }
 
+pub fn (k: mut &HybridSigningKey) zeroize() {
+    ch.zeroize(mut &k.edSeed)
+    match replace(mut &k.dsa65, None) {
+        Some(x) { var x2 = x; x2.zeroize() }
+        None {}
+    }
+    match replace(mut &k.dsa87, None) {
+        Some(x) { var x2 = x; x2.zeroize() }
+        None {}
+    }
+}
+
 pub fn hybridKeygen(suite: byte): Result[HybridSigningKey, str] {
-    let seed = try ch.randomBytes(64)
-    return hybridKeygenFromSeed(suite, &seed)
+    var seed = try ch.randomBytes(64)
+    let res = hybridKeygenFromSeed(suite, &seed)
+    ch.zeroize(mut &seed)
+    return res
 }
 
 pub fn hybridKeygenFromSeed(suite: byte, seed: &[byte]): Result[HybridSigningKey, str] {
     if suite != SUITE_HYBRID_DSA65 && suite != SUITE_HYBRID_DSA87 && suite != SUITE_CNSA2_MLDSA87 {
         return Err("crypto_hybrid: unsupported signature suite")
     }
-    var edSeed: []byte = []
-    var mldsaSeed: []byte = []
-    if len(seed) == 64 {
-        edSeed = copyBytes(&seed[0..32])
-        mldsaSeed = copyBytes(&seed[32..64])
-    } else if len(seed) == 32 {
-        var sp = pq.newShake256()
-        sp.write("LEXPLEX-KEY-DERIVE-V1:".bytes())
-        sp.writeByte(suite)
-        sp.write(seed)
-        var derived = array(64, byte(0))
-        sp.read(mut &derived)
-        edSeed = copyBytes(&derived[0..32])
-        mldsaSeed = copyBytes(&derived[32..64])
-    } else {
+    if len(seed) != 32 && len(seed) != 64 {
         return Err("crypto_hybrid: seed must be 32 or 64 bytes")
     }
+    // Domain-separate both 32-byte and 64-byte seeds by suite ID so keys never collide across suites.
+    var sp = pq.newShake256()
+    sp.write("LEXPLEX-KEY-DERIVE-V2:".bytes())
+    sp.writeByte(suite)
+    sp.writeByte(byte(len(seed)))
+    sp.write(seed)
+    var derived = array(64, byte(0))
+    sp.read(mut &derived)
+    sp.zeroize()
+    var edSeed = copyBytes(&derived[0..32])
+    var mldsaSeed = copyBytes(&derived[32..64])
+    ch.zeroize(mut &derived)
 
     if suite == SUITE_HYBRID_DSA65 {
         let edPub = try ecc.ed25519PublicKey(&edSeed)
         let dsa = try pq.mldsa65NewSigningKeyFromSeed(&mldsaSeed)
+        ch.zeroize(mut &mldsaSeed)
         let dsaPk = dsa.pkBytes()
         var pk: []byte = withCapacity(HYBRID_DSA65_PK_SIZE)
         append(mut &pk, suite)
@@ -213,6 +240,7 @@ pub fn hybridKeygenFromSeed(suite: byte, seed: &[byte]): Result[HybridSigningKey
     if suite == SUITE_HYBRID_DSA87 {
         let edPub = try ecc.ed25519PublicKey(&edSeed)
         let dsa = try pq.mldsa87NewSigningKeyFromSeed(&mldsaSeed)
+        ch.zeroize(mut &mldsaSeed)
         let dsaPk = dsa.pkBytes()
         var pk: []byte = withCapacity(HYBRID_DSA87_PK_SIZE)
         append(mut &pk, suite)
@@ -224,7 +252,9 @@ pub fn hybridKeygenFromSeed(suite: byte, seed: &[byte]): Result[HybridSigningKey
         })
     }
     // SUITE_CNSA2_MLDSA87
+    ch.zeroize(mut &edSeed)
     let dsa = try pq.mldsa87NewSigningKeyFromSeed(&mldsaSeed)
+    ch.zeroize(mut &mldsaSeed)
     let dsaPk = dsa.pkBytes()
     var pk: []byte = withCapacity(CNSA2_MLDSA87_PK_SIZE)
     append(mut &pk, suite)
@@ -236,14 +266,15 @@ pub fn hybridKeygenFromSeed(suite: byte, seed: &[byte]): Result[HybridSigningKey
 }
 
 fn signCore(k: &HybridSigningKey, msg: &[byte], ctx: &str, deterministic: bool): Result[[]byte, str] {
-    if len(ctx) > 255 { return Err("crypto_hybrid: context too long") }
+    if len(ctx) > 248 { return Err("crypto_hybrid: context too long") }
     if k.suite == SUITE_HYBRID_DSA65 {
-        let edMsg = edTranscript(ctx, msg)
+        let edMsg = edTranscript(SUITE_HYBRID_DSA65, ctx, msg)
         let edSig = try ecc.ed25519Sign(&k.edSeed, &edMsg)
+        let dsaCtx = try hybridDsaCtx(SUITE_HYBRID_DSA65, ctx)
         let dsaSig = match &k.dsa65 {
             Some(x) {
-                if deterministic { try x.signDeterministic(msg, ctx.bytes()) }
-                else { try x.sign(msg, ctx.bytes()) }
+                if deterministic { try x.signDeterministic(msg, &dsaCtx) }
+                else { try x.sign(msg, &dsaCtx) }
             }
             None { return Err("crypto_hybrid: missing mldsa65 key") }
         }
@@ -254,12 +285,13 @@ fn signCore(k: &HybridSigningKey, msg: &[byte], ctx: &str, deterministic: bool):
         return Ok(out)
     }
     if k.suite == SUITE_HYBRID_DSA87 {
-        let edMsg = edTranscript(ctx, msg)
+        let edMsg = edTranscript(SUITE_HYBRID_DSA87, ctx, msg)
         let edSig = try ecc.ed25519Sign(&k.edSeed, &edMsg)
+        let dsaCtx = try hybridDsaCtx(SUITE_HYBRID_DSA87, ctx)
         let dsaSig = match &k.dsa87 {
             Some(x) {
-                if deterministic { try x.signDeterministic(msg, ctx.bytes()) }
-                else { try x.sign(msg, ctx.bytes()) }
+                if deterministic { try x.signDeterministic(msg, &dsaCtx) }
+                else { try x.sign(msg, &dsaCtx) }
             }
             None { return Err("crypto_hybrid: missing mldsa87 key") }
         }
@@ -270,11 +302,11 @@ fn signCore(k: &HybridSigningKey, msg: &[byte], ctx: &str, deterministic: bool):
         return Ok(out)
     }
     if k.suite == SUITE_CNSA2_MLDSA87 {
-        let digest = ch.sha384(msg)
+        // FIPS 204 §5.4 compliant HashML-DSA with SHA-384 (domain byte 0x01 + OID_SHA384)
         let dsaSig = match &k.dsa87 {
             Some(x) {
-                if deterministic { try x.signDeterministic(&digest, ctx.bytes()) }
-                else { try x.sign(&digest, ctx.bytes()) }
+                if deterministic { try x.signPreHashSha384Deterministic(msg, ctx.bytes()) }
+                else { try x.signPreHashSha384(msg, ctx.bytes()) }
             }
             None { return Err("crypto_hybrid: missing mldsa87 key") }
         }
@@ -295,35 +327,42 @@ pub fn (k: &HybridSigningKey) signDeterministic(msg: &[byte], ctx: &str): Result
 }
 
 pub fn hybridVerify(profile: CryptoProfile, pk: &[byte], msg: &[byte], sig: &[byte], ctx: &str): bool {
-    if len(pk) < 1 || len(sig) < 1 || len(ctx) > 255 { return false }
+    if len(pk) < 1 || len(sig) < 1 || len(ctx) > 248 { return false }
     let suite = pk[0]
     if sig[0] != suite { return false }
     if !profile.allowsSigSuite(suite) { return false }
 
     if suite == SUITE_HYBRID_DSA65 {
         if len(pk) != HYBRID_DSA65_PK_SIZE || len(sig) != HYBRID_DSA65_SIG_SIZE { return false }
-        let edMsg = edTranscript(ctx, msg)
+        let edMsg = edTranscript(SUITE_HYBRID_DSA65, ctx, msg)
         let edOk = match ecc.ed25519Verify(&pk[1..33], &edMsg, &sig[1..65]) {
             Ok(v) { v }
             Err(_) { false }
         }
-        let dsaOk = pq.mldsa65Verify(&pk[33..HYBRID_DSA65_PK_SIZE], msg, &sig[65..HYBRID_DSA65_SIG_SIZE], ctx.bytes())
+        let dsaCtx = match hybridDsaCtx(SUITE_HYBRID_DSA65, ctx) {
+            Ok(v) { v }
+            Err(_) { return false }
+        }
+        let dsaOk = pq.mldsa65Verify(&pk[33..HYBRID_DSA65_PK_SIZE], msg, &sig[65..HYBRID_DSA65_SIG_SIZE], &dsaCtx)
         return edOk && dsaOk
     }
     if suite == SUITE_HYBRID_DSA87 {
         if len(pk) != HYBRID_DSA87_PK_SIZE || len(sig) != HYBRID_DSA87_SIG_SIZE { return false }
-        let edMsg = edTranscript(ctx, msg)
+        let edMsg = edTranscript(SUITE_HYBRID_DSA87, ctx, msg)
         let edOk = match ecc.ed25519Verify(&pk[1..33], &edMsg, &sig[1..65]) {
             Ok(v) { v }
             Err(_) { false }
         }
-        let dsaOk = pq.mldsa87Verify(&pk[33..HYBRID_DSA87_PK_SIZE], msg, &sig[65..HYBRID_DSA87_SIG_SIZE], ctx.bytes())
+        let dsaCtx = match hybridDsaCtx(SUITE_HYBRID_DSA87, ctx) {
+            Ok(v) { v }
+            Err(_) { return false }
+        }
+        let dsaOk = pq.mldsa87Verify(&pk[33..HYBRID_DSA87_PK_SIZE], msg, &sig[65..HYBRID_DSA87_SIG_SIZE], &dsaCtx)
         return edOk && dsaOk
     }
     if suite == SUITE_CNSA2_MLDSA87 {
         if len(pk) != CNSA2_MLDSA87_PK_SIZE || len(sig) != CNSA2_MLDSA87_SIG_SIZE { return false }
-        let digest = ch.sha384(msg)
-        return pq.mldsa87Verify(&pk[1..CNSA2_MLDSA87_PK_SIZE], &digest, &sig[1..CNSA2_MLDSA87_SIG_SIZE], ctx.bytes())
+        return pq.mldsa87VerifyPreHashSha384(&pk[1..CNSA2_MLDSA87_PK_SIZE], msg, &sig[1..CNSA2_MLDSA87_SIG_SIZE], ctx.bytes())
     }
     return false
 }
@@ -344,6 +383,11 @@ pub type HybridKemEncapsResult = record {
 
 pub fn (kp: &HybridKemKeyPair) pkBytes(): []byte { return copyBytes(&kp.pk) }
 pub fn (kp: &HybridKemKeyPair) suiteByte(): byte { return kp.suite }
+
+pub fn (kp: mut &HybridKemKeyPair) zeroize() {
+    ch.zeroize(mut &kp.xPriv)
+    kp.mlkemDk.zeroize()
+}
 
 pub fn hybridKemKeygen(suite: byte): Result[HybridKemKeyPair, str] {
     if suite != SUITE_HYBRID_KEM1024 && suite != SUITE_CNSA2_MLKEM1024 {
@@ -375,17 +419,19 @@ fn kdfHybridKem(ssMlkem: &[byte], ssX25519: &[byte], pkS: &[byte], ct: &[byte]):
     sp.write(ct)
     var out = array(32, byte(0))
     sp.read(mut &out)
+    sp.zeroize()
     return out
 }
 
 fn kdfCnsa2Kem(ssMlkem: &[byte], pkS: &[byte], ct: &[byte]): []byte {
-    var sp = pq.newShake256()
-    sp.write("LEXPLEX-CNSA2-KEM-V1".bytes())
-    sp.write(ssMlkem)
-    sp.write(pkS)
-    sp.write(ct)
-    var out = array(32, byte(0))
-    sp.read(mut &out)
+    var h = ch.newHasher(ch.HashAlg.Sha384)
+    h.update("LEXPLEX-CNSA2-KEM-V2".bytes())
+    h.update(ssMlkem)
+    h.update(pkS)
+    h.update(ct)
+    var dig = h.finish()
+    let out = copyBytes(&dig[0..32])
+    ch.zeroize(mut &dig)
     return out
 }
 
@@ -398,24 +444,28 @@ pub fn hybridKemEncaps(profile: CryptoProfile, pk: &[byte]): Result[HybridKemEnc
     if suite == SUITE_CNSA2_MLKEM1024 {
         if len(pk) != CNSA2_KEM1024_PK_SIZE { return Err("crypto_hybrid: invalid CNSA2_MLKEM1024 pk size") }
         let ek = try pq.mlkem1024NewEncapsKey(&pk[1..CNSA2_KEM1024_PK_SIZE])
-        let enc = try ek.encapsulate()
+        var enc = try ek.encapsulate()
         var ct: []byte = withCapacity(CNSA2_KEM1024_CT_SIZE)
         append(mut &ct, SUITE_CNSA2_MLKEM1024)
         appendBytes(mut &ct, &enc.ciphertext)
         let ss = kdfCnsa2Kem(&enc.sharedKey, pk, &ct)
+        ch.zeroize(mut &enc.sharedKey)
         return Ok(HybridKemEncapsResult{sharedKey: ss, ciphertext: ct})
     }
     if len(pk) != HYBRID_KEM1024_PK_SIZE { return Err("crypto_hybrid: invalid HYBRID_KEM1024 pk size") }
-    let xEphPriv = try ch.randomBytes(32)
+    var xEphPriv = try ch.randomBytes(32)
     let xEphPub = try ecc.x25519Base(&xEphPriv)
-    let ssX25519 = try ecc.x25519SharedSecret(&xEphPriv, &pk[1..33])
+    var ssX25519 = try ecc.x25519SharedSecret(&xEphPriv, &pk[1..33])
+    ch.zeroize(mut &xEphPriv)
     let ek = try pq.mlkem1024NewEncapsKey(&pk[33..HYBRID_KEM1024_PK_SIZE])
-    let enc = try ek.encapsulate()
+    var enc = try ek.encapsulate()
     var ct: []byte = withCapacity(HYBRID_KEM1024_CT_SIZE)
     append(mut &ct, SUITE_HYBRID_KEM1024)
     appendBytes(mut &ct, &xEphPub)
     appendBytes(mut &ct, &enc.ciphertext)
     let ss = kdfHybridKem(&enc.sharedKey, &ssX25519, pk, &ct)
+    ch.zeroize(mut &ssX25519)
+    ch.zeroize(mut &enc.sharedKey)
     return Ok(HybridKemEncapsResult{sharedKey: ss, ciphertext: ct})
 }
 
@@ -427,13 +477,18 @@ pub fn (kp: &HybridKemKeyPair) decapsulate(profile: CryptoProfile, ct: &[byte]):
     }
     if suite == SUITE_CNSA2_MLKEM1024 {
         if len(ct) != CNSA2_KEM1024_CT_SIZE { return Err("crypto_hybrid: invalid CNSA2_MLKEM1024 ct size") }
-        let ssMlkem = try kp.mlkemDk.decapsulate(&ct[1..CNSA2_KEM1024_CT_SIZE])
-        return Ok(kdfCnsa2Kem(&ssMlkem, &kp.pk, ct))
+        var ssMlkem = try kp.mlkemDk.decapsulate(&ct[1..CNSA2_KEM1024_CT_SIZE])
+        let ss = kdfCnsa2Kem(&ssMlkem, &kp.pk, ct)
+        ch.zeroize(mut &ssMlkem)
+        return Ok(ss)
     }
     if len(ct) != HYBRID_KEM1024_CT_SIZE { return Err("crypto_hybrid: invalid HYBRID_KEM1024 ct size") }
-    let ssX25519 = try ecc.x25519SharedSecret(&kp.xPriv, &ct[1..33])
-    let ssMlkem = try kp.mlkemDk.decapsulate(&ct[33..HYBRID_KEM1024_CT_SIZE])
-    return Ok(kdfHybridKem(&ssMlkem, &ssX25519, &kp.pk, ct))
+    var ssX25519 = try ecc.x25519SharedSecret(&kp.xPriv, &ct[1..33])
+    var ssMlkem = try kp.mlkemDk.decapsulate(&ct[33..HYBRID_KEM1024_CT_SIZE])
+    let ss = kdfHybridKem(&ssMlkem, &ssX25519, &kp.pk, ct)
+    ch.zeroize(mut &ssX25519)
+    ch.zeroize(mut &ssMlkem)
+    return Ok(ss)
 }
 
 // ---- Encoding Helpers (Hex + Base64)
@@ -474,6 +529,13 @@ pub fn encodeBase64(b: &[byte]): str {
     return b64.encode(&strFromBytes(b))
 }
 
+fn isKnownHybridBlobSize(n: int): bool {
+    return n == HYBRID_DSA65_PK_SIZE || n == HYBRID_DSA65_SIG_SIZE ||
+        n == HYBRID_DSA87_PK_SIZE || n == HYBRID_DSA87_SIG_SIZE ||
+        n == CNSA2_MLDSA87_PK_SIZE || n == CNSA2_MLDSA87_SIG_SIZE ||
+        n == HYBRID_KEM1024_PK_SIZE || n == CNSA2_KEM1024_PK_SIZE
+}
+
 pub fn decodeBase64OrHex(s: &str): Result[[]byte, str] {
     if len(s) == 0 { return Err("empty signature") }
     var isHex = (len(s) % 2) == 0
@@ -483,7 +545,20 @@ pub fn decodeBase64OrHex(s: &str): Result[[]byte, str] {
         }
     }
     if isHex {
-        return decodeHex(s)
+        let hexDecoded = try decodeHex(s)
+        // Guard against valid Base64 whose characters happen to fall in [0-9a-fA-F]:
+        // if hex size isn't a known suite blob size but strict Base64 is, prefer Base64.
+        if !isKnownHybridBlobSize(len(hexDecoded)) {
+            match b64.decodeStrict(s) {
+                Some(raw) {
+                    if isKnownHybridBlobSize(len(raw)) {
+                        return Ok(copyBytes(raw.bytes()))
+                    }
+                }
+                None {}
+            }
+        }
+        return Ok(hexDecoded)
     }
     match b64.decodeStrict(s) {
         Some(raw) { return Ok(copyBytes(raw.bytes())) }

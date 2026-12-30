@@ -1,0 +1,482 @@
+# LexFS
+
+**One clean, post-quantum, copy-on-write filesystem built from first principles for [LexKernel](LEXKERNEL.md) and [LexPlex](LEXPLEX.md) — engineered to start fast on day 1, run for decades without downtime or forklift migrations, and enforce organisation & team isolation all the way to flash.**
+
+> [!NOTE]
+> **Architectural Design Proposal.** Today, LexKernel ships with crash-safe Ring-3 `ext4` (`lexfsd`) and has a `btrfs` port underway for Linux disk interchange and VFS generalization. **LexFS** is the design for a clean-room, Lexell-native filesystem (**~15–20K LOC** for the Phase 1 single-server core; **~40–55K LOC** across all three phases) that unifies local storage, `LexCAS` containers, hierarchical org/team QoS & quotas, CNSA 2.0 encryption, and LexPlex cluster failover into one coherent subsystem.
+
+---
+
+Modern server storage is an accidental stack of six separate layers that do not understand each other: a POSIX filesystem (`ext4`, `xfs`, `btrfs`), block encryption (`dm-crypt`/LUKS), container layering (`overlayfs` + tarballs), a database's own crash-protection workarounds (`full_page_writes`, doublewrite buffers), a cluster storage daemon (Ceph/NFS/Rook), and external backup/snapshot tooling.
+
+That layered compromise creates five everyday operational problems:
+
+- **Storage is blind to organisations, teams, and workloads** — flat per-team shares can be gamed by splitting one organisation into many teams; a single runaway `batch` job can fill a shared NVMe pool (`ENOSPC`), flush the global page cache, and spike foreground database latency for every neighbour.
+- **Databases, containers, and logs fight POSIX** — databases write every page twice to survive torn 4 KiB blocks; containers unpack duplicate tarballs onto `overlayfs` (or fall back to read-only hardlink trees); log engines share flash erase blocks with cold static data — yet pushing application schemas into the filesystem creates even worse migration lock-in.
+- **Filesystems degrade with age and fight hardware lifecycles** — copy-on-write filesystems benchmark well on an empty drive and slow down 3×–10× at 80% full, while drive swaps, capacity growth, format upgrades, cipher transitions, and silent bit-rot force maintenance windows and forklift migrations.
+- **Security lags the post-quantum timeline** — classical key wrapping exposes stolen drives and backups to "harvest now, decrypt later" attacks, while multi-tenant isolation relies on fragile host permissions instead of cryptographic boundaries.
+- **Cluster failover forces a bad trade-off** — teams choose between 30-second cold restarts on node failure or distributed POSIX lock managers that destroy tail latency and invite split-brain.
+
+**LexFS** solves all five with **one universal copy-on-write byte-stream engine** — combining proven mainframe storage discipline (**IBM DFSMS policies, Generation Data Groups, ICF Catalogs, WLM isolation**) with classic open systems design (**Plan 9 Venti, shadow paging, Merkle trees, `S3-FIFO`, Raft leases**) on top of LexKernel's zero-lock Ring-3 architecture and LexPlex's 3-to-16-server Sysplex model.
+
+[Design Principles](#design-principles) · [Where Each Feature Lives](#where-each-feature-lives-lexkernel-vs-lexfs-vs-lexplex) · [1. Universal CoW Engine (`LexKernel`)](#1-one-universal-cow-engine-standalone-lexkernel) · [2. Org & Team QoS and Quotas](#2-multi-organisation-and-multi-team-qos-quotas-and-isolation) · [3. Post-Quantum Security (CNSA 2.0)](#3-post-quantum-security-cnsa-20) · [4. Start Fast & Run for Decades](#4-performance-and-multi-decade-longevity-zero-hot-path-tax) · [5. Zero-Downtime Disk Ops](#5-zero-downtime-disk-replacement-and-online-storage-expansion) · [6. Cluster Architecture (`LexPlex`)](#6-cluster-architecture-lexplex-316-servers) · [7. Clean-Room & Patent Hygiene](#7-clean-room-and-patent-hygiene) · [Comparison](#at-a-glance-traditional-linux-storage-stack-vs-lexfs) · [8. Phased Path](#8-relationship-to-ext4-and-btrfs)
+
+---
+
+## Design Principles
+
+Every decision in LexFS follows six non-negotiable rules:
+
+1. **One universal byte-stream CoW engine — zero schemas in the filesystem:** Schema evolution belongs in databases ([LexDB](LEXDB.md), PostgreSQL) and applications, *never* in the filesystem. Instead of typed record formats or four separate storage engines, LexFS has **one** POSIX CoW B+tree parameterized by three schema-free physical policies (`block_size`, `temperature`, `mode`) — one format to verify, compact, replicate, and support for 30 years.
+2. **Zero locks, single-writer shards, tiny Ring 0:** Each dataset is a single-writer CoW B+tree running in Ring 3 with exclusive ownership of its `16 MiB` zones — zero Ring-0 filesystem parsers, zero internal CPU locks, and a fault in one shard restarts *only* that shard.
+3. **Standalone first, cluster-ready without rewrites:** A single [LexKernel](LEXKERNEL.md) server gets full CoW snapshots, CNSA 2.0 encryption, org/team QoS & quotas, online drive replacement, and `CAS` containers with zero cluster dependencies. [LexPlex](LEXPLEX.md) layers Raft policy, ICF catalog naming, and `2–4 ms` cross-server failover cleanly on top.
+4. **Hierarchical `Org → Team → WLM Class` QoS & O(1) quotas:** Signed organisation ceilings, delegated team budgets, three-level fair scheduling, guaranteed space floors, and O(1) CoW quotas prevent both team-splitting attacks and `ENOSPC` noisy neighbours.
+5. **Built to run for decades — at zero hot-path cost:** Online drive add/drain/retire, self-describing versioned control blocks, live Ring-3 shard hot-swap, lazy cipher migration, O(1) mount recovery, and bit-rot scrubbing all run strictly out-of-band under `batch` WLM priority so foreground latency stays flat.
+6. **CNSA 2.0 & clean-room patent hygiene from day one:** Reuses LexKernel/LexPlex's NIST ACVP-verified post-quantum crypto and strictly pre-2005 public prior art + open NIST/academic standards.
+
+---
+
+### Where Each Feature Lives (`LexKernel` vs. `LexFS` vs. `LexPlex`)
+
+A core Lexell rule is that **Ring 0 stays tiny (~75K LOC, 0 locks)** and **a single standalone `LexKernel` server works completely without `LexPlex`**:
+
+| Capability | `LexKernel` Ring 0 (Tiny, 0 Locks) | Ring-3 `LexFS` (Standalone Single Server) | `LexPlex` (3–16 Server Cluster) |
+|---|---|---|---|
+| **Data Path & Caching** | `LexFsDataCache` (`SHARE_RO` by `SHA-384`), `2 MiB` `LexFS` SHM, `LexRing` DMA/leases | Single-writer CoW B+tree shards, DFSMS policy knobs, per-class Intent Logs, `S3-FIFO` cache | — *(reads & writes stay 100% local NVMe speed)* |
+| **Containers & Boot** | `chroot` / `ServiceCtx`, ~1 ms Ring-0 live hot-swap | Immutable `cas` CoW clones, local Atomic System Environments (`beadm`) | Cluster `CAS` delta push, fleet canary OS rollouts & auto-rollback |
+| **Org/Team QoS & Quotas** | `orgId` + `teamId` tags in `ServiceCtx` & `diskq.lxl`, 25% reserved NVMe slots | 3-level WLM I/O scheduler, `cap_iops`/`cap_mbps`, O(1) quotas (`-EDQUOT`), floors (`lexfsctl`) | Signed `OrgGrant` + `TeamGrant` in Raft, `org_admin` delegation, ICF catalog |
+| **CNSA 2.0 Security** | `ML-DSA-87` / optional `LMS` boot & hot-swap verify | `ML-KEM-1024` header wrap, `HKDF-SHA-384` epoch DEKs, `AES-256-GCM`, `SHA-384` Merkle | Cluster trust root, Raft wrapped key catalog, `LexWire` PQC replication |
+| **Longevity & Media Ops** | `LexVFIO` NVMe hot-plug & DMA lease quiesce/drain | 16 MiB zones, `rmap` compaction, online `add`/`drain`/`retire`, local mirror heal, live shard hot-swap, local WORM/GDGs | `SYNC → DEGRADED_SOLO → CATCHUP` mirroring, `2–4 ms` failover, Plex peer self-healing, Raft WORM clock, `lexctl` fleet CLI |
+
+---
+
+## 1. One Universal CoW Engine (Standalone `LexKernel`)
+
+LexFS treats the **Dataset** as the unit of isolation, policy, concurrency, and failure recovery — while keeping **every** dataset on the exact same byte-stream CoW B+tree format.
+
+```mermaid
+flowchart LR
+    subgraph apps["Applications & Services (100% Standard POSIX + Optional LexRing)"]
+        linux["Unmodified Linux Binaries (PostgreSQL, Go, Node, JVM, .NET)"]
+        native["Native Lexell Engines (LexDB, LexWatch, LexPlex)"]
+    end
+
+    subgraph r0["LexKernel Ring 0 (0 Locks · Shared-Nothing · ServiceCtx orgId+teamId)"]
+        cache["HHDM LexFsDataCache (Zero-Copy SHARE_RO by SHA-384)"]
+        chan["LexFS SHM Channel (2 MiB Bulk Slots · Org/Team/WLM Tags)"]
+        lease["LexRing Extent Leases (Read / CoW Staging / Opt-In Raw Volume)"]
+    end
+
+    subgraph shards["Ring-3 Dataset Shards (Per-Chiplet Elastic Service Cores)"]
+        s1["Shard A: acme/payments (block=8K · temp=warm · Latency-SLA ZIL)"]
+        s2["Shard B: _system (block=64K · temp=cold · mode=cas)"]
+        s3["Shard C: globex/analytics (block=64K · temp=general · Batch)"]
+    end
+
+    subgraph nvme["NVMe Hardware (25% Queue Slots Reserved from Batch)"]
+        q1["Per-Core NVMe Queues & Homogeneous 16 MiB Logical Zones"]
+    end
+
+    linux -->|"Hot Reads (0 Copies)"| cache
+    linux -->|"Writes & Metadata"| chan
+    native -->|"Direct Fast Path"| lease
+    native --> chan
+    chan --> s1
+    chan --> s2
+    chan --> s3
+    s1 --> q1
+    s2 --> q1
+    s3 --> q1
+    lease --> q1
+
+    classDef cApp fill:#0969da,stroke:#0550ae,color:#ffffff
+    classDef cR0 fill:#6d28d9,stroke:#5b21b6,color:#ffffff
+    classDef cShard fill:#1a7f37,stroke:#116329,color:#ffffff
+    classDef cHw fill:#9a6700,stroke:#6e4900,color:#ffffff
+    class linux,native cApp
+    class cache,chan,lease cR0
+    class s1,s2,s3 cShard
+    class q1 cHw
+```
+
+### Three Schema-Free Policy Knobs (No Typed Records, No Migration Lock-In)
+Inspired by IBM DFSMS (1988) and ZFS dataset properties, every dataset is ordinary POSIX files, directories, and optional Solaris-style arbitrary-size byte-stream attribute forks (`O_XATTR`), tuned by **three orthogonal physical properties** plus lifecycle retention (`ManagementClass`):
+
+| Policy Knob | Values | What it controls (same CoW B+tree underneath) |
+|---|---|---|
+| **`block_size`** | `4K` / `8K` / `16K` / `64K` | Sets the dataset's homogeneous `16 MiB` zone slab, `AES-256-GCM` encryption block, and `SHA-384` Merkle granularity. Because CoW never overwrites in place, **every aligned `block_size` write is automatically tear-proof**: PostgreSQL (`8K`) can disable `full_page_writes` (~2× less WAL) and [LexDB](LEXDB.md) (`16K`) avoids 64 KiB read-modify-write — with zero special database filesystem format. |
+| **`temperature`** | `hot` / `warm` / `general` / `cold` | Routes zone allocations to separate `16 MiB` NVMe zone pools (and NVMe FDP / Write Streams when present) so short-lived WALs / [LexWatch](LEXWATCH.md) logs (`hot`), databases (`warm`), general files (`general`), and immutable binaries (`cold`) never collide inside one SSD erase block. |
+| **`mode`** | `rw` / `cas` / `worm` | Standard mutable POSIX tree (`rw`); immutable `64 KiB` `SHA-384`-indexed tree (`cas`) for instant container clones and content-hash `SHARE_RO`; or monotonic-clock compliance lock (`worm`). |
+
+**Zero-migration policy evolution:** Changing `block_size` or `temperature` on a live dataset years later requires zero reformat and zero downtime — new CoW writes simply allocate from zones of the new class while existing blocks keep reading cleanly.
+
+### Absorbing `LexCAS`: Writable Containers With `636 KiB` RAM Sharing
+Today in [LexPlex](LEXPLEX.md), `LexCAS` lives *on top of* `ext4` using hardlink farms under `/mnt/var/lexcas/` — keeping incremental RAM tiny (`444–636 KiB`/container) at the cost of a read-only container rootfs and an external GC (`POST /cas/gc`).
+
+With `mode: cas` (`block_size: 64K`, `temperature: cold`) native in LexFS:
+- **Sub-millisecond container launch:** Spawning a container is a single CoW clone of a `cas` dataset — zero tarballs, zero hardlink trees, zero `overlayfs`.
+- **Writable container roots without `overlayfs`:** Processes can write freely to `/etc` or `/var` via normal CoW block allocation, removing the read-only rootfs caveat vs. Docker.
+- **Content-addressed `SHARE_RO`:** Keying Ring-0 `LexFsDataCache` by **`SHA-384` block digest** (rather than `(dev, ino)`) means identical unmodified pages across different containers, snapshots, and teams still map to the exact same physical 4 KiB RAM pages.
+- **Unified reclamation:** Retiring a container unlinks its dataset clone; normal CoW deadlist reclamation frees unreferenced `64 KiB` chunks automatically.
+
+### Shared-Nothing Shards, Explicit Crash Contract & Safe `LexRing` Leases
+- **One writer per dataset, exclusive zone ownership:** Each dataset owns a private CoW B+tree and exclusive ownership of its `16 MiB` zones, homed on a chiplet-local Ring-3 shard with its own NVMe queue pair. A fault stops and restarts *only* that shard (`FRR`/`FFDC`); high-isolation organisations can run dedicated Ring-3 shards so two orgs never even share a Ring-3 heap.
+- **Explicit shard crash contract:** All committed TXGs and `fsync`ed Intent Log records survive a shard crash with zero loss. Uncommitted dirty buffers (`write()` before `fsync` / `MAP_SHARED`) either survive in kernel-pinned SHM buffers or follow a strict per-dataset power-cut contract (explicit `-EIO`/`SIGBUS` to uncommitted writers — never silent corruption). Open-but-unlinked files are tracked in a persistent **orphan inode list** replayed on mount so space never leaks over decades.
+- **Safe `LexRing` direct-I/O boundaries:** Direct-to-NVMe `LexRing` leases operate strictly in three modes — and all outstanding DMA leases are quiesced and drained (waiting for in-flight NVMe CQEs) before any zone move or live shard hot-swap:
+  1. **Direct Read Leases:** Zero-copy NVMe DMA reads of immutable committed extents.
+  2. **CoW Staging Write Leases:** Writes land only in freshly pre-allocated unshared staging extents and return to the FS shard to verify/encrypt, link into the Merkle tree, and replicate atomically.
+  3. **Opt-In `raw-volume` (`zvol`-style):** For trusted native engines like [LexDB](LEXDB.md) that explicitly manage their own block checksums, encryption, and WAL replication over NVMe.
+- **Atomic System Environments (`beadm` × ~1 ms Kernel Hot-Swap):** Binds the Ring-0 kernel image, `lexinit`, Ring-3 drivers, and system libraries into one signed CoW root dataset so upgrades and canary auto-rollbacks are atomic across both kernel and userland.
+
+---
+
+## 2. Multi-Organisation and Multi-Team QoS, Quotas, and Isolation
+
+[LexPlex](LEXPLEX.md) and [LexWatch](LEXWATCH.md) already treat **`(org, team)`** as a first-class security boundary (`orgName`, `orgAdmin`, `SCOPE_TEAM` / `SCOPE_ORG_ADMIN` / `SCOPE_OPERATOR`), while [team-shares.md](lexell/docs/lexplex/team-shares.md) schedules CPU, disk, and network by team weight. LexFS extends this into **true two-level `Org → Team` QoS and O(1) storage quotas** — **enforced locally** by `LexKernel` + Ring-3 `LexFS` (working standalone via `lexfsctl` / local signed policy) and **distributed cluster-wide** by `LexPlex` Raft.
+
+```mermaid
+flowchart TD
+    it["Central IT Operator Root (Signed OrgGrants · System Share 400)"]
+    o1["OrgGrant: acme (org_share=300 · max_storage=4T · urgent_pct=25)"]
+    o2["OrgGrant: globex (org_share=300 · max_storage=4T · urgent_pct=25)"]
+
+    t1["TeamGrant: acme/payments (share=300 · max=2T · reserved=512G · max_qos=latency-sla)"]
+    t2["TeamGrant: acme/analytics (share=100 · max=1.5T · cap_mbps=400 · max_qos=batch)"]
+    t3["TeamGrant: globex/trading (share=100 · max=4T · reserved=1T · max_qos=latency-sla)"]
+
+    w1["WLM Classes: latency-sla > interactive > batch (Isolated ZIL & S3-FIFO)"]
+    w2["WLM Class: batch Only (Rate-Capped · Yields to All Foreground)"]
+    w3["WLM Classes: latency-sla > interactive > batch (Dedicated Org Shard)"]
+
+    it --> o1
+    it --> o2
+    o1 -->|"org_admin Delegated Budget (Within OrgGrant Ceiling)"| t1
+    o1 -->|"org_admin Delegated Budget (Within OrgGrant Ceiling)"| t2
+    o2 --> t3
+    t1 --> w1
+    t2 --> w2
+    t3 --> w3
+
+    classDef cIt fill:#b91c1c,stroke:#7f1d1d,color:#ffffff
+    classDef cOrg fill:#6d28d9,stroke:#5b21b6,color:#ffffff
+    classDef cTeam fill:#0969da,stroke:#0550ae,color:#ffffff
+    classDef cWlm fill:#1a7f37,stroke:#116329,color:#ffffff
+    class it cIt
+    class o1,o2 cOrg
+    class t1,t2,t3 cTeam
+    class w1,w2,w3 cWlm
+```
+
+### Policy Control Plane: Local Policy (`LexKernel`) or Signed `OrgGrant` (`LexPlex`)
+- **Hard organisation ceilings:** Sets `org_id`, `org_share`, `urgent_pct`, `max_qos`, `max_storage`, `max_snapshot_storage`, `max_objects`, `max_datasets`, `max_memory`, and optional hard I/O caps (`cap_iops`, `cap_mbps`).
+- **Delegated `org_admin` budgeting (`LexPlex`, Solaris `zfs allow` heritage):** An `org_admin` can slice their organisation's budget across teams inside `acme/*`, while Raft rejects any grant or dataset whose sum exceeds `acme`'s `OrgGrant` ceiling.
+- **Fail-closed cross-org invisibility:** Datasets live under `<org>/<team>/<dataset>` (`acme/payments/ledger` and `globex/payments/ledger` share zero namespace, keys, or RBAC) — cross-org lookups fail closed (`403` / `-EACCES`) before checking existence.
+
+```yaml
+# acme-org-grant.yaml (local signed policy on standalone LexKernel, or Raft OrgGrant on LexPlex)
+org: acme
+org_id: 1
+org_share: 300                  # weight against other orgs (CPU, disk, network)
+urgent_pct: 25                  # max latency-sla burst ahead of org share
+max_qos: latency-sla
+max_storage: 4T                 # hard org capacity ceiling across all teams
+max_snapshot_storage: 1T        # hard cap on snapshot + GDG retention bytes
+max_objects: 50000000           # inode/object ceiling across all teams
+max_datasets: 128
+cap_mbps: 2000                  # optional hard bandwidth cap (SSD TBW/thermal guard)
+```
+
+### Kernel-Enforced Three-Level QoS (`LexKernel` Ring 0 + Ring-3 `LexFS`)
+- **`orgId` joins `teamId` in Ring-0 `ServiceCtx` and `LexFS` request tags:** Neither Ring 0 (`diskq.lxl`) nor Ring-3 shards ever trust user-space headers for tenant attribution.
+- **Anti-team-splitting fairness:** Under contention, disk server time and NVMe bandwidth divide **first between organisations by `org_share`**, then **between teams inside that organisation by `team.share`**, then **within a team by WLM class** (`latency-sla` 4× `interactive`, `interactive` 8× `batch`). Splitting `acme` into 10 teams splits `acme`'s own share — it never steals an IOPS from `globex`.
+- **Work-conserving by default, optional hard caps:** An idle NVMe drive still serves 100% speed. Mirroring `cap_mbit` in `LexNet`, optional `cap_iops` / `cap_mbps` caps protect NVMe TBW endurance and thermals from runaway exporters.
+- **Two-level `S3-FIFO` cache partitioning:** Bounded cache RAM partitions first by `orgId`, then by `teamId`, so sequential `batch` scans expire in the probationary FIFO without evicting foreground working sets.
+
+### Honest O(1) CoW Quotas & Guaranteed Floors (No `btrfs qgroups` Stalls)
+Tracking exact N-way shared subsets across arbitrary clone DAGs has no O(1) algorithm (which is why `btrfs qgroups` stalls). LexFS keeps quotas strictly **O(1)** via a clean tree-ownership rule:
+- **Strict single-origin tree invariant (no arbitrary mutable clone DAGs):** Clones originate either from immutable `cas` datasets (billed once to the cluster/org image store, never double-billed against container datasets) or from a single-origin snapshot parent using **exclusive + deadlist accounting** (`used_by_dataset + snapshot_deadlist_bytes`).
+- **Atomic TXG delta counters:** `used_bytes`, `snapshot_bytes`, and `object_count` update in O(1) on TXG commit and roll up to `(org, team)` — zero full-tree rescans.
+- **Hard ceilings (`-EDQUOT`) & guaranteed floors (`reserved_storage`):** Breaching a ceiling fails *only* the offending team/org write (`-EDQUOT`); `reserved_storage` guarantees critical `latency-sla` databases dedicated capacity out of their org's pool so same-org `batch` jobs can never cause `ENOSPC`.
+
+---
+
+## 3. Post-Quantum Security (CNSA 2.0)
+
+Following the NSA's **December 2, 2026** advisory accelerating post-quantum migration — with the **January 1, 2027** CNSA 2.0 acquisition gate and **2027 Operating System** milestone arriving immediately — bolt-on disk encryption is obsolete. Stolen drives, snapshots, and intercepted replication streams face immediate **"harvest now, decrypt later" (HNDL)** exposure if keys are wrapped with classical RSA or ECC alone.
+
+LexKernel and LexPlex already ship NIST ACVP-verified `ML-DSA-87`, `ML-KEM-1024`, `SHA-384`, `AES-256-GCM`, and `--crypto-profile=cnsa2-strict` ([control-plane-and-security.md](lexell/docs/lexplex/control-plane-and-security.md)). LexFS extends that exact envelope down to every NVMe block — working **100% standalone on `LexKernel`** and adding **Raft wrapped-key sync and `LexWire` PQC replication** on `LexPlex`:
+
+```mermaid
+flowchart TD
+    root["Trust Root (ML-DSA-87 · Optional LMS/XMSS Boot Verifier)"]
+    grant["Signed Policy / OrgGrant / TeamGrant & System Environment Uberblock"]
+    kek["Per-(Org, Team) Key Wrapping (HYBRID_KEM1024 or CNSA2_MLKEM1024)"]
+    dmk["Dataset Master Key (256-bit · Wrapped in Header & Optional Raft Catalog)"]
+    dek["Epoch DEK (Derived via HKDF-SHA-384 every 2^28 Blocks)"]
+    blk["Zone-Sized Block Encryption (4K/8K/16K/64K AES-256-GCM · Monotonic CoW Nonce)"]
+    merkle["Location-Independent Merkle Pointer (48-byte SHA-384 of Ciphertext Blob)"]
+
+    root --> grant
+    grant --> kek
+    kek -->|"Unwrap at Mount Only (0 Per-IO PQC Cost)"| dmk
+    dmk --> dek
+    dek --> blk
+    blk --> merkle
+
+    classDef cRoot fill:#b91c1c,stroke:#7f1d1d,color:#ffffff
+    classDef cPqc fill:#6d28d9,stroke:#5b21b6,color:#ffffff
+    classDef cSym fill:#0969da,stroke:#0550ae,color:#ffffff
+    classDef cDisk fill:#1a7f37,stroke:#116329,color:#ffffff
+    class root,grant cRoot
+    class kek cPqc
+    class dmk,dek,blk cSym
+    class merkle cDisk
+```
+
+- **Zero PQC overhead on the I/O hot path:** `ML-KEM-1024` and `ML-DSA-87` run *only* on dataset mount, key rotation, Uberblock/image verification, and peer handshake — never per read or write. Bulk I/O uses `AES-256-GCM` and `SHA-384`, which are already quantum-safe under CNSA 2.0.
+- **CoW-safe nonces eliminate GCM wear limits:** Random 96-bit GCM nonces hit collision bounds after ~2³² writes under one key. Because CoW never overwrites in place, LexFS uses strictly monotonic `(txg_id || block_seq)` nonces paired with `HKDF-SHA-384` epoch subkeys.
+- **Location-independent `SHA-384` Merkle pointers:** Every 48-byte digest hashes *only* `ciphertext_blob` — never physical `(dev_id, lba)` — so relocating extents during compaction or drive replacement never breaks frozen snapshot signatures, and satisfies CNSA 2.0 with zero `SHA-256` migration debt.
+- **Instant O(1) key rotation & cryptographic shredding:** Rotating an org/team key, switching `hybrid-pqc → cnsa2-strict`, or provably erasing a retired dataset touches only a ~1–2 KiB header — never rewriting terabytes of flash.
+- **Firmware/boot signing ready:** A tiny (~250 LOC) NIST SP 800-208 **LMS / XMSS** hash-based verifier for offline-signed UEFI/boot environment roots directly satisfies NSA's earliest software/firmware signing mandate.
+
+---
+
+## 4. Performance and Multi-Decade Longevity (Zero Hot-Path Tax)
+
+Mainframe storage is engineered around one premise: **data outlives every drive, every server, every OS release, and eventually every encryption algorithm — and performance must stay flat across all of those transitions.**
+
+LexFS achieves day-1 speed *and* multi-decade longevity through a **strict architectural split**: foreground I/O takes the shortest possible zero-lock hardware path, while every longevity task runs out-of-band under `batch` WLM priority — never touching the 25% reserved NVMe slots, never blocking a `latency-sla` commit, and never evicting foreground `S3-FIFO` cache entries.
+
+```mermaid
+flowchart LR
+    subgraph fast["Foreground Fast Path (Latency-SLA & Interactive · 0 Locks)"]
+        r0["Ring-0 SHARE_RO Reads & 2 MiB Bulk SHM / Safe LexRing Leases"]
+        simd["Ring-3 VAES + VPCLMULQDQ + Multi-Buffer SHA-384 (AVX-512)"]
+        zil["Per-Class Circular Intent Log (1 Sequential NVMe Write · Group Commit)"]
+        r0 --> simd --> zil
+    end
+
+    subgraph zones["NVMe Pool (Homogeneous 16 MiB Logical Zones · 10-15% Reserve)"]
+        z1["Hot Zones (WALs · LexWatch Logs · Intent Logs)"]
+        z2["Warm Zones (8K/16K Database Slabs)"]
+        z3["General Zones (Delayed 2 MiB Extent Coalescing)"]
+        z4["Cold Zones (Immutable 64K CAS Images)"]
+    end
+
+    subgraph long["Decades-Scale Longevity Plane (Strictly Batch WLM · Yields Instantly)"]
+        comp["Single-Dataset rmap Compaction & Whole-Zone 16 MiB TRIM"]
+        evac["Live Device Add / Drain / Retire (Zero-Downtime Media Evolution)"]
+        scrub["Cold-Zone Merkle Scrub & Mirror / Plex Peer Self-Healing"]
+        crypto["Lazy Cipher Migration, SLC-Feedback Pacing & Bounded Reap"]
+    end
+
+    zil -->|"2 MiB Sequential CoW Flush"| zones
+    zones <-->|"Never Touches Reserved 25% NVMe Slots"| long
+
+    classDef cFast fill:#0969da,stroke:#0550ae,color:#ffffff
+    classDef cZone fill:#1a7f37,stroke:#116329,color:#ffffff
+    classDef cLong fill:#6d28d9,stroke:#5b21b6,color:#ffffff
+    class r0,simd,zil cFast
+    class z1,z2,z3,z4 cZone
+    class comp,evac,scrub,crypto cLong
+```
+
+### Starting Fast (Day-1 Throughput & Latency)
+- **Zero-copy Ring-0 reads:** Clean CoW blocks and shared libraries serve directly from `LexFsDataCache` (`SHARE_RO`) without entering Ring 3.
+- **Batched `2 MiB` I/O & `LexRing` leases:** Sequential traffic amortizes Ring-3 IPC to 1 hop per `2 MiB` (`SYS_LEXELL_BLK_BATCH`), while native engines can use safe read, CoW-staging, or opt-in `raw-volume` `LexRing` leases.
+- **Hardware SIMD crypto in Ring 3:** LexKernel enables full Ring-3 **AVX-512 (`XCR0 = 0xE7`)** on x86-64-v3+ CPUs — running **VAES + VPCLMULQDQ** (`AES-256-GCM` at 8–20+ GB/s/core) and multi-buffer `SHA-384` faster than Gen4/Gen5 NVMe.
+- **One sequential write per `fsync()`:** Each WLM class appends `fsync` records to a dedicated circular **Intent Log** with **group commit**, while the CoW B+tree absorbs dirty blocks asynchronously in contiguous `2 MiB` batches.
+
+### Running for Decades (Six Longevity Invariants at Zero Hot-Path Cost)
+1. **Self-describing format & live Ring-3 shard hot-swap:** Fixed-width explicit-endian control blocks with **`compat` / `ro_compat` / `incompat` feature flags** let new releases read 20-year-old volumes natively while older releases fail closed safely. Identifiers are sized for multi-century lifetimes (**128-bit IDs**, **64-bit TXGs** lasting 584M years at 1,000 TXGs/s, **signed 64-bit seconds + 32-bit nanoseconds** — zero Year-2038/2106/2262 cliffs). Like LexKernel's ~1 ms Ring-0 hot-swap, a Ring-3 shard hands off its clean quiescent state to a newly signed shard binary in milliseconds without unmounting.
+2. **Decades-scale crypto agility:** Every key slot, Uberblock, and block header carries an explicit `crypto_profile_id`. Key rotation re-wraps a ~1–2 KiB header in O(1); migrating to a future cipher or hash happens **lazily on CoW writes and during `batch` zone compaction** — zero stop-the-world re-encryption.
+3. **O(1) mount recovery forever & silent bit-rot defense:** A 4-slot redundant Uberblock ring plus atomic CoW root flips guarantee **~1 ms mount recovery** with **zero `fsck`** at 10 GB or 100 TB, on day 1 or year 20. Every read verifies its `SHA-384` Merkle chain for free; a rate-limited `batch` scrubber verifies cold zones on schedule and self-heals bit-rot automatically — from a local mirror on standalone `LexKernel`, or from Plex peers over `LexWire` on `LexPlex`.
+4. **Preventing the CoW aging cliffs at 80% full:**
+   - **Homogeneous `16 MiB` zones + 10–15% hidden reserve:** Keeping `hot` logs out of `cold` erase blocks (with NVMe FDP / Write Streams when available) holds SSD write amplification near **1.0×** and keeps per-zone bitmap allocation O(1).
+   - **SSD SLC-cache feedback pacing:** Because host NVMe queue reservation alone cannot stop `batch` writes from filling an SSD's internal SLC write cache, LexFS dynamically throttles `batch` write rates whenever measured `latency-sla` NVMe p99 rises above target (e.g., `250 µs`).
+   - **Single-dataset `rmap` compaction:** Each zone belongs to one dataset, tracks `live_bytes` in 8 bytes, and keeps a compact per-zone reverse-map log (`slot → (obj_id, logical_off, birth_txg)`). Below 40% live, compaction relocates surviving extents without scanning the filesystem, updates frozen snapshot references via an indirect zone-remap table (preserving location-independent Merkle signatures), and issues one 16 MiB `DEALLOCATE` TRIM.
+   - **O(1) snapshot unlink & bounded lazy reap:** Snapshots use birth-TXG deadlists instead of `btrfs` backref trees, draining reclamation in bounded `batch` slices.
+5. **Multi-decade compliance (WORM & GDGs):** `mode: worm` enforces retention deadlines at the Uberblock level using a **monotonic compliance clock** — anchored to a hardware/TPM monotonic counter on standalone `LexKernel`, or Raft quorum uptime on `LexPlex` (immune to NTP/RTC clock jumps and impossible to bypass early even by an `org_admin`). Mainframe **Generation Data Groups** (`ds(+1) → ds(0) → ds(-N)`) automate versioned archives and cap snapshot depth declaratively via `ManagementClass`.
+6. **Zero idle disk wear + Aged-Disk & Reorder-Fault CI Gates:** Strict event-driven flushes guarantee **0 idle IOPS**. Verification gates test **pre-aged volumes** (80% full, 100K+ random overwrites, 50 snapshot create/delete cycles, simulated media-drain + bit-rot injection, **NVMe write-reordering power-loss injection** proving an Uberblock can never land ahead of its Merkle children, and concurrent 100% `batch` flood) and fail the build on any regression.
+
+---
+
+## 5. Zero-Downtime Disk Replacement and Online Storage Expansion
+
+Over decades of operation, every physical SSD wears out, fails suddenly, or is superseded by larger, faster drives. In LexFS, **expanding storage or replacing any drive never requires a reboot, an unmount, partition-table surgery, or a maintenance window — and never spikes foreground `latency-sla` latency.**
+
+```mermaid
+flowchart LR
+    subgraph live["Live Production Traffic (0 Dropped Connections · 0 Unmounts)"]
+        fg["Foreground Latency-SLA & Interactive I/O (25% Reserved NVMe Slots)"]
+    end
+
+    subgraph pool["LexFS Logical 16 MiB Zone Table (Atomic TXG Pointer Flips)"]
+        zt["Zone Map: Logical Zone ID → Physical Device + Offset"]
+    end
+
+    subgraph devs["Physical NVMe Drives (Hot-Pluggable via LexVFIO / NVMe)"]
+        d0["nvme0n1: DRAINING (SMART 80% TBW · 0 New Allocations)"]
+        d1["nvme1n1: ONLINE (Healthy Active Pool Member)"]
+        d2["nvme2n1: NEW Gen5 NVMe (Added Live · Instant Free Zones)"]
+    end
+
+    evac["Batch-Only Zone Evacuator (Copies Live Extents Only · Yields Instantly)"]
+
+    fg --> zt
+    zt --> d1
+    zt --> d2
+    d0 -->|"Read Only Live Bytes"| evac
+    evac -->|"Sequential 16 MiB Writes (Batch WLM)"| d2
+    evac -->|"Atomic TXG Flip → RETIRED (Safe to Pull)"| zt
+
+    classDef cFg fill:#0969da,stroke:#0550ae,color:#ffffff
+    classDef cZt fill:#6d28d9,stroke:#5b21b6,color:#ffffff
+    classDef cDrain fill:#b91c1c,stroke:#7f1d1d,color:#ffffff
+    classDef cOk fill:#1a7f37,stroke:#116329,color:#ffffff
+    classDef cBatch fill:#9a6700,stroke:#6e4900,color:#ffffff
+    class fg cFg
+    class zt cZt
+    class d0 cDrain
+    class d1,d2 cOk
+    class evac cBatch
+```
+
+### Three Operational Playbooks — Zero Downtime
+1. **Online Expansion & Drive-Generation Upgrades (e.g., Gen4 → Gen5 NVMe):** Hot-plug a new drive (or attach a larger cloud volume) and add it live. LexFS writes its 4-slot Uberblock header and immediately exposes its `16 MiB` zones to new allocations with zero `btrfs balance`-style rebalancing storm. Raising an org's or dataset's quota takes ~1 ms (no `resize2fs`, no unmount). Add a Gen5 drive, drain the old Gen4 drive, and retire it — upgrading hardware live with zero dropped connections.
+2. **Proactive Replacement (SMART Wear Warning / Scheduled Swap):** [LexWatch](LEXWATCH.md) flags rising SMART wear or media errors before failure. Marking a drive `DRAINING` halts new allocations to it, evacuates **only live bytes** (`live_bytes > 0`) under `batch` WLM priority, flips logical zone-table pointers atomically on TXG commit, and transitions the drive to `RETIRED` (safe to pull physically).
+3. **Sudden Drive Failure (Dead NVMe — Zero Data Loss):**
+   - **Multi-drive server (local mirror):** Reads fail over transparently to the surviving copy, verify `SHA-384`, log a deduplicated `FFDC` alert, and rebuild **only live zones** onto a replacement under `batch` priority.
+   - **Single-drive server in `LexPlex`:** Replicated datasets fail over to the hot standby in **`2–4 ms`** (`generation = g + 1`) with zero lost commits; once the drive is swapped, the node rejoins and receives encrypted Merkle deltas under `batch` priority without touching the active primary's p99.
+
+### Operator Workflow: Standalone `LexKernel` (`lexfsctl`) vs. Cluster `LexPlex` (`lexctl`)
+
+Online expansion, `batch` zone drain, drive retirement, and local mirror rebuild are **core single-server `LexFS` capabilities** requiring no cluster. On `LexPlex`, `lexctl` orchestrates the exact same operations remotely across nodes:
+
+```bash
+# Standalone LexKernel host (no LexPlex cluster required):
+lexfsctl storage add /dev/nvme2n1                    # expand live pool (instant free zones, 0 unmount)
+lexfsctl storage drain /dev/nvme0n1 --qos=batch      # evacuate live zones under batch WLM (0 p99 impact)
+lexfsctl storage status                              # shows live_zones remaining -> RETIRED (safe to pull)
+lexfsctl storage retire /dev/nvme0n1                 # cleanly drop retired drive from pool
+lexfsctl storage replace /dev/nvme0n1 /dev/nvme3n1   # local mirror live-zone rebuild
+lexfsctl quota set acme/payments --max-storage 4T    # instant online quota resize (no resize2fs)
+
+# LexPlex 3-16 server cluster (fleet orchestration + cross-server standby resync):
+lexctl storage drain node-1 /dev/nvme0n1 --qos=batch
+lexctl storage replace node-1 /dev/nvme0n1 /dev/nvme3n1 --qos=batch
+lexctl admin org update acme --max-storage 8T        # Raft-replicated org quota update in ~1 ms
+```
+
+---
+
+## 6. Cluster Architecture (`LexPlex`: 3–16 Servers)
+
+LexPlex intentionally refuses shared read-write POSIX network filesystems (NFS, CephFS, distributed lock managers) because distributed locking destroys tail latency and invites split-brain. LexFS preserves that discipline while delivering millisecond failover, zero-knowledge mirroring, and logical dataset management.
+
+### Lease-Fenced Active/Standby Failover (`2–4 ms` Promotion)
+Every replicated dataset stamps its Raft **`lease_generation`** and **`owner_node_id`** directly into its Uberblock. Writes commit to local NVMe plus one synchronous encrypted `LexWire` RTT to the hot standby:
+
+```mermaid
+sequenceDiagram
+    participant App as Stateful Service (Primary)
+    participant N1 as Server 1 LexFS (Owner · gen=7)
+    participant Raft as LexPlex Raft (250 ms Lease)
+    participant N2 as Server 2 LexFS (Hot Standby)
+
+    App->>N1: Commit TXG / Intent Log Write
+    par Local NVMe + Encrypted Sync Mirror
+        N1->>N1: Write AEAD Blobs + SHA-384
+        N1->>N2: Stream Encrypted Delta (LexWire · WLM Tagged · gen=7)
+    end
+    N2-->>N1: Durable ACK on Standby Local NVMe
+    N1-->>App: Commit OK (0 Lost Transactions)
+
+    Note over N1: Abrupt Power Cut (kill -9)
+    Raft->>Raft: Wait Remaining Lease + 20 ms Skew Guard Band
+    Raft->>N2: Promote Dataset (Bump generation = 8)
+    N2->>N2: Flip Active Uberblock to gen=8 (~1-2 ms · No fsck)
+    Note over N2: Standby Now Active Primary (Stale gen=7 Frames Dropped)
+```
+
+### Standby Failure & Resync State Machine (Raft-Fenced Availability)
+A dead standby must never stall a healthy primary — nor ever be promoted later with stale data:
+
+```mermaid
+stateDiagram-v2
+    [*] --> SYNC
+    SYNC --> FAILOVER_PROMOTE: Primary Lost (Lease + 20ms Guard Band, bump gen+1)
+    SYNC --> DEGRADED_SOLO: Standby Timeout (Raft Fences Standby Epoch First)
+    DEGRADED_SOLO --> CATCHUP: Standby Returns (Stream Dirty TXG Deltas Under Batch)
+    CATCHUP --> SYNC: Caught Up to Live TXG (Raft Marks Standby Eligible)
+    FAILOVER_PROMOTE --> DEGRADED_SOLO: Promoted Node Active Solo Until New Standby Joins
+```
+
+- **Never block the primary:** On standby timeout, Raft atomically marks `standby_fenced` (disqualifying the standby from promotion) *before* Primary transitions to `DEGRADED_SOLO` and continues locally.
+- **Deterministic catch-up:** When the standby returns (or a replacement joins), Primary streams encrypted CoW deltas since the last common TXG under `batch` WLM priority (`CATCHUP`), re-entering `SYNC` once Raft verifies zero lag.
+
+### Zero-Knowledge Standbys, Peer Self-Healing & Raft ICF Catalog
+- **Zero-knowledge standbys:** Because every encrypted block is a self-authenticating `AES-256-GCM` blob addressed by `SHA-384(ciphertext_blob)`, a standby stores, verifies, scrubs, and heals blocks **without holding plaintext keys** until promoted.
+- **Plex-wide bit-rot healing:** On single-drive nodes, any `SHA-384` read mismatch fetches the verified block from any Plex peer holding that hash over `LexWire`, rewrites the bad sector, and logs an `FFDC` media event.
+- **Lock-free cross-node immutable snapshots & cluster GDGs:** Any node in the 3–16 server Plex can read an immutable signed snapshot `(dataset_id, txg, merkle_root_sha384)` lock-free for analytics, backups, `LexWatch` forensics, or seeding [LexDB](LEXDB.md) read replicas without touching the primary's I/O queues.
+- **Mainframe ICF Catalog in Raft:** Services declare logical datasets by intent in `lex.yaml` — never `/dev/nvme*` paths or PV/PVCs:
+
+```yaml
+datasets:
+  - name: ledger-data             # scoped to acme/payments/ledger-data
+    block_size: 16K               # homogeneous 16 KiB tear-proof CoW zones (zero RMW)
+    temperature: warm             # isolated from hot logs & cold CAS erase blocks
+    mode: rw                      # standard POSIX byte-stream tree (zero schema lock-in)
+    storage_class: latency-sla    # dedicated ZIL + reserved NVMe queue slots
+    management_class: g-7-daily   # 7 immutable GDG generations, zstd
+    reserved_storage: 64G         # guaranteed floor inside payments quota
+    max_storage: 256G             # hard ceiling (-EDQUOT on breach)
+    replication: sync-standby     # Raft-fenced active/standby over LexWire
+    encryption: team-pqc          # ML-KEM-1024 wrapped, zero-knowledge standby
+```
+
+---
+
+## 7. Clean-Room and Patent Hygiene
+
+Enterprise storage is one of the most heavily patented domains in software. LexFS stays strictly on **pre-2005 public-domain prior art and royalty-free NIST/academic standards**, avoiding active vendor patent thickets while keeping the design small:
+
+| Design Choice | What LexFS deliberately avoids | Clean-room primitive LexFS uses instead |
+|---|---|---|
+| **Encryption & zero-knowledge replication** | ZFS-specific `blkptr_t` IV/MAC-in-parent layouts & proprietary encrypted backup streams | Standard NIST `AES-256-GCM` self-authenticating blobs addressed by `SHA-384(ciphertext_blob)` (Plan 9 Venti 2002 + FIPS 197 / 180-4) |
+| **Deduplication** | General-purpose inline mutable dedup, rolling-hash CDC, & flash dedup indexes | Fixed `64 KiB` `SHA-384` CAS **only** for immutable `mode: cas` trees; direct CoW clones for mutable datasets |
+| **Scan-resistant caching** | Post-2006 multi-tier flash-cache / ARC continuation variants | **`S3-FIFO`** (open academic SOSP 2023) or **`2Q`** (VLDB 1994) partitioned by `(org, team)` |
+| **Cluster failover** | SAN path-switching / HyperSwap protocols & distributed POSIX lock managers | Classic time-bounded leases (1989) + Raft epoch fencing + single-primary delta shipping |
+| **I/O fairness** | Proprietary distributed adaptive array-QoS control loops | Local Hierarchical Weighted Fair Queueing / EEVDF (1989–1995) + static 25% NVMe queue reservation |
+| **Post-quantum crypto** | Non-standard or proprietary lattice schemes | NIST-cleared FIPS 203 (`ML-KEM-1024`), FIPS 204 (`ML-DSA-87`), SP 800-208 (`LMS`/`XMSS`) |
+
+---
+
+## At a Glance: Traditional Linux Storage Stack vs. LexFS
+
+| What matters in production | Traditional Linux (`ext4`/`btrfs` + LUKS + `overlayfs` + Ceph) | LexFS (on [LexKernel](LEXKERNEL.md) & [LexPlex](LEXPLEX.md)) |
+|---|---|---|
+| **On-disk complexity** | Multiple layers, formats, & mount hacks | **1 universal POSIX CoW engine** + 3 schema-free knobs (`block_size`, `temperature`, `mode`) |
+| **Filesystem crash blast radius** | Ring-0 bug panics the entire host | **1 Ring-3 dataset shard** restarts in ms; other orgs & datasets keep running |
+| **Multi-core locking** | Shared VFS / extent / journal locks | **Zero locks** (shared-nothing single-writer CoW B+tree per dataset) |
+| **Multi-org & team QoS / quotas** | Flat cgroups; slow `btrfs qgroups`; easy `ENOSPC` DoS | **Hierarchical `Org → Team → WLM`**, O(1) CoW quotas, guaranteed floors, optional `cap_mbps` |
+| **Container rootfs & RAM** | Tarballs + `overlayfs` + duplicated page cache | **Sub-ms CoW clone** of `mode: cas`, writable rootfs, **`SHARE_RO` by `SHA-384`** |
+| **Database double-writes** | Torn 4 KiB blocks force `full_page_writes` / doublewrite | **Aligned `8K/16K` CoW blocks are tear-proof** + safe `LexRing` read/staging/`raw-volume` leases |
+| **Post-quantum security** | Manual multi-layer retrofits (`dm-crypt`, TPM, KMS, TLS) | **Native CNSA 2.0** (`ML-KEM-1024`, `ML-DSA-87`, `AES-256-GCM`, `SHA-384`) per `(org, team)` |
+| **Cluster failover** | 10–45 s cold recovery or distributed POSIX lock manager | **`2–4 ms` Uberblock promotion** + `SYNC → DEGRADED_SOLO → CATCHUP` state machine |
+| **Disk replacement & expansion** | Maintenance windows, `resize2fs`, or latency-spiking rebuilds | **Live NVMe add / `batch` zone drain / retire & ~1 ms quota resize (0 downtime)** |
+| **Decades-scale longevity** | Forklift upgrades, long `fsck`, 80%-full aging cliff | **Live shard hot-swap, lazy cipher migration, O(1) mount, monotonic WORM, `batch` scrub** |
+| **Idle disk wear** | Periodic journal commits & `atime` churn | **0 idle IOPS** (strictly event-driven flush) |
+
+---
+
+## 8. Relationship to `ext4` and `btrfs`
+
+LexFS does not replace Linux disk interoperability — it builds directly on the Ring-3 VFS foundation already underway:
+
+- **`ext4` (`lexfsd`, shipped today):** Keeps existing Linux root disks and USB sticks mountable seamlessly across LexKernel and Linux.
+- **`btrfs` (port in progress):** Adds Linux-compatible CoW snapshots/compression and drives the Ring-3 VFS ABI generalization (`lexfs.lxl`, multi-mount, dynamic `statfs`, CoW hooks) that LexFS will also run on.
+- **LexFS (Phased Rollout):**
+  1. **Phase 1 — Standalone Core (`~15–20K LOC`):** One universal Ring-3 CoW B+tree shard over `LexFS` + `LexRing`, `orgId` + `teamId` in Ring-0 `ServiceCtx`/`diskq.lxl`, homogeneous `16 MiB` versioned zones (`block_size` / `temperature` / `mode`), per-class Intent Logs with group commit, location-independent `SHA-384` Merkle tree, CNSA 2.0 `ML-KEM-1024` / `AES-256-GCM` envelopes, `(org, team)` `S3-FIFO` cache, O(1) single-origin quotas, and `mode: cas` writable container clones with content-hash `SHARE_RO`.
+  2. **Phase 2 — Decades Longevity & Zero-Downtime Media Ops:** Per-zone `rmap` compaction + frozen-snapshot remap, SLC-cache latency-feedback `batch` pacing, online device `add`/`drain`/`retire` + local mirror `replace` (`lexfsctl`), live Ring-3 shard hot-swap, monotonic-clock WORM + GDGs, Atomic System Environments (`beadm` × ~1 ms hot-swap), and Aged-Disk + NVMe write-reorder CI gates.
+  3. **Phase 3 — `LexPlex` Cluster Storage (`~40–55K LOC` total):** Signed `OrgGrant` + `org_admin` budget delegation in Raft, ICF Dataset Catalog (`<org>/<team>/<dataset>`), lease-fenced `generation` Uberblocks, `SYNC → DEGRADED_SOLO → CATCHUP` encrypted `LexWire` mirroring (`2–4 ms` failover), lock-free cross-node snapshots, and Plex-wide Merkle self-healing.

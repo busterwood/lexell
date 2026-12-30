@@ -2247,6 +2247,45 @@ static inline rt_v2di rt_aes256_step2(rt_v2di k, rt_v2di kg) {
 }
 
 __attribute__((target("aes,pclmul,ssse3,sse4.1")))
+static inline void rt_zeroize(void* p, size_t n) {
+    volatile uint8_t* vp = (volatile uint8_t*)p;
+    for (size_t i = 0; i < n; i++) vp[i] = 0;
+    __asm__ volatile("" : : "r"(p) : "memory");
+}
+void lxllib_zeroize(void* p, int64_t n) {
+    if (!p || n <= 0) return;
+    rt_zeroize(p, (size_t)n);
+}
+void lxllib_zeroize_u32(uint32_t* p, int64_t n) {
+    if (!p || n <= 0) return;
+    rt_zeroize(p, (size_t)n * 4);
+}
+void lxllib_zeroize_u64(uint64_t* p, int64_t n) {
+    if (!p || n <= 0) return;
+    rt_zeroize(p, (size_t)n * 8);
+}
+void lxllib_zeroize_i32(int32_t* p, int64_t n) {
+    if (!p || n <= 0) return;
+    rt_zeroize(p, (size_t)n * 4);
+}
+
+__attribute__((target("aes,pclmul,ssse3,sse4.1")))
+static inline void rt_aes192_step(rt_v2di* a, rt_v2di* b, rt_v2di kg) {
+    rt_v2di k1 = *a;
+    rt_v2di k2 = *b;
+    rt_v2di t1 = (rt_v2di)__builtin_ia32_pshufd((rt_v4si)kg, 0x55);
+    k1 ^= __builtin_ia32_pslldqi128(k1, 32);
+    k1 ^= __builtin_ia32_pslldqi128(k1, 32);
+    k1 ^= __builtin_ia32_pslldqi128(k1, 32);
+    k1 ^= t1;
+    rt_v2di t2 = (rt_v2di)__builtin_ia32_pshufd((rt_v4si)k1, 0xff);
+    k2 ^= __builtin_ia32_pslldqi128(k2, 32);
+    k2 ^= t2;
+    *a = k1;
+    *b = k2;
+}
+
+__attribute__((target("aes,pclmul,ssse3,sse4.1")))
 static int64_t rt_aes_expand_enc(const uint8_t* key, int64_t key_len, uint8_t* rk_out, int64_t* rounds_out) {
     if (key_len == 16) {
         *rounds_out = 10;
@@ -2262,6 +2301,26 @@ static int64_t rt_aes_expand_enc(const uint8_t* key, int64_t key_len, uint8_t* r
         k = rt_aes128_step(k, __builtin_ia32_aeskeygenassist128(k, 0x80)); rt_storeu128(rk_out + 8 * 16, (rt_v4si)k);
         k = rt_aes128_step(k, __builtin_ia32_aeskeygenassist128(k, 0x1b)); rt_storeu128(rk_out + 9 * 16, (rt_v4si)k);
         k = rt_aes128_step(k, __builtin_ia32_aeskeygenassist128(k, 0x36)); rt_storeu128(rk_out + 10 * 16, (rt_v4si)k);
+        return 1;
+    } else if (key_len == 24) {
+        *rounds_out = 12;
+        rt_v2di k1 = (rt_v2di)rt_loadu128(key);
+        uint8_t tail[16];
+        __builtin_memset(tail, 0, 16);
+        __builtin_memcpy(tail, key + 16, 8);
+        rt_v2di k2 = (rt_v2di)rt_loadu128(tail);
+        rt_zeroize(tail, sizeof(tail));
+        uint64_t lo2 = 0;
+        rt_storeu128(rk_out + 0, (rt_v4si)k1); __builtin_memcpy(&lo2, &k2, 8); __builtin_memcpy(rk_out + 16, &lo2, 8);
+        rt_aes192_step(&k1, &k2, __builtin_ia32_aeskeygenassist128(k2, 0x01)); rt_storeu128(rk_out + 24, (rt_v4si)k1); __builtin_memcpy(&lo2, &k2, 8); __builtin_memcpy(rk_out + 40, &lo2, 8);
+        rt_aes192_step(&k1, &k2, __builtin_ia32_aeskeygenassist128(k2, 0x02)); rt_storeu128(rk_out + 48, (rt_v4si)k1); __builtin_memcpy(&lo2, &k2, 8); __builtin_memcpy(rk_out + 64, &lo2, 8);
+        rt_aes192_step(&k1, &k2, __builtin_ia32_aeskeygenassist128(k2, 0x04)); rt_storeu128(rk_out + 72, (rt_v4si)k1); __builtin_memcpy(&lo2, &k2, 8); __builtin_memcpy(rk_out + 88, &lo2, 8);
+        rt_aes192_step(&k1, &k2, __builtin_ia32_aeskeygenassist128(k2, 0x08)); rt_storeu128(rk_out + 96, (rt_v4si)k1); __builtin_memcpy(&lo2, &k2, 8); __builtin_memcpy(rk_out + 112, &lo2, 8);
+        rt_aes192_step(&k1, &k2, __builtin_ia32_aeskeygenassist128(k2, 0x10)); rt_storeu128(rk_out + 120, (rt_v4si)k1); __builtin_memcpy(&lo2, &k2, 8); __builtin_memcpy(rk_out + 136, &lo2, 8);
+        rt_aes192_step(&k1, &k2, __builtin_ia32_aeskeygenassist128(k2, 0x20)); rt_storeu128(rk_out + 144, (rt_v4si)k1); __builtin_memcpy(&lo2, &k2, 8); __builtin_memcpy(rk_out + 160, &lo2, 8);
+        rt_aes192_step(&k1, &k2, __builtin_ia32_aeskeygenassist128(k2, 0x40)); rt_storeu128(rk_out + 168, (rt_v4si)k1); __builtin_memcpy(&lo2, &k2, 8); __builtin_memcpy(rk_out + 184, &lo2, 8);
+        rt_aes192_step(&k1, &k2, __builtin_ia32_aeskeygenassist128(k2, 0x80)); rt_storeu128(rk_out + 192, (rt_v4si)k1);
+        rt_zeroize(&lo2, sizeof(lo2));
         return 1;
     } else if (key_len == 32) {
         *rounds_out = 14;
@@ -2285,6 +2344,15 @@ static int64_t rt_aes_expand_enc(const uint8_t* key, int64_t key_len, uint8_t* r
         return 1;
     }
     return 0;
+}
+
+__attribute__((target("aes,pclmul,ssse3,sse4.1")))
+static inline rt_v2di rt_aes_dec1(const uint8_t* rk, int64_t rounds, rt_v2di b) {
+    b ^= (rt_v2di)rt_loadu128(rk);
+    for (int64_t r = 1; r < rounds; r++) {
+        b = __builtin_ia32_aesdec128(b, (rt_v2di)rt_loadu128(rk + r * 16));
+    }
+    return __builtin_ia32_aesdeclast128(b, (rt_v2di)rt_loadu128(rk + rounds * 16));
 }
 
 __attribute__((target("aes,pclmul,ssse3,sse4.1")))
@@ -2444,6 +2512,7 @@ static void rt_aes_ctr_crypt(const uint8_t* rk, int64_t rounds, rt_v4si ctr_le,
         uint8_t mask[16];
         rt_storeu128(mask, (rt_v4si)ks);
         for (int64_t i = off; i < len; i++) dst[i] = src[i] ^ mask[i - off];
+        rt_zeroize(mask, sizeof(mask));
     }
 }
 
@@ -2457,12 +2526,40 @@ int64_t lxllib_aes_init_enc(const uint8_t* key, int64_t key_len, uint8_t* rk_out
 }
 
 __attribute__((target("aes,pclmul,ssse3,sse4.1")))
+int64_t lxllib_aes_init_dec(const uint8_t* key, int64_t key_len, uint8_t* rk_out) {
+    if (!rt_has_aesni()) return 0;
+    int64_t rounds = 0;
+    uint8_t enc[240];
+    if (!rt_aes_expand_enc(key, key_len, enc, &rounds)) return 0;
+    rt_storeu128(rk_out, rt_loadu128(enc + rounds * 16));
+    for (int64_t r = 1; r < rounds; r++) {
+        rt_v2di inv = __builtin_ia32_aesimc128((rt_v2di)rt_loadu128(enc + (rounds - r) * 16));
+        rt_storeu128(rk_out + r * 16, (rt_v4si)inv);
+    }
+    rt_storeu128(rk_out + rounds * 16, rt_loadu128(enc));
+    __builtin_memcpy(rk_out + 240, &rounds, 8);
+    rt_zeroize(enc, sizeof(enc));
+    return 1;
+}
+
+__attribute__((target("aes,pclmul,ssse3,sse4.1")))
 int64_t lxllib_aes_enc_block(const uint8_t* rk_state, const uint8_t* src, uint8_t* dst) {
     if (!rt_has_aesni()) return 0;
     int64_t rounds = 0;
     __builtin_memcpy(&rounds, rk_state + 240, 8);
-    if (rounds != 10 && rounds != 14) return 0;
+    if (rounds != 10 && rounds != 12 && rounds != 14) return 0;
     rt_v2di out = rt_aes_enc1(rk_state, rounds, (rt_v2di)rt_loadu128(src));
+    rt_storeu128(dst, (rt_v4si)out);
+    return 1;
+}
+
+__attribute__((target("aes,pclmul,ssse3,sse4.1")))
+int64_t lxllib_aes_dec_block(const uint8_t* rk_state, const uint8_t* src, uint8_t* dst) {
+    if (!rt_has_aesni()) return 0;
+    int64_t rounds = 0;
+    __builtin_memcpy(&rounds, rk_state + 240, 8);
+    if (rounds != 10 && rounds != 12 && rounds != 14) return 0;
+    rt_v2di out = rt_aes_dec1(rk_state, rounds, (rt_v2di)rt_loadu128(src));
     rt_storeu128(dst, (rt_v4si)out);
     return 1;
 }
@@ -2496,7 +2593,7 @@ int64_t lxllib_aes_gcm_seal(const uint8_t* state, const uint8_t* nonce,
     if (!rt_has_aesni()) return 0;
     int64_t rounds = 0;
     __builtin_memcpy(&rounds, state + 240, 8);
-    if (rounds != 10 && rounds != 14) return 0;
+    if (rounds != 10 && rounds != 12 && rounds != 14) return 0;
 
     uint8_t j0_bytes[16];
     for (int i = 0; i < 12; i++) j0_bytes[i] = nonce[i];
@@ -2505,6 +2602,7 @@ int64_t lxllib_aes_gcm_seal(const uint8_t* state, const uint8_t* nonce,
 
     j0_bytes[12] = 2; j0_bytes[13] = 0; j0_bytes[14] = 0; j0_bytes[15] = 0;
     rt_v4si ctr_le = rt_loadu128(j0_bytes);
+    rt_zeroize(j0_bytes, sizeof(j0_bytes));
 
     if (pt_len > 0) rt_aes_ctr_crypt(state, rounds, ctr_le, pt, dst, pt_len);
 
@@ -2529,7 +2627,7 @@ int64_t lxllib_aes_gcm_open(const uint8_t* state, const uint8_t* nonce,
     if (!rt_has_aesni()) return 0;
     int64_t rounds = 0;
     __builtin_memcpy(&rounds, state + 240, 8);
-    if (rounds != 10 && rounds != 14) return 0;
+    if (rounds != 10 && rounds != 12 && rounds != 14) return 0;
 
     uint8_t j0_bytes[16];
     for (int i = 0; i < 12; i++) j0_bytes[i] = nonce[i];
@@ -2547,10 +2645,14 @@ int64_t lxllib_aes_gcm_open(const uint8_t* state, const uint8_t* nonce,
     rt_v2di calc = (rt_v2di)__builtin_ia32_pshufb128((rt_v16qi)y, bswap) ^ tag_mask;
     rt_v2di exp  = (rt_v2di)rt_loadu128(tag);
     uint32_t eq  = (uint32_t)__builtin_ia32_pmovmskb128(__builtin_ia32_pcmpeqb128((rt_v16qi)calc, (rt_v16qi)exp));
-    if (eq != 0xffffu) return -1;
+    if (eq != 0xffffu) {
+        rt_zeroize(j0_bytes, sizeof(j0_bytes));
+        return -1;
+    }
 
     j0_bytes[12] = 2; j0_bytes[13] = 0; j0_bytes[14] = 0; j0_bytes[15] = 0;
     rt_v4si ctr_le = rt_loadu128(j0_bytes);
+    rt_zeroize(j0_bytes, sizeof(j0_bytes));
     if (ct_len > 0) rt_aes_ctr_crypt(state, rounds, ctr_le, ct, dst, ct_len);
     return 1;
 }
@@ -2570,6 +2672,10 @@ int64_t lxllib_peek_i32(const void* p, int64_t i) { return ((const int32_t*)p)[i
 void lxllib_poke_i32(void* p, int64_t i, int64_t v) { ((int32_t*)p)[i] = (int32_t)v; }
 void* lxllib_peek_ptr(const void* p, int64_t i) { return ((void* const*)p)[i]; }
 void lxllib_poke_ptr(void* p, int64_t i, void* q) { ((void**)p)[i] = q; }
+int64_t lxllib_peek_i64(const void* p, int64_t i) { return ((const int64_t*)p)[i]; }
+void lxllib_poke_i64(void* p, int64_t i, int64_t v) { ((int64_t*)p)[i] = v; }
+uint64_t lxllib_peek_u64(const void* p, int64_t i) { return ((const uint64_t*)p)[i]; }
+void lxllib_poke_u64(void* p, int64_t i, uint64_t v) { ((uint64_t*)p)[i] = v; }
 void lxllib_copy_in(void* dst, int64_t at, const void* src, int64_t n) { memcpy((char*)dst + at, src, (size_t)n); }
 void lxllib_copy_out(void* dst, const void* src, int64_t at, int64_t n) { memcpy(dst, (const char*)src + at, (size_t)n); }
 typedef int64_t (*lxllib_jit4_fn)(void*, void*, void*, int64_t);
@@ -2578,6 +2684,8 @@ int64_t lxllib_call_jit4(const void* code, void* a0, void* a1, void* a2, int64_t
 }
 int64_t lxllib_ptr_addr(const void* p) { return (int64_t)(uintptr_t)p; }
 int64_t lxllib_bytes_addr(const void* p) { return (int64_t)(uintptr_t)p; }
+int64_t lxllib_i32_addr(const void* p) { return (int64_t)(uintptr_t)p; }
+int64_t lxllib_u32_addr(const void* p) { return (int64_t)(uintptr_t)p; }
 extern double sin(double), cos(double), pow(double, double), tan(double), log(double), exp(double), atan2(double, double);
 int64_t lxllib_math_fn_addr(int64_t which) {
     switch (which) {
@@ -5958,7 +6066,12 @@ int64_t lxllib_win_root_certs(uint8_t* dst, int64_t cap) {
     if (cap < 0) return -22;
     typedef void* (WINAPI* rt_cert_open_fn)(void*, const uint16_t*);
     typedef const rt_cert_ctx* (WINAPI* rt_cert_enum_fn)(void*, const rt_cert_ctx*);
+    typedef const rt_cert_ctx* (WINAPI* rt_cert_find_fn)(void*, uint32_t, uint32_t, uint32_t, const void*, const rt_cert_ctx*);
+    typedef int32_t (WINAPI* rt_cert_free_fn)(const rt_cert_ctx*);
     typedef int32_t (WINAPI* rt_cert_close_fn)(void*, uint32_t);
+    typedef int32_t (WINAPI* rt_cert_get_prop_fn)(const rt_cert_ctx*, uint32_t, void*, uint32_t*);
+    typedef int32_t (WINAPI* rt_cert_get_eku_fn)(const rt_cert_ctx*, uint32_t, void*, uint32_t*);
+    typedef struct { uint32_t cUsageIdentifier; const char** rgpszUsageIdentifier; } rt_ctl_usage;
     /* LOAD_LIBRARY_SEARCH_SYSTEM32 (0x800) prevents DLL search-order hijacking */
     void* c32 = LoadLibraryExA("crypt32.dll", 0, 0x00000800u);
     if (!c32) {
@@ -5973,18 +6086,65 @@ int64_t lxllib_win_root_certs(uint8_t* dst, int64_t cap) {
     if (!c32) return -2;
     rt_cert_open_fn pOpen = (rt_cert_open_fn)(void*)GetProcAddress(c32, "CertOpenSystemStoreW");
     rt_cert_enum_fn pEnum = (rt_cert_enum_fn)(void*)GetProcAddress(c32, "CertEnumCertificatesInStore");
+    rt_cert_find_fn pFind = (rt_cert_find_fn)(void*)GetProcAddress(c32, "CertFindCertificateInStore");
+    rt_cert_free_fn pFree = (rt_cert_free_fn)(void*)GetProcAddress(c32, "CertFreeCertificateContext");
     rt_cert_close_fn pClose = (rt_cert_close_fn)(void*)GetProcAddress(c32, "CertCloseStore");
+    rt_cert_get_prop_fn pGetProp = (rt_cert_get_prop_fn)(void*)GetProcAddress(c32, "CertGetCertificateContextProperty");
+    rt_cert_get_eku_fn pGetEku = (rt_cert_get_eku_fn)(void*)GetProcAddress(c32, "CertGetEnhancedKeyUsage");
     if (!pOpen || !pEnum || !pClose) { FreeLibrary(c32); return -2; }
     static const uint16_t root_name[5] = {'R', 'O', 'O', 'T', 0};
+    static const uint16_t dis_name[11] = {'D', 'i', 's', 'a', 'l', 'l', 'o', 'w', 'e', 'd', 0};
     void* store = pOpen(0, root_name);
     if (!store) { FreeLibrary(c32); return -2; }
+    void* dis_store = pOpen(0, dis_name);
     int64_t need = 0;
     const rt_cert_ctx* ctx = 0;
     while ((ctx = pEnum(store, ctx)) != 0) {
         if ((ctx->dwCertEncodingType & 1u) == 0 || !ctx->pbCertEncoded || ctx->cbCertEncoded == 0) continue;
+        /* Skip roots present in the Windows Disallowed store (CERT_FIND_EXISTING = 0x000D0000). */
+        if (dis_store && pFind) {
+            const rt_cert_ctx* hit = pFind(dis_store, 1u, 0, 0x000D0000u, ctx, 0);
+            if (hit) {
+                if (pFree) pFree(hit);
+                continue;
+            }
+        }
+        /* Skip roots carrying CERT_DISALLOWED_FILETIME_PROP_ID (104). */
+        if (pGetProp) {
+            uint8_t ft[8];
+            uint32_t ft_len = 8;
+            if (pGetProp(ctx, 104u, ft, &ft_len)) continue;
+        }
+        /* Respect Windows CTL root EKU restrictions (CERT_FIND_PROP_ONLY_ENHKEY_USAGE_FLAG = 4). */
+        if (pGetEku) {
+            uint32_t cb = 0;
+            if (pGetEku(ctx, 4u, 0, &cb) && cb >= sizeof(rt_ctl_usage) && cb <= 8192u) {
+                uint8_t eku_buf[8192];
+                if (pGetEku(ctx, 4u, eku_buf, &cb)) {
+                    const rt_ctl_usage* u = (const rt_ctl_usage*)eku_buf;
+                    if (u->cUsageIdentifier == 0) {
+                        /* Empty EKU property (with GetLastError != CRYPT_E_NOT_FOUND 0x80092004) disables all usages. */
+                        if (GetLastError() != 0x80092004u) continue;
+                    } else {
+                        int ok_tls = 0;
+                        static const char srv_oid[] = "1.3.6.1.5.5.7.3.1";
+                        for (uint32_t i = 0; i < u->cUsageIdentifier; i++) {
+                            const char* s = u->rgpszUsageIdentifier[i];
+                            if (!s) continue;
+                            uint32_t j = 0;
+                            while (srv_oid[j] && s[j] == srv_oid[j]) j++;
+                            if (srv_oid[j] == 0 && s[j] == 0) { ok_tls = 1; break; }
+                        }
+                        if (!ok_tls) continue;
+                    }
+                }
+            }
+        }
         uint32_t n = ctx->cbCertEncoded;
         int64_t entry = 4 + (int64_t)n;
         if (need > 0x7fffffffffffffffLL - entry) {
+            if (pFree) pFree(ctx);
+            if (dis_store) pClose(dis_store, 0);
             pClose(store, 0);
             FreeLibrary(c32);
             return -75;
@@ -5998,6 +6158,7 @@ int64_t lxllib_win_root_certs(uint8_t* dst, int64_t cap) {
         }
         need += entry;
     }
+    if (dis_store) pClose(dis_store, 0);
     pClose(store, 0);
     FreeLibrary(c32);
     return need;

@@ -13,6 +13,7 @@
 
 import "crypto_hash" as ch
 import "crypto_hybrid" as hyb
+import "crypto_sym" as cs
 import "ffi"
 import "fs"
 import "io"
@@ -43,15 +44,21 @@ const AF_INET: i32      = 2
 const SOCK_STREAM: i32  = 1
 const SOL_SOCKET: i32   = 1
 const SO_REUSEADDR: i32 = 2
+const SO_RCVTIMEO: i32  = 20
+const SO_SNDTIMEO: i32  = 21
 const IPPROTO_TCP: i32  = 6
 const TCP_NODELAY: i32  = 1
 const EINTR: int        = 4
 const O_RDONLY: i32     = 0
 const O_WRONLY: i32     = 1
+const O_SECRET_NEW: i32 = 0x200c1 // O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW
 
 const MAX_CMD_BYTES: int = 65536
 const MAX_SIG_BYTES: int = 16384
+const MAX_KEM_BYTES: int = 4096
 const MAX_OUT_BYTES: int = 1048576
+const MAX_CLOCK_SKEW_SEC: int = 300
+const SOCK_TIMEOUT_SEC: int = 15
 
 // ---- Little-endian & integer helpers
 
@@ -187,6 +194,124 @@ fn setSockOptInt(fd: i32, level: i32, opt: i32, val: int) {
     let _rc = cSetsockopt(fd, level, opt, &buf, 4)
 }
 
+fn setSockTimeout(fd: i32, secs: int) {
+    var tv: []byte = array(16, byte(0))
+    putU64LE(mut &tv, 0, secs)
+    let _r1 = cSetsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, 16)
+    let _r2 = cSetsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, 16)
+}
+
+fn writeSecretFileAtomic(dstPath: &str, data: &[byte]): Result[Unit, str] {
+    let suf = match ch.randomBytes(8) {
+        Ok(b) { hyb.encodeHex(&b) }
+        Err(_) { os.pid().toStr() + "-" + time.monotonicNs().toStr() }
+    }
+    let tmp = dstPath + ".tmp-" + suf
+    let fd = cOpen(&tmp, O_SECRET_NEW, i32(384)) // 0600 from creation
+    if fd < i32(0) {
+        return Err("cannot create secret file " + tmp)
+    }
+    if !writeAll(fd, data) {
+        let _c = cClose(fd)
+        let _r = fs.remove(&tmp)
+        return Err("cannot write secret file " + tmp)
+    }
+    let _c = cClose(fd)
+    match fs.rename(&tmp, dstPath) {
+        Ok(_) { return Ok(Unit{}) }
+        Err(e) {
+            let _r = fs.remove(&tmp)
+            return Err("cannot rename secret file " + dstPath + ": " + e.toStr())
+        }
+    }
+}
+
+fn profileByte(profile: hyb.CryptoProfile): byte {
+    return match profile {
+        hyb.CryptoProfile.HybridPqc { byte(1) }
+        hyb.CryptoProfile.Cnsa2Strict { byte(2) }
+    }
+}
+
+fn buildHostTranscript(prof: byte, srvTs: int, nonce: &[byte], kemPk: &[byte]): []byte {
+    var m: []byte = withCapacity(10 + 1 + 8 + 32 + len(kemPk))
+    appendSlice(mut &m, "LXRM2-SRV:".bytes())
+    append(mut &m, prof)
+    appendU64LE(mut &m, srvTs)
+    appendSlice(mut &m, nonce)
+    appendSlice(mut &m, kemPk)
+    return m
+}
+
+fn buildSessionTranscriptHash(prof: byte, srvTs: int, nonce: &[byte], kemPk: &[byte], kemCt: &[byte]): []byte {
+    var h = ch.newHasher(ch.HashAlg.Sha384)
+    h.update("LXRM2-SESSION:".bytes())
+    h.update(&[prof])
+    var tsBuf = array(8, byte(0))
+    putU64LE(mut &tsBuf, 0, srvTs)
+    h.update(&tsBuf)
+    h.update(nonce)
+    h.update(kemPk)
+    h.update(kemCt)
+    return h.finish()
+}
+
+type SessionKeys = record {
+    reqKey: []byte
+    reqNonce: []byte
+    respKey: []byte
+    respNonce: []byte
+}
+
+fn deriveSessionKeys(sharedKey: &[byte], th: &[byte]): SessionKeys {
+    let prk = ch.hkdfExtract(ch.HashAlg.Sha384, th, sharedKey)
+    let reqKey = ch.hkdfExpand(ch.HashAlg.Sha384, &prk, "lxrm2-req-key".bytes(), 32).unwrap()
+    let reqNonce = ch.hkdfExpand(ch.HashAlg.Sha384, &prk, "lxrm2-req-iv".bytes(), 12).unwrap()
+    let respKey = ch.hkdfExpand(ch.HashAlg.Sha384, &prk, "lxrm2-resp-key".bytes(), 32).unwrap()
+    let respNonce = ch.hkdfExpand(ch.HashAlg.Sha384, &prk, "lxrm2-resp-iv".bytes(), 12).unwrap()
+    var prkMut = prk
+    ch.zeroize(mut &prkMut)
+    return SessionKeys{reqKey: reqKey, reqNonce: reqNonce, respKey: respKey, respNonce: respNonce}
+}
+
+fn (sk: mut &SessionKeys) zeroize() {
+    ch.zeroize(mut &sk.reqKey)
+    ch.zeroize(mut &sk.reqNonce)
+    ch.zeroize(mut &sk.respKey)
+    ch.zeroize(mut &sk.respNonce)
+}
+
+fn buildCanonicalMsg(th: &[byte], cmdBytes: &[byte]): []byte {
+    var msg: []byte = withCapacity(10 + len(th) + 4 + len(cmdBytes))
+    appendSlice(mut &msg, "LXRM2-REQ:".bytes())
+    appendSlice(mut &msg, th)
+    appendU32LE(mut &msg, len(cmdBytes))
+    appendSlice(mut &msg, cmdBytes)
+    return msg
+}
+
+fn sendEncryptedResponse(fd: i32, sk: &SessionKeys, th: &[byte], exitCode: int, outText: &str): bool {
+    let ob = outText.bytes()
+    var plain: []byte = array(8 + len(ob), byte(0))
+    putI32LE(mut &plain, 0, exitCode)
+    putI32LE(mut &plain, 4, len(ob))
+    for i in 0..len(ob) { plain[8 + i] = ob[i] }
+    var gcm = match cs.newAesGcm(&sk.respKey) {
+        Ok(g) { g }
+        Err(_) { return false }
+    }
+    var ct = array(len(plain), byte(0))
+    var tag = array(16, byte(0))
+    let sr = gcm.seal(&sk.respNonce, th, &plain, mut &ct, mut &tag)
+    gcm.zeroize()
+    if sr.isErr() { return false }
+    var hdr = array(4, byte(0))
+    putI32LE(mut &hdr, 0, len(ct))
+    if !writeAll(fd, &hdr) { return false }
+    if len(ct) > 0 && !writeAll(fd, &ct) { return false }
+    return writeAll(fd, &tag)
+}
+
 fn readExact(fd: i32, buf: mut &[byte], n: int): bool {
     var off = 0
     while off < n {
@@ -256,27 +381,6 @@ fn loadPublicKey(profile: hyb.CryptoProfile, pubPath: &str): Result[[]byte, str]
         return Err("public key size mismatch for suite " + hyb.suiteName(suite))
     }
     return Ok(raw)
-}
-
-fn buildCanonicalMsg(nonce: &[byte], srvTs: int, cmdBytes: &[byte]): []byte {
-    var msg: []byte = withCapacity(32 + 8 + 4 + len(cmdBytes))
-    appendSlice(mut &msg, nonce)
-    appendU64LE(mut &msg, srvTs)
-    appendU32LE(mut &msg, len(cmdBytes))
-    appendSlice(mut &msg, cmdBytes)
-    return msg
-}
-
-fn sendResponse(fd: i32, exitCode: int, outText: &str): bool {
-    let ob = outText.bytes()
-    var hdr: []byte = array(8, byte(0))
-    putI32LE(mut &hdr, 0, exitCode)
-    putI32LE(mut &hdr, 4, len(ob))
-    if !writeAll(fd, &hdr) { return false }
-    if len(ob) > 0 {
-        return writeAll(fd, ob)
-    }
-    return true
 }
 
 // ---- Command execution
@@ -506,16 +610,18 @@ fn cmdKeygen(args: &[]str): int {
         eprintln("lexremote keygen: " + seedRes.unwrapErr())
         return 1
     }
-    let seed = seedRes.unwrap()
+    var seed = seedRes.unwrap()
     let keyRes = hyb.hybridKeygenFromSeed(suite, &seed)
     if keyRes.isErr() {
+        ch.zeroize(mut &seed)
         eprintln("lexremote keygen: " + keyRes.unwrapErr())
         return 1
     }
-    let key = keyRes.unwrap()
+    var key = keyRes.unwrap()
     var keyBlob: []byte = withCapacity(65)
     append(mut &keyBlob, suite)
     appendSlice(mut &keyBlob, &seed)
+    ch.zeroize(mut &seed)
 
     let keyPath = outPrefix + ".key"
     let pubPath = outPrefix + ".pub"
@@ -523,21 +629,22 @@ fn cmdKeygen(args: &[]str): int {
     if len(parentDir) > 0 && parentDir != "." {
         let mk = fs.mkdirAll(&parentDir)
         if mk.isErr() {
+            ch.zeroize(mut &keyBlob)
+            key.zeroize()
             eprintln("lexremote keygen: cannot create directory " + parentDir + ": " + mk.unwrapErr().toStr())
             return 1
         }
     }
-    let kw = fs.writeAtomic(&keyPath, &(hyb.encodeHex(&keyBlob) + "\n"))
+    let keyHex = hyb.encodeHex(&keyBlob) + "\n"
+    let kw = writeSecretFileAtomic(&keyPath, keyHex.bytes())
+    ch.zeroize(mut &keyBlob)
     if kw.isErr() {
-        eprintln("lexremote keygen: cannot write " + keyPath + ": " + kw.unwrapErr().toStr())
-        return 1
-    }
-    let cm = fs.chmod(&keyPath, 384) // 0600
-    if cm.isErr() {
-        eprintln("lexremote keygen: cannot chmod " + keyPath + " to 0600: " + cm.unwrapErr().toStr())
+        key.zeroize()
+        eprintln("lexremote keygen: " + kw.unwrapErr())
         return 1
     }
     let pk = key.pkBytes()
+    key.zeroize()
     let pw = fs.writeAtomic(&pubPath, &(hyb.encodeHex(&pk) + "\n"))
     if pw.isErr() {
         eprintln("lexremote keygen: cannot write " + pubPath + ": " + pw.unwrapErr().toStr())
@@ -547,73 +654,131 @@ fn cmdKeygen(args: &[]str): int {
     return 0
 }
 
-fn handleConn(fd: i32, profile: hyb.CryptoProfile, authorizedPub: &[byte]): bool {
+fn formatPeerIpv4(peerSa: &[byte]): str {
+    if len(peerSa) < 8 { return "unknown" }
+    let ip = (int(peerSa[4]) << 24) | (int(peerSa[5]) << 16) | (int(peerSa[6]) << 8) | int(peerSa[7])
+    return formatIpv4(ip)
+}
+
+fn handleConn(fd: i32, peerIpStr: &str, profile: hyb.CryptoProfile, authorizedPub: &[byte], hostKeyOpt: &Option[hyb.HybridSigningKey]): bool {
     setSockOptInt(fd, IPPROTO_TCP, TCP_NODELAY, 1)
+    setSockTimeout(fd, SOCK_TIMEOUT_SEC)
+
     let nonceRes = ch.randomBytes(32)
-    if nonceRes.isErr() {
-        let _s = sendResponse(fd, 1, "AUTH_DENIED\n")
-        return false
-    }
+    if nonceRes.isErr() { return false }
     let nonce = nonceRes.unwrap()
     let srvTs = time.unixSeconds()
+    let prof = profileByte(profile)
 
-    // 1. Send challenge: "LXRM1" (5B) + srv_ts (8B LE) + nonce (32B)
-    var chal: []byte = array(45, byte(0))
-    chal[0] = byte(76) // 'L'
-    chal[1] = byte(88) // 'X'
-    chal[2] = byte(82) // 'R'
-    chal[3] = byte(77) // 'M'
-    chal[4] = byte(49) // '1'
-    putU64LE(mut &chal, 5, srvTs)
-    for i in 0..32 {
-        chal[13 + i] = nonce[i]
+    var kemKp = match hyb.hybridKemKeygen(profile.kemSuite()) {
+        Ok(k) { k }
+        Err(_) { return false }
     }
-    if !writeAll(fd, &chal) { return false }
+    let kemPk = kemKp.pkBytes()
 
-    // 2. Receive cmd_len(4B LE) || cmd_bytes || sig_len(4B LE) || sig_bytes
+    var hostSig: []byte = []
+    match hostKeyOpt {
+        Some(hk) {
+            let hMsg = buildHostTranscript(prof, srvTs, &nonce, &kemPk)
+            match hk.sign(&hMsg, hyb.CTX_REMOTE) {
+                Ok(sg) { hostSig = sg }
+                Err(_) { kemKp.zeroize(); return false }
+            }
+        }
+        None {}
+    }
+
+    // 1. Send ServerHello: "LXRM2" (5B) || profile(1B) || srv_ts(8B) || nonce(32B) || kem_pk_len(4B) || kem_pk || host_sig_len(4B) || host_sig
+    var hello: []byte = withCapacity(5 + 1 + 8 + 32 + 4 + len(kemPk) + 4 + len(hostSig))
+    appendSlice(mut &hello, "LXRM2".bytes())
+    append(mut &hello, prof)
+    appendU64LE(mut &hello, srvTs)
+    appendSlice(mut &hello, &nonce)
+    appendU32LE(mut &hello, len(kemPk))
+    appendSlice(mut &hello, &kemPk)
+    appendU32LE(mut &hello, len(hostSig))
+    appendSlice(mut &hello, &hostSig)
+    if !writeAll(fd, &hello) {
+        kemKp.zeroize()
+        return false
+    }
+
+    // 2. Receive ClientKEM + AEAD-encrypted request: kem_ct_len(4B) || kem_ct || ct_len(4B) || ct || tag(16B)
     var lenBuf: []byte = array(4, byte(0))
-    if !readExact(fd, mut &lenBuf, 4) {
-        let _s = sendResponse(fd, 1, "AUTH_DENIED\n")
-        return false
-    }
-    let cmdLen = getU32LE(&lenBuf, 0)
-    if cmdLen <= 0 || cmdLen > MAX_CMD_BYTES {
-        let _s = sendResponse(fd, 1, "AUTH_DENIED\n")
-        return false
-    }
-    var cmdBytes: []byte = array(cmdLen, byte(0))
-    if !readExact(fd, mut &cmdBytes, cmdLen) {
-        let _s = sendResponse(fd, 1, "AUTH_DENIED\n")
-        return false
-    }
-    if !readExact(fd, mut &lenBuf, 4) {
-        let _s = sendResponse(fd, 1, "AUTH_DENIED\n")
-        return false
-    }
-    let sigLen = getU32LE(&lenBuf, 0)
-    if sigLen <= 0 || sigLen > MAX_SIG_BYTES {
-        let _s = sendResponse(fd, 1, "AUTH_DENIED\n")
-        return false
-    }
-    var sigBytes: []byte = array(sigLen, byte(0))
-    if !readExact(fd, mut &sigBytes, sigLen) {
-        let _s = sendResponse(fd, 1, "AUTH_DENIED\n")
-        return false
-    }
+    if !readExact(fd, mut &lenBuf, 4) { kemKp.zeroize(); return false }
+    let kemCtLen = getU32LE(&lenBuf, 0)
+    if kemCtLen <= 0 || kemCtLen > MAX_KEM_BYTES { kemKp.zeroize(); return false }
+    var kemCt = array(kemCtLen, byte(0))
+    if !readExact(fd, mut &kemCt, kemCtLen) { kemKp.zeroize(); return false }
 
-    // 3. Fail-closed hybrid post-quantum signature verification
-    let canon = buildCanonicalMsg(&nonce, srvTs, &cmdBytes)
-    if !hyb.hybridVerify(profile, authorizedPub, &canon, &sigBytes, hyb.CTX_REMOTE) {
-        println("[lexremote] auth denied")
+    var ssRes = kemKp.decapsulate(profile, &kemCt)
+    kemKp.zeroize()
+    if ssRes.isErr() {
+        println("[lexremote] kem decaps failed from " + peerIpStr.clone())
         io.flushStdout()
-        let _s = sendResponse(fd, 1, "AUTH_DENIED\n")
+        return false
+    }
+    var sharedKey = ssRes.unwrap()
+    let th = buildSessionTranscriptHash(prof, srvTs, &nonce, &kemPk, &kemCt)
+    var sk = deriveSessionKeys(&sharedKey, &th)
+    ch.zeroize(mut &sharedKey)
+
+    if !readExact(fd, mut &lenBuf, 4) { sk.zeroize(); return false }
+    let reqCtLen = getU32LE(&lenBuf, 0)
+    if reqCtLen < 8 || reqCtLen > MAX_CMD_BYTES + MAX_SIG_BYTES + 16 {
+        sk.zeroize()
+        return false
+    }
+    var reqCt = array(reqCtLen, byte(0))
+    if !readExact(fd, mut &reqCt, reqCtLen) { sk.zeroize(); return false }
+    var reqTag = array(16, byte(0))
+    if !readExact(fd, mut &reqTag, 16) { sk.zeroize(); return false }
+
+    let gcmRes = cs.newAesGcm(&sk.reqKey)
+    if gcmRes.isErr() { sk.zeroize(); return false }
+    var gcm = gcmRes.unwrap()
+    var reqPlain = array(reqCtLen, byte(0))
+    let openOk = gcm.open(&sk.reqNonce, &th, &reqCt, &reqTag, mut &reqPlain)
+    gcm.zeroize()
+    if !openOk {
+        println("[lexremote] auth denied (aead) from " + peerIpStr.clone())
+        io.flushStdout()
+        let _s = sendEncryptedResponse(fd, &sk, &th, 1, "AUTH_DENIED\n")
+        sk.zeroize()
         return false
     }
 
-    // 4. Execute command & send response
-    let cmdStr = strFromBytes(&cmdBytes)
+    // Parse cmd_len(4B) || cmd_bytes || sig_len(4B) || sig_bytes from decrypted request
+    let cmdLen = getU32LE(&reqPlain, 0)
+    if cmdLen <= 0 || cmdLen > MAX_CMD_BYTES || 4 + cmdLen + 4 > reqCtLen {
+        let _s = sendEncryptedResponse(fd, &sk, &th, 1, "AUTH_DENIED\n")
+        sk.zeroize()
+        return false
+    }
+    let cmdBytes = &reqPlain[4..4 + cmdLen]
+    let sigLen = getU32LE(&reqPlain, 4 + cmdLen)
+    if sigLen <= 0 || sigLen > MAX_SIG_BYTES || 8 + cmdLen + sigLen != reqCtLen {
+        let _s = sendEncryptedResponse(fd, &sk, &th, 1, "AUTH_DENIED\n")
+        sk.zeroize()
+        return false
+    }
+    let sigBytes = &reqPlain[8 + cmdLen..reqCtLen]
+
+    // 3. Fail-closed hybrid post-quantum signature verification bound to full KEM transcript
+    let canon = buildCanonicalMsg(&th, cmdBytes)
+    if !hyb.hybridVerify(profile, authorizedPub, &canon, sigBytes, hyb.CTX_REMOTE) {
+        println("[lexremote] auth denied from " + peerIpStr.clone())
+        io.flushStdout()
+        let _s = sendEncryptedResponse(fd, &sk, &th, 1, "AUTH_DENIED\n")
+        sk.zeroize()
+        return false
+    }
+
+    // 4. Execute command & send AEAD-encrypted authenticated response
+    let cmdStr = strFromBytes(cmdBytes)
     let res = dispatchCommand(&cmdStr)
-    let _s = sendResponse(fd, res.exitCode, &res.output)
+    let _s = sendEncryptedResponse(fd, &sk, &th, res.exitCode, &res.output)
+    sk.zeroize()
     return true
 }
 
@@ -621,6 +786,7 @@ fn cmdServe(args: &[]str): int {
     var profile = hyb.CryptoProfile.HybridPqc
     var addr = ""
     var pubPath = ""
+    var hostKeyPath = ""
     var runOnce = false
     var i = 1
     while i < len(args) {
@@ -639,6 +805,9 @@ fn cmdServe(args: &[]str): int {
             i += 2
         } else if a == "--authorized-key" && i + 1 < len(args) {
             pubPath = args[i + 1].clone()
+            i += 2
+        } else if a == "--host-key" && i + 1 < len(args) {
+            hostKeyPath = args[i + 1].clone()
             i += 2
         } else {
             eprintln("lexremote serve: unknown or incomplete option: " + a.clone())
@@ -661,6 +830,13 @@ fn cmdServe(args: &[]str): int {
         return 1
     }
     let authorizedPub = pkRes.unwrap()
+    var hostKeyOpt: Option[hyb.HybridSigningKey] = None
+    if len(hostKeyPath) > 0 {
+        match loadSigningKey(profile, &hostKeyPath) {
+            Ok(hk) { hostKeyOpt = Some(hk) }
+            Err(e) { eprintln("lexremote serve: " + e); return 1 }
+        }
+    }
 
     let lfd = cSocket(AF_INET, SOCK_STREAM, i32(0))
     if lfd < i32(0) {
@@ -706,7 +882,8 @@ fn cmdServe(args: &[]str): int {
             eprintln("[lexremote] accept failed errno=" + cErrno().toStr())
             break
         }
-        let _ok = handleConn(cfd, profile, &authorizedPub)
+        let peerIpStr = formatPeerIpv4(&peerSa)
+        let _ok = handleConn(cfd, &peerIpStr, profile, &authorizedPub, &hostKeyOpt)
         let _cc = cClose(cfd)
         handled += 1
         if runOnce && handled >= 1 {
@@ -743,6 +920,7 @@ fn cmdRun(args: &[]str): int {
     var profile = hyb.CryptoProfile.HybridPqc
     var addr = ""
     var keyPath = ""
+    var serverPubPath = ""
     var cmdParts: []str = []
     var i = 1
     while i < len(args) {
@@ -765,6 +943,9 @@ fn cmdRun(args: &[]str): int {
             i += 2
         } else if a == "--key" && i + 1 < len(args) {
             keyPath = args[i + 1].clone()
+            i += 2
+        } else if a == "--server-pubkey" && i + 1 < len(args) {
+            serverPubPath = args[i + 1].clone()
             i += 2
         } else {
             while i < len(args) {
@@ -789,7 +970,14 @@ fn cmdRun(args: &[]str): int {
         eprintln("lexremote run: " + keyRes.unwrapErr())
         return 1
     }
-    let key = keyRes.unwrap()
+    var key = keyRes.unwrap()
+    var serverPubOpt: Option[[]byte] = None
+    if len(serverPubPath) > 0 {
+        match loadPublicKey(profile, &serverPubPath) {
+            Ok(sp) { serverPubOpt = Some(sp) }
+            Err(e) { key.zeroize(); eprintln("lexremote run: " + e); return 1 }
+        }
+    }
 
     var cmdStr = ""
     let isExec = len(cmdParts) > 0 && cmdParts[0] == "exec"
@@ -803,88 +991,208 @@ fn cmdRun(args: &[]str): int {
     }
     let cmdBytes = cmdStr.bytes()
     if len(cmdBytes) <= 0 || len(cmdBytes) > MAX_CMD_BYTES {
+        key.zeroize()
         eprintln("lexremote run: invalid command length")
         return 2
     }
 
     let fd = cSocket(AF_INET, SOCK_STREAM, i32(0))
     if fd < i32(0) {
+        key.zeroize()
         eprintln("lexremote run: socket failed errno=" + cErrno().toStr())
         return 1
     }
     setSockOptInt(fd, IPPROTO_TCP, TCP_NODELAY, 1)
+    setSockTimeout(fd, SOCK_TIMEOUT_SEC)
     let sa = makeSockaddrIn(ip, port)
     if cConnect(fd, &sa, i32(16)) < i32(0) {
         let e = cErrno()
         let _c = cClose(fd)
+        key.zeroize()
         eprintln("lexremote run: connect " + addr + " failed errno=" + e.toStr())
         return 1
     }
 
-    // 1. Read challenge: "LXRM1" (5B) + srv_ts (8B LE) + nonce (32B)
-    var chal: []byte = array(45, byte(0))
-    if !readExact(fd, mut &chal, 45) {
-        let _c = cClose(fd)
+    // 1. Read ServerHello: "LXRM2" (5B) || profile(1B) || srv_ts(8B) || nonce(32B) || kem_pk_len(4B)
+    var chalHdr: []byte = array(50, byte(0))
+    if !readExact(fd, mut &chalHdr, 50) {
+        let _c = cClose(fd); key.zeroize()
         eprintln("lexremote run: failed to read challenge")
         return 1
     }
-    if chal[0] != byte(76) || chal[1] != byte(88) || chal[2] != byte(82) || chal[3] != byte(77) || chal[4] != byte(49) {
-        let _c = cClose(fd)
-        eprintln("lexremote run: invalid server challenge magic")
+    if chalHdr[0] != byte(76) || chalHdr[1] != byte(88) || chalHdr[2] != byte(82) || chalHdr[3] != byte(77) || chalHdr[4] != byte(50) {
+        let _c = cClose(fd); key.zeroize()
+        eprintln("lexremote run: invalid server challenge magic (expected LXRM2)")
         return 1
     }
-    let srvTs = getU64LE(&chal, 5)
-    let nonce = &chal[13..45]
+    let srvProf = chalHdr[5]
+    if srvProf != profileByte(profile) {
+        let _c = cClose(fd); key.zeroize()
+        eprintln("lexremote run: server crypto_profile mismatch")
+        return 1
+    }
+    let srvTs = getU64LE(&chalHdr, 6)
+    let nowTs = time.unixSeconds()
+    let skew = if nowTs >= srvTs { nowTs - srvTs } else { srvTs - nowTs }
+    if skew > MAX_CLOCK_SKEW_SEC {
+        let _c = cClose(fd); key.zeroize()
+        eprintln("lexremote run: server challenge timestamp skew exceeds 300s")
+        return 1
+    }
+    let nonce = &chalHdr[14..46]
+    let kemPkLen = getU32LE(&chalHdr, 46)
+    if kemPkLen <= 0 || kemPkLen > MAX_KEM_BYTES {
+        let _c = cClose(fd); key.zeroize()
+        eprintln("lexremote run: invalid server KEM public key length")
+        return 1
+    }
+    var kemPk = array(kemPkLen, byte(0))
+    if !readExact(fd, mut &kemPk, kemPkLen) {
+        let _c = cClose(fd); key.zeroize()
+        eprintln("lexremote run: truncated server KEM public key")
+        return 1
+    }
+    var hsLenBuf = array(4, byte(0))
+    if !readExact(fd, mut &hsLenBuf, 4) {
+        let _c = cClose(fd); key.zeroize()
+        eprintln("lexremote run: truncated server host signature length")
+        return 1
+    }
+    let hostSigLen = getU32LE(&hsLenBuf, 0)
+    if hostSigLen < 0 || hostSigLen > MAX_SIG_BYTES {
+        let _c = cClose(fd); key.zeroize()
+        eprintln("lexremote run: invalid server host signature length")
+        return 1
+    }
+    var hostSig = array(hostSigLen, byte(0))
+    if hostSigLen > 0 && !readExact(fd, mut &hostSig, hostSigLen) {
+        let _c = cClose(fd); key.zeroize()
+        eprintln("lexremote run: truncated server host signature")
+        return 1
+    }
+    match &serverPubOpt {
+        Some(sp) {
+            let hMsg = buildHostTranscript(srvProf, srvTs, nonce, &kemPk)
+            if hostSigLen == 0 || !hyb.hybridVerify(profile, sp, &hMsg, &hostSig, hyb.CTX_REMOTE) {
+                let _c = cClose(fd); key.zeroize()
+                eprintln("lexremote run: server host identity verification failed")
+                return 1
+            }
+        }
+        None {}
+    }
 
-    // 2. Sign canonical message & send request frame
-    let canon = buildCanonicalMsg(nonce, srvTs, cmdBytes)
+    // 2. Hybrid PQC KEM encapsulate & derive directional AEAD keys
+    let encRes = hyb.hybridKemEncaps(profile, &kemPk)
+    if encRes.isErr() {
+        let _c = cClose(fd); key.zeroize()
+        eprintln("lexremote run: KEM encapsulate failed: " + encRes.unwrapErr())
+        return 1
+    }
+    var enc = encRes.unwrap()
+    let th = buildSessionTranscriptHash(srvProf, srvTs, nonce, &kemPk, &enc.ciphertext)
+    var sk = deriveSessionKeys(&enc.sharedKey, &th)
+    ch.zeroize(mut &enc.sharedKey)
+
+    // 3. Sign transcript-bound command, encrypt with AES-256-GCM, and send
+    let canon = buildCanonicalMsg(&th, cmdBytes)
     let sigRes = key.sign(&canon, hyb.CTX_REMOTE)
+    key.zeroize()
     if sigRes.isErr() {
-        let _c = cClose(fd)
+        let _c = cClose(fd); sk.zeroize()
         eprintln("lexremote run: signing failed: " + sigRes.unwrapErr())
         return 1
     }
     let sigBytes = sigRes.unwrap()
-    var hdr: []byte = array(4, byte(0))
-    putI32LE(mut &hdr, 0, len(cmdBytes))
-    var ok = writeAll(fd, &hdr)
-    if ok { ok = writeAll(fd, cmdBytes) }
-    if ok {
-        putI32LE(mut &hdr, 0, len(sigBytes))
-        ok = writeAll(fd, &hdr)
+    var reqPlain: []byte = withCapacity(8 + len(cmdBytes) + len(sigBytes))
+    appendU32LE(mut &reqPlain, len(cmdBytes))
+    appendSlice(mut &reqPlain, cmdBytes)
+    appendU32LE(mut &reqPlain, len(sigBytes))
+    appendSlice(mut &reqPlain, &sigBytes)
+
+    let gcmRes = cs.newAesGcm(&sk.reqKey)
+    if gcmRes.isErr() {
+        let _c = cClose(fd); sk.zeroize()
+        eprintln("lexremote run: " + gcmRes.unwrapErr())
+        return 1
     }
-    if ok { ok = writeAll(fd, &sigBytes) }
-    if !ok {
-        let _c = cClose(fd)
-        eprintln("lexremote run: failed to send signed command")
+    var gcm = gcmRes.unwrap()
+    var reqCt = array(len(reqPlain), byte(0))
+    var reqTag = array(16, byte(0))
+    let sealRes = gcm.seal(&sk.reqNonce, &th, &reqPlain, mut &reqCt, mut &reqTag)
+    gcm.zeroize()
+    if sealRes.isErr() {
+        let _c = cClose(fd); sk.zeroize()
+        eprintln("lexremote run: AEAD seal failed")
         return 1
     }
 
-    // 3. Read response: exit_code(4B LE) || out_len(4B LE) || out_bytes
-    var rhdr: []byte = array(8, byte(0))
-    if !readExact(fd, mut &rhdr, 8) {
-        let _c = cClose(fd)
+    var hdr: []byte = array(4, byte(0))
+    putI32LE(mut &hdr, 0, len(enc.ciphertext))
+    var ok = writeAll(fd, &hdr)
+    if ok { ok = writeAll(fd, &enc.ciphertext) }
+    if ok {
+        putI32LE(mut &hdr, 0, len(reqCt))
+        ok = writeAll(fd, &hdr)
+    }
+    if ok { ok = writeAll(fd, &reqCt) }
+    if ok { ok = writeAll(fd, &reqTag) }
+    if !ok {
+        let _c = cClose(fd); sk.zeroize()
+        eprintln("lexremote run: failed to send encrypted command")
+        return 1
+    }
+
+    // 4. Read & authenticate AEAD-encrypted response: resp_ct_len(4B) || resp_ct || resp_tag(16B)
+    var rlenBuf: []byte = array(4, byte(0))
+    if !readExact(fd, mut &rlenBuf, 4) {
+        let _c = cClose(fd); sk.zeroize()
         eprintln("lexremote run: failed to read response header")
         return 1
     }
-    let exitCode = getU32LE(&rhdr, 0)
-    let outLen = getU32LE(&rhdr, 4)
-    if outLen < 0 || outLen > MAX_OUT_BYTES + 1024 {
-        let _c = cClose(fd)
+    let respCtLen = getU32LE(&rlenBuf, 0)
+    if respCtLen < 8 || respCtLen > MAX_OUT_BYTES + 1032 {
+        let _c = cClose(fd); sk.zeroize()
         eprintln("lexremote run: invalid response length")
         return 1
     }
-    var outBytes: []byte = array(outLen, byte(0))
-    if outLen > 0 {
-        if !readExact(fd, mut &outBytes, outLen) {
-            let _c = cClose(fd)
-            eprintln("lexremote run: truncated response body")
-            return 1
-        }
+    var respCt = array(respCtLen, byte(0))
+    if !readExact(fd, mut &respCt, respCtLen) {
+        let _c = cClose(fd); sk.zeroize()
+        eprintln("lexremote run: truncated response body")
+        return 1
+    }
+    var respTag = array(16, byte(0))
+    if !readExact(fd, mut &respTag, 16) {
+        let _c = cClose(fd); sk.zeroize()
+        eprintln("lexremote run: truncated response tag")
+        return 1
     }
     let _c = cClose(fd)
+
+    let respGcmRes = cs.newAesGcm(&sk.respKey)
+    if respGcmRes.isErr() {
+        sk.zeroize()
+        eprintln("lexremote run: response cipher init failed")
+        return 1
+    }
+    var respGcm = respGcmRes.unwrap()
+    var respPlain = array(respCtLen, byte(0))
+    let respOk = respGcm.open(&sk.respNonce, &th, &respCt, &respTag, mut &respPlain)
+    respGcm.zeroize()
+    sk.zeroize()
+    if !respOk {
+        eprintln("lexremote run: response authentication failed (tampered response)")
+        return 1
+    }
+    let exitCode = getU32LE(&respPlain, 0)
+    let outLen = getU32LE(&respPlain, 4)
+    if outLen < 0 || 8 + outLen != respCtLen {
+        eprintln("lexremote run: malformed decrypted response")
+        return 1
+    }
     if outLen > 0 {
-        print(strFromBytes(&outBytes))
+        print(strFromBytes(&respPlain[8..respCtLen]))
         io.flushStdout()
     }
     return exitCode & 0xff
