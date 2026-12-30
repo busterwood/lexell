@@ -2672,6 +2672,10 @@ int64_t lxllib_peek_i32(const void* p, int64_t i) { return ((const int32_t*)p)[i
 void lxllib_poke_i32(void* p, int64_t i, int64_t v) { ((int32_t*)p)[i] = (int32_t)v; }
 void* lxllib_peek_ptr(const void* p, int64_t i) { return ((void* const*)p)[i]; }
 void lxllib_poke_ptr(void* p, int64_t i, void* q) { ((void**)p)[i] = q; }
+int64_t lxllib_peek_i64(const void* p, int64_t i) { return ((const int64_t*)p)[i]; }
+void lxllib_poke_i64(void* p, int64_t i, int64_t v) { ((int64_t*)p)[i] = v; }
+uint64_t lxllib_peek_u64(const void* p, int64_t i) { return ((const uint64_t*)p)[i]; }
+void lxllib_poke_u64(void* p, int64_t i, uint64_t v) { ((uint64_t*)p)[i] = v; }
 void lxllib_copy_in(void* dst, int64_t at, const void* src, int64_t n) { memcpy((char*)dst + at, src, (size_t)n); }
 void lxllib_copy_out(void* dst, const void* src, int64_t at, int64_t n) { memcpy(dst, (const char*)src + at, (size_t)n); }
 typedef int64_t (*lxllib_jit4_fn)(void*, void*, void*, int64_t);
@@ -2680,6 +2684,8 @@ int64_t lxllib_call_jit4(const void* code, void* a0, void* a1, void* a2, int64_t
 }
 int64_t lxllib_ptr_addr(const void* p) { return (int64_t)(uintptr_t)p; }
 int64_t lxllib_bytes_addr(const void* p) { return (int64_t)(uintptr_t)p; }
+int64_t lxllib_i32_addr(const void* p) { return (int64_t)(uintptr_t)p; }
+int64_t lxllib_u32_addr(const void* p) { return (int64_t)(uintptr_t)p; }
 extern double sin(double), cos(double), pow(double, double), tan(double), log(double), exp(double), atan2(double, double);
 int64_t lxllib_math_fn_addr(int64_t which) {
     switch (which) {
