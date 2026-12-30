@@ -5,6 +5,7 @@
 // extra physical memory allocated (carved inside each core's existing 256 KiB arena
 // at [32768..65536), already zeroed by boot.S before bspMain/ap1Main).
 import "arch"
+import "./pmm"
 import "./tcb"
 import "./ring"
 import "./pipe"
@@ -114,6 +115,10 @@ pub type CoreColdState = extern value record {
     pub credAuxDirPhys: u64
     pub fifoMeta: [16]FifoPipeMeta
     pub apRngSeedPhys: u64
+    pub nvmeFlushes: u64
+    pub nvmeDsms: u64
+    pub nvmeTablePhys: u64
+    pub nvmePrpCleanupPhys: u64
 }
 
 pub const COPY_BUF_CAP: int = 3584
@@ -1113,16 +1118,195 @@ pub fn bind(c: mut &tcb.CoreLocal, coldVa: u64) {
     bindPipeQueues(c)
 }
 
+pub fn nvmeCtrlCount(c: &tcb.CoreLocal, pm: arch.PhysMapper): int {
+    if c.coldVa == 0 { return 0 }
+    let cd = ofRo(c)
+    if cd[0].nvmeTablePhys != 0 {
+        let tbl = pm.sliceMut[nvme.NvmeCoreTable](cd[0].nvmeTablePhys, 1)
+        let cnt = int(tbl[0].ctrlCount)
+        if cnt > nvme.MAX_NVME_CTRLS { return nvme.MAX_NVME_CTRLS }
+        if cnt > 0 { return cnt }
+    }
+    return if cd[0].nvme.ready { 1 } else { 0 }
+}
+
+pub fn nvmeCtrlVa(c: &tcb.CoreLocal, pm: arch.PhysMapper, ctrlIdx: int): u64 {
+    let cd = ofRo(c)
+    if ctrlIdx <= 0 || ctrlIdx >= nvme.MAX_NVME_CTRLS || cd[0].nvmeTablePhys == 0 {
+        return arch.addrOf[nvme.CoreNvme](&cd[0].nvme)
+    }
+    let tbl = pm.sliceMut[nvme.NvmeCoreTable](cd[0].nvmeTablePhys, 1)
+    return arch.addrOf[nvme.CoreNvme](&tbl[0].extraCtrls[ctrlIdx - 1])
+}
+
+pub fn nvmeCtrlPtr(c: mut &tcb.CoreLocal, pm: arch.PhysMapper, ctrlIdx: int): mut &[nvme.CoreNvme] {
+    return arch.virtSliceMut[nvme.CoreNvme](nvmeCtrlVa(c, pm, ctrlIdx), 1)
+}
+
+pub fn nvmeCtrlPtrRo(c: &tcb.CoreLocal, pm: arch.PhysMapper, ctrlIdx: int): &[nvme.CoreNvme] {
+    return arch.virtSlice[nvme.CoreNvme](nvmeCtrlVa(c, pm, ctrlIdx), 1)
+}
+
+pub fn nvmeExtRo(c: &tcb.CoreLocal, pm: arch.PhysMapper, ctrlIdx: int): nvme.NvmeCtrlExt {
+    if c.coldVa == 0 || ctrlIdx < 0 || ctrlIdx >= nvme.MAX_NVME_CTRLS {
+        return nvme.NvmeCtrlExt.empty()
+    }
+    let cd = ofRo(c)
+    if cd[0].nvmeTablePhys != 0 {
+        let tbl = pm.sliceMut[nvme.NvmeCoreTable](cd[0].nvmeTablePhys, 1)
+        return tbl[0].exts[ctrlIdx]
+    }
+    if ctrlIdx == 0 && cd[0].nvme.ready {
+        var ext = nvme.NvmeCtrlExt.empty()
+        ext.active = true
+        ext.nsCount = 1
+        ext.ns[0] = nvme.NvmeNsInfo{
+            nsid: 1,
+            sectorSize: if cd[0].nvme.sectorSize != 0 { cd[0].nvme.sectorSize } else { 512 },
+            numBlocks4k: cd[0].nvme.numBlocks4k,
+        }
+        return ext
+    }
+    return nvme.NvmeCtrlExt.empty()
+}
+
+pub fn nvmeNsInfo(c: &tcb.CoreLocal, pm: arch.PhysMapper, ctrlIdx: int, nsIdx: int): nvme.NvmeNsInfo {
+    if nsIdx < 0 || nsIdx >= nvme.MAX_NVME_NS { return nvme.NvmeNsInfo.empty() }
+    let ext = nvmeExtRo(c, pm, ctrlIdx)
+    if !ext.active || nsIdx >= int(ext.nsCount) { return nvme.NvmeNsInfo.empty() }
+    return ext.ns[nsIdx]
+}
+
+pub fn nvmeHasAnyInFlight(c: &tcb.CoreLocal, pm: arch.PhysMapper): bool {
+    let cnt = nvmeCtrlCount(c, pm)
+    for ci in 0..cnt {
+        let nv = nvmeCtrlPtrRo(c, pm, ci)
+        if nv[0].ready && nv[0].localQid != 0 && nv[0].freeSlotMask != 0xffff_ffff {
+            return true
+        }
+    }
+    return false
+}
+
+pub fn nvmeHasAnyPolledInFlight(c: &tcb.CoreLocal, pm: arch.PhysMapper): bool {
+    let cnt = nvmeCtrlCount(c, pm)
+    for ci in 0..cnt {
+        let nv = nvmeCtrlPtrRo(c, pm, ci)
+        if nv[0].ready && nv[0].localQid != 0 && !nv[0].msixEnabled && nv[0].freeSlotMask != 0xffff_ffff {
+            return true
+        }
+    }
+    return false
+}
+
+pub fn nvmeHasAnyCqPending(c: &tcb.CoreLocal, pm: arch.PhysMapper): bool {
+    let cnt = nvmeCtrlCount(c, pm)
+    for ci in 0..cnt {
+        let nv = nvmeCtrlPtrRo(c, pm, ci)
+        if nv[0].ready && nv[0].localQid != 0 && nv[0].cqPhys != 0 && nv[0].freeSlotMask != 0xffff_ffff {
+            if nv[0].hasCq0Pending(pm) { return true }
+        }
+    }
+    return false
+}
+
+pub fn recordNvmeCleanupFrame(c: mut &tcb.CoreLocal, pm: arch.PhysMapper, phys: u64, order: int) {
+    if c.coldVa == 0 || phys == 0 || order < 0 || order > pmm.MAX_ORDER { return }
+    let cd = arch.virtSliceMut[CoreColdState](c.coldVa, 1)
+    var headPhys = cd[0].nvmePrpCleanupPhys
+    if headPhys == 0 {
+        match c.pool.allocZeroed(pm) {
+            Some(p) {
+                headPhys = p
+                cd[0].nvmePrpCleanupPhys = p
+            }
+            None { return }
+        }
+    }
+    let page = pm.sliceMut[u64](headPhys, 512)
+    let cnt = int(page[1])
+    if cnt >= 510 {
+        match c.pool.allocZeroed(pm) {
+            Some(np) {
+                let npage = pm.sliceMut[u64](np, 512)
+                npage[0] = headPhys
+                npage[1] = 1
+                npage[2] = (phys & pmm.PAGE_MASK) | u64(order & 0xff)
+                cd[0].nvmePrpCleanupPhys = np
+            }
+            None {}
+        }
+        return
+    }
+    page[2 + cnt] = (phys & pmm.PAGE_MASK) | u64(order & 0xff)
+    page[1] = u64(cnt + 1)
+}
+
+pub fn cleanupNvmeOnShutdown(c: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
+    if c.coldVa == 0 { return }
+    let cd = arch.virtSliceMut[CoreColdState](c.coldVa, 1)
+    cd[0].nvmeTablePhys = u64(0)
+    if c.dynArenaBase != 0 {
+        let nc = if int(c.cpuCount) > tcb.MAX_CORES { tcb.MAX_CORES } else { int(c.cpuCount) }
+        for ac in 1..nc {
+            let acl = arch.virtSliceMut[tcb.CoreLocal](c.dynArenaBase + u64(ac) * 262144, 1)
+            if acl[0].coldVa != 0 {
+                arch.virtSliceMut[CoreColdState](acl[0].coldVa, 1)[0].nvmeTablePhys = u64(0)
+            }
+        }
+    }
+    var cur = cd[0].nvmePrpCleanupPhys
+    cd[0].nvmePrpCleanupPhys = u64(0)
+    while cur != 0 {
+        let page = pm.sliceMut[u64](cur, 512)
+        let next = page[0]
+        let cnt  = if int(page[1]) > 510 { 510 } else { int(page[1]) }
+        for i in 0..cnt {
+            let ent = page[2 + i]
+            let fPhys = ent & pmm.PAGE_MASK
+            let ord   = int(ent & u64(0xff))
+            if fPhys != 0 {
+                if ord == 0 {
+                    c.pool.freeFrame(pm, fPhys)
+                } else {
+                    c.pool.freeOrder(pm, fPhys, ord)
+                }
+            }
+        }
+        c.pool.freeFrame(pm, cur)
+        cur = next
+    }
+}
+
 pub fn flushIoDoorbells(c: mut &tcb.CoreLocal) {
     let cd = arch.virtSliceMut[CoreColdState](c.coldVa, 1)
     cd[0].blkQueue.flushDoorbellIfNeeded()
     cd[0].nvme.flushDoorbellIfNeeded()
+    if cd[0].nvmeTablePhys != 0 {
+        let pm = arch.PhysMapper.newWithInvpcid(c.hhdmBase, c.hasInvpcid != 0)
+        let tbl = pm.sliceMut[nvme.NvmeCoreTable](cd[0].nvmeTablePhys, 1)
+        let cnt = if int(tbl[0].ctrlCount) > nvme.MAX_NVME_CTRLS { nvme.MAX_NVME_CTRLS } else { int(tbl[0].ctrlCount) }
+        for ci in 1..cnt {
+            tbl[0].extraCtrls[ci - 1].flushDoorbellIfNeeded()
+        }
+    }
 }
 
 pub fn secondaryIoIdle(c: &tcb.CoreLocal): bool {
     let cd = ofRo(c)
-    return (!cd[0].blkQueueB.ready || cd[0].blkQueueB.freeSlotMask == 0xffff_ffff) &&
-           (!cd[0].nvme.ready || cd[0].nvme.freeSlotMask == 0xffff_ffff)
+    if cd[0].blkQueueB.ready && cd[0].blkQueueB.freeSlotMask != 0xffff_ffff { return false }
+    if cd[0].nvme.ready && cd[0].nvme.freeSlotMask != 0xffff_ffff { return false }
+    if cd[0].nvmeTablePhys != 0 {
+        let pm = arch.PhysMapper.newWithInvpcid(c.hhdmBase, c.hasInvpcid != 0)
+        let tbl = pm.sliceMut[nvme.NvmeCoreTable](cd[0].nvmeTablePhys, 1)
+        let cnt = if int(tbl[0].ctrlCount) > nvme.MAX_NVME_CTRLS { nvme.MAX_NVME_CTRLS } else { int(tbl[0].ctrlCount) }
+        for ci in 1..cnt {
+            if tbl[0].extraCtrls[ci - 1].ready && tbl[0].extraCtrls[ci - 1].freeSlotMask != 0xffff_ffff {
+                return false
+            }
+        }
+    }
+    return true
 }
 
 pub fn initBlkFromHandoff(c: mut &tcb.CoreLocal, p0: u64, p1: u64, dbVa: u64, qIdx: u16) {

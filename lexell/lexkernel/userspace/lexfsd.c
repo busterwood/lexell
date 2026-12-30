@@ -28,6 +28,11 @@
 #define SYS_LEXELL_FS_MOUNT  1465
 #define SYS_LEXELL_FS_POLL   1466
 #define SYS_LEXELL_BLK_BATCH 1467
+
+#define QOS_CRITICAL_SYS     0U
+#define QOS_LATENCY_SLA      1U
+#define QOS_INTERACTIVE      2U
+#define QOS_BATCH_BG         3U
 #ifndef BLKGETSIZE64
 #define BLKGETSIZE64 0x80081272ULL
 #endif
@@ -326,6 +331,7 @@ struct lexfs_state {
     int      strict_barrier;
     int      dev_stale;
     int      dev_needs_flush;
+    uint32_t cur_qos;
     uint64_t part_offset;
     uint64_t dev_bytes;
 
@@ -554,6 +560,11 @@ static void sort_blk_batch(struct blk_batch_req *reqs, int count) {
 
 static int blk_batch_submit(struct blk_batch_req *reqs, int count) {
     if (count <= 0) return 0;
+    if (G.cur_qos != 0U) {
+        for (int i = 0; i < count; i++) {
+            if (reqs[i].pad == 0U) reqs[i].pad = G.cur_qos;
+        }
+    }
     if (count > 1) sort_blk_batch(reqs, count);
     if (reqs[count - 1].is_write) G.dev_needs_flush = 1;
     int off = 0;
@@ -6124,6 +6135,7 @@ static void handle_request(
     if (G.dev_stale) {
         hdr->resp_status = -ESTALE;
         hdr->resp_data_len = 0;
+        hdr->pinned_ro_pages = G.pinned_ro_pages;
         return;
     }
     handle_request_inner(hdr, path1_page, path2_page, data_buf, bulk_wr_buf, bulk_rd_buf);
@@ -6630,6 +6642,7 @@ int main(int argc, char **argv) {
                         }
                     }
                     uint64_t began = __rdtsc();
+                    G.cur_qos = (uint32_t)(sh->pinned_ro_pages & 3ULL);
                     handle_request(
                         sh,
                         path_arena + (size_t)s * LEXFS_PATH_SLOT_SPAN,
@@ -6638,6 +6651,7 @@ int main(int argc, char **argv) {
                         bulk_wr    + (size_t)s * LEXFS_BULK_MAX,
                         bulk_rd    + (size_t)s * LEXFS_BULK_MAX
                     );
+                    G.cur_qos = 0U;
                     cost[s] = request_cost(__rdtsc() - began);
                     hdr->cache_bytes     = sh->cache_bytes;
                     hdr->cache_hits      = sh->cache_hits;
@@ -6653,9 +6667,16 @@ int main(int argc, char **argv) {
         }
         if (sync_cnt > 0 && !G.dev_stale) {
             uint64_t began = __rdtsc();
+            uint32_t grp_qos = QOS_BATCH_BG;
+            for (int si = 0; si < sync_cnt; si++) {
+                uint32_t sq = (uint32_t)(slot_hdr(shm, sync_slots[si])->pinned_ro_pages & 3ULL);
+                if (sq < grp_qos) grp_qos = sq;
+            }
+            G.cur_qos = grp_qos;
             int grp_rc = (sync_cnt == 1)
                 ? sync_ino(slot_hdr(shm, sync_slots[0])->ino, (slot_hdr(shm, sync_slots[0])->flags & 1U) != 0)
                 : sync_tx(0);
+            G.cur_qos = 0U;
             int all_clean = (grp_rc == 0 && fs_all_durable());
             if (grp_rc == 0 && G.valid_slots > (G.num_slots / 2U)) maybe_reclaim_cache(1);
             /* The write was one: its time on one of them, and the kernel divides it. */
