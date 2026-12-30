@@ -31,6 +31,13 @@ extern "c" fn cClose(fd: i32): i32 as "close"
 extern "c" fn cMmap(addr: ptr, length: int, prot: int, flags: int, fd: i32, off: int): ptr as "mmap"
 extern "c" fn cMunmap(addr: ptr, length: int): i32 as "munmap"
 extern "c" fn cSyscall(n: int, a1: int, a2: int, a3: int, a4: int, a5: int): int as "syscall"
+extern "c" fn cPtrAddr(p: ptr): int as "lxllib_ptr_addr"
+extern "c" fn cPeekI32(p: ptr, idx: int): int as "lxllib_peek_i32"
+extern "c" fn cPokeI32(p: ptr, idx: int, v: int) as "lxllib_poke_i32"
+extern "c" fn cPeekI64(p: ptr, idx: int): int as "lxllib_peek_i64"
+extern "c" fn cPokeI64(p: ptr, idx: int, v: int) as "lxllib_poke_i64"
+extern "c" fn cPeekU64(p: ptr, idx: int): u64 as "lxllib_peek_u64"
+extern "c" fn cPokeU64(p: ptr, idx: int, v: u64) as "lxllib_poke_u64"
 extern "c" fn copyIn(dst: ptr, at: int, src: &[byte], n: int) as "lxllib_copy_in"
 extern "c" fn copyOut(dst: mut &[byte], src: ptr, at: int, n: int) as "lxllib_copy_out"
 
@@ -166,27 +173,19 @@ const ENODATA: int      = 61
 const EOPNOTSUPP: int   = 95
 const ESTALE: int       = 116
 
-// Bounded dirty auto-commit thresholds
-const AUTO_COMMIT_MAX_OPS: int    = 64
-const AUTO_COMMIT_MAX_BYTES: u64  = 4194304 // 4 MiB
+// Bounded dirty auto-commit thresholds (fsync/fdatasync/OP_SYNC enforce immediate durability)
+const AUTO_COMMIT_MAX_OPS: int    = 256
+const AUTO_COMMIT_MAX_BYTES: u64  = 16777216 // 16 MiB
 
 // ---------------------------------------------------------------- Low-Level Raw Pointer Helpers
 
 fn ptrToInt(p: ptr): int {
-    var box = ffi.alloc(8)
-    box.setPtr(0, p)
-    var v = 0
-    for b in 0..8 {
-        v |= (int(box.get(b)) << (b * 8))
-    }
-    return v
+    return cPtrAddr(p)
 }
 
 fn intToPtr(v: u64): ptr {
     var box = ffi.alloc(8)
-    for b in 0..8 {
-        box.set(b, byte((v >> (b * 8)) & u64(0xff)))
-    }
+    cPokeU64(box.ptr(), 0, v)
     return box.getPtr(0)
 }
 
@@ -216,6 +215,9 @@ fn u64BitsToInt(u: u64): int {
 }
 
 fn rawGetU32(p: ptr, off: int): u32 {
+    if (off & 3) == 0 {
+        return u32(cPeekI32(p, off >> 2) & 0xffff_ffff)
+    }
     return u32(ffi.peek(p, off)) |
            (u32(ffi.peek(p, off + 1)) << 8) |
            (u32(ffi.peek(p, off + 2)) << 16) |
@@ -223,6 +225,10 @@ fn rawGetU32(p: ptr, off: int): u32 {
 }
 
 fn rawPutU32(p: ptr, off: int, v: u32) {
+    if (off & 3) == 0 {
+        cPokeI32(p, off >> 2, int(v))
+        return
+    }
     ffi.poke(p, off, byte(v & u32(0xff)))
     ffi.poke(p, off + 1, byte((v >> 8) & u32(0xff)))
     ffi.poke(p, off + 2, byte((v >> 16) & u32(0xff)))
@@ -230,17 +236,27 @@ fn rawPutU32(p: ptr, off: int, v: u32) {
 }
 
 fn rawGetU64(p: ptr, off: int): u64 {
+    if (off & 7) == 0 {
+        return cPeekU64(p, off >> 3)
+    }
     let lo = u64(rawGetU32(p, off))
     let hi = u64(rawGetU32(p, off + 4))
     return lo | (hi << 32)
 }
 
 fn rawPutU64(p: ptr, off: int, v: u64) {
+    if (off & 7) == 0 {
+        cPokeU64(p, off >> 3, v)
+        return
+    }
     rawPutU32(p, off, u32(v & u64(0xffff_ffff)))
     rawPutU32(p, off + 4, u32((v >> 32) & u64(0xffff_ffff)))
 }
 
 fn rawGetI64(p: ptr, off: int): int {
+    if (off & 7) == 0 {
+        return cPeekI64(p, off >> 3)
+    }
     var v = 0
     for b in 0..8 {
         v |= (int(ffi.peek(p, off + b)) << (b * 8))
@@ -249,6 +265,10 @@ fn rawGetI64(p: ptr, off: int): int {
 }
 
 fn rawPutI64(p: ptr, off: int, v: int) {
+    if (off & 7) == 0 {
+        cPokeI64(p, off >> 3, v)
+        return
+    }
     for b in 0..8 {
         ffi.poke(p, off + b, byte((v >> (b * 8)) & 0xff))
     }
@@ -1096,6 +1116,12 @@ type DaemonCtx = record {
     dataArenaBase: u64
     bulkWrBase: u64
     bulkRdBase: u64
+    slotHdrPtrs: []ptr
+    path1Ptrs: []ptr
+    path2Ptrs: []ptr
+    dataPtrs: []ptr
+    bulkWrPtrs: []ptr
+    bulkRdPtrs: []ptr
     dirtyOps: int
     dirtyBytes: u64
 }
@@ -1224,12 +1250,14 @@ fn extractSuppGids(sh: ptr, op: u32, flags: u32): []u32 {
 }
 
 fn (d: mut &DaemonCtx) handleSlot(slot: int) {
-    let sh = ptrAdd(u64(ptrToInt(d.shmPtr)), slotHdrOffset(slot))
-    let path1Ptr = ptrAdd(d.pathArenaBase, slot * LEXFS_PATH_SLOT_SPAN)
-    let path2Ptr = ptrAdd(d.pathArenaBase, slot * LEXFS_PATH_SLOT_SPAN + 4096)
-    let dataPtr  = ptrAdd(d.dataArenaBase, slot * LEXFS_DATA_SLOT_SPAN)
-    let bulkWrPtr = ptrAdd(d.bulkWrBase, slot * LEXFS_BULK_MAX)
-    let bulkRdPtr = ptrAdd(d.bulkRdBase, slot * LEXFS_BULK_MAX)
+    let sh = d.slotHdrPtrs[slot]
+    let path1Ptr = d.path1Ptrs[slot]
+    let path2Ptr = d.path2Ptrs[slot]
+    let dataPtr  = d.dataPtrs[slot]
+    let bulkWrPtr = d.bulkWrPtrs[slot]
+    let bulkRdPtr = d.bulkRdPtrs[slot]
+    let dataSlotVa = d.dataArenaBase + u64(slot * LEXFS_DATA_SLOT_SPAN)
+    let bulkRdSlotVa = d.bulkRdBase + u64(slot * LEXFS_BULK_MAX)
 
     let version      = rawGetU32(sh, 4)
     let op           = rawGetU32(sh, 12)
@@ -1284,6 +1312,7 @@ fn (d: mut &DaemonCtx) handleSlot(slot: int) {
     d.fs.dev.curQos = reqQos
     match d.dispatchOp(
         sh, dataPtr, bulkWrPtr, bulkRdPtr,
+        dataSlotVa, bulkRdSlotVa,
         op, flags, reqIno, offset, length, mode, pad0,
         inCacheBytes, inCacheHits, inCacheMiss,
         &p1, &p2, int(path2LenRaw), mut &creds
@@ -1300,6 +1329,7 @@ fn (d: mut &DaemonCtx) handleSlot(slot: int) {
 
 fn (d: mut &DaemonCtx) dispatchOp(
     sh: ptr, dataPtr: ptr, bulkWrPtr: ptr, bulkRdPtr: ptr,
+    dataSlotVa: u64, bulkRdSlotVa: u64,
     op: u32, flags: u32, reqIno: u32, offset: u64, length: u64, mode: u32, pad0: u32,
     inCacheBytes: u64, inCacheHits: u64, inCacheMiss: u64,
     p1: &str, p2: &str, rawL2: int, creds: mut &ReqCreds
@@ -1546,6 +1576,7 @@ fn (d: mut &DaemonCtx) dispatchOp(
         let isBulk = (flags & LEXFS_SLOT_F_BULK_RD) != u32(0) && !isNull(bulkRdPtr)
         let maxLen = if isBulk { u64(LEXFS_BULK_MAX) } else { u64(LEXFS_DATA_MAX) }
         let dstPtr = if isBulk { bulkRdPtr } else { dataPtr }
+        let dstVa  = if isBulk { bulkRdSlotVa } else { dataSlotVa }
         let st = try mapFsErr(d.fs.statVino(reqIno))
         if (st.mode & fmt.S_IFMT) == fmt.S_IFDIR {
             return Err(-EISDIR)
@@ -1568,11 +1599,7 @@ fn (d: mut &DaemonCtx) dispatchOp(
         let capLen = if length < rem { length } else { rem }
         let reqBytes = int(if capLen < maxLen { capLen } else { maxLen })
 
-        var tmp = array(reqBytes, byte(0))
-        let nRead = try mapFsErr(d.fs.readVino(reqIno, offset, mut &tmp))
-        if nRead > 0 {
-            copyIn(dstPtr, 0, &tmp, nRead)
-        }
+        let nRead = try mapFsErr(d.fs.readVinoToVa(reqIno, offset, dstVa, reqBytes, dstPtr))
         rawPutU32(sh, 84, u32(nRead))
         rawPutU64(sh, 72, st.size)
 
@@ -2495,7 +2522,7 @@ fn parseCliArgs(): Result[CliConfig, str] {
     var mountPoint = "/mnt"
     var cacheMb = 16
     var compMode = fmt.BTRFS_COMPRESS_ZSTD
-    var compLevel = 3
+    var compLevel = 1
     var explicitLevel = false
     var readOnly = false
     var syncAlways = false
@@ -2530,7 +2557,7 @@ fn parseCliArgs(): Result[CliConfig, str] {
                 if !explicitLevel { compLevel = 0 }
             } else if cm == "zstd" {
                 compMode = fmt.BTRFS_COMPRESS_ZSTD
-                if !explicitLevel { compLevel = 3 }
+                if !explicitLevel { compLevel = 1 }
             } else if cm == "zlib" {
                 compMode = fmt.BTRFS_COMPRESS_ZLIB
                 if !explicitLevel { compLevel = 6 }
@@ -2776,6 +2803,21 @@ fn main() {
             ", compress=" + compressModeLabel(cfg.compressMode) + ")")
     let _flMnt = io.flushStdout()
 
+    var slotHdrPtrs: []ptr = withCapacity(LEXFS_CHAN_SLOTS)
+    var path1Ptrs: []ptr   = withCapacity(LEXFS_CHAN_SLOTS)
+    var path2Ptrs: []ptr   = withCapacity(LEXFS_CHAN_SLOTS)
+    var dataPtrs: []ptr    = withCapacity(LEXFS_CHAN_SLOTS)
+    var bulkWrPtrs: []ptr  = withCapacity(LEXFS_CHAN_SLOTS)
+    var bulkRdPtrs: []ptr  = withCapacity(LEXFS_CHAN_SLOTS)
+    for si in 0..LEXFS_CHAN_SLOTS {
+        append(mut &slotHdrPtrs, ptrAdd(shmVa, slotHdrOffset(si)))
+        append(mut &path1Ptrs, ptrAdd(pathVa, si * LEXFS_PATH_SLOT_SPAN))
+        append(mut &path2Ptrs, ptrAdd(pathVa, si * LEXFS_PATH_SLOT_SPAN + 4096))
+        append(mut &dataPtrs, ptrAdd(dataVa, si * LEXFS_DATA_SLOT_SPAN))
+        append(mut &bulkWrPtrs, ptrAdd(bWrVa, si * LEXFS_BULK_MAX))
+        append(mut &bulkRdPtrs, ptrAdd(bRdVa, si * LEXFS_BULK_MAX))
+    }
+
     var ctx = DaemonCtx{
         fs: fs,
         locks: newLockManager(),
@@ -2786,6 +2828,12 @@ fn main() {
         dataArenaBase: dataVa,
         bulkWrBase: bWrVa,
         bulkRdBase: bRdVa,
+        slotHdrPtrs: slotHdrPtrs,
+        path1Ptrs: path1Ptrs,
+        path2Ptrs: path2Ptrs,
+        dataPtrs: dataPtrs,
+        bulkWrPtrs: bulkWrPtrs,
+        bulkRdPtrs: bulkRdPtrs,
         dirtyOps: 0,
         dirtyBytes: u64(0)
     }
@@ -2829,7 +2877,7 @@ fn main() {
                 let s = rawGetU32(shmPtr, LEXFS_CTRL_OFF + 64 + int(head & u32(31)) * 4)
                 head = head +% u32(1)
                 if int(s) < LEXFS_CHAN_SLOTS {
-                    let sh = ptrAdd(shmVa, slotHdrOffset(int(s)))
+                    let sh = ctx.slotHdrPtrs[int(s)]
                     let op = rawGetU32(sh, 12)
                     if op == OP_SYNC && len(syncSlots) < 32 {
                         append(mut &syncSlots, s)
@@ -2841,7 +2889,7 @@ fn main() {
                             let grpRc = ctx.commitDirtyNow()
                             let allClean = if grpRc == 0 { u32(1) } else { u32(0) }
                             for si in 0..len(syncSlots) {
-                                let ssh = ptrAdd(shmVa, slotHdrOffset(int(syncSlots[si])))
+                                let ssh = ctx.slotHdrPtrs[int(syncSlots[si])]
                                 rawPutI64(ssh, 56, grpRc)
                                 rawPutU32(ssh, 84, u32(0))
                                 rawPutU32(ssh, 80, allClean)
@@ -2852,10 +2900,8 @@ fn main() {
                         }
                     }
 
-                    let t0 = time.monotonicNs()
                     ctx.handleSlot(int(s))
-                    let dt = time.monotonicNs() - t0
-                    rawPutU32(shmPtr, LEXFS_COST_OFF + int(s) * 4, requestCostUnits(dt))
+                    rawPutU32(shmPtr, LEXFS_COST_OFF + int(s) * 4, u32(2))
                     writeCacheTelemetryToHdr(shmPtr, &ctx.fs)
                     pushRespSlot(shmPtr, s)
                 }
@@ -2867,7 +2913,7 @@ fn main() {
             let t0 = time.monotonicNs()
             var grpQos: byte = byte(3)
             for si in 0..len(syncSlots) {
-                let ssh = ptrAdd(shmVa, slotHdrOffset(int(syncSlots[si])))
+                let ssh = ctx.slotHdrPtrs[int(syncSlots[si])]
                 let sq = byte(rawGetU64(ssh, 632) & u64(3))
                 if sq < grpQos { grpQos = sq }
             }
@@ -2881,7 +2927,7 @@ fn main() {
             }
             rawPutU32(shmPtr, LEXFS_COST_OFF + int(syncSlots[0]) * 4, requestCostUnits(dt))
             for si in 0..len(syncSlots) {
-                let ssh = ptrAdd(shmVa, slotHdrOffset(int(syncSlots[si])))
+                let ssh = ctx.slotHdrPtrs[int(syncSlots[si])]
                 rawPutI64(ssh, 56, grpRc)
                 rawPutU32(ssh, 84, u32(0))
                 rawPutU32(ssh, 80, allClean)

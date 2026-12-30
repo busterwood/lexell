@@ -20,9 +20,21 @@ extern "c" fn cClose(fd: i32): i32 as "close"
 extern "c" fn cPread(fd: i32, buf: ptr, count: int, offset: int): int as "pread"
 extern "c" fn cPwrite(fd: i32, buf: ptr, count: int, offset: int): int as "pwrite"
 extern "c" fn cFdatasync(fd: i32): i32 as "fdatasync"
+extern "c" fn cMmap(addr: ptr, length: int, prot: int, flags: int, fd: i32, off: int): ptr as "mmap"
+extern "c" fn cMunmap(addr: ptr, length: int): i32 as "munmap"
 extern "c" fn cSyscall(n: int, a1: int, a2: int, a3: int, a4: int, a5: int): int as "syscall"
+extern "c" fn cPtrAddr(p: ptr): int as "lxllib_ptr_addr"
+extern "c" fn cPeekU64(p: ptr, idx: int): u64 as "lxllib_peek_u64"
+extern "c" fn cPokeU64(p: ptr, idx: int, v: u64) as "lxllib_poke_u64"
 extern "c" fn copyIn(dst: ptr, at: int, src: &[byte], n: int) as "lxllib_copy_in"
 extern "c" fn copyOut(dst: mut &[byte], src: ptr, at: int, n: int) as "lxllib_copy_out"
+
+const PROT_RW: int         = 3    // PROT_READ | PROT_WRITE
+const MAP_PRIV_ANON: int   = 0x22 // MAP_PRIVATE | MAP_ANONYMOUS
+
+pub const BLK_BATCH_MAX_PAGES: int = 512
+const DMA_DATA_BYTES: int          = 2097152 // 512 * 4096 (2 MiB)
+const DMA_REQ_BYTES: int           = 12288   // 512 * 24   (12 KiB)
 
 const O_RDONLY: i32     = 0
 const O_WRONLY: i32     = 1
@@ -47,21 +59,21 @@ const EINVAL: int       = 22
 const ENOSYS: int       = 38
 
 fn ptrToInt(p: ptr): int {
-    var box = ffi.alloc(8)
-    box.setPtr(0, p)
-    var v = 0
-    for b in 0..8 {
-        v = v | (int(box.get(b)) << (b * 8))
-    }
-    return v
+    return cPtrAddr(p)
 }
 
 fn intToPtr(v: u64): ptr {
     var box = ffi.alloc(8)
-    for b in 0..8 {
-        box.set(b, byte((v >> (b * 8)) & u64(0xff)))
-    }
+    cPokeU64(box.ptr(), 0, v)
     return box.getPtr(0)
+}
+
+fn fillBlkBatchReq(reqPtr: ptr, idx: int, absOff: u64, bufVa: u64, isWrite: bool, qos: byte) {
+    let base = idx * 3
+    cPokeU64(reqPtr, base + 0, absOff)
+    cPokeU64(reqPtr, base + 1, bufVa)
+    let flagsAndQos = (if isWrite { u64(1) } else { u64(0) }) | (u64(qos) << 32)
+    cPokeU64(reqPtr, base + 2, flagsAndQos)
 }
 
 // ---------------------------------------------------------------- Block device handle
@@ -81,6 +93,19 @@ pub type BtrfsDevice = record {
     pub partOffset: u64
     pub totalRawBytes: u64
     pub partBytes: u64
+    dmaMapped: bool
+    dmaPtr: ptr
+    dmaBaseVa: u64
+    reqPtr: ptr
+    reqBaseVa: u64
+    ptrBox: ffi.Mem
+    stageDataPages: int
+    stageReqCount: int
+}
+
+fn (d: &BtrfsDevice) fastVaToPtr(va: u64): ptr {
+    cPokeU64(d.ptrBox.ptr(), 0, va)
+    return ffi.peekPtr(d.ptrBox.ptr(), 0)
 }
 
 pub fn (d: mut &BtrfsDevice) drop() {
@@ -88,6 +113,21 @@ pub fn (d: mut &BtrfsDevice) drop() {
 }
 
 pub fn (d: mut &BtrfsDevice) close() {
+    d.stageDataPages = 0
+    d.stageReqCount = 0
+    if d.dmaMapped {
+        if !isNull(d.dmaPtr) {
+            let _u1 = cMunmap(d.dmaPtr, DMA_DATA_BYTES)
+        }
+        if !isNull(d.reqPtr) {
+            let _u2 = cMunmap(d.reqPtr, DMA_REQ_BYTES)
+        }
+        d.dmaMapped = false
+        d.dmaPtr = nullPtr()
+        d.dmaBaseVa = u64(0)
+        d.reqPtr = nullPtr()
+        d.reqBaseVa = u64(0)
+    }
     if d.writeLogFd >= i32(0) {
         let _ = cClose(d.writeLogFd)
         d.writeLogFd = i32(-1)
@@ -416,15 +456,55 @@ pub fn openDevice(path: &str, writable: bool, explicitPartOffset: Option[u64]): 
         }
     }
 
+    let wantBatch = lk.isLexellKernel()
+    var dmaMapped = false
+    var dmaPtr = nullPtr()
+    var dmaBaseVa: u64 = u64(0)
+    var reqPtr = nullPtr()
+    var reqBaseVa: u64 = u64(0)
+
+    let candDma = cMmap(nullPtr(), DMA_DATA_BYTES, PROT_RW, MAP_PRIV_ANON, i32(-1), 0)
+    let candReq = cMmap(nullPtr(), DMA_REQ_BYTES, PROT_RW, MAP_PRIV_ANON, i32(-1), 0)
+    let dAddr = ptrToInt(candDma)
+    let rAddr = ptrToInt(candReq)
+    if !isNull(candDma) && dAddr > 0 && (u64(dAddr) & u64(4095)) == u64(0) &&
+       !isNull(candReq) && rAddr > 0 {
+        dmaMapped = true
+        dmaPtr = candDma
+        dmaBaseVa = u64(dAddr)
+        reqPtr = candReq
+        reqBaseVa = u64(rAddr)
+        if wantBatch {
+            // Pre-fault anonymous DMA & req pages once at mount so Ring-0 uaccess sees valid PTEs on first read.
+            for p in 0..BLK_BATCH_MAX_PAGES {
+                ffi.poke(dmaPtr, p * 4096, byte(0))
+            }
+            for rp in 0..3 {
+                ffi.poke(reqPtr, rp * 4096, byte(0))
+            }
+        }
+    } else {
+        if !isNull(candDma) && dAddr != -1 { let _u1 = cMunmap(candDma, DMA_DATA_BYTES) }
+        if !isNull(candReq) && rAddr != -1 { let _u2 = cMunmap(candReq, DMA_REQ_BYTES) }
+    }
+
     var dev = BtrfsDevice{
         fd: fd,
         writeLogFd: i32(-1),
         writable: writable,
-        useBlkBatch: lk.isLexellKernel(),
+        useBlkBatch: wantBatch && dmaMapped,
         curQos: byte(0),
         partOffset: partOff,
         totalRawBytes: rawBytes,
-        partBytes: partSpan
+        partBytes: partSpan,
+        dmaMapped: dmaMapped,
+        dmaPtr: dmaPtr,
+        dmaBaseVa: dmaBaseVa,
+        reqPtr: reqPtr,
+        reqBaseVa: reqBaseVa,
+        ptrBox: ffi.alloc(8),
+        stageDataPages: 0,
+        stageReqCount: 0
     }
     if writable && !lk.isLexellKernel() {
         let logEnv = os.envOr("BTRFS_WRITE_LOG", "")
@@ -441,9 +521,75 @@ pub fn openDevice(path: &str, writable: bool, explicitPartOffset: Option[u64]): 
     return Ok(dev)
 }
 
+fn (d: &BtrfsDevice) preadViaArenaOrFallback(absOff: u64, dst: mut &[byte]): Result[Unit, fmt.BtrfsError] {
+    if !d.dmaMapped {
+        return rawPreadAt(d.fd, absOff, dst)
+    }
+    let total = len(dst)
+    if total == 0 { return Ok(Unit{}) }
+    if absOff > u64(0x7fff_ffff_ffff_ffff) || u64(total) > u64(0x7fff_ffff_ffff_ffff) - absOff {
+        return Err(fmt.BtrfsError.IoError(EINVAL))
+    }
+    var pos = 0
+    while pos < total {
+        let rem = total - pos
+        let chunk = if rem > DMA_DATA_BYTES { DMA_DATA_BYTES } else { rem }
+        var done = 0
+        while done < chunk {
+            let p = d.fastVaToPtr(d.dmaBaseVa + u64(done))
+            let nr = cPread(d.fd, p, chunk - done, int(absOff) + pos + done)
+            if nr < 0 {
+                let e = io.lastErrno()
+                if e == EINTR { continue }
+                return Err(fmt.BtrfsError.IoError(if e > 0 { e } else { EIO }))
+            }
+            if nr == 0 {
+                return Err(fmt.BtrfsError.IoError(EIO))
+            }
+            done += nr
+        }
+        copyOut(mut &dst[pos .. pos + chunk], d.dmaPtr, 0, chunk)
+        pos += chunk
+    }
+    return Ok(Unit{})
+}
+
+fn (d: &BtrfsDevice) pwriteViaArenaOrFallback(absOff: u64, src: &[byte]): Result[Unit, fmt.BtrfsError] {
+    if !d.dmaMapped {
+        return rawPwriteAt(d.fd, absOff, src)
+    }
+    let total = len(src)
+    if total == 0 { return Ok(Unit{}) }
+    if absOff > u64(0x7fff_ffff_ffff_ffff) || u64(total) > u64(0x7fff_ffff_ffff_ffff) - absOff {
+        return Err(fmt.BtrfsError.IoError(EINVAL))
+    }
+    var pos = 0
+    while pos < total {
+        let rem = total - pos
+        let chunk = if rem > DMA_DATA_BYTES { DMA_DATA_BYTES } else { rem }
+        copyIn(d.dmaPtr, 0, &src[pos .. pos + chunk], chunk)
+        var sent = 0
+        while sent < chunk {
+            let p = d.fastVaToPtr(d.dmaBaseVa + u64(sent))
+            let nw = cPwrite(d.fd, p, chunk - sent, int(absOff) + pos + sent)
+            if nw < 0 {
+                let e = io.lastErrno()
+                if e == EINTR { continue }
+                return Err(fmt.BtrfsError.IoError(if e > 0 { e } else { EIO }))
+            }
+            if nw == 0 {
+                return Err(fmt.BtrfsError.IoError(EIO))
+            }
+            sent += nw
+        }
+        pos += chunk
+    }
+    return Ok(Unit{})
+}
+
 /// Reads `len(dst)` bytes starting at partition-relative physical byte `physOff`.
-/// Uses batched `SYS_LEXELL_BLK_BATCH` (1467) on LexellKernel for 4 KiB-aligned page runs,
-/// with automatic seamless fallback to POSIX `pread`.
+/// Uses batched `SYS_LEXELL_BLK_BATCH` (1467) on LexellKernel with the persistent 2 MiB DMA arena
+/// (zero per-I/O allocations), with automatic seamless fallback to POSIX `pread`.
 pub fn (d: mut &BtrfsDevice) readPhys(physOff: u64, dst: mut &[byte]): Result[Unit, fmt.BtrfsError] {
     if d.fd < i32(0) { return Err(fmt.BtrfsError.IoError(EBADF)) }
     let n = len(dst)
@@ -453,40 +599,48 @@ pub fn (d: mut &BtrfsDevice) readPhys(physOff: u64, dst: mut &[byte]): Result[Un
     }
     let absOff = d.partOffset + physOff
 
-    if d.useBlkBatch && (absOff & u64(511)) == u64(0) && (n & 4095) == 0 {
-        let pages = n / 4096
-        if pages > 0 && pages <= 512 {
-            var dataMem = ffi.alloc(n + 4096)
-            var reqMem = ffi.alloc(pages * 24)
-            let rawVa = u64(ptrToInt(dataMem.ptr()))
-            let alignedVa = (rawVa + u64(4095)) & (~u64(4095))
-            for p in 0..pages {
-                let rOff = p * 24
-                let bOff = absOff + u64(p * 4096)
-                let pVa = alignedVa + u64(p * 4096)
-                for b in 0..8 {
-                    reqMem.set(rOff + b, byte((bOff >> (b * 8)) & u64(0xff)))
-                    reqMem.set(rOff + 8 + b, byte((pVa >> (b * 8)) & u64(0xff)))
-                }
-                for b in 16..24 { reqMem.set(rOff + b, byte(0)) }
-                reqMem.set(rOff + 20, d.curQos)
+    if d.useBlkBatch && d.dmaMapped && d.stageReqCount == 0 && (absOff & u64(511)) == u64(0) && (n & 4095) == 0 {
+        let totalPages = n / 4096
+        var donePages = 0
+        var batchFailedEnosys = false
+        while donePages < totalPages {
+            let remPages = totalPages - donePages
+            let batchPages = if remPages > BLK_BATCH_MAX_PAGES { BLK_BATCH_MAX_PAGES } else { remPages }
+            let chunkOff = absOff + u64(donePages * 4096)
+            for p in 0..batchPages {
+                fillBlkBatchReq(
+                    d.reqPtr,
+                    p,
+                    chunkOff + u64(p * 4096),
+                    d.dmaBaseVa + u64(p * 4096),
+                    false,
+                    d.curQos
+                )
             }
-            let rc = cSyscall(lk.SYS_LEXELL_BLK_BATCH, int(d.fd), ptrToInt(reqMem.ptr()), pages, 0, 0)
-            if rc == pages {
-                copyOut(dst, intToPtr(alignedVa), 0, n)
-                return Ok(Unit{})
-            }
-            if rc < 0 && (rc == -ENOSYS || io.lastErrno() == ENOSYS) {
+            let rc = cSyscall(lk.SYS_LEXELL_BLK_BATCH, int(d.fd), int(d.reqBaseVa), batchPages, 0, 0)
+            if rc == batchPages {
+                let byteStart = donePages * 4096
+                let byteLen = batchPages * 4096
+                copyOut(mut &dst[byteStart .. byteStart + byteLen], d.dmaPtr, 0, byteLen)
+                donePages += batchPages
+            } else if rc < 0 && (rc == -ENOSYS || io.lastErrno() == ENOSYS) {
                 d.useBlkBatch = false
-            } else if rc < 0 {
+                batchFailedEnosys = true
+                break
+            } else {
                 return Err(fmt.BtrfsError.IoError(EIO))
             }
         }
+        if !batchFailedEnosys {
+            return Ok(Unit{})
+        }
+        let remByteStart = donePages * 4096
+        return d.preadViaArenaOrFallback(absOff + u64(remByteStart), mut &dst[remByteStart..n])
     }
-    return rawPreadAt(d.fd, absOff, dst)
+    return d.preadViaArenaOrFallback(absOff, dst)
 }
 
-/// Writes `len(src)` bytes starting at partition-relative physical byte `physOff` (for Phase 2 CoW commits).
+/// Writes `len(src)` bytes starting at partition-relative physical byte `physOff`.
 pub fn (d: mut &BtrfsDevice) writePhys(physOff: u64, src: &[byte]): Result[Unit, fmt.BtrfsError] {
     if d.fd < i32(0) { return Err(fmt.BtrfsError.IoError(EBADF)) }
     if !d.writable { return Err(fmt.BtrfsError.ReadOnly) }
@@ -496,45 +650,192 @@ pub fn (d: mut &BtrfsDevice) writePhys(physOff: u64, src: &[byte]): Result[Unit,
         return Err(fmt.BtrfsError.IoError(EIO))
     }
     let absOff = d.partOffset + physOff
-    if d.useBlkBatch && (absOff & u64(511)) == u64(0) && (n & 4095) == 0 {
-        let pages = n / 4096
-        if pages > 0 && pages <= 512 {
-            var dataMem = ffi.alloc(n + 4096)
-            var reqMem = ffi.alloc(pages * 24)
-            let rawVa = u64(ptrToInt(dataMem.ptr()))
-            let alignedVa = (rawVa + u64(4095)) & (~u64(4095))
-            copyIn(intToPtr(alignedVa), 0, src, n)
-            for p in 0..pages {
-                let rOff = p * 24
-                let bOff = absOff + u64(p * 4096)
-                let pVa = alignedVa + u64(p * 4096)
-                for b in 0..8 {
-                    reqMem.set(rOff + b, byte((bOff >> (b * 8)) & u64(0xff)))
-                    reqMem.set(rOff + 8 + b, byte((pVa >> (b * 8)) & u64(0xff)))
-                }
-                reqMem.set(rOff + 16, byte(1))
-                for b in 17..24 { reqMem.set(rOff + b, byte(0)) }
-                reqMem.set(rOff + 20, d.curQos)
+
+    if d.useBlkBatch && d.dmaMapped && d.stageReqCount == 0 && (absOff & u64(511)) == u64(0) && (n & 4095) == 0 {
+        let totalPages = n / 4096
+        var donePages = 0
+        var batchFailedEnosys = false
+        while donePages < totalPages {
+            let remPages = totalPages - donePages
+            let batchPages = if remPages > BLK_BATCH_MAX_PAGES { BLK_BATCH_MAX_PAGES } else { remPages }
+            let byteStart = donePages * 4096
+            let byteLen = batchPages * 4096
+            let chunkOff = absOff + u64(byteStart)
+            copyIn(d.dmaPtr, 0, &src[byteStart .. byteStart + byteLen], byteLen)
+            for p in 0..batchPages {
+                fillBlkBatchReq(
+                    d.reqPtr,
+                    p,
+                    chunkOff + u64(p * 4096),
+                    d.dmaBaseVa + u64(p * 4096),
+                    true,
+                    d.curQos
+                )
             }
-            let rc = cSyscall(lk.SYS_LEXELL_BLK_BATCH, int(d.fd), ptrToInt(reqMem.ptr()), pages, 0, 0)
-            if rc == pages {
-                if d.writeLogFd >= i32(0) {
-                    try appendWriteLogWrite(d.writeLogFd, absOff, src)
-                }
-                return Ok(Unit{})
-            }
-            if rc < 0 && (rc == -ENOSYS || io.lastErrno() == ENOSYS) {
+            let rc = cSyscall(lk.SYS_LEXELL_BLK_BATCH, int(d.fd), int(d.reqBaseVa), batchPages, 0, 0)
+            if rc == batchPages {
+                donePages += batchPages
+            } else if rc < 0 && (rc == -ENOSYS || io.lastErrno() == ENOSYS) {
                 d.useBlkBatch = false
-            } else if rc < 0 {
+                batchFailedEnosys = true
+                break
+            } else {
                 return Err(fmt.BtrfsError.IoError(EIO))
             }
         }
+        if !batchFailedEnosys {
+            if d.writeLogFd >= i32(0) {
+                try appendWriteLogWrite(d.writeLogFd, absOff, src)
+            }
+            return Ok(Unit{})
+        }
+        let remStart = donePages * 4096
+        try d.pwriteViaArenaOrFallback(absOff + u64(remStart), &src[remStart..n])
+        if d.writeLogFd >= i32(0) {
+            try appendWriteLogWrite(d.writeLogFd, absOff, src)
+        }
+        return Ok(Unit{})
     }
-    try rawPwriteAt(d.fd, absOff, src)
+
+    try d.pwriteViaArenaOrFallback(absOff, src)
     if d.writeLogFd >= i32(0) {
         try appendWriteLogWrite(d.writeLogFd, absOff, src)
     }
     return Ok(Unit{})
+}
+
+pub fn (d: mut &BtrfsDevice) resetStagedWrites() {
+    d.stageDataPages = 0
+    d.stageReqCount = 0
+}
+
+/// Flushes all staged 4 KiB writes accumulated in the persistent DMA arena in 1 `SYS_LEXELL_BLK_BATCH` syscall.
+pub fn (d: mut &BtrfsDevice) flushStagedWrites(): Result[Unit, fmt.BtrfsError] {
+    if d.stageReqCount == 0 {
+        d.stageDataPages = 0
+        return Ok(Unit{})
+    }
+    if d.fd < i32(0) {
+        d.resetStagedWrites()
+        return Err(fmt.BtrfsError.IoError(EBADF))
+    }
+    if !d.writable {
+        d.resetStagedWrites()
+        return Err(fmt.BtrfsError.ReadOnly)
+    }
+    let cnt = d.stageReqCount
+    let rc = cSyscall(lk.SYS_LEXELL_BLK_BATCH, int(d.fd), int(d.reqBaseVa), cnt, 0, 0)
+    if rc == cnt {
+        d.resetStagedWrites()
+        return Ok(Unit{})
+    }
+    if rc < 0 && (rc == -ENOSYS || io.lastErrno() == ENOSYS) {
+        d.useBlkBatch = false
+        for i in 0..cnt {
+            let base = i * 3
+            let absOff = cPeekU64(d.reqPtr, base + 0)
+            let bufVa = cPeekU64(d.reqPtr, base + 1)
+            var sent = 0
+            while sent < 4096 {
+                let p = d.fastVaToPtr(bufVa + u64(sent))
+                let nw = cPwrite(d.fd, p, 4096 - sent, int(absOff) + sent)
+                if nw < 0 {
+                    let e = io.lastErrno()
+                    if e == EINTR { continue }
+                    d.resetStagedWrites()
+                    return Err(fmt.BtrfsError.IoError(if e > 0 { e } else { EIO }))
+                }
+                if nw == 0 {
+                    d.resetStagedWrites()
+                    return Err(fmt.BtrfsError.IoError(EIO))
+                }
+                sent += nw
+            }
+        }
+        d.resetStagedWrites()
+        return Ok(Unit{})
+    }
+    d.resetStagedWrites()
+    return Err(fmt.BtrfsError.IoError(EIO))
+}
+
+/// Stages a single physical 4 KiB-aligned write into the persistent DMA batch buffer.
+pub fn (d: mut &BtrfsDevice) stageSingleWrite(physOff: u64, data: &[byte]): Result[Unit, fmt.BtrfsError] {
+    let single: []PhysTarget = [PhysTarget{
+        devid: u64(1),
+        physOffset: physOff,
+        maxLen: u64(len(data))
+    }]
+    return d.stageMultiStripeWrite(&single, data)
+}
+
+/// Stages a `SINGLE` or `DUP` multi-stripe 4 KiB-aligned write into the persistent DMA batch buffer
+/// (copying `data` into `d.dmaPtr` only once across all mirror stripes!).
+pub fn (d: mut &BtrfsDevice) stageMultiStripeWrite(targets: &[PhysTarget], data: &[byte]): Result[Unit, fmt.BtrfsError] {
+    let n = len(data)
+    let nTargets = len(targets)
+    if n == 0 || nTargets == 0 { return Ok(Unit{}) }
+    if !d.writable { return Err(fmt.BtrfsError.ReadOnly) }
+
+    if !d.useBlkBatch || !d.dmaMapped || d.writeLogFd >= i32(0) || (n & 4095) != 0 {
+        try d.flushStagedWrites()
+        for i in 0..nTargets {
+            try d.writePhys(targets[i].physOffset, data)
+        }
+        return Ok(Unit{})
+    }
+
+    for i in 0..nTargets {
+        let po = targets[i].physOffset
+        if po > d.partBytes || u64(n) > d.partBytes - po || ((d.partOffset + po) & u64(511)) != u64(0) {
+            try d.flushStagedWrites()
+            for j in 0..nTargets {
+                try d.writePhys(targets[j].physOffset, data)
+            }
+            return Ok(Unit{})
+        }
+    }
+
+    let pages = n / 4096
+    let reqsNeeded = pages * nTargets
+    if pages > BLK_BATCH_MAX_PAGES || reqsNeeded > BLK_BATCH_MAX_PAGES {
+        try d.flushStagedWrites()
+        for i in 0..nTargets {
+            try d.writePhys(targets[i].physOffset, data)
+        }
+        return Ok(Unit{})
+    }
+
+    if d.stageDataPages + pages > BLK_BATCH_MAX_PAGES || d.stageReqCount + reqsNeeded > BLK_BATCH_MAX_PAGES {
+        try d.flushStagedWrites()
+    }
+
+    let dataByteOff = d.stageDataPages * 4096
+    copyIn(d.dmaPtr, dataByteOff, data, n)
+    let srcBaseVa = d.dmaBaseVa + u64(dataByteOff)
+
+    for ti in 0..nTargets {
+        let absBase = d.partOffset + targets[ti].physOffset
+        for p in 0..pages {
+            fillBlkBatchReq(
+                d.reqPtr,
+                d.stageReqCount,
+                absBase + u64(p * 4096),
+                srcBaseVa + u64(p * 4096),
+                true,
+                d.curQos
+            )
+            d.stageReqCount += 1
+        }
+    }
+    d.stageDataPages += pages
+    return Ok(Unit{})
+}
+
+/// Immediately writes `data` across all `SINGLE`/`DUP` `targets` (1 `SYS_LEXELL_BLK_BATCH` syscall when `<= 2 MiB`).
+pub fn (d: mut &BtrfsDevice) writeMultiStripesImmediate(targets: &[PhysTarget], data: &[byte]): Result[Unit, fmt.BtrfsError] {
+    try d.stageMultiStripeWrite(targets, data)
+    return d.flushStagedWrites()
 }
 
 /// Submits a batch of 4 KiB-aligned read/write operations to raw virtual addresses (`bufVa`).
@@ -542,6 +843,7 @@ pub fn (d: mut &BtrfsDevice) submitBatch4k(ops: &[BlkBatchOp]): Result[Unit, fmt
     if d.fd < i32(0) { return Err(fmt.BtrfsError.IoError(EBADF)) }
     let count = len(ops)
     if count == 0 { return Ok(Unit{}) }
+    try d.flushStagedWrites()
     var allAligned = true
     for i in 0..count {
         if ops[i].isWrite && !d.writable { return Err(fmt.BtrfsError.ReadOnly) }
@@ -552,38 +854,56 @@ pub fn (d: mut &BtrfsDevice) submitBatch4k(ops: &[BlkBatchOp]): Result[Unit, fmt
             allAligned = false
         }
     }
-    if d.useBlkBatch && allAligned && count <= 512 {
-        var reqMem = ffi.alloc(count * 24)
-        for i in 0..count {
-            let rOff = i * 24
-            let bOff = d.partOffset + ops[i].physOffset
-            let bVa = ops[i].bufVa
-            for b in 0..8 {
-                reqMem.set(rOff + b, byte((bOff >> (b * 8)) & u64(0xff)))
-                reqMem.set(rOff + 8 + b, byte((bVa >> (b * 8)) & u64(0xff)))
+    if d.useBlkBatch && d.dmaMapped && allAligned {
+        var pos = 0
+        var enosysFallback = false
+        while pos < count {
+            let rem = count - pos
+            let batchCnt = if rem > BLK_BATCH_MAX_PAGES { BLK_BATCH_MAX_PAGES } else { rem }
+            for i in 0..batchCnt {
+                let op = ops[pos + i]
+                fillBlkBatchReq(d.reqPtr, i, d.partOffset + op.physOffset, op.bufVa, op.isWrite, d.curQos)
             }
-            reqMem.set(rOff + 16, if ops[i].isWrite { byte(1) } else { byte(0) })
-            for b in 17..24 { reqMem.set(rOff + b, byte(0)) }
-            reqMem.set(rOff + 20, d.curQos)
-        }
-        let rc = cSyscall(lk.SYS_LEXELL_BLK_BATCH, int(d.fd), ptrToInt(reqMem.ptr()), count, 0, 0)
-        if rc == count {
-            if d.writeLogFd >= i32(0) {
-                var logScratch = array(4096, byte(0))
-                for i in 0..count {
-                    if ops[i].isWrite {
-                        copyOut(mut &logScratch, intToPtr(ops[i].bufVa), 0, 4096)
-                        try appendWriteLogWrite(d.writeLogFd, d.partOffset + ops[i].physOffset, &logScratch)
+            let rc = cSyscall(lk.SYS_LEXELL_BLK_BATCH, int(d.fd), int(d.reqBaseVa), batchCnt, 0, 0)
+            if rc == batchCnt {
+                if d.writeLogFd >= i32(0) {
+                    var logScratch = array(4096, byte(0))
+                    for i in 0..batchCnt {
+                        let op = ops[pos + i]
+                        if op.isWrite {
+                            copyOut(mut &logScratch, d.fastVaToPtr(op.bufVa), 0, 4096)
+                            try appendWriteLogWrite(d.writeLogFd, d.partOffset + op.physOffset, &logScratch)
+                        }
                     }
                 }
+                pos += batchCnt
+            } else if rc < 0 && (rc == -ENOSYS || io.lastErrno() == ENOSYS) {
+                d.useBlkBatch = false
+                enosysFallback = true
+                break
+            } else {
+                return Err(fmt.BtrfsError.IoError(EIO))
             }
+        }
+        if !enosysFallback {
             return Ok(Unit{})
         }
-        if rc < 0 && (rc == -ENOSYS || io.lastErrno() == ENOSYS) {
-            d.useBlkBatch = false
-        } else if rc < 0 {
-            return Err(fmt.BtrfsError.IoError(EIO))
+        var scratchRem = array(4096, byte(0))
+        for i in pos..count {
+            let p = d.fastVaToPtr(ops[i].bufVa)
+            let absOff = d.partOffset + ops[i].physOffset
+            if ops[i].isWrite {
+                copyOut(mut &scratchRem, p, 0, 4096)
+                try d.pwriteViaArenaOrFallback(absOff, &scratchRem)
+                if d.writeLogFd >= i32(0) {
+                    try appendWriteLogWrite(d.writeLogFd, absOff, &scratchRem)
+                }
+            } else {
+                try d.preadViaArenaOrFallback(absOff, mut &scratchRem)
+                copyIn(p, 0, &scratchRem, 4096)
+            }
         }
+        return Ok(Unit{})
     }
     var scratch = array(4096, byte(0))
     for i in 0..count {
@@ -591,12 +911,12 @@ pub fn (d: mut &BtrfsDevice) submitBatch4k(ops: &[BlkBatchOp]): Result[Unit, fmt
         let absOff = d.partOffset + ops[i].physOffset
         if ops[i].isWrite {
             copyOut(mut &scratch, p, 0, 4096)
-            try rawPwriteAt(d.fd, absOff, &scratch)
+            try d.pwriteViaArenaOrFallback(absOff, &scratch)
             if d.writeLogFd >= i32(0) {
                 try appendWriteLogWrite(d.writeLogFd, absOff, &scratch)
             }
         } else {
-            try rawPreadAt(d.fd, absOff, mut &scratch)
+            try d.preadViaArenaOrFallback(absOff, mut &scratch)
             copyIn(p, 0, &scratch, 4096)
         }
     }
@@ -607,6 +927,7 @@ pub fn (d: mut &BtrfsDevice) submitBatch4k(ops: &[BlkBatchOp]): Result[Unit, fmt
 pub fn (d: mut &BtrfsDevice) syncDevice(): Result[Unit, fmt.BtrfsError] {
     if d.fd < i32(0) { return Err(fmt.BtrfsError.IoError(EBADF)) }
     if !d.writable { return Err(fmt.BtrfsError.ReadOnly) }
+    try d.flushStagedWrites()
     let rc = cFdatasync(d.fd)
     if rc < i32(0) {
         let e = io.lastErrno()

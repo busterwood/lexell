@@ -21,6 +21,8 @@ import "./btrfs_tree" as btree
 import "./btrfs_write" as bwrite
 import "./btrfs_cow" as bcow
 
+extern "c" fn copyIn(dst: ptr, at: int, src: &[byte], n: int) as "lxllib_copy_in"
+
 pub const BTRFS_MOUNT_ROOT_VINO: u32 = 256
 pub const BTRFS_MAX_VINO: u32        = 0x7ffe_ffff
 pub const BTRFS_MAX_SYMLINK_HOPS: int = 40
@@ -470,12 +472,10 @@ pub fn decompressBtrfsZstd(raw: &[byte], expectedOut: int): Result[[]byte, fmt.B
         return Err(fmt.BtrfsError.CorruptExtent)
     }
     let wireLen = try findZstdFrameWireLen(raw)
-    let frameStr = strFromBytes(&raw[0..wireLen])
-    let decStr = match zstd.decompressMax(&frameStr, expectedOut) {
-        Ok(s)  { s }
+    var out = match zstd.decompressBytesMax(&raw[0..wireLen], expectedOut) {
+        Ok(b)  { b }
         Err(_) { return Err(fmt.BtrfsError.CorruptExtent) }
     }
-    var out = strToBytes(decStr)
     if len(out) <= 0 || len(out) > expectedOut || len(out) + fmt.BTRFS_SECTOR_SIZE <= expectedOut {
         return Err(fmt.BtrfsError.CorruptExtent)
     }
@@ -564,6 +564,16 @@ pub fn decompressExtentPayload(compression: byte, raw: &[byte], expectedOut: int
 
 // ---------------------------------------------------------------- Mounted Btrfs Filesystem Engine
 
+type DentryCacheKey = value record {
+    rootId: u64
+    dirObjId: u64
+    name: str
+}
+
+const INODE_CACHE_CAP: int  = 8192
+const DENTRY_CACHE_CAP: int = 4096
+const COLD_READAHEAD_MAX_PAGES: int = 64
+
 pub type BtrfsFs = record {
     pub dev: bdev.BtrfsDevice
     pub sb: fmt.BtrfsSuperBlock
@@ -591,6 +601,10 @@ pub type BtrfsFs = record {
     vinoTable: []InodeRefKey // index `int(vino - 256)`
     keyToVino: FastMap[InodeRefKey, u32]
     stubParents: FastMap[InodeRefKey, InodeRefKey]
+    inodeCache: FastMap[InodeRefKey, fmt.BtrfsInodeItem]
+    inodeCacheCount: int
+    dentryCache: FastMap[DentryCacheKey, InodeRefKey]
+    dentryCacheCount: int
 
     pub we: bwrite.BtrfsWriteEngine
     openPins: FastMap[u32, u32]
@@ -720,6 +734,22 @@ pub fn mountBtrfs(path: &str, opts: BtrfsMountOpts): Result[BtrfsFs, fmt.BtrfsEr
     let sbRes = try readSuperWithFallback(mut &dev)
     let usedBackup = sbRes.usedBackup
     let sb = sbRes.sb
+
+    // Fail-closed writable-mount feature guards (read-only mounts still permit unknown compat_ro per Btrfs spec)
+    if opts.writable {
+        if sb.numDevices != u64(1) {
+            return Err(fmt.BtrfsError.UnsupportedFeature)
+        }
+        if sb.logRoot != u64(0) {
+            return Err(fmt.BtrfsError.UnsupportedFeature)
+        }
+        if (sb.incompatFlags & fmt.BTRFS_FEATURE_INCOMPAT_MIXED_GROUPS) != u64(0) {
+            return Err(fmt.BtrfsError.UnsupportedFeature)
+        }
+        if (sb.compatRoFlags & (~fmt.BTRFS_SUPPORTED_COMPAT_RO_MASK)) != u64(0) {
+            return Err(fmt.BtrfsError.UnsupportedFeature)
+        }
+    }
 
     var chunks = bdev.newChunkMap(sb.devItem)
     try chunks.loadSysChunkArray(&sb.sysChunkArray)
@@ -864,6 +894,8 @@ pub fn mountBtrfs(path: &str, opts: BtrfsMountOpts): Result[BtrfsFs, fmt.BtrfsEr
     var keyToVino: FastMap[InodeRefKey, u32] = newFastMap()
     keyToVino.put(mountRootKey, BTRFS_MOUNT_ROOT_VINO)
     let stubParents: FastMap[InodeRefKey, InodeRefKey] = newFastMap()
+    let inodeCache: FastMap[InodeRefKey, fmt.BtrfsInodeItem] = newFastMap()
+    let dentryCache: FastMap[DentryCacheKey, InodeRefKey] = newFastMap()
     let we = bwrite.newWriteEngine(opts.compressMode, opts.compressLevel)
     let openPins: FastMap[u32, u32] = newFastMap()
     let orphanUnlinked: FastMap[u32, bool] = newFastMap()
@@ -891,6 +923,10 @@ pub fn mountBtrfs(path: &str, opts: BtrfsMountOpts): Result[BtrfsFs, fmt.BtrfsEr
         vinoTable: vinoTable,
         keyToVino: keyToVino,
         stubParents: stubParents,
+        inodeCache: inodeCache,
+        inodeCacheCount: 0,
+        dentryCache: dentryCache,
+        dentryCacheCount: 0,
         we: we,
         openPins: openPins,
         orphanUnlinked: orphanUnlinked
@@ -977,6 +1013,70 @@ type LoadedInode = value record {
     ino: fmt.BtrfsInodeItem
 }
 
+fn (fs: mut &BtrfsFs) putCachedInode(rootId: u64, objectid: u64, ino: &fmt.BtrfsInodeItem) {
+    if isStubSubvolObjId(objectid) { return }
+    let ik = InodeRefKey{rootId: rootId, objectid: objectid}
+    if !fs.inodeCache.has(&ik) {
+        if fs.inodeCacheCount >= INODE_CACHE_CAP {
+            fs.inodeCache.clear()
+            fs.inodeCacheCount = 0
+        }
+        fs.inodeCacheCount += 1
+    }
+    fs.inodeCache.put(ik, fmt.BtrfsInodeItem{
+        generation: ino.generation,
+        transid: ino.transid,
+        size: ino.size,
+        nbytes: ino.nbytes,
+        blockGroup: ino.blockGroup,
+        nlink: ino.nlink,
+        uid: ino.uid,
+        gid: ino.gid,
+        mode: ino.mode,
+        rdev: ino.rdev,
+        flags: ino.flags,
+        sequence: ino.sequence,
+        atime: ino.atime,
+        ctime: ino.ctime,
+        mtime: ino.mtime,
+        otime: ino.otime
+    })
+}
+
+fn (fs: mut &BtrfsFs) invalidateCachedInode(rootId: u64, objectid: u64) {
+    let ik = InodeRefKey{rootId: rootId, objectid: objectid}
+    if fs.inodeCache.remove(&ik).isSome() && fs.inodeCacheCount > 0 {
+        fs.inodeCacheCount -= 1
+    }
+}
+
+fn (fs: mut &BtrfsFs) putCachedDentry(dirRef: InodeRefKey, name: &str, childRef: InodeRefKey) {
+    let dk = DentryCacheKey{
+        rootId: dirRef.rootId,
+        dirObjId: dirRef.objectid,
+        name: name.clone()
+    }
+    if !fs.dentryCache.has(&dk) {
+        if fs.dentryCacheCount >= DENTRY_CACHE_CAP {
+            fs.dentryCache.clear()
+            fs.dentryCacheCount = 0
+        }
+        fs.dentryCacheCount += 1
+    }
+    fs.dentryCache.put(dk, childRef)
+}
+
+fn (fs: mut &BtrfsFs) removeCachedDentry(dirRef: InodeRefKey, name: &str) {
+    let dk = DentryCacheKey{
+        rootId: dirRef.rootId,
+        dirObjId: dirRef.objectid,
+        name: name.clone()
+    }
+    if fs.dentryCache.remove(&dk).isSome() && fs.dentryCacheCount > 0 {
+        fs.dentryCacheCount -= 1
+    }
+}
+
 fn (fs: mut &BtrfsFs) loadInodeItem(rootId: u64, objectid: u64): Result[LoadedInode, fmt.BtrfsError] {
     let tree = try fs.getSubvolTree(rootId)
     if isStubSubvolObjId(objectid) {
@@ -1001,6 +1101,13 @@ fn (fs: mut &BtrfsFs) loadInodeItem(rootId: u64, objectid: u64): Result[LoadedIn
         }
         return Ok(LoadedInode{tree: tree, ino: stubIno})
     }
+    let ik = InodeRefKey{rootId: rootId, objectid: objectid}
+    match fs.inodeCache.get(&ik) {
+        Some(cachedIno) {
+            return Ok(LoadedInode{tree: tree, ino: cachedIno})
+        }
+        None {}
+    }
     let key = fmt.BtrfsKey{
         objectid: objectid,
         itemType: fmt.BTRFS_INODE_ITEM_KEY,
@@ -1017,6 +1124,7 @@ fn (fs: mut &BtrfsFs) loadInodeItem(rootId: u64, objectid: u64): Result[LoadedIn
     match payOpt {
         Some(pay) {
             let ino = try fmt.decodeInodeItem(&pay, 0)
+            fs.putCachedInode(rootId, objectid, &ino)
             return Ok(LoadedInode{tree: tree, ino: ino})
         }
         None { return Err(fmt.BtrfsError.NotFound) }
@@ -1137,6 +1245,16 @@ fn (fs: mut &BtrfsFs) lookupChildInDir(dirRef: InodeRefKey, comp: &[byte]): Resu
     if (dirIno.mode & fmt.S_IFMT) != fmt.S_IFDIR {
         return Err(fmt.BtrfsError.NotDir)
     }
+    let nameStr = strFromBytes(comp)
+    let dk = DentryCacheKey{
+        rootId: dirRef.rootId,
+        dirObjId: dirRef.objectid,
+        name: nameStr.clone()
+    }
+    match fs.dentryCache.get(&dk) {
+        Some(cachedChild) { return Ok(cachedChild) }
+        None {}
+    }
     let dirKey = fmt.BtrfsKey{
         objectid: dirRef.objectid,
         itemType: fmt.BTRFS_DIR_ITEM_KEY,
@@ -1158,10 +1276,14 @@ fn (fs: mut &BtrfsFs) lookupChildInDir(dirRef: InodeRefKey, comp: &[byte]): Resu
     for ent in entries {
         if bytesEq(&ent.name, comp) {
             if ent.location.itemType == fmt.BTRFS_INODE_ITEM_KEY {
-                return Ok(InodeRefKey{rootId: dirRef.rootId, objectid: ent.location.objectid})
+                let target = InodeRefKey{rootId: dirRef.rootId, objectid: ent.location.objectid}
+                fs.putCachedDentry(dirRef, &nameStr, target)
+                return Ok(target)
             }
             if ent.location.itemType == fmt.BTRFS_ROOT_ITEM_KEY {
-                return fs.resolveRootDirItemTarget(dirRef, ent.location.objectid)
+                let target = try fs.resolveRootDirItemTarget(dirRef, ent.location.objectid)
+                fs.putCachedDentry(dirRef, &nameStr, target)
+                return Ok(target)
             }
             return Err(fmt.BtrfsError.CorruptNode)
         }
@@ -1294,6 +1416,68 @@ fn (fs: mut &BtrfsFs) readDataSectorVerified(
     return Err(lastErr)
 }
 
+/// Reads a contiguous `4096`-byte-multiple logical data range `[startLogical .. startLogical + len(dst))`
+/// in ONE batched `dev.readPhys` call and verifies all sector checksums against `CSUM_TREE`,
+/// falling back to per-sector multi-mirror self-healing if mirror 0 encounters any I/O or csum error.
+fn (fs: mut &BtrfsFs) readDataRangeVerified(
+    startLogical: u64,
+    checkCsum: bool,
+    win: mut &CsumWindow,
+    dst: mut &[byte]
+): Result[Unit, fmt.BtrfsError] {
+    let totalBytes = len(dst)
+    if totalBytes == 0 { return Ok(Unit{}) }
+    let numSectors = totalBytes / fmt.BTRFS_SECTOR_SIZE
+    if numSectors <= 1 {
+        return fs.readDataSectorVerified(startLogical, checkCsum, win, dst)
+    }
+
+    match fs.chunks.mapLogical(startLogical, u64(totalBytes)) {
+        Ok(targets) {
+            if len(targets) > 0 && targets[0].maxLen >= u64(totalBytes) {
+                match fs.dev.readPhys(targets[0].physOffset, dst) {
+                    Ok(_) {
+                        if !checkCsum {
+                            return Ok(Unit{})
+                        }
+                        var allOk = true
+                        for s in 0..numSectors {
+                            let secLog = startLogical + u64(s * fmt.BTRFS_SECTOR_SIZE)
+                            let bOff = s * fmt.BTRFS_SECTOR_SIZE
+                            let exp = try fs.lookupExpectedSectorCsum(secLog, win)
+                            let ok = try fmt.verifyCsum(fs.sb.csumType, &dst[bOff .. bOff + fmt.BTRFS_SECTOR_SIZE], &exp[..])
+                            if !ok {
+                                allOk = false
+                                break
+                            }
+                        }
+                        if allOk {
+                            return Ok(Unit{})
+                        }
+                        if len(targets) == 1 {
+                            return Err(fmt.BtrfsError.CorruptCsum)
+                        }
+                    }
+                    Err(ioErr) {
+                        if len(targets) == 1 {
+                            return Err(ioErr)
+                        }
+                    }
+                }
+            }
+        }
+        Err(e) { return Err(e) }
+    }
+
+    // Per-sector multi-mirror failover (heals even when mirror 0 and mirror 1 have corruptions in different sectors!)
+    for s in 0..numSectors {
+        let secLog = startLogical + u64(s * fmt.BTRFS_SECTOR_SIZE)
+        let bOff = s * fmt.BTRFS_SECTOR_SIZE
+        try fs.readDataSectorVerified(secLog, checkCsum, win, mut &dst[bOff .. bOff + fmt.BTRFS_SECTOR_SIZE])
+    }
+    return Ok(Unit{})
+}
+
 fn clampZeroPastEof(pageBuf: mut &[byte], pageFileOff: u64, fileSize: u64) {
     if fileSize <= pageFileOff {
         for i in 0..fmt.BTRFS_SECTOR_SIZE { pageBuf[i] = byte(0) }
@@ -1401,17 +1585,44 @@ fn (fs: mut &BtrfsFs) loadAndCacheFilePage(
                    u64(fmt.BTRFS_SECTOR_SIZE) > fe.diskNumBytes - fe.extentOffset - relInExt {
                     return Err(fmt.BtrfsError.CorruptExtent)
                 }
-                let sectorLogical = fe.diskBytenr + fe.extentOffset + relInExt
-                var pageBuf = array(fmt.BTRFS_SECTOR_SIZE, byte(0))
+
+                // Compute contiguous uncached readahead run (up to 64 pages = 256 KiB) within this extent
+                let extEnd = extStart + fe.numBytes
+                let eofAligned = bwrite.alignUpU64(ino.size, u64(fmt.BTRFS_SECTOR_SIZE))
+                let effEnd = if eofAligned > pageFileOff && eofAligned < extEnd { eofAligned } else { extEnd }
+                let maxDiskRem = fe.diskNumBytes - fe.extentOffset - relInExt
+                let maxSpanBytes = if effEnd - pageFileOff < maxDiskRem { effEnd - pageFileOff } else { maxDiskRem }
+                var capPages = int(maxSpanBytes / u64(fmt.BTRFS_SECTOR_SIZE))
+                if capPages < 1 { capPages = 1 }
+                if capPages > COLD_READAHEAD_MAX_PAGES { capPages = COLD_READAHEAD_MAX_PAGES }
+
+                var runPages = 1
+                while runPages < capPages && !fs.pageCache.hasCachedPage(vino, pageIdx + u64(runPages)) {
+                    runPages += 1
+                }
+
+                let startLogical = fe.diskBytenr + fe.extentOffset + relInExt
+                var runBuf = array(runPages * fmt.BTRFS_SECTOR_SIZE, byte(0))
                 var cwin = emptyCsumWindow()
-                try fs.readDataSectorVerified(sectorLogical, checkCsum, mut &cwin, mut &pageBuf)
-                clampZeroPastEof(mut &pageBuf, pageFileOff, ino.size)
-                let _ins6 = fs.pageCache.insertPage(vino, pageIdx, &pageBuf)
-                return Ok(pageBuf)
+                try fs.readDataRangeVerified(startLogical, checkCsum, mut &cwin, mut &runBuf)
+
+                for p in 0..runPages {
+                    let pOff = p * fmt.BTRFS_SECTOR_SIZE
+                    let pFileOff = (pageIdx + u64(p)) * u64(fmt.BTRFS_SECTOR_SIZE)
+                    clampZeroPastEof(mut &runBuf[pOff .. pOff + fmt.BTRFS_SECTOR_SIZE], pFileOff, ino.size)
+                    let _ins = fs.pageCache.insertPage(vino, pageIdx + u64(p), &runBuf[pOff .. pOff + fmt.BTRFS_SECTOR_SIZE])
+                }
+
+                if runPages == 1 {
+                    return Ok(runBuf)
+                }
+                var firstOut = array(fmt.BTRFS_SECTOR_SIZE, byte(0))
+                for b in 0..fmt.BTRFS_SECTOR_SIZE { firstOut[b] = runBuf[b] }
+                return Ok(firstOut)
             }
 
             // Compressed regular extent (ZLIB / LZO / ZSTD):
-            // 1. Read & verify CSUM of every on-disk 4 KiB sector in [diskBytenr .. diskBytenr + diskNumBytes)
+            // 1. Read entire compressed extent [diskBytenr .. diskBytenr + diskNumBytes) in 1 batched I/O & verify CSUMs
             // 2. Decompress to `ramBytes`
             // 3. Slice `[extentOffset .. extentOffset + numBytes)` and populate all covered 4 KiB pages into `pageCache`!
             if fe.diskNumBytes > u64(BTRFS_MAX_EXTENT_RAM_BYTES) ||
@@ -1423,32 +1634,28 @@ fn (fs: mut &BtrfsFs) loadAndCacheFilePage(
             }
 
             let diskBytes = int(fe.diskNumBytes)
-            let numSectors = diskBytes / fmt.BTRFS_SECTOR_SIZE
             var compRaw = array(diskBytes, byte(0))
             var cwin = emptyCsumWindow()
-            for s in 0..numSectors {
-                let secLog = fe.diskBytenr + u64(s * fmt.BTRFS_SECTOR_SIZE)
-                let bOff = s * fmt.BTRFS_SECTOR_SIZE
-                try fs.readDataSectorVerified(secLog, checkCsum, mut &cwin, mut &compRaw[bOff .. bOff + fmt.BTRFS_SECTOR_SIZE])
-            }
+            try fs.readDataRangeVerified(fe.diskBytenr, checkCsum, mut &cwin, mut &compRaw)
 
             let ramBuf = try decompressExtentPayload(fe.compression, &compRaw, int(fe.ramBytes))
             let totalSubPages = int((fe.numBytes + u64(fmt.BTRFS_SECTOR_SIZE - 1)) / u64(fmt.BTRFS_SECTOR_SIZE))
             let firstExtentPage = extStart / u64(fmt.BTRFS_SECTOR_SIZE)
             var targetOut = array(fmt.BTRFS_SECTOR_SIZE, byte(0))
+            var pBuf = array(fmt.BTRFS_SECTOR_SIZE, byte(0))
 
             for p in 0..totalSubPages {
                 let curPageIdx = firstExtentPage + u64(p)
                 let curFileOff = curPageIdx * u64(fmt.BTRFS_SECTOR_SIZE)
                 let srcOff = int(fe.extentOffset) + p * fmt.BTRFS_SECTOR_SIZE
-                var pBuf = array(fmt.BTRFS_SECTOR_SIZE, byte(0))
                 let remInSlice = int(fe.extentOffset + fe.numBytes) - srcOff
                 let take = if remInSlice < fmt.BTRFS_SECTOR_SIZE { remInSlice } else { fmt.BTRFS_SECTOR_SIZE }
                 for b in 0..take { pBuf[b] = ramBuf[srcOff + b] }
+                for b in take..fmt.BTRFS_SECTOR_SIZE { pBuf[b] = byte(0) }
                 clampZeroPastEof(mut &pBuf, curFileOff, ino.size)
                 let _ins7 = fs.pageCache.insertPage(vino, curPageIdx, &pBuf)
                 if curPageIdx == pageIdx {
-                    targetOut = pBuf
+                    for b in 0..fmt.BTRFS_SECTOR_SIZE { targetOut[b] = pBuf[b] }
                 }
             }
             return Ok(targetOut)
@@ -1877,6 +2084,49 @@ pub fn (fs: mut &BtrfsFs) readVino(vino: u32, offset: u64, dst: mut &[byte]): Re
     return fs.readVinoWithLoaded(vino, refKey, loaded.tree, &loaded.ino, offset, dst)
 }
 
+/// Zero-double-copy `OP_READ` path: copies decoded file bytes directly from the 4 KiB `PageCache`
+/// arena into `dstBaseVa` without allocating an intermediate heap slice.
+pub fn (fs: mut &BtrfsFs) readVinoToVa(
+    vino: u32,
+    offset: u64,
+    dstBaseVa: u64,
+    reqBytes: int,
+    dstBasePtr: ptr
+): Result[int, fmt.BtrfsError] {
+    let refKey = try fs.resolveVino(vino)
+    let loaded = try fs.loadInodeItem(refKey.rootId, refKey.objectid)
+    let kind = loaded.ino.mode & fmt.S_IFMT
+    if kind == fmt.S_IFDIR {
+        return Err(fmt.BtrfsError.IsDir)
+    }
+    if reqBytes <= 0 || offset >= loaded.ino.size {
+        return Ok(0)
+    }
+    let avail = loaded.ino.size - offset
+    let want = if u64(reqBytes) < avail { reqBytes } else { int(avail) }
+
+    var written = 0
+    var curOff = offset
+    while written < want {
+        let pageIdx = curOff / u64(fmt.BTRFS_SECTOR_SIZE)
+        let inPageOff = int(curOff % u64(fmt.BTRFS_SECTOR_SIZE))
+        let pageRem = fmt.BTRFS_SECTOR_SIZE - inPageOff
+        let remNeed = want - written
+        let take = if pageRem < remNeed { pageRem } else { remNeed }
+
+        if !fs.pageCache.lookupAndCopyToVa(vino, pageIdx, inPageOff, dstBaseVa, written, take) {
+            fs.pageCache.noteMiss()
+            let pageBuf = try fs.loadAndCacheFilePage(vino, refKey, loaded.tree, &loaded.ino, pageIdx)
+            if !fs.pageCache.lookupAndCopyToVa(vino, pageIdx, inPageOff, dstBaseVa, written, take) {
+                copyIn(dstBasePtr, written, &pageBuf[inPageOff .. inPageOff + take], take)
+            }
+        }
+        written += take
+        curOff += u64(take)
+    }
+    return Ok(written)
+}
+
 /// Ensures `(vino, pageIdx)` is decoded & cached, returning its 4 KiB-page-aligned pointer.
 pub fn (fs: mut &BtrfsFs) ensureCachePagePtr(vino: u32, pageIdx: u64): Result[ptr, fmt.BtrfsError] {
     match fs.pageCache.getCachePagePtr(vino, pageIdx) {
@@ -2107,6 +2357,7 @@ pub fn (fs: mut &BtrfsFs) purgeStartupOrphans(): Result[int, fmt.BtrfsError] {
                     mut &subvolLoc,
                     objId
                 )
+                fs.invalidateCachedInode(subvolLoc.rootId, objId)
             } else {
                 let orphanKey = fmt.BtrfsKey{
                     objectid: fmt.BTRFS_ORPHAN_OBJECTID,
@@ -2240,6 +2491,7 @@ fn (fs: mut &BtrfsFs) putInodeInSubvol(
         &pay
     )
     fs.saveSubvolTree(bwrite.copyTreeLoc(subvolLoc))
+    fs.putCachedInode(subvolLoc.rootId, objectid, ino)
     return Ok(Unit{})
 }
 
@@ -2342,7 +2594,7 @@ fn (fs: mut &BtrfsFs) promoteInlineToRegular(
         ino.size
     )
     try fs.putInodeInSubvol(subvolLoc, refKey.objectid, ino)
-    fs.pageCache.invalidateVino(vino)
+    let _insP = fs.pageCache.insertPage(vino, u64(0), &promBuf[0..fmt.BTRFS_SECTOR_SIZE])
     return Ok(Unit{})
 }
 
@@ -2389,6 +2641,7 @@ pub fn (fs: mut &BtrfsFs) openFdPinRelease(vino: u32): Result[Unit, fmt.BtrfsErr
             refKey.objectid
         )
         fs.saveSubvolTree(subvolLoc)
+        fs.invalidateCachedInode(refKey.rootId, refKey.objectid)
         fs.pageCache.invalidateVino(vino)
     }
     return Ok(Unit{})
@@ -2446,6 +2699,7 @@ fn (fs: mut &BtrfsFs) dropNonDirLinkCount(
         targetRef.objectid
     )
     fs.saveSubvolTree(bwrite.copyTreeLoc(subvolLoc))
+    fs.invalidateCachedInode(targetRef.rootId, targetRef.objectid)
     fs.pageCache.invalidateVino(vino)
     return Ok(Unit{})
 }
@@ -2534,6 +2788,8 @@ pub fn (fs: mut &BtrfsFs) createFileAt(
         now
     )
     fs.saveSubvolTree(subvolLoc)
+    fs.putCachedInode(subvolLoc.rootId, dirRef.objectid, &dirIno)
+    fs.putCachedDentry(dirRef, name, InodeRefKey{rootId: dirRef.rootId, objectid: newObjId})
     return fs.internVino(dirRef.rootId, newObjId)
 }
 
@@ -2590,7 +2846,9 @@ pub fn (fs: mut &BtrfsFs) writeVino(vino: u32, offset: u64, src: &[byte]): Resul
         ino.mtime = now
         ino.ctime = now
         try fs.putInodeInSubvol(mut &subvolLoc, refKey.objectid, &ino)
-        fs.pageCache.invalidateVino(vino)
+        var page0 = array(fmt.BTRFS_SECTOR_SIZE, byte(0))
+        for i in 0..len(inlBuf) { page0[i] = inlBuf[i] }
+        let _insInl = fs.pageCache.insertPage(vino, u64(0), &page0)
         return Ok(len(src))
     }
 
@@ -2613,6 +2871,43 @@ pub fn (fs: mut &BtrfsFs) writeVino(vino: u32, offset: u64, src: &[byte]): Resul
         let take = if headLead + remSrc <= batchCap { remSrc } else { batchCap - headLead }
         let curEnd = curOff + u64(take)
         let alignedEnd = bwrite.alignUpU64(curEnd, u64(fmt.BTRFS_SECTOR_SIZE))
+        let stepSize = if curEnd > ino.size { curEnd } else { ino.size }
+
+        if headLead == 0 && curEnd == alignedEnd {
+            let alignedSlice = &src[srcPos .. srcPos + take]
+            try bwrite.writeAlignedRegularExtents(
+                mut &fs.we,
+                mut &fs.dev,
+                mut &fs.sb,
+                mut &fs.chunks,
+                mut &fs.nodeCache,
+                mut &fs.devTree,
+                mut &subvolLoc,
+                refKey.objectid,
+                mut &ino,
+                alignedStart,
+                alignedSlice,
+                stepSize
+            )
+            let now = bwrite.nowTimespec()
+            ino.transid = fs.we.transid
+            ino.mtime = now
+            ino.ctime = now
+            try fs.putInodeInSubvol(mut &subvolLoc, refKey.objectid, &ino)
+
+            let startPg = alignedStart / u64(fmt.BTRFS_SECTOR_SIZE)
+            let nPgs = take / fmt.BTRFS_SECTOR_SIZE
+            if nPgs <= fs.pageCache.numSlots / 2 {
+                for p in 0..nPgs {
+                    let pOff = p * fmt.BTRFS_SECTOR_SIZE
+                    let _insAligned = fs.pageCache.insertPage(vino, startPg + u64(p), &alignedSlice[pOff .. pOff + fmt.BTRFS_SECTOR_SIZE])
+                }
+            } else {
+                fs.pageCache.invalidateRange(vino, startPg, startPg + u64(nPgs))
+            }
+            srcPos += take
+            continue
+        }
 
         var winBuf = array(int(alignedEnd - alignedStart), byte(0))
         if curOff > alignedStart && ino.size > alignedStart {
@@ -2629,7 +2924,6 @@ pub fn (fs: mut &BtrfsFs) writeVino(vino: u32, offset: u64, src: &[byte]): Resul
         for i in 0..take {
             winBuf[headLead + i] = src[srcPos + i]
         }
-        let stepSize = if curEnd > ino.size { curEnd } else { ino.size }
         try bwrite.writeAlignedRegularExtents(
             mut &fs.we,
             mut &fs.dev,
@@ -2649,7 +2943,19 @@ pub fn (fs: mut &BtrfsFs) writeVino(vino: u32, offset: u64, src: &[byte]): Resul
         ino.mtime = now
         ino.ctime = now
         try fs.putInodeInSubvol(mut &subvolLoc, refKey.objectid, &ino)
-        fs.pageCache.invalidateVino(vino)
+
+        let startPg = alignedStart / u64(fmt.BTRFS_SECTOR_SIZE)
+        let nPgs = len(winBuf) / fmt.BTRFS_SECTOR_SIZE
+        if nPgs <= fs.pageCache.numSlots / 2 {
+            for p in 0..nPgs {
+                let pOff = p * fmt.BTRFS_SECTOR_SIZE
+                let pFileOff = (startPg + u64(p)) * u64(fmt.BTRFS_SECTOR_SIZE)
+                clampZeroPastEof(mut &winBuf[pOff .. pOff + fmt.BTRFS_SECTOR_SIZE], pFileOff, ino.size)
+                let _insW = fs.pageCache.insertPage(vino, startPg + u64(p), &winBuf[pOff .. pOff + fmt.BTRFS_SECTOR_SIZE])
+            }
+        } else {
+            fs.pageCache.invalidateRange(vino, startPg, startPg + u64(nPgs))
+        }
         srcPos += take
     }
 
@@ -2699,6 +3005,7 @@ pub fn (fs: mut &BtrfsFs) truncateVino(vino: u32, newSize: u64): Result[Unit, fm
         return Ok(Unit{})
     }
 
+    let oldSize = ino.size
     let layout = try fs.inspectInodeExtentLayout(subvolLoc, refKey.objectid)
     let isInline = match layout {
         InodeExtentLayout.InlineOnly     { true }
@@ -2729,7 +3036,9 @@ pub fn (fs: mut &BtrfsFs) truncateVino(vino: u32, newSize: u64): Result[Unit, fm
             ino.mtime = now
             ino.ctime = now
             try fs.putInodeInSubvol(mut &subvolLoc, refKey.objectid, &ino)
-            fs.pageCache.invalidateVino(vino)
+            var page0 = array(fmt.BTRFS_SECTOR_SIZE, byte(0))
+            for i in 0..len(newInl) { page0[i] = newInl[i] }
+            let _insT = fs.pageCache.insertPage(vino, u64(0), &page0)
             return Ok(Unit{})
         }
         try fs.promoteInlineToRegular(vino, refKey, mut &subvolLoc, mut &ino)
@@ -2750,7 +3059,7 @@ pub fn (fs: mut &BtrfsFs) truncateVino(vino: u32, newSize: u64): Result[Unit, fm
             fmt.BTRFS_MAX_U64
         )
         fs.saveSubvolTree(subvolLoc)
-        fs.pageCache.invalidateVino(vino)
+        fs.pageCache.invalidateRange(vino, cutAligned >> 12, fmt.BTRFS_MAX_U64)
 
         let tailInPage = int(newSize & u64(fmt.BTRFS_SECTOR_SIZE - 1))
         if tailInPage != 0 {
@@ -2792,7 +3101,11 @@ pub fn (fs: mut &BtrfsFs) truncateVino(vino: u32, newSize: u64): Result[Unit, fm
     ino.mtime = now
     ino.ctime = now
     try fs.putInodeInSubvol(mut &subvolLoc, refKey.objectid, &ino)
-    fs.pageCache.invalidateVino(vino)
+    if newSize < oldSize {
+        fs.pageCache.invalidateRange(vino, newSize >> 12, fmt.BTRFS_MAX_U64)
+    } else {
+        fs.pageCache.invalidatePage(vino, oldSize >> 12)
+    }
     return Ok(Unit{})
 }
 
@@ -2876,7 +3189,6 @@ pub fn (fs: mut &BtrfsFs) fallocateVino(vino: u32, mode: u32, offset: u64, lengt
                         origSz
                     )
                     fs.saveSubvolTree(subvolLoc)
-                    fs.pageCache.invalidateVino(vino)
                 }
             }
             let tailPage = bwrite.alignDownU64(endOff, u64(fmt.BTRFS_SECTOR_SIZE))
@@ -2902,7 +3214,6 @@ pub fn (fs: mut &BtrfsFs) fallocateVino(vino: u32, mode: u32, offset: u64, lengt
                         origSz
                     )
                     fs.saveSubvolTree(subvolLoc)
-                    fs.pageCache.invalidateVino(vino)
                 }
             }
             let fullStart = bwrite.alignUpU64(offset, u64(fmt.BTRFS_SECTOR_SIZE))
@@ -2958,7 +3269,11 @@ pub fn (fs: mut &BtrfsFs) fallocateVino(vino: u32, mode: u32, offset: u64, lengt
     ino.mtime = now
     ino.ctime = now
     try fs.putInodeInSubvol(mut &subvolLoc, refKey.objectid, &ino)
-    fs.pageCache.invalidateVino(vino)
+    if mode == punchMask {
+        let startPg = offset >> 12
+        let endPg = bwrite.alignUpU64(endOff, u64(fmt.BTRFS_SECTOR_SIZE)) >> 12
+        fs.pageCache.invalidateRange(vino, startPg, endPg)
+    }
     return Ok(Unit{})
 }
 
@@ -3026,6 +3341,8 @@ pub fn (fs: mut &BtrfsFs) mkdirAt(dirVino: u32, name: &str, mode: u32, uid: u32,
         now
     )
     fs.saveSubvolTree(subvolLoc)
+    fs.putCachedInode(subvolLoc.rootId, dirRef.objectid, &dirIno)
+    fs.putCachedDentry(dirRef, name, InodeRefKey{rootId: dirRef.rootId, objectid: newObjId})
     return fs.internVino(dirRef.rootId, newObjId)
 }
 
@@ -3064,6 +3381,8 @@ pub fn (fs: mut &BtrfsFs) rmdirAt(dirVino: u32, name: &str): Result[Unit, fmt.Bt
         name.bytes(),
         now
     )
+    fs.putCachedInode(subvolLoc.rootId, dirRef.objectid, &dirIno)
+    fs.removeCachedDentry(dirRef, name)
     try bwrite.purgeInodeCompletely(
         mut &fs.we,
         mut &fs.dev,
@@ -3075,6 +3394,7 @@ pub fn (fs: mut &BtrfsFs) rmdirAt(dirVino: u32, name: &str): Result[Unit, fmt.Bt
         childRef.objectid
     )
     fs.saveSubvolTree(subvolLoc)
+    fs.invalidateCachedInode(subvolLoc.rootId, childRef.objectid)
     return Ok(Unit{})
 }
 
@@ -3111,6 +3431,8 @@ pub fn (fs: mut &BtrfsFs) unlinkAt(dirVino: u32, name: &str): Result[Unit, fmt.B
         now
     )
     fs.saveSubvolTree(subvolLoc)
+    fs.putCachedInode(subvolLoc.rootId, dirRef.objectid, &dirIno)
+    fs.removeCachedDentry(dirRef, name)
     return fs.dropNonDirLinkCount(mut &subvolLoc, childRef, mut &childIno, now)
 }
 
@@ -3156,6 +3478,8 @@ pub fn (fs: mut &BtrfsFs) linkAt(oldVino: u32, newDirVino: u32, newName: &str): 
         newName.bytes(),
         now
     )
+    fs.putCachedInode(subvolLoc.rootId, newDirRef.objectid, &newDirIno)
+    fs.putCachedDentry(newDirRef, newName, oldRef)
     oldIno.nlink += u32(1)
     oldIno.transid = fs.we.transid
     oldIno.ctime = now
@@ -3259,6 +3583,8 @@ pub fn (fs: mut &BtrfsFs) symlinkAt(
         now
     )
     fs.saveSubvolTree(subvolLoc)
+    fs.putCachedInode(subvolLoc.rootId, dirRef.objectid, &dirIno)
+    fs.putCachedDentry(dirRef, name, InodeRefKey{rootId: dirRef.rootId, objectid: newObjId})
     return fs.internVino(dirRef.rootId, newObjId)
 }
 
@@ -3352,18 +3678,26 @@ pub fn (fs: mut &BtrfsFs) renameAt(
         var dOld1 = (try fs.loadInodeItem(oldDirRef.rootId, oldDirRef.objectid)).ino
         let _r1 = try bwrite.dirRemoveLink(mut &fs.we, mut &fs.dev, mut &fs.sb, mut &fs.chunks, mut &fs.nodeCache, mut &fs.devTree, mut &subvolLoc, oldDirRef.objectid, mut &dOld1, oldName.bytes(), now)
         fs.saveSubvolTree(subvolLoc)
+        fs.putCachedInode(subvolLoc.rootId, oldDirRef.objectid, &dOld1)
+        fs.removeCachedDentry(oldDirRef, oldName)
 
         var dNew1 = (try fs.loadInodeItem(newDirRef.rootId, newDirRef.objectid)).ino
         let _r2 = try bwrite.dirRemoveLink(mut &fs.we, mut &fs.dev, mut &fs.sb, mut &fs.chunks, mut &fs.nodeCache, mut &fs.devTree, mut &subvolLoc, newDirRef.objectid, mut &dNew1, newName.bytes(), now)
         fs.saveSubvolTree(subvolLoc)
+        fs.putCachedInode(subvolLoc.rootId, newDirRef.objectid, &dNew1)
+        fs.removeCachedDentry(newDirRef, newName)
 
         var dOld2 = (try fs.loadInodeItem(oldDirRef.rootId, oldDirRef.objectid)).ino
         try bwrite.dirInsertLink(mut &fs.we, mut &fs.dev, mut &fs.sb, mut &fs.chunks, mut &fs.nodeCache, mut &fs.devTree, mut &subvolLoc, oldDirRef.objectid, mut &dOld2, dstRef.objectid, fmt.modeToBtrfsFt(dstIno.mode), oldName.bytes(), now)
         fs.saveSubvolTree(subvolLoc)
+        fs.putCachedInode(subvolLoc.rootId, oldDirRef.objectid, &dOld2)
+        fs.putCachedDentry(oldDirRef, oldName, dstRef)
 
         var dNew2 = (try fs.loadInodeItem(newDirRef.rootId, newDirRef.objectid)).ino
         try bwrite.dirInsertLink(mut &fs.we, mut &fs.dev, mut &fs.sb, mut &fs.chunks, mut &fs.nodeCache, mut &fs.devTree, mut &subvolLoc, newDirRef.objectid, mut &dNew2, srcRef.objectid, fmt.modeToBtrfsFt(srcIno.mode), newName.bytes(), now)
         fs.saveSubvolTree(subvolLoc)
+        fs.putCachedInode(subvolLoc.rootId, newDirRef.objectid, &dNew2)
+        fs.putCachedDentry(newDirRef, newName, srcRef)
 
         srcIno.transid = fs.we.transid
         srcIno.ctime = now
@@ -3423,6 +3757,8 @@ pub fn (fs: mut &BtrfsFs) renameAt(
                 now
             )
             fs.saveSubvolTree(subvolLoc)
+            fs.putCachedInode(subvolLoc.rootId, newDirRef.objectid, &curNewDirIno)
+            fs.removeCachedDentry(newDirRef, newName)
             if dstIsDir {
                 try bwrite.purgeInodeCompletely(
                     mut &fs.we,
@@ -3435,6 +3771,7 @@ pub fn (fs: mut &BtrfsFs) renameAt(
                     dstRef.objectid
                 )
                 fs.saveSubvolTree(subvolLoc)
+                fs.invalidateCachedInode(subvolLoc.rootId, dstRef.objectid)
             } else {
                 try fs.dropNonDirLinkCount(mut &subvolLoc, dstRef, mut &dstIno, now)
             }
@@ -3457,6 +3794,8 @@ pub fn (fs: mut &BtrfsFs) renameAt(
         now
     )
     fs.saveSubvolTree(subvolLoc)
+    fs.putCachedInode(subvolLoc.rootId, oldDirRef.objectid, &curOldDirIno)
+    fs.removeCachedDentry(oldDirRef, oldName)
 
     var finNewDirIno = (try fs.loadInodeItem(newDirRef.rootId, newDirRef.objectid)).ino
     try bwrite.dirInsertLink(
@@ -3475,6 +3814,8 @@ pub fn (fs: mut &BtrfsFs) renameAt(
         now
     )
     fs.saveSubvolTree(subvolLoc)
+    fs.putCachedInode(subvolLoc.rootId, newDirRef.objectid, &finNewDirIno)
+    fs.putCachedDentry(newDirRef, newName, srcRef)
 
     srcIno.transid = fs.we.transid
     srcIno.ctime = now
@@ -3778,6 +4119,8 @@ pub fn (fs: mut &BtrfsFs) mknodAt(
         now
     )
     fs.saveSubvolTree(subvolLoc)
+    fs.putCachedInode(subvolLoc.rootId, dirRef.objectid, &dirIno)
+    fs.putCachedDentry(dirRef, name, InodeRefKey{rootId: dirRef.rootId, objectid: newObjId})
     return fs.internVino(dirRef.rootId, newObjId)
 }
 
@@ -3801,7 +4144,9 @@ pub fn (fs: mut &BtrfsFs) commitTransaction(): Result[Unit, fmt.BtrfsError] {
 }
 
 pub fn (fs: mut &BtrfsFs) syncFs(): Result[Unit, fmt.BtrfsError] {
-    try fs.commitTransaction()
+    if fs.we.activeTx {
+        return fs.commitTransaction()
+    }
     if fs.dev.writable {
         try fs.dev.syncDevice()
     }
@@ -3818,6 +4163,10 @@ pub fn (fs: mut &BtrfsFs) abortTransaction(): Result[Unit, fmt.BtrfsError] {
     fs.openPins.clear()
     fs.orphanUnlinked.clear()
     fs.stubParents.clear()
+    fs.inodeCache.clear()
+    fs.inodeCacheCount = 0
+    fs.dentryCache.clear()
+    fs.dentryCacheCount = 0
     fs.we = bwrite.newWriteEngine(compMode, compLvl)
 
     let sbRes = try readSuperWithFallback(mut &fs.dev)
@@ -4055,6 +4404,7 @@ pub fn (fs: mut &BtrfsFs) cloneFile(srcVino: u32, dstVino: u32): Result[Unit, fm
         true
     )
     fs.saveSubvolTree(dstSubvolLoc)
+    fs.putCachedInode(dstSubvolLoc.rootId, dstRef.objectid, &dstIno)
     fs.pageCache.invalidateVino(dstVino)
     return Ok(Unit{})
 }
@@ -4203,10 +4553,11 @@ pub fn (fs: mut &BtrfsFs) cloneFileRange(
         dstIno.mtime = now
         dstIno.ctime = now
         try fs.putInodeInSubvol(mut &dstSubvolLoc, dstRef.objectid, &dstIno)
-        fs.pageCache.invalidateVino(dstVino)
+        let _insCl = fs.pageCache.insertPage(dstVino, dstOff >> 12, &secBuf)
         return Ok(Unit{})
     }
 
+    let oldDstSize = dstIno.size
     if dstIsInline {
         try fs.promoteInlineToRegular(dstVino, dstRef, mut &dstSubvolLoc, mut &dstIno)
         srcTree = try fs.getSubvolTree(srcRef.rootId)
@@ -4232,7 +4583,11 @@ pub fn (fs: mut &BtrfsFs) cloneFileRange(
         false
     )
     fs.saveSubvolTree(dstSubvolLoc)
-    fs.pageCache.invalidateVino(dstVino)
+    fs.putCachedInode(dstSubvolLoc.rootId, dstRef.objectid, &dstIno)
+    fs.pageCache.invalidateRange(dstVino, dstOff >> 12, (dstOff + alignedEff) >> 12)
+    if oldDstSize < dstOff {
+        fs.pageCache.invalidatePage(dstVino, oldDstSize >> 12)
+    }
     return Ok(Unit{})
 }
 
@@ -4279,6 +4634,8 @@ pub fn (fs: mut &BtrfsFs) createSubvolAt(
     )
     fs.saveSubvolTree(parentSubvolLoc)
     fs.saveSubvolTree(newLoc)
+    fs.putCachedInode(parentSubvolLoc.rootId, parentRef.objectid, &parentDirIno)
+    fs.putCachedDentry(parentRef, name, InodeRefKey{rootId: newLoc.rootId, objectid: newLoc.rootDirid})
     let _min = fs.minorForRoot(newLoc.rootId)
     return fs.internVino(newLoc.rootId, newLoc.rootDirid)
 }
@@ -4331,6 +4688,9 @@ pub fn (fs: mut &BtrfsFs) createSnapshotAt(
     )
     fs.saveSubvolTree(dstParentSubvolLoc)
     fs.saveSubvolTree(snapLoc)
+    fs.invalidateCachedInode(dstParentRef.rootId, dstParentRef.objectid)
+    fs.dentryCache.clear()
+    fs.dentryCacheCount = 0
     let _min = fs.minorForRoot(snapLoc.rootId)
     return fs.internVino(snapLoc.rootId, snapLoc.rootDirid)
 }

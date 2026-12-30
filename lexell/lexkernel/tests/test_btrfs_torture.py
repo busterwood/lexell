@@ -1007,6 +1007,77 @@ class TestBtrfsWave2Torture(unittest.TestCase):
         self.assertEqual(j["error"], "CorruptCsum")
         cases_verified += 1
 
+        # 19-22. Fail-closed writable-mount feature guards (`UnsupportedFeature`, 0 leaks):
+        #        num_devices = 2, log_root != 0, MIXED_GROUPS (0x4), unknown compat_ro = 0x4 (VERITY)
+        #        while read-only `audit` still succeeds on compat_ro = 0x4 per Btrfs spec!
+        noop_script = fdir / "noop_tx.tsv"
+        noop_script.write_text("# empty writable mount probe\n", encoding="utf-8")
+
+        def run_cli_rw_probe(buf: bytearray, label: str) -> dict[str, object]:
+            p = fdir / f"case_{label}.btrfs"
+            p.write_bytes(buf)
+            t_case = time.monotonic()
+            res = run_cmd(
+                [str(self.cli_elf), "tx-script", str(p), str(noop_script), "none", "0"],
+                env={"LXL_CHECK": "1"},
+                timeout=15,
+                check=False,
+            )
+            dt = time.monotonic() - t_case
+            p.unlink(missing_ok=True)
+            self.assertEqual(
+                res.returncode,
+                0,
+                f"[{label}] PANIC or LXL_CHECK leak (rc={res.returncode}):\nstdout={res.stdout}\nstderr={res.stderr}",
+            )
+            self.assertNotIn("leak", res.stderr.lower(), f"[{label}] leak on stderr: {res.stderr}")
+            self.assertLess(dt, 10.0, f"[{label}] took too long ({dt:.2f}s)")
+            return json.loads(res.stdout.strip().splitlines()[-1])
+
+        # 19. num_devices = 2 -> writable mount MUST fail closed (`UnsupportedFeature`)
+        b = bytearray(base_dup_bytes)
+        insp = BtrfsImageInspector(b)
+        struct.pack_into("<Q", b, BTRFS_SUPER_OFF + 0x88, 2)
+        insp.recompute_both_supers_crc32c()
+        j = run_cli_rw_probe(b, "19_rw_reject_num_devices_2")
+        self.assertFalse(j["ok"])
+        self.assertEqual(j["error"], "UnsupportedFeature")
+        cases_verified += 1
+
+        # 20. log_root != 0 (dirty Linux fast-fsync LOG_TREE) -> writable mount MUST fail closed
+        b = bytearray(base_dup_bytes)
+        insp = BtrfsImageInspector(b)
+        struct.pack_into("<Q", b, BTRFS_SUPER_OFF + 0x60, 0x1000000)
+        insp.recompute_both_supers_crc32c()
+        j = run_cli_rw_probe(b, "20_rw_reject_dirty_log_root")
+        self.assertFalse(j["ok"])
+        self.assertEqual(j["error"], "UnsupportedFeature")
+        cases_verified += 1
+
+        # 21. MIXED_GROUPS (`incompat_flags |= 0x4`) -> writable mount MUST fail closed
+        b = bytearray(base_dup_bytes)
+        insp = BtrfsImageInspector(b)
+        old_incompat = struct.unpack_from("<Q", b, BTRFS_SUPER_OFF + 0xBC)[0]
+        struct.pack_into("<Q", b, BTRFS_SUPER_OFF + 0xBC, old_incompat | 0x0004)
+        insp.recompute_both_supers_crc32c()
+        j = run_cli_rw_probe(b, "21_rw_reject_mixed_groups")
+        self.assertFalse(j["ok"])
+        self.assertEqual(j["error"], "UnsupportedFeature")
+        cases_verified += 1
+
+        # 22. Unknown compat_ro = 0x4 (VERITY): writable mount MUST fail closed, RO audit MUST SUCCEED!
+        b = bytearray(base_dup_bytes)
+        insp = BtrfsImageInspector(b)
+        old_compat_ro = struct.unpack_from("<Q", b, BTRFS_SUPER_OFF + 0xB4)[0]
+        struct.pack_into("<Q", b, BTRFS_SUPER_OFF + 0xB4, old_compat_ro | 0x0004)
+        insp.recompute_both_supers_crc32c()
+        j_rw = run_cli_rw_probe(b, "22a_rw_reject_compat_ro_verity")
+        self.assertFalse(j_rw["ok"])
+        self.assertEqual(j_rw["error"], "UnsupportedFeature")
+        j_ro = run_cli_audit_checked(b, "22b_ro_allow_compat_ro_verity")
+        self.assertTrue(j_ro["ok"], f"Expected read-only mount to allow compat_ro=0x4, got {j_ro}")
+        cases_verified += 1
+
         elapsed = time.monotonic() - t0
         print(
             f"  [PASS test_04/adversarial_fuzz] hostile_vectors_verified={cases_verified} "

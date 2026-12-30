@@ -18,6 +18,9 @@ import "./btrfs_dev" as bdev
 
 extern "c" fn cMmap(addr: ptr, length: int, prot: int, flags: int, fd: i32, off: int): ptr as "mmap"
 extern "c" fn cMunmap(addr: ptr, length: int): i32 as "munmap"
+extern "c" fn cMemcpy(dst: ptr, src: ptr, n: int): ptr as "memcpy"
+extern "c" fn cPtrAddr(p: ptr): int as "lxllib_ptr_addr"
+extern "c" fn cPokeU64(p: ptr, idx: int, v: u64) as "lxllib_poke_u64"
 extern "c" fn copyIn(dst: ptr, at: int, src: &[byte], n: int) as "lxllib_copy_in"
 extern "c" fn copyOut(dst: mut &[byte], src: ptr, at: int, n: int) as "lxllib_copy_out"
 
@@ -27,20 +30,12 @@ const MAP_PRIV_ANON: int     = 0x22 // MAP_PRIVATE | MAP_ANONYMOUS
 pub const PAGE_CACHE_PAGE_SZ: int = 4096
 
 fn ptrToInt(p: ptr): int {
-    var box = ffi.alloc(8)
-    box.setPtr(0, p)
-    var v = 0
-    for b in 0..8 {
-        v = v | (int(box.get(b)) << (b * 8))
-    }
-    return v
+    return cPtrAddr(p)
 }
 
 fn intToPtr(v: u64): ptr {
     var box = ffi.alloc(8)
-    for b in 0..8 {
-        box.set(b, byte((v >> (b * 8)) & u64(0xff)))
-    }
+    cPokeU64(box.ptr(), 0, v)
     return box.getPtr(0)
 }
 
@@ -61,6 +56,7 @@ fn mixHash64(x0: u64): u64 {
 
 pub type NodeSlot = value record {
     pub valid: bool
+    pub dirtyPin: bool
     pub refBit: byte
     pub logicalBytenr: u64
     pub header: fmt.BtrfsHeader
@@ -76,17 +72,15 @@ pub type NodeCache = record {
     hashMask: int
     hashBuckets: []int
     pub slots: []NodeSlot
-    pub dirtyNodes: FastMap[u64, NodeSlot]
+    pub dirtySet: FastMap[u64, bool]
     clockHand: int
     pub nodeHits: u64
     pub nodeMisses: u64
     pub mirrorFailovers: u64
 }
 
-pub fn newNodeCache(nodesize: int, csumType: u16, expectedFsid: [16]byte, requestedSlots: int): NodeCache {
-    let nSlots = if requestedSlots < 16 { 16 } else { requestedSlots }
-    let hSize = nextPow2(nSlots * 2)
-    let emptyHdr = fmt.BtrfsHeader{
+fn emptyBtrfsHeader(): fmt.BtrfsHeader {
+    return fmt.BtrfsHeader{
         csum: [byte(0); 32],
         fsid: [byte(0); 16],
         bytenr: u64(0),
@@ -97,10 +91,17 @@ pub fn newNodeCache(nodesize: int, csumType: u16, expectedFsid: [16]byte, reques
         nritems: u32(0),
         level: byte(0)
     }
+}
+
+pub fn newNodeCache(nodesize: int, csumType: u16, expectedFsid: [16]byte, requestedSlots: int): NodeCache {
+    let nSlots = if requestedSlots < 16 { 16 } else { requestedSlots }
+    let hSize = nextPow2(nSlots * 2)
+    let emptyHdr = emptyBtrfsHeader()
     var slots: []NodeSlot = withCapacity(nSlots)
     for _ in 0..nSlots {
         append(mut &slots, NodeSlot{
             valid: false,
+            dirtyPin: false,
             refBit: byte(0),
             logicalBytenr: u64(0),
             header: emptyHdr,
@@ -108,7 +109,7 @@ pub fn newNodeCache(nodesize: int, csumType: u16, expectedFsid: [16]byte, reques
             hashNext: -1
         })
     }
-    let dirtyMap: FastMap[u64, NodeSlot] = newFastMap()
+    let dirtySet: FastMap[u64, bool] = newFastMap()
     return NodeCache{
         nodesize: nodesize,
         csumType: csumType,
@@ -117,7 +118,7 @@ pub fn newNodeCache(nodesize: int, csumType: u16, expectedFsid: [16]byte, reques
         hashMask: hSize - 1,
         hashBuckets: array(hSize, -1),
         slots: slots,
-        dirtyNodes: dirtyMap,
+        dirtySet: dirtySet,
         clockHand: 0,
         nodeHits: u64(0),
         nodeMisses: u64(0),
@@ -226,7 +227,7 @@ fn (nc: mut &NodeCache) hashInsert(slotIdx: int, logicalBytenr: u64) {
     nc.hashBuckets[b] = slotIdx
 }
 
-fn (nc: &NodeCache) findSlot(logicalBytenr: u64): int {
+pub fn (nc: &NodeCache) findSlot(logicalBytenr: u64): int {
     let b = nc.bucketOf(logicalBytenr)
     var cur = nc.hashBuckets[b]
     while cur >= 0 {
@@ -238,12 +239,57 @@ fn (nc: &NodeCache) findSlot(logicalBytenr: u64): int {
     return -1
 }
 
+pub fn (nc: &NodeCache) findDirtySlot(logicalBytenr: u64): int {
+    let idx = nc.findSlot(logicalBytenr)
+    if idx >= 0 && nc.slots[idx].dirtyPin {
+        return idx
+    }
+    return -1
+}
+
+fn (nc: mut &NodeCache) growSlots(): int {
+    let oldCount = nc.numSlots
+    let newCount = oldCount * 2
+    let hSize = nextPow2(newCount * 2)
+    let emptyHdr = emptyBtrfsHeader()
+    for _ in oldCount..newCount {
+        append(mut &nc.slots, NodeSlot{
+            valid: false,
+            dirtyPin: false,
+            refBit: byte(0),
+            logicalBytenr: u64(0),
+            header: emptyHdr,
+            data: [],
+            hashNext: -1
+        })
+    }
+    nc.numSlots = newCount
+    nc.hashMask = hSize - 1
+    nc.hashBuckets = array(hSize, -1)
+    for i in 0..oldCount {
+        if nc.slots[i].valid {
+            let bn = nc.slots[i].logicalBytenr
+            let b = nc.bucketOf(bn)
+            nc.slots[i].hashNext = nc.hashBuckets[b]
+            nc.hashBuckets[b] = i
+        } else {
+            nc.slots[i].hashNext = -1
+        }
+    }
+    nc.clockHand = (oldCount + 1) % newCount
+    return oldCount
+}
+
 fn (nc: mut &NodeCache) allocClockSlot(): int {
-    for _ in 0..(nc.numSlots * 2 + 1) {
+    let limit = nc.numSlots * 2 + 2
+    for _ in 0..limit {
         let idx = nc.clockHand
         nc.clockHand = (nc.clockHand + 1) % nc.numSlots
         if !nc.slots[idx].valid {
             return idx
+        }
+        if nc.slots[idx].dirtyPin {
+            continue
         }
         if nc.slots[idx].refBit != byte(0) {
             nc.slots[idx].refBit = byte(0)
@@ -254,14 +300,7 @@ fn (nc: mut &NodeCache) allocClockSlot(): int {
             return idx
         }
     }
-    let idx = nc.clockHand
-    nc.clockHand = (nc.clockHand + 1) % nc.numSlots
-    if nc.slots[idx].valid {
-        let oldBytenr = nc.slots[idx].logicalBytenr
-        nc.hashRemove(idx, oldBytenr)
-        nc.slots[idx].valid = false
-    }
-    return idx
+    return nc.growSlots()
 }
 
 /// Returns a verified `NodeSlot` index for `logicalBytenr`, reading from disk (with automatic
@@ -281,26 +320,6 @@ pub fn (nc: mut &NodeCache) getOrLoadNode(
         return Ok(hitIdx)
     }
 
-    // Check pinned dirty transaction overlay before touching disk (immune to Clock-LRU eviction!)
-    match nc.dirtyNodes.get(&logicalBytenr) {
-        Some(dSlot) {
-            let slotIdx = nc.allocClockSlot()
-            let hdr = dSlot.header
-            nc.slots[slotIdx] = NodeSlot{
-                valid: true,
-                refBit: byte(1),
-                logicalBytenr: logicalBytenr,
-                header: hdr,
-                data: dSlot.data,
-                hashNext: -1
-            }
-            nc.hashInsert(slotIdx, logicalBytenr)
-            nc.nodeHits += u64(1)
-            return Ok(slotIdx)
-        }
-        None {}
-    }
-
     nc.nodeMisses += u64(1)
     let targets = try chunks.mapLogical(logicalBytenr, u64(nc.nodesize))
     var lastErr = fmt.BtrfsError.CorruptNode
@@ -317,6 +336,7 @@ pub fn (nc: mut &NodeCache) getOrLoadNode(
                         let slotIdx = nc.allocClockSlot()
                         nc.slots[slotIdx] = NodeSlot{
                             valid: true,
+                            dirtyPin: false,
                             refBit: byte(1),
                             logicalBytenr: logicalBytenr,
                             header: hdr,
@@ -345,64 +365,82 @@ pub fn (nc: mut &NodeCache) invalidateNode(logicalBytenr: u64) {
     if idx >= 0 {
         nc.hashRemove(idx, logicalBytenr)
         nc.slots[idx].valid = false
+        nc.slots[idx].dirtyPin = false
         nc.slots[idx].data = []
     }
 }
 
-/// Stages an in-transaction dirty B-tree node (`generation == transid`) in both `dirtyNodes`
-/// (pinned until commit/abort) and the live Clock-LRU slot table.
+/// Pins an in-transaction dirty B-tree node (`generation == transid`) directly in `slots`
+/// with zero duplicate buffer allocation (`dirtyPin = true` prevents Clock-LRU eviction).
 pub fn (nc: mut &NodeCache) setDirtyNode(logicalBytenr: u64, hdr: fmt.BtrfsHeader, raw: []byte) {
-    var cacheCopy = array(len(raw), byte(0))
-    for i in 0..len(raw) { cacheCopy[i] = raw[i] }
-    nc.dirtyNodes.put(logicalBytenr, NodeSlot{
-        valid: true,
-        refBit: byte(1),
-        logicalBytenr: logicalBytenr,
-        header: hdr,
-        data: raw,
-        hashNext: -1
-    })
+    nc.dirtySet.put(logicalBytenr, true)
     let existing = nc.findSlot(logicalBytenr)
-    let slotIdx = if existing >= 0 { existing } else { nc.allocClockSlot() }
     if existing < 0 {
+        let slotIdx = nc.allocClockSlot()
         nc.slots[slotIdx] = NodeSlot{
             valid: true,
+            dirtyPin: true,
             refBit: byte(1),
             logicalBytenr: logicalBytenr,
             header: hdr,
-            data: cacheCopy,
+            data: raw,
             hashNext: -1
         }
         nc.hashInsert(slotIdx, logicalBytenr)
     } else {
-        let keepNext = nc.slots[slotIdx].hashNext
-        nc.slots[slotIdx] = NodeSlot{
+        let keepNext = nc.slots[existing].hashNext
+        nc.slots[existing] = NodeSlot{
             valid: true,
+            dirtyPin: true,
             refBit: byte(1),
             logicalBytenr: logicalBytenr,
             header: hdr,
-            data: cacheCopy,
+            data: raw,
             hashNext: keepNext
         }
     }
 }
 
+/// Marks an existing in-cache slot dirty and pinned after an in-place byte mutation.
+pub fn (nc: mut &NodeCache) markSlotDirty(slotIdx: int) {
+    let bn = nc.slots[slotIdx].logicalBytenr
+    nc.slots[slotIdx].dirtyPin = true
+    nc.slots[slotIdx].refBit = byte(1)
+    nc.dirtySet.put(bn, true)
+}
+
+pub fn (nc: &NodeCache) dirtyBytenrList(): []u64 {
+    var out: []u64 = []
+    nc.dirtySet.each(fn(k: &u64, _: &bool) {
+        append(mut &out, k + u64(0))
+    })
+    return out
+}
+
+/// Unpins committed dirty nodes after flushing to disk while keeping them hot in `NodeCache`.
+pub fn (nc: mut &NodeCache) clearDirtyPinsAfterCommit(bytenrs: &[u64]) {
+    for i in 0..len(bytenrs) {
+        let idx = nc.findSlot(bytenrs[i])
+        if idx >= 0 {
+            nc.slots[idx].dirtyPin = false
+        }
+    }
+    nc.dirtySet.clear()
+}
+
 /// Removes an allocated-in-tx node that was subsequently freed in the same transaction.
 pub fn (nc: mut &NodeCache) removeDirtyNode(logicalBytenr: u64) {
-    let _rem = nc.dirtyNodes.remove(&logicalBytenr)
+    let _rem = nc.dirtySet.remove(&logicalBytenr)
     nc.invalidateNode(logicalBytenr)
 }
 
 /// Discards all uncommitted dirty nodes on transaction abort.
 pub fn (nc: mut &NodeCache) abortDirtyNodes() {
-    var keys: []u64 = []
-    nc.dirtyNodes.each(fn(k: &u64, _: &NodeSlot) {
-        append(mut &keys, k + u64(0))
-    })
+    let keys = nc.dirtyBytenrList()
     for b in keys {
         nc.invalidateNode(b)
     }
-    nc.dirtyNodes.clear()
+    nc.dirtySet.clear()
 }
 
 // ---------------------------------------------------------------- Tier B: 4 KiB Page-Aligned Decoded File-Page Cache
@@ -426,6 +464,9 @@ pub type PageCache = record {
     hashMask: int
     hashBuckets: []int
     meta: []PageSlotMeta
+    slotPtrs: []ptr
+    vinoSlotCounts: FastMap[u32, int]
+    ptrBox: ffi.Mem
     clockHand: int
     pub cacheBytes: u64
     pub cacheHits: u64
@@ -448,6 +489,7 @@ pub fn (pc: mut &PageCache) close() {
     pc.validSlots = 0
     pc.cacheBytes = u64(0)
     pc.pinnedRoPages = u64(0)
+    pc.vinoSlotCounts.clear()
 }
 
 pub fn newPageCache(requestedBytes: int): Result[PageCache, fmt.BtrfsError] {
@@ -467,7 +509,9 @@ pub fn newPageCache(requestedBytes: int): Result[PageCache, fmt.BtrfsError] {
     }
     let hSize = nextPow2(slots * 2)
     var meta: []PageSlotMeta = withCapacity(slots)
-    for _ in 0..slots {
+    var slotPtrs: []ptr = withCapacity(slots)
+    var ptrBox = ffi.alloc(8)
+    for i in 0..slots {
         append(mut &meta, PageSlotMeta{
             valid: false,
             refBit: byte(0),
@@ -476,7 +520,10 @@ pub fn newPageCache(requestedBytes: int): Result[PageCache, fmt.BtrfsError] {
             pinCount: u32(0),
             hashNext: -1
         })
+        cPokeU64(ptrBox.ptr(), 0, baseVa + u64(i * PAGE_CACHE_PAGE_SZ))
+        append(mut &slotPtrs, ffi.peekPtr(ptrBox.ptr(), 0))
     }
+    let vCounts: FastMap[u32, int] = newFastMap()
     return Ok(PageCache{
         arenaPtr: base,
         arenaBaseVa: baseVa,
@@ -487,6 +534,9 @@ pub fn newPageCache(requestedBytes: int): Result[PageCache, fmt.BtrfsError] {
         hashMask: hSize - 1,
         hashBuckets: array(hSize, -1),
         meta: meta,
+        slotPtrs: slotPtrs,
+        vinoSlotCounts: vCounts,
+        ptrBox: ptrBox,
         clockHand: 0,
         cacheBytes: u64(0),
         cacheHits: u64(0),
@@ -500,7 +550,35 @@ fn (pc: &PageCache) slotVa(slotIdx: int): u64 {
 }
 
 fn (pc: &PageCache) slotPtr(slotIdx: int): ptr {
-    return intToPtr(pc.slotVa(slotIdx))
+    return pc.slotPtrs[slotIdx]
+}
+
+fn (pc: &PageCache) fastVaToPtr(va: u64): ptr {
+    cPokeU64(pc.ptrBox.ptr(), 0, va)
+    return ffi.peekPtr(pc.ptrBox.ptr(), 0)
+}
+
+fn (pc: mut &PageCache) incVinoCount(vino: u32) {
+    if vino == u32(0) { return }
+    let prev = match pc.vinoSlotCounts.get(&vino) {
+        Some(c) { c }
+        None    { 0 }
+    }
+    pc.vinoSlotCounts.put(vino, prev + 1)
+}
+
+fn (pc: mut &PageCache) decVinoCount(vino: u32) {
+    if vino == u32(0) { return }
+    match pc.vinoSlotCounts.get(&vino) {
+        Some(c) {
+            if c <= 1 {
+                let _ = pc.vinoSlotCounts.remove(&vino)
+            } else {
+                pc.vinoSlotCounts.put(vino, c - 1)
+            }
+        }
+        None {}
+    }
 }
 
 fn (pc: &PageCache) bucketOf(vino: u32, pageIdx: u64): int {
@@ -565,8 +643,12 @@ fn (pc: mut &PageCache) allocClockSlot(): Option[int] {
         } else {
             let oldVino = pc.meta[idx].vino
             let oldPage = pc.meta[idx].pageIdx
-            pc.hashRemove(idx, oldVino, oldPage)
+            if oldVino != u32(0) {
+                pc.hashRemove(idx, oldVino, oldPage)
+                pc.decVinoCount(oldVino)
+            }
             pc.meta[idx].valid = false
+            pc.meta[idx].vino = u32(0)
             pc.validSlots -= 1
             pc.cacheBytes = u64(pc.validSlots) * u64(PAGE_CACHE_PAGE_SZ)
             return Some(idx)
@@ -590,7 +672,32 @@ pub fn (pc: mut &PageCache) lookupAndCopy(vino: u32, pageIdx: u64, inPageOff: in
     pc.meta[idx].refBit = byte(1)
     pc.cacheHits += u64(1)
     if n > 0 {
-        copyOut(dst, pc.slotPtr(idx), inPageOff, n)
+        copyOut(dst, pc.slotPtrs[idx], inPageOff, n)
+    }
+    return true
+}
+
+/// Looks up `(vino, pageIdx)` in O(1) and copies `count` bytes starting at `inPageOff` directly into `dstBaseVa + dstOff`
+/// with zero intermediate buffer allocation.
+pub fn (pc: mut &PageCache) lookupAndCopyToVa(
+    vino: u32,
+    pageIdx: u64,
+    inPageOff: int,
+    dstBaseVa: u64,
+    dstOff: int,
+    count: int
+): bool {
+    let idx = pc.findSlot(vino, pageIdx)
+    if idx < 0 { return false }
+    if inPageOff < 0 || count < 0 || inPageOff + count > PAGE_CACHE_PAGE_SZ {
+        return false
+    }
+    pc.meta[idx].refBit = byte(1)
+    pc.cacheHits += u64(1)
+    if count > 0 {
+        let srcP = pc.fastVaToPtr(pc.slotVa(idx) + u64(inPageOff))
+        let dstP = pc.fastVaToPtr(dstBaseVa + u64(dstOff))
+        let _m = cMemcpy(dstP, srcP, count)
     }
     return true
 }
@@ -606,18 +713,19 @@ pub fn (pc: mut &PageCache) insertPage(vino: u32, pageIdx: u64, page4k: &[byte])
     let existing = pc.findSlot(vino, pageIdx)
     if existing >= 0 {
         if pc.meta[existing].pinCount == u32(0) {
-            copyIn(pc.slotPtr(existing), 0, page4k, PAGE_CACHE_PAGE_SZ)
+            copyIn(pc.slotPtrs[existing], 0, page4k, PAGE_CACHE_PAGE_SZ)
             pc.meta[existing].refBit = byte(1)
             return Some(existing)
         }
         pc.hashRemove(existing, vino, pageIdx)
+        pc.decVinoCount(vino)
         pc.meta[existing].vino = u32(0)
     }
     let slotIdx = match pc.allocClockSlot() {
         Some(s) { s }
         None    { return None }
     }
-    copyIn(pc.slotPtr(slotIdx), 0, page4k, PAGE_CACHE_PAGE_SZ)
+    copyIn(pc.slotPtrs[slotIdx], 0, page4k, PAGE_CACHE_PAGE_SZ)
     pc.meta[slotIdx] = PageSlotMeta{
         valid: true,
         refBit: byte(1),
@@ -627,6 +735,7 @@ pub fn (pc: mut &PageCache) insertPage(vino: u32, pageIdx: u64, page4k: &[byte])
         hashNext: -1
     }
     pc.hashInsert(slotIdx, vino, pageIdx)
+    pc.incVinoCount(vino)
     pc.validSlots += 1
     pc.cacheBytes = u64(pc.validSlots) * u64(PAGE_CACHE_PAGE_SZ)
     return Some(slotIdx)
@@ -697,11 +806,76 @@ pub fn (pc: mut &PageCache) unpinPage(vino: u32, pageIdx: u64): bool {
     return true
 }
 
+/// Invalidates a single 4 KiB page `(vino, pageIdx)` in O(1) hash lookup.
+pub fn (pc: mut &PageCache) invalidatePage(vino: u32, pageIdx: u64) {
+    if !pc.mapped || vino == u32(0) { return }
+    let idx = pc.findSlot(vino, pageIdx)
+    if idx < 0 { return }
+    pc.hashRemove(idx, vino, pageIdx)
+    pc.decVinoCount(vino)
+    if pc.meta[idx].pinCount == u32(0) {
+        pc.meta[idx].valid = false
+        pc.meta[idx].vino = u32(0)
+        pc.validSlots -= 1
+        pc.cacheBytes = u64(pc.validSlots) * u64(PAGE_CACHE_PAGE_SZ)
+    } else {
+        pc.meta[idx].vino = u32(0)
+    }
+}
+
+/// Invalidates cached pages of `vino` in `[startPageIdx .. endPageIdxExclusive)` (`O(k)` for bounded ranges,
+/// `O(1)` when `vino` has 0 cached pages). Pinned `SHARE_RO` pages are safely detached without mutating frames.
+pub fn (pc: mut &PageCache) invalidateRange(vino: u32, startPageIdx: u64, endPageIdxExclusive: u64) {
+    if !pc.mapped || vino == u32(0) || endPageIdxExclusive <= startPageIdx { return }
+    let curCnt = match pc.vinoSlotCounts.get(&vino) {
+        Some(c) { c }
+        None    { 0 }
+    }
+    if curCnt <= 0 { return }
+
+    let span = endPageIdxExclusive - startPageIdx
+    if span <= u64(pc.numSlots / 2) {
+        var p = startPageIdx
+        while p < endPageIdxExclusive {
+            pc.invalidatePage(vino, p)
+            p += u64(1)
+        }
+        return
+    }
+
+    var rem = curCnt
+    for i in 0..pc.numSlots {
+        if pc.meta[i].valid && pc.meta[i].vino == vino {
+            let pIdx = pc.meta[i].pageIdx
+            if pIdx >= startPageIdx && pIdx < endPageIdxExclusive {
+                pc.hashRemove(i, vino, pIdx)
+                pc.decVinoCount(vino)
+                if pc.meta[i].pinCount == u32(0) {
+                    pc.meta[i].valid = false
+                    pc.meta[i].vino = u32(0)
+                    pc.validSlots -= 1
+                } else {
+                    pc.meta[i].vino = u32(0)
+                }
+                rem -= 1
+                if rem <= 0 { break }
+            }
+        }
+    }
+    pc.cacheBytes = u64(pc.validSlots) * u64(PAGE_CACHE_PAGE_SZ)
+}
+
 /// Invalidates cached pages belonging to `vino` (for CoW writes / truncate).
 /// Pinned `SHARE_RO` pages are detached from hash lookup while keeping their physical frame
 /// pinned & immutable so existing read-only mappers never observe in-place mutation.
 pub fn (pc: mut &PageCache) invalidateVino(vino: u32) {
     if !pc.mapped || vino == u32(0) { return }
+    let curCnt = match pc.vinoSlotCounts.get(&vino) {
+        Some(c) { c }
+        None    { 0 }
+    }
+    if curCnt <= 0 { return }
+    var rem = curCnt
     for i in 0..pc.numSlots {
         if pc.meta[i].valid && pc.meta[i].vino == vino {
             let pIdx = pc.meta[i].pageIdx
@@ -713,8 +887,11 @@ pub fn (pc: mut &PageCache) invalidateVino(vino: u32) {
             } else {
                 pc.meta[i].vino = u32(0)
             }
+            rem -= 1
+            if rem <= 0 { break }
         }
     }
+    let _rm = pc.vinoSlotCounts.remove(&vino)
     pc.cacheBytes = u64(pc.validSlots) * u64(PAGE_CACHE_PAGE_SZ)
 }
 
@@ -738,6 +915,7 @@ pub fn (pc: mut &PageCache) invalidateAllUnpinned() {
             }
         }
     }
+    pc.vinoSlotCounts.clear()
     pc.cacheBytes = u64(pc.validSlots) * u64(PAGE_CACHE_PAGE_SZ)
 }
 
@@ -763,6 +941,7 @@ pub fn (pc: mut &PageCache) shrinkUnpinned(maxReclaim: int): int {
         let pIdx = pc.meta[idx].pageIdx
         if v != u32(0) {
             pc.hashRemove(idx, v, pIdx)
+            pc.decVinoCount(v)
         }
         pc.meta[idx].valid = false
         pc.meta[idx].vino = u32(0)
