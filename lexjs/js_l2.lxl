@@ -14123,16 +14123,36 @@ fn lowerExactF64Operand(g: mut &L2Graph, fid: int, snap: i32, cSrc: mut &[]int, 
     return i32(-1)
 }
 
-// Phase 77: Lower exact `L2_F64_TO_I32(ADD/SUB/MUL_F64(...), exact=1)` directly into pure
-// `L2_ADD_I32/SUB_I32/MUL_I32` (kills 4x12-insn cvtsi2sd+vaddsd+cvttsd2si+ucomisd chains in NS advect#46!).
+fn f64SmallIntConst(nd: L2Node, maxAbs: int): int {
+    if nd.op != L2_CONST_F64 || nd.imm64 == (u64(1) << 63) { return 0x7FFFFFFF0000 }
+    let fv = js_val.asFloatRaw(nd.imm64)
+    if fv == fv && fv >= float(-maxAbs) && fv <= float(maxAbs) {
+        let iv = int(fv)
+        if float(iv) == fv { return iv }
+    }
+    return 0x7FFFFFFF0000
+}
+
+fn exactInt32SourceOf(g: &L2Graph, fid: int): i32 {
+    if fid < 0 || fid >= len(g.nodes) { return i32(-1) }
+    let nd = g.nodes[fid]
+    if nd.op == L2_I32_TO_F64 && (nd.b == i32(0) || nd.b == i32(1)) && nd.a >= i32(0) { return nd.a }
+    return i32(-1)
+}
+
+// Phase 77+79: Lower exact `L2_F64_TO_I32(ADD/SUB/MUL_F64(...), exact=1)` into `L2_ADD/SUB/MUL_I32`
+// (NS advect#46 +5.47%!) AND wrapping `ToInt32((a [+/- b]) * C [+/- D])` (|C|,|D| <= 2^20,
+// exact mod 2^32 via |a +/- b| * |C| + |D| <= 2^52 + 2^20 < 2^53!) into pure `NF_TRUNC_I32` ALU
+// (kills PdfJS decrypt#599 22-cycle FP chain!).
 fn lowerExactF64ToI32Ops(g: mut &L2Graph) {
     let nb = len(g.blocks)
+    let badC = 0x7FFFFFFF0000
     for b in 0..nb {
         var hasCand = false
         let bl = &g.blocks[b]
         for ni in 0..len(bl.nodes) {
             let nd = g.nodes[bl.nodes[ni]]
-            if nd.op == L2_F64_TO_I32 && nd.b == i32(1) && nd.a >= i32(0) && nd.aux >= i32(0) && (nd.flags & NF_DEAD) == u16(0) {
+            if nd.op == L2_F64_TO_I32 && (nd.b == i32(1) || nd.b == i32(0)) && nd.a >= i32(0) && (nd.flags & NF_DEAD) == u16(0) {
                 let sop = g.nodes[int(nd.a)].op
                 if sop == L2_ADD_F64 || sop == L2_SUB_F64 || sop == L2_MUL_F64 { hasCand = true; break }
             }
@@ -14161,6 +14181,61 @@ fn lowerExactF64ToI32Ops(g: mut &L2Graph) {
                         continue
                     } else {
                         while len(cSrc) > snapLen { let _s = pop(mut &cSrc); let _d = pop(mut &cDst) }
+                    }
+                }
+            } else if nd.op == L2_F64_TO_I32 && nd.b == i32(0) && nd.a >= i32(0) && (nd.flags & NF_DEAD) == u16(0) {
+                let srcNd = g.nodes[int(nd.a)]
+                var mulId = -1; var dVal = 0; var hasD = false; var okT = false
+                if srcNd.op == L2_MUL_F64 {
+                    mulId = int(nd.a); okT = true
+                } else if (srcNd.op == L2_ADD_F64 || srcNd.op == L2_SUB_F64) && srcNd.a >= i32(0) && srcNd.b >= i32(0) {
+                    let da = f64SmallIntConst(g.nodes[int(srcNd.a)], 1048576)
+                    let db = f64SmallIntConst(g.nodes[int(srcNd.b)], 1048576)
+                    if db != badC && g.nodes[int(srcNd.a)].op == L2_MUL_F64 {
+                        mulId = int(srcNd.a); dVal = if srcNd.op == L2_SUB_F64 { -int(db) } else { int(db) }; hasD = dVal != 0; okT = true
+                    } else if srcNd.op == L2_ADD_F64 && da != badC && g.nodes[int(srcNd.b)].op == L2_MUL_F64 {
+                        mulId = int(srcNd.b); dVal = int(da); hasD = dVal != 0; okT = true
+                    }
+                }
+                if okT && mulId >= 0 && g.nodes[mulId].a >= i32(0) && g.nodes[mulId].b >= i32(0) {
+                    let mNd = g.nodes[mulId]
+                    let ca = f64SmallIntConst(g.nodes[int(mNd.a)], 1048576)
+                    let cb = f64SmallIntConst(g.nodes[int(mNd.b)], 1048576)
+                    var cVal = 0; var xId = -1
+                    if cb != badC { cVal = int(cb); xId = int(mNd.a) }
+                    else if ca != badC { cVal = int(ca); xId = int(mNd.b) }
+                    if xId >= 0 {
+                        var xI = exactInt32SourceOf(g, xId)
+                        var xaI = i32(-1); var xbI = i32(-1); var xSub = false
+                        if xI < i32(0) {
+                            let xNd = g.nodes[xId]
+                            if xNd.op == L2_ADD_F64 || xNd.op == L2_SUB_F64 {
+                                xaI = exactInt32SourceOf(g, int(xNd.a))
+                                xbI = exactInt32SourceOf(g, int(xNd.b))
+                                xSub = xNd.op == L2_SUB_F64
+                            }
+                        }
+                        if xI >= i32(0) || (xaI >= i32(0) && xbI >= i32(0)) {
+                            if xI < i32(0) {
+                                xI = g.addNode(-1, if xSub { L2_SUB_I32 } else { L2_ADD_I32 }, REP_I32, NF_PURE | NF_TRUNC_I32, xaI, xbI, 0, 0, u64(0))
+                                append(mut &newNs, int(xI))
+                            }
+                            let cN = g.addNode(-1, L2_CONST_I32, REP_I32, NF_CONST, i32(cVal), 0, 0, 0, u64(0))
+                            let mI = g.addNode(-1, L2_MUL_I32, REP_I32, NF_PURE | NF_TRUNC_I32, xI, cN, 0, 0, u64(0))
+                            append(mut &newNs, int(cN)); append(mut &newNs, int(mI))
+                            var resI = mI
+                            if hasD {
+                                resI = g.addNode(-1, L2_ADD_I32_IMM, REP_I32, NF_PURE | NF_TRUNC_I32, mI, i32(dVal), 0, 0, u64(0))
+                                append(mut &newNs, int(resI))
+                            }
+                            g.nodes[nid].op = L2_COPY_I32
+                            g.nodes[nid].flags = NF_PURE
+                            g.nodes[nid].a = resI
+                            g.nodes[nid].b = i32(0)
+                            g.nodes[nid].aux = i32(0)
+                            append(mut &newNs, nid)
+                            continue
+                        }
                     }
                 }
             }
@@ -32445,8 +32520,7 @@ fn emitNode(snapVm: mut &L2VmSnap, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitC
             } else if g.nodes[valId].rep == REP_F64 && pSr == js_cage.SREP_I32 && ctx.schemaSlotRepsAddr != 0 {
                 let xv = loadXmmOrReg(g, ec, valId, 0)
                 let nonNan = isProvablyNonNanF64(g, valId)
-                var pNanP = -1
-                if !nonNan { ec.hb.ucomisd(xv, xv); pNanP = ec.hb.jccRel32(x64_v3.CC_P) }
+                // Phase 79: skip redundant hot `ucomisd(xv, xv); jp` — `ucomisd(xv, 1); jp` below already catches NaN!
                 ec.hb.cvttsd2siR32Xmm(x64_v3.R11, xv)
                 ec.hb.cvtsi2sdXmmR32(1, x64_v3.R11)
                 ec.hb.ucomisd(xv, 1)
@@ -32462,11 +32536,10 @@ fn emitNode(snapVm: mut &L2VmSnap, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitC
                 ec.hb.orRR(x64_v3.R10, x64_v3.R15)
                 let resPolyI = ec.hb.pos()
                 let cPolyI = ec.cb.pos()
-                if pNanP >= 0 { append(mut &ec.coldLinks, L2ColdLink{hotPatchAt: pNanP, coldTarget: cPolyI}) }
                 append(mut &ec.coldLinks, L2ColdLink{hotPatchAt: pKf1, coldTarget: cPolyI})
                 append(mut &ec.coldLinks, L2ColdLink{hotPatchAt: pKf2, coldTarget: cPolyI})
                 append(mut &ec.coldLinks, L2ColdLink{hotPatchAt: pKnz, coldTarget: cPolyI})
-                if pNanP >= 0 {
+                if !nonNan {
                     ec.cb.ucomisd(xv, xv)
                     let pWasNan = ec.cb.jccRel32(x64_v3.CC_P)
                     ec.cb.movqR64Xmm(x64_v3.R10, xv)
