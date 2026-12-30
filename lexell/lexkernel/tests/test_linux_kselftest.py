@@ -6,7 +6,7 @@ and focused syscall conformance tests under tests/kselftest/ and executes them
 inside LexKernel via scripts/lexkernel-run (QEMU/KVM).
 
 Usage:
-  python3 tests/test_linux_kselftest.py [--only NAME]... [--strict] [--no-kvm]
+  python3 tests/test_linux_kselftest.py [--only NAME]... [--fs ext4|btrfs] [--fsck] [--strict] [--no-kvm]
 """
 
 from __future__ import annotations
@@ -1320,8 +1320,18 @@ def stage_execveat_companion(bin_path: Path, build_dir: Path) -> Path:
     return env_dir
 
 
-def run_case(case: KselftestCase, bin_path: Path, build_dir: Path, *, no_kvm: bool) -> RunSummary:
-    cmd = [sys.executable, str(LEXKERNEL_RUN), "--timeout", str(case.timeout)]
+def run_case(
+    case: KselftestCase,
+    bin_path: Path,
+    build_dir: Path,
+    *,
+    no_kvm: bool,
+    fs_type: str = "ext4",
+    fsck: bool = False,
+) -> RunSummary:
+    cmd = [sys.executable, str(LEXKERNEL_RUN), "--timeout", str(case.timeout), "--fs", fs_type]
+    if fsck:
+        cmd.append("--fsck")
     if no_kvm:
         cmd.append("--no-kvm")
     if case.stage_execveat_env:
@@ -1354,6 +1364,10 @@ def run_case(case: KselftestCase, bin_path: Path, build_dir: Path, *, no_kvm: bo
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run upstream Linux kselftests (Batches 1-10) on LexKernel.")
     parser.add_argument("--only", action="append", default=[], help="Run only named test(s)")
+    parser.add_argument("--fs", choices=("ext4", "btrfs"), default="ext4",
+                        help="Filesystem type for /mnt passed to lexkernel-run (default: ext4)")
+    parser.add_argument("--fsck", action="store_true",
+                        help="Pass --fsck to lexkernel-run for post-exit filesystem consistency verification")
     parser.add_argument("--strict", action="store_true",
                         help="Fail if any diagnostic/bug-finding upstream test fails")
     parser.add_argument("--no-kvm", action="store_true", help="Pass --no-kvm to lexkernel-run")
@@ -1383,13 +1397,19 @@ def main(argv: list[str] | None = None) -> int:
             compiled.append((case, bin_path))
             print(f"  COMPILED {case.name} ({case.compiler})")
 
-        print(f"\n[kselftest] Executing under lexkernel-run...")
+        fsck_label = " --fsck" if args.fsck else ""
+        print(f"\n[kselftest] Executing under lexkernel-run (--fs {args.fs}{fsck_label})...")
         for case, bin_path in compiled:
-            s = run_case(case, bin_path, build_dir, no_kvm=args.no_kvm)
+            s = run_case(
+                case, bin_path, build_dir,
+                no_kvm=args.no_kvm, fs_type=args.fs, fsck=args.fsck,
+            )
             summaries.append(s)
 
             if s.rc == 124:
                 status = "TIMEOUT"
+            elif s.rc == 123:
+                status = "FSCK-FAIL"
             elif s.rc == KSFT_SKIP and s.failed == 0:
                 status = "SKIP"
             elif s.failed == 0 and s.rc == KSFT_PASS:
@@ -1415,7 +1435,7 @@ def main(argv: list[str] | None = None) -> int:
 
     hard_errors = 0
     for s in summaries:
-        if s.rc == 124:
+        if s.rc in (123, 124):
             hard_errors += 1
         elif s.case.gate and (s.failed > 0 or s.rc not in (KSFT_PASS, KSFT_SKIP)):
             hard_errors += 1

@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -201,10 +202,16 @@ TEST_F(stat_fs, stat_fstat_newfstatat_statx_consistency)
 
 	close(fd);
 
-	/* Directory metadata */
+	/* Directory metadata: Btrfs directories always report st_nlink == 1; ext4/tmpfs report >= 2 */
+	struct statfs sf_dir;
+	ASSERT_EQ(statfs(p_sub, &sf_dir), 0);
 	ASSERT_EQ(raw_stat(p_sub, &st_s), 0);
 	EXPECT_TRUE(S_ISDIR(st_s.st_mode));
-	EXPECT_GE(st_s.st_nlink, 2);
+	if ((unsigned long long)sf_dir.f_type == 0x9123683eULL) {
+		EXPECT_EQ(st_s.st_nlink, (nlink_t)1);
+	} else {
+		EXPECT_GE(st_s.st_nlink, (nlink_t)2);
+	}
 
 	/* fstat on pipe -> S_ISFIFO */
 	int pfd[2];

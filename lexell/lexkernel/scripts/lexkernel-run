@@ -4,8 +4,8 @@
 Usage:
   lexkernel-run [--cpus N] [--mem 512M] [--port HOST:GUEST]... [--net] [--no-kvm]
                 [--env KEY=VAL]... [--cwd DIR] [--arg0 NAME] [--copy-in HOST[:GUEST]]...
-                [--disk PATH] [--profile full|server] [--timeout S] [--kernel-elf PATH]
-                [--] <linux-binary> [args...]
+                [--disk PATH] [--fs ext4|btrfs] [--fsck] [--profile full|server]
+                [--timeout S] [--kernel-elf PATH] [--] <linux-binary> [args...]
 """
 
 from __future__ import annotations
@@ -394,6 +394,53 @@ def ensure_lexfsd_elf(cdir: Path) -> Path:
     return cached
 
 
+def ensure_lexbtrfsd_elf(cdir: Path) -> Path:
+    src = KERNEL_POC / "userspace" / "btrfs" / "lexbtrfsd.lxl"
+    cached = cdir / "lexbtrfsd.elf"
+    lxlc = resolve_lxlc()
+    lxl_lib = Path(os.environ.get("LXL_LIB") or (REPO_ROOT / "lexell" / "lib"))
+    deps = [
+        KERNEL_POC / "userspace" / "btrfs",
+        KERNEL_POC / "lib",
+        lxl_lib,
+        lxlc,
+    ]
+    if cached.is_file() and cached.stat().st_mtime >= latest_mtime(deps):
+        return cached
+    print(f"[lexkernel-run] building lexbtrfsd.elf (cached at {cached})...", file=sys.stderr)
+    tmp_out = atomic_tmp_path(cached)
+    try:
+        run_checked(
+            [str(lxlc), str(src), "-O", "-L", str(lxl_lib), "-o", str(tmp_out)],
+            cwd=REPO_ROOT,
+        )
+        os.replace(tmp_out, cached)
+    except Exception:
+        tmp_out.unlink(missing_ok=True)
+        raise
+    return cached
+
+
+_UNSHARE_ROOT_OK: bool | None = None
+
+
+def can_unshare_root() -> bool:
+    global _UNSHARE_ROOT_OK
+    if _UNSHARE_ROOT_OK is None:
+        unshare_bin = shutil.which("unshare")
+        if not unshare_bin:
+            _UNSHARE_ROOT_OK = False
+        else:
+            res = subprocess.run(
+                [unshare_bin, "-r", "true"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                check=False,
+            )
+            _UNSHARE_ROOT_OK = res.returncode == 0
+    return _UNSHARE_ROOT_OK
+
+
 def ensure_init_wrapper_elf(cdir: Path) -> Path:
     script_mt = Path(__file__).stat().st_mtime
     cached = cdir / "lexrun_init.elf"
@@ -524,7 +571,7 @@ def make_tree_writable(root: Path) -> None:
                     pass
 
 
-def build_initrd_and_ext4(
+def build_initrd_and_rootfs(
     tmpdir: Path,
     target_bin: Path,
     target_args: list[str],
@@ -535,6 +582,8 @@ def build_initrd_and_ext4(
     is_dynamic: bool,
     libs: dict[str, Path],
     pt_interp: str | None,
+    *,
+    fs_type: str = "ext4",
 ) -> tuple[Path, Path]:
     ext4_dir = tmpdir / "ext4_root"
     ext4_dir.mkdir(parents=True, exist_ok=True)
@@ -680,6 +729,21 @@ def build_initrd_and_ext4(
             sz = p.stat().st_size
             total_block_bytes += ((sz + 4095) & ~4095) if sz > 0 else 4096
     needed_bytes = total_block_bytes * 2 + entry_count * 4096
+    if fs_type == "btrfs":
+        img_mb = max(128, (needed_bytes // (1024 * 1024)) + 64)
+        fs_img = tmpdir / "rootfs.btrfs"
+        with open(fs_img, "wb") as f:
+            f.truncate(img_mb * 1024 * 1024)
+        mkfs_btrfs_bin = require_tool("mkfs.btrfs", "/usr/bin/mkfs.btrfs" if Path("/usr/bin/mkfs.btrfs").is_file() else None)
+        mkfs_cmd = [
+            mkfs_btrfs_bin, "-q", "-f", "-L", "lexrun",
+            "--compress", "zstd", "-r", str(ext4_dir), str(fs_img),
+        ]
+        if can_unshare_root():
+            mkfs_cmd = ["unshare", "-r", *mkfs_cmd]
+        run_checked(mkfs_cmd)
+        return initrd_path, fs_img
+
     img_mb = max(32, (needed_bytes // (1024 * 1024)) + 16)
     ext4_img = tmpdir / "rootfs.ext4"
     with open(ext4_img, "wb") as f:
@@ -689,7 +753,15 @@ def build_initrd_and_ext4(
     return initrd_path, ext4_img
 
 
-def build_limine_iso(tmpdir: Path, kernel_elf: Path, lexfsd_elf: Path, init_elf: Path, initrd_tar: Path) -> Path:
+def build_limine_iso(
+    tmpdir: Path,
+    kernel_elf: Path,
+    lexfsd_elf: Path,
+    init_elf: Path,
+    initrd_tar: Path,
+    *,
+    fs_type: str = "ext4",
+) -> Path:
     limine_bios_sys = DEFAULT_LIMINE_DIR / "limine-bios.sys"
     limine_bios_cd = DEFAULT_LIMINE_DIR / "limine-bios-cd.bin"
     if not limine_bios_sys.is_file() or not limine_bios_cd.is_file():
@@ -704,6 +776,7 @@ def build_limine_iso(tmpdir: Path, kernel_elf: Path, lexfsd_elf: Path, init_elf:
     shutil.copy2(limine_bios_sys, boot_dir / "limine-bios.sys")
     shutil.copy2(limine_bios_cd, boot_dir / "limine-bios-cd.bin")
 
+    mod_cmdline = "lexfsd --compress zstd" if fs_type == "btrfs" else "lexfsd"
     (boot_dir / "limine.conf").write_text(
         "timeout: 0\n\n"
         "/LexellKernel\n"
@@ -714,7 +787,7 @@ def build_limine_iso(tmpdir: Path, kernel_elf: Path, lexfsd_elf: Path, init_elf:
         "    module_path: boot():/boot/initrd.tar\n"
         "    module_cmdline: initrd\n"
         "    module_path: boot():/boot/lexfsd.elf\n"
-        "    module_cmdline: lexfsd\n"
+        f"    module_cmdline: {mod_cmdline}\n"
     )
 
     iso_path = tmpdir / "lexrun.iso"
@@ -785,14 +858,14 @@ def split_cli_argv(raw: list[str]) -> tuple[list[str], list[str]]:
     opts: list[str] = []
     value_flags = {
         "--cpus", "--mem", "--port", "--profile", "--timeout", "--kernel-elf",
-        "--env", "-e", "--cwd", "--workdir", "--arg0", "--copy-in", "--disk",
+        "--env", "-e", "--cwd", "--workdir", "--arg0", "--copy-in", "--disk", "--fs",
     }
     i = 0
     while i < len(raw):
         tok = raw[i]
         if tok == "--":
             return opts, raw[i + 1:]
-        if tok in ("-h", "--help", "--net", "--no-kvm"):
+        if tok in ("-h", "--help", "--net", "--no-kvm", "--fsck"):
             opts.append(tok)
             i += 1
             continue
@@ -840,6 +913,10 @@ def main(argv: list[str] | None = None) -> int:
                         help="Copy host file/dir into guest /mnt (default /mnt/in/<name>)")
     parser.add_argument("--disk", default=None, metavar="PATH",
                         help="Attach an extra raw disk image as second virtio-blk-pci drive")
+    parser.add_argument("--fs", choices=("ext4", "btrfs"), default="ext4",
+                        help="Filesystem type for /mnt root disk (default: ext4)")
+    parser.add_argument("--fsck", action="store_true",
+                        help="Run read-only filesystem consistency check after clean guest exit")
     parser.add_argument("--profile", choices=("full", "server"), default="full",
                         help="LexKernel build profile (default: full)")
     parser.add_argument("--timeout", type=float, default=60.0,
@@ -893,7 +970,7 @@ def main(argv: list[str] | None = None) -> int:
         qemu_bin = require_tool("qemu-system-x86_64", DEFAULT_QEMU)
         cdir = cache_dir()
         kernel_elf = ensure_kernel_elf(args.profile, args.kernel_elf, cdir)
-        lexfsd_elf = ensure_lexfsd_elf(cdir)
+        lexfsd_elf = ensure_lexbtrfsd_elf(cdir) if args.fs == "btrfs" else ensure_lexfsd_elf(cdir)
         init_elf = ensure_init_wrapper_elf(cdir)
 
         is_dynamic, libs = collect_ldd_libs(target_path)
@@ -906,11 +983,13 @@ def main(argv: list[str] | None = None) -> int:
         tmpdir = Path(tmp)
         try:
             try:
-                initrd_tar, ext4_img = build_initrd_and_ext4(
+                initrd_tar, fs_img = build_initrd_and_rootfs(
                     tmpdir, target_path, target_args, args.arg0, args.env, args.cwd,
-                    copy_ins, is_dynamic, libs, pt_interp
+                    copy_ins, is_dynamic, libs, pt_interp, fs_type=args.fs,
                 )
-                iso_path = build_limine_iso(tmpdir, kernel_elf, lexfsd_elf, init_elf, initrd_tar)
+                iso_path = build_limine_iso(
+                    tmpdir, kernel_elf, lexfsd_elf, init_elf, initrd_tar, fs_type=args.fs,
+                )
             except RuntimeError as exc:
                 print(f"lexkernel-run: {exc}", file=sys.stderr)
                 return 2
@@ -928,7 +1007,7 @@ def main(argv: list[str] | None = None) -> int:
                 "-display", "none",
                 "-monitor", "none",
                 "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
-                "-drive", f"file={ext4_img},if=none,id=nvm,format=raw",
+                "-drive", f"file={fs_img},if=none,id=nvm,format=raw",
                 "-device", f"virtio-blk-pci,drive=nvm,num-queues={min(args.cpus, 2)},vectors=3,disable-legacy=on",
                 "-cdrom", str(iso_path),
             ])
@@ -1067,6 +1146,34 @@ def main(argv: list[str] | None = None) -> int:
                     sys.stderr.write("--- qemu stderr ---\n")
                     sys.stderr.write(b"".join(qemu_stderr_chunks).decode("utf-8", errors="replace"))
                 return 1
+            if args.fsck:
+                try:
+                    if args.fs == "btrfs":
+                        btrfs_bin = require_tool("btrfs", "/usr/bin/btrfs" if Path("/usr/bin/btrfs").is_file() else None)
+                        fsck_cmd = [btrfs_bin, "check", "--readonly", str(fs_img)]
+                    else:
+                        e2fsck_bin = require_tool("e2fsck")
+                        fsck_cmd = [e2fsck_bin, "-fn", str(fs_img)]
+                except RuntimeError as exc:
+                    print(f"lexkernel-run: {exc}", file=sys.stderr)
+                    return 123
+                fsck_res = subprocess.run(
+                    fsck_cmd,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if fsck_res.returncode != 0:
+                    print(
+                        f"lexkernel-run: --fsck failed (rc={fsck_res.returncode}): {' '.join(fsck_cmd)}",
+                        file=sys.stderr,
+                    )
+                    if fsck_res.stdout:
+                        sys.stderr.write(fsck_res.stdout)
+                    if fsck_res.stderr:
+                        sys.stderr.write(fsck_res.stderr)
+                    return 123
             return guest_exit
         finally:
             make_tree_writable(tmpdir / "ext4_root")
