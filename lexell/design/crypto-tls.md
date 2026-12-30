@@ -177,8 +177,8 @@ python3 lexell/lexkernel/tests/test_kernel_rng.py
 ### 4.5 Constant-Time, Zero-T-Table & Zeroization Verification (`tools/crypto_ct_check.py`)
 
 [tools/crypto_ct_check.py](../tools/crypto_ct_check.py) combines static binary/source invariants with a `dudect`-style Welch's *t*-test timing harness on `-O` native binaries (`LXL_CHECK=1`):
-- **Static checks:** asserts zero secret-indexed AES tables (`AES_TE0`, `AES_TD0`, `AES_SBOX0`, `AES_SBOX1`) in `crypto_sym.lxl`, verifies `cmovnc` Carry-Flag guard for `lxl_rdrand`/`lxl_rdseed` in `x64gen.lxl`, and verifies compiler-barrier `lxllib_zeroize` is retained in `-O` disassembly and wipes memory at runtime.
-- **Empirical Welch's *t*-test (branchless same-slot input prep, 12,000 samples):** all 7 primitives pass well within constant-time bounds (`constantTimeEq |t|=1.62`, `aes128_bitsliced_sw |t|=8.74`, `aes256_hw |t|=1.34`, `aes256_gcm_sw |t|=1.89`, `chacha20_poly1305 |t|=0.37`, `x25519 |t|=0.05`, `mlkem768_decaps_fo |t|=1.88`).
+- **Static checks:** asserts zero secret-indexed AES tables (`AES_TE0`, `AES_TD0`, `AES_SBOX0`, `AES_SBOX1`) in `crypto_sym.lxl`, verifies `cmovnc` Carry-Flag guard for `lxl_rdrand`/`lxl_rdseed` in `x64gen.lxl`, verifies compiler-barrier `lxllib_zeroize` is retained in `-O` disassembly and wipes memory at runtime, and inspects `-O` disassembly to confirm the bitsliced AES round primitives (`aesCtSbox`, `aesCtInvAffine`, `aesCtOrtho`, `aesCtShiftRows`, `aesCtInvShiftRows`, `aesCtMixColumns`, `aesCtInvMixColumns`) contain zero conditional branches or variable-time divisions and `AesKey.encryptBlock`/`decryptBlock` perform zero per-block heap allocations (stack `value record AesState`).
+- **Empirical Welch's *t*-test (pinned to isolated core, branchless same-slot input prep, pooled 95th-percentile cropping, standard `dudect` `|t| <= 4.5` bound, 12,000 samples):** all 7 primitives pass well within `|t| <= 4.5` (`constantTimeEq |t|=0.75`, `aes128_bitsliced_sw |t|=0.20`, `aes256_hw |t|=0.64`, `aes256_gcm_sw |t|=2.18`, `chacha20_poly1305 |t|=2.60`, `x25519 |t|=0.92`, `mlkem768_decaps_fo |t|=0.03`).
 
 ### 4.6 Coverage-Guided ASan + UBSan Fuzzing (`tools/crypto_fuzz_smoke.py`)
 

@@ -4,15 +4,18 @@
 Combines three verifiable checks on compiled native binaries (--native -O):
   1. Static source & binary checks:
      - Zero secret-indexed AES T-tables / S-box tables in lexell/lib/crypto_sym.lxl
+     - Zero conditional branches in compiled -O aesCtSbox / aesCtInvAffine / aesCtOrtho
+       and zero per-block heap allocations (rt_arr_fill) in AesKey.encryptBlock/decryptBlock
      - Compiler-barrier lxllib_zeroize symbol is emitted & called (not DCE'd)
      - Native lxl_rdrand/lxl_rdseed emit cmovae/cmovnc Carry-Flag guard
   2. Runtime zeroization proof:
      - Verifies crypto.zeroize clears secret buffers in memory
   3. Empirical Welch's t-test timing harness (dudect methodology, Reparaz et al. 2017):
-     - Interleaved random-order fixed-vs-random timing measurements with 95th-percentile
-       cropping across constantTimeEq, bitsliced software AES-128/256 (encrypt & decrypt),
-       AES-NI encrypt/decrypt, software AES-256-GCM (bitsliced AES + Pornin GHASH),
-       ChaCha20-Poly1305, X25519, and ML-KEM-768 decapsulation (valid vs tampered ct).
+     - Interleaved random-order fixed-vs-random timing measurements with pooled 95th-percentile
+       cropping and standard |t| <= 4.5 bound across constantTimeEq, bitsliced software AES-128
+       (key schedule + encrypt/decrypt), AES-NI AES-256 (encrypt/decrypt), software AES-256-GCM
+       (bitsliced AES + Pornin GHASH), ChaCha20-Poly1305, X25519, and ML-KEM-768 decapsulation
+       (valid vs tampered ct).
 
 Usage:
     python3 lexell/tools/crypto_ct_check.py [--samples 12000]
@@ -66,38 +69,46 @@ fn testZeroize(): bool {
     return true
 }
 
-// Compute Welch's t-statistic on cropped (<= p95) timing distributions for class 0 vs class 1.
+// Compute Welch's t-statistic on pooled 95th-percentile cropped timing distributions
+// (standard dudect methodology, Reparaz et al. 2017).
 fn welchT(samples: &[int], classes: &[byte]): float {
-    var s0: []int = []
-    var s1: []int = []
-    for i in 0..len(samples) {
-        if classes[i] == byte(0) { append(mut &s0, samples[i]) }
-        else { append(mut &s1, samples[i]) }
+    let total = len(samples)
+    if total < 200 { return 0.0f }
+    var all = array(total, 0)
+    for i in 0..total { all[i] = samples[i] }
+    sort(mut &all)
+    let cutoff = all[(total * 95) / 100]
+
+    var n0 = 0
+    var n1 = 0
+    var sum0 = 0.0f
+    var sum1 = 0.0f
+    for i in 0..total {
+        let v = samples[i]
+        if v <= cutoff {
+            if classes[i] == byte(0) { n0 += 1; sum0 += float(v) }
+            else { n1 += 1; sum1 += float(v) }
+        }
     }
-    sort(mut &s0)
-    sort(mut &s1)
-    let n0 = (len(s0) * 90) / 100
-    let n1 = (len(s1) * 90) / 100
     if n0 < 100 || n1 < 100 { return 0.0f }
 
-    var sum0 = 0.0f
-    for i in 0..n0 { sum0 += float(s0[i]) }
     let m0 = sum0 / float(n0)
+    let m1 = sum1 / float(n1)
     var v0 = 0.0f
-    for i in 0..n0 {
-        let d = float(s0[i]) - m0
-        v0 += d * d
+    var v1 = 0.0f
+    for i in 0..total {
+        let v = samples[i]
+        if v <= cutoff {
+            if classes[i] == byte(0) {
+                let d = float(v) - m0
+                v0 += d * d
+            } else {
+                let d = float(v) - m1
+                v1 += d * d
+            }
+        }
     }
     v0 = v0 / float(n0 - 1)
-
-    var sum1 = 0.0f
-    for i in 0..n1 { sum1 += float(s1[i]) }
-    let m1 = sum1 / float(n1)
-    var v1 = 0.0f
-    for i in 0..n1 {
-        let d = float(s1[i]) - m1
-        v1 += d * d
-    }
     v1 = v1 / float(n1 - 1)
 
     let se = v0 / float(n0) + v1 / float(n1)
@@ -156,28 +167,36 @@ fn main() {
         println("CT constantTimeEq t=" + welchT(&times, &cls).toStr())
     }
 
-    // 2. Bitsliced software AES-128 encrypt & decrypt (all-zero vs random key/pt)
+    // 2. Bitsliced software AES-128 key schedule + encrypt & decrypt (dudect fix-vs-random:
+    //    fixed all-zero key/pt vs fresh per-sample random key/pt, branchless same-slot prep)
     {
         let cls = makeClasses(n, u64(202))
         var times = array(n, 0)
         let k0b = array(16, byte(0))
-        var k1b = array(16, byte(0)); fillPattern(mut &k1b, u64(9999))
+        var k1b = array(16, byte(0))
         let pt0 = array(16, byte(0))
-        var pt1 = array(16, byte(0)); fillPattern(mut &pt1, u64(8888))
+        var pt1 = array(16, byte(0))
         var kCur = array(16, byte(0))
         var ptCur = array(16, byte(0))
         var out = array(16, byte(0))
         var back = array(16, byte(0))
-        for _ in 0..100 {
+        var rng: u64 = u64(9999)
+        for _ in 0..200 {
             let kw = cs.newAesKeySoftware(&k0b).unwrap()
             kw.encryptBlock(mut &out, 0, &ptCur, 0)
+            kw.decryptBlock(mut &back, 0, &out, 0)
         }
         for i in 0..n {
+            // Unconditionally advance random candidate so prep work is class-independent
+            rng = (rng *% u64(6364136223846793005)) +% u64(1442695040888963407)
+            fillPattern(mut &k1b, rng)
+            rng = (rng *% u64(6364136223846793005)) +% u64(1442695040888963407)
+            fillPattern(mut &pt1, rng)
             selectBytes(mut &kCur, &k0b, &k1b, cls[i])
             selectBytes(mut &ptCur, &pt0, &pt1, cls[i])
-            let k = cs.newAesKeySoftware(&kCur).unwrap()
             let t0 = time.monotonicNs()
-            for _ in 0..4 {
+            let k = cs.newAesKeySoftware(&kCur).unwrap()
+            for _ in 0..8 {
                 k.encryptBlock(mut &out, 0, &ptCur, 0)
                 k.decryptBlock(mut &back, 0, &out, 0)
             }
@@ -218,30 +237,35 @@ fn main() {
         println("CT aes256_hw t=" + welchT(&times, &cls).toStr())
     }
 
-    // 4. Software AES-256-GCM (bitsliced AES + Pornin GHASH)
+    // 4. Software AES-256-GCM (bitsliced AES + Pornin GHASH, fixed all-zero vs fresh per-sample random)
     {
         let nGcm = n / 4
         let cls = makeClasses(nGcm, u64(404))
         var times = array(nGcm, 0)
         let k0b = array(32, byte(0))
-        var k1b = array(32, byte(0)); fillPattern(mut &k1b, u64(5555))
+        var k1b = array(32, byte(0))
         let pt0 = array(64, byte(0))
-        var pt1 = array(64, byte(0)); fillPattern(mut &pt1, u64(4444))
+        var pt1 = array(64, byte(0))
         var kCur = array(32, byte(0))
         let nonce = array(12, byte(0x11))
         let aad = array(16, byte(0x22))
         var ptCur = array(64, byte(0))
         var ct = array(64, byte(0))
         var tag = array(16, byte(0))
+        var rng: u64 = u64(5555)
         for _ in 0..50 {
             let gw = cs.newAesGcmSoftware(&k0b).unwrap()
             gw.seal(&nonce, &aad, &ptCur, mut &ct, mut &tag).unwrap()
         }
         for i in 0..nGcm {
+            rng = (rng *% u64(6364136223846793005)) +% u64(1442695040888963407)
+            fillPattern(mut &k1b, rng)
+            rng = (rng *% u64(6364136223846793005)) +% u64(1442695040888963407)
+            fillPattern(mut &pt1, rng)
             selectBytes(mut &kCur, &k0b, &k1b, cls[i])
             selectBytes(mut &ptCur, &pt0, &pt1, cls[i])
-            let g = cs.newAesGcmSoftware(&kCur).unwrap()
             let t0 = time.monotonicNs()
+            let g = cs.newAesGcmSoftware(&kCur).unwrap()
             g.seal(&nonce, &aad, &ptCur, mut &ct, mut &tag).unwrap()
             times[i] = time.monotonicNs() - t0
             sink = sink ^ tag[0]
@@ -280,29 +304,28 @@ fn main() {
         println("CT chacha20_poly1305 t=" + welchT(&times, &cls).toStr())
     }
 
-    // 6. X25519 scalar multiplication (low-weight scalar vs random scalar)
+    // 6. X25519 scalar multiplication (low-weight scalar vs random scalar, branchless same-slot prep)
     {
         let nX = n / 6
         let cls = makeClasses(nX, u64(606))
         var times = array(nX, 0)
         var s0 = array(32, byte(0)); s0[0] = byte(8)
         var s1 = array(32, byte(0)); fillPattern(mut &s1, u64(1111))
-        var scalars: [][]byte = [s0, s1]
+        var sCur = array(32, byte(0))
         var peerPriv = array(32, byte(0)); fillPattern(mut &peerPriv, u64(1234))
         let peerPub = ecc.x25519Base(&peerPriv).unwrap()
-        for _w in 0..50 { let _ = ecc.x25519SharedSecret(&scalars[0], &peerPub).unwrap() }
+        for _w in 0..50 { let _ = ecc.x25519SharedSecret(&s0, &peerPub).unwrap() }
         for i in 0..nX {
-            let idx = int(cls[i])
-            let sRef = &scalars[idx]
+            selectBytes(mut &sCur, &s0, &s1, cls[i])
             let t0 = time.monotonicNs()
-            let ss = ecc.x25519SharedSecret(sRef, &peerPub).unwrap()
+            let ss = ecc.x25519SharedSecret(&sCur, &peerPub).unwrap()
             times[i] = time.monotonicNs() - t0
             sink = sink ^ ss[0]
         }
         println("CT x25519 t=" + welchT(&times, &cls).toStr())
     }
 
-    // 7. ML-KEM-768 decapsulation (valid ciphertext vs tampered ciphertext implicit rejection!)
+    // 7. ML-KEM-768 decapsulation (valid ciphertext vs tampered ciphertext implicit rejection, branchless same-slot prep)
     {
         let nKem = n / 6
         let cls = makeClasses(nKem, u64(707))
@@ -313,13 +336,12 @@ fn main() {
         var ctBad = array(len(ctValid), byte(0))
         for j in 0..len(ctValid) { ctBad[j] = ctValid[j] }
         ctBad[0] = ctBad[0] ^ byte(0x80)
-        var cts: [][]byte = [ctValid, ctBad]
-        for _w in 0..50 { let _ = dk.decapsulate(&cts[0]).unwrap() }
+        var ctCur = array(len(ctValid), byte(0))
+        for _w in 0..50 { let _ = dk.decapsulate(&ctValid).unwrap() }
         for i in 0..nKem {
-            let idx = int(cls[i])
-            let ctRef = &cts[idx]
+            selectBytes(mut &ctCur, &ctValid, &ctBad, cls[i])
             let t0 = time.monotonicNs()
-            let ss = dk.decapsulate(ctRef).unwrap()
+            let ss = dk.decapsulate(&ctCur).unwrap()
             times[i] = time.monotonicNs() - t0
             sink = sink ^ ss[0]
         }
@@ -334,7 +356,7 @@ fn main() {
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--samples", type=int, default=12000)
-    ap.add_argument("--t-limit", type=float, default=10.0, help="Welch |t| threshold (dudect noisy-host safe bound)")
+    ap.add_argument("--t-limit", type=float, default=4.5, help="Welch |t| threshold (standard dudect 4.5 bound)")
     args = ap.parse_args()
 
     # 1. Static source check: ZERO AES T-tables or S-box lookup tables in crypto_sym.lxl
@@ -367,7 +389,46 @@ def main() -> int:
             return 1
         print("PASS static: compiler-barrier lxllib_zeroize present in -O native binary")
 
-        # 4. Run Welch's t-test harness (with 1 retry per primitive only if OS scheduling jitter spikes)
+        # Verify bitsliced AES core primitives are branch-free and encryptBlock/decryptBlock do zero heap allocs
+        fn_bodies: dict[str, list[str]] = {}
+        cur_fn: str | None = None
+        for ln in nm_out.splitlines():
+            hm = re.match(r"^[0-9a-f]+ <([^>]+)>:", ln)
+            if hm:
+                cur_fn = hm.group(1)
+                fn_bodies[cur_fn] = []
+            elif cur_fn is not None:
+                fn_bodies[cur_fn].append(ln)
+        for suffix in ("crypto_sym_aesCtSbox", "crypto_sym_aesCtInvAffine", "crypto_sym_aesCtOrtho",
+                       "crypto_sym_aesCtShiftRows", "crypto_sym_aesCtInvShiftRows",
+                       "crypto_sym_aesCtMixColumns", "crypto_sym_aesCtInvMixColumns"):
+            matches = [k for k in fn_bodies if k.endswith(suffix)]
+            if not matches:
+                print(f"FAIL: expected bitsliced AES symbol *{suffix} not found in -O binary")
+                return 1
+            for sym in matches:
+                for ln in fn_bodies[sym]:
+                    parts = ln.split("\t")
+                    if len(parts) >= 3:
+                        op = parts[2].strip().split()[0]
+                        if op.startswith("j") and op != "jmp":
+                            print(f"FAIL: conditional branch '{parts[2].strip()}' in {sym}")
+                            return 1
+                        if op in ("div", "idiv", "divl", "idivl", "divq", "idivq"):
+                            print(f"FAIL: variable-time division '{parts[2].strip()}' in {sym}")
+                            return 1
+        for suffix in ("crypto_sym_AesKey_encryptBlock", "crypto_sym_AesKey_decryptBlock"):
+            matches = [k for k in fn_bodies if k.endswith(suffix)]
+            if not matches:
+                print(f"FAIL: expected AES symbol *{suffix} not found in -O binary")
+                return 1
+            for sym in matches:
+                if any("rt_arr_fill" in ln or "rt_arr_new" in ln for ln in fn_bodies[sym]):
+                    print(f"FAIL: per-block heap allocation found in {sym}")
+                    return 1
+        print("PASS static: bitsliced AES core is branch-free & encryptBlock/decryptBlock perform 0 heap allocs")
+
+        # 4. Run Welch's t-test harness (with 1 confirmation retry at 2x samples if transient jitter spikes)
         out = subprocess.check_output([str(exe), str(args.samples)], text=True, env=dict(os.environ, LXL_CHECK="1"))
         failed = False
         for line in out.strip().splitlines():
@@ -379,16 +440,18 @@ def main() -> int:
                     print(f"  WARN/FAIL: {name} |t|={t_val:.2f} > {args.t_limit}")
                     failed = True
         if failed:
-            # Re-run once to distinguish transient OS scheduling jitter from real timing leak
-            print("  Re-running CT harness once to confirm...")
+            # Re-run once with 2x samples to distinguish transient OS scheduling jitter from real timing leak
+            print(f"  Re-running CT harness once ({args.samples * 2} samples) to confirm...")
             out2 = subprocess.check_output([str(exe), str(args.samples * 2)], text=True, env=dict(os.environ, LXL_CHECK="1"))
             for line in out2.strip().splitlines():
                 print(" ", line)
                 m = re.match(r"CT (\S+) t=([0-9.eE+-]+)", line)
-                if m and float(m.group(2)) > args.t_limit:
-                    print(f"FAIL: persistent timing leak in {m.group(1)} |t|={float(m.group(2)):.2f}")
-                    return 1
-    print("PASS crypto_ct_check: zero AES tables, zeroize verified, all Welch t-tests within constant-time bound")
+                if m:
+                    name2, t2 = m.group(1), float(m.group(2))
+                    if math.isnan(t2) or t2 > args.t_limit:
+                        print(f"FAIL: persistent timing leak in {name2} |t|={t2:.2f} > {args.t_limit}")
+                        return 1
+    print(f"PASS crypto_ct_check: zero AES tables, branch-free bitsliced AES, zeroize verified, all Welch |t| <= {args.t_limit}")
     return 0
 
 
