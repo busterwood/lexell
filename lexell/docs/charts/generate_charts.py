@@ -1686,12 +1686,12 @@ def make_lexfs_progression_chart(theme_name: str) -> str:
     t = THEMES[theme_name]
     w, h = 860, 412
     parts = [
-        text_el(22, 30, "Speed Is a Feature: LexFS Core v1 Optimization Progression (5.3× to 546×)", size=15.0, fill=t["title"], weight="700"),
-        text_el(22, 48, "Measured speedup from initial Core v1 baseline to Turbo (0b508beb) on identical KVM hardware — zero crypto or durability compromises", size=11.0, fill=t["sub"]),
+        text_el(22, 30, "Speed Is a Feature: LexFS Core v1 Optimization Progression (4.6× to 465×)", size=15.0, fill=t["title"], weight="700"),
+        text_el(22, 48, "Measured speedup from initial Core v1 baseline to current main (fused ML-DSA-87 + scatter-gather 2 MiB BLK_BATCH) — full CNSA 2.0 on", size=11.0, fill=t["sub"]),
         draw_legend([
             ("Initial Core v1 (1×)", t["peer1"]),
             ("Wave 1–2 (ZIL + Ring-0 cache + AVX-512)", t["peer3"]),
-            ("Wave 3 Turbo (zero-RMW 2 MiB + uaccess + slab)", t["lex"]),
+            ("Current main (fused ML-DSA-87 + scatter-gather 2 MiB)", t["lex"]),
         ], 22, 70, t),
     ]
 
@@ -1738,7 +1738,7 @@ def make_lexfs_progression_chart(theme_name: str) -> str:
         parts.append(text_el(w - 20, ry + 13.5, f"{before_s} → {after_s}", size=10.0, fill=t["sub"], anchor="end"))
         ry += step
 
-    parts.append(text_el(22, 398, "Note: Log-scale speedup vs initial Core v1 baseline (1×). Wave 2 & Wave 3 Turbo measured as 3-run medians on identical 2-vCPU KVM.", size=9.8, fill=t["val_muted"]))
+    parts.append(text_el(22, 398, "Note: Log-scale speedup vs initial Core v1 baseline (1×). Wave 2 & current main measured as 3-run medians on identical 2-vCPU KVM.", size=9.8, fill=t["val_muted"]))
     return svg_wrap(w, h, "\n".join(parts), t)
 
 
@@ -1793,7 +1793,7 @@ def make_lexfs_io_path_diagram(theme_name: str) -> str:
         text_el(40, 181, "LEXKERNEL RING 0 (0 LOCKS · 0 FILESYSTEM PARSERS · orgId / teamId IN ServiceCtx)", size=10.5, fill=arr_purple, weight="700"),
         f'  <rect x="40" y="190" width="268" height="48" rx="7" fill="{card_bg}" stroke="{arr_purple}" stroke-width="1"/>',
         text_el(174, 210, "CoreLexFsCache (O_RDONLY & O_RDWR)", size=11.3, fill=t["title"], weight="700", anchor="middle"),
-        text_el(174, 227, "0-IPC reads · copyPhysPagesToUser · 12.2 GB/s", size=9.8, fill=t["sub"], anchor="middle"),
+        text_el(174, 227, "0-IPC reads · copyPhysPagesToUser · 11.7 GB/s", size=9.8, fill=t["sub"], anchor="middle"),
 
         f'  <rect x="326" y="190" width="268" height="48" rx="7" fill="{card_bg}" stroke="{arr_purple}" stroke-width="1"/>',
         text_el(460, 210, "LexFS SHM v6 (128-bit FileHandle)", size=11.3, fill=t["title"], weight="700", anchor="middle"),
@@ -1813,25 +1813,25 @@ def make_lexfs_io_path_diagram(theme_name: str) -> str:
 
         # Band 3: Ring-3 lexfsd_native
         f'  <rect x="24" y="276" width="872" height="114" rx="10" fill="{r3_bg}" stroke="{arr_green}" stroke-width="1.4"/>',
-        text_el(40, 295, "RING-3 lexfsd_native SHARD (SINGLE-WRITER · ISOLATED & RESTARTABLE · 11.7K PURE-LEXELL LOC)", size=10.5, fill=arr_green, weight="700"),
+        text_el(40, 295, "RING-3 lexfsd_native SHARD (SINGLE-WRITER · ISOLATED & RESTARTABLE · 12.0K PURE-LEXELL LOC)", size=10.5, fill=arr_green, weight="700"),
 
         f'  <rect x="40" y="305" width="268" height="74" rx="7" fill="{card_bg}" stroke="{arr_green}" stroke-width="1"/>',
         text_el(174, 324, "32 MiB Writeback PageCache & Slabs", size=11.5, fill=t["title"], weight="700", anchor="middle"),
         text_el(174, 341, "• Direct SHM → PageCache contiguous append", size=9.8, fill=t["sub"], anchor="middle"),
         text_el(174, 356, "• Scoped (orgId/_system, SHA-384) SHARE_RO", size=9.8, fill=t["sub"], anchor="middle"),
-        text_el(174, 371, "• Cached getdents64 dir slab (10.0 µs readdir)", size=9.8, fill=t["sub"], anchor="middle"),
+        text_el(174, 371, "• Cached getdents64 dir slab (10.2 µs readdir)", size=9.8, fill=t["sub"], anchor="middle"),
 
         f'  <rect x="326" y="305" width="268" height="74" rx="7" fill="{card_bg}" stroke="{arr_green}" stroke-width="1"/>',
         text_el(460, 324, "TXG-Batched CoW B+tree & Chained ZIL", size=11.5, fill=t["title"], weight="700", anchor="middle"),
-        text_el(460, 341, "• fsync fast path: 4K ZIL + 1 fdatasync (658 µs)", size=9.8, fill=t["sub"], anchor="middle"),
+        text_el(460, 341, "• fsync fast path: 4K ZIL + 1 fdatasync (664 µs)", size=9.8, fill=t["sub"], anchor="middle"),
         text_el(460, 356, "• In-place dirty leaf mutation within active TXG", size=9.8, fill=t["sub"], anchor="middle"),
-        text_el(460, 371, "• O(1) active-zone allocator + 5% delete slack", size=9.8, fill=t["sub"], anchor="middle"),
+        text_el(460, 371, "• O(1) contig zone alloc + 5% delete slack", size=9.8, fill=t["sub"], anchor="middle"),
 
         f'  <rect x="612" y="305" width="268" height="74" rx="7" fill="{card_bg}" stroke="{arr_green}" stroke-width="1"/>',
         text_el(746, 324, "CNSA 2.0 Crypto & Zero-RMW Flusher", size=11.5, fill=t["title"], weight="700", anchor="middle"),
         text_el(746, 341, "• 8-way AVX-512 SHA-384 + AES-256-GCM", size=9.8, fill=t["sub"], anchor="middle"),
         text_el(746, 356, "• Batch small-file + 256 KiB streaming seals", size=9.8, fill=t["sub"], anchor="middle"),
-        text_el(746, 371, "• ML-DSA-87 Uberblock + 4K tail-padded 2 MiB IO", size=9.8, fill=t["sub"], anchor="middle"),
+        text_el(746, 371, "• 404 µs ML-DSA-87 + scatter-gather 2 MiB IO", size=9.8, fill=t["sub"], anchor="middle"),
 
         # Arrow Band 3 -> Band 4 (cleanly in inter-band gutter)
         f'  <line x1="746" y1="392" x2="746" y2="412" stroke="{arr_amber}" stroke-width="2" marker-end="url(#arA)"/>',
@@ -1844,7 +1844,7 @@ def make_lexfs_io_path_diagram(theme_name: str) -> str:
         f'  <rect x="40" y="442" width="204" height="32" rx="6" fill="{card_bg}" stroke="{arr_amber}" stroke-width="1"/>',
         text_el(142, 462, "DATA Zones (4K–64K Slabs)", size=10.8, fill=t["title"], weight="600", anchor="middle"),
         f'  <rect x="258" y="442" width="194" height="32" rx="6" fill="{card_bg}" stroke="{arr_amber}" stroke-width="1"/>',
-        text_el(355, 462, "META Zones (4K-Aligned)", size=10.8, fill=t["title"], weight="600", anchor="middle"),
+        text_el(355, 462, "META Zones (64 KiB Slabs)", size=10.8, fill=t["title"], weight="600", anchor="middle"),
         f'  <rect x="466" y="442" width="196" height="32" rx="6" fill="{card_bg}" stroke="{arr_amber}" stroke-width="1"/>',
         text_el(564, 462, "ZIL Zones (4K Chained Log)", size=10.8, fill=t["title"], weight="600", anchor="middle"),
         f'  <rect x="676" y="442" width="204" height="32" rx="6" fill="{card_bg}" stroke="{arr_amber}" stroke-width="1"/>',
