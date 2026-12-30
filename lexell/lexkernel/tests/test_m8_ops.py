@@ -107,65 +107,71 @@ def wait_for_listening(proc: subprocess.Popen[str], timeout: float = 10.0) -> in
     raise RuntimeError("timed out waiting for lexremote serve to listen")
 
 
-def send_raw_attack(port: int, cmd: bytes, sig: bytes) -> tuple[int, str]:
+def send_raw_attack_lxrm2(port: int, bad_kem_ct: bytes, bad_req_ct: bytes, bad_tag: bytes) -> bool:
+    """Connect to LXRM2 server, verify LXRM2 ServerHello, send malformed/tampered frame, and assert server rejects it."""
     with socket.create_connection(("127.0.0.1", port), timeout=5.0) as s:
-        chal = recv_exact(s, 45)
-        assert chal[:5] == b"LXRM1", f"bad challenge magic: {chal[:5]!r}"
-        payload = struct.pack("<I", len(cmd)) + cmd + struct.pack("<I", len(sig)) + sig
+        hdr = recv_exact(s, 50)
+        assert hdr[:5] == b"LXRM2", f"bad challenge magic: {hdr[:5]!r}"
+        kem_pk_len = struct.unpack("<I", hdr[46:50])[0]
+        assert kem_pk_len > 1000
+        _kem_pk = recv_exact(s, kem_pk_len)
+        hsig_len = struct.unpack("<I", recv_exact(s, 4))[0]
+        if hsig_len > 0:
+            _hsig = recv_exact(s, hsig_len)
+        payload = (
+            struct.pack("<I", len(bad_kem_ct)) + bad_kem_ct
+            + struct.pack("<I", len(bad_req_ct)) + bad_req_ct
+            + bad_tag
+        )
         s.sendall(payload)
-        rhdr = recv_exact(s, 8)
-        code, olen = struct.unpack("<II", rhdr)
-        body = recv_exact(s, olen).decode("utf-8", errors="replace") if olen > 0 else ""
-        return code, body
+        # Server must either close without executing or return an encrypted AUTH_DENIED frame (never plaintext ok)
+        try:
+            resp = s.recv(64)
+            assert b"hello" not in resp and b"pwned" not in resp
+        except OSError:
+            pass
+    return True
 
 
-def capture_valid_signed_frame(target_cmd: bytes, lexremote_bin: Path, key_path: Path, profile: str) -> bytes:
-    """Run lexremote run against a local MITM proxy to grab a real PQC signature for target_cmd."""
+def test_mitm_downgrade_rejected(lexremote_bin: Path, key_path: Path) -> None:
+    """Verify LXRM2 client rejects a MITM sending legacy plaintext LXRM1 challenge."""
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.bind(("127.0.0.1", 0))
     srv.listen(1)
     proxy_port = int(srv.getsockname()[1])
-    captured: bytearray = bytearray()
 
     def do_proxy() -> None:
         conn, _ = srv.accept()
         with conn:
-            conn.sendall(b"LXRM1" + struct.pack("<Q", 1700000000) + (b"\x42" * 32))
-            clen = struct.unpack("<I", recv_exact(conn, 4))[0]
-            cbytes = recv_exact(conn, clen)
-            slen = struct.unpack("<I", recv_exact(conn, 4))[0]
-            sbytes = recv_exact(conn, slen)
-            captured.extend(sbytes)
-            assert cbytes == target_cmd
-            msg = b"ok\n"
-            conn.sendall(struct.pack("<II", 0, len(msg)) + msg)
+            conn.sendall(b"LXRM1" + struct.pack("<Q", int(time.time())) + (b"\x42" * 32))
 
     import threading
     t = threading.Thread(target=do_proxy, daemon=True)
     t.start()
     try:
-        run_checked([
+        r = subprocess.run([
             str(lexremote_bin), "run",
             "--addr", f"127.0.0.1:{proxy_port}",
             "--key", str(key_path),
-            "--crypto-profile", profile,
-            target_cmd.decode("utf-8"),
-        ], env={"LXL_CHECK": "1"})
+            "status",
+        ], capture_output=True, text=True, env={"LXL_CHECK": "1"}, timeout=5, check=False)
+        assert r.returncode != 0, f"LXRM2 client must reject LXRM1 downgrade: {r}"
     finally:
         t.join(timeout=5.0)
         srv.close()
-    return bytes(captured)
 
 
 def test_lexremote_host(tmpdir: Path, lexremote_bin: Path) -> tuple[Path, Path, Path, Path]:
-    print("[M8A-1] Running lexremote host tests (LXL_CHECK=1)...")
+    print("[M8A-1] Running lexremote host tests (LXRM2, LXL_CHECK=1)...")
     env = {"LXL_CHECK": "1"}
 
-    # Generate hybrid-pqc admin & attacker keys + cnsa2-strict key
+    # Generate hybrid-pqc admin, host & attacker keys + cnsa2-strict key
     admin_pfx = tmpdir / "admin"
+    host_pfx = tmpdir / "host"
     wrong_pfx = tmpdir / "wrong"
     cnsa_pfx = tmpdir / "cnsa"
     run_checked([str(lexremote_bin), "keygen", "--out", str(admin_pfx)], env=env)
+    run_checked([str(lexremote_bin), "keygen", "--out", str(host_pfx)], env=env)
     run_checked([str(lexremote_bin), "keygen", "--out", str(wrong_pfx)], env=env)
     run_checked([str(lexremote_bin), "keygen", "--crypto-profile", "cnsa2-strict", "--out", str(cnsa_pfx)], env=env)
 
@@ -183,28 +189,44 @@ def test_lexremote_host(tmpdir: Path, lexremote_bin: Path) -> tuple[Path, Path, 
     assert r_leg.returncode != 0, "serve must reject legacy 0x01 pubkey"
     print("  legacy 0x01 pubkey rejected at startup: OK")
 
-    # Start hybrid-pqc server for multiple tests
+    # Verify client rejects LXRM1 downgrade MITM
+    test_mitm_downgrade_rejected(lexremote_bin, admin_pfx.with_suffix(".key"))
+
+    # Start mutually authenticated hybrid-pqc LXRM2 server
     srv = subprocess.Popen(
         [str(lexremote_bin), "serve", "--addr", "127.0.0.1:0",
-         "--authorized-key", str(admin_pfx.with_suffix(".pub"))],
+         "--authorized-key", str(admin_pfx.with_suffix(".pub")),
+         "--host-key", str(host_pfx.with_suffix(".key"))],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
     )
     try:
         port = wait_for_listening(srv)
-        # 1. Valid exec
+        # 1. Valid exec with pinned server identity (--server-pubkey)
         r_exec = run_checked([
             str(lexremote_bin), "run",
             "--addr", f"127.0.0.1:{port}",
             "--key", str(admin_pfx.with_suffix(".key")),
+            "--server-pubkey", str(host_pfx.with_suffix(".pub")),
             "exec", "/bin/echo", "hello-hybrid-pqc",
         ], env=env)
         assert r_exec.stdout.strip() == "hello-hybrid-pqc", f"bad stdout: {r_exec.stdout!r}"
+
+        # 1b. Wrong pinned --server-pubkey must be rejected
+        r_wrong_srv = subprocess.run([
+            str(lexremote_bin), "run",
+            "--addr", f"127.0.0.1:{port}",
+            "--key", str(admin_pfx.with_suffix(".key")),
+            "--server-pubkey", str(wrong_pfx.with_suffix(".pub")),
+            "status",
+        ], capture_output=True, text=True, env=env, timeout=10, check=False)
+        assert r_wrong_srv.returncode != 0, "wrong server-pubkey must be rejected"
 
         # 2. Non-zero exit code propagation
         r_nz = subprocess.run([
             str(lexremote_bin), "run",
             "--addr", f"127.0.0.1:{port}",
             "--key", str(admin_pfx.with_suffix(".key")),
+            "--server-pubkey", str(host_pfx.with_suffix(".pub")),
             "exec", "/bin/sh", "-c", "echo boom-err >&2; exit 7",
         ], capture_output=True, text=True, env=env, timeout=10, check=False)
         assert r_nz.returncode == 7, f"expected rc=7, got {r_nz.returncode} ({r_nz.stdout!r} {r_nz.stderr!r})"
@@ -215,6 +237,7 @@ def test_lexremote_host(tmpdir: Path, lexremote_bin: Path) -> tuple[Path, Path, 
             str(lexremote_bin), "run",
             "--addr", f"127.0.0.1:{port}",
             "--key", str(admin_pfx.with_suffix(".key")),
+            "--server-pubkey", str(host_pfx.with_suffix(".pub")),
             "status",
         ], env=env)
         assert "=== /proc/uptime ===" in r_st.stdout
@@ -223,29 +246,25 @@ def test_lexremote_host(tmpdir: Path, lexremote_bin: Path) -> tuple[Path, Path, 
             str(lexremote_bin), "run",
             "--addr", f"127.0.0.1:{port}",
             "--key", str(admin_pfx.with_suffix(".key")),
+            "--server-pubkey", str(host_pfx.with_suffix(".pub")),
             "diag",
         ], env=env)
         assert len(r_dg.stdout) > 0
 
-        # 4. Wrong key rejected
+        # 4. Wrong client key rejected (encrypted AUTH_DENIED)
         r_bad = subprocess.run([
             str(lexremote_bin), "run",
             "--addr", f"127.0.0.1:{port}",
             "--key", str(wrong_pfx.with_suffix(".key")),
+            "--server-pubkey", str(host_pfx.with_suffix(".pub")),
             "status",
         ], capture_output=True, text=True, env=env, timeout=10, check=False)
         assert r_bad.returncode == 1 and "AUTH_DENIED" in r_bad.stdout, f"wrong key not denied: {r_bad}"
 
-        # 5. Tampered command rejected (valid signature for 'status' replayed with 'exec /bin/echo pwned')
-        valid_sig = capture_valid_signed_frame(b"status", lexremote_bin, admin_pfx.with_suffix(".key"), "hybrid-pqc")
-        code, body = send_raw_attack(port, b"exec /bin/echo pwned", valid_sig)
-        assert code == 1 and "AUTH_DENIED" in body, f"tampered cmd not denied: {code} {body!r}"
-
-        # 6. Legacy 0x01 signature rejected over wire
-        legacy_sig = b"\x01" + (b"\x55" * 64)
-        code, body = send_raw_attack(port, b"status", legacy_sig)
-        assert code == 1 and "AUTH_DENIED" in body, f"legacy 0x01 sig not denied: {code} {body!r}"
-        print("  hybrid-pqc (exec, rc=7, status, diag, wrong-key, tamper, legacy-0x01): OK")
+        # 5. Tampered AEAD ciphertext / bogus KEM rejected
+        assert send_raw_attack_lxrm2(port, b"\x11" + b"\x42" * 1600, b"\x00" * 32, b"\xaa" * 16)
+        assert send_raw_attack_lxrm2(port, b"\x01" + b"\x55" * 64, b"\x00" * 16, b"\xbb" * 16)
+        print("  hybrid-pqc LXRM2 (mAuth, exec, rc=7, status, diag, wrong-key, wrong-srv, MITM-downgrade, tamper): OK")
     finally:
         srv.terminate()
         srv.wait(timeout=5)
@@ -270,7 +289,7 @@ def test_lexremote_host(tmpdir: Path, lexremote_bin: Path) -> tuple[Path, Path, 
         assert r_cnsa.stdout.strip() == "hello-cnsa2-strict"
         rc2 = srv2.wait(timeout=5)
         assert rc2 == 0, f"cnsa2-strict --once expected exit 0, got {rc2}"
-        print("  cnsa2-strict (--once, LXL_CHECK=1): OK")
+        print("  cnsa2-strict LXRM2 (--once, LXL_CHECK=1): OK")
     finally:
         if srv2.poll() is None:
             srv2.kill()

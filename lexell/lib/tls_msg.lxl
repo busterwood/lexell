@@ -126,6 +126,12 @@ const MAX_EMPTY_APP_RECORDS = 32
 const MAX_COMPAT_CCS = 2
 const MAX_KEY_UPDATES = 16
 const MAX_SEQ: u64 = 0xffffffffffffffff
+// RFC 8446 §5.5 / NIST SP 800-38D AES-GCM record limits per traffic key:
+// auto-KeyUpdate before 2^23 records (~8.3M); hard fail at 2^24 (~16.7M, below 2^24.5).
+const TLS_AES_GCM_REKEY_LIMIT: u64 = 0x800000
+const TLS_AES_GCM_HARD_LIMIT: u64 = 0x1000000
+const MAX_QUIC_IN_BUF = MAX_HS_MSG_LEN + 64
+const VERIFY_CODE_PIN_MISMATCH = 65
 
 // ---------------------------------------------------------------- Cipher Metadata
 
@@ -689,16 +695,16 @@ fn findOfferedShare(shares: &[EphemeralKey], group: int): int {
 // ---------------------------------------------------------------- Signatures
 
 fn rsaSchemeSupported(ver: int, scheme: int, kbytes: int): bool {
-    // Enforce >= 1024-bit RSA keys and reject SHA-1 handshake signatures (RFC 9155)
-    if kbytes < 128 { return false }
+    // Enforce >= 2048-bit RSA keys and reject SHA-1 handshake signatures (RFC 9155)
+    if kbytes < 256 { return false }
     if ver >= VER_TLS13 {
         return (scheme == SIG_PSS_SHA256) ||
             (scheme == SIG_PSS_SHA384) ||
-            (scheme == SIG_PSS_SHA512 && kbytes >= 130)
+            (scheme == SIG_PSS_SHA512)
     }
     return (scheme == SIG_PSS_SHA256) ||
         (scheme == SIG_PSS_SHA384) ||
-        (scheme == SIG_PSS_SHA512 && kbytes >= 130) ||
+        (scheme == SIG_PSS_SHA512) ||
         (scheme == SIG_PKCS1_SHA256) ||
         (scheme == SIG_PKCS1_SHA384) ||
         (scheme == SIG_PKCS1_SHA512)
@@ -866,7 +872,24 @@ fn (h: mut &HalfConn) initAead() {
     }
 }
 
+fn (h: mut &HalfConn) zeroize() {
+    ch.zeroize(mut &h.key)
+    ch.zeroize(mut &h.iv)
+    ch.zeroize(mut &h.macKey)
+    ch.zeroize(mut &h.nonceBuf)
+    ch.zeroize(mut &h.scratch)
+    match replace(mut &h.gcm, None) {
+        Some(g) { var gg = g; gg.zeroize() }
+        None {}
+    }
+    match replace(mut &h.cc, None) {
+        Some(cc) { var cc2 = cc; cc2.zeroize() }
+        None {}
+    }
+}
+
 fn (h: mut &HalfConn) setTls13WithHmac(c: CipherInfo, hm: mut &ch.Hmac) {
+    h.zeroize()
     h.active = true
     h.version = VER_TLS13
     h.cipher = c
@@ -883,6 +906,7 @@ fn (h: mut &HalfConn) setTls13(c: CipherInfo, secret: &[byte]) {
 }
 
 fn (h: mut &HalfConn) setTls12(c: CipherInfo, key: []byte, iv: []byte, macKey: []byte) {
+    h.zeroize()
     h.active = true
     h.version = VER_TLS12
     h.cipher = c
@@ -975,6 +999,9 @@ fn (h: mut &HalfConn) sealRecordInto(out: mut &[]byte, recType: int, payload: &[
     }
 
     if h.seq == MAX_SEQ { return Err("tls: record sequence number overflow") }
+    if h.cipher.isAesGcm && h.seq >= TLS_AES_GCM_HARD_LIMIT {
+        return Err("tls: AES-GCM AEAD record limit reached")
+    }
 
     if h.version == VER_TLS13 {
         let inLen = plen + 1
@@ -1046,6 +1073,9 @@ fn (h: mut &HalfConn) openRecord(hdr: &[byte], body: &[byte]): Result[OpenedRec,
     }
 
     if h.seq == MAX_SEQ { return Err(ALERT_INTERNAL_ERROR) }
+    if h.cipher.isAesGcm && h.seq >= TLS_AES_GCM_HARD_LIMIT {
+        return Err(ALERT_INTERNAL_ERROR)
+    }
 
     if h.version == VER_TLS13 {
         if hdr[2] != byte(0x03) { return Err(ALERT_PROTOCOL_VERSION) }
@@ -1478,6 +1508,9 @@ fn decodeServerHello(raw: &[byte]): Result[ServerHello, int] {
             let ck = match dr.readU16Vec() { Some(v) { v }; None { return Err(ALERT_DECODE_ERROR) } }
             if !dr.empty() || len(ck) == 0 { return Err(ALERT_DECODE_ERROR) }
             msg.cookie = ck
+        } else {
+            // RFC 8446 §4.2: TLS 1.3 ServerHello MUST NOT contain unknown/unsolicited extensions
+            sawForbidden13Ext = true
         }
     }
     // RFC 8446 §4.1.3: TLS 1.3 ServerHello MUST NOT contain TLS 1.2-only extensions
@@ -1862,6 +1895,8 @@ pub type TlsSessionCore = record {
 
     // QUIC framing (LEVEL_INITIAL..LEVEL_APP)
     quicIn: [][]byte
+    quicInOff: []int
+    quicOverflow: bool
     quicEvents: []CoreEvent
 }
 
@@ -1929,6 +1964,8 @@ pub fn newSessionCore(cfg: TlsConfig): TlsSessionCore {
         emptyAppCount: 0,
         keyUpdateCount: 0,
         quicIn: [[], [], [], []],
+        quicInOff: [0, 0, 0, 0],
+        quicOverflow: false,
         quicEvents: [],
     }
 }
@@ -2077,11 +2114,23 @@ fn (s: mut &TlsSessionCore) verifyPeerChain(rawList: &[[]byte], isClientCert: bo
     s.verifyCode = vc.codeInt()
     s.verifyMsg = vc.reasonStr()
 
+    let leafLacksDigSig = leaf.hasKeyUsage && (leaf.keyUsage & x509.KU_DIGITAL_SIGNATURE) == 0
     if len(s.cfg.pins) > 0 && !verifyPinMatch(leaf, &s.cfg.pins) {
-        s.verifyCode = 0
+        s.verifyCode = VERIFY_CODE_PIN_MISMATCH
         s.verifyMsg = "the certificate is not one of the pinned ones (sha256 " + leaf.sha256Hex() + ")"
         let vm = s.verifyMsg.clone()
-        return Err(s.abortAlert(ALERT_BAD_CERTIFICATE, vFail(ALERT_BAD_CERTIFICATE, 0, vm)))
+        return Err(s.abortAlert(ALERT_BAD_CERTIFICATE, vFail(ALERT_BAD_CERTIFICATE, VERIFY_CODE_PIN_MISMATCH, vm)))
+    }
+
+    // RFC 5280 §4.2.1.3 / RFC 8446 §4.4.2.2: every supported TLS 1.3 and TLS 1.2 ECDHE
+    // handshake authenticates the peer via a digital signature, so leaf KeyUsage (when
+    // present) MUST include digitalSignature.
+    if leafLacksDigSig {
+        if vc.isOk() {
+            vc = x509.VerifyCode.InvalidPurpose
+            s.verifyCode = vc.codeInt()
+            s.verifyMsg = "peer certificate KeyUsage lacks digitalSignature"
+        }
     }
 
     // Server mTLS client cert verification is never skipped by insecureSkipVerify
@@ -2117,17 +2166,27 @@ pub fn (s: mut &TlsSessionCore) feedNet(data: &[byte]) {
 
 pub fn (s: mut &TlsSessionCore) feedQuic(level: int, data: &[byte]) {
     if level >= 0 && level <= 3 {
-        let cur = cloneBytes(&s.quicIn[level])
-        var nxt = array(len(cur) + len(data), byte(0))
-        copyBytesSimd(mut &nxt, 0, &cur, 0, len(cur))
-        copyBytesSimd(mut &nxt, len(cur), data, 0, len(data))
-        s.quicIn[level] = nxt
+        let off = s.quicInOff[level]
+        let curLen = len(s.quicIn[level])
+        if off > 0 && off == curLen {
+            s.quicIn[level] = []
+            s.quicInOff[level] = 0
+        } else if off >= 32768 {
+            s.quicIn[level] = cloneBytes(&s.quicIn[level][off..curLen])
+            s.quicInOff[level] = 0
+        }
+        let pending = len(s.quicIn[level]) - s.quicInOff[level]
+        if pending + len(data) > MAX_QUIC_IN_BUF {
+            s.quicOverflow = true
+            return
+        }
+        appendBytes(mut &s.quicIn[level], data)
     }
 }
 
 pub fn (s: &TlsSessionCore) quicPending(level: int): int {
     if level < 0 || level > 3 { return 0 }
-    return len(s.quicIn[level])
+    return len(s.quicIn[level]) - s.quicInOff[level]
 }
 
 pub fn (s: mut &TlsSessionCore) takeOutNet(): []byte {
@@ -2188,7 +2247,7 @@ fn (s: mut &TlsSessionCore) requireEmptyHsBuf(): Result[Unit, TlsFailure] {
 }
 
 fn (s: mut &TlsSessionCore) requireEmptyQuicLevel(lvl: int): Result[Unit, TlsFailure] {
-    if s.cfg.isQuic && len(s.quicIn[lvl]) != 0 {
+    if s.cfg.isQuic && len(s.quicIn[lvl]) - s.quicInOff[lvl] != 0 {
         return Err(s.abortAlert(ALERT_UNEXPECTED_MESSAGE, pFail(ALERT_UNEXPECTED_MESSAGE, "handshake data left over at previous QUIC level")))
     }
     return Ok(Unit{})
@@ -2315,7 +2374,10 @@ fn (s: mut &TlsSessionCore) pumpTcpRecords(): Result[Unit, TlsFailure] {
 
 fn (s: mut &TlsSessionCore) nextHandshakeMsg(): Result[Option[[]byte], TlsFailure] {
     if s.cfg.isQuic {
-        if len(s.quicIn[LEVEL_EARLY]) > 0 {
+        if s.quicOverflow {
+            return Err(s.abortAlert(ALERT_RECORD_OVERFLOW, hsFail(ALERT_RECORD_OVERFLOW, "QUIC CRYPTO buffer limit exceeded")))
+        }
+        if len(s.quicIn[LEVEL_EARLY]) - s.quicInOff[LEVEL_EARLY] > 0 {
             return Err(s.abortAlert(ALERT_UNEXPECTED_MESSAGE, hsFail(ALERT_UNEXPECTED_MESSAGE, "0-RTT not supported")))
         }
         let lvl = match s.phase {
@@ -2326,14 +2388,22 @@ fn (s: mut &TlsSessionCore) nextHandshakeMsg(): Result[Option[[]byte], TlsFailur
             HsPhase.Open { LEVEL_APP }
             else { LEVEL_HANDSHAKE }
         }
-        if len(s.quicIn[lvl]) < 4 { return Ok(None) }
-        let mlen = readU24Be(&s.quicIn[lvl], 1)
+        let off = s.quicInOff[lvl]
+        let avail = len(s.quicIn[lvl]) - off
+        if avail < 4 { return Ok(None) }
+        let mlen = readU24Be(&s.quicIn[lvl], off + 1)
         if mlen > MAX_HS_MSG_LEN {
             return Err(s.abortAlert(ALERT_DECODE_ERROR, hsFail(ALERT_DECODE_ERROR, "QUIC handshake message too large")))
         }
-        if len(s.quicIn[lvl]) < 4 + mlen { return Ok(None) }
-        let raw = cloneBytes(&s.quicIn[lvl][0..4 + mlen])
-        s.quicIn[lvl] = cloneBytes(&s.quicIn[lvl][4 + mlen..len(s.quicIn[lvl])])
+        if avail < 4 + mlen { return Ok(None) }
+        let raw = cloneBytes(&s.quicIn[lvl][off..off + 4 + mlen])
+        let nextOff = off + 4 + mlen
+        if nextOff == len(s.quicIn[lvl]) {
+            s.quicIn[lvl] = []
+            s.quicInOff[lvl] = 0
+        } else {
+            s.quicInOff[lvl] = nextOff
+        }
         return Ok(Some(raw))
     }
     if len(s.hsMsgBuf) < 4 { return Ok(None) }
@@ -2797,6 +2867,7 @@ fn (s: mut &TlsSessionCore) stepClient13(raw: &[byte]): Result[Unit, TlsFailure]
                 s.wConn.setTls13(curSuite, &cApp)
             }
             s.rawHsBuf = []
+            s.wipeHandshakeSecrets()
             s.phase = HsPhase.Open
             return Ok(Unit{})
         }
@@ -2865,7 +2936,7 @@ fn (s: mut &TlsSessionCore) stepClient12(raw: &[byte]): Result[Unit, TlsFailure]
             let peerPub = match r.readU8Vec() { Some(v) { v }; None { return Err(s.abortAlert(ALERT_DECODE_ERROR, hsFail(ALERT_DECODE_ERROR, "malformed SKE"))) } }
             let sigAlg = match r.readU16() { Some(v) { v }; None { return Err(s.abortAlert(ALERT_DECODE_ERROR, hsFail(ALERT_DECODE_ERROR, "malformed SKE"))) } }
             let sig = match r.readU16Vec() { Some(v) { v }; None { return Err(s.abortAlert(ALERT_DECODE_ERROR, hsFail(ALERT_DECODE_ERROR, "malformed SKE"))) } }
-            if !r.empty() || !groupSupported(grp) {
+            if !r.empty() || !groupSupported(grp) || !containsInt(&s.clientHelloOfferGroups, grp) {
                 return Err(s.abortAlert(ALERT_ILLEGAL_PARAMETER, hsFail(ALERT_ILLEGAL_PARAMETER, "unsupported ECDHE group")))
             }
             var params: []byte = [byte(3)]
@@ -2928,6 +2999,8 @@ fn (s: mut &TlsSessionCore) stepClient12(raw: &[byte]): Result[Unit, TlsFailure]
             }
             s.hashTranscript(raw)
             s.rawHsBuf = []
+            s.wipeHandshakeSecrets()
+            ch.zeroize(mut &s.masterSecret)
             s.phase = HsPhase.Open
             return Ok(Unit{})
         }
@@ -3289,6 +3362,9 @@ fn (s: mut &TlsSessionCore) stepServerCh(raw: &[byte]): Result[Unit, TlsFailure]
         let privOpt = clonePrivOpt(&s.cfg.privKey)
         match &privOpt {
             Some(pk) {
+                if len(chMsg.sigAlgs) == 0 {
+                    return Err(s.abortAlert(ALERT_MISSING_EXTENSION, hsFail(ALERT_MISSING_EXTENSION, "missing signature_algorithms extension")))
+                }
                 let sc = match selectSigScheme(VER_TLS13, pk, &chMsg.sigAlgs) {
                     Some(v) { v }
                     None { return Err(s.abortAlert(ALERT_HANDSHAKE_FAILURE, hsFail(ALERT_HANDSHAKE_FAILURE, "no shared signature algorithm"))) }
@@ -3461,6 +3537,7 @@ fn (s: mut &TlsSessionCore) stepServer13(raw: &[byte]): Result[Unit, TlsFailure]
                 s.rConn.setTls13(curSuite, &cApp)
             }
             s.rawHsBuf = []
+            s.wipeHandshakeSecrets()
             s.phase = HsPhase.Open
             return Ok(Unit{})
         }
@@ -3537,6 +3614,8 @@ fn (s: mut &TlsSessionCore) stepServer12(raw: &[byte]): Result[Unit, TlsFailure]
             let srvFin = tls12Prf(alg, &s.masterSecret, "server finished", &s.currentHash(), 12)
             try s.emitHandshake(LEVEL_HANDSHAKE, &encodeFinished(&srvFin), true)
             s.rawHsBuf = []
+            s.wipeHandshakeSecrets()
+            ch.zeroize(mut &s.masterSecret)
             s.phase = HsPhase.Open
             return Ok(Unit{})
         }
@@ -3640,7 +3719,13 @@ fn (s: mut &TlsSessionCore) consumePostHandshake(): Result[Unit, TlsFailure] {
             } else {
                 ch.hkdfExpandLabel(alg, &s.sAppTraffic, "traffic upd", &[], alg.size()).unwrap()
             }
-            if s.cfg.isServer { s.cAppTraffic = cloneBytes(&nextIn) } else { s.sAppTraffic = cloneBytes(&nextIn) }
+            if s.cfg.isServer {
+                ch.zeroize(mut &s.cAppTraffic)
+                s.cAppTraffic = cloneBytes(&nextIn)
+            } else {
+                ch.zeroize(mut &s.sAppTraffic)
+                s.sAppTraffic = cloneBytes(&nextIn)
+            }
             let curSuite = s.suite
             s.rConn.setTls13(curSuite, &nextIn)
             if updReq == 1 {
@@ -3651,7 +3736,13 @@ fn (s: mut &TlsSessionCore) consumePostHandshake(): Result[Unit, TlsFailure] {
                 } else {
                     ch.hkdfExpandLabel(alg, &s.cAppTraffic, "traffic upd", &[], alg.size()).unwrap()
                 }
-                if s.cfg.isServer { s.sAppTraffic = cloneBytes(&nextOut) } else { s.cAppTraffic = cloneBytes(&nextOut) }
+                if s.cfg.isServer {
+                    ch.zeroize(mut &s.sAppTraffic)
+                    s.sAppTraffic = cloneBytes(&nextOut)
+                } else {
+                    ch.zeroize(mut &s.cAppTraffic)
+                    s.cAppTraffic = cloneBytes(&nextOut)
+                }
                 s.wConn.setTls13(curSuite, &nextOut)
             }
         } else {
@@ -3686,6 +3777,9 @@ pub fn (s: mut &TlsSessionCore) writeApp(data: &[byte]): Result[Unit, TlsFailure
     }
     var off = 0
     while off < len(data) {
+        if s.ver == VER_TLS13 && s.wConn.cipher.isAesGcm && s.wConn.seq >= TLS_AES_GCM_REKEY_LIMIT {
+            try s.sendKeyUpdate(false)
+        }
         let chunk = min(MAX_PLAINTEXT, len(data) - off)
         match s.wConn.sealRecordInto(mut &s.outNet, REC_APP, &data[off..off + chunk]) {
             Ok(_) {}
@@ -3709,14 +3803,47 @@ pub fn (s: mut &TlsSessionCore) sendKeyUpdate(requestPeer: bool): Result[Unit, T
     } else {
         ch.hkdfExpandLabel(alg, &s.cAppTraffic, "traffic upd", &[], alg.size()).unwrap()
     }
-    if s.cfg.isServer { s.sAppTraffic = cloneBytes(&nextOut) } else { s.cAppTraffic = cloneBytes(&nextOut) }
+    if s.cfg.isServer {
+        ch.zeroize(mut &s.sAppTraffic)
+        s.sAppTraffic = cloneBytes(&nextOut)
+    } else {
+        ch.zeroize(mut &s.cAppTraffic)
+        s.cAppTraffic = cloneBytes(&nextOut)
+    }
     let curSuite = s.suite
     s.wConn.setTls13(curSuite, &nextOut)
     return Ok(Unit{})
+}
+
+pub fn (s: mut &TlsSessionCore) wipeHandshakeSecrets() {
+    ch.zeroize(mut &s.ephemPriv)
+    for i in 0..len(s.offeredShares) {
+        ch.zeroize(mut &s.offeredShares[i].priv)
+    }
+    s.offeredShares = []
+    ch.zeroize(mut &s.preMaster12)
+    ch.zeroize(mut &s.earlySecret)
+    ch.zeroize(mut &s.hsSecret)
+    ch.zeroize(mut &s.hsDerived)
+    ch.zeroize(mut &s.cHsTraffic)
+    ch.zeroize(mut &s.sHsTraffic)
+    ch.zeroize(mut &s.cFinKey)
+    ch.zeroize(mut &s.sFinKey)
 }
 
 pub fn (s: mut &TlsSessionCore) shutdownNotify() {
     if !s.isClosed() {
         s.emitAlert(ALERT_CLOSE_NOTIFY, false)
     }
+    // Half-close: our write direction is finished, but peer data / peer close_notify
+    // may still arrive and need s.rConn + peer app traffic secret for KeyUpdate/decrypt.
+    s.wipeHandshakeSecrets()
+    ch.zeroize(mut &s.masterSecret)
+    ch.zeroize(mut &s.expMaster)
+    if s.cfg.isServer {
+        ch.zeroize(mut &s.sAppTraffic)
+    } else {
+        ch.zeroize(mut &s.cAppTraffic)
+    }
+    s.wConn.zeroize()
 }

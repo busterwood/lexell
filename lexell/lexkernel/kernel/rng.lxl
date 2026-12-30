@@ -21,8 +21,9 @@ pub const RESEED_DRAWS: u64 = 1024
 pub const RESEED_TSC: u64   = 0x40_0000_0000   // 2^38 ticks: a minute or two
 
 // Nonce word 0: the three uses of the block function never share an input.
-const USE_DRAW: u32 = 1
-const USE_MIX: u32  = 2
+const USE_DRAW: u32   = 1
+const USE_MIX: u32    = 2
+const USE_STREAM: u32 = 3
 
 pub type CoreRng = extern value record {
     pub key: [8]u32
@@ -103,14 +104,20 @@ pub fn block(key: &[8]u32, counter: u32, n0: u32, n1: u32, n2: u32, out: mut &[1
 }
 
 // Starts a draw. `now`, the TSC, goes into the nonce: two copies of one machine's memory
-// (a VM restored twice) then draw different bytes. Close the stream when done.
+// (a VM restored twice) then draw different bytes. Derives an independent stream key
+// separate from the next core key so a live Stream never holds a key that can derive r.key.
 pub fn open(r: mut &CoreRng, now: u64): Stream {
     r.draws = r.draws +% 1
-    var s = Stream{key: r.key, buf: [0; 16], n1: u32(now & 0xffff_ffff), n2: u32(now >> 32), counter: 1, pos: 32}
-    block(&s.key, 0, USE_DRAW, s.n1, s.n2, mut &s.buf)
+    let n1 = u32(now & 0xffff_ffff)
+    let n2 = u32(now >> 32)
+    var tmp: [16]u32 = [0; 16]
+    block(&r.key, 0, USE_DRAW, n1, n2, mut &tmp)
+    var s = Stream{key: [0; 8], buf: [0; 16], n1: n1, n2: n2, counter: 0, pos: 64}
     for i in 0..8 {
-        r.key[i] = s.buf[i]
-        s.buf[i] = 0
+        r.key[i] = tmp[i]
+        s.key[i] = tmp[8 + i]
+        tmp[i] = 0
+        tmp[8 + i] = 0
     }
     return s
 }
@@ -118,9 +125,20 @@ pub fn open(r: mut &CoreRng, now: u64): Stream {
 pub fn (s: mut &Stream) read(out: mut &[byte]) {
     for i in 0..len(out) {
         if s.pos == 64 {
-            block(&s.key, s.counter, USE_DRAW, s.n1, s.n2, mut &s.buf)
-            s.counter += 1
-            s.pos = 0
+            if s.counter == 0xffff_ffff {
+                // Rekey stream before 32-bit counter wraparound
+                block(&s.key, 0xffff_ffff, USE_STREAM, s.n1, s.n2, mut &s.buf)
+                for k in 0..8 {
+                    s.key[k] = s.buf[k]
+                    s.buf[k] = 0
+                }
+                s.counter = 0
+                s.pos = 32
+            } else {
+                block(&s.key, s.counter, USE_STREAM, s.n1, s.n2, mut &s.buf)
+                s.counter = s.counter +% 1
+                s.pos = 0
+            }
         }
         out[i] = byte((s.buf[s.pos >> 2] >> ((s.pos & 3) * 8)) & 0xff)
         s.pos += 1
@@ -140,24 +158,33 @@ pub fn (s: mut &Stream) close() {
     for i in 0..16 { s.buf[i] = 0 }
 }
 
-// Adds words to the key. A caller who chooses them cannot steer the result without knowing
-// the key, and secret words make the result secret whatever the key was.
+// Adds words to the key with explicit length framing and keyed ChaCha20 mixing:
+// distinct lengths ([x] vs [x, 0]) never collide, and attacker-chosen words cannot
+// directly cancel r.key.
 pub fn mix(r: mut &CoreRng, words: &[u64]) {
+    var mask: [16]u32 = [0; 16]
+    var acc: [8]u32 = [0; 8]
     var out: [16]u32 = [0; 16]
+    let totalWords = u32(len(words))
     var i = 0
+    var chunkIdx: u32 = 0
     while i < len(words) {
+        block(&r.key, chunkIdx, USE_MIX, totalWords, 0, mut &mask)
+        for k in 0..8 { acc[k] = mask[k] }
         for k in 0..4 {
             if i + k < len(words) {
                 let w = words[i + k]
-                r.key[2 * k] = r.key[2 * k] ^ u32(w & 0xffff_ffff)
-                r.key[2 * k + 1] = r.key[2 * k + 1] ^ u32(w >> 32)
+                acc[2 * k] = acc[2 * k] ^ u32(w & 0xffff_ffff)
+                acc[2 * k + 1] = acc[2 * k + 1] ^ u32(w >> 32)
             }
         }
-        block(&r.key, 0, USE_MIX, 0, 0, mut &out)
+        block(&acc, chunkIdx, USE_MIX, totalWords, 1, mut &out)
         for k in 0..8 { r.key[k] = out[k] }
         i += 4
+        chunkIdx = chunkIdx +% 1
     }
-    for k in 0..16 { out[k] = 0 }
+    for k in 0..8 { acc[k] = 0 }
+    for k in 0..16 { mask[k] = 0; out[k] = 0 }
 }
 
 // Whether it is time to take new words from the CPU.
@@ -166,11 +193,14 @@ pub fn due(r: &CoreRng, now: u64): bool {
 }
 
 // New words from a hardware source; `source` is 0 when they are not all from one.
+// Only resets draws/reseedTsc when a real hardware source succeeded so failures retry.
 pub fn reseed(r: mut &CoreRng, words: &[u64], source: byte, now: u64) {
     mix(r, words)
-    r.sources = r.sources | source
-    r.draws = 0
-    r.reseedTsc = now
+    if source != 0 {
+        r.sources = r.sources | source
+        r.draws = 0
+        r.reseedTsc = now
+    }
 }
 
 pub fn secure(r: &CoreRng): bool { return r.sources != 0 }
