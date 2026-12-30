@@ -694,8 +694,10 @@ pub fn (nv: mut &CoreNvme) submitPreparedSlot(
     if ext.active && totalBytes > ext.maxTransferBytes { return false }
     if nPages >= 3 && ext.prpBasePhys == 0 { return false }
     if secSize == 4096 && (sector512 & 7) != 0 { return false }
+    let totalSectors512 = blocks4k * 8
+    let reqSectors512 = u64(nPages) * 8
+    if sector512 >= totalSectors512 || reqSectors512 > (totalSectors512 - sector512) { return false }
     let block4k = sector512 / 8
-    if block4k >= blocks4k || u64(nPages) > (blocks4k - block4k) { return false }
 
     nv.waiters[slot] = waiter
 
@@ -762,6 +764,81 @@ pub fn (nv: mut &CoreNvme) trySubmitMultiPageNs(
     return slot
 }
 
+// Validate async submission arguments/device readiness before reserving a slot.
+// Returns 0 if valid, -5 (-EIO) if controller/local queue is unavailable, or -22 (-EINVAL) on bad args.
+pub fn (nv: &CoreNvme) validateAsyncSubmit(
+    ext: &NvmeCtrlExt,
+    nsIdx: int,
+    sector512: u64,
+    nPages: int
+): int {
+    if !nv.ready || nv.localQid == 0 || nv.sqPhys == 0 {
+        return -5
+    }
+    if nPages < 1 || nPages > MAX_TRANSFER_PAGES {
+        return -22
+    }
+    var secSize: u32 = if nv.sectorSize != 0 { nv.sectorSize } else { 512 }
+    var blocks4k: u64 = nv.numBlocks4k
+    if ext.active {
+        if nsIdx < 0 || nsIdx >= int(ext.nsCount) { return -22 }
+        secSize = if ext.ns[nsIdx].sectorSize != 0 { ext.ns[nsIdx].sectorSize } else { 512 }
+        blocks4k = ext.ns[nsIdx].numBlocks4k
+    } else if nsIdx != 0 || nPages > 1 {
+        return -22
+    }
+    let totalBytes = u32(nPages) * 4096
+    if ext.active && totalBytes > ext.maxTransferBytes { return -22 }
+    if nPages >= 3 && ext.prpBasePhys == 0 { return -22 }
+    if secSize == 4096 && (sector512 & 7) != 0 { return -22 }
+    let totalSectors512 = blocks4k * 8
+    let reqSectors512 = u64(nPages) * 8
+    if sector512 >= totalSectors512 || reqSectors512 > (totalSectors512 - sector512) {
+        return -22
+    }
+    return 0
+}
+
+// Quiesce an active Ring-0 NVMe controller on BSP prior to dynamic LexVFIO handoff.
+pub fn (nv: mut &CoreNvme) quiesceOnBsp(ac: mut &acpi.AcpiInfo, hhdmBase: u64) {
+    if nv.mmioBase != 0 {
+        arch.mmioWrite32(nv.mmioBase + NVME_REG_CC, 0)
+        var waitOff = 0
+        while waitOff < 10_000_000 {
+            if (arch.mmioRead32(nv.mmioBase + NVME_REG_CSTS) & 1) == 0 { break }
+            arch.spinHint()
+            waitOff += 1
+        }
+    }
+    if nv.pciDev < 32 {
+        let bus  = nv.pciBus
+        let dev  = nv.pciDev
+        let func = nv.pciFunc
+        let pciStatus = acpi.pciCfgRead16(ac, hhdmBase, bus, dev, func, 0x06)
+        if (pciStatus & 0x0010) != 0 {
+            var capPtr = acpi.pciCfgRead8(ac, hhdmBase, bus, dev, func, 0x34) & 0xfc
+            var guard = 0
+            while capPtr != 0 && guard < 64 {
+                guard += 1
+                let capId = acpi.pciCfgRead8(ac, hhdmBase, bus, dev, func, u16(capPtr))
+                if capId == PCI_CAP_ID_MSIX {
+                    let ctrl = acpi.pciCfgRead32(ac, hhdmBase, bus, dev, func, u16(capPtr))
+                    acpi.pciCfgWrite32(ac, hhdmBase, bus, dev, func, u16(capPtr), ctrl & ~u32(0x8000_0000))
+                    break
+                }
+                capPtr = acpi.pciCfgRead8(ac, hhdmBase, bus, dev, func, u16(capPtr + 1)) & 0xfc
+            }
+        }
+        let cmd = acpi.pciCfgRead32(ac, hhdmBase, bus, dev, func, 0x04)
+        acpi.pciCfgWrite32(ac, hhdmBase, bus, dev, func, 0x04, cmd & ~u32(0x04))
+    }
+    nv.ready = false
+    nv.msixEnabled = false
+    nv.pendingDoorbell = false
+    nv.localQid = 0
+    nv.numBlocks4k = 0
+}
+
 pub fn (nv: mut &CoreNvme) trySubmitMultiPageContigNs(
     pm: arch.PhysMapper,
     ext: &NvmeCtrlExt,
@@ -774,11 +851,10 @@ pub fn (nv: mut &CoreNvme) trySubmitMultiPageContigNs(
     waiter: virtio_blk.IoWaiter,
     enclave: wlm.EnclaveTag
 ): int {
-    if nPages < 1 || nPages > MAX_TRANSFER_PAGES { return -1 }
-    if ext.active && u32(nPages) * 4096 > ext.maxTransferBytes { return -1 }
-    if nPages >= 3 && ext.prpBasePhys == 0 { return -1 }
+    let vErr = nv.validateAsyncSubmit(ext, nsIdx, sector512, nPages)
+    if vErr < 0 { return vErr }
     let slot = nv.reserveSlot(enclave)
-    if slot < 0 { return -1 }
+    if slot < 0 { return -11 } // -EAGAIN (transient slot/QoS backpressure)
     let phys0 = physBase
     let phys1 = if nPages >= 2 { physBase + 4096 } else { u64(0) }
     if nPages >= 3 {
@@ -789,7 +865,7 @@ pub fn (nv: mut &CoreNvme) trySubmitMultiPageContigNs(
     }
     if !nv.submitPreparedSlot(pm, ext, nsIdx, slot, isWrite, fua, sector512, phys0, phys1, nPages, waiter) {
         nv.releaseUnusedSlot(slot)
-        return -1
+        return -22
     }
     return slot
 }
@@ -803,8 +879,9 @@ pub fn (nv: mut &CoreNvme) trySubmit512Fua(
     waiter: virtio_blk.IoWaiter,
     enclave: wlm.EnclaveTag
 ): int {
-    let block4k = sector512 / 8
-    if !nv.ready || nv.localQid == 0 || nv.sqPhys == 0 || block4k >= nv.numBlocks4k {
+    let totalSectors512 = nv.numBlocks4k * 8
+    if !nv.ready || nv.localQid == 0 || nv.sqPhys == 0 ||
+       sector512 >= totalSectors512 || u64(8) > (totalSectors512 - sector512) {
         return -1
     }
     let slot = nv.reserveSlot(enclave)

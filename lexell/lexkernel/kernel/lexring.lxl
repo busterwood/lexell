@@ -27,6 +27,9 @@ pub const LXL_OP_BLK_WRITE_4K: u32  = 2
 pub const LXL_OP_PIPE_WRITE: u32    = 3
 pub const LXL_OP_PIPE_CLOSE: u32    = 4
 
+pub const LXL_HANDLE_NVME: u32      = 0x8000_0000
+pub const LXL_HANDLE_RESERVED: u32  = 0x7fff_0000
+
 pub const LXL_CQE_F_IRQ: u32       = 1 << 0
 
 pub type RingCtrlPage = extern value record {
@@ -148,7 +151,9 @@ fn drainNativeSqInner(
         if e.opcode == LXL_OP_BLK_READ_4K || e.opcode == LXL_OP_BLK_WRITE_4K {
             let reqBytes: u32 = if e.byteLen == 0 { 4096 } else { e.byteLen }
             if (e.arenaOffset & 0xfff) != 0 || (reqBytes & 0xfff) != 0 || reqBytes < 4096 ||
-               (u64(e.arenaOffset) + u64(reqBytes)) > u64(ARENA_BYTES) {
+               (u64(e.arenaOffset) + u64(reqBytes)) > u64(ARENA_BYTES) ||
+               (e.handleIdx & LXL_HANDLE_RESERVED) != 0 {
+                if !nativeCqHasSpace(nr, pm) { break }
                 if postNativeCq(nr, pm, e.coroPtr, -22) {
                     wakeOwner = true
                 }
@@ -162,16 +167,25 @@ fn drainNativeSqInner(
                     byteLen: reqBytes,
                     enclave: effEnclave
                 }
-                var submitted = false
-                var blkReady = false
-                var invalidArg = false
-                if vq.ready && e.handleIdx == 0 && nPages == 1 {
-                    blkReady = true
-                    submitted = vq.trySubmit4k(pm, isWrite, e.sectorOrArg, dmaPhys, waiter, effEnclave)
-                } else if nvAddr != 0 {
-                    let ctrlIdx = int((e.handleIdx >> 8) & 0xff)
-                    let nsIdx   = int(e.handleIdx & 0xff)
-                    if ctrlIdx < nvme.MAX_NVME_CTRLS && nsIdx < nvme.MAX_NVME_NS {
+                let explicitNvme = (e.handleIdx & LXL_HANDLE_NVME) != 0
+                let rawDevIdx    = e.handleIdx & 0xffff
+                // Deterministic routing: when VirtIO-blk is present and handleIdx == 0 (no LXL_HANDLE_NVME),
+                // ALWAYS route to VirtIO-blk (never silently split nPages == 1 vs nPages >= 2 onto NVMe).
+                var submitErr: i32 = 0 // 0=submitted, -11=transient backpressure, <0=permanent error
+                if vq.ready && !explicitNvme && rawDevIdx == 0 {
+                    if nPages > 1 {
+                        submitErr = -22
+                    } else if !vq.trySubmit4k(pm, isWrite, e.sectorOrArg, dmaPhys, waiter, effEnclave) {
+                        submitErr = -11
+                    }
+                } else {
+                    let ctrlIdx = int((rawDevIdx >> 8) & 0xff)
+                    let nsIdx   = int(rawDevIdx & 0xff)
+                    if ctrlIdx >= nvme.MAX_NVME_CTRLS || nsIdx >= nvme.MAX_NVME_NS {
+                        submitErr = -22
+                    } else if nvAddr == 0 {
+                        submitErr = -5
+                    } else {
                         var ext = nvme.NvmeCtrlExt.empty()
                         var targetNvAddr: u64 = 0
                         if nvTablePhys != 0 {
@@ -183,41 +197,37 @@ fn drainNativeSqInner(
                                 } else {
                                     targetNvAddr = arch.addrOf[nvme.CoreNvme](&tbl[0].extraCtrls[ctrlIdx - 1])
                                 }
+                            } else {
+                                submitErr = -22
                             }
                         } else if ctrlIdx == 0 && nsIdx == 0 {
                             targetNvAddr = nvAddr
+                        } else {
+                            submitErr = -22
                         }
-                        if targetNvAddr != 0 {
+                        if submitErr == 0 && targetNvAddr != 0 {
                             let nvs = arch.virtSliceMut[nvme.CoreNvme](targetNvAddr, 1)
-                            if nvs[0].ready {
-                                blkReady = true
-                                if ext.active && (nsIdx >= int(ext.nsCount) || reqBytes > ext.maxTransferBytes) {
-                                    invalidArg = true
-                                } else if !ext.active && nPages > 1 {
-                                    invalidArg = true
-                                } else {
-                                    submitted = nvs[0].trySubmitMultiPageContigNs(
-                                        pm, &ext, nsIdx, isWrite, false, e.sectorOrArg, dmaPhys, nPages, waiter, effEnclave
-                                    ) >= 0
-                                }
+                            let sRes = nvs[0].trySubmitMultiPageContigNs(
+                                pm, &ext, nsIdx, isWrite, false, e.sectorOrArg, dmaPhys, nPages, waiter, effEnclave
+                            )
+                            if sRes < 0 {
+                                submitErr = i32(sRes)
                             }
+                        } else if submitErr == 0 {
+                            submitErr = -5
                         }
                     }
                 }
-                if invalidArg {
-                    if postNativeCq(nr, pm, e.coroPtr, -22) {
-                        wakeOwner = true
-                    }
+                if submitErr == 0 {
                     head = head +% 1
-                } else if submitted {
-                    head = head +% 1
-                } else if !blkReady {
-                    if postNativeCq(nr, pm, e.coroPtr, -5) {
-                        wakeOwner = true
-                    }
-                    head = head +% 1
-                } else {
+                } else if submitErr == -11 {
                     break
+                } else {
+                    if !nativeCqHasSpace(nr, pm) { break }
+                    if postNativeCq(nr, pm, e.coroPtr, submitErr) {
+                        wakeOwner = true
+                    }
+                    head = head +% 1
                 }
             }
         } else if e.opcode == LXL_OP_PIPE_WRITE {
