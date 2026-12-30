@@ -5,6 +5,42 @@ import "./vm"
 import "./ring"
 import "./rng"
 
+fn fastCopyBytes(dstVa: u64, srcVa: u64, n: int) {
+    var i = 0
+    if n >= 8 {
+        let qn = n >> 3
+        let dstQ = arch.virtSliceMut[u64](dstVa, qn)
+        let srcQ = arch.virtSlice[u64](srcVa, qn)
+        for w in 0..qn { dstQ[w] = srcQ[w] }
+        i = qn << 3
+    }
+    if i < n {
+        let dstB = arch.virtSliceMut[byte](dstVa, n)
+        let srcB = arch.virtSlice[byte](srcVa, n)
+        while i < n {
+            dstB[i] = srcB[i]
+            i += 1
+        }
+    }
+}
+
+fn fastZeroBytes(dstVa: u64, n: int) {
+    var i = 0
+    if n >= 8 {
+        let qn = n >> 3
+        let dstQ = arch.virtSliceMut[u64](dstVa, qn)
+        for w in 0..qn { dstQ[w] = 0 }
+        i = qn << 3
+    }
+    if i < n {
+        let dstB = arch.virtSliceMut[byte](dstVa, n)
+        while i < n {
+            dstB[i] = 0
+            i += 1
+        }
+    }
+}
+
 pub const USER_MMAP_BASE: u64      = 0x0000_2000_0000_0000
 pub const USER_STACK_TOP: u64      = 0x0000_7fff_ffff_0000
 pub const USER_STACK_GROW_MIN: u64 = 0x0000_7fff_ffbf_0000
@@ -20,6 +56,8 @@ fn copyToUserImpl(
     }
     var done = 0
     var sawCow = false
+    var lPd: u64 = ~u64(0)
+    var lPt: u64 = 0
     while done < total {
         let va       = userVa + u64(done)
         let pageOff  = int(va & 0xfff)
@@ -29,23 +67,23 @@ fn copyToUserImpl(
         let pageVa   = va & pmm.PAGE_MASK
         var phys: u64 = 0
         var resolved = false
-        match vm.lookupUserPte(pm, cr3, pageVa) {
+        match vm.lookupUserPteRawFast(pm, cr3, pageVa, mut &lPd, mut &lPt) {
             Some(e1) {
                 if (e1 & vm.PTE_PRESENT) == 0 {
                     if (e1 & vm.PTE_DEMAND) == 0 || !vm.resolveDemandPage(pool, pm, cr3, pageVa, true, false) {
                         cowOut = sawCow
                         return false
                     }
+                    lPd = ~u64(0)
                 } else if (e1 & vm.PTE_COW) != 0 {
                     if !vm.resolveCowPage(pool, pm, cr3, pageVa) {
                         cowOut = sawCow
                         return false
                     }
                     sawCow = true
+                    lPd = ~u64(0)
                     vm.invalidateCurrentPage(pm, cr3, pageVa)
-                } else if (e1 & vm.PTE_WRITABLE) == 0 {
-                    // Read-only mappings (shared file/cache pages, RO segments)
-                    // must never receive user writes.
+                } else if (e1 & vm.PTE_WRITABLE) == 0 || (e1 & vm.PTE_USER) == 0 {
                     cowOut = sawCow
                     return false
                 } else {
@@ -62,6 +100,7 @@ fn copyToUserImpl(
                     cowOut = sawCow
                     return false
                 }
+                lPd = ~u64(0)
             }
         }
         if !resolved {
@@ -73,25 +112,85 @@ fn copyToUserImpl(
                 }
             }
         }
-        let dst = pm.sliceMut[byte](phys, 4096)
         let srcVa = arch.addrOf[byte](&src[done])
-        var i = 0
-        if chunk >= 8 {
-            let qn   = chunk >> 3
-            let dstQ = pm.sliceMut[u64](phys + u64(pageOff), qn)
-            let srcQ = arch.virtSliceMut[u64](srcVa, qn)
-            for w in 0..qn {
-                dstQ[w] = srcQ[w]
-            }
-            i = qn << 3
-        }
-        while i < chunk {
-            dst[pageOff + i] = src[done + i]
-            i += 1
-        }
+        fastCopyBytes(pm.hhdmBase + phys + u64(pageOff), srcVa, chunk)
         done += chunk
     }
     cowOut = sawCow
+    return true
+}
+
+/// Fast multi-page HHDM -> user copy using a single cached 2 MiB PT walk + hardware ERMS rep movsb.
+pub fn copyPhysPagesToUser(
+    pool: mut &pmm.FramePool, pm: arch.PhysMapper, cr3: u64,
+    userVa: u64, pagePhys: &[u64], startOff: u64, want: u64
+): bool {
+    if want == 0 { return true }
+    if userVa >= vm.USER_CANONICAL_LIMIT || want > vm.USER_CANONICAL_LIMIT - userVa {
+        return false
+    }
+    var lPd: u64 = ~u64(0)
+    var lPt: u64 = 0
+    var copied: u64 = 0
+    var pi = 0
+    while copied < want {
+        let pOff = int((startOff + copied) & 0xfff)
+        let left = want - copied
+        let step = if left < u64(4096 - pOff) { int(left) } else { 4096 - pOff }
+        let srcBase = pm.hhdmBase + pagePhys[pi] + u64(pOff)
+        var done = 0
+        while done < step {
+            let va       = userVa + copied + u64(done)
+            let pageOff  = int(va & 0xfff)
+            let maxChunk = 4096 - pageOff
+            let rem      = step - done
+            let chunk    = if rem < maxChunk { rem } else { maxChunk }
+            let pageVa   = va & pmm.PAGE_MASK
+            var dPhys: u64 = 0
+            var resolved = false
+            match vm.lookupUserPteRawFast(pm, cr3, pageVa, mut &lPd, mut &lPt) {
+                Some(e1) {
+                    if (e1 & vm.PTE_PRESENT) == 0 {
+                        if (e1 & vm.PTE_DEMAND) == 0 || !vm.resolveDemandPage(pool, pm, cr3, pageVa, true, false) {
+                            return false
+                        }
+                        lPd = ~u64(0)
+                    } else if (e1 & vm.PTE_COW) != 0 {
+                        if !vm.resolveCowPage(pool, pm, cr3, pageVa) {
+                            return false
+                        }
+                        lPd = ~u64(0)
+                        vm.invalidateCurrentPage(pm, cr3, pageVa)
+                    } else if (e1 & vm.PTE_WRITABLE) == 0 || (e1 & vm.PTE_USER) == 0 {
+                        return false
+                    } else {
+                        dPhys = if (e1 & vm.PTE_HUGE) != 0 {
+                            (e1 & vm.HUGE_PAGE_MASK) + (pageVa & 0x001f_f000)
+                        } else {
+                            e1 & vm.PTE_ADDR_MASK
+                        }
+                        resolved = true
+                    }
+                }
+                None {
+                    if !vm.resolveDemandPage(pool, pm, cr3, pageVa, true, false) {
+                        return false
+                    }
+                    lPd = ~u64(0)
+                }
+            }
+            if !resolved {
+                match vm.lookupUserPage(pm, cr3, pageVa) {
+                    Some(p) { dPhys = p }
+                    None { return false }
+                }
+            }
+            fastCopyBytes(pm.hhdmBase + dPhys + u64(pageOff), srcBase + u64(done), chunk)
+            done += chunk
+        }
+        copied += u64(step)
+        pi += 1
+    }
     return true
 }
 
@@ -141,32 +240,13 @@ pub fn copyUserToUser(
 
         match vm.lookupUserPage(pm, srcCr3, sPage) {
             Some(sPhys) {
-                let src = pm.sliceMut[byte](sPhys, 4096)
-                var i = 0
-                if chunk >= 8 {
-                    let qn   = chunk >> 3
-                    let srcQ = pm.sliceMut[u64](sPhys + u64(sOff), qn)
-                    let dstQ = pm.sliceMut[u64](dPhys + u64(dOff), qn)
-                    for w in 0..qn { dstQ[w] = srcQ[w] }
-                    i = qn << 3
-                }
-                while i < chunk {
-                    dst[dOff + i] = src[sOff + i]
-                    i += 1
-                }
+                fastCopyBytes(pm.hhdmBase + dPhys + u64(dOff), pm.hhdmBase + sPhys + u64(sOff), chunk)
             }
             None {
                 match vm.lookupUserPteRaw(pm, srcCr3, sPage) {
                     Some(sp) {
                         if (sp & vm.PTE_PRESENT) == 0 && (sp & vm.PTE_DEMAND) != 0 {
-                            var i = 0
-                            if (dOff & 7) == 0 && chunk >= 8 {
-                                let qn   = chunk >> 3
-                                let dstQ = pm.sliceMut[u64](dPhys + u64(dOff), qn)
-                                for w in 0..qn { dstQ[w] = 0 }
-                                i = qn << 3
-                            }
-                            while i < chunk { dst[dOff + i] = 0; i += 1 }
+                            fastZeroBytes(pm.hhdmBase + dPhys + u64(dOff), chunk)
                             done += chunk
                             continue
                         }
@@ -341,47 +421,37 @@ pub fn copyFromUser(pm: arch.PhysMapper, cr3: u64, userVa: u64, dst: mut &[byte]
         return false
     }
     var done = 0
+    var lPd: u64 = ~u64(0)
+    var lPt: u64 = 0
     while done < total {
         let va       = userVa + u64(done)
         let pageOff  = int(va & 0xfff)
         let maxChunk = 4096 - pageOff
         let rem      = total - done
         let chunk    = if rem < maxChunk { rem } else { maxChunk }
-        match vm.lookupUserPage(pm, cr3, va & pmm.PAGE_MASK) {
-            Some(phys) {
-                let src = pm.sliceMut[byte](phys, 4096)
-                let dstVa = arch.addrOf[byte](&dst[done])
-                var i = 0
-                if chunk >= 8 {
-                    let qn   = chunk >> 3
-                    let srcQ = pm.sliceMut[u64](phys + u64(pageOff), qn)
-                    let dstQ = arch.virtSliceMut[u64](dstVa, qn)
-                    for w in 0..qn {
-                        dstQ[w] = srcQ[w]
+        let pageVa   = va & pmm.PAGE_MASK
+        match vm.lookupUserPteRawFast(pm, cr3, pageVa, mut &lPd, mut &lPt) {
+            Some(e1) {
+                if (e1 & vm.PTE_PRESENT) != 0 && (e1 & vm.PTE_USER) != 0 {
+                    let phys = if (e1 & vm.PTE_HUGE) != 0 {
+                        (e1 & vm.HUGE_PAGE_MASK) + (pageVa & 0x001f_f000)
+                    } else {
+                        e1 & vm.PTE_ADDR_MASK
                     }
-                    i = qn << 3
+                    let dstVa = arch.addrOf[byte](&dst[done])
+                    fastCopyBytes(dstVa, pm.hhdmBase + phys + u64(pageOff), chunk)
+                    done += chunk
+                    continue
                 }
-                while i < chunk {
-                    dst[done + i] = src[pageOff + i]
-                    i += 1
-                }
-                done += chunk
-            }
-            None {
-                match vm.lookupUserPteRaw(pm, cr3, va & pmm.PAGE_MASK) {
-                    Some(pte) {
-                        if (pte & vm.PTE_PRESENT) == 0 && (pte & vm.PTE_DEMAND) != 0 {
-                            for i in 0..chunk {
-                                dst[done + i] = 0
-                            }
-                            done += chunk
-                            continue
-                        }
-                    }
-                    None {}
+                if (e1 & vm.PTE_PRESENT) == 0 && (e1 & vm.PTE_DEMAND) != 0 {
+                    let dstVa = arch.addrOf[byte](&dst[done])
+                    fastZeroBytes(dstVa, chunk)
+                    done += chunk
+                    continue
                 }
                 return false
             }
+            None { return false }
         }
     }
     return true

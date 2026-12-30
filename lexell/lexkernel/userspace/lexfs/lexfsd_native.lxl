@@ -904,7 +904,7 @@ type DirtyInodeState = value record {
     maxPg: u64
 }
 
-const WB_FLUSH_CHUNK_PGS: int = 512 // 2 MiB coalesced dirty run -> 128 x 16 KiB full 8-way AVX-512 SHA-384 batches
+const WB_FLUSH_CHUNK_PGS: int = 64 // 256 KiB L2-cache-resident run -> 16 x 16 KiB (2 full 8-way AVX-512 passes)
 
 type DaemonCtx = record {
     pool: lfs.LexFsPool
@@ -933,6 +933,9 @@ type DaemonCtx = record {
     wrBuf: []byte
     inoCacheObj: [64]u64
     inoCacheVal: []fmt.InodeVal
+    dirCacheIno: u64
+    dirCacheLen: int
+    dirCacheBuf: []byte
     dirtyOps: int
     dirtyBytes: u64
     zilNeedsFullTxg: bool
@@ -946,6 +949,11 @@ fn (d: mut &DaemonCtx) ptrAddFast(baseVa: u64, off: int): ptr {
 
 fn (d: mut &DaemonCtx) invInodeCacheAll() {
     for i in 0..64 { d.inoCacheObj[i] = u64(0) }
+}
+
+fn (d: mut &DaemonCtx) invInodeCacheObj(objId: u64) {
+    let idx = int(objId & u64(63))
+    if d.inoCacheObj[idx] == objId { d.inoCacheObj[idx] = u64(0) }
 }
 
 fn (d: mut &DaemonCtx) putInodeCache(ino: &fmt.InodeVal) {
@@ -1014,8 +1022,9 @@ fn (d: mut &DaemonCtx) flushDirtyInode(objId: u64): int {
     }
     var flushedSlots: []int = withCapacity(WB_FLUSH_CHUNK_PGS)
     var pg = st.minPg
+    var didAny = false
     while pg <= st.maxPg {
-        // Gather maximal contiguous run of dirty pages up to 1 MiB (256 pages = 64 x 16 KiB AVX-512 blocks!)
+        // Gather maximal contiguous run of dirty pages up to 256 KiB (64 pages = 16 x 16 KiB AVX-512 blocks!)
         let runStartPg = pg
         var runPgs = 0
         var runBytes = 0
@@ -1023,26 +1032,46 @@ fn (d: mut &DaemonCtx) flushDirtyInode(objId: u64): int {
         while pg <= st.maxPg && runPgs < WB_FLUSH_CHUNK_PGS {
             let pgOff = pg * u64(4096)
             if pgOff >= st.size { break }
-            let remFile = st.size - pgOff
-            let take = if remFile < u64(4096) { int(remFile) } else { 4096 }
-            let sIdx = d.pageCache.copyDirtyPage(objId, pg, mut &d.wbFlushBuf, runPgs * 4096, take)
+            let sIdx = d.pageCache.findDirtySlot(objId, pg)
             if sIdx < 0 { break }
+            // Coalesce consecutive PageCache slots into ONE copyOut!
+            var spanPgs = 1
+            let remFile0 = st.size - pgOff
+            var spanBytes = if remFile0 < u64(4096) { int(remFile0) } else { 4096 }
             append(mut &flushedSlots, sIdx)
-            runPgs += 1
-            runBytes += take
-            pg = pg + u64(1)
+            if spanBytes == 4096 {
+                while pg + u64(spanPgs) <= st.maxPg && runPgs + spanPgs < WB_FLUSH_CHUNK_PGS {
+                    let nOff = (pg + u64(spanPgs)) * u64(4096)
+                    if nOff >= st.size { break }
+                    let nRem = st.size - nOff
+                    let nTake = if nRem < u64(4096) { int(nRem) } else { 4096 }
+                    let nSlot = d.pageCache.findDirtySlot(objId, pg + u64(spanPgs))
+                    if nSlot != sIdx + spanPgs { break }
+                    append(mut &flushedSlots, nSlot)
+                    spanBytes += nTake
+                    spanPgs += 1
+                    if nTake < 4096 { break }
+                }
+            }
+            d.pageCache.copyOutFromSlot(sIdx, mut &d.wbFlushBuf, runPgs * 4096, spanBytes)
+            runPgs += spanPgs
+            runBytes += spanBytes
+            pg = pg + u64(spanPgs)
         }
         if runPgs == 0 {
             pg = pg + u64(1)
             continue
         }
-        match d.pool.writeInodeNoZil(d.dsIdx, objId, runStartPg * u64(4096), &d.wbFlushBuf[0..runBytes], true) {
+        let isLastChunk = pg > st.maxPg || (pg * u64(4096)) >= st.size
+        match d.pool.writeInodeNoZilChunk(d.dsIdx, objId, runStartPg * u64(4096), &d.wbFlushBuf[0..runBytes], true, isLastChunk) {
             Ok(_) {
+                didAny = true
                 for si in &flushedSlots { d.pageCache.clearSlotDirty(si) }
             }
             Err(e) { return -e.errno() }
         }
     }
+    let _ = didAny
     let _rm = d.dirtyInodes.remove(&objId)
     return 0
 }
@@ -1050,11 +1079,86 @@ fn (d: mut &DaemonCtx) flushDirtyInode(objId: u64): int {
 fn (d: mut &DaemonCtx) flushAllDirtyWriteback(): int {
     if len(d.dirtyInodeList) == 0 { return 0 }
     var ids: []u64 = replace(mut &d.dirtyInodeList, [])
-    for i in 0..len(ids) {
+    let nIds = len(ids)
+    let bs = u64(d.pool.datasets[d.dsIdx].blockSize)
+    if nIds >= 3 && d.pool.datasets[d.dsIdx].mode != fmt.MODE_CAS {
+        if len(d.wbFlushBuf) < WB_FLUSH_CHUNK_PGS * 4096 {
+            d.wbFlushBuf = array(WB_FLUSH_CHUNK_PGS * 4096, byte(0))
+        }
+        var idx = 0
+        while idx < nIds {
+            // Try to gather up to 16 consecutive single-block equal-sized incompressible files
+            var batchIds: []u64 = withCapacity(16)
+            var batchSlots: []int = withCapacity(64)
+            var targetLen = 0
+            var look = idx
+            while look < nIds && len(batchIds) < 16 {
+                let oid = ids[look]
+                var st = DirtyInodeState{ size: u64(0), minPg: u64(0), maxPg: u64(0) }
+                var hasSt = false
+                match d.dirtyInodes.get(&oid) {
+                    Some(s) { st = s; hasSt = true }
+                    None {}
+                }
+                if !hasSt {
+                    look += 1
+                    continue
+                }
+                if st.minPg != u64(0) || st.size <= u64(fmt.MAX_INLINE_DATA_LEN) || st.size > bs {
+                    break
+                }
+                let flen = int(st.size)
+                if targetLen == 0 { targetLen = flen }
+                else if flen != targetLen { break }
+                let needPgs = (flen + 4095) / 4096
+                if (len(batchIds) + 1) * flen > len(d.wbFlushBuf) { break }
+                let baseOff = len(batchIds) * flen
+                var pgOk = true
+                var tmpSlots: []int = withCapacity(needPgs)
+                for p in 0..needPgs {
+                    let sIdx = d.pageCache.findDirtySlot(oid, u64(p))
+                    if sIdx < 0 { pgOk = false; break }
+                    let rem = flen - p * 4096
+                    let cp = if rem < 4096 { rem } else { 4096 }
+                    d.pageCache.copyOutFromSlot(sIdx, mut &d.wbFlushBuf, baseOff + p * 4096, cp)
+                    append(mut &tmpSlots, sIdx)
+                }
+                if !pgOk || lfs.isLikelyCompressible(&d.wbFlushBuf[baseOff..baseOff + flen]) {
+                    break
+                }
+                append(mut &batchIds, oid)
+                for si in &tmpSlots { append(mut &batchSlots, si) }
+                look += 1
+            }
+            if len(batchIds) >= 3 {
+                let bLen = len(batchIds) * targetLen
+                match d.pool.writeSmallFilesBatchNoZil(d.dsIdx, &batchIds, &d.wbFlushBuf[0..bLen], targetLen) {
+                    Ok(_) {
+                        for si in &batchSlots { d.pageCache.clearSlotDirty(si) }
+                        for oid in &batchIds { let _rm = d.dirtyInodes.remove(&oid) }
+                        idx = look
+                        continue
+                    }
+                    Err(e) {
+                        for j in idx..nIds { append(mut &d.dirtyInodeList, ids[j]) }
+                        return -e.errno()
+                    }
+                }
+            }
+            let rc = d.flushDirtyInode(ids[idx])
+            if rc != 0 {
+                for j in idx..nIds { append(mut &d.dirtyInodeList, ids[j]) }
+                return rc
+            }
+            idx += 1
+        }
+        return 0
+    }
+    for i in 0..nIds {
         let rc = d.flushDirtyInode(ids[i])
         if rc != 0 {
             // Re-queue remaining dirty inodes on error
-            for j in i..len(ids) { append(mut &d.dirtyInodeList, ids[j]) }
+            for j in i..nIds { append(mut &d.dirtyInodeList, ids[j]) }
             return rc
         }
     }
@@ -1128,6 +1232,7 @@ fn (d: mut &DaemonCtx) noteMutatedKeepCache(addedBytes: u64, forceFlush: bool): 
 
 fn (d: mut &DaemonCtx) noteMutated(addedBytes: u64, forceFlush: bool): int {
     d.invInodeCacheAll()
+    d.dirCacheIno = u64(0)
     return d.noteMutatedKeepCache(addedBytes, forceFlush)
 }
 
@@ -1651,19 +1756,33 @@ fn (d: mut &DaemonCtx) dispatchOp(
             if d.pageCache.dirtySlots + (takeLen / 4096) + 4 >= (d.pageCache.numSlots / 2) {
                 try checkRc(d.flushAllDirtyWriteback())
             }
+            // Fast overflow check before copying wrBuf when a streaming write pushes ZIL over 256 KiB!
+            if !d.pool.dsZils[dsIdx].overflowed &&
+                d.pool.dsZils[dsIdx].pendingBytes + u64(takeLen) + u64(64) > u64(262144) {
+                d.pool.dsZils[dsIdx].overflowed = true
+                d.pool.dsZils[dsIdx].pendingBytes = u64(0)
+                d.pool.dsZils[dsIdx].pending = []
+            }
             let direct4k = d.pool.dsZils[dsIdx].overflowed && (writeOff & u64(4095)) == u64(0) && (takeLen & 4095) == 0
             var okAll = true
             if direct4k {
-                var pos = 0
-                var pgIdx = writeOff >> 12
-                while pos < takeLen {
-                    let sP = if pos == 0 { srcPtr } else { d.ptrAddFast(srcVa, pos) }
-                    if !d.pageCache.updateFullPage4kFromPtr(objId, pgIdx, sP, true) {
-                        okAll = false
-                        break
+                let firstPgW = writeOff >> 12
+                let nPgsW = takeLen >> 12
+                // One-memcpy contiguous append fast path when writing past stBefore.size!
+                if writeOff >= stBefore.size && d.pageCache.appendContig4kFromPtr(objId, firstPgW, nPgsW, srcPtr, true) {
+                    okAll = true
+                } else {
+                    var pos = 0
+                    var pgIdx = firstPgW
+                    while pos < takeLen {
+                        let sP = if pos == 0 { srcPtr } else { d.ptrAddFast(srcVa, pos) }
+                        if !d.pageCache.updateFullPage4kFromPtr(objId, pgIdx, sP, true) {
+                            okAll = false
+                            break
+                        }
+                        pos += 4096
+                        pgIdx = pgIdx + u64(1)
                     }
-                    pos += 4096
-                    pgIdx = pgIdx + u64(1)
                 }
             } else {
                 if len(d.wrBuf) < takeLen { d.wrBuf = array(takeLen, byte(0)) }
@@ -1848,19 +1967,23 @@ fn (d: mut &DaemonCtx) dispatchOp(
         let p1Slash = p1[len(p1) - 1] == '/'
         let mp = d.mountPoint.clone()
         let pb = try resolveParentAndBase(mut &d.pool, dsIdx, mut &creds, &mp, "", false, p1, u32(0))
-        try checkRc(dacCheckObj(mut &d.pool, dsIdx, creds, pb.parentId, u32(3)))
+        let pIno = try d.getInodeFast(pb.parentId)
+        if !dacCheckInode(creds, &pIno, u32(3)) { return Err(-EACCES) }
         let tId = try mapErr(d.pool.lookupOneInDir(dsIdx, pb.parentId, &pb.base))
-        let tIno = try mapErr(d.pool.getInode(dsIdx, tId))
+        let tIno = try d.getInodeFast(tId)
         if (tIno.mode & fmt.S_IFMT) == fmt.S_IFDIR { return Err(-EISDIR) }
         if p1Slash { return Err(-ENOTDIR) }
-        try checkRc(stickyCheck(mut &d.pool, dsIdx, creds, pb.parentId, tId))
+        if creds.uid != u32(0) && (pIno.mode & u32(0x200)) != u32(0) && creds.uid != pIno.uid && creds.uid != tIno.uid {
+            return Err(-EACCES)
+        }
         let deferUnlink = tIno.nlink == u32(1) && (flags & u32(0x400)) != u32(0)
         if deferUnlink || tIno.nlink > u32(1) {
             try checkRc(d.flushDirtyInode(tId))
         } else {
             d.dropDirtyInode(tId)
         }
-        let _u = try mapErr(d.pool.unlinkInDir(dsIdx, pb.parentId, &pb.base, deferUnlink))
+        let tMode = tIno.mode
+        let _u = try mapErr(d.pool.unlinkKnownInDir(dsIdx, pb.parentId, &pb.base, tIno, deferUnlink))
         if deferUnlink {
             let prev = d.openOrphanPins.getOr(&tId, u32(0))
             d.openOrphanPins.put(tId, prev + u32(1))
@@ -1870,8 +1993,10 @@ fn (d: mut &DaemonCtx) dispatchOp(
             d.pageCache.invalidateInode(tId)
         }
         rawPutU32(sh, 64, u32(tId))
-        rawPutU32(sh, 68, tIno.mode)
-        try checkRc(d.noteMutated(u64(0), false))
+        rawPutU32(sh, 68, tMode)
+        d.invInodeCacheObj(tId)
+        if d.dirCacheIno == pb.parentId { d.dirCacheIno = u64(0) }
+        try checkRc(d.noteMutatedKeepCache(u64(0), false))
         return Ok(Unit{})
     }
 
@@ -1879,7 +2004,21 @@ fn (d: mut &DaemonCtx) dispatchOp(
         let maxB = int(if length > u64(LEXFS_DATA_MAX) { u64(LEXFS_DATA_MAX) } else { length })
         if maxB < 24 { return Err(-EINVAL) }
         let dirId = u64(reqIno)
-        let dirIno = try mapErr(d.pool.getInode(dsIdx, dirId))
+        let maxU64 = ~u64(0)
+        // Instant EOF short-circuit (avoids redundant B+tree readdir on second getdents64 call!)
+        if offset == maxU64 {
+            rawPutU32(sh, 84, u32(0))
+            rawPutU64(sh, 88, maxU64)
+            return Ok(Unit{})
+        }
+        // Fast path: serve entire directory getdents64 blob in ONE copyIn on cache hit!
+        if offset == u64(0) && d.dirCacheIno == dirId && d.dirCacheLen > 0 && d.dirCacheLen <= maxB {
+            copyIn(dataPtr, 0, &d.dirCacheBuf, d.dirCacheLen)
+            rawPutU32(sh, 84, u32(d.dirCacheLen))
+            rawPutU64(sh, 88, maxU64)
+            return Ok(Unit{})
+        }
+        let dirIno = try d.getInodeFast(dirId)
         if (dirIno.mode & fmt.S_IFMT) != fmt.S_IFDIR { return Err(-ENOTDIR) }
         let parentId = if dirIno.rdev != u64(0) { dirIno.rdev } else { fmt.ROOT_OBJ_ID }
 
@@ -1890,7 +2029,6 @@ fn (d: mut &DaemonCtx) dispatchOp(
         append(mut &allEnts, fmt.DirEntry{ name: "..", childObjId: parentId, childGen: u32(1), dType: fmt.DT_DIR })
         for c in children { append(mut &allEnts, c) }
 
-        let maxU64 = ~u64(0)
         var cursor = offset
         var outPos = 0
         if cursor != maxU64 {
@@ -1916,6 +2054,11 @@ fn (d: mut &DaemonCtx) dispatchOp(
             }
             if idx >= len(allEnts) { cursor = maxU64 }
             if outPos > 0 { copyIn(dataPtr, 0, &outBuf, outPos) }
+            if offset == u64(0) && cursor == maxU64 && outPos > 0 {
+                d.dirCacheIno = dirId
+                d.dirCacheLen = outPos
+                d.dirCacheBuf = outBuf
+            }
         }
         rawPutU32(sh, 84, u32(outPos))
         rawPutU64(sh, 88, cursor)
@@ -2278,14 +2421,14 @@ fn (d: mut &DaemonCtx) dispatchOp(
         while i < npages {
             let foff = offset + u64(i) * u64(4096)
             if foff >= ino.size {
-                rawPutU64(dataPtr, i * 8, u64(0))
+                cPokeU64(dataPtr, i, u64(0))
                 i += 1
                 continue
             }
             let pgIdx = foff >> 12
             match d.pageCache.lookupVa(objId, pgIdx, true, pinCap) {
                 Some(va) {
-                    rawPutU64(dataPtr, i * 8, va)
+                    cPokeU64(dataPtr, i, va)
                     i += 1
                 }
                 None {
@@ -2303,7 +2446,7 @@ fn (d: mut &DaemonCtx) dispatchOp(
                     for k in 0..run {
                         let kPg = pgIdx + u64(k)
                         let va = try mapErr(d.ensureCachePageVa(objId, kPg, true, pinCap))
-                        rawPutU64(dataPtr, (i + k) * 8, va)
+                        cPokeU64(dataPtr, i + k, va)
                     }
                     i += run
                 }
@@ -2781,7 +2924,7 @@ fn main() {
         openOrphanPins: newFastMap(),
         dirtyInodes: newFastMap(),
         dirtyInodeList: [],
-        wbFlushBuf: [],
+        wbFlushBuf: array(WB_FLUSH_CHUNK_PGS * 4096, byte(0)), // Pre-warmed L2-resident flush buffer
         mountPoint: mountPoint.clone(),
         syncAlways: syncAlways,
         shmPtr: shmPtr,
@@ -2799,6 +2942,9 @@ fn main() {
         wrBuf: array(LEXFS_DATA_MAX, byte(0)),
         inoCacheObj: [u64(0); 64],
         inoCacheVal: inoCacheVal,
+        dirCacheIno: u64(0),
+        dirCacheLen: 0,
+        dirCacheBuf: [],
         dirtyOps: 0,
         dirtyBytes: u64(0),
         zilNeedsFullTxg: false,
