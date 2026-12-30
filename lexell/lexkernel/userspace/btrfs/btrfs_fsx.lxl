@@ -1,0 +1,2040 @@
+// userspace/btrfs/btrfs_fsx.lxl -- Clean-Room Pure-Lexell Btrfs CoW / Snapshot / Mmap Exerciser
+//
+// Apache-2.0 clean-room implementation. Zero GPL code read, copied, or translated.
+//
+// Two deterministic exerciser subcommands in one static pure-Lexell binary:
+//   1. `btrfs_fsx engine <btrfs_img> --seed <u64> --ops <N> [--compress none|zstd|zlib]
+//         [--remount-every <K>] [--leave-orphan] [--purge-only] [--dump-manifest <dir>]`
+//      Directly drives `BtrfsFs` (`writeVino`, `readVino`, `ensureCachePageVa`, `truncateVino`,
+//      `fallocateVino`, `cloneFile`, `cloneFileRange`, `createSubvolAt`, `createSnapshotAt`,
+//      and periodic `syncFs()` + full unmount/remount audits) against byte-exact shadow buffers
+//      across 4 live files (`/f0.bin`, `/f1.bin`, `/@sub/f2.bin`, `/@sub/f3.bin`, up to 384 KiB)
+//      and up to 12 `RO` & diverging `RW` snapshots (`/@snap_0` .. `/@snap_11`).
+//
+//   2. `btrfs_fsx posix <mount_dir> --seed <u64> --ops <N>`
+//      Runs inside live 2-vCPU LexKernel KVM on `/mnt` (`lexbtrfsd.elf`) using real POSIX
+//      syscalls + ioctls (`open`, `pread`, `pwrite`, `ftruncate`, `fallocate`, zero-copy
+//      `SHARE_RO` `mmap(PROT_READ, MAP_PRIVATE)`, writable `mmap(PROT_READ|PROT_WRITE, MAP_SHARED)`
+//      + `msync(MS_SYNC)`, `FICLONE`, `FICLONERANGE`, `BTRFS_IOC_SUBVOL_CREATE_V2`,
+//      `BTRFS_IOC_SNAP_CREATE_V2`, `fsync`, and `BTRFS_IOC_SYNC`).
+
+import "ffi"
+import "io"
+import "os"
+import "strings"
+import "./btrfs_fmt" as fmt
+import "./btrfs_read" as bread
+
+extern "c" fn cOpen(path: &str, flags: i32, mode: u32): i32 as "open"
+extern "c" fn cClose(fd: i32): i32 as "close"
+extern "c" fn cPread(fd: i32, buf: ptr, count: int, offset: int): int as "pread"
+extern "c" fn cPwrite(fd: i32, buf: ptr, count: int, offset: int): int as "pwrite"
+extern "c" fn cMmap(addr: ptr, length: int, prot: int, flags: int, fd: i32, off: int): ptr as "mmap"
+extern "c" fn cMunmap(addr: ptr, length: int): i32 as "munmap"
+extern "c" fn cSyscall(n: int, a1: int, a2: int, a3: int, a4: int, a5: int): int as "syscall"
+extern "c" fn copyIn(dst: ptr, at: int, src: &[byte], n: int) as "lxllib_copy_in"
+extern "c" fn copyOut(dst: mut &[byte], src: ptr, at: int, n: int) as "lxllib_copy_out"
+
+const SYS_WRITE: int     = 1
+const SYS_FSTAT: int     = 5
+const SYS_IOCTL: int     = 16
+const SYS_MSYNC: int     = 26
+const SYS_FSYNC: int     = 74
+const SYS_FTRUNCATE: int = 77
+const SYS_MKDIR: int     = 83
+const SYS_FALLOCATE: int = 285
+
+const O_RDONLY: i32    = 0
+const O_WRONLY: i32    = 1
+const O_RDWR: i32      = 2
+const O_CREAT: i32     = 0x40
+const O_TRUNC: i32     = 0x200
+const O_DIRECTORY: i32 = 0x10000
+const O_CLOEXEC: i32   = 0x80000
+
+const PROT_READ: int   = 1
+const PROT_WRITE: int  = 2
+const MAP_SHARED: int  = 1
+const MAP_PRIVATE: int = 2
+const MS_SYNC: int     = 4
+
+const EINTR: int  = 4
+const EEXIST: int = 17
+const EINVAL: int = 22
+const EROFS: int  = 30
+
+const FICLONE_CMD: int                    = 0x40049409
+const FICLONERANGE_CMD: int               = 0x4020940d
+const BTRFS_IOC_SYNC_CMD: int             = 0x00009408
+const BTRFS_IOC_SNAP_CREATE_V2_CMD: int   = 0x50009417
+const BTRFS_IOC_SUBVOL_CREATE_V2_CMD: int = 0x50009418
+const BTRFS_SUBVOL_RDONLY_FL: u64         = 2
+
+const PAGE_SZ: int       = 4096
+const MAX_FILE_SIZE: int = 393216 // 384 KiB (96 x 4 KiB pages; spans multiple 128 KiB compressed extents)
+const MAX_WRITE_LEN: int = 143360 // 140 KiB
+const MAX_SNAPSHOTS: int = 12
+const OP_RING_CAP: int   = 64
+
+// ---------------------------------------------------------------- Pointer & Byte Helpers
+
+fn ptrToInt(p: ptr): int {
+    var box = ffi.alloc(8)
+    box.setPtr(0, p)
+    var v = 0
+    for b in 0..8 {
+        v = v | (int(box.get(b)) << (b * 8))
+    }
+    return v
+}
+
+fn intToPtr(v: u64): ptr {
+    var box = ffi.alloc(8)
+    for b in 0..8 {
+        box.set(b, byte((v >> (b * 8)) & u64(0xff)))
+    }
+    return box.getPtr(0)
+}
+
+fn putU64Mem(m: mut &ffi.Mem, off: int, v: u64) {
+    for b in 0..8 {
+        m.set(off + b, byte((v >> (b * 8)) & u64(0xff)))
+    }
+}
+
+fn sysErrCode(rc: int): int {
+    if rc == -1 {
+        let e = io.lastErrno()
+        return if e > 0 { e } else { 1 }
+    }
+    if rc < 0 && rc >= -4095 {
+        return -rc
+    }
+    return 1
+}
+
+fn hexByte(v: byte): str {
+    let digits = "0123456789abcdef"
+    let n = int(v)
+    var out = "0x"
+    out.addByte(digits[(n >> 4) & 15])
+    out.addByte(digits[n & 15])
+    return out
+}
+
+fn cloneBytes(src: &[byte]): []byte {
+    var out = array(len(src), byte(0))
+    for i in 0..len(src) {
+        out[i] = src[i]
+    }
+    return out
+}
+
+fn alignDown4k(v: int): int {
+    return (v / PAGE_SZ) * PAGE_SZ
+}
+
+fn alignUp4k(v: int): int {
+    return ((v + PAGE_SZ - 1) / PAGE_SZ) * PAGE_SZ
+}
+
+// ---------------------------------------------------------------- SplitMix64 PRNG & Op History
+
+type FsxRng = value record {
+    state: u64
+}
+
+const SPLITMIX_INC: u64  = 0x9e3779b97f4a7c15
+const SPLITMIX_MUL1: u64 = 0xbf58476d1ce4e5b9
+const SPLITMIX_MUL2: u64 = 0x94d049bb133111eb
+
+fn newRng(seed: u64): FsxRng {
+    let s: u64 = if seed == u64(0) { SPLITMIX_INC } else { seed }
+    return FsxRng{state: s}
+}
+
+fn (r: mut &FsxRng) nextU64(): u64 {
+    r.state = r.state +% SPLITMIX_INC
+    var z = r.state
+    z = (z ^ (z >> 30)) *% SPLITMIX_MUL1
+    z = (z ^ (z >> 27)) *% SPLITMIX_MUL2
+    return z ^ (z >> 31)
+}
+
+fn (r: mut &FsxRng) nextInt(bound: int): int {
+    if bound <= 1 { return 0 }
+    return int(r.nextU64() % u64(bound))
+}
+
+fn (r: mut &FsxRng) rangeInt(lo: int, hiInclusive: int): int {
+    if hiInclusive <= lo { return lo }
+    return lo + r.nextInt(hiInclusive - lo + 1)
+}
+
+type OpHistory = record {
+    entries: []str
+    nextPos: int
+    totalLogged: int
+}
+
+fn newOpHistory(): OpHistory {
+    return OpHistory{
+        entries: array(OP_RING_CAP, ""),
+        nextPos: 0,
+        totalLogged: 0
+    }
+}
+
+fn (h: mut &OpHistory) recordOp(step: int, desc: &str) {
+    h.entries[h.nextPos] = "  [step " + step.toStr() + "] " + desc
+    h.nextPos = (h.nextPos + 1) % OP_RING_CAP
+    h.totalLogged += 1
+}
+
+fn (h: &OpHistory) dumpRecent(seed: u64, failStep: int, reason: &str) {
+    eprintln("=== BTRFS_FSX FAILURE (seed=" + seed.toStr() + ", step=" + failStep.toStr() + ") ===")
+    eprintln("reason: " + reason)
+    let count = if h.totalLogged < OP_RING_CAP { h.totalLogged } else { OP_RING_CAP }
+    let start = if h.totalLogged < OP_RING_CAP { 0 } else { h.nextPos }
+    eprintln("recent operations (" + count.toStr() + "):")
+    for i in 0..count {
+        let idx = (start + i) % OP_RING_CAP
+        eprintln(h.entries[idx])
+    }
+}
+
+fn unwrapFsStep[T](hist: &OpHistory, seed: u64, step: int, ctx: &str, r: Result[T, fmt.BtrfsError]): Result[T, str] {
+    match r {
+        Ok(v) { return Ok(v) }
+        Err(e) {
+            let msg = ctx.clone() + ": " + e.toStr()
+            hist.dumpRecent(seed, step, &msg)
+            return Err(msg)
+        }
+    }
+}
+
+fn unwrapStrStep[T](hist: &OpHistory, seed: u64, step: int, r: Result[T, str]): Result[T, str] {
+    match r {
+        Ok(v) { return Ok(v) }
+        Err(m) {
+            hist.dumpRecent(seed, step, &m)
+            return Err(m)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Payload & Shadow Oracle Helpers
+
+fn genWritePayload(rng: mut &FsxRng, step: int, length: int): []byte {
+    var out = array(length, byte(0))
+    if length <= 0 { return out }
+    let kind = rng.nextInt(4)
+    if kind == 0 {
+        // Highly compressible structured banner + periodic ramp
+        let tagStr = "LEXELL-BTRFS-FSX-STEP-" + step.toStr() + "-BLOCK:"
+        let tag = tagStr.bytes()
+        let tLen = len(tag)
+        let baseByte = rng.nextInt(251)
+        for i in 0..length {
+            if (i & 63) < tLen {
+                out[i] = tag[i & 63]
+            } else {
+                out[i] = byte((baseByte + (i >> 6)) & 0xff)
+            }
+        }
+        return out
+    }
+    if kind == 1 {
+        // High-entropy pseudo-random stream (forces incompressible fallback)
+        var pos = 0
+        while pos + 8 <= length {
+            let w = rng.nextU64()
+            for b in 0..8 {
+                out[pos + b] = byte((w >> (b * 8)) & u64(0xff))
+            }
+            pos += 8
+        }
+        if pos < length {
+            let w = rng.nextU64()
+            var b = 0
+            while pos < length {
+                out[pos] = byte((w >> (b * 8)) & u64(0xff))
+                pos += 1
+                b += 1
+            }
+        }
+        return out
+    }
+    if kind == 2 {
+        // Zero-filled run
+        return out
+    }
+    // Alternating 2 KiB constant-byte compressible blocks and 2 KiB random blocks
+    var blkStart = 0
+    var blkIdx = 0
+    while blkStart < length {
+        let rem = length - blkStart
+        let span = if rem < 2048 { rem } else { 2048 }
+        if (blkIdx & 1) == 0 {
+            let fill = byte((step * 13 + blkIdx * 29 + 0x41) & 0xff)
+            for i in 0..span {
+                out[blkStart + i] = fill
+            }
+        } else {
+            for i in 0..span {
+                out[blkStart + i] = byte(rng.nextU64() & u64(0xff))
+            }
+        }
+        blkStart += span
+        blkIdx += 1
+    }
+    return out
+}
+
+fn shadowWrite(buf: mut &[]byte, off: int, data: &[byte]) {
+    let endOff = off + len(data)
+    if endOff > len(buf) {
+        var grown = array(endOff, byte(0))
+        for i in 0..len(buf) {
+            grown[i] = buf[i]
+        }
+        buf = grown
+    }
+    for i in 0..len(data) {
+        buf[off + i] = data[i]
+    }
+}
+
+fn shadowTruncate(buf: mut &[]byte, newSize: int) {
+    if newSize == len(buf) { return }
+    var next = array(newSize, byte(0))
+    let copyN = if newSize < len(buf) { newSize } else { len(buf) }
+    for i in 0..copyN {
+        next[i] = buf[i]
+    }
+    buf = next
+}
+
+fn shadowFallocate(buf: mut &[]byte, mode: u32, off: int, length: int) {
+    if length <= 0 { return }
+    if mode == u32(0) {
+        let endOff = off + length
+        if endOff > len(buf) {
+            shadowTruncate(buf, endOff)
+        }
+        return
+    }
+    if mode == u32(3) {
+        // FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE
+        if off < len(buf) {
+            let endZero = if off + length < len(buf) { off + length } else { len(buf) }
+            for i in off..endZero {
+                buf[i] = byte(0)
+            }
+        }
+    }
+}
+
+fn shadowCloneRange(src: &[byte], srcOff: int, effLen: int, dst: mut &[]byte, dstOff: int) {
+    if effLen <= 0 { return }
+    var sliceCopy = array(effLen, byte(0))
+    for i in 0..effLen {
+        sliceCopy[i] = src[srcOff + i]
+    }
+    shadowWrite(dst, dstOff, &sliceCopy)
+}
+
+fn compareSliceExact(label: &str, exp: &[byte], got: &[byte], baseFileOff: int): Result[Unit, str] {
+    if len(exp) != len(got) {
+        return Err(label + ": slice length mismatch at off=" + baseFileOff.toStr() +
+                   " expLen=" + len(exp).toStr() + " gotLen=" + len(got).toStr())
+    }
+    for i in 0..len(exp) {
+        if exp[i] != got[i] {
+            return Err(label + ": byte mismatch at fileOff=" + (baseFileOff + i).toStr() +
+                       " exp=" + hexByte(exp[i]) + " got=" + hexByte(got[i]) +
+                       " (sliceLen=" + len(exp).toStr() + ")")
+        }
+    }
+    return Ok(Unit{})
+}
+
+type WriteSpan = value record {
+    off: int
+    wlen: int
+}
+
+fn pickWriteOffsetAndLen(rng: mut &FsxRng, curSize: int): WriteSpan {
+    let mode = rng.nextInt(10)
+    if mode <= 1 && curSize <= 2048 {
+        // Exercise inline file writes at offset 0 (<= 2048 B)
+        let ilen = rng.rangeInt(1, 1900)
+        return WriteSpan{off: 0, wlen: ilen}
+    }
+    if mode <= 3 {
+        // 4 KiB page-aligned offset and length
+        let maxPages = MAX_FILE_SIZE / PAGE_SZ
+        let startPage = rng.nextInt(maxPages)
+        let remPages = maxPages - startPage
+        let maxWritePages = MAX_WRITE_LEN / PAGE_SZ
+        let capPages = if remPages < maxWritePages { remPages } else { maxWritePages }
+        let nPages = rng.rangeInt(1, if capPages < 1 { 1 } else { capPages })
+        return WriteSpan{off: startPage * PAGE_SZ, wlen: nPages * PAGE_SZ}
+    }
+    if mode <= 7 && curSize > 0 {
+        // Overwrite / extend starting near or inside existing file range (middle-of-extent CoW!)
+        let maxStart = if curSize + 8192 < MAX_FILE_SIZE - 1 { curSize + 8192 } else { MAX_FILE_SIZE - 1 }
+        let off = rng.nextInt(maxStart + 1)
+        let rem = MAX_FILE_SIZE - off
+        let cap = if rem < MAX_WRITE_LEN { rem } else { MAX_WRITE_LEN }
+        let wlen = rng.rangeInt(1, cap)
+        return WriteSpan{off: off, wlen: wlen}
+    }
+    // Arbitrary unaligned sparse offset up to MAX_FILE_SIZE
+    let off = rng.nextInt(MAX_FILE_SIZE - 1)
+    let rem = MAX_FILE_SIZE - off
+    let cap = if rem < 65536 { rem } else { 65536 }
+    let wlen = rng.rangeInt(1, cap)
+    return WriteSpan{off: off, wlen: wlen}
+}
+
+// ================================================================ SUBCOMMAND 1: `btrfs_fsx engine`
+
+type EngineLiveFile = record {
+    path: str
+    parentPath: str
+    name: str
+    vino: u32
+    shadow: []byte
+}
+
+type EngineSnap = record {
+    name: str
+    dirPath: str
+    readOnly: bool
+    subvolVino: u32
+    f2Vino: u32
+    f3Vino: u32
+    f2Shadow: []byte
+    f3Shadow: []byte
+}
+
+type EngineOpts = value record {
+    imgPath: str
+    seed: u64
+    ops: int
+    compMode: byte
+    compLvl: int
+    remountEvery: int
+    leaveOrphan: bool
+    purgeOnly: bool
+    dumpManifestDir: str
+}
+
+fn readAllEngineVino(fs: mut &bread.BtrfsFs, vino: u32, chunkSz: int): Result[[]byte, str] {
+    let st = match fs.statVino(vino) {
+        Ok(s)  { s }
+        Err(e) { return Err("statVino(" + vino.toStr() + ") failed: " + e.toStr()) }
+    }
+    let total = int(st.size)
+    var out = array(total, byte(0))
+    var off = 0
+    while off < total {
+        let rem = total - off
+        let ask = if rem < chunkSz { rem } else { chunkSz }
+        let got = match fs.readVino(vino, u64(off), mut &out[off .. off + ask]) {
+            Ok(n)  { n }
+            Err(e) { return Err("readVino(" + vino.toStr() + ", off=" + off.toStr() + ") failed: " + e.toStr()) }
+        }
+        if got <= 0 {
+            return Err("readVino unexpected short EOF at off=" + off.toStr() + " size=" + total.toStr())
+        }
+        off += got
+    }
+    var probe: [16]byte = [byte(0); 16]
+    let eofGot = match fs.readVino(vino, u64(total), mut &probe[..]) {
+        Ok(n)  { n }
+        Err(e) { return Err("readVino at EOF failed: " + e.toStr()) }
+    }
+    if eofGot != 0 {
+        return Err("readVino at EOF returned " + eofGot.toStr() + " bytes")
+    }
+    return Ok(out)
+}
+
+fn verifyEnginePageVa(
+    fs: mut &bread.BtrfsFs,
+    label: &str,
+    vino: u32,
+    shadow: &[byte],
+    pageIdx: int
+): Result[Unit, str] {
+    let va = match fs.ensureCachePageVa(vino, u64(pageIdx), true, u64(1024)) {
+        Ok(v)  { v }
+        Err(e) { return Err(label + ": ensureCachePageVa(page=" + pageIdx.toStr() + ") failed: " + e.toStr()) }
+    }
+    if va == u64(0) || (va & u64(4095)) != u64(0) {
+        return Err(label + ": ensureCachePageVa returned unaligned/null VA")
+    }
+    var pageBytes = array(PAGE_SZ, byte(0))
+    copyOut(mut &pageBytes, intToPtr(va), 0, PAGE_SZ)
+    let unpinned = fs.pageCache.unpinPage(vino, u64(pageIdx))
+    if !unpinned {
+        return Err(label + ": unpinPage returned false")
+    }
+
+    let pageOff = pageIdx * PAGE_SZ
+    let validLen = if pageOff >= len(shadow) {
+        0
+    } else if len(shadow) - pageOff < PAGE_SZ {
+        len(shadow) - pageOff
+    } else {
+        PAGE_SZ
+    }
+    if validLen > 0 {
+        try compareSliceExact(label, &shadow[pageOff .. pageOff + validLen], &pageBytes[0..validLen], pageOff)
+    }
+    for z in validLen..PAGE_SZ {
+        if pageBytes[z] != byte(0) {
+            return Err(label + ": non-zero tail byte in PageCache at page=" + pageIdx.toStr() +
+                       " inPage=" + z.toStr() + " got=" + hexByte(pageBytes[z]) +
+                       " fileSize=" + len(shadow).toStr())
+        }
+    }
+    return Ok(Unit{})
+}
+
+fn auditOneEngineFile(
+    fs: mut &bread.BtrfsFs,
+    label: &str,
+    vino: u32,
+    shadow: &[byte],
+    expectRoSubvol: Option[bool]
+): Result[Unit, str] {
+    let st = match fs.statVino(vino) {
+        Ok(s)  { s }
+        Err(e) { return Err(label + ": statVino failed: " + e.toStr()) }
+    }
+    if st.size != u64(len(shadow)) {
+        return Err(label + ": stat.size=" + st.size.toStr() + " != shadowLen=" + len(shadow).toStr())
+    }
+    match expectRoSubvol {
+        Some(wantRo) {
+            if st.subvolReadOnly != wantRo {
+                return Err(label + ": subvolReadOnly mismatch")
+            }
+        }
+        None {}
+    }
+
+    let got4k = try readAllEngineVino(fs, vino, 4096)
+    try compareSliceExact(label, shadow, &got4k, 0)
+    let gotUnaligned = try readAllEngineVino(fs, vino, 1373)
+    try compareSliceExact(label, shadow, &gotUnaligned, 0)
+
+    if len(shadow) > 0 {
+        let lastPage = (len(shadow) - 1) / PAGE_SZ
+        try verifyEnginePageVa(fs, label, vino, shadow, 0)
+        if lastPage > 0 {
+            try verifyEnginePageVa(fs, label, vino, shadow, lastPage)
+        }
+    }
+    return Ok(Unit{})
+}
+
+fn auditAllEngineState(
+    fs: mut &bread.BtrfsFs,
+    live: &[EngineLiveFile],
+    snaps: &[EngineSnap]
+): Result[Unit, str] {
+    for i in 0..len(live) {
+        try auditOneEngineFile(fs, &live[i].path, live[i].vino, &live[i].shadow, Some(false))
+    }
+    for s in 0..len(snaps) {
+        let f2Label = snaps[s].dirPath + "/f2.bin"
+        let f3Label = snaps[s].dirPath + "/f3.bin"
+        try auditOneEngineFile(fs, &f2Label, snaps[s].f2Vino, &snaps[s].f2Shadow, Some(snaps[s].readOnly))
+        try auditOneEngineFile(fs, &f3Label, snaps[s].f3Vino, &snaps[s].f3Shadow, Some(snaps[s].readOnly))
+        if snaps[s].readOnly {
+            let probe: []byte = [byte(0x5a)]
+            match fs.writeVino(snaps[s].f2Vino, u64(0), &probe) {
+                Ok(_)  { return Err(f2Label + ": RO snapshot unexpectedly allowed writeVino") }
+                Err(e) {
+                    if e != fmt.BtrfsError.ReadOnly {
+                        return Err(f2Label + ": RO snapshot writeVino returned " + e.toStr() + " instead of ReadOnly")
+                    }
+                }
+            }
+        }
+    }
+    return Ok(Unit{})
+}
+
+fn ensureHostDir(dirPath: &str): Result[Unit, str] {
+    let cs = ffi.cstr(dirPath)
+    let rc = cSyscall(SYS_MKDIR, ptrToInt(cs.ptr()), 0x1ed, 0, 0, 0)
+    if rc < 0 {
+        let e = sysErrCode(rc)
+        if e != EEXIST {
+            return Err("mkdir(" + dirPath + ") failed errno=" + e.toStr())
+        }
+    }
+    return Ok(Unit{})
+}
+
+fn writeHostRawFile(filePath: &str, data: &[byte]): Result[Unit, str] {
+    let fd = cOpen(filePath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, u32(0x1a4))
+    if fd < i32(0) {
+        return Err("open(" + filePath + ") failed errno=" + io.lastErrno().toStr())
+    }
+    let total = len(data)
+    if total > 0 {
+        var mem = ffi.alloc(total)
+        copyIn(mem.ptr(), 0, data, total)
+        let baseAddr = u64(ptrToInt(mem.ptr()))
+        var sent = 0
+        while sent < total {
+            let nw = cSyscall(SYS_WRITE, int(fd), int(baseAddr + u64(sent)), total - sent, 0, 0)
+            if nw < 0 {
+                let e = sysErrCode(nw)
+                if e == EINTR { continue }
+                let _c = cClose(fd)
+                return Err("write(" + filePath + ") failed errno=" + e.toStr())
+            }
+            sent += nw
+        }
+    }
+    let _c = cClose(fd)
+    return Ok(Unit{})
+}
+
+fn dumpEngineManifest(
+    outDir: &str,
+    live: &[EngineLiveFile],
+    snaps: &[EngineSnap]
+): Result[Unit, str] {
+    try ensureHostDir(outDir)
+    let subDir = outDir.clone() + "/@sub"
+    try ensureHostDir(&subDir)
+    for i in 0..len(live) {
+        let hostPath = outDir.clone() + live[i].path
+        try writeHostRawFile(&hostPath, &live[i].shadow)
+    }
+    for s in 0..len(snaps) {
+        let snapHostDir = outDir.clone() + snaps[s].dirPath
+        try ensureHostDir(&snapHostDir)
+        let p2 = snapHostDir.clone() + "/f2.bin"
+        let p3 = snapHostDir.clone() + "/f3.bin"
+        try writeHostRawFile(&p2, &snaps[s].f2Shadow)
+        try writeHostRawFile(&p3, &snaps[s].f3Shadow)
+    }
+    return Ok(Unit{})
+}
+
+fn runPurgeOnlyMode(opts: &EngineOpts): Result[Unit, str] {
+    let hostUid = u32(os.effectiveUid())
+    let hostGid = u32(os.effectiveGid())
+    var fs = match bread.mountBtrfs(&opts.imgPath, bread.writableMountOpts(opts.compMode, opts.compLvl)) {
+        Ok(f)  { f }
+        Err(e) { return Err("mountBtrfs failed: " + e.toStr()) }
+    }
+    let purged = match fs.purgeStartupOrphans() {
+        Ok(n)  { n }
+        Err(e) { return Err("purgeStartupOrphans failed: " + e.toStr()) }
+    }
+    var probeVino = u32(0)
+    match fs.lookupPath("/post_crash_probe.bin", false) {
+        Ok(v) { probeVino = v }
+        Err(e) {
+            if e != fmt.BtrfsError.NotFound {
+                return Err("lookup post_crash_probe.bin failed: " + e.toStr())
+            }
+            match fs.createFileAt(bread.BTRFS_MOUNT_ROOT_VINO, "post_crash_probe.bin", u32(0x1a4), hostUid, hostGid, true) {
+                Ok(cv)  { probeVino = cv }
+                Err(ce) { return Err("create post_crash_probe.bin failed: " + ce.toStr()) }
+            }
+        }
+    }
+    var rng = newRng(opts.seed ^ u64(0x517cc1b727220a95))
+    let pay = genWritePayload(mut &rng, 1, 12288)
+    match fs.writeVino(probeVino, u64(0), &pay) {
+        Ok(nw) {
+            if nw != len(pay) { return Err("short write on post_crash_probe.bin") }
+        }
+        Err(e) { return Err("writeVino post_crash_probe.bin failed: " + e.toStr()) }
+    }
+    match fs.syncFs() {
+        Ok(_)  {}
+        Err(e) { return Err("syncFs post_crash_probe failed: " + e.toStr()) }
+    }
+    fs.close()
+
+    var roFs = match bread.mountBtrfsReadOnly(&opts.imgPath) {
+        Ok(f)  { f }
+        Err(e) { return Err("RO remount after purge failed: " + e.toStr()) }
+    }
+    let roV = match roFs.lookupPath("/post_crash_probe.bin", false) {
+        Ok(v)  { v }
+        Err(e) { return Err("RO lookup post_crash_probe.bin failed: " + e.toStr()) }
+    }
+    let got = try readAllEngineVino(mut &roFs, roV, 4096)
+    try compareSliceExact("/post_crash_probe.bin", &pay, &got, 0)
+    roFs.close()
+    println("{\"ok\":true,\"mode\":\"purge-only\",\"purgedOrphans\":" + purged.toStr() + "}")
+    return Ok(Unit{})
+}
+
+fn runEngineFsx(opts: &EngineOpts): Result[Unit, str] {
+    if opts.purgeOnly {
+        return runPurgeOnlyMode(opts)
+    }
+
+    let hostUid = u32(os.effectiveUid())
+    let hostGid = u32(os.effectiveGid())
+    var rng = newRng(opts.seed)
+    var hist = newOpHistory()
+
+    var fs = match bread.mountBtrfs(&opts.imgPath, bread.writableMountOpts(opts.compMode, opts.compLvl)) {
+        Ok(f)  { f }
+        Err(e) { return Err("initial mountBtrfs failed: " + e.toStr()) }
+    }
+    let purgedAtBoot = match fs.purgeStartupOrphans() {
+        Ok(n)  { n }
+        Err(e) { return Err("initial purgeStartupOrphans failed: " + e.toStr()) }
+    }
+    let _chRoot = fs.chownVino(bread.BTRFS_MOUNT_ROOT_VINO, hostUid, hostGid)
+
+    var subVino = u32(0)
+    match fs.lookupPath("/@sub", false) {
+        Ok(v) { subVino = v }
+        Err(e) {
+            if e != fmt.BtrfsError.NotFound {
+                return Err("lookup /@sub failed: " + e.toStr())
+            }
+            match fs.createSubvolAt(bread.BTRFS_MOUNT_ROOT_VINO, "@sub", false, hostUid, hostGid) {
+                Ok(sv)  { subVino = sv }
+                Err(se) { return Err("createSubvolAt(@sub) failed: " + se.toStr()) }
+            }
+        }
+    }
+
+    var live: []EngineLiveFile = [
+        EngineLiveFile{path: "/f0.bin", parentPath: "/", name: "f0.bin", vino: u32(0), shadow: []},
+        EngineLiveFile{path: "/f1.bin", parentPath: "/", name: "f1.bin", vino: u32(0), shadow: []},
+        EngineLiveFile{path: "/@sub/f2.bin", parentPath: "/@sub", name: "f2.bin", vino: u32(0), shadow: []},
+        EngineLiveFile{path: "/@sub/f3.bin", parentPath: "/@sub", name: "f3.bin", vino: u32(0), shadow: []}
+    ]
+    for i in 0..len(live) {
+        let pVino = if live[i].parentPath == "/" { bread.BTRFS_MOUNT_ROOT_VINO } else { subVino }
+        match fs.lookupPath(&live[i].path, false) {
+            Ok(v) {
+                live[i].vino = v
+                live[i].shadow = try readAllEngineVino(mut &fs, v, 4096)
+            }
+            Err(e) {
+                if e != fmt.BtrfsError.NotFound {
+                    return Err("lookup " + live[i].path + " failed: " + e.toStr())
+                }
+                let cv = match fs.createFileAt(pVino, &live[i].name, u32(0x1a4), hostUid, hostGid, true) {
+                    Ok(nv)  { nv }
+                    Err(ce) { return Err("createFileAt(" + live[i].path + ") failed: " + ce.toStr()) }
+                }
+                live[i].vino = cv
+            }
+        }
+    }
+
+    var snaps: []EngineSnap = []
+    for preId in 0..MAX_SNAPSHOTS {
+        let sName = "@snap_" + preId.toStr()
+        let sDir = "/" + sName
+        match fs.lookupPath(&sDir, false) {
+            Ok(sv) {
+                let st = match fs.statVino(sv) {
+                    Ok(s)  { s }
+                    Err(e) { return Err("stat existing " + sDir + " failed: " + e.toStr()) }
+                }
+                let p2 = sDir.clone() + "/f2.bin"
+                let p3 = sDir.clone() + "/f3.bin"
+                let v2 = match fs.lookupPath(&p2, false) {
+                    Ok(v)  { v }
+                    Err(e) { return Err("lookup existing " + p2 + " failed: " + e.toStr()) }
+                }
+                let v3 = match fs.lookupPath(&p3, false) {
+                    Ok(v)  { v }
+                    Err(e) { return Err("lookup existing " + p3 + " failed: " + e.toStr()) }
+                }
+                let sh2 = try readAllEngineVino(mut &fs, v2, 4096)
+                let sh3 = try readAllEngineVino(mut &fs, v3, 4096)
+                append(mut &snaps, EngineSnap{
+                    name: sName,
+                    dirPath: sDir,
+                    readOnly: st.subvolReadOnly,
+                    subvolVino: sv,
+                    f2Vino: v2,
+                    f3Vino: v3,
+                    f2Shadow: sh2,
+                    f3Shadow: sh3
+                })
+            }
+            Err(e) {
+                if e == fmt.BtrfsError.NotFound {
+                    break
+                }
+                return Err("lookup existing " + sDir + " failed: " + e.toStr())
+            }
+        }
+    }
+    var remountCount = 0
+
+    for step in 1 .. opts.ops + 1 {
+        let roll = rng.nextInt(100)
+
+        if roll < 32 {
+            // 1. Write (`writeVino`): live file or RW snapshot file
+            var rwSnapIdxs: []int = []
+            for s in 0..len(snaps) {
+                if !snaps[s].readOnly { append(mut &rwSnapIdxs, s) }
+            }
+            if len(rwSnapIdxs) > 0 && rng.nextInt(5) == 0 {
+                let sIdx = rwSnapIdxs[rng.nextInt(len(rwSnapIdxs))]
+                let useF3 = rng.nextInt(2) == 1
+                let curLen = if useF3 { len(snaps[sIdx].f3Shadow) } else { len(snaps[sIdx].f2Shadow) }
+                let ws = pickWriteOffsetAndLen(mut &rng, curLen)
+                let off = ws.off
+                let wlen = ws.wlen
+                let pay = genWritePayload(mut &rng, step, wlen)
+                let targetV = if useF3 { snaps[sIdx].f3Vino } else { snaps[sIdx].f2Vino }
+                let tName = snaps[sIdx].dirPath + (if useF3 { "/f3.bin" } else { "/f2.bin" })
+                hist.recordOp(step, "write-rw-snap " + tName + " off=" + off.toStr() + " len=" + wlen.toStr())
+                match fs.writeVino(targetV, u64(off), &pay) {
+                    Ok(nw) {
+                        if nw != wlen {
+                            hist.dumpRecent(opts.seed, step, "short writeVino on " + tName)
+                            return Err("short writeVino")
+                        }
+                    }
+                    Err(e) {
+                        hist.dumpRecent(opts.seed, step, "writeVino(" + tName + ") failed: " + e.toStr())
+                        return Err(e.toStr())
+                    }
+                }
+                if useF3 {
+                    shadowWrite(mut &snaps[sIdx].f3Shadow, off, &pay)
+                } else {
+                    shadowWrite(mut &snaps[sIdx].f2Shadow, off, &pay)
+                }
+            } else {
+                let fIdx = rng.nextInt(len(live))
+                let ws = pickWriteOffsetAndLen(mut &rng, len(live[fIdx].shadow))
+                let off = ws.off
+                let wlen = ws.wlen
+                let pay = genWritePayload(mut &rng, step, wlen)
+                hist.recordOp(step, "write " + live[fIdx].path + " off=" + off.toStr() + " len=" + wlen.toStr())
+                match fs.writeVino(live[fIdx].vino, u64(off), &pay) {
+                    Ok(nw) {
+                        if nw != wlen {
+                            hist.dumpRecent(opts.seed, step, "short writeVino")
+                            return Err("short writeVino")
+                        }
+                    }
+                    Err(e) {
+                        hist.dumpRecent(opts.seed, step, "writeVino failed: " + e.toStr())
+                        return Err(e.toStr())
+                    }
+                }
+                shadowWrite(mut &live[fIdx].shadow, off, &pay)
+            }
+        } else if roll < 50 {
+            // 2. Read + direct 4 KiB PageCache VA check
+            if len(snaps) > 0 && rng.nextInt(3) == 0 {
+                let sIdx = rng.nextInt(len(snaps))
+                let useF3 = rng.nextInt(2) == 1
+                let tVino = if useF3 { snaps[sIdx].f3Vino } else { snaps[sIdx].f2Vino }
+                let tLabel = snaps[sIdx].dirPath + (if useF3 { "/f3.bin" } else { "/f2.bin" })
+                let tShadow = if useF3 { &snaps[sIdx].f3Shadow } else { &snaps[sIdx].f2Shadow }
+                hist.recordOp(step, "read+va-check " + tLabel + " size=" + len(tShadow).toStr())
+                match auditOneEngineFile(mut &fs, &tLabel, tVino, tShadow, Some(snaps[sIdx].readOnly)) {
+                    Ok(_) {}
+                    Err(m) {
+                        hist.dumpRecent(opts.seed, step, &m)
+                        return Err(m)
+                    }
+                }
+            } else {
+                let fIdx = rng.nextInt(len(live))
+                let fSz = len(live[fIdx].shadow)
+                let rOff = if fSz > 0 { rng.nextInt(fSz + 512) } else { 0 }
+                let rAsk = rng.rangeInt(1, 65536)
+                hist.recordOp(step, "read+va " + live[fIdx].path + " off=" + rOff.toStr() + " ask=" + rAsk.toStr())
+                var rBuf = array(rAsk, byte(0))
+                let got = try unwrapFsStep(&hist, opts.seed, step, "readVino", fs.readVino(live[fIdx].vino, u64(rOff), mut &rBuf))
+                let expAvail = if rOff >= fSz { 0 } else { fSz - rOff }
+                let expN = if rAsk < expAvail { rAsk } else { expAvail }
+                if got != expN {
+                    let msg = live[fIdx].path + ": readVino got=" + got.toStr() + " exp=" + expN.toStr()
+                    hist.dumpRecent(opts.seed, step, &msg)
+                    return Err(msg)
+                }
+                if expN > 0 {
+                    match compareSliceExact(&live[fIdx].path, &live[fIdx].shadow[rOff .. rOff + expN], &rBuf[0..expN], rOff) {
+                        Ok(_) {}
+                        Err(m) {
+                            hist.dumpRecent(opts.seed, step, &m)
+                            return Err(m)
+                        }
+                    }
+                }
+                if fSz > 0 {
+                    let nPages = (fSz + PAGE_SZ - 1) / PAGE_SZ
+                    let pIdx = rng.nextInt(nPages)
+                    match verifyEnginePageVa(mut &fs, &live[fIdx].path, live[fIdx].vino, &live[fIdx].shadow, pIdx) {
+                        Ok(_) {}
+                        Err(m) {
+                            hist.dumpRecent(opts.seed, step, &m)
+                            return Err(m)
+                        }
+                    }
+                }
+            }
+        } else if roll < 63 {
+            // 3. Truncate (`truncateVino`)
+            let fIdx = rng.nextInt(len(live))
+            let curSz = len(live[fIdx].shadow)
+            let kind = rng.nextInt(5)
+            let newSz = if kind == 0 {
+                0
+            } else if kind == 1 {
+                rng.rangeInt(1, 2000)
+            } else if kind <= 3 && curSz > 0 {
+                rng.nextInt(curSz)
+            } else {
+                rng.rangeInt(curSz, MAX_FILE_SIZE)
+            }
+            hist.recordOp(step, "truncate " + live[fIdx].path + " " + curSz.toStr() + " -> " + newSz.toStr())
+            match fs.truncateVino(live[fIdx].vino, u64(newSz)) {
+                Ok(_) {}
+                Err(e) {
+                    hist.dumpRecent(opts.seed, step, "truncateVino failed: " + e.toStr())
+                    return Err(e.toStr())
+                }
+            }
+            shadowTruncate(mut &live[fIdx].shadow, newSz)
+            if newSz > 0 {
+                let tailPage = (newSz - 1) / PAGE_SZ
+                match verifyEnginePageVa(mut &fs, &live[fIdx].path, live[fIdx].vino, &live[fIdx].shadow, tailPage) {
+                    Ok(_) {}
+                    Err(m) {
+                        hist.dumpRecent(opts.seed, step, &m)
+                        return Err(m)
+                    }
+                }
+            }
+        } else if roll < 75 {
+            // 4. Fallocate / Hole Punch (`0`, `1` KEEP_SIZE, `3` PUNCH_HOLE|KEEP_SIZE)
+            let fIdx = rng.nextInt(len(live))
+            let mPick = rng.nextInt(3)
+            let fmode = if mPick == 0 { u32(0) } else if mPick == 1 { u32(1) } else { u32(3) }
+            let aligned = rng.nextInt(2) == 0
+            let off = if aligned {
+                rng.nextInt(MAX_FILE_SIZE / PAGE_SZ) * PAGE_SZ
+            } else {
+                rng.nextInt(MAX_FILE_SIZE - PAGE_SZ)
+            }
+            let maxRem = MAX_FILE_SIZE - off
+            let cap = if maxRem < 98304 { maxRem } else { 98304 }
+            let flen = if aligned && cap >= PAGE_SZ {
+                rng.rangeInt(1, cap / PAGE_SZ) * PAGE_SZ
+            } else {
+                rng.rangeInt(1, cap)
+            }
+            hist.recordOp(step, "fallocate " + live[fIdx].path + " mode=" + fmode.toStr() +
+                                " off=" + off.toStr() + " len=" + flen.toStr())
+            match fs.fallocateVino(live[fIdx].vino, fmode, u64(off), u64(flen)) {
+                Ok(_) {}
+                Err(e) {
+                    hist.dumpRecent(opts.seed, step, "fallocateVino failed: " + e.toStr())
+                    return Err(e.toStr())
+                }
+            }
+            shadowFallocate(mut &live[fIdx].shadow, fmode, off, flen)
+        } else if roll < 92 {
+            // 5. Whole-File & Subrange Reflinks (`cloneFile` & `cloneFileRange`, cross-subvol & intra-file)
+            let subKind = rng.nextInt(10)
+            if subKind < 3 {
+                // Whole-file clone (occasionally sourcing from an RO/RW snapshot into a live file!)
+                let dstIdx = rng.nextInt(len(live))
+                if len(snaps) > 0 && rng.nextInt(3) == 0 {
+                    let sIdx = rng.nextInt(len(snaps))
+                    let useF3 = rng.nextInt(2) == 1
+                    let srcV = if useF3 { snaps[sIdx].f3Vino } else { snaps[sIdx].f2Vino }
+                    let srcName = snaps[sIdx].dirPath + (if useF3 { "/f3.bin" } else { "/f2.bin" })
+                    let clonedShadow = if useF3 { cloneBytes(&snaps[sIdx].f3Shadow) } else { cloneBytes(&snaps[sIdx].f2Shadow) }
+                    hist.recordOp(step, "cloneFile " + srcName + " -> " + live[dstIdx].path)
+                    match fs.cloneFile(srcV, live[dstIdx].vino) {
+                        Ok(_) {}
+                        Err(e) {
+                            hist.dumpRecent(opts.seed, step, "cloneFile(snap->live) failed: " + e.toStr())
+                            return Err(e.toStr())
+                        }
+                    }
+                    live[dstIdx].shadow = clonedShadow
+                } else {
+                    var srcIdx = rng.nextInt(len(live))
+                    if srcIdx == dstIdx {
+                        srcIdx = (dstIdx + 1) % len(live)
+                    }
+                    let clonedShadow = cloneBytes(&live[srcIdx].shadow)
+                    hist.recordOp(step, "cloneFile " + live[srcIdx].path + " -> " + live[dstIdx].path)
+                    match fs.cloneFile(live[srcIdx].vino, live[dstIdx].vino) {
+                        Ok(_) {}
+                        Err(e) {
+                            hist.dumpRecent(opts.seed, step, "cloneFile failed: " + e.toStr())
+                            return Err(e.toStr())
+                        }
+                    }
+                    live[dstIdx].shadow = clonedShadow
+                }
+            } else if subKind < 7 {
+                // Cross-file / cross-subvolume 4 KiB-aligned `cloneFileRange`
+                let srcIdx = rng.nextInt(len(live))
+                let dstIdx = (srcIdx + 1 + rng.nextInt(len(live) - 1)) % len(live)
+                let srcSz = len(live[srcIdx].shadow)
+                if srcSz >= PAGE_SZ {
+                    let fullPages = srcSz / PAGE_SZ
+                    let srcStartPage = rng.nextInt(fullPages)
+                    let srcOff = srcStartPage * PAGE_SZ
+                    let maxAlignedPages = fullPages - srcStartPage
+                    let dstMaxPage = (MAX_FILE_SIZE / PAGE_SZ) - 1
+                    let maxDstStartPage = if dstMaxPage > maxAlignedPages { dstMaxPage - maxAlignedPages } else { 0 }
+                    let dstOff = rng.nextInt(maxDstStartPage + 1) * PAGE_SZ
+                    let remDstPages = (MAX_FILE_SIZE - dstOff) / PAGE_SZ
+                    let capPages = if maxAlignedPages < remDstPages { maxAlignedPages } else { remDstPages }
+                    let takePages = rng.rangeInt(1, if capPages < 1 { 1 } else { capPages })
+                    let effLen = takePages * PAGE_SZ
+                    hist.recordOp(step, "cloneRange " + live[srcIdx].path + "[" + srcOff.toStr() + "+=" + effLen.toStr() +
+                                        "] -> " + live[dstIdx].path + "[" + dstOff.toStr() + "]")
+                    match fs.cloneFileRange(live[srcIdx].vino, u64(srcOff), u64(effLen), live[dstIdx].vino, u64(dstOff)) {
+                        Ok(_) {}
+                        Err(e) {
+                            hist.dumpRecent(opts.seed, step, "cloneFileRange failed: " + e.toStr())
+                            return Err(e.toStr())
+                        }
+                    }
+                    let srcCopy = cloneBytes(&live[srcIdx].shadow[srcOff .. srcOff + effLen])
+                    shadowWrite(mut &live[dstIdx].shadow, dstOff, &srcCopy)
+                } else {
+                    let clonedShadow = cloneBytes(&live[srcIdx].shadow)
+                    hist.recordOp(step, "cloneFile(small) " + live[srcIdx].path + " -> " + live[dstIdx].path)
+                    match fs.cloneFile(live[srcIdx].vino, live[dstIdx].vino) {
+                        Ok(_) {}
+                        Err(e) {
+                            hist.dumpRecent(opts.seed, step, "cloneFile(small) failed: " + e.toStr())
+                            return Err(e.toStr())
+                        }
+                    }
+                    live[dstIdx].shadow = clonedShadow
+                }
+            } else {
+                // Intra-file non-overlapping 4 KiB-aligned `cloneFileRange` (`srcVino == dstVino`)
+                var candIdx = -1
+                let startPick = rng.nextInt(len(live))
+                for k in 0..len(live) {
+                    let idx = (startPick + k) % len(live)
+                    if len(live[idx].shadow) >= 2 * PAGE_SZ {
+                        candIdx = idx
+                        break
+                    }
+                }
+                if candIdx >= 0 {
+                    let curSz = len(live[candIdx].shadow)
+                    let fullPages = curSz / PAGE_SZ
+                    let maxTotalPages = MAX_FILE_SIZE / PAGE_SZ
+                    let maxClonePages = if fullPages / 2 < 8 { (if fullPages / 2 < 1 { 1 } else { fullPages / 2 }) } else { 8 }
+                    let nPages = rng.rangeInt(1, maxClonePages)
+                    let srcPage = rng.nextInt(fullPages - nPages + 1)
+                    // Choose a guaranteed disjoint `dstPage`
+                    var dstPage = srcPage + nPages + rng.nextInt(4)
+                    if dstPage + nPages > maxTotalPages {
+                        if srcPage >= nPages {
+                            dstPage = rng.nextInt(srcPage - nPages + 1)
+                        } else {
+                            dstPage = -1
+                        }
+                    }
+                    if dstPage >= 0 {
+                        let srcOff = srcPage * PAGE_SZ
+                        let dstOff = dstPage * PAGE_SZ
+                        let effLen = nPages * PAGE_SZ
+                        // Also verify overlapping intra-file clone is rejected cleanly!
+                        match fs.cloneFileRange(live[candIdx].vino, u64(srcOff), u64(PAGE_SZ), live[candIdx].vino, u64(srcOff)) {
+                            Ok(_) {
+                                hist.dumpRecent(opts.seed, step, "overlapping intra-file cloneFileRange unexpectedly succeeded")
+                                return Err("overlapping intra-file clone succeeded")
+                            }
+                            Err(ovE) {
+                                if ovE != fmt.BtrfsError.InvalidArg {
+                                    hist.dumpRecent(opts.seed, step, "overlapping intra-file clone wrong err: " + ovE.toStr())
+                                    return Err(ovE.toStr())
+                                }
+                            }
+                        }
+                        hist.recordOp(step, "intra-cloneRange " + live[candIdx].path +
+                                            " [" + srcOff.toStr() + "+=" + effLen.toStr() + "] -> [" + dstOff.toStr() + "]")
+                        match fs.cloneFileRange(live[candIdx].vino, u64(srcOff), u64(effLen), live[candIdx].vino, u64(dstOff)) {
+                            Ok(_) {}
+                            Err(e) {
+                                hist.dumpRecent(opts.seed, step, "intra-file cloneFileRange failed: " + e.toStr())
+                                return Err(e.toStr())
+                            }
+                        }
+                        let intraCopy = cloneBytes(&live[candIdx].shadow[srcOff .. srcOff + effLen])
+                        shadowWrite(mut &live[candIdx].shadow, dstOff, &intraCopy)
+                    }
+                }
+            }
+        } else {
+            // 6. Point-in-time RO & RW Snapshots of `/@sub`
+            if len(snaps) < MAX_SNAPSHOTS {
+                let snapId = len(snaps)
+                let isRo = (snapId & 1) == 0
+                let snapName = "@snap_" + snapId.toStr()
+                let snapDir = "/" + snapName
+                hist.recordOp(step, "createSnapshot " + snapDir + (if isRo { " (RO)" } else { " (RW)" }))
+                let sv = try unwrapFsStep(&hist, opts.seed, step, "createSnapshotAt", fs.createSnapshotAt(subVino, bread.BTRFS_MOUNT_ROOT_VINO, &snapName, isRo))
+                let f2P = snapDir.clone() + "/f2.bin"
+                let f3P = snapDir.clone() + "/f3.bin"
+                let v2 = try unwrapFsStep(&hist, opts.seed, step, "lookup snap f2", fs.lookupPath(&f2P, false))
+                let v3 = try unwrapFsStep(&hist, opts.seed, step, "lookup snap f3", fs.lookupPath(&f3P, false))
+                if isRo {
+                    let probe: []byte = [byte(0x7f)]
+                    match fs.writeVino(v2, u64(0), &probe) {
+                        Ok(_) {
+                            hist.dumpRecent(opts.seed, step, "RO snapshot allowed writeVino")
+                            return Err("RO snapshot allowed write")
+                        }
+                        Err(re) {
+                            if re != fmt.BtrfsError.ReadOnly {
+                                hist.dumpRecent(opts.seed, step, "RO snapshot wrong err: " + re.toStr())
+                                return Err(re.toStr())
+                            }
+                        }
+                    }
+                }
+                append(mut &snaps, EngineSnap{
+                    name: snapName,
+                    dirPath: snapDir,
+                    readOnly: isRo,
+                    subvolVino: sv,
+                    f2Vino: v2,
+                    f3Vino: v3,
+                    f2Shadow: cloneBytes(&live[2].shadow),
+                    f3Shadow: cloneBytes(&live[3].shadow)
+                })
+            } else {
+                let sIdx = rng.nextInt(len(snaps))
+                let f2Label = snaps[sIdx].dirPath + "/f2.bin"
+                hist.recordOp(step, "audit-snap " + snaps[sIdx].dirPath)
+                match auditOneEngineFile(mut &fs, &f2Label, snaps[sIdx].f2Vino, &snaps[sIdx].f2Shadow, Some(snaps[sIdx].readOnly)) {
+                    Ok(_) {}
+                    Err(m) {
+                        hist.dumpRecent(opts.seed, step, &m)
+                        return Err(m)
+                    }
+                }
+            }
+        }
+
+        // 7. Periodic `syncFs()` + full unmount/remount + complete shadow audit
+        let isFinal = step == opts.ops
+        let doRemount = isFinal || (opts.remountEvery > 0 && (step % opts.remountEvery) == 0)
+        if doRemount {
+            hist.recordOp(step, "syncFs + remount + full audit")
+            match fs.syncFs() {
+                Ok(_) {}
+                Err(e) {
+                    hist.dumpRecent(opts.seed, step, "syncFs failed: " + e.toStr())
+                    return Err(e.toStr())
+                }
+            }
+            fs.close()
+            remountCount += 1
+
+            fs = try unwrapFsStep(&hist, opts.seed, step, "remount", bread.mountBtrfs(&opts.imgPath, bread.writableMountOpts(opts.compMode, opts.compLvl)))
+            subVino = try unwrapFsStep(&hist, opts.seed, step, "remount lookup /@sub", fs.lookupPath("/@sub", false))
+            for i in 0..len(live) {
+                live[i].vino = try unwrapFsStep(&hist, opts.seed, step, "remount lookup live", fs.lookupPath(&live[i].path, false))
+            }
+            for s in 0..len(snaps) {
+                snaps[s].subvolVino = try unwrapFsStep(&hist, opts.seed, step, "remount lookup snap", fs.lookupPath(&snaps[s].dirPath, false))
+                let p2 = snaps[s].dirPath + "/f2.bin"
+                let p3 = snaps[s].dirPath + "/f3.bin"
+                snaps[s].f2Vino = try unwrapFsStep(&hist, opts.seed, step, "remount lookup snap f2", fs.lookupPath(&p2, false))
+                snaps[s].f3Vino = try unwrapFsStep(&hist, opts.seed, step, "remount lookup snap f3", fs.lookupPath(&p3, false))
+            }
+
+            match auditAllEngineState(mut &fs, &live, &snaps) {
+                Ok(_) {}
+                Err(m) {
+                    hist.dumpRecent(opts.seed, step, "post-remount audit failed: " + m)
+                    return Err(m)
+                }
+            }
+        }
+    }
+
+    if len(opts.dumpManifestDir) > 0 {
+        try dumpEngineManifest(&opts.dumpManifestDir, &live, &snaps)
+    }
+
+    if opts.leaveOrphan {
+        // Commit an open-unlinked orphan inode (`ORPHAN_ITEM` + `nlink == 0` + 24 KiB data extent)
+        // and sync without releasing the FD pin so crash-replay verifies post-crash orphan recovery!
+        let ov = match fs.createFileAt(bread.BTRFS_MOUNT_ROOT_VINO, "orphan_crash.bin", u32(0x1a4), hostUid, hostGid, true) {
+            Ok(v)  { v }
+            Err(e) { return Err("create orphan_crash.bin failed: " + e.toStr()) }
+        }
+        let opay = genWritePayload(mut &rng, opts.ops + 1, 24576)
+        match fs.writeVino(ov, u64(0), &opay) {
+            Ok(_)  {}
+            Err(e) { return Err("write orphan_crash.bin failed: " + e.toStr()) }
+        }
+        match fs.openFdPinAdd(ov) {
+            Ok(_)  {}
+            Err(e) { return Err("openFdPinAdd orphan_crash.bin failed: " + e.toStr()) }
+        }
+        match fs.unlinkAt(bread.BTRFS_MOUNT_ROOT_VINO, "orphan_crash.bin") {
+            Ok(_)  {}
+            Err(e) { return Err("unlinkAt orphan_crash.bin failed: " + e.toStr()) }
+        }
+        match fs.syncFs() {
+            Ok(_)  {}
+            Err(e) { return Err("syncFs orphan_crash.bin failed: " + e.toStr()) }
+        }
+    }
+
+    let finalGen = fs.sb.generation
+    fs.close()
+
+    println("{\"ok\":true,\"mode\":\"engine\"" +
+            ",\"seed\":" + opts.seed.toStr() +
+            ",\"ops\":" + opts.ops.toStr() +
+            ",\"snapshots\":" + len(snaps).toStr() +
+            ",\"remounts\":" + remountCount.toStr() +
+            ",\"purgedAtBoot\":" + purgedAtBoot.toStr() +
+            ",\"generation\":" + finalGen.toStr() + "}")
+    return Ok(Unit{})
+}
+
+// ================================================================ SUBCOMMAND 2: `btrfs_fsx posix`
+
+type PosixLiveFile = record {
+    path: str
+    fd: i32
+    shadow: []byte
+}
+
+type PosixSnap = record {
+    name: str
+    dirPath: str
+    readOnly: bool
+    f2Path: str
+    f3Path: str
+    f2Fd: i32
+    f3Fd: i32
+    f2Shadow: []byte
+    f3Shadow: []byte
+}
+
+fn closeAllPosixHandles(mntFd: mut &i32, subFd: mut &i32, live: mut &[]PosixLiveFile, snaps: mut &[]PosixSnap) {
+    for i in 0..len(live) {
+        if live[i].fd >= i32(0) {
+            let _c = cClose(live[i].fd)
+            live[i].fd = i32(-1)
+        }
+    }
+    for s in 0..len(snaps) {
+        if snaps[s].f2Fd >= i32(0) {
+            let _c2 = cClose(snaps[s].f2Fd)
+            snaps[s].f2Fd = i32(-1)
+        }
+        if snaps[s].f3Fd >= i32(0) {
+            let _c3 = cClose(snaps[s].f3Fd)
+            snaps[s].f3Fd = i32(-1)
+        }
+    }
+    if subFd >= i32(0) {
+        let _cs = cClose(subFd)
+        subFd = i32(-1)
+    }
+    if mntFd >= i32(0) {
+        let _cm = cClose(mntFd)
+        mntFd = i32(-1)
+    }
+}
+
+fn posixPwriteAll(fd: i32, off: int, src: &[byte]): Result[Unit, str] {
+    let total = len(src)
+    if total == 0 { return Ok(Unit{}) }
+    var mem = ffi.alloc(total)
+    copyIn(mem.ptr(), 0, src, total)
+    let baseAddr = u64(ptrToInt(mem.ptr()))
+    var sent = 0
+    while sent < total {
+        let nw = cPwrite(fd, intToPtr(baseAddr + u64(sent)), total - sent, off + sent)
+        if nw < 0 {
+            let e = io.lastErrno()
+            if e == EINTR { continue }
+            return Err("pwrite(off=" + (off + sent).toStr() + ") failed errno=" + e.toStr())
+        }
+        if nw == 0 {
+            return Err("pwrite returned 0")
+        }
+        sent += nw
+    }
+    return Ok(Unit{})
+}
+
+fn posixPreadSlice(fd: i32, off: int, dst: mut &[byte]): Result[int, str] {
+    let total = len(dst)
+    if total == 0 { return Ok(0) }
+    var mem = ffi.alloc(total)
+    let baseAddr = u64(ptrToInt(mem.ptr()))
+    var got = 0
+    while got < total {
+        let nr = cPread(fd, intToPtr(baseAddr + u64(got)), total - got, off + got)
+        if nr < 0 {
+            let e = io.lastErrno()
+            if e == EINTR { continue }
+            return Err("pread(off=" + (off + got).toStr() + ") failed errno=" + e.toStr())
+        }
+        if nr == 0 { break }
+        got += nr
+    }
+    if got > 0 {
+        copyOut(dst, mem.ptr(), 0, got)
+    }
+    return Ok(got)
+}
+
+fn posixFstatSize(fd: i32): Result[int, str] {
+    var st = ffi.alloc(144)
+    let rc = cSyscall(SYS_FSTAT, int(fd), ptrToInt(st.ptr()), 0, 0, 0)
+    if rc < 0 {
+        return Err("fstat failed errno=" + sysErrCode(rc).toStr())
+    }
+    var sz: u64 = u64(0)
+    for b in 0..8 {
+        sz = sz | (u64(st.get(48 + b)) << (b * 8))
+    }
+    return Ok(int(sz))
+}
+
+fn isMmapFailed(p: ptr): bool {
+    let v = ptrToInt(p)
+    return v == 0 || v == -1
+}
+
+fn verifyPosixShareRoMmap(label: &str, fd: i32, shadow: &[byte], mapOff: int, mapLen: int): Result[Unit, str] {
+    if mapLen <= 0 { return Ok(Unit{}) }
+    let p = cMmap(intToPtr(u64(0)), mapLen, PROT_READ, MAP_PRIVATE, fd, mapOff)
+    if isMmapFailed(p) {
+        return Err(label + ": mmap(PROT_READ, MAP_PRIVATE, off=" + mapOff.toStr() +
+                   ", len=" + mapLen.toStr() + ") failed errno=" + io.lastErrno().toStr())
+    }
+    var mapped = array(mapLen, byte(0))
+    copyOut(mut &mapped, p, 0, mapLen)
+    let urc = cMunmap(p, mapLen)
+    if urc < i32(0) {
+        return Err(label + ": munmap(RO) failed errno=" + io.lastErrno().toStr())
+    }
+    return compareSliceExact(label, &shadow[mapOff .. mapOff + mapLen], &mapped, mapOff)
+}
+
+fn auditOnePosixFile(label: &str, fd: i32, shadow: &[byte]): Result[Unit, str] {
+    let stSz = try posixFstatSize(fd)
+    if stSz != len(shadow) {
+        return Err(label + ": fstat.st_size=" + stSz.toStr() + " != shadowLen=" + len(shadow).toStr())
+    }
+    var buf = array(len(shadow), byte(0))
+    let got = try posixPreadSlice(fd, 0, mut &buf)
+    if got != len(shadow) {
+        return Err(label + ": pread full got=" + got.toStr() + " != " + len(shadow).toStr())
+    }
+    try compareSliceExact(label, shadow, &buf, 0)
+    if len(shadow) > 0 {
+        let roLen = if len(shadow) < 65536 { len(shadow) } else { 65536 }
+        try verifyPosixShareRoMmap(label, fd, shadow, 0, roLen)
+        if len(shadow) > PAGE_SZ {
+            let lastAligned = alignDown4k(len(shadow) - 1)
+            try verifyPosixShareRoMmap(label, fd, shadow, lastAligned, len(shadow) - lastAligned)
+        }
+    }
+    return Ok(Unit{})
+}
+
+fn posixSubvolCreate(parentDirFd: i32, name: &str, readOnly: bool): Result[Unit, str] {
+    var volArgs = ffi.alloc(4096)
+    let flags = if readOnly { BTRFS_SUBVOL_RDONLY_FL } else { u64(0) }
+    putU64Mem(mut &volArgs, 16, flags)
+    let nb = name.bytes()
+    for i in 0..len(nb) { volArgs.set(56 + i, nb[i]) }
+    volArgs.set(56 + len(nb), byte(0))
+    let rc = cSyscall(SYS_IOCTL, int(parentDirFd), BTRFS_IOC_SUBVOL_CREATE_V2_CMD, ptrToInt(volArgs.ptr()), 0, 0)
+    if rc < 0 {
+        return Err("BTRFS_IOC_SUBVOL_CREATE_V2(" + name + ") failed errno=" + sysErrCode(rc).toStr())
+    }
+    return Ok(Unit{})
+}
+
+fn posixSnapCreate(srcSubFd: i32, dstParentDirFd: i32, name: &str, readOnly: bool): Result[Unit, str] {
+    var volArgs = ffi.alloc(4096)
+    putU64Mem(mut &volArgs, 0, u64(int(srcSubFd)))
+    let flags = if readOnly { BTRFS_SUBVOL_RDONLY_FL } else { u64(0) }
+    putU64Mem(mut &volArgs, 16, flags)
+    let nb = name.bytes()
+    for i in 0..len(nb) { volArgs.set(56 + i, nb[i]) }
+    volArgs.set(56 + len(nb), byte(0))
+    let rc = cSyscall(SYS_IOCTL, int(dstParentDirFd), BTRFS_IOC_SNAP_CREATE_V2_CMD, ptrToInt(volArgs.ptr()), 0, 0)
+    if rc < 0 {
+        return Err("BTRFS_IOC_SNAP_CREATE_V2(" + name + ") failed errno=" + sysErrCode(rc).toStr())
+    }
+    return Ok(Unit{})
+}
+
+fn posixCloneRangeIoctl(srcFd: i32, srcOff: int, cloneLen: int, dstFd: i32, dstOff: int): Result[Unit, int] {
+    var cr = ffi.alloc(32)
+    putU64Mem(mut &cr, 0, u64(int(srcFd)))
+    putU64Mem(mut &cr, 8, u64(srcOff))
+    putU64Mem(mut &cr, 16, u64(cloneLen))
+    putU64Mem(mut &cr, 24, u64(dstOff))
+    let rc = cSyscall(SYS_IOCTL, int(dstFd), FICLONERANGE_CMD, ptrToInt(cr.ptr()), 0, 0)
+    if rc < 0 {
+        return Err(sysErrCode(rc))
+    }
+    return Ok(Unit{})
+}
+
+fn runPosixFsxInner(
+    mountDir: &str,
+    seed: u64,
+    ops: int,
+    mntFd: mut &i32,
+    subFd: mut &i32,
+    live: mut &[]PosixLiveFile,
+    snaps: mut &[]PosixSnap
+): Result[Unit, str] {
+    var base = mountDir.clone()
+    while len(base) > 1 && base[len(base) - 1] == '/' {
+        base = strings.substr(&base, 0, len(base) - 1)
+    }
+
+    mntFd = cOpen(&base, O_RDONLY | O_DIRECTORY | O_CLOEXEC, u32(0))
+    if mntFd < i32(0) {
+        return Err("open mountDir(" + base + ") failed errno=" + io.lastErrno().toStr())
+    }
+
+    let subPath = base.clone() + "/@sub"
+    subFd = cOpen(&subPath, O_RDONLY | O_DIRECTORY | O_CLOEXEC, u32(0))
+    if subFd < i32(0) {
+        try posixSubvolCreate(mntFd, "@sub", false)
+        subFd = cOpen(&subPath, O_RDONLY | O_DIRECTORY | O_CLOEXEC, u32(0))
+        if subFd < i32(0) {
+            return Err("open subvol(" + subPath + ") failed errno=" + io.lastErrno().toStr())
+        }
+    }
+
+    let paths: []str = [
+        base.clone() + "/f0.bin",
+        base.clone() + "/f1.bin",
+        subPath.clone() + "/f2.bin",
+        subPath + "/f3.bin"
+    ]
+    for i in 0..len(paths) {
+        let fd = cOpen(&paths[i], O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, u32(0x1a4))
+        if fd < i32(0) {
+            return Err("open(" + paths[i] + ") failed errno=" + io.lastErrno().toStr())
+        }
+        append(live, PosixLiveFile{path: paths[i].clone(), fd: fd, shadow: []})
+    }
+
+    var rng = newRng(seed)
+    var hist = newOpHistory()
+    var syncCount = 0
+
+    for step in 1 .. ops + 1 {
+        let roll = rng.nextInt(100)
+
+        if roll < 26 {
+            // 1. pwrite (live file or RW snapshot file)
+            var rwSnapIdxs: []int = []
+            for s in 0..len(snaps) {
+                if !snaps[s].readOnly { append(mut &rwSnapIdxs, s) }
+            }
+            if len(rwSnapIdxs) > 0 && rng.nextInt(5) == 0 {
+                let sIdx = rwSnapIdxs[rng.nextInt(len(rwSnapIdxs))]
+                let useF3 = rng.nextInt(2) == 1
+                let curLen = if useF3 { len(snaps[sIdx].f3Shadow) } else { len(snaps[sIdx].f2Shadow) }
+                let ws = pickWriteOffsetAndLen(mut &rng, curLen)
+                let off = ws.off
+                let wlen = ws.wlen
+                let pay = genWritePayload(mut &rng, step, wlen)
+                let tFd = if useF3 { snaps[sIdx].f3Fd } else { snaps[sIdx].f2Fd }
+                let tPath = if useF3 { snaps[sIdx].f3Path.clone() } else { snaps[sIdx].f2Path.clone() }
+                hist.recordOp(step, "pwrite-rw-snap " + tPath + " off=" + off.toStr() + " len=" + wlen.toStr())
+                match posixPwriteAll(tFd, off, &pay) {
+                    Ok(_) {}
+                    Err(m) {
+                        hist.dumpRecent(seed, step, &m)
+                        return Err(m)
+                    }
+                }
+                if useF3 {
+                    shadowWrite(mut &snaps[sIdx].f3Shadow, off, &pay)
+                } else {
+                    shadowWrite(mut &snaps[sIdx].f2Shadow, off, &pay)
+                }
+            } else {
+                let fIdx = rng.nextInt(len(live))
+                let ws = pickWriteOffsetAndLen(mut &rng, len(live[fIdx].shadow))
+                let off = ws.off
+                let wlen = ws.wlen
+                let pay = genWritePayload(mut &rng, step, wlen)
+                hist.recordOp(step, "pwrite " + live[fIdx].path + " off=" + off.toStr() + " len=" + wlen.toStr())
+                match posixPwriteAll(live[fIdx].fd, off, &pay) {
+                    Ok(_) {}
+                    Err(m) {
+                        hist.dumpRecent(seed, step, &m)
+                        return Err(m)
+                    }
+                }
+                shadowWrite(mut &live[fIdx].shadow, off, &pay)
+            }
+        } else if roll < 42 {
+            // 2. pread + SHARE_RO mmap(PROT_READ, MAP_PRIVATE) zero-copy verification
+            let fIdx = rng.nextInt(len(live))
+            let fSz = len(live[fIdx].shadow)
+            let rOff = if fSz > 0 { rng.nextInt(fSz + 256) } else { 0 }
+            let rAsk = rng.rangeInt(1, 65536)
+            hist.recordOp(step, "pread+mmap_ro " + live[fIdx].path + " off=" + rOff.toStr() + " ask=" + rAsk.toStr())
+            var rBuf = array(rAsk, byte(0))
+            let got = try unwrapStrStep(&hist, seed, step, posixPreadSlice(live[fIdx].fd, rOff, mut &rBuf))
+            let expAvail = if rOff >= fSz { 0 } else { fSz - rOff }
+            let expN = if rAsk < expAvail { rAsk } else { expAvail }
+            if got != expN {
+                let msg = live[fIdx].path + ": pread got=" + got.toStr() + " exp=" + expN.toStr()
+                hist.dumpRecent(seed, step, &msg)
+                return Err(msg)
+            }
+            if expN > 0 {
+                match compareSliceExact(&live[fIdx].path, &live[fIdx].shadow[rOff .. rOff + expN], &rBuf[0..expN], rOff) {
+                    Ok(_) {}
+                    Err(m) {
+                        hist.dumpRecent(seed, step, &m)
+                        return Err(m)
+                    }
+                }
+            }
+            if fSz > 0 {
+                let nPages = (fSz + PAGE_SZ - 1) / PAGE_SZ
+                let mapPage = rng.nextInt(nPages)
+                let mapOff = mapPage * PAGE_SZ
+                let remBytes = fSz - mapOff
+                let mapLen = if remBytes < 32768 { remBytes } else { 32768 }
+                match verifyPosixShareRoMmap(&live[fIdx].path, live[fIdx].fd, &live[fIdx].shadow, mapOff, mapLen) {
+                    Ok(_) {}
+                    Err(m) {
+                        hist.dumpRecent(seed, step, &m)
+                        return Err(m)
+                    }
+                }
+            }
+        } else if roll < 54 {
+            // 3. Writable mmap(PROT_READ|PROT_WRITE, MAP_SHARED) + in-place mutation + msync(MS_SYNC)
+            let fIdx = rng.nextInt(len(live))
+            if len(live[fIdx].shadow) == 0 {
+                let initSz = 16384
+                let trc = cSyscall(SYS_FTRUNCATE, int(live[fIdx].fd), initSz, 0, 0, 0)
+                if trc < 0 {
+                    let msg = "ftruncate before MAP_SHARED failed errno=" + sysErrCode(trc).toStr()
+                    hist.dumpRecent(seed, step, &msg)
+                    return Err(msg)
+                }
+                shadowTruncate(mut &live[fIdx].shadow, initSz)
+            }
+            let fSz = len(live[fIdx].shadow)
+            let nPages = (fSz + PAGE_SZ - 1) / PAGE_SZ
+            let mapPage = rng.nextInt(nPages)
+            let mapOff = mapPage * PAGE_SZ
+            let rem = fSz - mapOff
+            let mapLen = if rem < 16384 { rem } else { 16384 }
+            hist.recordOp(step, "mmap_shared+msync " + live[fIdx].path + " off=" + mapOff.toStr() + " len=" + mapLen.toStr())
+
+            let pRw = cMmap(intToPtr(u64(0)), mapLen, PROT_READ | PROT_WRITE, MAP_SHARED, live[fIdx].fd, mapOff)
+            if isMmapFailed(pRw) {
+                let msg = "mmap(MAP_SHARED) failed errno=" + io.lastErrno().toStr()
+                hist.dumpRecent(seed, step, &msg)
+                return Err(msg)
+            }
+            var curView = array(mapLen, byte(0))
+            copyOut(mut &curView, pRw, 0, mapLen)
+            match compareSliceExact(&live[fIdx].path, &live[fIdx].shadow[mapOff .. mapOff + mapLen], &curView, mapOff) {
+                Ok(_) {}
+                Err(m) {
+                    let _u = cMunmap(pRw, mapLen)
+                    hist.dumpRecent(seed, step, "MAP_SHARED initial read mismatch: " + m)
+                    return Err(m)
+                }
+            }
+            let patch = genWritePayload(mut &rng, step, mapLen)
+            copyIn(pRw, 0, &patch, mapLen)
+            let msRc = cSyscall(SYS_MSYNC, ptrToInt(pRw), mapLen, MS_SYNC, 0, 0)
+            let unRc = cMunmap(pRw, mapLen)
+            if msRc < 0 || unRc < i32(0) {
+                let msg = "msync/munmap failed msRc=" + msRc.toStr() + " unRc=" + int(unRc).toStr()
+                hist.dumpRecent(seed, step, &msg)
+                return Err(msg)
+            }
+            shadowWrite(mut &live[fIdx].shadow, mapOff, &patch)
+
+            // Verify immediate coherence across both pread and SHARE_RO mmap!
+            var postBuf = array(mapLen, byte(0))
+            let pGot = try unwrapStrStep(&hist, seed, step, posixPreadSlice(live[fIdx].fd, mapOff, mut &postBuf))
+            if pGot != mapLen {
+                let msg = "pread after msync short got=" + pGot.toStr()
+                hist.dumpRecent(seed, step, &msg)
+                return Err(msg)
+            }
+            match compareSliceExact(&live[fIdx].path, &patch, &postBuf, mapOff) {
+                Ok(_) {}
+                Err(m) {
+                    hist.dumpRecent(seed, step, "pread after msync mismatch: " + m)
+                    return Err(m)
+                }
+            }
+            match verifyPosixShareRoMmap(&live[fIdx].path, live[fIdx].fd, &live[fIdx].shadow, mapOff, mapLen) {
+                Ok(_) {}
+                Err(m) {
+                    hist.dumpRecent(seed, step, "SHARE_RO after msync mismatch: " + m)
+                    return Err(m)
+                }
+            }
+        } else if roll < 65 {
+            // 4. ftruncate
+            let fIdx = rng.nextInt(len(live))
+            let curSz = len(live[fIdx].shadow)
+            let kind = rng.nextInt(4)
+            let newSz = if kind == 0 {
+                0
+            } else if kind == 1 {
+                rng.rangeInt(1, 1800)
+            } else if kind == 2 && curSz > 0 {
+                rng.nextInt(curSz)
+            } else {
+                rng.rangeInt(curSz, MAX_FILE_SIZE)
+            }
+            hist.recordOp(step, "ftruncate " + live[fIdx].path + " " + curSz.toStr() + " -> " + newSz.toStr())
+            let rc = cSyscall(SYS_FTRUNCATE, int(live[fIdx].fd), newSz, 0, 0, 0)
+            if rc < 0 {
+                let msg = "ftruncate failed errno=" + sysErrCode(rc).toStr()
+                hist.dumpRecent(seed, step, &msg)
+                return Err(msg)
+            }
+            shadowTruncate(mut &live[fIdx].shadow, newSz)
+        } else if roll < 76 {
+            // 5. fallocate (0, KEEP_SIZE=1, PUNCH_HOLE|KEEP_SIZE=3)
+            let fIdx = rng.nextInt(len(live))
+            let mPick = rng.nextInt(3)
+            let fmode = if mPick == 0 { 0 } else if mPick == 1 { 1 } else { 3 }
+            let off = rng.nextInt(MAX_FILE_SIZE - PAGE_SZ)
+            let maxRem = MAX_FILE_SIZE - off
+            let cap = if maxRem < 65536 { maxRem } else { 65536 }
+            let flen = rng.rangeInt(1, cap)
+            hist.recordOp(step, "fallocate " + live[fIdx].path + " mode=" + fmode.toStr() +
+                                " off=" + off.toStr() + " len=" + flen.toStr())
+            let rc = cSyscall(SYS_FALLOCATE, int(live[fIdx].fd), fmode, off, flen, 0)
+            if rc < 0 {
+                let msg = "fallocate failed errno=" + sysErrCode(rc).toStr()
+                hist.dumpRecent(seed, step, &msg)
+                return Err(msg)
+            }
+            shadowFallocate(mut &live[fIdx].shadow, u32(fmode), off, flen)
+        } else if roll < 92 {
+            // 6. ioctl(FICLONE) & ioctl(FICLONERANGE) (whole-file, cross-subvol, RO-snap->RW, intra-file)
+            let subKind = rng.nextInt(10)
+            if subKind < 3 {
+                let dstIdx = rng.nextInt(len(live))
+                if len(snaps) > 0 && rng.nextInt(3) == 0 {
+                    let sIdx = rng.nextInt(len(snaps))
+                    let useF3 = rng.nextInt(2) == 1
+                    let srcFd = if useF3 { snaps[sIdx].f3Fd } else { snaps[sIdx].f2Fd }
+                    let srcPath = if useF3 { snaps[sIdx].f3Path.clone() } else { snaps[sIdx].f2Path.clone() }
+                    let cloned = if useF3 { cloneBytes(&snaps[sIdx].f3Shadow) } else { cloneBytes(&snaps[sIdx].f2Shadow) }
+                    hist.recordOp(step, "FICLONE " + srcPath + " -> " + live[dstIdx].path)
+                    let rc = cSyscall(SYS_IOCTL, int(live[dstIdx].fd), FICLONE_CMD, int(srcFd), 0, 0)
+                    if rc < 0 {
+                        let msg = "FICLONE(snap->live) failed errno=" + sysErrCode(rc).toStr()
+                        hist.dumpRecent(seed, step, &msg)
+                        return Err(msg)
+                    }
+                    live[dstIdx].shadow = cloned
+                } else {
+                    let srcIdx = (dstIdx + 1 + rng.nextInt(len(live) - 1)) % len(live)
+                    let cloned = cloneBytes(&live[srcIdx].shadow)
+                    hist.recordOp(step, "FICLONE " + live[srcIdx].path + " -> " + live[dstIdx].path)
+                    let rc = cSyscall(SYS_IOCTL, int(live[dstIdx].fd), FICLONE_CMD, int(live[srcIdx].fd), 0, 0)
+                    if rc < 0 {
+                        let msg = "FICLONE failed errno=" + sysErrCode(rc).toStr()
+                        hist.dumpRecent(seed, step, &msg)
+                        return Err(msg)
+                    }
+                    live[dstIdx].shadow = cloned
+                }
+            } else if subKind < 7 {
+                let srcIdx = rng.nextInt(len(live))
+                let dstIdx = (srcIdx + 1 + rng.nextInt(len(live) - 1)) % len(live)
+                let srcSz = len(live[srcIdx].shadow)
+                if srcSz >= PAGE_SZ {
+                    let fullPages = srcSz / PAGE_SZ
+                    let srcStartPage = rng.nextInt(fullPages)
+                    let srcOff = srcStartPage * PAGE_SZ
+                    let maxAlignedPages = fullPages - srcStartPage
+                    let dstMaxPage = (MAX_FILE_SIZE / PAGE_SZ) - 1
+                    let maxDstStartPage = if dstMaxPage > maxAlignedPages { dstMaxPage - maxAlignedPages } else { 0 }
+                    let dstOff = rng.nextInt(maxDstStartPage + 1) * PAGE_SZ
+                    let remDstPages = (MAX_FILE_SIZE - dstOff) / PAGE_SZ
+                    let capPages = if maxAlignedPages < remDstPages { maxAlignedPages } else { remDstPages }
+                    let takePages = rng.rangeInt(1, if capPages < 1 { 1 } else { capPages })
+                    let effLen = takePages * PAGE_SZ
+                    hist.recordOp(step, "FICLONERANGE " + live[srcIdx].path + "[" + srcOff.toStr() + "+=" + effLen.toStr() +
+                                        "] -> " + live[dstIdx].path + "[" + dstOff.toStr() + "]")
+                    match posixCloneRangeIoctl(live[srcIdx].fd, srcOff, effLen, live[dstIdx].fd, dstOff) {
+                        Ok(_) {}
+                        Err(eno) {
+                            let msg = "FICLONERANGE failed errno=" + eno.toStr()
+                            hist.dumpRecent(seed, step, &msg)
+                            return Err(msg)
+                        }
+                    }
+                    let srcCopy = cloneBytes(&live[srcIdx].shadow[srcOff .. srcOff + effLen])
+                    shadowWrite(mut &live[dstIdx].shadow, dstOff, &srcCopy)
+                }
+            } else {
+                // Intra-file non-overlapping FICLONERANGE (`srcFd == dstFd`)
+                var candIdx = -1
+                let startPick = rng.nextInt(len(live))
+                for k in 0..len(live) {
+                    let idx = (startPick + k) % len(live)
+                    if len(live[idx].shadow) >= 2 * PAGE_SZ {
+                        candIdx = idx
+                        break
+                    }
+                }
+                if candIdx >= 0 {
+                    let curSz = len(live[candIdx].shadow)
+                    let fullPages = curSz / PAGE_SZ
+                    let maxTotalPages = MAX_FILE_SIZE / PAGE_SZ
+                    let maxClonePages = if fullPages / 2 < 8 { (if fullPages / 2 < 1 { 1 } else { fullPages / 2 }) } else { 8 }
+                    let nPages = rng.rangeInt(1, maxClonePages)
+                    let srcPage = rng.nextInt(fullPages - nPages + 1)
+                    var dstPage = srcPage + nPages + rng.nextInt(4)
+                    if dstPage + nPages > maxTotalPages {
+                        if srcPage >= nPages {
+                            dstPage = rng.nextInt(srcPage - nPages + 1)
+                        } else {
+                            dstPage = -1
+                        }
+                    }
+                    if dstPage >= 0 {
+                        let srcOff = srcPage * PAGE_SZ
+                        let dstOff = dstPage * PAGE_SZ
+                        let effLen = nPages * PAGE_SZ
+                        match posixCloneRangeIoctl(live[candIdx].fd, srcOff, PAGE_SZ, live[candIdx].fd, srcOff) {
+                            Ok(_) {
+                                hist.dumpRecent(seed, step, "overlapping intra-file FICLONERANGE unexpectedly succeeded")
+                                return Err("overlapping FICLONERANGE succeeded")
+                            }
+                            Err(eno) {
+                                if eno != EINVAL {
+                                    let msg = "overlapping intra-file FICLONERANGE wrong errno=" + eno.toStr()
+                                    hist.dumpRecent(seed, step, &msg)
+                                    return Err(msg)
+                                }
+                            }
+                        }
+                        hist.recordOp(step, "intra-FICLONERANGE " + live[candIdx].path +
+                                            " [" + srcOff.toStr() + "+=" + effLen.toStr() + "] -> [" + dstOff.toStr() + "]")
+                        match posixCloneRangeIoctl(live[candIdx].fd, srcOff, effLen, live[candIdx].fd, dstOff) {
+                            Ok(_) {}
+                            Err(eno) {
+                                let msg = "intra-file FICLONERANGE failed errno=" + eno.toStr()
+                                hist.dumpRecent(seed, step, &msg)
+                                return Err(msg)
+                            }
+                        }
+                        let intraCopy = cloneBytes(&live[candIdx].shadow[srcOff .. srcOff + effLen])
+                        shadowWrite(mut &live[candIdx].shadow, dstOff, &intraCopy)
+                    }
+                }
+            }
+        } else {
+            // 7. Point-in-time RO & RW Snapshots via `BTRFS_IOC_SNAP_CREATE_V2`
+            if len(snaps) < MAX_SNAPSHOTS {
+                let snapId = len(snaps)
+                let isRo = (snapId & 1) == 0
+                let snapName = "@snap_" + snapId.toStr()
+                let snapDir = base.clone() + "/" + snapName
+                hist.recordOp(step, "BTRFS_IOC_SNAP_CREATE_V2 " + snapDir + (if isRo { " (RO)" } else { " (RW)" }))
+                match posixSnapCreate(subFd, mntFd, &snapName, isRo) {
+                    Ok(_) {}
+                    Err(m) {
+                        hist.dumpRecent(seed, step, &m)
+                        return Err(m)
+                    }
+                }
+                let f2P = snapDir.clone() + "/f2.bin"
+                let f3P = snapDir.clone() + "/f3.bin"
+                if isRo {
+                    let badFd = cOpen(&f2P, O_WRONLY | O_CLOEXEC, u32(0))
+                    if badFd >= i32(0) {
+                        let _cb = cClose(badFd)
+                        hist.dumpRecent(seed, step, "RO snapshot allowed O_WRONLY open on " + f2P)
+                        return Err("RO snapshot allowed O_WRONLY")
+                    }
+                    let e = io.lastErrno()
+                    if e != EROFS {
+                        let msg = "RO snapshot O_WRONLY expected EROFS(30), got errno=" + e.toStr()
+                        hist.dumpRecent(seed, step, &msg)
+                        return Err(msg)
+                    }
+                }
+                let openFlags = (if isRo { O_RDONLY } else { O_RDWR }) | O_CLOEXEC
+                let fd2 = cOpen(&f2P, openFlags, u32(0))
+                let fd3 = cOpen(&f3P, openFlags, u32(0))
+                if fd2 < i32(0) || fd3 < i32(0) {
+                    if fd2 >= i32(0) { let _c2 = cClose(fd2) }
+                    if fd3 >= i32(0) { let _c3 = cClose(fd3) }
+                    let msg = "open snapshot files failed in " + snapDir
+                    hist.dumpRecent(seed, step, &msg)
+                    return Err(msg)
+                }
+                append(snaps, PosixSnap{
+                    name: snapName,
+                    dirPath: snapDir,
+                    readOnly: isRo,
+                    f2Path: f2P,
+                    f3Path: f3P,
+                    f2Fd: fd2,
+                    f3Fd: fd3,
+                    f2Shadow: cloneBytes(&live[2].shadow),
+                    f3Shadow: cloneBytes(&live[3].shadow)
+                })
+            } else {
+                let sIdx = rng.nextInt(len(snaps))
+                hist.recordOp(step, "audit-snap " + snaps[sIdx].dirPath)
+                match auditOnePosixFile(&snaps[sIdx].f2Path, snaps[sIdx].f2Fd, &snaps[sIdx].f2Shadow) {
+                    Ok(_) {}
+                    Err(m) {
+                        hist.dumpRecent(seed, step, &m)
+                        return Err(m)
+                    }
+                }
+            }
+        }
+
+        // Periodic fsync + BTRFS_IOC_SYNC + full shadow audit
+        if step == ops || (step % 50) == 0 {
+            hist.recordOp(step, "fsync + BTRFS_IOC_SYNC + full audit")
+            let fsRc = cSyscall(SYS_FSYNC, int(live[step % len(live)].fd), 0, 0, 0, 0)
+            if fsRc < 0 {
+                let msg = "fsync failed errno=" + sysErrCode(fsRc).toStr()
+                hist.dumpRecent(seed, step, &msg)
+                return Err(msg)
+            }
+            let syncRc = cSyscall(SYS_IOCTL, int(mntFd), BTRFS_IOC_SYNC_CMD, 0, 0, 0)
+            if syncRc < 0 {
+                let msg = "BTRFS_IOC_SYNC failed errno=" + sysErrCode(syncRc).toStr()
+                hist.dumpRecent(seed, step, &msg)
+                return Err(msg)
+            }
+            syncCount += 1
+
+            for i in 0..len(live) {
+                match auditOnePosixFile(&live[i].path, live[i].fd, &live[i].shadow) {
+                    Ok(_) {}
+                    Err(m) {
+                        hist.dumpRecent(seed, step, &m)
+                        return Err(m)
+                    }
+                }
+            }
+            for s in 0..len(snaps) {
+                match auditOnePosixFile(&snaps[s].f2Path, snaps[s].f2Fd, &snaps[s].f2Shadow) {
+                    Ok(_) {}
+                    Err(m) {
+                        hist.dumpRecent(seed, step, &m)
+                        return Err(m)
+                    }
+                }
+                match auditOnePosixFile(&snaps[s].f3Path, snaps[s].f3Fd, &snaps[s].f3Shadow) {
+                    Ok(_) {}
+                    Err(m) {
+                        hist.dumpRecent(seed, step, &m)
+                        return Err(m)
+                    }
+                }
+            }
+        }
+    }
+
+    println("{\"ok\":true,\"mode\":\"posix\"" +
+            ",\"seed\":" + seed.toStr() +
+            ",\"ops\":" + ops.toStr() +
+            ",\"snapshots\":" + len(snaps).toStr() +
+            ",\"syncs\":" + syncCount.toStr() + "}")
+    return Ok(Unit{})
+}
+
+fn runPosixFsx(mountDir: &str, seed: u64, ops: int): Result[Unit, str] {
+    var mntFd: i32 = i32(-1)
+    var subFd: i32 = i32(-1)
+    var live: []PosixLiveFile = []
+    var snaps: []PosixSnap = []
+    let res = runPosixFsxInner(mountDir, seed, ops, mut &mntFd, mut &subFd, mut &live, mut &snaps)
+    closeAllPosixHandles(mut &mntFd, mut &subFd, mut &live, mut &snaps)
+    return res
+}
+
+// ---------------------------------------------------------------- CLI Parsing & Entrypoint
+
+fn parseU64Decimal(s: &str): Result[u64, str] {
+    if len(s) == 0 { return Err("empty integer") }
+    var val: u64 = u64(0)
+    for i in 0..len(s) {
+        let c = int(s[i])
+        if c < 48 || c > 57 {
+            return Err("invalid unsigned integer: " + s)
+        }
+        val = val *% u64(10) +% u64(c - 48)
+    }
+    return Ok(val)
+}
+
+type CompCfg = value record {
+    mode: byte
+    lvl: int
+}
+
+fn parseCompFlag(s: &str): Result[CompCfg, str] {
+    if s == "none" { return Ok(CompCfg{mode: fmt.BTRFS_COMPRESS_NONE, lvl: 0}) }
+    if s == "zstd" { return Ok(CompCfg{mode: fmt.BTRFS_COMPRESS_ZSTD, lvl: 3}) }
+    if s == "zlib" { return Ok(CompCfg{mode: fmt.BTRFS_COMPRESS_ZLIB, lvl: 6}) }
+    return Err("unknown --compress mode: " + s + " (expected none|zstd|zlib)")
+}
+
+fn printUsage() {
+    eprintln("usage:")
+    eprintln("  btrfs_fsx engine <btrfs_img> [--seed <u64>] [--ops <N>] [--compress none|zstd|zlib]")
+    eprintln("                   [--remount-every <K>] [--leave-orphan] [--purge-only] [--dump-manifest <dir>]")
+    eprintln("  btrfs_fsx posix <mount_dir> [--seed <u64>] [--ops <N>]")
+}
+
+fn runCli(args: &[str]): Result[Unit, str] {
+    if len(args) < 2 {
+        printUsage()
+        return Err("missing subcommand or target path")
+    }
+    let sub = &args[0]
+    let target = args[1].clone()
+
+    if sub == "engine" {
+        var seed: u64 = u64(1)
+        var ops = 250
+        var compMode = fmt.BTRFS_COMPRESS_ZSTD
+        var compLvl = 3
+        var remountEvery = 50
+        var leaveOrphan = false
+        var purgeOnly = false
+        var dumpDir = ""
+
+        var i = 2
+        while i < len(args) {
+            let a = &args[i]
+            if a == "--seed" && i + 1 < len(args) {
+                seed = try parseU64Decimal(&args[i + 1])
+                i += 2
+            } else if a == "--ops" && i + 1 < len(args) {
+                ops = int(try parseU64Decimal(&args[i + 1]))
+                i += 2
+            } else if a == "--compress" && i + 1 < len(args) {
+                let cc = try parseCompFlag(&args[i + 1])
+                compMode = cc.mode
+                compLvl = cc.lvl
+                i += 2
+            } else if a == "--remount-every" && i + 1 < len(args) {
+                remountEvery = int(try parseU64Decimal(&args[i + 1]))
+                i += 2
+            } else if a == "--dump-manifest" && i + 1 < len(args) {
+                dumpDir = args[i + 1].clone()
+                i += 2
+            } else if a == "--leave-orphan" {
+                leaveOrphan = true
+                i += 1
+            } else if a == "--purge-only" {
+                purgeOnly = true
+                i += 1
+            } else {
+                return Err("unknown engine option: " + a)
+            }
+        }
+        let opts = EngineOpts{
+            imgPath: target,
+            seed: seed,
+            ops: ops,
+            compMode: compMode,
+            compLvl: compLvl,
+            remountEvery: remountEvery,
+            leaveOrphan: leaveOrphan,
+            purgeOnly: purgeOnly,
+            dumpManifestDir: dumpDir
+        }
+        return runEngineFsx(&opts)
+    }
+
+    if sub == "posix" {
+        var seed: u64 = u64(1)
+        var ops = 250
+        var i = 2
+        while i < len(args) {
+            let a = &args[i]
+            if a == "--seed" && i + 1 < len(args) {
+                seed = try parseU64Decimal(&args[i + 1])
+                i += 2
+            } else if a == "--ops" && i + 1 < len(args) {
+                ops = int(try parseU64Decimal(&args[i + 1]))
+                i += 2
+            } else {
+                return Err("unknown posix option: " + a)
+            }
+        }
+        return runPosixFsx(&target, seed, ops)
+    }
+
+    printUsage()
+    return Err("unknown subcommand: " + sub)
+}
+
+fn main() {
+    let args = os.arguments()
+    let res = runCli(&args)
+    match res {
+        Ok(_) {
+            // Return normally so `LXL_CHECK=1` verifies 0 leaked allocations / arenas!
+        }
+        Err(m) {
+            eprintln("btrfs_fsx error: " + m)
+            os.quit(1)
+        }
+    }
+}

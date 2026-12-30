@@ -10,6 +10,7 @@
 import "collections"
 import "ffi"
 import "io"
+import "os"
 import "lexkernel" as lk
 import "zlib"
 import "./btrfs_fmt" as fmt
@@ -24,13 +25,20 @@ extern "c" fn copyIn(dst: ptr, at: int, src: &[byte], n: int) as "lxllib_copy_in
 extern "c" fn copyOut(dst: mut &[byte], src: ptr, at: int, n: int) as "lxllib_copy_out"
 
 const O_RDONLY: i32     = 0
+const O_WRONLY: i32     = 1
 const O_RDWR: i32       = 2
+const O_CREAT: i32      = 0x40
+const O_APPEND: i32     = 0x400
 const O_CLOEXEC: i32    = 0x80000
 
+const SYS_WRITE: int    = 1
 const SYS_FSTAT: int    = 5
 const SYS_IOCTL: int    = 16
 const BLKGETSIZE64: int = 0x80081272
 const BLKSSZGET: int    = 0x1268
+
+pub const WRITE_LOG_TAG_WRITE: byte   = 1
+pub const WRITE_LOG_TAG_BARRIER: byte = 2
 
 const EINTR: int        = 4
 const EIO: int          = 5
@@ -66,6 +74,7 @@ pub type BlkBatchOp = value record {
 
 pub type BtrfsDevice = record {
     fd: i32
+    writeLogFd: i32
     pub writable: bool
     pub useBlkBatch: bool
     pub partOffset: u64
@@ -78,10 +87,77 @@ pub fn (d: mut &BtrfsDevice) drop() {
 }
 
 pub fn (d: mut &BtrfsDevice) close() {
+    if d.writeLogFd >= i32(0) {
+        let _ = cClose(d.writeLogFd)
+        d.writeLogFd = i32(-1)
+    }
     if d.fd >= i32(0) {
         let _ = cClose(d.fd)
         d.fd = i32(-1)
     }
+}
+
+fn rawAppendWriteAll(fd: i32, src: &[byte]): Result[Unit, fmt.BtrfsError] {
+    if fd < i32(0) { return Err(fmt.BtrfsError.IoError(EBADF)) }
+    let total = len(src)
+    if total == 0 { return Ok(Unit{}) }
+    var mem = ffi.alloc(total)
+    copyIn(mem.ptr(), 0, src, total)
+    let baseAddr = u64(ptrToInt(mem.ptr()))
+    var sent = 0
+    while sent < total {
+        let nw = cSyscall(SYS_WRITE, int(fd), int(baseAddr + u64(sent)), total - sent, 0, 0)
+        if nw < 0 {
+            let e = if nw == -1 { io.lastErrno() } else { -nw }
+            if e == EINTR { continue }
+            return Err(fmt.BtrfsError.IoError(if e > 0 { e } else { EIO }))
+        }
+        if nw == 0 {
+            return Err(fmt.BtrfsError.IoError(EIO))
+        }
+        sent += nw
+    }
+    return Ok(Unit{})
+}
+
+fn appendWriteLogWrite(logFd: i32, absOff: u64, payload: &[byte]): Result[Unit, fmt.BtrfsError] {
+    let payLen = len(payload)
+    var rec = array(13 + payLen, byte(0))
+    rec[0] = WRITE_LOG_TAG_WRITE
+    fmt.putU64LE(mut &rec, 1, absOff)
+    fmt.putU32LE(mut &rec, 9, u32(payLen))
+    for i in 0..payLen {
+        rec[13 + i] = payload[i]
+    }
+    return rawAppendWriteAll(logFd, &rec)
+}
+
+fn appendWriteLogBarrier(logFd: i32): Result[Unit, fmt.BtrfsError] {
+    var rec: [13]byte = [byte(0); 13]
+    rec[0] = WRITE_LOG_TAG_BARRIER
+    return rawAppendWriteAll(logFd, &rec[..])
+}
+
+/// Enables deterministic binary block-write & barrier journaling to `path` (host test hook).
+/// Disabled automatically on LexellKernel; zero overhead when inactive.
+pub fn (d: mut &BtrfsDevice) enableWriteLog(path: &str): Result[Unit, fmt.BtrfsError] {
+    if lk.isLexellKernel() || len(path) == 0 {
+        return Ok(Unit{})
+    }
+    for i in 0..len(path) {
+        if path[i] == byte(0) { return Err(fmt.BtrfsError.InvalidArg) }
+    }
+    if d.writeLogFd >= i32(0) {
+        let _ = cClose(d.writeLogFd)
+        d.writeLogFd = i32(-1)
+    }
+    let lfd = cOpen(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, u32(0x1a4))
+    if lfd < i32(0) {
+        let e = io.lastErrno()
+        return Err(fmt.BtrfsError.IoError(if e > 0 { e } else { EIO }))
+    }
+    d.writeLogFd = lfd
+    return Ok(Unit{})
 }
 
 pub fn (d: &BtrfsDevice) isOpen(): bool {
@@ -339,14 +415,28 @@ pub fn openDevice(path: &str, writable: bool, explicitPartOffset: Option[u64]): 
         }
     }
 
-    return Ok(BtrfsDevice{
+    var dev = BtrfsDevice{
         fd: fd,
+        writeLogFd: i32(-1),
         writable: writable,
         useBlkBatch: lk.isLexellKernel(),
         partOffset: partOff,
         totalRawBytes: rawBytes,
         partBytes: partSpan
-    })
+    }
+    if writable && !lk.isLexellKernel() {
+        let logEnv = os.envOr("BTRFS_WRITE_LOG", "")
+        if len(logEnv) > 0 {
+            match dev.enableWriteLog(&logEnv) {
+                Ok(_) {}
+                Err(e) {
+                    dev.close()
+                    return Err(e)
+                }
+            }
+        }
+    }
+    return Ok(dev)
 }
 
 /// Reads `len(dst)` bytes starting at partition-relative physical byte `physOff`.
@@ -424,6 +514,9 @@ pub fn (d: mut &BtrfsDevice) writePhys(physOff: u64, src: &[byte]): Result[Unit,
             }
             let rc = cSyscall(lk.SYS_LEXELL_BLK_BATCH, int(d.fd), ptrToInt(reqMem.ptr()), pages, 0, 0)
             if rc == pages {
+                if d.writeLogFd >= i32(0) {
+                    try appendWriteLogWrite(d.writeLogFd, absOff, src)
+                }
                 return Ok(Unit{})
             }
             if rc < 0 && (rc == -ENOSYS || io.lastErrno() == ENOSYS) {
@@ -433,7 +526,11 @@ pub fn (d: mut &BtrfsDevice) writePhys(physOff: u64, src: &[byte]): Result[Unit,
             }
         }
     }
-    return rawPwriteAt(d.fd, absOff, src)
+    try rawPwriteAt(d.fd, absOff, src)
+    if d.writeLogFd >= i32(0) {
+        try appendWriteLogWrite(d.writeLogFd, absOff, src)
+    }
+    return Ok(Unit{})
 }
 
 /// Submits a batch of 4 KiB-aligned read/write operations to raw virtual addresses (`bufVa`).
@@ -465,7 +562,18 @@ pub fn (d: mut &BtrfsDevice) submitBatch4k(ops: &[BlkBatchOp]): Result[Unit, fmt
             for b in 17..24 { reqMem.set(rOff + b, byte(0)) }
         }
         let rc = cSyscall(lk.SYS_LEXELL_BLK_BATCH, int(d.fd), ptrToInt(reqMem.ptr()), count, 0, 0)
-        if rc == count { return Ok(Unit{}) }
+        if rc == count {
+            if d.writeLogFd >= i32(0) {
+                var logScratch = array(4096, byte(0))
+                for i in 0..count {
+                    if ops[i].isWrite {
+                        copyOut(mut &logScratch, intToPtr(ops[i].bufVa), 0, 4096)
+                        try appendWriteLogWrite(d.writeLogFd, d.partOffset + ops[i].physOffset, &logScratch)
+                    }
+                }
+            }
+            return Ok(Unit{})
+        }
         if rc < 0 && (rc == -ENOSYS || io.lastErrno() == ENOSYS) {
             d.useBlkBatch = false
         } else if rc < 0 {
@@ -479,6 +587,9 @@ pub fn (d: mut &BtrfsDevice) submitBatch4k(ops: &[BlkBatchOp]): Result[Unit, fmt
         if ops[i].isWrite {
             copyOut(mut &scratch, p, 0, 4096)
             try rawPwriteAt(d.fd, absOff, &scratch)
+            if d.writeLogFd >= i32(0) {
+                try appendWriteLogWrite(d.writeLogFd, absOff, &scratch)
+            }
         } else {
             try rawPreadAt(d.fd, absOff, mut &scratch)
             copyIn(p, 0, &scratch, 4096)
@@ -494,8 +605,13 @@ pub fn (d: mut &BtrfsDevice) syncDevice(): Result[Unit, fmt.BtrfsError] {
     let rc = cFdatasync(d.fd)
     if rc < i32(0) {
         let e = io.lastErrno()
-        if e == EINVAL || e == ENOSYS || e == EBADF { return Ok(Unit{}) }
-        return Err(fmt.BtrfsError.IoError(if e > 0 { e } else { EIO }))
+        if e != EINVAL && e != ENOSYS && e != EBADF {
+            return Err(fmt.BtrfsError.IoError(if e > 0 { e } else { EIO }))
+        }
+    }
+    if d.writeLogFd >= i32(0) {
+        try appendWriteLogBarrier(d.writeLogFd)
+        let _ = cFdatasync(d.writeLogFd)
     }
     return Ok(Unit{})
 }
@@ -550,11 +666,19 @@ pub fn (cm: mut &BtrfsChunkMap) addDevItem(dev: fmt.BtrfsDevItem) {
 }
 
 pub fn (cm: mut &BtrfsChunkMap) addChunk(logicalStart: u64, ch: fmt.BtrfsChunk): Result[Unit, fmt.BtrfsError] {
-    if ch.length == u64(0) || len(ch.stripes) == 0 {
+    let secMask = u64(fmt.BTRFS_SECTOR_SIZE - 1)
+    if ch.length == u64(0) || len(ch.stripes) == 0 ||
+       (logicalStart & secMask) != u64(0) || (ch.length & secMask) != u64(0) {
         return Err(fmt.BtrfsError.CorruptNode)
     }
     if logicalStart > fmt.BTRFS_MAX_U64 - ch.length {
         return Err(fmt.BtrfsError.CorruptNode)
+    }
+    for i in 0..len(ch.stripes) {
+        let stOff = ch.stripes[i].offset
+        if (stOff & secMask) != u64(0) || stOff > fmt.BTRFS_MAX_U64 - ch.length {
+            return Err(fmt.BtrfsError.CorruptNode)
+        }
     }
     let profile = ch.typeFlags & fmt.BTRFS_BLOCK_GROUP_PROFILE_MASK
     if profile != u64(0) &&
