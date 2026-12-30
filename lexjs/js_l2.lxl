@@ -12592,7 +12592,7 @@ fn demoteTruncatedF64Chains(g: mut &L2Graph) {
     var hasF64AddSub = false
     for i in 0..dNn {
         let op = g.nodes[i].op
-        if (op == L2_ADD_F64 || op == L2_SUB_F64) && (g.nodes[i].flags & NF_DEAD) == u16(0) { hasF64AddSub = true; break }
+        if (op == L2_ADD_F64 || op == L2_SUB_F64 || (op == L2_LD_TA_ELEM_F64 && (g.nodes[i].imm64 & u64(0xFF)) <= u64(6))) && (g.nodes[i].flags & NF_DEAD) == u16(0) { hasF64AddSub = true; break }
     }
     if !hasF64AddSub { return }
     var fWeight = array(dNn, 0)
@@ -15619,7 +15619,7 @@ fn runOptimizePass(snap: mut &L2VmSnap, ctx: &L2JitCtx, g: mut &L2Graph, allowAr
     runEmitSlotContracts(snap, g)
 
     // 2c. Demote Truncated F64 Add/Sub Chains Back to Wrapping I32 (`NF_TRUNC_I32`):
-    if (optMask0 & OPM_F64_ALU) != u32(0) { demoteTruncatedF64Chains(g) }
+    if (optMask0 & (OPM_F64_ALU | OPM_TA_ELEM)) != u32(0) { demoteTruncatedF64Chains(g) }
 
     // 2d. Propagate `NF_PURE | NF_TRUNC_I32` to wrapping 32-bit `ADD/SUB/ADD_IMM/MUL(const<=2^22-1)`
     //     whose ONLY consumers truncate via ToInt32 and are not live in any reachable deopt snapshot!
@@ -20258,7 +20258,67 @@ fn runOptimizePass(snap: mut &L2VmSnap, ctx: &L2JitCtx, g: mut &L2Graph, allowAr
     }
 
     // 4d-post. Re-run truncated F64->I32 demotion after TypedArray specialization & CHECK_F64->I32_TO_F64 folding!
-    if allowArrHoist && (optMask3z & OPM_F64_ALU) != u32(0) { demoteTruncatedF64Chains(g) }
+    if allowArrHoist && (optMask3z & (OPM_F64_ALU | OPM_TA_ELEM)) != u32(0) { demoteTruncatedF64Chains(g) }
+    // Eliminate dead `L2_LD_TA_ELEM_F64` (taK<=6) kept alive solely for a bounds check / cold snapshot
+    // when a matching `L2_LD_TA_ELEM_I32` immediately follows in the same block (e.g. PdfJS FlateStream_getCode#809).
+    if (optMask3z & OPM_TA_ELEM) != u32(0) {
+        let dtaNn = len(g.nodes)
+        var dtaValUsed = array(dtaNn, false)
+        var dtaHasF = false
+        for i in 0..dtaNn {
+            let nd = g.nodes[i]
+            if nd.op == L2_LD_TA_ELEM_F64 && (nd.flags & NF_DEAD) == u16(0) && (nd.imm64 & u64(0xFF)) <= u64(6) { dtaHasF = true }
+            if nd.op == L2_NOP || (nd.flags & NF_DEAD) != u16(0) || nd.op == L2_BOX_F64 { continue }
+            markNodeUses(g, i, fn(u: int) { if u >= 0 && u < dtaNn { dtaValUsed[u] = true } })
+            if nd.op == L2_PHI {
+                let st = int(nd.a); let cnt = int(nd.b)
+                for k in 0..cnt { let av = int(g.phiArgs[st + k]); if av >= 0 && av < dtaNn { dtaValUsed[av] = true } }
+            }
+        }
+        // Propagate through L2_BOX_F64 only if the box itself has a non-snap value user!
+        for i in 0..dtaNn {
+            let nd = g.nodes[i]
+            if nd.op == L2_BOX_F64 && (nd.flags & NF_DEAD) == u16(0) && dtaValUsed[i] && nd.a >= i32(0) && int(nd.a) < dtaNn {
+                dtaValUsed[int(nd.a)] = true
+            }
+        }
+        if dtaHasF {
+            var remapped = false
+            var dtaPairF: []i32 = []
+            var dtaPairI: []i32 = []
+            for b in 0..len(g.blocks) {
+                let bns = &g.blocks[b].nodes
+                for ni in 0..len(bns) {
+                    let fid = bns[ni]; let fnd = g.nodes[fid]
+                    if fnd.op != L2_LD_TA_ELEM_F64 || (fnd.flags & NF_DEAD) != u16(0) || dtaValUsed[fid] { continue }
+                    let fTk = fnd.imm64 & u64(0xFF)
+                    if fTk > u64(6) { continue }
+                    let fOff = (fnd.imm64 >> 16) & u64(0xFFFFFFFF)
+                    var kj = ni + 1
+                    while kj < len(bns) {
+                        let iid = bns[kj]; let ind = g.nodes[iid]; kj += 1
+                        if ind.op == L2_NOP || (ind.flags & NF_DEAD) != u16(0) { continue }
+                        if ind.op == L2_LD_TA_ELEM_I32 && ind.a == fnd.a && ind.b == fnd.b && ind.c == fnd.c &&
+                           (ind.imm64 & u64(0xFF)) == fTk && ((ind.imm64 >> 16) & u64(0xFFFFFFFF)) == fOff {
+                            g.nodes[iid].flags = ind.flags & ~NF_NO_BOUNDS
+                            g.nodes[fid].op = L2_NOP; g.nodes[fid].flags = NF_DEAD
+                            append(mut &dtaPairF, i32(fid)); append(mut &dtaPairI, i32(iid))
+                            for bi in 0..dtaNn {
+                                if g.nodes[bi].op == L2_BOX_F64 && g.nodes[bi].a == i32(fid) {
+                                    g.nodes[bi].op = L2_NOP; g.nodes[bi].flags = NF_DEAD
+                                    append(mut &dtaPairF, i32(bi)); append(mut &dtaPairI, i32(iid))
+                                }
+                            }
+                            remapped = true
+                            break
+                        }
+                        if (ind.flags & (NF_SIDE_EFF | NF_SAFEPOINT | NF_DEOPT)) != u16(0) { break }
+                    }
+                }
+            }
+            if remapped { remapSnapsByPairs(g, &dtaPairF, &dtaPairI) }
+        }
+    }
     // Unwrap L2_BOX_I32 feeding L2_SWITCH so jump-table dispatch stays pure REP_I32 with exact live ranges!
     for i in 0..len(g.nodes) {
         if g.nodes[i].op == L2_SWITCH && g.nodes[i].a >= i32(0) {
@@ -24934,7 +24994,7 @@ fn encodeDeoptNode(g: &L2Graph, ec: mut &L2EmitCtx, constStart: int, dst: int, n
         return packDeoptWord(dst, u32(0), DK_UNDEF, 0)
     }
     var boxRep = u32(0)
-    if rep == REP_I32 { boxRep = u32(1) }
+    if rep == REP_I32 { boxRep = if nd.op == L2_LD_TA_ELEM_I32 && (nd.imm64 & u64(0xFF)) == u64(6) { u32(5) } else { u32(1) } }
     else if rep == REP_BOOL { boxRep = u32(2) }
     else if rep == REP_PTR { boxRep = u32(3) }
     if nd.physReg >= i32(0) {
