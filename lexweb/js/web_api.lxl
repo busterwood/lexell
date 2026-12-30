@@ -551,6 +551,7 @@ type WebEnv = record {
     expandoPropBloom: u64
     expandoPropBloom2: u64
     callbackSlots: []js_bridge.JsVal
+    freeCallbackSlots: []u32
     callbackSlotMap: FastMap[u64, u32]
     callbackSlotMapDirty: bool
     idxSyms: []js_bridge.PropId
@@ -608,6 +609,7 @@ type WebEnv = record {
     evDispatchDepth: int
     liveHtmlColls: []LiveHtmlColl
     domReclaimBits: []byte
+    domTraceCtx: []js_bridge.DomTraceCtx
     lastDomReclaimGcEpoch: i32
     lastDomReclaimMajorGc: int
     domReclaimNextEst: int
@@ -696,6 +698,12 @@ fn internCbSlot(env: mut &WebEnv, fnVal: js_bridge.JsVal): u32 {
         for i in 0..len(env.callbackSlots) {
             if env.callbackSlots[i] == fnVal { return u32(i + 1) }
         }
+        if len(env.freeCallbackSlots) > 0 {
+            let slot = pop(mut &env.freeCallbackSlots)
+            env.callbackSlots[int(slot) - 1] = fnVal
+            env.callbackSlotMap.put(fnVal, slot)
+            return slot
+        }
         append(mut &env.callbackSlots, fnVal)
         env.callbackSlotMap.put(fnVal, u32(len(env.callbackSlots)))
         return u32(len(env.callbackSlots))
@@ -704,6 +712,12 @@ fn internCbSlot(env: mut &WebEnv, fnVal: js_bridge.JsVal): u32 {
     match env.callbackSlotMap.get(&fnVal) {
         Some(slot) { return slot }
         None {}
+    }
+    if len(env.freeCallbackSlots) > 0 {
+        let slot = pop(mut &env.freeCallbackSlots)
+        env.callbackSlots[int(slot) - 1] = fnVal
+        env.callbackSlotMap.put(fnVal, slot)
+        return slot
     }
     append(mut &env.callbackSlots, fnVal)
     let slot = u32(len(env.callbackSlots))
@@ -960,14 +974,79 @@ fn markJsValDomBitEnv(bits: mut &[]byte, maxNid: u32, v: js_bridge.JsVal) {
     }
 }
 
+fn isNodeConnectedToLiveDoc(a: &dom.DomArena, docId: u32, nodeId: u32): bool {
+    var cur = nodeId
+    var guard = 0
+    while cur != dom.NONE_NODE && int(cur) < len(a.nodes) && guard < 4096 {
+        if cur == docId { return true }
+        let k = a.nodes[int(cur)].tagOrKind
+        if k == dom.KIND_NONE { return false }
+        if k == dom.KIND_DOCUMENT {
+            return (a.nodeExtFlags[int(cur)] & dom.EXT_FLAG_INERT_DOC) == byte(0)
+        }
+        cur = a.nodes[int(cur)].parent
+        guard += 1
+    }
+    return false
+}
+
+fn findDetachedTreeRoot(a: &dom.DomArena, nodeId: u32): u32 {
+    var cur = nodeId
+    var guard = 0
+    while cur != dom.NONE_NODE && int(cur) < len(a.nodes) && guard < 4096 {
+        let p = a.nodes[int(cur)].parent
+        if p == dom.NONE_NODE || int(p) >= len(a.nodes) || a.nodes[int(p)].tagOrKind == dom.KIND_NONE {
+            return cur
+        }
+        cur = p
+        guard += 1
+    }
+    return cur
+}
+
+fn markDomBitEnvNew(bits: mut &[]byte, maxNid: u32, nid: u32, newlyLive: mut &[]u32) {
+    if nid != dom.NONE_NODE && nid < maxNid {
+        let bi = int(nid) >> 3
+        let m = byte(1 << int(nid & u32(7)))
+        if (bits[bi] & m) == byte(0) {
+            bits[bi] |= m
+            append(newlyLive, nid)
+        }
+    }
+}
+
+fn pruneDeadCallbackSlots(env: mut &WebEnv) {
+    let nCb = len(env.callbackSlots)
+    if nCb < 32 || env.evDispatchDepth > 0 { return }
+    var used = array((nCb + 7) >> 3, byte(0))
+    env.events.markActiveCallbackSlots(mut &used, nCb)
+    var cleared = 0
+    for i in 0..nCb {
+        if env.callbackSlots[i] != js_bridge.JS_UNDEF && (used[i >> 3] & byte(1 << (i & 7))) == byte(0) {
+            env.callbackSlots[i] = js_bridge.JS_UNDEF
+            append(mut &env.freeCallbackSlots, u32(i + 1))
+            cleared += 1
+        }
+    }
+    if cleared > 0 { env.callbackSlotMapDirty = true }
+}
+
 fn maybeReclaimDeadDomNodes(vm: &js_bridge.Vm, env: mut &WebEnv) {
+    maybeReclaimDeadDomNodesEx(vm, env, false)
+}
+
+fn maybeReclaimDeadDomNodesEx(vm: &js_bridge.Vm, env: mut &WebEnv, force: bool) {
     let curEst = env.arena.detachedExposedEst
+    let curShadowEst = env.arena.detachedShadowEst
+    let forceShadowReclaim = (force || curShadowEst >= 128) && vm.jitActiveDepth == 0 && vm.inEvalDepth == 0
     let largeDom = len(env.arena.nodes) >= 16384
     let minEst = if largeDom { 16384 } else { 4096 }
-    if curEst < minEst { return }
-    let majorChanged = vm.h.majorGcRuns != env.lastDomReclaimMajorGc
-    if !majorChanged && curEst < env.domReclaimNextEst { return }
-    if largeDom && !majorChanged && vm.h.gcEpoch == env.lastDomReclaimGcEpoch && curEst < env.domReclaimNextEst + 16384 { return }
+    if !force && !forceShadowReclaim {
+        if curEst < minEst { return }
+        let majorChanged = vm.h.majorGcRuns != env.lastDomReclaimMajorGc
+        if !majorChanged && curEst < env.domReclaimNextEst { return }
+        if largeDom && !majorChanged && vm.h.gcEpoch == env.lastDomReclaimGcEpoch && curEst < env.domReclaimNextEst + 16384 { return }
+    }
     let maxNid = u32(len(env.arena.nodes))
     let needBytes = (int(maxNid) + 7) >> 3
     if len(env.domReclaimBits) < needBytes {
@@ -975,102 +1054,384 @@ fn maybeReclaimDeadDomNodes(vm: &js_bridge.Vm, env: mut &WebEnv) {
     } else {
         for i in 0..needBytes { env.domReclaimBits[i] = byte(0) }
     }
-    // 1. Mark core document nodes & WebEnv host references
-    markDomBitEnv(mut &env.domReclaimBits, maxNid, env.docId)
-    markDomBitEnv(mut &env.domReclaimBits, maxNid, env.htmlId)
-    markDomBitEnv(mut &env.domReclaimBits, maxNid, env.headId)
-    markDomBitEnv(mut &env.domReclaimBits, maxNid, env.bodyId)
-    markDomBitEnv(mut &env.domReclaimBits, maxNid, env.titleNodeId)
-    markDomBitEnv(mut &env.domReclaimBits, maxNid, env.focusedNodeId)
-    markDomBitEnv(mut &env.domReclaimBits, maxNid, env.currentScriptNodeId)
-    markDomBitEnv(mut &env.domReclaimBits, maxNid, env.pendingCtorNodeId)
-    for i in 0..env.styleSheets.size() {
-        let sid = env.styleSheets.keyAt(i)
-        if int(sid) < len(env.arena.nodes) && env.arena.nodes[int(sid)].parent != dom.NONE_NODE {
-            markDomBitEnv(mut &env.domReclaimBits, maxNid, sid)
-        }
-    }
-    if len(env.aux) > 0 {
-        for i in 0..env.aux[0].iframeDocs.size() {
-            markDomBitEnv(mut &env.domReclaimBits, maxNid, env.aux[0].iframeDocs.keyAt(i))
-            markDomBitEnv(mut &env.domReclaimBits, maxNid, u32(env.aux[0].iframeDocs.valAt(i)))
-        }
-        for i in 0..env.aux[0].xmlDocs.size() {
-            markDomBitEnv(mut &env.domReclaimBits, maxNid, env.aux[0].xmlDocs.keyAt(i))
-        }
-    }
-    for i in 0..len(env.events.mutTargets) {
-        if env.events.mutTargets[i].active { markDomBitEnv(mut &env.domReclaimBits, maxNid, env.events.mutTargets[i].targetId) }
-    }
-    for i in 0..len(env.events.resizeObservers) {
-        if env.events.resizeObservers[i].active {
-            for k in 0..len(env.events.resizeObservers[i].targets) {
-                markDomBitEnv(mut &env.domReclaimBits, maxNid, env.events.resizeObservers[i].targets[k])
-            }
-        }
-    }
-    for i in 0..len(env.events.intersectObservers) {
-        if env.events.intersectObservers[i].active {
-            markDomBitEnv(mut &env.domReclaimBits, maxNid, env.events.intersectObservers[i].rootId)
-            for k in 0..len(env.events.intersectObservers[i].targets) {
-                markDomBitEnv(mut &env.domReclaimBits, maxNid, env.events.intersectObservers[i].targets[k])
-            }
-        }
-    }
-    for i in 0..len(env.liveHtmlColls) {
-        markDomBitEnv(mut &env.domReclaimBits, maxNid, env.liveHtmlColls[i].rootId)
-        // Clear any stale cachedIds so detached nodes aren't lingering in stale cache slices
-        if env.liveHtmlColls[i].cachedGen != env.arena.dirtyGen {
-            while len(env.liveHtmlColls[i].cachedIds) > 0 { let _p = pop(mut &env.liveHtmlColls[i].cachedIds) }
-        }
-    }
-    for i in 0..len(env.callbackSlots) { markJsValDomBitEnv(mut &env.domReclaimBits, maxNid, env.callbackSlots[i]) }
-    for i in 0..len(env.timers) {
-        if env.timers[i].active && !env.timers[i].cancelled {
-            markJsValDomBitEnv(mut &env.domReclaimBits, maxNid, env.timers[i].callback)
-            for k in 0..len(env.timers[i].args) { markJsValDomBitEnv(mut &env.domReclaimBits, maxNid, env.timers[i].args[k]) }
-        }
-    }
-    // Expando values may reference DOM nodes (mark values, NOT owner keys — owner keys are outgoing edges!).
-    for i in 0..env.domExpandos.size() {
-        markJsValDomBitEnv(mut &env.domReclaimBits, maxNid, env.domExpandos.valAt(i))
-    }
-    for i in 0..len(env.historyEntries) { markJsValDomBitEnv(mut &env.domReclaimBits, maxNid, env.historyEntries[i].state) }
-    for i in env.hostTaskHead..len(env.hostTasks) { markJsValDomBitEnv(mut &env.domReclaimBits, maxNid, env.hostTasks[i].val) }
-    for i in 0..len(env.abortSignals) { markJsValDomBitEnv(mut &env.domReclaimBits, maxNid, env.abortSignals[i].reason) }
-    markJsValDomBitEnv(mut &env.domReclaimBits, maxNid, env.onDomRemoveFn)
-    markJsValDomBitEnv(mut &env.domReclaimBits, maxNid, env.lastCapturedResolve)
-    // 2. Soundly scan VM stack, roots, WeakMaps, and all allocated JS heap regions.
-    //    Prune dead HOST_EVENT slots on major GC (between major GCs dead cells remain in Immix/OldGen anyway).
-    let nEv = len(env.jsEvents)
-    let pruneEv = majorChanged && nEv >= 64
-    var evBits: []byte = if pruneEv { array((nEv + 7) >> 3, byte(0)) } else { [] }
-    vm.scanLiveDomAndHostTag(mut &env.domReclaimBits, maxNid, mut &evBits, HOST_EVENT, if pruneEv { u32(nEv) } else { u32(0) })
-    for i in 0..nEv {
-        if env.jsEvents[i].targetId == dom.NONE_NODE && env.jsEvents[i].currentTargetId == dom.NONE_NODE &&
-           env.jsEvents[i].detail == js_bridge.JS_NULL && env.jsEvents[i].data == js_bridge.JS_NULL {
-            continue
-        }
-        let evLive = !pruneEv || env.jsEvents[i].phase != events.PHASE_NONE ||
-                     (evBits[i >> 3] & byte(1 << (i & 7))) != byte(0)
-        if evLive {
-            markDomBitEnv(mut &env.domReclaimBits, maxNid, env.jsEvents[i].targetId)
-            markDomBitEnv(mut &env.domReclaimBits, maxNid, env.jsEvents[i].currentTargetId)
-            markJsValDomBitEnv(mut &env.domReclaimBits, maxNid, env.jsEvents[i].detail)
-            markJsValDomBitEnv(mut &env.domReclaimBits, maxNid, env.jsEvents[i].data)
-            markJsValDomBitEnv(mut &env.domReclaimBits, maxNid, env.jsEvents[i].targetHostVal)
-            markJsValDomBitEnv(mut &env.domReclaimBits, maxNid, env.jsEvents[i].curTargetHostVal)
+
+    let exactTrace = (curShadowEst > 0 || force) && vm.jitActiveDepth == 0 && vm.inEvalDepth == 0
+    if exactTrace {
+        // Sound ephemeron fixed-point reachability trace (safe at frame/turn boundary: zero active JS stack/JIT regs).
+        // Breaks detached DOM <-> expando <-> listener <-> ShadowRoot cycles without sacrificing 100% JS soundness!
+        if len(env.domTraceCtx) == 0 {
+            append(mut &env.domTraceCtx, js_bridge.newDomTraceCtx(vm))
         } else {
-            let e = mut &env.jsEvents[i]
-            e.targetId = dom.NONE_NODE
-            e.currentTargetId = dom.NONE_NODE
-            e.detail = js_bridge.JS_NULL
-            e.data = js_bridge.JS_NULL
-            e.targetHostVal = js_bridge.JS_UNDEF
-            e.curTargetHostVal = js_bridge.JS_UNDEF
+            env.domTraceCtx[0].reset(vm)
+        }
+        var trace = replace(mut &env.domTraceCtx, [])
+        let ctx = mut &trace[0]
+        var newlyLiveDoms: []u32 = withCapacity(64)
+        var newlyLiveEvs: []u32 = withCapacity(32)
+        let nEv = len(env.jsEvents)
+        var evBits: []byte = if nEv > 0 { array((nEv + 7) >> 3, byte(0)) } else { [] }
+
+        // 1. Seed core document/WebEnv DOM roots
+        markDomBitEnvNew(mut &env.domReclaimBits, maxNid, env.docId, mut &newlyLiveDoms)
+        markDomBitEnvNew(mut &env.domReclaimBits, maxNid, env.htmlId, mut &newlyLiveDoms)
+        markDomBitEnvNew(mut &env.domReclaimBits, maxNid, env.headId, mut &newlyLiveDoms)
+        markDomBitEnvNew(mut &env.domReclaimBits, maxNid, env.bodyId, mut &newlyLiveDoms)
+        markDomBitEnvNew(mut &env.domReclaimBits, maxNid, env.titleNodeId, mut &newlyLiveDoms)
+        markDomBitEnvNew(mut &env.domReclaimBits, maxNid, env.focusedNodeId, mut &newlyLiveDoms)
+        markDomBitEnvNew(mut &env.domReclaimBits, maxNid, env.currentScriptNodeId, mut &newlyLiveDoms)
+        markDomBitEnvNew(mut &env.domReclaimBits, maxNid, env.pendingCtorNodeId, mut &newlyLiveDoms)
+        for i in 0..len(env.arena.docRoots) {
+            markDomBitEnvNew(mut &env.domReclaimBits, maxNid, env.arena.docRoots[i], mut &newlyLiveDoms)
+        }
+        for i in 0..env.styleSheets.size() {
+            let sid = env.styleSheets.keyAt(i)
+            if int(sid) < len(env.arena.nodes) && env.arena.nodes[int(sid)].parent != dom.NONE_NODE {
+                markDomBitEnvNew(mut &env.domReclaimBits, maxNid, sid, mut &newlyLiveDoms)
+                ctx.markObj(vm, env.styleSheets.valAt(i))
+            }
+        }
+        if len(env.aux) > 0 {
+            for i in 0..env.aux[0].iframeDocs.size() {
+                markDomBitEnvNew(mut &env.domReclaimBits, maxNid, env.aux[0].iframeDocs.keyAt(i), mut &newlyLiveDoms)
+                markDomBitEnvNew(mut &env.domReclaimBits, maxNid, u32(env.aux[0].iframeDocs.valAt(i)), mut &newlyLiveDoms)
+            }
+            for i in 0..env.aux[0].xmlDocs.size() {
+                markDomBitEnvNew(mut &env.domReclaimBits, maxNid, env.aux[0].xmlDocs.keyAt(i), mut &newlyLiveDoms)
+            }
+            for i in 0..env.aux[0].iframeWindows.size() { ctx.markObj(vm, u32(env.aux[0].iframeWindows.valAt(i))) }
+            for i in 0..len(env.aux[0].wasmInstances) {
+                ctx.markObj(vm, env.aux[0].wasmInstances[i].memBufObjIdx)
+                ctx.markObj(vm, env.aux[0].wasmInstances[i].exportsObjIdx)
+            }
+            for i in 0..len(env.aux[0].mediaSources) { ctx.markObj(vm, env.aux[0].mediaSources[i].objIdx) }
+            for i in 0..len(env.aux[0].sourceBuffers) { ctx.markObj(vm, env.aux[0].sourceBuffers[i].objIdx) }
+            for i in 0..len(env.aux[0].fileReaders) {
+                ctx.markObj(vm, env.aux[0].fileReaders[i].objIdx)
+                ctx.markVal(vm, env.aux[0].fileReaders[i].result, mut &env.domReclaimBits, maxNid, mut &newlyLiveDoms)
+                ctx.markVal(vm, env.aux[0].fileReaders[i].error, mut &env.domReclaimBits, maxNid, mut &newlyLiveDoms)
+            }
+            for i in 0..len(env.aux[0].broadcastChannels) {
+                if !env.aux[0].broadcastChannels[i].isClosed { ctx.markObj(vm, env.aux[0].broadcastChannels[i].objIdx) }
+            }
+        }
+        for i in 0..len(env.events.mutTargets) {
+            if env.events.mutTargets[i].active { markDomBitEnvNew(mut &env.domReclaimBits, maxNid, env.events.mutTargets[i].targetId, mut &newlyLiveDoms) }
+        }
+        for i in 0..len(env.events.resizeObservers) {
+            if env.events.resizeObservers[i].active {
+                for k in 0..len(env.events.resizeObservers[i].targets) {
+                    markDomBitEnvNew(mut &env.domReclaimBits, maxNid, env.events.resizeObservers[i].targets[k], mut &newlyLiveDoms)
+                }
+            }
+        }
+        for i in 0..len(env.events.intersectObservers) {
+            if env.events.intersectObservers[i].active {
+                markDomBitEnvNew(mut &env.domReclaimBits, maxNid, env.events.intersectObservers[i].rootId, mut &newlyLiveDoms)
+                for k in 0..len(env.events.intersectObservers[i].targets) {
+                    markDomBitEnvNew(mut &env.domReclaimBits, maxNid, env.events.intersectObservers[i].targets[k], mut &newlyLiveDoms)
+                }
+            }
+        }
+        for i in 0..len(env.liveHtmlColls) {
+            markDomBitEnvNew(mut &env.domReclaimBits, maxNid, env.liveHtmlColls[i].rootId, mut &newlyLiveDoms)
+            if env.liveHtmlColls[i].cachedGen != env.arena.dirtyGen {
+                while len(env.liveHtmlColls[i].cachedIds) > 0 { let _p = pop(mut &env.liveHtmlColls[i].cachedIds) }
+            }
+        }
+
+        // 2. Seed VM roots & non-detached WebEnv JS roots
+        ctx.seedVmRoots(vm, mut &env.domReclaimBits, maxNid, mut &newlyLiveDoms)
+        ctx.markObj(vm, env.sheetProtoIdx)
+        ctx.markObj(vm, env.eventProtoIdx)
+        ctx.markObj(vm, env.customEventProtoIdx)
+        ctx.markObj(vm, env.eventTargetProtoIdx)
+        ctx.markObj(vm, env.nodeProtoIdx)
+        ctx.markObj(vm, env.elemProtoIdx)
+        ctx.markObj(vm, env.docProtoIdx)
+        ctx.markObj(vm, env.nodeListProtoIdx)
+        ctx.markObj(vm, env.htmlCollProtoIdx)
+        for i in 0..len(env.hostProtos) { ctx.markObj(vm, env.hostProtos[i]) }
+        ctx.markObj(vm, env.tableMethodsObjIdx)
+        ctx.markVal(vm, env.domImplObj, mut &env.domReclaimBits, maxNid, mut &newlyLiveDoms)
+        ctx.markVal(vm, env.onDomRemoveFn, mut &env.domReclaimBits, maxNid, mut &newlyLiveDoms)
+        ctx.markVal(vm, env.lastCapturedResolve, mut &env.domReclaimBits, maxNid, mut &newlyLiveDoms)
+        for i in 0..len(env.eventTargets) { ctx.markObj(vm, env.eventTargets[i]) }
+        for i in 0..len(env.timers) {
+            if env.timers[i].active && !env.timers[i].cancelled {
+                ctx.markVal(vm, env.timers[i].callback, mut &env.domReclaimBits, maxNid, mut &newlyLiveDoms)
+                for k in 0..len(env.timers[i].args) { ctx.markVal(vm, env.timers[i].args[k], mut &env.domReclaimBits, maxNid, mut &newlyLiveDoms) }
+            }
+        }
+        for i in 0..len(env.historyEntries) { ctx.markVal(vm, env.historyEntries[i].state, mut &env.domReclaimBits, maxNid, mut &newlyLiveDoms) }
+        for i in env.hostTaskHead..len(env.hostTasks) { ctx.markVal(vm, env.hostTasks[i].val, mut &env.domReclaimBits, maxNid, mut &newlyLiveDoms) }
+        for i in 0..len(env.abortSignals) {
+            ctx.markObj(vm, env.abortSignals[i].objIdx)
+            ctx.markVal(vm, env.abortSignals[i].reason, mut &env.domReclaimBits, maxNid, mut &newlyLiveDoms)
+        }
+        for i in 0..len(env.xhrs) { if env.xhrs[i].readyState != 4 { ctx.markObj(vm, env.xhrs[i].objIdx) } }
+        for i in 0..len(env.eventSources) { if env.eventSources[i].readyState != 2 { ctx.markObj(vm, env.eventSources[i].objIdx) } }
+        for i in 0..len(env.webSockets) { if env.webSockets[i].readyState != 3 { ctx.markObj(vm, env.webSockets[i].objIdx) } }
+        for i in 0..len(env.mutObsList) { ctx.markObj(vm, env.mutObsList[i].jsObjIdx) }
+        for i in 0..len(env.resizeObsList) { ctx.markObj(vm, env.resizeObsList[i].jsObjIdx) }
+        for i in 0..len(env.interObsList) { ctx.markObj(vm, env.interObsList[i].jsObjIdx) }
+        for i in 0..len(env.perfObsList) {
+            if env.perfObsList[i].active {
+                ctx.markObj(vm, env.perfObsList[i].objIdx)
+                ctx.markVal(vm, env.perfObsList[i].callback, mut &env.domReclaimBits, maxNid, mut &newlyLiveDoms)
+            }
+        }
+        for i in 0..env.constructedSheetCss.size() { ctx.markObj(vm, env.constructedSheetCss.keyAt(i)) }
+        if len(env.ce) > 0 {
+            let ce = &env.ce[0]
+            for i in 0..ce.defs.size() { ctx.markObj(vm, ce.defs.valAt(i)) }
+            for i in 0..ce.defsByTag.size() { ctx.markObj(vm, ce.defsByTag.valAt(i)) }
+            for i in 0..len(ce.whenDefinedPending) {
+                if len(ce.whenDefinedPending[i].name) > 0 {
+                    ctx.markVal(vm, ce.whenDefinedPending[i].promiseVal, mut &env.domReclaimBits, maxNid, mut &newlyLiveDoms)
+                    ctx.markVal(vm, ce.whenDefinedPending[i].resolveVal, mut &env.domReclaimBits, maxNid, mut &newlyLiveDoms)
+                }
+            }
+        }
+        if len(env.idb) > 0 {
+            let idb = &env.idb[0]
+            for i in 0..len(idb.dbs) { ctx.markObj(vm, idb.dbs[i].objIdx) }
+            for i in 0..len(idb.reqs) {
+                ctx.markObj(vm, idb.reqs[i].objIdx)
+                ctx.markVal(vm, idb.reqs[i].result, mut &env.domReclaimBits, maxNid, mut &newlyLiveDoms)
+                ctx.markVal(vm, idb.reqs[i].error, mut &env.domReclaimBits, maxNid, mut &newlyLiveDoms)
+            }
+            for i in 0..len(idb.txs) { ctx.markObj(vm, idb.txs[i].objIdx) }
+            for i in 0..len(idb.cursors) { ctx.markObj(vm, idb.cursors[i].objIdx) }
+        }
+        // Active dispatching jsEvents are roots immediately; inactive ones are traced lazily via HOST_EVENT!
+        for i in 0..nEv {
+            if env.jsEvents[i].phase != events.PHASE_NONE {
+                evBits[i >> 3] |= byte(1 << (i & 7))
+                append(mut &newlyLiveEvs, u32(i))
+            }
+        }
+
+        // 3. Partition domExpandos / active listeners / adoptedSheets into connected (immediate roots) vs detached (ephemerons)
+        var detExpByNode: FastMap[u32, []js_bridge.JsVal] = newFastMap()
+        for i in 0..env.domExpandos.size() {
+            let ek = env.domExpandos.keyAt(i)
+            let owner = u32(ek >> 32)
+            let ev = env.domExpandos.valAt(i)
+            if isNodeConnectedToLiveDoc(&env.arena, env.docId, owner) {
+                ctx.markVal(vm, ev, mut &env.domReclaimBits, maxNid, mut &newlyLiveDoms)
+            } else if owner != dom.NONE_NODE && owner < maxNid && env.arena.nodes[int(owner)].tagOrKind != dom.KIND_NONE {
+                let lst = detExpByNode.atOrPut(owner, [])
+                append(mut &lst, ev)
+            }
+        }
+        var detCbByNode: FastMap[u32, []js_bridge.JsVal] = newFastMap()
+        let nCbSlots = len(env.callbackSlots)
+        for i in 0..len(env.events.listeners) {
+            let l = env.events.listeners[i]
+            if (l.flags & events.LISTENER_REMOVED) != u16(0) || l.jsFnSlot == u32(0) || int(l.jsFnSlot) > nCbSlots { continue }
+            let cbv = env.callbackSlots[int(l.jsFnSlot) - 1]
+            if cbv == js_bridge.JS_UNDEF { continue }
+            if l.nodeId >= events.HOST_TARGET_BASE || isNodeConnectedToLiveDoc(&env.arena, env.docId, l.nodeId) {
+                ctx.markVal(vm, cbv, mut &env.domReclaimBits, maxNid, mut &newlyLiveDoms)
+            } else if l.nodeId != dom.NONE_NODE && l.nodeId < maxNid && env.arena.nodes[int(l.nodeId)].tagOrKind != dom.KIND_NONE {
+                let lst = detCbByNode.atOrPut(l.nodeId, [])
+                append(mut &lst, cbv)
+            }
+        }
+        var detAdByNode: FastMap[u32, u32] = newFastMap()
+        for i in 0..env.adoptedSheets.size() {
+            let rId = u32(env.adoptedSheets.keyAt(i))
+            let aOff = u32(env.adoptedSheets.valAt(i))
+            if aOff == js_bridge.NO_IDX { continue }
+            if isNodeConnectedToLiveDoc(&env.arena, env.docId, rId) {
+                ctx.markObj(vm, aOff)
+            } else if rId != dom.NONE_NODE && rId < maxNid && env.arena.nodes[int(rId)].tagOrKind != dom.KIND_NONE {
+                detAdByNode.put(rId, aOff)
+            }
+        }
+
+        // 4. Ephemeron fixed-point loop: JS reachability <-> detached DOM subtrees <-> HOST_EVENTs
+        var expandedDetRoots: FastMap[u32, bool] = newFastMap()
+        var subQ: []u32 = withCapacity(32)
+        var progressed = true
+        while progressed {
+            progressed = false
+            // Drain any newly discovered live HOST_EVENTs first
+            while len(newlyLiveEvs) > 0 {
+                let ei = int(pop(mut &newlyLiveEvs))
+                let eRec = &env.jsEvents[ei]
+                markDomBitEnvNew(mut &env.domReclaimBits, maxNid, eRec.targetId, mut &newlyLiveDoms)
+                markDomBitEnvNew(mut &env.domReclaimBits, maxNid, eRec.currentTargetId, mut &newlyLiveDoms)
+                ctx.markVal(vm, eRec.detail, mut &env.domReclaimBits, maxNid, mut &newlyLiveDoms)
+                ctx.markVal(vm, eRec.data, mut &env.domReclaimBits, maxNid, mut &newlyLiveDoms)
+                ctx.markVal(vm, eRec.targetHostVal, mut &env.domReclaimBits, maxNid, mut &newlyLiveDoms)
+                ctx.markVal(vm, eRec.curTargetHostVal, mut &env.domReclaimBits, maxNid, mut &newlyLiveDoms)
+                progressed = true
+            }
+            ctx.drainJs(vm, mut &env.domReclaimBits, maxNid, mut &newlyLiveDoms, mut &evBits, u32(nEv), mut &newlyLiveEvs)
+            if len(newlyLiveEvs) > 0 { progressed = true }
+            if len(newlyLiveDoms) > 0 {
+                while len(newlyLiveDoms) > 0 {
+                    let nid = pop(mut &newlyLiveDoms)
+                    if isNodeConnectedToLiveDoc(&env.arena, env.docId, nid) { continue }
+                    let dRoot = findDetachedTreeRoot(&env.arena, nid)
+                    if expandedDetRoots.has(&dRoot) { continue }
+                    expandedDetRoots.put(dRoot, true)
+                    // Entire detached component (light + shadow) is reachable from JS -> mark all nodes & their ephemeron edges!
+                    append(mut &subQ, dRoot)
+                    while len(subQ) > 0 {
+                        let cur = pop(mut &subQ)
+                        markDomBitEnv(mut &env.domReclaimBits, maxNid, cur)
+                        match detExpByNode.find(&cur) {
+                            Some(vs) {
+                                for vi in 0..len(vs) {
+                                    ctx.markVal(vm, vs[vi], mut &env.domReclaimBits, maxNid, mut &newlyLiveDoms)
+                                }
+                                progressed = true
+                            }
+                            None {}
+                        }
+                        match detCbByNode.find(&cur) {
+                            Some(cbs) {
+                                for ci in 0..len(cbs) {
+                                    ctx.markVal(vm, cbs[ci], mut &env.domReclaimBits, maxNid, mut &newlyLiveDoms)
+                                }
+                                progressed = true
+                            }
+                            None {}
+                        }
+                        match detAdByNode.get(&cur) {
+                            Some(aOff) {
+                                ctx.markObj(vm, aOff)
+                                progressed = true
+                            }
+                            None {}
+                        }
+                        if (env.arena.nodes[int(cur)].flags & dom.FLAG_HAS_SHADOW) != u16(0) {
+                            let sr = env.arena.getShadowRoot(cur)
+                            if sr != dom.NONE_NODE && sr < maxNid { append(mut &subQ, sr) }
+                        }
+                        var ch = env.arena.nodes[int(cur)].firstChild
+                        while ch != dom.NONE_NODE && ch < maxNid {
+                            append(mut &subQ, ch)
+                            ch = env.arena.nodes[int(ch)].nextSibling
+                        }
+                    }
+                }
+            }
+        }
+        // Clear dead jsEvents slots that were NOT reached by JS
+        for i in 0..nEv {
+            if (evBits[i >> 3] & byte(1 << (i & 7))) == byte(0) {
+                let e = mut &env.jsEvents[i]
+                if e.targetId != dom.NONE_NODE || e.currentTargetId != dom.NONE_NODE ||
+                   e.detail != js_bridge.JS_NULL || e.data != js_bridge.JS_NULL {
+                    e.targetId = dom.NONE_NODE
+                    e.currentTargetId = dom.NONE_NODE
+                    e.detail = js_bridge.JS_NULL
+                    e.data = js_bridge.JS_NULL
+                    e.targetHostVal = js_bridge.JS_UNDEF
+                    e.curTargetHostVal = js_bridge.JS_UNDEF
+                }
+            }
+        }
+        env.domTraceCtx = replace(mut &trace, [])
+    } else {
+        // Conservative mid-JS fallback (when JIT frames/registers may hold live DOM node IDs)
+        markDomBitEnv(mut &env.domReclaimBits, maxNid, env.docId)
+        markDomBitEnv(mut &env.domReclaimBits, maxNid, env.htmlId)
+        markDomBitEnv(mut &env.domReclaimBits, maxNid, env.headId)
+        markDomBitEnv(mut &env.domReclaimBits, maxNid, env.bodyId)
+        markDomBitEnv(mut &env.domReclaimBits, maxNid, env.titleNodeId)
+        markDomBitEnv(mut &env.domReclaimBits, maxNid, env.focusedNodeId)
+        markDomBitEnv(mut &env.domReclaimBits, maxNid, env.currentScriptNodeId)
+        markDomBitEnv(mut &env.domReclaimBits, maxNid, env.pendingCtorNodeId)
+        for i in 0..env.styleSheets.size() {
+            let sid = env.styleSheets.keyAt(i)
+            if int(sid) < len(env.arena.nodes) && env.arena.nodes[int(sid)].parent != dom.NONE_NODE {
+                markDomBitEnv(mut &env.domReclaimBits, maxNid, sid)
+            }
+        }
+        if len(env.aux) > 0 {
+            for i in 0..env.aux[0].iframeDocs.size() {
+                markDomBitEnv(mut &env.domReclaimBits, maxNid, env.aux[0].iframeDocs.keyAt(i))
+                markDomBitEnv(mut &env.domReclaimBits, maxNid, u32(env.aux[0].iframeDocs.valAt(i)))
+            }
+            for i in 0..env.aux[0].xmlDocs.size() {
+                markDomBitEnv(mut &env.domReclaimBits, maxNid, env.aux[0].xmlDocs.keyAt(i))
+            }
+        }
+        for i in 0..len(env.events.mutTargets) {
+            if env.events.mutTargets[i].active { markDomBitEnv(mut &env.domReclaimBits, maxNid, env.events.mutTargets[i].targetId) }
+        }
+        for i in 0..len(env.events.resizeObservers) {
+            if env.events.resizeObservers[i].active {
+                for k in 0..len(env.events.resizeObservers[i].targets) {
+                    markDomBitEnv(mut &env.domReclaimBits, maxNid, env.events.resizeObservers[i].targets[k])
+                }
+            }
+        }
+        for i in 0..len(env.events.intersectObservers) {
+            if env.events.intersectObservers[i].active {
+                markDomBitEnv(mut &env.domReclaimBits, maxNid, env.events.intersectObservers[i].rootId)
+                for k in 0..len(env.events.intersectObservers[i].targets) {
+                    markDomBitEnv(mut &env.domReclaimBits, maxNid, env.events.intersectObservers[i].targets[k])
+                }
+            }
+        }
+        for i in 0..len(env.liveHtmlColls) {
+            markDomBitEnv(mut &env.domReclaimBits, maxNid, env.liveHtmlColls[i].rootId)
+            if env.liveHtmlColls[i].cachedGen != env.arena.dirtyGen {
+                while len(env.liveHtmlColls[i].cachedIds) > 0 { let _p = pop(mut &env.liveHtmlColls[i].cachedIds) }
+            }
+        }
+        for i in 0..len(env.callbackSlots) { markJsValDomBitEnv(mut &env.domReclaimBits, maxNid, env.callbackSlots[i]) }
+        for i in 0..len(env.timers) {
+            if env.timers[i].active && !env.timers[i].cancelled {
+                markJsValDomBitEnv(mut &env.domReclaimBits, maxNid, env.timers[i].callback)
+                for k in 0..len(env.timers[i].args) { markJsValDomBitEnv(mut &env.domReclaimBits, maxNid, env.timers[i].args[k]) }
+            }
+        }
+        for i in 0..env.domExpandos.size() {
+            markJsValDomBitEnv(mut &env.domReclaimBits, maxNid, env.domExpandos.valAt(i))
+        }
+        for i in 0..len(env.historyEntries) { markJsValDomBitEnv(mut &env.domReclaimBits, maxNid, env.historyEntries[i].state) }
+        for i in env.hostTaskHead..len(env.hostTasks) { markJsValDomBitEnv(mut &env.domReclaimBits, maxNid, env.hostTasks[i].val) }
+        for i in 0..len(env.abortSignals) { markJsValDomBitEnv(mut &env.domReclaimBits, maxNid, env.abortSignals[i].reason) }
+        markJsValDomBitEnv(mut &env.domReclaimBits, maxNid, env.onDomRemoveFn)
+        markJsValDomBitEnv(mut &env.domReclaimBits, maxNid, env.lastCapturedResolve)
+        let nEv = len(env.jsEvents)
+        let majorChanged2 = vm.h.majorGcRuns != env.lastDomReclaimMajorGc
+        let pruneEv = majorChanged2 && nEv >= 64
+        var evBits: []byte = if pruneEv { array((nEv + 7) >> 3, byte(0)) } else { [] }
+        vm.scanLiveDomAndHostTag(mut &env.domReclaimBits, maxNid, mut &evBits, HOST_EVENT, if pruneEv { u32(nEv) } else { u32(0) })
+        for i in 0..nEv {
+            if env.jsEvents[i].targetId == dom.NONE_NODE && env.jsEvents[i].currentTargetId == dom.NONE_NODE &&
+               env.jsEvents[i].detail == js_bridge.JS_NULL && env.jsEvents[i].data == js_bridge.JS_NULL {
+                continue
+            }
+            let evLive = !pruneEv || env.jsEvents[i].phase != events.PHASE_NONE ||
+                         (evBits[i >> 3] & byte(1 << (i & 7))) != byte(0)
+            if evLive {
+                markDomBitEnv(mut &env.domReclaimBits, maxNid, env.jsEvents[i].targetId)
+                markDomBitEnv(mut &env.domReclaimBits, maxNid, env.jsEvents[i].currentTargetId)
+                markJsValDomBitEnv(mut &env.domReclaimBits, maxNid, env.jsEvents[i].detail)
+                markJsValDomBitEnv(mut &env.domReclaimBits, maxNid, env.jsEvents[i].data)
+                markJsValDomBitEnv(mut &env.domReclaimBits, maxNid, env.jsEvents[i].targetHostVal)
+                markJsValDomBitEnv(mut &env.domReclaimBits, maxNid, env.jsEvents[i].curTargetHostVal)
+            } else {
+                let e = mut &env.jsEvents[i]
+                e.targetId = dom.NONE_NODE
+                e.currentTargetId = dom.NONE_NODE
+                e.detail = js_bridge.JS_NULL
+                e.data = js_bridge.JS_NULL
+                e.targetHostVal = js_bridge.JS_UNDEF
+                e.curTargetHostVal = js_bridge.JS_UNDEF
+            }
         }
     }
-    // 3. Reclaim provably dead detached DOM subtrees & clean up expando/listener/styleSheet side-tables
+
+    // Reclaim provably dead detached DOM subtrees & clean up expando/listener/styleSheet/shadow/CE side-tables
     let rec = env.arena.reclaimDeadDetached(&env.domReclaimBits)
     if env.arena.reclaimedExpandoCount > 0 && env.domExpandos.size() > 0 {
         var deadExpKeys: []u64 = withCapacity(env.arena.reclaimedExpandoCount * 2)
@@ -1083,12 +1444,30 @@ fn maybeReclaimDeadDomNodes(vm: &js_bridge.Vm, env: mut &WebEnv) {
         }
         for i in 0..len(deadExpKeys) { let _rmE = env.domExpandos.remove(&deadExpKeys[i]) }
     }
-    for i in 0..len(env.arena.reclaimedListenerNodes) {
-        env.events.clearTargetListeners(env.arena.reclaimedListenerNodes[i])
+    if len(env.arena.reclaimedListenerNodes) > 0 {
+        for i in 0..len(env.arena.reclaimedListenerNodes) {
+            env.events.clearTargetListeners(env.arena.reclaimedListenerNodes[i])
+        }
+        env.events.compactRemovedListeners()
+        pruneDeadCallbackSlots(env)
     }
     for i in 0..len(env.arena.reclaimedStyleNodes) {
         let sn = env.arena.reclaimedStyleNodes[i]
         let _rmS = env.styleSheets.remove(&sn)
+    }
+    for i in 0..len(env.arena.reclaimedShadowRoots) {
+        let sr = env.arena.reclaimedShadowRoots[i]
+        let _rmA = env.adoptedSheets.remove(&sr)
+    }
+    if len(env.ce) > 0 && len(env.arena.reclaimedCustomNodes) > 0 {
+        for i in 0..len(env.arena.reclaimedCustomNodes) {
+            let cn = env.arena.reclaimedCustomNodes[i]
+            let _rmC = env.ce[0].upgradedNodes.remove(&cn)
+        }
+    }
+    for i in 0..len(env.arena.reclaimedFragNodes) {
+        let fnId = env.arena.reclaimedFragNodes[i]
+        let _rmF = env.fragNodes.remove(&fnId)
     }
     env.lastDomReclaimGcEpoch = vm.h.gcEpoch
     env.lastDomReclaimMajorGc = vm.h.majorGcRuns
@@ -2285,7 +2664,7 @@ fn ensureConstructedSheetSlot(env: mut &WebEnv, soi: u32): int {
 }
 
 fn prepareAdoptedRefsFromEnv(vm: &js_bridge.Vm, env: mut &WebEnv) {
-    env.adoptedRefScratch = []
+    while len(env.adoptedRefScratch) > 0 { let _p = pop(mut &env.adoptedRefScratch) }
     if env.adoptedSheets.size() == 0 { return }
     for ai in 0..env.adoptedSheets.size() {
         let rootId = u32(env.adoptedSheets.keyAt(ai))
@@ -2455,16 +2834,33 @@ fn appendAdoptedSheetsFromEnv(vm: &js_bridge.Vm, env: &WebEnv, out: mut &[]css_p
                         append(mut &out, sh)
                     }
                     None {
-                        match env.constructedSheetCss.get(&soi) {
-                            Some(txt) {
-                                if len(&txt) > 0 {
-                                    var sh = css_parse.parseStylesheet(&txt, css_parse.ORIGIN_AUTHOR)
-                                    sh.scopeId = scope
-                                    parsedBySoi.put(soi, len(out))
-                                    append(mut &out, sh)
+                        var reusedParsed = false
+                        match env.constructedSheetSlot.get(&soi) {
+                            Some(slot) {
+                                if slot >= 0 && slot < len(env.constructedParsed) && !env.constructedDirty[slot] {
+                                    reusedParsed = true
+                                    if env.constructedHasCss[slot] {
+                                        var sh = env.constructedParsed[slot].clone()
+                                        sh.scopeId = scope
+                                        parsedBySoi.put(soi, len(out))
+                                        append(mut &out, sh)
+                                    }
                                 }
                             }
                             None {}
+                        }
+                        if !reusedParsed {
+                            match env.constructedSheetCss.get(&soi) {
+                                Some(txt) {
+                                    if len(&txt) > 0 {
+                                        var sh = css_parse.parseStylesheet(&txt, css_parse.ORIGIN_AUTHOR)
+                                        sh.scopeId = scope
+                                        parsedBySoi.put(soi, len(out))
+                                        append(mut &out, sh)
+                                    }
+                                }
+                                None {}
+                            }
                         }
                     }
                 }
@@ -3898,7 +4294,21 @@ fn domNodePropSetInner(vm: mut &js_bridge.Vm, env: mut &WebEnv, nodeId: u32, pro
             }
             js_bridge.popTempRootsTo(vm, vMark)
             env.adoptedSheets.put(nodeId, arr0)
-            env.stylesDirty = true
+            if kind == dom.KIND_DOCUMENT {
+                env.stylesDirty = true
+            } else {
+                // Shadow-scoped invalidation: only dirty this shadow root & its host; defer stylesDirty if host is disconnected!
+                env.arena.shadowChanged = true
+                env.arena.nodes[int(nodeId)].flags |= (dom.FLAG_DIRTY_STYLE | dom.FLAG_DIRTY_STYLE_DESC)
+                let hostId = env.arena.nodes[int(nodeId)].parent
+                if hostId != dom.NONE_NODE && int(hostId) < len(env.arena.nodes) {
+                    env.arena.nodes[int(hostId)].flags |= (dom.FLAG_DIRTY_STYLE | dom.FLAG_DIRTY_STYLE_SUBTREE)
+                    if isNodeConnected(&env.arena, env.docId, hostId) {
+                        env.arena.markDirtyStyleSubtreeUp(env.arena.nodes[int(hostId)].parent, false)
+                        env.stylesDirty = true
+                    }
+                }
+            }
             return Ok(true)
         }
         if kind == dom.KIND_DOCUMENT {
@@ -4859,6 +5269,9 @@ fn insertNodeOrFrag(env: mut &WebEnv, parentId: u32, cid: u32, refNode: u32, pen
             if willConn { enqueueSubtreeCe(env, fc, byte(1), pendingUpgrades) }
             else { collectCustomDescendants(env, fc, pendingUpgrades) }
             fc = nxt
+        }
+        if env.arena.nodes[int(cid)].parent == dom.NONE_NODE && env.arena.nodes[int(cid)].firstChild == dom.NONE_NODE {
+            env.arena.queueDetachedRoot(cid)
         }
     } else {
         let oldP = env.arena.nodes[int(cid)].parent
@@ -11292,6 +11705,7 @@ fn newWebRuntimeCore(net: net_client.NetClient, pageUrl: &str): WebRuntime {
         readyState: "complete", currentUrl: pageUrl.clone(), origin: orig,
         layoutTree: None, vpW: 1280.0f, vpH: 800.0f, scrollX: 0.0f, scrollY: 0.0f, computedStyles: None, lastStyledDoc: pr.docId, lastStyledFocusId: dom.NONE_NODE, lastLayoutDoc: dom.NONE_NODE, lastLayoutDirtyGen: u32(0), lastLayoutStyleGen: u64(0), externalSheets: [], stylesDirty: true, layoutDirty: true, focusedNodeId: dom.NONE_NODE, currentScriptNodeId: dom.NONE_NODE,
         namedWindowProps: [], eventTargets: [], callbackSlots: [],
+        freeCallbackSlots: [],
         callbackSlotMap: newFastMap[u64, u32](), callbackSlotMapDirty: false,
         idxSyms: [], symIntIdx: [],
         lastCapturedResolve: js_bridge.JS_UNDEF,
@@ -11354,6 +11768,7 @@ fn newWebRuntimeCore(net: net_client.NetClient, pageUrl: &str): WebRuntime {
         evDispatchDepth: 0,
         liveHtmlColls: [],
         domReclaimBits: [],
+        domTraceCtx: [],
         lastDomReclaimGcEpoch: i32(-1),
         lastDomReclaimMajorGc: -1,
         domReclaimNextEst: 6144,
@@ -11493,7 +11908,7 @@ pub fn (rt: mut &WebRuntime) recomputeStylesForFrame(docId: u32, extSheets: &[cs
     env.stylesDirty = false
 }
 pub fn (rt: mut &WebRuntime) recomputeLayoutForFrame(docId: u32, extSheets: &[css_parse.Stylesheet], vpW: float, vpH: float) {
-    if rt.env[0].arena.detachedExposedEst >= 4096 {
+    if rt.env[0].arena.detachedExposedEst >= 4096 || rt.env[0].arena.detachedShadowEst >= 128 {
         maybeReclaimDeadDomNodes(&rt.vm, mut &rt.env[0])
     }
     rt.recomputeStylesForFrame(docId, extSheets, vpW, vpH)
@@ -11652,6 +12067,7 @@ pub fn (rt: mut &WebRuntime) attachParsedDom(
     e.jsEvents = []
     e.eventTargets = []
     e.callbackSlots = []
+    e.freeCallbackSlots = []
     e.callbackSlotMap.clear()
     e.callbackSlotMapDirty = false
     e.perfObsList = []
@@ -12708,9 +13124,15 @@ pub fn (rt: &WebRuntime) retainedFetchBytes(): int {
 
 pub fn (rt: mut &WebRuntime) gcCollect(): js_bridge.GcStats {
     if len(rt.env) > 0 {
+        if rt.env[0].arena.detachedShadowEst > 0 || rt.env[0].arena.detachedExposedEst > 0 {
+            maybeReclaimDeadDomNodesEx(&rt.vm, mut &rt.env[0], true)
+        }
         enterEnv(rt)
         let st = rt.vm.h.collectMajor(nullPtr(), nullPtr())
         leaveEnv(rt)
+        if rt.env[0].arena.detachedShadowEst > 0 || rt.env[0].arena.detachedExposedEst > 0 {
+            maybeReclaimDeadDomNodesEx(&rt.vm, mut &rt.env[0], true)
+        }
         return st
     }
     return rt.vm.h.collectMajor(nullPtr(), nullPtr())
