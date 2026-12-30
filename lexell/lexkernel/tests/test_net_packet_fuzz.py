@@ -332,6 +332,17 @@ pub fn fuzzSetupSockets(st: mut &FuzzState): i32 {
     let _bu6 = st.net.bindSocket6(mut &st.pool, pm, u6, net.ipv6Zero(), PORT_UDP_V6)
     st.udpV6 = u6
 
+    // 9b. Dual-stack UDP reconnect regression: IPv4-mapped connect followed by IPv6 connect
+    // must clear localIp/remoteIp and set SOCK_F_IPV6_WIRE without cross-family confusion.
+    let uDual = st.net.allocSocketV6(mut &st.pool, pm, net.SOCK_KIND_UDP)
+    if uDual < 0 { return -13 }
+    let _du4 = st.net.tcpConnect6(mut &st.pool, pm, uDual, net.ipv6FromV4(PEER_IP), PORT_UDP_V4)
+    if (st.net.sockPtrRo(uDual)[0].sockFlags & net.SOCK_F_IPV6_WIRE) != 0 { return -14 }
+    let _du6 = st.net.tcpConnect6(mut &st.pool, pm, uDual, st.peerIp6, 5355)
+    if st.net.sockPtrRo(uDual)[0].localIp != 0 || st.net.sockPtrRo(uDual)[0].remoteIp != 0 { return -15 }
+    if (st.net.sockPtrRo(uDual)[0].sockFlags & net.SOCK_F_IPV6_WIRE) == 0 { return -16 }
+    st.net.releaseSocket(mut &st.pool, pm, uDual)
+
     // 10. RAW ICMPv4 & ICMPv6 sockets (exercises deliverRawIcmp4/6 + rawEnqueueParts!)
     let r4 = st.net.allocSocketWithKind(mut &st.pool, pm, net.SOCK_KIND_RAW)
     if r4 < 0 { return -11 }
@@ -801,6 +812,39 @@ static void run_deterministic_corpus(uint8_t *buf) {
         buf[66] = 0x50; buf[67] = 0x10;
         put_u32be(buf + 62, i * 2654435761u);
         feed(buf, 74, 1, 6);
+    }
+
+    /* ConfusedTCP / dual-stack cross-family ICMP & SYN-cookie mixup vectors */
+    for (uint32_t ci = 0; ci < 6; ci++) {
+        memset(buf, 0, 256);
+        uint32_t off = build_v4_base(buf, 5, 56, 1, 0); /* ICMPv4 Dest Unreachable / Frag Needed */
+        buf[off + 0] = 3;
+        buf[off + 1] = 4;
+        put_u16be(buf + off + 6, (uint16_t)(68 + ci * 128));
+        /* Embedded quoted IPv4 packet carrying 127.0.0.6 / listener 9090 / 4445 */
+        buf[off + 8] = 0x45;
+        put_u16be(buf + off + 10, 40);
+        buf[off + 17] = 6; /* TCP */
+        memcpy(buf + off + 20, PEER_IP4, 4);
+        buf[off + 24] = 127; buf[off + 25] = 0; buf[off + 26] = 0; buf[off + 27] = 6;
+        put_u16be(buf + off + 28, (uint16_t)(ci & 1 ? 55556 : 55555));
+        put_u16be(buf + off + 30, (uint16_t)(ci == 0 ? 9090 : (ci == 1 ? 9091 : 4445)));
+        feed(buf, off + 48, 0, 4);
+
+        /* ICMPv6 Packet Too Big quoting IPv6/IPv4-mapped endpoints */
+        memset(buf, 0, 256);
+        build_v6_base(buf, 56, 58, 64);
+        buf[54] = 2; /* Packet Too Big */
+        buf[55] = 0;
+        put_u32be(buf + 58, 1280u);
+        buf[62] = 0x60;
+        buf[68] = 6; /* TCP */
+        memcpy(buf + 70, buf + 22, 16);
+        memset(buf + 86, 0, 10); buf[96] = 0xff; buf[97] = 0xff;
+        buf[98] = 127; buf[99] = 0; buf[100] = 0; buf[101] = 6;
+        put_u16be(buf + 102, 55556);
+        put_u16be(buf + 104, 4445);
+        feed(buf, 110, 0, 4);
     }
 
     /* PAWS / timestamp wraparound & overlapping OOO/SACK segment floods */

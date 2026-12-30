@@ -1043,6 +1043,22 @@ fn runStep6(
             pipe.PipeReadResult.ParkCaller        { return 649 }
         }
 
+        // 6f. Stale generation EOF must NOT close a reused pipe slot
+        let staleGen = core0.pipes[0].generation
+        let newGen = staleGen +% 1
+        core0.pipes[0].generation = newGen
+        core0.pipes[0].writeEndClosed = false
+        match core0.pipes[0].onRemoteCloseWriteGen(staleGen) {
+            Some(_) { return 650 }
+            None    {}
+        }
+        if core0.pipes[0].writeEndClosed { return 651 }
+        match core0.pipes[0].onRemoteCloseWriteGen(newGen) {
+            Some(_) { return 652 }
+            None    {}
+        }
+        if !core0.pipes[0].writeEndClosed { return 653 }
+
         rep[REPORT_STAGE_DONE] = 6
         return 0
     }
@@ -6877,6 +6893,109 @@ def main() -> int:
             print(f"FAIL: compiling userspace/lexfsd.c:\n{lexfsd_res.stderr}", file=sys.stderr)
             return 1
         print(f"PASS F1 Host: userspace/lexfsd.c built cleanly ({lexfsd_elf.stat().st_size} bytes)")
+
+        # 3a. Negative / malformed ext4 superblock & extent-tree regression suite against lexfsd.c
+        lexfsd_neg_c = tmpdir / "lexfsd_neg_test.c"
+        lexfsd_neg_c.write_text(
+            '#define main lexfsd_orig_main\n'
+            f'#include "{KERNEL_POC / "userspace" / "lexfsd.c"}"\n'
+            '#undef main\n'
+            '#include <assert.h>\n'
+            'static void make_base_sb(uint8_t *blk0) {\n'
+            '    memset(blk0, 0, 4096);\n'
+            '    uint8_t *sb = blk0 + 1024;\n'
+            '    put32(sb, 0, 64);\n'
+            '    put32(sb, 4, 64);\n'
+            '    put32(sb, 0x18, 2);\n'
+            '    put32(sb, 0x20, 64);\n'
+            '    put32(sb, 0x28, 64);\n'
+            '    put16(sb, 0x38, EXT2_SUPER_MAGIC);\n'
+            '    put32(sb, 0x4C, 1);\n'
+            '    put32(sb, 0x54, 11);\n'
+            '    put16(sb, 0x58, 256);\n'
+            '}\n'
+            'int main(void) {\n'
+            '    char path[] = "/tmp/lexfsd_bad_XXXXXX";\n'
+            '    int fd = mkstemp(path);\n'
+            '    assert(fd >= 0);\n'
+            '    assert(ftruncate(fd, 64 * 4096) == 0);\n'
+            '    g_cache_mb_cfg = 1;\n'
+            '    uint8_t blk0[4096];\n'
+            '    /* 1. Zero blocks_per_group / inodes_per_group / total_inodes */\n'
+            '    const uint32_t offs[3] = {0x20, 0x28, 0x00};\n'
+            '    for (int k = 0; k < 3; k++) {\n'
+            '        make_base_sb(blk0);\n'
+            '        put32(blk0 + 1024, offs[k], 0);\n'
+            '        assert(pwrite(fd, blk0, 4096, 0) == 4096);\n'
+            '        int rc = mount_filesystem(path);\n'
+            '        if (G.dev_fd >= 0) close(G.dev_fd);\n'
+            '        assert(rc == -EINVAL);\n'
+            '    }\n'
+            '    /* 2. Non-power-of-two or oversized inode_size */\n'
+            '    const uint16_t bad_isize[3] = {0, 3, 8192};\n'
+            '    for (int k = 0; k < 3; k++) {\n'
+            '        make_base_sb(blk0);\n'
+            '        put16(blk0 + 1024, 0x58, bad_isize[k]);\n'
+            '        assert(pwrite(fd, blk0, 4096, 0) == 4096);\n'
+            '        int rc = mount_filesystem(path);\n'
+            '        if (G.dev_fd >= 0) close(G.dev_fd);\n'
+            '        assert(rc == -EINVAL);\n'
+            '    }\n'
+            '    /* 3. 64-bit invalid desc_size and blocks <= first_data_block */\n'
+            '    make_base_sb(blk0);\n'
+            '    put32(blk0 + 1024, 0x60, INCOMPAT_64BIT);\n'
+            '    put16(blk0 + 1024, 0xFE, 99);\n'
+            '    assert(pwrite(fd, blk0, 4096, 0) == 4096);\n'
+            '    assert(mount_filesystem(path) == -EINVAL);\n'
+            '    if (G.dev_fd >= 0) close(G.dev_fd);\n'
+            '    make_base_sb(blk0);\n'
+            '    put32(blk0 + 1024, 0x14, 64);\n'
+            '    assert(pwrite(fd, blk0, 4096, 0) == 4096);\n'
+            '    assert(mount_filesystem(path) == -EINVAL);\n'
+            '    if (G.dev_fd >= 0) close(G.dev_fd);\n'
+            '    close(fd);\n'
+            '    unlink(path);\n'
+            '    /* 4. Corrupted extent headers (excess entries, excess depth, uint32 wrap, OOB pblk/child) */\n'
+            '    memset(&G, 0, sizeof(G));\n'
+            '    G.total_blocks = 64;\n'
+            '    G.first_data_block = 0;\n'
+            '    uint8_t eh[60];\n'
+            '    uint32_t run = 0;\n'
+            '    memset(eh, 0, sizeof(eh));\n'
+            '    put16(eh, 0, EXT4_EXT_MAGIC);\n'
+            '    put16(eh, 2, 999); /* > 4 root cap */\n'
+            '    put16(eh, 4, 4);\n'
+            '    put16(eh, 6, 0);\n'
+            '    assert(extent_lookup_node_span(eh, 0, &run) == 0);\n'
+            '    put16(eh, 2, 1);\n'
+            '    put16(eh, 6, 9); /* > max depth 5 */\n'
+            '    assert(extent_lookup_node_span(eh, 0, &run) == 0);\n'
+            '    put16(eh, 6, 0);\n'
+            '    put32(eh + 12, 0, 0xffffff00U);\n'
+            '    put16(eh + 12, 4, 512);\n'
+            '    put32(eh + 12, 8, 10);\n'
+            '    assert(extent_lookup_node_span(eh, 0xffffff10U, &run) == 10ULL + 0x10ULL);\n'
+            '    put32(eh + 12, 8, 5000); /* >= G.total_blocks */\n'
+            '    assert(extent_lookup_node_span(eh, 0xffffff10U, &run) == 0);\n'
+            '    puts("PASS F1-hardening Host: malformed ext4 geometry & extent-tree checks passed");\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        lexfsd_neg_elf = tmpdir / "lexfsd_neg_test.elf"
+        neg_cc = subprocess.run(
+            [
+                musl_gcc, "-static", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+                str(lexfsd_neg_c), "-o", str(lexfsd_neg_elf),
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        if neg_cc.returncode != 0:
+            print(f"FAIL: compiling lexfsd negative test:\n{neg_cc.stderr}", file=sys.stderr)
+            return 1
+        neg_run = subprocess.run([str(lexfsd_neg_elf)], check=False)
+        if neg_run.returncode != 0:
+            print("FAIL: lexfsd negative test failed", file=sys.stderr)
+            return neg_run.returncode
 
         # 3b. Verify the generated syscall compatibility map matches kernel dispatch.
         doc_res = subprocess.run(

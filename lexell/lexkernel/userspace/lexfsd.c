@@ -890,6 +890,7 @@ static int32_t alloc_cache_slot(void) {
 }
 
 static uint8_t *cache_get_ex(uint64_t blk, int for_write, int is_meta, int skip_read, int pin_ro) {
+    if (G.total_blocks > 0 && blk >= G.total_blocks) return NULL;
     int32_t slot = cache_lookup_slot(blk);
     if (slot >= 0) {
         G.cache_hits++;
@@ -1317,9 +1318,12 @@ static int locate_inode(uint32_t ino, uint64_t *out_blk, size_t *out_off) {
     uint64_t itbl = gd_get_blk_ptr(gd, 0x08, 0x28);
     uint64_t byte_off = (uint64_t)local * G.inode_size;
     uint64_t iblk = itbl + (byte_off / 4096ULL);
+    if (itbl < G.first_data_block || iblk < itbl || iblk >= G.total_blocks) return -EIO;
     if (cache_lookup_slot(iblk) < 0) {
         uint64_t itbl_blocks = ((uint64_t)G.inodes_per_group * G.inode_size + 4095ULL) / 4096ULL;
-        cache_prefetch_itable(iblk, itbl + itbl_blocks);
+        uint64_t end_blk = itbl + itbl_blocks;
+        if (end_blk > G.total_blocks) end_blk = G.total_blocks;
+        cache_prefetch_itable(iblk, end_blk);
     }
     *out_blk = iblk;
     *out_off = (size_t)(byte_off % 4096ULL);
@@ -1639,11 +1643,14 @@ static void ext4_idx_set(uint8_t *ei, uint32_t lblk, uint64_t leaf) {
     put16(ei, 10, 0);
 }
 
-static uint64_t extent_lookup_node_span(const uint8_t *hdr, uint32_t lblk, uint32_t *out_run) {
+static uint64_t extent_lookup_node_span_at(const uint8_t *hdr, uint32_t lblk, uint32_t *out_run,
+                                          uint16_t max_entries, int max_depth, int expected_depth) {
     *out_run = 1U;
     if (get16(hdr, 0) != EXT4_EXT_MAGIC) return 0;
     uint16_t entries = get16(hdr, 2);
     uint16_t depth = get16(hdr, 6);
+    if (entries > max_entries || depth > (uint16_t)max_depth) return 0;
+    if (expected_depth >= 0 && (int)depth != expected_depth) return 0;
     if (depth == 0) {
         for (uint16_t i = 0; i < entries; i++) {
             const uint8_t *ee = hdr + 12 + (size_t)i * 12;
@@ -1654,10 +1661,12 @@ static uint64_t extent_lookup_node_span(const uint8_t *hdr, uint32_t lblk, uint3
                 *out_run = eb - lblk;
                 return 0;
             }
-            if (lblk < eb + el) {
-                *out_run = (eb + el) - lblk;
+            if ((uint64_t)lblk < (uint64_t)eb + el) {
+                *out_run = (uint32_t)(((uint64_t)eb + el) - lblk);
                 if (raw_el > 32768U) return 0; /* unwritten extent reads zero */
-                return ext4_extent_pblk(ee) + (lblk - eb);
+                uint64_t pblk = ext4_extent_pblk(ee) + (lblk - eb);
+                if (pblk < G.first_data_block || (G.total_blocks > 0 && pblk >= G.total_blocks)) return 0;
+                return pblk;
             }
         }
         return 0;
@@ -1670,8 +1679,13 @@ static uint64_t extent_lookup_node_span(const uint8_t *hdr, uint32_t lblk, uint3
     }
     if (best < 0) return 0;
     uint64_t child = ext4_idx_leaf(hdr + 12 + (size_t)best * 12);
+    if (child < G.first_data_block || (G.total_blocks > 0 && child >= G.total_blocks)) return 0;
     const uint8_t *cb = blk_get_ro(child);
-    return cb ? extent_lookup_node_span(cb, lblk, out_run) : 0;
+    return cb ? extent_lookup_node_span_at(cb, lblk, out_run, 340U, max_depth, (int)depth - 1) : 0;
+}
+
+static uint64_t extent_lookup_node_span(const uint8_t *hdr, uint32_t lblk, uint32_t *out_run) {
+    return extent_lookup_node_span_at(hdr, lblk, out_run, 4U, 5, -1);
 }
 
 static uint64_t inode_get_block_span(const uint8_t *inop, uint32_t lblk, uint32_t *out_run) {
@@ -1964,6 +1978,7 @@ static void free_all_inode_blocks(uint32_t ino, uint8_t *inop) {
         uint8_t *root = inop + 0x28;
         if (get16(root, 0) == EXT4_EXT_MAGIC) {
             uint16_t entries = get16(root, 2);
+            if (entries > 4U) entries = 4U;
             uint16_t depth = get16(root, 6);
             if (depth == 0) {
                 for (uint16_t i = 0; i < entries; i++) {
@@ -1975,9 +1990,11 @@ static void free_all_inode_blocks(uint32_t ino, uint8_t *inop) {
             } else if (depth == 1) {
                 for (uint16_t i = 0; i < entries; i++) {
                     uint64_t leaf = ext4_idx_leaf(root + 12 + (size_t)i * 12);
+                    if (leaf < G.first_data_block || leaf >= G.total_blocks) continue;
                     const uint8_t *lb = blk_get_ro(leaf);
-                    if (lb && get16(lb, 0) == EXT4_EXT_MAGIC) {
+                    if (lb && get16(lb, 0) == EXT4_EXT_MAGIC && get16(lb, 6) == 0) {
                         uint16_t le = get16(lb, 2);
+                        if (le > 340U) le = 340U;
                         for (uint16_t j = 0; j < le; j++) {
                             const uint8_t *ee = lb + 12 + (size_t)j * 12;
                             uint16_t el = get16(ee, 4) & 0x7fffU;
@@ -3457,6 +3474,7 @@ static int op_truncate_ino_ex(uint32_t ino, uint64_t new_size, int grow_only, in
             uint8_t *root = inop + 0x28;
             if (get16(root, 0) == EXT4_EXT_MAGIC && get16(root, 6) == 0) {
                 uint16_t entries = get16(root, 2);
+                if (entries > 4U) entries = 4U;
                 uint16_t keep_cnt = 0;
                 for (uint16_t i = 0; i < entries; i++) {
                     uint8_t *ee = root + 12 + (size_t)i * 12;
@@ -3479,12 +3497,15 @@ static int op_truncate_ino_ex(uint32_t ino, uint64_t new_size, int grow_only, in
                 put16(root, 2, keep_cnt);
             } else if (get16(root, 0) == EXT4_EXT_MAGIC && get16(root, 6) == 1) {
                 uint16_t idx_cnt = get16(root, 2);
+                if (idx_cnt > 4U) idx_cnt = 4U;
                 uint16_t keep_idx = 0;
                 for (uint16_t i = 0; i < idx_cnt; i++) {
                     uint64_t leaf = ext4_idx_leaf(root + 12 + (size_t)i * 12);
+                    if (leaf < G.first_data_block || leaf >= G.total_blocks) continue;
                     uint8_t *lb = blk_get_meta_rw(leaf);
-                    if (!lb || get16(lb, 0) != EXT4_EXT_MAGIC) continue;
+                    if (!lb || get16(lb, 0) != EXT4_EXT_MAGIC || get16(lb, 6) != 0) continue;
                     uint16_t le = get16(lb, 2);
+                    if (le > 340U) le = 340U;
                     uint16_t keep_le = 0;
                     for (uint16_t j = 0; j < le; j++) {
                         uint8_t *ee = lb + 12 + (size_t)j * 12;
@@ -6169,7 +6190,6 @@ static int mount_filesystem(const char *dev_path) {
     uint32_t rev = get32(sb, 0x4C);
     G.first_ino = (rev >= 1) ? get32(sb, 0x54) : 11U;
     G.inode_size = (rev >= 1) ? get16(sb, 0x58) : 128U;
-    if (G.inode_size < 128U) G.inode_size = 128U;
 
     G.f_compat = (rev >= 1) ? get32(sb, 0x5C) : 0U;
     G.f_incompat = (rev >= 1) ? get32(sb, 0x60) : 0U;
@@ -6178,8 +6198,20 @@ static int mount_filesystem(const char *dev_path) {
     G.is_64bit = (G.f_incompat & INCOMPAT_64BIT) != 0;
     G.total_blocks = get32(sb, 4);
     if (G.is_64bit) G.total_blocks |= ((uint64_t)get32(sb, 0x150) << 32);
-    G.desc_size = (G.is_64bit && get16(sb, 0xFE) >= 64U) ? get16(sb, 0xFE) : 32U;
-    G.groups_count = (uint32_t)((G.total_blocks - G.first_data_block + G.blocks_per_group - 1) / G.blocks_per_group);
+    uint16_t raw_desc_size = get16(sb, 0xFE);
+    G.desc_size = (G.is_64bit && raw_desc_size > 32U) ? raw_desc_size : 32U;
+
+    if (G.blocks_per_group == 0 || G.inodes_per_group == 0 || G.total_inodes == 0 ||
+        G.total_blocks <= G.first_data_block ||
+        G.inode_size < 128U || G.inode_size > 4096U || (G.inode_size & (G.inode_size - 1U)) != 0 ||
+        G.desc_size < 32U || G.desc_size > 4096U || (G.desc_size & (G.desc_size - 1U)) != 0) {
+        return -EINVAL;
+    }
+    uint64_t span_blocks = G.total_blocks - G.first_data_block;
+    uint64_t gc = ((span_blocks - 1ULL) / G.blocks_per_group) + 1ULL;
+    if (gc == 0 || gc > 0x7fffffffULL) return -EINVAL;
+    G.groups_count = (uint32_t)gc;
+    if (gd_block_for(G.groups_count - 1U) >= G.total_blocks) return -EINVAL;
 
     G.has_extents = (G.f_incompat & INCOMPAT_EXTENTS) != 0;
     G.has_csum = (G.f_ro_compat & RO_COMPAT_METADATA_CSUM) != 0;
