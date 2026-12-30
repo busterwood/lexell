@@ -956,7 +956,39 @@ fn resolvePathFull(
 
 type ResolvedParentBase = value record {
     parentVino: u32
+    parentPath: str
     base: str
+}
+
+fn sanitizeNewRegFileMode(fs: mut &bread.BtrfsFs, c: &ReqCreds, parentVino: u32, reqMode: u32): Result[u32, int] {
+    var m = reqMode & u32(0xfff)
+    let pSt = try mapFsErr(fs.statVino(parentVino))
+    if (pSt.mode & u32(0x400)) != u32(0) &&
+       c.uid != u32(0) && !c.hasGid(pSt.gid) &&
+       (m & u32(0x408)) == u32(0x408) {
+        m = m & (~u32(0x400))
+    }
+    return Ok(m)
+}
+
+fn stripRegPrivBitsMode(mode: u32): u32 {
+    if (mode & fmt.S_IFMT) != fmt.S_IFREG {
+        return mode
+    }
+    var m = mode & (~u32(0x800))
+    if (m & u32(0x408)) == u32(0x408) {
+        m = m & (~u32(0x400))
+    }
+    return m
+}
+
+fn maybeStripRegPrivBits(fs: mut &bread.BtrfsFs, vino: u32, curMode: u32): Result[bool, int] {
+    let nextMode = stripRegPrivBitsMode(curMode)
+    if nextMode == curMode {
+        return Ok(false)
+    }
+    try mapFsErr(fs.chmodVino(vino, nextMode & u32(0xfff)))
+    return Ok(true)
 }
 
 fn resolveParentAndBase(
@@ -1005,7 +1037,7 @@ fn resolveParentAndBase(
     if (pSt.mode & fmt.S_IFMT) != fmt.S_IFDIR {
         return Err(-ENOTDIR)
     }
-    return Ok(ResolvedParentBase{parentVino: pVino, base: base})
+    return Ok(ResolvedParentBase{parentVino: pVino, parentPath: parentPath, base: base})
 }
 
 // ---------------------------------------------------------------- SHM Metadata & Statfs Writers
@@ -1146,7 +1178,7 @@ fn extractSlotPath(sh: ptr, hdrPathOff: int, pagePtr: ptr, version: u32, rawLen:
 fn hasCallerCreds(op: u32, flags: u32): bool {
     if op == OP_FLOCK || op == OP_FCNTL_LK || op == OP_CLOSE_INODE ||
        op == OP_FS_PROC_EXIT || op == OP_FS_CANCEL_WAIT ||
-       op == OP_READ || op == OP_WRITE || op == OP_SHUTDOWN ||
+       op == OP_READ || op == OP_SHUTDOWN ||
        op == OP_GET_CACHE_PAGES || op == OP_SHRINK_CACHE ||
        op == OP_SYNC || op == OP_POLL {
         return false
@@ -1157,8 +1189,15 @@ fn hasCallerCreds(op: u32, flags: u32): bool {
     return true
 }
 
+fn hasSuppGidsInHdr(op: u32, flags: u32): bool {
+    if op == OP_WRITE {
+        return false
+    }
+    return hasCallerCreds(op, flags)
+}
+
 fn extractSuppGids(sh: ptr, op: u32, flags: u32): []u32 {
-    if !hasCallerCreds(op, flags) { return [] }
+    if !hasSuppGidsInHdr(op, flags) { return [] }
     let sc = rawGetI64(sh, 56)
     if sc <= 0 || sc > 16 { return [] }
     let rIno  = rawGetU32(sh, 64)
@@ -1316,34 +1355,113 @@ fn (d: mut &DaemonCtx) dispatchOp(
                 if (flags & O_DIRECTORY_FL) == u32(0) && len(p1) > 0 && p1[len(p1) - 1] == '/' {
                     return Err(-EISDIR)
                 }
-                let pb = try resolveParentAndBase(mut &d.fs, creds, &mp, p2, anchorInMnt, p1, resolveFlags)
-                match d.fs.lookupOneInDir(pb.parentVino, &pb.base) {
-                    Err(e) {
-                        if e != fmt.BtrfsError.NotFound {
-                            return Err(-e.errno())
-                        }
-                        try checkMutatedRc(dacCheckVino(mut &d.fs, creds, pb.parentVino, u32(3)))
-                        let nv = if (flags & O_DIRECTORY_FL) != u32(0) {
-                            try mapFsErr(d.fs.mkdirAt(pb.parentVino, &pb.base, mode & u32(0xfff), creds.uid, creds.gid))
-                        } else {
-                            try mapFsErr(d.fs.createFileAt(pb.parentVino, &pb.base, mode & u32(0xfff), creds.uid, creds.gid, true))
-                        }
-                        vino = nv
-                        createdNew = true
-                        try checkMutatedRc(d.noteMutated(u64(0), false))
+                var startDev: u64 = u64(0)
+                if (resolveFlags & u32(0x01)) != u32(0) {
+                    let startV = try resolvePathFull(mut &d.fs, creds, &mp, p2, anchorInMnt, "", true, resolveFlags)
+                    startDev = (try mapFsErr(d.fs.statVino(startV))).stDev
+                }
+                var curCreatePath = p1.clone()
+                var curAnchorInMnt = anchorInMnt
+                var hops = 0
+                while true {
+                    if len(curCreatePath) >= LEXFS_PATH_MAX {
+                        return Err(-ENAMETOOLONG)
                     }
-                    Ok(foundVino) {
-                        if (flags & O_EXCL_FL) != u32(0) {
-                            return Err(-EEXIST)
+                    if len(curCreatePath) > 0 && curCreatePath[len(curCreatePath) - 1] == '/' {
+                        match resolvePathFull(mut &d.fs, creds, &mp, p2, curAnchorInMnt, &curCreatePath, true, resolveFlags) {
+                            Ok(ev) {
+                                vino = ev
+                                break
+                            }
+                            Err(rc) {
+                                if rc == -ENOENT && (flags & O_DIRECTORY_FL) == u32(0) {
+                                    return Err(-EISDIR)
+                                }
+                                return Err(rc)
+                            }
                         }
-                        let fSt = try mapFsErr(d.fs.statVino(foundVino))
-                        if (fSt.mode & fmt.S_IFMT) == fmt.S_IFLNK {
+                    }
+                    let pb = try resolveParentAndBase(mut &d.fs, creds, &mp, p2, curAnchorInMnt, &curCreatePath, resolveFlags)
+                    match d.fs.lookupOneInDir(pb.parentVino, &pb.base) {
+                        Err(e) {
+                            if e != fmt.BtrfsError.NotFound {
+                                return Err(-e.errno())
+                            }
+                            try checkMutatedRc(dacCheckVino(mut &d.fs, creds, pb.parentVino, u32(3)))
+                            var nv: u32 = u32(0)
+                            if (flags & O_DIRECTORY_FL) != u32(0) {
+                                nv = try mapFsErr(d.fs.mkdirAt(pb.parentVino, &pb.base, mode & u32(0xfff), creds.uid, creds.gid))
+                            } else {
+                                let cleanM = try sanitizeNewRegFileMode(mut &d.fs, creds, pb.parentVino, mode)
+                                nv = try mapFsErr(d.fs.createFileAt(pb.parentVino, &pb.base, cleanM, creds.uid, creds.gid, true))
+                            }
+                            vino = nv
+                            createdNew = true
+                            try checkMutatedRc(d.noteMutated(u64(0), false))
+                            break
+                        }
+                        Ok(foundVino) {
+                            if hops == 0 && (flags & O_EXCL_FL) != u32(0) {
+                                return Err(-EEXIST)
+                            }
+                            let trc = traverseCheckVino(mut &d.fs, creds, pb.parentVino)
+                            if trc != 0 {
+                                return Err(trc)
+                            }
+                            let fSt = try mapFsErr(d.fs.statVino(foundVino))
+                            if (resolveFlags & u32(0x01)) != u32(0) && fSt.stDev != startDev {
+                                return Err(-EXDEV)
+                            }
+                            if (fSt.mode & fmt.S_IFMT) != fmt.S_IFLNK {
+                                vino = foundVino
+                                break
+                            }
                             if !follow || (resolveFlags & u32(0x04)) != u32(0) {
                                 return Err(-ELOOP)
                             }
-                            vino = try resolvePathFull(mut &d.fs, creds, &mp, p2, anchorInMnt, p1, true, resolveFlags)
-                        } else {
-                            vino = foundVino
+                            hops += 1
+                            if hops > 32 {
+                                return Err(-ELOOP)
+                            }
+                            let tgtBytes = try mapFsErr(d.fs.readlinkVino(foundVino))
+                            let tgt = strFromBytes(&tgtBytes)
+                            if len(tgt) == 0 {
+                                return Err(-ENOENT)
+                            }
+                            if tgt[0] == '/' {
+                                if (resolveFlags & u32(0x09)) != u32(0) {
+                                    return Err(-EXDEV)
+                                }
+                                if (resolveFlags & u32(0x10)) != u32(0) && curAnchorInMnt {
+                                    var relInRoot = tgt.clone()
+                                    while len(relInRoot) > 0 && relInRoot[0] == '/' {
+                                        relInRoot = strings.substr(&relInRoot, 1, len(relInRoot))
+                                    }
+                                    if len(relInRoot) == 0 {
+                                        vino = try resolvePathFull(mut &d.fs, creds, &mp, p2, curAnchorInMnt, "", true, resolveFlags)
+                                        break
+                                    }
+                                    curCreatePath = relInRoot
+                                } else {
+                                    match stripMountPrefix(&mp, &tgt) {
+                                        Some(relTgt) {
+                                            if len(relTgt) == 0 {
+                                                vino = bread.BTRFS_MOUNT_ROOT_VINO
+                                                break
+                                            }
+                                            curCreatePath = relTgt
+                                            curAnchorInMnt = false
+                                        }
+                                        None { return Err(-ENOENT) }
+                                    }
+                                }
+                            } else {
+                                curCreatePath = if len(pb.parentPath) > 0 {
+                                    pb.parentPath + "/" + tgt
+                                } else {
+                                    tgt
+                                }
+                            }
                         }
                     }
                 }
@@ -1397,6 +1515,9 @@ fn (d: mut &DaemonCtx) dispatchOp(
                 }
                 if !isOpath && (flags & O_TRUNC_FL) != u32(0) && (flags & u32(3)) != u32(0) {
                     try mapFsErr(d.fs.truncateVino(vino, u64(0)))
+                    if creds.uid != u32(0) {
+                        let _sp = try maybeStripRegPrivBits(mut &d.fs, vino, st0.mode)
+                    }
                     try checkMutatedRc(d.noteMutated(u64(0), false))
                 }
             } else {
@@ -1491,6 +1612,9 @@ fn (d: mut &DaemonCtx) dispatchOp(
             copyOut(mut &srcBuf, srcPtr, 0, takeLen)
         }
         let wrote = try mapFsErr(d.fs.writeVino(reqIno, writeOff, &srcBuf))
+        if wrote > 0 && creds.uid != u32(0) {
+            let _sp = try maybeStripRegPrivBits(mut &d.fs, reqIno, stBefore.mode)
+        }
         let forceOut = (flags & LEXFS_SLOT_F_WRITE_OUT) != u32(0)
         try checkMutatedRc(d.noteMutated(u64(wrote), forceOut))
         let stAfter = try mapFsErr(d.fs.statVino(reqIno))
@@ -1518,6 +1642,9 @@ fn (d: mut &DaemonCtx) dispatchOp(
         if (flags & u32(2)) != u32(0) {
             if mode == u32(0) || mode == u32(1) || mode == u32(3) {
                 try mapFsErr(d.fs.fallocateVino(vino, mode, offset, length))
+                if creds.uid != u32(0) {
+                    let _sp = try maybeStripRegPrivBits(mut &d.fs, vino, st.mode)
+                }
                 try checkMutatedRc(d.noteMutated(u64(0), false))
                 return Ok(Unit{})
             }
@@ -1539,6 +1666,9 @@ fn (d: mut &DaemonCtx) dispatchOp(
                     cur += u64(w)
                     zAdded += u64(w)
                 }
+                if creds.uid != u32(0) {
+                    let _sp = try maybeStripRegPrivBits(mut &d.fs, vino, st.mode)
+                }
                 try checkMutatedRc(d.noteMutated(zAdded, false))
                 return Ok(Unit{})
             }
@@ -1550,6 +1680,9 @@ fn (d: mut &DaemonCtx) dispatchOp(
             return Ok(Unit{})
         }
         try mapFsErr(d.fs.truncateVino(vino, length))
+        if creds.uid != u32(0) {
+            let _sp = try maybeStripRegPrivBits(mut &d.fs, vino, st.mode)
+        }
         try checkMutatedRc(d.noteMutated(u64(0), false))
         return Ok(Unit{})
     }
@@ -1591,15 +1724,19 @@ fn (d: mut &DaemonCtx) dispatchOp(
 
     if op == OP_UNLINK {
         if len(p1) == 0 { return Err(-EISDIR) }
+        let p1Slash = p1[len(p1) - 1] == '/'
         let mp = d.mountPoint.clone()
         let pb = try resolveParentAndBase(mut &d.fs, creds, &mp, "", false, p1, u32(0))
         try checkMutatedRc(dacCheckVino(mut &d.fs, creds, pb.parentVino, u32(3)))
         let tVino = try mapFsErr(d.fs.lookupOneInDir(pb.parentVino, &pb.base))
-        try checkMutatedRc(stickyCheck(mut &d.fs, creds, pb.parentVino, tVino))
         let tSt = try mapFsErr(d.fs.statVino(tVino))
         if (tSt.mode & fmt.S_IFMT) == fmt.S_IFDIR {
             return Err(-EISDIR)
         }
+        if p1Slash {
+            return Err(-ENOTDIR)
+        }
+        try checkMutatedRc(stickyCheck(mut &d.fs, creds, pb.parentVino, tVino))
         let deferUnlink = tSt.nlink == u32(1) && (flags & u32(0x400)) != u32(0)
         if deferUnlink {
             let _p = d.fs.openFdPinAdd(tVino)
@@ -1726,7 +1863,9 @@ fn (d: mut &DaemonCtx) dispatchOp(
         if (rflags & (~u32(3))) != u32(0) || (rflags & u32(3)) == u32(3) {
             return Err(-EINVAL)
         }
-        if p1 == p2 { return Ok(Unit{}) }
+        let p1Slash = len(p1) > 0 && p1[len(p1) - 1] == '/'
+        let p2Slash = len(p2) > 0 && p2[len(p2) - 1] == '/'
+        if p1 == p2 && !p1Slash { return Ok(Unit{}) }
         let mp = d.mountPoint.clone()
         let opb = try resolveParentAndBase(mut &d.fs, creds, &mp, "", false, p1, u32(0))
         try checkMutatedRc(dacCheckVino(mut &d.fs, creds, opb.parentVino, u32(3)))
@@ -1735,21 +1874,31 @@ fn (d: mut &DaemonCtx) dispatchOp(
         try checkMutatedRc(dacCheckVino(mut &d.fs, creds, npb.parentVino, u32(3)))
 
         let oldVino = try mapFsErr(d.fs.lookupOneInDir(opb.parentVino, &opb.base))
-        try checkMutatedRc(stickyCheck(mut &d.fs, creds, opb.parentVino, oldVino))
         let oldSt = try mapFsErr(d.fs.statVino(oldVino))
+        let oldIsDir = (oldSt.mode & fmt.S_IFMT) == fmt.S_IFDIR
+        if p1Slash && !oldIsDir {
+            return Err(-ENOTDIR)
+        }
+        try checkMutatedRc(stickyCheck(mut &d.fs, creds, opb.parentVino, oldVino))
 
         var dstVinoOpt: Option[u32] = None
         var dstStOpt: Option[bread.BtrfsStat] = None
         match d.fs.lookupOneInDir(npb.parentVino, &npb.base) {
             Ok(dv) {
-                try checkMutatedRc(stickyCheck(mut &d.fs, creds, npb.parentVino, dv))
                 let dstSt = try mapFsErr(d.fs.statVino(dv))
+                if p2Slash && (dstSt.mode & fmt.S_IFMT) != fmt.S_IFDIR {
+                    return Err(-ENOTDIR)
+                }
+                try checkMutatedRc(stickyCheck(mut &d.fs, creds, npb.parentVino, dv))
                 dstVinoOpt = Some(dv)
                 dstStOpt = Some(dstSt)
             }
             Err(e) {
                 if e != fmt.BtrfsError.NotFound {
                     return Err(-e.errno())
+                }
+                if p2Slash && !oldIsDir {
+                    return Err(-ENOTDIR)
                 }
             }
         }
@@ -1824,6 +1973,16 @@ fn (d: mut &DaemonCtx) dispatchOp(
              dacCheckStat(creds, &oldSt, u32(6))) {
             return Err(-EPERM)
         }
+        if len(p2) > 0 && p2[len(p2) - 1] == '/' {
+            var stripped = p2.clone()
+            while len(stripped) > 1 && stripped[len(stripped) - 1] == '/' {
+                stripped = strings.substr(&stripped, 0, len(stripped) - 1)
+            }
+            match resolvePathFull(mut &d.fs, creds, &mp, "", false, &stripped, false, u32(0)) {
+                Ok(_)  { return Err(-EEXIST) }
+                Err(_) { return Err(-ENOENT) }
+            }
+        }
         let npb = try resolveParentAndBase(mut &d.fs, creds, &mp, "", false, p2, u32(0))
         try checkMutatedRc(dacCheckVino(mut &d.fs, creds, npb.parentVino, u32(3)))
         try mapFsErr(d.fs.linkAt(oldVino, npb.parentVino, &npb.base))
@@ -1845,7 +2004,11 @@ fn (d: mut &DaemonCtx) dispatchOp(
         if creds.uid != u32(0) && creds.uid != st.uid {
             return Err(-EPERM)
         }
-        try mapFsErr(d.fs.chmodVino(vino, mode & u32(0xfff)))
+        var effMode = mode & u32(0xfff)
+        if creds.uid != u32(0) && !creds.hasGid(st.gid) {
+            effMode = effMode & (~u32(0x400))
+        }
+        try mapFsErr(d.fs.chmodVino(vino, effMode))
         try checkMutatedRc(d.noteMutated(u64(0), false))
         return Ok(Unit{})
     }
@@ -1874,6 +2037,9 @@ fn (d: mut &DaemonCtx) dispatchOp(
         let effUid = if newUid == u32(0xffff_ffff) { st.uid } else { newUid }
         let effGid = if newGid == u32(0xffff_ffff) { st.gid } else { newGid }
         try mapFsErr(d.fs.chownVino(vino, effUid, effGid))
+        if newUid != u32(0xffff_ffff) || newGid != u32(0xffff_ffff) {
+            let _sp = try maybeStripRegPrivBits(mut &d.fs, vino, st.mode)
+        }
         try checkMutatedRc(d.noteMutated(u64(0), false))
         return Ok(Unit{})
     }
@@ -1917,6 +2083,16 @@ fn (d: mut &DaemonCtx) dispatchOp(
             return Err(if rawL2 > 4095 { -ENAMETOOLONG } else { -ENOENT })
         }
         let mp = d.mountPoint.clone()
+        if len(p1) > 0 && p1[len(p1) - 1] == '/' {
+            var stripped = p1.clone()
+            while len(stripped) > 1 && stripped[len(stripped) - 1] == '/' {
+                stripped = strings.substr(&stripped, 0, len(stripped) - 1)
+            }
+            match resolvePathFull(mut &d.fs, creds, &mp, "", false, &stripped, false, u32(0)) {
+                Ok(_)  { return Err(-EEXIST) }
+                Err(_) { return Err(-ENOENT) }
+            }
+        }
         let pb = try resolveParentAndBase(mut &d.fs, creds, &mp, "", false, p1, u32(0))
         try checkMutatedRc(dacCheckVino(mut &d.fs, creds, pb.parentVino, u32(3)))
         let _sv = try mapFsErr(d.fs.symlinkAt(pb.parentVino, &pb.base, p2, creds.uid, creds.gid))
@@ -1974,14 +2150,20 @@ fn (d: mut &DaemonCtx) dispatchOp(
         }
         let pb = try resolveParentAndBase(mut &d.fs, creds, &mp, "", false, p1, u32(0))
         try checkMutatedRc(dacCheckVino(mut &d.fs, creds, pb.parentVino, u32(3)))
-        let nmode = ftype | (mode & u32(0xfff))
+        let cleanPerm = if ftype == fmt.S_IFREG {
+            try sanitizeNewRegFileMode(mut &d.fs, creds, pb.parentVino, mode)
+        } else {
+            mode & u32(0xfff)
+        }
+        let nmode = ftype | cleanPerm
         let rdev = if op == OP_MKNOD_SOCK { u64(0) } else { offset }
         let nino = try mapFsErr(d.fs.mknodAt(pb.parentVino, &pb.base, nmode, rdev, creds.uid, creds.gid))
+        let nSt = try mapFsErr(d.fs.statVino(nino))
         rawPutU32(sh, 64, nino)
-        rawPutU32(sh, 68, nmode)
+        rawPutU32(sh, 68, nSt.mode)
         rawPutU64(sh, 72, u64(0))
         rawPutU32(sh, 80, u32(1))
-        rawPutU64(sh, 88, (u64(creds.gid) << 32) | u64(creds.uid))
+        rawPutU64(sh, 88, (u64(nSt.gid) << 32) | u64(nSt.uid))
         try checkMutatedRc(d.noteMutated(u64(0), false))
         return Ok(Unit{})
     }

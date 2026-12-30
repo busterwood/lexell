@@ -344,6 +344,35 @@ const PR_GET_NO_NEW_PRIVS: u64 = 39
 const PR_SET_VMA: u64          = 0x5356_4d41
 const TIMER_ABSTIME: u64       = 1
 
+fn rawPathDotTailKind(raw: &[byte]): int {
+    var end = len(raw)
+    while end > 0 && raw[end - 1] == byte('/') {
+        end -= 1
+    }
+    if end == 0 { return 0 }
+    var start = end
+    while start > 0 && raw[start - 1] != byte('/') {
+        start -= 1
+    }
+    let clen = end - start
+    if clen == 1 && raw[start] == byte('.') { return 1 }
+    if clen == 2 && raw[start] == byte('.') && raw[start + 1] == byte('.') { return 2 }
+    return 0
+}
+
+fn maybePreserveReqTrailingSlash(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, req: mut &lexfs.LexFsReq, isSecond: bool) {
+    let rawLen = int(core.lastRawPathLen)
+    if rawLen <= 0 { return }
+    let rawBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(2) * 4096, 4096)
+    if rawBuf[rawLen - 1] != byte('/') { return }
+    let tmp = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(1) * 4096, 4096)
+    let plen = lexfs.readReqPath(pm, req, isSecond, tmp)
+    if plen > 0 && plen + 1 < 4096 && tmp[plen - 1] != byte('/') {
+        tmp[plen] = byte('/')
+        let _ = lexfs.setReqPath(mut &core.pool, pm, req, isSecond, &tmp[0 .. plen + 1])
+    }
+}
+
 fn tryPrepareLexFsPath(
     core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, dirfdU64: u64,
     pathVa: u64, followLast: bool, outReq: mut &lexfs.LexFsReq, isSecond: bool,
@@ -3105,6 +3134,8 @@ fn tryDispatchLexFsOpen(
             lexfs.freeReqPaths(mut &core.pool, pm, mut &reqSl[0])
             return Some(~u64(20)) // -EISDIR
         }
+    } else if (flags & fdops.O_CREAT) == 0 {
+        maybePreserveReqTrailingSlash(core, pm, mut &reqSl[0], false)
     }
     let rawPerm = u32(mode & 0x0fff)
     let isOPath = (flags & fdops.O_PATH) != 0
@@ -3200,6 +3231,7 @@ fn dispatchLexFsStat(
         return if isStatx { fdops.sysStatx(core, pm, idx, dirfdU64, pathVa, flags, outVa) }
                else { fdops.sysStatPath(core, pm, idx, dirfdU64, pathVa, outVa, flags) }
     }
+    maybePreserveReqTrailingSlash(core, pm, mut &reqSl[0], false)
     reqSl[0].reqKind = if isStatx { lexfs.REQ_STATX } else { lexfs.REQ_STAT }
     reqSl[0].op = lexfs.OP_STAT; reqSl[0].flags = if (flags & 0x100) != 0 { 1 } else { 0 }; reqSl[0].userVa = outVa
     reqSl[0].arg1 = (u64(core.tcbPtrRo(idx)[0].egid) << 32) | u64(core.tcbPtrRo(idx)[0].euid)
@@ -3245,6 +3277,23 @@ fn dispatchLexFsSimplePath(
     if reqKind == lexfs.REQ_ACCESS && (mode & ~u64(7)) != 0 {
         lexfs.freeReqPaths(mut &core.pool, pm, mut &reqSl[0])
         core.tcbPtr(idx)[0].regs.rax = ~u64(21); proc.resumeActiveSlot(core, idx)
+    }
+    if (reqKind == lexfs.REQ_UNLINK || reqKind == lexfs.REQ_RMDIR) && core.lastRawPathLen > 0 {
+        let isRmdir = reqKind == lexfs.REQ_RMDIR || (flags & fdops.AT_REMOVEDIR) != 0
+        let rawBuf = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(2) * 4096, 4096)
+        let dotKind = rawPathDotTailKind(&rawBuf[0..int(core.lastRawPathLen)])
+        if dotKind != 0 {
+            lexfs.freeReqPaths(mut &core.pool, pm, mut &reqSl[0])
+            if isRmdir {
+                core.tcbPtr(idx)[0].regs.rax = if dotKind == 1 { ~u64(21) } else { ~u64(38) }
+            } else {
+                core.tcbPtr(idx)[0].regs.rax = ~u64(20)
+            }
+            proc.resumeActiveSlot(core, idx)
+        }
+        if !isRmdir {
+            maybePreserveReqTrailingSlash(core, pm, mut &reqSl[0], false)
+        }
     }
     reqSl[0].reqKind = reqKind; reqSl[0].op = op; reqSl[0].flags = u32(flags & 0xffff_ffff)
     reqSl[0].mode = u32(mode & 0x0fff); reqSl[0].length = extra; reqSl[0].userVa = userVa
@@ -3572,8 +3621,26 @@ fn dispatchLexFsTwoPath(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, rx
     var lid2: byte = 0
     let r1 = tryPrepareLexFsPath(core, pm, idx, oldDirfd, oldPathVa, op == lexfs.OP_LINK && (flags & 0x400) != 0, mut &reqSl[0], false, mut &lid1)
     if r1 < 0 { lexfs.freeReqPaths(mut &core.pool, pm, mut &reqSl[0]); core.tcbPtr(idx)[0].regs.rax = u64(0) -% u64(-r1); proc.resumeActiveSlot(core, idx) }
+    var p1DotKind = 0
+    if r1 > 0 && op == lexfs.OP_RENAME && core.lastRawPathLen > 0 {
+        let rawBuf1 = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(2) * 4096, 4096)
+        p1DotKind = rawPathDotTailKind(&rawBuf1[0..int(core.lastRawPathLen)])
+        if p1DotKind == 0 {
+            maybePreserveReqTrailingSlash(core, pm, mut &reqSl[0], false)
+        }
+    }
     let r2 = tryPrepareLexFsPath(core, pm, idx, newDirfd, newPathVa, false, mut &reqSl[0], true, mut &lid2)
     if r2 < 0 { lexfs.freeReqPaths(mut &core.pool, pm, mut &reqSl[0]); core.tcbPtr(idx)[0].regs.rax = u64(0) -% u64(-r2); proc.resumeActiveSlot(core, idx) }
+    var p2DotKind = 0
+    if r2 > 0 && core.lastRawPathLen > 0 {
+        if op == lexfs.OP_RENAME {
+            let rawBuf2 = arch.virtSliceMut[byte](core.hhdmBase + core.pathScratchPhys + u64(2) * 4096, 4096)
+            p2DotKind = rawPathDotTailKind(&rawBuf2[0..int(core.lastRawPathLen)])
+        }
+        if p2DotKind == 0 {
+            maybePreserveReqTrailingSlash(core, pm, mut &reqSl[0], true)
+        }
+    }
     if r1 == 0 && r2 == 0 {
         lexfs.freeReqPaths(mut &core.pool, pm, mut &reqSl[0])
         core.tcbPtr(idx)[0].regs.rax = if op == lexfs.OP_LINK { ~u64(0) } else { fdops.sysRename(core, pm, idx, oldDirfd, oldPathVa, newDirfd, newPathVa, flags) }
@@ -3582,6 +3649,11 @@ fn dispatchLexFsTwoPath(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, rx
     if r1 != r2 || lid1 != lid2 {
         lexfs.freeReqPaths(mut &core.pool, pm, mut &reqSl[0])
         core.tcbPtr(idx)[0].regs.rax = ~u64(17)
+        proc.resumeActiveSlot(core, idx)
+    }
+    if op == lexfs.OP_RENAME && (p1DotKind != 0 || p2DotKind != 0) {
+        lexfs.freeReqPaths(mut &core.pool, pm, mut &reqSl[0])
+        core.tcbPtr(idx)[0].regs.rax = ~u64(15) // -EBUSY
         proc.resumeActiveSlot(core, idx)
     }
     reqSl[0].reqKind = lexfs.REQ_RENAME; reqSl[0].op = op

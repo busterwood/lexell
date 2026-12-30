@@ -2965,7 +2965,7 @@ static int resolve_rel_dir(const char *rel, uint32_t *out_ino) {
 }
 
 static int resolve_path_openat2_step(const char *anchor_rel, int anchor_in_mnt, const char *start_rel, const char *path, int follow_last, uint32_t resolve_flags, uint32_t *out_ino, int depth) {
-    if (depth > 8) return -ELOOP;
+    if (depth > 32) return -ELOOP;
     size_t orig_len = strlen(path);
     int trailing_slash = (orig_len > 0 && path[orig_len - 1] == '/');
     int anchor_depth = anchor_in_mnt ? count_rel_depth(anchor_rel) : -1;
@@ -2988,6 +2988,7 @@ static int resolve_path_openat2_step(const char *anchor_rel, int anchor_in_mnt, 
         if (trc != 0) return trc;
         const char *slash = strchr(p, '/');
         size_t clen = slash ? (size_t)(slash - p) : strlen(p);
+        if (clen > 255U) return -ENAMETOOLONG;
         int is_last = (slash == NULL) || (*(slash + 1) == '\0');
         while (slash && *slash == '/') slash++;
         if (slash && *slash == '\0') is_last = 1;
@@ -3122,7 +3123,7 @@ static int resolve_parent_and_base_openat2(const char *anchor_rel, int anchor_in
 }
 
 static int resolve_path_ex(const char *path, int follow_last, uint32_t *out_ino, int depth) {
-    if (depth > 8) return -ELOOP;
+    if (depth > 32) return -ELOOP;
     size_t orig_len = strlen(path);
     int trailing_slash = (orig_len > 0 && path[orig_len - 1] == '/');
     uint32_t cur = EXT2_ROOT_INO;
@@ -3137,6 +3138,7 @@ static int resolve_path_ex(const char *path, int follow_last, uint32_t *out_ino,
         if (trc != 0) return trc;
         const char *slash = strchr(p, '/');
         size_t clen = slash ? (size_t)(slash - p) : strlen(p);
+        if (clen > 255U) return -ENAMETOOLONG;
         int is_last = (slash == NULL) || (*(slash + 1) == '\0');
         while (slash && *slash == '/') slash++;
         if (slash && *slash == '\0') is_last = 1;
@@ -3412,6 +3414,53 @@ static int dir_is_empty(uint32_t dir_ino) {
         }
     }
     return 1;
+}
+
+static void ext4_apply_parent_sgid(uint32_t p_ino, uint16_t *io_mode, uint32_t *out_gid) {
+    uint32_t gid = g_req_gid;
+    uint64_t pib = 0; size_t pio = 0;
+    if (p_ino != 0 && locate_inode(p_ino, &pib, &pio) == 0) {
+        const uint8_t *pip = blk_get_ro(pib);
+        if (pip) {
+            uint16_t pmode = get16(pip + pio, 0);
+            if (pmode & 02000U) {
+                gid = inode_get_gid(pip + pio);
+                if ((*io_mode & EXT2_S_IFMT) == EXT2_S_IFDIR) {
+                    *io_mode |= 02000U;
+                } else if (((*io_mode & EXT2_S_IFMT) == EXT2_S_IFREG) &&
+                           ((*io_mode & 02010U) == 02010U) &&
+                           g_req_uid != 0U && !ext4_has_gid(gid)) {
+                    *io_mode &= (uint16_t)~02000U;
+                }
+            }
+        }
+    }
+    *out_gid = gid;
+}
+
+static void ext4_strip_reg_priv_bits_inop(uint8_t *inop) {
+    uint16_t m = get16(inop, 0);
+    if ((m & EXT2_S_IFMT) != EXT2_S_IFREG) return;
+    uint16_t next = (uint16_t)(m & ~04000U);
+    if ((next & 02010U) == 02010U) next = (uint16_t)(next & ~02000U);
+    if (next != m) put16(inop, 0, next);
+}
+
+static void ext4_strip_reg_priv_bits_ino(uint32_t ino) {
+    uint64_t ib = 0; size_t io = 0;
+    if (locate_inode(ino, &ib, &io) != 0) return;
+    const uint8_t *ip_ro = blk_get_ro(ib);
+    if (!ip_ro) return;
+    uint16_t m = get16(ip_ro + io, 0);
+    if ((m & EXT2_S_IFMT) != EXT2_S_IFREG) return;
+    uint16_t next = (uint16_t)(m & ~04000U);
+    if ((next & 02010U) == 02010U) next = (uint16_t)(next & ~02000U);
+    if (next == m) return;
+    uint8_t *ip = blk_get_meta_rw(ib);
+    if (!ip) return;
+    put16(ip + io, 0, next);
+    put32(ip + io, 0x0C, ++G.now_ts);
+    inode_update_csum(ino, ip + io);
 }
 
 static void init_new_inode(uint8_t *inop, uint16_t mode, uint16_t nlink, uint32_t gen) {
@@ -3838,6 +3887,9 @@ static int op_write_ino(
     }
     put32(inop, 0x0C, ++G.now_ts); /* ctime */
     put32(inop, 0x10, G.now_ts);   /* mtime */
+    if (done > 0 && g_req_uid != 0U) {
+        ext4_strip_reg_priv_bits_inop(inop);
+    }
     inode_update_csum_ex(ino, inop, allocated_or_extended);
     if (meta_hdr) {
         meta_hdr->resp_ino      = ino;
@@ -3851,6 +3903,9 @@ static int op_write_ino(
 }
 
 static int create_file_in_dir(uint32_t p_ino, const char *base, uint16_t mode, uint32_t *out_ino) {
+    uint16_t eff_mode = EXT2_S_IFREG | (mode & 0x0fffU);
+    uint32_t eff_gid = g_req_gid;
+    ext4_apply_parent_sgid(p_ino, &eff_mode, &eff_gid);
     uint32_t nino = alloc_inode(0);
     if (!nino) return -ENOSPC;
     uint64_t iblk = 0; size_t ioff = 0;
@@ -3858,7 +3913,8 @@ static int create_file_in_dir(uint32_t p_ino, const char *base, uint16_t mode, u
     if (rc != 0) { free_inode(nino, 0); return rc; }
     uint8_t *ip = blk_get_meta_rw(iblk);
     if (!ip) { free_inode(nino, 0); return -EIO; }
-    init_new_inode(ip + ioff, EXT2_S_IFREG | (mode & 0x0fffU), 1, 1);
+    init_new_inode(ip + ioff, eff_mode, 1, 1);
+    inode_set_gid(ip + ioff, eff_gid);
     inode_update_csum(nino, ip + ioff);
     rc = dir_add_entry(p_ino, nino, base, EXT2_FT_REG_FILE);
     if (rc != 0) { free_inode(nino, 0); return rc; }
@@ -4625,11 +4681,15 @@ static int create_dir_in_dir(uint32_t p_ino, const char *base, uint16_t mode, ui
     put32(db, 12, p_ino); put16(db, 16, (uint16_t)(lim - 12)); db[18] = 2; db[19] = EXT2_FT_DIR; db[20] = '.'; db[21] = '.';
     dirblk_update_csum(nino, 1, db);
 
+    uint16_t eff_dmode = EXT2_S_IFDIR | (mode & 0x0fffU);
+    uint32_t eff_dgid = g_req_gid;
+    ext4_apply_parent_sgid(p_ino, &eff_dmode, &eff_dgid);
     uint64_t iblk = 0; size_t ioff = 0;
     locate_inode(nino, &iblk, &ioff);
     uint8_t *ip = blk_get_meta_rw(iblk);
     uint8_t *ninop = ip + ioff;
-    init_new_inode(ninop, EXT2_S_IFDIR | (mode & 0x0fffU), 2, 1);
+    init_new_inode(ninop, eff_dmode, 2, 1);
+    inode_set_gid(ninop, eff_dgid);
     inode_set_size(ninop, 4096);
     put32(ninop, 0x1C, 8);
     if (get32(ninop, 0x20) & EXT4_EXTENTS_FL) {
@@ -4811,19 +4871,30 @@ static void handle_request_inner(
             if (!(hdr->flags & O_DIRECTORY) && p1[0] != '\0' && p1[strlen(p1) - 1] == '/') {
                 hdr->resp_status = -EISDIR; return;
             }
-            uint32_t p_ino = 0; char base[256];
-            if (resolve_flags != 0U) {
-                rc = resolve_parent_and_base_openat2(anchor_rel, anchor_in_mnt, p1, resolve_flags, &p_ino, base, sizeof(base));
-            } else {
-                rc = resolve_parent_and_base(p1, &p_ino, base, sizeof(base));
-            }
-            if (rc != 0) { hdr->resp_status = rc; return; }
-            size_t blen = strlen(base);
-            if (blen == 0 || (blen == 1 && base[0] == '.') || (blen == 2 && base[0] == '.' && base[1] == '.')) {
-                rc = (resolve_flags != 0U)
-                    ? resolve_path_openat2_step(anchor_rel, anchor_in_mnt, anchor_in_mnt ? anchor_rel : "", p1, follow, resolve_flags, &ino, 0)
-                    : resolve_path_ex(p1, follow, &ino, 0);
-            } else {
+            char cur_cpath[LEXFS_PATH_MAX];
+            size_t init_l = strlen(p1);
+            if (init_l >= sizeof(cur_cpath)) { hdr->resp_status = -ENAMETOOLONG; return; }
+            memcpy(cur_cpath, p1, init_l + 1);
+            int cur_anc_in_mnt = anchor_in_mnt;
+            int hops = 0;
+            for (;;) {
+                size_t cpl = strlen(cur_cpath);
+                if (cpl > 0 && cur_cpath[cpl - 1] == '/') {
+                    rc = (resolve_flags != 0U)
+                        ? resolve_path_openat2_step(anchor_rel, cur_anc_in_mnt, cur_anc_in_mnt ? anchor_rel : "", cur_cpath, 1, resolve_flags, &ino, 0)
+                        : resolve_path_ex(cur_cpath, 1, &ino, 0);
+                    if (rc == -ENOENT && !(hdr->flags & O_DIRECTORY)) rc = -EISDIR;
+                    if (rc != 0) { hdr->resp_status = rc; return; }
+                    break;
+                }
+                uint32_t p_ino = 0; char base[256];
+                if (resolve_flags != 0U) {
+                    rc = resolve_parent_and_base_openat2(anchor_rel, cur_anc_in_mnt, cur_cpath, resolve_flags, &p_ino, base, sizeof(base));
+                } else {
+                    rc = resolve_parent_and_base(cur_cpath, &p_ino, base, sizeof(base));
+                }
+                if (rc != 0) { hdr->resp_status = rc; return; }
+                size_t blen = strlen(base);
                 rc = dir_lookup_one(p_ino, base, blen, &ino);
                 if (rc == -ENOENT) {
                     rc = ext4_dac_check_ino(g_req_uid, g_req_gid, p_ino, 3U);
@@ -4836,23 +4907,66 @@ static void handle_request_inner(
                     if (rc != 0) { hdr->resp_status = rc; return; }
                     if (mark_tx_dirty() != 0) { hdr->resp_status = -EIO; return; }
                     created_new = 1;
-                } else if (rc == 0) {
-                    if (hdr->flags & O_EXCL) { hdr->resp_status = -EEXIST; return; }
-                    uint64_t sib = 0; size_t sio = 0;
-                    locate_inode(ino, &sib, &sio);
-                    const uint8_t *sip = blk_get_ro(sib);
-                    if (!sip) { hdr->resp_status = -EIO; return; }
-                    if ((get16(sip + sio, 0) & EXT2_S_IFMT) == EXT2_S_IFLNK) {
-                        if (!follow) { hdr->resp_status = -ELOOP; return; }
-                        if (resolve_flags & 0x04U) { hdr->resp_status = -ELOOP; return; }
-                        rc = (resolve_flags != 0U)
-                            ? resolve_path_openat2_step(anchor_rel, anchor_in_mnt, anchor_in_mnt ? anchor_rel : "", p1, 1, resolve_flags, &ino, 0)
-                            : resolve_path_ex(p1, 1, &ino, 0);
-                        if (rc != 0) { hdr->resp_status = rc; return; }
+                    break;
+                }
+                if (rc != 0) { hdr->resp_status = rc; return; }
+                if (hops == 0 && (hdr->flags & O_EXCL)) { hdr->resp_status = -EEXIST; return; }
+                int trc = ext4_traverse_check_ino(g_req_uid, g_req_gid, p_ino);
+                if (trc != 0) { hdr->resp_status = trc; return; }
+                uint64_t sib = 0; size_t sio = 0;
+                locate_inode(ino, &sib, &sio);
+                const uint8_t *sip = blk_get_ro(sib);
+                if (!sip) { hdr->resp_status = -EIO; return; }
+                if ((get16(sip + sio, 0) & EXT2_S_IFMT) != EXT2_S_IFLNK) {
+                    break;
+                }
+                if (!follow || (resolve_flags & 0x04U)) { hdr->resp_status = -ELOOP; return; }
+                if (++hops > 32) { hdr->resp_status = -ELOOP; return; }
+                char tgt[LEXFS_PATH_MAX]; size_t tlen = 0;
+                rc = read_symlink_target(ino, tgt, sizeof(tgt), &tlen);
+                if (rc != 0) { hdr->resp_status = rc; return; }
+                if (tlen == 0) { hdr->resp_status = -ENOENT; return; }
+                char next_cpath[LEXFS_PATH_MAX];
+                if (tgt[0] == '/') {
+                    if (resolve_flags & 0x09U) { hdr->resp_status = -EXDEV; return; }
+                    if ((resolve_flags & 0x10U) && cur_anc_in_mnt) {
+                        const char *t = tgt;
+                        while (*t == '/') t++;
+                        if (*t == '\0') {
+                            rc = resolve_path_openat2_step(anchor_rel, cur_anc_in_mnt, cur_anc_in_mnt ? anchor_rel : "", "", 1, resolve_flags, &ino, 0);
+                            if (rc != 0) { hdr->resp_status = rc; return; }
+                            break;
+                        }
+                        snprintf(next_cpath, sizeof(next_cpath), "%s", t);
+                    } else {
+                        size_t mplen = strlen(g_mount_point);
+                        const char *t = tgt;
+                        if (mplen > 1 && strncmp(t, g_mount_point, mplen) == 0 && t[mplen] == '/') {
+                            t += mplen + 1;
+                        } else if (mplen > 1 && strcmp(t, g_mount_point) == 0) {
+                            ino = EXT2_ROOT_INO;
+                            break;
+                        } else {
+                            hdr->resp_status = -ENOENT;
+                            return;
+                        }
+                        snprintf(next_cpath, sizeof(next_cpath), "%s", t);
+                        cur_anc_in_mnt = 0;
                     }
                 } else {
-                    hdr->resp_status = rc; return;
+                    char par_copy[LEXFS_PATH_MAX];
+                    snprintf(par_copy, sizeof(par_copy), "%s", cur_cpath);
+                    char *sl = strrchr(par_copy, '/');
+                    int nfmt = 0;
+                    if (sl) {
+                        *sl = '\0';
+                        nfmt = snprintf(next_cpath, sizeof(next_cpath), "%s/%s", par_copy, tgt);
+                    } else {
+                        nfmt = snprintf(next_cpath, sizeof(next_cpath), "%s", tgt);
+                    }
+                    if (nfmt < 0 || (size_t)nfmt >= sizeof(next_cpath)) { hdr->resp_status = -ENAMETOOLONG; return; }
                 }
+                snprintf(cur_cpath, sizeof(cur_cpath), "%s", next_cpath);
             }
         } else {
             rc = (resolve_flags != 0U)
@@ -4893,6 +5007,7 @@ static void handle_request_inner(
                 if (hdr->flags & O_DIRECTORY) { hdr->resp_status = -ENOTDIR; return; }
                 if (!is_opath && (hdr->flags & O_TRUNC) && ((hdr->flags & 3U) != 0)) {
                     op_truncate_ino(ino, 0);
+                    if (g_req_uid != 0U) ext4_strip_reg_priv_bits_ino(ino);
                     if (mark_tx_dirty() != 0) { hdr->resp_status = -EIO; return; }
                 }
             } else {
@@ -4975,10 +5090,12 @@ static void handle_request_inner(
             int changed = 0;
             if (fmode == 0U) {
                 rc = op_truncate_ino_ex(ino, end_off, 1, &changed);
+                if (rc == 0 && g_req_uid != 0U) { ext4_strip_reg_priv_bits_ino(ino); changed = 1; }
                 if (rc != 0) hdr->resp_status = rc;
                 else if (changed && mark_tx_dirty() != 0) hdr->resp_status = -EIO;
             } else if (fmode == 1U) {
-                hdr->resp_status = 0;
+                if (g_req_uid != 0U) { ext4_strip_reg_priv_bits_ino(ino); if (mark_tx_dirty() != 0) hdr->resp_status = -EIO; }
+                else hdr->resp_status = 0;
             } else if (fmode == 3U || fmode == 0x10U || fmode == 0x11U) {
                 static uint8_t zbuf[4096];
                 if (fmode == 0x10U && end_off > cur_sz) {
@@ -4997,6 +5114,7 @@ static void handle_request_inner(
                     cur += (uint64_t)w;
                     changed = 1;
                 }
+                if (g_req_uid != 0U) { ext4_strip_reg_priv_bits_ino(ino); changed = 1; }
                 if (changed && mark_tx_dirty() != 0) hdr->resp_status = -EIO;
             } else {
                 hdr->resp_status = -EOPNOTSUPP;
@@ -5006,6 +5124,10 @@ static void handle_request_inner(
         int changed = 0;
         int grow_only = (hdr->flags & 1U) != 0;
         int rc = op_truncate_ino_ex(ino, hdr->length, grow_only, &changed);
+        if (rc == 0 && !grow_only && g_req_uid != 0U) {
+            ext4_strip_reg_priv_bits_ino(ino);
+            changed = 1;
+        }
         if (rc != 0) hdr->resp_status = rc;
         else if (changed && mark_tx_dirty() != 0) hdr->resp_status = -EIO;
         break;
@@ -5069,6 +5191,7 @@ static void handle_request_inner(
     }
     case OP_UNLINK: {
         if (p1[0] == '\0') { hdr->resp_status = -EISDIR; return; }
+        int p1_slash = (p1[strlen(p1) - 1] == '/');
         uint32_t p_ino = 0; char base[256];
         int rc = resolve_parent_and_base(p1, &p_ino, base, sizeof(base));
         if (rc != 0) { hdr->resp_status = rc; return; }
@@ -5077,13 +5200,14 @@ static void handle_request_inner(
         uint32_t t_ino = 0;
         rc = dir_lookup_one(p_ino, base, strlen(base), &t_ino);
         if (rc != 0) { hdr->resp_status = rc; return; }
-        rc = ext4_sticky_check(g_req_uid, p_ino, t_ino);
-        if (rc != 0) { hdr->resp_status = rc; return; }
         uint64_t tib = 0; size_t tio = 0;
         locate_inode(t_ino, &tib, &tio);
         const uint8_t *tip_ro = blk_get_ro(tib);
         uint16_t t_mode = get16(tip_ro + tio, 0);
         if ((t_mode & EXT2_S_IFMT) == EXT2_S_IFDIR) { hdr->resp_status = -EISDIR; return; }
+        if (p1_slash) { hdr->resp_status = -ENOTDIR; return; }
+        rc = ext4_sticky_check(g_req_uid, p_ino, t_ino);
+        if (rc != 0) { hdr->resp_status = rc; return; }
         dir_remove_entry(p_ino, base);
         uint8_t *tip = blk_get_meta_rw(tib);
         uint16_t nl = get16(tip + tio, 0x1A);
@@ -5218,7 +5342,9 @@ static void handle_request_inner(
     case OP_RENAME: {
         uint32_t rflags = hdr->flags & ~0x400U;
         if ((rflags & ~3U) != 0U || (rflags & 3U) == 3U) { hdr->resp_status = -EINVAL; return; }
-        if (strcmp(p1, p2) == 0) return;
+        int p1_slash = (p1[0] != '\0' && p1[strlen(p1) - 1] == '/');
+        int p2_slash = (p2[0] != '\0' && p2[strlen(p2) - 1] == '/');
+        if (strcmp(p1, p2) == 0 && !p1_slash) return;
         uint32_t op_ino = 0, np_ino = 0; char obase[256], nbase[256];
         int rc = resolve_parent_and_base(p1, &op_ino, obase, sizeof(obase));
         if (rc != 0) { hdr->resp_status = rc; return; }
@@ -5231,12 +5357,13 @@ static void handle_request_inner(
         uint32_t old_ino = 0;
         rc = dir_lookup_one(op_ino, obase, strlen(obase), &old_ino);
         if (rc != 0) { hdr->resp_status = rc; return; }
-        rc = ext4_sticky_check(g_req_uid, op_ino, old_ino);
-        if (rc != 0) { hdr->resp_status = rc; return; }
         uint64_t oib = 0; size_t oio = 0;
         locate_inode(old_ino, &oib, &oio);
         uint16_t omode = get16(blk_get_ro(oib) + oio, 0);
         int old_is_dir = (omode & EXT2_S_IFMT) == EXT2_S_IFDIR;
+        if (p1_slash && !old_is_dir) { hdr->resp_status = -ENOTDIR; return; }
+        rc = ext4_sticky_check(g_req_uid, op_ino, old_ino);
+        if (rc != 0) { hdr->resp_status = rc; return; }
         uint8_t ftype = mode_to_ext2_ft(omode);
 
         if (old_is_dir) {
@@ -5253,6 +5380,15 @@ static void handle_request_inner(
         uint32_t new_ino = 0;
         uint32_t replaced_info = 0;
         int has_dst = (dir_lookup_one(np_ino, nbase, strlen(nbase), &new_ino) == 0);
+        if (has_dst && p2_slash) {
+            uint64_t nib_c = 0; size_t nio_c = 0;
+            locate_inode(new_ino, &nib_c, &nio_c);
+            if ((get16(blk_get_ro(nib_c) + nio_c, 0) & EXT2_S_IFMT) != EXT2_S_IFDIR) {
+                hdr->resp_status = -ENOTDIR; return;
+            }
+        } else if (!has_dst && p2_slash && !old_is_dir) {
+            hdr->resp_status = -ENOTDIR; return;
+        }
         if (rflags & 2U) {
             if (!has_dst) { hdr->resp_status = -ENOENT; return; }
             if (new_ino == old_ino) return;
@@ -5361,6 +5497,14 @@ static void handle_request_inner(
                 inode_set_size(nip + nio, 0);
                 inode_update_csum(new_ino, nip + nio);
                 free_inode(new_ino, new_is_dir);
+                if (new_is_dir) {
+                    uint64_t np_ib = 0; size_t np_io = 0;
+                    locate_inode(np_ino, &np_ib, &np_io);
+                    uint8_t *np_ip = blk_get_meta_rw(np_ib);
+                    uint16_t np_nl = get16(np_ip + np_io, 0x1A);
+                    if (np_nl > 1U) put16(np_ip + np_io, 0x1A, (uint16_t)(np_nl - 1U));
+                    inode_update_csum(np_ino, np_ip + np_io);
+                }
             }
         }
         rc = dir_add_entry(np_ino, old_ino, nbase, ftype);
@@ -5410,6 +5554,17 @@ static void handle_request_inner(
             hdr->resp_status = -EPERM;
             return;
         }
+        if (p2[0] != '\0' && p2[strlen(p2) - 1] == '/') {
+            char stripped[LEXFS_PATH_MAX];
+            size_t sl = strlen(p2);
+            if (sl >= sizeof(stripped)) sl = sizeof(stripped) - 1;
+            memcpy(stripped, p2, sl);
+            while (sl > 1 && stripped[sl - 1] == '/') sl--;
+            stripped[sl] = '\0';
+            uint32_t ex = 0;
+            hdr->resp_status = (resolve_path_ex(stripped, 0, &ex, 0) == 0) ? -EEXIST : -ENOENT;
+            return;
+        }
         rc = resolve_parent_and_base(p2, &np_ino, nbase, sizeof(nbase));
         if (rc != 0) { hdr->resp_status = rc; return; }
         rc = ext4_dac_check_ino(g_req_uid, g_req_gid, np_ino, 3U);
@@ -5449,7 +5604,11 @@ static void handle_request_inner(
         uint8_t *ip = blk_get_meta_rw(ib);
         if (!ip) { hdr->resp_status = -EIO; return; }
         uint16_t old_m = get16(ip + io, 0);
-        put16(ip + io, 0, (old_m & EXT2_S_IFMT) | ((uint16_t)hdr->mode & 0x0fffU));
+        uint16_t req_m = (uint16_t)hdr->mode & 0x0fffU;
+        if (g_req_uid != 0U && !ext4_has_gid(inode_get_gid(ip + io))) {
+            req_m &= (uint16_t)~02000U;
+        }
+        put16(ip + io, 0, (old_m & EXT2_S_IFMT) | req_m);
         put32(ip + io, 0x0C, ++G.now_ts);
         inode_update_csum(ino, ip + io);
         if (mark_tx_dirty() != 0) hdr->resp_status = -EIO;
@@ -5532,6 +5691,9 @@ static void handle_request_inner(
         if (!ip) { hdr->resp_status = -EIO; return; }
         if (new_uid != 0xffffffffU) inode_set_uid(ip + io, new_uid);
         if (new_gid != 0xffffffffU) inode_set_gid(ip + io, new_gid);
+        if (new_uid != 0xffffffffU || new_gid != 0xffffffffU) {
+            ext4_strip_reg_priv_bits_inop(ip + io);
+        }
         put32(ip + io, 0x0C, ++G.now_ts);
         inode_update_csum(ino, ip + io);
         if (mark_tx_dirty() != 0) hdr->resp_status = -EIO;
@@ -5539,6 +5701,17 @@ static void handle_request_inner(
     }
     case OP_SYMLINK: {
         if (l2 > 4095) { hdr->resp_status = -ENAMETOOLONG; return; }
+        if (p1[0] != '\0' && p1[strlen(p1) - 1] == '/') {
+            char stripped[LEXFS_PATH_MAX];
+            size_t sl = strlen(p1);
+            if (sl >= sizeof(stripped)) sl = sizeof(stripped) - 1;
+            memcpy(stripped, p1, sl);
+            while (sl > 1 && stripped[sl - 1] == '/') sl--;
+            stripped[sl] = '\0';
+            uint32_t ex = 0;
+            hdr->resp_status = (resolve_path_ex(stripped, 0, &ex, 0) == 0) ? -EEXIST : -ENOENT;
+            return;
+        }
         uint32_t p_ino = 0; char base[256];
         int rc = resolve_parent_and_base(p1, &p_ino, base, sizeof(base));
         if (rc != 0) { hdr->resp_status = rc; return; }
@@ -5548,13 +5721,17 @@ static void handle_request_inner(
         if (dir_lookup_one(p_ino, base, strlen(base), &existing) == 0) {
             hdr->resp_status = -EEXIST; return;
         }
+        uint16_t sym_mode = EXT2_S_IFLNK | 0777U;
+        uint32_t sym_gid = g_req_gid;
+        ext4_apply_parent_sgid(p_ino, &sym_mode, &sym_gid);
         uint32_t nino = alloc_inode(0);
         if (!nino) { hdr->resp_status = -ENOSPC; return; }
         uint64_t ib = 0; size_t io = 0;
         locate_inode(nino, &ib, &io);
         uint8_t *ip = blk_get_meta_rw(ib);
         uint8_t *inop = ip + io;
-        init_new_inode(inop, EXT2_S_IFLNK | 0777U, 1, 1);
+        init_new_inode(inop, sym_mode, 1, 1);
+        inode_set_gid(inop, sym_gid);
         inode_set_size(inop, l2);
         if (l2 <= 60) {
             memcpy(inop + 0x28, p2, l2);
@@ -5609,6 +5786,9 @@ static void handle_request_inner(
         if (dir_lookup_one(p_ino, base, blen, &existing) == 0) {
             hdr->resp_status = -EEXIST; return;
         }
+        uint16_t nmode = ftype | ((uint16_t)hdr->mode & 0x0fffU);
+        uint32_t ngid = g_req_gid;
+        ext4_apply_parent_sgid(p_ino, &nmode, &ngid);
         uint32_t nino = alloc_inode(0);
         if (!nino) { hdr->resp_status = -ENOSPC; return; }
         uint64_t ib = 0; size_t io = 0;
@@ -5616,8 +5796,8 @@ static void handle_request_inner(
         uint8_t *ip = blk_get_meta_rw(ib);
         if (!ip) { free_inode(nino, 0); hdr->resp_status = -EIO; return; }
         uint8_t *inop = ip + io;
-        uint16_t nmode = ftype | ((uint16_t)hdr->mode & 0x0fffU);
         init_new_inode(inop, nmode, 1, 1);
+        inode_set_gid(inop, ngid);
         if (ftype == EXT2_S_IFCHR || ftype == EXT2_S_IFBLK) {
             uint64_t rdev = hdr->offset;
             uint32_t maj = (uint32_t)((rdev >> 8) & 0xfffULL) | ((uint32_t)(rdev >> 32) & ~0xfffU);
@@ -5639,7 +5819,7 @@ static void handle_request_inner(
         hdr->resp_mode = nmode;
         hdr->resp_size = 0;
         hdr->resp_nlink = 1;
-        hdr->resp_next_cursor = ((uint64_t)g_req_gid << 32) | (uint64_t)g_req_uid;
+        hdr->resp_next_cursor = ((uint64_t)ngid << 32) | (uint64_t)g_req_uid;
         if (mark_tx_dirty() != 0) hdr->resp_status = -EIO;
         break;
     }
@@ -5658,6 +5838,9 @@ static void handle_request_inner(
         if (dir_lookup_one(p_ino, base, blen, &existing) == 0) {
             hdr->resp_status = -EEXIST; return;
         }
+        uint16_t smode = EXT2_S_IFSOCK | ((uint16_t)hdr->mode & 0x0fffU);
+        uint32_t sgid = g_req_gid;
+        ext4_apply_parent_sgid(p_ino, &smode, &sgid);
         uint32_t nino = alloc_inode(0);
         if (!nino) { hdr->resp_status = -ENOSPC; return; }
         uint64_t ib = 0; size_t io = 0;
@@ -5665,8 +5848,8 @@ static void handle_request_inner(
         uint8_t *ip = blk_get_meta_rw(ib);
         if (!ip) { free_inode(nino, 0); hdr->resp_status = -EIO; return; }
         uint8_t *inop = ip + io;
-        uint16_t smode = EXT2_S_IFSOCK | ((uint16_t)hdr->mode & 0x0fffU);
         init_new_inode(inop, smode, 1, 1);
+        inode_set_gid(inop, sgid);
         inode_update_csum(nino, inop);
         rc = dir_add_entry(p_ino, nino, base, EXT2_FT_SOCK);
         if (rc != 0) {
@@ -5678,7 +5861,7 @@ static void handle_request_inner(
         hdr->resp_mode = smode;
         hdr->resp_size = 0;
         hdr->resp_nlink = 1;
-        hdr->resp_next_cursor = ((uint64_t)g_req_gid << 32) | (uint64_t)g_req_uid;
+        hdr->resp_next_cursor = ((uint64_t)sgid << 32) | (uint64_t)g_req_uid;
         if (mark_tx_dirty() != 0) hdr->resp_status = -EIO;
         break;
     }
