@@ -443,6 +443,7 @@ const L2_LD_OV_PTR: byte        = 139 // a = ptrNode (REP_PTR), b = minCapWords,
 const L2_LD_ARGUMENTS: byte     = 140 // -> REP_VAL (inline Nursery bump alloc from [RBX-16]/[RBX+8..], cold SLOW_LD_ARGUMENTS)
 const L2_SELECT: byte           = 141 // a = condBool (REP_BOOL), b = tVal, c = fVal -> branchless cmovcc select!
 const L2_INTRINSIC: byte        = 142 // a = intrId, b = argStart, c = argc, imm64 = rawArgOff, aux = snapId -> REP_VAL (GC safepoint!)
+const L2_CLAMP_F64: byte        = 143 // a = xF64, b = edgeF64 (low/high), c = innerBoundF64 (high/low), imm64 = 0(lt+min)/1(gt+max) -> REP_F64 (exact IEEE-754!)
 
 const CMP_EQ: int = 0
 const CMP_NE: int = 1
@@ -1258,7 +1259,7 @@ fn classifyStElemValKind(g: &L2Graph, valId: int): int {
 
 // ---------------------------------------------------------------- Declarative OpInfo Table
 
-const MAX_L2_OP: int = 143
+const MAX_L2_OP: int = 144
 
 const IN_A: byte     = 1
 const IN_B: byte     = 2
@@ -1300,7 +1301,7 @@ const L2_OP_INPUTS: []byte = [
     IN_A, IN_A | IN_B, IN_EXTRA, IN_A, IN_EXTRA, IN_A, IN_A, IN_A, IN_A, IN_A,
     IN_A | IN_B, IN_A | IN_B, IN_B, IN_A | IN_C, IN_A, IN_A, IN_A, IN_A | IN_B, IN_A | IN_B, IN_EXTRA,
     IN_A | IN_B, IN_A | IN_B | IN_C, IN_A, IN_A, IN_A | IN_B, IN_A | IN_B,
-    0, IN_A, 0, IN_A, 0, IN_A | IN_B | IN_C, IN_EXTRA
+    0, IN_A, 0, IN_A, 0, IN_A | IN_B | IN_C, IN_EXTRA, IN_A | IN_B | IN_C
 ]
 
 const L2_OP_PROPS: []u16 = [
@@ -1349,7 +1350,8 @@ const L2_OP_PROPS: []u16 = [
     OPF_DEOPT | OPF_READS_MEM | OPF_REMAT,
     OPF_CALL | OPF_SAFEPOINT | OPF_DEOPT | OPF_ALLOC | OPF_READS_MEM,
     OPF_PURE,
-    OPF_CALL | OPF_SAFEPOINT | OPF_DEOPT | OPF_READS_MEM | OPF_WRITES_MEM | OPF_ALLOC
+    OPF_CALL | OPF_SAFEPOINT | OPF_DEOPT | OPF_READS_MEM | OPF_WRITES_MEM | OPF_ALLOC,
+    OPF_PURE
 ]
 
 const L2_OP_NAMES: []str = [
@@ -1370,7 +1372,7 @@ const L2_OP_NAMES: []str = [
     "CALL_CLOSURE", "CHECK_SHAPE_POLY", "CALL_METH_NAT", "CHECK_CLOSURE_FN", "CMP_SHAPE_POLY", "COPY_F64", "COPY_I32", "ROR_I32",
     "NEW_ARR_LEN", "CHECK_NE_PTR", "CHECK_EQ_GLOBAL", "ST_PROP_SLOW", "CHECK_NAT_FN", "SWITCH", "PARSE_INT", "ADD_VAL",
     "LD_ELEM_VAL", "TAIL_CALL_DIRECT", "CMP_VAL_ORD", "ST_ELEM_VAL", "LD_PROP_COLD",
-    "TYPEOF", "IN", "INSTANCEOF", "SB_END", "FOR_IN_KEYS", "NEW_REGEXP", "LD_OV_PTR", "LD_ARGUMENTS", "SELECT", "INTRINSIC"
+    "TYPEOF", "IN", "INSTANCEOF", "SB_END", "FOR_IN_KEYS", "NEW_REGEXP", "LD_OV_PTR", "LD_ARGUMENTS", "SELECT", "INTRINSIC", "CLAMP_F64"
 ]
 
 fn opInputs(op: byte): byte {
@@ -18208,6 +18210,74 @@ fn runOptimizePass(snap: mut &L2VmSnap, ctx: &L2JitCtx, g: mut &L2Graph, allowAr
                 }
                 anyBranchFolded = true
             }
+            // Phase 78: Collapse branchy `b2Clamp` (`x < low ? low : min(x, high)` / `low > x ? low : min(x, high)` and max mirror)
+            // into branchless exact IEEE-754 `L2_CLAMP_F64` (`vcmpsd` + `vminsd`/`vmaxsd` + `vblendvpd`).
+            for b in 0..nb {
+                let ns = &g.blocks[b].nodes
+                if len(ns) == 0 { continue }
+                let termId = ns[len(ns) - 1]
+                let tNd = g.nodes[termId]
+                var lhs = i32(-1); var rhs = i32(-1); var ck = -1; var tBlk = -1; var fBlk = -1
+                if tNd.op == L2_BRANCH_CMP_F64 {
+                    lhs = tNd.a; rhs = tNd.b
+                    let pack = int(tNd.c)
+                    ck = (pack >> 24) & 0xFF; tBlk = (pack >> 12) & 0xFFF; fBlk = pack & 0xFFF
+                } else if tNd.op == L2_BRANCH && tNd.a >= i32(0) {
+                    let cNd = g.nodes[int(tNd.a)]
+                    if cNd.op == L2_CMP_F64 && (cNd.flags & NF_DEAD) == u16(0) {
+                        lhs = cNd.a; rhs = cNd.b; ck = int(cNd.c); tBlk = int(tNd.b); fBlk = int(tNd.c)
+                    }
+                }
+                if (ck != CMP_LT && ck != CMP_GT) || lhs < i32(0) || rhs < i32(0) || lhs == rhs { continue }
+                if g.nodes[int(lhs)].rep != REP_F64 || g.nodes[int(rhs)].rep != REP_F64 { continue }
+                if tBlk < 0 || fBlk < 0 || tBlk == fBlk || tBlk >= nb || fBlk >= nb { continue }
+                if len(g.blocks[tBlk].preds) != 1 || len(g.blocks[fBlk].preds) != 1 { continue }
+                var merge = -1; var edgePred = -1; var mmPred = -1
+                if l2IsEmptyJmpBlock(g, b, tBlk, g.blocks[fBlk].succ0) && g.blocks[tBlk].succ0 == g.blocks[fBlk].succ0 && g.blocks[fBlk].succ1 < 0 {
+                    merge = g.blocks[tBlk].succ0; edgePred = tBlk; mmPred = fBlk
+                } else { continue }
+                if merge <= 0 || merge == b || len(g.blocks[merge].preds) != 2 || len(g.blocks[merge].phis) != 1 { continue }
+                let pid = g.blocks[merge].phis[0]; let pnd = g.nodes[pid]
+                if pnd.op != L2_PHI || (pnd.flags & NF_DEAD) != u16(0) || pnd.rep != REP_F64 || int(pnd.b) != 2 { continue }
+                var mmId = -1; var liveCnt = 0
+                for ni in 0..len(g.blocks[mmPred].nodes) {
+                    let id = g.blocks[mmPred].nodes[ni]
+                    let nd = g.nodes[id]
+                    if nd.op == L2_NOP || (nd.flags & NF_DEAD) != u16(0) || nd.op == L2_JMP { continue }
+                    liveCnt += 1; mmId = id
+                }
+                if liveCnt != 1 || mmId < 0 || g.nodes[mmId].op != L2_MINMAX_F64 { continue }
+                let mmNd = g.nodes[mmId]
+                let mmC = int(mmNd.c)
+                if mmC != 2 && mmC != 3 { continue }
+                var piE = -1; var piM = -1
+                if g.blocks[merge].preds[0] == edgePred { piE = 0; piM = 1 }
+                else if g.blocks[merge].preds[1] == edgePred { piE = 1; piM = 0 }
+                else { continue }
+                let pStart = int(pnd.a)
+                let vE = g.phiArgs[pStart + piE]; let vM = int(g.phiArgs[pStart + piM])
+                if vM != mmId { continue }
+                let x = mmNd.a; let bound = mmNd.b
+                var isMaxMode = false
+                if mmC == 2 && ((ck == CMP_LT && lhs == x && rhs == vE) || (ck == CMP_GT && lhs == vE && rhs == x)) {
+                    isMaxMode = false
+                } else if mmC == 3 && ((ck == CMP_GT && lhs == x && rhs == vE) || (ck == CMP_LT && lhs == vE && rhs == x)) {
+                    isMaxMode = true
+                } else { continue }
+                let newId = g.addNode(b, L2_CLAMP_F64, REP_F64, NF_PURE, x, vE, bound, 0, if isMaxMode { u64(1) } else { u64(0) })
+                insertBeforeTerm(g, b, int(newId))
+                if pid < len(mmRepl) { mmRepl[pid] = newId; anyMm = true }
+                g.nodes[pid].op = L2_NOP; g.nodes[pid].flags = NF_DEAD
+                g.nodes[termId].op = L2_JMP; g.nodes[termId].a = i32(merge); g.nodes[termId].b = i32(0); g.nodes[termId].c = i32(0)
+                g.blocks[b].succ0 = merge; g.blocks[b].succ1 = -1
+                g.blocks[merge].preds = [b]
+                g.blocks[merge].phis = []
+                for ni in 0..len(g.blocks[tBlk].nodes) { let d = g.blocks[tBlk].nodes[ni]; g.nodes[d].op = L2_NOP; g.nodes[d].flags = NF_DEAD }
+                g.blocks[tBlk].nodes = []; g.blocks[tBlk].preds = []; g.blocks[tBlk].succ0 = -1; g.blocks[tBlk].succ1 = -1; idom[tBlk] = -1
+                for ni in 0..len(g.blocks[fBlk].nodes) { let d = g.blocks[fBlk].nodes[ni]; g.nodes[d].op = L2_NOP; g.nodes[d].flags = NF_DEAD }
+                g.blocks[fBlk].nodes = []; g.blocks[fBlk].preds = []; g.blocks[fBlk].succ0 = -1; g.blocks[fBlk].succ1 = -1; idom[fBlk] = -1
+                anyBranchFolded = true
+            }
             if anyMm { replaceNodeRefs(g, &mmRepl) }
         }
         // Wave 79B: Boolean-PHI Jump Threading (`if (a || b)` / `if (a && b)` across inlined predicates!):
@@ -25485,6 +25555,7 @@ fn isProvablyNonNanF64(g: &L2Graph, nid: int): bool {
         if nd.op == L2_I32_TO_F64 || nd.op == L2_LD_ELEM_F64_PURE || nd.op == L2_ARG_OR_ZERO { return true }
         if nd.op == L2_LD_SLOT_F64 && (nd.flags & NF_CONTRACT_PURE) != u16(0) { return true }
         if nd.op == L2_MINMAX_F64 && _d == 0 { return isProvablyNonNanF64(g, int(nd.a)) && isProvablyNonNanF64(g, int(nd.b)) }
+        if nd.op == L2_CLAMP_F64 && _d == 0 { return isProvablyNonNanF64(g, int(nd.a)) && isProvablyNonNanF64(g, int(nd.b)) && isProvablyNonNanF64(g, int(nd.c)) }
         if nd.op == L2_NEG_F64 || nd.op == L2_ABS_F64 { cur = int(nd.a); continue }
         return false
     }
@@ -28345,6 +28416,41 @@ fn emitNode(snapVm: mut &L2VmSnap, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitC
             ec.hb.patchRel32(pKeepL, ec.hb.pos())
         }
         finishGpr(g, ec, nid, dst)
+        return
+    }
+    if op == L2_CLAMP_F64 {
+        let xd = if nd.physReg >= i32(0) { int(nd.physReg) } else { 0 }
+        let isMaxM = nd.imm64 != u64(0)
+        let ra = int(g.nodes[int(nd.a)].physReg); let rb = int(g.nodes[int(nd.b)].physReg); let rc = int(g.nodes[int(nd.c)].physReg)
+        if ra >= 2 && rb >= 2 && rc >= 2 {
+            // Branchless AVX exact IEEE-754 clamp: vcmpsd + vminsd/vmaxsd + vblendvpd (0 branches, 0 clobbers!).
+            let cmpImm = if isMaxM { byte(14) } else { byte(1) } // GT_OS / LT_OS
+            // vcmpsd xmm0, ra, rb, cmpImm
+            ec.hb.u8(byte(0xC4))
+            ec.hb.u8(byte(0x80 | 0x40 | (if (rb & 8) != 0 { 0 } else { 0x20 }) | 1))
+            ec.hb.u8(byte((((~ra) & 15) << 3) | 3))
+            ec.hb.u8(byte(0xC2)); ec.hb.u8(byte(0xC0 | (rb & 7))); ec.hb.u8(cmpImm)
+            // vminsd/vmaxsd xmm1, ra, rc
+            if isMaxM { ec.hb.vmaxsd(1, ra, rc) } else { ec.hb.vminsd(1, ra, rc) }
+            // vblendvpd xd, xmm1, rb, xmm0
+            ec.hb.u8(byte(0xC4))
+            ec.hb.u8(byte((if (xd & 8) != 0 { 0 } else { 0x80 }) | 0x40 | (if (rb & 8) != 0 { 0 } else { 0x20 }) | 3))
+            ec.hb.u8(byte((((~1) & 15) << 3) | 1))
+            ec.hb.u8(byte(0x4B)); ec.hb.u8(byte(0xC0 | ((xd & 7) << 3) | (rb & 7))); ec.hb.u8(byte(0))
+        } else {
+            let xx = loadXmmOrReg(g, ec, int(nd.a), 0)
+            let xe = loadXmmOrReg(g, ec, int(nd.b), 1)
+            if isMaxM { ec.hb.ucomisd(xx, xe) } else { ec.hb.ucomisd(xe, xx) }
+            let pNo = ec.hb.jccRel32(x64_v3.CC_BE)
+            if xd != xe { ec.hb.movsdRR(xd, xe) }
+            let pDn = ec.hb.jmpRel32()
+            ec.hb.patchRel32(pNo, ec.hb.pos())
+            let xx2 = loadXmmOrReg(g, ec, int(nd.a), 0)
+            let xb = loadXmmOrReg(g, ec, int(nd.c), 1)
+            if isMaxM { ec.hb.vmaxsd(xd, xx2, xb) } else { ec.hb.vminsd(xd, xx2, xb) }
+            ec.hb.patchRel32(pDn, ec.hb.pos())
+        }
+        finishXmm(g, ec, nid, xd)
         return
     }
     if op == L2_MINMAX_F64 {
@@ -35491,7 +35597,7 @@ fn isSbLoopSafeOp(op: byte): bool {
        op == L2_LD_PROTO_SLOT ||
        op == L2_CHECK_CAP7 || op == L2_CHECK_LE_I32 || op == L2_CHECK_ARR_PURE || op == L2_CHECK_SLOT_CONTRACT ||
        op == L2_CHECK_SHAPE_POLY || op == L2_CHECK_NE_PTR || op == L2_CHECK_NAT_FN || op == L2_CHECK_CLOSURE_FN ||
-       op == L2_CMP_SHAPE_POLY || op == L2_ABS_I32 || op == L2_MINMAX_I32 || op == L2_MINMAX_F64 || op == L2_ROR_I32 ||
+       op == L2_CMP_SHAPE_POLY || op == L2_ABS_I32 || op == L2_MINMAX_I32 || op == L2_MINMAX_F64 || op == L2_CLAMP_F64 || op == L2_ROR_I32 ||
        op == L2_ALU_F64_SLOT || op == L2_ALU_F64_ELEM || op == L2_ARG_OR_ZERO || op == L2_PARSE_INT {
         return true
     }
