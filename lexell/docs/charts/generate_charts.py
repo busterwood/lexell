@@ -1377,12 +1377,12 @@ def make_lexjs_bench_chart(theme_name: str) -> str:
         22, 84, 256, 168,
         "Octane 2.0 Geomean (higher ↑)",
         [
-            ("LexJS", 64_631, t["lex"], True, "64,631"),
+            ("LexJS", 65_046, t["lex"], True, "65,046"),
             ("SpiderMonkey", 40_151, t["peer4"], False, "40,151"),
             ("V8 JIT", 75_725, t["peer3"], False, "75,725"),
         ],
         83_000.0,
-        "1.61× SM (14/17) · 85% of V8 JIT"
+        "1.62× SM (14/17) · 86% of V8 JIT"
     )
     draw_mini_panel(
         292, 84, 256, 168,
@@ -1399,12 +1399,12 @@ def make_lexjs_bench_chart(theme_name: str) -> str:
         562, 84, 256, 168,
         "AreWeFastYet Geomean (lower ↓)",
         [
-            ("LexJS", 7.68, t["lex"], True, "7.68 ms"),
+            ("LexJS", 7.59, t["lex"], True, "7.59 ms"),
             ("SpiderMonkey", 15.14, t["peer4"], False, "15.1 ms"),
             ("V8 JIT", 6.55, t["peer3"], False, "6.55 ms"),
         ],
         17.0,
-        "1.97× SM (14/14 wins) · 85% of V8"
+        "1.99× SM (14/14 wins) · 86% of V8"
     )
 
     return svg_wrap(w, h, "\n".join(parts), t)
