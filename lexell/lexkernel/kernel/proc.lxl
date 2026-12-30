@@ -417,12 +417,12 @@ fn completeSelfLexFsProxyAck(
                 seq: seqN, fdOrResId: 0, lenOrFlags: 0, callerSlot: callerSlot, fdOp: nextOp
             }
             if auxTag == 1 {
-                let ino = u16(auxVal & 0xffff)
+                let ino = u32(retRax & 0xffff_ffff)
                 let isDir = ((auxVal >> 16) & 1) != 0
                 let lid = byte((auxVal >> 20) & 7)
                 let fl = byte((auxVal >> 24) & 0x1f) | (lid << 5)
                 let rKind = if isDir { tcb.FD_LEXFS_DIR } else { tcb.FD_LEXFS_FILE }
-                proxyCmd.fdOrResId = u32(ino)
+                proxyCmd.fdOrResId = ino
                 proxyCmd.cr3 = u64(fl) | (u64(rKind) << 8) | (u64(lCore) << 24)
             } else {
                 let uFd = int((auxVal >> 32) & 0xffff)
@@ -2989,6 +2989,7 @@ fn handleFdProxyInsertOp(
     }
     let tw = ring.makeFdTarget(1, rKind, ownerC, cmd.fdOrResId)
     let _u12 = core.setTgidFd(pm, lSlot, fd, tw, fdFlags, u32(cmd.arg2 & 0xffff_ffff))
+    cold.setFdHighIno16(core, pm, lSlot, fd, if rKind == tcb.FD_LEXFS_FILE || rKind == tcb.FD_LEXFS_DIR { u16(cmd.fdOrResId >> 16) } else { 0 })
     if cmd.arg1 != 0 {
         fdops.attachOpenExtFlags(core, pm, lSlot, fd, cmd.arg1)
     }
@@ -3017,13 +3018,37 @@ fn proxyCloseLexFsLocks(
     req.proxyCorePlus1 = senderCore + 1
     let pid = if core.tcbPtrRo(lSlot)[0].tgid != 0 { u64(core.tcbPtrRo(lSlot)[0].tgid) } else { u64(core.tcbPtrRo(lSlot)[0].id) }
     req.arg0 = pid
-    let hasOtherFd = core.hasOtherLexFsInodeFd(pm, lSlot, closeIno, closeLid)
+    let hasOtherFd = cold.hasOtherLexFsInodeFd(core, pm, lSlot, closeIno, closeLid)
     req.flags = if hasOtherFd { 1 } else { 0 }
     let pMeta = (u64(seq) << 32) | (u64(callerSlot) << 16) | u64(lSlot)
     return diskq.push(core, int(me.ownerSlot), pm, &req, byte(lSlot & 0xff), u16(lSlot), pMeta)
 }
 
-// Unified synchronous remote-syscall dispatcher: executes leader-owned FD/MM
+fn handleRemoteSyncClose(
+    core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: arch.PhysMapper,
+    senderCore: byte, cmd: ring.FdProxyReqCmd, lSlot: int, a1: u64
+) {
+    let fdInt = int(a1 & 0xffff_ffff)
+    var closeIno: u32 = 0
+    var closeLid: byte = 0
+    var needLockRel = false
+    if core.tcbPtrRo(lSlot)[0].hasLexFsLocks != 0 && fdInt >= 0 && fdInt < tcb.MAX_FDS {
+        let fePre = core.getFd(pm, lSlot, fdInt)
+        if fePre.kind == tcb.FD_LEXFS_FILE || fePre.kind == tcb.FD_LEXFS_DIR {
+            let preIno = cold.getLexFsFdIno(core, pm, lSlot, fdInt)
+            if (core.lockedInoBloom & (u64(1) << int(preIno & 63))) != 0 {
+                needLockRel = true
+                closeIno = preIno
+                closeLid = (fePre.flags >> 5) & 7
+            }
+        }
+    }
+    let res = fdops.closeFd(core, pm, lSlot, fdInt)
+    if res == 0 && needLockRel && proxyCloseLexFsLocks(core, pm, senderCore, cmd.callerSlot, cmd.seq, lSlot, fdInt, closeIno, closeLid) {
+        return
+    }
+    sendFdProxyAck(core, txPeer, senderCore, cmd.seq, cmd.callerSlot, if res < 0 { 0 -% u64(-res) } else { u64(0) }, 0)
+}
 // syscalls against `lSlot` and remote-owner socket/epoll/fstat syscalls against
 // `(fdOrResId, lenOrFlags)` directly from the parked caller's immutable `SavedRegs`.
 fn handleRemoteResSyncSyscall(
@@ -3093,25 +3118,7 @@ fn handleRemoteSyncSyscall(
     }
     let lSlot = int(cmd.arg3 & 0xffff)
     if sysno == 3 { // SYS_CLOSE
-        let fdInt = int(a1 & 0xffff_ffff)
-        var closeIno: u32 = 0
-        var closeLid: byte = 0
-        var needLockRel = false
-        if core.tcbPtrRo(lSlot)[0].hasLexFsLocks != 0 && fdInt >= 0 && fdInt < tcb.MAX_FDS {
-            let fePre = core.getFd(pm, lSlot, fdInt)
-            if fePre.kind == tcb.FD_LEXFS_FILE || fePre.kind == tcb.FD_LEXFS_DIR {
-                if (core.lockedInoBloom & (u64(1) << int(fePre.targetIdx & 63))) != 0 {
-                    needLockRel = true
-                    closeIno = u32(fePre.targetIdx)
-                    closeLid = (fePre.flags >> 5) & 7
-                }
-            }
-        }
-        let res = fdops.closeFd(core, pm, lSlot, fdInt)
-        if res == 0 && needLockRel && proxyCloseLexFsLocks(core, pm, senderCore, cmd.callerSlot, cmd.seq, lSlot, fdInt, closeIno, closeLid) {
-            return
-        }
-        sendFdProxyAck(core, txPeer, senderCore, cmd.seq, cmd.callerSlot, if res < 0 { 0 -% u64(-res) } else { u64(0) }, 0)
+        handleRemoteSyncClose(core, txPeer, pm, senderCore, cmd, lSlot, a1)
         return
     }
     let savedEuid = core.tcbPtrRo(lSlot)[0].euid
@@ -4095,11 +4102,18 @@ fn handleFdProxyMmAuxOp(
 fn copyStatToUserFromMeta(
     core: mut &tcb.CoreLocal, pm: arch.PhysMapper, cr3: u64, userVa: u64, isStatx: bool,
     ino: u32, mode: u32, size: u64, nlink: u32, uid: u32, gid: u32,
-    aSec: u64, aNs: u32, mSec: u64, mNs: u32, cSec: u64, cNs: u32
+    aSec: u64, aNs: u32, mSec: u64, mNs: u32, cSec: u64, cNs: u32,
+    hasExt64: byte, extStDev: u64, extStIno64: u64
 ): u64 {
     var st: [144]byte = [0; 144]
     lexfs.fillStatBuf(ino, mode, size, nlink, mut &st)
     lexfs.fillStatTimes(aSec, aNs, mSec, mNs, cSec, cNs, mut &st)
+    if hasExt64 != 0 {
+        if extStDev != 0 {
+            ring.putU64LE(mut &st, 0, extStDev)
+        }
+        ring.putU64LE(mut &st, 8, extStIno64)
+    }
     ring.putU32LE(mut &st, 28, uid)
     ring.putU32LE(mut &st, 32, gid)
     if !isStatx {
@@ -4311,7 +4325,8 @@ pub fn tryServeLexFsMetaCache(
                     core, pm, cr3, req.userVa, isSx, eIno, eMod, eSz, eNl, eUid, eGid,
                     mc[0].inos[iSlot].atimeSec, mc[0].inos[iSlot].atimeNsec,
                     mc[0].inos[iSlot].mtimeSec, mc[0].inos[iSlot].mtimeNsec,
-                    mc[0].inos[iSlot].ctimeSec, mc[0].inos[iSlot].ctimeNsec
+                    mc[0].inos[iSlot].ctimeSec, mc[0].inos[iSlot].ctimeNsec,
+                    mc[0].inos[iSlot].hasExt64, mc[0].inos[iSlot].extStDev, mc[0].inos[iSlot].extStIno64
                 )
                 return true
             }
@@ -4336,11 +4351,15 @@ pub fn tryServeLexFsMetaCache(
                 return false
             }
             let eSz = mc[0].inos[iSlot].size
+            let hasExt = if mc[0].inos[iSlot].hasExt64 != 0 { mc[0].inos[iSlot].hasExt64 } else { mc[0].paths[pSlot].hasExt64 }
+            let extDev = if mc[0].inos[iSlot].hasExt64 != 0 { mc[0].inos[iSlot].extStDev } else { mc[0].paths[pSlot].extStDev }
+            let extIno = if mc[0].inos[iSlot].hasExt64 != 0 { mc[0].inos[iSlot].extStIno64 } else { mc[0].paths[pSlot].extStIno64 }
             outRet = copyStatToUserFromMeta(
                 core, pm, cr3, req.userVa, isSx, eIno, eMod, eSz, eNl, eUid, eGid,
                 mc[0].inos[iSlot].atimeSec, mc[0].inos[iSlot].atimeNsec,
                 mc[0].inos[iSlot].mtimeSec, mc[0].inos[iSlot].mtimeNsec,
-                mc[0].inos[iSlot].ctimeSec, mc[0].inos[iSlot].ctimeNsec
+                mc[0].inos[iSlot].ctimeSec, mc[0].inos[iSlot].ctimeNsec,
+                hasExt, extDev, extIno
             )
             return true
         }
@@ -4417,17 +4436,18 @@ pub fn tryServeLexFsMetaCache(
                 if isRemProc {
                     let isD = if (eMod & 0xf000) == 0x4000 { u64(1) } else { u64(0) }
                     if isD == 0 { cold.lexfsOpenInoAdd(core, pm, core.lexfs.lexfsId & 7, eIno) }
-                    outAux = (u64(1) << 60) | ((req.arg0 & 0x1f) << 24) | ((u64(core.lexfs.lexfsId) & 7) << 20) | (isD << 16) | u64(eIno & 0xffff)
-                    outRet = 0
+                    outAux = (u64(1) << 60) | ((req.arg0 & 0x1f) << 24) | ((u64(core.lexfs.lexfsId) & 7) << 20) | (isD << 16)
+                    outRet = u64(eIno)
                     return true
                 }
                 if localIdx >= 0 {
                     let fdFl = (byte(req.arg0) & 0x1f) | ((core.lexfs.lexfsId & 7) << 5)
                     let isDir = (eMod & 0xf000) == 0x4000
-                    let newFd = fdops.allocAndSetFd(core, pm, localIdx, 0, tcb.FdEntry{
-                        kind: if isDir { tcb.FD_LEXFS_DIR } else { tcb.FD_LEXFS_FILE },
-                        flags: fdFl, targetIdx: u16(eIno), offset: 0
-                    })
+                    let newFd = fdops.allocAndSetLexFsFd(
+                        core, pm, localIdx, 0,
+                        if isDir { tcb.FD_LEXFS_DIR } else { tcb.FD_LEXFS_FILE },
+                        fdFl, eIno, 0
+                    )
                     if newFd >= 0 && !isDir {
                         cold.lexfsOpenInoAdd(core, pm, core.lexfs.lexfsId & 7, eIno)
                         if fdops.inotifyWatchCount(core, pm) > 0 {
@@ -4585,6 +4605,9 @@ pub fn tryServeLexFsMetaCacheAp(
     var eANs: u32  = 0
     var eMNs: u32  = 0
     var eCNs: u32  = 0
+    var eHasExt64: byte = 0
+    var eExtDev: u64 = 0
+    var eExtIno: u64 = 0
     var tBuf: [60]byte = [0; 60]
 
     let caAp = if localIdx >= 0 { cold.getCredAux(core, pm, localIdx) } else { cold.emptyCredAux() }
@@ -4608,6 +4631,9 @@ pub fn tryServeLexFsMetaCacheAp(
                 eANs  = mc[0].inos[iSlot].atimeNsec
                 eMNs  = mc[0].inos[iSlot].mtimeNsec
                 eCNs  = mc[0].inos[iSlot].ctimeNsec
+                eHasExt64 = mc[0].inos[iSlot].hasExt64
+                eExtDev   = mc[0].inos[iSlot].extStDev
+                eExtIno   = mc[0].inos[iSlot].extStIno64
                 hit   = true
             }
         }
@@ -4630,6 +4656,9 @@ pub fn tryServeLexFsMetaCacheAp(
             eNl   = mc[0].paths[pSlot].nlink
             eUid  = mc[0].paths[pSlot].uid
             eGid  = mc[0].paths[pSlot].gid
+            eHasExt64 = mc[0].paths[pSlot].hasExt64
+            eExtDev   = mc[0].paths[pSlot].extStDev
+            eExtIno   = mc[0].paths[pSlot].extStIno64
             eTlen = int(mc[0].paths[pSlot].tgtLen)
             if eTlen > lexfs.LEXFS_MC_TGT_MAX { eTlen = lexfs.LEXFS_MC_TGT_MAX }
             if isRl && eSt == 0 && eTlen > 0 {
@@ -4646,6 +4675,11 @@ pub fn tryServeLexFsMetaCacheAp(
                     eANs  = mc[0].inos[iSlot].atimeNsec
                     eMNs  = mc[0].inos[iSlot].mtimeNsec
                     eCNs  = mc[0].inos[iSlot].ctimeNsec
+                    if mc[0].inos[iSlot].hasExt64 != 0 {
+                        eHasExt64 = mc[0].inos[iSlot].hasExt64
+                        eExtDev   = mc[0].inos[iSlot].extStDev
+                        eExtIno   = mc[0].inos[iSlot].extStIno64
+                    }
                 } else {
                     sizeOk = false
                 }
@@ -4683,7 +4717,7 @@ pub fn tryServeLexFsMetaCacheAp(
         if !isLocalCr3Owner && uaccess.needsPretouchUserWrite(pm, cr3, req.userVa, if rk == lexfs.REQ_STATX { u64(256) } else { u64(144) }) { return false }
         outRet = copyStatToUserFromMeta(
             core, pm, cr3, req.userVa, rk == lexfs.REQ_STATX, eIno, eMod, eSz, eNl, eUid, eGid,
-            eASec, eANs, eMSec, eMNs, eCSec, eCNs
+            eASec, eANs, eMSec, eMNs, eCSec, eCNs, eHasExt64, eExtDev, eExtIno
         )
         return true
     }
@@ -4724,12 +4758,13 @@ pub fn tryServeLexFsMetaCacheAp(
         }
         let fdFl = (byte(req.arg0) & 0x1f) | ((lxId & 7) << 5)
         let isDir = (eMod & 0xf000) == 0x4000
-        let newFd = fdops.allocAndSetFd(core, pm, localIdx, 0, tcb.FdEntry{
-            kind: if isDir { tcb.FD_LEXFS_DIR } else { tcb.FD_LEXFS_FILE },
-            flags: fdFl, targetIdx: u16(eIno), offset: 0
-        })
+        let newFd = fdops.allocAndSetLexFsFd(
+            core, pm, localIdx, 0,
+            if isDir { tcb.FD_LEXFS_DIR } else { tcb.FD_LEXFS_FILE },
+            fdFl, eIno, 0
+        )
         if newFd >= 0 && !isDir {
-            fdops.addResourceRefByKindWithFlags(core, tcb.FD_LEXFS_FILE, u16(eIno), fdFl)
+            fdops.addResourceRefByKindWithFlags(core, tcb.FD_LEXFS_FILE, eIno, fdFl)
         }
         outRet = if newFd < 0 { 0 -% u64(-newFd) } else { u64(newFd) }
         return true
@@ -4779,7 +4814,7 @@ fn handleFdProxyLexFsReq(
                 sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, ~u64(8), 0)
                 return
             }
-            localReq.ino = u32(fe.targetIdx)
+            localReq.ino = cold.getLexFsFdIno(core, pm, li, int(localReq.fd))
             if localReq.updateOff != 0 {
                 localReq.offset = u64(fe.offset)
                 if rk == lexfs.REQ_WRITE && (fe.flags & tcb.FD_FLAG_APPEND) != 0 { localReq.flags = u32(1) }
@@ -4793,7 +4828,7 @@ fn handleFdProxyLexFsReq(
                 sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, ~u64(8), 0)
                 return
             }
-            localReq.ino = u32(fe.targetIdx)
+            localReq.ino = cold.getLexFsFdIno(core, pm, li, int(localReq.fd))
             localReq.flags = u32(fe.flags)
         } else if rk == lexfs.REQ_GETDENTS {
             let fe = core.getFd(pm, li, int(localReq.fd))
@@ -4815,7 +4850,7 @@ fn handleFdProxyLexFsReq(
                 sendFdProxyAck(core, txPeer, senderCore, seq, callerSlot, ~u64(8), 0)
                 return
             }
-            localReq.ino = u32(fe.targetIdx)
+            localReq.ino = cold.getLexFsFdIno(core, pm, li, int(localReq.fd))
             if rk == lexfs.REQ_FCNTL_LK {
                 let lType = u32(localReq.mode & 0xffff)
                 let acc = fe.flags & tcb.FD_FLAG_ACCMODE_MASK
@@ -5055,7 +5090,7 @@ fn handleFdProxyReq(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: ar
         return
     }
     if fdOp == ring.FD_OP_CLOSE_RES {
-        fdops.closeResourceByKindWithFlags(core, pm, byte(cmd.lenOrFlags & 0xff), u16(cmd.fdOrResId), byte((cmd.lenOrFlags >> 8) & 0xff))
+        fdops.closeResourceByKindWithFlags(core, pm, byte(cmd.lenOrFlags & 0xff), cmd.fdOrResId, byte((cmd.lenOrFlags >> 8) & 0xff))
         return
     }
     if fdOp == ring.FD_OP_CLOSE_FD {
@@ -5135,7 +5170,7 @@ fn handleFdProxyReq(core: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: ar
         return
     }
     if fdOp == ring.FD_OP_ADD_REF {
-        fdops.addResourceRefByKindWithFlags(core, byte(cmd.lenOrFlags & 0xff), u16(cmd.fdOrResId), byte((cmd.lenOrFlags >> 8) & 0xff))
+        fdops.addResourceRefByKindWithFlags(core, byte(cmd.lenOrFlags & 0xff), cmd.fdOrResId, byte((cmd.lenOrFlags >> 8) & 0xff))
         return
     }
     if fdOp == ring.FD_OP_INSERT {
@@ -5285,7 +5320,11 @@ fn handleFdProxyPidfdGetfd(
         return
     }
     var resCore = core.coreId
-    var resId   = u32(targetFe.targetIdx)
+    var resId   = if targetFe.kind == tcb.FD_LEXFS_FILE || targetFe.kind == tcb.FD_LEXFS_DIR {
+        cold.getLexFsFdIno(core, pm, tOwner, targetfd)
+    } else {
+        u32(targetFe.targetIdx)
+    }
     let tL0     = core.tcbPtrRo(tOwner)[0].fdTableL0Phys
     if tL0 != 0 {
         let tw = tcb.readTgidFdTargetAcquire(pm, tL0, targetfd)
@@ -5295,7 +5334,7 @@ fn handleFdProxyPidfdGetfd(
         }
     }
     if resCore == core.coreId {
-        fdops.addResourceRefByKindWithFlags(core, targetFe.kind, targetFe.targetIdx, targetFe.flags)
+        fdops.addResourceRefByKindWithFlags(core, targetFe.kind, resId, targetFe.flags)
     } else {
         sendToCore(core, txPeer, resCore, ring.KernelMsg.fdProxyReq(core.coreId, ring.FdProxyReqCmd{
             cr3: 0, arg1: 0, arg2: 0, arg3: 0,
@@ -6594,7 +6633,7 @@ fn finishRemoteFifoInsertAck(
     }
     let owner = core.fdOwner(callerSlot)
     var okTbl = core.tcbPtrRo(owner)[0].fdTableL0Phys != 0
-    if !okTbl { okTbl = core.ensureTgidFdTable(pm, owner) }
+    if !okTbl { okTbl = cold.ensureTgidFdTable(core, pm, owner) }
     let newFd = if okTbl { fdops.allocFd(core, pm, callerSlot, 0) } else { -1 }
     let tw = ring.makeFdTarget(1, rKind, byte(0), u32(pSlot))
     if newFd < 0 || !core.setTgidFd(pm, owner, newFd, tw, fl, 0) {
@@ -6604,6 +6643,7 @@ fn finishRemoteFifoInsertAck(
         }))
         return if !okTbl { ~u64(11) } else { ~u64(23) }
     }
+    cold.setFdHighIno16(core, pm, owner, newFd, 0)
     if extFl != 0 { fdops.attachOpenExtFlags(core, pm, callerSlot, newFd, extFl) }
     return u64(newFd)
 }
@@ -6636,12 +6676,17 @@ fn finishRemotePidfdGetfdAck(
         }))
         return true
     }
+    let isLex = rKind == tcb.FD_LEXFS_FILE || rKind == tcb.FD_LEXFS_DIR
     if resCore == core.coreId {
-        let newFd = fdops.allocAndSetFd(core, pm, callerSlot, 0, tcb.FdEntry{
-            kind: rKind, flags: rFlags, targetIdx: targetIdx, offset: offset
-        })
+        let newFd = if isLex {
+            fdops.allocAndSetLexFsFd(core, pm, callerSlot, 0, rKind, rFlags, resId, offset)
+        } else {
+            fdops.allocAndSetFd(core, pm, callerSlot, 0, tcb.FdEntry{
+                kind: rKind, flags: rFlags, targetIdx: targetIdx, offset: offset
+            })
+        }
         if newFd < 0 {
-            fdops.closeResourceByKindWithFlags(core, pm, rKind, targetIdx, rFlags)
+            fdops.closeResourceByKindWithFlags(core, pm, rKind, resId, rFlags)
             outRax = 0 -% u64(-newFd)
         } else {
             outRax = u64(newFd)
@@ -6650,7 +6695,7 @@ fn finishRemotePidfdGetfdAck(
     }
     let owner = core.fdOwner(callerSlot)
     var okTbl = core.tcbPtrRo(owner)[0].fdTableL0Phys != 0
-    if !okTbl { okTbl = core.ensureTgidFdTable(pm, owner) }
+    if !okTbl { okTbl = cold.ensureTgidFdTable(core, pm, owner) }
     let newFd = if okTbl { fdops.allocFd(core, pm, callerSlot, 0) } else { -1 }
     let tw = ring.makeFdTarget(1, rKind, resCore, resId)
     if newFd < 0 || !core.setTgidFd(pm, owner, newFd, tw, rFlags, offset) {
@@ -6660,6 +6705,7 @@ fn finishRemotePidfdGetfdAck(
         }))
         outRax = if !okTbl { ~u64(11) } else { ~u64(23) }
     } else {
+        cold.setFdHighIno16(core, pm, owner, newFd, if isLex { u16(resId >> 16) } else { 0 })
         outRax = u64(newFd)
     }
     return false
@@ -6693,7 +6739,7 @@ fn finishRemoteLexFsOrFifoAck(
     }
     let auxTag = (auxVal >> 60) & 0x0f
     if auxTag == 1 && (retRax >> 63) == 0 {
-        let ino = u16(auxVal & 0xffff)
+        let ino = u32(retRax & 0xffff_ffff)
         let isDir = ((auxVal >> 16) & 1) != 0
         let lid = byte((auxVal >> 20) & 7)
         let fl = byte((auxVal >> 24) & 0x1f) | (lid << 5)
@@ -6717,15 +6763,12 @@ fn finishRemoteLexFsOrFifoAck(
             let extFl = (auxVal >> 32) & 0x0fff_ffff
             sendToCore(core, txPeer, lCore, ring.KernelMsg.fdProxyReq(core.coreId, ring.FdProxyReqCmd{
                 cr3: meta, arg1: extFl, arg2: 0, arg3: u64(core.tcbPtrRo(callerSlot)[0].fdLeaderIdx),
-                seq: seqI, fdOrResId: u32(ino), lenOrFlags: 0, callerSlot: u16(callerSlot), fdOp: ring.FD_OP_INSERT
+                seq: seqI, fdOrResId: ino, lenOrFlags: 0, callerSlot: u16(callerSlot), fdOp: ring.FD_OP_INSERT
             }))
             return true
         }
         let rKind = if isDir { tcb.FD_LEXFS_DIR } else { tcb.FD_LEXFS_FILE }
-        let newFd = fdops.allocAndSetFd(core, pm, callerSlot, 0, tcb.FdEntry{
-            kind: rKind,
-            flags: fl, targetIdx: ino, offset: 0
-        })
+        let newFd = fdops.allocAndSetLexFsFd(core, pm, callerSlot, 0, rKind, fl, ino, 0)
         if newFd < 0 {
             fdops.closeResourceByKindWithFlags(core, pm, rKind, ino, fl)
         } else {
@@ -8322,6 +8365,7 @@ pub type MigrateExecHandoff = value record {
     pub enclave: wlm.EnclaveTag
     pub svcCtx: tcb.ServiceCtx
     pub fds: [32]tcb.FdEntry
+    pub fdHighIno: [32]u16
     pub cwd: [256]byte
     pub path: [512]byte
     pub argvBuf: [2048]byte
@@ -8480,6 +8524,11 @@ fn initMigratedExecSlot(
         cp[0].fsgid      = hFsgid
         cp[0].fsuidValid = hFsuidValid
         cp[0].fsgidValid = hFsgidValid
+    }
+    for f in 0..tcb.INLINE_FDS {
+        if h[0].fdHighIno[f] != 0 {
+            cold.setFdHighIno16(core, pm, slot, f, h[0].fdHighIno[f])
+        }
     }
     core.activeTaskCount += 1
 }
@@ -9731,8 +9780,9 @@ pub fn resumeActiveSlotDirect(core: mut &tcb.CoreLocal, masked: int): never {
     }
     if core.tcbPtrRo(masked)[0].replayOnWake == byte(2) {
         let pmCopy = arch.PhysMapper.newWithInvpcid(core.hhdmBase, core.hasInvpcid != 0)
-        if cold.ensureTaskAux(core, pmCopy, masked) {
-            cold.taskAuxPtr(core, pmCopy, masked)[0].copyChunkRes = core.tcbPtrRo(masked)[0].regs.rax
+        let csPhys = cold.getTaskAux(core, pmCopy, masked).copyStatePhys
+        if csPhys != 0 {
+            pmCopy.sliceMut[cold.CopyState](csPhys, 1)[0].chunkRes = core.tcbPtrRo(masked)[0].regs.rax
         }
         core.tcbPtr(masked)[0].replayOnWake = byte(0)
         core.tcbPtr(masked)[0].regs.rax = u64(core.tcbPtrRo(masked)[0].parkedSysno)
@@ -11060,7 +11110,7 @@ fn handleRemoteCloneThreadReq(
         return
     }
     if meta.fdTableL0Phys == 0 {
-        if core.ensureTgidFdTable(pm, leaderIdx) {
+        if cold.ensureTgidFdTable(core, pm, leaderIdx) {
             core.tcbPtr(leaderIdx)[0].leaderCore = core.coreId
             core.tcbPtr(leaderIdx)[0].fdLeaderIdx = u16(leaderIdx)
             meta.fdTableL0Phys = core.tcbPtrRo(leaderIdx)[0].fdTableL0Phys
@@ -11145,7 +11195,7 @@ fn cloneThreadLocalOnly(
 ): u64 {
     let leaderIdx = core.fdOwner(idx)
     if core.tcbPtrRo(leaderIdx)[0].fdTableL0Phys == 0 {
-        let _u24 = core.ensureTgidFdTable(pm, leaderIdx)
+        let _u24 = cold.ensureTgidFdTable(core, pm, leaderIdx)
         core.tcbPtr(leaderIdx)[0].leaderCore = core.coreId
         core.tcbPtr(leaderIdx)[0].fdLeaderIdx = u16(leaderIdx)
     }
@@ -11182,7 +11232,7 @@ fn cloneThreadOnLeaderCore(
 ): u64 {
     let leaderIdx = core.fdOwner(idx)
     if core.tcbPtrRo(leaderIdx)[0].fdTableL0Phys == 0 {
-        let _u24 = core.ensureTgidFdTable(pm, leaderIdx)
+        let _u24 = cold.ensureTgidFdTable(core, pm, leaderIdx)
         core.tcbPtr(leaderIdx)[0].leaderCore = core.coreId
         core.tcbPtr(leaderIdx)[0].fdLeaderIdx = u16(leaderIdx)
     }
@@ -11315,7 +11365,10 @@ fn forkChildProcess(
                     let fe = tcb.getTgidFdMeta(pm, mL0, (p << 9) + s)
                     let targetCore = ring.fdTargetCore(tw)
                     if targetCore == core.coreId {
-                        if fe.kind != tcb.FD_NONE { fdops.dupFdRef(core, fe) }
+                        let rk = ring.fdTargetKind(tw)
+                        if rk != tcb.FD_NONE {
+                            fdops.addResourceRefByKindWithFlags(core, rk, ring.fdTargetResId(tw), fe.flags)
+                        }
                     } else {
                         let rKind = ring.fdTargetKind(tw)
                         if rKind == tcb.FD_PIPE_READ || rKind == tcb.FD_PIPE_WRITE || rKind == tcb.FD_SOCKET ||
@@ -11332,7 +11385,12 @@ fn forkChildProcess(
         for f in 0..tcb.INLINE_FDS {
             let fe = core.tcbPtrRo(childIdx)[0].fds[f]
             if fe.kind != tcb.FD_NONE {
-                fdops.dupFdRef(core, fe)
+                let resId = if fe.kind == tcb.FD_LEXFS_FILE || fe.kind == tcb.FD_LEXFS_DIR {
+                    cold.getLexFsFdIno(core, pm, idx, f)
+                } else {
+                    u32(fe.targetIdx)
+                }
+                fdops.addResourceRefByKindWithFlags(core, fe.kind, resId, fe.flags)
             }
         }
     }

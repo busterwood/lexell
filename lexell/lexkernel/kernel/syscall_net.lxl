@@ -4015,9 +4015,21 @@ fn unixPeerReady(core: &tcb.CoreLocal, sIdx: int): i32 {
     if pRo.state == net.SOCK_FREE || pRo.state == net.SOCK_CLOSED || (ro.zcLen != 0 && pRo.ackTick != ro.zcLen) { return -32 }
     return i32(pIdx)
 }
-fn commitRightsBatch(core: mut &tcb.CoreLocal, aux: mut &[fdops.UnixAuxPage], b: int, rFds: &[tcb.FdEntry], rCnt: int) {
+fn rightsBatchResId(fe: tcb.FdEntry, hi: u16): u32 {
+    return if fe.kind == tcb.FD_LEXFS_FILE || fe.kind == tcb.FD_LEXFS_DIR {
+        (u32(hi) << 16) | u32(fe.targetIdx)
+    } else {
+        u32(fe.targetIdx)
+    }
+}
+fn commitRightsBatch(core: mut &tcb.CoreLocal, aux: mut &[fdops.UnixAuxPage], b: int, rFds: &[tcb.FdEntry], rHiIno: &[u16], rCnt: int) {
     aux[0].batches[b].used = byte(1); aux[0].batches[b].count = byte(rCnt)
-    for k in 0..rCnt { fdops.addResourceRefByKind(core, rFds[k].kind, rFds[k].targetIdx); aux[0].batches[b].fds[k] = rFds[k] }
+    for k in 0..rCnt {
+        let resId = rightsBatchResId(rFds[k], rHiIno[k])
+        fdops.addResourceRefByKindWithFlags(core, rFds[k].kind, resId, rFds[k].flags)
+        aux[0].batches[b].fds[k] = rFds[k]
+        aux[0].batches[b].hiIno[k] = rHiIno[k]
+    }
 }
 fn writeMsgCtrlFlags(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, cr3: u64, msgVa: u64, ctrlLen: u64, outFlags: u32) {
     var b: [12]byte = [0; 12]; ring.putU64LE(mut &b, 0, ctrlLen); ring.putU32LE(mut &b, 8, outFlags)
@@ -4032,7 +4044,7 @@ fn copyUserRing(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, cr3: u64, va: u64
     let s2 = pm.sliceMut[byte](rxP, n2)
     return if toUser { uaccess.copyToUser(mut &core.pool, pm, cr3, va + u64(n1), s2) } else { uaccess.copyFromUser(pm, cr3, va + u64(n1), mut &s2) }
 }
-fn parseScmRights(core: &tcb.CoreLocal, pm: arch.PhysMapper, senderIdx: int, cr3: u64, ctrlVa: u64, ctrlLen: u64, outFds: mut &[tcb.FdEntry]): i32 {
+fn parseScmRights(core: &tcb.CoreLocal, pm: arch.PhysMapper, senderIdx: int, cr3: u64, ctrlVa: u64, ctrlLen: u64, outFds: mut &[tcb.FdEntry], outHiIno: mut &[u16]): i32 {
     if ctrlLen == 0 { return 0 }; if ctrlVa == 0 { return -14 }; if ctrlLen < 16 || ctrlLen > 1024 { return -22 }
     var off: u64 = 0; var cnt = 0
     while off + 16 <= ctrlLen {
@@ -4046,7 +4058,10 @@ fn parseScmRights(core: &tcb.CoreLocal, pm: arch.PhysMapper, senderIdx: int, cr3
                 for k in 0..nf {
                     let ufd = ring.getI32LE(&fb, k * 4); if ufd < 0 || ufd >= i32(tcb.MAX_FDS) { return -9 }
                     var fe = core.getFd(pm, senderIdx, int(ufd)); if fe.kind == tcb.FD_NONE { return -9 }
-                    fe.flags = fe.flags & ~tcb.FD_FLAG_CLOEXEC; outFds[cnt] = fe; cnt += 1
+                    let hi16 = if fe.kind == tcb.FD_LEXFS_FILE || fe.kind == tcb.FD_LEXFS_DIR {
+                        u16(cold.getLexFsFdIno(core, pm, senderIdx, int(ufd)) >> 16)
+                    } else { u16(0) }
+                    fe.flags = fe.flags & ~tcb.FD_FLAG_CLOEXEC; outFds[cnt] = fe; outHiIno[cnt] = hi16; cnt += 1
                 }
             }
         }
@@ -4058,7 +4073,11 @@ fn discardUnixRights(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, packed: u64)
     if packed == 0 { return }
     let aux = pm.sliceMut[fdops.UnixAuxPage](packed & ~u64(0xfff), 1); let bIdx = int(packed & 0x3f)
     let want = if aux[0].batches[bIdx].count > 8 { 8 } else { int(aux[0].batches[bIdx].count) }
-    for k in 0..want { fdops.closeResourceByKind(core, pm, aux[0].batches[bIdx].fds[k].kind, aux[0].batches[bIdx].fds[k].targetIdx) }
+    for k in 0..want {
+        let fe0 = aux[0].batches[bIdx].fds[k]
+        let resId0 = rightsBatchResId(fe0, aux[0].batches[bIdx].hiIno[k])
+        fdops.closeResourceByKindWithFlags(core, pm, fe0.kind, resId0, fe0.flags)
+    }
     aux[0].batches[bIdx].used = byte(0)
 }
 fn deliverUnixRights(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, recvIdx: int, cr3: u64, msgVa: u64, flags: u32, packed: u64) {
@@ -4073,29 +4092,47 @@ fn deliverUnixRights(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, recvIdx: int
     var inst = 0; var trunc = false; var cbuf: [48]byte = [0; 48]
     for k in 0..want {
         let fe0 = aux[0].batches[bIdx].fds[k]
+        let hi0 = aux[0].batches[bIdx].hiIno[k]
+        let resId0 = rightsBatchResId(fe0, hi0)
         if k < maxFit && !trunc && recvIdx >= 0 && recvIdx < core.tcbLoopEnd() {
-            var fe = fe0; fe.flags = (fe.flags & ~tcb.FD_FLAG_CLOEXEC) | clo; let nfd = fdops.allocAndSetFd(core, pm, recvIdx, 0, fe)
-            if nfd >= 0 { ring.putI32LE(mut &cbuf, 16 + inst * 4, i32(nfd)); inst += 1 } else { trunc = true; fdops.closeResourceByKind(core, pm, fe0.kind, fe0.targetIdx) }
-        } else { trunc = true; fdops.closeResourceByKind(core, pm, fe0.kind, fe0.targetIdx) }
+            var fe = fe0; fe.flags = (fe.flags & ~tcb.FD_FLAG_CLOEXEC) | clo
+            let nfd = if fe.kind == tcb.FD_LEXFS_FILE || fe.kind == tcb.FD_LEXFS_DIR {
+                fdops.allocAndSetLexFsFd(core, pm, recvIdx, 0, fe.kind, fe.flags, resId0, fe.offset)
+            } else {
+                fdops.allocAndSetFd(core, pm, recvIdx, 0, fe)
+            }
+            if nfd >= 0 { ring.putI32LE(mut &cbuf, 16 + inst * 4, i32(nfd)); inst += 1 } else { trunc = true; fdops.closeResourceByKindWithFlags(core, pm, fe0.kind, resId0, fe0.flags) }
+        } else { trunc = true; fdops.closeResourceByKindWithFlags(core, pm, fe0.kind, resId0, fe0.flags) }
     }
     if inst > 0 {
         let cLen = u64(16 + inst * 4); ring.putU64LE(mut &cbuf, 0, cLen); ring.putU32LE(mut &cbuf, 8, 1); ring.putU32LE(mut &cbuf, 12, 1)
         let al = (cLen + 7) & ~u64(7); let wLen = if al <= ctrlLen { int(al) } else { int(cLen) }
         if uaccess.copyToUser(mut &core.pool, pm, cr3, ctrlVa, &cbuf[0..wLen]) { outCtrlLen = u64(wLen) } else {
-            for k in 0..inst { let _s = core.setFd(pm, recvIdx, int(ring.getI32LE(&cbuf, 16 + k * 4)), fdops.emptyFd()); fdops.closeResourceByKind(core, pm, aux[0].batches[bIdx].fds[k].kind, aux[0].batches[bIdx].fds[k].targetIdx) }
+            for k in 0..inst {
+                let rfd = int(ring.getI32LE(&cbuf, 16 + k * 4))
+                let _s = core.setFd(pm, recvIdx, rfd, fdops.emptyFd())
+                cold.setFdHighIno16(core, pm, core.fdOwner(recvIdx), rfd, 0)
+                let feK = aux[0].batches[bIdx].fds[k]
+                let resIdK = rightsBatchResId(feK, aux[0].batches[bIdx].hiIno[k])
+                fdops.closeResourceByKindWithFlags(core, pm, feK.kind, resIdK, feK.flags)
+            }
             trunc = true; outCtrlLen = 0
         }
     }
     if (flags & u32(0x02)) != 0 {
         if !trunc {
-            for k in 0..want { fdops.addResourceRefByKind(core, aux[0].batches[bIdx].fds[k].kind, aux[0].batches[bIdx].fds[k].targetIdx) }
+            for k in 0..want {
+                let feK = aux[0].batches[bIdx].fds[k]
+                let resIdK = rightsBatchResId(feK, aux[0].batches[bIdx].hiIno[k])
+                fdops.addResourceRefByKindWithFlags(core, feK.kind, resIdK, feK.flags)
+            }
         }
     } else {
         aux[0].batches[bIdx].used = byte(0)
     }
     if trunc { outFlags |= u32(0x08) }; writeMsgCtrlFlags(core, pm, cr3, msgVa, outCtrlLen, outFlags)
 }
-fn unixSendFramed(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, cr3: u64, sIdx: int, useIov: bool, msgIov: u64, msgIovLen: u64, flatVa: u64, flatLen: u64, rFds: &[tcb.FdEntry], rCnt: int): u64 {
+fn unixSendFramed(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, cr3: u64, sIdx: int, useIov: bool, msgIov: u64, msgIovLen: u64, flatVa: u64, flatLen: u64, rFds: &[tcb.FdEntry], rHiIno: &[u16], rCnt: int): u64 {
     let pRes = unixPeerReady(core, sIdx); if pRes < 0 { return 0 -% u64(-int(pRes)) }
     let pIdx = int(pRes); let pRo = core.net.sockPtrRo(pIdx)[0]; var total: u64 = 0
     if useIov {
@@ -4123,7 +4160,7 @@ fn unixSendFramed(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, cr3: u64, sIdx:
         if acc != total { return ~u64(13) }
     } else if total > 0 { if !copyUserRing(core, pm, cr3, flatVa, int(total), rxP, curTail, false) { return ~u64(13) }; curTail = curTail +% u32(total) }
     let aux = pm.sliceMut[fdops.UnixAuxPage](auxP, 1); var bIdx: byte = byte(0xff)
-    if rCnt > 0 { commitRightsBatch(core, aux, freeB, rFds, rCnt); bIdx = byte(freeB) }
+    if rCnt > 0 { commitRightsBatch(core, aux, freeB, rFds, rHiIno, rCnt); bIdx = byte(freeB) }
     let ms = int(aux[0].msgTail & 63); aux[0].msgLens[ms] = u32(total); aux[0].msgRights[ms] = bIdx; aux[0].msgTail = aux[0].msgTail +% 1
     core.net.sockPtr(pIdx)[0].rxTail = curTail; core.net.sockPtr(pIdx)[0].udpMsgLen = u16(aux[0].msgTail -% aux[0].msgHead)
     core.net.recordEpollNotify(pIdx); fdops.notifySocketEpoll(core, pm, pIdx); return total
@@ -4176,9 +4213,10 @@ fn unixRecvFramed(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, cr3: u64, sIdx:
 }
 fn sendMsgUnix(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, senderIdx: int, cr3: u64, sIdx: int, msgIov: u64, msgIovLen: u64, ctrlVa: u64, ctrlLen: u64): u64 {
     var rFds: [8]tcb.FdEntry = [fdops.emptyFd(); 8]
-    let rCnt = parseScmRights(core, pm, senderIdx, cr3, ctrlVa, ctrlLen, mut &rFds); if rCnt < 0 { return 0 -% u64(-int(rCnt)) }
+    var rHiIno: [8]u16 = [0; 8]
+    let rCnt = parseScmRights(core, pm, senderIdx, cr3, ctrlVa, ctrlLen, mut &rFds, mut &rHiIno); if rCnt < 0 { return 0 -% u64(-int(rCnt)) }
     if isUnixSeqpacket(core, sIdx) {
-        let rv = unixSendFramed(core, pm, cr3, sIdx, true, msgIov, msgIovLen, 0, 0, &rFds, int(rCnt))
+        let rv = unixSendFramed(core, pm, cr3, sIdx, true, msgIov, msgIovLen, 0, 0, &rFds, &rHiIno, int(rCnt))
         if rv == ~u64(10) || isSocketTxFull(core, sIdx) { clearEpollEdgeBySock(core, pm, sIdx, 4) }; return rv
     }
     var pIdx = -1; var auxP: u64 = 0
@@ -4190,7 +4228,7 @@ fn sendMsgUnix(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, senderIdx: int, cr
     }
     let rv = sendMsgTcpChecked(core, pm, cr3, sIdx, msgIov, msgIovLen); if (rv >> 63) != 0 { return rv }
     if rCnt > 0 {
-        let aux = pm.sliceMut[fdops.UnixAuxPage](auxP, 1); commitRightsBatch(core, aux, int(aux[0].rightsTail & 31), &rFds, int(rCnt))
+        let aux = pm.sliceMut[fdops.UnixAuxPage](auxP, 1); commitRightsBatch(core, aux, int(aux[0].rightsTail & 31), &rFds, &rHiIno, int(rCnt))
         aux[0].rightsTail = aux[0].rightsTail +% 1; fdops.notifySocketEpoll(core, pm, pIdx)
     }
     return rv
@@ -4204,7 +4242,7 @@ fn tcpWriteFromUser(
     userVa: u64,
     count: u64
 ): u64 {
-    if isUnixSeqpacket(core, sockIdx) { var noFds: [1]tcb.FdEntry = [fdops.emptyFd(); 1]; return unixSendFramed(core, pm, cr3, sockIdx, false, 0, 0, userVa, count, &noFds, 0) }
+    if isUnixSeqpacket(core, sockIdx) { var noFds: [1]tcb.FdEntry = [fdops.emptyFd(); 1]; var noHi: [1]u16 = [0; 1]; return unixSendFramed(core, pm, cr3, sockIdx, false, 0, 0, userVa, count, &noFds, &noHi, 0) }
     if core.net.ready {
         let _u12 = core.net.poll(mut &core.pool, pm)
     }
@@ -6659,7 +6697,13 @@ pub fn sysEpollCtl(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, epfd
     } else {
         let tFe = core.getFd(pm, idx, int(fdU64))
         if tFe.kind == tcb.FD_NONE { return ~u64(8) }
-        rk = tFe.kind; oc = core.coreId; rid = u32(tFe.targetIdx); fdFlags = tFe.flags
+        rk = tFe.kind; oc = core.coreId
+        rid = if rk == tcb.FD_LEXFS_FILE || rk == tcb.FD_LEXFS_DIR {
+            cold.getLexFsFdIno(core, pm, idx, int(fdU64))
+        } else {
+            u32(tFe.targetIdx)
+        }
+        fdFlags = tFe.flags
     }
     if rk == tcb.FD_LEXFS_FILE {
         resolveEpollLexFsTarget(core, pm, fdFlags, rid, mut &oc, mut &rid)

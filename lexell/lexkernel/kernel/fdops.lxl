@@ -155,6 +155,7 @@ pub type UnixRightsBatch = value record {
     pub count: byte
     pub pad: u16
     pub fds: [8]tcb.FdEntry
+    pub hiIno: [8]u16
 }
 
 pub type UnixAuxPage = value record {
@@ -219,7 +220,56 @@ pub fn allocAndSetFd(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, mi
     if fd < 0 {
         return -24 // -EMFILE
     }
+    let owner = core.fdOwner(idx)
+    if fd >= tcb.INLINE_FDS && core.tcbPtrRo(owner)[0].fdTableL0Phys == 0 {
+        if !cold.ensureTgidFdTable(core, pm, owner) {
+            return -12 // -ENOMEM
+        }
+    }
     if !core.setFd(pm, idx, fd, entry) {
+        return -12 // -ENOMEM
+    }
+    return fd
+}
+
+pub fn setLexFsFd(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: int,
+    kind: byte, flags: byte, ino32: u32, offset: u32
+): bool {
+    if fd < 0 || fd >= tcb.MAX_FDS { return false }
+    let owner = core.fdOwner(idx)
+    var l0Phys = core.tcbPtrRo(owner)[0].fdTableL0Phys
+    if l0Phys == 0 && fd >= tcb.INLINE_FDS {
+        if !cold.ensureTgidFdTable(core, pm, owner) { return false }
+        l0Phys = core.tcbPtrRo(owner)[0].fdTableL0Phys
+    }
+    if l0Phys != 0 {
+        if core.tcbPtrRo(idx)[0].fdTableL0Phys == 0 {
+            core.tcbPtr(idx)[0].fdTableL0Phys = l0Phys
+            core.tcbPtr(idx)[0].leaderCore = core.coreId
+            core.tcbPtr(idx)[0].fdLeaderIdx = u16(owner)
+        }
+        let tw = ring.makeFdTarget(1, kind, core.coreId, ino32)
+        if !core.setTgidFd(pm, owner, fd, tw, flags, offset) { return false }
+        cold.setFdHighIno16(core, pm, owner, fd, u16(ino32 >> 16))
+        return true
+    }
+    core.tcbPtr(owner)[0].fds[fd] = tcb.FdEntry{
+        kind: kind, flags: flags, targetIdx: u16(ino32 & 0xffff), offset: offset
+    }
+    cold.setFdHighIno16(core, pm, owner, fd, u16(ino32 >> 16))
+    return true
+}
+
+pub fn allocAndSetLexFsFd(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, minFd: int,
+    kind: byte, flags: byte, ino32: u32, offset: u32
+): int {
+    let fd = allocFd(core, pm, idx, minFd)
+    if fd < 0 {
+        return -24 // -EMFILE
+    }
+    if !setLexFsFd(core, pm, idx, fd, kind, flags, ino32, offset) {
         return -12 // -ENOMEM
     }
     return fd
@@ -804,7 +854,8 @@ pub fn handleLexFsInodeRefMsg(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, lid
     }
 }
 
-pub fn addResourceRefByKindWithFlags(core: mut &tcb.CoreLocal, kind: byte, targetIdx: u16, fdFlags: byte) {
+pub fn addResourceRefByKindWithFlags(core: mut &tcb.CoreLocal, kind: byte, resId: u32, fdFlags: byte) {
+    let targetIdx = u16(resId & 0xffff)
     if kind == tcb.FD_PIPE_READ {
         let pIdx = int(targetIdx) & pipe.PIPE_MASK
         core.pipes[pIdx].readers += 1
@@ -850,7 +901,7 @@ pub fn addResourceRefByKindWithFlags(core: mut &tcb.CoreLocal, kind: byte, targe
         core.vfs.addOpenRef(int(targetIdx))
     } else if kind == tcb.FD_LEXFS_FILE {
         let pm2 = arch.PhysMapper.newWithInvpcid(core.hhdmBase, core.hasInvpcid != 0)
-        addLexFsInodeRef(core, pm2, (fdFlags >> 5) & 7, u32(targetIdx))
+        addLexFsInodeRef(core, pm2, (fdFlags >> 5) & 7, resId)
     } else if kind == tcb.FD_INOTIFY {
         let pm2 = arch.PhysMapper.newWithInvpcid(core.hhdmBase, core.hasInvpcid != 0)
         inotifyAddRef(core, pm2, int(targetIdx))
@@ -858,11 +909,11 @@ pub fn addResourceRefByKindWithFlags(core: mut &tcb.CoreLocal, kind: byte, targe
 }
 
 pub fn addResourceRefByKind(core: mut &tcb.CoreLocal, kind: byte, targetIdx: u16) {
-    addResourceRefByKindWithFlags(core, kind, targetIdx, 0)
+    addResourceRefByKindWithFlags(core, kind, u32(targetIdx), 0)
 }
 
 pub fn dupFdRef(core: mut &tcb.CoreLocal, fe: tcb.FdEntry) {
-    addResourceRefByKindWithFlags(core, fe.kind, fe.targetIdx, fe.flags)
+    addResourceRefByKindWithFlags(core, fe.kind, u32(fe.targetIdx), fe.flags)
 }
 
 pub fn duplicateTargetFdIntoCaller(
@@ -871,19 +922,22 @@ pub fn duplicateTargetFdIntoCaller(
     if targetfd < 0 || targetfd >= tcb.MAX_FDS { return ~u64(8) } // -EBADF
     let targetFe = core.getFd(pm, targetOwnerIdx, targetfd)
     if targetFe.kind == tcb.FD_NONE { return ~u64(8) } // -EBADF
+    let isLex = targetFe.kind == tcb.FD_LEXFS_FILE || targetFe.kind == tcb.FD_LEXFS_DIR
+    let lexIno32 = if isLex { cold.getLexFsFdIno(core, pm, targetOwnerIdx, targetfd) } else { u32(targetFe.targetIdx) }
     let targetL0 = core.tcbPtrRo(targetOwnerIdx)[0].fdTableL0Phys
     if targetL0 != 0 {
         let oldTw = tcb.readTgidFdTargetAcquire(pm, targetL0, targetfd)
         if oldTw != 0 && ring.fdTargetCore(oldTw) != core.coreId {
             let callerOwner = core.fdOwner(callerIdx)
             if core.tcbPtrRo(callerOwner)[0].fdTableL0Phys == 0 {
-                if !core.ensureTgidFdTable(pm, callerOwner) { return ~u64(11) } // -ENOMEM
+                if !cold.ensureTgidFdTable(core, pm, callerOwner) { return ~u64(11) } // -ENOMEM
             }
             let newFd = allocFd(core, pm, callerIdx, 0)
             if newFd < 0 { return ~u64(23) } // -EMFILE
             if !core.setTgidFd(pm, callerOwner, newFd, oldTw, targetFe.flags | tcb.FD_FLAG_CLOEXEC, targetFe.offset) {
                 return ~u64(11) // -ENOMEM
             }
+            cold.setFdHighIno16(core, pm, callerOwner, newFd, if isLex { u16(ring.fdTargetResId(oldTw) >> 16) } else { 0 })
             let _pm = core.pushPeerMsg(ring.fdTargetCore(oldTw), ring.KernelMsg.fdProxyReq(core.coreId, ring.FdProxyReqCmd{
                 cr3: 0, arg1: 0, arg2: 0, arg3: 0,
                 seq: 0, fdOrResId: ring.fdTargetResId(oldTw), lenOrFlags: u32(ring.fdTargetKind(oldTw)) | (u32(targetFe.flags) << 8), callerSlot: 0, fdOp: ring.FD_OP_ADD_REF
@@ -893,9 +947,13 @@ pub fn duplicateTargetFdIntoCaller(
     }
     var newFe = targetFe
     newFe.flags |= tcb.FD_FLAG_CLOEXEC
-    let newFd = allocAndSetFd(core, pm, callerIdx, 0, newFe)
+    let newFd = if isLex {
+        allocAndSetLexFsFd(core, pm, callerIdx, 0, newFe.kind, newFe.flags, lexIno32, newFe.offset)
+    } else {
+        allocAndSetFd(core, pm, callerIdx, 0, newFe)
+    }
     if newFd < 0 { return 0 -% u64(-newFd) }
-    dupFdRef(core, newFe)
+    addResourceRefByKindWithFlags(core, newFe.kind, lexIno32, newFe.flags)
     return u64(newFd)
 }
 
@@ -1100,13 +1158,25 @@ fn detachUnixAuxToQ(core: mut &tcb.CoreLocal, sIdx: int, q: mut &[u64], qt: mut 
         }
     }
 }
-fn popNextUnixAuxFd(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, q: mut &[u64], qh: mut &int, qt: int, curB: mut &int, curK: mut &int, outK: mut &byte, outT: mut &u16): bool {
+fn popNextUnixAuxFd(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, q: mut &[u64], qh: mut &int, qt: int, curB: mut &int, curK: mut &int, outK: mut &byte, outResId: mut &u32, outFl: mut &byte): bool {
     while qh < qt {
         let cur = q[qh]; let aux = pm.sliceMut[UnixAuxPage](cur, 1)
         while curB < 32 {
             if aux[0].batches[curB].used != 0 {
                 let n = if aux[0].batches[curB].count > 8 { 8 } else { int(aux[0].batches[curB].count) }
-                if curK < n { outK = aux[0].batches[curB].fds[curK].kind; outT = aux[0].batches[curB].fds[curK].targetIdx; curK += 1; return true }
+                if curK < n {
+                    let fe = aux[0].batches[curB].fds[curK]
+                    let hi = aux[0].batches[curB].hiIno[curK]
+                    outK = fe.kind
+                    outFl = fe.flags
+                    outResId = if fe.kind == tcb.FD_LEXFS_FILE || fe.kind == tcb.FD_LEXFS_DIR {
+                        (u32(hi) << 16) | u32(fe.targetIdx)
+                    } else {
+                        u32(fe.targetIdx)
+                    }
+                    curK += 1
+                    return true
+                }
                 aux[0].batches[curB].used = byte(0)
             }
             curB += 1; curK = 0
@@ -1410,10 +1480,11 @@ fn closePipeEndpoint(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, kind: byte, 
     notifyPipeEpoll(core, pm, pIdx)
 }
 
-pub fn closeResourceByKindWithFlags(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, kind0: byte, targetIdx0: u16, fdFlags0: byte) {
-    var kind = kind0; var targetIdx = targetIdx0; var fdFlags = fdFlags0
+pub fn closeResourceByKindWithFlags(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, kind0: byte, resId0: u32, fdFlags0: byte) {
+    var kind = kind0; var resId = resId0; var fdFlags = fdFlags0
     var auxQ: [4]u64 = [0; 4]; var qh = 0; var qt = 0; var curB = 0; var curK = 0
     while true {
+    let targetIdx = u16(resId & 0xffff)
     if kind == tcb.FD_PIPE_READ || kind == tcb.FD_PIPE_WRITE || kind == tcb.FD_PIPE_RDWR {
         closePipeEndpoint(core, pm, kind, targetIdx)
     } else if kind == tcb.FD_SOCKET {
@@ -1446,17 +1517,16 @@ pub fn closeResourceByKindWithFlags(core: mut &tcb.CoreLocal, pm: arch.PhysMappe
     } else if kind == tcb.FD_VFS_FILE {
         core.vfs.releaseOpenRef(mut &core.pool, pm, int(targetIdx))
     } else if kind == tcb.FD_LEXFS_FILE {
-        decLexFsInodeRef(core, pm, (fdFlags >> 5) & 7, u32(targetIdx))
+        decLexFsInodeRef(core, pm, (fdFlags >> 5) & 7, resId)
     } else if kind == tcb.FD_INOTIFY {
         inotifyCloseInst(core, pm, int(targetIdx))
     }
-    if qh >= qt || !popNextUnixAuxFd(core, pm, mut &auxQ, mut &qh, qt, mut &curB, mut &curK, mut &kind, mut &targetIdx) { return }
-    fdFlags = 0
+    if qh >= qt || !popNextUnixAuxFd(core, pm, mut &auxQ, mut &qh, qt, mut &curB, mut &curK, mut &kind, mut &resId, mut &fdFlags) { return }
     }
 }
 
 pub fn closeResourceByKind(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, kind0: byte, targetIdx0: u16) {
-    closeResourceByKindWithFlags(core, pm, kind0, targetIdx0, 0)
+    closeResourceByKindWithFlags(core, pm, kind0, u32(targetIdx0), 0)
 }
 
 fn tryFastCloseWaitHead(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, rk: byte, targetIdx: u16, fd: i32, myTgid: u32): bool {
@@ -1510,9 +1580,17 @@ pub fn closeFd(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: int)
     if fe.kind == tcb.FD_NONE {
         return -9 // -EBADF
     }
-    let l0 = core.tcbPtrRo(idx)[0].fdTableL0Phys
+    let fOwner = core.fdOwner(idx)
+    var l0 = core.tcbPtrRo(idx)[0].fdTableL0Phys
+    if l0 == 0 && fOwner != idx {
+        l0 = core.tcbPtrRo(fOwner)[0].fdTableL0Phys
+    }
     var remoteOwner: byte = core.coreId
-    var remoteResId: u32 = u32(fe.targetIdx)
+    var remoteResId: u32 = if fe.kind == tcb.FD_LEXFS_FILE || fe.kind == tcb.FD_LEXFS_DIR {
+        cold.getLexFsFdIno(core, pm, idx, fd)
+    } else {
+        u32(fe.targetIdx)
+    }
     var remoteKind: byte = fe.kind
     if l0 != 0 {
         let tw = tcb.readTgidFdTargetAcquire(pm, l0, fd)
@@ -1523,13 +1601,13 @@ pub fn closeFd(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: int)
         }
     }
     let _ = core.setFd(pm, idx, fd, emptyFd())
-    detachFdOfd(core, pm, core.fdOwner(idx), fd)
+    detachFdOfd(core, pm, fOwner, fd)
     if fe.kind == tcb.FD_VFS_FILE || fe.kind == tcb.FD_VFS_DIR {
-        let fOwner = core.fdOwner(idx)
         let fTgid = u32(if core.tcbPtrRo(fOwner)[0].tgid != 0 { core.tcbPtrRo(fOwner)[0].tgid } else { core.tcbPtrRo(fOwner)[0].id })
         vfsFcntlReleaseTgidNode(core, pm, fTgid, i32(fe.targetIdx))
     }
-    cold.setFdHighOff32(core, pm, core.fdOwner(idx), fd, 0)
+    cold.setFdHighOff32(core, pm, fOwner, fd, 0)
+    cold.setFdHighIno16(core, pm, fOwner, fd, 0)
 
     if remoteOwner != core.coreId {
         let _cp = core.pushPeerMsg(remoteOwner, ring.KernelMsg.fdProxyReq(core.coreId, ring.FdProxyReqCmd{
@@ -1537,7 +1615,7 @@ pub fn closeFd(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: int)
             seq: 0, fdOrResId: remoteResId, lenOrFlags: u32(remoteKind) | (u32(fe.flags) << 8), callerSlot: 0, fdOp: ring.FD_OP_CLOSE_RES
         }))
     } else {
-        closeResourceByKindWithFlags(core, pm, fe.kind, fe.targetIdx, fe.flags)
+        closeResourceByKindWithFlags(core, pm, fe.kind, remoteResId, fe.flags)
     }
     if fe.kind == tcb.FD_INOTIFY || (fe.kind != tcb.FD_EPOLL && core.epollWatchActive > 0) {
         closeFdNotifyAndWatch(core, pm, idx, fd, fe.kind, fe.targetIdx, remoteOwner == core.coreId)
@@ -2336,7 +2414,7 @@ pub fn fdPollEvents(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: i32
     }
     let fe = core.getFd(pm, idx, int(fd))
     if fe.kind == tcb.FD_LEXFS_FILE {
-        return lexfsPollEventsByLid(core, pm, (fe.flags >> 5) & 7, u32(fe.targetIdx))
+        return lexfsPollEventsByLid(core, pm, (fe.flags >> 5) & 7, cold.getLexFsFdIno(core, pm, idx, int(fd)))
     }
     return fdPollEventsByRes(core, pm, idx, fe.kind, fe.targetIdx, fe.offset)
 }
@@ -2668,6 +2746,11 @@ pub fn statToStatx(st: &[byte], sx: mut &[byte]) {
     let rMin = u32((rdev & 0xff) | ((rdev >> 12) & ~u64(0xff)))
     ring.putU32LE(sx, 128, rMaj)
     ring.putU32LE(sx, 132, rMin)
+    let dev = ring.getU64LE(st, 0)
+    let dMaj = u32(((dev >> 8) & 0xfff) | ((dev >> 32) & ~u64(0xfff)))
+    let dMin = u32((dev & 0xff) | ((dev >> 12) & ~u64(0xff)))
+    ring.putU32LE(sx, 136, dMaj)
+    ring.putU32LE(sx, 140, dMin)
 }
 
 fn fillStatForPath(
@@ -2796,18 +2879,26 @@ pub fn sysOpenEmptyPath(
         (if (flags & O_CLOEXEC) != 0 { tcb.FD_FLAG_CLOEXEC } else { 0 }) |
         (if (flags & O_APPEND) != 0 { tcb.FD_FLAG_APPEND } else { 0 }) |
         (if (flags & O_NONBLOCK) != 0 { tcb.FD_FLAG_NONBLOCK } else { 0 })
-    if srcFe.kind == tcb.FD_LEXFS_FILE || srcFe.kind == tcb.FD_LEXFS_DIR {
+    let isLex = srcFe.kind == tcb.FD_LEXFS_FILE || srcFe.kind == tcb.FD_LEXFS_DIR
+    if isLex {
         fdFlags = (fdFlags & 0x1f) | (srcFe.flags & 0xe0)
     }
+    let srcIno32 = if isLex { cold.getLexFsFdIno(core, pm, idx, int(dirfdU64)) } else { u32(srcFe.targetIdx) }
     let newFe = tcb.FdEntry{ kind: srcFe.kind, flags: fdFlags, targetIdx: srcFe.targetIdx, offset: 0 }
-    let newFd = allocAndSetFd(core, pm, idx, 0, newFe)
+    let newFd = if isLex {
+        allocAndSetLexFsFd(core, pm, idx, 0, srcFe.kind, fdFlags, srcIno32, 0)
+    } else {
+        allocAndSetFd(core, pm, idx, 0, newFe)
+    }
     if newFd < 0 { return 0 -% u64(-newFd) }
     let l0 = core.tcbPtrRo(idx)[0].fdTableL0Phys
     var didRemote = false
     if l0 != 0 {
         let oldTw = tcb.readTgidFdTargetAcquire(pm, l0, int(dirfdU64))
         if oldTw != 0 && ring.fdTargetCore(oldTw) != core.coreId {
-            let _st = core.setTgidFd(pm, core.fdOwner(idx), newFd, oldTw, fdFlags, 0)
+            let owner = core.fdOwner(idx)
+            let _st = core.setTgidFd(pm, owner, newFd, oldTw, fdFlags, 0)
+            cold.setFdHighIno16(core, pm, owner, newFd, if isLex { u16(ring.fdTargetResId(oldTw) >> 16) } else { 0 })
             let _pm = core.pushPeerMsg(ring.fdTargetCore(oldTw), ring.KernelMsg.fdProxyReq(core.coreId, ring.FdProxyReqCmd{
                 cr3: 0, arg1: 0, arg2: 0, arg3: 0,
                 seq: 0, fdOrResId: ring.fdTargetResId(oldTw), lenOrFlags: u32(ring.fdTargetKind(oldTw)) | (u32(fdFlags) << 8), callerSlot: 0, fdOp: ring.FD_OP_ADD_REF
@@ -2816,7 +2907,7 @@ pub fn sysOpenEmptyPath(
         }
     }
     if !didRemote {
-        dupFdRef(core, newFe)
+        addResourceRefByKindWithFlags(core, srcFe.kind, srcIno32, fdFlags)
     }
     attachOpenExtFlags(core, pm, idx, newFd, flags)
     return u64(newFd)
@@ -4275,19 +4366,32 @@ fn finishDupWithRemoteOwner(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: 
     }
     let hi32 = cold.getFdHighOff32(core, pm, owner, oldfd)
     cold.setFdHighOff32(core, pm, owner, newfd, hi32)
-    let l0 = core.tcbPtrRo(idx)[0].fdTableL0Phys
+    let isLex = fe.kind == tcb.FD_LEXFS_FILE || fe.kind == tcb.FD_LEXFS_DIR
+    var l0 = core.tcbPtrRo(idx)[0].fdTableL0Phys
+    if l0 == 0 && owner != idx {
+        l0 = core.tcbPtrRo(owner)[0].fdTableL0Phys
+    }
     if l0 != 0 {
         let oldTw = tcb.readTgidFdTargetAcquire(pm, l0, oldfd)
-        if oldTw != 0 && ring.fdTargetCore(oldTw) != core.coreId {
-            let _st = core.setTgidFd(pm, core.fdOwner(idx), newfd, oldTw, newFlags, offset)
-            let _pm = core.pushPeerMsg(ring.fdTargetCore(oldTw), ring.KernelMsg.fdProxyReq(core.coreId, ring.FdProxyReqCmd{
-                cr3: 0, arg1: 0, arg2: 0, arg3: 0,
-                seq: 0, fdOrResId: ring.fdTargetResId(oldTw), lenOrFlags: u32(ring.fdTargetKind(oldTw)) | (u32(newFlags) << 8), callerSlot: 0, fdOp: ring.FD_OP_ADD_REF
-            }))
+        if oldTw != 0 {
+            let fullResId = ring.fdTargetResId(oldTw)
+            let _st = core.setTgidFd(pm, owner, newfd, oldTw, newFlags, offset)
+            cold.setFdHighIno16(core, pm, owner, newfd, if isLex { u16(fullResId >> 16) } else { 0 })
+            if ring.fdTargetCore(oldTw) != core.coreId {
+                let _pm = core.pushPeerMsg(ring.fdTargetCore(oldTw), ring.KernelMsg.fdProxyReq(core.coreId, ring.FdProxyReqCmd{
+                    cr3: 0, arg1: 0, arg2: 0, arg3: 0,
+                    seq: 0, fdOrResId: fullResId, lenOrFlags: u32(ring.fdTargetKind(oldTw)) | (u32(newFlags) << 8), callerSlot: 0, fdOp: ring.FD_OP_ADD_REF
+                }))
+            } else {
+                addResourceRefByKindWithFlags(core, ring.fdTargetKind(oldTw), fullResId, newFlags)
+            }
             return
         }
     }
-    dupFdRef(core, fe)
+    let hiIno16 = if isLex { cold.getFdHighIno16(core, pm, owner, oldfd) } else { u16(0) }
+    cold.setFdHighIno16(core, pm, owner, newfd, hiIno16)
+    let resId = if isLex { (u32(hiIno16) << 16) | u32(fe.targetIdx) } else { u32(fe.targetIdx) }
+    addResourceRefByKindWithFlags(core, fe.kind, resId, newFlags)
 }
 
 pub fn sysDup(
@@ -4332,6 +4436,12 @@ pub fn sysDup(
         fe.flags = fe.flags | tcb.FD_FLAG_CLOEXEC
     } else {
         fe.flags = fe.flags & ~tcb.FD_FLAG_CLOEXEC
+    }
+    let owner = core.fdOwner(idx)
+    if int(newfd) >= tcb.INLINE_FDS && core.tcbPtrRo(owner)[0].fdTableL0Phys == 0 {
+        if !cold.ensureTgidFdTable(core, pm, owner) {
+            return ~u64(11) // -ENOMEM
+        }
     }
     if !core.setFd(pm, idx, int(newfd), fe) {
         return ~u64(11) // -ENOMEM
@@ -5036,10 +5146,11 @@ pub fn sysReadlink(
             tgtBuf[tLen] = byte(']'); tLen += 1
         } else if tFe.kind == tcb.FD_LEXFS_FILE || tFe.kind == tcb.FD_LEXFS_DIR {
             let lid = (tFe.flags >> 5) & 7
+            let lexIno = cold.getLexFsFdIno(core, pm, t, mFd)
             let s: &str = "ext4:["; for i in 0..6 { tgtBuf[i] = s.bytes()[i] }; tLen = 6
             procfs.appendU64(tgtBuf, mut &tLen, u64(lid))
             tgtBuf[tLen] = byte(':'); tLen += 1
-            procfs.appendU64(tgtBuf, mut &tLen, u64(tFe.targetIdx))
+            procfs.appendU64(tgtBuf, mut &tLen, u64(lexIno))
             tgtBuf[tLen] = byte(']'); tLen += 1
         } else {
             let s: &str = "anon_inode:[fd]"; for i in 0..15 { tgtBuf[i] = s.bytes()[i] }; tLen = 15
@@ -6601,11 +6712,35 @@ pub fn blkdevBRwFromUser(
     return blkdevRwQueueFromUser(mut &core.pool, mut &arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueueB, pm, cr3, isWrite, startOff, userVa, count)
 }
 
+fn resolveLexFsShmPage0ByLid(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, lid: byte): u64 {
+    var oCore: byte = 0
+    var oSlot: byte = 0
+    let mtPhys = core.getMountTablePhys()
+    if mtPhys != 0 {
+        if vfs.mountLexFsOwner(mtPhys, pm, lid, mut &oCore, mut &oSlot) != 1 {
+            return 0
+        }
+    } else if lid != 0 {
+        return 0
+    }
+    if int(oSlot) < 0 || int(oSlot) >= lexfs.MAX_CORE_LEXFS_SLOTS { return 0 }
+    if oCore == core.coreId {
+        if int(oSlot) > 0 && core.extraLexFsSlots[int(oSlot) - 1] == 0 { return 0 }
+        return core.lexfsPtrRo(int(oSlot)).shmPhys[0]
+    }
+    if core.dynArenaBase == 0 || int(oCore) >= tcb.MAX_CORES { return 0 }
+    let rc = core.remoteCoreRo(int(oCore))
+    if int(oSlot) > 0 && rc[0].extraLexFsSlots[int(oSlot) - 1] == 0 { return 0 }
+    return rc[0].lexfsPtrRo(int(oSlot)).shmPhys[0]
+}
+
 pub fn sysStatfs(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, pathOrFd: u64, bufVa: u64, isFd: bool): u64 {
     if bufVa == 0 {
         return ~u64(13) // -EFAULT
     }
     var fsType: u64 = 0x01021994 // TMPFS_MAGIC
+    var isLexFs = false
+    var lexShmPage0: u64 = 0
     if isFd {
         if pathOrFd >= u64(tcb.MAX_FDS) {
             return ~u64(8) // -EBADF
@@ -6616,7 +6751,8 @@ pub fn sysStatfs(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, pathOr
         }
         let k = fe.kind
         if k == tcb.FD_LEXFS_FILE || k == tcb.FD_LEXFS_DIR {
-            fsType = 0xef53
+            isLexFs = true
+            lexShmPage0 = resolveLexFsShmPage0ByLid(core, pm, (fe.flags >> 5) & 7)
         } else if k == tcb.FD_SYNTH {
             let sc = tcb.synthCode(fe)
             if sc >= tcb.SYNTH_PROC_GFILE_BASE {
@@ -6632,8 +6768,13 @@ pub fn sysStatfs(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, pathOr
             return 0 -% u64(-nlen)
         }
         let normSlice = &normBuf[0..int(nlen)]
-        if isLexFsRoute(core, pm, normSlice) {
-            fsType = 0xef53
+        var me = vfs.emptyMountEntry()
+        if lookupLexFsMount(core, pm, normSlice, mut &me) {
+            isLexFs = true
+            lexShmPage0 = resolveLexFsShmPage0ByLid(core, pm, me.lexfsId)
+        } else if isLexFsRoute(core, pm, normSlice) {
+            isLexFs = true
+            lexShmPage0 = resolveLexFsShmPage0ByLid(core, pm, 0)
         } else {
             let smRes = procfs.lookupSysPath(normSlice)
             if smRes.kind != procfs.SYS_MATCH_NONE {
@@ -6646,15 +6787,19 @@ pub fn sysStatfs(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, pathOr
         }
     }
     var sf: [120]byte = [0; 120]
-    ring.putU64LE(mut &sf, 0, fsType)
-    ring.putU64LE(mut &sf, 8, 4096)
-    ring.putU64LE(mut &sf, 16, 32768)
-    ring.putU64LE(mut &sf, 24, 16384)
-    ring.putU64LE(mut &sf, 32, 16384)
-    ring.putU64LE(mut &sf, 40, 16384)
-    ring.putU64LE(mut &sf, 48, 8192)
-    ring.putU64LE(mut &sf, 64, 255)
-    ring.putU64LE(mut &sf, 72, 4096)
+    if isLexFs {
+        lexfs.fillStatfsFromShm(lexShmPage0, pm, mut &sf)
+    } else {
+        ring.putU64LE(mut &sf, 0, fsType)
+        ring.putU64LE(mut &sf, 8, 4096)
+        ring.putU64LE(mut &sf, 16, 32768)
+        ring.putU64LE(mut &sf, 24, 16384)
+        ring.putU64LE(mut &sf, 32, 16384)
+        ring.putU64LE(mut &sf, 40, 16384)
+        ring.putU64LE(mut &sf, 48, 8192)
+        ring.putU64LE(mut &sf, 64, 255)
+        ring.putU64LE(mut &sf, 72, 4096)
+    }
     return if uaccess.copyToUser(mut &core.pool, pm, core.tcbPtr(idx)[0].regs.cr3, bufVa, &sf) { 0 } else { ~u64(13) }
 }
 
