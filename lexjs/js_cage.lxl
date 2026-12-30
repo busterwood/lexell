@@ -131,6 +131,7 @@ pub const CAGE_UPVAL_CONST_EPOCH_OFF: u32 = 0x000100C4 // bumped when any AUX_FL
 pub const CAGE_FIELD_TYPE_EPOCH_OFF: u32  = 0x000100C8 // bumped when any watched FieldType (shape or slotRep) widens/invalidates
 pub const CAGE_FUNC_CALL_DIRTY_OFF: u32   = 0x000100CC // 0=clean, 1=Function.prototype.{call,apply,bind,__proto__} dirty, 2=closure bag has .call/.apply
 pub const CAGE_ACTIVE_VM_PTR_OFF: u32     = 0x000100D0 // per-Cell Box[[]Vm]* pointer for zero-percell.with JIT bridge (R14-relative!)
+pub const CAGE_WP_FIRE_ADDR_OFF: u32      = 0x000100D8 // L1i watchpoint fire stub RX addr (0 when no JIT active)
 const IMMIX_HOLE_RING_CAP: int           = 256
 const IMMIX_HOLE_RING_SCRATCH_OFF: int   = 2048 // gcScratch[2048..4095] (u32 idx 512..1023)
 pub const JIT_ROPE_CAP: int              = 4096
@@ -160,6 +161,17 @@ pub const CAGE_OBJ_PROTO_BITS_OFF: u32   = 0x00018C00
 // 256 x u32 hashed per-schema FieldType epoch table (sid & 255) [0x00018E00..0x00019200)
 pub const CAGE_FIELD_EPOCH_TAB_OFF: u32  = 0x00018E00
 const CAGE_FIELD_EPOCH_TAB_I32_BASE: int = 0x00018E00 >> 2
+// 65536-bit (8 KiB) watched-schema bitmap for L2 watchpoints [0x00019200..0x0001B200)
+pub const CAGE_WP_SID_BITS_OFF: u32      = 0x00019200
+const CAGE_WP_SID_BITS_I32_BASE: int     = 0x00019200 >> 2
+pub const WP_KIND_SLOT_REP: u64          = 1
+pub const WP_KIND_NOT_NUM: u64           = 2
+pub const WP_KIND_FT_BUCKET: u64         = 3
+pub const WP_KIND_FIELD_TYPE_EPOCH: u64  = 4
+pub const WP_KIND_PROTO_EPOCH: u64       = 5
+pub const WP_KIND_GLOBAL_CONST: u64      = 6
+pub fn wpKey(kind: u64, arg: u64): u64 { return (kind << 60) | arg }
+pub fn dummyWpFireHook(_k: u64) {}
 pub const CAGE_SCHEMA_REPS_OFF: u32      = 0x00810000
 const CAGE_SCHEMA_REPS_I32_BASE: int     = 0x00810000 >> 2
 pub const CAGE_SCHEMA_NOT_NUM_OFF: u32   = 0x00C10000
@@ -513,6 +525,7 @@ pub type Heap = record {
     pub foldedGlobalSyms: FastMap[u32, byte] // symbols actually constant-folded by L2 (for exact epoch invalidation!)
     pub protoEpoch: u32
     pub arrayProtoIsClean: bool
+    pub wpFireHook: fn(u64)
 
     // String intern table (bit 31 = 0) & GC heap/rope string table (bit 31 = 1)
     pub symNames: []str
@@ -892,6 +905,7 @@ pub fn newHeap(): Heap {
         transitions: newFastMap(),
         protoEpoch: u32(1),
         arrayProtoIsClean: true,
+        wpFireHook: dummyWpFireHook,
         symNames: withCapacity(128),
         symAscii: withCapacity(128),
         symHashes: withCapacity(128),
@@ -1332,12 +1346,32 @@ pub fn (h: &Heap) isSchemaSlotNotNum(sid: u32, slot: int): bool {
     return (cPeekI32(h.schemaNotNum, CAGE_SCHEMA_NOT_NUM_I32_BASE + idx) & (1 << (slot & 15))) != 0
 }
 
+pub fn (h: &Heap) isWpSidWatched(sid: u32): bool {
+    if int(sid) >= SCHEMA_PROTO_SLOTS || isNull(h.cage) { return false }
+    let w = cPeekI32(h.cage, CAGE_WP_SID_BITS_I32_BASE + (int(sid) >> 5))
+    return (w & (1 << (int(sid) & 31))) != 0
+}
+pub fn (h: &Heap) markWpSidWatched(sid: u32) {
+    if int(sid) >= SCHEMA_PROTO_SLOTS || isNull(h.cage) { return }
+    let idx = CAGE_WP_SID_BITS_I32_BASE + (int(sid) >> 5)
+    let w = cPeekI32(h.cage, idx)
+    let nw = w | (1 << (int(sid) & 31))
+    if nw != w { cPokeI32(h.cage, idx, nw) }
+}
+pub fn (h: &Heap) fireWp(key: u64) {
+    let f = h.wpFireHook
+    f(key)
+}
+
 pub fn (h: &Heap) markSchemaSlotNotNumDirect(sid: u32, slot: int) {
     if slot < 0 || slot >= SCHEMA_REP_MAX_SLOTS || sid < FIRST_USER_SCHEMA || int(sid) >= SCHEMA_PROTO_SLOTS || isNull(h.schemaNotNum) { return }
     let idx = ((slot >> 4) << 16) + int(sid)
     let w = cPeekI32(h.schemaNotNum, CAGE_SCHEMA_NOT_NUM_I32_BASE + idx)
     let nw = w | (1 << (slot & 15))
-    if nw != w { cPokeI32(h.schemaNotNum, CAGE_SCHEMA_NOT_NUM_I32_BASE + idx, nw) }
+    if nw != w {
+        cPokeI32(h.schemaNotNum, CAGE_SCHEMA_NOT_NUM_I32_BASE + idx, nw)
+        if h.isWpSidWatched(sid) { h.fireWp(wpKey(WP_KIND_NOT_NUM, u64(idx))) }
+    }
 }
 
 pub fn (h: &Heap) joinSchemaSlotRepDirect(sid: u32, slot: int, rep: u32) {
@@ -1347,6 +1381,7 @@ pub fn (h: &Heap) joinSchemaSlotRepDirect(sid: u32, slot: int, rep: u32) {
     let newW = oldW | (rep << sh)
     if newW != oldW {
         cPokeI32(h.schemaSlotReps, CAGE_SCHEMA_REPS_I32_BASE + idx, int(js_val.u32BitsToI32(newW)))
+        if h.isWpSidWatched(sid) { h.fireWp(wpKey(WP_KIND_SLOT_REP, u64(idx))) }
         if rep == SREP_I32 || rep == SREP_F64 { h.widenFieldShapeToAny(sid, slot) }
     }
     if rep == SREP_ANY { h.markSchemaSlotNotNumDirect(sid, slot) }
@@ -1357,8 +1392,8 @@ fn (h: &Heap) bumpCageEpochAt(wi: int) {
     let e = u32(cPeekI32(h.cage, wi) & 0xFFFFFFFF)
     cPokeI32(h.cage, wi, int(js_val.u32BitsToI32(if e >= u32(2000000000) { u32(1) } else { e + u32(1) })))
 }
-pub fn (h: &Heap) bumpFieldTypeEpoch() { h.bumpCageEpochAt(int(CAGE_FIELD_TYPE_EPOCH_OFF >> 2)) }
-pub fn (h: &Heap) bumpFieldBucketEpoch(sid: u32) { h.bumpCageEpochAt(CAGE_FIELD_EPOCH_TAB_I32_BASE + (int(sid) & 255)) }
+pub fn (h: &Heap) bumpFieldTypeEpoch() { h.bumpCageEpochAt(int(CAGE_FIELD_TYPE_EPOCH_OFF >> 2)); h.fireWp(wpKey(WP_KIND_FIELD_TYPE_EPOCH, u64(0))) }
+pub fn (h: &Heap) bumpFieldBucketEpoch(sid: u32) { h.bumpCageEpochAt(CAGE_FIELD_EPOCH_TAB_I32_BASE + (int(sid) & 255)); h.fireWp(wpKey(WP_KIND_FT_BUCKET, u64(sid & u32(255)))) }
 pub fn (h: &Heap) readFieldBucketEpoch(sid: u32): u32 {
     return if isNull(h.cage) { u32(1) } else { u32(cPeekI32(h.cage, CAGE_FIELD_EPOCH_TAB_I32_BASE + (int(sid) & 255)) & 0xFFFFFFFF) }
 }
@@ -1458,20 +1493,27 @@ pub fn (h: &Heap) joinSchemaSlotRepsFromDirect(fromSid: u32, toSid: u32) {
     if pCnt == 0 { return }
     let hasNn = !isNull(h.schemaNotNum)
     let nChunks = if pCnt <= 16 { 1 } else if pCnt >= SCHEMA_REP_MAX_SLOTS { SCHEMA_REP_CHUNKS } else { (pCnt + 15) >> 4 }
+    let watchedTo = h.isWpSidWatched(toSid)
     for ch in 0..nChunks {
         let base = ch << 16; let fIdx = base + int(fromSid); let tIdx = base + int(toSid)
         let fW = u32(cPeekI32(h.schemaSlotReps, CAGE_SCHEMA_REPS_I32_BASE + fIdx) & 0xFFFFFFFF)
         if fW != u32(0) {
             let tW = u32(cPeekI32(h.schemaSlotReps, CAGE_SCHEMA_REPS_I32_BASE + tIdx) & 0xFFFFFFFF)
             let newW = tW | fW
-            if newW != tW { cPokeI32(h.schemaSlotReps, CAGE_SCHEMA_REPS_I32_BASE + tIdx, int(js_val.u32BitsToI32(newW))) }
+            if newW != tW {
+                cPokeI32(h.schemaSlotReps, CAGE_SCHEMA_REPS_I32_BASE + tIdx, int(js_val.u32BitsToI32(newW)))
+                if watchedTo { h.fireWp(wpKey(WP_KIND_SLOT_REP, u64(tIdx))) }
+            }
         }
         if hasNn {
             let fn_ = cPeekI32(h.schemaNotNum, CAGE_SCHEMA_NOT_NUM_I32_BASE + fIdx)
             if fn_ != 0 {
                 let tn = cPeekI32(h.schemaNotNum, CAGE_SCHEMA_NOT_NUM_I32_BASE + tIdx)
                 let nn = tn | fn_
-                if nn != tn { cPokeI32(h.schemaNotNum, CAGE_SCHEMA_NOT_NUM_I32_BASE + tIdx, nn) }
+                if nn != tn {
+                    cPokeI32(h.schemaNotNum, CAGE_SCHEMA_NOT_NUM_I32_BASE + tIdx, nn)
+                    if watchedTo { h.fireWp(wpKey(WP_KIND_NOT_NUM, u64(tIdx))) }
+                }
             }
         }
     }
@@ -5269,6 +5311,7 @@ pub fn (h: mut &Heap) setObjProto(objOff: u32, newProtoOff: u32) {
         h.cardMarkIfOld(objOff, pv)
         h.protoEpoch += u32(1)
         h.writeU32(CAGE_PROTO_EPOCH_OFF, h.protoEpoch)
+        h.fireWp(wpKey(WP_KIND_PROTO_EPOCH, u64(0)))
         h.clearMegaCaches()
         return
     }
@@ -5278,6 +5321,7 @@ pub fn (h: mut &Heap) setObjProto(objOff: u32, newProtoOff: u32) {
         h.cardMarkIfOld(objOff, pv)
         h.protoEpoch += u32(1)
         h.writeU32(CAGE_PROTO_EPOCH_OFF, h.protoEpoch)
+        h.fireWp(wpKey(WP_KIND_PROTO_EPOCH, u64(0)))
         h.clearSchemaInitFns()
         h.clearMegaCaches()
         return
@@ -5297,6 +5341,7 @@ pub fn (h: mut &Heap) setObjProto(objOff: u32, newProtoOff: u32) {
         }
         h.protoEpoch += u32(1)
         h.writeU32(CAGE_PROTO_EPOCH_OFF, h.protoEpoch)
+        h.fireWp(wpKey(WP_KIND_PROTO_EPOCH, u64(0)))
         h.clearSchemaInitFns()
         h.clearMegaCaches()
     }
@@ -5337,6 +5382,7 @@ pub fn (h: &Heap) isGlobalSymFolded(sym: u32): bool {
 pub fn (h: mut &Heap) bumpGlobalConstEpoch() {
     let e = h.readU32(CAGE_GLOBAL_CONST_EPOCH_OFF)
     h.writeU32(CAGE_GLOBAL_CONST_EPOCH_OFF, if e >= u32(2000000000) { u32(1) } else { e + u32(1) })
+    h.fireWp(wpKey(WP_KIND_GLOBAL_CONST, u64(0)))
 }
 
 pub fn (h: mut &Heap) setProp(objOff: u32, symId: js_val.SymId, val: js_val.JsVal) {
@@ -7950,7 +7996,10 @@ fn (h: mut &Heap) promoteF64Candidates(stackBase: ptr, activeRbx: ptr) {
                     changed = true
                 }
             }
-            if changed { cPokeI32(h.schemaSlotReps, CAGE_SCHEMA_REPS_I32_BASE + s, int(js_val.u32BitsToI32(rw))) }
+            if changed {
+                cPokeI32(h.schemaSlotReps, CAGE_SCHEMA_REPS_I32_BASE + s, int(js_val.u32BitsToI32(rw)))
+                if h.isWpSidWatched(u32(s)) { h.fireWp(wpKey(WP_KIND_SLOT_REP, u64(s))) }
+            }
         }
         let ei = extIdx[s]
         if ei >= 0 {
@@ -7966,7 +8015,11 @@ fn (h: mut &Heap) promoteF64Candidates(stackBase: ptr, activeRbx: ptr) {
                         chgE = true
                     }
                 }
-                if chgE { cPokeI32(h.schemaSlotReps, CAGE_SCHEMA_REPS_I32_BASE + idx, int(js_val.u32BitsToI32(rwe))); changed = true }
+                if chgE {
+                    cPokeI32(h.schemaSlotReps, CAGE_SCHEMA_REPS_I32_BASE + idx, int(js_val.u32BitsToI32(rwe)))
+                    if h.isWpSidWatched(u32(s)) { h.fireWp(wpKey(WP_KIND_SLOT_REP, u64(idx))) }
+                    changed = true
+                }
             }
         }
         if changed {
