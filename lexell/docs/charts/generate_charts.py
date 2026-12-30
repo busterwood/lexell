@@ -1526,6 +1526,333 @@ def make_lexell_cells_chart(theme_name: str) -> str:
     return svg_wrap(w, h, "\n".join(parts), t)
 
 
+def make_lexfs_bench_chart(theme_name: str) -> str:
+    """LexFS Core v1 (full CNSA 2.0) vs KVM ext4 (C, unencrypted), KVM btrfs (Lexell),
+    and Bare-Metal Host Linux 7.3.10 btrfs (dm-crypt NVMe) — 3-run medians from
+    lexell/lexkernel/benchmarks/bench_lexfs.py."""
+    t = THEMES[theme_name]
+    w, h = 880, 560
+    parts = [
+        text_el(22, 30, "LexFS Core v1 (Full CNSA 2.0) vs KVM ext4, KVM btrfs & Bare-Metal Linux 7.3 btrfs", size=15.0, fill=t["title"], weight="700"),
+        text_el(22, 48, "3-run medians (AMD Ryzen 7 8745HS, 2-vCPU KVM vs bare-metal host dm-crypt NVMe) · AES-256-GCM + SHA-384 Merkle + ML-DSA-87 + 2 barriers always on", size=10.8, fill=t["sub"]),
+        draw_legend([
+            ("LexFS Core v1 (CNSA 2.0)", t["lex"]),
+            ("KVM ext4 (C, unencrypted)", t["peer1"]),
+            ("KVM btrfs (Lexell)", t["peer2"]),
+            ("Host Linux 7.3 btrfs (bare metal)", t["peer3"]),
+        ], 22, 70, t),
+    ]
+
+    # Top row: 2 side-by-side Throughput panels (linear scales!)
+    def draw_hbar_panel(px, py, pw, ph, title, rows, max_val, ticks, tick_fmt, val_fmt):
+        parts.append(f'  <rect x="{px}" y="{py}" width="{pw}" height="{ph}" rx="8" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
+        parts.append(text_el(px + 14, py + 22, title, size=12.0, fill=t["title"], weight="700"))
+        lbl_w = 132
+        bleft = px + lbl_w
+        bright = px + pw - 74
+        bspan = bright - bleft
+        top = py + 36
+        bottom = py + ph - 26
+        for tk in ticks:
+            tx = bleft + (tk / max_val) * bspan
+            parts.append(f'  <line x1="{tx:.1f}" y1="{top}" x2="{tx:.1f}" y2="{bottom}" stroke="{t["grid"]}" stroke-width="1"/>')
+            parts.append(text_el(tx, bottom + 15, tick_fmt(tk), size=9.5, fill=t["sub"], anchor="middle"))
+        ry = top + 6
+        row_step = (bottom - top - 8) / len(rows)
+        for rname, rsub, vals in rows:
+            bh, gap = 8.5, 2.2
+            gh = len(vals) * bh + (len(vals) - 1) * gap
+            cy = ry + gh / 2
+            parts.append(text_el(bleft - 10, cy - 1, rname, size=11.0, fill=t["label"], weight="600", anchor="end"))
+            parts.append(text_el(bleft - 10, cy + 12, rsub, size=9.2, fill=t["badge_fg"], weight="600", anchor="end"))
+            for idx, (val, col) in enumerate(vals):
+                by = ry + idx * (bh + gap)
+                bw = max(2.0, min(bspan, (val / max_val) * bspan))
+                parts.append(f'  <rect x="{bleft:.1f}" y="{by:.1f}" width="{bw:.1f}" height="{bh:.1f}" rx="2.2" fill="{col}"/>')
+                parts.append(text_el(bleft + bw + 5, by + bh - 0.8, val_fmt(val), size=9.5,
+                                     fill=t["val"] if idx == 0 else t["val_muted"], weight="700" if idx == 0 else "400"))
+            ry += row_step
+
+    # Panel 1 (Top-Left): Read & mmap 4M Throughput (MB/s, higher ↑)
+    draw_hbar_panel(
+        22, 86, 466, 224,
+        "Read & Zero-Copy mmap Throughput (MB/s, higher ↑)",
+        [
+            ("Seq Read 4M (cold)", "1.14× ext4 · 2.05× host", [
+                (5651.5, t["lex"]), (4949.1, t["peer1"]), (168.8, t["peer2"]), (2753.8, t["peer3"])
+            ]),
+            ("Seq Read 4M (warm)", "1.03× ext4 · 1.46× btrfs", [
+                (12217.1, t["lex"]), (11828.0, t["peer1"]), (8381.2, t["peer2"]), (20717.0, t["peer3"])
+            ]),
+            ("mmap SHARE_RO 4M", "1.09× ext4 · 55.5× btrfs", [
+                (9660.1, t["lex"]), (8877.5, t["peer1"]), (174.0, t["peer2"]), (20749.5, t["peer3"])
+            ]),
+        ],
+        22000.0, [0, 5000, 10000, 15000, 20000],
+        lambda v: f"{v//1000:.0f}k" if v > 0 else "0",
+        lambda v: f"{v:,.0f}"
+    )
+
+    # Panel 2 (Top-Right): Write + fsync & Random 8K Read IOPS
+    px2, py2, pw2, ph2 = 502, 86, 356, 224
+    parts.append(f'  <rect x="{px2}" y="{py2}" width="{pw2}" height="{ph2}" rx="8" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
+    parts.append(text_el(px2 + 14, py2 + 22, "Sync Write (MB/s ↑) & Rand 8K Read (IOPS ↑)", size=12.0, fill=t["title"], weight="700"))
+    # Sub-block A: Seq Write 4M + fsync (0..1800 MB/s)
+    sw_l, sw_r = px2 + 114, px2 + pw2 - 64
+    sw_span = sw_r - sw_l
+    parts.append(text_el(sw_l - 8, py2 + 54, "Seq Write 4M", size=11.0, fill=t["label"], weight="600", anchor="end"))
+    parts.append(text_el(sw_l - 8, py2 + 67, "+ fsync (MB/s)", size=9.5, fill=t["sub"], anchor="end"))
+    parts.append(text_el(sw_l - 8, py2 + 80, "2.88× KVM btrfs", size=9.2, fill=t["badge_fg"], weight="600", anchor="end"))
+    for idx, (val, col) in enumerate([(488.6, t["lex"]), (1158.3, t["peer1"]), (169.9, t["peer2"]), (1691.6, t["peer3"])]):
+        by = py2 + 39 + idx * 11.2
+        bw = max(2.0, (val / 1800.0) * sw_span)
+        parts.append(f'  <rect x="{sw_l:.1f}" y="{by:.1f}" width="{bw:.1f}" height="8.8" rx="2.2" fill="{col}"/>')
+        parts.append(text_el(sw_l + bw + 5, by + 7.8, f"{val:,.1f}", size=9.5,
+                             fill=t["val"] if idx == 0 else t["val_muted"], weight="700" if idx == 0 else "400"))
+
+    parts.append(f'  <line x1="{px2 + 14}" y1="{py2 + 101}" x2="{px2 + pw2 - 14}" y2="{py2 + 101}" stroke="{t["grid"]}" stroke-width="1" stroke-dasharray="3,3"/>')
+
+    # Sub-block B: Rand Read 8K DB (0..1.6M IOPS)
+    parts.append(text_el(sw_l - 8, py2 + 128, "Rand Read 8K", size=11.0, fill=t["label"], weight="600", anchor="end"))
+    parts.append(text_el(sw_l - 8, py2 + 141, "DB (M IOPS)", size=9.5, fill=t["sub"], anchor="end"))
+    parts.append(text_el(sw_l - 8, py2 + 154, "0.7 µs · >btrfs", size=9.2, fill=t["badge_fg"], weight="600", anchor="end"))
+    for idx, (val, col) in enumerate([(1.098, t["lex"]), (1.199, t["peer1"]), (1.037, t["peer2"]), (1.537, t["peer3"])]):
+        by = py2 + 114 + idx * 11.2
+        bw = max(2.0, (val / 1.65) * sw_span)
+        parts.append(f'  <rect x="{sw_l:.1f}" y="{by:.1f}" width="{bw:.1f}" height="8.8" rx="2.2" fill="{col}"/>')
+        parts.append(text_el(sw_l + bw + 5, by + 7.8, f"{val:.2f}M", size=9.5,
+                             fill=t["val"] if idx == 0 else t["val_muted"], weight="700" if idx == 0 else "400"))
+
+    parts.append(text_el(px2 + 14, py2 + 190, "Rand Write 8K+fdatasync: 1,460 IOPS (LexFS)", size=10.2, fill=t["val"], weight="600"))
+    parts.append(text_el(px2 + 14, py2 + 206, "vs 1,586 (ext4) · 333 (KVM btrfs) · 1,831 (host)", size=9.8, fill=t["sub"]))
+
+    # Bottom row: 2 side-by-side Latency panels (lower ↓)
+    # Panel 3 (Bottom-Left): Durable fsync Latency (µs P50, lower ↓)
+    draw_hbar_panel(
+        22, 324, 412, 184,
+        "Durable fsync / fdatasync Latency (µs P50, lower ↓)",
+        [
+            ("Create 4K + fsync", "Beats ext4 · 3.66× btrfs", [
+                (657.6, t["lex"]), (691.2, t["peer1"]), (2407.0, t["peer2"]), (553.6, t["peer3"])
+            ]),
+            ("Rand Write 8K+sync", "4.43× btrfs · 92% ext4", [
+                (677.5, t["lex"]), (610.7, t["peer1"]), (3004.6, t["peer2"]), (538.2, t["peer3"])
+            ]),
+        ],
+        3200.0, [0, 800, 1600, 2400, 3200],
+        lambda v: f"{v:,.0f}",
+        lambda v: f"{v:,.0f} µs"
+    )
+
+    # Panel 4 (Bottom-Right): Metadata Latency (µs P50, lower ↓)
+    px4, py4, pw4, ph4 = 448, 324, 410, 184
+    parts.append(f'  <rect x="{px4}" y="{py4}" width="{pw4}" height="{ph4}" rx="8" fill="{t["panel"]}" stroke="{t["border"]}" stroke-width="1"/>')
+    parts.append(text_el(px4 + 14, py4 + 22, "Metadata Latency (µs P50, lower ↓)", size=12.0, fill=t["title"], weight="700"))
+    m_l, m_r = px4 + 126, px4 + pw4 - 66
+    m_span = m_r - m_l
+    # readdir (0..22 µs)
+    parts.append(text_el(m_l - 10, py4 + 56, "readdir() P50", size=11.0, fill=t["label"], weight="600", anchor="end"))
+    parts.append(text_el(m_l - 10, py4 + 69, "1.87× btrfs · ties host", size=9.2, fill=t["badge_fg"], weight="600", anchor="end"))
+    for idx, (val, col) in enumerate([(10.0, t["lex"]), (8.3, t["peer1"]), (18.7, t["peer2"]), (9.9, t["peer3"])]):
+        by = py4 + 38 + idx * 11.2
+        bw = max(2.0, (val / 21.0) * m_span)
+        parts.append(f'  <rect x="{m_l:.1f}" y="{by:.1f}" width="{bw:.1f}" height="8.8" rx="2.2" fill="{col}"/>')
+        parts.append(text_el(m_l + bw + 5, by + 7.8, f"{val:.1f} µs", size=9.5,
+                             fill=t["val"] if idx == 0 else t["val_muted"], weight="700" if idx == 0 else "400"))
+
+    parts.append(f'  <line x1="{px4 + 14}" y1="{py4 + 97}" x2="{px4 + pw4 - 14}" y2="{py4 + 97}" stroke="{t["grid"]}" stroke-width="1" stroke-dasharray="3,3"/>')
+
+    # unlink (0..210 µs)
+    parts.append(text_el(m_l - 10, py4 + 126, "unlink() P50", size=11.0, fill=t["label"], weight="600", anchor="end"))
+    parts.append(text_el(m_l - 10, py4 + 139, "16.6× btrfs · 1.48× host", size=9.2, fill=t["badge_fg"], weight="600", anchor="end"))
+    for idx, (val, col) in enumerate([(11.7, t["lex"]), (6.0, t["peer1"]), (193.8, t["peer2"]), (17.3, t["peer3"])]):
+        by = py4 + 107 + idx * 11.2
+        bw = max(2.0, (val / 210.0) * m_span)
+        parts.append(f'  <rect x="{m_l:.1f}" y="{by:.1f}" width="{bw:.1f}" height="8.8" rx="2.2" fill="{col}"/>')
+        parts.append(text_el(m_l + bw + 5, by + 7.8, f"{val:.1f} µs", size=9.5,
+                             fill=t["val"] if idx == 0 else t["val_muted"], weight="700" if idx == 0 else "400"))
+
+    parts.append(text_el(px4 + 14, py4 + 170, "stat() P50: 1.2 µs across LexFS, KVM ext4, and KVM btrfs (1.0 µs host)", size=9.6, fill=t["sub"]))
+
+    parts.append(text_el(22, 532, "LexFS beats unencrypted KVM C ext4 on Create 4K+fsync, Seq Read 4M (cold & warm), and mmap SHARE_RO — while enforcing full CNSA 2.0 crypto.", size=10.5, fill=t["badge_fg"], weight="600"))
+    parts.append(text_el(22, 548, "Reproduce: cd lexell/lexkernel && python3 benchmarks/bench_lexfs.py --fs ext4,btrfs,lexfs --runs 3", size=9.8, fill=t["val_muted"]))
+    return svg_wrap(w, h, "\n".join(parts), t)
+
+
+def make_lexfs_progression_chart(theme_name: str) -> str:
+    """LexFS Core v1 optimization progression: Initial Core v1 -> Host-Parity Wave -> Turbo Wave.
+    Shows exact speedup multiples across all 9 workloads (log-scale multiplier axis)."""
+    import math
+    t = THEMES[theme_name]
+    w, h = 860, 412
+    parts = [
+        text_el(22, 30, "Speed Is a Feature: LexFS Core v1 Optimization Progression (5.3× to 546×)", size=15.0, fill=t["title"], weight="700"),
+        text_el(22, 48, "Measured speedup from initial Core v1 baseline to Turbo (0b508beb) on identical KVM hardware — zero crypto or durability compromises", size=11.0, fill=t["sub"]),
+        draw_legend([
+            ("Initial Core v1 (1×)", t["peer1"]),
+            ("Wave 1–2 (ZIL + Ring-0 cache + AVX-512)", t["peer3"]),
+            ("Wave 3 Turbo (zero-RMW 2 MiB + uaccess + slab)", t["lex"]),
+        ], 22, 70, t),
+    ]
+
+    rows = [
+        # (label, wave2_x, wave3_x, before_str, after_str)
+        ("mmap SHARE_RO 4M", 625.6, 546.1, "17.7 MB/s", "9,660 MB/s"),
+        ("Rand Read 8K DB", 303.3, 306.5, "3.6k IOPS", "1.10M IOPS"),
+        ("Seq Read 4M (warm)", 153.3, 158.9, "76.9 MB/s", "12,217 MB/s"),
+        ("unlink() P50", 142.1, 144.5, "1,691 µs", "11.7 µs"),
+        ("Seq Read 4M (cold)", 68.0, 72.3, "78.2 MB/s", "5,652 MB/s"),
+        ("readdir() P50", 20.7, 34.4, "344.3 µs", "10.0 µs"),
+        ("Seq Write 4M + fsync", 13.7, 18.5, "26.5 MB/s", "488.6 MB/s"),
+        ("Create 4K + fsync P50", 5.35, 5.28, "3,472 µs", "657.6 µs"),
+        ("Rand Write 8K+fdatasync", 4.71, 4.70, "311 IOPS", "1,460 IOPS"),
+    ]
+    left = 186
+    right = 672
+    span = right - left
+    top = 86
+    bottom = 368
+
+    def x_for_mult(m: float) -> float:
+        return left + (math.log10(max(1.0, m)) / math.log10(1000.0)) * span
+
+    for tk in [1, 3, 10, 30, 100, 300, 1000]:
+        tx = x_for_mult(tk)
+        parts.append(f'  <line x1="{tx:.1f}" y1="{top}" x2="{tx:.1f}" y2="{bottom}" stroke="{t["grid"]}" stroke-width="1"/>')
+        parts.append(text_el(tx, bottom + 15, f"{tk}×", size=10.0, fill=t["sub"], anchor="middle"))
+
+    ry = top + 8
+    step = (bottom - top - 10) / len(rows)
+    for name, m2, m3, before_s, after_s in rows:
+        parts.append(text_el(left - 12, ry + 13, name, size=11.5, fill=t["label"], weight="600", anchor="end"))
+        # Baseline marker (1x)
+        parts.append(f'  <rect x="{left:.1f}" y="{ry + 1:.1f}" width="4.0" height="16.0" rx="1.5" fill="{t["peer1"]}"/>')
+        # Wave 2 bar (top half, thin)
+        w2 = max(4.0, x_for_mult(m2) - left)
+        parts.append(f'  <rect x="{left:.1f}" y="{ry + 1:.1f}" width="{w2:.1f}" height="6.0" rx="2" fill="{t["peer3"]}" opacity="0.85"/>')
+        # Wave 3 Turbo bar (bottom half, bold)
+        w3 = max(4.0, x_for_mult(m3) - left)
+        parts.append(f'  <rect x="{left:.1f}" y="{ry + 8.5:.1f}" width="{w3:.1f}" height="9.0" rx="2.5" fill="{t["lex"]}"/>')
+        badge = f"{m3:.0f}×" if m3 >= 20 else f"{m3:.1f}×"
+        parts.append(text_el(left + max(w2, w3) + 7, ry + 16.0, badge, size=10.5, fill=t["lex"], weight="700"))
+        parts.append(text_el(w - 20, ry + 13.5, f"{before_s} → {after_s}", size=10.0, fill=t["sub"], anchor="end"))
+        ry += step
+
+    parts.append(text_el(22, 398, "Note: Log-scale speedup vs initial Core v1 baseline (1×). Wave 2 & Wave 3 Turbo measured as 3-run medians on identical 2-vCPU KVM.", size=9.8, fill=t["val_muted"]))
+    return svg_wrap(w, h, "\n".join(parts), t)
+
+
+def make_lexfs_io_path_diagram(theme_name: str) -> str:
+    """Clean architectural SVG diagram of the LexFS Core v1 Ring-0 + Ring-3 I/O,
+    Writeback ZIL, AVX-512 CNSA 2.0 crypto, and 2-barrier TXG pipeline."""
+    t = THEMES[theme_name]
+    w, h = 920, 496
+    is_dark = theme_name == "dark"
+
+    # Soft semantic fills for architecture boxes
+    app_bg = "#13233a" if is_dark else "#eff6ff"
+    r0_bg  = "#1c1733" if is_dark else "#f5f3ff"
+    r3_bg  = "#10281a" if is_dark else "#f0fdf4"
+    hw_bg  = "#2a1f0d" if is_dark else "#fffbeb"
+    card_bg = "#0d1117" if is_dark else "#ffffff"
+    arr_blue = t["lex"]
+    arr_green = t["lex_cold"]
+    arr_purple = t["peer3"]
+    arr_amber = t["peer2"]
+
+    parts = [
+        f'  <defs>',
+        f'    <marker id="arB" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="{arr_blue}"/></marker>',
+        f'    <marker id="arG" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="{arr_green}"/></marker>',
+        f'    <marker id="arP" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="{arr_purple}"/></marker>',
+        f'    <marker id="arA" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="{arr_amber}"/></marker>',
+        f'  </defs>',
+        text_el(w / 2, 30, "LexFS Core v1 — Zero-Lock Read, Writeback ZIL & 2-Barrier CNSA 2.0 Pipeline", size=16.0, fill=t["title"], weight="700", anchor="middle"),
+        text_el(w / 2, 48, "Zero filesystem code in Ring 0 · 0-IPC Ring-0 read cache · 4 KiB chained ZIL · 8-way AVX-512 Merkle + AES-256-GCM · Zero-RMW 2 MiB BLK_BATCH", size=11.0, fill=t["sub"], anchor="middle"),
+
+        # Band 1: Applications
+        f'  <rect x="24" y="62" width="872" height="72" rx="10" fill="{app_bg}" stroke="{arr_blue}" stroke-width="1.4"/>',
+        text_el(40, 81, "APPLICATIONS & SERVICES (UNMODIFIED LINUX ELF + NATIVE LEXELL)", size=10.5, fill=arr_blue, weight="700"),
+        f'  <rect x="40" y="90" width="268" height="34" rx="6" fill="{card_bg}" stroke="{arr_blue}" stroke-width="1"/>',
+        text_el(174, 111, "POSIX read() / pread() / mmap SHARE_RO", size=11.2, fill=t["title"], weight="600", anchor="middle"),
+        f'  <rect x="326" y="90" width="268" height="34" rx="6" fill="{card_bg}" stroke="{arr_blue}" stroke-width="1"/>',
+        text_el(460, 111, "write() / fsync() / fdatasync() / open_by_handle", size=11.2, fill=t["title"], weight="600", anchor="middle"),
+        f'  <rect x="612" y="90" width="268" height="34" rx="6" fill="{card_bg}" stroke="{arr_blue}" stroke-width="1"/>',
+        text_el(746, 111, "LexDB raw-volume (Direct LexRing DMA)", size=11.2, fill=t["title"], weight="600", anchor="middle"),
+
+        # Arrows Band 1 <-> Band 2 (cleanly in inter-band gutter — zero text crossing!)
+        f'  <line x1="174" y1="138" x2="174" y2="159" stroke="{arr_blue}" stroke-width="2" marker-end="url(#arB)" marker-start="url(#arB)"/>',
+        text_el(184, 152, "0.7 µs hit (0 IPC)", size=9.8, fill=arr_blue, weight="700"),
+        f'  <line x1="460" y1="136" x2="460" y2="159" stroke="{arr_purple}" stroke-width="2" marker-end="url(#arP)"/>',
+        text_el(470, 152, "SHM v6 syscall", size=9.8, fill=arr_purple, weight="700"),
+        f'  <line x1="746" y1="136" x2="746" y2="159" stroke="{arr_amber}" stroke-width="2" marker-end="url(#arA)"/>',
+        text_el(756, 152, "Direct DMA", size=9.8, fill=arr_amber, weight="700"),
+
+        # Band 2: Ring-0 LexKernel
+        f'  <rect x="24" y="162" width="872" height="86" rx="10" fill="{r0_bg}" stroke="{arr_purple}" stroke-width="1.4"/>',
+        text_el(40, 181, "LEXKERNEL RING 0 (0 LOCKS · 0 FILESYSTEM PARSERS · orgId / teamId IN ServiceCtx)", size=10.5, fill=arr_purple, weight="700"),
+        f'  <rect x="40" y="190" width="268" height="48" rx="7" fill="{card_bg}" stroke="{arr_purple}" stroke-width="1"/>',
+        text_el(174, 210, "CoreLexFsCache (O_RDONLY & O_RDWR)", size=11.3, fill=t["title"], weight="700", anchor="middle"),
+        text_el(174, 227, "0-IPC reads · copyPhysPagesToUser · 12.2 GB/s", size=9.8, fill=t["sub"], anchor="middle"),
+
+        f'  <rect x="326" y="190" width="268" height="48" rx="7" fill="{card_bg}" stroke="{arr_purple}" stroke-width="1"/>',
+        text_el(460, 210, "LexFS SHM v6 (128-bit FileHandle)", size=11.3, fill=t["title"], weight="700", anchor="middle"),
+        text_el(460, 227, "2 MiB bulk slots · mount_generation fencing", size=9.8, fill=t["sub"], anchor="middle"),
+
+        f'  <rect x="612" y="190" width="268" height="48" rx="7" fill="{card_bg}" stroke="{arr_purple}" stroke-width="1"/>',
+        text_el(746, 210, "SYS_LEXELL_BLK_BATCH + WLM Queue", size=11.3, fill=t["title"], weight="700", anchor="middle"),
+        text_el(746, 227, "512-page (2 MiB) single kick · 25% SLA slots", size=9.8, fill=t["sub"], anchor="middle"),
+
+        # Arrows Band 2 <-> Band 3 (cleanly in inter-band gutter)
+        f'  <line x1="174" y1="274" x2="174" y2="251" stroke="{arr_green}" stroke-width="2" marker-end="url(#arG)"/>',
+        text_el(184, 266, "Pin RO pages", size=9.8, fill=arr_green, weight="700"),
+        f'  <line x1="460" y1="250" x2="460" y2="273" stroke="{arr_purple}" stroke-width="2" marker-end="url(#arP)"/>',
+        text_el(470, 266, "SHM miss / write", size=9.8, fill=arr_purple, weight="700"),
+        f'  <line x1="746" y1="274" x2="746" y2="251" stroke="{arr_green}" stroke-width="2" marker-end="url(#arG)"/>',
+        text_el(756, 266, "2 MiB BLK_BATCH", size=9.8, fill=arr_green, weight="700"),
+
+        # Band 3: Ring-3 lexfsd_native
+        f'  <rect x="24" y="276" width="872" height="114" rx="10" fill="{r3_bg}" stroke="{arr_green}" stroke-width="1.4"/>',
+        text_el(40, 295, "RING-3 lexfsd_native SHARD (SINGLE-WRITER · ISOLATED & RESTARTABLE · 11.7K PURE-LEXELL LOC)", size=10.5, fill=arr_green, weight="700"),
+
+        f'  <rect x="40" y="305" width="268" height="74" rx="7" fill="{card_bg}" stroke="{arr_green}" stroke-width="1"/>',
+        text_el(174, 324, "32 MiB Writeback PageCache & Slabs", size=11.5, fill=t["title"], weight="700", anchor="middle"),
+        text_el(174, 341, "• Direct SHM → PageCache contiguous append", size=9.8, fill=t["sub"], anchor="middle"),
+        text_el(174, 356, "• Scoped (orgId/_system, SHA-384) SHARE_RO", size=9.8, fill=t["sub"], anchor="middle"),
+        text_el(174, 371, "• Cached getdents64 dir slab (10.0 µs readdir)", size=9.8, fill=t["sub"], anchor="middle"),
+
+        f'  <rect x="326" y="305" width="268" height="74" rx="7" fill="{card_bg}" stroke="{arr_green}" stroke-width="1"/>',
+        text_el(460, 324, "TXG-Batched CoW B+tree & Chained ZIL", size=11.5, fill=t["title"], weight="700", anchor="middle"),
+        text_el(460, 341, "• fsync fast path: 4K ZIL + 1 fdatasync (658 µs)", size=9.8, fill=t["sub"], anchor="middle"),
+        text_el(460, 356, "• In-place dirty leaf mutation within active TXG", size=9.8, fill=t["sub"], anchor="middle"),
+        text_el(460, 371, "• O(1) active-zone allocator + 5% delete slack", size=9.8, fill=t["sub"], anchor="middle"),
+
+        f'  <rect x="612" y="305" width="268" height="74" rx="7" fill="{card_bg}" stroke="{arr_green}" stroke-width="1"/>',
+        text_el(746, 324, "CNSA 2.0 Crypto & Zero-RMW Flusher", size=11.5, fill=t["title"], weight="700", anchor="middle"),
+        text_el(746, 341, "• 8-way AVX-512 SHA-384 + AES-256-GCM", size=9.8, fill=t["sub"], anchor="middle"),
+        text_el(746, 356, "• Batch small-file + 256 KiB streaming seals", size=9.8, fill=t["sub"], anchor="middle"),
+        text_el(746, 371, "• ML-DSA-87 Uberblock + 4K tail-padded 2 MiB IO", size=9.8, fill=t["sub"], anchor="middle"),
+
+        # Arrow Band 3 -> Band 4 (cleanly in inter-band gutter)
+        f'  <line x1="746" y1="392" x2="746" y2="412" stroke="{arr_amber}" stroke-width="2" marker-end="url(#arA)"/>',
+        text_el(734, 406, "Barrier 1 (DATA+META+ZM) → Barrier 2 (Uberblock) → Whole-Zone TRIM", size=9.8, fill=arr_amber, weight="700", anchor="end"),
+
+        # Band 4: On-Disk Storage Layout
+        f'  <rect x="24" y="415" width="872" height="68" rx="10" fill="{hw_bg}" stroke="{arr_amber}" stroke-width="1.4"/>',
+        text_el(40, 434, "NVMe / VIRTIO-BLK STORAGE (STRICT 2-BARRIER CoW DURABILITY · ZERO IN-PLACE OVERWRITE)", size=10.5, fill=arr_amber, weight="700"),
+
+        f'  <rect x="40" y="442" width="204" height="32" rx="6" fill="{card_bg}" stroke="{arr_amber}" stroke-width="1"/>',
+        text_el(142, 462, "DATA Zones (4K–64K Slabs)", size=10.8, fill=t["title"], weight="600", anchor="middle"),
+        f'  <rect x="258" y="442" width="194" height="32" rx="6" fill="{card_bg}" stroke="{arr_amber}" stroke-width="1"/>',
+        text_el(355, 462, "META Zones (4K-Aligned)", size=10.8, fill=t["title"], weight="600", anchor="middle"),
+        f'  <rect x="466" y="442" width="196" height="32" rx="6" fill="{card_bg}" stroke="{arr_amber}" stroke-width="1"/>',
+        text_el(564, 462, "ZIL Zones (4K Chained Log)", size=10.8, fill=t["title"], weight="600", anchor="middle"),
+        f'  <rect x="676" y="442" width="204" height="32" rx="6" fill="{card_bg}" stroke="{arr_amber}" stroke-width="1"/>',
+        text_el(778, 462, "4-Slot ML-DSA-87 Uberblocks", size=10.8, fill=t["title"], weight="600", anchor="middle"),
+    ]
+    return svg_wrap(w, h, "\n".join(parts), t)
+
+
 GENERATORS = {
     "lexell-http": make_http_chart,
     "lexell-compile": make_compile_chart,
@@ -1550,6 +1877,9 @@ GENERATORS = {
     "lxa-summary": make_lxa_summary_chart,
     "lexjs-size": make_lexjs_size_chart,
     "lexjs-bench": make_lexjs_bench_chart,
+    "lexfs-bench": make_lexfs_bench_chart,
+    "lexfs-progression": make_lexfs_progression_chart,
+    "lexfs-io-path": make_lexfs_io_path_diagram,
 }
 
 

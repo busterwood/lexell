@@ -8,6 +8,12 @@
 > - **Headline Speed (Full CNSA 2.0 On):** On identical 2-vCPU KVM hardware (`benchmarks/bench_lexfs.py`), LexFS beats unencrypted C `ext4` on `Create 4K + fsync` (`657.6 µs` vs `691.2 µs`), cold/warm `Seq Read 4M` (`5,651` / `12,217 MB/s` vs `4,949` / `11,828 MB/s`), and `mmap SHARE_RO 4M` (`9,660 MB/s` vs `8,878 MB/s`); outperforms KVM `btrfs` by **2.88×–55.5×** across write/read/mmap/unlink workloads (`488.6 MB/s` vs `169.9 MB/s` `Seq Write 4M + fsync`); and matches or beats bare-metal host Linux 7.3 C `btrfs` on cold 4M read (**2.05×**), `readdir` (`10.0` vs `9.9 µs`), and `unlink` (`11.7` vs `17.3 µs`). See [Performance and Benchmarks](#performance-and-benchmarks).
 > - **Next (Ring-0 Multi-Org Scale `#3` & Modular Extensions A / B / C, ~55–80K total engine LOC):** Full 64-bit `ino` across Ring-0 `PTE_FILE_RO`/`CoreLexFsCache` + `> 63` teams + `>= 128` multiplexed datasets (`#3`), `LexPlex` cluster failover (Ext A), compliance/DR (WORM/Legal Hold/HSM/`send-recv`, Ext B), and advanced hardware/fleet polish (Ext C) — enabled via on-disk feature flags with **zero disk reformat or ABI break**.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexfs-bench-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexfs-bench-light.svg">
+  <img alt="LexFS Core v1 (full CNSA 2.0) benchmark comparison against KVM ext4, KVM btrfs, and bare-metal Linux 7.3 btrfs across throughput and latency" src="lexell/docs/charts/lexfs-bench-light.svg">
+</picture>
+
 ---
 
 Modern server storage is an accidental stack of six separate layers that do not understand each other: a POSIX filesystem (`ext4`, `xfs`, `btrfs`), block encryption (`dm-crypt`/LUKS), container layering (`overlayfs` + tarballs), a database's own crash-protection workarounds (`full_page_writes`, doublewrite buffers), a cluster storage daemon (Ceph/NFS/Rook), and external backup/snapshot tooling.
@@ -62,6 +68,12 @@ A core Lexell rule is that **Ring 0 stays lean (~95.8K total lines across `kerne
 ## 1. One Universal CoW Engine and Kernel Integration
 
 LexFS treats the **Dataset** as the unit of isolation, policy, concurrency, and failure recovery — while keeping **every** dataset on the exact same byte-stream CoW B+tree format.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexfs-io-path-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexfs-io-path-light.svg">
+  <img alt="LexFS Core v1 Ring-0 and Ring-3 zero-lock read cache, writeback ZIL, AVX-512 CNSA 2.0 crypto, and 2-barrier TXG pipeline" src="lexell/docs/charts/lexfs-io-path-light.svg">
+</picture>
 
 ```mermaid
 flowchart LR
@@ -284,6 +296,12 @@ Measured on an AMD Ryzen 7 8745HS: 2-vCPU QEMU/KVM guests running LexKernel with
 | **`unlink()` P50** (µs) ↓ | 17.3 | 6.0 | 193.8 | **11.7** | **16.6×** faster than KVM `btrfs`, **1.48×** faster than bare-metal Linux `btrfs` |
 
 *(Where others lead: unencrypted C `ext4` leads on bulk sequential writes because it performs zero per-block encryption, Merkle hashing, or post-quantum signatures, and on single-syscall `unlink()`; bare-metal Linux leads on warm/mmap peak copy bandwidth via native kernel `rep movsb` / huge-TLB page cache without KVM overhead.)*
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexfs-progression-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="lexell/docs/charts/lexfs-progression-light.svg">
+  <img alt="LexFS Core v1 optimization progression from initial baseline to Turbo across 9 workloads (5.3x to 546x speedups)" src="lexell/docs/charts/lexfs-progression-light.svg">
+</picture>
 
 ### How Core v1 Stays Fast Without Compromising Safety
 - **Zero-IPC Ring-0 hot reads (`CoreLexFsCache` + `uaccess.copyPhysPagesToUser`):** Both `O_RDONLY` and `O_RDWR` reads pin clean pages directly in Ring 0 (`kernel/sched.lxl`, `kernel/proc.lxl`), serving warm sequential reads (`12.2 GB/s`) and random 8 KiB DB reads (`1.10M IOPS`, `0.7 µs`) with cached 2 MiB page-table walks and zero Ring-3 round trips.
