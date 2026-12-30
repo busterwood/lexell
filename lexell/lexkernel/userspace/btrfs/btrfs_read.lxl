@@ -1,0 +1,1796 @@
+// userspace/btrfs/btrfs_read.lxl -- Clean-Room Btrfs Mount, Subvolumes, Decompression, CSUM & POSIX Read API
+//
+// Features:
+//   - Primary superblock (+65536) + automatic backup superblock (+64 MiB / +256 GiB) failover
+//   - Chunk bootstrap (`sys_chunk_array`) -> `CHUNK_TREE` -> `ROOT_TREE` -> default subvolume resolution
+//   - 32-bit `vino` virtualization (`256..0x7ffe_ffff`) + distinct per-subvolume `(st_dev, st_ino)`
+//   - Seamless nested subvolume traversal (`DIR_ITEM` / `DIR_INDEX` -> `ROOT_ITEM` + `..` `ROOT_BACKREF`)
+//   - Multi-entry hash-colliding `DIR_ITEM` & `XATTR_ITEM` bucket resolution
+//   - Mandatory `CSUM_TREE` per-sector verification before returning or decompressing data
+//   - Full `NONE` (`0`), `ZLIB` (`1`, RFC 1950), `LZO` (`2`, pure-Lexell LZO1X-1 + 4 KiB sector framing),
+//     and `ZSTD` (`3`, RFC 8878) decompression with trailing `0x00` sector-padding handling
+//   - Populates the 4 KiB page-aligned `PageCache` for O(1) cached reads & zero-copy `SHARE_RO` pinning.
+
+import "strings"
+import "zlib"
+import "zstd"
+import "./btrfs_fmt" as fmt
+import "./btrfs_dev" as bdev
+import "./btrfs_cache" as bcache
+import "./btrfs_tree" as btree
+
+pub const BTRFS_MOUNT_ROOT_VINO: u32 = 256
+pub const BTRFS_MAX_VINO: u32        = 0x7ffe_ffff
+pub const BTRFS_MAX_SYMLINK_HOPS: int = 40
+pub const BTRFS_MAX_EXTENT_RAM_BYTES: int = 16777216 // 16 MiB safety cap per extent
+
+// ---------------------------------------------------------------- Public stat / readdir / statfs types
+
+pub type InodeRefKey = value record {
+    pub rootId: u64
+    pub objectid: u64
+}
+
+pub type BtrfsMountOpts = value record {
+    pub writable: bool
+    pub explicitPartOffset: Option[u64]
+    pub nodeCacheSlots: int
+    pub pageCacheBytes: int
+}
+
+pub fn defaultMountOpts(): BtrfsMountOpts {
+    return BtrfsMountOpts{
+        writable: false,
+        explicitPartOffset: None,
+        nodeCacheSlots: 512,
+        pageCacheBytes: 16 * 1024 * 1024
+    }
+}
+
+pub type BtrfsStat = value record {
+    pub vino: u32
+    pub rootId: u64
+    pub stDev: u64
+    pub stDevMinor: u32
+    pub stIno64: u64
+    pub mode: u32
+    pub nlink: u32
+    pub uid: u32
+    pub gid: u32
+    pub rdev: u64
+    pub size: u64
+    pub blocks512: u64
+    pub flags: u64
+    pub generation: u64
+    pub atimeSec: u64
+    pub atimeNsec: u32
+    pub mtimeSec: u64
+    pub mtimeNsec: u32
+    pub ctimeSec: u64
+    pub ctimeNsec: u32
+    pub otimeSec: u64
+    pub otimeNsec: u32
+    pub subvolReadOnly: bool
+}
+
+pub type ReaddirEntry = value record {
+    pub vino: u32
+    pub rootId: u64
+    pub ino64: u64
+    pub dirType: byte
+    pub dtType: byte
+    pub nextCursor: u64
+    pub name: str
+}
+
+pub type ReaddirBatch = value record {
+    pub entries: []ReaddirEntry
+    pub nextCursor: u64
+    pub eof: bool
+}
+
+pub type BtrfsStatfs = value record {
+    pub fType: u64
+    pub bsize: u64
+    pub blocks: u64
+    pub bfree: u64
+    pub bavail: u64
+    pub fsid: [16]byte
+}
+
+pub type TreeRootLoc = value record {
+    pub present: bool
+    pub rootId: u64
+    pub bytenr: u64
+    pub level: byte
+    pub rootDirid: u64
+    pub flags: u64
+}
+
+fn emptyTreeLoc(): TreeRootLoc {
+    return TreeRootLoc{
+        present: false,
+        rootId: u64(0),
+        bytenr: u64(0),
+        level: byte(0),
+        rootDirid: u64(0),
+        flags: u64(0)
+    }
+}
+
+fn linuxMakedev(major: u32, minor: u32): u64 {
+    let maj = u64(major)
+    let min = u64(minor)
+    return ((min & u64(0xff)) |
+            ((maj & u64(0xfff)) << 8) |
+            ((min & u64(0xffff_ff00)) << 12) |
+            ((maj & u64(0xffff_f000)) << 32))
+}
+
+// ---------------------------------------------------------------- Pure-Lexell Decompressors (LZO1X-1, Zlib, Zstd)
+
+/// Clean-room pure-Lexell LZO1X-1 single-segment decompressor with strict bounds validation.
+pub fn lzo1xDecompressBlock(src: &[byte], maxOut: int): Result[[]byte, fmt.BtrfsError] {
+    let n = len(src)
+    if n < 3 || maxOut <= 0 {
+        return Err(fmt.BtrfsError.CorruptExtent)
+    }
+    var out: []byte = withCapacity(if maxOut <= 4096 { maxOut } else { 4096 })
+    var ip = 0
+    var t = int(src[0])
+    var skipLit = false
+
+    if t > 17 {
+        ip = 1
+        let initLit = t - 17
+        if ip + initLit > n || len(out) + initLit > maxOut {
+            return Err(fmt.BtrfsError.CorruptExtent)
+        }
+        for i in 0..initLit { append(mut &out, src[ip + i]) }
+        ip += initLit
+        if ip >= n {
+            return Err(fmt.BtrfsError.CorruptExtent)
+        }
+        t = int(src[ip])
+        ip += 1
+        if initLit < 4 {
+            skipLit = true
+        } else if t < 16 {
+            if ip >= n { return Err(fmt.BtrfsError.CorruptExtent) }
+            let nextB = int(src[ip])
+            ip += 1
+            let dist = 1 + 0x0800 + (t >> 2) + (nextB << 2)
+            if dist > len(out) || len(out) + 3 > maxOut {
+                return Err(fmt.BtrfsError.CorruptExtent)
+            }
+            var mPos = len(out) - dist
+            for _ in 0..3 {
+                let b = out[mPos]
+                append(mut &out, b)
+                mPos += 1
+            }
+            let trail = t & 3
+            if trail == 0 {
+                skipLit = false
+            } else {
+                if ip + trail > n || len(out) + trail > maxOut {
+                    return Err(fmt.BtrfsError.CorruptExtent)
+                }
+                for i in 0..trail { append(mut &out, src[ip + i]) }
+                ip += trail
+                if ip >= n { return Err(fmt.BtrfsError.CorruptExtent) }
+                t = int(src[ip])
+                ip += 1
+                skipLit = true
+            }
+        } else {
+            skipLit = true
+        }
+    }
+
+    while true {
+        if !skipLit {
+            if ip >= n { return Err(fmt.BtrfsError.CorruptExtent) }
+            t = int(src[ip])
+            ip += 1
+            if t < 16 {
+                var litRun = t
+                if litRun == 0 {
+                    while true {
+                        if ip >= n || litRun > maxOut {
+                            return Err(fmt.BtrfsError.CorruptExtent)
+                        }
+                        let zb = int(src[ip])
+                        ip += 1
+                        if zb != 0 {
+                            litRun += 15 + zb
+                            break
+                        }
+                        litRun += 255
+                    }
+                }
+                let litCnt = litRun + 3
+                if ip + litCnt > n || len(out) + litCnt > maxOut {
+                    return Err(fmt.BtrfsError.CorruptExtent)
+                }
+                for i in 0..litCnt { append(mut &out, src[ip + i]) }
+                ip += litCnt
+
+                if ip >= n { return Err(fmt.BtrfsError.CorruptExtent) }
+                t = int(src[ip])
+                ip += 1
+                if t < 16 {
+                    if ip >= n { return Err(fmt.BtrfsError.CorruptExtent) }
+                    let nextB = int(src[ip])
+                    ip += 1
+                    let dist = 1 + 0x0800 + (t >> 2) + (nextB << 2)
+                    if dist > len(out) || len(out) + 3 > maxOut {
+                        return Err(fmt.BtrfsError.CorruptExtent)
+                    }
+                    var mPos = len(out) - dist
+                    for _ in 0..3 {
+                        let b = out[mPos]
+                        append(mut &out, b)
+                        mPos += 1
+                    }
+                    let trail = t & 3
+                    if trail == 0 {
+                        skipLit = false
+                        continue
+                    }
+                    if ip + trail > n || len(out) + trail > maxOut {
+                        return Err(fmt.BtrfsError.CorruptExtent)
+                    }
+                    for i in 0..trail { append(mut &out, src[ip + i]) }
+                    ip += trail
+                    if ip >= n { return Err(fmt.BtrfsError.CorruptExtent) }
+                    t = int(src[ip])
+                    ip += 1
+                    skipLit = true
+                    continue
+                }
+            }
+        }
+
+        // Match instruction decode (`t`)
+        var mPos = 0
+        var mLen = 0
+        var trailCtrl = t
+
+        if t >= 64 {
+            // M2 match: length 3..8, distance 1..2048
+            if ip >= n { return Err(fmt.BtrfsError.CorruptExtent) }
+            let nextB = int(src[ip])
+            ip += 1
+            let dist = 1 + ((t >> 2) & 7) + (nextB << 3)
+            if dist > len(out) { return Err(fmt.BtrfsError.CorruptExtent) }
+            mPos = len(out) - dist
+            mLen = (t >> 5) + 1
+            trailCtrl = t
+        } else if t >= 32 {
+            // M3 match: distance 1..16384
+            mLen = t & 31
+            if mLen == 0 {
+                while true {
+                    if ip >= n || mLen > maxOut {
+                        return Err(fmt.BtrfsError.CorruptExtent)
+                    }
+                    let zb = int(src[ip])
+                    ip += 1
+                    if zb != 0 {
+                        mLen += 31 + zb
+                        break
+                    }
+                    mLen += 255
+                }
+            }
+            mLen += 2
+            if ip + 2 > n { return Err(fmt.BtrfsError.CorruptExtent) }
+            let w = int(src[ip]) | (int(src[ip + 1]) << 8)
+            ip += 2
+            let dist = 1 + (w >> 2)
+            if dist > len(out) { return Err(fmt.BtrfsError.CorruptExtent) }
+            mPos = len(out) - dist
+            trailCtrl = w
+        } else if t >= 16 {
+            // M4 match: distance 16385..49151, or EOS stream terminator when mOff == 0 (11 00 00)
+            var mOff = (t & 8) << 11
+            mLen = t & 7
+            if mLen == 0 {
+                while true {
+                    if ip >= n || mLen > maxOut {
+                        return Err(fmt.BtrfsError.CorruptExtent)
+                    }
+                    let zb = int(src[ip])
+                    ip += 1
+                    if zb != 0 {
+                        mLen += 7 + zb
+                        break
+                    }
+                    mLen += 255
+                }
+            }
+            if ip + 2 > n { return Err(fmt.BtrfsError.CorruptExtent) }
+            let w = int(src[ip]) | (int(src[ip + 1]) << 8)
+            ip += 2
+            mOff += (w >> 2)
+            if mOff == 0 {
+                if ip != n {
+                    return Err(fmt.BtrfsError.CorruptExtent)
+                }
+                return Ok(out)
+            }
+            let dist = 0x4000 + mOff
+            if dist > len(out) { return Err(fmt.BtrfsError.CorruptExtent) }
+            mPos = len(out) - dist
+            mLen += 2
+            trailCtrl = w
+        } else {
+            // M1 match: length 2, distance 1..1024
+            if ip >= n { return Err(fmt.BtrfsError.CorruptExtent) }
+            let nextB = int(src[ip])
+            ip += 1
+            let dist = 1 + (t >> 2) + (nextB << 2)
+            if dist > len(out) { return Err(fmt.BtrfsError.CorruptExtent) }
+            mPos = len(out) - dist
+            mLen = 2
+            trailCtrl = t
+        }
+
+        if len(out) + mLen > maxOut {
+            return Err(fmt.BtrfsError.CorruptExtent)
+        }
+        for _ in 0..mLen {
+            let b = out[mPos]
+            append(mut &out, b)
+            mPos += 1
+        }
+
+        let trail = trailCtrl & 3
+        if trail == 0 {
+            skipLit = false
+        } else {
+            if ip + trail > n || len(out) + trail > maxOut {
+                return Err(fmt.BtrfsError.CorruptExtent)
+            }
+            for i in 0..trail { append(mut &out, src[ip + i]) }
+            ip += trail
+            if ip >= n { return Err(fmt.BtrfsError.CorruptExtent) }
+            t = int(src[ip])
+            ip += 1
+            skipLit = true
+        }
+    }
+
+    return Err(fmt.BtrfsError.CorruptExtent)
+}
+
+/// Decompresses Btrfs LZO framing (`[tot_len: u32 LE]` followed by 4 KiB-sector-aligned
+/// `[seg_len: u32 LE][lzo1x_block]` per page). Identical framing for both INLINE and REG extents.
+pub fn decompressBtrfsLzo(raw: &[byte], expectedOut: int): Result[[]byte, fmt.BtrfsError] {
+    if len(raw) < 8 || expectedOut <= 0 || expectedOut > BTRFS_MAX_EXTENT_RAM_BYTES {
+        return Err(fmt.BtrfsError.CorruptExtent)
+    }
+    let totLenU = fmt.getU32LE(raw, 0)
+    if totLenU < u32(8) || int(totLenU) > len(raw) {
+        return Err(fmt.BtrfsError.CorruptExtent)
+    }
+    let totLen = int(totLenU)
+    var pos = 4
+    var out: []byte = withCapacity(expectedOut)
+
+    while pos < totLen && len(out) < expectedOut {
+        let inSectorRem = fmt.BTRFS_SECTOR_SIZE - (pos % fmt.BTRFS_SECTOR_SIZE)
+        if inSectorRem < 4 {
+            pos += inSectorRem
+            if pos >= totLen { break }
+        }
+        if totLen - pos < 4 {
+            return Err(fmt.BtrfsError.CorruptExtent)
+        }
+        let segLenU = fmt.getU32LE(raw, pos)
+        pos += 4
+        if segLenU == u32(0) || int(segLenU) > totLen - pos {
+            return Err(fmt.BtrfsError.CorruptExtent)
+        }
+        let segLen = int(segLenU)
+        let remOut = expectedOut - len(out)
+        let pageCap = if remOut < fmt.BTRFS_SECTOR_SIZE { remOut } else { fmt.BTRFS_SECTOR_SIZE }
+        let segDec = try lzo1xDecompressBlock(&raw[pos .. pos + segLen], fmt.BTRFS_SECTOR_SIZE)
+        if len(segDec) == 0 || len(segDec) > fmt.BTRFS_SECTOR_SIZE {
+            return Err(fmt.BtrfsError.CorruptExtent)
+        }
+        let copyN = if len(segDec) < pageCap { len(segDec) } else { pageCap }
+        for i in 0..copyN { append(mut &out, segDec[i]) }
+        pos += segLen
+    }
+
+    if len(out) < expectedOut {
+        // Zero-pad if trailing uncompressed bytes in final sector were omitted, or fail if truncated mid-stream
+        if pos != totLen {
+            return Err(fmt.BtrfsError.CorruptExtent)
+        }
+        while len(out) < expectedOut {
+            append(mut &out, byte(0))
+        }
+    }
+    return Ok(out)
+}
+
+/// Scans RFC 8878 Zstd frame + block headers to determine the exact compressed frame wire length
+/// before trailing `0x00` sector padding in `FILE_EXTENT_REG`.
+fn findZstdFrameWireLen(raw: &[byte]): Result[int, fmt.BtrfsError] {
+    let n = len(raw)
+    if n < 5 { return Err(fmt.BtrfsError.CorruptExtent) }
+    if fmt.getU32LE(raw, 0) != u32(0xfd2fb528) {
+        return Err(fmt.BtrfsError.CorruptExtent)
+    }
+    let fhd = int(raw[4])
+    if ((fhd >> 3) & 1) != 0 {
+        return Err(fmt.BtrfsError.CorruptExtent)
+    }
+    let fcsField = (fhd >> 6) & 3
+    let singleSeg = ((fhd >> 5) & 1) != 0
+    let chkFlag = ((fhd >> 2) & 1) != 0
+    let dictField = fhd & 3
+    let winBytes = if singleSeg { 0 } else { 1 }
+    let dictBytes = if dictField == 0 { 0 } else if dictField == 1 { 1 } else if dictField == 2 { 2 } else { 4 }
+    let fcsBytes = if fcsField == 0 { (if singleSeg { 1 } else { 0 }) } else if fcsField == 1 { 2 } else if fcsField == 2 { 4 } else { 8 }
+
+    var pos = 5 + winBytes + dictBytes + fcsBytes
+    if pos > n { return Err(fmt.BtrfsError.CorruptExtent) }
+
+    while true {
+        if pos + 3 > n { return Err(fmt.BtrfsError.CorruptExtent) }
+        let bh = int(raw[pos]) | (int(raw[pos + 1]) << 8) | (int(raw[pos + 2]) << 16)
+        pos += 3
+        let lastBlk = (bh & 1) != 0
+        let blkType = (bh >> 1) & 3
+        let blkSize = bh >> 3
+        if blkType == 3 { return Err(fmt.BtrfsError.CorruptExtent) }
+        let wireBytes = if blkType == 1 { 1 } else { blkSize }
+        if wireBytes < 0 || wireBytes > n - pos {
+            return Err(fmt.BtrfsError.CorruptExtent)
+        }
+        pos += wireBytes
+        if lastBlk { break }
+    }
+    if chkFlag {
+        if pos + 4 > n { return Err(fmt.BtrfsError.CorruptExtent) }
+        pos += 4
+    }
+    return Ok(pos)
+}
+
+pub fn decompressBtrfsZstd(raw: &[byte], expectedOut: int): Result[[]byte, fmt.BtrfsError] {
+    if expectedOut <= 0 || expectedOut > BTRFS_MAX_EXTENT_RAM_BYTES {
+        return Err(fmt.BtrfsError.CorruptExtent)
+    }
+    let wireLen = try findZstdFrameWireLen(raw)
+    let frameStr = strFromBytes(&raw[0..wireLen])
+    let decStr = match zstd.decompressMax(&frameStr, expectedOut) {
+        Ok(s)  { s }
+        Err(_) { return Err(fmt.BtrfsError.CorruptExtent) }
+    }
+    var out = strToBytes(decStr)
+    if len(out) <= 0 || len(out) > expectedOut || len(out) + fmt.BTRFS_SECTOR_SIZE <= expectedOut {
+        return Err(fmt.BtrfsError.CorruptExtent)
+    }
+    while len(out) < expectedOut {
+        append(mut &out, byte(0))
+    }
+    return Ok(out)
+}
+
+pub fn decompressBtrfsZlib(raw: &[byte], expectedOut: int): Result[[]byte, fmt.BtrfsError] {
+    if len(raw) < 6 || expectedOut <= 0 || expectedOut > BTRFS_MAX_EXTENT_RAM_BYTES {
+        return Err(fmt.BtrfsError.CorruptExtent)
+    }
+    // Every byte after the RFC 1950 Adler-32 trailer is 0x00 sector padding,
+    // so `lastNonZero` is strictly `< streamEnd`. Bulk-feed `raw[0..lastNonZero]`,
+    // then step 1 byte at a time until `inf.isDone()` becomes true!
+    var lastNonZero = len(raw) - 1
+    while lastNonZero >= 0 && raw[lastNonZero] == byte(0) {
+        lastNonZero -= 1
+    }
+    if lastNonZero < 1 {
+        return Err(fmt.BtrfsError.CorruptExtent)
+    }
+
+    var inf = match zlib.newZlibDecompressor() {
+        Ok(d)  { d }
+        Err(_) { return Err(fmt.BtrfsError.CorruptExtent) }
+    }
+    inf.setMaxOut(expectedOut)
+    let rawStr = strFromBytes(raw)
+    var decoded = ""
+
+    if lastNonZero > 0 {
+        let headPiece = match inf.write(rawStr[0..lastNonZero]) {
+            Ok(s)  { s }
+            Err(_) { return Err(fmt.BtrfsError.CorruptExtent) }
+        }
+        decoded += headPiece
+    }
+    var cur = lastNonZero
+    while cur < len(rawStr) && !inf.isDone() {
+        let tailPiece = match inf.write(rawStr[cur .. cur + 1]) {
+            Ok(s)  { s }
+            Err(_) { return Err(fmt.BtrfsError.CorruptExtent) }
+        }
+        if len(tailPiece) > 0 {
+            decoded += tailPiece
+        }
+        cur += 1
+    }
+    match inf.finish() {
+        Ok(_)  {}
+        Err(_) { return Err(fmt.BtrfsError.CorruptExtent) }
+    }
+    var out = strToBytes(decoded)
+    if len(out) <= 0 || len(out) > expectedOut || len(out) + fmt.BTRFS_SECTOR_SIZE <= expectedOut {
+        return Err(fmt.BtrfsError.CorruptExtent)
+    }
+    while len(out) < expectedOut {
+        append(mut &out, byte(0))
+    }
+    return Ok(out)
+}
+
+pub fn decompressExtentPayload(compression: byte, raw: &[byte], expectedOut: int): Result[[]byte, fmt.BtrfsError] {
+    if compression == fmt.BTRFS_COMPRESS_NONE {
+        if expectedOut < 0 || expectedOut > BTRFS_MAX_EXTENT_RAM_BYTES {
+            return Err(fmt.BtrfsError.CorruptExtent)
+        }
+        var out = array(expectedOut, byte(0))
+        let copyN = if len(raw) < expectedOut { len(raw) } else { expectedOut }
+        for i in 0..copyN { out[i] = raw[i] }
+        return Ok(out)
+    }
+    if compression == fmt.BTRFS_COMPRESS_ZLIB {
+        return decompressBtrfsZlib(raw, expectedOut)
+    }
+    if compression == fmt.BTRFS_COMPRESS_LZO {
+        return decompressBtrfsLzo(raw, expectedOut)
+    }
+    if compression == fmt.BTRFS_COMPRESS_ZSTD {
+        return decompressBtrfsZstd(raw, expectedOut)
+    }
+    return Err(fmt.BtrfsError.UnsupportedFeature)
+}
+
+// ---------------------------------------------------------------- Mounted Btrfs Filesystem Engine
+
+pub type BtrfsFs = record {
+    pub dev: bdev.BtrfsDevice
+    pub sb: fmt.BtrfsSuperBlock
+    pub usedBackupSuper: bool
+    pub chunks: bdev.BtrfsChunkMap
+    pub nodeCache: bcache.NodeCache
+    pub pageCache: bcache.PageCache
+
+    pub rootTree: TreeRootLoc
+    pub extentTree: TreeRootLoc
+    pub fsTree: TreeRootLoc
+    pub csumTree: TreeRootLoc
+    pub devTree: TreeRootLoc
+    pub uuidTree: TreeRootLoc
+    pub freeSpaceTree: TreeRootLoc
+    pub blockGroupTree: TreeRootLoc
+
+    pub defaultRootId: u64
+    pub defaultRootDirId: u64
+
+    subvolCache: FastMap[u64, TreeRootLoc]
+    rootToMinor: FastMap[u64, u32]
+    nextMinor: u32
+
+    vinoTable: []InodeRefKey // index `int(vino - 256)`
+    keyToVino: FastMap[InodeRefKey, u32]
+}
+
+pub fn (fs: mut &BtrfsFs) drop() {
+    fs.close()
+}
+
+pub fn (fs: mut &BtrfsFs) close() {
+    fs.pageCache.close()
+    fs.dev.close()
+}
+
+type SuperLoadResult = value record {
+    sb: fmt.BtrfsSuperBlock
+    usedBackup: bool
+}
+
+fn readSuperWithFallback(dev: mut &bdev.BtrfsDevice): Result[SuperLoadResult, fmt.BtrfsError] {
+    var sbBuf = array(fmt.BTRFS_SUPER_INFO_SIZE, byte(0))
+    var primaryErr = fmt.BtrfsError.CorruptSuper
+    match dev.readPhys(fmt.BTRFS_SUPER_INFO_OFFSET, mut &sbBuf) {
+        Ok(_) {
+            match fmt.decodeAndVerifySuperBlock(&sbBuf, fmt.BTRFS_SUPER_INFO_OFFSET) {
+                Ok(sb) { return Ok(SuperLoadResult{sb: sb, usedBackup: false}) }
+                Err(e) { primaryErr = e }
+            }
+        }
+        Err(e) { primaryErr = e }
+    }
+
+    // Fallback to backup superblock 1 at +64 MiB (0x4000000) if device is large enough
+    if primaryErr != fmt.BtrfsError.UnsupportedFeature &&
+       dev.effectiveBytes() >= fmt.BTRFS_SUPER_MIRROR_1 + u64(fmt.BTRFS_SUPER_INFO_SIZE) {
+        var b1Buf = array(fmt.BTRFS_SUPER_INFO_SIZE, byte(0))
+        match dev.readPhys(fmt.BTRFS_SUPER_MIRROR_1, mut &b1Buf) {
+            Ok(_) {
+                match fmt.decodeAndVerifySuperBlock(&b1Buf, fmt.BTRFS_SUPER_MIRROR_1) {
+                    Ok(sb1) { return Ok(SuperLoadResult{sb: sb1, usedBackup: true}) }
+                    Err(_)  {}
+                }
+            }
+            Err(_) {}
+        }
+    }
+
+    // Fallback to backup superblock 2 at +256 GiB if device is large enough
+    if primaryErr != fmt.BtrfsError.UnsupportedFeature &&
+       dev.effectiveBytes() >= fmt.BTRFS_SUPER_MIRROR_2 + u64(fmt.BTRFS_SUPER_INFO_SIZE) {
+        var b2Buf = array(fmt.BTRFS_SUPER_INFO_SIZE, byte(0))
+        match dev.readPhys(fmt.BTRFS_SUPER_MIRROR_2, mut &b2Buf) {
+            Ok(_) {
+                match fmt.decodeAndVerifySuperBlock(&b2Buf, fmt.BTRFS_SUPER_MIRROR_2) {
+                    Ok(sb2) { return Ok(SuperLoadResult{sb: sb2, usedBackup: true}) }
+                    Err(_)  {}
+                }
+            }
+            Err(_) {}
+        }
+    }
+
+    return Err(primaryErr)
+}
+
+fn findRootItemInRootTree(
+    nc: mut &bcache.NodeCache,
+    dev: mut &bdev.BtrfsDevice,
+    chunks: &bdev.BtrfsChunkMap,
+    rootTreeBytenr: u64,
+    rootTreeLevel: byte,
+    treeObjId: u64
+): Result[Option[TreeRootLoc], fmt.BtrfsError] {
+    let query = fmt.BtrfsKey{
+        objectid: treeObjId,
+        itemType: fmt.BTRFS_ROOT_ITEM_KEY,
+        offset: fmt.BTRFS_MAX_U64
+    }
+    let hitOpt = try btree.searchFloor(nc, dev, chunks, rootTreeBytenr, rootTreeLevel, query)
+    match hitOpt {
+        Some(hit) {
+            if hit.key.objectid != treeObjId || hit.key.itemType != fmt.BTRFS_ROOT_ITEM_KEY {
+                return Ok(None)
+            }
+            let ri = try fmt.decodeRootItem(&hit.payload)
+            return Ok(Some(TreeRootLoc{
+                present: true,
+                rootId: treeObjId,
+                bytenr: ri.bytenr,
+                level: ri.level,
+                rootDirid: if ri.rootDirid != u64(0) { ri.rootDirid } else { fmt.BTRFS_FIRST_FREE_OBJECTID },
+                flags: ri.flags
+            }))
+        }
+        None { return Ok(None) }
+    }
+}
+
+type ChunkLoadItem = value record {
+    logicalStart: u64
+    chunk: fmt.BtrfsChunk
+}
+
+pub fn mountBtrfs(path: &str, opts: BtrfsMountOpts): Result[BtrfsFs, fmt.BtrfsError] {
+    var dev = try bdev.openDevice(path, opts.writable, opts.explicitPartOffset)
+    let sbRes = try readSuperWithFallback(mut &dev)
+    let usedBackup = sbRes.usedBackup
+    let sb = sbRes.sb
+
+    var chunks = bdev.newChunkMap(sb.devItem)
+    try chunks.loadSysChunkArray(&sb.sysChunkArray)
+
+    let expectedFsid = sb.expectedNodeFsid()
+    var nodeCache = bcache.newNodeCache(int(sb.nodesize), sb.csumType, expectedFsid, opts.nodeCacheSlots)
+    var pageCache = try bcache.newPageCache(opts.pageCacheBytes)
+
+    // Walk CHUNK_TREE to load all DEV_ITEM and CHUNK_ITEM mappings
+    let minAll = fmt.BtrfsKey{objectid: u64(0), itemType: byte(0), offset: u64(0)}
+    let maxAll = fmt.BtrfsKey{objectid: fmt.BTRFS_MAX_U64, itemType: byte(255), offset: fmt.BTRFS_MAX_U64}
+    var fullDevs: []fmt.BtrfsDevItem = []
+    var fullChunks: []ChunkLoadItem = []
+
+    try btree.scanRange(
+        mut &nodeCache,
+        mut &dev,
+        &chunks,
+        sb.chunkRoot,
+        sb.chunkRootLevel,
+        minAll,
+        maxAll,
+        fn(k: fmt.BtrfsKey, pay: &[byte]): Result[bool, fmt.BtrfsError] {
+            if k.itemType == fmt.BTRFS_DEV_ITEM_KEY {
+                let d = try fmt.decodeDevItem(pay, 0)
+                append(mut &fullDevs, d)
+            } else if k.itemType == fmt.BTRFS_CHUNK_ITEM_KEY {
+                let c = try fmt.decodeChunk(pay, 0, len(pay))
+                append(mut &fullChunks, ChunkLoadItem{logicalStart: k.offset, chunk: c})
+            }
+            return Ok(true)
+        }
+    )
+
+    if len(fullChunks) > 0 {
+        chunks.clearChunks()
+        for d in fullDevs { chunks.addDevItem(d) }
+        for ci in move(fullChunks) {
+            let lStart = ci.logicalStart
+            try chunks.addChunk(lStart, ci.chunk)
+        }
+    }
+
+    let rootTree = TreeRootLoc{
+        present: true,
+        rootId: fmt.BTRFS_ROOT_TREE_OBJECTID,
+        bytenr: sb.root,
+        level: sb.rootLevel,
+        rootDirid: sb.rootDirObjectid,
+        flags: u64(0)
+    }
+
+    let extentTree = (try findRootItemInRootTree(mut &nodeCache, mut &dev, &chunks, sb.root, sb.rootLevel, fmt.BTRFS_EXTENT_TREE_OBJECTID)).unwrapOr(emptyTreeLoc())
+    let fsTreeOpt = try findRootItemInRootTree(mut &nodeCache, mut &dev, &chunks, sb.root, sb.rootLevel, fmt.BTRFS_FS_TREE_OBJECTID)
+    let fsTree = match fsTreeOpt {
+        Some(t) { t }
+        None    { return Err(fmt.BtrfsError.CorruptSuper) }
+    }
+    let csumTree = (try findRootItemInRootTree(mut &nodeCache, mut &dev, &chunks, sb.root, sb.rootLevel, fmt.BTRFS_CSUM_TREE_OBJECTID)).unwrapOr(emptyTreeLoc())
+    let devTree = (try findRootItemInRootTree(mut &nodeCache, mut &dev, &chunks, sb.root, sb.rootLevel, fmt.BTRFS_DEV_TREE_OBJECTID)).unwrapOr(emptyTreeLoc())
+    let uuidTree = (try findRootItemInRootTree(mut &nodeCache, mut &dev, &chunks, sb.root, sb.rootLevel, fmt.BTRFS_UUID_TREE_OBJECTID)).unwrapOr(emptyTreeLoc())
+    let freeSpaceTree = (try findRootItemInRootTree(mut &nodeCache, mut &dev, &chunks, sb.root, sb.rootLevel, fmt.BTRFS_FREE_SPACE_TREE_OBJECTID)).unwrapOr(emptyTreeLoc())
+    let blockGroupTree = (try findRootItemInRootTree(mut &nodeCache, mut &dev, &chunks, sb.root, sb.rootLevel, fmt.BTRFS_BLOCK_GROUP_TREE_OBJECTID)).unwrapOr(emptyTreeLoc())
+
+    var subvolCache: FastMap[u64, TreeRootLoc] = newFastMap()
+    subvolCache.put(fsTree.rootId, fsTree)
+
+    // Resolve default subvolume via ROOT_TREE_DIR (objectid = sb.rootDirObjectid, DIR_ITEM "default")
+    var defaultTree = fsTree
+    if sb.rootDirObjectid != u64(0) {
+        let defKey = fmt.BtrfsKey{
+            objectid: sb.rootDirObjectid,
+            itemType: fmt.BTRFS_DIR_ITEM_KEY,
+            offset: fmt.btrfsNameHashStr("default")
+        }
+        match try btree.searchExact(mut &nodeCache, mut &dev, &chunks, sb.root, sb.rootLevel, defKey) {
+            Some(pay) {
+                let entries = try fmt.decodeDirEntries(&pay)
+                for ent in entries {
+                    if strFromBytes(&ent.name) == "default" && ent.location.itemType == fmt.BTRFS_ROOT_ITEM_KEY {
+                        match try findRootItemInRootTree(mut &nodeCache, mut &dev, &chunks, sb.root, sb.rootLevel, ent.location.objectid) {
+                            Some(defLoc) {
+                                defaultTree = defLoc
+                                subvolCache.put(defLoc.rootId, defLoc)
+                            }
+                            None { return Err(fmt.BtrfsError.CorruptNode) }
+                        }
+                    }
+                }
+            }
+            None {}
+        }
+    }
+
+    // Deterministically discover all subvolume ROOT_ITEMs in ROOT_TREE in ascending rootId order
+    // so `subvolDevMinor` (`1, 2, ...`) is 100% stable across remounts and independent processes.
+    var subvolIds: []u64 = []
+    try btree.scanRange(
+        mut &nodeCache,
+        mut &dev,
+        &chunks,
+        sb.root,
+        sb.rootLevel,
+        fmt.BtrfsKey{objectid: fmt.BTRFS_FS_TREE_OBJECTID, itemType: fmt.BTRFS_ROOT_ITEM_KEY, offset: u64(0)},
+        fmt.BtrfsKey{objectid: fmt.BTRFS_LAST_FREE_OBJECTID, itemType: fmt.BTRFS_ROOT_ITEM_KEY, offset: fmt.BTRFS_MAX_U64},
+        fn(k: fmt.BtrfsKey, pay: &[byte]): Result[bool, fmt.BtrfsError] {
+            if k.itemType == fmt.BTRFS_ROOT_ITEM_KEY &&
+               (k.objectid == fmt.BTRFS_FS_TREE_OBJECTID ||
+                (k.objectid >= fmt.BTRFS_FIRST_FREE_OBJECTID && k.objectid <= fmt.BTRFS_LAST_FREE_OBJECTID)) {
+                let ri = try fmt.decodeRootItem(pay)
+                subvolCache.put(k.objectid, TreeRootLoc{
+                    present: true,
+                    rootId: k.objectid,
+                    bytenr: ri.bytenr,
+                    level: ri.level,
+                    rootDirid: if ri.rootDirid != u64(0) { ri.rootDirid } else { fmt.BTRFS_FIRST_FREE_OBJECTID },
+                    flags: ri.flags
+                })
+                if len(subvolIds) == 0 || subvolIds[len(subvolIds) - 1] != k.objectid {
+                    append(mut &subvolIds, k.objectid)
+                }
+            }
+            return Ok(true)
+        }
+    )
+
+    var rootToMinor: FastMap[u64, u32] = newFastMap()
+    rootToMinor.put(defaultTree.rootId, u32(1))
+    var nextMinor = u32(2)
+    for sid in subvolIds {
+        if !rootToMinor.has(&sid) {
+            rootToMinor.put(sid, nextMinor)
+            nextMinor += u32(1)
+        }
+    }
+
+    let mountRootKey = InodeRefKey{
+        rootId: defaultTree.rootId,
+        objectid: defaultTree.rootDirid
+    }
+    var vinoTable: []InodeRefKey = [mountRootKey]
+    var keyToVino: FastMap[InodeRefKey, u32] = newFastMap()
+    keyToVino.put(mountRootKey, BTRFS_MOUNT_ROOT_VINO)
+
+    var fs = BtrfsFs{
+        dev: dev,
+        sb: sb,
+        usedBackupSuper: usedBackup,
+        chunks: chunks,
+        nodeCache: nodeCache,
+        pageCache: pageCache,
+        rootTree: rootTree,
+        extentTree: extentTree,
+        fsTree: fsTree,
+        csumTree: csumTree,
+        devTree: devTree,
+        uuidTree: uuidTree,
+        freeSpaceTree: freeSpaceTree,
+        blockGroupTree: blockGroupTree,
+        defaultRootId: defaultTree.rootId,
+        defaultRootDirId: defaultTree.rootDirid,
+        subvolCache: subvolCache,
+        rootToMinor: rootToMinor,
+        nextMinor: nextMinor,
+        vinoTable: vinoTable,
+        keyToVino: keyToVino
+    }
+
+    // Verify the mount root inode itself is readable and valid at mount time
+    let _ = try fs.statVino(BTRFS_MOUNT_ROOT_VINO)
+    return Ok(fs)
+}
+
+pub fn mountBtrfsReadOnly(path: &str): Result[BtrfsFs, fmt.BtrfsError] {
+    return mountBtrfs(path, defaultMountOpts())
+}
+
+// ---------------------------------------------------------------- Subvolume & vino virtualization helpers
+
+pub fn (fs: mut &BtrfsFs) getSubvolTree(rootId: u64): Result[TreeRootLoc, fmt.BtrfsError] {
+    match fs.subvolCache.get(&rootId) {
+        Some(loc) { return Ok(loc) }
+        None      {}
+    }
+    let found = try findRootItemInRootTree(
+        mut &fs.nodeCache,
+        mut &fs.dev,
+        &fs.chunks,
+        fs.rootTree.bytenr,
+        fs.rootTree.level,
+        rootId
+    )
+    match found {
+        Some(loc) {
+            fs.subvolCache.put(rootId, loc)
+            if !fs.rootToMinor.has(&rootId) {
+                fs.rootToMinor.put(rootId, fs.nextMinor)
+                fs.nextMinor += u32(1)
+            }
+            return Ok(loc)
+        }
+        None { return Err(fmt.BtrfsError.NotFound) }
+    }
+}
+
+pub fn (fs: mut &BtrfsFs) minorForRoot(rootId: u64): u32 {
+    match fs.rootToMinor.get(&rootId) {
+        Some(m) { return m }
+        None    {}
+    }
+    let m = fs.nextMinor
+    fs.nextMinor += u32(1)
+    fs.rootToMinor.put(rootId, m)
+    return m
+}
+
+pub fn (fs: mut &BtrfsFs) internVino(rootId: u64, objectid: u64): Result[u32, fmt.BtrfsError] {
+    let key = InodeRefKey{rootId: rootId, objectid: objectid}
+    match fs.keyToVino.get(&key) {
+        Some(v) { return Ok(v) }
+        None    {}
+    }
+    let nextOff = len(fs.vinoTable)
+    if u64(BTRFS_MOUNT_ROOT_VINO) + u64(nextOff) > u64(BTRFS_MAX_VINO) {
+        return Err(fmt.BtrfsError.NoMem)
+    }
+    let vino = BTRFS_MOUNT_ROOT_VINO + u32(nextOff)
+    let _ = fs.minorForRoot(rootId)
+    append(mut &fs.vinoTable, key)
+    fs.keyToVino.put(key, vino)
+    return Ok(vino)
+}
+
+pub fn (fs: &BtrfsFs) resolveVino(vino: u32): Result[InodeRefKey, fmt.BtrfsError] {
+    if vino < BTRFS_MOUNT_ROOT_VINO {
+        return Err(fmt.BtrfsError.NotFound)
+    }
+    let idx = int(vino - BTRFS_MOUNT_ROOT_VINO)
+    if idx < 0 || idx >= len(fs.vinoTable) {
+        return Err(fmt.BtrfsError.NotFound)
+    }
+    return Ok(fs.vinoTable[idx])
+}
+
+type LoadedInode = value record {
+    tree: TreeRootLoc
+    ino: fmt.BtrfsInodeItem
+}
+
+fn (fs: mut &BtrfsFs) loadInodeItem(rootId: u64, objectid: u64): Result[LoadedInode, fmt.BtrfsError] {
+    let tree = try fs.getSubvolTree(rootId)
+    let key = fmt.BtrfsKey{
+        objectid: objectid,
+        itemType: fmt.BTRFS_INODE_ITEM_KEY,
+        offset: u64(0)
+    }
+    let payOpt = try btree.searchExact(
+        mut &fs.nodeCache,
+        mut &fs.dev,
+        &fs.chunks,
+        tree.bytenr,
+        tree.level,
+        key
+    )
+    match payOpt {
+        Some(pay) {
+            let ino = try fmt.decodeInodeItem(&pay, 0)
+            return Ok(LoadedInode{tree: tree, ino: ino})
+        }
+        None { return Err(fmt.BtrfsError.NotFound) }
+    }
+}
+
+fn bytesEq(a: &[byte], b: &[byte]): bool {
+    if len(a) != len(b) { return false }
+    for i in 0..len(a) {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+fn (fs: mut &BtrfsFs) resolveParentDir(cur: InodeRefKey): Result[InodeRefKey, fmt.BtrfsError] {
+    if cur.rootId == fs.defaultRootId && cur.objectid == fs.defaultRootDirId {
+        return Ok(cur)
+    }
+    let tree = try fs.getSubvolTree(cur.rootId)
+    if cur.objectid == tree.rootDirid {
+        // Cross subvolume boundary upward via ROOT_BACKREF in ROOT_TREE
+        let minK = fmt.BtrfsKey{objectid: cur.rootId, itemType: fmt.BTRFS_ROOT_BACKREF_KEY, offset: u64(0)}
+        let maxK = fmt.BtrfsKey{objectid: cur.rootId, itemType: fmt.BTRFS_ROOT_BACKREF_KEY, offset: fmt.BTRFS_MAX_U64}
+        var foundParent: Option[InodeRefKey] = None
+        try btree.scanRange(
+            mut &fs.nodeCache,
+            mut &fs.dev,
+            &fs.chunks,
+            fs.rootTree.bytenr,
+            fs.rootTree.level,
+            minK,
+            maxK,
+            fn(k: fmt.BtrfsKey, pay: &[byte]): Result[bool, fmt.BtrfsError] {
+                let parentDirId = try fmt.decodeRootBackrefParent(pay)
+                foundParent = Some(InodeRefKey{rootId: k.offset, objectid: parentDirId})
+                return Ok(false)
+            }
+        )
+        return match foundParent {
+            Some(p) { Ok(p) }
+            None    { Ok(InodeRefKey{rootId: fs.defaultRootId, objectid: fs.defaultRootDirId}) }
+        }
+    }
+
+    // Same-subvolume parent via INODE_REF (12) or INODE_EXTREF (13)
+    let minRef = fmt.BtrfsKey{objectid: cur.objectid, itemType: fmt.BTRFS_INODE_REF_KEY, offset: u64(0)}
+    let maxRef = fmt.BtrfsKey{objectid: cur.objectid, itemType: fmt.BTRFS_INODE_EXTREF_KEY, offset: fmt.BTRFS_MAX_U64}
+    var parentObj: Option[u64] = None
+    try btree.scanRange(
+        mut &fs.nodeCache,
+        mut &fs.dev,
+        &fs.chunks,
+        tree.bytenr,
+        tree.level,
+        minRef,
+        maxRef,
+        fn(k: fmt.BtrfsKey, pay: &[byte]): Result[bool, fmt.BtrfsError] {
+            if k.itemType == fmt.BTRFS_INODE_REF_KEY {
+                parentObj = Some(k.offset)
+                return Ok(false)
+            }
+            if k.itemType == fmt.BTRFS_INODE_EXTREF_KEY {
+                if len(pay) < 18 { return Err(fmt.BtrfsError.CorruptNode) }
+                parentObj = Some(fmt.getU64LE(pay, 0))
+                return Ok(false)
+            }
+            return Ok(true)
+        }
+    )
+    return match parentObj {
+        Some(pid) { Ok(InodeRefKey{rootId: cur.rootId, objectid: pid}) }
+        None      { Err(fmt.BtrfsError.CorruptNode) }
+    }
+}
+
+fn (fs: mut &BtrfsFs) lookupChildInDir(dirRef: InodeRefKey, comp: &[byte]): Result[InodeRefKey, fmt.BtrfsError] {
+    let loaded = try fs.loadInodeItem(dirRef.rootId, dirRef.objectid)
+    let tree = loaded.tree
+    let dirIno = loaded.ino
+    if (dirIno.mode & fmt.S_IFMT) != fmt.S_IFDIR {
+        return Err(fmt.BtrfsError.NotDir)
+    }
+    let dirKey = fmt.BtrfsKey{
+        objectid: dirRef.objectid,
+        itemType: fmt.BTRFS_DIR_ITEM_KEY,
+        offset: fmt.btrfsNameHash(comp)
+    }
+    let payOpt = try btree.searchExact(
+        mut &fs.nodeCache,
+        mut &fs.dev,
+        &fs.chunks,
+        tree.bytenr,
+        tree.level,
+        dirKey
+    )
+    let pay = match payOpt {
+        Some(p) { p }
+        None    { return Err(fmt.BtrfsError.NotFound) }
+    }
+    let entries = try fmt.decodeDirEntries(&pay)
+    for ent in entries {
+        if bytesEq(&ent.name, comp) {
+            if ent.location.itemType == fmt.BTRFS_INODE_ITEM_KEY {
+                return Ok(InodeRefKey{rootId: dirRef.rootId, objectid: ent.location.objectid})
+            }
+            if ent.location.itemType == fmt.BTRFS_ROOT_ITEM_KEY {
+                let childSubvol = try fs.getSubvolTree(ent.location.objectid)
+                return Ok(InodeRefKey{rootId: childSubvol.rootId, objectid: childSubvol.rootDirid})
+            }
+            return Err(fmt.BtrfsError.CorruptNode)
+        }
+    }
+    return Err(fmt.BtrfsError.NotFound)
+}
+
+// ---------------------------------------------------------------- CSUM_TREE verification & extent reading
+
+type CsumWindow = value record {
+    valid: bool
+    startLogical: u64
+    endLogical: u64
+    csumSize: int
+    payload: []byte
+}
+
+fn emptyCsumWindow(): CsumWindow {
+    return CsumWindow{
+        valid: false,
+        startLogical: u64(0),
+        endLogical: u64(0),
+        csumSize: 0,
+        payload: []
+    }
+}
+
+fn (fs: mut &BtrfsFs) lookupExpectedSectorCsum(
+    sectorLogical: u64,
+    win: mut &CsumWindow
+): Result[[32]byte, fmt.BtrfsError] {
+    let csumSz = try fmt.csumByteSize(fs.sb.csumType)
+    if !win.valid || sectorLogical < win.startLogical || sectorLogical >= win.endLogical {
+        if !fs.csumTree.present {
+            return Err(fmt.BtrfsError.CorruptCsum)
+        }
+        let q = fmt.BtrfsKey{
+            objectid: fmt.BTRFS_EXTENT_CSUM_OBJECTID,
+            itemType: fmt.BTRFS_EXTENT_CSUM_KEY,
+            offset: sectorLogical
+        }
+        let hitOpt = try btree.searchFloor(
+            mut &fs.nodeCache,
+            mut &fs.dev,
+            &fs.chunks,
+            fs.csumTree.bytenr,
+            fs.csumTree.level,
+            q
+        )
+        let hit = match hitOpt {
+            Some(h) { h }
+            None    { return Err(fmt.BtrfsError.CorruptCsum) }
+        }
+        if hit.key.objectid != fmt.BTRFS_EXTENT_CSUM_OBJECTID ||
+           hit.key.itemType != fmt.BTRFS_EXTENT_CSUM_KEY {
+            return Err(fmt.BtrfsError.CorruptCsum)
+        }
+        if len(hit.payload) == 0 || (len(hit.payload) % csumSz) != 0 {
+            return Err(fmt.BtrfsError.CorruptCsum)
+        }
+        let startLog = hit.key.offset
+        let numSectors = u64(len(hit.payload) / csumSz)
+        let endLog = startLog + numSectors * u64(fmt.BTRFS_SECTOR_SIZE)
+        if sectorLogical < startLog || sectorLogical >= endLog {
+            return Err(fmt.BtrfsError.CorruptCsum)
+        }
+        win = CsumWindow{
+            valid: true,
+            startLogical: startLog,
+            endLogical: endLog,
+            csumSize: csumSz,
+            payload: hit.payload
+        }
+    }
+
+    let rel = sectorLogical - win.startLogical
+    if (rel & u64(fmt.BTRFS_SECTOR_SIZE - 1)) != u64(0) {
+        return Err(fmt.BtrfsError.CorruptCsum)
+    }
+    let idx = int(rel / u64(fmt.BTRFS_SECTOR_SIZE))
+    let byteStart = idx * csumSz
+    var out: [32]byte = [byte(0); 32]
+    for i in 0..csumSz { out[i] = win.payload[byteStart + i] }
+    return Ok(out)
+}
+
+fn (fs: mut &BtrfsFs) readDataSectorVerified(
+    sectorLogical: u64,
+    checkCsum: bool,
+    win: mut &CsumWindow,
+    dst4k: mut &[byte]
+): Result[Unit, fmt.BtrfsError] {
+    var expectedCsum: [32]byte = [byte(0); 32]
+    if checkCsum {
+        expectedCsum = try fs.lookupExpectedSectorCsum(sectorLogical, win)
+    }
+    let targets = try fs.chunks.mapLogical(sectorLogical, u64(fmt.BTRFS_SECTOR_SIZE))
+    var lastErr = fmt.BtrfsError.CorruptCsum
+
+    for mIdx in 0..len(targets) {
+        match fs.dev.readPhys(targets[mIdx].physOffset, dst4k) {
+            Ok(_) {
+                if !checkCsum {
+                    return Ok(Unit{})
+                }
+                let ok = try fmt.verifyCsum(fs.sb.csumType, dst4k, &expectedCsum[..])
+                if ok {
+                    return Ok(Unit{})
+                }
+                lastErr = fmt.BtrfsError.CorruptCsum
+            }
+            Err(ioErr) {
+                lastErr = ioErr
+            }
+        }
+    }
+    return Err(lastErr)
+}
+
+fn clampZeroPastEof(pageBuf: mut &[byte], pageFileOff: u64, fileSize: u64) {
+    if fileSize <= pageFileOff {
+        for i in 0..fmt.BTRFS_SECTOR_SIZE { pageBuf[i] = byte(0) }
+    } else if fileSize < pageFileOff + u64(fmt.BTRFS_SECTOR_SIZE) {
+        let validBytes = int(fileSize - pageFileOff)
+        for i in validBytes..fmt.BTRFS_SECTOR_SIZE { pageBuf[i] = byte(0) }
+    }
+}
+
+/// Ensures 4 KiB file page `pageIdx` of `vino` is decoded, verified, and populated in `pageCache`,
+/// returning the 4096-byte page buffer.
+fn (fs: mut &BtrfsFs) loadAndCacheFilePage(
+    vino: u32,
+    refKey: InodeRefKey,
+    tree: TreeRootLoc,
+    ino: &fmt.BtrfsInodeItem,
+    pageIdx: u64
+): Result[[]byte, fmt.BtrfsError] {
+    let pageFileOff = pageIdx * u64(fmt.BTRFS_SECTOR_SIZE)
+    let checkCsum = (ino.flags & fmt.BTRFS_INODE_NODATASUM) == u64(0)
+
+    let q = fmt.BtrfsKey{
+        objectid: refKey.objectid,
+        itemType: fmt.BTRFS_EXTENT_DATA_KEY,
+        offset: pageFileOff
+    }
+    let hitOpt = try btree.searchFloor(
+        mut &fs.nodeCache,
+        mut &fs.dev,
+        &fs.chunks,
+        tree.bytenr,
+        tree.level,
+        q
+    )
+
+    match hitOpt {
+        None {
+            // Implicit NO_HOLES zero page
+            let zeroPage = array(fmt.BTRFS_SECTOR_SIZE, byte(0))
+            let _ins0 = fs.pageCache.insertPage(vino, pageIdx, &zeroPage)
+            return Ok(zeroPage)
+        }
+        Some(hit) {
+            if hit.key.objectid != refKey.objectid || hit.key.itemType != fmt.BTRFS_EXTENT_DATA_KEY {
+                let zeroPage = array(fmt.BTRFS_SECTOR_SIZE, byte(0))
+                let _ins1 = fs.pageCache.insertPage(vino, pageIdx, &zeroPage)
+                return Ok(zeroPage)
+            }
+
+            let extStart = hit.key.offset
+            let fe = try fmt.decodeFileExtent(&hit.payload)
+
+            if fe.extentType == fmt.BTRFS_FILE_EXTENT_INLINE {
+                if extStart != u64(0) || fe.ramBytes > u64(BTRFS_MAX_EXTENT_RAM_BYTES) {
+                    return Err(fmt.BtrfsError.CorruptExtent)
+                }
+                if pageFileOff >= fe.ramBytes {
+                    let zeroPage = array(fmt.BTRFS_SECTOR_SIZE, byte(0))
+                    let _ins2 = fs.pageCache.insertPage(vino, pageIdx, &zeroPage)
+                    return Ok(zeroPage)
+                }
+                let decoded = try decompressExtentPayload(fe.compression, &fe.inlineData, int(fe.ramBytes))
+                var pageBuf = array(fmt.BTRFS_SECTOR_SIZE, byte(0))
+                let sliceStart = int(pageFileOff)
+                let avail = len(decoded) - sliceStart
+                let copyN = if avail < fmt.BTRFS_SECTOR_SIZE { avail } else { fmt.BTRFS_SECTOR_SIZE }
+                for i in 0..copyN { pageBuf[i] = decoded[sliceStart + i] }
+                clampZeroPastEof(mut &pageBuf, pageFileOff, ino.size)
+                let _ins3 = fs.pageCache.insertPage(vino, pageIdx, &pageBuf)
+                return Ok(pageBuf)
+            }
+
+            // REG or PREALLOC extent: covers [extStart .. extStart + fe.numBytes)
+            if (extStart & u64(fmt.BTRFS_SECTOR_SIZE - 1)) != u64(0) {
+                return Err(fmt.BtrfsError.CorruptExtent)
+            }
+            if fe.numBytes == u64(0) || extStart > fmt.BTRFS_MAX_U64 - fe.numBytes {
+                return Err(fmt.BtrfsError.CorruptExtent)
+            }
+            if pageFileOff >= extStart + fe.numBytes {
+                // Implicit NO_HOLES hole after preceding extent
+                let zeroPage = array(fmt.BTRFS_SECTOR_SIZE, byte(0))
+                let _ins4 = fs.pageCache.insertPage(vino, pageIdx, &zeroPage)
+                return Ok(zeroPage)
+            }
+
+            if fe.extentType == fmt.BTRFS_FILE_EXTENT_PREALLOC || fe.diskBytenr == u64(0) {
+                // Preallocated unwritten extent or explicit classic hole
+                let zeroPage = array(fmt.BTRFS_SECTOR_SIZE, byte(0))
+                let _ins5 = fs.pageCache.insertPage(vino, pageIdx, &zeroPage)
+                return Ok(zeroPage)
+            }
+
+            if (fe.diskBytenr & u64(fmt.BTRFS_SECTOR_SIZE - 1)) != u64(0) ||
+               fe.diskNumBytes == u64(0) ||
+               (fe.diskNumBytes & u64(fmt.BTRFS_SECTOR_SIZE - 1)) != u64(0) {
+                return Err(fmt.BtrfsError.CorruptExtent)
+            }
+
+            if fe.compression == fmt.BTRFS_COMPRESS_NONE {
+                let relInExt = pageFileOff - extStart
+                if fe.extentOffset > fe.diskNumBytes ||
+                   relInExt > fe.diskNumBytes - fe.extentOffset ||
+                   u64(fmt.BTRFS_SECTOR_SIZE) > fe.diskNumBytes - fe.extentOffset - relInExt {
+                    return Err(fmt.BtrfsError.CorruptExtent)
+                }
+                let sectorLogical = fe.diskBytenr + fe.extentOffset + relInExt
+                var pageBuf = array(fmt.BTRFS_SECTOR_SIZE, byte(0))
+                var cwin = emptyCsumWindow()
+                try fs.readDataSectorVerified(sectorLogical, checkCsum, mut &cwin, mut &pageBuf)
+                clampZeroPastEof(mut &pageBuf, pageFileOff, ino.size)
+                let _ins6 = fs.pageCache.insertPage(vino, pageIdx, &pageBuf)
+                return Ok(pageBuf)
+            }
+
+            // Compressed regular extent (ZLIB / LZO / ZSTD):
+            // 1. Read & verify CSUM of every on-disk 4 KiB sector in [diskBytenr .. diskBytenr + diskNumBytes)
+            // 2. Decompress to `ramBytes`
+            // 3. Slice `[extentOffset .. extentOffset + numBytes)` and populate all covered 4 KiB pages into `pageCache`!
+            if fe.diskNumBytes > u64(BTRFS_MAX_EXTENT_RAM_BYTES) ||
+               fe.ramBytes == u64(0) ||
+               fe.ramBytes > u64(BTRFS_MAX_EXTENT_RAM_BYTES) ||
+               fe.extentOffset > fe.ramBytes ||
+               fe.numBytes > fe.ramBytes - fe.extentOffset {
+                return Err(fmt.BtrfsError.CorruptExtent)
+            }
+
+            let diskBytes = int(fe.diskNumBytes)
+            let numSectors = diskBytes / fmt.BTRFS_SECTOR_SIZE
+            var compRaw = array(diskBytes, byte(0))
+            var cwin = emptyCsumWindow()
+            for s in 0..numSectors {
+                let secLog = fe.diskBytenr + u64(s * fmt.BTRFS_SECTOR_SIZE)
+                let bOff = s * fmt.BTRFS_SECTOR_SIZE
+                try fs.readDataSectorVerified(secLog, checkCsum, mut &cwin, mut &compRaw[bOff .. bOff + fmt.BTRFS_SECTOR_SIZE])
+            }
+
+            let ramBuf = try decompressExtentPayload(fe.compression, &compRaw, int(fe.ramBytes))
+            let totalSubPages = int((fe.numBytes + u64(fmt.BTRFS_SECTOR_SIZE - 1)) / u64(fmt.BTRFS_SECTOR_SIZE))
+            let firstExtentPage = extStart / u64(fmt.BTRFS_SECTOR_SIZE)
+            var targetOut = array(fmt.BTRFS_SECTOR_SIZE, byte(0))
+
+            for p in 0..totalSubPages {
+                let curPageIdx = firstExtentPage + u64(p)
+                let curFileOff = curPageIdx * u64(fmt.BTRFS_SECTOR_SIZE)
+                let srcOff = int(fe.extentOffset) + p * fmt.BTRFS_SECTOR_SIZE
+                var pBuf = array(fmt.BTRFS_SECTOR_SIZE, byte(0))
+                let remInSlice = int(fe.extentOffset + fe.numBytes) - srcOff
+                let take = if remInSlice < fmt.BTRFS_SECTOR_SIZE { remInSlice } else { fmt.BTRFS_SECTOR_SIZE }
+                for b in 0..take { pBuf[b] = ramBuf[srcOff + b] }
+                clampZeroPastEof(mut &pBuf, curFileOff, ino.size)
+                let _ins7 = fs.pageCache.insertPage(vino, curPageIdx, &pBuf)
+                if curPageIdx == pageIdx {
+                    targetOut = pBuf
+                }
+            }
+            return Ok(targetOut)
+        }
+    }
+}
+
+fn (fs: mut &BtrfsFs) readSymlinkBytesInternal(refKey: InodeRefKey, tree: TreeRootLoc, ino: &fmt.BtrfsInodeItem): Result[[]byte, fmt.BtrfsError] {
+    if (ino.mode & fmt.S_IFMT) != fmt.S_IFLNK {
+        return Err(fmt.BtrfsError.InvalidArg)
+    }
+    if ino.size == u64(0) || ino.size > u64(65536) {
+        return Err(fmt.BtrfsError.CorruptExtent)
+    }
+    let vino = try fs.internVino(refKey.rootId, refKey.objectid)
+    let targetLen = int(ino.size)
+    var buf = array(targetLen, byte(0))
+    let got = try fs.readVinoWithLoaded(vino, refKey, tree, ino, u64(0), mut &buf)
+    if got != targetLen {
+        return Err(fmt.BtrfsError.CorruptExtent)
+    }
+    return Ok(buf)
+}
+
+fn splitPathComponents(path: &str): []str {
+    var comps: []str = []
+    for part in strings.split(path, "/") {
+        if len(part) > 0 && part != "." {
+            append(mut &comps, part.clone())
+        }
+    }
+    return comps
+}
+
+fn (fs: mut &BtrfsFs) resolveComponentsFrom(
+    startRef: InodeRefKey,
+    path: &str,
+    followFinalSymlink: bool
+): Result[u32, fmt.BtrfsError] {
+    for i in 0..len(path) {
+        if path[i] == byte(0) { return Err(fmt.BtrfsError.InvalidArg) }
+    }
+    var cur = if len(path) > 0 && path[0] == '/' {
+        InodeRefKey{rootId: fs.defaultRootId, objectid: fs.defaultRootDirId}
+    } else {
+        startRef
+    }
+
+    var queue = splitPathComponents(path)
+    var qPos = 0
+    var hops = 0
+
+    while qPos < len(queue) {
+        let comp = queue[qPos].clone()
+        qPos += 1
+        let isFinal = qPos == len(queue)
+
+        if comp == ".." {
+            let curLoaded = try fs.loadInodeItem(cur.rootId, cur.objectid)
+            if (curLoaded.ino.mode & fmt.S_IFMT) != fmt.S_IFDIR {
+                return Err(fmt.BtrfsError.NotDir)
+            }
+            cur = try fs.resolveParentDir(cur)
+            continue
+        }
+
+        let nextRef = try fs.lookupChildInDir(cur, comp.bytes())
+        let nextLoaded = try fs.loadInodeItem(nextRef.rootId, nextRef.objectid)
+        let nextTree = nextLoaded.tree
+        let nextIno = nextLoaded.ino
+
+        if (nextIno.mode & fmt.S_IFMT) == fmt.S_IFLNK && (!isFinal || followFinalSymlink) {
+            hops += 1
+            if hops > BTRFS_MAX_SYMLINK_HOPS {
+                return Err(fmt.BtrfsError.SymlinkLoop)
+            }
+            let targetBytes = try fs.readSymlinkBytesInternal(nextRef, nextTree, &nextIno)
+            let targetStr = strFromBytes(&targetBytes)
+            if len(targetStr) == 0 {
+                return Err(fmt.BtrfsError.NotFound)
+            }
+            if targetStr[0] == '/' {
+                cur = InodeRefKey{rootId: fs.defaultRootId, objectid: fs.defaultRootDirId}
+            }
+            var merged = splitPathComponents(&targetStr)
+            for remIdx in qPos..len(queue) {
+                append(mut &merged, queue[remIdx].clone())
+            }
+            queue = merged
+            qPos = 0
+        } else {
+            cur = nextRef
+        }
+    }
+
+    // Verify target inode exists
+    let _ = try fs.loadInodeItem(cur.rootId, cur.objectid)
+    return fs.internVino(cur.rootId, cur.objectid)
+}
+
+// ---------------------------------------------------------------- Full POSIX Read Surface
+
+pub fn (fs: mut &BtrfsFs) lookupPath(path: &str, followFinalSymlink: bool): Result[u32, fmt.BtrfsError] {
+    if len(path) == 0 {
+        return Err(fmt.BtrfsError.NotFound)
+    }
+    let rootRef = InodeRefKey{rootId: fs.defaultRootId, objectid: fs.defaultRootDirId}
+    return fs.resolveComponentsFrom(rootRef, path, followFinalSymlink)
+}
+
+pub fn (fs: mut &BtrfsFs) lookupAt(dirVino: u32, relPath: &str, followFinalSymlink: bool): Result[u32, fmt.BtrfsError] {
+    let dirRef = try fs.resolveVino(dirVino)
+    if len(relPath) == 0 {
+        return Ok(dirVino)
+    }
+    if relPath[0] != '/' {
+        let dirLoaded = try fs.loadInodeItem(dirRef.rootId, dirRef.objectid)
+        if (dirLoaded.ino.mode & fmt.S_IFMT) != fmt.S_IFDIR {
+            return Err(fmt.BtrfsError.NotDir)
+        }
+    }
+    return fs.resolveComponentsFrom(dirRef, relPath, followFinalSymlink)
+}
+
+pub fn (fs: mut &BtrfsFs) statVino(vino: u32): Result[BtrfsStat, fmt.BtrfsError] {
+    let refKey = try fs.resolveVino(vino)
+    let loaded = try fs.loadInodeItem(refKey.rootId, refKey.objectid)
+    let tree = loaded.tree
+    let ino = loaded.ino
+    let minor = fs.minorForRoot(refKey.rootId)
+    return Ok(BtrfsStat{
+        vino: vino,
+        rootId: refKey.rootId,
+        stDev: linuxMakedev(u32(0), minor),
+        stDevMinor: minor,
+        stIno64: refKey.objectid,
+        mode: ino.mode,
+        nlink: ino.nlink,
+        uid: ino.uid,
+        gid: ino.gid,
+        rdev: ino.rdev,
+        size: ino.size,
+        blocks512: (ino.nbytes + u64(511)) / u64(512),
+        flags: ino.flags,
+        generation: ino.generation,
+        atimeSec: ino.atime.sec,
+        atimeNsec: ino.atime.nsec,
+        mtimeSec: ino.mtime.sec,
+        mtimeNsec: ino.mtime.nsec,
+        ctimeSec: ino.ctime.sec,
+        ctimeNsec: ino.ctime.nsec,
+        otimeSec: ino.otime.sec,
+        otimeNsec: ino.otime.nsec,
+        subvolReadOnly: (tree.flags & fmt.BTRFS_ROOT_SUBVOL_RDONLY) != u64(0)
+    })
+}
+
+type RawDirIdxItem = value record {
+    seq: u64
+    entry: fmt.BtrfsDirEntry
+}
+
+/// Paginated directory iterator over `DIR_INDEX` (`cursor = 0` starts from the beginning;
+/// pass `batch.nextCursor` to fetch subsequent pages until `batch.eof == true`).
+pub fn (fs: mut &BtrfsFs) readdirVino(dirVino: u32, cursor: u64, maxEntries: int): Result[ReaddirBatch, fmt.BtrfsError] {
+    if maxEntries <= 0 {
+        return Err(fmt.BtrfsError.InvalidArg)
+    }
+    let dirRef = try fs.resolveVino(dirVino)
+    let dirLoaded = try fs.loadInodeItem(dirRef.rootId, dirRef.objectid)
+    let tree = dirLoaded.tree
+    let dirIno = dirLoaded.ino
+    if (dirIno.mode & fmt.S_IFMT) != fmt.S_IFDIR {
+        return Err(fmt.BtrfsError.NotDir)
+    }
+    if cursor == fmt.BTRFS_MAX_U64 {
+        return Ok(ReaddirBatch{entries: [], nextCursor: fmt.BTRFS_MAX_U64, eof: true})
+    }
+
+    let startSeq = if cursor < u64(2) { u64(2) } else { cursor }
+    let minK = fmt.BtrfsKey{objectid: dirRef.objectid, itemType: fmt.BTRFS_DIR_INDEX_KEY, offset: startSeq}
+    let maxK = fmt.BtrfsKey{objectid: dirRef.objectid, itemType: fmt.BTRFS_DIR_INDEX_KEY, offset: fmt.BTRFS_MAX_U64}
+
+    var rawItems: []RawDirIdxItem = []
+    var hitMore = false
+
+    try btree.scanRange(
+        mut &fs.nodeCache,
+        mut &fs.dev,
+        &fs.chunks,
+        tree.bytenr,
+        tree.level,
+        minK,
+        maxK,
+        fn(k: fmt.BtrfsKey, pay: &[byte]): Result[bool, fmt.BtrfsError] {
+            var ents = try fmt.decodeDirEntries(pay)
+            if len(ents) != 1 {
+                return Err(fmt.BtrfsError.CorruptNode)
+            }
+            if len(rawItems) >= maxEntries {
+                hitMore = true
+                return Ok(false)
+            }
+            append(mut &rawItems, RawDirIdxItem{seq: k.offset, entry: pop(mut &ents)})
+            return Ok(true)
+        }
+    )
+
+    var out: []ReaddirEntry = withCapacity(len(rawItems))
+    var lastNextCur = startSeq
+    for ri in move(rawItems) {
+        let seq = ri.seq
+        let ent = ri.entry
+        let nextCur = if seq < fmt.BTRFS_MAX_U64 { seq + u64(1) } else { fmt.BTRFS_MAX_U64 }
+        lastNextCur = nextCur
+        var childRootId = dirRef.rootId
+        var childObjId = ent.location.objectid
+        var ftype = ent.dirType
+
+        if ent.location.itemType == fmt.BTRFS_ROOT_ITEM_KEY {
+            let childSub = try fs.getSubvolTree(ent.location.objectid)
+            childRootId = childSub.rootId
+            childObjId = childSub.rootDirid
+            ftype = fmt.BTRFS_FT_DIR
+        } else if ent.location.itemType != fmt.BTRFS_INODE_ITEM_KEY {
+            return Err(fmt.BtrfsError.CorruptNode)
+        }
+
+        let childVino = try fs.internVino(childRootId, childObjId)
+        append(mut &out, ReaddirEntry{
+            vino: childVino,
+            rootId: childRootId,
+            ino64: childObjId,
+            dirType: ftype,
+            dtType: fmt.btrfsFtToPosixDt(ftype),
+            nextCursor: nextCur,
+            name: strFromBytes(&ent.name)
+        })
+    }
+
+    let isEof = !hitMore
+    let batchNext = if isEof { fmt.BTRFS_MAX_U64 } else { lastNextCur }
+    return Ok(ReaddirBatch{
+        entries: out,
+        nextCursor: batchNext,
+        eof: isEof
+    })
+}
+
+/// POSIX `getdents64`-ready directory iterator synthesizing `.` (`cursor == 0`) and `..` (`cursor == 1`)
+/// before `DIR_INDEX` (`cursor >= 2`), designed directly for Phase 4 `lexbtrfsd.lxl` `OP_READDIR`.
+pub fn (fs: mut &BtrfsFs) readdirVinoPosix(dirVino: u32, cursor: u64, maxEntries: int): Result[ReaddirBatch, fmt.BtrfsError] {
+    if maxEntries <= 0 {
+        return Err(fmt.BtrfsError.InvalidArg)
+    }
+    let dirRef = try fs.resolveVino(dirVino)
+    let dirLoaded = try fs.loadInodeItem(dirRef.rootId, dirRef.objectid)
+    if (dirLoaded.ino.mode & fmt.S_IFMT) != fmt.S_IFDIR {
+        return Err(fmt.BtrfsError.NotDir)
+    }
+
+    var prefix: []ReaddirEntry = []
+    var cur = cursor
+    if cur == u64(0) && len(prefix) < maxEntries {
+        append(mut &prefix, ReaddirEntry{
+            vino: dirVino,
+            rootId: dirRef.rootId,
+            ino64: dirRef.objectid,
+            dirType: fmt.BTRFS_FT_DIR,
+            dtType: fmt.btrfsFtToPosixDt(fmt.BTRFS_FT_DIR),
+            nextCursor: u64(1),
+            name: "."
+        })
+        cur = u64(1)
+    }
+    if cur == u64(1) && len(prefix) < maxEntries {
+        let pRef = try fs.resolveParentDir(dirRef)
+        let pVino = try fs.internVino(pRef.rootId, pRef.objectid)
+        append(mut &prefix, ReaddirEntry{
+            vino: pVino,
+            rootId: pRef.rootId,
+            ino64: pRef.objectid,
+            dirType: fmt.BTRFS_FT_DIR,
+            dtType: fmt.btrfsFtToPosixDt(fmt.BTRFS_FT_DIR),
+            nextCursor: u64(2),
+            name: ".."
+        })
+        cur = u64(2)
+    }
+    if len(prefix) == maxEntries {
+        return Ok(ReaddirBatch{entries: prefix, nextCursor: cur, eof: false})
+    }
+    let rest = try fs.readdirVino(dirVino, cur, maxEntries - len(prefix))
+    for e in rest.entries { append(mut &prefix, e.clone()) }
+    return Ok(ReaddirBatch{
+        entries: prefix,
+        nextCursor: rest.nextCursor,
+        eof: rest.eof
+    })
+}
+
+pub fn (fs: mut &BtrfsFs) readlinkVino(vino: u32): Result[[]byte, fmt.BtrfsError] {
+    let refKey = try fs.resolveVino(vino)
+    let loaded = try fs.loadInodeItem(refKey.rootId, refKey.objectid)
+    return fs.readSymlinkBytesInternal(refKey, loaded.tree, &loaded.ino)
+}
+
+pub fn (fs: mut &BtrfsFs) getxattrVino(vino: u32, name: &str): Result[[]byte, fmt.BtrfsError] {
+    if len(name) == 0 {
+        return Err(fmt.BtrfsError.InvalidArg)
+    }
+    let refKey = try fs.resolveVino(vino)
+    let loaded = try fs.loadInodeItem(refKey.rootId, refKey.objectid)
+    let tree = loaded.tree
+    let xKey = fmt.BtrfsKey{
+        objectid: refKey.objectid,
+        itemType: fmt.BTRFS_XATTR_ITEM_KEY,
+        offset: fmt.btrfsNameHash(name.bytes())
+    }
+    let payOpt = try btree.searchExact(
+        mut &fs.nodeCache,
+        mut &fs.dev,
+        &fs.chunks,
+        tree.bytenr,
+        tree.level,
+        xKey
+    )
+    let pay = match payOpt {
+        Some(p) { p }
+        None    { return Err(fmt.BtrfsError.NoData) }
+    }
+    let entries = try fmt.decodeDirEntries(&pay)
+    let wantBytes = name.bytes()
+    for ent in entries {
+        if bytesEq(&ent.name, wantBytes) {
+            return Ok(ent.data)
+        }
+    }
+    return Err(fmt.BtrfsError.NoData)
+}
+
+pub fn (fs: mut &BtrfsFs) listxattrVino(vino: u32): Result[[]str, fmt.BtrfsError] {
+    let refKey = try fs.resolveVino(vino)
+    let loaded = try fs.loadInodeItem(refKey.rootId, refKey.objectid)
+    let tree = loaded.tree
+    let minK = fmt.BtrfsKey{objectid: refKey.objectid, itemType: fmt.BTRFS_XATTR_ITEM_KEY, offset: u64(0)}
+    let maxK = fmt.BtrfsKey{objectid: refKey.objectid, itemType: fmt.BTRFS_XATTR_ITEM_KEY, offset: fmt.BTRFS_MAX_U64}
+
+    var names: []str = []
+    try btree.scanRange(
+        mut &fs.nodeCache,
+        mut &fs.dev,
+        &fs.chunks,
+        tree.bytenr,
+        tree.level,
+        minK,
+        maxK,
+        fn(_: fmt.BtrfsKey, pay: &[byte]): Result[bool, fmt.BtrfsError] {
+            let entries = try fmt.decodeDirEntries(pay)
+            for ent in entries {
+                append(mut &names, strFromBytes(&ent.name))
+            }
+            return Ok(true)
+        }
+    )
+    sort(mut &names)
+    return Ok(names)
+}
+
+fn (fs: mut &BtrfsFs) readVinoWithLoaded(
+    vino: u32,
+    refKey: InodeRefKey,
+    tree: TreeRootLoc,
+    ino: &fmt.BtrfsInodeItem,
+    offset: u64,
+    dst: mut &[byte]
+): Result[int, fmt.BtrfsError] {
+    let kind = ino.mode & fmt.S_IFMT
+    if kind == fmt.S_IFDIR {
+        return Err(fmt.BtrfsError.IsDir)
+    }
+    if len(dst) == 0 || offset >= ino.size {
+        return Ok(0)
+    }
+    let avail = ino.size - offset
+    let want = if u64(len(dst)) < avail { int(len(dst)) } else { int(avail) }
+
+    var written = 0
+    var curOff = offset
+    while written < want {
+        let pageIdx = curOff / u64(fmt.BTRFS_SECTOR_SIZE)
+        let inPageOff = int(curOff % u64(fmt.BTRFS_SECTOR_SIZE))
+        let pageRem = fmt.BTRFS_SECTOR_SIZE - inPageOff
+        let remNeed = want - written
+        let take = if pageRem < remNeed { pageRem } else { remNeed }
+
+        if !fs.pageCache.lookupAndCopy(vino, pageIdx, inPageOff, mut &dst[written .. written + take]) {
+            fs.pageCache.noteMiss()
+            let pageBuf = try fs.loadAndCacheFilePage(vino, refKey, tree, ino, pageIdx)
+            for i in 0..take {
+                dst[written + i] = pageBuf[inPageOff + i]
+            }
+        }
+        written += take
+        curOff += u64(take)
+    }
+    return Ok(written)
+}
+
+pub fn (fs: mut &BtrfsFs) readVino(vino: u32, offset: u64, dst: mut &[byte]): Result[int, fmt.BtrfsError] {
+    let refKey = try fs.resolveVino(vino)
+    let loaded = try fs.loadInodeItem(refKey.rootId, refKey.objectid)
+    if (loaded.ino.mode & fmt.S_IFMT) == fmt.S_IFDIR {
+        return Err(fmt.BtrfsError.IsDir)
+    }
+    return fs.readVinoWithLoaded(vino, refKey, loaded.tree, &loaded.ino, offset, dst)
+}
+
+/// Ensures `(vino, pageIdx)` is decoded & cached, returning its 4 KiB-page-aligned pointer.
+pub fn (fs: mut &BtrfsFs) ensureCachePagePtr(vino: u32, pageIdx: u64): Result[ptr, fmt.BtrfsError] {
+    match fs.pageCache.getCachePagePtr(vino, pageIdx) {
+        Some(p) { return Ok(p) }
+        None    {}
+    }
+    let refKey = try fs.resolveVino(vino)
+    let loaded = try fs.loadInodeItem(refKey.rootId, refKey.objectid)
+    if (loaded.ino.mode & fmt.S_IFMT) == fmt.S_IFDIR {
+        return Err(fmt.BtrfsError.IsDir)
+    }
+    fs.pageCache.noteMiss()
+    let _ = try fs.loadAndCacheFilePage(vino, refKey, loaded.tree, &loaded.ino, pageIdx)
+    return match fs.pageCache.getCachePagePtr(vino, pageIdx) {
+        Some(p) { Ok(p) }
+        None    { Err(fmt.BtrfsError.NoMem) }
+    }
+}
+
+pub fn (fs: &BtrfsFs) statfsInfo(): BtrfsStatfs {
+    let totalBlocks = fs.sb.totalBytes / u64(fmt.BTRFS_SECTOR_SIZE)
+    let freeBytes = if fs.sb.totalBytes >= fs.sb.bytesUsed {
+        fs.sb.totalBytes - fs.sb.bytesUsed
+    } else {
+        u64(0)
+    }
+    let freeBlocks = freeBytes / u64(fmt.BTRFS_SECTOR_SIZE)
+    return BtrfsStatfs{
+        fType: fmt.BTRFS_SUPER_MAGIC_STATFS,
+        bsize: u64(fmt.BTRFS_SECTOR_SIZE),
+        blocks: totalBlocks,
+        bfree: freeBlocks,
+        bavail: freeBlocks,
+        fsid: fs.sb.fsid
+    }
+}

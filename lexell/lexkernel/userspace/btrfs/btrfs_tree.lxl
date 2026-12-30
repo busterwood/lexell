@@ -1,0 +1,372 @@
+// userspace/btrfs/btrfs_tree.lxl -- Safe Iterative B-Tree Lookup & Range Scanner
+//
+// Bounded max depth (`BTRFS_MAX_LEVEL = 8`), zero recursion, full bounds verification:
+//   - `searchExact`: exact `BtrfsKey` lookup
+//   - `searchFloor`: greatest `BtrfsKey <= targetKey` (for `EXTENT_DATA` and `EXTENT_CSUM` lookups)
+//   - `scanRange`: ordered `[minKey .. maxKey]` leaf item iterator across sibling subtrees
+
+import "./btrfs_fmt" as fmt
+import "./btrfs_dev" as bdev
+import "./btrfs_cache" as bcache
+
+pub type BtrfsSearchHit = value record {
+    pub key: fmt.BtrfsKey
+    pub payload: []byte
+}
+
+fn copyLeafItemPayload(nodeData: &[byte], it: fmt.BtrfsItem): Result[[]byte, fmt.BtrfsError] {
+    let nodesize = len(nodeData)
+    let off = int(it.offset)
+    let sz = int(it.size)
+    if off < 0 || sz < 0 ||
+       off > nodesize - fmt.BTRFS_HEADER_SIZE ||
+       sz > nodesize - fmt.BTRFS_HEADER_SIZE - off {
+        return Err(fmt.BtrfsError.CorruptNode)
+    }
+    let start = fmt.BTRFS_HEADER_SIZE + off
+    var out = array(sz, byte(0))
+    for i in 0..sz { out[i] = nodeData[start + i] }
+    return Ok(out)
+}
+
+fn bsearchInternalFloor(nodeData: &[byte], nritems: int, targetKey: fmt.BtrfsKey): Result[int, fmt.BtrfsError] {
+    var lo = 0
+    var hi = nritems - 1
+    var best = -1
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2
+        let kp = try fmt.decodeKeyPtr(nodeData, fmt.BTRFS_HEADER_SIZE + mid * fmt.BTRFS_KEY_PTR_SIZE)
+        let c = kp.key.cmp(targetKey)
+        if c <= 0 {
+            best = mid
+            lo = mid + 1
+        } else {
+            hi = mid - 1
+        }
+    }
+    return Ok(best)
+}
+
+fn bsearchLeafExact(nodeData: &[byte], nritems: int, targetKey: fmt.BtrfsKey): Result[int, fmt.BtrfsError] {
+    var lo = 0
+    var hi = nritems - 1
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2
+        let it = try fmt.decodeItem(nodeData, fmt.BTRFS_HEADER_SIZE + mid * fmt.BTRFS_ITEM_SIZE)
+        let c = it.key.cmp(targetKey)
+        if c == 0 {
+            return Ok(mid)
+        }
+        if c < 0 {
+            lo = mid + 1
+        } else {
+            hi = mid - 1
+        }
+    }
+    return Ok(-1)
+}
+
+fn bsearchLeafFloor(nodeData: &[byte], nritems: int, targetKey: fmt.BtrfsKey): Result[int, fmt.BtrfsError] {
+    var lo = 0
+    var hi = nritems - 1
+    var best = -1
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2
+        let it = try fmt.decodeItem(nodeData, fmt.BTRFS_HEADER_SIZE + mid * fmt.BTRFS_ITEM_SIZE)
+        let c = it.key.cmp(targetKey)
+        if c <= 0 {
+            best = mid
+            lo = mid + 1
+        } else {
+            hi = mid - 1
+        }
+    }
+    return Ok(best)
+}
+
+fn bsearchLeafLowerBound(nodeData: &[byte], nritems: int, minKey: fmt.BtrfsKey): Result[int, fmt.BtrfsError] {
+    var lo = 0
+    var hi = nritems - 1
+    var first = nritems
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2
+        let it = try fmt.decodeItem(nodeData, fmt.BTRFS_HEADER_SIZE + mid * fmt.BTRFS_ITEM_SIZE)
+        if it.key.cmp(minKey) >= 0 {
+            first = mid
+            hi = mid - 1
+        } else {
+            lo = mid + 1
+        }
+    }
+    return Ok(first)
+}
+
+/// Iterative exact key lookup in a Btrfs B-tree (`level < 8`).
+pub fn searchExact(
+    nc: mut &bcache.NodeCache,
+    dev: mut &bdev.BtrfsDevice,
+    chunks: &bdev.BtrfsChunkMap,
+    rootBytenr: u64,
+    rootLevel: byte,
+    targetKey: fmt.BtrfsKey
+): Result[Option[[]byte], fmt.BtrfsError] {
+    if rootBytenr == u64(0) {
+        return Ok(None)
+    }
+    if int(rootLevel) >= fmt.BTRFS_MAX_LEVEL {
+        return Err(fmt.BtrfsError.CorruptNode)
+    }
+
+    var curBytenr = rootBytenr
+    var expectedLevel = int(rootLevel)
+    var hasMinSep = false
+    var minSep = fmt.BtrfsKey{objectid: u64(0), itemType: byte(0), offset: u64(0)}
+
+    for _ in 0..fmt.BTRFS_MAX_LEVEL {
+        let slotIdx = try nc.getOrLoadNode(dev, chunks, curBytenr)
+        let hdr = nc.slots[slotIdx].header
+        if int(hdr.level) != expectedLevel {
+            return Err(fmt.BtrfsError.CorruptNode)
+        }
+        let n = int(hdr.nritems)
+        if n == 0 {
+            return if expectedLevel == 0 { Ok(None) } else { Err(fmt.BtrfsError.CorruptNode) }
+        }
+
+        if expectedLevel > 0 {
+            let firstKp = try fmt.decodeKeyPtr(&nc.slots[slotIdx].data, fmt.BTRFS_HEADER_SIZE)
+            if hasMinSep && firstKp.key.cmp(minSep) < 0 {
+                return Err(fmt.BtrfsError.CorruptNode)
+            }
+            let ptrIdx = try bsearchInternalFloor(&nc.slots[slotIdx].data, n, targetKey)
+            if ptrIdx < 0 {
+                return Ok(None)
+            }
+            let kp = try fmt.decodeKeyPtr(&nc.slots[slotIdx].data, fmt.BTRFS_HEADER_SIZE + ptrIdx * fmt.BTRFS_KEY_PTR_SIZE)
+            curBytenr = kp.blockptr
+            minSep = kp.key
+            hasMinSep = true
+            expectedLevel -= 1
+        } else {
+            let firstIt = try fmt.decodeItem(&nc.slots[slotIdx].data, fmt.BTRFS_HEADER_SIZE)
+            if hasMinSep && firstIt.key.cmp(minSep) < 0 {
+                return Err(fmt.BtrfsError.CorruptNode)
+            }
+            let itemIdx = try bsearchLeafExact(&nc.slots[slotIdx].data, n, targetKey)
+            if itemIdx < 0 {
+                return Ok(None)
+            }
+            let it = try fmt.decodeItem(&nc.slots[slotIdx].data, fmt.BTRFS_HEADER_SIZE + itemIdx * fmt.BTRFS_ITEM_SIZE)
+            let payload = try copyLeafItemPayload(&nc.slots[slotIdx].data, it)
+            return Ok(Some(payload))
+        }
+    }
+
+    return Err(fmt.BtrfsError.CorruptNode)
+}
+
+/// Iterative floor lookup returning the greatest key `<= targetKey` in the B-tree.
+pub fn searchFloor(
+    nc: mut &bcache.NodeCache,
+    dev: mut &bdev.BtrfsDevice,
+    chunks: &bdev.BtrfsChunkMap,
+    rootBytenr: u64,
+    rootLevel: byte,
+    targetKey: fmt.BtrfsKey
+): Result[Option[BtrfsSearchHit], fmt.BtrfsError] {
+    if rootBytenr == u64(0) {
+        return Ok(None)
+    }
+    if int(rootLevel) >= fmt.BTRFS_MAX_LEVEL {
+        return Err(fmt.BtrfsError.CorruptNode)
+    }
+
+    var curBytenr = rootBytenr
+    var expectedLevel = int(rootLevel)
+    var hasMinSep = false
+    var minSep = fmt.BtrfsKey{objectid: u64(0), itemType: byte(0), offset: u64(0)}
+
+    for _ in 0..fmt.BTRFS_MAX_LEVEL {
+        let slotIdx = try nc.getOrLoadNode(dev, chunks, curBytenr)
+        let hdr = nc.slots[slotIdx].header
+        if int(hdr.level) != expectedLevel {
+            return Err(fmt.BtrfsError.CorruptNode)
+        }
+        let n = int(hdr.nritems)
+        if n == 0 {
+            return if expectedLevel == 0 { Ok(None) } else { Err(fmt.BtrfsError.CorruptNode) }
+        }
+
+        if expectedLevel > 0 {
+            let firstKp = try fmt.decodeKeyPtr(&nc.slots[slotIdx].data, fmt.BTRFS_HEADER_SIZE)
+            if hasMinSep && firstKp.key.cmp(minSep) < 0 {
+                return Err(fmt.BtrfsError.CorruptNode)
+            }
+            let ptrIdx = try bsearchInternalFloor(&nc.slots[slotIdx].data, n, targetKey)
+            if ptrIdx < 0 {
+                return Ok(None)
+            }
+            let kp = try fmt.decodeKeyPtr(&nc.slots[slotIdx].data, fmt.BTRFS_HEADER_SIZE + ptrIdx * fmt.BTRFS_KEY_PTR_SIZE)
+            curBytenr = kp.blockptr
+            minSep = kp.key
+            hasMinSep = true
+            expectedLevel -= 1
+        } else {
+            let firstIt = try fmt.decodeItem(&nc.slots[slotIdx].data, fmt.BTRFS_HEADER_SIZE)
+            if hasMinSep && firstIt.key.cmp(minSep) < 0 {
+                return Err(fmt.BtrfsError.CorruptNode)
+            }
+            let itemIdx = try bsearchLeafFloor(&nc.slots[slotIdx].data, n, targetKey)
+            if itemIdx < 0 {
+                if hasMinSep {
+                    // Parent separator promised a key <= targetKey in this child, so child is inconsistent
+                    return Err(fmt.BtrfsError.CorruptNode)
+                }
+                return Ok(None)
+            }
+            let it = try fmt.decodeItem(&nc.slots[slotIdx].data, fmt.BTRFS_HEADER_SIZE + itemIdx * fmt.BTRFS_ITEM_SIZE)
+            let payload = try copyLeafItemPayload(&nc.slots[slotIdx].data, it)
+            return Ok(Some(BtrfsSearchHit{key: it.key, payload: payload}))
+        }
+    }
+
+    return Err(fmt.BtrfsError.CorruptNode)
+}
+
+type LevelCursor = value record {
+    ptrs: []fmt.BtrfsKeyPtr
+    nextIdx: int
+    expectedChildLevel: int
+}
+
+/// Walks all items with `minKey <= item.key <= maxKey` in ascending key order across sibling subtrees.
+/// If `visitor` returns `Ok(false)`, stops iteration early and returns `Ok(Unit{})`.
+/// Ancestor `BtrfsKeyPtr` slices are copied into the bounded 8-level traversal stack so `visitor`
+/// may freely read other B-trees without invalidating active node slots on cache eviction.
+pub fn scanRange(
+    nc: mut &bcache.NodeCache,
+    dev: mut &bdev.BtrfsDevice,
+    chunks: &bdev.BtrfsChunkMap,
+    rootBytenr: u64,
+    rootLevel: byte,
+    minKey: fmt.BtrfsKey,
+    maxKey: fmt.BtrfsKey,
+    visitor: &fn(fmt.BtrfsKey, &[byte]): Result[bool, fmt.BtrfsError]
+): Result[Unit, fmt.BtrfsError] {
+    if rootBytenr == u64(0) || minKey.cmp(maxKey) > 0 {
+        return Ok(Unit{})
+    }
+    let topLevel = int(rootLevel)
+    if topLevel >= fmt.BTRFS_MAX_LEVEL {
+        return Err(fmt.BtrfsError.CorruptNode)
+    }
+
+    // Fast path: single leaf root (`rootLevel == 0`)
+    if topLevel == 0 {
+        let slotIdx = try nc.getOrLoadNode(dev, chunks, rootBytenr)
+        let hdr = nc.slots[slotIdx].header
+        if int(hdr.level) != 0 {
+            return Err(fmt.BtrfsError.CorruptNode)
+        }
+        let n = int(hdr.nritems)
+        if n == 0 { return Ok(Unit{}) }
+        let startIdx = try bsearchLeafLowerBound(&nc.slots[slotIdx].data, n, minKey)
+        var hits: []BtrfsSearchHit = []
+        for i in startIdx..n {
+            let it = try fmt.decodeItem(&nc.slots[slotIdx].data, fmt.BTRFS_HEADER_SIZE + i * fmt.BTRFS_ITEM_SIZE)
+            if it.key.cmp(maxKey) > 0 { break }
+            let pay = try copyLeafItemPayload(&nc.slots[slotIdx].data, it)
+            append(mut &hits, BtrfsSearchHit{key: it.key, payload: pay})
+        }
+        for h in hits {
+            let cont = try visitor(h.key, &h.payload)
+            if !cont { return Ok(Unit{}) }
+        }
+        return Ok(Unit{})
+    }
+
+    // Multi-level iterative DFS with bounded stack (depth <= 7 internal levels)
+    var stack: []LevelCursor = []
+    var descendBytenr = rootBytenr
+    var descendLevel = topLevel
+    var needDescend = true
+
+    while true {
+        if needDescend {
+            while descendLevel > 0 {
+                if len(stack) >= fmt.BTRFS_MAX_LEVEL {
+                    return Err(fmt.BtrfsError.CorruptNode)
+                }
+                let slotIdx = try nc.getOrLoadNode(dev, chunks, descendBytenr)
+                let hdr = nc.slots[slotIdx].header
+                if int(hdr.level) != descendLevel {
+                    return Err(fmt.BtrfsError.CorruptNode)
+                }
+                let n = int(hdr.nritems)
+                if n <= 0 {
+                    return Err(fmt.BtrfsError.CorruptNode)
+                }
+                let floorIdx = try bsearchInternalFloor(&nc.slots[slotIdx].data, n, minKey)
+                let startIdx = if floorIdx < 0 { 0 } else { floorIdx }
+
+                var ptrs: []fmt.BtrfsKeyPtr = []
+                for i in startIdx..n {
+                    let kp = try fmt.decodeKeyPtr(&nc.slots[slotIdx].data, fmt.BTRFS_HEADER_SIZE + i * fmt.BTRFS_KEY_PTR_SIZE)
+                    if kp.key.cmp(maxKey) > 0 { break }
+                    append(mut &ptrs, kp)
+                }
+                if len(ptrs) == 0 {
+                    needDescend = false
+                    break
+                }
+                let childBytenr = ptrs[0].blockptr
+                append(mut &stack, LevelCursor{
+                    ptrs: ptrs,
+                    nextIdx: 1,
+                    expectedChildLevel: descendLevel - 1
+                })
+                descendBytenr = childBytenr
+                descendLevel -= 1
+            }
+
+            if needDescend && descendLevel == 0 {
+                let leafSlot = try nc.getOrLoadNode(dev, chunks, descendBytenr)
+                let lhdr = nc.slots[leafSlot].header
+                if int(lhdr.level) != 0 {
+                    return Err(fmt.BtrfsError.CorruptNode)
+                }
+                let ln = int(lhdr.nritems)
+                let startIdx = try bsearchLeafLowerBound(&nc.slots[leafSlot].data, ln, minKey)
+                var leafHits: []BtrfsSearchHit = []
+                for i in startIdx..ln {
+                    let it = try fmt.decodeItem(&nc.slots[leafSlot].data, fmt.BTRFS_HEADER_SIZE + i * fmt.BTRFS_ITEM_SIZE)
+                    if it.key.cmp(maxKey) > 0 { break }
+                    let pay = try copyLeafItemPayload(&nc.slots[leafSlot].data, it)
+                    append(mut &leafHits, BtrfsSearchHit{key: it.key, payload: pay})
+                }
+                for h in leafHits {
+                    let cont = try visitor(h.key, &h.payload)
+                    if !cont { return Ok(Unit{}) }
+                }
+            }
+            needDescend = false
+        }
+
+        // Advance to next sibling pointer in the deepest unfinished internal cursor
+        if len(stack) == 0 {
+            break
+        }
+        let topIdx = len(stack) - 1
+        if stack[topIdx].nextIdx < len(stack[topIdx].ptrs) {
+            let pIdx = stack[topIdx].nextIdx
+            stack[topIdx].nextIdx = pIdx + 1
+            descendBytenr = stack[topIdx].ptrs[pIdx].blockptr
+            descendLevel = stack[topIdx].expectedChildLevel
+            needDescend = true
+        } else {
+            let _ = pop(mut &stack)
+        }
+    }
+
+    return Ok(Unit{})
+}

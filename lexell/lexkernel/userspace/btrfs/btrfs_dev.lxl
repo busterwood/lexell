@@ -1,0 +1,679 @@
+// userspace/btrfs/btrfs_dev.lxl -- Block Device I/O, GPT Partition Auto-Detect & SINGLE/DUP Chunk Mapper
+//
+// Supports:
+//   - Host POSIX pread/pwrite AND LexellKernel batched SYS_LEXELL_BLK_BATCH (1467)
+//   - Raw Btrfs superblock detection at +65536 (or +64 MiB backup) AND GPT LBA 1 partition auto-detect
+//     (preferring Partition 2 per LexOS boot disk convention, else any valid Btrfs GPT partition)
+//   - Bootstrap sys_chunk_array + CHUNK_TREE SINGLE / DUP / single-dev RAID0/RAID1 logical->physical mapper
+//     returning all mirror stripes so metadata/data reads automatically fail over on I/O or csum errors.
+
+import "collections"
+import "ffi"
+import "io"
+import "lexkernel" as lk
+import "zlib"
+import "./btrfs_fmt" as fmt
+
+extern "c" fn cOpen(path: &str, flags: i32, mode: u32): i32 as "open"
+extern "c" fn cClose(fd: i32): i32 as "close"
+extern "c" fn cPread(fd: i32, buf: ptr, count: int, offset: int): int as "pread"
+extern "c" fn cPwrite(fd: i32, buf: ptr, count: int, offset: int): int as "pwrite"
+extern "c" fn cSyscall(n: int, a1: int, a2: int, a3: int, a4: int, a5: int): int as "syscall"
+extern "c" fn copyIn(dst: ptr, at: int, src: &[byte], n: int) as "lxllib_copy_in"
+extern "c" fn copyOut(dst: mut &[byte], src: ptr, at: int, n: int) as "lxllib_copy_out"
+
+const O_RDONLY: i32     = 0
+const O_RDWR: i32       = 2
+const O_CLOEXEC: i32    = 0x80000
+
+const SYS_FSTAT: int    = 5
+const SYS_IOCTL: int    = 16
+const BLKGETSIZE64: int = 0x80081272
+const BLKSSZGET: int    = 0x1268
+
+const EINTR: int        = 4
+const EIO: int          = 5
+const EBADF: int        = 9
+const EINVAL: int       = 22
+const ENOSYS: int       = 38
+
+fn ptrToInt(p: ptr): int {
+    var box = ffi.alloc(8)
+    box.setPtr(0, p)
+    var v = 0
+    for b in 0..8 {
+        v = v | (int(box.get(b)) << (b * 8))
+    }
+    return v
+}
+
+fn intToPtr(v: u64): ptr {
+    var box = ffi.alloc(8)
+    for b in 0..8 {
+        box.set(b, byte((v >> (b * 8)) & u64(0xff)))
+    }
+    return box.getPtr(0)
+}
+
+// ---------------------------------------------------------------- Block device handle
+
+pub type BlkBatchOp = value record {
+    pub physOffset: u64
+    pub bufVa: u64
+    pub isWrite: bool
+}
+
+pub type BtrfsDevice = record {
+    fd: i32
+    pub writable: bool
+    pub useBlkBatch: bool
+    pub partOffset: u64
+    pub totalRawBytes: u64
+    pub partBytes: u64
+}
+
+pub fn (d: mut &BtrfsDevice) drop() {
+    d.close()
+}
+
+pub fn (d: mut &BtrfsDevice) close() {
+    if d.fd >= i32(0) {
+        let _ = cClose(d.fd)
+        d.fd = i32(-1)
+    }
+}
+
+pub fn (d: &BtrfsDevice) isOpen(): bool {
+    return d.fd >= i32(0)
+}
+
+pub fn (d: &BtrfsDevice) effectiveBytes(): u64 {
+    return d.partBytes
+}
+
+fn rawPreadAt(fd: i32, absOff: u64, dst: mut &[byte]): Result[Unit, fmt.BtrfsError] {
+    if fd < i32(0) { return Err(fmt.BtrfsError.IoError(EBADF)) }
+    let total = len(dst)
+    if total == 0 { return Ok(Unit{}) }
+    if absOff > u64(0x7fff_ffff_ffff_ffff) || u64(total) > u64(0x7fff_ffff_ffff_ffff) - absOff {
+        return Err(fmt.BtrfsError.IoError(EINVAL))
+    }
+    var mem = ffi.alloc(total)
+    let baseAddr = u64(ptrToInt(mem.ptr()))
+    var done = 0
+    while done < total {
+        let nr = cPread(fd, intToPtr(baseAddr + u64(done)), total - done, int(absOff) + done)
+        if nr < 0 {
+            let e = io.lastErrno()
+            if e == EINTR { continue }
+            return Err(fmt.BtrfsError.IoError(if e > 0 { e } else { EIO }))
+        }
+        if nr == 0 {
+            return Err(fmt.BtrfsError.IoError(EIO))
+        }
+        done += nr
+    }
+    copyOut(dst, mem.ptr(), 0, total)
+    return Ok(Unit{})
+}
+
+fn rawPwriteAt(fd: i32, absOff: u64, src: &[byte]): Result[Unit, fmt.BtrfsError] {
+    if fd < i32(0) { return Err(fmt.BtrfsError.IoError(EBADF)) }
+    let total = len(src)
+    if total == 0 { return Ok(Unit{}) }
+    if absOff > u64(0x7fff_ffff_ffff_ffff) || u64(total) > u64(0x7fff_ffff_ffff_ffff) - absOff {
+        return Err(fmt.BtrfsError.IoError(EINVAL))
+    }
+    var mem = ffi.alloc(total)
+    copyIn(mem.ptr(), 0, src, total)
+    let baseAddr = u64(ptrToInt(mem.ptr()))
+    var sent = 0
+    while sent < total {
+        let nw = cPwrite(fd, intToPtr(baseAddr + u64(sent)), total - sent, int(absOff) + sent)
+        if nw < 0 {
+            let e = io.lastErrno()
+            if e == EINTR { continue }
+            return Err(fmt.BtrfsError.IoError(if e > 0 { e } else { EIO }))
+        }
+        if nw == 0 {
+            return Err(fmt.BtrfsError.IoError(EIO))
+        }
+        sent += nw
+    }
+    return Ok(Unit{})
+}
+
+fn probeDeviceSize(fd: i32): u64 {
+    var szBox = ffi.alloc(8)
+    let ioRc = cSyscall(SYS_IOCTL, int(fd), BLKGETSIZE64, ptrToInt(szBox.ptr()), 0, 0)
+    if ioRc == 0 {
+        var sz: u64 = u64(0)
+        for b in 0..8 {
+            sz = sz | (u64(szBox.get(b)) << (b * 8))
+        }
+        if sz > u64(0) { return sz }
+    }
+    var st = ffi.alloc(144)
+    let stRc = cSyscall(SYS_FSTAT, int(fd), ptrToInt(st.ptr()), 0, 0, 0)
+    if stRc == 0 {
+        // Linux / LexellKernel x86-64 struct stat: st_size is at +48 (8 bytes)
+        var sz: u64 = u64(0)
+        for b in 0..8 {
+            sz = sz | (u64(st.get(48 + b)) << (b * 8))
+        }
+        return sz
+    }
+    return u64(0)
+}
+
+fn probeLogicalSectorSize(fd: i32): u32 {
+    var ssBox = ffi.alloc(8)
+    let rc = cSyscall(SYS_IOCTL, int(fd), BLKSSZGET, ptrToInt(ssBox.ptr()), 0, 0)
+    if rc == 0 {
+        let ss = int(ssBox.get(0)) | (int(ssBox.get(1)) << 8) | (int(ssBox.get(2)) << 16) | (int(ssBox.get(3)) << 24)
+        if ss == 512 || ss == 1024 || ss == 2048 || ss == 4096 {
+            return u32(ss)
+        }
+    }
+    return u32(512)
+}
+
+fn hasBtrfsMagicAtBase(fd: i32, baseOff: u64, spanBytes: u64): bool {
+    var magicBuf: [8]byte = [byte(0); 8]
+    if spanBytes >= fmt.BTRFS_SUPER_INFO_OFFSET + u64(fmt.BTRFS_SUPER_INFO_SIZE) {
+        match rawPreadAt(fd, baseOff + fmt.BTRFS_SUPER_INFO_OFFSET + u64(0x40), mut &magicBuf[..]) {
+            Ok(_) {
+                if fmt.getU64LE(&magicBuf[..], 0) == fmt.BTRFS_MAGIC_U64 {
+                    return true
+                }
+            }
+            Err(_) {}
+        }
+    }
+    if spanBytes >= fmt.BTRFS_SUPER_MIRROR_1 + u64(fmt.BTRFS_SUPER_INFO_SIZE) {
+        match rawPreadAt(fd, baseOff + fmt.BTRFS_SUPER_MIRROR_1 + u64(0x40), mut &magicBuf[..]) {
+            Ok(_) {
+                if fmt.getU64LE(&magicBuf[..], 0) == fmt.BTRFS_MAGIC_U64 {
+                    return true
+                }
+            }
+            Err(_) {}
+        }
+    }
+    return false
+}
+
+type GptHit = value record {
+    partOff: u64
+    partBytes: u64
+}
+
+fn tryDetectGptWithSector(fd: i32, rawBytes: u64, secSz: int): Option[GptHit] {
+    if rawBytes < u64(secSz * 4) { return None }
+    var hdrSec = array(secSz, byte(0))
+    match rawPreadAt(fd, u64(secSz), mut &hdrSec) {
+        Ok(_) {}
+        Err(_) { return None }
+    }
+    // Signature "EFI PART"
+    if strFromBytes(&hdrSec[0..8]) != "EFI PART" {
+        return None
+    }
+    let rev = fmt.getU32LE(&hdrSec, 8)
+    let hsz = int(fmt.getU32LE(&hdrSec, 12))
+    if rev != u32(0x00010000) || hsz < 92 || hsz > secSz {
+        return None
+    }
+    let wantHdrCrc = fmt.getU32LE(&hdrSec, 16)
+    var hdrCopy = array(hsz, byte(0))
+    for i in 0..hsz { hdrCopy[i] = hdrSec[i] }
+    hdrCopy[16] = byte(0); hdrCopy[17] = byte(0); hdrCopy[18] = byte(0); hdrCopy[19] = byte(0)
+    let hdrStr = strFromBytes(&hdrCopy)
+    if zlib.crc32(&hdrStr) != wantHdrCrc {
+        return None
+    }
+
+    let firstUsable = fmt.getU64LE(&hdrSec, 40)
+    let lastUsable = fmt.getU64LE(&hdrSec, 48)
+    let entryLba = fmt.getU64LE(&hdrSec, 72)
+    let numEntries = int(fmt.getU32LE(&hdrSec, 80))
+    let entrySize = int(fmt.getU32LE(&hdrSec, 84))
+    let wantEntryCrc = fmt.getU32LE(&hdrSec, 88)
+
+    if firstUsable > lastUsable || entryLba == u64(0) ||
+       numEntries <= 0 || numEntries > 256 ||
+       entrySize < 128 || entrySize > 512 || (entrySize & 7) != 0 {
+        return None
+    }
+    let tableBytes = numEntries * entrySize
+    let tableStart = entryLba * u64(secSz)
+    if tableStart > rawBytes || u64(tableBytes) > rawBytes - tableStart {
+        return None
+    }
+    var tableBuf = array(tableBytes, byte(0))
+    match rawPreadAt(fd, tableStart, mut &tableBuf) {
+        Ok(_) {}
+        Err(_) { return None }
+    }
+    let tableStr = strFromBytes(&tableBuf)
+    if zlib.crc32(&tableStr) != wantEntryCrc {
+        return None
+    }
+
+    // Check Partition 2 first (matching LexOS / lexfsd boot disk convention), then all partitions 1..N
+    var order: []int = []
+    if numEntries >= 2 { append(mut &order, 1) } // 0-indexed index 1 == Partition 2
+    for idx in 0..numEntries {
+        if idx != 1 { append(mut &order, idx) }
+    }
+    for idx in order {
+        let eOff = idx * entrySize
+        if !fmt.uuidIsZero(&tableBuf[eOff .. eOff + 16]) {
+            let firstLba = fmt.getU64LE(&tableBuf, eOff + 32)
+            let lastLba = fmt.getU64LE(&tableBuf, eOff + 40)
+            if firstLba >= firstUsable && lastLba <= lastUsable && lastLba >= firstLba {
+                let pOff = firstLba * u64(secSz)
+                let pSpan = (lastLba - firstLba + u64(1)) * u64(secSz)
+                if pOff <= rawBytes && pSpan <= rawBytes - pOff {
+                    if hasBtrfsMagicAtBase(fd, pOff, pSpan) {
+                        return Some(GptHit{partOff: pOff, partBytes: pSpan})
+                    }
+                }
+            }
+        }
+    }
+    return None
+}
+
+/// Opens a Btrfs image file or block device. If `explicitPartOffset` is `None`, automatically detects
+/// a raw Btrfs superblock at offset 0 (+65536 or +64 MiB backup) or locates the Btrfs GPT partition.
+pub fn openDevice(path: &str, writable: bool, explicitPartOffset: Option[u64]): Result[BtrfsDevice, fmt.BtrfsError] {
+    for i in 0..len(path) {
+        if path[i] == byte(0) { return Err(fmt.BtrfsError.InvalidArg) }
+    }
+    let flags = (if writable { O_RDWR } else { O_RDONLY }) | O_CLOEXEC
+    let fd = cOpen(path, flags, u32(0))
+    if fd < i32(0) {
+        let e = io.lastErrno()
+        return Err(fmt.BtrfsError.IoError(if e > 0 { e } else { EIO }))
+    }
+    let rawBytes = probeDeviceSize(fd)
+    if rawBytes < fmt.BTRFS_SUPER_INFO_OFFSET + u64(fmt.BTRFS_SUPER_INFO_SIZE) {
+        let _c1 = cClose(fd)
+        return Err(fmt.BtrfsError.CorruptSuper)
+    }
+
+    var partOff: u64 = u64(0)
+    var partSpan: u64 = rawBytes
+    match explicitPartOffset {
+        Some(po) {
+            if po >= rawBytes || rawBytes - po < fmt.BTRFS_SUPER_INFO_OFFSET + u64(fmt.BTRFS_SUPER_INFO_SIZE) {
+                let _c2 = cClose(fd)
+                return Err(fmt.BtrfsError.CorruptSuper)
+            }
+            partOff = po
+            partSpan = rawBytes - po
+        }
+        None {
+            if !hasBtrfsMagicAtBase(fd, u64(0), rawBytes) {
+                let prefSec = int(probeLogicalSectorSize(fd))
+                var foundGpt: Option[GptHit] = tryDetectGptWithSector(fd, rawBytes, prefSec)
+                if foundGpt.isNone() && prefSec != 512 {
+                    foundGpt = tryDetectGptWithSector(fd, rawBytes, 512)
+                }
+                if foundGpt.isNone() && prefSec != 4096 {
+                    foundGpt = tryDetectGptWithSector(fd, rawBytes, 4096)
+                }
+                match foundGpt {
+                    Some(hit) {
+                        partOff = hit.partOff
+                        partSpan = hit.partBytes
+                    }
+                    None {
+                        let _c3 = cClose(fd)
+                        return Err(fmt.BtrfsError.CorruptSuper)
+                    }
+                }
+            }
+        }
+    }
+
+    return Ok(BtrfsDevice{
+        fd: fd,
+        writable: writable,
+        useBlkBatch: lk.isLexellKernel(),
+        partOffset: partOff,
+        totalRawBytes: rawBytes,
+        partBytes: partSpan
+    })
+}
+
+/// Reads `len(dst)` bytes starting at partition-relative physical byte `physOff`.
+/// Uses batched `SYS_LEXELL_BLK_BATCH` (1467) on LexellKernel for 4 KiB-aligned page runs,
+/// with automatic seamless fallback to POSIX `pread`.
+pub fn (d: mut &BtrfsDevice) readPhys(physOff: u64, dst: mut &[byte]): Result[Unit, fmt.BtrfsError] {
+    if d.fd < i32(0) { return Err(fmt.BtrfsError.IoError(EBADF)) }
+    let n = len(dst)
+    if n == 0 { return Ok(Unit{}) }
+    if physOff > d.partBytes || u64(n) > d.partBytes - physOff {
+        return Err(fmt.BtrfsError.IoError(EIO))
+    }
+    let absOff = d.partOffset + physOff
+
+    if d.useBlkBatch && (absOff & u64(4095)) == u64(0) && (n & 4095) == 0 {
+        let pages = n / 4096
+        if pages > 0 && pages <= 512 {
+            var dataMem = ffi.alloc(n)
+            var reqMem = ffi.alloc(pages * 24)
+            let dataVa = u64(ptrToInt(dataMem.ptr()))
+            for p in 0..pages {
+                let rOff = p * 24
+                let bOff = absOff + u64(p * 4096)
+                let pVa = dataVa + u64(p * 4096)
+                for b in 0..8 {
+                    reqMem.set(rOff + b, byte((bOff >> (b * 8)) & u64(0xff)))
+                    reqMem.set(rOff + 8 + b, byte((pVa >> (b * 8)) & u64(0xff)))
+                }
+                for b in 16..24 { reqMem.set(rOff + b, byte(0)) }
+            }
+            let rc = cSyscall(lk.SYS_LEXELL_BLK_BATCH, int(d.fd), ptrToInt(reqMem.ptr()), pages, 0, 0)
+            if rc == pages {
+                copyOut(dst, dataMem.ptr(), 0, n)
+                return Ok(Unit{})
+            }
+            if rc < 0 && (rc == -ENOSYS || io.lastErrno() == ENOSYS) {
+                d.useBlkBatch = false
+            } else if rc < 0 {
+                return Err(fmt.BtrfsError.IoError(EIO))
+            }
+        }
+    }
+    return rawPreadAt(d.fd, absOff, dst)
+}
+
+/// Writes `len(src)` bytes starting at partition-relative physical byte `physOff` (for Phase 2 CoW commits).
+pub fn (d: mut &BtrfsDevice) writePhys(physOff: u64, src: &[byte]): Result[Unit, fmt.BtrfsError] {
+    if d.fd < i32(0) { return Err(fmt.BtrfsError.IoError(EBADF)) }
+    if !d.writable { return Err(fmt.BtrfsError.ReadOnly) }
+    let n = len(src)
+    if n == 0 { return Ok(Unit{}) }
+    if physOff > d.partBytes || u64(n) > d.partBytes - physOff {
+        return Err(fmt.BtrfsError.IoError(EIO))
+    }
+    return rawPwriteAt(d.fd, d.partOffset + physOff, src)
+}
+
+/// Submits a batch of 4 KiB-aligned read/write operations to raw virtual addresses (`bufVa`).
+pub fn (d: mut &BtrfsDevice) submitBatch4k(ops: &[BlkBatchOp]): Result[Unit, fmt.BtrfsError] {
+    if d.fd < i32(0) { return Err(fmt.BtrfsError.IoError(EBADF)) }
+    let count = len(ops)
+    if count == 0 { return Ok(Unit{}) }
+    for i in 0..count {
+        if ops[i].isWrite && !d.writable { return Err(fmt.BtrfsError.ReadOnly) }
+        if ops[i].physOffset > d.partBytes || u64(4096) > d.partBytes - ops[i].physOffset {
+            return Err(fmt.BtrfsError.IoError(EIO))
+        }
+    }
+    if d.useBlkBatch && count <= 512 {
+        var reqMem = ffi.alloc(count * 24)
+        for i in 0..count {
+            let rOff = i * 24
+            let bOff = d.partOffset + ops[i].physOffset
+            let bVa = ops[i].bufVa
+            for b in 0..8 {
+                reqMem.set(rOff + b, byte((bOff >> (b * 8)) & u64(0xff)))
+                reqMem.set(rOff + 8 + b, byte((bVa >> (b * 8)) & u64(0xff)))
+            }
+            reqMem.set(rOff + 16, if ops[i].isWrite { byte(1) } else { byte(0) })
+            for b in 17..24 { reqMem.set(rOff + b, byte(0)) }
+        }
+        let rc = cSyscall(lk.SYS_LEXELL_BLK_BATCH, int(d.fd), ptrToInt(reqMem.ptr()), count, 0, 0)
+        if rc == count { return Ok(Unit{}) }
+        if rc < 0 && (rc == -ENOSYS || io.lastErrno() == ENOSYS) {
+            d.useBlkBatch = false
+        } else if rc < 0 {
+            return Err(fmt.BtrfsError.IoError(EIO))
+        }
+    }
+    var scratch = array(4096, byte(0))
+    for i in 0..count {
+        let p = intToPtr(ops[i].bufVa)
+        let absOff = d.partOffset + ops[i].physOffset
+        if ops[i].isWrite {
+            copyOut(mut &scratch, p, 0, 4096)
+            try rawPwriteAt(d.fd, absOff, &scratch)
+        } else {
+            try rawPreadAt(d.fd, absOff, mut &scratch)
+            copyIn(p, 0, &scratch, 4096)
+        }
+    }
+    return Ok(Unit{})
+}
+
+// ---------------------------------------------------------------- Logical -> Physical Chunk Mapper
+
+pub type PhysTarget = value record {
+    pub devid: u64
+    pub physOffset: u64
+    pub maxLen: u64
+}
+
+pub type ChunkEntry = value record {
+    pub logicalStart: u64
+    pub length: u64
+    pub stripeLen: u64
+    pub typeFlags: u64
+    pub stripes: []fmt.BtrfsStripe
+}
+
+pub type BtrfsChunkMap = record {
+    pub primaryDevid: u64
+    pub devs: FastMap[u64, fmt.BtrfsDevItem]
+    pub chunks: []ChunkEntry
+}
+
+pub fn newChunkMap(primaryDev: fmt.BtrfsDevItem): BtrfsChunkMap {
+    var devs: FastMap[u64, fmt.BtrfsDevItem] = newFastMap()
+    devs.put(primaryDev.devid, primaryDev)
+    return BtrfsChunkMap{
+        primaryDevid: primaryDev.devid,
+        devs: devs,
+        chunks: []
+    }
+}
+
+pub fn (cm: mut &BtrfsChunkMap) clearChunks() {
+    cm.chunks = []
+}
+
+pub fn (cm: mut &BtrfsChunkMap) addDevItem(dev: fmt.BtrfsDevItem) {
+    cm.devs.put(dev.devid, dev)
+}
+
+pub fn (cm: mut &BtrfsChunkMap) addChunk(logicalStart: u64, ch: fmt.BtrfsChunk): Result[Unit, fmt.BtrfsError] {
+    if ch.length == u64(0) || len(ch.stripes) == 0 {
+        return Err(fmt.BtrfsError.CorruptNode)
+    }
+    if logicalStart > fmt.BTRFS_MAX_U64 - ch.length {
+        return Err(fmt.BtrfsError.CorruptNode)
+    }
+    let profile = ch.typeFlags & fmt.BTRFS_BLOCK_GROUP_PROFILE_MASK
+    if profile != u64(0) &&
+       profile != fmt.BTRFS_BLOCK_GROUP_DUP &&
+       profile != fmt.BTRFS_BLOCK_GROUP_RAID0 &&
+       profile != fmt.BTRFS_BLOCK_GROUP_RAID1 {
+        return Err(fmt.BtrfsError.UnsupportedFeature)
+    }
+    if profile == fmt.BTRFS_BLOCK_GROUP_RAID0 && ch.stripeLen == u64(0) {
+        return Err(fmt.BtrfsError.CorruptNode)
+    }
+    var chLocal = move(ch)
+    let stripes = replace(mut &chLocal.stripes, [])
+    let entry = ChunkEntry{
+        logicalStart: logicalStart,
+        length: chLocal.length,
+        stripeLen: chLocal.stripeLen,
+        typeFlags: chLocal.typeFlags,
+        stripes: stripes
+    }
+    // Replace if same logicalStart exists, else insert and sort
+    for i in 0..len(cm.chunks) {
+        if cm.chunks[i].logicalStart == logicalStart {
+            cm.chunks[i] = entry
+            return Ok(Unit{})
+        }
+    }
+    append(mut &cm.chunks, entry)
+    collections.sortBy(mut &cm.chunks, fn(a: &ChunkEntry, b: &ChunkEntry): int {
+        if a.logicalStart < b.logicalStart { return -1 }
+        if a.logicalStart > b.logicalStart { return 1 }
+        return 0
+    })
+    // Validate non-overlapping sorted ranges
+    for i in 1..len(cm.chunks) {
+        let prevEnd = cm.chunks[i - 1].logicalStart + cm.chunks[i - 1].length
+        if prevEnd > cm.chunks[i].logicalStart {
+            return Err(fmt.BtrfsError.CorruptNode)
+        }
+    }
+    return Ok(Unit{})
+}
+
+/// Bootstraps chunk mappings from `superblock.sysChunkArray` (`(BtrfsKey, payload)` stream).
+pub fn (cm: mut &BtrfsChunkMap) loadSysChunkArray(sysArr: &[byte]): Result[Unit, fmt.BtrfsError] {
+    var pos = 0
+    while pos < len(sysArr) {
+        if len(sysArr) - pos < fmt.BTRFS_KEY_SIZE {
+            return Err(fmt.BtrfsError.CorruptSuper)
+        }
+        let key = try fmt.decodeKey(sysArr, pos).mapErr(fn(_: fmt.BtrfsError): fmt.BtrfsError {
+            return fmt.BtrfsError.CorruptSuper
+        })
+        pos += fmt.BTRFS_KEY_SIZE
+        if key.itemType == fmt.BTRFS_CHUNK_ITEM_KEY {
+            if len(sysArr) - pos < fmt.BTRFS_CHUNK_HDR_SIZE {
+                return Err(fmt.BtrfsError.CorruptSuper)
+            }
+            let ns = int(fmt.getU16LE(sysArr, pos + 44))
+            let cBytes = fmt.BTRFS_CHUNK_HDR_SIZE + ns * fmt.BTRFS_STRIPE_SIZE
+            if ns <= 0 || cBytes > len(sysArr) - pos {
+                return Err(fmt.BtrfsError.CorruptSuper)
+            }
+            let chunk = try fmt.decodeChunk(sysArr, pos, cBytes).mapErr(fn(_: fmt.BtrfsError): fmt.BtrfsError {
+                return fmt.BtrfsError.CorruptSuper
+            })
+            try cm.addChunk(key.offset, chunk)
+            pos += cBytes
+        } else if key.itemType == fmt.BTRFS_DEV_ITEM_KEY {
+            if len(sysArr) - pos < fmt.BTRFS_DEV_ITEM_SIZE {
+                return Err(fmt.BtrfsError.CorruptSuper)
+            }
+            let devItem = try fmt.decodeDevItem(sysArr, pos).mapErr(fn(_: fmt.BtrfsError): fmt.BtrfsError {
+                return fmt.BtrfsError.CorruptSuper
+            })
+            cm.addDevItem(devItem)
+            pos += fmt.BTRFS_DEV_ITEM_SIZE
+        } else {
+            return Err(fmt.BtrfsError.CorruptSuper)
+        }
+    }
+    if len(cm.chunks) == 0 {
+        return Err(fmt.BtrfsError.CorruptSuper)
+    }
+    return Ok(Unit{})
+}
+
+fn (cm: &BtrfsChunkMap) findChunkIdx(logicalBytenr: u64): Option[int] {
+    var lo = 0
+    var hi = len(cm.chunks) - 1
+    var best = -1
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2
+        if cm.chunks[mid].logicalStart <= logicalBytenr {
+            best = mid
+            lo = mid + 1
+        } else {
+            hi = mid - 1
+        }
+    }
+    if best < 0 { return None }
+    let c = &cm.chunks[best]
+    if logicalBytenr >= c.logicalStart + c.length {
+        return None
+    }
+    return Some(best)
+}
+
+/// Maps `[logicalBytenr .. logicalBytenr + reqLen)` to 1 or more mirror `PhysTarget` stripes
+/// on the mounted block device (`1` for SINGLE/RAID0, `2` for DUP).
+pub fn (cm: &BtrfsChunkMap) mapLogical(logicalBytenr: u64, reqLen: u64): Result[[]PhysTarget, fmt.BtrfsError] {
+    let idx = match cm.findChunkIdx(logicalBytenr) {
+        Some(i) { i }
+        None    { return Err(fmt.BtrfsError.CorruptNode) }
+    }
+    let ch = &cm.chunks[idx]
+    let rel = logicalBytenr - ch.logicalStart
+    let remChunk = ch.length - rel
+    if reqLen > remChunk {
+        return Err(fmt.BtrfsError.CorruptNode)
+    }
+    let profile = ch.typeFlags & fmt.BTRFS_BLOCK_GROUP_PROFILE_MASK
+    var out: []PhysTarget = []
+
+    if profile == u64(0) {
+        // SINGLE
+        let st = ch.stripes[0]
+        if st.devid != cm.primaryDevid {
+            return Err(fmt.BtrfsError.UnsupportedFeature)
+        }
+        append(mut &out, PhysTarget{
+            devid: st.devid,
+            physOffset: st.offset + rel,
+            maxLen: remChunk
+        })
+        return Ok(out)
+    }
+
+    if profile == fmt.BTRFS_BLOCK_GROUP_DUP || profile == fmt.BTRFS_BLOCK_GROUP_RAID1 {
+        // DUP (or single-device mirror): return all mirror stripes on primaryDevid
+        for i in 0..len(ch.stripes) {
+            let st = ch.stripes[i]
+            if st.devid == cm.primaryDevid {
+                append(mut &out, PhysTarget{
+                    devid: st.devid,
+                    physOffset: st.offset + rel,
+                    maxLen: remChunk
+                })
+            }
+        }
+        if len(out) == 0 {
+            return Err(fmt.BtrfsError.UnsupportedFeature)
+        }
+        return Ok(out)
+    }
+
+    if profile == fmt.BTRFS_BLOCK_GROUP_RAID0 {
+        let ns = u64(len(ch.stripes))
+        let stripeNr = rel / ch.stripeLen
+        let stripeOff = rel % ch.stripeLen
+        let sIdx = int(stripeNr % ns)
+        let devStripeNr = stripeNr / ns
+        let st = ch.stripes[sIdx]
+        if st.devid != cm.primaryDevid {
+            return Err(fmt.BtrfsError.UnsupportedFeature)
+        }
+        let remInStripe = ch.stripeLen - stripeOff
+        let maxAvail = if remInStripe < remChunk { remInStripe } else { remChunk }
+        if reqLen > maxAvail {
+            return Err(fmt.BtrfsError.UnsupportedFeature)
+        }
+        append(mut &out, PhysTarget{
+            devid: st.devid,
+            physOffset: st.offset + devStripeNr * ch.stripeLen + stripeOff,
+            maxLen: maxAvail
+        })
+        return Ok(out)
+    }
+
+    return Err(fmt.BtrfsError.UnsupportedFeature)
+}

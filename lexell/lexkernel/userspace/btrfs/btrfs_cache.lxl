@@ -1,0 +1,594 @@
+// userspace/btrfs/btrfs_cache.lxl -- Bounded 2-Tier Btrfs Cache
+//
+// Tier A: Verified Metadata Node Cache
+//   - Clock-LRU + bucket-chained hash index mapping `logicalBytenr: u64 -> NodeSlot` (`nodesize` bytes)
+//   - Verifies checksum + `header.bytenr` + `header.fsid`/`metadataUuid` + `level` + `nritems` bounds
+//     and strictly ascending key order once upon read, with automatic DUP stripe failover!
+//
+// Tier B: 4 KiB Decoded File-Page Cache
+//   - Contiguous 4 KiB-page-aligned memory arena (`mmap` `MAP_PRIVATE | MAP_ANONYMOUS`)
+//   - Clock-LRU + hash index on `(vino: u32, pageIdx: u64)`
+//   - `pinCount: u32` for Phase 4 zero-copy `OP_GET_CACHE_PAGES` (`SHARE_RO`), `refBit: byte`,
+//     and `cacheBytes`/`cacheHits`/`cacheMisses`/`pinnedRoPages` counters
+//   - Clean `munmap` in `drop()` / `close()` so `LXL_CHECK=1` reports 0 leaks.
+
+import "ffi"
+import "./btrfs_fmt" as fmt
+import "./btrfs_dev" as bdev
+
+extern "c" fn cMmap(addr: ptr, length: int, prot: int, flags: int, fd: i32, off: int): ptr as "mmap"
+extern "c" fn cMunmap(addr: ptr, length: int): i32 as "munmap"
+extern "c" fn copyIn(dst: ptr, at: int, src: &[byte], n: int) as "lxllib_copy_in"
+extern "c" fn copyOut(dst: mut &[byte], src: ptr, at: int, n: int) as "lxllib_copy_out"
+
+const PROT_RW: int           = 3    // PROT_READ | PROT_WRITE
+const MAP_PRIV_ANON: int     = 0x22 // MAP_PRIVATE | MAP_ANONYMOUS
+
+pub const PAGE_CACHE_PAGE_SZ: int = 4096
+
+fn ptrToInt(p: ptr): int {
+    var box = ffi.alloc(8)
+    box.setPtr(0, p)
+    var v = 0
+    for b in 0..8 {
+        v = v | (int(box.get(b)) << (b * 8))
+    }
+    return v
+}
+
+fn intToPtr(v: u64): ptr {
+    var box = ffi.alloc(8)
+    for b in 0..8 {
+        box.set(b, byte((v >> (b * 8)) & u64(0xff)))
+    }
+    return box.getPtr(0)
+}
+
+fn nextPow2(minVal: int): int {
+    var p = 16
+    while p < minVal { p = p * 2 }
+    return p
+}
+
+fn mixHash64(x0: u64): u64 {
+    var x = x0 +% 0x9e3779b97f4a7c15
+    x = (x ^ (x >> 30)) *% 0xbf58476d1ce4e5b9
+    x = (x ^ (x >> 27)) *% 0x94d049bb133111eb
+    return x ^ (x >> 31)
+}
+
+// ---------------------------------------------------------------- Tier A: Verified Metadata Node Cache
+
+pub type NodeSlot = value record {
+    pub valid: bool
+    pub refBit: byte
+    pub logicalBytenr: u64
+    pub header: fmt.BtrfsHeader
+    pub data: []byte
+    pub hashNext: int
+}
+
+pub type NodeCache = record {
+    pub nodesize: int
+    pub csumType: u16
+    pub expectedFsid: [16]byte
+    pub numSlots: int
+    hashMask: int
+    hashBuckets: []int
+    pub slots: []NodeSlot
+    clockHand: int
+    pub nodeHits: u64
+    pub nodeMisses: u64
+    pub mirrorFailovers: u64
+}
+
+pub fn newNodeCache(nodesize: int, csumType: u16, expectedFsid: [16]byte, requestedSlots: int): NodeCache {
+    let nSlots = if requestedSlots < 16 { 16 } else { requestedSlots }
+    let hSize = nextPow2(nSlots * 2)
+    let emptyHdr = fmt.BtrfsHeader{
+        csum: [byte(0); 32],
+        fsid: [byte(0); 16],
+        bytenr: u64(0),
+        flags: u64(0),
+        chunkTreeUuid: [byte(0); 16],
+        generation: u64(0),
+        owner: u64(0),
+        nritems: u32(0),
+        level: byte(0)
+    }
+    var slots: []NodeSlot = withCapacity(nSlots)
+    for _ in 0..nSlots {
+        append(mut &slots, NodeSlot{
+            valid: false,
+            refBit: byte(0),
+            logicalBytenr: u64(0),
+            header: emptyHdr,
+            data: [],
+            hashNext: -1
+        })
+    }
+    return NodeCache{
+        nodesize: nodesize,
+        csumType: csumType,
+        expectedFsid: expectedFsid,
+        numSlots: nSlots,
+        hashMask: hSize - 1,
+        hashBuckets: array(hSize, -1),
+        slots: slots,
+        clockHand: 0,
+        nodeHits: u64(0),
+        nodeMisses: u64(0),
+        mirrorFailovers: u64(0)
+    }
+}
+
+/// Validates a raw B-tree node's checksum, header identity, level, item/key_ptr bounds, and key sort order.
+pub fn verifyAndParseNode(
+    raw: &[byte],
+    expectedLogical: u64,
+    nodesize: int,
+    csumType: u16,
+    expectedFsid: &[byte]
+): Result[fmt.BtrfsHeader, fmt.BtrfsError] {
+    if len(raw) != nodesize || nodesize < fmt.BTRFS_SECTOR_SIZE {
+        return Err(fmt.BtrfsError.CorruptNode)
+    }
+    let csumOk = try fmt.verifyCsum(csumType, &raw[fmt.BTRFS_CSUM_FIELD_SIZE .. nodesize], &raw[0 .. fmt.BTRFS_CSUM_FIELD_SIZE])
+    if !csumOk {
+        return Err(fmt.BtrfsError.CorruptCsum)
+    }
+    let hdr = try fmt.decodeHeader(raw)
+    if hdr.bytenr != expectedLogical {
+        return Err(fmt.BtrfsError.CorruptNode)
+    }
+    if !fmt.uuidEq(&hdr.fsid[..], expectedFsid) {
+        return Err(fmt.BtrfsError.CorruptNode)
+    }
+    if int(hdr.level) >= fmt.BTRFS_MAX_LEVEL {
+        return Err(fmt.BtrfsError.CorruptNode)
+    }
+
+    let n = int(hdr.nritems)
+    if hdr.level == byte(0) {
+        let maxLeafItems = (nodesize - fmt.BTRFS_HEADER_SIZE) / fmt.BTRFS_ITEM_SIZE
+        if n < 0 || n > maxLeafItems {
+            return Err(fmt.BtrfsError.CorruptNode)
+        }
+        let tableEnd = fmt.BTRFS_HEADER_SIZE + n * fmt.BTRFS_ITEM_SIZE
+        let payloadBudget = nodesize - fmt.BTRFS_HEADER_SIZE
+        var prevKey = fmt.BtrfsKey{objectid: u64(0), itemType: byte(0), offset: u64(0)}
+        for i in 0..n {
+            let it = try fmt.decodeItem(raw, fmt.BTRFS_HEADER_SIZE + i * fmt.BTRFS_ITEM_SIZE)
+            let off = int(it.offset)
+            let sz = int(it.size)
+            if off < 0 || sz < 0 || off > payloadBudget || sz > payloadBudget - off {
+                return Err(fmt.BtrfsError.CorruptNode)
+            }
+            if fmt.BTRFS_HEADER_SIZE + off < tableEnd {
+                return Err(fmt.BtrfsError.CorruptNode)
+            }
+            if i > 0 && prevKey.cmp(it.key) >= 0 {
+                return Err(fmt.BtrfsError.CorruptNode)
+            }
+            prevKey = it.key
+        }
+    } else {
+        let maxPtrs = (nodesize - fmt.BTRFS_HEADER_SIZE) / fmt.BTRFS_KEY_PTR_SIZE
+        if n <= 0 || n > maxPtrs {
+            return Err(fmt.BtrfsError.CorruptNode)
+        }
+        var prevKey = fmt.BtrfsKey{objectid: u64(0), itemType: byte(0), offset: u64(0)}
+        for i in 0..n {
+            let kp = try fmt.decodeKeyPtr(raw, fmt.BTRFS_HEADER_SIZE + i * fmt.BTRFS_KEY_PTR_SIZE)
+            if kp.blockptr == u64(0) || (kp.blockptr & u64(fmt.BTRFS_SECTOR_SIZE - 1)) != u64(0) {
+                return Err(fmt.BtrfsError.CorruptNode)
+            }
+            if i > 0 && prevKey.cmp(kp.key) >= 0 {
+                return Err(fmt.BtrfsError.CorruptNode)
+            }
+            prevKey = kp.key
+        }
+    }
+
+    return Ok(hdr)
+}
+
+fn (nc: &NodeCache) bucketOf(logicalBytenr: u64): int {
+    return int(mixHash64(logicalBytenr) & u64(nc.hashMask))
+}
+
+fn (nc: mut &NodeCache) hashRemove(slotIdx: int, logicalBytenr: u64) {
+    let b = nc.bucketOf(logicalBytenr)
+    var cur = nc.hashBuckets[b]
+    var prev = -1
+    while cur >= 0 {
+        if cur == slotIdx {
+            let nxt = nc.slots[slotIdx].hashNext
+            if prev < 0 {
+                nc.hashBuckets[b] = nxt
+            } else {
+                nc.slots[prev].hashNext = nxt
+            }
+            nc.slots[slotIdx].hashNext = -1
+            return
+        }
+        prev = cur
+        cur = nc.slots[cur].hashNext
+    }
+}
+
+fn (nc: mut &NodeCache) hashInsert(slotIdx: int, logicalBytenr: u64) {
+    let b = nc.bucketOf(logicalBytenr)
+    nc.slots[slotIdx].hashNext = nc.hashBuckets[b]
+    nc.hashBuckets[b] = slotIdx
+}
+
+fn (nc: &NodeCache) findSlot(logicalBytenr: u64): int {
+    let b = nc.bucketOf(logicalBytenr)
+    var cur = nc.hashBuckets[b]
+    while cur >= 0 {
+        if nc.slots[cur].valid && nc.slots[cur].logicalBytenr == logicalBytenr {
+            return cur
+        }
+        cur = nc.slots[cur].hashNext
+    }
+    return -1
+}
+
+fn (nc: mut &NodeCache) allocClockSlot(): int {
+    for _ in 0..(nc.numSlots * 2 + 1) {
+        let idx = nc.clockHand
+        nc.clockHand = (nc.clockHand + 1) % nc.numSlots
+        if !nc.slots[idx].valid {
+            return idx
+        }
+        if nc.slots[idx].refBit != byte(0) {
+            nc.slots[idx].refBit = byte(0)
+        } else {
+            let oldBytenr = nc.slots[idx].logicalBytenr
+            nc.hashRemove(idx, oldBytenr)
+            nc.slots[idx].valid = false
+            return idx
+        }
+    }
+    let idx = nc.clockHand
+    nc.clockHand = (nc.clockHand + 1) % nc.numSlots
+    if nc.slots[idx].valid {
+        let oldBytenr = nc.slots[idx].logicalBytenr
+        nc.hashRemove(idx, oldBytenr)
+        nc.slots[idx].valid = false
+    }
+    return idx
+}
+
+/// Returns a verified `NodeSlot` index for `logicalBytenr`, reading from disk (with automatic
+/// DUP mirror failover on I/O, checksum, or header corruption) on cache miss.
+pub fn (nc: mut &NodeCache) getOrLoadNode(
+    dev: mut &bdev.BtrfsDevice,
+    chunks: &bdev.BtrfsChunkMap,
+    logicalBytenr: u64
+): Result[int, fmt.BtrfsError] {
+    if logicalBytenr == u64(0) || (logicalBytenr & u64(fmt.BTRFS_SECTOR_SIZE - 1)) != u64(0) {
+        return Err(fmt.BtrfsError.CorruptNode)
+    }
+    let hitIdx = nc.findSlot(logicalBytenr)
+    if hitIdx >= 0 {
+        nc.slots[hitIdx].refBit = byte(1)
+        nc.nodeHits += u64(1)
+        return Ok(hitIdx)
+    }
+
+    nc.nodeMisses += u64(1)
+    let targets = try chunks.mapLogical(logicalBytenr, u64(nc.nodesize))
+    var lastErr = fmt.BtrfsError.CorruptNode
+
+    for mIdx in 0..len(targets) {
+        var raw = array(nc.nodesize, byte(0))
+        match dev.readPhys(targets[mIdx].physOffset, mut &raw) {
+            Ok(_) {
+                match verifyAndParseNode(&raw, logicalBytenr, nc.nodesize, nc.csumType, &nc.expectedFsid[..]) {
+                    Ok(hdr) {
+                        if mIdx > 0 {
+                            nc.mirrorFailovers += u64(1)
+                        }
+                        let slotIdx = nc.allocClockSlot()
+                        nc.slots[slotIdx] = NodeSlot{
+                            valid: true,
+                            refBit: byte(1),
+                            logicalBytenr: logicalBytenr,
+                            header: hdr,
+                            data: raw,
+                            hashNext: -1
+                        }
+                        nc.hashInsert(slotIdx, logicalBytenr)
+                        return Ok(slotIdx)
+                    }
+                    Err(vErr) {
+                        lastErr = vErr
+                    }
+                }
+            }
+            Err(ioErr) {
+                lastErr = ioErr
+            }
+        }
+    }
+
+    return Err(lastErr)
+}
+
+pub fn (nc: mut &NodeCache) invalidateNode(logicalBytenr: u64) {
+    let idx = nc.findSlot(logicalBytenr)
+    if idx >= 0 {
+        nc.hashRemove(idx, logicalBytenr)
+        nc.slots[idx].valid = false
+        nc.slots[idx].data = []
+    }
+}
+
+// ---------------------------------------------------------------- Tier B: 4 KiB Page-Aligned Decoded File-Page Cache
+
+pub type PageSlotMeta = value record {
+    pub valid: bool
+    pub refBit: byte
+    pub vino: u32
+    pub pageIdx: u64
+    pub pinCount: u32
+    pub hashNext: int
+}
+
+pub type PageCache = record {
+    arenaPtr: ptr
+    arenaBaseVa: u64
+    arenaBytes: int
+    mapped: bool
+    pub numSlots: int
+    pub validSlots: int
+    hashMask: int
+    hashBuckets: []int
+    meta: []PageSlotMeta
+    clockHand: int
+    pub cacheBytes: u64
+    pub cacheHits: u64
+    pub cacheMisses: u64
+    pub pinnedRoPages: u64
+}
+
+pub fn (pc: mut &PageCache) drop() {
+    pc.close()
+}
+
+pub fn (pc: mut &PageCache) close() {
+    if pc.mapped && !isNull(pc.arenaPtr) && pc.arenaBytes > 0 {
+        let _ = cMunmap(pc.arenaPtr, pc.arenaBytes)
+    }
+    pc.mapped = false
+    pc.arenaPtr = nullPtr()
+    pc.arenaBaseVa = u64(0)
+    pc.arenaBytes = 0
+    pc.validSlots = 0
+    pc.cacheBytes = u64(0)
+    pc.pinnedRoPages = u64(0)
+}
+
+pub fn newPageCache(requestedBytes: int): Result[PageCache, fmt.BtrfsError] {
+    var slots = requestedBytes / PAGE_CACHE_PAGE_SZ
+    if slots < 64 { slots = 64 }
+    if slots > 262144 { slots = 262144 } // up to 1 GiB
+    let totalBytes = slots * PAGE_CACHE_PAGE_SZ
+    let base = cMmap(nullPtr(), totalBytes, PROT_RW, MAP_PRIV_ANON, i32(-1), 0)
+    let rawAddr = ptrToInt(base)
+    if isNull(base) || rawAddr == -1 {
+        return Err(fmt.BtrfsError.NoMem)
+    }
+    let baseVa = u64(rawAddr)
+    if (baseVa & u64(PAGE_CACHE_PAGE_SZ - 1)) != u64(0) {
+        let _ = cMunmap(base, totalBytes)
+        return Err(fmt.BtrfsError.NoMem)
+    }
+    let hSize = nextPow2(slots * 2)
+    var meta: []PageSlotMeta = withCapacity(slots)
+    for _ in 0..slots {
+        append(mut &meta, PageSlotMeta{
+            valid: false,
+            refBit: byte(0),
+            vino: u32(0),
+            pageIdx: u64(0),
+            pinCount: u32(0),
+            hashNext: -1
+        })
+    }
+    return Ok(PageCache{
+        arenaPtr: base,
+        arenaBaseVa: baseVa,
+        arenaBytes: totalBytes,
+        mapped: true,
+        numSlots: slots,
+        validSlots: 0,
+        hashMask: hSize - 1,
+        hashBuckets: array(hSize, -1),
+        meta: meta,
+        clockHand: 0,
+        cacheBytes: u64(0),
+        cacheHits: u64(0),
+        cacheMisses: u64(0),
+        pinnedRoPages: u64(0)
+    })
+}
+
+fn (pc: &PageCache) slotPtr(slotIdx: int): ptr {
+    return intToPtr(pc.arenaBaseVa + u64(slotIdx * PAGE_CACHE_PAGE_SZ))
+}
+
+fn (pc: &PageCache) bucketOf(vino: u32, pageIdx: u64): int {
+    let combined = (u64(vino) *% 0x9e3779b97f4a7c15) ^ mixHash64(pageIdx)
+    return int(mixHash64(combined) & u64(pc.hashMask))
+}
+
+fn (pc: mut &PageCache) hashRemove(slotIdx: int, vino: u32, pageIdx: u64) {
+    let b = pc.bucketOf(vino, pageIdx)
+    var cur = pc.hashBuckets[b]
+    var prev = -1
+    while cur >= 0 {
+        if cur == slotIdx {
+            let nxt = pc.meta[slotIdx].hashNext
+            if prev < 0 {
+                pc.hashBuckets[b] = nxt
+            } else {
+                pc.meta[prev].hashNext = nxt
+            }
+            pc.meta[slotIdx].hashNext = -1
+            return
+        }
+        prev = cur
+        cur = pc.meta[cur].hashNext
+    }
+}
+
+fn (pc: mut &PageCache) hashInsert(slotIdx: int, vino: u32, pageIdx: u64) {
+    let b = pc.bucketOf(vino, pageIdx)
+    pc.meta[slotIdx].hashNext = pc.hashBuckets[b]
+    pc.hashBuckets[b] = slotIdx
+}
+
+fn (pc: &PageCache) findSlot(vino: u32, pageIdx: u64): int {
+    if !pc.mapped { return -1 }
+    let b = pc.bucketOf(vino, pageIdx)
+    var cur = pc.hashBuckets[b]
+    while cur >= 0 {
+        let m = &pc.meta[cur]
+        if m.valid && m.vino == vino && m.pageIdx == pageIdx {
+            return cur
+        }
+        cur = m.hashNext
+    }
+    return -1
+}
+
+fn (pc: mut &PageCache) allocClockSlot(): Option[int] {
+    if !pc.mapped { return None }
+    let limit = pc.numSlots * 2 + 2
+    for _ in 0..limit {
+        let idx = pc.clockHand
+        pc.clockHand = (pc.clockHand + 1) % pc.numSlots
+        if !pc.meta[idx].valid {
+            return Some(idx)
+        }
+        if pc.meta[idx].pinCount > u32(0) {
+            continue
+        }
+        if pc.meta[idx].refBit != byte(0) {
+            pc.meta[idx].refBit = byte(0)
+        } else {
+            let oldVino = pc.meta[idx].vino
+            let oldPage = pc.meta[idx].pageIdx
+            pc.hashRemove(idx, oldVino, oldPage)
+            pc.meta[idx].valid = false
+            pc.validSlots -= 1
+            pc.cacheBytes = u64(pc.validSlots) * u64(PAGE_CACHE_PAGE_SZ)
+            return Some(idx)
+        }
+    }
+    return None
+}
+
+pub fn (pc: mut &PageCache) noteMiss() {
+    pc.cacheMisses += u64(1)
+}
+
+/// Looks up `(vino, pageIdx)` in O(1) and copies `len(dst)` bytes starting at `inPageOff` (`0..4096`).
+pub fn (pc: mut &PageCache) lookupAndCopy(vino: u32, pageIdx: u64, inPageOff: int, dst: mut &[byte]): bool {
+    let idx = pc.findSlot(vino, pageIdx)
+    if idx < 0 { return false }
+    let n = len(dst)
+    if inPageOff < 0 || n < 0 || inPageOff + n > PAGE_CACHE_PAGE_SZ {
+        return false
+    }
+    pc.meta[idx].refBit = byte(1)
+    pc.cacheHits += u64(1)
+    if n > 0 {
+        copyOut(dst, pc.slotPtr(idx), inPageOff, n)
+    }
+    return true
+}
+
+/// Inserts or updates a decoded 4096-byte file page in the page-aligned arena.
+pub fn (pc: mut &PageCache) insertPage(vino: u32, pageIdx: u64, page4k: &[byte]): Option[int] {
+    if !pc.mapped || len(page4k) != PAGE_CACHE_PAGE_SZ {
+        return None
+    }
+    let existing = pc.findSlot(vino, pageIdx)
+    if existing >= 0 {
+        if pc.meta[existing].pinCount == u32(0) {
+            copyIn(pc.slotPtr(existing), 0, page4k, PAGE_CACHE_PAGE_SZ)
+        }
+        pc.meta[existing].refBit = byte(1)
+        return Some(existing)
+    }
+    let slotIdx = match pc.allocClockSlot() {
+        Some(s) { s }
+        None    { return None }
+    }
+    copyIn(pc.slotPtr(slotIdx), 0, page4k, PAGE_CACHE_PAGE_SZ)
+    pc.meta[slotIdx] = PageSlotMeta{
+        valid: true,
+        refBit: byte(1),
+        vino: vino,
+        pageIdx: pageIdx,
+        pinCount: u32(0),
+        hashNext: -1
+    }
+    pc.hashInsert(slotIdx, vino, pageIdx)
+    pc.validSlots += 1
+    pc.cacheBytes = u64(pc.validSlots) * u64(PAGE_CACHE_PAGE_SZ)
+    return Some(slotIdx)
+}
+
+/// Returns the 4 KiB-page-aligned `ptr` for `(vino, pageIdx)` if resident in cache.
+pub fn (pc: mut &PageCache) getCachePagePtr(vino: u32, pageIdx: u64): Option[ptr] {
+    let idx = pc.findSlot(vino, pageIdx)
+    if idx < 0 { return None }
+    pc.meta[idx].refBit = byte(1)
+    pc.cacheHits += u64(1)
+    return Some(pc.slotPtr(idx))
+}
+
+/// Pins `(vino, pageIdx)` against eviction (for Phase 4 `OP_GET_CACHE_PAGES` zero-copy `SHARE_RO`)
+/// and returns its 4 KiB-page-aligned `ptr`.
+pub fn (pc: mut &PageCache) pinPagePtr(vino: u32, pageIdx: u64): Option[ptr] {
+    let idx = pc.findSlot(vino, pageIdx)
+    if idx < 0 { return None }
+    if pc.meta[idx].pinCount == u32(0) {
+        pc.pinnedRoPages += u64(1)
+    }
+    pc.meta[idx].pinCount += u32(1)
+    pc.meta[idx].refBit = byte(1)
+    return Some(pc.slotPtr(idx))
+}
+
+/// Releases one read-only pin on `(vino, pageIdx)`.
+pub fn (pc: mut &PageCache) unpinPage(vino: u32, pageIdx: u64): bool {
+    let idx = pc.findSlot(vino, pageIdx)
+    if idx < 0 || pc.meta[idx].pinCount == u32(0) {
+        return false
+    }
+    pc.meta[idx].pinCount -= u32(1)
+    if pc.meta[idx].pinCount == u32(0) && pc.pinnedRoPages > u64(0) {
+        pc.pinnedRoPages -= u64(1)
+    }
+    return true
+}
+
+/// Invalidates all unpinned cached pages belonging to `vino` (for Phase 2 CoW writes / truncate).
+pub fn (pc: mut &PageCache) invalidateVino(vino: u32) {
+    if !pc.mapped { return }
+    for i in 0..pc.numSlots {
+        if pc.meta[i].valid && pc.meta[i].vino == vino && pc.meta[i].pinCount == u32(0) {
+            let pIdx = pc.meta[i].pageIdx
+            pc.hashRemove(i, vino, pIdx)
+            pc.meta[i].valid = false
+            pc.validSlots -= 1
+        }
+    }
+    pc.cacheBytes = u64(pc.validSlots) * u64(PAGE_CACHE_PAGE_SZ)
+}
