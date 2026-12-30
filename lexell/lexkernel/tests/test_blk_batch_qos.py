@@ -150,6 +150,13 @@ static int read_nvme_qos_stats(uint64_t *def_out, uint64_t *max_out) {
     return 0;
 }
 
+static int read_nvme_total_max_inflight(uint64_t *tot_max_out) {
+    char lk[4096];
+    if (read_proc_lexkernel(lk, sizeof(lk)) != 0) return -1;
+    if (parse_u64(lk, "nvme_max_inflight=", tot_max_out) != 0) return -1;
+    return 0;
+}
+
 static int write_all(int fd, const void *buf, size_t len) {
     const uint8_t *p = (const uint8_t *)buf;
     size_t done = 0;
@@ -193,12 +200,14 @@ static int submit_read_wave(int nvfd, uint8_t *buf, int count, uint64_t base_blk
 
 struct core1_shared {
     int nvfd;
-    volatile int stop;
     volatile int bg_ready;
+    volatile int bg_in_syscall;
+    volatile int bg_calls_done;
     volatile int bg_waves;
     volatile int bg_err;
     volatile int bg_cpu;
     volatile int sla_waves;
+    volatile int sla_mid_batch_ok;
     volatile int sla_err;
     volatile int sla_cpu;
 };
@@ -214,23 +223,43 @@ static void *core1_bg_worker(void *arg) {
         return NULL;
     }
     st->bg_cpu = sched_getcpu();
+    const int GIANT_CNT = 512;
     uint8_t *buf = NULL;
-    if (posix_memalign((void **)&buf, 4096, 32U * 4096U) != 0) {
+    if (posix_memalign((void **)&buf, 4096, (size_t)GIANT_CNT * 4096U) != 0) {
         st->bg_err = 102;
         return NULL;
     }
-    memset(buf, 0, 32U * 4096U);
+    memset(buf, 0, (size_t)GIANT_CNT * 4096U);
+    struct blk_batch_req *reqs = (struct blk_batch_req *)calloc((size_t)GIANT_CNT, sizeof(*reqs));
+    if (!reqs) {
+        free(buf);
+        st->bg_err = 104;
+        return NULL;
+    }
     __atomic_store_n(&st->bg_ready, 1, __ATOMIC_RELEASE);
-    for (int w = 0; w < 32; w++) {
-        /* Alternate inherit (pad=0) and attempted escalation (pad=QOS_LATENCY_SLA) */
-        uint32_t tag = (w & 1) ? QOS_LATENCY_SLA : 0U;
-        if (submit_read_wave(st->nvfd, buf, 32, (uint64_t)((w % 16) * 32), tag) != 0) {
+    /* Issue 4 giant multi-wave SYS_LEXELL_BLK_BATCH(512) syscalls (~22 waves each)
+     * so same-core QOS_LATENCY_SLA overlaps mid-batch and acquires slots > 24! */
+    for (int call = 0; call < 4; call++) {
+        uint32_t tag = (call & 1) ? QOS_LATENCY_SLA : 0U;
+        for (int i = 0; i < GIANT_CNT; i++) {
+            reqs[i].byte_off = (uint64_t)((call * 64 + i) % 1024) * 4096ULL;
+            reqs[i].buf_va   = (uint64_t)(uintptr_t)(buf + (size_t)i * 4096U);
+            reqs[i].is_write = 0U;
+            reqs[i].pad      = tag;
+        }
+        __atomic_store_n(&st->bg_in_syscall, 1, __ATOMIC_RELEASE);
+        long r = syscall(SYS_LEXELL_BLK_BATCH, (long)st->nvfd, reqs, (long)GIANT_CNT);
+        __atomic_store_n(&st->bg_in_syscall, 0, __ATOMIC_RELEASE);
+        if (r != (long)GIANT_CNT) {
             st->bg_err = 103;
+            free(reqs);
             free(buf);
             return NULL;
         }
-        __atomic_fetch_add(&st->bg_waves, 1, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&st->bg_waves, 16, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&st->bg_calls_done, 1, __ATOMIC_RELEASE);
     }
+    free(reqs);
     free(buf);
     return NULL;
 }
@@ -255,14 +284,27 @@ static void *core1_sla_worker(void *arg) {
     while (!__atomic_load_n(&st->bg_ready, __ATOMIC_ACQUIRE) && !st->bg_err) {
         sched_yield();
     }
-    for (int w = 0; w < 64; w++) {
-        if (submit_read_wave(st->nvfd, buf, 8, (uint64_t)((w % 32) * 8), QOS_LATENCY_SLA) != 0) {
+    struct blk_batch_req sreqs[8];
+    int w = 0;
+    while (__atomic_load_n(&st->bg_calls_done, __ATOMIC_ACQUIRE) < 4 || w < 64) {
+        if (st->bg_err != 0) break;
+        /* Non-sequential stride-2 blocks so SLA submits 8 distinct SQEs (driving inFlight > 24!) */
+        for (int i = 0; i < 8; i++) {
+            uint64_t blk = ((w % 16) == 0 && i == 0) ? 0ULL : (uint64_t)(((w * 2 + i * 2) % 512));
+            sreqs[i].byte_off = blk * 4096ULL;
+            sreqs[i].buf_va   = (uint64_t)(uintptr_t)(buf + (size_t)i * 4096U);
+            sreqs[i].is_write = 0U;
+            sreqs[i].pad      = QOS_LATENCY_SLA;
+        }
+        int mid_before = __atomic_load_n(&st->bg_in_syscall, __ATOMIC_ACQUIRE);
+        long r = syscall(SYS_LEXELL_BLK_BATCH, (long)st->nvfd, sreqs, 8L);
+        int mid_after  = __atomic_load_n(&st->bg_in_syscall, __ATOMIC_ACQUIRE);
+        if (r != 8L) {
             st->sla_err = 203;
             free(buf);
             return NULL;
         }
-        /* Check ext4 superblock magic 0xEF53 at block 0 byte 1080 when w % 32 == 0 */
-        if ((w % 32) == 0) {
+        if ((w % 16) == 0) {
             uint16_t magic = (uint16_t)buf[1080] | ((uint16_t)buf[1081] << 8);
             if (magic != 0xEF53U) {
                 st->sla_err = 204;
@@ -270,9 +312,74 @@ static void *core1_sla_worker(void *arg) {
                 return NULL;
             }
         }
+        if (mid_before != 0 && mid_after != 0) {
+            __atomic_fetch_add(&st->sla_mid_batch_ok, 1, __ATOMIC_RELEASE);
+        }
+        w++;
         __atomic_fetch_add(&st->sla_waves, 1, __ATOMIC_RELEASE);
+        if (w >= 256 && __atomic_load_n(&st->bg_calls_done, __ATOMIC_ACQUIRE) >= 4) break;
     }
     free(buf);
+    return NULL;
+}
+
+struct ring_livelock_ctx {
+    volatile struct RingCtrlPage *ctrl;
+    volatile struct SqEntry *sq;
+    volatile struct CqEntry *cq;
+    uint32_t sqt;
+    uint32_t cqh;
+    volatile int ready;
+    volatile int stop;
+    volatile int cpu_seen;
+    volatile int err;
+    volatile uint64_t cqs_reaped;
+};
+
+static void *core1_ring_producer(void *arg) {
+    struct ring_livelock_ctx *ctx = (struct ring_livelock_ctx *)arg;
+    cpu_set_t cs;
+    CPU_ZERO(&cs);
+    CPU_SET(1, &cs);
+    (void)sched_setaffinity(0, sizeof(cs), &cs);
+    ctx->cpu_seen = sched_getcpu();
+    uint32_t sqt = ctx->sqt;
+    uint32_t cqh = ctx->cqh;
+    while (!__atomic_load_n(&ctx->stop, __ATOMIC_ACQUIRE)) {
+        /* Drain CQEs so CQ never fills */
+        uint32_t cqt = __atomic_load_n(&ctx->ctrl->cqTail, __ATOMIC_ACQUIRE);
+        while (cqh != cqt) {
+            struct CqEntry e = ctx->cq[cqh & CQ_MASK];
+            cqh++;
+            __atomic_store_n(&ctx->ctrl->cqHead, cqh, __ATOMIC_RELEASE);
+            if (e.result != 4096) {
+                ctx->err = 301;
+                goto done;
+            }
+            __atomic_fetch_add(&ctx->cqs_reaped, 1ULL, __ATOMIC_RELEASE);
+        }
+        /* Keep SQ continuously fed with QOS_BATCH_BG ops (up to 48 outstanding) */
+        uint32_t sqh = __atomic_load_n(&ctx->ctrl->sqHead, __ATOMIC_ACQUIRE);
+        while ((uint32_t)(sqt - sqh) < 48U && (uint32_t)(sqt - cqh) < 192U) {
+            volatile struct SqEntry *e = &ctx->sq[sqt & SQ_MASK];
+            memset((void *)e, 0, sizeof(*e));
+            e->opcode = LXL_OP_BLK_READ_4K;
+            e->arenaOffset = (uint32_t)((sqt & 31U) * 4096U);
+            e->byteLen = 4096U;
+            e->sectorOrArg = (uint64_t)((sqt & 63U) * 8U);
+            e->coroPtr = 0xC000ULL | (uint64_t)(sqt & 0xFFFU);
+            e->qosClass = QOS_BATCH_BG;
+            sqt++;
+        }
+        __atomic_store_n(&ctx->ctrl->sqTail, sqt, __ATOMIC_RELEASE);
+        if (!__atomic_load_n(&ctx->ready, __ATOMIC_ACQUIRE) && (uint32_t)(sqt - sqh) >= 40U) {
+            __atomic_store_n(&ctx->ready, 1, __ATOMIC_RELEASE);
+        }
+        __asm__ volatile("pause" ::: "memory");
+    }
+done:
+    ctx->sqt = sqt;
+    ctx->cqh = cqh;
     return NULL;
 }
 
@@ -483,7 +590,60 @@ int main(void) {
     fflush(stdout);
 
     /* =========================================================================
-     * PHASE 3A: Same-core (Core 0) reserved-slot acquisition + concurrent lexfsd
+     * PHASE 3B: True same-core (AP Core 1) async overlap during giant BG batch
+     * Run BEFORE Phase 3A lexring 24+8 so nvme_max_inflight > 24 proves overlap
+     * strictly from SYS_LEXELL_BLK_BATCH async park/yield!
+     * ========================================================================= */
+    uint64_t def_c1_before = 0, max_c1_before = 0, tot_max_before = 0;
+    if (read_nvme_qos_stats(&def_c1_before, &max_c1_before) != 0) return 40;
+    if (read_nvme_total_max_inflight(&tot_max_before) != 0) return 40;
+
+    struct core1_shared c1;
+    memset(&c1, 0, sizeof(c1));
+    c1.nvfd = nvfd;
+    c1.bg_cpu = -1;
+    c1.sla_cpu = -1;
+    /* Spawn th_sla first (placed on AP Core 1 by SMP thread balancer), then spawn th_bg
+     * with QOS_BATCH_BG inherited so Elastic Service Core ALSO places th_bg on AP Core 1. */
+    pthread_t th_sla, th_bg;
+    if (pthread_create(&th_sla, NULL, core1_sla_worker, &c1) != 0) {
+        printf("[qos_gate] FAIL phase3b pthread_create th_sla\n");
+        return 41;
+    }
+    if (syscall(SYS_LEXELL_SET_ENCLAVE, (long)QOS_BATCH_BG, 0L, 0L) != 0) {
+        printf("[qos_gate] FAIL phase3b set_enclave BG before th_bg\n");
+        return 41;
+    }
+    if (pthread_create(&th_bg, NULL, core1_bg_worker, &c1) != 0) {
+        (void)syscall(SYS_LEXELL_SET_ENCLAVE, (long)QOS_LATENCY_SLA, 5L, 0L);
+        printf("[qos_gate] FAIL phase3b pthread_create th_bg\n");
+        return 41;
+    }
+    (void)syscall(SYS_LEXELL_SET_ENCLAVE, (long)QOS_LATENCY_SLA, 5L, 0L);
+    pthread_join(th_bg, NULL);
+    pthread_join(th_sla, NULL);
+
+    uint64_t def_c1_after = 0, max_c1_after = 0, tot_max_after = 0;
+    if (read_nvme_qos_stats(&def_c1_after, &max_c1_after) != 0) return 42;
+    if (read_nvme_total_max_inflight(&tot_max_after) != 0) return 42;
+    if (c1.bg_err != 0 || c1.sla_err != 0 || c1.bg_calls_done != 4 || c1.sla_waves < 64 ||
+        c1.sla_mid_batch_ok < 8 || c1.bg_cpu != 1 || c1.sla_cpu != 1 ||
+        def_c1_after < def_c1_before + 64 || max_c1_after > 24 || tot_max_after <= 24) {
+        printf("[qos_gate] FAIL phase3b core1 bg_err=%d sla_err=%d bg_calls=%d sla_w=%d mid_ok=%d bg_cpu=%d sla_cpu=%d def=%llu batch_max=%llu tot_max=%llu\n",
+               c1.bg_err, c1.sla_err, c1.bg_calls_done, c1.sla_waves, c1.sla_mid_batch_ok,
+               c1.bg_cpu, c1.sla_cpu,
+               (unsigned long long)(def_c1_after - def_c1_before),
+               (unsigned long long)max_c1_after, (unsigned long long)tot_max_after);
+        return 43;
+    }
+    printf("[qos_gate] PASS phase3b core1_same_core_direct bg_waves=%d sla_waves=%d sla_mid_batch=%d deferred=%llu batch_max=%llu tot_max=%llu\n",
+           c1.bg_waves, c1.sla_waves, c1.sla_mid_batch_ok,
+           (unsigned long long)(def_c1_after - def_c1_before),
+           (unsigned long long)max_c1_after, (unsigned long long)tot_max_after);
+    fflush(stdout);
+
+    /* =========================================================================
+     * PHASE 3A: Same-core (Core 0) reserved-slot acquisition + lexring 64K cap + concurrent lexfsd
      * ========================================================================= */
     int main_cpu = sched_getcpu();
     if (main_cpu != 0) {
@@ -524,6 +684,64 @@ int main(void) {
     volatile struct CqEntry *cq = (volatile struct CqEntry *)(uintptr_t)(ring_base + 0x2000L);
     uint8_t *arena_mem = (uint8_t *)(uintptr_t)(ring_base + 0x200000UL);
     uint32_t sqt = 0, cqh = 0;
+
+    /* Verify lexring QOS_BATCH_BG transfer cap: 128 KiB rejected (-EINVAL), 64 KiB & SLA 128 KiB accepted */
+    {
+        volatile struct SqEntry *e0 = &sq[sqt & SQ_MASK];
+        memset((void *)e0, 0, sizeof(*e0));
+        e0->opcode = LXL_OP_BLK_READ_4K;
+        e0->arenaOffset = 0U;
+        e0->byteLen = 128U * 1024U;
+        e0->sectorOrArg = 0ULL;
+        e0->coroPtr = 0xE001ULL;
+        e0->qosClass = QOS_BATCH_BG;
+        sqt++;
+        volatile struct SqEntry *e1 = &sq[sqt & SQ_MASK];
+        memset((void *)e1, 0, sizeof(*e1));
+        e1->opcode = LXL_OP_BLK_READ_4K;
+        e1->arenaOffset = 0U;
+        e1->byteLen = 64U * 1024U;
+        e1->sectorOrArg = 0ULL;
+        e1->coroPtr = 0xE002ULL;
+        e1->qosClass = QOS_BATCH_BG;
+        sqt++;
+        volatile struct SqEntry *e2 = &sq[sqt & SQ_MASK];
+        memset((void *)e2, 0, sizeof(*e2));
+        e2->opcode = LXL_OP_BLK_READ_4K;
+        e2->arenaOffset = 64U * 1024U;
+        e2->byteLen = 128U * 1024U;
+        e2->sectorOrArg = 0ULL;
+        e2->coroPtr = 0xE003ULL;
+        e2->qosClass = QOS_LATENCY_SLA;
+        sqt++;
+        __atomic_store_n(&ctrl->sqTail, sqt, __ATOMIC_RELEASE);
+        int got_cap = 0, ok_rej = 0, ok_64k = 0, ok_sla128k = 0;
+        int spins = 0;
+        while (got_cap < 3) {
+            uint32_t tail = __atomic_load_n(&ctrl->cqTail, __ATOMIC_ACQUIRE);
+            if (cqh == tail) {
+                (void)syscall(SYS_LEXELL_KICK, (long)LXL_KICK_F_WAIT_ONE, 1L);
+                if (++spins > 5000) {
+                    printf("[qos_gate] FAIL lexring 64K cap timeout got=%d\n", got_cap);
+                    return 29;
+                }
+                continue;
+            }
+            while (cqh != tail && got_cap < 3) {
+                struct CqEntry ce = cq[cqh & CQ_MASK];
+                cqh++;
+                __atomic_store_n(&ctrl->cqHead, cqh, __ATOMIC_RELEASE);
+                if (ce.coroPtr == 0xE001ULL && ce.result == -EINVAL) ok_rej = 1;
+                if (ce.coroPtr == 0xE002ULL && ce.result == 65536)   ok_64k = 1;
+                if (ce.coroPtr == 0xE003ULL && ce.result == 131072)  ok_sla128k = 1;
+                got_cap++;
+            }
+        }
+        if (!ok_rej || !ok_64k || !ok_sla128k) {
+            printf("[qos_gate] FAIL lexring cap check rej=%d 64k=%d sla128k=%d\n", ok_rej, ok_64k, ok_sla128k);
+            return 29;
+        }
+    }
 
     /* Submit 24 QOS_BATCH_BG ops (fill slots 0..23) + 8 QOS_LATENCY_SLA ops (acquire reserved 24..31!) */
     for (int i = 0; i < 24; i++) {
@@ -622,47 +840,88 @@ int main(void) {
     fflush(stdout);
 
     /* =========================================================================
-     * PHASE 3B: Concurrent same-core (AP Core 1) direct BG + SLA SYS_LEXELL_BLK_BATCH
+     * PHASE 3C: Cross-core nativeRing refill anti-livelock test
+     * Core 1 thread continuously feeds Core 0's shared nativeRing SQ with QOS_BATCH_BG
+     * while Core 0 issues deferred QOS_BATCH_BG SYS_LEXELL_BLK_BATCH waves!
      * ========================================================================= */
-    uint64_t def_c1_before = 0, max_c1_before = 0;
-    if (read_nvme_qos_stats(&def_c1_before, &max_c1_before) != 0) return 40;
+    uint64_t def_3c_before = 0, max_3c_before = 0;
+    if (read_nvme_qos_stats(&def_3c_before, &max_3c_before) != 0) return 44;
 
-    struct core1_shared c1;
-    memset(&c1, 0, sizeof(c1));
-    c1.nvfd = nvfd;
-    c1.bg_cpu = -1;
-    c1.sla_cpu = -1;
-    /* Spawn th_sla first (placed on AP Core 1 by SMP thread balancer), then spawn th_bg
-     * with QOS_BATCH_BG inherited so Elastic Service Core ALSO places th_bg on AP Core 1. */
-    pthread_t th_sla, th_bg;
-    if (pthread_create(&th_sla, NULL, core1_sla_worker, &c1) != 0) {
-        printf("[qos_gate] FAIL phase3b pthread_create th_sla\n");
-        return 41;
-    }
-    if (syscall(SYS_LEXELL_SET_ENCLAVE, (long)QOS_BATCH_BG, 0L, 0L) != 0) {
-        printf("[qos_gate] FAIL phase3b set_enclave BG before th_bg\n");
-        return 41;
-    }
-    if (pthread_create(&th_bg, NULL, core1_bg_worker, &c1) != 0) {
-        (void)syscall(SYS_LEXELL_SET_ENCLAVE, (long)QOS_LATENCY_SLA, 5L, 0L);
-        printf("[qos_gate] FAIL phase3b pthread_create th_bg\n");
-        return 41;
-    }
-    (void)syscall(SYS_LEXELL_SET_ENCLAVE, (long)QOS_LATENCY_SLA, 5L, 0L);
-    pthread_join(th_bg, NULL);
-    pthread_join(th_sla, NULL);
+    struct ring_livelock_ctx rl;
+    memset(&rl, 0, sizeof(rl));
+    rl.ctrl = ctrl;
+    rl.sq = sq;
+    rl.cq = cq;
+    rl.sqt = sqt;
+    rl.cqh = cqh;
+    rl.cpu_seen = -1;
 
-    uint64_t def_c1_after = 0, max_c1_after = 0;
-    if (read_nvme_qos_stats(&def_c1_after, &max_c1_after) != 0) return 42;
-    if (c1.bg_err != 0 || c1.sla_err != 0 || c1.bg_waves != 32 || c1.sla_waves != 64 ||
-        c1.bg_cpu != 1 || c1.sla_cpu != 1 || def_c1_after < def_c1_before + 32 || max_c1_after > 24) {
-        printf("[qos_gate] FAIL phase3b core1 bg_err=%d sla_err=%d bg_w=%d sla_w=%d bg_cpu=%d sla_cpu=%d def=%llu max=%llu\n",
-               c1.bg_err, c1.sla_err, c1.bg_waves, c1.sla_waves, c1.bg_cpu, c1.sla_cpu,
-               (unsigned long long)(def_c1_after - def_c1_before), (unsigned long long)max_c1_after);
-        return 43;
+    pthread_t th_prod;
+    if (pthread_create(&th_prod, NULL, core1_ring_producer, &rl) != 0) {
+        printf("[qos_gate] FAIL phase3c pthread_create producer\n");
+        return 45;
     }
-    printf("[qos_gate] PASS phase3b core1_same_core_direct bg_waves=%d sla_waves=%d deferred=%llu max_inflight=%llu\n",
-           c1.bg_waves, c1.sla_waves, (unsigned long long)(def_c1_after - def_c1_before), (unsigned long long)max_c1_after);
+    while (!__atomic_load_n(&rl.ready, __ATOMIC_ACQUIRE) && rl.err == 0) {
+        sched_yield();
+    }
+    /* Non-blocking kick puts 24 nativeRing QOS_BATCH_BG ops in flight on Core 0! */
+    (void)syscall(SYS_LEXELL_KICK, 0L, 0L);
+
+    /* Now Core 0 runs 16 x 32-block QOS_BATCH_BG SYS_LEXELL_BLK_BATCH waves under continuous refill */
+    int bg_3c_ok = 0;
+    for (int w = 0; w < 16; w++) {
+        if (submit_read_wave(nvfd, pbuf, 32, (uint64_t)((w % 16) * 32), QOS_BATCH_BG) != 0) {
+            __atomic_store_n(&rl.stop, 1, __ATOMIC_RELEASE);
+            pthread_join(th_prod, NULL);
+            printf("[qos_gate] FAIL phase3c BG batch wave w=%d\n", w);
+            return 46;
+        }
+        bg_3c_ok++;
+    }
+    __atomic_store_n(&rl.stop, 1, __ATOMIC_RELEASE);
+    pthread_join(th_prod, NULL);
+    sqt = rl.sqt;
+    cqh = rl.cqh;
+
+    /* Drain any remaining in-flight nativeRing CQEs cleanly before exit */
+    int rem_s = 0, rem_b = 0;
+    int rem_need = (int)(uint32_t)(sqt - cqh);
+    if (rem_need > 0) {
+        int got_rem = 0, spins = 0;
+        while (got_rem < rem_need) {
+            uint32_t tail = __atomic_load_n(&ctrl->cqTail, __ATOMIC_ACQUIRE);
+            if (cqh == tail) {
+                (void)syscall(SYS_LEXELL_KICK, (long)LXL_KICK_F_WAIT_ONE, 1L);
+                if (++spins > 5000) {
+                    printf("[qos_gate] FAIL phase3c drain remaining=%d got=%d\n", rem_need, got_rem);
+                    return 47;
+                }
+                continue;
+            }
+            while (cqh != tail && got_rem < rem_need) {
+                struct CqEntry ce = cq[cqh & CQ_MASK];
+                cqh++;
+                __atomic_store_n(&ctrl->cqHead, cqh, __ATOMIC_RELEASE);
+                if (ce.result != 4096) return 47;
+                got_rem++;
+                rem_b++;
+            }
+        }
+    }
+    (void)rem_s;
+    uint64_t total_ring_cqs = rl.cqs_reaped + (uint64_t)rem_b;
+    uint64_t def_3c_after = 0, max_3c_after = 0;
+    if (read_nvme_qos_stats(&def_3c_after, &max_3c_after) != 0) return 48;
+    if (rl.err != 0 || rl.cpu_seen != 1 || bg_3c_ok != 16 || total_ring_cqs <= 24ULL ||
+        def_3c_after <= def_3c_before || max_3c_after > 24) {
+        printf("[qos_gate] FAIL phase3c anti_livelock err=%d cpu=%d bg_ok=%d ring_cqs=%llu def=%llu max=%llu\n",
+               rl.err, rl.cpu_seen, bg_3c_ok, (unsigned long long)total_ring_cqs,
+               (unsigned long long)(def_3c_after - def_3c_before), (unsigned long long)max_3c_after);
+        return 49;
+    }
+    printf("[qos_gate] PASS phase3c cross_core_nativering_anti_livelock bg_waves=%d ring_cqs=%llu deferred=%llu max_inflight=%llu\n",
+           bg_3c_ok, (unsigned long long)total_ring_cqs,
+           (unsigned long long)(def_3c_after - def_3c_before), (unsigned long long)max_3c_after);
     fflush(stdout);
 
     free(wbuf);
@@ -672,7 +931,7 @@ int main(void) {
     sync();
 
     printf("[qos_gate] ALL_PASS total_deferred=%llu max_inflight=%llu\n",
-           (unsigned long long)def_c1_after, (unsigned long long)max_c1_after);
+           (unsigned long long)def_3c_after, (unsigned long long)max_3c_after);
     fflush(stdout);
     return 0;
 }
@@ -868,8 +1127,9 @@ def main() -> int:
             "queues=2, msix=1",
             "[qos_gate] PASS phase1 direct_raw_and_clamp",
             "[qos_gate] PASS phase2 lexfsd_qos_propagation",
-            "[qos_gate] PASS phase3a core0_concurrent_lexfsd_and_sla",
             "[qos_gate] PASS phase3b core1_same_core_direct",
+            "[qos_gate] PASS phase3a core0_concurrent_lexfsd_and_sla",
+            "[qos_gate] PASS phase3c cross_core_nativering_anti_livelock",
         ):
             if pat not in log1:
                 raise RuntimeError(f"QOS gate missing expected marker '{pat}':\n{log1}")

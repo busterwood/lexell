@@ -1173,8 +1173,380 @@ fn dispatchNvmeIoWaiter(
                 cold.nvmeCtrlPtr(core, pm, ctrlIdx)[0].syncErrMask |= (u32(1) << slot)
             }
         }
-        virtio_blk.IoWaiter.BlkBatch(_) {}
+        virtio_blk.IoWaiter.BlkBatch(tcbIdx) {
+            let idx = int(tcbIdx)
+            var entriesVa: u64 = 0
+            var total: u16 = 0
+            var done: u16 = 0
+            var stepDone: u16 = 0
+            var accMode: byte = 0
+            var errFlag: byte = 0
+            var cIdx: byte = 0
+            var nIdx: byte = 0
+            var waitMask: u32 = 0
+            var matched = false
+            match core.tcbPtrRo(idx)[0].cont {
+                tcb.SyscallCont.WaitBlkBatch(eVa, tot, dn, sDn, aM, eFlg, isNv, ci, ni, _dB, wMask) {
+                    if isNv != 0 && int(ci) == ctrlIdx {
+                        matched = true
+                        entriesVa = eVa; total = tot; done = dn; stepDone = sDn
+                        accMode = aM; errFlag = eFlg; cIdx = ci; nIdx = ni; waitMask = wMask
+                    }
+                }
+                else {}
+            }
+            if !matched { return }
+            let newErr: byte = if !okStatus { byte(1) } else { errFlag }
+            let remMask = waitMask & ~(u32(1) << slot)
+            if remMask != 0 {
+                core.setCont(idx, tcb.SyscallCont.WaitBlkBatch{
+                    entriesVa: entriesVa, total: total, done: done,
+                    stepDone: stepDone, accMode: accMode, errFlag: newErr,
+                    isNvme: byte(1), ctrlIdx: cIdx, nsIdx: nIdx,
+                    deferBatch: byte(0), waitMask: remMask
+                })
+                return
+            }
+            if newErr != 0 {
+                core.clearCont(idx)
+                core.tcbPtr(idx)[0].regs.rax = if done > 0 { u64(done) } else { ~u64(4) }
+                core.enqueueReadySlot(tcbIdx)
+                return
+            }
+            let newDone = int(done) + int(stepDone)
+            if newDone >= int(total) {
+                core.clearCont(idx)
+                core.tcbPtr(idx)[0].regs.rax = u64(newDone)
+                core.enqueueReadySlot(tcbIdx)
+                return
+            }
+            core.setCont(idx, tcb.SyscallCont.WaitBlkBatch{
+                entriesVa: entriesVa, total: total, done: u16(newDone),
+                stepDone: u16(0), accMode: accMode, errFlag: byte(0),
+                isNvme: byte(1), ctrlIdx: cIdx, nsIdx: nIdx,
+                deferBatch: byte(0), waitMask: u32(0)
+            })
+        }
         virtio_blk.IoWaiter.Empty {}
+    }
+}
+
+pub fn advanceNvmeBlkBatch(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper,
+    idx: int,
+    entriesVa: u64,
+    total: int,
+    done: int,
+    accMode: byte,
+    ctrlIdx: int,
+    nsIdx: int
+): bool {
+    if done >= total {
+        core.clearCont(idx)
+        core.tcbPtr(idx)[0].regs.rax = u64(done)
+        return false
+    }
+    if ctrlIdx < 0 || ctrlIdx >= cold.nvmeCtrlCount(core, pm) {
+        core.clearCont(idx)
+        core.tcbPtr(idx)[0].regs.rax = if done > 0 { u64(done) } else { ~u64(4) }
+        return false
+    }
+    let nv     = arch.virtSliceMut[nvme.CoreNvme](cold.nvmeCtrlVa(core, pm, ctrlIdx), 1)
+    let ext    = cold.nvmeExtRo(core, pm, ctrlIdx)
+    let nsInfo = cold.nvmeNsInfo(core, pm, ctrlIdx, nsIdx)
+    if !nv[0].ready || nv[0].localQid == 0 || nv[0].sqPhys == 0 || nsInfo.numBlocks4k == 0 {
+        core.clearCont(idx)
+        core.tcbPtr(idx)[0].regs.rax = if done > 0 { u64(done) } else { ~u64(4) }
+        return false
+    }
+    let devBytes = nsInfo.numBlocks4k * 4096
+    let secAlignMask: u64 = if nsInfo.sectorSize == 4096 { u64(0xfff) } else { u64(0x1ff) }
+    let maxPages = ext.maxTransferPages(ext.prpBasePhys != 0)
+    let cr3 = core.tcbPtr(idx)[0].regs.cr3
+    let callerEnc = core.tcbPtr(idx)[0].enclave
+    var ebuf: [24]byte = [0; 24]
+    var nbuf: [24]byte = [0; 24]
+    var submittedMask: u32 = 0
+    var waveSlots = 0
+    var waveEntries = 0
+    var errRet: u64 = 0
+    var deferred = false
+    var deferBatch: byte = 0
+
+    while (done + waveEntries) < total && waveSlots < 31 {
+        let entVa = entriesVa + u64(done + waveEntries) * 24
+        if !uaccess.copyFromUser(pm, cr3, entVa, mut &ebuf) {
+            errRet = ~u64(13)
+            break
+        }
+        let byteOff = ring.getU64LE(&ebuf, 0)
+        let bufVa   = ring.getU64LE(&ebuf, 8)
+        let isWrite = (ring.getU32LE(&ebuf, 16) != 0)
+        let rawTag  = ring.getU32LE(&ebuf, 20)
+        let effEnc  = wlm.EnclaveTag.clampBlkBatch(rawTag, callerEnc)
+        if (isWrite && accMode == 0) || (!isWrite && accMode == 1) {
+            errRet = ~u64(8)
+            break
+        }
+        if (byteOff & secAlignMask) != 0 || (bufVa & 0xfff) != 0 || byteOff >= devBytes || (devBytes - byteOff) < 4096 {
+            errRet = ~u64(21)
+            break
+        }
+        var phys0: u64 = 0
+        if !isWrite {
+            let _d = vm.resolveDemandPage(mut &core.pool, pm, cr3, bufVa, true, false)
+            if vm.resolveCowPage(mut &core.pool, pm, cr3, bufVa) {
+                mm.flushLocalVa(core, cr3, bufVa)
+            }
+            match vm.lookupUserWritablePage(pm, cr3, bufVa) {
+                Some(p) { phys0 = p }
+                None {
+                    errRet = ~u64(13)
+                    break
+                }
+            }
+        } else {
+            let _ = vm.resolveDemandPage(mut &core.pool, pm, cr3, bufVa, false, false)
+            match vm.lookupUserPage(pm, cr3, bufVa) {
+                Some(p) { phys0 = p }
+                None {
+                    errRet = ~u64(13)
+                    break
+                }
+            }
+        }
+        let slot = nv[0].reserveSlot(effEnc)
+        if slot < 0 {
+            if submittedMask == 0 {
+                if effEnc.qosClass >= wlm.QOS_BATCH_BG && nv[0].inFlightCount() >= 24 {
+                    deferred = true
+                    deferBatch = byte(1)
+                } else if nv[0].freeSlotMask == 0 {
+                    deferred = true
+                    deferBatch = byte(0)
+                }
+            }
+            break
+        }
+
+        // Coalesce adjacent same-direction, same-QoS, sequential-LBA 4 KiB entries into
+        // a single multi-page PRP SQE up to min(2 MiB, controller MDTS).
+        // Keep QOS_BATCH_BG at 1 page/SQE so background traffic strictly respects the
+        // 25% (inFlight < 24) slot reservation and never head-of-line blocks SLA I/O.
+        let maxRun = if effEnc.qosClass >= wlm.QOS_BATCH_BG || (byteOff & 0xfff) != 0 {
+            1
+        } else {
+            maxPages
+        }
+        var runLen = 1
+        var phys1: u64 = 0
+        while runLen < maxRun && (done + waveEntries + runLen) < total {
+            let nxtVa = entriesVa + u64(done + waveEntries + runLen) * 24
+            if !uaccess.copyFromUser(pm, cr3, nxtVa, mut &nbuf) { break }
+            let nByteOff = ring.getU64LE(&nbuf, 0)
+            let nBufVa   = ring.getU64LE(&nbuf, 8)
+            let nIsWrite = (ring.getU32LE(&nbuf, 16) != 0)
+            let nRawTag  = ring.getU32LE(&nbuf, 20)
+            let nEffEnc  = wlm.EnclaveTag.clampBlkBatch(nRawTag, callerEnc)
+            if nIsWrite != isWrite || nEffEnc.qosClass != effEnc.qosClass ||
+               nByteOff != (byteOff + u64(runLen) * 4096) ||
+               (nBufVa & 0xfff) != 0 || nByteOff >= devBytes || (devBytes - nByteOff) < 4096 {
+                break
+            }
+            var nPhys: u64 = 0
+            if !isWrite {
+                let _d2 = vm.resolveDemandPage(mut &core.pool, pm, cr3, nBufVa, true, false)
+                if vm.resolveCowPage(mut &core.pool, pm, cr3, nBufVa) {
+                    mm.flushLocalVa(core, cr3, nBufVa)
+                }
+                match vm.lookupUserWritablePage(pm, cr3, nBufVa) {
+                    Some(p) { nPhys = p }
+                    None    { break }
+                }
+            } else {
+                let _d3 = vm.resolveDemandPage(mut &core.pool, pm, cr3, nBufVa, false, false)
+                match vm.lookupUserPage(pm, cr3, nBufVa) {
+                    Some(p) { nPhys = p }
+                    None    { break }
+                }
+            }
+            if runLen == 1 { phys1 = nPhys }
+            if ext.prpBasePhys != 0 {
+                pm.sliceMut[u64](ext.prpBasePhys + u64(slot) * 4096, 512)[runLen - 1] = nPhys
+            }
+            runLen += 1
+        }
+
+        if !nv[0].submitPreparedSlot(
+            pm, &ext, nsIdx, slot, isWrite, false, byteOff / 512, phys0, phys1, runLen,
+            virtio_blk.IoWaiter.BlkBatch{tcbIdx: u16(idx)}
+        ) {
+            nv[0].releaseUnusedSlot(slot)
+            break
+        }
+        submittedMask |= (u32(1) << slot)
+        waveSlots += 1
+        waveEntries += runLen
+    }
+
+    if submittedMask != 0 {
+        nv[0].flushDoorbellIfNeeded()
+        core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
+        core.setCont(idx, tcb.SyscallCont.WaitBlkBatch{
+            entriesVa: entriesVa, total: u16(total), done: u16(done),
+            stepDone: u16(waveEntries), accMode: accMode, errFlag: byte(0),
+            isNvme: byte(1), ctrlIdx: byte(ctrlIdx), nsIdx: byte(nsIdx),
+            deferBatch: byte(0), waitMask: submittedMask
+        })
+        return true
+    }
+
+    if errRet == 0 && deferred && nv[0].ready && nv[0].localQid != 0 && nv[0].freeSlotMask != 0xffff_ffff {
+        nv[0].flushDoorbellIfNeeded()
+        core.tcbPtr(idx)[0].state = tcb.TaskState.Waiting
+        core.setCont(idx, tcb.SyscallCont.WaitBlkBatch{
+            entriesVa: entriesVa, total: u16(total), done: u16(done),
+            stepDone: u16(0), accMode: accMode, errFlag: byte(0),
+            isNvme: byte(1), ctrlIdx: byte(ctrlIdx), nsIdx: byte(nsIdx),
+            deferBatch: deferBatch, waitMask: u32(0)
+        })
+        return true
+    }
+
+    core.clearCont(idx)
+    core.tcbPtr(idx)[0].regs.rax = if done > 0 { u64(done) } else if errRet != 0 { errRet } else { ~u64(4) }
+    return false
+}
+
+pub fn wakePendingNvmeBlkBatches(
+    core: mut &tcb.CoreLocal,
+    pm: arch.PhysMapper
+) {
+    if !core.hasWaiters(tcb.WAIT_CAT_OTHER) { return }
+    var nextI = core.nextWaitingSlot(0)
+    while nextI >= 0 {
+        let i = nextI
+        nextI = core.nextWaitingSlot(i + 1)
+        var matched = false
+        var entriesVa: u64 = 0
+        var total: u16 = 0
+        var done: u16 = 0
+        var accMode: byte = 0
+        var ctrlIdx: byte = 0
+        var nsIdx: byte = 0
+        var deferBatch: byte = 0
+        match core.tcbPtrRo(i)[0].cont {
+            tcb.SyscallCont.WaitBlkBatch(eVa, tot, dn, _sDn, aM, _eFlg, isNv, ci, ni, dB, wMask) {
+                if isNv != 0 && wMask == 0 {
+                    matched = true
+                    entriesVa = eVa; total = tot; done = dn
+                    accMode = aM; ctrlIdx = ci; nsIdx = ni; deferBatch = dB
+                }
+            }
+            else {}
+        }
+        if !matched { continue }
+        let ci = int(ctrlIdx)
+        if ci < 0 || ci >= cold.nvmeCtrlCount(core, pm) {
+            core.clearCont(i)
+            core.tcbPtr(i)[0].regs.rax = if done > 0 { u64(done) } else { ~u64(4) }
+            core.enqueueReadySlot(u16(i))
+            continue
+        }
+        var nvReady = false
+        var canProceed = false
+        if true {
+            let nvRo = cold.nvmeCtrlPtrRo(core, pm, ci)
+            if nvRo[0].ready && nvRo[0].localQid != 0 && nvRo[0].sqPhys != 0 {
+                nvReady = true
+                canProceed = if deferBatch != 0 {
+                    nvRo[0].inFlightCount() < 24
+                } else {
+                    nvRo[0].freeSlotMask != 0
+                }
+            }
+        }
+        if !nvReady {
+            core.clearCont(i)
+            core.tcbPtr(i)[0].regs.rax = if done > 0 { u64(done) } else { ~u64(4) }
+            core.enqueueReadySlot(u16(i))
+            continue
+        }
+        if !canProceed { continue }
+        if !advanceNvmeBlkBatch(core, pm, i, entriesVa, int(total), int(done), accMode, ci, int(nsIdx)) {
+            core.enqueueReadySlot(u16(i))
+        }
+    }
+}
+
+fn detachAndDrainBlkWaitersForTcb(
+    core: mut &tcb.CoreLocal,
+    txPeer: mut &ring.SpscRing,
+    pm: arch.PhysMapper,
+    idx: int
+) {
+    match core.tcbPtrRo(idx)[0].cont {
+        tcb.SyscallCont.WaitBlkBatch(_, _, _, _, _, _, _, _, _, _, _) {
+            core.clearCont(idx)
+        }
+        tcb.SyscallCont.WaitVirtioBlk(_, _) {
+            core.clearCont(idx)
+        }
+        else {}
+    }
+    let cd = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)
+    for s in 0..virtio_blk.MAX_SLOTS {
+        match cd[0].blkQueue.waiters[s] {
+            virtio_blk.IoWaiter.PosixTcb(tIdx, _, _) {
+                if tIdx == u16(idx) { cd[0].blkQueue.waiters[s] = virtio_blk.IoWaiter.SyncKernel }
+            }
+            virtio_blk.IoWaiter.BlkBatch(tIdx) {
+                if tIdx == u16(idx) { cd[0].blkQueue.waiters[s] = virtio_blk.IoWaiter.SyncKernel }
+            }
+            else {}
+        }
+    }
+    let nvCnt = cold.nvmeCtrlCount(core, pm)
+    var anyDrained = false
+    for ci in 0..nvCnt {
+        let nvPtr = arch.virtSliceMut[nvme.CoreNvme](cold.nvmeCtrlVa(core, pm, ci), 1)
+        var waitMask: u32 = 0
+        for s in 0..nvme.MAX_SLOTS {
+            match nvPtr[0].waiters[s] {
+                virtio_blk.IoWaiter.PosixTcb(tIdx, _, _) {
+                    if tIdx == u16(idx) {
+                        nvPtr[0].waiters[s] = virtio_blk.IoWaiter.SyncKernel
+                        waitMask |= (u32(1) << s)
+                    }
+                }
+                virtio_blk.IoWaiter.BlkBatch(tIdx) {
+                    if tIdx == u16(idx) {
+                        nvPtr[0].waiters[s] = virtio_blk.IoWaiter.SyncKernel
+                        waitMask |= (u32(1) << s)
+                    }
+                }
+                virtio_blk.IoWaiter.NvmeDsmTcb(tIdx, freePhys) {
+                    if tIdx == u16(idx) {
+                        nvPtr[0].waiters[s] = virtio_blk.IoWaiter.NvmeDsmSync { freePhys: freePhys }
+                        waitMask |= (u32(1) << s)
+                    }
+                }
+                else {}
+            }
+        }
+        if waitMask != 0 && nvPtr[0].ready && nvPtr[0].localQid != 0 {
+            nvPtr[0].flushDoorbellIfNeeded()
+            while (nvPtr[0].freeSlotMask & waitMask) != waitMask {
+                let _ = completeNvmeCqsNoRedrain(core, txPeer, pm)
+                arch.spinHint()
+            }
+            nvPtr[0].syncErrMask &= ~waitMask
+            anyDrained = true
+        }
+    }
+    if anyDrained {
+        redrainNativeRingIfActive(core, txPeer, pm)
     }
 }
 
@@ -1233,6 +1605,7 @@ pub fn redrainNativeRingIfActive(
     txPeer: mut &ring.SpscRing,
     pm: arch.PhysMapper
 ) {
+    wakePendingNvmeBlkBatches(core, pm)
     if core.nativeRing.active {
         let nrOwnerEnc = core.tcbPtr(int(core.nativeRing.ownerTcbIdx))[0].enclave
         let cd = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)
@@ -1257,6 +1630,8 @@ pub fn completeNvmeCqs(
 ) {
     if completeNvmeCqsNoRedrain(core, txPeer, pm) {
         redrainNativeRingIfActive(core, txPeer, pm)
+    } else if core.hasWaiters(tcb.WAIT_CAT_OTHER) {
+        wakePendingNvmeBlkBatches(core, pm)
     }
 }
 
@@ -13513,6 +13888,7 @@ fn cleanupSiblingThreads(
             virt_mod.cleanupForTcb(core, pm, t)
             releaseSeccompForTask(core, txPeer, pm, t)
             cold.clearTaskAux(core, pm, t)
+            detachAndDrainBlkWaitersForTcb(core, txPeer, pm, t)
             let wasThr = core.tcbPtrRo(t)[0].isThread
             takeCallerAway(core, t)
             if true {
@@ -13580,6 +13956,7 @@ pub fn terminateTask(
     virt_mod.cleanupForTcb(core, pm, idx)
     releaseSeccompForTask(core, txPeer, pm, idx)
     cold.clearTaskAux(core, pm, idx)
+    detachAndDrainBlkWaitersForTcb(core, txPeer, pm, idx)
 
     fdops.cancelFifoOpenWaiter(core, pm, idx)
     fdops.sweepPendingFifoPipes(core, pm)
@@ -14711,41 +15088,7 @@ pub fn killAndCleanupFaultedTcb(
     virt_mod.cleanupForTcb(core, pm, idx)
     releaseSeccompForTask(core, txPeer, pm, idx)
     cold.clearTaskAux(core, pm, idx)
-    for s in 0..virtio_blk.MAX_SLOTS {
-        match arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.waiters[s] {
-            virtio_blk.IoWaiter.PosixTcb(tIdx, _, _) {
-                if tIdx == u16(idx) { arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.waiters[s] = virtio_blk.IoWaiter.SyncKernel }
-            }
-            virtio_blk.IoWaiter.BlkBatch(tIdx) {
-                if tIdx == u16(idx) { arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].blkQueue.waiters[s] = virtio_blk.IoWaiter.SyncKernel }
-            }
-            else {}
-        }
-        match arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.waiters[s] {
-            virtio_blk.IoWaiter.PosixTcb(tIdx, _, _) {
-                if tIdx == u16(idx) { arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.waiters[s] = virtio_blk.IoWaiter.SyncKernel }
-            }
-            virtio_blk.IoWaiter.NvmeDsmTcb(tIdx, freePhys) {
-                if tIdx == u16(idx) { arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)[0].nvme.waiters[s] = virtio_blk.IoWaiter.NvmeDsmSync { freePhys: freePhys } }
-            }
-            else {}
-        }
-    }
-    let nvCnt = cold.nvmeCtrlCount(core, pm)
-    for ci in 1..nvCnt {
-        let nvPtr = cold.nvmeCtrlPtr(core, pm, ci)
-        for s in 0..virtio_blk.MAX_SLOTS {
-            match nvPtr[0].waiters[s] {
-                virtio_blk.IoWaiter.PosixTcb(tIdx, _, _) {
-                    if tIdx == u16(idx) { nvPtr[0].waiters[s] = virtio_blk.IoWaiter.SyncKernel }
-                }
-                virtio_blk.IoWaiter.NvmeDsmTcb(tIdx, freePhys) {
-                    if tIdx == u16(idx) { nvPtr[0].waiters[s] = virtio_blk.IoWaiter.NvmeDsmSync { freePhys: freePhys } }
-                }
-                else {}
-            }
-        }
-    }
+    detachAndDrainBlkWaitersForTcb(core, txPeer, pm, idx)
     fdops.cancelFifoOpenWaiter(core, pm, idx)
     fdops.sweepPendingFifoPipes(core, pm)
     for p in 0..pipe.MAX_PIPES {

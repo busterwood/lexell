@@ -1735,6 +1735,7 @@ fn bspMain(
     if step == 39 { return runStep39(core0, pm) }
     if step == 40 { return runStep40(core0, pm) }
     if step == 41 { return runStep41(core0, r01, pm) }
+    if step == 42 { return runStep42(core0, r01, pm) }
 
     return 999
 }
@@ -6238,6 +6239,246 @@ fn runStep41(core0: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: arch.Phy
     if core0.pool.livePages() != liveBefore { return 4150 }
     return 0
 }
+
+fn runStep42(core0: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: arch.PhysMapper): i32 {
+    // Step 42 (Issue #12): clampBlkBatch hardening, VirtIO-Blk trySubmitContigWaiter nSegs>30
+    // rejection for QOS_BATCH_BG, lexring QOS_BATCH_BG 64 KiB cap, and NVMe WaitBlkBatch
+    // wakeup priority BEFORE redrainNativeRingIfActive.
+    let liveBefore = core0.pool.livePages()
+
+    // 42A: wlm.EnclaveTag.clampBlkBatch must preserve callerEnc.flags & callerEnc.deadlineTicks
+    // and never adopt forged user flags/deadlines on escalation, invalid tag, or demotion.
+    let bgCaller = wlm.EnclaveTag { qosClass: wlm.QOS_BATCH_BG, flags: byte(0x32), deadlineTicks: u16(7) }
+    let c0 = wlm.EnclaveTag.clampBlkBatch(u32(0), bgCaller)
+    if c0.qosClass != wlm.QOS_BATCH_BG || c0.flags != byte(0x32) || c0.deadlineTicks != u16(7) { return 4201 }
+    // Escalation attempt with forged flags=0xff and deadlineTicks=1
+    let escTag: u32 = (u32(1) << 16) | (u32(0xff) << 8) | u32(wlm.QOS_LATENCY_SLA)
+    let c1 = wlm.EnclaveTag.clampBlkBatch(escTag, bgCaller)
+    if c1.qosClass != wlm.QOS_BATCH_BG || c1.flags != byte(0x32) || c1.deadlineTicks != u16(7) { return 4202 }
+    // CRITICAL_SYS (0) with forged deadline/flags
+    let critTag: u32 = (u32(2) << 16) | (u32(0xaa) << 8) | u32(wlm.QOS_CRITICAL_SYS)
+    let c2 = wlm.EnclaveTag.clampBlkBatch(critTag, bgCaller)
+    if c2.qosClass != wlm.QOS_BATCH_BG || c2.flags != byte(0x32) || c2.deadlineTicks != u16(7) { return 4203 }
+    // Invalid class 0xff with forged deadline/flags
+    let badTag: u32 = (u32(9) << 16) | (u32(0x0c) << 8) | u32(0xff)
+    let c3 = wlm.EnclaveTag.clampBlkBatch(badTag, bgCaller)
+    if c3.qosClass != wlm.QOS_BATCH_BG || c3.flags != byte(0x32) || c3.deadlineTicks != u16(7) { return 4204 }
+    // Valid demotion INTERACTIVE -> BATCH_BG still preserves callerEnc.flags & callerEnc.deadlineTicks
+    let interCaller = wlm.EnclaveTag { qosClass: wlm.QOS_INTERACTIVE, flags: byte(0x24), deadlineTicks: u16(12) }
+    let demTag: u32 = (u32(3) << 16) | (u32(0x02) << 8) | u32(wlm.QOS_BATCH_BG)
+    let c4 = wlm.EnclaveTag.clampBlkBatch(demTag, interCaller)
+    if c4.qosClass != wlm.QOS_BATCH_BG || c4.flags != byte(0x24) || c4.deadlineTicks != u16(12) { return 4205 }
+    // Service ceiling enforcement (ceiling=QOS_INTERACTIVE blocks QOS_LATENCY_SLA even if caller is SLA)
+    let ceilCaller = wlm.EnclaveTag { qosClass: wlm.QOS_LATENCY_SLA, flags: byte(0x20), deadlineTicks: u16(5) }
+    let c5 = wlm.EnclaveTag.clampBlkBatch(u32(wlm.QOS_LATENCY_SLA), ceilCaller)
+    if c5.qosClass != wlm.QOS_INTERACTIVE || c5.flags != byte(0x20) || c5.deadlineTicks != u16(5) { return 4206 }
+
+    // 42B: VirtIO-Blk trySubmitContigWaiter rejects nSegs > 30 for QOS_BATCH_BG
+    let cd = arch.virtSliceMut[cold.CoreColdState](core0.coldVa, 1)
+    let savedBlkQ = cd[0].blkQueue
+    let vqP0 = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 4210 } }
+    let vqP1 = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 4211 } }
+    let dbPhys = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 4212 } }
+    initQueueDescriptors(pm, vqP0)
+    cd[0].blkQueue.initFromHandoff(vqP0, vqP1, pm.hhdmBase + dbPhys, 0)
+    var scattered: [31]u64 = [0; 31]
+    for k in 0..31 {
+        // Stride by 8 KiB (2 pages) so every single page is a distinct DMA segment (nSegs == 31)
+        scattered[k] = u64(0x200000) + u64(k) * u64(8192)
+    }
+    let bgEnc = wlm.EnclaveTag { qosClass: wlm.QOS_BATCH_BG, flags: 0, deadlineTicks: 0 }
+    let interEnc = wlm.EnclaveTag.defaultInteractive()
+    if cd[0].blkQueue.trySubmitContigWaiter(pm, false, 0, &scattered, 31, virtio_blk.IoWaiter.SyncKernel, bgEnc) {
+        return 4213
+    }
+    if cd[0].blkQueue.batchDeferredCount != 1 { return 4214 }
+    if cd[0].blkQueue.freeSlotMask != 0xffff_ffff || cd[0].blkQueue.activeContigLen != 0 { return 4215 }
+    // Same 31-segment request succeeds for QOS_INTERACTIVE on an idle queue
+    if !cd[0].blkQueue.trySubmitContigWaiter(pm, false, 0, &scattered, 31, virtio_blk.IoWaiter.SyncKernel, interEnc) {
+        return 4216
+    }
+    if cd[0].blkQueue.freeSlotMask != 0 || cd[0].blkQueue.activeContigLen != 31 { return 4217 }
+    cd[0].blkQueue.restoreSlot0Next(pm, 31)
+    cd[0].blkQueue = savedBlkQ
+    core0.pool.freeFrame(pm, vqP0)
+    core0.pool.freeFrame(pm, vqP1)
+    core0.pool.freeFrame(pm, dbPhys)
+
+    // 42C + 42D: lexring QOS_BATCH_BG 64 KiB cap & NVMe WaitBlkBatch priority BEFORE nativeRing redrain
+    cd[0].blkQueue.ready = false
+    let savedNvme     = cd[0].nvme
+    let savedTblPhys  = cd[0].nvmeTablePhys
+    let savedNR       = core0.nativeRing
+    let savedTcb2St   = core0.tcbs()[2].state
+    let savedTcb2Rax  = core0.tcbs()[2].regs.rax
+    let savedTcb2Cr3  = core0.tcbs()[2].regs.cr3
+    let savedTcb2Enc  = core0.tcbs()[2].enclave
+
+    let sqPhys   = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 4220 } }
+    let cqPhys   = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 4221 } }
+    let mmioOrd1 = match core0.pool.allocOrderZeroed(pm, 1) { Some(p) { p } None { return 4222 } }
+    let tblOrd1  = match core0.pool.allocOrderZeroed(pm, 1) { Some(p) { p } None { return 4223 } }
+    let prpOrd5  = match core0.pool.allocOrderZeroed(pm, 5) { Some(p) { p } None { return 4224 } }
+    let nrCtrl   = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 4225 } }
+    let nrSq     = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 4226 } }
+    let nrCq     = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 4227 } }
+    let nrArena  = match core0.pool.allocOrderZeroed(pm, 5) { Some(p) { p } None { return 4228 } } // 128 KiB
+
+    cd[0].nvme.initFromHandoff(
+        pm.hhdmBase + mmioOrd1,
+        u64(1024), sqPhys, cqPhys, u32(4), u32(512), u16(1), byte(0), byte(1),
+        false, true, true
+    )
+    let tbl = pm.sliceMut[nvme.NvmeCoreTable](tblOrd1, 1)
+    tbl[0].ctrlCount = u32(1)
+    tbl[0].exts[0] = nvme.NvmeCtrlExt.empty()
+    tbl[0].exts[0].active = true
+    tbl[0].exts[0].nsCount = byte(1)
+    tbl[0].exts[0].maxTransferBytes = u32(2 * 1024 * 1024)
+    tbl[0].exts[0].prpBasePhys = prpOrd5
+    tbl[0].exts[0].ns[0] = nvme.NvmeNsInfo { nsid: u32(1), sectorSize: u32(512), numBlocks4k: u64(1024) }
+    cd[0].nvmeTablePhys = tblOrd1
+
+    core0.nativeRing = lexring.AttachedNativeRing {
+        active: true,
+        ownerTcbIdx: byte(1),
+        ctrlPhys: nrCtrl,
+        sqPhys: nrSq,
+        cqPhys: nrCq,
+        arenaPhysBase: nrArena,
+        ownerCr3: u64(0)
+    }
+    let savedTcb1Enc = core0.tcbs()[1].enclave
+    core0.tcbs()[1].enclave = interEnc
+
+    // 42C: Submit 128 KiB QOS_BATCH_BG via lexring -> must be rejected with CQE -22 (-EINVAL)
+    // and submit 64 KiB QOS_BATCH_BG via lexring -> must succeed (occupies slot 0)!
+    let rCtrl = pm.sliceMut[lexring.RingCtrlPage](nrCtrl, 1)
+    let rSq   = pm.sliceMut[lexring.SqEntry](nrSq, lexring.SQ_RING_SIZE)
+    let rCq   = pm.sliceMut[lexring.CqEntry](nrCq, lexring.CQ_RING_SIZE)
+    rSq[0] = lexring.SqEntry {
+        opcode: lexring.LXL_OP_BLK_READ_4K, handleIdx: 0, arenaOffset: 0, byteLen: 128 * 1024,
+        sectorOrArg: 0, coroPtr: 0x42c1, enclave: bgEnc, flags: 0, pad: [0; 24]
+    }
+    rSq[1] = lexring.SqEntry {
+        opcode: lexring.LXL_OP_BLK_READ_4K, handleIdx: 0, arenaOffset: 0, byteLen: 64 * 1024,
+        sectorOrArg: 0, coroPtr: 0x42c2, enclave: bgEnc, flags: 0, pad: [0; 24]
+    }
+    rCtrl[0].sqTail = u32(2)
+    let _w42c = lexring.drainNativeSqWithNvmeTable(
+        mut &core0.nativeRing, mut &cd[0].blkQueue, mut &cd[0].nvme, tblOrd1, txPeer, pm, interEnc
+    )
+    if rCtrl[0].sqHead != u32(2) { return 4230 }
+    if rCtrl[0].cqTail != u32(1) { return 4231 }
+    if rCq[0].coroPtr != u64(0x42c1) || rCq[0].result != -22 { return 4232 }
+    if cd[0].nvme.inFlightCount() != 1 { return 4233 }
+    rCtrl[0].cqHead = u32(1)
+
+    // Complete slot 0 so queue is clean before 42D
+    let cqDw = pm.sliceMut[u32](cqPhys, 256)
+    cqDw[0 * 4 + 3] = (u32(1) << 16) | u32(0)
+    proc.completeNvmeCqs(core0, txPeer, pm)
+    if cd[0].nvme.inFlightCount() != 0 { return 4234 }
+    if rCtrl[0].cqTail != u32(2) || rCq[1].coroPtr != u64(0x42c2) || rCq[1].result != 65536 { return 4235 }
+    rCtrl[0].cqHead = u32(2)
+
+    // 42D: Fill 24 NVMe slots (inFlight == 24), queue a pending QOS_BATCH_BG SQE in nativeRing,
+    // AND park TCB 2 in deferred WaitBlkBatch(waitMask=0, deferBatch=1) with a real 1-entry user batch.
+    let userCr3 = match vm.newUserPml4(mut &core0.pool, pm, core0.kernelCr3) {
+        Ok(c) { c }
+        Err(_) { return 4240 }
+    }
+    let entPhys = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 4241 } }
+    let bufPhys = match core0.pool.allocZeroed(pm) { Some(p) { p } None { return 4242 } }
+    let entVa: u64 = 0x0000_0000_4000_0000
+    let bufVa: u64 = 0x0000_0000_4000_1000
+    match vm.mapUserPage(mut &core0.pool, pm, userCr3, entVa, entPhys, vm.PTE_WRITABLE | vm.PTE_NX) {
+        Ok(_) {} Err(_) { return 4243 }
+    }
+    match vm.mapUserPage(mut &core0.pool, pm, userCr3, bufVa, bufPhys, vm.PTE_WRITABLE | vm.PTE_NX) {
+        Ok(_) {} Err(_) { return 4244 }
+    }
+    let entSl = pm.sliceMut[byte](entPhys, 4096)
+    ring.putU64LE(mut &entSl, 0, u64(0))
+    ring.putU64LE(mut &entSl, 8, bufVa)
+    ring.putU32LE(mut &entSl, 16, u32(0))
+    ring.putU32LE(mut &entSl, 20, u32(wlm.QOS_BATCH_BG))
+
+    core0.tcbs()[2].regs.cr3 = userCr3
+    core0.tcbs()[2].enclave = bgEnc
+    core0.tcbs()[2].regs.rax = u64(0xdeadbeef)
+
+    // Occupy slots 0..23 with 24 in-flight SyncKernel ops
+    for k in 0..24 {
+        let s = cd[0].nvme.trySubmit512(pm, false, u64(k * 8), bufPhys, virtio_blk.IoWaiter.SyncKernel, bgEnc)
+        if s < 0 { return 4245 }
+    }
+    if cd[0].nvme.inFlightCount() != 24 { return 4246 }
+
+    // Calling advanceNvmeBlkBatch while inFlight==24 must park TCB 2 with waitMask==0, deferBatch==1
+    if !proc.advanceNvmeBlkBatch(core0, pm, 2, entVa, 1, 0, byte(0), 0, 0) { return 4247 }
+    var parkedDeferred = false
+    match core0.tcbPtrRo(2)[0].cont {
+        tcb.SyscallCont.WaitBlkBatch(_, _, _, _, _, _, isNv, _, _, dB, wM) {
+            if isNv == 1 && dB == 1 && wM == 0 { parkedDeferred = true }
+        }
+        else {}
+    }
+    if !parkedDeferred { return 4248 }
+
+    // Now enqueue a competing QOS_BATCH_BG SQE in nativeRing (sq[2]) while inFlight==24
+    rSq[2] = lexring.SqEntry {
+        opcode: lexring.LXL_OP_BLK_READ_4K, handleIdx: 0, arenaOffset: 0, byteLen: 4096,
+        sectorOrArg: 0, coroPtr: 0x42d0, enclave: bgEnc, flags: 0, pad: [0; 24]
+    }
+    rCtrl[0].sqTail = u32(3)
+
+    // Complete slot 0 (1 slot freed -> inFlight drops 24 -> 23)!
+    // completeNvmeCqs MUST wake parked WaitBlkBatch (TCB 2) FIRST, grabbing slot 0,
+    // so nativeRing sqHead MUST remain 2 (cannot starve WaitBlkBatch!).
+    cqDw[1 * 4 + 3] = (u32(1) << 16) | u32(0)
+    proc.completeNvmeCqs(core0, txPeer, pm)
+    if cd[0].nvme.inFlightCount() != 24 { return 4249 }
+    if rCtrl[0].sqHead != u32(2) { return 4250 }
+    var grabbedSlot0 = false
+    match core0.tcbPtrRo(2)[0].cont {
+        tcb.SyscallCont.WaitBlkBatch(_, _, _, _, _, _, isNv, _, _, _, wM) {
+            if isNv == 1 && wM == u32(1) { grabbedSlot0 = true }
+        }
+        else {}
+    }
+    if !grabbedSlot0 { return 4251 }
+
+    // Complete slot 0 again -> TCB 2 finishes (rax==1, cont==None) AND nativeRing now drains sq[2] into slot 0!
+    cqDw[2 * 4 + 3] = (u32(1) << 16) | u32(0)
+    proc.completeNvmeCqs(core0, txPeer, pm)
+    if core0.tcbs()[2].regs.rax != u64(1) { return 4252 }
+    if rCtrl[0].sqHead != u32(3) { return 4253 }
+    core0.eevdfRemoveSlot(u16(2))
+
+    // Cleanup all allocated frames & verify 0 leaks
+    let _freed42 = vm.freeUserAddressSpace(mut &core0.pool, pm, userCr3)
+    core0.pool.freeFrame(pm, sqPhys)
+    core0.pool.freeFrame(pm, cqPhys)
+    core0.pool.freeOrder(pm, mmioOrd1, 1)
+    core0.pool.freeOrder(pm, tblOrd1, 1)
+    core0.pool.freeOrder(pm, prpOrd5, 5)
+    core0.pool.freeFrame(pm, nrCtrl)
+    core0.pool.freeFrame(pm, nrSq)
+    core0.pool.freeFrame(pm, nrCq)
+    core0.pool.freeOrder(pm, nrArena, 5)
+    cd[0].blkQueue          = savedBlkQ
+    cd[0].nvme              = savedNvme
+    cd[0].nvmeTablePhys     = savedTblPhys
+    core0.nativeRing        = savedNR
+    core0.tcbs()[1].enclave = savedTcb1Enc
+    core0.tcbs()[2].state   = savedTcb2St
+    core0.tcbs()[2].regs.rax = savedTcb2Rax
+    core0.tcbs()[2].regs.cr3 = savedTcb2Cr3
+    core0.tcbs()[2].enclave  = savedTcb2Enc
+    if core0.pool.livePages() != liveBefore { return 4260 }
+    return 0
+}
 """
 
 HOST_C_DRIVER = """\
@@ -6633,7 +6874,7 @@ int main(int argc, char **argv) {
         assert(strcmp(p_up, "5.23 9.03\\n") == 0);
         assert(strcmp(p_load, "0.10 0.05 0.02 1/2 3\\n") == 0);
         assert(strstr(p_lk, "version=0.1.0-shared-nothing cpus=2 ticks=5230 syscalls=300 preempts=120") != NULL);
-        assert(strstr(p_lk, "busy_ticks=1200 idle_ticks=9030 idle_wakeups=450 tickless=0 tsc_mhz=0 hwp=0 c0_wakeups=450 c1_wakeups=0 fs_cache_hits=0 fs_cache_misses=0 fs_pinned_ro_pages=0 smep=0 umip=0 pcid=0 rdrand=0 rng_secure=0 svm=0 vmx=0 cat=0 lexvm_active=0 lexvm_vmexits=0 kernel_ver=1 hotswaps=0 schema=3 swap_refused=none extra_ports=256 wlm_crit=1 wlm_inter=2 wlm_batch=3 wlm_dma_reserved=8 numa_nodes=1 ring_slots=256 eevdf_picks=0 eevdf_preempts=0 eevdf_vclock=0 eevdf_donations=0 service_core_borrows=0 service_core_reclaims=0 service_core_poll_hits=0 service_core_poll_spins=0 service_core_poll_misses=0 sock_migrations=0 sock_mig_forwards=0 thread_migrations=0 nvme_flushes=0 nvme_dsm=0 nvme_batch_deferred=0 nvme_batch_max_inflight=0 nvme_ctrls=0 nvme_io_ops=0 blk_batch_deferred=0 blk_b_flushes=0\\n") != NULL);
+        assert(strstr(p_lk, "busy_ticks=1200 idle_ticks=9030 idle_wakeups=450 tickless=0 tsc_mhz=0 hwp=0 c0_wakeups=450 c1_wakeups=0 fs_cache_hits=0 fs_cache_misses=0 fs_pinned_ro_pages=0 smep=0 umip=0 pcid=0 rdrand=0 rng_secure=0 svm=0 vmx=0 cat=0 lexvm_active=0 lexvm_vmexits=0 kernel_ver=1 hotswaps=0 schema=3 swap_refused=none extra_ports=256 wlm_crit=1 wlm_inter=2 wlm_batch=3 wlm_dma_reserved=8 numa_nodes=1 ring_slots=256 eevdf_picks=0 eevdf_preempts=0 eevdf_vclock=0 eevdf_donations=0 service_core_borrows=0 service_core_reclaims=0 service_core_poll_hits=0 service_core_poll_spins=0 service_core_poll_misses=0 sock_migrations=0 sock_mig_forwards=0 thread_migrations=0 nvme_flushes=0 nvme_dsm=0 nvme_batch_deferred=0 nvme_batch_max_inflight=0 nvme_max_inflight=0 nvme_ctrls=0 nvme_io_ops=0 blk_batch_deferred=0 blk_b_flushes=0\\n") != NULL);
         assert(strncmp(p_pstat, "2 (htop) S 1 2 2 0 -1 0 0 0 0 0 14 0 0 0 20 0 1 0 2 655360 160 ", 61) == 0);
         /* Count space-separated fields in /proc/2/stat -> must be exactly 52 */
         int fields = 0, in_tok = 0;
@@ -6872,6 +7113,13 @@ int main(int argc, char **argv) {
                  (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
     if (rc != 0) { fprintf(stderr, "Step 41 (NVMe CID/DSM/sync guard) failed rc=%d\\n", rc); return 1; }
     printf("PASS NVMe Hardening Host (Step 41): CID>=64 guard, sync-on-async refusal, !hasDsm & non-NVMe BLKDISCARD -EOPNOTSUPP, async DSM rangePhys lifetime\\n");
+
+    /* ---- Step 42: Issue #12 clampBlkBatch hardening, VirtIO nSegs>30 reject, lexring 64K cap & WaitBlkBatch anti-livelock ---- */
+    rc = bspMain(42, &g_core0, &g_core1, &g_ring0to1, &g_ring1to0,
+                 hhdm, (uint64_t)(uintptr_t)elf_bytes, (uint64_t)elf_len,
+                 (uint64_t)(uintptr_t)&db0, (uint64_t)(uintptr_t)&db1, REPORT_PHYS);
+    if (rc != 0) { fprintf(stderr, "Step 42 (Issue #12 QoS & WaitBlkBatch anti-livelock) failed rc=%d\\n", rc); return 1; }
+    printf("PASS Issue #12 QoS Host (Step 42): clampBlkBatch hardening, VirtIO nSegs>30 reject, lexring 64KiB cap & WaitBlkBatch wakeup priority\\n");
 
     /* ---- Step 7: Verify rt_kernel_panic fires on bounds trap in child ---- */
     fflush(stdout);
