@@ -16,10 +16,12 @@ import "strings"
 import "time"
 import "./lexfs_fmt" as fmt
 import "./lexfs_crypto" as lcrypto
+import "./lexfs_worker" as lworker
 import "./lexfs_dev" as ldev
 import "./lexfs_zone" as lzone
 import "./lexfs_btree" as btree
 import "./lexfs_zil" as lzil
+import "./lexfs_cache" as lcache
 
 // ---------------------------------------------------------------- Ring-3 Scoped SHARE_RO Dedup Table
 
@@ -102,6 +104,7 @@ pub type LexFsPool = record {
     pub lastDatasetDirPtr: fmt.BlockPtr
     pub nonceLogPath: str
     pub maxBlocksPerEpoch: u64
+    pub worker: lworker.CryptoWorker
 }
 
 pub fn (p: mut &LexFsPool) drop() {
@@ -109,6 +112,7 @@ pub fn (p: mut &LexFsPool) drop() {
 }
 
 pub fn (p: mut &LexFsPool) close() {
+    p.worker.shutdown()
     for i in 0..len(p.dsCryptos) {
         p.dsCryptos[i].zeroize()
     }
@@ -396,10 +400,8 @@ pub fn (p: mut &LexFsPool) commitTxg(): Result[u64, fmt.LexFsError] {
         sha384: zmSealed.sha384,
     }
 
-    // 3. Barrier 1: all data, B+tree nodes, Dataset Dir, and Zone Map durable BEFORE Uberblock write!
-    try p.devs.flushAll()
-
-    // 4. Sign and write next Uberblock slot on every ONLINE device
+    // 3. Build Uberblock header & launch ML-DSA-87 signing on Worker Cell IN PARALLEL with Barrier 1!
+    //    (Strict durability preserved: Uberblock is NEVER written to disk until AFTER Barrier 1 returns!)
     let ubSlot = u32(nextTxg % u64(fmt.UBERBLOCK_SLOTS))
     let ub = fmt.Uberblock{
         formatVersion: fmt.LEXFS_FORMAT_VERSION,
@@ -429,7 +431,21 @@ pub fn (p: mut &LexFsPool) commitTxg(): Result[u64, fmt.LexFsError] {
         labelKbDigest: p.poolAuthDigest,
     }
     var ubBuf = fmt.encodeUberblockHeader(&ub)
-    try lcrypto.signUberblockSlotWithKey(mut &ubBuf, &p.hostKeys.dsaKey)
+    let ubAsync = p.worker.startUberblockSign(&ubBuf)
+
+    // 4. Barrier 1: all data, B+tree nodes, Dataset Dir, and Zone Map durable BEFORE Uberblock write!
+    match p.devs.flushAll() {
+        Ok(_) {}
+        Err(e) {
+            if ubAsync { let _ = p.worker.finishUberblockSign(mut &ubBuf) }
+            return Err(e)
+        }
+    }
+
+    // 5. Collect ML-DSA-87 signature (already complete while waiting on Barrier 1!) & write Uberblock
+    if !ubAsync || !p.worker.finishUberblockSign(mut &ubBuf) {
+        try lcrypto.signUberblockSlotWithKey(mut &ubBuf, &p.hostKeys.dsaKey)
+    }
     let ubOff = fmt.UBERBLOCK_BASE_OFFSET + u64(ubSlot) * u64(fmt.UBERBLOCK_SLOT_SIZE)
 
     for di in 0..len(p.devs.devs) {
@@ -540,6 +556,7 @@ pub fn mkfsPool(
         lastDatasetDirPtr: fmt.emptyBlockPtr(),
         nonceLogPath: nonceLog,
         maxBlocksPerEpoch: maxBlocks,
+        worker: lworker.emptyCryptoWorker(),
     }
 
     // Write Primary + Backup Labels & Keyblocks on all devices and bind poolAuthDigest under ML-DSA-87 (C1)
@@ -782,6 +799,7 @@ pub fn mountPoolWithKeys(devPaths: &[]str, hostKeys: lcrypto.HostKeyBundle, writ
     var kemCopy = array(fmt.MLKEM1024_CT_LEN, byte(0))
     for i in 0..fmt.MLKEM1024_CT_LEN { kemCopy[i] = lbl0.poolDmkMlKemCt[i] }
 
+    let worker = if writable { lworker.newCryptoWorker(&hostKeys.dsaSeed) } else { lworker.emptyCryptoWorker() }
     var pool = LexFsPool{
         poolUuid: lbl0.poolUuid,
         poolSalt: lbl0.poolSalt,
@@ -813,6 +831,7 @@ pub fn mountPoolWithKeys(devPaths: &[]str, hostKeys: lcrypto.HostKeyBundle, writ
         lastDatasetDirPtr: activeUb.datasetDirPtr,
         nonceLogPath: nonceLog,
         maxBlocksPerEpoch: maxBlocks,
+        worker: worker,
     }
 
     // On writable mount:
@@ -2184,7 +2203,7 @@ pub fn (p: mut &LexFsPool) writeSmallFilesBatchNoZil(
     let nextTxg = p.txg + u64(1)
     let flags = fmt.BP_FLAG_ENCRYPTED
     var batch = lcrypto.SealedBatch{ physLen: 0, count: 0, epochs: [], seqs: [], digests: [] }
-    match p.dsCryptos[dsIdx].sealBlockBatchContig(byte(0), fmt.STREAM_DATA, nextTxg, flags, packedData, 0, fileLen, count) {
+    match p.worker.sealBlockBatchContigPar(mut &p.dsCryptos[dsIdx], byte(0), fmt.STREAM_DATA, nextTxg, flags, packedData, 0, fileLen, count) {
         Ok(b) { batch = b }
         Err(e) {
             p.datasets[dsIdx].rootBtreePtr = savedRoot
@@ -2306,6 +2325,529 @@ pub fn (p: mut &LexFsPool) writeSmallFilesBatchNoZil(
     return Ok(Unit{})
 }
 
+/// Commits `count` blocks ALREADY sealed into `p.worker.sealBuf` (async streaming write-behind
+/// during `OP_WRITE`) directly into `ZoneTable` + `PoolDevices.writeBatchPadded` + CoW B+tree
+/// with ZERO intermediate copies and full C6 atomic quota/ENOSPC rollback!
+pub fn (p: mut &LexFsPool) commitPreSealedAppendChunk(
+    dsIdx: int,
+    objId: u64,
+    firstBlkStart: u64,
+    blockLen: int,
+    count: int,
+    txg: u64,
+    keyEpoch: u64,
+    firstSeq: u32,
+    flags: u16
+): Result[Unit, fmt.LexFsError] {
+    if !p.writable || p.datasets[dsIdx].readOnly { return Err(fmt.LexFsError.ReadOnly) }
+    if count <= 0 { return Ok(Unit{}) }
+    let physLenInt = blockLen + fmt.GCM_TAG_SIZE
+    let physLen = u32(physLenInt)
+    let estAdd = u64(count) * u64(physLenInt)
+    try checkDatasetQuota(&p.datasets[dsIdx], estAdd)
+
+    let savedRoot = p.datasets[dsIdx].rootBtreePtr
+    let savedUsed = p.datasets[dsIdx].usedExclusiveBytes
+    let savedDead = p.dsBtreeCaches[dsIdx].deadSnapshot()
+    let savedProt = p.dsBtreeCaches[dsIdx].protectDirty()
+
+    var digs = array(count * 48, byte(0))
+    if !p.worker.copySealedDigests(mut &digs) {
+        p.dsBtreeCaches[dsIdx].restoreProtectedDirty(savedProt)
+        return Err(fmt.LexFsError.CorruptAuth)
+    }
+
+    let dsId = p.datasets[dsIdx].datasetId
+    let temp = p.datasets[dsIdx].temperature
+    let slab = fmt.slabSizeForPayload(physLenInt, p.datasets[dsIdx].blockSize)
+    let mEp = p.dsCryptos[dsIdx].mountEpoch
+    var newPtrs: []fmt.BlockPtr = withCapacity(count)
+
+    var done = 0
+    while done < count {
+        let rem = count - done
+        match p.zt.tryAllocSpaceContigUpTo(dsId, slab, temp, fmt.ZONE_FLAG_DATA, physLen, rem, objId, firstBlkStart + u64(done) * u64(blockLen), u32(blockLen)) {
+            Some(ca) {
+                let take = ca.count
+                let baseLoc = ca.loc
+                let allocStep = int(baseLoc.allocBytes)
+                match p.worker.writeSealedOutToDevs(mut &p.devs, baseLoc.devId, baseLoc.physOffset, allocStep, done, take) {
+                    Ok(_) {}
+                    Err(e) {
+                        for i in 0..take {
+                            let idx = done + i
+                            let failBp = fmt.BlockPtr{
+                                zoneId: baseLoc.zoneId, offsetInZone: baseLoc.offsetInZone + u32(i * allocStep),
+                                physLen: physLen, rawLen: u32(blockLen),
+                                mountEpoch: mEp, keyEpoch: keyEpoch, txgId: txg, blockSeq: firstSeq + u32(idx),
+                                flags: flags, subStream: fmt.STREAM_DATA, reserved: byte(0), sha384: [byte(0); 48],
+                            }
+                            p.zt.markExtentDead(&failBp)
+                        }
+                        for prev in &newPtrs { p.zt.markExtentDead(prev) }
+                        p.datasets[dsIdx].rootBtreePtr = savedRoot
+                        p.datasets[dsIdx].usedExclusiveBytes = savedUsed
+                        p.dsBtreeCaches[dsIdx].rollbackDeadTo(savedDead)
+                        p.dsBtreeCaches[dsIdx].restoreProtectedDirty(savedProt)
+                        return Err(e)
+                    }
+                }
+                for i in 0..take {
+                    let idx = done + i
+                    var h: [48]byte = [byte(0); 48]
+                    let dOff = idx * 48
+                    for k in 0..48 { h[k] = digs[dOff + k] }
+                    append(mut &newPtrs, fmt.BlockPtr{
+                        zoneId: baseLoc.zoneId, offsetInZone: baseLoc.offsetInZone + u32(i * allocStep),
+                        physLen: physLen, rawLen: u32(blockLen),
+                        mountEpoch: mEp, keyEpoch: keyEpoch, txgId: txg, blockSeq: firstSeq + u32(idx),
+                        flags: flags, subStream: fmt.STREAM_DATA, reserved: byte(0), sha384: h,
+                    })
+                }
+                done += take
+                continue
+            }
+            None {}
+        }
+
+        // Open next active zone with 1-block allocSpace, then loop back to O(1) contig bump
+        let rm = fmt.RmapEntry{
+            objId: objId, keyOffset: firstBlkStart + u64(done) * u64(blockLen),
+            slotOff: u32(0), physLen: u32(0), rawLen: u32(blockLen),
+            keyType: fmt.KEY_EXTENT, flags: byte(0), reserved16: u16(0),
+        }
+        var loc = lzone.AllocLoc{ zoneId: u32(0), devId: u32(0), physOffset: u64(0), offsetInZone: u32(0), allocBytes: u32(0) }
+        match p.zt.allocSpace(dsId, slab, temp, fmt.ZONE_FLAG_DATA, physLen, txg, false, Some(rm)) {
+            Ok(l) { loc = l }
+            Err(e) {
+                for prev in &newPtrs { p.zt.markExtentDead(prev) }
+                p.datasets[dsIdx].rootBtreePtr = savedRoot
+                p.datasets[dsIdx].usedExclusiveBytes = savedUsed
+                p.dsBtreeCaches[dsIdx].rollbackDeadTo(savedDead)
+                p.dsBtreeCaches[dsIdx].restoreProtectedDirty(savedProt)
+                return Err(e)
+            }
+        }
+        match p.worker.writeSealedOutToDevs(mut &p.devs, loc.devId, loc.physOffset, int(loc.allocBytes), done, 1) {
+            Ok(_) {}
+            Err(e) {
+                let failBp = fmt.BlockPtr{
+                    zoneId: loc.zoneId, offsetInZone: loc.offsetInZone, physLen: physLen, rawLen: u32(blockLen),
+                    mountEpoch: mEp, keyEpoch: keyEpoch, txgId: txg, blockSeq: firstSeq + u32(done),
+                    flags: flags, subStream: fmt.STREAM_DATA, reserved: byte(0), sha384: [byte(0); 48],
+                }
+                p.zt.markExtentDead(&failBp)
+                for prev in &newPtrs { p.zt.markExtentDead(prev) }
+                p.datasets[dsIdx].rootBtreePtr = savedRoot
+                p.datasets[dsIdx].usedExclusiveBytes = savedUsed
+                p.dsBtreeCaches[dsIdx].rollbackDeadTo(savedDead)
+                p.dsBtreeCaches[dsIdx].restoreProtectedDirty(savedProt)
+                return Err(e)
+            }
+        }
+        var h: [48]byte = [byte(0); 48]
+        let dOff = done * 48
+        for k in 0..48 { h[k] = digs[dOff + k] }
+        append(mut &newPtrs, fmt.BlockPtr{
+            zoneId: loc.zoneId, offsetInZone: loc.offsetInZone, physLen: physLen, rawLen: u32(blockLen),
+            mountEpoch: mEp, keyEpoch: keyEpoch, txgId: txg, blockSeq: firstSeq + u32(done),
+            flags: flags, subStream: fmt.STREAM_DATA, reserved: byte(0), sha384: h,
+        })
+        done += 1
+    }
+
+    match btree.treeUpsertSortedExtents(
+        mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr,
+        dsId, txg, objId, firstBlkStart, u64(blockLen), &newPtrs, false
+    ) {
+        Ok(nr) { p.datasets[dsIdx].rootBtreePtr = nr }
+        Err(e) {
+            for prev in &newPtrs { p.zt.markExtentDead(prev) }
+            p.datasets[dsIdx].rootBtreePtr = savedRoot
+            p.datasets[dsIdx].usedExclusiveBytes = savedUsed
+            p.dsBtreeCaches[dsIdx].rollbackDeadTo(savedDead)
+            p.dsBtreeCaches[dsIdx].restoreProtectedDirty(savedProt)
+            return Err(e)
+        }
+    }
+    accountQuotaAdd(mut &p, dsIdx, estAdd)
+    p.dsBtreeCaches[dsIdx].restoreProtectedDirty(savedProt)
+    return Ok(Unit{})
+}
+
+/// Zero-copy 2-vCPU overlapped streaming flush directly from contiguous `PageCache` slots:
+///   1. Copies ONLY upper half [mid..count) directly from PageCache -> Worker ArenaBuf and launches Core 1.
+///   2. Core 0 copies ONLY lower half [0..mid) -> scratch, seals it, AND allocates/writes it into `wbBuf`
+///      (including any 2 MiB `BLK_BATCH` DMA flush!) WHILE Core 1 is still sealing upper half in parallel!
+///   3. Core 0 harvests Core 1 (~0 us wait!) and writes upper half DIRECTLY from `worker.sealBuf` -> `wbBuf`
+///      (zero copy into `batchPackBuf`!), then bulk-inserts all `count` extents into the CoW B+tree!
+pub fn (p: mut &LexFsPool) writeContigAppendFromPageCache(
+    dsIdx: int,
+    objId: u64,
+    firstBlkStart: u64,
+    pc: &lcache.PageCache,
+    firstSlot: int,
+    blockLen: int,
+    count: int,
+    scratch: mut &[byte],
+    updateInodeSizeTo: u64
+): Result[bool, fmt.LexFsError] {
+    if !p.writable || p.datasets[dsIdx].readOnly { return Err(fmt.LexFsError.ReadOnly) }
+    if !p.worker.active || p.worker.sealInFlight || p.worker.ubInFlight ||
+        p.datasets[dsIdx].mode == fmt.MODE_CAS || count < 16 || blockLen <= 0 ||
+        (blockLen & 4095) != 0 || count * blockLen < 262144 {
+        return Ok(false)
+    }
+    let mid = ((count / 2) / 8) * 8
+    let rem = count - mid
+    if mid < 8 || rem < 8 || mid * blockLen > len(scratch) { return Ok(false) }
+
+    let physLenInt = blockLen + fmt.GCM_TAG_SIZE
+    let physLen = u32(physLenInt)
+    let totalPlainBytes = u64(count) * u64(blockLen)
+    let estAdd = u64(count) * u64(physLenInt)
+    try checkDatasetQuota(&p.datasets[dsIdx], estAdd)
+
+    // Ensure no AEAD epoch boundary falls inside this batch
+    if len(p.dsCryptos[dsIdx].curDek) != 32 ||
+        p.dsCryptos[dsIdx].blocksInEpoch + u64(count) > p.dsCryptos[dsIdx].maxBlocksPerEpoch ||
+        p.dsCryptos[dsIdx].bytesInEpoch + totalPlainBytes > p.dsCryptos[dsIdx].maxBytesPerEpoch ||
+        u64(p.dsCryptos[dsIdx].nextBlockSeq) + u64(count) >= u64(0xfffffffe) {
+        return Ok(false)
+    }
+
+    let nextTxg = p.txg + u64(1)
+    let flags = fmt.BP_FLAG_ENCRYPTED
+    let baseSeq = p.dsCryptos[dsIdx].nextBlockSeq
+    let curEp = p.dsCryptos[dsIdx].keyEpoch
+    let mEp = p.dsCryptos[dsIdx].mountEpoch
+    let nonceHi = (u64(fmt.STREAM_DATA & byte(7)) << 60) | (nextTxg & u64(0x0fffffffffffffff))
+    var aad: [60]byte = [byte(0); 60]
+    lcrypto.fillBlockAad(
+        mut &aad[..], &p.dsCryptos[dsIdx].entityUuid[..], p.dsCryptos[dsIdx].leaseGen,
+        mEp, curEp, nextTxg, u32(0), fmt.STREAM_DATA, u32(blockLen), flags
+    )
+
+    let pgsPerBlk = blockLen / 4096
+    // 1. Copy ONLY upper half [mid..count) directly PageCache -> worker.sealBuf & launch Core 1!
+    let launched = p.worker.startSealBatchFromPageCache(
+        pc, firstSlot + mid * pgsPerBlk,
+        &p.dsCryptos[dsIdx].curDek, &p.dsCryptos[dsIdx].curDekHash16[..],
+        nonceHi, &aad[..], baseSeq + u32(mid), blockLen, rem, true
+    )
+    if !launched { return Ok(false) }
+
+    // 2. Copy lower half [0..mid) directly PageCache -> scratch & quick compressibility check
+    let lowBytes = mid * blockLen
+    pc.copyOutFromSlot(firstSlot, mut &scratch, 0, lowBytes)
+    for bi in 0..mid {
+        let s = bi * blockLen
+        if btree.checkLikelyCompressible(&scratch[s..s + blockLen]) {
+            let _ = p.worker.waitSealBatch()
+            return Ok(false)
+        }
+    }
+
+    // Reserve all `count` sequences deterministically
+    p.dsCryptos[dsIdx].nextBlockSeq = baseSeq + u32(count)
+    p.dsCryptos[dsIdx].blocksInEpoch = p.dsCryptos[dsIdx].blocksInEpoch + u64(count)
+    p.dsCryptos[dsIdx].bytesInEpoch = p.dsCryptos[dsIdx].bytesInEpoch + totalPlainBytes
+
+    let midLanes = ((mid + 7) / 8) * 8
+    let lowBufNeed = midLanes * physLenInt
+    if len(p.dsCryptos[dsIdx].batchPackBuf) < lowBufNeed {
+        p.dsCryptos[dsIdx].batchPackBuf = array(lowBufNeed, byte(0))
+    }
+
+    // Core 0 seals lower half [0..mid) IN PARALLEL with Core 1 sealing [mid..count)!
+    var nonce: [12]byte = [byte(0); 12]
+    fmt.putU64LE(mut &nonce[..], 0, nonceHi)
+    var tag: [16]byte = [byte(0); 16]
+    for i in 0..mid {
+        let seq = baseSeq + u32(i)
+        fmt.putU32LE(mut &nonce[..], 8, seq)
+        fmt.putU32LE(mut &aad[..], 48, seq)
+        let sOff = i * blockLen
+        let pOff = i * physLenInt
+        match p.dsCryptos[dsIdx].curGcm.seal(&nonce[..], &aad[..], &scratch[sOff..sOff + blockLen], mut &p.dsCryptos[dsIdx].batchPackBuf[pOff..pOff + blockLen], mut &tag[..]) {
+            Ok(_) {}
+            Err(_) {
+                let _ = p.worker.waitSealBatch()
+                return Err(fmt.LexFsError.CorruptAuth)
+            }
+        }
+        for t in 0..16 { p.dsCryptos[dsIdx].batchPackBuf[pOff + blockLen + t] = tag[t] }
+    }
+    let lowDigs = chash.sha384Chunks(&p.dsCryptos[dsIdx].batchPackBuf[0..lowBufNeed], physLenInt)
+    if p.dsCryptos[dsIdx].oracle.isEnabled() {
+        for i in 0..count {
+            let seq = baseSeq + u32(i)
+            fmt.putU32LE(mut &nonce[..], 8, seq)
+            p.dsCryptos[dsIdx].oracle.logNonce(&p.dsCryptos[dsIdx].curDekHash16[..], &nonce[..], curEp, nextTxg, seq)
+        }
+    }
+
+    // Snapshot for atomic C6 rollback
+    let savedRoot = p.datasets[dsIdx].rootBtreePtr
+    let savedUsed = p.datasets[dsIdx].usedExclusiveBytes
+    let savedDead = p.dsBtreeCaches[dsIdx].deadSnapshot()
+    let savedProt = p.dsBtreeCaches[dsIdx].protectDirty()
+
+    let dsId = p.datasets[dsIdx].datasetId
+    let temp = p.datasets[dsIdx].temperature
+    let slab = fmt.slabSizeForPayload(physLenInt, p.datasets[dsIdx].blockSize)
+    var newPtrs: []fmt.BlockPtr = withCapacity(count)
+
+    // 3. Allocate & write lower half [0..mid) to `wbBuf` (and kick 2 MiB `BLK_BATCH` if full!)
+    //    WHILE Core 1 is STILL finishing upper half [mid..count)!
+    var done = 0
+    while done < mid {
+        let want = mid - done
+        match p.zt.tryAllocSpaceContigUpTo(dsId, slab, temp, fmt.ZONE_FLAG_DATA, physLen, want, objId, firstBlkStart + u64(done) * u64(blockLen), u32(blockLen)) {
+            Some(ca) {
+                let take = ca.count
+                let baseLoc = ca.loc
+                let allocStep = int(baseLoc.allocBytes)
+                let srcStart = done * physLenInt
+                match p.devs.writeBatchPadded(baseLoc.devId, baseLoc.physOffset, &p.dsCryptos[dsIdx].batchPackBuf[srcStart..srcStart + take * physLenInt], physLenInt, allocStep, take) {
+                    Ok(_) {}
+                    Err(e) {
+                        let _ = p.worker.waitSealBatch()
+                        for i in 0..take {
+                            let idx = done + i
+                            let failBp = fmt.BlockPtr{
+                                zoneId: baseLoc.zoneId, offsetInZone: baseLoc.offsetInZone + u32(i * allocStep),
+                                physLen: physLen, rawLen: u32(blockLen), mountEpoch: mEp, keyEpoch: curEp,
+                                txgId: nextTxg, blockSeq: baseSeq + u32(idx), flags: flags,
+                                subStream: fmt.STREAM_DATA, reserved: byte(0), sha384: [byte(0); 48],
+                            }
+                            p.zt.markExtentDead(&failBp)
+                        }
+                        for prev in &newPtrs { p.zt.markExtentDead(prev) }
+                        p.datasets[dsIdx].rootBtreePtr = savedRoot
+                        p.datasets[dsIdx].usedExclusiveBytes = savedUsed
+                        p.dsBtreeCaches[dsIdx].rollbackDeadTo(savedDead)
+                        p.dsBtreeCaches[dsIdx].restoreProtectedDirty(savedProt)
+                        return Err(e)
+                    }
+                }
+                for i in 0..take {
+                    let idx = done + i
+                    var h: [48]byte = [byte(0); 48]
+                    let dOff = idx * 48
+                    for k in 0..48 { h[k] = lowDigs[dOff + k] }
+                    append(mut &newPtrs, fmt.BlockPtr{
+                        zoneId: baseLoc.zoneId, offsetInZone: baseLoc.offsetInZone + u32(i * allocStep),
+                        physLen: physLen, rawLen: u32(blockLen), mountEpoch: mEp, keyEpoch: curEp,
+                        txgId: nextTxg, blockSeq: baseSeq + u32(idx), flags: flags,
+                        subStream: fmt.STREAM_DATA, reserved: byte(0), sha384: h,
+                    })
+                }
+                done += take
+                continue
+            }
+            None {}
+        }
+        let rm = fmt.RmapEntry{
+            objId: objId, keyOffset: firstBlkStart + u64(done) * u64(blockLen),
+            slotOff: u32(0), physLen: u32(0), rawLen: u32(blockLen),
+            keyType: fmt.KEY_EXTENT, flags: byte(0), reserved16: u16(0),
+        }
+        var loc = lzone.AllocLoc{ zoneId: u32(0), devId: u32(0), physOffset: u64(0), offsetInZone: u32(0), allocBytes: u32(0) }
+        match p.zt.allocSpace(dsId, slab, temp, fmt.ZONE_FLAG_DATA, physLen, nextTxg, false, Some(rm)) {
+            Ok(l) { loc = l }
+            Err(e) {
+                let _ = p.worker.waitSealBatch()
+                for prev in &newPtrs { p.zt.markExtentDead(prev) }
+                p.datasets[dsIdx].rootBtreePtr = savedRoot
+                p.datasets[dsIdx].usedExclusiveBytes = savedUsed
+                p.dsBtreeCaches[dsIdx].rollbackDeadTo(savedDead)
+                p.dsBtreeCaches[dsIdx].restoreProtectedDirty(savedProt)
+                return Err(e)
+            }
+        }
+        let pOff = done * physLenInt
+        match p.devs.writeAtPadded(loc.devId, loc.physOffset, &p.dsCryptos[dsIdx].batchPackBuf[pOff..pOff + physLenInt], int(loc.allocBytes)) {
+            Ok(_) {}
+            Err(e) {
+                let _ = p.worker.waitSealBatch()
+                let failBp = fmt.BlockPtr{
+                    zoneId: loc.zoneId, offsetInZone: loc.offsetInZone, physLen: physLen, rawLen: u32(blockLen),
+                    mountEpoch: mEp, keyEpoch: curEp, txgId: nextTxg, blockSeq: baseSeq + u32(done),
+                    flags: flags, subStream: fmt.STREAM_DATA, reserved: byte(0), sha384: [byte(0); 48],
+                }
+                p.zt.markExtentDead(&failBp)
+                for prev in &newPtrs { p.zt.markExtentDead(prev) }
+                p.datasets[dsIdx].rootBtreePtr = savedRoot
+                p.datasets[dsIdx].usedExclusiveBytes = savedUsed
+                p.dsBtreeCaches[dsIdx].rollbackDeadTo(savedDead)
+                p.dsBtreeCaches[dsIdx].restoreProtectedDirty(savedProt)
+                return Err(e)
+            }
+        }
+        var h: [48]byte = [byte(0); 48]
+        let dOff = done * 48
+        for k in 0..48 { h[k] = lowDigs[dOff + k] }
+        append(mut &newPtrs, fmt.BlockPtr{
+            zoneId: loc.zoneId, offsetInZone: loc.offsetInZone, physLen: physLen, rawLen: u32(blockLen),
+            mountEpoch: mEp, keyEpoch: curEp, txgId: nextTxg, blockSeq: baseSeq + u32(done),
+            flags: flags, subStream: fmt.STREAM_DATA, reserved: byte(0), sha384: h,
+        })
+        done += 1
+    }
+
+    // 4. Harvest Core 1's upper half [mid..count) & write DIRECTLY from `worker.sealBuf` -> `wbBuf`!
+    if !p.worker.waitSealBatch() {
+        for prev in &newPtrs { p.zt.markExtentDead(prev) }
+        p.datasets[dsIdx].rootBtreePtr = savedRoot
+        p.datasets[dsIdx].usedExclusiveBytes = savedUsed
+        p.dsBtreeCaches[dsIdx].rollbackDeadTo(savedDead)
+        p.dsBtreeCaches[dsIdx].restoreProtectedDirty(savedProt)
+        return Err(fmt.LexFsError.CorruptAuth)
+    }
+    var hiDigs = array(rem * 48, byte(0))
+    if !p.worker.copySealedDigests(mut &hiDigs) {
+        for prev in &newPtrs { p.zt.markExtentDead(prev) }
+        p.datasets[dsIdx].rootBtreePtr = savedRoot
+        p.datasets[dsIdx].usedExclusiveBytes = savedUsed
+        p.dsBtreeCaches[dsIdx].rollbackDeadTo(savedDead)
+        p.dsBtreeCaches[dsIdx].restoreProtectedDirty(savedProt)
+        return Err(fmt.LexFsError.CorruptAuth)
+    }
+
+    var hiDone = 0
+    while hiDone < rem {
+        let want = rem - hiDone
+        let globalIdx = mid + hiDone
+        match p.zt.tryAllocSpaceContigUpTo(dsId, slab, temp, fmt.ZONE_FLAG_DATA, physLen, want, objId, firstBlkStart + u64(globalIdx) * u64(blockLen), u32(blockLen)) {
+            Some(ca) {
+                let take = ca.count
+                let baseLoc = ca.loc
+                let allocStep = int(baseLoc.allocBytes)
+                match p.worker.writeSealedOutToDevs(mut &p.devs, baseLoc.devId, baseLoc.physOffset, allocStep, hiDone, take) {
+                    Ok(_) {}
+                    Err(e) {
+                        for i in 0..take {
+                            let gIdx = globalIdx + i
+                            let failBp = fmt.BlockPtr{
+                                zoneId: baseLoc.zoneId, offsetInZone: baseLoc.offsetInZone + u32(i * allocStep),
+                                physLen: physLen, rawLen: u32(blockLen), mountEpoch: mEp, keyEpoch: curEp,
+                                txgId: nextTxg, blockSeq: baseSeq + u32(gIdx), flags: flags,
+                                subStream: fmt.STREAM_DATA, reserved: byte(0), sha384: [byte(0); 48],
+                            }
+                            p.zt.markExtentDead(&failBp)
+                        }
+                        for prev in &newPtrs { p.zt.markExtentDead(prev) }
+                        p.datasets[dsIdx].rootBtreePtr = savedRoot
+                        p.datasets[dsIdx].usedExclusiveBytes = savedUsed
+                        p.dsBtreeCaches[dsIdx].rollbackDeadTo(savedDead)
+                        p.dsBtreeCaches[dsIdx].restoreProtectedDirty(savedProt)
+                        return Err(e)
+                    }
+                }
+                for i in 0..take {
+                    let gIdx = globalIdx + i
+                    var h: [48]byte = [byte(0); 48]
+                    let dOff = (hiDone + i) * 48
+                    for k in 0..48 { h[k] = hiDigs[dOff + k] }
+                    append(mut &newPtrs, fmt.BlockPtr{
+                        zoneId: baseLoc.zoneId, offsetInZone: baseLoc.offsetInZone + u32(i * allocStep),
+                        physLen: physLen, rawLen: u32(blockLen), mountEpoch: mEp, keyEpoch: curEp,
+                        txgId: nextTxg, blockSeq: baseSeq + u32(gIdx), flags: flags,
+                        subStream: fmt.STREAM_DATA, reserved: byte(0), sha384: h,
+                    })
+                }
+                hiDone += take
+                continue
+            }
+            None {}
+        }
+        let rm = fmt.RmapEntry{
+            objId: objId, keyOffset: firstBlkStart + u64(globalIdx) * u64(blockLen),
+            slotOff: u32(0), physLen: u32(0), rawLen: u32(blockLen),
+            keyType: fmt.KEY_EXTENT, flags: byte(0), reserved16: u16(0),
+        }
+        var loc = lzone.AllocLoc{ zoneId: u32(0), devId: u32(0), physOffset: u64(0), offsetInZone: u32(0), allocBytes: u32(0) }
+        match p.zt.allocSpace(dsId, slab, temp, fmt.ZONE_FLAG_DATA, physLen, nextTxg, false, Some(rm)) {
+            Ok(l) { loc = l }
+            Err(e) {
+                for prev in &newPtrs { p.zt.markExtentDead(prev) }
+                p.datasets[dsIdx].rootBtreePtr = savedRoot
+                p.datasets[dsIdx].usedExclusiveBytes = savedUsed
+                p.dsBtreeCaches[dsIdx].rollbackDeadTo(savedDead)
+                p.dsBtreeCaches[dsIdx].restoreProtectedDirty(savedProt)
+                return Err(e)
+            }
+        }
+        match p.worker.writeSealedOutToDevs(mut &p.devs, loc.devId, loc.physOffset, int(loc.allocBytes), hiDone, 1) {
+            Ok(_) {}
+            Err(e) {
+                let failBp = fmt.BlockPtr{
+                    zoneId: loc.zoneId, offsetInZone: loc.offsetInZone, physLen: physLen, rawLen: u32(blockLen),
+                    mountEpoch: mEp, keyEpoch: curEp, txgId: nextTxg, blockSeq: baseSeq + u32(globalIdx),
+                    flags: flags, subStream: fmt.STREAM_DATA, reserved: byte(0), sha384: [byte(0); 48],
+                }
+                p.zt.markExtentDead(&failBp)
+                for prev in &newPtrs { p.zt.markExtentDead(prev) }
+                p.datasets[dsIdx].rootBtreePtr = savedRoot
+                p.datasets[dsIdx].usedExclusiveBytes = savedUsed
+                p.dsBtreeCaches[dsIdx].rollbackDeadTo(savedDead)
+                p.dsBtreeCaches[dsIdx].restoreProtectedDirty(savedProt)
+                return Err(e)
+            }
+        }
+        var h: [48]byte = [byte(0); 48]
+        let dOff = hiDone * 48
+        for k in 0..48 { h[k] = hiDigs[dOff + k] }
+        append(mut &newPtrs, fmt.BlockPtr{
+            zoneId: loc.zoneId, offsetInZone: loc.offsetInZone, physLen: physLen, rawLen: u32(blockLen),
+            mountEpoch: mEp, keyEpoch: curEp, txgId: nextTxg, blockSeq: baseSeq + u32(globalIdx),
+            flags: flags, subStream: fmt.STREAM_DATA, reserved: byte(0), sha384: h,
+        })
+        hiDone += 1
+    }
+
+    match btree.treeUpsertSortedExtents(
+        mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr,
+        dsId, nextTxg, objId, firstBlkStart, u64(blockLen), &newPtrs, false
+    ) {
+        Ok(nr) { p.datasets[dsIdx].rootBtreePtr = nr }
+        Err(e) {
+            for prev in &newPtrs { p.zt.markExtentDead(prev) }
+            p.datasets[dsIdx].rootBtreePtr = savedRoot
+            p.datasets[dsIdx].usedExclusiveBytes = savedUsed
+            p.dsBtreeCaches[dsIdx].rollbackDeadTo(savedDead)
+            p.dsBtreeCaches[dsIdx].restoreProtectedDirty(savedProt)
+            return Err(e)
+        }
+    }
+    accountQuotaAdd(mut &p, dsIdx, estAdd)
+    if updateInodeSizeTo > u64(0) {
+        match p.updateInodeSize(dsIdx, objId, updateInodeSizeTo) {
+            Ok(_) {}
+            Err(e) {
+                p.datasets[dsIdx].rootBtreePtr = savedRoot
+                p.datasets[dsIdx].usedExclusiveBytes = savedUsed
+                p.dsBtreeCaches[dsIdx].rollbackDeadTo(savedDead)
+                p.dsBtreeCaches[dsIdx].restoreProtectedDirty(savedProt)
+                return Err(e)
+            }
+        }
+    }
+    p.dsBtreeCaches[dsIdx].restoreProtectedDirty(savedProt)
+    return Ok(true)
+}
+
+pub fn (p: mut &LexFsPool) updateInodeSize(dsIdx: int, objId: u64, newSize: u64): Result[Unit, fmt.LexFsError] {
+    if !p.writable || p.datasets[dsIdx].readOnly { return Err(fmt.LexFsError.ReadOnly) }
+    var ino = try p.getInode(dsIdx, objId)
+    if newSize > ino.size { ino.size = newSize }
+    ino.inlineData = []
+    ino.mtimeSec = nowSec()
+    ino.ctimeSec = ino.mtimeSec
+    return putInode(mut &p, dsIdx, &ino, false)
+}
+
 pub fn (p: mut &LexFsPool) writeInodeNoZil(
     dsIdx: int,
     objId: u64,
@@ -2403,10 +2945,10 @@ fn (p: mut &LexFsPool) writeInodeEx(
         let chunkMax = bsInt - inBlkOff
         let take = if len(data) - srcPos < chunkMax { len(data) - srcPos } else { chunkMax }
 
-        // Batch fast path: >= 3 contiguous aligned full incompressible blocks -> 8-way AVX-512 SHA-384 + 0 copy!
+        // Batch fast path: >= 3 contiguous aligned full incompressible blocks -> 2-vCPU parallel VAES512 + 8-way AVX-512 SHA-384!
         if !isCas && inBlkOff == 0 && take == bsInt && (len(data) - srcPos) >= bsInt * 3 {
             var batchCnt = (len(data) - srcPos) / bsInt
-            if batchCnt > 16 { batchCnt = 16 }
+            if batchCnt > 64 { batchCnt = 64 }
             var allIncomp = true
             if tryCompress {
                 for bi in 0..batchCnt {
@@ -2462,7 +3004,7 @@ fn (p: mut &LexFsPool) writeInodeEx(
                 }
                 var newPtrs: []fmt.BlockPtr = []
                 match btree.encryptWriteBlocksBatch(
-                    mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx],
+                    mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx], mut &p.worker,
                     p.datasets[dsIdx].datasetId, p.datasets[dsIdx].blockSize, p.datasets[dsIdx].temperature,
                     fmt.ZONE_FLAG_DATA, byte(0), fmt.STREAM_DATA, p.txg + u64(1),
                     u16(0), false, objId, blkStart, data, srcPos, bsInt, batchCnt
@@ -2476,24 +3018,21 @@ fn (p: mut &LexFsPool) writeInodeEx(
                         return Err(e)
                     }
                 }
-                for bi in 0..batchCnt {
-                    let bStart = blkStart + u64(bi) * bs
-                    let ek = fmt.BTreeKey{ objId: objId, keyType: fmt.KEY_EXTENT, offset: bStart }
-                    let ev = fmt.ExtentVal{ ptr: newPtrs[bi], logicalLen: u32(bsInt), flags: u32(0) }
-                    match btree.treeUpsert(
-                        mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr,
-                        p.datasets[dsIdx].datasetId, p.txg + u64(1), &ek, fmt.encodeExtentVal(&ev), false
-                    ) {
-                        Ok(nr) { p.datasets[dsIdx].rootBtreePtr = nr }
-                        Err(e) {
-                            for remI in bi..batchCnt { p.zt.markExtentDead(&newPtrs[remI]) }
-                            p.datasets[dsIdx].rootBtreePtr = savedRoot
-                            p.datasets[dsIdx].usedExclusiveBytes = savedUsed
-                            p.dsBtreeCaches[dsIdx].rollbackDeadTo(savedDead)
-                            p.dsBtreeCaches[dsIdx].restoreProtectedDirty(savedProt)
-                            return Err(e)
-                        }
+                match btree.treeUpsertSortedExtents(
+                    mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr,
+                    p.datasets[dsIdx].datasetId, p.txg + u64(1), objId, blkStart, bs, &newPtrs, false
+                ) {
+                    Ok(nr) { p.datasets[dsIdx].rootBtreePtr = nr }
+                    Err(e) {
+                        for remI in 0..batchCnt { p.zt.markExtentDead(&newPtrs[remI]) }
+                        p.datasets[dsIdx].rootBtreePtr = savedRoot
+                        p.datasets[dsIdx].usedExclusiveBytes = savedUsed
+                        p.dsBtreeCaches[dsIdx].rollbackDeadTo(savedDead)
+                        p.dsBtreeCaches[dsIdx].restoreProtectedDirty(savedProt)
+                        return Err(e)
                     }
+                }
+                for bi in 0..batchCnt {
                     accountQuotaAdd(mut &p, dsIdx, u64(newPtrs[bi].physLen))
                     if !oldPtrs[bi].isNull() {
                         if (oldPtrs[bi].flags & fmt.BP_FLAG_CAS_BLOCK) != u16(0) {
