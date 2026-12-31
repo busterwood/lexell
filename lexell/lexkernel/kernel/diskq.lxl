@@ -34,7 +34,9 @@ pub const LONE_BYTES: u64 = 524288
 const SHORT_BYTES: u64 = 16384           // 32 such are LONE_BYTES: only longer ones are added up
 pub const ORDERED_AHEAD: int = 28       // ordered ones with the server at once, of its 32 places
 pub const PIECE: int = 64                // pick(): PIECE + c is the next piece of slot c
-const NONE: u32 = 0xffff_ffff            // no candidate here
+const NONE: u64 = 0xffff_ffff_ffff_ffff  // no candidate here
+pub const MAX_TEAMS: int = 256
+pub const MAX_ORGS: int  = 64
 // While other teams use the server, one with more than this written and not on the device yet writes it
 // out in its next write, so that no one else's sync has to do it for them.
 pub const UNWRITTEN_MAX: u64 = 2097152
@@ -46,27 +48,38 @@ pub type TeamAcct = value record {
     pub id: u16
     pub share: u16
     pub pct: u16
+    pub orgId: u16
     pub used: bool
     pub lastTick: u32
     pub urgEpoch: u32
-    pub vt: u64                          // among teams
+    pub vt: u64                          // among teams (within org when orgId != 0)
     pub urg: u64                         // urgent time lately, within the allowance
     pub classV: u64                      // the present among the team's classes
     pub cvt: [4]u64
     pub unwritten: u64                   // bytes it has written since the last sync
 }
 
+pub type OrgAcct = value record {
+    pub id: u16
+    pub share: u16
+    pub used: bool
+    pub lastTick: u32
+    pub vt: u64
+    pub teamPresent: u64
+}
+
 pub type Acct = value record {
-    pub present: u64                     // virtual time of the team served last
+    pub present: u64                     // virtual time of the team/org served last
     pub total: u64                       // time the server has given lately
     pub totalEpoch: u32
     pub lastMs: u32                      // when something was last charged
     pub dirty: bool                      // has a team something unwritten?
     pub asked: u32                       // syncs answered together, not yet charged ...
     pub syncUs: u64                      // ... and the time they took
-    pub askTag: [32]u32                  // who asked for them
+    pub askTag: [32]u64                  // who asked for them
     pub cfgSig: u64                      // of the grants the accounts were weighed by
-    pub teams: [64]TeamAcct
+    pub orgs: [64]OrgAcct
+    pub teams: [256]TeamAcct
 }
 
 // The time in ms, where something is charged.
@@ -82,23 +95,35 @@ fn recent(core: &tcb.CoreLocal, at: u64): bool {
     return at != 0 && core.lastTsc -% at < RECENT * core.tscPerMs
 }
 
-fn tagOfTask(c: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int): u32 {
-    if idx < 0 || idx >= int(c.tcbCap) { return u32(wlm.QOS_INTERACTIVE) << lexfs.TAG_CLS_SHIFT }
+fn tagOfTask(c: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int): u64 {
+    if idx < 0 || idx >= int(c.tcbCap) { return u64(wlm.QOS_INTERACTIVE) << lexfs.TAG_CLS_SHIFT }
     // Without a copy of the whole context for a boot task.
-    var team = if idx >= tcb.BOOT_TCBS { c.getServiceCtx(pm, idx).teamId }
-               else if c.serviceCtxPhys == 0 { u16(0) }
-               else { pm.sliceMut[tcb.ServiceCtx](c.serviceCtxPhys, tcb.BOOT_TCBS)[idx].teamId }
-    if team == 0 {
-        let org = cold.getOrgId(c, pm, idx)
-        if org != 0 {
-            team = u16(0x8000) | u16(org & u32(0x7fff))
+    var team: u16 = 0
+    var org: u16 = 0
+    if idx >= tcb.BOOT_TCBS {
+        let sc = c.getServiceCtx(pm, idx)
+        team = sc.teamId
+        org = sc.orgId
+    } else if c.serviceCtxPhys != 0 {
+        let sc = pm.sliceMut[tcb.ServiceCtx](c.serviceCtxPhys, tcb.BOOT_TCBS)[idx]
+        team = sc.teamId
+        org = sc.orgId
+    }
+    if org == 0 {
+        let coldOrg = cold.getOrgId(c, pm, idx)
+        if coldOrg != 0 {
+            org = u16(coldOrg & u32(0xffff))
+            if org == 0 { org = u16(1) }
         }
     }
-    var cls = u32(c.tcbPtrRo(idx)[0].enclave.qosClass)
-    if cls > u32(wlm.QOS_BATCH_BG) { cls = u32(wlm.QOS_BATCH_BG) }
-    // A team is never in the critical class.
-    if cls == u32(wlm.QOS_CRITICAL_SYS) && team != 0 { cls = u32(wlm.QOS_LATENCY_SLA) }
-    return u32(team) | (cls << lexfs.TAG_CLS_SHIFT)
+    if team == 0 && org != 0 {
+        team = u16(0x8000) | (org & u16(0x7fff))
+    }
+    var cls = u64(c.tcbPtrRo(idx)[0].enclave.qosClass)
+    if cls > u64(wlm.QOS_BATCH_BG) { cls = u64(wlm.QOS_BATCH_BG) }
+    // A team/org tenant is never in the critical class.
+    if cls == u64(wlm.QOS_CRITICAL_SYS) && (team != 0 || org != 0) { cls = u64(wlm.QOS_LATENCY_SLA) }
+    return u64(team) | (cls << lexfs.TAG_CLS_SHIFT) | (u64(org) << lexfs.TAG_ORG_SHIFT)
 }
 
 // Locks are taken and released in the order asked, whoever asks: a lock that a close or an
@@ -109,9 +134,9 @@ fn ordered(kind: byte): bool {
            kind == lexfs.REQ_PROC_EXIT
 }
 
-// The team and class of who asks, from its own task: never from anything a program passes.
-fn tagFor(core: &tcb.CoreLocal, pm: arch.PhysMapper, req: &lexfs.LexFsReq, tcbIdx: byte, proxyMeta: u64): u32 {
-    let system = u32(wlm.QOS_INTERACTIVE) << lexfs.TAG_CLS_SHIFT
+// The team, org, and class of who asks, from its own task: never from anything a program passes.
+fn tagFor(core: &tcb.CoreLocal, pm: arch.PhysMapper, req: &lexfs.LexFsReq, tcbIdx: byte, proxyMeta: u64): u64 {
+    let system = u64(wlm.QOS_INTERACTIVE) << lexfs.TAG_CLS_SHIFT
     if req.reqKind == lexfs.REQ_PROC_EXIT { return system | lexfs.TAG_KERNEL }
     if req.proxyCorePlus1 != 0 {
         let sender = int(req.proxyCorePlus1) - 1
@@ -137,11 +162,13 @@ pub fn push(
     if !fs.pushWaiter(mut &core.pool, pm, req, tcbIdx, clientGen, proxyMeta, tag) { return false }
     if (tag & lexfs.TAG_KERNEL) == 0 {
         let cs = mut &pm.sliceMut[lexfs.LexFsChanState](fs.chanPagesPhys, 1)[0]
-        let key = (tag & 0x3ffff) + 1
+        let key = (tag & u64(0xffff_0003_ffff)) + u64(1)
         if cs.share.lastKey != key {
             if cs.share.lastKey != 0 && recent(core, cs.share.lastKeyTsc) {
                 cs.share.contendedTsc = core.lastTsc
-                if ((cs.share.lastKey - 1) & 0xffff) != (tag & 0xffff) {
+                let prevTeamOrg = (cs.share.lastKey - u64(1)) & u64(0xffff_0000_ffff)
+                let curTeamOrg  = tag & u64(0xffff_0000_ffff)
+                if prevTeamOrg != curTeamOrg {
                     cs.share.teamsTsc = core.lastTsc
                     // What each team has unwritten is counted from here on, queue or not.
                     if cs.share.acctPhys == 0 {
@@ -234,10 +261,29 @@ pub fn grantsSig(core: &tcb.CoreLocal, pm: arch.PhysMapper): u64 {
         let n = if int(st[0].cfgN) > txq.CFG_MAX { txq.CFG_MAX } else { int(st[0].cfgN) }
         for k in 0..n {
             let c = st[0].cfg[k]
-            sig = sig *% 1099511628211 +% (u64(c.team) | (u64(c.share) << 16) | (u64(c.pct) << 32))
+            sig = sig *% 1099511628211 +% (u64(c.team) | (u64(c.share) << 16) | (u64(c.pct) << 32) | (u64(c.orgId) << 48))
+        }
+        let no = if int(st[0].orgCfgN) > txq.ORG_CFG_MAX { txq.ORG_CFG_MAX } else { int(st[0].orgCfgN) }
+        for k in 0..no {
+            let oc = st[0].orgCfg[k]
+            sig = sig *% 1099511628211 +% (u64(oc.orgId) | (u64(oc.share) << 16))
         }
     }
     return if sig == 0 { u64(1) } else { sig }
+}
+
+pub fn weighOrg(core: &tcb.CoreLocal, pm: arch.PhysMapper, orgId: u16): u16 {
+    var share = txq.DEFAULT_SHARE
+    let phys = grants(core, pm)
+    if phys == 0 || orgId == 0 { return share }
+    let st = pm.sliceMut[txq.State](phys, 1)
+    let n = if int(st[0].orgCfgN) > txq.ORG_CFG_MAX { txq.ORG_CFG_MAX } else { int(st[0].orgCfgN) }
+    for k in 0..n {
+        if st[0].orgCfg[k].orgId == orgId && st[0].orgCfg[k].share != 0 {
+            share = st[0].orgCfg[k].share
+        }
+    }
+    return share
 }
 
 // Weighs the accounts again if the grants have changed since they were.
@@ -245,13 +291,17 @@ fn refresh(core: &tcb.CoreLocal, pm: arch.PhysMapper, a: mut &Acct) {
     let sig = grantsSig(core, pm)
     if sig == a.cfgSig { return }
     a.cfgSig = sig
-    for i in 0..64 {
+    for i in 0..MAX_TEAMS {
         if !a.teams[i].used { continue }
         var share: u16 = 0
         var pct: u16 = 0
         weigh(core, pm, a.teams[i].id, mut &share, mut &pct)
         a.teams[i].share = share
         a.teams[i].pct = pct
+    }
+    for o in 0..MAX_ORGS {
+        if !a.orgs[o].used { continue }
+        a.orgs[o].share = weighOrg(core, pm, a.orgs[o].id)
     }
 }
 
@@ -277,23 +327,67 @@ pub fn weigh(core: &tcb.CoreLocal, pm: arch.PhysMapper, team: u16, share: mut &u
     }
 }
 
-// The account of a team; when the table is full, the one silent for longest gives its up.
-fn slotOf(core: &tcb.CoreLocal, pm: arch.PhysMapper, a: mut &Acct, team: u16, now: u64): int {
+fn orgSlotOf(core: &tcb.CoreLocal, pm: arch.PhysMapper, a: mut &Acct, orgId: u16, now: u64): int {
+    if orgId == 0 { return -1 }
     var free = -1
     var old = 0
-    for i in 0..64 {
+    for o in 0..MAX_ORGS {
+        if !a.orgs[o].used {
+            if free < 0 { free = o }
+            continue
+        }
+        if a.orgs[o].id == orgId { return o }
+        if u32(now) -% a.orgs[o].lastTick > u32(now) -% a.orgs[old].lastTick { old = o }
+    }
+    let idx = if free >= 0 { free } else { old }
+    a.orgs[idx].id = orgId
+    a.orgs[idx].share = weighOrg(core, pm, orgId)
+    a.orgs[idx].used = true
+    a.orgs[idx].lastTick = u32(now)
+    a.orgs[idx].vt = a.present
+    a.orgs[idx].teamPresent = 0
+    return idx
+}
+
+fn effOrgIdOf(core: &tcb.CoreLocal, pm: arch.PhysMapper, team: u16, tagOrg: u16): u16 {
+    if tagOrg != 0 { return tagOrg }
+    let phys = grants(core, pm)
+    if phys == 0 || team == 0 { return 0 }
+    let st = pm.sliceMut[txq.State](phys, 1)
+    let n = if int(st[0].cfgN) > txq.CFG_MAX { txq.CFG_MAX } else { int(st[0].cfgN) }
+    for k in 0..n {
+        if st[0].cfg[k].team == team && st[0].cfg[k].orgId != 0 { return st[0].cfg[k].orgId }
+    }
+    return 0
+}
+
+// The account of a team; when the table is full, the one silent for longest gives its up.
+fn slotOf(core: &tcb.CoreLocal, pm: arch.PhysMapper, a: mut &Acct, team: u16, tagOrg: u16, now: u64): int {
+    var free = -1
+    var old = 0
+    for i in 0..MAX_TEAMS {
         if !a.teams[i].used {
             if free < 0 { free = i }
             continue
         }
-        if a.teams[i].id == team { return i }
+        if a.teams[i].id == team {
+            if tagOrg != 0 && a.teams[i].orgId == 0 { a.teams[i].orgId = tagOrg }
+            return i
+        }
         if u32(now) -% a.teams[i].lastTick > u32(now) -% a.teams[old].lastTick { old = i }
     }
     let t = if free >= 0 { free } else { old }
+    let oid = effOrgIdOf(core, pm, team, tagOrg)
     a.teams[t].id = team
+    a.teams[t].orgId = oid
     a.teams[t].used = true
     a.teams[t].lastTick = u32(now)
-    a.teams[t].vt = a.present
+    if oid != 0 {
+        let o = orgSlotOf(core, pm, a, oid, now)
+        a.teams[t].vt = a.orgs[o].teamPresent
+    } else {
+        a.teams[t].vt = a.present
+    }
     a.teams[t].urg = 0
     a.teams[t].urgEpoch = 0
     a.teams[t].classV = 0
@@ -319,7 +413,7 @@ fn within(a: &Acct, t: int, now: u64): bool {
 // Candidate i of those that take turns: first the slots whose next piece waits (it is older
 // than anything in `waiters`), then `waiters`, oldest first. Its tag, or NONE: an ordered one
 // takes no turns.
-fn candidate(cs: &lexfs.LexFsChanState, head: int, i: int): u32 {
+fn candidate(cs: &lexfs.LexFsChanState, head: int, i: int): u64 {
     if i >= lexfs.LEXFS_CHAN_SLOTS {
         let tag = cs.share.ringTag[(head + i - lexfs.LEXFS_CHAN_SLOTS) & (lexfs.LEXFS_CHAN_WAITERS - 1)]
         return if (tag & lexfs.TAG_ORDERED) != 0 { NONE } else { tag }
@@ -330,7 +424,7 @@ fn candidate(cs: &lexfs.LexFsChanState, head: int, i: int): u32 {
 fn placeOf(i: int): int { return if i >= lexfs.LEXFS_CHAN_SLOTS { i - lexfs.LEXFS_CHAN_SLOTS } else { PIECE + i } }
 
 // Whose turn it is: a place in `waiters`, or PIECE + the slot of one that goes on; -1 if no
-// one of those that take turns waits.
+// one of those that take turns waits. Enforces two-level Org -> Team -> WLM Class fairness.
 pub fn pick(core: mut &tcb.CoreLocal, slot: int, pm: arch.PhysMapper): int {
     let fss = arch.virtSliceMut[lexfs.CoreLexFs](core.lexfsSlotVa(slot), 1)
     let fs = mut &fss[0]
@@ -356,21 +450,40 @@ pub fn pick(core: mut &tcb.CoreLocal, slot: int, pm: arch.PhysMapper): int {
     refresh(core, pm, a)
     let now = nowMs(core)
 
-    var best = -1            // the team that has had least ...
+    var best = -1            // the org/team that has had least ...
+    var bestOvt: u64 = 0
     var urgent = -1          // ... and of those with urgent requests within their allowance
+    var urgOvt: u64 = 0
     for i in 0..(lexfs.LEXFS_CHAN_SLOTS + n) {
         let tag = candidate(cs, head, i)
         if tag == NONE { continue }
-        let t = slotOf(core, pm, a, u16(tag & 0xffff), now)
-        a.teams[t].vt = txq.catchUp(a.teams[t].vt, a.present)
-        if best < 0 || txq.before(a.teams[t].vt, a.teams[best].vt) { best = t }
-        if ((tag >> lexfs.TAG_CLS_SHIFT) & 3) <= u32(wlm.QOS_LATENCY_SLA) && within(a, t, now) &&
-           (urgent < 0 || txq.before(a.teams[t].vt, a.teams[urgent].vt)) {
+        let tagOrg = u16((tag >> lexfs.TAG_ORG_SHIFT) & u64(0xffff))
+        let t = slotOf(core, pm, a, u16(tag & u64(0xffff)), tagOrg, now)
+        let oid = a.teams[t].orgId
+        var ovt: u64 = 0
+        if oid != 0 {
+            let o = orgSlotOf(core, pm, a, oid, now)
+            a.orgs[o].vt = txq.catchUp(a.orgs[o].vt, a.present)
+            a.teams[t].vt = txq.catchUp(a.teams[t].vt, a.orgs[o].teamPresent)
+            ovt = a.orgs[o].vt
+        } else {
+            a.teams[t].vt = txq.catchUp(a.teams[t].vt, a.present)
+            ovt = a.teams[t].vt
+        }
+        if best < 0 || txq.before(ovt, bestOvt) ||
+           (oid != 0 && oid == a.teams[best].orgId && txq.before(a.teams[t].vt, a.teams[best].vt)) {
+            best = t
+            bestOvt = ovt
+        }
+        if ((tag >> lexfs.TAG_CLS_SHIFT) & u64(3)) <= u64(wlm.QOS_LATENCY_SLA) && within(a, t, now) &&
+           (urgent < 0 || txq.before(ovt, urgOvt) ||
+            (oid != 0 && oid == a.teams[urgent].orgId && txq.before(a.teams[t].vt, a.teams[urgent].vt))) {
             urgent = t
+            urgOvt = ovt
         }
     }
     let t = if urgent >= 0 { urgent } else { best }
-    let team = u32(a.teams[t].id)
+    let team = u64(a.teams[t].id)
     let over = !within(a, t, now)
 
     var pickAt = oldest
@@ -378,8 +491,8 @@ pub fn pick(core: mut &tcb.CoreLocal, slot: int, pm: arch.PhysMapper): int {
     var pickKey: u64 = 0
     for i in 0..(lexfs.LEXFS_CHAN_SLOTS + n) {
         let tag = candidate(cs, head, i)
-        if tag == NONE || (tag & 0xffff) != team { continue }
-        let cls = int((tag >> lexfs.TAG_CLS_SHIFT) & 3)
+        if tag == NONE || (tag & u64(0xffff)) != team { continue }
+        let cls = int((tag >> lexfs.TAG_CLS_SHIFT) & u64(3))
         if urgent >= 0 {
             // Its urgent classes only, the higher first.
             if cls <= 1 && cls < pickCls {
@@ -399,7 +512,14 @@ pub fn pick(core: mut &tcb.CoreLocal, slot: int, pm: arch.PhysMapper): int {
         }
     }
     if urgent < 0 {
-        a.present = a.teams[t].vt
+        let oid = a.teams[t].orgId
+        if oid != 0 {
+            let o = orgSlotOf(core, pm, a, oid, now)
+            a.present = a.orgs[o].vt
+            a.orgs[o].teamPresent = a.teams[t].vt
+        } else {
+            a.present = a.teams[t].vt
+        }
         a.teams[t].classV = pickKey
     }
     return placeOf(pickAt)
@@ -496,7 +616,8 @@ pub fn sending(core: &tcb.CoreLocal, slot: int, pm: arch.PhysMapper, c: int) {
     hdr[0].flags &= ~lexfs.LEXFS_SLOT_F_WRITE_OUT
     if !serverSays(fs, pm) || !teamsContend(core, slot, pm) { return }
     let a = mut &pm.sliceMut[Acct](cs.share.acctPhys, 1)[0]
-    let t = slotOf(core, pm, a, u16(cs.share.slotTag[c] & 0xffff), nowMs(core))
+    let stTag = cs.share.slotTag[c]
+    let t = slotOf(core, pm, a, u16(stTag & u64(0xffff)), u16((stTag >> lexfs.TAG_ORG_SHIFT) & u64(0xffff)), nowMs(core))
     if a.teams[t].unwritten + hdr[0].length > UNWRITTEN_MAX { hdr[0].flags |= lexfs.LEXFS_SLOT_F_WRITE_OUT }
 }
 
@@ -509,16 +630,16 @@ pub fn serverSays(fs: &lexfs.CoreLexFs, pm: arch.PhysMapper): bool {
 fn allWritten(a: mut &Acct) {
     if !a.dirty { return }
     a.dirty = false
-    for i in 0..64 { a.teams[i].unwritten = 0 }
+    for i in 0..MAX_TEAMS { a.teams[i].unwritten = 0 }
 }
 
 // A write was answered: what of it the server holds and has not written.
-fn wrote(core: &tcb.CoreLocal, pm: arch.PhysMapper, a: mut &Acct, tag: u32, flags: u32, length: u64) {
+fn wrote(core: &tcb.CoreLocal, pm: arch.PhysMapper, a: mut &Acct, tag: u64, flags: u32, length: u64) {
     if (flags & lexfs.LEXFS_SLOT_F_WRITE_OUT) != 0 {
         allWritten(a)
         return
     }
-    let t = slotOf(core, pm, a, u16(tag & 0xffff), u64(a.lastMs))
+    let t = slotOf(core, pm, a, u16(tag & u64(0xffff)), u16((tag >> lexfs.TAG_ORG_SHIFT) & u64(0xffff)), u64(a.lastMs))
     a.teams[t].unwritten += length
     a.dirty = true
 }
@@ -579,19 +700,19 @@ pub fn settle(core: &tcb.CoreLocal, slot: int, pm: arch.PhysMapper) {
         return
     }
     var all: u64 = 0
-    for i in 0..64 {
+    for i in 0..MAX_TEAMS {
         if a.teams[i].used { all += a.teams[i].unwritten }
     }
     if all == 0 {
         // Nothing was written since: those who asked share it.
         for k in 0..int(a.asked) { charge(core, slot, pm, a.askTag[k], a.syncUs / u64(a.asked), false) }
     } else {
-        for i in 0..64 {
+        for i in 0..MAX_TEAMS {
             if !a.teams[i].used || a.teams[i].unwritten == 0 { continue }
-            let tag = u32(a.teams[i].id) | (u32(wlm.QOS_INTERACTIVE) << lexfs.TAG_CLS_SHIFT)
+            let tag = u64(a.teams[i].id) | (u64(wlm.QOS_INTERACTIVE) << lexfs.TAG_CLS_SHIFT) | (u64(a.teams[i].orgId) << lexfs.TAG_ORG_SHIFT)
             var cls = tag
             for k in 0..int(a.asked) {
-                if (a.askTag[k] & 0xffff) == u32(a.teams[i].id) { cls = a.askTag[k] }
+                if (a.askTag[k] & u64(0xffff)) == u64(a.teams[i].id) { cls = a.askTag[k] }
             }
             charge(core, slot, pm, cls, a.syncUs * a.teams[i].unwritten / all, false)
         }
@@ -601,8 +722,8 @@ pub fn settle(core: &tcb.CoreLocal, slot: int, pm: arch.PhysMapper) {
     } else {
         // It wrote only what those who asked had.
         for k in 0..int(a.asked) {
-            for i in 0..64 {
-                if a.teams[i].used && u32(a.teams[i].id) == (a.askTag[k] & 0xffff) { a.teams[i].unwritten = 0 }
+            for i in 0..MAX_TEAMS {
+                if a.teams[i].used && u64(a.teams[i].id) == (a.askTag[k] & u64(0xffff)) { a.teams[i].unwritten = 0 }
             }
         }
     }
@@ -611,10 +732,8 @@ pub fn settle(core: &tcb.CoreLocal, slot: int, pm: arch.PhysMapper) {
 }
 
 // The server has given `us` microseconds to the request of a tag. inTurn: it is the request
-// that was being served, so that the present is where it started. Kept here and not only
-// where there is a choice, or one served alone for a while would run ahead of the present,
-// and one that came would have the server to itself until it had caught up.
-pub fn charge(core: &tcb.CoreLocal, slot: int, pm: arch.PhysMapper, tag: u32, us: u64, inTurn: bool) {
+// that was being served, so that the present is where it started.
+pub fn charge(core: &tcb.CoreLocal, slot: int, pm: arch.PhysMapper, tag: u64, us: u64, inTurn: bool) {
     let fs = core.lexfsPtrRo(slot)
     if fs.chanPagesPhys == 0 { return }
     let phys = pm.sliceMut[lexfs.LexFsChanState](fs.chanPagesPhys, 1)[0].share.acctPhys
@@ -622,7 +741,8 @@ pub fn charge(core: &tcb.CoreLocal, slot: int, pm: arch.PhysMapper, tag: u32, us
     let a = mut &pm.sliceMut[Acct](phys, 1)[0]
     let now = nowMs(core)
     a.lastMs = u32(now)
-    let t = slotOf(core, pm, a, u16(tag & 0xffff), now)
+    let tagOrg = u16((tag >> lexfs.TAG_ORG_SHIFT) & u64(0xffff))
+    let t = slotOf(core, pm, a, u16(tag & u64(0xffff)), tagOrg, now)
     var share: u16 = 0
     var pct: u16 = 0
     weigh(core, pm, a.teams[t].id, mut &share, mut &pct)
@@ -630,7 +750,7 @@ pub fn charge(core: &tcb.CoreLocal, slot: int, pm: arch.PhysMapper, tag: u32, us
     a.teams[t].pct = pct
     a.teams[t].lastTick = u32(now)
     let ep = u32(now) >> txq.WINDOW_SHIFT
-    var cls = int((tag >> lexfs.TAG_CLS_SHIFT) & 3)
+    var cls = int((tag >> lexfs.TAG_CLS_SHIFT) & u64(3))
     var jumped = false           // an urgent request within the allowance does not wait its turn
     if cls <= 1 {
         if within(a, t, now) {
@@ -643,13 +763,29 @@ pub fn charge(core: &tcb.CoreLocal, slot: int, pm: arch.PhysMapper, tag: u32, us
     }
     a.total = txq.faded(a.total, a.totalEpoch, ep) + us
     a.totalEpoch = ep
-    let start = txq.catchUp(a.teams[t].vt, a.present)
     let classStart = txq.catchUp(a.teams[t].cvt[cls], a.teams[t].classV)
-    if inTurn && !jumped {
-        a.present = start
-        a.teams[t].classV = classStart
+    let oid = a.teams[t].orgId
+    if oid != 0 {
+        let o = orgSlotOf(core, pm, a, oid, now)
+        a.orgs[o].share = weighOrg(core, pm, oid)
+        a.orgs[o].lastTick = u32(now)
+        let oStart = txq.catchUp(a.orgs[o].vt, a.present)
+        let tStart = txq.catchUp(a.teams[t].vt, a.orgs[o].teamPresent)
+        if inTurn && !jumped {
+            a.present = oStart
+            a.orgs[o].teamPresent = tStart
+            a.teams[t].classV = classStart
+        }
+        a.orgs[o].vt = oStart +% (us << 16) / u64(a.orgs[o].share)
+        a.teams[t].vt = tStart +% (us << 16) / u64(share)
+    } else {
+        let start = txq.catchUp(a.teams[t].vt, a.present)
+        if inTurn && !jumped {
+            a.present = start
+            a.teams[t].classV = classStart
+        }
+        a.teams[t].vt = start +% (us << 16) / u64(share)
     }
-    a.teams[t].vt = start +% (us << 16) / u64(share)
     a.teams[t].cvt[cls] = classStart +% us * txq.classCost(cls)
 }
 

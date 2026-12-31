@@ -20,12 +20,14 @@
 
 import "./pace"
 
-pub const TEAMS: int = 64             // teams at a time; slot 0 is the system's
+pub const TEAMS: int = 256            // teams at a time; slot 0 is the system's
 pub const SOCKS: int = 16384          // net.MAX_SOCKETS_LIMIT
-pub const ORDER: int = 5              // pages for a State
-pub const MAGIC: u64 = 0x5458_5134_7374_6174  // a State of this layout, see net.hasTxq
-pub const CAP_BASE: int = 1000        // flowOf from here on: waits for a cap, not in a flow
-pub const CFG_MAX: int = 64           // teams whose grant gives a share or an allowance
+pub const ORDER: int = 6              // pages for a State (256 KiB for 256 teams + 64 orgs)
+pub const MAGIC: u64 = 0x5458_5135_7374_6174  // a State of this layout, see net.hasTxq
+pub const CAP_BASE: int = 4096        // flowOf from here on: waits for a cap, not in a flow (>= 256 * 8)
+pub const CFG_MAX: int = 256          // teams whose grant gives a share, allowance, or orgId
+pub const ORGS: int = 64              // distinct orgs tracked simultaneously
+pub const ORG_CFG_MAX: int = 64       // orgs whose grant gives a custom org share
 
 pub const SYSTEM_SHARE: u16 = 400     // team 0; a team's share is 1..10000
 pub const DEFAULT_SHARE: u16 = 100
@@ -55,12 +57,13 @@ pub type Team = value record {
     pub id: u16
     pub share: u16
     pub pct: u16                      // urgent allowance, percent
+    pub orgId: u16                    // 0 = independent flat team; >0 = org hierarchy
     pub used: bool
     pub lastClass: byte               // to take classes that are level in turn
     pub lastTick: u32
     pub nq: [2]u32                    // sockets waiting, by ring
     pub urgQ: [2]u32                  // of them, in the two urgent classes
-    pub vt: [2]u64                    // among teams
+    pub vt: [2]u64                    // among teams (within org when orgId != 0)
     pub urg: [2]u64                   // urgent bytes lately, within the allowance
     pub urgEpoch: [2]u32
     pub refusedTick: [2]u32           // when a datagram of the team last found no room
@@ -68,12 +71,28 @@ pub type Team = value record {
     pub flows: [8]Flow                // ring * 4 + class
 }
 
+pub type Org = value record {
+    pub id: u16
+    pub share: u16
+    pub used: bool
+    pub lastTick: u32
+    pub vt: [2]u64
+    pub teamPresent: [2]u64
+}
+
 // What the grant of a team says. Teams not listed have the defaults.
+// Exact 8-byte wire ABI: orgId occupies the legacy pad u16 (0 = default flat team).
 pub type Cfg = extern value record {
     pub team: u16
     pub share: u16
     pub pct: u16
-    pub pad: u16
+    pub orgId: u16
+}
+
+pub type OrgCfg = extern value record {
+    pub orgId: u16
+    pub share: u16
+    pub pad: u32
 }
 
 pub type State = value record {
@@ -93,13 +112,16 @@ pub type State = value record {
     pub used: u32                     // team slots in use are below this
     pub queued: [2]u32
     pub urgQ: [2]u32
-    pub present: [2]u64               // virtual time of the team served last
+    pub present: [2]u64               // virtual time of the team/org served last
     pub total: [2]u64                 // bytes the ring has carried lately
     pub totalEpoch: [2]u32
     pub refusedAt: [2]u32             // when any datagram last found no room
     pub cfgN: u32
-    pub cfg: [64]Cfg
-    pub teams: [64]Team
+    pub orgCfgN: u32
+    pub cfg: [256]Cfg
+    pub orgCfg: [64]OrgCfg
+    pub orgs: [64]Org
+    pub teams: [256]Team
     pub next: [4][4096]u16            // the next socket in the same queue
     pub flowOf: [4][4096]u16          // team slot * 8 + ring * 4 + class + 1, or CAP_BASE
                                       // + cap + 1; 0: not waiting
@@ -242,14 +264,66 @@ fn (s: mut &State) weigh(t: int) {
     if t == 0 { return }
     var share = DEFAULT_SHARE
     var pct = DEFAULT_URGENT_PCT
+    var orgId: u16 = 0
     for k in 0..int(s.cfgN) {
         if s.cfg[k].team == s.teams[t].id {
             share = s.cfg[k].share
             pct = s.cfg[k].pct
+            orgId = s.cfg[k].orgId
         }
     }
     s.teams[t].share = share
     s.teams[t].pct = pct
+    s.teams[t].orgId = orgId
+}
+
+fn (s: &State) orgShareOf(orgId: u16): u16 {
+    var share = DEFAULT_SHARE
+    for k in 0..int(s.orgCfgN) {
+        if s.orgCfg[k].orgId == orgId && s.orgCfg[k].share != 0 {
+            share = s.orgCfg[k].share
+        }
+    }
+    return share
+}
+
+fn (s: &State) findOrg(orgId: u16): int {
+    if orgId == 0 { return -1 }
+    for o in 0..ORGS {
+        if s.orgs[o].used && s.orgs[o].id == orgId { return o }
+    }
+    return -1
+}
+
+fn (s: mut &State) orgSlotOf(orgId: u16, tick: u32): int {
+    if orgId == 0 { return -1 }
+    var free = -1
+    var old = 0
+    for o in 0..ORGS {
+        if !s.orgs[o].used {
+            if free < 0 { free = o }
+            continue
+        }
+        if s.orgs[o].id == orgId { return o }
+        if tick -% s.orgs[o].lastTick > tick -% s.orgs[old].lastTick { old = o }
+    }
+    let idx = if free >= 0 { free } else { old }
+    s.orgs[idx].id = orgId
+    s.orgs[idx].share = s.orgShareOf(orgId)
+    s.orgs[idx].used = true
+    s.orgs[idx].lastTick = tick
+    for r in 0..2 {
+        s.orgs[idx].vt[r] = s.present[r]
+        s.orgs[idx].teamPresent[r] = 0
+    }
+    return idx
+}
+
+fn (s: &State) orgVtOfTeam(t: int, v: int): u64 {
+    let oid = s.teams[t].orgId
+    if oid == 0 { return s.teams[t].vt[v] }
+    let o = s.findOrg(oid)
+    return if o >= 0 { s.orgs[o].vt[v] } else { s.present[v] }
 }
 
 // What the grants say now. The caller has checked the values.
@@ -259,6 +333,15 @@ pub fn (s: mut &State) setTeams(cfg: &[Cfg]) {
     s.cfgN = u32(n)
     for t in 1..int(s.used) {
         if s.teams[t].used { s.weigh(t) }
+    }
+}
+
+pub fn (s: mut &State) setOrgs(cfg: &[OrgCfg]) {
+    let n = if len(cfg) > ORG_CFG_MAX { ORG_CFG_MAX } else { len(cfg) }
+    for k in 0..n { s.orgCfg[k] = cfg[k] }
+    s.orgCfgN = u32(n)
+    for o in 0..ORGS {
+        if s.orgs[o].used { s.orgs[o].share = s.orgShareOf(s.orgs[o].id) }
     }
 }
 
@@ -360,15 +443,24 @@ fn (s: mut &State) countUrgent(t: int, r: int, cls: int, bytes: u64, tick: u32):
     return cls
 }
 
-fn (s: mut &State) countTeam(t: int, r: int, bytes: u64, tick: u32) {
+fn (s: mut &State) countOrg(o: int, r: int, bytes: u64, tick: u32) {
+    let v = s.vr(r)
+    let ovt = catchUp(s.orgs[o].vt[v], s.present[v])
+    if s.waiting(r) == 0 { s.present[v] = ovt }
+    s.orgs[o].vt[v] = ovt +% (bytes << 16) / u64(s.orgs[o].share)
+    s.orgs[o].lastTick = tick
+}
+
+fn (s: mut &State) countTeam(t: int, o: int, r: int, bytes: u64, tick: u32) {
     let ep = tick >> WINDOW_SHIFT
     let v = s.vr(r)
     s.total[v] = faded(s.total[v], s.totalEpoch[v], ep) + bytes
     s.totalEpoch[v] = ep
     var vt = s.teams[t].vt[v]
     if s.teamWaits(t, r) == 0 {
-        vt = catchUp(vt, s.present[v])
-        if s.waiting(r) == 0 { s.present[v] = vt }
+        let base = if o >= 0 { s.orgs[o].teamPresent[v] } else { s.present[v] }
+        vt = catchUp(vt, base)
+        if o < 0 && s.waiting(r) == 0 { s.present[v] = vt }
     }
     s.teams[t].vt[v] = vt +% (bytes << 16) / u64(s.teams[t].share)
     s.teams[t].lastTick = tick
@@ -407,7 +499,9 @@ pub fn (s: mut &State) settle(tick: u32) {
     let t = s.owedSlot
     let r = (s.owedKey >> 2) & 1
     let c = s.countUrgent(t, r, s.owedKey & 3, s.owed, tick)
-    s.countTeam(t, r, s.owed, tick)
+    let o = s.orgSlotOf(s.teams[t].orgId, tick)
+    if o >= 0 { s.countOrg(o, r, s.owed, tick) }
+    s.countTeam(t, o, r, s.owed, tick)
     s.countClass(t, r, c, s.owed)
     s.owed = 0
 }
@@ -545,29 +639,40 @@ pub fn (s: mut &State) unlink(sock: int) {
 }
 
 // The urgent flow of a ring whose turn it is, or -1: of the teams within their allowance
-// the one that has sent least, and of its urgent classes the higher.
+// the org that has sent least (and within that org, the team that has sent least), and of its urgent classes the higher.
 pub fn (s: &State) urgentFlow(r: int, tick: u32): int {
     if s.urgQ[r] == 0 { return -1 }
     var best = -1
+    var bestOvt: u64 = 0
     let v = s.vr(r)
     for t in 0..int(s.used) {
         if s.teams[t].urgQ[r] == 0 || !s.within(t, r, tick) { continue }
-        if best < 0 || before(s.teams[t].vt[v], s.teams[best].vt[v]) { best = t }
+        let ovt = s.orgVtOfTeam(t, v)
+        if best < 0 || before(ovt, bestOvt) ||
+           (s.teams[t].orgId != 0 && s.teams[t].orgId == s.teams[best].orgId && before(s.teams[t].vt[v], s.teams[best].vt[v])) {
+            best = t
+            bestOvt = ovt
+        }
     }
     if best < 0 { return -1 }
     let c = if s.teams[best].flows[r * 4].n != 0 { 0 } else { 1 }
     return best * 8 + r * 4 + c
 }
 
-// Otherwise: the team that has sent least for its weight, and its class that has sent
-// least for the class's. Urgent data beyond the allowance is interactive here.
+// Otherwise: two-level Org -> Team -> WLM Class fair selection.
 pub fn (s: &State) fairFlow(r: int, tick: u32): int {
     if s.queued[r] == 0 { return -1 }
     var best = -1
+    var bestOvt: u64 = 0
     let v = s.vr(r)
     for t in 0..int(s.used) {
         if s.teams[t].nq[r] == 0 { continue }
-        if best < 0 || before(s.teams[t].vt[v], s.teams[best].vt[v]) { best = t }
+        let ovt = s.orgVtOfTeam(t, v)
+        if best < 0 || before(ovt, bestOvt) ||
+           (s.teams[t].orgId != 0 && s.teams[t].orgId == s.teams[best].orgId && before(s.teams[t].vt[v], s.teams[best].vt[v])) {
+            best = t
+            bestOvt = ovt
+        }
     }
     if best < 0 { return -1 }
     let within = s.within(best, r, tick)
@@ -587,7 +692,15 @@ pub fn (s: &State) fairFlow(r: int, tick: u32): int {
 // With one order for both rings: does flow a, of one ring, go before flow b of the other?
 pub fn (s: &State) goesBefore(a: int, b: int, tick: u32): bool {
     let t = a >> 3
-    if t != (b >> 3) { return before(s.teams[t].vt[0], s.teams[b >> 3].vt[0]) }
+    let u = b >> 3
+    if t != u {
+        let oa = s.orgVtOfTeam(t, 0)
+        let ob = s.orgVtOfTeam(u, 0)
+        if s.teams[t].orgId != 0 && s.teams[t].orgId == s.teams[u].orgId {
+            return before(s.teams[t].vt[0], s.teams[u].vt[0])
+        }
+        return before(oa, ob)
+    }
     // Urgent data beyond the allowance is interactive, here as in fairFlow.
     let over = !s.within(t, 0, tick)
     let ca = if (a & 3) <= 1 && over { 2 } else { a & 3 }
@@ -603,7 +716,16 @@ pub fn (s: mut &State) take(flow: int, urgent: bool): int {
     if s.teams[t].flows[f].n == 0 { return -1 }
     if !urgent {
         let v = s.vr(r)
-        s.present[v] = s.teams[t].vt[v]
+        let oid = s.teams[t].orgId
+        if oid != 0 {
+            let o = s.findOrg(oid)
+            if o >= 0 {
+                s.present[v] = s.orgs[o].vt[v]
+                s.orgs[o].teamPresent[v] = s.teams[t].vt[v]
+            }
+        } else {
+            s.present[v] = s.teams[t].vt[v]
+        }
         s.teams[t].classV[v] = s.teams[t].flows[v * 4 + (flow & 3)].vt
     }
     s.teams[t].lastClass = byte(flow & 3)

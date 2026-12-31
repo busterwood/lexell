@@ -30,15 +30,29 @@ pub type SharedFileMap = extern value record {
     pub fileOff: u64
     pub writeCap: u64
     pub cr3: u64
-    pub ino: u32
+    pub ino: u64
+    pub datasetId: u32
+    pub mountGen: u32
+    pub lid: u16
     pub mmSlot: u16
     pub active: byte
     pub ownerCore: byte
     pub ownerSlot: byte
-    pub lid: byte
     pub poisoned: byte
-    pub pad0: byte
-    pub mountGen: u32
+}
+
+pub const FILE_RO_SLOTS: int = 255 // 255 slots per core (1..255) in one 4 KiB page (16 B each)
+
+pub type FileRoObj = extern value record {
+    pub ino64: u64
+    pub datasetId: u32
+    pub lid: u16
+    pub ownerCore: byte
+    pub ownerSlot: byte
+}
+
+pub fn emptyFileRoObj(): FileRoObj {
+    return FileRoObj{ ino64: 0, datasetId: 0, lid: 0, ownerCore: 0, ownerSlot: 0 }
 }
 
 // Core 0's VIP publication in flight (kernel/vippub.lxl).
@@ -122,6 +136,7 @@ pub type CoreColdState = extern value record {
     pub nvmeTablePhys: u64
     pub nvmePrpCleanupPhys: u64
     pub blkBFlushes: u64
+    pub fileRoTblPhys: u64
     pub vfioExtraClaimedBdfs: [24]u16
 }
 
@@ -153,13 +168,22 @@ pub type CopyState = value record {
     pub buf: [3584]byte
 }
 
-pub const MAX_LEXFS_OPEN_INOS: int = 512
+pub const MAX_LEXFS_OPEN_INOS: int = 256
 
 pub type LexFsOpenInoEntry = value record {
-    pub ino: u32
+    pub ino: u64
+    pub lid: u16
     pub refs: u16
-    pub lid: byte
     pub flags: byte
+    pub pad: [3]byte
+}
+
+pub type FdLexFsExt = value record {
+    pub ino64: u64
+    pub datasetId: u32
+    pub lid: u16
+    pub valid: byte
+    pub pad: byte
 }
 
 pub type TaskAux = value record {
@@ -262,8 +286,8 @@ fn freeFdHighOffTree(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, l0Phys: u64)
 
 fn freeFdHighInoTree(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, l0Phys: u64) {
     if l0Phys == 0 { return }
-    let l0 = pm.sliceMut[u64](l0Phys, 32)
-    for i in 0..32 {
+    let l0 = pm.sliceMut[u64](l0Phys, 256)
+    for i in 0..256 {
         if l0[i] != 0 {
             core.pool.freeFrame(pm, l0[i])
             l0[i] = 0
@@ -308,44 +332,92 @@ pub fn setFdHighOff32(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, ownerSlot: 
     pm.sliceMut[u32](l0[d], 1024)[fd & 1023] = hi
 }
 
-pub fn getFdHighIno16(core: &tcb.CoreLocal, pm: arch.PhysMapper, ownerSlot: int, fd: int): u16 {
-    if fd < 0 || fd >= tcb.MAX_FDS { return 0 }
-    let aux = getTaskAux(core, pm, ownerSlot)
-    if aux.fdHighInoL0Phys == 0 { return 0 }
-    let l0 = pm.sliceMut[u64](aux.fdHighInoL0Phys, 32)
-    let d = fd >> 11
-    if d >= 32 || l0[d] == 0 { return 0 }
-    return pm.sliceMut[u16](l0[d], 2048)[fd & 2047]
+fn getFdHighInoL0PhysDirect(core: &tcb.CoreLocal, pm: arch.PhysMapper, slot: int): u64 {
+    if core.coldVa == 0 || slot < 0 || slot >= 4096 { return u64(0) }
+    let dirPhys = ofRo(core)[0].taskAuxDirPhys
+    if dirPhys == 0 { return u64(0) }
+    let pg = pm.sliceMut[u64](dirPhys, 128)[slot >> 5]
+    if pg == 0 { return u64(0) }
+    return pm.sliceMut[TaskAux](pg, 32)[slot & 31].fdHighInoL0Phys
 }
 
-pub fn setFdHighIno16(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, ownerSlot: int, fd: int, hi: u16) {
+fn getFdHighInoL0PhysForFd(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int): u64 {
+    let l0 = core.tcbPtrRo(idx)[0].fdTableL0Phys
+    let lCore = core.tcbPtrRo(idx)[0].leaderCore
+    if l0 != 0 && lCore != core.coreId && core.dynArenaBase != 0 && int(lCore) < tcb.MAX_CORES {
+        let rc = core.remoteCoreRo(int(lCore))
+        let lSlot = int(core.tcbPtrRo(idx)[0].fdLeaderIdx)
+        return getFdHighInoL0PhysDirect(&rc[0], pm, lSlot)
+    }
+    return getFdHighInoL0PhysDirect(core, pm, core.fdOwner(idx))
+}
+
+pub fn getFdLexFsExt(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: int): FdLexFsExt {
+    let z = FdLexFsExt{ ino64: 0, datasetId: 0, lid: 0, valid: 0, pad: 0 }
+    if fd < 0 || fd >= tcb.MAX_FDS { return z }
+    let l0Phys = getFdHighInoL0PhysForFd(core, pm, idx)
+    if l0Phys == 0 { return z }
+    let l0 = pm.sliceMut[u64](l0Phys, 256)
+    let d = fd >> 8
+    if d >= 256 || l0[d] == 0 { return z }
+    return pm.sliceMut[FdLexFsExt](l0[d], 256)[fd & 255]
+}
+
+pub fn setLexFsFdExt(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, ownerSlot: int, fd: int, ino64: u64, lid: u16, datasetId: u32) {
     if fd < 0 || fd >= tcb.MAX_FDS { return }
-    let aux = getTaskAux(core, pm, ownerSlot)
-    if aux.fdHighInoL0Phys == 0 {
-        if hi == 0 { return }
+    let needExt = ino64 > u64(0xffff) || lid >= u16(8) || datasetId != u32(0)
+    var l0Phys = getFdHighInoL0PhysDirect(core, pm, ownerSlot)
+    if l0Phys == 0 {
+        if !needExt { return }
         if !ensureTaskAux(core, pm, ownerSlot) { return }
         match core.pool.allocZeroed(pm) {
-            Some(p) { taskAuxPtr(core, pm, ownerSlot)[0].fdHighInoL0Phys = p }
+            Some(p) { taskAuxPtr(core, pm, ownerSlot)[0].fdHighInoL0Phys = p; l0Phys = p }
             None    { return }
         }
     }
-    let l0Phys = getTaskAux(core, pm, ownerSlot).fdHighInoL0Phys
     if l0Phys == 0 { return }
-    let l0 = pm.sliceMut[u64](l0Phys, 32)
-    let d = fd >> 11
-    if d >= 32 { return }
+    let l0 = pm.sliceMut[u64](l0Phys, 256)
+    let d = fd >> 8
+    if d >= 256 { return }
     if l0[d] == 0 {
-        if hi == 0 { return }
+        if !needExt { return }
         match core.pool.allocZeroed(pm) {
             Some(p) { l0[d] = p }
             None    { return }
         }
     }
-    pm.sliceMut[u16](l0[d], 2048)[fd & 2047] = hi
+    if !needExt {
+        pm.sliceMut[FdLexFsExt](l0[d], 256)[fd & 255] = FdLexFsExt{ ino64: 0, datasetId: 0, lid: 0, valid: 0, pad: 0 }
+        return
+    }
+    pm.sliceMut[FdLexFsExt](l0[d], 256)[fd & 255] = FdLexFsExt{ ino64: ino64, datasetId: datasetId, lid: lid, valid: 1, pad: 0 }
 }
 
-pub fn getLexFsFdIno(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: int): u32 {
+pub fn clearLexFsFdExt(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, ownerSlot: int, fd: int) {
+    setLexFsFdExt(core, pm, ownerSlot, fd, 0, 0, 0)
+}
+
+pub fn getFdHighIno16(core: &tcb.CoreLocal, pm: arch.PhysMapper, ownerSlot: int, fd: int): u16 {
+    let ext = getFdLexFsExt(core, pm, ownerSlot, fd)
+    if ext.valid == 0 { return 0 }
+    return u16((ext.ino64 >> 16) & u64(0xffff))
+}
+
+pub fn setFdHighIno16(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, ownerSlot: int, fd: int, hi: u16) {
+    if hi == 0 {
+        clearLexFsFdExt(core, pm, ownerSlot, fd)
+        return
+    }
+    let fe = core.getFd(pm, ownerSlot, fd)
+    let lo = u64(fe.targetIdx)
+    let lid = u16((fe.flags >> 5) & 7)
+    setLexFsFdExt(core, pm, ownerSlot, fd, (u64(hi) << 16) | lo, lid, 0)
+}
+
+pub fn getLexFsFdIno(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: int): u64 {
     if fd < 0 || fd >= tcb.MAX_FDS { return 0 }
+    let ext = getFdLexFsExt(core, pm, idx, fd)
+    if ext.valid != 0 { return ext.ino64 }
     let owner = core.fdOwner(idx)
     var l0Phys = core.tcbPtrRo(idx)[0].fdTableL0Phys
     if l0Phys == 0 && owner != idx {
@@ -356,14 +428,28 @@ pub fn getLexFsFdIno(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: in
         if tw == 0 { return 0 }
         let kd = ring.fdTargetKind(tw)
         if kd != tcb.FD_LEXFS_FILE && kd != tcb.FD_LEXFS_DIR { return 0 }
-        return ring.fdTargetResId(tw)
+        return u64(ring.fdTargetResId(tw))
     }
     if fd < tcb.INLINE_FDS {
         let fe = core.tcbPtrRo(owner)[0].fds[fd]
         if fe.kind != tcb.FD_LEXFS_FILE && fe.kind != tcb.FD_LEXFS_DIR { return 0 }
-        return (u32(getFdHighIno16(core, pm, owner, fd)) << 16) | u32(fe.targetIdx)
+        return u64(fe.targetIdx)
     }
     return 0
+}
+
+pub fn getLexFsFdLid(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: int): u16 {
+    if fd < 0 || fd >= tcb.MAX_FDS { return 0 }
+    let ext = getFdLexFsExt(core, pm, idx, fd)
+    if ext.valid != 0 { return ext.lid }
+    let fe = core.getFd(pm, idx, fd)
+    return u16((fe.flags >> 5) & 7)
+}
+
+pub fn getLexFsFdDatasetId(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, fd: int): u32 {
+    if fd < 0 || fd >= tcb.MAX_FDS { return 0 }
+    let ext = getFdLexFsExt(core, pm, idx, fd)
+    return if ext.valid != 0 { ext.datasetId } else { u32(0) }
 }
 
 pub fn ensureTgidFdTable(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, leaderSlot: int): bool {
@@ -375,10 +461,9 @@ pub fn ensureTgidFdTable(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, leaderSl
             for f in 0..tcb.INLINE_FDS {
                 let fe = tcb.getTgidFdMeta(pm, m0, f)
                 if fe.kind == tcb.FD_LEXFS_FILE || fe.kind == tcb.FD_LEXFS_DIR {
-                    let hi = getFdHighIno16(core, pm, leaderSlot, f)
-                    if hi != 0 {
-                        let fullIno = (u32(hi) << 16) | u32(fe.targetIdx)
-                        let tw = ring.makeFdTarget(1, fe.kind, core.coreId, fullIno)
+                    let ext = getFdLexFsExt(core, pm, leaderSlot, f)
+                    if ext.valid != 0 {
+                        let tw = ring.makeFdTarget(1, fe.kind, core.coreId, u32(ext.ino64 & u64(0xffff_ffff)))
                         let _ = core.setTgidFd(pm, leaderSlot, f, tw, fe.flags, fe.offset)
                     }
                 }
@@ -388,23 +473,95 @@ pub fn ensureTgidFdTable(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, leaderSl
     return true
 }
 
-pub fn hasOtherLexFsInodeFd(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, ino: u32, lid: byte): bool {
+pub fn hasOtherLexFsInodeFd(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, ino: u64, lid: u16): bool {
     let owner = core.fdOwner(idx)
     var l0Phys = core.tcbPtrRo(idx)[0].fdTableL0Phys
     if l0Phys == 0 && owner != idx {
         l0Phys = core.tcbPtrRo(owner)[0].fdTableL0Phys
     }
     if l0Phys != 0 {
-        return core.hasOtherLexFsInodeFd(pm, idx, ino, lid)
+        let l0 = pm.sliceMut[u64](l0Phys, tcb.TGID_FD_L0_SLOTS)
+        for ch in 0..tcb.TGID_FD_L0_SLOTS {
+            let tL1 = arch.loadAcquireU64(&l0[ch])
+            if tL1 == 0 { continue }
+            let ta = pm.sliceMut[u64](tL1, tcb.TGID_FD_L1_SLOTS)
+            for k in 0..tcb.TGID_FD_L1_SLOTS {
+                let tw = arch.loadAcquireU64(&ta[k])
+                if tw == 0 { continue }
+                let kd = ring.fdTargetKind(tw)
+                if kd == tcb.FD_LEXFS_FILE || kd == tcb.FD_LEXFS_DIR {
+                    let fd = ch * tcb.TGID_FD_L1_SLOTS + k
+                    if getLexFsFdIno(core, pm, idx, fd) == ino && getLexFsFdLid(core, pm, idx, fd) == lid {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
     }
     for f in 0..tcb.INLINE_FDS {
         let fe = core.tcbPtrRo(owner)[0].fds[f]
-        if (fe.kind == tcb.FD_LEXFS_FILE || fe.kind == tcb.FD_LEXFS_DIR) && ((fe.flags >> 5) & 7) == lid {
-            let fIno = (u32(getFdHighIno16(core, pm, owner, f)) << 16) | u32(fe.targetIdx)
-            if fIno == ino { return true }
+        if fe.kind == tcb.FD_LEXFS_FILE || fe.kind == tcb.FD_LEXFS_DIR {
+            if getLexFsFdIno(core, pm, owner, f) == ino && getLexFsFdLid(core, pm, owner, f) == lid {
+                return true
+            }
         }
     }
     return false
+}
+
+pub fn registerFileRoObj(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper,
+    ino64: u64, datasetId: u32, lid: u16, ownerCore: byte, ownerSlot: byte
+): u16 {
+    if core.coldVa == 0 || ino64 == 0 { return 0 }
+    var tblPhys = ofRo(core)[0].fileRoTblPhys
+    if tblPhys == 0 {
+        match core.pool.allocZeroed(pm) {
+            Some(p) {
+                arch.storeReleaseU64(mut &of(core)[0].fileRoTblPhys, p)
+                tblPhys = p
+            }
+            None { return 0 }
+        }
+    }
+    let arr = pm.sliceMut[FileRoObj](tblPhys, FILE_RO_SLOTS)
+    var freeSlot = -1
+    for i in 0..FILE_RO_SLOTS {
+        if arr[i].ino64 == 0 {
+            if freeSlot < 0 { freeSlot = i }
+        } else if arr[i].ino64 == ino64 && arr[i].datasetId == datasetId &&
+                  arr[i].lid == lid && arr[i].ownerCore == ownerCore && arr[i].ownerSlot == ownerSlot {
+            return (u16(core.coreId) << 8) | u16(i + 1)
+        }
+    }
+    if freeSlot < 0 { return 0 }
+    arr[freeSlot] = FileRoObj{
+        ino64: ino64, datasetId: datasetId, lid: lid, ownerCore: ownerCore, ownerSlot: ownerSlot
+    }
+    arch.mfence()
+    return (u16(core.coreId) << 8) | u16(freeSlot + 1)
+}
+
+pub fn lookupFileRoObj(core: &tcb.CoreLocal, pm: arch.PhysMapper, handle16: u16, outObj: mut &FileRoObj): bool {
+    let slotPlus1 = int(handle16 & u16(0xff))
+    if slotPlus1 <= 0 || slotPlus1 > FILE_RO_SLOTS { return false }
+    let creatorCore = int((handle16 >> 8) & u16(0xff))
+    var tblPhys: u64 = 0
+    if creatorCore == int(core.coreId) {
+        if core.coldVa == 0 { return false }
+        tblPhys = arch.loadAcquireU64(&ofRo(core)[0].fileRoTblPhys)
+    } else {
+        if core.dynArenaBase == 0 || creatorCore >= tcb.MAX_CORES { return false }
+        let rc = core.remoteCoreRo(creatorCore)
+        if rc[0].coldVa == 0 { return false }
+        tblPhys = arch.loadAcquireU64(&ofRo(&rc[0])[0].fileRoTblPhys)
+    }
+    if tblPhys == 0 { return false }
+    let obj = pm.sliceMut[FileRoObj](tblPhys, FILE_RO_SLOTS)[slotPlus1 - 1]
+    if obj.ino64 == 0 { return false }
+    outObj = obj
+    return true
 }
 
 pub const MAX_SUPP_GROUPS: int = 16
@@ -765,7 +922,7 @@ pub fn freeTaskCopyState(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, slot: in
     }
 }
 
-pub fn lexfsOpenInoAdd(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, lid: byte, ino: u32) {
+pub fn lexfsOpenInoAdd(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, lid: u16, ino: u64) {
     if core.coldVa == 0 || ino == 0 { return }
     if ofRo(core)[0].lexfsOpenInoPhys == 0 {
         match core.pool.allocZeroed(pm) {
@@ -784,11 +941,11 @@ pub fn lexfsOpenInoAdd(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, lid: byte,
         }
     }
     if freeSlot >= 0 {
-        arr[freeSlot] = LexFsOpenInoEntry{ ino: ino, refs: u16(1), lid: lid, flags: byte(0) }
+        arr[freeSlot] = LexFsOpenInoEntry{ ino: ino, lid: lid, refs: u16(1), flags: byte(0), pad: [0; 3] }
     }
 }
 
-pub fn lexfsOpenInoDec(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, lid: byte, ino: u32): bool {
+pub fn lexfsOpenInoDec(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, lid: u16, ino: u64): bool {
     if core.coldVa == 0 || ino == 0 { return false }
     let phys = ofRo(core)[0].lexfsOpenInoPhys
     if phys == 0 { return false }
@@ -798,7 +955,7 @@ pub fn lexfsOpenInoDec(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, lid: byte,
             arr[i].refs -= u16(1)
             if arr[i].refs == u16(0) {
                 let wasUnlinked = (arr[i].flags & byte(1)) != 0
-                arr[i] = LexFsOpenInoEntry{ ino: u32(0), refs: u16(0), lid: byte(0), flags: byte(0) }
+                arr[i] = LexFsOpenInoEntry{ ino: u64(0), lid: u16(0), refs: u16(0), flags: byte(0), pad: [0; 3] }
                 return wasUnlinked
             }
             return false
@@ -807,7 +964,7 @@ pub fn lexfsOpenInoDec(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, lid: byte,
     return false
 }
 
-pub fn lexfsOpenInoMarkUnlinked(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, lid: byte, ino: u32): bool {
+pub fn lexfsOpenInoMarkUnlinked(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, lid: u16, ino: u64): bool {
     if core.coldVa == 0 || ino == 0 { return false }
     let phys = ofRo(core)[0].lexfsOpenInoPhys
     if phys == 0 { return false }
@@ -900,16 +1057,16 @@ pub fn onForkTaskAux(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, childIdx: in
         match core.pool.allocZeroed(pm) {
             Some(cl0Phys) {
                 clonedInoL0 = cl0Phys
-                let pL0 = pm.sliceMut[u64](pAux.fdHighInoL0Phys, 32)
-                let cL0 = pm.sliceMut[u64](cl0Phys, 32)
-                for d in 0..32 {
+                let pL0 = pm.sliceMut[u64](pAux.fdHighInoL0Phys, 256)
+                let cL0 = pm.sliceMut[u64](cl0Phys, 256)
+                for d in 0..256 {
                     if pL0[d] != 0 {
                         match core.pool.allocZeroed(pm) {
                             Some(cl1Phys) {
                                 cL0[d] = cl1Phys
-                                let src = pm.sliceMut[u16](pL0[d], 2048)
-                                let dst = pm.sliceMut[u16](cl1Phys, 2048)
-                                for j in 0..2048 { dst[j] = src[j] }
+                                let src = pm.sliceMut[FdLexFsExt](pL0[d], 256)
+                                let dst = pm.sliceMut[FdLexFsExt](cl1Phys, 256)
+                                for j in 0..256 { dst[j] = src[j] }
                             }
                             None {}
                         }
@@ -950,6 +1107,10 @@ pub fn onExecTaskAux(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int) {
 
 pub fn cleanupTaskAuxAll(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
     if core.coldVa == 0 { return }
+    if ofRo(core)[0].fileRoTblPhys != 0 {
+        core.pool.freeFrame(pm, ofRo(core)[0].fileRoTblPhys)
+        of(core)[0].fileRoTblPhys = u64(0)
+    }
     if ofRo(core)[0].lexfsOpenInoPhys != 0 {
         core.pool.freeFrame(pm, ofRo(core)[0].lexfsOpenInoPhys)
         of(core)[0].lexfsOpenInoPhys = u64(0)
@@ -1108,6 +1269,7 @@ pub fn (cd: mut &CoreColdState) removeOrTrimSharedFileMaps(cr3: u64, rangeStart:
             let tailOff = cd.sharedFileMaps[i].fileOff + tailDelta
             let tailCap = if cd.sharedFileMaps[i].writeCap > tailDelta { cd.sharedFileMaps[i].writeCap - tailDelta } else { 0 }
             let origIno = cd.sharedFileMaps[i].ino
+            let origDs  = cd.sharedFileMaps[i].datasetId
             let origMm  = cd.sharedFileMaps[i].mmSlot
             let origOc  = cd.sharedFileMaps[i].ownerCore
             let origOs  = cd.sharedFileMaps[i].ownerSlot
@@ -1120,9 +1282,9 @@ pub fn (cd: mut &CoreColdState) removeOrTrimSharedFileMaps(cr3: u64, rangeStart:
                 if cd.sharedFileMaps[j].active == 0 {
                     cd.sharedFileMaps[j] = SharedFileMap{
                         vaddr: rangeEnd, length: tailLen, fileOff: tailOff, writeCap: tailCap,
-                        cr3: cr3, ino: origIno, mmSlot: origMm, active: 1,
-                        ownerCore: origOc, ownerSlot: origOs, lid: origLid,
-                        poisoned: origPoison, pad0: 0, mountGen: origGen
+                        cr3: cr3, ino: origIno, datasetId: origDs, mountGen: origGen,
+                        lid: origLid, mmSlot: origMm, active: 1,
+                        ownerCore: origOc, ownerSlot: origOs, poisoned: origPoison
                     }
                     cd.sharedFileMapCount += 1
                     break
@@ -1134,7 +1296,7 @@ pub fn (cd: mut &CoreColdState) removeOrTrimSharedFileMaps(cr3: u64, rangeStart:
 
 pub fn (cd: mut &CoreColdState) registerSharedFileMap(
     vaddr: u64, length: u64, fileOff: u64, writeCap: u64,
-    cr3: u64, ino: u32, mmSlot: u16, ownerCore: byte, ownerSlot: byte, lid: byte, mountGen: u32
+    cr3: u64, ino: u64, mmSlot: u16, ownerCore: byte, ownerSlot: byte, lid: u16, datasetId: u32, mountGen: u32
 ): bool {
     if cr3 == 0 || length == 0 { return false }
     cd.removeOrTrimSharedFileMaps(cr3, vaddr, vaddr + length)
@@ -1142,9 +1304,9 @@ pub fn (cd: mut &CoreColdState) registerSharedFileMap(
         if cd.sharedFileMaps[i].active == 0 {
             cd.sharedFileMaps[i] = SharedFileMap{
                 vaddr: vaddr, length: length, fileOff: fileOff, writeCap: writeCap,
-                cr3: cr3, ino: ino, mmSlot: mmSlot, active: 1,
-                ownerCore: ownerCore, ownerSlot: ownerSlot, lid: lid,
-                poisoned: 0, pad0: 0, mountGen: mountGen
+                cr3: cr3, ino: ino, datasetId: datasetId, mountGen: mountGen,
+                lid: lid, mmSlot: mmSlot, active: 1,
+                ownerCore: ownerCore, ownerSlot: ownerSlot, poisoned: 0
             }
             cd.sharedFileMapCount += 1
             return true
@@ -1169,9 +1331,9 @@ pub fn (cd: mut &CoreColdState) cloneSharedFileMapsForFork(parentCr3: u64, child
             if cd.sharedFileMaps[j].active == 0 {
                 cd.sharedFileMaps[j] = SharedFileMap{
                     vaddr: src.vaddr, length: src.length, fileOff: src.fileOff, writeCap: src.writeCap,
-                    cr3: childCr3, ino: src.ino, mmSlot: childMmSlot, active: 1,
-                    ownerCore: src.ownerCore, ownerSlot: src.ownerSlot, lid: src.lid,
-                    poisoned: src.poisoned, pad0: 0, mountGen: src.mountGen
+                    cr3: childCr3, ino: src.ino, datasetId: src.datasetId, mountGen: src.mountGen,
+                    lid: src.lid, mmSlot: childMmSlot, active: 1,
+                    ownerCore: src.ownerCore, ownerSlot: src.ownerSlot, poisoned: src.poisoned
                 }
                 cd.sharedFileMapCount += 1
                 break
