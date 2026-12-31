@@ -484,20 +484,31 @@ int main(void) {
         errno = 0;
         if (ioctl(c->nv_fd, BLKDISCARD, drange) != -1 || errno != ESTALE) { fprintf(stderr, "[ap] BLKDISCARD not ESTALE errno=%d\n", errno); return NULL; }
 
-        // C3: fork() from AP-core non-leader thread MUST inherit the fenced lease!
+        // C3 + N-C1: fork() from AP-core non-leader thread MUST inherit the fenced lease, AND
+        // both fresh-opened /dev/nvme0n1 pwrite AND direct-proxied write/writev on inherited
+        // Core-0-owned nv_fd (oc=0 != lCore=1) MUST fail closed with -ESTALE!
         volatile int *ap_shm = (volatile int *)mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
         if (ap_shm == MAP_FAILED) { fprintf(stderr, "[ap] mmap failed\n"); return NULL; }
         *ap_shm = 0;
         pid_t ap_child = fork();
         if (ap_child < 0) { fprintf(stderr, "[ap] fork failed errno=%d\n", errno); munmap((void *)ap_shm, 4096); return NULL; }
         if (ap_child == 0) {
+            int pass = 1;
+            // N-C1: Direct-proxied write & writev on inherited Core-0 FD from Core-1 child!
+            errno = 0;
+            if (write(c->nv_fd, c->pg_bad, 4096) != -1 || errno != ESTALE) pass = 0;
+            struct iovec ciov = { c->pg_bad, 4096 };
+            errno = 0;
+            if (writev(c->nv_fd, &ciov, 1) != -1 || errno != ESTALE) pass = 0;
+            // C3: Fresh-opened /dev/nvme0n1 pwrite on child's own core
             int cfd = open("/dev/nvme0n1", O_RDWR);
-            int pass = 0;
             if (cfd >= 0) {
                 errno = 0;
                 ssize_t wr = pwrite(cfd, c->pg_bad, 4096, 20480);
-                if (wr == -1 && errno == ESTALE) pass = 1;
+                if (wr != -1 || errno != ESTALE) pass = 0;
                 close(cfd);
+            } else {
+                pass = 0;
             }
             __sync_synchronize();
             *ap_shm = pass ? 1 : 2;
