@@ -1004,6 +1004,7 @@ type L2FrontVm = record {
 }
 fn (v: &L2FrontVm) findFnIdx(fid: int): int { if len(v.fns) > 0 && int(v.fns[0].fnId) == fid { return 0 }; for i in 1..len(v.fns) { if int(v.fns[i].fnId) == fid { return i } }; return -1 }
 fn (v: &L2FrontVm) hasFn(fid: int): bool { return v.findFnIdx(fid) >= 0 }
+fn (v: &L2FrontVm) fnAlwaysThrows(fid: int): bool { let fi = v.findFnIdx(fid); return fi >= 0 && fi < len(v.fnMetaFlags) && (v.fnMetaFlags[fi] & byte(8)) != byte(0) }
 fn (v: &L2FrontVm) hasAccessorForSym(sym: u32): bool { for i in 0..len(v.accSyms) { if v.accSyms[i] == sym { return true } }; return false }
 fn (v: &L2FrontVm) isGlobalSymMutable(sym: u32): bool { for i in 0..len(v.mutGlobalSyms) { if v.mutGlobalSyms[i] == sym { return true } }; return false }
 fn (v: &L2FrontVm) stkGet(idx: int): js_val.JsVal { if v.liveFrameBase < 0 { return js_val.JS_UNDEF }; if idx == v.liveFrameBase - 3 { return v.liveCalleeVal }; let r = idx - v.liveFrameBase; return if r >= 0 && r < len(v.liveVals) { v.liveVals[r] } else { js_val.JS_UNDEF } }
@@ -6842,6 +6843,39 @@ fn tryEmitSiblingLoopPolyLoad(
 
 // Phase 122: Inline mixed OWN + TRANS polymorphic store (`L2_ST_PROP_POLY` with `icOwnerFn = -2`, `arities = newShapes`)
 // for bounded shapes (e.g. `SplayTree.Node` `{620->622, 624->623, 622, 623, 625}`) — 0 safepoints, 0 `stPropSlow` calls!
+// Prunes a cold non-entry block that calls a proven always-throwing helper (`error(...)`, `Debug.fail(...)`)
+// into a single `L2_DEOPT_UNCOND`, eliminating dead `NF_SAFEPOINT` calls, `L2_CALLEE_ENV` spills, and callee-saved pushes!
+// Returns new `acc` (>= -1) when pruned, or -2 if not eligible.
+fn emitColdAlwaysThrowDeopt(
+    lc: mut &LowerCtx, f: &js_bc.FunctionHeader, localOrig: int, origBlk: int, bIdx: int,
+    bStart: int, pc: int, opPc: int, hadWriteInBlk: bool, snap: i32, env: mut &[]i32, curAcc: i32
+): i32 {
+    if localOrig <= 0 || len(f.excTable) > 0 || lc.g.blocks[bIdx].isLoopHeader { return i32(-2) }
+    if js_bc.fbHasDeopt(&f.feedback, pc, js_bc.FB_DEOPT_SPEC) || f.l2DeoptPc == u32(pc) || f.l2DeoptPc == u32(opPc) { return i32(-2) }
+    var useSnap = snap
+    var outAcc = curAcc
+    if bIdx == origBlk && !hadWriteInBlk && len(lc.g.blocks[bIdx].preds) == 1 && len(lc.g.blocks[bIdx].phis) == 0 &&
+       !js_bc.fbHasDeopt(&f.feedback, bStart, js_bc.FB_DEOPT_SPEC) && f.l2DeoptPc != u32(bStart) {
+        var pureSoFar = true
+        let bns = &lc.g.blocks[bIdx].nodes
+        for ni in 0..len(bns) {
+            if (lc.g.nodes[bns[ni]].flags & NF_SIDE_EFF) != u16(0) { pureSoFar = false; break }
+        }
+        if pureSoFar {
+            for ni in 0..len(bns) { lc.g.nodes[bns[ni]].flags = lc.g.nodes[bns[ni]].flags | NF_DEAD }
+            lc.g.blocks[bIdx].nodes = []
+            let pr = lc.g.blocks[bIdx].preds[0]
+            for r in 0..len(env) { env[r] = lc.blkEnvOut[pr][r] }
+            outAcc = lc.blkAccOut[pr]
+            useSnap = captureSnap(mut &lc, bStart, env, outAcc)
+        }
+    }
+    let _d = lc.g.addNode(bIdx, L2_DEOPT_UNCOND, REP_NONE, NF_DEOPT | NF_SIDE_EFF, 0, 0, 0, useSnap, u64(0))
+    lc.g.blocks[bIdx].succ0 = -1; lc.g.blocks[bIdx].succ1 = -1; lc.g.blocks[bIdx].extraSuccs = []
+    lc.needsRpoReorder = true
+    return outAcc
+}
+
 fn tryEmitMixedPolyStore(
     lc: mut &LowerCtx, vm: &L2FrontVm, icBase: int, warmPropIcs: &[]int,
     bIdx: int, objNode: i32, valNode: i32, bx: int, st: int, fl: u16, stKeySym: u32, snap: i32, requireTrans: bool
@@ -8709,6 +8743,10 @@ fn lowerFnBlocks(
                     }
                 }
                 if !skipCallSpec && !handledNatMath && vm.hasFn(resolvedFn) {
+                    if vm.fnAlwaysThrows(resolvedFn) {
+                        let thAcc = emitColdAlwaysThrowDeopt(mut &lc, f, localOrig, origBlk, bIdx, bStart, pc, opPc, hadWriteInBlk, snap, mut &env, acc)
+                        if thAcc >= i32(-1) { acc = thAcc; terminated = true; break }
+                    }
                     let tf = &vm.fns[vm.findFnIdx(resolvedFn)]
                     let dArity = int(tf.arity)
                     let canInlArgs = tf.needsCallMeta && b <= 8 && len(tf.code) <= 64 && lc.inlineDepth <= 2
@@ -9189,6 +9227,10 @@ fn lowerFnBlocks(
                     } else {
                         let targetFn = int(sl)
                         if !vm.hasFn(targetFn) { lc.ok = false; lc.bailReason = "bad-meth-fn"; return false }
+                        if vm.fnAlwaysThrows(targetFn) {
+                            let thAcc = emitColdAlwaysThrowDeopt(mut &lc, f, localOrig, origBlk, bIdx, bStart, pc, opPc, hadWriteInBlk, snap, mut &env, acc)
+                            if thAcc >= i32(-1) { acc = thAcc; terminated = true; break }
+                        }
                         let tf = &vm.fns[vm.findFnIdx(targetFn)]
                         let dArity = int(tf.arity)
                         var handledRange = false
@@ -42701,6 +42743,28 @@ pub fn collectL2FrontPlan(vm: mut &js_vm.Vm, ctx: &L2JitCtx, sc: mut &L2Scratch,
     pl.ok = true; pl.estBytes = (estW + 128) * 8; return pl
 }
 
+fn isFnAlwaysThrowCode(f: &js_bc.FunctionHeader): bool {
+    if f.isLazy || f.isGenerator || f.isAsync || len(f.excTable) > 0 { return false }
+    let n = len(f.code)
+    if n < 1 || n > 96 { return false }
+    let effEnd = if n >= 3 && js_bc.opOf(f.code[n - 3]) == js_bc.OP_THROW &&
+                    js_bc.opOf(f.code[n - 2]) == js_bc.OP_LDA_SPEC &&
+                    js_bc.opOf(f.code[n - 1]) == js_bc.OP_RET { n - 2 } else { n }
+    if effEnd < 1 || js_bc.opOf(f.code[effEnd - 1]) != js_bc.OP_THROW { return false }
+    var pc = 0
+    while pc < effEnd {
+        let d = js_bc.decodeInst(&f.code, pc)
+        let op = d.op
+        if op == js_bc.OP_RET || op == js_bc.OP_YIELD || op == js_bc.OP_SWITCH_TABLE { return false }
+        if isJumpOp(op) {
+            let tgt = jumpTargetAt(&f.code, pc)
+            if tgt >= effEnd || tgt <= pc { return false }
+        }
+        pc = d.nextPc
+    }
+    return true
+}
+
 pub fn encodeL2FrontJob(
     vm: &js_vm.Vm, ctx: &L2JitCtx, sc: mut &L2Scratch, pl: &L2FrontPlan,
     compileGen: u32, baseFrameSz: int, prevSr: int, prevL2: int, isSync: bool, buf: mut &cell.ArenaBuf
@@ -42755,9 +42819,10 @@ pub fn encodeL2FrontJob(
         let isEmptyArm = !f.isLazy && !f.isGenerator && !f.isAsync && ((len(f.code) == 1 && js_bc.opOf(f.code[0]) == js_bc.OP_RET) || (len(f.code) == 2 && js_bc.opOf(f.code[0]) == js_bc.OP_LDA_SPEC && js_bc.regA(f.code[0]) == 0 && js_bc.opOf(f.code[1]) == js_bc.OP_RET))
         let regHotOk = f.l2RegEntry != u64(0) || (!f.l2Attempted && cachedIsL2Eligible(sc, f, fid) && len(f.code) >= 4)
         let hasLdArgs = len(f.code) > 0 && js_bc.opOf(f.code[0]) == js_bc.OP_LD_ARGUMENTS
+        let alwaysTh = isFnAlwaysThrowCode(f)
         let ff = (if isB { 1 } else { 0 }) | (if f.isStrict { 2 } else { 0 }) | (if f.isGenerator { 4 } else { 0 }) | (if f.isAsync { 8 } else { 0 }) | (if f.isClassMethod { 16 } else { 0 }) | (if f.hasLoops { 32 } else { 0 }) | (if f.needsEnv { 64 } else { 0 }) | (if f.usesUpvals { 128 } else { 0 }) | (if f.needsCallMeta { 256 } else { 0 }) | (if f.ctorCap7 { 512 } else { 0 }) | (if f.l2Attempted { 1024 } else { 0 }) | (if f.isLazy { 2048 } else { 0 }) | (if regHotOk { 4096 } else { 0 }) | (if hasLdArgs { 8192 } else { 0 }) | (if isEmptyArm { 16384 } else { 0 }) | (if f.l2BgDiscards >= byte(2) { 32768 } else { 0 })
         a[p] = fid | (int(f.arity) << 32) | (int(f.frameSize) << 48); a[p+1] = ff | (int(f.l2Deopts) << 16) | (int(f.l2NonPropDeopts) << 24) | (int(f.l2DeoptPc) << 32)
-        a[p+2] = int(f.ctorSchemaId) | (int(f.protoObjOff) << 32); a[p+3] = int(f.forwardCtorSym) | (if f.l2RegEntry != u64(0) { 1 << 32 } else { 0 })
+        a[p+2] = int(f.ctorSchemaId) | (int(f.protoObjOff) << 32); a[p+3] = int(f.forwardCtorSym) | (if f.l2RegEntry != u64(0) { 1 << 32 } else { 0 }) | (if alwaysTh { 1 << 33 } else { 0 })
         a[p+4] = if isB { icCursor } else { -1 }; a[p+5] = if isB { f.icCount } else { 0 }; p += 6; if isB { icCursor += f.icCount }
         a[p] = len(f.excTable); p += 1
         for ei in 0..len(f.excTable) { let er = &f.excTable[ei]; a[p] = int(er.startBcPc) | (int(er.endBcPc) << 32); a[p+1] = int(er.handlerBcPc) | (int(er.catchReg) << 32); p += 2 }
@@ -42881,7 +42946,7 @@ pub fn decodeL2FrontJob(buf: mut &cell.ArenaBuf): L2FrontJob {
     for _fi in 0..nFn {
         let w0 = a[p]; let w1 = a[p+1]; let w2 = a[p+2]; let w3 = a[p+3]; let icB = a[p+4]; let icC = a[p+5]; p += 6
         let fid = u32(w0 & 0xFFFFFFFF); let ar = u16((w0 >> 32) & 0xFFFF); let fsz = u16((w0 >> 48) & 0xFFFF); let ff = w1 & 0xFFFF
-        append(mut &fnMetaFlags, byte((ff >> 12) & 7))
+        append(mut &fnMetaFlags, byte(((ff >> 12) & 7) | (if (w3 & (1 << 33)) != 0 { 8 } else { 0 })))
         var fh = js_bc.makeFunctionHeader(fid, "", js_val.NO_SYM, ar, u16(0), fsz)
         fh.isStrict = (ff & 2) != 0; fh.isGenerator = (ff & 4) != 0; fh.isAsync = (ff & 8) != 0; fh.isClassMethod = (ff & 16) != 0
         fh.hasLoops = (ff & 32) != 0; fh.needsEnv = (ff & 64) != 0; fh.usesUpvals = (ff & 128) != 0; fh.needsCallMeta = (ff & 256) != 0
