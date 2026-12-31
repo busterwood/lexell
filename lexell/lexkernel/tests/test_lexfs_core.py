@@ -40,7 +40,7 @@ TESTS_DIR = Path(__file__).resolve().parent
 KERNEL_POC = TESTS_DIR.parent
 REPO_ROOT = KERNEL_POC.parent.parent
 LEXFS_DIR = KERNEL_POC / "userspace" / "lexfs"
-LXL_LIB = REPO_ROOT / "lexell" / "lib"
+LXL_LIB = Path(os.environ.get("LXL_LIB") or (REPO_ROOT / "lexell" / "lib"))
 
 DEFAULT_LXLC = REPO_ROOT / "lexell" / "compiler" / "out" / "lxlc"
 FALLBACK_LXLC = Path("/home/chris/Work/lexell/lexell/compiler/out/lxlc")
