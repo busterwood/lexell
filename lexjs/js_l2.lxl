@@ -17001,6 +17001,9 @@ fn runOptimizePass(snap: mut &L2VmSnap, ctx: &L2JitCtx, g: mut &L2Graph, allowAr
     var ldStrictI32Use: []bool = []
     var ldF64Use: []bool = []
     var ldOtherUse: []bool = []
+    var anyLoopTaFold = false
+    var allTaBoxOrig: []i32 = []
+    var allTaBoxInner: []i32 = []
     var hdr = nb - 1
     while hdr >= 1 {
         if !g.blocks[hdr].isLoopHeader { hdr -= 1; continue }
@@ -17596,8 +17599,8 @@ fn runOptimizePass(snap: mut &L2VmSnap, ctx: &L2JitCtx, g: mut &L2Graph, allowAr
             var arrTaKinds: []int = []
 
             // Pre-scan which nodes appear in snapshots and how L2_LD_ELEM nodes are consumed (for Uint32Array truncFlag=1!)
-            // Cached across loop headers to avoid O(loops * (nodes + snaps)) compile time on large functions!
-            if arrSnapDirty || len(g.nodes) != snapNn {
+            // Computed ONCE across all loop headers (extending incrementally for newly added nodes) to avoid O(loops * snaps) on giant fns like zlib a1!
+            if arrSnapDirty {
                 flushSnapFwd(g)
                 snapNn = len(g.nodes)
                 inAnySnap = markSnapNodes(g, snapNn)
@@ -17721,13 +17724,12 @@ fn runOptimizePass(snap: mut &L2VmSnap, ctx: &L2JitCtx, g: mut &L2Graph, allowAr
                     }
                 }
             }
-            // Fold `CHECK_I32(BOX_I32(ta)) -> ta`, `CHECK_F64(BOX_F64(ta)) -> ta`, `CHECK_F64(BOX_I32(ta)) -> I32_TO_F64(ta)`,
-            // `CHECK_I32(b=1, BOX_F64(ta)) -> F64_TO_I32(ta)`, and replace BOX wrappers in snapshots with raw TA loads!
             if anyTaFold {
-                if foldConvNodes(g, true) { arrSnapDirty = true }
-                // Replace `L2_BOX_I32`/`L2_BOX_F64` wrappers in snapshots with inner unboxed `ta` load so DCE kills unused BOXes!
-                if len(taBoxOrigIds) > 0 { arrSnapDirty = true }
-                remapSnapsByPairs(g, &taBoxOrigIds, &taBoxInnerIds)
+                anyLoopTaFold = true
+                for tk in 0..len(taBoxOrigIds) {
+                    append(mut &allTaBoxOrig, taBoxOrigIds[tk])
+                    append(mut &allTaBoxInner, taBoxInnerIds[tk])
+                }
             }
 
             // Induction-Variable Bounds-Check Elimination (BCE) on hoisted dense array & TypedArray ops!
@@ -19007,6 +19009,10 @@ fn runOptimizePass(snap: mut &L2VmSnap, ctx: &L2JitCtx, g: mut &L2Graph, allowAr
             }
         }
         hdr -= 1
+    }
+    if anyLoopTaFold {
+        let _ = foldConvNodes(g, true)
+        if len(allTaBoxOrig) > 0 { remapSnapsByPairs(g, &allTaBoxOrig, &allTaBoxInner) }
     }
     }
 
@@ -23124,8 +23130,7 @@ fn loopDepthWeight(d: int): int {
 
 fn isRematConstNode(g: &L2Graph, vid: int): bool {
     let op = g.nodes[vid].op
-    if op == L2_CONST_F64 { return true }
-    return op == L2_CONST_VAL && isNonRefValNode(g, vid)
+    return op == L2_CONST_F64 || op == L2_CONST_VAL
 }
 
 fn calcSpillCost(g: &L2Graph, vid: int, w: int): int {
@@ -37549,9 +37554,11 @@ fn emitOsrEntryStubs(
                 let okPos = ec.cb.pos()
                 patchAll(mut &ec.cb, &okJmps, okPos)
             } else if op == L2_CHECK_CAP7 {
-                ec.cb.movLoad64(x64_v3.R10, x64_v3.RSP, ta)
-                ec.cb.testMem8ImmSib(x64_v3.R14, x64_v3.R10, 1, 4, byte(1))
-                append(mut &pBails, ec.cb.jccRel32(x64_v3.CC_E))
+                if (nd.flags & NF_WP_PATCH) == u16(0) {
+                    ec.cb.movLoad64(x64_v3.R10, x64_v3.RSP, ta)
+                    ec.cb.testMem8ImmSib(x64_v3.R14, x64_v3.R10, 1, 4, byte(1))
+                    append(mut &pBails, ec.cb.jccRel32(x64_v3.CC_E))
+                }
             } else if op == L2_LD_OV_PTR {
                 ec.cb.movLoad64(x64_v3.R10, x64_v3.RSP, ta)
                 ec.cb.movLoad32Sib(x64_v3.R10, x64_v3.R14, x64_v3.R10, 1, 4)
@@ -39774,6 +39781,27 @@ fn runWatchpointLowering(snap: &L2VmSnap, ctx: &L2JitCtx, g: mut &L2Graph) {
                         let knd = g.nodes[g.blocks[b].nodes[ki]]
                         if knd.op == L2_CHECK_SHAPE && knd.a == nd.a && knd.b >= i32(0) && (knd.flags & NF_DEAD) == u16(0) {
                             sidC = js_val.i32ToU32Bits(knd.b); break
+                        }
+                    }
+                    if sidC == u32(0) {
+                        // Also check following nodes in same block before any cap7-dependent access on nd.a or safepoint!
+                        // Pass 4b1 inserts L2_CHECK_CAP7 right after L2_CHECK_OBJ, which precedes L2_CHECK_SHAPE!
+                        let ndAObj = g.nodes[int(nd.a)].op == L2_CHECK_OBJ
+                        let ndASrc = if ndAObj { g.nodes[int(nd.a)].a } else { i32(-1) }
+                        for ki in (ni + 1)..nLen {
+                            let knd = g.nodes[g.blocks[b].nodes[ki]]
+                            if knd.op == L2_NOP || (knd.flags & NF_DEAD) != u16(0) { continue }
+                            if knd.op == L2_CHECK_SHAPE && knd.a == nd.a && knd.b >= i32(0) && knd.c == i32(0) {
+                                sidC = js_val.i32ToU32Bits(knd.b); break
+                            }
+                            if (knd.flags & NF_SAFEPOINT) != u16(0) || knd.op == L2_ST_SLOT_TRANS || knd.op == L2_ST_PROP_POLY {
+                                break
+                            }
+                            if (knd.flags & NF_KNOWN_CAP7) != u16(0) || knd.op == L2_LD_OV_PTR {
+                                if knd.a == nd.a || (ndAObj && knd.a >= i32(0) && g.nodes[int(knd.a)].op == L2_CHECK_OBJ && g.nodes[int(knd.a)].a == ndASrc) {
+                                    break
+                                }
+                            }
                         }
                     }
                     if sidC == u32(0) && len(g.blocks[b].preds) == 1 {
