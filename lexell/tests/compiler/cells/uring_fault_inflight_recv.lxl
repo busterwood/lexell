@@ -1,0 +1,193 @@
+// A worker Cell has an in-flight io_uring socket receive (IORING_OP_RECV) parked on a quiet
+// TCP connection — both into its private heap and into an ArenaBuf.bytesMut() slice — when a
+// sibling task triggers (a) panic and (b) a real SEGV_PKUERR foreign-key write (when keys >= 2).
+// Quiescence must cancel and await the in-flight receive before unmapping the Cell's heap or
+// recycling the ArenaBuf, so Cell 0 writing to the peer socket afterward never corrupts newly
+// allocated ArenaBufs or sibling Cells, and /proc/self/fd stays stable.
+// expect: panic rounds true
+// expect: mpk round true
+// expect: fds stable true
+// expect: arena intact true
+// timeout: 20
+import "cell"
+import "ffi"
+import "fs"
+import "net"
+import "strings"
+import "task"
+
+type StartMsg = value record { port: int; faultAddr: int; useArena: int }
+
+fn address(p: ptr): int {
+    var b = ffi.alloc(8)
+    b.setPtr(0, p)
+    var addr = 0
+    for i in 0..8 { addr = addr * 256 + int(b.get(7 - i)) }
+    return addr
+}
+
+fn keyCount(): int {
+    return match cell.isolation() {
+        cell.Isolation.Keys(n) { n }
+        cell.Isolation.NoKeys { 0 }
+    }
+}
+
+fn holder(tx0: cell.Tx[int]): int {
+    var tx = tx0
+    var m = ffi.alloc(16)
+    m.set(0, byte(0x6b))
+    tx.send(address(m.ptr())).unwrap()
+    var done = false
+    var tries = 0
+    while !done && tries < 3000 {
+        match tx.trySend(0) {
+            Ok(_) {}
+            Err(e) {
+                match e {
+                    cell.SendError.Closed(_) { done = true }
+                    else {}
+                }
+            }
+        }
+        if !done {
+            let _ = task.sleep(1)
+            tries += 1
+        }
+    }
+    return if done && m.get(0) == byte(0x6b) { 1 } else { -1 }
+}
+
+fn blockedHeapRecv(c: net.Conn): int {
+    var buf = array(4096, byte(0))
+    let _ = c.read(mut &buf)
+    return 0
+}
+
+fn blockedArenaRecv(c: net.Conn): int {
+    var ab = cell.arenaBuf(4096).unwrap()
+    ab.fill(byte(0xaa))
+    let mv = ab.bytesMut()
+    let _ = c.read(mv)
+    return 0
+}
+
+fn faultTrigger(addr: int): int {
+    let _ = task.sleep(10)
+    if addr == 0 {
+        panic("panic during inflight uring recv")
+    }
+    var m = ffi.alloc(8)
+    var bits = addr
+    for i in 0..8 {
+        m.set(i, byte(bits % 256))
+        bits = bits / 256
+    }
+    ffi.poke(m.getPtr(0), 0, byte(0xee))
+    return 0
+}
+
+fn recvFaultWorker(arg: StartMsg): int {
+    task.scope(fn(s: mut &task.Scope) {
+        let c = net.connect(&("127.0.0.1:" + arg.port.toStr())).unwrap()
+        if arg.useArena != 0 {
+            s.spawn(blockedArenaRecv, c)
+        } else {
+            s.spawn(blockedHeapRecv, c)
+        }
+        s.spawn(faultTrigger, arg.faultAddr)
+    })
+    return 0
+}
+
+fn listenPort(ln: &net.Listener): int {
+    let addr = ln.localAddr()
+    let parts = strings.split(&addr, ":")
+    return strings.parseInt(parts[len(parts) - 1]).unwrap()
+}
+
+fn countFds(): int {
+    match fs.listNames("/proc/self/fd") {
+        Ok(ns) { return len(ns) }
+        Err(_) { return -1 }
+    }
+}
+
+fn runPanicRound(useArena: int): bool {
+    let ln = net.listen("127.0.0.1:0").unwrap()
+    let port = listenPort(&ln)
+    let h = cell.spawn(recvFaultWorker, StartMsg{port: port, faultAddr: 0, useArena: useArena}).unwrap()
+    let peer = ln.accept().unwrap()
+    var ok = false
+    match h.join() {
+        Ok(_) {}
+        Err(f) {
+            match f {
+                cell.CellFault.Panicked(code, _, _) { ok = code == 12 }
+                else {}
+            }
+        }
+    }
+    // Allocate a fresh ArenaBuf immediately (likely reusing the faulted worker's arena block)
+    // and write to the peer socket; the cancelled recv must NOT touch our fresh buffer.
+    var fresh = cell.arenaBuf(4096).unwrap()
+    fresh.fill(byte(0x42))
+    let _w = peer.writeStr("AFTER_FAULT_PAYLOAD_SHOULD_NEVER_LAND")
+    let _s = task.sleep(5)
+    var intact = true
+    for i in 0..64 {
+        if fresh.get(i) != byte(0x42) { intact = false }
+    }
+    return ok && intact
+}
+
+fn main() {
+    // Warm up Cell 0's reactor and doorbell before taking fd baseline.
+    if !runPanicRound(0) { panic("warmup failed") }
+    let fdsBefore = countFds()
+
+    var panicOk = true
+    for i in 0..6 {
+        if !runPanicRound(i % 2) { panicOk = false }
+    }
+
+    var mpkOk = true
+    if keyCount() >= 2 {
+        mpkOk = false
+        let cell.Pipe{tx: htx, rx: hrx} = cell.channel[int](2)
+        let hh = cell.spawn(holder, htx).unwrap()
+        let ln = net.listen("127.0.0.1:0").unwrap()
+        let port = listenPort(&ln)
+        var gotMemFault = false
+        {
+            var rx = hrx
+            let targetAddr = rx.recv().unwrap()
+            let hw = cell.spawn(recvFaultWorker, StartMsg{port: port, faultAddr: targetAddr, useArena: 1}).unwrap()
+            let peer = ln.accept().unwrap()
+            match hw.join() {
+                Ok(_) {}
+                Err(f) {
+                    match f {
+                        cell.CellFault.MemoryViolation(faddr, pkey) {
+                            gotMemFault = faddr == targetAddr && pkey > 0 && pkey <= 14
+                        }
+                        else {}
+                    }
+                }
+            }
+            let _ = peer.writeStr("AFTER_MPK_FAULT")
+        }
+        let holderRes = hh.join().unwrap()
+        mpkOk = gotMemFault && holderRes == 1
+    }
+
+    var checkBuf = cell.arenaBuf(4096).unwrap()
+    checkBuf.fill(byte(0x55))
+    let arenaIntact = checkBuf.get(0) == byte(0x55) && checkBuf.get(4095) == byte(0x55)
+    let fdsAfter = countFds()
+
+    println("panic rounds " + panicOk.toStr())
+    println("mpk round " + mpkOk.toStr())
+    println("fds stable " + (fdsBefore > 0 && fdsBefore == fdsAfter).toStr())
+    println("arena intact " + arenaIntact.toStr())
+}

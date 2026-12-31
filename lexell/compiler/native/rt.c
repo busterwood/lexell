@@ -448,6 +448,8 @@ struct rt_cell {
     struct k_cqe* cqes;
     bool ur_epoll_armed;
     int64_t ur_inflight;
+    void* ur_ring_map;
+    size_t ur_ring_len, ur_sqes_len;
     int64_t spin_cur;
     int64_t spin_gaps[RT_SPIN_N];
     int spin_ngap;
@@ -565,6 +567,7 @@ static void rt_cell_defaults(rt_cell* ctx) {
 #define rt_sqes (RTC()->self->sqes)
 #define rt_cqes (RTC()->self->cqes)
 #define rt_ur_epoll_armed (RTC()->self->ur_epoll_armed)
+#define rt_ur_inflight (RTC()->self->ur_inflight)
 #define rt_spin_cur (RTC()->self->spin_cur)
 #define rt_spin_gaps (RTC()->self->spin_gaps)
 #define rt_spin_ngap (RTC()->self->spin_ngap)
@@ -5743,7 +5746,11 @@ static void rt_epoll_events(struct k_epoll_event* ev, i64 n) {
    wait). One ring per process, made at the first socket (so a task.workers child makes its own);
    SINGLE_ISSUER | DEFER_TASKRUN: completions are produced only inside io_uring_enter, on this
    thread, with no interrupt of the running code. */
-enum { S_IO_URING_SETUP = 425, S_IO_URING_ENTER = 426 };
+enum { S_IO_URING_SETUP = 425, S_IO_URING_ENTER = 426
+#ifdef RT_CELLS
+       , S_IO_URING_REGISTER = 427
+#endif
+};
 struct k_sqe { uint8_t op, flags; uint16_t ioprio; int32_t fd; uint64_t off, addr; uint32_t len, opflags;
                uint64_t ud; uint16_t bufi, pers; int32_t splice; uint64_t addr3, pad; };
 struct k_cqe { uint64_t ud; int32_t res; uint32_t flags; };
@@ -5761,7 +5768,12 @@ struct k_ur_params { uint32_t sq_entries, cq_entries, flags, sq_thread_cpu, sq_t
 #define K_UR_TAG_EPOLL (2ull << 56)
 #define K_UR_TAG_CANCEL (3ull << 56)
 #define K_ECANCELED 125
-#ifndef RT_CELLS
+#ifdef RT_CELLS
+#define K_UR_REG_SYNC_CANCEL 24
+#define K_UR_CANCEL_ALL (1u << 0)
+#define K_UR_CANCEL_ANY (1u << 2)
+static bool rt_uring_disabled;
+#else
 static int rt_uring = -1;                 /* -1 not decided yet, 0 epoll only, 1 the ring */
 static int rt_ring = -1;
 static uint32_t *rt_sqh, *rt_sqt, *rt_cqh, *rt_cqt;
@@ -5782,7 +5794,13 @@ static i64 rt_ur_submit(uint32_t minc, int ms) {
     return sys6(S_IO_URING_ENTER, rt_ring, sub, minc, flags, (flags & 8) ? (i64)&arg : 0, (flags & 8) ? sizeof arg : 0);
 }
 static struct k_sqe* rt_sqe(void) {
+#ifdef RT_CELLS
+    while (rt_sqlocal - __atomic_load_n(rt_sqh, __ATOMIC_ACQUIRE) >= rt_sqn) {
+        if (rt_ur_submit(0, 0) != -4) break;
+    }
+#else
     if (rt_sqlocal - __atomic_load_n(rt_sqh, __ATOMIC_ACQUIRE) >= rt_sqn) rt_ur_submit(0, 0);
+#endif
     struct k_sqe* q = &rt_sqes[rt_sqlocal & rt_sqmask];
     rt_sqlocal++;
     memset(q, 0, sizeof *q);
@@ -5807,13 +5825,11 @@ static bool rt_uring_on(void) {
     if (rt_uring >= 0) return rt_uring;
     rt_uring = 0;
 #ifdef RT_CELLS
-    /* Worker Cells stay on epoll until io_uring quiescence is implemented for reclamation: an
-       epoll set has no user-memory write in flight once its descriptor is closed, while the
-       kernel may still write a receive or read buffer until its io_uring completion arrives. */
-    if (RTC()->self->id != 0) return false;
-#endif
+    if (rt_uring_disabled) return false;
+#else
     const char* v = getenv("LXL_URING");
     if (v && v[0] == '0') return false;
+#endif
     if (rt_fd_room(0) < 0) return false;                            /* the epoll set, watched from the ring */
     struct k_ur_params p;
     memset(&p, 0, sizeof p);
@@ -5853,6 +5869,12 @@ static bool rt_uring_on(void) {
     rt_cqes = (struct k_cqe*)(b + p.cq_cqes);
     rt_sqes = (struct k_sqe*)e;
     rt_sqlocal = *rt_sqt;
+#ifdef RT_CELLS
+    RTC()->self->ur_ring_map = b;
+    RTC()->self->ur_ring_len = (size_t)sl;
+    RTC()->self->ur_sqes_len = (size_t)p.sq_entries * sizeof(struct k_sqe);
+    rt_ur_inflight = 0;
+#endif
     rt_ring = (int)fd;
     rt_uring = 1;
     rt_ur_arm_epoll();
@@ -5868,6 +5890,9 @@ static void rt_ur_reap(struct k_epoll_event* ev, i64 nev) {
         uint64_t kind = c->ud & (0xffull << 56);
         if (kind == K_UR_TAG_OP) {
             rt_uop* o = (rt_uop*)(c->ud & ((1ull << 56) - 1));
+#ifdef RT_CELLS
+            if (rt_ur_inflight > 0) rt_ur_inflight--;
+#endif
             o->res = c->res;
             o->done = 1;
             if (o->file) rt_wake_front(o->t); else rt_wake(o->t);
@@ -5967,6 +5992,8 @@ static void rt_poll_env_cfg(void) {
     if (v) for (; *v >= '0' && *v <= '9'; v++) us = us * 10 + (*v - '0');
     rt_spin_ns = us > 1000000 ? 1000000000 : us * 1000;
     rt_trim_cfg();
+    const char* u = getenv("LXL_URING");
+    rt_uring_disabled = u && u[0] == '0';
     rt_mwait_init();
 }
 #define RT_SPIN_OVER_NS 1000               /* over-subscribed clamp: 1 us */
@@ -6073,8 +6100,8 @@ static void rt_poll(bool block, const char* w) {
                 /* Pure ring/join waits can sleep in hardware on one watched
                    cache line (the single ring's producer word or the Cell's
                    multi-wait doorbell).  Keep the pause/epoll path when I/O,
-                   signals, jobs or io_uring also need polling each round. */
-                if (rt_mwait_kind && !rt_nio && !rt_nsig && !rt_njobs && rt_ring < 0)
+                   signals, jobs or in-flight io_uring ops also need polling. */
+                if (rt_mwait_kind && !rt_nio && !rt_nsig && !rt_njobs && !rt_ur_inflight)
                     hw_watch = rt_wake_poll_spin_begin();
                 if (hw_watch) {
                     for (;;) {
@@ -6105,9 +6132,9 @@ static void rt_poll(bool block, const char* w) {
                     do {
                         /* Scan ring/join waits directly: pure ring traffic needs no
                            system call. Poll epoll/io_uring only when there is I/O,
-                           signals, jobs or the uring to service, as before. */
+                           signals, jobs or an in-flight uring op to service. */
                         rt_wake_scan_current();
-                        if (!rt_rq_head && (rt_nio || rt_nsig || rt_njobs || rt_ring >= 0)) {
+                        if (!rt_rq_head && (rt_nio || rt_nsig || rt_njobs || rt_ur_inflight)) {
                             if (rt_ring >= 0) { rt_ur_submit(0, 0); rt_ur_reap(ev, 256); }
                             else rt_epoll_events(ev, SYS4(S_EPOLL_WAIT, rt_epfd, ev, 256, 0));
                         }
@@ -6615,6 +6642,9 @@ int64_t lxllib_net_recv(int64_t fd, void* b, int64_t n, const char* w, int64_t* 
     q->ud = rt_uop_ud(&o);
     rt_fds[fd].rd = rt_cur;             /* a hangup wakes it too (it parks again until o is done) */
     rt_nio++;
+#ifdef RT_CELLS
+    rt_ur_inflight++;
+#endif
     int r = RT_WOK;
     while (!o.done) {
         r = rt_park_until(true, rt_cur->deadline, w);
@@ -6649,9 +6679,16 @@ int64_t lxllib_net_recv(int64_t fd, void* b, int64_t n, const char* w, int64_t* 
 #define RT_NORING (-((int64_t)1 << 40))
 static bool rt_cc_timed(void);
 int64_t lxllib_file_op(int64_t op, int64_t fd, void* b, int64_t n, int64_t off, const char* w) {
+#ifdef RT_CELLS
+    rt_nopark(w);
+    if (!rt_rq_head && !rt_nio && !rt_nheap && !rt_njobs && !rt_cc_timed() && !rt_wake_has_waits())
+        return RT_NORING;
+    if (!rt_uring_on()) return RT_NORING;
+#else
     if (!rt_uring_on()) return RT_NORING;
     rt_nopark(w);
     if (!rt_rq_head && !rt_nio && !rt_nheap && !rt_njobs && !rt_cc_timed()) return RT_NORING;
+#endif
     rt_uop o = {rt_cur, 0, 0, 1};
     struct k_sqe* q = rt_sqe();
     q->fd = (int32_t)fd;
@@ -6684,6 +6721,9 @@ int64_t lxllib_file_op(int64_t op, int64_t fd, void* b, int64_t n, int64_t off, 
        64 task switches away, and lexdb's log writer waits on this (design/lexdb.md 9.60). */
     if (rt_rq_head) rt_ur_submit(0, 0);
     rt_nio++;
+#ifdef RT_CELLS
+    rt_ur_inflight++;
+#endif
     while (!o.done) rt_park_until(false, RT_NEVER, w);
     rt_nio--;
     return o.res;
@@ -7060,15 +7100,118 @@ void rt_blocking(rt_dfn fn, void* a, const char* w) {
 }
 
 #ifdef RT_CELLS
-/* Stop a worker Cell's helper pool and close its reactor descriptors, on the Cell's OS stack
-   after its root task returned or faulted and before reclamation (design/cells.md 11.3). No task
-   or reactor runs any more, and this thread alone owns the pool. Helpers drain the jobs still
-   queued (their buffers stay mapped until reclamation), then exit on helper_stop; pthread_join
-   (rt_n_libc[7]) waits for every helper, and with it the job it was running, so no helper can
-   touch the Cell's memory or eventfd afterwards. io_uring is not used by a worker Cell until its
-   own quiescence exists (rt_uring_on), so closing the epoll set leaves nothing in flight. */
+/* Synchronously cancel and wait for every in-flight io_uring op on this Cell's ring, then unmap
+   the SQE and SQ/CQ ring mappings BEFORE closing the ring fd so f_count drops to 0 immediately
+   and no kernel/io-wq worker can write a buffer after reclamation unmaps the Cell's memory or
+   recycles an arena slot. Runs on the Cell's own OS thread (satisfying SINGLE_ISSUER) and OS
+   stack, with its PKRU active. Never calls rt_ur_reap (never dereferences rt_uop* on dead or
+   corrupt coroutine stacks and never re-arms rt_epfd). */
+static void rt_ur_quiesce(void) {
+    rt_cell* c = RTC()->self;
+    int fd = rt_ring;
+    if (fd < 0) {
+        rt_uring = 0;                       /* disallow late ring creation during teardown */
+        return;
+    }
+    rt_uring = 0;
+    rt_ring = -1;
+    rt_ur_epoll_armed = false;
+
+    struct {
+        uint64_t addr;
+        int32_t fd;
+        uint32_t flags;
+        struct { int64_t s, ns; } timeout;
+        uint8_t opcode;
+        uint8_t pad[7];
+        uint64_t pad2[3];
+    } reg;
+    bool sync_ok = true;
+    for (;;) {
+        i64 g;
+        do { g = sys6(S_IO_URING_ENTER, fd, 0, 0, 1 /* IORING_ENTER_GETEVENTS */, 0, 0); } while (g == -4);
+        memset(&reg, 0, sizeof reg);
+        reg.flags = K_UR_CANCEL_ALL | K_UR_CANCEL_ANY;
+        reg.timeout.s = -1;
+        reg.timeout.ns = -1;
+        i64 r;
+        do { r = SYS4(S_IO_URING_REGISTER, fd, K_UR_REG_SYNC_CANCEL, &reg, 1); } while (r == -4);
+        if (r > 0) continue;                /* cancelled >= 1; loop until 0 / -ENOENT */
+        if (r == 0 || r == -K_ENOENT) break;
+        sync_ok = false;                    /* fallback if io_uring_register is unavailable */
+        break;
+    }
+    if (!sync_ok && c->sqh && c->sqt && c->cqh && c->cqt && c->sqes && c->cqes) {
+        /* Discard unsubmitted SQEs so we never start ops that had not been submitted, and subtract
+           their K_UR_TAG_OP entries from ur_inflight. */
+        uint32_t sqt = __atomic_load_n(c->sqt, __ATOMIC_ACQUIRE);
+        for (uint32_t i = sqt; i != c->sqlocal; i++) {
+            if ((c->sqes[i & c->sqmask].ud & (0xffull << 56)) == K_UR_TAG_OP && c->ur_inflight > 0)
+                c->ur_inflight--;
+        }
+        c->sqlocal = sqt;
+        uint32_t h = *c->cqh, t = __atomic_load_n(c->cqt, __ATOMIC_ACQUIRE);
+        for (; h != t; h++) {
+            if ((c->cqes[h & c->cqmask].ud & (0xffull << 56)) == K_UR_TAG_OP && c->ur_inflight > 0)
+                c->ur_inflight--;
+        }
+        __atomic_store_n(c->cqh, h, __ATOMIC_RELEASE);
+        if (c->ur_inflight > 0 && c->sqlocal - __atomic_load_n(c->sqh, __ATOMIC_ACQUIRE) < c->sqn) {
+            struct k_sqe* q = &c->sqes[c->sqlocal & c->sqmask];
+            c->sqlocal++;
+            memset(q, 0, sizeof *q);
+            q->op = K_UR_CANCEL;
+            q->opflags = K_UR_CANCEL_ALL | K_UR_CANCEL_ANY;
+            q->ud = K_UR_TAG_CANCEL;
+            __atomic_store_n(c->sqt, c->sqlocal, __ATOMIC_RELEASE);
+            uint32_t sub = c->sqlocal - __atomic_load_n(c->sqh, __ATOMIC_ACQUIRE);
+            i64 r;
+            do { r = sys6(S_IO_URING_ENTER, fd, sub, 0, 1, 0, 0); } while (r == -4);
+            while (c->ur_inflight > 0) {
+                h = *c->cqh;
+                t = __atomic_load_n(c->cqt, __ATOMIC_ACQUIRE);
+                if (h == t) {
+                    r = sys6(S_IO_URING_ENTER, fd, 0, 1, 1, 0, 0);
+                    if (r == -4) continue;
+                    if (r < 0) break;
+                    t = __atomic_load_n(c->cqt, __ATOMIC_ACQUIRE);
+                }
+                for (; h != t; h++) {
+                    if ((c->cqes[h & c->cqmask].ud & (0xffull << 56)) == K_UR_TAG_OP && c->ur_inflight > 0)
+                        c->ur_inflight--;
+                }
+                __atomic_store_n(c->cqh, h, __ATOMIC_RELEASE);
+            }
+        }
+    }
+    i64 g;
+    do { g = sys6(S_IO_URING_ENTER, fd, 0, 0, 1, 0, 0); } while (g == -4);
+    c->ur_inflight = 0;
+    if (c->sqes && c->ur_sqes_len) {
+        rt_munmap_keyed(c->sqes, c->ur_sqes_len);
+        c->sqes = 0;
+        c->ur_sqes_len = 0;
+    }
+    if (c->ur_ring_map && c->ur_ring_len) {
+        rt_munmap_keyed(c->ur_ring_map, c->ur_ring_len);
+        c->ur_ring_map = 0;
+        c->ur_ring_len = 0;
+    }
+    c->sqh = c->sqt = c->cqh = c->cqt = 0;
+    c->cqes = 0;
+    SYS(S_CLOSE, fd, 0, 0);
+}
+
+/* Quiesce a worker Cell's io_uring ring, stop its helper pool and close its reactor descriptors,
+   on the Cell's OS stack after its root task returned or faulted and before reclamation
+   (design/cells.md 11.3). No task or reactor runs any more, and this thread alone owns both the
+   ring and the pool. io_uring ops are cancelled and awaited synchronously and the ring is
+   unmapped and closed first; helpers then drain remaining queued jobs and exit on helper_stop,
+   and pthread_join (rt_n_libc[7]) waits for every helper so nothing can touch the Cell's heap,
+   key-0 arena buffers, fds or eventfd afterwards. */
 static void rt_cell_quiesce(void) {
     rt_cell* c = RTC()->self;
+    rt_ur_quiesce();
     __atomic_store_n(&rt_pool_asleep, 0, __ATOMIC_RELAXED);
     if (rt_npool > 0) {
         rt_pool_lock();
@@ -7397,7 +7540,19 @@ void lxllib_after_fork(void) {
 #ifdef RT_CELLS
     rt_wake_after_fork_reset();
 #endif
-    if (rt_ring >= 0) { SYS(S_CLOSE, rt_ring, 0, 0); rt_ring = -1; }
+    if (rt_ring >= 0) {
+#ifdef RT_CELLS
+        rt_cell* c = RTC()->self;
+        if (c->sqes && c->ur_sqes_len) { rt_munmap_keyed(c->sqes, c->ur_sqes_len); c->sqes = 0; c->ur_sqes_len = 0; }
+        if (c->ur_ring_map && c->ur_ring_len) { rt_munmap_keyed(c->ur_ring_map, c->ur_ring_len); c->ur_ring_map = 0; c->ur_ring_len = 0; }
+        c->sqh = c->sqt = c->cqh = c->cqt = 0;
+        c->cqes = 0;
+        rt_ur_epoll_armed = false;
+        rt_ur_inflight = 0;
+#endif
+        SYS(S_CLOSE, rt_ring, 0, 0);
+        rt_ring = -1;
+    }
     rt_uring = -1;
     if (rt_sigfd >= 0) { SYS(S_CLOSE, rt_sigfd, 0, 0); rt_sigfd = -1; }
     if (rt_pool_efd >= 0) { SYS(S_CLOSE, rt_pool_efd, 0, 0); rt_pool_efd = -1; }
@@ -7580,7 +7735,20 @@ int64_t lxllib_proc_fork(void) {
 #ifdef RT_CELLS
         rt_wake_after_fork_reset();
 #endif
-        if (rt_ring >= 0) { SYS(S_CLOSE, rt_ring, 0, 0); rt_ring = -1; rt_uring = -1; }
+        if (rt_ring >= 0) {
+#ifdef RT_CELLS
+            rt_cell* c = RTC()->self;
+            if (c->sqes && c->ur_sqes_len) { rt_munmap_keyed(c->sqes, c->ur_sqes_len); c->sqes = 0; c->ur_sqes_len = 0; }
+            if (c->ur_ring_map && c->ur_ring_len) { rt_munmap_keyed(c->ur_ring_map, c->ur_ring_len); c->ur_ring_map = 0; c->ur_ring_len = 0; }
+            c->sqh = c->sqt = c->cqh = c->cqt = 0;
+            c->cqes = 0;
+            rt_ur_epoll_armed = false;
+            rt_ur_inflight = 0;
+#endif
+            SYS(S_CLOSE, rt_ring, 0, 0);
+            rt_ring = -1;
+            rt_uring = -1;
+        }
         SYS4(S_RT_SIGPROCMASK, 2, &rt_sup_old, 0, 8);
         SYS(S_PRCTL, 1, K_SIGTERM, 0);                             /* PR_SET_PDEATHSIG */
         if (SYS(S_GETPPID, 0, 0, 0) != parent) SYS(S_KILL, SYS(S_GETPID, 0, 0, 0), K_SIGTERM, 0);

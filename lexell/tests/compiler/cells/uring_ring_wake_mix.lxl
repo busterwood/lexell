@@ -1,0 +1,87 @@
+// Regression test for combined io_uring + RT_CELL_TAG eventfd wakeups + spin/MWAITX:
+// a worker opens, uses and closes a TCP socket (activating its per-Cell io_uring ring), then
+// alternates fast SPSC ping-pong (direct spin / MWAITX path with rt_ur_inflight == 0) and
+// delayed messages past the spin window (blocking io_uring_enter waking via K_UR_TAG_EPOLL ->
+// RT_CELL_TAG eventfd). Also tests multi-wait wakeups while a sibling task sleeps on a socket.
+// expect: fast sum true
+// expect: delayed sum true
+// expect: worker ok true
+// timeout: 15
+import "cell"
+import "net"
+import "task"
+
+fn socketTouch(addr: str): int {
+    let c = net.connect(&addr).unwrap()
+    c.writeStr("hi").unwrap()
+    var b = array(8, byte(0))
+    return c.read(mut &b).unwrap()
+}
+
+fn worker(ports0: cell.Ports[int, int]): int {
+    var p = ports0
+    // Activate this worker's per-Cell io_uring ring via a real socket exchange, then close it.
+    let ln = net.listen("127.0.0.1:0").unwrap()
+    let addr = ln.localAddr()
+    var sockOk = false
+    task.scope(fn(s: mut &task.Scope) {
+        let f = s.start(socketTouch, addr.clone())
+        let srv = ln.accept().unwrap()
+        var b = array(8, byte(0))
+        let n = srv.read(mut &b).unwrap()
+        srv.writeStr("yo").unwrap()
+        let fn2 = f.wait().unwrap()
+        sockOk = n == 2 && fn2 == 2
+    })
+    if !sockOk { return -1 }
+
+    // Now rt_ring >= 0 while rt_ur_inflight == 0: echo channel messages across both fast
+    // ping-pong bursts and delayed wakeups (sleeping in io_uring_enter on RT_CELL_TAG).
+    var count = 0
+    while true {
+        match p.rx.recv() {
+            Ok(v) {
+                p.tx.send(v + 1).unwrap()
+                count += 1
+            }
+            Err(e) {
+                match e {
+                    cell.RecvError.Closed { return count }
+                    else { return -2 }
+                }
+            }
+        }
+    }
+    return count
+}
+
+fn main() {
+    let cell.Pipe{tx: reqTx, rx: reqRx} = cell.channel[int](4)
+    let cell.Pipe{tx: repTx, rx: repRx} = cell.channel[int](4)
+    let h = cell.spawn(worker, cell.Ports[int, int]{rx: reqRx, tx: repTx}).unwrap()
+
+    var fastSum = 0
+    var delayedSum = 0
+    {
+        var tx = reqTx
+        var rx = repRx
+        // Fast burst (exercises direct spin / MWAITX even after rt_ring >= 0)
+        for i in 1..201 {
+            tx.send(i).unwrap()
+            fastSum += rx.recv().unwrap()
+        }
+        // Delayed sends (exceed default 50 us spin window -> blocks in io_uring_enter ->
+        // wakes via K_UR_TAG_EPOLL + RT_CELL_TAG eventfd)
+        for i in 1..11 {
+            let _ = task.sleep(2)
+            tx.send(i * 10).unwrap()
+            delayedSum += rx.recv().unwrap()
+        }
+    }
+    let count = h.join().unwrap()
+    // sum(2..201) = 200 * 203 / 2 = 20300
+    // sum(11, 21, ..., 101) = 560
+    println("fast sum " + (fastSum == 20300).toStr())
+    println("delayed sum " + (delayedSum == 560).toStr())
+    println("worker ok " + (count == 210).toStr())
+}

@@ -659,8 +659,9 @@ about 20-30 cycles a message. Instead the fence is asymmetric:
 
 ### 8.4 Parking only the calling task
 
-- Before parking, a Cell with no other runnable task, I/O, jobs or io_uring
-  waits directly on the peer index for the adaptive/fixed `LXL_SPIN_US` window
+- Before parking, a Cell with no other runnable task, I/O, jobs or in-flight
+  io_uring op (`rt_ur_inflight == 0`) waits directly on the peer index for the
+  adaptive/fixed `LXL_SPIN_US` window
   (`rt_wake_ring_wait`): recv waits for `head != tail`, send for
   `head - tail <= mask`. A short 32-iteration `pause` burst preserves the
   low-latency prompt-reply path; if the peer has not answered, an out-of-line
@@ -974,13 +975,22 @@ normal end, in which case steps 2-6 find nothing left):
 2. Cancel the Cells it spawned (`pub->parent` links) and wait for each to end
    (a plain loop on its own eventfd: there is no reactor any more); discard
    their results with `rt_x_release`.
-3. Quiesce the kernel: submit `IORING_OP_ASYNC_CANCEL` with
-   `IORING_ASYNC_CANCEL_ANY`, reap until `ur_inflight` is 0, close the ring
-   (the kernel may write a buffer until its completion arrives); wait until the
-   Cell's helpers have finished their jobs (`njobs`), then stop them.
-4. Close every fd in `fdown`: the runtime marks the fds it opens for the Cell
-   (open, socket, accept, pipe, eventfd, epoll, signalfd, io_uring) and clears
-   them on close. Fds a C library opened are not known and stay open.
+3. Quiesce the kernel: synchronously cancel and await all in-flight io_uring
+   ops with `io_uring_register(IORING_REGISTER_SYNC_CANCEL)` using
+   `IORING_ASYNC_CANCEL_ALL | IORING_ASYNC_CANCEL_ANY` (timeout `{-1, -1}`,
+   looping while `r > 0` with `IORING_ENTER_GETEVENTS` flushes; falling back
+   to `IORING_OP_ASYNC_CANCEL` with `ALL | ANY` and draining `ur_inflight` if
+   `io_uring_register` is unavailable), then unmap the SQE and SQ/CQ ring
+   mappings before closing `rt_ring` so `f_count` drops to 0 immediately (the
+   kernel may write a buffer until its op completes); wait until the Cell's
+   helpers have finished their jobs (`njobs`), stop and join them, then close
+   `rt_pool_efd` and `rt_epfd`.
+4. Close every fd in `fdown`: the runtime marks the program fds it opens for
+   the Cell (open, socket, accept, pipe, pidfd, etc.) and clears them on
+   close; internal runtime descriptors (`epfd`, `pool_efd`, `wake_efd`,
+   `sigfd`, `rt_ring`) are never marked in `fdown` and are closed directly in
+   step 3 / `rt_wake_close_self`. Fds a C library opened are not known and
+   stay open.
 5. Rings: in the ring directory, every ring with `rx_owner == c` gets
    `rx_closed = 2`, its queue released and its producer woken; every ring with
    `tx_owner == c` gets `tx_closed = 2` and its consumer woken (its receives
@@ -1374,12 +1384,13 @@ accepted.
   lazy clock check before parking. Ring directory/wake-slot critical sections
   use a Cell-thread-only crit counter (no `gettid`), while
   the helper-pool and descriptor-table locks keep the tid-checked path.
-- **Fault containment and keys.** Up to 15 keys are allocated (`id % n`), or
+- **Fault containment and keys.** Up to 14 keys are allocated (`id % n`,
+  keeping key 15 unused with AD=1 so PKRU is never 0 on Zen), or
   `NoKeys` with `LXL_CELL_KEYS=0`; worker faults are `MemoryViolation`,
   `Panicked`, `StackOverflow`, `Deadlock` or `Exited`. A fault in a helper,
   in a critical section or during reclamation can still end the process.
-  Reclamation frees keyed mappings, rings and marked runtime fds
-  (`cell_fds.inc`).
+  Reclamation quiesces io_uring and helpers before closing marked runtime fds
+  (`cell_fds.inc`), reclaiming rings/arena slots and unmapping keyed mappings.
 - **Reactor wakeups.** `cell_wake.inc` uses one eventfd per participating
   Cell. The scheduler arms `need_wakeup`/`need_space` and rechecks the ring
   before blocking, with private expedited membarrier or symmetric fences.
@@ -1390,8 +1401,9 @@ accepted.
   apart from `waiting_receiver`); wakers bump `wake_seq` instead of the
   eventfd while `waiting_receiver` is set, then revert to eventfd wakeups
   before the Cell blocks.
-- **Documented caveats (current subset).** Workers are epoll-only (no io_uring
-  until quiescence is implemented for reclamation); no join timeout and no
+- **Documented caveats (current subset).** Workers use per-Cell `io_uring` by
+  default (with synchronous `IORING_REGISTER_SYNC_CANCEL` quiescence and
+  automatic `epoll` fallback, or `LXL_URING=0`); no join timeout and no
   join cycles; nested spawn is allowed; inline channel boxes are at most 64
   bytes (deep-send payloads have no inline size limit); spawn takes a plain
   value, one top-level `Tx[T]`/`Rx[T]` endpoint whose `T` is a sendable
@@ -1407,9 +1419,10 @@ accepted.
   blob registry under the ring directory lock. There is no WAL, persistence
   or recovery in this subset; raw `ffi`/C bypasses the fence and keys are not a
   security boundary.
-  The worker joins its helpers and closes its epoll and helper eventfd
-  separately from tracked descriptors. Stdio and C-library resources are not
-  tracked.
+  The worker quiesces and closes its io_uring ring (unmapping its SQ/CQ/SQE
+  rings before closing the fd), joins its helpers and closes its epoll and
+  helper eventfd separately from tracked descriptors, before reclaiming rings
+  and arena slots. Stdio and C-library resources are not tracked.
 - **`par.map` is serial** in the cell build and ignores `LXL_PAR`. `gen_rtx.py`
   still generates both runtimes; `rtx_cells.lxl` repeats shared sections (4.2).
 

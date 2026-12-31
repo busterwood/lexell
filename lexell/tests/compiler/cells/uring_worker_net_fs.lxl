@@ -1,0 +1,132 @@
+// Worker Cells use per-Cell io_uring by default (and fall back cleanly under LXL_URING=0):
+// a worker runs TCP socket read/write across sibling tasks and concurrent fs.pread/pwrite/
+// fdatasync/fsync/fallocate across sibling tasks, returning checksums over a channel. Cell 0
+// repeats 12 rounds and verifies /proc/self/fd and io_uring mapping counts stay stable.
+// expect: rounds ok true
+// expect: fds stable true
+// expect: uring maps stable true
+// timeout: 20
+import "cell"
+import "ffi"
+import "fs"
+import "io"
+import "net"
+import "strings"
+import "task"
+
+extern "c" fn openFile(path: &str, flags: i32, mode: u32): i32 as "open"
+extern "c" fn closeFd(fd: i32): i32 as "close"
+
+const REGION = 16384
+
+type FileJob = value record { fd: int; k: int }
+type NetArg = value record { addr: str; token: int }
+
+fn fileTask(j: FileJob): int {
+    var b = ffi.alloc(REGION)
+    for i in 0..REGION { b.set(i, byte((i * 7 + j.k * 13) % 251)) }
+    let put = fs.pwrite(j.fd, b.ptr(), REGION, j.k * REGION)
+    for i in 0..REGION { b.set(i, byte(0)) }
+    let _ = task.yield()
+    let got = fs.pread(j.fd, b.ptr(), REGION, j.k * REGION)
+    if put != REGION || got != REGION { return -1 }
+    var sum = 0
+    for i in 0..REGION {
+        let want = byte((i * 7 + j.k * 13) % 251)
+        if b.get(i) != want { return -2 }
+        sum += int(b.get(i))
+    }
+    return sum
+}
+
+fn netClient(a: NetArg): int {
+    let c = net.connect(&a.addr).unwrap()
+    c.writeStr("hello-" + a.token.toStr()).unwrap()
+    var buf = array(64, byte(0))
+    let n = c.read(mut &buf).unwrap()
+    return n
+}
+
+fn worker(round: int): int {
+    if cell.id() <= 0 { panic("worker id") }
+    // 1) TCP socket accept/connect/read/write on this worker's reactor (io_uring RECV)
+    let ln = net.listen("127.0.0.1:0").unwrap()
+    let addr = ln.localAddr()
+    var netOk = false
+    task.scope(fn(s: mut &task.Scope) {
+        let cli = s.start(netClient, NetArg{addr: addr.clone(), token: round})
+        let srv = ln.accept().unwrap()
+        var buf = array(64, byte(0))
+        let n = srv.read(mut &buf).unwrap()
+        let msg = strFromBytes(&buf[0..n])
+        srv.writeStr("ok:" + msg).unwrap()
+        let cn = cli.wait().unwrap()
+        netOk = msg == "hello-" + round.toStr() && cn == len("ok:" + msg)
+    })
+    if !netOk { return -10 }
+
+    // 2) Concurrent positioned file I/O across 4 tasks (io_uring READ/WRITE/FALLOCATE/FSYNC)
+    let path = "uring_worker_fs_" + round.toStr() + ".dat"
+    let fd = int(openFile(&path, i32(2 | 64 | 512 | 524288), u32(384)))
+    if fd < 0 { return -20 }
+    let fa = fs.fallocate(fd, 0, 4 * REGION)
+    if fa != 0 {
+        let _c0 = closeFd(i32(fd))
+        let _r0 = fs.remove(&path)
+        return -21
+    }
+    var fileOk = true
+    var total = 0
+    task.scope(fn(s: mut &task.Scope) {
+        var futs: []task.Future[int] = []
+        for k in 0..4 { append(mut &futs, s.start(fileTask, FileJob{fd: fd, k: k})) }
+        for v in task.all(futs).unwrap() {
+            if v < 0 { fileOk = false } else { total += v }
+        }
+    })
+    let ds = fs.fdatasync(fd)
+    let sy = fs.fsync(fd)
+    let _c1 = closeFd(i32(fd))
+    let _r1 = fs.remove(&path)
+    if !fileOk || ds != 0 || sy != 0 || total <= 0 { return -22 }
+    return 1
+}
+
+fn countFds(): int {
+    match fs.listNames("/proc/self/fd") {
+        Ok(ns) { return len(ns) }
+        Err(_) { return -1 }
+    }
+}
+
+fn countUringMaps(): int {
+    match io.read("/proc/self/maps") {
+        Ok(txt) {
+            var n = 0
+            for line in strings.split(&txt, "\n") {
+                if strings.contains(line, "io_uring") { n += 1 }
+            }
+            return n
+        }
+        Err(_) { return -1 }
+    }
+}
+
+fn main() {
+    // Warm up Cell 0's doorbell and take baseline fd and io_uring mapping counts.
+    let w0 = cell.spawn(worker, 0).unwrap()
+    if w0.join().unwrap() != 1 { panic("warmup failed") }
+    let fdsBefore = countFds()
+    let mapsBefore = countUringMaps()
+
+    var ok = 0
+    for i in 1..13 {
+        let h = cell.spawn(worker, i).unwrap()
+        if h.join().unwrap() == 1 { ok += 1 }
+    }
+    let fdsAfter = countFds()
+    let mapsAfter = countUringMaps()
+    println("rounds ok " + (ok == 12).toStr())
+    println("fds stable " + (fdsBefore > 0 && fdsBefore == fdsAfter).toStr())
+    println("uring maps stable " + (mapsBefore >= 0 && mapsBefore == mapsAfter).toStr())
+}

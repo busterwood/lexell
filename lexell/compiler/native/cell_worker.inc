@@ -713,13 +713,13 @@ static void rt_cell_body(rt_cellpub* pub) {
         rt_flush();
         int fault_flag = pub->fault ? 1 : 0;
         rt_cell_reap_children(pub);
-        rt_ring_reclaim(pub->id, fault_flag);
         rt_wake_close_self();
         rt_cell_quiesce();
         if (!pub->fault) rt_local_drop_all();
         if (rt_check && !pub->fault && !pub->cancel_seen && rt_live != 0)
             __atomic_add_fetch(&rt_cells_leaked, rt_live, __ATOMIC_ACQ_REL);
         rt_cell_fds_close();
+        rt_ring_reclaim(pub->id, fault_flag);
     } else if (__atomic_load_n(&pub->ep_owned, __ATOMIC_ACQUIRE)) {
         /* Startup failed before rt_cell_enter: the endpoints belong to this
            slot, so close them as a fault rather than leaving peers waiting. */

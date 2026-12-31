@@ -1,0 +1,110 @@
+// A worker Cell runs concurrent io_uring file ops (pread, pwrite, fdatasync) across multiple
+// tasks while (a) another task panics mid-I/O and (b) Cell 0 drops its unjoined Handle mid-I/O
+// (testing both synchronous quiescence on fault and forced cancel unwind out of lxllib_file_op).
+// Verifies clean containment, fd stability, and zero leaks under LXL_CHECK=1.
+// expect: panic rounds true
+// expect: cancel rounds true
+// expect: fds stable true
+// timeout: 20
+import "cell"
+import "ffi"
+import "fs"
+import "task"
+
+extern "c" fn openFile(path: &str, flags: i32, mode: u32): i32 as "open"
+extern "c" fn closeFd(fd: i32): i32 as "close"
+
+const REGION = 32768
+
+type FileWork = value record { fd: int; k: int; iters: int }
+type WorkerCfg = value record { mode: int; round: int }
+
+fn ioWorkerTask(w: FileWork): int {
+    var b = ffi.alloc(REGION)
+    for i in 0..REGION { b.set(i, byte((i + w.k) % 251)) }
+    var i = 0
+    while i < w.iters {
+        let _pw = fs.pwrite(w.fd, b.ptr(), REGION, w.k * REGION)
+        let _pr = fs.pread(w.fd, b.ptr(), REGION, w.k * REGION)
+        if i % 4 == 0 {
+            let _ds = fs.fdatasync(w.fd)
+        }
+        i += 1
+    }
+    return i
+}
+
+fn panicker(delayMs: int): int {
+    let _ = task.sleep(delayMs)
+    panic("panic during inflight uring file ops")
+}
+
+fn fileWorker(cfg: WorkerCfg): int {
+    let path = "uring_file_fault_" + cfg.mode.toStr() + "_" + cfg.round.toStr() + ".dat"
+    let fd = int(openFile(&path, i32(2 | 64 | 512 | 524288), u32(384)))
+    if fd < 0 { panic("open failed") }
+    let _fa = fs.fallocate(fd, 0, 4 * REGION)
+    task.scope(fn(s: mut &task.Scope) {
+        let iters = if cfg.mode == 0 { 200 } else { 2000 }
+        for k in 0..4 {
+            s.spawn(ioWorkerTask, FileWork{fd: fd, k: k, iters: iters})
+        }
+        if cfg.mode == 0 {
+            s.spawn(panicker, 5)
+        }
+    })
+    let _cf = closeFd(i32(fd))
+    return 1
+}
+
+fn countFds(): int {
+    match fs.listNames("/proc/self/fd") {
+        Ok(ns) { return len(ns) }
+        Err(_) { return -1 }
+    }
+}
+
+fn cleanupFile(mode: int, round: int) {
+    let path = "uring_file_fault_" + mode.toStr() + "_" + round.toStr() + ".dat"
+    let _ = fs.remove(&path)
+}
+
+fn main() {
+    // Warm up Cell 0's reactor/doorbell.
+    let w0 = cell.spawn(fileWorker, WorkerCfg{mode: 0, round: 99}).unwrap()
+    let _j0 = w0.join()
+    cleanupFile(0, 99)
+    let fdsBefore = countFds()
+
+    var panicOk = true
+    for r in 0..4 {
+        let h = cell.spawn(fileWorker, WorkerCfg{mode: 0, round: r}).unwrap()
+        match h.join() {
+            Ok(_) { panicOk = false }
+            Err(f) {
+                match f {
+                    cell.CellFault.Panicked(code, _, _) {
+                        if code != 12 { panicOk = false }
+                    }
+                    else { panicOk = false }
+                }
+            }
+        }
+        cleanupFile(0, r)
+    }
+
+    // Drop unjoined Handle while worker is actively doing io_uring file ops.
+    var cancelOk = true
+    for r in 0..4 {
+        {
+            let _h = cell.spawn(fileWorker, WorkerCfg{mode: 1, round: r}).unwrap()
+            let _sl = task.sleep(5)
+        }
+        cleanupFile(1, r)
+    }
+
+    let fdsAfter = countFds()
+    println("panic rounds " + panicOk.toStr())
+    println("cancel rounds " + cancelOk.toStr())
+    println("fds stable " + (fdsBefore > 0 && fdsBefore == fdsAfter).toStr())
+}

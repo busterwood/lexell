@@ -442,7 +442,7 @@ static int rt_wake_ring_hw_slice(rt_cell_ring* r, uint8_t d, int64_t win) {
     return 0;
 }
 
-/* A Cell with no other runnable task, I/O, jobs or io_uring can wait on the
+/* A Cell with no other runnable task, I/O, jobs or in-flight io_uring op can wait on the
    peer's index directly before parking. The caller has already found the ring
    empty/full; the watched word is the producer index (recv) or consumer index
    (send) on its own cache line, so no local ring bookkeeping can trip the
@@ -452,7 +452,7 @@ static int rt_wake_ring_hw_slice(rt_cell_ring* r, uint8_t d, int64_t win) {
 static inline __attribute__((always_inline)) int
 rt_wake_ring_spin_try(rt_cell_ring* r, int dir) {
     rt_cell* cell = RTC()->self;
-    if (!cell || rt_rq_head || rt_nio || rt_nsig || rt_njobs || rt_ring >= 0) return 0;
+    if (!cell || rt_rq_head || rt_nio || rt_nsig || rt_njobs || rt_ur_inflight > 0) return 0;
     int64_t win = rt_spin_effective_ns();
     if (win <= 0) return 0;
     int64_t end = 0;
