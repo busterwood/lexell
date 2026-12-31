@@ -14205,6 +14205,7 @@ fn isSafepointPureGvnOp(op: byte): bool {
 // `L2_BRANCH(x, F, T)`, and fuse `L2_BRANCH(L2_CMP_I32/F64)` -> `L2_BRANCH_CMP_I32/F64`.
 fn fuseCmpAndBranch(snap: &L2VmSnap, g: mut &L2Graph) {
     let nb = len(g.blocks)
+    var anyTypeofFolded = false
     for b in 0..nb {
         let bnLen = len(g.blocks[b].nodes)
         for ni in 0..bnLen {
@@ -14236,9 +14237,20 @@ fn fuseCmpAndBranch(snap: &L2VmSnap, g: mut &L2Graph) {
                     if tk > 0 && tyNd.a >= i32(0) && g.nodes[int(tyNd.a)].rep == REP_VAL {
                         g.nodes[id].op = L2_TYPEOF_IS; g.nodes[id].rep = REP_BOOL; g.nodes[id].flags = NF_PURE
                         g.nodes[id].a = tyNd.a; g.nodes[id].b = i32(tk); g.nodes[id].c = i32(int(nd.c) & 1); g.nodes[id].aux = i32(0); g.nodes[id].imm64 = u64(0)
+                        anyTypeofFolded = true
                     }
                 }
             }
+        }
+        if anyTypeofFolded {
+            let tyUses = countNodeUses(g, 1)
+            for ni in 0..bnLen {
+                let tid = g.blocks[b].nodes[ni]
+                if g.nodes[tid].op == L2_TYPEOF && (g.nodes[tid].flags & NF_DEAD) == u16(0) && tyUses[tid] == 0 {
+                    g.nodes[tid].op = L2_NOP; g.nodes[tid].flags = NF_DEAD
+                }
+            }
+            anyTypeofFolded = false
         }
         if bnLen >= 1 {
             let termId = g.blocks[b].nodes[bnLen - 1]
@@ -21035,7 +21047,8 @@ fn runOptimizePass(snap: mut &L2VmSnap, ctx: &L2JitCtx, g: mut &L2Graph, allowAr
                     if opId < 0 || opId >= eqNn { nonObjSide = opId; continue }
                     let oNd = g.nodes[opId]
                     if !isLooseEq && (oNd.op == L2_BOX_BOOL || l2IsBitExactConst(oNd)) { bitExact = true; break }
-                    if l2IsDomByObj(g, &idom, &objDefBlk, opId, b, ni, nb) {
+                    let isFsObjSlot = oNd.op == L2_LD_SLOT && (oNd.flags & NF_CONTRACT_PURE) != u16(0) && (oNd.imm64 >> 32) >= u64(1) && (oNd.imm64 >> 32) < u64(js_cage.FS_ANY)
+                    if isFsObjSlot || l2IsDomByObj(g, &idom, &objDefBlk, opId, b, ni, nb) {
                         objSides += 1
                         if !isLooseEq || objSides == 2 { bitExact = true; break }
                     } else {
@@ -23197,7 +23210,7 @@ fn narrowPtrSelects(g: mut &L2Graph) {
     replaceNodeRefs(g, &repl)
 }
 
-fn runBackwardScanRegalloc(g: mut &L2Graph, excStarts: &[]u32, excEnds: &[]u32, globalDictWpOk: bool): bool {
+fn runBackwardScanRegalloc(g: mut &L2Graph, excStarts: &[]u32, excEnds: &[]u32, globalDictWpOk: bool, foldedGlobalSyms: &[]u32): bool {
     flushSnapFwd(g)
     let nn = len(g.nodes)
     let nb = len(g.blocks)
@@ -23269,6 +23282,12 @@ fn runBackwardScanRegalloc(g: mut &L2Graph, excStarts: &[]u32, excEnds: &[]u32, 
     for i in 0..nn {
         let nd = g.nodes[i]
         if nd.op == L2_NOP || (nd.flags & NF_DEAD) != u16(0) || hotUse[i] != 0 { continue }
+        if globalDictWpOk && nd.op == L2_LD_GLOBAL && int(nd.a) >= 0 && int(nd.a) < 8192 && nd.imm64 != u64(0) && len(foldedGlobalSyms) > 0 {
+            let gSym = u32(nd.imm64 & u64(0xFFFFFFFF))
+            var isFoldedG = false
+            for fi in 0..len(foldedGlobalSyms) { if foldedGlobalSyms[fi] == gSym { isFoldedG = true; break } }
+            if isFoldedG { rematBase[i] = -2; continue }
+        }
         let rm = matchRematSnapI32(g, i)
         if rm.base >= 0 && (hotUse[rm.base] > 0 || g.nodes[rm.base].op == L2_CONST_I32) {
             rematBase[i] = rm.base
@@ -23327,8 +23346,8 @@ fn runBackwardScanRegalloc(g: mut &L2Graph, excStarts: &[]u32, excEnds: &[]u32, 
                 let nid = ns[ni]
                 let nd = g.nodes[nid]
                 if nd.op == L2_NOP || (nd.flags & NF_DEAD) != u16(0) { ni -= 1; continue }
-                let isDeadSafeGlob = globalDictWpOk && nd.op == L2_LD_GLOBAL
-                let mustKeep = (!isDeadSafeGlob && (nd.flags & NF_DEOPT) != u16(0)) || (nd.flags & NF_SIDE_EFF) != u16(0) || isTermOp(nd.op)
+                let isDeadSafeGlob = (globalDictWpOk && nd.op == L2_LD_GLOBAL) || nd.op == L2_TYPEOF
+                let mustKeep = (!isDeadSafeGlob && ((nd.flags & (NF_DEOPT | NF_SIDE_EFF)) != u16(0))) || isTermOp(nd.op)
                 if mustKeep || isUsed[nid] {
                     let firstSeen = !isUsed[nid]
                     isUsed[nid] = true
@@ -23437,13 +23456,15 @@ fn runBackwardScanRegalloc(g: mut &L2Graph, excStarts: &[]u32, excEnds: &[]u32, 
                             let sn = &g.snaps[curS]
                             if sn.accNode >= i32(0) {
                                 let u0 = int(sn.accNode)
-                                let u = if rematBase[u0] >= 0 { rematBase[u0] } else { u0 }
-                                isUsed[u] = true; if snapPos > lastUse[u] { lastUse[u] = snapPos }
+                                if rematBase[u0] != -2 {
+                                    let u = if rematBase[u0] >= 0 { rematBase[u0] } else { u0 }
+                                    isUsed[u] = true; if snapPos > lastUse[u] { lastUse[u] = snapPos }
+                                }
                             }
                             let rE0 = int(sn.entryStart); let rE1 = rE0 + int(sn.entryCount)
                             for ei in rE0..rE1 {
                                 let u0 = int(g.snapEntries[ei].nodeId)
-                                if u0 >= 0 {
+                                if u0 >= 0 && rematBase[u0] != -2 {
                                     let u = if rematBase[u0] >= 0 { rematBase[u0] } else { u0 }
                                     isUsed[u] = true; if snapPos > lastUse[u] { lastUse[u] = snapPos }
                                 }
@@ -23452,7 +23473,7 @@ fn runBackwardScanRegalloc(g: mut &L2Graph, excStarts: &[]u32, excEnds: &[]u32, 
                                 let sNodes = &sn.vobjs[vi].slotNodes
                                 for ki in 0..len(sNodes) {
                                     let u0 = int(sNodes[ki])
-                                    if u0 >= 0 {
+                                    if u0 >= 0 && rematBase[u0] != -2 {
                                         let u = if rematBase[u0] >= 0 { rematBase[u0] } else { u0 }
                                         isUsed[u] = true; if snapPos > lastUse[u] { lastUse[u] = snapPos }
                                     }
@@ -26778,6 +26799,7 @@ fn swapCmpKind(ck: int): int {
 const DK_UNDEF: u32 = 0; const DK_GPR: u32 = 1; const DK_XMM: u32 = 2; const DK_SPILL: u32 = 3; const DK_PARAM: u32 = 4
 const DK_GC_SPILL: u32 = 5; const DK_CONST_IDX: u32 = 6; const DK_VOBJ_REF: u32 = 7; const DK_CONST_SMI: u32 = 8; const DK_SKIP: u32 = 9
 const DK_REM_EXPR: u32 = 10
+const DK_GLOB_SLOT: u32 = 11
 
 type RematSnapI32 = record { base: int; addImm: int; shiftK: int; mode: int }
 fn matchRematSnapI32(g: &L2Graph, nid: int): RematSnapI32 {
@@ -26873,6 +26895,9 @@ fn encodeDeoptNode(g: &L2Graph, ec: mut &L2EmitCtx, constStart: int, dst: int, n
         let cOff = len(ec.deoptConsts) - constStart
         append(mut &ec.deoptConsts, nd.imm64)
         return packDeoptWord(dst, u32(0), DK_CONST_IDX, cOff)
+    }
+    if nd.op == L2_LD_GLOBAL && (nd.flags & NF_DEAD) != u16(0) && int(nd.a) >= 0 && int(nd.a) < 8192 {
+        return packDeoptWord(dst, u32(0), DK_GLOB_SLOT, int(nd.a))
     }
     let rm = matchRematSnapI32(g, nid)
     if rm.base >= 0 {
@@ -27805,18 +27830,30 @@ fn emitColdUcomisdEq(ec: mut &L2EmitCtx, isNe: bool, dst: int, endPos: int, extr
     let nePos = ec.cb.pos(); ec.cb.patchRel32(pP, nePos); ec.cb.patchRel32(pN, nePos); patchAll(mut &ec.cb, extraNe, nePos)
     emitColdCmpRes(ec, dst, isNe, false, endPos, brEqHot, brNeHot)
 }
+fn l2IsNonNanValNode(g: &L2Graph, nid: int): bool {
+    if nid < 0 || nid >= len(g.nodes) { return false }
+    let nd = g.nodes[nid]
+    let op = nd.op
+    if op == L2_BOX_I32 || op == L2_BOX_BOOL || op == L2_BOX_PTR || op == L2_NEW_OBJ || op == L2_NEW_ARR ||
+       op == L2_NEW_ARR_LEN || op == L2_MAKE_CLOSURE || op == L2_NEW_ENV || op == L2_NEW_REGEXP ||
+       op == L2_STR_SUB_1CHAR || op == L2_STR_SUBSTRING || op == L2_STR_CAT3 || op == L2_TYPEOF || op == L2_STR_CHAR_AT {
+        return true
+    }
+    if op == L2_CONST_VAL { return !js_val.isFloat(nd.imm64) && nd.imm64 != js_val.JS_NAN }
+    if op == L2_LD_SLOT && (nd.flags & NF_CONTRACT_PURE) != u16(0) {
+        return (nd.imm64 >> 32) != u64(0xFFFF0002)
+    }
+    return false
+}
 fn emitL2CmpValEqHotDiff(ec: mut &L2EmitCtx, lr: int, rr: int, isLoose: bool, pC1: mut &int, pC2: mut &int) {
     if isLoose {
         ec.hb.movRR(x64_v3.R10, lr); ec.hb.shrImm(x64_v3.R10, 48); ec.hb.movRR(x64_v3.R11, rr); ec.hb.shrImm(x64_v3.R11, 48)
         ec.hb.cmp32RR(x64_v3.R10, x64_v3.R11); pC1 = ec.hb.jccRel32(x64_v3.CC_NE)
         ec.hb.sub32Imm(x64_v3.R10, int(js_val.TAG16_INT)); ec.hb.cmp32Imm(x64_v3.R10, int(js_val.TAG16_OBJ - js_val.TAG16_INT))
     } else {
-        // `(tag & 0x7FFF) in [0x7FF8..0x7FFE]` covers NaN, INT, OBJ, SPECIAL, DOM, SYMBOL, and ALL inline strings (0xFFF8..0xFFFE)!
-        // None of those can ever be `===` to a value with different 64-bit bits (only floats <0x7FF8, BIGINT 0x7FFF, HSTR 0xFFFF need cold!).
-        ec.hb.movRR(x64_v3.R10, lr); ec.hb.shrImm(x64_v3.R10, 48); ec.hb.and32Imm(x64_v3.R10, 0x7FFF)
-        ec.hb.add32Imm(x64_v3.R10, -int(js_val.TAG16_NAN)); ec.hb.cmp32Imm(x64_v3.R10, 6); pC1 = ec.hb.jccRel32(x64_v3.CC_A)
-        ec.hb.movRR(x64_v3.R11, rr); ec.hb.shrImm(x64_v3.R11, 48); ec.hb.and32Imm(x64_v3.R11, 0x7FFF)
-        ec.hb.add32Imm(x64_v3.R11, -int(js_val.TAG16_NAN)); ec.hb.cmp32Imm(x64_v3.R11, 6)
+        // `((lr & rr) >> 48) & 0x7FFF in [0x7FF8..0x7FFE]`: neither is float, not both HSTR, not both BigInt -> guaranteed !==!
+        ec.hb.movRR(x64_v3.R10, lr); ec.hb.andRR(x64_v3.R10, rr); ec.hb.shrImm(x64_v3.R10, 48); ec.hb.and32Imm(x64_v3.R10, 0x7FFF)
+        ec.hb.add32Imm(x64_v3.R10, -int(js_val.TAG16_NAN)); ec.hb.cmp32Imm(x64_v3.R10, 6)
     }
     pC2 = ec.hb.jccRel32(x64_v3.CC_A)
 }
@@ -31001,24 +31038,38 @@ fn emitNode(snapVm: mut &L2VmSnap, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitC
         // Note: if either is a float (or HSTR) and bits differ (or NaN == NaN), handle in cold!
         let lr = loadGprOrReg(g, ec, int(nd.a), x64_v3.R10)
         let rr = loadGprOrReg(g, ec, int(nd.b), x64_v3.R11)
+        let eqNoNan = l2IsNonNanValNode(g, int(nd.a)) || l2IsNonNanValNode(g, int(nd.b))
         ec.hb.cmpRR(lr, rr)
         let pDiff = ec.hb.jccRel32(x64_v3.CC_NE)
-        let pEqNonFlt = emitTagJcc(mut &ec.hb, x64_v3.R11, lr, js_val.TAG16_INT, x64_v3.CC_AE)
-        ec.hb.movqXmmR64(0, lr); ec.hb.ucomisd(0, 0)
-        let pEqNan = ec.hb.jccRel32(x64_v3.CC_P)
-        ec.hb.patchRel32(pEqNonFlt, ec.hb.pos())
-        ec.hb.movImm32(dst, if isNe { 0 } else { 1 })
-        let pDone1 = ec.hb.jmpRel32()
-        ec.hb.patchRel32(pEqNan, ec.hb.pos())
-        ec.hb.movImm32(dst, if isNe { 1 } else { 0 })
-        let pDone2 = ec.hb.jmpRel32()
-        ec.hb.patchRel32(pDiff, ec.hb.pos())
-        var pC1 = -1; var pC2 = -1
-        emitL2CmpValEqHotDiff(ec, lr, rr, isLoose, mut &pC1, mut &pC2)
-        ec.hb.movImm32(dst, if isNe { 1 } else { 0 })
-        let endPos = ec.hb.pos()
-        ec.hb.patchRel32(pDone1, endPos); ec.hb.patchRel32(pDone2, endPos)
-        emitL2CmpValEqCold(g, ctx, ec, nd, isLoose, isNe, dst, endPos, pC1, pC2, -1, -1)
+        var pDone2 = -1
+        if !eqNoNan {
+            let pEqNonFlt = emitTagJcc(mut &ec.hb, x64_v3.R11, lr, js_val.TAG16_INT, x64_v3.CC_AE)
+            ec.hb.movqXmmR64(0, lr); ec.hb.ucomisd(0, 0)
+            let pEqNan = ec.hb.jccRel32(x64_v3.CC_P)
+            ec.hb.patchRel32(pEqNonFlt, ec.hb.pos())
+            ec.hb.movImm32(dst, if isNe { 0 } else { 1 })
+            let pDone1 = ec.hb.jmpRel32()
+            ec.hb.patchRel32(pEqNan, ec.hb.pos())
+            ec.hb.movImm32(dst, if isNe { 1 } else { 0 })
+            pDone2 = ec.hb.jmpRel32()
+            ec.hb.patchRel32(pDiff, ec.hb.pos())
+            var pC1 = -1; var pC2 = -1
+            emitL2CmpValEqHotDiff(ec, lr, rr, isLoose, mut &pC1, mut &pC2)
+            ec.hb.movImm32(dst, if isNe { 1 } else { 0 })
+            let endPos = ec.hb.pos()
+            ec.hb.patchRel32(pDone1, endPos); ec.hb.patchRel32(pDone2, endPos)
+            emitL2CmpValEqCold(g, ctx, ec, nd, isLoose, isNe, dst, endPos, pC1, pC2, -1, -1)
+        } else {
+            ec.hb.movImm32(dst, if isNe { 0 } else { 1 })
+            let pDone1 = ec.hb.jmpRel32()
+            ec.hb.patchRel32(pDiff, ec.hb.pos())
+            var pC1 = -1; var pC2 = -1
+            emitL2CmpValEqHotDiff(ec, lr, rr, isLoose, mut &pC1, mut &pC2)
+            ec.hb.movImm32(dst, if isNe { 1 } else { 0 })
+            let endPos = ec.hb.pos()
+            ec.hb.patchRel32(pDone1, endPos)
+            emitL2CmpValEqCold(g, ctx, ec, nd, isLoose, isNe, dst, endPos, pC1, pC2, -1, -1)
+        }
         finishGpr(g, ec, nid, dst)
         return
     }
@@ -31245,6 +31296,10 @@ fn emitNode(snapVm: mut &L2VmSnap, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitC
             loadGprInto(g, ec, valId, x64_v3.R11)
         } else if vNd.op == L2_CONST_VAL {
             ec.hb.movImm64(x64_v3.R11, vNd.imm64)
+        } else if vNd.rep == REP_I32 {
+            if vNd.physReg >= i32(0) { ec.hb.mov32RR(x64_v3.R11, int(vNd.physReg)) }
+            else { loadGprInto(g, ec, valId, x64_v3.R11); ec.hb.mov32RR(x64_v3.R11, x64_v3.R11) }
+            ec.hb.orRR(x64_v3.R11, x64_v3.R15)
         } else {
             ec.hb.push(x64_v3.R10)
             ec.rspDelta += 8
@@ -31265,10 +31320,15 @@ fn emitNode(snapVm: mut &L2VmSnap, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitC
             linkHot(ec, afterUpvBumpL2)
         }
         if g.nodes[valId].op == L2_ADD_VAL && g.nodes[valId].c == i32(2) && slotIdx < 7 {
-            ec.hb.push(x64_v3.RAX)
-            ec.hb.movLoad64Sib(x64_v3.RAX, x64_v3.R14, x64_v3.R10, 1, 8 + slotIdx * 8)
-            ec.hb.cmpRR(x64_v3.RAX, valR)
-            ec.hb.pop(x64_v3.RAX)
+            if valR != x64_v3.R11 {
+                ec.hb.movLoad64Sib(x64_v3.R11, x64_v3.R14, x64_v3.R10, 1, 8 + slotIdx * 8)
+                ec.hb.cmpRR(x64_v3.R11, valR)
+            } else {
+                ec.hb.push(x64_v3.RAX)
+                ec.hb.movLoad64Sib(x64_v3.RAX, x64_v3.R14, x64_v3.R10, 1, 8 + slotIdx * 8)
+                ec.hb.cmpRR(x64_v3.RAX, valR)
+                ec.hb.pop(x64_v3.RAX)
+            }
             let pSameSb = ec.hb.jccRel32(x64_v3.CC_E)
             ec.hb.movStore64Sib(x64_v3.R14, x64_v3.R10, 1, 8 + slotIdx * 8, valR)
             if !youngEnvOk { emitL2CardMarkConservative(mut &ec.hb, x64_v3.R10, x64_v3.R10) }
@@ -39773,7 +39833,7 @@ pub fn compileL2Backend(jobIn: L2BgJob): L2BgResult {
     let emptyExc: []u32 = []
     let regExcStarts = if selfFi >= 0 { &snap.fns[selfFi].excStarts } else { &emptyExc }
     let regExcEnds = if selfFi >= 0 { &snap.fns[selfFi].excEnds } else { &emptyExc }
-    if !runBackwardScanRegalloc(mut &gVal, regExcStarts, regExcEnds, globalDictWpIdx >= 0) {
+    if !runBackwardScanRegalloc(mut &gVal, regExcStarts, regExcEnds, globalDictWpIdx >= 0, &foldedGlobalSyms) {
         job.snap = snap
         return emptyBgResult(&job, "regalloc-safepoint-ptr", time.monotonicNs() - t0)
     }
@@ -40764,14 +40824,19 @@ pub fn compileL2Backend(jobIn: L2BgJob): L2BgResult {
                 let tBlk = int(nd.b); let fBlk = int(nd.c)
                 let eqBlk = if isNe { fBlk } else { tBlk }; let neBlk = if isNe { tBlk } else { fBlk }
                 let lr = loadGprOrReg(g, mut &ec, int(pNd.a), x64_v3.R10); let rr = loadGprOrReg(g, mut &ec, int(pNd.b), x64_v3.R11)
-                ec.hb.cmpRR(lr, rr); let pDiff = ec.hb.jccRel32(x64_v3.CC_NE)
-                let pEqNonFlt = emitTagJcc(mut &ec.hb, x64_v3.R11, lr, js_val.TAG16_INT, x64_v3.CC_AE)
-                append(mut &blkPatches, BlkPatch{at: pEqNonFlt, targetBlk: eqBlk})
-                linkColdHere(mut &ec, ec.hb.jmpRel32())
-                ec.cb.movqXmmR64(0, lr); ec.cb.ucomisd(0, 0)
-                linkHotJcc(mut &ec, x64_v3.CC_P, neBlk | 0x40000000)
-                linkHot(mut &ec, eqBlk | 0x40000000)
-                ec.hb.patchRel32(pDiff, ec.hb.pos())
+                ec.hb.cmpRR(lr, rr)
+                if l2IsNonNanValNode(g, int(pNd.a)) || l2IsNonNanValNode(g, int(pNd.b)) {
+                    append(mut &blkPatches, BlkPatch{at: ec.hb.jccRel32(x64_v3.CC_E), targetBlk: eqBlk})
+                } else {
+                    let pDiff = ec.hb.jccRel32(x64_v3.CC_NE)
+                    let pEqNonFlt = emitTagJcc(mut &ec.hb, x64_v3.R11, lr, js_val.TAG16_INT, x64_v3.CC_AE)
+                    append(mut &blkPatches, BlkPatch{at: pEqNonFlt, targetBlk: eqBlk})
+                    linkColdHere(mut &ec, ec.hb.jmpRel32())
+                    ec.cb.movqXmmR64(0, lr); ec.cb.ucomisd(0, 0)
+                    linkHotJcc(mut &ec, x64_v3.CC_P, neBlk | 0x40000000)
+                    linkHot(mut &ec, eqBlk | 0x40000000)
+                    ec.hb.patchRel32(pDiff, ec.hb.pos())
+                }
                 var pCold1 = -1; var pCold2 = -1
                 emitL2CmpValEqHotDiff(mut &ec, lr, rr, isLoose, mut &pCold1, mut &pCold2)
                 if !isZeroGapOpt(g, &ec, b, neBlk, true) { append(mut &blkPatches, BlkPatch{at: ec.hb.jmpRel32(), targetBlk: neBlk}) }
