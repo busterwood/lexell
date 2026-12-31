@@ -1,20 +1,22 @@
 // userspace/lexfs/lexfs_repl.lxl -- LexPlex Cluster Replication, Failover, Watermark & Self-Heal
 //
-// Implements LexFS Extension A (LEXFS.md Part II + GitHub Issues #9 Part 1 & #5):
+// Hardened LexFS Extension A (LEXFS.md Part II + GitHub Issues #9 Part 1 & #5):
+//   - Strict 2-barrier crash-safe DeltaFrame shipping:
+//       * Uberblock ring [64K..96K) is NEVER included in `frame.chunks` (written ONLY after Barrier 1!)
+//       * Every DeltaFrame manifest (`poolUuid || leaseGen || txg || ubSlot || merkleRoot || chunks`)
+//         is signed with ML-DSA-87 (`"lexfs/v1/repl-frame"`) and verified on zero-knowledge standbys
+//         alongside decoded `signedUberblock` field binding (`poolUuid`, `leaseGen`, `txg`, `slot`)
+//       * Multi-device `devPaths` / `devId` support
+//   - Raft-first & rekeyed failover promotion (`mountPoolWithKeysAndLeaseGen`):
+//       * Raft `catalog.promoteStandby` commits BEFORE mutating standby disk (0 rogue Uberblocks on reject)
+//       * ZIL replay & orphan purge run strictly under `newLeaseGen` (`mountEpoch = (newLeaseGen << 32) | 1`)
 //   - Replication FSM: SYNC, FROZEN_RPO0, DEGRADED_SOLO, CATCHUP, FAILOVER_PROMOTE, QUARANTINED_DIVERGENT
-//   - Durability modes: `rpo0-strict` (freeze writes on peer loss) vs `availability-first`
-//     (Raft-fenced standby -> DEGRADED_SOLO + operator alert)
-//   - Standby key modes: `warm` (pre-loaded keys, < 5 ms promotion) vs `zero-knowledge`
-//     (zero plaintext key material on standby; verifies ML-DSA-87 Uberblocks & SHA-384
-//      ciphertext chunks on every TXG; promotes only after authenticated key release)
-//   - Bounded CATCHUP 10% delta watermark: releases pinned deadlist/delta state when offline
-//     delta exceeds 10% usable pool capacity (preventing -ENOSPC), triggering automatic full
-//     Merkle-diff snapshot resync on standby return
-//   - QUARANTINED_DIVERGENT detection for returning stale primaries with unshipped TXGs
-//   - Plex-wide bit-rot self-heal (peer ciphertext fetch + SHA-384 verify + CoW heal)
+//     with linear incremental watermark tracking (10% usable pool capacity) & accurate divergence detection
+//   - Plex-wide bit-rot self-heal (handles MODE_RW, MODE_CAS, CorruptHash, CorruptAuth, IoError; rejects RO snapshots)
 //   - Lock-free cross-node immutable snapshot reads (0 write leases, 0 mutations)
 
 import "crypto_hash" as chash
+import "crypto_pq" as cpq
 import "time"
 import "./lexfs_fmt" as fmt
 import "./lexfs_crypto" as lcrypto
@@ -25,9 +27,14 @@ import "./lexfs_catalog" as cat
 pub const REPL_CHUNK_SIZE: int = 16384 // 16 KiB Merkle-diff & delta shipping chunk
 pub const CATCHUP_WATERMARK_PCT: u64 = 10
 
+const REPL_FRAME_CTX: str = "lexfs/v1/repl-frame"
+const UB_RING_START: u64  = 65536
+const UB_RING_END: u64    = 98304 // 65536 + 4 * 8192
+
 // ---------------------------------------------------------------- Ciphertext Delta Frames
 
 pub type CipherChunk = record {
+    pub devId: u32
     pub physOffset: u64
     pub sha384: [48]byte
     pub ciphertext: []byte
@@ -41,6 +48,7 @@ pub type DeltaFrame = record {
     pub merkleRootSha384: [48]byte
     pub signedUberblock: []byte // 8192 B ML-DSA-87 signed Uberblock slot
     pub chunks: []CipherChunk
+    pub frameSig: []byte        // 4627 B ML-DSA-87 signature binding header + all chunk manifests
     pub totalBytes: u64
 }
 
@@ -48,6 +56,17 @@ pub type ChunkHashMap = record {
     pub totalBytes: u64
     pub chunkSize: int
     pub hashes: [][48]byte
+}
+
+pub type UberblockSnapshot = record {
+    pub slot: u32
+    pub signedUberblock: []byte
+    pub merkleRootSha384: [48]byte
+}
+
+pub type SelfHealReadResult = record {
+    pub data: []byte
+    pub healedBlocks: int
 }
 
 fn copy48(src: &[byte]): [48]byte {
@@ -63,15 +82,46 @@ fn eq48(a: &[48]byte, b: &[48]byte): bool {
     return true
 }
 
-pub type UberblockSnapshot = record {
-    pub slot: u32
-    pub signedUberblock: []byte
-    pub merkleRootSha384: [48]byte
+fn strToBytes(s: &str): []byte {
+    var out = array(len(s), byte(0))
+    for i in 0..len(s) { out[i] = s[i] }
+    return out
 }
 
-pub type SelfHealReadResult = record {
-    pub data: []byte
-    pub healedBlocks: int
+fn overlapsUberblockRing(off: u64, length: u64): bool {
+    if length == u64(0) { return false }
+    let end = off + length
+    return off < UB_RING_END && end > UB_RING_START
+}
+
+/// Computes deterministic SHA-384 digest over the complete DeltaFrame manifest
+/// (header metadata + every chunk's `(devId, physOffset, byteLen, sha384)`).
+fn computeDeltaFrameManifestDigest(
+    poolUuid: &[16]byte,
+    leaseGen: u64,
+    txg: u64,
+    ubSlot: u32,
+    merkleRoot: &[48]byte,
+    chunks: &[]CipherChunk
+): []byte {
+    // 16 + 8 + 8 + 4 + 48 + 4 = 88 B header + 64 B per chunk (4 + 8 + 4 + 48)
+    let hdrLen = 88
+    let totalLen = hdrLen + len(chunks) * 64
+    var buf = array(totalLen, byte(0))
+    fmt.copyBytes(mut &buf, 0, &poolUuid[..], 0, 16)
+    fmt.putU64LE(mut &buf, 16, leaseGen)
+    fmt.putU64LE(mut &buf, 24, txg)
+    fmt.putU32LE(mut &buf, 32, ubSlot)
+    fmt.copyBytes(mut &buf, 36, &merkleRoot[..], 0, 48)
+    fmt.putU32LE(mut &buf, 84, u32(len(chunks)))
+    for i in 0..len(chunks) {
+        let base = hdrLen + i * 64
+        fmt.putU32LE(mut &buf, base + 0, chunks[i].devId)
+        fmt.putU64LE(mut &buf, base + 4, chunks[i].physOffset)
+        fmt.putU32LE(mut &buf, base + 12, u32(len(chunks[i].ciphertext)))
+        fmt.copyBytes(mut &buf, base + 16, &chunks[i].sha384[..], 0, 48)
+    }
+    return chash.sha384(&buf)
 }
 
 /// Reads the active signed 8 KiB Uberblock slot and computes the pool's deterministic
@@ -95,7 +145,6 @@ pub fn readActiveUberblockAndRoot(
 }
 
 /// Scans a raw block device in `REPL_CHUNK_SIZE` chunks and computes each chunk's SHA-384 digest.
-/// Used both for incremental delta capture and full Merkle-diff snapshot resync (zero plaintext keys!).
 pub fn computeDeviceChunkHashes(devPath: &str): Result[ChunkHashMap, fmt.LexFsError] {
     var dev = try ldev.openBlockDevice(u32(0), devPath, false)
     let total = dev.totalBytes
@@ -125,47 +174,71 @@ pub fn computeDeviceChunkHashes(devPath: &str): Result[ChunkHashMap, fmt.LexFsEr
     })
 }
 
-/// Builds a ciphertext-only `DeltaFrame` containing ONLY chunks whose SHA-384 differs from
-/// `peerHashes` (or all non-zero chunks if `peerHashes` is empty), plus the ML-DSA-87 signed Uberblock.
-pub fn buildMerkleDeltaFrame(
+fn cloneChunkHashMap(m: &ChunkHashMap): ChunkHashMap {
+    var out: [][48]byte = []
+    for h in &m.hashes { append(mut &out, h) }
+    return ChunkHashMap{ totalBytes: m.totalBytes, chunkSize: m.chunkSize, hashes: out }
+}
+
+/// Builds a signed, crash-safe ciphertext-only `DeltaFrame` across all pool devices (`primaryDevPaths`),
+/// STRICTLY excluding the Uberblock ring `[64K..96K)` from `chunks` so data/metadata always land
+/// before Barrier 1 and ONLY the single target `ubSlot` lands between Barrier 1 and Barrier 2!
+pub fn buildMerkleDeltaFrameMulti(
     primaryPool: &lfs.LexFsPool,
-    primaryDevPath: &str,
-    peerHashes: &ChunkHashMap
+    primaryDevPaths: &[]str,
+    peerHashesPerDev: &[]ChunkHashMap
 ): Result[DeltaFrame, fmt.LexFsError] {
-    var ubSnap = try readActiveUberblockAndRoot(primaryDevPath, primaryPool.txg)
-    // Verify our own Uberblock signature before shipping
+    if len(primaryDevPaths) == 0 { return Err(fmt.LexFsError.InvalidArg) }
+    var ubSnap = try readActiveUberblockAndRoot(&primaryDevPaths[0], primaryPool.txg)
     try lcrypto.verifyUberblockSlot(&ubSnap.signedUberblock, &primaryPool.hostKeys.dsaPk, true)
 
-    var dev = try ldev.openBlockDevice(u32(0), primaryDevPath, false)
-    let total = dev.totalBytes
-    let nChunks = int((total + u64(REPL_CHUNK_SIZE - 1)) / u64(REPL_CHUNK_SIZE))
     var chunks: []CipherChunk = []
     var shippedBytes = u64(len(ubSnap.signedUberblock))
 
-    for ci in 0..nChunks {
-        let off = u64(ci) * u64(REPL_CHUNK_SIZE)
-        let rem = total - off
-        let step = if rem < u64(REPL_CHUNK_SIZE) { int(rem) } else { REPL_CHUNK_SIZE }
-        var data = array(step, byte(0))
-        try dev.readAt(off, mut &data)
-        let d = chash.sha384(&data)
-        let h48 = copy48(&d)
-        var changed = true
-        if ci < len(peerHashes.hashes) {
-            if eq48(&h48, &peerHashes.hashes[ci]) {
-                changed = false
+    for di in 0..len(primaryDevPaths) {
+        var dev = try ldev.openBlockDevice(u32(di), &primaryDevPaths[di], false)
+        let total = dev.totalBytes
+        let nChunks = int((total + u64(REPL_CHUNK_SIZE - 1)) / u64(REPL_CHUNK_SIZE))
+        for ci in 0..nChunks {
+            let off = u64(ci) * u64(REPL_CHUNK_SIZE)
+            let rem = total - off
+            let step = if rem < u64(REPL_CHUNK_SIZE) { int(rem) } else { REPL_CHUNK_SIZE }
+            // C4: NEVER include Uberblock ring [64K..96K) in Barrier-1 data chunks!
+            if overlapsUberblockRing(off, u64(step)) { continue }
+            var data = array(step, byte(0))
+            try dev.readAt(off, mut &data)
+            let d = chash.sha384(&data)
+            let h48 = copy48(&d)
+            var changed = true
+            if di < len(peerHashesPerDev) && ci < len(peerHashesPerDev[di].hashes) {
+                if eq48(&h48, &peerHashesPerDev[di].hashes[ci]) {
+                    changed = false
+                }
+            }
+            if changed {
+                shippedBytes = shippedBytes + u64(step)
+                append(mut &chunks, CipherChunk{
+                    devId: u32(di),
+                    physOffset: off,
+                    sha384: h48,
+                    ciphertext: data,
+                })
             }
         }
-        if changed {
-            shippedBytes = shippedBytes + u64(step)
-            append(mut &chunks, CipherChunk{
-                physOffset: off,
-                sha384: h48,
-                ciphertext: data,
-            })
-        }
+        dev.close()
     }
-    dev.close()
+
+    // C5: Sign complete DeltaFrame manifest with ML-DSA-87 so zero-knowledge standbys authenticate every chunk!
+    let manifestDig = computeDeltaFrameManifestDigest(
+        &primaryPool.poolUuid, primaryPool.leaseGen, primaryPool.txg,
+        ubSnap.slot, &ubSnap.merkleRootSha384, &chunks
+    )
+    let ctx = strToBytes(REPL_FRAME_CTX)
+    let fSig = match primaryPool.hostKeys.dsaKey.signDeterministic(&manifestDig, &ctx) {
+        Ok(s) { s }
+        Err(_) { return Err(fmt.LexFsError.CorruptSig) }
+    }
+
     return Ok(DeltaFrame{
         poolUuid: primaryPool.poolUuid,
         leaseGen: primaryPool.leaseGen,
@@ -174,26 +247,85 @@ pub fn buildMerkleDeltaFrame(
         merkleRootSha384: ubSnap.merkleRootSha384,
         signedUberblock: replace(mut &ubSnap.signedUberblock, []),
         chunks: chunks,
+        frameSig: fSig,
         totalBytes: shippedBytes,
     })
+}
+
+/// Single-device convenience wrapper around `buildMerkleDeltaFrameMulti`.
+pub fn buildMerkleDeltaFrame(
+    primaryPool: &lfs.LexFsPool,
+    primaryDevPath: &str,
+    peerHashes: &ChunkHashMap
+): Result[DeltaFrame, fmt.LexFsError] {
+    let devs = [primaryDevPath + ""]
+    let hs = [cloneChunkHashMap(peerHashes)]
+    return buildMerkleDeltaFrameMulti(primaryPool, &devs, &hs)
 }
 
 // ---------------------------------------------------------------- Standby Node (Warm & Zero-Knowledge)
 
 pub type StandbyNode = record {
     pub nodeId: str
-    pub devPath: str
+    pub devPath: str                // Primary device path (devPaths[0])
+    pub devPaths: []str             // Full multi-device path list
     pub keyMode: byte
     pub online: bool
     pub dsaPk: []byte               // 2592 B public ML-DSA-87 verification key ONLY
+    pub poolUuidPinned: bool
+    pub poolUuid: [16]byte
     pub hasPlaintextKeys: bool      // ALWAYS false in zero-knowledge mode until authenticated release!
     pub warmKeyPath: str            // Empty in zero-knowledge mode!
     pub lastLeaseGen: u64
     pub lastTxg: u64
     pub lastMerkleRoot: [48]byte
-    pub chunkHashes: ChunkHashMap
+    pub chunkHashes: ChunkHashMap   // Device 0 hashes (for backwards compat)
+    pub chunkHashesPerDev: []ChunkHashMap
     pub verifiedFrames: u64
     pub verifiedChunks: u64
+}
+
+pub fn newStandbyNodeMulti(
+    nodeId: &str,
+    devPaths: &[]str,
+    keyMode: byte,
+    dsaPk: &[byte],
+    warmKeyPath: &str
+): Result[StandbyNode, fmt.LexFsError] {
+    if len(devPaths) == 0 || len(dsaPk) != fmt.MLDSA87_PK_LEN { return Err(fmt.LexFsError.InvalidArg) }
+    if keyMode == cat.STANDBY_KEYS_WARM && len(warmKeyPath) == 0 {
+        return Err(fmt.LexFsError.InvalidArg)
+    }
+    var pkCopy = array(fmt.MLDSA87_PK_LEN, byte(0))
+    fmt.copyBytes(mut &pkCopy, 0, dsaPk, 0, fmt.MLDSA87_PK_LEN)
+    var pathsCopy: []str = []
+    var hashesPerDev: []ChunkHashMap = []
+    for p in devPaths {
+        append(mut &pathsCopy, p + "")
+        let h = try computeDeviceChunkHashes(&p)
+        append(mut &hashesPerDev, h)
+    }
+    let ch0 = cloneChunkHashMap(&hashesPerDev[0])
+    let isWarm = (keyMode == cat.STANDBY_KEYS_WARM)
+    return Ok(StandbyNode{
+        nodeId: nodeId + "",
+        devPath: pathsCopy[0] + "",
+        devPaths: pathsCopy,
+        keyMode: keyMode,
+        online: true,
+        dsaPk: pkCopy,
+        poolUuidPinned: false,
+        poolUuid: [byte(0); 16],
+        hasPlaintextKeys: isWarm,
+        warmKeyPath: if isWarm { warmKeyPath + "" } else { "" },
+        lastLeaseGen: u64(0),
+        lastTxg: u64(0),
+        lastMerkleRoot: [byte(0); 48],
+        chunkHashes: ch0,
+        chunkHashesPerDev: hashesPerDev,
+        verifiedFrames: u64(0),
+        verifiedChunks: u64(0),
+    })
 }
 
 pub fn newStandbyNode(
@@ -203,87 +335,132 @@ pub fn newStandbyNode(
     dsaPk: &[byte],
     warmKeyPath: &str
 ): Result[StandbyNode, fmt.LexFsError] {
-    if len(dsaPk) != fmt.MLDSA87_PK_LEN { return Err(fmt.LexFsError.InvalidArg) }
-    if keyMode == cat.STANDBY_KEYS_WARM && len(warmKeyPath) == 0 {
-        return Err(fmt.LexFsError.InvalidArg)
-    }
-    var pkCopy = array(fmt.MLDSA87_PK_LEN, byte(0))
-    fmt.copyBytes(mut &pkCopy, 0, dsaPk, 0, fmt.MLDSA87_PK_LEN)
-    let hashes = try computeDeviceChunkHashes(devPath)
-    let isWarm = (keyMode == cat.STANDBY_KEYS_WARM)
-    return Ok(StandbyNode{
-        nodeId: nodeId + "",
-        devPath: devPath + "",
-        keyMode: keyMode,
-        online: true,
-        dsaPk: pkCopy,
-        hasPlaintextKeys: isWarm,
-        warmKeyPath: if isWarm { warmKeyPath + "" } else { "" },
-        lastLeaseGen: u64(0),
-        lastTxg: u64(0),
-        lastMerkleRoot: [byte(0); 48],
-        chunkHashes: hashes,
-        verifiedFrames: u64(0),
-        verifiedChunks: u64(0),
-    })
+    let devs = [devPath + ""]
+    return newStandbyNodeMulti(nodeId, &devs, keyMode, dsaPk, warmKeyPath)
 }
 
-/// Applies a ciphertext `DeltaFrame` on a standby node (works identically for `warm` AND
-/// `zero-knowledge` standbys with ZERO plaintext key material!).
-/// Verifies:
-///   1. Standby is online and frame `leaseGen >= lastLeaseGen` (fail-closed against stale primaries)
-///   2. `ML-DSA-87` signature on the 8 KiB Uberblock using public `dsaPk`
-///   3. `SHA-384(ciphertext) == chunk.sha384` for every replicated chunk before touching disk
-///   4. Atomic Barrier-1 (chunks) + Uberblock + Barrier-2 flush on the standby backing device
-pub fn (s: mut &StandbyNode) applyDeltaFrame(frame: &DeltaFrame): Result[Unit, fmt.LexFsError] {
+/// Applies a ciphertext `DeltaFrame` on a standby node (`warm` OR `zero-knowledge` with 0 plaintext keys!).
+/// Strict cryptographic & crash-safety enforcement (C4 + C5):
+///   1. Verify ML-DSA-87 Uberblock signature AND decode `Uberblock` fields, binding `poolUuid` (pinned),
+///      `leaseGen` (`>= lastLeaseGen`), `txg` (`>= lastTxg`), `slot < UBERBLOCK_SLOTS`, and `merkleRootSha384`.
+///   2. Verify ML-DSA-87 `frameSig` over the complete chunk manifest `(devId, physOffset, len, sha384)`.
+///   3. Reject any chunk overlapping `[64K..96K)` Uberblock ring, misaligned, out-of-bounds, or bad SHA-384.
+///   4. Barrier 1: write all authenticated data/metadata chunks and flush ALL devices.
+///   5. Barrier 2: write ONLY the single authenticated `ubSlot` on ALL devices and flush ALL devices.
+/// Optional `crashBeforeBarrier2` hook simulates power failure after Barrier 1 (testing 2-barrier recovery).
+pub fn (s: mut &StandbyNode) applyDeltaFrameEx(
+    frame: &DeltaFrame,
+    crashBeforeBarrier2: bool
+): Result[Unit, fmt.LexFsError] {
     if !s.online { return Err(fmt.LexFsError.IoError(107)) } // ENOTCONN
-    if frame.leaseGen < s.lastLeaseGen {
+    if frame.ubSlot >= u32(fmt.UBERBLOCK_SLOTS) { return Err(fmt.LexFsError.InvalidArg) }
+    if len(frame.frameSig) != fmt.MLDSA87_SIG_LEN { return Err(fmt.LexFsError.CorruptSig) }
+
+    // 1. Verify ML-DSA-87 Uberblock signature & bind ALL decoded Uberblock fields to frame header!
+    try lcrypto.verifyUberblockSlot(&frame.signedUberblock, &s.dsaPk, true)
+    let ub = try fmt.decodeUberblockUnchecked(&frame.signedUberblock)
+    if !fmt.sliceEq(&ub.poolUuid[..], 0, &frame.poolUuid[..], 0, 16) {
+        return Err(fmt.LexFsError.CorruptAuth)
+    }
+    if s.poolUuidPinned && !fmt.sliceEq(&ub.poolUuid[..], 0, &s.poolUuid[..], 0, 16) {
+        return Err(fmt.LexFsError.CorruptAuth)
+    }
+    if ub.leaseGen != frame.leaseGen || ub.txg != frame.txg || ub.slot != frame.ubSlot {
+        return Err(fmt.LexFsError.CorruptAuth)
+    }
+    if ub.leaseGen < s.lastLeaseGen || ub.txg < s.lastTxg {
         return Err(fmt.LexFsError.StaleHandle)
     }
-    try lcrypto.verifyUberblockSlot(&frame.signedUberblock, &s.dsaPk, true)
+    let ubRoot = chash.sha384(&frame.signedUberblock[0..fmt.UBERBLOCK_HEADER_LEN])
+    if !chash.constantTimeEq(&ubRoot, &frame.merkleRootSha384[..]) {
+        return Err(fmt.LexFsError.CorruptHash)
+    }
 
-    // Verify SHA-384 of EVERY ciphertext chunk BEFORE writing anything to disk
+    // 2. Verify ML-DSA-87 signature over complete DeltaFrame chunk manifest!
+    let manifestDig = computeDeltaFrameManifestDigest(
+        &frame.poolUuid, frame.leaseGen, frame.txg,
+        frame.ubSlot, &frame.merkleRootSha384, &frame.chunks
+    )
+    let ctx = strToBytes(REPL_FRAME_CTX)
+    if !cpq.mldsa87Verify(&s.dsaPk, &manifestDig, &frame.frameSig, &ctx) {
+        return Err(fmt.LexFsError.CorruptSig)
+    }
+
+    // 3. Validate bounds, Uberblock ring exclusion, and SHA-384 for EVERY chunk BEFORE touching disk!
     for ch in &frame.chunks {
+        let di = int(ch.devId)
+        if di < 0 || di >= len(s.devPaths) { return Err(fmt.LexFsError.InvalidArg) }
+        let clen = u64(len(ch.ciphertext))
+        if clen == u64(0) || (ch.physOffset & u64(4095)) != u64(0) {
+            return Err(fmt.LexFsError.InvalidArg)
+        }
+        if overlapsUberblockRing(ch.physOffset, clen) {
+            return Err(fmt.LexFsError.InvalidArg)
+        }
+        let devCap = s.chunkHashesPerDev[di].totalBytes
+        if ch.physOffset > devCap || clen > (devCap - ch.physOffset) {
+            return Err(fmt.LexFsError.RangeErr)
+        }
         let dig = chash.sha384(&ch.ciphertext)
         if !chash.constantTimeEq(&dig, &ch.sha384[..]) {
             return Err(fmt.LexFsError.CorruptHash)
         }
     }
 
-    var dev = try ldev.openBlockDevice(u32(0), &s.devPath, true)
-    // Barrier 1: write all non-uberblock ciphertext chunks first
+    // 4. Barrier 1: write all authenticated non-uberblock ciphertext chunks, then flush every device
+    var openDevs: []ldev.BlockDevice = []
+    for di in 0..len(s.devPaths) {
+        let d = try ldev.openBlockDevice(u32(di), &s.devPaths[di], true)
+        append(mut &openDevs, d)
+    }
     for ch in &frame.chunks {
-        try dev.writeAt(ch.physOffset, &ch.ciphertext, i32(-1))
+        let di = int(ch.devId)
+        try openDevs[di].writeAt(ch.physOffset, &ch.ciphertext, i32(-1))
+    }
+    for di in 0..len(openDevs) {
+        try openDevs[di].flush(i32(-1))
+    }
+
+    // Optional crash-injection hook right between Barrier 1 and Barrier 2 (Uberblock write)
+    if crashBeforeBarrier2 {
+        for di in 0..len(openDevs) { openDevs[di].close() }
+        return Err(fmt.LexFsError.IoError(5))
+    }
+
+    // 5. Barrier 2: write ONLY the single verified target ubSlot on every device + flush
+    let ubOff = fmt.UBERBLOCK_BASE_OFFSET + u64(frame.ubSlot) * u64(fmt.UBERBLOCK_SLOT_SIZE)
+    for di in 0..len(openDevs) {
+        try openDevs[di].writeAt(ubOff, &frame.signedUberblock, i32(-1))
+        try openDevs[di].flush(i32(-1))
+        openDevs[di].close()
+    }
+
+    // Commit chunk hash cache updates ONLY after Barrier 2 succeeded!
+    for ch in &frame.chunks {
+        let di = int(ch.devId)
         let ci = int(ch.physOffset / u64(REPL_CHUNK_SIZE))
-        if ci >= 0 && ci < len(s.chunkHashes.hashes) {
-            s.chunkHashes.hashes[ci] = ch.sha384
+        if di >= 0 && di < len(s.chunkHashesPerDev) && ci >= 0 && ci < len(s.chunkHashesPerDev[di].hashes) {
+            s.chunkHashesPerDev[di].hashes[ci] = ch.sha384
+            if di == 0 && ci < len(s.chunkHashes.hashes) {
+                s.chunkHashes.hashes[ci] = ch.sha384
+            }
         }
         s.verifiedChunks = s.verifiedChunks + u64(1)
     }
-    try dev.flush(i32(-1))
 
-    // Write verified signed Uberblock slot + Barrier 2 flush
-    let ubOff = fmt.UBERBLOCK_BASE_OFFSET + u64(frame.ubSlot) * u64(fmt.UBERBLOCK_SLOT_SIZE)
-    try dev.writeAt(ubOff, &frame.signedUberblock, i32(-1))
-    try dev.flush(i32(-1))
-    dev.close()
-
-    // Refresh the Uberblock chunk hash so subsequent Merkle diffs stay exact
-    let ubChunkIdx = int(ubOff / u64(REPL_CHUNK_SIZE))
-    if ubChunkIdx >= 0 && ubChunkIdx < len(s.chunkHashes.hashes) {
-        var rdev = try ldev.openBlockDevice(u32(0), &s.devPath, false)
-        var cbuf = array(REPL_CHUNK_SIZE, byte(0))
-        try rdev.readAt(u64(ubChunkIdx) * u64(REPL_CHUNK_SIZE), mut &cbuf)
-        rdev.close()
-        let d = chash.sha384(&cbuf)
-        s.chunkHashes.hashes[ubChunkIdx] = copy48(&d)
+    if !s.poolUuidPinned {
+        s.poolUuid = ub.poolUuid
+        s.poolUuidPinned = true
     }
-
-    s.lastLeaseGen = frame.leaseGen
-    s.lastTxg = frame.txg
+    s.lastLeaseGen = ub.leaseGen
+    s.lastTxg = ub.txg
     s.lastMerkleRoot = frame.merkleRootSha384
     s.verifiedFrames = s.verifiedFrames + u64(1)
     return Ok(Unit{})
+}
+
+pub fn (s: mut &StandbyNode) applyDeltaFrame(frame: &DeltaFrame): Result[Unit, fmt.LexFsError] {
+    return s.applyDeltaFrameEx(frame, false)
 }
 
 pub type PromoteResult = record {
@@ -294,7 +471,7 @@ pub type PromoteResult = record {
     pub merkleRootSha384: [48]byte
 }
 
-/// Promotes a `warm` standby to writable primary at `newLeaseGen > lastLeaseGen` (target < 5 ms).
+/// Promotes a `warm` standby to writable primary at `newLeaseGen > lastLeaseGen`.
 /// Rejects `zero-knowledge` standbys fail-closed until authenticated key release!
 pub fn (s: mut &StandbyNode) promoteWarm(
     catalog: mut &cat.IcfCatalog,
@@ -308,8 +485,7 @@ pub fn (s: mut &StandbyNode) promoteWarm(
     return s.promoteWithKeys(catalog, datasetId, newLeaseGen, keys)
 }
 
-/// Promotes a `warm` standby using already-preloaded in-memory `HostKeyBundle` (true hot-standby
-/// < 5 ms promotion path: zero keyfile I/O, zero ML-DSA matrix expansion overhead!).
+/// Promotes a `warm` standby using already-preloaded in-memory `HostKeyBundle` (< 5 ms hot path).
 pub fn (s: mut &StandbyNode) promoteWarmPreloaded(
     catalog: mut &cat.IcfCatalog,
     datasetId: u32,
@@ -323,7 +499,6 @@ pub fn (s: mut &StandbyNode) promoteWarmPreloaded(
 }
 
 /// Authenticated key release + promotion for a `zero-knowledge` standby!
-/// Verifies that the released key bundle's public ML-DSA-87 key matches `s.dsaPk` before mounting.
 pub fn (s: mut &StandbyNode) releaseKeyAndPromote(
     catalog: mut &cat.IcfCatalog,
     datasetId: u32,
@@ -338,20 +513,30 @@ pub fn (s: mut &StandbyNode) releaseKeyAndPromote(
     return s.promoteWithKeys(catalog, datasetId, newLeaseGen, keys)
 }
 
+/// Raft-first, rekeyed-before-ZIL-replay promotion (C6):
+///   1. Acquire & commit Raft promotion in `catalog.promoteStandby` BEFORE touching standby disk!
+///      If Raft rejects (fenced standby, stale gen, unauthorized node), 0 bytes on disk are mutated.
+///   2. Mount via `mountPoolWithKeysAndLeaseGen(..., Some(newLeaseGen))` so ZIL replay, orphan purge,
+///      and commit ALL execute strictly under `newLeaseGen` (`mountEpoch = (newLeaseGen << 32) | 1`).
+///   3. Record post-promotion TXG & Merkle root in Raft catalog.
 fn (s: mut &StandbyNode) promoteWithKeys(
     catalog: mut &cat.IcfCatalog,
     datasetId: u32,
     newLeaseGen: u64,
     keys: lcrypto.HostKeyBundle
 ): Result[PromoteResult, fmt.LexFsError] {
-    if newLeaseGen <= s.lastLeaseGen { return Err(fmt.LexFsError.StaleHandle) }
+    if newLeaseGen <= s.lastLeaseGen || newLeaseGen >= (u64(1) << 32) {
+        return Err(fmt.LexFsError.StaleHandle)
+    }
     let t0 = time.monotonicNs()
-    let devs = [s.devPath + ""]
-    var pool = try lfs.mountPoolWithKeys(&devs, keys, true)
-    try pool.setClusterLeaseGen(newLeaseGen)
-    let newTxg = try pool.commitTxg()
-    let ubSnap = try readActiveUberblockAndRoot(&s.devPath, newTxg)
-    let _idx = try catalog.promoteStandby(datasetId, &s.nodeId, newLeaseGen, newTxg, &ubSnap.merkleRootSha384[..])
+    // 1. Raft consensus MUST grant newLeaseGen BEFORE mutating a single byte on standby disk!
+    let _pIdx = try catalog.promoteStandby(datasetId, &s.nodeId, newLeaseGen, s.lastTxg, &s.lastMerkleRoot[..])
+
+    // 2. Mount & atomically rekey to newLeaseGen BEFORE any ZIL replay / orphan purge / TXG commit!
+    var pool = try lfs.mountPoolWithKeysAndLeaseGen(&s.devPaths, keys, true, Some(newLeaseGen))
+    let newTxg = pool.txg
+    let ubSnap = try readActiveUberblockAndRoot(&s.devPaths[0], newTxg)
+    try catalog.recordCommit(datasetId, newLeaseGen, newTxg, &ubSnap.merkleRootSha384[..])
     let t1 = time.monotonicNs()
     let us = if t1 > t0 { u64((t1 - t0) / 1000) } else { u64(0) }
     s.lastLeaseGen = newLeaseGen
@@ -372,6 +557,7 @@ pub type ReplController = record {
     pub datasetId: u32
     pub primaryNode: str
     pub primaryDevPath: str
+    pub primaryDevPaths: []str
     pub durabilityMode: byte
     pub state: byte
     pub pinnedDeltaBytes: u64
@@ -380,8 +566,40 @@ pub type ReplController = record {
     pub resyncRequired: bool
     pub lastSyncedTxg: u64
     pub lastSyncedMerkleRoot: [48]byte
+    pub lastCapturedHashes: []ChunkHashMap // Incremental diff baseline in DEGRADED_SOLO (O(n), never O(k^2)!)
     pub pinnedFrames: []DeltaFrame
     pub alerts: []str
+}
+
+pub fn newReplControllerMulti(
+    pool: &lfs.LexFsPool,
+    datasetId: u32,
+    primaryNode: &str,
+    primaryDevPaths: &[]str,
+    durabilityMode: byte
+): ReplController {
+    let usable = pool.zt.usableCapacityAfterSlack()
+    let wm = if usable >= u64(10) { (usable * CATCHUP_WATERMARK_PCT) / u64(100) } else { u64(65536) }
+    var pCopy: []str = []
+    for p in primaryDevPaths { append(mut &pCopy, p + "") }
+    let p0 = if len(pCopy) > 0 { pCopy[0] + "" } else { "" }
+    return ReplController{
+        datasetId: datasetId,
+        primaryNode: primaryNode + "",
+        primaryDevPath: p0,
+        primaryDevPaths: pCopy,
+        durabilityMode: durabilityMode,
+        state: cat.REPL_STATE_SYNC,
+        pinnedDeltaBytes: u64(0),
+        watermarkBytes: wm,
+        watermarkTripped: false,
+        resyncRequired: false,
+        lastSyncedTxg: pool.txg,
+        lastSyncedMerkleRoot: [byte(0); 48],
+        lastCapturedHashes: [],
+        pinnedFrames: [],
+        alerts: [],
+    }
 }
 
 pub fn newReplController(
@@ -391,31 +609,27 @@ pub fn newReplController(
     primaryDevPath: &str,
     durabilityMode: byte
 ): ReplController {
-    let usable = pool.zt.usableCapacityAfterSlack()
-    let wm = if usable >= u64(10) { (usable * CATCHUP_WATERMARK_PCT) / u64(100) } else { u64(65536) }
-    return ReplController{
-        datasetId: datasetId,
-        primaryNode: primaryNode + "",
-        primaryDevPath: primaryDevPath + "",
-        durabilityMode: durabilityMode,
-        state: cat.REPL_STATE_SYNC,
-        pinnedDeltaBytes: u64(0),
-        watermarkBytes: wm,
-        watermarkTripped: false,
-        resyncRequired: false,
-        lastSyncedTxg: pool.txg,
-        lastSyncedMerkleRoot: [byte(0); 48],
-        pinnedFrames: [],
-        alerts: [],
+    let devs = [primaryDevPath + ""]
+    return newReplControllerMulti(pool, datasetId, primaryNode, &devs, durabilityMode)
+}
+
+fn applyFrameHashesToBaseline(base: mut &[]ChunkHashMap, frame: &DeltaFrame) {
+    for ch in &frame.chunks {
+        let di = int(ch.devId)
+        let ci = int(ch.physOffset / u64(REPL_CHUNK_SIZE))
+        if di >= 0 && di < len(base) && ci >= 0 && ci < len(base[di].hashes) {
+            base[di].hashes[ci] = ch.sha384
+        }
     }
 }
 
 /// Commits a TXG on `primaryPool` and executes the replication state machine against `standby`:
-///   - `SYNC` + standby online: ships verified ciphertext delta frame -> standby fsyncs -> updates Raft catalog
-///   - `rpo0-strict` + standby offline: transitions to `FROZEN_RPO0`, rejects new commits fail-closed!
-///   - `availability-first` + standby offline: asks Raft catalog to fence standby -> transitions to
-///     `DEGRADED_SOLO` + operator alert; pins delta frames until > 10% usable capacity watermark,
-///     then releases pinned delta frames (preventing -ENOSPC!) and flags `resyncRequired = true`.
+///   - `SYNC` + standby online: ships signed ciphertext delta -> standby applies & fsyncs -> updates Raft catalog
+///     (if mid-flight shipping fails, transitions cleanly to `FROZEN_RPO0` or `DEGRADED_SOLO`).
+///   - `rpo0-strict` + standby offline: transitions to `FROZEN_RPO0` (updating catalog), rejects commits fail-closed.
+///   - `availability-first` + standby offline: fences standby in Raft catalog -> `DEGRADED_SOLO`; tracks
+///     incremental per-TXG delta bytes against 10% usable pool watermark -> releases pinned deltas on overflow.
+///   - `DEGRADED_SOLO` + standby reconnected: returns `Busy` until `catchupStandby()` restores `SYNC` parity!
 pub fn (rc: mut &ReplController) commitAndReplicate(
     primaryPool: mut &lfs.LexFsPool,
     standby: mut &StandbyNode,
@@ -430,35 +644,45 @@ pub fn (rc: mut &ReplController) commitAndReplicate(
         }
         rc.state = cat.REPL_STATE_SYNC
     }
+    if rc.state == cat.REPL_STATE_DEGRADED_SOLO && standby.online {
+        // Must explicitly run catchupStandby() before resuming SYNC commits!
+        return Err(fmt.LexFsError.Busy)
+    }
 
-    // Check standby reachability BEFORE committing in rpo0-strict mode (strict RPO = 0!)
     if !standby.online {
         if rc.durabilityMode == cat.DURABILITY_RPO0_STRICT {
             rc.state = cat.REPL_STATE_FROZEN_RPO0
+            let cIdx = catalog.findDatasetIdx(rc.datasetId)
+            if cIdx >= 0 { catalog.datasets[cIdx].replState = cat.REPL_STATE_FROZEN_RPO0 }
             append(mut &rc.alerts, "ALERT: standby unreachable in rpo0-strict mode -> FROZEN_RPO0")
             return Err(fmt.LexFsError.ReadOnly)
         }
-        // availability-first: fence standby in Raft catalog before entering DEGRADED_SOLO
         if rc.state == cat.REPL_STATE_SYNC {
             let _idx = try catalog.fenceStandbyForDegradedSolo(rc.datasetId, primaryPool.leaseGen)
             rc.state = cat.REPL_STATE_DEGRADED_SOLO
+            rc.lastCapturedHashes = []
+            for h in &standby.chunkHashesPerDev {
+                append(mut &rc.lastCapturedHashes, cloneChunkHashMap(&h))
+            }
             append(mut &rc.alerts, "ALERT: standby fenced in Raft catalog -> DEGRADED_SOLO")
         }
         let newTxg = try primaryPool.commitTxg()
-        let ubSnap = try readActiveUberblockAndRoot(&rc.primaryDevPath, newTxg)
+        let ubSnap = try readActiveUberblockAndRoot(&rc.primaryDevPaths[0], newTxg)
         try catalog.recordCommit(rc.datasetId, primaryPool.leaseGen, newTxg, &ubSnap.merkleRootSha384[..])
 
         if !rc.resyncRequired {
-            let frame = try buildMerkleDeltaFrame(primaryPool, &rc.primaryDevPath, &standby.chunkHashes)
+            // Incremental diff against lastCapturedHashes (O(n) linear watermark, never O(k^2)!)
+            let frame = try buildMerkleDeltaFrameMulti(primaryPool, &rc.primaryDevPaths, &rc.lastCapturedHashes)
             let nextPinned = rc.pinnedDeltaBytes + frame.totalBytes
             if nextPinned > rc.watermarkBytes {
-                // Bounded CATCHUP 10% watermark tripped -> release pinned delta state to prevent -ENOSPC!
                 rc.pinnedFrames = []
                 rc.pinnedDeltaBytes = u64(0)
+                rc.lastCapturedHashes = []
                 rc.watermarkTripped = true
                 rc.resyncRequired = true
                 append(mut &rc.alerts, "ALERT: CATCHUP 10% watermark exceeded -> released pinned deltas; full Merkle resync armed")
             } else {
+                applyFrameHashesToBaseline(mut &rc.lastCapturedHashes, &frame)
                 rc.pinnedDeltaBytes = nextPinned
                 append(mut &rc.pinnedFrames, frame)
             }
@@ -466,10 +690,21 @@ pub fn (rc: mut &ReplController) commitAndReplicate(
         return Ok(newTxg)
     }
 
-    // Standby is online: commit locally and ship ciphertext delta synchronously
+    // Standby is online: commit locally and ship signed ciphertext delta synchronously
     let newTxg = try primaryPool.commitTxg()
-    let frame = try buildMerkleDeltaFrame(primaryPool, &rc.primaryDevPath, &standby.chunkHashes)
-    try standby.applyDeltaFrame(&frame)
+    let frame = try buildMerkleDeltaFrameMulti(primaryPool, &rc.primaryDevPaths, &standby.chunkHashesPerDev)
+    match standby.applyDeltaFrame(&frame) {
+        Ok(_) {}
+        Err(e) {
+            if rc.durabilityMode == cat.DURABILITY_RPO0_STRICT {
+                rc.state = cat.REPL_STATE_FROZEN_RPO0
+                let cIdx = catalog.findDatasetIdx(rc.datasetId)
+                if cIdx >= 0 { catalog.datasets[cIdx].replState = cat.REPL_STATE_FROZEN_RPO0 }
+                append(mut &rc.alerts, "ALERT: mid-flight replication failed in rpo0-strict -> FROZEN_RPO0")
+            }
+            return Err(e)
+        }
+    }
     try catalog.recordCommit(rc.datasetId, primaryPool.leaseGen, newTxg, &frame.merkleRootSha384[..])
     rc.lastSyncedTxg = newTxg
     rc.lastSyncedMerkleRoot = frame.merkleRootSha384
@@ -480,7 +715,7 @@ pub fn (rc: mut &ReplController) commitAndReplicate(
 /// Reconciles a reconnected standby in `CATCHUP` state:
 ///   - If `resyncRequired` (10% watermark was exceeded), runs an automatic full Merkle-diff snapshot resync.
 ///   - Otherwise replays pinned incremental delta frames.
-/// Transitions back to `SYNC` once parity is cryptographically verified.
+/// Transitions back to `SYNC` and clears `fencedStandbyGen` in Raft catalog once verified.
 pub fn (rc: mut &ReplController) catchupStandby(
     primaryPool: &lfs.LexFsPool,
     standby: mut &StandbyNode,
@@ -491,13 +726,18 @@ pub fn (rc: mut &ReplController) catchupStandby(
     var usedFullMerkleResync = false
     if rc.resyncRequired {
         usedFullMerkleResync = true
-        // Recompute standby's exact chunk hashes and ship only differing ciphertext chunks
-        standby.chunkHashes = try computeDeviceChunkHashes(&standby.devPath)
-        let fullFrame = try buildMerkleDeltaFrame(primaryPool, &rc.primaryDevPath, &standby.chunkHashes)
+        standby.chunkHashesPerDev = []
+        for p in &standby.devPaths {
+            let h = try computeDeviceChunkHashes(&p)
+            append(mut &standby.chunkHashesPerDev, h)
+        }
+        standby.chunkHashes = cloneChunkHashMap(&standby.chunkHashesPerDev[0])
+        let fullFrame = try buildMerkleDeltaFrameMulti(primaryPool, &rc.primaryDevPaths, &standby.chunkHashesPerDev)
         try standby.applyDeltaFrame(&fullFrame)
         rc.resyncRequired = false
         rc.pinnedFrames = []
         rc.pinnedDeltaBytes = u64(0)
+        rc.lastCapturedHashes = []
         rc.lastSyncedTxg = fullFrame.txg
         rc.lastSyncedMerkleRoot = fullFrame.merkleRootSha384
     } else {
@@ -508,19 +748,18 @@ pub fn (rc: mut &ReplController) catchupStandby(
         }
         rc.pinnedFrames = []
         rc.pinnedDeltaBytes = u64(0)
+        rc.lastCapturedHashes = []
     }
-    let idx = catalog.findDatasetIdx(rc.datasetId)
-    if idx >= 0 {
-        catalog.datasets[idx].replState = cat.REPL_STATE_SYNC
-    }
+    try catalog.markStandbySynced(rc.datasetId)
     rc.state = cat.REPL_STATE_SYNC
     return Ok(usedFullMerkleResync)
 }
 
-/// Checks a returning former primary against the active Raft ICF Catalog.
-/// If the returning node holds a stale `leaseGen < clusterLeaseGen` AND has unshipped local TXGs
-/// or a divergent `merkle_root_sha384`, transitions it to `QUARANTINED_DIVERGENT` without ever
-/// silently overwriting or rolling back its disk!
+/// Checks a returning former primary against the active Raft ICF Catalog and its last synced root (H5).
+/// - Clean paused primary (`localTxg == lastSyncedTxg` AND `localRoot == lastSyncedMerkleRoot`):
+///   returns `Ok(false)` (NOT falsely quarantined — safe to rejoin as standby via CATCHUP!).
+/// - Divergent primary (`localLeaseGen < clusterGen` AND (`localTxg > lastSyncedTxg` OR
+///   `localRoot != lastSyncedMerkleRoot`)): transitions to `QUARANTINED_DIVERGENT` without overwriting!
 pub fn checkReturningPrimaryDivergence(
     rc: mut &ReplController,
     stalePrimaryPool: &lfs.LexFsPool,
@@ -530,10 +769,9 @@ pub fn checkReturningPrimaryDivergence(
     let idx = catalog.findDatasetIdx(rc.datasetId)
     if idx < 0 { return Err(fmt.LexFsError.NotFound) }
     let clusterGen = catalog.datasets[idx].leaseGen
-    let clusterRoot = catalog.datasets[idx].merkleRootSha384
     if stalePrimaryPool.leaseGen < clusterGen {
         let ubSnap = try readActiveUberblockAndRoot(stalePrimaryDevPath, stalePrimaryPool.txg)
-        let hasUnshipped = (stalePrimaryPool.txg > rc.lastSyncedTxg) || !eq48(&ubSnap.merkleRootSha384, &clusterRoot)
+        let hasUnshipped = (stalePrimaryPool.txg > rc.lastSyncedTxg) || !eq48(&ubSnap.merkleRootSha384, &rc.lastSyncedMerkleRoot)
         if hasUnshipped {
             rc.state = cat.REPL_STATE_QUARANTINED_DIVERGENT
             append(mut &rc.alerts, "ALERT: returning stale primary has divergent unshipped TXGs -> QUARANTINED_DIVERGENT")
@@ -545,10 +783,10 @@ pub fn checkReturningPrimaryDivergence(
 
 // ---------------------------------------------------------------- Plex-Wide Bit-Rot Self-Heal
 
-/// Reads an inode on `localPool`; if local storage returns `CorruptHash` or `CorruptAuth`
-/// (silent NVMe bit-rot!), fetches the matching location-independent ciphertext blob from
-/// `peerPool` (verified against `BlockPtr.sha384` + AES-256-GCM tag), CoW-heals the local extent,
-/// commits TXG, and returns `(plaintext, healedBlockCount)`.
+/// Reads an inode on `localPool`; if local storage returns `CorruptHash`, `CorruptAuth`, or `IoError`,
+/// fetches the matching location-independent ciphertext blob from `peerPool` (verified against
+/// `BlockPtr.sha384` + AES-256-GCM tag), CoW-heals the local extent (works for both MODE_RW and
+/// MODE_CAS; rejects immutable read-only snapshots), commits TXG, and returns `(plaintext, healedBlocks)`.
 pub fn readInodeWithPlexSelfHeal(
     localPool: mut &lfs.LexFsPool,
     peerPool: mut &lfs.LexFsPool,
@@ -565,13 +803,16 @@ pub fn readInodeWithPlexSelfHeal(
             let isBitRot = match e {
                 fmt.LexFsError.CorruptHash { true }
                 fmt.LexFsError.CorruptAuth { true }
+                fmt.LexFsError.IoError(_)  { true }
                 else { false }
             }
             if !isBitRot { return Err(e) }
         }
     }
+    if localPool.datasets[localDs].readOnly {
+        return Err(fmt.LexFsError.ReadOnly)
+    }
 
-    // Bit-rot detected! Locate corrupted extent block(s), fetch ciphertext from peer by sha384, CoW-heal.
     let peerDs = peerPool.findDatasetIdx(dsName)
     if peerDs < 0 { return Err(fmt.LexFsError.CorruptHash) }
     let ino = try localPool.getInode(localDs, objId)
@@ -588,11 +829,23 @@ pub fn readInodeWithPlexSelfHeal(
         match try localPool.lookupExtentVal(localDs, objId, blk) {
             Some(localEv) {
                 if !localEv.ptr.isNull() {
-                    // Check if this specific block is corrupt locally
-                    let localRaw = try localPool.readRawCipherBlob(&localEv.ptr)
-                    let localDig = chash.sha384(&localRaw)
-                    if !chash.constantTimeEq(&localDig, &localEv.ptr.sha384[..]) {
-                        // Fetch matching ciphertext blob from peer by extent + sha384 verification
+                    // Check BOTH SHA-384 AND AES-GCM auth (plus IoError) so CorruptAuth/URE also self-heal!
+                    var needsHeal = false
+                    match localPool.readRawCipherBlob(&localEv.ptr) {
+                        Ok(localRaw) {
+                            let localDig = chash.sha384(&localRaw)
+                            if !chash.constantTimeEq(&localDig, &localEv.ptr.sha384[..]) {
+                                needsHeal = true
+                            } else {
+                                match localPool.dsCryptos[localDs].openBlock(byte(0), &localEv.ptr, &localRaw) {
+                                    Ok(_) {}
+                                    Err(_) { needsHeal = true }
+                                }
+                            }
+                        }
+                        Err(_) { needsHeal = true }
+                    }
+                    if needsHeal {
                         let peerEv = match try peerPool.lookupExtentVal(peerDs, objId, blk) {
                             Some(ev) { ev }
                             None { return Err(fmt.LexFsError.CorruptHash) }
@@ -619,7 +872,25 @@ pub fn readInodeWithPlexSelfHeal(
 // ---------------------------------------------------------------- Lock-Free Cross-Node Snapshot Reads
 
 /// Reads a file from a committed immutable snapshot directly on ANY standby/replica node
-/// with ZERO Raft write leases, ZERO locks, and ZERO on-disk mutations (`writable = false`).
+/// (single-device or multi-device) with ZERO Raft write leases, ZERO locks, and ZERO on-disk mutations.
+pub fn readImmutableSnapshotLockFreeMulti(
+    replicaDevPaths: &[]str,
+    keyPath: &str,
+    snapshotDatasetName: &str,
+    filePath: &str
+): Result[[]byte, fmt.LexFsError] {
+    var roPool = try lfs.mountPool(replicaDevPaths, keyPath, false)
+    let dsIdx = roPool.findDatasetIdx(snapshotDatasetName)
+    if dsIdx < 0 { return Err(fmt.LexFsError.NotFound) }
+    if !roPool.datasets[dsIdx].readOnly {
+        return Err(fmt.LexFsError.NotPermitted)
+    }
+    let objId = try roPool.resolvePath(dsIdx, filePath)
+    let ino = try roPool.getInode(dsIdx, objId)
+    let data = try roPool.readInode(dsIdx, objId, u64(0), int(ino.size))
+    return Ok(data)
+}
+
 pub fn readImmutableSnapshotLockFree(
     replicaDevPath: &str,
     keyPath: &str,
@@ -627,14 +898,5 @@ pub fn readImmutableSnapshotLockFree(
     filePath: &str
 ): Result[[]byte, fmt.LexFsError] {
     let devs = [replicaDevPath + ""]
-    var roPool = try lfs.mountPool(&devs, keyPath, false)
-    let dsIdx = roPool.findDatasetIdx(snapshotDatasetName)
-    if dsIdx < 0 { return Err(fmt.LexFsError.NotFound) }
-    if !roPool.datasets[dsIdx].readOnly {
-        return Err(fmt.LexFsError.NotPermitted) // Must be an immutable read-only snapshot!
-    }
-    let objId = try roPool.resolvePath(dsIdx, filePath)
-    let ino = try roPool.getInode(dsIdx, objId)
-    let data = try roPool.readInode(dsIdx, objId, u64(0), int(ino.size))
-    return Ok(data)
+    return readImmutableSnapshotLockFreeMulti(&devs, keyPath, snapshotDatasetName, filePath)
 }

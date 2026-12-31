@@ -127,11 +127,13 @@ pub fn (p: mut &LexFsPool) close() {
 /// both live pools and clean-room `lexfs-verify` while guaranteeing zero DEK/nonce overlap.
 pub fn (p: mut &LexFsPool) setClusterLeaseGen(newLeaseGen: u64): Result[Unit, fmt.LexFsError] {
     if !p.writable { return Err(fmt.LexFsError.ReadOnly) }
-    if newLeaseGen == u64(0) || newLeaseGen <= p.leaseGen {
+    if newLeaseGen == u64(0) || newLeaseGen >= (u64(1) << 32) {
+        return Err(fmt.LexFsError.InvalidArg)
+    }
+    if newLeaseGen <= p.leaseGen {
         return Err(fmt.LexFsError.StaleHandle)
     }
-    let localSeq = (p.mountEpoch & u64(0xffffffff)) + u64(1)
-    let nextMountEpoch = (newLeaseGen << 32) | (localSeq & u64(0xffffffff))
+    let nextMountEpoch = (newLeaseGen << 32) | u64(1)
     try p.poolCrypto.rekeyForLeaseEpoch(newLeaseGen, nextMountEpoch)
     for i in 0..len(p.dsCryptos) {
         // Keep ds.leaseGen immutable (birth gen), advance per-block mountEpoch with newLeaseGen in top 32 bits
@@ -174,7 +176,9 @@ pub fn (p: mut &LexFsPool) readRawCipherBlob(bp: &fmt.BlockPtr): Result[[]byte, 
 }
 
 /// Verifies a peer-supplied ciphertext blob against `expectedBp.sha384` + AES-256-GCM tag,
-/// CoW-writes the healed extent to a fresh local zone slot, and returns the verified plaintext.
+/// CoW-writes the healed extent to a fresh local zone slot (bypassing CAS dedup so MODE_CAS
+/// heals corrupted blocks instead of re-matching the damaged CAS entry!), and returns plaintext.
+/// Rejects immutable read-only snapshots fail-closed.
 pub fn (p: mut &LexFsPool) healExtentFromCipherBlob(
     dsIdx: int,
     objId: u64,
@@ -184,6 +188,7 @@ pub fn (p: mut &LexFsPool) healExtentFromCipherBlob(
 ): Result[[]byte, fmt.LexFsError] {
     if !p.writable { return Err(fmt.LexFsError.ReadOnly) }
     if dsIdx < 0 || dsIdx >= len(p.datasets) { return Err(fmt.LexFsError.InvalidArg) }
+    if p.datasets[dsIdx].readOnly { return Err(fmt.LexFsError.ReadOnly) }
     if len(peerCipherBlob) != int(expectedBp.physLen) { return Err(fmt.LexFsError.CorruptHash) }
     let dig = chash.sha384(peerCipherBlob)
     if !chash.constantTimeEq(&dig, &expectedBp.sha384[..]) {
@@ -191,6 +196,49 @@ pub fn (p: mut &LexFsPool) healExtentFromCipherBlob(
     }
     let rawPlain = try p.dsCryptos[dsIdx].openBlock(byte(0), expectedBp, peerCipherBlob)
     let plain = try btree.decompressPayloadIfNeeded(expectedBp, rawPlain)
+    let ek = fmt.BTreeKey{ objId: objId, keyType: fmt.KEY_EXTENT, offset: blkStart }
+    if p.datasets[dsIdx].mode == fmt.MODE_CAS {
+        // Bypass CAS lookup (which points to the rotted block!) and replace the CAS index entry with a fresh CoW block
+        let contentSha = chash.sha384(&plain)
+        let freshBp = try btree.encryptWriteBlock(
+            mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx],
+            p.datasets[dsIdx].datasetId, p.datasets[dsIdx].blockSize, p.datasets[dsIdx].temperature,
+            fmt.ZONE_FLAG_DATA,
+            byte(0), fmt.STREAM_DATA, p.txg + u64(1),
+            fmt.BP_FLAG_CAS_BLOCK, true, true, None, &plain
+        )
+        // Overwrite KEY_CAS_INDEX entry in place with the fresh healed BlockPtr (preserving refcount)
+        let h64 = fmt.getU64LE(&contentSha, 0)
+        let ck = fmt.BTreeKey{ objId: u64(0), keyType: fmt.KEY_CAS_INDEX, offset: h64 }
+        var entries: []fmt.CasIndexEntry = []
+        match try btree.treeGet(mut &p.devs, &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr, &ck) {
+            Some(v) { entries = try fmt.decodeCasEntries(&v) }
+            None {}
+        }
+        var updated = false
+        for i in 0..len(entries) {
+            if fmt.sliceEq(&entries[i].contentSha384[..], 0, &contentSha, 0, 48) {
+                entries[i].ptr = freshBp
+                updated = true
+                break
+            }
+        }
+        if updated {
+            let nextCasRoot = try btree.treeUpsert(
+                mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr,
+                p.datasets[dsIdx].datasetId, p.txg + u64(1), &ck, fmt.encodeCasEntries(&entries), true
+            )
+            p.datasets[dsIdx].rootBtreePtr = nextCasRoot
+        }
+        let ev = fmt.ExtentVal{ ptr: freshBp, logicalLen: u32(len(plain)), flags: u32(0) }
+        let nextRoot = try btree.treeUpsert(
+            mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr,
+            p.datasets[dsIdx].datasetId, p.txg + u64(1), &ek, fmt.encodeExtentVal(&ev), true
+        )
+        p.datasets[dsIdx].rootBtreePtr = nextRoot
+        p.zt.markExtentDead(expectedBp)
+        return Ok(plain)
+    }
     let _healedBp = try writeBlockExtentOpt(mut &p, dsIdx, objId, blkStart, &plain, true, true, false)
     return Ok(plain)
 }
@@ -664,6 +712,18 @@ pub fn mountPool(devPaths: &[]str, keyPath: &str, writable: bool): Result[LexFsP
 }
 
 pub fn mountPoolWithKeys(devPaths: &[]str, hostKeys: lcrypto.HostKeyBundle, writable: bool): Result[LexFsPool, fmt.LexFsError] {
+    return mountPoolWithKeysAndLeaseGen(devPaths, hostKeys, writable, None)
+}
+
+/// Mounts a pool, optionally advancing cluster `lease_gen_64` atomically BEFORE any ZIL replay,
+/// orphan purge, or Uberblock commit so ZERO ciphertext blocks are ever written under the old
+/// `lease_gen` during failover promotion (eliminating split-window AES-256-GCM nonce reuse!).
+pub fn mountPoolWithKeysAndLeaseGen(
+    devPaths: &[]str,
+    hostKeys: lcrypto.HostKeyBundle,
+    writable: bool,
+    targetLeaseGen: Option[u64]
+): Result[LexFsPool, fmt.LexFsError] {
     if len(devPaths) == 0 { return Err(fmt.LexFsError.InvalidArg) }
     var poolDevs = ldev.newPoolDevices()
     let writeLog = parseEnvWriteLog()
@@ -830,17 +890,56 @@ pub fn mountPoolWithKeys(devPaths: &[]str, hostKeys: lcrypto.HostKeyBundle, writ
         if di >= 0 { poolDevs.devs[di].state = d.state }
     }
 
-    // Read Dataset Directory
-    let newMountEpoch = if writable { activeUb.mountEpoch + u64(1) } else { activeUb.mountEpoch }
+    // Validate targetLeaseGen (if promoting) and compute carry-safe monotonic mountEpoch!
+    var effLeaseGen = activeUb.leaseGen
+    var newMountEpoch = activeUb.mountEpoch
+    var leaseGenAdvanced = false
+    match targetLeaseGen {
+        Some(nextGen) {
+            if !writable { return Err(fmt.LexFsError.ReadOnly) }
+            if nextGen == u64(0) || nextGen >= (u64(1) << 32) {
+                chash.zeroize(mut &poolDmk)
+                return Err(fmt.LexFsError.InvalidArg)
+            }
+            if nextGen <= activeUb.leaseGen {
+                chash.zeroize(mut &poolDmk)
+                return Err(fmt.LexFsError.StaleHandle)
+            }
+            effLeaseGen = nextGen
+            newMountEpoch = (nextGen << 32) | u64(1)
+            leaseGenAdvanced = true
+        }
+        None {
+            if writable {
+                let hi = activeUb.mountEpoch & (u64(0xffffffff) << 32)
+                let lo = activeUb.mountEpoch & u64(0xffffffff)
+                if lo >= u64(0xfffffffe) {
+                    chash.zeroize(mut &poolDmk)
+                    return Err(fmt.LexFsError.KeyEpochExhausted)
+                }
+                newMountEpoch = hi | (lo + u64(1))
+            }
+        }
+    }
+
+    // Decrypt Dataset Directory under activeUb.leaseGen BEFORE switching poolCrypto to effLeaseGen
+    var ddReadCrypto = try lcrypto.newCryptoCtx(
+        &lbl0.poolUuid[..], &lbl0.poolSalt[..], &poolDmk,
+        activeUb.leaseGen, activeUb.mountEpoch, activeUb.poolKeyEpoch,
+        activeUb.poolBlocksInEpoch, activeUb.poolBytesInEpoch
+    )
+    let ddPlain = try btree.readDecryptBlock(mut &poolDevs, &zt, mut &ddReadCrypto, byte(0), &activeUb.datasetDirPtr)
+    ddReadCrypto.zeroize()
+
     var poolCrypto = try lcrypto.newCryptoCtx(
         &lbl0.poolUuid[..], &lbl0.poolSalt[..], &poolDmk,
-        activeUb.leaseGen, newMountEpoch, activeUb.poolKeyEpoch,
-        activeUb.poolBlocksInEpoch, activeUb.poolBytesInEpoch
+        effLeaseGen, newMountEpoch,
+        if leaseGenAdvanced { u64(0) } else { activeUb.poolKeyEpoch },
+        if leaseGenAdvanced { u64(0) } else { activeUb.poolBlocksInEpoch },
+        if leaseGenAdvanced { u64(0) } else { activeUb.poolBytesInEpoch }
     )
     poolCrypto.maxBlocksPerEpoch = maxBlocks
     if writable { try poolCrypto.oracle.enable(&nonceLog) }
-
-    let ddPlain = try btree.readDecryptBlock(mut &poolDevs, &zt, mut &poolCrypto, byte(0), &activeUb.datasetDirPtr)
     chash.zeroize(mut &poolDmk)
     let datasets = try fmt.decodeDatasetDirBlob(&ddPlain)
 
@@ -859,8 +958,10 @@ pub fn mountPoolWithKeys(devPaths: &[]str, hostKeys: lcrypto.HostKeyBundle, writ
         let dsMountEpoch = if writable { newMountEpoch } else { datasets[i].mountEpoch }
         var cctx = try lcrypto.newCryptoCtx(
             &datasets[i].datasetUuid[..], &datasets[i].datasetSalt[..], &dsDmk,
-            datasets[i].leaseGen, dsMountEpoch, datasets[i].keyEpoch,
-            datasets[i].blocksInEpoch, datasets[i].bytesInEpoch
+            datasets[i].leaseGen, dsMountEpoch,
+            if leaseGenAdvanced { u64(0) } else { datasets[i].keyEpoch },
+            if leaseGenAdvanced { u64(0) } else { datasets[i].blocksInEpoch },
+            if leaseGenAdvanced { u64(0) } else { datasets[i].bytesInEpoch }
         )
         chash.zeroize(mut &dsDmk)
         cctx.maxBlocksPerEpoch = maxBlocks
@@ -883,7 +984,7 @@ pub fn mountPoolWithKeys(devPaths: &[]str, hostKeys: lcrypto.HostKeyBundle, writ
         incompatFlags: activeUb.incompatFlags,
         txg: activeUb.txg,
         mountEpoch: newMountEpoch,
-        leaseGen: activeUb.leaseGen,
+        leaseGen: effLeaseGen,
         nextDatasetId: activeUb.nextDatasetId,
         poolFlags: activeUb.flags,
         writable: writable,
@@ -914,7 +1015,9 @@ pub fn mountPoolWithKeys(devPaths: &[]str, hostKeys: lcrypto.HostKeyBundle, writ
     //   2. Replay any uncheckpointed chained ZIL records via CoW-only TXG (C5)
     //   3. Purge any persistent KEY_ORPHAN inodes from pre-crash open-unlinked files
     if writable {
-        let _d646 = try pool.bumpMountEpochOnly(&activeUb)
+        if !leaseGenAdvanced {
+            let _d646 = try pool.bumpMountEpochOnly(&activeUb)
+        }
         var replayedAny = false
         for di in 0..len(pool.datasets) {
             if pool.datasets[di].readOnly || pool.datasets[di].mode == fmt.MODE_RAW_VOLUME { continue }
@@ -927,7 +1030,7 @@ pub fn mountPoolWithKeys(devPaths: &[]str, hostKeys: lcrypto.HostKeyBundle, writ
             let purged = try pool.purgeOrphans(di)
             if purged > 0 { replayedAny = true }
         }
-        if replayedAny {
+        if replayedAny || leaseGenAdvanced {
             let _d659 = try pool.commitTxg()
         }
     }
@@ -1148,10 +1251,10 @@ pub fn (p: mut &LexFsPool) destroyDataset(name: &str): Result[Unit, fmt.LexFsErr
     let parentId = p.datasets[idx].parentDatasetId
     if dsId == u32(1) { return Err(fmt.LexFsError.Busy) } // Cannot destroy root dataset
 
-    // Unpin own zones & parent's snapshot-pinned zones
+    // Unpin own zones & release snapshot pin on surviving parent (NEVER free parent's live post-snap zones!)
     p.zt.unpinZonesForDataset(dsId)
     if parentId != u32(0) {
-        p.zt.unpinZonesForDataset(parentId)
+        p.zt.unpinParentZonesForSnapshotDestroy(parentId)
     }
     if p.dsZils[idx].headZoneId != u32(0) {
         p.zt.freeZoneById(p.dsZils[idx].headZoneId)
