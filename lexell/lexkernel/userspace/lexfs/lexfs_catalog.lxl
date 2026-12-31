@@ -1,0 +1,494 @@
+// userspace/lexfs/lexfs_catalog.lxl -- Replicated Raft ICF Dataset Catalog & Signed Org/Team Grants
+//
+// Implements LexFS Extension A (LEXFS.md Part II):
+//   - Deterministic Raft-replicated ICF Dataset Catalog state machine
+//   - ML-DSA-87 signed OrgGrant (Central IT -> org_admin public key & ceiling quotas)
+//   - ML-DSA-87 signed TeamGrant (org_admin -> team ceilings, fail-closed sum(teams) <= OrgGrant)
+//   - Monotonic Raft lease_gen_64 fencing, durability_mode (rpo0-strict | availability-first),
+//     standby_keys (warm | zero-knowledge), and replication state tracking
+
+import "crypto_hash" as chash
+import "crypto_pq" as cpq
+import "./lexfs_fmt" as fmt
+import "./lexfs_crypto" as lcrypto
+
+pub const DURABILITY_RPO0_STRICT: byte       = 0
+pub const DURABILITY_AVAILABILITY_FIRST: byte = 1
+
+pub const STANDBY_KEYS_WARM: byte            = 0
+pub const STANDBY_KEYS_ZERO_KNOWLEDGE: byte  = 1
+
+pub const REPL_STATE_SYNC: byte                 = 0
+pub const REPL_STATE_FROZEN_RPO0: byte          = 1
+pub const REPL_STATE_DEGRADED_SOLO: byte        = 2
+pub const REPL_STATE_CATCHUP: byte              = 3
+pub const REPL_STATE_FAILOVER_PROMOTE: byte     = 4
+pub const REPL_STATE_QUARANTINED_DIVERGENT: byte = 5
+
+const ORG_GRANT_CTX: str  = "lexfs/v1/org-grant"
+const TEAM_GRANT_CTX: str = "lexfs/v1/team-grant"
+
+pub fn replStateName(st: byte): str {
+    if st == REPL_STATE_SYNC { return "SYNC" }
+    if st == REPL_STATE_FROZEN_RPO0 { return "FROZEN_RPO0" }
+    if st == REPL_STATE_DEGRADED_SOLO { return "DEGRADED_SOLO" }
+    if st == REPL_STATE_CATCHUP { return "CATCHUP" }
+    if st == REPL_STATE_FAILOVER_PROMOTE { return "FAILOVER_PROMOTE" }
+    if st == REPL_STATE_QUARANTINED_DIVERGENT { return "QUARANTINED_DIVERGENT" }
+    return "UNKNOWN"
+}
+
+pub fn durabilityModeName(m: byte): str {
+    return if m == DURABILITY_AVAILABILITY_FIRST { "availability-first" } else { "rpo0-strict" }
+}
+
+pub fn standbyKeyModeName(m: byte): str {
+    return if m == STANDBY_KEYS_ZERO_KNOWLEDGE { "zero-knowledge" } else { "warm" }
+}
+
+fn strToBytes(s: &str): []byte {
+    var out = array(len(s), byte(0))
+    for i in 0..len(s) { out[i] = s[i] }
+    return out
+}
+
+// ---------------------------------------------------------------- Signed OrgGrant & TeamGrant
+
+pub type OrgGrant = record {
+    pub orgId: u32
+    pub grantSeq: u64
+    pub maxStorageBytes: u64
+    pub reservedStorageBytes: u64
+    pub maxDatasets: u32
+    pub orgAdminDsaPk: []byte  // 2592 B ML-DSA-87 public key
+    pub centralItSig: []byte   // 4627 B ML-DSA-87 signature
+}
+
+pub type TeamGrant = record {
+    pub orgId: u32
+    pub teamId: u32
+    pub grantSeq: u64
+    pub maxStorageBytes: u64
+    pub reservedStorageBytes: u64
+    pub maxDatasets: u32
+    pub orgAdminSig: []byte    // 4627 B ML-DSA-87 signature
+}
+
+fn canonicalOrgGrantBody(g: &OrgGrant): []byte {
+    // 4 + 8 + 8 + 8 + 4 + len(orgAdminDsaPk) = 32 + 2592 = 2624 B
+    var buf = array(32 + len(g.orgAdminDsaPk), byte(0))
+    fmt.putU32LE(mut &buf, 0, g.orgId)
+    fmt.putU64LE(mut &buf, 4, g.grantSeq)
+    fmt.putU64LE(mut &buf, 12, g.maxStorageBytes)
+    fmt.putU64LE(mut &buf, 20, g.reservedStorageBytes)
+    fmt.putU32LE(mut &buf, 28, g.maxDatasets)
+    fmt.copyBytes(mut &buf, 32, &g.orgAdminDsaPk, 0, len(g.orgAdminDsaPk))
+    return buf
+}
+
+fn canonicalTeamGrantBody(g: &TeamGrant): []byte {
+    // 4 + 4 + 8 + 8 + 8 + 4 = 36 B
+    var buf = array(36, byte(0))
+    fmt.putU32LE(mut &buf, 0, g.orgId)
+    fmt.putU32LE(mut &buf, 4, g.teamId)
+    fmt.putU64LE(mut &buf, 8, g.grantSeq)
+    fmt.putU64LE(mut &buf, 16, g.maxStorageBytes)
+    fmt.putU64LE(mut &buf, 24, g.reservedStorageBytes)
+    fmt.putU32LE(mut &buf, 32, g.maxDatasets)
+    return buf
+}
+
+pub fn signOrgGrant(
+    centralItKeys: &lcrypto.HostKeyBundle,
+    orgId: u32,
+    grantSeq: u64,
+    maxStorageBytes: u64,
+    reservedStorageBytes: u64,
+    maxDatasets: u32,
+    orgAdminDsaPk: &[byte]
+): Result[OrgGrant, fmt.LexFsError] {
+    if len(orgAdminDsaPk) != fmt.MLDSA87_PK_LEN { return Err(fmt.LexFsError.InvalidArg) }
+    var pkCopy = array(fmt.MLDSA87_PK_LEN, byte(0))
+    fmt.copyBytes(mut &pkCopy, 0, orgAdminDsaPk, 0, fmt.MLDSA87_PK_LEN)
+    var g = OrgGrant{
+        orgId: orgId,
+        grantSeq: grantSeq,
+        maxStorageBytes: maxStorageBytes,
+        reservedStorageBytes: reservedStorageBytes,
+        maxDatasets: maxDatasets,
+        orgAdminDsaPk: pkCopy,
+        centralItSig: [],
+    }
+    let body = canonicalOrgGrantBody(&g)
+    let dig = chash.sha384(&body)
+    let ctx = strToBytes(ORG_GRANT_CTX)
+    let sig = match centralItKeys.dsaKey.signDeterministic(&dig, &ctx) {
+        Ok(s) { s }
+        Err(_) { return Err(fmt.LexFsError.CorruptSig) }
+    }
+    g.centralItSig = sig
+    return Ok(g)
+}
+
+pub fn verifyOrgGrant(centralItPk: &[byte], g: &OrgGrant): bool {
+    if len(centralItPk) != fmt.MLDSA87_PK_LEN { return false }
+    if len(g.orgAdminDsaPk) != fmt.MLDSA87_PK_LEN { return false }
+    if len(g.centralItSig) != fmt.MLDSA87_SIG_LEN { return false }
+    let body = canonicalOrgGrantBody(g)
+    let dig = chash.sha384(&body)
+    let ctx = strToBytes(ORG_GRANT_CTX)
+    return cpq.mldsa87Verify(centralItPk, &dig, &g.centralItSig, &ctx)
+}
+
+pub fn signTeamGrant(
+    orgAdminKeys: &lcrypto.HostKeyBundle,
+    orgId: u32,
+    teamId: u32,
+    grantSeq: u64,
+    maxStorageBytes: u64,
+    reservedStorageBytes: u64,
+    maxDatasets: u32
+): Result[TeamGrant, fmt.LexFsError] {
+    var g = TeamGrant{
+        orgId: orgId,
+        teamId: teamId,
+        grantSeq: grantSeq,
+        maxStorageBytes: maxStorageBytes,
+        reservedStorageBytes: reservedStorageBytes,
+        maxDatasets: maxDatasets,
+        orgAdminSig: [],
+    }
+    let body = canonicalTeamGrantBody(&g)
+    let dig = chash.sha384(&body)
+    let ctx = strToBytes(TEAM_GRANT_CTX)
+    let sig = match orgAdminKeys.dsaKey.signDeterministic(&dig, &ctx) {
+        Ok(s) { s }
+        Err(_) { return Err(fmt.LexFsError.CorruptSig) }
+    }
+    g.orgAdminSig = sig
+    return Ok(g)
+}
+
+pub fn verifyTeamGrant(orgAdminPk: &[byte], g: &TeamGrant): bool {
+    if len(orgAdminPk) != fmt.MLDSA87_PK_LEN { return false }
+    if len(g.orgAdminSig) != fmt.MLDSA87_SIG_LEN { return false }
+    let body = canonicalTeamGrantBody(g)
+    let dig = chash.sha384(&body)
+    let ctx = strToBytes(TEAM_GRANT_CTX)
+    return cpq.mldsa87Verify(orgAdminPk, &dig, &g.orgAdminSig, &ctx)
+}
+
+// ---------------------------------------------------------------- Replicated ICF Dataset Catalog
+
+pub type CatalogDatasetEntry = record {
+    pub datasetId: u32
+    pub name: str
+    pub orgId: u32
+    pub teamId: u32
+    pub maxStorageBytes: u64
+    pub reservedStorageBytes: u64
+    pub primaryNode: str
+    pub standbyNodes: []str
+    pub leaseGen: u64
+    pub committedTxg: u64
+    pub fencedStandbyGen: u64
+    pub durabilityMode: byte
+    pub standbyKeyMode: byte
+    pub replState: byte
+    pub merkleRootSha384: [48]byte
+}
+
+pub type IcfCatalog = record {
+    pub raftTerm: u64
+    pub logIndex: u64
+    pub centralItPk: []byte
+    pub orgGrants: []OrgGrant
+    pub teamGrants: []TeamGrant
+    pub datasets: []CatalogDatasetEntry
+}
+
+pub fn newIcfCatalog(centralItPk: &[byte]): Result[IcfCatalog, fmt.LexFsError] {
+    if len(centralItPk) != fmt.MLDSA87_PK_LEN { return Err(fmt.LexFsError.InvalidArg) }
+    var pkCopy = array(fmt.MLDSA87_PK_LEN, byte(0))
+    fmt.copyBytes(mut &pkCopy, 0, centralItPk, 0, fmt.MLDSA87_PK_LEN)
+    return Ok(IcfCatalog{
+        raftTerm: u64(1),
+        logIndex: u64(0),
+        centralItPk: pkCopy,
+        orgGrants: [],
+        teamGrants: [],
+        datasets: [],
+    })
+}
+
+pub fn (cat: &IcfCatalog) findOrgIdx(orgId: u32): int {
+    for i in 0..len(cat.orgGrants) {
+        if cat.orgGrants[i].orgId == orgId { return i }
+    }
+    return -1
+}
+
+pub fn (cat: &IcfCatalog) findTeamIdx(orgId: u32, teamId: u32): int {
+    for i in 0..len(cat.teamGrants) {
+        if cat.teamGrants[i].orgId == orgId && cat.teamGrants[i].teamId == teamId {
+            return i
+        }
+    }
+    return -1
+}
+
+pub fn (cat: &IcfCatalog) findDatasetIdx(datasetId: u32): int {
+    for i in 0..len(cat.datasets) {
+        if cat.datasets[i].datasetId == datasetId { return i }
+    }
+    return -1
+}
+
+fn cloneBytes(src: &[byte]): []byte {
+    var out = array(len(src), byte(0))
+    fmt.copyBytes(mut &out, 0, src, 0, len(src))
+    return out
+}
+
+pub fn (cat: mut &IcfCatalog) applyOrgGrant(g: &OrgGrant): Result[u64, fmt.LexFsError] {
+    if g.orgId == u32(0) || g.grantSeq == u64(0) { return Err(fmt.LexFsError.InvalidArg) }
+    if g.reservedStorageBytes > g.maxStorageBytes { return Err(fmt.LexFsError.QuotaExceeded) }
+    if !verifyOrgGrant(&cat.centralItPk, g) { return Err(fmt.LexFsError.CorruptSig) }
+
+    // Check existing team grants still fit under updated org ceiling
+    var sumMax = u64(0)
+    var sumRes = u64(0)
+    var sumDs = u32(0)
+    for t in &cat.teamGrants {
+        if t.orgId == g.orgId {
+            sumMax = sumMax + t.maxStorageBytes
+            sumRes = sumRes + t.reservedStorageBytes
+            sumDs = sumDs + t.maxDatasets
+        }
+    }
+    if sumMax > g.maxStorageBytes || sumRes > g.reservedStorageBytes || sumDs > g.maxDatasets {
+        return Err(fmt.LexFsError.QuotaExceeded)
+    }
+
+    let idx = cat.findOrgIdx(g.orgId)
+    let cloned = OrgGrant{
+        orgId: g.orgId,
+        grantSeq: g.grantSeq,
+        maxStorageBytes: g.maxStorageBytes,
+        reservedStorageBytes: g.reservedStorageBytes,
+        maxDatasets: g.maxDatasets,
+        orgAdminDsaPk: cloneBytes(&g.orgAdminDsaPk),
+        centralItSig: cloneBytes(&g.centralItSig),
+    }
+    if idx >= 0 {
+        if g.grantSeq <= cat.orgGrants[idx].grantSeq {
+            return Err(fmt.LexFsError.StaleHandle)
+        }
+        cat.orgGrants[idx] = cloned
+    } else {
+        append(mut &cat.orgGrants, cloned)
+    }
+    cat.logIndex = cat.logIndex + u64(1)
+    return Ok(cat.logIndex)
+}
+
+pub fn (cat: mut &IcfCatalog) applyTeamGrant(g: &TeamGrant): Result[u64, fmt.LexFsError] {
+    if g.orgId == u32(0) || g.teamId == u32(0) || g.grantSeq == u64(0) {
+        return Err(fmt.LexFsError.InvalidArg)
+    }
+    if g.reservedStorageBytes > g.maxStorageBytes { return Err(fmt.LexFsError.QuotaExceeded) }
+    let oIdx = cat.findOrgIdx(g.orgId)
+    if oIdx < 0 { return Err(fmt.LexFsError.NotFound) }
+    if !verifyTeamGrant(&cat.orgGrants[oIdx].orgAdminDsaPk, g) {
+        return Err(fmt.LexFsError.CorruptSig)
+    }
+
+    let tIdx = cat.findTeamIdx(g.orgId, g.teamId)
+    if tIdx >= 0 && g.grantSeq <= cat.teamGrants[tIdx].grantSeq {
+        return Err(fmt.LexFsError.StaleHandle)
+    }
+
+    // Enforce fail-closed: sum(all teams in org) <= OrgGrant ceiling
+    var sumMax = g.maxStorageBytes
+    var sumRes = g.reservedStorageBytes
+    var sumDs = g.maxDatasets
+    for i in 0..len(cat.teamGrants) {
+        if cat.teamGrants[i].orgId == g.orgId && i != tIdx {
+            sumMax = sumMax + cat.teamGrants[i].maxStorageBytes
+            sumRes = sumRes + cat.teamGrants[i].reservedStorageBytes
+            sumDs = sumDs + cat.teamGrants[i].maxDatasets
+        }
+    }
+    if sumMax > cat.orgGrants[oIdx].maxStorageBytes ||
+        sumRes > cat.orgGrants[oIdx].reservedStorageBytes ||
+        sumDs > cat.orgGrants[oIdx].maxDatasets {
+        return Err(fmt.LexFsError.QuotaExceeded)
+    }
+
+    let cloned = TeamGrant{
+        orgId: g.orgId,
+        teamId: g.teamId,
+        grantSeq: g.grantSeq,
+        maxStorageBytes: g.maxStorageBytes,
+        reservedStorageBytes: g.reservedStorageBytes,
+        maxDatasets: g.maxDatasets,
+        orgAdminSig: cloneBytes(&g.orgAdminSig),
+    }
+    if tIdx >= 0 {
+        cat.teamGrants[tIdx] = cloned
+    } else {
+        append(mut &cat.teamGrants, cloned)
+    }
+    cat.logIndex = cat.logIndex + u64(1)
+    return Ok(cat.logIndex)
+}
+
+pub fn (cat: mut &IcfCatalog) registerDataset(
+    datasetId: u32,
+    name: &str,
+    orgId: u32,
+    teamId: u32,
+    maxStorageBytes: u64,
+    reservedStorageBytes: u64,
+    primaryNode: &str,
+    standbyNodes: &[]str,
+    durabilityMode: byte,
+    standbyKeyMode: byte
+): Result[u64, fmt.LexFsError] {
+    if datasetId == u32(0) || len(name) == 0 || len(primaryNode) == 0 {
+        return Err(fmt.LexFsError.InvalidArg)
+    }
+    if cat.findDatasetIdx(datasetId) >= 0 { return Err(fmt.LexFsError.Exists) }
+
+    // If orgId > 0 and teamId > 0, enforce signed TeamGrant ceiling!
+    if orgId > u32(0) && teamId > u32(0) {
+        let tIdx = cat.findTeamIdx(orgId, teamId)
+        if tIdx < 0 { return Err(fmt.LexFsError.NotPermitted) }
+        var usedMax = maxStorageBytes
+        var usedRes = reservedStorageBytes
+        var usedDs = u32(1)
+        for d in &cat.datasets {
+            if d.orgId == orgId && d.teamId == teamId {
+                usedMax = usedMax + d.maxStorageBytes
+                usedRes = usedRes + d.reservedStorageBytes
+                usedDs = usedDs + u32(1)
+            }
+        }
+        if usedMax > cat.teamGrants[tIdx].maxStorageBytes ||
+            usedRes > cat.teamGrants[tIdx].reservedStorageBytes ||
+            usedDs > cat.teamGrants[tIdx].maxDatasets {
+            return Err(fmt.LexFsError.QuotaExceeded)
+        }
+    }
+
+    var sCopy: []str = []
+    for s in standbyNodes { append(mut &sCopy, s + "") }
+    append(mut &cat.datasets, CatalogDatasetEntry{
+        datasetId: datasetId,
+        name: name + "",
+        orgId: orgId,
+        teamId: teamId,
+        maxStorageBytes: maxStorageBytes,
+        reservedStorageBytes: reservedStorageBytes,
+        primaryNode: primaryNode + "",
+        standbyNodes: sCopy,
+        leaseGen: u64(1),
+        committedTxg: u64(0),
+        fencedStandbyGen: u64(0),
+        durabilityMode: durabilityMode,
+        standbyKeyMode: standbyKeyMode,
+        replState: REPL_STATE_SYNC,
+        merkleRootSha384: [byte(0); 48],
+    })
+    cat.logIndex = cat.logIndex + u64(1)
+    return Ok(cat.logIndex)
+}
+
+pub fn (cat: mut &IcfCatalog) recordCommit(
+    datasetId: u32,
+    leaseGen: u64,
+    txg: u64,
+    merkleRoot: &[byte]
+): Result[Unit, fmt.LexFsError] {
+    let idx = cat.findDatasetIdx(datasetId)
+    if idx < 0 { return Err(fmt.LexFsError.NotFound) }
+    if leaseGen < cat.datasets[idx].leaseGen { return Err(fmt.LexFsError.StaleHandle) }
+    if len(merkleRoot) != 48 { return Err(fmt.LexFsError.InvalidArg) }
+    cat.datasets[idx].leaseGen = leaseGen
+    cat.datasets[idx].committedTxg = txg
+    for i in 0..48 { cat.datasets[idx].merkleRootSha384[i] = merkleRoot[i] }
+    cat.logIndex = cat.logIndex + u64(1)
+    return Ok(Unit{})
+}
+
+pub fn (cat: mut &IcfCatalog) fenceStandbyForDegradedSolo(
+    datasetId: u32,
+    expectedLeaseGen: u64
+): Result[u64, fmt.LexFsError] {
+    let idx = cat.findDatasetIdx(datasetId)
+    if idx < 0 { return Err(fmt.LexFsError.NotFound) }
+    if expectedLeaseGen != cat.datasets[idx].leaseGen { return Err(fmt.LexFsError.StaleHandle) }
+    if cat.datasets[idx].durabilityMode != DURABILITY_AVAILABILITY_FIRST {
+        return Err(fmt.LexFsError.NotPermitted)
+    }
+    cat.datasets[idx].fencedStandbyGen = expectedLeaseGen
+    cat.datasets[idx].replState = REPL_STATE_DEGRADED_SOLO
+    cat.logIndex = cat.logIndex + u64(1)
+    return Ok(cat.logIndex)
+}
+
+pub fn (cat: mut &IcfCatalog) promoteStandby(
+    datasetId: u32,
+    newPrimary: &str,
+    newLeaseGen: u64,
+    newTxg: u64,
+    newMerkleRoot: &[byte]
+): Result[u64, fmt.LexFsError] {
+    let idx = cat.findDatasetIdx(datasetId)
+    if idx < 0 { return Err(fmt.LexFsError.NotFound) }
+    if newLeaseGen <= cat.datasets[idx].leaseGen {
+        return Err(fmt.LexFsError.StaleHandle)
+    }
+    if len(newMerkleRoot) != 48 { return Err(fmt.LexFsError.InvalidArg) }
+    cat.raftTerm = cat.raftTerm + u64(1)
+    cat.datasets[idx].primaryNode = newPrimary + ""
+    cat.datasets[idx].leaseGen = newLeaseGen
+    cat.datasets[idx].committedTxg = newTxg
+    cat.datasets[idx].replState = REPL_STATE_FAILOVER_PROMOTE
+    for i in 0..48 { cat.datasets[idx].merkleRootSha384[i] = newMerkleRoot[i] }
+    cat.logIndex = cat.logIndex + u64(1)
+    return Ok(cat.logIndex)
+}
+
+/// Deterministic SHA-384 digest of the entire Raft ICF Catalog state (for quorum parity checks).
+pub fn (cat: &IcfCatalog) stateDigest(): [48]byte {
+    var acc: []byte = []
+    var hdr: [16]byte = [byte(0); 16]
+    fmt.putU64LE(mut &hdr[..], 0, cat.raftTerm)
+    fmt.putU64LE(mut &hdr[..], 8, cat.logIndex)
+    for b in &hdr { append(mut &acc, b) }
+    for og in &cat.orgGrants {
+        let body = canonicalOrgGrantBody(&og)
+        for b in &body { append(mut &acc, b) }
+    }
+    for tg in &cat.teamGrants {
+        let body = canonicalTeamGrantBody(&tg)
+        for b in &body { append(mut &acc, b) }
+    }
+    for ds in &cat.datasets {
+        var db: [32]byte = [byte(0); 32]
+        fmt.putU32LE(mut &db[..], 0, ds.datasetId)
+        fmt.putU64LE(mut &db[..], 4, ds.leaseGen)
+        fmt.putU64LE(mut &db[..], 12, ds.committedTxg)
+        fmt.putU64LE(mut &db[..], 20, ds.fencedStandbyGen)
+        db[28] = ds.durabilityMode
+        db[29] = ds.standbyKeyMode
+        db[30] = ds.replState
+        for b in &db { append(mut &acc, b) }
+        for i in 0..48 { append(mut &acc, ds.merkleRootSha384[i]) }
+    }
+    let dig = chash.sha384(&acc)
+    var out: [48]byte = [byte(0); 48]
+    for i in 0..48 { out[i] = dig[i] }
+    return out
+}

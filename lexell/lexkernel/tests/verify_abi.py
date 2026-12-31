@@ -132,6 +132,7 @@ pub fn bspMain(
     nvTbl0: &nvme.NvmeCoreTable,
     ext6: &lexfs.LexFsShmExtV6,
     fro0: &cold.FileRoObj,
+    bls0: &cold.BlkLeaseSlot,
     sfm0: &cold.SharedFileMap,
     fext0: &cold.FdLexFsExt,
     oie0: &cold.LexFsOpenInoEntry,
@@ -169,7 +170,7 @@ pub fn bspMain(
         u64(lh0.buckets[0]) + fe0.connsTotal + sw0.startNs + u64(ws0.inflightInbound) +
         u64(ns0.edgeCount) + u64(cn0.active) +
         u64(nvNs0.nsid) + u64(nvExt0.maxTransferBytes) + u64(nvTbl0.ctrlCount) +
-        ext6.ino64 + fro0.ino64 + sfm0.ino + fext0.ino64 + oie0.ino +
+        ext6.ino64 + fro0.ino64 + bls0.expiryTsc + sfm0.ino + fext0.ino64 + oie0.ino +
         u64(me0.datasetId) + u64(mt0.highSlot) + tm0.words[0] + txs0.magic + cpq0.used[0]
 }
 """
@@ -834,6 +835,12 @@ ABI_SPECS = [
         "f_lid": 12,
         "f_ownerCore": 14,
         "f_ownerSlot": 15,
+    }),
+    ("BlkLeaseSlot", "cold_BlkLeaseSlot", 32, 32, {
+        "f_expiryTsc": 0,
+        "f_leaseGen": 8,
+        "f_fencedWrites": 16,
+        "f_armed": 24,
     }),
     ("SharedFileMap", "cold_SharedFileMap", 64, 64, {}),
     ("FdLexFsExt", "cold_FdLexFsExt", 16, 16, {}),

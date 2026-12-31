@@ -121,6 +121,80 @@ pub fn (p: mut &LexFsPool) close() {
     p.devs.closeAll()
 }
 
+/// Advances the cluster Raft `lease_gen_64` monotonically (`newLeaseGen > p.leaseGen`)
+/// and binds `mountEpoch = (newLeaseGen << 32) | localMountSeq` into all Epoch DEKs.
+/// Keeps `DatasetMeta.leaseGen` immutable so pre-failover extents stay decryptable by
+/// both live pools and clean-room `lexfs-verify` while guaranteeing zero DEK/nonce overlap.
+pub fn (p: mut &LexFsPool) setClusterLeaseGen(newLeaseGen: u64): Result[Unit, fmt.LexFsError] {
+    if !p.writable { return Err(fmt.LexFsError.ReadOnly) }
+    if newLeaseGen == u64(0) || newLeaseGen <= p.leaseGen {
+        return Err(fmt.LexFsError.StaleHandle)
+    }
+    let localSeq = (p.mountEpoch & u64(0xffffffff)) + u64(1)
+    let nextMountEpoch = (newLeaseGen << 32) | (localSeq & u64(0xffffffff))
+    try p.poolCrypto.rekeyForLeaseEpoch(newLeaseGen, nextMountEpoch)
+    for i in 0..len(p.dsCryptos) {
+        // Keep ds.leaseGen immutable (birth gen), advance per-block mountEpoch with newLeaseGen in top 32 bits
+        try p.dsCryptos[i].rekeyForLeaseEpoch(p.datasets[i].leaseGen, nextMountEpoch)
+        p.datasets[i].mountEpoch = nextMountEpoch
+        p.datasets[i].keyEpoch = u64(0)
+        p.datasets[i].blocksInEpoch = u64(0)
+        p.datasets[i].bytesInEpoch = u64(0)
+    }
+    p.leaseGen = newLeaseGen
+    p.mountEpoch = nextMountEpoch
+    return Ok(Unit{})
+}
+
+/// Returns the ExtentVal (`BlockPtr`) for a single block offset of an inode (used for self-heal & inspection).
+pub fn (p: mut &LexFsPool) lookupExtentVal(dsIdx: int, objId: u64, blkStart: u64): Result[Option[fmt.ExtentVal], fmt.LexFsError] {
+    if dsIdx < 0 || dsIdx >= len(p.datasets) { return Err(fmt.LexFsError.InvalidArg) }
+    let ek = fmt.BTreeKey{ objId: objId, keyType: fmt.KEY_EXTENT, offset: blkStart }
+    match try btree.treeGet(mut &p.devs, &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr, &ek) {
+        Some(v) {
+            let ev = try fmt.decodeExtentVal(&v)
+            return Ok(Some(ev))
+        }
+        None { return Ok(None) }
+    }
+}
+
+/// Reads the raw on-disk ciphertext blob referenced by `bp` without decrypting it (for peer self-heal).
+pub fn (p: mut &LexFsPool) readRawCipherBlob(bp: &fmt.BlockPtr): Result[[]byte, fmt.LexFsError] {
+    if bp.isNull() { return Err(fmt.LexFsError.NotFound) }
+    let zIdx = p.zt.findZoneIdx(bp.zoneId)
+    if zIdx < 0 { return Err(fmt.LexFsError.CorruptNode) }
+    let z = p.zt.zones[zIdx]
+    if u64(bp.offsetInZone) + u64(bp.physLen) > u64(p.zt.zoneSize) {
+        return Err(fmt.LexFsError.CorruptNode)
+    }
+    var blob = array(int(bp.physLen), byte(0))
+    try p.devs.readAt(z.devId, z.physOffset + u64(bp.offsetInZone), mut &blob)
+    return Ok(blob)
+}
+
+/// Verifies a peer-supplied ciphertext blob against `expectedBp.sha384` + AES-256-GCM tag,
+/// CoW-writes the healed extent to a fresh local zone slot, and returns the verified plaintext.
+pub fn (p: mut &LexFsPool) healExtentFromCipherBlob(
+    dsIdx: int,
+    objId: u64,
+    blkStart: u64,
+    expectedBp: &fmt.BlockPtr,
+    peerCipherBlob: &[byte]
+): Result[[]byte, fmt.LexFsError] {
+    if !p.writable { return Err(fmt.LexFsError.ReadOnly) }
+    if dsIdx < 0 || dsIdx >= len(p.datasets) { return Err(fmt.LexFsError.InvalidArg) }
+    if len(peerCipherBlob) != int(expectedBp.physLen) { return Err(fmt.LexFsError.CorruptHash) }
+    let dig = chash.sha384(peerCipherBlob)
+    if !chash.constantTimeEq(&dig, &expectedBp.sha384[..]) {
+        return Err(fmt.LexFsError.CorruptHash)
+    }
+    let rawPlain = try p.dsCryptos[dsIdx].openBlock(byte(0), expectedBp, peerCipherBlob)
+    let plain = try btree.decompressPayloadIfNeeded(expectedBp, rawPlain)
+    let _healedBp = try writeBlockExtentOpt(mut &p, dsIdx, objId, blkStart, &plain, true, true, false)
+    return Ok(plain)
+}
+
 fn nowSec(): int {
     return time.now().sec
 }
