@@ -9733,6 +9733,117 @@ fn l2FoldCmpValEqSnap(snap: &L2VmSnap, g: &L2Graph, aId: int, bId: int, cfl: int
     return l2FoldCmpValEqCore(g, aId, bId, cfl, lenA, lenB)
 }
 
+fn l2BlockHasLivePhis(g: &L2Graph, b: int): bool {
+    let phis = &g.blocks[b].phis
+    for pi in 0..len(phis) {
+        let pnd = g.nodes[phis[pi]]
+        if pnd.op == L2_PHI && (pnd.flags & NF_DEAD) == u16(0) { return true }
+    }
+    return false
+}
+
+fn l2EmptyJmpTarget(g: &L2Graph, e: int, useCnt: &[]int): int {
+    let nb = len(g.blocks)
+    if e <= 0 || e >= nb || g.blocks[e].isLoopHeader || len(g.blocks[e].extraSuccs) > 0 || g.blocks[e].succ1 >= 0 { return -1 }
+    let t = g.blocks[e].succ0
+    if t < 0 || t >= nb || t == e || l2BlockHasLivePhis(g, e) { return -1 }
+    var liveCnt = 0; var lastId = -1
+    let ns = &g.blocks[e].nodes
+    for ni in 0..len(ns) {
+        let id = ns[ni]; let nd = g.nodes[id]
+        if nd.op == L2_NOP || (nd.flags & NF_DEAD) != u16(0) { continue }
+        if (nd.flags & NF_PURE) != u16(0) && (nd.flags & (NF_DEOPT | NF_SIDE_EFF | NF_SAFEPOINT)) == u16(0) && id < len(useCnt) && useCnt[id] == 0 { continue }
+        liveCnt += 1; lastId = id; if liveCnt > 1 { return -1 }
+    }
+    if liveCnt != 1 || lastId < 0 || g.nodes[lastId].op != L2_JMP || int(g.nodes[lastId].a) != t { return -1 }
+    return t
+}
+
+// Phase 96: Eliminate empty `L2_JMP` trampoline blocks (e.g. left behind by `threadBoolJoinPhis` in AWFY CD `treeInsert#27`)!
+fn bypassEmptyJmpBlocks(g: mut &L2Graph): bool {
+    let nb = len(g.blocks)
+    if nb < 3 { return false }
+    flushSnapFwd(g)
+    let useCnt = countNodeUses(g, 2)
+    var anyChanged = false
+    for _pass in 0..4 {
+        var passChanged = false
+        for b in 0..nb {
+            let ns = &g.blocks[b].nodes
+            if len(ns) == 0 || len(g.blocks[b].extraSuccs) > 0 { continue }
+            let termId = ns[len(ns) - 1]
+            let tNd = g.nodes[termId]
+            let op = tNd.op
+            if op != L2_JMP && op != L2_BRANCH && op != L2_BRANCH_CMP_I32 && op != L2_BRANCH_CMP_F64 { continue }
+            var origS0 = -1; var origS1 = -1; var ck = 0
+            if op == L2_JMP {
+                origS0 = int(tNd.a)
+            } else if op == L2_BRANCH {
+                origS0 = int(tNd.b); origS1 = int(tNd.c)
+            } else {
+                let pk = int(tNd.c); ck = (pk >> 24) & 0xFF; origS0 = (pk >> 12) & 0xFFF; origS1 = pk & 0xFFF
+            }
+            var s0 = origS0; var s1 = origS1
+            for arm in 0..2 {
+                let e = if arm == 0 { s0 } else { s1 }
+                if e < 0 { continue }
+                let other = if arm == 0 { s1 } else { s0 }
+                let t = l2EmptyJmpTarget(g, e, &useCnt)
+                if t < 0 || e == b || (t == b && !g.blocks[b].isLoopHeader) { continue }
+                if g.blocks[t].isLoopHeader && b < t && e < t { continue } // preserve loop preheaders
+                let tHasPhis = l2BlockHasLivePhis(g, t)
+                if tHasPhis {
+                    if op != L2_JMP || g.blocks[t].isLoopHeader || len(g.blocks[e].preds) != 1 || g.blocks[e].preds[0] != b { continue }
+                    var bInT = false
+                    for pk in 0..len(g.blocks[t].preds) { if g.blocks[t].preds[pk] == b { bInT = true; break } }
+                    if bInT { continue }
+                    // Replace `e` with `b` in-place in `t.preds` (preserves exact PHI arg index!) and kill `e`.
+                    for pk in 0..len(g.blocks[t].preds) { if g.blocks[t].preds[pk] == e { g.blocks[t].preds[pk] = b } }
+                    for ni in 0..len(g.blocks[e].nodes) { let d = g.blocks[e].nodes[ni]; g.nodes[d].op = L2_NOP; g.nodes[d].flags = NF_DEAD }
+                    g.blocks[e].nodes = []; g.blocks[e].preds = []; g.blocks[e].succ0 = -1; g.blocks[e].succ1 = -1
+                } else {
+                    // Remove `b` from `e.preds` (only if the other arm of `b` doesn't still target `e`).
+                    if other != e {
+                        var newEP: []int = []
+                        for pk in 0..len(g.blocks[e].preds) { if g.blocks[e].preds[pk] != b { append(mut &newEP, g.blocks[e].preds[pk]) } }
+                        g.blocks[e].preds = newEP
+                    }
+                    var bInT = false
+                    for pk in 0..len(g.blocks[t].preds) { if g.blocks[t].preds[pk] == b { bInT = true; break } }
+                    if !bInT { append(mut &g.blocks[t].preds, b) }
+                    if len(g.blocks[e].preds) == 0 {
+                        var newTP: []int = []
+                        for pk in 0..len(g.blocks[t].preds) { if g.blocks[t].preds[pk] != e { append(mut &newTP, g.blocks[t].preds[pk]) } }
+                        g.blocks[t].preds = newTP
+                        for ni in 0..len(g.blocks[e].nodes) { let d = g.blocks[e].nodes[ni]; g.nodes[d].op = L2_NOP; g.nodes[d].flags = NF_DEAD }
+                        g.blocks[e].nodes = []; g.blocks[e].succ0 = -1; g.blocks[e].succ1 = -1
+                    }
+                }
+                if arm == 0 { s0 = t } else { s1 = t }
+                passChanged = true; anyChanged = true
+                break
+            }
+            if s0 != origS0 || s1 != origS1 {
+                if op == L2_JMP {
+                    g.nodes[termId].a = i32(s0)
+                    g.blocks[b].succ0 = s0; g.blocks[b].succ1 = -1
+                } else if s0 == s1 {
+                    g.nodes[termId].op = L2_JMP; g.nodes[termId].a = i32(s0); g.nodes[termId].b = i32(0); g.nodes[termId].c = i32(0)
+                    g.blocks[b].succ0 = s0; g.blocks[b].succ1 = -1
+                } else if op == L2_BRANCH {
+                    g.nodes[termId].b = i32(s0); g.nodes[termId].c = i32(s1)
+                    g.blocks[b].succ0 = s0; g.blocks[b].succ1 = s1
+                } else {
+                    g.nodes[termId].c = i32((ck << 24) | (s0 << 12) | s1)
+                    g.blocks[b].succ0 = s0; g.blocks[b].succ1 = s1
+                }
+            }
+        }
+        if !passChanged { break }
+    }
+    return anyChanged
+}
+
 fn l2IsEmptyJmpBlock(g: &L2Graph, predBlk: int, blk: int, tgt: int): bool {
     if blk <= 0 || blk == predBlk || blk == tgt { return false }
     if len(g.blocks[blk].preds) != 1 || g.blocks[blk].preds[0] != predBlk { return false }
@@ -22155,6 +22266,22 @@ fn runOptimizePass(snap: mut &L2VmSnap, ctx: &L2JitCtx, g: mut &L2Graph, allowAr
             }
         }
     }
+    if bypassEmptyJmpBlocks(g) {
+        let nbByp = len(g.blocks)
+        for bi in 0..nbByp { g.blocks[bi].isLoopHeader = false; g.blocks[bi].loopEndBlk = -1; g.blocks[bi].loopDepth = 0 }
+        for bi in 0..nbByp {
+            var maxBack = -1
+            for pk in 0..len(g.blocks[bi].preds) {
+                let pr = g.blocks[bi].preds[pk]
+                if pr >= bi && pr > maxBack { maxBack = pr }
+            }
+            if maxBack >= bi {
+                g.blocks[bi].isLoopHeader = true
+                g.blocks[bi].loopEndBlk = maxBack
+                for lb in bi..(maxBack + 1) { g.blocks[lb].loopDepth += 1 }
+            }
+        }
+    }
     flushSnapFwd(g)
 }
 
@@ -22272,7 +22399,7 @@ fn cfgPtrCrossesSafepoint(g: &L2Graph, vid: int, defBlk: int, defPos: int, instP
     return false
 }
 
-fn markNodeUses(g: &L2Graph, nid: int, mark: &fn(int)) {
+fn markNodeOpUses(g: &L2Graph, nid: int, mark: &fn(int)) {
     let nd = g.nodes[nid]
     let op = nd.op
     let inp = opInputs(op)
@@ -22299,6 +22426,11 @@ fn markNodeUses(g: &L2Graph, nid: int, mark: &fn(int)) {
             if nd.c >= i32(0) { mark(int(nd.c)) }
         }
     }
+}
+
+fn markNodeUses(g: &L2Graph, nid: int, mark: &fn(int)) {
+    markNodeOpUses(g, nid, mark)
+    let nd = g.nodes[nid]
     if (nd.flags & NF_DEOPT) != u16(0) && nd.aux >= i32(0) {
         var curS = int(nd.aux); var guardS = 0
         while curS >= 0 && curS < len(g.snaps) && guardS < 8 {
@@ -26993,8 +27125,8 @@ fn emitL2ProtoAbsentGuard(snap: &L2VmSnap, b: mut &x64_v3.Buf, ctx: &L2JitCtx, o
     b.patchRel32(pObjProto, b.pos()); b.cmpMem32Imm(x64_v3.R14, int(js_cage.CAGE_OBJ_PROTO_DIRTY_OFF), 0); append(miss, b.jccRel32(x64_v3.CC_NE)); emitL2ObjProtoAbsentCheck(b, ctx, miss); return pNull
 }
 fn emitL2MegaPropHash(b: mut &x64_v3.Buf, symReg: int, shapeReg: int, idxOut: int, _tmpReg: int) {
-    b.imul32RRI(idxOut, symReg, -1640531535); b.xor32RR(idxOut, shapeReg)
-    b.imul32RRI(idxOut, idxOut, -1640531535); b.shr32Imm(idxOut, 18); b.shl32Imm(idxOut, 4)
+    b.mov32RR(idxOut, symReg); b.shl32Imm(idxOut, 14); b.xor32RR(idxOut, shapeReg)
+    b.imul32RRI(idxOut, idxOut, 668265261); b.shr32Imm(idxOut, 18); b.shl32Imm(idxOut, 4)
     b.shlImm(symReg, 32); b.orRR(symReg, shapeReg)
 }
 fn emitL2DictHeaderHash(b: mut &x64_v3.Buf, objOffReg: int, symReg: int, auxOut: int, maskOut: int, idxOut: int, tmpReg: int, miss: mut &[]int) {
@@ -33987,10 +34119,10 @@ fn emitNode(snapVm: mut &L2VmSnap, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitC
                 ec.cb.mov32RR(x64_v3.R9, x64_v3.R9)
                 ec.cb.movLoad32Sib(x64_v3.R11, x64_v3.R14, x64_v3.R9, 1, 0)
                 emitCmpMiss(mut &ec.cb, x64_v3.R11, int(js_cage.FIRST_USER_SCHEMA), x64_v3.CC_B, mut &coldBagMiss)
-                let scHashBase = int((u64(snapVm.symCall) *% u64(2654435761)) & u64(0xFFFFFFFF))
+                let scHashBase = int((u64(snapVm.symCall) << 14) & u64(0xFFFFFFFF))
                 ec.cb.movImm32(x64_v3.R10, scHashBase)
                 ec.cb.xor32RR(x64_v3.R10, x64_v3.R11)
-                ec.cb.imul32RRI(x64_v3.R10, x64_v3.R10, -1640531535)
+                ec.cb.imul32RRI(x64_v3.R10, x64_v3.R10, 668265261)
                 ec.cb.shr32Imm(x64_v3.R10, 18); ec.cb.shl32Imm(x64_v3.R10, 4)
                 ec.cb.movImm64(x64_v3.R9, u64(snapVm.symCall) << 32); ec.cb.orRR(x64_v3.R9, x64_v3.R11)
                 ec.cb.movImm64(x64_v3.R11, js_val.intBitsToU64(ctx.megaPropAddr)); ec.cb.addRR(x64_v3.R11, x64_v3.R10)
@@ -36860,7 +36992,7 @@ fn isSbLoopSafeOp(op: byte): bool {
        op == L2_LD_TA_DATA || op == L2_LD_TA_ELEM_I32 || op == L2_LD_TA_ELEM_F64 ||
        op == L2_LD_ARR_DATA || op == L2_LD_ARR_LEN || op == L2_LD_LEN_ANY || op == L2_LD_GLOBAL ||
        op == L2_LD_SLOT || op == L2_LD_SLOT_I32 || op == L2_LD_SLOT_F64 || op == L2_LD_PROP_POLY ||
-       op == L2_LD_PROTO_SLOT ||
+       op == L2_LD_PROTO_SLOT || op == L2_LD_OV_PTR ||
        op == L2_CHECK_CAP7 || op == L2_CHECK_LE_I32 || op == L2_CHECK_ARR_PURE || op == L2_CHECK_SLOT_CONTRACT ||
        op == L2_CHECK_SHAPE_POLY || op == L2_CHECK_NE_PTR || op == L2_CHECK_NAT_FN || op == L2_CHECK_CLOSURE_FN ||
        op == L2_CMP_SHAPE_POLY || op == L2_ABS_I32 || op == L2_MINMAX_I32 || op == L2_MINMAX_F64 || op == L2_CLAMP_F64 || op == L2_ROR_I32 ||
@@ -37143,6 +37275,39 @@ fn promoteLoopInvF64Slots(g: mut &L2Graph) {
     if anySplit { reorderGraphRpo(g) }
 }
 
+fn sbCanReachInLoop(g: &L2Graph, hdr: int, endB: int, fromB: int, toB: int): bool {
+    if toB == hdr { return false }
+    let span = endB - hdr + 1
+    if span <= 0 || span > 64 || fromB < hdr || fromB > endB || toB < hdr || toB > endB { return true }
+    var vis = u64(0)
+    var q: []int = [fromB]
+    var qi = 0
+    while qi < len(q) {
+        let cur = q[qi]; qi += 1
+        let s0 = g.blocks[cur].succ0
+        if s0 == toB { return true }
+        if s0 > hdr && s0 <= endB {
+            let bit = u64(1) << (s0 - hdr)
+            if (vis & bit) == u64(0) { vis = vis | bit; append(mut &q, s0) }
+        }
+        let s1 = g.blocks[cur].succ1
+        if s1 == toB { return true }
+        if s1 > hdr && s1 <= endB {
+            let bit = u64(1) << (s1 - hdr)
+            if (vis & bit) == u64(0) { vis = vis | bit; append(mut &q, s1) }
+        }
+        for ei in 0..len(g.blocks[cur].extraSuccs) {
+            let se = g.blocks[cur].extraSuccs[ei]
+            if se == toB { return true }
+            if se > hdr && se <= endB {
+                let bit = u64(1) << (se - hdr)
+                if (vis & bit) == u64(0) { vis = vis | bit; append(mut &q, se) }
+            }
+        }
+    }
+    return false
+}
+
 fn runStrBuilderPass(ctx: &L2JitCtx, g: mut &L2Graph) {
     if ctx.sbAppendSlowAddr == 0 || ctx.sbFinishAddr == 0 { return }
     let nb = len(g.blocks)
@@ -37158,6 +37323,7 @@ fn runStrBuilderPass(ctx: &L2JitCtx, g: mut &L2Graph) {
         var addCand = -1
         var addCnt = 0
         var hasLdElemVal = false
+        var hasCallMethNat = false
         for b in hdr..(endB + 1) {
             if b > hdr && g.blocks[b].isLoopHeader { innermost = false; break }
             for ni in 0..len(g.blocks[b].nodes) {
@@ -37166,6 +37332,7 @@ fn runStrBuilderPass(ctx: &L2JitCtx, g: mut &L2Graph) {
                 let op = nd.op
                 if op == L2_NOP || (nd.flags & NF_DEAD) != u16(0) { continue }
                 if op == L2_LD_ELEM_VAL { hasLdElemVal = true; continue }
+                if op == L2_CALL_METH_NAT { hasCallMethNat = true; continue }
                 if !isSbLoopSafeOp(op) { safe = false; failOp = int(op); break }
                 if op == L2_ADD_VAL {
                     if nd.c == i32(0) { addCand = nid; addCnt += 1 }
@@ -37174,7 +37341,219 @@ fn runStrBuilderPass(ctx: &L2JitCtx, g: mut &L2Graph) {
             }
             if !innermost || !safe { break }
         }
-        if !innermost || !safe || addCnt != 1 || addCand < 0 { continue }
+        if !innermost || !safe || addCnt == 0 { continue }
+        var multiAdds: []int = []
+        if addCnt >= 2 && addCnt <= 16 && (endB - hdr + 1) <= 64 {
+            // Phase 96 Case C: Multi-append linear/branching StringBuilder chain (e.g. PdfJS `btoa#43` & `atob#44`!).
+            flushSnapFwd(g)
+            var nodeBlk = array(nn, -1)
+            var nodePos = array(nn, -1)
+            for b in hdr..(endB + 1) {
+                for pi in 0..len(g.blocks[b].phis) {
+                    let pid = g.blocks[b].phis[pi]
+                    if pid >= 0 && pid < nn { nodeBlk[pid] = b; nodePos[pid] = -1 }
+                }
+                for ni in 0..len(g.blocks[b].nodes) {
+                    let nid = g.blocks[b].nodes[ni]
+                    if nid >= 0 && nid < nn { nodeBlk[nid] = b; nodePos[nid] = ni }
+                }
+            }
+            for hpi in 0..len(g.blocks[hdr].phis) {
+                let hdrPhi = g.blocks[hdr].phis[hpi]
+                let hpnd = g.nodes[hdrPhi]
+                if hpnd.op != L2_PHI || (hpnd.flags & NF_DEAD) != u16(0) || hpnd.rep != REP_VAL || int(hpnd.b) != 2 || len(g.blocks[hdr].preds) != 2 { continue }
+                var initVal = -1; var backVal = -1; var backPred = -1
+                for k in 0..2 {
+                    let pr = g.blocks[hdr].preds[k]
+                    let arg = int(g.phiArgs[int(hpnd.a) + k])
+                    if pr < hdr || pr > endB { initVal = arg } else { backVal = arg; backPred = pr }
+                }
+                if initVal < 0 || initVal >= nn || backVal < 0 || backVal >= nn || backPred < hdr || backPred > endB { continue }
+                let iNd = g.nodes[initVal]
+                let initIsStr = iNd.op == L2_CONST_VAL && ((iNd.imm64 >= js_val.TAG_ISTR_BASE && iNd.imm64 <= js_val.TAG_ISTR_MAX) || js_val.isHeapStr(iNd.imm64))
+                if !initIsStr { continue }
+                // Build single-owner accumulator chain from `hdrPhi`.
+                var inChain = array(nn, false)
+                inChain[hdrPhi] = true
+                var chainNodes: []int = [hdrPhi]
+                var chainAdds: []int = []
+                for _it in 0..16 {
+                    var grew = false
+                    for b in hdr..(endB + 1) {
+                        if b > hdr {
+                            for pi in 0..len(g.blocks[b].phis) {
+                                let pid = g.blocks[b].phis[pi]; let pnd = g.nodes[pid]
+                                if pnd.op != L2_PHI || (pnd.flags & NF_DEAD) != u16(0) || inChain[pid] || int(pnd.b) == 0 { continue }
+                                var allIn = true
+                                for k in 0..int(pnd.b) {
+                                    let a = int(g.phiArgs[int(pnd.a) + k])
+                                    if a < 0 || a >= nn || !inChain[a] { allIn = false; break }
+                                }
+                                if allIn { inChain[pid] = true; append(mut &chainNodes, pid); grew = true }
+                            }
+                        }
+                        for ni in 0..len(g.blocks[b].nodes) {
+                            let nid = g.blocks[b].nodes[ni]; let nd = g.nodes[nid]
+                            if nd.op == L2_ADD_VAL && nd.c == i32(0) && (nd.flags & NF_DEAD) == u16(0) && !inChain[nid] {
+                                let la = int(nd.a); let rb = int(nd.b)
+                                if la >= 0 && la < nn && rb >= 0 && rb < nn && inChain[la] && !inChain[rb] {
+                                    inChain[nid] = true; append(mut &chainNodes, nid); append(mut &chainAdds, nid); grew = true
+                                }
+                            }
+                        }
+                    }
+                    if !grew { break }
+                }
+                if !inChain[backVal] || len(chainAdds) < 2 { continue }
+                // 1) Verify NO non-chain op or non-chain PHI inside `hdr..=endB` references any `inChain` node.
+                var chainOk = true
+                for b in hdr..(endB + 1) {
+                    for pi in 0..len(g.blocks[b].phis) {
+                        let pid = g.blocks[b].phis[pi]; let pnd = g.nodes[pid]
+                        if pnd.op != L2_PHI || (pnd.flags & NF_DEAD) != u16(0) || inChain[pid] { continue }
+                        for k in 0..int(pnd.b) {
+                            let a = int(g.phiArgs[int(pnd.a) + k])
+                            if a >= 0 && a < nn && inChain[a] { chainOk = false; break }
+                        }
+                        if !chainOk { break }
+                    }
+                    if !chainOk { break }
+                    for ni in 0..len(g.blocks[b].nodes) {
+                        let nid = g.blocks[b].nodes[ni]; let nd = g.nodes[nid]
+                        if nd.op == L2_NOP || (nd.flags & NF_DEAD) != u16(0) { continue }
+                        if nd.op == L2_ADD_VAL && inChain[nid] {
+                            let rb = int(nd.b)
+                            if rb >= 0 && rb < nn && inChain[rb] { chainOk = false; break }
+                            continue
+                        }
+                        markNodeOpUses(g, nid, fn(u: int) { if u >= 0 && u < nn && inChain[u] { chainOk = false } })
+                        if !chainOk { break }
+                    }
+                    if !chainOk { break }
+                }
+                if !chainOk { continue }
+                // 2) For each `x in chainNodes` with child `L2_ADD_VAL`s: verify mutual exclusivity of children,
+                //    PHI incoming edges, deopt snapshots, and loop-exit uses!
+                for ci in 0..len(chainNodes) {
+                    let x = chainNodes[ci]
+                    var kids: []int = []
+                    for ai in 0..len(chainAdds) {
+                        let y = chainAdds[ai]
+                        if int(g.nodes[y].a) == x { append(mut &kids, y) }
+                    }
+                    if len(kids) == 0 { continue }
+                    // 2a) Children of `x` must live in mutually-exclusive blocks.
+                    for i1 in 0..len(kids) {
+                        let b1 = nodeBlk[kids[i1]]
+                        for i2 in (i1 + 1)..len(kids) {
+                            let b2 = nodeBlk[kids[i2]]
+                            if b1 == b2 || sbCanReachInLoop(g, hdr, endB, b1, b2) || sbCanReachInLoop(g, hdr, endB, b2, b1) {
+                                chainOk = false; break
+                            }
+                        }
+                        if !chainOk { break }
+                    }
+                    if !chainOk { break }
+                    // 2b) Any chain PHI receiving `x` along predecessor `predB` must not be reachable from any kid of `x`.
+                    for b in hdr..(endB + 1) {
+                        for pi in 0..len(g.blocks[b].phis) {
+                            let pid = g.blocks[b].phis[pi]; let pnd = g.nodes[pid]
+                            if pnd.op != L2_PHI || (pnd.flags & NF_DEAD) != u16(0) || !inChain[pid] { continue }
+                            if len(g.blocks[b].preds) != int(pnd.b) { chainOk = false; break }
+                            for k in 0..int(pnd.b) {
+                                if int(g.phiArgs[int(pnd.a) + k]) != x { continue }
+                                let predB = g.blocks[b].preds[k]
+                                if predB < hdr || predB > endB { continue }
+                                for ki in 0..len(kids) {
+                                    let kb = nodeBlk[kids[ki]]
+                                    if kb == predB || sbCanReachInLoop(g, hdr, endB, kb, predB) { chainOk = false; break }
+                                }
+                                if !chainOk { break }
+                            }
+                            if !chainOk { break }
+                        }
+                        if !chainOk { break }
+                    }
+                    if !chainOk { break }
+                    // 2c) No live deopt snapshot after any kid of `x` may still reference `x`.
+                    for b in hdr..(endB + 1) {
+                        for ni in 0..len(g.blocks[b].nodes) {
+                            let u = g.blocks[b].nodes[ni]; let und = g.nodes[u]
+                            if und.op == L2_NOP || (und.flags & NF_DEAD) != u16(0) || (und.flags & NF_DEOPT) == u16(0) || und.aux < i32(0) { continue }
+                            var xInSnap = false
+                            var sCur = int(und.aux)
+                            for _sg in 0..8 {
+                                if sCur < 0 || sCur >= len(g.snaps) { break }
+                                let sn = &g.snaps[sCur]
+                                if int(sn.accNode) == x { xInSnap = true; break }
+                                let e0 = int(sn.entryStart); let e1 = e0 + int(sn.entryCount)
+                                for si in e0..e1 {
+                                    if int(g.snapEntries[si].nodeId) == x { xInSnap = true; break }
+                                }
+                                if xInSnap { break }
+                                for vi in 0..len(sn.vobjs) {
+                                    for ki in 0..len(sn.vobjs[vi].slotNodes) {
+                                        if int(sn.vobjs[vi].slotNodes[ki]) == x { xInSnap = true; break }
+                                    }
+                                    if xInSnap { break }
+                                }
+                                if xInSnap || sn.inlineFrame < i32(0) || int(sn.inlineFrame) >= len(g.inlineFrames) { break }
+                                sCur = int(g.inlineFrames[int(sn.inlineFrame)].parentSnap)
+                            }
+                            if !xInSnap { continue }
+                            for ki in 0..len(kids) {
+                                let y = kids[ki]; let kb = nodeBlk[y]
+                                if kb == b {
+                                    if nodePos[u] > nodePos[y] { chainOk = false; break }
+                                } else if sbCanReachInLoop(g, hdr, endB, kb, b) {
+                                    chainOk = false; break
+                                }
+                            }
+                            if !chainOk { break }
+                        }
+                        if !chainOk { break }
+                    }
+                    if !chainOk { break }
+                    // 2d) If `x` is used outside `hdr..=endB`, no loop-exiting block may be at/after a kid of `x`.
+                    var xUsedOut = false
+                    for b in 0..nb {
+                        if b >= hdr && b <= endB { continue }
+                        for pi in 0..len(g.blocks[b].phis) {
+                            let pid = g.blocks[b].phis[pi]; let pnd = g.nodes[pid]
+                            if pnd.op != L2_PHI || (pnd.flags & NF_DEAD) != u16(0) { continue }
+                            for k in 0..int(pnd.b) { if int(g.phiArgs[int(pnd.a) + k]) == x { xUsedOut = true } }
+                        }
+                        for ni in 0..len(g.blocks[b].nodes) {
+                            let u = g.blocks[b].nodes[ni]
+                            if g.nodes[u].op == L2_NOP || (g.nodes[u].flags & NF_DEAD) != u16(0) { continue }
+                            markNodeUses(g, u, fn(v: int) { if v == x { xUsedOut = true } })
+                        }
+                        if xUsedOut { break }
+                    }
+                    if xUsedOut {
+                        for b in hdr..(endB + 1) {
+                            var exits = (g.blocks[b].succ0 >= 0 && (g.blocks[b].succ0 < hdr || g.blocks[b].succ0 > endB)) ||
+                                        (g.blocks[b].succ1 >= 0 && (g.blocks[b].succ1 < hdr || g.blocks[b].succ1 > endB))
+                            for ei in 0..len(g.blocks[b].extraSuccs) {
+                                let se = g.blocks[b].extraSuccs[ei]
+                                if se >= 0 && (se < hdr || se > endB) { exits = true }
+                            }
+                            if !exits { continue }
+                            for ki in 0..len(kids) {
+                                let kb = nodeBlk[kids[ki]]
+                                if kb == b || sbCanReachInLoop(g, hdr, endB, kb, b) { chainOk = false; break }
+                            }
+                            if !chainOk { break }
+                        }
+                    }
+                    if !chainOk { break }
+                }
+                if chainOk { multiAdds = chainAdds; break }
+            }
+            if len(multiAdds) == 0 { continue }
+            for ai in 0..len(multiAdds) { g.nodes[multiAdds[ai]].c = i32(2) }
+        } else {
+        if hasCallMethNat || addCnt != 1 || addCand < 0 { continue }
         let addNd = g.nodes[addCand]
         let curId = int(addNd.a)
         let rhsId = int(addNd.b)
@@ -37275,6 +37654,7 @@ fn runStrBuilderPass(ctx: &L2JitCtx, g: mut &L2Graph) {
         }
         if !ok { continue }
         g.nodes[addCand].c = i32(2)
+        }
         // Hoist loop-invariant String.fromCharCode guards (19 insns/byte -> 0!) into single loop preheader!
         var preBlk = -1
         var outPreds = 0
