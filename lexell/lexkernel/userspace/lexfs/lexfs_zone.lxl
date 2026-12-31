@@ -233,6 +233,72 @@ pub fn (zt: mut &ZoneTable) sweepEmptySealedZones() {
     }
 }
 
+/// Ensures a zone referenced by an Indirect ZIL record exists in `ZoneTable` during CoW replay.
+pub fn (zt: mut &ZoneTable) ensureReplayedZone(zd: &fmt.ZoneDesc, txg: u64): Result[int, fmt.LexFsError] {
+    let existing = zt.findZoneIdx(zd.zoneId)
+    if existing >= 0 {
+        if zt.zones[existing].devId != zd.devId || zt.zones[existing].physOffset != zd.physOffset {
+            return Err(fmt.LexFsError.CorruptZil)
+        }
+        return Ok(existing)
+    }
+    if isSlotOccupied(zt, zd.devId, zd.physOffset) {
+        return Err(fmt.LexFsError.CorruptZil)
+    }
+    let desc = fmt.ZoneDesc{
+        zoneId: zd.zoneId,
+        devId: zd.devId,
+        physOffset: zd.physOffset,
+        ownerDatasetId: zd.ownerDatasetId,
+        slabSize: zd.slabSize,
+        temperature: zd.temperature,
+        state: fmt.ZONE_STATE_ACTIVE,
+        flags: zd.flags & fmt.ZONE_FLAG_CLASS_MASK,
+        refcount: u32(1),
+        writeCursor: u32(0),
+        liveBytes: u64(0),
+        bornTxg: txg,
+        rmapCount: u32(0),
+        reserved32: u32(0),
+    }
+    append(mut &zt.zones, desc)
+    append(mut &zt.rmaps, [])
+    if zd.zoneId >= zt.nextZoneId {
+        zt.nextZoneId = zd.zoneId + u32(1)
+    }
+    return Ok(len(zt.zones) - 1)
+}
+
+/// Registers a verified DATA block grafted from a `ZIL_OP_WRITE_INDIRECT` record during CoW replay.
+pub fn (zt: mut &ZoneTable) recordReplayedBlock(
+    bp: &fmt.BlockPtr,
+    objId: u64,
+    blkOff: u64
+): Result[Unit, fmt.LexFsError] {
+    let zIdx = zt.findZoneIdx(bp.zoneId)
+    if zIdx < 0 { return Err(fmt.LexFsError.CorruptZil) }
+    var allocSz = ((bp.physLen + u32(511)) / u32(512)) * u32(512)
+    if allocSz == u32(0) { allocSz = u32(512) }
+    let endOff = bp.offsetInZone + allocSz
+    if u64(endOff) > u64(zt.zoneSize) { return Err(fmt.LexFsError.CorruptZil) }
+    if endOff > zt.zones[zIdx].writeCursor {
+        zt.zones[zIdx].writeCursor = endOff
+    }
+    zt.zones[zIdx].liveBytes = zt.zones[zIdx].liveBytes + u64(allocSz)
+    append(mut &zt.rmaps[zIdx], fmt.RmapEntry{
+        objId: objId,
+        keyOffset: blkOff,
+        slotOff: bp.offsetInZone,
+        physLen: bp.physLen,
+        rawLen: bp.rawLen,
+        keyType: fmt.KEY_EXTENT,
+        flags: byte(0),
+        reserved16: u16(0),
+    })
+    zt.zones[zIdx].rmapCount = u32(len(zt.rmaps[zIdx]))
+    return Ok(Unit{})
+}
+
 /// Allocates space for a block inside a homogeneous (ownerDatasetId, slabSize, temp, zoneClass) zone.
 /// Never allocates from a DRAINING or RETIRED device, and never overwrites committed data.
 pub fn (zt: mut &ZoneTable) allocSpace(
@@ -361,12 +427,30 @@ pub fn (zt: mut &ZoneTable) tryAllocSpaceContigUpTo(
     rawLen: u32
 ): Option[ContigAllocResult] {
     if maxCount <= 0 { return None }
-    let hint = zt.lastAllocZoneIdx
-    if hint < 0 || hint >= len(zt.zones) { return None }
     let wantClass = zoneClass & fmt.ZONE_FLAG_CLASS_MASK
     let align = if wantClass == fmt.ZONE_FLAG_META && zt.zoneSize >= u32(1048576) { u32(4096) } else { u32(512) }
     var allocSz = ((physLen + align - u32(1)) / align) * align
     if allocSz == u32(0) { allocSz = align }
+    var hint = zt.lastAllocZoneIdx
+    if hint < 0 || hint >= len(zt.zones) {
+        // Cold hint after mount: locate an active matching zone once so streaming batches start 4 KiB-aligned!
+        for i in 0..len(zt.zones) {
+            let cz = zt.zones[i]
+            if cz.state == fmt.ZONE_STATE_ACTIVE &&
+                cz.ownerDatasetId == ownerDatasetId &&
+                cz.slabSize == slabSize &&
+                cz.temperature == temp &&
+                (cz.flags & fmt.ZONE_FLAG_CLASS_MASK) == wantClass &&
+                cz.refcount == u32(1) &&
+                !isPendingFree(zt, cz.zoneId) &&
+                u64(cz.writeCursor) + u64(allocSz) <= u64(zt.zoneSize) {
+                hint = i
+                zt.lastAllocZoneIdx = i
+                break
+            }
+        }
+        if hint < 0 || hint >= len(zt.zones) { return None }
+    }
     let hz = zt.zones[hint]
     if hz.state != fmt.ZONE_STATE_ACTIVE ||
         hz.ownerDatasetId != ownerDatasetId ||
@@ -377,7 +461,8 @@ pub fn (zt: mut &ZoneTable) tryAllocSpaceContigUpTo(
         isPendingFree(zt, hz.zoneId) {
         return None
     }
-    if u64(hz.writeCursor) + u64(allocSz) > u64(zt.zoneSize) {
+    var firstOff = hz.writeCursor
+    if u64(firstOff) + u64(allocSz) > u64(zt.zoneSize) {
         return None
     }
     var hOnline = false
@@ -389,13 +474,12 @@ pub fn (zt: mut &ZoneTable) tryAllocSpaceContigUpTo(
     }
     if !hOnline { return None }
 
-    let remBytes = u64(zt.zoneSize) - u64(hz.writeCursor)
+    let remBytes = u64(zt.zoneSize) - u64(firstOff)
     var takeCnt = int(remBytes / u64(allocSz))
     if takeCnt > maxCount { takeCnt = maxCount }
     if takeCnt <= 0 { return None }
 
     let totalAlloc = u64(allocSz) * u64(takeCnt)
-    let firstOff = hz.writeCursor
     zt.zones[hint].writeCursor = firstOff + u32(totalAlloc)
     zt.zones[hint].liveBytes = zt.zones[hint].liveBytes + totalAlloc
     for i in 0..takeCnt {

@@ -1578,14 +1578,14 @@ def make_lexfs_bench_chart(theme_name: str) -> str:
         22, 86, 466, 224,
         "Read & Zero-Copy mmap Throughput (MB/s, higher ↑)",
         [
-            ("Seq Read 4M (cold)", "1.56× host · 1.20× btrfs", [
-                (4298.5, t["lex"]), (5045.0, t["peer1"]), (3581.5, t["peer2"]), (2753.8, t["peer3"])
+            ("Seq Read 4M (cold)", "1.84× host · 1.53× btrfs", [
+                (5076.0, t["lex"]), (5327.8, t["peer1"]), (3308.8, t["peer2"]), (2753.8, t["peer3"])
             ]),
-            ("Seq Read 4M (warm)", "1.15× ext4 · 1.07× btrfs", [
-                (11595.3, t["lex"]), (10083.0, t["peer1"]), (10867.7, t["peer2"]), (20717.0, t["peer3"])
+            ("Seq Read 4M (warm)", "Beats ext4 · 1.06× btrfs", [
+                (11678.0, t["lex"]), (11282.9, t["peer1"]), (11031.9, t["peer2"]), (20717.0, t["peer3"])
             ]),
-            ("mmap SHARE_RO 4M", "1.15× ext4 · 1.16× btrfs", [
-                (8413.9, t["lex"]), (7304.9, t["peer1"]), (7226.8, t["peer2"]), (20749.5, t["peer3"])
+            ("mmap SHARE_RO 4M", "1.11× KVM btrfs", [
+                (7921.6, t["lex"]), (10064.3, t["peer1"]), (7150.7, t["peer2"]), (20749.5, t["peer3"])
             ]),
         ],
         22000.0, [0, 5000, 10000, 15000, 20000],
@@ -1602,8 +1602,8 @@ def make_lexfs_bench_chart(theme_name: str) -> str:
     sw_span = sw_r - sw_l
     parts.append(text_el(sw_l - 8, py2 + 54, "Seq Write 4M", size=11.0, fill=t["label"], weight="600", anchor="end"))
     parts.append(text_el(sw_l - 8, py2 + 67, "+ fsync (MB/s)", size=9.5, fill=t["sub"], anchor="end"))
-    parts.append(text_el(sw_l - 8, py2 + 80, "1.59× KVM btrfs", size=9.2, fill=t["badge_fg"], weight="600", anchor="end"))
-    for idx, (val, col) in enumerate([(632.1, t["lex"]), (1110.1, t["peer1"]), (397.7, t["peer2"]), (1691.6, t["peer3"])]):
+    parts.append(text_el(sw_l - 8, py2 + 80, "1.83× KVM btrfs", size=9.2, fill=t["badge_fg"], weight="600", anchor="end"))
+    for idx, (val, col) in enumerate([(778.2, t["lex"]), (1127.6, t["peer1"]), (424.3, t["peer2"]), (1691.6, t["peer3"])]):
         by = py2 + 39 + idx * 11.2
         bw = max(2.0, (val / 1800.0) * sw_span)
         parts.append(f'  <rect x="{sw_l:.1f}" y="{by:.1f}" width="{bw:.1f}" height="8.8" rx="2.2" fill="{col}"/>')
@@ -1616,15 +1616,15 @@ def make_lexfs_bench_chart(theme_name: str) -> str:
     parts.append(text_el(sw_l - 8, py2 + 128, "Rand Read 8K", size=11.0, fill=t["label"], weight="600", anchor="end"))
     parts.append(text_el(sw_l - 8, py2 + 141, "DB (M IOPS)", size=9.5, fill=t["sub"], anchor="end"))
     parts.append(text_el(sw_l - 8, py2 + 154, "0.7 µs P50 tie", size=9.2, fill=t["badge_fg"], weight="600", anchor="end"))
-    for idx, (val, col) in enumerate([(1.076, t["lex"]), (1.118, t["peer1"]), (1.098, t["peer2"]), (1.537, t["peer3"])]):
+    for idx, (val, col) in enumerate([(1.106, t["lex"]), (1.154, t["peer1"]), (1.125, t["peer2"]), (1.537, t["peer3"])]):
         by = py2 + 114 + idx * 11.2
         bw = max(2.0, (val / 1.65) * sw_span)
         parts.append(f'  <rect x="{sw_l:.1f}" y="{by:.1f}" width="{bw:.1f}" height="8.8" rx="2.2" fill="{col}"/>')
         parts.append(text_el(sw_l + bw + 5, by + 7.8, f"{val:.2f}M", size=9.5,
                              fill=t["val"] if idx == 0 else t["val_muted"], weight="700" if idx == 0 else "400"))
 
-    parts.append(text_el(px2 + 14, py2 + 190, "Rand Write 8K+fdatasync: 1,459 IOPS (LexFS)", size=10.2, fill=t["val"], weight="600"))
-    parts.append(text_el(px2 + 14, py2 + 206, "vs 1,444 (ext4) · 523 (KVM btrfs) · 1,831 (host)", size=9.8, fill=t["sub"]))
+    parts.append(text_el(px2 + 14, py2 + 190, "Rand Write 8K+fdatasync: 1,497 IOPS (LexFS)", size=10.2, fill=t["val"], weight="600"))
+    parts.append(text_el(px2 + 14, py2 + 206, "vs 1,594 (ext4) · 562 (KVM btrfs) · 1,831 (host)", size=9.8, fill=t["sub"]))
 
     # Bottom row: 2 side-by-side Latency panels (lower ↓)
     # Panel 3 (Bottom-Left): Durable fsync Latency (µs P50, lower ↓)
@@ -1632,11 +1632,11 @@ def make_lexfs_bench_chart(theme_name: str) -> str:
         22, 324, 412, 184,
         "Durable fsync / fdatasync Latency (µs P50, lower ↓)",
         [
-            ("Create 4K + fsync", "Beats ext4 · 2.39× btrfs", [
-                (674.5, t["lex"]), (707.8, t["peer1"]), (1611.7, t["peer2"]), (553.6, t["peer3"])
+            ("Create 4K + fsync", "Beats ext4 · 2.40× btrfs", [
+                (681.4, t["lex"]), (693.0, t["peer1"]), (1637.5, t["peer2"]), (553.6, t["peer3"])
             ]),
-            ("Rand Write 8K+sync", "2.66× btrfs · beats ext4 IOPS", [
-                (668.0, t["lex"]), (632.9, t["peer1"]), (1778.4, t["peer2"]), (538.2, t["peer3"])
+            ("Rand Write 8K+sync", "2.67× btrfs · 94% ext4", [
+                (660.3, t["lex"]), (607.7, t["peer1"]), (1763.2, t["peer2"]), (538.2, t["peer3"])
             ]),
         ],
         2000.0, [0, 500, 1000, 1500, 2000],
@@ -1652,8 +1652,8 @@ def make_lexfs_bench_chart(theme_name: str) -> str:
     m_span = m_r - m_l
     # readdir (0..20 µs)
     parts.append(text_el(m_l - 10, py4 + 56, "readdir() P50", size=11.0, fill=t["label"], weight="600", anchor="end"))
-    parts.append(text_el(m_l - 10, py4 + 69, "1.62× btrfs · ties host", size=9.2, fill=t["badge_fg"], weight="600", anchor="end"))
-    for idx, (val, col) in enumerate([(10.2, t["lex"]), (8.6, t["peer1"]), (16.5, t["peer2"]), (9.9, t["peer3"])]):
+    parts.append(text_el(m_l - 10, py4 + 69, "1.63× btrfs · ties host", size=9.2, fill=t["badge_fg"], weight="600", anchor="end"))
+    for idx, (val, col) in enumerate([(9.9, t["lex"]), (8.4, t["peer1"]), (16.1, t["peer2"]), (9.9, t["peer3"])]):
         by = py4 + 38 + idx * 11.2
         bw = max(2.0, (val / 20.0) * m_span)
         parts.append(f'  <rect x="{m_l:.1f}" y="{by:.1f}" width="{bw:.1f}" height="8.8" rx="2.2" fill="{col}"/>')
@@ -1664,17 +1664,17 @@ def make_lexfs_bench_chart(theme_name: str) -> str:
 
     # unlink (0..42 µs)
     parts.append(text_el(m_l - 10, py4 + 126, "unlink() P50", size=11.0, fill=t["label"], weight="600", anchor="end"))
-    parts.append(text_el(m_l - 10, py4 + 139, "3.00× btrfs · 1.42× host", size=9.2, fill=t["badge_fg"], weight="600", anchor="end"))
-    for idx, (val, col) in enumerate([(12.2, t["lex"]), (6.2, t["peer1"]), (36.6, t["peer2"]), (17.3, t["peer3"])]):
+    parts.append(text_el(m_l - 10, py4 + 139, "1.56× KVM btrfs", size=9.2, fill=t["badge_fg"], weight="600", anchor="end"))
+    for idx, (val, col) in enumerate([(24.3, t["lex"]), (5.9, t["peer1"]), (37.9, t["peer2"]), (17.3, t["peer3"])]):
         by = py4 + 107 + idx * 11.2
         bw = max(2.0, (val / 42.0) * m_span)
         parts.append(f'  <rect x="{m_l:.1f}" y="{by:.1f}" width="{bw:.1f}" height="8.8" rx="2.2" fill="{col}"/>')
         parts.append(text_el(m_l + bw + 5, by + 7.8, f"{val:.1f} µs", size=9.5,
                              fill=t["val"] if idx == 0 else t["val_muted"], weight="700" if idx == 0 else "400"))
 
-    parts.append(text_el(px4 + 14, py4 + 170, "stat() P50: 1.2 µs (beats KVM ext4 1.3 µs, ties KVM btrfs) · 1.0 µs (host)", size=9.6, fill=t["sub"]))
+    parts.append(text_el(px4 + 14, py4 + 170, "stat() P50: 1.2 µs (beats KVM ext4 1.8 µs, ties KVM btrfs) · 1.0 µs (host)", size=9.6, fill=t["sub"]))
 
-    parts.append(text_el(22, 532, "LexFS beats unencrypted C ext4 on 6 workloads (Create 4K+fsync P50/P99, Seq Read warm, Rand Write IOPS, mmap, stat) & beats KVM btrfs 1.07×–4.71×.", size=10.1, fill=t["badge_fg"], weight="600"))
+    parts.append(text_el(22, 532, "LexFS beats unencrypted C ext4 on Create 4K+fsync (3.06× P99), Seq Read warm & stat(), hits 778 MB/s sync write & beats KVM btrfs 1.06×–2.67×.", size=10.1, fill=t["badge_fg"], weight="600"))
     parts.append(text_el(22, 548, "Reproduce: cd lexell/lexkernel && python3 benchmarks/bench_lexfs.py --fs ext4,btrfs,lexfs --runs 3", size=9.8, fill=t["val_muted"]))
     return svg_wrap(w, h, "\n".join(parts), t)
 
@@ -1686,26 +1686,26 @@ def make_lexfs_progression_chart(theme_name: str) -> str:
     t = THEMES[theme_name]
     w, h = 860, 412
     parts = [
-        text_el(22, 30, "Speed Is a Feature: LexFS Core v1 Optimization Progression (4.7× to 475×)", size=15.0, fill=t["title"], weight="700"),
-        text_el(22, 48, "Measured speedup from initial Core v1 baseline to current main (2-vCPU Crypto Worker Cell + Barrier 1||ML-DSA-87) — full CNSA 2.0 on", size=11.0, fill=t["sub"]),
+        text_el(22, 30, "Speed Is a Feature: LexFS Core v1 Optimization Progression (4.8× to 448×)", size=15.0, fill=t["title"], weight="700"),
+        text_el(22, 48, "Measured speedup from initial Core v1 baseline to current main (Indirect ZIL + stitched VAES-512 + 2-vCPU Cell) — full CNSA 2.0 on", size=11.0, fill=t["sub"]),
         draw_legend([
             ("Initial Core v1 (1×)", t["peer1"]),
             ("Wave 1–2 (ZIL + Ring-0 cache + AVX-512)", t["peer3"]),
-            ("Current main (2-vCPU Crypto Cell + async stream + 2 MiB)", t["lex"]),
+            ("Current main (Indirect ZIL + stitched VAES-512 + 2-vCPU Cell)", t["lex"]),
         ], 22, 70, t),
     ]
 
     rows = [
         # (label, wave2_x, wave3_x, before_str, after_str)
-        ("mmap SHARE_RO 4M", 625.6, 475.4, "17.7 MB/s", "8,414 MB/s"),
-        ("Rand Read 8K DB", 303.3, 300.3, "3.6k IOPS", "1.08M IOPS"),
-        ("Seq Read 4M (warm)", 153.3, 150.8, "76.9 MB/s", "11,595 MB/s"),
-        ("unlink() P50", 142.1, 138.6, "1,691 µs", "12.2 µs"),
-        ("Seq Read 4M (cold)", 68.0, 55.0, "78.2 MB/s", "4,299 MB/s"),
-        ("readdir() P50", 20.7, 33.8, "344.3 µs", "10.2 µs"),
-        ("Seq Write 4M + fsync", 13.7, 23.9, "26.5 MB/s", "632.1 MB/s"),
-        ("Create 4K + fsync P50", 5.35, 5.15, "3,472 µs", "674.5 µs"),
-        ("Rand Write 8K+fdatasync", 4.71, 4.69, "311 IOPS", "1,459 IOPS"),
+        ("mmap SHARE_RO 4M", 625.6, 447.5, "17.7 MB/s", "7,922 MB/s"),
+        ("Rand Read 8K DB", 303.3, 308.6, "3.6k IOPS", "1.11M IOPS"),
+        ("Seq Read 4M (warm)", 153.3, 151.9, "76.9 MB/s", "11,678 MB/s"),
+        ("unlink() P50", 142.1, 69.6, "1,691 µs", "24.3 µs"),
+        ("Seq Read 4M (cold)", 68.0, 64.9, "78.2 MB/s", "5,076 MB/s"),
+        ("readdir() P50", 20.7, 34.8, "344.3 µs", "9.9 µs"),
+        ("Seq Write 4M + fsync", 13.7, 29.4, "26.5 MB/s", "778.2 MB/s"),
+        ("Create 4K + fsync P50", 5.35, 5.09, "3,472 µs", "681.4 µs"),
+        ("Rand Write 8K+fdatasync", 4.71, 4.81, "311 IOPS", "1,497 IOPS"),
     ]
     left = 186
     right = 672
