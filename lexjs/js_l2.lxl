@@ -8262,15 +8262,17 @@ fn lowerFnBlocks(
                     }
                 }
                 let seenTransSt = vm.ics.hasCacheIrFlag(icBase, bx, js_bc.CIR_FLAG_SEEN_TRANS)
+                let repeatStDeopt = f.l2NonPropDeopts >= byte(1) && (f.l2DeoptPc == u32(pc) || f.l2DeoptPc == u32(opPc))
                 if !handledDualTrans && seenTransSt && op != js_bc.OP_ST_THIS_PROP_IC && !vm.hasAccessorForSym(stKeySym) &&
                    !vm.ics.hasCacheIrFlag(icBase, bx, js_bc.CIR_FLAG_SEEN_DICT) &&
                    (fl == js_bc.IC_FLAG_OWN || fl == js_bc.IC_FLAG_TRANS) &&
-                   !(f.l2Deopts >= byte(2) && (f.l2DeoptPc == u32(pc) || f.l2DeoptPc == u32(opPc))) &&
+                   !repeatStDeopt &&
                    (lc.g.blocks[origBlk].loopDepth > 0 || len(f.code) < 300) && f.l2Deopts < byte(24) {
                     handledDualTrans = tryEmitMixedPolyStore(mut &lc, vm, icBase, &warmPropIcs, bIdx, env[objReg], acc, bx, st, fl, stKeySym, snap, true)
                 }
-                let forceSlowSt = (((js_bc.fbHasDeopt(&f.feedback, pc, js_bc.FB_DEOPT_SPEC) && f.l2Deopts >= byte(3)) && (fl == js_bc.IC_FLAG_OWN || fl == js_bc.IC_FLAG_TRANS)) ||
-                                   (seenTransSt && f.l2Deopts >= byte(1) && fl == js_bc.IC_FLAG_OWN)) && st == 1
+                let forceSlowSt = ((((js_bc.fbHasDeopt(&f.feedback, pc, js_bc.FB_DEOPT_SPEC) && f.l2Deopts >= byte(3)) && (fl == js_bc.IC_FLAG_OWN || fl == js_bc.IC_FLAG_TRANS)) ||
+                                   (seenTransSt && f.l2Deopts >= byte(1) && fl == js_bc.IC_FLAG_OWN)) && st == 1) ||
+                                  (seenTransSt && repeatStDeopt && (fl == js_bc.IC_FLAG_OWN || fl == js_bc.IC_FLAG_TRANS))
                 if !handledDualTrans && !forceSlowSt && (js_bc.fbHasDeopt(&f.feedback, pc, js_bc.FB_DEOPT_SPEC) || (f.l2Deopts >= byte(1) && (f.l2DeoptPc == u32(pc) || f.l2DeoptPc == u32(opPc))) || f.l2Deopts >= byte(2)) && st == 1 && (fl == js_bc.IC_FLAG_OWN || fl == js_bc.IC_FLAG_TRANS) {
                     var oldShD = u32(0); var newShD = u32(0); var slD = -1
                     if fl == js_bc.IC_FLAG_TRANS {
@@ -23278,75 +23280,54 @@ fn regArgGpr(slot: int): int {
     return x64_v3.RAX
 }
 
-// Exact CFG-based safepoint-crossing test for a REP_PTR / REP_RAW64 value whose linear interval
-// spanned an RPO-intervening safepoint block (e.g. side-block B5 between B2 and B6 in ORACLE1).
-fn cfgPtrCrossesSafepoint(g: &L2Graph, vid: int, defBlk: int, defPos: int, isVal: bool, instPos: &[]int, blkHasSp: &[]bool, blkFirstSpPos: &[]int): bool {
-    let nb = len(g.blocks)
-    var useMaxInBlk = array(nb, -1)
-    var useBlks: []int = []
-    var seenUseBlk = array(nb, false)
+// Exact CFG-based safepoint-crossing test using precomputed per-node use-block adjacency list (O(deg + CFG)).
+fn cfgPtrCrossesSafepoint(
+    g: &L2Graph, vid: int, defBlk: int, defPos: int,
+    uHead: &[]int, uBlk: &[]int, uMaxPos: &[]int, uNext: &[]int,
+    instPos: &[]int, blkHasSp: &[]bool, blkFirstSpPos: &[]int,
+    reachMark: mut &[]int, reachGen: int, q: mut &[]int
+): bool {
     var anyOutside = false
-    for b in 0..nb {
-        let phis = &g.blocks[b].phis
-        for pi in 0..len(phis) {
-            let pid = phis[pi]
-            let pNd = g.nodes[pid]
-            if pNd.op != L2_PHI || (pNd.flags & NF_DEAD) != u16(0) { continue }
-            let st = int(pNd.a); let cnt = int(pNd.b)
-            for k in 0..cnt {
-                if int(g.phiArgs[st + k]) == vid && k < len(g.blocks[b].preds) {
-                    let pb = g.blocks[b].preds[k]
-                    let endP = 0x3FFFFFFF
-                    if endP > useMaxInBlk[pb] { useMaxInBlk[pb] = endP }
-                    if !seenUseBlk[pb] { seenUseBlk[pb] = true; append(mut &useBlks, pb) }
-                    if pb != defBlk { anyOutside = true }
-                }
-            }
-        }
-        let ns = &g.blocks[b].nodes
-        for ni in 0..len(ns) {
-            let nid = ns[ni]
-            let nd = g.nodes[nid]
-            if nd.op == L2_NOP || (nd.flags & NF_DEAD) != u16(0) { continue }
-            var usesVid = false
-            markNodeUses(g, nid, fn(u: int) { if u == vid { usesVid = true } })
-            if usesVid {
-                let up = if isVal && (nd.flags & NF_SAFEPOINT) != u16(0) { instPos[nid] + 1 } else { instPos[nid] }
-                if up > useMaxInBlk[b] { useMaxInBlk[b] = up }
-                if !seenUseBlk[b] { seenUseBlk[b] = true; append(mut &useBlks, b) }
-                if b != defBlk { anyOutside = true }
-            }
-        }
-    }
-    var reach = array(nb, false)
-    var q: []int = []
-    for ui in 0..len(useBlks) {
-        let ub = useBlks[ui]
+    var qLen = 0
+    var ui = uHead[vid]
+    while ui >= 0 {
+        let ub = uBlk[ui]
+        let up = uMaxPos[ui]
+        ui = uNext[ui]
         if ub == defBlk {
             if blkHasSp[defBlk] {
                 let nsD = &g.blocks[defBlk].nodes
                 for niD in 0..len(nsD) {
                     let nidD = nsD[niD]
-                    if (g.nodes[nidD].flags & NF_SAFEPOINT) != u16(0) && instPos[nidD] > defPos && instPos[nidD] < useMaxInBlk[defBlk] {
+                    if (g.nodes[nidD].flags & NF_SAFEPOINT) != u16(0) && instPos[nidD] > defPos && instPos[nidD] < up {
                         return true
                     }
                 }
             }
             continue
         }
-        if blkHasSp[ub] && blkFirstSpPos[ub] < useMaxInBlk[ub] { return true }
+        anyOutside = true
+        if blkHasSp[ub] && blkFirstSpPos[ub] < up { return true }
         for pi in 0..len(g.blocks[ub].preds) {
             let pb = g.blocks[ub].preds[pi]
-            if pb != defBlk && !reach[pb] { reach[pb] = true; append(mut &q, pb) }
+            if pb != defBlk && reachMark[pb] != reachGen {
+                reachMark[pb] = reachGen
+                if qLen < len(q) { q[qLen] = pb } else { append(q, pb) }
+                qLen += 1
+            }
         }
     }
     var qi = 0
-    while qi < len(q) {
+    while qi < qLen {
         let cb = q[qi]; qi += 1
         if blkHasSp[cb] { return true }
         for pi in 0..len(g.blocks[cb].preds) {
             let pb = g.blocks[cb].preds[pi]
-            if pb != defBlk && !reach[pb] { reach[pb] = true; append(mut &q, pb) }
+            if pb != defBlk && reachMark[pb] != reachGen {
+                reachMark[pb] = reachGen
+                if qLen < len(q) { q[qLen] = pb } else { append(q, pb) }
+                qLen += 1
+            }
         }
     }
     if anyOutside && blkHasSp[defBlk] {
@@ -24064,6 +24045,7 @@ fn runBackwardScanRegalloc(g: mut &L2Graph, excStarts: &[]u32, excEnds: &[]u32, 
     }
 
     // Check which intervals strictly cross a call or GC safepoint
+    var cfgSpCands: []int = []
     for i in 0..nn {
         if !isUsed[i] || g.nodes[i].rep == REP_NONE { continue }
         let d = int(g.nodes[i].defPos)
@@ -24108,9 +24090,86 @@ fn runBackwardScanRegalloc(g: mut &L2Graph, excStarts: &[]u32, excEnds: &[]u32, 
         let wantCfgSp = r == REP_PTR || (r == REP_RAW64 && g.nodes[i].op != L2_LD_TA_DATA) ||
                         (r == REP_VAL && !isNonRefValNode(g, i) && nb <= 128)
         if crossesSafepoint[i] && wantCfgSp && blkOfNode[i] >= 0 {
-            if !cfgPtrCrossesSafepoint(g, i, blkOfNode[i], d, r == REP_VAL, &instPos, &blkHasSp, &blkFirstSpPos) {
-                crossesSafepoint[i] = false
-                if r == REP_VAL && len(safepointPositions) == len(callPositions) { crossesCall[i] = false }
+            append(mut &cfgSpCands, i)
+        }
+    }
+    if len(cfgSpCands) > 0 {
+        // Single O(N) pass to build per-candidate use-block lists (eliminates O(N^2) markNodeUses scans!)
+        var isCfgCand = array(nn, false)
+        for ci in 0..len(cfgSpCands) { isCfgCand[cfgSpCands[ci]] = true }
+        var uHead = array(nn, -1)
+        var uBlk: []int = withCapacity(len(cfgSpCands) * 3)
+        var uMaxPos: []int = withCapacity(len(cfgSpCands) * 3)
+        var uNext: []int = withCapacity(len(cfgSpCands) * 3)
+        var blkMark = array(nn, 0)
+        var blkMaxP = array(nn, -1)
+        var blkUList = array(nn, 0)
+        for b in 0..nb {
+            let phis = &g.blocks[b].phis
+            for pi in 0..len(phis) {
+                let pid = phis[pi]
+                let pNd = g.nodes[pid]
+                if pNd.op != L2_PHI || (pNd.flags & NF_DEAD) != u16(0) { continue }
+                let st = int(pNd.a); let cnt = int(pNd.b)
+                for k in 0..cnt {
+                    let u = int(g.phiArgs[st + k])
+                    if u >= 0 && u < nn && isCfgCand[u] && k < len(g.blocks[b].preds) {
+                        let pb = g.blocks[b].preds[k]
+                        let hd = uHead[u]
+                        if hd >= 0 && uBlk[hd] == pb {
+                            uMaxPos[hd] = 0x3FFFFFFF
+                        } else {
+                            let idx = len(uBlk)
+                            append(mut &uBlk, pb); append(mut &uMaxPos, 0x3FFFFFFF); append(mut &uNext, hd)
+                            uHead[u] = idx
+                        }
+                    }
+                }
+            }
+            let bTag = b + 1
+            var blkUCnt = 0
+            let ns = &g.blocks[b].nodes
+            for ni in 0..len(ns) {
+                let nid = ns[ni]
+                let nd = g.nodes[nid]
+                if nd.op == L2_NOP || (nd.flags & NF_DEAD) != u16(0) { continue }
+                let ip = instPos[nid]
+                let isSpNode = (nd.flags & NF_SAFEPOINT) != u16(0)
+                markNodeUses(g, nid, fn(u: int) {
+                    if u >= 0 && u < nn && isCfgCand[u] {
+                        let up = if isSpNode && g.nodes[u].rep == REP_VAL { ip + 1 } else { ip }
+                        if blkMark[u] != bTag {
+                            blkMark[u] = bTag
+                            blkMaxP[u] = up
+                            blkUList[blkUCnt] = u
+                            blkUCnt += 1
+                        } else if up > blkMaxP[u] {
+                            blkMaxP[u] = up
+                        }
+                    }
+                })
+            }
+            for ui in 0..blkUCnt {
+                let u = blkUList[ui]
+                let up = blkMaxP[u]
+                let hd = uHead[u]
+                if hd >= 0 && uBlk[hd] == b {
+                    if up > uMaxPos[hd] { uMaxPos[hd] = up }
+                } else {
+                    let idx = len(uBlk)
+                    append(mut &uBlk, b); append(mut &uMaxPos, up); append(mut &uNext, hd)
+                    uHead[u] = idx
+                }
+            }
+        }
+        var reachMark = array(nb, 0)
+        var qBuf: []int = []
+        let allCallsAreSp = len(safepointPositions) == len(callPositions)
+        for ci in 0..len(cfgSpCands) {
+            let vid = cfgSpCands[ci]
+            if !cfgPtrCrossesSafepoint(g, vid, blkOfNode[vid], int(g.nodes[vid].defPos), &uHead, &uBlk, &uMaxPos, &uNext, &instPos, &blkHasSp, &blkFirstSpPos, mut &reachMark, ci + 1, mut &qBuf) {
+                crossesSafepoint[vid] = false
+                if g.nodes[vid].rep == REP_VAL && allCallsAreSp { crossesCall[vid] = false }
             }
         }
     }
@@ -28709,6 +28768,24 @@ fn emitL2SpecInstanceof(
         linkHotJcc(ec, x64_v3.CC_E, spFalsePos)
     }
     addColdDeopt(ec, ec.cb.jmpRel32(), snapIo)
+}
+
+// Inline `TAG_ISTR + TAG_ISTR` (lenA + lenB <= 6) -> `RAX`; leaves `RDX`/`RCX` untouched on `missJumps`.
+fn emitInlineIstrAdd(b: mut &x64_v3.Buf, missJumps: mut &[]int) {
+    b.movRR(x64_v3.R10, x64_v3.RDX); b.shrImm(x64_v3.R10, 48)
+    b.sub32Imm(x64_v3.R10, int(js_val.TAG16_ISTR_BASE))
+    b.cmp32Imm(x64_v3.R10, 6); append(missJumps, b.jccRel32(x64_v3.CC_A))
+    b.movRR(x64_v3.R11, x64_v3.RCX); b.shrImm(x64_v3.R11, 48)
+    b.sub32Imm(x64_v3.R11, int(js_val.TAG16_ISTR_BASE))
+    b.cmp32Imm(x64_v3.R11, 6); append(missJumps, b.jccRel32(x64_v3.CC_A))
+    b.mov32RR(x64_v3.RAX, x64_v3.R10); b.add32RR(x64_v3.RAX, x64_v3.R11)
+    b.cmp32Imm(x64_v3.RAX, 6); append(missJumps, b.jccRel32(x64_v3.CC_A))
+    b.movImm64(x64_v3.R11, js_val.PAYLOAD_MASK)
+    b.andRR(x64_v3.RDX, x64_v3.R11); b.andRR(x64_v3.R11, x64_v3.RCX)
+    b.mov32RR(x64_v3.RCX, x64_v3.R10); b.shl32Imm(x64_v3.RCX, 3); b.shlCl(x64_v3.R11)
+    b.orRR(x64_v3.R11, x64_v3.RDX)
+    b.add32Imm(x64_v3.RAX, int(js_val.TAG16_ISTR_BASE))
+    b.shlImm(x64_v3.RAX, 48); b.orRR(x64_v3.RAX, x64_v3.R11)
 }
 
 fn emitBoxedPairToRdxRcx(g: &L2Graph, ec: mut &L2EmitCtx, aId: int, bId: int) {
@@ -34711,31 +34788,12 @@ fn emitNode(snapVm: mut &L2VmSnap, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitC
             linkHot(ec, afterSb)
             // Cold fast path 2: TAG_ISTR + TAG_ISTR (lenA + lenB <= 6) on pSbMiss1 (kills sbAppendSlow + fastStrEq on short tokens in PdfJS!)
             linkColdHere(ec, pSbMiss1)
-            ec.cb.movRR(x64_v3.R10, x64_v3.RDX); ec.cb.shrImm(x64_v3.R10, 48)
-            ec.cb.sub32Imm(x64_v3.R10, int(js_val.TAG16_ISTR_BASE))
-            ec.cb.cmp32Imm(x64_v3.R10, 6)
-            let pSbNotIstrA = ec.cb.jccRel32(x64_v3.CC_A)
-            ec.cb.movRR(x64_v3.R11, x64_v3.RCX); ec.cb.shrImm(x64_v3.R11, 48)
-            ec.cb.sub32Imm(x64_v3.R11, int(js_val.TAG16_ISTR_BASE))
-            ec.cb.cmp32Imm(x64_v3.R11, 6)
-            let pSbNotIstrB = ec.cb.jccRel32(x64_v3.CC_A)
-            ec.cb.mov32RR(x64_v3.RAX, x64_v3.R10); ec.cb.add32RR(x64_v3.RAX, x64_v3.R11)
-            ec.cb.cmp32Imm(x64_v3.RAX, 6)
-            let pSbIstrGt6 = ec.cb.jccRel32(x64_v3.CC_A)
-            ec.cb.movImm64(x64_v3.R11, js_val.PAYLOAD_MASK)
-            ec.cb.andRR(x64_v3.RDX, x64_v3.R11)
-            ec.cb.andRR(x64_v3.R11, x64_v3.RCX)
-            ec.cb.mov32RR(x64_v3.RCX, x64_v3.R10); ec.cb.shl32Imm(x64_v3.RCX, 3)
-            ec.cb.shlCl(x64_v3.R11)
-            ec.cb.orRR(x64_v3.R11, x64_v3.RDX)
-            ec.cb.add32Imm(x64_v3.RAX, int(js_val.TAG16_ISTR_BASE))
-            ec.cb.shlImm(x64_v3.RAX, 48)
-            ec.cb.orRR(x64_v3.RAX, x64_v3.R11)
+            var sbIstrMiss: []int = []
+            emitInlineIstrAdd(mut &ec.cb, mut &sbIstrMiss)
             linkHot(ec, afterSb)
             let coldSb = ec.cb.pos()
             patch2(mut &ec.cb, pNotIstrSb, pNoCapSb, coldSb)
-            patch2(mut &ec.cb, pSbNotIstrA, pSbNotIstrB, coldSb)
-            ec.cb.patchRel32(pSbIstrGt6, coldSb)
+            for mi in 0..len(sbIstrMiss) { ec.cb.patchRel32(sbIstrMiss[mi], coldSb) }
             linkCold(ec, pSbMiss3, coldSb)
             emitL2CAbiAllToR11(mut &ec.cb, ctx.l2CAbiAllAddr, ctx.sbAppendSlowAddr, x64_v3.RDX, x64_v3.RCX, -1, false)
             ec.cb.movRR(x64_v3.RAX, x64_v3.R11)
@@ -34858,6 +34916,11 @@ fn emitNode(snapVm: mut &L2VmSnap, g: &L2Graph, ctx: &L2JitCtx, ec: mut &L2EmitC
 
             patch2(mut &ec.cb, pLNotNum, pRNotNum, ec.cb.pos())
             if ctx.fastStrAddAddr != 0 {
+                var istrMissP: []int = []
+                emitInlineIstrAdd(mut &ec.cb, mut &istrMissP)
+                linkHot(ec, addDonePos)
+                let polyFastAddPos = ec.cb.pos()
+                for mi in 0..len(istrMissP) { ec.cb.patchRel32(istrMissP[mi], polyFastAddPos) }
                 ec.cb.push(x64_v3.RDX); ec.cb.push(x64_v3.RCX)
                 ec.cb.cmpMem32Imm(x64_v3.R14, int(js_cage.CAGE_STR_PROTO_DIRTY_OFF), 0)
                 let pSpDirty2 = ec.cb.jccRel32(x64_v3.CC_NE)
