@@ -17,6 +17,8 @@
 
 import "crypto_hash" as chash
 import "crypto_pq" as cpq
+import "fs"
+import "io"
 import "time"
 import "./lexfs_fmt" as fmt
 import "./lexfs_crypto" as lcrypto
@@ -279,6 +281,7 @@ pub type StandbyNode = record {
     pub lastLeaseGen: u64
     pub lastTxg: u64
     pub lastMerkleRoot: [48]byte
+    pub resyncIncomplete: bool      // True if durable `.resync` marker found on disk after mid-resync crash (N-H2)
     pub chunkHashes: ChunkHashMap   // Device 0 hashes (for backwards compat)
     pub chunkHashesPerDev: []ChunkHashMap
     pub verifiedFrames: u64
@@ -307,6 +310,49 @@ pub fn newStandbyNodeMulti(
     }
     let ch0 = cloneChunkHashMap(&hashesPerDev[0])
     let isWarm = (keyMode == cat.STANDBY_KEYS_WARM)
+
+    // N-H5: Recover highest valid signed Uberblock from disk on standby restart so lastLeaseGen,
+    // lastTxg, lastMerkleRoot, and poolUuidPinned survive process restarts (no rollback replay!).
+    var initPinned = false
+    var initUuid: [16]byte = [byte(0); 16]
+    var initGen = u64(0)
+    var initTxg = u64(0)
+    var initRoot: [48]byte = [byte(0); 48]
+    var rdev = try ldev.openBlockDevice(u32(0), &pathsCopy[0], false)
+    if rdev.totalBytes >= UB_RING_END {
+        for slot in 0..fmt.UBERBLOCK_SLOTS {
+            var ubBuf = array(fmt.UBERBLOCK_SLOT_SIZE, byte(0))
+            let off = fmt.UBERBLOCK_BASE_OFFSET + u64(slot) * u64(fmt.UBERBLOCK_SLOT_SIZE)
+            match rdev.readAt(off, mut &ubBuf) {
+                Ok(_) {}
+                Err(_) { continue }
+            }
+            if fmt.getU64LE(&ubBuf, 0) != fmt.UBERBLOCK_MAGIC { continue }
+            match lcrypto.verifyUberblockSlot(&ubBuf, &pkCopy, true) {
+                Ok(_) {}
+                Err(_) { continue }
+            }
+            match fmt.decodeUberblockUnchecked(&ubBuf) {
+                Ok(ub) {
+                    if !initPinned || ub.txg > initTxg {
+                        initPinned = true
+                        initUuid = ub.poolUuid
+                        initGen = ub.leaseGen
+                        initTxg = ub.txg
+                        let dig = chash.sha384(&ubBuf[0..fmt.UBERBLOCK_HEADER_LEN])
+                        initRoot = copy48(&dig)
+                    }
+                }
+                Err(_) {}
+            }
+        }
+    }
+    rdev.close()
+
+    // N-H2: Detect an interrupted multi-TXG full Merkle resync via durable `.resync` sidecar marker!
+    let markerPath = pathsCopy[0] + ".resync"
+    let hasResyncMarker = fs.exists(&markerPath)
+
     return Ok(StandbyNode{
         nodeId: nodeId + "",
         devPath: pathsCopy[0] + "",
@@ -314,13 +360,14 @@ pub fn newStandbyNodeMulti(
         keyMode: keyMode,
         online: true,
         dsaPk: pkCopy,
-        poolUuidPinned: false,
-        poolUuid: [byte(0); 16],
+        poolUuidPinned: initPinned,
+        poolUuid: initUuid,
         hasPlaintextKeys: isWarm,
         warmKeyPath: if isWarm { warmKeyPath + "" } else { "" },
-        lastLeaseGen: u64(0),
-        lastTxg: u64(0),
-        lastMerkleRoot: [byte(0); 48],
+        lastLeaseGen: initGen,
+        lastTxg: initTxg,
+        lastMerkleRoot: initRoot,
+        resyncIncomplete: hasResyncMarker,
         chunkHashes: ch0,
         chunkHashesPerDev: hashesPerDev,
         verifiedFrames: u64(0),
@@ -386,24 +433,51 @@ pub fn (s: mut &StandbyNode) applyDeltaFrameEx(
         return Err(fmt.LexFsError.CorruptSig)
     }
 
-    // 3. Validate bounds, Uberblock ring exclusion, and SHA-384 for EVERY chunk BEFORE touching disk!
+    // 3. Validate exact chunk alignment/size, duplicate rejection (N-M2), UB exclusion, and SHA-384!
+    var seenChunkKeys: FastMap[u64, bool] = newFastMap()
     for ch in &frame.chunks {
         let di = int(ch.devId)
         if di < 0 || di >= len(s.devPaths) { return Err(fmt.LexFsError.InvalidArg) }
         let clen = u64(len(ch.ciphertext))
-        if clen == u64(0) || (ch.physOffset & u64(4095)) != u64(0) {
+        let devCap = s.chunkHashesPerDev[di].totalBytes
+        if clen == u64(0) || (ch.physOffset % u64(REPL_CHUNK_SIZE)) != u64(0) {
+            return Err(fmt.LexFsError.InvalidArg)
+        }
+        if ch.physOffset >= devCap || clen > (devCap - ch.physOffset) {
+            return Err(fmt.LexFsError.RangeErr)
+        }
+        let expectedLen = if (devCap - ch.physOffset) < u64(REPL_CHUNK_SIZE) {
+            devCap - ch.physOffset
+        } else {
+            u64(REPL_CHUNK_SIZE)
+        }
+        if clen != expectedLen {
             return Err(fmt.LexFsError.InvalidArg)
         }
         if overlapsUberblockRing(ch.physOffset, clen) {
             return Err(fmt.LexFsError.InvalidArg)
         }
-        let devCap = s.chunkHashesPerDev[di].totalBytes
-        if ch.physOffset > devCap || clen > (devCap - ch.physOffset) {
-            return Err(fmt.LexFsError.RangeErr)
+        let ci = ch.physOffset / u64(REPL_CHUNK_SIZE)
+        let dupKey = (u64(ch.devId) << 40) | ci
+        if seenChunkKeys.has(&dupKey) {
+            return Err(fmt.LexFsError.InvalidArg)
         }
+        seenChunkKeys.put(dupKey, true)
         let dig = chash.sha384(&ch.ciphertext)
         if !chash.constantTimeEq(&dig, &ch.sha384[..]) {
             return Err(fmt.LexFsError.CorruptHash)
+        }
+    }
+
+    // N-H2: For multi-TXG resync jumps (which can overwrite both ZoneMap ping-pong slots),
+    // persist a durable `.resync` marker BEFORE Barrier 1 and remove it ONLY AFTER Barrier 2!
+    let isMultiTxgJump = s.lastTxg > u64(0) && ub.txg > (s.lastTxg + u64(1))
+    let markerPath = s.devPaths[0] + ".resync"
+    if isMultiTxgJump {
+        s.resyncIncomplete = true
+        match io.write(&markerPath, "RESYNC_IN_PROGRESS\n") {
+            Ok(_) {}
+            Err(_) { return Err(fmt.LexFsError.IoError(5)) }
         }
     }
 
@@ -446,6 +520,12 @@ pub fn (s: mut &StandbyNode) applyDeltaFrameEx(
             }
         }
         s.verifiedChunks = s.verifiedChunks + u64(1)
+    }
+
+    // Clear durable multi-TXG resync marker ONLY AFTER Barrier 2 Uberblock flush succeeds!
+    if isMultiTxgJump || s.resyncIncomplete {
+        let _rm = fs.remove(&markerPath)
+        s.resyncIncomplete = false
     }
 
     if !s.poolUuidPinned {
@@ -498,7 +578,8 @@ pub fn (s: mut &StandbyNode) promoteWarmPreloaded(
     return s.promoteWithKeys(catalog, datasetId, newLeaseGen, preloadedKeys)
 }
 
-/// Authenticated key release + promotion for a `zero-knowledge` standby!
+/// Authenticated key release + promotion for a `zero-knowledge` standby (N-H6: only marks
+/// `hasPlaintextKeys = true` AFTER promotion succeeds so rejected attempts stay zero-knowledge!).
 pub fn (s: mut &StandbyNode) releaseKeyAndPromote(
     catalog: mut &cat.IcfCatalog,
     datasetId: u32,
@@ -509,30 +590,41 @@ pub fn (s: mut &StandbyNode) releaseKeyAndPromote(
     if !chash.constantTimeEq(&keys.dsaPk, &s.dsaPk) {
         return Err(fmt.LexFsError.CorruptAuth)
     }
+    let res = try s.promoteWithKeys(catalog, datasetId, newLeaseGen, keys)
     s.hasPlaintextKeys = true
-    return s.promoteWithKeys(catalog, datasetId, newLeaseGen, keys)
+    return Ok(res)
 }
 
-/// Raft-first, rekeyed-before-ZIL-replay promotion (C6):
-///   1. Acquire & commit Raft promotion in `catalog.promoteStandby` BEFORE touching standby disk!
-///      If Raft rejects (fenced standby, stale gen, unauthorized node), 0 bytes on disk are mutated.
-///   2. Mount via `mountPoolWithKeysAndLeaseGen(..., Some(newLeaseGen))` so ZIL replay, orphan purge,
-///      and commit ALL execute strictly under `newLeaseGen` (`mountEpoch = (newLeaseGen << 32) | 1`).
-///   3. Record post-promotion TXG & Merkle root in Raft catalog.
+/// Atomic Raft-first, pre-validated, rekeyed-before-ZIL-replay promotion (C6 + N-H2 + N-H6):
+///   1. Fail closed if `s.resyncIncomplete` (interrupted multi-TXG resync).
+///   2. Pre-validate standby disk & keys read-only BEFORE mutating Raft catalog (zero stuck catalog on bad disk!).
+///   3. Commit Raft `catalog.promoteStandby` BEFORE mutating a single byte on standby disk.
+///   4. Mount via `mountPoolWithKeysAndLeaseGen(..., Some(newLeaseGen))` (persists pre-bump mountEpoch
+///      for crash+retry nonce safety N-C5, replays ZIL/orphans under newLeaseGen, commits TXG).
 fn (s: mut &StandbyNode) promoteWithKeys(
     catalog: mut &cat.IcfCatalog,
     datasetId: u32,
     newLeaseGen: u64,
     keys: lcrypto.HostKeyBundle
 ): Result[PromoteResult, fmt.LexFsError] {
+    if s.resyncIncomplete { return Err(fmt.LexFsError.CorruptUberblock) }
     if newLeaseGen <= s.lastLeaseGen || newLeaseGen >= (u64(1) << 32) {
         return Err(fmt.LexFsError.StaleHandle)
     }
     let t0 = time.monotonicNs()
-    // 1. Raft consensus MUST grant newLeaseGen BEFORE mutating a single byte on standby disk!
-    let _pIdx = try catalog.promoteStandby(datasetId, &s.nodeId, newLeaseGen, s.lastTxg, &s.lastMerkleRoot[..])
+    // 1. Pre-validate standby disk & keys read-only BEFORE touching Raft catalog (N-H6)!
+    let roKeys = try lcrypto.generateHostKeysFromSeeds(&keys.dsaSeed, &keys.kemSeed)
+    var roCheck = try lfs.mountPoolWithKeys(&s.devPaths, roKeys, false)
+    let onDiskGen = roCheck.leaseGen
+    let onDiskTxg = roCheck.txg
+    roCheck.close()
+    if newLeaseGen <= onDiskGen { return Err(fmt.LexFsError.StaleHandle) }
+    let effLastTxg = if s.lastTxg > onDiskTxg { s.lastTxg } else { onDiskTxg }
 
-    // 2. Mount & atomically rekey to newLeaseGen BEFORE any ZIL replay / orphan purge / TXG commit!
+    // 2. Raft consensus MUST grant newLeaseGen BEFORE mutating a single byte on standby disk!
+    let _pIdx = try catalog.promoteStandby(datasetId, &s.nodeId, newLeaseGen, effLastTxg, &s.lastMerkleRoot[..])
+
+    // 3. Mount & atomically rekey to newLeaseGen BEFORE any ZIL replay / orphan purge / TXG commit!
     var pool = try lfs.mountPoolWithKeysAndLeaseGen(&s.devPaths, keys, true, Some(newLeaseGen))
     let newTxg = pool.txg
     let ubSnap = try readActiveUberblockAndRoot(&s.devPaths[0], newTxg)
@@ -638,10 +730,18 @@ pub fn (rc: mut &ReplController) commitAndReplicate(
     if rc.state == cat.REPL_STATE_QUARANTINED_DIVERGENT {
         return Err(fmt.LexFsError.StaleHandle)
     }
+    // N-H4: Reject commits while in CATCHUP or FAILOVER_PROMOTE until state transition completes!
+    if rc.state == cat.REPL_STATE_CATCHUP || rc.state == cat.REPL_STATE_FAILOVER_PROMOTE {
+        return Err(fmt.LexFsError.Busy)
+    }
     if rc.state == cat.REPL_STATE_FROZEN_RPO0 {
         if !standby.online {
             return Err(fmt.LexFsError.ReadOnly)
         }
+        if rc.resyncRequired || len(rc.pinnedFrames) > 0 {
+            return Err(fmt.LexFsError.Busy)
+        }
+        try catalog.setReplState(rc.datasetId, cat.REPL_STATE_SYNC)
         rc.state = cat.REPL_STATE_SYNC
     }
     if rc.state == cat.REPL_STATE_DEGRADED_SOLO && standby.online {
@@ -652,8 +752,7 @@ pub fn (rc: mut &ReplController) commitAndReplicate(
     if !standby.online {
         if rc.durabilityMode == cat.DURABILITY_RPO0_STRICT {
             rc.state = cat.REPL_STATE_FROZEN_RPO0
-            let cIdx = catalog.findDatasetIdx(rc.datasetId)
-            if cIdx >= 0 { catalog.datasets[cIdx].replState = cat.REPL_STATE_FROZEN_RPO0 }
+            try catalog.setReplState(rc.datasetId, cat.REPL_STATE_FROZEN_RPO0)
             append(mut &rc.alerts, "ALERT: standby unreachable in rpo0-strict mode -> FROZEN_RPO0")
             return Err(fmt.LexFsError.ReadOnly)
         }
@@ -696,13 +795,32 @@ pub fn (rc: mut &ReplController) commitAndReplicate(
     match standby.applyDeltaFrame(&frame) {
         Ok(_) {}
         Err(e) {
+            // N-H4: Handle mid-flight shipping failure cleanly for BOTH durability modes!
             if rc.durabilityMode == cat.DURABILITY_RPO0_STRICT {
                 rc.state = cat.REPL_STATE_FROZEN_RPO0
-                let cIdx = catalog.findDatasetIdx(rc.datasetId)
-                if cIdx >= 0 { catalog.datasets[cIdx].replState = cat.REPL_STATE_FROZEN_RPO0 }
-                append(mut &rc.alerts, "ALERT: mid-flight replication failed in rpo0-strict -> FROZEN_RPO0")
+                rc.resyncRequired = true
+                let _s = catalog.setReplState(rc.datasetId, cat.REPL_STATE_FROZEN_RPO0)
+                append(mut &rc.alerts, "ALERT: mid-flight replication failed in rpo0-strict -> FROZEN_RPO0 (resync required)")
+                return Err(e)
             }
-            return Err(e)
+            // availability-first: fence standby in Raft catalog immediately so stale standby cannot promote!
+            let _f = try catalog.fenceStandbyForDegradedSolo(rc.datasetId, primaryPool.leaseGen)
+            try catalog.recordCommit(rc.datasetId, primaryPool.leaseGen, newTxg, &frame.merkleRootSha384[..])
+            rc.state = cat.REPL_STATE_DEGRADED_SOLO
+            rc.lastCapturedHashes = []
+            for h in &standby.chunkHashesPerDev {
+                append(mut &rc.lastCapturedHashes, cloneChunkHashMap(&h))
+            }
+            if frame.totalBytes > rc.watermarkBytes {
+                rc.watermarkTripped = true
+                rc.resyncRequired = true
+            } else {
+                applyFrameHashesToBaseline(mut &rc.lastCapturedHashes, &frame)
+                rc.pinnedDeltaBytes = frame.totalBytes
+                append(mut &rc.pinnedFrames, frame)
+            }
+            append(mut &rc.alerts, "ALERT: mid-flight shipping failed in availability-first -> standby fenced -> DEGRADED_SOLO")
+            return Ok(newTxg)
         }
     }
     try catalog.recordCommit(rc.datasetId, primaryPool.leaseGen, newTxg, &frame.merkleRootSha384[..])
@@ -713,8 +831,8 @@ pub fn (rc: mut &ReplController) commitAndReplicate(
 }
 
 /// Reconciles a reconnected standby in `CATCHUP` state:
-///   - If `resyncRequired` (10% watermark was exceeded), runs an automatic full Merkle-diff snapshot resync.
-///   - Otherwise replays pinned incremental delta frames.
+///   - If `resyncRequired` (10% watermark or interrupted `.resync`), runs automatic full Merkle resync.
+///   - Otherwise replays pinned incremental delta frames, trimming each applied frame incrementally (N-H4).
 /// Transitions back to `SYNC` and clears `fencedStandbyGen` in Raft catalog once verified.
 pub fn (rc: mut &ReplController) catchupStandby(
     primaryPool: &lfs.LexFsPool,
@@ -724,7 +842,7 @@ pub fn (rc: mut &ReplController) catchupStandby(
     if !standby.online { return Err(fmt.LexFsError.IoError(107)) }
     rc.state = cat.REPL_STATE_CATCHUP
     var usedFullMerkleResync = false
-    if rc.resyncRequired {
+    if rc.resyncRequired || standby.resyncIncomplete {
         usedFullMerkleResync = true
         standby.chunkHashesPerDev = []
         for p in &standby.devPaths {
@@ -741,10 +859,33 @@ pub fn (rc: mut &ReplController) catchupStandby(
         rc.lastSyncedTxg = fullFrame.txg
         rc.lastSyncedMerkleRoot = fullFrame.merkleRootSha384
     } else {
-        for f in &rc.pinnedFrames {
-            try standby.applyDeltaFrame(&f)
-            rc.lastSyncedTxg = f.txg
-            rc.lastSyncedMerkleRoot = f.merkleRootSha384
+        var applied = 0
+        while applied < len(rc.pinnedFrames) {
+            match standby.applyDeltaFrame(&rc.pinnedFrames[applied]) {
+                Ok(_) {
+                    rc.lastSyncedTxg = rc.pinnedFrames[applied].txg
+                    rc.lastSyncedMerkleRoot = rc.pinnedFrames[applied].merkleRootSha384
+                    applied += 1
+                }
+                Err(e) {
+                    // Trim already-applied frames so retry never replays them (N-H4)
+                    if applied > 0 {
+                        var rem: []DeltaFrame = []
+                        var remBytes = u64(0)
+                        for j in applied..len(rc.pinnedFrames) {
+                            remBytes = remBytes + rc.pinnedFrames[j].totalBytes
+                            let rf = replace(mut &rc.pinnedFrames[j], DeltaFrame{
+                                poolUuid: [byte(0); 16], leaseGen: u64(0), txg: u64(0), ubSlot: u32(0),
+                                merkleRootSha384: [byte(0); 48], signedUberblock: [], chunks: [], frameSig: [], totalBytes: u64(0)
+                            })
+                            append(mut &rem, rf)
+                        }
+                        rc.pinnedFrames = rem
+                        rc.pinnedDeltaBytes = remBytes
+                    }
+                    return Err(e)
+                }
+            }
         }
         rc.pinnedFrames = []
         rc.pinnedDeltaBytes = u64(0)
@@ -755,16 +896,13 @@ pub fn (rc: mut &ReplController) catchupStandby(
     return Ok(usedFullMerkleResync)
 }
 
-/// Checks a returning former primary against the active Raft ICF Catalog and its last synced root (H5).
-/// - Clean paused primary (`localTxg == lastSyncedTxg` AND `localRoot == lastSyncedMerkleRoot`):
-///   returns `Ok(false)` (NOT falsely quarantined — safe to rejoin as standby via CATCHUP!).
-/// - Divergent primary (`localLeaseGen < clusterGen` AND (`localTxg > lastSyncedTxg` OR
-///   `localRoot != lastSyncedMerkleRoot`)): transitions to `QUARANTINED_DIVERGENT` without overwriting!
+/// Checks a returning former primary against the active Raft ICF Catalog and its last synced root (H5 + N-M3).
+/// Records quarantined nodes in `catalog.quarantinedNodes` so the cluster tracks the divergence durably.
 pub fn checkReturningPrimaryDivergence(
     rc: mut &ReplController,
     stalePrimaryPool: &lfs.LexFsPool,
     stalePrimaryDevPath: &str,
-    catalog: &cat.IcfCatalog
+    catalog: mut &cat.IcfCatalog
 ): Result[bool, fmt.LexFsError] {
     let idx = catalog.findDatasetIdx(rc.datasetId)
     if idx < 0 { return Err(fmt.LexFsError.NotFound) }
@@ -774,6 +912,7 @@ pub fn checkReturningPrimaryDivergence(
         let hasUnshipped = (stalePrimaryPool.txg > rc.lastSyncedTxg) || !eq48(&ubSnap.merkleRootSha384, &rc.lastSyncedMerkleRoot)
         if hasUnshipped {
             rc.state = cat.REPL_STATE_QUARANTINED_DIVERGENT
+            try catalog.recordQuarantinedNode(rc.datasetId, &rc.primaryNode)
             append(mut &rc.alerts, "ALERT: returning stale primary has divergent unshipped TXGs -> QUARANTINED_DIVERGENT")
             return Ok(true)
         }

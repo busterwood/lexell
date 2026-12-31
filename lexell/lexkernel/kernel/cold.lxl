@@ -284,6 +284,21 @@ pub fn getBlkLeaseDeadline(
     outExpiryTsc = exp
 }
 
+pub fn getBlkLeaseExpiryVaForOwner(core: &tcb.CoreLocal, pm: arch.PhysMapper, ownerCore: int, ownerSlot: int): u64 {
+    let leafPhys = readBlkLeaseLeafPhys(core, pm, ownerCore, ownerSlot)
+    if leafPhys == 0 { return u64(0) }
+    let slots = pm.sliceMut[BlkLeaseSlot](leafPhys, BLK_LEASE_SLOTS_PER_PAGE)
+    return arch.addrOf[u64](&slots[ownerSlot & 127].expiryTsc)
+}
+
+pub fn getBlkLeaseExpiryVa(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int): u64 {
+    if idx < 0 || idx >= int(core.tcbCap) { return u64(0) }
+    var ownerCore = 0
+    var ownerSlot = 0
+    resolveBlkLeaseOwner(core, idx, mut &ownerCore, mut &ownerSlot)
+    return getBlkLeaseExpiryVaForOwner(core, pm, ownerCore, ownerSlot)
+}
+
 pub fn hasArmedBlkLease(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int): bool {
     var armed = false
     var expiry: u64 = 0
@@ -291,12 +306,21 @@ pub fn hasArmedBlkLease(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int): bo
     return armed
 }
 
-pub fn addBlkLeaseFencedWrites(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, delta: u64) {
-    if delta == 0 || core.coldVa == 0 || idx < 0 || idx >= int(core.tcbCap) { return }
+/// True if the task group has an armed lease OR a non-zero monotonic leaseGen high-water mark (N-M1).
+pub fn hasBlkLeaseState(core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int): bool {
+    if idx < 0 || idx >= int(core.tcbCap) { return false }
     var ownerCore = 0
     var ownerSlot = 0
     resolveBlkLeaseOwner(core, idx, mut &ownerCore, mut &ownerSlot)
-    if ownerCore != int(core.coreId) { return }
+    let leafPhys = readBlkLeaseLeafPhys(core, pm, ownerCore, ownerSlot)
+    if leafPhys == 0 { return false }
+    let slots = pm.sliceMut[BlkLeaseSlot](leafPhys, BLK_LEASE_SLOTS_PER_PAGE)
+    let sIdx = ownerSlot & 127
+    return arch.loadAcquireU64(&slots[sIdx].expiryTsc) != 0 || slots[sIdx].leaseGen != 0
+}
+
+pub fn addBlkLeaseFencedWritesForOwner(core: &tcb.CoreLocal, pm: arch.PhysMapper, ownerCore: int, ownerSlot: int, delta: u64) {
+    if delta == 0 { return }
     let leafPhys = readBlkLeaseLeafPhys(core, pm, ownerCore, ownerSlot)
     if leafPhys == 0 { return }
     let slots = pm.sliceMut[BlkLeaseSlot](leafPhys, BLK_LEASE_SLOTS_PER_PAGE)
@@ -304,16 +328,71 @@ pub fn addBlkLeaseFencedWrites(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, id
     slots[sIdx].fencedWrites = slots[sIdx].fencedWrites +% delta
 }
 
-pub fn isBlkWriteLeaseFenced(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int): bool {
-    var armed = false
-    var expiry: u64 = 0
-    getBlkLeaseDeadline(core, pm, idx, mut &armed, mut &expiry)
-    if !armed { return false }
-    if arch.rdtsc() >= expiry {
-        addBlkLeaseFencedWrites(core, pm, idx, u64(1))
+pub fn addBlkLeaseFencedWrites(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, delta: u64) {
+    if delta == 0 || core.coldVa == 0 || idx < 0 || idx >= int(core.tcbCap) { return }
+    var ownerCore = 0
+    var ownerSlot = 0
+    resolveBlkLeaseOwner(core, idx, mut &ownerCore, mut &ownerSlot)
+    addBlkLeaseFencedWritesForOwner(core, pm, ownerCore, ownerSlot, delta)
+}
+
+pub fn isBlkWriteLeaseFencedForOwner(core: &tcb.CoreLocal, pm: arch.PhysMapper, ownerCore: int, ownerSlot: int): bool {
+    let leafPhys = readBlkLeaseLeafPhys(core, pm, ownerCore, ownerSlot)
+    if leafPhys == 0 { return false }
+    let slots = pm.sliceMut[BlkLeaseSlot](leafPhys, BLK_LEASE_SLOTS_PER_PAGE)
+    let sIdx = ownerSlot & 127
+    let exp = arch.loadAcquireU64(&slots[sIdx].expiryTsc)
+    if exp == 0 { return false }
+    if arch.rdtsc() >= exp {
+        slots[sIdx].fencedWrites = slots[sIdx].fencedWrites +% u64(1)
         return true
     }
     return false
+}
+
+pub fn isBlkWriteLeaseFenced(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int): bool {
+    if idx < 0 || idx >= int(core.tcbCap) { return false }
+    var ownerCore = 0
+    var ownerSlot = 0
+    resolveBlkLeaseOwner(core, idx, mut &ownerCore, mut &ownerSlot)
+    return isBlkWriteLeaseFencedForOwner(core, pm, ownerCore, ownerSlot)
+}
+
+/// Fail-closed pre-allocation before fork point of no return (N-C2): returns false on OOM if
+/// parent has any lease state so fork() fails with -ENOMEM instead of spawning an unarmed child!
+pub fn preallocBlkLeaseForFork(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, childIdx: int, parentIdx: int): bool {
+    if !hasBlkLeaseState(core, pm, parentIdx) { return true }
+    if core.coldVa == 0 || childIdx < 0 || childIdx >= tcb.MAX_TCBS_LIMIT { return false }
+    return ensureBlkLeaseLeafPhys(core, pm, childIdx) != 0
+}
+
+/// Transfers BlkLeaseSlot when a non-leader thread assumes leadership in exit_group (N-C4).
+/// If remote AP threads are still alive referencing oldOwner, freezes oldOwner at expiryTsc=1 (revoked)
+/// so AP threads stay fenced until OP_THREAD_EXIT_DYN completes!
+pub fn onTransferLeaderBlkLease(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, oldOwner: int, newOwner: int, hasRemoteLive: bool) {
+    if core.coldVa == 0 || oldOwner == newOwner { return }
+    let oldLeaf = readBlkLeaseLeafPhys(core, pm, int(core.coreId), oldOwner)
+    if oldLeaf == 0 { return }
+    let oldSlots = pm.sliceMut[BlkLeaseSlot](oldLeaf, BLK_LEASE_SLOTS_PER_PAGE)
+    let oi = oldOwner & 127
+    let exp = arch.loadAcquireU64(&oldSlots[oi].expiryTsc)
+    let lgen = oldSlots[oi].leaseGen
+    let fw = oldSlots[oi].fencedWrites
+    if exp == 0 && lgen == 0 { return }
+    let newLeaf = ensureBlkLeaseLeafPhys(core, pm, newOwner)
+    if newLeaf != 0 {
+        let newSlots = pm.sliceMut[BlkLeaseSlot](newLeaf, BLK_LEASE_SLOTS_PER_PAGE)
+        let ni = newOwner & 127
+        newSlots[ni].leaseGen = lgen
+        newSlots[ni].fencedWrites = fw
+        newSlots[ni].armed = if exp != 0 { byte(1) } else { byte(0) }
+        arch.storeReleaseU64(mut &newSlots[ni].expiryTsc, exp)
+    }
+    if hasRemoteLive && exp != 0 {
+        // Keep oldOwner fail-closed (revoked) while remote AP workers still resolve fdLeaderIdx == oldOwner!
+        oldSlots[oi].armed = byte(1)
+        arch.storeReleaseU64(mut &oldSlots[oi].expiryTsc, u64(1))
+    }
 }
 
 pub fn queryBlkLease(

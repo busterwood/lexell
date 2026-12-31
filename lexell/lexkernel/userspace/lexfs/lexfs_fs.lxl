@@ -198,7 +198,9 @@ pub fn (p: mut &LexFsPool) healExtentFromCipherBlob(
     let plain = try btree.decompressPayloadIfNeeded(expectedBp, rawPlain)
     let ek = fmt.BTreeKey{ objId: objId, keyType: fmt.KEY_EXTENT, offset: blkStart }
     if p.datasets[dsIdx].mode == fmt.MODE_CAS {
-        // Bypass CAS lookup (which points to the rotted block!) and replace the CAS index entry with a fresh CoW block
+        // N-C3: Bypass CAS lookup (which points to the rotted block!), allocate a fresh CoW block,
+        // update KEY_CAS_INDEX, AND re-point EVERY sibling KEY_EXTENT in this dataset referencing
+        // expectedBp before marking expectedBp dead (zero dangling pointers, exact CAS refcount & quota)!
         let contentSha = chash.sha384(&plain)
         let freshBp = try btree.encryptWriteBlock(
             mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx],
@@ -207,7 +209,6 @@ pub fn (p: mut &LexFsPool) healExtentFromCipherBlob(
             byte(0), fmt.STREAM_DATA, p.txg + u64(1),
             fmt.BP_FLAG_CAS_BLOCK, true, true, None, &plain
         )
-        // Overwrite KEY_CAS_INDEX entry in place with the fresh healed BlockPtr (preserving refcount)
         let h64 = fmt.getU64LE(&contentSha, 0)
         let ck = fmt.BTreeKey{ objId: u64(0), keyType: fmt.KEY_CAS_INDEX, offset: h64 }
         var entries: []fmt.CasIndexEntry = []
@@ -230,12 +231,37 @@ pub fn (p: mut &LexFsPool) healExtentFromCipherBlob(
             )
             p.datasets[dsIdx].rootBtreePtr = nextCasRoot
         }
-        let ev = fmt.ExtentVal{ ptr: freshBp, logicalLen: u32(len(plain)), flags: u32(0) }
-        let nextRoot = try btree.treeUpsert(
-            mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr,
-            p.datasets[dsIdx].datasetId, p.txg + u64(1), &ek, fmt.encodeExtentVal(&ev), true
-        )
-        p.datasets[dsIdx].rootBtreePtr = nextRoot
+        // Re-point ALL extents in dsIdx that shared expectedBp (including sibling deduplicated files!)
+        let curRoot = p.datasets[dsIdx].rootBtreePtr
+        let allItems = try btree.treeScanAll(mut &p.devs, &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &curRoot)
+        var repointedTarget = false
+        for it in &allItems {
+            if it.key.keyType != fmt.KEY_EXTENT { continue }
+            let ev = try fmt.decodeExtentVal(&it.val)
+            if ev.ptr.zoneId == expectedBp.zoneId &&
+                ev.ptr.offsetInZone == expectedBp.offsetInZone &&
+                fmt.sliceEq(&ev.ptr.sha384[..], 0, &expectedBp.sha384[..], 0, 48) {
+                let newEv = fmt.ExtentVal{ ptr: freshBp, logicalLen: ev.logicalLen, flags: ev.flags }
+                let nextR = try btree.treeUpsert(
+                    mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr,
+                    p.datasets[dsIdx].datasetId, p.txg + u64(1), &it.key, fmt.encodeExtentVal(&newEv), true
+                )
+                p.datasets[dsIdx].rootBtreePtr = nextR
+                if it.key.objId == objId && it.key.offset == blkStart {
+                    repointedTarget = true
+                }
+            }
+        }
+        if !repointedTarget {
+            let ev = fmt.ExtentVal{ ptr: freshBp, logicalLen: u32(len(plain)), flags: u32(0) }
+            let nextRoot = try btree.treeUpsert(
+                mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr,
+                p.datasets[dsIdx].datasetId, p.txg + u64(1), &ek, fmt.encodeExtentVal(&ev), true
+            )
+            p.datasets[dsIdx].rootBtreePtr = nextRoot
+        }
+        accountQuotaAdd(mut &p, dsIdx, u64(freshBp.physLen))
+        accountQuotaSub(mut &p, dsIdx, u64(expectedBp.physLen))
         p.zt.markExtentDead(expectedBp)
         return Ok(plain)
     }
@@ -891,12 +917,22 @@ pub fn mountPoolWithKeysAndLeaseGen(
     }
 
     // Validate targetLeaseGen (if promoting) and compute carry-safe monotonic mountEpoch!
+    // N-C5: Even when promoting (leaseGenAdvanced == true), we ALWAYS advance low-32 localSeq and
+    // persist a zero-encryption bumpMountEpochOnly under activeUb.leaseGen BEFORE sealing any block
+    // under (nextGen << 32) | (localSeq + 1) — guaranteeing 0 (DEK, Nonce) reuse even if power
+    // fails mid-promotion and promotion is retried with the exact same newLeaseGen!
     var effLeaseGen = activeUb.leaseGen
+    var preBumpMountEpoch = activeUb.mountEpoch
     var newMountEpoch = activeUb.mountEpoch
     var leaseGenAdvanced = false
+    let oldHi = activeUb.mountEpoch & (u64(0xffffffff) << 32)
+    let oldLo = activeUb.mountEpoch & u64(0xffffffff)
     match targetLeaseGen {
         Some(nextGen) {
-            if !writable { return Err(fmt.LexFsError.ReadOnly) }
+            if !writable {
+                chash.zeroize(mut &poolDmk)
+                return Err(fmt.LexFsError.ReadOnly)
+            }
             if nextGen == u64(0) || nextGen >= (u64(1) << 32) {
                 chash.zeroize(mut &poolDmk)
                 return Err(fmt.LexFsError.InvalidArg)
@@ -905,19 +941,24 @@ pub fn mountPoolWithKeysAndLeaseGen(
                 chash.zeroize(mut &poolDmk)
                 return Err(fmt.LexFsError.StaleHandle)
             }
+            if oldLo >= u64(0xfffffffd) {
+                chash.zeroize(mut &poolDmk)
+                return Err(fmt.LexFsError.KeyEpochExhausted)
+            }
+            let bumpedLo = oldLo + u64(1)
+            preBumpMountEpoch = oldHi | bumpedLo
             effLeaseGen = nextGen
-            newMountEpoch = (nextGen << 32) | u64(1)
+            newMountEpoch = (nextGen << 32) | (bumpedLo + u64(1))
             leaseGenAdvanced = true
         }
         None {
             if writable {
-                let hi = activeUb.mountEpoch & (u64(0xffffffff) << 32)
-                let lo = activeUb.mountEpoch & u64(0xffffffff)
-                if lo >= u64(0xfffffffe) {
+                if oldLo >= u64(0xfffffffe) {
                     chash.zeroize(mut &poolDmk)
                     return Err(fmt.LexFsError.KeyEpochExhausted)
                 }
-                newMountEpoch = hi | (lo + u64(1))
+                newMountEpoch = oldHi | (oldLo + u64(1))
+                preBumpMountEpoch = newMountEpoch
             }
         }
     }
@@ -1015,7 +1056,15 @@ pub fn mountPoolWithKeysAndLeaseGen(
     //   2. Replay any uncheckpointed chained ZIL records via CoW-only TXG (C5)
     //   3. Purge any persistent KEY_ORPHAN inodes from pre-crash open-unlinked files
     if writable {
-        if !leaseGenAdvanced {
+        if leaseGenAdvanced {
+            // N-C5: Persist zero-encryption preBumpMountEpoch under activeUb.leaseGen BEFORE sealing
+            // a single block under effLeaseGen/newMountEpoch so crash+retry with same leaseGen NEVER reuses a DEK!
+            pool.leaseGen = activeUb.leaseGen
+            pool.mountEpoch = preBumpMountEpoch
+            let _dPre = try pool.bumpMountEpochOnly(&activeUb)
+            pool.leaseGen = effLeaseGen
+            pool.mountEpoch = newMountEpoch
+        } else {
             let _d646 = try pool.bumpMountEpochOnly(&activeUb)
         }
         var replayedAny = false
@@ -1181,9 +1230,6 @@ pub fn (p: mut &LexFsPool) snapshotOrClone(
     let snapTxg = try p.commitTxg()
     let srcDsId = p.datasets[srcIdx].datasetId
 
-    // Pin all source zones (`refcount += 1`) and seal active zones
-    p.zt.pinZonesForSnapshot(srcDsId)
-
     let srcRoot = p.datasets[srcIdx].rootBtreePtr
     let srcOrgId = p.datasets[srcIdx].orgId
     let srcTeamId = p.datasets[srcIdx].teamId
@@ -1237,6 +1283,8 @@ pub fn (p: mut &LexFsPool) snapshotOrClone(
     }
     p.datasets[dstIdx].rootBtreePtr = dstRoot
     p.datasets[dstIdx].readOnly = !writableClone
+    // N-L3: Pin source zones only AFTER createDataset & tree population succeed (0 refcount leak on error!).
+    p.zt.pinZonesForSnapshot(srcDsId)
     let _d866 = try p.commitTxg()
     return Ok(dstIdx)
 }
@@ -1251,10 +1299,11 @@ pub fn (p: mut &LexFsPool) destroyDataset(name: &str): Result[Unit, fmt.LexFsErr
     let parentId = p.datasets[idx].parentDatasetId
     if dsId == u32(1) { return Err(fmt.LexFsError.Busy) } // Cannot destroy root dataset
 
-    // Unpin own zones & release snapshot pin on surviving parent (NEVER free parent's live post-snap zones!)
+    // Unpin own zones & release snapshot pin on surviving parent filtered by bornTxg <= snapOriginTxg (N-H7)!
+    let snapOriginTxg = p.datasets[idx].originSnapshotTxg
     p.zt.unpinZonesForDataset(dsId)
     if parentId != u32(0) {
-        p.zt.unpinParentZonesForSnapshotDestroy(parentId)
+        p.zt.unpinParentZonesForSnapshotDestroy(parentId, snapOriginTxg)
     }
     if p.dsZils[idx].headZoneId != u32(0) {
         p.zt.freeZoneById(p.dsZils[idx].headZoneId)

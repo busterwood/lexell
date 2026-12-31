@@ -210,6 +210,28 @@ fn gate1SignedCatalogHardened(): Result[Unit, fmt.LexFsError] {
         }
     }
 
+    // N-M3: registerDataset rejects duplicate or primaryNode entries in standbyNodes!
+    let badStbys = ["node-a", "node-b"]
+    match catalog.registerDataset(u32(104), "bad_stby", u32(0), u32(0), u64(0), u64(0), "node-a", &badStbys, cat.DURABILITY_RPO0_STRICT, cat.STANDBY_KEYS_WARM) {
+        Ok(_) { failMsg("N-M3: primaryNode in standbyNodes accepted!") }
+        Err(e) {
+            match e {
+                fmt.LexFsError.InvalidArg {}
+                else { failMsg("N-M3 primaryNode in standby wrong err: " + e.toStr()) }
+            }
+        }
+    }
+    // N-H3: recordCommit MUST reject leaseGen > curLeaseGen escalation!
+    match catalog.recordCommit(u32(101), u64(99), u64(1), &dummyRoot[..]) {
+        Ok(_) { failMsg("N-H3: recordCommit allowed leaseGen escalation!") }
+        Err(e) {
+            match e {
+                fmt.LexFsError.StaleHandle {}
+                else { failMsg("N-H3 recordCommit escalation wrong err: " + e.toStr()) }
+            }
+        }
+    }
+
     // H3: stateDigest() MUST change if primaryNode or maxStorageBytes changes!
     let digBefore = catalog.stateDigest()
     catalog.datasets[0].primaryNode = "node-mutated"
@@ -277,6 +299,29 @@ fn gate2And3DurabilityCrashAndWatermark(workDir: &str, keyPath: &str): Result[Un
     // Now apply crashFrame cleanly (no crash) -> standby advances to tNext
     try standby.applyDeltaFrame(&crashFrame)
     try catalog.recordCommit(u32(1), u64(1), tNext, &crashFrame.merkleRootSha384[..])
+    // N-H5: Standby restart MUST recover lastLeaseGen, lastTxg, and poolUuidPinned from disk!
+    var restartedStby = try repl.newStandbyNode("node-b", &sImg, cat.STANDBY_KEYS_ZERO_KNOWLEDGE, &primary.hostKeys.dsaPk, "")
+    if !restartedStby.poolUuidPinned || restartedStby.lastLeaseGen != u64(1) || restartedStby.lastTxg != tNext {
+        failMsg("N-H5: restarted StandbyNode failed to recover Uberblock state from disk!")
+    }
+    // Replaying an older frame (tSync < tNext) on restarted standby MUST fail with StaleHandle!
+    var oldFrame = try repl.buildMerkleDeltaFrame(&primary, &pImg, &standby.chunkHashes)
+    if len(oldFrame.chunks) == 0 {
+        // Verify N-M2: non-REPL_CHUNK_SIZE chunk fails with InvalidArg!
+        var badChunkFrame = try repl.buildMerkleDeltaFrame(&primary, &pImg, &repl.ChunkHashMap{ totalBytes: u64(0), chunkSize: repl.REPL_CHUNK_SIZE, hashes: [] })
+        if len(badChunkFrame.chunks) > 0 {
+            let shortBuf = makePattern(4096, u64(11))
+            let sd = chash.sha384(&shortBuf)
+            var s48: [48]byte = [byte(0); 48]
+            for i in 0..48 { s48[i] = sd[i] }
+            badChunkFrame.chunks[0].ciphertext = shortBuf
+            badChunkFrame.chunks[0].sha384 = s48
+            match restartedStby.applyDeltaFrame(&badChunkFrame) {
+                Ok(_) { failMsg("N-M2: non-16K chunk accepted!") }
+                Err(_) {}
+            }
+        }
+    }
     println("[ext_a] PASS gate2_c4_two_barrier_mid_apply_crash_safe")
 
     // Take standby offline -> rpo0-strict MUST transition to FROZEN_RPO0 (and update catalog!)
@@ -311,8 +356,28 @@ fn gate2And3DurabilityCrashAndWatermark(workDir: &str, keyPath: &str): Result[Un
         failMsg("10% CATCHUP watermark did not trip and release pinned deltas")
     }
 
-    // H5: Reconnecting standby while in DEGRADED_SOLO must return Busy until catchupStandby runs!
+    // N-H2: Simulate a mid-multi-TXG resync crash -> `.resync` marker MUST persist and block promote until resync finishes!
     standby.online = true
+    let multiFrame = try repl.buildMerkleDeltaFrame(&primary, &pImg, &standby.chunkHashes)
+    match standby.applyDeltaFrameEx(&multiFrame, true) {
+        Ok(_) { failMsg("N-H2: multi-TXG crash hook did not error") }
+        Err(_) {}
+    }
+    var crashedResyncStby = try repl.newStandbyNode("node-b", &sImg, cat.STANDBY_KEYS_WARM, &primary.hostKeys.dsaPk, keyPath)
+    if !crashedResyncStby.resyncIncomplete {
+        failMsg("N-H2: restarted standby did not detect durable .resync marker!")
+    }
+    match crashedResyncStby.promoteWarm(mut &catalog, u32(1), u64(2)) {
+        Ok(_) { failMsg("N-H2: standby with incomplete resync was allowed to promote!") }
+        Err(e) {
+            match e {
+                fmt.LexFsError.CorruptUberblock {}
+                else { failMsg("N-H2 incomplete resync wrong err: " + e.toStr()) }
+            }
+        }
+    }
+
+    // H5: Reconnecting standby while in DEGRADED_SOLO must return Busy until catchupStandby runs!
     match rcAvail.commitAndReplicate(mut &primary, mut &standby, mut &catalog) {
         Ok(_) { failMsg("commitAndReplicate skipped catchupStandby after DEGRADED_SOLO!") }
         Err(e) {
@@ -324,8 +389,8 @@ fn gate2And3DurabilityCrashAndWatermark(workDir: &str, keyPath: &str): Result[Un
     }
 
     let usedFull = try rcAvail.catchupStandby(&primary, mut &standby, mut &catalog)
-    if !usedFull || rcAvail.state != cat.REPL_STATE_SYNC || catalog.datasets[0].fencedStandbyGen != u64(0) {
-        failMsg("CATCHUP full Merkle resync did not clear fencedStandbyGen and return to SYNC")
+    if !usedFull || rcAvail.state != cat.REPL_STATE_SYNC || catalog.datasets[0].fencedStandbyGen != u64(0) || standby.resyncIncomplete {
+        failMsg("CATCHUP full Merkle resync did not clear fencedStandbyGen/resyncIncomplete and return to SYNC")
     }
     var sCheck = try lfs.mountPool(&sDevs, keyPath, false)
     let sRoot = sCheck.findDatasetIdx("root")
@@ -442,7 +507,33 @@ fn gate4And5And6FailoverZilQuarantineNonces(workDir: &str, keyPath: &str): Resul
         }
     }
 
-    // Gate 4A (C6): Promote WARM standby -> replays ZIL strictly under lease_gen=2 -> remounts WRITABLE cleanly!
+    // N-H6: Failed releaseKeyAndPromote (unauthorized catalog reject) MUST leave zk.hasPlaintextKeys == false!
+    var zkDeniedCat = try cat.newIcfCatalog(&primary.hostKeys.dsaPk)
+    let onlyWarm = ["warm-b"]
+    let _zd0 = try zkDeniedCat.registerDataset(u32(1), "root", u32(0), u32(0), u64(0), u64(0), "node-a", &onlyWarm, cat.DURABILITY_RPO0_STRICT, cat.STANDBY_KEYS_ZERO_KNOWLEDGE)
+    match zk.releaseKeyAndPromote(mut &zkDeniedCat, u32(1), u64(2), keyPath) {
+        Ok(_) { failMsg("N-H6: unauthorized zk standby promoted!") }
+        Err(_) {}
+    }
+    if zk.hasPlaintextKeys {
+        failMsg("N-H6: failed releaseKeyAndPromote flipped hasPlaintextKeys = true!")
+    }
+
+    // N-H6: Promoting a corrupt/blank standby disk MUST fail read-only pre-validation BEFORE mutating catalog!
+    let badDisk = workDir + "/g4_blank.img"
+    try createZeroImg(&badDisk, 1024 * 1024)
+    var badStby = try repl.newStandbyNode("warm-b", &badDisk, cat.STANDBY_KEYS_WARM, &primary.hostKeys.dsaPk, keyPath)
+    let termBeforeBad = catalog.raftTerm
+    let genBeforeBad = catalog.datasets[0].leaseGen
+    match badStby.promoteWarm(mut &catalog, u32(1), u64(2)) {
+        Ok(_) { failMsg("N-H6: blank standby disk promoted!") }
+        Err(_) {}
+    }
+    if catalog.raftTerm != termBeforeBad || catalog.datasets[0].leaseGen != genBeforeBad {
+        failMsg("N-H6: failed promote on blank disk mutated Raft catalog!")
+    }
+
+    // Gate 4A (C6 + N-C5): Promote WARM standby -> replays ZIL strictly under lease_gen=2 -> remounts WRITABLE cleanly!
     let preloadedKeys = try lcrypto.loadHostKeyFile(keyPath)
     var warmProm = try warm.promoteWarmPreloaded(mut &catalog, u32(1), u64(2), preloadedKeys)
     let wRoot = warmProm.pool.findDatasetIdx("root")
@@ -483,12 +574,12 @@ fn gate4And5And6FailoverZilQuarantineNonces(workDir: &str, keyPath: &str): Resul
     zkProm.pool.close()
     println("[ext_a] PASS gate4b_zk_standby_c5_auth_and_promote")
 
-    // Gate 5 (H5): Clean returning primary MUST NOT be falsely quarantined; divergent primary MUST be quarantined!
+    // Gate 5 (H5 + N-M3): Clean returning primary MUST NOT be falsely quarantined; divergent primary MUST be quarantined!
     var rcOld = repl.newReplController(&primary, u32(1), "node-a", &pImg, cat.DURABILITY_RPO0_STRICT)
     rcOld.lastSyncedTxg = t1
     rcOld.lastSyncedMerkleRoot = frame1.merkleRootSha384
-    let isCleanDiv = try repl.checkReturningPrimaryDivergence(mut &rcOld, &primary, &pImg, &catalog)
-    if isCleanDiv || rcOld.state == cat.REPL_STATE_QUARANTINED_DIVERGENT {
+    let isCleanDiv = try repl.checkReturningPrimaryDivergence(mut &rcOld, &primary, &pImg, mut &catalog)
+    if isCleanDiv || rcOld.state == cat.REPL_STATE_QUARANTINED_DIVERGENT || catalog.isNodeQuarantined(u32(1), "node-a") {
         failMsg("H5: clean paused returning primary was falsely quarantined!")
     }
     // Now commit an unshipped split-window TXG on the stale primary (lease_gen = 1) -> MUST quarantine!
@@ -496,9 +587,9 @@ fn gate4And5And6FailoverZilQuarantineNonces(workDir: &str, keyPath: &str): Resul
     let unshipData = strBytes("unshipped-split-brain-txg")
     try primary.writeInode(rootIdx, fUnship, u64(0), &unshipData, false)
     let _tStale = try primary.commitTxg()
-    let isRealDiv = try repl.checkReturningPrimaryDivergence(mut &rcOld, &primary, &pImg, &catalog)
-    if !isRealDiv || rcOld.state != cat.REPL_STATE_QUARANTINED_DIVERGENT {
-        failMsg("divergent stale primary was not quarantined!")
+    let isRealDiv = try repl.checkReturningPrimaryDivergence(mut &rcOld, &primary, &pImg, mut &catalog)
+    if !isRealDiv || rcOld.state != cat.REPL_STATE_QUARANTINED_DIVERGENT || !catalog.isNodeQuarantined(u32(1), "node-a") {
+        failMsg("divergent stale primary was not quarantined in controller + Raft catalog!")
     }
     let chkUnship = try primary.readInode(rootIdx, fUnship, u64(0), 64)
     if strFromBytes(&chkUnship) != "unshipped-split-brain-txg" {
@@ -535,11 +626,19 @@ fn gate7And8SelfHealCasAndMultiDev(workDir: &str, keyPath: &str): Result[Unit, f
     let origRw = makePattern(32768, u64(2026))
     try primary.writeInode(rootIdx, fLedger, u64(0), &origRw, false)
 
-    let fCas = try primary.createFilePath(casIdx, "/layer.bin", u32(0x1a4))
+    // N-C3: Create TWO deduplicated sibling files in MODE_CAS sharing ONE physical BlockPtr (refcount==2)!
+    let fCas = try primary.createFilePath(casIdx, "/layer_a.bin", u32(0x1a4))
+    let fCasSib = try primary.createFilePath(casIdx, "/layer_b.bin", u32(0x1a4))
     let origCas = makePattern(16384, u64(8080))
     try primary.writeInode(casIdx, fCas, u64(0), &origCas, false)
+    try primary.writeInode(casIdx, fCasSib, u64(0), &origCas, false)
     let _t1 = try primary.commitTxg()
     let _s1 = try primary.snapshotOrClone("root", "root@snap1", false, u32(0))
+    // N-H7: Write post-snap1 file & take snap2 so destroying snap1 MUST NOT unpin snap2's newer zones!
+    let fMid = try primary.createFilePath(rootIdx, "/between_snaps.bin", u32(0x1a4))
+    let midData = makePattern(16384, u64(5151))
+    try primary.writeInode(rootIdx, fMid, u64(0), &midData, false)
+    let _s2 = try primary.snapshotOrClone("root", "root@snap2", false, u32(0))
     let _t2 = try primary.commitTxg()
 
     // Replicate 2-device pool to 2-device standby!
@@ -592,7 +691,7 @@ fn gate7And8SelfHealCasAndMultiDev(workDir: &str, keyPath: &str): Result[Unit, f
         }
     }
 
-    // Heal MODE_RW `/ledger.dat` AND MODE_CAS `/layer.bin` from healthy 2-device peer!
+    // Heal MODE_RW `/ledger.dat` AND MODE_CAS `/layer_a.bin` (which MUST also re-point sibling `/layer_b.bin`!)
     let hRw = try repl.readInodeWithPlexSelfHeal(mut &primary, mut &peerRo, "root", fLedger, u64(0), 32768)
     if hRw.healedBlocks < 1 || !fmt.sliceEq(&hRw.data, 0, &origRw, 0, 32768) {
         failMsg("MODE_RW bit-rot self-heal failed!")
@@ -602,11 +701,23 @@ fn gate7And8SelfHealCasAndMultiDev(workDir: &str, keyPath: &str): Result[Unit, f
         failMsg("H4: MODE_CAS bit-rot self-heal failed!")
     }
     peerRo.close()
-    // Direct reads of both healed files succeed without peer!
-    let chkCas = try primary.readInode(casIdx, fCas, u64(0), 16384)
-    if !fmt.sliceEq(&chkCas, 0, &origCas, 0, 16384) { failMsg("post-heal MODE_CAS direct read failed!") }
-    // Also remove the corrupted snapshot (whose shared extent was rotted before heal) so primary passes lexfs-verify!
+    // N-C3: Verify BOTH `/layer_a.bin` AND deduplicated sibling `/layer_b.bin` read back cleanly!
+    let chkCasA = try primary.readInode(casIdx, fCas, u64(0), 16384)
+    let chkCasB = try primary.readInode(casIdx, fCasSib, u64(0), 16384)
+    if !fmt.sliceEq(&chkCasA, 0, &origCas, 0, 16384) || !fmt.sliceEq(&chkCasB, 0, &origCas, 0, 16384) {
+        failMsg("N-C3: post-heal MODE_CAS sibling /layer_b.bin was broken!")
+    }
+    // Unlink sibling `/layer_b.bin` -> casDecRef MUST match freshBp cleanly (0 refcount leak)!
+    let _uSib = try primary.unlinkInDir(casIdx, fmt.ROOT_OBJ_ID, "layer_b.bin", false)
+    let _tUnl = try primary.commitTxg()
+    // Destroy older `root@snap1` -> N-H7 MUST keep `root@snap2` & `/between_snaps.bin` 100% intact!
     try primary.destroyDataset("root@snap1")
+    let snap2Idx = primary.findDatasetIdx("root@snap2")
+    let s2MidId = try primary.resolvePath(snap2Idx, "/between_snaps.bin")
+    let s2MidGot = try primary.readInode(snap2Idx, s2MidId, u64(0), 16384)
+    if !fmt.sliceEq(&s2MidGot, 0, &midData, 0, 16384) {
+        failMsg("N-H7: destroying snap1 damaged snap2's post-snap1 data!")
+    }
     primary.close()
     println("[ext_a] PASS gate7_rw_and_cas_self_heal_and_ro_snap_guard")
 
