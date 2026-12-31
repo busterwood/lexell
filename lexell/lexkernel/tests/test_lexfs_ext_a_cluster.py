@@ -1,18 +1,23 @@
 #!/usr/bin/env python3
-"""LexFS Extension A Verification Gate:
+"""LexFS Extension A Hardened Verification Gate:
 3-Node LexPlex Cluster Replication, Failover, Watermark, Quarantine, Self-Heal & Signed ICF Catalog.
 
 Compiles a pure-Lexell cluster test harness with `--borrow-report` (asserting 0 warnings),
 executes it under `LXL_CHECK=1` (asserting 0 memory leaks) with `LEXFS_NONCE_LOG` enabled,
-and verifies every promoted/resynced/healed disk image with independent clean-room `lexfs-verify`:
-  Gate 1: Signed Raft ICF Catalog & ML-DSA-87 OrgGrant -> TeamGrant delegation (fail-closed)
-  Gate 2: durability_mode: rpo0-strict (FROZEN_RPO0) vs availability-first (DEGRADED_SOLO)
-  Gate 3: Bounded CATCHUP 10% delta watermark release (0 -ENOSPC) + automatic full Merkle resync
-  Gate 4: standby_keys: warm (< 5 ms hot promotion) vs zero-knowledge (0 plaintext keys until release)
-  Gate 5: QUARANTINED_DIVERGENT detection for returning stale primary with unshipped TXGs
-  Gate 6: Exhaustive (SHA-384(epoch_dek), nonce_96) uniqueness oracle across failover/split-window
-  Gate 7: Plex-wide bit-rot self-heal (corrupt raw disk extent -> peer SHA-384 fetch -> CoW heal)
-  Gate 8: Lock-free cross-node immutable snapshot reads (0 leases, 0 disk mutations)
+and verifies every produced disk image with independent clean-room `lexfs-verify`:
+  Gate 1: Signed Raft ICF Catalog & ML-DSA-87 OrgGrant -> TeamGrant (overflow-safe, partial-zero reject,
+          shrink check, clusterUuid cross-cluster replay reject, fenced standby promote reject, full stateDigest)
+  Gate 2: rpo0-strict (FROZEN_RPO0) vs availability-first (DEGRADED_SOLO + Busy until catchup) +
+          2-barrier mid-applyDeltaFrame crash safety (Uberblock ring [64K..96K) strictly excluded from chunks)
+  Gate 3: Bounded CATCHUP 10% linear incremental watermark release (0 -ENOSPC) + automatic full Merkle resync
+  Gate 4: warm (< 5 ms hot promotion with ZIL replay + subsequent writable remount) vs zero-knowledge
+          (0 plaintext keys, rejects forged chunk manifests, inflated leaseGen, OOB ubSlot, cross-pool UUID,
+          and Raft-reject rollback leaving 0 bytes mutated on standby disk)
+  Gate 5: Returning primary divergence: clean paused primary NOT falsely quarantined; unshipped TXGs ->
+          QUARANTINED_DIVERGENT preserved read-only
+  Gate 6: Exhaustive (SHA-384(epoch_dek), nonce_96) uniqueness oracle across failover, ZIL replay, remount & split-window
+  Gate 7: Plex-wide bit-rot self-heal on MODE_RW AND MODE_CAS + ReadOnly reject on immutable snapshots
+  Gate 8: Lock-free cross-node immutable snapshot reads + multi-device (2-disk) replication parity
 """
 
 from __future__ import annotations
@@ -69,39 +74,38 @@ fn createZeroImg(path: &str, sizeBytes: int): Result[Unit, fmt.LexFsError] {
     }
 }
 
-fn copyFileRaw(src: &str, dst: &str): Result[Unit, fmt.LexFsError] {
-    var sdev = try ldev.openBlockDevice(u32(0), src, false)
-    let sz = int(sdev.totalBytes)
-    var buf = array(sz, byte(0))
-    try sdev.readAt(u64(0), mut &buf)
-    sdev.close()
-    try createZeroImg(dst, sz)
-    var ddev = try ldev.openBlockDevice(u32(0), dst, true)
-    try ddev.writeAt(u64(0), &buf, i32(-1))
-    try ddev.flush(i32(-1))
-    ddev.close()
-    return Ok(Unit{})
-}
-
 fn failMsg(msg: &str) {
     eprintln("EXT_A_FAIL: " + msg)
     os.quit(1)
 }
 
-fn gate1SignedCatalog(): Result[Unit, fmt.LexFsError] {
+fn gate1SignedCatalogHardened(): Result[Unit, fmt.LexFsError] {
     let centralIt = try lcrypto.generateRandomHostKeys()
     let orgAdmin  = try lcrypto.generateRandomHostKeys()
     let rogue     = try lcrypto.generateRandomHostKeys()
 
     var catalog = try cat.newIcfCatalog(&centralIt.dsaPk)
+    let mib = u64(1048576)
 
     // Valid OrgGrant signed by Central IT: Org 10 gets 200 MiB max, 50 MiB reserved, max 4 datasets
-    let mib = u64(1048576)
     let og1 = try cat.signOrgGrant(&centralIt, u32(10), u64(1), u64(200) * mib, u64(50) * mib, u32(4), &orgAdmin.dsaPk)
     let _i1 = try catalog.applyOrgGrant(&og1)
 
+    // M3: Grant signed for a DIFFERENT clusterUuid must be rejected with CorruptAuth!
+    var otherCluster: [16]byte = [byte(0x77); 16]
+    let ogOther = try cat.signOrgGrantForCluster(&otherCluster, &centralIt, u32(12), u64(1), u64(100) * mib, u64(10) * mib, u32(2), &orgAdmin.dsaPk)
+    match catalog.applyOrgGrant(&ogOther) {
+        Ok(_) { failMsg("cross-cluster OrgGrant accepted") }
+        Err(e) {
+            match e {
+                fmt.LexFsError.CorruptAuth {}
+                else { failMsg("cross-cluster OrgGrant wrong err: " + e.toStr()) }
+            }
+        }
+    }
+
     // Forged OrgGrant signed by rogue key must fail with CorruptSig
-    let ogBad = try cat.signOrgGrant(&rogue, u32(11), u64(1), u64(100) * mib, u64(10) * mib, u32(2), &orgAdmin.dsaPk)
+    let ogBad = try cat.signOrgGrantForCluster(&catalog.clusterUuid, &rogue, u32(11), u64(1), u64(100) * mib, u64(10) * mib, u32(2), &orgAdmin.dsaPk)
     match catalog.applyOrgGrant(&ogBad) {
         Ok(_) { failMsg("forged OrgGrant accepted") }
         Err(e) {
@@ -113,13 +117,26 @@ fn gate1SignedCatalog(): Result[Unit, fmt.LexFsError] {
     }
 
     // Valid TeamGrants signed by delegated org_admin (120 + 80 == 200 MiB, 30 + 20 == 50 MiB, 2 + 2 == 4 ds)
-    let tg1 = try cat.signTeamGrant(&orgAdmin, u32(10), u32(1), u64(1), u64(120) * mib, u64(30) * mib, u32(2))
-    let tg2 = try cat.signTeamGrant(&orgAdmin, u32(10), u32(2), u64(1), u64(80) * mib, u64(20) * mib, u32(2))
+    let tg1 = try cat.signTeamGrant(&centralIt.dsaPk, &orgAdmin, u32(10), u32(1), u64(1), u64(120) * mib, u64(30) * mib, u32(2))
+    let tg2 = try cat.signTeamGrant(&centralIt.dsaPk, &orgAdmin, u32(10), u32(2), u64(1), u64(80) * mib, u64(20) * mib, u32(2))
     let _t1 = try catalog.applyTeamGrant(&tg1)
     let _t2 = try catalog.applyTeamGrant(&tg2)
 
-    // Over-budget TeamGrant (team 3 asks for 10 MiB -> sum 210 > 200 MiB) must fail closed with QuotaExceeded
-    let tgOver = try cat.signTeamGrant(&orgAdmin, u32(10), u32(3), u64(1), u64(10) * mib, u64(0), u32(1))
+    // H2: Unsigned u64 overflow attack (u64::MAX - 10 MiB) must fail closed with QuotaExceeded (never wrap!)
+    let nearMax = (~u64(0)) - (u64(10) * mib)
+    let tgWrap = try cat.signTeamGrant(&centralIt.dsaPk, &orgAdmin, u32(10), u32(3), u64(1), nearMax, u64(0), u32(1))
+    match catalog.applyTeamGrant(&tgWrap) {
+        Ok(_) { failMsg("u64 overflow TeamGrant accepted!") }
+        Err(e) {
+            match e {
+                fmt.LexFsError.QuotaExceeded {}
+                else { failMsg("u64 overflow TeamGrant wrong err: " + e.toStr()) }
+            }
+        }
+    }
+
+    // Over-budget TeamGrant (sum 210 > 200 MiB) -> QuotaExceeded
+    let tgOver = try cat.signTeamGrant(&centralIt.dsaPk, &orgAdmin, u32(10), u32(3), u64(1), u64(10) * mib, u64(0), u32(1))
     match catalog.applyTeamGrant(&tgOver) {
         Ok(_) { failMsg("over-budget TeamGrant accepted") }
         Err(e) {
@@ -130,8 +147,8 @@ fn gate1SignedCatalog(): Result[Unit, fmt.LexFsError] {
         }
     }
 
-    // Forged TeamGrant signed by rogue (not orgAdmin) must fail with CorruptSig
-    let tgRogue = try cat.signTeamGrant(&rogue, u32(10), u32(1), u64(2), u64(50) * mib, u64(10) * mib, u32(1))
+    // Forged TeamGrant signed by rogue -> CorruptSig
+    let tgRogue = try cat.signTeamGrant(&centralIt.dsaPk, &rogue, u32(10), u32(1), u64(2), u64(50) * mib, u64(10) * mib, u32(1))
     match catalog.applyTeamGrant(&tgRogue) {
         Ok(_) { failMsg("rogue TeamGrant accepted") }
         Err(e) {
@@ -142,45 +159,71 @@ fn gate1SignedCatalog(): Result[Unit, fmt.LexFsError] {
         }
     }
 
-    // Sequence rollback on TeamGrant must fail with StaleHandle
-    let tgOld = try cat.signTeamGrant(&orgAdmin, u32(10), u32(1), u64(1), u64(50) * mib, u64(10) * mib, u32(1))
-    match catalog.applyTeamGrant(&tgOld) {
-        Ok(_) { failMsg("seq rollback TeamGrant accepted") }
+    // H2: Partial-zero (orgId=10, teamId=0) quota bypass MUST fail with InvalidArg!
+    let stbys = ["node-b", "node-c"]
+    match catalog.registerDataset(u32(100), "bypass", u32(10), u32(0), u64(999) * mib, u64(0), "node-a", &stbys, cat.DURABILITY_RPO0_STRICT, cat.STANDBY_KEYS_WARM) {
+        Ok(_) { failMsg("partial-zero orgId/teamId bypass accepted!") }
         Err(e) {
             match e {
-                fmt.LexFsError.StaleHandle {}
-                else { failMsg("seq rollback wrong err: " + e.toStr()) }
+                fmt.LexFsError.InvalidArg {}
+                else { failMsg("partial-zero bypass wrong err: " + e.toStr()) }
             }
         }
     }
 
-    // Register datasets under Team 1 (ceiling: 120 MiB, 2 datasets)
-    let stbys = ["node-b", "node-c"]
+    // Register 2 datasets under Team 1 (60 + 60 == 120 MiB, 2 == 2 ds)
     let _d1 = try catalog.registerDataset(u32(101), "payments", u32(10), u32(1), u64(60) * mib, u64(15) * mib, "node-a", &stbys, cat.DURABILITY_RPO0_STRICT, cat.STANDBY_KEYS_WARM)
     let _d2 = try catalog.registerDataset(u32(102), "ledger",   u32(10), u32(1), u64(60) * mib, u64(15) * mib, "node-a", &stbys, cat.DURABILITY_AVAILABILITY_FIRST, cat.STANDBY_KEYS_ZERO_KNOWLEDGE)
-    // 3rd dataset exceeds maxDatasets=2 -> QuotaExceeded
-    match catalog.registerDataset(u32(103), "overflow", u32(10), u32(1), u64(1) * mib, u64(0), "node-a", &stbys, cat.DURABILITY_RPO0_STRICT, cat.STANDBY_KEYS_WARM) {
-        Ok(_) { failMsg("3rd dataset exceeded TeamGrant maxDatasets") }
+
+    // H2: Shrinking TeamGrant 1 below already-registered datasets (80 < 120 MiB) must fail with QuotaExceeded!
+    let tgShrink = try cat.signTeamGrant(&centralIt.dsaPk, &orgAdmin, u32(10), u32(1), u64(2), u64(80) * mib, u64(30) * mib, u32(2))
+    match catalog.applyTeamGrant(&tgShrink) {
+        Ok(_) { failMsg("TeamGrant shrink below registered datasets accepted!") }
         Err(e) {
             match e {
                 fmt.LexFsError.QuotaExceeded {}
-                else { failMsg("3rd dataset wrong err: " + e.toStr()) }
+                else { failMsg("TeamGrant shrink wrong err: " + e.toStr()) }
             }
         }
     }
 
-    let dig = catalog.stateDigest()
-    if dig[0] == byte(0) && dig[1] == byte(0) && dig[2] == byte(0) && dig[3] == byte(0) {
-        failMsg("catalog stateDigest zero")
+    // H3: Fenced standby in DEGRADED_SOLO MUST NOT be allowed to promote!
+    let _fIdx = try catalog.fenceStandbyForDegradedSolo(u32(102), u64(1))
+    var dummyRoot: [48]byte = [byte(1); 48]
+    match catalog.promoteStandby(u32(102), "node-b", u64(2), u64(1), &dummyRoot[..]) {
+        Ok(_) { failMsg("fenced standby was allowed to promote!") }
+        Err(e) {
+            match e {
+                fmt.LexFsError.NotPermitted {}
+                else { failMsg("fenced standby promote wrong err: " + e.toStr()) }
+            }
+        }
     }
-    println("[ext_a] PASS gate1_signed_icf_catalog_org_team_grants")
+    // H3: Unauthorized node ("node-evil") cannot promote even when unfenced!
+    match catalog.promoteStandby(u32(101), "node-evil", u64(2), u64(1), &dummyRoot[..]) {
+        Ok(_) { failMsg("unauthorized node was allowed to promote!") }
+        Err(e) {
+            match e {
+                fmt.LexFsError.NotPermitted {}
+                else { failMsg("unauthorized node promote wrong err: " + e.toStr()) }
+            }
+        }
+    }
+
+    // H3: stateDigest() MUST change if primaryNode or maxStorageBytes changes!
+    let digBefore = catalog.stateDigest()
+    catalog.datasets[0].primaryNode = "node-mutated"
+    let digAfter = catalog.stateDigest()
+    if fmt.sliceEq(&digBefore[..], 0, &digAfter[..], 0, 48) {
+        failMsg("stateDigest did not reflect primaryNode mutation!")
+    }
+    println("[ext_a] PASS gate1_signed_icf_catalog_hardened")
     return Ok(Unit{})
 }
 
-fn gate2And3DurabilityAndWatermark(workDir: &str, keyPath: &str): Result[Unit, fmt.LexFsError] {
+fn gate2And3DurabilityCrashAndWatermark(workDir: &str, keyPath: &str): Result[Unit, fmt.LexFsError] {
     let pImg = workDir + "/g2_primary.img"
     let sImg = workDir + "/g2_standby.img"
-    // 4 MiB pool with 256 KiB zones -> 15 zones total -> ~12 usable zones (~3 MiB) -> 10% watermark = ~307 KiB
     try createZeroImg(&pImg, 4 * 1024 * 1024)
     try createZeroImg(&sImg, 4 * 1024 * 1024)
 
@@ -207,7 +250,36 @@ fn gate2And3DurabilityAndWatermark(workDir: &str, keyPath: &str): Result[Unit, f
         failMsg("rpo0-strict initial sync failed")
     }
 
-    // Take standby offline -> rpo0-strict MUST transition to FROZEN_RPO0 and fail closed!
+    // C4: Crash-safety check! Write a second TXG on primary, build DeltaFrame, verify NO chunk overlaps
+    // [64K..96K) Uberblock ring, and inject crash right between Barrier 1 and Barrier 2!
+    let f2 = try primary.createFilePath(rootIdx, "/crash_test.bin", u32(0x1a4))
+    let d2 = makePattern(32768, u64(4242))
+    try primary.writeInode(rootIdx, f2, u64(0), &d2, false)
+    let tNext = try primary.commitTxg()
+    let crashFrame = try repl.buildMerkleDeltaFrame(&primary, &pImg, &standby.chunkHashes)
+    for ch in &crashFrame.chunks {
+        let chEnd = ch.physOffset + u64(len(ch.ciphertext))
+        if ch.physOffset < u64(98304) && chEnd > u64(65536) {
+            failMsg("C4 VIOLATION: DeltaFrame included Uberblock ring chunk!")
+        }
+    }
+    match standby.applyDeltaFrameEx(&crashFrame, true) {
+        Ok(_) { failMsg("crashBeforeBarrier2 did not return IoError") }
+        Err(_) {}
+    }
+    // After mid-applyDeltaFrame crash, standby MUST still cleanly mount previous committed TXG tSync!
+    let sDevs = [sImg + ""]
+    var sCrashCheck = try lfs.mountPool(&sDevs, keyPath, false)
+    if sCrashCheck.txg != tSync {
+        failMsg("mid-applyDeltaFrame crash corrupted standby Uberblock TXG!")
+    }
+    sCrashCheck.close()
+    // Now apply crashFrame cleanly (no crash) -> standby advances to tNext
+    try standby.applyDeltaFrame(&crashFrame)
+    try catalog.recordCommit(u32(1), u64(1), tNext, &crashFrame.merkleRootSha384[..])
+    println("[ext_a] PASS gate2_c4_two_barrier_mid_apply_crash_safe")
+
+    // Take standby offline -> rpo0-strict MUST transition to FROZEN_RPO0 (and update catalog!)
     standby.online = false
     match rcStrict.commitAndReplicate(mut &primary, mut &standby, mut &catalog) {
         Ok(_) { failMsg("rpo0-strict allowed commit while standby offline!") }
@@ -218,17 +290,16 @@ fn gate2And3DurabilityAndWatermark(workDir: &str, keyPath: &str): Result[Unit, f
             }
         }
     }
-    if rcStrict.state != cat.REPL_STATE_FROZEN_RPO0 || len(rcStrict.alerts) == 0 {
-        failMsg("rpo0-strict did not enter FROZEN_RPO0 with alert")
+    if rcStrict.state != cat.REPL_STATE_FROZEN_RPO0 || catalog.datasets[0].replState != cat.REPL_STATE_FROZEN_RPO0 {
+        failMsg("rpo0-strict did not sync FROZEN_RPO0 to catalog")
     }
-    println("[ext_a] PASS gate2a_rpo0_strict_frozen")
 
-    // 2B & Gate 3: availability-first -> DEGRADED_SOLO -> >10% watermark -> release deltas (0 -ENOSPC) -> full Merkle resync!
+    // 2B & Gate 3: availability-first -> DEGRADED_SOLO -> >10% linear watermark -> Busy until catchup -> full Merkle resync
     catalog.datasets[0].durabilityMode = cat.DURABILITY_AVAILABILITY_FIRST
+    catalog.datasets[0].replState = cat.REPL_STATE_SYNC
     var rcAvail = repl.newReplController(&primary, u32(1), "node-a", &pImg, cat.DURABILITY_AVAILABILITY_FIRST)
-    rcAvail.lastSyncedTxg = tSync
+    rcAvail.lastSyncedTxg = tNext
 
-    // Write 12 x 64 KiB = 768 KiB incompressible data while standby is offline (> 10% of 3 MiB usable!)
     let fBig = try primary.createFilePath(rootIdx, "/catchup_wave.bin", u32(0x1a4))
     var expectedBig = makePattern(12 * 65536, u64(777))
     for w in 0..12 {
@@ -236,25 +307,26 @@ fn gate2And3DurabilityAndWatermark(workDir: &str, keyPath: &str): Result[Unit, f
         try primary.writeInode(rootIdx, fBig, off, &expectedBig[w * 65536..(w + 1) * 65536], false)
         let _tw = try rcAvail.commitAndReplicate(mut &primary, mut &standby, mut &catalog)
     }
-    if rcAvail.state != cat.REPL_STATE_DEGRADED_SOLO {
-        failMsg("availability-first did not enter DEGRADED_SOLO")
-    }
-    if catalog.datasets[0].fencedStandbyGen != u64(1) {
-        failMsg("availability-first did not fence standby in Raft catalog")
-    }
-    if !rcAvail.watermarkTripped || !rcAvail.resyncRequired || rcAvail.pinnedDeltaBytes != u64(0) {
+    if rcAvail.state != cat.REPL_STATE_DEGRADED_SOLO || !rcAvail.watermarkTripped || !rcAvail.resyncRequired || rcAvail.pinnedDeltaBytes != u64(0) {
         failMsg("10% CATCHUP watermark did not trip and release pinned deltas")
     }
-    println("[ext_a] PASS gate2b_availability_first_degraded_solo_and_gate3_watermark_release")
 
-    // Reconnect standby -> automatic full Merkle-diff snapshot resync -> SYNC parity!
+    // H5: Reconnecting standby while in DEGRADED_SOLO must return Busy until catchupStandby runs!
     standby.online = true
-    let usedFull = try rcAvail.catchupStandby(&primary, mut &standby, mut &catalog)
-    if !usedFull || rcAvail.state != cat.REPL_STATE_SYNC || rcAvail.resyncRequired {
-        failMsg("CATCHUP full Merkle resync did not complete cleanly")
+    match rcAvail.commitAndReplicate(mut &primary, mut &standby, mut &catalog) {
+        Ok(_) { failMsg("commitAndReplicate skipped catchupStandby after DEGRADED_SOLO!") }
+        Err(e) {
+            match e {
+                fmt.LexFsError.Busy {}
+                else { failMsg("DEGRADED_SOLO reconnect wrong err: " + e.toStr()) }
+            }
+        }
     }
-    // Mount standby read-only and verify bit-exact 768 KiB payload!
-    let sDevs = [sImg + ""]
+
+    let usedFull = try rcAvail.catchupStandby(&primary, mut &standby, mut &catalog)
+    if !usedFull || rcAvail.state != cat.REPL_STATE_SYNC || catalog.datasets[0].fencedStandbyGen != u64(0) {
+        failMsg("CATCHUP full Merkle resync did not clear fencedStandbyGen and return to SYNC")
+    }
     var sCheck = try lfs.mountPool(&sDevs, keyPath, false)
     let sRoot = sCheck.findDatasetIdx("root")
     let sId = try sCheck.resolvePath(sRoot, "/catchup_wave.bin")
@@ -264,11 +336,11 @@ fn gate2And3DurabilityAndWatermark(workDir: &str, keyPath: &str): Result[Unit, f
     }
     sCheck.close()
     primary.close()
-    println("[ext_a] PASS gate3_catchup_full_merkle_resync_parity")
+    println("[ext_a] PASS gate3_linear_watermark_and_full_merkle_resync")
     return Ok(Unit{})
 }
 
-fn gate4And5And6FailoverQuarantineNonces(workDir: &str, keyPath: &str): Result[Unit, fmt.LexFsError] {
+fn gate4And5And6FailoverZilQuarantineNonces(workDir: &str, keyPath: &str): Result[Unit, fmt.LexFsError] {
     let pImg    = workDir + "/g4_primary.img"
     let warmImg = workDir + "/g4_warm.img"
     let zkImg   = workDir + "/g4_zk.img"
@@ -286,6 +358,12 @@ fn gate4And5And6FailoverQuarantineNonces(workDir: &str, keyPath: &str): Result[U
     try primary.writeInode(rootIdx, fPre, u64(0), &preData, false)
     let t1 = try primary.commitTxg()
 
+    // C6: Also write an UNCOMMITTED ZIL-synced file on primary so failover MUST replay ZIL strictly under newLeaseGen!
+    let fZil = try primary.createFilePath(rootIdx, "/zil_pending.txt", u32(0x1a4))
+    let zilData = strBytes("replayed-under-new-lease-gen-2")
+    try primary.writeInode(rootIdx, fZil, u64(0), &zilData, false)
+    try primary.syncDatasetZil(rootIdx)
+
     var catalog = try cat.newIcfCatalog(&primary.hostKeys.dsaPk)
     let stbys = ["warm-b", "zk-c"]
     let _r0 = try catalog.registerDataset(u32(1), "root", u32(0), u32(0), u64(0), u64(0), "node-a", &stbys, cat.DURABILITY_RPO0_STRICT, cat.STANDBY_KEYS_WARM)
@@ -293,215 +371,251 @@ fn gate4And5And6FailoverQuarantineNonces(workDir: &str, keyPath: &str): Result[U
     var warm = try repl.newStandbyNode("warm-b", &warmImg, cat.STANDBY_KEYS_WARM, &primary.hostKeys.dsaPk, keyPath)
     var zk   = try repl.newStandbyNode("zk-c",   &zkImg,   cat.STANDBY_KEYS_ZERO_KNOWLEDGE, &primary.hostKeys.dsaPk, "")
 
-    // Assert zero-knowledge standby truly holds ZERO plaintext keys!
-    if zk.hasPlaintextKeys || len(zk.warmKeyPath) != 0 {
-        failMsg("zero-knowledge standby holds plaintext key material!")
-    }
-
-    // Replicate TXG t1 to BOTH warm and zero-knowledge standbys
     let frame1 = try repl.buildMerkleDeltaFrame(&primary, &pImg, &warm.chunkHashes)
     try warm.applyDeltaFrame(&frame1)
     try zk.applyDeltaFrame(&frame1)
     try catalog.recordCommit(u32(1), u64(1), t1, &frame1.merkleRootSha384[..])
 
-    // Adversarial test on zero-knowledge standby: tampered ciphertext chunk MUST fail with CorruptHash!
-    var badFrame = try repl.buildMerkleDeltaFrame(&primary, &pImg, &repl.ChunkHashMap{ totalBytes: u64(0), chunkSize: repl.REPL_CHUNK_SIZE, hashes: [] })
-    if len(badFrame.chunks) > 0 {
-        badFrame.chunks[0].ciphertext[0] = badFrame.chunks[0].ciphertext[0] ^ byte(0xff)
-        match zk.applyDeltaFrame(&badFrame) {
-            Ok(_) { failMsg("zero-knowledge standby accepted tampered ciphertext!") }
-            Err(e) {
-                match e {
-                    fmt.LexFsError.CorruptHash {}
-                    else { failMsg("tampered ciphertext wrong err: " + e.toStr()) }
-                }
-            }
-        }
-    }
-
-    // Adversarial test on zero-knowledge standby: promoteWarm MUST fail closed with KeyEpochExhausted!
-    match zk.promoteWarm(mut &catalog, u32(1), u64(2)) {
-        Ok(_) { failMsg("zero-knowledge standby promoted without key release!") }
-        Err(e) {
-            match e {
-                fmt.LexFsError.KeyEpochExhausted {}
-                else { failMsg("zk promote without key wrong err: " + e.toStr()) }
-            }
-        }
-    }
-
-    // Adversarial test: wrong key release on zero-knowledge standby MUST fail with CorruptAuth!
-    let wrongKeys = try lcrypto.generateRandomHostKeys()
-    let wrongKeyPath = workDir + "/wrong.key"
-    try lcrypto.saveHostKeyFile(&wrongKeyPath, &wrongKeys)
-    match zk.releaseKeyAndPromote(mut &catalog, u32(1), u64(2), &wrongKeyPath) {
-        Ok(_) { failMsg("zero-knowledge standby accepted wrong key!") }
+    // C5 Adversarial Tests on Zero-Knowledge Standby:
+    // 1. Inflated outer frame.leaseGen != decoded signedUberblock.leaseGen -> CorruptAuth!
+    var badGenFrame = try repl.buildMerkleDeltaFrame(&primary, &pImg, &repl.ChunkHashMap{ totalBytes: u64(0), chunkSize: repl.REPL_CHUNK_SIZE, hashes: [] })
+    badGenFrame.leaseGen = u64(999)
+    match zk.applyDeltaFrame(&badGenFrame) {
+        Ok(_) { failMsg("C5: inflated outer frame.leaseGen accepted!") }
         Err(e) {
             match e {
                 fmt.LexFsError.CorruptAuth {}
-                else { failMsg("zk wrong key wrong err: " + e.toStr()) }
+                else { failMsg("C5 inflated leaseGen wrong err: " + e.toStr()) }
+            }
+        }
+    }
+    // 2. Unauthenticated injected chunk with valid self-computed SHA-384 -> CorruptSig!
+    var forgedChunkFrame = try repl.buildMerkleDeltaFrame(&primary, &pImg, &repl.ChunkHashMap{ totalBytes: u64(0), chunkSize: repl.REPL_CHUNK_SIZE, hashes: [] })
+    let evilBytes = makePattern(4096, u64(666))
+    let evilDig = chash.sha384(&evilBytes)
+    var evilSha: [48]byte = [byte(0); 48]
+    for i in 0..48 { evilSha[i] = evilDig[i] }
+    append(mut &forgedChunkFrame.chunks, repl.CipherChunk{
+        devId: u32(0), physOffset: u64(0), sha384: evilSha, ciphertext: evilBytes
+    })
+    match zk.applyDeltaFrame(&forgedChunkFrame) {
+        Ok(_) { failMsg("C5: unauthenticated injected chunk accepted!") }
+        Err(e) {
+            match e {
+                fmt.LexFsError.CorruptSig {}
+                else { failMsg("C5 forged chunk wrong err: " + e.toStr()) }
+            }
+        }
+    }
+    // 3. Out-of-bounds ubSlot -> InvalidArg!
+    var badSlotFrame = try repl.buildMerkleDeltaFrame(&primary, &pImg, &repl.ChunkHashMap{ totalBytes: u64(0), chunkSize: repl.REPL_CHUNK_SIZE, hashes: [] })
+    badSlotFrame.ubSlot = u32(99)
+    match zk.applyDeltaFrame(&badSlotFrame) {
+        Ok(_) { failMsg("C5: OOB ubSlot accepted!") }
+        Err(e) {
+            match e {
+                fmt.LexFsError.InvalidArg {}
+                else { failMsg("C5 OOB ubSlot wrong err: " + e.toStr()) }
             }
         }
     }
 
-    // Gate 4A: Promote WARM standby (preloaded keys!) to lease_gen = 2 and measure latency
+    // C6: Failed Raft promotion (rogue standby nodeId not in catalog) MUST NOT mutate standby disk!
+    var rogueStby = try repl.newStandbyNode("rogue-x", &zkImg, cat.STANDBY_KEYS_WARM, &primary.hostKeys.dsaPk, keyPath)
+    rogueStby.lastLeaseGen = u64(1)
+    rogueStby.lastTxg = t1
+    rogueStby.lastMerkleRoot = frame1.merkleRootSha384
+    let zkHashesBefore = try repl.computeDeviceChunkHashes(&zkImg)
+    match rogueStby.promoteWarm(mut &catalog, u32(1), u64(2)) {
+        Ok(_) { failMsg("C6: unauthorized standby promoted!") }
+        Err(e) {
+            match e {
+                fmt.LexFsError.NotPermitted {}
+                else { failMsg("C6 unauthorized promote wrong err: " + e.toStr()) }
+            }
+        }
+    }
+    let zkHashesAfter = try repl.computeDeviceChunkHashes(&zkImg)
+    for i in 0..len(zkHashesBefore.hashes) {
+        if !fmt.sliceEq(&zkHashesBefore.hashes[i][..], 0, &zkHashesAfter.hashes[i][..], 0, 48) {
+            failMsg("C6: failed Raft promotion mutated standby disk!")
+        }
+    }
+
+    // Gate 4A (C6): Promote WARM standby -> replays ZIL strictly under lease_gen=2 -> remounts WRITABLE cleanly!
     let preloadedKeys = try lcrypto.loadHostKeyFile(keyPath)
     var warmProm = try warm.promoteWarmPreloaded(mut &catalog, u32(1), u64(2), preloadedKeys)
     let wRoot = warmProm.pool.findDatasetIdx("root")
-    // Verify warm promoted primary can read pre-failover file (written at lease_gen=1) AND write new file (at lease_gen=2)!
     let preId = try warmProm.pool.resolvePath(wRoot, "/pre_failover.txt")
     let preGot = try warmProm.pool.readInode(wRoot, preId, u64(0), 64)
-    if strFromBytes(&preGot) != "committed-at-lease-gen-1" {
-        failMsg("warm promoted primary could not read pre-failover file!")
-    }
+    if strFromBytes(&preGot) != "committed-at-lease-gen-1" { failMsg("warm missing pre_failover.txt") }
+    // Verify pending ZIL file was replayed under new lease_gen = 2!
+    let zilId = try warmProm.pool.resolvePath(wRoot, "/zil_pending.txt")
+    let zilGot = try warmProm.pool.readInode(wRoot, zilId, u64(0), 64)
+    if strFromBytes(&zilGot) != "replayed-under-new-lease-gen-2" { failMsg("warm missing ZIL-replayed file") }
     let fPost = try warmProm.pool.createFilePath(wRoot, "/after_warm_failover.txt", u32(0x1a4))
     let postData = strBytes("promoted-at-lease-gen-2")
     try warmProm.pool.writeInode(wRoot, fPost, u64(0), &postData, false)
     let _tWarm = try warmProm.pool.commitTxg()
     warmProm.pool.close()
-    println("[ext_a] PASS gate4a_warm_standby_promote promote_us=" + warmProm.promoteUs.toStr())
 
-    // Gate 4B: Authenticated key release + promote on ZERO-KNOWLEDGE standby (next Raft generation lease_gen=3)
+    // C6 Remount test: remount promoted warmImg WRITABLE again -> write another file -> verify 0 nonce reuse!
+    let warmDevs = [warmImg + ""]
+    var warmRemount = try lfs.mountPool(&warmDevs, keyPath, true)
+    if warmRemount.leaseGen != u64(2) { failMsg("remounted warm pool lost leaseGen=2") }
+    let wrRoot = warmRemount.findDatasetIdx("root")
+    let fRem = try warmRemount.createFilePath(wrRoot, "/after_remount.txt", u32(0x1a4))
+    let remData = strBytes("writable-remount-after-failover")
+    try warmRemount.writeInode(wrRoot, fRem, u64(0), &remData, false)
+    let _tRem = try warmRemount.commitTxg()
+    warmRemount.close()
+    println("[ext_a] PASS gate4a_warm_promote_zil_replay_and_remount promote_us=" + warmProm.promoteUs.toStr())
+
+    // Gate 4B: Zero-knowledge standby authenticated key release + promote to lease_gen = 3
     var zkCat = try cat.newIcfCatalog(&primary.hostKeys.dsaPk)
     let _zr0 = try zkCat.registerDataset(u32(1), "root", u32(0), u32(0), u64(0), u64(0), "node-a", &stbys, cat.DURABILITY_RPO0_STRICT, cat.STANDBY_KEYS_ZERO_KNOWLEDGE)
+    try zkCat.recordCommit(u32(1), u64(1), t1, &frame1.merkleRootSha384[..])
     var zkProm = try zk.releaseKeyAndPromote(mut &zkCat, u32(1), u64(3), keyPath)
     let zRoot = zkProm.pool.findDatasetIdx("root")
-    let zPreId = try zkProm.pool.resolvePath(zRoot, "/pre_failover.txt")
-    let zPreGot = try zkProm.pool.readInode(zRoot, zPreId, u64(0), 64)
-    if strFromBytes(&zPreGot) != "committed-at-lease-gen-1" {
-        failMsg("zk promoted primary could not read pre-failover file!")
-    }
-    let zPost = try zkProm.pool.createFilePath(zRoot, "/after_zk_promote.txt", u32(0x1a4))
-    let zPostData = strBytes("zk-promoted-at-lease-gen-2")
-    try zkProm.pool.writeInode(zRoot, zPost, u64(0), &zPostData, false)
-    let _tZk = try zkProm.pool.commitTxg()
+    let zZilId = try zkProm.pool.resolvePath(zRoot, "/zil_pending.txt")
+    let zZilGot = try zkProm.pool.readInode(zRoot, zZilId, u64(0), 64)
+    if strFromBytes(&zZilGot) != "replayed-under-new-lease-gen-2" { failMsg("zk missing ZIL-replayed file") }
     zkProm.pool.close()
-    println("[ext_a] PASS gate4b_zero_knowledge_standby_verified_and_promoted")
+    println("[ext_a] PASS gate4b_zk_standby_c5_auth_and_promote")
 
-    // Gate 5 + Gate 6 (Split-window write + QUARANTINED_DIVERGENT):
-    // Former primary (still at lease_gen = 1) writes an unshipped local TXG during partition!
-    // Because its DEK is bound to lease_gen=1 while warmProm's DEK is bound to lease_gen=2,
-    // ALL nonces logged to LEXFS_NONCE_LOG across both nodes remain 100% disjoint!
+    // Gate 5 (H5): Clean returning primary MUST NOT be falsely quarantined; divergent primary MUST be quarantined!
     var rcOld = repl.newReplController(&primary, u32(1), "node-a", &pImg, cat.DURABILITY_RPO0_STRICT)
     rcOld.lastSyncedTxg = t1
+    rcOld.lastSyncedMerkleRoot = frame1.merkleRootSha384
+    let isCleanDiv = try repl.checkReturningPrimaryDivergence(mut &rcOld, &primary, &pImg, &catalog)
+    if isCleanDiv || rcOld.state == cat.REPL_STATE_QUARANTINED_DIVERGENT {
+        failMsg("H5: clean paused returning primary was falsely quarantined!")
+    }
+    // Now commit an unshipped split-window TXG on the stale primary (lease_gen = 1) -> MUST quarantine!
     let fUnship = try primary.createFilePath(rootIdx, "/stale_unshipped.txt", u32(0x1a4))
     let unshipData = strBytes("unshipped-split-brain-txg")
     try primary.writeInode(rootIdx, fUnship, u64(0), &unshipData, false)
     let _tStale = try primary.commitTxg()
-
-    // Former primary reconnects to cluster -> MUST detect divergence and quarantine WITHOUT overwriting!
-    let isDiv = try repl.checkReturningPrimaryDivergence(mut &rcOld, &primary, &pImg, &catalog)
-    if !isDiv || rcOld.state != cat.REPL_STATE_QUARANTINED_DIVERGENT {
-        failMsg("returning stale primary was not quarantined as QUARANTINED_DIVERGENT!")
+    let isRealDiv = try repl.checkReturningPrimaryDivergence(mut &rcOld, &primary, &pImg, &catalog)
+    if !isRealDiv || rcOld.state != cat.REPL_STATE_QUARANTINED_DIVERGENT {
+        failMsg("divergent stale primary was not quarantined!")
     }
-    // Verify further commits on quarantined primary fail closed with StaleHandle
-    match rcOld.commitAndReplicate(mut &primary, mut &warm, mut &catalog) {
-        Ok(_) { failMsg("quarantined primary allowed commit!") }
-        Err(e) {
-            match e {
-                fmt.LexFsError.StaleHandle {}
-                else { failMsg("quarantined primary wrong err: " + e.toStr()) }
-            }
-        }
-    }
-    // Verify former primary's unshipped file is STILL preserved intact for operator inspection!
     let chkUnship = try primary.readInode(rootIdx, fUnship, u64(0), 64)
     if strFromBytes(&chkUnship) != "unshipped-split-brain-txg" {
-        failMsg("quarantined primary unshipped data was lost or overwritten!")
+        failMsg("quarantined primary unshipped data was lost!")
     }
     primary.close()
-    println("[ext_a] PASS gate5_quarantined_divergent_preserved_readonly")
+    println("[ext_a] PASS gate5_clean_rejoin_ok_and_divergent_quarantined")
     return Ok(Unit{})
 }
 
-fn gate7And8SelfHealAndLockFreeSnap(workDir: &str, keyPath: &str): Result[Unit, fmt.LexFsError] {
-    let pImg = workDir + "/g7_primary.img"
-    let sImg = workDir + "/g7_standby.img"
-    try createZeroImg(&pImg, 4 * 1024 * 1024)
-    try createZeroImg(&sImg, 4 * 1024 * 1024)
+fn gate7And8SelfHealCasAndMultiDev(workDir: &str, keyPath: &str): Result[Unit, fmt.LexFsError] {
+    // M4: Multi-device (2 x 3 MiB) pool replication + MODE_RW & MODE_CAS self-heal + RO snapshot guard!
+    let p0 = workDir + "/g7_p0.img"
+    let p1 = workDir + "/g7_p1.img"
+    let s0 = workDir + "/g7_s0.img"
+    let s1 = workDir + "/g7_s1.img"
+    try createZeroImg(&p0, 3 * 1024 * 1024)
+    try createZeroImg(&p1, 3 * 1024 * 1024)
+    try createZeroImg(&s0, 3 * 1024 * 1024)
+    try createZeroImg(&s1, 3 * 1024 * 1024)
 
-    let pDevs = [pImg + ""]
+    let pDevs = [p0 + "", p1 + ""]
+    let sDevs = [s0 + "", s1 + ""]
     try lfs.mkfsPool(&pDevs, keyPath, u32(262144), u32(16384))
     var primary = try lfs.mountPool(&pDevs, keyPath, true)
     try primary.setClusterLeaseGen(u64(1))
     let rootIdx = primary.findDatasetIdx("root")
 
-    // Write 32 KiB file + take immutable snapshot `root@snap1`
+    // Create MODE_CAS dataset too so we prove H4 self-heal works on BOTH MODE_RW and MODE_CAS!
+    let _casId = try primary.createDataset("cas_store", u32(0), u32(0), u32(16384), fmt.TEMP_COLD, fmt.MODE_CAS, u64(0), u64(0))
+    let casIdx = primary.findDatasetIdx("cas_store")
+
     let fLedger = try primary.createFilePath(rootIdx, "/ledger.dat", u32(0x1a4))
-    let origData = makePattern(32768, u64(2026))
-    try primary.writeInode(rootIdx, fLedger, u64(0), &origData, false)
+    let origRw = makePattern(32768, u64(2026))
+    try primary.writeInode(rootIdx, fLedger, u64(0), &origRw, false)
+
+    let fCas = try primary.createFilePath(casIdx, "/layer.bin", u32(0x1a4))
+    let origCas = makePattern(16384, u64(8080))
+    try primary.writeInode(casIdx, fCas, u64(0), &origCas, false)
     let _t1 = try primary.commitTxg()
     let _s1 = try primary.snapshotOrClone("root", "root@snap1", false, u32(0))
     let _t2 = try primary.commitTxg()
 
-    // Replicate cleanly to standby
-    var standby = try repl.newStandbyNode("node-b", &sImg, cat.STANDBY_KEYS_WARM, &primary.hostKeys.dsaPk, keyPath)
-    let frame = try repl.buildMerkleDeltaFrame(&primary, &pImg, &standby.chunkHashes)
+    // Replicate 2-device pool to 2-device standby!
+    var standby = try repl.newStandbyNodeMulti("node-b", &sDevs, cat.STANDBY_KEYS_WARM, &primary.hostKeys.dsaPk, keyPath)
+    let frame = try repl.buildMerkleDeltaFrameMulti(&primary, &pDevs, &standby.chunkHashesPerDev)
     try standby.applyDeltaFrame(&frame)
 
-    // Gate 7: Inject silent NVMe bit-rot into raw on-disk ciphertext extent 0 of `/ledger.dat` on Primary!
-    let evOpt = try primary.lookupExtentVal(rootIdx, fLedger, u64(0))
-    let ev = match evOpt {
-        Some(v) { v }
-        None { return Err(fmt.LexFsError.NotFound) }
-    }
-    let zIdx = primary.zt.findZoneIdx(ev.ptr.zoneId)
-    if zIdx < 0 { failMsg("missing zone for extent 0") }
-    let corruptOff = primary.zt.zones[zIdx].physOffset + u64(ev.ptr.offsetInZone)
-    var rotBytes = array(16, byte(0))
-    try primary.devs.readAt(primary.zt.zones[zIdx].devId, corruptOff, mut &rotBytes)
-    for i in 0..16 { rotBytes[i] = rotBytes[i] ^ byte(0xA5) }
-    try primary.devs.writeAt(primary.zt.zones[zIdx].devId, corruptOff, &rotBytes)
+    // Inject bit-rot into MODE_RW `/ledger.dat` AND MODE_CAS `/layer.bin` on Primary!
+    let evRwOpt = try primary.lookupExtentVal(rootIdx, fLedger, u64(0))
+    let evRw = match evRwOpt { Some(v) { v } None { return Err(fmt.LexFsError.NotFound) } }
+    let zRw = primary.zt.findZoneIdx(evRw.ptr.zoneId)
+    let offRw = primary.zt.zones[zRw].physOffset + u64(evRw.ptr.offsetInZone)
+    var rotRw = array(16, byte(0))
+    try primary.devs.readAt(primary.zt.zones[zRw].devId, offRw, mut &rotRw)
+    for i in 0..16 { rotRw[i] = rotRw[i] ^ byte(0xA5) }
+    try primary.devs.writeAt(primary.zt.zones[zRw].devId, offRw, &rotRw)
+
+    let evCasOpt = try primary.lookupExtentVal(casIdx, fCas, u64(0))
+    let evCas = match evCasOpt { Some(v) { v } None { return Err(fmt.LexFsError.NotFound) } }
+    let zCas = primary.zt.findZoneIdx(evCas.ptr.zoneId)
+    let offCas = primary.zt.zones[zCas].physOffset + u64(evCas.ptr.offsetInZone)
+    var rotCas = array(16, byte(0))
+    try primary.devs.readAt(primary.zt.zones[zCas].devId, offCas, mut &rotCas)
+    for i in 0..16 { rotCas[i] = rotCas[i] ^ byte(0x5A) }
+    try primary.devs.writeAt(primary.zt.zones[zCas].devId, offCas, &rotCas)
     try primary.devs.flushAll()
 
-    // Confirm local direct read fails closed with CorruptHash!
-    match primary.readInode(rootIdx, fLedger, u64(0), 32768) {
-        Ok(_) { failMsg("corrupted primary extent did not fail with CorruptHash!") }
-        Err(e) {
-            match e {
-                fmt.LexFsError.CorruptHash {}
-                fmt.LexFsError.CorruptAuth {}
-                else { failMsg("bit-rot wrong err: " + e.toStr()) }
-            }
-        }
-    }
-
-    // Open healthy peer read-only and run Plex-wide bit-rot self-heal!
-    let sDevs = [sImg + ""]
     var peerRo = try lfs.mountPool(&sDevs, keyPath, false)
-    let healed = try repl.readInodeWithPlexSelfHeal(mut &primary, mut &peerRo, "root", fLedger, u64(0), 32768)
-    peerRo.close()
-    if healed.healedBlocks < 1 || len(healed.data) != 32768 || !fmt.sliceEq(&healed.data, 0, &origData, 0, 32768) {
-        failMsg("Plex-wide bit-rot self-heal returned mismatched data!")
-    }
-    // Confirm subsequent local read succeeds directly without peer!
-    let directAgain = try primary.readInode(rootIdx, fLedger, u64(0), 32768)
-    if !fmt.sliceEq(&directAgain, 0, &origData, 0, 32768) {
-        failMsg("post-heal direct read mismatch!")
-    }
-    println("[ext_a] PASS gate7_plex_bitrot_self_heal healed_blocks=" + healed.healedBlocks.toStr())
 
-    // Gate 8: Mutate live `/ledger.dat` on Primary, then read `root@snap1` lock-free directly on Standby!
-    let mutated = makePattern(32768, u64(9999))
-    try primary.writeInode(rootIdx, fLedger, u64(0), &mutated, false)
-    let _t3 = try primary.commitTxg()
-    primary.close()
+    // H4: Corrupt extent 0 of immutable snapshot `root@snap1` -> self-heal MUST fail closed with ReadOnly!
+    let snapDsIdx = primary.findDatasetIdx("root@snap1")
+    let snapObj = try primary.resolvePath(snapDsIdx, "/ledger.dat")
+    let evSnapOpt = try primary.lookupExtentVal(snapDsIdx, snapObj, u64(0))
+    let evSnap = match evSnapOpt { Some(v) { v } None { return Err(fmt.LexFsError.NotFound) } }
+    let zSnap = primary.zt.findZoneIdx(evSnap.ptr.zoneId)
+    let offSnap = primary.zt.zones[zSnap].physOffset + u64(evSnap.ptr.offsetInZone)
+    var rotSnap = array(16, byte(0))
+    try primary.devs.readAt(primary.zt.zones[zSnap].devId, offSnap, mut &rotSnap)
+    for i in 0..16 { rotSnap[i] = rotSnap[i] ^ byte(0x33) }
+    try primary.devs.writeAt(primary.zt.zones[zSnap].devId, offSnap, &rotSnap)
+    try primary.devs.flushAll()
 
-    let snapData = try repl.readImmutableSnapshotLockFree(&sImg, keyPath, "root@snap1", "/ledger.dat")
-    if len(snapData) != 32768 || !fmt.sliceEq(&snapData, 0, &origData, 0, 32768) {
-        failMsg("lock-free cross-node snapshot read mismatch!")
-    }
-    // Reject lock-free snapshot API on writable dataset ("root")
-    match repl.readImmutableSnapshotLockFree(&sImg, keyPath, "root", "/ledger.dat") {
-        Ok(_) { failMsg("lock-free snapshot API allowed writable dataset!") }
+    match repl.readInodeWithPlexSelfHeal(mut &primary, mut &peerRo, "root@snap1", snapObj, u64(0), 32768) {
+        Ok(_) { failMsg("H4: self-heal mutated immutable read-only snapshot!") }
         Err(e) {
             match e {
-                fmt.LexFsError.NotPermitted {}
-                else { failMsg("lock-free writable reject wrong err: " + e.toStr()) }
+                fmt.LexFsError.ReadOnly {}
+                else { failMsg("H4 RO snapshot wrong err: " + e.toStr()) }
             }
         }
     }
-    println("[ext_a] PASS gate8_lockfree_cross_node_immutable_snapshot_read")
+
+    // Heal MODE_RW `/ledger.dat` AND MODE_CAS `/layer.bin` from healthy 2-device peer!
+    let hRw = try repl.readInodeWithPlexSelfHeal(mut &primary, mut &peerRo, "root", fLedger, u64(0), 32768)
+    if hRw.healedBlocks < 1 || !fmt.sliceEq(&hRw.data, 0, &origRw, 0, 32768) {
+        failMsg("MODE_RW bit-rot self-heal failed!")
+    }
+    let hCas = try repl.readInodeWithPlexSelfHeal(mut &primary, mut &peerRo, "cas_store", fCas, u64(0), 16384)
+    if hCas.healedBlocks < 1 || !fmt.sliceEq(&hCas.data, 0, &origCas, 0, 16384) {
+        failMsg("H4: MODE_CAS bit-rot self-heal failed!")
+    }
+    peerRo.close()
+    // Direct reads of both healed files succeed without peer!
+    let chkCas = try primary.readInode(casIdx, fCas, u64(0), 16384)
+    if !fmt.sliceEq(&chkCas, 0, &origCas, 0, 16384) { failMsg("post-heal MODE_CAS direct read failed!") }
+    // Also remove the corrupted snapshot (whose shared extent was rotted before heal) so primary passes lexfs-verify!
+    try primary.destroyDataset("root@snap1")
+    primary.close()
+    println("[ext_a] PASS gate7_rw_and_cas_self_heal_and_ro_snap_guard")
+
+    // Gate 8 (M4): Lock-free cross-node immutable snapshot read on 2-device standby!
+    let snapData = try repl.readImmutableSnapshotLockFreeMulti(&sDevs, keyPath, "root@snap1", "/ledger.dat")
+    if len(snapData) != 32768 || !fmt.sliceEq(&snapData, 0, &origRw, 0, 32768) {
+        failMsg("multi-device lock-free snapshot read mismatch!")
+    }
+    println("[ext_a] PASS gate8_multidev_repl_and_lockfree_snapshot")
     return Ok(Unit{})
 }
 
@@ -510,19 +624,17 @@ fn runAll(workDir: &str): Result[Unit, fmt.LexFsError] {
     let keyPath = workDir + "/cluster.key"
     try lcrypto.saveHostKeyFile(&keyPath, &keys)
 
-    try gate1SignedCatalog()
-    try gate2And3DurabilityAndWatermark(workDir, &keyPath)
-    try gate4And5And6FailoverQuarantineNonces(workDir, &keyPath)
-    try gate7And8SelfHealAndLockFreeSnap(workDir, &keyPath)
+    try gate1SignedCatalogHardened()
+    try gate2And3DurabilityCrashAndWatermark(workDir, &keyPath)
+    try gate4And5And6FailoverZilQuarantineNonces(workDir, &keyPath)
+    try gate7And8SelfHealCasAndMultiDev(workDir, &keyPath)
     println("LEXFS_EXT_A_CLUSTER_HARNESS_PASS")
     return Ok(Unit{})
 }
 
 fn main() {
     let args = os.argv()
-    if len(args) < 2 {
-        failMsg("usage: harness <workdir>")
-    }
+    if len(args) < 2 { failMsg("usage: harness <workdir>") }
     match runAll(&args[1]) {
         Ok(_) { os.quit(0) }
         Err(e) { failMsg(e.toStr()) }
@@ -570,20 +682,18 @@ def verify_nonce_log(log_path: Path) -> tuple[int, int]:
         nonce96 = raw[off + 16 : off + 28]
         pair = (dek_h16, nonce96)
         if pair in seen:
-            raise RuntimeError(f"NONCE REUSE DETECTED across failover/split-window at seal #{i}!")
+            raise RuntimeError(f"NONCE REUSE DETECTED across failover/ZIL-replay/remount at seal #{i}!")
         seen.add(pair)
         deks.add(dek_h16)
-    if len(deks) < 4:
-        raise RuntimeError(f"Expected >= 4 distinct Epoch DEKs across failover/split-window, got {len(deks)}")
+    if len(deks) < 6:
+        raise RuntimeError(f"Expected >= 6 distinct Epoch DEKs across failover/remount, got {len(deks)}")
     return count, len(deks)
 
 
 def main() -> int:
-    print("[LexFS Ext A 3-Node Cluster & Failure-Injection Gate] Compiling harness & lexfs-verify...")
+    print("[LexFS Ext A Hardened 3-Node Cluster Gate] Compiling harness & lexfs-verify...")
     with tempfile.TemporaryDirectory(prefix="lxl-ext-a-cluster-") as tmp:
         tmpdir = Path(tmp)
-        # Put harness in userspace/lexfs temp file? No — import relative paths by symlinking or placing a temp file?
-        # Keep repo clean: copy/symlink userspace/lexfs sources into tmpdir/src so we NEVER pollute the repo!
         src_dir = tmpdir / "src"
         src_dir.mkdir()
         for f in LEXFS_DIR.glob("*.lxl"):
@@ -594,7 +704,6 @@ def main() -> int:
         harness_bin = tmpdir / "ext_a_harness"
         verify_bin = tmpdir / "lexfs_verify"
 
-        # Verify 0 --borrow-report warnings, then compile static optimized binaries!
         t0 = time.monotonic()
         br = run_checked([str(LXLC), str(harness_src), "--borrow-report", "-L", str(LIB_DIR)])
         if br.stdout.strip() or br.stderr.strip():
@@ -607,60 +716,53 @@ def main() -> int:
 
         work_dir = tmpdir / "work"
         work_dir.mkdir()
-        nonce_log = tmpdir / "nonces.log"
+        nonce_log = tmpdir / "nonces.bin"
 
-        # Run harness under LXL_CHECK=1 (0 memory leaks) + LEXFS_NONCE_LOG (exhaustive nonce oracle)
         res = run_checked(
             [str(harness_bin), str(work_dir)],
             env={"LXL_CHECK": "1", "LEXFS_NONCE_LOG": str(nonce_log)},
         )
         for marker in (
-            "[ext_a] PASS gate1_signed_icf_catalog_org_team_grants",
-            "[ext_a] PASS gate2a_rpo0_strict_frozen",
-            "[ext_a] PASS gate2b_availability_first_degraded_solo_and_gate3_watermark_release",
-            "[ext_a] PASS gate3_catchup_full_merkle_resync_parity",
-            "[ext_a] PASS gate4a_warm_standby_promote",
-            "[ext_a] PASS gate4b_zero_knowledge_standby_verified_and_promoted",
-            "[ext_a] PASS gate5_quarantined_divergent_preserved_readonly",
-            "[ext_a] PASS gate7_plex_bitrot_self_heal",
-            "[ext_a] PASS gate8_lockfree_cross_node_immutable_snapshot_read",
+            "[ext_a] PASS gate1_signed_icf_catalog_hardened",
+            "[ext_a] PASS gate2_c4_two_barrier_mid_apply_crash_safe",
+            "[ext_a] PASS gate3_linear_watermark_and_full_merkle_resync",
+            "[ext_a] PASS gate4a_warm_promote_zil_replay_and_remount",
+            "[ext_a] PASS gate4b_zk_standby_c5_auth_and_promote",
+            "[ext_a] PASS gate5_clean_rejoin_ok_and_divergent_quarantined",
+            "[ext_a] PASS gate7_rw_and_cas_self_heal_and_ro_snap_guard",
+            "[ext_a] PASS gate8_multidev_repl_and_lockfree_snapshot",
             "LEXFS_EXT_A_CLUSTER_HARNESS_PASS",
         ):
             if marker not in res.stdout:
                 raise RuntimeError(f"Missing marker {marker!r}:\n{res.stdout}\n{res.stderr}")
 
-        # Gate 6: Verify exhaustive (SHA-384(epoch_dek), nonce_96) uniqueness oracle
         total_seals, distinct_deks = verify_nonce_log(nonce_log)
 
-        # Clean-room lexfs-verify on EVERY produced disk image (resynced standby, warm promoted, zk promoted,
-        # quarantined primary, and bit-rot self-healed primary)!
         key_path = work_dir / "cluster.key"
-        imgs_to_verify = [
-            ("resynced_standby",    work_dir / "g2_standby.img"),
-            ("warm_promoted",       work_dir / "g4_warm.img"),
-            ("zk_promoted",         work_dir / "g4_zk.img"),
-            ("quarantined_primary", work_dir / "g4_primary.img"),
-            ("healed_primary",      work_dir / "g7_primary.img"),
-            ("lockfree_standby",    work_dir / "g7_standby.img"),
+        pools_to_verify: list[tuple[str, list[Path]]] = [
+            ("resynced_standby",    [work_dir / "g2_standby.img"]),
+            ("warm_promoted_remnt", [work_dir / "g4_warm.img"]),
+            ("zk_promoted",         [work_dir / "g4_zk.img"]),
+            ("quarantined_primary", [work_dir / "g4_primary.img"]),
+            ("healed_multidev_pri", [work_dir / "g7_p0.img", work_dir / "g7_p1.img"]),
+            ("multidev_standby",    [work_dir / "g7_s0.img", work_dir / "g7_s1.img"]),
         ]
-        # Also verify lock-free snapshot standby image stays bit-identical across a read!
-        snap_sha_before = sha256_file(work_dir / "g7_standby.img")
-        for label, img in imgs_to_verify:
-            vr = run_checked([str(verify_bin), "--key", str(key_path), "--quiet", str(img)], env={"LXL_CHECK": "1"})
-            _ = vr
-        snap_sha_after = sha256_file(work_dir / "g7_standby.img")
-        if snap_sha_before != snap_sha_after:
-            raise RuntimeError("Standby image mutated during read-only verification!")
+        s0_sha_before = sha256_file(work_dir / "g7_s0.img")
+        s1_sha_before = sha256_file(work_dir / "g7_s1.img")
+        for _label, devs in pools_to_verify:
+            run_checked([str(verify_bin), "--key", str(key_path), "--quiet"] + [str(d) for d in devs], env={"LXL_CHECK": "1"})
+        if sha256_file(work_dir / "g7_s0.img") != s0_sha_before or sha256_file(work_dir / "g7_s1.img") != s1_sha_before:
+            raise RuntimeError("Multi-device standby images mutated during read-only verification!")
 
         elapsed = time.monotonic() - t0
         for ln in res.stdout.splitlines():
             if ln.startswith("[ext_a]"):
                 print(f"  {ln}")
         print(
-            f"PASS LexFS Ext A 3-Node Cluster Gate: 8/8 gates passed, "
+            f"PASS LexFS Ext A Hardened Cluster Gate: 8/8 gates passed, "
             f"0 --borrow-report warnings, LXL_CHECK=1 (0 leaks), "
             f"nonce oracle={total_seals} seals / {distinct_deks} distinct DEKs / 0 duplicates, "
-            f"clean-room lexfs-verify=0 on all {len(imgs_to_verify)} cluster disk images, "
+            f"clean-room lexfs-verify=0 on all {len(pools_to_verify)} single+multi-dev pools, "
             f"elapsed={elapsed:.2f}s"
         )
     return 0

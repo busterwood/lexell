@@ -4,26 +4,14 @@ Ring-0 `lease_expiry_tsc` NVMe / VirtIO-Blk / LexRing DMA Fencing (`SYS_LEXELL_B
 
 Verifies on live QEMU q35 + intel-iommu + NVMe (/dev/nvme0n1) + VirtIO-Blk (/dev/vda) (-smp 2):
   1. Unarmed writes succeed; `ARM_RENEW` sets monotonic `lease_gen_64` and `expiry_tsc` with
-     NVMe command-timeout guard band subtraction (`guardBandMs`).
-  2. Regressive `lease_gen_64` and `guardBandMs >= durationMs` fail closed with `-ESTALE` (116);
-     `BLK_LEASE_F_STRICT_GEN` rejects same-gen renewals while normal renewals allow same-gen.
-  3. Host-observable `SIGSTOP` split-brain freeze gate:
-       - Writer child inherits/arms `gen=3` lease, writes valid sentinel `0xAA` to LBA 0 on
-         both `/dev/nvme0n1` and `/dev/vda`, signals parent, and gets frozen by `SIGSTOP`.
-       - Parent waits well past `expiry_tsc` and resumes child with `SIGCONT`.
-       - Stale writer attempts mutating I/O on EVERY Ring-0 storage path:
-           (a) `pwrite` on `/dev/nvme0n1` & `/dev/vda`
-           (b) `write` on `/dev/nvme0n1`
-           (c) `SYS_LEXELL_BLK_BATCH` write on `/dev/nvme0n1` & `/dev/vda`
-           (d) `BLKDISCARD` on `/dev/nvme0n1`
-           (e) `lexring` `LXL_OP_BLK_WRITE_4K` on NVMe (`LXL_HANDLE_NVME`) & VirtIO (`0`)
-         ALL 8 fail closed with `-ESTALE` (`-116`) before ringing any hardware doorbell;
-         read-only `pread` and `LXL_OP_BLK_READ_4K` still succeed; `QUERY` reports
-         `armed=1, fenced=1, fencedWrites >= 8`.
-       - Host disk image verification proves LBA 0 has `0xAA` and LBAs 1..15 are 100% zero
-         (zero stale `0xDE` bytes landed on flash).
-  4. `REVOKE` fences immediately; `DISARM` enforces matching `lease_gen` and restores clean unmount;
-     `SANDBOX_NO_HW` blocks `SYS_LEXELL_BLK_LEASE` with `-EPERM`.
+     NVMe command-timeout guard band subtraction (`guardBandMs`), `BLK_LEASE_F_ABS_TSC` horizon cap,
+     unknown-flag `-EINVAL`, and monotonic high-water `lease_gen` preservation across `DISARM`.
+  2. Mid-stream primary stall past `expiry_tsc` fences ALL Ring-0 write paths (`pwrite`, `write`,
+     `writev`, `SYS_LEXELL_BLK_BATCH`, `BLKDISCARD`, `lexring` NVMe & VirtIO) with `-ESTALE` (116),
+     leaving 0 stale bytes on host flash images while reads still succeed.
+  3. Fork inheritance, `REVOKE`, `DISARM`, `SANDBOX_NO_HW`, `SANDBOX_NO_RAW_DEV`, and non-root `-EPERM`.
+  4. SMP AP-Core 1 pthread gate: AP-core `ARM_RENEW`/`REVOKE`/`DISARM` leader proxying, AP-core
+     proxied `write`/`writev`/`BLKDISCARD` fencing (`-ESTALE`), and AP-core `fork()` lease inheritance.
   5. Exact PMM leak gate: `live_pages(test) == live_pages(baseline)` (0 leaked frames).
 """
 
@@ -52,13 +40,17 @@ FENCING_TEST_C = r"""
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -79,6 +71,7 @@ FENCING_TEST_C = r"""
 #define BLK_LEASE_F_STRICT_GEN 4UL
 
 #define SANDBOX_NO_HW          1UL
+#define SANDBOX_NO_RAW_DEV     8UL
 
 #define LXL_OP_BLK_READ_4K     1U
 #define LXL_OP_BLK_WRITE_4K    2U
@@ -235,11 +228,30 @@ int main(void) {
     }
     // Non-strict heartbeat renewal gen=2 must succeed
     if (raw_blk_lease(BLK_LEASE_OP_ARM_RENEW, 250, 2, 0) != 0) fail("heartbeat renew gen=2");
-    // Disarm parent before spawning SIGSTOP child test
+    // Disarm parent before spawning stall child test
     if (raw_blk_lease(BLK_LEASE_OP_DISARM, 1, 0, 0) != -1 || errno != ESTALE) {
         fail("disarm with wrong gen must return -ESTALE");
     }
     if (raw_blk_lease(BLK_LEASE_OP_DISARM, 2, 0, 0) != 0) fail("disarm gen=2");
+    // Monotonic high-water leaseGen MUST persist across DISARM (regression to gen=1 rejected!)
+    errno = 0;
+    if (raw_blk_lease(BLK_LEASE_OP_ARM_RENEW, 250, 1, 0) != -1 || errno != ESTALE) {
+        fail("post-disarm regression to gen=1 must return -ESTALE");
+    }
+    // Unknown flag bits in a4 must fail with -EINVAL
+    errno = 0;
+    if (raw_blk_lease(BLK_LEASE_OP_ARM_RENEW, 250, 3, 1UL) != -1 || errno != EINVAL) {
+        fail("unknown low flag bit must return -EINVAL");
+    }
+    errno = 0;
+    if (raw_blk_lease(BLK_LEASE_OP_ARM_RENEW, 250, 3, (1ULL << 32)) != -1 || errno != EINVAL) {
+        fail("unknown high flag bit must return -EINVAL");
+    }
+    // ABS_TSC exceeding 1-hour horizon must fail with -EINVAL
+    errno = 0;
+    if (raw_blk_lease(BLK_LEASE_OP_ARM_RENEW, UINT64_MAX, 3, BLK_LEASE_F_ABS_TSC) != -1 || errno != EINVAL) {
+        fail("unbounded ABS_TSC must return -EINVAL");
+    }
     printf("[lease_fence] PASS phase1_arm_monotonic_guardband\n");
     fflush(stdout);
 
@@ -389,21 +401,139 @@ int main(void) {
     if (raw_blk_lease(BLK_LEASE_OP_DISARM, 10, 0, 0) != 0) fail("parent disarm gen=10");
     if (pwrite(nv_fd, pg_ok, 4096, 65536) != 4096) fail("post-disarm nvme pwrite failed");
 
-    // Sandbox child: SANDBOX_NO_HW blocks SYS_LEXELL_BLK_LEASE with -EPERM
+    // Sandbox child: SANDBOX_NO_HW and SANDBOX_NO_RAW_DEV both block SYS_LEXELL_BLK_LEASE with -EPERM
     pid_t sb = fork();
     if (sb < 0) fail("fork sandbox");
     if (sb == 0) {
-        if (syscall(SYS_LEXELL_SET_SANDBOX, SANDBOX_NO_HW) != 0) fail("set sandbox");
+        if (syscall(SYS_LEXELL_SET_SANDBOX, SANDBOX_NO_HW) != 0) fail("set sandbox NO_HW");
         errno = 0;
-        if (raw_blk_lease(BLK_LEASE_OP_ARM_RENEW, 100, 1, 0) != -1 || errno != EPERM) {
+        if (raw_blk_lease(BLK_LEASE_OP_ARM_RENEW, 100, 11, 0) != -1 || errno != EPERM) {
             fail("SANDBOX_NO_HW did not block SYS_LEXELL_BLK_LEASE");
         }
         _exit(0);
     }
     if (waitpid(sb, &status, 0) != sb || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-        fail("sandbox child failed");
+        fail("sandbox NO_HW child failed");
+    }
+    pid_t sb2 = fork();
+    if (sb2 < 0) fail("fork sandbox2");
+    if (sb2 == 0) {
+        if (syscall(SYS_LEXELL_SET_SANDBOX, SANDBOX_NO_RAW_DEV) != 0) fail("set sandbox NO_RAW_DEV");
+        errno = 0;
+        if (raw_blk_lease(BLK_LEASE_OP_ARM_RENEW, 100, 11, 0) != -1 || errno != EPERM) {
+            fail("SANDBOX_NO_RAW_DEV did not block SYS_LEXELL_BLK_LEASE");
+        }
+        _exit(0);
+    }
+    if (waitpid(sb2, &status, 0) != sb2 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fail("sandbox NO_RAW_DEV child failed");
+    }
+    // Unprivileged child (uid=1000) must get -EPERM
+    pid_t unp = fork();
+    if (unp < 0) fail("fork unpriv");
+    if (unp == 0) {
+        if (setuid(1000) != 0) fail("setuid 1000");
+        errno = 0;
+        if (raw_blk_lease(BLK_LEASE_OP_ARM_RENEW, 100, 11, 0) != -1 || errno != EPERM) {
+            fail("non-root caller was not blocked with -EPERM");
+        }
+        _exit(0);
+    }
+    if (waitpid(unp, &status, 0) != unp || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fail("unpriv child failed");
     }
     printf("[lease_fence] PASS phase3_revoke_fork_inherit_disarm_sandbox\n");
+
+    // Phase 4: SMP AP-Core 1 pthread gate (C1, C2, C3, M1)
+    // Spawns a worker thread on AP Core 1 sharing fdTableL0Phys with Core 0 leader!
+    struct ap_ctx {
+        int nv_fd;
+        int vt_fd;
+        uint8_t *pg_bad;
+        int ran_cpu;
+        pid_t ap_child;
+        int ok;
+    } ctx = { nv_fd, vt_fd, pg_bad, -1, -1, 0 };
+
+    void *ap_worker(void *arg) {
+        struct ap_ctx *c = (struct ap_ctx *)arg;
+        c->ran_cpu = sched_getcpu();
+        // C2: ARM_RENEW & REVOKE from AP Core 1 must proxy to leaderCore (Core 0)!
+        if (raw_blk_lease(BLK_LEASE_OP_ARM_RENEW, 5000, 20, 0) != 0) { fprintf(stderr, "[ap] arm failed errno=%d\n", errno); return NULL; }
+        struct blk_lease_query q_ap;
+        memset(&q_ap, 0, sizeof(q_ap));
+        if (raw_blk_lease(BLK_LEASE_OP_QUERY, (uint64_t)(uintptr_t)&q_ap, 0, 0) != 0) { fprintf(stderr, "[ap] query failed errno=%d\n", errno); return NULL; }
+        if (q_ap.armed != 1 || q_ap.lease_gen != 20) { fprintf(stderr, "[ap] bad query armed=%u gen=%llu\n", q_ap.armed, (unsigned long long)q_ap.lease_gen); return NULL; }
+
+        if (raw_blk_lease(BLK_LEASE_OP_REVOKE, 0, 0, 0) != 0) { fprintf(stderr, "[ap] revoke failed errno=%d\n", errno); return NULL; }
+
+        // C1: AP-core proxied write, writev, virtio write, and BLKDISCARD MUST ALL fail with -ESTALE!
+        if (lseek(c->nv_fd, 16384, SEEK_SET) != 16384) { fprintf(stderr, "[ap] lseek nv failed errno=%d\n", errno); return NULL; }
+        errno = 0;
+        if (write(c->nv_fd, c->pg_bad, 4096) != -1 || errno != ESTALE) { fprintf(stderr, "[ap] nv write not ESTALE errno=%d\n", errno); return NULL; }
+
+        struct iovec iov = { c->pg_bad, 4096 };
+        errno = 0;
+        if (writev(c->nv_fd, &iov, 1) != -1 || errno != ESTALE) { fprintf(stderr, "[ap] nv writev not ESTALE errno=%d\n", errno); return NULL; }
+
+        if (lseek(c->vt_fd, 16384, SEEK_SET) != 16384) { fprintf(stderr, "[ap] lseek vt failed errno=%d\n", errno); return NULL; }
+        errno = 0;
+        if (write(c->vt_fd, c->pg_bad, 4096) != -1 || errno != ESTALE) { fprintf(stderr, "[ap] vt write not ESTALE errno=%d\n", errno); return NULL; }
+
+        uint64_t drange[2] = { 0, 4096 };
+        errno = 0;
+        if (ioctl(c->nv_fd, BLKDISCARD, drange) != -1 || errno != ESTALE) { fprintf(stderr, "[ap] BLKDISCARD not ESTALE errno=%d\n", errno); return NULL; }
+
+        // C3: fork() from AP-core non-leader thread MUST inherit the fenced lease!
+        volatile int *ap_shm = (volatile int *)mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        if (ap_shm == MAP_FAILED) { fprintf(stderr, "[ap] mmap failed\n"); return NULL; }
+        *ap_shm = 0;
+        pid_t ap_child = fork();
+        if (ap_child < 0) { fprintf(stderr, "[ap] fork failed errno=%d\n", errno); munmap((void *)ap_shm, 4096); return NULL; }
+        if (ap_child == 0) {
+            int cfd = open("/dev/nvme0n1", O_RDWR);
+            int pass = 0;
+            if (cfd >= 0) {
+                errno = 0;
+                ssize_t wr = pwrite(cfd, c->pg_bad, 4096, 20480);
+                if (wr == -1 && errno == ESTALE) pass = 1;
+                close(cfd);
+            }
+            __sync_synchronize();
+            *ap_shm = pass ? 1 : 2;
+            _exit(pass ? 0 : 2);
+        }
+        for (int tries = 0; tries < 500 && *ap_shm == 0; tries++) {
+            sleep_ms(2);
+            __sync_synchronize();
+        }
+        int child_res = *ap_shm;
+        munmap((void *)ap_shm, 4096);
+        if (child_res != 1) {
+            fprintf(stderr, "[ap] ap_child did not inherit fence (res=%d)\n", child_res);
+            return NULL;
+        }
+        c->ap_child = ap_child;
+
+        // C2: DISARM from AP Core 1 must clear Core 0's lease!
+        if (raw_blk_lease(BLK_LEASE_OP_DISARM, 20, 0, 0) != 0) { fprintf(stderr, "[ap] disarm failed errno=%d\n", errno); return NULL; }
+        c->ok = 1;
+        return NULL;
+    }
+
+    pthread_t th;
+    if (pthread_create(&th, NULL, ap_worker, &ctx) != 0) fail("pthread_create AP worker");
+    if (pthread_join(th, NULL) != 0) fail("pthread_join AP worker");
+    if (!ctx.ok) fail("AP worker fencing gate failed");
+    if (ctx.ap_child > 0) {
+        int st = 0;
+        (void)waitpid(ctx.ap_child, &st, WNOHANG);
+    }
+    // Confirm Core 0 leader sees gen=20, armed=0 after AP-core ARM->REVOKE->DISARM
+    memset(&q, 0, sizeof(q));
+    if (raw_blk_lease(BLK_LEASE_OP_QUERY, (uint64_t)(uintptr_t)&q, 0, 0) != 0) fail("post-AP query");
+    if (q.armed != 0 || q.lease_gen != 20) fail("Core 0 did not observe AP-proxied lease mutations");
+    printf("[lease_fence] PASS phase4_ap_core_proxy_writev_discard_fork_inherit cpu=%d\n", ctx.ran_cpu);
     printf("LEXFS_EXT_A_FENCING_KVM_PASS\n");
     fflush(stdout);
     close(vt_fd);
@@ -505,7 +635,7 @@ def main() -> int:
             boot_dir.mkdir(parents=True, exist_ok=True)
             shutil.copy2(kernel_elf, boot_dir / "kernel.elf")
             elf_path = boot_dir / f"{cmdline}.elf"
-            run_checked([MUSL_GCC, "-static", "-O2", str(src), "-o", str(elf_path)])
+            run_checked([MUSL_GCC, "-static", "-O2", "-pthread", str(src), "-o", str(elf_path)])
             (boot_dir / "limine.conf").write_text(
                 "timeout: 0\n\n"
                 "/LexellKernel\n"
@@ -536,6 +666,7 @@ def main() -> int:
             "[lease_fence] PASS phase1_arm_monotonic_guardband",
             "[lease_fence] PASS phase2_stall_all_8_paths_fenced",
             "[lease_fence] PASS phase3_revoke_fork_inherit_disarm_sandbox",
+            "[lease_fence] PASS phase4_ap_core_proxy_writev_discard_fork_inherit",
             "LEXFS_EXT_A_FENCING_KVM_PASS",
             "[core 0] process exited cleanly with status 0",
         ):
