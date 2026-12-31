@@ -43,6 +43,18 @@ pub type SharedFileMap = extern value record {
 
 pub const FILE_RO_SLOTS: int = 255 // 255 slots per core (1..255) in one 4 KiB page (16 B each)
 
+pub const BLK_LEASE_SLOTS: int = 256 // 256 TCB slots per core in one order-1 (8 KiB) table (32 B each)
+
+pub type BlkLeaseSlot = extern value record {
+    pub expiryTsc: u64
+    pub leaseGen: u64
+    pub fencedWrites: u64
+    pub armed: byte
+    pub pad0: byte
+    pub pad1: u16
+    pub pad2: u32
+}
+
 pub type FileRoObj = extern value record {
     pub ino64: u64
     pub datasetId: u32
@@ -53,6 +65,164 @@ pub type FileRoObj = extern value record {
 
 pub fn emptyFileRoObj(): FileRoObj {
     return FileRoObj{ ino64: 0, datasetId: 0, lid: 0, ownerCore: 0, ownerSlot: 0 }
+}
+
+fn emptyBlkLeaseSlot(): BlkLeaseSlot {
+    return BlkLeaseSlot{ expiryTsc: 0, leaseGen: 0, fencedWrites: 0, armed: 0, pad0: 0, pad1: 0, pad2: 0 }
+}
+
+fn resolveBlkLeaseOwner(core: &tcb.CoreLocal, idx: int, outCore: mut &int, outSlot: mut &int) {
+    let l0 = core.tcbPtrRo(idx)[0].fdTableL0Phys
+    let lCore = int(core.tcbPtrRo(idx)[0].leaderCore)
+    if l0 != 0 && lCore != int(core.coreId) && core.dynArenaBase != 0 && lCore >= 0 && lCore < tcb.MAX_CORES {
+        outCore = lCore
+        outSlot = int(core.tcbPtrRo(idx)[0].fdLeaderIdx)
+        return
+    }
+    outCore = int(core.coreId)
+    outSlot = core.fdOwner(idx)
+}
+
+pub fn armBlkLease(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int,
+    expiryTsc: u64, leaseGen: u64, allowGenEq: bool
+): i32 {
+    if core.coldVa == 0 { return -5 }
+    let owner = core.fdOwner(idx)
+    if owner < 0 || owner >= BLK_LEASE_SLOTS { return -22 }
+    var tblPhys = ofRo(core)[0].blkLeaseTblPhys
+    if tblPhys == 0 {
+        match core.pool.allocOrderZeroed(pm, 1) {
+            Some(p) {
+                arch.storeReleaseU64(mut &of(core)[0].blkLeaseTblPhys, p)
+                tblPhys = p
+            }
+            None { return -12 }
+        }
+    }
+    let slots = pm.sliceMut[BlkLeaseSlot](tblPhys, BLK_LEASE_SLOTS)
+    let curGen = slots[owner].leaseGen
+    if slots[owner].armed != 0 {
+        if leaseGen < curGen || (!allowGenEq && leaseGen <= curGen) {
+            return -116 // -ESTALE: monotonic lease_gen_64 regression rejected
+        }
+    }
+    slots[owner].leaseGen = leaseGen
+    slots[owner].armed = byte(1)
+    arch.storeReleaseU64(mut &slots[owner].expiryTsc, expiryTsc)
+    return 0
+}
+
+pub fn revokeBlkLease(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int): i32 {
+    if core.coldVa == 0 { return -5 }
+    let owner = core.fdOwner(idx)
+    if owner < 0 || owner >= BLK_LEASE_SLOTS { return -22 }
+    var tblPhys = ofRo(core)[0].blkLeaseTblPhys
+    if tblPhys == 0 {
+        match core.pool.allocOrderZeroed(pm, 1) {
+            Some(p) {
+                arch.storeReleaseU64(mut &of(core)[0].blkLeaseTblPhys, p)
+                tblPhys = p
+            }
+            None { return -12 }
+        }
+    }
+    let slots = pm.sliceMut[BlkLeaseSlot](tblPhys, BLK_LEASE_SLOTS)
+    slots[owner].armed = byte(1)
+    arch.storeReleaseU64(mut &slots[owner].expiryTsc, u64(1))
+    return 0
+}
+
+pub fn disarmBlkLease(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int) {
+    if core.coldVa == 0 { return }
+    let owner = core.fdOwner(idx)
+    if owner < 0 || owner >= BLK_LEASE_SLOTS { return }
+    let tblPhys = ofRo(core)[0].blkLeaseTblPhys
+    if tblPhys == 0 { return }
+    let slots = pm.sliceMut[BlkLeaseSlot](tblPhys, BLK_LEASE_SLOTS)
+    slots[owner].armed = byte(0)
+    arch.storeReleaseU64(mut &slots[owner].expiryTsc, u64(0))
+}
+
+pub fn getBlkLeaseDeadline(
+    core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int,
+    outArmed: mut &bool, outExpiryTsc: mut &u64
+) {
+    outArmed = false
+    outExpiryTsc = u64(0)
+    if idx < 0 || idx >= int(core.tcbCap) { return }
+    var ownerCore = 0
+    var ownerSlot = 0
+    resolveBlkLeaseOwner(core, idx, mut &ownerCore, mut &ownerSlot)
+    if ownerSlot < 0 || ownerSlot >= BLK_LEASE_SLOTS { return }
+    var tblPhys: u64 = 0
+    if ownerCore == int(core.coreId) {
+        if core.coldVa == 0 { return }
+        tblPhys = arch.loadAcquireU64(&ofRo(core)[0].blkLeaseTblPhys)
+    } else if core.dynArenaBase != 0 && ownerCore >= 0 && ownerCore < tcb.MAX_CORES {
+        let rc = core.remoteCoreRo(ownerCore)
+        if rc[0].coldVa == 0 { return }
+        tblPhys = arch.loadAcquireU64(&ofRo(&rc[0])[0].blkLeaseTblPhys)
+    }
+    if tblPhys == 0 { return }
+    let slots = pm.sliceMut[BlkLeaseSlot](tblPhys, BLK_LEASE_SLOTS)
+    if slots[ownerSlot].armed == 0 { return }
+    outArmed = true
+    outExpiryTsc = arch.loadAcquireU64(&slots[ownerSlot].expiryTsc)
+}
+
+pub fn addBlkLeaseFencedWrites(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int, delta: u64) {
+    if delta == 0 || core.coldVa == 0 || idx < 0 || idx >= int(core.tcbCap) { return }
+    var ownerCore = 0
+    var ownerSlot = 0
+    resolveBlkLeaseOwner(core, idx, mut &ownerCore, mut &ownerSlot)
+    if ownerCore != int(core.coreId) || ownerSlot < 0 || ownerSlot >= BLK_LEASE_SLOTS { return }
+    let tblPhys = ofRo(core)[0].blkLeaseTblPhys
+    if tblPhys == 0 { return }
+    let slots = pm.sliceMut[BlkLeaseSlot](tblPhys, BLK_LEASE_SLOTS)
+    slots[ownerSlot].fencedWrites = slots[ownerSlot].fencedWrites +% delta
+}
+
+pub fn isBlkWriteLeaseFenced(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int): bool {
+    var armed = false
+    var expiry: u64 = 0
+    getBlkLeaseDeadline(core, pm, idx, mut &armed, mut &expiry)
+    if !armed { return false }
+    if arch.rdtsc() >= expiry {
+        addBlkLeaseFencedWrites(core, pm, idx, u64(1))
+        return true
+    }
+    return false
+}
+
+pub fn queryBlkLease(
+    core: &tcb.CoreLocal, pm: arch.PhysMapper, idx: int,
+    outArmed: mut &u32, outFenced: mut &u32, outGen: mut &u64, outExpiry: mut &u64, outFencedWrites: mut &u64
+) {
+    outArmed = 0; outFenced = 0; outGen = 0; outExpiry = 0; outFencedWrites = 0
+    if idx < 0 || idx >= int(core.tcbCap) { return }
+    var ownerCore = 0
+    var ownerSlot = 0
+    resolveBlkLeaseOwner(core, idx, mut &ownerCore, mut &ownerSlot)
+    if ownerSlot < 0 || ownerSlot >= BLK_LEASE_SLOTS { return }
+    var tblPhys: u64 = 0
+    if ownerCore == int(core.coreId) {
+        if core.coldVa == 0 { return }
+        tblPhys = arch.loadAcquireU64(&ofRo(core)[0].blkLeaseTblPhys)
+    } else if core.dynArenaBase != 0 && ownerCore >= 0 && ownerCore < tcb.MAX_CORES {
+        let rc = core.remoteCoreRo(ownerCore)
+        if rc[0].coldVa == 0 { return }
+        tblPhys = arch.loadAcquireU64(&ofRo(&rc[0])[0].blkLeaseTblPhys)
+    }
+    if tblPhys == 0 { return }
+    let s = pm.sliceMut[BlkLeaseSlot](tblPhys, BLK_LEASE_SLOTS)[ownerSlot]
+    outArmed = u32(s.armed)
+    outGen = s.leaseGen
+    outExpiry = arch.loadAcquireU64(&pm.sliceMut[BlkLeaseSlot](tblPhys, BLK_LEASE_SLOTS)[ownerSlot].expiryTsc)
+    outFencedWrites = s.fencedWrites
+    if s.armed != 0 && arch.rdtsc() >= outExpiry {
+        outFenced = 1
+    }
 }
 
 // Core 0's VIP publication in flight (kernel/vippub.lxl).
@@ -137,6 +307,7 @@ pub type CoreColdState = extern value record {
     pub nvmePrpCleanupPhys: u64
     pub blkBFlushes: u64
     pub fileRoTblPhys: u64
+    pub blkLeaseTblPhys: u64
     pub vfioExtraClaimedBdfs: [24]u16
 }
 
@@ -981,6 +1152,9 @@ pub fn lexfsOpenInoMarkUnlinked(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, l
 pub fn clearTaskAux(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, slot: int) {
     clearCredAux(core, pm, slot)
     if core.coldVa == 0 || slot < 0 || slot >= tcb.MAX_TCBS_LIMIT { return }
+    if slot < BLK_LEASE_SLOTS && ofRo(core)[0].blkLeaseTblPhys != 0 {
+        pm.sliceMut[BlkLeaseSlot](ofRo(core)[0].blkLeaseTblPhys, BLK_LEASE_SLOTS)[slot] = emptyBlkLeaseSlot()
+    }
     let dirPhys = ofRo(core)[0].taskAuxDirPhys
     if dirPhys == 0 { return }
     let dir = pm.sliceMut[u64](dirPhys, 128)
@@ -998,6 +1172,14 @@ pub fn clearTaskAux(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, slot: int) {
 pub fn onForkTaskAux(core: mut &tcb.CoreLocal, pm: arch.PhysMapper, childIdx: int, parentIdx: int) {
     clearTaskAux(core, pm, childIdx)
     onForkCredAux(core, pm, childIdx, parentIdx)
+    if core.coldVa != 0 && ofRo(core)[0].blkLeaseTblPhys != 0 &&
+       parentIdx >= 0 && parentIdx < BLK_LEASE_SLOTS && childIdx >= 0 && childIdx < BLK_LEASE_SLOTS {
+        let bSlots = pm.sliceMut[BlkLeaseSlot](ofRo(core)[0].blkLeaseTblPhys, BLK_LEASE_SLOTS)
+        if bSlots[parentIdx].armed != 0 {
+            bSlots[childIdx] = bSlots[parentIdx]
+            bSlots[childIdx].fencedWrites = u64(0)
+        }
+    }
     if core.coldVa == 0 || ofRo(core)[0].taskAuxDirPhys == 0 { return }
     let pAux = getTaskAux(core, pm, parentIdx)
     let copyHiOff = pAux.fdHighOffL0Phys != 0 && core.fdOwner(childIdx) == childIdx
@@ -1110,6 +1292,10 @@ pub fn cleanupTaskAuxAll(core: mut &tcb.CoreLocal, pm: arch.PhysMapper) {
     if ofRo(core)[0].fileRoTblPhys != 0 {
         core.pool.freeFrame(pm, ofRo(core)[0].fileRoTblPhys)
         of(core)[0].fileRoTblPhys = u64(0)
+    }
+    if ofRo(core)[0].blkLeaseTblPhys != 0 {
+        core.pool.freeOrder(pm, ofRo(core)[0].blkLeaseTblPhys, 1)
+        of(core)[0].blkLeaseTblPhys = u64(0)
     }
     if ofRo(core)[0].lexfsOpenInoPhys != 0 {
         core.pool.freeFrame(pm, ofRo(core)[0].lexfsOpenInoPhys)

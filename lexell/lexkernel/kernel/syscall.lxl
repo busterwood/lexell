@@ -314,6 +314,13 @@ const SYS_LEXELL_SET_SERVICE_CTX: u64 = 1474
 const SYS_LEXELL_SET_SANDBOX: u64     = 1480
 const SYS_LEXELL_GET_SANDBOX: u64     = 1481
 const SYS_LEXELL_MESH_WAIT: u64       = 1482
+const SYS_LEXELL_BLK_LEASE: u64       = 1486
+const BLK_LEASE_OP_ARM_RENEW: u64     = 0
+const BLK_LEASE_OP_REVOKE: u64        = 1
+const BLK_LEASE_OP_QUERY: u64         = 2
+const BLK_LEASE_OP_DISARM: u64        = 3
+const BLK_LEASE_F_ABS_TSC: u64        = 2
+const BLK_LEASE_F_STRICT_GEN: u64     = 4
 const SYS_PTRACE: u64                 = 101
 
 const ARCH_SET_GS: u64         = 0x1001
@@ -9037,7 +9044,7 @@ fn isBlockedBySandbox(mask: byte, sysno: u64, a1: u64): bool {
            sysno == sched.SYS_LEXELL_TTY_INJECT ||
            sysno == syscall_net.SYS_LEXELL_NETDEV_ATTACH || sysno == lexring.SYS_LEXELL_SETUP_RINGS ||
            sysno == lexring.SYS_LEXELL_PARK || sysno == lexring.SYS_LEXELL_KICK ||
-           sysno == SYS_LEXELL_BLK_BATCH {
+           sysno == SYS_LEXELL_BLK_BATCH || sysno == SYS_LEXELL_BLK_LEASE {
             return true
         }
     }
@@ -9045,6 +9052,80 @@ fn isBlockedBySandbox(mask: byte, sysno: u64, a1: u64): bool {
         if sysno == SYS_PTRACE { return true }
     }
     return false
+}
+
+fn handleBlkLease(
+    core: mut &tcb.CoreLocal, pm: arch.PhysMapper, idx: int,
+    op: u64, a2: u64, a3: u64, a4: u64
+): u64 {
+    if op == BLK_LEASE_OP_QUERY {
+        var armed: u32 = 0
+        var fenced: u32 = 0
+        var lgen: u64 = 0
+        var expiry: u64 = 0
+        var fw: u64 = 0
+        cold.queryBlkLease(core, pm, idx, mut &armed, mut &fenced, mut &lgen, mut &expiry, mut &fw)
+        if a2 == 0 {
+            return (u64(fenced) << 1) | u64(armed)
+        }
+        let nowTsc = arch.rdtsc()
+        var buf: [40]byte = [0; 40]
+        for b in 0..4 {
+            buf[b]     = byte((armed >> (b * 8)) & 0xff)
+            buf[4 + b] = byte((fenced >> (b * 8)) & 0xff)
+        }
+        for b in 0..8 {
+            buf[8 + b]  = byte((lgen >> (b * 8)) & 0xff)
+            buf[16 + b] = byte((expiry >> (b * 8)) & 0xff)
+            buf[24 + b] = byte((fw >> (b * 8)) & 0xff)
+            buf[32 + b] = byte((nowTsc >> (b * 8)) & 0xff)
+        }
+        let cr3 = core.tcbPtrRo(idx)[0].regs.cr3
+        return if uaccess.copyToUser(mut &core.pool, pm, cr3, a2, &buf) { u64(0) } else { ~u64(13) } // -EFAULT
+    }
+
+    let tRo = core.tcbPtrRo(idx)
+    if tRo[0].euid != 0 && (tRo[0].caps & (tcb.CAP_SYS_MOUNT | tcb.CAP_HW_VFIO)) == 0 {
+        return ~u64(0) // -EPERM
+    }
+
+    if op == BLK_LEASE_OP_ARM_RENEW {
+        let leaseGen = a3
+        if leaseGen == 0 { return ~u64(21) } // -EINVAL
+        let isAbs = (a4 & BLK_LEASE_F_ABS_TSC) != 0
+        let strictGen = (a4 & BLK_LEASE_F_STRICT_GEN) != 0
+        let guardBandMs = (a4 >> 16) & u64(0xffff)
+        let tscPerMs = if core.tscPerMs != 0 { core.tscPerMs } else { u64(2_000_000) }
+        let guardTicks = guardBandMs * tscPerMs
+        var expiryTsc: u64 = 0
+        if isAbs {
+            if a2 <= guardTicks { return ~u64(115) } // -ESTALE (guard band leaves no valid window)
+            expiryTsc = a2 - guardTicks
+        } else {
+            if a2 == 0 || a2 > u64(3_600_000) { return ~u64(21) } // -EINVAL (max 1 hour per lease)
+            if guardBandMs >= a2 { return ~u64(115) } // -ESTALE
+            let effMs = a2 - guardBandMs
+            expiryTsc = arch.rdtsc() +% (effMs * tscPerMs)
+        }
+        let rc = cold.armBlkLease(core, pm, idx, expiryTsc, leaseGen, !strictGen)
+        if rc < 0 { return u64(0) -% u64(-rc) }
+        return u64(0)
+    }
+    if op == BLK_LEASE_OP_REVOKE {
+        let rc = cold.revokeBlkLease(core, pm, idx)
+        if rc < 0 { return u64(0) -% u64(-rc) }
+        return u64(0)
+    }
+    if op == BLK_LEASE_OP_DISARM {
+        if a2 != 0 {
+            var armed: u32 = 0; var fenced: u32 = 0; var lgen: u64 = 0; var expiry: u64 = 0; var fw: u64 = 0
+            cold.queryBlkLease(core, pm, idx, mut &armed, mut &fenced, mut &lgen, mut &expiry, mut &fw)
+            if armed != 0 && a2 != lgen { return ~u64(115) } // -ESTALE
+        }
+        cold.disarmBlkLease(core, pm, idx)
+        return u64(0)
+    }
+    return ~u64(21) // -EINVAL
 }
 
 fn dispatchLexFsChown(
@@ -10212,6 +10293,10 @@ fn dispatchLexellSyscall(
             proc.resumeActiveSlot(core, idx)
         }
         SYS_LEXELL_BLK_BATCH      { sched.sysBlkBatch(core, txPeer, pm, idx, a1, a2, a3) }
+        SYS_LEXELL_BLK_LEASE {
+            core.tcbPtr(idx)[0].regs.rax = handleBlkLease(core, pm, idx, a1, a2, a3, a4)
+            proc.resumeActiveSlot(core, idx)
+        }
         vfio.SYS_LEXELL_VFIO_CLAIM    { handleVfioClaim(core, txPeer, rxPeer, pm, idx, a1, a2, a3) }
         vfio.SYS_LEXELL_VFIO_BIND_IRQ { handleVfioBindIrq(core, txPeer, rxPeer, pm, idx, a1, a2, a3) }
         vfio.SYS_LEXELL_VFIO_RELEASE  { handleVfioRelease(core, txPeer, rxPeer, pm, idx, a1, a2) }

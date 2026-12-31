@@ -1046,17 +1046,27 @@ pub fn drainNativeSqForCore(
     pm: arch.PhysMapper,
     ownerEnclave: wlm.EnclaveTag
 ): bool {
+    let nrOwnerIdx = int(core.nativeRing.ownerTcbIdx)
+    var lArmed = false
+    var lExpiry: u64 = 0
+    var lFenced: u32 = 0
+    cold.getBlkLeaseDeadline(core, pm, nrOwnerIdx, mut &lArmed, mut &lExpiry)
     let cd = arch.virtSliceMut[cold.CoreColdState](core.coldVa, 1)
     let nvTblPhys = cd[0].nvmeTablePhys
-    return lexring.drainNativeSqWithNvmeTable(
+    let woke = lexring.drainNativeSqWithNvmeTable(
         mut &core.nativeRing,
         mut &cd[0].blkQueue,
         mut &cd[0].nvme,
         nvTblPhys,
         txPeer,
         pm,
-        ownerEnclave
+        ownerEnclave,
+        lArmed,
+        lExpiry,
+        mut &lFenced
     )
+    if lFenced != 0 { cold.addBlkLeaseFencedWrites(core, pm, nrOwnerIdx, u64(lFenced)) }
+    return woke
 }
 
 pub fn kickAndWaitOne(
@@ -1326,6 +1336,7 @@ pub fn submitPosixBlkIo(
         let cr3 = core.tcbPtr(idx)[0].regs.cr3
         if isWrite && (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 0 { core.tcbPtr(idx)[0].regs.rax = ~u64(8); proc.resumeActiveSlot(core, idx) }
         if !isWrite && (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 1 { core.tcbPtr(idx)[0].regs.rax = ~u64(8); proc.resumeActiveSlot(core, idx) }
+        if isWrite && cold.isBlkWriteLeaseFenced(core, pm, idx) { core.tcbPtr(idx)[0].regs.rax = ~u64(115); proc.resumeActiveSlot(core, idx) }
         let ctrlIdx = int(fe.targetIdx >> 8)
         let nsIdx   = int(fe.targetIdx & 0xff)
         core.clearCont(idx)
@@ -1336,11 +1347,16 @@ pub fn submitPosixBlkIo(
         let cr3 = core.tcbPtr(idx)[0].regs.cr3
         if isWrite && (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 0 { core.tcbPtr(idx)[0].regs.rax = ~u64(8); proc.resumeActiveSlot(core, idx) }
         if !isWrite && (fe.flags & tcb.FD_FLAG_ACCMODE_MASK) == 1 { core.tcbPtr(idx)[0].regs.rax = ~u64(8); proc.resumeActiveSlot(core, idx) }
+        if isWrite && cold.isBlkWriteLeaseFenced(core, pm, idx) { core.tcbPtr(idx)[0].regs.rax = ~u64(115); proc.resumeActiveSlot(core, idx) }
         core.tcbPtr(idx)[0].regs.rax = fdops.blkdevBRwFromUser(core, pm, cr3, isWrite, offset, bufVa, count)
         proc.resumeActiveSlot(core, idx)
     }
     if fe.kind != tcb.FD_BLKDEV {
         core.tcbPtr(idx)[0].regs.rax = ~u64(21) // -EINVAL
+        proc.resumeActiveSlot(core, idx)
+    }
+    if isWrite && cold.isBlkWriteLeaseFenced(core, pm, idx) {
+        core.tcbPtr(idx)[0].regs.rax = ~u64(115) // -ESTALE (-116)
         proc.resumeActiveSlot(core, idx)
     }
     if count != 4096 || (bufVa & 0xfff) != 0 || (offset % 512) != 0 {
@@ -1801,6 +1817,7 @@ pub fn writeToFd(
     }
 
     if fe.kind == tcb.FD_NVME_DEV {
+        if cold.isBlkWriteLeaseFenced(core, pm, idx) { return ~u64(115) }
         let ctrlIdx = int(fe.targetIdx >> 8)
         let nsIdx   = int(fe.targetIdx & 0xff)
         let curOff  = fdops.getFdOffset64(core, pm, idx, int(fd))
@@ -1816,12 +1833,14 @@ pub fn writeToFd(
     }
 
     if fe.kind == tcb.FD_BLKDEV {
+        if cold.isBlkWriteLeaseFenced(core, pm, idx) { return ~u64(115) }
         let wrote = fdops.blkdevRwFromUser(core, pm, cr3, true, u64(fe.offset), userVa, count)
         if wrote < 0xffff_ffff_ffff_f000 { fdops.setFdOffset(core, pm, idx, int(fd), u32(u64(fe.offset) + wrote)) }
         return wrote
     }
 
     if fe.kind == tcb.FD_BLKDEV_B {
+        if cold.isBlkWriteLeaseFenced(core, pm, idx) { return ~u64(115) }
         let wrote = fdops.blkdevBRwFromUser(core, pm, cr3, true, u64(fe.offset), userVa, count)
         if wrote < 0xffff_ffff_ffff_f000 { fdops.setFdOffset(core, pm, idx, int(fd), u32(u64(fe.offset) + wrote)) }
         return wrote
@@ -3049,6 +3068,11 @@ fn advanceVirtioBlkBatch(
                 rawTag  = ring.getU32LE(&ebuf, 20)
             }
             if (isWrite && accMode == 0) || (!isWrite && accMode == 1) { break }
+            if isWrite && cold.isBlkWriteLeaseFenced(core, pm, idx) {
+                errRet = ~u64(115) // -ESTALE (-116)
+                stopTail = true
+                break
+            }
             if (byteOff & 0x1ff) != 0 || (bufVa & 0xfff) != 0 || byteOff >= devBytes || (devBytes - byteOff) < 4096 { break }
             let effEnc = wlm.EnclaveTag.clampBlkBatch(rawTag, callerEnc)
             if runLen == 0 {
@@ -3158,6 +3182,10 @@ fn advanceVirtioBlkBatch(
         let effEnc  = wlm.EnclaveTag.clampBlkBatch(rawTag, callerEnc)
         if (isWrite && accMode == 0) || (!isWrite && accMode == 1) {
             errRet = ~u64(8)
+            break
+        }
+        if isWrite && cold.isBlkWriteLeaseFenced(core, pm, idx) {
+            errRet = ~u64(115) // -ESTALE (-116)
             break
         }
         if (byteOff & 0x1ff) != 0 || (bufVa & 0xfff) != 0 || byteOff >= devBytes || (devBytes - byteOff) < 4096 {
@@ -3389,6 +3417,10 @@ pub fn sysBlkDiscard(
     }
     let start  = ring.getU64LE(&rangeBuf, 0)
     let length = ring.getU64LE(&rangeBuf, 8)
+    if cold.isBlkWriteLeaseFenced(core, pm, idx) {
+        core.tcbPtr(idx)[0].regs.rax = ~u64(115) // -ESTALE (-116)
+        proc.resumeActiveSlot(core, idx)
+    }
     let secSz: u64 = if nsInfo.sectorSize != 0 { u64(nsInfo.sectorSize) } else { u64(512) }
     let devBytes = nsInfo.numBlocks4k * 4096
     if length == 0 || (start & (secSz - 1)) != 0 || (length & (secSz - 1)) != 0 ||
