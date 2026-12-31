@@ -1287,7 +1287,7 @@ def make_lexjs_size_chart(theme_name: str) -> str:
         parts.append(text_el(tx, grid_bot + 14, label, size=9.5, fill=t["sub"], anchor="middle"))
 
     loc_rows = [
-        ("LexJS (15 files)", 100_856, 106_262, t["lex"], True, "101K / 106K*"),
+        ("LexJS (15 files)", 101_724, 107_130, t["lex"], True, "102K / 107K*"),
         ("QuickJS", 82_256, 133_771, t["peer2"], False, "82.3K / 134K*"),
         ("SpiderMonkey 140", 1_213_011, 1_340_877, t["peer4"], False, "1.21M / 1.34M†"),
         ("V8 (Node.js 26)", 1_334_748, 1_936_216, t["peer3"], False, "1.33M / 1.94M‡"),
@@ -1364,7 +1364,7 @@ def make_lexjs_size_chart(theme_name: str) -> str:
         parts.append(text_el(lx, t_bot + 13, label, size=9.5, fill=t["sub"], anchor="middle"))
 
     build_rows = [
-        ("LexJS (-O, 1 core)", 3.88, 0.0, t["lex"], True, "3.88 s  (2.23 s no -O · ~27K LOC/s)"),
+        ("LexJS (-O, 1 core)", 3.89, 0.0, t["lex"], True, "3.89 s  (2.23 s no -O · ~26K LOC/s)"),
         ("SpiderMonkey 140*", 300.0, 600.0, t["peer4"], False, "~5–10+ min  (all cores, est.*)"),
         ("V8 standalone d8*", 300.0, 900.0, t["peer3"], False, "~5–15+ min  (all cores, est.*)"),
     ]
@@ -1393,7 +1393,7 @@ def make_lexjs_bench_chart(theme_name: str) -> str:
     w, h = 840, 268
     parts = [
         text_el(22, 30, "LexJS — JavaScript Benchmark Comparison", size=15.5, fill=t["title"], weight="700"),
-        text_el(22, 48, "Measured on the same Linux x86-64 machine at fixed 3.8 GHz (cpu-boost off) with unmodified suites (30 Dec 2026)", size=11.5, fill=t["sub"]),
+        text_el(22, 48, "Measured on the same Linux x86-64 machine at fixed 3.8 GHz (cpu-boost off) with unmodified suites (31 Dec 2026)", size=11.5, fill=t["sub"]),
         draw_legend([
             ("LexJS", t["lex"]),
             ("SpiderMonkey 140", t["peer4"]),
@@ -1420,12 +1420,12 @@ def make_lexjs_bench_chart(theme_name: str) -> str:
         22, 84, 256, 168,
         "Octane 2.0 Geomean (higher ↑)",
         [
-            ("LexJS", 66_681, t["lex"], True, "66,681"),
+            ("LexJS", 68_128, t["lex"], True, "68,128"),
             ("SpiderMonkey", 40_151, t["peer4"], False, "40,151"),
-            ("V8 JIT", 75_547, t["peer3"], False, "75,547"),
+            ("V8 JIT", 76_109, t["peer3"], False, "76,109"),
         ],
-        83_000.0,
-        "1.66× SM (14/17) · 88% of V8 JIT"
+        84_000.0,
+        "1.70× SM (14/17) · 89.5% of V8 JIT"
     )
     draw_mini_panel(
         292, 84, 256, 168,
@@ -1442,12 +1442,12 @@ def make_lexjs_bench_chart(theme_name: str) -> str:
         562, 84, 256, 168,
         "AreWeFastYet Geomean (lower ↓)",
         [
-            ("LexJS", 7.25, t["lex"], True, "7.25 ms"),
+            ("LexJS", 7.12, t["lex"], True, "7.12 ms"),
             ("SpiderMonkey", 15.14, t["peer4"], False, "15.1 ms"),
-            ("V8 JIT", 6.55, t["peer3"], False, "6.55 ms"),
+            ("V8 JIT", 6.57, t["peer3"], False, "6.57 ms"),
         ],
         17.0,
-        "2.09× SM (14/14 wins) · 90% of V8"
+        "2.13× SM (14/14 wins) · 92.3% of V8"
     )
 
     return svg_wrap(w, h, "\n".join(parts), t)
