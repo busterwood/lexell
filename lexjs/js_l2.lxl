@@ -10569,15 +10569,53 @@ fn runClosureEnvSrPass(g: mut &L2Graph) {
 
     var repl = array(nn, i32(-1)); var anyFwd = false
     var killEnv = array(nEnv, false); var anyKillEnv = false
+    var sinkEnvBlk = array(nEnv, -1); var sinkEnvSnap = array(nEnv, -1); var anySinkEnv = false
     var envFinalSlots: [][]i32 = array(nEnv, [])
     var constNullId = i32(-1); var constUndefId = i32(-1)
     for ei in 0..nEnv {
         if envEsc[ei] { continue }
-        var allCloDead = true
-        for k in 0..len(envCloUsers[ei]) { let cu = envCloUsers[ei][k]; if cu < 0 || !killClo[cu] { allCloDead = false; break } }
-        if !allCloDead { continue }
         let eid = envIds[ei]; let eBlk = defBlk[eid]
         if eBlk < 0 { continue }
+        var allCloDead = true
+        var singleEscB = -1; var multiEsc = false
+        for k in 0..len(envCloUsers[ei]) {
+            let cu = envCloUsers[ei][k]
+            if cu < 0 || !killClo[cu] {
+                allCloDead = false
+                if cu >= 0 {
+                    let cb = defBlk[cloIds[cu]]
+                    if singleEscB < 0 { singleEscB = cb } else if singleEscB != cb { multiEsc = true }
+                } else { multiEsc = true }
+            }
+        }
+        if !allCloDead {
+            // Partial Escape Sinking: empty loop-body `L2_NEW_ENV` whose ONLY live users are `L2_MAKE_CLOSURE`s in a
+            // single loop-exiting block `escB` (ending in `L2_RET`/`L2_DEOPT_UNCOND`)! Sinks `L2_NEW_ENV` out of the
+            // hot loop into `escB` (virtualizing in non-`escB` snapshots via `VOBJ_KIND_ENV`), making the loop
+            // allocation-free & safepoint-free (unlocks LICM in EarleyBoyer #422/#423!).
+            if !multiEsc && singleEscB >= 0 && singleEscB != eBlk && g.blocks[eBlk].loopDepth > 0 &&
+               len(envStIds[ei]) == 0 && len(envLdIds[ei]) == 0 && len(g.blocks[singleEscB].nodes) > 0 &&
+               (g.nodes[eid].b < i32(0) || (g.nodes[int(g.nodes[eid].b)].rep != REP_PTR && g.nodes[int(g.nodes[eid].b)].rep != REP_RAW64)) {
+                let escTerm = g.nodes[g.blocks[singleEscB].nodes[len(g.blocks[singleEscB].nodes) - 1]]
+                if escTerm.op == L2_RET || escTerm.op == L2_DEOPT_UNCOND {
+                    var escSnap = -1; var escOk = true
+                    for eni in 0..len(g.blocks[singleEscB].nodes) {
+                        let endNd = g.nodes[g.blocks[singleEscB].nodes[eni]]
+                        if endNd.op == L2_NOP || (endNd.flags & NF_DEAD) != u16(0) { continue }
+                        if (endNd.flags & NF_DEOPT) != u16(0) && endNd.aux >= i32(0) && int(endNd.aux) < len(g.snaps) && g.snaps[int(endNd.aux)].inlineFrame < i32(0) {
+                            escSnap = int(endNd.aux); break
+                        }
+                        if (endNd.flags & (NF_SIDE_EFF | NF_SAFEPOINT)) != u16(0) { escOk = false; break }
+                    }
+                    if escOk && escSnap >= 0 {
+                        if constUndefId < i32(0) { constUndefId = srPrependConst(g, js_val.JS_UNDEF) }
+                        envFinalSlots[ei] = array(int(g.nodes[eid].a), constUndefId)
+                        sinkEnvBlk[ei] = singleEscB; sinkEnvSnap[ei] = escSnap; anySinkEnv = true
+                    }
+                }
+            }
+            continue
+        }
         let nSl = int(g.nodes[eid].a)
         var slotCnt = array(nSl, 0); var slotVal = array(nSl, i32(-1)); var slotStPos = array(nSl, -1)
         var lastStPos = defPos[eid]
@@ -10630,7 +10668,7 @@ fn runClosureEnvSrPass(g: mut &L2Graph) {
         envFinalSlots[ei] = fs; killEnv[ei] = true; anyKillEnv = true
     }
     if anyFwd { replaceNodeRefs(g, &repl); flushSnapFwd(g) }
-    if !anyKillClo && !anyKillEnv { return }
+    if !anyKillClo && !anyKillEnv && !anySinkEnv { return }
 
     var willKillNode = array(nn, false)
     for ci in 0..nClo { if killClo[ci] { willKillNode[cloIds[ci]] = true } }
@@ -10638,6 +10676,11 @@ fn runClosureEnvSrPass(g: mut &L2Graph) {
         if killEnv[ei] {
             willKillNode[envIds[ei]] = true
             for sk in 0..len(envStIds[ei]) { willKillNode[envStIds[ei][sk]] = true }
+        } else if sinkEnvBlk[ei] >= 0 {
+            // Give the sunk `L2_NEW_ENV` a private clone of `escSnap` (which WILL virtualize `eid` in case
+            // `eid` itself ever deopts at `escB[0]` before finishing allocation!).
+            let clonedS = srCloneSnap(g, sinkEnvSnap[ei])
+            g.nodes[envIds[ei]].aux = i32(clonedS)
         }
     }
     var cloFnConst = array(nClo, i32(-1))
@@ -10656,14 +10699,19 @@ fn runClosureEnvSrPass(g: mut &L2Graph) {
         }
     }
 
+    var virtEnv = array(nEnv, false)
     var rewrittenSnap = array(len(g.snaps), -1)
     for site in 0..totalSites {
         let origSi = srSiteSnap(g, site, nn, &willKillNode)
         if origSi < 0 { continue }
-        if origSi < len(rewrittenSnap) && rewrittenSnap[origSi] >= 0 {
+        if !anySinkEnv && origSi < len(rewrittenSnap) && rewrittenSnap[origSi] >= 0 {
             let rsi = rewrittenSnap[origSi]
             if site < nn { g.nodes[site].aux = i32(rsi) } else { g.blocks[site - nn].hdrEntrySnap = i32(rsi) }
             continue
+        }
+        let siteBlk = if site < nn { defBlk[site] } else { site - nn }
+        for ei in 0..nEnv {
+            virtEnv[ei] = killEnv[ei] || (sinkEnvBlk[ei] >= 0 && (site == envIds[ei] || siteBlk != sinkEnvBlk[ei]))
         }
         var refEnvs: []int = []; var refClos: []int = []
         var chainShared = false
@@ -10671,10 +10719,10 @@ fn runClosureEnvSrPass(g: mut &L2Graph) {
         while curC >= 0 && curC < len(g.snaps) && guardC < 8 {
             if curC < len(snapUseCnt) && snapUseCnt[curC] > 1 { chainShared = true }
             let sn0 = &g.snaps[curC]
-            srCheckCeSnapNode(sn0.accNode, nn, &envIdxOf, &cloIdxOf, &killEnv, &killClo, mut &refEnvs, mut &refClos)
+            srCheckCeSnapNode(sn0.accNode, nn, &envIdxOf, &cloIdxOf, &virtEnv, &killClo, mut &refEnvs, mut &refClos)
             let e0 = int(sn0.entryStart); let e1 = e0 + int(sn0.entryCount)
-            for ei in e0..e1 { srCheckCeSnapNode(g.snapEntries[ei].nodeId, nn, &envIdxOf, &cloIdxOf, &killEnv, &killClo, mut &refEnvs, mut &refClos) }
-            for vi in 0..len(sn0.vobjs) { for ki in 0..len(sn0.vobjs[vi].slotNodes) { srCheckCeSnapNode(sn0.vobjs[vi].slotNodes[ki], nn, &envIdxOf, &cloIdxOf, &killEnv, &killClo, mut &refEnvs, mut &refClos) } }
+            for ei in e0..e1 { srCheckCeSnapNode(g.snapEntries[ei].nodeId, nn, &envIdxOf, &cloIdxOf, &virtEnv, &killClo, mut &refEnvs, mut &refClos) }
+            for vi in 0..len(sn0.vobjs) { for ki in 0..len(sn0.vobjs[vi].slotNodes) { srCheckCeSnapNode(sn0.vobjs[vi].slotNodes[ki], nn, &envIdxOf, &cloIdxOf, &virtEnv, &killClo, mut &refEnvs, mut &refClos) } }
             let ifrC = int(sn0.inlineFrame)
             if ifrC < 0 || ifrC >= len(g.inlineFrames) { break }
             curC = int(g.inlineFrames[ifrC].parentSnap); guardC += 1
@@ -10682,7 +10730,7 @@ fn runClosureEnvSrPass(g: mut &L2Graph) {
         if len(refEnvs) == 0 && len(refClos) == 0 { continue }
         for rc in 0..len(refClos) {
             let envN = g.nodes[cloIds[refClos[rc]]].c
-            if envN >= i32(0) && int(envN) < nn && envIdxOf[int(envN)] >= 0 && killEnv[envIdxOf[int(envN)]] {
+            if envN >= i32(0) && int(envN) < nn && envIdxOf[int(envN)] >= 0 && virtEnv[envIdxOf[int(envN)]] {
                 srAddUniq(mut &refEnvs, envIdxOf[int(envN)])
             }
         }
@@ -10724,7 +10772,7 @@ fn runClosureEnvSrPass(g: mut &L2Graph) {
             var envArg = if rawEnv >= i32(0) { rawEnv } else { constNullId }
             if rawEnv >= i32(0) && int(rawEnv) < nn {
                 let ei = envIdxOf[int(rawEnv)]
-                if ei >= 0 && killEnv[ei] {
+                if ei >= 0 && virtEnv[ei] {
                     for re in 0..len(refEnvs) { if refEnvs[re] == ei { envArg = envVref[re]; break } }
                 }
             }
@@ -10734,7 +10782,7 @@ fn runClosureEnvSrPass(g: mut &L2Graph) {
         }
         g.hasVobjs = true
         if len(g.snaps[si].vobjs) > 1 { srTopoSortVobjsChain(g, si) }
-        if origSi < len(rewrittenSnap) { rewrittenSnap[origSi] = si }
+        if !anySinkEnv && origSi < len(rewrittenSnap) { rewrittenSnap[origSi] = si }
     }
 
     for ci in 0..nClo {
@@ -10750,6 +10798,12 @@ fn runClosureEnvSrPass(g: mut &L2Graph) {
             for sk in 0..len(envStIds[ei]) {
                 g.nodes[envStIds[ei][sk]].op = L2_NOP; g.nodes[envStIds[ei][sk]].flags = NF_DEAD
             }
+        } else if sinkEnvBlk[ei] >= 0 {
+            let eid = envIds[ei]; let eBlk = defBlk[eid]; let escB = sinkEnvBlk[ei]
+            var keptE: []int = withCapacity(len(g.blocks[eBlk].nodes))
+            for ki in 0..len(g.blocks[eBlk].nodes) { if g.blocks[eBlk].nodes[ki] != eid { append(mut &keptE, g.blocks[eBlk].nodes[ki]) } }
+            g.blocks[eBlk].nodes = keptE
+            insertNodeBefore(g, escB, g.blocks[escB].nodes[0], eid)
         }
     }
 }
@@ -35607,7 +35661,8 @@ fn osrPlanNode(
     if visiting[nid] || depth > 24 { return false }
     let nd = g.nodes[nid]
     let op = nd.op
-    if op == L2_NOP || (nd.flags & NF_DEAD) != u16(0) { return true }
+    // Dead/NOP operand of a live OSR op MUST fail planning (never leave `tempIdx == -1` and silently read `[RSP+0]`!).
+    if op == L2_NOP || (nd.flags & NF_DEAD) != u16(0) { return depth == 0 }
 
     // Constants are always trivially rematerializable.
     if op == L2_CONST_I32 || op == L2_CONST_F64 || op == L2_CONST_VAL || op == L2_CONST_BOOL {
@@ -35631,13 +35686,13 @@ fn osrPlanNode(
     var ok = true
     let inp = opInputs(op)
     if (inp & IN_A) != byte(0) && nd.a >= i32(0) {
-        if !osrPlanNode(g, int(nd.a), nodeBlk, hdrSlotOf, mut &tempIdx, mut &visiting, mut &plan, depth + 1) { ok = false }
+        if !osrPlanNode(g, int(nd.a), nodeBlk, hdrSlotOf, mut &tempIdx, mut &visiting, mut &plan, depth + 1) || tempIdx[int(nd.a)] < 0 { ok = false }
     }
     if ok && (inp & IN_B) != byte(0) && nd.b >= i32(0) {
-        if !osrPlanNode(g, int(nd.b), nodeBlk, hdrSlotOf, mut &tempIdx, mut &visiting, mut &plan, depth + 1) { ok = false }
+        if !osrPlanNode(g, int(nd.b), nodeBlk, hdrSlotOf, mut &tempIdx, mut &visiting, mut &plan, depth + 1) || tempIdx[int(nd.b)] < 0 { ok = false }
     }
     if ok && (inp & IN_C) != byte(0) && nd.c >= i32(0) {
-        if !osrPlanNode(g, int(nd.c), nodeBlk, hdrSlotOf, mut &tempIdx, mut &visiting, mut &plan, depth + 1) { ok = false }
+        if !osrPlanNode(g, int(nd.c), nodeBlk, hdrSlotOf, mut &tempIdx, mut &visiting, mut &plan, depth + 1) || tempIdx[int(nd.c)] < 0 { ok = false }
     }
     visiting[nid] = false
     if !ok { return false }
@@ -37449,8 +37504,40 @@ fn runShrinkSnapObjVals(g: mut &L2Graph) {
     for v in 0..nn {
         if unboxOfVal[v] >= 0 && realUseCnt[v] == 1 && !pcBlk[v] && !(g.nodes[v].op == L2_PARAM && !g.isRegEntry) { anyCand = true } else { unboxOfVal[v] = -1 }
     }
-    if !anyCand { return }
+    // Also record single-pred `L2_BRANCH(condId, tBlk, fBlk)` arm edges so stale `condId` refs in dominated
+    // successor snapshots fold to `L2_CONST_BOOL(1/0)`, unlocking `fusedValEqIdx`/`fusedBitEqIdx`/`fusedToBoolIdx`!
+    var blkBrCond = array(nb, -1)
+    var blkBrVal = array(nb, byte(0))
+    var isBrCond = array(nn, false)
+    var anyBrCond = false
+    for b in 0..nb {
+        let bl = len(g.blocks[b].nodes)
+        if bl == 0 { continue }
+        let tNd = g.nodes[g.blocks[b].nodes[bl - 1]]
+        if tNd.op != L2_BRANCH || tNd.a < i32(0) || int(tNd.a) >= nn { continue }
+        let cid = int(tNd.a)
+        if g.nodes[cid].rep != REP_BOOL || g.nodes[cid].op == L2_CONST_BOOL { continue }
+        let tb = int(tNd.b); let fb = int(tNd.c)
+        if tb == fb { continue }
+        for arm in 0..2 {
+            let sb = if arm == 0 { tb } else { fb }
+            if sb < 0 || sb >= nb || sb == b { continue }
+            var lp = 0; var lpOk = true
+            for pi in 0..len(g.blocks[sb].preds) {
+                let pb = g.blocks[sb].preds[pi]
+                if pb >= 0 && pb < nb && len(g.blocks[pb].nodes) > 0 && (g.blocks[pb].succ0 == sb || g.blocks[pb].succ1 == sb) {
+                    lp += 1; if pb != b { lpOk = false }
+                }
+            }
+            if lp == 1 && lpOk {
+                blkBrCond[sb] = cid; blkBrVal[sb] = if arm == 0 { byte(1) } else { byte(0) }
+                isBrCond[cid] = true; anyBrCond = true
+            }
+        }
+    }
+    if !anyCand && !anyBrCond { return }
     let idom = computeIdom(g)
+    var cFalseB = i32(-1); var cTrueB = i32(-1)
     var snapUserHead = array(ns, -1); var snapUserNext: []int = []; var snapUserNode: []int = []
     for b in 0..nb {
         for ni in 0..len(g.blocks[b].nodes) {
@@ -37476,7 +37563,35 @@ fn runShrinkSnapObjVals(g: mut &L2Graph) {
         let nVo = len(g.snaps[si].vobjs)
         for ei in e0..(e1 + 1) {
             let v = if ei == e1 { int(g.snaps[si].accNode) } else { int(g.snapEntries[ei].nodeId) }
-            if v < 0 || v >= nn || unboxOfVal[v] < 0 { continue }
+            if v < 0 || v >= nn { continue }
+            if anyBrCond && isBrCond[v] {
+                var agreed = -1; var okBr = true; var curB = snapUserHead[si]
+                while curB >= 0 {
+                    let ub = nBlk[snapUserNode[curB]]
+                    if ub < 0 { okBr = false; break }
+                    var d = ub; var fndV = -1
+                    while d >= 0 {
+                        if blkBrCond[d] == v { fndV = int(blkBrVal[d]); break }
+                        let nd2 = idom[d]; if nd2 == d { break }; d = nd2
+                    }
+                    if fndV < 0 || (agreed >= 0 && agreed != fndV) { okBr = false; break }
+                    agreed = fndV
+                    curB = snapUserNext[curB]
+                }
+                if okBr && agreed >= 0 {
+                    var cbId = if agreed != 0 { cTrueB } else { cFalseB }
+                    if cbId < i32(0) && len(g.blocks[0].nodes) > 0 {
+                        cbId = g.addNode(-1, L2_CONST_BOOL, REP_BOOL, NF_PURE | NF_CONST, i32(agreed), 0, 0, 0, u64(0))
+                        insertNodeBefore(g, 0, g.blocks[0].nodes[0], int(cbId))
+                        if agreed != 0 { cTrueB = cbId } else { cFalseB = cbId }
+                    }
+                    if cbId >= i32(0) {
+                        if ei == e1 { g.snaps[si].accNode = cbId } else { g.snapEntries[ei].nodeId = cbId }
+                        continue
+                    }
+                }
+            }
+            if unboxOfVal[v] < 0 { continue }
             let p = unboxOfVal[v]; let pb = nBlk[p]; let pp = nPos[p]
             let needSpCheck = g.hasSafepoints
             var okAll = true; var cur = snapUserHead[si]
