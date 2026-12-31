@@ -39,6 +39,8 @@ import "./lexvm"
 import "./net"
 import "./vfs"
 import "./diskq"
+import "./txq"
+import "./cpuq"
 import "./hotswap"
 import "./telemetry"
 import "./netwatch"
@@ -127,7 +129,17 @@ pub fn bspMain(
     cn0: &netwatch.CoreNetWatch,
     nvNs0: &nvme.NvmeNsInfo,
     nvExt0: &nvme.NvmeCtrlExt,
-    nvTbl0: &nvme.NvmeCoreTable
+    nvTbl0: &nvme.NvmeCoreTable,
+    ext6: &lexfs.LexFsShmExtV6,
+    fro0: &cold.FileRoObj,
+    sfm0: &cold.SharedFileMap,
+    fext0: &cold.FdLexFsExt,
+    oie0: &cold.LexFsOpenInoEntry,
+    me0: &vfs.MountEntry,
+    mt0: &vfs.MountTable,
+    tm0: &tcb.TeamMask,
+    txs0: &txq.State,
+    cpq0: &cpuq.Page
 ): u64 {
     let x = match b.tryPop() { Some(msg) { u64(msg.opcode) } None { 0 } }
     return x + u64(a.opcode) + u64(c.hhdmBase) + u64(d.rax) + u64(e.mm.brkBase) + u64(as0.brkBase) +
@@ -156,7 +168,9 @@ pub fn bspMain(
         th0.timestampNs + u64(tr0.hdr.recType) + u64(tc0.magic) + u64(ct0.active) +
         u64(lh0.buckets[0]) + fe0.connsTotal + sw0.startNs + u64(ws0.inflightInbound) +
         u64(ns0.edgeCount) + u64(cn0.active) +
-        u64(nvNs0.nsid) + u64(nvExt0.maxTransferBytes) + u64(nvTbl0.ctrlCount)
+        u64(nvNs0.nsid) + u64(nvExt0.maxTransferBytes) + u64(nvTbl0.ctrlCount) +
+        ext6.ino64 + fro0.ino64 + sfm0.ino + fext0.ino64 + oie0.ino +
+        u64(me0.datasetId) + u64(mt0.highSlot) + tm0.words[0] + txs0.magic + cpq0.used[0]
 }
 """
 
@@ -462,7 +476,7 @@ ABI_SPECS = [
         "f_gsBase": 608,
     }),
     ("FdEntry", "tcb_FdEntry", 8, None, {}),
-    ("ServiceCtx", "tcb_ServiceCtx", 84, 128, {
+    ("ServiceCtx", "tcb_ServiceCtx", 88, 128, {
         "f_serviceId": 0,
         "f_serviceGen": 4,
         "f_virtualIp": 8,
@@ -476,6 +490,10 @@ ABI_SPECS = [
         "f_auxPort": 78,
         "f_teamId": 80,
         "f_svcSlot": 82,
+        "f_orgId": 84,
+    }),
+    ("TeamMask", "tcb_TeamMask", 32, 32, {
+        "f_words": 0,
     }),
     ("VipRouteEntry", "net_VipRouteEntry", 40, None, {
         "f_vipIp": 0,
@@ -612,19 +630,19 @@ ABI_SPECS = [
         "f_lockedInoBloom": 1128,
         "f_coldVa": 1160,
         "f_waits": 1216,
-        "f_curCos": 10022,
-        "f_hasInvpcid": 20200,
-        "f_hasPdpe1gb": 20201,
-        "f_hasLbrV2": 20202,
-        "f_lbrV2StackSize": 20203,
-        "f_lbrPmcFreeze": 20204,
-        "f_lbrV2Enabled": 20205,
-        "f_padEnd": 20206,
+        "f_curCos": 10030,
+        "f_hasInvpcid": 20208,
+        "f_hasPdpe1gb": 20209,
+        "f_hasLbrV2": 20210,
+        "f_lbrV2StackSize": 20211,
+        "f_lbrPmcFreeze": 20212,
+        "f_lbrV2Enabled": 20213,
+        "f_padEnd": 20214,
     }),
     ("CoreColdState", "cold_CoreColdState", None, 32768, {
         "f_ffdc": 0,
         "f_ffdcLbr": 26368,
-        "f_userCrashes": 28624,
+        "f_userCrashes": 28752,
     }),
     ("CoreLexFsCache", "lexfs_CoreLexFsCache", 320, 320, {
         "f_seq": 0,
@@ -641,7 +659,8 @@ ABI_SPECS = [
         "f_execDirPhys": 64,
         "f_execDirFetchLen": 96,
         "f_execDirIno": 128,
-        "f_execDirGen": 144,
+        "f_execDirGen": 160,
+        "f_execDirDs": 176,
         "f_dataInoBits": 192,
     }),
     ("WaitTracker", "tcb_WaitTracker", 64, 64, {
@@ -796,6 +815,33 @@ ABI_SPECS = [
         "f_cacheMisses": 624,
         "f_pinnedRoPages": 632,
     }),
+    ("LexFsShmExtV6", "lexfs_LexFsShmExtV6", 64, 64, {
+        "f_ino64": 0,
+        "f_respIno64": 8,
+        "f_datasetId": 16,
+        "f_respGen": 20,
+        "f_dirfd1Ino64": 24,
+        "f_dirfd2Ino64": 32,
+        "f_callerOrgId": 40,
+        "f_callerTeamId": 44,
+        "f_extFlags": 46,
+        "f_respStDev": 48,
+        "f_reserved": 56,
+    }),
+    ("FileRoObj", "cold_FileRoObj", 16, 16, {
+        "f_ino64": 0,
+        "f_datasetId": 8,
+        "f_lid": 12,
+        "f_ownerCore": 14,
+        "f_ownerSlot": 15,
+    }),
+    ("SharedFileMap", "cold_SharedFileMap", 64, 64, {}),
+    ("FdLexFsExt", "cold_FdLexFsExt", 16, 16, {}),
+    ("LexFsOpenInoEntry", "cold_LexFsOpenInoEntry", 16, 16, {}),
+    ("MountEntry", "vfs_MountEntry", 256, 256, {}),
+    ("MountTable", "vfs_MountTable", None, 8192, {}),
+    ("TxqState", "txq_State", None, 262144, {}),
+    ("CpuqPage", "cpuq_Page", None, 16384, {}),
     # The file server's queue: each in the pages that are allocated for it (kernel/lexfs.lxl).
     ("LexFsChanState", "lexfs_LexFsChanState", None, lexfs_const("LEXFS_CHAN_STATE_PAGES") * 4096, {}),
     ("LexFsOvPage", "lexfs_LexFsOvPage", None, 4096, {}),

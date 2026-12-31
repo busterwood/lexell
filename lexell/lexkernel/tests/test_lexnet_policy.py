@@ -1809,7 +1809,7 @@ static int external_addresses(void) {
     if (ext_child(12, 1, "no table")) return 3;
     report("ext-add-before-begin", EINVAL, ext_call(2, ext_good, 2));
     report("ext-commit-before-begin", EINVAL, ext_call(4, 0, 0));
-    report("ext-unknown-step", EINVAL, ext_call(10, 0, 0));
+    report("ext-unknown-step", EINVAL, ext_call(11, 0, 0));
 
     /* Timed pacing: the link speed (8, a u32) and the services' caps (9, slot and Mbit/s). */
     static const uint32_t fast = 1000001, none = 0, some = 1000;
