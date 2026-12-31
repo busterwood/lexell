@@ -57,6 +57,7 @@ NATIVE_DESCRIPTIONS = {
     "SYS_LEXELL_WATCH_ATTACH": "Attach a 25-page MAP_SHARED split-channel LexWatch telemetry window (sample + lifecycle control rings).",
     "SYS_LEXELL_WATCH_CTL": "Control or detach an attached LexWatch telemetry ring window.",
     "SYS_LEXELL_VM_SET_TSC_OFFSET": "Set the per-VM VMCB TSC offset for cross-node migration invariance.",
+    "SYS_LEXELL_BLK_LEASE": "Arm, renew, revoke, disarm, or query a Ring-0 block-DMA lease fence (lease_expiry_tsc).",
 }
 
 # Additional guidance for unsupported Linux calls. The default behavior for an

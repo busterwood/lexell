@@ -3247,11 +3247,11 @@ fn runStep33(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
 
     // (a) /dev root must return -EBUSY (-16), while /dev/lexres_test mounts cleanly
     let devRoot: &str = "/dev"
-    if vfs.mountRegisterLexFs(mtPhys, pm, devRoot.bytes(), 0, 1, 1, lexfs.LEXFS_MOUNT_F_RESMGR | lexfs.LEXFS_MOUNT_F_V4) != -16 {
+    if vfs.mountRegisterLexFs(mut &core0.pool, mtPhys, pm, devRoot.bytes(), 0, 1, 1, lexfs.LEXFS_MOUNT_F_RESMGR | lexfs.LEXFS_MOUNT_F_V4, u32(0)) != -16 {
         return 3303
     }
     let devRes: &str = "/dev/lexres_test"
-    let lid = vfs.mountRegisterLexFs(mtPhys, pm, devRes.bytes(), 0, 1, 1, lexfs.LEXFS_MOUNT_F_RESMGR | lexfs.LEXFS_MOUNT_F_V4)
+    let lid = vfs.mountRegisterLexFs(mut &core0.pool, mtPhys, pm, devRes.bytes(), 0, 1, 1, lexfs.LEXFS_MOUNT_F_RESMGR | lexfs.LEXFS_MOUNT_F_V4, u32(0))
     if lid < 0 { return 3304 }
 
     var me = vfs.emptyMountEntry()
@@ -3303,7 +3303,7 @@ fn runStep33(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
     if !fss[0].pinShmPages(mut &core0.pool, pm, cr3, shmVa) { return 3315 }
     if !fss[0].ensureChanState(mut &core0.pool, pm) { return 3316 }
     fss[0].mounted = byte(1)
-    fss[0].lexfsId = byte(lid)
+    fss[0].lexfsId = u16(lid)
     fss[0].mountFlags = byte(lexfs.LEXFS_MOUNT_F_RESMGR | lexfs.LEXFS_MOUNT_F_V4)
     fss[0].dataArenaVa = dataVa
     fss[0].serverTcbIdx = byte(21)
@@ -3331,7 +3331,7 @@ fn runStep33(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
     fss[0].freeChanSlot(cSlot)
 
     // (c) Readiness cache, OP_POLL inflight dedup & LEXFS_WAKE_F_POLL_READY + epoll notification
-    if fdops.lexfsPollEventsByLid(core0, pm, byte(lid), 42) != 0 { return 3324 }
+    if fdops.lexfsPollEventsByLid(core0, pm, u16(lid), 42) != 0 { return 3324 }
     let cs = pm.sliceMut[lexfs.LexFsChanState](fss[0].chanPagesPhys, 1)
     if !lexfs.resPollTryMarkInflight(mut &cs[0], 42) { return 3325 }
     if lexfs.resPollTryMarkInflight(mut &cs[0], 42) { return 3326 } // dedup must reject 2nd inflight
@@ -3356,9 +3356,9 @@ fn runStep33(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
     if (tok & lexfs.LEXFS_WAKE_F_POLL_READY) == 0 { return 3330 }
     let wIno = u32(tok & 0xffff_ffff)
     let wRev = u16((tok >> 32) & 0xffff)
-    lexfs.resReadySet(mut &cs[0], wIno, wRev)
+    lexfs.resReadySet(mut &cs[0], u64(wIno), wRev)
     fdops.notifyLexFsResEpoll(core0, pm, 1, wIno, u32(wRev))
-    if fdops.lexfsPollEventsByLid(core0, pm, byte(lid), 42) != (fdops.POLLIN | fdops.POLLOUT) { return 3331 }
+    if fdops.lexfsPollEventsByLid(core0, pm, u16(lid), 42) != (fdops.POLLIN | fdops.POLLOUT) { return 3331 }
     if core0.epollPtr(pm, epIdx)[0].readyHead != wNode { return 3332 }
 
     // (d) Clean unmount & immediate re-mount without lexfsId collision + 0 leaked frames
@@ -3370,13 +3370,13 @@ fn runStep33(core0: mut &tcb.CoreLocal, pm: arch.PhysMapper): i32 {
 
     proc.cleanupLexFsServer(core0, pm, 21)
     if core0.extraLexFsSlots[0] != 0 { return 3333 }
-    if fdops.lexfsPollEventsByLid(core0, pm, byte(lid), 42) != (fdops.POLLHUP | fdops.POLLERR) { return 3334 }
+    if fdops.lexfsPollEventsByLid(core0, pm, u16(lid), 42) != (fdops.POLLHUP | fdops.POLLERR) { return 3334 }
     if !vfs.mountLookupLongest(mtPhys, pm, devRes.bytes(), mut &me) || me.kind != vfs.MOUNT_DEVTMPFS { return 3335 }
 
     // Re-mount /dev/lexres_test immediately and verify clean registration + unregister
-    let lid2 = vfs.mountRegisterLexFs(mtPhys, pm, devRes.bytes(), 0, 1, 2, lexfs.LEXFS_MOUNT_F_RESMGR)
+    let lid2 = vfs.mountRegisterLexFs(mut &core0.pool, mtPhys, pm, devRes.bytes(), 0, 1, 2, lexfs.LEXFS_MOUNT_F_RESMGR, u32(0))
     if lid2 < 0 { return 3336 }
-    vfs.mountUnregisterLexFs(mtPhys, pm, byte(lid2), false)
+    vfs.mountUnregisterLexFs(mtPhys, pm, u16(lid2), false)
 
     // Free CR3, scratch, and MountTable; verify 0 leaked frames
     core0.tcbs()[21].regs.cr3 = u64(0)
@@ -6365,8 +6365,9 @@ fn runStep42(core0: mut &tcb.CoreLocal, txPeer: mut &ring.SpscRing, pm: arch.Phy
         sectorOrArg: 0, coroPtr: 0x42c2, enclave: bgEnc, flags: 0, pad: [0; 24]
     }
     rCtrl[0].sqTail = u32(2)
+    var dummyFenced42c: u32 = 0
     let _w42c = lexring.drainNativeSqWithNvmeTable(
-        mut &core0.nativeRing, mut &cd[0].blkQueue, mut &cd[0].nvme, tblOrd1, txPeer, pm, interEnc
+        mut &core0.nativeRing, mut &cd[0].blkQueue, mut &cd[0].nvme, tblOrd1, txPeer, pm, interEnc, u64(0), mut &dummyFenced42c
     )
     if rCtrl[0].sqHead != u32(2) { return 4230 }
     if rCtrl[0].cqTail != u32(1) { return 4231 }

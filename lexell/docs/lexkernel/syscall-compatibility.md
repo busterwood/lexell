@@ -10,7 +10,7 @@
 - **Linux x86-64 ABI calls in table:** `386` (syscall numbers `0–472`; snapshot of Linux `asm/unistd_64.h`).
 - **Supported:** `259` (67.1%) — a matching dispatch arm exists in `kernel/syscall.lxl`.
 - **Not supported:** `127` (32.9%) — no Linux ABI handler.
-- **Lexell-native syscalls:** `28` (listed [below](#lexell-native-syscalls-not-linux-abi); these are not Linux ABI calls).
+- **Lexell-native syscalls:** `29` (listed [below](#lexell-native-syscalls-not-linux-abi); these are not Linux ABI calls).
 - **Linux numbers shadowed by Lexell-native syscalls:** `0`.
 
 ## How to read the map
@@ -18,7 +18,7 @@
 - **Supported** means the number has a dispatch arm in `kernel/syscall.lxl` (`onSyscallTrap`) or a helper it calls. Some supported handlers implement a subset of Linux flags/options; check the handler when a program depends on an unusual option.
 - **Not supported** means there is no Linux ABI handler. Unless the row names a native alternative, there is no automatic fallback: it returns `-ENOSYS` (errno `38`), logs `[core 0] -ENOSYS sysno=<n>` to the serial console, and resumes the task.
 - **Serial logging is suppressed** for `get_mempolicy` (239) and `io_uring_setup` (425); both still return `-ENOSYS`.
-- **Number collisions:** None. Lexell-native syscalls occupy numbers `1450–1485`, completely disjoint from the Linux x86-64 ABI (`0–472`). All unsupported Linux numbers return `-ENOSYS`.
+- **Number collisions:** None. Lexell-native syscalls occupy numbers `1450–1486`, completely disjoint from the Linux x86-64 ABI (`0–472`). All unsupported Linux numbers return `-ENOSYS`.
 - Linux 32-bit `ia32` emulation is not implemented; this map covers the x86-64 ABI (`asm/unistd_64.h`) only. There is no Linux `ebpf`/netlink/netfilter stack; `setsockopt` implements only the socket options used by supported network software.
 
 ## Supported Linux ABI calls (259)
@@ -504,6 +504,7 @@ These numbers are LexellKernel's own ABI, not Linux syscalls. They are dispatche
 | 1483 | `SYS_LEXELL_WATCH_ATTACH` | Attach a 25-page MAP_SHARED split-channel LexWatch telemetry window (sample + lifecycle control rings). | — |
 | 1484 | `SYS_LEXELL_WATCH_CTL` | Control or detach an attached LexWatch telemetry ring window. | — |
 | 1485 | `SYS_LEXELL_VM_SET_TSC_OFFSET` | Set the per-VM VMCB TSC offset for cross-node migration invariance. | — |
+| 1486 | `SYS_LEXELL_BLK_LEASE` | Arm, renew, revoke, disarm, or query a Ring-0 block-DMA lease fence (lease_expiry_tsc). | — |
 
 ## Verification
 
