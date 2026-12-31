@@ -86,7 +86,158 @@ pub fn decodeZilIntents(buf: &[byte]): Result[[]ZilIntent, fmt.LexFsError] {
     return Ok(out)
 }
 
-const ZIL_PENDING_MAX_BYTES: u64 = 262144 // Above 256 KiB streaming write -> commitTxg() directly
+pub type DecodedWriteIndirect = record {
+    pub zones: []fmt.ZoneDesc
+    pub ptrs: []fmt.BlockPtr
+}
+
+/// Encodes compact `ZIL_OP_WRITE_INDIRECT` payload: unique `ZoneDesc`s referenced by `bps` + `BlockPtr`s.
+/// For 4 MiB (256 x 16 KiB blocks across ~4 zones), this is ~24.8 KiB (< 0.6% of payload, 0 double data write!).
+pub fn encodeWriteIndirectData(zt: &lzone.ZoneTable, bps: &[]fmt.BlockPtr): []byte {
+    var uniqZones: []fmt.ZoneDesc = []
+    for bp in bps {
+        var seen = false
+        for uz in &uniqZones {
+            if uz.zoneId == bp.zoneId { seen = true; break }
+        }
+        if !seen {
+            let zi = zt.findZoneIdx(bp.zoneId)
+            if zi >= 0 {
+                append(mut &uniqZones, zt.zones[zi])
+            }
+        }
+    }
+    let zCnt = len(uniqZones)
+    let pCnt = len(bps)
+    let total = 6 + zCnt * fmt.ZONE_DESC_SIZE + pCnt * fmt.BLOCK_PTR_SIZE
+    var buf = array(total, byte(0))
+    fmt.putU16LE(mut &buf, 0, u16(zCnt))
+    fmt.putU32LE(mut &buf, 2, u32(pCnt))
+    var pos = 6
+    for i in 0..zCnt {
+        fmt.encodeZoneDesc(mut &buf, pos, &uniqZones[i])
+        pos += fmt.ZONE_DESC_SIZE
+    }
+    for i in 0..pCnt {
+        fmt.encodeBlockPtr(mut &buf, pos, &bps[i])
+        pos += fmt.BLOCK_PTR_SIZE
+    }
+    return buf
+}
+
+pub fn decodeWriteIndirectData(buf: &[byte]): Result[DecodedWriteIndirect, fmt.LexFsError] {
+    if len(buf) < 6 { return Err(fmt.LexFsError.CorruptZil) }
+    let zCnt = int(fmt.getU16LE(buf, 0))
+    let pCnt = int(fmt.getU32LE(buf, 2))
+    let need = 6 + zCnt * fmt.ZONE_DESC_SIZE + pCnt * fmt.BLOCK_PTR_SIZE
+    if zCnt < 0 || pCnt <= 0 || need > len(buf) { return Err(fmt.LexFsError.CorruptZil) }
+    var zones: []fmt.ZoneDesc = withCapacity(zCnt)
+    var pos = 6
+    for _ in 0..zCnt {
+        append(mut &zones, fmt.decodeZoneDesc(buf, pos))
+        pos += fmt.ZONE_DESC_SIZE
+    }
+    var ptrs: []fmt.BlockPtr = withCapacity(pCnt)
+    for _ in 0..pCnt {
+        append(mut &ptrs, fmt.decodeBlockPtr(buf, pos))
+        pos += fmt.BLOCK_PTR_SIZE
+    }
+    return Ok(DecodedWriteIndirect{ zones: zones, ptrs: ptrs })
+}
+
+fn findVerifiedZone(
+    zt: &lzone.ZoneTable,
+    recZones: &[]fmt.ZoneDesc,
+    prevZones: &[]fmt.ZoneDesc,
+    zoneId: u32
+): Option[fmt.ZoneDesc] {
+    let zi = zt.findZoneIdx(zoneId)
+    if zi >= 0 { return Some(zt.zones[zi]) }
+    for z in recZones {
+        if z.zoneId == zoneId { return Some(z) }
+    }
+    for z in prevZones {
+        if z.zoneId == zoneId { return Some(z) }
+    }
+    return None
+}
+
+/// Read-only Merkle verification of a `ZIL_OP_WRITE_INDIRECT` record before replay accepts its ZIL block.
+/// If NVMe reordered the ZIL block ahead of ANY data block before power loss, `SHA-384` fails and
+/// replay stops cleanly at the previous valid ZIL link (atomic rollback, zero silent corruption!).
+fn verifyIndirectZilRecord(
+    poolDevs: mut &ldev.PoolDevices,
+    zt: &lzone.ZoneTable,
+    ds: &fmt.DatasetMeta,
+    prevZones: &[]fmt.ZoneDesc,
+    rec: &ZilIntent
+): Option[[]fmt.ZoneDesc] {
+    let dec = match decodeWriteIndirectData(&rec.data) {
+        Ok(d) { d }
+        Err(_) { return None }
+    }
+    if rec.mode == u32(0) || len(dec.ptrs) == 0 { return None }
+    let zsz = u64(zt.zoneSize)
+    if zsz == u64(0) { return None }
+
+    // 1. Validate every embedded ZoneDesc lies on an ONLINE device outside bootstrap slots 0..1
+    for zd in &dec.zones {
+        var devFound = false
+        var devBytes = u64(0)
+        for d in &zt.devs {
+            if d.devId == zd.devId && d.state == fmt.DEV_STATE_ONLINE {
+                devFound = true
+                devBytes = d.totalBytes
+                break
+            }
+        }
+        if !devFound { return None }
+        if zd.physOffset < u64(2) * zsz || (zd.physOffset % zsz) != u64(0) || zd.physOffset + zsz > devBytes {
+            return None
+        }
+        if zd.ownerDatasetId != ds.datasetId { return None }
+        let existingIdx = zt.findZoneIdx(zd.zoneId)
+        if existingIdx >= 0 {
+            if zt.zones[existingIdx].devId != zd.devId || zt.zones[existingIdx].physOffset != zd.physOffset {
+                return None
+            }
+        } else {
+            // New zone must not collide with any existing non-free zone slot in committed ZoneTable
+            for ez in &zt.zones {
+                if ez.state != fmt.ZONE_STATE_FREE && ez.devId == zd.devId && ez.physOffset == zd.physOffset {
+                    return None
+                }
+            }
+        }
+    }
+
+    // 2. Read EVERY referenced encrypted DATA block from disk and verify SHA-384(ciphertext) == bp.sha384!
+    var ioBuf: []byte = []
+    for bp in &dec.ptrs {
+        if bp.isNull() || bp.physLen == u32(0) || bp.subStream != fmt.STREAM_DATA || bp.txgId <= ds.lastCommittedTxg {
+            return None
+        }
+        let zOpt = findVerifiedZone(zt, &dec.zones, prevZones, bp.zoneId)
+        let z = match zOpt {
+            Some(v) { v }
+            None { return None }
+        }
+        if u64(bp.offsetInZone) + u64(bp.physLen) > zsz { return None }
+        let plen = int(bp.physLen)
+        if len(ioBuf) < plen { ioBuf = array(plen, byte(0)) }
+        match poolDevs.readAt(z.devId, z.physOffset + u64(bp.offsetInZone), mut &ioBuf[0..plen]) {
+            Ok(_) {}
+            Err(_) { return None }
+        }
+        let calc = chash.sha384(&ioBuf[0..plen])
+        if !chash.constantTimeEq(&calc, &bp.sha384[..]) {
+            return None
+        }
+    }
+    return Some(dec.zones)
+}
+
+const ZIL_PENDING_MAX_BYTES: u64 = 262144 // Above 256 KiB pending intents -> commitTxg() directly
 
 pub type DatasetZil = record {
     pub datasetId: u32
@@ -259,6 +410,7 @@ pub fn readChainedZilForReplay(
     var curOff = ds.zilHeadOff
     var expectedPrev: [48]byte = [byte(0); 48]
     var expectedSeq = u64(1)
+    var verifiedZones: []fmt.ZoneDesc = []
     var steps = 0
 
     while curZone != u32(0) && steps < 4096 {
@@ -323,6 +475,31 @@ pub fn readChainedZilForReplay(
         let intents = match decodeZilIntents(&plain) {
             Ok(recs) { recs }
             Err(_) { break }
+        }
+        // Strict NVMe-reorder barrier: verify SHA-384 of EVERY indirect DATA block on disk
+        // BEFORE accepting any intent from this ZIL block!
+        var blockOk = true
+        var blockNewZones: []fmt.ZoneDesc = []
+        for rec in &intents {
+            if rec.op == fmt.ZIL_OP_WRITE_INDIRECT {
+                match verifyIndirectZilRecord(mut &poolDevs, zt, ds, &verifiedZones, rec) {
+                    Some(zs) {
+                        for bz in zs { append(mut &blockNewZones, bz) }
+                    }
+                    None {
+                        blockOk = false
+                        break
+                    }
+                }
+            }
+        }
+        if !blockOk { break }
+        for nz in blockNewZones {
+            var seen = false
+            for ez in &verifiedZones {
+                if ez.zoneId == nz.zoneId { seen = true; break }
+            }
+            if !seen { append(mut &verifiedZones, nz) }
         }
         for rec in intents {
             append(mut &out, rec)

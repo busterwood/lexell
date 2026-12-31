@@ -779,6 +779,87 @@ class TestLexFsCoreV1(unittest.TestCase):
         ])
         self._verify(key, [img])
 
+    def test_09_indirect_zil_crash_reorder_and_recovery(self):
+        """
+        Verifies ZFS-style Indirect ZIL (ZIL_OP_WRITE_INDIRECT) crash safety:
+          1. Post-Barrier-1 crash (no TXG commit): 1.5 MiB multi-zone file recovers byte-exact via CoW replay.
+          2. Pre-Barrier-1 NVMe write reordering (ZIL block lands on disk while 1 DATA block is missing/torn):
+             replay SHA-384 verification cleanly rejects the torn indirect ZIL block and rolls back atomically
+             with ZERO corruption, preserving all previously synced files!
+        """
+        td = self.tmpdir / "indirect_zil"
+        td.mkdir(exist_ok=True)
+        img = td / "izil.img"
+        key = td / "izil.key"
+        make_sparse_disk(img, 32 * 1024 * 1024)
+        self._ctl(["mkfs", "--key", str(key), "--zone-size", "1048576", "--block-size", "16384", str(img)])
+
+        # Commit an anchor file in TXG 2 so we have a known committed baseline
+        self._ctl(["write", "--key", str(key), "--path", "/anchor.txt", "--text", "baseline-txg", str(img)])
+        baseline_bytes = img.read_bytes()
+
+        # 1. Write a 1.5 MiB incompressible multi-zone file via ZIL_OP_WRITE_INDIRECT + Barrier 1 ONLY
+        #    (exits without TXG commit -> simulates immediate power loss after fsync() returns!)
+        wlog = td / "izil_wlog.bin"
+        self._ctl(
+            ["write-pattern", "--key", str(key), "--path", "/big_izil.bin",
+             "--size", "1572864", "--seed", "7777", "--no-compress", "--zil-only", str(img)],
+            env={"LEXFS_WRITE_LOG": str(wlog)},
+        )
+
+        # Mount + commitTxg replays ZIL_OP_WRITE_INDIRECT cleanly via CoW!
+        self._ctl(["write", "--key", str(key), "--path", "/after_replay.txt", "--text", "ok", str(img)])
+        m_rec = self._verify(key, [img], dump_manifest=True).stdout
+        big_lines = [l for l in m_rec.splitlines() if "root\t/big_izil.bin\t" in l]
+        self.assertEqual(len(big_lines), 1, f"Indirect ZIL 1.5 MiB file missing after replay! manifest:\n{m_rec}")
+        self.assertIn("\t1572864\t", big_lines[0], f"Indirect ZIL size mismatch: {big_lines[0]}")
+
+        # Compare recovered manifest hash against a clean full-TXG write of the identical pattern
+        ref_img = td / "ref.img"
+        ref_key = td / "ref.key"
+        make_sparse_disk(ref_img, 32 * 1024 * 1024)
+        self._ctl(["mkfs", "--key", str(ref_key), "--zone-size", "1048576", "--block-size", "16384", str(ref_img)])
+        self._ctl(["write-pattern", "--key", str(ref_key), "--path", "/big_izil.bin",
+                   "--size", "1572864", "--seed", "7777", "--no-compress", str(ref_img)])
+        m_ref = self._verify(ref_key, [ref_img], dump_manifest=True).stdout
+        ref_hash = [l.split("\t")[-1] for l in m_ref.splitlines() if "root\t/big_izil.bin\t" in l][0]
+        rec_hash = big_lines[0].split("\t")[-1]
+        self.assertEqual(rec_hash, ref_hash, "Indirect ZIL replayed 1.5 MiB file SHA-384 mismatch!")
+
+        # 2. Pre-Barrier-1 NVMe Reorder Test:
+        #    Parse write log, keep the ZIL block write + all other writes, but DROP one DATA block write
+        #    (and in a second sub-case, corrupt 1 byte of one DATA block!).
+        ops = parse_write_log(wlog)
+        data_writes = [(i, op) for i, op in enumerate(ops) if op[0] == WLOG_TAG_WRITE and len(op[3]) == 16400]
+        self.assertGreaterEqual(len(data_writes), 64, f"Expected >=64 encrypted 16KiB+16B data writes, got {len(data_writes)}")
+
+        for mode_name in ("drop_one_data_block", "corrupt_one_byte_of_data_block"):
+            reorder_img = td / f"reorder_{mode_name}.img"
+            buf = bytearray(baseline_bytes)
+            victim_idx = data_writes[len(data_writes) // 2][0]
+            for idx, op in enumerate(ops):
+                if op[0] != WLOG_TAG_WRITE:
+                    continue
+                _tag, _dev_id, off, payload = op
+                if idx == victim_idx:
+                    if mode_name == "drop_one_data_block":
+                        continue
+                    bad = bytearray(payload)
+                    bad[len(bad) // 2] ^= 0x55
+                    buf[off:off + len(bad)] = bad
+                else:
+                    buf[off:off + len(payload)] = payload
+            reorder_img.write_bytes(buf)
+
+            # Mount writable & trigger clean commit -> replay MUST detect missing/torn DATA block via SHA-384,
+            # reject the uncommitted Indirect ZIL block atomically, preserve /anchor.txt, and pass lexfs-verify!
+            self._ctl(["write", "--key", str(key), "--path", "/post_reorder.txt", "--text", "clean", str(reorder_img)])
+            m_ro = self._verify(key, [reorder_img], dump_manifest=True).stdout
+            self.assertIn("root\t/anchor.txt\t", m_ro)
+            self.assertIn("root\t/post_reorder.txt\t", m_ro)
+            self.assertNotIn("root\t/big_izil.bin\t", m_ro,
+                             f"Torn/reordered Indirect ZIL ({mode_name}) MUST roll back atomically!")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

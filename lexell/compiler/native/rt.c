@@ -2240,9 +2240,9 @@ __attribute__((target(RT_VAES_TGT)))
 static inline void rt_vaes_storeu512(void* p, rt_v8u64 v) { __builtin_memcpy(p, &v, 64); }
 __attribute__((target(RT_VAES_TGT)))
 static inline rt_v16si rt_vaes_bcast128(const uint8_t* p) {
-    rt_v4si k = rt_loadu128(p);
-    return (rt_v16si){k[0], k[1], k[2], k[3], k[0], k[1], k[2], k[3],
-                      k[0], k[1], k[2], k[3], k[0], k[1], k[2], k[3]};
+    rt_v16si out;
+    __asm__("vbroadcasti32x4 (%1), %0" : "=v"(out) : "r"(p) : "memory");
+    return out;
 }
 __attribute__((target(RT_VAES_TGT)))
 static inline rt_v16si rt_vaes_ctr_bcast(rt_v4si c) {
@@ -2279,36 +2279,70 @@ static int64_t rt_aes_ctr_vaes(const uint8_t* rk, int64_t rounds, rt_v4si* ctr_p
     const rt_v16si inc12 = {0,0,0,12, 0,0,0,12, 0,0,0,12, 0,0,0,12};
     const rt_v16si inc16 = {0,0,0,16, 0,0,0,16, 0,0,0,16, 0,0,0,16};
     base = base + lane_inc;
-    rt_v16si k0 = rt_vaes_bcast128(rk);
-    rt_v16si kl = rt_vaes_bcast128(rk + rounds * 16);
+    /* Pre-broadcast all round keys ONCE before the loop (eliminates 12 scalar/insert insns per round!) */
+    rt_v16si rks[15];
+    for (int64_t r = 0; r <= rounds; r++) rks[r] = rt_vaes_bcast128(rk + r * 16);
     int64_t off = 0;
-    while (off + 256 <= len) {
-        rt_v16si x0 = rt_vaes_cswap(base);
-        rt_v16si x1 = rt_vaes_cswap(base + inc4);
-        rt_v16si x2 = rt_vaes_cswap(base + inc8);
-        rt_v16si x3 = rt_vaes_cswap(base + inc12);
-        x0 ^= k0; x1 ^= k0; x2 ^= k0; x3 ^= k0;
-        base = base + inc16;
-        for (int64_t r = 1; r < rounds; r++) {
-            rt_v16si k = rt_vaes_bcast128(rk + r * 16);
-            x0 = rt_vaes_enc(x0, k);
-            x1 = rt_vaes_enc(x1, k);
-            x2 = rt_vaes_enc(x2, k);
-            x3 = rt_vaes_enc(x3, k);
+    if (rounds == 14) {
+        rt_v16si k0 = rks[0], k1 = rks[1], k2 = rks[2], k3 = rks[3], k4 = rks[4];
+        rt_v16si k5 = rks[5], k6 = rks[6], k7 = rks[7], k8 = rks[8], k9 = rks[9];
+        rt_v16si k10 = rks[10], k11 = rks[11], k12 = rks[12], k13 = rks[13], k14 = rks[14];
+        while (off + 256 <= len) {
+            rt_v16si x0 = rt_vaes_cswap(base) ^ k0;
+            rt_v16si x1 = rt_vaes_cswap(base + inc4) ^ k0;
+            rt_v16si x2 = rt_vaes_cswap(base + inc8) ^ k0;
+            rt_v16si x3 = rt_vaes_cswap(base + inc12) ^ k0;
+            base = base + inc16;
+#define RT_VAES_R(K) do { x0 = rt_vaes_enc(x0, K); x1 = rt_vaes_enc(x1, K); x2 = rt_vaes_enc(x2, K); x3 = rt_vaes_enc(x3, K); } while (0)
+            RT_VAES_R(k1);  RT_VAES_R(k2);  RT_VAES_R(k3);  RT_VAES_R(k4);
+            RT_VAES_R(k5);  RT_VAES_R(k6);  RT_VAES_R(k7);  RT_VAES_R(k8);
+            RT_VAES_R(k9);  RT_VAES_R(k10); RT_VAES_R(k11); RT_VAES_R(k12);
+            RT_VAES_R(k13);
+#undef RT_VAES_R
+            x0 = rt_vaes_enclast(x0, k14);
+            x1 = rt_vaes_enclast(x1, k14);
+            x2 = rt_vaes_enclast(x2, k14);
+            x3 = rt_vaes_enclast(x3, k14);
+            rt_v8u64 p0 = rt_vaes_loadu512(src + off);
+            rt_v8u64 p1 = rt_vaes_loadu512(src + off + 64);
+            rt_v8u64 p2 = rt_vaes_loadu512(src + off + 128);
+            rt_v8u64 p3 = rt_vaes_loadu512(src + off + 192);
+            rt_vaes_storeu512(dst + off,       (rt_v8u64)(p0 ^ (rt_v8u64)x0));
+            rt_vaes_storeu512(dst + off + 64,  (rt_v8u64)(p1 ^ (rt_v8u64)x1));
+            rt_vaes_storeu512(dst + off + 128, (rt_v8u64)(p2 ^ (rt_v8u64)x2));
+            rt_vaes_storeu512(dst + off + 192, (rt_v8u64)(p3 ^ (rt_v8u64)x3));
+            off += 256;
         }
-        x0 = rt_vaes_enclast(x0, kl);
-        x1 = rt_vaes_enclast(x1, kl);
-        x2 = rt_vaes_enclast(x2, kl);
-        x3 = rt_vaes_enclast(x3, kl);
-        rt_v8u64 p0 = rt_vaes_loadu512(src + off);
-        rt_v8u64 p1 = rt_vaes_loadu512(src + off + 64);
-        rt_v8u64 p2 = rt_vaes_loadu512(src + off + 128);
-        rt_v8u64 p3 = rt_vaes_loadu512(src + off + 192);
-        rt_vaes_storeu512(dst + off,       (rt_v8u64)(p0 ^ (rt_v8u64)x0));
-        rt_vaes_storeu512(dst + off + 64,  (rt_v8u64)(p1 ^ (rt_v8u64)x1));
-        rt_vaes_storeu512(dst + off + 128, (rt_v8u64)(p2 ^ (rt_v8u64)x2));
-        rt_vaes_storeu512(dst + off + 192, (rt_v8u64)(p3 ^ (rt_v8u64)x3));
-        off += 256;
+    } else {
+        rt_v16si k0 = rks[0];
+        rt_v16si kl = rks[rounds];
+        while (off + 256 <= len) {
+            rt_v16si x0 = rt_vaes_cswap(base) ^ k0;
+            rt_v16si x1 = rt_vaes_cswap(base + inc4) ^ k0;
+            rt_v16si x2 = rt_vaes_cswap(base + inc8) ^ k0;
+            rt_v16si x3 = rt_vaes_cswap(base + inc12) ^ k0;
+            base = base + inc16;
+            for (int64_t r = 1; r < rounds; r++) {
+                rt_v16si k = rks[r];
+                x0 = rt_vaes_enc(x0, k);
+                x1 = rt_vaes_enc(x1, k);
+                x2 = rt_vaes_enc(x2, k);
+                x3 = rt_vaes_enc(x3, k);
+            }
+            x0 = rt_vaes_enclast(x0, kl);
+            x1 = rt_vaes_enclast(x1, kl);
+            x2 = rt_vaes_enclast(x2, kl);
+            x3 = rt_vaes_enclast(x3, kl);
+            rt_v8u64 p0 = rt_vaes_loadu512(src + off);
+            rt_v8u64 p1 = rt_vaes_loadu512(src + off + 64);
+            rt_v8u64 p2 = rt_vaes_loadu512(src + off + 128);
+            rt_v8u64 p3 = rt_vaes_loadu512(src + off + 192);
+            rt_vaes_storeu512(dst + off,       (rt_v8u64)(p0 ^ (rt_v8u64)x0));
+            rt_vaes_storeu512(dst + off + 64,  (rt_v8u64)(p1 ^ (rt_v8u64)x1));
+            rt_vaes_storeu512(dst + off + 128, (rt_v8u64)(p2 ^ (rt_v8u64)x2));
+            rt_vaes_storeu512(dst + off + 192, (rt_v8u64)(p3 ^ (rt_v8u64)x3));
+            off += 256;
+        }
     }
     if (off > 0) {
         rt_v4si nc = c4;
@@ -2360,7 +2394,6 @@ static rt_v2di rt_ghash_update_vp(rt_v2di y, const uint8_t* htab, const uint8_t*
                                   int64_t len, int64_t* off_out) {
     int64_t off = 0;
     const rt_v8u64 rev = {6, 7, 4, 5, 2, 3, 0, 1};
-    const rt_v8u64 lane0mask = {~0ULL, ~0ULL, 0, 0, 0, 0, 0, 0};
     rt_v8u64 ha = __builtin_shuffle(rt_vaes_loadu512(htab + 4 * 16), rev);  /* H^8..H^5 */
     rt_v8u64 hb = __builtin_shuffle(rt_vaes_loadu512(htab), rev);          /* H^4..H^1 */
     rt_v8u64 haz = rt_ghash_swap64(ha) ^ ha;
@@ -2368,9 +2401,9 @@ static rt_v2di rt_ghash_update_vp(rt_v2di y, const uint8_t* htab, const uint8_t*
     while (off + 128 <= len) {
         rt_v8u64 da = rt_ghash_pshufb512(rt_vaes_loadu512(data + off));
         rt_v8u64 db = rt_ghash_pshufb512(rt_vaes_loadu512(data + off + 64));
-        uint64_t ylo = (uint64_t)y[0], yhi = (uint64_t)y[1];
-        rt_v8u64 yb = {ylo, yhi, ylo, yhi, ylo, yhi, ylo, yhi};
-        da ^= (yb & lane0mask);
+        rt_v8u64 yz = {0, 0, 0, 0, 0, 0, 0, 0};
+        __builtin_memcpy(&yz, &y, 16);
+        da ^= yz;
         rt_v8u64 lo = rt_ghash_vpclmul00(da, ha) ^ rt_ghash_vpclmul00(db, hb);
         rt_v8u64 hi = rt_ghash_vpclmul11(da, ha) ^ rt_ghash_vpclmul11(db, hb);
         rt_v8u64 daz = rt_ghash_swap64(da) ^ da;
@@ -2387,6 +2420,100 @@ static rt_v2di rt_ghash_update_vp(rt_v2di y, const uint8_t* htab, const uint8_t*
         hi2 ^= __builtin_ia32_psrldqi128(mid2, 64);
         y = rt_ghash_reduce(hi2, lo2);
         off += 128;
+    }
+    *off_out = off;
+    return y;
+}
+__attribute__((target(RT_VAES_TGT)))
+static rt_v2di rt_aes_gcm_seal_vaes256(const uint8_t* rk, const uint8_t* htab, rt_v4si* ctr_p,
+                                       rt_v2di y, const uint8_t* src, uint8_t* dst, int64_t len,
+                                       int64_t* off_out) {
+    rt_v4si c4 = *ctr_p;
+    rt_v16si base = rt_vaes_ctr_bcast(c4);
+    const rt_v16si lane_inc = {0,0,0,0, 0,0,0,1, 0,0,0,2, 0,0,0,3};
+    const rt_v16si inc4  = {0,0,0,4,  0,0,0,4,  0,0,0,4,  0,0,0,4};
+    const rt_v16si inc8  = {0,0,0,8,  0,0,0,8,  0,0,0,8,  0,0,0,8};
+    const rt_v16si inc12 = {0,0,0,12, 0,0,0,12, 0,0,0,12, 0,0,0,12};
+    const rt_v16si inc16 = {0,0,0,16, 0,0,0,16, 0,0,0,16, 0,0,0,16};
+    base = base + lane_inc;
+
+    const rt_v8u64 rev = {6, 7, 4, 5, 2, 3, 0, 1};
+    rt_v8u64 ha = __builtin_shuffle(rt_vaes_loadu512(htab + 4 * 16), rev);
+    rt_v8u64 hb = __builtin_shuffle(rt_vaes_loadu512(htab), rev);
+    rt_v8u64 haz = rt_ghash_swap64(ha) ^ ha;
+    rt_v8u64 hbz = rt_ghash_swap64(hb) ^ hb;
+
+    rt_v16si k0  = rt_vaes_bcast128(rk + 0 * 16);
+    rt_v16si k1  = rt_vaes_bcast128(rk + 1 * 16);
+    rt_v16si k2  = rt_vaes_bcast128(rk + 2 * 16);
+    rt_v16si k3  = rt_vaes_bcast128(rk + 3 * 16);
+    rt_v16si k4  = rt_vaes_bcast128(rk + 4 * 16);
+    rt_v16si k5  = rt_vaes_bcast128(rk + 5 * 16);
+    rt_v16si k6  = rt_vaes_bcast128(rk + 6 * 16);
+    rt_v16si k7  = rt_vaes_bcast128(rk + 7 * 16);
+    rt_v16si k8  = rt_vaes_bcast128(rk + 8 * 16);
+    rt_v16si k9  = rt_vaes_bcast128(rk + 9 * 16);
+    rt_v16si k10 = rt_vaes_bcast128(rk + 10 * 16);
+    rt_v16si k11 = rt_vaes_bcast128(rk + 11 * 16);
+    rt_v16si k12 = rt_vaes_bcast128(rk + 12 * 16);
+    rt_v16si k13 = rt_vaes_bcast128(rk + 13 * 16);
+    rt_v16si k14 = rt_vaes_bcast128(rk + 14 * 16);
+
+    int64_t off = 0;
+    while (off + 256 <= len) {
+        rt_v16si x0 = rt_vaes_cswap(base) ^ k0;
+        rt_v16si x1 = rt_vaes_cswap(base + inc4) ^ k0;
+        rt_v16si x2 = rt_vaes_cswap(base + inc8) ^ k0;
+        rt_v16si x3 = rt_vaes_cswap(base + inc12) ^ k0;
+        base = base + inc16;
+#define RT_VAES_S(K) do { x0 = rt_vaes_enc(x0, K); x1 = rt_vaes_enc(x1, K); x2 = rt_vaes_enc(x2, K); x3 = rt_vaes_enc(x3, K); } while (0)
+        RT_VAES_S(k1);  RT_VAES_S(k2);  RT_VAES_S(k3);  RT_VAES_S(k4);
+        RT_VAES_S(k5);  RT_VAES_S(k6);  RT_VAES_S(k7);  RT_VAES_S(k8);
+        RT_VAES_S(k9);  RT_VAES_S(k10); RT_VAES_S(k11); RT_VAES_S(k12);
+        RT_VAES_S(k13);
+#undef RT_VAES_S
+        x0 = rt_vaes_enclast(x0, k14);
+        x1 = rt_vaes_enclast(x1, k14);
+        x2 = rt_vaes_enclast(x2, k14);
+        x3 = rt_vaes_enclast(x3, k14);
+        rt_v8u64 c0 = rt_vaes_loadu512(src + off)       ^ (rt_v8u64)x0;
+        rt_v8u64 c1 = rt_vaes_loadu512(src + off + 64)  ^ (rt_v8u64)x1;
+        rt_v8u64 c2 = rt_vaes_loadu512(src + off + 128) ^ (rt_v8u64)x2;
+        rt_v8u64 c3 = rt_vaes_loadu512(src + off + 192) ^ (rt_v8u64)x3;
+        rt_vaes_storeu512(dst + off,       c0);
+        rt_vaes_storeu512(dst + off + 64,  c1);
+        rt_vaes_storeu512(dst + off + 128, c2);
+        rt_vaes_storeu512(dst + off + 192, c3);
+
+        /* Stitched VPCLMULQDQ GHASH directly from live ZMM registers c0..c3 (zero memory reload!) */
+#define RT_GHASH8_STEP(CA, CB) do { \
+            rt_v8u64 da = rt_ghash_pshufb512((CA)); \
+            rt_v8u64 db = rt_ghash_pshufb512((CB)); \
+            rt_v8u64 yz = {0, 0, 0, 0, 0, 0, 0, 0}; \
+            __builtin_memcpy(&yz, &y, 16); \
+            da ^= yz; \
+            rt_v8u64 lo = rt_ghash_vpclmul00(da, ha) ^ rt_ghash_vpclmul00(db, hb); \
+            rt_v8u64 hi = rt_ghash_vpclmul11(da, ha) ^ rt_ghash_vpclmul11(db, hb); \
+            rt_v8u64 daz = rt_ghash_swap64(da) ^ da; \
+            rt_v8u64 dbz = rt_ghash_swap64(db) ^ db; \
+            rt_v8u64 mid = rt_ghash_vpclmul00(daz, haz) ^ rt_ghash_vpclmul00(dbz, hbz); \
+            rt_v2di lo2 = rt_ghash_low128(rt_ghash_hsum4(lo)); \
+            rt_v2di hi2 = rt_ghash_low128(rt_ghash_hsum4(hi)); \
+            rt_v2di mid2 = rt_ghash_low128(rt_ghash_hsum4(mid)); \
+            mid2 ^= lo2 ^ hi2; \
+            lo2 ^= __builtin_ia32_pslldqi128(mid2, 64); \
+            hi2 ^= __builtin_ia32_psrldqi128(mid2, 64); \
+            y = rt_ghash_reduce(hi2, lo2); \
+        } while (0)
+        RT_GHASH8_STEP(c0, c1);
+        RT_GHASH8_STEP(c2, c3);
+#undef RT_GHASH8_STEP
+        off += 256;
+    }
+    if (off > 0) {
+        rt_v4si nc = c4;
+        nc[3] = (int)((uint32_t)c4[3] + (uint32_t)(off / 16));
+        *ctr_p = nc;
     }
     *off_out = off;
     return y;
@@ -2678,15 +2805,23 @@ int64_t lxllib_aes_gcm_seal(const uint8_t* state, const uint8_t* nonce,
     rt_v4si ctr_le = rt_loadu128(j0_bytes);
     rt_zeroize(j0_bytes, sizeof(j0_bytes));
 
-    if (pt_len > 0) rt_aes_ctr_crypt(state, rounds, ctr_le, pt, dst, pt_len);
-
     const rt_v16qi bswap = {15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0};
     rt_v2di len_blk = {(long long)((uint64_t)pt_len * 8ULL), (long long)((uint64_t)aad_len * 8ULL)};
     const uint8_t* htab = state + 256;
     rt_v2di h1 = (rt_v2di)rt_loadu128(htab);
     rt_v2di y = {0, 0};
     if (aad_len > 0) y = rt_ghash_update(y, htab, aad, aad_len);
-    if (pt_len > 0) y = rt_ghash_update(y, htab, dst, pt_len);
+    if (pt_len >= 256 && rounds == 14 && (rt_hw_caps & RT_HW_BIT(HW_VAES512))) {
+        int64_t done = 0;
+        y = rt_aes_gcm_seal_vaes256(state, htab, &ctr_le, y, pt, dst, pt_len, &done);
+        if (done < pt_len) {
+            rt_aes_ctr_crypt(state, rounds, ctr_le, pt + done, dst + done, pt_len - done);
+            y = rt_ghash_update(y, htab, dst + done, pt_len - done);
+        }
+    } else if (pt_len > 0) {
+        rt_aes_ctr_crypt(state, rounds, ctr_le, pt, dst, pt_len);
+        y = rt_ghash_update(y, htab, dst, pt_len);
+    }
     y = rt_ghash_mul(y ^ len_blk, h1);
     rt_v2di t = (rt_v2di)__builtin_ia32_pshufb128((rt_v16qi)y, bswap) ^ tag_mask;
     rt_storeu128(tag_out, (rt_v4si)t);

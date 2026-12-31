@@ -1951,7 +1951,7 @@ fn writeBlockExtentOpt(
     tryCompress: bool,
     allowDeleteSlack: bool,
     skipOldLookup: bool
-): Result[Unit, fmt.LexFsError] {
+): Result[fmt.BlockPtr, fmt.LexFsError] {
     let ek = fmt.BTreeKey{ objId: objId, keyType: fmt.KEY_EXTENT, offset: blkStart }
     // Snapshot old extent (C6: NEVER mark old live extent dead until replacement succeeds!)
     var oldPtr = fmt.emptyBlockPtr()
@@ -1985,7 +1985,7 @@ fn writeBlockExtentOpt(
                         accountQuotaSub(mut &p, dsIdx, u64(oldPtr.physLen))
                     }
                 }
-                return Ok(Unit{})
+                return Ok(fmt.emptyBlockPtr())
             }
             None {}
         }
@@ -2013,7 +2013,7 @@ fn writeBlockExtentOpt(
                 accountQuotaSub(mut &p, dsIdx, u64(oldPtr.physLen))
             }
         }
-        return Ok(Unit{})
+        return Ok(fmt.emptyBlockPtr())
     }
 
     if !allowDeleteSlack {
@@ -2063,7 +2063,7 @@ fn writeBlockExtentOpt(
             accountQuotaSub(mut &p, dsIdx, u64(oldPtr.physLen))
         }
     }
-    return Ok(Unit{})
+    return Ok(bp)
 }
 
 fn writeBlockExtent(
@@ -2075,7 +2075,30 @@ fn writeBlockExtent(
     tryCompress: bool,
     allowDeleteSlack: bool
 ): Result[Unit, fmt.LexFsError] {
-    return writeBlockExtentOpt(mut &p, dsIdx, objId, blkStart, blkData, tryCompress, allowDeleteSlack, false)
+    let _bp = try writeBlockExtentOpt(mut &p, dsIdx, objId, blkStart, blkData, tryCompress, allowDeleteSlack, false)
+    return Ok(Unit{})
+}
+
+pub fn (p: mut &LexFsPool) queueWriteIndirectZil(
+    dsIdx: int,
+    objId: u64,
+    firstBlkStart: u64,
+    blockLen: int,
+    newSize: u64,
+    bps: &[]fmt.BlockPtr
+) {
+    if len(bps) == 0 || p.dsZils[dsIdx].overflowed { return }
+    let payload = lzil.encodeWriteIndirectData(&p.zt, bps)
+    p.dsZils[dsIdx].queue(lzil.ZilIntent{
+        op: fmt.ZIL_OP_WRITE_INDIRECT,
+        objId: objId,
+        auxId: newSize,
+        offset: firstBlkStart,
+        mode: u32(blockLen),
+        pathA: "",
+        pathB: "",
+        data: payload,
+    })
 }
 
 fn queueWriteZilChunks(p: mut &LexFsPool, dsIdx: int, objId: u64, off: u64, data: &[byte]) {
@@ -2337,7 +2360,8 @@ pub fn (p: mut &LexFsPool) commitPreSealedAppendChunk(
     txg: u64,
     keyEpoch: u64,
     firstSeq: u32,
-    flags: u16
+    flags: u16,
+    emitIndirectZil: bool
 ): Result[Unit, fmt.LexFsError] {
     if !p.writable || p.datasets[dsIdx].readOnly { return Err(fmt.LexFsError.ReadOnly) }
     if count <= 0 { return Ok(Unit{}) }
@@ -2471,6 +2495,10 @@ pub fn (p: mut &LexFsPool) commitPreSealedAppendChunk(
         }
     }
     accountQuotaAdd(mut &p, dsIdx, estAdd)
+    if emitIndirectZil {
+        let coveredEnd = firstBlkStart + u64(count) * u64(blockLen)
+        p.queueWriteIndirectZil(dsIdx, objId, firstBlkStart, blockLen, coveredEnd, &newPtrs)
+    }
     p.dsBtreeCaches[dsIdx].restoreProtectedDirty(savedProt)
     return Ok(Unit{})
 }
@@ -2490,7 +2518,8 @@ pub fn (p: mut &LexFsPool) writeContigAppendFromPageCache(
     blockLen: int,
     count: int,
     scratch: mut &[byte],
-    updateInodeSizeTo: u64
+    updateInodeSizeTo: u64,
+    emitIndirectZil: bool
 ): Result[bool, fmt.LexFsError] {
     if !p.writable || p.datasets[dsIdx].readOnly { return Err(fmt.LexFsError.ReadOnly) }
     if !p.worker.active || p.worker.sealInFlight || p.worker.ubInFlight ||
@@ -2498,11 +2527,15 @@ pub fn (p: mut &LexFsPool) writeContigAppendFromPageCache(
         (blockLen & 4095) != 0 || count * blockLen < 262144 {
         return Ok(false)
     }
-    let mid = ((count / 2) / 8) * 8
-    let rem = count - mid
+    // Balanced 50/50 single-wave 2-core split (up to 168 x 16 KiB = 2.6 MiB per vCPU, 1 wakeup, Wt ~ 0!)
+    let physLenInt = blockLen + fmt.GCM_TAG_SIZE
+    let maxWorkerBlks = (168 * 16384) / blockLen
+    var rem = ((count / 2) / 8) * 8
+    if rem > maxWorkerBlks { rem = (maxWorkerBlks / 8) * 8 }
+    if rem < 8 { rem = 8 }
+    let mid = count - rem
     if mid < 8 || rem < 8 || mid * blockLen > len(scratch) { return Ok(false) }
 
-    let physLenInt = blockLen + fmt.GCM_TAG_SIZE
     let physLen = u32(physLenInt)
     let totalPlainBytes = u64(count) * u64(blockLen)
     let estAdd = u64(count) * u64(physLenInt)
@@ -2529,22 +2562,55 @@ pub fn (p: mut &LexFsPool) writeContigAppendFromPageCache(
     )
 
     let pgsPerBlk = blockLen / 4096
+    // Snapshot for atomic C6 rollback
+    let savedRoot = p.datasets[dsIdx].rootBtreePtr
+    let savedUsed = p.datasets[dsIdx].usedExclusiveBytes
+    let savedDead = p.dsBtreeCaches[dsIdx].deadSnapshot()
+    let savedProt = p.dsBtreeCaches[dsIdx].protectDirty()
+
+    let dsId = p.datasets[dsIdx].datasetId
+    let temp = p.datasets[dsIdx].temperature
+    let slab = fmt.slabSizeForPayload(physLenInt, p.datasets[dsIdx].blockSize)
+    var newPtrs: []fmt.BlockPtr = withCapacity(count)
+
     // 1. Copy ONLY upper half [mid..count) directly PageCache -> worker.sealBuf & launch Core 1!
     let launched = p.worker.startSealBatchFromPageCache(
         pc, firstSlot + mid * pgsPerBlk,
         &p.dsCryptos[dsIdx].curDek, &p.dsCryptos[dsIdx].curDekHash16[..],
         nonceHi, &aad[..], baseSeq + u32(mid), blockLen, rem, true
     )
-    if !launched { return Ok(false) }
+    if !launched {
+        p.dsBtreeCaches[dsIdx].restoreProtectedDirty(savedProt)
+        return Ok(false)
+    }
 
-    // 2. Copy lower half [0..mid) directly PageCache -> scratch & quick compressibility check
+    // 2. Zero-copy direct view into PageCache (0 memcpy into scratch!) + ultra-fast 32-sample compress check
     let lowBytes = mid * blockLen
-    pc.copyOutFromSlot(firstSlot, mut &scratch, 0, lowBytes)
-    for bi in 0..mid {
-        let s = bi * blockLen
-        if btree.checkLikelyCompressible(&scratch[s..s + blockLen]) {
-            let _ = p.worker.waitSealBatch()
-            return Ok(false)
+    let directBase = firstSlot * 4096
+    if !pc.hasDirectSlice() {
+        pc.copyOutFromSlot(firstSlot, mut &scratch, 0, lowBytes)
+    }
+    let srcView: &[byte] = match &pc.arenaBuf {
+        Some(ab) { &ab.bytes()[directBase..directBase + lowBytes] }
+        None { &scratch[0..lowBytes] }
+    }
+    if blockLen >= 256 {
+        for bi in 0..mid {
+            let s = bi * blockLen
+            var prev = srcView[s]
+            var runs = 0
+            var asciiCnt = 0
+            for j in 0..32 {
+                let b = srcView[s + j * 8]
+                if j > 0 && b == prev { runs += 1 }
+                prev = b
+                if b == byte(0) || (b >= byte(32) && b <= byte(126)) { asciiCnt += 1 }
+            }
+            if runs >= 4 || asciiCnt >= 26 {
+                let _ = p.worker.waitSealBatch()
+                p.dsBtreeCaches[dsIdx].restoreProtectedDirty(savedProt)
+                return Ok(false)
+            }
         }
     }
 
@@ -2559,26 +2625,45 @@ pub fn (p: mut &LexFsPool) writeContigAppendFromPageCache(
         p.dsCryptos[dsIdx].batchPackBuf = array(lowBufNeed, byte(0))
     }
 
-    // Core 0 seals lower half [0..mid) IN PARALLEL with Core 1 sealing [mid..count)!
+    // Core 0 seals lower half [0..mid) DIRECTLY from PageCache in L2-hot 8-block waves IN PARALLEL with Core 1!
     var nonce: [12]byte = [byte(0); 12]
     fmt.putU64LE(mut &nonce[..], 0, nonceHi)
     var tag: [16]byte = [byte(0); 16]
-    for i in 0..mid {
-        let seq = baseSeq + u32(i)
-        fmt.putU32LE(mut &nonce[..], 8, seq)
-        fmt.putU32LE(mut &aad[..], 48, seq)
-        let sOff = i * blockLen
-        let pOff = i * physLenInt
-        match p.dsCryptos[dsIdx].curGcm.seal(&nonce[..], &aad[..], &scratch[sOff..sOff + blockLen], mut &p.dsCryptos[dsIdx].batchPackBuf[pOff..pOff + blockLen], mut &tag[..]) {
-            Ok(_) {}
-            Err(_) {
-                let _ = p.worker.waitSealBatch()
-                return Err(fmt.LexFsError.CorruptAuth)
+    var lowDigs = array(mid * 48, byte(0))
+    var waveDone = 0
+    while waveDone < mid {
+        let wave = if mid - waveDone >= 8 { 8 } else { mid - waveDone }
+        for wi in 0..wave {
+            let i = waveDone + wi
+            let seq = baseSeq + u32(i)
+            fmt.putU32LE(mut &nonce[..], 8, seq)
+            fmt.putU32LE(mut &aad[..], 48, seq)
+            let sOff = i * blockLen
+            let pOff = i * physLenInt
+            match p.dsCryptos[dsIdx].curGcm.seal(&nonce[..], &aad[..], &srcView[sOff..sOff + blockLen], mut &p.dsCryptos[dsIdx].batchPackBuf[pOff..pOff + blockLen], mut &tag[..]) {
+                Ok(_) {}
+                Err(_) {
+                    let _ = p.worker.waitSealBatch()
+                    p.dsBtreeCaches[dsIdx].restoreProtectedDirty(savedProt)
+                    return Err(fmt.LexFsError.CorruptAuth)
+                }
+            }
+            for t in 0..16 { p.dsCryptos[dsIdx].batchPackBuf[pOff + blockLen + t] = tag[t] }
+        }
+        let wOff = waveDone * physLenInt
+        if wave >= 3 {
+            let wd = chash.sha384Chunks(&p.dsCryptos[dsIdx].batchPackBuf[wOff..wOff + 8 * physLenInt], physLenInt)
+            fmt.copyBytes(mut &lowDigs, waveDone * 48, &wd, 0, wave * 48)
+        } else {
+            for wi in 0..wave {
+                let i = waveDone + wi
+                let pOff = i * physLenInt
+                let wd = chash.sha384(&p.dsCryptos[dsIdx].batchPackBuf[pOff..pOff + physLenInt])
+                fmt.copyBytes(mut &lowDigs, i * 48, &wd, 0, 48)
             }
         }
-        for t in 0..16 { p.dsCryptos[dsIdx].batchPackBuf[pOff + blockLen + t] = tag[t] }
+        waveDone += wave
     }
-    let lowDigs = chash.sha384Chunks(&p.dsCryptos[dsIdx].batchPackBuf[0..lowBufNeed], physLenInt)
     if p.dsCryptos[dsIdx].oracle.isEnabled() {
         for i in 0..count {
             let seq = baseSeq + u32(i)
@@ -2586,17 +2671,6 @@ pub fn (p: mut &LexFsPool) writeContigAppendFromPageCache(
             p.dsCryptos[dsIdx].oracle.logNonce(&p.dsCryptos[dsIdx].curDekHash16[..], &nonce[..], curEp, nextTxg, seq)
         }
     }
-
-    // Snapshot for atomic C6 rollback
-    let savedRoot = p.datasets[dsIdx].rootBtreePtr
-    let savedUsed = p.datasets[dsIdx].usedExclusiveBytes
-    let savedDead = p.dsBtreeCaches[dsIdx].deadSnapshot()
-    let savedProt = p.dsBtreeCaches[dsIdx].protectDirty()
-
-    let dsId = p.datasets[dsIdx].datasetId
-    let temp = p.datasets[dsIdx].temperature
-    let slab = fmt.slabSizeForPayload(physLenInt, p.datasets[dsIdx].blockSize)
-    var newPtrs: []fmt.BlockPtr = withCapacity(count)
 
     // 3. Allocate & write lower half [0..mid) to `wbBuf` (and kick 2 MiB `BLK_BATCH` if full!)
     //    WHILE Core 1 is STILL finishing upper half [mid..count)!
@@ -2696,14 +2770,23 @@ pub fn (p: mut &LexFsPool) writeContigAppendFromPageCache(
         done += 1
     }
 
+    // Overlap BLK_BATCH #1 (>= 1.8 MiB 4K-aligned) behind Core 1 so remaining Wh + ZIL fit in 1 BLK_BATCH #2!
+    if len(newPtrs) > 0 {
+        let lastZi = p.zt.findZoneIdx(newPtrs[len(newPtrs) - 1].zoneId)
+        if lastZi >= 0 {
+            let _fl = p.devs.flushWriteBufIfAtLeast(p.zt.zones[lastZi].devId, 1800000)
+        }
+    }
+
     // 4. Harvest Core 1's upper half [mid..count) & write DIRECTLY from `worker.sealBuf` -> `wbBuf`!
     if !p.worker.waitSealBatch() {
+        // Core 1 returned compressible (status=2) or error -> roll back cleanly & let caller use Zstd path!
         for prev in &newPtrs { p.zt.markExtentDead(prev) }
         p.datasets[dsIdx].rootBtreePtr = savedRoot
         p.datasets[dsIdx].usedExclusiveBytes = savedUsed
         p.dsBtreeCaches[dsIdx].rollbackDeadTo(savedDead)
         p.dsBtreeCaches[dsIdx].restoreProtectedDirty(savedProt)
-        return Err(fmt.LexFsError.CorruptAuth)
+        return Ok(false)
     }
     var hiDigs = array(rem * 48, byte(0))
     if !p.worker.copySealedDigests(mut &hiDigs) {
@@ -2834,6 +2917,11 @@ pub fn (p: mut &LexFsPool) writeContigAppendFromPageCache(
             }
         }
     }
+    if emitIndirectZil {
+        let coveredEnd = firstBlkStart + u64(count) * u64(blockLen)
+        let recSz = if updateInodeSizeTo > coveredEnd { updateInodeSizeTo } else { coveredEnd }
+        p.queueWriteIndirectZil(dsIdx, objId, firstBlkStart, blockLen, recSz, &newPtrs)
+    }
     p.dsBtreeCaches[dsIdx].restoreProtectedDirty(savedProt)
     return Ok(true)
 }
@@ -2855,7 +2943,7 @@ pub fn (p: mut &LexFsPool) writeInodeNoZil(
     data: &[byte],
     tryCompress: bool
 ): Result[Unit, fmt.LexFsError] {
-    return p.writeInodeEx(dsIdx, objId, off, data, tryCompress, false, true)
+    return p.writeInodeEx(dsIdx, objId, off, data, tryCompress, false, false, true)
 }
 
 pub fn (p: mut &LexFsPool) writeInodeNoZilChunk(
@@ -2866,7 +2954,19 @@ pub fn (p: mut &LexFsPool) writeInodeNoZilChunk(
     tryCompress: bool,
     updateInode: bool
 ): Result[Unit, fmt.LexFsError] {
-    return p.writeInodeEx(dsIdx, objId, off, data, tryCompress, false, updateInode)
+    return p.writeInodeEx(dsIdx, objId, off, data, tryCompress, false, false, updateInode)
+}
+
+pub fn (p: mut &LexFsPool) writeInodeChunkEx(
+    dsIdx: int,
+    objId: u64,
+    off: u64,
+    data: &[byte],
+    tryCompress: bool,
+    emitIndirectZil: bool,
+    updateInode: bool
+): Result[Unit, fmt.LexFsError] {
+    return p.writeInodeEx(dsIdx, objId, off, data, tryCompress, false, emitIndirectZil, updateInode)
 }
 
 pub fn (p: mut &LexFsPool) writeInode(
@@ -2876,7 +2976,7 @@ pub fn (p: mut &LexFsPool) writeInode(
     data: &[byte],
     tryCompress: bool
 ): Result[Unit, fmt.LexFsError] {
-    return p.writeInodeEx(dsIdx, objId, off, data, tryCompress, true, true)
+    return p.writeInodeEx(dsIdx, objId, off, data, tryCompress, true, false, true)
 }
 
 fn (p: mut &LexFsPool) writeInodeEx(
@@ -2886,6 +2986,7 @@ fn (p: mut &LexFsPool) writeInodeEx(
     data: &[byte],
     tryCompress: bool,
     queueZil: bool,
+    emitIndirectZil: bool,
     updateInode: bool
 ): Result[Unit, fmt.LexFsError] {
     if !p.writable || p.datasets[dsIdx].readOnly { return Err(fmt.LexFsError.ReadOnly) }
@@ -2923,7 +3024,12 @@ fn (p: mut &LexFsPool) writeInodeEx(
     if len(ino.inlineData) > 0 {
         let oldInline = replace(mut &ino.inlineData, [])
         match writeBlockExtentOpt(mut &p, dsIdx, objId, u64(0), &oldInline, tryCompress, false, true) {
-            Ok(_) {}
+            Ok(bpPromo) {
+                if emitIndirectZil && !bpPromo.isNull() {
+                    let oneBp: []fmt.BlockPtr = [bpPromo]
+                    p.queueWriteIndirectZil(dsIdx, objId, u64(0), int(p.datasets[dsIdx].blockSize), u64(len(oldInline)), &oneBp)
+                }
+            }
             Err(e) {
                 p.datasets[dsIdx].rootBtreePtr = savedRoot
                 p.datasets[dsIdx].usedExclusiveBytes = savedUsed
@@ -3044,6 +3150,11 @@ fn (p: mut &LexFsPool) writeInodeEx(
                     }
                 }
                 let advance = batchCnt * bsInt
+                if emitIndirectZil {
+                    let covEnd = blkStart + u64(advance)
+                    let recSz = if covEnd > newSize { newSize } else { covEnd }
+                    p.queueWriteIndirectZil(dsIdx, objId, blkStart, bsInt, recSz, &newPtrs)
+                }
                 curOff = curOff + u64(advance)
                 srcPos += advance
                 continue
@@ -3054,7 +3165,14 @@ fn (p: mut &LexFsPool) writeInodeEx(
             // Zero-copy slice pass directly into writeBlockExtentOpt (no blkBuf alloc/copy!)
             let isPureAppend = blkStart >= origSize
             match writeBlockExtentOpt(mut &p, dsIdx, objId, blkStart, &data[srcPos..srcPos + take], tryCompress, false, isPureAppend) {
-                Ok(_) {}
+                Ok(bpOne) {
+                    if emitIndirectZil && !bpOne.isNull() {
+                        let oneBp: []fmt.BlockPtr = [bpOne]
+                        let covEnd = curOff + u64(take)
+                        let recSz = if covEnd > newSize { newSize } else { covEnd }
+                        p.queueWriteIndirectZil(dsIdx, objId, blkStart, bsInt, recSz, &oneBp)
+                    }
+                }
                 Err(e) {
                     p.datasets[dsIdx].rootBtreePtr = savedRoot
                     p.datasets[dsIdx].usedExclusiveBytes = savedUsed
@@ -3094,7 +3212,14 @@ fn (p: mut &LexFsPool) writeInodeEx(
             }
             fmt.copyBytes(mut &blkBuf, inBlkOff, data, srcPos, take)
             match writeBlockExtentOpt(mut &p, dsIdx, objId, blkStart, &blkBuf, tryCompress, false, false) {
-                Ok(_) {}
+                Ok(bpRmw) {
+                    if emitIndirectZil && !bpRmw.isNull() {
+                        let oneBp: []fmt.BlockPtr = [bpRmw]
+                        let covEnd = curOff + u64(take)
+                        let recSz = if covEnd > newSize { newSize } else { covEnd }
+                        p.queueWriteIndirectZil(dsIdx, objId, blkStart, bsInt, recSz, &oneBp)
+                    }
+                }
                 Err(e) {
                     p.datasets[dsIdx].rootBtreePtr = savedRoot
                     p.datasets[dsIdx].usedExclusiveBytes = savedUsed
@@ -3197,6 +3322,23 @@ pub fn (p: mut &LexFsPool) truncateInode(dsIdx: int, objId: u64, newSize: u64): 
     return Ok(Unit{})
 }
 
+/// Flushes per-dataset chained ZIL (`domain_bit = 1`) with Barrier 1 (`fsync` fast path) without
+/// implicitly committing a TXG on `NoSpace` (returns `Ok(false)` so the daemon flushes writeback first).
+pub fn (p: mut &LexFsPool) syncDatasetZilOnly(dsIdx: int): Result[bool, fmt.LexFsError] {
+    if !p.writable || p.datasets[dsIdx].readOnly { return Ok(true) }
+    match p.dsZils[dsIdx].syncFlush(mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx], p.txg + u64(1)) {
+        Ok(_) {
+            p.datasets[dsIdx].zilLastTxg = p.dsZils[dsIdx].lastTxg
+            p.datasets[dsIdx].zilLastSeq = p.dsZils[dsIdx].lastSeq
+            return Ok(true)
+        }
+        Err(e) {
+            if e == fmt.LexFsError.NoSpace { return Ok(false) }
+            return Err(e)
+        }
+    }
+}
+
 /// Flushes per-dataset chained ZIL (`domain_bit = 1`) with Barrier 1 (`fsync` fast path).
 /// If the pre-allocated ZIL zone is full or unavailable, falls back cleanly to a 2-barrier TXG commit.
 pub fn (p: mut &LexFsPool) syncDatasetZil(dsIdx: int): Result[Unit, fmt.LexFsError] {
@@ -3258,6 +3400,56 @@ fn (p: mut &LexFsPool) createNodeWithId(
     return Ok(Unit{})
 }
 
+fn (p: mut &LexFsPool) applyWriteIndirectZil(dsIdx: int, rec: &lzil.ZilIntent): Result[Unit, fmt.LexFsError] {
+    let dec = try lzil.decodeWriteIndirectData(&rec.data)
+    if len(dec.ptrs) == 0 || rec.mode == u32(0) { return Ok(Unit{}) }
+    var ino = try p.getInode(dsIdx, rec.objId)
+    let nextTxg = p.txg + u64(1)
+    let dsId = p.datasets[dsIdx].datasetId
+
+    for zd in &dec.zones {
+        let _zi = try p.zt.ensureReplayedZone(zd, nextTxg)
+    }
+
+    let stride = u64(rec.mode)
+    for i in 0..len(dec.ptrs) {
+        let blkOff = rec.offset + u64(i) * stride
+        let bp = dec.ptrs[i]
+        let ek = fmt.BTreeKey{ objId: rec.objId, keyType: fmt.KEY_EXTENT, offset: blkOff }
+        match try btree.treeGet(mut &p.devs, &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr, &ek) {
+            Some(ov) {
+                let oev = try fmt.decodeExtentVal(&ov)
+                if !oev.ptr.isNull() {
+                    if (oev.ptr.flags & fmt.BP_FLAG_CAS_BLOCK) != u16(0) {
+                        let _cd = try casDecRef(mut &p, dsIdx, &oev.ptr)
+                    } else {
+                        p.zt.markExtentDead(&oev.ptr)
+                        accountQuotaSub(mut &p, dsIdx, u64(oev.ptr.physLen))
+                    }
+                }
+            }
+            None {}
+        }
+        try p.zt.recordReplayedBlock(&bp, rec.objId, blkOff)
+        accountQuotaAdd(mut &p, dsIdx, u64(bp.physLen))
+    }
+
+    let nr = try btree.treeUpsertSortedExtents(
+        mut &p.devs, mut &p.zt, mut &p.dsCryptos[dsIdx], mut &p.dsBtreeCaches[dsIdx], &p.datasets[dsIdx].rootBtreePtr,
+        dsId, nextTxg, rec.objId, rec.offset, stride, &dec.ptrs, false
+    )
+    p.datasets[dsIdx].rootBtreePtr = nr
+
+    let coveredEnd = rec.offset + u64(len(dec.ptrs)) * stride
+    let targetSize = if rec.auxId > u64(0) { rec.auxId } else { coveredEnd }
+    if targetSize > ino.size { ino.size = targetSize }
+    ino.inlineData = []
+    ino.mtimeSec = nowSec()
+    ino.ctimeSec = ino.mtimeSec
+    try putInode(mut &p, dsIdx, &ino, false)
+    return Ok(Unit{})
+}
+
 fn (p: mut &LexFsPool) applyZilIntentsCow(dsIdx: int, intents: &[]lzil.ZilIntent): Result[Unit, fmt.LexFsError] {
     for rec in intents {
         if rec.op == fmt.ZIL_OP_CREATE || rec.op == fmt.ZIL_OP_MKDIR {
@@ -3266,6 +3458,8 @@ fn (p: mut &LexFsPool) applyZilIntentsCow(dsIdx: int, intents: &[]lzil.ZilIntent
             let _d1 = p.createNodeWithId(dsIdx, rec.auxId, rec.objId, &rec.pathA, rec.mode, uid, gid, rec.offset)
         } else if rec.op == fmt.ZIL_OP_WRITE {
             let _d2 = p.writeInode(dsIdx, rec.objId, rec.offset, &rec.data, true)
+        } else if rec.op == fmt.ZIL_OP_WRITE_INDIRECT {
+            let _d2i = try p.applyWriteIndirectZil(dsIdx, rec)
         } else if rec.op == fmt.ZIL_OP_TRUNCATE {
             let _d3 = p.truncateInode(dsIdx, rec.objId, rec.offset)
         } else if rec.op == fmt.ZIL_OP_UNLINK {

@@ -164,7 +164,7 @@ const ENODATA: int      = 61
 const EOPNOTSUPP: int   = 95
 const ESTALE: int       = 116
 
-const AUTO_COMMIT_MAX_OPS: int   = 256
+const AUTO_COMMIT_MAX_OPS: int   = 1024
 const AUTO_COMMIT_MAX_BYTES: u64 = 16777216 // 16 MiB (fsync/fdatasync/OP_SYNC enforce immediate durability)
 
 // ---------------------------------------------------------------- Raw Pointer Helpers
@@ -904,10 +904,11 @@ type DirtyInodeState = value record {
     minPg: u64
     maxPg: u64
     preSealed: bool
+    useIndirectZil: bool
 }
 
-const WB_FLUSH_CHUNK_PGS: int = 256 // 1 MiB run -> 64 x 16 KiB (32+32 parallel 2-vCPU AVX-512!)
-const ASYNC_STREAM_BLKS: int  = 8   // 128 KiB (8 x 16 KiB = 1 full 8-way AVX-512 wave) background streaming seal during OP_WRITE
+const WB_FLUSH_CHUNK_PGS: int = 1024 // 4 MiB single-wave 2-vCPU flush (128+128 blocks, 0 multi-wave wakeup!)
+const ASYNC_STREAM_BLKS: int  = 88   // 1.375 MiB single-shot background seal during OP_WRITE (0 harvest churn!)
 
 type DaemonCtx = record {
     pool: lfs.LexFsPool
@@ -1021,7 +1022,7 @@ fn (d: mut &DaemonCtx) getInodeFast(objId: u64): Result[fmt.InodeVal, int] {
     return Ok(ino)
 }
 
-fn (d: mut &DaemonCtx) commitAsyncReadyChunk(): int {
+fn (d: mut &DaemonCtx) commitAsyncReadyChunkEx(emitIndirectZil: bool): int {
     let oid = d.asyncObjId
     let fPg = d.asyncFirstPg
     let nPgs = d.asyncNumPgs
@@ -1036,7 +1037,8 @@ fn (d: mut &DaemonCtx) commitAsyncReadyChunk(): int {
     d.asyncObjId = u64(0)
     d.asyncCount = 0
     if cnt <= 0 || oid == u64(0) { return 0 }
-    match d.pool.commitPreSealedAppendChunk(d.dsIdx, oid, fBlk, bLen, cnt, txg, kEp, fSeq, fl) {
+    let doIzil = emitIndirectZil && !d.pool.dsZils[d.dsIdx].overflowed
+    match d.pool.commitPreSealedAppendChunk(d.dsIdx, oid, fBlk, bLen, cnt, txg, kEp, fSeq, fl, doIzil) {
         Ok(_) {
             d.pageCache.clearContigDirtyRun(oid, fPg, fSlot, nPgs)
             match d.dirtyInodes.get(&oid) {
@@ -1049,6 +1051,7 @@ fn (d: mut &DaemonCtx) commitAsyncReadyChunk(): int {
                         minPg: lo,
                         maxPg: prevDi.maxPg,
                         preSealed: true,
+                        useIndirectZil: prevDi.useIndirectZil,
                     })
                 }
                 None {}
@@ -1059,7 +1062,7 @@ fn (d: mut &DaemonCtx) commitAsyncReadyChunk(): int {
     }
 }
 
-fn (d: mut &DaemonCtx) drainAsyncSeal(discard: bool): int {
+fn (d: mut &DaemonCtx) drainAsyncSealEx(discard: bool, emitIndirectZil: bool): int {
     if d.asyncCount <= 0 { return 0 }
     let ok = d.pool.worker.waitSealBatch()
     if discard || !ok {
@@ -1067,12 +1070,16 @@ fn (d: mut &DaemonCtx) drainAsyncSeal(discard: bool): int {
         d.asyncCount = 0
         return 0
     }
-    return d.commitAsyncReadyChunk()
+    return d.commitAsyncReadyChunkEx(emitIndirectZil)
+}
+
+fn (d: mut &DaemonCtx) drainAsyncSeal(discard: bool): int {
+    return d.drainAsyncSealEx(discard, true)
 }
 
 fn (d: mut &DaemonCtx) maybeKickAsyncStreamSeal(objId: u64): int {
     if !d.pool.worker.active || d.pool.worker.ubInFlight || d.syncAlways { return 0 }
-    if d.pool.datasets[d.dsIdx].mode == fmt.MODE_CAS || !d.pool.dsZils[d.dsIdx].overflowed { return 0 }
+    if d.pool.datasets[d.dsIdx].mode == fmt.MODE_CAS { return 0 }
 
     // 1. Non-blocking poll (~5 ns) to harvest any completed background chunk!
     if d.asyncCount > 0 {
@@ -1083,28 +1090,30 @@ fn (d: mut &DaemonCtx) maybeKickAsyncStreamSeal(objId: u64): int {
             d.asyncCount = 0
             return 0
         }
-        let rc = d.commitAsyncReadyChunk()
+        let rc = d.commitAsyncReadyChunkEx(true)
         if rc != 0 { return rc }
     }
 
-    // 2. If `objId` has >= ASYNC_STREAM_BLKS (16 x 16 KiB = 256 KiB) of contiguous pure-append
-    //    dirty pages ready, fire the Worker Cell in the background and return immediately!
-    var st = DirtyInodeState{ size: u64(0), origDiskSize: u64(0), minPg: u64(0), maxPg: u64(0), preSealed: false }
+    // 2. If `objId` has >= ASYNC_STREAM_BLKS (8..16 x 16 KiB) of contiguous pure-append
+    //    dirty pages ready in indirect-ZIL / streaming mode, fire the Worker Cell in the background!
+    var st = DirtyInodeState{ size: u64(0), origDiskSize: u64(0), minPg: u64(0), maxPg: u64(0), preSealed: false, useIndirectZil: false }
     match d.dirtyInodes.get(&objId) {
         Some(s) { st = s }
         None { return 0 }
     }
+    if !st.useIndirectZil && !d.pool.dsZils[d.dsIdx].overflowed { return 0 }
     let bs = int(d.pool.datasets[d.dsIdx].blockSize)
     let pgsPerBlk = bs / 4096
     if pgsPerBlk <= 0 || (bs & 4095) != 0 { return 0 }
     if (st.minPg % u64(pgsPerBlk)) != u64(0) { return 0 }
     if st.maxPg < st.minPg { return 0 }
     let availPgs = int(st.maxPg - st.minPg + u64(1))
-    // Adaptive chunk sizing: launch early at 8 blocks, scale up to 16 blocks when buffered
-    // (clamped cleanly to the 512 KiB Exchange Arena input capacity for any blockSize 4K..64K).
-    let maxArenaBlks = 524288 / bs
-    var chunkBlks = if availPgs >= 16 * pgsPerBlk { 16 } else { ASYNC_STREAM_BLKS }
-    if chunkBlks > maxArenaBlks { chunkBlks = maxArenaBlks }
+    // Single-shot large streaming chunk (88 x 16 KiB = 1.375 MiB): fires ONCE during a 4 MiB write
+    // so Core 1 seals 1.375 MiB completely overlapped with the remaining 2.625 MiB of OP_WRITE
+    // with ZERO harvest/B+tree churn on Core 0 and ZERO wakeup stalls!
+    let maxArenaBlks = (128 * 16384) / bs
+    var chunkBlks = ASYNC_STREAM_BLKS
+    if chunkBlks > maxArenaBlks { chunkBlks = (maxArenaBlks / 8) * 8 }
     if chunkBlks < 8 { return 0 }
     let chunkPgs = chunkBlks * pgsPerBlk
     if availPgs < chunkPgs { return 0 }
@@ -1185,18 +1194,19 @@ fn (d: mut &DaemonCtx) dropDirtyInode(objId: u64) {
     let _rm = d.dirtyInodes.remove(&objId)
 }
 
-fn (d: mut &DaemonCtx) flushDirtyInode(objId: u64): int {
+fn (d: mut &DaemonCtx) flushDirtyInodeEx(objId: u64, allowIndirectZil: bool): int {
     if d.asyncCount > 0 {
-        let dRc = d.drainAsyncSeal(false)
+        let dRc = d.drainAsyncSealEx(false, allowIndirectZil)
         if dRc != 0 { return dRc }
     }
-    var st = DirtyInodeState{ size: u64(0), origDiskSize: u64(0), minPg: u64(0), maxPg: u64(0), preSealed: false }
+    var st = DirtyInodeState{ size: u64(0), origDiskSize: u64(0), minPg: u64(0), maxPg: u64(0), preSealed: false, useIndirectZil: false }
     match d.dirtyInodes.get(&objId) {
         Some(s) { st = s }
         None { return 0 }
     }
-    if len(d.wbFlushBuf) < WB_FLUSH_CHUNK_PGS * 4096 {
-        d.wbFlushBuf = array(WB_FLUSH_CHUNK_PGS * 4096, byte(0))
+    let emitIzil = allowIndirectZil && st.useIndirectZil && !d.pool.dsZils[d.dsIdx].overflowed
+    if len(d.wbFlushBuf) < 512 * 4096 {
+        d.wbFlushBuf = array(512 * 4096, byte(0))
     }
     var flushedSlots: []int = withCapacity(WB_FLUSH_CHUNK_PGS)
     var pg = st.minPg
@@ -1217,7 +1227,7 @@ fn (d: mut &DaemonCtx) flushDirtyInode(objId: u64): int {
                     if remSpan < maxPgs { maxPgs = remSpan }
                     if maxPgs > WB_FLUSH_CHUNK_PGS { maxPgs = WB_FLUSH_CHUNK_PGS }
                     let wantBlks = (maxPgs / pgsPerBlk)
-                    let alignedBlks = (wantBlks / 8) * 8
+                    let alignedBlks = wantBlks
                     if alignedBlks >= 16 {
                         let alignedPgs = alignedBlks * pgsPerBlk
                         let cSlot = d.pageCache.findContigDirtyRun(objId, pg, alignedPgs)
@@ -1227,7 +1237,7 @@ fn (d: mut &DaemonCtx) flushDirtyInode(objId: u64): int {
                             let updSz = if isLastDirect { st.size } else { u64(0) }
                             match d.pool.writeContigAppendFromPageCache(
                                 d.dsIdx, objId, runStartOff, &d.pageCache, cSlot, bs, alignedBlks,
-                                mut &d.wbFlushBuf, updSz
+                                mut &d.wbFlushBuf, updSz, emitIzil
                             ) {
                                 Ok(usedFast) {
                                     if usedFast {
@@ -1248,8 +1258,9 @@ fn (d: mut &DaemonCtx) flushDirtyInode(objId: u64): int {
         let runStartPg = pg
         var runPgs = 0
         var runBytes = 0
+        let maxRunPgs = len(d.wbFlushBuf) / 4096
         flushedSlots = []
-        while pg <= st.maxPg && runPgs < WB_FLUSH_CHUNK_PGS {
+        while pg <= st.maxPg && runPgs < maxRunPgs {
             let pgOff = pg * u64(4096)
             if pgOff >= st.size { break }
             let sIdx = d.pageCache.findDirtySlot(objId, pg)
@@ -1260,7 +1271,7 @@ fn (d: mut &DaemonCtx) flushDirtyInode(objId: u64): int {
             var spanBytes = if remFile0 < u64(4096) { int(remFile0) } else { 4096 }
             append(mut &flushedSlots, sIdx)
             if spanBytes == 4096 {
-                while pg + u64(spanPgs) <= st.maxPg && runPgs + spanPgs < WB_FLUSH_CHUNK_PGS {
+                while pg + u64(spanPgs) <= st.maxPg && runPgs + spanPgs < maxRunPgs {
                     let nOff = (pg + u64(spanPgs)) * u64(4096)
                     if nOff >= st.size { break }
                     let nRem = st.size - nOff
@@ -1283,7 +1294,7 @@ fn (d: mut &DaemonCtx) flushDirtyInode(objId: u64): int {
             continue
         }
         let isLastChunk = pg > st.maxPg || (pg * u64(4096)) >= st.size
-        match d.pool.writeInodeNoZilChunk(d.dsIdx, objId, runStartPg * u64(4096), &d.wbFlushBuf[0..runBytes], true, isLastChunk) {
+        match d.pool.writeInodeChunkEx(d.dsIdx, objId, runStartPg * u64(4096), &d.wbFlushBuf[0..runBytes], true, emitIzil, isLastChunk) {
             Ok(_) {
                 didAny = true
                 for si in &flushedSlots { d.pageCache.clearSlotDirty(si) }
@@ -1301,9 +1312,13 @@ fn (d: mut &DaemonCtx) flushDirtyInode(objId: u64): int {
     return 0
 }
 
-fn (d: mut &DaemonCtx) flushAllDirtyWriteback(): int {
+fn (d: mut &DaemonCtx) flushDirtyInode(objId: u64): int {
+    return d.flushDirtyInodeEx(objId, true)
+}
+
+fn (d: mut &DaemonCtx) flushAllDirtyWritebackEx(allowIndirectZil: bool): int {
     if len(d.dirtyInodeList) == 0 {
-        if d.asyncCount > 0 { return d.drainAsyncSeal(false) }
+        if d.asyncCount > 0 { return d.drainAsyncSealEx(false, allowIndirectZil) }
         return 0
     }
     var ids: []u64 = replace(mut &d.dirtyInodeList, [])
@@ -1326,8 +1341,8 @@ fn (d: mut &DaemonCtx) flushAllDirtyWriteback(): int {
                 }
             }
         }
-        if len(d.wbFlushBuf) < WB_FLUSH_CHUNK_PGS * 4096 {
-            d.wbFlushBuf = array(WB_FLUSH_CHUNK_PGS * 4096, byte(0))
+        if len(d.wbFlushBuf) < 512 * 4096 {
+            d.wbFlushBuf = array(512 * 4096, byte(0))
         }
         var idx = 0
         while idx < nIds {
@@ -1338,7 +1353,7 @@ fn (d: mut &DaemonCtx) flushAllDirtyWriteback(): int {
             var look = idx
             while look < nIds && len(batchIds) < 16 {
                 let oid = ids[look]
-                var st = DirtyInodeState{ size: u64(0), origDiskSize: u64(0), minPg: u64(0), maxPg: u64(0), preSealed: false }
+                var st = DirtyInodeState{ size: u64(0), origDiskSize: u64(0), minPg: u64(0), maxPg: u64(0), preSealed: false, useIndirectZil: false }
                 var hasSt = false
                 match d.dirtyInodes.get(&oid) {
                     Some(s) { st = s; hasSt = true }
@@ -1348,7 +1363,7 @@ fn (d: mut &DaemonCtx) flushAllDirtyWriteback(): int {
                     look += 1
                     continue
                 }
-                if st.minPg != u64(0) || st.size <= u64(fmt.MAX_INLINE_DATA_LEN) || st.size > bs {
+                if st.minPg != u64(0) || st.size <= u64(fmt.MAX_INLINE_DATA_LEN) || st.size > bs || (allowIndirectZil && st.useIndirectZil) {
                     break
                 }
                 let flen = int(st.size)
@@ -1389,7 +1404,7 @@ fn (d: mut &DaemonCtx) flushAllDirtyWriteback(): int {
                     }
                 }
             }
-            let rc = d.flushDirtyInode(ids[idx])
+            let rc = d.flushDirtyInodeEx(ids[idx], allowIndirectZil)
             if rc != 0 {
                 for j in idx..nIds { append(mut &d.dirtyInodeList, ids[j]) }
                 return rc
@@ -1399,7 +1414,7 @@ fn (d: mut &DaemonCtx) flushAllDirtyWriteback(): int {
         return 0
     }
     for i in 0..nIds {
-        let rc = d.flushDirtyInode(ids[i])
+        let rc = d.flushDirtyInodeEx(ids[i], allowIndirectZil)
         if rc != 0 {
             // Re-queue remaining dirty inodes on error
             for j in i..nIds { append(mut &d.dirtyInodeList, ids[j]) }
@@ -1407,6 +1422,10 @@ fn (d: mut &DaemonCtx) flushAllDirtyWriteback(): int {
         }
     }
     return 0
+}
+
+fn (d: mut &DaemonCtx) flushAllDirtyWriteback(): int {
+    return d.flushAllDirtyWritebackEx(true)
 }
 
 fn (d: mut &DaemonCtx) unwrittenCount(): u32 {
@@ -1424,9 +1443,9 @@ fn (d: mut &DaemonCtx) refreshUnwrittenAndStatfs() {
 fn (d: mut &DaemonCtx) commitDirtyNow(): int {
     if !d.pool.writable { return 0 }
     if d.dirtyOps == 0 && d.dirtyBytes == u64(0) && len(d.dirtyInodeList) == 0 { return 0 }
-    let wbRc = d.flushAllDirtyWriteback()
+    let wbRc = d.flushAllDirtyWritebackEx(false)
     if wbRc != 0 { return wbRc }
-    let drRc = d.drainAsyncSeal(false)
+    let drRc = d.drainAsyncSealEx(false, false)
     if drRc != 0 { return drRc }
     match d.pool.commitTxg() {
         Ok(_) {
@@ -1442,23 +1461,53 @@ fn (d: mut &DaemonCtx) commitDirtyNow(): int {
 }
 
 /// Fast-path per-FD `fsync()` / `fdatasync()` via per-dataset chained encrypted ZIL (domain_bit=1,
-/// 1 write + 1 fdatasync, zero ML-DSA-87 signing, zero double data-zone write!). Falls back to
-/// `commitDirtyNow()` (which flushes dirty writeback first!) when non-ZIL metadata changed,
-/// ZIL overflowed (> 256 KiB streaming write), or ZIL head zone cannot fit pending intents.
-fn (d: mut &DaemonCtx) syncZilOrCommit(fullTxgRequired: bool): int {
+/// 1 write + 1 fdatasync, zero ML-DSA-87 signing, zero double data-zone write!):
+///   - Small writes (<= 32 KiB) carry inline `ZIL_OP_WRITE`.
+///   - Streaming writes (> 32 KiB) flush ONLY the target inode's dirty pages directly to DATA zones
+///     and log compact `ZIL_OP_WRITE_INDIRECT` BlockPtrs (~25 KiB per 4 MiB) -> 1 fdatasync barrier!
+///   - Falls back cleanly to `commitDirtyNow()` when `sync()` (`fullTxgRequired`), non-ZIL metadata
+///     changed, ZIL overflowed, or ZIL head zone cannot fit pending intents.
+fn (d: mut &DaemonCtx) syncZilOrCommitForInos(syncInos: &[]u64, fullTxgRequired: bool): int {
     if !d.pool.writable { return 0 }
     if d.dirtyOps == 0 && d.dirtyBytes == u64(0) && len(d.dirtyInodeList) == 0 { return 0 }
-    if fullTxgRequired || d.syncAlways || d.zilNeedsFullTxg ||
-        !d.pool.dsZils[d.dsIdx].canFitPending(&d.pool.zt) {
+    if fullTxgRequired || d.syncAlways || d.zilNeedsFullTxg || d.pool.dsZils[d.dsIdx].overflowed {
+        return d.commitDirtyNow()
+    }
+    // Flush ONLY targeted inodes that use Indirect ZIL (never touch unrelated small dirty files
+    // already durable in ZIL!)
+    for i in 0..len(syncInos) {
+        let oid = syncInos[i]
+        if oid == u64(0) { continue }
+        var needFlush = false
+        match d.dirtyInodes.get(&oid) {
+            Some(st) {
+                if st.useIndirectZil { needFlush = true }
+            }
+            None {}
+        }
+        if needFlush {
+            let rcF = d.flushDirtyInodeEx(oid, true)
+            if rcF != 0 { return rcF }
+        }
+    }
+    if !d.pool.dsZils[d.dsIdx].canFitPending(&d.pool.zt) {
         return d.commitDirtyNow()
     }
     if len(d.pool.dsZils[d.dsIdx].pending) == 0 {
         return 0
     }
-    match d.pool.syncDatasetZil(d.dsIdx) {
-        Ok(_) { return 0 }
+    match d.pool.syncDatasetZilOnly(d.dsIdx) {
+        Ok(synced) {
+            if !synced { return d.commitDirtyNow() }
+            return 0
+        }
         Err(e) { return -e.errno() }
     }
+}
+
+fn (d: mut &DaemonCtx) syncZilOrCommit(fullTxgRequired: bool): int {
+    let empty: []u64 = []
+    return d.syncZilOrCommitForInos(&empty, fullTxgRequired)
 }
 
 fn (d: mut &DaemonCtx) noteMutatedKeepCache(addedBytes: u64, forceFlush: bool): int {
@@ -2006,14 +2055,19 @@ fn (d: mut &DaemonCtx) dispatchOp(
             if d.pageCache.dirtySlots + (takeLen / 4096) + 4 >= (d.pageCache.numSlots / 2) {
                 try checkRc(d.flushAllDirtyWriteback())
             }
-            // Fast overflow check before copying wrBuf when a streaming write pushes ZIL over 64 KiB!
-            if !d.pool.dsZils[dsIdx].overflowed &&
-                d.pool.dsZils[dsIdx].pendingBytes + u64(takeLen) + u64(64) > u64(65536) {
-                d.pool.dsZils[dsIdx].overflowed = true
-                d.pool.dsZils[dsIdx].pendingBytes = u64(0)
-                d.pool.dsZils[dsIdx].pending = []
+            // ZFS-style Indirect ZIL mode: streaming writes (> 32 KiB) or writes that would exceed
+            // the 64 KiB inline ZIL budget switch this inode to `useIndirectZil = true` (0 double write,
+            // 0 ZIL wipe — `ZIL_OP_CREATE` and prior causal intents stay intact in ZIL!).
+            var prevUseIndirect = false
+            match d.dirtyInodes.get(&objId) {
+                Some(pdi) { prevUseIndirect = pdi.useIndirectZil }
+                None {}
             }
-            let direct4k = d.pool.dsZils[dsIdx].overflowed && (writeOff & u64(4095)) == u64(0) && (takeLen & 4095) == 0
+            let wantIndirect = prevUseIndirect ||
+                d.pool.dsZils[dsIdx].overflowed ||
+                takeLen > 32768 ||
+                d.pool.dsZils[dsIdx].pendingBytes + u64(takeLen) + u64(64) > u64(65536)
+            let direct4k = wantIndirect && (writeOff & u64(4095)) == u64(0) && (takeLen & 4095) == 0
             var okAll = true
             if direct4k {
                 let firstPgW = writeOff >> 12
@@ -2071,20 +2125,20 @@ fn (d: mut &DaemonCtx) dispatchOp(
                         d.dirtyInodes.put(objId, DirtyInodeState{
                             size: ns, origDiskSize: prevDi.origDiskSize,
                             minPg: lo, maxPg: hi, preSealed: prevDi.preSealed,
+                            useIndirectZil: prevDi.useIndirectZil || wantIndirect,
                         })
                     }
                     None {
                         d.dirtyInodes.put(objId, DirtyInodeState{
                             size: newSize, origDiskSize: stBefore.size,
                             minPg: firstPg, maxPg: lastPg, preSealed: false,
+                            useIndirectZil: wantIndirect,
                         })
                         append(mut &d.dirtyInodeList, objId)
                     }
                 }
-                if copiedWrBuf {
+                if !wantIndirect && copiedWrBuf {
                     d.pool.queueZilWriteRaw(dsIdx, objId, writeOff, &d.wrBuf[0..takeLen])
-                } else if writeOff >= stBefore.size {
-                    try checkRc(d.maybeKickAsyncStreamSeal(objId))
                 }
                 didWriteback = true
             } else {
@@ -2641,7 +2695,9 @@ fn (d: mut &DaemonCtx) dispatchOp(
     }
 
     if op == OP_SYNC {
-        let rcS = d.syncZilOrCommit(reqIno == u32(0))
+        var oneIno: []u64 = []
+        if reqIno != u32(0) { append(mut &oneIno, u64(reqIno)) }
+        let rcS = d.syncZilOrCommitForInos(&oneIno, reqIno == u32(0))
         try checkRc(rcS)
         rawPutU32(sh, 80, if d.dirtyOps == 0 && d.dirtyBytes == u64(0) { u32(1) } else { u32(0) })
         return Ok(Unit{})
@@ -3181,7 +3237,7 @@ fn main() {
         openOrphanPins: newFastMap(),
         dirtyInodes: newFastMap(),
         dirtyInodeList: [],
-        wbFlushBuf: array(WB_FLUSH_CHUNK_PGS * 4096, byte(0)), // Pre-warmed L2-resident flush buffer
+        wbFlushBuf: array(512 * 4096, byte(0)), // Pre-warmed 2 MiB flush buffer
         mountPoint: mountPoint.clone(),
         syncAlways: syncAlways,
         shmPtr: shmPtr,
@@ -3283,12 +3339,18 @@ fn main() {
 
         if len(syncSlots) > 0 && !devStale {
             var needFullTxg = false
+            var syncInos: []u64 = withCapacity(len(syncSlots))
             for si in 0..len(syncSlots) {
                 let ssh = ctx.slotShmPtrs[int(syncSlots[si])]
-                if rawGetU32(ssh, 20) == u32(0) { needFullTxg = true; break }
+                let ino32 = rawGetU32(ssh, 20)
+                if ino32 == u32(0) {
+                    needFullTxg = true
+                    break
+                }
+                append(mut &syncInos, u64(ino32))
             }
             let t0 = time.monotonicNs()
-            let grpRc = ctx.syncZilOrCommit(needFullTxg)
+            let grpRc = ctx.syncZilOrCommitForInos(&syncInos, needFullTxg)
             let dt = time.monotonicNs() - t0
             let allClean = if grpRc == 0 && ctx.dirtyOps == 0 && ctx.dirtyBytes == u64(0) { u32(1) } else { u32(0) }
             for si in 0..len(syncSlots) {

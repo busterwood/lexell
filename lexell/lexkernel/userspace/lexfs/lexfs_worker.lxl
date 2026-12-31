@@ -41,8 +41,8 @@ const CMD_SET_OUT_BUF: byte    = 4
 //   [120..124]: digOff (u32 LE, byte offset of SHA-384 digests inside outBuf)
 //   [124..128]: reserved
 const HDR_LEN: int             = 128
-const SEAL_IN_CAP: int         = 128 + 32 * 16384 + 4096      // ~528 KiB plaintext input ArenaBuf
-const SEAL_OUT_CAP: int        = 128 + 32 * 16400 + 32 * 48 + 4096 // ~530 KiB ciphertext+digests output ArenaBuf
+const SEAL_IN_CAP: int         = 128 + 168 * 16384 + 4096           // ~2.63 MiB plaintext input ArenaBuf (60/40 single-wave 4 MiB flush!)
+const SEAL_OUT_CAP: int        = 128 + 168 * 16400 + 168 * 48 + 4096 // ~2.70 MiB ciphertext+digests output ArenaBuf
 const UB_ARENA_CAP: int        = 128 + fmt.UBERBLOCK_SLOT_SIZE + 64
 
 fn cryptoWorkerLoop(ports: cell.Ports[cell.ArenaBuf, cell.ArenaBuf]): int {
@@ -83,6 +83,7 @@ fn cryptoWorkerLoop(ports: cell.Ports[cell.ArenaBuf, cell.ArenaBuf]): int {
                 let inSl = buf.bytesMut()
                 let outSl = outBuf.bytesMut()
                 let hasDek = inSl[2] != byte(0)
+                let checkComp = inSl[3] != byte(0)
                 let blockLen = int(fmt.getU32LE(inSl, 4))
                 let count = int(fmt.getU32LE(inSl, 8))
                 let firstSeq = fmt.getU32LE(inSl, 12)
@@ -102,39 +103,74 @@ fn cryptoWorkerLoop(ports: cell.Ports[cell.ArenaBuf, cell.ArenaBuf]): int {
                     }
                     for z in 0..32 { inSl[84 + z] = byte(0) }
                 }
-                if hasGcm && count > 0 && blockLen > 0 &&
+                var isComp = false
+                if checkComp && count > 0 && blockLen >= 256 && HDR_LEN + count * blockLen <= len(inSl) {
+                    for bi in 0..count {
+                        let bOff = HDR_LEN + bi * blockLen
+                        var prev = inSl[bOff]
+                        var runs = 0
+                        var asciiCnt = 0
+                        for j in 0..32 {
+                            let b = inSl[bOff + j * 8]
+                            if j > 0 && b == prev { runs += 1 }
+                            prev = b
+                            if b == byte(0) || (b >= byte(32) && b <= byte(126)) { asciiCnt += 1 }
+                        }
+                        if runs >= 4 || asciiCnt >= 26 {
+                            isComp = true
+                            break
+                        }
+                    }
+                }
+                if isComp {
+                    outSl[1] = byte(2) // Compressible: caller falls back cleanly to Zstd path
+                } else if hasGcm && count > 0 && blockLen > 0 &&
                     HDR_LEN + count * blockLen <= len(inSl) &&
                     outOff + lanes * physLen <= digOff &&
                     digOff + count * 48 <= len(outSl) {
                     fmt.putU64LE(mut &nonce[..], 0, nonceHi)
                     for a in 0..60 { aad[a] = inSl[24 + a] }
                     ok = true
-                    for i in 0..count {
-                        let seq = firstSeq + u32(i)
-                        fmt.putU32LE(mut &nonce[..], 8, seq)
-                        fmt.putU32LE(mut &aad[..], 48, seq)
-                        let sOff = HDR_LEN + i * blockLen
-                        let pOff = outOff + i * physLen
-                        match curGcm.seal(&nonce[..], &aad[..], &inSl[sOff..sOff + blockLen], mut &outSl[pOff..pOff + blockLen], mut &tag[..]) {
-                            Ok(_) {}
-                            Err(_) { ok = false; break }
+                    // L2-hot 8-block waves: AES-256-GCM + 8-way AVX-512 SHA-384 while ciphertext stays hot in cache!
+                    var done = 0
+                    while done < count && ok {
+                        let wave = if count - done >= 8 { 8 } else { count - done }
+                        for wi in 0..wave {
+                            let i = done + wi
+                            let seq = firstSeq + u32(i)
+                            fmt.putU32LE(mut &nonce[..], 8, seq)
+                            fmt.putU32LE(mut &aad[..], 48, seq)
+                            let sOff = HDR_LEN + i * blockLen
+                            let pOff = outOff + i * physLen
+                            match curGcm.seal(&nonce[..], &aad[..], &inSl[sOff..sOff + blockLen], mut &outSl[pOff..pOff + blockLen], mut &tag[..]) {
+                                Ok(_) {}
+                                Err(_) { ok = false; break }
+                            }
+                            for t in 0..16 { outSl[pOff + blockLen + t] = tag[t] }
                         }
-                        for t in 0..16 { outSl[pOff + blockLen + t] = tag[t] }
-                    }
-                    if ok {
-                        if count >= 3 {
-                            let digs = chash.sha384Chunks(&outSl[outOff..outOff + lanes * physLen], physLen)
-                            fmt.copyBytes(mut &outSl, digOff, &digs, 0, count * 48)
+                        if !ok { break }
+                        if wave == 8 {
+                            let wOff = outOff + done * physLen
+                            let digs = chash.sha384Chunks(&outSl[wOff..wOff + 8 * physLen], physLen)
+                            fmt.copyBytes(mut &outSl, digOff + done * 48, &digs, 0, 8 * 48)
+                        } else if wave >= 3 {
+                            let wOff = outOff + done * physLen
+                            let digs = chash.sha384Chunks(&outSl[wOff..wOff + 8 * physLen], physLen)
+                            fmt.copyBytes(mut &outSl, digOff + done * 48, &digs, 0, wave * 48)
                         } else {
-                            for i in 0..count {
+                            for wi in 0..wave {
+                                let i = done + wi
                                 let pOff = outOff + i * physLen
                                 let h = chash.sha384(&outSl[pOff..pOff + physLen])
                                 fmt.copyBytes(mut &outSl, digOff + i * 48, &h, 0, 48)
                             }
                         }
+                        done += wave
                     }
+                    outSl[1] = if ok { byte(1) } else { byte(0) }
+                } else {
+                    outSl[1] = byte(0)
                 }
-                outSl[1] = if ok { byte(1) } else { byte(0) }
             }
             let _s1 = tx.send(buf)
             let _s2 = tx.send(outBuf)
@@ -607,55 +643,23 @@ pub fn (w: mut &CryptoWorker) startSealBatchFromPageCache(
         None { return false }
     }
     let needDek = !w.dekMatches(dekHash16)
-    var compressible = false
     {
         let sl = sin.bytesMut()
         pc.copyOutFromSlot(firstSlot, mut &sl, HDR_LEN, inBytes)
-        if checkCompress {
-            for bi in 0..count {
-                let bOff = HDR_LEN + bi * blockLen
-                var prev = sl[bOff]
-                var runs = 0
-                var seen: [32]byte = [byte(0); 32]
-                var uniq = 0
-                for j in 0..256 {
-                    let b = sl[bOff + j]
-                    if j > 0 && b == prev { runs += 1 }
-                    prev = b
-                    let bi8 = int(b) >> 3
-                    let mask = byte(1 << (int(b) & 7))
-                    if (seen[bi8] & mask) == byte(0) {
-                        seen[bi8] = seen[bi8] | mask
-                        uniq += 1
-                    }
-                }
-                if runs >= 32 || uniq < 120 {
-                    compressible = true
-                    break
-                }
-            }
+        sl[0] = CMD_SEAL_BATCH
+        sl[1] = byte(0)
+        sl[2] = if needDek { byte(1) } else { byte(0) }
+        sl[3] = if checkCompress { byte(1) } else { byte(0) }
+        fmt.putU32LE(mut &sl, 4, u32(blockLen))
+        fmt.putU32LE(mut &sl, 8, u32(count))
+        fmt.putU32LE(mut &sl, 12, firstSeq)
+        fmt.putU64LE(mut &sl, 16, nonceHi)
+        fmt.copyBytes(mut &sl, 24, aadBase, 0, 60)
+        if needDek {
+            fmt.copyBytes(mut &sl, 84, dek, 0, 32)
         }
-        if !compressible {
-            sl[0] = CMD_SEAL_BATCH
-            sl[1] = byte(0)
-            sl[2] = if needDek { byte(1) } else { byte(0) }
-            sl[3] = byte(0)
-            fmt.putU32LE(mut &sl, 4, u32(blockLen))
-            fmt.putU32LE(mut &sl, 8, u32(count))
-            fmt.putU32LE(mut &sl, 12, firstSeq)
-            fmt.putU64LE(mut &sl, 16, nonceHi)
-            fmt.copyBytes(mut &sl, 24, aadBase, 0, 60)
-            if needDek {
-                fmt.copyBytes(mut &sl, 84, dek, 0, 32)
-            }
-            fmt.putU32LE(mut &sl, 116, u32(outOff))
-            fmt.putU32LE(mut &sl, 120, u32(digOff))
-        }
-    }
-    if compressible {
-        w.sealInBuf = Some(sin)
-        w.sealBuf = Some(sb)
-        return false
+        fmt.putU32LE(mut &sl, 116, u32(outOff))
+        fmt.putU32LE(mut &sl, 120, u32(digOff))
     }
     if needDek {
         for i in 0..16 { w.cachedDekHash16[i] = dekHash16[i] }
