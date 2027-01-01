@@ -210,8 +210,6 @@ pub const SCHEMA_PROPCNT_BYTES: int     = SCHEMA_PROTO_SLOTS * 2
 pub const SCHEMA_NOT_NUM_BYTES: int     = SCHEMA_PROTO_SLOTS * 4
 pub const SCHEMA_REP_MAX_SLOTS: int     = 256
 pub const SCHEMA_REP_CHUNKS: int        = 16
-pub const SCHEMA_REP_BYTES: int         = SCHEMA_PROTO_BYTES * SCHEMA_REP_CHUNKS
-pub const SCHEMA_NOT_NUM_ALL_BYTES: int = SCHEMA_NOT_NUM_BYTES * SCHEMA_REP_CHUNKS
 pub const GC_SCRATCH_BYTES: int         = 4096
 pub const GC_GREY_CAP: int              = 524288 // 512K u32 entries (2 MiB MAP_NORESERVE)
 pub const GC_GREY_BYTES: int            = GC_GREY_CAP * 4
@@ -243,7 +241,6 @@ pub const IMMIX_END: u32          = 0x21810000
 pub const IMMIX_BLOCK_SHIFT: int  = 15
 pub const IMMIX_BLOCK_BYTES: u32  = 32768
 pub const IMMIX_LINE_SHIFT: int   = 8
-pub const IMMIX_LINE_BYTES: u32   = 256
 pub const IMMIX_LINES_PER_BLK: int = 128
 pub const IMMIX_MAX_BLOCKS: int   = 16384 // 512 MiB / 32 KiB
 pub const IMMIX_OBJ_MARK_BYTES: int  = 2097152 // 1 bit per 32B cell
@@ -318,7 +315,6 @@ pub const SCHEMA_ARRAY_BUFFER: u32 = 13
 pub const SCHEMA_TYPED_ARRAY: u32  = 14
 pub const SCHEMA_PROTO_EMPTY: u32  = 15
 pub const SCHEMA_DOM_ELEMENT: u32  = 16
-pub const SCHEMA_DOM_TEXT: u32     = 17
 pub const SCHEMA_DOM_EVENT: u32    = 18
 pub const SCHEMA_ITER: u32         = 19
 pub const SCHEMA_SYMBOL: u32       = 20
@@ -351,7 +347,6 @@ pub const SFLAG_FROZEN: u16        = 1024
 pub const SFLAG_INTEGRITY_MASK: u16 = 1792
 pub const SFLAG_F64_CHECKED: u16   = 2048
 pub const SFLAG_HAS_TRANS_OUT: u16 = 4096
-pub const SFLAG_WATCHED_TARGET: u16 = 8192
 
 // String flags
 pub const HSTR_ALIVE: byte         = 1
@@ -3977,8 +3972,6 @@ pub fn (h: mut &Heap) strUtf16CodePointAt(v: js_val.JsVal, idx: int): int {
     }
     return -1
 }
-
-const LAZY_STR_DATA_LIMIT: int = 28 * 1024 * 1024
 
 pub fn (h: mut &Heap) ensureFlatText(id: int) {
     if id < 0 || id >= len(h.heapStrs) { return }
@@ -8178,33 +8171,7 @@ pub fn (h: mut &Heap) collectImmixSticky(stackBase: ptr, activeRbx: ptr): GcStat
     }
 
     // 2. Scan active VM stack & scrub dead slots up to stackHighWater
-    let baseAddr = cPtrAddr(stackBase)
-    let topAddr = cPtrAddr(activeRbx)
-    var scannedSlots = 0
-    var activeStkPtr = h.stackBase
-    var activeStkAddr = if !isNull(h.stackBase) { cPtrAddr(h.stackBase) } else { 0 }
-    if baseAddr != 0 && topAddr > baseAddr {
-        let nSlots = (topAddr - baseAddr) / 8
-        for i in 0..nSlots { h.markImmixStickyVal(peekU64(stackBase, i)) }
-        scannedSlots = nSlots
-        activeStkPtr = stackBase
-        activeStkAddr = baseAddr
-    } else if !isNull(h.stackBase) && h.stackLiveSlots > 0 {
-        for i in 0..h.stackLiveSlots { h.markImmixStickyVal(peekU64(h.stackBase, i)) }
-        scannedSlots = h.stackLiveSlots
-    }
-    if activeStkAddr != 0 {
-        let cageHiAddr = js_val.u64BitsToInt(peekU64(h.cage, int(CAGE_STACK_HIGH_OFF >> 3)))
-        let cageHiSlot = if cageHiAddr > activeStkAddr { ((cageHiAddr - activeStkAddr) >> 3) + 256 } else { 0 }
-        var hiSlot = h.stackHighWater
-        if cageHiSlot > hiSlot { hiSlot = cageHiSlot }
-        if hiSlot > 65536 { hiSlot = 65536 }
-        if hiSlot > scannedSlots {
-            for i in scannedSlots..hiSlot { pokeU64(activeStkPtr, i, js_val.JS_UNDEF) }
-        }
-        h.stackHighWater = scannedSlots
-        pokeU64(h.cage, int(CAGE_STACK_HIGH_OFF >> 3), js_val.intBitsToU64(activeStkAddr + scannedSlots * 8))
-    }
+    h.scanAndScrubStackRoots(stackBase, activeRbx, false)
 
     // 2b. A major mark in progress still has to scan (or rescan) what it has marked, even objects that
     // have died since. Keep those and everything they reach: sweeping their children here would leave
@@ -8319,95 +8286,16 @@ pub fn (h: mut &Heap) collectImmixSticky(stackBase: ptr, activeRbx: ptr): GcStat
             }
         }
     }
-    while ci < immixLastCard {
-        if (ci & 7) == 0 && ci + 8 <= immixLastCard {
-            let qIdx = int((CARD_BASE + u32(ci)) >> 3)
-            let word = peekU64(h.cage, qIdx)
-            var mask = if keepMajorBit { word & u64(0x0101010101010101) } else { word }
-            if mask == u64(0) { ci += 8; continue }
-            pokeU64(h.cage, qIdx, if keepMajorBit { word & u64(0x0202020202020202) } else { u64(0) })
-            while mask != u64(0) {
-                let k = int(mask.trailingZeros()) >> 3
-                mask &= ~(u64(0xFF) << (k * 8))
-                let cardOff = u32(ci + k) << CARD_SHIFT
-                let unitStart = int((cardOff - IMMIX_BASE) >> 5)
-                var bits = (peekU64(h.immixObjMark, unitStart >> 6) >> (unitStart & 63)) & u64(0xFFFF)
-                while bits != u64(0) {
-                    let b = int(bits.trailingZeros())
-                    let cellOff = cardOff + u32(b << 5)
-                    let step = h.scanImmixStickyCell(cellOff)
-                    bits &= ~((if step == 2 { u64(3) } else { u64(1) }) << b)
-                }
-            }
-            ci += 8
-            continue
-        }
-        let cb = h.readU8(CARD_BASE + u32(ci))
-        let wantScan = if keepMajorBit { (cb & byte(1)) != byte(0) } else { cb != byte(0) }
-        if wantScan {
-            h.writeU8(CARD_BASE + u32(ci), if keepMajorBit { cb & byte(2) } else { byte(0) })
-            let cardOff = u32(ci) << CARD_SHIFT
-            let unitStart = int((cardOff - IMMIX_BASE) >> 5)
-            var bits = (peekU64(h.immixObjMark, unitStart >> 6) >> (unitStart & 63)) & u64(0xFFFF)
-            while bits != u64(0) {
-                let b = int(bits.trailingZeros())
-                let cellOff = cardOff + u32(b << 5)
-                let step = h.scanImmixStickyCell(cellOff)
-                bits &= ~((if step == 2 { u64(3) } else { u64(1) }) << b)
-            }
-        }
-        ci += 1
-    }
+    let stickyScanMask64 = if keepMajorBit { u64(0x0101010101010101) } else { ~u64(0) }
+    let stickyKeepMask64 = if keepMajorBit { u64(0x0202020202020202) } else { u64(0) }
+    let stickyScanBit = if keepMajorBit { byte(1) } else { byte(0xFF) }
+    let stickyKeepBit = if keepMajorBit { byte(2) } else { byte(0) }
+    h.scanDirtyCardsRange(ci, immixLastCard, stickyScanMask64, stickyKeepMask64, stickyScanBit, stickyKeepBit, 0)
 
     // 4. Scan dirty cards in Old-Gen [OLD_CELL_BASE .. oldHighWater)
     let oldFirstCard = int(OLD_CELL_BASE >> CARD_SHIFT)
     let oldLastCard = int(h.oldHighWater >> CARD_SHIFT)
-    ci = oldFirstCard
-    while ci < oldLastCard {
-        if (ci & 7) == 0 && ci + 8 <= oldLastCard {
-            let qIdx = int((CARD_BASE + u32(ci)) >> 3)
-            let word = peekU64(h.cage, qIdx)
-            var mask = if keepMajorBit { word & u64(0x0101010101010101) } else { word }
-            if mask == u64(0) { ci += 8; continue }
-            pokeU64(h.cage, qIdx, if keepMajorBit { word & u64(0x0202020202020202) } else { u64(0) })
-            while mask != u64(0) {
-                let k = int(mask.trailingZeros()) >> 3
-                mask &= ~(u64(0xFF) << (k * 8))
-                let cardOff = u32(ci + k) << CARD_SHIFT
-                let pageIdx = int((cardOff - OLD_CELL_BASE) >> 16)
-                if pageIdx >= 0 && pageIdx < len(h.oldPages) {
-                    let unitStart = int((cardOff - h.oldPages[pageIdx].baseOff) >> 5)
-                    var bits = (peekU64(h.oldAllocArena, pageIdx * WORDS_PER_PAGE + (unitStart >> 6)) >> (unitStart & 63)) & u64(0xFFFF)
-                    while bits != u64(0) {
-                        let b = int(bits.trailingZeros())
-                        let cellOff = h.oldPages[pageIdx].baseOff + u32((unitStart + b) * 32)
-                        let step = h.scanImmixStickyCell(cellOff)
-                        bits &= ~((if step == 2 { u64(3) } else { u64(1) }) << b)
-                    }
-                }
-            }
-            ci += 8
-            continue
-        }
-        let cb = h.readU8(CARD_BASE + u32(ci))
-        let wantOldScan = if keepMajorBit { (cb & byte(1)) != byte(0) } else { cb != byte(0) }
-        if wantOldScan {
-            h.writeU8(CARD_BASE + u32(ci), if keepMajorBit { cb & byte(2) } else { byte(0) })
-            let cardOff = u32(ci) << CARD_SHIFT
-            let pageIdx = int((cardOff - OLD_CELL_BASE) >> 16)
-            if pageIdx >= 0 && pageIdx < len(h.oldPages) {
-                let unitStart = int((cardOff - h.oldPages[pageIdx].baseOff) >> 5)
-                var bits = (peekU64(h.oldAllocArena, pageIdx * WORDS_PER_PAGE + (unitStart >> 6)) >> (unitStart & 63)) & u64(0xFFFF)
-                while bits != u64(0) {
-                    let b = int(bits.trailingZeros())
-                    let cellOff = h.oldPages[pageIdx].baseOff + u32((unitStart + b) * 32)
-                    let step = h.scanImmixStickyCell(cellOff)
-                    bits &= ~((if step == 2 { u64(3) } else { u64(1) }) << b)
-                }
-            }
-        }
-        ci += 1
-    }
+    h.scanDirtyCardsRange(oldFirstCard, oldLastCard, stickyScanMask64, stickyKeepMask64, stickyScanBit, stickyKeepBit, 1)
 
     // 5. Drain any remaining grey worklist (from Old-Gen dirty cards or greyBuf overflow)
     let xD1 = if h.gcStatsEnabled { time.monotonicNs() } else { 0 }
@@ -9160,6 +9048,10 @@ fn (h: mut &Heap) markImmixMajorRoots(stackBase: ptr, activeRbx: ptr) {
             h.markImmixMajorVal(h.pendingFinJobs[fi].heldValue)
         }
     }
+    h.scanAndScrubStackRoots(stackBase, activeRbx, true)
+}
+
+fn (h: mut &Heap) scanAndScrubStackRoots(stackBase: ptr, activeRbx: ptr, isMajor: bool) {
     let baseAddr = cPtrAddr(stackBase)
     let topAddr = cPtrAddr(activeRbx)
     var scannedSlots = 0
@@ -9167,12 +9059,20 @@ fn (h: mut &Heap) markImmixMajorRoots(stackBase: ptr, activeRbx: ptr) {
     var activeStkAddr = if !isNull(h.stackBase) { cPtrAddr(h.stackBase) } else { 0 }
     if baseAddr != 0 && topAddr > baseAddr {
         let nSlots = (topAddr - baseAddr) / 8
-        for i in 0..nSlots { h.markImmixMajorVal(peekU64(stackBase, i)) }
+        if isMajor {
+            for i in 0..nSlots { h.markImmixMajorVal(peekU64(stackBase, i)) }
+        } else {
+            for i in 0..nSlots { h.markImmixStickyVal(peekU64(stackBase, i)) }
+        }
         scannedSlots = nSlots
         activeStkPtr = stackBase
         activeStkAddr = baseAddr
     } else if !isNull(h.stackBase) && h.stackLiveSlots > 0 {
-        for i in 0..h.stackLiveSlots { h.markImmixMajorVal(peekU64(h.stackBase, i)) }
+        if isMajor {
+            for i in 0..h.stackLiveSlots { h.markImmixMajorVal(peekU64(h.stackBase, i)) }
+        } else {
+            for i in 0..h.stackLiveSlots { h.markImmixStickyVal(peekU64(h.stackBase, i)) }
+        }
         scannedSlots = h.stackLiveSlots
     }
     if activeStkAddr != 0 {
@@ -9186,6 +9086,79 @@ fn (h: mut &Heap) markImmixMajorRoots(stackBase: ptr, activeRbx: ptr) {
         }
         h.stackHighWater = scannedSlots
         pokeU64(h.cage, int(CAGE_STACK_HIGH_OFF >> 3), js_val.intBitsToU64(activeStkAddr + scannedSlots * 8))
+    }
+}
+
+fn (h: mut &Heap) scanDirtyCardAt(cardOff: u32, mode: int) {
+    if mode == 0 {
+        let unitStart = int((cardOff - IMMIX_BASE) >> 5)
+        var bits = (peekU64(h.immixObjMark, unitStart >> 6) >> (unitStart & 63)) & u64(0xFFFF)
+        while bits != u64(0) {
+            let b = int(bits.trailingZeros())
+            let step = h.scanImmixStickyCell(cardOff + u32(b << 5))
+            bits &= ~((if step == 2 { u64(3) } else { u64(1) }) << b)
+        }
+    } else if mode == 1 {
+        let pageIdx = int((cardOff - OLD_CELL_BASE) >> 16)
+        if pageIdx >= 0 && pageIdx < len(h.oldPages) {
+            let unitStart = int((cardOff - h.oldPages[pageIdx].baseOff) >> 5)
+            var bits = (peekU64(h.oldAllocArena, pageIdx * WORDS_PER_PAGE + (unitStart >> 6)) >> (unitStart & 63)) & u64(0xFFFF)
+            while bits != u64(0) {
+                let b = int(bits.trailingZeros())
+                let step = h.scanImmixStickyCell(h.oldPages[pageIdx].baseOff + u32((unitStart + b) * 32))
+                bits &= ~((if step == 2 { u64(3) } else { u64(1) }) << b)
+            }
+        }
+    } else if mode == 2 {
+        let unitStart = int((cardOff - IMMIX_BASE) >> 5)
+        var bits = (peekU64(h.immixMajObjMark, unitStart >> 6) >> (unitStart & 63)) & u64(0xFFFF)
+        while bits != u64(0) {
+            let b = int(bits.trailingZeros())
+            h.scanImmixMajorCell(cardOff + u32(b << 5))
+            bits &= ~(u64(1) << b)
+        }
+    } else {
+        let pageIdx = int((cardOff - OLD_CELL_BASE) >> 16)
+        if pageIdx >= 0 && pageIdx < len(h.oldPages) {
+            let unitStart = int((cardOff - h.oldPages[pageIdx].baseOff) >> 5)
+            var bits = (peekU64(h.oldMarkArena, pageIdx * WORDS_PER_PAGE + (unitStart >> 6)) >> (unitStart & 63)) & u64(0xFFFF)
+            while bits != u64(0) {
+                let b = int(bits.trailingZeros())
+                let cellOff = h.oldPages[pageIdx].baseOff + u32((unitStart + b) * 32)
+                h.scanImmixMajorCell(cellOff)
+                let hdr = peekU64(h.cage, int(cellOff >> 3))
+                let sid = u32(hdr & u64(0xFFFFFFFF))
+                let rawAux = u32(hdr >> 32)
+                let cap7 = (rawAux & AUX_FLAG_CAP7) != u32(0) && (sid >= FIRST_USER_SCHEMA || ((CAP7_MASK >> int(sid)) & u32(1)) != u32(0))
+                bits &= ~((if cap7 { u64(3) } else { u64(1) }) << b)
+            }
+        }
+    }
+}
+
+fn (h: mut &Heap) scanDirtyCardsRange(firstCard: int, lastCard: int, scanMask64: u64, keepMask64: u64, scanBit: byte, keepBit: byte, mode: int) {
+    var ci = firstCard
+    while ci < lastCard {
+        if (ci & 7) == 0 && ci + 8 <= lastCard {
+            let qIdx = int((CARD_BASE + u32(ci)) >> 3)
+            let word = peekU64(h.cage, qIdx)
+            var mask = word & scanMask64
+            if mask == u64(0) { ci += 8; continue }
+            pokeU64(h.cage, qIdx, word & keepMask64)
+            while mask != u64(0) {
+                let k = int(mask.trailingZeros()) >> 3
+                mask &= ~(u64(0xFF) << (k * 8))
+                h.scanDirtyCardAt(u32(ci + k) << CARD_SHIFT, mode)
+            }
+            ci += 8
+            continue
+        }
+        let cb = h.readU8(CARD_BASE + u32(ci))
+        if (cb & scanBit) != byte(0) {
+            h.writeU8(CARD_BASE + u32(ci), cb & keepBit)
+            h.scanDirtyCardAt(u32(ci) << CARD_SHIFT, mode)
+        }
+        ci += 1
     }
 }
 
@@ -9355,99 +9328,11 @@ fn (h: mut &Heap) scanImmixMajorDirtyCards(keepBit0: bool): int {
         ci = h.gcX64.runImmixScanCards(h.gcScratchAddr, h.cageAddr, h.gcMajorGreyBufAddr)
         h.immixMajGreyTail = int(peekU64(h.gcScratch, 2))
     }
-    while ci < immixLastCard {
-        if (ci & 7) == 0 && ci + 8 <= immixLastCard {
-            let qIdx = int((CARD_BASE + u32(ci)) >> 3)
-            let word = peekU64(h.cage, qIdx)
-            var mask = word & scanMask64
-            if mask == u64(0) { ci += 8; continue }
-            pokeU64(h.cage, qIdx, word & keepMask64)
-            while mask != u64(0) {
-                let k = int(mask.trailingZeros()) >> 3
-                mask &= ~(u64(0xFF) << (k * 8))
-                let cardOff = u32(ci + k) << CARD_SHIFT
-                let unitStart = int((cardOff - IMMIX_BASE) >> 5)
-                var bits = (peekU64(h.immixMajObjMark, unitStart >> 6) >> (unitStart & 63)) & u64(0xFFFF)
-                while bits != u64(0) {
-                    let b = int(bits.trailingZeros())
-                    h.scanImmixMajorCell(cardOff + u32(b << 5))
-                    bits &= ~(u64(1) << b)
-                }
-            }
-            ci += 8
-            continue
-        }
-        let cb = h.readU8(CARD_BASE + u32(ci))
-        let wantScan = (cb & byte(2)) != byte(0)
-        if wantScan {
-            h.writeU8(CARD_BASE + u32(ci), if keepBit0 { cb & byte(1) } else { byte(0) })
-            let cardOff = u32(ci) << CARD_SHIFT
-            let unitStart = int((cardOff - IMMIX_BASE) >> 5)
-            var bits = (peekU64(h.immixMajObjMark, unitStart >> 6) >> (unitStart & 63)) & u64(0xFFFF)
-            while bits != u64(0) {
-                let b = int(bits.trailingZeros())
-                h.scanImmixMajorCell(cardOff + u32(b << 5))
-                bits &= ~(u64(1) << b)
-            }
-        }
-        ci += 1
-    }
+    let majKeepBit = if keepBit0 { byte(1) } else { byte(0) }
+    h.scanDirtyCardsRange(ci, immixLastCard, scanMask64, keepMask64, byte(2), majKeepBit, 2)
     let oldFirstCard = int(OLD_CELL_BASE >> CARD_SHIFT)
     let oldLastCard = int(h.oldHighWater >> CARD_SHIFT)
-    ci = oldFirstCard
-    while ci < oldLastCard {
-        if (ci & 7) == 0 && ci + 8 <= oldLastCard {
-            let qIdx = int((CARD_BASE + u32(ci)) >> 3)
-            let word = peekU64(h.cage, qIdx)
-            var mask = word & scanMask64
-            if mask == u64(0) { ci += 8; continue }
-            pokeU64(h.cage, qIdx, word & keepMask64)
-            while mask != u64(0) {
-                let k = int(mask.trailingZeros()) >> 3
-                mask &= ~(u64(0xFF) << (k * 8))
-                let cardOff = u32(ci + k) << CARD_SHIFT
-                let pageIdx = int((cardOff - OLD_CELL_BASE) >> 16)
-                if pageIdx >= 0 && pageIdx < len(h.oldPages) {
-                    let unitStart = int((cardOff - h.oldPages[pageIdx].baseOff) >> 5)
-                    var bits = (peekU64(h.oldMarkArena, pageIdx * WORDS_PER_PAGE + (unitStart >> 6)) >> (unitStart & 63)) & u64(0xFFFF)
-                    while bits != u64(0) {
-                        let b = int(bits.trailingZeros())
-                        let cellOff = h.oldPages[pageIdx].baseOff + u32((unitStart + b) * 32)
-                        h.scanImmixMajorCell(cellOff)
-                        let hdr = peekU64(h.cage, int(cellOff >> 3))
-                        let sid = u32(hdr & u64(0xFFFFFFFF))
-                        let rawAux = u32(hdr >> 32)
-                        let cap7 = (rawAux & AUX_FLAG_CAP7) != u32(0) && (sid >= FIRST_USER_SCHEMA || ((CAP7_MASK >> int(sid)) & u32(1)) != u32(0))
-                        bits &= ~((if cap7 { u64(3) } else { u64(1) }) << b)
-                    }
-                }
-            }
-            ci += 8
-            continue
-        }
-        let cb = h.readU8(CARD_BASE + u32(ci))
-        let wantOld = (cb & byte(2)) != byte(0)
-        if wantOld {
-            h.writeU8(CARD_BASE + u32(ci), if keepBit0 { cb & byte(1) } else { byte(0) })
-            let cardOff = u32(ci) << CARD_SHIFT
-            let pageIdx = int((cardOff - OLD_CELL_BASE) >> 16)
-            if pageIdx >= 0 && pageIdx < len(h.oldPages) {
-                let unitStart = int((cardOff - h.oldPages[pageIdx].baseOff) >> 5)
-                var bits = (peekU64(h.oldMarkArena, pageIdx * WORDS_PER_PAGE + (unitStart >> 6)) >> (unitStart & 63)) & u64(0xFFFF)
-                while bits != u64(0) {
-                    let b = int(bits.trailingZeros())
-                    let cellOff = h.oldPages[pageIdx].baseOff + u32((unitStart + b) * 32)
-                    h.scanImmixMajorCell(cellOff)
-                    let hdr = peekU64(h.cage, int(cellOff >> 3))
-                    let sid = u32(hdr & u64(0xFFFFFFFF))
-                    let rawAux = u32(hdr >> 32)
-                    let cap7 = (rawAux & AUX_FLAG_CAP7) != u32(0) && (sid >= FIRST_USER_SCHEMA || ((CAP7_MASK >> int(sid)) & u32(1)) != u32(0))
-                    bits &= ~((if cap7 { u64(3) } else { u64(1) }) << b)
-                }
-            }
-        }
-        ci += 1
-    }
+    h.scanDirtyCardsRange(oldFirstCard, oldLastCard, scanMask64, keepMask64, byte(2), majKeepBit, 3)
     return (h.immixMajGreyTail - prevTail) + (len(h.majorGreyQueue) - prevQ)
 }
 
