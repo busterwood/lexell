@@ -40,10 +40,9 @@ TESTS=(
     lexweb/tests/test_host_cell.lxl
 )
 
-# Every other LexJS test, minus two that fail on main too (2027-01-01).
-KNOWN_FAILING=" test_intl test_wave3a3 "
+# Every other LexJS test.
 for t in lexjs/tests/test_*.lxl; do
-    [[ "$KNOWN_FAILING" == *" $(basename "$t" .lxl) "* || " ${TESTS[*]} " == *" $t "* ]] || TESTS+=("$t")
+    [[ " ${TESTS[*]} " == *" $t "* ]] || TESTS+=("$t")
 done
 
 TEST_COUNT=0
