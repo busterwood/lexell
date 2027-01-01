@@ -391,3 +391,259 @@ pub fn emitIsDomOrHostObjCheck(b: mut &x64_v3.Buf, valReg: int, tmpReg: int, not
     append(notDom, b.jccRel32(x64_v3.CC_NE))
     b.patchRel32(pIsDom, b.pos())
 }
+
+// ---- Shared Tier-1 / Startup-Stub x86-64 Micro-Emitters ----
+// Wave 39c: Dual-entry L1i-resident full OP_ST_ELEM fast path (`stElemFastAddr` checks TAG_INT on R9;
+// `stElemFastIntAddr` skips TAG_INT check when TypeCtx proves `isRegInt(b)`!).
+// Int32Array (5) + TAG_INT is straight-line fallthrough first (hottest in Mandreel HEAP32!).
+// Input: RDX = objVal, R9 = keyVal, RAX = val (preserved!), R14 = cageBase, R15 = TAG_INT.
+// Output: R10 = 0 on hit, R10 = 1 on bailout.
+pub fn emitJitKeyToSym(b: mut &x64_v3.Buf, keyReg: int, symReg: int, tagReg: int, tmpReg: int, hstrSymSrc: int, isFnTable: bool, allow1Byte: bool, miss: mut &[]int) {
+    let pNotHstr = emitTagJcc(b, tagReg, keyReg, js_val.TAG16_HSTR, x64_v3.CC_NE)
+    b.mov32RR(symReg, keyReg); b.test32RR(symReg, symReg); let pOk0 = b.jccRel32(x64_v3.CC_NS)
+    b.and32Imm(symReg, 0x7FFFFFFF); b.cmp32Imm(symReg, js_cage.HSTR_FLAT_HALF); append(miss, b.jccRel32(x64_v3.CC_AE))
+    b.movImm64(tmpReg, js_val.intBitsToU64(hstrSymSrc))
+    if isFnTable { b.movLoad64(tmpReg, tmpReg, 0) }
+    b.movLoad32Sib(symReg, tmpReg, symReg, 4, 0); let pOk1 = b.jmpRel32()
+    b.patchRel32(pNotHstr, b.pos()); var pOk2 = -1
+    if allow1Byte {
+        b.cmp32Imm(tagReg, int(js_val.TAG16_ISTR_BASE) + 1); let pMulti = b.jccRel32(x64_v3.CC_NE)
+        b.mov32RR(tmpReg, keyReg); b.and32Imm(tmpReg, 0xFF)
+        b.movLoad32Sib(symReg, x64_v3.R14, tmpReg, 4, int(js_cage.CAGE_ASCII_SYM_OFF)); pOk2 = b.jmpRel32()
+        b.patchRel32(pMulti, b.pos())
+    }
+    b.sub32Imm(tagReg, int(js_val.TAG16_ISTR_BASE) + 2); b.cmp32Imm(tagReg, 4); append(miss, b.jccRel32(x64_v3.CC_A))
+    b.movRR(tmpReg, keyReg); b.shrImm(tmpReg, 32); b.xor32RR(tmpReg, keyReg)
+    b.imul32RRI(tmpReg, tmpReg, -1640531535); b.shr32Imm(tmpReg, 21); b.shl32Imm(tmpReg, 4)
+    b.movLoad64Sib(symReg, x64_v3.R14, tmpReg, 1, int(js_cage.CAGE_ISTR_SYM_OFF))
+    b.cmpRR(symReg, keyReg); append(miss, b.jccRel32(x64_v3.CC_NE))
+    b.movLoad32Sib(symReg, x64_v3.R14, tmpReg, 1, int(js_cage.CAGE_ISTR_SYM_OFF) + 8)
+    let done = b.pos(); b.patchRel32(pOk0, done); b.patchRel32(pOk1, done); if pOk2 >= 0 { b.patchRel32(pOk2, done) }
+    b.test32RR(symReg, symReg); append(miss, b.jccRel32(x64_v3.CC_LE))
+}
+
+pub fn emitCardBarrier(hb: mut &x64_v3.Buf, offReg: int) {
+    hb.movRR(x64_v3.RCX, x64_v3.RAX)
+    hb.movImm64(x64_v3.R11, js_val.TAG_OBJ | u64(js_cage.IMMIX_BASE))
+    hb.subRR(x64_v3.RCX, x64_v3.R11)
+    hb.cmpImm(x64_v3.RCX, int(js_cage.IMMIX_END - js_cage.IMMIX_BASE))
+    let pNotImmixVal = hb.jccRel32(x64_v3.CC_AE)
+    hb.mov32RR(x64_v3.RCX, offReg)
+    hb.shr32Imm(x64_v3.RCX, 9) // 512-byte card index
+    hb.movStoreImm8Sib(x64_v3.R14, x64_v3.RCX, 1, int(js_cage.CARD_BASE), byte(3))
+    let pDone1 = hb.jmpRel32()
+
+    hb.patchRel32(pNotImmixVal, hb.pos())
+    hb.cmpMem32Imm(x64_v3.R14, int(js_cage.CAGE_GC_MARKING_OFF), 0)
+    let pNotMarking = hb.jccRel32(x64_v3.CC_E)
+    hb.mov32RR(x64_v3.RCX, offReg)
+    hb.shr32Imm(x64_v3.RCX, 9)
+    hb.orMem8ImmSib(x64_v3.R14, x64_v3.RCX, 1, int(js_cage.CARD_BASE), byte(2))
+
+    let done = hb.pos()
+    hb.patchRel32(pDone1, done)
+    hb.patchRel32(pNotMarking, done)
+}
+
+// Emit check that `valReg` is TAG_OBJ and zero-extend 32-bit cage offset into `dstOffReg`!
+// Returns hot rel32 patch site to jump to cold stub if NOT TAG_OBJ.
+pub fn emitObjTagCheck(hb: mut &x64_v3.Buf, valReg: int, dstOffReg: int): int {
+    let miss = emitTagJcc(hb, x64_v3.RCX, valReg, js_val.TAG16_OBJ, x64_v3.CC_NE)
+    hb.mov32RR(dstOffReg, valReg) // zero-extends 32-bit cage offset!
+    return miss
+}
+
+// Emit check that `valReg` is TAG_INT (`0x7FF9`). Returns rel32 patch site to cold stub.
+pub fn emitIntTagCheck(hb: mut &x64_v3.Buf, valReg: int): int {
+    hb.movRR(x64_v3.RCX, valReg)
+    hb.xorRR(x64_v3.RCX, x64_v3.R15)
+    hb.shrImm(x64_v3.RCX, 48)
+    return hb.jccRel32(x64_v3.CC_NE)
+}
+
+// Emit 100% exact check that BOTH `regA` and `regB` are TAG_INT (`0x7FF9`) using R15!
+// `(a ^ TAG_INT) | (b ^ TAG_INT)` has upper 16 bits == 0 iff BOTH are TAG_INT (zero false positives!).
+pub fn emitBothIntTagCheck(hb: mut &x64_v3.Buf, regA: int, regB: int): int {
+    hb.movRR(x64_v3.RCX, regA)
+    hb.xorRR(x64_v3.RCX, x64_v3.R15)
+    hb.movRR(x64_v3.R8, regB)
+    hb.xorRR(x64_v3.R8, x64_v3.R15)
+    hb.orRR(x64_v3.RCX, x64_v3.R8)
+    hb.shrImm(x64_v3.RCX, 48)
+    return hb.jccRel32(x64_v3.CC_NE)
+}
+
+// Unbox JsVal in `valReg` (int32 OR finite/+-Inf f64) into `xmm` using `tmpReg`.
+// Returns rel32 patch site to slow path if `valReg` is NaN / string / object / special!
+pub fn emitUnboxNumOrNullBoolToXmm(b: mut &x64_v3.Buf, valReg: int, xmm: int, tmpReg: int, bails: mut &[]int) {
+    let pInt = emitTagJcc(b, tmpReg, valReg, js_val.TAG16_INT, x64_v3.CC_E)
+    b.cmp32Imm(tmpReg, int(js_val.TAG16_SPECIAL))
+    let pSpec = b.jccRel32(x64_v3.CC_E)
+    b.cmp32Imm(tmpReg, int(js_val.TAG16_NAN))
+    let pNan = b.jccRel32(x64_v3.CC_E)
+    b.and32Imm(tmpReg, 0x7FFF); b.cmp32Imm(tmpReg, int(js_val.TAG16_NAN))
+    append(bails, b.jccRel32(x64_v3.CC_AE))
+    b.patchRel32(pNan, b.pos())
+    b.movqXmmR64(xmm, valReg)
+    let pDone1 = b.jmpRel32()
+    b.patchRel32(pSpec, b.pos())
+    // undefined (0) -> NaN, null (1) -> 0.0, false (2) -> 0.0, true (3) -> 1.0
+    b.mov32RR(tmpReg, valReg)
+    b.test32RR(tmpReg, tmpReg)
+    let pNotUndef = b.jccRel32(x64_v3.CC_NE)
+    b.movImm64(tmpReg, js_val.JS_NAN)
+    b.movqXmmR64(xmm, tmpReg)
+    let pDoneUndef = b.jmpRel32()
+    b.patchRel32(pNotUndef, b.pos())
+    b.sub32Imm(tmpReg, 1); b.cmp32Imm(tmpReg, 2)
+    append(bails, b.jccRel32(x64_v3.CC_A))
+    b.xor32RR(tmpReg, tmpReg)
+    b.cmp32Imm(valReg, int(js_val.SPEC_TRUE))
+    let pNotTrue = b.jccRel32(x64_v3.CC_NE)
+    b.movImm32(tmpReg, 1)
+    b.patchRel32(pNotTrue, b.pos())
+    b.cvtsi2sdXmmR32(xmm, tmpReg)
+    let pDone2 = b.jmpRel32()
+    b.patchRel32(pInt, b.pos())
+    b.cvtsi2sdXmmR32(xmm, valReg)
+    let endAt = b.pos()
+    b.patchRel32(pDone1, endAt); b.patchRel32(pDone2, endAt); b.patchRel32(pDoneUndef, endAt)
+}
+
+pub fn emitUnboxNumToXmmEx(b: mut &x64_v3.Buf, valReg: int, xmm: int, tmpReg: int, allowSpec: bool): int {
+    let pNotInt = emitTagJcc(b, tmpReg, valReg, js_val.TAG16_INT, x64_v3.CC_NE)
+    b.cvtsi2sdXmmR32(xmm, valReg)
+    let pDone1 = b.jmpRel32()
+
+    b.patchRel32(pNotInt, b.pos())
+    b.cmp32Imm(tmpReg, int(js_val.TAG16_NAN))
+    let pNan = b.jccRel32(x64_v3.CC_E)
+    var pSp = -1
+    if allowSpec {
+        b.cmp32Imm(tmpReg, int(js_val.TAG16_SPECIAL))
+        pSp = b.jccRel32(x64_v3.CC_E)
+    }
+    b.and32Imm(tmpReg, 0x7FFF)
+    b.cmp32Imm(tmpReg, int(js_val.TAG16_NAN))
+    let pSlow = b.jccRel32(x64_v3.CC_AE)
+    b.patchRel32(pNan, b.pos())
+    b.movqXmmR64(xmm, valReg)
+    let pDone2 = if allowSpec { b.jmpRel32() } else { -1 }
+    var pSpBad = -1
+    if allowSpec {
+        b.patchRel32(pSp, b.pos())
+        b.mov32RR(tmpReg, valReg)
+        b.cmp32Imm(tmpReg, 3); pSpBad = b.jccRel32(x64_v3.CC_A)
+        b.test32RR(tmpReg, tmpReg); let pSpNotU = b.jccRel32(x64_v3.CC_NE)
+        b.movImm64(tmpReg, js_val.JS_NAN); b.movqXmmR64(xmm, tmpReg); let pSpDU = b.jmpRel32()
+        b.patchRel32(pSpNotU, b.pos())
+        b.cmp32Imm(tmpReg, 3); b.setcc(x64_v3.CC_E, tmpReg); b.movzx8(tmpReg, tmpReg)
+        b.cvtsi2sdXmmR32(xmm, tmpReg)
+        b.patchRel32(pSpDU, b.pos())
+    }
+    let doneP = b.pos()
+    b.patchRel32(pDone1, doneP)
+    if pDone2 >= 0 { b.patchRel32(pDone2, doneP) }
+    if pSpBad >= 0 {
+        let pSkip = b.jmpRel32()
+        let badP = b.pos(); b.patchRel32(pSlow, badP); b.patchRel32(pSpBad, badP)
+        let pOut = b.jmpRel32()
+        b.patchRel32(pSkip, b.pos())
+        return pOut
+    }
+    return pSlow
+}
+
+pub fn emitUnboxNumToXmm(b: mut &x64_v3.Buf, valReg: int, xmm: int, tmpReg: int): int {
+    return emitUnboxNumToXmmEx(b, valReg, xmm, tmpReg, false)
+}
+
+// LexJS v4: Box SSE2 f64 in xmm0 as TAG_INT when exact signed int32 and not -0.0, else canonical f64/NaN!
+// Matches js_val.valNum() for OP_INC_R/OP_DEC_R so integer counters stay TAG_INT (Crypto.am3 / stanford-aes)!
+pub fn emitBoxXmm0ToRaxTryInt(b: mut &x64_v3.Buf) {
+    b.cvttsd2siR32Xmm(x64_v3.R8, 0)
+    b.cvtsi2sdXmmR32(1, x64_v3.R8)
+    b.ucomisd(0, 1)
+    let pNotInt1 = b.jccRel32(x64_v3.CC_P)
+    let pNotInt2 = b.jccRel32(x64_v3.CC_NE)
+    b.movqR64Xmm(x64_v3.R9, 0)
+    emitCmpImm64(b, x64_v3.R10, x64_v3.R9, js_val.SIGN_BIT)
+    let pNegZero = b.jccRel32(x64_v3.CC_E)
+    b.mov32RR(x64_v3.RAX, x64_v3.R8)
+    b.orRR(x64_v3.RAX, x64_v3.R15)
+    let pDone = b.jmpRel32()
+    let boxF64 = b.pos()
+    patchAll(b, &[pNotInt1, pNotInt2, pNegZero], boxF64)
+    emitBoxXmm0ToReg(b, x64_v3.RAX)
+    b.patchRel32(pDone, b.pos())
+}
+
+// Generic inline + overflow property slot load/store for ANY slot >= 0!
+// Expects `objOffReg` = 32-bit zero-extended cage offset (NOT R8/R9/R10), `slotReg` = 32-bit slot index (clobbered!).
+// If `isStore`, writes RAX and emits card barrier; else loads into RAX. Appends miss jump patches to `misses`.
+pub fn emitDynObjSlotAccess(hb: mut &x64_v3.Buf, objOffReg: int, slotReg: int, isStore: bool, misses: mut &[]int) {
+    hb.movLoad32Sib(x64_v3.R8, x64_v3.R14, objOffReg, 1, 4) // r8d = aux_raw
+    hb.movImm32(x64_v3.R9, 3)
+    hb.mov32RR(x64_v3.R10, x64_v3.R8)
+    hb.and32Imm(x64_v3.R10, 1)
+    let pCap3 = hb.jccRel32(x64_v3.CC_E)
+    hb.movImm32(x64_v3.R9, 7)
+    hb.patchRel32(pCap3, hb.pos())
+
+    hb.cmp32RR(slotReg, x64_v3.R9)
+    let pOverflow = hb.jccRel32(x64_v3.CC_AE)
+    // Inline slot [0..icap-1]
+    hb.leaSib(x64_v3.R10, x64_v3.R14, objOffReg, 1, 8)
+    if isStore {
+        hb.movStore64Sib(x64_v3.R10, slotReg, 8, 0, x64_v3.RAX)
+        emitCardBarrier(hb, objOffReg)
+    } else {
+        hb.movLoad64Sib(x64_v3.RAX, x64_v3.R10, slotReg, 8, 0)
+    }
+    let pDone = hb.jmpRel32()
+
+    // Overflow slot in aux_off var-slab!
+    hb.patchRel32(pOverflow, hb.pos())
+    hb.andImm(x64_v3.R8, -8)
+    hb.test32RR(x64_v3.R8, x64_v3.R8)
+    append(misses, hb.jccRel32(x64_v3.CC_E))
+    hb.sub32RR(slotReg, x64_v3.R9) // ovIdx = slot - icap
+    hb.movLoad32Sib(x64_v3.R10, x64_v3.R14, x64_v3.R8, 1, 4) // capWords
+    hb.cmp32RR(slotReg, x64_v3.R10)
+    append(misses, hb.jccRel32(x64_v3.CC_AE))
+    hb.leaSib(x64_v3.R10, x64_v3.R14, x64_v3.R8, 1, 8)
+    if isStore {
+        hb.movStore64Sib(x64_v3.R10, slotReg, 8, 0, x64_v3.RAX)
+        emitCardBarrier(hb, objOffReg)
+    } else {
+        hb.movLoad64Sib(x64_v3.RAX, x64_v3.R10, slotReg, 8, 0)
+    }
+    hb.patchRel32(pDone, hb.pos())
+}
+
+pub fn emitDynSlotRepUpdate(b: mut &x64_v3.Buf, objOffReg: int, slotReg: int, valReg: int, slotRepUpdateAddr: int) {
+    if slotRepUpdateAddr == 0 { return }
+    b.cmp32Imm(slotReg, js_cage.SCHEMA_REP_MAX_SLOTS); let pBig = b.jccRel32(x64_v3.CC_AE)
+    b.mov32RR(x64_v3.R11, slotReg); b.shlImm(x64_v3.R11, 32)
+    b.movLoad32Sib(x64_v3.R10, x64_v3.R14, objOffReg, 1, 0); b.orRR(x64_v3.R11, x64_v3.R10)
+    b.movRR(x64_v3.R10, valReg); b.push(x64_v3.R8); emitCallImm(b, x64_v3.R8, slotRepUpdateAddr); b.pop(x64_v3.R8)
+    if valReg != x64_v3.R10 { b.movRR(valReg, x64_v3.R10) }; b.patchRel32(pBig, b.pos())
+}
+
+pub fn emitDynSlotRepJoinFromObj(b: mut &x64_v3.Buf, objOffReg: int, toSidReg: int, slotRepJoinAddr: int) {
+    if slotRepJoinAddr == 0 { return }
+    b.movLoad32Sib(x64_v3.R10, x64_v3.R14, objOffReg, 1, 0); b.mov32RR(x64_v3.R11, toSidReg)
+    b.push(x64_v3.R8); emitCallImm(b, x64_v3.R8, slotRepJoinAddr); b.pop(x64_v3.R8)
+}
+
+pub fn emitT1DirectSave(b: mut &x64_v3.Buf) {
+    b.push(x64_v3.RSI); b.push(x64_v3.RDI); b.push(x64_v3.RBP)
+    b.movRR(x64_v3.RBP, x64_v3.RSP); b.andImm(x64_v3.RSP, -16); b.vzeroupper()
+}
+
+pub fn emitT1CAbiSave(cb: mut &x64_v3.Buf) {
+    cb.push(x64_v3.RSI); cb.push(x64_v3.RDI); cb.push(x64_v3.RBP); cb.movRR(x64_v3.RBP, x64_v3.RSP); cb.andImm(x64_v3.RSP, -16)
+}
+pub fn emitT1CAbiRestore(cb: mut &x64_v3.Buf) {
+    cb.movRR(x64_v3.RSP, x64_v3.RBP); cb.pop(x64_v3.RBP); cb.pop(x64_v3.RDI); cb.pop(x64_v3.RSI)
+}
