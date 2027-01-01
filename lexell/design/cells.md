@@ -990,7 +990,11 @@ normal end, in which case steps 2-6 find nothing left):
    close; internal runtime descriptors (`epfd`, `pool_efd`, `wake_efd`,
    `sigfd`, `rt_ring`) are never marked in `fdown` and are closed directly in
    step 3 / `rt_wake_close_self`. Fds a C library opened are not known and
-   stay open.
+   stay open. A program's own `extern "c" close` is the runtime's in a
+   dynamically linked cell program too (x64gen's `cellRtGuarded`): libc's would
+   leave the number marked, and this step would close it again after another
+   Cell had reused it. There a worker may also close an unmarked number libc
+   opened for it, but not stdio or the runtime's own (`rt_fd_foreign`).
 5. Rings: in the ring directory, every ring with `rx_owner == c` gets
    `rx_closed = 2`, its queue released and its producer woken; every ring with
    `tx_owner == c` gets `tx_closed = 2` and its consumer woken (its receives

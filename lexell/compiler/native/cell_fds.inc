@@ -112,12 +112,19 @@ static void rt_cell_fd_mark(int64_t fd) {
     rt_fdown_unlock();
 }
 
+/* Whether an untracked fd may be one libc opened for a worker: in a dynamically linked program
+   the program's own extern open, socketpair and so on are libc's, which mark nothing, so the
+   worker that opened such a descriptor must be able to close it. Never stdio, nor the numbers
+   the runtime keeps its own descriptors at. */
+static i64 rt_fd_base(void);
+static bool rt_fd_foreign(int64_t fd) { return rt_n_libc[0] && fd > 2 && fd < rt_fd_base(); }
+
 /* Close fd for the running Cell: clear its ownership and candidate bit, then close while the
    table lock is held so a concurrent reclamation or another close cannot race the number's
    reuse. A Cell can close only descriptors it owns: Cell 0 owns untracked descriptors, and a
    worker owns the marked descriptors the runtime opened for it. Closing another Cell's
-   descriptor, or a worker closing an untracked one (stdio, the runtime's epoll/eventfd, a C
-   library's), fails with EBADF and leaves it open and owned. Returns the raw syscall result
+   descriptor, or a worker closing an untracked one (stdio, the runtime's epoll/eventfd; but
+   see rt_fd_foreign), fails with EBADF and leaves it open and owned. Returns the raw syscall result
    (callers wrap it in sysret where they need errno). */
 static i64 rt_cell_fd_close(int64_t fd) {
     rt_cell* ctx = RTC()->self;
@@ -128,7 +135,7 @@ static i64 rt_cell_fd_close(int64_t fd) {
         return SYS(S_CLOSE, fd, 0, 0);
     rt_fdown_lock();
     uint64_t own = rt_fdown_owner_of(fd);
-    if ((own != 0 && own != self) || (own == 0 && worker)) {
+    if ((own != 0 && own != self) || (own == 0 && worker && !rt_fd_foreign(fd))) {
         rt_fdown_unlock();
         return -(i64)RT_FDOWN_EBADF;
     }
