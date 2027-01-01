@@ -1,0 +1,2 @@
+var L = typeof print === 'function' ? print : console.log;
+['\\s','\\S','[\\s]','[\\S]','[^\\s]','[^\\S]','.','[^a]','\\d','\\D','\\w','\\W','[\\W\\d]','[\\D_]','\\b','\\B','^','$'].forEach(function (p) { ['', 'i', 'm', 's', 'u', 'iu'].forEach(function (f) { var re = new RegExp(p, f), re2 = new RegExp('x' + p + '|q' + p + 'z', f), n = 0, h = 0, n2 = 0; for (var i = 0; i < 65536; i++) { if (i >= 0xd800 && i < 0xe000) continue; var c = String.fromCharCode(i); if (re.test(c)) { n++; h = (h * 31 + i) | 0; } if (re2.test('ax' + c + 'z')) n2++; } L(p, f, n, h, n2); }); });

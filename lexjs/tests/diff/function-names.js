@@ -1,0 +1,22 @@
+var L = typeof print === 'function' ? print : console.log;
+function t(n, f) { var r; try { r = f(); } catch (e) { r = e.name + ':' + e.message; } L(n, String(r)); }
+t('ctor names', () => [Array, Object, Map, Date, RegExp, Uint8Array, Promise, Error, TypeError, Function, String, Symbol, Number, Boolean, Proxy, WeakMap, ArrayBuffer].map(f => f.name + f.length));
+t('method names', () => [[].push.name, "".slice.name, Math.max.name, Object.keys.name, JSON.parse.name, Map.prototype.get.name, [][Symbol.iterator].name, parseInt.name]);
+t('fn names', () => { var a = () => 1, b = function () { }, c = class { }, d = async () => 1, e = function* () { }; let f = () => 2; const g = function named() { }; var o = { h: () => 1, i() { }, ['j' + 1]: function () { }, get k() { return 1; }, l: class { } }; var { m = () => 1 } = {}; var n; n = () => 1; return [a.name, b.name, c.name, d.name, e.name, f.name, g.name, o.h.name, o.i.name, o.j1.name, Object.getOwnPropertyDescriptor(o, 'k').get.name, o.l.name, m.name, n.name, (() => 1).name === '', (function () { }).name === ''].join(); });
+t('class names', () => { class A { m() { } static s() { } get g() { return 1; } f = () => 1; static sf = function () { }; #p() { } q() { return this.#p.name; } } return [A.name, new A().m.name, A.s.name, new A().f.name, A.sf.name, new A().q(), new A().constructor.name].join(); });
+t('default param name', () => { function f(cb = () => 1) { return cb.name; } return f(); });
+t('bound', () => { function f() { } return f.bind(null).name + new Function('a', 'return a').name; });
+t('sym method', () => { var o = { [Symbol('x')]() { }, [Symbol.iterator]() { } }; return o[Symbol.iterator].name; });
+t('sub of/from', () => { class S extends Array { } return [S.of(1) instanceof S, S.from([1]) instanceof S, new S(1, 2).map(x => x) instanceof S, new S(1, 2).filter(x => x) instanceof S, new S(1, 2).slice(0) instanceof S, new S(1, 2).concat([1]) instanceof S, S.from([1, 2], x => x * 2) + '', new S(3).length, S.of(1, 2).length]; });
+t('const closure', () => { const k = 1; (() => { k = 2; })(); return k; });
+t('const loop', () => { for (const i = 0; i < 2; i++) { } });
+t('const plain', () => { const k = 1; k = 2; });
+t('const update', () => { const k = { v: 1 }; function f() { k++; } f(); });
+t('const destr', () => { const k = 1; function f() { [k] = [2]; } f(); });
+t('TA proto', () => { var TA = Object.getPrototypeOf(Uint8Array); return [TA.name, TA === Object.getPrototypeOf(Int8Array), Object.getPrototypeOf(Uint8Array.prototype) === TA.prototype, Uint8Array.prototype.hasOwnProperty('map'), TA.prototype.hasOwnProperty('map'), new Uint8Array(1) instanceof TA, Uint8Array.BYTES_PER_ELEMENT, Uint8Array.prototype.BYTES_PER_ELEMENT, Uint8Array.prototype.hasOwnProperty('BYTES_PER_ELEMENT'), typeof TA.from, typeof TA.prototype.subarray]; });
+t('TA ctor', () => { var TA = Object.getPrototypeOf(Uint8Array); new TA(); });
+t('TA patch', () => { var TA = Object.getPrototypeOf(Uint8Array); TA.prototype.zed = function () { return this.length; }; var r = new Uint8Array(3).zed() + new Float64Array(2).zed(); delete TA.prototype.zed; return r; });
+t('cyclic join', () => { var a = [1]; a.push(a, 2); return a.join() + '|' + String(a) + '|' + a; });
+t('cyclic mutual', () => { var a = [1], b = [a]; a.push(b); return '' + a + [[1, [2]]].toString() + [[a, a]].join('-'); });
+t('lastMatch', () => { /b(c)/.exec("abcd"); return [RegExp.lastMatch, RegExp.rightContext, RegExp.leftContext, RegExp.$1, RegExp.$2, RegExp['$&'], RegExp["$'"], RegExp['$`'], RegExp.lastParen, RegExp['$+'], RegExp.input, RegExp.$_]; });
+t('lastMatch replace', () => { "xay".replace(/a/, "b"); var r = [RegExp.lastMatch, RegExp.rightContext]; /z/.test("qzw"); r.push(RegExp.lastMatch, RegExp.leftContext); "a1b2".match(/\d/g); r.push(RegExp.lastMatch); /nomatch/.test("zz"); r.push(RegExp.lastMatch); "1,2".split(/,/); r.push(RegExp.lastMatch); "k9".search(/\d/); r.push(RegExp.lastMatch); return r; });

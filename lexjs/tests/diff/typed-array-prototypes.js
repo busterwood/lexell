@@ -1,0 +1,17 @@
+var L = typeof print === 'function' ? print : console.log;
+function t(n, f) { var r; try { r = f(); } catch (e) { r = e.name + ':' + e.message; } L(n, String(r)); }
+var u = new Uint8Array([3, 1, 2]), f = new Float64Array([1.5]);
+t('ctor', () => [u.constructor === Uint8Array, f.constructor === Float64Array, Uint8Array.prototype.constructor === Uint8Array]);
+t('inst', () => [u instanceof Uint8Array, u instanceof Float64Array, f instanceof Float64Array, f instanceof Uint8Array, u instanceof Object]);
+t('gpo', () => [Object.getPrototypeOf(u) === Uint8Array.prototype, Object.getPrototypeOf(f) === Float64Array.prototype, Uint8Array.prototype === Float64Array.prototype, Uint8Array.prototype.isPrototypeOf(f)]);
+t('tag', () => [Object.prototype.toString.call(u), Object.prototype.toString.call(f), u[Symbol.toStringTag], f[Symbol.toStringTag]]);
+t('patch one', () => { Uint8Array.prototype.foo = function () { return 'u' + this.length; }; var r = [u.foo(), typeof f.foo, typeof Uint8Array.prototype.foo, typeof Float64Array.prototype.foo]; delete Uint8Array.prototype.foo; r.push(typeof u.foo); return r; });
+t('override one', () => { function s(x) { return x.slice(0) + ''; } for (var i = 0; i < 3000; i++) s(i & 1 ? u : f); Uint8Array.prototype.slice = function () { return 'mine'; }; var r = []; for (i = 0; i < 3000; i++) { var q = s(i & 1 ? u : f); if (r.indexOf(q) < 0) r.push(q); } delete Uint8Array.prototype.slice; r.push(s(u)); return r; });
+t('sub', () => { class B extends Uint8Array { hi() { return 'hi' + this.length; } } var b = new B(4); return [b.hi(), b instanceof B, b instanceof Uint8Array, b.constructor === B, b.map(x => x + 1).constructor === B, b.slice(1).hi(), b.subarray(1) instanceof B, Object.getPrototypeOf(B) === Uint8Array, b.BYTES_PER_ELEMENT]; });
+t('setproto', () => { function Buf() { } Buf.prototype.__proto__ = Uint8Array.prototype; var b = new Uint8Array(3); Object.setPrototypeOf(b, Buf.prototype); Buf.prototype.w = function () { return 7; }; return [b.w(), b.length, b.fill(2).join(), b instanceof Buf, b instanceof Uint8Array]; });
+t('getters', () => { var P = Object.getPrototypeOf(Uint8Array.prototype); var g = k => Object.getOwnPropertyDescriptor(P, k).get; return [g('length').call(u), g('byteLength').call(f), g('buffer').call(u) === u.buffer, g('byteOffset').call(u), g(Symbol.toStringTag).call(u), g(Symbol.toStringTag).call({})]; });
+t('from/of', () => [Uint8Array.from([1, 2], x => x * 2), Float64Array.of(1.5, 2), Object.hasOwn(Uint8Array, 'from'), Uint8Array.from === Int8Array.from, Uint8Array.from([1]) instanceof Uint8Array]);
+t('methods eq', () => [Uint8Array.prototype.map === Float64Array.prototype.map, u.map.name, u.map.length]);
+t('big', () => [new BigInt64Array(1).constructor.name, BigInt64Array.prototype.BYTES_PER_ELEMENT, new Uint8ClampedArray([300])[0]]);
+t('all', () => [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float32Array, Float64Array].map(C => { var x = new C(2); return [x.constructor === C, Object.getPrototypeOf(x) === C.prototype, x.BYTES_PER_ELEMENT, C.prototype.BYTES_PER_ELEMENT, x instanceof C, x.toString === Array.prototype.toString].map(Number).join(''); }));
+t('arraybuffer', () => { var b = new ArrayBuffer(3), d = new DataView(b); return [b.constructor === ArrayBuffer, d.constructor === DataView, b instanceof ArrayBuffer, Object.getPrototypeOf(b) === ArrayBuffer.prototype, String(b), String(d), ArrayBuffer.isView(d)]; });
