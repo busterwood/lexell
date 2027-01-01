@@ -1,0 +1,1681 @@
+// js_l2_regalloc.lxl — Deep Module: Backward-Scan Liveness, DCE & Register Allocator.
+//
+// Public interface: `runL2Regalloc` (1 function).
+// All backward liveness, DCE, bucket-sorted interval allocation, Belady eviction,
+// PHI coalescing, loop-accumulator coalescing, and stack compaction are strictly private.
+
+import "./x64_v3"
+import "./js_val"
+import "./js_cage"
+import "./js_bc"
+import "./js_vm"
+import "./js_l2_ir" as ir
+fn isCalleeSavedGpr(r: int): bool {
+    return r == x64_v3.RSI || r == x64_v3.RDI || r == x64_v3.R13 || r == x64_v3.R12 || r == x64_v3.RBP
+}
+
+// Exact CFG-based safepoint-crossing test using precomputed per-node use-block adjacency list (O(deg + CFG)).
+fn cfgPtrCrossesSafepoint(
+    g: &ir.L2Graph, vid: int, defBlk: int, defPos: int,
+    uHead: &[]int, uBlk: &[]int, uMaxPos: &[]int, uNext: &[]int,
+    instPos: &[]int, blkHasSp: &[]bool, blkFirstSpPos: &[]int,
+    reachMark: mut &[]int, reachGen: int, q: mut &[]int
+): bool {
+    var anyOutside = false
+    var qLen = 0
+    var ui = uHead[vid]
+    while ui >= 0 {
+        let ub = uBlk[ui]
+        let up = uMaxPos[ui]
+        ui = uNext[ui]
+        if ub == defBlk {
+            if blkHasSp[defBlk] {
+                let nsD = &g.blocks[defBlk].nodes
+                for niD in 0..len(nsD) {
+                    let nidD = nsD[niD]
+                    if (g.nodes[nidD].flags & ir.NF_SAFEPOINT) != u16(0) && instPos[nidD] > defPos && instPos[nidD] < up {
+                        return true
+                    }
+                }
+            }
+            continue
+        }
+        anyOutside = true
+        if blkHasSp[ub] && blkFirstSpPos[ub] < up { return true }
+        for pi in 0..len(g.blocks[ub].preds) {
+            let pb = g.blocks[ub].preds[pi]
+            if pb != defBlk && reachMark[pb] != reachGen {
+                reachMark[pb] = reachGen
+                if qLen < len(q) { q[qLen] = pb } else { append(q, pb) }
+                qLen += 1
+            }
+        }
+    }
+    var qi = 0
+    while qi < qLen {
+        let cb = q[qi]; qi += 1
+        if blkHasSp[cb] { return true }
+        for pi in 0..len(g.blocks[cb].preds) {
+            let pb = g.blocks[cb].preds[pi]
+            if pb != defBlk && reachMark[pb] != reachGen {
+                reachMark[pb] = reachGen
+                if qLen < len(q) { q[qLen] = pb } else { append(q, pb) }
+                qLen += 1
+            }
+        }
+    }
+    if anyOutside && blkHasSp[defBlk] {
+        let ns = &g.blocks[defBlk].nodes
+        for ni in 0..len(ns) {
+            let nid = ns[ni]
+            if (g.nodes[nid].flags & ir.NF_SAFEPOINT) != u16(0) && instPos[nid] > defPos { return true }
+        }
+    }
+    return false
+}
+
+fn findColdLoopCallBlocks(g: &ir.L2Graph): []bool {
+    let nb = len(g.blocks)
+    var isCold = array(nb, false)
+    if !g.hasCalls && !g.hasSafepoints { return isCold }
+    var hasLoop = false
+    for b in 0..nb { if g.blocks[b].loopDepth >= 1 { hasLoop = true; break } }
+    for b in 0..nb {
+        let blk = &g.blocks[b]
+        // Post-loop exit blocks (depth 0, no successors, ending in L2_RET) execute at most once
+        // after any hot loop finishes — save/restore caller-saved GPRs & XMMs inside them instead
+        // of banning caller-saved GPRs and all 14 XMMs from the entire hot loop!
+        if hasLoop && blk.loopDepth == 0 && blk.succ0 < 0 && blk.succ1 < 0 && len(blk.extraSuccs) == 0 && len(blk.nodes) > 0 {
+            if g.nodes[blk.nodes[len(blk.nodes) - 1]].op == ir.L2_RET {
+                var hasExitCall = false
+                for ni in 0..len(blk.nodes) {
+                    let nd = g.nodes[blk.nodes[ni]]
+                    if nd.op == ir.L2_NOP || (nd.flags & ir.NF_DEAD) != u16(0) { continue }
+                    if ir.isCallOp(nd.op) || (nd.flags & ir.NF_SAFEPOINT) != u16(0) { hasExitCall = true; break }
+                }
+                if hasExitCall { isCold[b] = true; continue }
+            }
+        }
+        if blk.loopDepth < 1 || blk.isLoopHeader { continue }
+        if len(blk.preds) != 1 || len(blk.nodes) > 24 { continue }
+        let p = blk.preds[0]
+        if p < 0 || p >= nb || g.blocks[p].loopDepth != blk.loopDepth { continue }
+        let pS0 = g.blocks[p].succ0; let pS1 = g.blocks[p].succ1
+        if pS0 < 0 || pS1 < 0 || pS0 == pS1 || len(g.blocks[p].extraSuccs) != 0 { continue }
+        let other = if pS0 == b { pS1 } else if pS1 == b { pS0 } else { -1 }
+        if other < 0 { continue }
+        if blk.succ0 != other || blk.succ1 >= 0 || len(blk.extraSuccs) != 0 { continue }
+        var hasCall = false
+        for ni in 0..len(blk.nodes) {
+            let nd = g.nodes[blk.nodes[ni]]
+            if nd.op == ir.L2_NOP || (nd.flags & ir.NF_DEAD) != u16(0) { continue }
+            if ir.isCallOp(nd.op) || (nd.flags & ir.NF_SAFEPOINT) != u16(0) { hasCall = true; break }
+        }
+        if hasCall { isCold[b] = true }
+    }
+    return isCold
+}
+
+fn isColdSaveEligible(nd: ir.L2Node): bool {
+    let r = nd.rep
+    return r == ir.REP_I32 || r == ir.REP_BOOL || r == ir.REP_F64 || (nd.op == ir.L2_LD_TA_DATA && r == ir.REP_RAW64)
+}
+
+fn spanMask64(d: int, e: int, sh: int): u64 {
+    var b0 = d >> sh
+    var b1 = e >> sh
+    if b0 < 0 { b0 = 0 }
+    if b1 > 63 { b1 = 63 }
+    if b0 > b1 { return u64(0) }
+    let hi = if b1 == 63 { ~u64(0) } else { (u64(1) << (b1 + 1)) - u64(1) }
+    return hi & (~((u64(1) << b0) - u64(1)))
+}
+
+fn allocSpillSlot(minDef: mut &[]int, blkMax: mut &[]int, ePos: int, dPos: int): int {
+    let nb = len(blkMax)
+    let n = len(minDef)
+    for bi in 0..nb {
+        if blkMax[bi] <= ePos { continue }
+        let st = bi * 16
+        let en = if st + 16 < n { st + 16 } else { n }
+        for si in st..en {
+            let old = minDef[si]
+            if old > ePos {
+                if dPos < old {
+                    minDef[si] = dPos
+                    if old == blkMax[bi] {
+                        var mx = minDef[st]
+                        for k in (st + 1)..en { if minDef[k] > mx { mx = minDef[k] } }
+                        blkMax[bi] = mx
+                    }
+                }
+                return si
+            }
+        }
+    }
+    let slot = n
+    append(mut &minDef, dPos)
+    if (slot & 15) == 0 { append(mut &blkMax, dPos) }
+    else if dPos > blkMax[slot >> 4] { blkMax[slot >> 4] = dPos }
+    return slot
+}
+
+fn hfHasClash(g: &ir.L2Graph, reg: i32, heads: &[]int, ivDef: &[]int, ivEnd: &[]int, ivNext: &[]int, ivNid: &[]int, base: int, hfBins: int, b0: int, b1: int, d: int, e: int): bool {
+    var p = heads[base + hfBins]
+    while p >= 0 {
+        if ivDef[p] <= e && d <= ivEnd[p] && g.nodes[ivNid[p]].physReg == reg { return true }
+        p = ivNext[p]
+    }
+    for bb in b0..(b1 + 1) {
+        p = heads[base + bb]
+        while p >= 0 {
+            if ivDef[p] <= e && d <= ivEnd[p] && g.nodes[ivNid[p]].physReg == reg { return true }
+            p = ivNext[p]
+        }
+    }
+    return false
+}
+
+fn hfInsert(heads: mut &[]int, ivDef: mut &[]int, ivEnd: mut &[]int, ivNext: mut &[]int, ivNid: mut &[]int, nid: int, base: int, hfBins: int, b0: int, b1: int, d: int, e: int) {
+    if b1 - b0 > 4 {
+        let ix = len(ivDef)
+        append(mut &ivDef, d); append(mut &ivEnd, e); append(mut &ivNext, heads[base + hfBins]); append(mut &ivNid, nid)
+        heads[base + hfBins] = ix
+    } else {
+        for bb in b0..(b1 + 1) {
+            let ix = len(ivDef)
+            append(mut &ivDef, d); append(mut &ivEnd, e); append(mut &ivNext, heads[base + bb]); append(mut &ivNid, nid)
+            heads[base + bb] = ix
+        }
+    }
+}
+
+fn loopDepthWeight(d: int): int {
+    if d <= 0 { return 1 }
+    if d >= 5 { return 1048576 }
+    return 1 << (d * 4)
+}
+
+fn isRematConstNode(g: &ir.L2Graph, vid: int): bool {
+    let op = g.nodes[vid].op
+    return op == ir.L2_CONST_F64 || op == ir.L2_CONST_VAL
+}
+
+fn calcSpillCost(g: &ir.L2Graph, vid: int, w: int): int {
+    if isRematConstNode(g, vid) { return if g.nodes[vid].op == ir.L2_CONST_F64 && w >= 16 { w / 4 } else { 0 } }
+    let nd = g.nodes[vid]
+    let span = int(nd.lastUsePos) - int(nd.defPos)
+    // Sublinear span damping (Chaitin-Briggs / Poletto-Sarkar): penalizes long-span outer/cold values
+    // without letting 1-use inner temps evict heavily-used loop-carried PHIs!
+    let spanDiv = if span <= 12 { 2 } else if span <= 48 { 3 } else if span <= 160 { 4 } else if span <= 512 { 6 } else { 8 }
+    var effW = w
+    if effW > 16777215 { effW = 16777215 }
+    if nd.op == ir.L2_LD_GLOBAL || nd.op == ir.L2_LD_OV_PTR || nd.op == ir.L2_LD_LEN_ANY {
+        effW = if effW > 2 { effW >> 1 } else { 1 }
+    }
+    var cost = (effW * 8) / spanDiv
+    if cost < 1 { cost = 1 }
+    return cost
+}
+
+fn evictBestReg(
+    g: mut &ir.L2Graph,
+    owners: mut &[][]int,
+    minDef: mut &[]int,
+    pool: &[]int,
+    vid: int,
+    ePos: int,
+    myCost: int,
+    reserveScratch: bool,
+    isXmm: bool,
+    spillCost: &[]int,
+    natSpillMinDef: mut &[]int,
+    natSpillBlkMax: mut &[]int
+): int {
+    if myCost <= 0 { return -1 }
+    let INF_POS = 0x3FFFFFFF
+    let isPhi = g.nodes[vid].op == ir.L2_PHI
+    var bestVictim = -1
+    var bestCost = myCost
+    var bestSpan = -1
+    for pi in 0..len(pool) {
+        let r = pool[pi]
+        if reserveScratch && (r == x64_v3.RAX || r == x64_v3.RCX) { continue }
+        let ows = &owners[r]
+        if len(ows) == 0 { continue }
+        var sumCost = 0
+        var sumSpan = 0
+        var anyOverlap = false
+        var blocked = false
+        for oi in 0..len(ows) {
+            let ow = ows[oi]
+            if int(g.nodes[ow].defPos) <= ePos {
+                anyOverlap = true
+                if !isXmm && !isPhi && g.nodes[ow].op == ir.L2_LD_TA_DATA && spillCost[ow] > myCost { blocked = true; break }
+                sumCost += spillCost[ow]
+                if sumCost >= bestCost && (sumCost > bestCost || sumCost >= myCost) { blocked = true; break }
+                sumSpan += int(g.nodes[ow].lastUsePos) - int(g.nodes[ow].defPos)
+            }
+        }
+        if blocked || !anyOverlap { continue }
+        if sumCost < bestCost || (sumCost == bestCost && sumCost < myCost && sumSpan > bestSpan) {
+            bestCost = sumCost
+            bestSpan = sumSpan
+            bestVictim = r
+        }
+    }
+    if bestVictim < 0 { return -1 }
+    // Evict all overlapping owners from bestVictim and recompute minDef exactly!
+    var kept: []int = []
+    var newMin = INF_POS
+    for oi in 0..len(owners[bestVictim]) {
+        let ow = owners[bestVictim][oi]
+        let owDef = int(g.nodes[ow].defPos)
+        if owDef <= ePos {
+            g.nodes[ow].physReg = i32(-1)
+            if !g.isRegEntry && g.nodes[ow].op == ir.L2_PARAM {
+                g.nodes[ow].spillSlot = i32(-(10000 + int(g.nodes[ow].a)))
+            } else if !isRematConstNode(g, ow) {
+                let ns = allocSpillSlot(mut &natSpillMinDef, mut &natSpillBlkMax, int(g.nodes[ow].lastUsePos), owDef)
+                g.nodes[ow].spillSlot = i32(ns)
+            }
+        } else {
+            append(mut &kept, ow)
+            if owDef < newMin { newMin = owDef }
+        }
+    }
+    owners[bestVictim] = kept
+    minDef[bestVictim] = newMin
+    return bestVictim
+}
+
+fn runBackwardScanRegalloc(g: mut &ir.L2Graph, excStarts: &[]u32, excEnds: &[]u32, globalDictWpOk: bool, foldedGlobalSyms: &[]u32): bool {
+    ir.flushSnapFwd(g)
+    let nn = len(g.nodes)
+    let nb = len(g.blocks)
+    if nn == 0 || nb == 0 { return false }
+    g.coldCallSaves = []
+    g.numColdSaveSlots = 0
+    var hasBackEdge = false
+    for b in 0..nb {
+        let prs = &g.blocks[b].preds
+        for pk in 0..len(prs) {
+            if prs[pk] >= b { hasBackEdge = true; break }
+        }
+        if hasBackEdge { break }
+    }
+    let isColdBlk = if hasBackEdge { findColdLoopCallBlocks(g) } else { array(nb, false) }
+
+    // 1. Assign linear program positions in RPO order:
+    //    Each block starts at blkStartPos[b], PHIs live at blkStartPos[b],
+    //    instruction k at pos = 2*instIdx (uses at 2*instIdx, def at 2*instIdx + 1)!
+    var blkStartPos = array(nb, 0)
+    var blkEndPos = array(nb, 0); var instPos = array(nn, -1); var blkOfNode = array(nn, -1)
+    var blkHasSp = array(nb, false); var blkFirstSpPos = array(nb, 0x3FFFFFFF)
+    var callPositions: []int = []; var callPosBlk: []int = []; var callPosNid: []int = []
+    var callPosKind: []byte = [] // bit0 = cold block, bit1 = xmm-safe bump alloc
+    var safepointPositions: []int = []; var spPosBlk: []int = []; var spPosIsCold: []bool = []
+    var curPos = 0
+    for b in 0..nb {
+        let coldB = isColdBlk[b]; blkStartPos[b] = curPos
+        for pi in 0..len(g.blocks[b].phis) {
+            let pid = g.blocks[b].phis[pi]
+            if g.nodes[pid].op != ir.L2_NOP { instPos[pid] = curPos; blkOfNode[pid] = b; g.nodes[pid].defPos = i32(curPos) }
+        }
+        curPos += 2
+        let bns = &g.blocks[b].nodes
+        for ni in 0..len(bns) {
+            let nid = bns[ni]; let nd = g.nodes[nid]
+            if nd.op == ir.L2_NOP || (nd.flags & ir.NF_DEAD) != u16(0) { continue }
+            instPos[nid] = curPos; blkOfNode[nid] = b
+            let isSp = (nd.flags & ir.NF_SAFEPOINT) != u16(0)
+            if isSp {
+                blkHasSp[b] = true; if curPos < blkFirstSpPos[b] { blkFirstSpPos[b] = curPos }
+                append(mut &safepointPositions, curPos); append(mut &spPosBlk, b); append(mut &spPosIsCold, coldB)
+            }
+            if isSp || ir.isCallOp(nd.op) {
+                append(mut &callPositions, curPos); append(mut &callPosBlk, b); append(mut &callPosNid, nid)
+                let cop = nd.op
+                let isXmmSafeAlloc = cop == ir.L2_NEW_OBJ || cop == ir.L2_NEW_ARR || cop == ir.L2_NEW_ARR_LEN || cop == ir.L2_NEW_ENV || cop == ir.L2_MAKE_CLOSURE || cop == ir.L2_ST_PROP_SLOW || cop == ir.L2_ARR_PUSH
+                append(mut &callPosKind, (if coldB { byte(1) } else { byte(0) }) | (if isXmmSafeAlloc { byte(2) } else { byte(0) }))
+            }
+            g.nodes[nid].defPos = i32(curPos + 1); curPos += 2
+        }
+        blkEndPos[b] = curPos
+    }
+    let maxPos = curPos + 2
+
+    // 2. Exact Backward Scan for Dead-Code Elimination (DCE), Use Counts, Last-Use & Call/Safepoint Crossing!
+    var hotUse = ir.countNodeUses(g, 0)
+    for i in 0..nn {
+        let nd = g.nodes[i]; let op = nd.op
+        if op == ir.L2_NOP || (nd.flags & ir.NF_DEAD) != u16(0) { continue }
+        if op == ir.L2_ST_ELEM_DENSE || op == ir.L2_ST_ELEM_F64_PURE || op == ir.L2_ST_ELEM_I32_PURE || op == ir.L2_ST_TA_ELEM_I32 || op == ir.L2_ST_TA_ELEM_F64 {
+            if (nd.flags & ir.NF_NO_BOUNDS) == u16(0) {
+                let uLen = int(nd.imm64 & u64(0xFFFFFFFF))
+                if uLen >= 0 && uLen < nn { hotUse[uLen] += 1 }
+            }
+        }
+    }
+    var rematBase = array(nn, -1)
+    for i in 0..nn {
+        let nd = g.nodes[i]
+        if nd.op == ir.L2_NOP || (nd.flags & ir.NF_DEAD) != u16(0) || hotUse[i] != 0 { continue }
+        if !g.isRegEntry && nd.op == ir.L2_CALLEE_ENV && nd.a == i32(0) {
+            rematBase[i] = -2; continue
+        }
+        if globalDictWpOk && nd.op == ir.L2_LD_GLOBAL && int(nd.a) >= 0 && int(nd.a) < 8192 && nd.imm64 != u64(0) && len(foldedGlobalSyms) > 0 {
+            let gSym = u32(nd.imm64 & u64(0xFFFFFFFF))
+            var isFoldedG = false
+            for fi in 0..len(foldedGlobalSyms) { if foldedGlobalSyms[fi] == gSym { isFoldedG = true; break } }
+            if isFoldedG { rematBase[i] = -2; continue }
+        }
+        let rm = ir.matchRematSnapI32(g, i)
+        if rm.base >= 0 && (hotUse[rm.base] > 0 || g.nodes[rm.base].op == ir.L2_CONST_I32) {
+            rematBase[i] = rm.base
+            if (nd.op == ir.L2_SHR_I32 || nd.op == ir.L2_USHR_I32 || nd.op == ir.L2_SHL_I32) && nd.a >= i32(0) && int(nd.a) != rm.base {
+                let xId = int(nd.a)
+                if hotUse[xId] == 1 { hotUse[xId] = 0; rematBase[xId] = rm.base }
+            }
+        }
+    }
+    for i in 0..nn {
+        let nd = g.nodes[i]
+        if nd.op == ir.L2_NOP || (nd.flags & ir.NF_DEAD) != u16(0) || hotUse[i] != 0 || rematBase[i] != -1 { continue }
+        if (nd.op == ir.L2_BOX_BOOL || nd.op == ir.L2_BOX_I32 || nd.op == ir.L2_BOX_F64) && nd.a >= i32(0) && int(nd.a) < nn {
+            let xId = int(nd.a); let xNd = g.nodes[xId]
+            if xNd.op != ir.L2_NOP && (xNd.flags & ir.NF_DEAD) == u16(0) {
+                let okBox = (nd.op == ir.L2_BOX_BOOL && xNd.rep == ir.REP_BOOL) ||
+                            (nd.op == ir.L2_BOX_F64 && xNd.rep == ir.REP_F64) ||
+                            (nd.op == ir.L2_BOX_I32 && xNd.rep == ir.REP_I32 && !(xNd.op == ir.L2_LD_TA_ELEM_I32 && (xNd.imm64 & u64(0xFF)) == u64(6)))
+                if okBox {
+                    rematBase[i] = if rematBase[xId] >= 0 { rematBase[xId] } else { xId }
+                }
+            }
+        }
+    }
+    var isUsed = array(nn, false)
+    var lastUse = array(nn, -1)
+    var weight = array(nn, 0)
+    var crossesCall = array(nn, false)
+    var crossesSafepoint = array(nn, false)
+    var hintReg = array(nn, -1) // PHI coalescing hints
+    var snapMaxPos = array(len(g.snaps), -1)
+
+    // Mark roots & propagate liveness backwards through blocks (fixed-point on isUsed + lastUse!)
+    var prevUsedCnt = -1
+    for _pass in 0..4 {
+        let doWeight = _pass == 0
+        var b = nb - 1
+        while b >= 0 {
+            let loopMult = loopDepthWeight(g.blocks[b].loopDepth)
+            // First: PHI uses coming from this block to its successors!
+            let s0 = g.blocks[b].succ0
+            let s1 = g.blocks[b].succ1
+            let nSuccs = 2 + len(g.blocks[b].extraSuccs)
+            for si in 0..nSuccs {
+                let succ = if si == 0 { s0 } else if si == 1 { s1 } else { g.blocks[b].extraSuccs[si - 2] }
+                if succ < 0 || (si == 1 && succ == s0) || len(g.blocks[succ].phis) == 0 { continue }
+                var predIdx = -1
+                for pk in 0..len(g.blocks[succ].preds) {
+                    if g.blocks[succ].preds[pk] == b { predIdx = pk; break }
+                }
+                if predIdx >= 0 {
+                    let phis = &g.blocks[succ].phis
+                    for pi in 0..len(phis) {
+                        let pid = phis[pi]
+                        if !isUsed[pid] { continue }
+                        if doWeight { weight[pid] += loopMult }
+                        let arg = int(g.phiArgs[int(g.nodes[pid].a) + predIdx])
+                        if arg >= 0 {
+                            isUsed[arg] = true
+                            let useP = blkEndPos[b] - 1
+                            if useP > lastUse[arg] { lastUse[arg] = useP }
+                            if doWeight && int(g.nodes[pid].b) < 16 { weight[arg] += loopMult }
+                        }
+                    }
+                }
+            }
+            // Walk block instructions backwards
+            let ns = &g.blocks[b].nodes
+            var ni = len(ns) - 1
+            while ni >= 0 {
+                let nid = ns[ni]
+                let nd = g.nodes[nid]
+                if nd.op == ir.L2_NOP || (nd.flags & ir.NF_DEAD) != u16(0) { ni -= 1; continue }
+                let isDeadSafeGlob = (globalDictWpOk && nd.op == ir.L2_LD_GLOBAL) || nd.op == ir.L2_TYPEOF || (!g.isRegEntry && nd.op == ir.L2_CALLEE_ENV && nd.a == i32(0))
+                let mustKeep = (!isDeadSafeGlob && ((nd.flags & (ir.NF_DEOPT | ir.NF_SIDE_EFF)) != u16(0))) || ir.isTermOp(nd.op)
+                if mustKeep || isUsed[nid] {
+                    let firstSeen = !isUsed[nid]
+                    isUsed[nid] = true
+                    let addW = if doWeight || firstSeen { loopMult } else { 0 }
+                    if addW > 0 && nd.rep != ir.REP_NONE { weight[nid] += addW }
+                    let useP = instPos[nid]
+                    let op = nd.op
+                    if op == ir.L2_ST_GLOBAL || op == ir.L2_NEW_ENV {
+                        let u = int(nd.b)
+                        if u >= 0 {
+                            let uPos = if op == ir.L2_NEW_ENV && (nd.flags & ir.NF_SAFEPOINT) != u16(0) { useP + 1 } else { useP }
+                            isUsed[u] = true; if uPos > lastUse[u] { lastUse[u] = uPos }; weight[u] += addW
+                        }
+                    } else if op == ir.L2_MAKE_CLOSURE {
+                        let u = int(nd.c)
+                        if u >= 0 {
+                            let uPos = if (nd.flags & ir.NF_SAFEPOINT) != u16(0) { useP + 1 } else { useP }
+                            isUsed[u] = true; if uPos > lastUse[u] { lastUse[u] = uPos }; weight[u] += addW
+                        }
+                    } else if ir.isCallArgsOp(op) {
+                        let st = ir.callArgStart(nd); let cnt = ir.callArgCount(nd)
+                        let uPosA = if op == ir.L2_NEW_ARR && (nd.flags & ir.NF_SAFEPOINT) != u16(0) { useP + 1 } else { useP }
+                        for k in 0..cnt {
+                            let u = int(g.callArgs[st + k])
+                            if u >= 0 { isUsed[u] = true; if uPosA > lastUse[u] { lastUse[u] = uPosA }; weight[u] += addW }
+                        }
+                    } else {
+                        let inp = ir.opInputs(op)
+                        let skipA = ((nd.flags & ir.NF_NO_BOUNDS) != u16(0) &&
+                                    (op == ir.L2_LD_ELEM_DENSE || op == ir.L2_LD_ELEM_F64_PURE || op == ir.L2_LD_ELEM_I32_PURE ||
+                                     op == ir.L2_LD_TA_ELEM_I32 || op == ir.L2_LD_TA_ELEM_F64)) ||
+                                    (op == ir.L2_CHECK_SHAPE && (nd.flags & (ir.NF_WP_PATCH | ir.NF_CONTRACT_PURE)) == (ir.NF_WP_PATCH | ir.NF_CONTRACT_PURE))
+                        if !skipA && (inp & ir.IN_A) != byte(0) && nd.a >= i32(0) {
+                            let ua = int(nd.a)
+                            isUsed[ua] = true; if useP > lastUse[ua] { lastUse[ua] = useP }; weight[ua] += addW
+                        }
+                        if (inp & ir.IN_B) != byte(0) && nd.b >= i32(0) {
+                            let ub = int(nd.b)
+                            let uPosB = if op == ir.L2_NEW_ARR_LEN && (nd.flags & ir.NF_SAFEPOINT) != u16(0) { useP + 1 } else { useP }
+                            isUsed[ub] = true; if uPosB > lastUse[ub] { lastUse[ub] = uPosB }; weight[ub] += addW
+                        }
+                        if (inp & ir.IN_C) != byte(0) && nd.c >= i32(0) {
+                            let uc = int(nd.c)
+                            isUsed[uc] = true; if useP > lastUse[uc] { lastUse[uc] = useP }; weight[uc] += addW
+                        }
+                        if op == ir.L2_ST_ELEM_DENSE {
+                            if (nd.flags & ir.NF_NO_FLAG_UPDATE) == u16(0) {
+                                let uPtr = int(nd.imm64 >> 32)
+                                if uPtr >= 0 { isUsed[uPtr] = true; if useP > lastUse[uPtr] { lastUse[uPtr] = useP }; weight[uPtr] += addW }
+                            }
+                            if (nd.flags & ir.NF_NO_BOUNDS) == u16(0) {
+                                let uLen = int(nd.imm64 & u64(0xFFFFFFFF))
+                                if uLen >= 0 { isUsed[uLen] = true; if useP > lastUse[uLen] { lastUse[uLen] = useP }; weight[uLen] += addW }
+                            }
+                        } else if (op == ir.L2_LD_SLOT || op == ir.L2_LD_SLOT_I32 || op == ir.L2_LD_SLOT_F64 || op == ir.L2_LD_PROP_POLY) && (nd.flags & ir.NF_KNOWN_OV) != u16(0) && nd.c > i32(0) {
+                            let uOv = int(nd.c)
+                            isUsed[uOv] = true; if useP > lastUse[uOv] { lastUse[uOv] = useP }; weight[uOv] += addW
+                        } else if op == ir.L2_ST_SLOT && (nd.flags & ir.NF_KNOWN_OV) != u16(0) {
+                            let uOv = int((nd.imm64 >> 32) & u64(0xFFFFFF))
+                            if uOv >= 0 { isUsed[uOv] = true; if useP > lastUse[uOv] { lastUse[uOv] = useP }; weight[uOv] += addW }
+                        } else if op == ir.L2_ST_PROP_POLY && (nd.flags & ir.NF_KNOWN_OV) != u16(0) && nd.imm64 != u64(0) {
+                            let uOv = int(nd.imm64 & u64(0xFFFFFF))
+                            isUsed[uOv] = true; if useP > lastUse[uOv] { lastUse[uOv] = useP }; weight[uOv] += addW
+                        } else if op == ir.L2_ST_ELEM_F64_PURE || op == ir.L2_ST_ELEM_I32_PURE || op == ir.L2_ST_TA_ELEM_I32 || op == ir.L2_ST_TA_ELEM_F64 {
+                            if (nd.flags & ir.NF_NO_BOUNDS) == u16(0) {
+                                let uLen = int(nd.imm64 & u64(0xFFFFFFFF))
+                                if uLen >= 0 { isUsed[uLen] = true; if useP > lastUse[uLen] { lastUse[uLen] = useP }; weight[uLen] += addW }
+                            }
+                        } else if op == ir.L2_ITER_NEXT && nd.imm64 >= u64(1) {
+                            if nd.b >= i32(0) {
+                                let uD = int(nd.b)
+                                isUsed[uD] = true; if useP > lastUse[uD] { lastUse[uD] = useP }; weight[uD] += addW
+                            }
+                            if nd.c >= i32(0) {
+                                let uL = int(nd.c)
+                                isUsed[uL] = true; if useP > lastUse[uL] { lastUse[uL] = useP }; weight[uL] += addW
+                            }
+                        }
+                    }
+                    if _pass == 0 && (nd.flags & ir.NF_DEOPT) != u16(0) && nd.aux >= i32(0) {
+                        var skipSnap = false
+                        var preCallSnap = false
+                        if op == ir.L2_NEW_OBJ && nd.imm64 == u64(0) && (nd.flags & ir.NF_SAFEPOINT) != u16(0) {
+                            skipSnap = true
+                        } else if (op == ir.L2_CALL_DIRECT || op == ir.L2_CALL_METH_POLY || op == ir.L2_CALL_CLOSURE || op == ir.L2_NEW_CALL ||
+                                   op == ir.L2_LD_PROP_COLD || op == ir.L2_ST_PROP_SLOW || op == ir.L2_CALL_METH_NAT || op == ir.L2_ARR_PUSH || op == ir.L2_STR_CAT3) &&
+                                  !ir.l2SnapInExcRange(g, excStarts, excEnds, int(nd.aux)) {
+                            if op == ir.L2_CALL_DIRECT || op == ir.L2_LD_PROP_COLD || op == ir.L2_ST_PROP_SLOW || op == ir.L2_STR_CAT3 { skipSnap = true }
+                            else if op == ir.L2_CALL_METH_NAT {
+                                let fNat = int(nd.imm64 & u64(0xFFFFFFFF)); let fSh = int(nd.imm64 >> 32)
+                                if !(fNat == int(js_vm.NAT_STR_REPLACE) && fSh == 0xFFFF) { skipSnap = true }
+                            } else if op == ir.L2_CALL_METH_POLY {
+                                if int(nd.a) >= 0 && int(nd.a) < len(g.polys) && g.polys[int(nd.a)].icOwnerFn >= 0 { skipSnap = true }
+                                else { preCallSnap = true }
+                            } else if op == ir.L2_CALL_CLOSURE {
+                                if nd.c > i32(0) || (nd.imm64 & u64(6)) == u64(0) { skipSnap = true }
+                                else if (nd.imm64 & u64(4)) != u64(0) { preCallSnap = true }
+                            } else if op == ir.L2_NEW_CALL || op == ir.L2_ARR_PUSH { preCallSnap = true }
+                        }
+                        if !skipSnap {
+                        let snapPos = if preCallSnap { useP } else { useP + 1 }
+                        var curS = int(nd.aux); var guardS = 0
+                        while curS >= 0 && curS < len(g.snaps) && guardS < 8 {
+                            if snapPos <= snapMaxPos[curS] { break }
+                            snapMaxPos[curS] = snapPos
+                            let sn = &g.snaps[curS]
+                            if sn.accNode >= i32(0) {
+                                let u0 = int(sn.accNode)
+                                if rematBase[u0] != -2 {
+                                    let u = if rematBase[u0] >= 0 { rematBase[u0] } else { u0 }
+                                    isUsed[u] = true; if snapPos > lastUse[u] { lastUse[u] = snapPos }
+                                }
+                            }
+                            let rE0 = int(sn.entryStart); let rE1 = rE0 + int(sn.entryCount)
+                            for ei in rE0..rE1 {
+                                let u0 = int(g.snapEntries[ei].nodeId)
+                                if u0 >= 0 && rematBase[u0] != -2 {
+                                    let u = if rematBase[u0] >= 0 { rematBase[u0] } else { u0 }
+                                    isUsed[u] = true; if snapPos > lastUse[u] { lastUse[u] = snapPos }
+                                }
+                            }
+                            for vi in 0..len(sn.vobjs) {
+                                let sNodes = &sn.vobjs[vi].slotNodes
+                                for ki in 0..len(sNodes) {
+                                    let u0 = int(sNodes[ki])
+                                    if u0 >= 0 && rematBase[u0] != -2 {
+                                        let u = if rematBase[u0] >= 0 { rematBase[u0] } else { u0 }
+                                        isUsed[u] = true; if snapPos > lastUse[u] { lastUse[u] = snapPos }
+                                    }
+                                }
+                            }
+                            if sn.inlineFrame < i32(0) || int(sn.inlineFrame) >= len(g.inlineFrames) { break }
+                            curS = int(g.inlineFrames[int(sn.inlineFrame)].parentSnap); guardS += 1
+                        }
+                        }
+                    }
+                }
+                ni -= 1
+            }
+            b -= 1
+        }
+        if !hasBackEdge { break }
+        if _pass == 0 {
+            var needPass1 = false
+            for hdr in 0..nb {
+                if !g.blocks[hdr].isLoopHeader || len(g.blocks[hdr].phis) == 0 { continue }
+                let phis = &g.blocks[hdr].phis; let prs = &g.blocks[hdr].preds
+                for pk in 0..len(prs) {
+                    let pr = prs[pk]; if pr < hdr { continue }
+                    let useP = blkEndPos[pr] - 1
+                    for pi in 0..len(phis) {
+                        let pid = phis[pi]; if !isUsed[pid] { continue }
+                        let arg = int(g.phiArgs[int(g.nodes[pid].a) + pk])
+                        if arg >= 0 && (!isUsed[arg] || useP > lastUse[arg]) { needPass1 = true; break }
+                    }
+                    if needPass1 { break }
+                }
+                if needPass1 { break }
+            }
+            if !needPass1 { break }
+        }
+        var curUsedCnt = 0
+        for ui in 0..nn { if isUsed[ui] { curUsedCnt = curUsedCnt + 2 + lastUse[ui] } }
+        if _pass >= 1 && curUsedCnt == prevUsedCnt { break }
+        prevUsedCnt = curUsedCnt
+    }
+
+    // Mark dead pure nodes & recompute live `hasCalls` / `hasSafepoints` (e.g. after tail-call conversion!)
+    g.hasCalls = false
+    g.hasSafepoints = false
+    for i in 0..nn {
+        if !isUsed[i] && g.nodes[i].op != ir.L2_NOP {
+            g.nodes[i].flags = g.nodes[i].flags | ir.NF_DEAD
+        } else if isUsed[i] && g.nodes[i].op != ir.L2_NOP && (g.nodes[i].flags & ir.NF_DEAD) == u16(0) {
+            if ir.isCallOp(g.nodes[i].op) { g.hasCalls = true }
+            if (g.nodes[i].flags & ir.NF_SAFEPOINT) != u16(0) { g.hasSafepoints = true }
+        }
+    }
+
+    // Extend live intervals across any natural loop that a value spans (binary-search on sorted loopStarts)!
+    var loopStarts: []int = []
+    var loopEnds: []int = []
+    for hdr in 0..nb {
+        if !g.blocks[hdr].isLoopHeader { continue }
+        let lStart = blkStartPos[hdr]
+        append(mut &loopStarts, lStart)
+        append(mut &loopEnds, blkEndPos[g.blocks[hdr].loopEndBlk])
+        let phis = &g.blocks[hdr].phis
+        for pi in 0..len(phis) {
+            let pid = phis[pi]
+            if isUsed[pid] {
+                if lastUse[pid] < lStart { lastUse[pid] = lStart }
+                // Loop-carried header PHIs are pinned with 2x weight so they stay in-register across backedges!
+                weight[pid] = weight[pid] * 2 + loopDepthWeight(g.blocks[hdr].loopDepth)
+            }
+        }
+    }
+    let nLoops = len(loopStarts)
+    if nLoops > 0 {
+        for i in 0..nn {
+            if !isUsed[i] || g.nodes[i].rep == ir.REP_NONE { continue }
+            let d = int(g.nodes[i].defPos)
+            var lu = lastUse[i]
+            if d < 0 || lu < loopStarts[0] || d >= loopStarts[nLoops - 1] { continue }
+            var lo = 0; var hi = nLoops
+            while lo < hi {
+                let mid = (lo + hi) >> 1
+                if loopStarts[mid] <= d { lo = mid + 1 } else { hi = mid }
+            }
+            while lo < nLoops && loopStarts[lo] <= lu {
+                if lu < loopEnds[lo] { lu = loopEnds[lo] }
+                lo += 1
+            }
+            lastUse[i] = lu
+        }
+    }
+
+    // Check which intervals strictly cross a call or GC safepoint
+    var cfgSpCands: []int = []
+    for i in 0..nn {
+        if !isUsed[i] || g.nodes[i].rep == ir.REP_NONE { continue }
+        let d = int(g.nodes[i].defPos)
+        let e = lastUse[i]
+        if e < d { lastUse[i] = d }
+        g.nodes[i].lastUsePos = i32(lastUse[i])
+        let coldOk = isColdSaveEligible(g.nodes[i])
+        let defBlk = blkOfNode[i]
+        let luI = lastUse[i]
+        if luI > d + 1 {
+        let isXmmI = ir.isXmmRep(g.nodes[i].rep); let nCP = len(callPositions)
+        if nCP > 0 && d < callPositions[nCP - 1] && luI > callPositions[0] {
+            var lo = 0; var hi = nCP
+            while lo < hi { let mid = (lo + hi) >> 1; if callPositions[mid] <= d { lo = mid + 1 } else { hi = mid } }
+            var ci = lo
+            while ci < nCP && callPositions[ci] < luI {
+                let ck = callPosKind[ci]
+                if isXmmI && (ck & byte(2)) != byte(0) { ci += 1; continue }
+                if !coldOk || (ck & byte(1)) == byte(0) || defBlk == callPosBlk[ci] { crossesCall[i] = true; break }
+                ci += 1
+            }
+        }
+        if crossesCall[i] {
+            let nSP = len(safepointPositions)
+            if nSP == nCP {
+                crossesSafepoint[i] = true
+            } else if nSP > 0 && d < safepointPositions[nSP - 1] && luI > safepointPositions[0] {
+                var lo = 0; var hi = nSP
+                while lo < hi {
+                    let mid = (lo + hi) >> 1
+                    if safepointPositions[mid] <= d { lo = mid + 1 } else { hi = mid }
+                }
+                var si = lo
+                while si < nSP && safepointPositions[si] < luI {
+                    if !coldOk || !spPosIsCold[si] || defBlk == spPosBlk[si] { crossesSafepoint[i] = true; break }
+                    si += 1
+                }
+            }
+        }
+        }
+        let r = g.nodes[i].rep
+        let wantCfgSp = r == ir.REP_PTR || (r == ir.REP_RAW64 && g.nodes[i].op != ir.L2_LD_TA_DATA) ||
+                        (r == ir.REP_VAL && !ir.isNonRefValNode(g, i) && nb <= 128)
+        if crossesSafepoint[i] && wantCfgSp && blkOfNode[i] >= 0 {
+            append(mut &cfgSpCands, i)
+        }
+    }
+    if len(cfgSpCands) > 0 {
+        // Single O(N) pass to build per-candidate use-block lists (eliminates O(N^2) markNodeUses scans!)
+        var isCfgCand = array(nn, false)
+        for ci in 0..len(cfgSpCands) { isCfgCand[cfgSpCands[ci]] = true }
+        var uHead = array(nn, -1)
+        var uBlk: []int = withCapacity(len(cfgSpCands) * 3)
+        var uMaxPos: []int = withCapacity(len(cfgSpCands) * 3)
+        var uNext: []int = withCapacity(len(cfgSpCands) * 3)
+        var blkMark = array(nn, 0)
+        var blkMaxP = array(nn, -1)
+        var blkUList = array(nn, 0)
+        for b in 0..nb {
+            let phis = &g.blocks[b].phis
+            for pi in 0..len(phis) {
+                let pid = phis[pi]
+                let pNd = g.nodes[pid]
+                if pNd.op != ir.L2_PHI || (pNd.flags & ir.NF_DEAD) != u16(0) { continue }
+                let st = int(pNd.a); let cnt = int(pNd.b)
+                for k in 0..cnt {
+                    let u = int(g.phiArgs[st + k])
+                    if u >= 0 && u < nn && isCfgCand[u] && k < len(g.blocks[b].preds) {
+                        let pb = g.blocks[b].preds[k]
+                        let hd = uHead[u]
+                        if hd >= 0 && uBlk[hd] == pb {
+                            uMaxPos[hd] = 0x3FFFFFFF
+                        } else {
+                            let idx = len(uBlk)
+                            append(mut &uBlk, pb); append(mut &uMaxPos, 0x3FFFFFFF); append(mut &uNext, hd)
+                            uHead[u] = idx
+                        }
+                    }
+                }
+            }
+            let bTag = b + 1
+            var blkUCnt = 0
+            let ns = &g.blocks[b].nodes
+            for ni in 0..len(ns) {
+                let nid = ns[ni]
+                let nd = g.nodes[nid]
+                if nd.op == ir.L2_NOP || (nd.flags & ir.NF_DEAD) != u16(0) { continue }
+                let ip = instPos[nid]
+                let isSpNode = (nd.flags & ir.NF_SAFEPOINT) != u16(0)
+                ir.markNodeUses(g, nid, fn(u: int) {
+                    if u >= 0 && u < nn && isCfgCand[u] {
+                        let up = if isSpNode && g.nodes[u].rep == ir.REP_VAL { ip + 1 } else { ip }
+                        if blkMark[u] != bTag {
+                            blkMark[u] = bTag
+                            blkMaxP[u] = up
+                            blkUList[blkUCnt] = u
+                            blkUCnt += 1
+                        } else if up > blkMaxP[u] {
+                            blkMaxP[u] = up
+                        }
+                    }
+                })
+            }
+            for ui in 0..blkUCnt {
+                let u = blkUList[ui]
+                let up = blkMaxP[u]
+                let hd = uHead[u]
+                if hd >= 0 && uBlk[hd] == b {
+                    if up > uMaxPos[hd] { uMaxPos[hd] = up }
+                } else {
+                    let idx = len(uBlk)
+                    append(mut &uBlk, b); append(mut &uMaxPos, up); append(mut &uNext, hd)
+                    uHead[u] = idx
+                }
+            }
+        }
+        var reachMark = array(nb, 0)
+        var qBuf: []int = []
+        let allCallsAreSp = len(safepointPositions) == len(callPositions)
+        for ci in 0..len(cfgSpCands) {
+            let vid = cfgSpCands[ci]
+            if !cfgPtrCrossesSafepoint(g, vid, blkOfNode[vid], int(g.nodes[vid].defPos), &uHead, &uBlk, &uMaxPos, &uNext, &instPos, &blkHasSp, &blkFirstSpPos, mut &reachMark, ci + 1, mut &qBuf) {
+                crossesSafepoint[vid] = false
+                if g.nodes[vid].rep == ir.REP_VAL && allCallsAreSp { crossesCall[vid] = false }
+            }
+        }
+    }
+
+    // Propagate callee-saved preference from call-crossing loop-header PHIs to their back-edge inputs
+    // so backward-scan allocates the back-edge value in a callee-saved GPR that the PHI directly reuses (0 backedge moves!).
+    var preferCallee = array(nn, false)
+    if hasBackEdge && g.hasCalls {
+        for hdr in 0..nb {
+            if !g.blocks[hdr].isLoopHeader { continue }
+            let phis = &g.blocks[hdr].phis
+            for pi in 0..len(phis) {
+                let pid = phis[pi]
+                if !isUsed[pid] || ir.isXmmRep(g.nodes[pid].rep) || !crossesCall[pid] { continue }
+                let st = int(g.nodes[pid].a); let cnt = int(g.nodes[pid].b)
+                for k in 0..cnt {
+                    let av = int(g.phiArgs[st + k])
+                    if av >= 0 && av < nn && !crossesCall[av] { preferCallee[av] = true }
+                }
+            }
+        }
+    }
+
+    // 3. Bucket-Sort Live Intervals in DECREASING `lastUsePos` Order + Compute Spill-Cost Density!
+    var bucketHead = array(maxPos + 2, -1)
+    var bucketNext = array(nn, -1)
+    var spillCost = array(nn, 0)
+    for i in 0..nn {
+        let nd = g.nodes[i]
+        if (nd.flags & ir.NF_DEAD) != u16(0) || nd.rep == ir.REP_NONE { continue }
+        // Prioritize shared TypedArray / dense array data base pointers & loop-used array lengths!
+        if (nd.op == ir.L2_LD_TA_DATA || nd.op == ir.L2_LD_ARR_DATA) && nd.rep == ir.REP_RAW64 { weight[i] = weight[i] * 2 + 64 }
+        else if nd.op == ir.L2_LD_ARR_LEN && weight[i] >= 16 { weight[i] = weight[i] + 32 }
+        // Fold L2_I32_TO_F64(CONST_I32) -> L2_CONST_F64 and skip 0.0 (0-cycle xorpd remat, zero XMM/spill pressure!).
+        if nd.op == ir.L2_I32_TO_F64 && nd.b == i32(0) && nd.a >= i32(0) && g.nodes[int(nd.a)].op == ir.L2_CONST_I32 {
+            let fv = js_val.valFloat(float(int(g.nodes[int(nd.a)].a)))
+            g.nodes[i].op = ir.L2_CONST_F64; g.nodes[i].flags = ir.NF_CONST; g.nodes[i].a = i32(0); g.nodes[i].imm64 = fv
+            if fv == u64(0) { continue }
+        }
+        // Never waste GPRs on 32-bit immediate constants (`CONST_I32`, `CONST_BOOL`) or XMMs on 0.0!
+        if nd.op == ir.L2_CONST_I32 || nd.op == ir.L2_CONST_BOOL { continue }
+        if nd.op == ir.L2_CONST_F64 && (nd.imm64 == u64(0) || weight[i] <= 1) { continue }
+        // Primitive `L2_CONST_VAL` rematerializes cheaply via movImm64: only enter GPR pool if hot inside a loop!
+        if (nd.flags & ir.NF_CONST) != u16(0) && nd.rep != ir.REP_F64 {
+            if ir.isNonRefValNode(g, i) && weight[i] < 128 { continue }
+            if weight[i] < 16 { continue }
+        }
+        spillCost[i] = calcSpillCost(g, i, weight[i])
+        let ep = int(nd.lastUsePos)
+        if ep < 0 || ep > maxPos { continue }
+        bucketNext[i] = bucketHead[ep]
+        bucketHead[ep] = i
+    }
+
+    // Track `regMinDef[r]` and `regOwners[r]` (all assigned intervals on `r`) for exact multi-owner eviction!
+    // Soundness theorem: Since we visit nodes in decreasing `lastUsePos` order, an assigned node `ow` on `r`
+    // interferes with `v` IFF `ow.defPos <= lastUsePos[v]`, and `r` is free IFF `regMinDef[r] > lastUsePos[v]`!
+    let INF_POS = 0x3FFFFFFF
+    var gprMinDef = array(16, INF_POS)
+    var gprOwners: [][]int = array(16, [])
+    var xmmMinDef = array(16, INF_POS)
+    var xmmOwners: [][]int = array(16, [])
+
+    let calleeGprs: []int = [x64_v3.RSI, x64_v3.RDI, x64_v3.R13, x64_v3.R12, x64_v3.RBP]
+    let callerGprs: []int = [x64_v3.R8, x64_v3.R9, x64_v3.RCX, x64_v3.RDX, x64_v3.RAX]
+    let allGprs: []int = [x64_v3.R8, x64_v3.R9, x64_v3.RCX, x64_v3.RDX, x64_v3.RAX, x64_v3.RSI, x64_v3.RDI, x64_v3.R13, x64_v3.R12, x64_v3.RBP]
+    let allXmms: []int = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+
+    var natSpillMinDef: []int = []
+    var natSpillBlkMax: []int = []
+    var gcSpillMinDef: []int = []
+    var gcSpillBlkMax: []int = []
+
+    var pos = maxPos
+    while pos >= 0 {
+        var vid = bucketHead[pos]
+        while vid >= 0 {
+            let nextVid = bucketNext[vid]
+            let nd = g.nodes[vid]
+            let rep = nd.rep
+            let dPos = int(nd.defPos)
+            let ePos = int(nd.lastUsePos)
+            let xCall = crossesCall[vid]
+            let xSafe = crossesSafepoint[vid]
+
+            // Safety invariant: REP_PTR / Nursery REP_RAW64 must NEVER cross a GC safepoint!
+            if (rep == ir.REP_PTR || (rep == ir.REP_RAW64 && nd.op != ir.L2_LD_TA_DATA)) && xSafe {
+                if ir.traceT2Enabled() { println("    [SAFEPOINT-PTR] n" + intToStr(vid) + " op=" + ir.opName(nd.op) + " rep=" + intToStr(int(rep)) + " def=" + intToStr(int(nd.defPos)) + " use=" + intToStr(int(nd.lastUsePos))) }
+                return false
+            }
+
+            // Case 1: REP_VAL crossing a GC safepoint -> MUST have a GC-visible JS frame root `[RBX + slot*8]`
+            // UNLESS it is provably a non-heap primitive (`L2_CONST_VAL` primitive, `L2_BOX_I32`, `L2_BOX_F64`, `L2_BOX_BOOL`)!
+            if nd.op == ir.L2_PARAM && (xSafe || (!g.isRegEntry && weight[vid] < 16)) {
+                g.nodes[vid].spillSlot = i32(-(10000 + int(nd.a)))
+                g.nodes[vid].physReg = i32(-1)
+                vid = nextVid
+                continue
+            }
+            if rep == ir.REP_VAL && xSafe && !ir.isNonRefValNode(g, vid) {
+                let slot = allocSpillSlot(mut &gcSpillMinDef, mut &gcSpillBlkMax, ePos, dPos)
+                g.nodes[vid].spillSlot = i32(-(slot + 2))
+                g.nodes[vid].physReg = i32(-1)
+                vid = nextVid
+                continue
+            }
+
+            // Case 2: REP_F64 -> XMM2..XMM15 (unless crossing a call, since XMMs are call-clobbered!)
+            if ir.isXmmRep(rep) {
+                var chosen = -1
+                if !xCall {
+                    var h = hintReg[vid]
+                    if h < 0 && nd.op == ir.L2_PHI {
+                        let st = int(nd.a); let cnt = int(nd.b)
+                        for k in 0..cnt {
+                            let av = int(g.phiArgs[st + k])
+                            if av >= 0 && g.nodes[av].physReg >= i32(0) {
+                                let pr = int(g.nodes[av].physReg)
+                                if pr >= 2 && pr <= 15 && xmmMinDef[pr] > ePos { h = pr; break }
+                            }
+                        }
+                    }
+                    if h >= 2 && h <= 15 && xmmMinDef[h] > ePos {
+                        chosen = h
+                    }
+                    if chosen < 0 {
+                        for xr in 2..16 {
+                            if xmmMinDef[xr] > ePos { chosen = xr; break }
+                        }
+                    }
+                    if chosen < 0 {
+                        chosen = evictBestReg(g, mut &xmmOwners, mut &xmmMinDef, &allXmms, vid, ePos, spillCost[vid], false, true, &spillCost, mut &natSpillMinDef, mut &natSpillBlkMax)
+                    }
+                }
+                if chosen >= 0 {
+                    g.nodes[vid].physReg = i32(chosen)
+                    append(mut &xmmOwners[chosen], vid)
+                    if dPos < xmmMinDef[chosen] { xmmMinDef[chosen] = dPos }
+                    if nd.op == ir.L2_PHI {
+                        let st = int(nd.a); let cnt = int(nd.b)
+                        for k in 0..cnt {
+                            let av = int(g.phiArgs[st + k])
+                            if av >= 0 && hintReg[av] < 0 { hintReg[av] = chosen }
+                        }
+                    }
+                } else if nd.op != ir.L2_CONST_F64 {
+                    let slot = allocSpillSlot(mut &natSpillMinDef, mut &natSpillBlkMax, ePos, dPos)
+                    g.nodes[vid].spillSlot = i32(slot)
+                }
+                vid = nextVid
+                continue
+            }
+
+            // Case 3: GPR (REP_I32, REP_BOOL, REP_PTR, REP_RAW64, non-safepoint or non-ref REP_VAL)
+            var chosen = -1
+            var h = hintReg[vid]
+            if h < 0 && g.isRegEntry && nd.op == ir.L2_PARAM && !xCall && int(nd.a) >= 0 && int(nd.a) <= 4 {
+                h = ir.regArgGpr(int(nd.a))
+            }
+            if h < 0 && nd.op == ir.L2_PHI {
+                let st = int(nd.a); let cnt = int(nd.b)
+                for k in 0..cnt {
+                    let av = int(g.phiArgs[st + k])
+                    if av >= 0 && g.nodes[av].physReg >= i32(0) {
+                        let pr = int(g.nodes[av].physReg)
+                        if pr >= 0 && pr < 16 && (!xCall || isCalleeSavedGpr(pr)) && gprMinDef[pr] > ePos { h = pr; break }
+                    }
+                }
+            }
+            if h >= 0 && h < 16 && (!xCall || isCalleeSavedGpr(h)) && gprMinDef[h] > ePos {
+                chosen = h
+            }
+            let reserveScratch = nb >= 128 && nd.op != ir.L2_LD_TA_DATA && (ePos - dPos) >= 256
+            if chosen < 0 {
+                if xCall || preferCallee[vid] {
+                    for ci in 0..len(calleeGprs) {
+                        let r = calleeGprs[ci]
+                        if gprMinDef[r] > ePos { chosen = r; break }
+                    }
+                }
+                if chosen < 0 && !xCall {
+                    let pool = if g.hasCalls { &callerGprs } else { &allGprs }
+                    for ci in 0..len(pool) {
+                        let r = pool[ci]
+                        if (reserveScratch || nd.op == ir.L2_LD_TA_DATA) && (r == x64_v3.RAX || r == x64_v3.RCX) { continue }
+                        if gprMinDef[r] > ePos { chosen = r; break }
+                    }
+                    if chosen < 0 && g.hasCalls && !preferCallee[vid] {
+                        for ci in 0..len(calleeGprs) {
+                            let r = calleeGprs[ci]
+                            if gprMinDef[r] > ePos { chosen = r; break }
+                        }
+                    }
+                }
+            }
+            if chosen < 0 {
+                let evPool = if xCall { &calleeGprs } else { &allGprs }
+                chosen = evictBestReg(g, mut &gprOwners, mut &gprMinDef, evPool, vid, ePos, spillCost[vid], reserveScratch, false, &spillCost, mut &natSpillMinDef, mut &natSpillBlkMax)
+            }
+            if chosen >= 0 {
+                g.nodes[vid].physReg = i32(chosen)
+                append(mut &gprOwners[chosen], vid)
+                if dPos < gprMinDef[chosen] { gprMinDef[chosen] = dPos }
+                if isCalleeSavedGpr(chosen) {
+                    g.usedCalleeMask = g.usedCalleeMask | (u32(1) << chosen)
+                }
+                if nd.op == ir.L2_PHI {
+                    let st = int(nd.a); let cnt = int(nd.b)
+                    for k in 0..cnt {
+                        let av = int(g.phiArgs[st + k])
+                        if av >= 0 && hintReg[av] < 0 { hintReg[av] = chosen }
+                    }
+                }
+            } else if !g.isRegEntry && nd.op == ir.L2_PARAM {
+                g.nodes[vid].spillSlot = i32(-(10000 + int(nd.a)))
+            } else if !isRematConstNode(g, vid) {
+                let slot = allocSpillSlot(mut &natSpillMinDef, mut &natSpillBlkMax, ePos, dPos)
+                g.nodes[vid].spillSlot = i32(slot)
+            }
+
+            vid = nextVid
+        }
+        pos -= 1
+    }
+
+    // Post-scan Hole-Fill + Weight-Ordered Spill-Slot Packing:
+    //   1) Evictions can leave free interval holes in GPRs/XMMs; recover highest-weight spills into them.
+    //   2) Re-pack remaining native spill slots in decreasing weight order so hot loop spills land in
+    //      compact disp8 [RSP + 0..120] slots (slots 0..15) and disjoint intervals share slots tightly.
+    var spillCands: []int = []
+    var gcMirrorCands: []int = []
+    for i in 0..nn {
+        let nd = g.nodes[i]
+        if (nd.flags & ir.NF_DEAD) == u16(0) && nd.rep != ir.REP_NONE {
+            if nd.spillSlot >= i32(0) || (!g.isRegEntry && nd.op == ir.L2_PARAM && nd.physReg < i32(0) && nd.spillSlot <= i32(-10000) && !crossesSafepoint[i] && weight[i] >= 16) {
+                append(mut &spillCands, i)
+            } else if nd.physReg < i32(0) && nd.spillSlot <= i32(-2) && nd.rep == ir.REP_VAL && (weight[i] >= 16 || (weight[i] >= 4 && g.usedCalleeMask != u32(0))) {
+                append(mut &gcMirrorCands, i)
+            }
+        }
+    }
+    var numSpillSlots = len(natSpillMinDef)
+    if len(spillCands) > 0 || len(gcMirrorCands) > 0 {
+        var binSh = 0
+        while (maxPos >> binSh) >= 64 { binSh += 1 }
+        // Shell sort descending by spillCost (tie-break: higher weight, shorter span) — O(S log S)!
+        var gap = len(spillCands) >> 1
+        while gap > 0 {
+            for ci in gap..len(spillCands) {
+                let key = spillCands[ci]
+                let kc = spillCost[key]
+                let kw = weight[key]
+                var cj = ci - gap
+                while cj >= 0 {
+                    let prev = spillCands[cj]
+                    let pc = spillCost[prev]
+                    if pc > kc || (pc == kc && weight[prev] >= kw) { break }
+                    spillCands[cj + gap] = prev
+                    cj -= gap
+                }
+                spillCands[cj + gap] = key
+            }
+            gap = gap >> 1
+        }
+        // Build exact interval lists per GPR and XMM using zero-alloc flat linked-list bins (no per-bin slices!)
+        let hfBins = if maxPos >= 16384 { 512 } else if maxPos >= 2048 { 128 } else { 64 }
+        var hfSh = 0
+        while (maxPos >> hfSh) >= hfBins { hfSh += 1 }
+        let hfStride = hfBins + 1
+        var needXmmHf = false
+        for ci in 0..len(spillCands) { if ir.isXmmRep(g.nodes[spillCands[ci]].rep) { needXmmHf = true; break } }
+        var gprHead = array(16 * hfStride, -1)
+        var xmmHead: []int = if needXmmHf { array(16 * hfStride, -1) } else { [] }
+        var ivDef: []int = withCapacity(nn)
+        var ivEnd: []int = withCapacity(nn)
+        var ivNext: []int = withCapacity(nn)
+        var ivNid: []int = withCapacity(nn)
+        for i in 0..nn {
+            let nd = g.nodes[i]
+            if (nd.flags & ir.NF_DEAD) != u16(0) || nd.physReg < i32(0) || nd.rep == ir.REP_NONE { continue }
+            let isX = ir.isXmmRep(nd.rep)
+            if isX && !needXmmHf { continue }
+            let pr = int(nd.physReg)
+            if !isX && len(spillCands) == 0 && !isCalleeSavedGpr(pr) { continue }
+            if pr >= 0 && pr < 16 {
+                let d0 = int(nd.defPos); let e0 = int(nd.lastUsePos)
+                let b0 = if d0 <= 0 { 0 } else if (d0 >> hfSh) >= hfBins { hfBins - 1 } else { d0 >> hfSh }
+                let b1 = if e0 <= 0 { 0 } else if (e0 >> hfSh) >= hfBins { hfBins - 1 } else { e0 >> hfSh }
+                let base = pr * hfStride
+                if isX { hfInsert(mut &xmmHead, mut &ivDef, mut &ivEnd, mut &ivNext, mut &ivNid, i, base, hfBins, b0, b1, d0, e0) }
+                else { hfInsert(mut &gprHead, mut &ivDef, mut &ivEnd, mut &ivNext, mut &ivNid, i, base, hfBins, b0, b1, d0, e0) }
+            }
+        }
+        for ci in 0..len(spillCands) {
+            let vid = spillCands[ci]
+            let nd = g.nodes[vid]
+            let d = int(nd.defPos); let e = int(nd.lastUsePos)
+            let b0 = if d <= 0 { 0 } else if (d >> hfSh) >= hfBins { hfBins - 1 } else { d >> hfSh }
+            let b1 = if e <= 0 { 0 } else if (e >> hfSh) >= hfBins { hfBins - 1 } else { e >> hfSh }
+            let xCall = crossesCall[vid]
+            let h = hintReg[vid]
+            if ir.isXmmRep(nd.rep) {
+                if !xCall {
+                    var picked = -1
+                    if h >= 2 && h <= 15 && !hfHasClash(g, i32(h), &xmmHead, &ivDef, &ivEnd, &ivNext, &ivNid, h * hfStride, hfBins, b0, b1, d, e) {
+                        picked = h
+                    }
+                    if picked < 0 {
+                        for xr in 2..16 {
+                            if !hfHasClash(g, i32(xr), &xmmHead, &ivDef, &ivEnd, &ivNext, &ivNid, xr * hfStride, hfBins, b0, b1, d, e) {
+                                picked = xr; break
+                            }
+                        }
+                    }
+                    if picked >= 0 {
+                        g.nodes[vid].physReg = i32(picked)
+                        g.nodes[vid].spillSlot = i32(-1)
+                        hfInsert(mut &xmmHead, mut &ivDef, mut &ivEnd, mut &ivNext, mut &ivNid, vid, picked * hfStride, hfBins, b0, b1, d, e)
+                    }
+                }
+            } else {
+                let reserveScratchHf = nb >= 128 && nd.op != ir.L2_LD_TA_DATA && (e - d) >= 256
+                let pool = if xCall { &calleeGprs } else { &allGprs }
+                var picked = -1
+                if h >= 0 && h < 16 && (!xCall || isCalleeSavedGpr(h)) && !(reserveScratchHf && (h == x64_v3.RAX || h == x64_v3.RCX)) {
+                    if !hfHasClash(g, i32(h), &gprHead, &ivDef, &ivEnd, &ivNext, &ivNid, h * hfStride, hfBins, b0, b1, d, e) { picked = h }
+                }
+                if picked < 0 {
+                    for pi in 0..len(pool) {
+                        let r = pool[pi]
+                        if reserveScratchHf && (r == x64_v3.RAX || r == x64_v3.RCX) { continue }
+                        if !hfHasClash(g, i32(r), &gprHead, &ivDef, &ivEnd, &ivNext, &ivNid, r * hfStride, hfBins, b0, b1, d, e) {
+                            picked = r; break
+                        }
+                    }
+                }
+                if picked >= 0 {
+                    g.nodes[vid].physReg = i32(picked)
+                    g.nodes[vid].spillSlot = i32(-1)
+                    hfInsert(mut &gprHead, mut &ivDef, mut &ivEnd, mut &ivNext, mut &ivNid, vid, picked * hfStride, hfBins, b0, b1, d, e)
+                    if isCalleeSavedGpr(picked) { g.usedCalleeMask = g.usedCalleeMask | (u32(1) << picked) }
+                }
+            }
+        }
+        // Weight-improving post-scan swap: fixes backward-scan inversions where an early-evicted high-weight
+        // inner-loop value was blocked in hole-fill by lower-weight occupants allocated later!
+        // Requires strictly lower raw dynamic `sumW < weight[vid]` so total spill traffic strictly decreases!
+        let origSpillLen = len(spillCands)
+        var swapSeenMark = array(nn, 0); var swapMarkGen = 0
+        for ci in 0..origSpillLen {
+            let vid = spillCands[ci]
+            let nd = g.nodes[vid]
+            if nd.physReg >= i32(0) || weight[vid] < 32 { continue }
+            let isX = ir.isXmmRep(nd.rep)
+            let xCall = crossesCall[vid]
+            if isX && xCall { continue }
+            let d = int(nd.defPos); let e = int(nd.lastUsePos)
+            let b0 = if d <= 0 { 0 } else if (d >> hfSh) >= hfBins { hfBins - 1 } else { d >> hfSh }
+            let b1 = if e <= 0 { 0 } else if (e >> hfSh) >= hfBins { hfBins - 1 } else { e >> hfSh }
+            let myW = weight[vid]
+            let isPhiV = nd.op == ir.L2_PHI
+            let reserveScratchSw = !isX && nb >= 128 && nd.op != ir.L2_LD_TA_DATA && (e - d) >= 256
+            let pool = if isX { &allXmms } else if xCall { &calleeGprs } else if g.hasCalls { &callerGprs } else { &allGprs }
+            var bestR = -1; var bestSumW = myW; var bestOvs: []int = []
+            for pi in 0..len(pool) {
+                let r = pool[pi]
+                if reserveScratchSw && (r == x64_v3.RAX || r == x64_v3.RCX) { continue }
+                let heads = if isX { &xmmHead } else { &gprHead }
+                let base = r * hfStride
+                swapMarkGen += 1
+                var sumW = 0; var blocked = false; var ovs: []int = []
+                var p = heads[base + hfBins]
+                while p >= 0 {
+                    if ivDef[p] <= e && d <= ivEnd[p] {
+                        let ow = ivNid[p]
+                        if g.nodes[ow].physReg == i32(r) && swapSeenMark[ow] != swapMarkGen {
+                            swapSeenMark[ow] = swapMarkGen
+                            if !isX && !isPhiV && g.nodes[ow].op == ir.L2_LD_TA_DATA { blocked = true; break }
+                            if !isPhiV && g.nodes[ow].op == ir.L2_PHI && weight[ow] * 2 > myW { blocked = true; break }
+                            sumW += weight[ow]
+                            if sumW >= bestSumW { blocked = true; break }
+                            append(mut &ovs, ow)
+                        }
+                    }
+                    p = ivNext[p]
+                }
+                if !blocked {
+                    for bb in b0..(b1 + 1) {
+                        p = heads[base + bb]
+                        while p >= 0 {
+                            if ivDef[p] <= e && d <= ivEnd[p] {
+                                let ow = ivNid[p]
+                                if g.nodes[ow].physReg == i32(r) && swapSeenMark[ow] != swapMarkGen {
+                                    swapSeenMark[ow] = swapMarkGen
+                                    if !isX && !isPhiV && g.nodes[ow].op == ir.L2_LD_TA_DATA { blocked = true; break }
+                                    if !isPhiV && g.nodes[ow].op == ir.L2_PHI && weight[ow] * 2 > myW { blocked = true; break }
+                                    sumW += weight[ow]
+                                    if sumW >= bestSumW { blocked = true; break }
+                                    append(mut &ovs, ow)
+                                }
+                            }
+                            p = ivNext[p]
+                        }
+                        if blocked { break }
+                    }
+                }
+                if !blocked && len(ovs) > 0 && sumW < bestSumW { bestSumW = sumW; bestR = r; bestOvs = ovs }
+            }
+            if bestR >= 0 {
+                for oi in 0..len(bestOvs) {
+                    let ow = bestOvs[oi]
+                    g.nodes[ow].physReg = i32(-1)
+                    if !g.isRegEntry && g.nodes[ow].op == ir.L2_PARAM { g.nodes[ow].spillSlot = i32(-(10000 + int(g.nodes[ow].a))) }
+                    else if isRematConstNode(g, ow) { g.nodes[ow].spillSlot = i32(-1) }
+                    else { g.nodes[ow].spillSlot = i32(0); append(mut &spillCands, ow) }
+                }
+                g.nodes[vid].physReg = i32(bestR)
+                g.nodes[vid].spillSlot = i32(-1)
+                if isX { hfInsert(mut &xmmHead, mut &ivDef, mut &ivEnd, mut &ivNext, mut &ivNid, vid, bestR * hfStride, hfBins, b0, b1, d, e) }
+                else {
+                    hfInsert(mut &gprHead, mut &ivDef, mut &ivEnd, mut &ivNext, mut &ivNid, vid, bestR * hfStride, hfBins, b0, b1, d, e)
+                    if isCalleeSavedGpr(bestR) { g.usedCalleeMask = g.usedCalleeMask | (u32(1) << bestR) }
+                }
+                // Immediately re-home evicted occupants into any free register holes!
+                for oi in 0..len(bestOvs) {
+                    let ow = bestOvs[oi]
+                    if g.nodes[ow].spillSlot < i32(0) { continue }
+                    let od = int(g.nodes[ow].defPos); let oe = int(g.nodes[ow].lastUsePos)
+                    let ob0 = if od <= 0 { 0 } else if (od >> hfSh) >= hfBins { hfBins - 1 } else { od >> hfSh }
+                    let ob1 = if oe <= 0 { 0 } else if (oe >> hfSh) >= hfBins { hfBins - 1 } else { oe >> hfSh }
+                    let oxCall = crossesCall[ow]
+                    let opool = if isX { &allXmms } else if oxCall { &calleeGprs } else if g.hasCalls { &callerGprs } else { &allGprs }
+                    let ores = !isX && nb >= 128 && g.nodes[ow].op != ir.L2_LD_TA_DATA && (oe - od) >= 256
+                    for pi2 in 0..len(opool) {
+                        let r2 = opool[pi2]
+                        if ores && (r2 == x64_v3.RAX || r2 == x64_v3.RCX) { continue }
+                        let clash2 = if isX { hfHasClash(g, i32(r2), &xmmHead, &ivDef, &ivEnd, &ivNext, &ivNid, r2 * hfStride, hfBins, ob0, ob1, od, oe) }
+                                     else { hfHasClash(g, i32(r2), &gprHead, &ivDef, &ivEnd, &ivNext, &ivNid, r2 * hfStride, hfBins, ob0, ob1, od, oe) }
+                        if !clash2 {
+                            g.nodes[ow].physReg = i32(r2); g.nodes[ow].spillSlot = i32(-1)
+                            if isX { hfInsert(mut &xmmHead, mut &ivDef, mut &ivEnd, mut &ivNext, mut &ivNid, ow, r2 * hfStride, hfBins, ob0, ob1, od, oe) }
+                            else {
+                                hfInsert(mut &gprHead, mut &ivDef, mut &ivEnd, mut &ivNext, mut &ivNid, ow, r2 * hfStride, hfBins, ob0, ob1, od, oe)
+                                if isCalleeSavedGpr(r2) { g.usedCalleeMask = g.usedCalleeMask | (u32(1) << r2) }
+                            }
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        // Second Hole-Fill: promote hot GC-spilled REP_VALs into any remaining FREE callee-saved GPR holes (0 extra spills!)
+        if len(gcMirrorCands) > 0 {
+            var gapG = len(gcMirrorCands) >> 1
+            while gapG > 0 {
+                for ci in gapG..len(gcMirrorCands) {
+                    let key = gcMirrorCands[ci]; let kw = spillCost[key]
+                    var cj = ci - gapG
+                    while cj >= 0 && spillCost[gcMirrorCands[cj]] < kw { gcMirrorCands[cj + gapG] = gcMirrorCands[cj]; cj -= gapG }
+                    gcMirrorCands[cj + gapG] = key
+                }
+                gapG = gapG >> 1
+            }
+            for ci in 0..len(gcMirrorCands) {
+                let vid = gcMirrorCands[ci]
+                let nd = g.nodes[vid]
+                let d = int(nd.defPos); let e = int(nd.lastUsePos)
+                let b0 = if d <= 0 { 0 } else if (d >> hfSh) >= hfBins { hfBins - 1 } else { d >> hfSh }
+                let b1 = if e <= 0 { 0 } else if (e >> hfSh) >= hfBins { hfBins - 1 } else { e >> hfSh }
+                let onlyExistingCallee = weight[vid] < 16
+                for pi in 0..len(calleeGprs) {
+                    let r = calleeGprs[pi]
+                    if onlyExistingCallee && (g.usedCalleeMask & (u32(1) << r)) == u32(0) { continue }
+                    if !hfHasClash(g, i32(r), &gprHead, &ivDef, &ivEnd, &ivNext, &ivNid, r * hfStride, hfBins, b0, b1, d, e) {
+                        g.nodes[vid].physReg = i32(r)
+                        hfInsert(mut &gprHead, mut &ivDef, mut &ivEnd, mut &ivNext, mut &ivNid, vid, r * hfStride, hfBins, b0, b1, d, e)
+                        g.usedCalleeMask = g.usedCalleeMask | (u32(1) << r)
+                        break
+                    }
+                }
+            }
+        }
+        if len(spillCands) > 0 {
+        // First-fit exact spill-slot packing in decreasing weight order, preferring PHI/arg slot coalescing
+        // (eliminates thousands of spill-to-spill edge copies in large CFG functions like zlib a1#172!).
+        var slotDef: [][]int = []
+        var slotEnd: [][]int = []
+        var slotMask: []u64 = []
+        var packOrder = array(nn, i32(-1))
+        var phiTarget = array(nn, i32(-1))
+        for b in 0..nb {
+            let phis = &g.blocks[b].phis
+            for pi in 0..len(phis) {
+                let pid = phis[pi]
+                if (g.nodes[pid].flags & ir.NF_DEAD) != u16(0) { continue }
+                let st = int(g.nodes[pid].a); let cnt = int(g.nodes[pid].b)
+                for k in 0..cnt {
+                    let av = int(g.phiArgs[st + k])
+                    if av >= 0 && av < nn && phiTarget[av] < i32(0) { phiTarget[av] = i32(pid) }
+                }
+            }
+        }
+        for ci in 0..len(spillCands) {
+            let vid = spillCands[ci]
+            if g.nodes[vid].spillSlot < i32(0) { continue }
+            let d = int(g.nodes[vid].defPos); let e = int(g.nodes[vid].lastUsePos)
+            let dm = spanMask64(d, e, binSh)
+            var slot = -1
+            // 1) Prefer already-packed consuming PHI's slot or source phiArg's slot
+            if phiTarget[vid] >= i32(0) {
+                let ps = int(packOrder[int(phiTarget[vid])])
+                if ps >= 0 && ps < len(slotDef) {
+                    var clash = false
+                    if (slotMask[ps] & dm) != u64(0) {
+                        let ds = &slotDef[ps]; let es = &slotEnd[ps]
+                        for k in 0..len(ds) { if ds[k] <= e && d <= es[k] { clash = true; break } }
+                    }
+                    if !clash { slot = ps }
+                }
+            }
+            if slot < 0 && g.nodes[vid].op == ir.L2_PHI {
+                let st = int(g.nodes[vid].a); let cnt = int(g.nodes[vid].b)
+                for k in 0..cnt {
+                    let av = int(g.phiArgs[st + k])
+                    if av >= 0 && av < nn {
+                        let ps = int(packOrder[av])
+                        if ps >= 0 && ps < len(slotDef) {
+                            var clash = false
+                            if (slotMask[ps] & dm) != u64(0) {
+                                let ds = &slotDef[ps]; let es = &slotEnd[ps]
+                                for m in 0..len(ds) { if ds[m] <= e && d <= es[m] { clash = true; break } }
+                            }
+                            if !clash { slot = ps; break }
+                        }
+                    }
+                }
+            }
+            if slot < 0 {
+                for si in 0..len(slotDef) {
+                    var clash = false
+                    if (slotMask[si] & dm) != u64(0) {
+                        let ds = &slotDef[si]; let es = &slotEnd[si]
+                        for k in 0..len(ds) {
+                            if ds[k] <= e && d <= es[k] { clash = true; break }
+                        }
+                    }
+                    if !clash { slot = si; break }
+                }
+            }
+            if slot < 0 {
+                slot = len(slotDef)
+                append(mut &slotDef, [d])
+                append(mut &slotEnd, [e])
+                append(mut &slotMask, dm)
+            } else {
+                append(mut &slotDef[slot], d)
+                append(mut &slotEnd[slot], e)
+                slotMask[slot] |= dm
+            }
+            packOrder[vid] = i32(slot)
+            g.nodes[vid].spillSlot = i32(slot)
+        }
+        numSpillSlots = len(slotDef)
+        }
+    }
+
+    // Align pure-PHI back-edge merge blocks (e.g. 256-case switch-merge block -> loop header)
+    // directly to the loop header PHIs' exact (physReg, spillSlot) when sound, eliminating
+    // full register/stack shuffles on both `case_k -> merge` pass-throughs and `merge -> hdr`!
+    var hasAnyLivePhi = false
+    for b in 0..nb { if len(g.blocks[b].phis) > 0 { hasAnyLivePhi = true; break } }
+    if hasAnyLivePhi {
+    var phiUseCount = array(nn, 0)
+    var phiUseHdr = array(nn, -1)
+    var phiUseHdrPhi = array(nn, -1)
+    for b in 0..nb {
+        let phis = &g.blocks[b].phis
+        for pi in 0..len(phis) {
+            let pid = phis[pi]
+            if (g.nodes[pid].flags & ir.NF_DEAD) != u16(0) { continue }
+            let st = int(g.nodes[pid].a); let cnt = int(g.nodes[pid].b)
+            for k in 0..cnt {
+                let av = int(g.phiArgs[st + k])
+                if av >= 0 && av < nn {
+                    phiUseCount[av] += 1
+                    if phiUseHdr[av] < 0 { phiUseHdr[av] = b; phiUseHdrPhi[av] = pid }
+                }
+            }
+        }
+        let bns = &g.blocks[b].nodes
+        for ni in 0..len(bns) {
+            let nd = g.nodes[bns[ni]]
+            if (nd.flags & ir.NF_DEAD) != u16(0) || nd.op == ir.L2_NOP { continue }
+            if nd.a >= i32(0) && int(nd.a) < nn { phiUseCount[int(nd.a)] += 2 }
+            if nd.b >= i32(0) && int(nd.b) < nn { phiUseCount[int(nd.b)] += 2 }
+            if nd.c >= i32(0) && int(nd.c) < nn { phiUseCount[int(nd.c)] += 2 }
+        }
+    }
+    for mb in 0..nb {
+        let mblk = &g.blocks[mb]
+        if len(mblk.phis) == 0 || mblk.succ1 >= 0 || len(mblk.extraSuccs) > 0 || mblk.succ0 < 0 { continue }
+        let hdr = mblk.succ0
+        if hdr == mb || len(g.blocks[hdr].phis) == 0 { continue }
+        // Require mb to contain only a single unconditional jump to hdr (pure PHI merge)
+        var onlyJmp = false
+        for ni in 0..len(mblk.nodes) {
+            let op = g.nodes[mblk.nodes[ni]].op
+            if op == ir.L2_NOP || (g.nodes[mblk.nodes[ni]].flags & ir.NF_DEAD) != u16(0) { continue }
+            if op == ir.L2_JMP && !onlyJmp { onlyJmp = true } else { onlyJmp = false; break }
+        }
+        if !onlyJmp { continue }
+        var predIdx = -1
+        for pk in 0..len(g.blocks[hdr].preds) { if g.blocks[hdr].preds[pk] == mb { predIdx = pk; break } }
+        if predIdx < 0 { continue }
+        var canAlign = true
+        var mbMinD = INF_POS; var mbMaxE = -1
+        var targets: []int = []
+        for pi in 0..len(mblk.phis) {
+            let mp = mblk.phis[pi]
+            let mn = g.nodes[mp]
+            if (mn.flags & ir.NF_DEAD) != u16(0) { append(mut &targets, -1); continue }
+            if phiUseCount[mp] != 1 || phiUseHdr[mp] != hdr { canAlign = false; break }
+            let hp = phiUseHdrPhi[mp]
+            if hp < 0 || g.nodes[hp].rep != mn.rep || g.nodes[hp].spillSlot <= i32(-2) || mn.spillSlot <= i32(-2) {
+                canAlign = false; break
+            }
+            if g.nodes[hp].physReg < i32(0) && g.nodes[hp].spillSlot < i32(0) { canAlign = false; break }
+            if g.phiArgs[int(g.nodes[hp].a) + predIdx] != i32(mp) { canAlign = false; break }
+            // Ensure distinct target location across aligned PHIs
+            for ti in 0..len(targets) {
+                let prev = targets[ti]
+                if prev < 0 { continue }
+                if g.nodes[prev].physReg == g.nodes[hp].physReg && g.nodes[prev].spillSlot == g.nodes[hp].spillSlot &&
+                   ir.isXmmRep(g.nodes[prev].rep) == ir.isXmmRep(g.nodes[hp].rep) {
+                    canAlign = false; break
+                }
+            }
+            if !canAlign { break }
+            // Never overwrite `hp`'s reg/slot at entry to `mb` if another live PHI in `hdr`
+            // reads `hp` (or shares its location) on edge `mb -> hdr` (`predIdx`)!
+            let hPhis = &g.blocks[hdr].phis
+            for hi in 0..len(hPhis) {
+                let h2 = hPhis[hi]
+                if (g.nodes[h2].flags & ir.NF_DEAD) != u16(0) { continue }
+                let h2Arg = int(g.phiArgs[int(g.nodes[h2].a) + predIdx])
+                if h2Arg == hp { canAlign = false; break }
+                if h2Arg >= 0 && h2Arg != mp && h2Arg < nn {
+                    let an = g.nodes[h2Arg]
+                    if g.nodes[hp].physReg >= i32(0) && an.physReg == g.nodes[hp].physReg && ir.isXmmRep(an.rep) == ir.isXmmRep(g.nodes[hp].rep) {
+                        canAlign = false; break
+                    }
+                    if g.nodes[hp].spillSlot >= i32(0) && an.spillSlot == g.nodes[hp].spillSlot {
+                        canAlign = false; break
+                    }
+                }
+            }
+            if !canAlign { break }
+            if int(mn.defPos) < mbMinD { mbMinD = int(mn.defPos) }
+            if int(mn.lastUsePos) > mbMaxE { mbMaxE = int(mn.lastUsePos) }
+            append(mut &targets, hp)
+        }
+        if !canAlign || mbMaxE < mbMinD { continue }
+        // Verify no other overlapping node (outside mb.phis and hdr.phis) holds any target reg/slot
+        for i in 0..nn {
+            let nd = g.nodes[i]
+            if (nd.flags & ir.NF_DEAD) != u16(0) || nd.rep == ir.REP_NONE { continue }
+            if int(nd.defPos) > mbMaxE || int(nd.lastUsePos) < mbMinD { continue }
+            if blkOfNode[i] == mb || blkOfNode[i] == hdr {
+                if nd.op == ir.L2_PHI { continue }
+            }
+            for ti in 0..len(targets) {
+                let hp = targets[ti]
+                if hp < 0 { continue }
+                if g.nodes[hp].physReg >= i32(0) && nd.physReg == g.nodes[hp].physReg && ir.isXmmRep(nd.rep) == ir.isXmmRep(g.nodes[hp].rep) {
+                    canAlign = false; break
+                }
+                if g.nodes[hp].spillSlot >= i32(0) && nd.spillSlot == g.nodes[hp].spillSlot {
+                    canAlign = false; break
+                }
+            }
+            if !canAlign { break }
+        }
+        if !canAlign { continue }
+        for pi in 0..len(mblk.phis) {
+            let hp = targets[pi]
+            if hp < 0 { continue }
+            let mp = mblk.phis[pi]
+            g.nodes[mp].physReg = g.nodes[hp].physReg
+            g.nodes[mp].spillSlot = g.nodes[hp].spillSlot
+            let pr = int(g.nodes[hp].physReg)
+            if !ir.isXmmRep(g.nodes[hp].rep) && isCalleeSavedGpr(pr) {
+                g.usedCalleeMask = g.usedCalleeMask | (u32(1) << pr)
+            }
+        }
+    }
+
+    // Coalesce pass-through GPR PHIs onto their consuming spilled PHI's native slot S
+    // when an incoming edge already lives in S (kills `sp=S -> reg -> sp=S` roundtrips).
+    if numSpillSlots > 0 {
+    for _ptPass in 0..3 {
+        var anyPt = false
+        for mb in 0..nb {
+            let phis = &g.blocks[mb].phis
+            for pi in 0..len(phis) {
+                let mp = phis[pi]; let mn = g.nodes[mp]
+                if (mn.flags & ir.NF_DEAD) != u16(0) || mn.physReg < i32(0) || mn.spillSlot <= i32(-2) || ir.isXmmRep(mn.rep) || phiUseCount[mp] != 1 { continue }
+                var hp = phiUseHdrPhi[mp]; var hops = 0
+                while hp >= 0 && hp != mp && hops < 3 && g.nodes[hp].spillSlot < i32(0) && phiUseCount[hp] == 1 { hp = phiUseHdrPhi[hp]; hops += 1 }
+                if hp < 0 || hp == mp || g.nodes[hp].rep != mn.rep || g.nodes[hp].spillSlot < i32(0) { continue }
+                let tgtS = g.nodes[hp].spillSlot; let st = int(mn.a); let cnt = int(mn.b); var hasArgAtS = false
+                for k in 0..cnt { let av = int(g.phiArgs[st + k]); if av >= 0 && g.nodes[av].spillSlot == tgtS { hasArgAtS = true; break } }
+                if !hasArgAtS { continue }
+                var bad = false
+                for ci in 0..len(g.callArgs) { if int(g.callArgs[ci]) == mp { bad = true; break } }
+                if !bad {
+                    for pi2 in 0..len(phis) {
+                        if pi2 == pi || (g.nodes[phis[pi2]].flags & ir.NF_DEAD) != u16(0) { continue }
+                        let st2 = int(g.nodes[phis[pi2]].a); let cnt2 = int(g.nodes[phis[pi2]].b)
+                        for k in 0..cnt2 { let av2 = int(g.phiArgs[st2 + k]); if av2 >= 0 && g.nodes[av2].spillSlot == tgtS { bad = true; break } }
+                        if bad { break }
+                    }
+                }
+                if !bad {
+                    let d0 = int(mn.defPos); let e0 = int(mn.lastUsePos)
+                    for i in 0..nn {
+                        if i == mp || (g.nodes[i].flags & ir.NF_DEAD) != u16(0) || g.nodes[i].spillSlot != tgtS { continue }
+                        if int(g.nodes[i].defPos) <= e0 && d0 <= int(g.nodes[i].lastUsePos) { bad = true; break }
+                    }
+                }
+                if !bad { g.nodes[mp].physReg = i32(-1); g.nodes[mp].spillSlot = tgtS; anyPt = true }
+            }
+        }
+        if !anyPt { break }
+    }
+    }
+    }
+
+    // Compute per-cold-call caller-saved GPR & XMM masks for hot values saved across cold side-block calls
+    // O(nn + coldCalls * log(coldCalls)) via binary search over sorted cold calls (was O(coldCalls * nn)!).
+    var maxSaveSlots = 0
+    var coldCps: []int = []
+    var coldBlks: []int = []
+    var coldNids: []int = []
+    for ci in 0..len(callPositions) {
+        if (callPosKind[ci] & byte(1)) != byte(0) {
+            append(mut &coldCps, callPositions[ci])
+            append(mut &coldBlks, callPosBlk[ci])
+            append(mut &coldNids, callPosNid[ci])
+        }
+    }
+    let nColdC = len(coldCps)
+    if nColdC > 0 {
+        let minColdCp = coldCps[0]
+        let maxColdCp = coldCps[nColdC - 1]
+        var coldGMasks = array(nColdC, u16(0))
+        var coldXMasks = array(nColdC, u16(0))
+        for i in 0..nn {
+            let nd = &g.nodes[i]
+            if (nd.flags & ir.NF_DEAD) != u16(0) || nd.physReg < i32(0) { continue }
+            let dPos = int(nd.defPos)
+            let luPos = int(nd.lastUsePos)
+            if dPos >= maxColdCp || luPos <= minColdCp { continue }
+            if !isColdSaveEligible(g.nodes[i]) { continue }
+            let pr = int(nd.physReg)
+            let isX = ir.isXmmRep(nd.rep)
+            var bit = u16(0)
+            if isX {
+                if pr < 2 || pr > 15 { continue }
+                bit = u16(1) << pr
+            } else {
+                if isCalleeSavedGpr(pr) || pr < 0 || pr > 15 { continue }
+                bit = u16(1) << pr
+            }
+            let defBlk = blkOfNode[i]
+            var lo = 0; var hi = nColdC
+            while lo < hi {
+                let mid = (lo + hi) >> 1
+                if coldCps[mid] <= dPos { lo = mid + 1 } else { hi = mid }
+            }
+            while lo < nColdC && coldCps[lo] < luPos {
+                if defBlk != coldBlks[lo] {
+                    if isX { coldXMasks[lo] = coldXMasks[lo] | bit }
+                    else { coldGMasks[lo] = coldGMasks[lo] | bit }
+                }
+                lo += 1
+            }
+        }
+        for k in 0..nColdC {
+            let gMask = coldGMasks[k]
+            let xMask = coldXMasks[k]
+            if gMask != u16(0) || xMask != u16(0) {
+                var cnt = 0
+                for r in 0..16 {
+                    if (gMask & (u16(1) << r)) != u16(0) { cnt += 1 }
+                    if (xMask & (u16(1) << r)) != u16(0) { cnt += 1 }
+                }
+                if cnt > maxSaveSlots { maxSaveSlots = cnt }
+                append(mut &g.coldCallSaves, ir.L2ColdCallSave{callNid: i32(coldNids[k]), gprMask: gMask, xmmMask: xMask})
+            }
+        }
+    }
+    g.numColdSaveSlots = maxSaveSlots
+    g.numNativeSpills = numSpillSlots
+    g.numGcSpills = len(gcSpillMinDef)
+    g.gcSpillBase = g.frameSize
+    g.callWinBase = g.frameSize + g.numGcSpills + 3
+    return true
+}
+
+// ---------------------------------------------------------------- x86-64-v3 Codegen & Deopt Stubs
+
+fn snapRefsNode(g: &ir.L2Graph, sid: int, target: i32): bool {
+    if sid < 0 || sid >= len(g.snaps) { return false }; let sn = &g.snaps[sid]
+    if sn.accNode == target { return true }; let e0 = int(sn.entryStart); let e1 = e0 + int(sn.entryCount)
+    for ei in e0..e1 { if g.snapEntries[ei].nodeId == target { return true } }
+    for vi in 0..len(sn.vobjs) { for ki in 0..len(sn.vobjs[vi].slotNodes) { if sn.vobjs[vi].slotNodes[ki] == target { return true } } }
+    return false
+}
+fn coalesceLoopAccum(g: mut &ir.L2Graph) {
+    let nn = len(g.nodes); let nb = len(g.blocks); var hasMod = false
+    for i in 0..nn { let nd = g.nodes[i]; if nd.op == ir.L2_MOD_I32 && (nd.flags & ir.NF_UNSIGNED) != u16(0) && (nd.flags & ir.NF_DEAD) == u16(0) { hasMod = true; break } }
+    if !hasMod { return }; var useCnt = array(nn, 0)
+    for i in 0..nn {
+        let nd = g.nodes[i]; if nd.op == ir.L2_NOP || (nd.flags & ir.NF_DEAD) != u16(0) { continue }; let m = ir.opInputs(nd.op)
+        if (m & ir.IN_A) != byte(0) && nd.a >= i32(0) && int(nd.a) < nn { useCnt[int(nd.a)] += 1 }
+        if (m & ir.IN_B) != byte(0) && nd.b >= i32(0) && int(nd.b) < nn { useCnt[int(nd.b)] += 1 }
+        if (m & ir.IN_C) != byte(0) && nd.c >= i32(0) && int(nd.c) < nn { useCnt[int(nd.c)] += 1 }
+    }
+    for pi in 0..len(g.phiArgs) { let a = int(g.phiArgs[pi]); if a >= 0 && a < nn { useCnt[a] += 1 } }
+    for ci in 0..len(g.callArgs) { let a = int(g.callArgs[ci]); if a >= 0 && a < nn { useCnt[a] += 1 } }
+    for hdr in 0..nb {
+        if !g.blocks[hdr].isLoopHeader || len(g.blocks[hdr].phis) == 0 || len(g.blocks[hdr].preds) != 2 { continue }
+        let prs = &g.blocks[hdr].preds; let le = g.blocks[hdr].loopEndBlk
+        let backPk = if prs[1] >= hdr && prs[1] <= le { 1 } else if prs[0] >= hdr && prs[0] <= le { 0 } else { -1 }
+        if backPk < 0 { continue }
+        for pi in 0..len(g.blocks[hdr].phis) {
+            let pid = g.blocks[hdr].phis[pi]; let pnd = g.nodes[pid]
+            if pnd.op != ir.L2_PHI || (pnd.flags & ir.NF_DEAD) != u16(0) || ir.isXmmRep(pnd.rep) || pnd.physReg < i32(0) || pnd.spillSlot != i32(-1) || useCnt[pid] != 1 { continue }
+            let pR = int(pnd.physReg); let m = int(g.phiArgs[int(pnd.a) + backPk]); if m < 0 || m == pid || useCnt[m] != 1 { continue }
+            let mnd = g.nodes[m]
+            if mnd.op != ir.L2_MOD_I32 || (mnd.flags & ir.NF_UNSIGNED) == u16(0) || mnd.physReg < i32(0) || int(mnd.physReg) == pR || mnd.spillSlot != i32(-1) || mnd.a < i32(0) { continue }
+            let a = int(mnd.a); let and = g.nodes[a]
+            if useCnt[a] != 1 || (and.op != ir.L2_ADD_I32 && and.op != ir.L2_SUB_I32) || and.physReg != mnd.physReg || and.spillSlot != i32(-1) || int(and.a) != pid || int(and.b) == pid { continue }
+            if (and.flags & ir.NF_TRUNC_I32) == u16(0) && (and.b < i32(0) || g.nodes[int(and.b)].op == ir.L2_CONST_I32) && snapRefsNode(g, int(and.aux), i32(pid)) { continue }
+            let d0 = int(and.defPos); let e0 = int(mnd.lastUsePos); var clash = false
+            for j in 0..nn {
+                if j == pid || j == a || j == m { continue }; let jn = g.nodes[j]
+                if jn.op != ir.L2_NOP && (jn.flags & ir.NF_DEAD) == u16(0) && !ir.isXmmRep(jn.rep) && int(jn.physReg) == pR && int(jn.defPos) <= e0 && int(jn.lastUsePos) >= d0 { clash = true; break }
+            }
+            if !clash { g.nodes[a].physReg = i32(pR); g.nodes[m].physReg = i32(pR) }
+        }
+    }
+}
+
+
+// Deep-module public entry point for backward liveness, DCE, register allocation, and frame compaction.
+pub fn runL2Regalloc(
+    gVal: mut &ir.L2Graph, snap: &ir.L2VmSnap, fnId: int,
+    hasGlobalDictWp: bool, foldedGlobalSyms: &[]u32
+): bool {
+    let selfFi = snap.findFnIdx(fnId)
+    let emptyExc: []u32 = []
+    let regExcStarts = if selfFi >= 0 { &snap.fns[selfFi].excStarts } else { &emptyExc }
+    let regExcEnds = if selfFi >= 0 { &snap.fns[selfFi].excEnds } else { &emptyExc }
+    if !runBackwardScanRegalloc(gVal, regExcStarts, regExcEnds, hasGlobalDictWp, foldedGlobalSyms) {
+        return false
+    }
+    coalesceLoopAccum(gVal)
+    let selfUsesUpvals = if selfFi >= 0 { snap.fns[selfFi].usesUpvals } else { true }
+    let selfHasLoops = if selfFi >= 0 { snap.fns[selfFi].hasLoops } else { true }
+    let selfHasLdArgs = if selfFi >= 0 { snap.fns[selfFi].hasLdArgs } else { true }
+    let selfArity = if selfFi >= 0 { int(snap.fns[selfFi].arity) } else { gVal.arity }
+
+    // Wave 80A: Compact L2 stack frames — eliminate the unused `[arity+1 .. frameSize)` hole whenever
+    // the function doesn't use `arguments` or upvals! Prevents stale GC refs by construction & kills `clearDeadBase`!
+    if !selfHasLdArgs && !selfUsesUpvals && len(gVal.blocks) > 0 {
+        var compactBase = gVal.arity + 1
+        let b0n = &gVal.blocks[0].nodes
+        for ni in 0..len(b0n) {
+            let pnd = gVal.nodes[b0n[ni]]
+            if pnd.op == ir.L2_PARAM && (pnd.flags & ir.NF_DEAD) == u16(0) && int(pnd.a) + 1 > compactBase {
+                compactBase = int(pnd.a) + 1
+            }
+        }
+        if compactBase < gVal.frameSize {
+            gVal.gcSpillBase = compactBase
+            gVal.callWinBase = compactBase + gVal.numGcSpills + 3
+        }
+    }
+    return true
+}
