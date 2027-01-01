@@ -40,6 +40,12 @@ TESTS=(
     lexweb/tests/test_host_cell.lxl
 )
 
+# Every other LexJS test, minus two that fail on main too (2027-01-01).
+KNOWN_FAILING=" test_intl test_wave3a3 "
+for t in lexjs/tests/test_*.lxl; do
+    [[ "$KNOWN_FAILING" == *" $(basename "$t" .lxl) "* || " ${TESTS[*]} " == *" $t "* ]] || TESTS+=("$t")
+done
+
 TEST_COUNT=0
 for t in "${TESTS[@]}"; do
     base="$(basename "$t" .lxl)"
@@ -57,6 +63,15 @@ for t in "${TESTS[@]}"; do
     fi
     LXL_CHECK=1 "$bin"
 done
+
+# 2b. LexJS output must match node's, interpreted and compiled
+echo ""
+echo "=== LexJS against node ==="
+if command -v node >/dev/null; then
+    lexjs/tests/diff/run.sh "$OUT_DIR/lexjs-cli"
+else
+    echo "SKIPPED: node is not installed"
+fi
 
 # 3. Verify standalone daemons & tab self-test under LXL_CHECK=1
 echo ""

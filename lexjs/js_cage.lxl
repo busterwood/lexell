@@ -174,7 +174,8 @@ pub const WP_KIND_PROTO_EPOCH: u64       = 5
 pub const WP_KIND_GLOBAL_CONST: u64      = 6
 pub const WP_KIND_CAP7: u64              = 7
 pub const WP_KIND_GLOBAL_DICT: u64       = 8
-pub const WP_KIND_PROTO_DIRTY: u64       = 9 // arg: 0=objProto, 1=arrProto, 2=funcCall
+pub const WP_KIND_PROTO_DIRTY: u64       = 9 // arg: 0=objProto, 1=arrProto, 2=funcCall, 3=proxy, WP_ARR_METH
+pub const WP_ARR_METH: u64               = 4 // an Array method may resolve differently now
 pub const WP_KIND_CTOR_PROTO: u64        = 10 // arg: ctorOff (closure cell offset)
 pub const WP_KIND_SHAPE_STABLE: u64      = 11 // arg: sid (fires in markSchemaTransOut!)
 pub const WP_KIND_AB_MUT: u64            = 12 // arg: 0 (fires on ArrayBuffer resize/detach!)
@@ -537,6 +538,9 @@ pub type Heap = record {
     pub protoEpoch: u32
     pub abMutEpoch: u32
     pub arrayProtoIsClean: bool
+    pub exoticProtoUsed: bool  // some built-in exotic object has its own prototype or shadows a prototype method
+    pub superProtoSym: u32     // property-bag key that holds such an object's prototype
+    pub builtinMethGen: int    // bumped when an existing property of a built-in prototype is overwritten
     pub wpFireHook: fn(u64)
 
     // String intern table (bit 31 = 0) & GC heap/rope string table (bit 31 = 1)
@@ -918,6 +922,9 @@ pub fn newHeap(): Heap {
         protoEpoch: u32(1),
         abMutEpoch: u32(0),
         arrayProtoIsClean: true,
+        exoticProtoUsed: false,
+        superProtoSym: js_val.NO_SYM,
+        builtinMethGen: 0,
         wpFireHook: dummyWpFireHook,
         symNames: withCapacity(128),
         symAscii: withCapacity(128),
@@ -5339,8 +5346,59 @@ pub fn (h: mut &Heap) transitionToDict(objOff: u32) {
     }
 }
 
+// Multiplicative hash for Map/Set keys. Tables index with the low bits, and small integers stored as
+// doubles differ only in their high bits, so fold the high half down.
+pub fn mixHash32(lo: int): u32 {
+    let m = u32((lo *% 2654435761) & 0xFFFFFFFF)
+    return m ^ (m >> 16)
+}
+
+pub fn (h: &Heap) nextMicrotaskIdx(i: int): int { return (i + 1) & (len(h.microtaskQueue) - 1) }
+
+// Inline slot of the property bag of a built-in exotic object, or -1 if the schema has none.
+// Closures and native functions have bags too but track their prototype separately.
+pub fn exoticBagSlot(sid: u32): int {
+    if sid == SCHEMA_ARRAY || sid == SCHEMA_MAP || sid == SCHEMA_SET || sid == SCHEMA_WEAKMAP || sid == SCHEMA_WEAKSET ||
+       sid == SCHEMA_WEAKREF || sid == SCHEMA_FIN_REG || sid == SCHEMA_DATE || sid == SCHEMA_STRING_OBJ { return 2 }
+    if sid == SCHEMA_PROMISE { return 3 }
+    if sid == SCHEMA_TYPED_ARRAY { return 4 }
+    return -1
+}
+
+// The types whose bag compiled code checks before calling a cached native method.
+pub fn exoticBagChecked(sid: u32): bool {
+    return sid == SCHEMA_ARRAY || sid == SCHEMA_MAP || sid == SCHEMA_SET || sid == SCHEMA_TYPED_ARRAY
+}
+
+// Custom prototype stored in an exotic object's bag: an object, JS_NULL, or JS_HOLE when it has none.
+pub fn (h: &Heap) exoticProtoVal(objOff: u32, sid: u32): js_val.JsVal {
+    let bs = exoticBagSlot(sid)
+    if bs < 0 { return js_val.JS_HOLE }
+    let bag = h.readInlineProp(objOff, bs)
+    if !js_val.isObj(bag) { return js_val.JS_HOLE }
+    let bOff = js_val.asObjOff(bag)
+    let bSid = h.cellShape(bOff)
+    if bSid == SCHEMA_DICT { return h.dictGet(bOff, h.superProtoSym) }
+    if bSid < FIRST_USER_SCHEMA { return js_val.JS_HOLE }
+    let sl = h.lookupSchemaSlot(bSid, h.superProtoSym)
+    return if sl >= 0 { h.readObjSlot(bOff, sl) } else { js_val.JS_HOLE }
+}
+
+// The JITs walk prototypes through the schemaProto table, which knows one prototype per schema.
+// Zero the exotic entries so those walks fall back to objProtoOff.
+pub fn (h: mut &Heap) clearExoticProtoTable() {
+    if isNull(h.schemaProto) { return }
+    for i in 0..int(FIRST_USER_SCHEMA) {
+        if exoticBagSlot(u32(i)) >= 0 { cPokeI32(h.schemaProto, i, 0) }
+    }
+}
+
 pub fn (h: &Heap) objProtoOff(objOff: u32): u32 {
     let sid = h.cellShape(objOff)
+    if h.exoticProtoUsed && sid < FIRST_USER_SCHEMA {
+        let ep = h.exoticProtoVal(objOff, sid)
+        if ep != js_val.JS_HOLE { return if js_val.isObj(ep) { js_val.asObjOff(ep) } else { u32(0) } }
+    }
     if sid == SCHEMA_DICT {
         let pv = h.readInlineProp(objOff, 1)
         return if js_val.isObj(pv) { js_val.asObjOff(pv) } else { u32(0) }
@@ -5458,6 +5516,10 @@ pub fn (h: &Heap) isIndexLikeSym(symId: js_val.SymId): bool {
 }
 
 fn (h: mut &Heap) markBuiltinProtoDirty(objOff: u32, symId: js_val.SymId, isNewProp: bool) {
+    if !isNewProp && (objOff == h.arrayProtoOff || objOff == h.typedArrayProtoOff || objOff == h.mapProtoOff || objOff == h.setProtoOff) {
+        h.builtinMethGen += 1
+        if objOff == h.arrayProtoOff { h.fireWp(wpKey(WP_KIND_PROTO_DIRTY, WP_ARR_METH)) }
+    }
     if objOff == h.objectProtoOff {
         h.writeU32(CAGE_OBJ_PROTO_DIRTY_OFF, u32(1))
         h.fireWp(wpKey(WP_KIND_PROTO_DIRTY, u64(0)))
@@ -6140,11 +6202,25 @@ pub fn (h: mut &Heap) newPromise(stackBase: ptr, activeRbx: ptr): u32 {
 }
 
 pub fn (h: mut &Heap) enqueueMicrotask(v: js_val.JsVal) {
-    let next = (h.microtaskTail + 1) & 4095
-    if next != h.microtaskHead {
-        h.microtaskQueue[h.microtaskTail] = v
-        h.microtaskTail = next
+    var next = h.nextMicrotaskIdx(h.microtaskTail)
+    if next == h.microtaskHead {
+        // Full: unroll into a ring twice the size (capacity stays a power of two).
+        let n = len(h.microtaskQueue)
+        var q = array(n * 2, js_val.JS_UNDEF)
+        var w = 0
+        var i = h.microtaskHead
+        while i != h.microtaskTail {
+            q[w] = h.microtaskQueue[i]
+            w += 1
+            i = h.nextMicrotaskIdx(i)
+        }
+        h.microtaskQueue = q
+        h.microtaskHead = 0
+        h.microtaskTail = w
+        next = w + 1
     }
+    h.microtaskQueue[h.microtaskTail] = v
+    h.microtaskTail = next
 }
 
 // ---------------------------------------------------------------- Generational Minor GC (Cheney Evacuation)
@@ -7299,7 +7375,7 @@ pub fn (h: mut &Heap) collectImmixSticky(stackBase: ptr, activeRbx: ptr): GcStat
     var mt = h.microtaskHead
     while mt != h.microtaskTail {
         h.markImmixStickyVal(h.microtaskQueue[mt])
-        mt = (mt + 1) & 4095
+        mt = h.nextMicrotaskIdx(mt)
     }
     // 1b. Weak/ephemeron conservative retention during Sticky Minor GC (0 cycles when unused!)
     if len(h.keepDuringJob) > 0 {
@@ -8302,7 +8378,7 @@ fn (h: mut &Heap) markImmixMajorRoots(stackBase: ptr, activeRbx: ptr) {
     var mt = h.microtaskHead
     while mt != h.microtaskTail {
         h.markImmixMajorVal(h.microtaskQueue[mt])
-        mt = (mt + 1) & 4095
+        mt = h.nextMicrotaskIdx(mt)
     }
     if len(h.keepDuringJob) > 0 {
         for ki in 0..len(h.keepDuringJob) { h.markImmixMajorVal(h.keepDuringJob[ki]) }
