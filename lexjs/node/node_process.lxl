@@ -3,6 +3,7 @@
 // hrtime / hrtime.bigint, exit/exitCode, stdout/stderr/stdin streams, cwd/chdir, uid/gid/pid/ppid.
 
 import "os"
+import "ffi"
 import "./node_bridge"
 import "./node_env"
 import "./node_loop"
@@ -10,6 +11,42 @@ import "./node_buffer"
 import "./node_events"
 
 extern "c" fn cProcUmask(mask: u32): u32 as "umask"
+extern "c" fn cProcSyscall(nr: int, a1: int, a2: int, a3: int, a4: int, a5: int): int as "syscall"
+extern "c" fn cProcErrno(): int as "lxl_errno"
+
+fn chdirErrnoCode(e: int): str {
+    if e == 2 { return "ENOENT" }
+    if e == 13 { return "EACCES" }
+    if e == 20 { return "ENOTDIR" }
+    if e == 22 { return "EINVAL" }
+    if e == 36 { return "ENAMETOOLONG" }
+    if e == 40 { return "ELOOP" }
+    return "EIO"
+}
+
+fn chdirErrnoDesc(e: int): str {
+    if e == 2 { return "no such file or directory" }
+    if e == 13 { return "permission denied" }
+    if e == 20 { return "not a directory" }
+    if e == 22 { return "invalid argument" }
+    if e == 36 { return "file name too long" }
+    if e == 40 { return "too many levels of symbolic links" }
+    return "i/o error"
+}
+
+// Raw Linux x86-64 chdir(2) syscall so process.chdir() works after LexJS's
+// pure-CPU L2 JIT compiler Cells have started (those Cells never touch the FS).
+fn rawChdir(dir: &str): int {
+    let cs = ffi.cstr(dir)
+    var pBox = ffi.alloc(8)
+    pBox.setPtr(0, cs.ptr())
+    var addr = 0
+    for b in 0..8 { addr |= int(pBox.get(b)) << (b * 8) }
+    let rc = cProcSyscall(80, addr, 0, 0, 0, 0)
+    if rc == 0 { return 0 }
+    let e = cProcErrno()
+    return if e > 0 { e } else { 2 }
+}
 
 // ---------------------------------------------------------------- Environment Snapshot (for Phase 4)
 
@@ -229,6 +266,7 @@ pub fn buildProcessObject(vm: mut &node_bridge.Vm, execPath: &str, execArgv: &[]
     node_bridge.installHostMethod(vm, liveP, "memoryUsage", node_env.NHF_PROC_MEMORY_USAGE)
     node_bridge.installHostMethod(vm, liveP, "cpuUsage", node_env.NHF_PROC_CPU_USAGE)
     node_bridge.installHostMethod(vm, liveP, "umask", node_env.NHF_PROC_UMASK)
+    node_bridge.installHostMethod(vm, liveP, "emitWarning", node_env.NHF_PROC_EMIT_WARNING)
 
     // hrtime + hrtime.bigint
     let hrFn = vm.makeHostNativeFn(node_env.NHF_PROC_HRTIME)
@@ -304,19 +342,120 @@ pub fn dispatchProcess(vm: mut &node_bridge.Vm, useJit: bool, jit: mut &node_bri
         node_bridge.setQuotaExceeded(vm, true)
         return node_bridge.throwCodedError(vm, "Error", "ERR_PROCESS_EXIT", "__lexnode_exit__:" + intToStr(code))
     }
+    return dispatchProcessNoJit(vm, hostId, thisVal, args)
+}
+
+pub fn dispatchProcessNoJit(vm: mut &node_bridge.Vm, hostId: int, thisVal: node_bridge.JsVal, args: &[node_bridge.JsVal]): node_bridge.JsVal {
     if hostId == node_env.NHF_PROCESS_CWD {
         let cwd = os.cwd()
         return node_bridge.newStr(vm, &cwd)
     }
     if hostId == node_env.NHF_PROC_CHDIR {
-        if len(args) == 0 { return node_bridge.throwTypeErr(vm, "The \"directory\" argument must be of type string") }
+        if len(args) == 0 || !node_bridge.isStr(args[0]) {
+            return node_bridge.throwCodedError(vm, "TypeError", "ERR_INVALID_ARG_TYPE", "The \"directory\" argument must be of type string")
+        }
         let dir = node_bridge.strToLex(vm, args[0])
-        match os.setCwd(&dir) {
-            Ok(_) { return node_bridge.JS_UNDEF }
-            Err(e) {
-                return node_bridge.throwCodedError(vm, "Error", "ENOENT", "ENOENT: no such file or directory, chdir '" + dir + "' (errno " + intToStr(e) + ")")
+        let errNo = rawChdir(&dir)
+        if errNo == 0 { return node_bridge.JS_UNDEF }
+        let code = chdirErrnoCode(errNo)
+        let msg = code.clone() + ": " + chdirErrnoDesc(errNo) + ", chdir '" + dir + "'"
+        let errV = node_bridge.makeCodedError(vm, "Error", &code, &msg)
+        let rmE = node_bridge.pushTempRoot(vm, errV)
+        let liveE = node_bridge.asIdx(node_bridge.tempRootAt(vm, rmE))
+        node_bridge.setPropNamed(vm, liveE, "errno", node_bridge.valInt(i32(-errNo)))
+        node_bridge.setPropNamed(vm, liveE, "syscall", node_bridge.newStr(vm, "chdir"))
+        node_bridge.setPropNamed(vm, liveE, "path", node_bridge.newStr(vm, &dir))
+        let out = node_bridge.tempRootAt(vm, rmE)
+        node_bridge.popTempRootsTo(vm, rmE)
+        node_bridge.setExc(vm, out)
+        return node_bridge.JS_UNDEF
+    }
+    if hostId == node_env.NHF_PROC_EMIT_WARNING {
+        if len(args) == 0 { return node_bridge.JS_UNDEF }
+        var wErr = node_bridge.JS_UNDEF
+        if node_bridge.isObj(args[0]) {
+            // Check if already an Error-like object (has message property)
+            let msgP = node_bridge.getProp(vm, node_bridge.asIdx(args[0]), node_bridge.internProp(vm, "message"))
+            if msgP != node_bridge.JS_UNDEF {
+                wErr = args[0]
             }
         }
+        if !node_bridge.isObj(wErr) {
+            let msg = node_bridge.strToLex(vm, args[0])
+            var wType = "Warning"
+            var wCode = ""
+            var wDetail = ""
+            if len(args) >= 2 && !node_bridge.isUndef(args[1]) {
+                if node_bridge.isStr(args[1]) {
+                    wType = node_bridge.strToLex(vm, args[1])
+                } else if node_bridge.isObj(args[1]) {
+                    let oo = node_bridge.asIdx(args[1])
+                    let tv = node_bridge.getProp(vm, oo, node_bridge.internProp(vm, "type"))
+                    if node_bridge.isStr(tv) { wType = node_bridge.strToLex(vm, tv) }
+                    let cv = node_bridge.getProp(vm, oo, node_bridge.internProp(vm, "code"))
+                    if node_bridge.isStr(cv) { wCode = node_bridge.strToLex(vm, cv) }
+                    let dv = node_bridge.getProp(vm, oo, node_bridge.internProp(vm, "detail"))
+                    if node_bridge.isStr(dv) { wDetail = node_bridge.strToLex(vm, dv) }
+                }
+            }
+            if len(args) >= 3 && node_bridge.isStr(args[2]) {
+                wCode = node_bridge.strToLex(vm, args[2])
+            }
+            if len(&wCode) > 0 {
+                wErr = node_bridge.makeCodedError(vm, &wType, &wCode, &msg)
+            } else {
+                wErr = node_bridge.makeError(vm, &wType, &msg)
+            }
+            if len(&wDetail) > 0 {
+                let rmTmp = node_bridge.pushTempRoot(vm, wErr)
+                let dv = node_bridge.newStr(vm, &wDetail)
+                node_bridge.setPropNamed(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rmTmp)), "detail", dv)
+                wErr = node_bridge.tempRootAt(vm, rmTmp)
+                node_bridge.popTempRootsTo(vm, rmTmp)
+            }
+        }
+        let rmW = node_bridge.pushTempRoot(vm, wErr)
+        let tickFn = vm.makeHostNativeFn(node_env.NHF_PROC_WARNING_TICK)
+        let extra: []node_bridge.JsVal = [node_bridge.tempRootAt(vm, rmW)]
+        node_loop.enqueueNextTick(vm, tickFn, &extra)
+        node_bridge.popTempRootsTo(vm, rmW)
+        return node_bridge.JS_UNDEF
+    }
+    if hostId == node_env.NHF_PROC_WARNING_TICK {
+        if len(args) == 0 { return node_bridge.JS_UNDEF }
+        var procVal = node_bridge.JS_UNDEF
+        node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+            if len(slot) > 0 { procVal = slot[0].processObjVal }
+        })
+        let evName = node_bridge.newStr(vm, "warning")
+        if node_bridge.isObj(procVal) && node_events.listenerCountOf(vm, procVal, evName) > 0 {
+            let ea: []node_bridge.JsVal = [args[0]]
+            let _ok = node_events.emitEvent(vm, procVal, evName, &ea)
+        } else {
+            var name = "Warning"
+            var code = ""
+            var msg = ""
+            var detail = ""
+            if node_bridge.isObj(args[0]) {
+                let eo = node_bridge.asIdx(args[0])
+                let nv = node_bridge.getProp(vm, eo, node_bridge.internProp(vm, "name"))
+                if node_bridge.isStr(nv) { name = node_bridge.strToLex(vm, nv) }
+                let cv = node_bridge.getProp(vm, eo, node_bridge.internProp(vm, "code"))
+                if node_bridge.isStr(cv) { code = node_bridge.strToLex(vm, cv) }
+                let mv = node_bridge.getProp(vm, eo, node_bridge.internProp(vm, "message"))
+                if node_bridge.isStr(mv) { msg = node_bridge.strToLex(vm, mv) }
+                let dv = node_bridge.getProp(vm, eo, node_bridge.internProp(vm, "detail"))
+                if node_bridge.isStr(dv) { detail = node_bridge.strToLex(vm, dv) }
+            } else {
+                msg = node_bridge.strToLex(vm, args[0])
+            }
+            var line = "(node:" + intToStr(os.pid()) + ") "
+            if len(&code) > 0 { line += "[" + code + "] " }
+            line += name + ": " + msg + "\n"
+            if len(&detail) > 0 { line += detail + "\n" }
+            let _w = node_bridge.writeFdStr(2, &line)
+        }
+        return node_bridge.JS_UNDEF
     }
     if hostId == node_env.NHF_PROC_GETUID { return node_bridge.valInt(i32(os.uid())) }
     if hostId == node_env.NHF_PROC_GETGID { return node_bridge.valInt(i32(os.gid())) }
@@ -520,7 +659,7 @@ pub fn dispatchProcess(vm: mut &node_bridge.Vm, useJit: bool, jit: mut &node_bri
     if hostId == node_env.NHF_STREAM_END {
         if len(args) >= 1 && !node_bridge.isCallable(vm, args[0]) {
             var subArgs: []node_bridge.JsVal = [args[0]]
-            let _r = dispatchProcess(vm, useJit, jit, node_env.NHF_STREAM_WRITE, thisVal, &subArgs)
+            let _r = dispatchProcessNoJit(vm, node_env.NHF_STREAM_WRITE, thisVal, &subArgs)
         }
         return thisVal
     }
@@ -545,7 +684,7 @@ pub fn installProcessModule(vm: mut &node_bridge.Vm): node_bridge.JsVal {
         "version", "versions", "pid", "ppid", "exitCode", "exit", "cwd", "chdir",
         "nextTick", "hrtime", "uptime", "memoryUsage", "cpuUsage",
         "getuid", "getgid", "geteuid", "getegid", "stdout", "stderr", "stdin",
-        "on", "once", "off", "emit", "listenerCount"
+        "on", "once", "off", "emit", "listenerCount", "emitWarning", "umask"
     ]
     for i in 0..len(names) {
         let sym = node_bridge.internProp(vm, &names[i])
