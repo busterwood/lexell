@@ -2,7 +2,7 @@
 
 **A fast, small, modern JavaScript engine written in pure Lexell.**
 
-LexJS runs ES6–ES2025 JavaScript (including `BigInt`, ES2024 `RegExp`, `WeakRef`/`FinalizationRegistry`, `async function*`, and ECMA-402 `Intl`) inside a single **4.8 MB** executable (**112,700 core lines of code**, no C++ or LLVM dependency) with a built-in optimizing x86-64 compiler running full off-thread SSA lowering and codegen across a zero-copy 4-lane concurrent Lexell Cell pool, watchpoint-based code invalidation, a native regular-expression compiler, and a concurrent background x86-64 AVX2 garbage collector (concurrent marking + preclean, string sweeping, and POPCNT Immix sweeping). Measured at a fixed **3.8 GHz** clock (`cpu-boost off`), it **beats V8 JIT across Octane 2.0, SunSpider 1.0.2, and AreWeFastYet**, and passes **27/27** JetStream 2.2 JavaScript workloads (including all 9 Web Tooling Benchmark bundles): reaching **75,506** on **Octane 2.0** (**101.2% of V8 JIT** [`74,627`, **+879 pts**], **1.88× faster** than Firefox 140's SpiderMonkey [`40,151`, **+35,355 pts**]), **6.53 ms** on **AreWeFastYet** (**1.02× faster than V8 JIT** [`6.67 ms`], **2.32× faster than SpiderMonkey** [`15.14 ms`, 14/14 wins]), **138.1 ms** on **SunSpider 1.0.2** (**1.09× faster than V8 JIT** [`150.3 ms`]), and **77.83** across the 23 shared **JetStream 2.2** subtests (**85.75** across all 27/27 vs SpiderMonkey `146.91`, beating V8 JIT on `gaussian-blur` [124%] and SpiderMonkey on `cdjs` [2.49×], `ML` [1.94×], `hash-map` [1.20×], `gaussian-blur` [1.15×], and `float-mm.c` [1.04×]).
+LexJS runs ES6–ES2025 JavaScript (including `BigInt`, ES2024 `RegExp`, `WeakRef`/`FinalizationRegistry`, `async function*`, and ECMA-402 `Intl`) inside a single **4.9 MB** executable (**114,590 core lines of code**, no C++ or LLVM dependency) with a built-in optimizing x86-64 compiler running full off-thread SSA lowering and codegen across a zero-copy 4-lane concurrent Lexell Cell pool, watchpoint-based code invalidation, a native regular-expression compiler, and a concurrent background x86-64 AVX2 garbage collector (concurrent marking + preclean, string sweeping, and POPCNT Immix sweeping). Measured at a fixed **3.8 GHz** clock (`cpu-boost off`), it **beats V8 JIT across Octane 2.0, SunSpider 1.0.2, and AreWeFastYet**, and passes **27/27** JetStream 2.2 JavaScript workloads (including all 9 Web Tooling Benchmark bundles): reaching **75,506** on **Octane 2.0** (**101.2% of V8 JIT** [`74,627`, **+879 pts**], **1.88× faster** than Firefox 140's SpiderMonkey [`40,151`, **+35,355 pts**]), **6.53 ms** on **AreWeFastYet** (**1.02× faster than V8 JIT** [`6.67 ms`], **2.32× faster than SpiderMonkey** [`15.14 ms`, 14/14 wins]), **138.1 ms** on **SunSpider 1.0.2** (**1.09× faster than V8 JIT** [`150.3 ms`]), and **100.07** across the 23 shared **JetStream 2.2** subtests (**106.43** across all 27/27 vs SpiderMonkey `146.91`, matching SpiderMonkey at **0.97×** on the 14 non-WTB subtests [`246.50 vs 254.07`], beating V8 JIT on `gaussian-blur` [127%] and SpiderMonkey on 8/27 subtests: `cdjs` [2.55×], `ML` [2.00×], `async-fs` [1.28×], `hash-map` [1.20×], `Babylon` [1.19×], `gaussian-blur` [1.18×], `json-stringify-inspector` [1.15×], and `float-mm.c` [1.05×]).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="lexell/docs/charts/lexjs-bench-dark.svg">
@@ -25,8 +25,8 @@ LexJS runs ES6–ES2025 JavaScript (including `BigInt`, ES2024 `RegExp`, `WeakRe
   - **Octane 2.0 (17/17):** **75,506** geomean — **101.2% of V8 JIT** (`74,627`, **+879 pts**, beating V8 JIT on **`MandreelLatency` (217%)**, **`RegExp` (126%)**, **`RayTrace` (120%)**, **`SplayLatency` (116%)**, and **`Splay` (104%)** — and reaching **100%** on `Crypto`, **99%** on `zlib`, **98%** on `CodeLoad` and `Richards`, **95%** on `Mandreel`, **94%** on `NavierStokes`, **91%** on `EarleyBoyer`, **87%** on `Gameboy` and `Typescript`, **86%** on `Box2D`, **80%** on `DeltaBlue`, and **77%** on `PdfJS`), **1.88× faster than SpiderMonkey 140** (`40,151`, **15/17** wins), and **20.7× faster than QuickJS** (`3,641`, **17/17** wins).
   - **SunSpider 1.0.2 (26/26):** **138.1 ms** total — **1.09× faster than V8 JIT** (`150.3 ms`, winning **17/26** tests) and **3.28× faster than QuickJS** (`452.3 ms`, winning **26/26**).
   - **AreWeFastYet (14/14):** **6.53 ms** geomean — **1.02× faster than V8 JIT** (`6.67 ms`, beating V8 on `Sieve` [`1.56×`], `Json` [`1.40×`], `Storage` [`1.03×`], `Permute` [`1.02×`], and `Mandelbrot` [`1.01×`]), **2.32× faster than SpiderMonkey 140** (`15.14 ms`, **14/14** wins), and **30.0× faster than QuickJS** (`195.73 ms`, **14/14** wins).
-  - **JetStream 2.2 (27/27):** **77.83** geomean on the 23 subtests shared with V8 JIT (**36.8% of V8 JIT** [`211.70`], **56.8% of SpiderMonkey 140** [`137.00`]) and **85.75** across all 27/27 (**58.4% of SpiderMonkey 140** [`146.91`], **3.38× faster than QuickJS** on its 21 passing tests [`92.34 vs 27.30`]). Strongest on the 14 non-WTB subtests (**200.46** vs SM `254.07` [78.9%] and V8 `413.31` [48.5%], beating V8 on `gaussian-blur` [124%] and SpiderMonkey on `cdjs` [2.49×], `ML` [1.94×], `hash-map` [1.20×], `gaussian-blur` [1.15×], and `float-mm.c` [1.04×]); active optimization target on ES6 generators/async (`Basic`, `async-fs`) and short 5-iteration webpack tooling bundles (`*-wtb`).
-- **Tiny footprint & ~5-second clean builds.** The core engine is **112,700 lines** across 24 pure-Lexell modules (plus an optional 5,442-line `lexjs/intl/` module), compiles from scratch to a standalone **4.8 MB** stripped executable in **4.73 s** with `-O` (**3.15 s** without `-O`, single-threaded `lxlc`, ~24K–36K LOC/s, zero C++/LLVM/Rust/Ninja toolchain — even the full headless LexWeb browser + LexJS + Speedometer harness builds in ~7 s with `-O`), and is roughly **11×–12× fewer lines of code** than SpiderMonkey 140 (`1.21M–1.34M`), **12×–17× fewer lines** than V8 (`1.33M–1.94M`), **7.3× smaller** binary than SpiderMonkey 140 (`35 MB` CLI + `36 MB` shared library), and **30× smaller** than Node.js (`146 MB`).
+  - **JetStream 2.2 (27/27):** **100.07** geomean on the 23 subtests shared with V8 JIT (**47.3% of V8 JIT** [`211.70`], **73.0% of SpiderMonkey 140** [`137.00`]) and **106.43** across all 27/27 (**72.4% of SpiderMonkey 140** [`146.91`], **4.16× faster than QuickJS** on its 21 passing tests [`113.60 vs 27.30`]). Nearly matches SpiderMonkey on the 14 non-WTB subtests (**246.50** vs SM `254.07` [97.0%] and V8 `413.31` [59.6%], beating V8 on `gaussian-blur` [127%] and SpiderMonkey on `cdjs` [2.55×], `ML` [2.00×], `async-fs` [1.28×], `hash-map` [1.20×], `Babylon` [1.19×], `gaussian-blur` [1.18×], `json-stringify-inspector` [1.15×], and `float-mm.c` [1.05×]); active optimization target on short 5-iteration webpack tooling bundles (`*-wtb`) and ES6 generators/classes.
+- **Tiny footprint & ~5-second clean builds.** The core engine is **114,590 lines** across 24 pure-Lexell modules (plus an optional 5,442-line `lexjs/intl/` module), compiles from scratch to a standalone **4.9 MB** stripped executable in **4.73 s** with `-O` (**3.15 s** without `-O`, single-threaded `lxlc`, ~24K–36K LOC/s, zero C++/LLVM/Rust/Ninja toolchain — even the full headless LexWeb browser + LexJS + Speedometer harness builds in ~7 s with `-O`), and is roughly **11×–12× fewer lines of code** than SpiderMonkey 140 (`1.21M–1.34M`), **12×–17× fewer lines** than V8 (`1.33M–1.94M`), **7.1× smaller** binary than SpiderMonkey 140 (`35 MB` CLI + `36 MB` shared library), and **30× smaller** than Node.js (`146 MB`).
 - **Broad modern JavaScript support.** Supports ES5 through ES2025 core syntax and built-ins: `let`/`const`, arrow functions, classes (`extends`, `super`, `#private`, static blocks), destructuring, spread/rest, template literals, `?.`, `??`, `**`, `for..of`, `BigInt` + `BigInt64Array`/`BigUint64Array`, `Symbol`, `Map`/`Set`/ephemeron `WeakMap`/`WeakSet`, `WeakRef`/`FinalizationRegistry`, `Promise`/`AggregateError`/`Promise.any`/`Promise.try`, all 13/13 `Proxy`/`Reflect` traps, generators, `async`/`await`, `async function*` + `for await..of`, ES modules, ES2024 `RegExp` (`/s`, `/y`, `/u`, `/d`, lookbehind, named groups, `\p{...}`), optional hybrid ECMA-402 `Intl` (`dlopen` ICU + pure-Lexell fallback), typed arrays, `ArrayBuffer`/`DataView`, UTF-16 strings, `JSON`, `Date`, `Math`, and `Error` (`cause` + source file/line/column stack traces).
 - **Safe by default.** Executable code pages are strictly separated into read-write and read-execute mappings (`W^X`), and the engine passes differential checks against Node.js, fuzz testing, embedding/safety checks, and Lexell's leak detector (`LXL_CHECK=1`).
 
@@ -55,7 +55,7 @@ Error messages and stack traces report the source URL/file, line, and column (se
 
 All results below were measured back-to-back on the same **AMD Ryzen 7 8745HS** running Linux `x86_64` at a **fixed 3.8 GHz clock (`cpu-boost off`)** (LexJS, V8, and all JetStream 2.2 engines updated **2 January 2027**; QuickJS & SpiderMonkey Octane/SunSpider/AWFY measured **29 December 2026**) via [`lexweb/benchmarks/run_js_bench.py`](lexweb/benchmarks/run_js_bench.py) (serialized, unmodified benchmark suites):
 
-- **LexJS** — `lexjs/cli/lexjs_cli.lxl` compiled with `lxlc -O` (`4.8 MB` stripped)
+- **LexJS** — `lexjs/cli/lexjs_cli.lxl` compiled with `lxlc -O` (`4.9 MB` stripped)
 - **QuickJS** — `2026-06-04` (`2.9 MB` stripped, bytecode interpreter)
 - **SpiderMonkey 140** — `js140` (`JavaScript-C140.17.0`, Firefox 140 ESR engine with full JIT)
 - **V8 JIT** — Node.js `v26.14.0` with full multi-tier JIT
@@ -67,7 +67,7 @@ All results below were measured back-to-back on the same **AMD Ryzen 7 8745HS** 
 | **Octane 2.0** (17/17) | Geomean score (higher ↑) | **75,506** | 3,641 | 40,151 | 74,627 |
 | **SunSpider 1.0.2** (26/26) | Total ms (lower ↓) | **138.1 ms** | 452.3 ms | 101.0 ms | 150.3 ms |
 | **AreWeFastYet** (14/14) | Geomean ms (lower ↓) | **6.53 ms** | 195.73 ms | 15.14 ms | 6.67 ms |
-| **JetStream 2.2** (23/27 shared w/ V8\*; 27/27 pass) | Geomean score (higher ↑) | **77.83** *(85.75 all 27)* | 27.30 *(21/27)* | 137.00 *(146.91 all 27)* | 211.70 |
+| **JetStream 2.2** (23/27 shared w/ V8\*; 27/27 pass) | Geomean score (higher ↑) | **100.07** *(106.43 all 27)* | 27.30 *(21/27)* | 137.00 *(146.91 all 27)* | 211.70 |
 
 \*On the standalone JetStream 2.2 CLI harness, LexJS and SpiderMonkey 140 both pass **27/27** subtests; Node.js / V8 errors on 4 subtests (`float-mm.c` and the 3 `stanford-crypto-*` scripts), and QuickJS passes 21/27 (failing `Basic` and timing out at 45 s on 5 others). The shared 23-subtest geomean compares LexJS, SpiderMonkey 140, and V8 JIT on the exact same 23 subtests.
 
@@ -98,37 +98,37 @@ All results below were measured back-to-back on the same **AMD Ryzen 7 8745HS** 
 
 | Benchmark | LexJS | QuickJS | SpiderMonkey 140 | V8 JIT | vs SM | vs V8 JIT |
 |---|---:|---:|---:|---:|---:|---:|
-| `Air` | **168.13** | 113.41 | 398.34 | 538.49 | 0.42× | 31% |
-| `Basic` | **106.89** | — | 479.27 | 862.29 | 0.22× | 12% |
-| `ML` | **94.98** | — | 48.84 | 145.91 | **1.94×** | 65% |
-| `Babylon` | **338.63** | 96.53 | 342.02 | 772.13 | 0.99× | 44% |
-| `cdjs` | **183.43** | 17.80 | 73.67 | 199.21 | **2.49×** | **92%** |
-| `FlightPlanner` | **333.83** | 132.42 | 667.31 | 746.91 | 0.50× | 45% |
-| `OfflineAssembler` | **83.66** | — | 119.52 | 151.50 | 0.70× | 55% |
-| `UniPoker` | **176.96** | 56.85 | 531.18 | 513.01 | 0.33× | 34% |
-| `async-fs` | **117.05** | 15.35 | 144.43 | 531.72 | 0.81× | 22% |
-| `float-mm.c` | **14.75** | — | 14.17 | — | **1.04×** | — |
-| `hash-map` | **317.98** | 20.81 | 264.76 | 502.87 | **1.20×** | 63% |
-| `ai-astar` | **457.86** | 68.49 | 518.50 | 627.25 | 0.88× | 73% |
-| `gaussian-blur` | **462.58** | — | 401.29 | 371.84 | **1.15×** | **124%** |
-| `stanford-crypto-aes` | **325.54** | 43.58 | 385.50 | — | 0.84× | — |
-| `stanford-crypto-pbkdf2` | **222.68** | 52.14 | 581.84 | — | 0.38× | — |
-| `stanford-crypto-sha256` | **469.78** | 48.13 | 730.63 | — | 0.64× | — |
-| `json-stringify-inspector` | **259.84** | 82.84 | 263.93 | 519.65 | 0.98× | 50% |
-| `json-parse-inspector` | **157.70** | 95.30 | 223.47 | 216.56 | 0.71× | 73% |
-| `acorn-wtb` | **24.22** | 4.47 | 33.77 | 77.81 | 0.72× | 31% |
-| `babylon-wtb` | **17.46** | 7.94 | 41.18 | 83.81 | 0.42× | 21% |
-| `chai-wtb` | **33.44** | 23.67 | 146.88 | 133.29 | 0.23× | 25% |
-| `coffeescript-wtb` | **14.50** | — | 55.46 | 55.04 | 0.26× | 26% |
-| `espree-wtb` | **13.77** | 3.03 | 38.04 | 86.16 | 0.36× | 16% |
-| `jshint-wtb` | **14.90** | 14.28 | 61.17 | 79.93 | 0.24× | 19% |
-| `lebab-wtb` | **19.35** | 11.77 | 65.23 | 80.73 | 0.30× | 24% |
-| `prepack-wtb` | **22.52** | 13.06 | 50.49 | 58.52 | 0.45× | 38% |
-| `uglify-js-wtb` | **10.10** | 9.35 | 34.39 | 46.92 | 0.29× | 22% |
-| **Geomean (14 non-WTB shared)** | **200.46** | — | **254.07** | **413.31** | **0.79×** | **48.5%** |
-| **Geomean (9 WTB shared)** | **17.86** | — | **52.41** | **74.77** | **0.34×** | **23.9%** |
-| **Geomean (23/27 shared w/ V8)** | **77.83** | — | **137.00** | **211.70** | **0.57×** | **36.8%** |
-| **Geomean (27/27 all)** | **85.75** | *(27.30 on 21)* | **146.91** | — | **0.58×** | — |
+| `Air` | **215.87** | 113.41 | 398.34 | 538.49 | 0.54× | 40% |
+| `Basic` | **341.11** | — | 479.27 | 862.29 | 0.71× | 40% |
+| `ML` | **97.53** | — | 48.84 | 145.91 | **2.00×** | 67% |
+| `Babylon` | **406.05** | 96.53 | 342.02 | 772.13 | **1.19×** | 53% |
+| `cdjs` | **188.04** | 17.80 | 73.67 | 199.21 | **2.55×** | **94%** |
+| `FlightPlanner` | **413.89** | 132.42 | 667.31 | 746.91 | 0.62× | 55% |
+| `OfflineAssembler` | **98.25** | — | 119.52 | 151.50 | 0.82× | 65% |
+| `UniPoker` | **238.43** | 56.85 | 531.18 | 513.01 | 0.45× | 46% |
+| `async-fs` | **185.32** | 15.35 | 144.43 | 531.72 | **1.28×** | 35% |
+| `float-mm.c` | **14.84** | — | 14.17 | — | **1.05×** | — |
+| `hash-map` | **318.31** | 20.81 | 264.76 | 502.87 | **1.20×** | 63% |
+| `ai-astar` | **440.36** | 68.49 | 518.50 | 627.25 | 0.85× | 70% |
+| `gaussian-blur` | **473.46** | — | 401.29 | 371.84 | **1.18×** | **127%** |
+| `stanford-crypto-aes` | **332.08** | 43.58 | 385.50 | — | 0.86× | — |
+| `stanford-crypto-pbkdf2` | **222.82** | 52.14 | 581.84 | — | 0.38× | — |
+| `stanford-crypto-sha256` | **481.36** | 48.13 | 730.63 | — | 0.66× | — |
+| `json-stringify-inspector` | **302.42** | 82.84 | 263.93 | 519.65 | **1.15×** | 58% |
+| `json-parse-inspector` | **154.66** | 95.30 | 223.47 | 216.56 | 0.69× | 71% |
+| `acorn-wtb` | **32.51** | 4.47 | 33.77 | 77.81 | 0.96× | 42% |
+| `babylon-wtb` | **25.83** | 7.94 | 41.18 | 83.81 | 0.63× | 31% |
+| `chai-wtb` | **40.86** | 23.67 | 146.88 | 133.29 | 0.28× | 31% |
+| `coffeescript-wtb` | **16.09** | — | 55.46 | 55.04 | 0.29× | 29% |
+| `espree-wtb` | **33.30** | 3.03 | 38.04 | 86.16 | 0.88× | 39% |
+| `jshint-wtb` | **22.37** | 14.28 | 61.17 | 79.93 | 0.37× | 28% |
+| `lebab-wtb` | **23.05** | 11.77 | 65.23 | 80.73 | 0.35× | 29% |
+| `prepack-wtb` | **27.80** | 13.06 | 50.49 | 58.52 | 0.55× | 48% |
+| `uglify-js-wtb` | **12.61** | 9.35 | 34.39 | 46.92 | 0.37× | 27% |
+| **Geomean (14 non-WTB shared)** | **246.50** | — | **254.07** | **413.31** | **0.97×** | **59.6%** |
+| **Geomean (9 WTB shared)** | **24.62** | — | **52.41** | **74.77** | **0.47×** | **32.9%** |
+| **Geomean (23/27 shared w/ V8)** | **100.07** | — | **137.00** | **211.70** | **0.73×** | **47.3%** |
+| **Geomean (27/27 all)** | **106.43** | *(27.30 on 21)* | **146.91** | — | **0.72×** | — |
 
 ### SunSpider 1.0.2 (26/26 — fixed 3.8 GHz, median ms of 5 runs, lower is better)
 
@@ -184,8 +184,8 @@ All results below were measured back-to-back on the same **AMD Ryzen 7 8745HS** 
 
 ### Where V8 and SpiderMonkey are still ahead
 
-- **JetStream 2.2 Web Tooling bundles (`*-wtb`)**: Short 5-iteration runs over large webpack bundles (`acorn`, `babylon`, `chai`, `coffeescript`, `espree`, `jshint`, `lebab`, `prepack`, `uglify-js`) are dominated by cold/baseline execution, megamorphic property/method ICs, string/regex scanning, and tier-up latency (`17.86` vs V8 `74.77` geomean).
-- **ES6 generators, `async`/`await`, and `for..of` (`Basic`, `async-fs`, `Air`, `UniPoker`)**: Generator state-machine resume, Promise/microtask overhead, `Map`/`Set` iteration, and Unicode `/u` RegExp paths have 3×–8× headroom against V8.
+- **JetStream 2.2 Web Tooling bundles (`*-wtb`)**: Short 5-iteration runs over large webpack bundles (`acorn`, `babylon`, `chai`, `coffeescript`, `espree`, `jshint`, `lebab`, `prepack`, `uglify-js`) are dominated by cold/baseline execution, megamorphic property/method ICs, string/regex scanning, and tier-up latency (`24.62` vs V8 `74.77` geomean).
+- **ES6 generators, `async`/`await`, and `for..of` (`Basic`, `async-fs`, `Air`, `UniPoker`)**: Generator state-machine resume, Promise/microtask overhead, `Map`/`Set` iteration, and Unicode `/u` RegExp paths still leave 2×–3× headroom against V8.
 - **Large parser- and compiler-style apps (`PdfJS`, `Typescript`, `Babylon`, `FlightPlanner`)**: Heavy object-graph mutation, short-string concatenation/flattening, loop-containing helper calls, and dynamic dictionary lookups still leave headroom against V8.
 - **Large allocation-heavy graphs (`Havlak`)**: Multi-worker parallel young-generation scavenging and pointer-compacting evacuation still give V8 a small edge over LexJS's single-threaded minor GC + concurrent background Major GC.
 - **Short startup-sensitive scripts (`SunSpider`)**: SpiderMonkey compiles hot paths very quickly from compact inline-cache templates (`101.0 ms` vs `138.1 ms` on LexJS / `150.3 ms` on V8 at 3.8 GHz).
@@ -224,7 +224,7 @@ flowchart LR
 
 | Engine | Core source LOC | Files | CLI binary (stripped) | Clean release build |
 |---|---:|---:|---:|---:|
-| **LexJS** (`lexjs/*.lxl`) | **112,700** *(118,142 w/ `intl/`)* | **24** *(+4 `intl/`)* | **4.8 MB** | **4.73 s** *(`3.15 s` no `-O`, 1 core)* |
+| **LexJS** (`lexjs/*.lxl`) | **114,590** *(120,032 w/ `intl/`)* | **24** *(+4 `intl/`)* | **4.9 MB** | **4.73 s** *(`3.15 s` no `-O`, 1 core)* |
 | **QuickJS** (`2026-06-04`) | 82,256 *(133,771 w/ `intl/`)* | 15 | 2.9 MB | — *(not timed locally)* |
 | **SpiderMonkey 140** (`js/src` + `js/public`) | 1,213,011 *(1,340,877 w/ `wasm/`)* | 1,745 *(1,863 w/ `wasm/`)* | 35 MB *(+ 36 MB `libmozjs-140.so`)* | ~5–10+ min *(all cores, est.\*)* |
 | **V8** (Node.js `v26.14.0`, x64 JS / all targets) | 1,334,748 / 1,936,216 | 2,912 / 3,410 | 146 MB | ~5–15+ min *(all cores, est.\*)* |
@@ -240,7 +240,7 @@ SpiderMonkey 140 counts C++, C, header, and Rust source files in `js/src` and `j
 | [`lexjs/js_l2_bg.lxl`](lexjs/js_l2_bg.lxl) | 266 | Zero-copy 4-lane concurrent background L2 compiler pool via Lexell Cells (`cell.ArenaBuf`) |
 | [`lexjs/js_val.lxl`](lexjs/js_val.lxl) | 285 | 64-bit boxed values, 0–6 byte inline strings, and inline 47-bit SmallBigInt |
 | [`lexjs/js_xray.lxl`](lexjs/js_xray.lxl) | 320 | Zero-overhead JIT profiling maps (`perf`/`jitdump`), IR summaries, and GC diagnostics |
-| [`lexjs/js_json.lxl`](lexjs/js_json.lxl) | 588 | Native `JSON.parse` / `JSON.stringify` |
+| [`lexjs/js_json.lxl`](lexjs/js_json.lxl) | 594 | Native `JSON.parse` / `JSON.stringify` |
 | [`lexjs/js_jit_rt.lxl`](lexjs/js_jit_rt.lxl) | 641 | JIT runtime bridge helpers (deopt, exception, call, and object slow paths) |
 | [`lexjs/js_x64_emit.lxl`](lexjs/js_x64_emit.lxl) | 649 | Shared Tier-1 / L2 x86-64 micro-emitters (watchpoints, barriers, probes, builtins) |
 | [`lexjs/x64_v3.lxl`](lexjs/x64_v3.lxl) | 882 | `x86-64-v3` machine-code assembler (pure VEX scalar/AVX2 FP + BMI2) |
@@ -249,19 +249,19 @@ SpiderMonkey 140 counts C++, C, header, and Rust source files in `js/src` and `j
 | [`lexjs/js_l2.lxl`](lexjs/js_l2.lxl) | 1,225 | L2 optimizing compiler facade, entry points, and tier-up orchestration |
 | [`lexjs/js_regex_bt.lxl`](lexjs/js_regex_bt.lxl) | 1,662 | ES2024 backtracking `RegExp` engine (`/s`, `/y`, `/u`, `/d`, lookbehind, named groups, `\p{...}`) |
 | [`lexjs/js_l2_regalloc.lxl`](lexjs/js_l2_regalloc.lxl) | 1,681 | L2 liveness analysis, linear-scan register allocation, and spill/move resolution |
-| [`lexjs/js_l2_ir.lxl`](lexjs/js_l2_ir.lxl) | 3,434 | L2 SSA IR definitions, CFG/dominators, snapshot/inline-frame helpers, and verification |
-| [`lexjs/js_jit_stubs.lxl`](lexjs/js_jit_stubs.lxl) | 3,702 | Tier-1 native stubs (property/element ICs, AVX2 PICs, closures, math/string/array ops) |
+| [`lexjs/js_l2_ir.lxl`](lexjs/js_l2_ir.lxl) | 3,436 | L2 SSA IR definitions, CFG/dominators, snapshot/inline-frame helpers, and verification |
+| [`lexjs/js_jit_stubs.lxl`](lexjs/js_jit_stubs.lxl) | 4,532 | Tier-1 native stubs (property/element ICs, AVX2 PICs, closures, math/string/array ops) |
 | [`lexjs/js_gc_x64.lxl`](lexjs/js_gc_x64.lxl) | 3,751 | Native `x86-64` AVX2 concurrent background Major GC marker/precleaner, string & POPCNT Immix sweeper, dict/splice/assign kernels |
 | [`lexjs/js_regex_jit.lxl`](lexjs/js_regex_jit.lxl) | 3,856 | Native `x86-64` / AVX2 regular-expression compiler and inline match/replace stubs |
-| [`lexjs/js_jit.lxl`](lexjs/js_jit.lxl) | 4,389 | JIT code cache (`W^X`), watchpoint manager, Tier-1/L2 dispatch, and direct DOM/native fast paths |
-| [`lexjs/js_jit_t1.lxl`](lexjs/js_jit_t1.lxl) | 4,908 | Baseline Tier-1 `x86-64` bytecode stream compiler |
+| [`lexjs/js_jit.lxl`](lexjs/js_jit.lxl) | 4,462 | JIT code cache (`W^X`), watchpoint manager, Tier-1/L2 dispatch, and direct DOM/native fast paths |
+| [`lexjs/js_jit_t1.lxl`](lexjs/js_jit_t1.lxl) | 5,064 | Baseline Tier-1 `x86-64` bytecode stream compiler |
 | [`lexjs/js_compile.lxl`](lexjs/js_compile.lxl) | 7,825 | Single-pass ES6–ES2025 compiler, ES modules, and cross-VM bytecode caching |
 | [`lexjs/js_l2_lower.lxl`](lexjs/js_l2_lower.lxl) | 8,422 | L2 bytecode-to-SSA lowering, multi-level/loop inlining, and OSR entry generation |
-| [`lexjs/js_cage.lxl`](lexjs/js_cage.lxl) | 10,916 | 4 GB heap cage, non-copying generational + concurrent Major GC, FieldType tracking, ephemerons, shapes, and strings |
+| [`lexjs/js_cage.lxl`](lexjs/js_cage.lxl) | 11,213 | 4 GB heap cage, non-copying generational + concurrent Major GC, FieldType tracking, ephemerons, shapes, and strings |
 | [`lexjs/js_l2_opt.lxl`](lexjs/js_l2_opt.lxl) | 14,776 | L2 optimization pipeline (GVN, LICM, alias analysis, scalar replacement, bounds/type elim, CFG threading) |
-| [`lexjs/js_l2_emit.lxl`](lexjs/js_l2_emit.lxl) | 15,388 | L2 SSA-to-x86-64 code generation, deopt metadata, and watchpoint patching |
-| [`lexjs/js_vm.lxl`](lexjs/js_vm.lxl) | 21,140 | Bytecode interpreter, deoptimization fallback, and ES6–ES2025 standard library |
-| **Core total** | **112,700** | **24 modules** (+ [`lexjs/cli/lexjs_cli.lxl`](lexjs/cli/lexjs_cli.lxl) 182 lines; optional [`lexjs/intl/`](lexjs/intl/) 5,442 lines) |
+| [`lexjs/js_l2_emit.lxl`](lexjs/js_l2_emit.lxl) | 15,681 | L2 SSA-to-x86-64 code generation, deopt metadata, and watchpoint patching |
+| [`lexjs/js_vm.lxl`](lexjs/js_vm.lxl) | 21,373 | Bytecode interpreter, deoptimization fallback, and ES6–ES2025 standard library |
+| **Core total** | **114,590** | **24 modules** (+ [`lexjs/cli/lexjs_cli.lxl`](lexjs/cli/lexjs_cli.lxl) 182 lines; optional [`lexjs/intl/`](lexjs/intl/) 5,442 lines) |
 
 ## Verification & reproducing benchmarks
 
